@@ -159,12 +159,47 @@ GLuint make_solid_tex(int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) 
     return id;
 }
 
+// Sample scanout itself. GL_FRONT readback can see a private copy instead.
+bool check_present() {
+    if (!glHasDoubleBuffer()) return false;
+    const int fd = open("/dev/fb0/data", O_RDONLY);
+    if (fd < 0) return false;
+    auto visible = [fd](const char* step, unsigned char value) {
+        glFlush(); // gpu-srv waits for pending work before reading scanout
+        unsigned char pixel[4];
+        if (glGetError() != GL_NO_ERROR || pread(fd, pixel, sizeof(pixel), 0) != sizeof(pixel)) {
+            printf("[glsuite] %s: readback failed\n", step);
+            return false;
+        }
+        if (pixel[0] == value && pixel[1] == value && pixel[2] == value) return true;
+        printf("[glsuite] %s: expected %u, got %u %u %u\n", step, value, pixel[0], pixel[1], pixel[2]);
+        return false;
+    };
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glSwapBuffers(false);
+    bool ok = visible("first swap", 255);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ok = visible("back clear", 255) && ok;
+    glSwapBuffers(false);
+    ok = visible("second swap", 0) && ok;
+    glDrawBuffer(GL_FRONT);
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ok = visible("front clear", 255) && ok;
+    close(fd);
+    return ok;
+}
+
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
+    bool present = false;
     const char* ppm_path = nullptr;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--present") == 0) present = true;
+        else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
             ppm_path = argv[++i];
         }
     }
@@ -172,6 +207,12 @@ extern "C" int main(int argc, char** argv) {
     if (!glCreateContext()) {
         printf("[glsuite] glCreateContext failed\n");
         return 1;
+    }
+    if (present) {
+        const bool ok = check_present();
+        printf("[glsuite] present=%s\n", ok ? "PASS" : "FAIL");
+        glDestroyContext();
+        return ok ? 0 : 1;
     }
     g_W = static_cast<int>(glGetWidth());
     g_H = static_cast<int>(glGetHeight());

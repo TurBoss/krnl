@@ -91,6 +91,8 @@ struct FbDev {
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
     void (*hw_flush)(FbDev* self) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
+    // Optional: the process ends and others get its memory: returns once the device writes to none of it.
+    void (*hw_stop)(FbDev* self) = nullptr;
     // The BO range [vram_off, vram_off + bytes) is freed after hw_wait_idle: driver copies of it must not outlive it.
     void (*hw_vram_free)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
     // Optional, replaces hw_wait_idle and hw_vram_free when a BO goes: returns once queued GPU work no longer

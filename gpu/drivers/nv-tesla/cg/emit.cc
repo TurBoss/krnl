@@ -8,19 +8,57 @@ namespace fb::nvt {
 
 namespace cg {
 
+namespace {
+
+enum Act : uint8_t { kKeep, kDrop, kExitFlag };
+
+// Unpredicated long ALU forms without immediate (Mesa trySetExitModifier); no texture, interpolation, SFU or
+// memory loads, whose results arrive late
+bool exit_capable(const LInst& in) {
+    const uint32_t l = g80::lo(in.bits), h = g80::hi(in.bits);
+    if (in.kind != Kind::kNormal || in.predicated() || (l & 3) != 1 || (h & 3) != 0) return false;
+    switch (l >> 28) {
+    case 0x0: return (h & 0xffc00000u) == 0x80c00000u; // st o[]
+    case 0x1: return in.bits == g80::mov(0, 0);
+    case 0x2: case 0x3: case 0xa: case 0xb: case 0xe: return true;
+    case 0xc: return !(h & 0x80000000u); // fmul, not quadop
+    case 0xd: return (h & 0xe0000000u) == 0; // logic
+    default: return false;
+    }
+}
+
+} // namespace
+
 const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, Vec<G80Reloc>& relocs, uint32_t& insns) {
+    // Moves the allocator turned into register identities are dropped
+    auto reg_of = [&](const Ref& r) { return r.v == kNoV ? 2u * g80::kRZ : 2u * (phys[r.v] + r.sub) + (r.half ? r.half - 1u : 0); };
+    Vec<uint8_t> act; // per instruction: kKeep, kDrop or kExitFlag
+    if (!act.resize(L.code.size())) return "out of memory";
+    for (size_t i = 0; i < L.code.size(); ++i) {
+        const LInst& in = L.code[i];
+        act[i] = in.kind == Kind::kNormal && in.bits == g80::mov(0, 0) && !in.slot[0].half && !in.slot[1].half &&
+                         reg_of(in.slot[0]) == reg_of(in.slot[1])
+                     ? kDrop
+                     : kKeep;
+        if (in.kind != Kind::kExit || in.bits != g80::set_exit(g80::nop())) continue;
+        // the exit flag joins the instruction before, in the same block (Mesa replaceExitWithModifier)
+        size_t j = i;
+        while (j > 0 && act[j - 1] == kDrop) --j;
+        if (j > 0 && exit_capable(L.code[j - 1])) act[j - 1] = kExitFlag, act[i] = kDrop;
+    }
     Vec<uint32_t> addr;
     if (!addr.resize(L.labels)) return "out of memory";
     uint32_t pc = 0;
-    for (const LInst& in : L.code) {
-        if (in.kind == Kind::kLabel) addr[in.target] = pc;
-        else pc += 8;
+    for (size_t i = 0; i < L.code.size(); ++i) {
+        if (L.code[i].kind == Kind::kLabel) addr[L.code[i].target] = pc;
+        else if (act[i] != kDrop) pc += 8;
     }
     if (pc > 0x1000000) return "program exceeds the 16 MiB code space";
     insns = pc / 8;
-    for (const LInst& in : L.code) {
-        if (in.kind == Kind::kLabel) continue;
-        Insn w = in.bits;
+    for (size_t i = 0; i < L.code.size(); ++i) {
+        const LInst& in = L.code[i];
+        if (in.kind == Kind::kLabel || act[i] == kDrop) continue;
+        Insn w = act[i] == kExitFlag ? g80::set_exit(in.bits) : in.bits;
         for (unsigned s = 0; s < kSlots; ++s) {
             const Ref r = in.slot[s];
             if (r.v == kNoV) continue;
@@ -53,6 +91,12 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
     const char* e = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr;
     if (!e) e = cg::select(loop ? looped : m, o, L, p);
     cg::Vec<uint8_t> phys;
+    if (!e) e = cg::drop_dead(L);
+    if (!e) e = cg::vector_stores(L);
+    if (!e) e = cg::vector_loads(L);
+    if (!e) e = cg::fuse_conditions(L);
+    if (!e) e = cg::coalesce(L);
+    if (!e && m.stage == gpu::shader::Stage::kVertex) e = cg::fuse_outputs(L);
     if (!e) e = cg::allocate(L, o.max_gprs, phys, p.alloc_temp, p.spills);
     if (!e) {
         p.local_bytes = (L.local_bytes + 15) & ~15u;

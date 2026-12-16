@@ -107,8 +107,20 @@ Drivers report bring-up progress and failures on the console (`[nv-tesla] ...`).
 ### Remote login
 
 `rshd` gives a full shell over telnet when the kernel command line carries `rshd.password=`
-(`docs/remote-login.md`). This machine's PXE entry passes no command line, so the serial console is
-the access path until that entry is changed.
+(`docs/remote-login.md`). This machine's PXE entry passes `rshd.password=test`, and it is reached at
+192.168.1.56:2323. With `HW_HOST=<host>[:port]` (port 2323, password `RSHD_PASSWORD` or `test`) the scripts
+use rshd instead of the serial console:
+
+```
+HW_HOST=192.168.1.56 scripts/hw-gpu-up.sh <tag>
+HW_HOST=192.168.1.56 scripts/hw-serial.sh 30 "cat /dev/fb0/ctl"
+```
+
+- hw-cycle.sh waits for the rshd login after the reset and keeps `/dev/klog` as the boot log.
+- hw-gpu-up.sh waits for `/dev/fb0` instead of gpu-srv's console line.
+- Driver and server messages (`[nv-tesla] ...`, `[gpu-srv] ...`) go to the console only, not to telnet or
+  `/dev/klog`: a lost GPU channel is not seen over telnet.
+- The shell prompt is `$ ` instead of `krnl$ `; `HW_UNTIL` works as before.
 
 ### The DG1 machine
 
