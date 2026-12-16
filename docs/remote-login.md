@@ -71,8 +71,8 @@ $ ls
   `[rshd] remote login on tcp port N`. `cannot announce tcp port` means another listener owns the port.
 - Banner but no prompt after the password: the system ran out of tasks (32) or of fds in rshd
   (16, about 6 sessions). The client gets `rshd: cannot start sh` or a refused connection.
-- A session that hangs on output: net-srv sends synchronously and waits for the peer's ACK. A stalled
-  client delays the other sessions.
+- A session that hangs on output: `cat /net/tcp/N/ctl` shows the peer's window (`wnd`) and the bytes
+  waiting (`queued`).
 
 ## 6. Host test
 

@@ -1,4 +1,4 @@
-// Isolated network driver server: serves one PCI-attached NIC as /dev/ether0/{addr,data}
+// Isolated network driver server: serves one PCI-attached NIC as /dev/etherN/{addr,data}
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -117,14 +117,19 @@ void run_nic_server(abi::IoRing& ring, NicDev* (*probe)(abi::IoRing&, const abi:
     }
 
     // Register control/addr endpoint before data endpoint so addr reads are never starved.
-    static constexpr char kAddrPath[] = "/dev/ether0/addr";
-    static constexpr char kDataPath[] = "/dev/ether0/data";
-    const int32_t ep_addr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(kAddrPath),
-                                                               sizeof(kAddrPath) - 1, 0, 14));
-    const int32_t ep_data = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(kDataPath),
-                                                               sizeof(kDataPath) - 1, 0, 15));
+    // The lowest N that no other driver serves.
+    int32_t ep_addr = abi::kErrExists, ep_data = abi::kErrInval;
+    for (uint32_t unit = 0; ep_addr == abi::kErrExists; ++unit) {
+        char path[32];
+        const size_t dir = usr::append_uint(path, usr::append_str(path, 0, "/dev/ether"), unit);
+        auto serve = [&](const char* name) {
+            const size_t len = usr::append_str(path, dir, name);
+            return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
+                                                      static_cast<uint32_t>(len), 0, 14));
+        };
+        ep_addr = serve("/addr");
+        if (ep_addr >= 0) ep_data = serve("/data");
+    }
     if (ep_addr < 0 || ep_data < 0) {
         usr::queue_exit(ring, 4);
         abi::sys_ring_enter(&ring, 0);
@@ -165,7 +170,7 @@ void run_nic_server(abi::IoRing& ring, NicDev* (*probe)(abi::IoRing&, const abi:
             continue;
         }
 
-        // /dev/ether0/data: raw Ethernet frame TX (kWrite) and RX (kRead).
+        // data: raw Ethernet frame TX (kWrite) and RX (kRead).
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             int32_t rc = abi::kErrInval;
             if (msg.shm_id != 0 && msg.len > 0 && msg.len <= 1514) {

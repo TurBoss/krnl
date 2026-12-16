@@ -95,14 +95,14 @@ User space (`user/common/shm_map.h`, included by `ring_client.h`):
 - `usr::IdMap<T>`: sorted, growable id -> T map. Storage comes directly from
   `kMap`, so it needs no heap and no static constructor.
 - `usr::ShmVaMap`: persistent id -> VA cache on top of `IdMap` (servers and
-  drivers that keep client objects mapped: `blk-srv`, `gpu-srv`, `net-srv`,
-  `hid-srv`, `snd-srv`, `init`, `devmgr`, NIC/HID/GPU/I2C/hwmon drivers).
+  drivers that keep client objects mapped: `blk-srv`, `gpu-srv`, `hid-srv`,
+  `snd-srv`, `init`, `devmgr`, NIC/HID/GPU/I2C/hwmon drivers).
   `gpu-srv` tags entries with the client pid and drops them on client exit;
   per-client allowed SHM ids are a sorted `gpu::Vec` instead of a 64-bit mask.
 - `usr::ClientShmWindow` / `usr::map_client_shm<Bytes>()`: one live client
   mapping, swapped when another id arrives (fat, hfs, iso9660, p9, nfs,
-  ext2, fs, tmpfs, cons, wm). `net-srv` uses it on the 4 MiB windows of mips64
-  and ppc instead of the persistent cache.
+  ext2, fs, tmpfs, cons, wm). `net-srv` keeps eight such windows, one on 32-bit
+  targets.
 
 `abi::kMaxShmObjects`, `usr::kShmStride`, `usr::kClientShmVa` and every
 per-server SHM base address are gone. Fixed VAs remain only for non-SHM

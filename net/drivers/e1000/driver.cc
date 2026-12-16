@@ -7,12 +7,16 @@
 namespace net {
 namespace {
 
-[[maybe_unused]] constexpr uint32_t kMaxRxDescCount = 128u;
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+constexpr uint32_t kMaxRxRing = 128u;
+#else
+constexpr uint32_t kMaxRxRing = 32u;
+#endif
 constexpr uint32_t kTxDescCount = 16u;
 constexpr uint32_t kTxDescMask  = kTxDescCount - 1u;
 constexpr uint32_t kBufStride   = 2048u; // Matches RCTL.BSIZE = 00 (2048 B RX buffers)
-constexpr uint32_t kTxBufStride = 1536u; // >= 1514 B Ethernet TX frame; 16 x 1536 = 24 KiB (0xA000..0xFFFF)
-constexpr uint32_t kTxPktBytes  = kTxDescCount * kTxBufStride; // 24 KiB (0x6000)
+constexpr uint32_t kTxBufStride = 1536u; // >= 1514 B Ethernet TX frame
+constexpr uint32_t kTxPktBytes  = kTxDescCount * kTxBufStride;
 
 struct E1000RxDesc {
     uint64_t addr;
@@ -48,8 +52,6 @@ struct E1000Dev {
     uint32_t  tx_tail = 0;
     uint32_t  rx_cur = 0;
 };
-
-E1000Dev g_e1000{};
 
 inline uint32_t e_r32(uintptr_t mmio, uintptr_t off) {
     return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off));
@@ -150,12 +152,17 @@ void e1000_ack_irq(NicDev* self) {
     (void)e_r32(d->mmio, 0x00C0); // ICR read-to-clear
 }
 
+bool e1000_link_up(NicDev* self) {
+    return (e_r32(reinterpret_cast<E1000Dev*>(self)->mmio, 0x0008) & 2u) != 0u; // STATUS.LU
+}
+
 } // namespace
 
 NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (abi::pci_bar_va(pinfo, 0) == 0) return nullptr; // BAR0 = register space
-    E1000Dev& d = g_e1000;
-    d = E1000Dev{};
+    NicProbe<E1000Dev> probe(ring);
+    if (!probe.dev) return nullptr;
+    E1000Dev& d = *probe.dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
 
     // Disable interrupts, reset MAC cleanly, and set link-up (SLU | ASDE).
@@ -189,37 +196,14 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    const uintptr_t base = nic_dma_va_base();
-    d.rxq_va    = base + 0x0000u; //  4 KiB (0x0000..0x0FFF)
-    d.txq_va    = base + 0x1000u; //  4 KiB (0x1000..0x1FFF)
-    d.tx_pkt_va = base + 0xA000u; // 32 KiB (0xA000..0x11FFF), disjoint from 32 KiB RX fallback at 0x2000..0x9FFF
-    if (!nic_alloc_dma(ring, d.rxq_va, 4096u, &d.rxq_pa) ||
-        !nic_alloc_dma(ring, d.txq_va, 4096u, &d.txq_pa) ||
-        !nic_alloc_dma(ring, d.tx_pkt_va, kTxPktBytes, &d.tx_pkt_pa)) {
-        return nullptr;
-    }
-    d.rx_ring_size = 0u;
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    const uintptr_t hi_rx_va = 0x0000001001400000ULL;
-    constexpr uint32_t kRingCandidates[] = {128u, 64u, 32u};
-#else
-    const uintptr_t hi_rx_va = 0x10A00000U;
-    constexpr uint32_t kRingCandidates[] = {32u};
-#endif
-    for (uint32_t cand : kRingCandidates) {
-        if (cand <= kMaxRxDescCount &&
-            nic_alloc_dma(ring, hi_rx_va, cand * kBufStride, &d.rx_pkt_pa)) {
-            d.rx_pkt_va = hi_rx_va;
-            d.rx_ring_size = cand;
-            break;
-        }
-    }
-    if (d.rx_ring_size == 0u) {
-        d.rx_pkt_va = base + 0x2000u; // 16 x 2048 = 32 KiB fallback (0x2000..0x9FFF)
-        if (!nic_alloc_dma(ring, d.rx_pkt_va, 16u * kBufStride, &d.rx_pkt_pa)) {
-            return nullptr;
-        }
-        d.rx_ring_size = 16u;
+    d.rxq_va    = nic_dma_alloc(&d.base, ring, 4096u, &d.rxq_pa);
+    d.txq_va    = nic_dma_alloc(&d.base, ring, 4096u, &d.txq_pa);
+    d.tx_pkt_va = nic_dma_alloc(&d.base, ring, kTxPktBytes, &d.tx_pkt_pa);
+    if (!d.rxq_va || !d.txq_va || !d.tx_pkt_va) return nullptr;
+    for (d.rx_ring_size = kMaxRxRing;; d.rx_ring_size /= 2u) {
+        d.rx_pkt_va = nic_dma_alloc(&d.base, ring, d.rx_ring_size * kBufStride, &d.rx_pkt_pa);
+        if (d.rx_pkt_va) break;
+        if (d.rx_ring_size <= 16u) return nullptr;
     }
 
     auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(d.rxq_va);
@@ -271,11 +255,9 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop = e1000_rx_pop;
     d.base.rx_repost = e1000_rx_repost;
     d.base.ack_irq = e1000_ack_irq;
-    if (pinfo.irq != 0 &&
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 107)) == 0) {
-        d.base.irq_id = pinfo.irq;
-    }
-    return &d.base;
+    d.base.link_up = e1000_link_up;
+    nic_claim_irq(&d.base, ring, pinfo.irq);
+    return probe.done();
 }
 
 } // namespace net

@@ -75,7 +75,6 @@ constexpr uint32_t kDescRxRes     = 1u << 21; // Receive Error Summary (RX)
 constexpr uint32_t kDescRxCrc     = 1u << 19; // CRC Error (RX)
 constexpr uint32_t kDescLenMask   = 0x3FFFu;
 
-[[maybe_unused]] constexpr uint32_t kMaxRxRingSize = 256u;
 constexpr uint32_t kTxRingSize    = 16u;
 constexpr uint32_t kRxBufStride   = 2048u;
 constexpr uint32_t kTxBufStride   = 1536u;
@@ -106,8 +105,6 @@ struct Rtl8111Dev {
     uint32_t  tx_inflight = 0; // descriptors submitted since tx_dirty
     uint32_t  rx_cur = 0;
 };
-
-Rtl8111Dev g_rtl8111{};
 
 inline uint8_t r8(uintptr_t mmio, uintptr_t off) {
     return *reinterpret_cast<volatile uint8_t*>(mmio + off);
@@ -469,6 +466,10 @@ bool rtl_msi_unreliable(uint32_t tcr) {
     }
 }
 
+bool rtl8111_link_up(NicDev* self) {
+    return (r8(reinterpret_cast<Rtl8111Dev*>(self)->mmio, kRegPhyStatus) & 0x02u) != 0u;
+}
+
 } // namespace
 
 NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -476,8 +477,9 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uintptr_t mmio = abi::pci_bar_va(pinfo, 2) ? abi::pci_bar_va(pinfo, 2) : abi::pci_bar_va(pinfo, 1);
     if (mmio == 0) return nullptr;
 
-    Rtl8111Dev& d = g_rtl8111;
-    d = Rtl8111Dev{};
+    NicProbe<Rtl8111Dev> probe(ring);
+    if (!probe.dev) return nullptr;
+    Rtl8111Dev& d = *probe.dev;
     d.mmio = mmio;
 
     const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0x7CFu;
@@ -507,53 +509,24 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.mac[4] = static_cast<uint8_t>(mhi & 0xFFu);
     d.base.mac[5] = static_cast<uint8_t>((mhi >> 8) & 0xFFu);
 
-    // 3. Allocate 256-byte-aligned RX/TX rings and dynamically sized RX/TX packet pools.
-    //    On 64-bit, place the 128 KiB (64 x 2 KiB) RX pool in a dedicated high VA window
-    //    well clear of net-srv SHM and PCI MMIO; fall back to 16 x 2 KiB in the 64 KiB DMA window.
-    const uintptr_t dma_base = nic_dma_va_base();
-    d.rxq_va    = dma_base;
-    d.txq_va    = dma_base + 0x1000u;
-    d.tx_pkt_va = dma_base + 0x2000u; // 16 x 1536 = 24 KiB (0x2000..0x7FFF)
-    if (!nic_alloc_dma(ring, d.rxq_va, 4096, &d.rxq_pa) ||
-        !nic_alloc_dma(ring, d.txq_va, 4096, &d.txq_pa) ||
-        !nic_alloc_dma(ring, d.tx_pkt_va, kTxRingSize * kTxBufStride, &d.tx_pkt_pa)) {
-        return nullptr;
-    }
-    d.rx_ring_size = 0u;
-    // Dynamically probe descending power-of-two RX ring sizes based on available DMA memory.
+    // 3. Allocate 256-byte-aligned RX/TX rings and packet pools. One DMA allocation holds 128 RX buffers;
+    //    a second one doubles the ring where the address space allows.
+    d.rxq_va    = nic_dma_alloc(&d.base, ring, 4096u, &d.rxq_pa);
+    d.txq_va    = nic_dma_alloc(&d.base, ring, 4096u, &d.txq_pa);
+    d.tx_pkt_va = nic_dma_alloc(&d.base, ring, kTxRingSize * kTxBufStride, &d.tx_pkt_pa);
+    if (!d.rxq_va || !d.txq_va || !d.tx_pkt_va) return nullptr;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    const uintptr_t hi_rx_va = 0x0000001001400000ULL;
-    // Match Linux NUM_RX_DESC = 256 (two 256 KiB DMA pools = 256 x 2 KiB) when available.
-    if (nic_alloc_dma(ring, hi_rx_va, 128u * kRxBufStride, &d.pkt_pa)) {
-        d.pkt_va = hi_rx_va;
-        if (nic_alloc_dma(ring, hi_rx_va + 128u * kRxBufStride, 128u * kRxBufStride, &d.pkt2_pa)) {
-            d.pkt2_va = hi_rx_va + 128u * kRxBufStride;
-            d.rx_ring_size = 256u;
-        } else {
-            d.rx_ring_size = 128u;
-        }
-    }
-    constexpr uint32_t kRingCandidates[] = {64u, 32u};
+    d.rx_ring_size = 128u;
 #else
-    const uintptr_t hi_rx_va = 0x10A00000U;
-    constexpr uint32_t kRingCandidates[] = {32u};
+    d.rx_ring_size = 32u;
 #endif
-    if (d.rx_ring_size == 0u) {
-        for (uint32_t cand : kRingCandidates) {
-            if (cand <= kMaxRxRingSize &&
-                nic_alloc_dma(ring, hi_rx_va, cand * kRxBufStride, &d.pkt_pa)) {
-                d.pkt_va = hi_rx_va;
-                d.rx_ring_size = cand;
-                break;
-            }
-        }
+    while (!(d.pkt_va = nic_dma_alloc(&d.base, ring, d.rx_ring_size * kRxBufStride, &d.pkt_pa))) {
+        if (d.rx_ring_size <= 16u) return nullptr;
+        d.rx_ring_size /= 2u;
     }
-    if (d.rx_ring_size == 0u) {
-        d.pkt_va = dma_base + 0x8000u; // 16 x 2048 = 32 KiB fallback in base DMA window
-        if (!nic_alloc_dma(ring, d.pkt_va, 16u * kRxBufStride, &d.pkt_pa)) {
-            return nullptr;
-        }
-        d.rx_ring_size = 16u;
+    if (d.rx_ring_size == 128u) {
+        d.pkt2_va = nic_dma_alloc(&d.base, ring, 128u * kRxBufStride, &d.pkt2_pa);
+        if (d.pkt2_va) d.rx_ring_size = 256u;
     }
 
     // 4. Initialize TX and RX C+ descriptor rings.
@@ -612,15 +585,6 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(d.mmio, kRegMar0, 0xFFFFFFFFu);
     w32(d.mmio, kRegRcr, (r32(d.mmio, kRegRcr) & ~0x3Fu) | 0x0Eu);
 
-    // Wait up to 3s for gigabit PHY link-up (UEFI PXE shutdown can re-trigger autoneg).
-    for (uint32_t i = 0; i < 300u; ++i) {
-        if ((r8(d.mmio, kRegPhyStatus) & 0x02u) != 0u) break;
-        int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 114));
-        }
-    }
-
     // 6. Enable RX/TX interrupts and claim PCI IRQ.
     w16(d.mmio, kRegIsr, 0xFFFFu);
     // TX completion wakes waiters so rtl8111_tx_poll can ring the doorbell for frames still queued.
@@ -633,9 +597,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         const int32_t r = usr::ring_call(ring, isq);
         if (r > 0) irq = static_cast<uint32_t>(r);
     }
-    if (irq != 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 102)) == 0) {
-        d.base.irq_id = irq;
-    }
+    nic_claim_irq(&d.base, ring, irq);
 
     d.base.name                = "rtl8111";
     d.base.rx_ring_size        = d.rx_ring_size;
@@ -647,7 +609,8 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_repost           = rtl8111_rx_repost;
     d.base.ack_irq             = rtl8111_ack_irq;
     d.base.tx_poll             = rtl8111_tx_poll;
-    return &d.base;
+    d.base.link_up             = rtl8111_link_up;
+    return probe.done();
 }
 
 } // namespace net

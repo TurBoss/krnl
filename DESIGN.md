@@ -975,8 +975,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 ### 31.7 Limits
 - The password travels in clear text (telnet) and is readable by every local task via `/proc/cmdline`.
 - Writers that do not wait for replies (external tools) can lose output when the 1 MiB PTY output queue
-  is full. net-srv writes block until the peer acknowledges them, which stalls all sessions
-  behind one slow client.
+  is full.
 - 16 fds per task: rshd uses 4 plus 2 per session. 32 tasks system-wide bound the number of sessions.
 - Background jobs keep running after a hangup. Any task may open a PTY slave or ctl; only the master is
   owner-restricted. No TCP keepalive, so a silently vanished peer is noticed only when output fails.
@@ -1045,4 +1044,9 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   not fault in lazy pages.
 - **Display lists**: chains of 128-op heap blocks in a growing name table, with a free list reused
   across recordings. A failed recompile keeps the previous list.
-
+- **Networking**: net-srv keeps any number of interfaces with a routing table, forwarding and a transport
+  layer that never blocks on one peer. `docs/networking.md` describes it and replaces the older sections
+  on a single NIC.
+- **Shared interrupt lines**: a device that shares its line may open it again up to 32 times per tick once
+  it was serviced. Otherwise the timer tick opens it after a grace period, so a busy neighbour cannot keep
+  a line masked.

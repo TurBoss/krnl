@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "internal.h"
 #include "abi/syscall.h"
 #include "libc/arpa/inet.h"
 #include "libc/assert.h"
@@ -354,9 +355,10 @@ size_t strftime(char* s, size_t max, const char* format, const struct tm* tm) {
 
 // POSIX misc
 int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* /*exceptfds*/, struct timeval* timeout) {
-    struct pollfd pfds[FD_SETSIZE]{};
     int count = 0;
     const int limit = (nfds > FD_SETSIZE) ? FD_SETSIZE : nfds;
+    auto* pfds = static_cast<struct pollfd*>(calloc(limit > 0 ? static_cast<size_t>(limit) : 1u, sizeof(struct pollfd)));
+    if (!pfds) return -1;
     for (int fd = 0; fd < limit; ++fd) {
         int16_t ev = 0;
         if (readfds && FD_ISSET(fd, readfds))   ev |= POLLIN;
@@ -367,18 +369,22 @@ int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* /*exceptfds*/, s
     const int rc = poll(pfds, static_cast<uint32_t>(count), ms);
     if (readfds)  FD_ZERO(readfds);
     if (writefds) FD_ZERO(writefds);
-    if (rc <= 0) return rc;
-    int ready = 0;
-    for (int i = 0; i < count; ++i) {
+    int ready = rc < 0 ? rc : 0;
+    for (int i = 0; i < count && rc > 0; ++i) {
         if (readfds && (pfds[i].revents & POLLIN))   { FD_SET(pfds[i].fd, readfds); ++ready; }
         if (writefds && (pfds[i].revents & POLLOUT)) { FD_SET(pfds[i].fd, writefds); ++ready; }
     }
+    free(pfds);
     return ready;
 }
 
-int fcntl(int /*fd*/, int cmd, ...) {
-    if (cmd == F_GETFL || cmd == F_GETFD) return 0;
-    return 0;
+int fcntl(int fd, int cmd, ...) {
+    if (!krnl_libc::is_sock(fd)) return 0;
+    va_list ap;
+    va_start(ap, cmd);
+    const long arg = cmd == F_SETFL ? va_arg(ap, int) : 0;
+    va_end(ap);
+    return krnl_libc::sock_fcntl(fd, cmd, arg);
 }
 
 int ioctl(int /*fd*/, unsigned long /*request*/, ...) { return 0; }
@@ -490,12 +496,6 @@ struct hostent* gethostbyname(const char* name) {
 }
 
 struct hostent* gethostbyaddr(const void* /*addr*/, socklen_t /*len*/, int /*type*/) { return nullptr; }
-
-int getifaddrs(struct ifaddrs** ifap) {
-    if (ifap) *ifap = nullptr;
-    return -1;
-}
-void freeifaddrs(struct ifaddrs* /*ifa*/) {}
 
 // Signals & termios
 sighandler_t signal(int /*signum*/, sighandler_t /*handler*/) { return SIG_DFL; }

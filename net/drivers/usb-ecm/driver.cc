@@ -22,7 +22,7 @@ struct EcmDev {
     uint32_t     max_frame = 1514;
     uint32_t     tx_next = 0, tx_busy = 0; // data buffers are used and completed in order
     bool         held[kRxBufs]{};          // buffers the network stack is reading
-    bool         link = false;
+    bool         link = true;              // until the device reports otherwise, which is optional
     bool         gone = false;             // the device no longer answers
 };
 
@@ -212,12 +212,14 @@ bool start(EcmDev* d, const usb::UsbEcmFunction& f) {
     return true;
 }
 
-// Gigabit negotiation takes a few seconds; DHCP would give up before that.
-void wait_link(EcmDev* d) {
-    for (uint32_t t = 0; d->notify.slots && t < 500u && !d->link && !d->gone; ++t) {
-        usb::usb_sleep_ms(*d->ring, 10u);
-        poll_notify(d);
-    }
+bool ecm_link_up(NicDev* n) {
+    auto* d = self(n);
+    poll_notify(d);
+    return !d->gone && d->link;
+}
+
+void ecm_stop(NicDev* n, abi::IoRing& /*ring*/) {
+    usb::close_controller(self(n)->hcd);
 }
 
 } // namespace
@@ -227,19 +229,17 @@ NicDev* probe_usb_ecm_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint3
     usb::UsbHcd* hcd = usb::open_controller(ring, pinfo, pid);
     if (!hcd) return nullptr;
     usb::UsbBus bus{};
-    auto* d = static_cast<EcmDev*>(usr::malloc(sizeof(EcmDev)));
-    if (d) *d = EcmDev{};
+    NicProbe<EcmDev> probe(ring);
+    EcmDev* d = probe.dev;
     if (d) {
         d->hcd = hcd;
         d->ring = &ring;
     }
     if (!d || !usb::enumerate_bus(hcd, ring, &bus, usb::kClassComm, usb::kSubClassEcm) || !bus.ecm.present || !start(d, bus.ecm)) {
         usb::close_controller(hcd);
-        usr::free(d);
         return nullptr;
     }
     usb::keep_controller(hcd, "net-srv");
-    wait_link(d);
 
     NicDev& b = d->base;
     if (hcd->irq_enable && hcd->irq_enable(hcd, pinfo.irq)) {
@@ -255,7 +255,9 @@ NicDev* probe_usb_ecm_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint3
     b.rx_pop              = ecm_rx_pop;
     b.rx_repost           = ecm_rx_repost;
     b.tx_poll             = ecm_tx_poll;
-    return &b;
+    b.link_up             = ecm_link_up;
+    b.stop                = ecm_stop;
+    return probe.done();
 }
 
 } // namespace net

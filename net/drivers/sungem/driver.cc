@@ -71,8 +71,6 @@ struct SungemNic {
     uint32_t rx_cur = 0;
 };
 
-SungemNic g_sungem{};
-
 inline uint32_t r32(uintptr_t base, uintptr_t off) {
     return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(base + off));
 }
@@ -172,63 +170,59 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // 3. Allocate contiguous DMA buffers: 4 KiB descriptor rings + 16 KiB RX pool + 16 KiB TX pool.
-    const uintptr_t desc_va = nic_dma_va_base();
-    const uintptr_t pkt_va  = desc_va + 0x2000u;
-    const uintptr_t tx_va   = desc_va + 0x6000u;
+    NicProbe<SungemNic> probe(ring);
+    if (!probe.dev) return nullptr;
+    SungemNic& d = *probe.dev;
     uint64_t desc_pa = 0, pkt_pa = 0, tx_pa = 0;
-    if (!nic_alloc_dma(ring, desc_va, 4096u, &desc_pa)) return nullptr;
-    if (!nic_alloc_dma(ring, pkt_va, 16384u, &pkt_pa)) return nullptr;
-    if (!nic_alloc_dma(ring, tx_va, 16384u, &tx_pa)) return nullptr;
+    const uintptr_t desc_va = nic_dma_alloc(&d.base, ring, 4096u, &desc_pa);
+    const uintptr_t pkt_va  = nic_dma_alloc(&d.base, ring, 16384u, &pkt_pa);
+    const uintptr_t tx_va   = nic_dma_alloc(&d.base, ring, 16384u, &tx_pa);
+    if (!desc_va || !pkt_va || !tx_va) return nullptr;
 
-    g_sungem = SungemNic{};
-    g_sungem.mmio = mmio;
-    g_sungem.tx_ring = reinterpret_cast<volatile GemDesc*>(desc_va);
-    g_sungem.tx_ring_pa = desc_pa;
-    g_sungem.rx_ring = reinterpret_cast<volatile GemDesc*>(desc_va + 1024u);
-    g_sungem.rx_ring_pa = desc_pa + 1024u;
-    g_sungem.pkt_buf = reinterpret_cast<volatile uint8_t*>(pkt_va);
-    g_sungem.pkt_pa = pkt_pa;
-    g_sungem.tx_buf = reinterpret_cast<uint8_t*>(tx_va);
-    g_sungem.tx_pa = tx_pa;
-
-    for (size_t i = 0; i < 4096u; ++i) reinterpret_cast<volatile uint8_t*>(desc_va)[i] = 0;
-    for (size_t i = 0; i < 16384u; ++i) g_sungem.pkt_buf[i] = 0;
-    for (size_t i = 0; i < 16384u; ++i) g_sungem.tx_buf[i] = 0;
+    d.mmio = mmio;
+    d.tx_ring = reinterpret_cast<volatile GemDesc*>(desc_va);
+    d.tx_ring_pa = desc_pa;
+    d.rx_ring = reinterpret_cast<volatile GemDesc*>(desc_va + 1024u);
+    d.rx_ring_pa = desc_pa + 1024u;
+    d.pkt_buf = reinterpret_cast<volatile uint8_t*>(pkt_va);
+    d.pkt_pa = pkt_pa;
+    d.tx_buf = reinterpret_cast<uint8_t*>(tx_va);
+    d.tx_pa = tx_pa;
 
     if ((a0 | a1 | a2) != 0u) {
-        g_sungem.base.mac[0] = static_cast<uint8_t>((a2 >> 8) & 0xFFu);
-        g_sungem.base.mac[1] = static_cast<uint8_t>(a2 & 0xFFu);
-        g_sungem.base.mac[2] = static_cast<uint8_t>((a1 >> 8) & 0xFFu);
-        g_sungem.base.mac[3] = static_cast<uint8_t>(a1 & 0xFFu);
-        g_sungem.base.mac[4] = static_cast<uint8_t>((a0 >> 8) & 0xFFu);
-        g_sungem.base.mac[5] = static_cast<uint8_t>(a0 & 0xFFu);
+        d.base.mac[0] = static_cast<uint8_t>((a2 >> 8) & 0xFFu);
+        d.base.mac[1] = static_cast<uint8_t>(a2 & 0xFFu);
+        d.base.mac[2] = static_cast<uint8_t>((a1 >> 8) & 0xFFu);
+        d.base.mac[3] = static_cast<uint8_t>(a1 & 0xFFu);
+        d.base.mac[4] = static_cast<uint8_t>((a0 >> 8) & 0xFFu);
+        d.base.mac[5] = static_cast<uint8_t>(a0 & 0xFFu);
     } else {
-        g_sungem.base.mac[0] = 0x52; g_sungem.base.mac[1] = 0x54; g_sungem.base.mac[2] = 0x00;
-        g_sungem.base.mac[3] = 0x12; g_sungem.base.mac[4] = 0x34; g_sungem.base.mac[5] = 0x56;
+        d.base.mac[0] = 0x52; d.base.mac[1] = 0x54; d.base.mac[2] = 0x00;
+        d.base.mac[3] = 0x12; d.base.mac[4] = 0x34; d.base.mac[5] = 0x56;
     }
 
     // 4. Populate RX descriptors (32-entry ring; first 8 backed by packet pool).
     for (uint32_t i = 0; i < kRxActiveSlots; ++i) {
-        g_sungem.rx_ring[i].buffer      = abi::cpu_to_le64(pkt_pa + i * kRxBufStride);
-        g_sungem.rx_ring[i].status_word = abi::cpu_to_le64(kRxdOwn | (static_cast<uint64_t>(kRxBufStride) << 16));
+        d.rx_ring[i].buffer      = abi::cpu_to_le64(pkt_pa + i * kRxBufStride);
+        d.rx_ring[i].status_word = abi::cpu_to_le64(kRxdOwn | (static_cast<uint64_t>(kRxBufStride) << 16));
     }
     nic_mb();
 
     // 5. Program MAC address, max frame size, XIF, TX/RX DMA descriptor bases, and enable.
     w32(mmio, kMacTxReset, 1u);
     w32(mmio, kMacRxReset, 1u);
-    w32(mmio, kMacAddr0, (static_cast<uint32_t>(g_sungem.base.mac[4]) << 8) | g_sungem.base.mac[5]);
-    w32(mmio, kMacAddr1, (static_cast<uint32_t>(g_sungem.base.mac[2]) << 8) | g_sungem.base.mac[3]);
-    w32(mmio, kMacAddr2, (static_cast<uint32_t>(g_sungem.base.mac[0]) << 8) | g_sungem.base.mac[1]);
+    w32(mmio, kMacAddr0, (static_cast<uint32_t>(d.base.mac[4]) << 8) | d.base.mac[5]);
+    w32(mmio, kMacAddr1, (static_cast<uint32_t>(d.base.mac[2]) << 8) | d.base.mac[3]);
+    w32(mmio, kMacAddr2, (static_cast<uint32_t>(d.base.mac[0]) << 8) | d.base.mac[1]);
     w32(mmio, kMacMaxFsz, 1518u | (2048u << 16));
     w32(mmio, kMacXifCfg, 0x00000001u); // TX output enable
 
-    w32(mmio, kTxDmaDbLow, static_cast<uint32_t>(g_sungem.tx_ring_pa & 0xFFFFFFFFULL));
-    w32(mmio, kTxDmaDbHi,  static_cast<uint32_t>(g_sungem.tx_ring_pa >> 32));
+    w32(mmio, kTxDmaDbLow, static_cast<uint32_t>(d.tx_ring_pa & 0xFFFFFFFFULL));
+    w32(mmio, kTxDmaDbHi,  static_cast<uint32_t>(d.tx_ring_pa >> 32));
     w32(mmio, kTxDmaCfg,   0x00000001u); // Enable TX DMA, 32-entry ring
 
-    w32(mmio, kRxDmaDbLow, static_cast<uint32_t>(g_sungem.rx_ring_pa & 0xFFFFFFFFULL));
-    w32(mmio, kRxDmaDbHi,  static_cast<uint32_t>(g_sungem.rx_ring_pa >> 32));
+    w32(mmio, kRxDmaDbLow, static_cast<uint32_t>(d.rx_ring_pa & 0xFFFFFFFFULL));
+    w32(mmio, kRxDmaDbHi,  static_cast<uint32_t>(d.rx_ring_pa >> 32));
     w32(mmio, kRxDmaCfg,   0x00000001u); // Enable RX DMA, 32-entry ring
     w32(mmio, kRxDmaKick,  kRxActiveSlots - 4u);
 
@@ -237,19 +231,16 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(mmio, kGregImask,  0xFFFFFFEEu); // Unmask TX/RX done
     nic_mb();
 
-    g_sungem.base.name = "sungem";
-    g_sungem.base.irq_id = pinfo.irq;
-    g_sungem.base.needs_rx_poll_sleep = true;
-    g_sungem.base.tx_frame = sungem_tx_frame;
-    g_sungem.base.rx_has_pending = sungem_rx_has_pending;
-    g_sungem.base.rx_pop = sungem_rx_pop;
-    g_sungem.base.rx_repost = sungem_rx_repost;
-    g_sungem.base.ack_irq = sungem_ack_irq;
+    d.base.name = "sungem";
+    d.base.needs_rx_poll_sleep = true;
+    d.base.tx_frame = sungem_tx_frame;
+    d.base.rx_has_pending = sungem_rx_has_pending;
+    d.base.rx_pop = sungem_rx_pop;
+    d.base.rx_repost = sungem_rx_repost;
+    d.base.ack_irq = sungem_ack_irq;
 
-    if (pinfo.irq != 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102));
-    }
-    return &g_sungem.base;
+    nic_claim_irq(&d.base, ring, pinfo.irq);
+    return probe.done();
 }
 
 } // namespace net
