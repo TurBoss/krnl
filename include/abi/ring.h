@@ -101,7 +101,8 @@ enum class OpCode : uint8_t {
                        // kExit, faults and fatal signals end the whole process
     kGetId       = 56, // op_flags = 0: id of the process, 1: of the calling thread -> id
     kDebug       = 57, // op_flags = DebugOp: controls another process, see docs/debugging.md
-    kReady       = 58, // server: handle = endpoint, len = fid (0 for an exact path), op_flags = PollEvents of the file now -> 0
+    kReady       = 58, // server: handle = endpoint, len = fid (0 for an exact path), op_flags = PollEvents of the file now -> 0,
+                       // kErrNoMem for more files than `fds_per_task` in /proc/limits; those count as readable
 };
 
 // kServe op_flags.

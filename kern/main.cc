@@ -5364,7 +5364,8 @@ int32_t handle_ready(const abi::Sqe& sqe) {
     ServiceEndpoint& svc = g_services[sqe.handle];
     if (svc.remote_cpu != 0 || svc.owner_task_idx != process_idx()) return abi::kErrPerm;
     const size_t i = svc.ready_at(fid);
-    if (!svc.ready_of(fid) && !svc.ready.insert(i, FileReady{fid, 0})) return abi::kErrNoMem;
+    // The kernel does not know which fids are open, so one server may name as many as a task may have descriptors.
+    if (!svc.ready_of(fid) && (svc.ready.size() >= g_fd_limit || !svc.ready.insert(i, FileReady{fid, 0}))) return abi::kErrNoMem;
     const uint32_t before = svc.ready[i].events;
     svc.ready[i].events = events;
     if (events & ~before) wake_pollers(poll_bit(PollOn::kFile, sqe.handle, fid));
