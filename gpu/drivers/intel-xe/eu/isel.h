@@ -92,6 +92,7 @@ private:
         uint32_t n = 0;                                   // fixed: vertices written
         bool fixed = false, cuts = false, guard = false, ended = false;
         Opnd handle, count, off, bits;                    // URB handle; vertices so far, their OWORDs, strip ends of the last 32
+        Opnd odd;                                         // CgOptions::gs_strip: ~0 for an odd triangle
         Vec<uint32_t> words;                              // fixed: strip ends
         Vec<GsVertexIn> in, used;                         // read at the start / by the current IR instruction
     } gs;

@@ -102,7 +102,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
-    c.max_gather_comps = hw.max_gather_comps;
+    c.max_gather_comps = 4;
     c.samples_bits = c.timer_bits = 64, c.sample_counts = hw.samples;
 }
 
@@ -203,14 +203,18 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
     VarKey k;
     k.clamp = clamp_mask(st, stage);
     const PipeShader* p = ps(s);
-    const eu::Program& any = (p->linked ? p->variants[0]->sh : p->var[0][0])->prog; // reads the same in all variants
+    const HwShader& sh = *(p->linked ? p->variants[0]->sh : p->var[0][0]); // reads the same in all variants
+    const eu::Program& any = sh.prog;
+    uint32_t units = 0;
+    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
+        if (any.tex_mask >> u & 1) units |= 1u << sh.source(u);
     for (uint32_t u = 0; !hw_caps(d).surface_swizzle && u < eu::kMaxTexUnits; ++u) {
         constexpr uint16_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
         const P::TexBinding& tb = st.tex[stage][u];
-        if (!(any.tex_mask >> u & 1) || !tb.bound()) continue;
+        if (!(units >> u & 1) || !tb.bound()) continue;
         uint32_t v = 0;
         for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(tb.tex.swizzle[c])} << (3 * c);
-        k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v);
+        k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v | eu::CgOptions::kTexSwizzle);
     }
     if (hw_caps(d).copy_consts) return k;
     const auto in_gpu = [&](uint32_t b) { return b < P::kMaxCbufs && !st.cb[stage][b].cpu && st.cb[stage][b].mem.size; };
@@ -284,17 +288,18 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
 }
 
 // Textures and constants of a pipe stage that its program reads
-bool setup_stage(Device& d, const P::State& st, uint32_t stage, const eu::Program& prog, StageBind& out) {
+bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& sh, StageBind& out) {
+    const eu::Program& prog = sh.prog;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
         if (!(prog.tex_mask >> u & 1)) continue;
-        const P::TexBinding& tb = st.tex[stage][u];
+        const P::TexBinding& tb = st.tex[stage][sh.source(u)];
         if (!tb.bound()) {
             out.tex[u] = HwSurf{}; // null surface: reads return 0
             out.tex[u].type = kSurftypeNull;
             continue;
         }
         if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
-        out.samp[u] = tb.samp;
+        out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
     }
     for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
@@ -388,7 +393,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, stage_key(d, st, P::kStageGs, st.gs), s.vs->prog.vue);
     if ((st.gs || streams) && !s.gs) return no(d, "geometry program variant");
     if (s.gs) s.gs_stage = gs_stage;
-    if (st.gs && !setup_stage(d, st, P::kStageGs, s.gs->prog, *gs_stage)) return false;
+    if (st.gs && !setup_stage(d, st, P::kStageGs, *s.gs, *gs_stage)) return false;
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, stage_key(d, st, 1, st.fs), st.ncolor, st.rs.flags & abi::kPipeRsFlatShade,
                               st.ms.alpha_to_coverage, (s.gs ? s.gs : s.vs)->prog.vue)
                  : d.r3d->empty_fs;
@@ -429,7 +434,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     }
     s.samples = P::target_samples(st), s.ms = st.ms;
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
-    if (!setup_stage(d, st, 0, s.vs->prog, s.stage[0]) || !setup_stage(d, st, 1, s.fs->prog, s.stage[1])) return false;
+    if (!setup_stage(d, st, 0, *s.vs, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {
         const P::VertexBuffer& v = st.vb[i];
         if (!v.mem.size) continue;
@@ -702,7 +707,7 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     const uint64_t clamp = clamp_mask(st, P::kStageCs);
     s.cs = clamp || !ir.images.empty() ? variant(d, ps(st.cs), ir, {.clamp = clamp}, {}, &images) : ps(st.cs)->var[0][0];
     if (!s.cs) return no_else(d, "compute program variant");
-    return setup_stage(d, st, P::kStageCs, s.cs->prog, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
+    return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
 }
 
 [[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {

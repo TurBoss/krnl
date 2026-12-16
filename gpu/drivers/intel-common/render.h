@@ -17,7 +17,6 @@ struct HwCaps {
     uint32_t max_dim = 16384, max_layers = 2048; // of surfaces, and the layers of a render target
     uint32_t max_pitch = 1u << 18;               // bytes
     uint32_t max_vs_rows = 16;                   // vertex URB entry, see UrbRows
-    uint32_t max_gather_comps = 4;
     uint32_t max_units = 32;                     // textures of a shader stage
     uint32_t max_tiled_bytes = 16;               // pixel size of colour targets in Y tiles
     uint32_t samples = 1;                        // bit mask of the counts
@@ -28,6 +27,7 @@ struct HwCaps {
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
     bool logic_int = true;       // logic operations also on targets that are not UNORM
+    bool gather = true;          // gather4 of any channel and format
     bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
@@ -73,6 +73,10 @@ struct HwShader {
     uint64_t ksp = 0;   // offset from the instruction base
     uint64_t size = 0;  // heap bytes
     KernelChunk* chunk = nullptr;
+    // Without HwCaps::gather: units in the mask sample the texels of unit gather_src
+    uint32_t gather_mask = 0;
+    uint8_t gather_src[eu::kMaxTexUnits] = {};
+    uint32_t source(uint32_t u) const { return gather_mask >> u & 1 ? gather_src[u] : u; }
 };
 
 // Surface as the 3D pipeline addresses it: render target, texture, RAW buffer or depth buffer.

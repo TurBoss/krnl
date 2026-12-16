@@ -586,7 +586,7 @@ void Isel::tex(const S::Inst& x) {
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs, tg4 = op == S::Op::kTg4;
     constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9, kOnes = 1 | 1 << 3 | 1 << 6 | 1 << 9;
     uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] : 0, gather = 0;
-    if (!swz) swz = kIdentity;
+    swz = swz ? swz & 0xfff : kIdentity;
     if (tg4) { // one channel of four texels
         if (!sh.shadow) gather = m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3;
         const uint32_t from = swz >> (3 * gather) & 7;

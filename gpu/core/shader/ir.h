@@ -303,6 +303,8 @@ bool has_gather_lodq(const Module& m);
 // with unit n's sampler parameters from constant buffer lod_binding, filled by the driver with
 // pipe::lodq_params(): vec4 2n = (mipmap mode 0 none / 1 nearest / 2 linear, bias, min lod, max lod),
 // vec4 2n + 1 = (last level relative to the base, 0, 0, 0). gather_unit covers every unit TG4 uses.
+// kKeepLodq as the binding leaves LODQ alone.
+constexpr uint16_t kKeepLodq = 0xffff;
 bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out);
 constexpr uint32_t kLodqVec4sPerUnit = 2;
 

@@ -127,6 +127,21 @@ void Isel::gs_read_vec4(GsVertexIn& e) {
         cmp(kCmZ, vreg(temp_v(e.rel, e.rel_comp & 3), Type::kD), imm(k - e.vertex, Type::kD));
         for (uint32_t c = 0; c < nc; ++c) pmov(e.c[c], gs_attr(k, slot, slot ? c : 3));
     }
+    if (gs.odd.v == kNoV) return;
+    // Odd triangles come as 1 2 3 instead of 2 1 3, with adjacency rotated by two vertices
+    const uint32_t nv = S::gs_prim_vertices(m.gs_in);
+    Opnd at;
+    if (rel) {
+        at = vtmp(Type::kD);
+        emit(Op::kOr, at, vreg(temp_v(e.rel, e.rel_comp & 3), Type::kD), typed(gs.odd, Type::kD)).i.src[1].neg = false;
+    }
+    for (uint32_t k = rel ? 0 : e.vertex; k < (rel ? nv : e.vertex + 1); ++k) {
+        const uint32_t from = nv == 6 ? (k + 4) % 6 : k < 2 ? 1 - k : k;
+        if (from == k) continue;
+        if (rel) cmp(kCmZ, at, imm(k - e.vertex, Type::kD));
+        else cmp(kCmNz, gs.odd, imm(0, Type::kD));
+        for (uint32_t c = 0; c < nc; ++c) pmov(e.c[c], gs_attr(from, slot, slot ? c : 3));
+    }
 }
 
 void Isel::gs_read(Opnd handle, GsVertexIn& e) {
