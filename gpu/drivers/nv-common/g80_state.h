@@ -148,8 +148,15 @@ inline uint8_t rt_fmt(PipeFmt f) {
 // TIC word 2 SRGB_CONVERSION (Mesa G80_TIC_2_SRGB_CONVERSION); the TSC sets its SRGB_CONVERSION bit always.
 inline uint32_t tic2_srgb(PipeFmt f) { return P::fmt_info(f).srgb ? 0x400u : 0u; }
 
+// Driver views (swizzle[0]): the stencil of a depth format as UINT in every component (Mesa X24S8_UINT,
+// X32_S8X24_UINT: G8R24 and R32_B24G8 sizes reading G)
+inline constexpr uint8_t kSwzStencil = 0x80;
+
 // TIC word 0: format, component types (depth formats read as FLOAT) and the texture swizzle.
 inline uint32_t tic_format(const P::Texture& t) {
+    if (t.swizzle[0] == kSwzStencil)
+        return (t.fmt == PipeFmt::kZ32FloatS8X24Uint ? 0x05u : 0x0du) | uint32_t{kUi} * (1u << 6 | 1u << 9 | 1u << 12 | 1u << 15) |
+               3u * (1u << 18 | 1u << 21 | 1u << 24 | 1u << 27);
     const TexFmt& f = tex_fmt(t.fmt);
     const uint32_t tg = f.zeta ? 4u : f.type;
     uint32_t w = f.size | uint32_t{f.type} << 6 | tg << 9 | tg << 12 | tg << 15;
