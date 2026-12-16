@@ -21,8 +21,8 @@ enum class DrmOp : uint32_t {
     kPageFlip     = 5, // Flip / damage-present GEM handle to hardware scanout
     kCsSubmit     = 6, // Submit packed 2D/3D GPU command stream buffer
     kReadPixels   = 7, // Read rectangle of XRGB8888 pixels from GEM BO / scanout into client SHM
-                       // (levels = texture mip level; 16-bit textures are expanded to ARGB8888, 64-bit texels are
-                       // two words)
+                       // (levels = texture mip level; 16-bit textures are expanded to ARGB8888, 64- and 128-bit
+                       // texels are two and four words)
     kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set
     kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)

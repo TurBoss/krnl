@@ -9,7 +9,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat };
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat };
 
 struct Ext {
     const char* name;
@@ -36,6 +36,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_vertex_array", kNone},
     {"GL_SGIS_generate_mipmap", kNone},
     {"GL_ARB_ES2_compatibility", kGlsl},
+    {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
     {"GL_ARB_depth_clamp", kDepthClamp},
     {"GL_ARB_depth_texture", kShadow},
@@ -45,6 +46,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_fragment_program", kGlsl},
     {"GL_ARB_fragment_shader", kGlsl},
     {"GL_ARB_framebuffer_object", kGlsl},
+    {"GL_ARB_half_float_pixel", kColorFloat},
     {"GL_ARB_half_float_vertex", kGlsl},
     {"GL_ARB_instanced_arrays", kInstancing},
     {"GL_ARB_occlusion_query", kQuery},
@@ -56,6 +58,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shadow", kShadow},
     {"GL_ARB_texture_compression", kGlsl},
     {"GL_ARB_texture_cube_map", kCube},
+    {"GL_ARB_texture_float", kColorFloat},
     {"GL_ARB_texture_non_power_of_two", kNpot},
     {"GL_ARB_texture_rectangle", kGlsl},
     {"GL_ARB_vertex_program", kGlsl},
@@ -96,6 +99,7 @@ bool has(Need n) {
     case kIndepBlend: return f & abi::kPipeFeatIndepBlend;
     case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
     case kDepthFloat: return f & abi::kPipeFeatDepthFloat;
+    case kColorFloat: return (f & abi::kPipeFeatTexFloat) && (f & abi::kPipeFeatRtFloat);
     default: return true;
     }
 }

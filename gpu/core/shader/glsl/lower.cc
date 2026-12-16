@@ -42,7 +42,6 @@ struct Shadow {
     uint32_t out;
     uint32_t slots;
     uint8_t mask;
-    bool clamp;
 };
 
 struct Lower {
@@ -1435,11 +1434,10 @@ void Lower::prologue() {
             else if (idx != first + k) fail("internal error: varying slots not contiguous");
         }
         v.file = output ? File::kOutput : File::kInput, v.index = first;
-        const bool clamp = vs && (sem == Sem::kColor || sem == Sem::kBackColor); // GL 2.1 section 2.14.6
-        if (dyn || clamp) {
+        if (dyn) {
             Val t2 = tmp(t);
-            if (dyn) declare_array(t2.index);
-            if (output) shadows.push({t2, first, nslots, rmask, clamp});
+            declare_array(t2.index);
+            if (output) shadows.push({t2, first, nslots, rmask});
             else copy(t2, v);
             v = t2;
         }
@@ -1449,11 +1447,7 @@ void Lower::prologue() {
 
 void Lower::epilogue() {
     for (const Shadow& s : shadows)
-        for (uint32_t k = 0; k < s.slots; ++k) {
-            Dst d = odst(s.out + k, s.mask);
-            d.sat = s.clamp;
-            emit(Op::kMov, d, src(s.tmp, k));
-        }
+        for (uint32_t k = 0; k < s.slots; ++k) emit(Op::kMov, odst(s.out + k, s.mask), src(s.tmp, k));
     if (sh.stage != Stage::kVertex) return;
     for (uint32_t i = 0; i < sh.prelude_syms; ++i) {
         if (sh.syms[i].bi != Bi::kClipVertex || !(uses[i].flags & kSymWritten)) continue;

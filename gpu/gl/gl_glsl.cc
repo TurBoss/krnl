@@ -41,7 +41,7 @@ struct BuiltinRef {
 
 // Fragment shader with lowered state: alpha function code and replaced texture coordinate sets
 struct FsVariant {
-    uint32_t af, coords, faces, id;
+    uint32_t af, coords, faces, clamp, id; // clamp: colour outputs to [0, 1]
 };
 
 struct ProgObj {
@@ -59,6 +59,7 @@ struct ProgObj {
     uint32_t cb_gen = 1, cb_h = 0, cb_h_bytes = 0;
     uint8_t cb_stages = 0;
     Vec<FsVariant> fs_variants;
+    uint32_t vs_raw_id = 0; // vertex stage without the colour clamp of vs_id, created on demand
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
     const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at constant slot arb_base[stage]
     uint32_t arb_base[2] = {};
@@ -379,7 +380,8 @@ void release_link(ProgObj& p) {
     }
     pipe_shader_destroy(p.vs_id);
     pipe_shader_destroy(p.fs_id);
-    p.vs_id = p.fs_id = 0;
+    pipe_shader_destroy(p.vs_raw_id);
+    p.vs_id = p.fs_id = p.vs_raw_id = 0;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
     gpu::shader::interp::destroy(p.vs_cpu);
@@ -547,6 +549,12 @@ float fsqrt(float x) { return gpu::fmath::sqrt(x); }
 
 void set4(float* o, float a, float b, float c, float d) { o[0] = a, o[1] = b, o[2] = c, o[3] = d; }
 void cpy4(float* o, const float* s) { set4(o, s[0], s[1], s[2], s[3]); }
+float sat(float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; }
+// Colour state of fragment operations, clamped while fragment colours clamp
+void frag_color(const GlContext& g, const float* s, float* o) {
+    const bool c = fragment_clamp(g);
+    for (int i = 0; i < 4; ++i) o[i] = c ? sat(s[i]) : s[i];
+}
 
 // Value of one built-in leaf element as vec4 columns; returns the column count.
 uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
@@ -641,13 +649,13 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
         for (int c = 0; c < 4; ++c) out[c] = mm[c] * lm[c];
         out[3] = mm[3];
     } else if (kind == kBiTexEnvColor) {
-        if (index < kMaxTexUnits) cpy4(out, g.tex_units[index].env_color);
+        if (index < kMaxTexUnits) frag_color(g, g.tex_units[index].env_color, out);
     } else if (kind >= kBiEyePlane && kind < kBiFog) {
         const uint32_t c = (kind - kBiEyePlane) % 4u;
         if (index < kMaxTexUnits) cpy4(out, kind < kBiObjectPlane ? g.tex_units[index].gen_eye[c]
                                                                     : g.tex_units[index].gen_obj[c]);
     } else if (kind == kBiFog) {
-        cpy4(out, g.fog_color);
+        frag_color(g, g.fog_color, out);
     } else if (kind > kBiFog) {
         const float span = g.fog_end - g.fog_start;
         const float v[4] = {g.fog_density, g.fog_start, g.fog_end, span != 0.0f ? 1.0f / span : 0.0f};
@@ -810,10 +818,61 @@ uint32_t create_pipe_shader(const gpu::shader::Module& m) {
     return id;
 }
 
+bool copy_module(const gpu::shader::Module& in, gpu::shader::Module& out) {
+    Vec<uint8_t> wire;
+    return gpu::shader::serialize(in, wire) && gpu::shader::deserialize(wire.data(), wire.size(), out);
+}
+
+// Clamps the colour outputs of either stage to [0, 1] (GL 3.0 sections 2.14.6 and 3.8): the module writes
+// temporaries that are stored before every return and at the end. False when it writes no colour.
+bool lower_color_clamp(gpu::shader::Module& m) {
+    namespace S = gpu::shader;
+    const uint32_t n = static_cast<uint32_t>(m.outputs.size());
+    auto colour = [&](uint32_t i) { return m.outputs[i].sem == S::Sem::kColor || m.outputs[i].sem == S::Sem::kBackColor; };
+    bool any = false, rel = false;
+    for (uint32_t i = 0; i < n; ++i) any |= colour(i);
+    if (!any) return false;
+    for (const S::Inst& in : m.code) {
+        rel |= in.dst.file == S::File::kOutput && in.dst.rel != S::kNoRel;
+        for (const S::Src& s : in.src) rel |= s.file == S::File::kOutput && s.rel != S::kNoRel;
+    }
+    const uint32_t base = m.temp(n);
+    if (rel) m.array(base, n); // indexed access needs all outputs side by side
+    auto moved = [&](uint32_t i) { return i < n && (rel || colour(i)); };
+    Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(m.code);
+    m.code = Vec<S::Inst>{};
+    auto epilogue = [&] {
+        for (uint32_t i = 0; i < n; ++i)
+            if (moved(i)) m.emit(S::Op::kMov, S::odst(i, m.outputs[i].mask), S::rsrc(base + i)).dst.sat = colour(i);
+    };
+    for (S::Inst in : code) {
+        if (in.op == S::Op::kRet) epilogue();
+        if (in.dst.file == S::File::kOutput && moved(in.dst.index)) in.dst.file = S::File::kTemp, in.dst.index += base;
+        for (S::Src& s : in.src)
+            if (s.file == S::File::kOutput && moved(s.index)) s.file = S::File::kTemp, s.index += base;
+        m.code.push(in);
+    }
+    epilogue();
+    return !m.failed() && S::validate(m);
+}
+
+// Vertex stage with clamped colour outputs, the default, or as written
+uint32_t create_vertex_shader(const gpu::shader::Module& vs, bool clamp) {
+    gpu::shader::Module m;
+    return create_pipe_shader(clamp && copy_module(vs, m) && lower_color_clamp(m) ? m : vs);
+}
+
+// Vertex shader of program p for the current vertex colour clamping
+uint32_t vs_variant_id(ProgObj& p) {
+    if (vertex_clamp(ctx())) return p.vs_id;
+    if (!p.vs_raw_id) p.vs_raw_id = create_vertex_shader(p.prg.vs, false);
+    return p.vs_raw_id ? p.vs_raw_id : p.vs_id;
+}
+
 // Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on
 // colour output 0 against c[0][slot].x, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
 // that is tested and stored before every return and at the end. False when the program writes no testable colour.
-bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t slot) {
+bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t slot, bool clamp) {
     namespace S = gpu::shader;
     uint32_t o = 0;
     while (o < out.outputs.size() && !(out.outputs[o].sem == S::Sem::kColor && out.outputs[o].index == 0)) ++o;
@@ -831,8 +890,8 @@ bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t slot) {
         if (af == 1u) {
             out.emit(S::Op::kKill);
         } else {
-            // the colour is clamped to [0, 1] before the test (GL 2.1 section 3.11.2)
-            out.emit(S::Op::kMov, S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3))).dst.sat = true;
+            // With fragment clamping the test sees the clamped colour (GL 3.0 section 3.8)
+            out.emit(S::Op::kMov, S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3))).dst.sat = clamp;
             out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::csrc(0, slot, S::swz_rep(0)));
             out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
         }
@@ -997,7 +1056,7 @@ void link_program(ProgObj& p) {
         if (u.builtin && parse_builtin(p.prg.str(u.name), b.kind, b.index)) p.builtins.push(b);
     }
     flush_tris();
-    p.vs_id = create_pipe_shader(p.prg.vs);
+    p.vs_id = create_vertex_shader(p.prg.vs, true);
     p.fs_id = create_pipe_shader(p.prg.fs);
     if (!p.vs_id || !p.fs_id || p.cb.failed() || p.units.failed()) {
         release_link(p);
@@ -1399,7 +1458,7 @@ void emit_fragment_ops(bool raw = false) {
     }
 
     hdr(w, GpuCmdOp::kPipeSetBlendColor, 5);
-    for (int i = 0; i < 4; ++i) w[1 + i] = fbits(g.blend_color[i]);
+    for (int i = 0; i < 4; ++i) w[1 + i] = fbits(draw_float(g) ? g.blend_color[i] : sat(g.blend_color[i]));
     emit(key_of(GpuCmdOp::kPipeSetBlendColor), w, 5);
 
     if (!raw) return emit_depth_stencil(false);
@@ -1596,7 +1655,8 @@ void emit_textures(const ProgObj& p) {
             w[10] = fbits(t->min_lod), w[11] = fbits(t->max_lod), w[12] = 1;
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
             w[13] = t->compare_mode == GL_COMPARE_R_TO_TEXTURE ? t->compare_func - GL_NEVER : abi::kPipeNone;
-            for (int c = 0; c < 4; ++c) w[14 + c] = fbits(t->border[c]);
+            const bool border_float = fmt_is_float(t->pipe_fmt);
+            for (int c = 0; c < 4; ++c) w[14 + c] = fbits(border_float ? t->border[c] : sat(t->border[c]));
             emit(kKeySamp + s * kMaxUnits + i, w, 18);
         }
     }
@@ -1702,11 +1762,6 @@ void refresh_textures(const ProgObj& p) {
 
 uint32_t ff_alpha_code(const GlContext& g);
 
-bool copy_module(const gpu::shader::Module& in, gpu::shader::Module& out) {
-    Vec<uint8_t> wire;
-    return gpu::shader::serialize(in, wire) && gpu::shader::deserialize(wire.data(), wire.size(), out);
-}
-
 // Fragment shader of program p for the current state: application programs get the alpha test and all programs
 // the point sprite coordinates lowered into variants
 uint32_t fs_variant_id(ProgObj& p) {
@@ -1714,24 +1769,27 @@ uint32_t fs_variant_id(ProgObj& p) {
     const uint32_t af = p.user_fs ? ff_alpha_code(g) : 0u;
     const uint32_t coords = S()->points && misc_cap_on<GL_POINT_SPRITE>() ? g.coord_replace : 0u;
     const uint32_t faces = coords ? S()->points : 0u;
-    if (!af && !coords) return p.fs_id;
+    // Fixed-point buffers clamp on their own; the alpha test tells both cases apart
+    const uint32_t clamp = fragment_clamp(g) && (af || draw_float(g));
+    if (!af && !coords && !clamp) return p.fs_id;
     // The reference value lives in a vec4 after the program's uniforms
     const uint32_t slot = static_cast<uint32_t>(p.prg.defaults.size() / 4u);
     if (af) {
         if (p.cb.size() < slot * 4u + 4u && !p.cb.resize(slot * 4u + 4u)) return p.fs_id;
         p.cb_stages |= 2u;
-        const uint32_t ref = fbits(g.alpha_ref);
+        const uint32_t ref = fbits(clamp ? sat(g.alpha_ref) : g.alpha_ref);
         if (p.cb[slot * 4u] != ref) p.cb[slot * 4u] = ref, ++p.cb_gen;
     }
     for (const FsVariant& v : p.fs_variants)
-        if (v.af == af && v.coords == coords && v.faces == faces) return v.id ? v.id : p.fs_id;
+        if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp) return v.id ? v.id : p.fs_id;
     gpu::shader::Module m;
     uint32_t id = 0;
     if (copy_module(p.prg.fs, m)) {
-        const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, slot);
-        if (sprite || alpha) id = create_pipe_shader(m);
+        const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, slot, clamp);
+        const bool sat_out = clamp && draw_float(g) && lower_color_clamp(m);
+        if (sprite || alpha || sat_out) id = create_pipe_shader(m);
     }
-    p.fs_variants.push(FsVariant{af, coords, faces, id});
+    p.fs_variants.push(FsVariant{af, coords, faces, clamp, id});
     return id ? id : p.fs_id;
 }
 
@@ -1740,7 +1798,7 @@ void emit_program_state(ProgObj& p) {
     refresh_textures(p);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
-    w[1] = p.vs_id, w[2] = fs_variant_id(p);
+    w[1] = vs_variant_id(p), w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     emit_fragment_ops();
     emit_raster();
@@ -2036,7 +2094,7 @@ ProgObj* pix_program(uint32_t k) {
     for (const sl::Uniform& u : p->prg.uniforms)
         if (u.offset != sl::kNoSlot) p->cb_stages |= u.stages;
     flush_tris();
-    p->vs_id = create_pipe_shader(p->prg.vs);
+    p->vs_id = create_vertex_shader(p->prg.vs, true);
     p->fs_id = create_pipe_shader(p->prg.fs);
     if (!p->vs_id || !p->fs_id || p->cb.failed() || p->units.failed()) {
         release_link(*p);
@@ -2071,7 +2129,7 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     const float fw = static_cast<float>(active_fb_width(g)), fh = static_cast<float>(active_fb_height(g));
     uint32_t w[24];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
-    w[1] = p.vs_id, w[2] = p.user_fs ? fs_variant_id(p) : p.fs_id;
+    w[1] = p.vs_id, w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
     w[1] = fbits(0.0f), w[2] = fbits(fh), w[3] = fbits(fw), w[4] = fbits(-fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
@@ -2295,7 +2353,7 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || ff_shadow_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || ff_shadow_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
@@ -2375,8 +2433,9 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
     }
     const uint32_t af = ff_alpha_code(g);
     const uint32_t fm = ff_fog_code(g);
+    const uint64_t noclamp = fragment_clamp(g) ? 0u : uint64_t{1} << 47;
     if (pix) {
-        k.state = (af << 8) | (fm << 11) | uint64_t{pix} << 48;
+        k.state = (af << 8) | (fm << 11) | noclamp | uint64_t{pix} << 48;
         return k;
     }
     const uint32_t lit = g.lighting_en ? 1u : 0u;
@@ -2404,7 +2463,7 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
         if (k.unit[u].mode) k.gen[u] = ff_gen_codes(g.tex_units[u]);
     k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
               uint64_t{sum} << 31 | lmodel << 32 | uint64_t{S()->points && point_attenuated(g)} << 44 |
-              uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46;
+              uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46 | noclamp;
     return k;
 }
 
@@ -2498,7 +2557,7 @@ void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u) {
         if (has_a) add("    c.a *= t.a;\n");
         break;
     }
-    add("    c = clamp(c, 0.0, 1.0);\n  }\n");
+    add(key.state >> 47 & 1u ? "  }\n" : "    c = clamp(c, 0.0, 1.0);\n  }\n");
 }
 
 void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
@@ -2516,7 +2575,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const bool two_side = ((key >> 32) & 1u) != 0u, local = ((key >> 33) & 1u) != 0u, sep = ((key >> 34) & 1u) != 0u;
     const uint32_t cm_bits = static_cast<uint32_t>(key >> 35) & 0xfu, cm_faces = static_cast<uint32_t>(key >> 39) & 3u;
     const uint32_t pix = static_cast<uint32_t>(key >> 48) & 3u;
-    const bool attenuate = (key >> 44 & 1u) != 0u;
+    const bool attenuate = (key >> 44 & 1u) != 0u, noclamp = (key >> 47 & 1u) != 0u;
 
     // --- Vertex shader ---
     if (pix) {
@@ -2642,10 +2701,9 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
                 const char* out = f ? "gl_BackColor" : "gl_FrontColor";
                 const char* out2 = f ? "gl_BackSecondaryColor" : "gl_FrontSecondaryColor";
                 sb_add(vs, "  "); sb_add(vs, out);
-                sb_add(vs, sep ? " = vec4(clamp(acc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n"
-                               : " = vec4(clamp(acc + spc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n");
+                sb_add(vs, sep ? " = vec4(acc, md.a);\n" : " = vec4(acc + spc, md.a);\n"); // vs_variant_id clamps
                 sb_add(vs, "  "); sb_add(vs, out2);
-                sb_add(vs, sep ? " = vec4(clamp(spc, 0.0, 1.0), 0.0);\n  }\n" : " = vec4(0.0);\n  }\n");
+                sb_add(vs, sep ? " = vec4(spc, 0.0);\n  }\n" : " = vec4(0.0);\n  }\n");
             }
         }
         sb_add(vs, "}\n");
@@ -2679,7 +2737,8 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     }
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
         if (fk.unit[u].mode) ff_tex_env(fs, fk, u);
-    if (csum || (lit && (sep || sum))) sb_add(fs, "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");
+    if (csum || (lit && (sep || sum))) 
+        sb_add(fs, noclamp ? "  c.rgb += gl_SecondaryColor.rgb;\n" : "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");
     if (af != 0u) {
         const char* cond = "true";
         if (af == 2u) cond = "c.a >= ff_alpha_ref";      // LESS -> discard if >=
@@ -2747,7 +2806,7 @@ bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t&
 // Pipe shaders of a built program; destroys p on failure
 ProgObj* finish_program(ProgObj* p) {
     flush_tris();
-    p->vs_id = create_pipe_shader(p->prg.vs);
+    p->vs_id = create_vertex_shader(p->prg.vs, true);
     p->fs_id = create_pipe_shader(p->prg.fs);
     if (!p->vs_id || !p->fs_id || p->cb.failed() || p->units.failed()) {
         release_link(*p);
@@ -2761,7 +2820,7 @@ ProgObj* finish_program(ProgObj* p) {
 
 void set_alpha_ref(ProgObj& p, uint32_t alpha_off) {
     if (alpha_off == sl::kNoSlot || alpha_off >= p.cb.size()) return;
-    const uint32_t nv = fbits(ctx().alpha_ref);
+    const uint32_t nv = fbits(fragment_clamp(ctx()) ? sat(ctx().alpha_ref) : ctx().alpha_ref);
     if (p.cb[alpha_off] != nv) p.cb[alpha_off] = nv, ++p.cb_gen;
 }
 
@@ -3390,7 +3449,7 @@ void tex_image_drop(uint32_t serial, uint32_t level, uint32_t face) {
 // One-level pipe texture holding mip `level` of t (of one cube face) on its own
 uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_t h, uint32_t d, uint32_t face) {
     tex_image_drop(t.serial, level, face);
-    const abi::PipeFmt fmt = depth_base(t.base_fmt) ? ds_fmt(t.ifmt) : abi::PipeFmt::kB8G8R8A8Unorm;
+    const abi::PipeFmt fmt = image_fmt(t.base_fmt, t.ifmt);
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture;
     r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt), r.levels = 1, r.depth = d;
@@ -3440,7 +3499,7 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
     if (const abi::PipeFmt f = comp_fmt(static_cast<GLint>(t.ifmt));
         f != abi::PipeFmt::kNone && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed))
         return f;
-    return depth_base(t.base_fmt) ? ds_fmt(t.ifmt) : abi::PipeFmt::kB8G8R8A8Unorm;
+    return image_fmt(t.base_fmt, t.ifmt);
 }
 
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
@@ -3618,8 +3677,8 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     const size_t img_rows = use_pixel_store && is3d && g.unpack_img_height ? g.unpack_img_height : h;
     const size_t skip_img = use_pixel_store && is3d ? g.unpack_skip_imgs : 0u;
     // Rows (or row pieces) per kTexWrite chunk
-    const abi::PipeFmt zf = ds_fmt(t.ifmt);
-    const uint32_t words = zfmt ? fmt_words(zf) : 1u, row_bytes = w * words * 4u, room = payload_room(uint64_t{row_bytes} * h);
+    const abi::PipeFmt zf = image_fmt(t.base_fmt, t.ifmt);
+    const uint32_t words = fmt_words(zf), row_bytes = w * words * 4u, room = payload_room(uint64_t{row_bytes} * h);
     const uint32_t rows = row_bytes <= room ? room / row_bytes : 0u;
     const uint32_t span = rows ? w : room / (words * 4u);
     for (uint32_t i = 0; i < d; ++i) {
@@ -3634,7 +3693,8 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
-                        px_texels(format, type, row, nc, t.base_fmt, false, buf + r * nc);
+                        if (fmt_is_float(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
+                        else px_texels(format, type, row, nc, t.base_fmt, false, buf + r * nc);
                         continue;
                     }
                     for (uint32_t c = 0; c < nc; ++c) {
@@ -3765,7 +3825,7 @@ void pix_variant_constants(ProgObj& src, ProgObj& p) {
 } // namespace
 
 bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
-                     float y1) {
+                     float y1, abi::PipeFmt fmt) {
     GlContext& g = ctx();
     if (!g.glsl || !w || !h) return true;
     glsl_imm_flush();
@@ -3773,7 +3833,7 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
     const bool colour = kind == PixDraw::kColor || kind == PixDraw::kBitmap;
     const bool zdraw = kind == PixDraw::kDepth || kind == PixDraw::kDepthDirect;
-    const bool zfloat = zdraw && active_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
+    const bool zfloat = fmt == abi::PipeFmt::kR32Float;
     ProgObj* user = colour && (glsl_active() || arb_active()) ? active_prog() : nullptr;
     if (user && !user->user_fs) user = nullptr;
     bool ff = colour && !user;
@@ -3801,22 +3861,22 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture;
     r.width = w, r.height = h;
-    r.fmt = static_cast<uint32_t>(zfloat ? abi::PipeFmt::kR32Float : abi::PipeFmt::kB8G8R8A8Unorm);
+    r.fmt = static_cast<uint32_t>(fmt);
     r.levels = 1, r.depth = 1, r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     const uint32_t tex = gem_create(r);
     if (!tex) return false;
     // Rows per kTexWrite chunk, or pieces of one row
-    const uint32_t row_bytes = w * 4u, room = payload_room(uint64_t{row_bytes} * h);
-    const uint32_t rows = row_bytes <= room ? room / row_bytes : 0u, span = rows ? w : room / 4u;
+    const uint32_t words = fmt_words(fmt), row_bytes = w * words * 4u, room = payload_room(uint64_t{row_bytes} * h);
+    const uint32_t rows = row_bytes <= room ? room / row_bytes : 0u, span = rows ? w : room / (words * 4u);
     for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
         const uint32_t nr = rows ? (h - r0 < rows ? h - r0 : rows) : 1u;
         for (uint32_t c0 = 0; c0 < w; c0 += span) {
             const uint32_t nc = w - c0 < span ? w - c0 : span;
             const uint32_t a[7] = {tex, 0, 0, c0, r0, nc, nr};
             if (nc == w) {
-                push_data(GpuCmdOp::kTexWrite, a, 7, texels + size_t{r0} * w, nr * nc * 4u);
+                push_data(GpuCmdOp::kTexWrite, a, 7, texels + size_t{r0} * w * words, nr * nc * words * 4u);
             } else {
-                push_data(GpuCmdOp::kTexWrite, a, 7, texels + size_t{r0} * w + c0, nc * 4u);
+                push_data(GpuCmdOp::kTexWrite, a, 7, texels + (size_t{r0} * w + c0) * words, nc * words * 4u);
             }
         }
     }
@@ -3936,7 +3996,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
-    if ((t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm && !zs) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
+    if ((t.pipe_fmt != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
     flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
@@ -3983,7 +4043,7 @@ bool glsl_clear(GLbitfield mask, bool force) {
         uint32_t w[8];
         hdr(w, GpuCmdOp::kPipeClear, 8);
         w[1] = cm;
-        for (int i = 0; i < 4; ++i) w[2 + i] = fbits(g.clear_color[i]);
+        for (int i = 0; i < 4; ++i) w[2 + i] = fbits(draw_float(g) ? g.clear_color[i] : sat(g.clear_color[i]));
         w[6] = fbits(g.clear_depth), w[7] = g.clear_stencil;
         push_words(w, 8);
     };

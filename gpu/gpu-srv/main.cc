@@ -1692,8 +1692,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const bool as_2d = gpusrv::bo_view(dev, target_h, cctx.client_pid, v) && v.fmt != abi::Fmt2d::kNative &&
                                (raw || (v.flags & abi::kGemFlag2d) != 0u);
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
-                                      : !raw && (s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
-            const uint32_t words = !as_2d && s.bpp == 64u ? 2u : 1u; // of a texel in the client's buffer
+                                      : !raw && (s.bpp == 128u || s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
+            const uint32_t words = !as_2d && s.bpp > 32u ? s.bpp / 32u : 1u; // of a texel in the client's buffer
             if (!fmt_ok || req.width == 0 || req.height == 0 ||
                 !tex_level(s, req.levels, loff, lw, lh, lp) || req.x >= lw || req.y >= lh) {
                 resp.status = abi::kErrInval;

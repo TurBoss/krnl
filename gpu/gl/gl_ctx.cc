@@ -1121,6 +1121,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.poly_mode_back = GL_FILL;
     blend_init(g);
     g.provoking = GL_LAST_VERTEX_CONVENTION;
+    g.clamp_color[0] = GL_TRUE, g.clamp_color[1] = g.clamp_color[2] = GL_FIXED_ONLY;
     g.logic_op = GL_COPY;
     g.line_stipple_pattern = 0xffffu, g.line_stipple_factor = 1u;
     for (uint32_t& r : g.poly_stipple) r = 0xffffffffu;
@@ -1377,11 +1378,10 @@ void glSampleCoverage(GLclampf value, GLboolean invert) {
 void glAlphaFunc(GLenum func, GLclampf ref) {
     if (gl_compile([=] { glAlphaFunc(func, ref); })) return;
     GlContext& g = ctx();
-    const float r = clamp01(ref);
-    if (g.alpha_func == func && g.alpha_ref == r) return;
+    if (g.alpha_func == func && g.alpha_ref == ref) return;
     flush_tris();
     g.alpha_func = func;
-    g.alpha_ref = r;
+    g.alpha_ref = ref;
     g.alpha_dirty = true;
     g.state_dirty = true;
 }
@@ -1399,7 +1399,7 @@ void glClearColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf a) {
     if (dl_record(DlOp{DlOpKind::kClearColor, 0, {r, g_c, b, a}})) return;
     if (begin_reject()) return;
     float* cc = ctx().clear_color;
-    cc[0] = clamp01(r), cc[1] = clamp01(g_c), cc[2] = clamp01(b), cc[3] = clamp01(a);
+    cc[0] = r, cc[1] = g_c, cc[2] = b, cc[3] = a;
     ctx().clear_rgb = (static_cast<uint32_t>(clamp_u8(r)) << 16) |
                       (static_cast<uint32_t>(clamp_u8(g_c)) << 8) |
                       static_cast<uint32_t>(clamp_u8(b));
@@ -1753,6 +1753,17 @@ void glProvokingVertexEXT(GLenum mode) {
     ctx().provoking = mode;
 }
 
+// GL_ARB_color_buffer_float
+void glClampColor(GLenum target, GLenum clamp) {
+    if (gl_compile([=] { glClampColor(target, clamp); })) return;
+    if (target < GL_CLAMP_VERTEX_COLOR || target > GL_CLAMP_READ_COLOR ||
+        (clamp != GL_TRUE && clamp != GL_FALSE && clamp != GL_FIXED_ONLY))
+        return set_err(GL_INVALID_ENUM);
+    flush_tris();
+    ctx().clamp_color[target - GL_CLAMP_VERTEX_COLOR] = clamp;
+    ctx().state_dirty = true;
+}
+
 void glPolygonMode(GLenum face, GLenum mode) {
     if (gl_compile([=] { glPolygonMode(face, mode); })) return;
     if (mode != GL_POINT && mode != GL_LINE && mode != GL_FILL) { set_err(GL_INVALID_ENUM); return; }
@@ -1913,6 +1924,7 @@ void glPushAttrib(GLbitfield mask) {
     for (int i = 0; i < 4; ++i) s.sc_gl[i] = g.sc_gl[i];
     s.blending = g;
     s.alpha_func = g.alpha_func; s.alpha_ref = g.alpha_ref;
+    for (int i = 0; i < 3; ++i) s.clamp_color[i] = g.clamp_color[i];
     for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) s.draw_bufs[i] = g.draw_bufs[i];
     for (int i = 0; i < 4; ++i) { s.blend_color[i] = g.blend_color[i]; s.clear_color[i] = g.clear_color[i]; }
     s.logic_op = g.logic_op;
@@ -1971,6 +1983,7 @@ void glPopAttrib() {
             for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].tex_en[k] = s.tex_en[u][k];
         for (size_t u = 0; u < kMaxTexUnits; ++u) g.tex_units[u].gen_en = s.gen_en[u];
         g.misc_caps = s.misc_caps;
+        for (int i = 0; i < 3; ++i) g.clamp_color[i] = s.clamp_color[i];
     }
     if (m & GL_POINT_BIT) {
         static_cast<GlPointState&>(g) = s.point;
@@ -2015,6 +2028,7 @@ void glPopAttrib() {
         g.alpha_test = s.alpha_test;
         caps(GL_DITHER, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP);
         g.alpha_func = s.alpha_func; g.alpha_ref = s.alpha_ref;
+        g.clamp_color[1] = s.clamp_color[1], g.clamp_color[2] = s.clamp_color[2];
         for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) g.draw_bufs[i] = s.draw_bufs[i];
         fb_color_write();
         for (int i = 0; i < 4; ++i) { g.blend_color[i] = s.blend_color[i]; g.clear_color[i] = s.clear_color[i]; }
@@ -2056,6 +2070,7 @@ void glPopAttrib() {
         for (int i = 0; i < 32; ++i) g.poly_stipple[i] = s.poly_stipple[i];
     if (m & GL_LIGHTING_BIT) {
         g.lighting_en = s.lighting_en; g.color_mat_en = s.color_mat_en;
+        g.clamp_color[0] = s.clamp_color[0];
         g.provoking = s.provoking; g.shade_model = s.shade_model; g.color_mat_mode = s.color_mat_mode; g.mat = s.mat;
         g.mat_back = s.mat_back, g.color_mat_face = s.color_mat_face, g.color_ctrl = s.color_ctrl;
         g.light_two_side = s.light_two_side, g.light_local_viewer = s.light_local_viewer;
@@ -2156,13 +2171,18 @@ const GLubyte* glGetString(GLenum name) {
 int get_float_state(GLenum pname, GLfloat* p) {
     const GlContext& g = ctx();
     auto put = [p](const float* v, int n) { for (int i = 0; i < n; ++i) p[i] = v[i]; return n; };
+    // Fragment colour state reads clamped while fragment colours clamp (GL_ARB_color_buffer_float)
+    auto put_color = [p, &g](const float* v, int n) {
+        for (int i = 0; i < n; ++i) p[i] = fragment_clamp(g) ? clamp01(v[i]) : v[i];
+        return n;
+    };
     if (const int v = cap_state(pname); v >= 0) return p[0] = static_cast<float>(v), 1;
     if (const int n = arb_state(pname, p)) return n;
     if (blend_state_name(pname)) return p[0] = static_cast<float>(blend_state(g.blend[0], pname)), 1;
     switch (pname) {
     case GL_ALPHA_TEST_FUNC:               return p[0] = static_cast<float>(g.alpha_func), 1;
-    case GL_ALPHA_TEST_REF:                return p[0] = g.alpha_ref, 1;
-    case GL_BLEND_COLOR:                   return put(g.blend_color, 4);
+    case GL_ALPHA_TEST_REF:                return put_color(&g.alpha_ref, 1);
+    case GL_BLEND_COLOR:                   return put_color(g.blend_color, 4);
     case GL_LINE_WIDTH:                    return put(&g.line_width, 1);
     case GL_POLYGON_OFFSET_FACTOR:         return put(&g.poly_offset_factor, 1);
     case GL_POLYGON_OFFSET_UNITS:          return put(&g.poly_offset_units, 1);
@@ -2223,7 +2243,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
         const float r[2] = {g.vp.min_depth, g.vp.max_depth};
         return put(r, 2);
     }
-    case GL_COLOR_CLEAR_VALUE:      return put(g.clear_color, 4);
+    case GL_COLOR_CLEAR_VALUE:      return put_color(g.clear_color, 4);
     case GL_DEPTH_CLEAR_VALUE:      return put(&g.clear_depth, 1);
     case GL_POINT_SIZE:             return put(&g.point_size, 1);
     case GL_POINT_SIZE_MIN:         return put(&g.point_size_min, 1);
@@ -2315,7 +2335,10 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_FOG_START:       return put(&g.fog_start, 1);
     case GL_FOG_END:         return put(&g.fog_end, 1);
     case GL_FOG_DENSITY:     return put(&g.fog_density, 1);
-    case GL_FOG_COLOR:       return put(g.fog_color, 4);
+    case GL_FOG_COLOR:       return put_color(g.fog_color, 4);
+    case GL_CLAMP_VERTEX_COLOR: case GL_CLAMP_FRAGMENT_COLOR: case GL_CLAMP_READ_COLOR:
+        return p[0] = static_cast<float>(g.clamp_color[pname - GL_CLAMP_VERTEX_COLOR]), 1;
+    case GL_RGBA_FLOAT_MODE_ARB: return p[0] = draw_float(g) ? 1.0f : 0.0f, 1;
     case GL_FOG_MODE:        p[0] = static_cast<float>(g.fog_mode); return 1;
     case GL_FOG_COORD_SRC:   p[0] = static_cast<float>(g.fog_coord_src); return 1;
     case GL_LIGHT_MODEL_AMBIENT:       return put(g.light_model_amb, 4);
@@ -2811,7 +2834,8 @@ void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
 static bool copy_image_format(GLenum internalformat, GLenum& format, GLenum& type) {
     const GLenum b = base_internal_format(static_cast<GLint>(internalformat));
     format = depth_base(b) ? b : GL_RGBA;
-    type = b == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : b == GL_DEPTH_COMPONENT ? GL_FLOAT : GL_UNSIGNED_BYTE;
+    const bool flt = b == GL_DEPTH_COMPONENT || fmt_is_float(color_fmt(internalformat));
+    type = b == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : flt ? GL_FLOAT : GL_UNSIGNED_BYTE;
     if (depth_base(b) && !read_has_depth(ctx())) return set_err(GL_INVALID_OPERATION), false;
     return true;
 }
@@ -2887,6 +2911,8 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         if (face < kCubeFaces) ifmt = t->face_ifmt[face], base = base_internal_format(static_cast<GLint>(ifmt));
     }
     const bool rgb = base == GL_RGB || base == GL_RGBA;
+    const abi::PipeFmt fmt = color_fmt(ifmt);
+    const GLint bits = color_fmt_bits(fmt), ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
     switch (pname) {
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
@@ -2898,14 +2924,27 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         if (!ci) return set_err(GL_INVALID_OPERATION);
         *params = static_cast<GLint>(comp_size(*ci));
         break;
-    case GL_TEXTURE_RED_SIZE: *params = rgb || base == GL_RED || base == GL_RG ? 8 : 0; break;
-    case GL_TEXTURE_GREEN_SIZE: *params = rgb || base == GL_RG ? 8 : 0; break;
-    case GL_TEXTURE_BLUE_SIZE: *params = rgb ? 8 : 0; break;
-    case GL_TEXTURE_ALPHA_SIZE:
-        *params = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ? 8 : 0;
+    case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_RED_TYPE:
+        *params = !rgb && base != GL_RED && base != GL_RG ? 0 : pname == GL_TEXTURE_RED_SIZE ? bits : ctype;
         break;
-    case GL_TEXTURE_LUMINANCE_SIZE: *params = base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA ? 8 : 0; break;
-    case GL_TEXTURE_INTENSITY_SIZE: *params = base == GL_INTENSITY ? 8 : 0; break;
+    case GL_TEXTURE_GREEN_SIZE: case GL_TEXTURE_GREEN_TYPE:
+        *params = !rgb && base != GL_RG ? 0 : pname == GL_TEXTURE_GREEN_SIZE ? bits : ctype;
+        break;
+    case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_BLUE_TYPE:
+        *params = !rgb ? 0 : pname == GL_TEXTURE_BLUE_SIZE ? bits : ctype;
+        break;
+    case GL_TEXTURE_ALPHA_SIZE: case GL_TEXTURE_ALPHA_TYPE:
+        *params = base != GL_RGBA && base != GL_ALPHA && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_ALPHA_SIZE ? bits : ctype;
+        break;
+    case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_LUMINANCE_TYPE:
+        *params = base != GL_LUMINANCE && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_LUMINANCE_SIZE ? bits : ctype;
+        break;
+    case GL_TEXTURE_INTENSITY_SIZE: case GL_TEXTURE_INTENSITY_TYPE:
+        *params = base != GL_INTENSITY ? 0 : pname == GL_TEXTURE_INTENSITY_SIZE ? bits : ctype;
+        break;
+    case GL_TEXTURE_DEPTH_TYPE:
+        *params = !depth_base(base) ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
+        break;
     case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
     case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL ? 8 : 0; break;
     default: set_err(GL_INVALID_ENUM); break;
@@ -2956,6 +2995,8 @@ void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     const float zn = cz * iw < -1.0f ? -1.0f : cz * iw > 1.0f ? 1.0f : cz * iw; // beyond the planes with depth clamp
     g.raster_pos[2] = g.vp.min_depth + (zn + 1.0f) * 0.5f * (g.vp.max_depth - g.vp.min_depth);
     g.raster_pos[3] = cw;
+    const bool vclamp = vertex_clamp(g);
+    auto lim = [vclamp](float f) { return vclamp ? clamp01(f) : f; };
     const Mat4& mv = g.mv_stack[g.mv_top];
     const float ex = mv.m[0] * x + mv.m[4] * y + mv.m[8]  * z + mv.m[12] * w;
     const float ey = mv.m[1] * x + mv.m[5] * y + mv.m[9]  * z + mv.m[13] * w;
@@ -2964,21 +3005,21 @@ void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     g.raster_dist = rv.programmable ? (rv.fog_written ? rv.fog : 0.0f)
                   : g.fog_coord_src == GL_FOG_COORD ? g.cur_fog_coord : usr::sqrtf(ex * ex + ey * ey + ez * ez);
     if (staged && rv.color_written[0]) {
-        for (uint32_t c = 0; c < 4; ++c) g.raster_color[c] = clamp01(rv.color[0][c]);
+        for (uint32_t c = 0; c < 4; ++c) g.raster_color[c] = lim(rv.color[0][c]);
     } else {
         const float ow = w != 0.0f ? 1.0f / w : 1.0f;
         const GlImmVert v = shade_vertex(x * ow, y * ow, z * ow, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
                                          g.cur_nx, g.cur_ny, g.cur_nz, tc_s(g.tex_units[0]), tc_t(g.tex_units[0]),
                                          tc_s(g.tex_units[1]), tc_t(g.tex_units[1]));
-        g.raster_color[0] = v.r, g.raster_color[1] = v.g, g.raster_color[2] = v.b, g.raster_color[3] = v.a;
+        g.raster_color[0] = lim(v.r), g.raster_color[1] = lim(v.g), g.raster_color[2] = lim(v.b), g.raster_color[3] = lim(v.a);
     }
     // The secondary colour has no alpha; unlit without a stage writing it, it is the current one
     if (staged && rv.color_written[1]) {
-        for (uint32_t c = 0; c < 3; ++c) g.raster_color2[c] = clamp01(rv.color[1][c]);
+        for (uint32_t c = 0; c < 3; ++c) g.raster_color2[c] = lim(rv.color[1][c]);
     } else {
         const bool cur = rv.programmable || !g.lighting_en;
-        g.raster_color2[0] = cur ? g.cur_sec_r : 0.0f, g.raster_color2[1] = cur ? g.cur_sec_g : 0.0f;
-        g.raster_color2[2] = cur ? g.cur_sec_b : 0.0f;
+        g.raster_color2[0] = cur ? lim(g.cur_sec_r) : 0.0f, g.raster_color2[1] = cur ? lim(g.cur_sec_g) : 0.0f;
+        g.raster_color2[2] = cur ? lim(g.cur_sec_b) : 0.0f;
     }
     g.raster_color2[3] = 1.0f;
     // Sets the stage did not write: current coordinates through each texture matrix
@@ -3089,7 +3130,7 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
         break;
     case GL_TEXTURE_MAG_FILTER:   if ((ok = e == GL_NEAREST || e == GL_LINEAR)) t.mag_filter = e; break;
     case GL_TEXTURE_BORDER_COLOR:
-        for (int i = 0; i < 4; ++i) t.border[i] = v[i] < 0.0f ? 0.0f : (v[i] > 1.0f ? 1.0f : v[i]);
+        for (int i = 0; i < 4; ++i) t.border[i] = v[i]; // clamped when sampled with fixed-point images
         break;
     case GL_TEXTURE_PRIORITY:     t.priority = v[0] < 0.0f ? 0.0f : (v[0] > 1.0f ? 1.0f : v[0]); break;
     case GL_TEXTURE_MIN_LOD:      t.min_lod = v[0]; break;
@@ -3136,7 +3177,9 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     case GL_TEXTURE_WRAP_R:       *params = static_cast<float>(t.wrap_r); break;
     case GL_TEXTURE_MIN_FILTER:   *params = static_cast<float>(t.min_filter); break;
     case GL_TEXTURE_MAG_FILTER:   *params = static_cast<float>(t.mag_filter); break;
-    case GL_TEXTURE_BORDER_COLOR: for (int i = 0; i < 4; ++i) params[i] = t.border[i]; break;
+    case GL_TEXTURE_BORDER_COLOR: 
+        for (int i = 0; i < 4; ++i) params[i] = fragment_clamp(ctx()) ? clamp01(t.border[i]) : t.border[i];
+        break;
     case GL_TEXTURE_PRIORITY:     *params = t.priority; break;
     case GL_TEXTURE_RESIDENT:     *params = 1.0f; break;
     case GL_TEXTURE_MIN_LOD:      *params = t.min_lod; break;
@@ -3187,7 +3230,9 @@ void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
     case GL_COMBINE_ALPHA:     *params = static_cast<float>(tu.combine_alpha); break;
     case GL_RGB_SCALE:         *params = tu.rgb_scale; break;
     case GL_ALPHA_SCALE:       *params = tu.alpha_scale; break;
-    case GL_TEXTURE_ENV_COLOR: for (int i = 0; i < 4; ++i) params[i] = tu.env_color[i]; break;
+    case GL_TEXTURE_ENV_COLOR: 
+        for (int i = 0; i < 4; ++i) params[i] = fragment_clamp(ctx()) ? clamp01(tu.env_color[i]) : tu.env_color[i];
+        break;
     default:
         if (pname >= GL_SOURCE0_RGB && pname <= GL_SOURCE2_RGB) *params = float(tu.src_rgb[pname - GL_SOURCE0_RGB]);
         else if (pname >= GL_SOURCE0_ALPHA && pname <= GL_SOURCE2_ALPHA) *params = float(tu.src_alpha[pname - GL_SOURCE0_ALPHA]);
@@ -3862,7 +3907,7 @@ void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
     if (target == GL_TEXTURE_ENV && pname == GL_TEXTURE_ENV_COLOR && params) {
         flush_tris();
         GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
-        for (int i = 0; i < 4; ++i) tu.env_color[i] = params[i] < 0.0f ? 0.0f : params[i] > 1.0f ? 1.0f : params[i];
+        for (int i = 0; i < 4; ++i) tu.env_color[i] = params[i];
         ctx().state_dirty = true;
     } else if (params) {
         glTexEnvf(target, pname, params[0]);
@@ -5168,9 +5213,7 @@ void glDrawRangeElements(GLenum mode, GLuint /*start*/, GLuint /*end*/, GLsizei 
 void glSecondaryColor3f(GLfloat r, GLfloat g_c, GLfloat b) {
     if (dl_compile_attr([=] { glSecondaryColor3f(r, g_c, b); })) return;
     GlContext& g = ctx();
-    g.cur_sec_r = clamp01(r);
-    g.cur_sec_g = clamp01(g_c);
-    g.cur_sec_b = clamp01(b);
+    g.cur_sec_r = r, g.cur_sec_g = g_c, g.cur_sec_b = b;
 }
 
 void glSecondaryColor3fv(const GLfloat* v) {
@@ -5677,7 +5720,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
         static_cast<uint32_t>(height) <= th - static_cast<uint32_t>(yoffset)) {
         const uint32_t col_bo = fb_read_color(g);
         if (!col_bo) return set_err(GL_INVALID_OPERATION);
-        if (tex_pipe_primary(*tp)) {
+        if (tex_pipe_primary(*tp) || (tp->pipe_handle && fmt_is_float(tp->pipe_fmt))) {
             if (tp->pipe_stale) tex_pipe_refresh(*tp);
             // Bottom-up GL rows of the read buffer to the texture's bottom-up rows
             const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
@@ -5710,26 +5753,28 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
         return;
     }
 
-    const size_t nbytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    const GLenum type = fmt_is_float(color_fmt(tp->ifmt)) ? GL_FLOAT : GL_UNSIGNED_BYTE;
+    const size_t nbytes = static_cast<size_t>(width) * static_cast<size_t>(height) * px_bytes(GL_RGBA, type);
     auto* tmp = static_cast<uint8_t*>(usr::malloc(nbytes));
     if (!tmp) { set_err(GL_OUT_OF_MEMORY); return; }
 
     // Temporarily save pack/unpack pixel store so glReadPixels + upload use tight packing
     const uint32_t pa = g.pack_align, pr = g.pack_row_len, px = g.pack_skip_px, py = g.pack_skip_rows;
-    g.pack_align = 1u; g.pack_row_len = 0u; g.pack_skip_px = 0u; g.pack_skip_rows = 0u;
-    read_pixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-    g.pack_align = pa; g.pack_row_len = pr; g.pack_skip_px = px; g.pack_skip_rows = py;
+    const GLenum clamp = g.clamp_color[2]; // glReadPixels alone clamps
+    g.pack_align = 1u; g.pack_row_len = 0u; g.pack_skip_px = 0u; g.pack_skip_rows = 0u; g.clamp_color[2] = GL_FALSE;
+    read_pixels(x, y, width, height, GL_RGBA, type, tmp);
+    g.clamp_color[2] = clamp; g.pack_align = pa; g.pack_row_len = pr; g.pack_skip_px = px; g.pack_skip_rows = py;
 
     if (level <= 4) {
         upload_tex_subrect(tp->gem_handle, static_cast<uint32_t>(level), tp->tex_fmt, tp->base_fmt,
                            static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
                            static_cast<uint32_t>(width), static_cast<uint32_t>(height),
-                           GL_RGBA, GL_UNSIGNED_BYTE, tmp, false);
+                           GL_RGBA, type, tmp, false);
     }
     glsl_tex_image(*tp, static_cast<uint32_t>(level), static_cast<uint32_t>(xoffset),
                    static_cast<uint32_t>(yoffset), static_cast<uint32_t>(width),
                    static_cast<uint32_t>(height), static_cast<uint32_t>(width),
-                   GL_RGBA, GL_UNSIGNED_BYTE, tmp, false, false);
+                   GL_RGBA, type, tmp, false, false);
     usr::free(tmp);
     if (level == 0 && tp->auto_mips) tex_gen_mips(*tp);
     tex_changed(*tp);
@@ -5742,16 +5787,21 @@ void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
     GlContext& g = ctx();
     if (w < 0 || h < 0) { set_err(GL_INVALID_VALUE); return; }
     const GLenum format = type == GL_COLOR ? GL_RGBA : type == GL_DEPTH ? GL_DEPTH_COMPONENT
-                        : type == GL_STENCIL ? GL_STENCIL_INDEX : GL_NONE;
+                        : type == GL_STENCIL ? GL_STENCIL_INDEX
+                        : type == GL_DEPTH_STENCIL && g.glsl ? GL_DEPTH_STENCIL : GL_NONE; // EXT_packed_depth_stencil
     if (format == GL_NONE) { set_err(GL_INVALID_ENUM); return; }
-    if (g.in_begin || (type == GL_DEPTH && !active_has_depth(g)) || (type == GL_STENCIL && !active_has_stencil(g))) {
+    const bool both = type == GL_DEPTH_STENCIL;
+    if (g.in_begin || ((type == GL_DEPTH || both) && !active_has_depth(g)) ||
+        ((type == GL_STENCIL || both) && !active_has_stencil(g))) {
         set_err(GL_INVALID_OPERATION);
         return;
     }
     if (!fb_draw_ok() || !fb_read_ok() || !g.raster_valid || fb_raster(GL_COPY_PIXEL_TOKEN) || !w || !h) return;
-    const GLenum dtype = type == GL_STENCIL ? GL_UNSIGNED_INT : GL_FLOAT;
+    const bool f32 = read_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
+    const GLenum dtype = both ? (f32 ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : GL_UNSIGNED_INT_24_8)
+                       : type == GL_STENCIL ? GL_UNSIGNED_INT : GL_FLOAT;
     gpu::Vec<uint8_t> buf;
-    if (!buf.resize(size_t{static_cast<uint32_t>(w)} * static_cast<uint32_t>(h) * (type == GL_COLOR ? 16u : 4u))) {
+    if (!buf.resize(size_t{static_cast<uint32_t>(w)} * static_cast<uint32_t>(h) * px_bytes(format, dtype))) {
         set_err(GL_OUT_OF_MEMORY);
         return;
     }
@@ -5766,6 +5816,7 @@ glint::PlainTransfer::PlainTransfer() {
     dscale = g.depth_scale, dbias = g.depth_bias, shift = g.index_shift, offset = g.index_offset;
     map_c = g.map_color, map_s = g.map_stencil;
     g.map_color = g.map_stencil = false;
+    clamp = g.clamp_color[2], g.clamp_color[2] = GL_FALSE;
     g.pack_align = 4, g.pack_row_len = g.pack_skip_px = g.pack_skip_rows = 0;
     for (int i = 0; i < 4; ++i) g.px_scale[i] = 1.0f, g.px_bias[i] = 0.0f;
     g.depth_scale = 1.0f, g.depth_bias = 0.0f, g.index_shift = g.index_offset = 0;
@@ -5776,7 +5827,7 @@ glint::PlainTransfer::~PlainTransfer() {
     g.pack_align = pack[0], g.pack_row_len = pack[1], g.pack_skip_px = pack[2], g.pack_skip_rows = pack[3];
     for (int i = 0; i < 4; ++i) g.px_scale[i] = scale[i], g.px_bias[i] = bias[i];
     g.depth_scale = dscale, g.depth_bias = dbias, g.index_shift = shift, g.index_offset = offset;
-    g.map_color = map_c, g.map_stencil = map_s;
+    g.map_color = map_c, g.map_stencil = map_s, g.clamp_color[2] = clamp;
 }
 
 void glint::raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* dst) {
@@ -5848,8 +5899,8 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const bool has_alpha = fb_read_alpha(g);
     const GLenum base = g.read_fbo ? g.rfb.color_base : GL_RGBA;
     // 8-bit RGB(A)/BGR(A) without pixel transfer operations takes the bytes as they are
-    bool ident = !depth && !stencil && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB);
-    for (int i = 0; i < 4; ++i) ident = ident && g.px_scale[i] == 1.0f && g.px_bias[i] == 0.0f;
+    const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
+    const bool ident = zf == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) && px_plain();
     const bool fast = ident && (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR);
     const bool fast_bgr = format == GL_BGRA || format == GL_BGR;
     // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched
@@ -5866,8 +5917,8 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const GLsizei clip_w = cx1 - cx0;
     const GLsizei clip_h = cy1 - cy0;
     const auto vram_y = static_cast<uint32_t>(static_cast<int32_t>(fb_h) - cy1);
-    const abi::PipeFmt zf = read_zs_fmt(g);
-    const uint32_t words = depth || stencil ? fmt_words(zf) : 1u;
+    const uint32_t words = fmt_words(zf);
+    const bool clamp = read_clamp(g);
     RectReader rd(target, 0u, static_cast<uint32_t>(cx0), vram_y, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h),
                   words);
     for (ReadTile tile; rd.next(tile);) {
@@ -5890,19 +5941,15 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
                     }
                     v[0] = depth ? static_cast<float>(t.z) : static_cast<float>(t.s);
                 } else {
-                    const uint32_t px = srow[c];
-                    constexpr float kInv255 = 1.0f / 255.0f;
-                    v[0] = static_cast<float>((px >> 16) & 0xFFu) * kInv255;
-                    v[1] = static_cast<float>((px >> 8) & 0xFFu) * kInv255;
-                    v[2] = static_cast<float>(px & 0xFFu) * kInv255;
-                    v[3] = has_alpha ? static_cast<float>(px >> 24) * kInv255 : 1.0f;
+                    color_load(zf, srow + size_t{c} * words, v);
+                    if (!has_alpha) v[3] = 1.0f;
                     // Luminance and alpha buffers read back as R = L and missing components 0
                     if (base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY || base == GL_RED)
                         v[1] = v[2] = 0.0f;
                     else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
                     else if (base == GL_RG) v[2] = 0.0f;
                 }
-                px_pack(format, type, v, drow + c * bpp);
+                px_pack(format, type, v, drow + c * bpp, false, clamp);
             }
         }
     }
@@ -6042,6 +6089,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glGetIntegeri_v, glGetIntegerIndexedvEXT),
         GL_PROC(glIsEnabledIndexedEXT),
         GL_PROC_ALIAS(glIsEnabledi, glIsEnabledIndexedEXT),
+        GL_PROC(glClampColor),
+        GL_PROC_ALIAS(glClampColorARB, glClampColor),
         GL_PROC(glProvokingVertexEXT),
         GL_PROC_ALIAS(glProvokingVertex, glProvokingVertexEXT),
         GL_PROC_ALIAS(glBlendEquationSeparateEXT, glBlendEquationSeparate),

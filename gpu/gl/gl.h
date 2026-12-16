@@ -470,6 +470,7 @@ void           glBlendFunciARB(GLuint buf, GLenum src, GLenum dst);
 void           glBlendFuncSeparateiARB(GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
 // GL_EXT_provoking_vertex, GL_ARB_provoking_vertex
 void           glProvokingVertexEXT(GLenum mode);
+void           glClampColor(GLenum target, GLenum clamp);
 void           glDisable(GLenum cap);
 GLboolean      glIsEnabled(GLenum cap);
 void           glFrontFace(GLenum mode);
@@ -1004,6 +1005,35 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_DEPTH24_STENCIL8                   0x88F0
 #define GL_DEPTH_COMPONENT32F                 0x8CAC
 #define GL_DEPTH32F_STENCIL8                  0x8CAD
+// GL_ARB_texture_float, GL_ARB_color_buffer_float
+#define GL_RGBA32F                            0x8814
+#define GL_RGB32F                             0x8815
+#define GL_ALPHA32F_ARB                       0x8816
+#define GL_INTENSITY32F_ARB                   0x8817
+#define GL_LUMINANCE32F_ARB                   0x8818
+#define GL_LUMINANCE_ALPHA32F_ARB             0x8819
+#define GL_RGBA16F                            0x881A
+#define GL_RGB16F                             0x881B
+#define GL_ALPHA16F_ARB                       0x881C
+#define GL_INTENSITY16F_ARB                   0x881D
+#define GL_LUMINANCE16F_ARB                   0x881E
+#define GL_LUMINANCE_ALPHA16F_ARB             0x881F
+#define GL_R16F                               0x822D
+#define GL_R32F                               0x822E
+#define GL_RG16F                              0x822F
+#define GL_RG32F                              0x8230
+#define GL_TEXTURE_RED_TYPE                   0x8C10
+#define GL_TEXTURE_GREEN_TYPE                 0x8C11
+#define GL_TEXTURE_BLUE_TYPE                  0x8C12
+#define GL_TEXTURE_ALPHA_TYPE                 0x8C13
+#define GL_TEXTURE_LUMINANCE_TYPE             0x8C14
+#define GL_TEXTURE_INTENSITY_TYPE             0x8C15
+#define GL_TEXTURE_DEPTH_TYPE                 0x8C16
+#define GL_RGBA_FLOAT_MODE_ARB                0x8820
+#define GL_CLAMP_VERTEX_COLOR                 0x891A
+#define GL_CLAMP_FRAGMENT_COLOR               0x891B
+#define GL_CLAMP_READ_COLOR                   0x891C
+#define GL_FIXED_ONLY                         0x891D
 #define GL_FLOAT_32_UNSIGNED_INT_24_8_REV     0x8DAD
 #define GL_TEXTURE_STENCIL_SIZE               0x88F1
 #define GL_DRAW_FRAMEBUFFER_BINDING           0x8CA6

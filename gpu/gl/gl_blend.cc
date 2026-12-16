@@ -161,7 +161,7 @@ void glBlendEquationSeparateiARB(GLuint buf, GLenum rgb, GLenum alpha) {
 void glBlendColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a) {
     if (gl_compile([=] { glBlendColor(r, g, b, a); })) return;
     const float c[4] = {r, g, b, a};
-    for (int i = 0; i < 4; ++i) ctx().blend_color[i] = c[i] > 0.0f ? (c[i] < 1.0f ? c[i] : 1.0f) : 0.0f;
+    for (int i = 0; i < 4; ++i) ctx().blend_color[i] = c[i]; // clamped when used with fixed-point buffers
 }
 
 void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {

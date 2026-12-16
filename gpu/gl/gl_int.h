@@ -342,6 +342,8 @@ struct GlFbView {
     GLenum   color_base;                         // GL_NONE without colour buffer
     bool     depth, stencil, zs_24s8;            // zs_24s8: the depth buffer has stencil bits
     abi::PipeFmt zs_fmt;
+    abi::PipeFmt color_fmt;                      // of the first colour buffer
+    bool     any_float;                          // a colour buffer has floating-point components
     uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
     GLenum   bases[kMaxDrawBuffers];
     uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
@@ -410,6 +412,7 @@ struct SavedAttrib {
     // GL_COLOR_BUFFER_BIT
     GlBlendState blending; // GL_ENABLE_BIT takes the enables
     GLenum alpha_func, draw_bufs[kMaxDrawBuffers], logic_op;
+    GLenum clamp_color[3]; // the vertex mode belongs to GL_LIGHTING_BIT
     float alpha_ref, blend_color[4], clear_color[4];
     uint32_t clear_rgb;
     float clear_accum[4]; // GL_ACCUM_BUFFER_BIT
@@ -532,6 +535,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     // Pipeline state
     ViewportState vp;
     uint32_t  clear_rgb;
+    GLenum    clamp_color[3]; // GL_CLAMP_VERTEX_COLOR, _FRAGMENT_COLOR, _READ_COLOR
     float     clear_color[4], clear_depth;
     uint16_t  clear_z16;
     bool      depth_test, depth_write, cull_en;
@@ -1048,6 +1052,12 @@ inline abi::PipeFmt window_zs_fmt(const GlContext& g) {
 }
 inline abi::PipeFmt active_zs_fmt(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_fmt : window_zs_fmt(g); }
 inline abi::PipeFmt read_zs_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.zs_fmt : window_zs_fmt(g); }
+// Colour clamping (GL 3.0 sections 2.14.6, 3.8, 4.3.2): GL_FIXED_ONLY clamps while all colour buffers are fixed point
+inline bool draw_float(const GlContext& g) { return g.bound_fbo && g.dfb.any_float; }
+inline bool clamp_on(GLenum mode, bool any_float) { return mode == GL_TRUE || (mode == GL_FIXED_ONLY && !any_float); }
+inline bool vertex_clamp(const GlContext& g) { return clamp_on(g.clamp_color[0], draw_float(g)); }
+inline bool fragment_clamp(const GlContext& g) { return clamp_on(g.clamp_color[1], draw_float(g)); }
+inline bool read_clamp(const GlContext& g) { return clamp_on(g.clamp_color[2], g.read_fbo && g.rfb.any_float); }
 inline bool read_has_depth(const GlContext& g) { return g.read_fbo ? g.rfb.depth : g.z_bo != 0u; }
 inline bool read_has_stencil(const GlContext& g) {
     return g.read_fbo ? g.rfb.stencil && g.rfb.zs_24s8 : g.z_bo != 0u && g.z_is_24s8;
@@ -1257,7 +1267,9 @@ bool px_valid(GLenum format, GLenum type);
 GLenum px_error(GLenum format, GLenum type);
 size_t px_bytes(GLenum format, GLenum type);
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
-void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false);
+// clamp: colours to [0, 1] for floating-point types too
+void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false, bool clamp = true);
+bool px_plain(); // no pixel transfer operation changes colours
 // Depth and stencil of one texel; double holds 24-bit unorm and float depth exactly
 struct DsTexel {
     double   z;
@@ -1268,7 +1280,19 @@ abi::PipeFmt ds_fmt(GLenum ifmt);
 inline bool fmt_is_ds(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
 }
-inline uint32_t fmt_words(abi::PipeFmt f) { return f == abi::PipeFmt::kZ32FloatS8X24Uint ? 2u : 1u; }
+// Storage of colour images: 8 bits per component, or half / float RGBA for the GL_ARB_texture_float formats
+constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm;
+abi::PipeFmt color_fmt(GLenum ifmt);
+GLint color_fmt_bits(abi::PipeFmt f);
+inline bool fmt_is_float(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kR32G32B32A32Float;
+}
+inline uint32_t fmt_words(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kR32G32B32A32Float ? 4u
+         : f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kZ32FloatS8X24Uint ? 2u : 1u;
+}
+void color_load(abi::PipeFmt f, const uint32_t* p, float v[4]);
+void color_store(abi::PipeFmt f, uint32_t* p, const float v[4]);
 inline GLint ds_depth_bits(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ32FloatS8X24Uint ? 32 : f == abi::PipeFmt::kZ16Unorm ? 16 : 24;
 }
@@ -1281,8 +1305,11 @@ GLenum base_internal_format(GLint internalformat);
 bool generic_compressed(GLenum ifmt); // glTexImage stores these formats uncompressed
 // Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images
 inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
+inline abi::PipeFmt image_fmt(GLenum base, GLenum ifmt) { return depth_base(base) ? ds_fmt(ifmt) : color_fmt(ifmt); }
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
 void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out);
+// As px_texels into texels of a floating-point storage format
+void px_texels_float(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, abi::PipeFmt fmt, uint32_t* out);
 uint32_t px_index(GLenum type, const void* src);
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store);
 
@@ -1294,6 +1321,7 @@ struct PlainTransfer {
     float    scale[4], bias[4], dscale, dbias;
     int32_t  shift, offset;
     bool     map_c, map_s;
+    GLenum   clamp;
     PlainTransfer();
     ~PlainTransfer();
 };
@@ -1306,6 +1334,6 @@ void accum_clear(); // glClear(GL_ACCUM_BUFFER_BIT) of the window's accumulation
 enum class PixDraw : uint32_t { kColor, kDepth, kStencil, kBitmap, kRaw, kDepthDirect }; // direct: no fragment operations
 // Depth texels are 24-bit unorm, or floats for a float depth buffer
 bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
-                     float y1);
+                     float y1, abi::PipeFmt fmt = kColorFmt);
 
 } // namespace glint

@@ -14,14 +14,12 @@ namespace glint {
 
 namespace {
 
-constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm;
-
-// Zeroed render target; float depth is stored as a single-level pipe texture
+// Zeroed render target; float colour and depth are stored as single-level pipe textures
 uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     r.width = w, r.height = h;
-    if (fmt == abi::PipeFmt::kZ32FloatS8X24Uint) {
+    if (fmt_words(fmt) > 1u) {
         r.flags = abi::kGemFlagTexture, r.fmt = static_cast<uint32_t>(fmt), r.levels = r.depth = 1u;
         r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     } else {
@@ -125,6 +123,9 @@ GLenum rb_base(GLenum f) {
     case GL_STENCIL_INDEX16:
         return GL_STENCIL_INDEX;
     case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8: return GL_DEPTH_STENCIL;
+    case GL_RGBA16F: case GL_RGBA32F: case GL_RGB16F: case GL_RGB32F: case GL_ALPHA16F_ARB: case GL_ALPHA32F_ARB:
+    case GL_LUMINANCE16F_ARB: case GL_LUMINANCE32F_ARB: case GL_LUMINANCE_ALPHA16F_ARB: case GL_LUMINANCE_ALPHA32F_ARB:
+    case GL_INTENSITY16F_ARB: case GL_INTENSITY32F_ARB: case GL_R16F: case GL_R32F: case GL_RG16F: case GL_RG32F:
     case GL_DEPTH_COMPONENT32F: case GL_DEPTH32F_STENCIL8: return base_internal_format(static_cast<GLint>(f));
     default: return GL_NONE;
     }
@@ -134,13 +135,14 @@ GLenum rb_base(GLenum f) {
 bool zs_packed(const GlContext& g) { return g.glsl || (g.caps & abi::kDrmCapDepth24); }
 
 // Colour channel sizes of a base format (R, G, B, A)
-void color_bits(GLenum base, GLint out[4]) {
+void color_bits(GLenum base, abi::PipeFmt fmt, GLint out[4]) {
+    const GLint n = color_fmt_bits(fmt);
     const bool rgb = base == GL_RGB || base == GL_RGBA;
     const bool lum = base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
-    out[0] = rgb || lum || base == GL_RED || base == GL_RG ? 8 : 0;
-    out[1] = rgb || base == GL_RG ? 8 : 0;
-    out[2] = rgb ? 8 : 0;
-    out[3] = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ? 8 : 0;
+    out[0] = rgb || lum || base == GL_RED || base == GL_RG ? n : 0;
+    out[1] = rgb || base == GL_RG ? n : 0;
+    out[2] = rgb ? n : 0;
+    out[3] = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ? n : 0;
 }
 
 uint32_t level_dim(uint32_t d, uint32_t level) { return d >> level ? d >> level : 1u; }
@@ -179,7 +181,7 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     im.base = comp_find(*t, a.level, face) ? GL_NONE : t->base_fmt;
     const GlTexRt* rt = find_rt(g, a.name, a.level, a.layer);
     im.rows = rt && rt->width == im.w && rt->height == im.h ? rt->rows : im.h;
-    im.fmt = depth_base(im.base) ? ds_fmt(t->ifmt) : kColorFmt;
+    im.fmt = image_fmt(t->base_fmt, face < kCubeFaces ? t->face_ifmt[face] : t->ifmt);
     return true;
 }
 
@@ -281,7 +283,7 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
     flush_tris();
     const uint32_t w = rt.width, h = rt.height, rows = rt.rows;
     const bool pipe_only = tex_pipe_primary(t) && rt.level < t.pipe_levels;
-    if (t.gem_handle && (rt.level == 0u || t.gem_mips) && !pipe_only && !fmt_is_ds(rt.fmt)) {
+    if (t.gem_handle && (rt.level == 0u || t.gem_mips) && !pipe_only && rt.fmt == kColorFmt) {
         cs_reserve(44u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexCopy, 11u));
         cs_push(t.gem_handle);
@@ -390,12 +392,13 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
         if (k == kMaxDrawBuffers) continue;
         const GlAttach& c = f.att[kAttColor + k];
         if (c.type == GL_NONE || !att_image(g, c, im)) continue;
-        const uint32_t h = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h, v.height, kColorFmt);
+        const uint32_t h = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h, v.height, im.fmt);
         if (draw && c.type == GL_TEXTURE)
             if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
         v.colors[i] = h, v.bases[i] = im.base;
+        v.any_float |= h && fmt_is_float(im.fmt);
         if (h) v.ncolors = i + 1u;
-        if (!v.color) v.color = h, v.color_base = im.base;
+        if (!v.color) v.color = h, v.color_base = im.base, v.color_fmt = im.fmt;
     }
     for (uint32_t i = kAttDepth; i < kAttCount; ++i) {
         const GlAttach& a = f.att[i];
@@ -737,6 +740,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     const GlFbo* f = bound_fbo(g, target);
     GLenum type = GL_NONE, base = GL_NONE, face_tgt = GL_NONE;
     GLint name = 0, level = 0, layer = 0, depth = 0, stencil = 0;
+    abi::PipeFmt cfmt = kColorFmt;
     if (!f) {
         // Window-system framebuffer (GL 3.0 section 6.1.13)
         if (attachment == GL_FRONT || attachment == GL_BACK || attachment == GL_FRONT_LEFT ||
@@ -763,6 +767,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
         Image im{};
         if (type != GL_NONE && att_image(g, a, im)) {
             base = color_base(im.base) ? im.base : GL_NONE;
+            if (base != GL_NONE) cfmt = im.fmt;
             if (i >= kAttDepth) {
                 depth = im.base == GL_DEPTH_COMPONENT || im.base == GL_DEPTH_STENCIL ? ds_depth_bits(im.fmt) : 0;
                 stencil = im.base == GL_STENCIL_INDEX || im.base == GL_DEPTH_STENCIL ? 8 : 0;
@@ -770,7 +775,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
         }
     }
     GLint bits[4] = {};
-    color_bits(base, bits);
+    color_bits(base, cfmt, bits);
     if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) { *params = static_cast<GLint>(type); return; }
     if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME && type != GL_FRAMEBUFFER_DEFAULT) { *params = name; return; }
     if (type == GL_NONE) return set_err(GL_INVALID_OPERATION);
@@ -792,7 +797,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     case GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE: *params = depth; return;
     case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE: *params = stencil; return;
     case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
-        *params = static_cast<GLint>(depth == 32 ? GL_FLOAT : base != GL_NONE || depth ? GL_UNSIGNED_NORMALIZED
+        *params = static_cast<GLint>(depth == 32 || fmt_is_float(cfmt) ? GL_FLOAT : base != GL_NONE || depth ? GL_UNSIGNED_NORMALIZED
                                                                                      : GL_UNSIGNED_INT);
         return;
     case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: *params = static_cast<GLint>(GL_LINEAR); return;
@@ -854,7 +859,7 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
     if (w && h) {
         const bool zs = !color_base(base);
-        r->fmt = !zs ? kColorFmt : zs_packed(g) ? ds_fmt(internalformat) : abi::PipeFmt::kZ16Unorm;
+        r->fmt = !zs ? color_fmt(internalformat) : zs_packed(g) ? ds_fmt(internalformat) : abi::PipeFmt::kZ16Unorm;
         r->handle = gem_new(w, h, r->fmt);
         if (!r->handle) return set_err(GL_OUT_OF_MEMORY);
         r->width = w, r->height = r->rows = h;
@@ -869,7 +874,7 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
             cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClearDepth, 3u));
             cs_push(r->handle);
             cs_push(0xffffu);
-        } else if (!zs) {
+        } else if (r->fmt == kColorFmt) {
             cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
             cs_push(r->handle);
             cs_push(base == GL_RGB || base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_RED || base == GL_RG
@@ -891,7 +896,7 @@ void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params) {
     GlRbo* r = bound_rbo(target);
     if (!r || !params) return;
     GLint bits[4] = {};
-    color_bits(r->handle ? r->base : GL_NONE, bits);
+    color_bits(r->handle ? r->base : GL_NONE, r->fmt, bits);
     const bool depth = r->handle && (r->base == GL_DEPTH_COMPONENT || r->base == GL_DEPTH_STENCIL);
     const bool stencil = r->handle && (r->base == GL_STENCIL_INDEX || r->base == GL_DEPTH_STENCIL);
     switch (pname) {
@@ -969,16 +974,16 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
 
 // Texel of a texture image of the given base format into a client pixel. Components the base format lacks read as 0,
 // alpha as 1 (GL 2.1 table 6.1)
-static void pack_tex_texel(GLenum base, uint32_t p, GLenum format, GLenum type, uint8_t* o) {
-    constexpr float k = 1.0f / 255.0f;
-    float v[4] = {((p >> 16) & 0xffu) * k, ((p >> 8) & 0xffu) * k, (p & 0xffu) * k, (p >> 24) * k};
+static void pack_tex_texel(GLenum base, abi::PipeFmt fmt, const uint32_t* p, GLenum format, GLenum type, uint8_t* o) {
+    float v[4];
+    color_load(fmt, p, v);
     if (base == GL_LUMINANCE || base == GL_INTENSITY) v[1] = v[2] = 0.0f, v[3] = 1.0f;
     else if (base == GL_LUMINANCE_ALPHA) v[1] = v[2] = 0.0f;
     else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
     else if (base == GL_RGB) v[3] = 1.0f;
     else if (base == GL_RED) v[1] = v[2] = 0.0f, v[3] = 1.0f;
     else if (base == GL_RG) v[2] = 0.0f, v[3] = 1.0f;
-    px_pack(format, type, v, o, true);
+    px_pack(format, type, v, o, true, !fmt_is_float(fmt));
 }
 
 static void pack_ds_texel(const DsTexel& t, GLenum format, GLenum type, uint8_t* o) {
@@ -1000,7 +1005,7 @@ static void read_comp_image(const GlCompImage& im, GLenum format, GLenum type, v
         const GLenum base = base_internal_format(static_cast<GLint>(im.ifmt));
         for (uint32_t y = 0; y < im.h; ++y)
             for (uint32_t x = 0; x < im.w; ++x)
-                pack_tex_texel(base, px[size_t{y} * im.w + x], format, type, dst + y * stride + x * bpp);
+                pack_tex_texel(base, kColorFmt, &px[size_t{y} * im.w + x], format, type, dst + y * stride + x * bpp);
     }
     px.release();
     px_buffer_written();
@@ -1054,8 +1059,8 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
     flush_tris();
     tex_resolve(t);
     const bool depth = depth_base(t.base_fmt);
-    const abi::PipeFmt fmt = depth ? ds_fmt(t.ifmt) : kColorFmt;
-    // Level source bottom-up: a scratch copy of the pipe level (BGRA or a depth format), else the fixed-function BO
+    const abi::PipeFmt fmt = image_fmt(t.base_fmt, z < kCubeFaces && t.target == GL_TEXTURE_CUBE_MAP ? t.face_ifmt[z] : t.ifmt);
+    // Level source bottom-up: a scratch copy of the pipe level in its storage format, else the fixed-function BO
     uint32_t src = t.gem_handle, src_level = level, tmp = 0u;
     if (g.glsl && t.pipe_handle) {
         if (t.pipe_stale) tex_pipe_refresh(t);
@@ -1077,7 +1082,7 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
             uint8_t* o = dst + (g.pack_skip_rows + tile.y + r) * stride + (g.pack_skip_px + tile.x) * bpp;
             for (uint32_t c = 0; c < tile.w; ++c, o += bpp) {
                 if (depth) pack_ds_texel(ds_load(fmt, row + size_t{c} * words), format, type, o);
-                else pack_tex_texel(base, row[c], format, type, o);
+                else pack_tex_texel(base, fmt, row + size_t{c} * words, format, type, o);
             }
         }
     if (tmp) gem_free(tmp);
