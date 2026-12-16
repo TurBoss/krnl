@@ -1119,7 +1119,32 @@ Tested in QEMU:
 
 Not scaled yet:
 - One kernel lock serializes all system calls.
-- A process has 1 GiB of address space on 64-bit CPUs, whatever the RAM.
+- A process has 1 GiB of address space on x86_64, aarch64, riscv64 and ppc64, whatever the RAM, and 4 MiB on ppc, sparc64 and mips64.
 - The I/O APIC driver handles 24 lines. MSI needs APIC ids up to 254.
 - Number of ISA devices, boot modules, partitions per disk and kpfs inodes.
 - ppc, ppc64 and sparc64 use a fixed RAM size instead of asking the firmware.
+
+## 38. User Threads
+
+- **Processes and threads** (`kern/main.cc`): the first thread's `Task` is the leader and has the state of the process: address space, open files, working directory, environment, namespace, signal handlers, alarm and exit code (`process_of(t)`). `Task::pid` is the same for all threads. Services, shared memory and devices belong to the process.
+- **End of a process**: `kExit`, a fault or a fatal signal in any thread ends all of them. Their memory is released once no CPU runs one of them any more (`begin_exit`, `finish_exit`). `kThreadExit` ends only the caller. It sets a word to 0 and wakes the threads waiting there, so a join is a futex wait and the stack can be freed right after it.
+- **`fork`** copies the calling thread alone. **`exec`** ends the other threads, and the process keeps its id.
+- **Page faults**: two threads can fault on one page at the same time. The second one repeats its access (`fault_was_raced`). `kProtect` without access rights makes untouched demand-zero pages inaccessible; the guard page below a stack is such a page.
+- **Thread-local storage**: `kSetTls` and `kThreadSpawn` set the register that the ABI defines. The kernel keeps it per thread.
+
+  | Arch | Register | Layout |
+  |---|---|---|
+  | x86_64 | FS base (MSR) | data below the thread pointer |
+  | x86 | `%gs`, GDT entry per CPU | data below |
+  | sparc64 | `%g7` | data below |
+  | aarch64 | `TPIDR_EL0` | data above, after 64 bytes |
+  | riscv64 | `tp` | data above |
+  | ppc, ppc64 | `r2`, `r13` | data above, pointer 0x7000 further |
+  | mips64 | `rdhwr $29`, emulated | data above, pointer 0x7000 further |
+
+  Programs are static and use the local-exec model. The linker scripts align the initial data to 64 bytes, the largest alignment of a thread-local variable.
+- **libc** (`user/libc/pthread.cc`, `internal.h`): each thread has a control block above its stack with its own `IoRing`, so system calls of different threads need no lock. `errno` and the buffers shared with servers are per thread. Heap, descriptor table, streams, environment, exit handlers and the positions of regular files have locks, which `fork` takes, so the child can use all of them.
+- **pthreads**: create, join, detach, exit, cleanup handlers, keys, once, `atfork`, mutexes (normal, recursive, error checking, timed), condition variables with either clock, read-write locks, barriers, spin locks and semaphores. Uncontended locks make no system call. A stack has 256 KiB by default, 64 KiB on ppc, sparc64 and mips64, allocated on first use.
+- **Not there**: `pthread_cancel`, signal masks per thread, locks shared between processes (`ENOTSUP`), priorities. `std::thread` is missing in the C++ library. The FPU state is not saved on ppc64 and sparc64, as for processes.
+- **Clock**: `CLOCK_REALTIME` is the uptime plus an offset taken from the hardware clock, so it runs evenly and can be up to a second off. Before, its seconds and fractions came from two clocks. `gettimeofday` returns this time instead of the uptime.
+- `threadtest` checks all this in the boot test (`pthreads OK`), including the overflow of a stack, `fork` while other threads use the heap, and `exec` from a thread.

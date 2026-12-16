@@ -3,6 +3,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "../libc/lock.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cxxabi.h>
@@ -129,26 +131,26 @@ unsigned int __cxa_uncaught_exceptions() noexcept { return 0; }
     std::terminate();
 }
 
+// The compiler reads the first byte: 1 once the object is there. The second word is the lock of its initialization.
+static krnl_libc::Lock& guard_lock(long long* guard) {
+    return *reinterpret_cast<krnl_libc::Lock*>(reinterpret_cast<unsigned char*>(guard) + 4);
+}
+
 int __cxa_guard_acquire(long long* guard) {
-    unsigned char* byte = reinterpret_cast<unsigned char*>(guard);
-    if (__atomic_load_n(byte, __ATOMIC_ACQUIRE) != 0) return 0;
-    unsigned char expected = 0;
-    while (!__atomic_compare_exchange_n(byte, &expected, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        if (expected == 1) return 0;
-        expected = 0;
-    }
-    return 1;
+    auto* done = reinterpret_cast<unsigned char*>(guard);
+    if (__atomic_load_n(done, __ATOMIC_ACQUIRE)) return 0;
+    guard_lock(guard).lock();
+    if (!__atomic_load_n(done, __ATOMIC_ACQUIRE)) return 1; // held until release or abort
+    guard_lock(guard).unlock();
+    return 0;
 }
 
 void __cxa_guard_release(long long* guard) {
-    unsigned char* byte = reinterpret_cast<unsigned char*>(guard);
-    __atomic_store_n(byte, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(reinterpret_cast<unsigned char*>(guard), 1, __ATOMIC_RELEASE);
+    guard_lock(guard).unlock();
 }
 
-void __cxa_guard_abort(long long* guard) {
-    unsigned char* byte = reinterpret_cast<unsigned char*>(guard);
-    __atomic_store_n(byte, 0, __ATOMIC_RELEASE);
-}
+void __cxa_guard_abort(long long* guard) { guard_lock(guard).unlock(); }
 
 void* __dynamic_cast(const void*, const __class_type_info*, const __class_type_info*, std::ptrdiff_t) {
     return nullptr;

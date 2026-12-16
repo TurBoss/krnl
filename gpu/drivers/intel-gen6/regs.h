@@ -19,6 +19,9 @@ inline constexpr uint32_t kGdrst = 0x941c, kGfxFlushCntl = 0x101008, kStolenRese
 inline constexpr uint32_t kRpnSwReq = 0xa008, kRpDownTimeout = 0xa010, kRpIntLimits = 0xa014, kRpControl = 0xa024;
 inline constexpr uint32_t kRpIdleHyst = 0xa070, kRcControl = 0xa090, kRpStat = 0xa01c, kRpStateCap = 0x145998;
 
+// Fences that show a tiled surface linear in the aperture, 8 bytes each
+inline constexpr uint32_t kFenceLo = 0x100000, kFenceHi = 0x100004, kFenceValid = 1, kFenceTileY = 2;
+
 // Engines, relative to the ring base
 inline constexpr uint32_t kRcsBase = 0x2000, kBcsBase = 0x22000;
 inline constexpr uint32_t kRingTail = 0x30, kRingHead = 0x34, kRingStart = 0x38, kRingCtl = 0x3c;
@@ -52,6 +55,7 @@ inline constexpr uint32_t kCurMode64Argb = 0x27, kCurGamma = 1u << 26, kCurCsc =
 inline constexpr uint32_t kWm0A = 0x45100, kWm0B = 0x45104, kWm0C = 0x45200, kWmLp1 = 0x45108, kWmLpEnable = 1u << 31;
 inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfStride = 0x800;
 inline constexpr uint32_t kPfEnable = 1u << 31, kPfMedium = 1u << 23;
+inline constexpr uint32_t kDpfcCtl = 0x43208, kDpfcStride = 0x40, kDpfcEnable = 1u << 31;
 inline constexpr uint32_t kIpsCtl = 0x43408, kIpsEnable = 1u << 31;
 inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404;
 

@@ -12,9 +12,9 @@ namespace fb {
 namespace gen6 {
 namespace {
 
-// include/drm/intel/pciids.h: Sandy Bridge desktop GT2 and INTEL_HSW_IDS without pre-production parts
+// include/drm/intel/pciids.h: Sandy Bridge GT2 and INTEL_HSW_IDS without pre-production parts
 constexpr Chip kChips[] = {
-    {0x0112, 60, 2, "snb gt2"},
+    {0x0112, 60, 2, "snb gt2"}, {0x0116, 60, 2, "snb mobile gt2"}, {0x0126, 60, 2, "snb mobile gt2"},
     {0x0402, 75, 1, "hsw gt1"}, {0x0406, 75, 1, "hsw gt1"}, {0x040a, 75, 1, "hsw gt1"},
     {0x0412, 75, 2, "hsw gt2"}, {0x0416, 75, 2, "hsw gt2"}, {0x041a, 75, 2, "hsw gt2"}, {0x041e, 75, 2, "hsw gt2"},
     {0x0422, 75, 3, "hsw gt3"}, {0x0426, 75, 3, "hsw gt3"}, {0x042a, 75, 3, "hsw gt3"},
@@ -67,7 +67,7 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
         !pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
     d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
     d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
-    return d.snb() || display_init(d);
+    return d.snb() ? display_make_linear(d, fb) : display_init(d);
 }
 
 } // namespace

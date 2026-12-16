@@ -101,6 +101,7 @@ bool blt_init(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
+bool display_make_linear(Device& d, uint32_t fb);
 bool display_init(Device& d);
 
 } // namespace fb::gen6
