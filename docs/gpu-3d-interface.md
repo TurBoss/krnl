@@ -89,6 +89,28 @@ offset of 1/8), the address of a tiled pixel seen by the CPU, the bit order of t
 textures and cube maps, whether writing the address of a texture again is enough to drop it from the cache, anisotropic
 filters, 2D coordinates beyond the pitch for surfaces not aligned to 1 KiB, and targets with a depth buffer only.
 
+## Intel i915, i945, G33, Pineview
+
+`state.h` makes the commands of a draw in groups, `driver.cc` sends the groups that changed and the vertices through the
+ring. The texture environments, colour sum and fog become a pixel shader; four units keep it inside the 64 arithmetic
+instructions. The chips do all of GL 1.3 and 3D textures, textures of any size, separate alpha blending and stencil state for
+back faces. They lack GL_CLAMP with a linear filter, borders of 3D textures and cube maps, and polygon stipples that do not
+repeat in 4x4 pixels. Filters stop at the edges of cube map faces. Depth textures would be possible and are not offered.
+
+The i915 and the later chips place the levels of textures differently; that of the i915 has no place for the levels of
+compressed cube maps below 4x4 texels, which take the last one above. Buffers are linear, with rows of whole 64 bytes.
+Clears are rectangles of the 3D engine.
+
+Tested on a model of the chips only, for the layouts of the i915 and the i945. Not certain are: colours and fog that are
+linear on the screen, the row order of the stipple, linear depth buffers (Mesa tiles them), targets at any level of a
+texture, 3D textures less than four texels wide and compressed cube maps less than four texels wide on the i915, overlapping
+2D copies, anisotropic filters, and where magnification ends with different filters. On the G33 and Pineview the
+address of the status page has to be one of the graphics memory according to Linux; the driver still writes a physical
+one, so waiting for the GPU may not work there.
+
+The triangle commands of this driver have wrong encodings in many places (vertex format, stencil, scissor, samplers, shader
+instructions). They are not corrected, as step 5 removes them.
+
 ## Drivers
 
 | Drivers | Change |
@@ -104,7 +126,7 @@ amd-r300, amd-r600 and intel-i965 have programmable hardware and can get shaders
 1. [x] State commands, caps, T&L layer with host tests against the software pipe
 2. [x] matrox-mga, host-tested only; the old hooks stay until step 5
 3. [ ] libGL sends the fixed-function state, its CPU vertex path and the second copy of textures are removed
-4. [ ] The other fixed-function drivers: ati-radeon done, host-tested only
+4. [ ] The other fixed-function drivers: ati-radeon and intel-i915 done, host-tested only
 5. [ ] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
@@ -118,3 +140,8 @@ Before and after: Quake timedemo on every card at hand, gltest, glsuite.
   register definitions are understood as the card does them.
 - `gpu/drivers/ati-radeon/test/run_radeon.sh`: the same for the Radeon, with and without the ring, on the three chips. The
   model also reports work that does not wait for what is in a cache: 2D operations, texture reads and CPU reads.
+- `gpu/drivers/intel-i915/test/run_i915.sh`: the same for Intel Gen3. The model runs the pixel shaders and has the texture
+  layouts of Mesa.
+
+The tests of the Radeon and Intel drivers share `gpu/drivers/common/test/fixed_driver.h`: random state, textures and
+triangles chosen by the caps of the driver. A driver adds a model of its card.
