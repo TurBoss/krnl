@@ -6,7 +6,7 @@
 # usage: piglit-list.sh <piglit src> <build piglit dir with tests.tsv> [bin prefix on the target] > list.txt
 #   Each line is "label<TAB>command". A binary piglit runs once keeps its name as label; one run with several
 #   argument sets gets "name@args" per run. Binaries piglit does not list run plainly. Multisample variants
-#   (-samples=N) are left out, and -fbo is dropped unless FBO=1 (window rendering as in earlier lists).
+#   (-samples=N) and shader_runner are left out, and -fbo is dropped unless FBO=1 (window rendering as in earlier lists).
 set -eu
 src=$1 out=$2 bin=${3:-/nfs/TWO/x86/piglit/bin}
 cmds=$(mktemp "${TMPDIR:-$out}/cmds.XXXXXX")
@@ -36,6 +36,8 @@ done | awk -F'\t' -v bin="$bin" -v cmds="$cmds" -v fbo="${FBO:-0}" '
     END {
         for (j = 1; j <= n; ++j) {
             k = order[j]
+            # shader_runner only runs .shader_test files, which the shader profile lists, not opengl.py
+            if (k ~ /shader_runner$/) continue
             if (!(k in runs)) { printf "%s\t%s/%s -auto\n", k, bin, k; continue }
             m = split(runs[k], a, "\n")
             for (r = 1; r < m; ++r) {
