@@ -1,0 +1,188 @@
+// What a debugger has to know about instructions: breakpoints, and where the next one is
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "libdbg/dbg.h"
+
+namespace dbg {
+
+// The breakpoint instruction in memory order
+#if defined(__x86_64__) || defined(__i386__)
+inline constexpr uint8_t kBreak[] = {0xCC};             // int3
+#elif defined(__aarch64__)
+inline constexpr uint8_t kBreak[] = {0, 0, 0x20, 0xD4}; // brk #0
+#elif defined(__riscv)
+inline constexpr uint8_t kBreak[] = {0x02, 0x90};       // c.ebreak, also fits below a 2-byte instruction
+#elif defined(__powerpc__)
+inline constexpr uint8_t kBreak[] = {0x7F, 0xE0, 0, 8}; // trap
+#elif defined(__mips__)
+inline constexpr uint8_t kBreak[] = {0, 0, 0, 0x0D};    // break
+#elif defined(__sparc__)
+inline constexpr uint8_t kBreak[] = {0x91, 0xD0, 0x20, 1}; // ta 1
+#endif
+
+#if defined(__x86_64__) || defined(__i386__)
+inline constexpr uint32_t kInsnAlign = 1;
+#elif defined(__riscv)
+inline constexpr uint32_t kInsnAlign = 2;
+#else
+inline constexpr uint32_t kInsnAlign = 4;
+#endif
+
+// Without a trap flag in the CPU, stepping needs breakpoints at all places the instruction can lead to.
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__)
+inline constexpr bool kStepsInHardware = false;
+#else
+inline constexpr bool kStepsInHardware = true;
+#endif
+
+inline int64_t sign_extend(uint64_t v, unsigned bits) {
+    return static_cast<int64_t>(v << (64u - bits)) >> (64u - bits);
+}
+
+// Where an instruction leads to. next = 0: never to the one behind it.
+struct Flow {
+    uint64_t next = 0, target = 0;
+    bool locks = false, stores = false; // load-reserved, store-conditional
+};
+
+// Length of a breakpoint instruction that is part of the program at code, otherwise 0.
+inline uint32_t break_length([[maybe_unused]] const uint8_t* code) {
+#if defined(__x86_64__) || defined(__i386__)
+    return code[0] == 0xCC ? 1u : 0u;
+#elif defined(__riscv)
+    if (code[0] == 0x02 && code[1] == 0x90) return 2;
+    return code[0] == 0x73 && code[1] == 0 && code[2] == 0x10 && code[3] == 0 ? 4u : 0u;
+#else
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+#if defined(__aarch64__)
+    return (w & 0xFFE0001Fu) == 0xD4200000u ? 4u : 0u;
+#elif defined(__powerpc__)
+    return w == 0x7FE00008u ? 4u : 0u;
+#elif defined(__mips__)
+    return (w & 0xFC00003Fu) == 0x0000000Du ? 4u : 0u;
+#else
+    return w == 0x91D02001u ? 4u : 0u;
+#endif
+#endif
+}
+
+#if defined(__riscv)
+
+// regs: x0..x31
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    if ((w & 3u) != 3u) {
+        Flow f{pc + 2u};
+        const uint32_t op = (w >> 13 & 7u) << 2 | (w & 3u), rs1 = w >> 7 & 31u;
+        auto bit = [&](unsigned from, unsigned to) { return static_cast<uint64_t>(w >> from & 1u) << to; };
+        if (op == (5u << 2 | 1u)) { // c.j
+            const uint64_t off = bit(12, 11) | bit(11, 4) | bit(10, 9) | bit(9, 8) | bit(8, 10) | bit(7, 6) | bit(6, 7) |
+                                 static_cast<uint64_t>(w >> 3 & 7u) << 1 | bit(2, 5);
+            f.next = 0, f.target = pc + static_cast<uint64_t>(sign_extend(off, 12));
+        } else if (op == (6u << 2 | 1u) || op == (7u << 2 | 1u)) { // c.beqz, c.bnez
+            const uint64_t off = bit(12, 8) | static_cast<uint64_t>(w >> 10 & 3u) << 3 | static_cast<uint64_t>(w >> 5 & 3u) << 6 |
+                                 static_cast<uint64_t>(w >> 3 & 3u) << 1 | bit(2, 5);
+            f.target = pc + static_cast<uint64_t>(sign_extend(off, 9));
+        } else if (op == (4u << 2 | 2u) && (w >> 2 & 31u) == 0 && rs1 != 0) { // c.jr, c.jalr
+            f.next = 0, f.target = regs[rs1] & ~uint64_t{1};
+        }
+        return f;
+    }
+    Flow f{pc + 4u};
+    const uint32_t op = w & 0x7Fu, rs1 = w >> 15 & 31u;
+    if (op == 0x6Fu) { // jal
+        const uint64_t off = (w >> 31 & 1u) << 20 | (w >> 12 & 0xFFu) << 12 | (w >> 20 & 1u) << 11 | (w >> 21 & 0x3FFu) << 1;
+        f.next = 0, f.target = pc + static_cast<uint64_t>(sign_extend(off, 21));
+    } else if (op == 0x67u) { // jalr
+        f.next = 0, f.target = (regs[rs1] + static_cast<uint64_t>(sign_extend(w >> 20, 12))) & ~uint64_t{1};
+    } else if (op == 0x63u) { // branches
+        const uint64_t off = (w >> 31 & 1u) << 12 | (w >> 7 & 1u) << 11 | (w >> 25 & 0x3Fu) << 5 | (w >> 8 & 15u) << 1;
+        f.target = pc + static_cast<uint64_t>(sign_extend(off, 13));
+    } else if (op == 0x2Fu) {
+        f.locks = w >> 27 == 2u, f.stores = w >> 27 == 3u; // lr, sc
+    }
+    return f;
+}
+
+#elif defined(__mips__)
+
+// A branch executes together with the instruction in its delay slot. regs: $0..$31
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{pc + 4u};
+    const uint32_t op = w >> 26, rs = w >> 21 & 31u, rt = w >> 16 & 31u, fn = w & 63u;
+    if (op == 2 || op == 3) { // j, jal
+        f.next = 0, f.target = ((pc + 4u) & ~uint64_t{0xFFFFFFF}) | (w & 0x3FFFFFFu) << 2;
+    } else if (op == 0 && (fn == 8 || fn == 9)) { // jr, jalr
+        f.next = 0, f.target = regs[rs];
+    } else if ((op >= 4 && op <= 7) || (op >= 20 && op <= 23) || (op == 1 && (rt & 0xCu) == 0) || (op == 17 && rs == 8)) {
+        f.next = pc + 8u, f.target = pc + 4u + static_cast<uint64_t>(sign_extend(w & 0xFFFFu, 16)) * 4u;
+    }
+    f.locks = op == 48 || op == 52, f.stores = op == 56 || op == 60; // ll, lld, sc, scd
+    return f;
+}
+
+#elif defined(__sparc__)
+
+// The CPU knows the next address already; only branches that annul their delay slot lead elsewhere. npc = regs[0]
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{regs[0]};
+    const uint32_t kind = w >> 22 & 7u;
+    if (w >> 30 != 0 || (w >> 29 & 1u) == 0 || (kind != 1 && kind != 2 && kind != 3 && kind != 5 && kind != 6)) return f;
+    if (kind == 3 || (w >> 25 & 7u) != 0) { // conditional: the slot is executed if the branch is taken
+        f.target = regs[0] + 4u;
+        return f;
+    }
+    f.next = 0, f.target = regs[0] + 4u; // never
+    if (w >> 28 & 1u) f.target = pc + static_cast<uint64_t>((kind & 3u) == 2u ? sign_extend(w & 0x3FFFFFu, 22) : sign_extend(w & 0x7FFFFu, 19)) * 4u;
+    return f;
+}
+
+#elif defined(__aarch64__)
+
+// Enough to find the end of a load-exclusive sequence; other branches are stepped by the CPU.
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t*) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{pc + 4u};
+    const bool exclusive = (w & 0x3F800000u) == 0x08000000u && !((w >> 21 & 1u) != 0 && w >> 31 == 0); // not casp
+    f.locks = exclusive && (w >> 22 & 1u) != 0, f.stores = exclusive && !f.locks;
+    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) // b.cond, cbz, cbnz
+        f.target = pc + static_cast<uint64_t>(sign_extend(w >> 5 & 0x7FFFFu, 19)) * 4u;
+    else if ((w & 0x7E000000u) == 0x36000000u) // tbz, tbnz
+        f.target = pc + static_cast<uint64_t>(sign_extend(w >> 5 & 0x3FFFu, 14)) * 4u;
+    else if ((w & 0xFC000000u) == 0x14000000u) // b
+        f.next = 0, f.target = pc + static_cast<uint64_t>(sign_extend(w & 0x3FFFFFFu, 26)) * 4u;
+    return f;
+}
+
+#elif defined(__powerpc__)
+
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t*) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{pc + 4u};
+    const uint32_t op = w >> 26, fn = w >> 1 & 0x3FFu;
+    f.locks = op == 31 && (fn == 20 || fn == 84), f.stores = op == 31 && (fn == 150 || fn == 214); // lwarx, ldarx, stwcx., stdcx.
+    if ((op == 16 || op == 18) && (w & 2u) == 0) {
+        f.target = pc + static_cast<uint64_t>(op == 16 ? sign_extend(w & 0xFFFCu, 16) : sign_extend(w & 0x3FFFFFCu, 26));
+        if (op == 18) f.next = 0;
+    }
+    return f;
+}
+
+#else
+
+inline Flow decode(uint64_t pc, const uint8_t*, const uint64_t*) { return {pc + 1u}; }
+
+#endif
+
+} // namespace dbg

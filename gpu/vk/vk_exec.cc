@@ -681,8 +681,10 @@ struct Exec {
         if (lb->dynamic != 0xffffffffu && lb->dynamic + u.index < sb->ndyn) o += dyn[sb->dyn + lb->dynamic + u.index];
         const uint64_t avail = ds->buffer->size > ds->offset ? ds->buffer->size - ds->offset : 0;
         const uint64_t n = ds->range == VK_WHOLE_SIZE || ds->range > avail ? avail : ds->range;
+        const uint32_t r = d.phys->inst->conn.pipe.max_storage_range; // addressable bytes, 0: the whole range
+        const uint64_t lim = r ? r : 0xffffffffu;
         if (o > 0xffffffffu || !n) return false;
-        h = ds->buffer->mem->gem, off = static_cast<uint32_t>(o), size = static_cast<uint32_t>(n > 0xffffffffu ? 0xffffffffu : n);
+        h = ds->buffer->mem->gem, off = static_cast<uint32_t>(o), size = static_cast<uint32_t>(n > lim ? lim : n);
         mem = ds->buffer->mem;
         return true;
     }
@@ -859,7 +861,8 @@ struct Exec {
                                      static_cast<uint32_t>(sc.addressModeW), sc.minFilter == VK_FILTER_LINEAR ? 1u : 0u,
                                      sc.magFilter == VK_FILTER_LINEAR ? 1u : 0u,
                                      sc.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? 2u : 1u, f32_bits(sc.mipLodBias),
-                                     f32_bits(sc.minLod), f32_bits(sc.maxLod), 1u,
+                                     f32_bits(sc.minLod), f32_bits(sc.maxLod),
+                                     sc.anisotropyEnable ? static_cast<uint32_t>(sc.maxAnisotropy) : 1u,
                                      sc.compareEnable ? static_cast<uint32_t>(sc.compareOp) & 7u : abi::kPipeNone,
                                      f32_bits(border[0]), f32_bits(border[1]), f32_bits(border[2]), f32_bits(border[3]),
                                      sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u};

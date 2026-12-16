@@ -228,7 +228,7 @@ struct GlProxy {
 // Sampling state of a texture or sampler object (GL 2.1 table 3.19)
 struct GlSampling {
     GLenum wrap_s, wrap_t, wrap_r, min_filter, mag_filter, compare_mode, compare_func, srgb_decode;
-    float  border[4], min_lod, max_lod, lod_bias;
+    float  border[4], min_lod, max_lod, lod_bias, max_aniso;
     uint32_t border_int[4]; // for integer images
 };
 inline void init_sampling(GlSampling& s) {
@@ -236,7 +236,7 @@ inline void init_sampling(GlSampling& s) {
     s.wrap_s = s.wrap_t = s.wrap_r = GL_REPEAT;
     s.min_filter = GL_NEAREST_MIPMAP_LINEAR, s.mag_filter = GL_LINEAR;
     s.compare_mode = GL_NONE, s.compare_func = GL_LEQUAL, s.srgb_decode = GL_DECODE_EXT;
-    s.min_lod = -1000.0f, s.max_lod = 1000.0f;
+    s.min_lod = -1000.0f, s.max_lod = 1000.0f, s.max_aniso = 1.0f;
 }
 struct GlSampler : GlSampling {
     bool allocated;
@@ -1498,6 +1498,7 @@ void vao_release();
 const char* extension_string();
 uint32_t extension_count();
 const char* extension_name(uint32_t i); // null past the last one
+uint32_t max_aniso(); // of GL_EXT_texture_filter_anisotropic, 0 without it
 bool gl30(); // the device has everything OpenGL 3.0 requires
 bool gl31(); // and OpenGL 3.1
 bool gl32(); // and OpenGL 3.2

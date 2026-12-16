@@ -110,10 +110,6 @@ smooth line coverage (2) and shaders over the instruction limit after inlining (
 8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. A larger
 pool does not help, as the first texture grows with it; this needs buffers that are bound on demand.
 
-## Next: Sandy Bridge 3D
-
-The render engine starts and passes its self-test. The pipeline state for Gen6 is separate work.
-
 ## 3D on Sandy Bridge (`render_state60.cc`)
 
 `render_gen.cc` holds the limits of each generation (`HwCaps`) and calls the state packets through a `StateGen` table.
@@ -129,7 +125,36 @@ What differs from Gen7.5:
 - Textures use `VALIGN_2`, compressed ones, depth and layered targets `VALIGN_4`. Array layers are always `h0 + h1 + 11 *
   valign` rows apart.
 - Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
-- No geometry shaders, stream output or multisampling yet.
+- 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
+  Formats up to 64 bits a pixel and surfaces up to 4096×4094.
+- Render targets of 128 bits a pixel cannot be Y-tiled and stay linear, layered ones through a linear shadow.
+- `gather4` is only right for texels up to 32 bits. Texture gather becomes four samples in the shader.
+- Barycentrics at the centroid are invalid for unlit pixels; those take the values at the pixel centre, which
+  derivatives need.
+- Geometry shaders get the odd triangles of a strip as vertices i, i+1, i+2 and reorder them themselves. With adjacency
+  the parity comes from the primitive id, so primitive restart inside such strips is declined, as are geometry
+  shader invocations.
+- `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
+  of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
+  uses them from Gfx7 on only.
+- The sampler filters in steps of 1/64, 65 levels between two texels in the three formats measured.
+- `gl_PrimitiveID` without a geometry shader counts the triangles of quads and polygons (`HwCaps::polygon_ids`). Behind the
+  program for stream output it is 0 for triangles, so that program writes the ids itself.
+
+Results on the MacBook Air (`8086:0116`), 1366×768, commit 9c6176a0:
+
+| Test | Result |
+|---|---|
+| `2dsuite` | 2195 pass |
+| `gltest` | 30 pass |
+| `glsuite` | 93 pass |
+| `vksuite` | 1039 checks, 0 failures |
+| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1744 pass, 348 skip, 4 warn, 6 fail |
+
+The failures: `arb_framebuffer_object-blit-scaled-linear` compares the filter with a float calculation and allows less than its
+steps of 1/64. `arb_texture_multisample-large-float-texture` (4 variants): RGBA32F has too many bits to multisample here, the
+array variants need more memory than the pool has, `--fp16` reads zeros without a GL error, probably for the same reason.
+`gl-3.3/fb-null-attachment` wants a window of 1920×1080.
 
 ## Testing without a reboot
 
