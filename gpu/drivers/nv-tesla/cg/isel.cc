@@ -151,6 +151,7 @@ private:
     Vec<uint32_t> tv_;       // IR temp component -> vreg holding its current value
     Vec<uint32_t> tcanon_;   // IR temp component -> vreg it is in at control flow (tv_ renamed in between)
     Vec<uint32_t> renamed_;  // temp components with tv_ != tcanon_
+    Vec<uint32_t> tlast_;    // IR temp -> last instruction reading it (past the end of the outermost loop around a read)
     Vec<int32_t> tarr_;      // IR temp -> local array index or -1
     Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
     Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
@@ -210,10 +211,11 @@ private:
         if (v == kNoV) v = tcanon_[t * 4 + c] = vnew();
         return v;
     }
-    // Control flow joins expect every temp in its canonical vreg
-    void unrename() {
+    // Control flow joins expect every temp in its canonical vreg; temps nobody reads from idx on stay where they are,
+    // the copy would keep the canonical vreg's live hull open over the whole block
+    void unrename(size_t idx) {
         for (const uint32_t i : renamed_) {
-            emit(mov(0, 0), vr(tcanon_[i]), vr(tv_[i]));
+            if (tlast_[i / 4] >= idx) emit(mov(0, 0), vr(tcanon_[i]), vr(tv_[i]));
             tv_[i] = tcanon_[i];
         }
         renamed_.clear();
@@ -755,6 +757,34 @@ bool Isel::prepass() {
         }
     }
     if (st.failed()) return fail("out of memory");
+
+    // Last reads of the temps; a read inside a loop counts up to the end of the outermost loop (back edges)
+    if (!tlast_.resize(m_.temps)) return fail("out of memory");
+    for (uint32_t& t : tlast_) t = 0;
+    size_t outer_end = 0;
+    uint32_t depth = 0;
+    for (size_t i = 0; i < m_.code.size(); ++i) {
+        const Inst& in = m_.code[i];
+        if (in.op == Op::kLoop && depth++ == 0) {
+            outer_end = i;
+            for (uint32_t d = 0; outer_end + 1 < m_.code.size(); ) {
+                const Op o = m_.code[++outer_end].op;
+                if (o == Op::kLoop) ++d;
+                else if (o == Op::kEndLoop && d-- == 0) break;
+            }
+        } else if (in.op == Op::kEndLoop) {
+            --depth;
+        }
+        const uint32_t at = static_cast<uint32_t>(depth ? outer_end + 1 : i);
+        auto read = [&](uint32_t t) {
+            if (t < tlast_.size() && tlast_[t] < at) tlast_[t] = at;
+        };
+        for (uint8_t k = 0; k < op_info(in.op).srcs && k < 3; ++k) {
+            if (in.src[k].file == File::kTemp) read(in.src[k].index);
+            if (in.src[k].rel != kNoRel) read(in.src[k].rel);
+        }
+        if (in.dst.rel != kNoRel) read(in.dst.rel);
+    }
     return fp_ ? assign_fp_outputs() : true;
 }
 
@@ -1609,7 +1639,7 @@ void Isel::tex(const Inst& in) {
 
 void Isel::flow(const Inst& in, size_t idx) {
     cnext_ = 0;
-    if (in.op != Op::kKill && in.op != Op::kRet) unrename();
+    if (in.op != Op::kKill && in.op != Op::kRet) unrename(idx);
     switch (in.op) {
     case Op::kIf: { // [joinat end]; bra (x == 0) else
         Cf c{Op::kIf, join_[idx] != 0, false, L_.label(), L_.label(), 0};
