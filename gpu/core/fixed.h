@@ -23,7 +23,7 @@ struct FixedUnit {
 struct Fixed {
     Mat4 modelview, projection;
     float clip[abi::kPipeFixedClipPlanes][4]{}; // eye space
-    uint32_t light_flags = 0, track = 0;        // abi::kPipeLt*, abi::kPipeMat* (<< 4: back)
+    uint32_t light_flags = 0, track = 0;        // abi::kPipeLt*, abi::kPipeMat* (<< 4: back), kPipeMatVertex
     float ambient[4] = {0.2f, 0.2f, 0.2f, 1.0f};
     abi::PipeMaterial mat[2]{};
     uint32_t lights = 0; // enabled ones

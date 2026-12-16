@@ -83,7 +83,8 @@ struct Engine {
     float point_size, line_width;
     pipe::Mat4 mvp;
     float nm[9]; // columns
-    Fetch pos, normal, color, second, fog, tex[abi::kPipeFixedUnits];
+    Fetch pos, normal, color, second, fog, tex[abi::kPipeFixedUnits], material[abi::kPipeMatSlots];
+    uint32_t vmat; // material slots read from vertices
     bool tex_id[abi::kPipeFixedUnits];
     struct Lamp {
         uint32_t index;
@@ -112,7 +113,7 @@ struct Engine {
     void load(const Fetch& f, uint32_t id, float* o) const;
     bool setup();
     void shade(uint32_t id, TV* v);
-    void light(TV* v, const float* n, const float* color) const;
+    void light(TV* v, const float* n, const float* color, const float (*vm)[4]) const;
     void texgen(TV* v, const float* obj, const float* n) const;
     float dist(const TV* v, uint32_t plane) const;
     void window(TV* v) const;
@@ -227,6 +228,9 @@ bool Engine::setup() {
     pos = source(abi::kFixedPosition), normal = source(abi::kFixedNormal), color = source(abi::kFixedColor);
     second = source(abi::kFixedSecondary), fog = source(abi::kFixedFogCoord);
     for (uint32_t u = 0; u < units; ++u) tex[u] = source(abi::kFixedTexCoord + u);
+    vmat = lit ? ff->track / abi::kPipeMatVertex : 0u;
+    for (uint32_t i = 0; i < abi::kPipeMatSlots; ++i)
+        if (vmat >> i & 1u) material[i] = source(abi::kFixedMaterial[i]);
 
     const pipe::Viewport& vp = st->vp;
     sx = vp.w * 0.5f, cx = vp.x + sx, sy = vp.h * 0.5f, cy = vp.y + sy;
@@ -256,7 +260,7 @@ bool Engine::setup() {
 }
 
 // GL 2.1 section 2.14.1 for one or both faces
-void Engine::light(TV* v, const float* n, const float* vc) const {
+void Engine::light(TV* v, const float* n, const float* vc, const float (*vm)[4]) const {
     const float eye_w = v->eye[3] != 0.0f ? 1.0f / v->eye[3] : 1.0f;
     const float e[3] = {v->eye[0] * eye_w, v->eye[1] * eye_w, v->eye[2] * eye_w};
     float view[3] = {-e[0], -e[1], -e[2]};
@@ -266,7 +270,8 @@ void Engine::light(TV* v, const float* n, const float* vc) const {
     const float* mat[2][4];
     for (uint32_t f = 0; f < 2; ++f) {
         const float* own[4] = {m[f].ambient, m[f].diffuse, m[f].specular, m[f].emission};
-        for (uint32_t k = 0; k < 4; ++k) mat[f][k] = ff->track >> (4 * f + k) & 1u ? vc : own[k];
+        for (uint32_t k = 0; k < 4; ++k)
+            mat[f][k] = vmat >> (4 * f + k) & 1u ? vm[4 * f + k] : ff->track >> (4 * f + k) & 1u ? vc : own[k];
         for (uint32_t c = 0; c < 3; ++c) v->color[f][c] = mat[f][3][c] + ff->ambient[c] * mat[f][0][c], v->second[f][c] = 0.0f;
         v->color[f][3] = mat[f][1][3], v->second[f][3] = 0.0f;
     }
@@ -296,7 +301,7 @@ void Engine::light(TV* v, const float* n, const float* vc) const {
         }
         const float ndl = dot3(n, dir), ndh = dot3(n, half);
         for (uint32_t f = 0; f < (two_side ? 2u : 1u); ++f) {
-            const float nl = fm::max(f ? -ndl : ndl, 0.0f), nh = f ? -ndh : ndh, sh = m[f].shininess;
+            const float nl = fm::max(f ? -ndl : ndl, 0.0f), nh = f ? -ndh : ndh, sh = vmat >> 8 & 1u ? vm[8][f] : m[f].shininess;
             for (uint32_t c = 0; c < 3; ++c)
                 v->color[f][c] += k * (l.ambient[c] * mat[f][0][c] + nl * l.diffuse[c] * mat[f][1][c]);
             if (!(nl > 0.0f) || !(nh > 0.0f)) continue;
@@ -360,7 +365,12 @@ void Engine::shade(uint32_t id, TV* v) {
     }
     load(color, id, c);
     if (lit) {
-        light(v, n, c);
+        float vm[abi::kPipeMatSlots][4];
+        for (uint32_t m = vmat; m; m &= m - 1) {
+            const auto i = static_cast<uint32_t>(__builtin_ctz(m));
+            load(material[i], id, vm[i]);
+        }
+        light(v, n, c, vm);
     } else {
         float s[4] = {};
         if (sum) load(second, id, s);

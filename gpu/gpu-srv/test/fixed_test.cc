@@ -579,7 +579,7 @@ static void unit(double* v) {
 static void apply(const P::Mat4& m, const double* v, double* o) {
     for (int r = 0; r < 4; ++r) o[r] = m.m[r] * v[0] + m.m[4 + r] * v[1] + m.m[8 + r] * v[2] + m.m[12 + r] * v[3];
 }
-static RefVertex reference(const P::Fixed& f, const Vtx& v, const P::Viewport& vp, uint32_t units) {
+static RefVertex reference(const P::Fixed& f, const Vtx& v, const P::Viewport& vp, uint32_t units, bool back, const float (*vm)[4]) {
     RefVertex r{};
     r.sure = true;
     double pos[4], eye[4], clip[4];
@@ -633,9 +633,13 @@ static RefVertex reference(const P::Fixed& f, const Vtx& v, const P::Viewport& v
         for (int i = 0; i < 4; ++i) r.col[i] = sat(v.col[i]);
         if (P::color_sum(f)) for (int i = 0; i < 3; ++i) r.sec[i] = sat(v.sec[i]);
     } else {
-        const abi::PipeMaterial& m = f.mat[0];
-        auto pick = [&](uint32_t bit, const float* own) { return f.track & bit ? v.col : own; };
-        const float *ma = pick(1, m.ambient), *md = pick(2, m.diffuse), *ms = pick(4, m.specular), *me = pick(8, m.emission);
+        const abi::PipeMaterial& m = f.mat[back];
+        auto pick = [&](uint32_t k, const float* own) {
+            k += back ? 4 : 0;
+            return f.track / abi::kPipeMatVertex >> k & 1 ? vm[k] : f.track >> k & 1 ? v.col : own;
+        };
+        const float *ma = pick(0, m.ambient), *md = pick(1, m.diffuse), *ms = pick(2, m.specular), *me = pick(3, m.emission);
+        const float shine = f.track / abi::kPipeMatVertex >> 8 & 1 ? vm[8][back] : m.shininess;
         double spec[3] = {};
         for (int c = 0; c < 3; ++c) r.col[c] = me[c] + double{ma[c]} * f.ambient[c];
         for (int i = 0; i < 8; ++i) {
@@ -656,10 +660,10 @@ static RefVertex reference(const P::Fixed& f, const Vtx& v, const P::Viewport& v
             }
             for (int c = 0; c < 3; ++c) H[c] = L[c] + V[c];
             unit(H);
-            const double nl = std::max(dot(n, L, 3), 0.0), nh = std::max(dot(n, H, 3), 0.0);
+            const double face = back ? -1 : 1, nl = std::max(face * dot(n, L, 3), 0.0), nh = std::max(face * dot(n, H, 3), 0.0);
             if (std::fabs(dot(n, L, 3)) < 1e-4) r.sure = false;
-            if (m.shininess == 0 && std::fabs(dot(n, H, 3)) < 1e-4) r.sure = false;
-            const double pf = nl > 0 && nh > 0 ? m.shininess > 0 ? std::pow(nh, m.shininess) : 1 : 0;
+            if (shine == 0 && std::fabs(dot(n, H, 3)) < 1e-4) r.sure = false;
+            const double pf = nl > 0 && nh > 0 ? shine > 0 ? std::pow(nh, shine) : 1 : 0;
             for (int c = 0; c < 3; ++c) {
                 r.col[c] += att * spot * (double{ma[c]} * l.ambient[c] + nl * md[c] * l.diffuse[c]);
                 spec[c] += att * spot * pf * ms[c] * l.specular[c];
@@ -722,12 +726,15 @@ static void emit_common(Client& c, const Objects& o) {
     c.cmd(GpuCmdOp::kPipeSetTargets).u(1).u(o.zs).u(0).u(0).u(o.color).u(0).u(0);
     c.cmd(GpuCmdOp::kPipeSetVertexBuffer).u(0).u(o.vb).u(0).u(sizeof(Vtx)).u(0);
 }
-static void emit_attribs(Client& c, uint32_t units) {
+// mats: material slots with values behind the vertices, from slot 1
+static void emit_attribs(Client& c, uint32_t units, uint32_t mats = 0) {
     const uint32_t f4 = static_cast<uint32_t>(PipeFmt::kR32G32B32A32Float), f3 = static_cast<uint32_t>(PipeFmt::kR32G32B32Float), f1 = static_cast<uint32_t>(PipeFmt::kR32Float);
     Client::Cmd a = c.cmd(GpuCmdOp::kPipeSetVertexAttribs);
-    a.u(5 + (units & 1) + (units >> 1 & 1)).u(0).u(0).u(f4).u(0).u(2).u(0).u(f3).u(16).u(3).u(0).u(f4).u(28).u(4).u(0).u(f3).u(44).u(5).u(0).u(f1).u(56);
+    a.u(5 + static_cast<uint32_t>(__builtin_popcount(units) + __builtin_popcount(mats))).u(0).u(0).u(f4).u(0).u(2).u(0).u(f3).u(16).u(3).u(0).u(f4).u(28).u(4).u(0).u(f3).u(44).u(5).u(0).u(f1).u(56);
     for (uint32_t u = 0; u < 2; ++u)
         if (units >> u & 1) a.u(8 + u).u(0).u(f4).u(60 + 16 * u);
+    for (uint32_t i = 0; i < abi::kPipeMatSlots; ++i)
+        if (mats >> i & 1) a.u(abi::kFixedMaterial[i]).u(1).u(f4).u(16 * i);
 }
 
 static void test_vertices(const Objects& o, uint32_t rounds) {
@@ -751,11 +758,24 @@ static void test_vertices(const Objects& o, uint32_t rounds) {
             rand4(x.nrm, -1, 1, 3), rand4(x.col, -0.1f, 1.1f), rand4(x.sec, 0, 1, 3), x.fog = frnd(-6, 12);
             for (auto& t : x.tc) rand4(t, -2, 2, 3), t[3] = one_in(3) ? frnd(0.5f, 2) : 1.0f;
         }
+        struct Mats {
+            float m[abi::kPipeMatSlots][4];
+        };
+        std::vector<Mats> vm(33);
+        for (Mats& x : vm) {
+            for (auto& m : x.m) rand4(m, 0, 1);
+            x.m[8][0] = frnd(1, 60), x.m[8][1] = frnd(1, 60);
+        }
+        const uint32_t mats = f.light_flags & abi::kPipeLtEnable && rnd(2) ? rnd(1u << abi::kPipeMatSlots) : 0;
+        f.track |= mats * abi::kPipeMatVertex;
+        const bool two = rnd(2);
         Client& c = g_fix;
         c.write_buffer(o.vb, v.data(), v.size() * sizeof(Vtx));
-        emit_common(c, o), emit_attribs(c, units), emit_fixed(c, f);
+        c.write_buffer(o.ib, vm.data(), vm.size() * sizeof(Mats));
+        emit_common(c, o), emit_attribs(c, units, mats), emit_fixed(c, f);
+        c.cmd(GpuCmdOp::kPipeSetVertexBuffer).u(1).u(o.ib).u(0).u(sizeof(Mats)).u(0);
         c.cmd(GpuCmdOp::kPipeSetViewport).f(vp.x).f(vp.y).f(vp.w).f(vp.h).f(vp.znear).f(vp.zfar);
-        c.cmd(GpuCmdOp::kPipeSetRaster).u(abi::kPipeRsFrontCcw).u(0).u(0).u(0).f(0).f(0).f(0).f(1).f(1).u(0);
+        c.cmd(GpuCmdOp::kPipeSetRaster).u(abi::kPipeRsFrontCcw | (two ? abi::kPipeRsTwoSide : 0)).u(0).u(0).u(0).f(0).f(0).f(0).f(1).f(1).u(0);
         for (uint32_t u = 0; u < 2; ++u)
             c.cmd(GpuCmdOp::kPipeSetTexture).u(1).u(u).u(units >> u & 1 ? o.tex[u] : kPipeNone).u(static_cast<uint32_t>(abi::PipeTexTarget::k2D)).u(0x03020100).u(0).u(0);
         c.cmd(GpuCmdOp::kPipeDraw).u(static_cast<uint32_t>(PipePrim::kTriangles)).u(0).u(33).u(1).u(0);
@@ -766,7 +786,11 @@ static void test_vertices(const Objects& o, uint32_t rounds) {
         for (uint32_t i = 0; i < 33; ++i) {
             const float* p = &g_verts[i * g_stride];
             const auto& w = *reinterpret_cast<const fb::tnl::Vertex*>(p);
-            const RefVertex r = reference(f, v[i], vp, units);
+            const uint32_t t = i / 3 * 3;
+            RefVertex q[3];
+            for (uint32_t k = 0; two && k < 3; ++k) q[k] = reference(f, v[t + k], vp, units, false, vm[t + k].m);
+            const bool back = two && (q[1].x - q[0].x) * (q[2].y - q[0].y) > (q[2].x - q[0].x) * (q[1].y - q[0].y);
+            const RefVertex r = reference(f, v[i], vp, units, back, vm[i].m);
             ++total, sure += r.sure;
             const double dp = std::max(std::fabs(w.x - r.x), std::fabs(w.y - r.y)), dz = std::fabs(w.z - r.z);
             worst_pos = std::max(worst_pos, dp), worst_z = std::max(worst_z, dz);
@@ -950,20 +974,33 @@ static Scene random_scene(Kind k) {
 
 struct Diff {
     uint32_t off = 0, cover = 0; // pixels that differ, pixels drawn by either
+    uint32_t moved = 0;          // differing ones with the colour of a pixel beside them in the other image
     int worst = 0;
 };
+static int distance(uint32_t x, uint32_t y) {
+    int w = 0;
+    for (int c = 0; c < 32; c += 8) w = std::max(w, std::abs(static_cast<int>(x >> c & 255) - static_cast<int>(y >> c & 255)));
+    return w;
+}
 static Diff compare(const uint8_t* a, const uint8_t* b, int tolerance) {
-    uint32_t clear;
-    memcpy(&clear, a, 4);
     const uint32_t bg = 0xff1a334d;
     Diff d;
+    auto beside = [&](const uint8_t* p, uint32_t i, uint32_t v) {
+        const uint32_t x = i % kW, y = i / kW;
+        uint32_t n[4] = {bg, bg, bg, bg};
+        if (x) memcpy(&n[0], p + i * 4 - 4, 4);
+        if (x + 1 < kW) memcpy(&n[1], p + i * 4 + 4, 4);
+        if (y) memcpy(&n[2], p + (i - kW) * 4, 4);
+        if (y + 1 < kH) memcpy(&n[3], p + (i + kW) * 4, 4);
+        return v == bg || std::any_of(n, n + 4, [&](uint32_t o) { return o != bg && distance(o, v) <= 2 * tolerance; });
+    };
     for (uint32_t i = 0; i < kW * kH; ++i) {
         uint32_t x, y;
         memcpy(&x, a + i * 4, 4), memcpy(&y, b + i * 4, 4);
         if (x != bg || y != bg) ++d.cover;
-        int w = 0;
-        for (int c = 0; c < 32; c += 8) w = std::max(w, std::abs(static_cast<int>(x >> c & 255) - static_cast<int>(y >> c & 255)));
+        const int w = distance(x, y);
         d.worst = std::max(d.worst, w), d.off += w > tolerance;
+        d.moved += w > tolerance && beside(b, i, x) && beside(a, i, y);
     }
     return d;
 }
@@ -994,13 +1031,15 @@ static void test_images(const Objects& fo, const Objects& ro, uint32_t rounds, c
             const double share = d.cover ? static_cast<double>(d.off) / d.cover : 0;
             worst = std::max(worst, share);
             // Ends of lines are moved by 1/16 pixel, by 1/256 in the software pipe: one end in eight gains or loses a
-            // pixel over the width. A row or column of a point hangs on rounding its position to 1/256.
+            // pixel over the width, and the steps of a line move together. A row or column of a point hangs on rounding its
+            // position to 1/256.
             const auto kind = static_cast<Kind>(k);
             const bool lines = kind == Kind::kLine || kind == Kind::kStyle;
             const uint32_t edge = (lines ? 8 * static_cast<uint32_t>(s.rs.line_width + 1) : 0) + (kind == Kind::kPoint || kind == Kind::kStyle ? 24 : 0);
             // vertex alpha has 8 bits: the outline of an alpha test moves
             const bool alpha = s.ff.alpha_func != abi::PipeCompare::kAlways;
-            const bool ok = d.off <= 6 + d.cover / (alpha ? 20 : 50) + edge;
+            const uint32_t steps = kind == Kind::kLine ? std::min(d.moved, d.cover / 8) : 0;
+            const bool ok = d.off <= 6 + d.cover / (alpha ? 20 : 50) + edge + steps;
             bad += !ok;
             if (!check(ok, "%s %u (seed %llu, primitive %u): %u of %u pixels differ, by up to %d", kKindName[k], r, static_cast<unsigned long long>(seed),
                        static_cast<uint32_t>(s.prim), d.off, d.cover, d.worst) && out && bad <= 3) {
@@ -1198,7 +1237,7 @@ static void test_validation(const Objects& o, uint32_t rounds) {
     c.cmd(GpuCmdOp::kPipeSetClipPlane).u(0).f(f.clip[0], 3), refused("short clip plane");
     auto lighting = [&] { c.cmd(GpuCmdOp::kPipeSetLighting).u(f.light_flags).u(f.track).f(f.ambient, 4).raw(f.mat[0]).raw(f.mat[1]); };
     f.light_flags = 32, lighting(), refused("unknown lighting flag"), f.light_flags = 0;
-    f.track = 256, lighting(), refused("unknown material member"), f.track = 0;
+    f.track = abi::kPipeMatVertex << abi::kPipeMatSlots, lighting(), refused("unknown material member"), f.track = 0;
     f.mat[1].shininess = 129, lighting(), refused("shininess 129"), f.mat[1].shininess = 0;
     f.mat[0].emission[3] = nan, lighting(), refused("NaN in a material"), f.mat[0].emission[3] = 0;
     auto light = [&](uint32_t i, uint32_t on) { c.cmd(GpuCmdOp::kPipeSetLight).u(i).u(on).raw(f.light[0]); };

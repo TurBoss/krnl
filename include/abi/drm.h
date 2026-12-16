@@ -322,8 +322,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetMatrix      = 0x0225, // [hdr, which (PipeMatrix), 16 elements in column order]; normals go through the inverse
                                   //  transpose of the modelview matrix, which the server derives
     kPipeSetClipPlane   = 0x0226, // [hdr, index (0..7), a, b, c, d in eye space]; enabled by clip_mask of kPipeSetRaster
-    kPipeSetLighting    = 0x0227, // [hdr, flags (kPipeLt*), track (kPipeMat*, << 4 for the back), model ambient (4),
-                                  //  PipeMaterial front, PipeMaterial back]
+    kPipeSetLighting    = 0x0227, // [hdr, flags (kPipeLt*), track (kPipeMat*, << 4 for the back; kPipeMatVertex), model
+                                  //  ambient (4), PipeMaterial front, PipeMaterial back]
     kPipeSetLight       = 0x0228, // [hdr, index (0..7), enable, PipeLight]
     kPipeSetTexEnv      = 0x0229, // [hdr, unit, flags (kPipeEnv*), PipeTexEnv]
     kPipeSetTexGen      = 0x022A, // [hdr, unit, modes (PipeTexGen of s, t, r, q, one byte each, s lowest), 4 planes of 4:
@@ -514,8 +514,9 @@ struct PipeCaps {
     uint32_t stencil_ops;          // PipeStencilOp; 0 = no stencil
     uint32_t tex_wraps;            // PipeWrap
     uint32_t fixed_flags;          // kPipeFixed*
+    uint32_t target_align;         // rendered images are a multiple of this many pixels wide and of one size; 0 = any
 };
-static_assert(sizeof(PipeCaps) == 260);
+static_assert(sizeof(PipeCaps) == 264);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 
@@ -674,6 +675,11 @@ constexpr uint32_t kPipeLtRescaleNormal = 1u << 4;
 // Material members that follow the colour attribute (glColorMaterial)
 constexpr uint32_t kPipeMatAmbient = 1u << 0, kPipeMatDiffuse = 1u << 1, kPipeMatSpecular = 1u << 2,
                    kPipeMatEmission = 1u << 3;
+// Material values that are vertex attributes of their own (glMaterial between vertices), in place of the members and the
+// colour: kPipeMatVertex << slot, slots 0 to 3 the front and 4 to 7 the back members in the order above, 8 both
+// shininesses (x front, y back). Slot i is read from location kFixedMaterial[i], some also those of texture units.
+constexpr uint32_t kPipeMatVertex = 1u << 8, kPipeMatSlots = 9;
+constexpr uint8_t kFixedMaterial[kPipeMatSlots] = {1, 6, 7, 10, 11, 12, 13, 14, 15};
 
 struct PipeMaterial {
     float ambient[4], diffuse[4], specular[4], emission[4];

@@ -1408,7 +1408,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
         constexpr uint32_t kMat = sizeof(abi::PipeMaterial) / 4;
         float ambient[4];
         abi::PipeMaterial mat[2];
-        if (words < 7 + 2 * kMat || which > 2 * abi::kPipeLtRescaleNormal - 1 || arg(2) > 0xff || !floats(3, 4, ambient) ||
+        if (words < 7 + 2 * kMat || which > 2 * abi::kPipeLtRescaleNormal - 1 || arg(2) >= abi::kPipeMatVertex << abi::kPipeMatSlots || !floats(3, 4, ambient) ||
             !floats(7, kMat, mat[0].ambient) || !floats(7 + kMat, kMat, mat[1].ambient))
             return abi::kErrInval;
         for (const abi::PipeMaterial& m : mat)

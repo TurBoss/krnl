@@ -3058,6 +3058,7 @@ void mga_pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.blend_eqs = bit(abi::PipeBlendEq::kAdd), c.stencil_ops = mga_dual(m) ? 0xffu : 0u;
     c.tex_wraps = bit(abi::PipeWrap::kRepeat) | bit(abi::PipeWrap::kClampToEdge) | bit(abi::PipeWrap::kClamp);
     c.fixed_flags = abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask;
+    c.target_align = 32; // PITCH
 }
 
 uint32_t mga_pipe_fmt_caps(FbDev* self, PipeFmt f) {
