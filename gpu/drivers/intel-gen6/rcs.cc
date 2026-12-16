@@ -133,7 +133,7 @@ bool rcs_init(Device& d) {
     auto* e = gpu::make<Engine>();
     if (!e) return d.fail("rcs: out of memory");
     d.rcs = e;
-    e->name = "rcs", e->base = reg::kRcsBase, e->reset = 1u << 1, e->render = true;
+    e->name = "rcs", e->base = reg::kRcsBase, e->reset = reg::kResetRender, e->render = true;
     e->hws_pga = d.gen7() ? reg::kRcsHwsPgaGen7 : reg::kRcsBase + reg::kHwsPgaGen6, e->setup = setup;
     if (engine_start(d, *e) && self_test(d)) return true;
     e->ok = false;

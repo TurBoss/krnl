@@ -15,6 +15,7 @@ inline constexpr uint32_t kCfgGmch = 0x50, kCfgBdsm = 0x5c;
 inline constexpr uint32_t kEcobus = 0xa180, kForcewakeMt = 0xa188, kForcewake = 0xa18c;
 inline constexpr uint32_t kForcewakeAckMt = 0x130040, kForcewakeAckHsw = 0x130044, kForcewakeAck = 0x130090;
 inline constexpr uint32_t kGtThreadStatus = 0x13805c, kGtFifoCtl = 0x120008;
+inline constexpr uint32_t kResetRender = 1u << 1, kResetBlt = 1u << 3; // in GDRST
 inline constexpr uint32_t kGdrst = 0x941c, kGfxFlushCntl = 0x101008, kStolenReserved = 0x1082c0;
 inline constexpr uint32_t kRpnSwReq = 0xa008, kRpDownTimeout = 0xa010, kRpIntLimits = 0xa014, kRpControl = 0xa024;
 inline constexpr uint32_t kRpIdleHyst = 0xa070, kRcControl = 0xa090, kRpStat = 0xa01c, kRpStateCap = 0x145998;
@@ -65,6 +66,10 @@ inline constexpr uint32_t kLinkM1 = 0x60040, kLinkN1 = 0x60044, kPortClkSelA = 0
 inline constexpr uint32_t kDspCntr = 0x70180, kDspStride = 0x70188, kDspSurf = 0x7019c, kDspOffset = 0x701a4, kDspSurfLive = 0x701ac;
 inline constexpr uint32_t kPipeConf = 0x70008, kScanline = 0x70000, kDspLinOff = 0x70184, kDvsCntr = 0x72180;
 inline constexpr uint32_t kSnbCurBCntr = 0x700c0;
+inline constexpr uint32_t kSprCntr = 0x70280; // sprites from Gen7 on
+// Planes and sprites, relative to their control register
+inline constexpr uint32_t kPlaneLinOff = 0x4, kPlaneStride = 0x8, kSpriteSize = 0x10, kPlaneSurf = 0x1c, kPlaneOffset = 0x24, kPlaneLive = 0x2c;
+inline constexpr uint32_t kCurMode = 0x27;
 inline constexpr uint32_t kFrameCount = 0x70040;
 inline constexpr uint32_t kDspEnable = 1u << 31, kDspGamma = 1u << 30, kDspCsc = 1u << 24, kDspTiled = 1u << 10;
 inline constexpr uint32_t kCurCntr = 0x70080, kCurBase = 0x70084, kCurPos = 0x70088, kCurFbc = 0x700a0;
@@ -74,6 +79,6 @@ inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x
 inline constexpr uint32_t kPfEnable = 1u << 31, kPfMedium = 1u << 23;
 inline constexpr uint32_t kDpfcCtl = 0x43208, kDpfcStride = 0x40, kDpfcEnable = 1u << 31;
 inline constexpr uint32_t kIpsCtl = 0x43408, kIpsEnable = 1u << 31;
-inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404;
+inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404, kPowerWellOn = 1u << 30;
 
 } // namespace fb::gen6::reg
