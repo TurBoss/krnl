@@ -15,15 +15,16 @@ enum : uint16_t {
     kR32G32B32A32Float = 0, kR32G32B32A32Sint = 1, kR32G32B32A32Uint = 2, kR32G32B32Float = 64, kR32G32B32Sint = 65,
     kR32G32B32Uint = 66, kR16G16B16A16Unorm = 128, kR16G16B16A16Snorm = 129, kR16G16B16A16Sint = 130,
     kR16G16B16A16Uint = 131, kR16G16B16A16Float = 132, kR32G32Float = 133, kR32G32Sint = 134, kR32G32Uint = 135, kR16G16B16A16Sscaled = 147,
-    kB8G8R8A8Unorm = 192, kB8G8R8A8Srgb = 193, kR10G10B10A2Unorm = 194, kR8G8B8A8Unorm = 199, kR8G8B8A8Srgb = 200,
+    kB8G8R8A8Unorm = 192, kB8G8R8A8Srgb = 193, kR10G10B10A2Unorm = 194, kR10G10B10A2Uint = 196, kR8G8B8A8Unorm = 199, kR8G8B8A8Srgb = 200,
     kR8G8B8A8Snorm = 201, kR8G8B8A8Sint = 202,
     kR8G8B8A8Uint = 203, kR16G16Unorm = 204, kR16G16Snorm = 205, kR16G16Sint = 206, kR16G16Uint = 207,
     kR16G16Float = 208, kR32Sint = 214, kR32Uint = 215, kR11G11B10Float = 211, kR9G9B9E5Float = 237,
     kR32Float = 216, kR24UnormX8Typeless = 217, kR32FloatX8X24Typeless = 136,
     kR8G8B8A8Uscaled = 245, kR16G16Sscaled = 246, kB5G6R5Unorm = 256, kB5G5R5A1Unorm = 258, kB4G4R4A4Unorm = 260,
-    kR8G8Unorm = 262, kR8G8Snorm = 263, kR8G8Sint = 264, kR8G8Uint = 265, kR16Unorm = 266, kR16Sint = 268,
+    kR8G8Unorm = 262, kR8G8Snorm = 263, kR8G8Sint = 264, kR8G8Uint = 265, kR16Unorm = 266, kR16Snorm = 267, kR16Sint = 268,
     kR16Uint = 269, kR16Float = 270, kR8Unorm = 320, kR8Snorm = 321, kR8Sint = 322, kR8Uint = 323,
-    kBc1Unorm = 390, kBc2Unorm = 391, kBc3Unorm = 392, kBc1Srgb = 395, kBc2Srgb = 396, kBc3Srgb = 397, kNoFmt = 0xffff,
+    kBc1Unorm = 390, kBc2Unorm = 391, kBc3Unorm = 392, kBc1Srgb = 395, kBc2Srgb = 396, kBc3Srgb = 397,
+    kBc4Unorm = 393, kBc4Snorm = 409, kBc5Unorm = 394, kBc5Snorm = 410, kNoFmt = 0xffff,
 };
 
 // Per PipeFmt: sampled / render format, vertex fetch format; render and filter support from Mesa isl_format.c
@@ -94,7 +95,13 @@ constexpr FmtMap kMap[] = {
     {kBc3Srgb, kNoFmt, false, true},                        // kBc3Srgb
     {kR11G11B10Float, kNoFmt, true, true},                  // kR11G11B10Float
     {kR9G9B9E5Float, kNoFmt, false, true},                  // kR9G9B9E5Float
-    {kNoFmt, kNoFmt, false, false},                         // kR10G10B10A2Uint: not mapped yet
+    {kR10G10B10A2Uint, kR10G10B10A2Uint, true, false},      // kR10G10B10A2Uint
+    {kBc4Unorm, kNoFmt, false, true},                       // kBc4Unorm
+    {kBc4Snorm, kNoFmt, false, true},                       // kBc4Snorm
+    {kBc5Unorm, kNoFmt, false, true},                       // kBc5Unorm
+    {kBc5Snorm, kNoFmt, false, true},                       // kBc5Snorm
+    {kR16Unorm, kR16Unorm, true, true},                     // kR16Unorm
+    {kR16Snorm, kR16Snorm, true, true},                     // kR16Snorm
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 

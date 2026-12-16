@@ -35,15 +35,6 @@ bool uses(const GlArrayState& s, uint32_t buf) {
     return used;
 }
 
-// Frees deleted buffers that no array state uses any more
-void sweep_buffers(GlContext& g) {
-    for (size_t i = 0; i < g.buffers.count && g.deleted_bufs; ++i)
-        if (g.buffers[i].deleted && !buffer_in_vao(static_cast<uint32_t>(i + 1u))) {
-            buffer_free(static_cast<uint32_t>(i + 1u));
-            --g.deleted_bufs;
-        }
-}
-
 // The first bind of an object selects the ARB or APPLE rules
 bool bind_vao(GlContext& g, uint32_t id, bool arb = true) {
     if (id == g.bound_vao) return true;
@@ -102,6 +93,15 @@ void vao_release() {
     g.vaos.release();
     usr::free(g.vao_default);
     g.vao_default = nullptr, g.bound_vao = 0u;
+}
+
+// Frees deleted buffers that no array state and no texture uses any more
+void sweep_buffers() {
+    GlContext& g = ctx();
+    for (size_t i = 0; i < g.buffers.count && g.deleted_bufs; ++i) {
+        const uint32_t id = static_cast<uint32_t>(i + 1u);
+        if (g.buffers[i].deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
+    }
 }
 
 // Array objects other than the bound one keep a deleted buffer alive (GL 3.0 appendix D.1.2)
@@ -171,7 +171,7 @@ void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
         usr::free(v);
         g.vaos[arrays[i] - 1u] = nullptr;
     }
-    sweep_buffers(g);
+    sweep_buffers();
 }
 
 GLboolean glIsVertexArray(GLuint array) {
@@ -191,7 +191,7 @@ void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei inst
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawArrays(mode, first, count); });
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
-    if (fb_draw_ok()) glsl_draw_arrays(mode, first, count, static_cast<uint32_t>(instances));
+    if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_arrays(mode, first, count, static_cast<uint32_t>(instances));
 }
 
 void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances) {
@@ -199,7 +199,7 @@ void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvo
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawElements(mode, count, type, indices); });
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
-    if (fb_draw_ok()) glsl_draw_elements(mode, count, type, indices, static_cast<uint32_t>(instances));
+    if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_elements(mode, count, type, indices, static_cast<uint32_t>(instances));
 }
 
 } // extern "C"

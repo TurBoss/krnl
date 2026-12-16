@@ -111,12 +111,25 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
         return;
     }
     r.SurfaceFormat = h.format;
+    if (h.type == kSurftypeBuffer) { // elements of pitch bytes (isl_buffer_fill_state)
+        const uint32_t n = h.width - 1;
+        r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4, r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
+        r.Width = n & 0x7f, r.Height = (n >> 7) & 0x3fff, r.Depth = n >> 21;
+        r.SurfacePitch = h.pitch - 1, r.MOCS = kMocs;
+        r.ShaderChannelSelectRed = h.swizzle[0], r.ShaderChannelSelectGreen = h.swizzle[1];
+        r.ShaderChannelSelectBlue = h.swizzle[2], r.ShaderChannelSelectAlpha = h.swizzle[3];
+        r.SurfaceBaseAddress = h.addr;
+        r.pack(p);
+        return;
+    }
     r.TileMode = h.tiled_y ? RENDER_SURFACE_STATE::YMAJOR : RENDER_SURFACE_STATE::LINEAR;
     r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
     r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4;
     r.Width = h.width - 1, r.Height = h.height - 1;
     r.SurfacePitch = h.type == kSurftype1D ? 0 : h.pitch - 1; // ignored for 1D
     r.SurfaceQPitch = h.qpitch >> 2;
+    r.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(h.samples)); // MSFMT_MSS: a slice per sample
+    if (h.interleaved) r.MultisampledSurfaceStorageFormat = RENDER_SURFACE_STATE::MSFMT_DEPTH_STENCIL;
     r.MOCS = kMocs;
     r.EnableUnormPathInColorPipe = !h.integer;
     r.CubeFaceEnablePositiveZ = r.CubeFaceEnableNegativeZ = r.CubeFaceEnablePositiveY = true;
@@ -206,7 +219,7 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     x.LODPreClampMode = SAMPLER_STATE::CLAMP_MODE_OGL;
     x.MinLOD = clampf(s.min_lod, 0.0f, kHwMaxLod), x.MaxLOD = clampf(s.max_lod, 0.0f, kHwMaxLod);
     x.TextureLODBias = clampf(s.lod_bias, -16.0f, 15.0f);
-    if (t.type == kSurftypeCube) {
+    if (t.type == kSurftypeCube && !s.cube_faces) {
         // seamless cube filtering, all coordinates in CUBE mode (i965 genX_state_upload.c)
         // UNVERIFIED: edge texels against the software pipe's cube sampling
         x.CubeSurfaceControlMode = SAMPLER_STATE::OVERRIDE;
@@ -275,6 +288,23 @@ void blend_entry(BLEND_STATE_ENTRY& e, const P::Blend& bl, bool integer, bool al
 
 bool indep_alpha(const P::Blend& b) {
     return b.enable && (b.src_rgb != b.src_a || b.dst_rgb != b.dst_a || b.eq_rgb != b.eq_a);
+}
+
+// Sample locations (intel_sample_positions.h has the same ones)
+T3DSTATE_SAMPLE_PATTERN sample_pattern() {
+    T3DSTATE_SAMPLE_PATTERN p;
+    p._1xSample0XOffset = p._1xSample0YOffset = 0.5f;
+#define XE_SAMPLE(n, s) p._##n##xSample##s##XOffset = P::sample_positions(n)[s][0], p._##n##xSample##s##YOffset = P::sample_positions(n)[s][1]
+    XE_SAMPLE(2, 0), XE_SAMPLE(2, 1);
+    XE_SAMPLE(4, 0), XE_SAMPLE(4, 1), XE_SAMPLE(4, 2), XE_SAMPLE(4, 3);
+    XE_SAMPLE(8, 0), XE_SAMPLE(8, 1), XE_SAMPLE(8, 2), XE_SAMPLE(8, 3);
+    XE_SAMPLE(8, 4), XE_SAMPLE(8, 5), XE_SAMPLE(8, 6), XE_SAMPLE(8, 7);
+    XE_SAMPLE(16, 0), XE_SAMPLE(16, 1), XE_SAMPLE(16, 2), XE_SAMPLE(16, 3);
+    XE_SAMPLE(16, 4), XE_SAMPLE(16, 5), XE_SAMPLE(16, 6), XE_SAMPLE(16, 7);
+    XE_SAMPLE(16, 8), XE_SAMPLE(16, 9), XE_SAMPLE(16, 10), XE_SAMPLE(16, 11);
+    XE_SAMPLE(16, 12), XE_SAMPLE(16, 13), XE_SAMPLE(16, 14), XE_SAMPLE(16, 15);
+#undef XE_SAMPLE
+    return p;
 }
 
 uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
@@ -447,6 +477,71 @@ int32_t vue_slot(const eu::Program& vs, const eu::FsInput& in) {
     for (uint32_t k = 0; k < vs.vue.size(); ++k)
         if (vs.vue[k].sem == in.sem && vs.vue[k].index == in.index) return static_cast<int32_t>(k + 2);
     return -1;
+}
+
+// Stream output stage: declarations name VUE slots in buffer order with holes for skipped components, at most 128
+bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
+    const P::StreamOut& so = s.so;
+    if (!so.nbuf) {
+        T3DSTATE_STREAMOUT off;
+        off.RenderingDisable = s.rs.flags & abi::kPipeRsDiscard;
+        put_cmd(b, off);
+        return !b.oom;
+    }
+    for (uint32_t i = 0; i < abi::kPipeMaxStreamBuffers; ++i) {
+        T3DSTATE_SO_BUFFER x;
+        x._3DCommandOpcode = 0, x._3DCommandSubOpcode = 0x60 + i; // 3DSTATE_SO_BUFFER_INDEX_0.. of gen12
+        if (i < so.nbuf && so.buf[i].mem.size) {
+            x.SOBufferEnable = true, x.MOCS = kMocs;
+            x.SurfaceBaseAddress = s.so_addr[i], x.SurfaceSize = static_cast<uint32_t>(so.buf[i].mem.size / 4 - 1);
+            x.StreamOffsetWriteEnable = true, x.StreamOffset = 0;
+        }
+        put_cmd(b, x);
+    }
+    gpu::Vec<SO_DECL> decls;
+    uint32_t next[abi::kPipeMaxStreamBuffers] = {}, used = 0;
+    for (uint32_t i = 0; i < so.ndecl; ++i) {
+        const P::StreamDecl& d = so.decl[i];
+        SO_DECL e;
+        e.OutputBufferSlot = d.buffer;
+        used |= 1u << d.buffer;
+        for (uint32_t hole = (d.offset - next[d.buffer]) / 4; hole;) {
+            const uint32_t n = hole < 4 ? hole : 4;
+            e.HoleFlag = true, e.ComponentMask = (1u << n) - 1;
+            if (!decls.push(e)) return false;
+            hole -= n;
+        }
+        next[d.buffer] = d.offset + d.count * 4u;
+        uint32_t first = d.first;
+        int32_t slot = vue_slot(vs, {d.sem, d.index});
+        if (d.sem == S::Sem::kPosition) slot = 1;
+        if (d.sem == S::Sem::kPointSize) slot = vs.point_size ? 0 : -1, first = 3;
+        e.HoleFlag = slot < 0, e.RegisterIndex = slot < 0 ? 0 : static_cast<uint32_t>(slot);
+        e.ComponentMask = ((1u << d.count) - 1) << (slot < 0 ? 0 : first);
+        if (!decls.push(e)) return false;
+    }
+    if (decls.size() > 128) return false;
+    T3DSTATE_SO_DECL_LIST l;
+    l.DWordLength = 1 + 2 * static_cast<uint32_t>(decls.size());
+    l.StreamtoBufferSelects0 = used, l.NumEntries0 = static_cast<uint32_t>(decls.size());
+    put_cmd(b, l);
+    for (const SO_DECL& d : decls) {
+        SO_DECL_ENTRY e;
+        e.Stream0Decl = d;
+        put_cmd(b, e);
+    }
+    PIPE_CONTROL pc; // required after the list on gen11+
+    pc.CommandStreamerStallEnable = true, pc.StallAtPixelScoreboard = true;
+    put_cmd(b, pc);
+    T3DSTATE_STREAMOUT x;
+    x.SOFunctionEnable = x.SOStatisticsEnable = true;
+    x.RenderingDisable = s.rs.flags & abi::kPipeRsDiscard;
+    x.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_STREAMOUT::LEADING : T3DSTATE_STREAMOUT::TRAILING;
+    x.Stream0VertexReadLength = (vs.vue_slots + 1) / 2 - 1;
+    x.Buffer0SurfacePitch = so.buf[0].stride, x.Buffer1SurfacePitch = so.nbuf > 1 ? so.buf[1].stride : 0;
+    x.Buffer2SurfacePitch = so.nbuf > 2 ? so.buf[2].stride : 0, x.Buffer3SurfacePitch = so.nbuf > 3 ? so.buf[3].stride : 0;
+    put_cmd(b, x);
+    return !b.oom;
 }
 
 void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Program& fs) {
@@ -674,9 +769,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         T3DSTATE_DRAWING_RECTANGLE dr;
         dr.ClippedDrawingRectangleXMax = s.fb_width - 1, dr.ClippedDrawingRectangleYMax = s.fb_height - 1;
         put_cmd(b, dr);
-        T3DSTATE_SAMPLE_PATTERN sp;
-        sp._1xSample0XOffset = sp._1xSample0YOffset = 0.5f;
-        put_cmd(b, sp);
+        put_cmd(b, sample_pattern());
         put_cmd(b, T3DSTATE_AA_LINE_PARAMETERS{});
         put_cmd(b, T3DSTATE_WM_CHROMAKEY{});
         put_cmd(b, T3DSTATE_WM_HZ_OP{});
@@ -749,6 +842,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         put_cmd(b, T3DSTATE_URB_GS{});
     }
 
+    const bool multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
+    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
     // blend state
     {
         const uint32_t n = s.nrt ? s.nrt : 1;
@@ -756,6 +851,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         bool indep = false;
         for (uint32_t i = 0; i < s.nrt; ++i) indep |= indep_alpha(s.blend[i]);
         h.IndependentAlphaBlendEnable = indep;
+        h.AlphaToCoverageEnable = a2c, h.AlphaToOneEnable = s.samples > 1 && s.ms.alpha_to_one;
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(4 + 8 * n, 64, &q);
         if (!q) return false;
@@ -836,11 +932,12 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
     if (!next) {
         T3DSTATE_MULTISAMPLE ms;
         ms.PixelLocation = T3DSTATE_MULTISAMPLE::CENTER;
+        ms.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(s.samples));
         put_cmd(b, ms);
-        T3DSTATE_SAMPLE_MASK sm;
-        sm.SampleMask = 1;
-        put_cmd(b, sm);
     }
+    T3DSTATE_SAMPLE_MASK sm;
+    sm.SampleMask = s.ms.mask & ((1u << s.samples) - 1);
+    put_cmd(b, sm);
 
     // shader stages
     const uint32_t clip_written = (vs.clip_slots & 1 ? 0x0fu : 0) | (vs.clip_slots & 2 ? 0xf0u : 0);
@@ -863,7 +960,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         put_cmd(b, T3DSTATE_TE{});
         put_cmd(b, T3DSTATE_DS{});
         put_cmd(b, T3DSTATE_GS{});
-        put_cmd(b, T3DSTATE_STREAMOUT{});
+        if (!emit_streamout(b, s, vs)) return false;
     }
     const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst);
     {
@@ -875,6 +972,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         c.UserClipDistanceClipTestEnableBitmask = clip_mask, c.ForceUserClipDistanceClipTestEnableBitmask = true;
         c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
         c.ForceZeroRTAIndexEnable = true;
+        if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
         c.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0;
         c.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
         c.LineStripListProvokingVertexSelect = last_pv ? 1 : 0;
@@ -892,15 +990,15 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         rr.GlobalDepthOffsetClamp = s.rs.offset_clamp;
         rr.ScissorRectangleEnable = s.scissor_en;
         rr.ViewportZNearClipTestEnable = rr.ViewportZFarClipTestEnable = !clamp;
-        rr.AntialiasingEnable = s.rs.flags & abi::kPipeRsLineSmooth;
+        const bool smooth = (s.rs.flags & abi::kPipeRsLineSmooth) && !multisample;
+        rr.AntialiasingEnable = smooth, rr.DXMultisampleRasterizationEnable = multisample;
         put_cmd(b, rr);
         T3DSTATE_SF sf;
         sf.ViewportTransformEnable = sf.StatisticsEnable = true;
         sf.AALineDistanceMode = T3DSTATE_SF::AALINEDISTANCE_TRUE;
-        const bool smooth = s.rs.flags & abi::kPipeRsLineSmooth;
         sf.LineEndCapAntialiasingRegionWidth = smooth ? T3DSTATE_SF::_10pixels : T3DSTATE_SF::_05pixels;
-        const float width = smooth ? s.rs.line_width : roundf_(s.rs.line_width);
-        sf.LineWidth = width < 1.5f ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide (iris get_line_width)
+        const float width = smooth || multisample ? s.rs.line_width : roundf_(s.rs.line_width);
+        sf.LineWidth = width < 1.5f && !multisample ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide (iris get_line_width)
         const bool prog_ps = (s.rs.flags & abi::kPipeRsProgPointSize) && vs.point_size;
         sf.PointWidthSource = prog_ps ? T3DSTATE_SF::Vertex : T3DSTATE_SF::State;
         sf.PointWidth = clampf(s.rs.point_size, kMinPointSize, kMaxPointSize);
@@ -968,7 +1066,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         T3DSTATE_PS_BLEND pb;
         bool writable = false;
         for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
-        pb.HasWriteableRT = writable;
+        pb.HasWriteableRT = writable, pb.AlphaToCoverageEnable = a2c;
         if (s.nrt) {
             BLEND_STATE_ENTRY e;
             blend_entry(e, s.blend[0], s.rt[0].integer, s.rt_alpha_one[0]);
@@ -1091,6 +1189,12 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         p.BaseVertexLocation = s.draw.indexed ? s.draw.base_vertex : 0;
         put_cmd(b, p);
     }
+    if (s.so.nbuf) { // later batches and the CPU read the buffers
+        PIPE_CONTROL pc;
+        pc.PipeControlFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
+        pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
+        pipe_control(b, pc, scratch);
+    }
     if (s.count_end) depth_count(b, s.count_end);
     if (st[0].bt >= 0x10000 || st[1].bt >= 0x10000) return false;
     return !b.oom;
@@ -1128,6 +1232,15 @@ bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_
         }
     }
     return !b.oom;
+}
+
+// Written once the commands before it have finished and their targets are flushed
+void timestamp(Batch& b, uint64_t addr) {
+    PIPE_CONTROL pc;
+    pc.RenderTargetCacheFlushEnable = pc.DepthCacheFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
+    pc.DepthStallEnable = true; // Wa_1409600907
+    pc.PostSyncOperation = PIPE_CONTROL::WriteTimestamp, pc.Address = addr;
+    put_cmd(b, pc);
 }
 
 } // namespace fb::xe

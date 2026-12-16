@@ -12,13 +12,13 @@ namespace glint {
 namespace {
 
 uint32_t format_comps(GLenum format) {
-    switch (format) {
+    switch (integer_ok() ? plain_format(format) : format) {
     case GL_RED: case GL_GREEN: case GL_BLUE: case GL_ALPHA: case GL_LUMINANCE: case GL_DEPTH_COMPONENT:
     case GL_INTENSITY: case GL_STENCIL_INDEX:
         return 1;
     case GL_LUMINANCE_ALPHA: case GL_RG: return 2;
     case GL_RGB: case GL_BGR: return 3;
-    case GL_RGBA: case GL_BGRA: return 4;
+    case GL_RGBA: case GL_BGRA: case GL_ABGR_EXT: return 4;
     default: return 0;
     }
 }
@@ -73,36 +73,42 @@ template <typename T> T load(const uint8_t* p) {
     return v;
 }
 
-// Component i of a pixel as float (GL 2.1 table 2.9 normalization).
+float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+// Signed normalized values as the stored formats define them (GL 4.2 equation 2.2): zero converts exactly
+float snorm(int32_t c, float max) { return static_cast<float>(c) < -max ? -1.0f : static_cast<float>(c) / max; }
+int32_t to_snorm(double c, double max) {
+    const double v = (c < -1.0 ? -1.0 : c > 1.0 ? 1.0 : c) * max;
+    return static_cast<int32_t>(v < 0 ? v - 0.5 : v + 0.5);
+}
+
+// Component i of a pixel as float.
 float component(GLenum type, const uint8_t* p, uint32_t i) {
     switch (type) {
     case GL_UNSIGNED_BYTE:  return p[i] / 255.0f;
-    case GL_BYTE:           return (2.0f * static_cast<int8_t>(p[i]) + 1.0f) / 255.0f;
+    case GL_BYTE:           return snorm(static_cast<int8_t>(p[i]), 127.0f);
     case GL_UNSIGNED_SHORT: return load<uint16_t>(p + 2 * i) / 65535.0f;
-    case GL_SHORT:          return (2.0f * load<int16_t>(p + 2 * i) + 1.0f) / 65535.0f;
+    case GL_SHORT:          return snorm(load<int16_t>(p + 2 * i), 32767.0f);
     case GL_UNSIGNED_INT:   return static_cast<float>(load<uint32_t>(p + 4 * i) / 4294967295.0);
-    case GL_INT:            return static_cast<float>((2.0 * load<int32_t>(p + 4 * i) + 1.0) / 4294967295.0);
+    case GL_INT:            return snorm(load<int32_t>(p + 4 * i), 2147483647.0f);
     case GL_FLOAT:          return load<float>(p + 4 * i);
     case GL_HALF_FLOAT:     return gpu::sw::h2f(load<uint16_t>(p + 2 * i));
     default:                return 0.0f;
     }
 }
 
-float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
-
 template <typename T> void store(uint8_t* p, T v) { __builtin_memcpy(p, &v, sizeof(v)); }
 
-// Normalized component to an integer type (GL 2.1 table 4.7): unsigned (2^b - 1)c, signed ((2^b - 1)c - 1) / 2
+// Normalized component to an integer type: unsigned (2^b - 1)c, signed (2^(b-1) - 1)c
 void store_component(GLenum type, uint8_t* p, uint32_t i, float c) {
     auto un = [&](double m) { return static_cast<double>(c) * m + 0.5; };
-    auto sn = [&](double m) { const double v = (static_cast<double>(c) * m - 1.0) * 0.5; return v < 0 ? v - 0.5 : v + 0.5; };
     switch (type) {
     case GL_UNSIGNED_BYTE:  p[i] = static_cast<uint8_t>(un(255.0)); break;
-    case GL_BYTE:           p[i] = static_cast<uint8_t>(static_cast<int8_t>(sn(255.0))); break;
+    case GL_BYTE:           p[i] = static_cast<uint8_t>(to_snorm(c, 127.0)); break;
     case GL_UNSIGNED_SHORT: store(p + 2 * i, static_cast<uint16_t>(un(65535.0))); break;
-    case GL_SHORT:          store(p + 2 * i, static_cast<int16_t>(sn(65535.0))); break;
+    case GL_SHORT:          store(p + 2 * i, static_cast<int16_t>(to_snorm(c, 32767.0))); break;
     case GL_UNSIGNED_INT:   store(p + 4 * i, static_cast<uint32_t>(un(4294967295.0))); break;
-    case GL_INT:            store(p + 4 * i, static_cast<int32_t>(sn(4294967295.0))); break;
+    case GL_INT:            store(p + 4 * i, to_snorm(c, 2147483647.0)); break;
     case GL_FLOAT:          store(p + 4 * i, c); break;
     case GL_HALF_FLOAT:     store(p + 2 * i, gpu::sw::f2h(c)); break;
     default: break;
@@ -160,9 +166,45 @@ GLenum px_error(GLenum format, GLenum type) {
     // Packed depth/stencil pixels have types of their own (EXT_packed_depth_stencil, ARB_depth_buffer_float)
     const bool ds_type = ds_bytes(type) == 4u || (ds_bytes(type) && depth_float());
     if (format == GL_DEPTH_STENCIL) return ds_type ? GL_NO_ERROR : GL_INVALID_ENUM;
+    // Integer components come from integer types, packed ones included (GL 3.3 table 3.8)
+    if (int_pixels(format)) {
+        const Packed* pk = packed(type);
+        if (!integer_ok() || (pk ? !pk->bits[0] : type < GL_BYTE || type > GL_UNSIGNED_INT)) return GL_INVALID_ENUM;
+        return px_valid(plain_format(format), type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
+    }
     if (ds_type) return format_comps(format) ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
     if (!format_comps(format) || (!packed(type) && !type_bytes(type))) return GL_INVALID_ENUM;
     return px_valid(format, type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
+}
+
+bool px_packed_load(GLenum type, const uint8_t* p, bool swap, int64_t c[4]) {
+    const Packed* pk = packed(type);
+    if (!pk || !pk->bits[0]) return false;
+    uint32_t v = pk->bytes == 1 ? p[0] : pk->bytes == 2 ? load<uint16_t>(p) : load<uint32_t>(p);
+    if (swap && pk->bytes > 1) v = pk->bytes == 2 ? __builtin_bswap16(static_cast<uint16_t>(v)) : __builtin_bswap32(v);
+    uint32_t shift = pk->rev ? 0u : pk->bytes * 8u;
+    for (uint32_t i = 0; i < pk->n; ++i) {
+        if (!pk->rev) shift -= pk->bits[i];
+        c[i] = v >> shift & ((1u << pk->bits[i]) - 1u);
+        if (pk->rev) shift += pk->bits[i];
+    }
+    return true;
+}
+
+bool px_packed_store(GLenum type, uint8_t* p, bool swap, const int64_t c[4]) {
+    const Packed* pk = packed(type);
+    if (!pk || !pk->bits[0]) return false;
+    uint32_t w = 0, shift = pk->rev ? 0u : pk->bytes * 8u;
+    for (uint32_t i = 0; i < pk->n; ++i) {
+        const int64_t hi = (int64_t{1} << pk->bits[i]) - 1;
+        if (!pk->rev) shift -= pk->bits[i];
+        w |= static_cast<uint32_t>(c[i] < 0 ? 0 : c[i] > hi ? hi : c[i]) << shift;
+        if (pk->rev) shift += pk->bits[i];
+    }
+    if (pk->bytes == 1) p[0] = static_cast<uint8_t>(w);
+    else if (pk->bytes == 2) store(p, swap ? __builtin_bswap16(static_cast<uint16_t>(w)) : static_cast<uint16_t>(w));
+    else store(p, swap ? __builtin_bswap32(w) : w);
+    return true;
 }
 
 size_t px_bytes(GLenum format, GLenum type) {
@@ -211,6 +253,7 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     case GL_BGR:  rgba[0] = c[2], rgba[1] = c[1], rgba[2] = c[0]; break;
     case GL_RGBA: for (int i = 0; i < 4; ++i) rgba[i] = c[i]; break;
     case GL_BGRA: rgba[0] = c[2], rgba[1] = c[1], rgba[2] = c[0], rgba[3] = c[3]; break;
+    case GL_ABGR_EXT: for (int i = 0; i < 4; ++i) rgba[i] = c[3 - i]; break;
     default: break;
     }
     const GlContext& g = ctx();
@@ -301,7 +344,8 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
         float x[4];
         const bool all = !clamp && (type == GL_FLOAT || type == GL_HALF_FLOAT || type == GL_UNSIGNED_INT_10F_11F_11F_REV ||
                                     type == GL_UNSIGNED_INT_5_9_9_9_REV);
-        auto lim = [all](float f) { return all ? f : clamp01(f); };
+        const float lo = !clamp && (type == GL_BYTE || type == GL_SHORT || type == GL_INT) ? -1.0f : 0.0f;
+        auto lim = [all, lo](float f) { return all ? f : f < lo ? lo : f > 1.0f ? 1.0f : f; };
         for (int i = 0; i < 4; ++i) x[i] = lim(v[i] * g.px_scale[i] + g.px_bias[i]);
         if (g.map_color)
             for (uint32_t i = 0; i < 4; ++i) x[i] = lim(pixel_map_color(GL_PIXEL_MAP_R_TO_R + i, x[i]));
@@ -317,6 +361,9 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
         case GL_RGB:  c[0] = x[0], c[1] = x[1], c[2] = x[2], n = 3; break;
         case GL_BGR:  c[0] = x[2], c[1] = x[1], c[2] = x[0], n = 3; break;
         case GL_BGRA: c[0] = x[2], c[1] = x[1], c[2] = x[0], c[3] = x[3], n = 4; break;
+        case GL_ABGR_EXT: for (int i = 0; i < 4; ++i) c[i] = x[3 - i];
+                      n = 4;
+                      break;
         default:      for (int i = 0; i < 4; ++i) c[i] = x[i];
                       n = 4;
                       break;
@@ -371,6 +418,8 @@ GLenum base_internal_format(GLint f) {
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
         return ctx().glsl ? GL_RGBA : GL_NONE;
+    case GL_COMPRESSED_RED_RGTC1: case GL_COMPRESSED_SIGNED_RED_RGTC1: return rgtc_ok() ? GL_RED : GL_NONE;
+    case GL_COMPRESSED_RG_RGTC2: case GL_COMPRESSED_SIGNED_RG_RGTC2: return rgtc_ok() ? GL_RG : GL_NONE;
     case 4: case GL_RGBA: case GL_RGBA2: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2:
     case GL_RGBA12: case GL_RGBA16: case GL_SRGB_ALPHA: case GL_SRGB8_ALPHA8: case GL_COMPRESSED_RGBA:
     case GL_COMPRESSED_SRGB_ALPHA:
@@ -398,12 +447,23 @@ GLenum base_internal_format(GLint f) {
     case GL_R11F_G11F_B10F: case GL_RGB9_E5: return packed_float_ok() ? GL_RGB : GL_NONE;
     case GL_R16F: case GL_R32F: return color_float() ? GL_RED : GL_NONE;
     case GL_RG16F: case GL_RG32F: return color_float() ? GL_RG : GL_NONE;
+    case GL_RED_SNORM: case GL_R8_SNORM: case GL_R16_SNORM: return norm_wide_ok() ? GL_RED : GL_NONE;
+    case GL_RG_SNORM: case GL_RG8_SNORM: case GL_RG16_SNORM: return norm_wide_ok() ? GL_RG : GL_NONE;
+    case GL_RGB_SNORM: case GL_RGB8_SNORM: case GL_RGB16_SNORM: return norm_wide_ok() ? GL_RGB : GL_NONE;
+    case GL_RGBA_SNORM: case GL_RGBA8_SNORM: case GL_RGBA16_SNORM: return norm_wide_ok() ? GL_RGBA : GL_NONE;
+    case GL_ALPHA_SNORM: case GL_ALPHA8_SNORM: case GL_ALPHA16_SNORM: return norm_wide_ok() ? GL_ALPHA : GL_NONE;
+    case GL_LUMINANCE_SNORM: case GL_LUMINANCE8_SNORM: case GL_LUMINANCE16_SNORM:
+        return norm_wide_ok() ? GL_LUMINANCE : GL_NONE;
+    case GL_LUMINANCE_ALPHA_SNORM: case GL_LUMINANCE8_ALPHA8_SNORM: case GL_LUMINANCE16_ALPHA16_SNORM:
+        return norm_wide_ok() ? GL_LUMINANCE_ALPHA : GL_NONE;
+    case GL_INTENSITY_SNORM: case GL_INTENSITY8_SNORM: case GL_INTENSITY16_SNORM:
+        return norm_wide_ok() ? GL_INTENSITY : GL_NONE;
     case GL_DEPTH_COMPONENT32F: return depth_float() ? GL_DEPTH_COMPONENT : GL_NONE;
     case GL_DEPTH32F_STENCIL8: return depth_float() ? GL_DEPTH_STENCIL : GL_NONE;
     case GL_BGRA:
         return GL_RGBA;
     default:
-        return GL_NONE;
+        return int_base(static_cast<GLenum>(f));
     }
 }
 
@@ -436,6 +496,8 @@ bool srgb_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeat
 
 bool packed_float_ok() { return color_float() && (ctx().pipe_caps.features & abi::kPipeFeatFmtWide); }
 
+bool norm_wide_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatFmtWide); }
+
 abi::PipeFmt color_fmt(GLenum ifmt) {
     switch (ifmt) {
     case GL_SRGB: case GL_SRGB8: case GL_SRGB_ALPHA: case GL_SRGB8_ALPHA8: case GL_SLUMINANCE: case GL_SLUMINANCE8:
@@ -444,6 +506,23 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
         return srgb_ok() ? kSrgbFmt : kColorFmt;
+    default: break;
+    }
+    if (const abi::PipeFmt f = int_fmt(ifmt); f != abi::PipeFmt::kNone) return f;
+    if (norm_wide_ok()) switch (ifmt) {
+    case GL_RGB10: case GL_RGB10_A2: return abi::PipeFmt::kR10G10B10A2Unorm;
+    case GL_RGBA16: case GL_RGB16: case GL_RGBA12: case GL_RGB12: case GL_ALPHA16: case GL_ALPHA12: case GL_LUMINANCE16:
+    case GL_LUMINANCE12: case GL_LUMINANCE16_ALPHA16: case GL_LUMINANCE12_ALPHA12: case GL_LUMINANCE12_ALPHA4:
+    case GL_INTENSITY16: case GL_INTENSITY12: case GL_R16: case GL_RG16:
+        return abi::PipeFmt::kR16G16B16A16Unorm;
+    case GL_RED_SNORM: case GL_RG_SNORM: case GL_RGB_SNORM: case GL_RGBA_SNORM: case GL_R8_SNORM: case GL_RG8_SNORM:
+    case GL_RGB8_SNORM: case GL_RGBA8_SNORM: case GL_ALPHA_SNORM: case GL_LUMINANCE_SNORM:
+    case GL_LUMINANCE_ALPHA_SNORM: case GL_INTENSITY_SNORM: case GL_ALPHA8_SNORM: case GL_LUMINANCE8_SNORM:
+    case GL_LUMINANCE8_ALPHA8_SNORM: case GL_INTENSITY8_SNORM:
+        return abi::PipeFmt::kR8G8B8A8Snorm;
+    case GL_R16_SNORM: case GL_RG16_SNORM: case GL_RGB16_SNORM: case GL_RGBA16_SNORM: case GL_ALPHA16_SNORM:
+    case GL_LUMINANCE16_SNORM: case GL_LUMINANCE16_ALPHA16_SNORM: case GL_INTENSITY16_SNORM:
+        return abi::PipeFmt::kR16G16B16A16Snorm;
     default: break;
     }
     if (!color_float()) return kColorFmt;
@@ -462,9 +541,11 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
 
 void color_fmt_bits(abi::PipeFmt f, GLint bits[4]) {
     const bool r11 = f == abi::PipeFmt::kR11G11B10Float;
-    const GLint n = r11 ? 11 : f == abi::PipeFmt::kR9G9B9E5Float ? 9 : static_cast<GLint>(fmt_words(f) * 8u);
+    const bool rgb10 = f == abi::PipeFmt::kR10G10B10A2Unorm;
+    const GLint n = r11 ? 11 : rgb10 ? 10 : f == abi::PipeFmt::kR9G9B9E5Float ? 9 : static_cast<GLint>(fmt_words(f) * 8u);
     bits[0] = bits[1] = bits[2] = bits[3] = n;
     if (r11) bits[2] = 10;
+    if (rgb10) bits[3] = 2;
 }
 
 void color_load(abi::PipeFmt f, const uint32_t* p, float v[4]) {
@@ -476,6 +557,16 @@ void color_load(abi::PipeFmt f, const uint32_t* p, float v[4]) {
         gpu::sw::unpack_r11g11b10f(p[0], v), v[3] = 1.0f;
     } else if (f == abi::PipeFmt::kR9G9B9E5Float) {
         gpu::sw::unpack_rgb9e5(p[0], v), v[3] = 1.0f;
+    } else if (f == abi::PipeFmt::kR10G10B10A2Unorm) {
+        for (uint32_t i = 0; i < 3; ++i) v[i] = static_cast<float>(p[0] >> 10u * i & 0x3ffu) / 1023.0f;
+        v[3] = static_cast<float>(p[0] >> 30) / 3.0f;
+    } else if (f == abi::PipeFmt::kR16G16B16A16Unorm || f == abi::PipeFmt::kR16G16B16A16Snorm) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            const auto c = static_cast<uint16_t>(p[i / 2u] >> (i & 1u) * 16u);
+            v[i] = f == abi::PipeFmt::kR16G16B16A16Unorm ? c / 65535.0f : snorm(static_cast<int16_t>(c), 32767.0f);
+        }
+    } else if (f == abi::PipeFmt::kR8G8B8A8Snorm) {
+        for (uint32_t i = 0; i < 4; ++i) v[i] = snorm(static_cast<int8_t>(p[0] >> 8u * i), 127.0f);
     } else {
         constexpr float k = 1.0f / 255.0f;
         v[0] = ((p[0] >> 16) & 0xffu) * k, v[1] = ((p[0] >> 8) & 0xffu) * k, v[2] = (p[0] & 0xffu) * k, v[3] = (p[0] >> 24) * k;
@@ -491,6 +582,19 @@ void color_store(abi::PipeFmt f, uint32_t* p, const float v[4]) {
         p[0] = gpu::sw::pack_r11g11b10f(v);
     } else if (f == abi::PipeFmt::kR9G9B9E5Float) {
         p[0] = gpu::sw::pack_rgb9e5(v);
+    } else if (f == abi::PipeFmt::kR10G10B10A2Unorm) {
+        auto un = [](float c, float m) { return static_cast<uint32_t>(clamp01(c) * m + 0.5f); };
+        p[0] = un(v[0], 1023.0f) | un(v[1], 1023.0f) << 10 | un(v[2], 1023.0f) << 20 | un(v[3], 3.0f) << 30;
+    } else if (f == abi::PipeFmt::kR16G16B16A16Unorm || f == abi::PipeFmt::kR16G16B16A16Snorm) {
+        p[0] = p[1] = 0u;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t c = f == abi::PipeFmt::kR16G16B16A16Unorm ? static_cast<uint32_t>(clamp01(v[i]) * 65535.0f + 0.5f)
+                                                                     : static_cast<uint32_t>(to_snorm(v[i], 32767.0)) & 0xffffu;
+            p[i / 2u] |= c << (i & 1u) * 16u;
+        }
+    } else if (f == abi::PipeFmt::kR8G8B8A8Snorm) {
+        p[0] = 0u;
+        for (uint32_t i = 0; i < 4; ++i) p[0] |= (static_cast<uint32_t>(to_snorm(v[i], 127.0)) & 0xffu) << 8u * i;
     } else {
         p[0] = to8(v[3]) << 24 | to8(v[0]) << 16 | to8(v[1]) << 8 | to8(v[2]);
     }
@@ -611,6 +715,7 @@ void index_rgba(uint32_t i, float rgba[4]) {
 } // namespace
 
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store) {
+    if (integer_ok() && int_pixels(format)) return set_err(GL_INVALID_OPERATION); // GL 3.0 section 3.7.4
     GlContext& g = ctx();
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
     const bool both = format == GL_DEPTH_STENCIL; // EXT_packed_depth_stencil
@@ -624,8 +729,9 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
     if (!ci && !bitmap)
         if (const GLenum e = px_error(format, type)) return set_err(e);
     if (begin_reject()) return;
+    if (draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if ((depth && !active_has_depth(g)) || ((stencil || both) && !active_has_stencil(g))) return set_err(GL_INVALID_OPERATION);
-    if (!fb_draw_ok()) return;
+    if (!fb_raster_ok()) return;
     if (!g.raster_valid || fb_raster(GL_DRAW_PIXEL_TOKEN) || !w || !h || !pixels || !g.glsl) return;
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
     gpu::Vec<uint32_t> img;
@@ -639,9 +745,9 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
     const size_t bpp = bitmap ? 0u : ci ? type_bytes(type) : px_bytes(format, type);
     const UnpackRows src(pixels, uw, bpp, packed(type) ? bpp : type_bytes(type), store);
     const bool zfloat = depth && active_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
-    // Colours keep their range and precision for floating-point buffers
+    // Colours keep their range and precision for buffers with more than 8 bits
     const bool colour = !depth && !stencil;
-    const abi::PipeFmt fmt = zfloat ? abi::PipeFmt::kR32Float : colour && draw_float(g) ? abi::PipeFmt::kR32G32B32A32Float : kColorFmt;
+    const abi::PipeFmt fmt = zfloat ? abi::PipeFmt::kR32Float : colour && draw_wide(g) ? abi::PipeFmt::kR32G32B32A32Float : kColorFmt;
     const uint32_t words = fmt_words(fmt);
     if (!img.resize(size_t{uw} * uh * words)) return set_err(GL_OUT_OF_MEMORY);
     auto depth_texel = [zfloat](double z) { return zfloat ? gpu::fmath::bits(static_cast<float>(z)) : to_d24(z); };
@@ -688,6 +794,7 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
 using namespace glint;
 
 void glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const GLvoid* pixels) {
+    if (core_rejects()) return;
     UnpackSource us(format, type, w, h, 0, pixels);
     if (!us.ok) return;
     if (gl_compile_image(pixels, w, h, 0, format, type, [=](const void* d_) { glDrawPixels(w, h, format, type, static_cast<const GLvoid*>(d_)); })) return;
@@ -714,9 +821,9 @@ void glint::unpack_bitmap(uint32_t w, uint32_t h, const uint8_t* src, uint8_t* o
 // Draws an unpacked bitmap (one byte per pixel) at the raster position and advances it
 void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* bits) {
     GlContext& g = ctx();
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if (!fb_draw_ok() || !g.raster_valid) return;
-    if (!fb_raster(GL_BITMAP_TOKEN) && w && h && bits && g.glsl) {
+    if (!fb_raster(GL_BITMAP_TOKEN) && fb_raster_ok() && w && h && bits && g.glsl) {
         gpu::Vec<uint32_t> img;
         if (!img.resize(size_t{w} * h)) return set_err(GL_OUT_OF_MEMORY);
         for (size_t i = 0; i < size_t{w} * h; ++i) img[i] = bits[i] ? 0xff000000u : 0u;
@@ -733,6 +840,7 @@ void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* 
 
 void glBitmap(GLsizei w, GLsizei h, GLfloat xorig, GLfloat yorig, GLfloat xmove, GLfloat ymove,
               const GLubyte* bitmap) {
+    if (core_rejects()) return;
     GlContext& g = ctx();
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
@@ -845,17 +953,20 @@ template <typename T> static void pixel_map_pack(GLenum map, T* values, float sc
 }
 
 void glPixelMapfv(GLenum map, GLsizei mapsize, const GLfloat* values) {
+    if (core_rejects()) return;
     pixel_map_unpack(map, mapsize, values, 0.0f, glPixelMapfv);
 }
 void glPixelMapuiv(GLenum map, GLsizei mapsize, const GLuint* values) {
+    if (core_rejects()) return;
     pixel_map_unpack(map, mapsize, values, 4294967295.0f, glPixelMapuiv);
 }
 void glPixelMapusv(GLenum map, GLsizei mapsize, const GLushort* values) {
+    if (core_rejects()) return;
     pixel_map_unpack(map, mapsize, values, 65535.0f, glPixelMapusv);
 }
-void glGetPixelMapfv(GLenum map, GLfloat* values) { pixel_map_pack(map, values, 0.0f); }
-void glGetPixelMapuiv(GLenum map, GLuint* values) { pixel_map_pack(map, values, 4294967295.0f); }
-void glGetPixelMapusv(GLenum map, GLushort* values) { pixel_map_pack(map, values, 65535.0f); }
+void glGetPixelMapfv(GLenum map, GLfloat* values) { if (core_rejects()) return; pixel_map_pack(map, values, 0.0f); }
+void glGetPixelMapuiv(GLenum map, GLuint* values) { if (core_rejects()) return; pixel_map_pack(map, values, 4294967295.0f); }
+void glGetPixelMapusv(GLenum map, GLushort* values) { if (core_rejects()) return; pixel_map_pack(map, values, 65535.0f); }
 
 // Element size of a pixel type: the whole pixel for packed types, one bit's byte for GL_BITMAP, 0 if unknown
 uint32_t glint::px_elem_bytes(GLenum type) {
@@ -965,6 +1076,7 @@ void glint::accum_clear() {
 }
 
 void glAccum(GLenum op, GLfloat value) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glAccum(op, value); })) return;
     GlContext& g = ctx();
     if (begin_reject()) return;
@@ -1006,7 +1118,7 @@ void glAccum(GLenum op, GLfloat value) {
                              to8(p[2] * value);
         }
     }
-    if (!fb_draw_ok() || !g.glsl) return;
+    if (!fb_raster_ok() || !g.glsl) return;
     const float x0 = static_cast<float>(r[0]), y0 = static_cast<float>(r[1]);
     if (!glsl_draw_image(PixDraw::kRaw, img.data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h), x0, y0,
                          x0 + static_cast<float>(w), y0 + static_cast<float>(h)))

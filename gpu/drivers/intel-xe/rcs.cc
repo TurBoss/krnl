@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gt.h"
+#include "render.h"
 #include "regs.h"
 #include "xe_tables.h"
 #include "core/mem.h"
@@ -103,6 +103,8 @@ void emit_barrier(Engine& e) {
 // First request: context workarounds, L3 allocation and the 3D pipeline; the context image saves them.
 bool first_request(Device& d) {
     Engine& e = *d.rcs;
+    engine_workarounds(d);
+    if (d.r3d) d.r3d->d16 = -1;
     Wa wa[8];
     const uint32_t n = ctx_workarounds(d, wa);
     if (!ring_begin(e, 2 * 6 + 2 + 2 * n + 1 + 4 + 2 + request_overhead(e))) return false;
@@ -162,8 +164,8 @@ bool rcs_init(Device& d) {
     if (!e) return d.fail("rcs: out of memory");
     e->name = "rcs0", e->kind = EngineKind::kRender, e->base = T::RENDER_RING_BASE, e->tlb_inv = T::GEN12_GFX_TLB_INV_CR;
     e->offsets = tables::kGen12RcsOffsets, e->lrc_pages = kLrcPages, e->ring_bytes = kRingBytes;
+    e->setup = first_request;
     d.rcs = e;
-    engine_workarounds(d);
     if (!engine_start(d, *e)) return false;
     if (!first_request(d)) {
         e->ok = false;

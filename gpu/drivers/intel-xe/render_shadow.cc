@@ -30,12 +30,8 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 uint64_t pool_va(const Device& d, uint64_t vram) { return d.scanout.gtt + vram; }
 
-// One aspect of a depth / stencil format: its 3DSTATE_DEPTH_BUFFER format, the UINT view of the shadow texels, and
-// how the packed linear texels hold it (UINT view, channels, channel read for shadow red).
-struct Aspect {
-    uint32_t hw = 0, bytes = 0, view = 0, linear = 0;
-    uint8_t mask = 0xf, channel = 0;
-};
+} // namespace
+
 bool aspect(P::PipeFmt f, ShadowKind kind, Aspect& o) {
     constexpr uint32_t kRgba8Uint = 203;
     o = Aspect{};
@@ -61,6 +57,8 @@ bool aspect(P::PipeFmt f, ShadowKind kind, Aspect& o) {
     default: return false;
     }
 }
+
+namespace {
 
 uint32_t layer_count(const P::Texture& t) { return t.target == abi::PipeTexTarget::k3D ? 1 : (t.depth ? t.depth : 1); }
 
@@ -302,12 +300,15 @@ bool depth_supported(Device& d, const P::Surface& zs) {
     Aspect a;
     if (!d.r3d) return no(d, "no render engine");
     if (!aspect(zs.fmt, ShadowKind::kDepth, a)) return no(d, "depth target format", pipe_ev(zs.fmt));
-    return (zs.pitch && zs.width && zs.height && zs.width <= 16384 && zs.height <= 16384) ||
+    return ((zs.pitch || zs.samples > 1) && zs.width && zs.height && zs.width <= 16384 && zs.height <= 16384) ||
            no(d, "depth target pitch or size");
 }
 
 bool tex_supported(Device& d, const P::Texture& t) {
     if (fmt_tex(t.fmt) == kNoSurfaceFormat) return no(d, "texture format", pipe_ev(t.fmt));
+    if (t.target == abi::PipeTexTarget::kBuffer)
+        return (t.width && t.width <= kMaxTexelBuffer && !P::fmt_info(t.fmt).compressed && !(t.mem.vram & (P::fmt_info(t.fmt).bytes - 1u))) ||
+               no(d, "buffer texture range", t.width);
     if (!t.width || !t.height || t.width > 16384 || t.height > 16384) return no(d, "texture size");
     if (is_1d(t) && (P::fmt_info(t.fmt).compressed || t.height != 1)) return no(d, "compressed or tall 1D texture", pipe_ev(t.fmt));
     if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && P::view_layers(t) % 6)
@@ -318,6 +319,7 @@ bool tex_supported(Device& d, const P::Texture& t) {
 bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out) {
     Render& r = *d.r3d;
     Aspect a;
+    if (zs.samples > 1) return ms_target(d, zs, kind, out);
     if (!aspect(zs.fmt, kind, a)) return false;
     Shadow* s = find(d, zs.mem.vram, kind);
     if (s && (s->fmt != zs.fmt || s->width != zs.width || s->height != zs.height || s->src_pitch != zs.pitch)) {
@@ -361,6 +363,7 @@ bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
 }
 
 bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
+    if (s.samples > 1) return ms_target(d, s, ShadowKind::kColor, out);
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
     Shadow* t = find(d, s.mem.vram, ShadowKind::kColor);
     const bool fits = t && t->src_pitch == s.pitch && t->width == s.width && t->height == s.height &&
@@ -385,6 +388,14 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     ++d.r3d->serial;
     const bool full = !r.x && !r.y && r.w >= zs.width && r.h >= zs.height;
     HwSurf t;
+    if (zs.samples > 1) {
+        HwSurf st;
+        const bool sten = smask && has_stencil(zs);
+        if ((depth && !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) ||
+            (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)))
+            return false;
+        return rect_clear_zs(d, depth ? &t : nullptr, z, sten ? &st : nullptr, smask, sval, r);
+    }
     if (depth) {
         Aspect a;
         if (!aspect(zs.fmt, ShadowKind::kDepth, a) || !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) return false;
@@ -403,7 +414,7 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     }
     if (smask && has_stencil(zs)) {
         if (!zs_target(d, zs, ShadowKind::kStencil, true, full && smask == 0xff, t)) return false;
-        if (!rect_clear_stencil(d, t, r, smask, sval)) return false;
+        if (!rect_clear_zs(d, nullptr, 0, &t, smask, sval, r)) return false;
     }
     return true;
 }
@@ -416,6 +427,11 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     out.format = fmt_tex(t.fmt), out.integer = fi.kind == P::kUint || fi.kind == P::kSint;
     out.width = t.width, out.height = t.height;
     for (uint32_t k = 0; k < 4; ++k) out.swizzle[k] = scs(t.swizzle[k]);
+    if (t.target == abi::PipeTexTarget::kBuffer) {
+        out.type = kSurftypeBuffer, out.pitch = fi.bytes, out.bytes = uint64_t{t.width} * fi.bytes;
+        out.addr = pool_va(d, t.mem.vram);
+        return before_gpu_read(d, t.mem);
+    }
     const uint32_t top = t.max_level < t.levels - 1 ? t.max_level : t.levels - 1;
     out.min_lod = t.base_level < t.levels ? t.base_level : t.levels - 1;
     out.levels = top >= out.min_lod ? top - out.min_lod + 1 : 1;
@@ -427,6 +443,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     case abi::PipeTexTarget::kCubeArray: out.type = kSurftypeCube; break;
     default: out.type = kSurftype2D; break;
     }
+    if (t.samples > 1) return out.depth = P::view_layers(t), out.layer = t.first_layer, ms_tex_surface(d, t, out);
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     out.depth = P::view_layers(t) ? P::view_layers(t) : 1;
     out.layer = is3d ? 0 : t.first_layer;

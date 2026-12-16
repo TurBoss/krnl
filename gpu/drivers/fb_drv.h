@@ -188,6 +188,10 @@ struct FbDev {
     bool (*pipe_blit)(FbDev* self, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr,
                       const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter,
                       bool mirror_x, bool mirror_y) = nullptr;
+    // Optional: the whole blit, also of multisampled surfaces (abi kPipeBlitRegion) and single depth/stencil aspects.
+    // False for what the driver cannot do: gpu-srv then tries pipe_blit and software.
+    bool (*pipe_blit_region)(FbDev* self, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src,
+                             const gpu::pipe::Blit& b) = nullptr;
     // 2D commands of gpu-srv on the pipe hooks. Row pitch multiple for linear colour targets, 0 = 2D runs without the pipe.
     uint32_t pipe_2d_pitch = 0;
     bool pipe_tex_linear = false; // samples textures with Texture::pitch at that multiple (else gpu-srv copies sources)

@@ -73,6 +73,7 @@ COMMON_INCS=(
     -I"$OUT_DIR/gen"
     -I"$PIGLIT_GEN"
     -I"$PIGLIT_SRC/tests/util"
+    -I"$PIGLIT_SRC/tests/util/piglit-framework-gl"
     -I"$PIGLIT_SRC/src"
     -I"$PIGLIT_SRC/tests/shaders"
     -isystem "$KRNL_ROOT/include/libc"
@@ -133,6 +134,11 @@ compile_cxx() {
     fi
 }
 
+# GLUT framework with the context fallback
+GLUT_FW="$OUT_DIR/gen/piglit_glut_framework.c"
+patch -s -p1 -o "$GLUT_FW.new" "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_glut_framework.c" < "$SCRIPT_DIR/piglit-glut-context.patch"
+if cmp -s "$GLUT_FW.new" "$GLUT_FW"; then rm "$GLUT_FW.new"; else mv "$GLUT_FW.new" "$GLUT_FW"; fi
+
 UTIL_C_SRCS=(
     "$PIGLIT_SRC/tests/util/piglit-log.c"
     "$PIGLIT_SRC/tests/util/piglit-util.c"
@@ -146,7 +152,7 @@ UTIL_C_SRCS=(
     "$PIGLIT_SRC/tests/util/piglit-util-png.c"
     "$PIGLIT_SRC/tests/util/piglit-framework-gl.c"
     "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_gl_framework.c"
-    "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_glut_framework.c"
+    "$GLUT_FW"
     "$PIGLIT_SRC/tests/util/piglit-shader.c"
     "$PIGLIT_SRC/tests/util/piglit-shader-test.c"
     "$PIGLIT_SRC/tests/util/piglit_ktx.c"
@@ -200,26 +206,47 @@ link_test() {
 PIGLIT_SUITE="${PIGLIT_SUITE:-all}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 
+# Compiles one C or C++ test source, quietly
+test_obj() {
+    if [[ "$1" == *.cpp ]]; then clang++ "${CXXFLAGS[@]}" "-I$(dirname "$1")" -c "$1" -o "$2"
+    else clang "${CFLAGS[@]}" "-I$(dirname "$1")" -c "$1" -o "$2"; fi
+}
+
 build_one_c_test() {
     local name="$1"
     local src="$2"
     local obj="$OBJ_DIR/tests/${name}.o"
     local log="$OBJ_DIR/tests/${name}.log"
-    local dir_inc="-I$(dirname "$src")"
     if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
-        if ! clang "${CFLAGS[@]}" "$dir_inc" -c "$src" -o "$obj" >"$log" 2>&1; then
+        if ! test_obj "$src" "$obj" >"$log" 2>&1; then
             rm -f "$obj"
             echo "SKIP $name (compile)"
             return 0
         fi
     fi
+    # Further sources of the test as its CMake file lists them, entries joined into one line each
+    local objs=("$obj") more dir base
+    dir="$(dirname "$src")" base="$(basename "$src")"
+    for more in $(cat "$dir/CMakeLists.gl.txt" 2>/dev/null | tr '\n\t' '  ' | sed 's/piglit_add_executable *(/\n&/g' | \
+                  sed -n 's/^piglit_add_executable *( *[^ ]* *\([^)]*\)).*/ \1 /p' | \
+                  grep -F " $base " | head -1 | tr ' ' '\n' | grep -E '\.(c|cpp)$' | grep -vxF "$base"); do
+        local mobj="$(basename "${more%.*}")"
+        mobj="$OBJ_DIR/tests/${name}+$mobj.o"
+        if ! test_obj "$dir/$more" "$mobj" >>"$log" 2>&1; then
+            echo "SKIP $name (compile $more)"
+            return 0
+        fi
+        objs+=("$mobj")
+    done
     local libs=("$LIBPIGLIT" "$LIBGL")
     if [[ -f "$LIBCXX" ]]; then
         libs+=("$LIBCXX")
     fi
     libs+=("$LIBC" "$LIBUSR" "$LIBC")
-    if ! ld.lld -T "$USER_LD" -z max-page-size=4096 --gc-sections -nostdlib \
-        -o "$BIN_DIR/$name" "$obj" "${libs[@]}" >>"$log" 2>&1; then
+    local mainsym=() # freestanding C++ mangles main
+    [[ "$src" != *.cpp ]] || mainsym=(--defsym=main=_Z4mainiPPc)
+    if ! ld.lld -T "$USER_LD" -z max-page-size=4096 --gc-sections -nostdlib "${mainsym[@]}" \
+        -o "$BIN_DIR/$name" "${objs[@]}" "${libs[@]}" >>"$log" 2>&1; then
         rm -f "$BIN_DIR/$name"
         echo "SKIP $name (link)"
         return 0
@@ -261,6 +288,15 @@ else
         SUITE_DIRS+=(
             "gl-2.0:$PIGLIT_SRC/tests/spec/gl-2.0"
             "gl-2.1:$PIGLIT_SRC/tests/spec/gl-2.1"
+            "gl-3.0:$PIGLIT_SRC/tests/spec/gl-3.0"
+            "gl-3.0-api:$PIGLIT_SRC/tests/spec/gl-3.0/api"
+            "glsl-1.30:$PIGLIT_SRC/tests/spec/glsl-1.30"
+            "glsl-1.30-execution:$PIGLIT_SRC/tests/spec/glsl-1.30/execution"
+            "glsl-1.30-clipping:$PIGLIT_SRC/tests/spec/glsl-1.30/execution/clipping"
+            "glsl-1.30-linker-clipping:$PIGLIT_SRC/tests/spec/glsl-1.30/linker/clipping"
+            "gl-3.1:$PIGLIT_SRC/tests/spec/gl-3.1"
+            "glsl-1.40:$PIGLIT_SRC/tests/spec/glsl-1.40"
+            "texturing-shaders:$PIGLIT_SRC/tests/texturing/shaders"
             "texturing:$PIGLIT_SRC/tests/texturing"
             "fbo:$PIGLIT_SRC/tests/fbo"
             "shaders:$PIGLIT_SRC/tests/shaders"
@@ -271,7 +307,9 @@ else
                    arb_texture_compression arb_texture_cube_map arb_texture_float arb_texture_rectangle arb_texture_rg arb_vertex_array_object \
                    arb_vertex_buffer_object arb_vertex_program ext_draw_instanced ext_framebuffer_blit ext_framebuffer_object \
                    ext_packed_depth_stencil ext_packed_float ext_texture_swizzle arb_sampler_objects arb_texture_storage \
-                   ext_texture_array; do
+                   ext_framebuffer_multisample arb_texture_multisample arb_texture_storage_multisample \
+                   arb_seamless_cube_map arb_explicit_attrib_location ext_texture_array ext_texture_integer ext_transform_feedback nv_conditional_render \
+                   arb_uniform_buffer_object arb_texture_buffer_object arb_texture_buffer_range nv_primitive_restart ext_timer_query; do
             SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
         done
     fi
@@ -284,10 +322,10 @@ else
             files=("$src")
             if grep -q '#include "common.h"' "$src" && [[ -f "$dir/common.h" ]]; then files+=("$dir/common.h"); fi
             if grep -q "PIGLIT_GL_TEST_CONFIG_BEGIN" "${files[@]}" 2>/dev/null; then
-                stem="$(basename "$src" .c)"
+                stem="$(basename "${src%.*}")"
                 GL_C_TESTS+=("${prefix}-${stem}:${src}")
             fi
-        done < <(find "$dir" -maxdepth 1 -name '*.c' | sort)
+        done < <(find "$dir" -maxdepth 1 \( -name '*.c' -o -name '*.cpp' \) | sort)
     done
 fi
 

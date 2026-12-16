@@ -52,6 +52,10 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_BC1_RGBA_UNORM_BLOCK] = mk(PipeFmt::kBc1Unorm, 8, kTex | kFlt, kAspColor, 4);
         t[VK_FORMAT_BC2_UNORM_BLOCK] = mk(PipeFmt::kBc2Unorm, 16, kTex | kFlt, kAspColor, 4);
         t[VK_FORMAT_BC3_UNORM_BLOCK] = mk(PipeFmt::kBc3Unorm, 16, kTex | kFlt, kAspColor, 4);
+        t[VK_FORMAT_BC4_UNORM_BLOCK] = mk(PipeFmt::kBc4Unorm, 8, kTex | kFlt, kAspColor, 4);
+        t[VK_FORMAT_BC4_SNORM_BLOCK] = mk(PipeFmt::kBc4Snorm, 8, kTex | kFlt, kAspColor, 4);
+        t[VK_FORMAT_BC5_UNORM_BLOCK] = mk(PipeFmt::kBc5Unorm, 16, kTex | kFlt, kAspColor, 4);
+        t[VK_FORMAT_BC5_SNORM_BLOCK] = mk(PipeFmt::kBc5Snorm, 16, kTex | kFlt, kAspColor, 4);
         t[VK_FORMAT_R32G32_SFLOAT] = mk(PipeFmt::kR32G32Float, 8, kVtx | kSoftNorm);
         t[VK_FORMAT_R16G16_SFLOAT] = mk(PipeFmt::kR16G16Float, 4, kVtx | kSoftNorm);
         t[VK_FORMAT_R8_SNORM] = mk(PipeFmt::kR8Snorm, 1, kSoftNorm);
@@ -118,8 +122,8 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
     const bool hw = feat & abi::kPipeFeatHw;
     const bool fl = static_cast<uint32_t>(fi.pipe) >= static_cast<uint32_t>(abi::PipeFmt::kR16G16B16A16Float) &&
                     static_cast<uint32_t>(fi.pipe) <= static_cast<uint32_t>(abi::PipeFmt::kR16Float);
-    const bool compressed = fi.block > 1;
-    bool tex = fi.texture && (!fl || (feat & abi::kPipeFeatTexFloat)) && (!compressed || (feat & abi::kPipeFeatTexCompressed));
+    const uint32_t comp = fi.block <= 1 ? 0u : fi.pipe >= abi::PipeFmt::kBc4Unorm ? abi::kPipeFeatTexRgtc : abi::kPipeFeatTexCompressed;
+    bool tex = fi.texture && (!fl || (feat & abi::kPipeFeatTexFloat)) && (feat & comp) == comp;
     bool rt = fi.render && (!fl || (feat & abi::kPipeFeatRtFloat));
     // a software pipe implements every listed format; hardware tiers report float and compressed support, and the
     // remaining formats need draws to fall back to software
@@ -139,7 +143,7 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
         }
     }
     // read-only storage images and texel buffers are texel fetches from (1D) textures
-    if (tex && !compressed && (fi.aspects & kAspColor)) {
+    if (tex && !comp && (fi.aspects & kAspColor)) {
         p.bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
         // storage access needs a SPIR-V image format; shared-exponent RGB has none
         if (fi.pipe != abi::PipeFmt::kR9G9B9E5Float) {
@@ -148,7 +152,7 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
         }
     }
     // linear images live in buffer memory: transfers only, colour clears through a texture of the slice
-    if (tex && rt && !compressed && (fi.aspects & kAspColor))
+    if (tex && rt && !comp && (fi.aspects & kAspColor))
         p.linearTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if (fi.vertex) p.bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     return p;

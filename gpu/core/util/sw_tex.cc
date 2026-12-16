@@ -49,6 +49,8 @@ Target target_info(TexTarget t) {
     case TexTarget::kShadow1DArray: return {1, 1, 2, false, false};
     case TexTarget::kShadowRect: return {2, kNo, 2, false, true};
     case TexTarget::kShadowCubeArray: return {3, 3, kRefS1, true, false};
+    case TexTarget::k2DMS: return {2, kNo, kNo, false, false};
+    case TexTarget::k2DMSArray: return {2, 2, kNo, false, false};
     }
     return {2, kNo, kNo, false, false};
 }
@@ -134,6 +136,16 @@ float bc3_alpha(const uint8_t* b, uint32_t i) {
     return (static_cast<float>((6 - sel) * a0 + (sel - 1) * a1) / 5.0f) / 255.0f;
 }
 
+float bc4_snorm(const uint8_t* b, uint32_t i) {
+    const int32_t e0 = static_cast<int8_t>(b[0]), e1 = static_cast<int8_t>(b[1]);
+    const float a0 = static_cast<float>(e0 < -127 ? -127 : e0), a1 = static_cast<float>(e1 < -127 ? -127 : e1);
+    const uint64_t bits = ld32(b + 2) | uint64_t{ld16(b + 6)} << 32;
+    const uint32_t sel = static_cast<uint32_t>(bits >> (3 * i)) & 7, n = e0 > e1 ? 7 : 5;
+    if (sel < 2) return (sel ? a1 : a0) / 127.0f;
+    if (sel > n) return sel == 6 ? -1.0f : 1.0f;
+    return (static_cast<float>(n + 1 - sel) * a0 + static_cast<float>(sel - 1) * a1) / static_cast<float>(n) / 127.0f;
+}
+
 template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, float o[4]) {
     const uint8_t* row = u.base + lv.off + layer * lv.slice;
     if constexpr (bc::linear_fmt(F) != F) {
@@ -147,6 +159,9 @@ template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint
         } else if constexpr (F == PipeFmt::kBc2Unorm) {
             bc_color(b + 8, i, true, o);
             o[3] = unorm_f((b[i >> 1] >> (4 * (i & 1))) & 15, 15);
+        } else if constexpr (F == PipeFmt::kBc4Unorm || F == PipeFmt::kBc4Snorm || F == PipeFmt::kBc5Unorm || F == PipeFmt::kBc5Snorm) {
+            auto red = [i](const uint8_t* p) { return bc::is_signed(F) ? bc4_snorm(p, i) : bc3_alpha(p, i); };
+            o[0] = red(b), o[1] = bc::block_bytes(F) == 16u ? red(b + 8) : 0.0f, o[2] = 0.0f, o[3] = 1.0f;
         } else {
             bc_color(b + 8, i, true, o);
             o[3] = bc3_alpha(b, i);
@@ -270,7 +285,8 @@ bool select_fns(PipeFmt f, FmtFns& o) {
     case PipeFmt::x: o = fns<PipeFmt::x>(); return true;
         SW_COLOR_FORMATS(SW_TEX_FMT)
         SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kZ32FloatS8X24Uint) SW_TEX_FMT(kBc1Unorm)
-        SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb)
+        SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb) SW_TEX_FMT(kBc4Unorm)
+        SW_TEX_FMT(kBc4Snorm) SW_TEX_FMT(kBc5Unorm) SW_TEX_FMT(kBc5Snorm)
 #undef SW_TEX_FMT
     default: return false;
     }
@@ -296,7 +312,7 @@ void init_unit(TexStage& ts, uint32_t un) {
     const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
     for (uint32_t l = 0; l < u.levels; ++l) {
         TexLevel& lv = u.lv[l];
-        lv.w = mip(t.width, l), lv.h = mip(t.height, l), lv.d = is3d ? mip(depth, l) : vl;
+        lv.w = mip(t.width, l), lv.h = mip(t.height, l), lv.d = is3d ? mip(depth, l) : vl * t.samples; // a plane per sample
         lv.off = pipe::linear_offset(t, l, is3d ? 0 : t.first_layer);
         lv.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
         lv.pitch = fi.compressed ? ((lv.w + 3) / 4) * fi.bytes : lv.w * fi.bytes;
@@ -314,8 +330,8 @@ void init_unit(TexStage& ts, uint32_t un) {
     default: u.dims = 2; break;
     }
     const bool cube = t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray;
-    for (int k = 0; k < 3; ++k) u.wrap[k] = cube ? PipeWrap::kClampToEdge : b.samp.wrap[k];
-    u.cube = cube && t.width == t.height;
+    for (int k = 0; k < 3; ++k) u.wrap[k] = cube && !b.samp.cube_faces ? PipeWrap::kClampToEdge : b.samp.wrap[k];
+    u.cube = cube && t.width == t.height && !b.samp.cube_faces;
     u.compare = b.samp.compare <= static_cast<uint32_t>(PipeCompare::kAlways);
     u.sample = fn.sample, u.fetch = fn.fetch, u.fetch_i = fn.fetch_i;
     u.ok = true;
@@ -459,6 +475,7 @@ void tex_size(const TexUnit& u, const Target& ti, TexTarget tt, const TexReq& q)
             if (tt == TexTarget::k1DArray || tt == TexTarget::kShadow1DArray) r[1] = lv.d;
             else if (ti.dims >= 2 || ti.cube) r[1] = lv.h;
             if (tt == TexTarget::k3D || tt == TexTarget::k2DArray || tt == TexTarget::kShadow2DArray) r[2] = lv.d;
+            else if (tt == TexTarget::k2DMSArray) r[2] = lv.d / u.tex.samples;
             else if (tt == TexTarget::kCubeArray || tt == TexTarget::kShadowCubeArray) r[2] = lv.d / 6;
         }
         for (int k = 0; k < 4; ++k) o.v[k][l] = r[k];
@@ -467,14 +484,17 @@ void tex_size(const TexUnit& u, const Target& ti, TexTarget tt, const TexReq& q)
 
 void tex_fetch(const TexUnit& u, const Target& ti, const TexReq& q) {
     Reg& o = *q.dst;
+    const bool ms = shader::is_ms(q.target);
     for (uint32_t l = 0; l < kLanes; ++l) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         uint32_t vi[4] = {0, 0, 0, 0};
-        const int32_t lod = static_cast<int32_t>(q.src[1]->v[0][l]);
+        const uint32_t smp = ms ? q.src[1]->v[0][l] : 0;
+        const int32_t lod = ms ? (smp < u.tex.samples ? 0 : -1) : static_cast<int32_t>(q.src[1]->v[0][l]);
         if ((q.lanes >> l & 1) && lod >= 0 && static_cast<uint32_t>(lod) <= u.last_level - u.base_level) {
             const TexLevel& lv = u.lv[u.base_level + static_cast<uint32_t>(lod)];
             const uint32_t x = q.src[0]->v[0][l], y = ti.dims >= 2 ? q.src[0]->v[1][l] : 0;
-            const uint32_t z = u.dims == 3 ? q.src[0]->v[2][l] : (ti.layer != kNo ? q.src[0]->v[ti.layer][l] : 0);
+            const uint32_t a = u.dims == 3 ? q.src[0]->v[2][l] : (ti.layer != kNo ? q.src[0]->v[ti.layer][l] : 0);
+            const uint32_t z = ms && a < lv.d ? a * u.tex.samples + smp : a;
             if (lv.ok && x < lv.w && y < lv.h && z < lv.d) {
                 if (u.fetch_i) u.fetch_i(u, lv, x, y, z, vi);
                 else u.fetch(u, lv, x, y, z, v);
@@ -531,7 +551,7 @@ void tex_sample(void* stage, const TexReq& q) {
     const Target ti = target_info(q.target);
     Reg& o = *q.dst;
     if (q.op == Op::kTxs) return tex_size(u, ti, q.target, q);
-    if (!u.ok) {
+    if (!u.ok || shader::is_ms(q.target) != (u.tex.samples > 1)) {
         const float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         for (uint32_t l = 0; l < kLanes; ++l) write_lane(o, l, v, nullptr, q.ret);
         return;

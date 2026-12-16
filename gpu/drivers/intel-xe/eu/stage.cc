@@ -36,6 +36,8 @@ TexShape shape(S::TexTarget t) {
     case S::TexTarget::kShadow2DArray: return {3, 2, true, true};
     case S::TexTarget::kShadow1DArray: return {2, 1, true, true};
     case S::TexTarget::kShadowCubeArray: return {4, 3, true, true};
+    case S::TexTarget::k2DMS: return {2, 2, false, false};
+    case S::TexTarget::k2DMSArray: return {3, 2, false, true};
     }
     return {2, 2, false, false};
 }
@@ -243,7 +245,9 @@ const char* Isel::prologue() {
     setup_base = push_base + p.push_regs;
     payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
 
-    for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill;
+    bool loops = false;
+    for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
+    halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
     if (p.kills) {
         // f1.0 tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
         Opnd f;
@@ -342,13 +346,16 @@ void Isel::kill(const S::Inst& x) {
     }
     // predicated on and updating f1.0: discarded pixels stay off
     c->i.pred = kPredNormal, c->i.flag = 2;
+    if (!halts) return;
+    VInst& h = emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV});
+    h.i.pred = kPredNormal, h.i.pred_inv = true, h.i.flag = 2;
 }
 
 // One sampler message for all channels, or one per 8 channels where SIMD16 has none (gradients) or it is too long.
 // gather: header dword 2 of gather4 (sampler_header), which always has a header (brw shader_opcode_needs_header)
 void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t gather) {
     SamplerMsg d = s;
-    if (s.op == Sample::kLd || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
+    if (s.op == Sample::kLd || s.op == Sample::kLd2dmsW || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
     // the descriptor has 4 bits for the sampler: a header moves the state pointer of g0.3 for higher ones
     const bool g4 = s.op == Sample::kGather4 || s.op == Sample::kGather4C;
     const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank || g4 ? 1 : 0;
@@ -498,23 +505,14 @@ void Isel::tex(const S::Inst& x) {
             ref = t;
         }
     }
-    Opnd size[4], texel[2]; // level 0 size and, for rectangles, its inverse
-    if (rect || (cube && op == S::Op::kTxd)) {
+    if (rect) p.rect_mask |= 1u << x.unit;
+    Opnd size[4]; // of level 0
+    if (cube && op == S::Op::kTxd) {
         Vec<Opnd> lod;
         lod.push(imm(0, Type::kUD));
         sm.op = Sample::kResinfo;
-        sample(sm, lod, size, cube ? 1 : 3, false);
+        sample(sm, lod, size, 1, false);
     }
-    if (rect) { // unnormalized coordinates
-        for (uint32_t c = 0; c < 2; ++c) {
-            const Opnd sz = vtmp(Type::kF), r = vtmp(Type::kF), t = vtmp(Type::kF);
-            emit(Op::kMov, sz, typed(size[c], Type::kD));
-            math(kMathInv, r, sz);
-            emit(Op::kMul, t, coord[c], r);
-            coord[c] = t, texel[c] = r;
-        }
-    }
-
     if (cube && !txs && op != S::Op::kTxd) cube_coord(coord); // gradients belong to the given coordinate
 
     // all operands first: fetching one may need a message of its own
@@ -533,6 +531,11 @@ void Isel::tex(const S::Inst& x) {
         // cube surfaces have Depth = cubes - 1 (render_state.cc, as isl), so resinfo .z is the cube count (brw: no divide)
         sm.op = Sample::kResinfo;
         put(fetch(x.src[0], 0, Type::kUD, false));
+    } else if (txf && S::is_ms(x.target)) { // no MCS surface: the fetch takes zero for its value
+        sm.op = Sample::kLd2dmsW;
+        put(fetch(x.src[1], 0, Type::kUD, false));
+        for (uint32_t k = 0; k < 2; ++k) put(imm(0, Type::kUD));
+        for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (txf) {
         sm.op = Sample::kLd;
         put(coord[0]);
@@ -553,15 +556,8 @@ void Isel::tex(const S::Inst& x) {
         if (sh.shadow) put(ref);
         for (uint32_t c = 0; c < sh.coords; ++c) {
             put(coord[c]);
-            for (uint32_t k = 1; k <= 2 && c < sh.grads; ++k) {
-                Opnd g = fetch(x.src[k], c, Type::kF, true);
-                if (rect) {
-                    const Opnd t = vtmp(Type::kF);
-                    emit(Op::kMul, t, texel[c], g);
-                    g = t;
-                }
-                put(g);
-            }
+            for (uint32_t k = 1; k <= 2 && c < sh.grads; ++k)
+                put(fetch(x.src[k], c, Type::kF, true));
         }
     } else {
         Opnd lod;
@@ -652,6 +648,7 @@ void Isel::urb_writes() {
 }
 
 void Isel::rt_writes() {
+    if (halts) emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV}); // halted channels resume here
     const uint32_t no = static_cast<uint32_t>(m.outputs.size());
     constexpr uint32_t kNone = ~0u;
     uint32_t color[8] = {kNone, kNone, kNone, kNone, kNone, kNone, kNone, kNone}, depth_out = kNone;
@@ -671,14 +668,16 @@ void Isel::rt_writes() {
         const bool null_rt = last == kNone;
         if (!null_rt && color[r] == kNone) continue;
         const bool is_last = null_rt || r == last;
-        const uint32_t mlen = (depth_out != kNone ? 5 : 4) * wr;
+        const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
+        const uint32_t at = a0 ? wr : 0, mlen = at + (depth_out != kNone ? 5 : 4) * wr; // alpha, colour, depth
         const Opnd msg = payload(mlen, is_last);
+        if (a0) msg_mov(msg, 0, vreg(out_v(color[0], 3), Type::kUD));
         for (uint32_t c = 0; c < 4; ++c)
-            msg_mov(msg, c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
-        if (depth_out != kNone) msg_mov(msg, 4 * wr, vreg(out_v(depth_out, 0), Type::kUD));
+            msg_mov(msg, at + c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
+        if (depth_out != kNone) msg_mov(msg, at + 4 * wr, vreg(out_v(depth_out, 0), Type::kUD));
         RtMsg rt;
         rt.bti = rt.index = static_cast<uint8_t>(r), rt.simd = static_cast<uint8_t>(simd);
-        rt.last = is_last, rt.null_rt = null_rt;
+        rt.last = is_last, rt.null_rt = null_rt, rt.src0_alpha = a0;
         send(rt_write(rt), msg, mlen, 0);
         code.back().i.op = Op::kSendc, code.back().i.eot = is_last;
         if (p.kills) code.back().i.pred = kPredNormal, code.back().i.flag = 2;

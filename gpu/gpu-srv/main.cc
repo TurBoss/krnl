@@ -432,7 +432,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t
             out->tex_fmt  = g_gem_bos[i].tex_fmt;
             out->mip_levels = g_gem_bos[i].mip_levels;
             for (uint32_t k = 0; k + 1u < out->mip_levels; ++k) out->mip_rel[k] = g_gem_bos[i].mip_rel[k];
-            out->is_vram  = ((g_gem_bos[i].flags & (abi::kGemFlagVram | abi::kGemFlagScanout)) != 0u) && dev->hw_present;
+            out->is_vram  = g_gem_bos[i].in_vram && dev->hw_present;
             return true;
         }
     }
@@ -640,6 +640,28 @@ bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, 
     off = t.mip_rel[lvl - 1u];
     pitch = lw;
     return true;
+}
+
+// Bytes of a linear buffer; the GPU copies larger parts of video memory, whose CPU reads cross the bus one by one
+void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out) {
+    constexpr uint32_t kRow = 16384, kMaxRows = 1024; // as a surface of 32-bit texels
+    uint64_t at = v.vram + off;
+    uint32_t done = 0;
+    while (v.in_vram && dev->hw_read_rect && !((at | reinterpret_cast<uintptr_t>(out)) & 3u) && n - done >= 4u) {
+        const uint32_t x = static_cast<uint32_t>(at % kRow), left = n - done;
+        const uint32_t h = x || left < kRow ? 1u : left / kRow < kMaxRows ? left / kRow : kMaxRows;
+        const uint32_t w = h > 1u || left >= kRow - x ? kRow - x : left & ~3u;
+        auto* d = reinterpret_cast<uint32_t*>(out + done);
+        if (!dev->hw_read_rect(dev, static_cast<uint32_t>(at - x), 0, kRow, x / 4u, 0, w / 4u, h, d)) break;
+        for (uint32_t i = 0; i < w / 4u * h; ++i) d[i] = abi::le32_to_cpu(d[i]);
+        at += uint64_t{w} * h, done += w * h;
+    }
+    if (done == n) return;
+    if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    const volatile uint8_t* src = v.cpu + off;
+    for (; done < n && ((reinterpret_cast<uintptr_t>(src + done) | reinterpret_cast<uintptr_t>(out + done)) & 3u); ++done) out[done] = src[done];
+    for (; n - done >= 4u; done += 4u) *reinterpret_cast<uint32_t*>(out + done) = *reinterpret_cast<const volatile uint32_t*>(src + done);
+    for (; done < n; ++done) out[done] = src[done];
 }
 
 uint32_t texel_from_argb(uint32_t px, uint8_t fmt) {
@@ -1337,7 +1359,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
     t.fmt = static_cast<abi::PipeFmt>(req.fmt);
     t.target = static_cast<PipeTexTarget>(req.target);
     t.width = req.width, t.height = req.height ? req.height : 1, t.depth = req.depth ? req.depth : 1;
-    t.levels = req.levels ? req.levels : 1;
+    t.levels = req.levels ? req.levels : 1, t.samples = req.pitch ? req.pitch : 1;
     if (!gpu::pipe::fmt_is_texture(t.fmt) || t.target > PipeTexTarget::kRect || !t.width || t.width > 16384 ||
         t.height > 16384 || t.depth > 2048)
         return false;
@@ -1351,11 +1373,20 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
         (cube && (t.width != t.height || t.depth % 6)) || (t.target == PipeTexTarget::kRect && t.levels != 1) ||
         (gpu::pipe::fmt_info(t.fmt).kind == gpu::pipe::kDepth && t.target == PipeTexTarget::k3D))
         return false;
+    if (t.samples > 1) {
+        abi::PipeCaps caps;
+        gpusrv::pipe_caps(const_cast<fb::FbDev*>(dev), caps);
+        if (t.samples > gpu::pipe::kMaxSamples || (t.samples & (t.samples - 1)) || !(caps.sample_counts & t.samples) ||
+            t.levels != 1 || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k2DArray) ||
+            gpu::pipe::fmt_info(t.fmt).compressed)
+            return false;
+    }
     bytes = dev->pipe_draw && dev->pipe_tex_size ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
     t.driver_layout = bytes != 0;
-    if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels);
-    // Single-level 2D depth in the driver's depth/stencil layout
-    if (!t.driver_layout && t.levels == 1 && t.depth == 1 &&
+    if (t.samples > 1 && dev->pipe_draw && !bytes) return false;
+    if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples);
+    // Single-level single-sample 2D depth in the driver's depth/stencil layout
+    if (!t.driver_layout && t.levels == 1 && t.depth == 1 && t.samples == 1 &&
         (t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::kRect)) {
         const uint64_t zb = gpusrv::zs_layout_bytes(dev, t.fmt, t.width, t.height,
                                                     t.width * gpu::pipe::fmt_info(t.fmt).bytes);
@@ -1691,9 +1722,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (out && (!gpusrv::bo_view(dev, req.handle, cctx.client_pid, v) || req.x > v.size || req.width > v.size - req.x)) {
             resp.status = abi::kErrInval;
         } else if (out) {
-            if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-            const volatile uint8_t* src = v.cpu + req.x;
-            for (uint32_t i = 0; i < req.width; ++i) out[i] = src[i];
+            buf_read(dev, v, req.x, req.width, out);
             resp.size = req.width;
         }
     } else if (op == abi::DrmOp::kReadPixels) {

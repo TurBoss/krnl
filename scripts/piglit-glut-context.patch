@@ -1,0 +1,54 @@
+glut framework: fall back to a compatibility context
+
+Tests that list both a core and a compatibility version skip when the core version is not available:
+
+  Test requires GL version 3.2, but actual version is 3.1
+
+Try the compatibility version next, as the waffle framework does.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+--- a/tests/util/piglit-framework-gl/piglit_glut_framework.c
++++ b/tests/util/piglit-framework-gl/piglit_glut_framework.c
+@@ -174,6 +174,9 @@ default_reshape_func(int w, int h)
+ 	glViewport(0, 0, w, h);
+ }
+ 
++/** The core version was not available, the window has a compatibility context */
++static bool glut_fw_compat;
++
+ static void
+ error_func(const char *fmt, va_list ap)
+ {
+@@ -268,6 +271,22 @@ init_glut(void)
+ #endif
+ 
+ 	glut_fw.window = glutCreateWindow("Piglit");
++#ifdef GLUT_CORE_PROFILE
++	/* Tests that also run in compatibility contexts need no core version */
++	if (!glut_fw.window && test_config->supports_gl_core_version &&
++	    test_config->supports_gl_compat_version) {
++		glutInitContextVersion(test_config->supports_gl_compat_version / 10,
++				       test_config->supports_gl_compat_version % 10);
++		glutInitContextProfile(GLUT_COMPATIBILITY_PROFILE);
++		glutInitContextFlags(0);
++		glut_fw.window = glutCreateWindow("Piglit");
++		glut_fw_compat = glut_fw.window != 0;
++	}
++	if (!glut_fw.window) {
++		printf("Failed to create the requested GL context\n");
++		piglit_report_result(PIGLIT_SKIP);
++	}
++#endif
+ 
+ 	glutDisplayFunc(display);
+ 	glutReshapeFunc(default_reshape_func);
+@@ -326,7 +345,7 @@ check_gl_version(const struct piglit_gl_
+ {
+ 	int actual_version = piglit_get_gl_version();
+ 
+-	if (test_config->supports_gl_core_version) {
++	if (test_config->supports_gl_core_version && !glut_fw_compat) {
+ 		if (actual_version < test_config->supports_gl_core_version) {
+ 			printf("Test requires GL version %d.%d, but actual version is "
+ 			       "%d.%d\n",

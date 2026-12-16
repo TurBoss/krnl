@@ -116,6 +116,11 @@ bool glint::arb_invalid() {
     return false;
 }
 
+bool glint::draw_invalid() {
+    if (arb_invalid() || (ctx().core && !ctx().bound_vao)) return true;
+    return draw_int(ctx()) && !glsl_stage_owned(1) && !arb_stage(1); // EXT_texture_integer, section 3.11
+}
+
 bool glint::arb_active() {
     if (glsl_active()) return false;
     for (uint32_t s = 0; s < 2; ++s)

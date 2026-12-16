@@ -32,11 +32,12 @@ void palette(uint32_t c0, uint32_t c1, bool four, uint8_t pal[4][4]) {
     pal[0][3] = pal[1][3] = pal[2][3] = 255, pal[3][3] = four ? 255 : 0;
 }
 
-void alpha_palette(uint32_t a0, uint32_t a1, uint8_t pal[8]) {
+// min: smallest value, 1 for signed blocks (-127 + 128)
+void alpha_palette(uint32_t a0, uint32_t a1, uint8_t min, uint8_t pal[8]) {
     pal[0] = static_cast<uint8_t>(a0), pal[1] = static_cast<uint8_t>(a1);
     const uint32_t n = a0 > a1 ? 7 : 5;
     for (uint32_t i = 1; i < n; ++i) pal[1 + i] = static_cast<uint8_t>(((n - i) * a0 + i * a1 + n / 2) / n);
-    if (n == 5) pal[6] = 0, pal[7] = 255;
+    if (n == 5) pal[6] = min, pal[7] = 255;
 }
 
 uint32_t sq(int32_t v) { return static_cast<uint32_t>(v * v); }
@@ -191,40 +192,59 @@ void put_color(const ColorBlock& c, uint8_t* o) {
 }
 
 // Nearest entry of the alpha palette per texel
-uint32_t fit_alpha(const uint8_t rgba[64], uint32_t a0, uint32_t a1, uint64_t& bits) {
+uint32_t fit_alpha(const uint8_t rgba[64], uint32_t k, uint8_t min, uint32_t a0, uint32_t a1, uint64_t& bits) {
     uint8_t pal[8];
-    alpha_palette(a0, a1, pal);
+    alpha_palette(a0, a1, min, pal);
     uint32_t err = 0;
     bits = 0;
     for (uint32_t i = 0; i < 16; ++i) {
         uint32_t best = 0, be = ~0u;
         for (uint32_t s = 0; s < 8; ++s)
-            if (const uint32_t e = sq(int32_t{rgba[4 * i + 3]} - pal[s]); e < be) be = e, best = s;
+            if (const uint32_t e = sq(int32_t{rgba[4 * i + k]} - pal[s]); e < be) be = e, best = s;
         err += be, bits |= uint64_t{best} << (3 * i);
     }
     return err;
 }
 
-void encode_alpha(const uint8_t rgba[64], uint8_t* o) {
-    // Full range with eight steps, or the range between 0 and 255 with six steps and both extremes
+// Block of component k
+void encode_alpha(const uint8_t rgba[64], uint32_t k, uint8_t min, uint8_t* o) {
+    // Full range with eight steps, or the range between the extremes with six steps and both extremes
     uint32_t lo = 255, hi = 0, ilo = 255, ihi = 0;
     for (uint32_t i = 0; i < 16; ++i) {
-        const uint32_t a = rgba[4 * i + 3];
+        const uint32_t a = rgba[4 * i + k] < min ? min : rgba[4 * i + k];
         lo = a < lo ? a : lo, hi = a > hi ? a : hi;
-        if (a != 0 && a != 255) ilo = a < ilo ? a : ilo, ihi = a > ihi ? a : ihi;
+        if (a != min && a != 255) ilo = a < ilo ? a : ilo, ihi = a > ihi ? a : ihi;
     }
     if (ilo > ihi) ilo = ihi = lo;
     uint64_t b8, b6;
-    const uint32_t e8 = fit_alpha(rgba, hi, lo, b8), e6 = fit_alpha(rgba, ilo, ihi, b6);
+    const uint32_t e8 = fit_alpha(rgba, k, min, hi, lo, b8), e6 = fit_alpha(rgba, k, min, ilo, ihi, b6);
     const bool six = e6 < e8;
-    o[0] = static_cast<uint8_t>(six ? ilo : hi), o[1] = static_cast<uint8_t>(six ? ihi : lo);
+    const uint32_t bias = min ? 128u : 0u;
+    o[0] = static_cast<uint8_t>((six ? ilo : hi) - bias), o[1] = static_cast<uint8_t>((six ? ihi : lo) - bias);
     for (int i = 0; i < 6; ++i) o[2 + i] = static_cast<uint8_t>((six ? b6 : b8) >> (8 * i));
+}
+
+void decode_alpha(const uint8_t* b, uint32_t k, uint8_t min, uint8_t rgba[64]) {
+    auto end = [&](uint8_t v) { return min ? (v == 128u ? 1u : v ^ 128u) : uint32_t{v}; };
+    uint8_t pal[8];
+    alpha_palette(end(b[0]), end(b[1]), min, pal);
+    uint64_t bits = 0;
+    for (int i = 0; i < 6; ++i) bits |= uint64_t{b[2 + i]} << (8 * i);
+    for (uint32_t i = 0; i < 16; ++i) rgba[4 * i + k] = pal[bits >> (3 * i) & 7];
 }
 
 } // namespace
 
 void decode(abi::PipeFmt f, const uint8_t* b, uint8_t rgba[64]) {
     f = linear_fmt(f);
+    const bool bc5 = f == abi::PipeFmt::kBc5Unorm || f == abi::PipeFmt::kBc5Snorm;
+    if (bc5 || f == abi::PipeFmt::kBc4Unorm || f == abi::PipeFmt::kBc4Snorm) {
+        const uint8_t min = is_signed(f), zero = min ? 128 : 0;
+        for (uint32_t i = 0; i < 16; ++i) rgba[4 * i + 1] = rgba[4 * i + 2] = zero, rgba[4 * i + 3] = 255;
+        decode_alpha(b, 0, min, rgba);
+        if (bc5) decode_alpha(b + 8, 1, min, rgba);
+        return;
+    }
     const bool bc1 = f == abi::PipeFmt::kBc1Unorm;
     const uint8_t* c = bc1 ? b : b + 8;
     const uint32_t c0 = rd16(c), c1 = rd16(c + 2), sel = rd16(c + 4) | rd16(c + 6) << 16;
@@ -234,17 +254,17 @@ void decode(abi::PipeFmt f, const uint8_t* b, uint8_t rgba[64]) {
         for (int k = 0; k < 4; ++k) rgba[4 * i + k] = pal[sel >> (2 * i) & 3][k];
     if (f == abi::PipeFmt::kBc2Unorm)
         for (uint32_t i = 0; i < 16; ++i) rgba[4 * i + 3] = static_cast<uint8_t>((b[i / 2] >> (4 * (i & 1)) & 15) * 17);
-    if (f == abi::PipeFmt::kBc3Unorm) {
-        uint8_t ap[8];
-        alpha_palette(b[0], b[1], ap);
-        uint64_t bits = 0;
-        for (int i = 0; i < 6; ++i) bits |= uint64_t{b[2 + i]} << (8 * i);
-        for (uint32_t i = 0; i < 16; ++i) rgba[4 * i + 3] = ap[bits >> (3 * i) & 7];
-    }
+    if (f == abi::PipeFmt::kBc3Unorm) decode_alpha(b, 3, 0, rgba);
 }
 
 void encode(abi::PipeFmt f, const uint8_t rgba[64], bool punch, uint8_t* o) {
     f = linear_fmt(f);
+    const bool bc5 = f == abi::PipeFmt::kBc5Unorm || f == abi::PipeFmt::kBc5Snorm;
+    if (bc5 || f == abi::PipeFmt::kBc4Unorm || f == abi::PipeFmt::kBc4Snorm) {
+        encode_alpha(rgba, 0, is_signed(f), o);
+        if (bc5) encode_alpha(rgba, 1, is_signed(f), o + 8);
+        return;
+    }
     uint32_t opaque = 0xffff;
     if (f == abi::PipeFmt::kBc1Unorm) {
         for (uint32_t i = 0; i < 16 && punch; ++i)
@@ -257,7 +277,7 @@ void encode(abi::PipeFmt f, const uint8_t rgba[64], bool punch, uint8_t* o) {
             o[i] = static_cast<uint8_t>(a | b << 4);
         }
     } else {
-        encode_alpha(rgba, o);
+        encode_alpha(rgba, 3, 0, o);
     }
     put_color(compress(rgba, opaque, true), o + 8);
 }

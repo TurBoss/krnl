@@ -45,7 +45,7 @@ struct BuiltinRef {
 
 // Fragment shader with lowered state: alpha function code and replaced texture coordinate sets
 struct FsVariant {
-    uint32_t af, coords, faces, clamp, id; // clamp: colour outputs to [0, 1]
+    uint32_t af, coords, faces, clamp, flat, id; // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours
 };
 
 struct ProgObj {
@@ -54,14 +54,21 @@ struct ProgObj {
     Vec<GLuint> attached;
     Vec<char> bind_names;
     Vec<uint32_t> bind_off, bind_loc;
+    Vec<uint32_t> frag_off, frag_loc; // glBindFragDataLocation, names in bind_names
+    Vec<char> cap_names;              // glTransformFeedbackVaryings, used by the next link
+    Vec<uint32_t> cap_off;
+    bool cap_separate = false;
     sl::Program prg;
     Vec<char> log;
     uint32_t vs_id = 0, fs_id = 0;
     Vec<uint32_t> cb[2]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
+    Vec<uint32_t> block_bind;          // uniform buffer binding point per block
+    const ProgObj* blk_src = nullptr;  // program whose blocks this derived one reads
     Vec<BuiltinRef> builtins;
     uint32_t cb_gen[2] = {1, 1}, cb_h[2] = {}, cb_h_bytes[2] = {};
     Vec<FsVariant> fs_variants;
+    uint32_t vs_clip_id[2] = {}; // vertex stage clipping gl_Position against user planes, raw and colour clamped
     uint32_t vs_raw_id = 0; // vertex stage without the colour clamp of vs_id, created on demand
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
     const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at slot arb_base[stage] of their buffer
@@ -85,7 +92,8 @@ struct Obj {
 
 struct Mirror {
     uint32_t handle, bytes;
-    bool dirty;
+    bool dirty;   // the CPU copy is newer
+    bool gpu;     // the GPU copy is newer
     uint32_t gen; // data generation (GlslState::buf_seq at the last change), 0 before any data
 };
 
@@ -93,12 +101,17 @@ struct Mirror {
 struct IdxRange {
     uint32_t buf, off, count, gen, lo, hi;
     uint8_t ib;
+    bool restart; // without the indices equal to restart_index
+    uint32_t restart_index;
 };
+
+// Recorded quads and polygons with outlined or point faces need two passes: triangles to record, then the outlines
+enum class CapPass : uint8_t { kBoth, kRecord, kDraw };
 
 // Command cache keys: global commands by opcode, per-slot ones in their own ranges
 constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + kMaxAttribs,
                    kKeySamp = kKeyTex + 2 * kMaxUnits, kKeyBlend1 = kKeySamp + 2 * kMaxUnits,
-                   kKeyCount = kKeyBlend1 + kMaxDrawBuffers - 1;
+                   kKeyUbo = kKeyBlend1 + kMaxDrawBuffers - 1, kKeyCount = kKeyUbo + 2 * gpu::pipe::kMaxCbufs;
 
 } // namespace
 
@@ -155,7 +168,7 @@ struct TexImage {
 struct MixEntry {
     const ProgObj* glsl;
     const ArbProg* arb;
-    uint32_t stage, serial;
+    uint32_t stage, serial, plain;
     ProgObj* prog;
 };
 
@@ -172,6 +185,7 @@ struct ArbEntry {
     uint32_t vs_serial;
     const ArbProg* fp;
     uint32_t fs_serial;
+    uint32_t plain; // arb_plain_units of the fragment program
     FfKey key;
     uint32_t cm; // colour material lowering of the vertex program (arb_cm_key)
     ProgObj* prog;
@@ -188,6 +202,8 @@ struct GlslState {
     uint32_t next_pipe_id = 1;
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0;
     uint32_t instances = 1; // of the draw being emitted
+    uint32_t first_vertex = 0; // vertex the draw starts at, nonzero for programs reading gl_VertexID
+    CapPass cap_pass = CapPass::kBoth;
     uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
     bool quads = false;     // it draws quads, whose provoking vertex is always the last
     Vec<Mirror> mirrors; // per GL buffer id - 1
@@ -223,7 +239,7 @@ struct GlslState {
     } sg_raster, sg_frag, sg_tex;
     uint8_t key_grp[kKeyCount] = {}; // 1 + group index of a cache key, 0 for keys outside the groups
     uint32_t sg_push[kSgCount] = {}; // commands sent under the keys of each group
-    uint32_t sg_prim = 0;            // points and quads of the raster group's commands
+    uint32_t sg_prim = 0;            // points, quads and record pass of the raster group's commands
     const ProgObj* sg_tex_prog = nullptr;
     // ff_resolve_program result as of kSgFf change ff_gen for pix, pvm and draw points
     uint64_t ff_gen = 0;
@@ -235,7 +251,7 @@ struct GlslState {
     uint32_t cb_owner_gen[2] = {};
     sl::Options opt;
     ProgObj* pix[5] = {}; // window-space image programs, by kPixFs index
-    uint32_t absent[kTgtCount][2] = {}; // 1x1 textures read for incomplete ones: colour, depth
+    uint32_t absent[kTgtCount][4] = {}; // 1x1 textures read for incomplete ones: colour, depth, signed, unsigned
     Vec<ArbEntry> arb_cache;
     Vec<PixVariant> pix_var;
     Vec<MixEntry> mix_cache;
@@ -512,6 +528,7 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.vs_id);
     pipe_shader_destroy(p.fs_id);
     pipe_shader_destroy(p.vs_raw_id);
+    for (uint32_t& id : p.vs_clip_id) pipe_shader_destroy(id), id = 0;
     p.vs_id = p.fs_id = p.vs_raw_id = 0;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
@@ -1022,10 +1039,13 @@ bool copy_module(const gpu::shader::Module& in, gpu::shader::Module& out) {
 
 // Clamps the colour outputs of either stage to [0, 1] (GL 3.0 sections 2.14.6 and 3.8): the module writes
 // temporaries that are stored before every return and at the end. False when it writes no colour.
-bool lower_color_clamp(gpu::shader::Module& m) {
+bool lower_color_clamp(gpu::shader::Module& m, uint32_t ints = 0) {
     namespace S = gpu::shader;
     const uint32_t n = static_cast<uint32_t>(m.outputs.size());
-    auto colour = [&](uint32_t i) { return m.outputs[i].sem == S::Sem::kColor || m.outputs[i].sem == S::Sem::kBackColor; };
+    // Integer outputs (bit per index in ints) are never clamped
+    auto colour = [&](uint32_t i) {
+        return m.outputs[i].sem == S::Sem::kBackColor || (m.outputs[i].sem == S::Sem::kColor && !(ints >> m.outputs[i].index & 1u));
+    };
     bool any = false, rel = false;
     for (uint32_t i = 0; i < n; ++i) any |= colour(i);
     if (!any) return false;
@@ -1059,9 +1079,64 @@ uint32_t create_vertex_shader(const gpu::shader::Module& vs, bool clamp) {
     return create_pipe_shader(clamp && copy_module(vs, m) && lower_color_clamp(m) ? m : vs);
 }
 
-// Vertex shader of program p for the current vertex colour clamping
+// Redirects writes of output o to temp t and runs epilogue before every return and at the end
+template <typename F> void wrap_output(gpu::shader::Module& m, uint32_t o, uint32_t t, F epilogue) {
+    namespace S = gpu::shader;
+    Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(m.code);
+    m.code = Vec<S::Inst>{};
+    for (S::Inst in : code) {
+        if (in.op == S::Op::kRet) epilogue();
+        if (in.dst.file == S::File::kOutput && in.dst.index == o) in.dst.file = S::File::kTemp, in.dst.index = t;
+        for (S::Src& src : in.src)
+            if (src.file == S::File::kOutput && src.index == o) src.file = S::File::kTemp, src.index = t;
+        m.code.push(in);
+    }
+    epilogue();
+}
+
+// User planes clip gl_Position unless the shader writes clip distances or a clip vertex (GLSL 1.30 section 7.1);
+// c[0][slot..] holds the planes as glClipPlane stored them, which that section compares with gl_Position
+bool lower_position_clip(gpu::shader::Module& m, uint32_t slot) {
+    namespace S = gpu::shader;
+    uint32_t o = 0;
+    while (o < m.outputs.size() && m.outputs[o].sem != S::Sem::kPosition) ++o;
+    if (o == m.outputs.size()) return false;
+    for (const S::Inst& in : m.code)
+        if (in.dst.file == S::File::kOutput && in.dst.rel != S::kNoRel) return false;
+    m.cbuf(0, slot + kMaxClipPlanes);
+    const uint32_t pos = m.temp(), d[2] = {m.output(S::Sem::kClipDist, 0), m.output(S::Sem::kClipDist, 1)};
+    wrap_output(m, o, pos, [&] {
+        m.emit(S::Op::kMov, S::odst(o, m.outputs[o].mask), S::rsrc(pos));
+        for (uint32_t i = 0; i < kMaxClipPlanes; ++i)
+            m.emit(S::Op::kDp4, S::odst(d[i / 4], static_cast<uint8_t>(1u << (i & 3u))), S::rsrc(pos), S::csrc(0, slot + i));
+    });
+    return !m.failed() && S::validate(m);
+}
+
+// Vertex shader of program p for the current user clip planes and vertex colour clamping
 uint32_t vs_variant_id(ProgObj& p) {
-    if (vertex_clamp(ctx())) return p.vs_id;
+    const GlContext& g = ctx();
+    const bool clamp = vertex_clamp(g);
+    // Integer capable devices have the constants to spare; before GLSL 1.30 this clipping is undefined
+    if (g.clip_plane_mask && p.own_vs && S()->opt.max_version >= 130 &&
+        !(p.prg.flags & (sl::kPrgClipVertex | sl::kPrgClipDistance))) {
+        const uint32_t slot = static_cast<uint32_t>(p.prg.defaults[0].size() / 4u); // after the stage's uniforms
+        uint32_t& id = p.vs_clip_id[clamp];
+        gpu::shader::Module m;
+        if (!id) id = copy_module(p.prg.vs, m) && lower_position_clip(m, slot) ? create_vertex_shader(m, clamp) : p.vs_id;
+        if (id != p.vs_id) {
+            const size_t words = (slot + kMaxClipPlanes) * 4u;
+            Vec<uint32_t>& cb = p.cb[0];
+            if (cb.size() < words && !cb.resize(words)) return p.vs_id;
+            for (uint32_t i = 0; i < kMaxClipPlanes * 4u; ++i) {
+                uint32_t& w = cb[slot * 4u + i];
+                const uint32_t v = fbits(g.clip_planes[i / 4u][i % 4u]);
+                if (w != v) w = v, ++p.cb_gen[0];
+            }
+            return id;
+        }
+    }
+    if (clamp) return p.vs_id;
     if (!p.vs_raw_id) p.vs_raw_id = create_vertex_shader(p.prg.vs, false);
     return p.vs_raw_id ? p.vs_raw_id : p.vs_id;
 }
@@ -1082,9 +1157,7 @@ bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool 
     // Fragments are discarded when the test fails: NEVER always, else the negated comparison
     constexpr S::Op kFail[8] = {S::Op::kNop, S::Op::kNop, S::Op::kSge, S::Op::kSne,
                                 S::Op::kSgt, S::Op::kSle, S::Op::kSeq, S::Op::kSlt};
-    Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(out.code);
-    out.code = Vec<S::Inst>{};
-    auto epilogue = [&] {
+    wrap_output(out, o, col, [&] {
         if (af == 1u) {
             out.emit(S::Op::kKill);
         } else {
@@ -1094,15 +1167,7 @@ bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool 
             out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
         }
         out.emit(S::Op::kMov, S::odst(o, out.outputs[o].mask), S::rsrc(col));
-    };
-    for (S::Inst in : code) {
-        if (in.op == S::Op::kRet) epilogue();
-        if (in.dst.file == S::File::kOutput && in.dst.index == o) in.dst.file = S::File::kTemp, in.dst.index = col;
-        for (S::Src& src : in.src)
-            if (src.file == S::File::kOutput && src.index == o) src.file = S::File::kTemp, src.index = col;
-        out.code.push(in);
-    }
-    epilogue();
+    });
     out.early_depth = false;
     return !out.failed() && S::validate(out);
 }
@@ -1189,6 +1254,9 @@ bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stag
     return true;
 }
 
+// Components transform feedback records per vertex, and per varying in separate mode
+constexpr uint32_t kMaxCapComps = abi::kPipeMaxStreamDecls, kMaxCapSepComps = 16;
+
 void link_program(ProgObj& p) {
     GlslState* st = S();
     state_changed(kSgAll);
@@ -1230,9 +1298,14 @@ void link_program(ProgObj& p) {
     } else if (!fs && !compile_ff(gpu::shader::Stage::kFragment, fff)) {
         return set_log(p.log, "error: fixed-function fragment stage");
     }
-    Vec<sl::AttribBinding> binds;
+    Vec<sl::AttribBinding> binds, frag;
     for (size_t i = 0; i < p.bind_off.size(); ++i) binds.push({p.bind_names.data() + p.bind_off[i], p.bind_loc[i]});
-    if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), np)) {
+    for (size_t i = 0; i < p.frag_off.size(); ++i) frag.push({p.bind_names.data() + p.frag_off[i], p.frag_loc[i]});
+    Vec<const char*> names;
+    for (uint32_t off : p.cap_off) names.push(p.cap_names.data() + off);
+    const sl::Capture cap{names.data(), static_cast<uint32_t>(names.size()), p.cap_separate,
+                          p.cap_separate ? kMaxCapSepComps : kMaxCapComps};
+    if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), np, frag.data(), frag.size(), cap)) {
         p.log.clear();
         p.log.append(np.log.data(), np.log.size());
         return;
@@ -1251,6 +1324,8 @@ void link_program(ProgObj& p) {
     p.sg_stale = kSgAll;
     p.units.clear();
     p.units.resize(p.prg.samplers.size());
+    p.block_bind.clear();
+    p.block_bind.resize(p.prg.blocks.size());
     p.builtins.clear();
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
@@ -1260,7 +1335,7 @@ void link_program(ProgObj& p) {
     flush_tris();
     p.vs_id = create_vertex_shader(p.prg.vs, true);
     p.fs_id = create_pipe_shader(p.prg.fs);
-    if (!p.vs_id || !p.fs_id || !cb_ok || p.units.failed()) {
+    if (!p.vs_id || !p.fs_id || !cb_ok || p.units.failed() || p.block_bind.failed()) {
         release_link(p);
         return set_log(p.log, "error: out of memory creating pipeline shaders");
     }
@@ -1280,12 +1355,15 @@ bool is_float_type(sl::GlType t) {
 bool is_int_type(sl::GlType t) {
     return t == sl::GlType::kInt || t == sl::GlType::kIVec2 || t == sl::GlType::kIVec3 || t == sl::GlType::kIVec4;
 }
+bool is_uint_type(sl::GlType t) { return t == sl::GlType::kUint || (t >= sl::GlType::kUVec2 && t <= sl::GlType::kUVec4); }
 bool is_bool_type(sl::GlType t) {
     return t == sl::GlType::kBool || t == sl::GlType::kBVec2 || t == sl::GlType::kBVec3 || t == sl::GlType::kBVec4;
 }
 bool is_sampler_type(sl::GlType t) {
     return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRectShadow) ||
-           (t >= sl::GlType::kSampler1DArray && t <= sl::GlType::kSampler2DArrayShadow);
+           (t >= sl::GlType::kSampler1DArray && t <= sl::GlType::kSamplerCubeShadow) ||
+           (t >= sl::GlType::kISampler1D && t <= sl::GlType::kUSamplerBuffer) ||
+           (t >= sl::GlType::kSampler2DMS && t <= sl::GlType::kUSampler2DMSArray);
 }
 bool is_mat_type(sl::GlType t) {
     return (t >= sl::GlType::kMat2 && t <= sl::GlType::kMat4) || (t >= sl::GlType::kMat2x3 && t <= sl::GlType::kMat4x3);
@@ -1299,17 +1377,18 @@ const sl::Uniform* uniform_at(GLint loc, ProgObj*& p, uint32_t& elem) {
     if (loc == -1) return nullptr;
     const uint32_t u = static_cast<uint32_t>(loc) >> kLocShift;
     elem = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
-    if (loc < 0 || u >= p->prg.uniforms.size() || elem >= p->prg.uniforms[u].array) {
+    if (loc < 0 || u >= p->prg.uniforms.size() || elem >= p->prg.uniforms[u].array || p->prg.uniforms[u].block != sl::kNoSlot) {
         set_err(GL_INVALID_OPERATION);
         return nullptr;
     }
     return &p->prg.uniforms[u];
 }
 
-// glUniform{n}{f,i}[v]: values as f32 or i32 bits per component
-void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, bool is_float) {
+// glUniform{n}{f,i,ui}[v]: values as f32, i32 or u32 bits per component
+void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, GLenum src) {
+    const bool is_float = src == GL_FLOAT;
     const size_t bytes = (count > 0 ? static_cast<size_t>(count) : 0u) * n * 4u;
-    if (gl_compile_data(vals, bytes, [=](const void* d) { set_uniform(loc, n, count, d, is_float); })) return;
+    if (gl_compile_data(vals, bytes, [=](const void* d) { set_uniform(loc, n, count, d, src); })) return;
     ProgObj* p;
     uint32_t elem;
     if (count < 0) return set_err(GL_INVALID_VALUE);
@@ -1317,7 +1396,7 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, bool is
     if (!u || !count) return;
     if (is_mat_type(u->type) || (count > 1 && !u->is_array) || u->rows != n) return set_err(GL_INVALID_OPERATION);
     const bool samp = is_sampler_type(u->type), bl = is_bool_type(u->type);
-    if ((is_float && (is_int_type(u->type) || samp)) || (!is_float && is_float_type(u->type)))
+    if (!bl && (samp || is_int_type(u->type) ? src != GL_INT : is_uint_type(u->type) ? src != GL_UNSIGNED_INT : !is_float))
         return set_err(GL_INVALID_OPERATION);
     const uint32_t cnt = static_cast<uint32_t>(count) < u->array - elem ? static_cast<uint32_t>(count) : u->array - elem;
     const auto* f = static_cast<const float*>(vals);
@@ -1372,6 +1451,7 @@ struct Src {
     uint32_t stride;
     uint32_t divisor = 0; // instances per element
     bool bgra = false;    // four components, blue first
+    bool integer = false; // kept as 32-bit integers
 };
 
 uint32_t type_bytes(GLenum t) {
@@ -1410,7 +1490,7 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
         if (loc == 0 && arrays && g.attribs[0].enabled) {
             const GlContext::GlAttrib& a = g.attribs[0];
             if (!make_src(a.ptr, a.vbo, a.size, a.type, a.normalized, a.stride, s)) return false;
-            s.divisor = a.divisor;
+            s.divisor = a.divisor, s.integer = a.integer;
             return true;
         }
         if (loc == 0 && arrays && g.va_pos_en)
@@ -1437,13 +1517,13 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
     const GlContext::GlAttrib& a = g.attribs[loc];
     if (arrays && a.enabled) {
         if (!make_src(a.ptr, a.vbo, a.size, a.type, a.normalized, a.stride, s)) return false;
-        s.divisor = a.divisor;
+        s.divisor = a.divisor, s.integer = a.integer;
         return true;
     }
     // Generic attribute 0 is the vertex: without its own array it takes the vertex array (GL 2.1 section 2.8)
     if (loc == 0 && arrays && g.va_pos_en)
         return make_src(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, s);
-    if (!builtin) cpy4(cur, g.attr_cur[loc]);
+    if (!builtin) __builtin_memcpy(cur, g.attr_cur[loc], 16);
     return false;
 }
 
@@ -1469,9 +1549,40 @@ float read_comp(const uint8_t* p, GLenum type, bool norm) {
 }
 
 // Components of the element at p
+uint32_t read_int(const uint8_t* p, GLenum type) {
+    uint32_t v = 0;
+    __builtin_memcpy(&v, p, type_bytes(type));
+    if (type == GL_BYTE || type == GL_SHORT) {
+        const uint32_t sh = type == GL_BYTE ? 24u : 16u;
+        v = static_cast<uint32_t>(static_cast<int32_t>(v << sh) >> sh);
+    }
+    return v;
+}
+
 void read_elem(const Src& s, const uint8_t* p, float* out) {
     const uint32_t n = static_cast<uint32_t>(s.size), tb = type_bytes(s.type);
+    for (uint32_t c = 0; s.integer && c < n; ++c) {
+        const uint32_t v = read_int(p + c * tb, s.type);
+        __builtin_memcpy(out + c, &v, 4);
+    }
+    if (s.integer) return;
     for (uint32_t c = 0; c < n; ++c) out[c] = read_comp(p + (s.bgra && c < 3u ? 2u - c : c) * tb, s.type, s.norm);
+}
+
+abi::PipeFmt uint_fmt(uint32_t n) {
+    constexpr abi::PipeFmt f[] = {abi::PipeFmt::kR32Uint, abi::PipeFmt::kR32G32Uint, abi::PipeFmt::kR32G32B32Uint,
+                                  abi::PipeFmt::kR32G32B32A32Uint};
+    return f[n - 1];
+}
+
+// Integer attribute of the linked program (int, uint and their vectors)
+bool attr_int(const ProgObj& p, uint32_t loc) {
+    for (const sl::Attribute& a : p.prg.attribs) {
+        const uint32_t t = static_cast<uint32_t>(a.type);
+        if (loc >= a.location && loc < a.location + a.locs)
+            return t == GL_INT || t == GL_UNSIGNED_INT || (t >= GL_INT_VEC2 && t <= GL_INT_VEC4) || (t >= 0x8DC6u && t <= 0x8DC8u);
+    }
+    return false;
 }
 
 // Pipe format the GPU fetches directly; kNone when the data must be converted.
@@ -1479,6 +1590,15 @@ abi::PipeFmt direct_fmt(const Src& s) {
     using F = abi::PipeFmt;
     if (s.size < 1 || s.size > 4 || s.bgra) return F::kNone;
     const uint32_t n = static_cast<uint32_t>(s.size);
+    if (s.integer) {
+        switch (s.type) {
+        case GL_INT: case GL_UNSIGNED_INT: return uint_fmt(n);
+        case GL_UNSIGNED_BYTE: return n == 4 ? F::kR8G8B8A8Uint : F::kNone;
+        case GL_BYTE: return n == 4 ? F::kR8G8B8A8Sint : F::kNone;
+        case GL_SHORT: return n == 2 ? F::kR16G16Sint : n == 4 ? F::kR16G16B16A16Sint : F::kNone;
+        default: return F::kNone;
+        }
+    }
     switch (s.type) {
     case GL_FLOAT: { constexpr F f[] = {F::kR32Float, F::kR32G32Float, F::kR32G32B32Float, F::kR32G32B32A32Float}; return f[n - 1]; }
     case GL_UNSIGNED_BYTE: return n == 4 ? (s.norm ? F::kR8G8B8A8Unorm : F::kR8G8B8A8Uscaled) : F::kNone;
@@ -1506,6 +1626,7 @@ uint32_t mirror(uint32_t id) {
     if (!gb || !gb->ptr) return 0;
     if (st->mirrors.size() < id && !st->mirrors.resize(id)) return 0;
     Mirror& m = st->mirrors[id - 1u];
+    if (m.gpu) return m.handle;
     const uint32_t bytes = static_cast<uint32_t>(gb->size);
     if (!m.handle || m.bytes < bytes) {
         gem_close(m.handle);
@@ -1513,7 +1634,7 @@ uint32_t mirror(uint32_t id) {
         if (!m.handle) return 0;
     }
     if (m.dirty) buf_write(m.handle, 0, gb->ptr, bytes);
-    m.dirty = false;
+    m.dirty = m.gpu = false;
     return m.handle;
 }
 
@@ -1632,6 +1753,26 @@ void emit_targets() {
 
 void emit_depth_stencil(bool clear);
 
+// Multisample fragment operations (GL 2.1 section 4.1.3), off without GL_MULTISAMPLE or samples
+void emit_samples(bool raw) {
+    const GlContext& g = ctx();
+    const uint32_t n = draw_samples(g), all = (1u << n) - 1u;
+    const bool on = n && g.multisample_en && !raw;
+    const uint32_t want = on && misc_cap_on<GL_SAMPLE_MASK>() ? g.sample_mask : ~0u;
+    uint32_t w[3], mask = ~0u;
+    if (on && misc_cap_on<GL_SAMPLE_COVERAGE>()) {
+        mask = (1u << static_cast<uint32_t>(g.sample_cov_val * static_cast<float>(n) + 0.5f)) - 1u;
+        if (g.sample_cov_inv) mask = ~mask & all;
+    }
+    // Integer colours have no alpha value to derive coverage from
+    const bool ints = fmt_is_int(g.dfb.fmts[0]);
+    hdr(w, GpuCmdOp::kPipeSetSamples, 3);
+    w[1] = mask & want;
+    w[2] = (on && !ints && g.sample_cov_en ? abi::kPipeMsAlphaToCoverage : 0u) |
+           (on && !ints && misc_cap_on<GL_SAMPLE_ALPHA_TO_ONE>() ? abi::kPipeMsAlphaToOne : 0u);
+    emit(key_of(GpuCmdOp::kPipeSetSamples), w, 3);
+}
+
 // raw: only the scissor and colour masks apply, as for glAccum(GL_RETURN) (GL 2.1 section 4.2.4)
 void emit_fragment_ops(bool raw = false) {
     GlContext& g = ctx();
@@ -1660,14 +1801,16 @@ void emit_fragment_ops(bool raw = false) {
             return blend_factor(f);
         };
         hdr(w, GpuCmdOp::kPipeSetBlend, 10);
-        w[1] = rt, w[2] = bl.en && !logic && !raw, w[3] = factor(bl.src_rgb), w[4] = factor(bl.dst_rgb);
+        const bool ints = g.bound_fbo && fmt_is_int(g.dfb.fmts[rt]);
+        w[1] = rt, w[2] = bl.en && !logic && !raw && !ints, w[3] = factor(bl.src_rgb), w[4] = factor(bl.dst_rgb);
         w[5] = blend_eq(bl.eq), w[6] = factor(bl.src_a), w[7] = factor(bl.dst_a);
         w[8] = blend_eq(bl.eq_alpha), w[9] = g.color_mask_all ? bl.mask & (alpha ? 0xfu : 0x7u) : 0u;
         emit(rt ? kKeyBlend1 + rt - 1u : key_of(GpuCmdOp::kPipeSetBlend), w, 10);
     }
 
+    if (max_samples(g)) emit_samples(raw);
     hdr(w, GpuCmdOp::kPipeSetBlendColor, 5);
-    for (int i = 0; i < 4; ++i) w[1 + i] = fbits(draw_float(g) ? g.blend_color[i] : sat(g.blend_color[i]));
+    for (int i = 0; i < 4; ++i) w[1 + i] = fbits(draw_unclamped(g) ? g.blend_color[i] : sat(g.blend_color[i]));
     emit(key_of(GpuCmdOp::kPipeSetBlendColor), w, 5);
 
     if (!raw) return emit_depth_stencil(false);
@@ -1702,8 +1845,23 @@ bool point_attenuated(const GlContext& g) {
     return g.point_atten[0] != 1.0f || g.point_atten[1] != 0.0f || g.point_atten[2] != 0.0f;
 }
 
+// glShadeModel does not apply to colours the fragment shader declares with an interpolation qualifier
+bool colors_qualified() {
+    if (!glsl_active()) return false;
+    const bool* q = S()->cur->prg.color_qualified;
+    return q[0] || q[1];
+}
+
+// Window coordinates of the current fragment shader or program count from the top (ARB_fragment_coord_conventions)
+bool coord_upper_left() {
+    if (glsl_stage_owned(1)) return S()->cur->prg.flags & sl::kPrgUpperLeft;
+    const ArbProg* fp = arb_stage(1);
+    return fp && fp->prg.ok && fp->prg.origin_upper_left;
+}
+
 void emit_raster() {
     GlContext& g = ctx();
+    const bool upper = coord_upper_left();
     uint32_t w[12];
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
     w[1] = fbits(g.vp.x), w[2] = fbits(g.vp.y + g.vp.height), w[3] = fbits(g.vp.width), w[4] = fbits(-g.vp.height);
@@ -1717,16 +1875,18 @@ void emit_raster() {
            (g.poly_offset_fill ? abi::kPipeRsOffsetFill : 0u) |
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
-           (g.shade_model == GL_FLAT ? abi::kPipeRsFlatShade : 0u) | abi::kPipeRsPointSprite |
+           (g.shade_model == GL_FLAT && !colors_qualified() ? abi::kPipeRsFlatShade : 0u) | abi::kPipeRsPointSprite |
+           (misc_cap_on<GL_RASTERIZER_DISCARD>() || S()->cap_pass == CapPass::kRecord ? abi::kPipeRsDiscard : 0u) |
            (misc_cap_on<GL_LINE_STIPPLE>() ? abi::kPipeRsLineStipple : 0u) |
            (misc_cap_on<GL_LINE_SMOOTH>() ? abi::kPipeRsLineSmooth : 0u) |
+           (g.multisample_en ? abi::kPipeRsMultisample : 0u) |
            (misc_cap_on<GL_POINT_SMOOTH>() && !misc_cap_on<GL_POINT_SPRITE>() ? abi::kPipeRsPointSmooth : 0u) |
            (misc_cap_on<GL_POLYGON_STIPPLE>() ? abi::kPipeRsPolyStipple : 0u) |
            // Back colours: two-sided lighting for fixed function, GL_VERTEX_PROGRAM_TWO_SIDE for programs
            ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on<GL_VERTEX_PROGRAM_TWO_SIDE>() : g.lighting_en && g.light_two_side)
                 ? abi::kPipeRsTwoSide : 0u) |
            (g.provoking == GL_FIRST_VERTEX_CONVENTION && !S()->quads ? abi::kPipeRsFlatFirst : 0u) |
-           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | abi::kPipeRsFragCoordLowerLeft;
+           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | (upper ? 0u : abi::kPipeRsFragCoordLowerLeft);
     abi::PipeCull cull = abi::PipeCull::kNone;
     if (g.cull_en)
         cull = g.cull_face == GL_FRONT ? abi::PipeCull::kFront
@@ -1745,19 +1905,21 @@ void emit_raster() {
     uint32_t sw[35];
     hdr(sw, GpuCmdOp::kPipeSetStipple, 35);
     sw[1] = g.line_stipple_factor, sw[2] = g.line_stipple_pattern;
-    for (uint32_t i = 0; i < 32; ++i) sw[3 + i] = g.poly_stipple[i];
+    // The pattern's rows follow the fragment coordinates
+    for (uint32_t i = 0; i < 32; ++i) sw[3 + i] = g.poly_stipple[(upper ? active_fb_height(g) - 1u - i : i) & 31u];
     emit(key_of(GpuCmdOp::kPipeSetStipple), sw, 35);
 }
 
 // Components a texture of the base format returns (GL 2.1 table 3.23); rendered images store plain RGBA.
-uint32_t base_swizzle(const GlTexture& t) {
+uint32_t base_swizzle(const GlTexture& t, bool scalar) {
     using abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA, abi::kPipeSwz0, abi::kPipeSwz1;
     auto sw = [](uint32_t r, uint32_t gg, uint32_t b, uint32_t a) { return r | gg << 8 | b << 16 | a << 24; };
     // Depth textures return depth (or the comparison result) as GL_DEPTH_TEXTURE_MODE selects (section 3.8.14)
     if (depth_base(t.base_fmt)) {
-        if (t.depth_mode == GL_ALPHA) return sw(kPipeSwz0, kPipeSwz0, kPipeSwz0, kPipeSwzR);
+        // GLSL 1.30 shadow lookups return one float, the comparison result for every mode
+        if (t.depth_mode == GL_ALPHA && !scalar) return sw(kPipeSwz0, kPipeSwz0, kPipeSwz0, kPipeSwzR);
         if (t.depth_mode == GL_RED) return sw(kPipeSwzR, kPipeSwz0, kPipeSwz0, kPipeSwz1);
-        return t.depth_mode == GL_INTENSITY ? sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzR)
+        return t.depth_mode == GL_INTENSITY || t.depth_mode == GL_ALPHA ? sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzR)
                                             : sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwz1);
     }
     switch (t.base_fmt) {
@@ -1773,8 +1935,8 @@ uint32_t base_swizzle(const GlTexture& t) {
 }
 
 // GL_EXT_texture_swizzle selects among the components of the base format
-uint32_t swizzle(const GlTexture& t) {
-    const uint32_t b = base_swizzle(t);
+uint32_t swizzle(const GlTexture& t, bool scalar) {
+    const uint32_t b = base_swizzle(t, scalar);
     uint32_t r = 0u;
     for (uint32_t i = 0; i < 4; ++i) {
         const GLenum s = t.swizzle[i];
@@ -1787,7 +1949,8 @@ uint32_t swizzle(const GlTexture& t) {
 abi::PipeTexTarget pipe_target(GLenum target) {
     return target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D : target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
          : target == GL_TEXTURE_CUBE_MAP ? abi::PipeTexTarget::kCube
-         : target == GL_TEXTURE_1D_ARRAY ? abi::PipeTexTarget::k1DArray : target == GL_TEXTURE_2D_ARRAY ? abi::PipeTexTarget::k2DArray
+         : target == GL_TEXTURE_1D_ARRAY ? abi::PipeTexTarget::k1DArray
+         : target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? abi::PipeTexTarget::k2DArray
          : target == GL_TEXTURE_RECTANGLE ? abi::PipeTexTarget::kRect : abi::PipeTexTarget::k2D;
 }
 
@@ -1802,27 +1965,41 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     case T::kRect: case T::kShadowRect: return kTgtRect;
     case T::k1DArray: case T::kShadow1DArray: return kTgt1DArray;
     case T::k2DArray: case T::kShadow2DArray: return kTgt2DArray;
+    case T::k2DMS: return kTgt2DMS;
+    case T::k2DMSArray: return kTgt2DMSArray;
     default: return kTgtCount;
     }
 }
 
-GlTexture* sampler_tex(GlContext& g, uint32_t unit, gpu::shader::TexTarget target) {
-    const uint32_t k = sampler_tgt(target);
+uint32_t sampler_tgt(const sl::SamplerUnit& su) { return su.buffer ? uint32_t{kTgtBuffer} : sampler_tgt(su.target); }
+
+GlTexture* sampler_tex(GlContext& g, uint32_t unit, uint32_t k) {
     return k < kTgtCount && unit < kMaxTexUnits ? find_tex(g, g.tex_units[unit].bound[k]) : nullptr;
 }
 
 // Texture standing in for an incomplete one, which reads (0, 0, 0, 1) through constant swizzles
-uint32_t absent_tex(uint32_t k, bool shadow) {
+uint32_t absent_tex(uint32_t k, bool shadow, gpu::shader::TexRet ret) {
     if (k >= kTgtCount) return abi::kPipeNone;
-    uint32_t& h = S()->absent[k][shadow];
+    using R = gpu::shader::TexRet;
+    const uint32_t kind = shadow ? 1u : ret == R::kInt ? 2u : ret == R::kUint ? 3u : 0u;
+    uint32_t& h = S()->absent[k][kind];
     if (h) return h;
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture;
-    r.fmt = static_cast<uint32_t>(shadow ? abi::PipeFmt::kZ24UnormS8Uint : abi::PipeFmt::kB8G8R8A8Unorm);
+    constexpr abi::PipeFmt kFmts[4] = {abi::PipeFmt::kB8G8R8A8Unorm, abi::PipeFmt::kZ24UnormS8Uint, abi::PipeFmt::kR8G8B8A8Sint,
+                                       abi::PipeFmt::kR8G8B8A8Uint};
+    r.fmt = static_cast<uint32_t>(kFmts[kind]);
     r.width = r.height = r.levels = 1u, r.depth = k == kTgtCube ? kCubeFaces : 1u;
     r.target = static_cast<uint32_t>(pipe_target(tgt_enum(k)));
+    if (tgt_ms(k)) r.pitch = sample_count(1u);
     h = gem_create(r);
     return h ? h : abi::kPipeNone;
+}
+
+// Object plus unit bias, clamped to GL_MAX_TEXTURE_LOD_BIAS (GL 2.1 equation 3.17)
+float sampling_lod_bias(const GlContext& g, uint32_t unit, const GlSampling& sm) {
+    const float bias = sm.lod_bias + (unit < kMaxTexUnits ? g.tex_units[unit].lod_bias : 0.0f);
+    return bias < -kMaxTexLodBias ? -kMaxTexLodBias : bias > kMaxTexLodBias ? kMaxTexLodBias : bias;
 }
 
 // Typed texture view and sampler of every sampler index the program uses.
@@ -1830,9 +2007,23 @@ void emit_textures(const ProgObj& p) {
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i) {
         const sl::SamplerUnit& su = p.prg.samplers[i];
-        const uint32_t unit = p.units[i], k = sampler_tgt(su.target);
+        const uint32_t unit = p.units[i];
+        uint32_t k = sampler_tgt(su);
         if (unit == kPixImageUnit) continue;
-        GlTexture* t = sampler_tex(g, unit, su.target);
+        GlTexture* t = sampler_tex(g, unit, k);
+        if (k == kTgtBuffer) {
+            TexBufferView v;
+            const uint32_t h = t && tex_buffer_view(*t, v) ? mirror(t->buffer) : 0u;
+            for (uint32_t s = 0; h && s < 2; ++s) {
+                if (!(su.stages & (1u << s))) continue;
+                uint32_t w[8];
+                hdr(w, GpuCmdOp::kPipeSetTexBuffer, 8);
+                w[1] = s, w[2] = i, w[3] = h, w[4] = static_cast<uint32_t>(v.fmt), w[5] = v.offset, w[6] = v.elements, w[7] = v.swizzle;
+                emit(kKeyTex + s * kMaxUnits + i, w, 8);
+            }
+            if (h) continue;
+            k = kTgt1D, t = nullptr;
+        }
         if (t && !glsl_tex_complete(*t, unit_sampling(g, unit, *t))) t = nullptr;
         const GlSampling* sm = t ? &unit_sampling(g, unit, *t) : nullptr;
         const bool mip = t && sm->min_filter != GL_NEAREST && sm->min_filter != GL_LINEAR;
@@ -1844,15 +2035,15 @@ void emit_textures(const ProgObj& p) {
             ++last;
         using T = gpu::shader::TexTarget;
         const bool shadow = su.target == T::kShadow1D || su.target == T::kShadow2D || su.target == T::kShadowCube ||
-                            su.target == T::kShadowRect;
-        const uint32_t handle = t ? t->pipe_handle : absent_tex(k, shadow);
+                            su.target == T::kShadowRect || su.target == T::kShadow1DArray || su.target == T::kShadow2DArray;
+        const uint32_t handle = t ? t->pipe_handle : absent_tex(k, shadow, su.ret);
         for (uint32_t s = 0; s < 2; ++s) {
             if (!(su.stages & (1u << s))) continue;
             uint32_t w[20];
             hdr(w, GpuCmdOp::kPipeSetTexture, 8);
             w[1] = s, w[2] = i, w[3] = handle;
-            w[4] = static_cast<uint32_t>(k < kTgtCount ? pipe_target(tgt_enum(k)) : abi::PipeTexTarget::k2D);
-            w[5] = t ? swizzle(*t) : abi::kPipeSwz0 | abi::kPipeSwz0 << 8 | abi::kPipeSwz0 << 16 | abi::kPipeSwz1 << 24;
+            w[4] = static_cast<uint32_t>(k == kTgt2DMS ? abi::PipeTexTarget::k2DMS : k == kTgt2DMSArray ? abi::PipeTexTarget::k2DMSArray : k < kTgtCount ? pipe_target(tgt_enum(k)) : abi::PipeTexTarget::k2D);
+            w[5] = t ? swizzle(*t, su.scalar) : abi::kPipeSwz0 | abi::kPipeSwz0 << 8 | abi::kPipeSwz0 << 16 | abi::kPipeSwz1 << 24;
             w[6] = base, w[7] = last;
             // Stored values of sRGB images without decoding (EXT_texture_sRGB_decode)
             const bool raw = t && sm->srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t->pipe_fmt) != t->pipe_fmt;
@@ -1877,15 +2068,54 @@ void emit_textures(const ProgObj& p) {
             if (mf == GL_NEAREST_MIPMAP_NEAREST || mf == GL_LINEAR_MIPMAP_NEAREST) mp = abi::PipeMipFilter::kNearest;
             else if (mf == GL_NEAREST_MIPMAP_LINEAR || mf == GL_LINEAR_MIPMAP_LINEAR) mp = abi::PipeMipFilter::kLinear;
             w[8] = static_cast<uint32_t>(mp);
-            // Object plus unit bias, clamped to GL_MAX_TEXTURE_LOD_BIAS (GL 2.1 equation 3.17)
-            const float bias = sm->lod_bias + (unit < kMaxTexUnits ? g.tex_units[unit].lod_bias : 0.0f);
-            w[9] = fbits(bias < -kMaxTexLodBias ? -kMaxTexLodBias : bias > kMaxTexLodBias ? kMaxTexLodBias : bias);
+            w[9] = fbits(sampling_lod_bias(g, unit, *sm));
             w[10] = fbits(sm->min_lod), w[11] = fbits(sm->max_lod), w[12] = 1;
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
             w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE ? sm->compare_func - GL_NEVER : abi::kPipeNone;
-            const bool border_float = fmt_is_float(t->pipe_fmt);
-            for (int c = 0; c < 4; ++c) w[14 + c] = fbits(border_float ? sm->border[c] : sat(sm->border[c]));
-            emit(kKeySamp + s * kMaxUnits + i, w, 18);
+            const bool border_float = fmt_is_float(t->pipe_fmt) || fmt_is_snorm(t->pipe_fmt);
+            for (int c = 0; c < 4; ++c)
+                w[14 + c] = fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
+            // Faces of cube maps filter by themselves without GL_TEXTURE_CUBE_MAP_SEAMLESS
+            const bool faces = k == kTgtCube && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
+            if (faces) hdr(w, GpuCmdOp::kPipeSetSampler, 19), w[18] = abi::kPipeSamplerCubeFaces;
+            emit(kKeySamp + s * kMaxUnits + i, w, faces ? 19u : 18u);
+        }
+    }
+}
+
+// LOD bias and range of every sampler for shaders applying texel offsets themselves
+void update_sampler_lod(ProgObj& p) {
+    if (p.prg.sampler_lod[0] == sl::kNoSlot && p.prg.sampler_lod[1] == sl::kNoSlot) return;
+    GlContext& g = ctx();
+    for (uint32_t i = 0; i < p.prg.samplers.size(); ++i) {
+        GlTexture* t = sampler_tex(g, p.units[i], sampler_tgt(p.prg.samplers[i]));
+        if (!t || t->target == GL_TEXTURE_BUFFER) continue;
+        const GlSampling& sm = unit_sampling(g, p.units[i], *t);
+        const float v[3] = {sampling_lod_bias(g, p.units[i], sm), sm.min_lod, sm.max_lod};
+        for (uint32_t s = 0; s < 2; ++s)
+            for (uint32_t c = 0; c < 3 && p.prg.sampler_lod[s] != sl::kNoSlot; ++c) {
+                uint32_t& w = p.cb[s][(p.prg.sampler_lod[s] + i) * 4u + c];
+                if (w != fbits(v[c])) w = fbits(v[c]), ++p.cb_gen[s];
+            }
+    }
+}
+
+// Buffer ranges of the uniform blocks; a block without a buffer reads zeros
+void emit_block_buffers(const ProgObj& p) {
+    const ProgObj& src = p.blk_src ? *p.blk_src : p;
+    const GlContext& g = ctx();
+    for (uint32_t i = 0; i < src.prg.blocks.size(); ++i) {
+        const sl::UniformBlock& b = src.prg.blocks[i];
+        const GlUboBinding& u = g.ubo.bind[src.block_bind[i]];
+        const size_t room = ubo_range(u);
+        const uint32_t h = room ? mirror(u.buf) : 0u;
+        for (uint32_t s = 0; s < 2; ++s) {
+            if (!b.cbuf[s]) continue;
+            uint32_t w[6];
+            hdr(w, GpuCmdOp::kPipeBindConstBuffer, 6);
+            w[1] = s, w[2] = b.cbuf[s], w[3] = h ? h : abi::kPipeNone, w[4] = h ? static_cast<uint32_t>(u.off) : 0u;
+            w[5] = !h ? 0u : static_cast<uint32_t>(room < b.size ? room : b.size);
+            emit(kKeyUbo + s * gpu::pipe::kMaxCbufs + b.cbuf[s], w, 6);
         }
     }
 }
@@ -1893,6 +2123,8 @@ void emit_textures(const ProgObj& p) {
 void emit_constants(ProgObj& p) {
     GlslState* st = S();
     update_builtins(p);
+    emit_block_buffers(p);
+    update_sampler_lod(p);
     for (uint32_t s = 0; s < 2; ++s) {
         if (p.cb[s].empty() || (st->cb_owner[s] == &p && st->cb_owner_gen[s] == p.cb_gen[s])) continue;
         const uint32_t bytes = static_cast<uint32_t>(p.cb[s].size() * 4u);
@@ -1920,6 +2152,8 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
     GlContext& g = ctx();
     GlslState* st = S();
     const uint32_t nverts = hi - lo + 1u;
+    // gl_VertexID counts from the start of the arrays, so programs reading it draw from vertex lo instead
+    const uint32_t first = st->first_vertex = p.prg.flags & sl::kPrgVertexId ? lo : 0u;
     struct Bind { uint32_t loc, lo, n; Src s; bool array, direct; abi::PipeFmt fmt; float cur[4]; };
     Bind binds[kMaxAttribs];
     uint32_t nb = 0, stream_bytes = 0;
@@ -1940,7 +2174,7 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             // Streamed in the source format when the pipe fetches it, else converted to floats
             const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type)
                                                                : static_cast<uint32_t>(b.s.size) * 4u;
-            if (!b.direct) stream_bytes += ((b.n * elem) + 15u) & ~15u;
+            if (!b.direct) stream_bytes += ((b.n + (b.s.divisor ? 0u : first)) * elem + 15u) & ~15u;
         }
     if ((stream_bytes || extra) && !stream_reserve(stream_bytes + extra)) return false;
     uint32_t w[2 + 4 * kMaxAttribs];
@@ -1957,25 +2191,31 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
         }
         uint32_t handle, off, stride;
         abi::PipeFmt fmt = b.fmt;
+        const uint32_t pad = b.s.divisor ? 0u : first;
         if (b.direct) {
-            handle = mirror(b.s.vbo), off = b.s.off + b.lo * b.s.stride, stride = b.s.stride;
+            handle = mirror(b.s.vbo), off = b.s.off + (b.lo - pad) * b.s.stride, stride = b.s.stride;
             if (!handle) return false;
         } else if (fmt != abi::PipeFmt::kNone) {
             const uint32_t elem = static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type);
+            glsl_buffer_sync(b.s.vbo);
             const uint8_t* src = b.s.cpu + size_t{b.lo} * b.s.stride;
-            if (b.s.stride != elem) {
-                if (!st->scratch.resize(size_t{b.n} * elem)) return false;
+            if (b.s.stride != elem || pad) {
+                if (!st->scratch.resize(size_t{b.n + pad} * elem)) return false;
+                __builtin_memset(st->scratch.data(), 0, size_t{pad} * elem);
                 for (uint32_t vi = 0; vi < b.n; ++vi)
-                    __builtin_memcpy(st->scratch.data() + size_t{vi} * elem, src + size_t{vi} * b.s.stride, elem);
+                    __builtin_memcpy(st->scratch.data() + size_t{vi + pad} * elem, src + size_t{vi} * b.s.stride, elem);
                 src = st->scratch.data();
             }
-            handle = st->stream_h, off = stream_put(src, b.n * elem), stride = elem;
+            handle = st->stream_h, off = stream_put(src, (b.n + pad) * elem), stride = elem;
         } else {
             const uint32_t n = static_cast<uint32_t>(b.s.size);
-            if (!st->scratch.resize(size_t{b.n} * n * 4u)) return false;
-            auto* out = reinterpret_cast<float*>(st->scratch.data());
+            if (!st->scratch.resize(size_t{b.n + pad} * n * 4u)) return false;
+            __builtin_memset(st->scratch.data(), 0, size_t{pad} * n * 4u);
+            glsl_buffer_sync(b.s.vbo);
+            auto* out = reinterpret_cast<float*>(st->scratch.data()) + size_t{pad} * n;
             for (uint32_t vi = 0; vi < b.n; ++vi) read_elem(b.s, b.s.cpu + size_t{b.lo + vi} * b.s.stride, out + vi * n);
-            handle = st->stream_h, off = stream_put(out, b.n * n * 4u), stride = n * 4u, fmt = float_fmt(n);
+            handle = st->stream_h, off = stream_put(st->scratch.data(), (b.n + pad) * n * 4u), stride = n * 4u;
+            fmt = b.s.integer ? uint_fmt(n) : float_fmt(n);
         }
         hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
         v[1] = b.loc, v[2] = handle, v[3] = off, v[4] = stride, v[5] = b.s.divisor;
@@ -1993,7 +2233,7 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
 void refresh_textures(const ProgObj& p) {
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i)
-        if (GlTexture* t = p.units[i] == kPixImageUnit ? nullptr : sampler_tex(g, p.units[i], p.prg.samplers[i].target);
+        if (GlTexture* t = p.units[i] == kPixImageUnit ? nullptr : sampler_tex(g, p.units[i], sampler_tgt(p.prg.samplers[i]));
             t && t->pipe_stale)
             tex_pipe_refresh(*t);
 }
@@ -2004,12 +2244,14 @@ uint32_t ff_alpha_code(const GlContext& g);
 // the point sprite coordinates lowered into variants
 uint32_t fs_variant_id(ProgObj& p) {
     const GlContext& g = ctx();
-    const uint32_t af = p.user_fs ? ff_alpha_code(g) : 0u;
+    const uint32_t af = p.user_fs && !(p.prg.int_outputs & 1u) ? ff_alpha_code(g) : 0u;
     const uint32_t coords = S()->points && misc_cap_on<GL_POINT_SPRITE>() ? g.coord_replace : 0u;
     const uint32_t faces = coords ? S()->points : 0u;
     // Fixed-point buffers clamp on their own; the alpha test tells both cases apart
-    const uint32_t clamp = fragment_clamp(g) && (af || draw_float(g));
-    if (!af && !coords && !clamp) return p.fs_id;
+    const uint32_t clamp = fragment_clamp(g) && (af || draw_unclamped(g));
+    // With one colour qualified the other one still follows glShadeModel
+    const uint32_t flat = g.shade_model == GL_FLAT && colors_qualified();
+    if (!af && !coords && !clamp && !flat) return p.fs_id;
     // The reference value takes a component no uniform uses, else a vec4 after the fragment stage's uniforms
     const uint32_t at = p.prg.spare[1] != sl::kNoSlot ? p.prg.spare[1] : static_cast<uint32_t>(p.prg.defaults[1].size());
     if (af) {
@@ -2019,15 +2261,18 @@ uint32_t fs_variant_id(ProgObj& p) {
         if (cb[at] != ref) cb[at] = ref, ++p.cb_gen[1];
     }
     for (const FsVariant& v : p.fs_variants)
-        if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp) return v.id ? v.id : p.fs_id;
+        if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp && v.flat == flat) return v.id ? v.id : p.fs_id;
     gpu::shader::Module m;
     uint32_t id = 0;
     if (copy_module(p.prg.fs, m)) {
         const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, at, clamp);
-        const bool sat_out = clamp && draw_float(g) && lower_color_clamp(m);
-        if (sprite || alpha || sat_out) id = create_pipe_shader(m);
+        const bool sat_out = clamp && draw_unclamped(g) && lower_color_clamp(m, p.prg.int_outputs);
+        for (gpu::shader::Io& in : m.inputs)
+            if (flat && in.sem == gpu::shader::Sem::kColor && in.index < 2 && !p.prg.color_qualified[in.index])
+                in.interp = gpu::shader::Interp::kFlat;
+        if (sprite || alpha || sat_out || flat) id = create_pipe_shader(m);
     }
-    p.fs_variants.push(FsVariant{af, coords, faces, clamp, id});
+    p.fs_variants.push(FsVariant{af, coords, faces, clamp, flat, id});
     return id ? id : p.fs_id;
 }
 
@@ -2041,7 +2286,7 @@ void emit_program_state(ProgObj& p) {
     w[1] = vs_variant_id(p), w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     sg_emit(st->sg_frag, kSgFrag, true, [] { emit_fragment_ops(); });
-    const uint32_t prim = st->points | (st->quads ? 4u : 0u);
+    const uint32_t prim = st->points | (st->quads ? 4u : 0u) | (st->cap_pass == CapPass::kRecord ? 8u : 0u) | (coord_upper_left() ? 16u : 0u);
     sg_emit(st->sg_raster, kSgRaster, st->sg_prim == prim, [] { emit_raster(); });
     st->sg_prim = prim;
     emit_constants(p);
@@ -2080,6 +2325,14 @@ bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
     if (!m.bind(p->vs_cpu)) return false;
     update_builtins(*p);
     m.set_cbuf(0, reinterpret_cast<const uint8_t*>(p->cb[0].data()), p->cb[0].size() * 4u);
+    const ProgObj& blk = p->blk_src ? *p->blk_src : *p;
+    for (uint32_t i = 0; i < blk.prg.blocks.size(); ++i) {
+        const GlUboBinding& u = ctx().ubo.bind[blk.block_bind[i]];
+        const size_t n = ubo_range(u);
+        if (!n || !blk.prg.blocks[i].cbuf[0]) continue;
+        glsl_buffer_sync(u.buf);
+        m.set_cbuf(blk.prg.blocks[i].cbuf[0], find_buf(ctx(), u.buf)->ptr + u.off, n);
+    }
     const ip::Info& info = ip::info(p->vs_cpu);
     for (uint32_t i = 0; i < info.inputs; ++i) {
         const Io& io = ip::input(p->vs_cpu, i);
@@ -2155,6 +2408,7 @@ bool emit_array_edge_flags(GLenum mode, uint32_t lo, uint32_t hi) {
     Src s;
     const bool arr = g.va_edge_en && make_src(g.va_edge_ptr, g.va_edge_vbo, 1, GL_UNSIGNED_BYTE, false, g.va_edge_stride, s);
     const GlBuffer* vb = arr && s.vbo ? find_buf(g, s.vbo) : nullptr;
+    if (vb) glsl_buffer_sync(s.vbo);
     for (uint32_t i = 0; i < n; ++i) {
         const size_t at = size_t{s.stride} * (lo + i);
         out[i] = !arr ? (g.edge_flag ? 1u : 0u) : (vb && s.off + at >= vb->size) ? 1u : s.cpu[at] != 0;
@@ -2180,8 +2434,8 @@ bool prepare(GLenum mode, uint32_t lo, uint32_t hi, uint32_t extra) {
     ProgObj* p = active_prog();
     if (!p) return false;
     emit_program_state(*p);
-    const uint32_t eb = edge_flags_used(mode) ? edge_bytes(hi - lo + 1u) : 0u;
-    return emit_vertices(*p, lo, hi, extra + eb) && emit_array_edge_flags(mode, lo, hi);
+    const uint32_t eb = edge_flags_used(mode) ? edge_bytes(hi + 1u) : 0u;
+    return emit_vertices(*p, lo, hi, extra + eb) && emit_array_edge_flags(mode, lo - S()->first_vertex, hi);
 }
 
 bool native_prim(GLenum mode, abi::PipePrim& prim) {
@@ -2195,6 +2449,7 @@ bool native_prim(GLenum mode, abi::PipePrim& prim) {
     case GL_TRIANGLE_FAN: prim = abi::PipePrim::kTriangleFan; return true;
     default: break;
     }
+    if (S()->cap_pass == CapPass::kRecord) return prim = abi::PipePrim::kTriangles, false;
     // Outlines in line and point polygon modes need the whole polygon (GL 2.1 section 3.5.4)
     const GlContext& g = ctx();
     if (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL) {
@@ -2227,22 +2482,117 @@ bool to_triangles(GLenum mode, const uint32_t* in, uint32_t n, Vec<uint32_t>& ou
     return ok;
 }
 
+uint32_t prim_count(abi::PipePrim prim, uint32_t n) {
+    using P = abi::PipePrim;
+    switch (prim) {
+    case P::kPoints: return n;
+    case P::kLines: return n / 2u;
+    case P::kLineLoop: return n < 2u ? 0u : n;
+    case P::kLineStrip: return n ? n - 1u : 0u;
+    case P::kTriangles: return n / 3u;
+    case P::kQuads: return n / 4u * 2u;
+    case P::kQuadStrip: return n < 4u ? 0u : (n / 2u - 1u) * 2u;
+    default: return n < 3u ? 0u : n - 2u;
+    }
+}
+
+// Counts the primitives of the next draw and sends the buffer ranges transform feedback records them to; without
+// geometry shaders their size is known. True when record_end() has to follow the draw.
+bool record_begin(abi::PipePrim prim, uint32_t n) {
+    GlContext& g = ctx();
+    GlslState* st = S();
+    GlXfb& x = g.xfb;
+    if (st->cap_pass == CapPass::kDraw) return false;
+    const uint64_t np = uint64_t{prim_count(prim, n)} * st->instances;
+    x.generated += np;
+    if (!x.active || !np) return false;
+    const sl::Program& prg = st->cur->prg;
+    const uint32_t vpp = x.mode == GL_POINTS ? 1u : x.mode == GL_LINES ? 2u : 3u, nb = glsl_capture_buffers();
+    uint64_t room = ~uint64_t{0}; // vertices every buffer holds
+    for (uint32_t i = 0; i < nb; ++i) {
+        const GlXfbBinding& b = x.bind[i];
+        const GlBuffer* bo = find_buf(g, b.buf);
+        size_t size = bo && bo->ptr && bo->size > b.off ? bo->size - b.off : 0u;
+        if (b.size && b.size < size) size = b.size;
+        const uint64_t v = size / prg.capture_stride[i];
+        room = v < room ? v : room;
+    }
+    uint64_t wr = room > x.verts ? abi::divmod_u64_u32(room - x.verts, vpp) : 0u;
+    wr = wr < np ? wr : np;
+    if (!wr) return false;
+    const uint32_t nd = static_cast<uint32_t>(prg.capture_decls.size());
+    Vec<uint32_t> w;
+    if (!w.resize(3u + nb * 4u + nd * 3u)) return set_err(GL_OUT_OF_MEMORY), false;
+    hdr(w.data(), GpuCmdOp::kPipeSetStreamOut, static_cast<uint32_t>(w.size()));
+    w[1] = nb, w[2] = nd;
+    uint32_t* d = w.data() + 3;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const uint32_t stride = prg.capture_stride[i], h = mirror(x.bind[i].buf);
+        if (!h) return set_err(GL_OUT_OF_MEMORY), false;
+        *d++ = h, *d++ = static_cast<uint32_t>(x.bind[i].off + x.verts * stride);
+        *d++ = static_cast<uint32_t>(wr * vpp * stride), *d++ = stride;
+    }
+    for (const sl::CaptureDecl& c : prg.capture_decls) {
+        *d++ = static_cast<uint32_t>(c.sem) | uint32_t{c.index} << 8;
+        *d++ = c.first | uint32_t{c.count} << 8 | uint32_t{c.buffer} << 16;
+        *d++ = c.offset;
+    }
+    push_words(w.data(), static_cast<uint32_t>(w.size()));
+    for (uint32_t i = 0; i < nb; ++i) st->mirrors[x.bind[i].buf - 1u].gpu = true, st->mirrors[x.bind[i].buf - 1u].gen = ++st->buf_seq;
+    x.verts += wr * vpp, x.written += wr;
+    return true;
+}
+
+void record_end() {
+    uint32_t w[3];
+    hdr(w, GpuCmdOp::kPipeSetStreamOut, 3);
+    w[1] = w[2] = 0;
+    push_words(w, 3);
+}
+
+// Outlined or point faces of recorded quads and polygons
+bool record_split(GLenum mode) {
+    const GlContext& g = ctx();
+    return g.xfb.active && mode >= GL_QUADS && S()->cap_pass == CapPass::kBoth &&
+           (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL);
+}
+
+template <typename F> void record_passes(F draw) {
+    GlslState* st = S();
+    st->cap_pass = CapPass::kRecord;
+    draw();
+    st->cap_pass = CapPass::kDraw;
+    draw();
+    st->cap_pass = CapPass::kBoth;
+}
+
+void draw_vertices(abi::PipePrim prim, uint32_t first, uint32_t n) {
+    const bool rec = record_begin(prim, n);
+    uint32_t w[6];
+    hdr(w, GpuCmdOp::kPipeDraw, 6);
+    w[1] = static_cast<uint32_t>(prim), w[2] = first, w[3] = n, w[4] = S()->instances, w[5] = 0;
+    push_words(w, 6);
+    if (rec) record_end();
+}
+
 // Indexed draw of count indices with values in [lo, hi], so the driver knows which vertices are read.
 void draw_indexed(abi::PipePrim prim, uint32_t count, int32_t base_vertex, uint32_t lo, uint32_t hi) {
+    const bool rec = record_begin(prim, count);
     uint32_t w[9];
     hdr(w, GpuCmdOp::kPipeDrawIndexed, 9);
-    w[1] = static_cast<uint32_t>(prim), w[2] = 0, w[3] = count, w[4] = static_cast<uint32_t>(base_vertex);
+    w[1] = static_cast<uint32_t>(prim), w[2] = 0, w[3] = count, w[4] = static_cast<uint32_t>(base_vertex) + S()->first_vertex;
     w[5] = S()->instances, w[6] = 0, w[7] = lo, w[8] = hi;
     push_words(w, 9);
+    if (rec) record_end();
 }
 
 void draw_indexed_stream(abi::PipePrim prim, const void* idx, uint32_t count, uint32_t bytes, int32_t base_vertex,
-                         uint32_t lo, uint32_t hi) {
+                         uint32_t lo, uint32_t hi, bool restart = false) {
     GlslState* st = S();
     const uint32_t off = stream_put(idx, count * bytes); // reserved by the caller
     uint32_t w[6];
     hdr(w, GpuCmdOp::kPipeSetIndexBuffer, 6);
-    w[1] = st->stream_h, w[2] = off, w[3] = bytes, w[4] = 0, w[5] = 0;
+    w[1] = st->stream_h, w[2] = off, w[3] = bytes, w[4] = restart, w[5] = restart ? ctx().restart_index : 0u;
     emit(key_of(GpuCmdOp::kPipeSetIndexBuffer), w, 6);
     draw_indexed(prim, count, base_vertex, lo, hi);
 }
@@ -2266,10 +2616,7 @@ void draw_range(GLenum mode, uint32_t n) {
     GlslState* st = S();
     abi::PipePrim prim;
     if (native_prim(mode, prim)) {
-        uint32_t w[6];
-        hdr(w, GpuCmdOp::kPipeDraw, 6);
-        w[1] = static_cast<uint32_t>(prim), w[2] = 0, w[3] = n, w[4] = st->instances, w[5] = 0;
-        push_words(w, 6);
+        draw_vertices(prim, st->first_vertex, n);
     } else if (!st->idx.empty()) {
         draw_indexed_stream(abi::PipePrim::kTriangles, st->idx.data(), static_cast<uint32_t>(st->idx.size()), 4, 0, 0,
                             n - 1u);
@@ -2375,7 +2722,7 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     w[1] = fbits(0.0f), w[2] = fbits(fh), w[3] = fbits(fw), w[4] = fbits(-fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
     hdr(w, GpuCmdOp::kPipeSetRaster, 11);
-    w[1] = abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
+    w[1] = coord_upper_left() ? 0u : abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
     w[3] = w[4] = static_cast<uint32_t>(abi::PipePolyMode::kFill);
     w[5] = w[6] = w[7] = fbits(0.0f), w[8] = w[9] = fbits(1.0f), w[10] = 0;
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
@@ -2483,6 +2830,7 @@ bool glsl_init() {
     auto lim = [](uint32_t cap, uint32_t max) { return cap && cap < max ? cap : max; };
     sl::Options& o = st->opt;
     o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096) - 1u; // one is kept for the alpha test reference
+    if (caps.features & abi::kPipeFeatInteger) o.max_uniform_vec4s -= kMaxClipPlanes; // see vs_variant_id
     o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = kMaxTexCoords;
     o.max_vertex_attribs = lim(caps.max_attribs, kMaxAttribs);
     o.max_varying_vec4s = lim(caps.max_varyings, sl::kMaxVaryingVec4s);
@@ -2490,16 +2838,22 @@ bool glsl_init() {
     o.max_vertex_texture_units = caps.features & abi::kPipeFeatVsTexture ? lim(caps.max_vs_units, kMaxStageTexUnits) : 0u;
     // Every combined unit is a context texture unit (glActiveTexture, sampler uniforms)
     o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxTexUnits);
+    if (caps.features & abi::kPipeFeatInteger) o.max_version = 130, o.texture_lod = true;
+    o.compat = !g.core;
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     g.glsl = st;
+    if (tex_buffer_ok()) o.max_version = 140;
     o.texture_array = max_tex_layers() != 0u;
+    o.texture_ms = tex_ms_ok();
     o.max_draw_buffers = max_draw_buffers(g);
+    o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
     };
     constexpr GpuCmdOp kRaster[] = {GpuCmdOp::kPipeSetViewport, GpuCmdOp::kPipeSetRaster, GpuCmdOp::kPipeSetStipple};
     constexpr GpuCmdOp kFrag[] = {GpuCmdOp::kPipeSetTargets, GpuCmdOp::kPipeSetScissor, GpuCmdOp::kPipeSetLogicOp,
-                                  GpuCmdOp::kPipeSetBlend, GpuCmdOp::kPipeSetBlendColor, GpuCmdOp::kPipeSetDepthStencil};
+                                  GpuCmdOp::kPipeSetBlend, GpuCmdOp::kPipeSetBlendColor, GpuCmdOp::kPipeSetDepthStencil,
+                                  GpuCmdOp::kPipeSetSamples};
     for (GpuCmdOp op : kRaster) grp(key_of(op), 1, kSgRaster);
     for (GpuCmdOp op : kFrag) grp(key_of(op), 1, kSgFrag);
     grp(kKeyBlend1, kMaxDrawBuffers - 1u, kSgFrag);
@@ -2538,7 +2892,8 @@ void glsl_shutdown() {
     }
     for (Mirror& m : st->mirrors) gem_close(m.handle);
     gem_close(st->stream_h);
-    for (auto& tgt : st->absent) gem_close(tgt[0]), gem_close(tgt[1]);
+    for (auto& tgt : st->absent)
+        for (const uint32_t h : tgt) gem_close(h);
     for (size_t i = 0; i < g.textures.count; ++i) glsl_tex_delete(g.textures[i]);
     for (GlTexture& t : g.def_tex) glsl_tex_delete(t);
     gpu::destroy(st);
@@ -2580,6 +2935,11 @@ bool glsl_stage_owned(uint32_t stage) {
     return glsl_active() && (stage ? st->cur->own_fs : st->cur->own_vs);
 }
 
+uint32_t glsl_max_version() { return S() ? S()->opt.max_version : 0u; }
+GLint glsl_texel_offset_limit(GLenum pname) {
+    return pname == GL_MIN_PROGRAM_TEXEL_OFFSET ? S()->opt.min_texel_offset : S()->opt.max_texel_offset;
+}
+
 bool glsl_active() {
     const GlslState* st = S();
     return st && st->cur && st->cur->exec && st->cur->vs_id && st->cur->fs_id;
@@ -2609,14 +2969,14 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query[kQuerySamples] && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || g.win_rgb || multi_target(g) || draw_float(g) || (g.bound_fbo && g.dfb.any_srgb) || ff_pipe_tex_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || g.win_rgb || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
 namespace {
 
 uint32_t ff_alpha_code(const GlContext& g) {
-    if (!g.alpha_test) return 0u;
+    if (!g.alpha_test || (g.bound_fbo && fmt_is_int(g.dfb.fmts[0]))) return 0u; // not with integer colours
     switch (g.alpha_func) {
     case GL_NEVER:    return 1u;
     case GL_LESS:     return 2u;
@@ -2993,7 +3353,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     }
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
         if (fk.unit[u].mode) ff_tex_env(fs, fk, u);
-    if (csum || (lit && (sep || sum))) 
+    if (csum || (lit && (sep || sum)))
         sb_add(fs, noclamp ? "  c.rgb += gl_SecondaryColor.rgb;\n" : "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");
     if (af != 0u) {
         const char* cond = "true";
@@ -3131,6 +3491,28 @@ struct Instances {
 // --- ARB programs ---------------------------------------------------------------------------------
 
 // Stage module of an ARB program with its parameters moved to constant slot base
+// Units a fragment program samples with a shadow target while their texture has no depth: undefined by
+// ARB_fragment_program_shadow, applications expect the plain lookup
+uint32_t arb_plain_units(const ArbProg& fp) {
+    using T = gpu::shader::TexTarget;
+    uint32_t r = 0;
+    for (const gpu::shader::Sampler& sm : fp.prg.m.samplers) {
+        if (sm.target != T::kShadow1D && sm.target != T::kShadow2D && sm.target != T::kShadowRect) continue;
+        const GlTexture* t = sampler_tex(ctx(), sm.unit, sampler_tgt(sm.target));
+        if (t && t->allocated && !depth_base(t->base_fmt)) r |= 1u << sm.unit;
+    }
+    return r;
+}
+
+void plain_targets(gpu::shader::Module& m, uint32_t units) {
+    using T = gpu::shader::TexTarget;
+    auto plain = [](T t) { return t == T::kShadow1D ? T::k1D : t == T::kShadow2D ? T::k2D : t == T::kShadowRect ? T::kRect : t; };
+    for (gpu::shader::Sampler& sm : m.samplers)
+        if (units >> sm.unit & 1u) sm.target = plain(sm.target);
+    for (gpu::shader::Inst& in : m.code)
+        if (gpu::shader::op_info(in.op).cls == gpu::shader::OpClass::kTex && (units >> in.unit & 1u)) in.target = plain(in.target);
+}
+
 bool arb_module(const ArbProg& ap, uint32_t base, gpu::shader::Module& m) {
     namespace S = gpu::shader;
     if (!copy_module(ap.prg.m, m)) return false;
@@ -3246,7 +3628,7 @@ bool arb_lower_color_material(ProgObj& p, const ArbProg& vp, uint32_t cm, uint32
     return !m.failed();
 }
 
-ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t& alpha_off) {
+ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t plain, uint32_t& alpha_off) {
     namespace S = gpu::shader;
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
@@ -3281,6 +3663,7 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
         p->arb[1] = fp, p->arb_base[1] = slots[1], p->user_fs = true;
         S::Module m;
         ok = ok && arb_module(*fp, slots[1], m);
+        plain_targets(m, plain);
         slots[1] += static_cast<uint32_t>(fp->prg.params.size());
         // IR sampler units become program sampler indices mapped to the GL texture units
         prg.samplers.clear();
@@ -3317,7 +3700,7 @@ template <typename T> bool vec_copy(Vec<T>& d, const Vec<T>& s) {
 
 // The GLSL program's executables with the ARB program in place of its missing stage; the GLSL stage keeps
 // its constant buffer, the ARB parameters fill the other stage's
-ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) {
+ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage, uint32_t plain) {
     namespace SH = gpu::shader;
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
@@ -3329,9 +3712,10 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) 
               vec_copy(p->units, g.units) && vec_copy(p->builtins, g.builtins) && vec_copy(p->cb[gs], g.cb[gs]) &&
               vec_copy(prg.defaults[gs], gp.defaults[gs]) && vec_copy(p->cb[stage], g.cb[stage]);
     prg.uniform_vec4s[gs] = gp.uniform_vec4s[gs];
-    p->arb[stage] = &ap, p->arb_base[stage] = base, p->mix_src = &g, p->user_fs = true;
+    p->arb[stage] = &ap, p->arb_base[stage] = base, p->mix_src = p->blk_src = &g, p->user_fs = true;
     SH::Module m;
     ok = ok && arb_module(ap, base, m);
+    plain_targets(m, plain);
     if (stage == 0) {
         if (prg.strings.empty()) ok = ok && prg.strings.push('\0');
         for (const SH::Io& in : m.inputs) {
@@ -3341,7 +3725,9 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) 
             ok = ok && prg.attribs.push(a);
         }
         prg.vs = static_cast<SH::Module&&>(m);
+        prg.int_outputs = gp.int_outputs, prg.sampler_lod[1] = gp.sampler_lod[1];
     } else {
+        prg.flags = gp.flags & sl::kPrgVertexId, prg.sampler_lod[0] = gp.sampler_lod[0];
         ok = ok && vec_copy(prg.attribs, gp.attribs);
         // Fragment program samplers after the vertex shader's, mapped to their GL texture units
         uint8_t index_of[256] = {};
@@ -3379,11 +3765,12 @@ ProgObj* mix_resolve_program(ProgObj& glsl) {
         return &glsl;
     }
     ProgObj* p = nullptr;
+    const uint32_t plain = stage ? arb_plain_units(*ap) : 0u;
     for (const MixEntry& e : st->mix_cache)
-        if (e.glsl == &glsl && e.arb == ap && e.stage == stage && e.serial == ap->serial) p = e.prog;
+        if (e.glsl == &glsl && e.arb == ap && e.stage == stage && e.serial == ap->serial && e.plain == plain) p = e.prog;
     if (!p) {
-        if (!(p = mix_build_program(glsl, *ap, stage))) return nullptr;
-        if (!st->mix_cache.push(MixEntry{&glsl, ap, stage, ap->serial, p})) {
+        if (!(p = mix_build_program(glsl, *ap, stage, plain))) return nullptr;
+        if (!st->mix_cache.push(MixEntry{&glsl, ap, stage, ap->serial, plain, p})) {
             release_link(*p);
             gpu::destroy(p);
             return nullptr;
@@ -3408,18 +3795,18 @@ ProgObj* arb_resolve_program() {
     if (vp && !vp->prg.ok) vp = nullptr;
     if (fp && !fp->prg.ok) fp = nullptr;
     const FfKey key = vp && fp ? FfKey{} : arb_ff_key(vp, fp);
-    const uint32_t cm = arb_cm_key(vp);
+    const uint32_t cm = arb_cm_key(vp), plain = fp ? arb_plain_units(*fp) : 0u;
     for (const ArbEntry& e : st->arb_cache) {
         if (e.vp != vp || e.fp != fp || (vp && e.vs_serial != vp->serial) || (fp && e.fs_serial != fp->serial) ||
-            !(e.key == key) || e.cm != cm)
+            !(e.key == key) || e.cm != cm || e.plain != plain)
             continue;
         set_alpha_ref(*e.prog, e.alpha_off);
         return st->ff_cur = e.prog;
     }
     uint32_t alpha_off;
-    ProgObj* p = arb_build_program(vp, fp, key, cm, alpha_off);
+    ProgObj* p = arb_build_program(vp, fp, key, cm, plain, alpha_off);
     if (!p) return nullptr;
-    if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, key, cm, p, alpha_off})) {
+    if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, plain, key, cm, p, alpha_off})) {
         release_link(*p);
         gpu::destroy(p);
         return nullptr;
@@ -3434,6 +3821,7 @@ void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count, uint32_t instance
     if (!valid_mode(mode)) return set_err(GL_INVALID_ENUM);
     if (count < 0 || first < 0) return set_err(GL_INVALID_VALUE);
     if (!count || !instances || !ctx().ready) return;
+    if (record_split(mode)) return record_passes([=] { glsl_draw_arrays(mode, first, count, instances); });
     const Instances scope(instances);
     const uint32_t lo = static_cast<uint32_t>(first), n = static_cast<uint32_t>(count);
     abi::PipePrim prim;
@@ -3462,7 +3850,9 @@ bool idx_range_find(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, uin
     const uint32_t gen = buf_gen(buf);
     if (!gen || st->idx_ranges.empty()) return false;
     const IdxRange& r = st->idx_ranges[idx_slot(st->idx_ranges, buf, off, count, ib)];
-    if (!r.buf || r.gen != gen) return false;
+    if (!r.buf || r.gen != gen || r.restart != misc_cap_on<GL_PRIMITIVE_RESTART>() ||
+        (r.restart && r.restart_index != ctx().restart_index))
+        return false;
     lo = r.lo, hi = r.hi;
     return true;
 }
@@ -3486,7 +3876,7 @@ void idx_range_store(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, ui
     }
     IdxRange& r = t[idx_slot(t, buf, off, count, ib)];
     if (!r.buf) ++st->idx_used;
-    r = IdxRange{buf, off, count, gen, lo, hi, static_cast<uint8_t>(ib)};
+    r = IdxRange{buf, off, count, gen, lo, hi, static_cast<uint8_t>(ib), misc_cap_on<GL_PRIMITIVE_RESTART>(), ctx().restart_index};
 }
 } // namespace
 
@@ -3496,6 +3886,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (!count || !instances || !g.ready) return;
+    if (record_split(mode)) return record_passes([=] { glsl_draw_elements(mode, count, type, indices, instances); });
     const Instances scope(instances);
     const uint32_t n = static_cast<uint32_t>(count), ib = type_bytes(type);
     const uint8_t* src = static_cast<const uint8_t*>(indices);
@@ -3504,6 +3895,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         const GlBuffer* b = find_buf(g, g.bound_ibo);
         ibo_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(indices));
         if (!b || !b->ptr || ibo_off > b->size || uint64_t{n} * ib > b->size - ibo_off) return set_err(GL_INVALID_OPERATION);
+        glsl_buffer_sync(g.bound_ibo);
         src = b->ptr + ibo_off;
     }
     if (!src) return;
@@ -3517,6 +3909,8 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     uint32_t cached_lo = 0, cached_hi = 0;
     const bool cached = g.bound_ibo && idx_range_find(g.bound_ibo, ibo_off, n, ib, cached_lo, cached_hi);
     // One loop per index type, without a size switch per index
+    const bool restart = misc_cap_on<GL_PRIMITIVE_RESTART>();
+    const uint32_t cut = g.restart_index;
     auto range = [&](const auto* q) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = q[i];
@@ -3528,9 +3922,10 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         lo = cached_lo, hi = cached_hi;
     } else
 #endif
-    if (ib == 1 || (reinterpret_cast<uintptr_t>(src) & (ib - 1u))) {
+    if (restart || ib == 1 || (reinterpret_cast<uintptr_t>(src) & (ib - 1u))) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = at(i);
+            if (restart && v == cut) continue;
             lo = v < lo ? v : lo, hi = v > hi ? v : hi;
         }
     } else if (ib == 2) {
@@ -3542,24 +3937,38 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     if (cached && (lo != cached_lo || hi != cached_hi)) sg_verify_failed("index range", g.bound_ibo);
 #endif
     if (g.bound_ibo && !cached) idx_range_store(g.bound_ibo, ibo_off, n, ib, lo, hi);
+    if (lo > hi) return; // only restart indices
     abi::PipePrim prim;
     if (!native_prim(mode, prim)) {
-        Vec<uint32_t> seq;
+        Vec<uint32_t> seq, all;
         if (!seq.resize(n)) return set_err(GL_OUT_OF_MEMORY);
-        for (uint32_t i = 0; i < n; ++i) seq[i] = at(i) - lo;
-        if (!build_tris(mode, seq.data(), n)) return set_err(GL_OUT_OF_MEMORY);
+        bool ok = true;
+        uint32_t k = 0;
+        for (uint32_t i = 0; i <= n; ++i) {
+            const uint32_t v = i < n ? at(i) : 0u;
+            if (i < n && !(restart && v == cut)) {
+                seq[k++] = v - lo;
+                continue;
+            }
+            if (!restart) break;
+            ok = ok && build_tris(mode, seq.data(), k) && all.append(S()->idx.data(), S()->idx.size());
+            k = 0;
+        }
+        if (restart) ok = ok && S()->idx.copy_from(all);
+        else ok = build_tris(mode, seq.data(), n);
+        if (!ok) return set_err(GL_OUT_OF_MEMORY);
         if (prepare(mode, lo, hi, idx_bytes())) draw_range(mode, n);
         return;
     }
     const bool stream_ib = !g.bound_ibo || ib == 1;
     if (!prepare(mode, lo, hi, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
-    if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi);
+    if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi, restart);
     const uint32_t h = mirror(g.bound_ibo);
     if (!h) return set_err(GL_OUT_OF_MEMORY);
     uint32_t w[7];
     hdr(w, GpuCmdOp::kPipeSetIndexBuffer, 6);
-    w[1] = h, w[2] = ibo_off, w[3] = ib, w[4] = 0, w[5] = 0;
+    w[1] = h, w[2] = ibo_off, w[3] = ib, w[4] = restart, w[5] = restart ? cut : 0u;
     emit(key_of(GpuCmdOp::kPipeSetIndexBuffer), w, 6);
     draw_indexed(prim, n, base, lo, hi);
 }
@@ -3588,6 +3997,7 @@ void glsl_imm_begin(GLenum mode) {
     for (const sl::Attribute& a : p->prg.attribs)
         for (uint32_t k = 0; k < a.locs && st->imm_nlocs < kMaxAttribs; ++k)
             st->imm_locs[st->imm_nlocs++] = static_cast<uint8_t>(a.location + k);
+    if (!st->imm_nlocs) st->imm_locs[st->imm_nlocs++] = 0; // counts the vertices of a shader without inputs
 }
 
 void glsl_imm_vertex(float x, float y, float z, float w) {
@@ -3683,7 +4093,7 @@ void imm_draw(const uint8_t* edges) {
     uint32_t comps[kMaxAttribs], sz = 0;
     bool same[kMaxAttribs], any = false;
     for (uint32_t i = 0; i < nlocs; ++i) {
-        uint32_t v0[4], diff = 0, set = 0;
+        uint32_t v0[4], diff = 0, set = jn.prog && attr_int(*jn.prog, jn.locs[i]) ? 8u : 0u; // integers stay whole
         __builtin_memcpy(v0, data + i * 4u, 16);
         for (uint32_t v = 0; v < n; ++v) {
             uint32_t q[4];
@@ -3727,19 +4137,17 @@ void imm_draw(const uint8_t* edges) {
             hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
             v[1] = loc, v[2] = st->stream_h, v[3] = off + at * 4u, v[4] = stride, v[5] = 0;
             emit(kKeyVb + loc, v, 6);
-            w[2 + na * 4] = loc, w[3 + na * 4] = loc, w[4 + na * 4] = static_cast<uint32_t>(float_fmt(comps[i]));
-            w[5 + na * 4] = 0;
+            const uint32_t fmt = static_cast<uint32_t>(jn.prog && attr_int(*jn.prog, loc) ? uint_fmt(comps[i]) : float_fmt(comps[i]));
+            w[2 + na * 4] = loc, w[3 + na * 4] = loc, w[4 + na * 4] = fmt, w[5 + na * 4] = 0;
             ++na, at += comps[i];
         }
         hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + na * 4);
         w[1] = na;
         emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + na * 4);
         const uint32_t instances = st->instances;
-        st->instances = 1;
+        st->instances = 1, st->first_vertex = 0;
         if (jn.native) {
-            hdr(w, GpuCmdOp::kPipeDraw, 6);
-            w[1] = static_cast<uint32_t>(jn.prim), w[2] = 0, w[3] = n, w[4] = 1, w[5] = 0;
-            push_words(w, 6);
+            draw_vertices(jn.prim, 0, n);
         } else {
             draw_indexed_stream(abi::PipePrim::kTriangles, ib == 2u ? static_cast<const void*>(jn.idx16.data()) : jn.idx.data(),
                                 nidx, ib, 0, 0, n - 1u);
@@ -3757,13 +4165,21 @@ void glsl_imm_end() {
     ProgObj* p = glsl_active() && !(st->ff_cur && st->ff_cur->mix_src == st->cur) ? st->cur : st->ff_cur;
     if (!p) { st->imm.clear(); return; }
     const uint32_t n = st->imm_nlocs ? static_cast<uint32_t>(st->imm.size() / (st->imm_nlocs * 4u)) : 0u;
+    if (record_split(st->imm_mode)) {
+        Vec<float> verts;
+        if (!verts.append(st->imm.data(), st->imm.size())) return set_err(GL_OUT_OF_MEMORY);
+        return record_passes([&] {
+            st->imm.clear();
+            if (st->imm.append(verts.data(), verts.size())) glsl_imm_end();
+        });
+    }
     p = imm_material_program(p, n);
     st->imm_mat.clear();
     st->imm_mat_on = false;
     const uint32_t stride = st->imm_nlocs * 16u;
     abi::PipePrim prim;
     const bool native = native_prim(st->imm_mode, prim);
-    const bool fb_ok = !g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE;
+    const bool fb_ok = !g.cond_discard && (!g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE);
     if (!n || !g.ready || !fb_ok || (!native && !build_tris(st->imm_mode, nullptr, n))) { st->imm.clear(); return; }
     const bool edges = edge_flags_used(st->imm_mode) && st->imm_edge.size() == n;
     const bool list = !native || st->imm_mode == GL_POINTS || st->imm_mode == GL_LINES || st->imm_mode == GL_TRIANGLES;
@@ -3772,7 +4188,7 @@ void glsl_imm_end() {
     emit_program_state(*p); // draws the joined primitives first when the state differs
     auto& jn = st->joined;
     constexpr uint32_t kMaxJoinedBytes = 256u << 10;
-    const bool join = g.imm_pending && list && !edges && jn.prog == p && jn.prim == prim && jn.native == native &&
+    const bool join = g.imm_pending && !g.xfb.active && list && !edges && jn.prog == p && jn.prim == prim && jn.native == native &&
                       jn.nlocs == st->imm_nlocs && !__builtin_memcmp(jn.locs, st->imm_locs, jn.nlocs) &&
                       (jn.n + used) * stride <= kMaxJoinedBytes;
     if (!join) glsl_imm_flush();
@@ -3798,10 +4214,18 @@ void glsl_imm_flush() {
 
 void glsl_vertex_attrib(GLuint index) {
     GlContext& g = ctx();
+    float v[4];
+    __builtin_memcpy(v, g.attr_cur[0], 16);
     if (index == 0 && g.in_begin && fb_mode())
-        fb_vertex(g.attr_cur[0][0], g.attr_cur[0][1], g.attr_cur[0][2], g.attr_cur[0][3]);
+        fb_vertex(v[0], v[1], v[2], v[3]);
     else if (index == 0 && g.in_begin && (glsl_active() || arb_active()))
-        glsl_imm_vertex(g.attr_cur[0][0], g.attr_cur[0][1], g.attr_cur[0][2], g.attr_cur[0][3]);
+        glsl_imm_vertex(v[0], v[1], v[2], v[3]);
+    else if (index == 0 && g.in_begin) { // the same as glVertex, which a list being compiled already has
+        const uint32_t rec = g.rec_list_id;
+        g.rec_list_id = 0u;
+        glVertex4f(v[0], v[1], v[2], v[3]);
+        g.rec_list_id = rec;
+    }
 }
 
 namespace {
@@ -3886,7 +4310,7 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
 abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
     // Compressed chains where the pipe samples them, else their decoded texels
     if (const abi::PipeFmt f = comp_fmt(static_cast<GLint>(t.ifmt));
-        f != abi::PipeFmt::kNone && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed))
+        f != abi::PipeFmt::kNone && (f >= abi::PipeFmt::kBc4Unorm || (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed)))
         return f;
     return image_fmt(t.base_fmt, t.ifmt);
 }
@@ -3957,6 +4381,10 @@ bool glsl_tex_base_ready(GlTexture& t) {
 
 bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
     if (!glsl_tex_base_ready(t)) return false;
+    if (t.samples) return true; // fetched without filters
+    // Integer texels do not filter (EXT_texture_integer, section 3.8.10)
+    if (fmt_is_int(t.pipe_fmt) && (s.mag_filter != GL_NEAREST || (s.min_filter != GL_NEAREST && s.min_filter != GL_NEAREST_MIPMAP_NEAREST)))
+        return false;
     if (s.min_filter == GL_NEAREST || s.min_filter == GL_LINEAR) return true;
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     if (t.max_level < static_cast<int32_t>(base)) return false;
@@ -4046,6 +4474,34 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     tex_upload(t, dst, dst_level, z, x, y, w, h, img_w, format, type, pixels, use_pixel_store, d);
 }
 
+// Storage of a multisampled texture, whose contents come from rendering
+bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples) {
+    if (!ctx().glsl) return false;
+    flush_tris();
+    tex_pipe_free(t);
+    t.pipe_levels = t.pipe_defined = 0u;
+    t.width = t.pipe_w = w, t.height = t.pipe_h = h, t.depth = t.pipe_d = d, t.samples = samples;
+    if (!w || !h || !d) return true;
+    t.pipe_fmt = tex_pipe_fmt(t);
+    abi::DrmReq r{};
+    r.flags = abi::kGemFlagTexture;
+    r.width = w, r.height = h, r.depth = d, r.levels = 1u, r.pitch = samples;
+    r.fmt = static_cast<uint32_t>(t.pipe_fmt), r.target = static_cast<uint32_t>(pipe_target(t.target));
+    t.pipe_handle = gem_create(r);
+    if (!t.pipe_handle) return t.width = t.height = t.depth = t.samples = 0u, false;
+    t.pipe_levels = t.pipe_defined = 1u;
+    return true;
+}
+
+bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o) {
+    if (level < 32u && t.pipe_handle && tex_levels(t, face) >> level & 1u) {
+        auto dim = [level](uint32_t v) { return v >> level ? v >> level : 1u; };
+        return o = {t.pipe_handle, level, dim(t.width), dim(t.height), tex_slices(t, t.depth, level), t.pipe_fmt, false}, true;
+    }
+    o = {0u, 0u, 0u, 0u, 1u, tex_pipe_fmt(t), true};
+    return (o.handle = glsl_tex_stored(t, level, face, o.w, o.h, o.d)) != 0u;
+}
+
 uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint32_t& w, uint32_t& h, uint32_t& d) {
     if (!S()) return 0u;
     const TexImage* ti = tex_image_find(t.serial, level, face);
@@ -4096,7 +4552,8 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
-                        if (fmt_is_float(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
+                        if (fmt_is_int(zf)) px_texels_int(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
+                        else if (fmt_wide(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
                         else px_texels(format, type, row, nc, t.base_fmt, false, buf + r * nc);
                         continue;
                     }
@@ -4197,7 +4654,7 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
     ok = ok && !vs.failed() && !fs.failed() && SH::validate(vs) && SH::validate(fs) &&
          prg.defaults[0].resize(size_t{kPixRasterSlots} * 4u) && vec_copy(prg.defaults[1], src.prg.defaults[1]) &&
          p->cb[0].resize(size_t{kPixRasterSlots} * 4u) && vec_copy(p->cb[1], src.cb[1]);
-    p->user_fs = true;
+    p->user_fs = true, p->blk_src = src.blk_src ? src.blk_src : &src;
     if (!ok || !(p = finish_program(p))) {
         if (ok) return nullptr;
         gpu::destroy(p);
@@ -4330,7 +4787,49 @@ void glsl_buffer_changed(uint32_t id) {
     GlslState* st = S();
     if (!st || !id || (st->mirrors.size() < id && !st->mirrors.resize(id))) return;
     Mirror& m = st->mirrors[id - 1u];
-    m.dirty = true, m.gen = ++st->buf_seq;
+    const GlBuffer* b = find_buf(ctx(), id);
+    const bool texels = b && b->texels;
+    if (ctx().imm_pending && (texels || ubo_is_bound(id))) glsl_imm_flush(); // collected vertices read the old contents
+    if (texels) state_changed(kSgTex); // the copy may move
+    m.dirty = true, m.gpu = false, m.gen = ++st->buf_seq;
+}
+
+void glsl_buffer_sync(uint32_t id) {
+    GlslState* st = S();
+    if (!st || !id || id > st->mirrors.size() || !st->mirrors[id - 1u].gpu) return;
+    GlContext& g = ctx();
+    const uint32_t h = st->mirrors[id - 1u].handle;
+    GlBuffer* b = find_buf(g, id);
+    st->mirrors[id - 1u].gpu = false;
+    if (!b || !b->ptr) return;
+    flush_cs();
+    constexpr uint32_t kOff = 128u;
+    (void)shm_reserve(kOff + b->size < kMaxReadBytes ? kOff + b->size : kMaxReadBytes); // smaller parts otherwise
+    const size_t cap = g.shm_bytes - kOff;
+    for (size_t pos = 0; pos < b->size;) {
+        const size_t n = b->size - pos < cap ? b->size - pos : cap;
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead);
+        r.handle = h, r.x = static_cast<uint32_t>(pos), r.width = static_cast<uint32_t>(n);
+        r.cs_shm_id = static_cast<uint32_t>(g.shm_id), r.cs_shm_off = kOff;
+        abi::DrmResp resp{};
+        if (!drm_call(r, &resp)) return set_err(GL_OUT_OF_MEMORY);
+        __builtin_memcpy(b->ptr + pos, g.shm_buf + kOff, n);
+        pos += n;
+    }
+}
+
+const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind) {
+    ProgObj* p = program(name);
+    if (p && block_bind) *block_bind = &p->block_bind;
+    return p ? &p->prg : nullptr;
+}
+
+uint32_t glsl_capture_buffers() {
+    if (!glsl_active()) return 0u;
+    uint32_t n = 0;
+    while (n < sl::kMaxCaptureBuffers && S()->cur->prg.capture_stride[n]) ++n;
+    return n;
 }
 
 void glsl_buffer_deleted(uint32_t id) {
@@ -4406,7 +4905,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
-    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || !fmt_renderable(t.pipe_fmt) || t.target == GL_TEXTURE_3D) return tex_gen_mips_cpu(t);
+    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_wide(t.pipe_fmt) && !zs) || !fmt_renderable(t.pipe_fmt) || t.target == GL_TEXTURE_3D) return tex_gen_mips_cpu(t);
     flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
@@ -4445,6 +4944,72 @@ void glsl_tex_gen_mips(GlTexture& t) {
         }
 }
 
+void glsl_init_samples(uint32_t tex, bool zs) {
+    if (!tex || !ctx().glsl) return;
+    flush_tris();
+    uint32_t w[10];
+    hdr(w, GpuCmdOp::kPipeSetTargets, zs ? 5 : 8);
+    w[1] = zs ? 0u : 1u, w[2] = zs ? tex : abi::kPipeNone, w[3] = w[4] = 0u, w[5] = tex, w[6] = w[7] = 0u;
+    emit(key_of(GpuCmdOp::kPipeSetTargets), w, zs ? 5u : 8u);
+    hdr(w, GpuCmdOp::kPipeSetScissor, 6);
+    for (uint32_t i = 1; i < 6; ++i) w[i] = 0u;
+    emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
+    hdr(w, GpuCmdOp::kPipeClear, 8);
+    w[1] = abi::kPipeClearNoMasks | (zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : abi::kPipeClearColor);
+    w[2] = w[3] = w[4] = w[5] = w[7] = 0u, w[6] = fbits(1.0f);
+    push_words(w, 8);
+}
+
+void glsl_fill_components(uint32_t handle, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask) {
+    if (!ctx().glsl) return;
+    flush_tris();
+    uint32_t w[10];
+    hdr(w, GpuCmdOp::kPipeSetTargets, 8);
+    w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = handle, w[6] = w[7] = 0u;
+    emit(key_of(GpuCmdOp::kPipeSetTargets), w, 8);
+    hdr(w, GpuCmdOp::kPipeSetScissor, 6);
+    w[1] = 1u, w[2] = r[0], w[3] = r[1], w[4] = r[2], w[5] = r[3];
+    emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
+    hdr(w, GpuCmdOp::kPipeSetBlend, 10);
+    w[1] = w[2] = 0u, w[3] = w[4] = w[6] = w[7] = static_cast<uint32_t>(abi::PipeBlendFactor::kOne);
+    w[5] = w[8] = static_cast<uint32_t>(abi::PipeBlendEq::kAdd), w[9] = mask;
+    emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
+    hdr(w, GpuCmdOp::kPipeClear, 8);
+    w[1] = abi::kPipeClearColor, w[2] = w[3] = w[4] = w[6] = w[7] = 0u, w[5] = fmt_is_int(fmt) ? 1u : fbits(1.0f);
+    push_words(w, 8);
+}
+
+// Clears draw buffer i alone, the window's buffers for 0: bound as the only target with its colour mask
+void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
+    GlContext& g = ctx();
+    uint32_t color[kMaxDrawBuffers] = {};
+    const uint32_t n = draw_targets(color);
+    emit_fragment_ops();
+    if (g.bound_fbo && (i >= n || !color[i])) return;
+    const abi::PipeFmt fmt = g.bound_fbo ? g.dfb.fmts[i] : kColorFmt;
+    uint32_t w[10];
+    if (g.bound_fbo && n > 1u) {
+        const bool raw = fmt == kSrgbFmt && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
+        hdr(w, GpuCmdOp::kPipeSetTargets, raw ? 9 : 8);
+        w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = color[i], w[6] = w[7] = 0u, w[8] = static_cast<uint32_t>(raw_fmt(fmt));
+        emit(key_of(GpuCmdOp::kPipeSetTargets), w, raw ? 9u : 8u);
+        const GLenum base = g.dfb.bases[i];
+        const bool alpha = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA;
+        hdr(w, GpuCmdOp::kPipeSetBlend, 10);
+        w[1] = w[2] = 0u, w[3] = w[4] = w[6] = w[7] = static_cast<uint32_t>(abi::PipeBlendFactor::kOne);
+        w[5] = w[8] = static_cast<uint32_t>(abi::PipeBlendEq::kAdd), w[9] = g.color_mask_all ? g.blend[i].mask & (alpha ? 0xfu : 0x7u) : 0u;
+        emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
+    }
+    hdr(w, GpuCmdOp::kPipeClear, 8);
+    w[1] = abi::kPipeClearColor, w[6] = w[7] = 0u;
+    for (int c = 0; c < 4; ++c) {
+        float f;
+        __builtin_memcpy(&f, &v[c], 4);
+        w[2 + c] = fmt_is_int(fmt) || fmt_is_float(fmt) || fmt_is_snorm(fmt) ? v[c] : fbits(sat(f));
+    }
+    push_words(w, 8);
+}
+
 bool glsl_clear(GLbitfield mask, bool force) {
     GlContext& g = ctx();
     uint32_t color[kMaxDrawBuffers];
@@ -4452,7 +5017,16 @@ bool glsl_clear(GLbitfield mask, bool force) {
                     g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
-    const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g);
+    bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g);
+    if (clr_c && draw_int(g)) { // each buffer to the value of its type
+        for (uint32_t i = 0; i < g.dfb.ncolors; ++i) {
+            uint32_t v[4];
+            for (int c = 0; c < 4; ++c) v[c] = fmt_is_int(g.dfb.fmts[i]) ? g.clear_int[c] : fbits(g.clear_color[c]);
+            glsl_clear_color(i, v);
+        }
+        emit_fragment_ops(), emit_depth_stencil(true);
+        clr_c = false;
+    }
     const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u && g.depth_write && active_has_depth(g);
     const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u && active_zs_24s8(g) && active_has_stencil(g) &&
                        g.stencil_writemask != 0u;
@@ -4462,7 +5036,7 @@ bool glsl_clear(GLbitfield mask, bool force) {
         uint32_t w[8];
         hdr(w, GpuCmdOp::kPipeClear, 8);
         w[1] = cm;
-        for (int i = 0; i < 4; ++i) w[2 + i] = fbits(draw_float(g) ? g.clear_color[i] : sat(g.clear_color[i]));
+        for (int i = 0; i < 4; ++i) w[2 + i] = fbits(draw_unclamped(g) ? g.clear_color[i] : sat(g.clear_color[i]));
         if (!g.bound_fbo && g.win_rgb) w[5] = fbits(1.0f); // the window's alpha stays 1 for copies of it
         w[6] = fbits(g.clear_depth), w[7] = g.clear_stencil;
         push_words(w, 8);
@@ -4484,6 +5058,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     const GlslState* st = g.glsl;
     if (!st) return false;
     const sl::Options& o = st->opt;
+    if (ubo_get_integer(pname, o, *params)) return true;
     switch (pname) {
     case GL_CURRENT_PROGRAM: *params = static_cast<GLint>(st->cur_name); return true;
     case GL_MAX_VERTEX_ATTRIBS: *params = static_cast<GLint>(o.max_vertex_attribs); return true;
@@ -4500,10 +5075,18 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_SHADER_COMPILER: *params = GL_TRUE; return true;
     case GL_NUM_SHADER_BINARY_FORMATS: *params = 0; return true;
     case GL_SHADER_BINARY_FORMATS: return true;
-    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: *params = GL_RGBA; return true;
-    case GL_IMPLEMENTATION_COLOR_READ_TYPE: *params = GL_UNSIGNED_BYTE; return true;
+    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: case GL_IMPLEMENTATION_COLOR_READ_TYPE: {
+        const abi::PipeFmt f = g.read_fbo ? g.rfb.color_fmt : kColorFmt;
+        GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
+        if (fmt_is_int(f)) copy_transfer(f, format, type);
+        *params = static_cast<GLint>(pname == GL_IMPLEMENTATION_COLOR_READ_FORMAT ? format : type);
+        return true;
+    }
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
     case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
+    case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = kMaxCapComps; return xfb_ok();
+    case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = kMaxCapSepComps; return xfb_ok();
+    case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: *params = sl::kMaxCaptureBuffers; return xfb_ok();
     default: return false;
     }
 }
@@ -4658,6 +5241,7 @@ void glDetachShader(GLuint prog, GLuint shader_name) {
 void glLinkProgram(GLuint prog) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
+    if (p && ctx().xfb.active && S()->cur == p) return set_err(GL_INVALID_OPERATION);
     if (p) link_program(*p);
 }
 
@@ -4671,7 +5255,7 @@ void glUseProgram(GLuint prog) {
         if (!p) return;
         if (!p->linked) return set_err(GL_INVALID_OPERATION);
     }
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (ctx().in_begin || ctx().xfb.active) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     flush_cs();
     state_changed(kSgAll);
@@ -4710,16 +5294,18 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
     if (!p || !params) return;
     const sl::Program& g = p->prg;
     GLint maxlen = 0;
+    if (ubo_program_iv(g, pname, params)) return;
     switch (pname) {
     case GL_DELETE_STATUS: *params = p->del; break;
     case GL_LINK_STATUS: *params = p->linked; break;
     case GL_VALIDATE_STATUS: *params = p->validated; break;
     case GL_INFO_LOG_LENGTH: *params = log_len(p->log); break;
     case GL_ATTACHED_SHADERS: *params = static_cast<GLint>(p->attached.size()); break;
-    case GL_ACTIVE_UNIFORMS: *params = p->linked ? static_cast<GLint>(g.uniforms.size()) : 0; break;
+    case GL_ACTIVE_UNIFORMS: *params = p->linked ? static_cast<GLint>(g.active_uniforms) : 0; break;
     case GL_ACTIVE_ATTRIBUTES: *params = p->linked ? static_cast<GLint>(g.attribs.size()) : 0; break;
     case GL_ACTIVE_UNIFORM_MAX_LENGTH:
-        for (const sl::Uniform& u : g.uniforms) {
+        for (uint32_t i = 0; i < g.active_uniforms; ++i) {
+            const sl::Uniform& u = g.uniforms[i];
             const GLint n = static_cast<GLint>(cstr_len(g.str(u.name)) + (u.is_array ? 4u : 1u));
             maxlen = n > maxlen ? n : maxlen;
         }
@@ -4731,6 +5317,17 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
             maxlen = n > maxlen ? n : maxlen;
         }
         *params = p->linked ? maxlen : 0;
+        break;
+    case GL_TRANSFORM_FEEDBACK_BUFFER_MODE:
+        *params = static_cast<GLint>(p->prg.capture_separate ? GL_SEPARATE_ATTRIBS : GL_INTERLEAVED_ATTRIBS);
+        break;
+    case GL_TRANSFORM_FEEDBACK_VARYINGS: *params = static_cast<GLint>(g.captured.size()); break;
+    case GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH:
+        for (const sl::Captured& c : g.captured) {
+            const GLint n = static_cast<GLint>(cstr_len(g.str(c.name)) + 1u);
+            maxlen = n > maxlen ? n : maxlen;
+        }
+        *params = maxlen;
         break;
     default: set_err(GL_INVALID_ENUM); break;
     }
@@ -4755,19 +5352,75 @@ void glGetAttachedShaders(GLuint prog, GLsizei maxcount, GLsizei* count, GLuint*
     if (count) *count = n;
 }
 
+namespace {
+
+// Stores a location requested for the next link
+void bind_name(ProgObj& p, Vec<uint32_t>& off, Vec<uint32_t>& loc, const char* name, uint32_t index) {
+    const size_t n = cstr_len(name);
+    for (size_t i = 0; i < off.size(); ++i)
+        if (str_eq(name, n, p.bind_names.data() + off[i])) { loc[i] = index; return; }
+    off.push(static_cast<uint32_t>(p.bind_names.size()));
+    loc.push(index);
+    p.bind_names.append(name, n + 1u);
+    if (p.bind_names.failed() || off.failed() || loc.failed()) set_err(GL_OUT_OF_MEMORY);
+}
+
+} // namespace
+
 void glBindAttribLocation(GLuint prog, GLuint index, const GLchar* name) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p || !name) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (name[0] == 'g' && name[1] == 'l' && name[2] == '_') return set_err(GL_INVALID_OPERATION);
-    const size_t n = cstr_len(name);
-    for (size_t i = 0; i < p->bind_off.size(); ++i)
-        if (str_eq(name, n, p->bind_names.data() + p->bind_off[i])) { p->bind_loc[i] = index; return; }
-    p->bind_off.push(static_cast<uint32_t>(p->bind_names.size()));
-    p->bind_loc.push(index);
-    p->bind_names.append(name, n + 1u);
-    if (p->bind_names.failed() || p->bind_off.failed() || p->bind_loc.failed()) set_err(GL_OUT_OF_MEMORY);
+    bind_name(*p, p->bind_off, p->bind_loc, name, index);
+}
+
+void glBindFragDataLocation(GLuint prog, GLuint color, const GLchar* name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    ProgObj* p = program(prog);
+    if (!p || !name) return;
+    if (color >= S()->opt.max_draw_buffers) return set_err(GL_INVALID_VALUE);
+    if (name[0] == 'g' && name[1] == 'l' && name[2] == '_') return set_err(GL_INVALID_OPERATION);
+    bind_name(*p, p->frag_off, p->frag_loc, name, color);
+}
+
+void glTransformFeedbackVaryings(GLuint prog, GLsizei count, const GLchar* const* names, GLenum mode) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    ProgObj* p = program(prog);
+    if (!p) return;
+    if (!xfb_ok() || (mode != GL_INTERLEAVED_ATTRIBS && mode != GL_SEPARATE_ATTRIBS)) return set_err(GL_INVALID_ENUM);
+    if (count < 0 || (mode == GL_SEPARATE_ATTRIBS && count > static_cast<GLsizei>(sl::kMaxCaptureBuffers)))
+        return set_err(GL_INVALID_VALUE);
+    p->cap_names.clear(), p->cap_off.clear();
+    p->cap_separate = mode == GL_SEPARATE_ATTRIBS;
+    for (GLsizei i = 0; i < count; ++i) {
+        if (!p->cap_off.push(static_cast<uint32_t>(p->cap_names.size())) ||
+            !p->cap_names.append(names[i], cstr_len(names[i]) + 1u))
+            return set_err(GL_OUT_OF_MEMORY);
+    }
+}
+
+void glGetTransformFeedbackVarying(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* length, GLsizei* size, GLenum* type,
+                                   GLchar* name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    ProgObj* p = program(prog);
+    if (!p) return;
+    if (index >= p->prg.captured.size() || bufsize < 0) return set_err(GL_INVALID_VALUE);
+    const sl::Captured& c = p->prg.captured[index];
+    const char* nm = p->prg.str(c.name);
+    copy_str(nm, cstr_len(nm), bufsize, length, name);
+    if (size) *size = static_cast<GLsizei>(c.size);
+    if (type) *type = static_cast<GLenum>(c.type);
+}
+
+GLint glGetFragDataLocation(GLuint prog, const GLchar* name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), -1;
+    ProgObj* p = program(prog);
+    if (!p) return -1;
+    if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
+    if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
+    return sl::find_frag_output(p->prg, name, cstr_len(name));
 }
 
 GLint glGetAttribLocation(GLuint prog, const GLchar* name) {
@@ -4799,7 +5452,8 @@ GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
     if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
     uint32_t u, e;
-    if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || e >= (1u << kLocShift)) return -1;
+    if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || e >= (1u << kLocShift) || p->prg.uniforms[u].block != sl::kNoSlot)
+        return -1;
     return static_cast<GLint>(u << kLocShift | e);
 }
 
@@ -4808,7 +5462,7 @@ void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* len
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
-    if (!p->linked || index >= p->prg.uniforms.size() || bufsize < 0) return set_err(GL_INVALID_VALUE);
+    if (!p->linked || index >= p->prg.active_uniforms || bufsize < 0) return set_err(GL_INVALID_VALUE);
     const sl::Uniform& u = p->prg.uniforms[index];
     const char* nm = p->prg.str(u.name);
     Vec<char> full;
@@ -4826,7 +5480,8 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
     if (!p || !params) return;
     if (!p->linked) return set_err(GL_INVALID_OPERATION);
     const uint32_t ui = static_cast<uint32_t>(loc) >> kLocShift, e = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
-    if (loc < 0 || ui >= p->prg.uniforms.size() || e >= p->prg.uniforms[ui].array) return set_err(GL_INVALID_OPERATION);
+    if (loc < 0 || ui >= p->prg.uniforms.size() || e >= p->prg.uniforms[ui].array || p->prg.uniforms[ui].block != sl::kNoSlot)
+        return set_err(GL_INVALID_OPERATION);
     const sl::Uniform& u = p->prg.uniforms[ui];
     if (is_sampler_type(u.type)) {
         params[0] = static_cast<T>(u.sampler + e < p->units.size() ? p->units[u.sampler + e] : 0);
@@ -4838,7 +5493,8 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
             const uint32_t w = load_uniform(*p, u, (e * u.cols + c) * 4u + r);
             // Floats round to the nearest integer for glGetUniformiv (GL 2.1 section 6.1.2)
             const float f = __builtin_bit_cast(float, w);
-            if (!fl) params[c * u.rows + r] = static_cast<T>(static_cast<int32_t>(w));
+            if (!fl) params[c * u.rows + r] = is_uint_type(u.type) ? static_cast<T>(w) : static_cast<T>(static_cast<int32_t>(w));
+            else if constexpr (__is_same(T, GLuint)) params[c * u.rows + r] = f > 0.0f ? static_cast<T>(f + 0.5f) : 0u;
             else if constexpr (__is_same(T, GLint)) params[c * u.rows + r] = static_cast<T>(f < 0.0f ? f - 0.5f : f + 0.5f);
             else params[c * u.rows + r] = static_cast<T>(f);
         }
@@ -4854,29 +5510,41 @@ void glGetUniformiv(GLuint prog, GLint loc, GLint* params) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     get_uniform(prog, loc, params);
 }
+void glGetUniformuiv(GLuint prog, GLint loc, GLuint* params) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    get_uniform(prog, loc, params);
+}
 
-void glUniform1f(GLint l, GLfloat a) { set_uniform(l, 1, 1, &a, true); }
-void glUniform2f(GLint l, GLfloat a, GLfloat b) { const GLfloat v[2] = {a, b}; set_uniform(l, 2, 1, v, true); }
-void glUniform3f(GLint l, GLfloat a, GLfloat b, GLfloat c) { const GLfloat v[3] = {a, b, c}; set_uniform(l, 3, 1, v, true); }
+void glUniform1f(GLint l, GLfloat a) { set_uniform(l, 1, 1, &a, GL_FLOAT); }
+void glUniform2f(GLint l, GLfloat a, GLfloat b) { const GLfloat v[2] = {a, b}; set_uniform(l, 2, 1, v, GL_FLOAT); }
+void glUniform3f(GLint l, GLfloat a, GLfloat b, GLfloat c) { const GLfloat v[3] = {a, b, c}; set_uniform(l, 3, 1, v, GL_FLOAT); }
 void glUniform4f(GLint l, GLfloat a, GLfloat b, GLfloat c, GLfloat d) {
     const GLfloat v[4] = {a, b, c, d};
-    set_uniform(l, 4, 1, v, true);
+    set_uniform(l, 4, 1, v, GL_FLOAT);
 }
-void glUniform1i(GLint l, GLint a) { set_uniform(l, 1, 1, &a, false); }
-void glUniform2i(GLint l, GLint a, GLint b) { const GLint v[2] = {a, b}; set_uniform(l, 2, 1, v, false); }
-void glUniform3i(GLint l, GLint a, GLint b, GLint c) { const GLint v[3] = {a, b, c}; set_uniform(l, 3, 1, v, false); }
+void glUniform1i(GLint l, GLint a) { set_uniform(l, 1, 1, &a, GL_INT); }
+void glUniform2i(GLint l, GLint a, GLint b) { const GLint v[2] = {a, b}; set_uniform(l, 2, 1, v, GL_INT); }
+void glUniform3i(GLint l, GLint a, GLint b, GLint c) { const GLint v[3] = {a, b, c}; set_uniform(l, 3, 1, v, GL_INT); }
 void glUniform4i(GLint l, GLint a, GLint b, GLint c, GLint d) {
     const GLint v[4] = {a, b, c, d};
-    set_uniform(l, 4, 1, v, false);
+    set_uniform(l, 4, 1, v, GL_INT);
 }
-void glUniform1fv(GLint l, GLsizei n, const GLfloat* v) { set_uniform(l, 1, n, v, true); }
-void glUniform2fv(GLint l, GLsizei n, const GLfloat* v) { set_uniform(l, 2, n, v, true); }
-void glUniform3fv(GLint l, GLsizei n, const GLfloat* v) { set_uniform(l, 3, n, v, true); }
-void glUniform4fv(GLint l, GLsizei n, const GLfloat* v) { set_uniform(l, 4, n, v, true); }
-void glUniform1iv(GLint l, GLsizei n, const GLint* v) { set_uniform(l, 1, n, v, false); }
-void glUniform2iv(GLint l, GLsizei n, const GLint* v) { set_uniform(l, 2, n, v, false); }
-void glUniform3iv(GLint l, GLsizei n, const GLint* v) { set_uniform(l, 3, n, v, false); }
-void glUniform4iv(GLint l, GLsizei n, const GLint* v) { set_uniform(l, 4, n, v, false); }
+void glUniform1fv(GLint l, GLsizei n, const GLfloat* v) { set_uniform(l, 1, n, v, GL_FLOAT); }
+void glUniform2fv(GLint l, GLsizei n, const GLfloat* v) { set_uniform(l, 2, n, v, GL_FLOAT); }
+void glUniform3fv(GLint l, GLsizei n, const GLfloat* v) { set_uniform(l, 3, n, v, GL_FLOAT); }
+void glUniform4fv(GLint l, GLsizei n, const GLfloat* v) { set_uniform(l, 4, n, v, GL_FLOAT); }
+void glUniform1iv(GLint l, GLsizei n, const GLint* v) { set_uniform(l, 1, n, v, GL_INT); }
+void glUniform2iv(GLint l, GLsizei n, const GLint* v) { set_uniform(l, 2, n, v, GL_INT); }
+void glUniform3iv(GLint l, GLsizei n, const GLint* v) { set_uniform(l, 3, n, v, GL_INT); }
+void glUniform4iv(GLint l, GLsizei n, const GLint* v) { set_uniform(l, 4, n, v, GL_INT); }
+void glUniform1ui(GLint l, GLuint a) { set_uniform(l, 1, 1, &a, GL_UNSIGNED_INT); }
+void glUniform2ui(GLint l, GLuint a, GLuint b) { const GLuint v[2] = {a, b}; set_uniform(l, 2, 1, v, GL_UNSIGNED_INT); }
+void glUniform3ui(GLint l, GLuint a, GLuint b, GLuint c) { const GLuint v[3] = {a, b, c}; set_uniform(l, 3, 1, v, GL_UNSIGNED_INT); }
+void glUniform4ui(GLint l, GLuint a, GLuint b, GLuint c, GLuint d) { const GLuint v[4] = {a, b, c, d}; set_uniform(l, 4, 1, v, GL_UNSIGNED_INT); }
+void glUniform1uiv(GLint l, GLsizei n, const GLuint* v) { set_uniform(l, 1, n, v, GL_UNSIGNED_INT); }
+void glUniform2uiv(GLint l, GLsizei n, const GLuint* v) { set_uniform(l, 2, n, v, GL_UNSIGNED_INT); }
+void glUniform3uiv(GLint l, GLsizei n, const GLuint* v) { set_uniform(l, 3, n, v, GL_UNSIGNED_INT); }
+void glUniform4uiv(GLint l, GLsizei n, const GLuint* v) { set_uniform(l, 4, n, v, GL_UNSIGNED_INT); }
 void glUniformMatrix2fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { set_uniform_matrix(l, 2, 2, n, t, v); }
 void glUniformMatrix3fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { set_uniform_matrix(l, 3, 3, n, t, v); }
 void glUniformMatrix4fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { set_uniform_matrix(l, 4, 4, n, t, v); }
@@ -4889,23 +5557,24 @@ void glUniformMatrix4x3fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { s
 
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
                            const GLvoid* pointer) {
-    if (begin_reject()) return;
+    if (begin_reject() || vao_missing()) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
+    if (ctx().core && pointer && !ctx().bound_vbo) return set_err(GL_INVALID_OPERATION);
     if (!array_args(kArrAll | arr_type(GL_FIXED), 1, 4, true, size, type, stride, pointer)) return;
     if (size == GL_BGRA && !normalized) return set_err(GL_INVALID_OPERATION);
     GlContext::GlAttrib& a = ctx().attribs[index];
     a.size = size, a.type = type, a.normalized = normalized != GL_FALSE, a.stride = stride;
-    a.ptr = pointer, a.vbo = ctx().bound_vbo;
+    a.integer = false, a.ptr = pointer, a.vbo = ctx().bound_vbo;
 }
 
 void glEnableVertexAttribArray(GLuint index) {
-    if (begin_reject()) return;
+    if (begin_reject() || vao_missing()) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     ctx().attribs[index].enabled = true;
 }
 
 void glDisableVertexAttribArray(GLuint index) {
-    if (begin_reject()) return;
+    if (begin_reject() || vao_missing()) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     ctx().attribs[index].enabled = false;
 }
@@ -4913,8 +5582,8 @@ void glDisableVertexAttribArray(GLuint index) {
 void glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (dl_record(DlOp{DlOpKind::kVertexAttrib, index, {x, y, z, w}, 0u})) return;
-    float* c = ctx().attr_cur[index];
-    c[0] = x, c[1] = y, c[2] = z, c[3] = w;
+    uint32_t* c = ctx().attr_cur[index];
+    c[0] = fbits(x), c[1] = fbits(y), c[2] = fbits(z), c[3] = fbits(w);
     glsl_vertex_attrib(index);
 }
 void glVertexAttrib1f(GLuint i, GLfloat x) { glVertexAttrib4f(i, x, 0.0f, 0.0f, 1.0f); }
@@ -4927,23 +5596,39 @@ void glVertexAttrib4fv(GLuint i, const GLfloat* v) { if (v) glVertexAttrib4f(i, 
 
 // GL 2.1 section 2.8: element i of every enabled array as the matching immediate command, the vertex last
 void glArrayElement(GLint i) {
+    if (core_rejects()) return;
+    if (misc_cap_on<GL_PRIMITIVE_RESTART>() && static_cast<uint32_t>(i) == ctx().restart_index) return glPrimitiveRestartNV();
+    array_element(i);
+}
+
+void glint::array_element(GLint i) {
     GlContext& g = ctx();
     if (i < 0) return set_err(GL_INVALID_VALUE);
-    auto fetch = [&](const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, float* v) {
+    auto fetch = [&](const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, float* v, bool integer = false) {
         Src s;
         set4(v, 0.0f, 0.0f, 0.0f, 1.0f);
         if (!make_src(ptr, vbo, size, type, norm, stride, s) || s.size < 1 || s.size > 4) return false;
+        s.integer = integer;
         const size_t at = size_t{s.stride} * static_cast<size_t>(i), n = size_t{type_bytes(type)} * static_cast<size_t>(s.size);
         if (vbo) {
             const GlBuffer* buf = find_buf(g, vbo);
             if (s.off + at + n > buf->size) return false;
+            glsl_buffer_sync(vbo);
         }
         read_elem(s, s.cpu + at, v);
         return true;
     };
     float v[4];
+    auto integers = [&](uint32_t a) {
+        const GlContext::GlAttrib& at = g.attribs[a];
+        if (!at.enabled || !at.integer) return false;
+        uint32_t i4[4] = {0u, 0u, 0u, 1u};
+        if (fetch(at.ptr, at.vbo, at.size, at.type, false, at.stride, v, true)) __builtin_memcpy(i4, v, 4u * static_cast<uint32_t>(at.size)), glVertexAttribI4uiv(a, i4);
+        return true;
+    };
     for (uint32_t a = 1; a < kMaxAttribs; ++a) {
         const GlContext::GlAttrib& at = g.attribs[a];
+        if (integers(a)) continue;
         if (at.enabled && fetch(at.ptr, at.vbo, at.size, at.type, at.normalized, at.stride, v))
             glVertexAttrib4f(a, v[0], v[1], v[2], v[3]);
     }
@@ -4962,6 +5647,7 @@ void glArrayElement(GLint i) {
             glMultiTexCoord4f(GL_TEXTURE0 + u, v[0], v[1], v[2], v[3]);
     }
     const GlContext::GlAttrib& a0 = g.attribs[0];
+    if (integers(0)) return;
     if (a0.enabled && fetch(a0.ptr, a0.vbo, a0.size, a0.type, a0.normalized, a0.stride, v))
         glVertexAttrib4f(0, v[0], v[1], v[2], v[3]);
     else if (g.va_pos_en && fetch(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, v))
@@ -4972,7 +5658,7 @@ void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params) {
     if (begin_reject()) return;
     if (index >= kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
     if (pname == GL_CURRENT_VERTEX_ATTRIB) {
-        for (int c = 0; c < 4; ++c) params[c] = ctx().attr_cur[index][c];
+        for (int c = 0; c < 4; ++c) params[c] = __builtin_bit_cast(float, ctx().attr_cur[index][c]);
         return;
     }
     GLint v = 0;
@@ -5005,10 +5691,11 @@ void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
     case GL_VERTEX_ATTRIB_ARRAY_STRIDE: *params = a.stride; break;
     case GL_VERTEX_ATTRIB_ARRAY_TYPE: *params = static_cast<GLint>(a.type); break;
     case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: *params = a.normalized; break;
+    case GL_VERTEX_ATTRIB_ARRAY_INTEGER: *params = a.integer; break;
     case GL_VERTEX_ATTRIB_ARRAY_DIVISOR: *params = static_cast<GLint>(a.divisor); break;
     case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: *params = static_cast<GLint>(a.vbo); break;
     case GL_CURRENT_VERTEX_ATTRIB:
-        for (int c = 0; c < 4; ++c) params[c] = static_cast<GLint>(ctx().attr_cur[index][c]);
+        for (int c = 0; c < 4; ++c) params[c] = static_cast<GLint>(__builtin_bit_cast(float, ctx().attr_cur[index][c]));
         break;
     default: set_err(GL_INVALID_ENUM); break;
     }

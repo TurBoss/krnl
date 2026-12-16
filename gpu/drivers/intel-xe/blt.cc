@@ -350,6 +350,7 @@ bool blt_init(Device& d) {
     if (!e) return d.fail("blt: out of memory");
     e->name = "bcs0", e->kind = EngineKind::kCopy, e->base = kBase, e->tlb_inv = kBltTlbInv;
     e->offsets = tables::kGen12XcsOffsets, e->lrc_pages = kLrcPages, e->ring_bytes = kRingBytes;
+    e->setup = first_request;
     d.bcs = e;
     if (!engine_start(d, *e)) return false;
     if (!first_request(d)) return d.fail("blt: first request did not complete");

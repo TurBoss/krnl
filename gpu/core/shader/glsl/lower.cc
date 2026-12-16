@@ -27,6 +27,9 @@ struct Val {
     uint32_t samp_dyn = kNone; // register (.samp_dyn_comp) indexing a sampler array of samp_n units from samp
     uint8_t samp_dyn_comp = 0;
     uint32_t samp_n = 0;
+    // Location in a uniform block without a slot per vector: static byte offset, rel counts vec4s
+    bool blk = false, rowm = false;
+    uint32_t boff = 0;
 };
 
 struct FnCtx {
@@ -35,6 +38,12 @@ struct FnCtx {
     uint32_t flag = kNone;
     int depth = 0;
     uint32_t loop_returns = 0;
+};
+
+// Enclosing statement break and continue refer to
+struct Ctl {
+    enum Kind : uint8_t { kLoop, kChain, kSwitchLoop } kind; // kChain: switch lowered to an if chain
+    uint32_t cont = kNone; // kSwitchLoop: flag register requesting a continue of the enclosing loop
 };
 
 struct Shadow {
@@ -54,6 +63,7 @@ struct Lower {
     Vec<uint8_t> bound;
     Vec<uint32_t> alloc_first, alloc_len, declared;
     Vec<FnCtx> fns;
+    Vec<Ctl> ctl;
     Vec<Shadow> shadows;
     Vec<Use> uses;
     int loop_depth = 0;
@@ -236,11 +246,12 @@ struct Lower {
         if (from == to) return v;
         const Type rt = v.t.with(to);
         if (to == Base::kFloat) {
-            if (from == Base::kInt) return alu(Op::kI2F, rt, v);
+            if (from != Base::kBool) return alu(from == Base::kInt ? Op::kI2F : Op::kU2F, rt, v);
             return alu(Op::kAnd, rt, v, uimm(f2u(1.0f), mk(Base::kInt)));
         }
-        if (to == Base::kInt) {
-            if (from == Base::kFloat) return alu(Op::kF2I, rt, v);
+        if (to != Base::kBool) {
+            if (from == Base::kFloat) return alu(to == Base::kInt ? Op::kF2I : Op::kF2U, rt, v);
+            if (from != Base::kBool) return with_type(v, rt); // int <-> uint keeps the bit pattern
             return alu(Op::kAnd, rt, v, iimm(1));
         }
         if (from == Base::kFloat) return alu(Op::kSne, rt, v, fimm(0.0f));
@@ -323,6 +334,11 @@ struct Lower {
 
     // Reads a location as a value
     Val load(Val v) {
+        if (v.blk) {
+            Val r = tmp(v.t);
+            block_copy(r, v);
+            return r;
+        }
         if (v.dyn != kNone) {
             Val r = tmp(mk(v.t.base));
             Val base = v;
@@ -366,7 +382,19 @@ struct Lower {
             const Symbol& s = sh.syms[sym];
             Val v;
             v.t = eff_type(sym);
-            if (s.qual == Qual::kUniform) {
+            if (s.block != kNone) {
+                if (!links || !links[sym].cbuf) {
+                    fail("uniform block not allocated");
+                    return v;
+                }
+                const Struct& st = sh.structs[sh.blocks[s.block].strct];
+                const int32_t n = sh.blocks[s.block].array;
+                for (int32_t k = 0; k < (n ? n : 1); ++k)
+                    m.cbuf(static_cast<uint16_t>(links[sym].cbuf + k), std140_offset(sh, st, st.count, false) / 16);
+                v.file = File::kConst, v.buf = links[sym].cbuf, v.blk = true;
+                if (s.memb != kNone) v.rowm = sh.members[st.first + s.memb].row_major, v.boff = std140_offset(sh, st, s.memb, false);
+                v = block_slots(v);
+            } else if (s.qual == Qual::kUniform) {
                 if (!links || (links[sym].slot == kNone && links[sym].samp == kNone)) {
                     fail("uniform not allocated");
                     return v;
@@ -389,9 +417,57 @@ struct Lower {
         return v;
     }
 
+    // ---- uniform blocks ----
+    // Vectors, matrices stored by columns and arrays of these have one vector per vec4: plain constant operands
+    Val block_slots(Val v) {
+        if (!v.blk || v.t.base == Base::kStruct || (v.rowm && v.t.cols > 1)) return v;
+        v.blk = v.rowm = false, v.index = v.boff / 16;
+        if (const uint8_t c = v.boff / 4 % 4) {
+            const uint8_t l = static_cast<uint8_t>(c + v.t.rows - 1);
+            auto at = [&](uint32_t k) { return static_cast<uint8_t>(c + k < l ? c + k : l); };
+            v.swz = swz(at(0), at(1), at(2), at(3));
+        }
+        return v;
+    }
+    // Row r of a matrix stored by rows, as a vector of its columns
+    static Val block_row(Val v, uint8_t r) {
+        v.t = mk(v.t.base, v.t.cols), v.blk = v.rowm = false, v.index = v.boff / 16 + r;
+        return v;
+    }
+    void block_copy(const Val& d, const Val& s) {
+        if (!s.blk) {
+            copy(d, s);
+        } else if (s.t.arr() || s.t.base == Base::kStruct) {
+            const uint32_t n = s.t.arr() ? static_cast<uint32_t>(s.t.array) : sh.structs[s.t.strct].count;
+            for (uint32_t k = 0; k < n; ++k) {
+                Val a = d, b = s;
+                if (s.t.arr()) static_index(a, k), static_index(b, k);
+                else field_off(a, k), field_off(b, k);
+                block_copy(a, b);
+            }
+        } else {
+            for (uint8_t r = 0; r < s.t.rows; ++r)
+                for (uint8_t c = 0; c < s.t.cols; ++c)
+                    emit(Op::kMov, dst(d, c, static_cast<uint8_t>(1u << r)), src(comp(block_row(s, r), c)));
+        }
+    }
+
     // ---- references ----
     void static_index(Val& v, uint32_t k) {
         const Type t = v.t;
+        if (v.blk) {
+            if (t.arr() && t.base == Base::kStruct && is_block(t)) v.buf = static_cast<uint16_t>(v.buf + k);
+            else if (t.arr()) v.boff += k * std140(sh, t, v.rowm).stride;
+            v.t = t.elem();
+            if (!t.arr()) { // column of a matrix stored by rows
+                Val r = tmp(t.col());
+                for (uint8_t i = 0; i < t.rows; ++i)
+                    emit(Op::kMov, dst(r, 0, static_cast<uint8_t>(1u << i)), src(comp(block_row(v, i), static_cast<uint8_t>(k))));
+                v = r;
+            }
+            v = block_slots(v);
+            return;
+        }
         if (t.arr()) {
             const Type e = t.elem();
             v.index += k * slots(sh, e);
@@ -421,6 +497,10 @@ struct Lower {
             v.t = mk(t.base);
             return;
         }
+        if (v.blk) {
+            block_dyn_index(v, i);
+            return;
+        }
         const Type e = t.arr() ? t.elem() : t.col();
         if (t.arr() && e.base == Base::kSampler && v.samp != kNone && t.array > 0) {
             // The texture call selects among the array's units
@@ -431,7 +511,11 @@ struct Lower {
         if (v.file == File::kImm || v.file == File::kInput || v.file == File::kOutput || v.neg || v.abs)
             v = materialize(v);
         if (v.file == File::kTemp) declare_array(v.index);
-        const uint32_t stride = t.arr() ? slots(sh, e) : 1;
+        add_rel(v, i, t.arr() ? slots(sh, e) : 1);
+        v.t = e;
+    }
+    // Adds i * stride vec4s to the relative index
+    void add_rel(Val& v, const Val& i, uint32_t stride) {
         Val r = i;
         if (stride != 1) r = alu(Op::kIMul, mk(Base::kInt), i, iimm(static_cast<int32_t>(stride)));
         if (v.rel != kNoRel) {
@@ -439,10 +523,36 @@ struct Lower {
             r = alu(Op::kIAdd, mk(Base::kInt), r, prev);
         }
         v.rel = r.index, v.rel_comp = swz_comp(r.swz, 0);
-        v.t = e;
+    }
+    void block_dyn_index(Val& v, const Val& i) {
+        const Type t = v.t;
+        if (t.arr()) {
+            add_rel(v, i, std140(sh, t, v.rowm).stride / 16);
+            v.t = t.elem();
+            v = block_slots(v);
+            return;
+        }
+        Val r = tmp(t.col());
+        for (uint8_t k = 0; k < t.rows; ++k) {
+            Val row = block_row(v, k);
+            dyn_index(row, i);
+            emit(Op::kMov, dst(r, 0, static_cast<uint8_t>(1u << k)), src(comp(load(row), 0)));
+        }
+        v = r;
+    }
+    bool is_block(const Type& t) const {
+        for (const Block& b : sh.blocks)
+            if (b.strct == t.strct) return true;
+        return false;
     }
     void field_off(Val& v, uint32_t mi) {
         const Struct& st = sh.structs[v.t.strct];
+        if (v.blk) {
+            v.boff += std140_offset(sh, st, mi, v.rowm);
+            v.t = sh.members[st.first + mi].type, v.rowm |= sh.members[st.first + mi].row_major;
+            v = block_slots(v);
+            return;
+        }
         for (uint32_t i = 0; i < mi; ++i) {
             const Type& mt = sh.members[st.first + i].type;
             v.index += slots(sh, mt);
@@ -510,7 +620,10 @@ struct Lower {
     Val ctor(const Node& n);
     Val call(const Node& n);
     Val intrin(const Node& n);
-    Val texture(In in, const Val& s, const Val& c, const Val* extra);
+    Val sample(In in, const Type& rt, const Val* a);
+    Val sample_unit(In in, const Type& rt, const Val* a);
+    Val offset_coord(const Val& sv, Val coord, uint8_t mode, const Val* extra, const Val& off);
+    Val txs(const Val& sv, const Val& lod);
     Val atan01(const Val& t);
     Val acos_(const Val& x);
     Val sym_by_name(const char* name);
@@ -519,12 +632,18 @@ struct Lower {
     void stmt(uint32_t id, bool tail);
     void loop(const Node& n);
     void do_loop(const Node& n);
+    void switch_stmt(const Node& n, bool tail);
+    void cont();
+    void check_return(uint32_t returns);
     void ret(const Node& n, bool tail);
     void inline_body(uint32_t body, const Val* retv);
 
     bool run(const LowerIn& in);
     void prologue();
     void epilogue();
+    void clip_in(uint32_t sym, const Type& t);
+    void packed_io(uint32_t sym, const Val& v, bool out);
+    uint32_t scalar_shadow = 0, sampler_lod = kNone;
 };
 
 uint32_t list_at(const Shader& sh, const Node& n, uint32_t i) { return sh.lists[n.b + i]; }
@@ -583,11 +702,11 @@ Val Lower::compare(const Val& a0, const Val& b0, bool eq) {
 }
 
 Val Lower::binary(uint8_t op, const Val& a, const Val& b, const Type& rt) {
-    const bool fl = a.t.base == Base::kFloat;
+    const bool fl = a.t.base == Base::kFloat, un = a.t.base == Base::kUint;
     switch (op) {
     case kAdd: return alu(fl ? Op::kAdd : Op::kIAdd, rt, a, b);
     case kSub: return fl ? alu(Op::kAdd, rt, a, neg(b)) : alu(Op::kISub, rt, a, b);
-    case kDiv: return alu(fl ? Op::kDiv : Op::kIDiv, rt, a, b);
+    case kDiv: return alu(fl ? Op::kDiv : un ? Op::kUDiv : Op::kIDiv, rt, a, b);
     case kMul:
         if (!fl) return alu(Op::kIMul, rt, a, b);
         if (a.t.matrix() && b.t.matrix()) {
@@ -625,13 +744,18 @@ Val Lower::binary(uint8_t op, const Val& a, const Val& b, const Type& rt) {
             return r;
         }
         return alu(Op::kMul, rt, a, b);
-    case kLt: return alu(fl ? Op::kSlt : Op::kILt, rt, a, b);
-    case kGt: return fl ? alu(Op::kSgt, rt, a, b) : alu(Op::kILt, rt, b, a);
-    case kLe: return fl ? alu(Op::kSle, rt, a, b) : alu(Op::kIGe, rt, b, a);
-    case kGe: return alu(fl ? Op::kSge : Op::kIGe, rt, a, b);
+    case kLt: return alu(fl ? Op::kSlt : un ? Op::kULt : Op::kILt, rt, a, b);
+    case kGt: return fl ? alu(Op::kSgt, rt, a, b) : alu(un ? Op::kULt : Op::kILt, rt, b, a);
+    case kLe: return fl ? alu(Op::kSle, rt, a, b) : alu(un ? Op::kUGe : Op::kIGe, rt, b, a);
+    case kGe: return alu(fl ? Op::kSge : un ? Op::kUGe : Op::kIGe, rt, a, b);
     case kEq: return compare(a, b, true);
     case kNe: return compare(a, b, false);
-    case kXor: return alu(Op::kXor, rt, a, b);
+    case kXor: case kBitXor: return alu(Op::kXor, rt, a, b);
+    case kMod: return alu(un ? Op::kUMod : Op::kIMod, rt, a, b);
+    case kShl: return alu(Op::kShl, rt, a, b);
+    case kShr: return alu(un ? Op::kUShr : Op::kIShr, rt, a, b);
+    case kBitAnd: return alu(Op::kAnd, rt, a, b);
+    case kBitOr: return alu(Op::kOr, rt, a, b);
     default: fail("internal error: bad binary operator"); return a;
     }
 }
@@ -789,75 +913,163 @@ Val Lower::acos_(const Val& x) {
     return sel(ltz, f2(Op::kAdd, neg(r), fimm(kPi)), r);
 }
 
-Val Lower::texture(In in, const Val& sv, const Val& c0, const Val* extra) {
-    if (sv.samp == kNone) {
+// a: sampler, coordinates, then bias, lod or gradients, then the texel offset
+Val Lower::sample(In in, const Type& rt, const Val* a) {
+    if (a[0].samp == kNone) {
         fail("sampler not bound");
-        return c0;
+        return a[0];
     }
-    if (sv.samp_dyn != kNone) {
-        // Dynamically indexed sampler array: fetch from every unit, keep the one the index names
-        const Val idx{.t = mk(Base::kInt), .file = File::kTemp, .swz = swz_rep(sv.samp_dyn_comp), .index = sv.samp_dyn};
-        Val one = sv;
-        one.samp_dyn = kNone;
-        Val r = texture(in, one, c0, extra);
-        for (uint32_t k = 1; k < sv.samp_n; ++k) {
-            one.samp = sv.samp + k;
-            r = sel(alu(Op::kIEq, mk(Base::kBool), idx, iimm(static_cast<int32_t>(k))), texture(in, one, c0, extra), r);
+    if (a[0].samp_dyn == kNone) return sample_unit(in, rt, a);
+    // Dynamically indexed sampler array: fetch from every unit, keep the one the index names
+    const Val idx{.t = mk(Base::kInt), .file = File::kTemp, .swz = swz_rep(a[0].samp_dyn_comp), .index = a[0].samp_dyn};
+    Val one[5] = {a[0], a[1], a[2], a[3], a[4]};
+    one[0].samp_dyn = kNone;
+    Val r = sample_unit(in, rt, one);
+    for (uint32_t k = 1; k < a[0].samp_n; ++k) {
+        one[0].samp = a[0].samp + k;
+        r = sel(alu(Op::kIEq, mk(Base::kBool), idx, iimm(static_cast<int32_t>(k))), sample_unit(in, rt, one), r);
+    }
+    return r;
+}
+
+// Size query: width, height, depth or layers, levels; 1D arrays have the layers in .y
+Val Lower::txs(const Val& sv, const Val& lod) {
+    Val r = tmp(mk(Base::kInt, 4));
+    Inst& i = emit(Op::kTxs, dst(r, 0, kMaskAll), src(bcast(plain(lod), 4)));
+    i.unit = static_cast<uint8_t>(sv.samp), i.target = samp_target(sv.t.samp);
+    return r;
+}
+
+// The IR has no texel offsets: they become a coordinate offset in texels of the level that is sampled. Between two
+// levels this uses the nearer one, where hardware offsets each level by its own texels.
+Val Lower::offset_coord(const Val& sv, Val coord, uint8_t mode, const Val* extra, const Val& off) {
+    const SampShape ss = samp_shape(sv.t.samp);
+    const Type ft = mk(Base::kFloat, ss.dims);
+    Val size = txs(sv, iimm(0));
+    const bool vs = sh.stage == Stage::kVertex;
+    if (mode != kTexImplicit || !vs) {
+        Val lod;
+        if (mode == kTexLod) {
+            lod = extra[0];
+        } else {
+            // Level of detail from the longer screen space derivative in texels of the base level
+            Val c = coord, sz = size;
+            c.t = ft, sz.t = mk(Base::kInt, ss.dims);
+            const Val fs = convert(sz, Base::kFloat);
+            const Val dx = f2(Op::kMul, mode == kTexGrad ? extra[0] : f1(Op::kDdx, c), fs);
+            const Val dy = f2(Op::kMul, mode == kTexGrad ? extra[1] : f1(Op::kDdy, c), fs);
+            const Val rho2 = f2(Op::kMax, f2(Op::kMax, dot(dx, dx), dot(dy, dy)), fimm(1e-20f));
+            lod = f2(Op::kMul, f1(Op::kLog2, rho2), fimm(0.5f));
+            if (mode == kTexBias) lod = f2(Op::kAdd, lod, extra[0]);
         }
-        return r;
+        // The sampler's LOD bias and range (GL 2.1 equations 3.17 and 3.18)
+        const Val st{.t = mk(Base::kFloat, 4), .file = File::kConst, .index = sampler_lod + sv.samp};
+        lod = f2(Op::kMin, f2(Op::kMax, f2(Op::kAdd, lod, comp(st, 0)), comp(st, 1)), comp(st, 2));
+        Val level = alu(Op::kF2I, mk(Base::kInt), f1(Op::kRound, lod));
+        const Val last = alu(Op::kIAdd, mk(Base::kInt), comp(size, 3), iimm(-1));
+        level = alu(Op::kIMax, level.t, alu(Op::kIMin, level.t, level, last), iimm(0));
+        size = txs(sv, level);
     }
+    size.t = mk(Base::kInt, ss.dims);
+    const Val d = alu(Op::kDiv, ft, convert(off, Base::kFloat), convert(size, Base::kFloat));
+    Val r = materialize(coord);
+    Val rc = r;
+    rc.t = ft;
+    emit(Op::kAdd, dst(r, 0, mask_n(ss.dims)), src(rc), src(bcast(d, ss.dims)));
+    return r;
+}
+
+Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
+    const Val& sv = a[0];
     const Samp sk = sv.t.samp;
+    const SampShape ss = samp_shape(sk);
     const TexTarget tt = samp_target(sk);
     const uint8_t unit = static_cast<uint8_t>(sv.samp);
-    m.sampler(unit, tt);
-    const bool vs = sh.stage == Stage::kVertex;
-    bool proj = in == In::kTexProj || in == In::kTexProjBias || in == In::kTexProjLod;
-    const bool bias = in == In::kTexBias || in == In::kTexProjBias;
-    bool lod = in == In::kTexLod || in == In::kTexProjLod || (vs && !bias);
-    Val c = plain(c0);
+    m.sampler(unit, tt, samp_ret(sv.t.ret));
+    if (ss.shadow && rt.rows == 1) scalar_shadow |= 1u << unit;
+    const bool one = sk == Samp::k2DRect || sk == Samp::k2DRectShadow || sk == Samp::kBuffer; // a single level
+    if (in == In::kTexSize) return with_type(txs(sv, is_ms(tt) || one ? iimm(0) : a[1]), rt);
+    Val r = tmp(mk(sv.t.ret, 4));
+    if (in == In::kTexelFetch || in == In::kTexelFetchOffset) {
+        Val c = a[1];
+        if (in == In::kTexelFetchOffset) {
+            c = materialize(c);
+            Val t = c;
+            t.t = mk(Base::kInt, ss.dims);
+            emit(Op::kIAdd, dst(c, 0, mask_n(ss.dims)), src(t), src(a[one ? 2 : 3]));
+        }
+        Inst& i = emit(Op::kTxf, dst(r, 0, kMaskAll), src(c), src(bcast(one ? iimm(0) : a[2], 4)));
+        i.unit = unit, i.target = tt;
+        return with_type(r, rt);
+    }
+    const uint32_t form = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
+    const bool proj = form & kTexProj, vs = sh.stage == Stage::kVertex;
+    const uint8_t mode = form & 3;
+    Val extra[2];
+    for (int i = 0; i < (mode == kTexGrad ? 2 : mode != kTexImplicit ? 1 : 0); ++i) extra[i] = plain(a[2 + i]);
+    const uint32_t oi = tex_offset_arg(in);
+    Val off;
+    if (oi) {
+        off = a[mode == kTexBias ? 2 : oi];
+        if (mode == kTexBias) extra[0] = plain(a[3]);
+        bool zero = off.file == File::kImm && off.cv != kNone;
+        for (uint8_t c = 0; c < off.t.rows && zero; ++c) zero = !sh.consts[off.cv + swz_comp(off.swz, c)];
+        if (zero) off.file = File::kNone;
+    }
+    const Val c = plain(a[1]);
     const uint8_t n = c.t.rows;
-    // Coordinates of the non-projective form: layout per target, shadow reference after the coordinates
-    auto layout = [&](Val v, bool projected_vec4_1d) {
-        uint8_t s[4] = {0, 1, 2, 3};
-        if (sk == Samp::k1DShadow) s[1] = 2;
-        if (projected_vec4_1d) s[3] = 3;
-        Val r = v;
-        r.swz = swz(swz_comp(v.swz, s[0]), swz_comp(v.swz, s[1]), swz_comp(v.swz, s[2]), swz_comp(v.swz, s[3]));
-        return r;
-    };
     Op op = Op::kTex;
-    Val coord;
-    if (proj && !bias && !lod) {
+    Val coord = c;
+    if (proj && mode == kTexImplicit && !vs && off.file == File::kNone) {
         op = Op::kTxp;
         uint8_t s[4] = {0, 1, 2, 3};
-        if (n == 2) s[1] = s[2] = s[3] = 1;                // 1D: (s, q)
-        else if (n == 3) s[3] = 2;                         // 2D / rect: (s, t, q)
-        if (sk == Samp::k1DShadow) s[1] = 2;               // (s, _, r, q)
-        coord = c;
+        if (n == 2) s[1] = s[2] = s[3] = 1;  // 1D: (s, q)
+        else if (n == 3) s[3] = 2;           // 2D / rect: (s, t, q)
+        if (sk == Samp::k1DShadow) s[1] = 2; // (s, _, r, q)
         coord.swz = swz(swz_comp(c.swz, s[0]), swz_comp(c.swz, s[1]), swz_comp(c.swz, s[2]), swz_comp(c.swz, s[3]));
-    } else if (proj) {
-        const Val q = comp(c, static_cast<uint8_t>(n - 1));
-        const Val rq = f1(Op::kRcp, q);
-        Val d = alu(Op::kMul, c.t, c, rq);
-        coord = layout(d, false);
     } else {
-        coord = layout(c, false);
+        if (proj) coord = alu(Op::kMul, c.t, c, f1(Op::kRcp, comp(c, static_cast<uint8_t>(n - 1))));
+        // The shadow reference follows the coordinates in the IR; 1D shadow coordinates skip .y in GLSL
+        if (sk == Samp::k1DShadow)
+            coord.swz = swz(swz_comp(coord.swz, 0), swz_comp(coord.swz, 2), swz_comp(coord.swz, 2), swz_comp(coord.swz, 3));
+        if (off.file != File::kNone) {
+            if (one) {
+                coord = materialize(coord);
+                Val t = coord;
+                t.t = mk(Base::kFloat, 2);
+                emit(Op::kAdd, dst(coord, 0, 3), src(t), src(convert(off, Base::kFloat)));
+            } else {
+                coord = offset_coord(sv, coord, mode, extra, off);
+            }
+        }
     }
-    Val r = tmp(mk(Base::kFloat, 4));
-    Src extra_src;
-    if (bias) op = Op::kTxb, extra_src = src(bcast(plain(*extra), 4));
-    else if (lod) op = Op::kTxl, extra_src = src(in == In::kTexLod || in == In::kTexProjLod ? bcast(plain(*extra), 4) : fimm(0.0f));
-    Inst& ins = emit(op, dst(r, 0, kMaskAll), src(coord), extra_src);
+    Src s1, s2;
+    if (mode == kTexBias) op = Op::kTxb, s1 = src(bcast(extra[0], 4));
+    else if (mode == kTexLod) op = Op::kTxl, s1 = src(bcast(extra[0], 4));
+    else if (mode == kTexGrad) op = Op::kTxd, s1 = src(bcast(extra[0], 4)), s2 = src(bcast(extra[1], 4));
+    else if (vs) op = Op::kTxl, s1 = src(fimm(0.0f));
+    Inst& ins = emit(op, dst(r, 0, kMaskAll), src(coord), s1, s2);
     ins.unit = unit, ins.target = tt;
-    return r;
+    return rt.rows == 1 ? comp(r, 0) : r;
 }
 
 Val Lower::intrin(const Node& n) {
     const In in = static_cast<In>(n.op);
-    Val a[3];
-    const bool tex = in >= In::kTex && in <= In::kTexProjLod;
-    for (uint32_t i = 0; i < n.c && i < 3; ++i) a[i] = tex && i == 0 ? ref(list_at(sh, n, i)) : load(expr(list_at(sh, n, i)));
+    Val a[5];
+    const bool tex = is_texture(in);
     const Type rt = n.type;
+    if (in == In::kModf) {
+        const Val x = load(expr(list_at(sh, n, 0))), d = ref(list_at(sh, n, 1));
+        const Val w = f1(Op::kTrunc, x), r = f2(Op::kAdd, x, neg(w));
+        store(d, w);
+        return r;
+    }
+    for (uint32_t i = 0; i < n.c && i < 5; ++i) a[i] = tex && i == 0 ? ref(list_at(sh, n, i)) : load(expr(list_at(sh, n, i)));
+    if (tex) return sample(in, rt, a);
+    // Float, signed or unsigned variant of an operation by the result type
+    auto pick = [&](Op f, Op i, Op u) { return rt.base == Base::kFloat ? f : rt.base == Base::kInt ? i : u; };
+    auto ln = [&](const Val& x) { return f2(Op::kMul, f1(Op::kLog2, x), fimm(0.69314718f)); };
+    auto exp = [&](const Val& x) { return f1(Op::kExp2, f2(Op::kMul, x, fimm(1.44269504f))); };
     const Type bt = rt.with(Base::kBool);
     // Derivatives of a constant are zero, which also makes them constant expressions
     if ((in == In::kDFdx || in == In::kDFdy || in == In::kFwidth) && a[0].file == File::kImm) return with_type(fimm(0.0f), rt);
@@ -893,8 +1105,8 @@ Val Lower::intrin(const Node& n) {
         return sel(alu(Op::kSlt, bt, a[0], fimm(0.0f)), f2(Op::kMul, p, fimm(-1.0f)), p);
     }
     case In::kPow: return f2(Op::kPow, a[0], a[1]);
-    case In::kExp: return f1(Op::kExp2, f2(Op::kMul, a[0], fimm(1.44269504f)));
-    case In::kLog: return f2(Op::kMul, f1(Op::kLog2, a[0]), fimm(0.69314718f));
+    case In::kExp: return exp(a[0]);
+    case In::kLog: return ln(a[0]);
     case In::kExp2: return f1(Op::kExp2, a[0]);
     case In::kLog2: return f1(Op::kLog2, a[0]);
     case In::kSqrt: return f1(Op::kSqrt, a[0]);
@@ -915,11 +1127,40 @@ Val Lower::intrin(const Node& n) {
         const Val f = f1(Op::kFloor, f2(Op::kDiv, a[0], a[1]));
         return alu(Op::kMad, rt, neg(a[1]), f, a[0]);
     }
-    case In::kMin: return alu(rt.base == Base::kInt ? Op::kIMin : Op::kMin, rt, a[0], a[1]);
-    case In::kMax: return alu(rt.base == Base::kInt ? Op::kIMax : Op::kMax, rt, a[0], a[1]);
-    case In::kClamp: {
-        const bool i = rt.base == Base::kInt;
-        return alu(i ? Op::kIMin : Op::kMin, rt, alu(i ? Op::kIMax : Op::kMax, rt, a[0], a[1]), a[2]);
+    case In::kMin: return alu(pick(Op::kMin, Op::kIMin, Op::kUMin), rt, a[0], a[1]);
+    case In::kMax: return alu(pick(Op::kMax, Op::kIMax, Op::kUMax), rt, a[0], a[1]);
+    case In::kClamp:
+        return alu(pick(Op::kMin, Op::kIMin, Op::kUMin), rt, alu(pick(Op::kMax, Op::kIMax, Op::kUMax), rt, a[0], a[1]), a[2]);
+    case In::kMixSel: return sel(a[2], a[1], a[0]);
+    case In::kTrunc: return f1(Op::kTrunc, a[0]);
+    case In::kRound: return f1(Op::kRound, a[0]);
+    case In::kIsnan: return alu(Op::kSne, rt, a[0], a[0]);
+    case In::kIsinf: {
+        Val x = a[0];
+        x.abs = true, x.neg = false;
+        return alu(Op::kSeq, rt, x, uimm(0x7f800000u, mk(Base::kFloat)));
+    }
+    case In::kSinh: case In::kCosh: {
+        // Half the exponential of each sign; splitting off the factor keeps large arguments finite
+        const Val p = exp(f2(Op::kAdd, a[0], fimm(-0.69314718f))), q = exp(f2(Op::kAdd, neg(a[0]), fimm(-0.69314718f)));
+        return f2(Op::kAdd, p, in == In::kSinh ? neg(q) : q);
+    }
+    case In::kTanh: {
+        // 1 - 2 / (e^2x + 1) is exact to single precision beyond |x| = 10
+        const Val x = f2(Op::kMin, f2(Op::kMax, a[0], fimm(-10.0f)), fimm(10.0f));
+        const Val e = exp(f2(Op::kAdd, x, x));
+        return f2(Op::kDiv, f2(Op::kAdd, e, fimm(-1.0f)), f2(Op::kAdd, e, fimm(1.0f)));
+    }
+    case In::kAsinh: {
+        Val x = a[0];
+        x.abs = true, x.neg = false;
+        const Val r = alu(Op::kMad, rt, a[0], a[0], fimm(1.0f));
+        return f2(Op::kMul, ln(f2(Op::kAdd, x, f1(Op::kSqrt, r))), f1(Op::kSign, a[0]));
+    }
+    case In::kAcosh: return ln(f2(Op::kAdd, a[0], f1(Op::kSqrt, alu(Op::kMad, rt, a[0], a[0], fimm(-1.0f)))));
+    case In::kAtanh: {
+        const Val q = f2(Op::kDiv, f2(Op::kAdd, a[0], fimm(1.0f)), f2(Op::kAdd, neg(a[0]), fimm(1.0f)));
+        return f2(Op::kMul, ln(q), fimm(0.5f));
     }
     case In::kMix: return alu(Op::kMad, rt, alu(Op::kAdd, rt, a[1], neg(a[0])), a[2], a[0]);
     case In::kStep: return alu(Op::kAnd, rt, alu(Op::kSge, bt, a[1], a[0]), uimm(f2u(1.0f), mk(Base::kInt)));
@@ -1024,7 +1265,7 @@ Val Lower::intrin(const Node& n) {
     }
     case In::kNoise1: case In::kNoise2: case In::kNoise3: case In::kNoise4:
         return with_type(bcast(fimm(0.0f), rt.rows), rt);
-    default: return texture(in, a[0], a[1], n.c > 2 ? &a[2] : nullptr);
+    default: fail("internal error: unexpected built-in function"); return {};
     }
 }
 
@@ -1096,7 +1337,7 @@ Val Lower::expr(uint32_t id) {
             }
             return alu(Op::kINeg, n.type, v);
         }
-        if (n.op == kNot) return alu(Op::kNot, n.type, load(expr(n.a)));
+        if (n.op == kNot || n.op == kBitNot) return alu(Op::kNot, n.type, load(expr(n.a)));
         return incdec(n, true);
     case NK::kBinary: return binary(n.op, load(expr(n.a)), load(expr(n.b)), n.type);
     case NK::kAssign: return assign(n, true);
@@ -1147,10 +1388,55 @@ Val Lower::expr(uint32_t id) {
 
 void Lower::expr_void(uint32_t id) {
     const Node n = sh.nodes[id];
-    if (n.kind == NK::kUnary && n.op != kNeg && n.op != kNot) incdec(n, false);
+    if (n.kind == NK::kUnary && is_incdec(n.op)) incdec(n, false);
     else if (n.kind == NK::kAssign) assign(n, false);
     else if (n.kind == NK::kComma) expr_void(n.a), expr_void(n.b);
     else if (!pure(id)) expr(id);
+}
+
+// Statement whose end is never reached
+bool terminates(const Shader& sh, uint32_t id) {
+    if (id == kNone) return false;
+    const Node& n = sh.nodes[id];
+    switch (n.kind) {
+    case NK::kBreak: case NK::kCont: case NK::kReturn: case NK::kDiscard: return true;
+    case NK::kBlock: return n.c && terminates(sh, list_at(sh, n, n.c - 1));
+    case NK::kIf: return terminates(sh, n.b) && terminates(sh, n.c);
+    default: return false;
+    }
+}
+
+// A break of the enclosing switch that has statements after it
+bool early_break(const Shader& sh, uint32_t id, bool tail) {
+    if (id == kNone) return false;
+    const Node& n = sh.nodes[id];
+    switch (n.kind) {
+    case NK::kBreak: return !tail;
+    case NK::kBlock:
+        for (uint32_t i = 0; i < n.c; ++i)
+            if (early_break(sh, list_at(sh, n, i), tail && i + 1 == n.c)) return true;
+        return false;
+    case NK::kIf: return early_break(sh, n.b, tail) || early_break(sh, n.c, tail);
+    default: return false;
+    }
+}
+
+// End of the labels and of the statements of the switch section starting at item i
+void section(const Shader& sh, const Node& n, uint32_t i, uint32_t& body, uint32_t& end) {
+    auto label = [&](uint32_t k) { return sh.nodes[list_at(sh, n, k)].kind == NK::kCase; };
+    for (body = i; body < n.c && label(body);) ++body;
+    for (end = body; end < n.c && !label(end);) ++end;
+}
+
+// No section falls through into the next and all breaks end their section: the switch is a chain of ifs
+bool is_chain(const Shader& sh, const Node& n) {
+    for (uint32_t i = 0, body, end; i < n.c; i = end) {
+        section(sh, n, i, body, end);
+        for (uint32_t k = body; k < end; ++k)
+            if (early_break(sh, list_at(sh, n, k), k + 1 == end)) return false;
+        if (end < n.c && !terminates(sh, list_at(sh, n, end - 1))) return false;
+    }
+    return true;
 }
 
 // Returns outside tail position need a wrapper loop to jump out of an inlined body
@@ -1170,6 +1456,14 @@ void scan_returns(const Shader& sh, uint32_t id, bool tail, bool& nontail) {
         break;
     case NK::kFor: scan_returns(sh, n.d, false, nontail); break;
     case NK::kDo: scan_returns(sh, n.a, false, nontail); break;
+    case NK::kSwitch: {
+        const bool chain = tail && is_chain(sh, n);
+        for (uint32_t i = 0, body, end; i < n.c; i = end) {
+            section(sh, n, i, body, end);
+            for (uint32_t k = body; k < end; ++k) scan_returns(sh, list_at(sh, n, k), chain && k + 1 == end, nontail);
+        }
+        break;
+    }
     default: break;
     }
 }
@@ -1179,7 +1473,7 @@ bool has_continue(const Shader& sh, uint32_t id) {
     const Node& n = sh.nodes[id];
     switch (n.kind) {
     case NK::kCont: return true;
-    case NK::kBlock:
+    case NK::kBlock: case NK::kSwitch:
         for (uint32_t i = 0; i < n.c; ++i)
             if (has_continue(sh, list_at(sh, n, i))) return true;
         return false;
@@ -1226,6 +1520,97 @@ void Lower::ret(const Node& n, bool tail) {
     emit(Op::kBreak, {});
 }
 
+// After a loop: leave the inlined function if a return inside requested it
+void Lower::check_return(uint32_t returns) {
+    if (fns.empty() || fns.back().loop_returns == returns || loop_depth < fns.back().depth) return;
+    emit(Op::kIf, {}, src(Val{.t = mk(Base::kBool), .file = File::kTemp, .swz = swz_rep(0), .index = fns.back().flag}));
+    emit(Op::kBreak, {});
+    emit(Op::kEndIf, {});
+}
+
+// continue, leaving the switch statements between it and its loop
+void Lower::cont() {
+    size_t k = ctl.size();
+    while (k && ctl[k - 1].kind == Ctl::kChain) --k;
+    if (!k || ctl[k - 1].kind == Ctl::kLoop) {
+        emit(Op::kCont, {});
+        return;
+    }
+    emit(Op::kMov, dst(Val{.t = mk(Base::kBool), .file = File::kTemp, .index = ctl[k - 1].cont}, 0, 1), src(iimm(-1)));
+    emit(Op::kBreak, {});
+}
+
+void Lower::switch_stmt(const Node& n, bool tail) {
+    const Val s = materialize(load(expr(n.a)));
+    auto match = [&](uint32_t label) { return alu(Op::kIEq, mk(Base::kBool), s, constant(sh.nodes[sh.nodes[label].a])); };
+    // True if no label of the switch equals the selector; kNone without a default label
+    Val dflt;
+    for (uint32_t i = 0; i < n.c; ++i) {
+        const Node& l = sh.nodes[list_at(sh, n, i)];
+        if (l.kind == NK::kCase && l.a == kNone) dflt.file = File::kTemp;
+    }
+    if (dflt.file != File::kNone) {
+        Val any;
+        for (uint32_t i = 0; i < n.c; ++i) {
+            const uint32_t l = list_at(sh, n, i);
+            if (sh.nodes[l].kind != NK::kCase || sh.nodes[l].a == kNone) continue;
+            any = any.file == File::kNone ? match(l) : alu(Op::kOr, any.t, any, match(l));
+        }
+        dflt = any.file == File::kNone ? materialize(uimm(0xffffffffu, mk(Base::kBool))) : alu(Op::kNot, any.t, any);
+    }
+    auto cond = [&](uint32_t i, uint32_t body) {
+        Val c;
+        for (; i < body; ++i) {
+            const uint32_t l = list_at(sh, n, i);
+            const Val e = sh.nodes[l].a == kNone ? dflt : match(l);
+            c = c.file == File::kNone ? e : alu(Op::kOr, e.t, c, e);
+        }
+        return c;
+    };
+    if (is_chain(sh, n)) {
+        ctl.push({Ctl::kChain, kNone});
+        for (uint32_t i = 0, body, end; i < n.c && ok; i = end) {
+            section(sh, n, i, body, end);
+            emit(Op::kIf, {}, src(bcast(cond(i, body), 4)));
+            for (uint32_t k = body; k < end; ++k) stmt(list_at(sh, n, k), tail && k + 1 == end);
+            emit(Op::kEndIf, {});
+        }
+        ctl.pop();
+        return;
+    }
+    // LOOP { fall |= match; if (fall) { section } ... BREAK }
+    Val fall = tmp(mk(Base::kBool)), again;
+    emit(Op::kMov, dst(fall, 0, 1), src(iimm(0)));
+    Ctl c{Ctl::kSwitchLoop, kNone};
+    bool has = false;
+    for (uint32_t i = 0; i < n.c; ++i) has |= has_continue(sh, list_at(sh, n, i));
+    if (has) {
+        again = tmp(mk(Base::kBool)), c.cont = again.index;
+        emit(Op::kMov, dst(again, 0, 1), src(iimm(0)));
+    }
+    const uint32_t returns = fns.empty() ? 0 : fns.back().loop_returns;
+    emit(Op::kLoop, {});
+    ++loop_depth;
+    ctl.push(c);
+    for (uint32_t i = 0, body, end; i < n.c && ok; i = end) {
+        section(sh, n, i, body, end);
+        emit(Op::kOr, dst(fall, 0, 1), src(fall), src(cond(i, body)));
+        emit(Op::kIf, {}, src(bcast(fall, 4)));
+        for (uint32_t k = body; k < end; ++k) stmt(list_at(sh, n, k), false);
+        emit(Op::kEndIf, {});
+    }
+    ctl.pop();
+    --loop_depth;
+    emit(Op::kBreak, {});
+    emit(Op::kEndLoop, {});
+    check_return(returns);
+    if (has) {
+        emit(Op::kIf, {}, src(bcast(again, 4)));
+        cont();
+        emit(Op::kEndIf, {});
+    }
+}
+
 // for / while: init; LOOP { [step unless first]; if (!cond) break; body; [step] } with continue-safe stepping
 void Lower::loop(const Node& n) {
     if (n.a != kNone) stmt(n.a, false);
@@ -1261,15 +1646,13 @@ void Lower::loop(const Node& n) {
             emit(Op::kEndIf, {});
         }
     }
+    ctl.push({Ctl::kLoop, kNone});
     stmt(n.d, false);
+    ctl.pop();
     if (!step_first && n.c != kNone) expr_void(n.c);
     --loop_depth;
     emit(Op::kEndLoop, {});
-    if (!fns.empty() && fns.back().loop_returns != returns && loop_depth >= fns.back().depth) {
-        emit(Op::kIf, {}, src(Val{.t = mk(Base::kBool), .file = File::kTemp, .swz = swz_rep(0), .index = fns.back().flag}));
-        emit(Op::kBreak, {});
-        emit(Op::kEndIf, {});
-    }
+    check_return(returns);
 }
 
 void Lower::do_loop(const Node& n) {
@@ -1296,15 +1679,13 @@ void Lower::do_loop(const Node& n) {
         emit(Op::kEndIf, {});
         emit(Op::kMov, dst(first, 0, 1), src(iimm(0)));
     }
+    ctl.push({Ctl::kLoop, kNone});
     stmt(n.a, false);
+    ctl.pop();
     if (!cont) test();
     --loop_depth;
     emit(Op::kEndLoop, {});
-    if (!fns.empty() && fns.back().loop_returns != returns && loop_depth >= fns.back().depth) {
-        emit(Op::kIf, {}, src(Val{.t = mk(Base::kBool), .file = File::kTemp, .swz = swz_rep(0), .index = fns.back().flag}));
-        emit(Op::kBreak, {});
-        emit(Op::kEndIf, {});
-    }
+    check_return(returns);
 }
 
 void Lower::stmt(uint32_t id, bool tail) {
@@ -1353,8 +1734,12 @@ void Lower::stmt(uint32_t id, bool tail) {
     }
     case NK::kFor: loop(n); break;
     case NK::kDo: do_loop(n); break;
-    case NK::kBreak: emit(Op::kBreak, {}); break;
-    case NK::kCont: emit(Op::kCont, {}); break;
+    case NK::kSwitch: switch_stmt(n, tail); break;
+    case NK::kBreak:
+        // Breaks of an if chain end their section, nothing follows
+        if (ctl.empty() || ctl.back().kind != Ctl::kChain) emit(Op::kBreak, {});
+        break;
+    case NK::kCont: cont(); break;
     case NK::kReturn: ret(n, tail); break;
     case NK::kDiscard: emit(Op::kKill, {}); break;
     default: fail("internal error: unexpected statement"); break;
@@ -1362,29 +1747,6 @@ void Lower::stmt(uint32_t id, bool tail) {
 }
 
 // ---- I/O allocation for linked shaders ----
-
-Sem out_sem(Bi bi, uint8_t& idx) {
-    idx = 0;
-    switch (bi) {
-    case Bi::kPosition: return Sem::kPosition;
-    case Bi::kPointSize: return Sem::kPointSize;
-    case Bi::kFrontColor: return Sem::kColor;
-    case Bi::kFrontSecondaryColor: idx = 1; return Sem::kColor;
-    case Bi::kBackColor: return Sem::kBackColor;
-    case Bi::kBackSecondaryColor: idx = 1; return Sem::kBackColor;
-    case Bi::kTexCoord: return Sem::kTexCoord;
-    case Bi::kFogFragCoord: return Sem::kFog;
-    case Bi::kFragCoord: return Sem::kFragCoord;
-    case Bi::kFrontFacing: return Sem::kFrontFace;
-    case Bi::kInstanceId: return Sem::kInstanceId;
-    case Bi::kPointCoord: return Sem::kPointCoord;
-    case Bi::kFragColor: case Bi::kFragData: return Sem::kColor;
-    case Bi::kFragDepth: return Sem::kDepth;
-    case Bi::kColor: return Sem::kColor;
-    case Bi::kSecondaryColor: idx = 1; return Sem::kColor;
-    default: return Sem::kGeneric;
-    }
-}
 
 void Lower::prologue() {
     const bool vs = sh.stage == Stage::kVertex;
@@ -1407,7 +1769,10 @@ void Lower::prologue() {
     }
     for (uint32_t i = 0; i < ns && ok; ++i) {
         const Symbol& s = sh.syms[i];
-        if (!(uses[i].flags & kSymUsed) || !(s.flags & kSymGlobal || s.flags & kSymBuiltin)) continue;
+        const bool user_var = s.qual == Qual::kVarying && s.bi == Bi::kNone;
+        // Outputs written only in unreachable functions still feed the fragment shader's input
+        const bool unwritten = vs && user_var && links[i].slot != kNone && !(uses[i].flags & kSymWritten);
+        if (!(uses[i].flags & kSymUsed || unwritten) || !(s.flags & kSymGlobal || s.flags & kSymBuiltin)) continue;
         const Type t = eff_type(i);
         const uint32_t nslots = slots(sh, t);
         const uint8_t rmask = mask_n(t.rows);
@@ -1425,9 +1790,13 @@ void Lower::prologue() {
             bind(i, v);
             continue;
         }
-        const bool user_var = (s.qual == Qual::kVarying || s.qual == Qual::kFragOut) && s.bi == Bi::kNone;
+        if (s.bi == Bi::kClipDistance) {
+            clip_in(i, t);
+            continue;
+        }
+        const bool frag_out = s.qual == Qual::kFragOut && s.bi == Bi::kNone;
         const bool special = s.bi != Bi::kNone && s.bi != Bi::kState && s.bi != Bi::kAttrib && s.bi != Bi::kClipVertex;
-        if (!user_var && !special) continue;
+        if (!user_var && !frag_out && !special) continue;
         if (user_var && links[i].slot == kNone) {
             if (!vs) {
                 // No producer (fixed-function vertex stage): the value is undefined, read zero
@@ -1438,25 +1807,41 @@ void Lower::prologue() {
             }
             continue;
         }
+        if (user_var && links[i].packed) {
+            v = tmp(t);
+            if (dyn) declare_array(v.index);
+            bind(i, v);
+            if (!vs) packed_io(i, v, false);
+            else if (unwritten)
+                for (uint32_t k = 0; k < nslots; ++k) emit(Op::kMov, dst(v, k, rmask), src(fimm(0.0f)));
+            continue;
+        }
         uint8_t sidx = 0;
-        const bool fout = s.qual == Qual::kFragOut;
-        const Sem sem = fout ? Sem::kColor : user_var ? Sem::kGeneric : out_sem(s.bi, sidx);
-        const uint32_t base = user_var ? links[i].slot : sidx;
-        const bool output = (vs && s.bi != Bi::kInstanceId) || fout || s.bi == Bi::kFragColor || s.bi == Bi::kFragData ||
-                            s.bi == Bi::kFragDepth;
+        const Sem sem = user_var ? Sem::kGeneric : frag_out ? Sem::kColor : out_sem(s.bi, sidx);
+        const uint32_t base = user_var || frag_out ? links[i].slot : sidx;
+        const Interp ip = s.flags & kSymFlat ? Interp::kFlat : s.flags & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
+        const bool output = (vs && s.bi != Bi::kInstanceId && s.bi != Bi::kVertexId) || frag_out || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth;
         uint32_t first = 0;
         for (uint32_t k = 0; k < nslots; ++k) {
             uint32_t idx;
             if (output) {
                 idx = m.output(sem, static_cast<uint8_t>(base + k), rmask);
             } else {
-                idx = m.input(sem, static_cast<uint8_t>(base + k), Interp::kSmooth, rmask);
+                idx = m.input(sem, static_cast<uint8_t>(base + k), ip, rmask);
                 if (s.flags & kSymCentroid) m.inputs[idx].centroid = true;
             }
             if (!k) first = idx;
             else if (idx != first + k) fail("internal error: varying slots not contiguous");
         }
         v.file = output ? File::kOutput : File::kInput, v.index = first;
+        if (s.bi == Bi::kFragCoord && (sh.flags & kShPixelInteger)) {
+            const Val c = tmp(t);
+            emit(Op::kAdd, dst(c, 0, 0xf), src(v), msrc(m.imm_f(-0.5f, -0.5f, 0.0f, 0.0f)));
+            bind(i, c);
+            continue;
+        }
+        if (unwritten)
+            for (uint32_t k = 0; k < nslots; ++k) emit(Op::kMov, odst(first + k, rmask), src(fimm(0.0f)));
         if (dyn) {
             Val t2 = tmp(t);
             declare_array(t2.index);
@@ -1468,13 +1853,74 @@ void Lower::prologue() {
     }
 }
 
+// Moves a varying between its temporaries and the components it shares slots with
+void Lower::packed_io(uint32_t sym, const Val& v, bool out) {
+    const uint16_t f = sh.syms[sym].flags;
+    const Interp ip = f & kSymFlat ? Interp::kFlat : f & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
+    const uint32_t n = slots(sh, v.t);
+    for (uint32_t k = 0, at = links[sym].slot; k < n; ++k)
+        for (uint8_t c = 0; c < v.t.rows; ++c, ++at) {
+            const uint8_t slot = static_cast<uint8_t>(at / 4), bit = static_cast<uint8_t>(1u << (at & 3));
+            const uint32_t idx = out ? m.output(Sem::kGeneric, slot, bit) : m.input(Sem::kGeneric, slot, ip, bit);
+            Io& io = out ? m.outputs[idx] : m.inputs[idx];
+            io.mask |= bit, io.centroid = !out && (f & kSymCentroid);
+            Src s = out ? src(v, k) : Src{};
+            if (out) s.swizzle = swz_rep(swz_comp(s.swizzle, c));
+            else s.file = File::kInput, s.index = idx, s.swizzle = swz_rep(static_cast<uint8_t>(at & 3));
+            emit(Op::kMov, out ? odst(idx, bit) : dst(v, k, static_cast<uint8_t>(1u << c)), s);
+        }
+}
+
+// gl_ClipDistance lives in a temp array; the fragment shader fills it from the packed varyings
+void Lower::clip_in(uint32_t sym, const Type& t) {
+    Val a = tmp(t);
+    declare_array(a.index);
+    bind(sym, a);
+    if (sh.stage == Stage::kVertex) return;
+    const uint32_t n = static_cast<uint32_t>(t.array);
+    for (uint32_t k = 0; k < n; ++k) {
+        Val in = fimm(0.0f);
+        if (links[sym].slot != kNone) {
+            const uint32_t left = n - (k & ~3u);
+            const uint32_t idx = m.input(Sem::kGeneric, static_cast<uint8_t>(links[sym].slot + k / 4), Interp::kSmooth,
+                                         mask_n(static_cast<uint8_t>(left > 4 ? 4 : left)));
+            in = Val{.t = mk(Base::kFloat), .file = File::kInput, .swz = swz_rep(static_cast<uint8_t>(k & 3)), .index = idx};
+        }
+        emit(Op::kMov, dst(a, k, 1), src(in));
+    }
+}
+
 void Lower::epilogue() {
     for (const Shadow& s : shadows)
         for (uint32_t k = 0; k < s.slots; ++k) emit(Op::kMov, odst(s.out + k, s.mask), src(s.tmp, k));
     if (sh.stage != Stage::kVertex) return;
+    // Two-sided colour selection needs both faces; the one the shader leaves out is undefined
+    for (uint32_t i = 0, n = static_cast<uint32_t>(m.outputs.size()); i < n; ++i) {
+        if (m.outputs[i].sem != Sem::kBackColor) continue;
+        const uint32_t f = m.output(Sem::kColor, m.outputs[i].index);
+        if (f >= n) emit(Op::kMov, odst(f), src(fimm(0.0f)));
+    }
+    for (uint32_t i = sh.prelude_syms; links && i < sh.syms.size(); ++i)
+        if (links[i].packed) packed_io(i, var(i), true);
     for (uint32_t i = 0; i < sh.prelude_syms; ++i) {
+        if (sh.syms[i].bi == Bi::kClipDistance && (uses[i].flags & kSymWritten)) {
+            const Val a = var(i);
+            const uint32_t n = static_cast<uint32_t>(a.t.array);
+            for (uint32_t k = 0; k < n; ++k) {
+                Val e = a;
+                static_index(e, k);
+                const uint32_t left = n - (k & ~3u);
+                const uint8_t lanes = mask_n(static_cast<uint8_t>(left > 4 ? 4 : left)), bit = static_cast<uint8_t>(1u << (k & 3));
+                emit(Op::kMov, odst(m.output(Sem::kClipDist, static_cast<uint8_t>(k / 4), lanes), bit), src(bcast(e, 4)));
+                if (links[i].slot == kNone) continue;
+                const uint8_t slot = static_cast<uint8_t>(links[i].slot + k / 4);
+                emit(Op::kMov, odst(m.output(Sem::kGeneric, slot, lanes), bit), src(bcast(e, 4)));
+            }
+        }
         if (sh.syms[i].bi != Bi::kClipVertex || !(uses[i].flags & kSymWritten)) continue;
         const Val cv = var(i);
+        if (links && links[i].slot != kNone) // captured by transform feedback
+            emit(Op::kMov, odst(m.output(Sem::kGeneric, static_cast<uint8_t>(links[i].slot))), src(cv));
         Val planes = sym_by_name("gl_ClipPlane");
         const uint32_t np = planes.t.array > 8 ? 8 : static_cast<uint32_t>(planes.t.array);
         const uint32_t o0 = m.output(Sem::kClipDist, 0), o1 = np > 4 ? m.output(Sem::kClipDist, 1) : 0;
@@ -1490,6 +1936,7 @@ bool Lower::run(const LowerIn& in) {
     links = in.links;
     log = in.log;
     cbuf_vec4s = in.cbuf_vec4s;
+    sampler_lod = in.sampler_lod;
     m.stage = sh.stage;
     vars.resize(sh.syms.size());
     bound.resize(sh.syms.size());
@@ -1548,7 +1995,7 @@ struct UseWalk {
             return;
         }
         case NK::kField: case NK::kSwizzle: expr(n.a, write); return;
-        case NK::kUnary: expr(n.a, n.op != kNeg && n.op != kNot); return;
+        case NK::kUnary: expr(n.a, is_incdec(n.op)); return;
         case NK::kAssign: expr(n.a, true), expr(n.b, false); return;
         case NK::kCall: {
             const Function& fn = sh.fns[n.a];
@@ -1569,7 +2016,8 @@ struct UseWalk {
             }
             [[fallthrough]];
         case NK::kCtor:
-            for (uint32_t i = 0; i < n.c; ++i) expr(list_at(sh, n, i), false);
+            for (uint32_t i = 0; i < n.c; ++i)
+                expr(list_at(sh, n, i), i == 1 && n.kind == NK::kIntrin && static_cast<In>(n.op) == In::kModf);
             return;
         default: expr(n.a, false), expr(n.b, false), expr(n.c, false); return;
         }
@@ -1591,12 +2039,40 @@ struct UseWalk {
             expr(n.c, false), stmt(n.d);
             return;
         case NK::kDo: stmt(n.a), expr(n.b, false); return;
+        case NK::kSwitch:
+            expr(n.a, false);
+            for (uint32_t i = 0; i < n.c; ++i) stmt(list_at(sh, n, i));
+            return;
         default: return;
         }
     }
 };
 
 } // namespace
+
+Sem out_sem(Bi bi, uint8_t& idx) {
+    idx = 0;
+    switch (bi) {
+    case Bi::kPosition: return Sem::kPosition;
+    case Bi::kPointSize: return Sem::kPointSize;
+    case Bi::kFrontColor: return Sem::kColor;
+    case Bi::kFrontSecondaryColor: idx = 1; return Sem::kColor;
+    case Bi::kBackColor: return Sem::kBackColor;
+    case Bi::kBackSecondaryColor: idx = 1; return Sem::kBackColor;
+    case Bi::kTexCoord: return Sem::kTexCoord;
+    case Bi::kFogFragCoord: return Sem::kFog;
+    case Bi::kFragCoord: return Sem::kFragCoord;
+    case Bi::kFrontFacing: return Sem::kFrontFace;
+    case Bi::kInstanceId: return Sem::kInstanceId;
+    case Bi::kVertexId: return Sem::kVertexId;
+    case Bi::kPointCoord: return Sem::kPointCoord;
+    case Bi::kFragColor: case Bi::kFragData: return Sem::kColor;
+    case Bi::kFragDepth: return Sem::kDepth;
+    case Bi::kColor: return Sem::kColor;
+    case Bi::kSecondaryColor: idx = 1; return Sem::kColor;
+    default: return Sem::kGeneric;
+    }
+}
 
 void collect_uses(const Shader& sh, Vec<Use>& uses, Vec<uint8_t>& fn_used) {
     uses.clear();
@@ -1611,9 +2087,11 @@ void collect_uses(const Shader& sh, Vec<Use>& uses, Vec<uint8_t>& fn_used) {
     }
 }
 
-bool lower_shader(const LowerIn& in, Module& m) {
+bool lower_shader(LowerIn& in, Module& m) {
     Lower l(*in.sh, m);
-    return l.run(in);
+    const bool ok = l.run(in);
+    in.scalar_shadow = l.scalar_shadow;
+    return ok;
 }
 
 bool pure_expr(const Shader& sh, uint32_t id) {
@@ -1623,10 +2101,11 @@ bool pure_expr(const Shader& sh, uint32_t id) {
     switch (n.kind) {
     case NK::kConst: case NK::kVar: return true;
     case NK::kAssign: case NK::kCall: return false;
-    case NK::kUnary: return n.op != kPreInc && n.op != kPreDec && n.op != kPostInc && n.op != kPostDec && pure(n.a);
+    case NK::kUnary: return !is_incdec(n.op) && pure(n.a);
     case NK::kIndex: return pure(n.a) && pure(n.b);
     case NK::kField: case NK::kSwizzle: return pure(n.a);
     case NK::kIntrin: case NK::kCtor:
+        if (n.kind == NK::kIntrin && static_cast<In>(n.op) == In::kModf) return false;
         for (uint32_t i = 0; i < n.c; ++i)
             if (!pure(list_at(sh, n, i))) return false;
         return true;
@@ -1639,7 +2118,7 @@ bool fold_node(Shader& sh, uint32_t id) {
     auto is_c = [&](uint32_t c) { return c != kNone && sh.nodes[c].kind == NK::kConst && !sh.nodes[c].type.err(); };
     switch (n.kind) {
     case NK::kUnary:
-        if ((n.op != kNeg && n.op != kNot) || !is_c(n.a)) return false;
+        if (is_incdec(n.op) || !is_c(n.a)) return false;
         break;
     case NK::kBinary: if (!is_c(n.a) || !is_c(n.b)) return false; break;
     case NK::kIndex: if (!is_c(n.a) || !is_c(n.b)) return false; break;

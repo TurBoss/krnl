@@ -420,6 +420,15 @@ struct Ctx {
     uint32_t depth_out = kNone;
     bool fs_derivs = false;
 
+    // Stream output: captured words of a vertex follow its attributes, in the order of the declarations
+    struct Capture {
+        uint32_t reg; // vertex program output, kNone: not written
+        pipe::StreamDecl d;
+    };
+    Vec<Capture> caps;
+    uint32_t cap_off = 0, so_verts = 0; // vertices written so far
+    bool so_full = false, raster_on = false;
+
     Vec<float> vbuf, scratch, planes;
     uint32_t scratch_used = 0, scratch_cap = 0;
     Vec<int32_t> eslot;
@@ -435,6 +444,9 @@ struct Ctx {
     bool ds_on = false, early = false;
     uint64_t* samples = nullptr; // occlusion counter: samples passing the tests and not discarded
     bool count_early = false;    // samples counted at the early depth/stencil test
+    // Sample position this pass draws, relative to the pixel centre, and the alpha that covers it (below 0: any)
+    float msx = 0, msy = 0, ms_alpha = -1;
+    uint32_t color0 = kNone; // fragment program output with the alpha of the coverage
     int32_t fbw = 0, fbh = 0;
     float zres = 0.0f;
     Rect32 r_tri{}, r_line{}, r_point{};
@@ -475,6 +487,7 @@ struct Ctx {
     void restart();
     void carry();
 
+    bool capture(const int32_t* slots, uint32_t n);
     void tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges = 7, const Vtx* prov = nullptr);
     void line_prim(int32_t i0, int32_t i1);
     void point_prim(int32_t i0);
@@ -612,7 +625,14 @@ bool Ctx::setup_link() {
         }
     }
     n_lin = cnt[0], n_np = cnt[0] + cnt[1], n_flat = n_np + cnt[2], cd_off = n_flat, nattr = cd_off + ncd;
-    vstride = kHdr + ((nattr + 3) & ~3u);
+    caps.clear(), cap_off = nattr;
+    uint32_t words = 0;
+    for (uint32_t i = 0; s.so.nbuf && i < s.so.ndecl; ++i) {
+        const pipe::StreamDecl& d = s.so.decl[i];
+        if (!caps.push({vs_find(d.sem, d.index), d})) return false;
+        words += d.count;
+    }
+    vstride = kHdr + ((nattr + words + 3) & ~3u);
     nplanes_fs = 0;
     for (const FsIn& in : fins) nplanes_fs += in.kind == kFsVary ? 12 : 0;
 
@@ -691,7 +711,8 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     else if (s.fs_ir) fsp = own_fs = ip::create(*s.fs_ir);
     if (!vsp || ip::info(vsp).stage != shader::Stage::kVertex) return false;
     if (fsp && ip::info(fsp).stage != shader::Stage::kFragment) return false;
-    if (!setup_targets()) return true; // nothing observable to draw
+    raster_on = setup_targets() && !(s.rs.flags & abi::kPipeRsDiscard);
+    if (!raster_on && !s.so.nbuf) return true; // nothing observable to draw
 
     const pipe::Raster& rs = s.rs;
     ncd = static_cast<uint32_t>(__builtin_popcount(rs.clip_mask));
@@ -708,7 +729,8 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     const float lim = 2.0f * kMaxDim;
     const float vx = fm::clamp(v.x, -lim, lim), vy = fm::clamp(v.y, -lim, lim);
     const float vw = fm::clamp(v.w, 0.0f, lim), vh = fm::clamp(v.h, -lim, lim);
-    if (!(vw > 0.0f) || vh == 0.0f || fm::isnan(vh)) return true;
+    if (!(vw > 0.0f) || vh == 0.0f || fm::isnan(vh)) raster_on = false;
+    if (!raster_on && !s.so.nbuf) return true;
     sx = vw * 0.5f, cx = vx + sx, sy = vh * 0.5f, cy = vy + sy;
     const float zn = fm::clamp(v.znear, 0.0f, 1.0f), zf = fm::clamp(v.zfar, 0.0f, 1.0f);
     sz = half_z ? zf - zn : (zf - zn) * 0.5f, cz = half_z ? zn : zn + sz;
@@ -748,7 +770,8 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         fs_derivs = fi.derivs;
         for (uint32_t o = 0; o < fi.outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kDepth) depth_out = o;
-        early = ds_on && depth_out == kNone && (!fi.kills || fi.early_depth);
+            else if (ip::output(fsp, o).sem == Sem::kColor && !ip::output(fsp, o).index) color0 = o;
+        early = ds_on && depth_out == kNone && ((!fi.kills && ms_alpha < 0.0f) || fi.early_depth);
         count_early = early && fi.early_depth;
         for (const FsIn& in : fins) {
             ip::Reg* r = fsm.in(in.reg);
@@ -799,8 +822,8 @@ uint64_t Ctx::outcode(const Vtx* v) const {
 
 void Ctx::to_window(Vtx* v) const {
     const float iw = 1.0f / v->clip[3];
-    v->win[0] = fm::clamp(cx + v->clip[0] * iw * sx, -kCoordClamp, kCoordClamp);
-    v->win[1] = fm::clamp(cy + v->clip[1] * iw * sy, -kCoordClamp, kCoordClamp);
+    v->win[0] = fm::clamp(cx - msx + v->clip[0] * iw * sx, -kCoordClamp, kCoordClamp);
+    v->win[1] = fm::clamp(cy - msy + v->clip[1] * iw * sy, -kCoordClamp, kCoordClamp);
     v->win[2] = cz + v->clip[2] * iw * sz;
     v->win[3] = iw;
 }
@@ -851,6 +874,12 @@ void Ctx::shade(const int32_t* slots, const uint32_t* vids, uint32_t n) {
                     if (o.dst[c] != kNone) __builtin_memcpy(at + o.dst[c], &r.v[c][l], 4); // raw bits: flat integers
             }
         }
+        uint32_t w = cap_off;
+        for (const Capture& c : caps)
+            for (uint32_t k = 0; k < c.d.count; ++k, ++w) {
+                const uint32_t bits = c.reg == kNone ? 0u : vm.out(c.reg)->v[c.d.first + k][l];
+                __builtin_memcpy(at + w, &bits, 4);
+            }
         v->code = (alive >> l & 1) ? outcode(v) : kCodeKilled;
         if (!(v->code & (kCodeKilled | 1ull << kPlaneW))) to_window(v);
     }
@@ -1025,7 +1054,27 @@ Vtx* Ctx::lerp_vtx(const Vtx* a, const Vtx* b, float t) {
 }
 
 // edges: bit k set if the edge from vertex k to the next is a polygon boundary edge
+// Writes the vertices of a primitive to the stream buffers if it fits in all of them; false without rasterization
+bool Ctx::capture(const int32_t* slots, uint32_t n) {
+    const pipe::StreamOut& so = st->so;
+    for (uint32_t b = 0; b < so.nbuf; ++b)
+        so_full |= so.buf[b].mem.vram >= vram_size || so.buf[b].mem.size > vram_size - so.buf[b].mem.vram ||
+                   (uint64_t{so_verts} + n) * so.buf[b].stride > so.buf[b].mem.size;
+    if (!so.nbuf || so_full) return raster_on;
+    for (uint32_t i = 0; i < n; ++i, ++so_verts) {
+        const float* src = attr(vtx(slots[i])) + cap_off;
+        for (const Capture& c : caps) {
+            const pipe::StreamBuffer& b = so.buf[c.d.buffer];
+            __builtin_memcpy(mem_at(vram, b.mem.vram) + uint64_t{so_verts} * b.stride + c.d.offset, src, c.d.count * 4u);
+            src += c.d.count;
+        }
+    }
+    return raster_on;
+}
+
 void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov) {
+    const int32_t so_slots[3] = {i0, i1, i2};
+    if (!capture(so_slots, 3)) return;
     Vtx* v[3] = {vtx(i0), vtx(i1), vtx(i2)};
     const uint64_t co = v[0]->code | v[1]->code | v[2]->code, ca = v[0]->code & v[1]->code & v[2]->code;
     if ((co & kCodeKilled) || ca) return;
@@ -1068,6 +1117,8 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
 }
 
 void Ctx::line_prim(int32_t i0, int32_t i1) {
+    const int32_t so_slots[2] = {i0, i1};
+    if (!capture(so_slots, 2)) return;
     Vtx* a = vtx(i0);
     Vtx* b = vtx(i1);
     const uint64_t co = a->code | b->code;
@@ -1093,6 +1144,7 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
 }
 
 void Ctx::point_prim(int32_t i0) {
+    if (!capture(&i0, 1)) return;
     Vtx* v = vtx(i0);
     const float x = v->clip[0], y = v->clip[1], w = v->clip[3];
     if (v->code & (kCodeKilled | 0x70 | ~0xffull)) return; // near, far, w and user planes
@@ -1445,6 +1497,9 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
         }
     }
     mask &= fsm.run(fs_derivs ? ip::kAllLanes : mask, true);
+    if (ms_alpha >= 0.0f && color0 != kNone)
+        for (uint32_t l = 0; l < 4; ++l)
+            if (!(f(fsm.out(color0)->v[3][l]) >= ms_alpha)) mask &= ~(1u << l);
     if (!mask) return;
     if (depth_out != kNone) {
         const ip::Reg& d = *fsm.out(depth_out);
@@ -1461,6 +1516,9 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
             ip::Reg& c = *fsm.out(rt[i].out);
             for (uint32_t l = 0; l < 4; ++l) c.v[3][l] = u(f(c.v[3][l]) * aa_cov[l]);
         }
+    if (st->ms.alpha_to_one)
+        for (uint32_t i = 0; i < nrt; ++i)
+            for (uint32_t l = 0; l < 4; ++l) fsm.out(rt[i].out)->v[3][l] = u(1.0f);
     for (uint32_t i = 0; i < nrt; ++i) {
         const Rt& r = rt[i];
         uint8_t* px[4] = {};
@@ -1555,14 +1613,16 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
-                 abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
-                 abi::kPipeFeatTexCubeArray;
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
+                 abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
+                 abi::kPipeFeatCubeFaces;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = pipe::kMaxUnits, c.max_targets = pipe::kMaxTargets;
     c.max_attribs = pipe::kMaxAttribs, c.max_varyings = 32, c.max_cbuf_vec4s = 4096;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
     c.max_point_size = c.max_line_width = fm::bits(kMaxWide);
     c.point_size_gran = c.line_width_gran = fm::bits(0.125f); // continuous coverage; a conservative step
+    c.sample_counts = 1 | 2 | 4 | 8 | 16;
     c.max_texel_buffer = 1u << 27; // byte offsets of 16-byte texels stay below 2^31
 }
 
@@ -1584,13 +1644,40 @@ void sw_shader_destroy(pipe::Shader* sh) {
     usr::free(s);
 }
 
-bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples) {
-    if (!draw.count || !draw.instances) return true;
+namespace {
+bool draw_pass(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples,
+               float msx, float msy, float alpha) {
     Ctx* c = gpu::make<Ctx>();
     if (!c) return false;
-    c->samples = samples;
+    c->samples = samples, c->msx = msx, c->msy = msy, c->ms_alpha = alpha;
     const bool ok = c->setup(vram, vram_size, st, draw);
     gpu::destroy(c);
+    return ok;
+}
+} // namespace
+
+bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples) {
+    if (!draw.count || !draw.instances) return true;
+    const uint32_t n = pipe::target_samples(st);
+    const uint32_t all = n < 32 ? (1u << n) - 1 : ~0u, mask = st.ms.mask & all;
+    if (n == 1 && mask && !st.ms.alpha_to_coverage) return draw_pass(vram, vram_size, st, draw, samples, 0, 0, -1);
+    // One pass per sample: fragments are shaded at its position
+    pipe::State* s = gpu::make<pipe::State>();
+    if (!s) return false;
+    *s = st;
+    const float(*pos)[2] = pipe::sample_positions(n);
+    const bool ms = st.rs.flags & abi::kPipeRsMultisample;
+    bool ok = true;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        for (uint32_t k = 0; k < st.ncolor; ++k) s->color[k] = pipe::sample_plane(st.color[k], i);
+        s->zs = pipe::sample_plane(st.zs, i);
+        if (!(mask >> i & 1)) s->rs.flags |= abi::kPipeRsDiscard;
+        else s->rs.flags = st.rs.flags;
+        const float alpha = st.ms.alpha_to_coverage ? (static_cast<float>(i) + 0.5f) / static_cast<float>(n) : -1.0f;
+        ok = draw_pass(vram, vram_size, *s, draw, samples, ms ? pos[i][0] - 0.5f : 0, ms ? pos[i][1] - 0.5f : 0, alpha);
+        s->so.nbuf = 0; // vertices are captured once
+    }
+    gpu::destroy(s);
     return ok;
 }
 
@@ -1707,6 +1794,14 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     const uint32_t dbpp = pipe::fmt_info(dst.fmt).bytes, sbpp = pipe::fmt_info(src.fmt).bytes;
     const bool color = b.mask & abi::kPipeBlitColor;
     const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    if (dst.samples > 1) {
+        for (uint32_t i = 0; i < dst.samples; ++i)
+            if (!sw_pipe_blit_region(vram, vram_size, pipe::sample_plane(dst, i), pipe::sample_plane(src, src.samples > 1 ? i : 0), b))
+                return false;
+        return true;
+    }
+    // Resolve: the average of the samples, or sample 0 of depth, stencil and integers
+    const uint32_t ns = zs || pipe::fmt_is_integer(src.fmt) ? 1 : src.samples;
     int32_t dw, dh, sw, sh;
     if (color == zs || !surface_extent(dst, vram_size, dbpp, dw, dh) || !surface_extent(src, vram_size, sbpp, sw, sh))
         return false;
@@ -1732,7 +1827,7 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     const UnpackFn unpack = color ? unpack_fn(src.fmt) : nullptr;
     float probe[4] = {};
     uint8_t tmp[16];
-    const bool raw = dst.fmt == src.fmt && !linear;
+    const bool raw = dst.fmt == src.fmt && !linear && ns == 1;
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;
@@ -1795,6 +1890,12 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                     }
                 } else {
                     unpack(s, c);
+                    for (uint32_t i = 1; i < ns; ++i) {
+                        float o[4];
+                        unpack(s + i * src.sample_stride, o);
+                        for (int k = 0; k < 4; ++k) c[k] += o[k];
+                    }
+                    for (int k = 0; k < 4 && ns > 1; ++k) c[k] /= static_cast<float>(ns);
                 }
                 pack_any(dst.fmt, c, d);
             }
@@ -1804,6 +1905,18 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
 }
 
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear) {
+    if (const uint32_t n = pipe::target_samples(st); n > 1) {
+        pipe::State* s = gpu::make<pipe::State>();
+        bool ok = s != nullptr;
+        if (ok) *s = st;
+        for (uint32_t i = 0; i < n && ok; ++i) {
+            for (uint32_t k = 0; k < st.ncolor; ++k) s->color[k] = pipe::sample_plane(st.color[k], i);
+            s->zs = pipe::sample_plane(st.zs, i);
+            ok = sw_pipe_clear(vram, vram_size, *s, clear);
+        }
+        gpu::destroy(s);
+        return ok;
+    }
     const bool nomask = clear.mask & abi::kPipeClearNoMasks;
     if (clear.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0; i < st.ncolor && i < pipe::kMaxTargets; ++i) {

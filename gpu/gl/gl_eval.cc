@@ -240,54 +240,66 @@ int glint::eval_state(GLenum pname, GLfloat* p) {
 }
 
 void glMap1f(GLenum target, GLfloat u1, GLfloat u2, GLint stride, GLint order, const GLfloat* points) {
+    if (core_rejects()) return;
     map_define<GLfloat>(false, target, u1, u2, stride, order, 0.0f, 1.0f, 0, 1, points);
 }
 void glMap1d(GLenum target, GLdouble u1, GLdouble u2, GLint stride, GLint order, const GLdouble* points) {
+    if (core_rejects()) return;
     map_define<GLdouble>(false, target, u1, u2, stride, order, 0.0, 1.0, 0, 1, points);
 }
 void glMap2f(GLenum target, GLfloat u1, GLfloat u2, GLint ustride, GLint uorder, GLfloat v1, GLfloat v2,
              GLint vstride, GLint vorder, const GLfloat* points) {
+    if (core_rejects()) return;
     map_define<GLfloat>(true, target, u1, u2, ustride, uorder, v1, v2, vstride, vorder, points);
 }
 void glMap2d(GLenum target, GLdouble u1, GLdouble u2, GLint ustride, GLint uorder, GLdouble v1, GLdouble v2,
              GLint vstride, GLint vorder, const GLdouble* points) {
+    if (core_rejects()) return;
     map_define<GLdouble>(true, target, u1, u2, ustride, uorder, v1, v2, vstride, vorder, points);
 }
-void glGetMapfv(GLenum target, GLenum query, GLfloat* v) { get_map(target, query, v); }
-void glGetMapdv(GLenum target, GLenum query, GLdouble* v) { get_map(target, query, v); }
-void glGetMapiv(GLenum target, GLenum query, GLint* v) { get_map(target, query, v); }
+void glGetMapfv(GLenum target, GLenum query, GLfloat* v) { if (core_rejects()) return; get_map(target, query, v); }
+void glGetMapdv(GLenum target, GLenum query, GLdouble* v) { if (core_rejects()) return; get_map(target, query, v); }
+void glGetMapiv(GLenum target, GLenum query, GLint* v) { if (core_rejects()) return; get_map(target, query, v); }
 
 void glEvalCoord1f(GLfloat u) {
+    if (core_rejects()) return;
     if (!dl_compile_attr([=] { glEvalCoord1f(u); })) eval_coord(false, u, 0.0f);
 }
 void glEvalCoord1d(GLdouble u) { glEvalCoord1f(static_cast<GLfloat>(u)); }
 void glEvalCoord1fv(const GLfloat* u) { if (u) glEvalCoord1f(u[0]); }
 void glEvalCoord1dv(const GLdouble* u) { if (u) glEvalCoord1f(static_cast<GLfloat>(u[0])); }
 void glEvalCoord2f(GLfloat u, GLfloat v) {
+    if (core_rejects()) return;
     if (!dl_compile_attr([=] { glEvalCoord2f(u, v); })) eval_coord(true, u, v);
 }
 void glEvalCoord2d(GLdouble u, GLdouble v) { glEvalCoord2f(static_cast<GLfloat>(u), static_cast<GLfloat>(v)); }
 void glEvalCoord2fv(const GLfloat* u) { if (u) glEvalCoord2f(u[0], u[1]); }
 void glEvalCoord2dv(const GLdouble* u) { if (u) glEvalCoord2f(static_cast<GLfloat>(u[0]), static_cast<GLfloat>(u[1])); }
 void glEvalPoint1(GLint i) {
+    if (core_rejects()) return;
     if (!dl_compile_attr([=] { glEvalPoint1(i); })) eval_point1(i);
 }
 void glEvalPoint2(GLint i, GLint j) {
+    if (core_rejects()) return;
     if (!dl_compile_attr([=] { glEvalPoint2(i, j); })) eval_point2(i, j);
 }
 
-void glMapGrid1f(GLint un, GLfloat u1, GLfloat u2) { map_grid1(un, u1, u2); }
+void glMapGrid1f(GLint un, GLfloat u1, GLfloat u2) { if (core_rejects()) return; map_grid1(un, u1, u2); }
 void glMapGrid1d(GLint un, GLdouble u1, GLdouble u2) {
+    if (core_rejects()) return;
     map_grid1(un, static_cast<float>(u1), static_cast<float>(u2));
 }
 void glMapGrid2f(GLint un, GLfloat u1, GLfloat u2, GLint vn, GLfloat v1, GLfloat v2) {
+    if (core_rejects()) return;
     map_grid2(un, u1, u2, vn, v1, v2);
 }
 void glMapGrid2d(GLint un, GLdouble u1, GLdouble u2, GLint vn, GLdouble v1, GLdouble v2) {
+    if (core_rejects()) return;
     map_grid2(un, static_cast<float>(u1), static_cast<float>(u2), vn, static_cast<float>(v1), static_cast<float>(v2));
 }
 
 void glEvalMesh1(GLenum mode, GLint i1, GLint i2) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glEvalMesh1(mode, i1, i2); })) return;
     if (mode != GL_POINT && mode != GL_LINE) return set_err(GL_INVALID_ENUM);
     glBegin(mode == GL_POINT ? GL_POINTS : GL_LINE_STRIP);
@@ -296,6 +308,7 @@ void glEvalMesh1(GLenum mode, GLint i1, GLint i2) {
 }
 
 void glEvalMesh2(GLenum mode, GLint i1, GLint i2, GLint j1, GLint j2) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glEvalMesh2(mode, i1, i2, j1, j2); })) return;
     if (mode == GL_FILL) {
         for (GLint j = j1; j < j2; ++j) {

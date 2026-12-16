@@ -30,7 +30,7 @@ constexpr Punct kPuncts[] = {
     {"+", T::kPlus},        {"-", T::kMinus},       {"*", T::kStar},       {"/", T::kSlash},
     {"%", T::kPercent},     {"<", T::kLt},          {">", T::kGt},         {"!", T::kBang},
     {"~", T::kTilde},       {"&", T::kAmp},         {"|", T::kPipe},       {"^", T::kCaret},
-    {"=", T::kAssign},      {"#", T::kHash},
+    {"=", T::kAssign},      {"##", T::kPaste},      {"#", T::kHash},
 };
 
 struct Kw {
@@ -39,7 +39,8 @@ struct Kw {
     uint8_t avail; // 0 = all; kAv* restrictions
 };
 constexpr uint8_t kKw120Es = 8; // 1.20 or ES
-constexpr uint8_t kKwEs = 16;    // ES; desktop GLSL 1.10 identifiers, 1.20 reserved words
+constexpr uint8_t kKwEs = 16;    // ES and 1.30; desktop GLSL 1.10 identifiers, 1.20 reserved words
+constexpr uint8_t kKw130 = 32;   // 1.30
 constexpr Kw kKws[] = {
     {"attribute", T::kAttribute, 0}, {"const", T::kConst, 0},       {"uniform", T::kUniform, 0},
     {"varying", T::kVarying, 0},     {"centroid", T::kCentroid, kAv120}, {"invariant", T::kInvariant, kKw120Es},
@@ -50,6 +51,8 @@ constexpr Kw kKws[] = {
     {"discard", T::kDiscard, 0},     {"return", T::kReturn, 0},     {"struct", T::kStruct, 0},
     {"void", T::kVoid, 0},           {"precision", T::kPrecision, kKwEs}, {"lowp", T::kLowp, kKwEs},
     {"mediump", T::kMediump, kKwEs}, {"highp", T::kHighp, kKwEs},
+    {"flat", T::kFlat, kKw130},      {"smooth", T::kSmooth, kKw130}, {"noperspective", T::kNoPerspective, kKw130},
+    {"switch", T::kSwitch, kKw130},  {"case", T::kCase, kKw130},    {"default", T::kDefault, kKw130},
 };
 constexpr const char* kReservedWords[] = {
     "asm",    "class",  "union",  "enum",   "typedef", "template", "this",   "packed",    "goto",
@@ -58,8 +61,18 @@ constexpr const char* kReservedWords[] = {
     "hvec2",  "hvec3",  "hvec4",  "dvec2",  "dvec3",  "dvec4",  "fvec2",  "fvec3",   "fvec4",
     "sampler3DRect", "sizeof", "cast", "namespace", "using",
 };
+constexpr const char* kReserved130[] = {
+    "common", "partition", "active", "superp", "filter", "row_major", "samplerBuffer",
+    "image1D", "image2D", "image3D", "imageCube", "iimage1D", "iimage2D", "iimage3D", "iimageCube",
+    "uimage1D", "uimage2D", "uimage3D", "uimageCube", "image1DArray", "image2DArray", "iimage1DArray", "iimage2DArray",
+    "uimage1DArray", "uimage2DArray", "image1DShadow", "image2DShadow", "image1DArrayShadow", "image2DArrayShadow",
+    "imageBuffer", "iimageBuffer", "uimageBuffer",
+};
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
-                                     "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_explicit_attrib_location"};
+                                     "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod",
+                                     "GL_ARB_explicit_attrib_location", "GL_ARB_texture_multisample",
+                                     "GL_ARB_uniform_buffer_object", "GL_ARB_fragment_coord_conventions", "GL_ARB_compatibility"};
+static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
     Shader& sh;
@@ -166,6 +179,7 @@ bool Lexer::number(Token& t) {
         }
     }
     if (overflow) error(l, c, "integer constant overflow");
+    if (t.kind == T::kIntLit && i < n && (s[i] == 'u' || s[i] == 'U')) t.flags |= kTokUint, adv();
     if (i < n && is_alnum(s[i])) {
         error(l, c, "invalid suffix on numeric constant");
         while (i < n && is_alnum(s[i])) adv();
@@ -237,6 +251,7 @@ bool Lexer::run(Vec<Token>& out) {
             }
             if (t.kind == T::kOther) t.val = static_cast<uint8_t>(ch), adv();
         }
+        t.len = static_cast<uint32_t>(i) - t.off;
         out.push(t);
     }
     Token e;
@@ -247,7 +262,7 @@ bool Lexer::run(Vec<Token>& out) {
 
 struct Macro {
     uint32_t name = 0;
-    bool func = false, defined = false, predef = false;
+    bool func = false, defined = false, predef = false, paste = false;
     uint8_t dynamic = 0; // 1 __LINE__, 2 __FILE__
     uint32_t nparams = 0, params = 0, body = 0, nbody = 0;
     int32_t disabled = 0;
@@ -341,11 +356,16 @@ struct Pp {
     void do_if(const Token* t, size_t n);
     void do_version(const Token* t, size_t n);
     void do_extension(const Token* t, size_t n);
+    bool in_version(uint32_t id) const;
     void do_line(const Token* t, size_t n);
     bool eval_expr(const Token* t, size_t n, int32_t& v);
     void expand(const Token* t, size_t n, Vec<Token>& out);
     void emit(const Token& t, Vec<Token>& out);
     void init_keywords();
+    bool v130() const { return !sh.es && sh.version >= 130; }
+    void spell(const Token& t, Str& s) const;
+    bool join(Token& a, const Token& b, const Token& at);
+    bool paste(const Macro& m, const Vec<Token>* const* args, const Vec<uint32_t>* const* bounds, const Token& at, Vec<Token>& out);
 };
 
 bool Exp::fetch(Token& t) {
@@ -407,6 +427,8 @@ bool Exp::next(Token& t) {
         const uint32_t mid = pp.macro_of[t.val];
         Vec<Token> args;      // expanded arguments, concatenated
         Vec<uint32_t> bounds; // start of each argument in args
+        Vec<Token> raw;       // arguments as written, the operands of ##
+        Vec<uint32_t> rbounds;
         if (pp.macros[mid].func) {
             if (!peek_lparen()) return true;
             Token u;
@@ -417,7 +439,8 @@ bool Exp::next(Token& t) {
             int depth = 0;
             bool closed = false;
             auto finish_arg = [&]() {
-                bounds.push(static_cast<uint32_t>(args.size()));
+                bounds.push(static_cast<uint32_t>(args.size())), rbounds.push(static_cast<uint32_t>(raw.size()));
+                raw.append(cur.data(), cur.size());
                 Exp sub(pp);
                 sub.src = cur.data(), sub.n = cur.size();
                 Token e;
@@ -463,6 +486,15 @@ bool Exp::next(Token& t) {
         Token end;
         end.kind = T::kEndMacro, end.val = mid;
         stack.push(end);
+        if (m.paste) {
+            const Vec<Token>* av[2] = {&raw, &args};
+            const Vec<uint32_t>* bv[2] = {&rbounds, &bounds};
+            Vec<Token> rep;
+            if (!pp.paste(m, av, bv, t, rep)) return false;
+            for (size_t k = rep.size(); k-- > 0;) stack.push(rep[k]);
+            ++pp.macros[mid].disabled;
+            continue;
+        }
         for (uint32_t k = m.nbody; k-- > 0;) {
             Token b = pp.bodies[m.body + k];
             if (b.flags & kTokParam) {
@@ -490,6 +522,68 @@ bool Exp::next(Token& t) {
     }
 }
 
+void Pp::spell(const Token& t, Str& s) const {
+    if (t.text != kNone) s << sh.names.str(t.text);
+    else if (t.kind == T::kIdent) s << sh.names.str(t.val);
+    else if (t.len) s.put(src + t.off, t.len);
+    else s << t.val; // value of a predefined macro
+}
+
+// a ## b: the concatenated spelling must form one token
+bool Pp::join(Token& a, const Token& b, const Token& at) {
+    Str s;
+    spell(a, s), spell(b, s);
+    Lexer lx{sh, s.v.data(), s.v.size()};
+    lx.line = at.line, lx.col = at.col;
+    Vec<Token> r;
+    if (!lx.run(r) || r.size() != 2) {
+        Str m;
+        m << "pasting forms '" << s.c_str() << "', which is not a valid token";
+        error(at, m.c_str());
+        return false;
+    }
+    const uint8_t space = a.flags & kTokSpace;
+    a = r[0];
+    a.flags = static_cast<uint8_t>((a.flags & kTokUint) | space);
+    a.len = 0, a.text = sh.names.intern(s.v.data(), s.v.size());
+    a.line = at.line, a.col = at.col;
+    return a.text != kNoSlot;
+}
+
+// Replacement list of a macro with ## operators. args/bounds [0] hold the arguments as written, the form ## uses,
+// [1] the expanded ones.
+bool Pp::paste(const Macro& m, const Vec<Token>* const* args, const Vec<uint32_t>* const* bounds, const Token& at, Vec<Token>& out) {
+    bool empty = true; // the operand to the left of a following ## has no tokens
+    for (uint32_t k = 0; k < m.nbody; ++k) {
+        const bool op = bodies[m.body + k].kind == T::kPaste;
+        if (op) ++k;
+        const Token b = bodies[m.body + k];
+        const bool raw_arg = op || (k + 1 < m.nbody && bodies[m.body + k + 1].kind == T::kPaste);
+        const Token* p = &b;
+        uint32_t n = 1;
+        if (b.flags & kTokParam) {
+            const Vec<Token>& a = *args[!raw_arg];
+            const Vec<uint32_t>& bd = *bounds[!raw_arg];
+            const uint32_t st = bd[b.val], en = b.val + 1 < bd.size() ? bd[b.val + 1] : static_cast<uint32_t>(a.size());
+            p = a.data() + st, n = en - st;
+        }
+        expanded += n;
+        if (expanded > kMaxExpandTokens) {
+            error(at, "macro expansion token limit exceeded");
+            return false;
+        }
+        uint32_t i = 0;
+        if (op && !empty && n && !join(out.back(), p[i++], at)) return false;
+        for (; i < n; ++i) {
+            Token x = p[i];
+            x.line = at.line, x.col = at.col;
+            out.push(x);
+        }
+        empty = (!op || empty) && !n;
+    }
+    return !out.failed();
+}
+
 void Pp::init_keywords() {
     auto set = [&](const char* s, uint16_t v) {
         const uint32_t id = name(s);
@@ -497,23 +591,26 @@ void Pp::init_keywords() {
         if (id >= kw_of.size()) kw_of.resize(id + 1);
         if (id < kw_of.size()) kw_of[id] = v;
     };
-    const bool es = sh.es, v120 = !es && sh.version >= 120;
+    const bool es = sh.es, v120 = !es && sh.version >= 120, v13 = v130(), v14 = sh.v140();
+    for (const char* r : kReservedWords) set(r, static_cast<uint16_t>(T::kReserved));
+    if (v13)
+        for (const char* r : kReserved130) set(r, static_cast<uint16_t>(T::kReserved));
     for (const Kw& k : kKws) {
         if (k.avail == kAv120 && !v120) continue;
         if (k.avail == kKw120Es && !v120 && !es) continue;
-        if (k.avail == kKwEs && !es) {
+        if (k.avail == kKw130 && !v13) continue;
+        if (k.avail == kKwEs && !es && !v13) {
             if (v120) set(k.s, static_cast<uint16_t>(T::kReserved));
             continue;
         }
         set(k.s, static_cast<uint16_t>(k.t));
     }
-    for (const char* r : kReservedWords) set(r, static_cast<uint16_t>(T::kReserved));
     layout_id = sh.es ? kNoSlot : name("layout");
     for (uint32_t k = 0; k < kNumTypeKws; ++k) {
         const uint8_t av = kTypeKws[k].avail;
-        const bool ok_ = es ? (av & kAvEs) : ((av & kAvDesktop) && (!(av & kAv120) || v120));
+        const bool ok_ = es ? (av & kAvEs) : ((av & kAvDesktop) && (!(av & kAv120) || v120) && (!(av & kAv130) || v13) && (!(av & kAv140) || v14));
         if (ok_) set(kTypeKws[k].name, static_cast<uint16_t>(static_cast<uint16_t>(T::kTypeName) | k << 8));
-        else if (es) set(kTypeKws[k].name, static_cast<uint16_t>(T::kReserved));
+        else if (es && !(av & (kAv130 | kAv140))) set(kTypeKws[k].name, static_cast<uint16_t>(T::kReserved));
     }
 }
 
@@ -525,18 +622,26 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
         const T kind = static_cast<T>(k & 0xff);
         const Type ty = kind == T::kTypeName ? kTypeKws[k >> 8].type : Type{};
         const bool rect = ty.base == Base::kSampler && (ty.samp == Samp::k2DRect || ty.samp == Samp::k2DRectShadow);
-        const bool arr = ty.base == Base::kSampler && ty.samp >= Samp::k1DArray;
-        if ((!rect || ext[kExtTexRect]) && (!arr || ext[kExtTexArray])) {
+        const bool ms = ty.base == Base::kSampler && (ty.samp == Samp::k2DMS || ty.samp == Samp::k2DMSArray);
+        const bool arr = ty.base == Base::kSampler && ty.samp >= Samp::k1DArray && ty.samp <= Samp::k2DArrayShadow;
+        if ((!rect || ext[kExtTexRect]) && (!ms || ext[kExtTexMs]) && (!arr || ext[kExtTexArray] || v130())) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
     }
     // GL_ARB_explicit_attrib_location: 'layout' and global 'in' / 'out' from the #extension on
-    if (ext[kExtExplicitAttribLoc]) {
-        if (t.kind == T::kIdent && t.val == layout_id) t.kind = T::kLayout;
+    if ((ext[kExtExplicitAttribLoc] || ext[kExtUbo] || ext[kExtFragCoord]) && t.kind == T::kIdent && t.val == layout_id) t.kind = T::kLayout;
+    if (ext[kExtExplicitAttribLoc] || ext[kExtFragCoord]) {
         if (t.kind == T::kIn || t.kind == T::kOut) t.flags |= kTokIo;
     }
-    if (t.kind == T::kHash) {
+    if (t.flags & kTokUint) {
+        if (!v130()) {
+            error(t, "unsigned integer constants require GLSL 1.30");
+            return;
+        }
+        t.kind = T::kUintLit;
+    }
+    if (t.kind == T::kHash || t.kind == T::kPaste) {
         error(t, "unexpected '#'");
         return;
     }
@@ -568,7 +673,10 @@ struct Eval {
     }
     int32_t primary(bool ev) {
         const T k = peek();
-        if (k == T::kIntLit) return static_cast<int32_t>(t[i++].val);
+        if (k == T::kIntLit) {
+            if ((t[i].flags & kTokUint) && !pp.v130()) fail("unsigned integer constants require GLSL 1.30");
+            return static_cast<int32_t>(t[i++].val);
+        }
         if (k == T::kLParen) {
             ++i;
             const int32_t v = cond(ev);
@@ -583,6 +691,12 @@ struct Eval {
             if (k == T::kTilde) return static_cast<int32_t>(~v);
             if (k == T::kBang) return v == 0;
             return static_cast<int32_t>(v);
+        }
+        if (k == T::kIdent && pp.v130()) {
+            // An error by GLSL 1.30 section 3.3, zero in C and in every implementation shaders were written for
+            if (ev) pp.warn(t[i], "undefined macro in preprocessor expression");
+            ++i;
+            return 0;
         }
         if (k == T::kIdent) {
             Str s;
@@ -751,9 +865,20 @@ void Pp::do_define(const Token* t, size_t n) {
     for (; k < n; ++k) {
         Token b = t[k];
         b.flags &= static_cast<uint8_t>(~kTokBol);
-        if (b.kind == T::kHash) {
-            error(b, "'#' and '##' operators are not supported in GLSL");
+        if (b.kind == T::kHash || (b.kind == T::kPaste && !v130())) {
+            error(b, b.kind == T::kHash ? "the '#' operator is not supported in GLSL" : "the '##' operator requires GLSL 1.30");
             return;
+        }
+        if (b.kind == T::kPaste) {
+            m.paste = true;
+            if (bodies.size() == m.body || k + 1 == n) {
+                error(b, "'##' cannot be at either end of a macro body");
+                return;
+            }
+            if (t[k + 1].kind == T::kPaste) {
+                error(b, "'##' needs a token on both sides");
+                return;
+            }
         }
         if (b.kind == T::kIdent)
             for (uint32_t p = 0; p < ps.size(); ++p)
@@ -794,7 +919,7 @@ void Pp::do_version(const Token* t, size_t n) {
     const uint32_t v = t[0].val;
     if (v == 100) {
         sh.es = true;
-    } else if ((v == 110 || v == 120) && !sh.opt.es) {
+    } else if ((v == 110 || v == 120 || v == 130 || v == 140) && v <= sh.opt.max_version && !sh.opt.es) {
         sh.es = false;
     } else {
         Str s;
@@ -805,6 +930,9 @@ void Pp::do_version(const Token* t, size_t n) {
     sh.version = static_cast<uint16_t>(v);
     version_set = true;
 }
+
+// Extensions whose features are part of the shader's version
+bool Pp::in_version(uint32_t id) const { return sh.v140() && (id == kExtUbo || id == kExtTexRect || id == kExtInstanced); }
 
 void Pp::do_extension(const Token* t, size_t n) {
     if (n != 3 || t[0].kind != T::kIdent || t[1].kind != T::kColon || t[2].kind != T::kIdent) {
@@ -821,20 +949,22 @@ void Pp::do_extension(const Token* t, size_t n) {
     if (str_eq(nm, "all")) {
         if (req || en) error(t[2], "extension 'all' only accepts 'warn' or 'disable'");
         else
-            for (uint32_t& e : ext) e = warn_;
+            for (uint32_t i = 0; i < kNumExt; ++i) ext[i] = warn_ || in_version(i);
         return;
     }
     const uint32_t id = ext_id(nm);
     if (id == kNone || (id == kExtDerivatives && !sh.es) ||
-        ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc) && sh.es) ||
-        (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array))) {
+        ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc || id == kExtFragCoord) && sh.es) ||
+        (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
+        (id == kExtTexLod && (sh.es || !sh.opt.texture_lod)) || (id == kExtTexMs && (sh.es || !sh.opt.texture_ms)) ||
+        (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks)) || (id == kExtCompat && (sh.es || !sh.opt.compat || sh.opt.max_version < 140))) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
         else if (!dis) warn(t[0], s.c_str());
         return;
     }
-    ext[id] = !dis;
+    if (!dis || !in_version(id)) ext[id] = !dis;
 }
 
 void Pp::do_line(const Token* t, size_t n) {
@@ -988,6 +1118,7 @@ bool Pp::run(Vec<Token>& out) {
         }
         break;
     }
+    for (uint32_t i = 0; i < kNumExt; ++i) ext[i] |= in_version(i);
     init_keywords();
     predefine("__LINE__", 0, 1);
     predefine("__FILE__", 0, 2);
@@ -998,10 +1129,16 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_OES_standard_derivatives", 1);
     } else {
         predefine("GL_ARB_texture_rectangle", 1);
+        if (sh.opt.compat && sh.opt.max_version >= 140) predefine("GL_ARB_compatibility", 1);
         predefine("GL_ARB_draw_buffers", 1);
         if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1);
         if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);
+        if (sh.opt.texture_ms) predefine("GL_ARB_texture_multisample", 1);
+        if (sh.opt.uniform_blocks) predefine("GL_ARB_uniform_buffer_object", 1);
+        if (sh.opt.texture_lod) predefine("GL_ARB_shader_texture_lod", 1);
+        if (v130()) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
         predefine("GL_ARB_explicit_attrib_location", 1);
+        predefine("GL_ARB_fragment_coord_conventions", 1);
     }
     while (pos < raw.size()) {
         const Token& t = raw[pos];

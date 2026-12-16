@@ -56,6 +56,9 @@ struct HwSurf {
     uint32_t pitch = 0, qpitch = 0;      // bytes, element rows between layers
     uint32_t levels = 1, min_lod = 0;    // sampled: MIP count and base level
     uint32_t lod = 0, layer = 0;         // render target level, first array layer
+    uint32_t samples = 1;
+    bool interleaved = false; // MSFMT_DEPTH_STENCIL
+    uint64_t bytes = 0;                  // extent in memory of multisampled and buffer surfaces
     bool tiled_y = false, integer = false, local = false;
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
 };
@@ -96,7 +99,8 @@ struct DrawSetup {
     gpu::pipe::Viewport vp;
     bool scissor_en = false;
     gpu::pipe::Rect scissor;
-    uint32_t fb_width = 1, fb_height = 1;
+    uint32_t fb_width = 1, fb_height = 1, samples = 1;
+    gpu::pipe::Multisample ms;
     HwSurf tex[gpu::pipe::kStages][eu::kMaxTexUnits];
     gpu::pipe::Sampler samp[gpu::pipe::kStages][eu::kMaxTexUnits];
     HwCbuf cb[gpu::pipe::kStages][gpu::pipe::kMaxCbufs];
@@ -106,6 +110,8 @@ struct DrawSetup {
     uint32_t elem_const[gpu::pipe::kMaxAttribs][4] = {}; // locations without a bound attribute
     HwVb edge;                            // polygon edge flag bytes
     bool edge_flags = false;
+    gpu::pipe::StreamOut so;              // addr of its buffers in so_addr
+    uint64_t so_addr[abi::kPipeMaxStreamBuffers] = {};
     uint64_t ib_addr = 0;
     uint32_t ib_size = 0, ib_bytes = 0;
     bool ib_restart = false;
@@ -124,6 +130,7 @@ struct XeQuery {
     gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
     QuerySlot open;
     bool active = false, counted = false; // counted: a draw stored the begin value
+    bool timer = false;                   // kTimeElapsed: timestamps instead of sample counts
     uint32_t end_seqno = 0; // last work before the end: results become available in submission order
     uint64_t total = 0;
 };
@@ -153,10 +160,11 @@ struct OpenDraws {
     };
     Batch writes, draws;
     bool open = false;
-    uint32_t nrt = 0;
+    uint32_t nrt = 0, samples = 1;
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;
     gpu::Vec<Range> reads;   // textures and buffers
+    gpu::Vec<Range> streams; // stream output buffers
 };
 
 struct Render {
@@ -175,10 +183,12 @@ struct Render {
     uint32_t serial = 0;
     XeShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     XeShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
-             *rect_mono = nullptr;
+             *rect_mono = nullptr, *rect_zs = nullptr;
+    XeShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[2];               // shader scratch memory per stage (VS, PS), grown on demand
     uint32_t scratch_thread[2] = {}; // bytes per thread, a power of two
-    XeQuery* query = nullptr;     // open interval
+    XeQuery* query = nullptr;     // open samples interval
+    uint32_t clock_hz = 0;        // timestamp frequency
     gpu::Vec<QuerySlot> qfree;
     int8_t d16 = -1;              // D16 workaround registers as last programmed (-1 unknown)
     bool ok = false;
@@ -208,6 +218,7 @@ bool scratch_ready(Device& d, const DrawSetup& s);
 // Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4
 // (first: the batch is empty).
 bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first = true);
+inline constexpr uint32_t kMaxTexelBuffer = 1u << 27; // elements, 10 + 14 + 7 bits of depth, height and width
 inline constexpr uint32_t kSurftype1D = 0, kSurftype2D = 1, kSurftype3D = 2, kSurftypeCube = 3, kSurftypeBuffer = 4,
                           kSurftypeNull = 7;
 inline constexpr float kMinPointSize = 1.0f, kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
@@ -225,6 +236,13 @@ bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 Mem driver_alloc(Device& d, uint64_t bytes);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
 bool has_stencil(const gpu::pipe::Surface& zs);
+// One aspect of a surface format: its 3DSTATE_DEPTH_BUFFER format, the UINT view of the tiled texels, and how the packed
+// linear texels hold it (UINT view, channels, channel read for the tiled red).
+struct Aspect {
+    uint32_t hw = 0, bytes = 0, view = 0, linear = 0;
+    uint8_t mask = 0xf, channel = 0;
+};
+bool aspect(gpu::pipe::PipeFmt f, ShadowKind kind, Aspect& o);
 // Depth or stencil buffer of zs for a draw. write: the draw updates it; discard: it overwrites every texel.
 bool zs_target(Device& d, const gpu::pipe::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out);
 bool depth_clear(Device& d, const gpu::pipe::Surface& zs, const gpu::pipe::Rect& r, bool depth, float z,
@@ -245,8 +263,16 @@ bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... wri
 bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
 bool shadows_to_linear(Device& d);                                    // every linear copy current
 
+// render_ms.cc: multisampled surfaces, which only exist in the driver's layout
+uint64_t ms_tex_size(const gpu::pipe::Texture& t); // 0: not multisampled or unsupported
+bool ms_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
+bool ms_target(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
+bool ms_clear_color(Device& d, const gpu::pipe::Surface& s, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
+bool blit_region(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b);
+
 // render_query.cc
 void query_hook(Device& d);
+void timestamp(Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed
 
 // render_rect.cc: internal rectangle draws
 struct CopyRect {
@@ -256,12 +282,27 @@ struct CopyRect {
 };
 bool rect_init(Device& d);
 bool rect_clear_color(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
-bool rect_clear_stencil(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, uint8_t mask, uint8_t v);
+// Depth and stencil written by a draw, all samples; the stencil is kept where smask is 0
+bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stencil, uint8_t smask, uint8_t v,
+                   const gpu::pipe::Rect& r);
 // Rows of packed bytes into linear memory at a GPU address; data stays valid until the call returns
 bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, uint32_t row, uint32_t rows);
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
+// Average of the samples planes of src (single-level array, filterable format); a mirrored axis runs from sr's far edge
+bool rect_resolve(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, uint32_t samples,
+                  const gpu::pipe::Rect& sr, bool mirror_x, bool mirror_y);
+// Copy of one depth or stencil aspect between UINT views whose texels hold 2^dl x 2^dl2 (source: sl) samples a pixel,
+// interleaved in 2x2 pixel blocks
+struct ZsCopy {
+    HwSurf dst, src;
+    gpu::pipe::Rect r;            // destination pixels
+    uint32_t dl[2] = {}, sl[2] = {};
+    int32_t scale[2] = {1, 1}, offset[2] = {}; // source pixel = scale * destination pixel + offset, scale 1 or -1
+    uint8_t mask = 0xf;
+};
+bool rect_copy_zs(Device& d, const ZsCopy& c);
 bool rect_mono(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, uint32_t fg, uint32_t bg, const uint8_t* bits);
 
 // blt.cc

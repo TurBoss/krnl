@@ -7,7 +7,7 @@
 namespace gpu::shader::glsl {
 namespace {
 
-enum EntKind : uint8_t { kEntVar, kEntStruct, kEntFn };
+enum EntKind : uint8_t { kEntVar, kEntStruct, kEntFn, kEntBlock };
 
 struct Ent {
     uint32_t name;
@@ -18,8 +18,12 @@ struct Ent {
 struct Quals {
     Qual q = Qual::kNone;
     bool invariant = false, centroid = false, prec = false, konst = false;
-    bool io = false;                       // 'in' / 'out' storage qualifier (GL_ARB_explicit_attrib_location)
-    uint32_t loc = kNone, index = kNone;   // layout(location = N, index = M)
+    bool io = false;                     // declared with in / out instead of attribute / varying
+    uint16_t interp = 0;                 // kSymFlat, kSymNoPersp or kSymSmooth
+    uint32_t loc = kNone, index = kNone; // layout(location = N, index = M)
+    Packing packing = Packing::kNone;    // layout(std140 / shared / packed)
+    uint8_t major = 0;                   // layout(column_major: 1, row_major: 2)
+    uint8_t coord = 0;                   // layout(origin_upper_left: 1, pixel_center_integer: 2)
 };
 
 struct Parser {
@@ -28,11 +32,15 @@ struct Parser {
     const Vec<Token>& tk;
     const Vec<uint32_t>& ext;
     size_t p = 0, start = 0; // start: first token of the compilation unit
-    uint32_t unit_syms = 0, unit_structs = 0; // symbols and structures of earlier compilation units lie below
+    uint32_t unit_syms = 0, unit_structs = 0, unit_blocks = 0; // those of earlier compilation units lie below
+    Packing def_packing = Packing::kShared; // layout(...) uniform;
+    uint8_t def_major = 1;
+    bool coord_used = false, coord_decl = false; // gl_FragCoord used, and redeclared with the layout qualifiers
+    uint8_t coord = 0;
     bool builtin = false, dead = false, failed = false;
     uint32_t cur_fn = kNone;
     bool saw_return = false; // the function body being parsed has a return statement
-    int loops = 0;
+    int loops = 0, switches = 0;
     uint32_t depth = 0;
     static constexpr uint32_t kMaxDepth = 128;
     struct DepthGuard {
@@ -172,9 +180,10 @@ struct Parser {
     uint32_t cval(uint32_t n, uint32_t i = 0) const { return sh.consts[sh.nodes[n].a + i]; }
     bool erroneous(uint32_t n) const { return ty(n).err(); }
 
+    bool v130() const { return !sh.es && sh.version >= 130; }
     bool allow_conv() const { return !sh.es && sh.version >= 120; }
     bool can_conv(const Type& from, const Type& to) const {
-        return allow_conv() && from.base == Base::kInt && to.base == Base::kFloat && !from.arr() && !to.arr() &&
+        return allow_conv() && from.integer() && to.base == Base::kFloat && !from.arr() && !to.arr() &&
                from.cols == 1 && to.cols == 1 && from.rows == to.rows;
     }
 
@@ -201,6 +210,7 @@ struct Parser {
     uint32_t unary(Uop op, uint32_t a, const Token& at);
     uint32_t binary(Bop op, uint32_t l, uint32_t r, const Token& at);
     Type arith(Bop op, uint32_t& l, uint32_t& r, const Token& at);
+    Type int_arith(Bop op, uint32_t l, uint32_t r, const Token& at);
     uint32_t logical(T op, uint32_t l, uint32_t r, const Token& at);
     uint32_t assign(Bop op, uint32_t l, uint32_t r, const Token& at);
     uint32_t ternary(uint32_t c, uint32_t a, uint32_t b, const Token& at);
@@ -227,7 +237,9 @@ struct Parser {
     bool type_start(size_t k = 0) const;
     bool qual_start() const;
     bool parse_quals(Quals& q);
-    bool parse_layout(Quals& q);
+    bool parse_layout(Quals& q, bool member = false);
+    void uniform_block(const Quals& q);
+    bool block_members(const Quals& q, Vec<Member>& mem);
     Type parse_type(bool& prec, bool allow_array = true);
     Type struct_spec();
     Type array_suffix(Type t);
@@ -236,6 +248,9 @@ struct Parser {
     void external();
     uint32_t declaration(const Quals& q, const Type& t, bool prec, const Token& at);
     uint32_t declarator(const Quals& q, Type t, const Token& name, bool local);
+    void redeclare_builtin(const Quals& q, const Type& t, const Token& name, uint32_t init);
+    void check_io_type(const Quals& q, const Type& t, const Token& name);
+    uint32_t switch_stmt();
     void function(const Type& ret, const Token& name);
     uint32_t statement(bool new_scope = true);
     uint32_t compound(bool new_scope);
@@ -255,6 +270,7 @@ struct Parser {
 uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
     Symbol& s = sh.syms[sid];
     s.flags |= kSymUsed;
+    coord_used |= s.bi == Bi::kFragCoord;
     if (s.qual == Qual::kConst && s.value != kNone) {
         const uint32_t n = node(NK::kConst, s.type, at, s.value);
         return n;
@@ -318,6 +334,17 @@ uint32_t Parser::unary(Uop op, uint32_t a, const Token& at) {
         }
         return fold(node(NK::kUnary, t, at, a, kNone, kNone, kNone, op));
     }
+    if (op == kBitNot) {
+        if (!v130()) {
+            error(at, "operator '~' requires GLSL 1.30");
+            return err_node(at);
+        }
+        if (!t.integer() || t.arr()) {
+            type_error(a, "'~' requires an integer operand, found", t);
+            return err_node(at);
+        }
+        return fold(node(NK::kUnary, t, at, a, kNone, kNone, kNone, op));
+    }
     if (!t.numeric() || t.arr()) {
         type_error(a, "arithmetic unary operator on", t);
         return err_node(at);
@@ -329,15 +356,15 @@ uint32_t Parser::unary(Uop op, uint32_t a, const Token& at) {
 
 // Result type of + - * / after implicit conversion; converts l/r in place
 Type Parser::arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
+    if (op >= kMod) return int_arith(op, l, r, at);
     Type a = ty(l), b = ty(r);
     if (!a.numeric() || !b.numeric() || a.arr() || b.arr()) {
         type_error(l, "invalid operands to arithmetic operator:", a, " and ", &b);
         return err_type();
     }
-    (void)at;
     if (a.base != b.base) {
-        if (a.base == Base::kInt && allow_conv()) l = conv(l, a = a.with(Base::kFloat));
-        else if (b.base == Base::kInt && allow_conv()) r = conv(r, b = b.with(Base::kFloat));
+        if (b.base == Base::kFloat && allow_conv()) l = conv(l, a = a.with(Base::kFloat));
+        else if (a.base == Base::kFloat && allow_conv()) r = conv(r, b = b.with(Base::kFloat));
         else {
             type_error(l, "operand types do not match:", a, " and ", &b);
             return err_type();
@@ -352,6 +379,28 @@ Type Parser::arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
     } else if (a == b) {
         return a;
     }
+    type_error(l, "incompatible operand shapes:", a, " and ", &b);
+    return err_type();
+}
+
+// Result type of % << >> & | ^ (GLSL 1.30 section 5.9): no implicit conversions
+Type Parser::int_arith(Bop op, uint32_t l, uint32_t r, const Token& at) {
+    const Type a = ty(l), b = ty(r);
+    if (!v130()) {
+        error(at, "integer operators '%', '<<', '>>', '&', '|' and '^' require GLSL 1.30");
+        return err_type();
+    }
+    if (!a.integer() || !b.integer() || a.arr() || b.arr()) {
+        type_error(l, "integer operator requires integer operands, found", a, " and ", &b);
+        return err_type();
+    }
+    const bool shift = op == kShl || op == kShr;
+    if (!shift && a.base != b.base) {
+        type_error(l, "operands differ in signedness:", a, " and ", &b);
+        return err_type();
+    }
+    if (a.rows == b.rows || b.scalar()) return a;
+    if (a.scalar() && !shift) return b;
     type_error(l, "incompatible operand shapes:", a, " and ", &b);
     return err_type();
 }
@@ -480,8 +529,8 @@ void Parser::note_index(uint32_t base, uint32_t idx) {
 uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
     if (erroneous(base) || erroneous(idx)) return err_node(at);
     const Type bt = ty(base);
-    if (ty(idx) != mk(Base::kInt)) {
-        type_error(idx, "array index must be an int scalar, found", ty(idx));
+    if (!ty(idx).integer() || !ty(idx).scalar()) {
+        type_error(idx, "array index must be an integer scalar, found", ty(idx));
         return err_node(at);
     }
     Type rt;
@@ -498,6 +547,7 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
         // GLSL 1.10 section 7.6: implicitly sized gl_TexCoord holds at most gl_MaxTextureCoords
         const Node& b = sh.nodes[base];
         if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kTexCoord) size = sh.opt.max_texture_coords;
+        if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kClipDistance) size = sh.opt.max_clip_planes;
         if (v < 0 || (size && static_cast<uint32_t>(v) >= size)) {
             Str m;
             m << "index " << v << " out of range";
@@ -512,6 +562,10 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
         }
         // Desktop GLSL before 1.30 allows non-constant indices into plain sampler arrays (as Mesa)
         const bool samp_dyn = !sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler;
+        if (const Node& b = sh.nodes[base]; b.kind == NK::kVar && sh.syms[b.a].block != kNone && sh.syms[b.a].memb == kNone) {
+            error_n(idx, "uniform block arrays must be indexed with constant expressions");
+            return err_node(at);
+        }
         if (has_sampler(sh, rt) && !samp_dyn) {
             error_n(idx, "sampler arrays must be indexed with constant expressions");
             return err_node(at);
@@ -699,17 +753,25 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     for (const Function& f : sh.fns)
         if (f.name == name && (f.flags & kFnVisible)) return user_call(name, args, at);
     const char* nm = sh.names.str(name);
-    Type at_[4];
-    if (args.size() <= 4)
+    constexpr size_t kMaxArgs = sizeof(BuiltinMatch::params) / sizeof(Type);
+    Type at_[kMaxArgs];
+    if (args.size() <= kMaxArgs)
         for (size_t i = 0; i < args.size(); ++i) at_[i] = ty(args[i]);
     BuiltinMatch bm;
     const char* msg = nullptr;
-    const int r = args.size() <= 4 ? resolve_builtin(sh, nm, at_, static_cast<uint32_t>(args.size()), allow_conv(),
+    const int r = args.size() <= kMaxArgs ? resolve_builtin(sh, nm, at_, static_cast<uint32_t>(args.size()), allow_conv(),
                                                      ext.data(), bm, &msg)
                                    : (is_builtin_fn(nm) ? -1 : 0);
     if (r == 1) {
         for (uint32_t i = 0; i < bm.n; ++i)
             if (bm.conv_mask & (1u << i)) args[i] = conv(args[i], bm.params[i]);
+        if (bm.in == In::kModf && !lvalue(args[1], true, "out parameter")) return err_node(at);
+        if (const uint32_t o = tex_offset_arg(bm.in); o && !is_const(args[o])) {
+            error_n(args[o], "texel offset must be a constant expression");
+            return err_node(at);
+        } else if (o && bm.in != In::kTexelFetchOffset) {
+            sh.flags |= kShTexOffset;
+        }
         const uint32_t n = node(NK::kIntrin, bm.ret, at, kNone, list(args), bm.n, kNone, static_cast<uint8_t>(bm.in));
         // Built-in calls are constant expressions from GLSL 1.20 and ES 1.00 on (section 5.10)
         bool all_const = intrin_const_foldable(bm.in) && (sh.es || sh.version >= 120 || builtin);
@@ -759,14 +821,12 @@ uint32_t Parser::assignment() {
     case T::kSubAssign: op = kSub; break;
     case T::kMulAssign: op = kMul; break;
     case T::kDivAssign: op = kDiv; break;
-    case T::kModAssign: case T::kShlAssign: case T::kShrAssign: case T::kAndAssign: case T::kOrAssign:
-    case T::kXorAssign: {
-        error(cur(), "reserved assignment operator");
-        advance();
-        DepthGuard dg(*this);
-        if (dg.ok) assignment();
-        return err_node(cur());
-    }
+    case T::kModAssign: op = kMod; break;
+    case T::kShlAssign: op = kShl; break;
+    case T::kShrAssign: op = kShr; break;
+    case T::kAndAssign: op = kBitAnd; break;
+    case T::kOrAssign: op = kBitOr; break;
+    case T::kXorAssign: op = kBitXor; break;
     default: return l;
     }
     const Token at = cur();
@@ -829,9 +889,12 @@ uint32_t Parser::binop(int min) {
         case T::kMinus: l = binary(kSub, l, r, at); break;
         case T::kStar: l = binary(kMul, l, r, at); break;
         case T::kSlash: l = binary(kDiv, l, r, at); break;
-        default:
-            error(at, "reserved operator");
-            l = err_node(at);
+        case T::kPercent: l = binary(kMod, l, r, at); break;
+        case T::kShl: l = binary(kShl, l, r, at); break;
+        case T::kShr: l = binary(kShr, l, r, at); break;
+        case T::kAmp: l = binary(kBitAnd, l, r, at); break;
+        case T::kPipe: l = binary(kBitOr, l, r, at); break;
+        default: l = binary(kBitXor, l, r, at); break;
         }
     }
 }
@@ -860,9 +923,7 @@ uint32_t Parser::unary_expr() {
             }
             return a;
         }
-        unary_expr();
-        error(at, "reserved operator '~'");
-        return err_node(at);
+        return unary(kBitNot, unary_expr(), at);
     }
     default: return postfix();
     }
@@ -924,6 +985,7 @@ uint32_t Parser::primary() {
     const Token t = cur();
     switch (t.kind) {
     case T::kIntLit: advance(); return cnode(mk(Base::kInt), &t.val, 1, t);
+    case T::kUintLit: advance(); return cnode(mk(Base::kUint), &t.val, 1, t);
     case T::kFloatLit: advance(); return cnode(mk(Base::kFloat), &t.val, 1, t);
     case T::kTrue:
     case T::kFalse: {
@@ -982,7 +1044,7 @@ uint32_t Parser::primary() {
             return err_node(t);
         }
         if (sh.syms[e->id].bi == Bi::kInstanceId && !ext[kExtInstanced]) {
-            error(t, "gl_InstanceIDARB requires '#extension GL_ARB_draw_instanced'");
+            error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced'");
             return err_node(t);
         }
         return sym_ref(e->id, t);
@@ -1005,7 +1067,7 @@ int32_t Parser::const_int(const char* what) {
         error(at, m.c_str());
         return kBadInt;
     }
-    if (!is_const(n) || ty(n) != mk(Base::kInt)) {
+    if (!is_const(n) || !ty(n).integer() || !ty(n).scalar()) {
         Str m;
         m << what << " must be a constant integer expression";
         error(at, m.c_str());
@@ -1029,23 +1091,50 @@ bool Parser::type_start(size_t k) const {
 bool Parser::qual_start() const {
     switch (cur().kind) {
     case T::kConst: case T::kAttribute: case T::kUniform: case T::kVarying: case T::kCentroid: case T::kInvariant:
-    case T::kLayout:
+    case T::kFlat: case T::kSmooth: case T::kNoPerspective: case T::kIn: case T::kOut: case T::kInout: case T::kLayout:
         return true;
-    case T::kIn: case T::kOut: return (cur().flags & kTokIo) != 0;
     default: return false;
     }
 }
 
-// layout(location = N [, index = M]) of GL_ARB_explicit_attrib_location: integer literals only, followed by 'in' or 'out'
-bool Parser::parse_layout(Quals& q) {
+// Layout qualifier names are not case sensitive
+static bool layout_name(const char* s, const char* name) {
+    for (; *s && *name; ++s, ++name)
+        if ((*s >= 'A' && *s <= 'Z' ? *s + 32 : *s) != *name) return false;
+    return *s == *name;
+}
+
+// layout(location = N [, index = M]) of GL_ARB_explicit_attrib_location: integer literals only, followed by 'in' or 'out';
+// packing and matrix layout of GL_ARB_uniform_buffer_object for uniform blocks, the latter also for a member
+bool Parser::parse_layout(Quals& q, bool member) {
     const Token at = cur();
     advance();
     if (!expect(T::kLParen, "expected '(' after 'layout'")) return false;
     do {
         const Token id = cur();
-        if (!expect(T::kIdent, "expected layout qualifier name")) return false;
+        if (!is(T::kReserved) && !is(T::kIdent)) return expect(T::kIdent, "expected layout qualifier name");
+        advance();
         const char* nm = sh.names.str(id.val);
-        const bool is_loc = str_eq(nm, "location"), is_idx = str_eq(nm, "index");
+        if (ext[kExtUbo]) {
+            constexpr const char* kPack[] = {"shared", "packed", "std140"};
+            constexpr const char* kMajor[] = {"column_major", "row_major"};
+            bool known = false;
+            for (uint8_t k = 0; k < 3; ++k)
+                if (layout_name(nm, kPack[k])) {
+                    q.packing = static_cast<Packing>(k + 1), known = true;
+                    if (member) error(id, "block packing qualifiers are not allowed on block members");
+                }
+            for (uint8_t k = 0; k < 2; ++k)
+                if (layout_name(nm, kMajor[k])) q.major = static_cast<uint8_t>(k + 1), known = true;
+            if (known) continue;
+        }
+        if (ext[kExtFragCoord] && !member) {
+            const uint8_t c = str_eq(nm, "origin_upper_left") ? 1 : str_eq(nm, "pixel_center_integer") ? 2 : 0;
+            q.coord |= c;
+            if (c) continue;
+        }
+        const bool is_loc = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "location");
+        const bool is_idx = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "index");
         if (!is_loc && !is_idx) {
             Str m;
             m << "unknown layout qualifier '" << nm << "'";
@@ -1062,6 +1151,22 @@ bool Parser::parse_layout(Quals& q) {
         (is_loc ? q.loc : q.index) = v.val;
     } while (accept(T::kComma));
     if (!expect(T::kRParen, "expected ')' after layout qualifiers")) return false;
+    const bool blk = q.packing != Packing::kNone || q.major;
+    if (q.coord) {
+        const bool in = is(T::kVarying) || is(T::kIn);
+        if (!in || blk || q.loc != kNone || q.index != kNone) {
+            error(at, "fragment coordinate layout qualifiers only apply to 'in vec4 gl_FragCoord'");
+            return false;
+        }
+        return true;
+    }
+    if (blk) {
+        if (!member && (!is(T::kUniform) || q.loc != kNone || q.index != kNone)) {
+            error(at, "uniform block layout qualifiers must be followed by 'uniform'");
+            return false;
+        }
+        return true;
+    }
     if (q.loc == kNone) {
         error(at, "layout(index) requires a location");
         return false;
@@ -1079,22 +1184,42 @@ bool Parser::parse_layout(Quals& q) {
 
 bool Parser::parse_quals(Quals& q) {
     if (accept(T::kInvariant)) q.invariant = true;
-    if (accept(T::kCentroid)) q.centroid = true;
+    // "noperspective centroid in" and "centroid noperspective in" are both valid (GLSL 1.30 sections 4.3.4 and 4.3.6)
+    for (;;) {
+        const Token t = cur();
+        const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
+        if (!interp && !is(T::kCentroid)) break;
+        if (interp ? q.interp != 0 : q.centroid) {
+            error(t, interp ? "more than one interpolation qualifier" : "duplicate 'centroid' qualifier");
+            return false;
+        }
+        if (interp) q.interp = interp;
+        else q.centroid = true;
+        advance();
+    }
     const Token t = cur();
     const bool vs = sh.stage == Stage::kVertex;
     if (accept(T::kConst)) q.q = Qual::kConst;
     else if (accept(T::kAttribute)) q.q = Qual::kAttribute;
     else if (accept(T::kUniform)) q.q = Qual::kUniform;
     else if (accept(T::kVarying)) q.q = Qual::kVarying;
-    else if ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global()) {
-        // GL_ARB_explicit_attrib_location: vertex 'in' = attribute, 'out' = varying; fragment 'in' = varying, 'out' = output
+    else if ((v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) ||
+             ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global())) {
+        if (is(T::kInout)) {
+            error(t, "'inout' is only allowed for function parameters");
+            return false;
+        }
         const bool in = is(T::kIn);
+        q.io = true, q.q = in ? (vs ? Qual::kAttribute : Qual::kVarying) : vs ? Qual::kVarying : Qual::kFragOut;
         advance();
-        q.io = true;
-        q.q = in ? (vs ? Qual::kAttribute : Qual::kVarying) : (vs ? Qual::kVarying : Qual::kFragOut);
     }
+    if (q.interp && !(q.io && q.q == Qual::kVarying)) {
+        error(t, "interpolation qualifiers require a vertex shader output or fragment shader input");
+        return false;
+    }
+    if (q.invariant && !q.centroid && q.q == Qual::kFragOut) return true;
     if ((q.invariant || q.centroid) && q.q != Qual::kVarying) {
-        error(t, q.centroid ? "'centroid' requires 'varying'" : "'invariant' requires 'varying'");
+        error(t, q.centroid ? "'centroid' requires a varying" : "'invariant' requires a varying or an output");
         return false;
     }
     return true;
@@ -1128,6 +1253,131 @@ Type Parser::array_suffix(Type t) {
     }
     t.array = n;
     return t;
+}
+
+// Members between the braces of a uniform block
+bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
+    const uint8_t major = q.major ? q.major : def_major;
+    while (!is(T::kRBrace) && !dead && !is(T::kEof)) {
+        Quals mq;
+        if (is(T::kLayout) && !parse_layout(mq, true)) return false;
+        accept(T::kUniform); // the only storage qualifier members may repeat
+        if (qual_start()) {
+            error(cur(), "qualifiers are not allowed on uniform block members");
+            return false;
+        }
+        size_t k = 0;
+        while (la(k).kind == T::kLowp || la(k).kind == T::kMediump || la(k).kind == T::kHighp) ++k;
+        if (la(k).kind == T::kStruct) warn(la(k), "GLSL does not allow structure definitions in a uniform block");
+        const Token mt = cur();
+        bool prec = false;
+        const Type base = parse_type(prec, true);
+        if (dead || base.err()) return false;
+        if (base.base == Base::kVoid) error(mt, "uniform block member cannot be void");
+        if (has_sampler(sh, base) || base.base == Base::kSampler) error(mt, "samplers cannot be members of a uniform block");
+        do {
+            const Token nm = cur();
+            if (!expect(T::kIdent, "expected member name")) return false;
+            const Type t = array_suffix(base);
+            if (t.err()) return false;
+            if (t.array < 0) error(nm, "uniform block member arrays must be sized");
+            if (is(T::kAssign)) {
+                error(cur(), "uniform block members cannot be initialized");
+                return false;
+            }
+            for (const Member& m : mem)
+                if (m.name == nm.val) error(nm, "duplicate uniform block member name");
+            mem.push({nm.val, t, (mq.major ? mq.major : major) == 2});
+        } while (accept(T::kComma));
+        expect(T::kSemi, "expected ';' after uniform block member");
+    }
+    return expect(T::kRBrace, "expected '}'");
+}
+
+// uniform Name { members } [instance [ '[' size ']' ]];
+void Parser::uniform_block(const Quals& q) {
+    const Token nm = cur();
+    advance(), advance();
+    Vec<Member> mem;
+    if (!block_members(q, mem)) {
+        while (!is(T::kSemi) && !is(T::kEof)) advance();
+        advance();
+        return;
+    }
+    if (mem.empty()) error(nm, "uniform block must have at least one member");
+    Block b;
+    b.name = nm.val, b.packing = q.packing != Packing::kNone ? q.packing : def_packing;
+    Token inst = nm;
+    if (is(T::kIdent)) {
+        inst = cur(), b.instance = true;
+        advance();
+        const Type t = array_suffix(mk(Base::kVoid));
+        if (t.err()) return;
+        if (t.array < 0) error(inst, "uniform block arrays must be sized");
+        b.array = t.array;
+    }
+    expect(T::kSemi, "expected ';' after uniform block");
+    if (dead || failed) return;
+
+    auto taken = [&](uint32_t name) {
+        bool clash = lookup_local(name) != nullptr;
+        for (size_t i = marks.back(); i < ents.size(); ++i) clash |= ents[i].name == name;
+        const char* s = sh.names.str(name);
+        if (clash || starts_with(s, "gl_")) {
+            Str m;
+            m << (clash ? "redefinition of '" : "identifiers starting with 'gl_' are reserved: '") << s << "'";
+            error(nm, m.c_str());
+        }
+        return clash;
+    };
+    if (taken(b.name)) return;
+    declare(b.name, kEntBlock, static_cast<uint32_t>(sh.blocks.size()));
+    if (b.instance) {
+        if (taken(inst.val)) return;
+    } else {
+        for (const Member& m : mem)
+            if (taken(m.name)) return;
+    }
+    // The same block in another compilation unit of the stage has to match
+    for (uint32_t i = 0; i < unit_blocks; ++i) {
+        const Block& o = sh.blocks[i];
+        if (o.name != b.name) continue;
+        const Struct& os = sh.structs[o.strct];
+        bool same = o.packing == b.packing && o.array == b.array && o.instance == b.instance && os.count == mem.size();
+        for (uint32_t k = 0; same && k < os.count; ++k) {
+            const Member& m = sh.members[os.first + k];
+            same = m.name == mem[k].name && m.type == mem[k].type && m.row_major == mem[k].row_major;
+        }
+        if (!same) {
+            error(nm, "uniform block declared differently in another shader of the stage");
+        } else if (b.instance) {
+            declare(inst.val, kEntVar, o.sym);
+        } else {
+            for (uint32_t k = 0; k < os.count; ++k) declare(mem[k].name, kEntVar, o.sym + k);
+        }
+        return;
+    }
+    Struct s;
+    s.name = b.name, s.first = static_cast<uint32_t>(sh.members.size()), s.count = static_cast<uint32_t>(mem.size());
+    sh.members.append(mem.data(), mem.size());
+    sh.structs.push(s);
+    b.strct = static_cast<uint32_t>(sh.structs.size() - 1), b.sym = static_cast<uint32_t>(sh.syms.size());
+    const uint32_t id = static_cast<uint32_t>(sh.blocks.size());
+    sh.blocks.push(b);
+    for (uint32_t k = 0; k < (b.instance ? 1 : s.count); ++k) {
+        Symbol y;
+        y.name = b.instance ? inst.val : mem[k].name, y.type = b.instance ? mk_struct(b.strct) : mem[k].type;
+        if (b.instance) y.type.array = b.array;
+        else y.memb = k;
+        y.qual = Qual::kUniform, y.flags = kSymGlobal, y.block = id, y.line = nm.line;
+        for (uint32_t g : sh.globals)
+            if (g < unit_syms && sh.syms[g].name == y.name)
+                error(nm, "global variable declared with a different type in another shader of the stage");
+        sh.syms.push(y);
+        const uint32_t sid = static_cast<uint32_t>(sh.syms.size() - 1);
+        declare(y.name, kEntVar, sid);
+        sh.globals.push(sid);
+    }
 }
 
 Type Parser::struct_spec() {
@@ -1214,6 +1464,8 @@ Type Parser::parse_type(bool& prec, bool allow_array) {
         ty_ = array_suffix(ty_);
         if (!ty_.err() && (sh.es || sh.version < 120)) error(t, "array types require GLSL 1.20");
     }
+    if (prec && !sh.es && !ty_.numeric() && ty_.base != Base::kSampler && !ty_.err())
+        error(t, "precision qualifiers only apply to floating-point, integer and sampler types");
     return ty_;
 }
 
@@ -1257,13 +1509,67 @@ void Parser::invariant_stmt() {
             continue;
         }
         Symbol& s = sh.syms[e->id];
-        const bool out = s.qual == Qual::kVarying;
+        const bool out = s.qual == Qual::kVarying || s.qual == Qual::kFragOut;
         if (!out && (s.bi == Bi::kNone || s.bi == Bi::kState || s.bi == Bi::kAttrib))
             error(nm, "only varyings and built-in special variables can be declared invariant");
         else if (s.flags & kSymUsed) error(nm, "invariant declaration after a use of the variable"); // GLSL 1.20 section 4.6.1
         s.flags |= kSymInvariant;
     } while (accept(T::kComma));
     expect(T::kSemi, "expected ';'");
+}
+
+// Built-in variables that may be declared again to give them a size or an interpolation qualifier
+void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, uint32_t init) {
+    const Ent* e = lookup(nm.val);
+    Symbol* s = e && e->kind == kEntVar && global() && init == kNone && q.q == Qual::kVarying ? &sh.syms[e->id] : nullptr;
+    if (s && (s->bi == Bi::kTexCoord || (s->bi == Bi::kClipDistance && q.io && !q.interp)) && t.arr()) {
+        const bool tc = s->bi == Bi::kTexCoord;
+        const uint32_t max = tc ? sh.opt.max_texture_coords : sh.opt.max_clip_planes;
+        if (t.elem() != s->type.elem())
+            error(nm, tc ? "gl_TexCoord can only be redeclared as an array of vec4"
+                         : "gl_ClipDistance can only be redeclared as an array of float");
+        else if (t.array > 0 && static_cast<uint32_t>(t.array) > max)
+            error(nm, tc ? "gl_TexCoord size exceeds gl_MaxTextureCoords" : "gl_ClipDistance size exceeds gl_MaxClipDistances");
+        else if (s->max_index >= t.array && t.array > 0)
+            error(nm, "built-in array redeclared smaller than an index already used");
+        else s->type.array = t.array;
+        return;
+    }
+    // GL_ARB_fragment_coord_conventions: before any use, and always with the same qualifiers
+    if (s && s->bi == Bi::kFragCoord && ext[kExtFragCoord] && t == s->type && !q.interp && !q.centroid && !q.invariant) {
+        if (coord_used) error(nm, "gl_FragCoord redeclared after its first use");
+        else if (coord_decl && coord != q.coord) error(nm, "gl_FragCoord redeclared with different layout qualifiers");
+        coord_decl = true, coord = q.coord;
+        return;
+    }
+    const bool color = s && (s->bi == Bi::kFrontColor || s->bi == Bi::kBackColor || s->bi == Bi::kFrontSecondaryColor ||
+                             s->bi == Bi::kBackSecondaryColor || s->bi == Bi::kColor || s->bi == Bi::kSecondaryColor);
+    if (color && q.io && t == s->type) {
+        s->flags = static_cast<uint16_t>((s->flags & ~kSymInterp) | q.interp | (q.centroid ? kSymCentroid : 0) |
+                                         (q.invariant ? kSymInvariant : 0));
+        return;
+    }
+    error(nm, "identifiers starting with 'gl_' are reserved");
+    Symbol d; // declared anyway to avoid follow-on errors
+    d.name = nm.val, d.type = t, d.line = nm.line;
+    sh.syms.push(d);
+    declare(nm.val, kEntVar, static_cast<uint32_t>(sh.syms.size() - 1));
+}
+
+// Types of shader inputs and outputs (GLSL 1.30 sections 4.3.4 and 4.3.6; only floating point before)
+void Parser::check_io_type(const Quals& q, const Type& t, const Token& nm) {
+    const bool ok_base = t.base == Base::kFloat || (t.integer() && v130());
+    if (q.q == Qual::kAttribute) {
+        if (sh.stage != Stage::kVertex) error(nm, "attributes are only allowed in vertex shaders");
+        if (!ok_base || t.arr()) error(nm, "vertex shader inputs must be numeric scalars, vectors or matrices");
+    } else if (q.q == Qual::kVarying) {
+        if (!ok_base) error(nm, "varyings must be numeric scalars, vectors, matrices or arrays of these");
+        // GLSL 1.30 asks for flat on the output; later versions and all implementations on the input instead
+        else if (t.integer() && q.interp != kSymFlat && sh.stage == Stage::kFragment)
+            error(nm, "integer fragment shader inputs must be qualified 'flat'");
+    } else if (q.q == Qual::kFragOut) {
+        if (!ok_base || t.cols > 1) error(nm, "fragment shader outputs must be numeric scalars, vectors or arrays of these");
+    }
 }
 
 uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local) {
@@ -1276,22 +1582,11 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     uint32_t init = kNone;
     Token eq = cur();
     if (accept(T::kAssign)) init = assignment();
-    // Redeclaration of built-in gl_TexCoord with an explicit size
     if (!builtin && starts_with(name, "gl_")) {
-        const Ent* e = lookup(nm.val);
-        if (e && e->kind == kEntVar && sh.syms[e->id].bi == Bi::kTexCoord && q.q == Qual::kVarying && t.arr() &&
-            init == kNone && global()) {
-            if (t.elem() != sh.syms[e->id].type.elem())
-                error(nm, "gl_TexCoord can only be redeclared as an array of vec4");
-            else if (t.array > 0 && static_cast<uint32_t>(t.array) > sh.opt.max_texture_coords)
-                error(nm, "gl_TexCoord size exceeds gl_MaxTextureCoords");
-            else if (sh.syms[e->id].max_index >= t.array && t.array > 0)
-                error(nm, "gl_TexCoord redeclared smaller than an index already used");
-            else sh.syms[e->id].type.array = t.array;
-            return kNone;
-        }
-        error(nm, "identifiers starting with 'gl_' are reserved"); // declared anyway to avoid follow-on errors
+        redeclare_builtin(q, t, nm, init);
+        return kNone;
     }
+    if (q.coord) error(nm, "fragment coordinate layout qualifiers only apply to gl_FragCoord");
     if (const Ent* prev = lookup_local(nm.val)) {
         // An implicitly sized array may be redeclared with a size (GLSL 1.20 section 4.1.9)
         Symbol* ps = prev->kind == kEntVar ? &sh.syms[prev->id] : nullptr;
@@ -1333,18 +1628,13 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         t.array = 1; // keep declaring to avoid follow-on errors
     }
     const Qual qq = q.q;
-    const bool st_io = qq == Qual::kAttribute || qq == Qual::kUniform || qq == Qual::kVarying;
+    const bool io = qq == Qual::kAttribute || qq == Qual::kVarying || qq == Qual::kFragOut;
+    const bool st_io = io || qq == Qual::kUniform;
     if (local && st_io) {
         error(nm, "storage qualifier not allowed for local variables");
         return kNone;
     }
-    if (qq == Qual::kAttribute) {
-        if (sh.stage != Stage::kVertex) error(nm, "attributes are only allowed in vertex shaders");
-        if (t.base != Base::kFloat || t.arr()) error(nm, "attributes must be float, vector or matrix types");
-    }
-    if (qq == Qual::kVarying && (t.elem().base != Base::kFloat)) error(nm, "varyings must be float, vector or matrix types or arrays of these");
-    if (qq == Qual::kFragOut && (t.elem().base != Base::kFloat || t.elem().cols > 1))
-        error(nm, "fragment outputs must be float or vector types or arrays of these");
+    check_io_type(q, t, nm);
     if (q.loc != kNone && !(q.io && (qq == Qual::kAttribute || qq == Qual::kFragOut)))
         error(nm, "layout(location) only applies to vertex shader inputs and fragment shader outputs");
     if (q.index != kNone && qq != Qual::kFragOut) error(nm, "layout(index) only applies to fragment shader outputs");
@@ -1354,8 +1644,8 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         error(nm, "const variable requires an initializer");
         return kNone;
     }
-    if (init != kNone && (qq == Qual::kAttribute || qq == Qual::kVarying || qq == Qual::kFragOut)) {
-        error(eq, qq == Qual::kFragOut ? "fragment outputs cannot be initialized" : "attributes and varyings cannot be initialized");
+    if (init != kNone && io) {
+        error(eq, "shader inputs and outputs cannot be initialized");
         init = kNone;
     }
     if (init != kNone && qq == Qual::kUniform && (sh.es || sh.version < 120)) {
@@ -1381,7 +1671,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
             if (g >= unit_syms || sh.syms[g].name != nm.val) continue;
             Symbol& ps = sh.syms[g];
             const bool sized = t.array >= 0 && ps.type.array >= 0;
-            if (ps.qual != qq || t.elem() != ps.type.elem() || t.arr() != ps.type.arr() || (sized && t != ps.type) ||
+            if (ps.block != kNone || ps.qual != qq || t.elem() != ps.type.elem() || t.arr() != ps.type.arr() || (sized && t != ps.type) ||
                 (t.array > 0 && ps.max_index >= t.array)) {
                 error(nm, "global variable declared with a different type in another shader of the stage");
                 return kNone;
@@ -1391,6 +1681,10 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                 error(nm, q.centroid != ((ps.flags & kSymCentroid) != 0)
                               ? "varying declared with mismatched centroid qualifiers in another shader of the stage"
                               : "varying declared with mismatched invariant qualifiers in another shader of the stage");
+                return kNone;
+            }
+            if (qq == Qual::kVarying && q.interp != (ps.flags & kSymInterp)) {
+                error(nm, "varying declared with mismatched interpolation qualifiers in another shader of the stage");
                 return kNone;
             }
             if (init != kNone && (ps.value != kNone || ps.flags & kSymInitialized)) {
@@ -1424,6 +1718,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     if (init != kNone && !local) s.flags |= kSymInitialized;
     if (q.invariant) s.flags |= kSymInvariant;
     if (q.centroid) s.flags |= kSymCentroid;
+    s.flags |= q.interp;
     if (q.loc != kNone) s.loc = q.loc, s.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
     if (!local) s.flags |= kSymGlobal;
     if (init != kNone && (qq == Qual::kConst || qq == Qual::kUniform)) s.value = sh.nodes[init].a;
@@ -1461,7 +1756,7 @@ void Parser::function(const Type& ret, const Token& name) {
     const char* nm = sh.names.str(name.val);
     if (!builtin && starts_with(nm, "gl_")) error(name, "identifiers starting with 'gl_' are reserved");
     if (sh.es && is_builtin_fn(nm)) error(name, "built-in functions cannot be redefined in GLSL ES");
-    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn && (e->kind == kEntStruct || !fn_namespace())) {
+    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn && (e->kind != kEntVar || !fn_namespace())) {
         Str m;
         m << "'" << nm << "' redeclared as a function";
         error(name, m.c_str());
@@ -1599,6 +1894,18 @@ void Parser::external() {
         advance();
         return;
     }
+    if (q.q == Qual::kUniform && ext[kExtUbo]) {
+        if (is(T::kIdent) && la(1).kind == T::kLBrace) {
+            uniform_block(q);
+            return;
+        }
+        if ((q.packing != Packing::kNone || q.major) && accept(T::kSemi)) {
+            if (q.packing != Packing::kNone) def_packing = q.packing;
+            if (q.major) def_major = q.major;
+            return;
+        }
+    }
+    if (q.packing != Packing::kNone || q.major) error(at, "block layout qualifiers require a uniform block");
     bool prec = false;
     const Type t = parse_type(prec);
     if (dead || t.err()) {
@@ -1609,7 +1916,7 @@ void Parser::external() {
         return;
     }
     if (is(T::kIdent) && la(1).kind == T::kLParen) {
-        if (q.q != Qual::kNone || q.invariant) error(at, "qualifiers are not allowed on functions");
+        if (q.q != Qual::kNone || q.invariant || q.centroid || q.interp) error(at, "qualifiers are not allowed on functions");
         const Token name = cur();
         advance();
         check_prec(t, prec, at);
@@ -1623,6 +1930,7 @@ bool Parser::stmt_is_decl() const {
     switch (cur().kind) {
     case T::kConst: case T::kAttribute: case T::kUniform: case T::kVarying: case T::kInvariant: case T::kCentroid:
     case T::kStruct: case T::kLowp: case T::kMediump: case T::kHighp:
+    case T::kFlat: case T::kSmooth: case T::kNoPerspective: case T::kIn: case T::kOut: case T::kInout:
         return true;
     case T::kTypeName:
     case T::kIdent: {
@@ -1648,7 +1956,10 @@ uint32_t Parser::simple_or_decl() {
     const Token at = cur();
     if (stmt_is_decl()) {
         Quals q;
-        if (!parse_quals(q)) return kNone;
+        if (!parse_quals(q)) {
+            while (!is(T::kSemi) && !is(T::kRBrace) && !is(T::kEof)) advance();
+            return kNone;
+        }
         if (q.q != Qual::kNone && q.q != Qual::kConst) {
             error(at, "storage qualifier not allowed for local variables");
             q.q = Qual::kNone;
@@ -1706,6 +2017,55 @@ uint32_t Parser::compound(bool new_scope) {
     expect(T::kRBrace, "expected '}'");
     if (new_scope) pop_scope();
     return node(NK::kBlock, mk(Base::kVoid), at, kNone, list(stmts), static_cast<uint32_t>(stmts.size()));
+}
+
+// switch (init) { labels and statements } (GLSL 1.30 section 6.2); labels nested in other statements are errors
+uint32_t Parser::switch_stmt() {
+    const Token at = cur();
+    advance();
+    if (!expect(T::kLParen, "expected '(' after 'switch'")) return kNone;
+    const uint32_t sel = expr();
+    if (!erroneous(sel) && (!ty(sel).integer() || !ty(sel).scalar()))
+        type_error(sel, "switch expression must be an integer scalar, found", ty(sel));
+    expect(T::kRParen, "expected ')'");
+    if (!expect(T::kLBrace, "expected '{' after the switch expression")) return kNone;
+    push_scope();
+    ++switches;
+    Vec<uint32_t> items, labels;
+    bool dflt = false, label_last = false;
+    while (!is(T::kRBrace) && !is(T::kEof) && !dead) {
+        const Token lt = cur();
+        if (accept(T::kCase)) {
+            const uint32_t v = conditional();
+            expect(T::kColon, "expected ':' after case label");
+            if (dead) break;
+            label_last = true;
+            if (erroneous(v) || erroneous(sel)) continue;
+            if (!is_const(v) || ty(v) != ty(sel)) {
+                error(lt, "case label must be a constant expression of the type of the switch expression");
+                continue;
+            }
+            for (uint32_t l : labels)
+                if (cval(l) == cval(v)) error(lt, "duplicate case label");
+            labels.push(v);
+            items.push(node(NK::kCase, mk(Base::kVoid), lt, v));
+        } else if (accept(T::kDefault)) {
+            expect(T::kColon, "expected ':' after 'default'");
+            if (dflt) error(lt, "more than one default label");
+            dflt = label_last = true;
+            items.push(node(NK::kCase, mk(Base::kVoid), lt));
+        } else {
+            if (items.empty() && !label_last) error(lt, "statement before the first label of a switch");
+            const uint32_t s = statement();
+            label_last = false;
+            if (s != kNone) items.push(s);
+        }
+    }
+    if (label_last) error(cur(), "label without a statement at the end of a switch");
+    expect(T::kRBrace, "expected '}'");
+    --switches;
+    pop_scope();
+    return node(NK::kSwitch, mk(Base::kVoid), at, sel, list(items), static_cast<uint32_t>(items.size()));
 }
 
 uint32_t Parser::statement(bool new_scope) {
@@ -1782,7 +2142,8 @@ uint32_t Parser::statement(bool new_scope) {
     case T::kBreak:
     case T::kContinue:
         advance();
-        if (!loops) error(at, at.kind == T::kBreak ? "'break' outside of a loop" : "'continue' outside of a loop");
+        if (!loops && (at.kind == T::kContinue || !switches))
+            error(at, at.kind == T::kBreak ? "'break' outside of a loop or switch" : "'continue' outside of a loop");
         expect(T::kSemi, "expected ';'");
         return node(at.kind == T::kBreak ? NK::kBreak : NK::kCont, mk(Base::kVoid), at);
     case T::kDiscard:
@@ -1811,6 +2172,9 @@ uint32_t Parser::statement(bool new_scope) {
         saw_return = true;
         return node(NK::kReturn, mk(Base::kVoid), at, v);
     }
+    case T::kSwitch: return switch_stmt();
+    case T::kCase:
+    case T::kDefault: syntax("label outside of the statement list of a switch"); return kNone;
     case T::kReserved:
         syntax("reserved keyword");
         return kNone;
@@ -1979,12 +2343,14 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         s.flags |= kSymBuiltin;
         if (ro) s.flags |= kSymReadOnly;
     }
-    bool failed = false;
+    bool failed = false, coord_use = false, coord_decl = false, coord_ok = true;
+    uint8_t coord = 0;
     for (uint32_t u = 0; u < n; ++u) {
         for (Function& f : out.fns) f.flags &= static_cast<uint8_t>(~kFnVisible);
         Parser up(out, toks, ext);
         up.start = starts[u];
         up.unit_syms = static_cast<uint32_t>(out.syms.size()), up.unit_structs = static_cast<uint32_t>(out.structs.size());
+        up.unit_blocks = static_cast<uint32_t>(out.blocks.size());
         up.ents.copy_from(bp.ents);
         up.marks.copy_from(bp.marks);
         up.precf.push(0);
@@ -1993,7 +2359,18 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         up.run(false);
         if (u + 1 == n) up.finish();
         failed |= up.failed;
+        if (up.coord_decl) {
+            coord_ok &= !coord_decl || coord == up.coord;
+            coord_decl = true, coord = up.coord;
+        } else {
+            coord_use |= up.coord_used;
+        }
     }
+    if (!coord_ok || (coord_decl && coord_use)) {
+        log_str(out.log, "error: gl_FragCoord must be redeclared alike in all fragment shaders using it\n");
+        failed = true;
+    }
+    out.flags |= (coord & 1 ? kShUpperLeft : 0u) | (coord & 2 ? kShPixelInteger : 0u);
     ok = !failed && !out.nodes.failed() && !out.syms.failed() && !out.consts.failed() && !out.lists.failed() &&
          !out.fns.failed() && !out.names.pool.failed();
     if (!ok && !failed) log_str(out.log, "error: out of memory\n");
@@ -2002,6 +2379,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         if (s.bi == Bi::kFragColor && (s.flags & kSymWritten)) out.flags |= kShFragColor;
         if (s.bi == Bi::kFragData && (s.flags & kSymWritten)) out.flags |= kShFragData;
         if (s.bi == Bi::kFragDepth && (s.flags & kSymWritten)) out.flags |= kShFragDepth;
+        if (s.qual == Qual::kFragOut && (s.flags & kSymWritten)) out.flags |= kShFragOut;
     }
     for (uint32_t i = 0; i < out.prelude_syms; ++i) {
         const Symbol& s = out.syms[i];
@@ -2013,11 +2391,8 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         log_str(out.log, "error: gl_FragColor and gl_FragData cannot both be written\n");
         ok = false;
     }
-    // GLSL 1.30 section 7.2, as GL_ARB_explicit_attrib_location outputs follow it
-    bool user_out = false;
-    for (uint32_t g : out.globals) user_out |= out.syms[g].qual == Qual::kFragOut && (out.syms[g].flags & kSymWritten);
-    if (ok && user_out && (out.flags & (kShFragColor | kShFragData))) {
-        log_str(out.log, "error: gl_FragColor or gl_FragData cannot be written together with user-defined outputs\n");
+    if (ok && (out.flags & kShFragOut) && (out.flags & (kShFragColor | kShFragData))) {
+        log_str(out.log, "error: gl_FragColor and gl_FragData cannot be written next to user-defined outputs\n");
         ok = false;
     }
     log_str(out.log, "");

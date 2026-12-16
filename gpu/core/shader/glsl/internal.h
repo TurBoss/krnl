@@ -10,24 +10,29 @@ namespace gpu::shader::glsl {
 
 constexpr uint32_t kNone = 0xffffffffu;
 
-enum class Base : uint8_t { kError, kVoid, kBool, kInt, kFloat, kSampler, kStruct };
-enum class Samp : uint8_t { k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow, k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow };
+enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kStruct };
+enum class Samp : uint8_t {
+    k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow, kCubeShadow,
+    k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray, kBuffer,
+};
 
 struct Type {
     Base base = Base::kVoid;
     uint8_t rows = 1, cols = 1; // vector size or matrix rows; matrix columns
     Samp samp = Samp::k2D;
+    Base ret = Base::kFloat; // component type a sampler returns
     uint32_t strct = 0;
     int32_t array = 0; // 0 none, > 0 size, -1 unsized
 
     bool operator==(const Type&) const = default;
     bool err() const { return base == Base::kError; }
     bool arr() const { return array != 0; }
-    bool basic() const { return base == Base::kBool || base == Base::kInt || base == Base::kFloat; }
+    bool integer() const { return base == Base::kInt || base == Base::kUint; }
+    bool numeric() const { return integer() || base == Base::kFloat; }
+    bool basic() const { return base == Base::kBool || numeric(); }
     bool scalar() const { return !array && basic() && rows == 1 && cols == 1; }
     bool vector() const { return !array && basic() && rows > 1 && cols == 1; }
     bool matrix() const { return !array && cols > 1; }
-    bool numeric() const { return base == Base::kInt || base == Base::kFloat; }
     Type elem() const {
         Type t = *this;
         t.array = 0;
@@ -50,9 +55,9 @@ inline Type mk(Base b, uint8_t rows = 1, uint8_t cols = 1) {
     t.base = b, t.rows = rows, t.cols = cols;
     return t;
 }
-inline Type mk_samp(Samp s) {
+inline Type mk_samp(Samp s, Base ret = Base::kFloat) {
     Type t = mk(Base::kSampler);
-    t.samp = s;
+    t.samp = s, t.ret = ret;
     return t;
 }
 inline Type mk_struct(uint32_t s) {
@@ -62,8 +67,8 @@ inline Type mk_struct(uint32_t s) {
 }
 inline Type err_type() { return mk(Base::kError); }
 
-// kFragOut: user-defined fragment shader output (GL_ARB_explicit_attrib_location 'out')
-enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kIn, kOut, kInout, kFragOut };
+// kFragOut: user-defined fragment shader output
+enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kFragOut, kIn, kOut, kInout };
 
 // Built-in variables with special IR semantics
 enum class Bi : uint8_t {
@@ -73,6 +78,7 @@ enum class Bi : uint8_t {
     kColor, kSecondaryColor, // FS inputs
     kAttrib,                 // VS built-in attribute; location in Symbol::loc
     kInstanceId,             // GL_ARB_draw_instanced
+    kVertexId, kClipDistance, // GLSL 1.30
 };
 
 namespace detail {
@@ -80,6 +86,7 @@ namespace detail {
 struct Member {
     uint32_t name;
     Type type;
+    bool row_major = false; // matrices of a uniform block member
 };
 
 struct Struct {
@@ -87,9 +94,22 @@ struct Struct {
     uint32_t first, count; // into Shader::members
 };
 
+// layout(std140 / shared / packed) uniform Name { ... } [instance[array]]; every packing uses the std140 layout
+enum class Packing : uint8_t { kNone, kShared, kPacked, kStd140 };
+struct Block {
+    uint32_t name;
+    uint32_t strct;         // members
+    int32_t array = 0;      // instances, 0 without an array
+    bool instance = false;  // members are accessed through an instance name
+    Packing packing = Packing::kShared;
+    uint32_t sym = 0;       // the instance, or the first member's symbol
+};
+
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
-                   kSymParam = 32, kSymReadOnly = 64, kSymDynIndex = 128, kSymUsed = 256, kSymInitialized = 512;
+                   kSymParam = 32, kSymReadOnly = 64, kSymDynIndex = 128, kSymUsed = 256, kSymInitialized = 512,
+                   kSymFlat = 1024, kSymNoPersp = 2048, kSymSmooth = 4096;
+constexpr uint16_t kSymInterp = kSymFlat | kSymNoPersp | kSymSmooth;
 
 struct Symbol {
     uint32_t name;
@@ -102,23 +122,28 @@ struct Symbol {
     uint32_t loc = kNone;   // built-in attribute location, or layout(location) of a user input / output
     uint8_t index = 0;      // layout(index) of a fragment output
     uint32_t line = 0;
+    uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
 };
 
 enum class NK : uint8_t {
     // expressions
     kConst, kVar, kIndex, kSwizzle, kField, kUnary, kBinary, kAssign, kCond, kComma, kAnd, kOr, kCall, kIntrin, kCtor,
     // statements
-    kBlock, kDecl, kExpr, kIf, kFor, kDo, kBreak, kCont, kReturn, kDiscard,
+    kBlock, kDecl, kExpr, kIf, kFor, kDo, kBreak, kCont, kReturn, kDiscard, kSwitch, kCase,
 };
 
-enum Uop : uint8_t { kNeg, kNot, kPreInc, kPreDec, kPostInc, kPostDec };
-enum Bop : uint8_t { kAssignOp, kAdd, kSub, kMul, kDiv, kLt, kGt, kLe, kGe, kEq, kNe, kXor };
+enum Uop : uint8_t { kNeg, kNot, kBitNot, kPreInc, kPreDec, kPostInc, kPostDec };
+inline bool is_incdec(uint8_t op) { return op >= kPreInc; }
+enum Bop : uint8_t {
+    kAssignOp, kAdd, kSub, kMul, kDiv, kLt, kGt, kLe, kGe, kEq, kNe, kXor, kMod, kShl, kShr, kBitAnd, kBitOr, kBitXor,
+};
 
 // kConst: a = const offset. kVar: a = symbol. kIndex: a base, b index. kSwizzle: a base, b packed swizzle, op count.
 // kField: a base, b member. kUnary: op, a. kBinary/kAssign: op, a, b. kCond: a ? b : c. kComma/kAnd/kOr: a, b.
 // kCall: a function, b list, c count. kIntrin: op intrinsic, b list, c count. kCtor: b list, c count.
 // kBlock: b list, c count. kDecl: a symbol, b initializer. kExpr: a. kIf: a cond, b then, c else.
 // kFor: a init, b cond, c step, d body. kDo: a body, b cond. kReturn: a value.
+// kSwitch: a selector, b list of statements and kCase labels, c count. kCase: a constant, kNone for default.
 struct Node {
     NK kind;
     uint8_t op = 0;
@@ -185,6 +210,14 @@ bool has_sampler(const Shader& sh, const Type& t);
 bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb);
 const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
+// std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows
+struct Std140 {
+    uint32_t align = 4, size = 0, stride = 0; // stride: distance of array elements
+};
+Std140 std140(const Shader& sh, const Type& t, bool rowm);
+uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm);
+bool has_base(const Shader& sh, const Type& t, Base b);
+
 // Per-slot description of a type (in slot order)
 struct SlotDesc {
     uint32_t comp; // first flattened component
@@ -221,7 +254,7 @@ inline bool starts_with(const char* s, const char* p) {
 
 // Preprocessor tokens
 enum class T : uint8_t {
-    kEof, kIdent, kIntLit, kFloatLit, kNewline, kHash, kOther, kEndMacro,
+    kEof, kIdent, kIntLit, kUintLit, kFloatLit, kNewline, kHash, kPaste, kOther, kEndMacro,
     kLParen, kRParen, kLBracket, kRBracket, kLBrace, kRBrace, kDot, kComma, kColon, kSemi, kQuestion,
     kPlus, kMinus, kStar, kSlash, kPercent, kLt, kGt, kLe, kGe, kEqEq, kNe, kAndAnd, kOrOr, kXorXor,
     kBang, kTilde, kAmp, kPipe, kCaret, kShl, kShr, kInc, kDec,
@@ -231,11 +264,12 @@ enum class T : uint8_t {
     // keywords (classified after preprocessing)
     kAttribute, kConst, kUniform, kVarying, kCentroid, kInvariant, kBreak, kContinue, kDo, kFor, kWhile, kIf,
     kElse, kIn, kOut, kInout, kTrue, kFalse, kDiscard, kReturn, kStruct, kVoid, kPrecision, kLowp, kMediump,
-    kHighp, kTypeName, kReserved, kLayout,
+    kHighp, kTypeName, kReserved, kFlat, kSmooth, kNoPerspective, kSwitch, kCase, kDefault, kLayout,
 };
 
-// kTokIo: 'in' / 'out' with GL_ARB_explicit_attrib_location enabled, usable as global storage qualifiers
-constexpr uint8_t kTokSpace = 1, kTokBol = 2, kTokPainted = 4, kTokIo = 8;
+// kTokIo: 'in' / 'out' with GL_ARB_explicit_attrib_location enabled, usable as global storage qualifiers; kTokUint: integer
+// with u suffix
+constexpr uint8_t kTokSpace = 1, kTokBol = 2, kTokPainted = 4, kTokIo = 8, kTokUint = 16;
 
 struct Token {
     T kind = T::kEof;
@@ -243,7 +277,8 @@ struct Token {
     uint16_t file = 0;
     uint32_t line = 0, col = 0;
     uint32_t val = 0; // identifier name, literal bits, macro id, type keyword index
-    uint32_t off = 0; // source offset (raw tokens)
+    uint32_t off = 0, len = 0;  // source range (raw tokens)
+    uint32_t text = 0xffffffffu; // name holding the spelling of a pasted token
 };
 
 // Built-in type keywords (T::kTypeName, Token::val indexes kTypeNames)
@@ -252,7 +287,7 @@ struct TypeKw {
     Type type;
     uint8_t avail; // kAv* below
 };
-constexpr uint8_t kAvDesktop = 1, kAvEs = 2, kAv120 = 4;
+constexpr uint8_t kAvDesktop = 1, kAvEs = 2, kAv120 = 4, kAv130 = 8, kAv140 = 16;
 extern const TypeKw kTypeKws[];
 extern const uint32_t kNumTypeKws;
 
@@ -261,8 +296,8 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 // Tokenizes builtin prelude text without directives.
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
-constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4,
-                   kExtExplicitAttribLoc = 5, kNumExt = 6;
+constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
+                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kNumExt = 11;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -270,16 +305,28 @@ enum class In : uint8_t {
     kInvSqrt, kAbs, kSign, kFloor, kCeil, kFract, kMod, kMin, kMax, kClamp, kMix, kStep, kSmoothstep, kLength,
     kDistance, kDot, kCross, kNormalize, kFtransform, kFaceforward, kReflect, kRefract, kMatrixCompMult,
     kOuterProduct, kTranspose, kLessThan, kLessThanEqual, kGreaterThan, kGreaterThanEqual, kEqual, kNotEqual,
-    kAny, kAll, kNot, kTex, kTexBias, kTexLod, kTexProj, kTexProjBias, kTexProjLod, kDFdx, kDFdy, kFwidth,
-    kNoise1, kNoise2, kNoise3, kNoise4,
+    kAny, kAll, kNot, kDFdx, kDFdy, kFwidth, kNoise1, kNoise2, kNoise3, kNoise4,
+    kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel,
+    kTex, // sampling: kTex + TexMode + kTexProj + kTexOffset
+    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize,
 };
+enum TexMode : uint8_t { kTexImplicit, kTexBias, kTexLod, kTexGrad };
+constexpr uint8_t kTexProj = 4, kTexOffset = 8;
+inline bool is_texture(In in) { return in >= In::kTex; }
+// Argument index of the constant texel offset, 0 without one
+inline uint32_t tex_offset_arg(In in) {
+    if (in == In::kTexelFetchOffset) return 3;
+    const uint32_t k = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
+    if (in < In::kTex || k >= 16 || !(k & kTexOffset)) return 0;
+    return (k & 3) == kTexGrad ? 4 : (k & 3) == kTexLod ? 3 : 2;
+}
 
 struct BuiltinMatch {
     In in;
     Type ret;
-    Type params[4];
+    Type params[5];
     uint32_t n;
-    uint8_t conv_mask; // params needing int->float conversion
+    uint8_t conv_mask; // params needing an implicit conversion
 };
 
 // Resolves a built-in call by name; returns 0 no such function, 1 match, -1 no matching overload,
@@ -316,7 +363,9 @@ struct SymLink {
     uint32_t slot = kNone; // uniform vec4 slot, sampler index, attribute location or varying index
     uint32_t samp = kNone; // first sampler index for uniforms containing samplers
     uint32_t size = 0;     // active array size for I/O arrays
+    bool packed = false;   // varying sharing slots: slot counts components
     uint8_t comp = 0;      // first component of a uniform packed into a shared slot
+    uint16_t cbuf = 0;     // IR constant buffer of a uniform block's first element
 };
 
 struct LowerIn {
@@ -326,10 +375,12 @@ struct LowerIn {
     const uint8_t* samp_targets; // per sampler index: TexTarget
     uint32_t nsamplers;
     Vec<char>* log;
+    uint32_t sampler_lod = kNone; // Program::sampler_lod
+    uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
 };
 
 // Lowers main of a linked shader into m (unoptimized); false with log message on failure.
-bool lower_shader(const LowerIn& in, Module& m);
+bool lower_shader(LowerIn& in, Module& m);
 
 // Static use analysis from main: sets kSymUsed / kSymWritten / kSymDynIndex / max_index on a copy.
 struct Use {
@@ -338,7 +389,15 @@ struct Use {
 };
 void collect_uses(const Shader& sh, Vec<Use>& uses, Vec<uint8_t>& fn_used);
 
+Sem out_sem(Bi bi, uint8_t& idx); // semantic of a special variable
 TexTarget samp_target(Samp s);
+TexRet samp_ret(Base b);
+// Spatial coordinates (3 for cube maps), layer and reference of a sampler type
+struct SampShape {
+    uint8_t dims;
+    bool array, shadow;
+};
+SampShape samp_shape(Samp s);
 GlType gl_type(const Type& t);
 
 } // namespace gpu::shader::glsl
