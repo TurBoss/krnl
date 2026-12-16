@@ -27,16 +27,34 @@ uint64_t xfb_count(GLenum target) {
 bool xfb_mode_ok(GLenum mode) {
     GlContext& g = ctx();
     const GlXfb& x = g.xfb;
-    if (!x.active) return true;
-    bool ok = x.mode == GL_POINTS ? mode == GL_POINTS
-            : x.mode == GL_LINES ? mode >= GL_LINES && mode <= GL_LINE_STRIP : mode >= GL_TRIANGLES;
-    const uint32_t n = glsl_capture_buffers();
+    if (!x.active && !gs_active()) return true;
+    const GLenum out = glsl_draw_class(mode);
+    bool ok = out && (!x.active || x.mode == out);
+    const uint32_t n = x.active ? glsl_capture_buffers() : 0u;
     for (uint32_t i = 0; ok && i < n; ++i) {
         const GlBuffer* b = find_buf(g, x.bind[i].buf);
         ok = !b || !b->mapped;
     }
     if (!ok) set_err(GL_INVALID_OPERATION);
     return ok;
+}
+
+size_t xfb_room(const GlXfbBinding& b) {
+    const GlBuffer* bo = find_buf(ctx(), b.buf);
+    const size_t size = bo && bo->ptr && bo->size > b.off ? bo->size - b.off : 0u;
+    return b.size && b.size < size ? b.size : size;
+}
+
+void prim_queries(bool on) {
+    GlContext& g = ctx();
+    constexpr abi::PipeQueryType kTypes[2] = {abi::PipeQueryType::kPrimsGenerated, abi::PipeQueryType::kPrimsWritten};
+    for (uint32_t i = 0; i < 2; ++i) {
+        GlQuery* q = find_query(g, g.xfb.query[i]);
+        if (!q) continue;
+        if (on) query_cmd(abi::GpuCmdOp::kPipeQueryBegin, g.xfb.query[i], static_cast<uint32_t>(kTypes[i]), q->gpu_part ? abi::kPipeQueryResume : 0u);
+        else query_cmd(abi::GpuCmdOp::kPipeQueryEnd, g.xfb.query[i]);
+        q->on_server = q->gpu_part = true;
+    }
 }
 
 void xfb_buffer_deleted(uint32_t id) {

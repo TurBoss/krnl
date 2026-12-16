@@ -321,6 +321,10 @@ uint32_t topology(abi::PipePrim p) {
     case abi::PipePrim::kQuads: return 7;      // _3DPRIM_QUADLIST
     case abi::PipePrim::kQuadStrip: return 8;  // _3DPRIM_QUADSTRIP
     case abi::PipePrim::kPolygon: return 0x0e; // _3DPRIM_POLYGON
+    case abi::PipePrim::kLinesAdj: return 9;   // _3DPRIM_LINELIST_ADJ and following
+    case abi::PipePrim::kLineStripAdj: return 10;
+    case abi::PipePrim::kTrianglesAdj: return 11;
+    case abi::PipePrim::kTriangleStripAdj: return 12;
     }
     return 4;
 }
@@ -328,7 +332,7 @@ uint32_t topology(abi::PipePrim p) {
 bool points_or_lines(const DrawSetup& s) {
     const abi::PipePrim p = s.draw.prim;
     if (p == abi::PipePrim::kPoints || p == abi::PipePrim::kLines || p == abi::PipePrim::kLineLoop ||
-        p == abi::PipePrim::kLineStrip)
+        p == abi::PipePrim::kLineStrip || p == abi::PipePrim::kLinesAdj || p == abi::PipePrim::kLineStripAdj)
         return true;
     return s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill;
 }

@@ -160,8 +160,10 @@ struct QueryObj {
     bool now = false; // kPipeQueryNow
 };
 
-// Query whose driver interval is open: draws of other clients must not reach it.
-QueryObj* g_open = nullptr;
+// Queries counting draws, whose driver intervals may be open: draws of other clients must not reach them.
+constexpr abi::PipeQueryType kDrawQueries[] = {abi::PipeQueryType::kSamplesPassed, abi::PipeQueryType::kPrimsGenerated,
+                                               abi::PipeQueryType::kPrimsWritten};
+QueryObj* g_open[abi::kPipeQueryTypes] = {};
 
 float f32(uint32_t u) {
     float f;
@@ -181,7 +183,7 @@ struct PipeClient {
     const char* sw_why = nullptr; // why, for a hardware driver
     bool tex_views = false; // resolved textures use views or unnormalized samplers
     Vec<ShaderObj> shaders;
-    uint32_t vs_id = 0, fs_id = 0;
+    uint32_t vs_id = 0, fs_id = 0, gs_id = 0;
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
     PipeFmt color_fmt[pipe::kMaxTargets] = {}; // kNone: the image's
     uint32_t zs_h = kPipeNone, zs_level = 0, zs_layer = 0;
@@ -190,6 +192,8 @@ struct PipeClient {
     EdgeBind edge;
     StreamBind so[abi::kPipeMaxStreamBuffers];
     uint32_t nso = 0;
+    bool so_append = false;
+    uint32_t so_vertices = 0; // written by software draws
     Vec<pipe::StreamDecl> so_decls;
     CbBind cb[pipe::kStages][pipe::kMaxCbufs];
     Vec<uint8_t> cb_data[pipe::kStages][pipe::kMaxCbufs];
@@ -200,7 +204,8 @@ struct PipeClient {
     ImgBind img[pipe::kMaxImages];
     Vec<QueryObj*> queries;
     QueryObj* active_q[abi::kPipeQueryTypes] = {}; // active query per abi::PipeQueryType
-    QueryObj* samples_q() const { return active_q[static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed)]; }
+    QueryObj* active(abi::PipeQueryType t) const { return active_q[static_cast<uint32_t>(t)]; }
+    QueryObj* samples_q() const { return active(abi::PipeQueryType::kSamplesPassed); }
 };
 
 PipeClient* pipe_client_create() { return make<PipeClient>(); }
@@ -257,15 +262,17 @@ bool hw_queries(const fb::FbDev* dev) {
            dev->pipe_query_end && dev->pipe_query_result;
 }
 
-void query_close(fb::FbDev* dev) {
-    if (!g_open) return;
-    if (hw_queries(dev)) dev->pipe_query_end(dev, g_open->hw); // a lost device drops its hooks
-    g_open = nullptr;
+void query_close(fb::FbDev* dev, abi::PipeQueryType t) {
+    QueryObj*& q = g_open[static_cast<uint32_t>(t)];
+    if (q && hw_queries(dev)) dev->pipe_query_end(dev, q->hw); // a lost device drops its hooks
+    q = nullptr;
 }
+
+bool query_open(const QueryObj* q) { return q && g_open[static_cast<uint32_t>(q->type)] == q; }
 
 // Drops the driver result; software counts restart too.
 void query_reset(fb::FbDev* dev, QueryObj& q) {
-    if (g_open == &q) query_close(dev);
+    if (query_open(&q)) query_close(dev, q.type);
     if (q.hw && dev->pipe_query_destroy) dev->pipe_query_destroy(dev, q.hw);
     q.hw = nullptr, q.sw = 0;
 }
@@ -276,16 +283,20 @@ QueryObj* find_query(PipeClient& pc, uint32_t id) {
     return nullptr;
 }
 
-// Opens the driver interval of the client's samples query for a hardware draw; other intervals close first.
+// Opens the driver intervals of the client's draw queries for a hardware draw; other intervals close first.
 void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
-    QueryObj* q = pc.samples_q();
-    if (g_open && g_open != q) query_close(dev);
-    if (q && !pc.sw_draw && g_open != q && hw_queries(dev)) {
+    for (abi::PipeQueryType t : kDrawQueries) {
+        QueryObj* q = pc.active(t);
+        QueryObj*& open = g_open[static_cast<uint32_t>(t)];
+        if (open && open != q) query_close(dev, t);
+        if (!q || pc.sw_draw || open == q || !hw_queries(dev)) continue;
         reason_clear(dev);
-        if ((q->hw || (q->hw = dev->pipe_query_create(dev, q->type))) && dev->pipe_query_begin(dev, q->hw)) g_open = q;
-        else sw_used_driver(dev, kOpQuery); // samples of this draw are not counted
+        if ((q->hw || (q->hw = dev->pipe_query_create(dev, q->type))) && dev->pipe_query_begin(dev, q->hw)) open = q;
+        else sw_used_driver(dev, kOpQuery); // this draw is not counted
     }
-    pc.st.count_samples = q && g_open == q;
+    pc.st.count_samples = query_open(pc.samples_q());
+    pc.st.count_prims = query_open(pc.active(abi::PipeQueryType::kPrimsGenerated)) ||
+                        query_open(pc.active(abi::PipeQueryType::kPrimsWritten));
 }
 
 // Software addressing of surfaces resolved now: a lost channel clears pipe_draw and must not switch it later.
@@ -327,6 +338,8 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
         const bool is3d = t.target == abi::PipeTexTarget::k3D;
         const uint32_t w = t.width >> level ? t.width >> level : 1, h = t.height >> level ? t.height >> level : 1;
         const uint32_t slices = is3d ? (t.depth >> level ? t.depth >> level : 1) : t.depth;
+        const bool all = layer == abi::kPipeAllLayers;
+        if (all) layer = 0, s.layers = slices;
         if (fi.compressed || level >= t.levels || layer >= slices) return false;
         s.fmt = t.fmt, s.width = w, s.height = h, s.target = t.target, s.level = level, s.layer = layer;
         s.samples = t.samples;
@@ -339,10 +352,12 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
         } else {
             s.pitch = w * fi.bytes;
             s.sample_stride = uint64_t{s.pitch} * h;
-            if (!bo_mem(dev, v, pipe::linear_offset(t, level, layer), s.sample_stride * s.samples, s.mem)) return false;
+            const uint64_t at = pipe::linear_offset(t, level, layer);
+            if (slices > 1) s.layer_stride = pipe::linear_offset(t, level, 1) - pipe::linear_offset(t, level, 0);
+            if (!bo_mem(dev, v, at, s.layer_stride * (s.layers - 1u) + s.sample_stride * s.samples, s.mem)) return false;
         }
     } else {
-        if (level || layer) return false;
+        if (level || (layer && layer != abi::kPipeAllLayers)) return false;
         s.fmt = legacy_fmt(v), s.width = v.width, s.height = v.height, s.pitch = v.pitch;
         s.driver_zs = bo_driver_zs(dev, v);
         if (s.fmt == PipeFmt::kNone || !s.pitch || uint64_t{s.pitch} * s.height > v.size ||
@@ -472,22 +487,24 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
 
     ShaderObj* vs = pc.vs_id ? find_shader(pc, pc.vs_id) : nullptr;
     ShaderObj* fs = pc.fs_id ? find_shader(pc, pc.fs_id) : nullptr;
-    if (!vs || (pc.fs_id && !fs)) return abi::kErrInval;
+    ShaderObj* gs = pc.gs_id ? find_shader(pc, pc.gs_id) : nullptr;
+    if (!vs || (pc.fs_id && !fs) || (pc.gs_id && !gs)) return abi::kErrInval;
     // Without driver queries, draws of an active samples query are counted in software.
     const bool sw_query = pc.samples_q() && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev);
     // Driver programs when every bound shader has one, otherwise the software programs.
-    pc.sw_draw = force_sw || sw_query || !hw_mode(dev) || !vs->hw || (fs && !fs->hw);
+    pc.sw_draw = force_sw || sw_query || !hw_mode(dev) || !vs->hw || (fs && !fs->hw) || (gs && !gs->hw);
     if (!force_sw)
         pc.sw_why = sw_query ? "samples query without driver queries" : !vs->hw ? "vertex shader in software"
-                                                                          : "fragment shader in software";
+                    : gs && !gs->hw ? "geometry shader in software" : "fragment shader in software";
     // software programs of shaders the driver compiled are created when a draw first needs them
-    ShaderObj* const objs[2] = {vs, fs};
+    ShaderObj* const objs[3] = {vs, fs, gs};
     for (ShaderObj* s : objs)
         if (pc.sw_draw && s && !s->sw && (!g_sw_backend.shader_create || !(s->sw = g_sw_backend.shader_create(*s->ir))))
             return abi::kErrNotImpl;
     auto handle = [&](ShaderObj* s) { return s ? (pc.sw_draw ? static_cast<pipe::Shader*>(s->sw) : s->hw) : nullptr; };
     st.vs = handle(vs), st.vs_ir = vs->ir;
     st.fs = handle(fs), st.fs_ir = fs ? fs->ir : nullptr;
+    st.gs = handle(gs), st.gs_ir = gs ? gs->ir : nullptr;
 
     uint32_t vb_used = 0;
     for (uint32_t i = 0; i < st.nattrib; ++i) vb_used |= 1u << st.attrib[i].slot;
@@ -517,6 +534,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
             return abi::kErrInval;
         st.edge.stride = pc.edge.stride, st.edge.on = true;
     }
+    st.so.append = pc.so_append, st.so.vertices = pc.so_append ? pc.so_vertices : 0;
     st.so.nbuf = pc.nso, st.so.ndecl = static_cast<uint32_t>(pc.so_decls.size()), st.so.decl = pc.so_decls.data();
     for (uint32_t i = 0; i < pc.nso; ++i) {
         BoView v;
@@ -527,7 +545,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     pc.tex_views = false;
     for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
         if (const int32_t r = resolve_stage(dev, pc, pid, s, s ? st.fs_ir : st.vs_ir)) return r;
-    return 0;
+    return st.gs_ir ? resolve_stage(dev, pc, pid, pipe::kStageGs, st.gs_ir) : 0;
 }
 
 int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t* wire, uint32_t nbytes) {
@@ -579,6 +597,7 @@ int32_t shader_destroy(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
         if (pc.vs_id == id) pc.vs_id = 0;
         if (pc.fs_id == id) pc.fs_id = 0;
         if (pc.cs_id == id) pc.cs_id = 0;
+        if (pc.gs_id == id) pc.gs_id = 0;
         return 0;
     }
     return abi::kErrNoEnt;
@@ -896,11 +915,24 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     return g_sw_backend.blit_region(sm.base, sm.extent, ds, ss, b) ? 0 : abi::kErrInval;
 }
 
+// prim if a geometry shader with this input type takes it, another type otherwise
+abi::PipePrim gs_draw_prim(shader::GsPrim in, abi::PipePrim prim) {
+    using D = abi::PipePrim;
+    using G = shader::GsPrim;
+    const bool ok = in == G::kPoints ? prim == D::kPoints
+                  : in == G::kLines ? prim == D::kLines || prim == D::kLineStrip || prim == D::kLineLoop
+                  : in == G::kLinesAdj ? prim == D::kLinesAdj || prim == D::kLineStripAdj
+                  : in == G::kTriangles ? prim == D::kTriangles || prim == D::kTriangleStrip || prim == D::kTriangleFan
+                                        : prim == D::kTrianglesAdj || prim == D::kTriangleStripAdj;
+    return ok ? prim : prim == D::kPoints ? D::kLines : D::kPoints;
+}
+
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw& d) {
-    if (d.prim > abi::PipePrim::kPolygon || !d.count || !d.instances || d.instances > kMaxInstances)
+    if (d.prim > abi::PipePrim::kTriangleStripAdj || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
     if (d.indexed && (pc.ib.handle == kPipeNone)) return abi::kErrInval;
     if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
+    if (pc.st.gs_ir && d.prim != gs_draw_prim(pc.st.gs_ir->gs_in, d.prim)) return abi::kErrInval;
     const SwMem sm(dev);
     // state the driver cannot execute runs in software for this draw only
     reason_clear(dev);
@@ -930,7 +962,31 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
         }
     }
     uint64_t* samples = pc.samples_q() ? &pc.samples_q()->sw : nullptr;
-    return g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
+    pipe::PrimCount prims;
+    QueryObj *gen = pc.active(abi::PipeQueryType::kPrimsGenerated), *wr = pc.active(abi::PipeQueryType::kPrimsWritten);
+    const bool count = gen || wr || pc.so_append;
+    if (!g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples, count ? &prims : nullptr)) return abi::kErrInval;
+    if (gen) gen->sw += prims.generated;
+    if (wr) wr->sw += prims.written;
+    pc.so_vertices += prims.vertices;
+    pc.st.dirty = 0;
+    return 0;
+}
+
+int32_t run_clear(fb::FbDev* dev, PipeClient& pc, const pipe::Clear& c) {
+    pipe::State& st = pc.st;
+    const SwMem sm(dev);
+    // targets the driver cannot clear are cleared in software when its layouts are linear
+    reason_clear(dev);
+    if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
+    if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
+        return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
+    if (hw_mode(dev)) dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");
+    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() && st.color[0].width == dev->width &&
+        st.color[0].height == dev->height)
+        dev->hw_sync_front(dev, static_cast<uint32_t>(st.color[0].mem.vram), 0u, 0u, dev->width, dev->height);
+    return g_sw_backend.clear(sm.base, sm.extent, st, c) ? 0 : abi::kErrInval;
 }
 
 // Compute shader, stage 2 constants and textures, storage buffers and images the shader declares.
@@ -1073,7 +1129,7 @@ int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     } else {
         // A query without draws still completes after the work before it
         if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);
-        if (g_open == q) query_close(dev);
+        if (query_open(q)) query_close(dev, q->type);
     }
     q->active = false;
     pc.active_q[static_cast<uint32_t>(q->type)] = nullptr;
@@ -1169,7 +1225,10 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if ((arg(1) && (!vs || vs->ir->stage != shader::Stage::kVertex)) ||
             (arg(2) && (!fs || fs->ir->stage != shader::Stage::kFragment)))
             return abi::kErrInval;
-        pc.vs_id = arg(1), pc.fs_id = arg(2), st.dirty |= pipe::kDirtyShaders;
+        const uint32_t gid = need(4) ? arg(3) : 0;
+        const ShaderObj* gs = gid ? find_shader(pc, gid) : nullptr;
+        if (gid && (!gs || gs->ir->stage != shader::Stage::kGeometry)) return abi::kErrInval;
+        pc.vs_id = arg(1), pc.fs_id = arg(2), pc.gs_id = gid, st.dirty |= pipe::kDirtyShaders;
         return 0;
     }
     case GpuCmdOp::kPipeSetTargets: {
@@ -1295,7 +1354,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         st.dirty |= pipe::kDirtyVertex;
         return 0;
     case GpuCmdOp::kPipeSetStreamOut: {
-        const uint32_t nb = arg(1), nd = arg(2), at = 3 + 4 * nb;
+        const uint32_t nb = arg(1) & ~abi::kPipeStreamAppend, nd = arg(2), at = 3 + 4 * nb;
         if (!need(3) || nb > abi::kPipeMaxStreamBuffers || nd > abi::kPipeMaxStreamDecls || !need(at + 3 * nd)) return abi::kErrInval;
         pc.nso = 0;
         if (!pc.so_decls.resize(nd)) return abi::kErrNoMem;
@@ -1315,7 +1374,8 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
             pc.so_decls[i] = {static_cast<shader::Sem>(out & 0xffu), static_cast<uint8_t>(out >> 8), static_cast<uint8_t>(first),
                               static_cast<uint8_t>(n), static_cast<uint8_t>(buf), static_cast<uint16_t>(off)};
         }
-        pc.nso = nb, st.dirty |= pipe::kDirtyVertex;
+        pc.nso = nb, pc.so_append = arg(1) & abi::kPipeStreamAppend, st.dirty |= pipe::kDirtyVertex;
+        if (!pc.so_append) pc.so_vertices = 0;
         return 0;
     }
     case GpuCmdOp::kPipeSetConstants: {
@@ -1467,19 +1527,20 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         }
         c.depth = clampf(argf(6), 0.0f, 1.0f), c.stencil = static_cast<uint8_t>(arg(7));
         if (const int32_t r = resolve(dev, pc, pid, false)) return r;
-        const SwMem sm(dev);
-        // targets the driver cannot clear are cleared in software when its layouts are linear
-        reason_clear(dev);
-        if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
-        if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
-            return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
-        if (hw_mode(dev)) dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-        if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() &&
-            st.color[0].width == dev->width && st.color[0].height == dev->height) {
-            dev->hw_sync_front(dev, static_cast<uint32_t>(st.color[0].mem.vram), 0u, 0u, dev->width, dev->height);
+        uint32_t layers = st.zs.layers;
+        for (uint32_t i = 0; i < st.ncolor; ++i) layers = st.color[i].layers > layers ? st.color[i].layers : layers;
+        if (layers == 1) return run_clear(dev, pc, c);
+        for (uint32_t l = 0; l < layers; ++l) {
+            st.zs = {}, st.dirty |= pipe::kDirtyTargets;
+            for (uint32_t i = 0; i < st.ncolor; ++i) {
+                st.color[i] = {};
+                if (pc.color_h[i] != kPipeNone)
+                    (void)surface(dev, pid, pc.color_h[i], false, pc.color_level[i], l, st.color[i], pc.color_fmt[i]);
+            }
+            if (pc.zs_h != kPipeNone) (void)surface(dev, pid, pc.zs_h, true, pc.zs_level, l, st.zs);
+            if (const int32_t r = run_clear(dev, pc, c)) return r;
         }
-        return g_sw_backend.clear(sm.base, sm.extent, st, c) ? 0 : abi::kErrInval;
+        return 0;
     }
     case GpuCmdOp::kBufWrite: {
         BoView v;

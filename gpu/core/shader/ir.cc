@@ -17,7 +17,6 @@ static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<size_t>(Op::kCount))
 // Resource limits for untrusted modules
 constexpr uint32_t kMaxIo = 32, kMaxTemps = 4096, kMaxImm = 65536;
 constexpr uint32_t kMaxCbufVec4 = 4096, kMaxCbufs = 16, kMaxUnits = 32, kMaxArrays = 64;
-constexpr uint32_t kMaxGsVertices = 1024;
 constexpr uint32_t kMaxSbufs = 32, kMaxImages = 32, kMaxShared = 1u << 16, kMaxLocal = 1024;
 constexpr uint32_t kMagic = 0x31524947; // "GIR1"
 

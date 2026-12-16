@@ -1296,7 +1296,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.core = want.version >= 32 ? want.core : want.version == 31 && want.forward;
     g.fwd_compat = want.version >= 30 && want.forward;
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
-    const int have = gl31() ? 31 : gl30() ? 30 : g.glsl ? 21 : 15;
+    const int have = gl32() ? 32 : gl31() ? 31 : gl30() ? 30 : g.glsl ? 21 : 15;
     if (want.version > have) {
         glDestroyContext();
         return false;
@@ -2332,9 +2332,9 @@ const GLubyte* glGetString(GLenum name) {
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
     if (name == GL_VERSION)
-        return reinterpret_cast<const GLubyte*>(gl31() ? "3.1 krnl-gl" : gl30() ? "3.0 krnl-gl" : ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
+        return reinterpret_cast<const GLubyte*>(gl32() ? "3.2 krnl-gl" : gl31() ? "3.1 krnl-gl" : gl30() ? "3.0 krnl-gl" : ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
     if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl)
-        return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 140u ? "1.40" : glsl_max_version() >= 130u ? "1.30" : "1.20");
+        return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 150u ? "1.50" : glsl_max_version() >= 140u ? "1.40" : glsl_max_version() >= 130u ? "1.30" : "1.20");
     if (name == GL_PROGRAM_ERROR_STRING_ARB && ctx().arb) return reinterpret_cast<const GLubyte*>(arb_error_string());
     if (name == GL_EXTENSIONS && !ctx().core) return reinterpret_cast<const GLubyte*>(extension_string());
     set_err(GL_INVALID_ENUM);
@@ -2828,9 +2828,11 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_MAJOR_VERSION) {
         params[0] = gl30() ? 3 : g.glsl ? 2 : 1;
     } else if (pname == GL_MINOR_VERSION) {
-        params[0] = gl31() ? 1 : gl30() ? 0 : g.glsl ? 1 : 5;
+        params[0] = gl32() ? 2 : gl31() ? 1 : gl30() ? 0 : g.glsl ? 1 : 5;
     } else if (pname == GL_NUM_EXTENSIONS) {
         params[0] = static_cast<GLint>(extension_count());
+    } else if (pname == GL_CONTEXT_PROFILE_MASK && gl32()) {
+        params[0] = static_cast<GLint>(g.core ? GL_CONTEXT_CORE_PROFILE_BIT : GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
     } else if (pname == GL_CONTEXT_FLAGS) {
         params[0] = g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0;
     } else {
@@ -4852,7 +4854,7 @@ void glBegin(GLenum mode) {
     if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kBegin, mode, {}})) return;
     GlContext& g = ctx();
-    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
+    if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     // An enabled program that failed to load rejects rendering (ARB_vertex_program section 2.14.1.9)
     if (draw_invalid()) return set_err(GL_INVALID_OPERATION);
@@ -5561,7 +5563,7 @@ void glEdgeFlagPointerEXT(GLsizei stride, GLsizei count, const GLboolean* ptr) {
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     GlContext& g = ctx();
     if (g.rec_list_id && count > 0 && dl_compile_draw(mode, count, &first, 0u, nullptr)) return;
-    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
+    if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (g.in_begin || draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if (!xfb_mode_ok(mode) || !fb_draw_ok()) return;
@@ -5638,7 +5640,7 @@ static bool draw_restart_runs(GLenum mode, GLsizei count, GLenum type, const voi
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     GlContext& g = ctx();
-    if (misc_cap_on<GL_PRIMITIVE_RESTART>() && count > 0 && mode <= last_draw_mode() && !g.in_begin &&
+    if (misc_cap_on<GL_PRIMITIVE_RESTART>() && count > 0 && draw_mode_valid(mode) && !g.in_begin &&
         (type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT) &&
         (g.rec_list_id || fb_mode() || !(glsl_active() || ff_pipe_active())) && draw_restart_runs(mode, count, type, indices))
         return;
@@ -5647,7 +5649,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
         const uint8_t* ib = resolve_vbo_elem(indices, g.bound_ibo, 0u, sz, static_cast<size_t>(count) * sz);
         if (ib && dl_compile_draw(mode, count, nullptr, type, ib)) return;
     }
-    if (mode > last_draw_mode() || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
+    if (!draw_mode_valid(mode) || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
         return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
@@ -5767,7 +5769,7 @@ void glFogCoordPointer(GLenum type, GLsizei stride, const void* ptr) {
 }
 
 void glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount) {
-    if (mode > last_draw_mode()) { set_err(GL_INVALID_ENUM); return; }
+    if (!draw_mode_valid(mode)) { set_err(GL_INVALID_ENUM); return; }
     if (drawcount < 0) { set_err(GL_INVALID_VALUE); return; }
     if (!first || !count || drawcount == 0) return;
     for (GLsizei i = 0; i < drawcount; ++i) {
@@ -5779,7 +5781,7 @@ void glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GL
 }
 
 void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei drawcount) {
-    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
+    if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
     if (drawcount < 0) return set_err(GL_INVALID_VALUE);
     if (!count || !indices || drawcount == 0) return;
     for (GLsizei i = 0; i < drawcount; ++i)
@@ -5905,7 +5907,7 @@ static void end_query(GlQuery& q) {
     flush_tris();
     uint32_t& id = *query_slot(q.target);
     q.active = false;
-    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result;
+    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result, q.pending = q.gpu_part;
     else q.pending = q.on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
     id = 0u;
 }
@@ -5961,7 +5963,7 @@ void glBeginQuery(GLenum target, GLuint id) {
     if (q.active || (q.created && q.target != target)) return set_err(GL_INVALID_OPERATION);
     flush_tris(); // earlier geometry is not counted
     q.allocated = q.created = q.active = true;
-    q.pending = false, q.result = 0u, q.target = target;
+    q.pending = q.gpu_part = false, q.result = 0u, q.target = target;
     *cur = id;
     const uint32_t t = query_target(target);
     if (t == kNoQueryTarget) q.result = xfb_count(target); // counted on the CPU, the difference is the result
@@ -6002,7 +6004,7 @@ bool query_value(GLuint id, GLenum pname, uint64_t& v) {
     if (q->pending) {
         uint64_t r = 0u;
         const QueryPoll p = query_poll(id, pname == GL_QUERY_RESULT, r);
-        if (p == QueryPoll::kReady) q->result = r;
+        if (p == QueryPoll::kReady) q->result = r + (q->gpu_part ? q->result : 0u);
         q->pending = p == QueryPoll::kPending;
     }
     v = pname == GL_QUERY_RESULT ? q->result : (q->pending ? GL_FALSE : GL_TRUE);

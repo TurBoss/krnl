@@ -48,10 +48,12 @@ bool ubo_get_integer(GLenum pname, const sl::Options& o, GLint& v) {
     case GL_UNIFORM_BUFFER_BINDING: v = static_cast<GLint>(ctx().ubo.bound); return true;
     case GL_MAX_VERTEX_UNIFORM_BLOCKS:
     case GL_MAX_FRAGMENT_UNIFORM_BLOCKS: v = static_cast<GLint>(o.max_stage_blocks); return true;
+    case GL_MAX_GEOMETRY_UNIFORM_BLOCKS: v = static_cast<GLint>(gs_ok() ? o.max_stage_blocks : 0u); return true;
     case GL_MAX_COMBINED_UNIFORM_BLOCKS: v = static_cast<GLint>(o.max_combined_blocks); return true;
     case GL_MAX_UNIFORM_BUFFER_BINDINGS: v = static_cast<GLint>(kMaxUboBindings); return true;
     case GL_MAX_UNIFORM_BLOCK_SIZE: v = static_cast<GLint>(o.max_block_size); return true;
     case GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS:
+    case GL_MAX_COMBINED_GEOMETRY_UNIFORM_COMPONENTS:
     case GL_MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS:
         v = static_cast<GLint>(comps + o.max_stage_blocks * (o.max_block_size / 4u));
         return true;
@@ -219,6 +221,7 @@ void glGetActiveUniformBlockiv(GLuint program, GLuint index, GLenum pname, GLint
     case GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS: *params = static_cast<GLint>(block_uniforms(*p, block_head(*p, index), nullptr)); break;
     case GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: block_uniforms(*p, block_head(*p, index), params); break;
     case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: *params = b.stages & 1u; break;
+    case GL_UNIFORM_BLOCK_REFERENCED_BY_GEOMETRY_SHADER: *params = b.stages >> 2 & 1u; break;
     case GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: *params = b.stages >> 1 & 1u; break;
     default: set_err(GL_INVALID_ENUM); break;
     }

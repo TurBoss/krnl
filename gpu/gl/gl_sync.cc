@@ -148,7 +148,7 @@ void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, 
     glDrawElementsInstanced(mode, count, type, indices, instances);
 }
 void glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices, GLsizei draws, const GLint* base) {
-    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
+    if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
     if (draws < 0) return set_err(GL_INVALID_VALUE);
     if (!count || !indices || !base) return;
     for (GLsizei i = 0; i < draws; ++i)

@@ -237,11 +237,14 @@ enum class GpuCmdOp : uint16_t {
     // Floats are IEEE-754 single precision; state persists per client until changed.
     kPipeShaderCreate   = 0x0200, // [hdr, id, nbytes, gpu::shader wire module...]
     kPipeShaderDestroy  = 0x0201, // [hdr, id]
-    kPipeBindShaders    = 0x0202, // [hdr, vs_id, fs_id]
+    kPipeBindShaders    = 0x0202, // [hdr, vs_id, fs_id, optional gs_id (0 = none)]; a geometry shader takes draws of its
+                                  //  input primitive type; its stage number in other commands is 3
     kPipeSetTargets     = 0x0203, // [hdr, ncolor (0..8), zs_handle (kPipeNone), zs_level, zs_layer,
                                   //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice;
                                   //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i;
-                                  //  optional view format * ncolor (PipeFmt, kNone: the image's)
+                                  //  optional view format * ncolor (PipeFmt, kNone: the image's);
+                                  //  layer kPipeAllLayers: clears reach every layer of the level, draws the one the
+                                  //  geometry shader selects (the first without)
     kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
     kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]
     kPipeSetBlend       = 0x0206, // [hdr, rt, enable, src_rgb, dst_rgb, eq_rgb, src_a, dst_a, eq_a, color_mask]
@@ -295,7 +298,7 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetTexBuffer   = 0x0222, // [hdr, stage, unit, buf_handle (kPipeNone), fmt (PipeFmt), offset, elements, swizzle
                                   //  (optional, as kPipeSetTexture)]: a kBuffer texture over a buffer range,
                                   //  elements <= PipeCaps::max_texel_buffer
-    kPipeSetStreamOut   = 0x0223, // [hdr, nbuffers (0..4, 0 = off), ndecls, PipeStreamBuffer * nbuffers,
+    kPipeSetStreamOut   = 0x0223, // [hdr, nbuffers (0..4, 0 = off) | kPipeStreamAppend, ndecls, PipeStreamBuffer * nbuffers,
                                   //  PipeStreamDecl * ndecls (ascending offsets per buffer)]: draws write the vertices
                                   //  of their points, lines and triangles from the start of every buffer range, as
                                   //  long as whole primitives fit in all of them
@@ -312,6 +315,8 @@ enum class GpuCmdOp : uint16_t {
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
+constexpr uint32_t kPipeAllLayers = 0xffffffffu;    // kPipeSetTargets, kPipeFeatGeometry
+constexpr uint32_t kPipeStreamAppend = 1u << 8;      // kPipeSetStreamOut: continue after the last vertex written
 
 // 2D pixel formats, named from the most to the least significant bit of a little-endian pixel word (DRM fourcc
 // order: kRgb888 is stored B, G, R). X bits read as opaque and are undefined after a write.
@@ -426,6 +431,7 @@ constexpr uint32_t kPipeFeatTexRgtc      = 1u << 28; // BC4 and BC5, unsigned an
 constexpr uint32_t kPipeFeatCubeFaces   = 1u << 18; // kPipeSamplerCubeFaces is followed
 constexpr uint32_t kPipeFeatTexMs       = 1u << 29; // multisampled textures are fetched by sample (k2DMS, k2DMSArray)
 constexpr uint32_t kPipeFeatCompute      = 1u << 20; // compute shaders, storage buffers and images (PipeCaps max_cs_*)
+constexpr uint32_t kPipeFeatGeometry    = 1u << 22; // geometry shaders, adjacency, layered targets, primitive queries
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
@@ -447,7 +453,10 @@ struct PipeCaps {
     uint32_t max_cs_size_x, max_cs_size_y, max_cs_size_z; // workgroup size limits
     uint32_t max_cs_shared; // shared memory bytes per workgroup
     uint32_t max_cs_storage_bufs, max_cs_images; // kPipeSetStorageBuffer / kPipeSetImage slots of the compute stage
-    uint32_t reserved[8]; // reserved[0]: features2
+    uint32_t features2;
+    uint32_t max_gs_vertices, max_gs_vec4s; // a geometry shader's output vertices, and vec4s over all of them
+    uint32_t max_gs_inputs, max_gs_outputs; // vec4s per vertex
+    uint32_t reserved[3];
 };
 static_assert(sizeof(PipeCaps) == 160);
 
@@ -554,8 +563,10 @@ constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); 
 // kTimestamp: time of one clock of the device, in nanoseconds, at the completion of the commands before
 // kPipeQueryEnd, or when kPipeQueryEnd executes with kPipeQueryNow (ARB_timer_query).
 // One query per type is active at a time.
-enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed, kFence, kTimestamp };
-constexpr uint32_t kPipeQueryTypes = 4;
+// kPrimsGenerated and kPrimsWritten (kPipeFeatGeometry) count the primitives after the last vertex stage and those
+// that fitted into the stream buffers.
+enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed, kFence, kTimestamp, kPrimsGenerated, kPrimsWritten };
+constexpr uint32_t kPipeQueryTypes = 6;
 constexpr uint32_t kPipeQueryNow    = 1u << 1; // kPipeQueryBegin of a kTimestamp
 constexpr uint32_t kPipeQueryResume = 1u << 0; // kPipeQueryBegin: add to the previous result instead of restarting
 constexpr uint32_t kPipeQueryWait   = 1u << 0; // DrmOp::kPipeQuery: block until the result is available

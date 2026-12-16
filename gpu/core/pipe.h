@@ -64,7 +64,7 @@ struct Surface {
 };
 // One sample of a linear surface as a surface of its own
 inline Surface sample_plane(Surface s, uint32_t i) {
-    if (s.samples > 1) s.mem = {s.mem.vram + i * s.sample_stride, s.sample_stride}, s.samples = 1;
+    if (s.samples > 1) s.mem = {s.mem.vram + i * s.sample_stride, s.layer_stride * (s.layers - 1) + s.sample_stride}, s.samples = 1;
     return s;
 }
 
@@ -237,6 +237,8 @@ struct StreamOut {
     StreamBuffer buf[abi::kPipeMaxStreamBuffers];
     uint32_t nbuf = 0, ndecl = 0; // nbuf 0: off
     const StreamDecl* decl = nullptr;
+    bool append = false;   // continue where the previous draw ended: drivers keep the position,
+    uint32_t vertices = 0; // the software pipe starts after these
 };
 
 struct IndexBuffer {
@@ -284,6 +286,7 @@ struct State {
     TexBinding tex[kStages][kMaxUnits];
     StreamOut so;
     bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
+    bool count_prims = false;   // a primitive query is open
     // Compute: the shader and its storage bindings; constants and textures are stage 2 of cb / tex
     Shader* cs = nullptr;
     const shader::Module* cs_ir = nullptr;
@@ -317,6 +320,7 @@ struct Draw {
 // Primitives after the last vertex stage, and those written to the stream buffers
 struct PrimCount {
     uint64_t generated = 0, written = 0;
+    uint32_t vertices = 0; // written
 };
 
 struct Clear {

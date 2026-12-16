@@ -204,6 +204,7 @@ struct TempArray {
 // Primitives a geometry shader takes and outputs (points, line strips or triangle strips)
 #define GPU_SHADER_GS_PRIMS kPoints, kLines, kLinesAdj, kTriangles, kTrianglesAdj
 enum class GsPrim : uint8_t { GPU_SHADER_GS_PRIMS };
+constexpr uint32_t kMaxGsVertices = 1024;
 constexpr uint32_t gs_prim_vertices(GsPrim p) {
     constexpr uint8_t kN[] = {1, 2, 4, 3, 6};
     return kN[static_cast<uint8_t>(p)];

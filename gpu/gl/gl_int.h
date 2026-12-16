@@ -137,6 +137,7 @@ struct GlQuery {
     bool     active;
     bool     on_server; // gpu-srv holds the query object (counted queries)
     bool     pending;   // ended, result not yet received
+    bool     gpu_part;  // primitive query: gpu-srv counted draws with a geometry shader, added to result
     GLenum   target;    // of the first glBeginQuery
     uint64_t result;
 };
@@ -151,7 +152,7 @@ struct GlXfb {
     GLenum   mode;
     uint32_t bound; // GL_TRANSFORM_FEEDBACK_BUFFER
     GlXfbBinding bind[abi::kPipeMaxStreamBuffers];
-    uint64_t verts; // recorded since glBeginTransformFeedback
+    uint64_t verts; // recorded since glBeginTransformFeedback; nonzero after any draw with a geometry shader
     uint64_t generated, written; // primitives so far
     uint32_t query[2];           // active queries of these counts
 };
@@ -955,7 +956,14 @@ bool tex_buffer_view(const GlTexture& t, TexBufferView& v);
 bool tex_buffer_level(const GlTexture& t, GLenum pname, GLint* v); // glGetTexLevelParameter
 void tex_buffer_deleted(uint32_t id);
 bool buffer_in_texture(uint32_t id);
-bool xfb_mode_ok(GLenum mode);   // GL_INVALID_OPERATION for primitives that the active recording does not take
+// GL_INVALID_OPERATION for primitives that the geometry shader or the active recording does not take
+bool xfb_mode_ok(GLenum mode);
+size_t xfb_room(const GlXfbBinding& b); // bytes of the buffer range
+// Around a draw with a geometry shader: gpu-srv counts its primitives for the active queries
+void prim_queries(bool on);
+bool gs_ok();     // geometry shaders, adjacency primitives and layered framebuffers
+bool gs_active(); // the program in use has a geometry shader
+GLenum glsl_draw_class(GLenum mode);
 void xfb_buffer_deleted(uint32_t id);
 bool xfb_indexed(GLenum target, GLuint index, GLint& v);
 uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
@@ -1082,8 +1090,10 @@ bool enum_removed(GLenum e);    // e does not exist in this core context (enums 
 inline bool cap_removed(GLenum cap) { return enum_removed(cap) || (ctx().core && tex_tgt(cap) != kTgtCount); }
 bool ifmt_removed(GLenum ifmt); // the same of texture and renderbuffer formats
 bool vao_missing();             // INVALID_OPERATION in core contexts without a vertex array object
-// Highest mode of the draw commands
-inline GLenum last_draw_mode() { return ctx().core ? GL_TRIANGLE_FAN : GL_POLYGON; }
+inline bool draw_mode_valid(GLenum mode) {
+    return mode <= (ctx().core ? GL_TRIANGLE_FAN : GL_POLYGON) ||
+           (mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY && gs_ok());
+}
 
 inline bool begin_reject() {
     if (!ctx().in_begin) return false;
@@ -1452,6 +1462,7 @@ uint32_t extension_count();
 const char* extension_name(uint32_t i); // null past the last one
 bool gl30(); // the device has everything OpenGL 3.0 requires
 bool gl31(); // and OpenGL 3.1
+bool gl32(); // and OpenGL 3.2
 uint32_t max_cube_size(); // 0 without cube maps
 uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB

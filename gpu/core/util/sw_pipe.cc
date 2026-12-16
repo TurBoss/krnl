@@ -808,6 +808,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     r_tri = vp_rect(0.0f);
     r_line = vp_rect(fm::ceil(fm::max(line_w, line_aw) * 0.5f) + 2.0f);
 
+    so_verts = s.so.vertices;
     if (!setup_link() || !setup_vertex() || !setup_stage(vm, vsp, 0)) return false;
     if (gsp && !setup_stage(gm, gsp, pipe::kStageGs)) return false;
     gm.set_emit([](void* c, uint32_t, bool end) { static_cast<Ctx*>(c)->emit(end); }, this);
@@ -1216,7 +1217,7 @@ bool Ctx::capture(const int32_t* slots, uint32_t n) {
         so_full |= so.buf[b].mem.vram >= vram_size || so.buf[b].mem.size > vram_size - so.buf[b].mem.vram ||
                    (uint64_t{so_verts} + n) * so.buf[b].stride > so.buf[b].mem.size;
     if (!so.nbuf || so_full) return raster_on;
-    if (prims) ++prims->written;
+    if (prims) ++prims->written, prims->vertices += n;
     for (uint32_t i = 0; i < n; ++i, ++so_verts) {
         const float* src = attr(vtx(slots[i])) + cap_off;
         for (const Capture& c : caps) {
@@ -1777,7 +1778,8 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
-                 abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute;
+                 abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute | abi::kPipeFeatGeometry;
+    c.max_gs_vertices = shader::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = c.max_gs_outputs = 32;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = pipe::kMaxUnits, c.max_targets = pipe::kMaxTargets;
     c.max_attribs = pipe::kMaxAttribs, c.max_varyings = 32, c.max_cbuf_vec4s = 4096;
