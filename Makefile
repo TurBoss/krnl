@@ -1407,7 +1407,7 @@ $(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h 
 USER_GL_LIB  := build/$(ARCH)/libGL.a
 USER_SDL_LIB := build/$(ARCH)/libSDL.a
 
-$(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o $(USER_DIR)/gl_eval.o $(USER_DIR)/gl_select.o: $(USER_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_int.h $(GPU_CORE_HDRS) user/common/math.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o $(USER_DIR)/gl_eval.o $(USER_DIR)/gl_select.o $(USER_DIR)/gl_arb.o: $(USER_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_int.h $(GPU_CORE_HDRS) user/common/math.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1415,7 +1415,7 @@ $(USER_DIR)/gl_glut.o: gpu/gl/gl_glut.cc include/GL/glut.h include/EGL/egl.h gpu
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o $(USER_DIR)/gl_eval.o $(USER_DIR)/gl_select.o $(USER_DIR)/gl_glut.o $(USER_DIR)/gpu_sw_tnl.o $(GLSL_OBJS) $(USER_DIR)/gpu_shader_ir.o
+$(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o $(USER_DIR)/gl_eval.o $(USER_DIR)/gl_select.o $(USER_DIR)/gl_arb.o $(USER_DIR)/gl_glut.o $(USER_DIR)/gpu_sw_tnl.o $(GLSL_OBJS) $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_arb.o
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 

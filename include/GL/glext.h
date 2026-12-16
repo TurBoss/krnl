@@ -68,13 +68,6 @@ extern "C" {
 #define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2u
 #define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3u
 
-// GL_ARB_vertex_program / fragment_program (constants for feature-probing apps)
-#define GL_VERTEX_PROGRAM_ARB            0x8620u
-#define GL_FRAGMENT_PROGRAM_ARB          0x8804u
-#define GL_PROGRAM_FORMAT_ASCII_ARB      0x8875u
-#define GL_PROGRAM_ERROR_POSITION_ARB    0x864Bu
-#define GL_PROGRAM_ERROR_STRING_ARB      0x8874u
-
 // GL_NV_texture_env_combine4 / GL_EXT_bgra / GL_SGIS_generate_mipmap
 #define GL_BGR_EXT                       0x80E0u
 #define GL_BGRA_EXT                      0x80E1u

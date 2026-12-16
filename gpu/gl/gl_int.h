@@ -13,6 +13,7 @@
 #include "core/state.h"
 #include "core/util/sw_tnl.h"
 #include "core/pipe.h"
+#include "core/shader/arb.h"
 
 namespace glint {
 
@@ -24,6 +25,7 @@ inline constexpr uint32_t kMaxDrawBuffers = gpu::pipe::kMaxTargets;
 inline constexpr uint32_t kMaxTextureMbytes = 1024;
 
 struct GlslState;
+struct ArbState;
 struct SavedClientAttrib;
 
 template <typename T>
@@ -69,6 +71,8 @@ using gpu::core::util::Mat4;
 using gpu::core::util::ScreenTri;
 
 constexpr size_t kMatrixStackDepth = 32;
+// ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
+constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
 constexpr size_t kMaxTexUnits      = 32; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxStageTexUnits = 16; // GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
@@ -546,6 +550,8 @@ struct GlContext : GlClientArrays {
     // Matrix stacks
     GLenum    mat_mode;
     Mat4      mv_stack[kMatrixStackDepth];
+    Mat4      prog_stack[kMaxProgramMatrices][kProgMatrixStackDepth];
+    size_t    prog_top[kMaxProgramMatrices];
     Mat4      proj_stack[kMatrixStackDepth];
     size_t    mv_top, proj_top;
     Mat4      mvp_cached;
@@ -556,6 +562,7 @@ struct GlContext : GlClientArrays {
     uint32_t  tex_serial;
     DynArray<GlBuffer>  buffers;
     GlslState* glsl;      // GLSL objects and programmable pipeline state, nullptr without kDrmCapPipe
+    ArbState* arb;        // ARB vertex and fragment programs, with glsl
     abi::PipeCaps pipe_caps;
 
     // Generic vertex attributes (GL 2.0)
@@ -943,6 +950,36 @@ inline uint8_t* cs_buf() {
     GlContext& g = ctx();
     return g.shm_buf ? reinterpret_cast<uint8_t*>(g.shm_buf + sizeof(abi::DrmReq)) : g.cs;
 }
+
+// ARB vertex and fragment programs (gl_arb.cc); stage 0 vertex, 1 fragment
+struct ArbProg {
+    GLenum target = 0;
+    bool bound = false;           // a program object once bound (glIsProgramARB)
+    gpu::Vec<char> src;
+    gpu::shader::arb::Program prg;
+    gpu::Vec<float> local;             // 4 floats per program.local index
+    uint32_t serial = 0;          // changes with each successful glProgramStringARB
+};
+struct ArbState {
+    gpu::Vec<ArbProg*> objs;           // name - 1, nullptr if unused
+    ArbProg def[2];               // program objects 0
+    ArbProg* cur[2] = {&def[0], &def[1]};
+    GLuint cur_name[2] = {0, 0};
+    gpu::Vec<float> env[2];            // 4 floats per program.env index
+    gpu::shader::arb::Limits lim[2];
+    int32_t err_pos = -1;
+    gpu::Vec<char> err;                // GL_PROGRAM_ERROR_STRING_ARB, NUL-terminated
+    uint32_t serial = 0;
+};
+bool arb_init(const abi::PipeCaps& caps);
+void arb_shutdown();
+// Enabled stage program, nullptr when disabled; draws fail while an enabled program is not loaded
+const ArbProg* arb_stage(uint32_t stage);
+bool arb_active();  // an ARB program replaces a stage and no GLSL program is in use
+bool arb_invalid(); // an enabled stage has no valid program (GL_INVALID_OPERATION on draws)
+int arb_state(GLenum pname, GLfloat* p); // single-value program queries, 0 if pname is none of them
+const char* arb_error_string();
+void glsl_arb_forget(const ArbProg& p); // drops pipeline programs built from p (gl_glsl.cc)
 
 // GLSL programs on the programmable pipeline (gl_glsl.cc)
 bool glsl_init();
