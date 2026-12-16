@@ -357,10 +357,14 @@ Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
 - Compute storage buffers (dense from g[0]) and storage images share the 14 free g[] slots: caps report 7 + 7, so
   every combination within both limits compiles. Storage images are pitch linear with per-format compiled variants
   (`pipe_cp_variant`), sRGB through the transfer function in the shader.
-- Open: graphics stages read storage buffers through c[1..15] (maxStorageBufferRange 64 KiB, spec 2^27), and
-  sampled images, storage images, texel buffers and input attachments share the 16 units, so the per-stage
-  descriptor minimums cannot all hold at once. Plan: fetch-only resources on TIC slots above 16 (TEX TIC index
-  bits 9-16, Mesa E:1715; UNVERIFIED on the G86).
+- Graphics stages read storage buffer b (read only) as texel fetches of an R32UI ONE_D_BUFFER TIC bound at slot
+  16 + b with TSC 0 (`ldg_tic`, `sbuf_tex`): 16 per stage, 512 MiB per binding (the 2^27 texel limit), so
+  maxStorageBufferRange is 512 MiB. TIC slots 16..31 (TEX TIC index bits 9-16, Mesa E:1715) and fetches past a
+  buffer view returning 0 were verified on the G86 (cs-ticprobe). TSC 0 is bound to a storage buffer entry when
+  no texture uses unit 0.
+- The first draw after a dispatch serializes the compute and 3D engines and flushes the constant and vertex caches.
+- Open: sampled images, storage images, texel buffers and input attachments still share the 16 units, so the
+  per-stage descriptor minimums cannot all hold at once; fetch-only units can move to TIC slots above 16 too.
 
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 
