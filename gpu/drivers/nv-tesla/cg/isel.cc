@@ -264,6 +264,14 @@ private:
         emit(logic_imm(0, op, 0, a && !n ? 0x7fffffffu : 0x80000000u), vr(t), x);
         return vr(t);
     }
+    // Memory store / atomic data: $r63 there is not zero (G86 stored junk), so zero takes a register
+    Val data_reg(Val x) {
+        x = reg(x, false);
+        if (x.k != kZero) return x;
+        const Val t = vr(vnew());
+        emit(mov_imm(0, 0), t);
+        return t;
+    }
     // B / C field operand: register, zero or a directly addressable c[] word
     Val opnd(Val x, bool flt) {
         if (flt) x = fmods(x);
@@ -1627,13 +1635,9 @@ void Isel::mem(const Inst& in) {
     Val v[4] = {kZ, kZ, kZ, kZ};
     for (uint8_t c = 0; c < 4; ++c) {
         if (!(st || (atom && !c)) || !(in.dst.mask & (1u << c))) continue;
-        v[c] = reg(src(in, 1, c), false);
-        if (st && v[c].k == kZero) { // store data comes from the D field: $r63 there stored non-zero values (G86)
-            v[c] = vr(vnew());
-            emit(mov_imm(0, 0), v[c]);
-        }
+        v[c] = data_reg(src(in, 1, c));
     }
-    const Val cmp = atom && in.atom == AtomOp::kCmpXchg ? reg(src(in, 2, 0), false) : kZ;
+    const Val cmp = atom && in.atom == AtomOp::kCmpXchg ? data_reg(src(in, 2, 0)) : kZ;
     const Val a = reg(src(in, 0, 0), false), q = vr(vnew());
     emit(shift_imm(0, rf(a), 2, true, false), q, a);
     if (!g && !vram) emit(shl_a(kA1, rf(a), 0), kZ, a, kZ, kZ, 0);
