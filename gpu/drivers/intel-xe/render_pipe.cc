@@ -23,8 +23,22 @@ struct VarKey {
 struct Variant {
     VarKey key;
     gpu::Vec<eu::VueSlot> prev; // outputs of the stage before
+    gpu::Vec<uint32_t> images;  // Images::key
     XeShader* sh = nullptr;
 };
+
+// Image units of a compute shader as bound: how its program accesses them
+struct Images {
+    eu::ImageAccess access[eu::kMaxImageUnits];
+    gpu::Vec<uint32_t> key; // per declared image: format and surface count
+};
+
+bool same_key(const gpu::Vec<uint32_t>& a, const gpu::Vec<uint32_t>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i]) return false;
+    return true;
+}
 
 // pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour, and
 // variants, also by the outputs of the stage before where the program depends on them (linked).
@@ -53,7 +67,11 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
-                 abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry | abi::kPipeFeatDualSrc;
+                 abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry | abi::kPipeFeatDualSrc |
+                 abi::kPipeFeatCompute;
+    // 64 threads of 16 channels; shared memory of a subslice a workgroup gets at most (INTERFACE_DESCRIPTOR_DATA)
+    c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = eu::kMaxCsThreads * 16;
+    c.max_cs_shared = 65536, c.max_cs_storage_bufs = eu::kMaxBufs, c.max_cs_images = eu::kMaxImageUnits;
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
@@ -65,10 +83,11 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.samples_bits = c.timer_bits = 64, c.sample_counts = 1 | 2 | 4 | 8 | 16;
 }
 
-// Program for a key and, when linked, outputs of the stage before in this order; compiled on first use
-XeShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& key, const gpu::Vec<eu::VueSlot>& prev) {
+// Program for a key, the bound images and, when linked, outputs of the stage before in this order; compiled on first use
+XeShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& key, const gpu::Vec<eu::VueSlot>& prev,
+                  const Images* images = nullptr) {
     for (const Variant* v : p->variants) {
-        bool same = v->key == key && (!p->linked || v->prev.size() == prev.size());
+        bool same = v->key == key && (!p->linked || v->prev.size() == prev.size()) && (!images || same_key(v->images, images->key));
         for (size_t i = 0; same && p->linked && i < prev.size(); ++i)
             same = v->prev[i].sem == prev[i].sem && v->prev[i].index == prev[i].index;
         if (same) return v->sh;
@@ -78,6 +97,7 @@ XeShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     v->key = key;
     bool ok = p->variants.reserve(p->variants.size() + 1);
     for (const eu::VueSlot& s : prev) ok = ok && (!p->linked || v->prev.push(s));
+    for (size_t i = 0; images && i < images->key.size(); ++i) ok = ok && v->images.push(images->key[i]);
     S::Module m;
     if (ok && key.clamp) {
         uint8_t units[eu::kMaxTexUnits];
@@ -87,6 +107,7 @@ XeShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.src0_alpha = key.a0;
     if (p->linked) o.prev_vue = &v->prev;
+    if (images) o.images = images->access;
     if (!ok || !(v->sh = shader_create(d, key.clamp ? m : ir, o))) return gpu::destroy(v), nullptr;
     (void)p->variants.push(v);
     return v->sh;
@@ -477,6 +498,91 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     return ok;
 }
 
+P::Mem written(const P::Image& im, const ImageLevel& l) {
+    return {im.tex.mem.vram + l.offset, l.texels * P::fmt_info(im.tex.fmt).bytes};
+}
+
+// Images as buffers of texels, split where they exceed the size of such a surface
+bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
+    uint32_t bti = eu::kBtImage;
+    for (const S::Image& i : st.cs_ir->images) {
+        const P::Image& im = st.img[i.unit];
+        eu::ImageAccess& a = out.access[i.unit];
+        uint32_t surface = 0;
+        uint64_t texels = 0;
+        ImageLevel l;
+        if (im.bound()) {
+            if (!fmt_image(im.tex.fmt, a, surface) || !image_level(im, l)) return no(d, "image format or layout", pipe_ev(im.tex.fmt));
+            texels = l.texels;
+            if (!before_gpu_write(d, written(im, l))) return no(d, "image sync");
+            const uint32_t dims[4] = {l.width, l.height, l.depth, l.row};
+            __builtin_memcpy(s.driver[1 + i.unit], dims, sizeof(dims));
+        }
+        const uint32_t n = texels ? static_cast<uint32_t>((texels - 1) >> eu::kImageTexelBits) + 1 : 1; // unbound: a null surface
+        if (n > eu::kBtEnd - bti) return no(d, "images too large");
+        a.bti = static_cast<uint8_t>(bti), a.surfaces = static_cast<uint8_t>(n);
+        if (!out.key.push(static_cast<uint32_t>(im.bound() ? im.tex.fmt : P::PipeFmt::kNone) | n << 16)) return no(d, "out of memory");
+        const uint32_t bytes = P::fmt_info(im.tex.fmt).bytes;
+        for (uint32_t k = 0; texels; ++k) {
+            const uint64_t part = texels < kMaxTexelBuffer ? texels : kMaxTexelBuffer;
+            HwSurf h;
+            h.type = kSurftypeBuffer, h.format = surface, h.width = static_cast<uint32_t>(part), h.pitch = bytes;
+            h.addr = pool_va(d, im.tex.mem) + l.offset + (uint64_t{k} << eu::kImageTexelBits) * bytes;
+            if (!s.images.push({bti + k, h})) return no(d, "out of memory");
+            texels -= part;
+        }
+        bti += n;
+    }
+    s.image_end = st.cs_ir->images.empty() ? 0 : bti;
+    return true;
+}
+
+bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup& s) {
+    const S::Module& ir = *st.cs_ir;
+    Images images;
+    if (!setup_images(d, st, s, images)) return false;
+    for (const S::StorageBuf& sb : ir.sbufs) {
+        const P::Mem& m = st.sbuf[sb.binding];
+        s.buf_mask |= 1u << sb.binding;
+        if (!m.size) continue;
+        if (!(sb.writes ? before_gpu_write(d, m) : before_gpu_read(d, m))) return no(d, "storage buffer sync");
+        // whole dwords, below the 4 GiB of the address space
+        s.buf[sb.binding].addr = pool_va(d, m), s.buf[sb.binding].bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
+    }
+    if (x.indirect.size) {
+        if (!before_gpu_read(d, x.indirect)) return no(d, "indirect buffer sync");
+        s.indirect = pool_va(d, x.indirect);
+    }
+    for (uint32_t k = 0; k < 3; ++k) s.groups[k] = s.driver[0][k] = x.groups[k], s.local_size[k] = ir.local_size[k];
+    s.shared_bytes = ir.shared_bytes;
+    const uint64_t clamp = clamp_mask(st, P::kStageCs);
+    s.cs = clamp || !ir.images.empty() ? variant(d, ps(st.cs), ir, {.clamp = clamp}, {}, &images) : ps(st.cs)->var[0][0];
+    if (!s.cs) return no_else(d, "compute program variant");
+    return setup_stage(d, st, P::kStageCs, s.cs->prog, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
+}
+
+bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {
+    Device& d = dev(self);
+    if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
+    if (!st.cs || !st.cs_ir) return no(d, "no compute shader");
+    for (uint32_t k = 0; k < 3 && !x.indirect.size; ++k)
+        if (!x.groups[k] || x.groups[k] > P::kMaxGroups) return true;
+    if (x.indirect.size && x.indirect.size < 12) return no(d, "indirect buffer");
+    auto* s = gpu::make<ComputeSetup>();
+    if (!s) return no(d, "out of memory");
+    ++d.r3d->serial;
+    Batch b;
+    bool ok = setup_dispatch(d, st, x, *s);
+    ok = ok && ((emit_compute(d, b, *s) && render_submit(d, b)) || no(d, "dispatch batch"));
+    gpu::destroy(s);
+    if (!ok) return false;
+    for (const S::StorageBuf& sb : st.cs_ir->sbufs)
+        if (sb.writes && st.sbuf[sb.binding].size) shadows_gpu_wrote(d, st.sbuf[sb.binding]);
+    for (const S::Image& i : st.cs_ir->images)
+        if (ImageLevel l; i.writes && image_level(st.img[i.unit], l)) shadows_gpu_wrote(d, written(st.img[i.unit], l));
+    return true;
+}
+
 P::Rect clear_rect(const P::State& st, uint32_t w, uint32_t h) {
     P::Rect r{0, 0, w, h};
     if (st.scissor_en) {
@@ -678,6 +784,7 @@ void render_hook(Device& d) {
     b.pipe_shader_create = shader_create_hook;
     b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;
+    b.pipe_dispatch = dispatch_hook;
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook, b.pipe_blit_region = blit_region_hook, b.pipe_tex_size = tex_size_hook;

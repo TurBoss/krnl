@@ -1,4 +1,4 @@
-// Intel Gen12 shader compiler: vendor-neutral shader IR to EU programs (SIMD8 VS and GS, SIMD8 and SIMD16 FS)
+// Intel Gen12 shader compiler: vendor-neutral shader IR to EU programs (SIMD8 VS and GS, SIMD8 and SIMD16 FS, either for CS)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -16,7 +16,8 @@ namespace fb::xe::eu {
 //  - Push constants: Program::push lists the vec4s of the push buffer in order (two per GRF); the
 //    driver gathers them from the bound constant buffers into one 3DSTATE_CONSTANT_XS buffer. Entries
 //    with binding kDriverCb hold driver values: VS (vertex id base u32 = indexed ? base_vertex : first,
-//    0, 0, 0); FS (fragcoord y scale, fragcoord y offset, 0, 0) as f32.
+//    0, 0, 0); FS (fragcoord y scale, fragcoord y offset, 0, 0) as f32; CS vec4 0 the workgroup counts, vec4 1 + u
+//    (width, height, depth or layers, texels per row) of image unit u, all u32.
 //  - VS: inputs are vertex elements in Program::vs_attrs order, 4 dwords each, then one element whose
 //    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
@@ -25,14 +26,33 @@ namespace fb::xe::eu {
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
+//  - CS: storage buffer b at kBtBuf + b (RAW buffer surface of whole dwords), image unit u at ImageAccess::bti (buffer
+//    surfaces of kImageTexels texels each from the start of the level). The push constants are cross-thread constants, followed
+//    per thread by a GRF of 16-bit local ids for each dimension in local_ids; invocation n runs on channel n % simd of
+//    thread n / simd.
 inline constexpr uint16_t kDriverCb = 0xffff;
 inline constexpr uint32_t kSamplerStateBytes = 16;
 inline constexpr uint32_t kMaxAttrs = 32, kSwizAttrs = 16; // of a fragment shader, and those 3DSTATE_SBE_SWIZ covers
 inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
+inline constexpr uint32_t kBtBuf = kBtCbuf + kMaxPullBufs, kMaxBufs = 32, kBtImage = kBtBuf + kMaxBufs, kMaxImageUnits = 32;
+inline constexpr uint32_t kBtEnd = 240;         // binding table indices from here on are reserved
+inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
+inline constexpr uint32_t kMaxCsThreads = 64;   // of a workgroup
 
 struct VueSlot {
     gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
     uint8_t index = 0;
+};
+
+// How a compute shader accesses the texels of an image unit. Formats without typed messages are packed from R16_UINT or R32_UINT.
+struct ImageAccess {
+    enum class Pack : uint8_t { kNative, kUnorm, kUint, kUfloat };
+    Pack pack = Pack::kNative;
+    uint8_t channels = 4;           // kNative: stored channels
+    uint8_t off[4] = {}, bits[4] = {}; // otherwise the bits of R, G, B and A, width 0 when absent
+    bool srgb = false, integer = false;
+    bool atomic = true;             // a 32-bit integer format
+    uint8_t bti = 0, surfaces = 1;  // binding table entries
 };
 
 struct CgOptions {
@@ -45,6 +65,7 @@ struct CgOptions {
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
+    const ImageAccess* images = nullptr; // CS: per unit, native access at kBtImage + unit without it
 };
 
 struct PushRef {
@@ -99,6 +120,10 @@ struct Program {
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
     bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry
+    // CS
+    uint32_t simd = 8;            // channels per thread
+    uint8_t local_ids = 0;        // workgroup dimensions whose ids are in the payload
+    bool many_threads = false, barrier = false;
     uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
     uint32_t spilled = 0;         // values living in scratch for lack of registers
 };
