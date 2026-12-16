@@ -2471,9 +2471,11 @@ void test_compute_groups() {
     g_test = "compute-groups";
     if (!g_compute) return;
     const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    CsPipe c = make_cs(kSpv_groups_comp, sizeof(kSpv_groups_comp), &t, 1, 0);
-    const uint32_t grids[2][3] = {{3, 2, 4}, {1500, 1, 1}};
+    CsPipe cs[2] = {make_cs(kSpv_groupid_comp, sizeof(kSpv_groupid_comp), &t, 1, 0),
+                    make_cs(kSpv_groups_comp, sizeof(kSpv_groups_comp), &t, 1, 0)};
+    const uint32_t grids[3][4] = {{3, 2, 4, 0}, {3, 2, 4, 1}, {1500, 1, 1, 1}}; // x, y, z, with 16 KiB shared memory
     for (const auto& g : grids) {
+        CsPipe& c = cs[g[3]];
         const uint32_t n = g[0] * g[1] * g[2];
         Buf b = make_buffer(4 + n * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         memset(b.map, 0, b.size);
@@ -2485,19 +2487,21 @@ void test_compute_groups() {
         submit();
         const auto* v = reinterpret_cast<const uint32_t*>(b.map);
         auto* seen = static_cast<uint8_t*>(calloc(n, 1));
-        uint32_t bad = 0;
+        uint32_t bad = 0, first = 0;
         for (uint32_t i = 0; i < n && i < v[0] && seen; ++i) {
             const uint32_t x = v[1 + i] & 0xfff, y = v[1 + i] >> 12 & 0xfff, z = v[1 + i] >> 24;
             const uint32_t k = (z * g[1] + y) * g[0] + x;
-            if (x >= g[0] || y >= g[1] || z >= g[2] || seen[k]++) ++bad;
+            if ((x >= g[0] || y >= g[1] || z >= g[2] || seen[k]++) && !bad++) first = v[1 + i];
         }
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%ux%ux%u groups each once: %u recorded, %u wrong", g[0], g[1], g[2], v[0], bad);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "%ux%ux%u groups%s each once: %u recorded, %u wrong, first (%u %u %u)", g[0], g[1], g[2],
+                 g[3] ? " with shared memory" : "", v[0], bad, first & 0xfff, first >> 12 & 0xfff, first >> 24);
         check(seen && v[0] == n && !bad, msg);
         free(seen);
         free_buffer(b);
     }
-    free_cs(c);
+    free_cs(cs[0]);
+    free_cs(cs[1]);
 }
 
 void test_views_pools() {
