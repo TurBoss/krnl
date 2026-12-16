@@ -38,6 +38,8 @@ struct CapSym {
     Type type;
     uint32_t slot = 0, comp = 0;
     uint32_t elem = kNone; // element of the output itself
+    uint32_t name = 0;     // in Program::strings
+    uint32_t buffer = 0, offset = kNone; // bytes, with layout(xfb_offset)
 };
 
 bool subscript(const char* name, size_t len, size_t& base, uint32_t& idx);
@@ -140,6 +142,8 @@ struct Linker {
     void attributes(const AttribBinding* binds, size_t nb);
     void clip_distances(uint32_t a, uint32_t b, uint32_t& next);
     bool capture_path(const char* nm, CapSym& cs, bool& whole);
+    void capture_leaves(const CapSym& cs, Str& name, uint32_t& off);
+    void capture_layouts();
     void capture_symbols(const Capture& c);
     void capture_decls(const Capture& c);
     void color_qualifiers();
@@ -667,12 +671,13 @@ void Linker::aliasing(uint32_t s, bool out) {
         const uint32_t n = t.arr() && t.array < 0 ? 1u : slots(sh, t);
         if (locs.size() < y.loc + n && !locs.resize(y.loc + n)) return error("out of memory");
         const uint8_t mask = static_cast<uint8_t>(e.base == Base::kStruct || (y.comp == kNoComp && b) ? 15u : mask_n(e.rows) << first_comp(y));
+        const Base base = e.base == Base::kUint ? Base::kInt : e.base; // both are integers
         for (uint32_t k = 0; k < n; ++k) {
             LocUse& l = locs[y.loc + k];
             if (l.mask & mask) return error("the location of '", sh.names.str(y.name), "' is used by another variable");
-            if (l.mask && (l.base != e.base || l.interp != (y.flags & (kSymInterp | kSymCentroid))))
+            if (l.mask && (l.base != base || l.interp != (y.flags & (kSymInterp | kSymCentroid))))
                 return error("variables sharing the location of '", sh.names.str(y.name), "' differ in type or interpolation");
-            l.mask |= mask, l.base = e.base, l.interp = y.flags & (kSymInterp | kSymCentroid);
+            l.mask |= mask, l.base = base, l.interp = y.flags & (kSymInterp | kSymCentroid);
         }
     }
 }
@@ -865,7 +870,8 @@ bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
         const char* c = nm;
         Type t = s.type;
         uint32_t slot = 0, comp = 0, n;
-        cs = {i, {}, 0, 0, kNone};
+        cs = {};
+        cs.sym = i;
         auto index = [&](uint32_t limit) {
             if (!t.arr() || !number(c, n) || n >= limit) return false;
             if (cs.elem == kNone && t == s.type) cs.elem = n;
@@ -905,9 +911,80 @@ bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
     return false;
 }
 
+// The variables without members in cs follow each other from byte off on
+void Linker::capture_leaves(const CapSym& cs, Str& name, uint32_t& off) {
+    const Shader& sh = ls();
+    const Type e = cs.type.elem();
+    if (e.base != Base::kStruct) {
+        CapSym l = cs;
+        l.name = add_str(name.c_str()), l.offset = off, off += comps(sh, cs.type) * 4;
+        size_t at = caps.size(); // in the order of the buffers
+        for (; at && (caps[at - 1].buffer > l.buffer || (caps[at - 1].buffer == l.buffer && caps[at - 1].offset > l.offset)); --at) {}
+        if (!caps.push(l)) return error("out of memory");
+        for (size_t k = caps.size() - 1; k > at; --k) caps[k] = caps[k - 1];
+        caps[at] = l;
+        return;
+    }
+    const Struct& sd = sh.structs[e.strct];
+    const size_t mark = name.v.size();
+    for (uint32_t i = 0; i < cs.type.count(); ++i) {
+        if (cs.type.arr()) name << '[' << i << ']';
+        const size_t m2 = name.v.size();
+        CapSym m = cs;
+        m.slot += i * slots(sh, e), m.comp += i * comps(sh, e);
+        if (cs.type.arr() && cs.elem == kNone) m.elem = i;
+        for (uint32_t k = 0; k < sd.count; ++k) {
+            m.type = sh.members[sd.first + k].type;
+            name << '.' << sh.names.str(sh.members[sd.first + k].name);
+            capture_leaves(m, name, off);
+            name.v.resize(m2);
+            m.slot += slots(sh, m.type), m.comp += comps(sh, m.type);
+        }
+        name.v.resize(mark);
+    }
+}
+
+// Outputs with layout(xfb_offset), recorded instead of the varyings the API names (GL_ARB_enhanced_layouts)
+void Linker::capture_layouts() {
+    const Shader& sh = ls();
+    for (uint32_t i = 0; i < sh.syms.size() && ok; ++i) {
+        const Symbol& s = sh.syms[i];
+        if (s.xfb_offset == kNone || s.qual != Qual::kVarying || !(s.flags & (kSymGlobal | kSymBuiltin)) || s.hidden) continue;
+        const IoBlock* b = s.io_block != kNone ? &sh.io_blocks[s.io_block] : nullptr;
+        uint32_t span = 0, n = 1; // bytes of one block of an array
+        CapSym cs;
+        cs.sym = i, cs.type = s.type, cs.buffer = s.xfb_buffer;
+        if (b && b->array) {
+            uint32_t lo = kNone, hi = 0;
+            cs.type = s.type.elem(), n = static_cast<uint32_t>(b->array);
+            for (uint32_t k = b->first; k < b->first + b->count; ++k) {
+                const uint32_t at = sh.syms[k].xfb_offset;
+                if (at == kNone) continue;
+                const uint32_t end = at + comps(sh, sh.syms[k].type.elem()) * 4;
+                lo = at < lo ? at : lo, hi = end > hi ? end : hi;
+            }
+            span = hi - lo;
+        }
+        for (uint32_t k = 0; k < n; ++k) {
+            Str name;
+            if (b && b->array) name << sh.names.str(b->name) << '[' << k << "]." << sh.names.str(s.io_name);
+            else name << sh.names.str(b && !b->instance ? s.io_name : s.name);
+            if (b && b->array) cs.elem = k;
+            uint32_t off = s.xfb_offset + k * span;
+            capture_leaves(cs, name, off);
+            cs.slot += slots(sh, cs.type), cs.comp += comps(sh, cs.type);
+        }
+        Use& u = use[last()][i];
+        u.flags |= kSymUsed | (s.bi == Bi::kClipDistance ? kSymWritten : 0);
+        if (s.type.array > 0 && u.max_index < s.type.array - 1) u.max_index = s.type.array - 1;
+    }
+}
+
 // Captured varyings are outputs of the vertex shader whether the fragment shader reads them or not
 void Linker::capture_symbols(const Capture& c) {
     const Shader& sh = ls();
+    capture_layouts();
+    if (!caps.empty()) return;
     if (c.count && (sh.flags & kShFixedFunction)) return error("transform feedback varyings need a vertex shader");
     for (uint32_t k = 0; k < c.count; ++k) {
         const char* nm = c.names[k];
@@ -930,15 +1007,18 @@ void Linker::capture_symbols(const Capture& c) {
         Use& u = use[last()][cs.sym];
         u.flags |= kSymUsed | (sh.syms[cs.sym].bi == Bi::kClipDistance ? kSymWritten : 0);
         if (cs.elem != kNone && static_cast<int32_t>(cs.elem) > u.max_index) u.max_index = static_cast<int32_t>(cs.elem);
+        cs.name = add_str(nm), cs.buffer = c.separate ? k : 0;
         caps.push(cs);
     }
 }
 
 // Places every captured component in its buffer once the outputs are laid out
 void Linker::capture_decls(const Capture& c) {
+    const bool placed = !caps.empty() && caps[0].offset != kNone;
     p.capture_separate = c.separate;
     uint32_t at[kMaxCaptureBuffers] = {};
-    if (c.separate && c.count > kMaxCaptureBuffers) return error("too many transform feedback varyings");
+    if (!placed && c.separate && c.count > kMaxCaptureBuffers) return error("too many transform feedback varyings");
+    const uint32_t max = placed ? ls().opt.max_xfb_components : c.max_comps;
     for (uint32_t k = 0; k < caps.size(); ++k) {
         const CapSym& cs = caps[k];
         const Symbol& s = ls().syms[cs.sym];
@@ -946,9 +1026,13 @@ void Linker::capture_decls(const Capture& c) {
         const Type e = cs.type.elem();
         const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances : l.size ? l.size : cs.type.count();
         const uint32_t n = !cs.type.arr() ? 1u : cs.type == s.type ? size : cs.type.count();
-        const uint32_t b = c.separate ? k : 0u, comps = n * e.cols * e.rows;
-        if (at[b] / 4u + comps > c.max_comps) return error("too many transform feedback components in '", c.names[k], "'");
-        p.captured.push({add_str(c.names[k]), gl_type(e), n});
+        const uint32_t b = cs.buffer, comps = n * e.cols * e.rows;
+        if (placed && cs.offset < at[b]) return error("transform feedback varying '", p.str(cs.name), "' overlaps another one in the buffer");
+        if (placed) at[b] = cs.offset;
+        if (at[b] / 4u + comps > max) return error("too many transform feedback components in '", p.str(cs.name), "'");
+        const uint32_t stride = placed ? ls().xfb_stride[b] : kNone;
+        if (stride != kNone && at[b] + comps * 4u > stride) return error("transform feedback varying '", p.str(cs.name), "' exceeds layout(xfb_stride)");
+        p.captured.push({cs.name, gl_type(e), n, b, at[b]});
         uint8_t sidx = 0;
         const Sem sem = s.bi == Bi::kNone || s.bi == Bi::kClipVertex ? Sem::kGeneric
                         : s.bi == Bi::kClipDistance ? Sem::kClipDist
@@ -968,7 +1052,7 @@ void Linker::capture_decls(const Capture& c) {
                 }
                 p.capture_decls.push({sem, slot, lane, 1, static_cast<uint8_t>(b), static_cast<uint16_t>(at[b])});
             }
-        p.capture_stride[b] = static_cast<uint16_t>(at[b]);
+        p.capture_stride[b] = static_cast<uint16_t>(stride != kNone ? stride : at[b]);
     }
 }
 
@@ -1021,8 +1105,10 @@ void Linker::frag_outputs(const AttribBinding* binds, size_t nb) {
             }
             const uint8_t mask = static_cast<uint8_t>(mask_n(s.type.rows) << first_comp(s));
             for (uint32_t k = 0; k < n; ++k) {
-                if (comps_used[index][loc + k] & (s.comp == kNoComp ? 15u : mask)) error("fragment shader output '", nm, "' overlaps the location of another output");
-                comps_used[index][loc + k] |= s.comp == kNoComp ? 15u : mask;
+                uint8_t& at = comps_used[index][loc + k];
+                if (at & mask) error("fragment shader output '", nm, "' overlaps the location of another output");
+                else if (at && (p.int_outputs >> (loc + k) & 1) != s.type.integer()) error("fragment shader output '", nm, "' differs in type from another one of its location");
+                at |= mask;
             }
             used[index] |= static_cast<uint32_t>(bits << loc);
             if (s.type.integer()) p.int_outputs |= static_cast<uint32_t>(bits << loc);

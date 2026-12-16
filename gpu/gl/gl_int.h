@@ -1009,7 +1009,7 @@ void xfb_buffer_deleted(uint32_t id);
 bool xfb_indexed(GLenum target, GLuint index, GLint64& v);
 uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
 uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
-uint32_t glsl_capture_buffers(); // buffers the program in use records to, 0 without captured varyings
+uint32_t glsl_capture_buffers(); // bit per buffer the program in use records to, 0 without captured varyings
 void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
 
 bool ubo_ok();

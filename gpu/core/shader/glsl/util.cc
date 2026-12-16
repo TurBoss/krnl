@@ -192,6 +192,7 @@ uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool 
         const Member& m = sh.members[s.first + i];
         const Std140 l = std140(sh, m.type, rowm || m.row_major);
         off = (off + l.align - 1) & ~(l.align - 1);
+        if (m.offset != kNone) off = m.offset;
         if (i == member) return off;
         off += l.size;
     }
@@ -238,7 +239,7 @@ bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const T
     for (uint32_t i = 0; i < sa.count; ++i) {
         const Member& ma = a.members[sa.first + i];
         const Member& mb = b.members[sb.first + i];
-        if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || ma.row_major != mb.row_major ||
+        if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || ma.row_major != mb.row_major || ma.offset != mb.offset || ma.align != mb.align ||
             !same_struct_types(a, ma.type, b, mb.type, located))
             return false;
     }

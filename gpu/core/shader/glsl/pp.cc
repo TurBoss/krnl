@@ -968,7 +968,7 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtTexLod: return !o.texture_lod;
     case kExtTexMs: return !o.texture_ms;
     case kExtBitEnc: case kExtTexLevels: case kExtPacking: case kExt420Pack: case kExtConsDepth: case kExtAmdConsDepth: return o.max_version < 130;
-    case kExtEnhanced: return o.max_version < 140 || !o.separate;
+    case kExtEnhanced: return o.max_version < 140 || !o.separate || !o.max_xfb_buffers;
     case kExtCubeArray: return !o.cube_array;
     case kExtTexGather: case kExtTexLodq: return !o.texture_gather;
     case kExtUbo: return !o.uniform_blocks;

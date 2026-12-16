@@ -45,6 +45,7 @@ namespace gpu::shader::glsl {
 constexpr uint32_t kNoSlot = 0xffffffffu;
 // Stage index of per-stage arrays and bit of stage masks: 0 vertex, 1 fragment, 2 geometry
 constexpr uint32_t kLinkStages = 3;
+constexpr uint32_t kMaxCaptureBuffers = 4; // of transform feedback
 // Varying vec4s, which always fit the IR I/O slots next to the vertex outputs not counted as varyings
 // (position, point size, two clip distance vectors, front and back colours, fog coordinate)
 constexpr uint32_t kMaxVaryingVec4s = 32;
@@ -166,6 +167,7 @@ struct Shader {
     bool gs_has_in = false, gs_has_out = false;
     GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
     uint32_t gs_max_vertices = kNoSlot;
+    uint32_t xfb_stride[kMaxCaptureBuffers] = {kNoSlot, kNoSlot, kNoSlot, kNoSlot}; // layout(xfb_stride)
     // gl_PerVertex of the outputs (0) and geometry shader inputs (1): members of a redeclaration, used without one
     uint32_t per_vertex[2] = {0, 0};
     bool per_vertex_bare[2] = {false, false};
@@ -256,6 +258,7 @@ struct Captured {
     uint32_t name = 0;
     GlType type = GlType::kNone;
     uint32_t size = 1; // array elements recorded
+    uint32_t buffer = 0, offset = 0; // bytes from the start of the vertex
 };
 
 // Consecutive components of one output stored in a buffer
@@ -264,8 +267,6 @@ struct CaptureDecl {
     uint8_t index = 0, first = 0, count = 0, buffer = 0;
     uint16_t offset = 0; // bytes from the start of the vertex
 };
-
-constexpr uint32_t kMaxCaptureBuffers = 4;
 
 // Varying at the interface of a separable program to another one
 struct IoVar {

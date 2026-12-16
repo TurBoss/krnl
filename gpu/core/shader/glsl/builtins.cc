@@ -595,6 +595,10 @@ void prelude_text(const Shader& sh, Str& s) {
         s << "const int gl_MinProgramTexelOffset = " << o.min_texel_offset << ";\n"
           << "const int gl_MaxProgramTexelOffset = " << o.max_texel_offset << ";\n";
     }
+    if (sh.v140() && o.max_xfb_buffers) { // GL_ARB_enhanced_layouts
+        line(s, "const int gl_MaxTransformFeedbackBuffers = ", o.max_xfb_buffers);
+        line(s, "const int gl_MaxTransformFeedbackInterleavedComponents = ", o.max_xfb_components);
+    }
     if (sh.v150()) {
         line(s, "const int gl_MaxVertexOutputComponents = ", o.max_varying_vec4s * 4);
         line(s, "const int gl_MaxGeometryInputComponents = ", o.max_varying_vec4s * 4);

@@ -43,7 +43,7 @@ struct Parser {
     size_t p = 0, start = 0; // start: first token of the compilation unit
     uint32_t unit_syms = 0, unit_structs = 0, unit_blocks = 0, unit_io = 0; // those of earlier compilation units lie below
     Packing def_packing = Packing::kShared; // layout(...) uniform;
-    uint8_t def_major = 1;
+    uint8_t def_major = 1, def_xfb = 0; // layout(xfb_buffer = N) out;
     bool coord_used = false, coord_decl = false; // gl_FragCoord used, and redeclared with the layout qualifiers
     uint8_t coord = 0;
     bool depth_used = false; // gl_FragDepth used, and redeclared with a depth layout
@@ -251,6 +251,8 @@ struct Parser {
     bool parse_quals(Quals& q);
     bool parse_layout(Quals& q, uint8_t member = 0);
     bool layout_value(uint32_t& out);
+    uint8_t xfb_buffer(const Quals& q, uint8_t def);
+    uint8_t check_component(const Quals& q, const Type& t, const Token& nm);
     bool check_layout(const Quals& q);
     uint32_t init_list(Type t);
     // GLSL 4.20: qualifiers in any order and the other changes of GL_ARB_shading_language_420pack
@@ -1327,6 +1329,8 @@ bool Parser::check_layout(const Quals& q) {
     if (blk && (!uni || q.loc != kNone || q.index != kNone)) return bad("uniform block layout qualifiers must be followed by 'uniform'");
     if (q.binding != kNone && !uni) return bad("layout(binding) only applies to samplers and uniform blocks");
     if ((q.offset != kNone || q.align != kNone) && !uni) return bad("layout(offset) and layout(align) only apply to uniform blocks and their members");
+    if (q.align != kNone && (!q.align || q.align & (q.align - 1))) return bad("layout(align) must be a power of two");
+    if (q.xfb_offset != kNone && q.xfb_offset % 4) return bad("layout(xfb_offset) must be a multiple of 4");
     if (xfb && (!out || fs)) return bad("transform feedback layout qualifiers only apply to outputs of vertex processing stages");
     if (q.component != kNone && q.loc == kNone) return bad("layout(component) requires a location");
     if (q.component != kNone && q.component > 3) return bad("layout(component) must be 0 to 3");
@@ -1475,8 +1479,14 @@ Type Parser::array_suffix(Type t) {
 // Members between the braces of a uniform block
 bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
     const uint8_t major = q.major ? q.major : def_major;
+    const bool fixed = (q.packing != Packing::kNone ? q.packing : def_packing) == Packing::kStd140;
+    bool placed = q.align != kNone; // with layout(offset) or layout(align)
+    uint32_t end = 0;
+    if (q.offset != kNone) error(q.at, "layout(offset) only applies to members of uniform blocks");
+    if (q.align != kNone && !fixed) error(q.at, "layout(align) requires a std140 block");
     while (!is(T::kRBrace) && !dead && !is(T::kEof)) {
         Quals mq;
+        mq.q = Qual::kUniform;
         for (bool uni = false;;) { // the only storage qualifier members may repeat
             if (is(T::kLayout) && (relaxed() || (!uni && !mq.layout))) {
                 if (!parse_layout(mq, kInUniform)) return false;
@@ -1488,6 +1498,9 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
             error(cur(), "qualifiers are not allowed on uniform block members");
             return false;
         }
+        if (mq.align != kNone && !check_layout(mq)) return false;
+        if ((mq.offset != kNone || mq.align != kNone) && !fixed) error(mq.at, "layout(offset) and layout(align) require a std140 block");
+        placed |= mq.offset != kNone || mq.align != kNone;
         size_t k = 0;
         while (la(k).kind == T::kLowp || la(k).kind == T::kMediump || la(k).kind == T::kHighp) ++k;
         if (la(k).kind == T::kStruct) warn(la(k), "GLSL does not allow structure definitions in a uniform block");
@@ -1509,10 +1522,20 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
             }
             for (const Member& m : mem)
                 if (m.name == nm.val) error(nm, "duplicate uniform block member name");
-            mem.push({nm.val, t, (mq.major ? mq.major : major) == 2});
+            Member m{nm.val, t, (mq.major ? mq.major : major) == 2};
+            const Std140 l = std140(sh, t, m.row_major);
+            m.align = mq.align != kNone ? mq.align : q.align != kNone ? q.align : 0;
+            if (mq.offset != kNone && mq.offset % l.align) error(nm, "layout(offset) is not a multiple of the base alignment of the member");
+            if (mq.offset != kNone && mq.offset < end) error(nm, "layout(offset) lies before the end of the previous member");
+            if (mq.offset != kNone) end = mq.offset;
+            const uint32_t to = m.align > l.align ? m.align : l.align;
+            m.offset = (end + to - 1) & ~(to - 1), end = m.offset + l.size;
+            if (end > 0x7fffffffu) return error(nm, "the uniform block is too large"), false;
+            mem.push(m);
         } while (accept(T::kComma));
         expect(T::kSemi, "expected ';' after uniform block member");
     }
+    for (size_t i = 0; !placed && i < mem.size(); ++i) mem[i].offset = kNone;
     return expect(T::kRBrace, "expected '}'");
 }
 
@@ -1571,7 +1594,7 @@ void Parser::uniform_block(const Quals& q) {
                     (o.binding == b.binding || o.binding == kNone || b.binding == kNone);
         for (uint32_t k = 0; same && k < os.count; ++k) {
             const Member& m = sh.members[os.first + k];
-            same = m.name == mem[k].name && m.type == mem[k].type && m.row_major == mem[k].row_major;
+            same = m.name == mem[k].name && m.type == mem[k].type && m.row_major == mem[k].row_major && m.offset == mem[k].offset && m.align == mem[k].align;
         }
         if (!same) {
             error(nm, "uniform block declared differently in another shader of the stage");
@@ -1629,11 +1652,29 @@ int32_t Parser::gs_size(int32_t n, const Token& at) {
     return sh.gs_has_in ? static_cast<int32_t>(gs_prim_vertices(sh.gs_in)) : n;
 }
 
-// layout(primitive) in;  layout(primitive, max_vertices = N) out;
+// Transform feedback buffer of an output: its own or def; a stride holds for the whole buffer
+uint8_t Parser::xfb_buffer(const Quals& q, uint8_t def) {
+    if (q.xfb_buffer != kNone && q.xfb_buffer >= sh.opt.max_xfb_buffers) {
+        error(q.at, "layout(xfb_buffer) exceeds gl_MaxTransformFeedbackBuffers");
+        return def;
+    }
+    const uint8_t b = q.xfb_buffer != kNone ? static_cast<uint8_t>(q.xfb_buffer) : def;
+    if (q.xfb_stride == kNone) return b;
+    uint32_t& s = sh.xfb_stride[b];
+    if (q.xfb_stride % 4) error(q.at, "layout(xfb_stride) must be a multiple of 4");
+    else if (q.xfb_stride / 4 > sh.opt.max_xfb_components) error(q.at, "layout(xfb_stride) exceeds gl_MaxTransformFeedbackInterleavedComponents");
+    else if (s != kNone && s != q.xfb_stride) error(q.at, "different layout(xfb_stride) for the same buffer");
+    else s = q.xfb_stride;
+    return b;
+}
+
+// layout(primitive) in;  layout(primitive, max_vertices = N) out;  layout(xfb_buffer = N, xfb_stride = N) out;
 void Parser::stage_layout(const Quals& q) {
     const Token& at = q.at;
-    const bool in = q.q == Qual::kGeomIn;
-    if (!q.prims && q.max_vertices == kNone) return error(at, "layout qualifier without a declaration");
+    const bool in = q.q == Qual::kGeomIn, xfb = q.xfb_buffer != kNone || q.xfb_stride != kNone;
+    if ((!q.prims && q.max_vertices == kNone && !xfb) || q.xfb_offset != kNone) return error(at, "layout qualifier without a declaration");
+    if (xfb) def_xfb = xfb_buffer(q, def_xfb);
+    if (!q.prims && q.max_vertices == kNone) return;
     const GsLayout* l = nullptr;
     for (uint32_t k = 0; k < sizeof(kGsLayouts) / sizeof(kGsLayouts[0]); ++k)
         if (q.prims == 1u << k) l = &kGsLayouts[k];
@@ -1686,6 +1727,7 @@ void Parser::per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm)
         if (m.type.array > 0 && static_cast<uint32_t>(m.type.array) > max) error(nm, "array in gl_PerVertex exceeds its maximum size");
         else if (m.type.array > 0 && (in ? o->type.outer : 1)) o->type.array = m.type.array;
         o->hidden = false, mask |= 1u << static_cast<uint32_t>(o->bi);
+        if (m.xfb_offset != kNone) o->xfb_offset = m.xfb_offset, o->xfb_buffer = m.xfb_buffer;
     }
     pv_decl[in] = true;
     if (sh.per_vertex[in] && sh.per_vertex[in] != mask) error(nm, "gl_PerVertex redeclared differently in another shader of the stage");
@@ -1700,6 +1742,8 @@ void Parser::io_block(const Quals& q) {
     Vec<Symbol> mem;
     uint32_t next_loc = q.loc; // of a member without a location of its own
     bool with_loc = false, without = false;
+    const uint8_t xfb = in ? 0 : xfb_buffer(q, def_xfb);
+    uint32_t next_xfb = q.xfb_offset;
     while (!is(T::kRBrace) && !is(T::kEof) && !dead) {
         Quals mq;
         mq.q = q.q, mq.io = q.io;
@@ -1723,6 +1767,7 @@ void Parser::io_block(const Quals& q) {
             }
         }
         if (!dead && !check_layout(mq)) dead = true;
+        if (!in && mq.layout && xfb_buffer(mq, xfb) != xfb) error(mq.at, "layout(xfb_buffer) differs from that of the block");
         if (is(T::kStruct)) error(cur(), "structures cannot be defined in an interface block");
         const Token mt = cur();
         bool prec = false;
@@ -1748,6 +1793,12 @@ void Parser::io_block(const Quals& q) {
             if (mq.loc != kNone) next_loc = mq.loc;
             s.loc = next_loc;
             if (next_loc != kNone) next_loc += slots(sh, s.type);
+            if (mq.component != kNone) s.comp = check_component(mq, s.type, n);
+            if (mq.xfb_offset != kNone) next_xfb = mq.xfb_offset;
+            // Without an offset of the block only members with their own are captured
+            if (mq.xfb_offset != kNone || q.xfb_offset != kNone) s.xfb_offset = next_xfb, next_xfb += comps(sh, s.type) * 4;
+            s.xfb_buffer = xfb;
+            if (s.xfb_offset != kNone && s.type.array < 0) error(n, "unsized arrays cannot be captured by transform feedback");
             const char* ms = sh.names.str(n.val);
             if (!builtin && starts_with(ms, "gl_") && !str_eq(sh.names.str(nm.val), "gl_PerVertex")) error(n, "identifiers starting with 'gl_' are reserved");
             for (const Symbol& o : mem)
@@ -1774,6 +1825,7 @@ void Parser::io_block(const Quals& q) {
     if (dead || failed) return;
     if (gin && !b.array) return error(nm, "geometry shader input blocks must be arrays");
     if (!gin && b.array < 0) return error(inst, "interface block arrays must be sized");
+    if (!gin && b.array && with_loc) error(inst, "members of a block array cannot have a location"); // GLSL 4.50 section 4.4.1
     if (gin) b.array = gs_size(b.array, inst);
     const char* bs = sh.names.str(b.name);
     if (!builtin && starts_with(bs, "gl_")) {
@@ -1809,6 +1861,7 @@ void Parser::io_block(const Quals& q) {
         for (uint32_t k = 0; same && k < o.count; ++k) {
             const Symbol& m = sh.syms[o.first + k];
             same = m.io_name == mem[k].io_name && m.type.base_elem() == mem[k].type.base_elem() && m.loc == mem[k].loc &&
+                   m.comp == mem[k].comp && m.xfb_offset == mem[k].xfb_offset && m.xfb_buffer == mem[k].xfb_buffer &&
                    ((m.flags ^ mem[k].flags) & (kSymInterp | kSymCentroid)) == 0;
         }
         if (!same) return error(nm, "interface block declared differently in another shader of the stage");
@@ -1969,10 +2022,25 @@ void Parser::invariant_stmt() {
     expect(T::kSemi, "expected ';'");
 }
 
-// Built-in variables that may be declared again to give them a size or an interpolation qualifier
+// The component a layout places the first one of a variable in (GL_ARB_enhanced_layouts)
+uint8_t Parser::check_component(const Quals& q, const Type& t, const Token& nm) {
+    if (t.base == Base::kStruct || t.cols > 1) error(nm, "layout(component) does not apply to matrices and structures");
+    else if (q.component + t.rows > 4) error(nm, "layout(component) leaves too few components for the type");
+    else return static_cast<uint8_t>(q.component);
+    return kNoComp;
+}
+
+// Built-in variables that may be declared again to give them a size, an interpolation qualifier or a place in a
+// transform feedback buffer
 void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, uint32_t init) {
     const Ent* e = lookup(nm.val);
     Symbol* s = e && e->kind == kEntVar && global() && init == kNone && q.q == Qual::kVarying ? &sh.syms[e->id] : nullptr;
+    const bool xfb = s && q.io && sh.stage != Stage::kFragment && (q.xfb_buffer != kNone || q.xfb_offset != kNone || q.xfb_stride != kNone);
+    if (xfb) {
+        const uint8_t b = xfb_buffer(q, def_xfb);
+        if (q.xfb_offset != kNone) s->xfb_offset = q.xfb_offset, s->xfb_buffer = b;
+        if (q.xfb_offset != kNone && t.array < 0) error(nm, "unsized arrays cannot be captured by transform feedback");
+    }
     if (s && sh.stage != Stage::kFragment && per_vertex_member(s->bi)) {
         pv_alone = true;
         if (pv_decl[0]) return error(nm, "member of gl_PerVertex redeclared outside of its redeclaration");
@@ -2008,6 +2076,7 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
     }
     const bool color = s && (s->bi == Bi::kFrontColor || s->bi == Bi::kBackColor || s->bi == Bi::kFrontSecondaryColor ||
                              s->bi == Bi::kBackSecondaryColor || s->bi == Bi::kColor || s->bi == Bi::kSecondaryColor);
+    if (xfb && t == s->type && !q.interp) return;
     if (color && q.io && t == s->type) {
         s->flags = static_cast<uint16_t>((s->flags & ~kSymInterp) | q.interp | (q.centroid ? kSymCentroid : 0) |
                                          (q.invariant ? kSymInvariant : 0));
@@ -2107,6 +2176,9 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     }
     check_io_type(q, t, nm);
     if (qq == Qual::kGeomIn && t.arr()) t.array = gs_size(t.array, nm);
+    const uint8_t comp = q.component != kNone ? check_component(q, t, nm) : kNoComp;
+    const uint8_t xfb = qq == Qual::kVarying && sh.stage != Stage::kFragment ? xfb_buffer(q, def_xfb) : 0;
+    if (q.xfb_offset != kNone && t.array < 0) error(nm, "unsized arrays cannot be captured by transform feedback");
     if (q.binding != kNone) {
         if (t.base != Base::kSampler) error(nm, "layout(binding) only applies to samplers and uniform blocks");
         else if (uint64_t{q.binding} + t.count() > sh.opt.max_combined_texture_units) error(nm, "layout(binding) exceeds gl_MaxCombinedTextureImageUnits");
@@ -2183,11 +2255,16 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                 error(nm, "explicit bindings differ between shaders of the stage");
                 return kNone;
             }
-            if (q.component != kNone && ps.comp != kNoComp && q.component != ps.comp) {
+            if (comp != kNoComp && ps.comp != kNoComp && comp != ps.comp) {
                 error(nm, "explicit components differ between shaders of the stage");
                 return kNone;
             }
-            if (q.component != kNone) ps.comp = static_cast<uint8_t>(q.component);
+            if (q.xfb_offset != kNone && ps.xfb_offset != kNone && (q.xfb_offset != ps.xfb_offset || xfb != ps.xfb_buffer)) {
+                error(nm, "places in transform feedback buffers differ between shaders of the stage");
+                return kNone;
+            }
+            if (q.xfb_offset != kNone) ps.xfb_offset = q.xfb_offset, ps.xfb_buffer = xfb;
+            if (comp != kNoComp) ps.comp = comp;
             if (q.binding != kNone) ps.binding = q.binding;
             if (q.loc != kNone) ps.loc = q.loc, ps.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
             if (ps.type.array < 0 && t.array > 0) ps.type = t;
@@ -2207,7 +2284,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     s.flags |= q.interp;
     if (constant) s.flags |= kSymReadOnly;
     s.binding = q.binding;
-    if (q.component != kNone) s.comp = static_cast<uint8_t>(q.component);
+    s.comp = comp, s.xfb_offset = q.xfb_offset, s.xfb_buffer = xfb;
     if (q.loc != kNone) s.loc = q.loc, s.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
     if (!local) s.flags |= kSymGlobal;
     if (init != kNone && (qq == Qual::kConst || qq == Qual::kUniform)) s.value = sh.nodes[init].a;
@@ -2807,6 +2884,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
     out.structs.reset(), out.members.reset(), out.syms.reset(), out.nodes.reset(), out.fns.reset();
     out.edges.reset(), out.lists.reset(), out.consts.reset(), out.globals.reset(), out.inits.reset();
     for (int k = 0; k < 2; ++k) out.per_vertex[k] = 0, out.per_vertex_bare[k] = false;
+    for (uint32_t& s : out.xfb_stride) s = kNoSlot;
     out.blocks.reset(), out.io_blocks.reset(), out.gs_has_in = out.gs_has_out = false, out.gs_max_vertices = kNoSlot;
     out.stage = stage, out.opt = opt, out.es = opt.es;
     // Each unit is preprocessed on its own; the token streams follow each other, every one ending in EOF

@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced };
 
 struct Ext {
     const char* name;
@@ -66,6 +66,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_draw_elements_base_vertex", kNone},
     {"GL_ARB_draw_indirect", kInstancing},
     {"GL_ARB_draw_instanced", kInstancing},
+    {"GL_ARB_enhanced_layouts", kEnhanced},
     {"GL_ARB_explicit_attrib_location", kGlsl},
     {"GL_ARB_explicit_uniform_location", kGlsl},
     {"GL_ARB_fragment_coord_conventions", kGlsl},
@@ -183,6 +184,7 @@ bool has(Need n) {
     case kImgRaw: return raw_images_ok();
     case kImgCopy: return classes_ok();
     case kTexView: return view_ok();
+    case kEnhanced: return xfb_ok() && tex_buffer_ok(); // GLSL 1.40
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;

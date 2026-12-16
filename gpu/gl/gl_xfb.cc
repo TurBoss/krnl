@@ -30,9 +30,9 @@ bool xfb_mode_ok(GLenum mode) {
     if (!x.active && !gs_active()) return true;
     const GLenum out = glsl_draw_class(mode);
     bool ok = out != kNoDrawClass && (!x.active || x.mode == out);
-    const uint32_t n = x.active ? glsl_capture_buffers() : 0u;
-    for (uint32_t i = 0; ok && i < n; ++i) {
-        const GlBuffer* b = find_buf(g, x.bind[i].buf);
+    const uint32_t used = x.active ? glsl_capture_buffers() : 0u;
+    for (uint32_t i = 0; ok && used >> i; ++i) {
+        const GlBuffer* b = !(used >> i & 1u) ? nullptr : find_buf(g, x.bind[i].buf);
         ok = !b || !b->mapped;
     }
     if (!ok) set_err(GL_INVALID_OPERATION);
@@ -132,10 +132,10 @@ void glBeginTransformFeedback(GLenum mode) {
     GlContext& g = ctx();
     if (!xfb_ok()) return set_err(GL_INVALID_OPERATION);
     if (mode != GL_POINTS && mode != GL_LINES && mode != GL_TRIANGLES) return set_err(GL_INVALID_ENUM);
-    const uint32_t n = glsl_capture_buffers();
-    if (g.xfb.active || !n) return set_err(GL_INVALID_OPERATION);
-    for (uint32_t i = 0; i < n; ++i)
-        if (!find_buf(g, g.xfb.bind[i].buf)) return set_err(GL_INVALID_OPERATION);
+    const uint32_t used = glsl_capture_buffers();
+    if (g.xfb.active || !used) return set_err(GL_INVALID_OPERATION);
+    for (uint32_t i = 0; used >> i; ++i)
+        if ((used >> i & 1u) && !find_buf(g, g.xfb.bind[i].buf)) return set_err(GL_INVALID_OPERATION);
     glsl_imm_flush(), flush_tris(); // earlier primitives are not recorded
     g.xfb.active = true, g.xfb.mode = mode, g.xfb.verts = 0u;
 }

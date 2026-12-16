@@ -148,6 +148,8 @@ struct Symbol {
     uint8_t index = 0;      // layout(index) of a fragment output
     uint8_t comp = kNoComp; // layout(component) of an input or output
     uint32_t binding = kNone; // layout(binding) of a sampler
+    uint32_t xfb_offset = kNone; // layout(xfb_offset) of an output
+    uint8_t xfb_buffer = 0;
     uint32_t line = 0;
     uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
     uint32_t io_block = kNone, io_name = kNone; // interface block and the member's own name

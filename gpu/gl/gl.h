@@ -433,6 +433,7 @@ typedef struct __GLsync* GLsync;
 #define GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN        0x8C88u
 #define GL_RASTERIZER_DISCARD                           0x8C89u
 #define GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS 0x8C8Au
+#define GL_MAX_TRANSFORM_FEEDBACK_BUFFERS               0x8E70u
 #define GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS      0x8C8Bu
 #define GL_INTERLEAVED_ATTRIBS                          0x8C8Cu
 #define GL_SEPARATE_ATTRIBS                             0x8C8Du
