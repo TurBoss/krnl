@@ -89,7 +89,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     g_time_fd = usr::p9_open(g_ring, "/dev/time", abi::kOpenRead);
     read_clock();
     if (ifaces_init() && files_init()) {
-        scan_nics(false);
+        scan_nics();
         serve();
     }
     usr::exit(g_ring, 1);

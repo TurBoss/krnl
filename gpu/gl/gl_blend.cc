@@ -16,7 +16,8 @@ bool valid_factor(GLenum f, bool dst) {
     case GL_ONE_MINUS_DST_ALPHA: case GL_CONSTANT_COLOR: case GL_ONE_MINUS_CONSTANT_COLOR: case GL_CONSTANT_ALPHA:
     case GL_ONE_MINUS_CONSTANT_ALPHA:
         return true;
-    case GL_SRC_ALPHA_SATURATE: return !dst;
+    case GL_SRC_ALPHA_SATURATE: return !dst || max_dual_source(ctx());
+    case GL_SRC1_COLOR: case GL_ONE_MINUS_SRC1_COLOR: case GL_SRC1_ALPHA: case GL_ONE_MINUS_SRC1_ALPHA: return max_dual_source(ctx());
     default: return false;
     }
 }
@@ -96,6 +97,22 @@ int indexed_state(GLenum target, GLuint index, GLint v[4]) {
 } // namespace
 
 namespace glint {
+
+uint32_t max_dual_source(const GlContext& g) { return integer_ok() && (g.pipe_caps.features & abi::kPipeFeatDualSrc) ? 1u : 0u; }
+
+// GL_ARB_blend_func_extended: draws fail with such factors and a draw buffer beyond MAX_DUAL_SOURCE_DRAW_BUFFERS
+bool dual_source_invalid(const GlContext& g) {
+    const uint32_t max = max_dual_source(g);
+    if (!max || !g.bound_fbo) return false;
+    const auto src1 = [](GLenum f) { return f == GL_SRC1_ALPHA || (f >= GL_SRC1_COLOR && f <= GL_ONE_MINUS_SRC1_ALPHA); };
+    bool any = false, beyond = false;
+    for (uint32_t i = 0; i < g.dfb.ncolors; ++i) {
+        const GlBlend& b = g.blend[i];
+        any |= b.en && (src1(b.src_rgb) || src1(b.dst_rgb) || src1(b.src_a) || src1(b.dst_a));
+        beyond |= i >= max && g.dfb.colors[i];
+    }
+    return any && beyond;
+}
 
 void blend_init(GlContext& g) {
     for (GlBlend& b : g.blend) b = {GL_ONE, GL_ZERO, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_FUNC_ADD, false, 0xf};

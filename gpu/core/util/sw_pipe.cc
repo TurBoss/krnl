@@ -105,7 +105,7 @@ struct Tri {
 };
 
 struct Rt;
-using RtFn = void (*)(const Rt& rt, uint8_t* const px[4], const ip::Reg& col, uint32_t mask);
+using RtFn = void (*)(const Rt& rt, uint8_t* const px[4], const ip::Reg& col, const ip::Reg& src1, uint32_t mask);
 struct Rt {
     uint8_t *base, *base0; // of the layer drawn to, of the first
     uint64_t layer_stride;
@@ -209,7 +209,7 @@ template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* const px[4], const 
     return pass;
 }
 
-inline float blend_factor(PipeBlendFactor bf, int c, const float s[4], const float d[4], const float k[4]) {
+inline float blend_factor(PipeBlendFactor bf, int c, const float s[4], const float s1[4], const float d[4], const float k[4]) {
     switch (bf) {
     case PipeBlendFactor::kZero: return 0.0f;
     case PipeBlendFactor::kOne: return 1.0f;
@@ -226,6 +226,10 @@ inline float blend_factor(PipeBlendFactor bf, int c, const float s[4], const flo
     case PipeBlendFactor::kConstAlpha: return k[3];
     case PipeBlendFactor::kOneMinusConstAlpha: return 1.0f - k[3];
     case PipeBlendFactor::kSrcAlphaSaturate: return c == 3 ? 1.0f : fm::min(s[3], 1.0f - d[3]);
+    case PipeBlendFactor::kSrc1Color: return s1[c];
+    case PipeBlendFactor::kOneMinusSrc1Color: return 1.0f - s1[c];
+    case PipeBlendFactor::kSrc1Alpha: return s1[3];
+    case PipeBlendFactor::kOneMinusSrc1Alpha: return 1.0f - s1[3];
     }
     return 0.0f;
 }
@@ -240,7 +244,7 @@ inline float blend_eq(PipeBlendEq e, float s, float sf, float d, float df) {
     }
 }
 
-template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* const px[4], const ip::Reg& col, uint32_t mask) {
+template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* const px[4], const ip::Reg& col, const ip::Reg& src1, uint32_t mask) {
     using P = Px<F>;
     for (uint32_t l = 0; l < 4; ++l) {
         if (!(mask >> l & 1)) continue;
@@ -262,15 +266,17 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* const px[4]
             continue;
         }
         float s[4], o[4];
-        for (int c = 0; c < 4; ++c) s[c] = P::kUnorm ? fm::clamp(f(col.v[c][l]), 0.0f, 1.0f) : f(col.v[c][l]);
+        const auto load = [l](const ip::Reg& r, int c) { return P::kUnorm ? fm::clamp(f(r.v[c][l]), 0.0f, 1.0f) : f(r.v[c][l]); };
+        for (int c = 0; c < 4; ++c) s[c] = load(col, c);
         if constexpr (Blend) {
-            float d[4];
+            float d[4], s1[4];
+            for (int c = 0; c < 4; ++c) s1[c] = load(src1, c);
             P::unpack(px[l], d);
             const pipe::Blend& b = rt.blend;
             for (int c = 0; c < 4; ++c) {
                 const bool a = c == 3;
-                const float sf = blend_factor(a ? b.src_a : b.src_rgb, c, s, d, rt.bc);
-                const float df = blend_factor(a ? b.dst_a : b.dst_rgb, c, s, d, rt.bc);
+                const float sf = blend_factor(a ? b.src_a : b.src_rgb, c, s, s1, d, rt.bc);
+                const float df = blend_factor(a ? b.dst_a : b.dst_rgb, c, s, s1, d, rt.bc);
                 o[c] = blend_eq(a ? b.eq_a : b.eq_rgb, s[c], sf, d[c], df);
             }
         } else {
@@ -310,12 +316,12 @@ inline uint8_t logic_op(abi::PipeLogicOp op, uint8_t s, uint8_t d) {
 }
 
 // Logic op on normalized targets: bitwise on the packed values, then the write mask (GL 2.1 section 4.1.10)
-void rt_logic(const Rt& rt, uint8_t* const px[4], const ip::Reg& col, uint32_t mask) {
+void rt_logic(const Rt& rt, uint8_t* const px[4], const ip::Reg& col, const ip::Reg& src1, uint32_t mask) {
     uint8_t src[4][16];
     uint8_t* const sp[4] = {src[0], src[1], src[2], src[3]};
     Rt full = rt;
     full.full = true;
-    rt.store(full, sp, col, mask);
+    rt.store(full, sp, col, src1, mask);
     for (uint32_t l = 0; l < 4; ++l) {
         if (!(mask >> l & 1)) continue;
         for (uint32_t i = 0; i < rt.bpp; ++i) {
@@ -460,6 +466,7 @@ struct Ctx {
     bool count_early = false;    // samples counted at the early depth/stencil test
     // Sample position this pass draws, relative to the pixel centre, and the alpha that covers it (below 0: any)
     float msx = 0, msy = 0, ms_alpha = -1;
+    uint32_t src1 = kNone;   // fragment program output with the second source colour
     uint32_t color0 = kNone; // fragment program output with the alpha of the coverage
     int32_t fbw = 0, fbh = 0;
     float zres = 0.0f;
@@ -469,6 +476,7 @@ struct Ctx {
     bool line_aa = false, point_aa = false;
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
+    pipe::CoordRows fc{1.0f, 0.0f};
 
     uint32_t an = 0, instance = 0;
     float stip = 0; // line stipple counter of the current primitive (fragments, or distance for antialiased lines)
@@ -763,6 +771,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     ncd = static_cast<uint32_t>(__builtin_popcount(rs.clip_mask));
     flat_first = rs.flags & abi::kPipeRsFlatFirst, front_ccw = rs.flags & abi::kPipeRsFrontCcw;
     half_z = rs.flags & abi::kPipeRsClipHalfZ, depth_clamp = rs.flags & abi::kPipeRsDepthClamp;
+    fc = pipe::coord_rows(rs.flags, rs.coord_row, static_cast<uint32_t>(fbh));
     fc_lower = rs.flags & abi::kPipeRsFragCoordLowerLeft, pc_lower = rs.flags & abi::kPipeRsPointSpriteLowerLeft;
     line_w = fm::clamp(fm::round_even(rs.line_width), 1.0f, kMaxWide);
     line_aa = rs.flags & abi::kPipeRsLineSmooth, point_aa = rs.flags & abi::kPipeRsPointSmooth;
@@ -819,6 +828,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         for (uint32_t o = 0; o < fi.outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kDepth) depth_out = o;
             else if (ip::output(fsp, o).sem == Sem::kColor && !ip::output(fsp, o).index) color0 = o;
+            else if (ip::output(fsp, o).sem == Sem::kColor1) src1 = o;
         early = ds_on && depth_out == kNone && ((!fi.kills && ms_alpha < 0.0f) || fi.early_depth);
         count_early = early && fi.early_depth;
         for (const FsIn& in : fins) {
@@ -1641,7 +1651,7 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
             for (uint32_t l = 0; l < 4; ++l) {
                 const float y = static_cast<float>(qy + int32_t(l >> 1)) + 0.5f;
                 r.v[0][l] = u(static_cast<float>(qx + int32_t(l & 1)) + 0.5f);
-                r.v[1][l] = u(fc_lower ? static_cast<float>(fbh) - y : y);
+                r.v[1][l] = u(fc.scale * y + fc.offset);
                 r.v[2][l] = u(z[l]), r.v[3][l] = u(wi[l]);
             }
             break;
@@ -1682,12 +1692,14 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
     if (st->ms.alpha_to_one)
         for (uint32_t i = 0; i < nrt; ++i)
             for (uint32_t l = 0; l < 4; ++l) fsm.out(rt[i].out)->v[3][l] = u(1.0f);
+    if (st->ms.alpha_to_one && src1 != kNone)
+        for (uint32_t& a : fsm.out(src1)->v[3]) a = u(1.0f);
     for (uint32_t i = 0; i < nrt; ++i) {
         const Rt& r = rt[i];
         uint8_t* px[4] = {};
         for (uint32_t l = 0; l < 4; ++l)
             if (mask >> l & 1) px[l] = r.base + uint64_t(qy + int32_t(l >> 1)) * r.pitch + uint64_t(qx + int32_t(l & 1)) * r.bpp;
-        r.quad(r, px, *fsm.out(r.out), mask);
+        r.quad(r, px, *fsm.out(r.out), src1 != kNone ? *fsm.out(src1) : *fsm.out(r.out), mask);
     }
 }
 
@@ -1778,7 +1790,9 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
-                 abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute | abi::kPipeFeatGeometry | abi::kPipeFeatTexOffset;
+                 abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute | abi::kPipeFeatGeometry | abi::kPipeFeatTexOffset |
+                 abi::kPipeFeatDualSrc;
+    c.max_gather_comps = 4;
     c.max_gs_vertices = shader::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = c.max_gs_outputs = 32;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = pipe::kMaxUnits, c.max_targets = pipe::kMaxTargets;

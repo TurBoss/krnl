@@ -99,6 +99,12 @@ ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* stream) {
         *lineptr = buf;
         *n = init;
     }
+    struct Held {
+        FILE* f;
+        ~Held() { funlockfile(f); }
+    };
+    flockfile(stream);
+    const Held held{stream};
     size_t len = 0;
     for (;;) {
         const int c = fgetc(stream);
@@ -286,11 +292,27 @@ int getopt(int argc, char* const argv[], const char* optstring) {
     return getopt_long(argc, argv, optstring, nullptr, nullptr);
 }
 
+// A number of /proc/limits, -1 if it is not there
+static long proc_limit(const char* key) {
+    char text[256];
+    const ssize_t n = readfile(AT_FDCWD, "/proc/limits", text, sizeof(text) - 1, 0);
+    if (n <= 0) return -1;
+    text[n] = '\0';
+    const char* at = strstr(text, key);
+    return at ? static_cast<long>(strtoul(at + strlen(key), nullptr, 10)) : -1;
+}
+
 long sysconf(int name) {
     switch (name) {
+        case _SC_OPEN_MAX: return proc_limit("fds_per_task=");
+        case _SC_CHILD_MAX: return proc_limit("tasks=");
+#ifdef __sparc__
+        case _SC_PAGESIZE: return 8192L;
+#else
         case _SC_PAGESIZE: return 4096L;
+#endif
         case _SC_NPROCESSORS_CONF:
-        case _SC_NPROCESSORS_ONLN: return 1L;
+        case _SC_NPROCESSORS_ONLN: return proc_limit("cpus=");
         case _SC_CLK_TCK: return 100L;
         default:
             errno = EINVAL;
@@ -397,8 +419,10 @@ int posix_memalign(void** memptr, size_t alignment, size_t size) {
 }
 
 long random(void) {
-    g_random_state = g_random_state * 1103515245u + 12345u;
-    return static_cast<long>(g_random_state & 0x7fffffffu);
+    uint32_t was = __atomic_load_n(&g_random_state, __ATOMIC_RELAXED), next;
+    do next = was * 1103515245u + 12345u;
+    while (!__atomic_compare_exchange_n(&g_random_state, &was, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return static_cast<long>(next & 0x7fffffffu);
 }
 
 void srandom(unsigned int seed) {
@@ -582,13 +606,13 @@ char* dlerror(void) {
     return const_cast<char*>(e);
 }
 
-int getrlimit(int /*resource*/, struct rlimit* rlim) {
+int getrlimit(int resource, struct rlimit* rlim) {
     if (!rlim) {
         errno = EFAULT;
         return -1;
     }
-    rlim->rlim_cur = RLIM_INFINITY;
-    rlim->rlim_max = RLIM_INFINITY;
+    const long n = resource == RLIMIT_NOFILE ? sysconf(_SC_OPEN_MAX) : -1;
+    rlim->rlim_cur = rlim->rlim_max = n < 0 ? RLIM_INFINITY : static_cast<rlim_t>(n);
     return 0;
 }
 

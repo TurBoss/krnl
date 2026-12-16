@@ -4,6 +4,7 @@
 
 #include "core/usb_hid.h"
 #include "drivers/hid_drv.h"
+#include "common/read_all.h"
 
 namespace hid {
 namespace {
@@ -23,19 +24,15 @@ uint16_t parse_hex_n(const char* s, int digs) {
 
 } // namespace
 
-HidDev* probe_hid(abi::IoRing& ring, uint32_t pid) {
-    // 0. Prefer an already-running isolated USB HID driver (e.g. /ext2/drv/xhci-drv).
+HidDev* probe_hid(abi::IoRing& ring) {
+    // 0. Prefer an input driver that runs in a process of its own (/ext2/drv/virtio-input-drv).
     if (HidDev* ipc = probe_hid_ipc(ring)) return ipc;
 
     // 1. Scan /dev/pci for VirtIO-Input (1af4:1052).
-    const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (pfd >= 0) {
-        static char pbuf[8192]{};
-        const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
-        if (pn > 0) {
-            pbuf[pn] = '\0';
-            const char* p = pbuf;
+    {
+        usr::Vec<char> pbuf;
+        if (usr::read_all(ring, "/dev/pci", pbuf)) {
+            const char* p = pbuf.data();
             while (*p != '\0') {
                 const char* ln = p;
                 while (*p != '\0' && *p != '\n') ++p;
@@ -57,29 +54,11 @@ HidDev* probe_hid(abi::IoRing& ring, uint32_t pid) {
                         if (HidDev* d = probe_virtio_input_pci(ring, pinfo)) return d;
                     }
                 }
-                // Class-based USB host controller discovery (cls=0c:03: UHCI/OHCI/EHCI/xHCI).
-                for (size_t k = 17; k + 9 <= ll; ++k) {
-                    if (ln[k] == 'c' && ln[k + 1] == 'l' && ln[k + 2] == 's' && ln[k + 3] == '=' &&
-                        ln[k + 4] == '0' && ln[k + 5] == 'c' && ln[k + 6] == ':' &&
-                        ln[k + 7] == '0' && ln[k + 8] == '3') {
-                        const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
-                        const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
-                        const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
-                        abi::PciDevInfo pinfo{};
-                        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                                   reinterpret_cast<uintptr_t>(&pinfo),
-                                                   sizeof(pinfo), 3, 109);
-                        q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
-                        if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                            if (HidDev* d = usb::probe_usb_hid_pci(ring, pinfo, pid)) return d;
-                        }
-                        break;
-                    }
-                }
             }
         }
     }
-    // 2. Fallback to i8042 PS/2 keyboard + mouse driver.
+    // 2. USB, next to the i8042 PS/2 keyboard and mouse.
+    if (HidDev* d = usb::probe_usb_hid(ring)) return d;
     return probe_ps2(ring);
 }
 

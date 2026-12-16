@@ -8,8 +8,5 @@
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
-    net::run_nic_server(ring, [](abi::IoRing& r, const abi::PciDevInfo& p) {
-        const net::UsbNetFraming* driver = &net::kUsbNcm;
-        return net::probe_usb_net_pci(r, p, 0u, &driver, 1); // devmgr has bound the controller to this process
-    });
+    net::run_usb_nic_server(ring, &net::kUsbNcm);
 }

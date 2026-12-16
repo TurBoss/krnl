@@ -6,6 +6,7 @@
 #include "hal/hal.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/percpu.h"
 #include "../../common/rtc.h"
 
 extern "C" {
@@ -114,8 +115,7 @@ uint32_t g_last_count = 0;
 uint64_t g_count_hi = 0;
 uint32_t g_compare_target = 0;
 
-hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
-uint32_t g_mem_region_count = 0;
+hal::MemMap g_mem{512ULL << 20, kKseg0Base};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
@@ -456,6 +456,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
+    ctx->tls = 0;
     f->gpr[4]  = static_cast<uint64_t>(arg0);    // $a0
     f->gpr[25] = static_cast<uint64_t>(entry);   // $t9 (MIPS64 PIC entry)
     f->gpr[29] = static_cast<uint64_t>(user_sp); // $sp
@@ -532,17 +533,30 @@ void fpu_restore(const uint8_t* p) {
         : "memory");
 }
 
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+}
+
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
+    ctx_store(ctx);
+    ctx->tls = tls;
+    ctx_load(ctx);
+}
+
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    if (g_current_ctx && g_current_ctx != ctx) {
-        fpu_save(g_current_ctx->fpu);
-        g_current_ctx->fpu_valid = 1;
-    }
-    // The scheduler clears the current task while waiting for an interrupt.
-    if (ctx && ctx != g_current_ctx) {
-        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
-        else fpu_restore(g_zero_fpu);
-    }
-    g_current_ctx = ctx;
+    const bool changed = g_current_ctx != ctx;
+    if (changed) ctx_store(g_current_ctx);
+    g_current_ctx = ctx; // none while the scheduler waits for an interrupt
+    if (changed) ctx_load(ctx);
     g_current_task = ctx ? reinterpret_cast<TrapFrame*>(ctx->storage) : nullptr;
     g_current_aspace = aspace;
     aspace_switch(aspace);
@@ -616,32 +630,22 @@ void discover_arcs_memory() {
         auto get_mem_desc = reinterpret_cast<GetMemFn>(get_mem_addr);
 
         const ArcsMemDesc* desc = nullptr;
-        while ((desc = get_mem_desc(desc)) != nullptr && g_mem_region_count < hal::kMaxMemRegions) {
+        while ((desc = get_mem_desc(desc)) != nullptr) {
             if (desc->type == 2 && desc->page_count > 0) { // FreeMemory
                 uint64_t base = static_cast<uint64_t>(desc->base_page) * 4096ULL;
                 uint64_t end  = base + static_cast<uint64_t>(desc->page_count) * 4096ULL;
                 if (end <= kern_end_pa) continue;
                 if (base < kern_end_pa) base = kern_end_pa;
                 if (end > base) {
-                    g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-                        .base = base,
-                        .size = end - base,
-                        .kind = hal::kMemUsable,
-                        .reserved = 0,
-                    };
+                    g_mem.add(base, end - base);
                 }
             }
         }
     }
 
-    if (g_mem_region_count == 0) {
+    if (g_mem.count() == 0) {
         // Fallback: 52 MiB usable RAM [12 MiB .. 64 MiB).
-        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-            .base = 0x00C00000ULL,
-            .size = 52ULL * 1024 * 1024,
-            .kind = hal::kMemUsable,
-            .reserved = 0,
-        };
+        g_mem.add(0x00C00000ULL, 52ULL * 1024 * 1024);
     }
 }
 
@@ -688,6 +692,16 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (!from_user) halt();
+
+    if (exc_code == 10 && g_current_ctx && (frame->cause >> 31 & 1u) == 0) { // reserved: rdhwr $rt, $29 reads the thread pointer
+        uint32_t insn = 0;
+        if (copy_from_user(&insn, static_cast<hal::VirtAddr>(frame->epc), sizeof(insn)) && (insn & 0xFFE0FFFFu) == 0x7C00E83Bu) {
+            if (const uint32_t rt = insn >> 16 & 31u) frame->gpr[rt] = static_cast<uint64_t>(g_current_ctx->tls);
+            frame->epc += 4;
+            *g_current_task = *frame;
+            return;
+        }
+    }
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(
@@ -736,6 +750,10 @@ extern "C" [[noreturn]] void hal_main() {
         .task_init_context  = task_init_context,
         .ctx_get_retval     = ctx_get_retval,
         .ctx_set_retval     = ctx_set_retval,
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .task_grant_io      = task_grant_io,
         .task_set_current   = task_set_current,
@@ -758,12 +776,12 @@ extern "C" [[noreturn]] void hal_main() {
         .word_bits        = 64,
         .boot_cpu_id      = 0,
         .page_size        = 4096,
-        .platform_blob    = kArcsSpbAddr,
+        .platform_blob    = kArcsSpbAddr - kKseg0Base,
         .timer_freq_hz    = kMipsTimerFreqHz,
         .user_vbase       = kUserVirtBase,
         .user_vsize       = kUserVirtSize,
-        .mem_regions      = g_mem_regions,
-        .mem_region_count = g_mem_region_count,
+        .mem_regions      = g_mem.begin(),
+        .mem_region_count = g_mem.count(),
         .modules          = g_boot_modules,
         .module_count     = mod_count,
         .cpu_count        = 1,

@@ -53,7 +53,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
-                 abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry;
+                 abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry | abi::kPipeFeatDualSrc;
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
@@ -62,6 +62,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
+    c.max_gather_comps = 4;
     c.samples_bits = c.timer_bits = 64, c.sample_counts = 1 | 2 | 4 | 8 | 16;
 }
 
@@ -245,6 +246,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     bool sized = false;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         s.blend[i] = st.blend[i];
+        // Factors of a second colour the program does not deliver: undefined in the APIs, not allowed by the hardware
+        if (s.blend[i].dual_source() && (i || !s.fs->prog.dual_source)) s.blend[i].enable = false;
         // Unbound target: null surface (address 0), writes disabled
         if (!st.color[i].valid()) {
             s.rt[i] = HwSurf{}, s.blend[i].color_mask = 0, s.blend[i].enable = s.blend[i].logic = false;

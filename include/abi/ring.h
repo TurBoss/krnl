@@ -19,6 +19,8 @@ inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, k
 inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait; 0 if it was pending already
 inline constexpr uint32_t kIrqAny = 0xFFFFFFFFu; // kIrqWait handle, kIpcRecvWakeIrq aux[0]: every line the task claimed
 inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at most aux[1] ms -> kErrAgain
+inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
+inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
 enum class Syscall : uint32_t {
@@ -38,6 +40,8 @@ enum class OpCode : uint8_t {
     kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0
     kDevMap    = 9,  // capability-gated: op_flags=0 console, op_flags=1 virtio-blk
     kShmCreate = 10, // allocates a shared memory object of len bytes (min one page) -> shm_id
+                     // op_flags = kShmDma, needs the rights of kDmaAlloc: for the caller and task `handle` alone,
+                     // writes uint64_t phys to aux[0], aux[2] = highest end address (0 = any)
     kShmMap    = 11, // handle = shm_id, addr = VA or 0 (kernel first fit), len = bytes (0 = all), op_flags = kMapGuard,
                      // aux[0] = uint64_t* va_out, aux[1] = uint64_t* bytes_out (mapped length) -> 0;
                      // re-mapping a mapped id returns its VA
@@ -47,7 +51,7 @@ enum class OpCode : uint8_t {
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
     kIrqClaim  = 15, // capability-gated: claims hardware IRQ (handle = irq) -> 0
     kIrqPoll   = 16, // returns pending IRQ count for claimed IRQ (handle = irq)
-    kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code
+    kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code; handle 0: any -> task_id, aux[0] = uint32_t* exit code
     kMap       = 18, // maps anonymous zeroed heap pages (addr=va or 0, len=bytes, aux[0]=uint64_t* va_out) -> 0
     kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr -> 0
     kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
@@ -63,10 +67,12 @@ enum class OpCode : uint8_t {
     kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
     kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
-    kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0
-    kThreadSpawn = 34, // spawns thread sharing caller's aspace (addr=entry, aux[0]=stack_top, aux[1]=arg0) -> tid
-    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake -> 0 or kErrAgain
-    kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace -> woken count
+    kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0;
+                       // no flags: no access, for demand-zero pages that were not touched yet
+    kThreadSpawn = 34, // new thread of the process (addr = entry, aux[0] = stack_top, aux[1] = arg0, aux[2] = thread pointer;
+                       // offset = uint32_t* that receives the id before the thread runs, 0 = none) -> tid
+    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake or for aux[0] ms (0 = no limit) -> 0 or kErrAgain
+    kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace, or on the same word of shared memory -> woken count
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
     kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid
@@ -81,11 +87,15 @@ enum class OpCode : uint8_t {
                        // (kErrTooBig when it has CPUs above 30). Else addr/len = uint32_t[] mask, op_flags = kAffinityGet/Set;
                        // get returns the full mask size in bytes
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
-    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open) -> newfd
+    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free) -> newfd
     kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
     kAdvise      = 51, // madvise/msync: addr=va, len=bytes, op_flags=AdviseOp -> 0
     kFtruncate   = 52, // handle = writable fd, offset = new byte length
     kIsatty      = 53, // handle = fd -> 1 for a terminal, 0 otherwise (asked of kServeTerminal servers)
+    kSetTls      = 54, // addr = thread pointer of the calling thread, in the register the architecture's ABI defines -> 0
+    kThreadExit  = 55, // ends the calling thread, not for the first one; *(uint32_t*)addr = 0 and kFutexWake there (0 = none).
+                       // kExit, faults and fatal signals end the whole process
+    kGetId       = 56, // op_flags = 0: id of the process, 1: of the calling thread -> id
 };
 
 // kServe op_flags.
@@ -171,6 +181,7 @@ inline constexpr uint32_t kSpawnStopped = 1u << 13; // op_flags bit: the child f
 // kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
 // fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
 inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;
+inline constexpr uint32_t kDupLowest = 0xFFFFFFFFu;
 inline constexpr uint64_t kSpawnStderr = 1ULL << 33;
 inline constexpr uint64_t spawn_stdio(int32_t in_fd, int32_t out_fd, int32_t err_fd = -1) {
     return kSpawnStdio | (static_cast<uint64_t>(static_cast<uint16_t>(in_fd)) << 16) |
@@ -215,6 +226,7 @@ struct FbBootInfo {
 // kWait on a specific child can copy its CPU ticks, including its waited-for descendants, to addr.
 inline constexpr uint32_t kWaitNoHang = 1u;
 inline constexpr uint32_t kWaitCpuTicks = 2u;
+inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 struct StatInfo {
     uint32_t inode;

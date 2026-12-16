@@ -18,7 +18,7 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
 - Spawned by `init` at boot with server capabilities.
 - Reads `/dev/pci`, decodes each device's `vendor:device` and `class:subclass`, and matches it against a declarative driver table (exact `vendor:device` match first, then `class:subclass` fallback):
   - `1af4:1001` / `1af4:1042` (`virtio-blk`), `8086:7010` (`piix3-ide`), `8086:2922` (`ich9-ahci`), `1b36:0010` (`qemu-nvme`) → `blk-srv`
-  - `1af4:1000` / `1af4:1041` (`virtio-net`), `8086:100e` (`intel-e1000`), `10ec:8139` (`rtl8139`), `106b:0021` (`apple-sungem`) → `net-srv`
+  - `1af4:1000` / `1af4:1041` (`virtio-net`), `8086:100e` (`intel-e1000`), `10ec:8139` (`rtl8139`), `106b:0021` (`apple-sungem`), `14e4:1682` (`tg3`) → `net-srv`
   - `1234:1111` (`qemu-vga`), `1af4:1050` (`virtio-gpu`) → `fb-srv`
   - `106b:0022` (`keylargo-macio`) → `macio`
 - Binds active drivers via `/dev/pci` (enabling Bus Master + BAR decode) and serves `/dev/drivers` for live inspection of every discovered device, its matched driver, and binding status (`bound`, `available`, `unmatched`).
@@ -33,20 +33,31 @@ Run `bash scripts/test.sh --intel-pci` from the repository root to exercise e100
 
 ### USB devices
 
-There is no USB service. A service that wants a USB device opens a PCI host controller in its own process and runs the shared USB core (`usb/`) on it:
+`usb-srv` (`usb/usb-srv/`) owns all USB host controllers, PCI class `0c:03`. It enumerates root ports and hubs, notices devices that come and go, and lends interfaces to the class drivers in the other services. One controller can therefore serve a keyboard, a disk, an Ethernet adapter and a sound card at the same time. `init` starts it if `/dev/pci` lists a controller; `/dev/usb` appears once the devices present at boot are enumerated.
 
-- Candidates are the PCI functions of class `0c:03` that nobody owns. While a service looks for its device the row in `/dev/pci` reads `usb-probe`, and other services wait for the result.
-- A service that finds its device keeps the controller under its own name, for example `drv=net-srv`. Otherwise it stops the controller and releases it.
-- A controller therefore serves one service. An Ethernet adapter and a keyboard need separate controllers. EHCI and its companion controllers share ports, but each port belongs to one of them at a time.
+| File | Use |
+|------|-----|
+| `/dev/usb/devices` | one line per device: `<controller>-<port>[.<port>...] id= <vendor>:<product> <speed> cfg=<selected>/<number> if=<interface>:<service>,...` |
+| `/dev/usb/ctl` | protocol of the class drivers (`include/abi/usb.h`), uid 0 only; every open file is a client |
+
+A client claims the interfaces it uses. Pipes, class requests and requests that change a device need a claim, reading descriptors does not, and only the service selects addresses and configurations. Interfaces and pipes are given back when the file is closed, also by the end of the process.
+
+Requests and control transfers are writes that wait for the reply. Bulk, interrupt and isochronous transfers go through a ring in shared memory, one per pipe, together with the buffers the controller reads and writes, so data is not copied between the processes:
+
+1. The client queues transfers in the ring. It notifies the service only while `UsbEvents::idle` says that the service sleeps.
+2. The service checks each entry once, against its own copy, and passes it to the controller. The controller's descriptors are not visible to the client.
+3. On completion the service fills in length and status, changes the event word of the client and wakes it. `kIpcRecvWakeFutex` lets a service wait for that word and for its own clients at once.
+
+`usb/core/usb_client.cc` presents a device of the service as a `UsbHcd`, the interface of the host controller drivers (`usb/hcd/`), so `usb_pipe_*()` works in both places. After a restart of `usb-srv` its clients have to be restarted, too.
 
 | Device | Service | Controllers |
 |--------|---------|-------------|
 | HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
-| Mass storage | `blk-srv` | UHCI, OHCI, EHCI, xHCI |
-| Audio | `snd-srv` | UHCI, OHCI |
-| Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | EHCI, xHCI |
+| Mass storage with 512-byte sectors | `blk-srv`, at boot only | UHCI, OHCI, EHCI, xHCI |
+| Audio | `snd-srv`, when it starts | UHCI, OHCI, xHCI |
+| Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
 
-`hid-srv` serves every HID interface of every device on its controller. `hid/core/hid_report.cc` parses the report descriptor and `hid/core/hid_input.cc` turns reports into events; neither depends on USB. A device without a usable descriptor runs in the boot protocol, described by a built-in descriptor.
+`hid-srv` serves every HID interface of every device. `hid/core/hid_report.cc` parses the report descriptor and `hid/core/hid_input.cc` turns reports into events; neither depends on USB. A device without a usable descriptor runs in the boot protocol, described by a built-in descriptor.
 
 | Reports | Events |
 |---------|--------|
@@ -59,7 +70,7 @@ There is no USB service. A service that wants a USB device opens a PCI host cont
 
 For Ethernet, enumeration reads every configuration of a device and selects the best network function: NCM before ECM before RNDIS. A function that fails to start leaves the choice to the next kind. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM.
 
-`net-srv` uses a USB adapter at boot when it finds no supported PCI NIC. `net=usb` on the kernel command line (x86 and x86_64) tries USB first, `net=usb-ncm`, `net=usb-ecm` and `net=usb-rndis` also allow only that driver, and `echo scan > /net/ctl` adds an adapter beside the other interfaces (`docs/networking.md`). The isolated drivers `usb-ncm-drv`, `usb-ecm-drv` and `usb-rndis-drv` serve an adapter as `/dev/etherN`, which a scan finds, too.
+`net-srv` takes every USB adapter, also those plugged in later, and waits for `usb-srv` at boot only if it finds no other NIC. `net=usb` on the kernel command line (x86 and x86_64) puts USB adapters first, `net=usb-ncm`, `net=usb-ecm` and `net=usb-rndis` also allow only that driver (`docs/networking.md`). The isolated drivers `usb-ncm-drv`, `usb-ecm-drv` and `usb-rndis-drv` serve an adapter that no service uses as `/dev/etherN`: `echo detach eth1 > /net/ctl`, `echo spawn usb usb-ecm-drv > /dev/drivers`, `echo scan > /net/ctl`.
 
 The three drivers share one engine (`net/drivers/usb-net.cc`: transfer queues, notifications, link state) and differ in how they set a function up and pack frames into transfers:
 

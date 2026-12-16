@@ -1,4 +1,4 @@
-// Intel e1000 / 8254x PCI Gigabit Ethernet driver
+// Intel e1000 / 8254x and 82579V Gigabit Ethernet driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -17,6 +17,16 @@ constexpr uint32_t kTxDescMask  = kTxDescCount - 1u;
 constexpr uint32_t kBufStride   = 2048u; // Matches RCTL.BSIZE = 00 (2048 B RX buffers)
 constexpr uint32_t kTxBufStride = 1536u; // >= 1514 B Ethernet TX frame
 constexpr uint32_t kTxPktBytes  = kTxDescCount * kTxBufStride;
+
+// The PCH2 MAC shares the e1000 descriptor layout but has its own reset and PHY controls.
+constexpr uintptr_t kCtrl = 0x0000, kStatus = 0x0008, kCtrlExt = 0x0018, kMdic = 0x0020;
+constexpr uintptr_t kIntrMask = 0x00D0, kIntrClear = 0x00D8, kExtCnfCtrl = 0x0F00;
+constexpr uintptr_t kRxCtrl = 0x0100, kTxCtrl = 0x0400, kRxFilterCtrl = 0x5008;
+constexpr uintptr_t kRal = 0x5400, kRah = 0x5404;
+constexpr uint32_t kMasterDisable = 1u << 2, kLinkReset = 1u << 3, kSetLinkUp = 1u << 6;
+constexpr uint32_t kForceSpeedDuplex = (1u << 11) | (1u << 12), kMacReset = 1u << 26;
+constexpr uint32_t kLinkUp = 1u << 1, kMasterPending = 1u << 19;
+constexpr uint32_t kSwFlag = 1u << 5, kAddressValid = 1u << 31;
 
 struct E1000RxDesc {
     uint64_t addr;
@@ -60,6 +70,90 @@ inline uint32_t e_r32(uintptr_t mmio, uintptr_t off) {
 inline void e_w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
     nic_mb();
+}
+
+void e1000_sleep(abi::IoRing& ring, uint32_t ms) {
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 116));
+}
+
+bool pch_quiesce(uintptr_t mmio, abi::IoRing& ring) {
+    e_w32(mmio, kIntrClear, 0xFFFFFFFFu);
+    e_w32(mmio, kRxCtrl, 0);
+    e_w32(mmio, kTxCtrl, 0);
+    e_w32(mmio, kCtrl, e_r32(mmio, kCtrl) | kMasterDisable);
+    for (unsigned tries = 0; tries < 20; ++tries) {
+        if (!(e_r32(mmio, kStatus) & kMasterPending)) return true;
+        e1000_sleep(ring, 1);
+    }
+    return false;
+}
+
+bool pch_claim_phy(uintptr_t mmio, abi::IoRing& ring) {
+    for (unsigned tries = 0; tries < 20; ++tries) {
+        const uint32_t control = e_r32(mmio, kExtCnfCtrl);
+        if (!(control & kSwFlag)) {
+            e_w32(mmio, kExtCnfCtrl, control | kSwFlag);
+            if (e_r32(mmio, kExtCnfCtrl) & kSwFlag) return true;
+        }
+        e1000_sleep(ring, 1);
+    }
+    return false;
+}
+
+bool pch_phy_control(uintptr_t mmio, abi::IoRing& ring, bool write, uint16_t& data) {
+    // Standard MII control is register 0 at PHY address 2 on the 82579V.
+    constexpr uint32_t kPhyAddress = 2u << 21, kRead = 1u << 27, kWrite = 1u << 26;
+    constexpr uint32_t kReady = 1u << 28, kError = 1u << 30;
+    e_w32(mmio, kMdic, kPhyAddress | (write ? kWrite | data : kRead));
+    for (unsigned tries = 0; tries < 10; ++tries) {
+        const uint32_t result = e_r32(mmio, kMdic);
+        if (result & kReady) {
+            if (result & kError) return false;
+            data = static_cast<uint16_t>(result);
+            return true;
+        }
+        e1000_sleep(ring, 1);
+    }
+    return false;
+}
+
+void pch_start_link(uintptr_t mmio, abi::IoRing& ring) {
+    if ((e_r32(mmio, kStatus) & kLinkUp) || !pch_claim_phy(mmio, ring)) return;
+    uint16_t control = 0;
+    if (pch_phy_control(mmio, ring, false, control)) {
+        constexpr uint16_t kAutoNegotiate = 1u << 12, kRestartNegotiation = 1u << 9;
+        constexpr uint16_t kPowerDown = 1u << 11, kIsolate = 1u << 10;
+        control = static_cast<uint16_t>((control & ~(kPowerDown | kIsolate)) | kAutoNegotiate | kRestartNegotiation);
+        (void)pch_phy_control(mmio, ring, true, control);
+    }
+    e_w32(mmio, kExtCnfCtrl, e_r32(mmio, kExtCnfCtrl) & ~kSwFlag);
+}
+
+bool pch_reset(uintptr_t mmio, abi::IoRing& ring) {
+    if (!pch_quiesce(mmio, ring)) return false;
+    const uint32_t ral = e_r32(mmio, kRal);
+    const uint32_t rah = e_r32(mmio, kRah);
+    // Leave the PHY and its firmware-loaded settings intact across the MAC reset.
+    e_w32(mmio, kCtrl, e_r32(mmio, kCtrl) | kMacReset);
+    e1000_sleep(ring, 20);
+    const uint32_t ctrl = e_r32(mmio, kCtrl);
+    if (ctrl & kMacReset) return false;
+    e_w32(mmio, kCtrl, (ctrl & ~(kMasterDisable | kLinkReset | kForceSpeedDuplex)) | kSetLinkUp);
+    e_w32(mmio, kIntrClear, 0xFFFFFFFFu);
+
+    if (!(e_r32(mmio, kRah) & kAddressValid) && (rah & kAddressValid)) {
+        e_w32(mmio, kRal, ral);
+        e_w32(mmio, kRah, rah);
+    }
+    // Match the legacy receive descriptors and keep ICR reads from auto-masking interrupts.
+    e_w32(mmio, kRxFilterCtrl, e_r32(mmio, kRxFilterCtrl) & ~(1u << 15));
+    e_w32(mmio, kCtrlExt, e_r32(mmio, kCtrlExt) & ~(1u << 27));
+    pch_start_link(mmio, ring);
+    return true;
+}
+
+void e1000_pch_stop(NicDev* self, abi::IoRing& ring) {
+    (void)pch_quiesce(reinterpret_cast<E1000Dev*>(self)->mmio, ring);
 }
 
 void e1000_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t frame_len) {
@@ -153,7 +247,7 @@ void e1000_ack_irq(NicDev* self) {
 }
 
 bool e1000_link_up(NicDev* self) {
-    return (e_r32(reinterpret_cast<E1000Dev*>(self)->mmio, 0x0008) & 2u) != 0u; // STATUS.LU
+    return (e_r32(reinterpret_cast<E1000Dev*>(self)->mmio, kStatus) & kLinkUp) != 0u;
 }
 
 } // namespace
@@ -165,18 +259,24 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     E1000Dev& d = *probe.dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
 
-    // Disable interrupts, reset MAC cleanly, and set link-up (SLU | ASDE).
-    e_w32(d.mmio, 0x00D8, 0xFFFFFFFFu); // IMC
-    e_w32(d.mmio, 0x0100, 0);           // RCTL = 0
-    e_w32(d.mmio, 0x0400, 0);           // TCTL = 0
-    e_w32(d.mmio, 0x0000, e_r32(d.mmio, 0x0000) | (1u << 26)); // CTRL.RST
-    for (int i = 0; i < 200; ++i) nic_mb();
-    e_w32(d.mmio, 0x00D8, 0xFFFFFFFFu); // IMC
-    e_w32(d.mmio, 0x0000, (1u << 6) | (1u << 5)); // CTRL: SLU | ASDE
+    const bool pch = pinfo.device == abi::kPciDevIntel82579V;
+    if (pch) {
+        if (!pch_reset(d.mmio, ring)) return nullptr;
+    } else {
+        e_w32(d.mmio, kIntrClear, 0xFFFFFFFFu);
+        e_w32(d.mmio, kRxCtrl, 0);
+        e_w32(d.mmio, kTxCtrl, 0);
+        e_w32(d.mmio, kCtrl, e_r32(d.mmio, kCtrl) | kMacReset);
+        for (int i = 0; i < 200; ++i) nic_mb();
+        e_w32(d.mmio, kIntrClear, 0xFFFFFFFFu);
+        e_w32(d.mmio, kCtrl, kSetLinkUp | (1u << 5)); // Auto-speed detection on discrete MACs.
+    }
 
     // Read MAC from RAL0/RAH0 (with EEPROM fallback).
-    const uint32_t ral = e_r32(d.mmio, 0x5400);
-    const uint32_t rah = e_r32(d.mmio, 0x5404);
+    const uint32_t ral = e_r32(d.mmio, kRal);
+    const uint32_t rah = e_r32(d.mmio, kRah);
+    // The integrated MAC gets its address from chipset flash, unlike the discrete EEPROM parts.
+    if (pch && (!(rah & kAddressValid) || (ral & 1u) || !(ral | (rah & 0xFFFFu)))) return nullptr;
     d.base.mac[0] = static_cast<uint8_t>(ral & 0xFFu);
     d.base.mac[1] = static_cast<uint8_t>((ral >> 8) & 0xFFu);
     d.base.mac[2] = static_cast<uint8_t>((ral >> 16) & 0xFFu);
@@ -244,19 +344,20 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x2820, 0);
     e_w32(d.mmio, 0x282C, 0);
     (void)e_r32(d.mmio, 0x00C0);
-    e_w32(d.mmio, 0x00D0, (1u << 7) | (1u << 6) | (1u << 2));
 
-    d.base.name = "e1000";
+    d.base.name = pch ? "82579v" : "e1000";
     d.base.rx_ring_size = d.rx_ring_size;
     d.base.needs_rx_poll_sleep = true;
     d.base.tx_frame = e1000_tx_frame;
-    d.base.tx_frame_direct = e1000_tx_frame_direct;
+    d.base.tx_frame_direct = pch ? nullptr : e1000_tx_frame_direct;
     d.base.rx_has_pending = e1000_rx_has_pending;
     d.base.rx_pop = e1000_rx_pop;
     d.base.rx_repost = e1000_rx_repost;
     d.base.ack_irq = e1000_ack_irq;
     d.base.link_up = e1000_link_up;
-    nic_claim_irq(&d.base, ring, pinfo.irq);
+    if (pch) d.base.stop = e1000_pch_stop;
+    const bool irq_claimed = nic_claim_irq(&d.base, ring, pinfo.irq);
+    if (irq_claimed || !pch) e_w32(d.mmio, kIntrMask, (1u << 7) | (1u << 6) | (1u << 2));
     return probe.done();
 }
 

@@ -31,9 +31,12 @@
 #include <stdarg.h>
 #include <stdint.h>
 
+krnl_libc::Lock krnl_libc::g_clock_lock;
+
 extern "C" {
 
-int errno = 0;
+static __thread int t_errno;
+int* __errno_location(void) { return &t_errno; }
 int h_errno = 0;
 
 void __krnl_assert_fail(const char* expr, const char* file, int line) {
@@ -246,37 +249,45 @@ static uint64_t read_kv_u64_path(const char* path, const char* key) {
 }
 
 static uint64_t read_dev_time_us() {
-    if (g_dev_time_fd < 0) {
-        g_dev_time_fd = open("/dev/time", O_RDONLY);
-    }
     char buf[96]{};
-    ssize_t n = (g_dev_time_fd >= 0) ? pread(g_dev_time_fd, buf, sizeof(buf) - 1, 0) : -1;
-    if (n <= 0) {
-        if (g_dev_time_fd >= 0) {
-            close(g_dev_time_fd);
-            g_dev_time_fd = -1;
+    for (int tries = 0; tries < 2; ++tries) {
+        int fd = __atomic_load_n(&g_dev_time_fd, __ATOMIC_ACQUIRE);
+        if (fd < 0) {
+            const int mine = open("/dev/time", O_RDONLY);
+            if (mine < 0) return 0;
+            if (__atomic_compare_exchange_n(&g_dev_time_fd, &fd, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) fd = mine;
+            else close(mine);
         }
-        g_dev_time_fd = open("/dev/time", O_RDONLY);
-        if (g_dev_time_fd < 0) return 0;
-        n = pread(g_dev_time_fd, buf, sizeof(buf) - 1, 0);
-        if (n <= 0) return 0;
+        const ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+        if (n > 0) {
+            buf[n] = '\0';
+            return parse_kv_u64(buf, "us=");
+        }
+        // The program closed it; open it again.
+        __atomic_compare_exchange_n(&g_dev_time_fd, &fd, -1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
-    buf[n] = '\0';
-    return parse_kv_u64(buf, "us=");
+    return 0;
+}
+
+// Microseconds since 1970: the uptime plus an offset that follows the hardware clock, which counts whole
+// seconds, only when it was set. So the time runs evenly, up to a second off.
+static uint64_t real_time_us(uint64_t up) {
+    constexpr uint64_t kSecond = 1000000u;
+    static uint64_t offset = 0, checked = 0;
+    const krnl_libc::Guard g(krnl_libc::g_clock_lock);
+    if (offset == 0 || up - checked >= kSecond) {
+        const uint64_t hw = read_kv_u64_path("/dev/rtc", "epoch=") * kSecond, now = offset + up;
+        if (hw && (now + kSecond < hw || now > hw + 2 * kSecond)) offset = hw - up;
+        checked = up;
+    }
+    return offset + up;
 }
 
 int clock_gettime(clockid_t clk_id, struct timespec* tp) {
     if (!tp) { errno = EINVAL; return -1; }
-    const uint64_t us = read_dev_time_us();
+    const uint64_t up = read_dev_time_us();
     uint32_t rem_us = 0u;
-    const uint64_t up_sec = abi::divmod_u64_u32(us, 1000000u, &rem_us);
-    if (clk_id == CLOCK_REALTIME) {
-        const uint64_t sec = read_kv_u64_path("/dev/rtc", "epoch=");
-        tp->tv_sec = static_cast<time_t>(sec ? sec : up_sec);
-        tp->tv_nsec = static_cast<long>(rem_us) * 1000L;
-        return 0;
-    }
-    tp->tv_sec = static_cast<time_t>(up_sec);
+    tp->tv_sec = static_cast<time_t>(abi::divmod_u64_u32(clk_id == CLOCK_REALTIME ? real_time_us(up) : up, 1000000u, &rem_us));
     tp->tv_nsec = static_cast<long>(rem_us) * 1000L;
     return 0;
 }
@@ -284,7 +295,7 @@ int clock_gettime(clockid_t clk_id, struct timespec* tp) {
 int gettimeofday(struct timeval* tv, struct timezone* tz) {
     if (tv) {
         struct timespec ts{};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
+        clock_gettime(CLOCK_REALTIME, &ts);
         tv->tv_sec = ts.tv_sec;
         tv->tv_usec = static_cast<suseconds_t>(ts.tv_nsec / 1000L);
     }
@@ -308,17 +319,18 @@ int nanosleep(const struct timespec* req, struct timespec* rem) {
     return 0;
 }
 
-static struct tm g_tm_buf{};
-struct tm* gmtime(const time_t* timep) {
+struct tm* gmtime_r(const time_t* timep, struct tm* result) {
+    if (!result) return nullptr;
+    struct tm& out = *result;
     const int64_t t = timep ? *timep : 0;
     int64_t days = t / 86400;
     int64_t rem = t % 86400;
     if (rem < 0) { rem += 86400; --days; }
-    g_tm_buf.tm_hour = static_cast<int>(rem / 3600);
-    g_tm_buf.tm_min  = static_cast<int>((rem % 3600) / 60);
-    g_tm_buf.tm_sec  = static_cast<int>(rem % 60);
-    g_tm_buf.tm_wday = static_cast<int>((days + 4) % 7);
-    if (g_tm_buf.tm_wday < 0) g_tm_buf.tm_wday += 7;
+    out.tm_hour = static_cast<int>(rem / 3600);
+    out.tm_min  = static_cast<int>((rem % 3600) / 60);
+    out.tm_sec  = static_cast<int>(rem % 60);
+    out.tm_wday = static_cast<int>((days + 4) % 7);
+    if (out.tm_wday < 0) out.tm_wday += 7;
     int64_t z = days + 719468;
     int64_t era = (z >= 0 ? z : z - 146096) / 146097;
     unsigned doe = static_cast<unsigned>(z - era * 146097);
@@ -329,18 +341,17 @@ struct tm* gmtime(const time_t* timep) {
     unsigned d = doy - (153 * mp + 2) / 5 + 1;
     unsigned m = mp < 10 ? mp + 3 : mp - 9;
     y += (m <= 2);
-    g_tm_buf.tm_year = static_cast<int>(y - 1900);
-    g_tm_buf.tm_mon  = static_cast<int>(m - 1);
-    g_tm_buf.tm_mday = static_cast<int>(d);
-    g_tm_buf.tm_yday = static_cast<int>(doy);
-    g_tm_buf.tm_isdst = 0;
-    return &g_tm_buf;
+    out.tm_year = static_cast<int>(y - 1900);
+    out.tm_mon  = static_cast<int>(m - 1);
+    out.tm_mday = static_cast<int>(d);
+    out.tm_yday = static_cast<int>(doy);
+    out.tm_isdst = 0;
+    return result;
 }
 
-struct tm* gmtime_r(const time_t* timep, struct tm* result) {
-    struct tm* r = gmtime(timep);
-    if (result && r) *result = *r;
-    return result;
+struct tm* gmtime(const time_t* timep) {
+    static struct tm buf;
+    return gmtime_r(timep, &buf);
 }
 
 struct tm* localtime(const time_t* timep) { return gmtime(timep); }
@@ -390,7 +401,6 @@ int fcntl(int fd, int cmd, ...) {
 
 int ioctl(int /*fd*/, unsigned long /*request*/, ...) { return 0; }
 int isatty(int fd) { return (fd >= 0 && fd <= 2) ? 1 : 0; }
-int dup(int oldfd) { return oldfd; }
 int rmdir(const char* path) { return unlink(path); }
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }
@@ -451,11 +461,8 @@ in_addr_t inet_addr(const char* cp) {
 }
 
 char* inet_ntoa(struct in_addr in) {
-    static char buf[20];
-    const uint32_t h = ntohl(in.s_addr);
-    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", (h >> 24) & 0xFFu, (h >> 16) & 0xFFu,
-             (h >> 8) & 0xFFu, h & 0xFFu);
-    return buf;
+    static char buf[16];
+    return const_cast<char*>(inet_ntop(AF_INET, &in, buf, sizeof(buf)));
 }
 
 int inet_pton(int af, const char* src, void* dst) {
@@ -465,9 +472,8 @@ int inet_pton(int af, const char* src, void* dst) {
 
 const char* inet_ntop(int af, const void* src, char* dst, socklen_t size) {
     if (af != AF_INET || !src || !dst || size < 16) return nullptr;
-    const char* s = inet_ntoa(*static_cast<const struct in_addr*>(src));
-    strncpy(dst, s, size - 1);
-    dst[size - 1] = '\0';
+    const uint32_t h = ntohl(static_cast<const struct in_addr*>(src)->s_addr);
+    snprintf(dst, size, "%u.%u.%u.%u", h >> 24, (h >> 16) & 0xFFu, (h >> 8) & 0xFFu, h & 0xFFu);
     return dst;
 }
 

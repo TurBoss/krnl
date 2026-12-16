@@ -173,7 +173,8 @@ bool has_tex_offset(const Inst& i);
     kGlobalId,   /* CS input: u32 group * size + local in .xyz */                                                      \
     kLocalIndex, /* CS input: u32 flattened local invocation in .x */                                                 \
     kPrimitiveId, /* GS / FS input, GS output: i32 in .x; a GS input of the primitive, not per vertex */               \
-    kLayer       /* GS output / FS input: i32 in .x, layer of the render targets */
+    kLayer,      /* GS output / FS input: i32 in .x, layer of the render targets */                                    \
+    kColor1      /* FS output: second source colour blended into render target 0 */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective

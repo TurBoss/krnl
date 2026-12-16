@@ -383,7 +383,7 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     if (!ahci_start_port(d.port, ring)) return nullptr;
 
     d.base.name = "ahci-sata";
-    if (pinfo.irq > 0 && pinfo.irq < 128u) {
+    if (pinfo.irq > 0) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 126)) == 0) {
             d.base.irq_id = pinfo.irq;
         }

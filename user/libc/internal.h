@@ -5,17 +5,86 @@
 #pragma once
 
 #include "abi/ring.h"
+#include "lock.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+// What libc keeps for a thread, above its stack. The kernel accesses the ring directly when it is within one page.
+struct alignas(2048) __krnl_thread {
+    abi::IoRing ring;
+    volatile uint32_t tid;   // the kernel clears it and wakes joiners when the thread has left its stack
+    volatile uint32_t state; // joinable, detached or exited
+    void* (*entry)(void*);
+    void* arg;               // of entry, then the result
+    void* map;               // stack and control block, nullptr for the initial thread and stacks of the program
+    size_t map_size;
+    struct Value {
+        uint32_t key;
+        void* ptr;
+    };
+    Value* values;           // thread-specific data by the index of the key
+    size_t value_count;
+    struct __pthread_cleanup* cleanup;
+    __krnl_thread* next;     // in the list of exited detached threads
+};
 
 namespace krnl_libc {
 
-abi::IoRing& ring();
+using Thread = __krnl_thread;
+extern __thread Thread* t_self;
+extern bool g_threaded;              // another thread was started once
+extern Thread* g_first;              // the thread the kernel takes for the process
+extern volatile uint32_t g_others;   // threads besides it
+enum class Fork { kPrepare, kParent, kChild };
+extern void (*g_thread_fork)(Fork phase);
 
-// Sockets have descriptors above those of the kernel.
-constexpr int kSockFdBase = 100;
-inline bool is_sock(int fd) { return fd >= kSockFdBase; }
-int sock_close(int fd);
+inline abi::IoRing& ring() { return t_self->ring; }
+void release_buffers(); // of the calling thread
+void sock_release_buffer(bool unmap);
+
+size_t tls_room();               // bytes a thread's static thread-local block takes
+uintptr_t make_tls(uintptr_t at); // builds it there and returns the thread pointer
+
+void futex_wait(volatile uint32_t* at, uint32_t expected, uint32_t ms = 0);
+void futex_wake(volatile uint32_t* at, uint32_t count); // 0 = all
+
+extern Lock g_exit_list_lock, g_clock_lock;
+extern Lock g_exiting;           // held to the end by the thread that calls exit
+extern Thread* g_exiting_thread;
+
+struct Sock;
+
+// What libc knows about an open file; descriptors made by dup share it, and with it the offset.
+struct OpenFile {
+    uint32_t refs; // descriptors and calls in progress
+    uint32_t offset;
+    Sock* sock;    // from malloc, nullptr for files
+    Lock position; // held over reads and writes of a regular file once there are threads
+    enum : uint8_t { kUnknown, kRegular, kOther } kind;
+    char path[];
+};
+
+// Keeps the record of a descriptor while a call uses it.
+class FileRef {
+    OpenFile* f_ = nullptr;
+
+public:
+    FileRef() = default;
+    explicit FileRef(int fd);
+    FileRef(FileRef&& o) : f_(o.f_) { o.f_ = nullptr; }
+    ~FileRef();
+    FileRef& operator=(const FileRef&) = delete;
+    explicit operator bool() const { return f_ != nullptr; }
+    OpenFile* operator->() const { return f_; }
+    OpenFile* get() const { return f_; }
+};
+
+// A socket's descriptor is the one of its current file below /net.
+bool is_sock(int fd);
+bool set_sock(int fd, Sock* s);      // owns s from now on, also when it fails
+bool replace_fd(int fd, int by);     // fd stays with what `by` refers to, `by` is closed
 int sock_poll(int fd, int events); // the events that are true now
 int sock_fcntl(int fd, int cmd, long arg);
-void sock_forked();
 
 } // namespace krnl_libc

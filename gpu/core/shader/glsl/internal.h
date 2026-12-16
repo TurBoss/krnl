@@ -13,7 +13,7 @@ constexpr uint32_t kNone = 0xffffffffu;
 enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kStruct };
 enum class Samp : uint8_t {
     k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow, kCubeShadow,
-    k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray, kBuffer,
+    k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray, kBuffer, kCubeArray, kCubeArrayShadow,
 };
 
 struct Type {
@@ -326,7 +326,8 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
-                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kNumExt = 11;
+                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
+                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kNumExt = 17;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -335,10 +336,10 @@ enum class In : uint8_t {
     kDistance, kDot, kCross, kNormalize, kFtransform, kFaceforward, kReflect, kRefract, kMatrixCompMult,
     kOuterProduct, kTranspose, kLessThan, kLessThanEqual, kGreaterThan, kGreaterThanEqual, kEqual, kNotEqual,
     kAny, kAll, kNot, kDFdx, kDFdy, kFwidth, kNoise1, kNoise2, kNoise3, kNoise4,
-    kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel,
+    kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel, kBitcast,
     kEmitVertex, kEndPrimitive,
     kTex, // sampling: kTex + TexMode + kTexProj + kTexOffset
-    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize,
+    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset,
 };
 enum TexMode : uint8_t { kTexImplicit, kTexBias, kTexLod, kTexGrad };
 constexpr uint8_t kTexProj = 4, kTexOffset = 8;
@@ -346,6 +347,7 @@ inline bool is_texture(In in) { return in >= In::kTex; }
 // Argument index of the constant texel offset, 0 without one
 inline uint32_t tex_offset_arg(In in) {
     if (in == In::kTexelFetchOffset) return 3;
+    if (in == In::kTexGatherOffset) return 2;
     const uint32_t k = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
     if (in < In::kTex || k >= 16 || !(k & kTexOffset)) return 0;
     return (k & 3) == kTexGrad ? 4 : (k & 3) == kTexLod ? 3 : 2;
@@ -396,6 +398,7 @@ struct SymLink {
     bool packed = false;   // varying sharing slots: slot counts components
     uint8_t comp = 0;      // first component of a uniform packed into a shared slot
     uint16_t cbuf = 0;     // IR constant buffer of a uniform block's first element
+    uint8_t index = 0;     // fragment output: source colour 0 or 1
 };
 
 struct LowerIn {

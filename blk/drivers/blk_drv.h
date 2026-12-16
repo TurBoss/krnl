@@ -61,7 +61,8 @@ BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-BlkDev* probe_usb_msc_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid);
+// Disks of the USB service, at most `max`; returns their number.
+size_t  probe_usb_msc(abi::IoRing& ring, BlkDev** out, size_t max);
 
 namespace sbp2 {
 BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

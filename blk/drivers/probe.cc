@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/pci_client.h"
+#include "common/read_all.h"
 #include "drivers/blk_drv.h"
 #include "scsi/scsi.h"
 
@@ -72,13 +73,8 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
     }
 
     // 2. Zero-BootInfo PCI discovery via /dev/pci against the registered block driver table.
-    const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (pfd < 0) return count;
-    char pbuf[2048]{};
-    const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
-    if (pn <= 0) return count;
-    pbuf[pn] = '\0';
+    usr::Vec<char> pbuf;
+    if (!usr::read_all(ring, "/dev/pci", pbuf)) return count;
 
     auto match_cls = [](const char* ln, size_t ll, const char* tag) -> bool {
         for (size_t k = 17; k + 9 <= ll; ++k) {
@@ -104,7 +100,7 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
     };
 
     // Pass 1: VirtIO-blk, NVMe (cls=01:08), AHCI SATA (cls=01:06), SCSI HBA (cls=01:00).
-    const char* p = pbuf;
+    const char* p = pbuf.data();
     while (*p != '\0' && count < max_devs) {
         const char* ln = p;
         while (*p != '\0' && *p != '\n') ++p;
@@ -156,20 +152,16 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
         }
     }
 
-    // Pass 2: USB Mass Storage (BOT / SCSI-over-USB on xHCI cls=0c:03:30)
-    p = pbuf;
+    // Pass 2: USB Mass Storage, then FireWire disks
+    count += probe_usb_msc(ring, out_devs + count, max_devs - count);
+    p = pbuf.data();
     while (*p != '\0' && count < max_devs) {
         const char* ln = p;
         while (*p != '\0' && *p != '\n') ++p;
         const size_t ll = static_cast<size_t>(p - ln);
         if (*p == '\n') ++p;
         if (ll < 26 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
-        if (match_cls(ln, ll, "cls=0c:03")) {
-            abi::PciDevInfo pinfo{};
-            if (map_bdf(ln, &pinfo)) {
-                if (push(probe_usb_msc_pci(ring, pinfo, pid))) return count;
-            }
-        } else if (match_cls(ln, ll, "cls=0c:00")) {
+        if (match_cls(ln, ll, "cls=0c:00")) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
                 if (push(sbp2::probe_sbp2_pci(ring, pinfo))) return count;
@@ -178,7 +170,7 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
     }
 
     // Pass 3: PATA / IDE controllers (cls=01:01, e.g. PIIX3/PIIX4, NVIDIA nForce3 PATA/SATA-IDE).
-    p = pbuf;
+    p = pbuf.data();
     while (*p != '\0' && count < max_devs) {
         const char* ln = p;
         while (*p != '\0' && *p != '\n') ++p;

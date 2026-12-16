@@ -17,6 +17,11 @@ BIN_DIR="$OUT_DIR/bin"
 
 mkdir -p "$OBJ_DIR/util" "$OBJ_DIR/tests" "$BIN_DIR" "$OUT_DIR/gen"
 
+# Reference images of the raytrace tests (tests/shaders/CMakeLists.gl.txt)
+for t in glsl-fs-raytrace-bug27060 glsl-vs-raytrace-bug26691; do
+    python3 -I "$PIGLIT_SRC/tests/shaders/bin2h.py" "$PIGLIT_SRC/tests/shaders/$t.bin" pixel_data > "$OUT_DIR/gen/$t.h"
+done
+
 # Generate config.h matching krnl libc capabilities
 cat > "$OUT_DIR/gen/config.h" <<'EOF'
 #define HAVE_ASPRINTF 1
@@ -317,8 +322,9 @@ else
                    ext_framebuffer_multisample arb_texture_multisample arb_texture_storage_multisample \
                    arb_seamless_cube_map arb_explicit_attrib_location ext_texture_array ext_texture_integer ext_transform_feedback nv_conditional_render \
                    arb_uniform_buffer_object arb_texture_buffer_object arb_texture_buffer_range nv_primitive_restart ext_timer_query \
-                   arb_sync arb_draw_elements_base_vertex arb_timer_query; do
-            SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
+                   arb_sync arb_draw_elements_base_vertex arb_timer_query arb_occlusion_query2 \
+                   arb_blend_func_extended arb_vertex_type_2_10_10_10_rev arb_texture_cube_map_array arb_clear_buffer_object arb_draw_indirect arb_base_instance arb_explicit_uniform_location; do
+            for dir in "$PIGLIT_SRC/tests/spec/$ext"{,/api,/execution}; do SUITE_DIRS+=("$ext:$dir"); done
         done
     fi
     for dentry in "${SUITE_DIRS[@]}"; do

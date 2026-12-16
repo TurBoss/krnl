@@ -11,6 +11,8 @@
 
 namespace {
 
+uint32_t g_task_id = 0;
+
 bool cmd_eq(const char* a, const char* b) {
     while (*a && *b) {
         if (*a++ != *b++) return false;
@@ -274,6 +276,8 @@ struct ThreadTestState {
     usr::Mutex lock;
     volatile uint32_t go{0};
     volatile uint32_t counter{0};
+    volatile uint32_t done{0};
+    volatile uint32_t exited[2]{};
 };
 
 extern "C" void thread_test_worker(uintptr_t arg) {
@@ -290,9 +294,8 @@ extern "C" void thread_test_worker(uintptr_t arg) {
         st->lock.unlock(ring);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 155));
     }
-    usr::queue_exit(ring, 0);
-    abi::sys_ring_enter(&ring, 0);
-    for (;;) {}
+    const uint32_t slot = __atomic_fetch_add(&st->done, 1u, __ATOMIC_RELAXED);
+    usr::thread_exit(ring, &st->exited[slot]);
 }
 
 uint32_t parse_u32(const char* s) {
@@ -2574,6 +2577,26 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
              rc == 0 ? "[sh] many_tasks OK\n" : "[sh] many_tasks FAIL\n");
 }
 
+[[gnu::noinline]] void run_filetest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "filetest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 268));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] many_files OK\n" : "[sh] many_files FAIL\n");
+}
+
+[[gnu::noinline]] void run_pthreadtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "threadtest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 268));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] pthreads OK\n" : "[sh] pthreads FAIL\n");
+}
+
 [[gnu::noinline]] void run_cxxtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "cxxtest";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -3784,8 +3807,7 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
                 drv_name[di] = '\0';
             }
         }
-        const size_t nl = usr::cstr_len(drv_name);
-        if (nl > 4 && starts_with(drv_name + nl - 4, "-usb")) {
+        if (starts_with(drv_name, "usb-")) {
             (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500, 87));
             print_hid_events(ring, cons_fd, shm_id, shm_buf, "/dev/kbd");
             print_hid_events(ring, cons_fd, shm_id, shm_buf, "/dev/mouse");
@@ -3971,7 +3993,6 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
     bool has_first_bdf = false;
     bool has_spare_e1000 = false;
     bool has_spare_ahci = false;
-    bool has_xhci_bdf = false;
     bool has_bochs_bdf = false;
     bool has_vinput_bdf = false;
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
@@ -4022,12 +4043,6 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
                         scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '2' &&
                         scratch[i + 14] == '9' && scratch[i + 15] == '2' && scratch[i + 16] == '2') {
                         has_spare_ahci |= usr::pci_driver_is(scratch + i, eol - i, "none");
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '1' && scratch[i + 9] == 'b' && scratch[i + 10] == '3' &&
-                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '0' &&
-                        scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'd') {
-                        has_xhci_bdf = true;
                     }
                     if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
                         scratch[i + 8] == '1' && scratch[i + 9] == '2' && scratch[i + 10] == '3' &&
@@ -4338,59 +4353,34 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
         sh_print(ring, cons_fd, shm_id, shm_buf, bout);
     }
 
-    // If an xHCI USB 3.0 controller is present, exercise standalone isolated xhci-drv ELF spawn:
-    if (has_xhci_bdf) {
-        int32_t upid = -1;
-        const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
-        if (dw >= 0) {
-            static constexpr char scmd[] = "autospawn usb";
-            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
-                                        reinterpret_cast<uintptr_t>(scmd),
-                                        sizeof(scmd) - 1, 0, 105);
-            (void)ring_call_retry(ring, wr);
-            scratch[0] = '\0';
-            abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 106);
-            rd2.flags = abi::kSqeFlagShm;
-            rd2.aux[0] = shm_id;
-            rd2.offset = kScratchOff;
-            int32_t rn = ring_call_retry(ring, rd2);
-            usr::close(ring, dw);
-            if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
-                int32_t v = 0;
-                for (int32_t i = 10; i < rn && scratch[i] >= '0' && scratch[i] <= '9'; ++i) {
-                    v = v * 10 + (scratch[i] - '0');
+    // Devices of the USB service and the drivers that use them
+    if (const int32_t ufd = usr::p9_open(ring, "/dev/usb/devices", abi::kOpenRead); ufd >= 0) {
+        char line[160];
+        size_t len = usr::append_str(line, 0, "[sh] usb ");
+        const size_t start = len;
+        int32_t n = 0;
+        for (uint64_t at = 0;; at += static_cast<uint32_t>(n)) {
+            abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ufd), 0, 256, 0, 108);
+            q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+            q.aux[0] = shm_id;
+            q.aux[1] = at;
+            q.offset = kScratchOff;
+            n = ring_call_retry(ring, q);
+            if (n <= 0) break;
+            char part[256];
+            __builtin_memcpy(part, scratch, static_cast<size_t>(n)); // printing uses the same memory
+            for (int32_t i = 0; i < n; ++i) {
+                if (part[i] != '\n' && len + 2 < sizeof(line)) {
+                    line[len++] = part[i];
+                } else if (part[i] == '\n') {
+                    line[len] = '\n';
+                    line[len + 1] = '\0';
+                    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+                    len = start;
                 }
-                if (v > 0) upid = v;
             }
         }
-        char uinfo[96]{};
-        bool uinfo_ok = false;
-        const int32_t ufd = open_device_when_ready(ring, "/dev/xhci0", abi::kOpenRead);
-        if (ufd >= 0) {
-            scratch[0] = '\0';
-            abi::Sqe rdu = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ufd), 0, 80, 0, 108);
-            rdu.flags = abi::kSqeFlagShm;
-            rdu.aux[0] = shm_id;
-            rdu.offset = kScratchOff;
-            int32_t un = ring_call_retry(ring, rdu);
-            usr::close(ring, ufd);
-            if (un > 0) {
-                size_t ul = 0;
-                while (ul < static_cast<size_t>(un) && ul + 1 < sizeof(uinfo) && scratch[ul] != '\n') {
-                    uinfo[ul] = scratch[ul];
-                    ++ul;
-                }
-                uinfo[ul] = '\0';
-                uinfo_ok = (ul > 12);
-            }
-        }
-        char uout[160];
-        size_t up = 0;
-        up = usr::append_str(uout, up, (upid > 0 && uinfo_ok) ? "[sh] usb_drv OK (" : "[sh] usb_drv FAIL (");
-        up = usr::append_str(uout, up, uinfo_ok ? uinfo : "none");
-        up = usr::append_str(uout, up, ")\n");
-        uout[up] = '\0';
-        sh_print(ring, cons_fd, shm_id, shm_buf, uout);
+        usr::close(ring, ufd);
     }
 
     auto test_autospawn_drv = [&](const char* role_cmd, const char* dev_path, const char* tag) {
@@ -5295,6 +5285,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         st.lock.state = 0;
         st.go = 0;
         st.counter = 0;
+        st.done = 0;
+        for (volatile uint32_t& e : st.exited) e = 1u;
 
         int32_t t1 = -1, t2 = -1, woke = 0, rc1 = -1, rc2 = -1;
         if (rm1 == abi::kErrOk && rm2 == abi::kErrOk && stk1 != 0 && stk2 != 0) {
@@ -5313,8 +5305,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             __atomic_store_n(&st.go, 1u, __ATOMIC_RELEASE);
             // On SMP a woken worker may have already gone back to sleep.
             usr::futex_wake(ring, &st.go, 2u);
-            if (t1 >= 0) rc1 = wait_retry(ring, t1);
-            if (t2 >= 0) rc2 = wait_retry(ring, t2);
+            auto join = [&](volatile uint32_t* exited) {
+                while (__atomic_load_n(exited, __ATOMIC_ACQUIRE) != 0u) usr::futex_wait(ring, exited, 1u);
+                return 0;
+            };
+            if (t1 >= 0) rc1 = join(&st.exited[0]);
+            if (t2 >= 0) rc2 = join(&st.exited[1]);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk1), 4096, 0, 160));
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk2), 4096, 0, 161));
         }
@@ -5544,6 +5540,10 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_smttest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "tasktest")) {
         run_tasktest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "filetest")) {
+        run_filetest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "pthreadtest")) {
+        run_pthreadtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cxxtest")) {
         run_cxxtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "ext2test")) {
@@ -5767,12 +5767,14 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             }
             return false;
         };
+        char self[32]{};
+        usr::append_str(self, usr::append_uint(self, usr::append_str(self, 0, "/proc/"), g_task_id), "/status");
         const bool ok = check_caps("/proc/0/status", "caps=0xff") &&
                         check_caps("/proc/1/status", "caps=0x3") &&
                         check_caps("/proc/2/status", "caps=0x6") &&
                         check_caps("/proc/3/status", "caps=0x2") &&
                         check_caps("/proc/4/status", "caps=0xa") &&
-                        check_caps("/proc/7/status", "caps=0x70");
+                        check_caps(self, "caps=0x70");
         sh_print(ring, cons_fd, shm_id, shm_buf,
                  ok ? "[sh] cap_audit OK (init=0xff cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70)\n"
                     : "[sh] cap_audit FAIL\n");
@@ -6201,10 +6203,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         uint32_t crashed_pid = 0;
         uint32_t crashed_code = 0;
         for (uint32_t tries = 0; tries < 16; ++tries) {
-            int32_t packed = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, 0, 99));
-            if (packed > 0) {
-                const uint32_t tid = static_cast<uint32_t>(packed) >> 16;
-                const uint32_t code = static_cast<uint32_t>(packed) & 0xFFFFu;
+            uint32_t code = 0;
+            abi::Sqe any = usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, 0, 99);
+            any.aux[0] = reinterpret_cast<uintptr_t>(&code);
+            const int32_t got = ring_call_retry(ring, any);
+            if (got > 0) {
+                const uint32_t tid = static_cast<uint32_t>(got);
                 // kWait(0) can also reap a task that exited before this test.
                 if (tid == static_cast<uint32_t>(tmpfs_pid)) {
                     crashed_pid = tid;
@@ -6965,7 +6969,8 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
+    g_task_id = static_cast<uint32_t>(task_id);
     static abi::IoRing ring;
     usr::ring_init(ring);
     usr::init_heap(&ring);
@@ -7193,6 +7198,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "schedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "tasktest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "filetest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pthreadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
@@ -7241,8 +7248,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "watchdogtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/time");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "sleep 20");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/7/status");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/7/fds");
+    static constexpr const char* kOwnFiles[] = {"/status", "/fds"};
+    for (const char* file : kOwnFiles) {
+        char own[40]{};
+        usr::append_str(own, usr::append_uint(own, usr::append_str(own, 0, "cat /proc/"), g_task_id), file);
+        run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, own);
+    }
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/perf");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "top");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "audit");

@@ -35,8 +35,9 @@ void sleep_ms(abi::IoRing& ring, uint32_t ms) {
 
 // Service registration can race the next spawn on SMP. Keep the wait bounded, and
 // stop early once the serving task has exited, so a missing device cannot stall boot.
+// With the task known it may take as long as slow disks do.
 void wait_for_service(abi::IoRing& ring, const char* path, int32_t pid = -1) {
-    for (unsigned attempt = 0; attempt < 50; ++attempt) {
+    for (unsigned attempt = 0; attempt < (pid > 0 ? 750u : 50u); ++attempt) {
         const int32_t fd = open_retry(ring, path, abi::kOpenRead, 8);
         if (fd >= 0) {
             (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
@@ -155,6 +156,30 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     ++restarts;
 }
 
+bool has_usb_controller(abi::IoRing& ring) {
+    constexpr char kTag[] = "cls=0c:03";
+    constexpr size_t kTagLen = sizeof(kTag) - 1;
+    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
+    if (fd < 0) return false;
+    char buf[1024];
+    size_t keep = 0; // the tag may lie across two reads
+    bool found = false;
+    for (uint64_t at = 0; !found;) {
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(buf + keep),
+                                   static_cast<uint32_t>(sizeof(buf) - keep), 0, 2);
+        q.aux[1] = at; // the kernel keeps no position
+        const int32_t n = usr::ring_call(ring, q);
+        if (n <= 0) break;
+        at += static_cast<uint32_t>(n);
+        const size_t have = keep + static_cast<size_t>(n);
+        for (size_t i = 0; i + kTagLen <= have && !found; ++i) found = __builtin_memcmp(buf + i, kTag, kTagLen) == 0;
+        keep = have < kTagLen ? have : kTagLen - 1;
+        for (size_t i = 0; i < keep; ++i) buf[i] = buf[have - keep + i];
+    }
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 37));
+    return found;
+}
+
 // Remote login is enabled by default (default password "test") unless rshd.disable is set.
 bool remote_login_configured(abi::IoRing& ring) {
     const int32_t fd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
@@ -184,7 +209,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"net-srv",   abi::kCapNet | abi::kCapServer,     -1},
         {"tmpfs-srv", abi::kCapServer,                    -1},
     };
-    ManagedSvc daemons[14] = {
+    ManagedSvc daemons[15] = {
         {"syslogd",  abi::kCapBind, -1},
         {"httpd",    abi::kCapBind, -1},
         // Login shells inherit rshd's caps, which match the console sh (#7).
@@ -200,6 +225,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"nfs-srv",  abi::kCapServer, -1},
         {"hfs-srv",  abi::kCapServer, -1},
         {"wm-srv",   abi::kCapConsole | abi::kCapServer, -1},
+        {"usb-srv",  abi::kCapConsole | abi::kCapServer, -1},
     };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.
@@ -219,19 +245,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         svcs[4].pid = spawn_with_caps(ring, svcs[4].name, svcs[4].caps, abi::kSpawnServer);
     }
 
+    // blk-srv and the other class drivers are waiting for it.
+    ManagedSvc& usb = daemons[14];
+    if (has_usb_controller(ring)) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
+
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
     // ext2-srv serves /ext2 once mounted; a diskless boot gets an empty in-memory volume.
     if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
 #else
     // The headless shell reads /fs/ls immediately.
-    if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls");
+    if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls", svcs[2].pid);
 #endif
 
 #ifdef KRNL_GUI
     // Graphical desktop/terminal boot: start the devices, then term (-> sh over PTY).
     daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
     daemons[6].pid = spawn_with_caps(ring, daemons[6].name, daemons[6].caps, abi::kSpawnServer);
+    // Without a client the kernel powers off, and a driver may take a while to set up the display.
+    if (daemons[6].pid >= 0) wait_for_service(ring, "/dev/dri/card0", daemons[6].pid);
     (void)spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0);
 #else
     // 3. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
@@ -284,6 +316,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) {
             supervise_core_svcs(ring, svcs, restarts);
             supervise_daemon(ring, daemons[2], restarts);
+            supervise_daemon(ring, usb, restarts);
             continue;
         }
 
