@@ -36,6 +36,21 @@ struct TexReq {
 };
 using TexFn = void (*)(void* user, const TexReq& req);
 
+// Memory, image and atomic instruction. src[0] holds addresses (.x) or i32 image coordinates, src[1] the stored
+// data (components in mask) or atomic operand (.x), src[2] the comparand. Loads fill mask, atomics .x of dst.
+struct MemReq {
+    Op op;
+    uint8_t unit;
+    TexTarget target;
+    TexRet ret;
+    AtomOp atom;
+    uint8_t mask;
+    uint32_t lanes; // active lanes: only these access memory
+    const Reg* src[3];
+    Reg* dst;
+};
+using MemFn = void (*)(void* user, const MemReq& req);
+
 struct Program;
 
 // m must have passed validate(); returns nullptr on allocation failure or malformed input.
@@ -47,6 +62,8 @@ struct Info {
     uint32_t inputs, outputs, temps;
     bool kills, writes_depth, early_depth, derivs; // derivs: Ddx/Ddy or implicit-LOD texturing
     bool color0_all;                               // FS: kColor 0 goes to every render target
+    bool barrier;                                  // CS: has Barrier instructions
+    uint32_t local_size[3], shared_bytes;          // CS: workgroup size and shared memory
 };
 const Info& info(const Program* p);
 const Io& input(const Program* p, uint32_t i);
@@ -63,6 +80,7 @@ public:
     // Copies constant buffer `binding` (zero padded to its declared size, extra bytes ignored).
     void set_cbuf(uint16_t binding, const uint8_t* bytes, uint64_t n);
     void set_tex(TexFn fn, void* user) { tex_ = fn, tex_user_ = user; }
+    void set_mem(MemFn fn, void* user) { mem_ = fn, mem_user_ = user; }
 
     Reg* in(uint32_t i) { return file_.data() + in_base_ + i; }
     Reg* out(uint32_t i) { return file_.data() + out_base_ + i; }
@@ -71,13 +89,37 @@ public:
     // Returns the lanes that completed: not killed and within the instruction budget.
     uint32_t run(uint32_t lanes, bool quad);
 
-    // Executed instruction count of the last run (for tests and statistics).
-    uint32_t executed() const { return executed_; }
+    // Compute: start() then resume() until it returns true; with barriers, resume() returns false at each
+    // Barrier, so the caller runs every other group of the workgroup up to it before resuming this one.
+    void start(uint32_t lanes, bool quad, bool barriers);
+    bool resume();
 
 private:
     struct Frame {
         uint32_t saved, alt, cont, loop;
     };
+    struct State {
+        uint32_t exec = 0, done = 0, killed = 0, sp = 0, loop = 0, n = 0, pc = 0;
+        bool quad = false, barriers = false;
+    };
+
+public:
+    // Registers and control state of one invocation group, swapped in and out between barriers
+    struct Context {
+        State s;
+        Vec<Reg> file;
+        Vec<Frame> stack;
+    };
+    bool fork(Context& c) const; // a copy of the current registers
+    void swap(Context& c);
+
+    // Executed instruction count of the last run (for tests and statistics).
+    uint32_t executed() const { return executed_; }
+
+private:
+    State s_;
+    MemFn mem_ = nullptr;
+    void* mem_user_ = nullptr;
     const Program* p_ = nullptr;
     Vec<Reg> file_;     // temps | inputs | outputs
     Vec<uint32_t> uni_; // immediates | constant buffers, 4 words per vec4
