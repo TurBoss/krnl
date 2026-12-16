@@ -199,7 +199,9 @@ What differs from Gen7.5:
     `R32_UINT`. The PRM says that it returns zeros.
   - The scratch space of `MEDIA_VFE_STATE` counts in KB, 4, 8 and 12 for the codes 3, 7 and 11. Its slots are numbered up to 71
     with 48 threads allowed, and they are not free again after a thread has ended: after the first 72, nearly all threads of
-    a workgroup got slot 71, also in later batches. The end message was the one of the PRM. So this space cannot be used.
+    a workgroup got slot 71, also in later batches. The end message was the one of the PRM. So this space is not used.
+    Unit and thread number in `sr0.0` are different for all threads that run at the same time, 60 of 60 below 128. Programs
+    find their part of the scratch memory with them.
   - Writes of 64 dwords, a fence, a barrier, reads of another thread's: no old data with a read of the same or another surface
     as the fence nor with the commit bit, 4 runs of 20 workgroups of 48 each. But the runs without any fence had none either,
     so this does not show that a fence is needed or which one works.
@@ -214,6 +216,7 @@ What differs from Gen7.5:
   they ran on the simulator of the host test only. What they rely on beyond the probe:
   - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
     read whose answer is waited for, before each barrier and at the end of the thread.
+  - Storage buffers that are not bound need a surface of 16 bytes for the fence, and the program knows that they are empty.
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
 
