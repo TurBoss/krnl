@@ -906,6 +906,16 @@ void timer_end(fb::FbDev* dev, QueryObj& q) {
     q.sw += host_now_ns() - q.t0;
 }
 
+// Fences need the driver's only when ended; others idle the GPU there
+void fence_end(fb::FbDev* dev, QueryObj& q) {
+    if (!hw_mode(dev)) return;
+    if (hw_queries(dev) && (q.hw || (q.hw = dev->pipe_query_create(dev, q.type))) && dev->pipe_query_begin(dev, q.hw) &&
+        dev->pipe_query_end(dev, q.hw))
+        return;
+    if (q.hw) query_reset(dev, q);
+    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+}
+
 int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, uint32_t flags) {
     if (!id || type >= abi::kPipeQueryTypes || pc.active_q[type]) return abi::kErrInval;
     QueryObj* q = find_query(pc, id);
@@ -929,6 +939,8 @@ int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     if (!q || !q->active) return abi::kErrInval;
     if (q->type == abi::PipeQueryType::kTimeElapsed) {
         timer_end(dev, *q);
+    } else if (q->type == abi::PipeQueryType::kFence) {
+        fence_end(dev, *q);
     } else {
         // A query without draws still completes after the work before it
         if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);

@@ -40,11 +40,18 @@ struct Batch {
     }
 };
 
+// Kernel start pointers are GGTT addresses: the instruction base address is 0
+struct KernelChunk {
+    Mem mem;
+    gpu::RangeHeap heap;
+};
+
 // Compiled shader: kernel in the instruction heap plus the compiler's interface description.
 struct XeShader {
     eu::Program prog;
     uint64_t ksp = 0;   // offset from the instruction base
-    uint64_t size = 0;  // heap bytes (code plus prefetch padding)
+    uint64_t size = 0;  // heap bytes
+    KernelChunk* chunk = nullptr;
 };
 
 // Surface as the 3D pipeline addresses it: render target, texture, RAW buffer or depth buffer.
@@ -131,7 +138,9 @@ struct XeQuery {
     QuerySlot open;
     bool active = false, counted = false; // counted: a draw stored the begin value
     bool timer = false;                   // kTimeElapsed: timestamps instead of sample counts
+    bool fence = false;                   // kFence: only the completion
     uint32_t end_seqno = 0; // last work before the end: results become available in submission order
+    uint32_t blt_seqno = 0; // of the blitter, for fences
     uint64_t total = 0;
 };
 
@@ -177,8 +186,7 @@ struct Render {
     };
     gpu::Vec<Pending> pending; // in submission and arena order, entries before pending_first are done
     size_t pending_first = 0;
-    Mem kernels;              // instruction heap
-    gpu::RangeHeap kheap;
+    gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
     gpu::Vec<Shadow*> shadows;
     uint32_t serial = 0;
     XeShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
@@ -233,7 +241,7 @@ uint32_t fmt_uint_alias(uint32_t bytes);
 
 // render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
-Mem driver_alloc(Device& d, uint64_t bytes);
+Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible = false);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
 bool has_stencil(const gpu::pipe::Surface& zs);
 // One aspect of a surface format: its 3DSTATE_DEPTH_BUFFER format, the UINT view of the tiled texels, and how the packed

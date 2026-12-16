@@ -161,7 +161,7 @@ struct GemBo {
 };
 
 constexpr uint64_t kPoolMinBytes = 256u * 1024u; // first mapping of system memory for BOs without VRAM
-constexpr uint64_t kMaxBoBytes = 256u * 1024u * 1024u;
+constexpr uint64_t kMaxBoBytes = 0xfffff000u; // sizes and offsets of the ABI are 32-bit, the heaps refuse what does not fit
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
 constinit gpu::RangeHeap g_slab_heap;
 bool g_vram_heap_ready = false;

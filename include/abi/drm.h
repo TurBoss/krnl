@@ -534,9 +534,10 @@ constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); 
 // Query types: kSamplesPassed counts the samples of draws that pass the depth/stencil tests and are not
 // discarded (GL 2.1 section 4.1.7); clears, blits and copies do not count. kTimeElapsed: nanoseconds from the
 // completion of the commands before kPipeQueryBegin to the completion of those before kPipeQueryEnd
-// (EXT_timer_query). One query per type is active at a time.
-enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed };
-constexpr uint32_t kPipeQueryTypes = 2;
+// (EXT_timer_query). kFence: no value, the result is available once the commands before kPipeQueryEnd completed.
+// One query per type is active at a time.
+enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed, kFence };
+constexpr uint32_t kPipeQueryTypes = 3;
 constexpr uint32_t kPipeQueryResume = 1u << 0; // kPipeQueryBegin: add to the previous result instead of restarting
 constexpr uint32_t kPipeQueryWait   = 1u << 0; // DrmOp::kPipeQuery: block until the result is available
 

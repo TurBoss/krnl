@@ -76,10 +76,11 @@ bool store_time(Device& d, uint64_t addr) {
 P::Query* create_hook(FbDev* self, abi::PipeQueryType type) {
     const bool timer = type == abi::PipeQueryType::kTimeElapsed;
     Device& d = dev(self);
-    if (!d.r3d || (!timer && type != abi::PipeQueryType::kSamplesPassed)) return nullptr;
+    const bool fence = type == abi::PipeQueryType::kFence;
+    if (!d.r3d || (!timer && !fence && type != abi::PipeQueryType::kSamplesPassed)) return nullptr;
     if (timer && !d.r3d->clock_hz && !(d.r3d->clock_hz = timestamp_hz(d))) return nullptr;
     XeQuery* h = gpu::make<XeQuery>();
-    if (h) h->timer = timer;
+    if (h) h->timer = timer, h->fence = fence;
     return reinterpret_cast<P::Query*>(h);
 }
 
@@ -88,7 +89,7 @@ void destroy_hook(FbDev* self, P::Query* q) {
     if (!h) return;
     Render* r = dev(self).r3d;
     for (const QuerySlot& s : h->pend) (void)r->qfree.push(s);
-    if (h->active) (void)r->qfree.push(h->open);
+    if (h->active && !h->fence) (void)r->qfree.push(h->open);
     if (r->query == h) r->query = nullptr;
     gpu::destroy(h);
 }
@@ -96,6 +97,7 @@ void destroy_hook(FbDev* self, P::Query* q) {
 bool begin_hook(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     XeQuery* h = xq(q);
+    if (h->fence) return !h->active && (h->active = true);
     if (h->active || (!h->timer && d.r3d->query) || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, h->open)) return false;
     if (h->timer && !store_time(d, h->open.gtt)) return (void)d.r3d->qfree.push(h->open), false;
     h->active = true, h->counted = h->timer;
@@ -107,6 +109,13 @@ bool end_hook(FbDev* self, P::Query* q) {
     Render& r = *dev(self).r3d;
     XeQuery* h = xq(q);
     if (!h->active) return false;
+    if (h->fence) {
+        Device& d = dev(self);
+        h->active = false;
+        if (!d.rcs || !draws_submit(d)) return false;
+        h->end_seqno = request_seqno(*d.rcs), h->blt_seqno = d.bcs ? request_seqno(*d.bcs) : 0;
+        return true;
+    }
     if (h->timer) {
         h->counted = store_time(dev(self), h->open.gtt + 8);
         if (h->counted) h->open.seqno = request_seqno(*dev(self).rcs);
@@ -123,6 +132,7 @@ bool result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     Device& d = dev(self);
     XeQuery* h = xq(q);
     if (!seqno_passed(*d.rcs, h->end_seqno) && (!wait || !engine_wait(*d.rcs, h->end_seqno))) return false;
+    if (h->fence && d.bcs && !seqno_passed(*d.bcs, h->blt_seqno) && (!wait || !engine_wait(*d.bcs, h->blt_seqno))) return false;
     for (size_t i = 0; i < h->pend.size();) {
         const QuerySlot s = h->pend[i];
         if (!seqno_passed(*d.rcs, s.seqno) && (!wait || !engine_wait(*d.rcs, s.seqno))) {

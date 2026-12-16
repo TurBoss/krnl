@@ -282,9 +282,9 @@ uint8_t scs(uint8_t sel) { return sel < 4 ? static_cast<uint8_t>(4 + sel) : sel 
 } // namespace
 
 // Mapped GPU-only memory from the driver's LMEM share; surface copies make room when it is full.
-Mem driver_alloc(Device& d, uint64_t bytes) {
+Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible) {
     for (;;) {
-        Mem m = lmem_alloc(d, bytes, kPage, false);
+        Mem m = lmem_alloc(d, bytes, kPage, cpu_visible);
         if (m && ggtt_map(d, m)) return m;
         if (m) lmem_free(d, m);
         if (!evict(d)) {
