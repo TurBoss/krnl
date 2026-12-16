@@ -37,12 +37,16 @@ constexpr const char* kOsi[] = {
     "Windows 2022", "Module Device", "Processor Device", "3.0 _SCP Extensions", "Processor Aggregator Device",
 };
 
-bool osi(const usr::Vec<uint8_t>& s) {
-    for (const char* k : kOsi) {
-        size_t n = 0;
-        while (n < s.size() && k[n] && static_cast<uint8_t>(k[n]) == s[n]) ++n;
-        if (n == s.size() && !k[n]) return true;
-    }
+bool same(const usr::Vec<uint8_t>& s, const char* k) {
+    size_t n = 0;
+    while (n < s.size() && k[n] && static_cast<uint8_t>(k[n]) == s[n]) ++n;
+    return n == s.size() && !k[n];
+}
+
+// Macs turn Thunderbolt off for any other system, and their paths for Windows are not meant for this one.
+bool osi(const usr::Vec<uint8_t>& s, bool mac) {
+    if (mac) return same(s, "Darwin");
+    for (const char* k : kOsi) if (same(s, k)) return true;
     return false;
 }
 
@@ -380,7 +384,8 @@ Aml::~Aml() {
     for (uint8_t* t : tables_) usr::free(t);
 }
 
-bool Aml::init() {
+bool Aml::init(bool mac) {
+    mac_ = mac;
     const Ptr scope = make(Type::kScope);
     if (!scope || !(root_ = usr::make<Node>())) return fail("out of memory");
     root_->obj = scope, scope->scope = root_;
@@ -509,7 +514,7 @@ Aml::Flow Aml::statement(Cur& c, Frame& f) {
 Ptr Aml::call(Obj& m, const Ptr* args, uint32_t nargs) {
     const Nest nest(*this);
     if (!nest.ok()) return {};
-    if (m.update == kNativeOsi) return make_int(nargs && args[0] && args[0]->type == Type::kStr && osi(args[0]->bytes) ? ~0ull : 0);
+    if (m.update == kNativeOsi) return make_int(nargs && args[0] && args[0]->type == Type::kStr && osi(args[0]->bytes, mac_) ? ~0ull : 0);
     Frame f;
     f.scope = m.scope, f.method = true;
     for (uint32_t i = 0; i < nargs && i < 7; ++i) f.args[i] = args[i];

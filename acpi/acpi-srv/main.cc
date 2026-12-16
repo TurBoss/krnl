@@ -147,7 +147,8 @@ bool Service::load() {
     if (!f || !parse_fadt(f->data, f->len, fadt) || !add_table(fadt.dsdt)) return false;
     hw.set_fadt(fadt);
 
-    if (!aml.init()) return false;
+    const bool mac = !__builtin_memcmp(f->data + 10, "APPLE", 5); // vendor of the table
+    if (!aml.init(mac)) return false;
     const auto run = [this](const Table& t) {
         if (aml.load(t.data, t.len)) return;
         Text l;
