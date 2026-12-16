@@ -476,6 +476,12 @@ void test_physical_device() {
     check(l.maxImageDimension2D >= 4096 && l.maxPushConstantsSize >= 128 && l.maxBoundDescriptorSets >= 4 &&
               l.maxColorAttachments >= 4 && l.maxUniformBufferRange >= 16384 && l.maxVertexInputAttributes >= 16,
           "minimum limits");
+    const uint64_t res = uint64_t{l.maxPerStageDescriptorUniformBuffers} + l.maxPerStageDescriptorStorageBuffers +
+                         l.maxPerStageDescriptorSampledImages + l.maxPerStageDescriptorStorageImages +
+                         l.maxPerStageDescriptorInputAttachments + l.maxColorAttachments;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "maxPerStageResources %u >= min(128, %llu)", l.maxPerStageResources, static_cast<unsigned long long>(res));
+    check(l.maxPerStageResources >= (res < 128 ? res : 128), msg);
 }
 
 void test_proc_addr() {
@@ -705,6 +711,45 @@ void test_no_attachments(uint32_t n) {
     vkDestroyPipeline(C.dev, p, nullptr);
     vkDestroyFramebuffer(C.dev, fb, nullptr);
     vkDestroyRenderPass(C.dev, rp, nullptr);
+}
+
+// Dual-source blending: src0 * src1 colour + dst * (1 - src1 alpha) on target 0
+void test_dual_source() {
+    g_test = "dual-source";
+    if (!C.features.dualSrcBlend) {
+        check(C.props.limits.maxFragmentDualSrcAttachments == 0, "no dual-source attachments without dualSrcBlend");
+        return;
+    }
+    check(C.props.limits.maxFragmentDualSrcAttachments >= 1, "maxFragmentDualSrcAttachments >= 1");
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    VkShaderModule fs = MODULE(kSpv_dual_frag);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = rp;
+    pd.blend = true, pd.src = VK_BLEND_FACTOR_SRC1_COLOR, pd.dst = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+    VkPipeline p = make_pipeline(pd);
+    if (!check(p != VK_NULL_HANDLE, "dual-source pipeline")) return;
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    quad(v, -1, -1, 0, 1, 1, 1, 1); // left half white
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 1, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    push(0, 0, 0, kWhite);
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 5, 7, {128, 64, 255, 255}); // (.5, .25, 1, .5) + (0, 0, .5, .5)
+    expect_px(px, W, 24, 7, {0, 0, 255, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
 }
 
 void test_depth_stencil() {
@@ -4176,6 +4221,7 @@ bool init() {
     want.shaderClipDistance = C.features.shaderClipDistance;
     want.robustBufferAccess = C.features.robustBufferAccess;
     want.shaderStorageImageExtendedFormats = C.features.shaderStorageImageExtendedFormats;
+    want.dualSrcBlend = C.features.dualSrcBlend;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci, dci.pEnabledFeatures = &want;
     if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &C.dev), "vkCreateDevice")) return false;
@@ -4235,6 +4281,7 @@ extern "C" int main() { // krnl libc entry
         test_draw();
     test_no_attachments(1);
     test_no_attachments(4);
+    test_dual_source();
         test_depth_stencil();
         test_depth_clear_copy();
         test_ubo_dynamic();
