@@ -1349,7 +1349,9 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
 void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi::DrmReq& request, abi::DrmResp& resp) {
     abi::DrmReq req = request;
     const bool is_2d = (req.flags & abi::kGemFlag2d) && !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture));
-    if (is_2d) req.flags &= abi::kGemFlag2d | abi::kGemFlagVram | abi::kGemFlagShm;
+    // A host GPU takes every VRAM surface of the display's size for its one back buffer.
+    const bool host_2d = is_2d && dev->pipe_2d_host;
+    if (is_2d) req.flags &= abi::kGemFlag2d | abi::kGemFlagShm | (host_2d ? 0u : abi::kGemFlagVram);
     const bool pipe_bo = (req.flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture)) != 0u;
     uint32_t w = req.width ? req.width : dev->width, h = req.height ? req.height : dev->height;
     uint32_t bpp = 32, pitch = 0;
@@ -1422,7 +1424,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
     // Pipe BOs live in VRAM only for a driver that executes pipe draws; the software tier reads system memory.
     const bool surface_2d = is_2d && !(req.flags & abi::kGemFlagShm);
-    const bool want_vram = ((pipe_bo || surface_2d) && dev->pipe_draw) ||
+    const bool want_vram = ((pipe_bo || (surface_2d && !host_2d)) && dev->pipe_draw) ||
                            (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
                                          abi::kGemFlagDepth24S8)) != 0u;
     if (want_vram || surface_2d) {
