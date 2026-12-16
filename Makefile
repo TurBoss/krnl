@@ -1478,7 +1478,7 @@ $(KERN_LIB): $(KERN_OBJS)
 
 NFS_DIR ?= /mnt
 
-deploy-nfs: all
+deploy-nfs: all $(USER_DIR)/gltest.elf
 	@mkdir -p $(NFS_DIR)/$(ARCH)/bin
 	@if [ -f $(BUILD_DIR)/krnl.elf ]; then cp $(BUILD_DIR)/krnl.elf $(NFS_DIR)/$(ARCH)/krnl.elf; fi
 	@if [ -f $(BUILD_DIR)/krnl.bzImage ]; then cp $(BUILD_DIR)/krnl.bzImage $(NFS_DIR)/$(ARCH)/krnl.bzImage; fi
