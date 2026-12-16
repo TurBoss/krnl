@@ -207,6 +207,8 @@ struct UsbHcd {
     bool    (*port_connected)(UsbHcd* hcd, uint8_t port) = nullptr;
     // Connection change since the last call
     bool    (*port_changed)(UsbHcd* hcd, uint8_t port) = nullptr;
+    // Optional, for controllers whose interrupt announces port changes: whether one did since the last call
+    bool    (*ports_event)(UsbHcd* hcd) = nullptr;
     bool    (*port_reset)(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) = nullptr;
     bool    (*hub_child_attach)(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port,
                                 uint8_t hub_nports, UsbSpeed child_speed) = nullptr;

@@ -742,7 +742,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     }
     {
         T3DSTATE_WM wm;
-        wm.StatisticsEnable = s.count[kCountSamples].end != 0;
+        wm.StatisticsEnable = s.statistics;
         wm.BarycentricInterpolationMode = fs.bary_mask;
         wm.ForceThreadDispatchEnable = fs.kills ? T3DSTATE_WM::ForceON : 0;
         wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;

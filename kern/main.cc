@@ -459,6 +459,7 @@ struct PciDevice {
     int32_t  parent;   // g_pci_devs index of the upstream bridge (-1 = root bus)
     kern::pci::Bar bars[abi::kPciNumBars];
     uint32_t owner_pid;
+    uint32_t dma_pid; // process that mapped the function first and may have given it memory, bound or not
     abi::VirtioPciCaps virtio;
     char     driver[24];
 };
@@ -535,7 +536,7 @@ bool pci_configure_msi(PciDevice& d) {
         const uint32_t toff = tbl & ~0x7u;
         const uint64_t bar_pa = (bir < abi::kPciNumBars && (d.bars[bir].flags & abi::kPciBarIo) == 0u)
                               ? d.bars[bir].addr : 0ULL;
-        auto* ent = bar_pa != 0 ? static_cast<volatile uint32_t*>(g_hal->map_mmio(bar_pa + toff, 16)) : nullptr;
+        auto* ent = bar_pa != 0 ? static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + bar_pa + toff, 16)) : nullptr;
         if (ent) {
             if (!alloc_msi(&route)) return false;
             const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
@@ -631,6 +632,7 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
             hal::PciHostWindow hw{};
             if (!g_hal->pci_host_window || !g_hal->pci_host_window(0, &hw)) pci_assign_unset_bar0(d);
             d.owner_pid     = 0;
+            d.dma_pid       = 0;
             d.msi_cap       = 0;
             d.msix_cap      = 0;
             d.msi_enabled   = 0;
@@ -1265,6 +1267,15 @@ enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex
 
 constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
+// A wait with a timeout that returned kErrAgain goes on if the next call is the same one.
+struct TimedCall {
+    uint64_t addr, aux0, aux1;
+    uint32_t handle, len, op_flags;
+    uint8_t opcode;
+    static TimedCall of(const abi::Sqe& s) { return {s.addr, s.aux[0], s.aux[1], s.handle, s.len, s.op_flags, s.opcode}; }
+    bool operator==(const TimedCall&) const = default;
+};
+
 struct Task {
     hal::TaskContext ctx;
     uint32_t slot;           // index in g_tasks
@@ -1290,6 +1301,9 @@ struct Task {
     uint16_t uid;
     uint16_t gid;
     uint32_t exit_code;
+    uint32_t exit_signal; // that ended the process, 0 = kExit
+    uint32_t id_round;    // g_id_round when it got its id
+    uint32_t pollers;     // as in Readiness, for its end
     int32_t blocked_svc_idx;
     uint32_t blocked_req_id;
     uint32_t blocked_req_owner;
@@ -1333,14 +1347,17 @@ struct Task {
     uint32_t id_next; // slot + 1 of the next task in the id hash
     bool id_linked;
     uint64_t sleep_until;
-    uint8_t sleep_op; // opcode that armed sleep_until
-    bool sleep_lazy;  // sleep_until waits for a CPU that has work
+    TimedCall sleep_call; // that set sleep_until
+    bool sleep_lazy;      // sleep_until waits for a CPU that has work
     uint64_t alarm_at;
     hal::VirtAddr sig_handlers[32];
     hal::VirtAddr sig_stack_top;
     uint32_t pending_sig_mask;
     bool in_signal;
     hal::TaskContext saved_sig_ctx;
+    uint64_t saved_sleep_until;     // of the call that the signal interrupted
+    TimedCall saved_sleep_call;
+    bool saved_sleep_lazy;
     uint32_t cpu_ticks;
     uint32_t child_cpu_ticks; // waited-for descendants, as POSIX counts them for the parent
     uint32_t syscalls;
@@ -1966,6 +1983,7 @@ bool g_seen_client_task = false;
 // Ids fit the 24 bits a program gets at its start; they are used again after the last one.
 constexpr uint32_t kTaskIdMax = 0xFFFFFFu, kTaskIdRestart = 256u;
 uint32_t g_next_task_id = 0;
+uint32_t g_id_round = 0; // how often the ids have started over
 uint32_t* g_id_heads = nullptr; // slot + 1 of the first task by id, chained by Task::id_next
 uint32_t g_id_mask = 0;
 Task* find_task_by_id(uint32_t id);
@@ -1977,6 +1995,7 @@ void set_task_id(Task& t, uint32_t id) {
         *at = t.id_next;
     }
     t.id = t.pid = id;
+    t.id_round = g_id_round;
     t.exiting = t.ending = false;
     t.id_next = g_id_heads[id & g_id_mask];
     g_id_heads[id & g_id_mask] = t.slot + 1u;
@@ -1985,7 +2004,7 @@ void set_task_id(Task& t, uint32_t id) {
 
 uint32_t new_task_id() {
     for (;;) {
-        if (g_next_task_id > kTaskIdMax) g_next_task_id = kTaskIdRestart;
+        if (g_next_task_id > kTaskIdMax) g_next_task_id = kTaskIdRestart, ++g_id_round;
         const uint32_t id = g_next_task_id++;
         if (!find_task_by_id(id)) return id;
     }
@@ -2244,6 +2263,21 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     return true;
 }
 
+// Whether a client still waits for the answer of server `owner` to this request.
+bool request_waits(uint32_t req_id, uint32_t owner) {
+    const auto waits = [&](const Task& t) {
+        if (t.state != TaskState::kBlocked || t.blocked_req_owner != owner) return false;
+        for (uint8_t k = 0; k < t.batch_count; ++k) if (t.batch_req_ids[k] == req_id) return true;
+        return t.blocked_req_id == req_id;
+    };
+    const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
+    if (sender.req_id == req_id) return sender.slot < g_task_count && waits(g_tasks[sender.slot]);
+    for (uint32_t i : tasks_in(TaskState::kBlocked)) {
+        if (waits(g_tasks[i])) return true;
+    }
+    return false;
+}
+
 void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner) {
     if (req_id == 0) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
@@ -2359,7 +2393,7 @@ void close_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kSocket) close_pipe_end(fd.server_fid, true);
 }
 
-void wake_task_waiters(const Task& exited) {
+void wake_task_waiters(Task& exited) {
     auto wake = [](Task& t) {
         t.set_state(TaskState::kRunnable);
         t.blocked_wait_tid = -1;
@@ -2369,7 +2403,17 @@ void wake_task_waiters(const Task& exited) {
     for_waiters(WaitOn::kTask, exited.id, wake);
     for_waiters(WaitOn::kTask, 0, wake); // any task
     for_waiters(WaitOn::kChild, exited.parent_tid, wake);
+    wake_pollers(exited.pollers, abi::kPollHup);
 }
+
+// The task whose status file this is, not a later one with the same id.
+Task* status_task(const FdEntry& fd) {
+    Task* t = find_task_by_id(fd.server_fid);
+    return t && t->id_round == fd.service_idx ? t : nullptr;
+}
+
+// Has exited and left its CPU, so that kWait can collect it.
+bool is_over(const Task& t) { return t.state == TaskState::kExited && t.running_on_cpu == -1; }
 
 // Tells the tasks that poll a pipe what its state allows now.
 void wake_pipe_pollers(Pipe& p) {
@@ -2502,9 +2546,9 @@ void note_timer_deadline(uint64_t at) {
     if (at < pc.timer_at) set_timer(pc, at);
 }
 
-void arm_sleep(Task& t, uint8_t opcode, uint64_t ms, bool lazy = false) {
+void arm_sleep(Task& t, const abi::Sqe& sqe, uint64_t ms, bool lazy = false) {
     t.sleep_until = time_after_ms(ms);
-    t.sleep_op = opcode;
+    t.sleep_call = TimedCall::of(sqe);
     t.sleep_lazy = lazy;
 }
 
@@ -2888,10 +2932,11 @@ void stop_thread(Task& t) {
 }
 
 // Stops all threads of a process; finish_exit() completes the exit, at the latest when the last one left its CPU.
-bool begin_exit(Task& p, uint32_t code) {
+bool begin_exit(Task& p, uint32_t code, uint32_t sig = 0) {
     if (p.exiting) return false;
     p.exiting = p.ending = true;
     p.exit_code = code;
+    p.exit_signal = sig;
     debug_drop_all(p.pid);
     p.alarm_at = 0;
     forget_waits(p);
@@ -3404,7 +3449,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
     msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
-    msg.file_offset = sqe.op_flags;
+    msg.file_offset = sqe.op_flags & ~abi::kOpenCloseOnExec;
     msg.fid = 0;
     if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
         return abi::kErrNoMem;
@@ -3453,8 +3498,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path.data())) {
-            if ((sqe.op_flags & (abi::kOpenCreate | abi::kOpenExclusive)) ==
-                (abi::kOpenCreate | abi::kOpenExclusive)) return abi::kErrExists;
+            if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
             if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
             return alloc_fd(t, FdKind::kService, static_cast<uint32_t>(i), sqe.op_flags);
         }
@@ -3626,7 +3670,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
                 return abi::kErrPerm;
             }
-            return alloc_fd(t, FdKind::kProcStatus, 0, sqe.op_flags, pid);
+            return alloc_fd(t, FdKind::kProcStatus, target->id_round, sqe.op_flags, pid);
         }
         if (any && str_eq(resolved + p, dir_len - p, "/fds")) {
             Task* target = find_task_by_id(pid);
@@ -4093,7 +4137,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (is_unbind) {
                     pci_stop_dma(d);
                     d.driver[0] = '\0';
-                    d.owner_pid = 0;
+                    d.owner_pid = d.dma_pid = 0;
                     return static_cast<int32_t>(n);
                 }
                 const char* drv = p + 7;
@@ -5095,7 +5139,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcStatus) {
-        Task* target = find_task_by_id(fd.server_fid);
+        Task* target = status_task(fd);
         if (!target) return abi::kErrNoEnt;
         const char st = target->status_char();
         kern::String out;
@@ -5106,6 +5150,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 target->id, target->name, st, core, static_cast<uint32_t>(target->owned.size()),
                 target->caps, target->uid, target->gid, static_cast<int>(target->nice));
         cpuset_hex(affinity(*target), [&](char c) { out += c; });
+        out.fmt(" sw=%u", target->switches);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kVfsDir) {
@@ -5393,6 +5438,19 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+void set_close_on_exec(FdEntry& fd, uint32_t open_flags) {
+    fd.flags = (fd.flags & ~abi::kOpenCloseOnExec) | (open_flags & abi::kOpenCloseOnExec);
+}
+
+// What another program must not get, for kExec.
+void close_marked(Task& t) {
+    for (size_t i = t.fds.size(); i > 0; --i) {
+        if (!t.fds.open(i - 1u) || (t.fds[i - 1u].flags & abi::kOpenCloseOnExec) == 0) continue;
+        close_entry(t, i - 1u);
+        t.fds.drop(i - 1u);
+    }
+}
+
 int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
     const uint32_t oldfd = sqe.handle;
     if (!process_of(t).fds.open(oldfd)) return abi::kErrBadFd;
@@ -5403,7 +5461,8 @@ int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
     if (!lowest && (newfd < 0 || static_cast<size_t>(newfd) >= g_fd_limit)) return abi::kErrBadFd;
     if (!lowest && !process_of(t).fds.reserve(static_cast<size_t>(newfd) + 1u)) return abi::kErrNoMem;
     if (!retain_open(process_of(t).fds[oldfd])) return abi::kErrNoMem;
-    const FdEntry src = process_of(t).fds[oldfd];
+    FdEntry src = process_of(t).fds[oldfd];
+    set_close_on_exec(src, static_cast<uint32_t>(sqe.aux[1]));
     if (lowest) {
         const size_t from = static_cast<size_t>(sqe.aux[0]);
         newfd = process_of(t).fds.add(src, t->reserve_stdio && from < 3 ? 3 : from);
@@ -5484,6 +5543,9 @@ int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by) {
                 if (Pipe* in = active_pipe(fd.service_idx)) list = &in->pollers;
                 Pipe* out = fd.kind == FdKind::kSocket ? active_pipe(fd.server_fid) : nullptr;
                 if (out) out_list = &out->pollers;
+            } else if (fd.kind == FdKind::kProcStatus) {
+                if (Task* of = status_task(fd); of && !is_over(*of)) list = &of->pollers;
+                else rev |= abi::kPollHup;
             } else {
                 bool no_memory = false;
                 if (Readiness* r = file_readiness(t, fd, &no_memory)) {
@@ -5531,7 +5593,8 @@ int32_t handle_poll(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (ready < 0 || (over && wake_at == 0)) return ended(ready);
     if (!over) wake_at = t->poll_until == kNever ? 0 : t->poll_until;
     t->sleep_until = wake_at;
-    t->sleep_op = sqe.opcode;
+    t->sleep_call = TimedCall::of(sqe);
+    t->sleep_lazy = false;
     note_task_deadline(*t, wake_at);
     t->set_state(TaskState::kBlocked);
     if (t->ending) end_poll_waits(*t);
@@ -5568,16 +5631,24 @@ int32_t handle_file_status(Task* t, const abi::Sqe& sqe) {
         bool* set = is_pipe(fd) ? pipe_nonblock(fd) : f ? &f->nonblock : nullptr;
         if (!set) return abi::kErrNoMem;
         *set = on;
+    } else if ((sqe.op_flags & abi::kStatusSetFd) != 0) {
+        if ((sqe.op_flags & ~(abi::kStatusSetFd | abi::kOpenCloseOnExec)) != 0) return abi::kErrInval;
+        set_close_on_exec(fd, sqe.op_flags);
     } else if (sqe.op_flags != abi::kStatusGet) {
         return abi::kErrInval;
     }
-    constexpr uint32_t kOpenBits = abi::kOpenRead | abi::kOpenWrite | abi::kOpenAppend;
+    constexpr uint32_t kOpenBits = abi::kOpenRead | abi::kOpenWrite | abi::kOpenAppend | abi::kOpenCloseOnExec;
+    const bool server = fd.kind == FdKind::kService, terminal = server && fd.service_idx < g_services.size() && g_services[fd.service_idx].terminal;
     return static_cast<int32_t>((fd.flags & kOpenBits) | (nonblocking(fd, abi::Sqe{}) ? abi::kStatusNonBlock : 0u) |
-                                (is_pipe(fd) ? abi::kStatusPipe : 0u));
+                                (is_pipe(fd) ? abi::kStatusPipe : 0u) | (server ? abi::kStatusServer : 0u) |
+                                (terminal ? abi::kStatusTerminal : 0u));
 }
 
 // Hands two new descriptors to the caller, or opens none.
-int32_t open_fd_pair(Task* t, hal::VirtAddr dst, const FdEntry& a, const FdEntry& b) {
+int32_t open_fd_pair(Task* t, const abi::Sqe& sqe, FdEntry a, FdEntry b) {
+    const hal::VirtAddr dst = static_cast<hal::VirtAddr>(sqe.addr);
+    set_close_on_exec(a, sqe.op_flags);
+    set_close_on_exec(b, sqe.op_flags);
     const size_t lowest = t->reserve_stdio ? 3 : 0;
     const int32_t first = process_of(t).fds.add(a, lowest);
     if (first < 0) return first;
@@ -5592,7 +5663,7 @@ int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(int32_t) * 2) return abi::kErrInval;
     const uint32_t p = pipe_create();
     if (p == kNoPipe) return abi::kErrNoMem;
-    const int32_t res = open_fd_pair(t, static_cast<hal::VirtAddr>(sqe.addr), FdEntry{FdKind::kPipeRead, p, abi::kOpenRead, 0, 0},
+    const int32_t res = open_fd_pair(t, sqe, FdEntry{FdKind::kPipeRead, p, abi::kOpenRead, 0, 0},
                                      FdEntry{FdKind::kPipeWrite, p, abi::kOpenWrite, 0, 0});
     if (res < 0) pipe_free(p);
     return res;
@@ -5605,7 +5676,7 @@ int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
     int32_t res = abi::kErrNoMem;
     if (b != kNoPipe) {
         constexpr uint32_t rw = abi::kOpenRead | abi::kOpenWrite;
-        res = open_fd_pair(t, static_cast<hal::VirtAddr>(sqe.addr), FdEntry{FdKind::kSocket, b, rw, a, 0},
+        res = open_fd_pair(t, sqe, FdEntry{FdKind::kSocket, b, rw, a, 0},
                            FdEntry{FdKind::kSocket, a, rw, b, 0});
     }
     if (res < 0) {
@@ -5740,7 +5811,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         }
         // The re-run after the timer ended the wait reports the timeout instead of blocking anew
         const bool timed = (sqe.op_flags & abi::kIpcRecvTimeout) != 0 && sqe.aux[1] != 0;
-        if (timed && t->sleep_until != 0 && t->sleep_op == sqe.opcode && has_passed(t->sleep_until)) {
+        if (timed && has_passed(t->sleep_until)) {
             t->blocked_svc_idx = -1;
             return ended(abi::kErrAgain);
         }
@@ -5774,8 +5845,8 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         if (kcons_owner) g_kcons_waiting = wake_klog; // other servers' waits must not clear the console's
         if (!timed) {
             t->sleep_until = 0;
-        } else if (t->sleep_until == 0 || t->sleep_op != sqe.opcode) {
-            arm_sleep(*t, sqe.opcode, sqe.aux[1], (sqe.op_flags & abi::kIpcRecvLazy) != 0);
+        } else if (t->sleep_until == 0) {
+            arm_sleep(*t, sqe, sqe.aux[1], (sqe.op_flags & abi::kIpcRecvLazy) != 0);
         }
         note_sleep(*t); // also when it blocks again: the last wakeup may have dropped it
         if (wake_irq != -1) {
@@ -5817,6 +5888,7 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle == 0) {
         return abi::kErrInval;
     }
+    if (sqe.aux[0] == abi::kReplyQuery) return request_waits(sqe.handle, static_cast<uint32_t>(process_idx())) ? 1 : 0;
     ++g_ipc_replies;
     wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags), static_cast<uint32_t>(process_idx()));
     return abi::kErrOk;
@@ -5831,13 +5903,14 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
                            size_t num_pages, bool* out_newly_mapped = nullptr) {
     if (out_newly_mapped) *out_newly_mapped = false;
     if (num_pages == 0) return abi::kErrOk;
+    const size_t page = g_boot->page_size;
     if (task_va_range_busy(t, va, num_pages)) {
         bool same = (g_hal->aspace_query_page != nullptr);
         if (same) {
             for (size_t p = 0; p < num_pages; ++p) {
                 hal::PhysAddr cur_pa = 0;
-                if (!g_hal->aspace_query_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * 4096u, &cur_pa, nullptr) ||
-                    cur_pa != pa + static_cast<hal::PhysAddr>(p) * 4096u) {
+                if (!g_hal->aspace_query_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page, &cur_pa, nullptr) ||
+                    cur_pa != pa + static_cast<hal::PhysAddr>(p) * page) {
                     same = false;
                     break;
                 }
@@ -5846,11 +5919,11 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
         return same ? abi::kErrOk : abi::kErrExists;
     }
     for (size_t p = 0; p < num_pages; ++p) {
-        if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * 4096u,
-                                    pa + static_cast<hal::PhysAddr>(p) * 4096u,
+        if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page,
+                                    pa + static_cast<hal::PhysAddr>(p) * page,
                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
             for (size_t u = 0; u < p; ++u) {
-                g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * 4096u, 0, 0);
+                g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * page, 0, 0);
             }
             return abi::kErrNoMem;
         }
@@ -5968,7 +6041,7 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     const bool io = (b.flags & abi::kPciBarIo) != 0u;
     if ((io && g_boot->pci_io_phys == 0) || b.size == 0 || b.addr == 0) return;
     const uint64_t page_sz = g_boot->page_size;
-    const uint64_t phys = io ? g_boot->pci_io_phys + b.addr : b.addr;
+    const uint64_t phys = (io ? g_boot->pci_io_phys : g_boot->pci_mem_phys) + b.addr;
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(phys & ~(page_sz - 1u));
     const uint64_t sub = phys - pa;
     const bool pref = (b.flags & abi::kPciBarPrefetch) != 0u;
@@ -6236,6 +6309,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     if (next_cs != (cs & 0xFFFFu)) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
                     }
+                    g_pci_devs[i].cmd = static_cast<uint16_t>(next_cs);
+                    if (d.dma_pid == 0) g_pci_devs[i].dma_pid = t->pid;
                     if (is_uhci) {
                         // Disable UHCI legacy keyboard/mouse SMI emulation (PCI reg 0xC0 = LEGSUP).
                         g_hal->pci_write32(d.bus, d.slot, d.func, 0xC0u, 0x8F00u);
@@ -6290,8 +6365,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint32_t dev_irq = is_net ? g_boot->net_irq : g_boot->blk_irq;
         abi::BlkDevInfo info{0, 0, 0, dev_irq, 0};
         if (dev_phys != 0) {
-            const hal::PhysAddr page_pa = dev_phys & ~0xFFFULL;
-            const uint64_t sub_off = dev_phys & 0xFFFULL;
+            const hal::PhysAddr page_pa = dev_phys & ~static_cast<hal::PhysAddr>(g_boot->page_size - 1u);
+            const uint64_t sub_off = dev_phys - page_pa;
             const hal::VirtAddr mmio_va = g_boot->user_vbase + (is_net ? 0x108000 : 0x104000);
             const int32_t rc = dev_map_mmio_range(t, mmio_va, page_pa, 1u);
             if (rc != abi::kErrOk) {
@@ -7016,10 +7091,14 @@ hal::VirtAddr default_mmap_base() {
 void release_pci_bindings(uint32_t pid) {
     if (pid == 0) return;
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {
-        if (g_pci_devs[i].owner_pid != pid) continue;
-        pci_stop_dma(g_pci_devs[i]);
-        g_pci_devs[i].owner_pid = 0;
-        g_pci_devs[i].driver[0] = '\0';
+        PciDevice& d = g_pci_devs[i];
+        const bool bound = d.owner_pid == pid;
+        if (!bound && d.dma_pid != pid) continue;
+        if (bound || d.owner_pid == 0) pci_stop_dma(d);
+        if (d.dma_pid == pid) d.dma_pid = 0;
+        if (!bound) continue;
+        d.owner_pid = 0;
+        d.driver[0] = '\0';
     }
 }
 
@@ -7079,6 +7158,7 @@ void reap_task(Task& child) {
         if (g_services[s].last_client_slot == slot) g_services[s].last_client_slot = kNoTask;
     }
     release_task_strings(child);
+    wake_pollers(child.pollers, kPollAny);
     child.set_state(TaskState::kUnused);
 }
 
@@ -7535,7 +7615,9 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         // bit 33 enables fd 2 (bits 48-63). Pipe/socket ends take a reference per inherited fd.
         auto inherit_fd = [&](size_t child_fd, uint32_t parent_fd) {
             if (!process_of(caller).fds.open(parent_fd) || !retain_open(process_of(caller).fds[parent_fd])) return;
-            (void)child->fds.put(child_fd, process_of(caller).fds[parent_fd]); // one of the first three needs no memory
+            FdEntry copy = process_of(caller).fds[parent_fd];
+            set_close_on_exec(copy, 0);
+            (void)child->fds.put(child_fd, copy); // one of the first three needs no memory
             retain_pipe_fd(process_of(caller).fds[parent_fd]);
         };
         if ((sqe.aux[2] & abi::kSpawnStdio) != 0) {
@@ -7637,11 +7719,14 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     if (!found) return abi::kErrNoEnt;
     Task& p = process_of(found);
     if (!super && p.parent_tid != caller->pid) return abi::kErrPerm; // kCapSpawn covers own children
-    if (!begin_exit(p, 137)) return abi::kErrOk;
+    if (!begin_exit(p, 137, abi::kSigKill)) return abi::kErrOk;
     finish_exit(p);
     log_process("killed task #", 0, p);
     return abi::kErrOk;
 }
+
+// Stack pointer for a function that starts on the stack below top.
+hal::VirtAddr call_sp(hal::VirtAddr top) { return (top - g_boot->call_frame) & ~static_cast<hal::VirtAddr>(15); }
 
 // Below what a thread without a signal stack uses of its own stack (the largest red zone has 288 bytes).
 hal::VirtAddr own_signal_stack(const Task& t) {
@@ -7683,17 +7768,20 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         }
         if (g_hal->ctx_store) g_hal->ctx_store(&t.ctx);
         t.saved_sig_ctx = t.ctx;
+        t.saved_sleep_until = t.sleep_until;
+        t.saved_sleep_call = t.sleep_call;
+        t.saved_sleep_lazy = t.sleep_lazy;
+        t.sleep_until = 0; // the handler may wait, too
         t.in_signal = true;
         if (t.poll_until != 0) t.poll_interrupted = true;
         t.poll_until = 0;
         Task* cur = current_task();
         const hal::AspaceId prev_as = cur ? cur->aspace : hal::kInvalidAspace;
         if (t.aspace != prev_as) g_hal->aspace_switch(t.aspace);
-        g_hal->task_init_context(&t.ctx, handler, stack, static_cast<hal::Word>(sig));
+        g_hal->task_init_context(&t.ctx, handler, call_sp(stack), static_cast<hal::Word>(sig));
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
         if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
         if (t.state == TaskState::kBlocked) {
-            t.sleep_until = 0;
             t.blocked_pipe_idx = -1;
             t.blocked_space_svc1 = 0;
             t.blocked_wait_tid = -1;
@@ -7729,17 +7817,31 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         }
         return;
     }
-    if (!begin_exit(p, 128u + sig)) return;
+    if (!begin_exit(p, 128u + sig, sig)) return;
     finish_exit(p);
     log_process("signal ", sig, p);
 }
 
-int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
+// The interrupted program goes on, with the rest of its timeout if it was in a wait.
+void leave_signal(Task& t) {
+    t.ctx = t.saved_sig_ctx;
+    if (g_hal->ctx_load) g_hal->ctx_load(&t.ctx);
+    t.sleep_until = t.saved_sleep_until;
+    t.sleep_call = t.saved_sleep_call;
+    t.sleep_lazy = t.saved_sleep_lazy;
+    t.in_signal = false;
+}
+
+int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle, sig = sqe.op_flags;
-    if (target_id == 0 || target_id == caller->id || sig == 0 || sig > 31) {
-        return abi::kErrInval;
-    }
+    if (target_id == 0 || sig == 0 || sig > 31) return abi::kErrInval;
     Task* found = find_task_by_id(target_id);
+    if (found == caller) { // a handler runs when the system call returns
+        const hal::VirtAddr handler = sig == abi::kSigKill ? abi::kSigDfl : process_of(caller).sig_handlers[sig];
+        if (handler == abi::kSigDfl) deliver_signal(caller->slot, sig), *should_resched = !caller->runnable();
+        else if (handler != abi::kSigIgn) caller->pending_sig_mask |= 1u << sig;
+        return abi::kErrOk;
+    }
     if (found && found->pid == caller->pid) { // another thread of the same process
         if (!found->ending) deliver_signal(found->slot, sig);
         return abi::kErrOk;
@@ -7857,7 +7959,7 @@ int32_t debug_attach(Task* t, Task& p) {
 }
 
 int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    const bool waiting = t->sleep_until != 0 && t->sleep_op == sqe.opcode;
+    const bool waiting = t->sleep_until != 0;
     const bool expired = waiting && has_passed(t->sleep_until);
     bool any = false;
     for (size_t i = 0; i < g_debug_targets.size(); ++i) {
@@ -7882,7 +7984,7 @@ int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (!waiting) {
         t->sleep_until = 0;
-        if (sqe.aux[0] != 0) arm_sleep(*t, sqe.opcode, static_cast<uint32_t>(sqe.aux[0]));
+        if (sqe.aux[0] != 0) arm_sleep(*t, sqe, static_cast<uint32_t>(sqe.aux[0]));
     }
     if (t->sleep_until != 0) note_sleep(*t);
     t->wait_on(WaitOn::kDebug, t->pid);
@@ -8103,7 +8205,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->sleep_until == 0) {
-        arm_sleep(*t, sqe.opcode, sqe.op_flags);
+        arm_sleep(*t, sqe, sqe.op_flags);
     }
     if (has_passed(t->sleep_until)) {
         t->sleep_until = 0;
@@ -8117,6 +8219,9 @@ int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle;
+    const auto tell_signal = [&](const Task& c) {
+        return sqe.aux[1] == 0 || copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &c.exit_signal, sizeof(c.exit_signal));
+    };
     auto can_wait = [&](const Task& c) -> bool {
         return ((t->caps & kCapSuper) != 0) || (c.parent_tid == t->pid) || (c.uid == t->uid);
     };
@@ -8129,6 +8234,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (c.running_on_cpu != -1 || !wanted(c)) continue;
             const uint32_t tid = c.id, code = c.exit_code;
             if (sqe.aux[0] != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &code, sizeof(code))) return abi::kErrPerm;
+            if (!tell_signal(c)) return abi::kErrPerm;
             process_of(t).child_cpu_ticks += c.cpu_ticks + c.child_cpu_ticks;
             reap_task(c);
             return static_cast<int32_t>(tid);
@@ -8151,21 +8257,14 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!can_wait(*child)) {
         return abi::kErrPerm;
     }
-    if (child->state == TaskState::kExited) {
-        if (child->running_on_cpu != -1) {
-            if (g_hal && g_hal->ipi_send) {
-                __atomic_store_n(&g_per_cpu[child->running_on_cpu].need_resched, 1u, __ATOMIC_RELEASE);
-                g_hal->ipi_send(static_cast<hal::CpuId>(child->running_on_cpu));
-            }
-            *should_resched = true;
-            return abi::kErrAgain;
-        }
+    if (is_over(*child)) {
         const int32_t code = static_cast<int32_t>(child->exit_code);
         const uint32_t ticks = child->cpu_ticks + child->child_cpu_ticks;
         if ((sqe.op_flags & abi::kWaitCpuTicks) &&
             !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ticks, sizeof(ticks))) {
             return abi::kErrPerm;
         }
+        if (!tell_signal(*child)) return abi::kErrPerm;
         process_of(t).child_cpu_ticks += ticks;
         reap_task(*child);
         return code;
@@ -8856,7 +8955,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     join_process(t, process_of(parent));
     t.set_state(TaskState::kRunnable);
 
-    g_hal->task_init_context(&t.ctx, entry, stack_top, arg0);
+    g_hal->task_init_context(&t.ctx, entry, call_sp(stack_top), arg0);
     g_hal->ctx_set_tls(&t.ctx, static_cast<hal::Word>(sqe.aux[2]));
     if (t.caps & (abi::kCapConsole | abi::kCapBlk | abi::kCapNet)) {
         g_hal->task_grant_io(&t.ctx);
@@ -8875,15 +8974,12 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrPerm;
     }
     const uint32_t ms = static_cast<uint32_t>(sqe.aux[0]);
-    const bool expired = ms != 0 && t->sleep_until != 0 && has_passed(t->sleep_until);
-    if (cur != sqe.op_flags || expired) {
-        t->sleep_until = 0;
+    t->sleep_until = 0; // callers look at the word again and do not repeat the call for its result
+    if (cur != sqe.op_flags) {
         t->blocked_futex_va = 0;
         return abi::kErrOk;
     }
-    if (ms != 0 && t->sleep_until == 0) {
-        arm_sleep(*t, sqe.opcode, ms);
-    }
+    if (ms != 0) arm_sleep(*t, sqe, ms);
     note_sleep(*t);
     t->wait_on(WaitOn::kFutex, futex_id(*t, key));
     t->blocked_futex_va = key.va;
@@ -9249,6 +9345,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         return abi::kErrReset;
     }
 
+    close_marked(p);
     // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
     const hal::AspaceId old_aspace = p.aspace;
     release_task_shm(p);
@@ -9361,7 +9458,7 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return 0;
         }
         if (t->sleep_until == 0) {
-            arm_sleep(*t, sqe.opcode, sqe.op_flags);
+            arm_sleep(*t, sqe, sqe.op_flags);
         }
         note_sleep(*t);
     }
@@ -9382,8 +9479,8 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     ++g_perf_syscalls;
     if (t) ++t->syscalls;
-    // A deadline left by a sleep or timed wait the caller did not retry must not wake a later, unrelated block.
-    if (t && t->sleep_until != 0 && t->sleep_op != sqe.opcode) t->sleep_until = 0;
+    // A deadline left by a sleep or timed wait the caller did not repeat must not end a later one.
+    if (t && t->sleep_until != 0 && t->sleep_call != TimedCall::of(sqe)) t->sleep_until = 0;
     if (t && static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kPoll) {
         t->poll_until = 0;
         if (!t->in_signal) t->poll_interrupted = false;
@@ -9501,7 +9598,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             *should_resched = true;
             return abi::kErrOk;
         case abi::OpCode::kSignal:
-            return handle_signal(t, sqe);
+            return handle_signal(t, sqe, should_resched);
         case abi::OpCode::kProtect:
             return handle_protect(t, sqe);
         case abi::OpCode::kThreadSpawn:
@@ -9988,9 +10085,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                     ++processed;
                     continue;
                 }
-                t->ctx = t->saved_sig_ctx;
-            if (g_hal->ctx_load) g_hal->ctx_load(&t->ctx);
-                t->in_signal = false;
+                leave_signal(*t);
                 if (t->pending_sig_mask != 0) {
                     for (uint32_t s = 1; s < 32; ++s) {
                         if ((t->pending_sig_mask & (1u << s)) != 0) {
@@ -10118,9 +10213,11 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 ring.cq[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
                 continue;
             }
-            t->ctx = t->saved_sig_ctx;
-            if (g_hal->ctx_load) g_hal->ctx_load(&t->ctx);
-            t->in_signal = false;
+            // It gets no completion, but leaves the queue: the next handler with this ring must not find it.
+            const uint32_t sq_head = ring.sq_head + processed + 1u;
+            if (!write_ring_batch(ring_user_addr, ring, processed) ||
+                !copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head))) return abi::kErrPerm;
+            leave_signal(*t);
             if (t->pending_sig_mask != 0) {
                 for (uint32_t s = 1; s < 32; ++s) {
                     if ((t->pending_sig_mask & (1u << s)) != 0) {
@@ -10255,6 +10352,19 @@ void expire_deadlines(bool busy) {
 }
 
 // Adds the load samples that are due. Without any CPU awake to take them, nothing was running.
+// Says what the clock is, at boot and when the HAL had to change it.
+void log_clock_source() {
+    static const char* logged = nullptr;
+    const char* const source = g_hal->clock_source ? g_hal->clock_source() : nullptr;
+    if (!source || source == logged) return;
+    logged = source;
+    KlogBuf log;
+    log.puts("[kern] clock: ");
+    log.puts(source);
+    log.puts("\n");
+    klog_emit_unlocked_kern(log);
+}
+
 void sample_load() {
     constexpr uint32_t kPeriod = 500;
     const uint32_t samples = (static_cast<uint32_t>(g_timer_ticks) - g_load_due) / kPeriod + 1u;
@@ -10269,6 +10379,7 @@ void sample_load() {
         for (uint32_t n = 1; n < samples && g_load_avg[i] >= 2048u / (2048u - decay[i]); ++n) g_load_avg[i] = g_load_avg[i] * decay[i] / 2048;
         g_load_avg[i] = (g_load_avg[i] * decay[i] + 1024) / 2048 + active * (2048 - decay[i]);
     }
+    log_clock_source(); // last: it lets go of the kernel lock
 }
 
 bool load_sample_due() { return static_cast<int32_t>(static_cast<uint32_t>(g_timer_ticks) - __atomic_load_n(&g_load_due, __ATOMIC_RELAXED)) >= 0; }
@@ -10728,7 +10839,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         detail.reset();
         detail.collect(*t);
         Task& p = process_of(t);
-        (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu));
+        (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu), abi::kSigSegv);
         klog_emit_unlocked_kern(log);
         for (uint32_t i = 0; i < detail.n; ++i) klog_emit_unlocked_kern(detail.line[i]);
         finish_exit(p);
@@ -11282,6 +11393,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
+    log_clock_source();
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
     // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.

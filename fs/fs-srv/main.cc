@@ -616,8 +616,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     usr::IpcPathView pv(ring, msg);
                     const char* pdata = pv.ok() ? pv.data() : "";
                     const bool root = pv.ok() && pdata[0] == '.' && pdata[1] == '\0';
-                    const bool exclusive = (msg.file_offset & (abi::kOpenCreate | abi::kOpenExclusive)) ==
-                                           (abi::kOpenCreate | abi::kOpenExclusive);
+                    const bool exclusive = abi::must_create(msg.file_offset);
                     if (!pv.ok()) {
                         reply_code = abi::kErrInval;
                     } else if (exclusive && (root || find_inode(pdata) >= 0)) {

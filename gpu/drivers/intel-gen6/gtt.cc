@@ -31,6 +31,23 @@ void gtt_flush(Device& d) {
     if (d.rcs) d.rcs->stale_tlb = true;
 }
 
+// Calls f for every part of [at, end) that is not in use.
+template <class F> void holes(const gpu::Vec<GttRange>& used, uint64_t at, uint64_t end, F&& f) {
+    while (at < end) {
+        const uint64_t from = at;
+        uint64_t next = end;
+        for (const GttRange& r : used) {
+            if (r.at <= at && r.end > at) at = r.end;
+            else if (r.at > at && r.at < next) next = r.at;
+        }
+        if (at == from) f(at, next), at = next;
+    }
+}
+
+void unmap(const Device& d, uint64_t at, uint64_t end) {
+    for (; at < end; at += kPage) set_pte(d, static_cast<uint32_t>(at), d.scratch_pte);
+}
+
 } // namespace
 
 // Dirty lines of pages the engines access uncached would overwrite their results later.
@@ -51,16 +68,22 @@ bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm) {
 }
 
 // The pool starts at the firmware framebuffer, whose entries stay. Stolen memory follows, then system memory.
+// Other entries the display reads stay as well; all that nobody has allocated point to a scratch page.
 bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture, uint64_t ram) {
-    const uint32_t fb_end = fb_off + ((fb_bytes + kPage - 1) & ~(kPage - 1));
+    uint32_t fb_end = fb_off + ((fb_bytes + kPage - 1) & ~(kPage - 1));
     uint64_t end = aperture < d.gtt_size ? aperture : d.gtt_size;
+    if (d.gtt_size / kPage * 4 > d.pte_base) return d.fail("pool: invalid GTT size");
     if (d.snb()) {
-        if (d.gtt_size / kPage * 4 > d.pte_base || end < uint64_t{fb_off} + fb_bytes)
-            return d.fail("pool: invalid Sandy Bridge GTT size");
+        if (end < uint64_t{fb_off} + fb_bytes) return d.fail("pool: invalid Sandy Bridge GTT size");
         for (uint32_t at = fb_off; at < fb_end; at += kPage)
             if (!(get_pte(d, at) & 1)) return d.fail("pool: unmapped firmware page");
     }
     if (fb_end >= end) return d.fail("pool: framebuffer outside the aperture");
+    gpu::Vec<GttRange> used;
+    if (!display_used(d, used)) return d.fail("pool: out of memory");
+    for (const GttRange& r : used) // the rest of its last row of tiles
+        while (r.at < fb_end && fb_end < r.end && fb_end < end && get_pte(d, fb_end) & 1) fb_end += kPage;
+    for (const GttRange& r : used) if (r.at >= fb_end && r.at < end) end = r.at;
     const uint32_t first = get_pte(d, fb_off), last = get_pte(d, fb_end - kPage);
     d.log("pool: framebuffer entries ", first, " to ", last);
     if (!(first & last & 1u)) return d.fail("pool: framebuffer without GTT entries");
@@ -71,7 +94,15 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
         const uint32_t res = d.rd(reg::kStolenReserved);
         stolen_end = res & 1u ? res & (d.gen7() ? 0x3fffu << 18 : 0xfffu << 20) : d.stolen + d.stolen_size - (1u << 20);
         if (stolen_end <= next || stolen_end > d.stolen + d.stolen_size) stolen_end = next;
+        for (const GttRange& r : used)
+            for (uint64_t i = r.at < fb_end ? fb_end : r.at; i < r.end && i < d.gtt_size; i += kPage)
+                if (const uint64_t pa = pte_addr(d, get_pte(d, static_cast<uint32_t>(i))); pa >= next && pa < stolen_end) stolen_end = pa;
     }
+    uint64_t scratch = 0;
+    const uint8_t* page = d.sys.dma_alloc(1, &scratch);
+    if (!page) return d.fail("pool: no scratch page");
+    cache_flush(page, kPage);
+    d.scratch_pte = pte(d, scratch, Cache::kNone);
     const uint64_t from_stolen = stolen_end - next;
 
     // System memory for the rest of the aperture, at most an eighth of it all.
@@ -89,14 +120,23 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
     uint32_t at = fb_end;
     for (; next < stolen_end && at < end; next += kPage, at += kPage) set_pte(d, at, pte(d, next, Cache::kNone));
     for (uint64_t i = 0; i < want / kPage && at < end; ++i, at += kPage) set_pte(d, at, pte(d, bus[i], Cache::kNone));
+    uint64_t free = 0;
+    if (!used.push({fb_off, at})) return d.fail("pool: out of memory");
+    holes(used, 0, d.gtt_size, [&](uint64_t from, uint64_t to) { unmap(d, from, to), free += to - from; });
     gtt_flush(d);
+    d.log("gtt: scratch page ", scratch, " for bytes ", free);
+    d.log("gtt: bytes kept for other planes ", d.gtt_size - free - (at - fb_off));
     d.pool = fb_off;
     d.vram_bytes = at - fb_off;
     d.log("pool: bytes ", at - fb_off, " from system memory ", want);
 
     const uint64_t behind = aperture < d.gtt_size ? aperture : 0;
-    if (!behind || !d.gtt_heap.init(behind, d.gtt_size - behind - kPage)) return d.fail("gtt: no space behind the aperture");
-    return true;
+    bool ok = false;
+    if (behind) holes(used, behind, d.gtt_size - kPage, [&](uint64_t from, uint64_t to) {
+        if (ok) d.gtt_heap.release(from, to - from);
+        else ok = d.gtt_heap.init(from, to - from);
+    });
+    return ok ? true : d.fail("gtt: no space behind the aperture");
 }
 
 bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes, Cache cache) {
@@ -118,7 +158,7 @@ bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes, Cache cache) {
 
 // The engines must be done with it.
 void sysmem_free(Device& d, Mem& m) {
-    for (uint64_t i = 0; i < m.size; i += kPage) set_pte(d, static_cast<uint32_t>(m.gtt + i), 0);
+    unmap(d, m.gtt, m.gtt + m.size);
     gtt_flush(d);
     d.gtt_heap.release(m.gtt, m.size);
     d.sys.dma_free(m.handle);

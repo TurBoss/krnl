@@ -109,7 +109,11 @@ else ifeq ($(ARCH),sparc64)
   USER_LD     := user/user32_8k.ld
   RIVR_TARGET := sparc64-krnl
   QEMU        := qemu-system-sparc64
-  QEMUFLAGS   := -machine sun4u -nographic -m 128M
+  QEMUFLAGS   := -machine sun4u -nographic -m 128M -global virtio-device.iommu_platform=off \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,bus=pciB,drive=hd0,disable-legacy=off,disable-modern=on \
+                 -netdev $(QEMU_USER_NET) \
+                 -device virtio-net-pci,bus=pciB,netdev=net0,mac=52:54:00:12:34:56,disable-legacy=off,disable-modern=on
 else ifeq ($(ARCH),mips64)
   PLATFORM    ?= sgi-ip32
   TRIPLE      := mips64-unknown-none-elf
@@ -298,10 +302,10 @@ EXT2_DRV_ELFS := \
 	$(USER_DIR)/bochs-vbe-drv.elf \
 	$(USER_DIR)/virtio-gpu-drv.elf
 
-# x86 CPU temperature providers (spawned by devmgr from /ext2/drv or the boot image)
+# x86 CPU temperature and power counter providers (spawned by devmgr from /ext2/drv or the boot image)
 HWMON_CPU_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
-HWMON_CPU_DRVS := intel-temp-drv amd-temp-drv
+HWMON_CPU_DRVS := intel-temp-drv amd-temp-drv intel-power-drv
 EXT2_DRV_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf) # in the boot image too, for boots without a disk
 endif
@@ -330,7 +334,7 @@ endif
 EXT2_CXX_TOOLS := dmesg env fetch httpd ifconfig lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
-EXT2_CXX_TOOLS += acpi cpupower
+EXT2_CXX_TOOLS += acpi cpupower powerstat
 endif
 
 EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
@@ -935,6 +939,11 @@ $(BENCH_ELFS): $(USER_DIR)/%.elf: user/bench/%.cc user/bench/bench_util.h $(LIBC
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*.o $(LIBC_LIB)
 
+$(USER_DIR)/ext2_powerstat.elf: user/ext2bin/powerstat.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_powerstat.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_powerstat.o $(LIBC_LIB)
+
 $(USER_DIR)/ext2_lspci.elf: user/ext2bin/lspci.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/lspci.cc -o $(USER_DIR)/ext2_lspci.o
@@ -1012,7 +1021,7 @@ $(USER_DIR)/ext2_i2c%.elf: user/ext2bin/i2c%.cc user/ext2bin/i2c_client.h $(ABI_
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_i2c$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_i2c$*.o $(LIBC_LIB)
 
-# CPU temperature decode logic and provider runtime, intel-temp and amd-temp servers (x86 only)
+# Decode logic, provider runtime and servers of intel-temp, amd-temp and intel-power (x86 only)
 HWMON_CPU_HDRS := hwmon/core/hwmon.h hwmon/cpu/cpu_model.h hwmon/cpu/provider.h hwmon/cpu/topology.h $(ABI_HDRS)
 HWMON_CPU_OBJS := $(USER_DIR)/hwmon_cpu_provider.o $(HWMON_OBJS)
 
@@ -1023,6 +1032,7 @@ $(USER_DIR)/hwmon_cpu_%.o: hwmon/cpu/%.cc hwmon/cpu/%.h $(HWMON_CPU_HDRS) hwmon/
 # Driver directories use dashes, their decode sources underscores (hwmon/cpu/intel_temp.cc).
 $(USER_DIR)/intel-temp-drv.elf: $(USER_DIR)/hwmon_cpu_intel_temp.o
 $(USER_DIR)/amd-temp-drv.elf: $(USER_DIR)/hwmon_cpu_amd_temp.o
+$(USER_DIR)/intel-power-drv.elf: $(USER_DIR)/hwmon_cpu_intel_power.o
 $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf): $(USER_DIR)/%-drv.elf: hwmon/drivers/%/main.cc $(HWMON_CPU_OBJS) $(HWMON_CPU_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/$*-drv.o
@@ -1306,7 +1316,7 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard g
 
 # Render code shared by the Intel drivers, built for each of them
 INTEL_RENDER := render render_rect render_shadow render_ms render_pipe render_query render_fmt
-INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
+INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/drivers/intel-common/hang.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
 GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute layout $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
 GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \

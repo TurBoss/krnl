@@ -344,6 +344,18 @@ void hosts_init(uint32_t pid) {
     if (g_hosts) usb_sleep_ms(g_ring, 100u); // devices show up after the ports have been powered
 }
 
+// Whether a hub or a root port has something to report
+bool hosts_changed() {
+    bool any = false;
+    for (const Host* h = g_hosts; h; h = h->next) any |= h->hcd->ports_event && h->hcd->ports_event(h->hcd);
+    for (Device* d = g_devices; d; d = d->next) {
+        if (!d->hub_ports || !d->status.xfer) continue;
+        d->host->hcd->pipe_poll(d->host->hcd, &d->status);
+        any |= d->status.head != d->status.done;
+    }
+    return any;
+}
+
 void hosts_check() {
     for (Host* h = g_hosts; h; h = h->next) {
         for (uint32_t p = 0; p < h->hcd->num_ports; ++p) root_port(h, static_cast<uint8_t>(p));

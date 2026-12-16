@@ -18,6 +18,13 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   stolen memory and then system memory, at most an eighth of it.
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
+- All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
+  so GPU accesses outside of all allocations do no harm. Before entries change, engines that an earlier instance of
+  the driver left running are stopped, with a reset if they do not report idle. Equal ring pointers do not mean idle: shaders
+  may still run.
+- What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
+  before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
+  to the firmware framebuffer, as it may show a surface of an earlier instance.
 - Rings, status pages and the readback buffer live behind the aperture. Sandy Bridge uses uncached GTT entries
   for the blitter ring and its empty batch. The CPU flushes new commands before each tail update. The status
   page and readback buffer use the shared last level cache.
@@ -28,7 +35,14 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   follows the final flush (Sandy Bridge PRM, vol. 1 part 5, sections 2.1.5 and 2.2.5).
 - Each hook writes its commands and moves the tail. A fence (`MI_FLUSH_DW` with a status page write) is only emitted
   when somebody waits. Gen7 repeats the write 32 times, as i915 does, because the flush can be announced too early.
-- A fence that does not arrive within 2 s dumps the engine registers and resets that engine alone.
+- An engine without progress for 2 s is locked up: its registers are dumped and that engine alone is reset. Progress
+  (`intel-common/hang.h`) is a new fence, a change of `ACTHD`, a unit in `INSTDONE` that gets done for the first time, or
+  a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
+  all draws, except in those outside of an open samples query.
+- It is checked when somebody waits for a fence or polls one, never by a timer. A lost fence counts as reached: OpenGL
+  has no robustness status here that would tell the client.
+- The kernel ends a call to the server after 5 s. `glReadPixels` behind a longer draw returns without pixels; `glFinish`
+  and `glClientWaitSync` poll and are not limited.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
 - The driver holds forcewake while it runs and requests the highest clock (RP0).
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
@@ -96,15 +110,15 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 | Test | Result |
 |---|---|
 | 2dsuite | 2195 passed, nothing on the CPU (`draw_sw=0`) |
-| glsuite, gltest | 96 and 30 passed |
-| vksuite | 1209 checks, 0 failures, 57 dispatches on the GPU (`cs_sw=0`) |
-| piglit, multisample list (453) | 276 pass, 173 skip (2 and 16 samples), 4 fail: `large-float-texture`, see below |
-| piglit, every fourth test of the rest (1104) | 1073 pass, 25 skip, 2 warn, 2 fail, 2 timeouts after 30 s; these 4 pass since the viewport and memory fixes, with a limit of 90 s |
-| piglit, subset of draw, texture, gather, stream output and geometry tests (1158) | 1133 pass, 23 skip, 2 warn |
-| piglit, viewport, scissor, clip, line and 3D texture tests (293) | 252 pass, 37 skip, 4 fail |
+| glsuite, gltest | 101 and 30 passed, no draw or blit on the CPU (`pipe_sw=0`) |
+| vksuite | 1336 checks, 0 failures, 59 dispatches on the GPU (`cs_sw=0`) |
+| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102), commit 578782e3 | 1886 pass, 208 skip, 4 warn, 4 fail: `large-float-texture` |
+| piglit, depth and stencil blits, copies and mipmaps (221), commit a72d48fa | 189 pass, 32 skip, no blit on the CPU |
+| piglit, viewport, scissor, clip, line and 3D texture tests (293), older | 252 pass, 37 skip, 4 fail |
 
-The last two rows are the current driver; the other piglit rows are older and were not run again. DG1 fails the same 4:
-smooth line coverage (2) and shaders over the instruction limit after inlining (2).
+DG1 fails the same 4 of the last row: smooth line coverage (2) and shaders over the instruction limit after inlining (2).
+The warnings are `gl-2.1-point-smooth` and `ext_transform_feedback/tessellation` with `flat_first` for quads, quad strips and triangle
+fans. The latter test warns by design: the order in which decomposed primitives are recorded is not defined.
 
 `arb_texture_multisample-large-float-texture` takes the largest texture that can be created, 128 MB here, and adds a target of
 8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. A larger
@@ -174,4 +188,9 @@ array variants need more memory than the pool has, and so does `--fp16`: the tes
 
 ## Testing without a reboot
 
-`echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. The new one stops the rings first.
+`echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. The new one stops the engines first.
+
+Stop all drawing before. After a kill the engines go on and write into memory that has other owners by then. Measured with
+bus mastering still on: 0xffff80ff, the colour of a long draw, was in pages handed out after the kill, and a page table entry had
+reserved bits set. The kernel now clears the bus master bit when a loaded driver ends. Whether that stops the engines on
+Haswell is not tested. The Ivy Bridge PRM (vol. 1 part 6, 1.1.18) says that the bit only enables the interrupt messages there.

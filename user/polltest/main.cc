@@ -303,6 +303,43 @@ bool two_threads() {
     return c.result == 1 && c.revents == POLLNVAL;
 }
 
+// The status file of a process hangs up when the process ends, and not with one of its threads.
+bool process_end() {
+    enum End { kReturn, kOtherThread, kFault, kKill, kWaiting, kEnds };
+    for (int end = 0; end < kEnds; ++end) {
+        Pipe go;
+        const pid_t pid = child([&] {
+            pthread_t t;
+            const auto work = [](void* arg) -> void* {
+                if (arg) _exit(5);
+                return nullptr;
+            };
+            if (pthread_create(&t, nullptr, work, nullptr) != 0 || pthread_join(t, nullptr) != 0) return false;
+            if (end == kWaiting) usleep(4 * kStep);
+            else if (char c; wait_for(go.in(), POLLIN, kLong) != 1 || read(go.in(), &c, 1) != 1) return false;
+            if (end == kFault) *reinterpret_cast<volatile int*>(8) = 1;
+            if (end == kOtherThread && pthread_create(&t, nullptr, work, &t) != 0) return false;
+            if (end == kOtherThread || end == kKill) sleep(10);
+            return true;
+        });
+        char path[32];
+        snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(pid));
+        const int fd = open(path, O_RDONLY);
+        short revents = 0;
+        if (fd < 0 || (end != kWaiting && wait_for(fd, 0, kStep / 1000 * 2) != 0)) return false;
+        if (end == kKill ? kill(pid, SIGKILL) != 0 : end != kWaiting && write(go.out(), "x", 1) != 1) return false;
+        if (wait_for(fd, 0, kLong, &revents) != 1 || revents != POLLHUP) return false;
+        int st = 0;
+        if (waitpid(pid, &st, WNOHANG) != pid) return false;
+        const bool as_told = end == kKill ? WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL
+                           : end == kFault ? WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV
+                           : WIFEXITED(st) && WEXITSTATUS(st) == (end == kOtherThread ? 5 : 0);
+        if (!as_told || wait_for(fd, 0, 0, &revents) != 1 || revents != POLLHUP) return false; // collected
+        close(fd);
+    }
+    return true;
+}
+
 // Writers and pollers on all CPUs: a lost wakeup would end a wait with its timeout.
 bool no_lost_wakeups() {
     constexpr int kPairs = 4, kRounds = 400;
@@ -356,7 +393,7 @@ bool fcntl_errors() {
     Pipe p;
     const auto fails = [](int r, int e) { return r == -1 && errno == e; };
     if (!fails(fcntl(p.in() + 1000, F_GETFL), EBADF) || !fails(fcntl(-1, F_SETFL, 0), EBADF) || !fails(fcntl(p.in(), 12345), EINVAL)) return false;
-    if (!fails(fcntl(p.in(), F_DUPFD, -1), EINVAL) || !fails(fcntl(p.in(), F_SETFD, FD_CLOEXEC), EINVAL)) return false;
+    if (!fails(fcntl(p.in(), F_DUPFD, -1), EINVAL)) return false;
     const int high = fcntl(p.in(), F_DUPFD, 100), next = fcntl(p.in(), F_DUPFD, 100);
     const bool ok = high == 100 && next == 101 && fcntl(high, F_GETFD) == 0 && fcntl(high, F_SETFD, 0) == 0 && write(p.out(), "x", 1) == 1;
     char c;
@@ -500,6 +537,78 @@ bool terminal() {
     return ok;
 }
 
+// Reads of a terminal in line mode end at lines and at Ctrl-D. `type` enters text.
+template <class Type> bool lines(int fd, Type type) {
+    char text[4000]; // more than one request
+    const auto gets = [&](const char* want) {
+        const ssize_t n = read(fd, text, sizeof(text)), len = static_cast<ssize_t>(strlen(want));
+        if (n == len && memcmp(text, want, strlen(want)) == 0) return true;
+        printf("[polltest] read gave %d instead of %d\n", static_cast<int>(n), static_cast<int>(len));
+        return false;
+    };
+    const auto nothing = [&] {
+        errno = 0;
+        return read(fd, text, sizeof(text)) == -1 && errno == EAGAIN && wait_for(fd, POLLIN, 0) == 0;
+    };
+    const int flags = fcntl(fd, F_GETFL);
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 || !nothing()) return false;
+    if (!type("one") || !nothing() || !type("\ntwo\n") || !gets("one\n") || !gets("two\n") || !nothing()) return false;
+    if (!type("\x04") || wait_for(fd, POLLIN, 0) != 1 || !gets("") || !nothing()) return false;
+    if (!type("part\x04") || wait_for(fd, POLLIN, 0) != 1 || !gets("part") || !nothing()) return false;
+    if (!type("x\n\x04y\x04\x04") || !gets("x\n") || !gets("") || !gets("y") || !gets("") || !nothing()) return false;
+    if (!type("ab\x04\b\bc\n") || !gets("ab") || !gets("c\n") || !nothing()) return false; // what was sent cannot be erased
+    if (fcntl(fd, F_SETFL, flags) != 0) return false;
+    constexpr const char* kTyped[] = {"late\n", "\x04"};
+    constexpr const char* kGot[] = {"late\n", ""};
+    for (int i = 0; i < 2; ++i) {
+        Later typist([&] { return type(kTyped[i]); });
+        const uint64_t t0 = now_us();
+        const bool ok = gets(kGot[i]) && now_us() - t0 >= kStep;
+        if (!typist.good() || !ok) return false;
+    }
+    return true;
+}
+
+// Standard input of a program is a stream of lines that does not end where nothing is typed.
+template <class Type> bool stdin_lines(int fd, Type type) {
+    if (dup2(fd, 0) != 0) return false;
+    Later typist([&] { return type("first\n") && usleep(kStep) == 0 && type("second 2\nthird\n") && usleep(kStep) == 0 && type("\x04"); });
+    char text[100], word[20];
+    int n = 0;
+    bool ok = fgets(text, sizeof(text), stdin) == text && strcmp(text, "first\n") == 0;
+    ok = ok && scanf("%19s %d", word, &n) == 2 && strcmp(word, "second") == 0 && n == 2 && getchar() == '\n' && getchar() == 't';
+    ok = ok && fread(text, 1, sizeof(text), stdin) == 5 && memcmp(text, "hird\n", 5) == 0 && feof(stdin) && getchar() == EOF;
+    clearerr(stdin);
+    if (!typist.good() || !ok || fcntl(0, F_SETFL, O_NONBLOCK) != 0) return false;
+    errno = 0;
+    ok = getchar() == EOF && errno == EAGAIN && ferror(stdin) && !feof(stdin);
+    clearerr(stdin);
+    return fcntl(0, F_SETFL, 0) == 0 && ok && type("last\n") && fgets(text, sizeof(text), stdin) && strcmp(text, "last\n") == 0;
+}
+
+bool pty_input() {
+    const int ctl = open("/dev/pts/1/ctl", O_WRONLY), master = open("/dev/pts/1/master", O_RDWR), slave = open("/dev/pts/1/slave", O_RDWR);
+    if (ctl < 0 || master < 0 || slave < 0 || write(ctl, "reset", 5) != 5) return false;
+    const auto type = [&](const char* s) { return write(master, s, strlen(s)) == static_cast<ssize_t>(strlen(s)); };
+    const bool ok = lines(slave, type) && stdin_lines(slave, type);
+    Later operator_([&] { return write(ctl, "hangup", 6) == 6; });
+    char c;
+    const bool ended = read(slave, &c, 1) == 0 && read(slave, &c, 1) == 0;
+    const bool good = operator_.good() && ok && ended;
+    write(ctl, "reset", 5);
+    return good;
+}
+
+bool console_input() {
+    const int ctl = open("/dev/consctl", O_WRONLY), in = open("/dev/cons", O_RDONLY);
+    const auto type = [&](const char* s) {
+        char cmd[64];
+        const int n = snprintf(cmd, sizeof(cmd), "inject %s", s);
+        return write(ctl, cmd, static_cast<size_t>(n)) == n;
+    };
+    return ctl >= 0 && in >= 0 && write(ctl, "rawoff", 6) == 6 && lines(in, type) && stdin_lines(in, type);
+}
+
 // Microseconds from a write until the other side has polled, read and answered, and the same back.
 unsigned round_trip(int a, int b, int rounds) {
     const pid_t pid = child([&] {
@@ -557,6 +666,7 @@ constexpr Test kTests[] = {
     {"many files", many_files}, {"signal", ended_by_signal}, {"kill and stop", killed_and_stopped}, {"memory", memory_of_waits}, {"threads", two_threads},
     {"wakeups", no_lost_wakeups}, {"non-blocking pipe", nonblocking_pipe}, {"fcntl", fcntl_errors}, {"PIPE_BUF", whole_blocks},
     {"first look", first_look}, {"tcp", nonblocking_tcp}, {"connect", nonblocking_connect}, {"udp", udp_wakeup}, {"terminal", terminal},
+    {"process end", process_end}, {"pty input", pty_input}, {"console input", console_input},
 };
 
 } // namespace

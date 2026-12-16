@@ -182,6 +182,177 @@ bool short_sleeps() {
     return ok;
 }
 
+abi::IoRing g_ring;
+// Across two pages, for the path of the kernel that copies rings.
+constexpr size_t kMaxPage = 8192, kRingAt = kMaxPage - 8 * alignof(abi::IoRing);
+alignas(kMaxPage) unsigned char g_ring_pages[2 * kMaxPage];
+static_assert(sizeof(abi::IoRing) > 8 * alignof(abi::IoRing));
+abi::IoRing& handler_ring() { return *reinterpret_cast<abi::IoRing*>(g_ring_pages + kRingAt); }
+abi::OpCode g_wait_op; // kSleep or kPoll without files
+volatile unsigned g_handler_us = 0;
+
+int32_t sleep_for(abi::IoRing& ring, uint32_t ms) { return usr::ring_call(ring, usr::make_sqe(g_wait_op, 0, 0, 0, ms, 1)); }
+
+unsigned timed_sleep(abi::IoRing& ring, uint32_t ms) {
+    const unsigned t0 = now_us();
+    while (sleep_for(ring, ms) == abi::kErrAgain) {}
+    return now_us() - t0;
+}
+
+[[noreturn]] void sleep_in_handler(uintptr_t) {
+    g_handler_us = timed_sleep(handler_ring(), 120);
+    for (;;) (void)usr::ring_call(handler_ring(), usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 1));
+}
+
+// Each wait has its own timeout, also after one that was given up and around a signal handler that waits.
+bool own_timeouts() {
+    usr::ring_init(g_ring);
+    usr::ring_init(handler_ring());
+    bool ok = true;
+    const auto check = [&](bool good, const char* what, unsigned us) {
+        if (!good) printf("[tasktest] timeouts: %s, %s took %u us FAILED\n", g_wait_op == abi::OpCode::kPoll ? "poll" : "sleep", what, us);
+        ok = ok && good;
+    };
+    const auto handle = [](uintptr_t handler) {
+        return usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, handler, 0, 0, 1));
+    };
+    if (handle(reinterpret_cast<uintptr_t>(sleep_in_handler)) != abi::kErrOk) return check(false, "setting a signal handler", 0), false;
+    constexpr abi::OpCode kOps[] = {abi::OpCode::kSleep, abi::OpCode::kPoll};
+    for (const abi::OpCode op : kOps) {
+        g_wait_op = op;
+        // No other system call between the waits, it would end the first one.
+        unsigned from = now_us();
+        (void)sleep_for(g_ring, 40);
+        while (sleep_for(g_ring, 100) == abi::kErrAgain) {}
+        unsigned us = now_us() - from;
+        check(us >= 135000u, "40 ms without a repetition and then 100 ms", us);
+
+        const pid_t self = getpid(), pid = fork();
+        if (pid == 0) {
+            usleep(400000);
+            kill(self, abi::kSigUsr1);
+            _exit(0);
+        }
+        g_handler_us = 0;
+        from = now_us();
+        int32_t r;
+        while ((r = sleep_for(g_ring, 600)) == abi::kErrAgain) {}
+        us = now_us() - from;
+        waitpid(pid, nullptr, 0);
+        const bool poll = op == abi::OpCode::kPoll; // ends with the handler
+        check(g_handler_us >= 115000u && g_handler_us < 400000u, "120 ms in a signal handler", g_handler_us);
+        check(r == (poll ? abi::kErrIntr : abi::kErrOk) && us >= (poll ? 515000u : 595000u) && us < 900000u, "600 ms interrupted by it", us);
+    }
+    (void)handle(abi::kSigDfl);
+
+    static volatile uint32_t word = 0;
+    unsigned from = now_us();
+    for (unsigned i = 0; i < 4; ++i) (void)usr::futex_wait(g_ring, &word, 0, 50);
+    unsigned us = now_us() - from;
+    check(us >= 195000u, "four futex waits of 50 ms", us);
+
+    static abi::IpcMsg msg;
+    abi::Sqe lazy = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                  abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 1);
+    lazy.aux[1] = 1;
+    const pid_t busy = fork(); // the lazy timeout waits for a CPU with work
+    if (busy == 0) for (volatile unsigned i = 0;;) i = i + 1;
+    if (busy > 0) {
+        (void)usr::ring_call(g_ring, lazy);
+        kill(busy, SIGKILL);
+        waitpid(busy, nullptr, 0);
+    }
+    from = now_us();
+    for (unsigned i = 0; i < 5; ++i) (void)sleep_for(g_ring, 50);
+    us = now_us() - from;
+    check(busy > 0 && us >= 245000u && us < 350000u, "five times 50 ms after a lazy wait", us);
+    printf("[tasktest] timeouts %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// waitpid() tells an exit code from a signal.
+bool exit_statuses() {
+    struct Case { int code, signal, seen; } constexpr kCases[] = {
+        {0, 0, 0}, {7, 0, 7}, {137, 0, 137}, {255, 0, 255}, {300, 0, 44}, {-1, 0, 255},
+        {0, SIGKILL, SIGKILL}, {0, SIGTERM, SIGTERM}, {0, SIGSEGV, SIGSEGV}};
+    bool ok = true;
+    for (unsigned i = 0; i < 2 * sizeof(kCases) / sizeof(kCases[0]); ++i) {
+        const Case& c = kCases[i / 2];
+        const pid_t pid = fork();
+        if (pid == 0) {
+            if (c.signal == SIGSEGV) *reinterpret_cast<volatile int*>(8) = 1;
+            while (c.signal) usleep(100000);
+            _exit(c.code);
+        }
+        if (c.signal && c.signal != SIGSEGV) kill(pid, c.signal);
+        int st = -1;
+        const bool waited = waitpid(i % 2 ? pid : -1, &st, 0) == pid;
+        const bool good = waited && (c.signal ? WIFSIGNALED(st) && !WIFEXITED(st) && WTERMSIG(st) == c.seen
+                                              : WIFEXITED(st) && !WIFSIGNALED(st) && WEXITSTATUS(st) == c.seen);
+        if (!good) printf("[tasktest] exit code %d, signal %d: status 0x%x FAILED\n", c.code, c.signal, static_cast<unsigned>(st));
+        ok = ok && good;
+    }
+    printf("[tasktest] exit statuses %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
+abi::IoRing g_signal_ring;
+volatile unsigned g_signals = 0;
+pid_t g_test; // the process that runs the tests
+[[noreturn]] void end_handler() {
+    g_signals = g_signals + 1u;
+    (void)usr::ring_call(g_signal_ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 0));
+    for (;;) {}
+}
+[[noreturn]] void on_signal(uintptr_t) { end_handler(); }
+[[noreturn]] void abort_in_handler(uintptr_t) { abort(); }
+
+bool set_handler(int sig, uintptr_t handler) {
+    return usr::ring_call(g_signal_ring, usr::make_sqe(abi::OpCode::kSigAction, static_cast<uint32_t>(sig), handler, 0, 0, 0)) == abi::kErrOk;
+}
+
+// A process may signal itself whatever its rights are, and no other one by that. abort() always ends it.
+bool signals_to_itself() {
+    struct Case {
+        const char* what;
+        int ended_by;
+        bool (*run)();
+    } constexpr kCases[] = {
+        {"abort", SIGABRT, [] { abort(); return false; }},
+        {"abort with SIG_IGN", SIGABRT, [] { if (set_handler(SIGABRT, abi::kSigIgn)) abort(); return false; }},
+        {"abort with a handler", SIGABRT, [] { if (set_handler(SIGABRT, reinterpret_cast<uintptr_t>(on_signal))) abort(); return false; }},
+        {"abort in a handler", SIGABRT, [] { (void)(set_handler(SIGABRT, reinterpret_cast<uintptr_t>(abort_in_handler)) && raise(SIGABRT)); return false; }},
+        {"raise", SIGTERM, [] { (void)raise(SIGTERM); return false; }},
+        {"kill of itself", SIGKILL, [] { (void)kill(getpid(), SIGKILL); return false; }},
+        {"raise with a handler", 0, [] {
+            if (!set_handler(SIGTERM, reinterpret_cast<uintptr_t>(on_signal))) return false;
+            for (unsigned i = 1; i <= 100; ++i) if (raise(SIGTERM) != 0 || g_signals != i) return false; // it has run by then
+            return set_handler(SIGTERM, abi::kSigIgn) && raise(SIGTERM) == 0 && g_signals == 100;
+        }},
+        {"without rights", SIGTERM, [] {
+            if (usr::ring_call(g_signal_ring, usr::make_sqe(abi::OpCode::kSetUid, 1000, 0, 0, 1000, 0)) < 0) return false;
+            errno = 0;
+            if (kill(g_test, SIGTERM) != -1 || errno != EPERM) return false;
+            (void)raise(SIGTERM);
+            return false;
+        }},
+    };
+    usr::ring_init(g_signal_ring);
+    g_test = getpid();
+    bool ok = true;
+    for (const Case& c : kCases) {
+        const pid_t pid = fork();
+        if (pid == 0) _exit(c.run() ? 0 : 1);
+        int st = -1;
+        const bool good = waitpid(pid, &st, 0) == pid &&
+                          (c.ended_by ? WIFSIGNALED(st) && WTERMSIG(st) == c.ended_by : WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        if (!good) printf("[tasktest] %s: pid %d status 0x%x errno=%d FAILED\n", c.what, static_cast<int>(pid), static_cast<unsigned>(st), errno);
+        ok = ok && good;
+    }
+    printf("[tasktest] signals to itself %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // A lazy timeout ends a wait while some CPU has work.
 bool lazy_wait_ends() {
     const pid_t waiter = fork();
@@ -206,6 +377,26 @@ bool lazy_wait_ends() {
     const bool ok = waiter > 0 && done == waiter && st == 0;
     printf("[tasktest] lazy timeout %s (status %d)\n", ok ? "ok" : "FAILED", st);
     return ok;
+}
+
+// Runs a test in a process of its own and ends one that takes too long.
+bool in_time(const char* name, bool (*test)()) {
+    const pid_t pid = fork();
+    if (pid == 0) _exit(test() ? 0 : 1);
+    const pid_t limit = fork(); // one late deadline, so that no other timer hides a lost one
+    if (limit == 0) {
+        sleep(15);
+        kill(pid, SIGKILL);
+        _exit(0);
+    }
+    int st = -1;
+    const bool ended = pid > 0 && waitpid(pid, &st, 0) == pid;
+    if (limit > 0) {
+        kill(limit, SIGKILL);
+        waitpid(limit, nullptr, 0);
+    }
+    if (!ended || WIFSIGNALED(st)) printf("[tasktest] %s: no end in time FAILED\n", name);
+    return ended && limit > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
 } // namespace
@@ -243,7 +434,7 @@ extern "C" int main(int argc, char** argv) {
     const unsigned named = made > 100 ? 100 : made; // the others follow in any order
     for (unsigned i = 0; i < named; ++i) {
         int st = 0;
-        const bool ok = waitpid(pid[i], &st, 0) == pid[i] && st == static_cast<int>(i % 100u); // the plain exit code here
+        const bool ok = waitpid(pid[i], &st, 0) == pid[i] && WIFEXITED(st) && WEXITSTATUS(st) == static_cast<int>(i % 100u);
         if (!ok) printf("[tasktest] task %u pid %d status 0x%x\n", i, static_cast<int>(pid[i]), st);
         good += ok;
     }
@@ -252,7 +443,7 @@ extern "C" int main(int argc, char** argv) {
         const pid_t got = waitpid(-1, &st, 0);
         unsigned i = named;
         while (i < made && pid[i] != got) ++i;
-        if (got > 0 && i < made && st == static_cast<int>(i % 100u)) ++good;
+        if (got > 0 && i < made && WIFEXITED(st) && WEXITSTATUS(st) == static_cast<int>(i % 100u)) ++good;
         else printf("[tasktest] wait for any: pid %d status 0x%x errno=%d\n", static_cast<int>(got), st, errno);
         if (i < made) pid[i] = -1;
     }
@@ -263,5 +454,7 @@ extern "C" int main(int argc, char** argv) {
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
     const bool exact = short_sleeps(), lazy = lazy_wait_ends();
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy ? 0 : 1;
+    const bool own = in_time("timeouts", own_timeouts), statuses = in_time("exit statuses", exit_statuses);
+    const bool itself = in_time("signals", signals_to_itself);
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses && itself ? 0 : 1;
 }

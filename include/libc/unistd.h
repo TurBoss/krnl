@@ -54,6 +54,7 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
 int     close(int fd);
 int     dup(int oldfd);
 int     dup2(int oldfd, int newfd);
+int     dup3(int oldfd, int newfd, int flags); // O_CLOEXEC
 int     isatty(int fd);
 int     access(const char* path, int mode);
 int     chdir(const char* path);
@@ -65,6 +66,7 @@ int     symlink(const char* target, const char* linkpath);
 int     fsync(int fd);
 void    sync(void);
 int     pipe(int fds[2]);
+int     pipe2(int fds[2], int flags); // O_CLOEXEC, O_NONBLOCK
 pid_t   fork(void);
 #define _SC_PAGESIZE          30
 #define _SC_PAGE_SIZE         _SC_PAGESIZE

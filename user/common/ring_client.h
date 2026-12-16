@@ -89,6 +89,13 @@ inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
     return abi::kErrInval;
 }
 
+// A kIpcRecv that blocked returns kErrAgain whatever ended the wait; the second call tells. The result is the size of
+// a message, 0 for an interrupt, log text or a changed word, and kErrAgain after the timeout.
+inline int32_t ipc_recv(abi::IoRing& ring, const abi::Sqe& recv) {
+    const int32_t r = ring_call(ring, recv);
+    return r == abi::kErrAgain && (recv.op_flags & abi::kIpcRecvNoWait) == 0 ? ring_call(ring, recv) : r;
+}
+
 // Maps SHM object id at a kernel-chosen VA (len 0 = whole object); returns the VA or 0.
 // bytes_out receives the mapped length: len capped to the object size.
 inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint32_t flags = 0,
@@ -219,6 +226,12 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcM
         }
     }
     return recv_res;
+}
+
+// The call that sleeps returns kErrAgain; unless it is repeated, the next sleep finds its deadline passed and ends at once
+inline void sleep_ms(abi::IoRing& ring, uint32_t ms) {
+    const abi::Sqe sqe = make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 0);
+    while (ring_call(ring, sqe) == abi::kErrAgain) {}
 }
 
 // A call answered by a service returns kErrAgain until reissued after the reply (or a full queue drains).

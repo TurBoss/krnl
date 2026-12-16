@@ -13,7 +13,8 @@ abi::IoRing g_ring;
 
 namespace {
 
-constexpr uint32_t kCheckMs = 250;  // looks at the root ports
+constexpr uint32_t kCheckMs = 250;  // looks at the root ports of a controller that does not announce changes
+constexpr uint32_t kCheckAnnouncedMs = 10000;
 constexpr uint32_t kPollMs = 10;    // controllers without a working interrupt
 constexpr uint32_t kHotMs = 3;      // after a completion on such a controller the next one is waited for actively
 constexpr uint32_t kPage = 4096;
@@ -54,10 +55,11 @@ usr::ShmVaMap g_shm;     // request buffers of the clients
 uint32_t load(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 void store(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
+// Wakes the client with the first event after its client_arm().
 void signal(Session* s) {
     if (!s->events) return;
-    __atomic_fetch_add(&s->events->event, 1u, __ATOMIC_SEQ_CST);
-    if (!__atomic_exchange_n(&s->events->waiting, 0u, __ATOMIC_SEQ_CST)) return;
+    const uint32_t before = __atomic_fetch_add(&s->events->event, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s->events->waiting, __ATOMIC_SEQ_CST) != before) return;
     usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kFutexWake, 0, reinterpret_cast<uintptr_t>(&s->events->event), 0, 0, 3));
 }
 
@@ -115,7 +117,7 @@ void wait_hook(abi::IoRing& ring, uint32_t ms) {
         const uint32_t left = ms - (now_ms() - start);
         if (left > ms) return;
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, abi::kIrqAny, 0, 0, left ? left : 1u, 4));
-        if (r < 0) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, left ? left : 1u, 5));
+        if (r < 0 && r != abi::kErrAgain) usr::sleep_ms(ring, left ? left : 1u);
     } while (now_ms() - start < ms);
 }
 
@@ -486,7 +488,8 @@ int32_t receive(const abi::Sqe& recv) {
 }
 
 [[noreturn]] void serve() {
-    uint32_t checked = now_ms() - kCheckMs;
+    uint32_t checked = now_ms();
+    bool look = true;
     abi::IpcMsg msg;
     bool has_reply = false;
     uint32_t reply_id = 0;
@@ -495,14 +498,18 @@ int32_t receive(const abi::Sqe& recv) {
         g_progress = false;
         (void)service_all();
         uint32_t now = now_ms();
-        if (now - checked >= kCheckMs) {
-            hosts_check();
-            checked = now = now_ms();
-        }
-        bool polled = false, unsure = false;
+        bool polled = false, unsure = false, announced = true;
         for (const Host* h = g_hosts; h; h = h->next) {
             polled |= h->polled();
             unsure |= !h->irq_seen;
+            announced &= h->irq_seen && h->hcd->ports_event;
+        }
+        const uint32_t every = announced ? kCheckAnnouncedMs : kCheckMs;
+        look |= hosts_changed();
+        if (look || now - checked >= every) {
+            look = false;
+            hosts_check();
+            checked = now = now_ms();
         }
         const bool active = pending();
         if (g_progress && polled) g_hot_until = now + kHotMs;
@@ -514,9 +521,10 @@ int32_t receive(const abi::Sqe& recv) {
             // Clients announce transfers from here on; those queued before are taken up now.
             set_idle(1u);
             ack_all();
-            blocking = !service_all();
+            look = hosts_changed();
+            blocking = !service_all() && !look;
             if (blocking) {
-                const uint32_t check = kCheckMs - (now - checked), wait = active && (polled || unsure) ? kPollMs : check;
+                const uint32_t check = every - (now - checked), wait = active && (polled || unsure) ? kPollMs : check;
                 bool irq = false;
                 for (const Host* h = g_hosts; h; h = h->next) irq |= h->hcd->irq_id != 0u;
                 recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u);
@@ -526,7 +534,8 @@ int32_t receive(const abi::Sqe& recv) {
         }
         if (has_reply) usr::ring_push(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_id, 0, 0, static_cast<uint32_t>(status), 8));
         has_reply = false;
-        const int32_t r = receive(recv);
+        int32_t r = receive(recv);
+        if (blocking && r == abi::kErrAgain) r = receive(recv); // tells what ended the wait, see usr::ipc_recv()
         set_idle(0u);
         if (r > 0) {
             status = handle(msg);
