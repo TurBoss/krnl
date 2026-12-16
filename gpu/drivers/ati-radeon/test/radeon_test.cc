@@ -196,7 +196,7 @@ int main(int argc, char** argv) {
     test_notes();
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
-        test_window_depth(k), test_upload(), test_levels(), test_mixed(k), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds);
+        test_window_depth(k), test_upload(), test_levels(), test_mixed(k), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }
     printf("RADEON TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

@@ -123,9 +123,7 @@ Clears are rectangles of the 3D engine.
 Tested on a model of the chips only, for the layouts of the i915 and the i945. Not certain are: colours and fog that are
 linear on the screen, the row order of the stipple, linear depth buffers (Mesa tiles them), targets at any level of a
 texture, 3D textures less than four texels wide and compressed cube maps less than four texels wide on the i915, overlapping
-2D copies, anisotropic filters, and where magnification ends with different filters. On the G33 and Pineview the
-address of the status page has to be one of the graphics memory according to Linux; the driver still writes a physical
-one, so waiting for the GPU may not work there.
+2D copies, anisotropic filters, and where magnification ends with different filters.
 
 The triangle commands of this driver have wrong encodings in many places (vertex format, stencil, scissor, samplers, shader
 instructions). They are not corrected, as step 5 removes them.

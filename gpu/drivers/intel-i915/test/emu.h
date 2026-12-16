@@ -112,7 +112,9 @@ struct Shader {
 struct Card {
     bool i945 = false;
     std::vector<uint8_t> vram;
-    uint8_t* hws = nullptr; // hardware status page
+    bool status_in_gtt = false; // G33 and Pineview have the status page in graphics memory, the others in system memory
+    uint8_t* system = nullptr;  // memory at the physical address system_pa
+    uint32_t system_pa = 0, system_size = 0;
     std::function<void(const std::string&)> error;
 
     std::map<uint32_t, uint32_t> reg;
@@ -209,7 +211,14 @@ struct Card {
                 if (!(c & 4)) render_dirty = blit_dirty = false;
                 if (c & 1) cached.clear(), drawn.clear();
                 break;
-            case 0x21: memcpy(hws + (p[1] & 0xffc), &p[2], 4); break;
+            case 0x21: {
+                const uint32_t page = reg[0x2080], at = page + (p[1] & 0xffc);
+                if (page & 0xfff) fail("status page %x", page);
+                if (status_in_gtt) store(at, p[2], 4);
+                else if (at >= system_pa && at - system_pa + 4 <= system_size) memcpy(system + (at - system_pa), &p[2], 4);
+                else fail("status page %x is not in the memory of the driver", page);
+                break;
+            }
             default: fail("command %x", c);
             }
             return;

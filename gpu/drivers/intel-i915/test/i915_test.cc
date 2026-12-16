@@ -42,28 +42,31 @@ bool fragment(const P::State& st, uint32_t units, const emu::Color& primary, con
     return ok && card.shader.declared_s == units;
 }
 
-void open_gpu(bool i945) {
+enum Chip { kI915, kI945, kG33, kChips };
+void open_gpu(Chip chip) {
+    const bool i945 = chip != kI915; // layouts of textures
     g_emu = emu::Card{};
     g_emu.i945 = i945;
     g_emu.vram.assign(kVramBytes, 0), std::fill(g_vram.begin(), g_vram.end(), 0), std::fill(std::begin(g_dma), std::end(g_dma), 0);
-    g_emu.hws = g_dma + fb::kHwsOffset;
+    g_emu.status_in_gtt = chip == kG33, g_emu.system = g_dma, g_emu.system_pa = 0x01000000, g_emu.system_size = sizeof(g_dma);
     g_emu.error = [](const std::string& s) { check(false, "GPU: %s (%s)", s.c_str(), g_where.c_str()); };
     fb::I915Dev& d = g_i915;
     d = fb::I915Dev{};
-    d.mmio = 0x1000, d.gen = i945 ? fb::I915Gen::kI945 : fb::I915Gen::kI915;
+    d.mmio = 0x1000, d.gen = chip == kI915 ? fb::I915Gen::kI915 : chip == kI945 ? fb::I915Gen::kI945 : fb::I915Gen::kG33;
     d.ring_gtt_off = kVramBytes - fb::kRingBytes, d.ring_va = reinterpret_cast<uintptr_t>(g_emu.vram.data()) + d.ring_gtt_off;
-    d.dma_va = reinterpret_cast<uintptr_t>(g_dma), d.dma_pa = 0x01000000;
-    d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = d.ring_gtt_off;
+    d.dma_va = reinterpret_cast<uintptr_t>(g_dma), d.dma_pa = g_emu.system_pa;
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = d.ring_gtt_off - fb::kHwsBytes;
+    fb::i915_place_status_page(&d, reinterpret_cast<uintptr_t>(g_emu.vram.data()), static_cast<uint32_t>(d.base.vram_bytes));
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
     // of the probe, which is not part of this test
     d.base.hw_fill_rect = fb::i915_hw_fill_rect, d.base.hw_blit_2d = fb::i915_hw_blit_2d, d.base.hw_blit_mono1bpp = fb::i915_hw_blit_mono1bpp;
     d.base.hw_clear_z16 = fb::i915_hw_clear_z16, d.base.hw_clear_z24s8 = fb::i915_hw_clear_z24s8;
     fb::i915_init_pipe(d.base);
     check(fb::i915_ring_init(&d), "ring");
-    g_rig.name = i945 ? "i945" : "i915", g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = fb::i915::kUnits;
+    g_rig.name = chip == kI915 ? "i915" : chip == kI945 ? "i945" : "G33", g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = fb::i915::kUnits;
     g_rig.cube_levels = g_rig.any_level = true, g_rig.cube_border = false, g_rig.level_note = i945 ? "" : fb::i915::kNoteSmallBlocks;
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
-    g_rig.open = [i945] { open_gpu(i945); }, g_rig.fragment = fragment;
+    g_rig.open = [chip] { open_gpu(chip); }, g_rig.fragment = fragment;
     g_rig.finish = [] {
         fb::i915_wait_idle(dev());
         check(g_emu.clean() && !g_i915.ring_reset_count, "%s: caches not written back", g_where.c_str());
@@ -74,6 +77,17 @@ void open_gpu(bool i945) {
         snprintf(s, sizeof(s), "%lu triangles, %lu commands, %lu ring writes, %lu fills, %lu copies", n(g_emu.triangles), n(g_emu.packets), n(g_emu.kicks), n(g_emu.fills), n(g_emu.blits));
         return std::string(s);
     };
+}
+
+// The fence arrives where the chip writes its status page, also after a reset of the ring
+void test_status_page() {
+    g_where = g_rig.name + ", status page";
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t resets = g_i915.ring_reset_count;
+        fb::i915_wait_idle(dev());
+        check(g_i915.ring_reset_count == resets, "%s: fence %d", g_where.c_str(), i);
+        if (i == 1) fb::i915_ring_reset(&g_i915);
+    }
 }
 
 // Draws with the same state send the vertices only, and all of it after a reset of the ring
@@ -118,10 +132,10 @@ int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
-    open_gpu(false), test_env(20);
-    for (const bool i945 : {false, true}) {
-        open_gpu(i945);
-        test_state_cache(), test_notes(), test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds);
+    open_gpu(kI915), test_env(20);
+    for (int chip = 0; chip < kChips; ++chip) {
+        open_gpu(static_cast<Chip>(chip));
+        test_status_page(), test_state_cache(), test_notes(), test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }
     printf("I915 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
