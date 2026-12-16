@@ -149,7 +149,7 @@ constexpr uint16_t kPEnd = 1, kPBranch = 2, kPExecz = 8, kPExecnz = 9, kPBarrier
 // SMRD: s_load_dword{,x2,x4,x8}, s_buffer_load_dword{,x2,x4}
 constexpr uint16_t kSmLoad4 = 2, kSmLoad8 = 3, kSmBuf4 = 10;
 // MUBUF: buffer_load_format_xyzw, buffer_load_dword(x4), buffer_store_dword
-constexpr SOp kBufLoadFmt4{3, 3}, kBufLoad1{0x0C, 0x14}, kBufLoad4{0x0E, 0x17}, kBufStore1{0x1C, 0x1C};
+constexpr SOp kBufLoadFmt4{3, 3}, kBufStoreFmt4{7, 7}, kBufLoad1{0x0C, 0x14}, kBufLoad4{0x0E, 0x17}, kBufStore1{0x1C, 0x1C};
 // buffer_atomic_* in AtomOp order (add, smin, smax, umin, umax, and, or, xor, swap, cmpswap)
 constexpr SOp kBufAtom[] = {{0x32, 0x42}, {0x35, 0x44}, {0x37, 0x46}, {0x36, 0x45}, {0x38, 0x47},
                             {0x39, 0x48}, {0x3A, 0x49}, {0x3B, 0x4A}, {0x30, 0x40}, {0x31, 0x41}};
@@ -242,10 +242,11 @@ struct Cg {
     // Fixed and whole-program registers
     uint32_t r_tab = kNone, r_cb = kNone, r_vtab = kNone, r_base_inst = kNone, r_prim = kNone, r_wave_off = kNone;
     uint32_t r_scr = kNone; // scratch V#
-    uint32_t r_sbuf = kNone, r_ngrp = kNone; // CS storage buffer table, workgroup counts
+    uint32_t r_sbuf = kNone, r_ngrp = kNone, r_img = kNone; // CS storage buffer table, workgroup counts, images
     uint32_t r_live = kNone, r_run = kNone;
     uint32_t cb_desc[kMaxPipeCbufs];
     uint32_t sb_desc[gpu::pipe::kMaxStorageBufs];
+    uint32_t im_desc[kGcnMaxImages], im_geo[kGcnMaxImages];
     uint32_t prologue_end = 0; // instructions before it run before any IR code
 
     Vec<IfFrame> ifs;
@@ -273,6 +274,8 @@ struct Cg {
           fs(m.stage == S::Stage::kFragment) {
         for (uint32_t& c : cb_desc) c = kNone;
         for (uint32_t& c : sb_desc) c = kNone;
+        for (uint32_t& c : im_desc) c = kNone;
+        for (uint32_t& c : im_geo) c = kNone;
     }
 
     bool vi() const { return gen == GcnGen::kVi; }
@@ -603,12 +606,12 @@ struct Cg {
         return o;
     }
 
-    // Constant and storage buffer V#s: loaded once in the prologue, reloaded when spilled
-    Opd table_desc(uint32_t& slot, uint32_t tab, uint32_t i) {
+    // Constant buffer, storage buffer and image descriptors: loaded once in the prologue, reloaded when spilled
+    Opd table_desc(uint32_t& slot, uint32_t tab, uint32_t i, uint32_t off = 0, uint8_t size = 4) {
         if (slot == kNone) {
             MInst m;
-            m.k = Mk::kSmrd, m.op = kSmLoad4, m.s[0] = R(tab), m.a = i * 16u;
-            const uint32_t v = vreg(Rc::kS, 4, 4, kRegRemat);
+            m.k = Mk::kSmrd, m.op = size == 8 ? kSmLoad8 : kSmLoad4, m.s[0] = R(tab), m.a = i * 16u + off;
+            const uint32_t v = vreg(Rc::kS, size, 4, kRegRemat);
             m.d = R(v);
             regs[v].remat = static_cast<uint32_t>(remat.size());
             remat.push(m);
@@ -624,6 +627,9 @@ struct Cg {
         meta.sbuf_mask |= 1u << unit;
         return table_desc(sb_desc[unit], r_sbuf, unit);
     }
+    // Storage image table entry e (GcnImgEntry): the V#, then w, h, d, pitch, slice, shift, atomics
+    Opd img_desc(uint32_t e) { return table_desc(im_desc[e], r_img, 0, e * kGcnImgEntryBytes); }
+    Opd img_geo(uint32_t e) { return table_desc(im_geo[e], r_img, 0, e * kGcnImgEntryBytes + 16u, 8); }
 
     // --- destinations ---
     struct DstPlan {
@@ -710,6 +716,7 @@ struct Cg {
     bool emit_txd(const S::Inst& ins);
     bool emit_cf(const S::Inst& ins);
     bool emit_mem(const S::Inst& ins);
+    bool emit_img(const S::Inst& ins);
 
     // T# (and S#) of a unit as S vregs
     void tex_desc(uint8_t unit, bool sampler, Opd& t, Opd& s) {
@@ -753,6 +760,7 @@ struct Cg {
 bool Cg::emit_mem(const S::Inst& ins) {
     const S::Op op = ins.op;
     if (!cs) return false;
+    if (op == S::Op::kLdImg || op == S::Op::kStImg || op == S::Op::kAtomImg) return emit_img(ins);
     if (op == S::Op::kBarrier || op == S::Op::kMemBar) {
         sopp(kPWait, 0x0070u); // vmcnt(0) lgkmcnt(0)
         if (op == S::Op::kBarrier) {
@@ -852,6 +860,93 @@ bool Cg::emit_mem(const S::Inst& ins) {
     if (result) {
         for (uint8_t c = 0; c < 4; ++c)
             if ((ins.dst.mask >> c & 1u) && res[c].k != Opd::kNo) write(c, res[c], false);
+        commit_dst(ins.dst);
+    }
+    return ok;
+}
+
+// Storage image texel (x, y, layer / slice per target) at (x << shift) + y * pitch + z * slice of the level's
+// format V#: EXEC holds the lanes inside the level, others read 0 and do not write (gpu::sw compute); atomics
+// only on 32-bit integer texels
+bool Cg::emit_img(const S::Inst& ins) {
+    const S::Op op = ins.op;
+    uint32_t e = 0;
+    while (e < ir.images.size() && ir.images[e].unit != ins.unit) ++e;
+    if (e >= ir.images.size() || e >= kGcnMaxImages || static_cast<uint8_t>(ins.atom) > 9u) return false;
+    const bool atom = op == S::Op::kAtomImg, store = op == S::Op::kStImg;
+    const bool cx = atom && ins.atom == S::AtomOp::kCmpXchg;
+    const bool result = !store && ins.dst.file != S::File::kNone;
+    if (atom && result && (ins.dst.mask & ~1u)) return false;
+    uint8_t yc = 0xFF, zc = 0xFF; // coordinate components of y and of the layer / slice
+    switch (ins.target) {
+        case S::TexTarget::k1D: case S::TexTarget::kBuffer: break;
+        case S::TexTarget::k1DArray: zc = 1; break;
+        case S::TexTarget::k2D: yc = 1; break;
+        case S::TexTarget::k2DArray: case S::TexTarget::k3D: yc = 1, zc = 2; break;
+        default: return false;
+    }
+    auto src = [&](uint8_t i, uint8_t c) { return vgpr(fetch(ins.src[i], S::swz_comp(ins.src[i].swizzle, c), false)); };
+    const Opd x = src(0, 0), y = yc != 0xFF ? src(0, yc) : Opd{}, z = zc != 0xFF ? src(0, zc) : Opd{};
+    Opd val[4], cmp;
+    for (uint8_t c = 0; c < (store ? 4 : atom ? 1 : 0); ++c) val[c] = src(1, c);
+    if (cx) cmp = src(2, 0);
+    if (result && !plan_dst(ins.dst, Haz::kNone)) return false;
+    const Opd desc = img_desc(e), geo = img_geo(e);
+    // lanes inside: x < w, y < h, z < d (and atomics allowed)
+    Opd in = R(vreg(Rc::kS, 2, 2));
+    valu(VOp::kCmpGtU, in, R(geo.v, 0), x);
+    const Opd dims[2] = {y, z};
+    for (uint8_t k = 0; k < 2; ++k) {
+        if (dims[k].k == Opd::kNo) continue;
+        const Opd lt = R(vreg(Rc::kS, 2, 2)), both = R(vreg(Rc::kS, 2, 2));
+        valu(VOp::kCmpGtU, lt, R(geo.v, 1u + k), dims[k]);
+        sop2(kSAndB64, both, in, lt);
+        in = both;
+    }
+    if (atom) {
+        const Opd ok32 = R(vreg(Rc::kS, 2, 2)), both = R(vreg(Rc::kS, 2, 2));
+        valu(VOp::kCmpNeU, ok32, R(geo.v, 6), vgpr(H(kInl0)));
+        sop2(kSAndB64, both, in, ok32);
+        in = both;
+    }
+    Opd off = tv();
+    valu(VOp::kLshlrev, off, R(geo.v, 5), x);
+    for (uint8_t k = 0; k < 2; ++k) {
+        if (dims[k].k == Opd::kNo) continue;
+        const Opd p = tv(), sum = tv();
+        valu(VOp::kMulLoU, p, R(geo.v, 3u + k), dims[k]);
+        valu(VOp::kAddI, sum, off, p);
+        off = sum;
+    }
+    const Opd g = R(vreg(Rc::kV, store ? 4 : cx ? 2 : 1, 1));
+    const Opd raw = store || atom ? g : R(vreg(Rc::kV, 4, 1));
+    if (store)
+        for (uint8_t c = 0; c < 4; ++c) copy(R(g.v, c), val[c]);
+    if (atom) {
+        copy(R(g.v, 0), val[0]);
+        if (cx) copy(R(g.v, 1), cmp);
+    }
+    const Opd save = R(vreg(Rc::kS, 2, 2));
+    sop1(kSMovB64, save, H(kExec));
+    sop2(kSAndB64, H(kExec), save, in);
+    if (atom) {
+        MInst m;
+        m.k = Mk::kMubuf, m.op = sop(kBufAtom[static_cast<uint8_t>(ins.atom)]), m.d = g, m.s[1] = off, m.s[2] = desc;
+        m.s[3] = H(kInl0), m.fl = kFOffen | kFAtom | kFDefReads;
+        put(m);
+    } else {
+        mubuf(store ? kBufStoreFmt4 : kBufLoadFmt4, raw, off, desc, H(kInl0), 0,
+              static_cast<uint16_t>(kFOffen | (store ? kFStore : 0)));
+    }
+    sop1(kSMovB64, H(kExec), save);
+    if (result) {
+        wait_vm();
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(ins.dst.mask >> c & 1u)) continue;
+            const Opd r = tv();
+            valu(VOp::kCndmask, r, H(kInl0), R(raw.v, c), in);
+            write(c, r, false);
+        }
         commit_dst(ins.dst);
     }
     return ok;
@@ -1574,7 +1669,8 @@ bool Cg::emit_inst(const S::Inst& ins) {
         case S::Op::kBreak: case S::Op::kCont: case S::Op::kRet: case S::Op::kKill:
             return emit_cf(ins);
         case S::Op::kLdG: case S::Op::kStG: case S::Op::kAtomG: case S::Op::kLdS: case S::Op::kStS:
-        case S::Op::kAtomS: case S::Op::kBarrier: case S::Op::kMemBar:
+        case S::Op::kAtomS: case S::Op::kBarrier: case S::Op::kMemBar: case S::Op::kLdImg: case S::Op::kStImg:
+        case S::Op::kAtomImg:
             return emit_mem(ins);
         default:
             return emit_alu(ins);
@@ -2632,7 +2728,12 @@ bool cs_prologue(Cg& g, GcnPipeShader& meta, uint32_t& hw_vgprs) {
     for (uint8_t c = 0; c < 3; ++c) meta.local_size[c] = ls[c];
     g.r_sbuf = g.fixed(Rc::kS, 4, 2);
     g.r_ngrp = g.fixed(Rc::kS, 6, 2);
+    g.r_img = g.fixed(Rc::kS, 8, 2);
     g.regs[g.r_sbuf].flags = kRegWhole; // descriptor reloads may come after the last use seen now
+    g.regs[g.r_img].flags = kRegWhole;
+    if (ir.images.size() > kGcnMaxImages) return false;
+    meta.img_count = static_cast<uint32_t>(ir.images.size());
+    for (uint32_t i = 0; i < meta.img_count; ++i) meta.img_units[i] = ir.images[i].unit;
     uint32_t tgid[3];
     for (uint8_t c = 0; c < 3; ++c) tgid[c] = g.fixed(Rc::kS, kGcnCsUserSgprs + c);
     g.sop1(kSMovB32, H(kM0), H(inline_int(-1))); // no DS address clamp
@@ -2936,6 +3037,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         };
         for (uint32_t v : g.cb_desc) load(v);
         for (uint32_t v : g.sb_desc) load(v);
+        for (uint32_t v : g.im_desc) load(v);
+        for (uint32_t v : g.im_geo) load(v);
         if (!loads.empty()) {
             MInst w;
             w.k = Mk::kSopp, w.op = kPWait, w.a = 0x007Fu;

@@ -376,7 +376,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_temps = 0u;
     // workgroups of up to 16 waves on one CU; shared memory within the GFX6 LDS of 32 KiB per workgroup
     c.max_cs_threads = 1024u, c.max_cs_size_x = c.max_cs_size_y = 1024u, c.max_cs_size_z = 64u;
-    c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = 0u; // images: not yet
+    c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = kGcnMaxImages;
     c.max_point_size = f32_bits(1.0f);
     c.max_line_width = f32_bits(1.0f);
 }
@@ -2025,9 +2025,102 @@ uint64_t build_sbuf_table(GcnDev* d, const P::State& st, uint32_t mask) {
     return mc;
 }
 
+// Typed buffer format of storage image texels (ac_vtx_format_info, BUF_DATA_FORMAT / BUF_NUM_FORMAT); stores
+// do not swizzle, so only formats in R, G, B, A order
+VtxFmtDesc map_img_fmt(P::PipeFmt f) {
+    using F = P::PipeFmt;
+    const P::FmtInfo& fi = P::fmt_info(f);
+    switch (f) {
+        case F::kR10G10B10A2Unorm: return {9u, kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true}; // 2_10_10_10
+        case F::kR10G10B10A2Uint: return {9u, kGcnBufNumUint, {4u, 5u, 6u, 7u}, true};
+        case F::kR11G11B10Float: return {6u, kGcnBufNumFloat, {4u, 5u, 6u, 1u}, true}; // 10_11_11
+        case F::kB8G8R8A8Unorm: case F::kB8G8R8A8Srgb: case F::kR8G8B8A8Srgb: return {};
+        default: break;
+    }
+    if (fi.compressed || !fi.comps || fi.bytes % fi.comps) return {};
+    const uint32_t cb = fi.bytes / fi.comps;
+    static constexpr uint32_t k8[5] = {0u, kGcnBufFmt8, kGcnBufFmt8_8, 0u, kGcnBufFmt8_8_8_8};
+    static constexpr uint32_t k16[5] = {0u, kGcnBufFmt16, kGcnBufFmt16_16, 0u, kGcnBufFmt16_16_16_16};
+    static constexpr uint32_t k32[5] = {0u, kGcnBufFmt32, kGcnBufFmt32_32, kGcnBufFmt32_32_32, kGcnBufFmt32_32_32_32};
+    const uint32_t df = cb == 1u ? k8[fi.comps] : cb == 2u ? k16[fi.comps] : cb == 4u ? k32[fi.comps] : 0u;
+    uint32_t nf;
+    switch (fi.kind) {
+        case P::kUnorm: nf = kGcnBufNumUnorm; break;
+        case P::kSnorm: nf = kGcnBufNumSnorm; break;
+        case P::kUint: nf = kGcnBufNumUint; break;
+        case P::kSint: nf = kGcnBufNumSint; break;
+        case P::kFloat: nf = cb == 1u ? 0xFFu : kGcnBufNumFloat; break;
+        default: nf = 0xFFu; break;
+    }
+    if (!df || nf == 0xFFu) return {};
+    VtxFmtDesc v{df, nf, {4u, 0u, 0u, 1u}, true};
+    for (uint32_t c = 1u; c < fi.comps; ++c) v.swz[c] = static_cast<uint8_t>(4u + c);
+    return v;
+}
+
+// Image table entry of a bound level, as gpu::sw addresses it (linear layout) or in the colour chain; levels sw
+// leaves inaccessible stay zero (no texel inside); nullptr or the reason the GPU cannot access the texels (val:
+// the format when it is the reason)
+const char* img_entry(const GcnDev* d, const P::Image& im, GcnImgEntry& e, uint32_t& val) {
+    e = {};
+    const P::Texture& t = im.tex;
+    if (!im.bound() || t.samples > 1u || im.level >= t.levels) return nullptr;
+    const VtxFmtDesc f = map_img_fmt(t.fmt);
+    if (!f.valid) return val = pipe_ev(t.fmt), "storage image format";
+    const P::FmtInfo& fi = P::fmt_info(t.fmt);
+    const bool packed = f.data_fmt == 9u || f.data_fmt == 6u;
+    const uint32_t bpp = fi.bytes, align = packed ? 4u : fi.bytes / fi.comps; // whole components
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
+    const uint32_t l = im.level;
+    auto mip = [l](uint32_t v) { return v >> l ? v >> l : 1u; };
+    const uint32_t w = mip(t.width), h = mip(t.height), n = is3d ? mip(t.depth ? t.depth : 1u) : P::view_layers(t);
+    uint64_t off, pitch, slice;
+    if (t.driver_layout) {
+        GcnTexLevel cl;
+        if (!col_chain(t) || !col_chain_level(t, l, is3d ? 0u : t.first_layer, cl)) return "storage image layout";
+        off = cl.off, pitch = uint64_t{cl.pitch_px} * bpp, slice = cl.slice_bytes;
+    } else {
+        off = P::linear_offset(t, l, is3d ? 0u : t.first_layer);
+        slice = P::level_bytes(t.fmt, t.width, t.height, l), pitch = uint64_t{w} * bpp;
+        if (t.pitch && t.levels <= 1u && t.target == abi::PipeTexTarget::k2D && t.pitch >= pitch)
+            slice = uint64_t{t.pitch} * (h - 1u) + pitch, pitch = t.pitch;
+    }
+    if (!n || off > t.mem.size || slice * n > t.mem.size - off) return nullptr;
+    const uint64_t va = t.mem.vram + off;
+    if (slice * n > 0xFFFFFFFFu) return "storage image size";
+    if ((va | pitch | slice) % align) return "storage image alignment";
+    write_vsharp(e.vsharp, d->vram_mc_base + va, 0u, static_cast<uint32_t>(slice * n), f.data_fmt, f.num_fmt, f.swz);
+    e.w = abi::cpu_to_le32(w);
+    e.h = abi::cpu_to_le32(h), e.d = abi::cpu_to_le32(n), e.pitch = abi::cpu_to_le32(static_cast<uint32_t>(pitch));
+    e.slice = abi::cpu_to_le32(static_cast<uint32_t>(slice));
+    uint32_t sh = 0u;
+    while ((1u << sh) < bpp) ++sh;
+    e.shift = abi::cpu_to_le32(sh);
+    e.atomics = abi::cpu_to_le32(t.fmt == P::PipeFmt::kR32Uint || t.fmt == P::PipeFmt::kR32Sint ? 1u : 0u);
+    return nullptr;
+}
+
+// Storage image table of the shader's images (GcnImgEntry each), 0 without images; false: refused
+bool build_img_table(GcnDev* d, const P::State& st, const GcnPipeShader* cs, uint64_t& mc) {
+    mc = 0u;
+    if (!cs->img_count) return true;
+    GcnImgEntry e[kGcnMaxImages];
+    for (uint32_t i = 0u; i < cs->img_count; ++i) {
+        uint32_t val = FbDev::kPipeNoReasonVal;
+        if (const char* why = img_entry(d, st.img[cs->img_units[i]], e[i], val))
+            return no(d, why, val != FbDev::kPipeNoReasonVal ? val : cs->img_units[i]);
+    }
+    volatile uint32_t* t = nullptr;
+    mc = gcn_alloc_vb(d, cs->img_count * kGcnImgEntryBytes, &t);
+    const auto* src = reinterpret_cast<const uint32_t*>(e);
+    for (uint32_t i = 0u; i < cs->img_count * kGcnImgEntryBytes / 4u; ++i) t[i] = src[i];
+    return true;
+}
+
 // One dispatch of a resident compute shader: groups, or (groups null) DISPATCH_INDIRECT of the counts at ng_mc,
 // which the shader reads as its workgroup counts; its writes reach memory before the next command
-bool cs_launch(GcnDev* d, const P::State& st, const GcnPipeShader* cs, const uint32_t* groups, uint64_t ng_mc) {
+bool cs_launch(GcnDev* d, const P::State& st, const GcnPipeShader* cs, const uint32_t* groups, uint64_t ng_mc,
+               uint64_t img_mc = 0u) {
     const uint64_t tex_mc = build_tex_table(d, st, 2u, cs->tex_mask, cs->uses_scratch);
     const uint64_t cb_mc = build_cbuf_table(d, st, 2u, cs->cbuf_mask);
     const uint64_t sb_mc = build_sbuf_table(d, st, cs->sbuf_mask);
@@ -2067,6 +2160,7 @@ bool cs_launch(GcnDev* d, const P::State& st, const GcnPipeShader* cs, const uin
         static_cast<uint32_t>(cb_mc),  static_cast<uint32_t>(cb_mc >> 32),
         static_cast<uint32_t>(sb_mc),  static_cast<uint32_t>(sb_mc >> 32),
         static_cast<uint32_t>(ng_mc),  static_cast<uint32_t>(ng_mc >> 32),
+        static_cast<uint32_t>(img_mc), static_cast<uint32_t>(img_mc >> 32),
     };
     pm4_set_sh_reg_seq(emit, kShComputeUserData0, ud, kGcnCsUserSgprs);
     pm4_set_sh_reg_seq(emit, kShComputeNumThreadX, cs->local_size, 3u);
@@ -2118,13 +2212,15 @@ bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
     if (indirect && !clamp) return false;
     if (cs->uses_scratch && !scratch_ring(d, cs->scratch_lane_bytes)) return no(d, "scratch space", cs->scratch_lane_bytes);
     if (!code_resident(d, cs, clamp) || (clamp && !code_resident(d, clamp, cs))) return no(d, "shader pool full");
+    uint64_t img_mc = 0u;
+    if (!build_img_table(d, st, cs, img_mc)) return false;
     gcn_pipe_flush_rt(d); // rendered targets the shader reads
 
     volatile uint32_t* ng = nullptr;
     const uint64_t ng_mc = gcn_alloc_vb(d, 16u, &ng);
     if (!indirect) {
         for (uint32_t c = 0u; c < 4u; ++c) ng[c] = abi::cpu_to_le32(c < 3u ? dp.groups[c] : 0u);
-        return cs_launch(d, st, cs, dp.groups, ng_mc);
+        return cs_launch(d, st, cs, dp.groups, ng_mc, img_mc);
     }
     // the counts stay on the GPU: an internal dispatch copies them, all 0 when one is above kMaxGroups
     P::State* ms = meta_state(d);
@@ -2132,7 +2228,7 @@ bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
     ms->sbuf[0] = {dp.indirect.vram, 12u};
     ms->sbuf[1] = {ng_mc - d->vram_mc_base, 16u};
     const uint32_t one[3] = {1u, 1u, 1u};
-    return cs_launch(d, *ms, clamp, one, ng_mc) && cs_launch(d, st, cs, nullptr, ng_mc);
+    return cs_launch(d, *ms, clamp, one, ng_mc) && cs_launch(d, st, cs, nullptr, ng_mc, img_mc);
 }
 
 void gcn_pipe_flush_rt(GcnDev* d) {

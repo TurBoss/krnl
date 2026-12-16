@@ -974,9 +974,21 @@ constexpr uint32_t kGcnTexUnits = 8u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
-// counts; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
-constexpr uint32_t kGcnCsUserSgprs = 8u;
+// counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
+constexpr uint32_t kGcnCsUserSgprs = 10u;
 constexpr uint32_t kGcnCsSgprs = kGcnCsUserSgprs + 4u;
+// Storage image table entry: a format V# of the level (OFFEN) and its geometry; 16 entries keep the
+// SI / CIK SMRD dword offsets of all of them below 256
+constexpr uint32_t kGcnMaxImages = 16u, kGcnImgEntryBytes = 48u;
+struct GcnImgEntry {
+    uint32_t vsharp[4];
+    uint32_t w, h, d;     // texels, rows, layers or slices; 0 when unbound
+    uint32_t pitch, slice; // bytes between rows and between layers / slices
+    uint32_t shift;       // log2 of the texel bytes
+    uint32_t atomics;     // 1: 32-bit integer texels take atomics
+    uint32_t pad;
+};
+static_assert(sizeof(GcnImgEntry) == kGcnImgEntryBytes);
 
 struct GcnPipeShader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
@@ -1009,6 +1021,9 @@ struct GcnPipeShader {
     uint32_t local_size[3] = {1u, 1u, 1u};
     uint32_t lds_bytes = 0u;
     uint8_t  tid_comps = 1u;
+    // CS storage images: unit of each image table entry (GcnImgEntry)
+    uint8_t  img_units[kGcnMaxImages] = {};
+    uint32_t img_count = 0u;
 
     // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching: PARAM0..31, SPI_PS_INPUT_CNTL_0..31
     static constexpr uint32_t kMaxParams = 32u;
