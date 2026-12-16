@@ -56,14 +56,23 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - ANISO_POINT / ANISO_BILINEAR filters;
   - ANISO_OVERRIDE on GFX8.
   PipeCaps::max_aniso is 16.
+- **Texture units:** 16 per stage (kGcnTexUnits, the Vulkan minimum). The texture table holds a T#
+  and an S# per unit, then the scratch V#, the stipple V#, the storage buffer V#s and the stipple
+  rows. Every V# stays below the 256-dword SMRD offset limit of SI and CIK.
 - **Vertex textures (kPipeFeatVsTexture):** the VS texture table is at s[4:5]. The VS samples at
   LOD 0 (IMAGE_SAMPLE_LZ); max_vs_units is kPipeMaxUnits.
+- **Colour targets:** up to 8 (CB_COLOR0..7). SPI_SHADER_COL_FORMAT and CB_SHADER_MASK give
+  4 bits per target.
+- **Graphics storage buffers:** VS, GS and FS load from up to 8 read-only storage buffers
+  (max_gfx_storage_bufs). Their V#s are in the stage's texture table. Loads work as in compute;
+  stores and atomics are not compiled. max_storage_range is 2 GiB (32-bit offsets).
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
   components (no 8-bit float). Also the packed 16-bit formats, R10G10B10A2 UNORM / UINT, R11G11B10
-  float (10_11_11), RGB9E5 (5_9_9_9), RGBA8 / BGRA8 sRGB, and BC1-3 (also sRGB) and BC4-5 (UNORM /
-  SNORM). The R32 / R16 / R8 UINT entries also serve the raw plane views of internal depth copies.
+  float (10_11_11), RGB9E5 (5_9_9_9), RGBA8 / BGRA8 sRGB, BC1-3 (also sRGB), BC4-5 (UNORM /
+  SNORM), BC6H (IMG_DATA_FORMAT_BC6; UNORM for unsigned, SNORM for signed half floats, as radeonsi)
+  and BC7 (also sRGB), so features2 has kPipeFeat2TexBptc. The R32 / R16 / R8 UINT entries also serve the raw plane views of internal depth copies.
   96-bit texels are not sampled; draws using them are refused as "texture format".
 - **Views:** view targets and layer ranges go into the T# (BASE_ARRAY / LAST_ARRAY), so the driver
   sets pipe_tex_views. Without it gpu-srv would run such draws, and those with unnormalized
@@ -110,7 +119,7 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - Filter: sampled formats but integer ones.
   - TexBuffer: texel buffer formats.
   - Vertex: the vertex formats above.
-  - No Multisample yet.
+  - Multisample: render formats the texture unit also fetches, CIK / VI only.
 
 ## Stream output
 
@@ -187,26 +196,89 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
 - **Refused by name:** "geometry output size" (a GS lane's vertices reach 16 KiB), "geometry input
   primitive", "geometry rings".
 
-## Multisampling (planned)
+## System memory BOs (GART)
 
-- **Shader side:** done. TXF on k2DMS / k2DMSArray is IMAGE_LOAD with the sample index after x,
-  y (and the layer), which addresses the samples directly without FMASK (radeonsi's no-FMASK
-  path). Other sampling ops on these targets are refused.
-- **Surfaces:** must be 2D (macro) tiled on GFX6-8 (radeonsi si_choose_tiling, addrlib: no
-  linear or 1D MSAA on real hardware). Today the driver has only LINEAR_ALIGNED / GENERAL and
-  1D_TILED_THIN1 (GB_TILE_MODE 0, 8, 9).
-- **Plan, waiting for a GCN board to test on:**
-  - Per-ASIC GB_TILE_MODE (SI) and GB_MACROTILE_MODE (CIK+) entries: PIPE_CONFIG, TILE_SPLIT,
-    bank width / height, number of banks, macro tile aspect. Values from amdgpu's golden tiling
-    tables (gfx_v6/v7/v8 tiling_mode_table_init, Linux sources via t2 dl linux), selected by
-    device ID as gcn_raster_config does.
-  - Pitch, height and base aligned to the macro tile.
-  - CB: NUM_SAMPLES / NUM_FRAGMENTS, COMPRESSION off (no FMASK). DB_Z_INFO NUM_SAMPLES.
-  - PA_SC_AA_CONFIG, DB_EQAA, sample locations (PipeCaps::sample_pos), PA_SC_AA_MASK and
-    DB_ALPHA_TO_MASK.
-  - 2D_MSAA T#s with LAST_LEVEL = log2(samples).
-  - Resolves and copies through pipe_blit_region with TXF draws.
-  - Caps: sample_counts and kPipeFeatTexMs.
+- **Purpose:** gpu-srv's hw_sys_take/hw_sys_give place pipe BOs in system memory once VRAM is
+  full. This matters most on APUs such as Kabini, whose VRAM carve-out is small. The pages come
+  from the server (kShmCreate plus a kDmaAlloc pin per page) and are never mapped by clients.
+- **VM context 0:** a flat page table with one 64-bit PTE per 4 KiB page: bus address |
+  VALID | SYSTEM | SNOOPED | READABLE | WRITEABLE (0x67). The registers are those of gmc_v6/7/8:
+  - MC_VM_MX_L1_TLB_CNTL: SYSTEM_ACCESS_MODE 3, so the system aperture (VRAM) stays physical.
+  - VM_L2_CNTL/2/3, plus VM_L2_CNTL4 on VI.
+  - PAGE_TABLE_START/END/BASE.
+  - Range, valid, read and write faults go to a dummy system page.
+  - Every PTE change is followed by an HDP flush and VM_INVALIDATE_REQUEST bit 0.
+- **Placement:** the range starts at the first 2 MiB boundary past the FB location and the system
+  aperture, and moves past an enabled AGP window. Offsets are relative to the VRAM base, like
+  VRAM offsets, so T#, V#, CB, DB and CP DMA addresses need no special case.
+- **Size:** half the system RAM (gpu-srv's sys_limit), but at most 8 times the VRAM, so the PTEs
+  take at most 1/64 of it. The table sits at the top of gpu-srv's VRAM and lowers vram_bytes.
+- **CPU access:** gcn_mem_cpu() resolves both VRAM and system maps for buffer writes, colour chain
+  rows, realigned linear textures and depth blit rows. CP DMA copies accept both kinds of memory.
+- **Declined:** without an FB location, when the system aperture does not cover VRAM, or past
+  the 40-bit MC address space. The reason is logged and no hooks are set.
+- **Earlier bug, now fixed:** when firmware left the system aperture at zero, the driver opened it
+  in 256 KiB units (`>> 18`, the gfx9 format). It now uses 4 KiB units (`>> 12`).
+
+## Address config and tile modes (CIK / VI)
+
+- **GB_ADDR_CONFIG:** amdgpu's golden value of the chip (Hawaii 0x12011003, the other CIK
+  0x12010001; VI per chip), with ROW_SIZE as amdgpu's gpu_init computes it:
+  - APUs (Kaveri, Kabini, Mullins, Carrizo, Stoney): 2 KiB when one of the DIMM address maps in
+    MC_FUS_DRAM0/1_BANK_ADDR_MAPPING is 11 (8 GiB), else 1 KiB.
+  - Boards: 4 << NOOFCOLS of MC_ARB_RAMCFG KiB, at most 4 KiB.
+  - Kabini used to get 0x02010000 (1 pipe, 1 KiB rows), which the PIPE_CONFIG P2 tables contradict.
+- **GB_TILE_MODE0..31, GB_MACROTILE_MODE0..15:** amdgpu's tiling_mode_table_init values of the
+  chip (gcn_tiling.cc: Bonaire, Hawaii, Kaveri / Kabini / Mullins, Topaz, Fiji, Tonga / Polaris 10,
+  Polaris 11 / 12, Carrizo / Stoney), with the row-size TILE_SPLIT entries from ROW_SIZE. The index
+  semantics are those addrlib and radeonsi assume: 1D depth 5 (kGcnDbTileModeIndex), LINEAR_ALIGNED 8,
+  2D depth 0-4, 2D non-displayable colour 14. The one exception is index 9 (1D displayable in
+  amdgpu's table), which the driver uses as LINEAR_GENERAL for tightly packed textures. Until this
+  change the driver programmed only indices 0 (1D, DISPLAY micro tiling, which the texture unit
+  applies when reading depth surfaces), 8 and 9, and left the rest unset.
+- **DB_DEPTH_INFO:** ARRAY_MODE and PIPE_CONFIG of the tile mode (radeonsi on GFX7+); it was 0.
+  SI keeps DB_Z_INFO / DB_STENCIL_INFO TILE_MODE_INDEX.
+- These three changed together in one commit, so a regression in 1x rendering on hardware can be
+  reverted alone.
+
+## Multisampling (CIK / VI)
+
+Untested on GCN hardware. SI stays at 1 sample ("multisampling on SI") until the CIK path is
+verified.
+
+- **Caps:** sample_counts 1, 2, 4, 8 and kPipeFeatTexMs. The sample locations are the standard
+  ones of gpu::pipe (sample_pos stays zero), programmed in 1/16 pixel for all four pixels of
+  the quad. Centroid priority goes by distance from the pixel centre.
+- **Layout (gcn_ms_layout):** 2D_TILED_THIN1 as addrlib picks it for radeonsi. Colour uses
+  tile index 14; depth uses 1 for 2/4 samples and 2 for 8. Stencil takes the first depth entry
+  whose macro tile mode has the depth's banks, at the depth's pitch and height (one
+  DB_DEPTH_INFO and one DB_DEPTH_SIZE for both planes). Memory order: all layers' colour or
+  depth slices, then the stencil slices. The BO gets the largest base alignment minus 256
+  bytes as slack, and the slices start at the first aligned GPU address in it.
+  tmp/gcn-tiling compares gcn_macro_layout with addrlib over every chip table and row size.
+- **CB:** TILE_MODE_INDEX and FMASK_TILE_MODE_INDEX 14, NUM_SAMPLES and NUM_FRAGMENTS log2,
+  COMPRESSION off. CMASK and FMASK point at the base, with the FMASK tile and slice maxima of
+  the surface, as radeonsi programs surfaces without FMASK.
+- **DB:** DB_DEPTH_INFO with the macro tile mode's bank fields, DB_Z_INFO NUM_SAMPLES and the
+  TILE_SPLIT of each plane's tile mode.
+- **Rasterizer:** with kPipeRsMultisample: PA_SC_MODE_CNTL_0 MSAA_ENABLE, PA_SC_AA_CONFIG
+  (MSAA_NUM_SAMPLES, MAX_SAMPLE_DIST 4/6/7, MSAA_EXPOSED_SAMPLES), PA_SC_LINE_CNTL
+  EXPAND_LINE_WIDTH, PA_SC_AA_MASK from the sample mask, and DB_ALPHA_TO_MASK with radeonsi's
+  dithered offsets. Without the flag, every sample takes the pixel centre's coverage. DB_EQAA
+  carries the targets' sample count either way. These registers are written only when they
+  change (GcnDev::msaa; gcn_emit_static_init resets them). DB_COUNT_CONTROL SAMPLE_RATE is set
+  for samples queries.
+- **Refused:** targets with different sample counts, alpha to one, alpha to coverage with a
+  depth output.
+- **Textures:** 2D_MSAA / 2D_MSAA_ARRAY T#s with the 2D tile index, LAST_LEVEL log2(samples).
+  TXF is IMAGE_LOAD with the sample index last, without FMASK. Internal views of a depth
+  texture's stencil slices use kR8Uint with driver_zs.
+- **Blits (pipe_blit_region):** unscaled only.
+  - Resolves: colour is the average of the samples (kMetaResolve2/4/8); integer colour,
+    depth and stencil take sample 0. Depth only resolves into the DB layout.
+  - One sample into all samples: the usual blit draws, at the pixel centre.
+  - Equal sample counts: one pass per sample through PA_SC_AA_MASK.
+  - Stencil: a zero pass, then the eight bit passes.
 
 ## Queries
 
