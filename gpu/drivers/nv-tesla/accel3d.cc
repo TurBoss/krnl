@@ -642,11 +642,31 @@ uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 Surf2d bo_of(const ZSurf& z) { return {kVmBase + z.key, z.pitch_px * 4, z.pitch_px, z.height, false}; }
 Surf2d zeta_of(const ZSurf& z) { return {kVmZetaBase + z.vram, 0, z.width_al, z.height_al, true}; }
 
+// Copies between the depth BO and its zeta copy. 2D pitch surfaces need 64-byte pitches and 256-byte bases
+// (DATA_ERROR otherwise, Mesa nv50 aligns linear pitches to 64): other BOs copy row by row, each row as a
+// one-row surface at the 256-byte boundary below it.
+bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
+    const Surf2d bo = bo_of(z), zeta = zeta_of(z);
+    if (!(bo.pitch & 63) && !(z.key & 0xff)) {
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        to_bo ? copy2d(pb, bo, zeta, z.pitch_px, z.height) : copy2d(pb, zeta, bo, z.pitch_px, z.height);
+        return true;
+    }
+    for (uint32_t y = 0; y < z.height; ++y) {
+        const uint64_t row = z.key + uint64_t{y} * bo.pitch, base = row & ~uint64_t{0xff};
+        const uint32_t x = static_cast<uint32_t>(row - base) / 4, w = x + z.pitch_px;
+        const Surf2d line{kVmBase + base, align_up(w * 4, 64), w, 1, false};
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        to_bo ? copy_rect(pb, line, zeta, x, 0, 0, y, z.pitch_px, 1) : copy_rect(pb, zeta, line, 0, y, x, 0, z.pitch_px, 1);
+    }
+    return true;
+}
+
 bool zeta_resolve_one(Device& d, ZSurf& z) {
     if (!z.active) return true;
-    Pb pb(d, kCopyWords);
-    if (!pb.ok()) return false;
-    copy2d(pb, bo_of(z), zeta_of(z), z.pitch_px, z.height);
+    if (!zeta_copy(d, z, true)) return false;
     z.active = false;
     z.last_use = next_seq(d);
     return true;
@@ -713,11 +733,7 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
         }
         z = &a.zs[a.zs.size() - 1];
     }
-    if (!z->active && !fill) {
-        Pb pb(d, kCopyWords);
-        if (!pb.ok()) return nullptr;
-        copy2d(pb, zeta_of(*z), bo_of(*z), pitch_px, height);
-    }
+    if (!z->active && !fill && !zeta_copy(d, *z, false)) return nullptr;
     z->active = true;
     z->last_use = next_seq(d);
     return z;

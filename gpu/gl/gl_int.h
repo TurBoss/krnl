@@ -215,6 +215,7 @@ struct GlTexCoordArray {
     GLint       va_uv_sz;
     GLenum      va_uv_type;
     GLsizei     va_uv_stride;
+    GLsizei     va_uv_count; // EXT_vertex_array: static elements given to glTexCoordPointerEXT
 };
 
 struct GlTexUnit : GlTexCoordArray {
@@ -316,6 +317,7 @@ struct GlFbo {
 struct GlTexRt {
     uint32_t tex, level, layer, handle, width, height, gen;
     bool     dirty; // rendered since the last copy to the texture
+    bool     depth; // Z24S8 target of a depth texture
 };
 
 // Framebuffer as rendering and reading resolve it (window or FBO)
@@ -337,6 +339,10 @@ struct SavedAttrib {
     bool tex_en[kMaxTexUnits][kTgtCount];
     uint8_t gen_en[kMaxTexUnits];
     uint64_t misc_caps;
+    // GL_EVAL_BIT
+    uint64_t eval_caps;
+    uint32_t grid1_n, grid2_n[2];
+    float grid1_u[2], grid2_u[2], grid2_v[2];
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
     bool edge_flag;
@@ -411,6 +417,22 @@ struct GlClientArrays {
     GLsizei     va_pos_stride, va_col_stride, va_norm_stride, va_sec_stride, va_fog_stride;
 };
 
+constexpr uint32_t kMaxEvalOrder = 30u;       // GL_MAX_EVAL_ORDER
+constexpr uint32_t kEvalMaps = 9u;            // GL_MAPn_COLOR_4 .. GL_MAPn_VERTEX_4
+// Vertex of a primitive in selection or feedback mode (GL 2.1 sections 5.2, 5.3)
+struct FbVert {
+    float clip[4], eye[4], col[4], tc[4];
+    bool  edge;
+};
+constexpr uint32_t kMaxNameStack = 64u; // GL_MAX_NAME_STACK_DEPTH
+
+// One evaluator map (GL 2.1 section 5.1); uorder 0 is the initial order-1 map over [0, 1]
+struct EvalMap {
+    float           u1, u2, v1, v2;
+    uint32_t        uorder, vorder;
+    DynArray<float> pts; // uorder x vorder control points of k floats, v varying fastest
+};
+
 struct GlContext : GlClientArrays {
     bool      ready;
     abi::IoRing ring;
@@ -474,8 +496,22 @@ struct GlContext : GlClientArrays {
     bool      map_color, map_stencil, unpack_lsb, unpack_swap, pack_swap;
     float     zoom_x, zoom_y;
     DynArray<float> pixel_maps[kPixelMaps]; // GL_PIXEL_MAP_I_TO_I.. A_TO_A; empty is the initial one-entry 0 map
+    EvalMap   eval1[kEvalMaps], eval2[kEvalMaps];
+    uint32_t  grid1_n, grid2_n[2]; // glMapGrid segments
+    float     grid1_u[2], grid2_u[2], grid2_v[2];
     DynArray<GlCompImage> comp_images;      // of all textures
     DynArray<float> accum;                  // window accumulation buffer, RGBA floats bottom-up, allocated on use
+    GLsizei   va_count[5]; // EXT_vertex_array counts: vertex, normal, colour, index, edge flag
+    // Selection and feedback: render mode, client buffers, name stack and the vertices of the open primitive
+    GLenum    render_mode; // 0 is GL_RENDER
+    GLuint*   sel_buf;
+    GLfloat*  fb_buf;
+    uint32_t  sel_size, sel_count, sel_hits, fb_size, fb_count;
+    GLenum    fb_type;
+    bool      sel_hit;
+    float     sel_zmin, sel_zmax;
+    DynArray<GLuint> names;
+    DynArray<FbVert> fb_verts;
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
     uint8_t   clip_plane_mask;
@@ -887,6 +923,10 @@ inline uint32_t active_zs_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.zs
 inline bool active_has_depth(const GlContext& g) { return g.bound_fbo ? g.dfb.depth : g.z_bo != 0u; }
 inline bool active_has_stencil(const GlContext& g) { return g.bound_fbo ? g.dfb.stencil : g.z_bo != 0u && g.z_is_24s8; }
 inline bool active_zs_24s8(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_24s8 : g.z_is_24s8; }
+inline bool read_has_depth(const GlContext& g) { return g.read_fbo ? g.rfb.depth : g.z_bo != 0u; }
+inline bool read_has_stencil(const GlContext& g) {
+    return g.read_fbo ? g.rfb.stencil && g.rfb.zs_24s8 : g.z_bo != 0u && g.z_is_24s8;
+}
 
 inline uint8_t* cs_buf() {
     GlContext& g = ctx();
@@ -898,6 +938,18 @@ bool glsl_init();
 void glsl_shutdown();
 bool glsl_active();
 bool misc_cap_on(GLenum cap); // state of an enable kept in misc_caps
+uint64_t eval_cap_mask();     // misc_caps bits of GL_EVAL_BIT: the maps and GL_AUTO_NORMAL
+int eval_state(GLenum pname, GLfloat* p); // grid and order limit queries, 0 if pname is none of them
+// Selection and feedback (gl_select.cc): primitives between fb_begin and fb_end are reported, not drawn
+bool fb_mode();
+void fb_begin();
+void fb_vertex(float x, float y, float z, float w);
+void fb_end(GLenum mode);
+bool fb_raster(GLenum token); // pixel token at the raster position; true in selection or feedback mode
+void fb_draw(GLenum mode, GLsizei count, GLint first, GLenum type, const uint8_t* indices);
+int select_state(GLenum pname, GLfloat* p);
+GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, float a,
+                       float nx, float ny, float nz, float u0, float v0, float u1, float v1);
 bool ff_pipe_active();
 void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count);
 void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices);
@@ -980,7 +1032,12 @@ GLenum px_error(GLenum format, GLenum type);
 size_t px_bytes(GLenum format, GLenum type);
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false);
+// GL_DEPTH_STENCIL / UNSIGNED_INT_24_8 words with the depth and index transfer operations; depth as 24-bit unorm
+void px_pack_ds(uint32_t d24, uint32_t s, void* dst);
+void px_unpack_ds(const void* src, uint32_t& d24, uint32_t& s);
 GLenum base_internal_format(GLint internalformat);
+// Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images (stored Z24S8)
+inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
 void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out);
 uint32_t px_index(GLenum type, const void* src);

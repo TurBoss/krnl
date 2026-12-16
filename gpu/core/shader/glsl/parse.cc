@@ -29,6 +29,7 @@ struct Parser {
     uint32_t unit_syms = 0, unit_structs = 0; // symbols and structures of earlier compilation units lie below
     bool builtin = false, dead = false, failed = false;
     uint32_t cur_fn = kNone;
+    bool saw_return = false; // the function body being parsed has a return statement
     int loops = 0;
     uint32_t depth = 0;
     static constexpr uint32_t kMaxDepth = 128;
@@ -122,14 +123,16 @@ struct Parser {
         precf.pop();
     }
     bool global() const { return marks.size() <= 2; }
+    // GLSL 1.10 keeps function names apart from variables and types (GLSL 1.20 section 4.2.6 merges them)
+    bool fn_namespace() const { return !sh.es && sh.version == 110; }
     const Ent* lookup(uint32_t name) const {
         for (size_t i = ents.size(); i-- > 0;)
-            if (ents[i].name == name) return &ents[i];
+            if (ents[i].name == name && !(ents[i].kind == kEntFn && fn_namespace())) return &ents[i];
         return nullptr;
     }
     const Ent* lookup_local(uint32_t name) const {
         for (size_t i = ents.size(); i-- > marks.back();)
-            if (ents[i].name == name) return &ents[i];
+            if (ents[i].name == name && !(ents[i].kind == kEntFn && fn_namespace())) return &ents[i];
         return nullptr;
     }
     void declare(uint32_t name, EntKind k, uint32_t id) { ents.push({name, k, id}); }
@@ -215,6 +218,8 @@ struct Parser {
     uint32_t postfix();
     uint32_t primary();
     void call_args(Vec<uint32_t>& args);
+    uint32_t seq_folds = 0; // constant sequences folded so far
+    static constexpr int32_t kBadInt = -0x7fffffff - 1; // const_int() result after a reported error
     int32_t const_int(const char* what);
 
     bool type_start(size_t k = 0) const;
@@ -238,13 +243,15 @@ struct Parser {
     void invariant_stmt();
 
     void run(bool prelude);
+    void resolve_prototypes();
     void finish();
 };
 
 // ---- Expression typing ----
 
 uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
-    const Symbol& s = sh.syms[sid];
+    Symbol& s = sh.syms[sid];
+    s.flags |= kSymUsed;
     if (s.qual == Qual::kConst && s.value != kNone) {
         const uint32_t n = node(NK::kConst, s.type, at, s.value);
         return n;
@@ -485,6 +492,9 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
     }
     if (is_const(idx)) {
         const int32_t v = static_cast<int32_t>(cval(idx));
+        // GLSL 1.10 section 7.6: implicitly sized gl_TexCoord holds at most gl_MaxTextureCoords
+        const Node& b = sh.nodes[base];
+        if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kTexCoord) size = sh.opt.max_texture_coords;
         if (v < 0 || (size && static_cast<uint32_t>(v) >= size)) {
             Str m;
             m << "index " << v << " out of range";
@@ -492,8 +502,8 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             return err_node(at);
         }
     } else {
-        const Node& b = sh.nodes[base];
-        if (bt.array < 0 && !(b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kTexCoord)) {
+        // Also gl_TexCoord: a variable index needs a sized redeclaration (GLSL 1.10 section 7.6)
+        if (bt.array < 0) {
             error_n(idx, "implicitly sized array indexed with a non-constant expression");
             return err_node(at);
         }
@@ -698,7 +708,8 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
         for (uint32_t i = 0; i < bm.n; ++i)
             if (bm.conv_mask & (1u << i)) args[i] = conv(args[i], bm.params[i]);
         const uint32_t n = node(NK::kIntrin, bm.ret, at, kNone, list(args), bm.n, kNone, static_cast<uint8_t>(bm.in));
-        bool all_const = intrin_const_foldable(bm.in);
+        // Built-in calls are constant expressions from GLSL 1.20 and ES 1.00 on (section 5.10)
+        bool all_const = intrin_const_foldable(bm.in) && (sh.es || sh.version >= 120 || builtin);
         for (uint32_t a : args) all_const = all_const && is_const(a);
         if (all_const) return fold(n);
         // pow(x, 0) and pow(1, y) are 1 (pow is undefined where this differs); folding lets constant
@@ -729,6 +740,8 @@ uint32_t Parser::expr() {
         advance();
         const uint32_t r = assignment();
         if (erroneous(l) || erroneous(r)) l = err_node(at);
+        // Desktop GLSL folds a sequence of constants to its last operand (as other compilers); ES 1.00 does not
+        else if (!sh.es && is_const(l) && is_const(r)) l = r, ++seq_folds;
         else l = node(NK::kComma, ty(r), at, l, r);
     }
     return l;
@@ -950,7 +963,7 @@ uint32_t Parser::primary() {
             return ctor(ct, args, t);
         }
         advance();
-        if (is(T::kLParen) && (!e || e->kind == kEntFn)) {
+        if (is(T::kLParen) && (!e || e->kind == kEntFn || fn_namespace())) {
             DepthGuard dg(*this);
             if (!dg.ok) return err_node(t);
             advance();
@@ -975,13 +988,21 @@ uint32_t Parser::primary() {
 
 int32_t Parser::const_int(const char* what) {
     const Token at = cur();
+    const uint32_t seq = seq_folds;
     const uint32_t n = conditional();
-    if (erroneous(n)) return -1;
+    if (erroneous(n)) return kBadInt;
+    // GLSL 1.20 resolves "float a[2, 3]" by making a sequence non-constant for array sizes (as Mesa)
+    if (seq != seq_folds && sh.version >= 120) {
+        Str m;
+        m << what << " cannot use the sequence operator";
+        error(at, m.c_str());
+        return kBadInt;
+    }
     if (!is_const(n) || ty(n) != mk(Base::kInt)) {
         Str m;
         m << what << " must be a constant integer expression";
         error(at, m.c_str());
-        return -1;
+        return kBadInt;
     }
     return static_cast<int32_t>(cval(n));
 }
@@ -1044,7 +1065,7 @@ Type Parser::array_suffix(Type t) {
         return err_type();
     }
     if (n <= 0) {
-        if (n == 0) error(at, "array size must be greater than zero");
+        if (n != kBadInt) error(at, "array size must be greater than zero");
         return err_type();
     }
     t.array = n;
@@ -1067,6 +1088,11 @@ Type Parser::struct_spec() {
         bool prec = false;
         if (qual_start()) error(cur(), "qualifiers are not allowed on structure members");
         const Token mt = cur();
+        size_t k = 0;
+        while (la(k).kind == T::kLowp || la(k).kind == T::kMediump || la(k).kind == T::kHighp) ++k;
+        // GLSL 1.20 and ES 1.00 section 4.1.8 drop the named embedded structures GLSL 1.10 allows
+        if (la(k).kind == T::kStruct && (sh.es || sh.version >= 120))
+            error(la(k), "embedded structure definitions require GLSL 1.10");
         const Type base = parse_type(prec, true);
         if (base.base == Base::kVoid) error(mt, "structure member cannot be void");
         do {
@@ -1100,7 +1126,9 @@ Type Parser::struct_spec() {
         id = static_cast<uint32_t>(sh.structs.size() - 1);
     }
     if (name != kNone) {
-        if (const Ent* e = lookup_local(name); e && !builtin) {
+        bool fn_clash = false; // types still share the function namespace in GLSL 1.10
+        for (size_t i = marks.back(); i < ents.size(); ++i) fn_clash |= ents[i].name == name && ents[i].kind == kEntFn;
+        if (const Ent* e = lookup_local(name); (e || fn_clash) && !builtin) {
             Str m;
             m << "redefinition of '" << sh.names.str(name) << "'";
             error(at, m.c_str());
@@ -1174,6 +1202,7 @@ void Parser::invariant_stmt() {
         const bool out = s.qual == Qual::kVarying;
         if (!out && (s.bi == Bi::kNone || s.bi == Bi::kState || s.bi == Bi::kAttrib))
             error(nm, "only varyings and built-in special variables can be declared invariant");
+        else if (s.flags & kSymUsed) error(nm, "invariant declaration after a use of the variable"); // GLSL 1.20 section 4.6.1
         s.flags |= kSymInvariant;
     } while (accept(T::kComma));
     expect(T::kSemi, "expected ';'");
@@ -1194,7 +1223,9 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         const Ent* e = lookup(nm.val);
         if (e && e->kind == kEntVar && sh.syms[e->id].bi == Bi::kTexCoord && q.q == Qual::kVarying && t.arr() &&
             init == kNone && global()) {
-            if (t.array > 0 && static_cast<uint32_t>(t.array) > sh.opt.max_texture_coords)
+            if (t.elem() != sh.syms[e->id].type.elem())
+                error(nm, "gl_TexCoord can only be redeclared as an array of vec4");
+            else if (t.array > 0 && static_cast<uint32_t>(t.array) > sh.opt.max_texture_coords)
                 error(nm, "gl_TexCoord size exceeds gl_MaxTextureCoords");
             else if (sh.syms[e->id].max_index >= t.array && t.array > 0)
                 error(nm, "gl_TexCoord redeclared smaller than an index already used");
@@ -1209,8 +1240,9 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         Type nt = t;
         if (init != kNone && !erroneous(init) && nt.array < 0 && ty(init).array > 0 && ty(init).elem() == nt.elem())
             nt = ty(init);
-        if (ps && ps->type.array < 0 && ps->qual == q.q && q.q == Qual::kNone && nt.array > 0 &&
+        if (ps && ps->type.array < 0 && ps->qual == q.q && q.q == Qual::kNone && nt.arr() &&
             nt.elem() == ps->type.elem() && !(ps->flags & kSymDynIndex)) {
+            if (nt.array < 0) return kNone; // repeated unsized declaration (as Mesa)
             if (ps->max_index >= nt.array) {
                 error(nm, "array redeclared smaller than an index already used");
                 return kNone;
@@ -1291,8 +1323,23 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                 error(nm, "global variable declared with a different type in another shader of the stage");
                 return kNone;
             }
+            if (qq == Qual::kVarying && (q.centroid != ((ps.flags & kSymCentroid) != 0) ||
+                                         q.invariant != ((ps.flags & kSymInvariant) != 0))) {
+                error(nm, q.centroid != ((ps.flags & kSymCentroid) != 0)
+                              ? "varying declared with mismatched centroid qualifiers in another shader of the stage"
+                              : "varying declared with mismatched invariant qualifiers in another shader of the stage");
+                return kNone;
+            }
             if (init != kNone && (ps.value != kNone || ps.flags & kSymInitialized)) {
-                error(eq, "global variable initialized in more than one shader of the stage");
+                // Repeated initializers must be constant expressions of equal value (GLSL 1.20 section 4.3, 4.20 clarification)
+                uint32_t prev = ps.value;
+                if (prev == kNone)
+                    for (uint32_t d : sh.inits)
+                        if (sh.nodes[d].a == g && is_const(sh.nodes[d].b)) prev = sh.nodes[sh.nodes[d].b].a;
+                bool same = prev != kNone && is_const(init);
+                for (uint32_t k = 0, n = same ? comps(sh, ps.type) : 0; k < n && same; ++k) same = sh.consts[prev + k] == cval(init, k);
+                if (!same) error(eq, "global variable initialized differently or non-constantly in more than one shader of the stage");
+                else declare(nm.val, kEntVar, g);
                 return kNone;
             }
             if (ps.type.array < 0 && t.array > 0) ps.type = t;
@@ -1345,7 +1392,7 @@ void Parser::function(const Type& ret, const Token& name) {
     const char* nm = sh.names.str(name.val);
     if (!builtin && starts_with(nm, "gl_")) error(name, "identifiers starting with 'gl_' are reserved");
     if (sh.es && is_builtin_fn(nm)) error(name, "built-in functions cannot be redefined in GLSL ES");
-    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn) {
+    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn && (e->kind == kEntStruct || !fn_namespace())) {
         Str m;
         m << "'" << nm << "' redeclared as a function";
         error(name, m.c_str());
@@ -1379,6 +1426,8 @@ void Parser::function(const Type& ret, const Token& name) {
         if (is(T::kIdent)) pname = cur().val, advance();
         t = array_suffix(t);
         if (t.array < 0) error(tt, "array parameters must be sized");
+        // GLSL 1.10 section 5.8: arrays are not l-values
+        if (t.arr() && q.q != Qual::kIn && !sh.es && sh.version < 120) error(qt, "arrays cannot be out or inout parameters before GLSL 1.20");
         if ((t.base == Base::kSampler || has_sampler(sh, t)) && q.q != Qual::kIn) error(qt, "sampler parameters must be 'in'");
         check_prec(t, prec, tt);
         Symbol s;
@@ -1408,9 +1457,15 @@ void Parser::function(const Type& ret, const Token& name) {
         if (!same) continue;
         fid = f;
         if (fn.ret != ret) error(name, "function redeclared with a different return type");
-        for (uint32_t i = 0; i < fn.nparams; ++i)
-            if (sh.syms[sh.lists[fn.params + i]].qual != sh.syms[params[i]].qual)
+        // Parameter qualifiers including const must match the prototype (GLSL 1.10 section 6.1)
+        for (uint32_t i = 0; i < fn.nparams; ++i) {
+            const Symbol& a = sh.syms[sh.lists[fn.params + i]];
+            const Symbol& b = sh.syms[params[i]];
+            if (a.qual != b.qual || (a.flags & kSymReadOnly) != (b.flags & kSymReadOnly)) {
                 error(name, "function redeclared with different parameter qualifiers");
+                break;
+            }
+        }
         break;
     }
     const bool body = is(T::kLBrace);
@@ -1426,7 +1481,8 @@ void Parser::function(const Type& ret, const Token& name) {
         if (ret.base != Base::kVoid || ret.arr() || !params.empty()) error(name, "main() must be 'void main()'");
         sh.main = fid;
     }
-    if (!body) {
+    if (!body || cur_fn != kNone) {
+        if (body) error(name, "function definitions are not allowed inside functions");
         expect(T::kSemi, "expected ';' or function body");
         pop_scope();
         return;
@@ -1441,9 +1497,14 @@ void Parser::function(const Type& ret, const Token& name) {
     sh.fns[fid].params = list(params);
     sh.fns[fid].flags |= kFnDefined;
     const uint32_t saved = cur_fn;
-    cur_fn = fid;
+    cur_fn = fid, saw_return = false;
     const uint32_t b = compound(false);
     cur_fn = saved;
+    if (ret.base != Base::kVoid && !saw_return && !builtin) {
+        Str m;
+        m << "function '" << nm << "' has a non-void return type but no return statement";
+        error(name, m.c_str());
+    }
     sh.fns[fid].body = b;
     pop_scope();
 }
@@ -1526,6 +1587,14 @@ uint32_t Parser::simple_or_decl() {
         bool prec = false;
         const Type t = parse_type(prec);
         if (t.err()) return kNone;
+        // GLSL 1.10 accepts function prototypes in function bodies; GLSL 1.20 section 6.1 moves them to global scope
+        if (is(T::kIdent) && la(1).kind == T::kLParen) {
+            if (sh.es || sh.version >= 120) error(at, "function prototypes are only allowed at global scope");
+            const Token name = cur();
+            advance();
+            function(t, name);
+            return kNone;
+        }
         return declaration(q, t, prec, at);
     }
     const uint32_t e = expr();
@@ -1577,6 +1646,10 @@ uint32_t Parser::statement(bool new_scope) {
     switch (at.kind) {
     case T::kLBrace: return compound(new_scope);
     case T::kSemi: advance(); return kNone;
+    case T::kPragma:
+        error(at, "#pragma debug and optimize can only be used outside function definitions");
+        advance();
+        return kNone;
     case T::kPrecision: precision_stmt(); return kNone;
     case T::kIf: {
         advance();
@@ -1658,7 +1731,7 @@ uint32_t Parser::statement(bool new_scope) {
             if (!erroneous(v)) {
                 if (rt.base == Base::kVoid) error(at, "void function cannot return a value");
                 else {
-                    if (can_conv(ty(v), rt)) v = conv(v, rt);
+                    // No implicit conversion applies to return values (GLSL 1.20 section 4.1.10)
                     if (ty(v) != rt) type_error(v, "return type", ty(v), " does not match function return type ", &rt);
                 }
             }
@@ -1666,6 +1739,7 @@ uint32_t Parser::statement(bool new_scope) {
             error(at, "non-void function must return a value");
         }
         expect(T::kSemi, "expected ';' after return");
+        saw_return = true;
         return node(NK::kReturn, mk(Base::kVoid), at, v);
     }
     case T::kReserved:
@@ -1681,6 +1755,7 @@ void Parser::run(bool prelude) {
     p = start;
     dead = false;
     while (!is(T::kEof) && !dead) {
+        if (accept(T::kPragma)) continue;
         if (is(T::kReserved)) {
             syntax("reserved keyword");
             break;
@@ -1689,8 +1764,54 @@ void Parser::run(bool prelude) {
     }
 }
 
+// Calls to a prototype no unit defines bind to the one definition reachable by implicit conversions
+// of its parameters (GLSL 1.20 section 6.1, link-time resolution across compilation units)
+void Parser::resolve_prototypes() {
+    const uint32_t nf = static_cast<uint32_t>(sh.fns.size());
+    Vec<uint32_t> to;
+    to.resize(nf);
+    bool any = false;
+    for (uint32_t f = 0; f < nf; ++f) {
+        to[f] = kNone;
+        const Function& a = sh.fns[f];
+        if (a.body != kNone || !allow_conv()) continue;
+        uint32_t found = kNone, n = 0;
+        for (uint32_t g = 0; g < nf; ++g) {
+            const Function& b = sh.fns[g];
+            if (b.body == kNone || b.name != a.name || b.nparams != a.nparams || b.ret != a.ret) continue;
+            bool ok = true;
+            for (uint32_t i = 0; i < a.nparams && ok; ++i) {
+                const Symbol& pa = sh.syms[sh.lists[a.params + i]];
+                const Symbol& pb = sh.syms[sh.lists[b.params + i]];
+                ok = pa.qual == pb.qual && (pa.type == pb.type || (pa.qual == Qual::kIn && can_conv(pa.type, pb.type)) ||
+                                            (pa.qual == Qual::kOut && can_conv(pb.type, pa.type)));
+            }
+            if (ok) found = g, ++n;
+        }
+        if (n == 1) to[f] = found, any = true;
+    }
+    if (!any) return;
+    for (uint32_t i = 0, nn = static_cast<uint32_t>(sh.nodes.size()); i < nn; ++i) {
+        if (sh.nodes[i].kind != NK::kCall || to[sh.nodes[i].a] == kNone) continue;
+        const uint32_t g = to[sh.nodes[i].a];
+        sh.nodes[i].a = g;
+        for (uint32_t k = 0; k < sh.nodes[i].c; ++k) {
+            const Symbol& pb = sh.syms[sh.lists[sh.fns[g].params + k]];
+            const uint32_t li = sh.nodes[i].b + k;
+            // out parameters convert on write-back in lowering
+            if (pb.qual == Qual::kIn) {
+                const uint32_t c = conv(sh.lists[li], pb.type);
+                sh.lists[li] = c;
+            }
+        }
+    }
+    for (Edge& e : sh.edges)
+        if (to[e.to] != kNone) e.to = to[e.to];
+}
+
 // Recursion detection and transitive global-write flags
 void Parser::finish() {
+    resolve_prototypes();
     const uint32_t nf = static_cast<uint32_t>(sh.fns.size());
     Vec<uint8_t> state;
     state.resize(nf);
