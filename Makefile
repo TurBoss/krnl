@@ -456,6 +456,15 @@ $(USER_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
 
+ifeq ($(ARCH),sparc64)
+LIBUSR_OBJS += $(USER_DIR)/libusr_sparc64_bits.o
+$(LIBC_LIB): $(USER_DIR)/libusr_sparc64_bits.o
+
+$(USER_DIR)/libusr_sparc64_bits.o: user/libusr/sparc64_bits.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+endif
+
 $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@

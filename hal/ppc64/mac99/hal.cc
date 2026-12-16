@@ -395,9 +395,9 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
     if (frame->vector == 0xC00) { // System Call (sc)
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->r[0], frame->r[3], frame->r[4], frame->r[5]);
-            if (caller) caller->r[3] = static_cast<uint64_t>(res);
-            else frame->r[3] = static_cast<uint64_t>(res);
-        } else if (caller) {
+            if (caller && g_current_task == caller) caller->r[3] = static_cast<uint64_t>(res);
+            else if (!caller) frame->r[3] = static_cast<uint64_t>(res);
+        } else if (caller && g_current_task == caller) {
             caller->r[3] = static_cast<uint64_t>(-1);
         }
         if (from_user && g_current_task) *frame = *g_current_task;

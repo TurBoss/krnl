@@ -5349,7 +5349,7 @@ void glint::tex_gen_mips(GlTexture& t) {
 
 void glGenerateMipmap(GLenum target) {
     if (begin_reject()) return;
-    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D && target != GL_TEXTURE_CUBE_MAP) {
+    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D && target != GL_TEXTURE_3D && target != GL_TEXTURE_CUBE_MAP) {
         set_err(GL_INVALID_ENUM);
         return;
     }
@@ -5364,7 +5364,10 @@ void glGenerateMipmap(GLenum target) {
         tex_gen_mips(*tp);
         return tex_changed(*tp);
     }
-    if (!tp || tp->gem_handle == 0u || (tp->width <= 1u && tp->height <= 1u)) return;
+    // Textures of the programmable pipeline only (3D) have no fixed-function BO
+    if (!tp || (!tp->gem_handle && !(g.glsl && tp->pipe_handle)) ||
+        (tp->width <= 1u && tp->height <= 1u && tp->depth <= 1u))
+        return;
     flush_tris();
     tex_resolve(*tp);
     tex_gen_mips(*tp);
@@ -5562,23 +5565,29 @@ void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
     pixels_draw(w, h, format, dtype, buf.data(), false);
 }
 
-void glint::raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* dst) {
+glint::PlainTransfer::PlainTransfer() {
     GlContext& g = ctx();
-    const uint32_t pack[4] = {g.pack_align, g.pack_row_len, g.pack_skip_px, g.pack_skip_rows};
-    float scale[4], bias[4];
+    pack[0] = g.pack_align, pack[1] = g.pack_row_len, pack[2] = g.pack_skip_px, pack[3] = g.pack_skip_rows;
     for (int i = 0; i < 4; ++i) scale[i] = g.px_scale[i], bias[i] = g.px_bias[i];
-    const float dscale = g.depth_scale, dbias = g.depth_bias;
-    const int32_t shift = g.index_shift, offset = g.index_offset;
-    const bool map_c = g.map_color, map_s = g.map_stencil;
+    dscale = g.depth_scale, dbias = g.depth_bias, shift = g.index_shift, offset = g.index_offset;
+    map_c = g.map_color, map_s = g.map_stencil;
     g.map_color = g.map_stencil = false;
     g.pack_align = 4, g.pack_row_len = g.pack_skip_px = g.pack_skip_rows = 0;
     for (int i = 0; i < 4; ++i) g.px_scale[i] = 1.0f, g.px_bias[i] = 0.0f;
     g.depth_scale = 1.0f, g.depth_bias = 0.0f, g.index_shift = g.index_offset = 0;
-    read_pixels(x, y, w, h, format, type, dst);
+}
+
+glint::PlainTransfer::~PlainTransfer() {
+    GlContext& g = ctx();
     g.pack_align = pack[0], g.pack_row_len = pack[1], g.pack_skip_px = pack[2], g.pack_skip_rows = pack[3];
     for (int i = 0; i < 4; ++i) g.px_scale[i] = scale[i], g.px_bias[i] = bias[i];
     g.depth_scale = dscale, g.depth_bias = dbias, g.index_shift = shift, g.index_offset = offset;
     g.map_color = map_c, g.map_stencil = map_s;
+}
+
+void glint::raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* dst) {
+    const PlainTransfer plain;
+    read_pixels(x, y, w, h, format, type, dst);
 }
 
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels) {
