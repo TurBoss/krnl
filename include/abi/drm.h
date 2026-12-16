@@ -433,7 +433,8 @@ struct PipeCaps {
     uint32_t max_texel_buffer; // elements of a kPipeSetTexBuffer texture; 0 = no buffer textures
     uint32_t sample_counts; // supported samples per texel of 2D render targets: bit n (a power of two) for n samples
     uint32_t timer_bits; // bits of PipeQueryType::kTimeElapsed results, 0 when time is not measured
-    uint32_t reserved[7];
+    uint32_t reserved[6];
+    uint32_t max_xfb_components; // kPipeSetStreamOut components per buffer; 0 = not reported
 };
 static_assert(sizeof(PipeCaps) == 128);
 

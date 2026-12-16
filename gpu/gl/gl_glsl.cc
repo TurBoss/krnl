@@ -1254,8 +1254,15 @@ bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stag
     return true;
 }
 
-// Components transform feedback records per vertex, and per varying in separate mode
-constexpr uint32_t kMaxCapComps = abi::kPipeMaxStreamDecls, kMaxCapSepComps = 16;
+// Components transform feedback records per vertex, and per varying in separate mode, within the pipe's limit
+uint32_t max_cap_comps() {
+    const uint32_t m = ctx().pipe_caps.max_xfb_components;
+    return m && m < abi::kPipeMaxStreamDecls ? m : abi::kPipeMaxStreamDecls;
+}
+uint32_t max_cap_sep_comps() {
+    const uint32_t m = ctx().pipe_caps.max_xfb_components;
+    return m && m < 16u ? m : 16u;
+}
 
 void link_program(ProgObj& p) {
     GlslState* st = S();
@@ -1304,7 +1311,7 @@ void link_program(ProgObj& p) {
     Vec<const char*> names;
     for (uint32_t off : p.cap_off) names.push(p.cap_names.data() + off);
     const sl::Capture cap{names.data(), static_cast<uint32_t>(names.size()), p.cap_separate,
-                          p.cap_separate ? kMaxCapSepComps : kMaxCapComps};
+                          p.cap_separate ? max_cap_sep_comps() : max_cap_comps()};
     if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), np, frag.data(), frag.size(), cap)) {
         p.log.clear();
         p.log.append(np.log.data(), np.log.size());
@@ -5084,8 +5091,8 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     }
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
     case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
-    case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = kMaxCapComps; return xfb_ok();
-    case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = kMaxCapSepComps; return xfb_ok();
+    case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = static_cast<GLint>(max_cap_comps()); return xfb_ok();
+    case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = static_cast<GLint>(max_cap_sep_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: *params = sl::kMaxCaptureBuffers; return xfb_ok();
     default: return false;
     }
