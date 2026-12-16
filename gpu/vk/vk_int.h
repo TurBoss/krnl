@@ -75,6 +75,8 @@ struct FormatInfo {
 };
 const FormatInfo& format_info(VkFormat f);
 VkFormatProperties format_props(const Conn& c, VkFormat f);
+bool fmt_cap(const Conn& c, abi::PipeFmt f, uint32_t cap);
+bool stencil_views(const Conn& c);
 // Sample counts of 2D optimal tiling images as attachments and, with sampled, also as textures
 VkSampleCountFlags sample_counts(const Conn& c, bool sampled);
 
@@ -300,7 +302,7 @@ struct Stream {
     Vec<uint32_t> words;
     uint32_t errors = 0; // server-rejected submissions
     bool idle = false;   // the GPU completed all submissions
-    bool lost = false;   // a GPU reset took work of the device: it stays lost
+    bool lost = false;   // a GPU reset took work of the device or the server is gone: it stays lost
     uint32_t losses = 0; // of the process when the device was created (abi::DrmResetStatus)
 };
 
@@ -388,9 +390,9 @@ void cs_data(VkDevice_T& d, abi::GpuCmdOp op, const uint32_t* args, size_t nargs
 bool cs_flush(VkDevice_T& d);
 bool gpu_idle(VkDevice_T& d); // waits until the GPU completed every command; false when it is lost
 bool losses_read(Stream& s); // sets Stream::losses; false when the GPU executes nothing any more
-// After commands that began with `errors`
+// After commands that began with `errors`; the device lives on when the server refused one
 inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
-    return d.cs.lost || d.cs.errors != errors ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    return d.cs.lost ? VK_ERROR_DEVICE_LOST : d.cs.errors != errors ? VK_ERROR_UNKNOWN : VK_SUCCESS;
 }
 uint32_t gem_create(abi::DrmReq& r);
 void gem_close(VkDevice_T& d, uint32_t h);

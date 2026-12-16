@@ -256,7 +256,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysic
     out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
     if (tiling == VK_IMAGE_TILING_OPTIMAL && type == VK_IMAGE_TYPE_2D && !(flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
         !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
-        (ff & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+        (ff & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        fmt_cap(physicalDevice->inst->conn, fi.pipe, abi::kFmtCapMultisample))
         out->sampleCounts = sample_counts(physicalDevice->inst->conn,
                                           usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
     out->maxResourceSize = 256ull * 1024u * 1024u;
@@ -361,8 +362,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxColorAttachments = l.maxFragmentOutputAttachments;
     l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = sample_counts(cn, true);
     l.sampledImageDepthSampleCounts = l.sampledImageColorSampleCounts;
-    l.sampledImageStencilSampleCounts = cn.fmt_caps[static_cast<uint32_t>(abi::PipeFmt::kS8Uint)] & abi::kFmtCapTexture
-                                            ? sample_counts(cn, true) : VK_SAMPLE_COUNT_1_BIT;
+    l.sampledImageStencilSampleCounts = stencil_views(cn) ? sample_counts(cn, true) : VK_SAMPLE_COUNT_1_BIT;
     l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1;
     l.timestampComputeAndGraphics = timestamp_bits(c) ? VK_TRUE : VK_FALSE;

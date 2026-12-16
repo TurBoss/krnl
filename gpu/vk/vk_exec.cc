@@ -40,6 +40,7 @@ bool cs_flush(VkDevice_T& d) {
     abi::DrmResp resp{};
     if (!drm_call(req, &resp)) {
         ++d.cs.errors;
+        d.cs.lost |= !resp.status; // no answer
         return false;
     }
     d.cs.lost |= resp.size != d.cs.losses;
@@ -1529,7 +1530,7 @@ bool queue_pump(VkQueue_T& q) {
                 if (s.next == s.cbs.size()) break;
                 if (void* m = host_alloc(d.a(), sizeof(QueueRun), VK_SYSTEM_ALLOCATION_SCOPE_COMMAND)) q.run = new (m) QueueRun(d);
                 if (!q.run) {
-                    ++d.cs.errors; // the command buffer cannot run
+                    d.cs.lost = true; // the command buffer cannot run
                     ++s.next;
                     continue;
                 }
