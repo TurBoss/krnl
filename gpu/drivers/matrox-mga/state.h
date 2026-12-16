@@ -376,7 +376,7 @@ inline TexRegs texture_regs(const FbDev* dev, const pipe::TexBinding& b, const C
     r.ctl = 0x02000100u | fmt | (w & 0x7ffu) << 9 | clamp | c.ctl;
     r.ctl2 = (g400 ? kTc2Magic : 0u) | kTc2KeyTransDis | (border ? kTc2Border : 0u) | c.ctl2;
 
-    const bool lin = s.min == abi::PipeFilter::kLinear, mag = s.mag == abi::PipeFilter::kLinear;
+    const bool lin = tnl::min_filter(s) == abi::PipeFilter::kLinear, mag = s.mag == abi::PipeFilter::kLinear;
     const uint32_t min = !mip ? (lin ? 2u : 0u) : s.mip == abi::PipeMipFilter::kNearest ? (lin ? 0xau : 8u) : lin ? 0xcu : 9u;
     const uint32_t maps = last - first;
     // magnification starts at a LOD of 0.5 instead of 0 as GL has it for this pair of filters

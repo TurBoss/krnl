@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
     open_gpu(kI915), test_env(20);
     for (int chip = 0; chip < kChips; ++chip) {
         open_gpu(static_cast<Chip>(chip));
-        test_status_page(), test_state_cache(), test_notes(), test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds);
+        test_status_page(), test_state_cache(), test_notes(), test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }
     printf("I915 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
