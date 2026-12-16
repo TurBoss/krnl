@@ -136,7 +136,7 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
         return false;
     for (uint32_t s = 0; s < P::kStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u)
-            if (st.tex[s][u].bound() && (u >= eu::kMaxTexUnits || !tex_supported(d, st.tex[s][u].tex))) return false;
+            if (st.tex[s][u].bound() && !tex_supported(d, st.tex[s][u].tex)) return false;
     return true;
 }
 
@@ -247,7 +247,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     XeQuery* q = st.count_samples ? d.r3d->query : nullptr;
     if (q) s->count = true, s->count_begin = q->counted ? 0 : q->open.gtt, s->count_end = q->open.gtt + 8;
     ok = ok && emit_draw(d, b, *s) && render_submit(d, b);
-    if (ok && q) q->counted = true, q->open.seqno = d.rcs->seqno;
+    if (ok && q) q->counted = true, q->open.seqno = request_seqno(*d.rcs);
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
             if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem);
@@ -273,14 +273,13 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     if (c.mask & abi::kPipeClearColor)
         for (uint32_t i = 0; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
-            const P::FmtInfo& fi = P::fmt_info(s.fmt);
             const uint8_t m = nomask ? 0xf : st.blend[i].color_mask & 0xf;
-            // integer targets are not cleared, like the software pipe
-            if (!s.valid() || !m || fi.kind == P::kUint || fi.kind == P::kSint) continue;
+            if (!s.valid() || !m) continue;
             const P::Rect r = clear_rect(st, s.width, s.height);
             if (!r.w || !r.h) continue;
             uint32_t bits[4];
-            __builtin_memcpy(bits, c.color, sizeof(bits));
+            if (P::fmt_is_integer(s.fmt)) __builtin_memcpy(bits, c.color_bits, sizeof(bits));
+            else __builtin_memcpy(bits, c.color, sizeof(bits));
             if (!before_gpu_write(d, s.mem) || !rect_clear_color(d, rt_surf(d, s), r, bits, m)) return false;
             shadows_gpu_wrote(d, s.mem);
         }
@@ -310,15 +309,51 @@ bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Su
     return true;
 }
 
-bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+               uint32_t fg, uint32_t bg, const uint8_t* bits, size_t len) {
     Device& d = dev(self);
-    if (dst > d.scanout.size || bytes > d.scanout.size - dst) return false;
-    const P::Mem m{dst, bytes};
-    if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
-    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + dst);
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t i = 0; i < bytes; ++i) p[i] = s[i];
+    constexpr uint32_t kMaxSize = 16384; // render target limit
+    if (!d.r3d || !d.r3d->ok || !bits || !w || !h || !pitch_px || pitch_px > kMaxSize || (dst_off & 3)) return false;
+    if (x > pitch_px || w > pitch_px - x || y > kMaxSize || h > kMaxSize - y || (uint64_t{w} + 7) / 8 * h > len) return false;
+    const uint32_t pitch = pitch_px * 4;
+    const uint64_t first = dst_off + uint64_t{y} * pitch, bytes = uint64_t{h} * pitch;
+    if (first > d.scanout.size || bytes > d.scanout.size - first) return false;
+    const P::Mem m{first, bytes};
+    HwSurf s;
+    s.addr = d.scanout.gtt + first, s.format = fmt_uint_alias(4), s.integer = true;
+    s.width = pitch_px, s.height = h, s.pitch = pitch;
+    if (!before_gpu_write(d, m) || !rect_mono(d, s, P::Rect{x, 0, w, h}, fg & 0xffffff, bg & 0xffffff, bits)) return false;
+    shadows_gpu_wrote(d, m);
     return true;
+}
+
+// Writes in order with the draws, without waiting for them: the data travels in the batch.
+bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
+    constexpr uint64_t kMaxStore = 16 * 1024; // the command streamer stores slower than a draw copies
+    Device& d = dev(self);
+    if (!row || !rows) return true;
+    if (pitch < row && rows > 1) return false;
+    const uint64_t span = pitch * (rows - 1) + row;
+    if (dst > d.scanout.size || span > d.scanout.size - dst) return false;
+    const P::Mem m{dst, span};
+    const auto* s = static_cast<const uint8_t*>(data);
+    if (!d.r3d || !d.r3d->ok || !d.rcs->ok) {
+        if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
+        for (uint32_t r = 0; r < rows; ++r) cpu_write(cpu_ptr(d, d.scanout.lmem + dst + r * pitch), s + size_t{r} * row, row);
+        return true;
+    }
+    if (!before_gpu_write(d, m)) return false;
+    const uint64_t va = d.scanout.gtt + dst;
+    Batch b;
+    const bool store = !((dst | pitch | row) & 3) && uint64_t{row} * rows <= kMaxStore;
+    if (store ? !emit_store(b, va, pitch, s, row, rows) || !render_submit(d, b) : !rect_upload(d, va, pitch, s, row, rows))
+        return false;
+    shadows_gpu_wrote(d, m);
+    return true;
+}
+
+bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+    return write_rows_hook(self, dst, bytes, data, bytes, 1);
 }
 
 bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
@@ -332,6 +367,11 @@ bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 bool sync_read_hook(FbDev* self, uint32_t vram_off, uint32_t, uint32_t, uint32_t, uint32_t) {
     Device& d = dev(self);
     return before_cpu_access(d, P::Mem{vram_off, 1}, false) && gpu_idle(d);
+}
+
+void flush_hook(FbDev* self) {
+    Device& d = dev(self);
+    if (d.rcs && d.rcs->ok) (void)request_flush(*d.rcs);
 }
 
 void wait_idle_hook(FbDev* self) {
@@ -353,9 +393,13 @@ void render_hook(Device& d) {
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook;
-    b.pipe_write = write_hook;
+    b.pipe_write = write_hook, b.pipe_write_rows = write_rows_hook;
     b.pipe_copy = copy_hook;
+    // linear surfaces take any multiple of the element size; every batch invalidates the read caches
+    b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true, b.pipe_tex_views = true;
+    b.hw_blit_mono1bpp = mono_hook;
     query_hook(d);
+    b.hw_flush = flush_hook;
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
 }

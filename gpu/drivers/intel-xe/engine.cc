@@ -4,6 +4,7 @@
 
 #include "gt.h"
 #include "regs.h"
+#include "xe_genxml.h"
 #include "xe_tables.h"
 #include "core/mem.h"
 
@@ -36,6 +37,7 @@ constexpr uint32_t kRenderClass = 0, kCopyClass = 3;
 
 // gen12_pte_encode() with PAT index 3 (uncached), gen8_pde_encode() (L/gt/gen8_ppgtt.c:19-86).
 constexpr uint64_t kPteP = 1, kPteRw = 2, kPtePat3 = 1u << 3 | 1u << 4, kPteLm = 1u << 11;
+constexpr uint64_t kPdePs2M = 1u << 7; // GEN8_PDE_PS_2M
 constexpr uint64_t kAddrMask = 0x0000fffffffff000ull;
 
 void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -59,8 +61,8 @@ void wr_entry(Device& d, const Mem& table, uint32_t idx, uint64_t v) {
     put(p + 1, static_cast<uint32_t>(v >> 32));
 }
 
-// Walk and populate PML4 -> PDP -> PD -> PT for one 4 KiB page; pte 0 clears.
-bool set_pte(Device& d, uint64_t va, uint64_t pte) {
+// Walk and populate PML4 -> PDP -> PD -> PT for one 4 KiB page, or down to the PD for a 2 MiB one; pte 0 clears.
+bool set_pte(Device& d, uint64_t va, uint64_t pte, bool big) {
     Ppgtt& g = *d.ppgtt;
     const uint32_t i4 = va >> 39 & 511, i3 = va >> 30 & 511, i2 = va >> 21 & 511, i1 = va >> 12 & 511;
     PpgttPdp*& pdp = g.pdp[i4];
@@ -76,6 +78,10 @@ bool set_pte(Device& d, uint64_t va, uint64_t pte) {
         wr_entry(d, pdp->mem, i3, pd->mem.lmem | kPteRw | kPteP);
     }
     Mem& pt = pd->pt[i2];
+    if (big) { // a table from earlier small pages of this range comes back when the large one goes
+        wr_entry(d, pd->mem, i2, pte ? pte | kPdePs2M : pt ? pt.lmem | kPteRw | kPteP : 0);
+        return true;
+    }
     if (!pt) {
         if (!pte) return true;
         if (!(pt = table_page(d))) return false;
@@ -90,15 +96,23 @@ void tlb_invalidate_all(Device& d) {
     if (d.rcs && d.rcs->ok) engine_tlb_invalidate(*d.rcs);
 }
 
+// Size of the page that maps offset off of m: 2 MiB wherever both addresses and the rest allow it.
+uint64_t page_at(const Mem& m, uint64_t off) {
+    return ((m.gtt + off) | (m.lmem + off)) & (kBigPage - 1) || m.size - off < kBigPage ? kPage : kBigPage;
+}
+
 bool ppgtt_map(Device& d, const Mem& m) {
-    for (uint64_t off = 0; off < m.size; off += kPage)
-        if (!set_pte(d, m.gtt + off, ((m.lmem + off) & kAddrMask) | kPteLm | kPtePat3 | kPteRw | kPteP)) return false;
+    for (uint64_t off = 0, n; off < m.size; off += n) {
+        n = page_at(m, off);
+        const uint64_t pte = ((m.lmem + off) & kAddrMask) | kPteLm | kPtePat3 | kPteRw | kPteP;
+        if (!set_pte(d, m.gtt + off, pte, n == kBigPage)) return false;
+    }
     tlb_invalidate_all(d);
     return true;
 }
 
 void ppgtt_unmap(Device& d, const Mem& m) {
-    for (uint64_t off = 0; off < m.size; off += kPage) (void)set_pte(d, m.gtt + off, 0);
+    for (uint64_t off = 0, n; off < m.size; off += n) n = page_at(m, off), (void)set_pte(d, m.gtt + off, 0, n == kBigPage);
     tlb_invalidate_all(d);
 }
 
@@ -144,7 +158,8 @@ void csb_process(Engine& e) {
 
 // Requests stay below half the ring; entering a half waits for the last request of its previous lap.
 bool ring_enter(Engine& e, uint32_t half) {
-    if (!(e.touched & 1u << half) && e.half_seqno[half] && !engine_wait(e, e.half_seqno[half])) return false;
+    if (half != e.half && e.half_seqno[half] && !engine_wait(e, e.half_seqno[half])) return false;
+    e.half = half;
     e.touched |= 1u << half;
     return true;
 }
@@ -266,7 +281,26 @@ void engine_tlb_invalidate(Engine& e) {
     if (!d.wait(e.tlb_inv, 1, 0, 4000)) d.log(e.name, ~0ull, ": TLB invalidation timeout");
 }
 
-bool seqno_passed(Engine& e, uint32_t s) { return static_cast<int32_t>(ld(hws(e) + kHwsSeqno) - s) >= 0; }
+// Scattered pages at consecutive PPGTT addresses, snooped (write-back PAT entry 0 without the LMEM bit)
+bool sysmem_alloc(Device& d, SysMem& m, uint64_t size) {
+    const uint32_t pages = static_cast<uint32_t>((size + kPage - 1) / kPage);
+    gpu::Vec<uint64_t> bus;
+    if (!d.ppgtt || !pages || !bus.resize(pages)) return false;
+    const uint64_t gtt = d.ggtt_heap.alloc(uint64_t{pages} * kPage, kPage); // unique in both address spaces
+    uint8_t* cpu = gtt ? d.sys.dma_alloc(pages, bus.data()) : nullptr;
+    bool ok = cpu != nullptr;
+    for (uint32_t i = 0; ok && i < pages; ++i)
+        ok = !(bus[i] & ~kAddrMask) && set_pte(d, gtt + i * kPage, bus[i] | kPteRw | kPteP, false);
+    tlb_invalidate_all(d);
+    if (ok) m.cpu = cpu, m.gtt = gtt, m.size = uint64_t{pages} * kPage;
+    return ok;
+}
+
+bool seqno_passed(Engine& e, uint32_t s) {
+    if (static_cast<int32_t>(e.done - s) >= 0) return true;
+    e.done = ld(hws(e) + kHwsSeqno);
+    return static_cast<int32_t>(e.done - s) >= 0;
+}
 
 void engine_dump(Engine& e) {
     Device& d = *e.d;
@@ -279,14 +313,21 @@ void engine_dump(Engine& e) {
 }
 
 bool engine_wait(Engine& e, uint32_t s) {
-    if (e.d->wait_for([&] { return seqno_passed(e, s); }, 2000000)) return true;
+    if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return false;
+    // the limit applies to a single request: it starts again whenever one completes
+    for (uint32_t last;;) {
+        if (seqno_passed(e, s)) return true;
+        last = e.done;
+        if (e.d->wait_for([&] { return seqno_passed(e, s); }, 2000000)) return true;
+        if (e.done == last) break;
+    }
     e.d->log(e.name, ~0ull, ": timeout waiting for seqno ", s);
     engine_dump(e);
     e.ok = false;
     return false;
 }
 
-bool engine_idle(Engine& e) { return !e.seqno || engine_wait(e, e.seqno); }
+bool engine_idle(Engine& e) { return request_flush(e) && (!e.seqno || engine_wait(e, e.seqno)); }
 
 void ring_emit(Engine& e, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(cpu_ptr(*e.d, e.ring.lmem + e.tail)) = abi::cpu_to_le32(v);
@@ -360,7 +401,59 @@ bool request_end(Engine& e) {
     return submit(e);
 }
 
+bool request_flush(Engine& e) {
+    if (!e.open) return true;
+    e.open = 0;
+    return request_end(e);
+}
+
+// The first batch reserves ring space for a full request, so that later ones never wait for their own request.
+bool request_batch(Engine& e, uint64_t va) {
+    constexpr uint32_t kMaxBatches = 32, kDwords = 4;
+    if (!e.open) {
+        if (!ring_begin(e, kMaxBatches * kDwords + request_overhead(e))) return false;
+        emit_request_start(e);
+    }
+    gx::MI_BATCH_BUFFER_START bbs;
+    bbs.AddressSpaceIndicator = gx::MI_BATCH_BUFFER_START::ASI_PPGTT;
+    bbs.BatchBufferStartAddress = va;
+    uint32_t w[gx::MI_BATCH_BUFFER_START::kLength];
+    static_assert(gx::MI_BATCH_BUFFER_START::kLength < kDwords);
+    bbs.pack(w);
+    for (uint32_t x : w) ring_emit(e, x);
+    ring_emit(e, kMiNoop);
+    return ++e.open < kMaxBatches || request_flush(e);
+}
+
 uint32_t request_overhead(const Engine& e) { return e.kind == EngineKind::kRender ? 6 + 6 + 4 + 12 + 4 : 6 + 4 + 8 + 4; }
+
+// Current clock in MHz (GEN12_RPSTAT1) and what holds it below the request (GT0_PERF_LIMIT_REASONS: 0-1 thermal,
+// 5 average thermal limit, 6-7 voltage regulator, 8, 10, 11 power limits).
+void gt_status(FbDev* self, gpu::Vec<char>& out) {
+    constexpr uint32_t kRpStat1 = 0x1381b4, kPerfLimitReasons = 0x1381a8, kReasonMask = 0xde3;
+    Device& d = dev(self);
+    char m[64];
+    size_t n = usr::append_str(m, 0, " gt_mhz=");
+    n = usr::append_uint(m, n, (d.rd(kRpStat1) >> 11 & 0x1ff) * 50 / 3);
+    n = usr::append_str(m, n, " gt_limits=");
+    n = usr::append_uint(m, n, d.rd(kPerfLimitReasons) & kReasonMask);
+    (void)out.append(m, n);
+}
+
+// Without a request the GT stays at the firmware's boot clock. The limits are in units of 50 MHz, requests and the
+// current clock in thirds of it (__gen6_rps_get_freq_caps(), gen6_rps_set(), intel_rps_get_cagf()).
+void gt_set_max_clock(Device& d) {
+    constexpr uint32_t kRpnSwReq = 0xa008, kRpStat1 = 0x1381b4, kRpStateCap = 0x145998, kUnitsPerCap = 3;
+    const uint32_t cap = d.rd(kRpStateCap), max = cap & 0xff, min = cap >> 16 & 0xff;
+    auto mhz = [](uint32_t units) { return units * 50 / kUnitsPerCap; };
+    auto current = [&] { return d.rd(kRpStat1) >> 11 & 0x1ff; };
+    const uint32_t before = current();
+    if (!max) return d.log("gt: no clock limits reported, keeping MHz ", mhz(before));
+    d.wr(kRpnSwReq, max * kUnitsPerCap << 23);
+    (void)d.wait_for([&] { return current() >= max * kUnitsPerCap; }, 10000);
+    d.log("gt: clock range MHz ", min * 50, " to ", max * 50);
+    d.log("gt: clock MHz ", mhz(before), " raised to ", mhz(current()));
+}
 
 // GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS (intel_mocs.c:615-684) and the PPGTT.
 bool gt_init(Device& d) {
@@ -377,6 +470,8 @@ bool gt_init(Device& d) {
     if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->pml4 = table_page(d))) return d.fail("gt: PPGTT allocation failed");
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
+    gt_set_max_clock(d);
+    d.base.hw_status = gt_status;
     d.on_map = on_map;
     d.on_unmap = on_unmap;
     return true;

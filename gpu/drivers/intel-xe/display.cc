@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "display.h"
+#include "render.h"
 #include "core/mem.h"
 
 namespace fb::xe {
@@ -11,6 +12,7 @@ namespace {
 
 using namespace reg;
 
+constexpr uint32_t kScanoutAlign = 256 * 1024; // linear planes (skl_plane_min_alignment)
 constexpr uint32_t kCursorBytes = 64 * 64 * 4;
 constexpr uint32_t kHdmiMaxTmds = 340000; // no SCDC scrambling, so TMDS character rates above 340 MHz are not used
 constexpr uint32_t kDviMaxTmds = 165000;  // hdmi_port_clock_limit() for sinks without an HDMI block
@@ -87,7 +89,8 @@ bool set_mode_hook(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
 
 bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
     Device& d = dev(self);
-    if (static_cast<uint64_t>(vram_off) + d.base.fb_bytes > d.scanout.size) return false;
+    if (static_cast<uint64_t>(vram_off) + d.base.fb_bytes > d.scanout.size || vram_off % kScanoutAlign) return false;
+    if (!gpu_idle(d)) return false; // the picture must be complete before the plane shows it
     return plane_flip(d, d.scanout.gtt + vram_off, vsync);
 }
 
@@ -144,6 +147,7 @@ void display_hook(Device& d) {
     FbDev& b = d.base;
     b.hw_set_mode = set_mode_hook;
     b.hw_set_scanout = set_scanout_hook;
+    b.scanout_align = kScanoutAlign;
     if (d.disp && d.disp->active && d.disp->active->edid.valid && !d.disp->active->edid.raw.empty()) {
         b.edid_data = d.disp->active->edid.raw.data();
         b.edid_len  = d.disp->active->edid.raw.size();

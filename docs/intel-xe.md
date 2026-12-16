@@ -238,14 +238,20 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     `MI_ARB_ON_OFF` and `MI_ARB_CHECK` (`gen12_emit_fini_breadcrumb_xcs`), with the tail 8-byte aligned.
   - `hw_wait_idle` polls the seqno. A 2 s timeout logs HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS and disables the
     blitter; the hooks then return false and gpu-srv uses the CPU.
-- **Ring:** 64 KiB. As in i915, a request stays below half the ring. Entering a ring half waits for the last
-  request that used it on the previous lap. The wrap is padded with `MI_NOOP`.
+- **Ring:** 64 KiB. As in i915, a request stays below half the ring. Only moving to the other ring half waits, for the
+  last request that used it. The wrap is padded with `MI_NOOP`.
 - **PPGTT mirror:** `d.on_map`/`d.on_unmap` mirror every GGTT mapping. A change while the engine runs is
   followed by `GEN12_BLT_TLB_INV_CR` + the Wa_2207587034 OA TLB invalidation (`L/gt/intel_tlb.c`).
 - **Commands** (gen12 `XY_*` commands are not in Mesa genxml (`M/genxml/gen60.xml:15-17`), so the layout
   follows i915 `intel_migrate.c` and the gen5 `XY_COLOR_BLT` layout in `M/genxml/gen50.xml:575-596`):
   - `XY_FAST_COPY_BLT` (0x42, 10 dwords, 32 bpp linear).
   - `XY_COLOR_BLT` (0x50, 7 dwords, 32 bpp, ROP 0xf0, RGBA write mask).
+  - `XY_BLOCK_COPY_BLT` (0x41, 12 dwords) and `XY_FAST_COLOR_BLT` (0x44, 11 dwords) for 8 and 16 bpp. Both are in
+    `M/genxml/gen120.xml`, and blorp emits them on Gfx12.0. MOCS index 1 for source and destination
+    (`M/isl/isl.c`, DG1). Their own self-test clears `blt_narrow` on a mismatch; 32 bpp is not affected by that.
+  - Mono expansion and text: no source gives a Gfx12 layout. i915 has only the pre-Gen8 `XY_MONO_SRC_COPY_IMM_BLT`,
+    gvt lists `XY_TEXT_BLT` and `XY_TEXT_IMMEDIATE_BLT` by opcode for Gen8/9, and genxml stops at gen5. They are not
+    used; text runs on the RCS.
 - **Constraints:**
   - Surface bases must be 64-byte aligned: xe's migrate code rejects other `XY_FAST_COPY_BLT` addresses on
     parts without `MEM_COPY` (`XE/xe_migrate.c:2238-2241`).
@@ -259,8 +265,13 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - `hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle` (replaced by the 3D one when the RCS is up).
   - `blt_copy_linear` (used by `pipe_copy`): rows of 16 KiB, with a CPU fallback for unaligned or overlapping
     ranges.
-  - `blt_blit` (tried first by `pipe_blit`): 1:1 copies between linear surfaces of the same 4-byte format.
-  - Mono expansion stays in software.
+  - `hw_fill_area`, `hw_copy_area`: 1, 2 and 4 byte pixels with independent pitches. gpu-srv passes packed 24 bpp
+    copies as bytes with three times the width.
+  - `blt_blit` (tried first by `pipe_blit`): 1:1 copies between linear surfaces of the same 1, 2 or 4 byte format.
+  - `hw_blit_mono1bpp` (`render_rect.cc`, installed with the 3D hooks): one rectangle draw into an `R32_UINT` view of
+    the target. The glyph rows are 32-bit words in a constant buffer of the batch, and the fragment shader selects
+    the raw foreground or background word by the bit. Taller text is split into bands of 4092 words.
+  - Fills and copies resolve and invalidate the render engine's shadows in the rows they touch.
   - Every BCS submission first waits for outstanding RCS work (`engine_order`), and the other way round, so
     the two engines never access a surface concurrently.
 - **Bring-up:** the first request loads `BLIT_CCTL` by LRI. A fill+copy self-test in the pool tail is then
@@ -284,18 +295,50 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   6. A `PIPE_CONTROL` post-sync write self-test.
 - **Requests:** the gen12 RCS invalidate and fini breadcrumbs (`gen12_emit_flush_rcs`,
   `gen12_emit_fini_breadcrumb_rcs`).
+- **GT clock** (`gt_set_max_clock`): without a request the GT stays at its 200 MHz boot clock. The driver requests RP0
+  from `RP_STATE_CAP` (0x145998) in `RPNSWREQ` (0xa008) and logs the clock of 0x1381b4.
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
   runs in software.
 
-### Gen12 EU encoder and SWSB (`eu/encode.cc`, `eu/swsb.cc`)
+### EU instruction set and SWSB (`eu/gen.cc`, `eu/encode.cc`, `eu/flow.cc`, `eu/swsb.cc`)
 
-- 128-bit Gen12 instructions in the Mesa `brw_inst.h` gfx12 layout: 1-, 2- and 3-source forms, SEND with
-  split descriptors, and structured flow (`IF/ELSE/ENDIF/DO/WHILE/BREAK/CONT`) with JIP/UIP patching as in
-  `brw_eu_emit.c`.
-- **SWSB:** a port of Mesa's `brw_fs_scoreboard.cpp` for the single in-order pipe of Gfx12.0:
-  - RegDist for in-order dependencies;
-  - round-robin SBIDs for SEND and MATH;
-  - propagation across the CFG and `SYNC.NOP` insertion.
+- **Generation table (`gen.cc`):** `struct Gen` describes one hardware generation as data: field positions,
+  opcode numbers and instruction forms, type codes, GRF size and count, branch units, scoreboard and flow
+  model. Rows exist for Gfx4 to Gfx12.5 and Xe2; a newer generation lists only what differs from its parent.
+- **Codec (`encode.cc`):** one description of each instruction form both encodes and decodes, so
+  `decode(encode(i))` checks every field in both directions. It covers all opcodes of the generation, the
+  B..UQ, HF, F, DF, V, UV and VF operand types, regions, align16, indirect addressing including `VxH`, flags and
+  predication, accumulator and channel group controls, SIMD1 to SIMD32, 3-source align1 and align16, DPAS,
+  BFN, SEND and SENDS with immediate or a0 descriptors, and SYNC.
+- **Flow control (`flow.cc`):** `assemble()` resolves structured blocks, HALT, and label branches (JMPI, BRD,
+  BRC, CALL, GOTO, JOIN) to the targets and units of the generation. CALLA takes an absolute address.
+- **Scoreboard CFG:** HALT and label branches get edges to every place control can arrive, which is
+  conservative.
+- **Verified against Mesa** (host, `tmp/eu-isa/isa_test`): 4000 random instructions for every opcode of Gfx9,
+  Gfx11, Gfx12, Gfx12.5 and Xe2 compared bit for bit with Mesa 27's `gen_encode`, plus the round trip
+  (1240000 checks). Deliberate exceptions, all masked in the test and commented there:
+  - CALL, CALLA and RET before Gfx12 follow the operand rules of Intel's IGA assembler, not Mesa, which
+    never emits them;
+  - the Gfx12.5 long pipe annotation uses 0x50 as in Mesa 21.3.9. Mesa 27 writes 0x20, which its own decoder
+    does not read back.
+- **Gfx4 to Gfx8** (`tmp/eu-isa/elk_test`): 4000 random instructions per opcode against elk's field setters, all
+  8510 instructions of `elk/tests/gen*/*.expected`, and 7000 random structured programs against elk's branch
+  patching (1499510 checks). elk has no encodings to compare for `JOIN`, nor for CALL, RET, BRD, BRC and GOTO
+  beyond the target fields. The Gfx4 and Gfx5 mask stack opcodes (MSAVE, MREST, PUSH, POP) and Gfx6 FORK and
+  CASE are not described: the references only give their numbers.
+- **HALT** (`tmp/eu-isa/flow_test`): 6000 structured programs on Gfx9, Gfx11 and Gfx12 equal Mesa 21.3.9, whose
+  rule that every channel must reach one final HALT applies to callers of `assemble()` too.
+- **SWSB (`swsb.cc`):** `lower_scoreboard()` after Mesa's `brw_fs_scoreboard.cpp` and `brw_lower_scoreboard.cpp`:
+  - RegDist for in-order dependencies: one pipe on Gfx12.0, float, integer and long pipes on Gfx12.5, and a math
+    pipe on Xe2;
+  - round-robin SBIDs for what is out of order: SEND, DPAS and, before Xe2, MATH;
+  - propagation across the CFG and `SYNC.NOP` for what an annotation cannot express;
+  - no second wait for a token within a block, except for NoMask instructions after a masked wait (Wa_1407528679).
+  - The references do not say in which pipe Gfx12.5 and later count branches. Branches wait for all pipes and are not
+    counted, which can only wait longer than needed.
+- **Scoreboard test** (`tmp/eu-isa/swsb_test`): random programs with flow control on Gfx12, Gfx12.5 and Xe2, followed
+  along random paths by a model that keeps every unfinished access until an annotation ends it (156000 checks).
+  Gfx12.5 and Xe2 annotations have not run on hardware.
 - Gen12 has no hardware interlock between in-order ALU instructions. Missing annotations give wrong results,
   not just slower code, so the hazard model below is part of the test set.
 - **Cross-check method** (host, `tmp/eu-test`):
@@ -306,23 +349,71 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - Mesa's 23 scoreboard test cases.
   - An independent hazard model checks 3000 random programs.
 
+### Messages (`eu/msg.cc`)
+
+- One builder per shared function message returns the SFID and both descriptors, or the reason a generation has
+  no such message: sampler (all message types, SIMD8/16, 16-bit payloads, header fields and the parameter
+  order), HDC untyped, typed, byte, dword and OWORD block, A64, integer and float atomics, fences, render
+  target read and write (dual source, replicated, per sample, coarse, slot groups), URB, pixel interpolator,
+  gateway and barrier, thread end, and LSC load, store, atomic, 2D block and fence.
+- SLM is the HDC with binding table index 254, scratch is index 253 with the per-thread offset in the header.
+- **Verified:** `msg_old_test` compares Gfx7.5 to Gfx12 with Mesa 21.3.9 (18834 checks), `msg_test` compares
+  Gfx9 to Xe2 with Mesa 27 (536688 checks).
+- Not built because the references leave them open: gather4 with per-pixel offsets on Xe2 (a packed parameter),
+  float add atomics through the HDC, URB messages before Gfx8 and sampler messages before Gfx7.
+- The descriptors are verified; only the SIMD8 messages of the shader compiler, without those for spilling, have run on hardware.
+
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
-- Compiles `gpu::shader::Module` (VS and FS) to SIMD8 Gen12 code. Hardware ABI details follow Mesa 21.3.9
+- Compiles `gpu::shader::Module` to Gen12 code: SIMD8 VS, SIMD8 and SIMD16 FS. Hardware ABI details follow Mesa 21.3.9
   (`brw_fs*`, `brw_vec4*`, genxml).
 - **Instruction selection:** all IR ALU, integer, conversion, derivative, texture and flow control ops.
   Integer division, float-to-int conversion and the min/max NaN cases follow the IR's definitions explicitly.
 - **VS:** SoA attribute payload, SGVS VertexID/InstanceID, SIMD8 URB writes with EOT.
 - **FS:** barycentrics, setup-data planes, FragCoord, FrontFace, kill through the f1.0 live mask, `SENDC`
   render-target writes.
-- **Samplers:** messages for every IR target.
+- **SIMD16 FS:** built beside SIMD8 when it needs no spilling. Both kernels share push constants, setup data and
+  bindings; the hardware picks one per thread. The SIMD16 kernel is KSP 2 in `3DSTATE_PS` with its own dispatch
+  start register. Integer division and gradient samples run as two SIMD8 halves. `CgOptions::simd16` turns it off.
+- **Samplers:** messages for every IR target. Gradients on cube maps become an explicit level of detail in the
+  shader, as Mesa does on every generation; other gradients use `sample_d` and `sample_d_c`. `resinfo` counts
+  whole cubes for cube arrays, as the surface's Depth field does.
+  Cube directions are scaled so that their largest component is 1 (`cube_coord`, `nir_normalize_cubemap_coords` in
+  Mesa on every generation); without it the DG1 picks a level of detail one too low where a quad reaches beyond the
+  edge of its face. Explicit gradients belong to the unscaled direction, so `cube_lod` comes first.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
-- **Register allocation:** liveness on Mesa's CFG (including physical edges) and Chaitin-Briggs colouring
-  over a dynamically sized interference graph. Pressure beyond the GRF file fails the compile, and gpu-srv
-  falls back to software for that shader.
+- **Optimizer** (`opt.cc`): works on virtual registers between selection and allocation. Values that stay in one block
+  get registers of their own; then copies and immediates are propagated (exchanging operands where only the second may
+  be immediate), compares of a mask the flag already holds are dropped, a test against zero and its only SEL become
+  CSEL, shift and mask pairs become BFE or BFI2, and dead code goes. Values sent or received by a message are computed
+  and used in its registers. Constants of instructions without immediates share registers written once at the start.
+  Over the programs of `cg_test` a third of the instructions disappear.
+- **Scheduling** (`sched.cc`): list scheduling per block before allocation, by latency (the rough values of Mesa's
+  scheduler) while fewer than three quarters of the registers are in use and by register pressure above that. Memory
+  writes keep their order with every other memory access.
+- **When registers run out** the program is compiled again without scheduling, then without in-place messages and with
+  spilling. `CgOptions::optimize` turns all of this off.
+- **Register allocation** (`ra.cc`): liveness per GRF on Mesa's CFG (including physical edges) and
+  Chaitin-Briggs colouring over a dynamically sized interference graph, for registers of one or more GRFs.
+  Thread payload registers are free after their last use. Message payloads and responses are registers of
+  several GRFs; a payload that ends the thread goes to g112 and up. A write without an execution mask inside
+  flow control conflicts with every value that waiting channels still hold. Messages of SIMD16 programs do the
+  same, because their registers hold other channels than a value in the same place does.
+- **Spilling** (`spill.cc`): when a register finds no place, colouring runs again with fixed message registers
+  and six value registers set aside. The values with the lowest use count per conflict (loops weigh 8 times)
+  live in scratch memory. Five of the registers cache spilled values within a basic block, the sixth is the
+  message header. Transfers are OWORD block messages on the stateless surface. Writes store enabled channels
+  only; a partial write reads the register first. Register pressure never rejects a shader; a thread payload that
+  fills the register file drops push constants.
 - **Test:** `tmp/xe-cg-test` runs compiled programs on a host EU simulator (`eusim.h`) and compares them
-  with the IR interpreter (9712 checks), with Mesa's validator and the hazard model on every program.
+  with the IR interpreter (213176 checks), with Mesa's validator on every program and the hazard model on those
+  without loops. Fragment programs run at both widths. All programs run again with 6, 8, 12 and 20 registers
+  for values, and once without the optimizer. The simulated sampler takes cube coordinates as sent and checks their scale.
+  `opt_test` runs random programs on virtual registers (flow control, predication, NoMask code, 8 channel halves,
+  sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
+- **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
+  the optimizer and the scheduler.
 
 ### 3D pipe (`render*.cc`, phase 4)
 
@@ -332,6 +423,15 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Batches** (`render.cc`):
   - Each pipe draw is one batch with the full state, started from the ring by `MI_BATCH_BUFFER_START`
     through the PPGTT.
+  - One ring request stays open for up to 32 batches (`request_batch`). A wait, the other engine, a full request
+    or the end of the command stream (`hw_flush`) submits it (`request_flush`).
+  - Each draw batch starts with a full flush, including the tile cache, and an invalidate.
+- **Ordered uploads:** `pipe_write` and `pipe_write_rows` put their data into a batch, so it lands between the draws
+  before and after it. Up to 16 KiB of dword aligned rows are `MI_STORE_DATA_IMM` commands after an end-of-pipe flush.
+  Everything else is bulk data behind the commands of the batch, and a rectangle draw fetches it as an UINT texture
+  (`rect_upload`).
+- **Pixel reads** (`hw_read_rect`): a blitter copy into 1 MiB of system memory, because CPU reads of LMEM are
+  uncached. Reads below 64 texels go through the CPU.
   - Batches are placed in a 16 MiB ring-allocated arena, at most 4 MiB each. A chunk is reused only after
     the request that last used it has completed.
   - Kernels live in a 4 MiB heap that is the instruction base.
@@ -388,9 +488,9 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Per-draw software fallback** (`pipe_draw_supported`, a new optional gpu-srv hook):
   - vertex formats without a Gen12 equivalent;
   - render target formats that cannot be rendered;
-  - texture units 16 and above.
+  - texture units 32 and above.
 
-  Shaders the backend rejects (register pressure, more than 32 VUE slots) fall back per shader.
+  Shaders the backend rejects (more than 32 VUE slots) fall back per shader.
 - **Temp arrays:** up to 48 GRFs in total stay in registers, larger arrays live in scratch memory
   (`plan_scratch` in `eu/isel.cc`). Elements are dwords per lane, accessed with byte scattered messages on
   the stateless surface; g0.5 and g0.3 give the thread's base and size. `scratch_ready` grows one buffer per
@@ -401,24 +501,24 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Edge flags** (`kPipeSetEdgeFlags`): vertex buffer 30 and a last vertex element with `EdgeFlagEnable`.
   The vertex fetcher consumes the flag, so shaders do not change.
 - **Occlusion queries** (`render_query.cc`): `PIPE_CONTROL` stores `PS_DEPTH_COUNT`, after a depth stall of its own
-  (required since gen10). The first counted draw of an interval stores the begin value and every counted draw the
+  (required since gen10). A query also remembers the last request before its end, so that results become available in
+  the order of the queries, with or without draws. The first counted draw of an interval stores the begin value and every counted draw the
   end value, in the draw's own batch, so begin and end need no submission. Only counted draws set
   `3DSTATE_WM` StatisticsEnable: clears, blits and shadow copies never count.
-- **Cube maps:** the compiler scales the direction so that its largest component is 1 (`Isel::cube_coord`), as Mesa
-  does for every generation.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array
     textures, float textures and render targets, compressed textures, instancing, independent blend,
     depth clamp, shadow samplers.
-  - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 16 texture units per stage, 8 render
+  - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 32 texture units per stage (samplers 16 to 31 through a message header), 8 render
     targets, 16 varyings, 4096 constant vec4s.
-  - No instruction or temp limits: a shader beyond the register file runs in software.
+  - No instruction or temp limits: values beyond the register file live in scratch memory.
   - Point size up to 255.875, line width up to 7.9921875.
 
 ## Generic layers
 
-- No generic changes in gpu-srv, GL, VK or the kernel were needed. The driver plugs into `FbDev`, using the
+- The 2D commands (`kComposite`, `kText`, all pixel formats) are described in [gpu-2d.md](gpu-2d.md).
+- Bring-up needed no generic changes in gpu-srv, GL, VK or the kernel. The driver plugs into `FbDev`, using the
   `pci-bars` work (`kDevMap` op 3, BAR mapping, WC).
 - `gpu/drivers/common/mode.{h,cc}` and `dmt_data.h` (with `gen/dmtgen.cc`) are the vendor-neutral mode code
   shared with the NVIDIA display core (`gpu/drivers/nv-common/disp.cc`).
@@ -455,8 +555,8 @@ The simulator models:
   - lite restore of a running context;
   - CSB entries in the HWSP (or stale, served from `EXECLISTS_STATUS_BUF`);
   - `MI_FLUSH_DW` post-sync;
-  - `XY_COLOR_BLT` and `XY_FAST_COPY_BLT` executed through the context's PPGTT, flagging misencoded fields,
-    unaligned bases and overlapping fast copies.
+  - `XY_COLOR_BLT`, `XY_FAST_COPY_BLT`, `XY_FAST_COLOR_BLT` and `XY_BLOCK_COPY_BLT` executed through the context's
+    PPGTT, flagging misencoded fields, unaligned bases and overlapping copies.
 
 Coverage:
 
@@ -478,7 +578,8 @@ Coverage:
   - engine init and PAT/LNCFCMOCS values;
   - the LRC image against `gen12_xcs_offsets`;
   - the descriptor;
-  - the exact `XY_COLOR_BLT`/`XY_FAST_COPY_BLT` dwords;
+  - the exact dwords of all four commands;
+  - 4000 random 8, 16 and 32 bpp fills and copies between surfaces of different pitches;
   - 6000 random fills/copies (including overlapping scrolls) across ring wraps and lite restores, compared
     with a CPU reference;
   - the pipe hooks;
@@ -498,7 +599,10 @@ Coverage:
   - the stencil-preserving channel masks of the Z24S8 resolve and clear;
   - when shadows are refreshed or resolved, and the stencil fallback.
 
-Result: 1994 checks passed, 0 failed. Mutation check: a wrong `XY_COLOR_BLT` depth and the previous DP rate
+- **1 bpp text:** target, vertices and glyph words are read back from the submitted batch, the fragment shader runs in
+  the IR interpreter, and every pixel is compared with the glyph bits.
+
+Result: 3566 checks passed, 0 failed. Mutation check: a wrong `XY_COLOR_BLT` depth and the previous DP rate
 list (with eDP intermediate rates) each make it fail.
 
 ## Generated tables
@@ -536,7 +640,8 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
    watermark instead. Underruns at high modes would point here.
 6. **Fast copy layout:** the gen12 `XY_FAST_COPY_BLT` color-depth and pitch field widths are not in genxml.
    The driver uses the i915 `intel_migrate.c` encoding (32 bpp, byte pitch). `XY_COLOR_BLT` uses the gen5
-   genxml layout, with the 64-bit address as in i915's gen8+ `XY_COLOR_BLT` users.
+   genxml layout, with the 64-bit address as in i915's gen8+ `XY_COLOR_BLT` users. The 8 and 16 bpp commands follow
+   genxml gen120, but have not run on the card yet.
 7. **3D facts not established from i915, xe, Mesa or genxml** (marked unverified in the code). These need
    hardware tests:
    - whether `MI_COPY_MEM_MEM` writes are visible to the following constant fetch after the CS-stall /
@@ -558,7 +663,7 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware assigned neither BAR.
 
 - **Working:** pcode, LMEM (4024 MiB), GGTT, HDMI output at 1920x1080, BCS0 and RCS0 self-tests, GL and Vulkan
-  through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 70/70, `vksuite` 22/22).
+  through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 83/83, `2dsuite` 2195/2195, `vksuite` 22/22).
 - **Not checked yet:** DisplayPort, page flip tearing, hardware cursor, long runs.
 - **Found on hardware:**
   - CMP converts its result mask from the source type. A D destination with F sources always reads 0, so the
@@ -595,6 +700,7 @@ First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware 
 11. **Blitter:**
     - `blt: BCS0 up, self-test ok, seqno 0x3` and `blt` in the `/dev/fb0/ctl` info.
     - On failure: the `blt: ...` reason, plus the HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS dump.
+    - No `blt: 8/16 bpp self-test mismatch` line. After a timeout there the whole blitter is off.
     - `hw_fill_rect` / `hw_blit_2d` output matches the software path.
 12. **Stability:** check for FIFO underruns (`DE_PIPE_IIR` bit 31) after a few minutes at the native mode.
 13. **RCS:**
@@ -607,3 +713,7 @@ First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware 
     - then the depth formats Z16, Z24S8 and Z32F.
 
     On a GPU hang, record the HEAD/ACTHD/EIR/ESR dump of the RCS. There is no on-target batch dump yet.
+15. **2D:** run `2dsuite` (see [gpu-2d.md](gpu-2d.md)):
+    - `composition on the GPU` in the first line and `SUMMARY: ... 0 failed` in the last;
+    - few `commands on the CPU`: only `kBlitMono1bpp` into `kA8` has no hardware path here;
+    - then `2dsuite --bench`, and a full-screen scroll in `term`.

@@ -199,6 +199,7 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_3_BYTES                     0x1408u
 #define GL_4_BYTES                     0x1409u
 #define GL_DOUBLE                      0x140Au
+#define GL_HALF_FLOAT                  0x140Bu
 #define GL_FIXED                       0x140Cu
 #define GL_UNSIGNED_SHORT_4_4_4_4      0x8033u
 #define GL_UNSIGNED_SHORT_5_5_5_1      0x8034u
@@ -209,6 +210,7 @@ typedef ptrdiff_t GLsizeiptr;
 // Pixel / Texture formats & internal formats
 #define GL_COLOR_INDEX      0x1900u
 #define GL_RED              0x1903u
+#define GL_RG               0x8227u
 #define GL_GREEN            0x1904u
 #define GL_BLUE             0x1905u
 #define GL_ALPHA            0x1906u
@@ -455,6 +457,19 @@ void           glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a);
 void           glClearDepth(GLclampd depth);
 void           glClear(GLbitfield mask);
 void           glEnable(GLenum cap);
+// GL_EXT_draw_buffers2, GL_ARB_draw_buffers_blend
+void           glEnableIndexedEXT(GLenum target, GLuint index);
+void           glDisableIndexedEXT(GLenum target, GLuint index);
+GLboolean      glIsEnabledIndexedEXT(GLenum target, GLuint index);
+void           glColorMaskIndexedEXT(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a);
+void           glGetBooleanIndexedvEXT(GLenum target, GLuint index, GLboolean* data);
+void           glGetIntegerIndexedvEXT(GLenum target, GLuint index, GLint* data);
+void           glBlendEquationiARB(GLuint buf, GLenum mode);
+void           glBlendEquationSeparateiARB(GLuint buf, GLenum modeRGB, GLenum modeAlpha);
+void           glBlendFunciARB(GLuint buf, GLenum src, GLenum dst);
+void           glBlendFuncSeparateiARB(GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+// GL_EXT_provoking_vertex, GL_ARB_provoking_vertex
+void           glProvokingVertexEXT(GLenum mode);
 void           glDisable(GLenum cap);
 GLboolean      glIsEnabled(GLenum cap);
 void           glFrontFace(GLenum mode);
@@ -545,6 +560,15 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                      const GLvoid* pixels);
 void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                          GLint x, GLint y, GLsizei width, GLsizei height);
+void glCompressedTexImage1D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLint border,
+                            GLsizei imageSize, const void* data);
+void glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height,
+                            GLsizei depth, GLint border, GLsizei imageSize, const void* data);
+void glCompressedTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format,
+                               GLsizei imageSize, const void* data);
+void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
+                               GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const void* data);
+void glGetCompressedTexImage(GLenum target, GLint level, void* img);
 void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
                             GLsizei width, GLsizei height, GLint border,
                             GLsizei imageSize, const GLvoid* data);
@@ -586,6 +610,9 @@ void      glGenBuffers(GLsizei n, GLuint* buffers);
 void      glDeleteBuffers(GLsizei n, const GLuint* buffers);
 void      glBindBuffer(GLenum target, GLuint buffer);
 void      glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage);
+// GL_ARB_copy_buffer
+void      glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset,
+                              GLsizeiptr size);
 void      glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data);
 GLvoid*   glMapBuffer(GLenum target, GLenum access);
 GLboolean glUnmapBuffer(GLenum target);
@@ -630,6 +657,15 @@ void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr);
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr);
 void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr);
 void glDrawArrays(GLenum mode, GLint first, GLsizei count);
+void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances);
+void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances);
+void glVertexAttribDivisor(GLuint index, GLuint divisor);
+void glGenVertexArrays(GLsizei n, GLuint* arrays);
+void glBindVertexArray(GLuint array);
+void glDeleteVertexArrays(GLsizei n, const GLuint* arrays);
+GLboolean glIsVertexArray(GLuint array);
+void glGenVertexArraysAPPLE(GLsizei n, GLuint* arrays);
+void glBindVertexArrayAPPLE(GLuint array);
 void glArrayElement(GLint i);
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices);
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices);
@@ -823,6 +859,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_VERTEX_ATTRIB_ARRAY_NORMALIZED     0x886A
 #define GL_VERTEX_ATTRIB_ARRAY_POINTER        0x8645
 #define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
+#define GL_VERTEX_ATTRIB_ARRAY_DIVISOR 0x88FEu
+#define GL_VERTEX_ARRAY_BINDING 0x85B5u
 #define GL_FLOAT_VEC2                         0x8B50
 #define GL_FLOAT_VEC3                         0x8B51
 #define GL_FLOAT_VEC4                         0x8B52
@@ -1636,6 +1674,10 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_TEXTURE_COMPRESSION_HINT             0x84EFu
 #define GL_TEXTURE_COMPRESSED_IMAGE_SIZE        0x86A0u
 #define GL_TEXTURE_COMPRESSED                   0x86A1u
+#define GL_COMPRESSED_RGB_S3TC_DXT1_EXT         0x83F0u
+#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT        0x83F1u
+#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT        0x83F2u
+#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT        0x83F3u
 #define GL_CLAMP_TO_BORDER                      0x812Du
 #define GL_TRANSPOSE_MODELVIEW_MATRIX           0x84E3u
 #define GL_TRANSPOSE_PROJECTION_MATRIX          0x84E4u
@@ -1677,6 +1719,14 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_DEPTH_TEXTURE_MODE                   0x884Bu
 #define GL_COMPARE_R_TO_TEXTURE                 0x884Eu
 #define GL_BLEND_COLOR                          0x8005u
+// GL_ARB_copy_buffer, GL_ARB_depth_clamp, GL_EXT_provoking_vertex
+#define GL_COPY_READ_BUFFER                     0x8F36u
+#define GL_COPY_WRITE_BUFFER                    0x8F37u
+#define GL_DEPTH_CLAMP                          0x864Fu
+#define GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION 0x8E4Cu
+#define GL_FIRST_VERTEX_CONVENTION              0x8E4Du
+#define GL_LAST_VERTEX_CONVENTION               0x8E4Eu
+#define GL_PROVOKING_VERTEX                     0x8E4Fu
 #define GL_BLEND_EQUATION                       0x8009u
 #define GL_QUERY_COUNTER_BITS                   0x8864u
 #define GL_CURRENT_QUERY                        0x8865u

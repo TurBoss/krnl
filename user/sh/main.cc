@@ -3669,7 +3669,7 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
             usr::close(ring, dfd);
             if (dn >= 4) {
                 px_val = abi::rd_le32(reinterpret_cast<const uint8_t*>(scratch + 64));
-                ok = (px_val == 0x00112233u && ctl_len > 0 && ctl_info[0] >= '1' && ctl_info[0] <= '9');
+                ok = ((px_val & 0xffffffu) == 0x00112233u && ctl_len > 0 && ctl_info[0] >= '1' && ctl_info[0] <= '9');
             }
         }
     }

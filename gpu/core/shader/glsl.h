@@ -42,6 +42,7 @@ constexpr uint32_t kMaxVaryingVec4s = 32 - 9;
 
 struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
+    bool instancing = false; // GL_ARB_draw_instanced
     uint32_t max_uniform_vec4s = 4096; // per program (one shared constant buffer)
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;

@@ -61,6 +61,7 @@ struct Texture {
     uint32_t base_level = 0, max_level = 1000;
     uint32_t serial = 0; // changes when the texture object is re-created
     bool driver_layout = false; // placed by the driver (FbDev::pipe_tex_size), not in the linear layout
+    uint32_t pitch = 0;  // row pitch of a single-level linear k2D texture, 0 = tight (FbDev::pipe_tex_linear)
     // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
     // (0 = all), never for 3D.
     uint32_t first_layer = 0, layers = 0;

@@ -10,7 +10,7 @@
 
 namespace fb::xe {
 
-inline constexpr uint32_t kRelocState = 1u << 31;
+inline constexpr uint32_t kRelocState = 1u << 31, kRelocBulk = 1u << 30;
 
 // One RCS submission: indirect state and commands are staged in system memory, then copied into an
 // arena chunk whose start is the surface / dynamic state base of the batch. 64-bit fields holding a
@@ -18,12 +18,14 @@ inline constexpr uint32_t kRelocState = 1u << 31;
 struct Batch {
     gpu::Vec<uint32_t> state; // indirect state (offsets relative to the chunk start)
     gpu::Vec<uint32_t> cmd;   // batch commands, placed after the state
-    gpu::Vec<uint32_t> relocs; // cmd dword index, or state dword index | kRelocState
+    gpu::Vec<uint32_t> relocs; // cmd dword index, or state dword index | kRelocState (| kRelocBulk: bulk-relative)
+    const void* bulk = nullptr; // data copied behind the commands at submission
+    uint32_t bulk_bytes = 0;
     bool oom = false;
-    void reset() { state.clear(), cmd.clear(), relocs.clear(), oom = false; }
+    void reset() { state.clear(), cmd.clear(), relocs.clear(), bulk = nullptr, bulk_bytes = 0, oom = false; }
 
     void reloc_cmd(const uint32_t* at);  // qword at `at` in cmd
-    void reloc_state(uint32_t byte_off); // qword at byte_off in state
+    void reloc_state(uint32_t byte_off, bool to_bulk = false); // qword at byte_off in state
     uint32_t* dw(uint32_t n);                                // n command dwords
     uint32_t alloc(uint32_t bytes, uint32_t align, uint32_t** p); // state block, returns its offset
     uint32_t put(const void* data, uint32_t bytes, uint32_t align);
@@ -47,14 +49,14 @@ struct XeShader {
 
 // Surface as the 3D pipeline addresses it: render target, texture, RAW buffer or depth buffer.
 struct HwSurf {
-    uint64_t addr = 0;                   // GPU address
+    uint64_t addr = 0;                   // GPU address, or offset in the batch's bulk data when local
     uint32_t format = 0;                 // SURFACE_FORMAT (depth: 3DSTATE_DEPTH_BUFFER format)
     uint32_t type = 1;                   // SURFTYPE_*
     uint32_t width = 1, height = 1, depth = 1; // depth: array layers, cube faces (6 per cube) or 3D depth
     uint32_t pitch = 0, qpitch = 0;      // bytes, element rows between layers
     uint32_t levels = 1, min_lod = 0;    // sampled: MIP count and base level
-    uint32_t lod = 0, layer = 0;         // render target: level and first array layer
-    bool tiled_y = false, integer = false;
+    uint32_t lod = 0, layer = 0;         // render target level, first array layer
+    bool tiled_y = false, integer = false, local = false;
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
 };
 
@@ -122,6 +124,7 @@ struct XeQuery {
     gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
     QuerySlot open;
     bool active = false, counted = false; // counted: a draw stored the begin value
+    uint32_t end_seqno = 0; // last work before the end: results become available in submission order
     uint64_t total = 0;
 };
 
@@ -131,7 +134,7 @@ enum class ShadowKind : uint8_t { kTexture, kDepth, kStencil };
 struct Shadow {
     gpu::pipe::Mem src;       // linear source range in the pool
     gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
-    uint32_t width = 0, height = 0, depth = 1, levels = 1, target = 0, serial = 0;
+    uint32_t width = 0, height = 0, depth = 1, levels = 1, dim = 2, serial = 0;
     uint32_t src_pitch = 0;   // linear row pitch (depth and stencil)
     Mem mem;                  // shadow storage (GPU only)
     uint32_t pitch = 0;
@@ -148,13 +151,15 @@ struct Render {
         uint64_t start, end;
         uint32_t seqno;
     };
-    gpu::Vec<Pending> pending;
+    gpu::Vec<Pending> pending; // in submission and arena order, entries before pending_first are done
+    size_t pending_first = 0;
     Mem kernels;              // instruction heap
     gpu::RangeHeap kheap;
     gpu::Vec<Shadow*> shadows;
     uint32_t serial = 0;
     XeShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
-    XeShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr;
+    XeShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
+             *rect_mono = nullptr;
     Mem scratch[2];               // shader scratch memory per stage (VS, PS), grown on demand
     uint32_t scratch_thread[2] = {}; // bytes per thread, a power of two
     XeQuery* query = nullptr;     // open interval
@@ -170,6 +175,7 @@ inline constexpr uint32_t kUrbRows = 8, kMaxVueSlots = 4 * kUrbRows;
 bool render_init(Device& d);
 void render_hook(Device& d);
 bool render_submit(Device& d, Batch& b);
+void cpu_write(volatile uint8_t* p, const uint8_t* s, uint32_t bytes); // in the widest accesses
 bool gpu_idle(Device& d);                    // both engines idle
 bool engine_order(Device& d, Engine& next);  // waits for the other engine before work on `next`
 
@@ -179,9 +185,11 @@ void shader_destroy(Device& d, XeShader* s);
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s);
 bool scratch_ready(Device& d, const DrawSetup& s);
+// Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4
+bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows);
 inline constexpr uint32_t kSurftype1D = 0, kSurftype2D = 1, kSurftype3D = 2, kSurftypeCube = 3, kSurftypeBuffer = 4,
                           kSurftypeNull = 7;
-inline constexpr float kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
+inline constexpr float kMinPointSize = 1.0f, kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
 
 // render_fmt.cc
 inline constexpr uint32_t kNoSurfaceFormat = 0xffff;
@@ -219,9 +227,12 @@ struct CopyRect {
 bool rect_init(Device& d);
 bool rect_clear_color(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
 bool rect_clear_stencil(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, uint8_t mask, uint8_t v);
+// Rows of packed bytes into linear memory at a GPU address; data stays valid until the call returns
+bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, uint32_t row, uint32_t rows);
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
+bool rect_mono(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, uint32_t fg, uint32_t bg, const uint8_t* bits);
 
 // blt.cc
 bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes);

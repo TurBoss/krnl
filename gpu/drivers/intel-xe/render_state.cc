@@ -76,6 +76,7 @@ void pipe_control(Batch& b, const PIPE_CONTROL& pc, uint32_t scratch) {
 void end_of_pipe(Batch& b, uint32_t scratch, bool depth) {
     PIPE_CONTROL pc;
     pc.RenderTargetCacheFlushEnable = true, pc.DCFlushEnable = true, pc.CommandStreamerStallEnable = true;
+    pc.TileCacheFlushEnable = true; // batches of one request see each other's results
     pc.DepthCacheFlushEnable = depth, pc.DepthStallEnable = depth; // Wa_1409600907
     pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     pipe_control(b, pc, scratch);
@@ -127,7 +128,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
         r.MIPCountLOD = h.lod, r.MinimumArrayElement = h.layer;
         r.Depth = r.RenderTargetViewExtent = 0;
     } else {
-        r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod;
+        r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod, r.MinimumArrayElement = h.layer;
         r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
     }
     r.ShaderChannelSelectRed = h.swizzle[0], r.ShaderChannelSelectGreen = h.swizzle[1];
@@ -216,6 +217,7 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
         x.TCYAddressControlMode = wrap_mode(s.wrap[1], linear);
         x.TCZAddressControlMode = wrap_mode(s.wrap[2], linear);
     }
+    x.NonnormalizedCoordinateEnable = s.unnormalized;
     x.BorderColorPointer = border_off;
     x.pack(p);
 }
@@ -393,6 +395,7 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, uint32_t stage, const eu::Prog
         const uint32_t off = b.alloc(64, 64, &q);
         if (!q) return false;
         fill_rss(q, s.tex[stage][u], false);
+        if (s.tex[stage][u].local) b.reloc_state(off + 32, true);
         b.state[st.bt / 4 + eu::kBtTex + u] = off;
     }
     for (uint32_t k = 0; k < p.pull.size(); ++k) {
@@ -589,8 +592,10 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
 
 } // namespace
 
-// UNVERIFIED (not applied, unclear for DG1 from i915 / Mesa): pixel pipe hashing, the binding table pool in a fresh
-// context, Wa_16011448509 and the gen12 A0 buffer workaround.
+// No pixel hashing table: with all six dual subslices active (mask 0x3f) the three pixel pipes are balanced.
+// UNVERIFIED (not applied, unclear for DG1 from i915 / Mesa): the binding table pool in a fresh context,
+// Wa_16011448509 and the gen12 A0 buffer workaround.
+
 // Grows the stages' scratch memory to what the bound programs need; runs before the draw batch is built.
 // The hardware indexes it by thread ID: max_vs_threads, and 128 per PSD for 8 subslices (intel_device_info.c).
 bool scratch_ready(Device& d, const DrawSetup& s) {
@@ -859,7 +864,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         c.ClipEnable = c.EarlyCullEnable = c.GuardbandClipTestEnable = c.StatisticsEnable = true;
         c.APIMode = halfz ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
         c.ViewportXYClipTestEnable = !points_or_lines(s);
-        c.MinimumPointWidth = 0.125f, c.MaximumPointWidth = 255.875f;
+        c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = 255.875f;
         c.UserClipDistanceClipTestEnableBitmask = clip_mask, c.ForceUserClipDistanceClipTestEnableBitmask = true;
         c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
         c.ForceZeroRTAIndexEnable = true;
@@ -891,7 +896,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         sf.LineWidth = width < 1.5f ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide (iris get_line_width)
         const bool prog_ps = (s.rs.flags & abi::kPipeRsProgPointSize) && vs.point_size;
         sf.PointWidthSource = prog_ps ? T3DSTATE_SF::Vertex : T3DSTATE_SF::State;
-        sf.PointWidth = clampf(s.rs.point_size, 0.125f, kMaxPointSize);
+        sf.PointWidth = clampf(s.rs.point_size, kMinPointSize, kMaxPointSize);
         sf.DerefBlockSize = vs_urb_entries() < 192 ? T3DSTATE_SF::PerPolyDerefMode : T3DSTATE_SF::BlockDerefSize32;
         sf.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0;
         sf.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
@@ -938,6 +943,11 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         x.PushConstantEnable = fs.push_regs > 0;
         x._8PixelDispatchEnable = true;
         x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
+        if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2 (brw_fs_simd_width_for_ksp)
+            x._16PixelDispatchEnable = true;
+            x.KernelStartPointer2 = s.fs->ksp + fs.simd16;
+            x.DispatchGRFStartRegisterForConstantSetupData2 = fs.grf_start16;
+        }
         put_cmd(b, x);
         T3DSTATE_PS_EXTRA e;
         e.PixelShaderValid = true;
@@ -1080,6 +1090,33 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
     fin.IndirectStatePointersDisable = true, fin.StallAtPixelScoreboard = true, fin.CommandStreamerStallEnable = true;
     put_cmd(b, fin);
     if (st[0].bt >= 0x10000 || st[1].bt >= 0x10000) return false;
+    return !b.oom;
+}
+
+// The flush and invalidation at the start of every draw batch make the stores visible to it.
+bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
+    constexpr uint32_t kHeader = 3, kMaxQwords = 510; // per command, the limit xe_migrate.c uses
+    uint32_t* q = nullptr;
+    end_of_pipe(b, b.alloc(16, 16, &q), true);
+    const auto* s = static_cast<const uint8_t*>(data);
+    for (uint32_t r = 0; r < rows; ++r, va += pitch) {
+        uint64_t at = va;
+        for (uint32_t bytes = row; bytes;) {
+            // qword stores need a qword address, so a dword goes first or last where necessary
+            const bool qwords = !(at & 7) && bytes >= 8;
+            const uint32_t n = !qwords ? 1 : 2 * (bytes / 8 < kMaxQwords ? bytes / 8 : kMaxQwords);
+            uint32_t* p = b.dw(kHeader + n);
+            if (!p) return false;
+            MI_STORE_DATA_IMM c;
+            uint32_t w[MI_STORE_DATA_IMM::kLength];
+            c.DWordLength = kHeader + n - MI_STORE_DATA_IMM::kBias, c.StoreQword = qwords, c.Address = at;
+            c.ForceWriteCompletionCheck = r + 1 == rows && n * 4 == bytes;
+            c.pack(w);
+            for (uint32_t i = 0; i < kHeader; ++i) p[i] = w[i];
+            for (uint32_t i = 0; i < n; ++i, s += 4) p[kHeader + i] = abi::rd_le32(s);
+            at += n * 4, bytes -= n * 4;
+        }
+    }
     return !b.oom;
 }
 

@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gpu-srv/pipe_srv.h"
+#include "gpu-srv/draw2d.h"
 #include "core/mem.h"
+#include "core/util/sw_2d.h"
 
 namespace gpusrv {
 
@@ -393,10 +395,42 @@ bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src,
     return true;
 }
 
+// The same for rows of packed bytes at destinations pitch bytes apart.
+bool bo_write_rows(fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t pitch, const uint8_t* src, uint32_t row, uint32_t rows) {
+    if (row == pitch && uint64_t{row} * rows <= 0xffffffffu) row *= rows, rows = 1;
+    if (rows > 1 && hw_mode(dev) && v.in_vram && dev->pipe_write_rows)
+        return dev->pipe_write_rows(dev, v.vram + off, pitch, src, row, rows);
+    for (uint32_t r = 0; r < rows; ++r)
+        if (!bo_write(dev, v, off + r * pitch, src + size_t{r} * row, row)) return false;
+    return true;
+}
+
+// Packed rows of a 2D surface; 1 bpp rows start at byte boundaries.
+int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint32_t words) {
+    auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + i * 4); };
+    const uint32_t x = arg(4), y = arg(5), w = arg(6), h = arg(7);
+    const Fmt2dInfo& f = fmt2d(v.fmt);
+    if (arg(2) || arg(3) || !w || !h || uint64_t{x} + w > v.width || uint64_t{y} + h > v.height ||
+        (f.bpp < 8 && (x & 7 || (w & 7 && x + w != v.width))))
+        return abi::kErrInval;
+    const auto row = static_cast<uint32_t>(f.row_bytes(w)), first = static_cast<uint32_t>(uint64_t{x} * f.bpp / 8);
+    if (uint64_t{row} * h > uint64_t{words - 8u} * 4u) return abi::kErrInval;
+    int32_t rc;
+    if (host_write_2d(dev, v, x, y, w, h, cmd + 32, row, rc)) return rc;
+    if (hw_mode(dev) && v.in_vram && dev->pipe_write)
+        return bo_write_rows(dev, v, uint64_t{y} * v.pitch + first, v.pitch, cmd + 32, row, h) ? 0 : abi::kErrInval;
+    if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    sw2d::copy({v.cpu, v.pitch, v.height, v.pitch, abi::Fmt2d::kA8}, first, y,
+               {const_cast<uint8_t*>(cmd) + 32, row, h, row, abi::Fmt2d::kA8}, 0, 0, row, h);
+    return 0;
+}
+
 int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t words) {
     auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + i * 4); };
     BoView v;
-    if (!bo_view(dev, arg(1), pid, v) || v.tex.fmt == PipeFmt::kNone) return abi::kErrInval;
+    if (!bo_view(dev, arg(1), pid, v)) return abi::kErrInval;
+    if (v.fmt != abi::Fmt2d::kNative) return surface_write(dev, v, cmd, words);
+    if (v.tex.fmt == PipeFmt::kNone) return abi::kErrInval;
     const pipe::Texture& t = v.tex;
     const uint32_t level = arg(2), layer = arg(3), x = arg(4), y = arg(5), w = arg(6), h = arg(7);
     if (level >= t.levels) return abi::kErrInval;
@@ -419,17 +453,11 @@ int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t wor
     }
     const uint64_t base = pipe::linear_offset(t, level, layer);
     const uint64_t pitch = uint64_t{(lw + bw - 1) / bw} * fi.bytes;
-    // full-width rows are contiguous: one write
-    if (row == pitch && row * rows <= 0xffffffffu) {
-        const uint64_t off = base + uint64_t{y / bw} * pitch;
-        return off + row * rows <= v.size && bo_write(dev, v, off, src, static_cast<uint32_t>(row * rows)) ? 0
-                                                                                                         : abi::kErrInval;
-    }
-    for (uint64_t r = 0; r < rows; ++r) {
-        const uint64_t off = base + (y / bw + r) * pitch + uint64_t{x / bw} * fi.bytes;
-        if (off + row > v.size || !bo_write(dev, v, off, src + r * row, static_cast<uint32_t>(row))) return abi::kErrInval;
-    }
-    return 0;
+    const uint64_t off = base + uint64_t{y / bw} * pitch + uint64_t{x / bw} * fi.bytes;
+    return off + (rows - 1) * pitch + row <= v.size && bo_write_rows(dev, v, off, pitch, src, static_cast<uint32_t>(row),
+                                                                   static_cast<uint32_t>(rows))
+               ? 0
+               : abi::kErrInval;
 }
 
 int32_t buf_copy(fb::FbDev* dev, uint32_t pid, uint32_t dh, uint32_t doff, uint32_t sh, uint32_t soff, uint32_t n) {
@@ -699,6 +727,8 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, 
 int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     QueryObj* q = find_query(pc, id);
     if (!q || !q->active) return abi::kErrInval;
+    // A query without draws still completes after the work before it
+    if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);
     if (g_open == q) query_close(dev);
     q->active = false;
     if (pc.samples_q == q) pc.samples_q = nullptr;

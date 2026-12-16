@@ -1,0 +1,118 @@
+// Extension string: each extension with what the device needs for it
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "gl/gl_int.h"
+
+namespace glint {
+
+namespace {
+
+// Requirements besides the programmable pipeline (kGlsl)
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp };
+
+struct Ext {
+    const char* name;
+    Need        need;
+};
+
+constexpr Ext kExts[] = {
+    {"GL_ARB_copy_buffer", kNone},
+    {"GL_ARB_map_buffer_range", kNone},
+    {"GL_ARB_multitexture", kNone},
+    {"GL_ARB_pixel_buffer_object", kNone},
+    {"GL_ARB_texture_env_combine", kNone},
+    {"GL_ARB_texture_env_crossbar", kNone},
+    {"GL_ARB_texture_mirrored_repeat", kNone},
+    {"GL_ARB_texture_rg", kNone},
+    {"GL_ARB_vertex_array_object", kNone},
+    {"GL_ARB_vertex_buffer_object", kNone},
+    {"GL_ARB_window_pos", kNone},
+    {"GL_APPLE_vertex_array_object", kNone},
+    {"GL_EXT_blend_func_separate", kNone},
+    {"GL_EXT_framebuffer_object", kNone},
+    {"GL_EXT_pixel_buffer_object", kNone},
+    {"GL_EXT_secondary_color", kNone},
+    {"GL_EXT_vertex_array", kNone},
+    {"GL_SGIS_generate_mipmap", kNone},
+    {"GL_ARB_ES2_compatibility", kGlsl},
+    {"GL_ARB_depth_clamp", kDepthClamp},
+    {"GL_ARB_depth_texture", kShadow},
+    {"GL_ARB_draw_buffers", kGlsl},
+    {"GL_ARB_draw_buffers_blend", kIndepBlend},
+    {"GL_ARB_draw_instanced", kInstancing},
+    {"GL_ARB_fragment_program", kGlsl},
+    {"GL_ARB_fragment_shader", kGlsl},
+    {"GL_ARB_framebuffer_object", kGlsl},
+    {"GL_ARB_half_float_vertex", kGlsl},
+    {"GL_ARB_instanced_arrays", kInstancing},
+    {"GL_ARB_occlusion_query", kQuery},
+    {"GL_ARB_point_parameters", kGlsl},
+    {"GL_ARB_point_sprite", kGlsl},
+    {"GL_ARB_provoking_vertex", kGlsl},
+    {"GL_ARB_shader_objects", kGlsl},
+    {"GL_ARB_shading_language_100", kGlsl},
+    {"GL_ARB_shadow", kShadow},
+    {"GL_ARB_texture_compression", kGlsl},
+    {"GL_ARB_texture_cube_map", kCube},
+    {"GL_ARB_texture_non_power_of_two", kNpot},
+    {"GL_ARB_texture_rectangle", kGlsl},
+    {"GL_ARB_vertex_program", kGlsl},
+    {"GL_ARB_vertex_shader", kGlsl},
+    {"GL_EXT_blend_color", kGlsl},
+    {"GL_EXT_blend_equation_separate", kGlsl},
+    {"GL_EXT_blend_minmax", kGlsl},
+    {"GL_EXT_blend_subtract", kGlsl},
+    {"GL_EXT_draw_buffers2", kIndepBlend},
+    {"GL_EXT_draw_instanced", kInstancing},
+    {"GL_EXT_fog_coord", kGlsl},
+    {"GL_EXT_framebuffer_blit", kGlsl},
+    {"GL_EXT_packed_depth_stencil", kGlsl},
+    {"GL_EXT_provoking_vertex", kGlsl},
+    {"GL_EXT_shadow_funcs", kShadow},
+    {"GL_EXT_stencil_wrap", kGlsl},
+    {"GL_EXT_texture3D", kTex3d},
+    {"GL_EXT_texture_compression_s3tc", kGlsl},
+    {"GL_EXT_texture_cube_map", kCube},
+    {"GL_EXT_texture_lod_bias", kGlsl},
+    {"GL_EXT_texture_rectangle", kGlsl},
+    {"GL_EXT_vertex_array_bgra", kGlsl},
+    {"GL_NV_texture_rectangle", kGlsl},
+};
+
+bool has(Need n) {
+    const GlContext& g = ctx();
+    if (n == kNone) return true;
+    if (!g.glsl) return false;
+    const uint32_t f = g.pipe_caps.features;
+    switch (n) {
+    case kCube: return max_cube_size() != 0u;
+    case kQuery: return query_counter_bits() != 0u;
+    case kNpot: return f & abi::kPipeFeatNpot;
+    case kShadow: return f & abi::kPipeFeatShadow;
+    case kTex3d: return f & abi::kPipeFeatTex3d;
+    case kInstancing: return f & abi::kPipeFeatInstancing;
+    case kIndepBlend: return f & abi::kPipeFeatIndepBlend;
+    case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
+    default: return true;
+    }
+}
+
+} // namespace
+
+const char* extension_string() {
+    DynArray<char>& s = ctx().extensions;
+    if (s.count) return s.data;
+    for (const Ext& e : kExts) {
+        if (!has(e.need)) continue;
+        const size_t at = s.count;
+        size_t n = 0;
+        while (e.name[n]) ++n;
+        if (!s.resize(at + n + 1u)) return s.release(), "";
+        if (at) s[at - 1u] = ' '; // over the previous terminator
+        __builtin_memcpy(s.data + at, e.name, n + 1u);
+    }
+    return s.data;
+}
+
+} // namespace glint

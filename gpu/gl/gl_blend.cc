@@ -1,0 +1,207 @@
+// Blending and colour masks per draw buffer: GL 2.1, EXT_draw_buffers2 and ARB_draw_buffers_blend
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "gl/gl_int.h"
+
+using namespace glint;
+
+namespace {
+
+// GL 2.1 table 4.2
+bool valid_factor(GLenum f, bool dst) {
+    switch (f) {
+    case GL_ZERO: case GL_ONE: case GL_SRC_COLOR: case GL_ONE_MINUS_SRC_COLOR: case GL_DST_COLOR:
+    case GL_ONE_MINUS_DST_COLOR: case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA: case GL_DST_ALPHA:
+    case GL_ONE_MINUS_DST_ALPHA: case GL_CONSTANT_COLOR: case GL_ONE_MINUS_CONSTANT_COLOR: case GL_CONSTANT_ALPHA:
+    case GL_ONE_MINUS_CONSTANT_ALPHA:
+        return true;
+    case GL_SRC_ALPHA_SATURATE: return !dst;
+    default: return false;
+    }
+}
+
+bool valid_equation(GLenum e) {
+    return e == GL_FUNC_ADD || e == GL_FUNC_SUBTRACT || e == GL_FUNC_REVERSE_SUBTRACT || e == GL_MIN || e == GL_MAX;
+}
+
+// Draw buffers [first, end) of a command: all of them, or the one at buf
+struct Bufs {
+    uint32_t first, end;
+};
+constexpr Bufs kAllBufs{0, kMaxDrawBuffers};
+
+// GL 4.0 and Mesa raise GL_INVALID_VALUE, where the extension specifications disagree with each other
+bool one_buf(GLuint buf, Bufs& b) {
+    if (buf >= max_draw_buffers(ctx())) return set_err(GL_INVALID_VALUE), false;
+    b = {buf, buf + 1u};
+    return true;
+}
+
+void blend_func(Bufs b, GLenum src, GLenum dst, GLenum src_a, GLenum dst_a) {
+    if (!valid_factor(src, false) || !valid_factor(dst, true) || !valid_factor(src_a, false) || !valid_factor(dst_a, true))
+        return set_err(GL_INVALID_ENUM);
+    flush_tris();
+    GlContext& g = ctx();
+    for (uint32_t i = b.first; i < b.end; ++i)
+        g.blend[i].src_rgb = src, g.blend[i].dst_rgb = dst, g.blend[i].src_a = src_a, g.blend[i].dst_a = dst_a;
+    const GlBlend& f = g.blend[0];
+    g.blend_add = f.src_rgb == GL_ONE && f.dst_rgb == GL_ONE;
+    g.blend_mul2x = f.src_rgb == GL_DST_COLOR && f.dst_rgb == GL_SRC_COLOR;
+    g.blend_mul = g.blend_mul2x || (f.src_rgb == GL_DST_COLOR && f.dst_rgb == GL_ZERO) ||
+                  (f.src_rgb == GL_ZERO && f.dst_rgb == GL_SRC_COLOR);
+    g.blend_srccol = f.src_rgb == GL_ONE_MINUS_DST_COLOR || f.dst_rgb == GL_ONE_MINUS_SRC_COLOR;
+    g.blend_dsta = f.src_rgb == GL_DST_ALPHA || f.dst_rgb == GL_ONE_MINUS_DST_ALPHA;
+    g.state_dirty = true;
+}
+
+void blend_equation(Bufs b, GLenum rgb, GLenum alpha) {
+    if (!valid_equation(rgb) || !valid_equation(alpha)) return set_err(GL_INVALID_ENUM);
+    GlContext& g = ctx();
+    for (uint32_t i = b.first; i < b.end; ++i) g.blend[i].eq = rgb, g.blend[i].eq_alpha = alpha;
+}
+
+void write_mask(Bufs b, GLboolean r, GLboolean gr, GLboolean bl, GLboolean a) {
+    GlContext& g = ctx();
+    const uint8_t m = static_cast<uint8_t>((r ? 1u : 0u) | (gr ? 2u : 0u) | (bl ? 4u : 0u) | (a ? 8u : 0u));
+    for (uint32_t i = b.first; i < b.end; ++i) g.blend[i].mask = m;
+    fb_color_write();
+}
+
+void enable_indexed(GLenum cap, GLuint index, bool on) {
+    if (cap != GL_BLEND) return set_err(GL_INVALID_ENUM);
+    Bufs b;
+    if (one_buf(index, b)) blend_enable(b.first, b.end, on);
+}
+
+// Indexed state (EXT_draw_buffers2, ARB_draw_buffers_blend); number of values, 0 after an error
+int indexed_state(GLenum target, GLuint index, GLint v[4]) {
+    if (target != GL_COLOR_WRITEMASK && target != GL_BLEND && !blend_state_name(target)) return set_err(GL_INVALID_ENUM), 0;
+    Bufs b;
+    if (!one_buf(index, b)) return 0;
+    const GlBlend& f = ctx().blend[index];
+    if (target == GL_COLOR_WRITEMASK) {
+        for (int i = 0; i < 4; ++i) v[i] = f.mask >> i & 1;
+        return 4;
+    }
+    v[0] = target == GL_BLEND ? f.en : static_cast<GLint>(blend_state(f, target));
+    return 1;
+}
+
+} // namespace
+
+namespace glint {
+
+void blend_init(GlContext& g) {
+    for (GlBlend& b : g.blend) b = {GL_ONE, GL_ZERO, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_FUNC_ADD, false, 0xf};
+}
+
+void blend_enable(uint32_t first, uint32_t end, bool on) {
+    GlContext& g = ctx();
+    bool same = true;
+    for (uint32_t i = first; i < end; ++i) same = same && g.blend[i].en == on;
+    if (same) return;
+    flush_tris();
+    for (uint32_t i = first; i < end; ++i) g.blend[i].en = on;
+    g.state_dirty = true;
+}
+
+bool blend_state_name(GLenum pname) {
+    switch (pname) {
+    case GL_BLEND_SRC: case GL_BLEND_SRC_RGB: case GL_BLEND_SRC_ALPHA: case GL_BLEND_DST: case GL_BLEND_DST_RGB:
+    case GL_BLEND_DST_ALPHA: case GL_BLEND_EQUATION_RGB: case GL_BLEND_EQUATION_ALPHA:
+        return true;
+    default: return false;
+    }
+}
+
+GLenum blend_state(const GlBlend& b, GLenum pname) {
+    switch (pname) {
+    case GL_BLEND_SRC: case GL_BLEND_SRC_RGB: return b.src_rgb;
+    case GL_BLEND_DST: case GL_BLEND_DST_RGB: return b.dst_rgb;
+    case GL_BLEND_SRC_ALPHA: return b.src_a;
+    case GL_BLEND_DST_ALPHA: return b.dst_a;
+    case GL_BLEND_EQUATION_ALPHA: return b.eq_alpha;
+    default: return b.eq;
+    }
+}
+
+} // namespace glint
+
+void glBlendFunc(GLenum src, GLenum dst) { glBlendFuncSeparate(src, dst, src, dst); }
+
+void glBlendFuncSeparate(GLenum src, GLenum dst, GLenum src_a, GLenum dst_a) {
+    if (gl_compile([=] { glBlendFuncSeparate(src, dst, src_a, dst_a); })) return;
+    blend_func(kAllBufs, src, dst, src_a, dst_a);
+}
+
+void glBlendFunciARB(GLuint buf, GLenum src, GLenum dst) { glBlendFuncSeparateiARB(buf, src, dst, src, dst); }
+
+void glBlendFuncSeparateiARB(GLuint buf, GLenum src, GLenum dst, GLenum src_a, GLenum dst_a) {
+    if (gl_compile([=] { glBlendFuncSeparateiARB(buf, src, dst, src_a, dst_a); })) return;
+    Bufs b;
+    if (one_buf(buf, b)) blend_func(b, src, dst, src_a, dst_a);
+}
+
+void glBlendEquation(GLenum mode) { glBlendEquationSeparate(mode, mode); }
+
+void glBlendEquationSeparate(GLenum rgb, GLenum alpha) {
+    if (gl_compile([=] { glBlendEquationSeparate(rgb, alpha); })) return;
+    blend_equation(kAllBufs, rgb, alpha);
+}
+
+void glBlendEquationiARB(GLuint buf, GLenum mode) { glBlendEquationSeparateiARB(buf, mode, mode); }
+
+void glBlendEquationSeparateiARB(GLuint buf, GLenum rgb, GLenum alpha) {
+    if (gl_compile([=] { glBlendEquationSeparateiARB(buf, rgb, alpha); })) return;
+    Bufs b;
+    if (one_buf(buf, b)) blend_equation(b, rgb, alpha);
+}
+
+void glBlendColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a) {
+    if (gl_compile([=] { glBlendColor(r, g, b, a); })) return;
+    const float c[4] = {r, g, b, a};
+    for (int i = 0; i < 4; ++i) ctx().blend_color[i] = c[i] > 0.0f ? (c[i] < 1.0f ? c[i] : 1.0f) : 0.0f;
+}
+
+void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    if (gl_compile([=] { glColorMask(r, g, b, a); })) return;
+    write_mask(kAllBufs, r, g, b, a);
+}
+
+void glColorMaskIndexedEXT(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    if (gl_compile([=] { glColorMaskIndexedEXT(buf, r, g, b, a); })) return;
+    Bufs bufs;
+    if (one_buf(buf, bufs)) write_mask(bufs, r, g, b, a);
+}
+
+void glEnableIndexedEXT(GLenum target, GLuint index) {
+    if (gl_compile([=] { glEnableIndexedEXT(target, index); })) return;
+    enable_indexed(target, index, true);
+}
+
+void glDisableIndexedEXT(GLenum target, GLuint index) {
+    if (gl_compile([=] { glDisableIndexedEXT(target, index); })) return;
+    enable_indexed(target, index, false);
+}
+
+GLboolean glIsEnabledIndexedEXT(GLenum target, GLuint index) {
+    if (begin_reject()) return GL_FALSE;
+    if (target != GL_BLEND) return set_err(GL_INVALID_ENUM), GL_FALSE;
+    Bufs b;
+    return one_buf(index, b) && ctx().blend[index].en ? GL_TRUE : GL_FALSE;
+}
+
+void glGetBooleanIndexedvEXT(GLenum target, GLuint index, GLboolean* data) {
+    if (begin_reject()) return;
+    GLint v[4];
+    const int n = indexed_state(target, index, v);
+    for (int i = 0; data && i < n; ++i) data[i] = v[i] ? GL_TRUE : GL_FALSE;
+}
+
+void glGetIntegerIndexedvEXT(GLenum target, GLuint index, GLint* data) {
+    if (begin_reject()) return;
+    GLint v[4];
+    const int n = indexed_state(target, index, v);
+    for (int i = 0; data && i < n; ++i) data[i] = v[i];
+}

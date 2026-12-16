@@ -37,17 +37,24 @@ struct Engine {
     const uint8_t* offsets = nullptr; // LRC image layout (set_offsets() byte code)
     Mem hwsp, ring, lrc;
     uint32_t tail = 0, seqno = 0, csb_head = kCsbEntries - 1;
-    uint32_t half_seqno[2]{}, touched = 0; // last request in each ring half, halves of the open request
+    uint32_t half_seqno[2]{}, touched = 0, half = 0; // last request in each ring half, halves of the open request, half of the tail
+    uint32_t done = 0; // newest seqno seen complete, saves reads over the bus
+    uint32_t open = 0; // batches in the request that is not submitted yet
     bool pending = false, active = false, first = true, ok = false;
 };
 
 // engine.cc
 bool gt_init(Device& d);
+bool sysmem_alloc(Device& d, SysMem& m, uint64_t size);
 bool engine_start(Device& d, Engine& e);
 bool ring_begin(Engine& e, uint32_t dwords);
 void ring_emit(Engine& e, uint32_t v);
 void emit_request_start(Engine& e);
 bool request_end(Engine& e);
+// Adds a batch buffer to the open request, which runs at request_flush(), any wait or when it is full
+bool request_batch(Engine& e, uint64_t va);
+bool request_flush(Engine& e);
+inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.open ? 1u : 0u); } // of the newest batch
 bool seqno_passed(Engine& e, uint32_t s);
 bool engine_wait(Engine& e, uint32_t s);
 bool engine_idle(Engine& e);

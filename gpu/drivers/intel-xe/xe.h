@@ -23,7 +23,7 @@ inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u <
 
 inline constexpr uint64_t kLmemReserved = 1ull << 20; // legacy low memory (intel_region_lmem.c:156-166)
 inline constexpr uint32_t kGsmOffset = 8u << 20;      // GGTT PTEs at BAR0 + 8 MiB (intel_ggtt.c:1190)
-inline constexpr uint64_t kPage = 4096;
+inline constexpr uint64_t kPage = 4096, kBigPage = 2ull << 20; // PPGTT page sizes in use
 
 // 64-bit by 32-bit division without libgcc helpers on 32-bit targets.
 [[nodiscard]] inline uint64_t div64(uint64_t n, uint32_t d) { return abi::divmod_u64_u32(n, d); }
@@ -33,6 +33,12 @@ struct Mem {
     uint64_t size = 0;
     uint64_t gtt = 0;  // GGTT address, 0 if not mapped
     [[nodiscard]] explicit operator bool() const { return size != 0; }
+};
+
+// System memory both the CPU (cached) and the engines use
+struct SysMem {
+    uint8_t* cpu = nullptr;
+    uint64_t gtt = 0, size = 0; // address in the engines' PPGTT
 };
 
 struct Device {
@@ -54,9 +60,12 @@ struct Device {
     Display* disp = nullptr;
     Ppgtt* ppgtt = nullptr; // shared by every context
     Engine* bcs = nullptr;
+    bool blt_narrow = false; // 8 and 16 bpp blitter commands passed their self-test
+    bool blt_fast32 = false; // ... and the fast colour fill at 32 bpp
     Engine* rcs = nullptr;
     Render* r3d = nullptr;  // RCS 3D pipeline state (pipe hooks)
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
+    SysMem readback;      // blitter target of pixel reads, allocated on first use
     Mem scratch;          // zeroed page behind every unused GGTT entry
     gpu::Vec<Mem> maps;   // live GGTT mappings, mirrored into the blitter PPGTT
     bool (*on_map)(Device& d, const Mem& m) = nullptr;

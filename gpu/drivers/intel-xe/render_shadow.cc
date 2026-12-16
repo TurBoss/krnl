@@ -268,7 +268,7 @@ bool depth_supported(Device& d, const P::Surface& zs) {
 bool tex_supported(Device&, const P::Texture& t) {
     if (fmt_tex(t.fmt) == kNoSurfaceFormat || !t.width || !t.height || t.width > 16384 || t.height > 16384) return false;
     if (is_1d(t) && (P::fmt_info(t.fmt).compressed || t.height != 1)) return false;
-    if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && t.depth % 6) return false;
+    if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && P::view_layers(t) % 6) return false;
     return t.levels <= 15;
 }
 
@@ -347,17 +347,21 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     case abi::PipeTexTarget::kCubeArray: out.type = kSurftypeCube; break;
     default: out.type = kSurftype2D; break;
     }
-    out.depth = t.target == abi::PipeTexTarget::k3D ? t.depth : layer_count(t);
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
+    out.depth = P::view_layers(t) ? P::view_layers(t) : 1;
+    out.layer = is3d ? 0 : t.first_layer;
+    const uint32_t dim = is3d ? 3 : is_1d(t) ? 1 : 2; // views of one texture share its shadow
     if (!before_gpu_read(d, t.mem)) return false;
     if (!needs_shadow(t)) {
         out.addr = pool_va(d, t.mem.vram);
         out.pitch = (t.width + (fi.compressed ? 3 : 0)) / (fi.compressed ? 4 : 1) * fi.bytes;
+        if (t.pitch) out.pitch = t.pitch;
         out.levels = 1, out.min_lod = 0;
         return true;
     }
     Shadow* s = find(d, t.mem.vram, ShadowKind::kTexture);
     if (s && (s->fmt != t.fmt || s->width != t.width || s->height != t.height || s->depth != t.depth ||
-              s->levels != t.levels || s->target != static_cast<uint32_t>(t.target) || s->serial != t.serial)) {
+              s->levels != t.levels || s->dim != dim || s->serial != t.serial)) {
         drop(d, s);
         s = nullptr;
     }
@@ -366,7 +370,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
         s = create(d, t.mem, y.bytes);
         if (!s) return false;
         s->fmt = t.fmt, s->width = t.width, s->height = t.height, s->depth = t.depth, s->levels = t.levels;
-        s->target = static_cast<uint32_t>(t.target), s->serial = t.serial, s->pitch = y.pitch;
+        s->dim = dim, s->serial = t.serial, s->pitch = y.pitch;
     }
     s->last_use = r.serial;
     if (!s->shadow_valid && !upload_tex(d, *s, t)) return false;

@@ -282,6 +282,17 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
     if (g.pack_swap) swap_elems(p, px_bytes(format, type), swap_elem(type));
 }
 
+bool generic_compressed(GLenum f) {
+    switch (f) {
+    case GL_COMPRESSED_ALPHA: case GL_COMPRESSED_LUMINANCE: case GL_COMPRESSED_LUMINANCE_ALPHA:
+    case GL_COMPRESSED_INTENSITY: case GL_COMPRESSED_RGB: case GL_COMPRESSED_RGBA:
+    case GL_COMPRESSED_SRGB: case GL_COMPRESSED_SRGB_ALPHA: case GL_COMPRESSED_SLUMINANCE:
+    case GL_COMPRESSED_SLUMINANCE_ALPHA: case GL_COMPRESSED_RED: case GL_COMPRESSED_RG:
+        return true;
+    default: return false;
+    }
+}
+
 // Base internal format of a texture internalformat (GL 2.1 tables 3.15 - 3.17), GL_NONE if unknown.
 GLenum base_internal_format(GLint f) {
     switch (f) {
@@ -295,6 +306,9 @@ GLenum base_internal_format(GLint f) {
     case 3: case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: case GL_RGB8: case GL_RGB10:
     case GL_RGB12: case GL_RGB16: case GL_SRGB: case GL_SRGB8: case GL_COMPRESSED_RGB: case GL_COMPRESSED_SRGB:
         return GL_RGB;
+    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: return ctx().glsl ? GL_RGB : GL_NONE;
+    case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
+        return ctx().glsl ? GL_RGBA : GL_NONE;
     case 4: case GL_RGBA: case GL_RGBA2: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2:
     case GL_RGBA12: case GL_RGBA16: case GL_SRGB_ALPHA: case GL_SRGB8_ALPHA8: case GL_COMPRESSED_RGBA:
     case GL_COMPRESSED_SRGB_ALPHA:
@@ -429,23 +443,25 @@ void index_rgba(uint32_t i, float rgba[4]) {
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store) {
     GlContext& g = ctx();
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
-    const bool depth = format == GL_DEPTH_COMPONENT, stencil = format == GL_STENCIL_INDEX;
+    const bool both = format == GL_DEPTH_STENCIL; // EXT_packed_depth_stencil
+    const bool depth = format == GL_DEPTH_COMPONENT || both, stencil = format == GL_STENCIL_INDEX;
     const bool ci = format == GL_COLOR_INDEX, bitmap = type == GL_BITMAP;
     // Index data: integer types or GL_BITMAP; GL_BITMAP only with index formats (section 3.6.4)
-    // GL_DEPTH_STENCIL draws are not implemented: rejected as before packed depth/stencil pixel types
-    if (format == GL_INTENSITY || format == GL_DEPTH_STENCIL || (bitmap && !ci && !stencil) ||
+    if (format == GL_INTENSITY || (bitmap && !ci && !stencil) ||
         (ci && !bitmap && !type_bytes(type) && !packed(type)))
         return set_err(GL_INVALID_ENUM);
     if (ci && !bitmap && packed(type)) return set_err(GL_INVALID_OPERATION);
     if (!ci && !bitmap)
         if (const GLenum e = px_error(format, type)) return set_err(e);
     if (begin_reject()) return;
-    if ((depth && !active_has_depth(g)) || (stencil && !active_has_stencil(g))) return set_err(GL_INVALID_OPERATION);
+    if ((depth && !active_has_depth(g)) || ((stencil || both) && !active_has_stencil(g))) return set_err(GL_INVALID_OPERATION);
     if (!fb_draw_ok()) return;
     if (!g.raster_valid || fb_raster(GL_DRAW_PIXEL_TOKEN) || !w || !h || !pixels || !g.glsl) return;
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
     gpu::Vec<uint32_t> img;
     if (!img.resize(size_t{uw} * uh)) return set_err(GL_OUT_OF_MEMORY);
+    gpu::Vec<uint32_t> st_img;
+    if (both && !st_img.resize(size_t{uw} * uh)) return set_err(GL_OUT_OF_MEMORY);
     gpu::Vec<uint8_t> bits;
     if (bitmap) {
         if (!bits.resize(size_t{uw} * uh)) return set_err(GL_OUT_OF_MEMORY);
@@ -468,6 +484,12 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
                 out[x] = to8(v[3]) << 24 | to8(v[0]) << 16 | to8(v[1]) << 8 | to8(v[2]);
                 continue;
             }
+            if (both) {
+                uint32_t st;
+                px_unpack_ds(p, out[x], st);
+                st_img[size_t{y} * uw + x] = st << 16; // red channel
+                continue;
+            }
             float v[4];
             px_unpack(format, type, p, v);
             if (depth) {
@@ -478,8 +500,10 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
         }
     }
     const float x0 = g.raster_pos[0], y0 = g.raster_pos[1];
-    const PixDraw kind = depth ? PixDraw::kDepth : stencil ? PixDraw::kStencil : PixDraw::kColor;
-    if (!glsl_draw_image(kind, img.data(), uw, uh, x0, y0, x0 + g.zoom_x * w, y0 + g.zoom_y * h))
+    const PixDraw kind = both ? PixDraw::kDepthDirect : depth ? PixDraw::kDepth : stencil ? PixDraw::kStencil : PixDraw::kColor;
+    const float x1 = x0 + g.zoom_x * w, y1 = y0 + g.zoom_y * h;
+    if (!glsl_draw_image(kind, img.data(), uw, uh, x0, y0, x1, y1) ||
+        (both && !glsl_draw_image(PixDraw::kStencil, st_img.data(), uw, uh, x0, y0, x1, y1)))
         set_err(GL_OUT_OF_MEMORY);
 }
 

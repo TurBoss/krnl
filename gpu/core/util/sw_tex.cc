@@ -264,6 +264,8 @@ void init_unit(TexStage& ts, uint32_t un) {
         lv.off = pipe::linear_offset(t, l, is3d ? 0 : t.first_layer);
         lv.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
         lv.pitch = fi.compressed ? ((lv.w + 3) / 4) * fi.bytes : lv.w * fi.bytes;
+        if (t.pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D && t.pitch >= lv.pitch) // rows apart
+            lv.slice = uint64_t{t.pitch} * (lv.h - 1) + lv.pitch, lv.pitch = t.pitch;
         lv.ok = lv.off <= size && lv.slice * lv.d <= size - lv.off;
     }
     u.base_level = t.base_level < u.levels ? t.base_level : u.levels - 1;

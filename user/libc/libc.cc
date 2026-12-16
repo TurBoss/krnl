@@ -17,6 +17,7 @@
 #include "libc/math.h"
 #include "libc/sys/mman.h"
 #include "abi/endian.h"
+#include "../common/memops.h"
 #include "../common/ring_client.h"
 #include "../common/tlsf.h"
 #include "fltconv.h"
@@ -414,106 +415,22 @@ char* strcpy(char* dst, const char* src) {
 }
 
 void* memcpy(void* dst, const void* src, size_t n) {
-    using WordAlias [[gnu::may_alias]] = uintptr_t;
-    constexpr size_t kW = sizeof(uintptr_t);
-    auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = static_cast<const uint8_t*>(src);
-    if (n >= kW && ((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & (kW - 1u)) == 0u) {
-        while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (kW - 1u)) != 0u) {
-            *d++ = *s++;
-            --n;
-        }
-        auto* dw = reinterpret_cast<WordAlias*>(d);
-        const auto* sw = reinterpret_cast<const WordAlias*>(s);
-        while (n >= kW) {
-            *dw++ = *sw++;
-            n -= kW;
-        }
-        d = reinterpret_cast<uint8_t*>(dw);
-        s = reinterpret_cast<const uint8_t*>(sw);
-    }
-    while (n-- > 0) *d++ = *s++;
+    usr::memops::copy_up(dst, src, n);
     return dst;
 }
 
 void* memset(void* dst, int c, size_t n) {
-    using WordAlias [[gnu::may_alias]] = uintptr_t;
-    constexpr size_t kW = sizeof(uintptr_t);
-    auto* d = static_cast<uint8_t*>(dst);
-    const uint8_t b = static_cast<uint8_t>(c);
-    if (n >= kW) {
-        while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (kW - 1u)) != 0u) {
-            *d++ = b;
-            --n;
-        }
-        uintptr_t fill = b;
-        fill |= fill << 8;
-        fill |= fill << 16;
-#if __SIZEOF_POINTER__ == 8
-        fill |= fill << 32;
-#endif
-        auto* dw = reinterpret_cast<WordAlias*>(d);
-        while (n >= kW) {
-            *dw++ = fill;
-            n -= kW;
-        }
-        d = reinterpret_cast<uint8_t*>(dw);
-    }
-    while (n-- > 0) *d++ = b;
+    usr::memops::fill(dst, static_cast<uint8_t>(c), n);
     return dst;
 }
 
 void* memmove(void* dst, const void* src, size_t n) {
-    using WordAlias [[gnu::may_alias]] = uintptr_t;
-    constexpr size_t kW = sizeof(uintptr_t);
-    auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = static_cast<const uint8_t*>(src);
-    if (d < s) {
-        if (n >= kW && ((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & (kW - 1u)) == 0u) {
-            while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (kW - 1u)) != 0u) {
-                *d++ = *s++;
-                --n;
-            }
-            auto* dw = reinterpret_cast<WordAlias*>(d);
-            const auto* sw = reinterpret_cast<const WordAlias*>(s);
-            while (n >= kW) {
-                *dw++ = *sw++;
-                n -= kW;
-            }
-            d = reinterpret_cast<uint8_t*>(dw);
-            s = reinterpret_cast<const uint8_t*>(sw);
-        }
-        while (n-- > 0) *d++ = *s++;
-    } else if (d > s) {
-        d += n;
-        s += n;
-        if (n >= kW && ((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & (kW - 1u)) == 0u) {
-            while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (kW - 1u)) != 0u) {
-                *--d = *--s;
-                --n;
-            }
-            auto* dw = reinterpret_cast<WordAlias*>(d);
-            const auto* sw = reinterpret_cast<const WordAlias*>(s);
-            while (n >= kW) {
-                *--dw = *--sw;
-                n -= kW;
-            }
-            d = reinterpret_cast<uint8_t*>(dw);
-            s = reinterpret_cast<const uint8_t*>(sw);
-        }
-        while (n-- > 0) *--d = *--s;
-    }
+    if (dst < src) usr::memops::copy_up(dst, src, n);
+    else if (dst > src) usr::memops::copy_down(dst, src, n);
     return dst;
 }
 
-int memcmp(const void* a, const void* b, size_t n) {
-    const auto* x = static_cast<const uint8_t*>(a);
-    const auto* y = static_cast<const uint8_t*>(b);
-    for (size_t i = 0; i < n; ++i) {
-        if (x[i] != y[i]) return static_cast<int>(x[i]) - static_cast<int>(y[i]);
-    }
-    return 0;
-}
+int memcmp(const void* a, const void* b, size_t n) { return usr::memops::compare(a, b, n); }
 
 int open(const char* path, int flags, ...) {
     if (!path) { errno = EINVAL; return -1; }
