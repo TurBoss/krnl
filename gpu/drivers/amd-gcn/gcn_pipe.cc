@@ -777,13 +777,17 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const bool poly_off = (st.rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)) != 0u;
     if (poly_off) {
         su_sc |= (1u << 11) | (1u << 12); // POLY_OFFSET_FRONT_ENABLE | POLY_OFFSET_BACK_ENABLE
-        const bool is_z32f = st.zs.valid() && (st.zs.fmt == P::PipeFmt::kZ32Float);
-        const uint32_t db_fmt_cntl = is_z32f ? ((23u << 0) | (1u << 8)) : (16u << 0); // NEG_ONE_BIT + FLOAT_OFFSET
+        // POLY_OFFSET_NEG_NUM_DB_BITS -16 / -24 / -23 (float) with units x4 / x2 / x1 (Mesa si_create_rs_state)
+        const P::PipeFmt zf = st.zs.valid() ? st.zs.fmt : P::PipeFmt::kZ24UnormS8Uint;
+        const bool z16 = zf == P::PipeFmt::kZ16Unorm;
+        const bool zfloat = zf == P::PipeFmt::kZ32Float || zf == P::PipeFmt::kZ32FloatS8X24Uint;
+        const uint32_t db_fmt_cntl = z16 ? (0x100u - 16u) : zfloat ? ((0x100u - 23u) | (1u << 8)) : (0x100u - 24u);
+        const float units = st.rs.offset_units * (z16 ? 4.0f : zfloat ? 1.0f : 2.0f);
         pm4_set_context_reg(emit, kCtxPaSuPolyOffsetDbFmtCntl, db_fmt_cntl);
         pm4_set_context_reg(emit, kCtxPaSuPolyOffsetClamp, f32_bits(st.rs.offset_clamp));
         const uint32_t off_vals[4] = {
-            f32_bits(st.rs.offset_factor * 16.0f), f32_bits(st.rs.offset_units),
-            f32_bits(st.rs.offset_factor * 16.0f), f32_bits(st.rs.offset_units),
+            f32_bits(st.rs.offset_factor * 16.0f), f32_bits(units),
+            f32_bits(st.rs.offset_factor * 16.0f), f32_bits(units),
         };
         pm4_set_context_reg_seq(emit, kCtxPaSuPolyOffsetFrontScale, off_vals, 4u);
     }
@@ -1012,7 +1016,7 @@ bool rect_draw(GcnDev* d, P::State& st, const P::Rect& r, uint32_t w, uint32_t h
     st.attrib[1] = {1u, 0u, P::PipeFmt::kR32G32B32A32Float, 16u};
     st.nattrib = 2u;
     st.vp = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
-    st.rs.flags = abi::kPipeRsFrontCcw | abi::kPipeRsClipHalfZ | abi::kPipeRsFlatFirst;
+    st.rs.flags |= abi::kPipeRsFrontCcw | abi::kPipeRsClipHalfZ | abi::kPipeRsFlatFirst;
     st.rs.cull = abi::PipeCull::kNone;
     P::Draw dr;
     dr.prim = abi::PipePrim::kTriangleStrip, dr.count = 4u;
