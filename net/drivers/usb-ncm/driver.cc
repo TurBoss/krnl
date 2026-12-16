@@ -32,8 +32,8 @@ bool ncm_setup(UsbNet* d) {
     if ((p[2] & 2u) && !set(kReqSetNtbFormat, 0u, nullptr, 0u)) return false; // also speaks NTB32: choose NTB16
 
     d->rx_size = in_max;
-    if (in_max < kMinBlock || in_max > usb::kMaxPipeBuf) {
-        d->rx_size = in_max < kMinBlock ? kMinBlock : usb::kMaxPipeBuf;
+    if (in_max < kMinBlock || in_max > d->hcd->max_buf) {
+        d->rx_size = in_max < kMinBlock ? kMinBlock : d->hcd->max_buf;
         uint8_t size[4];
         abi::wr_le32(size, d->rx_size);
         if (!set(kReqSetNtbInputSize, 0u, size, sizeof(size))) return false;
@@ -44,10 +44,10 @@ bool ncm_setup(UsbNet* d) {
         (void)set(kReqSetMaxDatagramSize, 0u, size, sizeof(size));
     }
 
-    if (!out_max) out_max = usb::kMaxPipeBuf;
+    if (!out_max) out_max = d->hcd->max_buf;
     d->ncm.out_max = out_max;
     // A block below the maximum must end in a short packet, so one byte stays free for padding.
-    d->tx_size = out_max > usb::kMaxPipeBuf ? usb::kMaxPipeBuf - 1u : out_max;
+    d->tx_size = out_max > d->hcd->max_buf ? d->hcd->max_buf - 1u : out_max;
     const uint32_t fit = d->tx_size / 512u ? d->tx_size / 512u : 1u;
     d->tx_max_frames = max_frames && max_frames < fit ? max_frames : fit;
 

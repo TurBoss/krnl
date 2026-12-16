@@ -1282,7 +1282,8 @@ struct Task {
     uint8_t time_slice;
     int32_t running_on_cpu;
     uint32_t last_cpu;
-    hal::VirtAddr blocked_futex_va;
+    hal::VirtAddr blocked_futex_va; // in shared memory offset | 1, 0 = none
+    uint32_t blocked_futex_shm;     // object of a futex in shared memory, else 0
     bool is_server;
     bool is_thread;
     TaskState state;
@@ -4789,11 +4790,31 @@ void irq_unmask_owned(uint32_t slot) {
     for (const uint32_t irq : g_tasks[slot].irqs) irq_unmask_if_serviced(irq);
 }
 
+// A futex in shared memory is the same one in every process that maps the object.
+struct FutexKey {
+    hal::VirtAddr va;
+    uint32_t shm;
+};
+
+bool futex_key(Task* t, uint64_t addr, FutexKey* key) {
+    const hal::VirtAddr va = static_cast<hal::VirtAddr>(addr);
+    if ((va & 3u) != 0 || va < g_boot->user_vbase || va + 4 > g_boot->user_vbase + g_boot->user_vsize) return false;
+    const kern::ShmRef* r = vm_task(t).vm.shm_overlap(va, va + 4, g_boot->page_size);
+    *key = r ? FutexKey{(va - r->va) | 1u, r->id} : FutexKey{va, 0u};
+    return true;
+}
+
+// Wait list entry of a futex; different ones may share it.
+uint64_t futex_id(const Task& t, const FutexKey& key) {
+    return key.shm ? (static_cast<uint64_t>(key.shm) << 32) ^ key.va : (static_cast<uint64_t>(t.aspace) << 48) ^ key.va;
+}
+
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(abi::IpcMsg)) {
         return abi::kErrInval;
     }
     if (sqe.handle == abi::kIpcRecvAny) {
+        t->blocked_futex_va = 0;
         // A wait that ends for another reason than its timeout must not leave the deadline to the next one.
         const auto ended = [t](int32_t status) {
             t->sleep_until_tick = 0;
@@ -4820,6 +4841,14 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             t->blocked_svc_idx = -1;
             return ended(abi::kErrAgain);
         }
+        FutexKey futex{};
+        if ((sqe.op_flags & abi::kIpcRecvWakeFutex) != 0) {
+            uint32_t cur = 0;
+            if (!futex_key(t, sqe.aux[2], &futex) || !copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.aux[2]), sizeof(cur))) {
+                return abi::kErrInval;
+            }
+            if (cur != static_cast<uint32_t>(sqe.offset)) return ended(0);
+        }
         int32_t wake_irq = -1;
         if ((sqe.op_flags & abi::kIpcRecvWakeIrq) != 0) {
             const uint64_t irq = sqe.aux[0];
@@ -4831,11 +4860,14 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             // A pending IRQ ends the wait at once; the line stays masked until the device was serviced.
             if (any ? irq_consume_any(t->slot) : irq_consume(static_cast<uint32_t>(irq), t->slot)) return ended(0);
         }
-        t->set_state(TaskState::kBlocked);
+        if (futex.va) t->wait_on(WaitOn::kFutex, futex_id(*t, futex));
+        else t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -2;
         t->blocked_req_id = 0;
         t->blocked_deadline_ticks = 0;
         t->blocked_irq = wake_irq;
+        t->blocked_futex_va = futex.va;
+        t->blocked_futex_shm = futex.shm;
         if (kcons_owner) g_kcons_waiting = wake_klog; // other servers' waits must not clear the console's
         if (!timed) {
             t->sleep_until_tick = 0;
@@ -4853,6 +4885,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
                 t->set_state(TaskState::kRunnable);
                 t->blocked_svc_idx = -1;
                 t->blocked_irq = -1;
+                t->blocked_futex_va = 0;
                 t->sleep_until_tick = 0;
                 return 0;
             }
@@ -5690,7 +5723,8 @@ void shm_free_if_unreferenced(size_t idx) {
 }
 
 // Creates a zeroed SHM object of npages with one reference; returns its id, or 0 when out of memory.
-uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow) {
+// With `dma` the pages are contiguous and end at or below `limit` (0 = anywhere).
+uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma = false, uint64_t limit = 0) {
     if (npages == 0 || npages > g_pmm.free_pages() || npages > 0xFFFFFFFFu) return 0;
     ShmObject obj{};
     obj.npages = static_cast<uint32_t>(npages);
@@ -5703,8 +5737,13 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow) {
         obj.more.release();
     };
     if (npages > 1 && !obj.more.reserve(npages - 1u)) return 0;
+    const hal::PhysAddr base = dma ? dma_alloc_pages(npages, limit) : 0;
+    if (dma && base == 0) {
+        obj.more.release();
+        return 0;
+    }
     for (size_t p = 0; p < npages; ++p) {
-        const hal::PhysAddr pa = g_pmm.alloc_page();
+        const hal::PhysAddr pa = dma ? base + static_cast<hal::PhysAddr>(p) * g_boot->page_size : g_pmm.alloc_page();
         if (pa == 0) {
             discard();
             return 0;
@@ -5774,9 +5813,15 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const uint64_t npages64 = (sqe.len > page_sz)
         ? ((static_cast<uint64_t>(sqe.len) + page_sz - 1ULL) >> page_shift)
         : 1ULL;
+    const bool dma = (sqe.op_flags & abi::kShmDma) != 0;
+    if (dma && (npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
+    if (dma && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->id)) return abi::kErrPerm;
     SlotList allow;
     (void)allow.add(static_cast<uint32_t>(current_idx_ref()));
-    if (t->is_server) {
+    if (dma) {
+        const Task* client = sqe.handle ? find_task_by_id(sqe.handle) : nullptr;
+        if (client) (void)allow.add(client->slot);
+    } else if (t->is_server) {
         for (size_t i = 0; i < g_services.size(); ++i) {
             if (g_services[i].active && g_services[i].remote_cpu == 0 &&
                 g_services[i].owner_task_idx == current_idx_ref() &&
@@ -5785,7 +5830,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
             }
         }
     }
-    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->id, allow); // takes over the list
+    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->id, allow, dma, sqe.aux[2]); // takes over the list
     if (sid == 0) {
         allow.release();
         return abi::kErrNoMem;
@@ -5796,6 +5841,13 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
         return abi::kErrNoMem;
     }
     r->owned = 1;
+    const uint64_t pa = dma ? static_cast<uint64_t>(shm_page_pa(sid, 0)) : 0u;
+    if (dma && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
+        r->owned = 0;
+        vm_task(t).vm.shm_drop_if_unused(sid);
+        shm_unref(sid, 1);
+        return abi::kErrPerm;
+    }
     return static_cast<int32_t>(sid);
 }
 
@@ -7731,35 +7783,43 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     return static_cast<int32_t>(t.id);
 }
 
-uint64_t futex_key(const Task& t, hal::VirtAddr va) { return (static_cast<uint64_t>(t.aspace) << 48) ^ va; }
-
 int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
-    if ((va & 3u) != 0 || va < g_boot->user_vbase || va + 4 > g_boot->user_vbase + g_boot->user_vsize) {
+    FutexKey key{};
+    if (!futex_key(t, sqe.addr, &key)) {
         return abi::kErrInval;
     }
     uint32_t cur = 0;
-    if (!copy_from_user(&cur, va, sizeof(cur))) {
+    if (!copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.addr), sizeof(cur))) {
         return abi::kErrPerm;
     }
-    if (cur != sqe.op_flags) {
+    const uint32_t ms = static_cast<uint32_t>(sqe.aux[0]);
+    const bool expired = ms != 0 && t->sleep_until_tick != 0 && g_timer_ticks >= t->sleep_until_tick;
+    if (cur != sqe.op_flags || expired) {
+        t->sleep_until_tick = 0;
+        t->blocked_futex_va = 0;
         return abi::kErrOk;
     }
-    t->wait_on(WaitOn::kFutex, futex_key(*t, va));
-    t->blocked_futex_va = va;
+    if (ms != 0 && t->sleep_until_tick == 0) {
+        t->sleep_until_tick = g_timer_ticks + (static_cast<uint64_t>(ms) + 9u) / 10u;
+        t->sleep_op = sqe.opcode;
+        note_task_deadline(*t, t->sleep_until_tick);
+    }
+    t->wait_on(WaitOn::kFutex, futex_id(*t, key));
+    t->blocked_futex_va = key.va;
+    t->blocked_futex_shm = key.shm;
     *should_resched = true;
     return abi::kErrAgain;
 }
 
 int32_t handle_futex_wake(Task* t, const abi::Sqe& sqe) {
-    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
-    if ((va & 3u) != 0 || va < g_boot->user_vbase || va + 4 > g_boot->user_vbase + g_boot->user_vsize) {
+    FutexKey key{};
+    if (!futex_key(t, sqe.addr, &key)) {
         return abi::kErrInval;
     }
     const uint32_t max_wake = sqe.op_flags;
     int32_t woken = 0;
-    for_waiters(WaitOn::kFutex, futex_key(*t, va), [&](Task& w) {
-        if (w.aspace != t->aspace || w.blocked_futex_va != va) return true;
+    for_waiters(WaitOn::kFutex, futex_id(*t, key), [&](Task& w) {
+        if (w.blocked_futex_va != key.va || w.blocked_futex_shm != key.shm || (key.shm == 0 && w.aspace != t->aspace)) return true;
         w.blocked_futex_va = 0;
         w.set_state(TaskState::kRunnable);
         kick_idle_cpu_for(w.slot);

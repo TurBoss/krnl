@@ -19,6 +19,8 @@ extern const uint8_t g_mod_net_srv_start[];
 extern const uint8_t g_mod_net_srv_end[];
 extern const uint8_t g_mod_tmpfs_srv_start[];
 extern const uint8_t g_mod_tmpfs_srv_end[];
+extern const uint8_t g_mod_usb_srv_start[];
+extern const uint8_t g_mod_usb_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 extern const uint8_t g_mod_sh_start[];
@@ -112,6 +114,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("fs-srv",    g_mod_fs_srv_start,    g_mod_fs_srv_end);
     add("net-srv",   g_mod_net_srv_start,   g_mod_net_srv_end);
     add("tmpfs-srv", g_mod_tmpfs_srv_start, g_mod_tmpfs_srv_end);
+    add("usb-srv", g_mod_usb_srv_start, g_mod_usb_srv_end);
     add("hello",     g_mod_hello_start,     g_mod_hello_end);
     add("sh",        g_mod_sh_start,        g_mod_sh_end);
     add("wc",        g_mod_wc_start,        g_mod_wc_end);

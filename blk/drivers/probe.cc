@@ -152,7 +152,8 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
         }
     }
 
-    // Pass 2: USB Mass Storage (BOT / SCSI-over-USB on xHCI cls=0c:03:30)
+    // Pass 2: USB Mass Storage, then FireWire disks
+    count += probe_usb_msc(ring, out_devs + count, max_devs - count);
     p = pbuf.data();
     while (*p != '\0' && count < max_devs) {
         const char* ln = p;
@@ -160,12 +161,7 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
         const size_t ll = static_cast<size_t>(p - ln);
         if (*p == '\n') ++p;
         if (ll < 26 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
-        if (match_cls(ln, ll, "cls=0c:03")) {
-            abi::PciDevInfo pinfo{};
-            if (map_bdf(ln, &pinfo)) {
-                if (push(probe_usb_msc_pci(ring, pinfo, pid))) return count;
-            }
-        } else if (match_cls(ln, ll, "cls=0c:00")) {
+        if (match_cls(ln, ll, "cls=0c:00")) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
                 if (push(sbp2::probe_sbp2_pci(ring, pinfo))) return count;

@@ -58,6 +58,13 @@ g_mod_tmpfs_srv_start:
 g_mod_tmpfs_srv_end:
 
 .balign 16
+.global g_mod_usb_srv_start
+.global g_mod_usb_srv_end
+g_mod_usb_srv_start:
+    .incbin "usb-srv.elf"
+g_mod_usb_srv_end:
+
+.balign 16
 .global g_mod_wc_start
 .global g_mod_wc_end
 g_mod_wc_start:

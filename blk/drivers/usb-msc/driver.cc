@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/blk_drv.h"
-#include "core/usb.h"
+#include "common/mem.h"
+#include "core/usb_client.h"
 
 namespace blk {
 namespace {
@@ -32,20 +33,18 @@ static_assert(sizeof(MscCsw) == 13);
 
 struct UsbMscDev {
     BlkDev      base{};
-    usb::UsbBus bus{};
+    usb::UsbHcd* hcd = nullptr;
+    usb::UsbMscEndpoint ep{};
     uint32_t    tag = 1;
     uint64_t    total_sectors = 0;
-    uint32_t    sector_size = 512;
 };
-
-static UsbMscDev g_msc{};
 
 bool msc_bot_cmd(UsbMscDev* d, const uint8_t* cdb, uint8_t cdb_len,
                  void* data, uint32_t data_len, bool is_in) {
-    usb::UsbHcd* hcd = d->bus.hcd;
-    usb::UsbMscEndpoint& ep = d->bus.msc;
-    if (!hcd || !hcd->bulk_xfer || !ep.present) return false;
-
+    const usb::UsbMscEndpoint& ep = d->ep;
+    auto bulk = [&](bool in, void* buf, uint32_t len) {
+        return usb::usb_bulk_xfer(d->hcd, usb::client_device(d->hcd), in ? ep.ep_in : ep.ep_out, in, in ? ep.max_pkt_in : ep.max_pkt_out, buf, len);
+    };
     const uint32_t cur_tag = ++d->tag;
     MscCbw cbw{};
     cbw.sig = abi::cpu_to_le32(kCbwSig);
@@ -56,26 +55,15 @@ bool msc_bot_cmd(UsbMscDev* d, const uint8_t* cdb, uint8_t cdb_len,
     cbw.cb_len = (cdb_len <= 16u) ? cdb_len : 16u;
     for (uint8_t i = 0; i < cbw.cb_len; ++i) cbw.cb[i] = cdb[i];
 
-    if (hcd->bulk_xfer(hcd, ep.dev_addr, ep.speed, ep.ep_out, false,
-                       ep.max_pkt_out, &ep.toggle_out, &cbw, sizeof(cbw)) < static_cast<int32_t>(sizeof(cbw))) {
-        return false;
-    }
+    if (bulk(false, &cbw, sizeof(cbw)) < static_cast<int32_t>(sizeof(cbw))) return false;
 
-    if (data_len > 0 && data != nullptr) {
-        const uint8_t dep = is_in ? ep.ep_in : ep.ep_out;
-        const uint16_t dmps = is_in ? ep.max_pkt_in : ep.max_pkt_out;
-        uint8_t* dtog = is_in ? &ep.toggle_in : &ep.toggle_out;
-        if (hcd->bulk_xfer(hcd, ep.dev_addr, ep.speed, dep, is_in, dmps, dtog, data, data_len) < 0) {
-            return false;
-        }
-    }
+    // A device that refuses the data stage stalls it; the status follows all the same.
+    const bool moved = !data_len || !data || bulk(is_in, data, data_len) >= 0;
 
     MscCsw csw{};
-    if (hcd->bulk_xfer(hcd, ep.dev_addr, ep.speed, ep.ep_in, true,
-                       ep.max_pkt_in, &ep.toggle_in, &csw, sizeof(csw)) < static_cast<int32_t>(sizeof(csw))) {
-        return false;
-    }
-    return abi::le32_to_cpu(csw.sig) == kCswSig &&
+    const auto want = static_cast<int32_t>(sizeof(csw));
+    if (bulk(true, &csw, sizeof(csw)) < want && bulk(true, &csw, sizeof(csw)) < want) return false;
+    return moved && abi::le32_to_cpu(csw.sig) == kCswSig &&
            abi::le32_to_cpu(csw.tag) == cur_tag &&
            csw.status == 0u;
 }
@@ -114,49 +102,59 @@ bool msc_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, cons
     return msc_bot_cmd(d, cdb, 10u, const_cast<char*>(in_buf), static_cast<uint32_t>(len), false);
 }
 
-} // namespace
+uint32_t rd_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
 
-BlkDev* probe_usb_msc_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid) {
-    usb::UsbHcd* hcd = usb::open_controller(ring, pinfo, pid);
-    if (!hcd) return nullptr;
-    g_msc = UsbMscDev{};
-    if (!hcd->bulk_xfer || !usb::enumerate_bus(hcd, ring, &g_msc.bus) || !g_msc.bus.msc.present) {
-        usb::close_controller(hcd);
+bool msc_start(UsbMscDev* d) {
+    uint8_t inquiry[6] = {0x12u, 0, 0, 0, 36u, 0};
+    uint8_t answer[36]{};
+    (void)msc_bot_cmd(d, inquiry, 6u, answer, sizeof(answer), true);
+
+    uint8_t ready[6]{}; // TEST UNIT READY; the first ones report that the unit was reset
+    for (int i = 0; i < 3 && !msc_bot_cmd(d, ready, 6u, nullptr, 0, true); ++i) usb::usb_sleep_ms(*d->hcd->ring, 10u);
+
+    uint8_t capacity[10] = {0x25u, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // READ CAPACITY(10)
+    uint8_t cap[8]{};
+    if (!msc_bot_cmd(d, capacity, 10u, cap, sizeof(cap), true)) return false; // no medium
+    const uint32_t sector = rd_be32(cap + 4);
+    d->total_sectors = static_cast<uint64_t>(rd_be32(cap)) + 1u;
+    return sector == 512u; // the block layer addresses 512-byte sectors
+}
+
+BlkDev* open_disk(const abi::UsbDevInfo& info, const usb::UsbMscEndpoint& ep) {
+    auto* d = usr::make<UsbMscDev>();
+    if (!d) return nullptr;
+    d->hcd = usb::client_open(info);
+    d->ep = ep;
+    if (!d->hcd || !usb::client_claim(d->hcd, ep.iface_num, "blk-srv") || !msc_start(d)) {
+        usb::client_close(d->hcd);
+        usr::destroy(d);
         return nullptr;
     }
-    usb::keep_controller(hcd, "blk-srv");
+    d->base.name = "usb-msc";
+    d->base.read_sector = msc_read_sector;
+    d->base.write_sector = msc_write_sector;
+    return &d->base;
+}
 
-    // SCSI INQUIRY (36 bytes)
-    uint8_t inq_cdb[6] = {0x12u, 0, 0, 0, 36u, 0};
-    uint8_t inq_buf[36]{};
-    (void)msc_bot_cmd(&g_msc, inq_cdb, 6u, inq_buf, sizeof(inq_buf), true);
+} // namespace
 
-    // SCSI TEST UNIT READY (retry up to 3x for unit attention)
-    uint8_t tur_cdb[6] = {0x00u, 0, 0, 0, 0, 0};
-    for (int i = 0; i < 3; ++i) {
-        if (msc_bot_cmd(&g_msc, tur_cdb, 6u, nullptr, 0, true)) break;
-        usb::usb_delay(ring, 2);
+size_t probe_usb_msc(abi::IoRing& ring, BlkDev** out, size_t max) {
+    constexpr uint32_t kServiceMs = 10000;
+    if (!max || !usb::client_attach(ring, kServiceMs)) return 0;
+    size_t n = 0;
+    abi::UsbDevInfo info{};
+    for (uint32_t id = 0; n < max && usb::client_next(id, &info); id = info.id) {
+        usr::Vec<uint8_t> cfg;
+        usb::UsbFunctions f;
+        if (!usb::client_selected_config(info, &cfg)) continue;
+        usb::parse_functions(cfg.data(), static_cast<uint16_t>(cfg.size()), &f);
+        for (const usb::UsbMscEndpoint& ep : f.msc) {
+            if (n < max && ep.present() && (out[n] = open_disk(info, ep)) != nullptr) ++n;
+        }
     }
-
-    // SCSI READ CAPACITY(10)
-    uint8_t cap_cdb[10] = {0x25u, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    uint8_t cap_buf[8]{};
-    if (msc_bot_cmd(&g_msc, cap_cdb, 10u, cap_buf, sizeof(cap_buf), true)) {
-        const uint32_t last_lba = (static_cast<uint32_t>(cap_buf[0]) << 24) |
-                                  (static_cast<uint32_t>(cap_buf[1]) << 16) |
-                                  (static_cast<uint32_t>(cap_buf[2]) << 8) | cap_buf[3];
-        const uint32_t blk_len  = (static_cast<uint32_t>(cap_buf[4]) << 24) |
-                                  (static_cast<uint32_t>(cap_buf[5]) << 16) |
-                                  (static_cast<uint32_t>(cap_buf[6]) << 8) | cap_buf[7];
-        g_msc.total_sectors = static_cast<uint64_t>(last_lba) + 1ULL;
-        g_msc.sector_size = blk_len ? blk_len : 512u;
-    }
-
-    g_msc.base.name = "usb-msc";
-    g_msc.base.read_sector = msc_read_sector;
-    g_msc.base.write_sector = msc_write_sector;
-    g_msc.base.io_direct_batch = nullptr;
-    return &g_msc.base;
+    return n;
 }
 
 } // namespace blk

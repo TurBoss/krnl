@@ -23,7 +23,7 @@ constexpr uintptr_t kOpPortSc    = 0x44;
 constexpr uint32_t kCmdRs = 1u << 0, kCmdReset = 1u << 1, kCmdPse = 1u << 4, kCmdAse = 1u << 5, kCmdIaad = 1u << 6;
 constexpr uint32_t kStsInt = 3u << 0, kStsIaa = 1u << 5, kStsHch = 1u << 12;
 
-constexpr uint32_t kPortConnect = 1u << 0, kPortEnable = 1u << 2, kPortReset = 1u << 8, kPortPower = 1u << 12;
+constexpr uint32_t kPortConnect = 1u << 0, kPortChange = 1u << 1, kPortEnable = 1u << 2, kPortReset = 1u << 8, kPortPower = 1u << 12;
 constexpr uint32_t kPortOwner = 1u << 13;
 constexpr uint32_t kPortW1c = 0x2Au;
 
@@ -134,6 +134,13 @@ inline uint32_t peek(const uint32_t& v) { return abi::le32_to_cpu(*const_cast<co
 
 bool ehci_port_connected(UsbHcd* hcd, uint8_t port) {
     return port < hcd->num_ports && (self(hcd)->reg(kOpPortSc + port * 4u) & (kPortConnect | kPortOwner)) == kPortConnect;
+}
+
+bool ehci_port_changed(UsbHcd* hcd, uint8_t port) {
+    const uint32_t st = self(hcd)->reg(kOpPortSc + port * 4u);
+    if (!(st & kPortChange)) return false;
+    self(hcd)->set(kOpPortSc + port * 4u, (st & ~kPortW1c) | kPortChange);
+    return true;
 }
 
 bool ehci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
@@ -259,7 +266,7 @@ void unlink_pipe(EhciHcd* d, UsbPipe* p) {
 }
 
 bool ehci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
-    if (!p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->slots + 1u > kMaxPipeTds) return false;
+    if (p->is_isoc || !p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->slots + 1u > kMaxPipeTds) return false;
     p->hc_va = usb_dma_alloc(*hcd->ring, kPipeMem, &p->hc_pa, hcd->dma_limit);
     if (!p->hc_va) return false;
     start_pipe(self(hcd), p);
@@ -301,6 +308,8 @@ bool ehci_pipe_reset(UsbHcd* hcd, UsbPipe* p) {
     start_pipe(self(hcd), p);
     return true;
 }
+
+void ehci_pipe_close(UsbHcd* hcd, UsbPipe* p) { unlink_pipe(self(hcd), p); }
 
 bool ehci_irq_enable(UsbHcd* hcd, uint32_t irq) {
     if (!irq || usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 215)) != 0) return false;
@@ -385,17 +394,16 @@ UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     UsbHcd& b = d->base;
     b.name             = "ehci-usb";
     b.num_ports        = ports;
-    b.max_ctrl         = kPage;
     b.port_connected   = ehci_port_connected;
+    b.port_changed     = ehci_port_changed;
     b.port_reset       = ehci_port_reset;
     b.control_xfer     = ehci_control_xfer;
-    b.intr_in          = usb_intr_in;
-    b.bulk_xfer        = usb_bulk_xfer;
     b.hub_child_attach = ehci_hub_child_attach;
     b.pipe_open        = ehci_pipe_open;
     b.pipe_queue       = ehci_pipe_queue;
     b.pipe_poll        = ehci_pipe_poll;
     b.pipe_reset       = ehci_pipe_reset;
+    b.pipe_close       = ehci_pipe_close;
     b.irq_enable       = ehci_irq_enable;
     b.irq_ack          = ehci_irq_ack;
     b.stop             = ehci_stop;
