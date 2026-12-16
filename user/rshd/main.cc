@@ -98,8 +98,9 @@ struct Session {
     Tn tn = Tn::kData;
     uint8_t tn_cmd = 0;
     bool in_cr = false, out_cr = false, pty_idle = false, echo_refused = false, sga_refused = false;
+    bool net_in = false, pty_in = false; // can be read
     uint32_t conn = 0, tries = 0, pty = 0;
-    int32_t data_fd = -1, master_fd = -1, sh_pid = -1, exit_code = -1;
+    int32_t data_fd = -1, master_fd = -1, sh_pid = -1, sh_status = -1, exit_code = -1;
     uint64_t deadline = 0;
     char peer[48]{};
     char line[128]{};
@@ -129,8 +130,7 @@ public:
 
         bool accepting = true;
         while (accepting || !sessions_.empty()) {
-            const uint64_t since = now();
-            bool busy = accepting && accept_one(accepting);
+            bool busy = connection_ && accepting && accept_one(accepting);
             for (size_t i = 0; i < sessions_.size();) {
                 Session* s = sessions_[i];
                 busy |= step(*s);
@@ -142,16 +142,60 @@ public:
                 sessions_[i] = sessions_[sessions_.size() - 1];
                 sessions_.pop();
             }
-            if (const bool idle = sessions_.empty(); idle != waiting_) { // without a session the accept itself waits
-                waiting_ = idle;
-                (void)ctl(listen_id_, idle ? "block" : "nonblock", idle ? 5 : 8);
-            }
-            if (!busy && (!waiting_ || now() == since)) sleep_ms(waiting_ ? 20u : 5u);
+            wait(busy);
         }
         return 0;
     }
 
 private:
+    static bool takes_input(const Session& s) {
+        using St = Session::State;
+        return s.data_fd >= 0 && (s.state == St::kLogin || s.state == St::kHold || s.state == St::kShell) && s.to_pty.size() < kBacklog;
+    }
+    static bool takes_output(const Session& s) {
+        return s.master_fd >= 0 && (s.state == Session::State::kShell || s.state == Session::State::kDrain) && s.to_net.size() < kBacklog;
+    }
+
+    // Waits for a connection, for input or room of a session, the end of a shell or a deadline. Only looks when busy.
+    void wait(bool busy) {
+        fds_.clear();
+        (void)fds_.push({listen_fd_, abi::kPollIn, 0});
+        uint64_t until = 0;
+        for (const Session* s : sessions_) {
+            const bool to_net = !s->to_net.empty(), to_pty = !s->to_pty.empty() && s->state == Session::State::kShell;
+            const uint16_t net = static_cast<uint16_t>((takes_input(*s) ? abi::kPollIn : 0u) | (to_net ? abi::kPollOut : 0u));
+            const uint16_t pty = static_cast<uint16_t>((takes_output(*s) ? abi::kPollIn : 0u) | (to_pty ? abi::kPollOut : 0u));
+            if (!fds_.push({net ? s->data_fd : -1, net, 0}) || !fds_.push({pty ? s->master_fd : -1, pty, 0}) ||
+                !fds_.push({s->sh_status, 0, 0})) return sleep_ms(20);
+            if (s->state != Session::State::kShell && (!until || s->deadline < until)) until = s->deadline;
+        }
+        uint32_t ms = 0;
+        if (const uint64_t t = until ? now() : 0; until) {
+            busy |= t >= until;
+            ms = static_cast<uint32_t>(busy ? 0 : until - t) * static_cast<uint32_t>(kTickMs);
+        }
+        const auto n = static_cast<uint32_t>(fds_.size());
+        if (busy) (void)usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(fds_.data()), n, 0, 10));
+        else (void)usr::poll_wait(ring_, fds_.data(), n, ms);
+        connection_ = fds_[0].revents != 0;
+        constexpr uint16_t kIn = abi::kPollIn | abi::kPollHup;
+        for (size_t i = 0; i < sessions_.size(); ++i) {
+            sessions_[i]->net_in = (fds_[1 + i * 3].revents & kIn) != 0;
+            sessions_[i]->pty_in = (fds_[2 + i * 3].revents & kIn) != 0;
+        }
+        if (fds_[0].revents & abi::kPollHup) reannounce();
+    }
+
+    // The network server was started again.
+    void reannounce() {
+        usr::close(ring_, listen_fd_);
+        usr::close(ring_, clone_fd_);
+        listen_fd_ = clone_fd_ = -1;
+        connection_ = false;
+        sleep_ms(500);
+        (void)announce();
+    }
+
     // Default password is "test"; /proc/cmdline and command-line flags override it.
     bool configure() {
         set_password("test", 4);
@@ -235,6 +279,7 @@ private:
         make_path(path, "/net/tcp/", cid, "listen");
         listen_fd_ = open(path, abi::kOpenRead);
         if (listen_fd_ < 0) return false;
+        (void)ctl(cid, "nonblock", 8);
         log_num("[rshd] remote login on tcp port ", port_, once_ ? " (single session)\n" : "\n");
         return true;
     }
@@ -280,10 +325,9 @@ private:
     // One non-blocking relay pass; returns whether anything moved.
     bool step(Session& s) {
         using St = Session::State;
+        const St before = s.state;
         bool busy = false;
-        if (const int32_t e = s.data_fd >= 0 ? flush_net(s, busy) : 0; e < 0) client_gone(s, " (write error ", e);
-        if (s.data_fd >= 0 && (s.state == St::kLogin || s.state == St::kHold || s.state == St::kShell) &&
-            s.to_pty.size() < kBacklog) {
+        if (s.net_in && takes_input(s)) {
             const int32_t r = io(abi::OpCode::kRead, s.data_fd, kShmRead, kChunk);
             if (r > 0) {
                 busy = true;
@@ -338,7 +382,8 @@ private:
         case St::kDone:
             break;
         }
-        return busy;
+        if (const int32_t e = s.data_fd >= 0 ? flush_net(s, busy) : 0; e < 0) client_gone(s, " (write error ", e);
+        return busy || s.state != before;
     }
 
     // Telnet (RFC 854) receive side: strips negotiation, refuses unknown options, maps Enter to CR.
@@ -477,6 +522,8 @@ private:
             return;
         }
         s.sh_pid = pid;
+        make_path(path, "/proc/", static_cast<uint32_t>(pid), "status");
+        s.sh_status = open(path, abi::kOpenRead);
         s.state = Session::State::kShell;
         log_peer("[rshd] login from ", s, "");
         log_num(" pty=", s.pty, "");
@@ -504,7 +551,11 @@ private:
             s.to_pty.consume(static_cast<size_t>(r));
             busy = true;
         }
-        if (s.to_net.size() >= kBacklog) return busy;
+        if (!takes_output(s)) return busy;
+        if (!s.pty_in) {
+            s.pty_idle = true;
+            return busy;
+        }
         const int32_t r = io(abi::OpCode::kRead, s.master_fd, kShmRead, kChunk);
         s.pty_idle = r <= 0;
         if (r <= 0) return busy;
@@ -541,7 +592,10 @@ private:
         if (w == abi::kErrAgain) return;
         s.exit_code = w;
         s.sh_pid = -1;
+        if (s.sh_status >= 0) usr::close(ring_, s.sh_status);
+        s.sh_status = -1;
         if (s.state == Session::State::kShell) {
+            s.pty_idle = false; // it may have written since the last look
             s.state = Session::State::kDrain;
             s.deadline = now() + kFlushTimeout;
         }
@@ -706,7 +760,7 @@ private:
     abi::IoRing& ring_;
     int32_t log_fd_ = -1, ticks_fd_ = -1, clone_fd_ = -1, listen_fd_ = -1, shm_id_ = -1;
     uint32_t listen_id_ = 0;
-    bool waiting_ = false;
+    bool connection_ = false; // one waits to be accepted
     char* shm_ = nullptr;
     uint16_t port_ = kDefaultPort;
     bool once_ = false;
@@ -714,6 +768,7 @@ private:
     Bytes banner_;
     bool banner_ok_ = false;
     gpu::Vec<Session*> sessions_;
+    gpu::Vec<abi::PollFd> fds_; // the listener, then three for each session
 };
 
 } // namespace
