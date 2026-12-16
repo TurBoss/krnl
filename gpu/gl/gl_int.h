@@ -416,6 +416,7 @@ struct GlContext : GlClientArrays {
     uint32_t  z_bo, cur_buf;
     bool      double_buf;
     bool      front_present;        // the front buffer is a private BO: glFlush presents it
+    bool      front_drawn;          // the front buffer may have changed since it was presented
 
     // Error & queries
     GLenum    last_error;
@@ -853,6 +854,9 @@ Mat4 mat_inverse(const Mat4& a);
 inline uint32_t window_bo(const GlContext& g, GLenum buf) {
     const bool front = buf == GL_FRONT || buf == GL_FRONT_LEFT || buf == GL_LEFT;
     return g.double_buf && front ? g.bo[g.cur_buf ^ 1u] : g.bo[g.cur_buf];
+}
+inline bool draws_front(GLenum buf) {
+    return buf == GL_FRONT || buf == GL_FRONT_LEFT || buf == GL_LEFT || buf == GL_FRONT_AND_BACK;
 }
 // Window colour buffers written by a draw buffer (GL 2.1 table 4.4); returns their count
 inline uint32_t window_draw_bos(const GlContext& g, GLenum buf, uint32_t out[2]) {

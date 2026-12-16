@@ -1205,7 +1205,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.width = g.width; gc.height = g.height; gc.bpp = 32u;
-    if ((g.caps & abi::kDrmCap3dAccel) != 0u) {
+    if ((g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u) {
         gc.flags = abi::kGemFlagScanout | abi::kGemFlagVram;
         abi::DrmResp r0{};
         if (drm_call(gc, &r0) && r0.handle != 0u) {
@@ -1226,8 +1226,12 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
         if (drm_call(gc, &r0) && r0.handle != 0u) {
             g.bo[0] = r0.handle;
             g.bo[1] = r0.handle;
-            g.double_buf = false;
             g.front_present = true;
+            abi::DrmResp r1{};
+            if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
+                g.bo[1] = r1.handle;
+                g.double_buf = true;
+            }
         }
     }
     // Z24S8 for hardware without 16-bit depth, and for pipe drivers, whose visual reports 24 depth and 8 stencil bits
@@ -2066,10 +2070,11 @@ namespace {
 // A private front buffer shows its rendering at each flush (GL 2.1 section 5.5)
 void present_front() {
     GlContext& g = ctx();
-    if (!g.ready || !g.front_present) return;
+    if (!g.ready || !g.front_present || (g.double_buf && !g.front_drawn)) return;
+    g.front_drawn = draws_front(g.draw_buffer);
     cs_reserve(28u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
-    cs_push(g.bo[0]);
+    cs_push(window_bo(g, GL_FRONT));
     cs_push(0u); cs_push(0u); cs_push(0u); cs_push(0u);
     cs_push(0u);
 }
@@ -5077,6 +5082,7 @@ void glDrawBuffer(GLenum mode) {
         fb_update();
     } else {
         g.draw_buffer = mode;
+        g.front_drawn |= draws_front(mode);
         g.state_dirty = true;
         fb_color_write();
     }
