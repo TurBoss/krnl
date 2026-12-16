@@ -14,8 +14,9 @@ uint64_t g_pipe_hw_draws = 0, g_pipe_sw_draws = 0;
 namespace {
 bool g_wire_noticed = false;
 
-// Software stand-ins of a hardware driver, one entry per operation, reason and value
+// Software stand-ins of a hardware driver, and operations it failed, one entry per kind, operation, reason and value
 struct SwReason {
+    bool failed;
     const char* op;
     const char* why;
     uint32_t val;
@@ -53,21 +54,26 @@ gpu::Vec<char>& begin_notice() {
 }
 void end_notice() { (void)g_notices.push('\0'); }
 
-// Counts a software stand-in; the first of each reason goes to the console.
-void sw_used(const fb::FbDev* dev, const char* op, const char* why, uint32_t val = fb::FbDev::kPipeNoReasonVal) {
+// Counts a software stand-in (or a failed driver operation); the first of each reason goes to the console.
+void note(const fb::FbDev* dev, bool failed, const char* op, const char* why, uint32_t val) {
     for (SwReason& r : g_sw_reasons)
-        if (r.op == op && r.val == val && str_eq(r.why, why)) return (void)++r.count;
-    if (!g_sw_reasons.push({op, why, val, 1})) return;
+        if (r.failed == failed && r.op == op && r.val == val && str_eq(r.why, why)) return (void)++r.count;
+    if (!g_sw_reasons.push({failed, op, why, val, 1})) return;
     gpu::Vec<char>& n = begin_notice();
-    app(n, "pipe: software "), app(n, op), app(n, " on "), app(n, dev->name ? dev->name : "driver"), app(n, ": "), app(n, why);
+    app(n, failed ? "pipe: failed " : "pipe: software "), app(n, op), app(n, " on "), app(n, dev->name ? dev->name : "driver");
+    app(n, ": "), app(n, why);
     if (val != fb::FbDev::kPipeNoReasonVal) (void)n.push(' '), app_u(n, val);
     end_notice();
 }
 
-// The reason the driver gave for its last refusal (FbDev::pipe_reason)
-void sw_used_driver(const fb::FbDev* dev, const char* op) {
-    sw_used(dev, op, dev->pipe_reason ? dev->pipe_reason : "declined, no reason given", dev->pipe_reason_val);
+void sw_used(const fb::FbDev* dev, const char* op, const char* why, uint32_t val = fb::FbDev::kPipeNoReasonVal) {
+    note(dev, false, op, why, val);
 }
+
+// The reason the driver gave for its last refusal (FbDev::pipe_reason)
+const char* driver_why(const fb::FbDev* dev) { return dev->pipe_reason ? dev->pipe_reason : "declined, no reason given"; }
+void sw_used_driver(const fb::FbDev* dev, const char* op) { note(dev, false, op, driver_why(dev), dev->pipe_reason_val); }
+void hw_failed(const fb::FbDev* dev, const char* op) { note(dev, true, op, driver_why(dev), dev->pipe_reason_val); }
 
 void reason_clear(const fb::FbDev* dev) {
     dev->pipe_reason = nullptr, dev->pipe_reason_val = fb::FbDev::kPipeNoReasonVal;
@@ -84,7 +90,7 @@ const char* pipe_take_notice() {
 
 void pipe_sw_stats(gpu::Vec<char>& out) {
     for (const SwReason& r : g_sw_reasons) {
-        app(out, " pipe_sw["), app(out, r.op), (void)out.push(':'), app(out, r.why, true);
+        app(out, r.failed ? " pipe_fail[" : " pipe_sw["), app(out, r.op), (void)out.push(':'), app(out, r.why, true);
         if (r.val != fb::FbDev::kPipeNoReasonVal) (void)out.push(':'), app_u(out, r.val);
         app(out, "]="), app_u(out, r.count);
     }
@@ -826,7 +832,9 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     }
     query_for_draw(dev, pc);
     if (!pc.sw_draw) {
-        return dev->pipe_draw && dev->pipe_draw(dev, pc.st, d) ? (++g_pipe_hw_draws, pc.st.dirty = 0, 0) : abi::kErrInval;
+        reason_clear(dev);
+        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, d)) return ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
+        return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
     if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(pc.st))) return abi::kErrNotImpl;
     ++g_pipe_sw_draws;

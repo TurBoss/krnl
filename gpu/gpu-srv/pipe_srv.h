@@ -64,7 +64,8 @@ const char* pipe_take_notice();
 // Pipe draws the GPU executed and those run in software (no driver tier, or state it refused)
 extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws;
 
-// Appends " pipe_sw[<op>:<reason>[:<value>]]=<count>" per software stand-in reason of a hardware driver
+// Appends " pipe_sw[<op>:<reason>[:<value>]]=<count>" per software stand-in reason of a hardware driver and
+// " pipe_fail[...]=<count>" per reason of driver draws that failed
 void pipe_sw_stats(gpu::Vec<char>& out);
 
 } // namespace gpusrv
