@@ -165,6 +165,38 @@ struct ClientShmWindow {
     }
 };
 
+// A shared page for reading from services, which answer only through shared memory.
+class SharedPage {
+public:
+    explicit SharedPage(abi::IoRing& ring) : ring_(ring) {}
+    ~SharedPage() { if (id_ > 0) (void)shm_unmap(ring_, static_cast<uint32_t>(id_)); }
+    SharedPage(const SharedPage&) = delete;
+    SharedPage& operator=(const SharedPage&) = delete;
+
+    static constexpr uint32_t kBytes = 4096;
+
+    // Up to kBytes of fd from offset at; they stay in data() until the next read. 0 at the end.
+    int32_t read(int32_t fd, uint64_t at) {
+        if (!va_) {
+            if (id_ <= 0) id_ = ring_call(ring_, make_sqe(abi::OpCode::kShmCreate, 0, 0, kBytes, 0, 206));
+            if (id_ <= 0) return id_ < 0 ? id_ : static_cast<int32_t>(abi::kErrNoMem);
+            va_ = shm_map(ring_, static_cast<uint32_t>(id_), kBytes);
+            if (!va_) return abi::kErrNoMem;
+        }
+        abi::Sqe q = make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, kBytes, 0, 207);
+        q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // an empty reply is the end
+        q.aux[0] = static_cast<uint32_t>(id_);
+        q.aux[1] = at;
+        return call_service(ring_, q);
+    }
+    const char* data() const { return reinterpret_cast<const char*>(va_); }
+
+private:
+    abi::IoRing& ring_;
+    int32_t id_ = 0;
+    uintptr_t va_ = 0;
+};
+
 template<uint32_t WindowBytes = kClientShmWindow>
 inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
     static ClientShmWindow w{WindowBytes};

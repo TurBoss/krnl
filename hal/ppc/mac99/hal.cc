@@ -536,8 +536,9 @@ void wait_for_interrupt() {
     // frame below the live kernel stack, then restore the user trap top.
     uint32_t msr, trap_top;
     asm volatile("mfmsr %0" : "=r"(msr));
-    asm volatile("mfsprg %0, 2; mtsprg 2, 1; sync; mtmsr %1; isync; mtsprg 2, %0"
-                 : "=&r"(trap_top) : "r"(msr | kMsrPow | kMsrEe) : "memory");
+    // It may also wake up without one, so interrupts are masked again here.
+    asm volatile("mfsprg %0, 2; mtsprg 2, 1; sync; mtmsr %1; isync; mtmsr %2; isync; mtsprg 2, %0"
+                 : "=&r"(trap_top) : "r"(msr | kMsrPow | kMsrEe), "r"(msr & ~(kMsrPow | kMsrEe)) : "memory");
 }
 
 } // namespace
@@ -675,6 +676,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = 1,
+        .idle_ticks = true,
         .console_kind = 4, // kConsoleEsccMmio
         .console_io_port = 0,
         .console_irq = kConsoleIrq,

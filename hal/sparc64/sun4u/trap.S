@@ -50,6 +50,37 @@
     .balign 128
 .endm
 
+.macro SPILL_64_SAVE
+    /* Keeps a user window in hal_user_windows; unlike the user stack this cannot fault. */
+    sethi   %hi(hal_user_windows), %g1
+    or      %g1, %lo(hal_user_windows), %g1
+    ldx     [%g1], %g2
+    mulx    %g2, 136, %g3
+    add     %g3, %g1, %g3
+    stx     %l0, [%g3 + 8]
+    stx     %l1, [%g3 + 16]
+    stx     %l2, [%g3 + 24]
+    stx     %l3, [%g3 + 32]
+    stx     %l4, [%g3 + 40]
+    stx     %l5, [%g3 + 48]
+    stx     %l6, [%g3 + 56]
+    stx     %l7, [%g3 + 64]
+    stx     %i0, [%g3 + 72]
+    stx     %i1, [%g3 + 80]
+    stx     %i2, [%g3 + 88]
+    stx     %i3, [%g3 + 96]
+    stx     %i4, [%g3 + 104]
+    stx     %i5, [%g3 + 112]
+    stx     %i6, [%g3 + 120]
+    stx     %i7, [%g3 + 128]
+    stx     %sp, [%g3 + 136]
+    add     %g2, 1, %g2
+    stx     %g2, [%g1]
+    saved
+    retry
+    .balign 128
+.endm
+
 .macro FILL_64_KERN
     ldx     [%sp + 2047 + 0], %l0
     ldx     [%sp + 2047 + 8], %l1
@@ -183,10 +214,11 @@ hal_trap_table:
     mov     0x6C, %g2
 
     .org hal_trap_table + 0x080 * 32
-    /* 0x080 = spill_0_normal (WSTATE.NORMAL=0 -> kernel), 0x084 = spill_1_normal (WSTATE.NORMAL=1 -> user) */
+    /* 0x080 = spill_0_normal (WSTATE.NORMAL=0 -> kernel), 0x084 = spill_1_normal (WSTATE.NORMAL=1 -> user),
+       0x088 = spill_2_normal (WSTATE.NORMAL=2 -> user window on kernel entry) */
     SPILL_64_KERN
     SPILL_64_USER
-    SPILL_64_KERN
+    SPILL_64_SAVE
     SPILL_64_KERN
     SPILL_64_KERN
     SPILL_64_KERN
@@ -221,14 +253,13 @@ hal_trap_table:
     nop
 
     .org hal_trap_table + 0x4000 + 0x06C * 32
-    /* Nested data protection fault (e.g. SPILL_64_USER hitting a COW user stack page): unwind TL=2 -> TL=1 */
-    ba      %xcc, hal_dprot_nested
-    nop
+    ba      %xcc, hal_dmmu_fault
+    mov     0x6C, %g2
 
     .org hal_trap_table + 0x4000 + 0x080 * 32
     SPILL_64_KERN
     SPILL_64_USER
-    SPILL_64_KERN
+    SPILL_64_SAVE
     SPILL_64_KERN
     SPILL_64_KERN
     SPILL_64_KERN
@@ -338,14 +369,18 @@ hal_dmmu_miss:
     retry
 
 .Ldmmu_fault:
-    ba      %xcc, hal_trap_common
     mov     0x68, %g2
-
-hal_dprot_nested:
-    /* Unwind from TL=2 (inside SPILL_64_USER) back to TL=1 (user save or kernel flushw) with tt=0x6C */
+/* %g2 = tt. A fault in SPILL_64_USER or FILL_64_USER (TL=2) becomes one of the user's save or restore, in its window. */
+hal_dmmu_fault:
+    rdpr    %tl, %g1
+    cmp     %g1, 2
+    bne     %xcc, hal_trap_common
+    nop
     wrpr    %g0, 1, %tl
+    rdpr    %tstate, %g1
+    and     %g1, 0x1F, %g1
     ba      %xcc, hal_trap_common
-    mov     0x6C, %g2
+    wrpr    %g1, 0, %cwp
 
 /*
  * Common trap handler (called at TL=1, PSTATE.AG=1 with %g2 = trap type).
@@ -362,7 +397,7 @@ hal_trap_common:
     mov     0x30, %g7
     ldxa    [%g7] 0x58, %g7         /* %g7 = DMMU SFAR / tag_access */
 
-    /* Switch to kernel trap stack in %g1 (use -640 if nested from kernel flushw, else -320) */
+    /* Switch to kernel trap stack in %g1 (use -640 if nested in the kernel, else -320) */
     sethi   %hi(_trap_stack_top), %g1
     or      %g1, %lo(_trap_stack_top), %g1
     andcc   %g6, 0x400, %g0         /* TSTATE.PSTATE.PRIV */
@@ -417,8 +452,9 @@ hal_trap_common:
     stx     %g6, [%o0 + 48]
     stx     %g7, [%o0 + 56]
 
-    /* Drop to TL=0; only flush user windows if trap came from user mode (TSTATE.PRIV==0) */
+    /* Drop to TL=0. The other windows of a user go to hal_user_windows, for hal_trap_handler to store. */
     wrpr    %g0, 0, %tl
+    wrpr    %g0, 2, %wstate
     ldx     [%o0 + 272], %g1
     andcc   %g1, 0x400, %g0
     bnz     %xcc, 2f

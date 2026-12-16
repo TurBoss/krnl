@@ -106,6 +106,18 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.samples_bits = c.timer_bits = 64, c.sample_counts = hw.samples;
 }
 
+uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
+    uint32_t c = fmt_vtx(f) != kNoSurfaceFormat ? abi::kFmtCapVertex : 0u;
+    if (f == abi::PipeFmt::kNone || f >= abi::PipeFmt::kCount) return c;
+    const P::FmtInfo& i = P::fmt_info(f);
+    const bool tex = fmt_tex(f) != kNoSurfaceFormat, zs = i.kind == P::kDepth, integer = P::fmt_is_integer(f);
+    if (tex && fmt_filter(f)) c |= abi::kFmtCapFilter;
+    if (tex && !i.compressed && !zs) c |= abi::kFmtCapTexBuffer;
+    if (!zs && !fmt_render(f)) return c;
+    c |= abi::kFmtCapRender | (hw_caps(dev(self)).samples > 1 ? abi::kFmtCapMultisample : 0u);
+    return c | (zs || integer ? 0u : abi::kFmtCapBlend);
+}
+
 // Program for a key, the bound images or streams and, when linked, outputs of the stage before in this order; compiled on
 // first use
 HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& key, const gpu::Vec<eu::VueSlot>& prev,
@@ -938,6 +950,7 @@ void render_hook(Device& d) {
     if (!d.r3d || !d.r3d->ok) return;
     FbDev& b = fbdev(d);
     b.pipe_caps = caps_hook;
+    b.pipe_fmt_caps = fmt_caps_hook;
     b.hw_stencil = true;
     b.pipe_shader_create = shader_create_hook;
     b.pipe_shader_destroy = shader_destroy_hook;
