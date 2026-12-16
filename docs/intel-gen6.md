@@ -135,6 +135,17 @@ What differs from Gen7.5:
 - Compute shaders run in software because nobody wrote that part, not because the hardware cannot. The PRM documents
   threads through the media pipeline, 16 barriers and atomics on buffers with the old value returned. There is no shared
   local memory, no typed image access, no write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
+  Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread and one workgroup at a time:
+  - All 13 atomic operations from 480 lanes on one dword: old values and result are those of one order of the operations.
+  - Barriers of 8, 48 and 60 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
+  - 3D to media and back takes 1.9 µs, 2.3 µs with a thread, the same flushes alone 1.2 µs, without setting 3D state again.
+  - Data port messages have to have a header, as the PRM says: without it writes are lost and replies never come. It is
+    `g0` with dword 2 cleared. A media thread has its barrier id (bits 27:24) and interface descriptor (8:4) there, the
+    message takes them as global offset in dwords: barrier 1 moves every access by 64 MiB. Through a surface with a size
+    such writes are dropped, with absolute addresses they hit other memory; the machine stopped in a run that did that.
+  - An engine reset ends a thread that never ends, and the test suites pass after it.
+
+  Open: several workgroups at the same time, using a barrier again for the next group, shared memory, indirect dispatch.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
