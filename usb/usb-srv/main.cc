@@ -544,6 +544,7 @@ int32_t receive(const abi::Sqe& recv) {
         } else if (blocking) {
             note_timeout();
         } else if (hot) {
+            ack_all(); // the line may be shared
             usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
         }
     }

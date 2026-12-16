@@ -218,6 +218,8 @@ int32_t uhci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
         }
         if (cs & kTdErrors) break;
         if (i == last_idx) {
+            // The controller moves the queue on after it has written the status.
+            for (uint32_t w = 0; w < 1000u && peek(d->dma->qh.elem) != kTerminate; ++w) usb_delay(*hcd->ring, 1u);
             ok = true;
             break;
         }
@@ -299,15 +301,16 @@ void run_next(UsbPipe* p) {
     if (p->done == p->tail) return;
     const UsbXfer& x = p->slot(p->done);
     const uint32_t n = packets(p, x.len), pa = x.len ? static_cast<uint32_t>(p->data_pa(x.buf)) : 0u;
+    poke(qh_of(p)->elem, kTerminate); // after a short packet it still points to a descriptor written here
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t off = i * p->max_pkt, left = x.len - off;
         UhciTd* td = td_of(p, i);
         td->link = i + 1u == n ? kTerminate : td_pa(p, i + 1u) | kDepthFirst;
-        td->ctrl_sts = (3u << 27) | kTdActive | (p->is_in ? kTdSpd : 0u) | (p->speed == UsbSpeed::kLow ? kTdLow : 0u) |
-                       (i + 1u == n ? kTdIoc : 0u);
         td->token = uhci_token(p->is_in ? kPidIn : kPidOut, p->dev_addr, p->ep_num, p->hc_cycle ^ (i & 1u),
                                static_cast<uint16_t>(left < p->max_pkt ? left : p->max_pkt));
         td->buffer = pa + off;
+        poke(td->ctrl_sts, (3u << 27) | kTdActive | (p->is_in ? kTdSpd : 0u) | (p->speed == UsbSpeed::kLow ? kTdLow : 0u) |
+                               (i + 1u == n ? kTdIoc : 0u));
     }
     poke(qh_of(p)->elem, td_pa(p, 0));
 }
@@ -380,7 +383,8 @@ void uhci_pipe_poll(UsbHcd* hcd, UsbPipe* p) {
         }
         const uint32_t n = packets(p, x.len);
         uint32_t got = 0, i = 0;
-        for (bool more = true; more && i < n; ++i) {
+        bool more = true; // the last packet was a full one
+        for (; more && i < n; ++i) {
             const UhciTd* td = td_of(p, i);
             const uint32_t cs = peek(td->ctrl_sts);
             if (cs & kTdActive) return;
@@ -389,6 +393,8 @@ void uhci_pipe_poll(UsbHcd* hcd, UsbPipe* p) {
             got += bytes;
             more = ok && bytes == (((td->token >> 21) + 1u) & 0x7FFu);
         }
+        // The controller moves the queue on after it has written the status.
+        if (more && peek(qh_of(p)->elem) == td_pa(p, n - 1u)) return;
         p->hc_cycle ^= i & 1u;
         x.len = ok ? got : 0u;
         x.state = ok ? XferState::kDone : XferState::kError;
