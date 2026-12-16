@@ -235,15 +235,15 @@ bool sw_fallback(const fb::FbDev* dev) {
     return hw_mode(dev) && dev->pixels && g_sw_backend.shader_create && g_sw_backend.draw;
 }
 
-// Surfaces of textures in a driver layout (pitch 0) are only for the driver.
-bool sw_linear(const pipe::Surface& s) { return !s.valid() || s.pitch; }
+// Surfaces of textures in a driver layout (pitch 0) or depth in its depth/stencil layout are only for the driver.
+bool sw_linear(const pipe::Surface& s) { return !s.valid() || (s.pitch && !s.driver_zs); }
 bool sw_linear(const pipe::State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!sw_linear(st.color[i])) return false;
     if (!sw_linear(st.zs)) return false;
     for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
         for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
-            if (st.tex[s][u].tex.driver_layout) return false;
+            if (st.tex[s][u].tex.driver_layout || st.tex[s][u].tex.driver_zs) return false;
     return true;
 }
 
@@ -334,6 +334,9 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
         if (hw_mode(dev) && t.driver_layout) {
             s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels;
             if (!bo_mem(dev, v, 0, v.size, s.mem)) return false;
+        } else if (hw_mode(dev) && t.driver_zs) {
+            s.pitch = w * fi.bytes, s.driver_zs = true;
+            if (!bo_mem(dev, v, 0, v.size, s.mem)) return false;
         } else {
             s.pitch = w * fi.bytes;
             s.sample_stride = uint64_t{s.pitch} * h;
@@ -342,8 +345,9 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
     } else {
         if (level || layer) return false;
         s.fmt = legacy_fmt(v), s.width = v.width, s.height = v.height, s.pitch = v.pitch;
+        s.driver_zs = bo_driver_zs(dev, v);
         if (s.fmt == PipeFmt::kNone || !s.pitch || uint64_t{s.pitch} * s.height > v.size ||
-            !bo_mem(dev, v, 0, uint64_t{s.pitch} * s.height, s.mem))
+            !bo_mem(dev, v, 0, s.driver_zs ? v.size : uint64_t{s.pitch} * s.height, s.mem))
             return false;
     }
     if (view != PipeFmt::kNone) {
@@ -363,6 +367,22 @@ bool view_ok(abi::PipeTexTarget st, abi::PipeTexTarget vt, uint32_t n) {
     if (vt == T::kCube) return n == 6;
     return vt != T::kCubeArray || n % 6 == 0;
 }
+
+} // namespace
+
+uint64_t zs_layout_bytes(const fb::FbDev* dev, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch) {
+    if (!hw_mode(dev) || !dev->pipe_zs_size || pipe::fmt_info(fmt).kind != pipe::kDepth) return 0;
+    return dev->pipe_zs_size(const_cast<fb::FbDev*>(dev), fmt, w, h, pitch);
+}
+
+bool bo_driver_zs(const fb::FbDev* dev, const BoView& v) {
+    if (!hw_mode(dev)) return false;
+    if (v.tex.fmt != PipeFmt::kNone) return v.tex.driver_zs;
+    const uint64_t zb = zs_layout_bytes(dev, legacy_fmt(v), v.width, v.height, v.pitch);
+    return zb && zb <= v.size;
+}
+
+namespace {
 
 // Constant buffers and textures of stage s that module mod declares
 int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, const shader::Module* mod) {
@@ -623,7 +643,7 @@ int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t wor
     const uint64_t row = uint64_t{(w + bw - 1) / bw} * fi.bytes, rows = (h + bw - 1) / bw;
     if (row * rows > uint64_t{words - 8u} * 4u) return abi::kErrInval;
     const uint8_t* src = cmd + 32;
-    if (hw_mode(dev) && t.driver_layout) { // only the driver can place texels
+    if (hw_mode(dev) && (t.driver_layout || t.driver_zs)) { // only the driver can place texels
         if (!dev->pipe_tex_write) return abi::kErrNotImpl;
         if (!v.in_vram) return abi::kErrInval;
         pipe::Texture tt = t;
@@ -720,7 +740,8 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     const uint64_t span = uint64_t{layers - 1} * layer_bytes + (rows - 1) * row_bytes + row;
     if (boff > bv.size || span > bv.size - boff) return abi::kErrInval;
     const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
-    if (hw_mode(dev) && typed && tv.tex.driver_layout) {
+    if (hw_mode(dev) && ((typed && (tv.tex.driver_layout || tv.tex.driver_zs)) || (!typed && bo_driver_zs(dev, tv)))) {
+        if (!typed) return abi::kErrNotImpl; // depth renderbuffers have no texture for the driver hooks
         // driver layout: whole texel rows through the driver, read back first for reads and aspect writes
         const bool read = to_buf || aspect;
         if (!tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;

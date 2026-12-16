@@ -20,6 +20,7 @@ inline constexpr uint32_t kTlsThreadBytes = 256;        // l[] per thread; large
 inline constexpr uint32_t kCbDriver = 0;                // c[0]: driver constants, IR binding b is c[b + 1]
 inline constexpr uint32_t kCbSlots = 16;                // constant buffers per stage
 inline constexpr uint32_t kCbBytes = 0x4000;            // per buffer in the constant segment (1024 vec4)
+inline constexpr uint32_t kCbObjectMax = 0x10000;       // buffer objects bound in place (CB_DEF SIZE, Mesa nv50)
 inline constexpr uint32_t kCbStages = 3;                // VP, GP, FP
 inline constexpr uint32_t kFlushesInFlight = 2;      // gpu-srv command buffers queued on the GPU
 
@@ -85,6 +86,7 @@ struct Prog {
     gpu::Vec<gpu::shader::Io> io; // module inputs (FP) or outputs (VP) for linkage
     uint32_t off = 0, bytes = 0;
     uint32_t last_use = 0; // fence sequence of the last draw using the code
+    bool evictable = false; // keeps its code (unrelocated) to upload again after an eviction; bytes 0 while evicted
     bool color0_all = false;
     // In-driver TG4 / LODQ (shader::lower_gather_lodq): hardware unit u with gather_mask bit u samples unit
     // gather_src[u]'s texture with its nearest filtering copy; program c[lodq_cb] (0 = none) holds the LODQ
@@ -104,6 +106,7 @@ struct ZSurf {
     uint32_t pitch_px = 0, height = 0, width_al = 0, height_al = 0;
     uint32_t last_use = 0;
     bool active = false;
+    bool z32 = false; // Z32_FLOAT, else Z24_S8
 };
 
 // Block-linear colour copy of a pitch render target: G80 disables zeta while the colour target is pitch
@@ -111,7 +114,7 @@ struct ZSurf {
 // `active` means the copy is newer than the pitch surface, which resolve() brings up to date with a 2D blit.
 struct CSurf {
     uint64_t key = ~0ull; // VRAM address of the pitch target
-    uint32_t pitch_px = 0, w = 0, h = 0;
+    uint32_t pitch_px = 0, w = 0, h = 0; // texels of 4 bytes, of any 4-byte format (2D copies are raw)
     Mem mem;
     uint32_t last_use = 0;
     bool active = false;
@@ -145,6 +148,7 @@ struct TexMip {
 
 inline constexpr uint32_t kFmtBgra8 = 0xcf; // G80_SURFACE_FORMAT_A8R8G8B8
 inline constexpr uint32_t kZetaZ24S8 = 0x16;              // G80_ZETA_FORMAT_Z24_S8_UNORM: Z in bits 23:0
+inline constexpr uint32_t kZetaZ32 = 0x0a;                // G80_ZETA_FORMAT_Z32_FLOAT
 inline constexpr uint32_t kRtControl1 = 0x0fac6881;        // RT_CONTROL: map i -> i (076543210 << 4), 1 target
 inline constexpr uint32_t kAttrFloat4 = 0x7e080000, kAttrFloat3 = 0x7e100000, kAttrFloat2 = 0x7e200000;
 inline constexpr uint32_t kAttrUnorm4Bgra = 0xa4500000; // UNORM 8_8_8_8 with B/R swap
@@ -164,7 +168,7 @@ enum : uint32_t {
     mCbDefAddress = 0x1280, mFpResultCount = 0x1298, mDepthTest = 0x12cc, mShadeModel = 0x12d4,
     mLocalAddress = 0x12d8, mBlendIndependent = 0x12e4, mDepthWrite = 0x12e8, mAlphaTest = 0x12ec,
     mDepthFunc = 0x130c, mAlphaRef = 0x1310, mTscFlush = 0x1330, mTicFlush = 0x1334, mTexCacheCtl = 0x1338,
-    mBlendSeparateAlpha = 0x133c, mBlendEquationRgb = 0x1340, mBlendFuncDstAlpha = 0x1358, mBlendEnable = 0x1360,
+    mBlendSeparateAlpha = 0x133c, mBlendEquationRgb = 0x1340, mBlendFuncDstAlpha = 0x1358, mBlendEnableCommon = 0x135c, mBlendEnable = 0x1360,
     mStencilEnable = 0x1380, mStencilFrontRef = 0x1394, mFragColorClamp = 0x13a8, mScreenYControl = 0x13ac,
     mLineWidth = 0x13b0, mTexLimits = 0x13b4, mLanes = 0x1400, mVpStartId = 0x140c, mFpStartId = 0x1414,
     mVtxArrayFlush = 0x142c, mVbElementBase = 0x1434, mClearFlags = 0x143c, mCodeCbFlush = 0x1440,
@@ -205,6 +209,8 @@ struct Accel {
     Mem code, txc, cb, tls, stack;
     Ring vtx;
     gpu::RangeHeap code_heap[2]; // VP, FP windows (absolute VRAM addresses)
+    gpu::Vec<Prog*> code_resident[2]; // evictable programs in each window
+    uint32_t code_epoch = 0;          // counts evictions: programs move
     bool code_dirty = false;
     gpu::Vec<Prog*> ff;          // fixed-function programs, keyed by ff_key
     gpu::Vec<uint32_t> ff_key;
@@ -299,7 +305,7 @@ inline constexpr uint32_t kZetaWords = 12;
 CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px);
 CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill);
 ZSurf* zeta_find(Accel& a, uint64_t key);
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill);
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, bool z32 = false);
 // Zeta for counting samples of draws without depth: the G86 counts none while zeta is disabled.
 ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height);
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
@@ -321,6 +327,6 @@ inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVm
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162;
+inline constexpr uint32_t kPipeLeaveWords = 162 + 2 * kCbSlots * 4; // + constant buffer object restores
 
 } // namespace fb::nvt

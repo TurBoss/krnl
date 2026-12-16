@@ -44,6 +44,8 @@ struct PipeCtx {
     gpu::Vec<uint32_t> cb_shadow[P::kGfxStages][kCbSlots]; // words last uploaded to c[slot] of the stage
     gpu::Vec<uint32_t> scratch;
     bool cb_bound[P::kGfxStages][kCbSlots]{};
+    uint64_t cb_obj[P::kGfxStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
+    uint32_t cb_obj_bytes[P::kGfxStages][kCbSlots]{};
     TexCache tex[P::kGfxStages][kHwUnits];
     uint32_t tex_seq[kTexPipe]{};
     uint16_t tex_owner[kTexPipe]{};
@@ -54,6 +56,7 @@ struct PipeCtx {
     P::State last;
     const Prog* last_vp = nullptr;
     const Prog* last_fp = nullptr;
+    uint32_t code_epoch = 0; // Accel::code_epoch last_vp/last_fp were emitted at
     bool valid = false;     // `last` and the shadows match the hardware
     bool mem_dirty = true;  // buffer contents changed since the last draw
     bool busy3d = false;    // 3D work since the last 3D SERIALIZE
@@ -63,6 +66,8 @@ struct PipeCtx {
     uint32_t fb_w = 0, fb_h = 0; // render area the viewport state was emitted for
     Prog* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
+    Prog* blit_vp = nullptr;  // conversion blits (blit_3d)
+    Prog* blit_fp = nullptr;
     // Occlusion reports: 16-byte slots {sequence, count, timestamp} in CPU-visible VRAM pages
     gpu::Vec<Mem> qpages;
     gpu::Vec<uint64_t> qfree;
@@ -146,11 +151,16 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     ok = ok && g80_compile(m, o, pr->p, &err);
     pr->stage = m.stage;
     for (const S::Io& io : m.stage == S::Stage::kVertex ? m.outputs : m.inputs)
-        ok = ok && pr->io.push(io);
-    if (ok) ok = code_upload(d, *pr);
+        if (ok && !pr->io.push(io)) ok = false, err = "out of memory";
+    pr->evictable = true;
+    if (ok && !code_upload(d, *pr)) {
+        (void)no(d, "program larger than its code window", static_cast<uint32_t>(pr->p.code.size() * 4));
+        gpu::destroy(pr);
+        return nullptr;
+    }
     if (!ok) {
         if (err) d.log(err);
-        (void)no(d, err ? err : "program code upload");
+        (void)no(d, err ? err : "code generator");
         gpu::destroy(pr);
         return nullptr;
     }
@@ -198,6 +208,45 @@ Prog* clear_vp(Device& d) {
     return c.clear_vp;
 }
 
+// Conversion blits: one triangle over the viewport from the vertex id, (-1,-1) (3,-1) (-1,3)
+Prog* blit_vp(Device& d) {
+    PipeCtx& c = ctx(d);
+    if (!c.blit_vp) {
+        S::Module m;
+        m.stage = S::Stage::kVertex;
+        const uint32_t id = m.input(S::Sem::kVertexId, 0, S::Interp::kFlat, 0x1);
+        const uint32_t out = m.output(S::Sem::kPosition);
+        const uint32_t k = m.imm_u(1, 2, 1, 0), f = m.imm_f(4.0f, -1.0f, 0.0f, 1.0f), r = m.temp();
+        m.emit(S::Op::kAnd, S::rdst(r, 0x3), S::isrc(id, S::swz_rep(0)), S::msrc(k)); // id & 1, id & 2
+        m.emit(S::Op::kShl, S::rdst(r, 0x2), S::rsrc(r), S::msrc(k, S::swz_rep(2)));  // (id & 2) << 1 = 4 or 0
+        m.emit(S::Op::kShl, S::rdst(r, 0x1), S::rsrc(r), S::msrc(k, S::swz_rep(1)));  // (id & 1) << 2
+        m.emit(S::Op::kI2F, S::rdst(r, 0x3), S::rsrc(r));
+        m.emit(S::Op::kAdd, S::odst(out, 0x3), S::rsrc(r), S::msrc(f, S::swz_rep(1)));
+        m.emit(S::Op::kMov, S::odst(out, 0xc), S::msrc(f, S::swz(0, 0, 2, 3)));
+        if (!m.failed()) c.blit_vp = prog_create(d, m);
+    }
+    return c.blit_vp;
+}
+
+// Samples unit 0 with unnormalized coordinates: source = window position * c0.xy + c0.zw
+Prog* blit_fp(Device& d) {
+    PipeCtx& c = ctx(d);
+    if (!c.blit_fp) {
+        S::Module m;
+        m.stage = S::Stage::kFragment;
+        const uint32_t pos = m.input(S::Sem::kFragCoord, 0, S::Interp::kNoPerspective, 0x3);
+        const uint32_t out = m.output(S::Sem::kColor, 0);
+        m.cbuf(0, 1);
+        m.sampler(0, S::TexTarget::k2D);
+        const uint32_t r = m.temp();
+        m.emit(S::Op::kMad, S::rdst(r, 0x3), S::isrc(pos), S::csrc(0, 0), S::csrc(0, 0, S::swz(2, 3, 2, 3)));
+        S::Inst& in = m.emit(S::Op::kTex, S::odst(out), S::rsrc(r, S::swz(0, 1, 1, 1)));
+        in.unit = 0, in.target = S::TexTarget::k2D;
+        if (!m.failed()) c.blit_fp = prog_create(d, m);
+    }
+    return c.blit_fp;
+}
+
 uint32_t src_unit(const Prog& p, uint32_t u) { return p.gather_mask >> u & 1 ? p.gather_src[u] : u; }
 
 // Binding hardware unit u of stage s samples: a gather unit has its source unit's texture with the nearest
@@ -210,6 +259,16 @@ const P::TexBinding& unit_binding(const P::State& st, const Prog& p, uint32_t s,
 }
 
 // The fragment program of a draw: gl_FragColor programs are compiled per render target count.
+// Uploads a program evicted from its code window again; START_ID is emitted anew after any eviction.
+bool resident(Device& d, const Prog* p) {
+    if (!p) return false;
+    Prog& pr = *const_cast<Prog*>(p);
+    if (!pr.bytes && !code_upload(d, pr)) return false;
+    PipeCtx& c = ctx(d);
+    if (c.code_epoch != d.accel->code_epoch) c.code_epoch = d.accel->code_epoch, c.last_vp = c.last_fp = nullptr;
+    return true;
+}
+
 const Prog* fp_for(Device& d, const P::State& st) {
     if (!st.fs) return null_fs(d);
     Prog* fp = prog(st.fs);
@@ -227,13 +286,17 @@ bool pitch_surf_ok(const Device& d, const P::Surface& s) {
 }
 
 // Linear render targets and their 2D copies need 64-byte pitches and 256-byte bases (DATA_ERROR otherwise).
+bool pitch_aligned(const Device& d, const P::Surface& s) { return !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff); }
 uint64_t native_slice_va(const Device& d, const P::Surface& s);
 
+// Pitch targets of 4-byte formats: the colour copies hold raw texels of 4 bytes. Other pitches draw into a copy
+// (acquire). Native 3D slices are drawn in place up to 8-byte texels: the ROP traps on 16-byte formats in the
+// BLOCKLINEAR view (measured on G86; envytools g80-surface: they need storage type 0x74 BLOCKLINEAR_128).
 bool colour_ok(const Device& d, const P::Surface& s) {
-    if (s.fmt != PipeFmt::kB8G8R8A8Unorm && s.fmt != PipeFmt::kR8G8B8A8Unorm) return no(d, "colour target format", ev(s.fmt));
+    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
+    if (!nv::g80::rt_fmt(s.fmt) || (s.pitch ? bytes != 4 : bytes > 8)) return no(d, "colour target format", ev(s.fmt));
     if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
-    return (pitch_surf_ok(d, s) && !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff)) ||
-           no(d, "colour target pitch or alignment");
+    return pitch_surf_ok(d, s) || no(d, "colour target pitch");
 }
 
 // ---- native 3D layout (pipe_tex_size): the levels of a TexMip copy (mip_chain) in the texture's own storage, so
@@ -267,7 +330,7 @@ uint64_t native_slice_va(const Device& d, const P::Surface& s) {
 }
 
 bool zs_ok(const Device& d, const P::Surface& s) {
-    if (s.fmt != PipeFmt::kZ24UnormS8Uint) return no(d, "depth target format", ev(s.fmt));
+    if (s.fmt != PipeFmt::kZ24UnormS8Uint && s.fmt != PipeFmt::kZ32Float) return no(d, "depth target format", ev(s.fmt));
     return pitch_surf_ok(d, s) || no(d, "depth target pitch or size");
 }
 
@@ -295,18 +358,28 @@ uint32_t valid_targets(const P::State& st) {
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) m |= st.color[i].valid() ? 1u << i : 0u;
     return m;
 }
+// Bound targets, then integer ones from bit 16: those change the blend enables
+uint32_t blend_targets(const P::State& st) {
+    uint32_t m = valid_targets(st);
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) m |= P::fmt_is_integer(st.color[i].fmt) ? 1u << (16 + i) : 0u;
+    return m;
+}
 
-// G80 blends with one function (BLEND_INDEPENDENT is NVA3+, Mesa nv50_state.c); bound targets must agree on
-// it and on the enable, which is written to every BLEND_ENABLE(i) whatever 0x135c selects.
+// Integer targets do not blend (GL 4.6 section 17.3.6)
+bool blends(const P::State& st, uint32_t i) {
+    return st.color[i].valid() && st.blend[i].enable && !P::fmt_is_integer(st.color[i].fmt);
+}
+
+// G80 blends with one function (BLEND_INDEPENDENT is NVA3+, Mesa nv50_state.c) but enables per target: bound
+// targets that blend must agree on the function. Returns the blending target's state, else target 0's.
 const P::Blend* common_blend(const P::State& st) {
     const P::Blend* f = nullptr;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Blend& b = st.blend[i];
-        if (!st.color[i].valid()) continue;
+        if (!blends(st, i)) continue;
         if (!f) f = &b;
-        else if (b.enable != f->enable) return nullptr;
-        else if (b.enable && (b.eq_rgb != f->eq_rgb || b.src_rgb != f->src_rgb || b.dst_rgb != f->dst_rgb || b.eq_a != f->eq_a ||
-                 b.src_a != f->src_a || b.dst_a != f->dst_a))
+        else if (b.eq_rgb != f->eq_rgb || b.src_rgb != f->src_rgb || b.dst_rgb != f->dst_rgb || b.eq_a != f->eq_a ||
+                 b.src_a != f->src_a || b.dst_a != f->dst_a)
             return nullptr;
     }
     return f ? f : &st.blend[0];
@@ -397,7 +470,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     if (!dr.count) return no(d, "empty draw");
     if (!targets_ok(d, st)) return false;
     if (!valid_targets(st) && !st.zs.valid()) return no(d, "no render target");
-    if (!common_blend(st)) return no(d, "per-target blend state");
+    if (!common_blend(st)) return no(d, "per-target blend function");
     // Per-vertex edge flags need the EDGEFLAG method between pushed vertices (nv50_push.c); not implemented
     if (st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
                        dr.prim == abi::PipePrim::kPolygon))
@@ -421,7 +494,13 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
             if (b >= kCbSlots || b - 1 >= P::kMaxCbufs) return no(d, "constant buffer slot", b);
             const P::CBuf& cb = st.cb[s][b - 1];
-            if (cb.mem.size || !cb.cpu || !cb.bytes || cb.bytes > kCbBytes) return no(d, "constant buffer source or size");
+            if (cb.mem.size) { // a buffer object is bound in place (Mesa nv50_constbufs_validate), 256-byte aligned
+                if (!cb.bytes || cb.bytes > kCbObjectMax || cb.bytes > cb.mem.size || !in_fb(d, cb.mem.vram, cb.mem.size) ||
+                    ((d.scanout_vram + cb.mem.vram) & 0xff))
+                    return no(d, "constant buffer object size or alignment", cb.bytes);
+            } else if (!cb.cpu || !cb.bytes || cb.bytes > kCbBytes) {
+                return no(d, "constant buffer source or size", cb.bytes);
+            }
         }
     }
     return true;
@@ -452,7 +531,8 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     t.w = t.h = 8192;
     if (st.zs.valid()) {
         const P::Surface& zs = st.zs;
-        if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / 4, zs.height, fill_z))) return false;
+        if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / 4, zs.height, fill_z, zs.fmt == PipeFmt::kZ32Float)))
+            return false;
         t.w = zs.width, t.h = zs.height;
     }
     t.n = st.ncolor;
@@ -464,7 +544,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         if (!s.valid()) continue;
         Rt& r = t.rt[i];
         t.w = t.w < s.width ? t.w : s.width, t.h = t.h < s.height ? t.h : s.height;
-        r.rt_fmt = tex_fmt(s.fmt).rt, r.h = s.height;
+        r.rt_fmt = nv::g80::rt_fmt(s.fmt), r.h = s.height;
         if (!s.pitch) { // native 3D slice, drawn in place: block-linear like the copies
             r.blk = native_slice_va(d, s), r.pitch = s.width, t.block = true;
             if (!r.blk) return false;
@@ -472,7 +552,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         }
         r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch, r.has_col = true;
         const CSurf* cs = csurf_find(a, r.col, s.pitch / 4);
-        t.block |= cs && (cs->active || cs->clean);
+        t.block |= (cs && (cs->active || cs->clean)) || !pitch_aligned(d, s);
     }
     // samples are counted with a zeta surface bound only, so a counted draw without depth gets one
     for (uint32_t i = 0; count && !t.z && i < t.n; ++i) {
@@ -639,21 +719,24 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
 }
 constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
 
-// One blend state (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
-// per-target colour masks (COLOR_MASK_COMMON 0, Mesa nv50_blend_state_create). 0x135c, Mesa's BLEND_ENABLE_COMMON,
-// is SET_SINGLE_ROP_CONTROL in NVIDIA's class headers and stays as the single-target path leaves it.
+// One blend function (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
+// per-target enables and colour masks: BLEND_ENABLE_COMMON (0x135c) and COLOR_MASK_COMMON 0, as Mesa's
+// nv50_blend_state_create writes them for independent_blend_enable; every other draw sets both to 1 again.
 void emit_blend(Device& d, Pb& pb, const P::State& st) {
     const P::Blend& b = *common_blend(st);
     const uint32_t valid = valid_targets(st);
-    // LOGIC_OP_ENABLE, LOGIC_OP (GL enum); all bound targets are UNORM (colour_ok), float ones would be unaffected
+    // LOGIC_OP_ENABLE, LOGIC_OP (GL enum)
     const bool logic = st.blend[0].logic && valid;
     pb.mthd(k3d, mLogicOp, logic ? 1 : 0, 0x1500u + static_cast<uint32_t>(st.blend[0].logic_op));
     if (d.chip->cls_3d >= 0x8597) pb.mthd(k3d, mBlendIndependent, 0);
-    const bool blend = b.enable;
+    bool blend = false;
+    for (uint32_t i = 0; i < st.ncolor; ++i) blend |= blends(st, i);
     if (st.ncolor > 1) {
+        pb.mthd(k3d, mBlendEnableCommon, 0);
         pb.hdr(k3d, mBlendEnable, P::kMaxTargets);
-        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.word(blend ? 1 : 0);
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.word(i < st.ncolor && blends(st, i) ? 1 : 0);
     } else {
+        pb.mthd(k3d, mBlendEnableCommon, 1);
         pb.mthd(k3d, mBlendEnable, blend ? 1 : 0);
     }
     if (blend) {
@@ -674,7 +757,7 @@ void emit_blend(Device& d, Pb& pb, const P::State& st) {
     pb.mthd(k3d, mAlphaTest, 0);
 }
 uint32_t blend_words(uint32_t n) {
-    return n > 1 ? 3 + 2 + 1 + P::kMaxTargets + 6 + 2 + 2 + 1 + P::kMaxTargets + 5 + 2 : 3 + 2 + 2 + 6 + 2 + 2 + 2 + 5 + 2;
+    return n > 1 ? 3 + 2 + 2 + 1 + P::kMaxTargets + 6 + 2 + 2 + 1 + P::kMaxTargets + 5 + 2 : 3 + 2 + 2 + 2 + 6 + 2 + 2 + 2 + 5 + 2;
 }
 
 // GL and Vulkan: without a depth (stencil) buffer the test passes and nothing is written.
@@ -685,7 +768,7 @@ void emit_ds(Pb& pb, const P::State& st) {
     pb.mthd(k3d, mDepthWrite, zt && ds.depth_write ? 1 : 0);
     pb.mthd(k3d, mDepthFunc, nv_cmp(static_cast<uint32_t>(ds.depth_func)));
     pb.mthd(k3d, mDepthBounds, 0);
-    if (has_z && ds.stencil) {
+    if (has_z && ds.stencil && P::fmt_has_stencil(st.zs.fmt)) {
         const P::Stencil &f = ds.front, &b = ds.back;
         auto op = [](abi::PipeStencilOp o) { return nv_stencil_op(static_cast<uint32_t>(o)); };
         pb.mthd(k3d, mStencilEnable, 1, op(f.fail), op(f.zfail), op(f.zpass), nv_cmp(static_cast<uint32_t>(f.func)));
@@ -739,8 +822,21 @@ bool cb_update(Device& d, uint32_t s, uint32_t slot, const uint32_t* w, uint32_t
     return true;
 }
 
+void writes_wait(Device& d, uint64_t vram, uint64_t bytes);
+
+// CB_DEF of buffer cb_index(stage, slot): a buffer object range (SIZE 0 is 64 KiB), or the driver buffer for va 0.
+void cb_define(Device& d, Pb& pb, uint32_t s, uint32_t slot, uint64_t va, uint32_t bytes) {
+    PipeCtx& c = ctx(d);
+    const uint32_t idx = cb_index(kHwStage[s], slot);
+    c.cb_obj[s][slot] = va, c.cb_obj_bytes[s][slot] = bytes;
+    if (!va) va = d.accel->cb.va() + uint64_t{idx} * kCbBytes, bytes = kCbBytes;
+    else bytes = (bytes + 0xff) & ~0xffu; // the size is in 256-byte units, else a DATA_ERROR (Mesa nv50_set_constant_buffer)
+    pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), idx << 16 | (bytes & 0xffff));
+}
+
 bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* const* progs) {
     PipeCtx& c = ctx(d);
+    bool objects = false;
     for (uint32_t s = 0; s < P::kGfxStages; ++s) {
         const G80Program& p = progs[s]->p;
         if (p.cbuf_mask & 1) {
@@ -761,6 +857,25 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
         for (uint32_t b = 1; b < kCbSlots; ++b) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
             const P::CBuf& cb = st.cb[s][b - 1];
+            if (cb.mem.size) {
+                const uint64_t va = va_of(d, cb.mem.vram);
+                writes_wait(d, d.scanout_vram + cb.mem.vram, cb.mem.size);
+                if (c.cb_obj[s][b] != va || c.cb_obj_bytes[s][b] != cb.bytes || !c.cb_bound[s][b]) {
+                    Pb pb(d, 6);
+                    if (!pb.ok()) return false;
+                    cb_define(d, pb, s, b, va, cb.bytes);
+                    pb.mthd(k3d, mSetProgramCb, cb_index(kHwStage[s], b) << 12 | b << 8 | kHwProg[s] | 1);
+                    c.cb_bound[s][b] = true;
+                    c.mem_dirty = true; // the constant cache flush below
+                }
+                objects = true;
+                continue;
+            }
+            if (c.cb_obj[s][b]) {
+                Pb pb(d, 4);
+                if (!pb.ok()) return false;
+                cb_define(d, pb, s, b, 0, 0);
+            }
             const uint32_t words = (cb.bytes + 3) / 4;
             if (!c.scratch.resize(words)) return false;
             for (uint32_t i = 0; i < words; ++i) {
@@ -770,6 +885,12 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
             }
             if (!cb_update(d, s, b, c.scratch.data(), words)) return false;
         }
+    }
+    // buffer objects are read through the constant cache (Mesa nv50 cb_dirty)
+    if (objects && c.mem_dirty) {
+        Pb pb(d, 2);
+        if (!pb.ok()) return false;
+        pb.mthd(k3d, mCodeCbFlush, 0);
     }
     return true;
 }
@@ -1020,6 +1141,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     batch_flush(d);
     const Prog* progs[P::kGfxStages] = {prog(st.vs), fp_for(d, st)};
     if (!a.pipe_state) c.valid = false, c.fetch_mask |= a.fetch_mask;
+    if (!resident(d, progs[0]) || !resident(d, progs[1])) return no(d, "program larger than its code window");
 
     // Copies of sampled surfaces go back to their BOs; texture entries may wait on fences.
     for (uint32_t s = 0; s < P::kGfxStages; ++s)
@@ -1064,7 +1186,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] ||
             ((st.rs.flags & abi::kPipeRsPolyStipple) && t.h != c.fb_h))
             emit_raster(pb, st.rs, progs[0]->p.clip_mask, t.h);
-        if (!c.valid || l.ncolor != st.ncolor || valid_targets(l) != valid_targets(st) ||
+        if (!c.valid || l.ncolor != st.ncolor || blend_targets(l) != blend_targets(st) ||
             __builtin_memcmp(l.blend, st.blend, st.ncolor ? st.ncolor * sizeof(P::Blend) : sizeof(P::Blend)) ||
             __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)))
             emit_blend(d, pb, st);
@@ -1152,6 +1274,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         vb_fetch_range(st, *progs[0], dr, slot, off, bytes);
         if (bytes) busy_add(d, d.scanout_vram + st.vb[slot].mem.vram + off, bytes, false);
     }
+    for (uint32_t s = 0; s < P::kGfxStages; ++s)
+        for (uint32_t b = 1; b < kCbSlots; ++b)
+            if ((progs[s]->p.cbuf_mask >> b & 1) && b != progs[s]->lodq_cb && st.cb[s][b - 1].mem.size)
+                busy_add(d, d.scanout_vram + st.cb[s][b - 1].mem.vram, st.cb[s][b - 1].mem.size, false);
     if (dr.indexed) {
         const uint64_t ib = st.ib.index_bytes, start = uint64_t{dr.first} * ib, end = start + uint64_t{dr.count} * ib;
         const uint64_t size = st.ib.mem.size, s0 = start < size ? start : size, e0 = end < size ? end : size;
@@ -1177,7 +1303,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     uint32_t zs_mode = 0;
     if (st.zs.valid()) {
         if ((cl.mask & abi::kPipeClearDepth) && (!masks || st.ds.depth_write)) zs_mode |= 1;
-        if ((cl.mask & abi::kPipeClearStencil) && wm) zs_mode |= 2;
+        if ((cl.mask & abi::kPipeClearStencil) && wm && P::fmt_has_stencil(st.zs.fmt)) zs_mode |= 2;
     }
     // Colour components per target (CLEAR_BUFFERS R..A); several targets clear one by one (nv50_clear)
     uint32_t cmask[P::kMaxTargets] = {}, cany = 0;
@@ -1196,7 +1322,8 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     uint32_t fill_c = 0;
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!x0 && !y0 && x1 >= st.color[i].width && y1 >= st.color[i].height && cmask[i] == 0xf) fill_c |= 1u << i;
-    const bool fill_z = st.zs.valid() && !x0 && !y0 && x1 >= st.zs.width && y1 >= st.zs.height && zs_mode == 3 && wm == 0xff;
+    const bool fill_z = st.zs.valid() && !x0 && !y0 && x1 >= st.zs.width && y1 >= st.zs.height &&
+                        zs_mode == (P::fmt_has_stencil(st.zs.fmt) ? 3u : 1u) && wm == 0xff;
     if (!acquire(d, st, t, fill_c, fill_z)) return no(d, "render target copies");
     x1 = x1 < t.w ? x1 : t.w, y1 = y1 < t.h ? y1 : t.h;
     if (x1 <= x0 || y1 <= y0) return true;
@@ -1205,13 +1332,13 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     const Prog* qfp = quad ? null_fs(d) : nullptr;
     uint64_t vb = 0;
     if (quad) {
-        if (!qvp || !qfp || !a.vtx.alloc(d, 6 * 4, 256, vb)) return no(d, "stencil clear quad");
+        if (!resident(d, qvp) || !resident(d, qfp) || !a.vtx.alloc(d, 6 * 4, 256, vb)) return no(d, "stencil clear quad");
         const float v[6] = {-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f};
         volatile uint32_t* out = d.cpu32(vb);
         for (uint32_t i = 0; i < 6; ++i) out[i] = abi::cpu_to_le32(fu(v[i]));
         zs_mode &= ~2u;
     }
-    Pb pb(d, 42 + 2 * (st.ncolor ? st.ncolor - 1 : 0) + kOrderWords + target_words(t.n) + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
+    Pb pb(d, 42 + 7 * (st.ncolor ? st.ncolor - 1 : 0) + kOrderWords + target_words(t.n) + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
     if (!pb.ok()) return no(d, "push buffer");
     order_after_2d(pb, c);
     samplecnt(pb, c, false);
@@ -1228,14 +1355,23 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         pb.mthd(k3d, mStencilFrontRef + 4, 0xff);
         pb.mthd(k3d, mClearStencil, cl.stencil);
     }
+    // CLEAR_COLOR holds the colour bits: integer targets take the integer values (Mesa nv50_clear, a union)
+    int cint = -1;
+    auto clear_color = [&](uint32_t i) {
+        const int in = P::fmt_is_integer(st.color[i].fmt);
+        if (in == cint) return;
+        cint = in;
+        pb.mthd(k3d, mClearColor, in ? cl.color_bits[0] : fu(cl.color[0]), in ? cl.color_bits[1] : fu(cl.color[1]),
+                in ? cl.color_bits[2] : fu(cl.color[2]), in ? cl.color_bits[3] : fu(cl.color[3]));
+    };
     if (cany) {
         pb.mthd(k3d, mColorMaskCommon, 1);
         pb.mthd(k3d, mColorMask, 0x1111);
-        pb.mthd(k3d, mClearColor, fu(cl.color[0]), fu(cl.color[1]), fu(cl.color[2]), fu(cl.color[3]));
+        if (cmask[0]) clear_color(0);
     }
     if (zs_mode || cmask[0]) pb.mthd(k3d, mClearBuffers, cmask[0] << 2 | zs_mode);
     for (uint32_t i = 1; i < st.ncolor; ++i)
-        if (cmask[i]) pb.mthd(k3d, mClearBuffers, i << 6 | cmask[i] << 2);
+        if (cmask[i]) clear_color(i), pb.mthd(k3d, mClearBuffers, i << 6 | cmask[i] << 2);
     if (quad) {
         if (a.code_dirty) {
             pb.mthd(k3d, mCodeCbFlush, 0);
@@ -1472,6 +1608,36 @@ bool blit_formats(PipeFmt df, PipeFmt sf, uint32_t& dfmt, uint32_t& sfmt) {
     return rgba8(df) && rgba8(sf) && !nv::g80::noconv_2d(dfmt) && !nv::g80::noconv_2d(sfmt);
 }
 
+// Format conversions the 2D engine lacks draw the source as a texture into the destination (Mesa nv50_blit_3d):
+// unnormalized coordinates map destination pixel centres to the source rectangle, mirrored by negative scales.
+bool blit_3d(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+             abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    Device& d = dev(self);
+    const P::FmtInfo &df = P::fmt_info(dst.fmt), &sf = P::fmt_info(src.fmt);
+    if (!src.pitch || df.kind == P::kDepth || sf.kind == P::kDepth || df.srgb || sf.srgb ||
+        P::fmt_is_integer(dst.fmt) != P::fmt_is_integer(src.fmt))
+        return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
+    Prog *vp = blit_vp(d), *fp = blit_fp(d);
+    if (!vp || !fp) return no(d, "blit programs");
+    P::State st;
+    st.ncolor = 1, st.color[0] = dst;
+    st.vp = {static_cast<float>(dr.x), static_cast<float>(dr.y), static_cast<float>(dr.w), static_cast<float>(dr.h), 0, 1};
+    st.scissor_en = true, st.scissor = dr;
+    st.vs = reinterpret_cast<P::Shader*>(vp), st.fs = reinterpret_cast<P::Shader*>(fp);
+    P::TexBinding& tb = st.tex[1][0];
+    tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.width = src.width, tb.tex.height = src.height, tb.tex.pitch = src.pitch;
+    tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
+    tb.samp.min = tb.samp.mag = filter, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
+    const float kx = static_cast<float>(sr.w) / static_cast<float>(dr.w), ky = static_cast<float>(sr.h) / static_cast<float>(dr.h);
+    const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
+                         mirror_x ? static_cast<float>(sr.x + sr.w) + static_cast<float>(dr.x) * kx : static_cast<float>(sr.x) - static_cast<float>(dr.x) * kx,
+                         mirror_y ? static_cast<float>(sr.y + sr.h) + static_cast<float>(dr.y) * ky : static_cast<float>(sr.y) - static_cast<float>(dr.y) * ky};
+    st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = sizeof(c0);
+    P::Draw draw;
+    draw.count = 3;
+    return pipe_draw(self, st, draw);
+}
+
 bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
@@ -1479,12 +1645,12 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     uint32_t dfmt, sfmt;
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
     if (dr.w > kMaxDim || dr.h > kMaxDim) return no(d, "blit size");
-    if (!blit_formats(dst.fmt, src.fmt, dfmt, sfmt)) return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     const uint32_t sb = P::fmt_info(src.fmt).bytes, db = P::fmt_info(dst.fmt).bytes;
-    // 16-byte texels copy as four 4-byte texels each (mip_chain); scaled or mirrored blits of them are refused
+    // 16-byte texels copy as four 4-byte texels each (mip_chain); scaled or mirrored ones draw (blit_3d)
     const uint32_t k = sb == 16 ? 4u : 1u;
-    if (k > 1 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim))
-        return no(d, "scaled or mirrored 16-byte blit");
+    if (!blit_formats(dst.fmt, src.fmt, dfmt, sfmt) ||
+        (k > 1 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim)))
+        return blit_3d(self, dst, dr, src, sr, filter, mirror_x, mirror_y);
     if (k > 1) dfmt = sfmt = kFmtBgra8;
     batch_flush(d);
     const uint32_t spitch = (sr.w * sb + 63) & ~63u, dpitch = (dr.w * db + 63) & ~63u;
@@ -1550,7 +1716,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
-                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbBytes / 16;
@@ -1855,7 +2021,13 @@ void pipe_leave(Device& d, Pb& pb) {
     pb.mthd(k3d, mVbInstanceBase, 0);
     a.fetch_mask = 0;
     a.pipe_state = false;
-    if (PipeCtx* c = a.pipe) samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
+    if (PipeCtx* c = a.pipe) {
+        samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
+        // fixed-function constants go to the driver buffers
+        for (uint32_t s = 0; s < P::kGfxStages; ++s)
+            for (uint32_t b = 0; b < kCbSlots; ++b)
+                if (c->cb_obj[s][b]) cb_define(d, pb, s, b, 0, 0);
+    }
 }
 
 } // namespace fb::nvt

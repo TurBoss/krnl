@@ -57,13 +57,32 @@ inline constexpr TexFmt kTexFmt[] = {
 // Further formats: R8 and R8G8 snorm, then integer formats (software), then the sRGB variants of RGBA8 / BGRA8
 inline constexpr TexFmt kTexFmtSnorm[] = {{0x1d, kS, {2, 0, 0, 7}, 0, 0}, {0x18, kS, {2, 3, 0, 7}, 0, 0}};
 inline constexpr TexFmt kTexFmtSrgb[] = {{0x08, kU, {2, 3, 4, 5}, 0, 0}, {0x08, kU, {4, 3, 2, 5}, 0, 0}};
+// Packed floats (Mesa nv50_formats.c): R11G11B10F renders (R11G11B10_FLOAT), the shared exponent format only samples
+inline constexpr TexFmt kTexFmtPackedFloat[] = {{0x21, kF, {2, 3, 4, 7}, 0xe0, 0}, {0x20, kF, {2, 3, 4, 7}, 0, 0}};
 
 inline const TexFmt& tex_fmt(PipeFmt f) {
     const uint32_t i = static_cast<uint32_t>(f);
     if (i < sizeof(kTexFmt) / sizeof(kTexFmt[0])) return kTexFmt[P::fmt_is_texture(f) ? i : 0];
     if (f == PipeFmt::kR8Snorm || f == PipeFmt::kR8G8Snorm) return kTexFmtSnorm[f == PipeFmt::kR8G8Snorm];
     if (f == PipeFmt::kR8G8B8A8Srgb || f == PipeFmt::kB8G8R8A8Srgb) return kTexFmtSrgb[f == PipeFmt::kB8G8R8A8Srgb];
+    if (f == PipeFmt::kR11G11B10Float || f == PipeFmt::kR9G9B9E5Float) return kTexFmtPackedFloat[f == PipeFmt::kR9G9B9E5Float];
     return kTexFmt[0];
+}
+
+// Colour target formats beyond the sampled ones (Mesa nv50_formats.c render targets): sRGB and integer surfaces
+inline uint8_t rt_fmt(PipeFmt f) {
+    switch (f) {
+    case PipeFmt::kR8G8B8A8Srgb: return 0xd6;
+    case PipeFmt::kB8G8R8A8Srgb: return 0xd0;
+    case PipeFmt::kR8G8B8A8Uint: return 0xd9;
+    case PipeFmt::kR8G8B8A8Sint: return 0xd8;
+    case PipeFmt::kR16G16Uint: return 0xdd;
+    case PipeFmt::kR16G16Sint: return 0xdc;
+    case PipeFmt::kR32Uint: return 0xe4;
+    case PipeFmt::kR32Sint: return 0xe3;
+    case PipeFmt::kR10G10B10A2Uint: return 0xd2;
+    default: return tex_fmt(f).rt;
+    }
 }
 
 // TIC word 2 SRGB_CONVERSION (Mesa G80_TIC_2_SRGB_CONVERSION); the TSC sets its SRGB_CONVERSION bit always.
