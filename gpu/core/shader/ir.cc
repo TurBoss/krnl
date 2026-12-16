@@ -210,6 +210,168 @@ bool Module::failed() const {
            imm.failed() || code.failed();
 }
 
+bool has_gather_lodq(const Module& m) {
+    for (const Inst& i : m.code)
+        if (i.op == Op::kTg4 || i.op == Op::kLodq) return true;
+    return false;
+}
+
+namespace {
+
+struct Lower {
+    Module& m;
+    uint32_t zero_i, kf, kg; // imm (0, 0.5, 1, 1.5), imm (2, -1, 0.5, 0)
+    Src cf(uint8_t c) const { return msrc(kf, swz_rep(c)); }
+    Src cg(uint8_t c) const { return msrc(kg, swz_rep(c)); }
+    uint32_t op1(Op o, uint8_t mask, const Src& a) { const uint32_t t = m.temp(); m.emit(o, rdst(t, mask), a); return t; }
+    uint32_t op2(Op o, uint8_t mask, const Src& a, const Src& b) { const uint32_t t = m.temp(); m.emit(o, rdst(t, mask), a, b); return t; }
+    uint32_t op3(Op o, uint8_t mask, const Src& a, const Src& b, const Src& c) {
+        const uint32_t t = m.temp();
+        m.emit(o, rdst(t, mask), a, b, c);
+        return t;
+    }
+    // Float size of level 0 of the instruction's texture
+    uint32_t size(const Inst& i) {
+        const uint32_t sz = m.temp();
+        Inst& q = m.emit(Op::kTxs, rdst(sz), msrc(zero_i));
+        q.unit = i.unit, q.target = i.target;
+        m.emit(Op::kI2F, rdst(sz), rsrc(sz));
+        return sz;
+    }
+    // Cube direction d: face coordinates (s, t) in .xy of the result, |ma| in .z; axes of s and t in sa / ta
+    uint32_t cube_face(const Src& d, uint32_t& sa, uint32_t& ta) {
+        const Src x = swizzled(d, swz_rep(0)), y = swizzled(d, swz_rep(1)), z = swizzled(d, swz_rep(2));
+        const uint32_t isx = op2(Op::kAnd, 1, rsrc(op2(Op::kSge, 1, abs(x), abs(y))), rsrc(op2(Op::kSge, 1, abs(x), abs(z))));
+        const uint32_t isy = op2(Op::kAnd, 1, rsrc(op1(Op::kNot, 1, rsrc(isx, swz_rep(0)))), rsrc(op2(Op::kSge, 1, abs(y), abs(z))));
+        const uint32_t sg = op1(Op::kSign, 7, d); // signs of x, y, z
+        const Src bx = rsrc(isx, swz_rep(0)), by = rsrc(isy, swz_rep(0));
+        // X faces: sc = -sx z, tc = -y; Y faces: sc = x, tc = sy z; Z faces: sc = sz x, tc = -y
+        const uint32_t scx = op2(Op::kMul, 1, neg(rsrc(sg, swz_rep(0))), z), tcy = op2(Op::kMul, 1, rsrc(sg, swz_rep(1)), z);
+        const uint32_t scz = op2(Op::kMul, 1, rsrc(sg, swz_rep(2)), x);
+        const uint32_t sc = op3(Op::kSel, 1, bx, rsrc(scx, swz_rep(0)), rsrc(op3(Op::kSel, 1, by, x, rsrc(scz, swz_rep(0))), swz_rep(0)));
+        const uint32_t tc = op3(Op::kSel, 1, by, rsrc(tcy, swz_rep(0)), neg(y));
+        const uint32_t ma = op2(Op::kMax, 1, abs(x), rsrc(op2(Op::kMax, 1, abs(y), abs(z)), swz_rep(0)));
+        const uint32_t r = m.temp(), inv = op1(Op::kRcp, 1, rsrc(ma, swz_rep(0)));
+        m.emit(Op::kMul, rdst(r, 1), rsrc(sc, swz_rep(0)), rsrc(inv, swz_rep(0)));
+        m.emit(Op::kMul, rdst(r, 2), rsrc(tc, swz_rep(0)), rsrc(inv, swz_rep(0)));
+        m.emit(Op::kMad, rdst(r, 3), rsrc(r), cf(1), cf(1));
+        m.emit(Op::kMov, rdst(r, 4), rsrc(ma, swz_rep(0)));
+        // s axis: X (0, 0, -sx), Y (1, 0, 0), Z (sz, 0, 0); t axis: X and Z (0, -1, 0), Y (0, 0, sy)
+        sa = m.temp(), ta = m.temp();
+        m.emit(Op::kMov, rdst(sa), cf(0));
+        m.emit(Op::kSel, rdst(sa, 1), bx, cf(0), rsrc(op3(Op::kSel, 1, by, cf(2), rsrc(sg, swz_rep(2))), swz_rep(0)));
+        m.emit(Op::kSel, rdst(sa, 4), bx, neg(rsrc(sg, swz_rep(0))), cf(0));
+        m.emit(Op::kMov, rdst(ta), cf(0));
+        m.emit(Op::kSel, rdst(ta, 2), by, cf(0), cg(1));
+        m.emit(Op::kSel, rdst(ta, 4), by, rsrc(sg, swz_rep(1)), cf(0));
+        return r;
+    }
+    static bool rect(TexTarget t) { return t == TexTarget::kRect || t == TexTarget::kShadowRect; }
+    bool cube(TexTarget t) { return t == TexTarget::kCube || t == TexTarget::kCubeArray || t == TexTarget::kShadowCube; }
+    bool shadow(TexTarget t) {
+        return t == TexTarget::kShadow1D || t == TexTarget::kShadow2D || t == TexTarget::kShadowCube || t == TexTarget::kShadow2DArray ||
+               t == TexTarget::kShadowRect || t == TexTarget::kShadow1DArray;
+    }
+
+    const uint8_t* gunit;
+    void gather(const Inst& i) {
+        const uint32_t c = op1(Op::kMov, kMaskAll, i.src[0]), sz = size(i), res = m.temp();
+        uint32_t st = c, sa = 0, ta = 0;
+        if (cube(i.target)) st = cube_face(rsrc(c), sa, ta);
+        // Footprint origin (i0, j0) = floor(st * size - 0.5); texel centres at (i0 + 0.5) / size and (i0 + 1.5) / size
+        const bool r = rect(i.target);
+        const uint32_t f = r ? op2(Op::kAdd, 3, rsrc(st), neg(cf(1))) : op3(Op::kMad, 3, rsrc(st), rsrc(sz), neg(cf(1)));
+        const uint32_t o = op1(Op::kFloor, 3, rsrc(f)), inv = r ? 0 : op1(Op::kRcp, 3, rsrc(sz));
+        uint32_t c0 = op2(Op::kAdd, 3, rsrc(o), cf(1)), c1 = op2(Op::kAdd, 3, rsrc(o), cf(3));
+        if (!r) c0 = op2(Op::kMul, 3, rsrc(c0), rsrc(inv)), c1 = op2(Op::kMul, 3, rsrc(c1), rsrc(inv));
+        static constexpr uint8_t kDi[4] = {0, 1, 1, 0}, kDj[4] = {1, 1, 0, 0};
+        const uint8_t comp = shadow(i.target) ? 0 : static_cast<uint8_t>(m.imm[i.src[1].index * 4 + swz_comp(i.src[1].swizzle, 0)] & 3);
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t cc = op1(Op::kMov, kMaskAll, rsrc(c));
+            const uint32_t pt = m.temp();
+            m.emit(Op::kMov, rdst(pt, 1), rsrc(kDi[k] ? c1 : c0, swz_rep(0)));
+            m.emit(Op::kMov, rdst(pt, 2), rsrc(kDj[k] ? c1 : c0, swz_rep(1)));
+            if (cube(i.target)) {
+                // direction + (sc' - sc) s axis + (tc' - tc) t axis, sc' - sc = 2 |ma| (s' - s)
+                const uint32_t dd = op2(Op::kAdd, 3, rsrc(pt), neg(rsrc(st)));
+                const uint32_t dm = op2(Op::kMul, 3, rsrc(dd), rsrc(st, swz_rep(2)));
+                m.emit(Op::kMul, rdst(dm, 3), rsrc(dm), cg(0));
+                m.emit(Op::kMad, rdst(cc, 7), rsrc(dm, swz_rep(0)), rsrc(sa), rsrc(cc));
+                m.emit(Op::kMad, rdst(cc, 7), rsrc(dm, swz_rep(1)), rsrc(ta), rsrc(cc));
+            } else {
+                m.emit(Op::kMov, rdst(cc, 3), rsrc(pt));
+            }
+            const uint32_t v = m.temp();
+            // the gather sampler has no mipmaps, so the implicit LOD always reads the base level
+            Inst& q = m.emit(Op::kTex, rdst(v), rsrc(cc));
+            q.unit = gunit[i.unit], q.target = i.target;
+            m.emit(Op::kMov, rdst(res, static_cast<uint8_t>(1u << k)), rsrc(v, swz_rep(comp)));
+        }
+        m.emit(Op::kMov, i.dst, rsrc(res));
+    }
+
+    void lodq(const Inst& i, uint16_t binding) {
+        const uint32_t c = op1(Op::kMov, kMaskAll, i.src[0]), sz = size(i);
+        uint8_t n = 2;
+        uint32_t st = c, sa, ta;
+        switch (i.target) {
+        case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: case TexTarget::kShadow1DArray: n = 1; break;
+        case TexTarget::k3D: n = 3; break;
+        default: break;
+        }
+        if (cube(i.target)) st = cube_face(rsrc(c), sa, ta), n = 2;
+        const uint8_t mk = static_cast<uint8_t>((1u << n) - 1);
+        // Derivatives in texels; rectangles are unnormalized already
+        uint32_t dx = op1(Op::kDdx, mk, rsrc(st)), dy = op1(Op::kDdy, mk, rsrc(st));
+        if (!rect(i.target)) dx = op2(Op::kMul, mk, rsrc(dx), rsrc(sz)), dy = op2(Op::kMul, mk, rsrc(dy), rsrc(sz));
+        if (mk != 7) m.emit(Op::kMov, rdst(dx, static_cast<uint8_t>(~mk & 7)), cf(0)), m.emit(Op::kMov, rdst(dy, static_cast<uint8_t>(~mk & 7)), cf(0));
+        const uint32_t rx = op2(Op::kDp3, 1, rsrc(dx), rsrc(dx)), ry = op2(Op::kDp3, 1, rsrc(dy), rsrc(dy));
+        const uint32_t lam = op1(Op::kLog2, 1, rsrc(op2(Op::kMax, 1, rsrc(rx, swz_rep(0)), rsrc(ry, swz_rep(0))), swz_rep(0)));
+        const Src p0 = csrc(binding, i.unit * kLodqVec4sPerUnit), p1 = csrc(binding, i.unit * kLodqVec4sPerUnit + 1);
+        const uint32_t lb = op3(Op::kMad, 1, rsrc(lam, swz_rep(0)), cf(1), swizzled(p0, swz_rep(1)));
+        const uint32_t lm = op2(Op::kMin, 1, rsrc(op2(Op::kMax, 1, rsrc(lb, swz_rep(0)), swizzled(p0, swz_rep(2))), swz_rep(0)), swizzled(p0, swz_rep(3)));
+        // nearest: lm <= 0.5 ? 0 : ceil(lm + 0.5) - 1; linear: max(lm, 0)
+        const uint32_t nr = op2(Op::kAdd, 1, rsrc(op1(Op::kCeil, 1, rsrc(op2(Op::kAdd, 1, rsrc(lm, swz_rep(0)), cf(1)), swz_rep(0))), swz_rep(0)), cg(1));
+        const uint32_t near = op3(Op::kSel, 1, rsrc(op2(Op::kSle, 1, rsrc(lm, swz_rep(0)), cf(1)), swz_rep(0)), cf(0), rsrc(nr, swz_rep(0)));
+        const uint32_t lin = op2(Op::kMax, 1, rsrc(lm, swz_rep(0)), cf(0));
+        const Src mode = swizzled(p0, swz_rep(0));
+        const uint32_t acc = op3(Op::kSel, 1, rsrc(op2(Op::kSeq, 1, mode, cf(2)), swz_rep(0)), rsrc(near, swz_rep(0)),
+                                 rsrc(op3(Op::kSel, 1, rsrc(op2(Op::kSeq, 1, mode, cg(0)), swz_rep(0)), rsrc(lin, swz_rep(0)), cf(0)), swz_rep(0)));
+        const uint32_t res = m.temp();
+        m.emit(Op::kMov, rdst(res), cf(0));
+        m.emit(Op::kMin, rdst(res, 1), rsrc(acc, swz_rep(0)), swizzled(p1, swz_rep(0)));
+        m.emit(Op::kMov, rdst(res, 2), rsrc(lb, swz_rep(0)));
+        m.emit(Op::kMov, i.dst, rsrc(res));
+    }
+};
+
+} // namespace
+
+bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out) {
+    out.stage = in.stage, out.early_depth = in.early_depth, out.color0_all = in.color0_all, out.temps = in.temps;
+    if (!out.inputs.copy_from(in.inputs) || !out.outputs.copy_from(in.outputs) || !out.cbufs.copy_from(in.cbufs) ||
+        !out.samplers.copy_from(in.samplers) || !out.arrays.copy_from(in.arrays) || !out.imm.copy_from(in.imm))
+        return false;
+    out.code.clear();
+    Lower l{out, out.imm_u(0, 0, 0, 0), out.imm_f(0.0f, 0.5f, 1.0f, 1.5f), out.imm_f(2.0f, -1.0f, 0.5f, 0.0f), gather_unit};
+    uint32_t units = 0;
+    for (const Inst& i : in.code) {
+        if (i.op == Op::kTg4) {
+            const TexRet ret = [&] {
+                for (const Sampler& sp : in.samplers)
+                    if (sp.unit == i.unit) return sp.ret;
+                return TexRet::kFloat;
+            }();
+            out.sampler(gather_unit[i.unit], i.target, ret);
+            l.gather(i);
+        }
+        else if (i.op == Op::kLodq) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
+        else out.code.push(i);
+    }
+    if (units) out.cbuf(lod_binding, units * kLodqVec4sPerUnit);
+    return !out.failed();
+}
+
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out) {
     out.stage = in.stage, out.early_depth = in.early_depth, out.color0_all = in.color0_all, out.temps = in.temps;
     if (!out.inputs.copy_from(in.inputs) || !out.outputs.copy_from(in.outputs) || !out.cbufs.copy_from(in.cbufs) ||

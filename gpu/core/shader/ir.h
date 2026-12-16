@@ -207,6 +207,17 @@ bool validate(const Module& m, const char** err = nullptr);
 // clamped to [0, 1], or [0, size] for rectangles: GL_CLAMP for hardware that only clamps to the border.
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out);
 
+// Whether the module uses TG4 or LODQ, which lower_gather_lodq() replaces for backends without them
+bool has_gather_lodq(const Module& m);
+// Copy of in with TG4 on unit u as four samples on unit gather_unit[u] at the centres of the
+// footprint texels: the driver binds u's texture there with a nearest filtering, non-mipmapped copy of u's
+// sampler, so wrap, border and compare apply per texel. LODQ is computed from the coordinate derivatives
+// with unit n's sampler parameters from constant buffer lod_binding, filled by the driver with
+// pipe::lodq_params(): vec4 2n = (mipmap mode 0 none / 1 nearest / 2 linear, bias, min lod, max lod),
+// vec4 2n + 1 = (last level relative to the base, 0, 0, 0). gather_unit covers every unit TG4 uses.
+bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out);
+constexpr uint32_t kLodqVec4sPerUnit = 2;
+
 // Native-endian wire format for the same-host client/server IPC; deserialize() validates.
 bool serialize(const Module& m, Vec<uint8_t>& out);
 bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullptr);
