@@ -348,8 +348,10 @@ bool zs_ok(const Device& d, const P::Surface& s) {
 }
 
 // Texels of 1, 2 and 8 bytes take raw 4-byte block-linear copies (CSurf) like 4-byte ones: the BLOCKLINEAR storage
-// type holds them and the layout depends on bytes per row only. 16-byte texels would need BLOCKLINEAR_128.
-bool wide_copy(const P::Surface& s) { return P::fmt_info(s.fmt).bytes != 16 && !(s.pitch & 3); }
+// type holds them and the layout depends on bytes per row only. 16-byte texels take BLOCKLINEAR_128 copies.
+bool wide_copy(const Device& d, const P::Surface& s) {
+    return !(s.pitch & 3) && (P::fmt_info(s.fmt).bytes != 16 || !((d.scanout_vram + s.mem.vram) & 15));
+}
 
 // Unbound (kPipeNone) colour targets become null render targets; bound ones may not share memory.
 bool targets_ok(const Device& d, const P::State& st) {
@@ -359,7 +361,7 @@ bool targets_ok(const Device& d, const P::State& st) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) continue;
         if (!colour_ok(d, s)) return false;
-        if (s.pitch && P::fmt_info(s.fmt).bytes != 4 && !wide_copy(s)) {
+        if (s.pitch && P::fmt_info(s.fmt).bytes != 4 && !wide_copy(d, s)) {
             if (!pitch_aligned(d, s)) return no(d, "colour target pitch or alignment of wide texels");
             wide = true;
         }
@@ -373,8 +375,8 @@ bool targets_ok(const Device& d, const P::State& st) {
                 return no(d, "overlapping colour targets");
         }
     }
-    // 16-byte pitch targets have no block-linear copies, which depth and native slices need
-    if (wide && block) return no(d, "16-byte pitch colour target with depth or block-linear targets");
+    // targets without block-linear copies (wide_copy), which depth and native slices need
+    if (wide && block) return no(d, "uncopyable pitch colour target with depth or block-linear targets");
     return !st.zs.valid() || zs_ok(d, st.zs);
 }
 
@@ -582,7 +584,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         }
         r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch, r.has_col = true;
         r.bytes = P::fmt_info(s.fmt).bytes;
-        r.wide = r.bytes != 4 && !wide_copy(s);
+        r.wide = r.bytes != 4 && !wide_copy(d, s);
         if (r.wide) {
             if (!pitch_aligned(d, s)) return no(d, "colour target pitch or alignment of wide texels");
             continue;
@@ -601,12 +603,14 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     for (uint32_t i = 0; i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.has_col) continue;
-        if (r.wide) return no(d, "block-linear copy of a 16-byte colour target");
+        if (r.wide) return no(d, "block-linear copy of a colour target pitch", r.pitch);
         const uint32_t px = r.pitch / 4;
+        const bool b128 = r.bytes == 16;
         const CSurf* cs = csurf_find(a, r.col, px);
-        if (cs && !cs->active && !cs->clean) cs = nullptr;
+        if (cs && ((!cs->active && !cs->clean) || cs->b128 != b128)) cs = nullptr;
         const uint32_t w = cs && !t.z ? cs->w : px, h = cs && !t.z ? cs->h : r.h;
-        if (!csurf_acquire(d, r.col, px, w, h, (fill >> i & 1) && w == px && h == r.h)) return false;
+        if (!csurf_acquire(d, r.col, px, w, h, (fill >> i & 1) && w == px && h == r.h, b128))
+            return no(d, "colour copy", r.bytes);
     }
     // Acquiring may move or evict the copies of earlier targets
     for (uint32_t i = 0; i < t.n; ++i) {
@@ -636,7 +640,7 @@ void emit_targets(Pb& pb, const Targets& t) {
                 pb.mthd(k3d, m, 0, 0, 0, 0, 0);
                 pb.mthd(k3d, mh, 64, 0);
             } else if (r.cs) {
-                const uint64_t va = kVmColorBase + r.cs->mem.vram;
+                const uint64_t va = csurf_va(*r.cs);
                 pb.mthd(k3d, m, hi(va), lo(va), r.rt_fmt, 0, 0);
                 pb.mthd(k3d, mh, r.cs->w * 4 / r.bytes, r.cs->h);
             } else {
@@ -1669,6 +1673,7 @@ View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, S
     const uint64_t key = d.scanout_vram + s.mem.vram;
     cs = s.pitch && !(s.pitch & 3) ? csurf_find(*d.accel, key, s.pitch / 4) : nullptr;
     if (cs && !cs->active) cs = nullptr;
+    if (!csurf_unwide(d, cs)) return View::kFail;
     if (cs && r.x + r.w <= cs->w && r.y + r.h <= cs->h) {
         v = {kVmColorBase + cs->mem.vram, 0, cs->w, cs->h, true, fmt};
         return View::kDirect;
