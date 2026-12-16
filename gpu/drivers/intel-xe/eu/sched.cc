@@ -92,7 +92,7 @@ struct Scheduler {
                 flag_w[w] = k + 1;
             }
             if (is_send(i.op)) { // writes stay in order with every access to memory, sampling is free
-                if (!i.rlen()) {
+                if (!i.rlen() || (N.mrfs && i.sfid == kSfidUrb)) { // Gfx6 only writes URB entries
                     if (mem_w) depend(mem_w - 1, k, 1);
                     after(mem_r, k);
                     mem_w = k + 1;

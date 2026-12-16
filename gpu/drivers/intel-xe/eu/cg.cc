@@ -48,11 +48,15 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
     if (g.verx10 != 120 && g.verx10 != 75 && g.verx10 != 60) return "no code generation for this hardware generation";
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
+    const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
+    gpu::shader::Module steps;
+    if (gs6)
+        if (const char* bad = lower_gs6(m, o, steps)) return bad;
     uint32_t effort = o.optimize ? 2 : 0; // 2: scheduled, 1: message results used in place, 0: spilling
     for (;;) {
         p = Program{};
         p.stage = m.stage;
-        Isel is(m, opt, g, simd, p);
+        Isel is(gs6 ? steps : m, opt, g, simd, p);
         e = is.run();
         uint32_t hi = kGrfs;
         if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;

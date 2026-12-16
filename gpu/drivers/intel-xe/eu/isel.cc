@@ -757,7 +757,7 @@ void Isel::inst(const S::Inst& in) {
     case S::Op::kBreak: emit(Op::kBreak, Opnd{null_reg(Type::kD), kNoV}); return;
     case S::Op::kCont: emit(Op::kCont, Opnd{null_reg(Type::kD), kNoV}); return;
     case S::Op::kKill: kill(in); return;
-    case S::Op::kEmit: gs_emit(); return;
+    case S::Op::kEmit: g.verx10 < 70 ? gs6(in) : gs_emit(); return;
     case S::Op::kEndPrim: gs_end_prim(); return;
     case S::Op::kRet:
         if (flow.empty()) {
@@ -836,8 +836,9 @@ const char* Isel::run() {
         }
     }
     for (const S::Inst& in : m.code) {
-        if (returned || err) break;
-        inst(in);
+        if (err) break;
+        if (g.verx10 < 70 && in.op == S::Op::kEmit && in.unit == static_cast<uint8_t>(Gs6::kTail)) returned = false;
+        if (!returned) inst(in);
     }
     if (err) return err;
     if (!flow.empty()) return "unbalanced control flow";
