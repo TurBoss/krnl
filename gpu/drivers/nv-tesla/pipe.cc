@@ -145,7 +145,7 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     bool ok = !lower || lower_tex(in, *pr, low, err);
     const S::Module& m = lower ? low : in;
     G80Options o;
-    o.max_local_bytes = kTlsThreadBytes;
+    o.max_local_bytes = kG80LocalMax;
     o.color0_broadcast = pr->color0_all = m.stage == S::Stage::kFragment && m.color0_all;
     o.targets = targets;
     ok = ok && g80_compile(m, o, pr->p, &err);
@@ -153,6 +153,11 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     for (const S::Io& io : m.stage == S::Stage::kVertex ? m.outputs : m.inputs)
         if (ok && !pr->io.push(io)) ok = false, err = "out of memory";
     pr->evictable = true;
+    if (ok && !tls_reserve(d, pr->p.local_bytes)) {
+        (void)no(d, "no VRAM for the program's local memory", pr->p.local_bytes);
+        gpu::destroy(pr);
+        return nullptr;
+    }
     if (ok && !code_upload(d, *pr)) {
         (void)no(d, "program larger than its code window", static_cast<uint32_t>(pr->p.code.size() * 4));
         gpu::destroy(pr);

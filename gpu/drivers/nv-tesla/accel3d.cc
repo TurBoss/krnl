@@ -62,10 +62,14 @@ void take_3d(Device& d, Pb& pb) {
 
 bool ff_compile(Device& d, const S::Module& m, Prog& pr) {
     G80Options o;
-    o.max_local_bytes = kTlsThreadBytes;
+    o.max_local_bytes = kG80LocalMax;
     const char* err = nullptr;
     if (!g80_compile(m, o, pr.p, &err)) {
         d.log(err ? err : "cg: compile failed");
+        return false;
+    }
+    if (!tls_reserve(d, pr.p.local_bytes)) {
+        d.log("accel3d: no VRAM for the program's local memory");
         return false;
     }
     pr.stage = m.stage;
@@ -282,6 +286,11 @@ bool sifc_rect16(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uin
 
 namespace {
 
+void gpu_idle(Device& d);
+
+// l[] for LOCAL_WARPS_ALLOC (32) warps of THREADS_IN_WARP on every MP (Mesa nv50_tls_alloc)
+uint64_t tls_bytes(const Accel& a, uint32_t thread) { return uint64_t{thread} * a.tp2 * a.mps * 32 * 32; }
+
 // Evicts the evictable programs of a window once the GPU is done with them; false when there are none.
 bool code_evict(Device& d, uint32_t s) {
     Accel& a = *d.accel;
@@ -298,6 +307,30 @@ bool code_evict(Device& d, uint32_t s) {
 }
 
 } // namespace
+
+// Mesa nv50_tls_realloc: a power of two per thread up to the 64 KiB the hardware addresses. Draws in flight use
+// the old area, so it is released once the GPU is idle.
+bool tls_reserve(Device& d, uint32_t bytes) {
+    Accel& a = *d.accel;
+    if (bytes <= a.tls_thread) return true;
+    if (bytes > kG80LocalMax) return false;
+    uint32_t t = a.tls_thread;
+    while (t < bytes) t <<= 1;
+    gpu_idle(d);
+    const uint64_t old = a.tls.size;
+    d.gpu_heap.release(a.tls.vram, old);
+    Mem m = d.alloc(d.gpu_heap, tls_bytes(a, t), 0x10000);
+    const bool grown = static_cast<bool>(m);
+    if (!grown) m = d.alloc(d.gpu_heap, old, 0x10000);
+    if (!m) return d.fail("accel3d: TLS area lost");
+    a.tls = m;
+    if (grown) a.tls_thread = t;
+    Pb pb(d, 4);
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mLocalAddress, hi(m.va()), lo(m.va()), static_cast<uint32_t>(__builtin_ctz(a.tls_thread / 8)));
+    if (grown) d.log("accel3d: TLS area grown to ", t, " bytes per thread");
+    return grown;
+}
 
 // Programs live in per-stage windows written by the CPU; CODE_CB_FLUSH precedes the next draw. A full window
 // evicts all evictable programs, which their next draw uploads again (Mesa nv50_program_upload_code).
@@ -1597,7 +1630,7 @@ bool init_classes(Device& d) {
         pb.mthd(k3d, mVpAddress, hi(code), lo(code));
         pb.mthd(k3d, mFpAddress, hi(code + kCodeStage), lo(code + kCodeStage));
         pb.mthd(k3d, mGpAddress, hi(code), lo(code));
-        pb.mthd(k3d, mLocalAddress, hi(tls), lo(tls), static_cast<uint32_t>(__builtin_ctz(kTlsThreadBytes / 8)));
+        pb.mthd(k3d, mLocalAddress, hi(tls), lo(tls), static_cast<uint32_t>(__builtin_ctz(a.tls_thread / 8)));
         pb.mthd(k3d, mStackAddress, hi(stack), lo(stack), 4);
         // Constant buffers b = stage * 16 + slot over the constant segment; slots 0 and 1 bound for VP and FP.
         for (uint32_t s = 0; s < kCbStages; ++s)
@@ -1890,12 +1923,12 @@ bool accel3d_init(Device& d) {
     if (!a->tps || !a->mps) return d.fail("accel3d: no shader units in 0x1540");
     uint32_t tp2 = 1;
     while (tp2 < a->tps) tp2 <<= 1;
-    const uint64_t tls = uint64_t{kTlsThreadBytes} * tp2 * a->mps * 32 * 32; // LOCAL_WARPS_ALLOC x THREADS_IN_WARP
     const uint64_t stack = uint64_t{tp2} * a->mps * 32 * 64 * 8;            // STACK_WARPS_ALLOC x 64 x 8
     a->code = d.alloc(d.cpu_heap, 2 * kCodeStage, 0x10000);
     a->txc = d.alloc(d.cpu_heap, 0x20000, 0x1000);
     a->cb = d.alloc(d.cpu_heap, uint64_t{kCbStages} * kCbSlots * kCbBytes, 0x10000);
-    a->tls = d.alloc(d.gpu_heap, tls, 0x10000);
+    a->tp2 = tp2;
+    a->tls = d.alloc(d.gpu_heap, tls_bytes(*a, a->tls_thread), 0x10000);
     a->stack = d.alloc(d.gpu_heap, stack, 0x10000);
     if (!a->code || !a->txc || !a->cb || !a->tls || !a->stack || !a->vtx.init(d, d.cpu_heap, kVtxSegShift, kVtxSegs))
         return d.fail("accel3d: no vram");

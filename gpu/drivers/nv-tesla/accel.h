@@ -16,7 +16,7 @@ inline constexpr uint32_t kTexEntries = 2048;           // NV50_TIC/TSC_MAX_ENTR
 inline constexpr uint32_t kTexAccel = 1024;             // TIC/TSC [0, kTexAccel) for accel3d.cc, the rest for pipe.cc
 inline constexpr uint64_t kCodeStage = 512 * 1024;      // per stage code window (VP, FP, GP)
 inline constexpr uint32_t kCodeAlign = 0x40;
-inline constexpr uint32_t kTlsThreadBytes = 256;        // l[] per thread; larger programs run in software
+inline constexpr uint32_t kTlsThreadMin = 256;          // initial l[] per thread; tls_reserve() grows it
 inline constexpr uint32_t kCbDriver = 0;                // c[0]: driver constants, IR binding b is c[b + 1]
 inline constexpr uint32_t kCbSlots = 16;                // constant buffers per stage
 inline constexpr uint32_t kCbBytes = 0x4000;            // per buffer in the constant segment (1024 vec4)
@@ -230,6 +230,8 @@ struct Accel {
     decltype(FbDev::hw_blit_mono1bpp) mono_2d = nullptr;
     decltype(FbDev::hw_set_scanout) set_scanout = nullptr;
     uint32_t tps = 1, mps = 1;   // 0x1540: TP count, MPs per TP
+    uint32_t tls_thread = kTlsThreadMin; // l[] bytes per thread the TLS area holds (power of two)
+    uint32_t tp2 = 1;            // TP count rounded up to a power of two
     uint32_t fetch_mask = 0;     // vertex arrays enabled by the last draw
 
     // Fixed-function state from the hw_set_* hooks
@@ -275,6 +277,8 @@ void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32
 inline constexpr uint32_t kCopyWords = 44;
 void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
+// Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
+bool tls_reserve(Device& d, uint32_t bytes);
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
 // Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).

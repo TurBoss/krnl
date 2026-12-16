@@ -27,6 +27,8 @@ namespace fb::nvt {
 //  - FP inputs: interpolant slots; the position components read come first (w always), then the inputs in
 //    G80Program::inputs order (non-flat before flat). FP_INTERPOLANT_CTRL = interp_ctrl | map_start << 8.
 //  - FP outputs: colour n component c in $r(4n + c) at exit; depth in $r(result_count - 1).
+inline constexpr uint32_t kG80LocalMax = 0x10000; // l[] per thread the hardware addresses (Mesa nv50 max_tls_space)
+
 struct G80Options {
     uint32_t max_gprs = 63;          // r0..r62 ($r63 above REG_ALLOC_TEMP reads 0); lower values force spilling
     uint32_t max_local_bytes = 2048; // l[] per thread available in the driver's TLS
