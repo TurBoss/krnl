@@ -824,7 +824,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint32_t mip_f = !last_lvl || tb.samp.mip == abi::PipeMipFilter::kNone ? 0u
                                    : tb.samp.mip == abi::PipeMipFilter::kNearest       ? 1u : 2u;
             sm[1] = abi::cpu_to_le32(last_lvl ? lod8(tb.samp.min_lod) | (lod8(tb.samp.max_lod) << 12) : 0u);
-            sm[2] = abi::cpu_to_le32((mag_f << 20) | (min_f << 22) | (mip_f << 26));
+            // LOD_BIAS s5.8 within [-16, 16] (as radeonsi on GFX6-8)
+            const float lb = tb.samp.lod_bias;
+            const float bias = !(lb > -16.0f) ? (lb == lb ? -16.0f : 0.0f) : lb > 16.0f ? 16.0f : lb;
+            const uint32_t bias8 = static_cast<uint32_t>(static_cast<int32_t>(bias * 256.0f)) & 0x3FFFu;
+            sm[2] = abi::cpu_to_le32(bias8 | (mag_f << 20) | (min_f << 22) | (mip_f << 26));
             sm[3] = 0u;
         }
         return ttab_mc;
