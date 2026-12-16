@@ -589,8 +589,7 @@ struct HpetState {
     uint32_t  period_fs = 0;
     bool      is_64bit = false;
     bool      active = false;
-    mutable uint32_t last_lo = 0;
-    mutable uint32_t wrap_hi = 0;
+    mutable uint32_t halves = 0; // half periods of a 32-bit counter; bit 0 mirrors the counter's bit 31
 };
 
 // Initializes and enables the HPET main counter at `base_pa` (caller ensures MMIO is mapped uncacheable).
@@ -615,8 +614,7 @@ inline bool hpet_init(uint64_t base_pa, HpetState& out) {
     out.freq_hz   = freq_hz;
     out.period_fs = period_fs;
     out.is_64bit  = (cap_lo & (1u << 13)) != 0u;
-    out.last_lo   = regs[0xF0u / 4u];
-    out.wrap_hi   = 0u;
+    out.halves    = regs[0xF0u / 4u] >> 31;
     out.active    = true;
     return true;
 }
@@ -639,12 +637,14 @@ inline uint64_t hpet_read_counter(const HpetState& hpet) {
         }
     }
     const auto* regs = reinterpret_cast<const volatile uint32_t*>(hpet.base);
+    // Loaded before the counter, so it is never ahead of it. Some CPU must read in every half period (150 s).
+    uint32_t halves = __atomic_load_n(&hpet.halves, __ATOMIC_ACQUIRE);
     const uint32_t lo = regs[0xF0u / 4u];
-    if (lo < hpet.last_lo) {
-        ++hpet.wrap_hi;
+    if ((halves & 1u) != lo >> 31) {
+        uint32_t seen = halves++;
+        __atomic_compare_exchange_n(&hpet.halves, &seen, halves, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     }
-    hpet.last_lo = lo;
-    return (static_cast<uint64_t>(hpet.wrap_hi) << 32) | lo;
+    return (static_cast<uint64_t>(halves >> 1) << 32) | lo;
 }
 
 // Converts an HPET tick delta into a clamped 16-bit PIT channel 0 countdown (1..65535 ticks at 1193182 Hz).
