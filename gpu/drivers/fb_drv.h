@@ -182,6 +182,14 @@ struct FbDev {
     bool pipe_2d_host = false;    // the GPU renders only front and back buffer, other surfaces are current for the CPU only
     // Optional: the CPU changed this range of an offscreen surface the driver may hold a copy of.
     void (*pipe_cpu_wrote)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
+    // Queries (abi::PipeQueryType): the result sums the intervals between begin and end since creation, to which
+    // only draws with State::count_samples contribute. gpu-srv keeps at most one interval open on the device.
+    gpu::pipe::Query* (*pipe_query_create)(FbDev* self, abi::PipeQueryType type) = nullptr;
+    void (*pipe_query_destroy)(FbDev* self, gpu::pipe::Query* q) = nullptr;
+    bool (*pipe_query_begin)(FbDev* self, gpu::pipe::Query* q) = nullptr;
+    bool (*pipe_query_end)(FbDev* self, gpu::pipe::Query* q) = nullptr;
+    // False while the result is not available; with wait, false only when the GPU is lost.
+    bool (*pipe_query_result)(FbDev* self, gpu::pipe::Query* q, bool wait, uint64_t& value) = nullptr;
     // Driver texture layout; nullptr = gpu::pipe linear layout written by gpu-srv.
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,

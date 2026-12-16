@@ -109,6 +109,20 @@ struct DrawSetup {
     bool ib_restart = false;
     uint32_t restart_index = 0;
     gpu::pipe::Draw draw;
+    bool count = false;                   // samples passed advance PS_DEPTH_COUNT
+    uint64_t count_begin = 0, count_end = 0; // GPU addresses of its value before and after the draw (0: not stored)
+};
+
+// Counter values at the begin and end of one occlusion query interval, complete once seqno passed.
+struct QuerySlot {
+    uint64_t gtt = 0, lmem = 0;
+    uint32_t seqno = 0;
+};
+struct XeQuery {
+    gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
+    QuerySlot open;
+    bool active = false, counted = false; // counted: a draw stored the begin value
+    uint64_t total = 0;
 };
 
 // Driver copy of a gpu::pipe surface in a layout the 3D pipeline needs: Intel mip layout textures, Y-tiled depth
@@ -144,6 +158,8 @@ struct Render {
              *rect_mono = nullptr;
     Mem scratch[2];               // shader scratch memory per stage (VS, PS), grown on demand
     uint32_t scratch_thread[2] = {}; // bytes per thread, a power of two
+    XeQuery* query = nullptr;     // open interval
+    gpu::Vec<QuerySlot> qfree;
     int8_t d16 = -1;              // D16 workaround registers as last programmed (-1 unknown)
     bool ok = false;
 };
@@ -191,6 +207,9 @@ bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear 
 bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... written next (partially)
 bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
 bool shadows_to_linear(Device& d);                                    // every linear copy current
+
+// render_query.cc
+void query_hook(Device& d);
 
 // render_rect.cc: internal rectangle draws
 struct CopyRect {

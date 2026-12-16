@@ -1645,6 +1645,23 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.status = 0;
             resp.size = sizeof(caps);
         }
+    } else if (op == abi::DrmOp::kPipeQuery) {
+        abi::PipeQueryResult r{};
+        char* cshm = nullptr;
+        if (!cctx.pipe || req.cs_shm_id == 0u || req.cs_shm_off > kFbShmMaxBytes ||
+            kFbShmMaxBytes - req.cs_shm_off < sizeof(r)) {
+            resp.status = abi::kErrInval;
+        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
+            resp.status = abi::kErrPerm;
+        } else if (!(cshm = map_client_shm(ring, req.cs_shm_id))) {
+            resp.status = abi::kErrInval;
+        } else if ((resp.status = gpusrv::pipe_query_result(dev, *cctx.pipe, req.handle,
+                                                            req.flags & abi::kPipeQueryWait, r)) == 0) {
+            auto* out = reinterpret_cast<uint8_t*>(cshm + req.cs_shm_off);
+            abi::wr_le32(out, r.size), abi::wr_le32(out + 4, r.available);
+            abi::wr_le32(out + 8, static_cast<uint32_t>(r.value)), abi::wr_le32(out + 12, static_cast<uint32_t>(r.value >> 32));
+            resp.size = sizeof(r);
+        }
     } else if (op == abi::DrmOp::kReadPixels) {
         const uint32_t target_h = (req.handle != 0u) ? req.handle : g_active_crtc_handle;
         SurfaceView s{};

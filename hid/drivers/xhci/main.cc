@@ -6,7 +6,7 @@
 #include "abi/pci.h"
 #include "abi/ring.h"
 #include "common/ring_client.h"
-#include "drivers/hid_drv.h"
+#include "core/usb_hid.h"
 
 namespace {
 
@@ -78,13 +78,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         drv_exit(ring, 2);
     }
 
-    hid::HidDev* hdev = hid::probe_xhci_pci(ring, pinfo);
+    hid::HidDev* hdev = usb::probe_usb_hid_pci(ring, pinfo);
     if (!hdev) {
         drv_exit(ring, 3);
     }
 
-    uint8_t kbd_slot = 0, mouse_slot = 0;
-    hid::xhci_slot_info(hdev, &kbd_slot, &mouse_slot);
+    uint8_t kbd_addr = 0, mouse_addr = 0;
+    usb::usb_hid_info(hdev, &kbd_addr, &mouse_addr, nullptr);
 
     static constexpr char kDevPath[] = "/dev/xhci0";
     static constexpr char kEvPath[]  = "/dev/xhci0/ev";
@@ -101,9 +101,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     char info[96]{};
     size_t p = 0;
     p = usr::append_str(info, p, "drv=xhci-drv kbd=");
-    p = usr::append_uint(info, p, kbd_slot);
+    p = usr::append_uint(info, p, kbd_addr);
     p = usr::append_str(info, p, " mouse=");
-    p = usr::append_uint(info, p, mouse_slot);
+    p = usr::append_uint(info, p, mouse_addr);
     p = usr::append_str(info, p, "\n");
     info[p] = '\0';
 

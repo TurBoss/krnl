@@ -411,6 +411,12 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   take adjacent VUE slots, `INPUTATTR_FACING`) and smooth lines are 3D state, not shader variants.
 - **Edge flags** (`kPipeSetEdgeFlags`): vertex buffer 30 and a last vertex element with `EdgeFlagEnable`.
   The vertex fetcher consumes the flag, so shaders do not change.
+- **Occlusion queries** (`render_query.cc`): `PIPE_CONTROL` stores `PS_DEPTH_COUNT`, after a depth stall of its own
+  (required since gen10). The first counted draw of an interval stores the begin value and every counted draw the
+  end value, in the draw's own batch, so begin and end need no submission. Only counted draws set
+  `3DSTATE_WM` StatisticsEnable: clears, blits and shadow copies never count.
+- **Cube maps:** the compiler scales the direction so that its largest component is 1 (`Isel::cube_coord`), as Mesa
+  does for every generation.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array
@@ -568,7 +574,7 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware assigned neither BAR.
 
 - **Working:** pcode, LMEM (4024 MiB), GGTT, HDMI output at 1920x1080, BCS0 and RCS0 self-tests, GL and Vulkan
-  through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 65/65, `vksuite` 22/22).
+  through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 70/70, `vksuite` 22/22).
 - **Not checked yet:** DisplayPort, page flip tearing, hardware cursor, long runs.
 - **Found on hardware:**
   - CMP converts its result mask from the source type. A D destination with F sources always reads 0, so the
@@ -576,6 +582,9 @@ First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware 
   - DBUF slices can need longer than 10 us to report their power state; the driver polls for up to 200 us.
   - The 32x16 bit integer multiply halves need a scalar region when the operand is a uniform.
   - Colour and depth / stencil views of one Y-tiled surface share the tile layout (depth copies and clears).
+  - Cube directions with a largest component other than 1 select a level of detail that is too low where a pixel
+    quad reaches beyond the edge of a face.
+  - `PS_DEPTH_COUNT` does not advance for draws without `3DSTATE_WM` StatisticsEnable.
 
 ## Hardware bring-up checklist
 

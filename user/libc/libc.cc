@@ -18,6 +18,7 @@
 #include "libc/sys/mman.h"
 #include "abi/endian.h"
 #include "../common/ring_client.h"
+#include "../common/tlsf.h"
 #include "fltconv.h"
 
 extern "C" int main(int argc, char** argv);
@@ -264,30 +265,31 @@ bool g_env_cached = false;
 char* g_env_val = nullptr;
 size_t g_env_val_cap = 0;
 
-// Simple freestanding free-list heap allocator over kMap.
-struct HeapBlk {
-    size_t size;
-    bool used;
-    HeapBlk* next;
-};
+// O(1) heap over kMap pools, growing by half the mapped size (at least 64 KiB) per pool.
+heap::Tlsf g_heap;
+size_t     g_heap_mapped = 0;
 
-HeapBlk* g_heap_head = nullptr;
-
-HeapBlk* grow_heap(size_t need) {
+bool grow_heap(size_t n) {
     constexpr size_t kMaxHeapMap = 0x7FFFF000u;
-    if (need > kMaxHeapMap - sizeof(HeapBlk) - 4095u) return nullptr;
-    const size_t total = (need + sizeof(HeapBlk) + 4095u) & ~static_cast<size_t>(4095u);
-    uint64_t va = 0;
-    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(total),
-                                abi::kProtRead | abi::kProtWrite, 1);
-    mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
-    if (usr::ring_call(libc_ring(), mp) != 0 || va == 0) return nullptr;
-    auto* blk = reinterpret_cast<HeapBlk*>(static_cast<uintptr_t>(va));
-    blk->size = total - sizeof(HeapBlk);
-    blk->used = false;
-    blk->next = g_heap_head;
-    g_heap_head = blk;
-    return blk;
+    const size_t need = heap::Tlsf::pool_bytes_for(n);
+    if (!need || need > kMaxHeapMap - 4095u) return false;
+    const size_t exact = (need + 4095u) & ~static_cast<size_t>(4095u);
+    size_t step = g_heap_mapped / 2u > 65536u ? g_heap_mapped / 2u : 65536u;
+    if (step > kMaxHeapMap) step = kMaxHeapMap;
+    size_t total = exact > step ? exact : (step + 4095u) & ~static_cast<size_t>(4095u);
+    for (;;) {
+        uint64_t va = 0;
+        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(total),
+                                    abi::kProtRead | abi::kProtWrite, 1);
+        mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(libc_ring(), mp) == 0 && va != 0) {
+            if (!g_heap.add_pool(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), total)) return false;
+            g_heap_mapped += total;
+            return true;
+        }
+        if (total == exact) return false;
+        total = exact; // fall back to the exact size when memory is short
+    }
 }
 
 char* read_proc_all(const char* path, size_t* out_len) {
@@ -1239,34 +1241,8 @@ void _exit(int status) {
 
 void* malloc(size_t size) {
     if (size == 0) return nullptr;
-    if (size > static_cast<size_t>(0x7FFFF000u) - 15u) return nullptr;
-    size = (size + 15u) & ~static_cast<size_t>(15u);
-    for (HeapBlk* b = g_heap_head; b != nullptr; b = b->next) {
-        if (!b->used && b->size >= size) {
-            if (b->size >= size + sizeof(HeapBlk) + 16u) {
-                auto* split = reinterpret_cast<HeapBlk*>(reinterpret_cast<uint8_t*>(b + 1) + size);
-                split->size = b->size - size - sizeof(HeapBlk);
-                split->used = false;
-                split->next = b->next;
-                b->size = size;
-                b->next = split;
-            }
-            b->used = true;
-            return b + 1;
-        }
-    }
-    HeapBlk* nb = grow_heap(size);
-    if (!nb) return nullptr;
-    if (nb->size >= size + sizeof(HeapBlk) + 16u) {
-        auto* split = reinterpret_cast<HeapBlk*>(reinterpret_cast<uint8_t*>(nb + 1) + size);
-        split->size = nb->size - size - sizeof(HeapBlk);
-        split->used = false;
-        split->next = nb->next;
-        nb->size = size;
-        nb->next = split;
-    }
-    nb->used = true;
-    return nb + 1;
+    if (void* p = g_heap.alloc(size)) return p;
+    return grow_heap(size) ? g_heap.alloc(size) : nullptr;
 }
 
 void* calloc(size_t nmemb, size_t size) {
@@ -1282,29 +1258,17 @@ void* calloc(size_t nmemb, size_t size) {
 void* realloc(void* ptr, size_t size) {
     if (!ptr) return malloc(size);
     if (size == 0) { free(ptr); return nullptr; }
-    auto* b = reinterpret_cast<HeapBlk*>(ptr) - 1;
-    if (b->size >= size) return ptr;
+    if (void* p = g_heap.resize(ptr, size)) return p;
+    const size_t old = g_heap.usable(ptr);
+    if (!old) return nullptr;
     void* np = malloc(size);
     if (!np) return nullptr;
-    memcpy(np, ptr, b->size);
+    memcpy(np, ptr, old < size ? old : size);
     free(ptr);
     return np;
 }
 
-void free(void* ptr) {
-    if (!ptr) return;
-    auto* b = reinterpret_cast<HeapBlk*>(ptr) - 1;
-    b->used = false;
-    for (HeapBlk* cur = g_heap_head; cur != nullptr; ) {
-        if (!cur->used && cur->next != nullptr && !cur->next->used &&
-            reinterpret_cast<uint8_t*>(cur + 1) + cur->size == reinterpret_cast<uint8_t*>(cur->next)) {
-            cur->size += sizeof(HeapBlk) + cur->next->size;
-            cur->next = cur->next->next;
-        } else {
-            cur = cur->next;
-        }
-    }
-}
+void free(void* ptr) { g_heap.release(ptr); }
 
 static uint64_t u64_divmod(uint64_t n, uint32_t d, uint32_t* rem_out) {
     uint64_t q = 0, r = 0;

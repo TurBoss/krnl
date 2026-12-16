@@ -116,18 +116,15 @@ bool msc_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, cons
 
 } // namespace
 
-BlkDev* probe_usb_msc_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    usb::UsbHcd* hcd = nullptr;
-    if (pinfo.prog_if == usb::kProgIfXhci)      hcd = usb::probe_xhci_pci(ring, pinfo);
-    else if (pinfo.prog_if == usb::kProgIfEhci) hcd = usb::probe_ehci_pci(ring, pinfo);
-    else if (pinfo.prog_if == usb::kProgIfOhci) hcd = usb::probe_ohci_pci(ring, pinfo);
-    else if (pinfo.prog_if == usb::kProgIfUhci) hcd = usb::probe_uhci_pci(ring, pinfo);
-    if (!hcd || !hcd->bulk_xfer) return nullptr;
-
+BlkDev* probe_usb_msc_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid) {
+    usb::UsbHcd* hcd = usb::open_controller(ring, pinfo, pid);
+    if (!hcd) return nullptr;
     g_msc = UsbMscDev{};
-    if (!usb::enumerate_bus(hcd, ring, &g_msc.bus) || !g_msc.bus.msc.present) {
+    if (!hcd->bulk_xfer || !usb::enumerate_bus(hcd, ring, &g_msc.bus) || !g_msc.bus.msc.present) {
+        usb::close_controller(hcd);
         return nullptr;
     }
+    usb::keep_controller(hcd, "blk-srv");
 
     // SCSI INQUIRY (36 bytes)
     uint8_t inq_cdb[6] = {0x12u, 0, 0, 0, 36u, 0};

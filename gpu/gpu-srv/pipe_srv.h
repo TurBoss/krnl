@@ -29,7 +29,9 @@ struct SwBackend {
     void (*caps)(abi::PipeCaps& caps) = nullptr;
     void* (*shader_create)(const gpu::shader::Module& ir) = nullptr;
     void (*shader_destroy)(void* sh) = nullptr;
-    bool (*draw)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Draw& d) = nullptr;
+    // samples: occlusion counter the draw adds its passing samples to, or nullptr
+    bool (*draw)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Draw& d,
+                 uint64_t* samples) = nullptr;
     bool (*clear)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Clear& c) = nullptr;
     bool (*blit)(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr,
                  const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter) = nullptr;
@@ -46,11 +48,14 @@ PipeClient* pipe_client_create();
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
 
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
-    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeSetEdgeFlags;
+    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeQueryDestroy;
 }
 
 // Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*.
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words);
+
+// DrmOp::kPipeQuery: result of an ended query; with wait, blocks until it is available.
+int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait, abi::PipeQueryResult& out);
 
 // Pipe draws the GPU executed and those run in software (no driver tier, or state it refused)
 extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws;

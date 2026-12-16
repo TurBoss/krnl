@@ -409,6 +409,8 @@ typedef ptrdiff_t GLsizeiptr;
 
 // Context lifecycle (krnl /dev/dri/card0 bridge)
 GLboolean   glCreateContextWithBuffering(GLboolean double_buffer);
+// Window of width x height pixels at the top left of the screen; 0 takes the screen size
+GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsizei height);
 uint32_t    glGetSubmissionCount(void); // Successful DRM command streams since context creation
 #ifdef __cplusplus
 bool        glCreateContext(void);
@@ -521,6 +523,9 @@ void glMultiTexCoord2f(GLenum target, GLfloat s, GLfloat t);
 void glMultiTexCoord2fv(GLenum target, const GLfloat* v);
 void glGenTextures(GLsizei n, GLuint* textures);
 void glDeleteTextures(GLsizei n, const GLuint* textures);
+GLboolean glIsTexture(GLuint texture);
+GLboolean glAreTexturesResident(GLsizei n, const GLuint* textures, GLboolean* residences);
+void glPrioritizeTextures(GLsizei n, const GLuint* textures, const GLclampf* priorities);
 void glBindTexture(GLenum target, GLuint texture);
 void glTexParameteri(GLenum target, GLenum pname, GLint param);
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param);
@@ -582,6 +587,9 @@ void      glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenu
 void      glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data);
 GLvoid*   glMapBuffer(GLenum target, GLenum access);
 GLboolean glUnmapBuffer(GLenum target);
+GLvoid*   glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access);
+void      glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length);
+void      glGetBufferPointerv(GLenum target, GLenum pname, GLvoid** params);
 GLboolean glIsBuffer(GLuint buffer);
 void      glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, GLvoid* data);
 void      glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params);
@@ -681,6 +689,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_SAMPLER_CUBE                       0x8B60
 #define GL_SAMPLER_1D_SHADOW                  0x8B61
 #define GL_SAMPLER_2D_SHADOW                  0x8B62
+#define GL_SAMPLER_2D_RECT                    0x8B63
+#define GL_SAMPLER_2D_RECT_SHADOW             0x8B64
 #define GL_FLOAT_MAT2x3                       0x8B65
 #define GL_FLOAT_MAT2x4                       0x8B66
 #define GL_FLOAT_MAT3x2                       0x8B67
@@ -761,6 +771,8 @@ void   glVertexAttrib3fv(GLuint index, const GLfloat* v);
 void   glVertexAttrib4fv(GLuint index, const GLfloat* v);
 void   glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params);
 void   glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params);
+void   glGetVertexAttribdv(GLuint index, GLenum pname, GLdouble* params);
+void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 
 // Framebuffer Objects (GL_EXT_framebuffer_object / GL 3.0)
 #define GL_FRAMEBUFFER                        0x8D40
@@ -807,6 +819,19 @@ void   glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params);
 #define GL_FRAMEBUFFER_UNSUPPORTED            0x8CDD
 #define GL_MAX_COLOR_ATTACHMENTS              0x8CDF
 #define GL_COLOR_ATTACHMENT1                  0x8CE1
+#define GL_COLOR_ATTACHMENT2                  0x8CE2
+#define GL_COLOR_ATTACHMENT3                  0x8CE3
+#define GL_COLOR_ATTACHMENT4                  0x8CE4
+#define GL_COLOR_ATTACHMENT5                  0x8CE5
+#define GL_COLOR_ATTACHMENT6                  0x8CE6
+#define GL_COLOR_ATTACHMENT7                  0x8CE7
+#define GL_COLOR_ATTACHMENT8                  0x8CE8
+#define GL_COLOR_ATTACHMENT9                  0x8CE9
+#define GL_COLOR_ATTACHMENT10                 0x8CEA
+#define GL_COLOR_ATTACHMENT11                 0x8CEB
+#define GL_COLOR_ATTACHMENT12                 0x8CEC
+#define GL_COLOR_ATTACHMENT13                 0x8CED
+#define GL_COLOR_ATTACHMENT14                 0x8CEE
 #define GL_COLOR_ATTACHMENT15                 0x8CEF
 #define GL_DEPTH_ATTACHMENT                   0x8D00
 #define GL_STENCIL_ATTACHMENT                 0x8D20
@@ -957,6 +982,15 @@ void   glClearAccum(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
 void   glPixelTransferi(GLenum pname, GLint param);
 void   glPixelTransferf(GLenum pname, GLfloat param);
 void   glPixelMapfv(GLenum map, GLsizei mapsize, const GLfloat* values);
+void   glPushClientAttrib(GLbitfield mask);
+void   glPopClientAttrib(void);
+void   glGetPointerv(GLenum pname, GLvoid** params);
+void   glInterleavedArrays(GLenum format, GLsizei stride, const GLvoid* pointer);
+void   glPixelMapuiv(GLenum map, GLsizei mapsize, const GLuint* values);
+void   glPixelMapusv(GLenum map, GLsizei mapsize, const GLushort* values);
+void   glGetPixelMapfv(GLenum map, GLfloat* values);
+void   glGetPixelMapuiv(GLenum map, GLuint* values);
+void   glGetPixelMapusv(GLenum map, GLushort* values);
 void   glFeedbackBuffer(GLsizei size, GLenum type, GLfloat* buffer);
 void   glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer);
 void   glIndexPointer(GLenum type, GLsizei stride, const GLvoid* pointer);
@@ -988,6 +1022,55 @@ void   glBitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
                 GLfloat xmove, GLfloat ymove, const GLubyte* bitmap);
 void   glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels);
 void   glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type);
+void   glAccum(GLenum op, GLfloat value);
+GLint  glRenderMode(GLenum mode);
+// EXT_vertex_array
+#define GL_VERTEX_ARRAY_COUNT_EXT        0x807Du
+#define GL_NORMAL_ARRAY_COUNT_EXT        0x8080u
+#define GL_COLOR_ARRAY_COUNT_EXT         0x8084u
+#define GL_INDEX_ARRAY_COUNT_EXT         0x8087u
+#define GL_TEXTURE_COORD_ARRAY_COUNT_EXT 0x808Bu
+#define GL_EDGE_FLAG_ARRAY_COUNT_EXT     0x808Du
+void   glArrayElementEXT(GLint i);
+void   glDrawArraysEXT(GLenum mode, GLint first, GLsizei count);
+void   glGetPointervEXT(GLenum pname, GLvoid** params);
+void   glVertexPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glNormalPointerEXT(GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glColorPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glIndexPointerEXT(GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glTexCoordPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glEdgeFlagPointerEXT(GLsizei stride, GLsizei count, const GLboolean* ptr);
+void   glSelectBuffer(GLsizei size, GLuint* buffer);
+void   glInitNames(void);
+void   glPushName(GLuint name);
+void   glPopName(void);
+void   glLoadName(GLuint name);
+void   glPassThrough(GLfloat token);
+void   glMap1f(GLenum target, GLfloat u1, GLfloat u2, GLint stride, GLint order, const GLfloat* points);
+void   glMap1d(GLenum target, GLdouble u1, GLdouble u2, GLint stride, GLint order, const GLdouble* points);
+void   glMap2f(GLenum target, GLfloat u1, GLfloat u2, GLint ustride, GLint uorder, GLfloat v1, GLfloat v2,
+               GLint vstride, GLint vorder, const GLfloat* points);
+void   glMap2d(GLenum target, GLdouble u1, GLdouble u2, GLint ustride, GLint uorder, GLdouble v1, GLdouble v2,
+               GLint vstride, GLint vorder, const GLdouble* points);
+void   glGetMapfv(GLenum target, GLenum query, GLfloat* v);
+void   glGetMapdv(GLenum target, GLenum query, GLdouble* v);
+void   glGetMapiv(GLenum target, GLenum query, GLint* v);
+void   glEvalCoord1f(GLfloat u);
+void   glEvalCoord1d(GLdouble u);
+void   glEvalCoord1fv(const GLfloat* u);
+void   glEvalCoord1dv(const GLdouble* u);
+void   glEvalCoord2f(GLfloat u, GLfloat v);
+void   glEvalCoord2d(GLdouble u, GLdouble v);
+void   glEvalCoord2fv(const GLfloat* u);
+void   glEvalCoord2dv(const GLdouble* u);
+void   glEvalPoint1(GLint i);
+void   glEvalPoint2(GLint i, GLint j);
+void   glMapGrid1f(GLint un, GLfloat u1, GLfloat u2);
+void   glMapGrid1d(GLint un, GLdouble u1, GLdouble u2);
+void   glMapGrid2f(GLint un, GLfloat u1, GLfloat u2, GLint vn, GLfloat v1, GLfloat v2);
+void   glMapGrid2d(GLint un, GLdouble u1, GLdouble u2, GLint vn, GLdouble v1, GLdouble v2);
+void   glEvalMesh1(GLenum mode, GLint i1, GLint i2);
+void   glEvalMesh2(GLenum mode, GLint i1, GLint i2, GLint j1, GLint j2);
 void   glPixelZoom(GLfloat xfactor, GLfloat yfactor);
 void   glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                         GLint x, GLint y, GLsizei width, GLsizei height, GLint border);
@@ -1365,6 +1448,15 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_TEXTURE_CUBE_MAP_NEGATIVE_Z          0x851Au
 #define GL_PROXY_TEXTURE_CUBE_MAP               0x851Bu
 #define GL_MAX_CUBE_MAP_TEXTURE_SIZE            0x851Cu
+// ARB_texture_rectangle
+#define GL_TEXTURE_RECTANGLE                    0x84F5u
+#define GL_TEXTURE_BINDING_RECTANGLE            0x84F6u
+#define GL_PROXY_TEXTURE_RECTANGLE              0x84F7u
+#define GL_MAX_RECTANGLE_TEXTURE_SIZE           0x84F8u
+#define GL_TEXTURE_RECTANGLE_ARB                GL_TEXTURE_RECTANGLE
+#define GL_TEXTURE_BINDING_RECTANGLE_ARB        GL_TEXTURE_BINDING_RECTANGLE
+#define GL_PROXY_TEXTURE_RECTANGLE_ARB          GL_PROXY_TEXTURE_RECTANGLE
+#define GL_MAX_RECTANGLE_TEXTURE_SIZE_ARB       GL_MAX_RECTANGLE_TEXTURE_SIZE
 #define GL_COMPRESSED_RGB                       0x84EDu
 #define GL_COMPRESSED_RGBA                      0x84EEu
 #define GL_TEXTURE_COMPRESSION_HINT             0x84EFu
@@ -1417,6 +1509,15 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_BUFFER_ACCESS                        0x88BBu
 #define GL_BUFFER_MAPPED                        0x88BCu
 #define GL_BUFFER_MAP_POINTER                   0x88BDu
+#define GL_MAP_READ_BIT                         0x0001u
+#define GL_MAP_WRITE_BIT                        0x0002u
+#define GL_MAP_INVALIDATE_RANGE_BIT             0x0004u
+#define GL_MAP_INVALIDATE_BUFFER_BIT            0x0008u
+#define GL_MAP_FLUSH_EXPLICIT_BIT               0x0010u
+#define GL_MAP_UNSYNCHRONIZED_BIT               0x0020u
+#define GL_BUFFER_ACCESS_FLAGS                  0x911Fu
+#define GL_BUFFER_MAP_LENGTH                    0x9120u
+#define GL_BUFFER_MAP_OFFSET                    0x9121u
 #define GL_STREAM_READ                          0x88E1u
 #define GL_STREAM_COPY                          0x88E2u
 #define GL_STATIC_READ                          0x88E5u

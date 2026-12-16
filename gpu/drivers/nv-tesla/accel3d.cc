@@ -642,11 +642,31 @@ uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 Surf2d bo_of(const ZSurf& z) { return {kVmBase + z.key, z.pitch_px * 4, z.pitch_px, z.height, false}; }
 Surf2d zeta_of(const ZSurf& z) { return {kVmZetaBase + z.vram, 0, z.width_al, z.height_al, true}; }
 
+// Copies between the depth BO and its zeta copy. 2D pitch surfaces need 64-byte pitches and 256-byte bases
+// (DATA_ERROR otherwise, Mesa nv50 aligns linear pitches to 64): other BOs copy row by row, each row as a
+// one-row surface at the 256-byte boundary below it.
+bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
+    const Surf2d bo = bo_of(z), zeta = zeta_of(z);
+    if (!(bo.pitch & 63) && !(z.key & 0xff)) {
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        to_bo ? copy2d(pb, bo, zeta, z.pitch_px, z.height) : copy2d(pb, zeta, bo, z.pitch_px, z.height);
+        return true;
+    }
+    for (uint32_t y = 0; y < z.height; ++y) {
+        const uint64_t row = z.key + uint64_t{y} * bo.pitch, base = row & ~uint64_t{0xff};
+        const uint32_t x = static_cast<uint32_t>(row - base) / 4, w = x + z.pitch_px;
+        const Surf2d line{kVmBase + base, align_up(w * 4, 64), w, 1, false};
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        to_bo ? copy_rect(pb, line, zeta, x, 0, 0, y, z.pitch_px, 1) : copy_rect(pb, zeta, line, 0, y, x, 0, z.pitch_px, 1);
+    }
+    return true;
+}
+
 bool zeta_resolve_one(Device& d, ZSurf& z) {
     if (!z.active) return true;
-    Pb pb(d, kCopyWords);
-    if (!pb.ok()) return false;
-    copy2d(pb, bo_of(z), zeta_of(z), z.pitch_px, z.height);
+    if (!zeta_copy(d, z, true)) return false;
     z.active = false;
     z.last_use = next_seq(d);
     return true;
@@ -713,11 +733,7 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
         }
         z = &a.zs[a.zs.size() - 1];
     }
-    if (!z->active && !fill) {
-        Pb pb(d, kCopyWords);
-        if (!pb.ok()) return nullptr;
-        copy2d(pb, zeta_of(*z), bo_of(*z), pitch_px, height);
-    }
+    if (!z->active && !fill && !zeta_copy(d, *z, false)) return nullptr;
     z->active = true;
     z->last_use = next_seq(d);
     return z;
@@ -1522,22 +1538,28 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
 // (Mesa nv50_2d_format) and kept until a source level changes. Levels whose pitch or base does not suit
 // a 2D pitch source are copied row by row. 3D levels hold mip(depth, l) slices one GOB deep each, a slice
 // every level size (Mesa nv50_mt_zslice_offset with tile depth 1); the source slices are tightly packed.
+// Layers (cube map faces) each hold their own chain, layer_stride apart: the chain size aligned to the
+// tile size of level 0 (Mesa nv50_miptree_init_layout_tiled, 64x4 bytes for tile mode 0).
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta) {
+                  uint64_t span, bool zeta, uint32_t layers) {
     Accel& a = *d.accel;
     const uint32_t fmt = bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
-    if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth) return nullptr;
+    if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth || !layers) return nullptr;
     for (uint32_t l = 0; l < levels; ++l)
-        if (lvl[l] % bpp) return nullptr;
+        if (lvl[l] & (bpp - 1)) return nullptr; // bpp is a power of two (fmt)
     TexMip* m = nullptr;
     for (TexMip& o : a.mips)
-        if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels && o.zeta == zeta)
+        if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels &&
+            o.zeta == zeta && o.layers == layers)
             m = &o;
     if (!m) {
         TexMip n;
         n.key = lvl[0], n.w = w, n.h = h, n.d = depth, n.bpp = bpp, n.levels = levels, n.span = span, n.zeta = zeta;
+        n.layers = layers;
         uint64_t bytes = 0;
         for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l) * mip(depth, l);
+        n.layer_stride = (bytes + 255) & ~uint64_t{255};
+        bytes = n.layer_stride * layers;
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
             if (!evict_oldest(d)) return nullptr;
         if (!a.mips.push(n)) {
@@ -1546,12 +1568,12 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
         }
         m = &a.mips[a.mips.size() - 1];
     }
-    if (!m->valid) {
-        uint64_t off = 0;
+    for (uint32_t f = 0; f < layers && !m->valid; ++f) {
+        uint64_t off = f * m->layer_stride;
         for (uint32_t l = 0; l < levels; ++l) {
             const uint32_t lw = mip(w, l), lh = mip(h, l), pitch = lw * bpp;
             for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l)) {
-                const uint64_t base = lvl[l] + uint64_t{z} * pitch * lh;
+                const uint64_t base = lvl[l] + (uint64_t{f} * mip(depth, l) + z) * pitch * lh;
                 const Surf2d dst{tex_mip_va(*m) + off, 0, lw, lh, true, fmt};
                 if (!(pitch & 63) && !(base & 0xff)) {
                     Pb pb(d, kCopyWords);
@@ -1568,7 +1590,7 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
                 }
             }
         }
-        m->valid = true;
+        if (f + 1 == layers) m->valid = true;
     }
     m->last_use = next_seq(d);
     return m;
@@ -1888,6 +1910,10 @@ void accel3d_lost(Device& d) {
     b.pipe_blit = nullptr;
     b.pipe_tex_size = nullptr;
     b.pipe_tex_write = nullptr;
+    b.pipe_query_create = nullptr; // pipe_query_destroy stays: gpu-srv still frees its objects
+    b.pipe_query_begin = nullptr;
+    b.pipe_query_end = nullptr;
+    b.pipe_query_result = nullptr;
     d.log("accel3d: channel lost, 3D acceleration disabled");
 }
 

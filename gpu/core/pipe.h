@@ -166,6 +166,8 @@ struct IndexBuffer {
 
 // Driver-compiled shader, created by FbDev::pipe_shader_create from a validated module.
 struct Shader;
+// Driver query object (FbDev::pipe_query_create).
+struct Query;
 
 constexpr uint32_t kDirtyTargets = 1u << 0, kDirtyViewport = 1u << 1, kDirtyBlend = 1u << 2, kDirtyDs = 1u << 3,
                    kDirtyRaster = 1u << 4, kDirtyShaders = 1u << 5, kDirtyVertex = 1u << 6, kDirtyCbufs = 1u << 7,
@@ -195,6 +197,7 @@ struct State {
     IndexBuffer ib;
     CBuf cb[kStages][kMaxCbufs];
     TexBinding tex[kStages][kMaxUnits];
+    bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
 };
 
 struct Draw {

@@ -220,6 +220,10 @@ bool surf_level(const P::Surface& s, Level& lv, Layout& ly) {
 }
 
 bool emit_color(Device& d, Pb& pb, uint32_t i, const P::Surface& s, Fb& fb) {
+    if (!s.valid()) { // unbound target: format 0 discards its colour
+        pb.sq(k3d, 0x0800 + i * 0x40, 0, 0, 64, 0, 0, 0, 1, 0, 0);
+        return true;
+    }
     const TexFmt& f = tex_fmt(s.fmt);
     Level lv;
     Layout ly;
@@ -541,7 +545,7 @@ bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Program& vs) {
 // Ranges a draw renders into; sampling them later needs a texture cache barrier.
 void note_written(PipeCtx& c, const P::State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
-        if (!c.rt_written.push(st.color[i].mem)) c.rt_written.clear();
+        if (st.color[i].valid() && !c.rt_written.push(st.color[i].mem)) c.rt_written.clear();
     if (st.zs.valid() && !c.rt_written.push(st.zs.mem)) c.rt_written.clear();
 }
 
@@ -732,6 +736,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     if (cl.mask & abi::kPipeClearColor) {
         pb.sq(k3d, 0x0d80, fu(cl.color[0]), fu(cl.color[1]), fu(cl.color[2]), fu(cl.color[3]));
         for (uint32_t i = 0; i < st.ncolor; ++i) {
+            if (!st.color[i].valid()) continue;
             const uint8_t m = masks ? st.blend[i].color_mask : 0xf;
             const uint32_t mode = (m & 0xf) << 2;
             if (!mode && !(first && zs_mode)) continue;

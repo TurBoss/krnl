@@ -63,16 +63,6 @@ struct UhciDev {
     uint32_t    dma_pa = 0;
 };
 
-UhciDev g_uhci{};
-
-inline uintptr_t uhci_dma_va() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x00000010001D4000ULL;
-#else
-    return 0x101D4000U;
-#endif
-}
-
 inline uint16_t inw(uint16_t port) {
     uint16_t v = 0;
     asm volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
@@ -100,6 +90,11 @@ inline void uhci_wait_frames(uint16_t io, uint32_t count) {
         const uint16_t cur = inw(static_cast<uint16_t>(io + kUhciFrNum)) & 0x03FFu;
         if (cur != prev) { prev = cur; ++seen; }
     }
+}
+
+bool uhci_port_connected(UsbHcd* hcd, uint8_t port) {
+    const auto* d = reinterpret_cast<const UhciDev*>(hcd);
+    return port < hcd->num_ports && (inw(static_cast<uint16_t>(d->io_base + kUhciPortSc1 + port * 2u)) & 1u) != 0u;
 }
 
 bool uhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
@@ -258,6 +253,10 @@ int32_t uhci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
 
     d->dma->qh.elem = 1u;
     usb_mb();
+    if ((final_cs & (1u << 23)) != 0u) {
+        uhci_wait_frames(d->io_base, 1u); // data may still arrive in the current frame
+        final_cs = *reinterpret_cast<volatile uint32_t*>(&d->dma->intr_td.ctrl_sts);
+    }
 
     if ((final_cs & (1u << 23)) != 0u) return 0; // NAK / idle
     if ((final_cs & 0x00760000u) != 0u) return -1; // Fatal error (ignore NAK bit 19)
@@ -351,6 +350,15 @@ int32_t uhci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num
     return static_cast<int32_t>(done_bytes);
 }
 
+void uhci_stop(UsbHcd* hcd) {
+    auto* d = reinterpret_cast<UhciDev*>(hcd);
+    outw(static_cast<uint16_t>(d->io_base + kUhciCmd), 0x0000u);
+    usb_sleep_ms(*hcd->ring, 10u);
+    outw(static_cast<uint16_t>(d->io_base + kUhciCmd), 0x0002u); // HCRESET
+    usb_dma_free(reinterpret_cast<uintptr_t>(d->dma));
+    usr::free(d);
+}
+
 } // namespace
 
 UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -358,21 +366,24 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
-    UhciDev& d = g_uhci;
+    usr::init_heap(&ring);
+    auto* dev = static_cast<UhciDev*>(usr::malloc(sizeof(UhciDev)));
+    if (!dev) return nullptr;
+    UhciDev& d = *dev;
     d = UhciDev{};
+    d.base.ring = &ring;
     d.io_base = static_cast<uint16_t>(abi::pci_bar_port(pinfo, 4) & 0xFFFEu);
 
     // Allocate 8 KiB contiguous <4 GiB DMA memory (Page 0 = Frame List, Page 1 = QH/TDs/buffers)
     uint64_t pa = 0;
-    const uintptr_t va = uhci_dma_va();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 8192u, 0, 211);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0 || pa + 8192u > 0xFFFFFFFFULL) return nullptr;
+    const uintptr_t va = usb_dma_alloc(ring, 8192u, &pa, d.base.dma_limit);
+    if (!va) {
+        usr::free(&d);
+        return nullptr;
+    }
 
     d.dma    = reinterpret_cast<UhciDmaMem*>(va);
     d.dma_pa = static_cast<uint32_t>(pa);
-    auto* raw = reinterpret_cast<uint8_t*>(va);
-    for (size_t i = 0; i < 8192u; ++i) raw[i] = 0u;
 
     // Global Reset, then Host Controller Reset
     outw(static_cast<uint16_t>(d.io_base + kUhciCmd), 0x0004u); // GRESET
@@ -399,10 +410,12 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     d.base.name         = "uhci-usb";
     d.base.num_ports    = 2u;
+    d.base.port_connected = uhci_port_connected;
     d.base.port_reset   = uhci_port_reset;
     d.base.control_xfer = uhci_control_xfer;
     d.base.intr_in      = uhci_intr_in;
     d.base.isoc_out     = uhci_isoc_out;
+    d.base.stop         = uhci_stop;
     d.base.bulk_xfer    = uhci_bulk_xfer;
     return &d.base;
 }

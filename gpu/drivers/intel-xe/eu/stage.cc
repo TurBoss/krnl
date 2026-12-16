@@ -43,7 +43,7 @@ TexShape shape(S::TexTarget t) {
     case S::TexTarget::k2DArray: return {3, 2, false, true};
     case S::TexTarget::kCubeArray: return {4, 3, false, true};
     case S::TexTarget::kShadow1D: return {1, 1, true, false};
-    case S::TexTarget::kShadow2D: return {2, 2, true, false};
+    case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: return {2, 2, true, false};
     case S::TexTarget::kShadowCube: return {3, 3, true, false};
     case S::TexTarget::kShadow2DArray: return {3, 2, true, true};
     }
@@ -334,6 +334,28 @@ void Isel::kill(const S::Inst& x) {
     c->i.pred = kPredNormal, c->i.flag = 2;
 }
 
+// Scales a cube direction so that its largest component is 1 (Mesa nir_normalize_cubemap_coords): the sampler
+// derives a wrong level of detail from quads whose uncovered pixels lie beyond the edge of a face otherwise.
+void Isel::cube_coord(Opnd c[3]) {
+    Opnd major;
+    for (uint32_t k = 0; k < 3; ++k) {
+        if (c[k].r.is_imm()) c[k] = materialize(c[k]);
+        Opnd a = c[k];
+        a.r.abs = true, a.r.neg = false;
+        const Opnd t = vtmp(Type::kF);
+        if (k) emit(Op::kSel, t, major, a).i.cmod = kCmGe;
+        else emit(Op::kMov, t, a);
+        major = t;
+    }
+    const Opnd r = vtmp(Type::kF);
+    math(kMathInv, r, major);
+    for (uint32_t k = 0; k < 3; ++k) {
+        const Opnd t = vtmp(Type::kF);
+        emit(Op::kMul, t, c[k], r);
+        c[k] = t;
+    }
+}
+
 void Isel::tex(const S::Inst& x) {
     const bool fs = m.stage == S::Stage::kFragment;
     if (x.unit >= kMaxTexUnits) return fail("texture unit beyond 15");
@@ -365,7 +387,7 @@ void Isel::tex(const S::Inst& x) {
             ref = t;
         }
     }
-    if (x.target == S::TexTarget::kRect && !txf && !txs) {
+    if ((x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs) {
         // unnormalized coordinates: divide by the level 0 size
         msg_mov(0, imm(0, Type::kUD));
         send(kSfidSampler, msg_desc(1, 4, false) | sampler_desc(bti, x.unit, kResinfo), 0, false);
@@ -377,6 +399,10 @@ void Isel::tex(const S::Inst& x) {
             coord[c] = t;
         }
     }
+
+    const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
+                      x.target == S::TexTarget::kShadowCube;
+    if (cube && !txs && op != S::Op::kTxd) cube_coord(coord); // gradients belong to the given coordinate
 
     uint32_t n = 0, msg = 0;
     auto put = [&](Opnd v) { msg_mov(n++, v); };

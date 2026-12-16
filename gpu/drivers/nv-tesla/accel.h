@@ -126,6 +126,8 @@ struct TexMip {
     uint64_t key = ~0ull; // VRAM address of level 0
     uint64_t span = 0;    // bytes from key to the end of the last source level
     uint32_t w = 0, h = 0, d = 1, bpp = 0, levels = 0; // d: 3D slices of level 0
+    uint32_t layers = 1;  // cube map faces, each with its own mip chain every layer_stride bytes
+    uint64_t layer_stride = 0;
     bool zeta = false;    // depth format: written and sampled through the zeta-kind window
     Mem mem;
     uint32_t last_use = 0;
@@ -157,8 +159,8 @@ enum : uint32_t {
     mStencilEnable = 0x1380, mStencilFrontRef = 0x1394, mFragColorClamp = 0x13a8, mScreenYControl = 0x13ac,
     mLineWidth = 0x13b0, mTexLimits = 0x13b4, mLanes = 0x1400, mVpStartId = 0x140c, mFpStartId = 0x1414,
     mVtxArrayFlush = 0x142c, mVbElementBase = 0x1434, mClearFlags = 0x143c, mCodeCbFlush = 0x1440,
-    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mPointSize = 0x1518,
-    mPointSprite = 0x1520, mCsaa = 0x15b4, mMsEnable = 0x1534, mZetaEnable = 0x1538, mMsCtrl = 0x153c,
+    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mSampleCntEnable = 0x1514, mCounterReset = 0x1530,
+    mPointSize = 0x1518, mPointSprite = 0x1520, mCsaa = 0x15b4, mMsEnable = 0x1534, mZetaEnable = 0x1538, mMsCtrl = 0x153c,
     mNoPerspective = 0x1540, mCondMode = 0x1558, mTscAddress = 0x155c, mLineSmooth = 0x1570,
     mTicAddress = 0x1574, mZcullRegion = 0x1590, mStencilTwoSide = 0x1594, mMsMode = 0x15d0,
     mVertexBegin = 0x15dc, mVertexEnd = 0x15e0, mEdgeFlag = 0x15e4, mPrimRestart = 0x1644,
@@ -170,7 +172,7 @@ enum : uint32_t {
     mViewportTransform = 0x192c, mViewVolumeClip = 0x193c, mClipRectsEn = 0x194c, mClipRectsMode = 0x1950,
     mClipIdEnable = 0x197c, mFpInterpolant = 0x1988, mFpRegAllocTemp = 0x198c, mRegMode = 0x19a0,
     mFpControl = 0x19a8, mDepthBounds = 0x19bc, mUnk19c0 = 0x19c0, mLogicOp = 0x19c4, mZetaComp = 0x19cc,
-    mClearBuffers = 0x19d0, mRtComp = 0x19e0, mColorMask = 0x1a00, mVtxAttrib = 0x1ac0,
+    mClearBuffers = 0x19d0, mRtComp = 0x19e0, mColorMask = 0x1a00, mVtxAttrib = 0x1ac0, mQueryAddress = 0x1b00,
     mFpCtrl196c = 0x196c, mSemanticViewport = 0x0fd4, mLayer = 0x15cc, mDepthClipNegZ = 0x0d7c,
     mVtxAttr4f = 0x0500, mStencilBackRef = 0x0f54, mBlendColor = 0x131c, mPolyOffsetFactor = 0x156c,
     mPolyOffsetUnits = 0x15bc, mPolyOffsetClamp = 0x187c, mVbElementU8Setup = 0x1300, mVbElementU8 = 0x1304,
@@ -274,14 +276,15 @@ void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: padded copies stale
 // Block-linear copy of the mip chain whose levels start at lvl[0 .. levels): made current, used by the next draw.
 // Depth formats (zeta) live in zeta-kind pages: the texture unit traps STORAGE_TYPE_MISMATCH on colour-kind ones.
+// layers > 1: source level l holds the layers' images back to back from lvl[l] (cube map faces).
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta = false);
+                  uint64_t span, bool zeta = false, uint32_t layers = 1);
 inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }
 
 // pipe.cc
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 160;
+inline constexpr uint32_t kPipeLeaveWords = 162;
 
 } // namespace fb::nvt

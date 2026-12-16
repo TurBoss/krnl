@@ -420,6 +420,8 @@ struct Ctx {
     uint32_t nrt = 0;
     Ds ds{};
     bool ds_on = false, early = false;
+    uint64_t* samples = nullptr; // occlusion counter: samples passing the tests and not discarded
+    bool count_early = false;    // samples counted at the early depth/stencil test
     int32_t fbw = 0, fbh = 0;
     float zres = 0.0f;
     Rect32 r_tri{}, r_line{}, r_point{};
@@ -555,7 +557,7 @@ bool Ctx::setup_targets() {
         }
     }
     if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float) zres = zres ? zres : 2.0f / 16777216.0f;
-    return any && (nrt || ds_on);
+    return any && (nrt || ds_on || samples);
 }
 
 bool Ctx::setup_link() {
@@ -730,13 +732,14 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         for (uint32_t o = 0; o < fi.outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kDepth) depth_out = o;
         early = ds_on && depth_out == kNone && (!fi.kills || fi.early_depth);
+        count_early = early && fi.early_depth;
         for (const FsIn& in : fins) {
             ip::Reg* r = fsm.in(in.reg);
             if (in.kind != kFsConst) continue;
             for (uint32_t l = 0; l < ip::kLanes; ++l) r->v[0][l] = r->v[1][l] = r->v[2][l] = 0, r->v[3][l] = u(1.0f);
         }
     } else {
-        early = ds_on;
+        early = count_early = ds_on;
     }
 
     const uint32_t nplanes = kPlaneUser + ncd, maxpoly = 3 + nplanes;
@@ -1335,6 +1338,7 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
             if (cov >> l & 1) zp[l] = ds.base + uint64_t(qy + int32_t(l >> 1)) * ds.pitch + uint64_t(qx + int32_t(l & 1)) * ds.bpp;
         if (early && !(mask = ds.quad(ds, zp, z, mask, t.front))) return;
     }
+    if (samples && (count_early || !fsp)) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
     if (!fsp) return;
 
     float p1[4], p2[4], wi[4];
@@ -1383,6 +1387,7 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
         for (uint32_t l = 0; l < 4; ++l) z[l] = fm::clamp(f(d.v[0][l]), 0.0f, 1.0f);
     }
     if (ds_on && !early && !(mask = ds.quad(ds, zp, z, mask, t.front))) return;
+    if (samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
     for (uint32_t i = 0; i < nrt; ++i) {
         const Rt& r = rt[i];
         uint8_t* px[4] = {};
@@ -1491,10 +1496,11 @@ void sw_shader_destroy(pipe::Shader* sh) {
     usr::free(s);
 }
 
-bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw) {
+bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples) {
     if (!draw.count || !draw.instances) return true;
     Ctx* c = gpu::make<Ctx>();
     if (!c) return false;
+    c->samples = samples;
     const bool ok = c->setup(vram, vram_size, st, draw);
     gpu::destroy(c);
     return ok;
@@ -1584,6 +1590,28 @@ bool blit_span(int32_t a, int32_t b, uint32_t lo, uint32_t n, int32_t dim, int32
 
 } // namespace
 
+namespace {
+// Depth of a depth texel as a [0, 1] value and back (glCopyTexImage from a 16-bit depth buffer into Z24S8)
+double depth_load(PipeFmt f, const uint8_t* p) {
+    if (f == PipeFmt::kZ16Unorm) return (p[0] | p[1] << 8) / 65535.0;
+    if (f == PipeFmt::kZ24UnormS8Uint) return (ld32(p) & 0xffffffu) / 16777215.0;
+    float v;
+    __builtin_memcpy(&v, p, 4);
+    return v < 0.0f ? 0.0 : v > 1.0f ? 1.0 : v;
+}
+void depth_store(PipeFmt f, uint8_t* p, double v) {
+    if (f == PipeFmt::kZ16Unorm) {
+        const uint32_t z = static_cast<uint32_t>(v * 65535.0 + 0.5);
+        p[0] = static_cast<uint8_t>(z), p[1] = static_cast<uint8_t>(z >> 8);
+    } else if (f == PipeFmt::kZ24UnormS8Uint) {
+        st32(p, (ld32(p) & 0xff000000u) | static_cast<uint32_t>(v * 16777215.0 + 0.5));
+    } else {
+        const float x = static_cast<float>(v);
+        __builtin_memcpy(p, &x, 4);
+    }
+}
+} // namespace
+
 bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, const pipe::Surface& src,
                          const pipe::Blit& b) {
     const uint32_t dbpp = pipe::fmt_info(dst.fmt).bytes, sbpp = pipe::fmt_info(src.fmt).bytes;
@@ -1592,7 +1620,10 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     int32_t dw, dh, sw, sh;
     if (color == zs || !surface_extent(dst, vram_size, dbpp, dw, dh) || !surface_extent(src, vram_size, sbpp, sw, sh))
         return false;
-    if (zs && (dst.fmt != src.fmt || b.filter != abi::PipeFilter::kNearest)) return false;
+    // Depth alone converts between depth formats and filters linearly (mipmap reduction like Mesa's
+    // util_gen_mipmap); stencil copies whole packed texels
+    const bool zconv = zs && (dst.fmt != src.fmt || b.filter == abi::PipeFilter::kLinear);
+    if (zconv && b.mask != abi::kPipeBlitDepth) return false;
     if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return true;
     int32_t x0, x1, y0, y1;
     if (!blit_span(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dw, x0, x1) ||
@@ -1613,7 +1644,7 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;
-    if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint) {
+    if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint && !zconv) {
         if (!(b.mask & abi::kPipeBlitDepth)) keep |= 0xffffffu;
         if (!(b.mask & abi::kPipeBlitStencil)) keep |= 0xff000000u;
     } else if (zs && !(b.mask & abi::kPipeBlitDepth)) {
@@ -1634,7 +1665,20 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
             if (sx < 0 || sx >= sw) continue;
             uint8_t* d = row + uint64_t(x) * dbpp;
             const uint8_t* s = sb + uint64_t(sy) * src.pitch + uint64_t(sx) * sbpp;
-            if (keep) {
+            if (zconv && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y)) {
+                const double ux = fx - 0.5, uy = fy - 0.5;
+                const int64_t lx = floor_i64(ux), ly = floor_i64(uy);
+                const double fax = ux - static_cast<double>(lx), fay = uy - static_cast<double>(ly);
+                auto z = [&](int64_t tx, int64_t ty) {
+                    tx = tx < 0 ? 0 : (tx >= sw ? sw - 1 : tx), ty = ty < 0 ? 0 : (ty >= sh ? sh - 1 : ty);
+                    return depth_load(src.fmt, sb + uint64_t(ty) * src.pitch + uint64_t(tx) * sbpp);
+                };
+                const double top = z(lx, ly) + (z(lx + 1, ly) - z(lx, ly)) * fax;
+                const double bot = z(lx, ly + 1) + (z(lx + 1, ly + 1) - z(lx, ly + 1)) * fax;
+                depth_store(dst.fmt, d, top + (bot - top) * fay);
+            } else if (zconv) {
+                depth_store(dst.fmt, d, depth_load(src.fmt, s));
+            } else if (keep) {
                 st32(d, (ld32(d) & keep) | (ld32(s) & ~keep));
             } else if (raw) {
                 __builtin_memcpy(d, s, dbpp);

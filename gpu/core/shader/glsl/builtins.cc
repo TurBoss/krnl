@@ -15,7 +15,7 @@ enum P : uint8_t {
     pVN, pIN, pBN,   // vecN / ivecN / bvecN, N = 2..4
     pM, pMT,         // matCxR / matRxC
     pMR, pMC,        // vecR / vecC (outerProduct)
-    pS1, pS2, pS3, pSC, pS1S, pS2S, pS2R,
+    pS1, pS2, pS3, pSC, pS1S, pS2S, pS2R, pS2RS,
 };
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16;
@@ -145,6 +145,8 @@ constexpr Fn kFns[] = {
     {"texture2DRect", In::kTex, pV4, 2, {pS2R, pV2}, fDesk},
     {"texture2DRectProj", In::kTexProj, pV4, 2, {pS2R, pV3}, fDesk},
     {"texture2DRectProj", In::kTexProj, pV4, 2, {pS2R, pV4}, fDesk},
+    {"shadow2DRect", In::kTex, pV4, 2, {pS2RS, pV3}, fDesk},
+    {"shadow2DRectProj", In::kTexProj, pV4, 2, {pS2RS, pV4}, fDesk},
     {"dFdx", In::kDFdx, pG, 1, {pG}, fFrag | fDeriv},
     {"dFdy", In::kDFdy, pG, 1, {pG}, fFrag | fDeriv},
     {"fwidth", In::kFwidth, pG, 1, {pG}, fFrag | fDeriv},
@@ -180,6 +182,7 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pS1S: return mk_samp(Samp::k1DShadow);
     case pS2S: return mk_samp(Samp::k2DShadow);
     case pS2R: return mk_samp(Samp::k2DRect);
+    case pS2RS: return mk_samp(Samp::k2DRectShadow);
     }
     return mk(Base::kVoid);
 }
@@ -328,12 +331,12 @@ void prelude_text(const Shader& sh, Str& s) {
     const bool vs = sh.stage == Stage::kVertex;
     if (sh.es) {
         line(s, "const mediump int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
-        line(s, "const mediump int gl_MaxVertexUniformVectors = ", o.max_uniform_vec4s);
+        line(s, "const mediump int gl_MaxVertexUniformVectors = ", stage_uniform_components(o) / 4);
         line(s, "const mediump int gl_MaxVaryingVectors = ", o.max_varying_vec4s);
         line(s, "const mediump int gl_MaxVertexTextureImageUnits = ", o.max_vertex_texture_units);
         line(s, "const mediump int gl_MaxCombinedTextureImageUnits = ", o.max_combined_texture_units);
         line(s, "const mediump int gl_MaxTextureImageUnits = ", o.max_texture_image_units);
-        line(s, "const mediump int gl_MaxFragmentUniformVectors = ", o.max_uniform_vec4s);
+        line(s, "const mediump int gl_MaxFragmentUniformVectors = ", stage_uniform_components(o) / 4);
         line(s, "const mediump int gl_MaxDrawBuffers = ", o.max_draw_buffers);
         s << "struct gl_DepthRangeParameters { highp float near; highp float far; highp float diff; };\n"
              "uniform gl_DepthRangeParameters gl_DepthRange;\n";
@@ -348,12 +351,12 @@ void prelude_text(const Shader& sh, Str& s) {
     line(s, "const int gl_MaxTextureUnits = ", o.max_texture_units);
     line(s, "const int gl_MaxTextureCoords = ", o.max_texture_coords);
     line(s, "const int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
-    line(s, "const int gl_MaxVertexUniformComponents = ", o.max_uniform_vec4s * 4);
+    line(s, "const int gl_MaxVertexUniformComponents = ", stage_uniform_components(o));
     line(s, "const int gl_MaxVaryingFloats = ", o.max_varying_vec4s * 4);
     line(s, "const int gl_MaxVertexTextureImageUnits = ", o.max_vertex_texture_units);
     line(s, "const int gl_MaxCombinedTextureImageUnits = ", o.max_combined_texture_units);
     line(s, "const int gl_MaxTextureImageUnits = ", o.max_texture_image_units);
-    line(s, "const int gl_MaxFragmentUniformComponents = ", o.max_uniform_vec4s * 4);
+    line(s, "const int gl_MaxFragmentUniformComponents = ", stage_uniform_components(o));
     line(s, "const int gl_MaxDrawBuffers = ", o.max_draw_buffers);
     constexpr const char* kMats[] = {"ModelView", "Projection", "ModelViewProjection"};
     constexpr const char* kVariants[] = {"", "Inverse", "Transpose", "InverseTranspose"};

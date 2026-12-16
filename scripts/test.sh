@@ -473,6 +473,7 @@ xhci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
+    -device qemu-xhci,id=xhci2 -device usb-kbd,bus=xhci2.0 -device usb-mouse,bus=xhci2.0 \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] hid_input OK \(drv=xhci-usb kbd=A mouse=5,2,L\)' \
@@ -486,6 +487,32 @@ do
     fi
 done
 echo "PASS (xhci)"
+
+for hub in "" "-device usb-hub,bus=xhci.0,port=1"; do
+echo "=== Testing USB CDC ECM Ethernet (x86, xHCI${hub:+, behind a hub}) ==="
+rm -f build/test-disk.img
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+ecm_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat \
+    -device qemu-xhci,id=xhci ${hub} -device usb-net,bus=xhci.0,port=${hub:+1.}1,netdev=net0,mac=52:54:00:12:34:56 \
+    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+for pat in \
+    '\[sh\] 52:54:00:12:34:56 ' \
+    '\[sh\] dhcp=OK\(lease\) ip=10\.0\.2\.15/24' \
+    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
+    '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${ecm_out}"; then
+        echo "FAIL (usb-ecm): missing expected pattern: ${pat}"
+        echo "${ecm_out}"
+        exit 1
+    fi
+done
+echo "PASS (usb-ecm)"
+done
 
 echo "=== Testing x86_64 Diskless UEFI TFTP Net-Boot (no local ext2 disk) ==="
 rm -f build/x86_64-efi/esp/NvVars

@@ -56,9 +56,9 @@ constexpr const char* kReservedWords[] = {
     "switch", "default", "inline", "noinline", "volatile", "public", "static", "extern",  "external",
     "interface", "long", "short", "double", "half",   "fixed",  "unsigned", "input",   "output",
     "hvec2",  "hvec3",  "hvec4",  "dvec2",  "dvec3",  "dvec4",  "fvec2",  "fvec3",   "fvec4",
-    "sampler3DRect", "sampler2DRectShadow", "sizeof", "cast", "namespace", "using",
+    "sampler3DRect", "sizeof", "cast", "namespace", "using",
 };
-constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives"};
+constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers"};
 
 struct Lexer {
     Shader& sh;
@@ -519,8 +519,13 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
     t.line = lline(in), t.file = file;
     if (t.kind == T::kIdent && t.val < kw_of.size() && kw_of[t.val]) {
         const uint16_t k = kw_of[t.val];
-        t.kind = static_cast<T>(k & 0xff);
-        if (t.kind == T::kTypeName) t.val = k >> 8;
+        const T kind = static_cast<T>(k & 0xff);
+        const Type ty = kind == T::kTypeName ? kTypeKws[k >> 8].type : Type{};
+        const bool rect = ty.base == Base::kSampler && (ty.samp == Samp::k2DRect || ty.samp == Samp::k2DRectShadow);
+        if (!rect || ext[kExtTexRect]) {
+            t.kind = kind;
+            if (t.kind == T::kTypeName) t.val = k >> 8;
+        }
     }
     if (t.kind == T::kHash) {
         error(t, "unexpected '#'");
@@ -811,7 +816,7 @@ void Pp::do_extension(const Token* t, size_t n) {
         return;
     }
     const uint32_t id = ext_id(nm);
-    if (id == kNone || (id == kExtDerivatives && !sh.es) || (id == kExtTexRect && sh.es)) {
+    if (id == kNone || (id == kExtDerivatives && !sh.es) || ((id == kExtTexRect || id == kExtDrawBuffers) && sh.es)) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
@@ -852,7 +857,7 @@ bool all_active(const Vec<Cond>& c) {
     return true;
 }
 
-void Pp::directive(Vec<Token>& /*out*/) {
+void Pp::directive(Vec<Token>& out) {
     ++pos;
     Vec<Token> line;
     while (pos < raw.size() && raw[pos].kind != T::kNewline) line.push(raw[pos++]);
@@ -941,6 +946,12 @@ void Pp::directive(Vec<Token>& /*out*/) {
         if (na == 5 && word(args[0], "STDGL") && word(args[1], "invariant") && args[2].kind == T::kLParen &&
             word(args[3], "all") && args[4].kind == T::kRParen)
             sh.flags |= kShInvariantAll;
+        // GLSL 1.10 section 3.3: debug and optimize pragmas only outside function definitions; the parser checks
+        if (na && (word(args[0], "debug") || word(args[0], "optimize"))) {
+            Token t = d;
+            t.kind = T::kPragma;
+            out.push(t);
+        }
     } else if (is("extension")) {
         do_extension(args, na);
     } else if (is("line")) {
@@ -951,6 +962,8 @@ void Pp::directive(Vec<Token>& /*out*/) {
 }
 
 bool Pp::run(Vec<Token>& out) {
+    // ARB_texture_rectangle is enabled by default in desktop GLSL; #extension may disable it
+    if (!sh.es && ext.size() > kExtTexRect) ext[kExtTexRect] = 1;
     Lexer lx{sh, src, len};
     if (!lx.run(raw)) return false;
     // #version can only be the first directive; find it before classifying keywords
@@ -974,6 +987,7 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_OES_standard_derivatives", 1);
     } else {
         predefine("GL_ARB_texture_rectangle", 1);
+        predefine("GL_ARB_draw_buffers", 1);
     }
     while (pos < raw.size()) {
         const Token& t = raw[pos];

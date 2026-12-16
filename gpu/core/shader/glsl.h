@@ -36,15 +36,22 @@
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNoSlot = 0xffffffffu;
+// Varying vec4s that always fit the 32 IR I/O slots next to the vertex outputs not counted as varyings
+// (position, point size, two clip distance vectors, front and back colours, fog coordinate)
+constexpr uint32_t kMaxVaryingVec4s = 32 - 9;
 
 struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
-    uint32_t max_uniform_vec4s = 4096; // per program, also gl_Max*UniformComponents / 4
+    uint32_t max_uniform_vec4s = 4096; // per program (one shared constant buffer)
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
-    uint32_t max_vertex_attribs = 16, max_varying_vec4s = 32, max_vertex_texture_units = 16;
+    uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
 };
+
+// Per-stage uniform components (gl_MaxVertexUniformComponents): half of the shared buffer, so both stages at
+// their limit with vec4 data fit; the linker checks only the shared buffer, which a program may fill alone
+inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 2; }
 
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
 enum class GlType : uint32_t {
@@ -55,6 +62,7 @@ enum class GlType : uint32_t {
     kMat2 = 0x8B5A, kMat3 = 0x8B5B, kMat4 = 0x8B5C,
     kSampler1D = 0x8B5D, kSampler2D = 0x8B5E, kSampler3D = 0x8B5F, kSamplerCube = 0x8B60,
     kSampler1DShadow = 0x8B61, kSampler2DShadow = 0x8B62, kSampler2DRect = 0x8B63,
+    kSampler2DRectShadow = 0x8B64,
     kMat2x3 = 0x8B65, kMat2x4 = 0x8B66, kMat3x2 = 0x8B67, kMat3x4 = 0x8B68, kMat4x2 = 0x8B69, kMat4x3 = 0x8B6A,
 };
 
@@ -79,7 +87,8 @@ struct Edge;
 
 // Shader flags
 constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 1u << 2, kShFragData = 1u << 3,
-                   kShInvariantAll = 1u << 4; // #pragma STDGL invariant(all)
+                   kShInvariantAll = 1u << 4, // #pragma STDGL invariant(all)
+                   kShFixedFunction = 1u << 5; // stand-in for a fixed-function stage, set by the caller
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {

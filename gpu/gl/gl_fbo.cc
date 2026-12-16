@@ -7,6 +7,7 @@
 
 uint32_t max_tex_size();
 uint32_t max_tex_3d_size();
+uint32_t max_cube_size();
 
 namespace glint {
 
@@ -67,9 +68,16 @@ GlFbo* bound_fbo(GlContext& g, GLenum target) {
 
 bool fb_target_ok(GLenum t) { return t == GL_FRAMEBUFFER || t == GL_DRAW_FRAMEBUFFER || t == GL_READ_FRAMEBUFFER; }
 
+// Colour attachment index of a draw or read buffer of a framebuffer object, kMaxDrawBuffers if none
+uint32_t color_att(GLenum buf) {
+    const uint32_t i = buf - GL_COLOR_ATTACHMENT0;
+    return buf >= GL_COLOR_ATTACHMENT0 && i < kMaxDrawBuffers ? i : kMaxDrawBuffers;
+}
+
 // Attachment slot mask of an attachment enum; 0 with the error set when invalid.
 uint32_t attach_slots(GLenum a) {
-    if (a == GL_COLOR_ATTACHMENT0) return 1u << kAttColor;
+    const uint32_t c = color_att(a);
+    if (c < max_draw_buffers(ctx())) return 1u << (kAttColor + c);
     if (a == GL_DEPTH_ATTACHMENT) return 1u << kAttDepth;
     if (a == GL_STENCIL_ATTACHMENT) return 1u << kAttStencil;
     if (a == GL_DEPTH_STENCIL_ATTACHMENT) return 1u << kAttDepth | 1u << kAttStencil;
@@ -122,11 +130,12 @@ void color_bits(GLenum base, GLint out[4]) {
 
 uint32_t level_dim(uint32_t d, uint32_t level) { return d >> level ? d >> level : 1u; }
 
-// Size of a defined texture image; false when the level has no image.
-bool tex_image(const GlContext& g, const GlTexture& t, uint32_t level, uint32_t& w, uint32_t& h) {
+// Size of a defined texture image (of a cube map face); false when the level has no image.
+bool tex_image(const GlContext& g, const GlTexture& t, uint32_t level, uint32_t& w, uint32_t& h,
+               uint32_t face = kCubeFaces) {
     if (!t.allocated || !t.width || !t.height || level >= abi::kMaxTexLevels) return false;
     w = level_dim(t.width, level), h = level_dim(t.height, level);
-    if (g.glsl) return t.pipe_handle && level < t.pipe_levels && (t.pipe_defined >> level & 1u);
+    if (g.glsl) return t.pipe_handle && level < t.pipe_levels && (tex_levels(t, face) >> level & 1u);
     return level == 0u && t.gem_handle;
 }
 
@@ -144,8 +153,10 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
         return true;
     }
     const GlTexture* t = find_tex(g, a.name);
-    if (!t || !tex_image(g, *t, a.level, im.w, im.h)) return false;
-    if (a.layer >= (t->target == GL_TEXTURE_3D ? level_dim(t->depth, a.level) : 1u)) return false;
+    // Cube map faces attach as their layer
+    const uint32_t face = t && t->target == GL_TEXTURE_CUBE_MAP ? a.layer : kCubeFaces;
+    if (!t || !tex_image(g, *t, a.level, im.w, im.h, face)) return false;
+    if (face == kCubeFaces && a.layer >= (t->target == GL_TEXTURE_3D ? level_dim(t->depth, a.level) : 1u)) return false;
     im.base = t->base_fmt;
     return true;
 }
@@ -159,21 +170,28 @@ GLenum fbo_status(GlContext& g, const GlFbo& f) {
         ++n;
         if (!att_image(g, a, im[i])) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         const GLenum b = im[i].base;
-        const bool ok = i == kAttColor ? color_base(b)
+        const bool ok = i < kAttDepth ? color_base(b)
                       : i == kAttDepth ? b == GL_DEPTH_COMPONENT || b == GL_DEPTH_STENCIL
                                        : b == GL_STENCIL_INDEX || b == GL_DEPTH_STENCIL;
         if (!ok) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
     }
     if (!n) return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
-    const bool color = f.att[kAttColor].type != GL_NONE;
-    if (f.draw_buf != GL_NONE && !color) return GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER;
-    if (f.read_buf != GL_NONE && !color) return GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER;
-    // Depth textures are not render targets; depth and stencil share one packed buffer
+    // Every draw buffer and the read buffer name an attached image (GL 3.0 section 4.4.4)
+    auto has = [&f](GLenum buf) {
+        const uint32_t i = color_att(buf);
+        return buf == GL_NONE || (i < kMaxDrawBuffers && f.att[kAttColor + i].type != GL_NONE);
+    };
+    for (GLenum b : f.draw_bufs)
+        if (!has(b)) return GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER;
+    if (!has(f.read_buf)) return GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER;
+    // Depth textures render through pipe copies; depth and stencil share one packed buffer (image)
     for (uint32_t i = kAttDepth; i < kAttCount; ++i)
-        if (f.att[i].type == GL_TEXTURE) return GL_FRAMEBUFFER_UNSUPPORTED;
+        if (f.att[i].type == GL_TEXTURE && !g.glsl) return GL_FRAMEBUFFER_UNSUPPORTED;
     const GlAttach& d = f.att[kAttDepth];
     const GlAttach& s = f.att[kAttStencil];
-    if (d.type != GL_NONE && s.type != GL_NONE && d.name != s.name) return GL_FRAMEBUFFER_UNSUPPORTED;
+    if (d.type != GL_NONE && s.type != GL_NONE &&
+        (d.type != s.type || d.name != s.name || d.level != s.level || d.layer != s.layer))
+        return GL_FRAMEBUFFER_UNSUPPORTED;
     if (s.type != GL_NONE && !zs_packed(g)) return GL_FRAMEBUFFER_UNSUPPORTED;
     // Attachments of one size: the fixed-function path addresses depth with the colour pitch
     uint32_t w = 0, h = 0;
@@ -193,6 +211,11 @@ GlTexRt* find_rt(GlContext& g, uint32_t tex, uint32_t level, uint32_t layer) {
     return nullptr;
 }
 
+// Depth render targets copy the whole Z24S8 texel: the stencil of packed depth/stencil images too
+uint32_t rt_mask(const GlTexRt& rt) {
+    return rt.depth ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
+}
+
 // Copies the texture level into its top-down render target (fixed-function hardware reads the BO on the CPU).
 void rt_load(GlContext& g, GlTexture& t, GlTexRt& rt) {
     const uint32_t w = rt.width, h = rt.height;
@@ -201,7 +224,7 @@ void rt_load(GlContext& g, GlTexture& t, GlTexRt& rt) {
         const int32_t d[4] = {0, static_cast<int32_t>(h), static_cast<int32_t>(w), 0};
         const int32_t s[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
         const uint32_t clip[4] = {0, 0, w, h};
-        glsl_blit(rt.handle, 0, t.pipe_handle, rt.level, d, s, clip, abi::kPipeBlitColor, false, 0u, rt.layer);
+        glsl_blit(rt.handle, 0, t.pipe_handle, rt.level, d, s, clip, rt_mask(rt), false, 0u, rt.layer);
         return;
     }
     if (!g.shm_buf || !t.gem_handle) return;
@@ -246,7 +269,7 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
     flush_tris();
     const uint32_t w = rt.width, h = rt.height;
     const bool pipe_only = tex_pipe_primary(t) && rt.level < t.pipe_levels;
-    if (t.gem_handle && (rt.level == 0u || t.gem_mips) && !pipe_only) {
+    if (t.gem_handle && (rt.level == 0u || t.gem_mips) && !pipe_only && !rt.depth) {
         cs_reserve(44u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexCopy, 11u));
         cs_push(t.gem_handle);
@@ -264,32 +287,34 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
         const int32_t d[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
         const int32_t s[4] = {0, static_cast<int32_t>(h), static_cast<int32_t>(w), 0};
         const uint32_t clip[4] = {0, 0, w, h};
-        glsl_blit(t.pipe_handle, rt.level, rt.handle, 0, d, s, clip, abi::kPipeBlitColor, false, rt.layer);
-        t.pipe_defined |= 1u << rt.level;
+        glsl_blit(t.pipe_handle, rt.level, rt.handle, 0, d, s, clip, rt_mask(rt), false, rt.layer);
+        tex_mark_defined(t, t.target == GL_TEXTURE_CUBE_MAP ? rt.layer : kCubeFaces, rt.level);
         if (rt.level == 0u) t.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase);
         if (pipe_only) t.gem_stale = true;
     }
     // The bound draw target keeps collecting rendering after this copy
-    rt.dirty = g.bound_fbo && g.dfb.color == rt.handle;
+    bool bound = g.bound_fbo && g.dfb.zs == rt.handle;
+    for (uint32_t i = 0; g.bound_fbo && i < g.dfb.ncolors; ++i) bound |= g.dfb.colors[i] == rt.handle;
+    rt.dirty = bound;
     rt.gen = ++t.gen;
     g.state_dirty = true;
     if (rt.level == 0u && t.auto_mips) tex_gen_mips(t);
 }
 
 // Render target of a texture level of the given size, loaded from the texture when it changed.
-uint32_t rt_get(GlContext& g, uint32_t name, uint32_t level, uint32_t layer, uint32_t w, uint32_t h) {
+uint32_t rt_get(GlContext& g, uint32_t name, uint32_t level, uint32_t layer, uint32_t w, uint32_t h, bool depth = false) {
     GlTexture* t = find_tex(g, name);
     if (!t) return 0u;
     GlTexRt* rt = find_rt(g, name, level, layer);
-    if (rt && (rt->width != w || rt->height != h)) gem_free(rt->handle), rt = nullptr;
+    if (rt && (rt->width != w || rt->height != h || rt->depth != depth)) gem_free(rt->handle), *rt = {}, rt = nullptr;
     if (!rt) {
         size_t i = 0;
         while (i < g.tex_rts.count && g.tex_rts[i].handle) ++i;
         if (i == g.tex_rts.count && !g.tex_rts.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), 0u;
-        const uint32_t hnd = gem_new(w, h, 0u);
+        const uint32_t hnd = gem_new(w, h, depth ? abi::kGemFlagDepth24S8 : 0u);
         if (!hnd) return set_err(GL_OUT_OF_MEMORY), 0u;
         rt = &g.tex_rts[i];
-        *rt = GlTexRt{name, level, layer, hnd, w, h, t->gen - 1u, false};
+        *rt = GlTexRt{name, level, layer, hnd, w, h, t->gen - 1u, false, depth};
     }
     if (rt->gen != t->gen) {
         rt_load(g, *t, *rt);
@@ -314,17 +339,25 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
     Image im{};
     for (uint32_t i = 0; i < kAttCount; ++i)
         if (f.att[i].type != GL_NONE && att_image(g, f.att[i], im)) v.width = im.w, v.height = im.h;
-    const GlAttach& c = f.att[kAttColor];
-    const GLenum buf = draw ? f.draw_buf : f.read_buf;
-    if (c.type != GL_NONE && buf != GL_NONE && att_image(g, c, im)) {
-        v.color_base = im.base;
-        v.color = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h);
+    // Colour buffer of each draw buffer, or of the read buffer
+    for (uint32_t i = 0; i < (draw ? kMaxDrawBuffers : 1u); ++i) {
+        const uint32_t k = color_att(draw ? f.draw_bufs[i] : f.read_buf);
+        if (k == kMaxDrawBuffers) continue;
+        const GlAttach& c = f.att[kAttColor + k];
+        if (c.type == GL_NONE || !att_image(g, c, im)) continue;
+        const uint32_t h = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h);
         if (draw && c.type == GL_TEXTURE)
             if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
+        v.colors[i] = h, v.bases[i] = im.base;
+        if (h) v.ncolors = i + 1u;
+        if (!v.color) v.color = h, v.color_base = im.base;
     }
     for (uint32_t i = kAttDepth; i < kAttCount; ++i) {
-        if (f.att[i].type == GL_NONE || !att_image(g, f.att[i], im)) continue;
-        v.zs = im.handle;
+        const GlAttach& a = f.att[i];
+        if (a.type == GL_NONE || !att_image(g, a, im)) continue;
+        v.zs = a.type == GL_RENDERBUFFER ? im.handle : rt_get(g, a.name, a.level, a.layer, im.w, im.h, true);
+        if (draw && a.type == GL_TEXTURE)
+            if (GlTexRt* rt = find_rt(g, a.name, a.level, a.layer)) rt->dirty = true;
         (i == kAttDepth ? v.depth : v.stencil) = true;
     }
     v.zs_24s8 = v.zs && zs_packed(g);
@@ -367,7 +400,7 @@ void attach(GLenum target, GLenum attachment, const GlAttach& a) {
     GlFbo* f = bound_fbo(g, target);
     if (!f) return set_err(GL_INVALID_OPERATION);
     flush_tris();
-    if (f == find_fbo(g, g.bound_fbo)) g.dfb.color = 0u, rt_resolve_all(g);
+    if (f == find_fbo(g, g.bound_fbo)) g.dfb.color = g.dfb.ncolors = 0u, rt_resolve_all(g);
     for (uint32_t i = 0; i < kAttCount; ++i)
         if (slots >> i & 1u) f->att[i] = a;
     fb_update();
@@ -380,15 +413,19 @@ void tex_attach(GLenum target, GLenum attachment, GLenum textarget, GLuint textu
     if (!texture) return attach(target, attachment, GlAttach{});
     const GlTexture* t = find_tex(g, texture);
     if (!t || !t->allocated) return set_err(GL_INVALID_OPERATION);
-    // No cube map or rectangle textures exist; a 3D attachment renders one slice
-    const bool ok = dims == 1u ? textarget == GL_TEXTURE_1D
-                  : dims == 2u ? textarget == GL_TEXTURE_2D
+    // A 3D attachment renders one slice, a cube map attachment one face (its layer); rectangles have level 0 only
+    const uint32_t face = cube_face(textarget);
+    const bool cube = face < kCubeFaces, rect = textarget == GL_TEXTURE_RECTANGLE;
+    const bool ok = dims == 1u ? textarget == GL_TEXTURE_1D && t->target == GL_TEXTURE_1D
+                  : dims == 2u ? (cube ? t->target == GL_TEXTURE_CUBE_MAP
+                                       : (textarget == GL_TEXTURE_2D || rect) && t->target == textarget)
                                : textarget == GL_TEXTURE_3D && t->target == GL_TEXTURE_3D;
     if (!ok) return set_err(GL_INVALID_OPERATION);
-    const uint32_t max = dims == 3u ? max_tex_3d_size() : max_tex_size();
+    const uint32_t max = dims == 3u ? max_tex_3d_size() : cube ? max_cube_size() : max_tex_size();
     uint32_t maxl = 0;
-    while ((max >> maxl) > 1u) ++maxl;
+    while (!rect && (max >> maxl) > 1u) ++maxl;
     if (level < 0 || static_cast<uint32_t>(level) > maxl) return set_err(GL_INVALID_VALUE);
+    if (cube) layer = static_cast<GLint>(face);
     if (layer < 0 || static_cast<uint32_t>(layer) >= max) return set_err(GL_INVALID_VALUE);
     attach(target, attachment,
            GlAttach{GL_TEXTURE, texture, static_cast<uint32_t>(level), textarget, static_cast<uint32_t>(layer)});
@@ -429,9 +466,15 @@ uint8_t tex_copy_base(GLenum base) {
     }
 }
 
-GLenum fb_draw_buffer(const GlContext& g) {
+GLenum fb_draw_buffer(const GlContext& g, uint32_t i) {
     const GlFbo* f = find_fbo(g, g.bound_fbo);
-    return f ? f->draw_buf : g.draw_buffer;
+    return i >= kMaxDrawBuffers ? GL_NONE : f ? f->draw_bufs[i] : g.draw_bufs[i];
+}
+
+bool fb_any_draw_buffer(const GlContext& g) {
+    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i)
+        if (fb_draw_buffer(g, i) != GL_NONE) return true;
+    return false;
 }
 
 GLenum fb_read_buffer(const GlContext& g) {
@@ -454,7 +497,7 @@ bool fb_read_alpha(const GlContext& g) {
 
 void fb_color_write() {
     GlContext& g = ctx();
-    const bool en = g.color_mask != 0u && fb_draw_buffer(g) != GL_NONE && (!g.bound_fbo || g.dfb.color);
+    const bool en = g.color_mask != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.color);
     if (en == g.color_mask_all) return;
     flush_tris();
     g.color_mask_all = en;
@@ -549,9 +592,12 @@ using namespace glint;
 
 // --- Framebuffer objects ------------------------------------------------------------------------
 
-void glGenFramebuffers(GLsizei n, GLuint* framebuffers) { gen_names(ctx().fbos, n, framebuffers); }
+void glGenFramebuffers(GLsizei n, GLuint* framebuffers) {
+    if (!begin_reject()) gen_names(ctx().fbos, n, framebuffers);
+}
 
 void glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) {
+    if (begin_reject()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     if (!framebuffers) return;
     GlContext& g = ctx();
@@ -567,46 +613,53 @@ void glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) {
 }
 
 GLboolean glIsFramebuffer(GLuint framebuffer) {
+    if (begin_reject()) return GL_FALSE;
     const GlFbo* f = find_fbo(ctx(), framebuffer);
     return f && f->created ? GL_TRUE : GL_FALSE;
 }
 
 void glBindFramebuffer(GLenum target, GLuint framebuffer) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     if (framebuffer) {
         bool first;
         GlFbo* f = bind_name(g.fbos, framebuffer, first);
         if (!f) return set_err(GL_OUT_OF_MEMORY);
-        if (first) f->draw_buf = f->read_buf = GL_COLOR_ATTACHMENT0;
+        if (first) f->draw_bufs[0] = f->read_buf = GL_COLOR_ATTACHMENT0;
     }
     const bool draw = target != GL_READ_FRAMEBUFFER, read = target != GL_DRAW_FRAMEBUFFER;
     if ((!draw || g.bound_fbo == framebuffer) && (!read || g.read_fbo == framebuffer)) return;
     flush_tris();
-    if (draw && g.bound_fbo != framebuffer) g.dfb.color = 0u, rt_resolve_all(g);
+    if (draw && g.bound_fbo != framebuffer) g.dfb.color = g.dfb.ncolors = 0u, rt_resolve_all(g);
     if (draw) g.bound_fbo = framebuffer;
     if (read) g.read_fbo = framebuffer;
     fb_update();
 }
 
 void glFramebufferTexture1D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    if (begin_reject()) return;
     tex_attach(target, attachment, textarget, texture, level, 1u);
 }
 
 void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    if (begin_reject()) return;
     tex_attach(target, attachment, textarget, texture, level, 2u);
 }
 
 void glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level,
                             GLint zoffset) {
+    if (begin_reject()) return;
     tex_attach(target, attachment, textarget, texture, level, 3u, zoffset);
 }
 
 void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
+    if (begin_reject()) return;
     tex_attach(target, attachment, GL_TEXTURE_3D, texture, level, 3u, layer);
 }
 
 void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget, GLuint renderbuffer) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     if (renderbuffer && rbtarget != GL_RENDERBUFFER) return set_err(GL_INVALID_ENUM);
@@ -618,16 +671,18 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget
 }
 
 GLenum glCheckFramebufferStatus(GLenum target) {
+    if (begin_reject()) return 0u;
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM), 0u;
     return status_of(ctx(), target);
 }
 
 void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint* params) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
     const GlFbo* f = bound_fbo(g, target);
-    GLenum type = GL_NONE, base = GL_NONE;
+    GLenum type = GL_NONE, base = GL_NONE, face_tgt = GL_NONE;
     GLint name = 0, level = 0, layer = 0, depth = 0, stencil = 0;
     if (!f) {
         // Window-system framebuffer (GL 3.0 section 6.1.13)
@@ -645,16 +700,17 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     } else {
         const uint32_t slots = attach_slots(attachment);
         if (!slots) return;
-        const uint32_t i = slots & 1u ? kAttColor : slots & 2u ? kAttDepth : kAttStencil;
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(slots));
         const GlAttach& a = f->att[i];
-        if (slots == 6u && (a.type != f->att[kAttStencil].type || a.name != f->att[kAttStencil].name))
+        const bool ds = slots == (1u << kAttDepth | 1u << kAttStencil);
+        if (ds && (a.type != f->att[kAttStencil].type || a.name != f->att[kAttStencil].name))
             return set_err(GL_INVALID_OPERATION);
         type = a.type, name = static_cast<GLint>(a.name), level = static_cast<GLint>(a.level);
-        layer = static_cast<GLint>(a.layer);
+        layer = static_cast<GLint>(a.layer), face_tgt = a.textarget;
         Image im{};
         if (type != GL_NONE && att_image(g, a, im)) {
             base = color_base(im.base) ? im.base : GL_NONE;
-            if (i != kAttColor) {
+            if (i >= kAttDepth) {
                 depth = im.base == GL_DEPTH_COMPONENT || im.base == GL_DEPTH_STENCIL ? (zs_packed(g) ? 24 : 16) : 0;
                 stencil = im.base == GL_STENCIL_INDEX || im.base == GL_DEPTH_STENCIL ? 8 : 0;
             }
@@ -670,7 +726,10 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE:
     case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER:
         if (type != GL_TEXTURE) return set_err(GL_INVALID_ENUM);
+        // Cube map faces report their face target and no layer
         *params = pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL ? level
+                : cube_face(face_tgt) < kCubeFaces ? (pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE
+                                                          ? static_cast<GLint>(face_tgt) : 0)
                 : pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER ? layer : 0;
         return;
     case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:   *params = bits[0]; return;
@@ -689,9 +748,12 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
 
 // --- Renderbuffers ------------------------------------------------------------------------------
 
-void glGenRenderbuffers(GLsizei n, GLuint* renderbuffers) { gen_names(ctx().rbos, n, renderbuffers); }
+void glGenRenderbuffers(GLsizei n, GLuint* renderbuffers) {
+    if (!begin_reject()) gen_names(ctx().rbos, n, renderbuffers);
+}
 
 void glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers) {
+    if (begin_reject()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     if (!renderbuffers) return;
     GlContext& g = ctx();
@@ -707,6 +769,7 @@ void glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers) {
 }
 
 void glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     if (target != GL_RENDERBUFFER) return set_err(GL_INVALID_ENUM);
     bool first;
@@ -715,12 +778,14 @@ void glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
 }
 
 GLboolean glIsRenderbuffer(GLuint renderbuffer) {
+    if (begin_reject()) return GL_FALSE;
     const GlContext& g = ctx();
     return renderbuffer && renderbuffer <= g.rbos.count && g.rbos[renderbuffer - 1u].created ? GL_TRUE : GL_FALSE;
 }
 
 void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width,
                                       GLsizei height) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     GlRbo* r = bound_rbo(target);
     if (!r) return;
@@ -767,6 +832,7 @@ void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, 
 }
 
 void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params) {
+    if (begin_reject()) return;
     GlRbo* r = bound_rbo(target);
     if (!r || !params) return;
     const GlContext& g = ctx();
@@ -793,6 +859,7 @@ void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params) {
 
 void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1,
                        GLbitfield mask, GLenum filter) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     constexpr GLbitfield kAll = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
     if (mask & ~kAll) return set_err(GL_INVALID_VALUE);
@@ -830,10 +897,13 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     uint32_t clip[4] = {0, 0, active_fb_width(g), static_cast<uint32_t>(dh)};
     if (g.scissor_en) clip[0] = g.sc_x, clip[1] = g.sc_y, clip[2] = g.sc_w, clip[3] = g.sc_h;
     if (!clip[2] || !clip[3]) return;
+    // Colour goes to every draw buffer (GL 3.0 section 4.3.3)
     const uint32_t rc = fb_read_color(g);
-    const uint32_t dc = g.bound_fbo ? g.dfb.color : (fb_draw_buffer(g) == GL_NONE ? 0u : active_color_bo(g));
-    if ((mask & GL_COLOR_BUFFER_BIT) && rc && dc)
-        glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR);
+    uint32_t dcs[kMaxDrawBuffers] = {};
+    const uint32_t nd = g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, dcs);
+    for (uint32_t i = 0; (mask & GL_COLOR_BUFFER_BIT) && rc && i < nd; ++i)
+        if (const uint32_t dc = g.bound_fbo ? g.dfb.colors[i] : dcs[i])
+            glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR);
     const uint32_t zmask = (zd ? abi::kPipeBlitDepth : 0u) | (zst && r24 ? abi::kPipeBlitStencil : 0u);
     if (zmask) glsl_blit(dzs, 0, rzs, 0, d, s, clip, zmask, false);
 }
@@ -841,34 +911,47 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
 // --- Texture image queries ----------------------------------------------------------------------
 
 void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
-    const uint32_t k = tex_tgt(target);
-    if (k == kTgtCount) return set_err(GL_INVALID_ENUM);
+    const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_tgt(target);
+    if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
-    if (!px_valid(format, type) || format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
+    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
+    if (const GLenum e = px_error(format, type)) return set_err(e);
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
-    uint32_t w, h;
-    if (!tp || !tex_image(g, *tp, static_cast<uint32_t>(level), w, h) || !pixels || !g.shm_buf) return;
+    uint32_t w, h, d = 1u, stored = 0u;
+    if (!tp || !g.shm_buf) return;
+    // Images kept apart from the mip chain read from their own texture
+    if (!tex_image(g, *tp, static_cast<uint32_t>(level), w, h, face) &&
+        !(g.glsl && (stored = glsl_tex_stored(*tp, static_cast<uint32_t>(level), face, w, h, d))))
+        return;
     GlTexture& t = *tp;
-    if ((format == GL_DEPTH_COMPONENT) != (t.base_fmt == GL_DEPTH_COMPONENT)) return set_err(GL_INVALID_OPERATION);
-    const uint32_t slices = k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
+    // GL_DEPTH_STENCIL reads need stencil in the image (EXT_packed_depth_stencil)
+    if (depth_base(format) != depth_base(t.base_fmt) || (format == GL_DEPTH_STENCIL && t.base_fmt != format))
+        return set_err(GL_INVALID_OPERATION);
+    const uint32_t slices = stored ? d : k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
+    const void* p = pixels;
+    const GLsizei sw = static_cast<GLsizei>(w), sh = static_cast<GLsizei>(h), sd = static_cast<GLsizei>(slices);
+    if (!px_buffer_ptr(true, format, type, sw, sh, sd, p)) return;
+    if (!(pixels = const_cast<void*>(p))) return;
+    struct Written { ~Written() { px_buffer_written(); } } written;
     const size_t bpp = px_bytes(format, type);
     const size_t row_px = g.pack_row_len ? g.pack_row_len : w;
     const size_t align = g.pack_align ? g.pack_align : 1u;
     const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
     for (uint32_t z = 0; z < slices; ++z)
-        read_tex_slice(g, t, static_cast<uint32_t>(level), z, w, h, format, type,
-                       static_cast<uint8_t*>(pixels) + size_t{z} * h * stride, stride, bpp);
+        read_tex_slice(g, t, static_cast<uint32_t>(level), face < kCubeFaces && !stored ? face : z, w, h, format, type,
+                       static_cast<uint8_t*>(pixels) + size_t{z} * h * stride, stride, bpp, stored);
 }
 
 namespace glint {
 
 // One image of a texture level into client memory with the pack pixel store state (GL 2.1 section 6.1.4).
 void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
-                    GLenum type, uint8_t* dst, size_t stride, size_t bpp) {
+                    GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored) {
     flush_tris();
     tex_resolve(t);
-    const bool depth = t.base_fmt == GL_DEPTH_COMPONENT;
+    const bool depth = depth_base(t.base_fmt);
     // Level source bottom-up: a scratch copy of the pipe level (BGRA or Z24S8), else the fixed-function BO
     uint32_t src = t.gem_handle, src_level = level, tmp = 0u;
     if (g.glsl && t.pipe_handle) {
@@ -876,7 +959,9 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
         if (!(tmp = gem_new(w, h, depth ? abi::kGemFlagDepth24S8 : 0u))) return set_err(GL_OUT_OF_MEMORY);
         const int32_t r[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
         const uint32_t clip[4] = {0, 0, w, h};
-        glsl_blit(tmp, 0, t.pipe_handle, src_level, r, r, clip, depth ? abi::kPipeBlitDepth : abi::kPipeBlitColor,
+        glsl_blit(tmp, 0, stored ? stored : t.pipe_handle, stored ? 0u : src_level, r, r, clip,
+                  !depth ? abi::kPipeBlitColor
+                  : abi::kPipeBlitDepth | (t.base_fmt == GL_DEPTH_STENCIL ? abi::kPipeBlitStencil : 0u),
                   false, 0, z);
         src = tmp, src_level = 0u;
     } else if (depth || z) {
@@ -900,16 +985,20 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
             for (uint32_t r = 0; r < rh && r < resp.height; ++r)
                 for (uint32_t c = 0; c < rw && c < resp.width; ++c) {
                     const uint32_t p = px[r * resp.width + c];
+                    uint8_t* o = dst + (g.pack_skip_rows + y + r) * stride + (g.pack_skip_px + x + c) * bpp;
+                    if (format == GL_DEPTH_STENCIL) { // Z24S8 holds depth in bits 23:0, stencil above
+                        px_pack_ds(p & 0xffffffu, p >> 24, o);
+                        continue;
+                    }
                     constexpr float k = 1.0f / 255.0f;
                     float v[4] = {((p >> 16) & 0xffu) * k, ((p >> 8) & 0xffu) * k, (p & 0xffu) * k, (p >> 24) * k};
                     if (depth) v[0] = static_cast<float>((p & 0xffffffu) / 16777215.0);
                     // Components the base format lacks read as 0, alpha as 1 (GL 2.1 table 6.1)
-                    if (base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_DEPTH_COMPONENT)
+                    if (base == GL_LUMINANCE || base == GL_INTENSITY || depth_base(base))
                         v[1] = v[2] = 0.0f, v[3] = 1.0f;
                     else if (base == GL_LUMINANCE_ALPHA) v[1] = v[2] = 0.0f;
                     else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
                     else if (base == GL_RGB) v[3] = 1.0f;
-                    uint8_t* o = dst + (g.pack_skip_rows + y + r) * stride + (g.pack_skip_px + x + c) * bpp;
                     px_pack(format, type, v, o, true);
                 }
         }

@@ -165,7 +165,7 @@ bool remote_login_configured(abi::IoRing& ring) {
     bool disabled = false;
     for (int32_t i = 0; i < n && !disabled; ++i) {
         disabled = (i == 0 || buf[i - 1] == ' ') && starts_with(buf + i, "rshd.disable") &&
-                   (buf[i + 12] == '\0' || buf[i + 12] == ' ');
+                   (buf[i + 12] == '\0' || buf[i + 12] == ' ' || buf[i + 12] == '\n');
     }
     for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = '\0';
     return !disabled;

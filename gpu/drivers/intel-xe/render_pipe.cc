@@ -40,6 +40,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // beyond the register file the shader runs in software
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
+    c.samples_bits = 64;
 }
 
 P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
@@ -110,14 +111,21 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade) : d.r3d->empty_fs;
     if (!s.vs || !s.fs) return false;
     s.nrt = st.ncolor;
+    bool sized = false;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
+        s.blend[i] = st.blend[i];
+        // Unbound target: null surface (address 0), writes disabled
+        if (!st.color[i].valid()) {
+            s.rt[i] = HwSurf{}, s.blend[i].color_mask = 0, s.blend[i].enable = s.blend[i].logic = false;
+            continue;
+        }
         if (!before_gpu_write(d, st.color[i].mem)) return false;
         s.rt[i] = rt_surf(d, st.color[i]);
         s.rt_alpha_one[i] = P::fmt_info(st.color[i].fmt).comps < 4;
-        s.blend[i] = st.blend[i];
         s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
-        s.fb_width = i ? (st.color[i].width < s.fb_width ? st.color[i].width : s.fb_width) : st.color[i].width;
-        s.fb_height = i ? (st.color[i].height < s.fb_height ? st.color[i].height : s.fb_height) : st.color[i].height;
+        s.fb_width = sized && s.fb_width < st.color[i].width ? s.fb_width : st.color[i].width;
+        s.fb_height = sized && s.fb_height < st.color[i].height ? s.fb_height : st.color[i].height;
+        sized = true;
     }
     for (uint32_t k = 0; k < 4; ++k) s.blend_color[k] = st.blend_color[k];
     if (st.zs.valid()) {
@@ -128,7 +136,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, ds.front.writemask || ds.back.writemask,
                                         false, s.stencil))
             return false;
-        if (!st.ncolor) s.fb_width = st.zs.width, s.fb_height = st.zs.height;
+        if (!sized) s.fb_width = st.zs.width, s.fb_height = st.zs.height;
     }
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
     for (uint32_t stg = 0; stg < P::kStages; ++stg) {
@@ -191,9 +199,13 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     ++d.r3d->serial;
     bool ok = setup_draw(d, st, dr, *s) && scratch_ready(d, *s);
     Batch b;
+    XeQuery* q = st.count_samples ? d.r3d->query : nullptr;
+    if (q) s->count = true, s->count_begin = q->counted ? 0 : q->open.gtt, s->count_end = q->open.gtt + 8;
     ok = ok && emit_draw(d, b, *s) && render_submit(d, b);
+    if (ok && q) q->counted = true, q->open.seqno = d.rcs->seqno;
     if (ok)
-        for (uint32_t i = 0; i < st.ncolor; ++i) shadows_gpu_wrote(d, st.color[i].mem);
+        for (uint32_t i = 0; i < st.ncolor; ++i)
+            if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem);
     gpu::destroy(s);
     return ok;
 }
@@ -319,6 +331,7 @@ void render_hook(Device& d) {
     // linear surfaces take any multiple of the element size; every batch invalidates the read caches
     b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
     b.hw_blit_mono1bpp = mono_hook;
+    query_hook(d);
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
 }

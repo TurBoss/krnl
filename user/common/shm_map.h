@@ -140,26 +140,30 @@ private:
 
 // One live client mapping at a kernel-chosen VA, replaced when another id is requested.
 // Holding one mapping per client would pin every short-lived command's SHM object indefinitely.
+constexpr uint32_t kClientShmWindow = 65536u;
+
 struct ClientShmWindow {
-    uint32_t window = 4096; // bytes mapped, 0 = whole object
+    uint32_t window = kClientShmWindow; // bytes mapped at most, 0 = whole object
     uint32_t id = 0;
+    uint64_t bytes = 0; // mapped length, capped to the object size by the kernel
     uintptr_t va = 0;
 
     char* map(abi::IoRing& ring, uint32_t want, uint32_t offset = 0, uint32_t len = 0) {
-        const uint32_t limit = window ? window : 65536u;
-        if (!want || offset > limit || len > limit - offset) return nullptr;
+        if (!want) return nullptr;
         if (want != id) {
             if (id && shm_unmap(ring, id) != 0) return nullptr;
             id = 0;
-            va = shm_map(ring, want, window);
+            bytes = 0;
+            va = shm_map(ring, want, window, 0, &bytes);
             if (va == 0) return nullptr;
             id = want;
         }
+        if (offset > bytes || len > bytes - offset) return nullptr;
         return reinterpret_cast<char*>(va);
     }
 };
 
-template<uint32_t WindowBytes = 4096>
+template<uint32_t WindowBytes = kClientShmWindow>
 inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
     static ClientShmWindow w{WindowBytes};
     return w.map(ring, id, offset, len);

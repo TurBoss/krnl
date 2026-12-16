@@ -11,7 +11,7 @@ namespace gpu::shader::glsl {
 constexpr uint32_t kNone = 0xffffffffu;
 
 enum class Base : uint8_t { kError, kVoid, kBool, kInt, kFloat, kSampler, kStruct };
-enum class Samp : uint8_t { k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect };
+enum class Samp : uint8_t { k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow };
 
 struct Type {
     Base base = Base::kVoid;
@@ -224,6 +224,7 @@ enum class T : uint8_t {
     kBang, kTilde, kAmp, kPipe, kCaret, kShl, kShr, kInc, kDec,
     kAssign, kAddAssign, kSubAssign, kMulAssign, kDivAssign, kModAssign, kShlAssign, kShrAssign,
     kAndAssign, kOrAssign, kXorAssign,
+    kPragma, // #pragma debug / optimize: only allowed outside function definitions
     // keywords (classified after preprocessing)
     kAttribute, kConst, kUniform, kVarying, kCentroid, kInvariant, kBreak, kContinue, kDo, kFor, kWhile, kIf,
     kElse, kIn, kOut, kInout, kTrue, kFalse, kDiscard, kReturn, kStruct, kVoid, kPrecision, kLowp, kMediump,
@@ -256,7 +257,7 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 // Tokenizes builtin prelude text without directives.
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
-constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kNumExt = 2;
+constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kNumExt = 3;
 
 // Built-in functions
 enum class In : uint8_t {

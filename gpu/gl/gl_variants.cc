@@ -205,10 +205,17 @@ void ivtof(GLenum p, const GLint* in, GLfloat* out) {
 }
 } // namespace
 
-void glLightf(GLenum l, GLenum p, GLfloat v) { glLightfv(l, p, &v); }
-void glLighti(GLenum l, GLenum p, GLint v) { const GLfloat f = pf(v); glLightfv(l, p, &f); }
+// Scalar forms of vector parameters set the first component, the others zero (as Mesa)
+void glLightf(GLenum l, GLenum p, GLfloat v) {
+    const GLfloat f[4] = {v, 0.0f, 0.0f, 0.0f};
+    glLightfv(l, p, f);
+}
+void glLighti(GLenum l, GLenum p, GLint v) { glLightf(l, p, pf(v)); }
 void glLightiv(GLenum l, GLenum p, const GLint* v) { if (v) { GLfloat f[4]; ivtof(p, v, f); glLightfv(l, p, f); } }
-void glLightModelf(GLenum p, GLfloat v) { glLightModelfv(p, &v); }
+void glLightModelf(GLenum p, GLfloat v) {
+    const GLfloat f[4] = {v, 0.0f, 0.0f, 0.0f};
+    glLightModelfv(p, f);
+}
 void glLightModeliv(GLenum p, const GLint* v) { if (v) { GLfloat f[4]; ivtof(p, v, f); glLightModelfv(p, f); } }
 void glMateriali(GLenum face, GLenum p, GLint v) { glMaterialf(face, p, pf(v)); }
 void glMaterialiv(GLenum face, GLenum p, const GLint* v) {

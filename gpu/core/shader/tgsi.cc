@@ -42,6 +42,7 @@ const char* tex_name(TexTarget t) {
     case TexTarget::kShadow2D: return "SHADOW2D";
     case TexTarget::kShadowCube: return "SHADOWCUBE";
     case TexTarget::kShadow2DArray: return "SHADOW2D_ARRAY";
+    case TexTarget::kShadowRect: return "SHADOWRECT";
     }
     return "2D";
 }
