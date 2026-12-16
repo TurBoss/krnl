@@ -1252,7 +1252,7 @@ $(USER_DIR)/gpu_pipe.o: gpu/core/pipe.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_srv_pipe.o: gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/pipe_srv.h gpu/gpu-srv/draw2d.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/gpu_srv_pipe.o: gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/pipe_srv.h gpu/gpu-srv/draw2d.h gpu/drivers/common/tnl.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1323,6 +1323,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_cg.o \
 	$(USER_DIR)/fb_gcn_pipe.o \
 	$(USER_DIR)/fb_common_mode.o \
+	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
 	$(NVF_OBJS) \
 	$(NVT_OBJS) \
@@ -1383,7 +1384,7 @@ $(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) $(ABI_HDRS) user/common
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc gpu/drivers/matrox-mga/mmio.h gpu/drivers/matrox-mga/state.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -1457,6 +1458,10 @@ XE_EU_HDRS := gpu/drivers/intel-xe/eu/eu.h gpu/drivers/intel-xe/eu/gen.h gpu/dri
 	gpu/drivers/intel-xe/eu/isel.h gpu/core/shader/ir.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h
 
 $(USER_DIR)/fb_xe_eu_%.o: gpu/drivers/intel-xe/eu/%.cc $(XE_EU_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_common_tnl.o: gpu/drivers/common/tnl.cc gpu/drivers/common/tnl.h $(FB_DRV_H)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

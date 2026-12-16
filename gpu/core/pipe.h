@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/drm.h"
+#include "core/fixed.h"
 #include "core/shader/ir.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -343,6 +344,7 @@ struct State {
     const shader::Module* fs_ir = nullptr;
     Shader* gs = nullptr; // optional; constants and textures are stage kStageGs of cb / tex
     const shader::Module* gs_ir = nullptr;
+    const Fixed* ff = nullptr; // PipeLevel::kFixed: takes the place of the shaders
     EdgeFlags edge;
     VertexBuffer vb[kMaxVertexBuffers];
     Attrib attrib[kMaxAttribs];
