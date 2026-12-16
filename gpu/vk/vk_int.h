@@ -248,6 +248,8 @@ struct QueryPool {
     Vec<uint32_t> ids; // pipe query id per query (0: not created yet)
 };
 
+constexpr uint32_t kIdleQuery = 1; // pipe query id of the fence that gpu_idle waits for
+
 // Query ended in the current submission, result fetched after the stream
 struct PendingQuery {
     QueryPool* pool;
@@ -360,7 +362,7 @@ struct VkDevice_T {
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
     vki::Vec<vki::PendingQuery> queries;      // query results to fetch
-    uint32_t next_query = 1;                  // pipe query ids (per gpu-srv client)
+    uint32_t next_query = vki::kIdleQuery + 1; // pipe query ids (per gpu-srv client)
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };
 

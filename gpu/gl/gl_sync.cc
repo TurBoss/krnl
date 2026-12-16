@@ -88,12 +88,11 @@ void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei
 
 // Most work ends within a few polls; longer waits sleep between them, so other clients are served
 void glint::sync_finish() {
-    if (!ctx().glsl) return; // drivers without the pipe run synchronously
+    if (!ctx().glsl) return flush_cs(); // drivers without the pipe run synchronously
     query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kFinishQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence));
     query_cmd(abi::GpuCmdOp::kPipeQueryEnd, kFinishQuery);
     uint64_t v;
-    PollWait w;
-    while (query_poll(kFinishQuery, false, v) == QueryPoll::kPending) w.pause();
+    (void)query_poll(kFinishQuery, true, v);
 }
 
 // Earlier commands reach the server first but need not have completed

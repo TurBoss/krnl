@@ -41,8 +41,8 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   all draws, except in those outside of an open samples query.
 - It is checked when somebody waits for a fence or polls one, never by a timer. A lost fence counts as reached: OpenGL
   has no robustness status here that would tell the client.
-- The kernel ends a call to the server after 5 s. `glReadPixels` behind a longer draw returns without pixels; `glFinish`
-  and `glClientWaitSync` poll and are not limited.
+- The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers
+  or query results, so longer draws are fine. Deleting a shader behind one still waits in the server.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
 - The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
 - Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases

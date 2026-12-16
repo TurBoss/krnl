@@ -1058,7 +1058,7 @@ inline uint32_t query_bits(GLenum target) {
     if (target == GL_ANY_SAMPLES_PASSED) return 1u;
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
-// Result of an ended server query; kPending only without wait
+// Result of an ended server query; with wait it polls until there is one, kPending only without
 enum class QueryPoll : uint8_t { kPending, kReady, kLost };
 QueryPoll query_poll(uint32_t id, bool wait, uint64_t& v);
 void sleep_ms(uint32_t ms); // gl_drm.cc
@@ -1283,6 +1283,7 @@ public:
 private:
     static constexpr uint32_t kOff = 128u; // texels follow the request in the window
     uint32_t handle_, level_, x_, y_, w_, h_, words_, tile_w_ = 0, tile_h_ = 0, at_x_ = 0, at_y_ = 0;
+    uint32_t idle_at_ = 0; // submissions when the GPU was last idle
 };
 
 // Bulk submission: command stream space of at least want bytes (avail on return, nullptr without an upload
