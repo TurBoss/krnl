@@ -20,6 +20,10 @@
    `kAcpiTable` (`srv/devmgr/main.cc`), which match a `_HID` or `_CID`. An entry without an id is started on
    every machine with ACPI.
 
+On a Mac the steps 3 and 4 are left out: after them the network adapter behind Thunderbolt of a MacBook Air 2011 does
+not answer, for a reason not known yet. The tables and `/acpi/eval` work. Boot options: `acpi=on` runs them there as well,
+`acpi=tables` leaves them out on any machine.
+
 The PCI scan of devmgr happens when `/dev/drivers` is first read, as before.
 
 ## Files
