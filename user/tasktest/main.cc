@@ -284,6 +284,63 @@ bool exit_statuses() {
     return ok;
 }
 
+abi::IoRing g_signal_ring;
+volatile unsigned g_signals = 0;
+pid_t g_test; // the process that runs the tests
+[[noreturn]] void end_handler() {
+    g_signals = g_signals + 1u;
+    (void)usr::ring_call(g_signal_ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 0));
+    for (;;) {}
+}
+[[noreturn]] void on_signal(uintptr_t) { end_handler(); }
+[[noreturn]] void abort_in_handler(uintptr_t) { abort(); }
+
+bool set_handler(int sig, uintptr_t handler) {
+    return usr::ring_call(g_signal_ring, usr::make_sqe(abi::OpCode::kSigAction, static_cast<uint32_t>(sig), handler, 0, 0, 0)) == abi::kErrOk;
+}
+
+// A process may signal itself whatever its rights are, and no other one by that. abort() always ends it.
+bool signals_to_itself() {
+    struct Case {
+        const char* what;
+        int ended_by;
+        bool (*run)();
+    } constexpr kCases[] = {
+        {"abort", SIGABRT, [] { abort(); return false; }},
+        {"abort with SIG_IGN", SIGABRT, [] { if (set_handler(SIGABRT, abi::kSigIgn)) abort(); return false; }},
+        {"abort with a handler", SIGABRT, [] { if (set_handler(SIGABRT, reinterpret_cast<uintptr_t>(on_signal))) abort(); return false; }},
+        {"abort in a handler", SIGABRT, [] { (void)(set_handler(SIGABRT, reinterpret_cast<uintptr_t>(abort_in_handler)) && raise(SIGABRT)); return false; }},
+        {"raise", SIGTERM, [] { (void)raise(SIGTERM); return false; }},
+        {"kill of itself", SIGKILL, [] { (void)kill(getpid(), SIGKILL); return false; }},
+        {"raise with a handler", 0, [] {
+            if (!set_handler(SIGTERM, reinterpret_cast<uintptr_t>(on_signal))) return false;
+            for (unsigned i = 1; i <= 100; ++i) if (raise(SIGTERM) != 0 || g_signals != i) return false; // it has run by then
+            return set_handler(SIGTERM, abi::kSigIgn) && raise(SIGTERM) == 0 && g_signals == 100;
+        }},
+        {"without rights", SIGTERM, [] {
+            if (usr::ring_call(g_signal_ring, usr::make_sqe(abi::OpCode::kSetUid, 1000, 0, 0, 1000, 0)) < 0) return false;
+            errno = 0;
+            if (kill(g_test, SIGTERM) != -1 || errno != EPERM) return false;
+            (void)raise(SIGTERM);
+            return false;
+        }},
+    };
+    usr::ring_init(g_signal_ring);
+    g_test = getpid();
+    bool ok = true;
+    for (const Case& c : kCases) {
+        const pid_t pid = fork();
+        if (pid == 0) _exit(c.run() ? 0 : 1);
+        int st = -1;
+        const bool good = waitpid(pid, &st, 0) == pid &&
+                          (c.ended_by ? WIFSIGNALED(st) && WTERMSIG(st) == c.ended_by : WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        if (!good) printf("[tasktest] %s: pid %d status 0x%x errno=%d FAILED\n", c.what, static_cast<int>(pid), static_cast<unsigned>(st), errno);
+        ok = ok && good;
+    }
+    printf("[tasktest] signals to itself %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // A lazy timeout ends a wait while some CPU has work.
 bool lazy_wait_ends() {
     const pid_t waiter = fork();
@@ -365,6 +422,6 @@ extern "C" int main(int argc, char** argv) {
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
     const bool exact = short_sleeps(), lazy = lazy_wait_ends();
-    const bool own = own_timeouts(), statuses = exit_statuses();
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses ? 0 : 1;
+    const bool own = own_timeouts(), statuses = exit_statuses(), itself = signals_to_itself();
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses && itself ? 0 : 1;
 }

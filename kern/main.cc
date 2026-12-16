@@ -7777,12 +7777,16 @@ void leave_signal(Task& t) {
     t.in_signal = false;
 }
 
-int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
+int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle, sig = sqe.op_flags;
-    if (target_id == 0 || target_id == caller->id || sig == 0 || sig > 31) {
-        return abi::kErrInval;
-    }
+    if (target_id == 0 || sig == 0 || sig > 31) return abi::kErrInval;
     Task* found = find_task_by_id(target_id);
+    if (found == caller) { // a handler runs when the system call returns
+        const hal::VirtAddr handler = sig == abi::kSigKill ? abi::kSigDfl : process_of(caller).sig_handlers[sig];
+        if (handler == abi::kSigDfl) deliver_signal(caller->slot, sig), *should_resched = !caller->runnable();
+        else if (handler != abi::kSigIgn) caller->pending_sig_mask |= 1u << sig;
+        return abi::kErrOk;
+    }
     if (found && found->pid == caller->pid) { // another thread of the same process
         if (!found->ending) deliver_signal(found->slot, sig);
         return abi::kErrOk;
@@ -9538,7 +9542,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             *should_resched = true;
             return abi::kErrOk;
         case abi::OpCode::kSignal:
-            return handle_signal(t, sqe);
+            return handle_signal(t, sqe, should_resched);
         case abi::OpCode::kProtect:
             return handle_protect(t, sqe);
         case abi::OpCode::kThreadSpawn:
