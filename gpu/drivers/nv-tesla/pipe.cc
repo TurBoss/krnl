@@ -305,8 +305,13 @@ const P::Blend* common_blend(const P::State& st) {
 }
 
 uint32_t tex_slices(const P::Texture& t, uint32_t l) { return t.target == abi::PipeTexTarget::k3D ? mip(t.depth, l) : 1; }
-// Images per level in the linear copy: the six faces of a cube map, else the 3D slices
-uint32_t tex_layers(const P::Texture& t) { return t.target == abi::PipeTexTarget::kCube ? P::view_layers(t) : 1; }
+bool tex_array(const P::Texture& t) {
+    return t.target == abi::PipeTexTarget::k1DArray || t.target == abi::PipeTexTarget::k2DArray;
+}
+// Images per level in the linear copy: the six faces of a cube map or the array layers of the view, else the 3D slices
+uint32_t tex_layers(const P::Texture& t) {
+    return t.target == abi::PipeTexTarget::kCube || tex_array(t) ? P::view_layers(t) : 1;
+}
 // Offset of level l of the view's first layer
 uint64_t tex_off(const P::Texture& t, uint32_t l) {
     return P::linear_offset(t, l, t.target == abi::PipeTexTarget::k3D ? 0 : t.first_layer);
@@ -314,7 +319,7 @@ uint64_t tex_off(const P::Texture& t, uint32_t l) {
 
 // Level sampled: the base level, unless the sampler would reach smaller levels.
 // copy: the draw samples a block-linear copy of levels [level, level + levels) (mip_chain), for mip chains,
-// 1D, 3D and cube textures (pitch TICs are TWO_D_NO_MIPMAP only, Mesa nv50_create_texture_view), depth
+// 1D, 3D, cube and array textures (pitch TICs are TWO_D_NO_MIPMAP only, Mesa nv50_create_texture_view), depth
 // textures and for levels a linear TIC cannot address (pitch not a multiple of 64 bytes, base not 256-byte aligned).
 bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t& levels, bool& copy) {
     const P::Texture& t = tb.tex;
@@ -327,10 +332,13 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
                uint64_t{t.width} * fi.bytes <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 15);
     }
     const bool d1 = t.target == abi::PipeTexTarget::k1D, d3 = t.target == abi::PipeTexTarget::k3D;
-    const bool cube = t.target == abi::PipeTexTarget::kCube;
-    if (!d1 && !d3 && !cube && t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect)
+    const bool cube = t.target == abi::PipeTexTarget::kCube, array = tex_array(t);
+    if (!d1 && !d3 && !cube && !array && t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect)
         return false;
     if (cube && P::view_layers(t) != 6) return false;
+    // layers in TIC 5 DEPTH; nv50_screen reports 512 and the shaders clamp the layer to 511
+    if (array && (!P::view_layers(t) || P::view_layers(t) > 512 || t.first_layer + P::view_layers(t) > t.depth))
+        return false;
     level = t.base_level, levels = 1;
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
     if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return false;
@@ -347,7 +355,8 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     // TIC 5 holds 16-bit height and depth
     if (end > t.mem.size || lw > 8192 || lh > 8192 || tex_slices(t, level) > 2048) return false;
     // Mesa nv50_miptree_init_layout_linear aligns sampled pitch to 64 bytes
-    copy = levels > 1 || d1 || d3 || cube || depth || (pitch & 63) || ((d.scanout_vram + t.mem.vram + off) & 0xff);
+    copy = levels > 1 || d1 || d3 || cube || array || depth || (pitch & 63) ||
+           ((d.scanout_vram + t.mem.vram + off) & 0xff);
     return !copy || !(fi.bytes & (fi.bytes - 1) || fi.bytes > 16);
 }
 
@@ -770,22 +779,25 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w)
     w[6] = w[7] = 0;
 }
 
-// TIC of a block-linear mip chain copy: ONE_D, TWO_D, THREE_D or CUBEMAP, GOB height and depth 1, header v2 with
-// the level range (Mesa nv50_tex.c). RECT is TWO_D_NO_MIPMAP sampled with unnormalized coordinates; a cube
-// map's depth field counts cubes (array size / 6), its faces are the copy's layers.
+// TIC of a block-linear mip chain copy: ONE_D, TWO_D, THREE_D, CUBEMAP, ONE_D_ARRAY or TWO_D_ARRAY, GOB height and
+// depth 1, header v2 with the level range (Mesa nv50_tex.c). RECT is TWO_D_NO_MIPMAP sampled with unnormalized
+// coordinates; the depth field counts cubes (array size / 6) or array layers, which are the copy's layers.
 void make_tic_chain(const Device& d, const P::Texture& t, const TexMip& m, uint32_t* w) {
     const uint64_t va = tex_mip_va(m);
     const uint32_t last = m.levels - 1;
-    // G80_TIC_2_TEXTURE_TYPE_ONE_D 0, TWO_D 0x4000, THREE_D 0x8000, CUBEMAP 0xc000, TWO_D_NO_MIPMAP 0x1c000
-    const uint32_t type = t.target == abi::PipeTexTarget::k1D ? 0u : t.target == abi::PipeTexTarget::k3D ? 0x8000u
-                        : t.target == abi::PipeTexTarget::kCube ? 0xc000u
-                        : t.target == abi::PipeTexTarget::kRect ? 0x1c000u : 0x4000u;
+    // G80_TIC_2_TEXTURE_TYPE_ONE_D 0, TWO_D 0x4000, THREE_D 0x8000, CUBEMAP 0xc000, ONE_D_ARRAY 0x10000,
+    // TWO_D_ARRAY 0x14000, TWO_D_NO_MIPMAP 0x1c000 (g80_texture.xml.h)
+    using T = abi::PipeTexTarget;
+    const uint32_t type = t.target == T::k1D ? 0u : t.target == T::k3D ? 0x8000u : t.target == T::kCube ? 0xc000u
+                        : t.target == T::k1DArray ? 0x10000u : t.target == T::k2DArray ? 0x14000u
+                        : t.target == T::kRect ? 0x1c000u : 0x4000u;
+    const uint32_t depth = t.target == T::kCube ? m.layers / 6 : tex_array(t) ? m.layers : m.d;
     w[0] = nv::g80::tic_format(t);
     w[1] = lo(va);
     w[2] = 0x40001000u | type | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va) | nv::g80::tic2_srgb(t.fmt);
     w[3] = 0x00300000u;
     w[4] = 0x80000000u | m.w;
-    w[5] = last << 28 | (m.layers > 1 ? m.layers / 6 : m.d) << 16 | m.h;
+    w[5] = last << 28 | depth << 16 | m.h;
     w[6] = 0x03000000u;
     w[7] = d.chip->cls_3d > 0x5097 ? last << 4 : 0u;
 }
