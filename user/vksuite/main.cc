@@ -358,7 +358,7 @@ void quad(Vtx* v, float x0, float y0, float x1, float y1, float r, float g, floa
 
 // Shared objects of the drawing tests
 struct Common {
-    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs;
+    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs;
     VkPipelineLayout push_layout;
     Buf vb; // up to 64 quads
 };
@@ -926,6 +926,135 @@ void test_texture() {
     free_image(tex);
 }
 
+// Layer views of a 4-layer image, an array view of a 2D image and an unnormalized sampler.
+void test_image_views() {
+    g_test = "image-views";
+    Img arr;
+    arr.fmt = kColorFmt, arr.w = arr.h = 2;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D, ci.format = kColorFmt, ci.extent = {2, 2, 1}, ci.mipLevels = 1, ci.arrayLayers = 4;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!check_vk(vkCreateImage(C.dev, &ci, nullptr, &arr.img), "vkCreateImage 4 layers")) return;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(C.dev, arr.img, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size, mai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    vkAllocateMemory(C.dev, &mai, nullptr, &arr.mem);
+    vkBindImageMemory(C.dev, arr.img, arr.mem, 0);
+    const float cols[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 0, 1}};
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = 0, b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = arr.img, b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 4};
+    begin();
+    vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    for (uint32_t l = 0; l < 4; ++l) {
+        VkClearColorValue cv;
+        memcpy(cv.float32, cols[l], sizeof(cv.float32));
+        const VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, l, 1};
+        vkCmdClearColorImage(C.cmd, arr.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &r);
+    }
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    submit();
+    Img chk = make_checker();
+    VkImageView views[3]{};
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.format = kColorFmt;
+    vi.image = arr.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 3, 1};
+    check_vk(vkCreateImageView(C.dev, &vi, nullptr, &views[0]), "2D view of layer 3");
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2, 2};
+    check_vk(vkCreateImageView(C.dev, &vi, nullptr, &views[1]), "array view of layers 2-3");
+    vi.image = chk.img, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    check_vk(vkCreateImageView(C.dev, &vi, nullptr, &views[2]), "array view of a 2D image");
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST, sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler smp[2]{};
+    check_vk(vkCreateSampler(C.dev, &sci, nullptr, &smp[0]), "vkCreateSampler");
+    sci.unnormalizedCoordinates = VK_TRUE;
+    check_vk(vkCreateSampler(C.dev, &sci, nullptr, &smp[1]), "vkCreateSampler unnormalized");
+    const VkDescriptorSetLayoutBinding lb{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 1, lci.pBindings = &lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 4, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    const VkDescriptorSetLayout dsls[4] = {dsl, dsl, dsl, dsl};
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 4, sai.pSetLayouts = dsls;
+    VkDescriptorSet sets[4]{};
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, sets), "vkAllocateDescriptorSets");
+    const VkDescriptorImageInfo ii[4] = {{smp[0], views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                         {smp[0], views[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                         {smp[0], views[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                         {smp[1], chk.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkWriteDescriptorSet w[4]{};
+    for (int i = 0; i < 4; ++i) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, w[i].dstSet = sets[i], w[i].dstBinding = 1;
+        w[i].descriptorCount = 1, w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w[i].pImageInfo = &ii[i];
+    }
+    vkUpdateDescriptorSets(C.dev, 4, w, 0, nullptr);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.tex_vs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
+    const VkShaderModule fs[4] = {G.tex_fs, G.arr_fs, G.arr_fs, G.unorm_fs};
+    const char* names[4] = {"2D view of an array layer", "array view of two layers", "array view of a 2D image",
+                            "unnormalized sampler"};
+    const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+    for (int i = 0; i < 4; ++i) {
+        pd.fs = fs[i];
+        VkPipeline p = make_pipeline(pd);
+        memcpy(G.vb.map, pos, sizeof(pos));
+        begin();
+        const VkClearValue cc = clear_color(0, 0, 0, 0);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[i], 0, nullptr);
+        bind_vb();
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        if (i < 2) {
+            g_test = names[i];
+            const float* c = cols[i ? 2 : 3];
+            const Rgba want{static_cast<uint8_t>(c[0] * 255), static_cast<uint8_t>(c[1] * 255), static_cast<uint8_t>(c[2] * 255), 255};
+            expect_px(px, W, 4, 4, want);
+            expect_px(px, W, 28, 28, want);
+        } else {
+            check_quadrants(px, names[i]);
+            // texel coordinate 0.78 stays in texel 0, normalized it would be texel 1
+            if (i == 3) expect_px(px, W, 12, 4, {255, 0, 0, 255}), expect_px(px, W, 12, 28, {0, 0, 255, 255});
+        }
+        vkDestroyPipeline(C.dev, p, nullptr);
+    }
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    for (VkSampler x : smp) vkDestroySampler(C.dev, x, nullptr);
+    for (VkImageView v : views) vkDestroyImageView(C.dev, v, nullptr);
+    free_image(chk);
+    free_image(arr);
+}
+
 void test_blit() {
     g_test = "blit";
     Img tex = make_checker();
@@ -1411,6 +1540,7 @@ bool init() {
     G.color_vs = MODULE(kSpv_color_vert), G.color_fs = MODULE(kSpv_color_frag), G.ubo_fs = MODULE(kSpv_ubo_frag);
     G.tex_vs = MODULE(kSpv_tex_vert), G.tex_fs = MODULE(kSpv_tex_frag), G.sep_fs = MODULE(kSpv_separate_frag);
     G.mrt_fs = MODULE(kSpv_mrt_frag), G.spec_fs = MODULE(kSpv_spec_frag);
+    G.arr_fs = MODULE(kSpv_arr_frag), G.unorm_fs = MODULE(kSpv_unorm_frag);
     const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushBlock)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
@@ -1422,7 +1552,8 @@ bool init() {
 void shutdown() {
     free_buffer(G.vb);
     vkDestroyPipelineLayout(C.dev, G.push_layout, nullptr);
-    const VkShaderModule mods[8] = {G.color_vs, G.color_fs, G.ubo_fs, G.tex_vs, G.tex_fs, G.sep_fs, G.mrt_fs, G.spec_fs};
+    const VkShaderModule mods[10] = {G.color_vs, G.color_fs, G.ubo_fs,  G.tex_vs, G.tex_fs,
+                                     G.sep_fs,   G.mrt_fs,   G.spec_fs, G.arr_fs, G.unorm_fs};
     for (VkShaderModule m : mods)
         vkDestroyShaderModule(C.dev, m, nullptr);
     vkDestroyFence(C.dev, C.fence, nullptr);
@@ -1452,6 +1583,7 @@ extern "C" int main() { // krnl libc entry
         test_depth_clear_copy();
         test_ubo_dynamic();
         test_texture();
+        test_image_views();
         test_blit();
         test_clear_attachments();
         test_indirect_indexed();

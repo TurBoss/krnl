@@ -598,27 +598,31 @@ struct Exec {
             else if (t.sampler_set != gpu::shader::kNoBinding)
                 if (const Descriptor* sd = find_desc(t.sampler_set, t.sampler_binding, t.sampler_index, nullptr, nullptr)) s = sd->sampler;
             uint32_t h = abi::kPipeNone, target = static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz = 0, base = 0, maxl = 0;
+            uint32_t first = 0, layers = 0;
             swz = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | uint32_t{abi::kPipeSwzA} << 24;
             if (t.kind == gpu::shader::TexKind::kTexelBuffer) {
                 // texel buffers are read as a 1D texture copy of the view's range
                 target = static_cast<uint32_t>(abi::PipeTexTarget::k1D);
                 if (ds && ds->texel) h = texel_texture(*ds->texel);
                 if (!h) h = abi::kPipeNone;
-            } else if (v && v->image->gem && !v->image->swapchain && view_target(v->type) == v->image->target) {
-                // views must match the image's dimensionality and cover its layers: kPipeSetTexture has no layer range
-                h = v->image->gem, target = static_cast<uint32_t>(v->image->target);
+            } else if (v && v->image->gem && !v->image->swapchain) {
+                const abi::PipeTexTarget vt = view_target(v->type);
+                h = v->image->gem, target = static_cast<uint32_t>(vt);
                 swz = v->swz[0] | v->swz[1] << 8 | v->swz[2] << 16 | uint32_t{v->swz[3]} << 24;
                 base = v->range.baseMipLevel, maxl = base + v->range.levelCount - 1u;
+                if (vt != abi::PipeTexTarget::k3D) first = v->range.baseArrayLayer, layers = v->range.layerCount;
                 // storage images read whole texels without the component mapping
                 if (t.kind == gpu::shader::TexKind::kStorageImage) {
                     const uint8_t* fs = format_info(v->format).swz;
                     swz = fs[0] | fs[1] << 8 | fs[2] << 16 | uint32_t{fs[3]} << 24;
                     maxl = base;
-                    if (v->image->target == abi::PipeTexTarget::kCube || v->image->target == abi::PipeTexTarget::kCubeArray)
-                        h = abi::kPipeNone; // the shader expects the faces as a 2D array
+                    // the shader addresses cube faces as 2D array layers
+                    if (vt == abi::PipeTexTarget::kCube || vt == abi::PipeTexTarget::kCubeArray)
+                        target = static_cast<uint32_t>(abi::PipeTexTarget::k2DArray);
                 }
             }
-            const uint32_t tw[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 8), stage, t.unit, h, target, swz, base, maxl};
+            const uint32_t tw[10] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 10), stage, t.unit, h, target, swz, base, maxl,
+                                     first, layers};
             emit(tw);
             VkSamplerCreateInfo sc{};
             if (s) sc = s->ci;
@@ -627,14 +631,15 @@ struct Exec {
             if (sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK) border[3] = 1;
             if (sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE)
                 border[0] = border[1] = border[2] = border[3] = 1;
-            const uint32_t sw[18] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 18), stage, t.unit,
+            const uint32_t sw[19] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 19), stage, t.unit,
                                      static_cast<uint32_t>(sc.addressModeU), static_cast<uint32_t>(sc.addressModeV),
                                      static_cast<uint32_t>(sc.addressModeW), sc.minFilter == VK_FILTER_LINEAR ? 1u : 0u,
                                      sc.magFilter == VK_FILTER_LINEAR ? 1u : 0u,
                                      sc.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? 2u : 1u, f32_bits(sc.mipLodBias),
                                      f32_bits(sc.minLod), f32_bits(sc.maxLod), 1u,
                                      sc.compareEnable ? static_cast<uint32_t>(sc.compareOp) & 7u : abi::kPipeNone,
-                                     f32_bits(border[0]), f32_bits(border[1]), f32_bits(border[2]), f32_bits(border[3])};
+                                     f32_bits(border[0]), f32_bits(border[1]), f32_bits(border[2]), f32_bits(border[3]),
+                                     sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u};
             emit(sw);
         }
     }
