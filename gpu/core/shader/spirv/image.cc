@@ -52,14 +52,16 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
         case Dim1D: tgt = arr ? TexTarget::k1DArray : TexTarget::k1D; break;
         case Dim2D: tgt = arr ? TexTarget::k2DArray : TexTarget::k2D; break;
         case Dim3D: if (arr) return fail("arrayed 3D image"); tgt = TexTarget::k3D; break;
-        case DimCube: tgt = TexTarget::k2DArray; break;
+        case DimCube:
+            if (arr && !opt_.cube_arrays) return fail("cube map arrays not supported by the device");
+            tgt = TexTarget::k2DArray;
+            break;
         default: return fail("unsupported storage image dimension", it->dim);
         }
     }
     if (kind == TexKind::kSampled) switch (it->dim) {
     case 0:
-        if (shadow && arr) return fail("shadow 1D array textures unsupported");
-        tgt = shadow ? TexTarget::kShadow1D : arr ? TexTarget::k1DArray : TexTarget::k1D;
+        tgt = shadow ? (arr ? TexTarget::kShadow1DArray : TexTarget::kShadow1D) : arr ? TexTarget::k1DArray : TexTarget::k1D;
         break;
     case 1: tgt = shadow ? (arr ? TexTarget::kShadow2DArray : TexTarget::kShadow2D) : arr ? TexTarget::k2DArray : TexTarget::k2D; break;
     case 2:
@@ -67,6 +69,7 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
         tgt = TexTarget::k3D;
         break;
     case 3:
+        if (arr && !opt_.cube_arrays) return fail("cube map arrays not supported by the device");
         if (shadow && arr) return fail("shadow cube array textures unsupported");
         tgt = shadow ? TexTarget::kShadowCube : arr ? TexTarget::kCubeArray : TexTarget::kCube;
         break;
@@ -146,7 +149,7 @@ bool Front::image_inst(const In& in) {
     const Type* rt = ty(rtype);
     if (!rt) return false;
     const bool dref = op == OpImageSampleDrefImplicitLod || op == OpImageSampleDrefExplicitLod ||
-                      op == OpImageSampleProjDrefImplicitLod || op == OpImageSampleProjDrefExplicitLod;
+                      op == OpImageSampleProjDrefImplicitLod || op == OpImageSampleProjDrefExplicitLod || op == OpImageDrefGather;
     // Dynamically indexed descriptor arrays: one unit per element, selected by comparing the index.
     TexTarget tgt;
     const Type* it;
@@ -211,6 +214,46 @@ bool Front::image_inst(const In& in) {
     const Type* ct = val_type(in[4]);
     if (!ct || ct->slots != 1) return fail("bad texture coordinate");
     const Src coord = vsrc(in[4]);
+    if (op == OpImageQueryLod) {
+        if (m_.stage != Stage::kFragment) return fail("OpImageQueryLod outside a fragment shader");
+        const uint8_t nq = static_cast<uint8_t>(it->dim == DimCube ? 3 : dims);
+        if (ct->scalar != kTFloat || ct->comps < nq) return fail("bad lod query coordinate");
+        const uint32_t c = temp(), t = temp();
+        emit(Op::kMov, rdst(c), imm_f(0.0f));
+        emit(Op::kMov, rdst(c, mask_n(nq)), coord);
+        tex(Op::kLodq, rdst(t), rsrc(c));
+        set_src(rid, rtype, rsrc(t));
+        return ok();
+    }
+    if (op == OpImageGather || op == OpImageDrefGather) {
+        if (it->dim != Dim2D && it->dim != DimCube) return fail("gather from an image that is not 2D or cube");
+        if (in.wc < 6) return fail("short instruction", op);
+        uint32_t cmp = 0;
+        Src gref;
+        if (op == OpImageGather) {
+            if (!const_u32(in[5], cmp) || cmp > 3) return fail("gather component is not a constant 0..3");
+        } else {
+            gref = comp(vsrc(in[5]), 0);
+        }
+        const uint32_t gmask = in.wc > 6 ? in[6] : 0;
+        if (gmask & ~static_cast<uint32_t>(ImConstOffset)) return fail("unsupported gather operand", gmask);
+        if (ct->scalar != kTFloat || ct->comps < ncoord) return fail("bad gather coordinate");
+        const uint32_t c = temp();
+        emit(Op::kMov, rdst(c, mask_n(ncoord)), coord);
+        if (dref) emit(Op::kMov, rdst(c, static_cast<uint8_t>(1u << ncoord)), gref);
+        if ((gmask & ImConstOffset) && spatial) {
+            if (in.wc < 8) return fail("missing image operand");
+            // Texel offsets in units of the base level
+            const uint32_t sz = temp();
+            tex(Op::kTxs, rdst(sz), imm_s(0));
+            const Src inv = op1(Op::kRcp, 4, op1(Op::kI2F, 4, rsrc(sz)));
+            emit(Op::kAdd, rdst(c, mask_n(spatial)), rsrc(c), op2(Op::kMul, spatial, op1(Op::kI2F, spatial, vsrc(in[7])), inv));
+        }
+        const uint32_t t = temp();
+        tex(Op::kTg4, rdst(t), rsrc(c), imm_s(cmp));
+        set_src(rid, rtype, rsrc(t));
+        return ok();
+    }
     uint32_t base = 5;
     Src ref;
     if (dref) {

@@ -399,6 +399,7 @@ constexpr uint32_t kPipeFeatInstancing   = 1u << 13;
 constexpr uint32_t kPipeFeatIndepBlend   = 1u << 14; // per render target blend state
 constexpr uint32_t kPipeFeatDepthClamp   = 1u << 15;
 constexpr uint32_t kPipeFeatShadow       = 1u << 16; // depth compare sampling
+constexpr uint32_t kPipeFeatTexCubeArray = 1u << 17; // cube map arrays
 constexpr uint32_t kPipeFeatDepthFloat   = 1u << 24; // kZ32Float and kZ32FloatS8X24Uint
 constexpr uint32_t kPipeFeatSrgb         = 1u << 25; // sRGB formats filter, blend and render in linear space
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats

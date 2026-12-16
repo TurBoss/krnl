@@ -393,7 +393,7 @@ void vgpu_pipe_caps(FbDev* /*self*/, abi::PipeCaps& caps) {
                     abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                     abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube |
                     abi::kPipeFeatTexArray | abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend |
-                    abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+                    abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow | abi::kPipeFeatTexCubeArray;
     caps.max_tex_size   = 4096u;
     caps.max_tex3d_size = 512u;
     caps.max_cube_size  = 4096u;

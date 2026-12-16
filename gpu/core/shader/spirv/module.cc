@@ -234,6 +234,8 @@ bool Front::pass_a() {
             bool known = false;
             for (uint32_t c : kCaps) known |= c == in[1];
             if (!known) return fail("unsupported capability", in[1]);
+            if (!opt_.cube_arrays && (in[1] == CapImageCubeArray || in[1] == CapSampledCubeArray))
+                return fail("cube map arrays not supported by the device", in[1]);
             break;
         }
         case OpExtension: {

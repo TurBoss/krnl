@@ -56,7 +56,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     VkPhysicalDeviceFeatures s{};
     s.robustBufferAccess = VK_TRUE; // gpu-srv bounds every access to the bound ranges
     s.fullDrawIndexUint32 = VK_TRUE;
-    s.imageCubeArray = (f & abi::kPipeFeatTexCube) && (f & abi::kPipeFeatTexArray) ? VK_TRUE : VK_FALSE;
+    s.imageCubeArray = (f & abi::kPipeFeatTexCubeArray) ? VK_TRUE : VK_FALSE;
     s.independentBlend = (f & abi::kPipeFeatIndepBlend) ? VK_TRUE : VK_FALSE;
     s.logicOp = VK_TRUE;
     s.multiDrawIndirect = VK_TRUE;

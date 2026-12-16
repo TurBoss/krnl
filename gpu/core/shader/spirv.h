@@ -106,6 +106,7 @@ struct SpirvOptions {
     const void* spec_data = nullptr;
     size_t spec_size = 0;
     const SpirvResolver* resolver = nullptr;
+    bool cube_arrays = true; // the device has cube map arrays (Vulkan imageCubeArray)
 };
 
 struct SpirvError {
