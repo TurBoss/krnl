@@ -290,9 +290,11 @@ bool pitch_aligned(const Device& d, const P::Surface& s) { return !(s.pitch & 63
 uint64_t native_slice_va(const Device& d, const P::Surface& s);
 
 // Pitch targets of 4-byte formats: the colour copies hold raw texels of 4 bytes. Other pitches draw into a copy
-// (acquire). Native 3D slices are drawn in place in any format.
+// (acquire). Native 3D slices are drawn in place up to 8-byte texels: the ROP traps on 16-byte formats in the
+// BLOCKLINEAR view (measured on G86; envytools g80-surface: they need storage type 0x74 BLOCKLINEAR_128).
 bool colour_ok(const Device& d, const P::Surface& s) {
-    if (!nv::g80::rt_fmt(s.fmt) || (s.pitch && P::fmt_info(s.fmt).bytes != 4)) return no(d, "colour target format", ev(s.fmt));
+    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
+    if (!nv::g80::rt_fmt(s.fmt) || (s.pitch ? bytes != 4 : bytes > 8)) return no(d, "colour target format", ev(s.fmt));
     if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
     return pitch_surf_ok(d, s) || no(d, "colour target pitch");
 }
