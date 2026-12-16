@@ -230,6 +230,7 @@ constexpr uint32_t  kCtxSpiPsInputEna           = 0x286CCu;
 constexpr uint32_t  kCtxSpiPsInputAddr          = 0x286D0u;
 constexpr uint32_t  kCtxSpiPsInControl          = 0x286D8u;
 constexpr uint32_t  kCtxSpiBarycCntl            = 0x286E0u;
+constexpr uint32_t  kCtxSpiTmpringSize          = 0x286E8u; // WAVES [11:0], WAVESIZE [24:12] in 1 KiB units
 constexpr uint32_t  kCtxSpiShaderPosFormat      = 0x2870Cu;
 constexpr uint32_t  kCtxSpiShaderZFormat        = 0x28710u;
 constexpr uint32_t  kCtxSpiShaderColFormat      = 0x28714u;
@@ -606,6 +607,9 @@ struct GcnDev {
     gpu::RangeHeap* pipe_heap = nullptr;
     gpu::Vec<GcnPipeShader*> pipe_shaders; // live pipe shaders, least recently drawn evicted first
     uint32_t     draw_serial = 0u;
+    // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
+    uint64_t     scratch_off = 0u;
+    uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
@@ -894,6 +898,8 @@ struct GcnPipeShader {
     bool     resident = false;
     bool     code_tail = false; // resident in the tail pool, else in vram_take memory
     uint32_t last_use = 0u;    // draw serial
+    bool     uses_scratch = false;     // SCRATCH_EN: spills and temp arrays in the scratch ring
+    uint32_t scratch_lane_bytes = 0u;  // per invocation
     uint32_t num_vgprs = 0u;
     uint32_t num_sgprs = 0u;
     uint32_t num_params = 0u; // VS: exported PARAM count; FS: interpolated input count

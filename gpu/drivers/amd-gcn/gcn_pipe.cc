@@ -99,9 +99,42 @@ bool code_resident(GcnDev* d, GcnPipeShader* sh, const GcnPipeShader* keep) {
     return true;
 }
 
-// gpu-srv is out of video memory: evicted shaders give theirs back
+// Scratch ring for lane_bytes per invocation: WAVESIZE as Mesa's ac_compute_scratch_wavesize (1 KiB units, odd),
+// WAVES as many as video memory gives up to 32 per CU of the largest GFX6-8 parts, at least Mesa's 32
+constexpr uint32_t kScratchMaxWaves = 32u * 64u, kScratchMinWaves = 32u;
+// Runs before the draw's shaders are made resident: any shader outside the tail pool may go
+bool scratch_ring(GcnDev* d, uint32_t lane_bytes) {
+    const uint64_t wave = ((uint64_t{lane_bytes} * 64u + 1023u) & ~uint64_t{1023}) | 1024u;
+    if (wave > 0x1FFFu * 1024u || !d->base.vram_take) return false;
+    if (d->scratch_waves && d->scratch_wave_bytes >= wave) return true;
+    if (d->scratch_waves) { // WAVESIZE only changes while the ring is idle
+        if (d->ring_ready) gcn_wait_idle(&d->base);
+        if (d->base.vram_give) d->base.vram_give(&d->base, d->scratch_off, uint64_t{d->scratch_waves} * d->scratch_wave_bytes);
+        d->scratch_waves = d->scratch_wave_bytes = 0u;
+    }
+    uint32_t waves = kScratchMaxWaves;
+    while (waves > kScratchMinWaves && waves * wave > d->base.vram_bytes / 4u) waves /= 2u; // a quarter at most
+    for (;;) {
+        uint64_t off = 0;
+        if (d->base.vram_take(&d->base, waves * wave, 256u, off)) {
+            d->scratch_off = off, d->scratch_waves = waves, d->scratch_wave_bytes = static_cast<uint32_t>(wave);
+            return true;
+        }
+        if (waves > kScratchMinWaves) waves /= 2u;
+        else if (!code_evict(d, nullptr, nullptr, false)) return false;
+    }
+}
+
+// gpu-srv is out of video memory: the scratch ring goes first, then evicted shaders give theirs back
 bool gcn_vram_reclaim(FbDev* self) {
-    return code_evict(gcn_dev(self), nullptr, nullptr, false);
+    GcnDev* d = gcn_dev(self);
+    if (d->scratch_waves) {
+        if (d->ring_ready) gcn_wait_idle(self);
+        if (d->base.vram_give) d->base.vram_give(self, d->scratch_off, uint64_t{d->scratch_waves} * d->scratch_wave_bytes);
+        d->scratch_waves = d->scratch_wave_bytes = 0u;
+        return true;
+    }
+    return code_evict(d, nullptr, nullptr, false);
 }
 
 // --- Format translation helpers ---
@@ -440,6 +473,11 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
 
     const GcnPipeShader* vs = gcn_sh(st.vs);
     const GcnPipeShader* fs = gcn_sh(st.fs);
+    // SPI_TMPRING_SIZE WAVESIZE: 13 bits of 1 KiB per wave
+    auto too_big = [](const GcnPipeShader* sh) {
+        return sh->uses_scratch && uint64_t{sh->scratch_lane_bytes} * 64u > 0x1FFFu * 1024u - 1024u;
+    };
+    if (too_big(vs) || too_big(fs)) return no(d, "scratch space", too_big(vs) ? vs->scratch_lane_bytes : fs->scratch_lane_bytes);
     if ((st.rs.clip_mask & ~uint32_t(vs->clip_dist_mask)) != 0u) return no(d, "clip planes", st.rs.clip_mask);
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         if (!st.color[i].valid()) continue;
@@ -495,6 +533,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     GcnPipeShader* vs = gcn_sh(st.vs);
     GcnPipeShader* fs = gcn_sh(st.fs);
     ++d->draw_serial;
+    if (vs->uses_scratch || fs->uses_scratch) {
+        const uint32_t lane = vs->scratch_lane_bytes > fs->scratch_lane_bytes ? vs->scratch_lane_bytes : fs->scratch_lane_bytes;
+        if (!scratch_ring(d, lane)) return no(d, "scratch space", lane);
+    }
     if (!code_resident(d, vs, fs) || !code_resident(d, fs, vs)) return no(d, "shader pool full");
 
     // Flush CB+DB only when switching render targets or sampling a previously rendered target (RTT)
@@ -581,11 +623,22 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const uint64_t fs_cb_mc = build_cbuf_table(1u, fs->cbuf_mask);
 
     // 3. Build VS & FS Texture T# + Sampler S# descriptor tables (8 x 12 dwords each)
-    auto build_tex_table = [&](uint32_t stg, uint32_t mask) -> uint64_t {
-        if (mask == 0u) return 0u;
+    // The scratch V# follows the units (swizzled, 4-byte elements, INDEX_STRIDE 64, ADD_TID as radeonsi/ACO;
+    // DATA_FORMAT is part of the stride with ADD_TID on GFX8 and stays 0)
+    auto build_tex_table = [&](uint32_t stg, uint32_t mask, bool scratch) -> uint64_t {
+        if (mask == 0u && !scratch) return 0u;
         volatile uint32_t* ttab = nullptr;
-        const uint64_t ttab_mc = gcn_alloc_vb(d, kPipeMaxUnits * 12u * 4u, &ttab);
-        for (uint32_t i = 0u; i < kPipeMaxUnits * 12u; ++i) ttab[i] = 0u;
+        const uint64_t ttab_mc = gcn_alloc_vb(d, (kPipeMaxUnits * 12u + 4u) * 4u, &ttab);
+        for (uint32_t i = 0u; i < kPipeMaxUnits * 12u + 4u; ++i) ttab[i] = 0u;
+        if (scratch) {
+            const uint64_t va = d->vram_mc_base + d->scratch_off;
+            volatile uint32_t* v = ttab + kPipeMaxUnits * 12u;
+            v[0] = abi::cpu_to_le32(static_cast<uint32_t>(va));
+            v[1] = abi::cpu_to_le32(static_cast<uint32_t>(va >> 32) | 1u << 31); // SWIZZLE_ENABLE
+            v[2] = abi::cpu_to_le32(0xFFFFFFFFu);
+            const uint32_t fmt = d->gen == GcnGen::kVi ? 0u : (kGcnBufNumFloat << 12) | (kGcnBufFmt32 << 15);
+            v[3] = abi::cpu_to_le32(fmt | 1u << 19 | 3u << 21 | 1u << 23); // ELEMENT_SIZE 4, INDEX_STRIDE 64, ADD_TID
+        }
         for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
             if (!((mask >> u) & 1u)) continue;
             const P::TexBinding& tb = st.tex[stg][u];
@@ -684,8 +737,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         return ttab_mc;
     };
-    const uint64_t vs_tex_mc = build_tex_table(0u, vs->tex_mask);
-    const uint64_t fs_tex_mc = build_tex_table(1u, fs->tex_mask);
+    const uint64_t vs_tex_mc = build_tex_table(0u, vs->tex_mask, vs->uses_scratch);
+    const uint64_t fs_tex_mc = build_tex_table(1u, fs->tex_mask, fs->uses_scratch);
 
     if (!gcn_ring_wait_space(d, 384u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
@@ -930,6 +983,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
 
     // 8. Bind VS & PS Shaders + User Data SGPRs
+    if (vs->uses_scratch || fs->uses_scratch)
+        pm4_set_context_reg(emit, kCtxSpiTmpringSize, d->scratch_waves | (d->scratch_wave_bytes >> 10) << 12);
     const uint64_t vs_mc = (d->vram_mc_base + vs->code_off) >> 8;
     const uint32_t vs_vgpr_blk = (vs->num_vgprs > 0u) ? ((vs->num_vgprs - 1u) >> 2) : 0u;
     const uint32_t vs_sgpr_blk = (vs->num_sgprs + 3u) >> 3;
@@ -938,7 +993,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_mc >> 32),
         (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) |
             (vs->uses_instance_id ? (3u << 26) : 0u),
-        (7u << 1), // USER_SGPR = 7 (s[0:1]=vtab, s[2:3]=vs_cb, s[4:5]=vs_tex, s[6]=base_instance)
+        (7u << 1) | (vs->uses_scratch ? 1u : 0u), // USER_SGPR = 7 (s[0:1]=vtab, s[2:3]=vs_cb, s[4:5]=vs_tex,
+                                                   // s[6]=base_instance), SCRATCH_EN: wave offset in s7
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoVs, vs_pgm, 4u);
     const uint32_t vs_ud[7] = {
@@ -959,7 +1015,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(ps_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(ps_mc >> 32),
         (ps_vgpr_blk & 0x3Fu) | ((ps_sgpr_blk & 0xFu) << 6) | (0xC0u << 12),
-        (6u << 1), // USER_SGPR = 6 (s[0:1]=ttab, s[2:3]=fs_cb, s6=prim_mask)
+        (6u << 1) | (fs->uses_scratch ? 1u : 0u), // USER_SGPR = 6 (s[0:1]=ttab, s[2:3]=fs_cb), s6=prim_mask,
+                                                   // SCRATCH_EN: wave offset in s7
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoPs, ps_pgm, 4u);
     const uint32_t ps_ud[6] = {
