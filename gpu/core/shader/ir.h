@@ -85,7 +85,10 @@ struct Dst {
     X(LdImg, 1, kMem) X(StImg, 2, kMem) X(AtomImg, 3, kMem)                                                            \
     X(Barrier, 0, kCtl) /* workgroup execution and memory barrier */ X(MemBar, 0, kCtl) /* memory ordering */                                                                              \
     /* geometry shaders: output a vertex of all outputs, which are undefined afterwards; end the strip */              \
-    X(Emit, 0, kCtl) X(EndPrim, 0, kCtl)
+    X(Emit, 0, kCtl) X(EndPrim, 0, kCtl)                                                                               \
+    /* fragment shaders, s0 = an input: its value at the centroid, at sample s1.x (i32), or at the offset s1.xy (f32) */  \
+    /* from the pixel centre along the axes of kFragCoord; flat inputs keep their value */                             \
+    X(InterpC, 1, kF) X(InterpS, 2, kF) X(InterpO, 2, kF)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
@@ -173,9 +176,13 @@ bool has_tex_offset(const Inst& i);
     kGlobalId,   /* CS input: u32 group * size + local in .xyz */                                                      \
     kLocalIndex, /* CS input: u32 flattened local invocation in .x */                                                 \
     kPrimitiveId, /* GS / FS input, GS output: i32 in .x; a GS input of the primitive, not per vertex */               \
-    kLayer,      /* GS output / FS input: i32 in .x, layer of the render targets */                                    \
+    kLayer,      /* GS, VS output / FS input: i32 in .x, layer of the render targets */                                  \
     kColor1,     /* FS output: second source colour blended into render target 0 */                                    \
-    kInvocationId /* GS input: i32 in .x, 0 to gs_invocations - 1 */
+    kInvocationId, /* GS input: i32 in .x, 0 to gs_invocations - 1 */                                                  \
+    kSampleId,   /* FS input: i32 in .x, sample this invocation shades */                                              \
+    kSamplePos,  /* FS input: its position in the pixel in .xy, 0 to 1 along the axes of kFragCoord */                 \
+    kSampleMask, /* FS input: u32 in .x, covered samples this invocation shades; FS output: samples to keep */ \
+    kViewport    /* GS, VS output / FS input: i32 in .x, viewport index of the primitive */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
@@ -187,6 +194,7 @@ struct Io {
     Interp interp = Interp::kSmooth;
     bool centroid = false;
     uint8_t mask = kMaskAll; // components read (inputs) or written (outputs)
+    bool sample = false;     // FS input: interpolated at the sample
 };
 
 struct ConstBuf {
@@ -221,6 +229,8 @@ struct TempArray {
 
 // Geometry shader inputs of the primitive, all others are per vertex
 constexpr bool gs_prim_input(Sem s) { return s == Sem::kPrimitiveId || s == Sem::kInvocationId; }
+
+constexpr bool is_interp(Op op) { return op >= Op::kInterpC && op <= Op::kInterpO; }
 
 // Primitives a geometry shader takes and outputs (points, line strips or triangle strips)
 #define GPU_SHADER_GS_PRIMS kPoints, kLines, kLinesAdj, kTriangles, kTrianglesAdj
@@ -271,6 +281,9 @@ struct Module {
     bool copy_header(const Module& m); // everything but the code
 };
 
+// Fragment shaders that have to run once per sample whatever the state: gl_SampleID, gl_SamplePosition, sample inputs
+bool per_sample(const Module& m);
+
 // Operand helpers
 inline Src rsrc(uint32_t r, uint8_t s = kSwzId) { return {File::kTemp, s, false, false, 0, 0, r, kNoRel}; }
 inline Src isrc(uint32_t i, uint8_t s = kSwzId) { return {File::kInput, s, false, false, 0, 0, i, kNoRel}; }
@@ -313,7 +326,8 @@ bool has_cube_filtering(const Module& m);
 // vec4 5n + 1 .y is set: the filter footprint's texels are fetched on unit seam_unit[u] (k2DArray, bound to
 // u's faces with pipe::seam_texture()) and for kShadowCube compared in the shader with
 // vec4 5n + 2 = (result for ref < texel, ref == texel, ref > texel, clamp ref to [0, 1]), giving r A + B with
-// A = vec4 5n + 3, B = vec4 5n + 4 (the texture swizzle of (r, 0, 0, 1)).
+// A = vec4 5n + 3, B = vec4 5n + 4 (the texture swizzle of (r, 0, 0, 1)). kKeepLodq as the binding leaves LODQ alone.
+constexpr uint16_t kKeepLodq = 0xffff;
 bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out,
                        const uint8_t* seam_unit = nullptr);
 constexpr uint32_t kLodqVec4sPerUnit = 5;
@@ -330,7 +344,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 4;
+constexpr uint32_t kWireLayout = 5;
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;

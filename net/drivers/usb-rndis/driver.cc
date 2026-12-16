@@ -163,8 +163,9 @@ void rndis_tx_end(UsbNet* d, uint8_t* buf) {
 }
 
 // The only notification says that a message is waiting.
-void rndis_notify(UsbNet* d, const uint8_t* /*msg*/, uint32_t /*len*/) {
+bool rndis_notify(UsbNet* d, const uint8_t* /*msg*/, uint32_t /*len*/) {
     if (!d->rndis.busy && get_msg(d)) handle_msg(d);
+    return true;
 }
 
 void rndis_stop(UsbNet* d) {

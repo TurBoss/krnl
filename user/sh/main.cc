@@ -4,6 +4,8 @@
 
 #include "common/pci_client.h"
 #include "../../include/abi/pci.h"
+#include "../common/env_text.h"
+#include "../common/read_all.h"
 #include "../common/ring_client.h"
 #include "abi/endian.h"
 #include "abi/input.h"
@@ -36,7 +38,7 @@ int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = k
         r = usr::ring_call(ring, sq);
         if (r != abi::kErrAgain) return r;
         // A yield returns at once on an idle CPU: after a few, wait for real time to pass.
-        if (i >= kYieldRetries) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 0));
+        if (i >= kYieldRetries) usr::sleep_ms(ring, 10);
         else if (i >= 1) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
     return abi::kErrAgain;
@@ -556,9 +558,28 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         }
         return false;
     };
+    // How often rshd ran, read from its status
+    auto switches = [&]() {
+        char path[48];
+        path[usr::append_str(path, usr::append_uint(path, usr::append_str(path, 0, "/proc/"), static_cast<uint32_t>(tid)), "/status")] = '\0';
+        static char status[512];
+        const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+        const int32_t n = fd >= 0 ? usr::p9_read(ring, fd, status, sizeof(status) - 1) : -1;
+        if (fd >= 0) usr::close(ring, fd);
+        status[n > 0 ? n : 0] = '\0';
+        for (const char* q = status; *q; ++q) if (starts_with(q, " sw=")) return parse_u32(q + 4);
+        return 0u;
+    };
     char got[64]{};
     bool ok = dfd >= 0 && !closed;
     if (ok) { stage = "login"; ok = send("selftest\r\n", 10) && expect("$ ", 1000); }
+    if (ok) {
+        stage = "idle"; // nothing to relay, nothing to do
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 100, 176));
+        const uint32_t before = switches();
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500, 176));
+        ok = before != 0 && switches() - before < 10;
+    }
     if (ok) {
         stage = "edit";
         static constexpr char kEdit[] = "echx\x7fo pty-rsh-ok\r";
@@ -839,11 +860,13 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                        : "[sh] sig_handler FAIL\n");
 }
 
-// PTY slave of "sh --pty": the stdio of external commands, and the session input that can hang up.
+// PTY slave of "sh --pty": the session input that can hang up.
 static int32_t g_tty_fd = -1;
 static bool g_input_eof = false;
+// Standard streams of external commands: those given to sh, or the PTY. Without one, libc opens the console.
+static int32_t g_std[3] = {-1, -1, -1};
 
-inline int32_t tty_or(int32_t fd) { return fd >= 0 ? fd : g_tty_fd; }
+inline int32_t std_or(int32_t fd, int i) { return fd >= 0 ? fd : g_std[i]; }
 
 bool sh_write_bytes(abi::IoRing& ring, int32_t fd, const char* data, size_t len, uint32_t& offset);
 
@@ -1082,11 +1105,7 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
             rd.aux[0] = shm_id;
             rd.aux[1] = 1;
             rd.offset = 2560;
-            const int32_t r = usr::ring_call(ring, rd);
-            if (r == abi::kErrAgain) { // an idle PTY
-                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 266));
-                continue;
-            }
+            const int32_t r = usr::call_service(ring, rd);
             if (r <= 0) break;
             rc = r > static_cast<int32_t>(sizeof(chunk)) ? static_cast<int32_t>(sizeof(chunk)) : r;
             for (int32_t i = 0; i < rc; ++i) chunk[i] = shm_buf[2560 + i];
@@ -1257,7 +1276,6 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
 
     bool done = false;
     const bool tty = cons_fd == g_tty_fd;
-    uint32_t idle = 0;
     while (!done) {
         for (int32_t z = 0; z < 32; ++z) shm_buf[2560 + z] = '\0';
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 32, 0, 90);
@@ -1271,21 +1289,16 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
             for (; rc < g_typeahead_len; ++rc) rchunk[rc] = g_typeahead[rc];
             g_typeahead_len = 0;
         } else if (tty) {
-            // The PTY answers kErrAgain while idle and an error once the session hung up.
+            // The PTY answers once there is input, or with an error when the session hung up.
             crd.flags |= abi::kSqeFlagWaitReply;
-            const int32_t r = usr::ring_call(ring, crd);
-            if (r < 0 && r != abi::kErrAgain) {
+            const int32_t r = usr::call_service(ring, crd);
+            if (r < 0) {
                 g_input_eof = true;
                 len = 0;
                 out[0] = '\0';
                 break;
             }
-            if (r <= 0) {
-                if (++idle < 8) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
-                else (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 91));
-                continue;
-            }
-            idle = 0;
+            if (r == 0) continue;
             rc = (r > 32) ? 32 : r;
             for (int32_t i = 0; i < rc; ++i) rchunk[i] = shm_buf[2560 + i];
         } else {
@@ -1449,6 +1462,41 @@ static const char* g_ctl_path = "/dev/consctl";
 
 bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
+using ShEnv = usr::Vec<char>; // as in common/env_text.h
+
+void env_load(abi::IoRing& ring, ShEnv& env) {
+    if (usr::read_all(ring, "/proc/env", env)) env.pop(); // the NUL of read_all
+}
+
+bool env_store(abi::IoRing& ring, const char* env, size_t len) {
+    const int32_t fd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
+    if (fd < 0) return false;
+    const int32_t n = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                                         reinterpret_cast<uintptr_t>(env), static_cast<uint32_t>(len), 0, 92));
+    usr::close(ring, fd);
+    return n == static_cast<int32_t>(len);
+}
+
+bool sh_name_char(char c, bool first) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (!first && c >= '0' && c <= '9');
+}
+
+size_t sh_name_len(const char* s) {
+    size_t n = 0;
+    while (sh_name_char(s[n], n == 0)) ++n;
+    return n;
+}
+
+// Without a value the variable is removed.
+bool env_change(abi::IoRing& ring, const char* name, size_t name_len, const char* value, size_t value_len) {
+    if (name_len == 0 || sh_name_len(name) < name_len) return false;
+    ShEnv env;
+    env_load(ring, env);
+    (void)env.resize(usr::env_remove(env.data(), env.size(), name, name_len));
+    if (value) env.append(name, name_len), env.push('='), env.append(value, value_len), env.push('\0');
+    return !env.failed() && env_store(ring, env.data(), env.size());
+}
+
 [[gnu::noinline]] void eval_cmd_capture(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                         const char* subcmd, char* out, size_t out_cap) {
     if (out_cap == 0) return;
@@ -1497,43 +1545,15 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
     while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) out[--len] = '\0';
 }
 
-[[gnu::noinline]] void expand_vars(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
-                                   const char* src, char* dst, size_t dst_cap, bool keep_quotes = false) {
-    static char env_buf[192];
+// False without memory for the result.
+[[gnu::noinline]] bool expand_vars(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
+                                   const char* src, ShBuf& dst, bool keep_quotes = false) {
+    ShEnv env;
     bool env_loaded = false;
-    size_t env_len = 0;
-    auto load_env = [&]() {
-        if (env_loaded) return;
+    auto lookup_env = [&](const char* key, size_t klen) {
+        if (!env_loaded) env_load(ring, env);
         env_loaded = true;
-        const int32_t efd = usr::p9_open(ring, "/proc/env", abi::kOpenRead);
-        if (efd >= 0) {
-            const int32_t n = usr::p9_read(ring, efd, env_buf, sizeof(env_buf) - 1);
-            usr::close(ring, efd);
-            if (n > 0) env_len = static_cast<size_t>(n);
-        }
-    };
-    auto lookup_env = [&](const char* key, size_t klen, size_t& vstart, size_t& vlen) -> bool {
-        load_env();
-        size_t p = 0;
-        bool found = false;
-        while (p < env_len) {
-            while (p < env_len && env_buf[p] == ' ') ++p;
-            size_t start = p;
-            while (p < env_len && env_buf[p] != ' ' && env_buf[p] != '\n') ++p;
-            size_t tok_len = p - start;
-            if (tok_len > klen && env_buf[start + klen] == '=') {
-                bool match = true;
-                for (size_t m = 0; m < klen; ++m) {
-                    if (env_buf[start + m] != key[m]) { match = false; break; }
-                }
-                if (match) {
-                    vstart = start + klen + 1;
-                    vlen = tok_len - (klen + 1);
-                    found = true;
-                }
-            }
-        }
-        return found;
+        return usr::env_value(env.data(), env.size(), key, klen);
     };
     auto parse_arith_atom = [&](const char*& p) -> int32_t {
         while (*p == ' ' || *p == '\t') ++p;
@@ -1546,61 +1566,52 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
             while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
             return neg ? -v : v;
         }
-        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || *p == '_') {
-            char key[32]{};
-            size_t kl = 0;
-            while (((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-                    (*p >= '0' && *p <= '9') || *p == '_') && kl + 1 < sizeof(key)) {
-                key[kl++] = *p++;
-            }
-            size_t vs = 0, vl = 0;
+        if (const size_t key_len = sh_name_len(p)) {
             int32_t v = 0;
-            if (lookup_env(key, kl, vs, vl)) {
-                bool vn = false;
-                size_t k = 0;
-                if (k < vl && env_buf[vs + k] == '-') { vn = true; ++k; }
-                while (k < vl && env_buf[vs + k] >= '0' && env_buf[vs + k] <= '9') {
-                    v = v * 10 + (env_buf[vs + k] - '0');
-                    ++k;
-                }
+            if (const char* value = lookup_env(p, key_len)) {
+                const bool vn = *value == '-';
+                if (vn) ++value;
+                for (; *value >= '0' && *value <= '9'; ++value) v = v * 10 + (*value - '0');
                 if (vn) v = -v;
             }
+            p += key_len;
             return neg ? -v : v;
         }
         return 0;
     };
 
     size_t out = 0;
+    bool ok = dst.reserve(1);
+    auto put = [&](char c) {
+        ok = ok && dst.reserve(out + 2);
+        if (ok) dst.p[out++] = c;
+    };
     bool in_squote = false;
     bool in_dquote = false;
     auto append_value = [&](const char* value, size_t len) {
-        for (size_t i = 0; i < len && out + 1 < dst_cap; ++i) {
+        for (size_t i = 0; i < len; ++i) {
             const char ch = value[i];
             const bool control = ch == '\'' || ch == '|' || ch == '<' || ch == '>' || ch == '&' || ch == ';';
-            if (keep_quotes && (ch == '"' || ch == '\\' || (!in_dquote && control))) {
-                if (out + 2 >= dst_cap) break;
-                dst[out++] = '\\';
-            }
-            dst[out++] = ch;
+            if (keep_quotes && (ch == '"' || ch == '\\' || (!in_dquote && control))) put('\\');
+            put(ch);
         }
     };
-    for (size_t i = 0; src[i] != '\0' && out + 1 < dst_cap;) {
+    for (size_t i = 0; ok && src[i] != '\0';) {
         const char quote = in_squote ? '\'' : in_dquote ? '"' : '\0';
         if (keep_quotes && src[i] == '\\' && sh_quoted_escape(quote, src[i + 1])) {
-            if (out + 2 >= dst_cap) break;
-            dst[out++] = src[i++];
-            dst[out++] = src[i++];
+            put(src[i++]);
+            put(src[i++]);
             continue;
         }
         if (src[i] == '\'' && !in_dquote) {
             in_squote = !in_squote;
-            if (keep_quotes) dst[out++] = src[i];
+            if (keep_quotes) put(src[i]);
             ++i;
             continue;
         }
         if (src[i] == '"' && !in_squote) {
             in_dquote = !in_dquote;
-            if (keep_quotes) dst[out++] = src[i];
+            if (keep_quotes) put(src[i]);
             ++i;
             continue;
         }
@@ -1619,89 +1630,73 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
                 else if (op == '%' && rhs != 0) acc %= rhs;
             }
             if (p[0] == ')' && p[1] == ')') p += 2;
-            if (acc < 0 && out + 1 < dst_cap) {
-                dst[out++] = '-';
+            if (acc < 0) {
+                put('-');
                 acc = -acc;
             }
             char num[16];
             const size_t npos = usr::append_uint(num, 0, static_cast<uint32_t>(acc));
-            for (size_t k = 0; k < npos && out + 1 < dst_cap; ++k) dst[out++] = num[k];
+            for (size_t k = 0; k < npos; ++k) put(num[k]);
             i = static_cast<size_t>(p - src);
             continue;
         }
         if (!in_squote && src[i] == '$' && src[i + 1] == '(' && src[i + 2] != '(') {
             size_t j = i + 2;
             int depth = 1;
-            char sub[128]{};
-            size_t sl = 0;
             while (src[j] != '\0' && depth > 0) {
                 if (src[j] == '(') ++depth;
                 else if (src[j] == ')') {
                     --depth;
                     if (depth == 0) { ++j; break; }
                 }
-                if (sl + 1 < sizeof(sub)) sub[sl++] = src[j];
                 ++j;
             }
-            sub[sl] = '\0';
-            char sub_exp[128]{};
-            expand_vars(ring, shm_id, shm_buf, sub, sub_exp, sizeof(sub_exp));
+            const size_t sub_end = depth == 0 ? j - 1 : j;
+            ShText sub, sub_exp;
+            if (!sub.assign(src + i + 2, sub_end - i - 2) || !expand_vars(ring, shm_id, shm_buf, sub.p, sub_exp)) return false;
             char cap[128]{};
-            eval_cmd_capture(ring, shm_id, shm_buf, sub_exp, cap, sizeof(cap));
+            eval_cmd_capture(ring, shm_id, shm_buf, sub_exp.p, cap, sizeof(cap));
             append_value(cap, usr::cstr_len(cap));
             i = j;
             continue;
         }
         if (!in_squote && src[i] == '$' && src[i + 1] == '{') {
             size_t j = i + 2;
-            char body[96]{};
-            size_t bl = 0;
-            while (src[j] != '\0' && src[j] != '}' && bl + 1 < sizeof(body)) body[bl++] = src[j++];
+            while (src[j] != '\0' && src[j] != '}') ++j;
+            ShText body_text;
+            if (!body_text.assign(src + i + 2, j - i - 2)) return false;
             if (src[j] == '}') ++j;
-            body[bl] = '\0';
+            const char* body = body_text.p;
             // Split into name and optional op (:- / - / :+ / +) + word.
             size_t nlen = 0;
-            while (nlen < bl && body[nlen] != ':' && body[nlen] != '-' && body[nlen] != '+') ++nlen;
+            while (body[nlen] != '\0' && body[nlen] != ':' && body[nlen] != '-' && body[nlen] != '+') ++nlen;
             const char* op = body + nlen;
             const char* word = nullptr;
             char op_kind = 0; // '-' or '+'
             if (op[0] == ':' && (op[1] == '-' || op[1] == '+')) { op_kind = op[1]; word = op + 2; }
             else if (op[0] == '-' || op[0] == '+') { op_kind = op[0]; word = op + 1; }
 
-            char val[64]{};
-            size_t vlen = 0;
-            bool is_set = false;
+            char num[16];
+            const char* val = nullptr;
             if (nlen == 1 && body[0] >= '1' && body[0] <= '9') {
                 const size_t idx = static_cast<size_t>(body[0] - '1');
-                if (idx < g_pos_argc) {
-                    is_set = true;
-                    for (size_t k = 0; g_pos_args[idx][k] != '\0' && vlen + 1 < sizeof(val); ++k) val[vlen++] = g_pos_args[idx][k];
-                }
+                if (idx < g_pos_argc) val = g_pos_args[idx];
             } else if (nlen == 1 && body[0] == '#') {
-                is_set = true;
-                vlen = usr::append_uint(val, 0, g_pos_argc);
+                num[usr::append_uint(num, 0, g_pos_argc)] = '\0';
+                val = num;
             } else if (nlen > 0) {
-                size_t vs = 0, vl = 0;
-                if (lookup_env(body, nlen, vs, vl)) {
-                    is_set = true;
-                    for (size_t k = 0; k < vl && vlen + 1 < sizeof(val); ++k) val[vlen++] = env_buf[vs + k];
-                }
+                val = lookup_env(body, nlen);
             }
-            val[vlen] = '\0';
-            if (op_kind == '-') {
-                if (is_set && vlen > 0) {
-                    append_value(val, vlen);
-                } else if (word) {
-                    char wexp[64]{};
-                    expand_vars(ring, shm_id, shm_buf, word, wexp, sizeof(wexp));
-                    append_value(wexp, usr::cstr_len(wexp));
-                }
-            } else if (op_kind == '+') {
-                if (is_set && vlen > 0 && word) {
-                    char wexp[64]{};
-                    expand_vars(ring, shm_id, shm_buf, word, wexp, sizeof(wexp));
-                    append_value(wexp, usr::cstr_len(wexp));
-                }
+            const size_t vlen = val ? usr::cstr_len(val) : 0;
+            auto append_word = [&] {
+                ShText text;
+                ok = ok && expand_vars(ring, shm_id, shm_buf, word, text);
+                if (ok) append_value(text.p, usr::cstr_len(text.p));
+            };
+            if (op_kind == '+') {
+                if (vlen > 0) append_word();
+            } else if (op_kind == '-' && vlen == 0) {
+                append_word();
             } else {
                 append_value(val, vlen);
             }
@@ -1712,20 +1707,20 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
             uint64_t val = static_cast<uint64_t>(g_last_status >= 0 ? g_last_status : 1);
             char num[16];
             size_t npos = usr::append_uint(num, 0, val);
-            for (size_t k = 0; k < npos && out + 1 < dst_cap; ++k) dst[out++] = num[k];
+            for (size_t k = 0; k < npos; ++k) put(num[k]);
             i += 2;
             continue;
         }
         if (!in_squote && src[i] == '$' && src[i + 1] == '#') {
             char num[16];
             size_t npos = usr::append_uint(num, 0, g_pos_argc);
-            for (size_t k = 0; k < npos && out + 1 < dst_cap; ++k) dst[out++] = num[k];
+            for (size_t k = 0; k < npos; ++k) put(num[k]);
             i += 2;
             continue;
         }
         if (!in_squote && src[i] == '$' && (src[i + 1] == '@' || src[i + 1] == '*')) {
             for (size_t a = 0; a < g_pos_argc; ++a) {
-                if (a > 0 && out + 1 < dst_cap) dst[out++] = ' ';
+                if (a > 0) put(' ');
                 append_value(g_pos_args[a], usr::cstr_len(g_pos_args[a]));
             }
             i += 2;
@@ -1739,27 +1734,15 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
             i += 2;
             continue;
         }
-        if (!in_squote && src[i] == '$' && ((src[i + 1] >= 'A' && src[i + 1] <= 'Z') ||
-                              (src[i + 1] >= 'a' && src[i + 1] <= 'z') || src[i + 1] == '_')) {
-            size_t j = i + 1;
-            char key[32]{};
-            size_t klen = 0;
-            while (((src[j] >= 'A' && src[j] <= 'Z') || (src[j] >= 'a' && src[j] <= 'z') ||
-                    (src[j] >= '0' && src[j] <= '9') || src[j] == '_') &&
-                   klen + 1 < sizeof(key)) {
-                key[klen++] = src[j++];
-            }
-            key[klen] = '\0';
-            size_t vs = 0, vl = 0;
-            if (lookup_env(key, klen, vs, vl)) {
-                append_value(env_buf + vs, vl);
-            }
-            i = j;
+        if (const size_t klen = !in_squote && src[i] == '$' ? sh_name_len(src + i + 1) : 0) {
+            if (const char* value = lookup_env(src + i + 1, klen)) append_value(value, usr::cstr_len(value));
+            i += 1 + klen;
             continue;
         }
-        dst[out++] = src[i++];
+        put(src[i++]);
     }
-    dst[out] = '\0';
+    if (ok) dst.p[out] = '\0';
+    return ok;
 }
 
 [[gnu::noinline]] void run_script_file(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
@@ -1805,16 +1788,8 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
 [[gnu::noinline]] void run_scripttest(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf) {
-    static char saved_env[192];
-    size_t saved_env_len = 0;
-    {
-        const int32_t efd = usr::p9_open(ring, "/proc/env", abi::kOpenRead);
-        if (efd >= 0) {
-            const int32_t n = usr::p9_read(ring, efd, saved_env, sizeof(saved_env) - 1);
-            usr::close(ring, efd);
-            if (n > 0) saved_env_len = static_cast<size_t>(n);
-        }
-    }
+    ShEnv saved_env;
+    env_load(ring, saved_env);
     static constexpr char kDir[] = "/fs/etc";
     (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
                                                 sizeof(kDir) - 1, 0, 200));
@@ -1842,15 +1817,24 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
     write_path(ring, shm_id, shm_buf, "/fs/etc/rc", kScript, false);
     run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, "/fs/etc/rc");
 
-    if (saved_env_len > 0) {
-        const int32_t wfd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
-        if (wfd >= 0) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
-                                               reinterpret_cast<uintptr_t>(saved_env),
-                                               static_cast<uint32_t>(saved_env_len), 0, 200));
-            usr::close(ring, wfd);
-        }
-    }
+    // Values keep their spaces and their length, also from a file and from one variable to the next.
+    static constexpr char kSpaced[] = "two  words; a=b ";
+    run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf,
+                  "export SPC=\"two  words; a=b \" NEXT=1; echo \"$SPC\" > /fs/etc/rc.sp; read LINE < /fs/etc/rc.sp; export CPY=\"${LINE}\" NEXT=2");
+    char long_cmd[400] = "export LNG=";
+    for (size_t i = usr::cstr_len(long_cmd); i + 1 < sizeof(long_cmd); ++i) long_cmd[i] = 'l';
+    run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, long_cmd);
+    run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, "export LNG=$LNG$LNG");
+    ShEnv env;
+    env_load(ring, env);
+    auto value_is = [&](const char* name, const char* want) {
+        const char* v = usr::env_value(env.data(), env.size(), name, usr::cstr_len(name));
+        return v && cmd_eq(v, want);
+    };
+    const char* lng = usr::env_value(env.data(), env.size(), "LNG", 3);
+    const bool env_ok = value_is("SPC", kSpaced) && value_is("CPY", kSpaced) && value_is("NEXT", "2") &&
+                        lng && usr::cstr_len(lng) == 2 * (sizeof(long_cmd) - 1 - usr::cstr_len("export LNG="));
+    (void)env_store(ring, saved_env.data(), saved_env.size());
 
     auto read_small = [&](const char* p, char* out, size_t cap) -> size_t {
         out[0] = '\0';
@@ -1884,8 +1868,8 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
     const bool ok = cmd_eq(out1, "hello-rc-ok") && cmd_eq(out2, "status=1") &&
                     cmd_eq(out3, "if-ok") && cmd_eq(out4, "abc") && cmd_eq(out5, "3;ok") &&
                     cmd_eq(out6, "cmdsub-ok") && cmd_eq(out7, "HELLO-PIPE") &&
-                    cmd_eq(out8, "hi-krnl-2-def") && cmd_eq(out9, "case-rv-ok") && cmd_eq(out10, "gone");
-    char msg[128];
+                    cmd_eq(out8, "hi-krnl-2-def") && cmd_eq(out9, "case-rv-ok") && cmd_eq(out10, "gone") && env_ok;
+    char msg[256];
     size_t pos = 0;
     if (ok) {
         pos = usr::append_str(msg, pos, "[sh] sh_script OK (var=");
@@ -1900,7 +1884,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
         pos = usr::append_str(msg, pos, out3);
         pos = usr::append_str(msg, pos, " o4=");
         pos = usr::append_str(msg, pos, out4);
-        pos = usr::append_str(msg, pos, ")\n");
+        pos = usr::append_str(msg, pos, env_ok ? ")\n" : " env)\n");
     }
     msg[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, msg);
@@ -2126,7 +2110,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
                 char st[48]{};
                 shm_rd(cctl, st, sizeof(st));
                 if (starts_with(st, "state=ESTABLISHED")) break;
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5, 219));
+                usr::sleep_ms(ring, 5);
             }
             // Send 3 separate TCP segments to verify multi-segment stream reassembly.
             wr_str(cdat, "part1-");
@@ -2134,7 +2118,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
             wr_str(cdat, "END");
             for (uint32_t tries = 0; tries < 200 && rx[0] == '\0'; ++tries) {
                 shm_rd(cdat, rx, sizeof(rx));
-                if (rx[0] == '\0') usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5, 220));
+                if (rx[0] == '\0') usr::sleep_ms(ring, 5);
             }
             wr_str(cctl, "close");
             usr::close(ring, cdat);
@@ -2185,6 +2169,17 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
 [[gnu::noinline]] void run_pietest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "pietest";
+    // ld.lld creates no relocatable programs for sparc64, pietest has a fixed address there.
+    uint16_t ident[9]{}; // e_ident and e_type
+    const int32_t mfd = open_retry(ring, "/boot/pietest", abi::kOpenRead);
+    if (mfd >= 0) {
+        (void)usr::read(ring, mfd, ident, sizeof(ident));
+        usr::close(ring, mfd);
+    }
+    if (ident[8] == 2u) {
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] pie SKIP (pietest is not relocatable)\n");
+        return;
+    }
     static char out1[96];
     static char out2[96];
     auto run_once = [&](char* dst, size_t cap) -> int32_t {
@@ -2579,7 +2574,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
 [[gnu::noinline]] void run_filetest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "filetest";
-    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 0, 268));
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
@@ -2613,6 +2608,16 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
     sh_print(ring, cons_fd, shm_id, shm_buf, rc == 0 ? "[sh] debug OK\n" : "[sh] debug FAIL\n");
 }
 
+[[gnu::noinline]] void run_waittest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "polltest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 268));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] poll_waits OK\n" : "[sh] poll_waits FAIL\n");
+}
+
 [[gnu::noinline]] void run_cxxtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "cxxtest";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -2642,6 +2647,9 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
     }
     return w.va ? w : LoadWindow{shm_id, 1536u, 2560u, shm_buf + 2560};
 }
+
+// The debugger may attach to any process; other programs never get kCapSuper from the shell.
+uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? ~0u : 0u; }
 
 [[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                             const char* path, const char* args,
@@ -2686,7 +2694,7 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
         return -1;
     }
-    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, sh_program_caps(path),
                                 reinterpret_cast<uintptr_t>(elf_buf),
                                 static_cast<uint32_t>(rtot),
                                 2u | abi::kSpawnElfBuf, 250);
@@ -2723,8 +2731,8 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
         }
         usr::close(ring, in[1]);
     }
-    const int32_t tid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, args, input ? in[0] : tty_or(-1),
-                                          capture ? p[1] : tty_or(-1), 0, g_tty_fd);
+    const int32_t tid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, args, input ? in[0] : g_std[0],
+                                          capture ? p[1] : g_std[1], 0, g_std[2]);
     if (input) usr::close(ring, in[0]);
     if (capture) usr::close(ring, p[1]);
     if (tid < 0) {
@@ -3645,7 +3653,7 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
 // A yield can immediately return on SMP while the new server is still
 // probing hardware on another CPU. Wait for its endpoint to appear.
 int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t flags) {
-    for (unsigned i = 0; i < 100; ++i) {
+    for (unsigned i = 0; i < 1000; ++i) {
         const int32_t fd = open_retry(ring, path, flags);
         if (fd != abi::kErrNoEnt) return fd;
         (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 87));
@@ -4736,20 +4744,6 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
     if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile, errfile);
     ShText path;
     if (!sh_exec_path(ring, name, path)) return abi::kErrNoEnt;
-    if (pipeline && starts_with(path.p, "/boot/")) {
-        ShText tail;
-        size_t need = 1;
-        for (size_t i = 1; i < words.count; ++i) need += usr::cstr_len(words.words[i]) + 1;
-        if (!tail.reserve(need)) return abi::kErrNoMem;
-        size_t len = 0;
-        for (size_t i = 1; i < words.count; ++i) {
-            if (i > 1) tail.p[len++] = ' ';
-            const char* w = words.words[i];
-            for (size_t k = 0; w[k] != '\0'; ++k) tail.p[len++] = w[k];
-        }
-        tail.p[len] = '\0';
-        return sh_spawn_module(ring, path.p + 6, tail.p, 0, infile, outfile, errfile);
-    }
     const int32_t pid = spawn_file_elf_bg(ring, shm_id, shm_buf, path.p, words.text.p, infile, outfile, words.bytes, errfile);
     return pid < 0 ? abi::kErrNoEnt : pid;
 }
@@ -4843,7 +4837,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const bool last = i + 1 == count;
         // An interactive shell gives the last stage the terminal, so pagers can draw and read keys;
         // the headless self-test captures it as pipeline_out.
-        const bool to_term = last && outfile < 0 && !g_pipe_stdout && (!pipeline || g_interactive);
+        const bool to_term = last && outfile < 0 && !g_pipe_stdout && (!pipeline || g_interactive || g_std[1] >= 0);
         const bool capture = !last || outfile >= 0 || (pipeline && !to_term && !g_pipe_stdout);
         int32_t pair[2] = {-1, -1};
         if (capture && usr::pipe(ring, pair) != 0) { status = 1; break; }
@@ -4851,9 +4845,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         else {
             const bool single = count == 1 && !pipeline;
             if (last && (single || to_term)) sh_return_typeahead(ring, cons_fd);
-            const int32_t output = capture ? pair[1] : g_pipe_stdout ? 1 : tty_or(-1);
-            pids[i] = sh_launch(ring, shm_id, shm_buf, words, single ? tty_or(infile) : infile, output,
-                                pipeline, g_tty_fd);
+            const int32_t output = capture ? pair[1] : g_pipe_stdout ? 1 : g_std[1];
+            pids[i] = sh_launch(ring, shm_id, shm_buf, words, i == 0 ? std_or(infile, 0) : infile, output,
+                                pipeline, g_std[2]);
             if (pair[1] >= 0) usr::close(ring, pair[1]);
             if (pids[i] < 0) status = pids[i] == abi::kErrNoEnt ? 127 : pids[i] == abi::kErrInval ? 2 : 126;
             else if (last && (single || to_term)) {
@@ -4910,7 +4904,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const char* mod_name = cmd_eq(base, "hello") ? kMod : base;
         abi::Sqe bsq = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(mod_name),
                                      static_cast<uint32_t>(usr::cstr_len(mod_name)), 2, 82);
-        if (g_tty_fd >= 0) bsq.aux[2] = abi::spawn_stdio(-1, g_tty_fd, g_tty_fd);
+        bsq.aux[2] = abi::spawn_stdio(-1, g_std[1], g_std[2]);
         const int32_t pid = usr::ring_call(ring, bsq);
         g_last_status = pid >= 0 ? 0 : 1;
         if (pid >= 0) {
@@ -5121,7 +5115,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
                         sp.aux[1] = args_len;
                     }
-                    if (g_tty_fd >= 0) sp.aux[2] = abi::spawn_stdio(g_tty_fd, g_tty_fd, g_tty_fd);
+                    sp.aux[2] = abi::spawn_stdio(g_std[0], g_std[1], g_std[2]);
                     const int32_t child = usr::ring_call(ring, sp);
                     if (child >= 0) {
                         sh_set_fg_pid(ring, child);
@@ -5186,20 +5180,21 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         abi::StatInfo st{};
         const int32_t r = sh_stat_path(ring, path, st);
         g_last_status = r == 0 ? 0 : 1;
-        pos = 0;
-        pos = usr::append_str(line, pos, "[sh] stat ");
-        pos = usr::append_str(line, pos, path);
+        ShText text;
+        if (!text.reserve(cmd_len + 64)) return;
+        pos = usr::append_str(text.p, 0, "[sh] stat ");
+        pos = usr::append_str(text.p, pos, path);
         if (r == 0) {
-            pos = usr::append_str(line, pos, " kind=");
-            pos = usr::append_uint(line, pos, st.kind);
-            pos = usr::append_str(line, pos, " size=");
-            pos = usr::append_uint(line, pos, st.size);
+            pos = usr::append_str(text.p, pos, " kind=");
+            pos = usr::append_uint(text.p, pos, st.kind);
+            pos = usr::append_str(text.p, pos, " size=");
+            pos = usr::append_uint(text.p, pos, st.size);
         } else {
-            pos = usr::append_str(line, pos, " ENOENT");
+            pos = usr::append_str(text.p, pos, " ENOENT");
         }
-        pos = usr::append_str(line, pos, "\n");
-        line[pos] = '\0';
-        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        pos = usr::append_str(text.p, pos, "\n");
+        text.p[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, text.p);
     } else if (starts_with(cmd, "mkdir ") && cmd[6] != '\0') {
         const char* path = cmd + 6;
         // An explicit mode asks KPFS to report an existing entry as an error.
@@ -5484,12 +5479,13 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     } else if (cmd_eq(cmd, "scripttest")) {
         run_scripttest(ring, cons_fd, ticks_fd, shm_id, shm_buf);
     } else if (starts_with(cmd, "ln -s ") && cmd[6] != '\0') {
-        char req[64]{};
-        size_t rp = usr::append_str(req, 0, "symlink ");
-        rp = usr::append_str(req, rp, cmd + 6);
-        req[rp] = '\0';
+        ShText req;
+        if (!req.reserve(cmd_len + 8)) return;
+        size_t rp = usr::append_str(req.p, 0, "symlink ");
+        rp = usr::append_str(req.p, rp, cmd + 6);
+        req.p[rp] = '\0';
         char resp[64]{};
-        fs_ctl_cmd(ring, shm_id, shm_buf, req, resp, sizeof(resp));
+        fs_ctl_cmd(ring, shm_id, shm_buf, req.p, resp, sizeof(resp));
         sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
         sh_print(ring, cons_fd, shm_id, shm_buf, resp);
         sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
@@ -5558,6 +5554,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_tasktest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "filetest")) {
         run_filetest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "waittest")) {
+        run_waittest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "pthreadtest")) {
         run_pthreadtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "debugtest")) {
@@ -5797,27 +5795,20 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                  ok ? "[sh] cap_audit OK (init=0xff cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70)\n"
                     : "[sh] cap_audit FAIL\n");
     } else if (cmd_eq(cmd, "env")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/env");
+        ShEnv env;
+        env_load(ring, env);
+        for (char& c : env) if (c == '\0') c = '\n';
+        if (env.push('\0')) sh_print(ring, cons_fd, shm_id, shm_buf, env.data());
     } else if (starts_with(cmd, "export ") && cmd[7] != '\0') {
-        const char* kv = cmd + 7;
-        char ebuf[192]{};
-        size_t elen = 0;
-        const int32_t rfd = usr::p9_open(ring, "/proc/env", abi::kOpenRead);
-        if (rfd >= 0) {
-            const int32_t n = usr::p9_read(ring, rfd, ebuf, sizeof(ebuf) - 1);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 92));
-            if (n > 0) elen = static_cast<size_t>(n);
+        ShWordsLocal args;
+        bool ok = args.parse(raw);
+        for (size_t i = 1; ok && i < args.count; ++i) {
+            const char* word = args.words[i];
+            const size_t name_len = sh_name_len(word);
+            if (word[name_len] == '=') ok = env_change(ring, word, name_len, word + name_len + 1, usr::cstr_len(word + name_len + 1));
+            else ok = name_len > 0 && word[name_len] == '\0'; // every variable is exported
         }
-        if (elen > 0 && elen + 1 < sizeof(ebuf)) ebuf[elen++] = ' ';
-        for (size_t i = 0; kv[i] != '\0' && elen + 1 < sizeof(ebuf); ++i) ebuf[elen++] = kv[i];
-        ebuf[elen] = '\0';
-        const int32_t wfd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
-        if (wfd >= 0) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
-                                               reinterpret_cast<uintptr_t>(ebuf),
-                                               static_cast<uint32_t>(elen), 0, 92));
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 92));
-        }
+        g_last_status = ok ? 0 : 1;
     } else if (cmd_eq(cmd, "rshtest")) {
         run_rshtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "httptest")) {
@@ -6532,46 +6523,10 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             return;
         }
         if (cmd_eq(prog, "unset")) {
-            const char* up = ext_cmd + plen;
-            while (*up == ' ' || *up == '\t') ++up;
-            char key[32]{};
-            size_t kl = 0;
-            while (*up != '\0' && *up != ' ' && *up != '\t' && kl + 1 < sizeof(key)) key[kl++] = *up++;
-            key[kl] = '\0';
-            if (kl > 0) {
-                char ebuf[192]{}, nbuf[192]{};
-                size_t elen = 0, nlen = 0;
-                const int32_t rfd = usr::p9_open(ring, "/proc/env", abi::kOpenRead);
-                if (rfd >= 0) {
-                    const int32_t n = usr::p9_read(ring, rfd, ebuf, sizeof(ebuf) - 1);
-                    usr::close(ring, rfd);
-                    if (n > 0) elen = static_cast<size_t>(n);
-                }
-                size_t p = 0;
-                while (p < elen) {
-                    while (p < elen && ebuf[p] == ' ') ++p;
-                    size_t st = p;
-                    while (p < elen && ebuf[p] != ' ' && ebuf[p] != '\n') ++p;
-                    size_t tl = p - st;
-                    if (tl == 0) continue;
-                    bool is_key = (tl > kl && ebuf[st + kl] == '=');
-                    if (is_key) {
-                        for (size_t m = 0; m < kl; ++m) if (ebuf[st + m] != key[m]) { is_key = false; break; }
-                    }
-                    if (!is_key) {
-                        if (nlen > 0 && nlen + 1 < sizeof(nbuf)) nbuf[nlen++] = ' ';
-                        for (size_t m = 0; m < tl && nlen + 1 < sizeof(nbuf); ++m) nbuf[nlen++] = ebuf[st + m];
-                    }
-                }
-                const int32_t wfd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
-                if (wfd >= 0) {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
-                                                       reinterpret_cast<uintptr_t>(nbuf),
-                                                       static_cast<uint32_t>(nlen), 0, 267));
-                    usr::close(ring, wfd);
-                }
-            }
-            g_last_status = 0;
+            ShWordsLocal args;
+            bool ok = args.parse(raw);
+            for (size_t i = 1; ok && i < args.count; ++i) ok = env_change(ring, args.words[i], usr::cstr_len(args.words[i]), nullptr, 0);
+            g_last_status = ok ? 0 : 1;
             return;
         }
         if (cmd_eq(prog, "set") && starts_with(ext_cmd + plen, " --")) {
@@ -6639,16 +6594,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                 val_len = read_console_line(ring, cons_fd, shm_id, shm_buf, val, sizeof(val));
             }
             val[val_len] = '\0';
-            if (vl > 0) {
-                char ecmd[144]{};
-                size_t ep = usr::append_str(ecmd, 0, "export ");
-                ep = usr::append_str(ecmd, ep, vname);
-                ecmd[ep++] = '=';
-                ep = usr::append_str(ecmd, ep, val);
-                ecmd[ep] = '\0';
-                run_cmd_single(ring, cons_fd, ticks_fd, shm_id, shm_buf, ecmd);
-            }
-            g_last_status = 0;
+            g_last_status = vl == 0 || env_change(ring, vname, vl, val, val_len) ? 0 : 1;
             return;
         }
         if (const ShFunc* fn = func_find(prog)) {
@@ -6678,12 +6624,13 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         }
         g_last_status = sh_run_pipeline(ring, cons_fd, shm_id, shm_buf, raw, false);
         if (g_last_status == 127) {
-            pos = 0;
-            pos = usr::append_str(line, pos, "[sh] unknown command: ");
-            pos = usr::append_str(line, pos, cmd);
-            pos = usr::append_str(line, pos, " (try 'help')\n");
-            line[pos] = '\0';
-            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            ShText text;
+            if (!text.reserve(cmd_len + 64)) return;
+            pos = usr::append_str(text.p, 0, "[sh] unknown command: ");
+            pos = usr::append_str(text.p, pos, cmd);
+            pos = usr::append_str(text.p, pos, " (try 'help')\n");
+            text.p[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, text.p);
         }
     }
 }
@@ -6799,20 +6746,9 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             while (list_p < p_do) {
                 while (list_p < p_do && (*list_p == ' ' || *list_p == '\t')) ++list_p;
                 if (list_p >= p_do) break;
-                char item[48]{};
-                size_t il = 0;
-                while (list_p < p_do && *list_p != ' ' && *list_p != '\t' && il + 1 < sizeof(item)) {
-                    item[il++] = *list_p++;
-                }
-                item[il] = '\0';
-                char exp_cmd[96]{};
-                size_t ep = 0;
-                ep = usr::append_str(exp_cmd, ep, "export ");
-                ep = usr::append_str(exp_cmd, ep, var_name);
-                exp_cmd[ep++] = '=';
-                ep = usr::append_str(exp_cmd, ep, item);
-                exp_cmd[ep] = '\0';
-                run_cmd_single(ring, cons_fd, ticks_fd, shm_id, shm_buf, exp_cmd);
+                const char* item = list_p;
+                while (list_p < p_do && *list_p != ' ' && *list_p != '\t') ++list_p;
+                if (!env_change(ring, var_name, vl, item, static_cast<size_t>(list_p - item))) { g_last_status = 1; return; }
                 run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, body_buf);
             }
             return;
@@ -6824,14 +6760,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         const char* p_in   = find_kw(cmdline + 5, " in ");
         const char* p_esac = find_kw(cmdline + 5, " esac");
         if (p_in && p_esac && p_in < p_esac) {
-            char raw_w[64]{};
             size_t wl = static_cast<size_t>(p_in - (cmdline + 5));
             while (wl > 0 && (cmdline[5 + wl - 1] == ' ' || cmdline[5 + wl - 1] == '\t')) --wl;
-            if (wl >= sizeof(raw_w)) wl = sizeof(raw_w) - 1;
-            for (size_t k = 0; k < wl; ++k) raw_w[k] = cmdline[5 + k];
-            raw_w[wl] = '\0';
-            char word[64]{};
-            expand_vars(ring, shm_id, shm_buf, raw_w, word, sizeof(word));
+            ShText raw_w, word;
+            if (!raw_w.assign(cmdline + 5, wl) || !expand_vars(ring, shm_id, shm_buf, raw_w.p, word)) { g_last_status = 1; return; }
 
             auto pat_match = [](const char* pat, const char* str) -> bool {
                 if (pat[0] == '*' && pat[1] == '\0') return true;
@@ -6877,7 +6809,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     if (cl >= sizeof(alt)) cl = sizeof(alt) - 1;
                     for (size_t k = 0; k < cl; ++k) alt[k] = ap[lead + k];
                     alt[cl] = '\0';
-                    if (pat_match(alt, word)) matched = true;
+                    if (pat_match(alt, word.p)) matched = true;
                     ap = (bar < rparen) ? (bar + 1) : rparen;
                 }
                 if (matched) {
@@ -6958,9 +6890,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                  (prev_op == 2 && g_last_status == 0) ||
                                  (prev_op == 3 && g_last_status != 0));
         if (should_run && sl > 0) {
-            const size_t ecap = sl + 256;
-            if (!expanded.reserve(ecap) || !plain.reserve(ecap)) { g_last_status = 1; return; }
-            expand_vars(ring, shm_id, shm_buf, seg.p, expanded.p, ecap, true);
+            if (!expand_vars(ring, shm_id, shm_buf, seg.p, expanded, true) ||
+                !plain.reserve(usr::cstr_len(expanded.p) + 1)) { g_last_status = 1; return; }
             const char* src = expanded.p;
             char* dst = plain.p;
             if (!sh_word(src, dst, false)) { g_last_status = 2; return; }
@@ -6994,7 +6925,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     usr::init_heap(&ring);
     // A pipeline reader that exits early must not end the shell.
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigPipe, abi::kSigIgn, 0, 0, 0));
-    // Probe inherited stdout before opening any descriptors of our own.
+    // Probe inherited streams before opening any descriptors of our own.
+    for (int32_t i = 0; i < 3; ++i)
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFileStatus, static_cast<uint32_t>(i), 0, 0, 0, 0)) >= 0) g_std[i] = i;
     g_pipe_stdout = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kIsatty, 1, 0, 0, 0, 0)) == 0;
 
     int32_t cons_fd = abi::kErrNoEnt;
@@ -7012,14 +6945,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         }
     }
 
-    const int32_t env_init_fd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
-    if (env_init_fd >= 0) {
-        static constexpr char kDefEnv[] = "PATH=/ext2/bin:/fs/bin:/boot TMPDIR=/ext2/tmp";
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(env_init_fd),
-                                           reinterpret_cast<uintptr_t>(kDefEnv),
-                                           sizeof(kDefEnv) - 1, 0, 14));
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(env_init_fd), 0, 0, 0, 14));
-    }
+    static constexpr char kDefEnv[] = "PATH=/ext2/bin:/fs/bin:/boot\0TMPDIR=/ext2/tmp";
+    (void)env_store(ring, kDefEnv, sizeof(kDefEnv));
 
     // Check /proc/args for CLI modes: "sh -c <cmd>", "sh --pty <slave>", or "sh <script>".
     ShText cli_args;
@@ -7054,6 +6981,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     }
 
     if (starts_with(argp, "-c ") && argp[3] != '\0') {
+        if (g_std[1] >= 0 && !g_pipe_stdout) {
+            usr::close(ring, cons_fd);
+            cons_fd = g_std[1];
+        }
         run_cmd_chain(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, argp + 3);
         usr::queue_close(ring, ticks_fd, 60);
         usr::queue_close(ring, cons_fd, 61);
@@ -7066,7 +6997,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         const int32_t pfd = open_retry(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
         if (pfd >= 0) {
             usr::close(ring, cons_fd);
-            cons_fd = g_tty_fd = pfd;
+            cons_fd = g_tty_fd = g_std[0] = g_std[1] = g_std[2] = pfd;
             g_pipe_stdout = false;
         }
         char pty_ctl[48]{};
@@ -7219,11 +7150,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "filetest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pthreadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "debugtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "waittest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cxxtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ext2test");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf,
+            "dbg -c 'b main' -c c -c bt -c 's 3' -c 'd main' -c c /ext2/bin/env");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "libctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pcitest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hidtest");

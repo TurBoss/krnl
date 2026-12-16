@@ -240,12 +240,15 @@ inline CpuTopology decode_topology(const CpuidSource& src) {
     return out;
 }
 
-// Read-only MSRs hardware monitoring drivers may read (intel-temp).
+// MSRs that the power management driver may write; x86_pstate.h checks the values of those that set a voltage.
 inline bool msr_writable(uint32_t msr) {
     switch (msr) {
+    case 0x199u:      // IA32_PERF_CTL
     case 0x1B0u:      // IA32_ENERGY_PERF_BIAS
     case 0x770u:      // IA32_PM_ENABLE
     case 0x774u:      // IA32_HWP_REQUEST
+    case 0xC0010041u: // FIDVID_CTL (K8)
+    case 0xC0010062u: // PStateCtl
     case 0xC00102B1u: // MSR_AMD_CPPC_ENABLE
     case 0xC00102B3u: // MSR_AMD_CPPC_REQ
         return true;
@@ -254,12 +257,37 @@ inline bool msr_writable(uint32_t msr) {
     }
 }
 
-inline bool msr_allowed(uint32_t msr) {
-    if (msr_writable(msr)) return true;
+// Energy and idle state counters (intel-power).
+inline bool msr_counts_power(uint32_t msr) {
     switch (msr) {
+    case 0x010u: // IA32_TIME_STAMP_COUNTER, the unit of the state counters
+    case 0x0E2u: // MSR_PKG_CST_CONFIG_CONTROL
+    case 0x3F8u: case 0x3F9u: case 0x3FAu: // package C3, C6, C7
+    case 0x3FCu: case 0x3FDu: case 0x3FEu: // core C3, C6, C7
+    case 0x606u: // MSR_RAPL_POWER_UNIT
+    case 0x60Du: // package C2
+    case 0x611u: case 0x614u: // package energy, MSR_PKG_POWER_INFO
+    case 0x619u: // DRAM energy
+    case 0x630u: case 0x631u: case 0x632u: // package C8, C9, C10
+    case 0x639u: case 0x641u: // energy of the cores and of graphics
+        return true;
+    default:
+        return false;
+    }
+}
+
+// MSRs that hardware monitoring and power management drivers may read.
+inline bool msr_allowed(uint32_t msr) {
+    if (msr_writable(msr) || msr_counts_power(msr)) return true;
+    switch (msr) {
+    case 0x0CEu:      // MSR_PLATFORM_INFO, in _CPC of Intel CPUs
     case 0x0E7u:      // IA32_MPERF
     case 0x0E8u:      // IA32_APERF
+    case 0x198u:      // IA32_PERF_STATUS
     case 0x771u:      // IA32_HWP_CAPABILITIES
+    case 0xC0010042u: // FIDVID_STATUS (K8)
+    case 0xC0010061u: // PStateCurLim
+    case 0xC0010063u: // PStateStat
     case 0xC00102B0u: // MSR_AMD_CPPC_CAP1
     case 0x017u: // IA32_PLATFORM_ID: mobile/platform bits for the TjMax heuristic
     case 0x0EEu: // MSR_IA32_EXT_CONFIG: TjMax EE bit on Core 2

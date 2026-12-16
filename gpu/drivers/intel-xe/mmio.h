@@ -40,7 +40,7 @@ class Sys {
 public:
     void init(abi::IoRing* ring) { ring_ = ring; }
     void sleep_ms(uint32_t ms) const {
-        if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms ? ms : 1, 0));
+        if (ring_) usr::sleep_ms(*ring_, ms ? ms : 1);
     }
     void yield() const {
         if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
@@ -54,11 +54,11 @@ public:
         uint64_t va = 0;
         abi::Sqe map = usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), 0, pages * 4096u, 0, 0);
         map.aux[0] = reinterpret_cast<uintptr_t>(&va);
-        if (usr::ring_call(*ring_, map) < 0 || !va) return nullptr;
+        if (usr::ring_call(*ring_, map) < 0 || !va) return dma_free(static_cast<uint32_t>(id)), nullptr;
         for (uint32_t i = 0; i < pages; ++i) {
             abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0, 4096u, 1u, 0);
             pin.offset = uint64_t{i} * 4096u, pin.aux[0] = reinterpret_cast<uintptr_t>(&bus[i]);
-            if (usr::ring_call(*ring_, pin) < 0 || !bus[i]) return nullptr;
+            if (usr::ring_call(*ring_, pin) < 0 || !bus[i]) return dma_free(static_cast<uint32_t>(id)), nullptr;
         }
         if (handle) *handle = static_cast<uint32_t>(id);
         return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));

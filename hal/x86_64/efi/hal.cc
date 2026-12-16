@@ -8,6 +8,7 @@
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
+#include "../../common/x86_clock.h"
 #include "../../common/x86_idle.h"
 #include "../../common/x86_stopwatch.h"
 #include "../../common/x86_timer.h"
@@ -131,8 +132,10 @@ constexpr uint16_t kPitCh0 = 0x40, kPitCmd = 0x43;
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
-constexpr size_t   kUserVirtSize = 1024ULL * 1024 * 1024;  // 1 GiB per-process user VA space (dynamic PTs)
-constexpr size_t   kDevPdptFirst = 65;                     // Device-mapping window (BARs, GOP FB) after the user window
+constexpr size_t   kUserPdptFirst = 64;
+constexpr size_t   kUserPdptCount = 256;                   // 256 GiB per process, PDs/PTs allocated on demand
+constexpr size_t   kUserVirtSize = kUserPdptCount * (1ULL << 30);
+constexpr size_t   kDevPdptFirst = kUserPdptFirst + kUserPdptCount; // Device-mapping window (BARs, GOP FB) after the user window
 constexpr size_t   kDevPdptCount = 64;                     // 64 GiB, PDs/PTs allocated on demand
 constexpr uint64_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
 constexpr size_t   kDevVirtSize  = kDevPdptCount * (1ULL << 30);
@@ -354,6 +357,7 @@ struct alignas(64) Cpu {
     hal::AspaceId loaded_aspace; // address space in CR3
     hal::TlbGenerations tlb;
     bool tss_io_open;
+    uint64_t clock_checked; // of CycleClock::check()
     hal::x86::MsiVectors msi;
     uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
     Tss64 tss;
@@ -577,7 +581,7 @@ void init_paging() {
                 }
             }
         } else if (has_1g) {
-            constexpr uint64_t kEarlyFbPdptIdx = 130; // after user (64) + dev (65..128)
+            constexpr uint64_t kEarlyFbPdptIdx = kDevPdptFirst + kDevPdptCount; // after the user and device windows
             const uint64_t aligned = g_gop_fb_phys & ~((1ULL << 30) - 1ULL);
             g_kern_pdpt[kEarlyFbPdptIdx] = aligned | kPresent | kRw | kPs2M | kGlobal | kPcd;
             g_early_fb_va = (kEarlyFbPdptIdx << 30) + (g_gop_fb_phys - aligned);
@@ -641,7 +645,7 @@ hal::AspaceId aspace_create() {
     for (size_t i = 0; i < 512; ++i) pdpt[i] = g_kern_pdpt[i]; // PDPT[0..3] remain Ring-0 only (U=0)
     // PML4[0] has U=1 so Ring 3 can walk to PDPT[64] (0x1000000000), while PDPT[0..3] stay U=0.
     pml4[0] = ptr_phys(pdpt) | kPresent | kRw | kUser;
-    pdpt[64] = ptr_phys(pd) | kPresent | kRw | kUser;
+    pdpt[kUserPdptFirst] = ptr_phys(pd) | kPresent | kRw | kUser;
     for (size_t i = 256; i < 512; ++i) pml4[i] = g_kern_pml4[i];
     AspaceRec* r = g_aspaces.get(id);
     r->pml4 = pml4, r->pdpt = pdpt, r->pd = pd;
@@ -657,8 +661,8 @@ void aspace_destroy(hal::AspaceId aspace) {
         me.loaded_aspace = 0;
         asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     }
-    // User window PD and device-window PDs, each with its PTs.
-    for (size_t e = 64; e < kDevPdptFirst + kDevPdptCount; ++e) {
+    // PDs of the user and the device window, each with its PTs.
+    for (size_t e = kUserPdptFirst; e < kDevPdptFirst + kDevPdptCount; ++e) {
         if ((r->pdpt[e] & 1ULL) == 0) continue;
         auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(r->pdpt[e] & 0x000FFFFFFFFFF000ULL));
         for (size_t d = 0; d < 512; ++d) {
@@ -678,15 +682,15 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
-    const size_t pdpt_off = static_cast<size_t>(off >> 30); // 0 = PDPT[64] (user), 1.. = device window
+    const size_t pdpt_off = static_cast<size_t>(off >> 30); // 0 = the first GiB of the user window
     const size_t pd_idx   = static_cast<size_t>((off >> 21) & 0x1FFu);
     const size_t pt_idx   = static_cast<size_t>((off >> 12) & 0x1FFu);
 
     uint64_t* pd = nullptr;
     if (pdpt_off == 0) {
         pd = r->pd;
-    } else if (pdpt_off <= kDevPdptCount) {
-        uint64_t& pdpte = r->pdpt[64 + pdpt_off];
+    } else if (pdpt_off < kUserPdptCount + kDevPdptCount) {
+        uint64_t& pdpte = r->pdpt[kUserPdptFirst + pdpt_off];
         if ((pdpte & 1ULL) == 0) {
             if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
             const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();
@@ -956,6 +960,8 @@ uint64_t g_tsc_base = 0;
 uint64_t g_pit_per_tsc_fp32 = 0;
 bool g_clock_from_pit = false; // no HPET and no usable cycle counter: only the ticks of the boot CPU tell the time
 hal::x86::LapicTimer g_lapic_timer;
+constinit const hal::x86::TscAndHpet g_clock_hw{g_hpet};
+constinit hal::x86::TscClock g_clock{g_clock_hw};
 // g_callbacks declared above for dynamic page-table allocation.
 
 inline uint64_t rdtsc64() {
@@ -1009,9 +1015,7 @@ void init_hpet() {
 }
 
 uint64_t timer_now() {
-    if (g_hpet.active) {
-        return hal::hpet_read_counter(g_hpet);
-    }
+    if (g_hpet.active) return g_clock.now();
     if (g_pit_per_tsc_fp32 != 0) {
         const uint64_t dt = rdtsc64() - g_tsc_base;
         return static_cast<uint64_t>((static_cast<unsigned __int128>(dt) * g_pit_per_tsc_fp32) >> 32);
@@ -1348,13 +1352,14 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     *reinterpret_cast<volatile uint64_t*>(0x8F50) = reinterpret_cast<uint64_t>(&c);
     auto* taken = reinterpret_cast<volatile uint32_t*>(0x8F58); // set by the trampoline after its last mailbox read
     *taken = 0;
+    g_clock.expect_cpu();
 
     init_secondary_cpus();
     for (uint32_t attempt = 0; attempt < 2; ++attempt) {
         g_lapic.startup(c.hw_id, 0x08);
         hal::x86::Stopwatch watch(g_hpet);
         while (watch.us() < (attempt ? 1000000u : 1000u)) {
-            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return nullptr;
+            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return g_clock.compare(true), nullptr;
             asm volatile("pause");
         }
     }
@@ -1902,6 +1907,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     init_syscall_msrs();
     init_pat();
+    g_clock.compare(false);
     entry(cpu->id);
     cpu_idle();
 }
@@ -1921,6 +1927,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 
     if (frame->vector == 0xF1) {
         g_lapic.eoi();
+        g_clock.check(me.clock_checked);
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
         return 0;
@@ -2042,8 +2049,11 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     init_idt_and_pic();
     const uint64_t apic_base = rdmsr(0x1Bu) & 0x000FFFFFFFFFF000ULL; // IA32_APIC_BASE
     g_lapic.init_boot(apic_base, !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
+    const bool tsc = g_hpet.active && hal::x86::use_cycles(g_clock, hal::x86::native_source(), g_cmdline);
+    if (tsc) g_clock.begin();
     g_lapic_timer.calibrate(g_lapic, g_hpet, g_hpet.active ? g_hpet.freq_hz : kPitBaseHz);
     if (!g_clock_from_pit && g_lapic_timer.active()) pit_stop();
+    if (tsc && g_lapic_timer.active()) g_clock.start(g_hpet.freq_hz);
     g_idle.init(hal::x86::native_source(), idle_use());
     init_cpu_gs(g_cpu[0]);
     init_syscall_msrs();
@@ -2062,6 +2072,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .console_write = console_write,
         .console_write_screen = console_write_screen,
         .timer_now = timer_now,
+        .clock_source = []() -> const char* { return g_hpet.active ? g_clock.source() : g_clock_from_pit ? "pit" : "tsc, no hpet"; },
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,

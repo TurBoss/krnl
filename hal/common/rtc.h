@@ -6,7 +6,27 @@
 
 #include <stdint.h>
 
+#include "abi/syscall.h"
+
 namespace hal {
+
+// Reads a slow clock chip once; later reads advance its time by the timer. 0 = there is no clock.
+class BootClock {
+public:
+    template <typename ReadSecs>
+    uint64_t now(ReadSecs read_secs, uint64_t ticks, uint32_t hz) {
+        if (!read_) {
+            secs_ = read_secs();
+            ticks_ = ticks;
+            read_ = true;
+        }
+        return secs_ ? secs_ + abi::divmod_u64_u32(ticks - ticks_, hz, nullptr) : 0;
+    }
+
+private:
+    uint64_t secs_ = 0, ticks_ = 0;
+    bool read_ = false;
+};
 
 inline uint8_t bcd_to_bin(uint8_t v) {
     return static_cast<uint8_t>((v & 0x0Fu) + ((v >> 4) * 10u));

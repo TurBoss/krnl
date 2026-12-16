@@ -55,6 +55,11 @@ extern "C" int main(void) {
         }
     }
     free(a);
+    long double ld = 0, tiny = 0;
+    char ldbuf[32];
+    mem_ok = mem_ok && sscanf("-1234.625 4.9406564584124654e-324", "%Lf %Lf", &ld, &tiny) == 2 && static_cast<double>(ld) == -1234.625 &&
+             static_cast<double>(tiny) == 4.9406564584124654e-324 && snprintf(ldbuf, sizeof(ldbuf), "%.3Lf", ld) == 9 &&
+             strcmp(ldbuf, "-1234.625") == 0;
 
     // 3. Standard open + read + close on /dev/urandom.
     bool rng_ok = false;
@@ -351,6 +356,28 @@ extern "C" int main(void) {
         mmap_ok = false;
     }
     if (!mmap_ok) return 4;
+
+#if defined(__x86_64__)
+    // More address space than any one page directory covers; system calls and forked processes reach all of it.
+    constexpr size_t kBig = size_t{3} << 30, kStep = size_t{512} << 20;
+    auto* big = static_cast<unsigned char*>(mmap(nullptr, kBig, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (big == MAP_FAILED) return 5;
+    bool big_ok = true;
+    for (size_t at = 0; at < kBig; at += kStep) big_ok = big_ok && big[at] == 0, big[at] = static_cast<unsigned char>(1 + at / kStep);
+    const pid_t child = fork();
+    if (child == 0) {
+        for (size_t at = 0; at < kBig; at += kStep)
+            if (big[at] != 1 + at / kStep) exit(1);
+        big[kBig - 1] = 9;
+        exit(0);
+    }
+    int big_st = -1, big_p[2];
+    big_ok = big_ok && child > 0 && waitpid(child, &big_st, 0) == child && big_st == 0 && big[kBig - 1] == 0;
+    if (!big_ok || pipe(big_p) != 0) return 5;
+    big_ok = write(big_p[1], big + kStep, 1) == 1 && read(big_p[0], big + kBig - 4096, 1) == 1 && big[kBig - 4096] == 2;
+    close(big_p[0]), close(big_p[1]);
+    if (munmap(big, kBig) != 0 || !big_ok) return 5;
+#endif
 
     return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok && rf_ok && path_max_ok) ? 0 : 1;
 }

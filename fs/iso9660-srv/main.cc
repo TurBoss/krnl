@@ -333,6 +333,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 IsoEntry ent{};
                 if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &ent)) {
                     reply_status = abi::kErrNoEnt;
+                } else if (abi::must_create(msg.file_offset)) {
+                    reply_status = abi::kErrExists;
                 } else {
                     const int32_t slot = g_fids.free_slot();
                     if (slot < 0) {

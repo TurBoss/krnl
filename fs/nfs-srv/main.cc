@@ -178,6 +178,7 @@ constexpr uint32_t kRpcVersNfs4   = 4u;
 constexpr uint32_t kRpcProcComp   = 1u;
 
 constexpr uint32_t kNfs4Ok        = 0u;
+constexpr uint32_t kNfs4ErrExist  = 17u;
 constexpr uint32_t kNfs4ErrDelay  = 10008u;
 
 constexpr uint32_t kOpClose           = 4u;
@@ -369,7 +370,7 @@ struct NfsClient {
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 214));
                     } else {
                         ++tx_sleeps;
-                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 214));
+                        usr::sleep_ms(ring, 1u);
                     }
                 }
             }
@@ -397,7 +398,7 @@ struct NfsClient {
                 if (++empty_tries > 600) { last_status = static_cast<uint32_t>(-r); return false; }
                 if (empty_tries > 64) {
                     ++rx_sleeps;
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 2u, 216));
+                    usr::sleep_ms(ring, 2u);
                 } else {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 216));
                 }
@@ -424,7 +425,7 @@ struct NfsClient {
                 if (tries < 64) {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 220));
                 } else {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 220));
+                    usr::sleep_ms(ring, 1u);
                 }
             }
         }
@@ -451,7 +452,7 @@ struct NfsClient {
                 if (tries < 64) {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 222));
                 } else {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 222));
+                    usr::sleep_ms(ring, 1u);
                 }
             }
         }
@@ -519,7 +520,7 @@ struct NfsClient {
                 if (tries < 64) {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 218));
                 } else {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 218));
+                    usr::sleep_ms(ring, 1u);
                 }
             }
         }
@@ -695,7 +696,7 @@ struct NfsClient {
             // Server busy (e.g. expiring this client's state from before a reboot): resend after 0.1 s .. 3.2 s.
             const uint32_t ms = 100u << (delay_tries < 5 ? delay_tries : 5u);
             ++delay_tries, ++delays;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 225));
+            usr::sleep_ms(ring, ms);
             restamp(enc, had_seq ? call_seq : kNoSeq);
             seq_pending = had_seq, seq_off = call_seq;
             return call_compound(ring, enc, out_dec, out_status, out_res_ops);
@@ -1052,7 +1053,7 @@ struct NfsClient {
         enc.put_opaque(owner_buf, sizeof(owner_buf)); // per-fid open_owner so concurrent opens get distinct stateids
         if (want_create) {
             enc.put_u32(1u);    // OPEN4_CREATE
-            enc.put_u32(0u);    // UNCHECKED4
+            enc.put_u32(abi::must_create(open_flags) ? 1u : 0u); // GUARDED4 or UNCHECKED4
             enc.put_u32(2u);    // attrmask: 2 words
             enc.put_u32(0u);
             enc.put_u32(kFattrModeBit);
@@ -1520,10 +1521,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 f.fh = g_nfs.root_fh;
                 reply_status = static_cast<int32_t>(fid);
             } else {
+                g_nfs.last_status = 0;
                 uint32_t ftype = kNf4Reg;
                 NfsFh fh{};
                 const bool exists = g_nfs.lookup_path(ring, pdata, plen, &fh, &ftype, nullptr);
-                if (exists && ftype == kNf4Dir) {
+                if (exists && abi::must_create(msg.file_offset)) {
+                    f.used = false;
+                    reply_status = abi::kErrExists;
+                } else if (exists && ftype == kNf4Dir) {
                     f.is_dir = true;
                     f.fh = fh;
                     reply_status = static_cast<int32_t>(fid);
@@ -1535,7 +1540,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
                         !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, fid, &f.fh, &f.sid)) {
                         f.used = false;
-                        reply_status = abi::kErrNoEnt;
+                        reply_status = g_nfs.last_status == kNfs4ErrExist ? abi::kErrExists : abi::kErrNoEnt;
                     } else {
                         f.is_dir = false;
                         reply_status = static_cast<int32_t>(fid);

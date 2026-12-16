@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Page table of one address space for CPUs whose hardware table is only a cache of translations, as the hashed
-// one of PowerPC is. Two levels of 4 KiB pages from the kernel's allocator map up to 1 GiB.
+// one of PowerPC is. Two levels of 4 KiB tables from the kernel's allocator map up to 262144 pages.
 #pragma once
 
 #include "hal/hal.h"
@@ -25,7 +25,9 @@ public:
         root_ = 0;
     }
 
-    // The page address with its kMap* flags; 0 = not mapped.
+    PhysAddr root() const { return root_; }
+
+    // The entry of a page, in the format of the HAL; 0 = not mapped.
     uint64_t get(size_t idx, ToVirt to_virt) const {
         if (!root_ || idx >= kMaxPages) return 0;
         const uint64_t leaf = table(root_, to_virt)[idx / kFan];

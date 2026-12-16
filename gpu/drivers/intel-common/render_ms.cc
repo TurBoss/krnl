@@ -6,6 +6,7 @@
 //  - colour (MSFMT_MSS) is an array slice per sample, so each sample can also be addressed as a surface of its own;
 //  - depth and stencil (MSFMT_DEPTH_STENCIL) are single surfaces whose 2x2 pixel blocks are repeated once per sample,
 //    sx blocks wide and sy blocks high; stencil follows depth.
+// Gen6 interleaves colour as well (HwCaps::ms_blocks) and keeps stencil with depth.
 // Gen12 images are whole tiles, Gen7 derives the rows between them itself (target_rows). Array layers follow each other by
 // aspect: all depth layers, then all stencil layers.
 
@@ -34,24 +35,31 @@ void zs_log2(uint32_t samples, uint32_t l[2]) {
     l[0] = (n + 1) / 2, l[1] = n / 2;
 }
 
-// One sample of a colour image, all samples of a depth or stencil image
+// Images of an array layer: a colour image per sample unless they are interleaved
+uint32_t images(const Device& d, bool color, uint32_t samples) { return color && !hw_caps(d).ms_blocks ? samples : 1; }
+
+// The sampler of Gen6 has the layers of such heights 4 rows further apart (isl_calc_array_pitch_el_rows_gfx4_2d)
+uint32_t odd_rows(const Device& d, uint32_t height) { return hw_caps(d).ms_blocks && height % 4 == 1 ? 4 : 0; }
+
+// One sample of a colour image, all samples of an interleaved one
 MsImage image(const Device& d, uint32_t w, uint32_t h, uint32_t samples, ShadowKind kind, uint32_t bytes) {
-    if (kind != ShadowKind::kColor) {
+    const uint32_t more = odd_rows(d, h);
+    if (images(d, kind == ShadowKind::kColor, samples) == 1) {
         uint32_t l[2];
         zs_log2(samples, l);
         w = align(w, 2) << l[0], h = align(h, 2) << l[1];
     }
     const bool wt = kStencilW && kind == ShadowKind::kStencil;
-    return {wt ? align(w, 64) * 2 : align(w * bytes, 128), target_rows(d, kind, h), wt};
+    return {wt ? align(w, 64) * 2 : align(w * bytes, 128), target_rows(d, kind, h) + more, wt};
 }
 
 uint64_t texture_bytes(const Device& d, P::PipeFmt f, uint32_t w, uint32_t h, uint32_t layers, uint32_t samples) {
     Aspect a;
     if (P::fmt_info(f).kind != P::kDepth)
-        return fmt_render(f) ? image(d, w, h, samples, ShadowKind::kColor, P::fmt_info(f).bytes).bytes(samples * layers) : 0;
-    if (!aspect(f, ShadowKind::kDepth, a)) return 0;
+        return fmt_render(f) ? image(d, w, h, samples, ShadowKind::kColor, P::fmt_info(f).bytes).bytes(images(d, true, samples) * layers) : 0;
+    if (!target_aspect(d, f, ShadowKind::kDepth, a)) return 0;
     const uint64_t depth = image(d, w, h, samples, ShadowKind::kDepth, a.bytes).bytes(layers);
-    return depth + (aspect(f, ShadowKind::kStencil, a) ? image(d, w, h, samples, ShadowKind::kStencil, a.bytes).bytes(layers) : 0);
+    return depth + (!hw_caps(d).zs_combined && aspect(f, ShadowKind::kStencil, a) ? image(d, w, h, samples, ShadowKind::kStencil, a.bytes).bytes(layers) : 0);
 }
 
 // Single-sampled view of one sample of a colour surface
@@ -61,6 +69,14 @@ HwSurf slice(const HwSurf& s, uint32_t i) {
     h = layer_of(h, i);
     h.qpitch = 0, h.bytes = 0;
     return h;
+}
+
+// The texels in memory of a surface with l = log2 of the samples interleaved in x and y
+void texels(const Device& d, HwSurf& s, const uint32_t l[2]) {
+    s.interleaved = false;
+    if (s.samples < 2) return;
+    s.height = (align(s.height, 2) << l[1]) + odd_rows(d, s.height);
+    s.width = align(s.width, 2) << l[0], s.samples = 1, s.bytes = 0;
 }
 
 // Destination pixels p0 .. p1 - 1 of one axis, read from scale * p + offset
@@ -97,30 +113,83 @@ bool zs_aspect_blit(Device& d, const P::Surface& dst, const P::Surface& src, Sha
     zs_log2(dst.samples, c.dl), zs_log2(src.samples, c.sl);
     c.scale[0] = x.scale, c.scale[1] = y.scale;
     c.offset[0] = static_cast<int32_t>(x.offset), c.offset[1] = static_cast<int32_t>(y.offset);
-    auto texels = [](HwSurf& s, const uint32_t l[2], uint32_t view) { // as the single-sampled UINT surface it is in memory
-        s.format = view, s.integer = true, s.interleaved = false;
-        if (s.samples > 1) s.width = align(s.width, 2) << l[0], s.height = align(s.height, 2) << l[1], s.samples = 1, s.bytes = 0;
-    };
-    texels(c.dst, c.dl, da.view), texels(c.src, c.sl, sa.view);
+    texels(d, c.dst, c.dl), texels(d, c.src, c.sl);
+    c.dst.format = da.view, c.src.format = sa.view, c.dst.integer = c.src.integer = true;
     return rect_copy_zs(d, c);
+}
+
+// Every sample of interleaved colour surfaces, or sample 0 for a destination without
+bool color_blocks_blit(Device& d, const HwSurf& dst, const HwSurf& src, const Axis& x, const Axis& y) {
+    ZsCopy c;
+    c.dst = dst, c.src = src, c.r = {x.at(), y.at(), x.size(), y.size()};
+    zs_log2(dst.samples, c.dl), zs_log2(src.samples, c.sl);
+    c.scale[0] = x.scale, c.scale[1] = y.scale;
+    c.offset[0] = static_cast<int32_t>(x.offset), c.offset[1] = static_cast<int32_t>(y.offset);
+    texels(d, c.dst, c.dl), texels(d, c.src, c.sl);
+    return rect_copy_zs(d, c);
+}
+
+// Depth of b into the depth buffer of another format or size, as a value
+bool depth_blit(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b, const P::Rect& dr) {
+    Aspect a;
+    HwSurf to, from;
+    const bool full = !(hw_caps(d).zs_combined && has_stencil(dst)) && dr.w == dst.width && dr.h == dst.height;
+    if (!target_aspect(d, src.fmt, ShadowKind::kDepth, a) || !zs_target(d, src, ShadowKind::kDepth, false, false, from) ||
+        !zs_target(d, dst, ShadowKind::kDepth, true, full, to))
+        return false;
+    from.format = fmt_tex(src.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !hw_caps(d).zs_combined ? P::PipeFmt::kZ32Float : src.fmt);
+    return rect_blit(d, to, dr, from, b, b.filter, false, true);
+}
+
+// Texels of one aspect as they are
+bool aspect_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, ShadowKind kind, const P::Blit& b, const P::Rect& dr) {
+    Aspect da, sa;
+    ZsCopy c;
+    if (!aspect(dst.fmt, kind, da) || !aspect(src.fmt, kind, sa)) return false;
+    const bool both = hw_caps(d).zs_combined && has_stencil(dst);
+    if (both) c.mask = da.mask;
+    if (hw_caps(d).zs_combined && da.channel != sa.channel) return false;
+    if (!target_aspect(d, dst.fmt, kind, da) || !target_aspect(d, src.fmt, kind, sa)) return false;
+    const bool full = !both && dr.w == dst.width && dr.h == dst.height;
+    if (!zs_target(d, src, kind, false, false, c.src) || !zs_target(d, dst, kind, true, full, c.dst)) return false;
+    c.r = dr, c.scaled = true;
+    c.steps[0] = P::blit_steps(b, 0, dr.x, dr.x + dr.w, src.width), c.steps[1] = P::blit_steps(b, 1, dr.y, dr.y + dr.h, src.height);
+    c.dst.format = da.view, c.src.format = sa.view, c.dst.integer = c.src.integer = true;
+    return rect_copy_zs(d, c);
+}
+
+// Depth or stencil between surfaces of other sizes or depth formats. The linear filter reduces depth alone.
+bool zs_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    const bool depth = b.mask & abi::kPipeBlitDepth, stencil = b.mask & abi::kPipeBlitStencil;
+    if ((stencil && (b.filter != abi::PipeFilter::kNearest || !has_stencil(src) || !has_stencil(dst))) || dst.mem.vram == src.mem.vram) return false;
+    const P::BlitSpan x = P::blit_span(b, 0, dst.width, src.width), y = P::blit_span(b, 1, dst.height, src.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    const bool texels = dst.fmt == src.fmt && b.filter == abi::PipeFilter::kNearest;
+    return (!depth || (texels ? aspect_blit_scaled(d, dst, src, ShadowKind::kDepth, b, dr) : depth_blit(d, dst, src, b, dr))) &&
+           (!stencil || aspect_blit_scaled(d, dst, src, ShadowKind::kStencil, b, dr));
 }
 
 } // namespace
 
 uint64_t ms_tex_size(const Device& d, const P::Texture& t) {
-    if (t.samples < 2 || !(hw_caps(d).samples & t.samples) || t.depth * t.samples > hw_caps(d).max_layers)
+    const HwCaps& hw = hw_caps(d);
+    const bool color = P::fmt_info(t.fmt).kind != P::kDepth;
+    if (t.samples < 2 || !(hw.samples & t.samples) || t.depth * images(d, color, t.samples) > hw.max_layers)
         return 0; // the surface state counts slices
+    // Copies see the texels of all samples as one surface. The sampler and targets take formats of 64 bits (isl_format.c).
+    if (hw.ms_blocks && (P::fmt_info(t.fmt).bytes > 8 || t.width * 2 > hw.max_dim || t.height * 2 + 4 > hw.max_dim)) return 0;
     return texture_bytes(d, t.fmt, t.width, t.height, t.depth, t.samples);
 }
 
 bool ms_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     const bool color = P::fmt_info(t.fmt).kind != P::kDepth;
     Aspect a;
-    if (!aspect(t.fmt, color ? ShadowKind::kColor : ShadowKind::kDepth, a)) return false;
+    if (!target_aspect(d, t.fmt, color ? ShadowKind::kColor : ShadowKind::kDepth, a)) return false;
     const MsImage m = image(d, t.width, t.height, t.samples, color ? ShadowKind::kColor : ShadowKind::kDepth, a.bytes);
     out.addr = pool_gtt(d) + t.mem.vram, out.bytes = t.mem.size;
-    // the depth of a packed 64-bit format is an R32_FLOAT surface of its own here
-    out.format = fmt_tex(t.fmt == P::PipeFmt::kZ32FloatS8X24Uint ? P::PipeFmt::kZ32Float : t.fmt);
+    // the depth of a packed 64-bit format is an R32_FLOAT surface of its own where stencil is apart
+    out.format = fmt_tex(t.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !hw_caps(d).zs_combined ? P::PipeFmt::kZ32Float : t.fmt);
     out.pitch = m.pitch, out.qpitch = m.rows, out.samples = t.samples, out.interleaved = !color, out.tiled_y = true;
     out.mip_rows = !color;
     return true;
@@ -128,8 +197,9 @@ bool ms_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
 
 bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& out) {
     Aspect a;
-    if (!aspect(s.fmt, kind, a)) return false;
+    if (!target_aspect(d, s.fmt, kind, a)) return false;
     const bool color = kind == ShadowKind::kColor;
+    if (!color && hw_caps(d).zs_combined) kind = ShadowKind::kDepth;
     const MsImage m = image(d, s.width, s.height, s.samples, kind, a.bytes);
     out = HwSurf{};
     out.addr = pool_gtt(d) + s.mem.vram;
@@ -143,15 +213,16 @@ bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& ou
     out.samples = s.samples, out.tiled_y = true, out.w_tiled = m.w_tiled, out.interleaved = out.mip_rows = !color;
     out = layer_of(out, s.layer);
     if (!color && s.layers == 1 && !out.layer) out.qpitch = 0;
-    out.bytes = m.bytes((color ? s.samples : 1) * (out.layer + s.layers)), out.depth = s.layers;
+    out.bytes = m.bytes(images(d, color, s.samples) * (out.layer + s.layers)), out.depth = s.layers;
     return true;
 }
 
 bool ms_clear_color(Device& d, const P::Surface& s, const P::Rect& r, const uint32_t c[4], uint8_t mask) {
     HwSurf t;
     if (!ms_target(d, s, ShadowKind::kColor, t)) return false;
-    for (uint32_t i = 0; i < s.samples * s.layers; ++i)
-        if (!rect_clear_color(d, slice(t, i), r, c, mask)) return false;
+    const bool blocks = hw_caps(d).ms_blocks;
+    for (uint32_t i = 0; i < images(d, true, s.samples) * s.layers; ++i)
+        if (!rect_clear_color(d, blocks ? layer_of(t, i) : slice(t, i), r, c, mask)) return false;
     return true;
 }
 
@@ -159,6 +230,7 @@ bool ms_clear_color(Device& d, const P::Surface& s, const P::Rect& r, const uint
 bool blit_region(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     const uint32_t zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
     const bool ms = dst.samples > 1 || src.samples > 1;
+    if (!ms && zs && (!P::unscaled(b) || dst.fmt != src.fmt)) return zs_blit_scaled(d, dst, src, b);
     if (!P::unscaled(b)) return false;
     if (!ms && (!zs || dst.mem.vram == src.mem.vram ||
                 zs == (abi::kPipeBlitDepth | (has_stencil(dst) ? abi::kPipeBlitStencil : 0u))))
@@ -184,7 +256,9 @@ bool blit_region(Device& d, const P::Surface& dst, const P::Surface& src, const 
     Aspect raw;
     const bool same = dst.fmt == src.fmt && aspect(dst.fmt, ShadowKind::kColor, raw);
     if (same) to.format = from.format = raw.view, to.integer = from.integer = true;
-    for (uint32_t i = 0; i < dst.samples; ++i)
+    const bool blocks = hw_caps(d).ms_blocks;
+    if (blocks && !color_blocks_blit(d, to, from, x, y)) return false;
+    for (uint32_t i = 0; i < dst.samples && !blocks; ++i)
         if (!rect_blit(d, dst.samples > 1 ? slice(to, i) : to, dr, src.samples > 1 ? slice(from, i) : from, sr,
                        abi::PipeFilter::kNearest, to.integer, mx, my))
             return false;

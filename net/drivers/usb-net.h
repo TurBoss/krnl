@@ -34,7 +34,7 @@ struct UsbNetFraming {
     bool (*tx_add)(UsbNet* d, uint8_t* buf, const uint8_t* frame, uint32_t len);
     // Optional: completes the headers of a transfer, which may grow d->tx_len.
     void (*tx_end)(UsbNet* d, uint8_t* buf);
-    void (*notify)(UsbNet* d, const uint8_t* msg, uint32_t len);
+    bool (*notify)(UsbNet* d, const uint8_t* msg, uint32_t len); // false if it repeats what is known
     void (*stop)(UsbNet* d); // optional
 };
 
@@ -60,6 +60,7 @@ struct UsbNet {
 
     bool link = true;                    // until the device reports otherwise, which is optional
     bool gone = false;                   // the device no longer answers
+    bool notify_later = false;           // the notification endpoint is read again with the next look at the link
 
     struct {
         uint16_t seq = 0;
@@ -77,7 +78,7 @@ int32_t usb_net_request(UsbNet* d, uint8_t type, uint8_t req, uint16_t value, ui
 // Parts shared by the CDC models: MAC address string, packet filter, connection notification.
 bool usb_net_cdc_mac(UsbNet* d);
 bool usb_net_cdc_filter(UsbNet* d);
-void usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len);
+bool usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len);
 void usb_net_poll_notify(UsbNet* d);
 // Copies a frame and fills it up to the Ethernet minimum; returns its length.
 uint32_t usb_net_put_frame(uint8_t* dst, const uint8_t* frame, uint32_t len);

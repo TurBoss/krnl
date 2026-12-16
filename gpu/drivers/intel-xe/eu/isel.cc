@@ -179,7 +179,7 @@ void Isel::plan_scratch() {
         once(emit(Op::kAnd, h, g0(dw), imm(dw == 3 ? 0xfu : 0xfffffc00u, Type::kUD))).partial = true;
     }
     const Opnd lane = vreg(new_v(1), Type::kUW);
-    width(emit(Op::kMov, lane, imm(0x76543210u, Type::kUV)), 8).i.nomask = true;
+    width(emit(Op::kMov, lane, imm(0x76543210u, g.verx10 < 70 ? Type::kV : Type::kUV)), 8).i.nomask = true;
     if (simd == 16) {
         VInst& v = width(emit(Op::kAdd, part(lane, 1), lane, Opnd{imm_uw(8), kNoV}), 8);
         v.i.nomask = v.partial = true;
@@ -782,6 +782,7 @@ void Isel::inst(const S::Inst& in) {
     default: break;
     }
     if (oi.cls == S::OpClass::kTex) return tex(in);
+    if (S::is_interp(in.op)) return interpolate(in);
 
     uint8_t mask = in.dst.mask & S::kMaskAll;
     const bool dp = in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4;
@@ -828,6 +829,7 @@ const char* Isel::run() {
         if (n > uint64_t{simd} * kMaxCsThreads) return "workgroup needs too many threads";
         p.simd = simd, p.many_threads = n > simd;
     }
+    for (const S::StorageBuf& b : m.sbufs) p.sbuf_mask |= 1u << b.binding;
     if (const char* e = plan_constants()) return e;
     if (const char* e = prologue()) return e;
     plan_scratch();

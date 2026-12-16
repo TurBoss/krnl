@@ -33,6 +33,7 @@ struct Mem {
     uint64_t size = 0;
     uint64_t gtt = 0;  // GGTT address, 0 if not mapped
     bool pooled = false; // taken from gpu-srv's heap, mapped with the pool
+    uint8_t* sys = nullptr; // system memory instead, where the CPU sees it
     [[nodiscard]] explicit operator bool() const { return size != 0; }
 };
 
@@ -40,7 +41,11 @@ struct Mem {
 struct SysMem {
     uint8_t* cpu = nullptr;
     uint64_t gtt = 0, size = 0; // address in the engines' PPGTT
+    uint32_t handle = 0;        // for dma_free
 };
+
+// Addresses of system memory for surfaces, which only the PPGTT reaches: the GGTT ends at 4 GiB
+inline constexpr uint64_t kSysVa = 1ull << 40, kSysVaBytes = 1ull << 40;
 
 struct Device {
     FbDev base{};
@@ -70,6 +75,9 @@ struct Device {
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
     SysMem readback;      // blitter target of pixel reads, allocated on first use
     Mem scratch;          // zeroed page behind every unused GGTT entry
+    gpu::RangeHeap sys_heap;   // PPGTT addresses [kSysVa, kSysVa + kSysVaBytes)
+    gpu::Vec<SysMem> sys_maps; // live ones
+    uint64_t sys_bytes = 0;    // their size
     gpu::Vec<Mem> maps;   // live GGTT mappings, mirrored into the blitter PPGTT
     bool (*on_map)(Device& d, const Mem& m) = nullptr;
     void (*on_unmap)(Device& d, const Mem& m) = nullptr;
@@ -161,20 +169,30 @@ inline uint32_t verx10(const Device&) { return 120; }
 inline FbDev& fbdev(Device& d) { return d.base; }
 inline const FbDev& fbdev(const Device& d) { return d.base; }
 inline uint64_t pool_gtt(const Device& d) { return d.scanout.gtt; }
-inline uint64_t pool_size(const Device& d) { return d.scanout.size; }
-inline volatile uint8_t* pool_cpu(const Device& d) { return cpu_ptr(d, d.scanout.lmem); }
+inline uint64_t sys_pool(const Device& d) { return kSysVa - pool_gtt(d); } // pool offset of the system memory
+inline bool pool_has(const Device& d, uint64_t off, uint64_t bytes) {
+    const bool sys = off >= sys_pool(d);
+    const uint64_t at = sys ? off - sys_pool(d) : off, size = sys ? kSysVaBytes : d.scanout.size;
+    return at <= size && bytes <= size - at;
+}
+volatile uint8_t* pool_cpu(const Device& d, uint64_t off);
+Mem sys_alloc(Device& d, uint64_t bytes); // zeroed system memory for the engines
 inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {d.scanout.lmem + off, bytes, d.scanout.gtt + off, true}; }
-inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return cpu_ptr(d, m.lmem); }
+inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return m.sys ? m.sys : cpu_ptr(d, m.lmem); }
 inline void mem_free(Device& d, Mem& m) { lmem_free(d, m); }
 
 // display/*.cc
 bool display_init(Device& d);
 void display_hook(Device& d);
+bool display_connected(const Device& d); // a monitor shows the framebuffer
 
 // blt.cc
 bool blt_init(Device& d);
 void blt_hook(Device& d);
 bool blt_wait_idle(Device& d);
+
+// engine.cc: gpu-srv's buffers in system memory
+void sysmem_hook(Device& d);
 
 // rcs.cc: RCS bring-up (workarounds, MCR steering, L3, initial state) and the PIPE_CONTROL self-test.
 bool rcs_init(Device& d);

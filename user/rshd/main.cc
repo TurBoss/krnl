@@ -97,15 +97,25 @@ struct Session {
     State state = State::kLogin;
     Tn tn = Tn::kData;
     uint8_t tn_cmd = 0;
-    bool in_cr = false, out_cr = false, pty_idle = false, echo_refused = false, sga_refused = false;
+    bool in_cr = false, out_cr = false, pty_idle = false, pty_gone = false, echo_refused = false, sga_refused = false;
     uint32_t conn = 0, tries = 0, pty = 0;
     int32_t data_fd = -1, master_fd = -1, sh_pid = -1, exit_code = -1;
+    int32_t exit_fd = -1; // a pipe of which sh alone has the other end
     uint64_t deadline = 0;
     char peer[48]{};
     char line[128]{};
     size_t line_len = 0;
     Bytes to_net, to_pty;
+
+    bool reads_net() const {
+        return data_fd >= 0 && (state == State::kLogin || state == State::kHold || state == State::kShell) && to_pty.size() < kBacklog;
+    }
+    bool has_shell() const { return state == State::kShell || state == State::kDrain; }
+    bool has_deadline() const { return state != State::kShell && state != State::kDone; }
 };
+
+// A request that must not wait has nothing to do now.
+bool is_idle(int32_t status) { return status == abi::kErrWouldBlock || status == abi::kErrAgain; }
 
 class Rshd {
 public:
@@ -127,10 +137,8 @@ public:
         }
         if (!announce()) return 3;
 
-        bool accepting = true;
-        while (accepting || !sessions_.empty()) {
-            const uint64_t since = now();
-            bool busy = accepting && accept_one(accepting);
+        while (listen_fd_ >= 0 || !sessions_.empty()) {
+            bool busy = listen_fd_ >= 0 && accept_one();
             for (size_t i = 0; i < sessions_.size();) {
                 Session* s = sessions_[i];
                 busy |= step(*s);
@@ -142,13 +150,9 @@ public:
                 sessions_[i] = sessions_[sessions_.size() - 1];
                 sessions_.pop();
             }
-            if (const bool idle = sessions_.empty(); idle != waiting_) { // without a session the accept itself waits
-                waiting_ = idle;
-                (void)ctl(listen_id_, idle ? "block" : "nonblock", idle ? 5 : 8);
-            }
-            if (!busy && (!waiting_ || now() == since)) sleep_ms(waiting_ ? 20u : 5u);
+            if (!busy) wait();
         }
-        return 0;
+        return once_ ? 0 : 4;
     }
 
 private:
@@ -231,7 +235,6 @@ private:
             return false;
         }
         char path[48];
-        listen_id_ = cid;
         make_path(path, "/net/tcp/", cid, "listen");
         listen_fd_ = open(path, abi::kOpenRead);
         if (listen_fd_ < 0) return false;
@@ -239,9 +242,49 @@ private:
         return true;
     }
 
-    bool accept_one(bool& accepting) {
+    // Waits until a file that step() or accept_one() would use is ready, or for the next deadline.
+    void wait() {
+        polled_.clear();
+        auto add = [&](int32_t fd, uint32_t events) {
+            if (fd >= 0 && events != 0) (void)polled_.push({fd, static_cast<uint16_t>(events), 0});
+        };
+        auto when = [](bool on, uint32_t event) { return on ? event : 0u; };
+        constexpr uint64_t kNever = ~uint64_t{0};
+        uint64_t end = kNever;
+        add(listen_fd_, abi::kPollIn);
+        for (const Session* s : sessions_) {
+            add(s->data_fd, when(s->reads_net(), abi::kPollIn) | when(!s->to_net.empty(), abi::kPollOut));
+            if (s->has_shell() && !s->pty_gone)
+                add(s->master_fd, when(s->to_net.size() < kBacklog, abi::kPollIn) | when(!s->to_pty.empty() && s->sh_pid >= 0, abi::kPollOut));
+            add(s->exit_fd, abi::kPollIn);
+            if (s->has_deadline() && s->deadline < end) end = s->deadline;
+        }
+        uint32_t ms = abi::kPollForever;
+        if (end != kNever) {
+            const uint64_t t = now();
+            ms = end > t ? static_cast<uint32_t>((end - t) * kTickMs) : 0;
+        }
+        if (polled_.failed()) ms = kTickMs; // without memory for all of them
+        (void)usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(polled_.data()),
+                                                  static_cast<uint32_t>(polled_.size()), ms, 10));
+        if (polled_.failed()) polled_.reset();
+    }
+
+    void stop_listening() {
+        usr::close(ring_, listen_fd_);
+        usr::close(ring_, clone_fd_);
+        listen_fd_ = clone_fd_ = -1;
+    }
+
+    bool accept_one() {
         char id[16], path[48];
-        if (shm_read(listen_fd_, id, sizeof(id) - 1) <= 0 || id[0] < '0' || id[0] > '9') return false;
+        const int32_t got = shm_read(listen_fd_, id, sizeof(id) - 1, abi::kSqeFlagNonBlock);
+        if (is_idle(got)) return false;
+        if (got <= 0 || id[0] < '0' || id[0] > '9') {
+            log("[rshd] the port is not open any more\n");
+            stop_listening();
+            return true;
+        }
         const uint32_t cid = parse_u32(id);
         make_path(path, "/net/tcp/", cid, "data");
         const int32_t fd = open(path, abi::kOpenRead | abi::kOpenWrite);
@@ -256,7 +299,6 @@ private:
         s->conn = cid;
         s->data_fd = fd;
         s->deadline = now() + kLoginTimeout;
-        (void)ctl(cid, "nonblock", 8);
         make_path(path, "/net/tcp/", cid, "remote");
         const int32_t rfd = open(path, abi::kOpenRead);
         if (rfd < 0 || shm_read(rfd, s->peer, sizeof(s->peer) - 1) <= 0) cstr_ncopy(s->peer, sizeof(s->peer), "?", 1);
@@ -268,23 +310,18 @@ private:
         (void)s->to_net.append(banner_.data(), banner_.size());
         (void)s->to_net.append("Password: ");
         log_peer("[rshd] connection from ", *s, "\n");
-        if (once_) {
-            accepting = false;
-            usr::close(ring_, listen_fd_);
-            usr::close(ring_, clone_fd_);
-            listen_fd_ = clone_fd_ = -1;
-        }
+        if (once_) stop_listening();
         return true;
     }
 
-    // One non-blocking relay pass; returns whether anything moved.
+    // One non-blocking relay pass; returns whether anything moved or another pass has to follow.
     bool step(Session& s) {
         using St = Session::State;
+        const St before = s.state;
         bool busy = false;
         if (const int32_t e = s.data_fd >= 0 ? flush_net(s, busy) : 0; e < 0) client_gone(s, " (write error ", e);
-        if (s.data_fd >= 0 && (s.state == St::kLogin || s.state == St::kHold || s.state == St::kShell) &&
-            s.to_pty.size() < kBacklog) {
-            const int32_t r = io(abi::OpCode::kRead, s.data_fd, kShmRead, kChunk);
+        if (s.reads_net()) {
+            const int32_t r = io(abi::OpCode::kRead, s.data_fd, kShmRead, kChunk, abi::kSqeFlagNonBlock);
             if (r > 0) {
                 busy = true;
                 // Login handling reuses the SHM page, so parse from a private copy.
@@ -292,7 +329,7 @@ private:
                 const size_t n = (static_cast<uint32_t>(r) < kChunk) ? static_cast<size_t>(r) : kChunk;
                 for (size_t i = 0; i < n; ++i) in[i] = shm_[kShmRead + i];
                 telnet_input(s, in, n);
-            } else if (r < 0 && r != abi::kErrAgain) {
+            } else if (r < 0 && !is_idle(r)) {
                 client_gone(s, " (read error ", r);
             }
         }
@@ -338,7 +375,7 @@ private:
         case St::kDone:
             break;
         }
-        return busy;
+        return busy || s.state != before;
     }
 
     // Telnet (RFC 854) receive side: strips negotiation, refuses unknown options, maps Enter to CR.
@@ -471,8 +508,15 @@ private:
         abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 2u, 4);
         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
         sp.aux[1] = usr::cstr_len(args);
-        const int32_t pid = usr::ring_call(ring_, sp);
+        // sh --pty does not use descriptor 0 or pass it on, so the pipe hangs up when sh ends.
+        int32_t ends[2] = {-1, -1};
+        const int32_t made = usr::pipe(ring_, ends);
+        sp.aux[2] = abi::spawn_stdio(ends[1], -1);
+        const int32_t pid = made < 0 ? made : usr::ring_call(ring_, sp);
+        if (ends[1] >= 0) usr::close(ring_, ends[1]);
+        s.exit_fd = ends[0];
         if (pid < 0) {
+            close_fd(s.exit_fd);
             fail_session(s, "cannot start sh");
             return;
         }
@@ -499,14 +543,15 @@ private:
         while (!s.to_pty.empty() && s.state == Session::State::kShell) {
             const uint32_t n = static_cast<uint32_t>(s.to_pty.size() < kChunk ? s.to_pty.size() : kChunk);
             for (uint32_t i = 0; i < n; ++i) shm_[kShmWrite + i] = s.to_pty.data()[i];
-            const int32_t r = io(abi::OpCode::kWrite, s.master_fd, kShmWrite, n);
+            const int32_t r = io(abi::OpCode::kWrite, s.master_fd, kShmWrite, n, abi::kSqeFlagNonBlock);
             if (r <= 0) break; // input queue full, or hung up and about to be reaped
             s.to_pty.consume(static_cast<size_t>(r));
             busy = true;
         }
         if (s.to_net.size() >= kBacklog) return busy;
-        const int32_t r = io(abi::OpCode::kRead, s.master_fd, kShmRead, kChunk);
+        const int32_t r = io(abi::OpCode::kRead, s.master_fd, kShmRead, kChunk, abi::kSqeFlagNonBlock);
         s.pty_idle = r <= 0;
+        s.pty_gone = r < 0 && !is_idle(r);
         if (r <= 0) return busy;
         // Network virtual terminal output: bare LF becomes CR LF and IAC is doubled.
         const char* p = shm_ + kShmRead;
@@ -525,8 +570,8 @@ private:
         while (!s.to_net.empty()) {
             const uint32_t n = static_cast<uint32_t>(s.to_net.size() < 2048u ? s.to_net.size() : 2048u);
             for (uint32_t i = 0; i < n; ++i) shm_[kShmWrite + i] = s.to_net.data()[i];
-            const int32_t r = io(abi::OpCode::kWrite, s.data_fd, kShmWrite, n);
-            if (r == 0 || r == abi::kErrAgain) return 0;
+            const int32_t r = io(abi::OpCode::kWrite, s.data_fd, kShmWrite, n, abi::kSqeFlagNonBlock);
+            if (r == 0 || is_idle(r)) return 0;
             if (r < 0) return r;
             s.to_net.consume(static_cast<size_t>(r));
             busy = true;
@@ -541,6 +586,7 @@ private:
         if (w == abi::kErrAgain) return;
         s.exit_code = w;
         s.sh_pid = -1;
+        close_fd(s.exit_fd);
         if (s.state == Session::State::kShell) {
             s.state = Session::State::kDrain;
             s.deadline = now() + kFlushTimeout;
@@ -571,12 +617,14 @@ private:
         s.deadline = now() + kFlushTimeout;
     }
 
+    void close_fd(int32_t& fd) {
+        if (fd >= 0) usr::close(ring_, fd);
+        fd = -1;
+    }
+
     void release_pty(Session& s) {
-        if (s.master_fd >= 0) {
-            pty_ctl(s, "free");
-            usr::close(ring_, s.master_fd);
-            s.master_fd = -1;
-        }
+        if (s.master_fd >= 0) pty_ctl(s, "free");
+        close_fd(s.master_fd);
         if (s.sh_pid < 0 && s.data_fd < 0) s.state = Session::State::kDone;
     }
 
@@ -584,8 +632,7 @@ private:
         if (s.data_fd < 0) return;
         // The open data file keeps the conn slot from being reused before "close" reaches it.
         (void)ctl(s.conn, "close", 5);
-        usr::close(ring_, s.data_fd);
-        s.data_fd = -1;
+        close_fd(s.data_fd);
     }
 
     void pty_ctl(const Session& s, const char* cmd) {
@@ -625,16 +672,16 @@ private:
     }
 
     // Synchronous SHM read or write that reports the server's exact status.
-    int32_t io(abi::OpCode op, int32_t fd, uint32_t off, uint32_t len) {
+    int32_t io(abi::OpCode op, int32_t fd, uint32_t off, uint32_t len, uint8_t flags = 0) {
         abi::Sqe sq = usr::make_sqe(op, static_cast<uint32_t>(fd), 0, len, 0, 7);
-        sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        sq.flags = static_cast<uint8_t>(abi::kSqeFlagShm | abi::kSqeFlagWaitReply | flags);
         sq.aux[0] = static_cast<uint32_t>(shm_id_);
         sq.offset = off;
         return usr::ring_call(ring_, sq);
     }
 
-    int32_t shm_read(int32_t fd, char* out, size_t cap) {
-        const int32_t r = io(abi::OpCode::kRead, fd, kShmRead, static_cast<uint32_t>(cap));
+    int32_t shm_read(int32_t fd, char* out, size_t cap, uint8_t flags = 0) {
+        const int32_t r = io(abi::OpCode::kRead, fd, kShmRead, static_cast<uint32_t>(cap), flags);
         cstr_ncopy(out, cap + 1, shm_ + kShmRead, (r > 0) ? static_cast<size_t>(r) : 0u);
         return r;
     }
@@ -705,8 +752,7 @@ private:
 
     abi::IoRing& ring_;
     int32_t log_fd_ = -1, ticks_fd_ = -1, clone_fd_ = -1, listen_fd_ = -1, shm_id_ = -1;
-    uint32_t listen_id_ = 0;
-    bool waiting_ = false;
+    gpu::Vec<abi::PollFd> polled_;
     char* shm_ = nullptr;
     uint16_t port_ = kDefaultPort;
     bool once_ = false;

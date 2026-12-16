@@ -363,7 +363,7 @@ int child(void (*fn)()) {
     }
     int status = -1;
     check(pid > 0 && waitpid(pid, &status, 0) == pid, "child", pid);
-    return status;
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
 }
 
 void sleep_long() { for (;;) sleep(60); }
@@ -400,7 +400,7 @@ void* fork_worker(void*) {
             exit(ok && g_forks[2] == i + 1 ? 7 : 1);
         }
         int status = -1;
-        check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 7, "fork in a thread", pid > 0 ? status : -2);
+        check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7, "fork in a thread", pid > 0 ? status : -2);
         if (pid < 0) break;
     }
     return nullptr;
@@ -455,7 +455,7 @@ void test_processes() {
     }
     usleep(50000);
     int status = -1;
-    check(kill(pid, SIGKILL) == 0 && waitpid(pid, &status, 0) == pid && status != 0, "kill of a process with threads", status);
+    check(kill(pid, SIGKILL) == 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "kill of a process with threads", status);
 
     struct stat st;
     if (stat(kProgram, &st) != 0) return;

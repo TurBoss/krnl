@@ -21,19 +21,23 @@ struct VarKey {
     uint16_t swizzle[eu::kMaxTexUnits] = {}; // channel selects the surfaces do not have (CgOptions::tex_swizzle)
     // Geometry programs with HwCaps::gs_streams
     uint8_t pass = 0;               // 1 + GsPrim: eu::stream_pass() of a vertex shader
-    bool polygon = false, pv_first = false;
+    bool pass_id = false;           // with the primitive ids
+    bool polygon = false, pv_first = false, strip = false; // CgOptions::gs_*
     uint8_t id_shift = 0;           // CgOptions::prim_id_shift
+    uint8_t samples = 0;            // CgOptions::samples of programs that depend on them
+    bool per_sample = false;
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
-               polygon == k.polygon && pv_first == k.pv_first && id_shift == k.id_shift;
+               pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift &&
+               samples == k.samples && per_sample == k.per_sample;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
         for (uint16_t s : swizzle)
             if (s) return false;
-        return !clamp && !a0 && !pull && !id_shift;
+        return !clamp && !a0 && !pull && !id_shift && !samples;
     }
 };
 
@@ -89,7 +93,11 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
+    if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
+    if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
+    if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
+    if (hw.storage_range) c.max_gfx_storage_bufs = P::kMaxGfxStorageBufs, c.max_storage_range = hw.storage_range;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
     if (kCompute && hw.compute) {
@@ -106,7 +114,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
-    c.max_gather_comps = hw.max_gather_comps, c.max_aniso = 16;
+    c.max_gather_comps = 4, c.max_aniso = 16;
     c.samples_bits = c.timer_bits = 64, c.sample_counts = hw.samples;
 }
 
@@ -114,11 +122,14 @@ uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
     uint32_t c = fmt_vtx(f) != kNoSurfaceFormat ? abi::kFmtCapVertex : 0u;
     if (f == abi::PipeFmt::kNone || f >= abi::PipeFmt::kCount) return c;
     const P::FmtInfo& i = P::fmt_info(f);
-    const bool tex = fmt_tex(f) != kNoSurfaceFormat, zs = i.kind == P::kDepth, integer = P::fmt_is_integer(f);
+    const bool bptc = f >= abi::PipeFmt::kBc6hUfloat && f <= abi::PipeFmt::kBc7Srgb;
+    const bool tex = fmt_tex(f) != kNoSurfaceFormat && (!bptc || hw_caps(dev(self)).bptc);
+    const bool zs = i.kind == P::kDepth, integer = P::fmt_is_integer(f);
     if (tex && fmt_filter(f)) c |= abi::kFmtCapFilter;
     if (tex && !i.compressed && !zs) c |= abi::kFmtCapTexBuffer;
     if (!zs && !fmt_render(f)) return c;
-    c |= abi::kFmtCapRender | (hw_caps(dev(self)).samples > 1 ? abi::kFmtCapMultisample : 0u);
+    const HwCaps& hw = hw_caps(dev(self));
+    c |= abi::kFmtCapRender | (hw.samples > 1 && (!hw.ms_blocks || i.bytes <= 8) ? abi::kFmtCapMultisample : 0u);
     return c | (zs || integer ? 0u : abi::kFmtCapBlend);
 }
 
@@ -151,13 +162,15 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(key.clamp >> (u * 3) & 7);
         ok = S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m);
     }
-    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), m);
+    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m);
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.src0_alpha = key.a0;
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
+    if (key.samples) o.samples = key.samples, o.sample_pos = P::sample_positions(key.samples), o.per_sample = key.per_sample;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) o.tex_swizzle[u] = key.swizzle[u];
     if (linked) o.prev_vue = &v->prev;
-    if (ns) o.streams = &v->streams, o.pv_first = key.pv_first, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
+    if (ns) o.streams = &v->streams, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
+    o.pv_first = key.pv_first, o.gs_strip = key.strip;
     if (images) o.images = images->access;
     if (!ok || !(v->sh = shader_create(d, key.clamp || key.pass ? m : ir, o))) return gpu::destroy(v), nullptr;
     (void)p->variants.push(v);
@@ -169,7 +182,7 @@ bool linked_inputs(const S::Module& ir, gpu::Vec<eu::VueSlot>& out) {
     for (const S::Io& io : ir.inputs) {
         const bool own = io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kPrimitiveId ||
                          io.sem == S::Sem::kFragCoord || io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kPointCoord ||
-                         io.sem == S::Sem::kLayer || io.sem == S::Sem::kInvocationId;
+                         io.sem >= S::Sem::kInvocationId || io.sem == S::Sem::kLayer;
         if (!own && !out.push({io.sem, io.index})) return false;
     }
     return true;
@@ -232,14 +245,18 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
     VarKey k;
     k.clamp = clamp_mask(st, stage);
     const PipeShader* p = ps(s);
-    const eu::Program& any = any_program(p);
+    const HwShader& sh = *(p->linked ? p->variants[0]->sh : p->var[0][0]); // reads the same in all variants
+    const eu::Program& any = sh.prog;
+    uint32_t units = 0;
+    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
+        if (any.tex_mask >> u & 1) units |= 1u << sh.source(u);
     for (uint32_t u = 0; !hw_caps(d).surface_swizzle && u < eu::kMaxTexUnits; ++u) {
         constexpr uint16_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
         const P::TexBinding& tb = st.tex[stage][u];
-        if (!(any.tex_mask >> u & 1) || !tb.bound()) continue;
+        if (!(units >> u & 1) || !tb.bound()) continue;
         uint32_t v = 0;
         for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(tb.tex.swizzle[c])} << (3 * c);
-        k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v);
+        k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v | eu::CgOptions::kTexSwizzle);
     }
     gather_ones(st, stage, any, k);
     if (hw_caps(d).copy_consts) return k;
@@ -279,6 +296,9 @@ bool restart_ok(const Device& d, const P::State& st, const P::Draw& dr) {
     const uint32_t ones = st.ib.index_bytes < 4 ? (1u << (8 * st.ib.index_bytes)) - 1 : ~0u;
     if (st.ib.restart_index != ones) return no(d, "primitive restart index", st.ib.restart_index);
     switch (dr.prim) {
+    case abi::PipePrim::kTriangleStripAdj: // the parity of a triangle in its strip is not known
+        if (!st.gs || !hw_caps(d).gs_streams) return true;
+        [[fallthrough]];
     case abi::PipePrim::kLineLoop:
     case abi::PipePrim::kTriangleFan:
     case abi::PipePrim::kQuads:
@@ -313,18 +333,27 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     return true;
 }
 
-// Textures and constants of a pipe stage that its program reads
-bool setup_stage(Device& d, const P::State& st, uint32_t stage, const eu::Program& prog, StageBind& out) {
+// Storage buffer of whole dwords, below the 4 GiB of the address space
+bool storage_buffer(Device& d, const P::Mem& m, bool writes, HwCbuf& out) {
+    if (!m.size) return true;
+    if (!(writes ? before_gpu_write(d, m) : before_gpu_read(d, m))) return no(d, "storage buffer sync");
+    out.addr = pool_va(d, m), out.bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
+    return true;
+}
+
+// Textures, constants and, for graphics stages, the storage buffers of a pipe stage that its program reads
+bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& sh, StageBind& out) {
+    const eu::Program& prog = sh.prog;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
         if (!(prog.tex_mask >> u & 1)) continue;
-        const P::TexBinding& tb = st.tex[stage][u];
+        const P::TexBinding& tb = st.tex[stage][sh.source(u)];
         if (!tb.bound()) {
             out.tex[u] = HwSurf{}; // null surface: reads return 0
             out.tex[u].type = kSurftypeNull;
             continue;
         }
         if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
-        out.samp[u] = tb.samp;
+        out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
     }
     for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
@@ -332,6 +361,8 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const eu::Progra
         out.cb[b].cpu = c.cpu, out.cb[b].bytes = c.cpu || c.mem.size ? c.bytes : 0;
         out.cb[b].addr = c.cpu || !c.mem.size ? 0 : pool_va(d, c.mem);
     }
+    for (uint32_t b = 0; stage != P::kStageCs && b < P::kMaxGfxStorageBufs; ++b)
+        if (prog.sbuf_mask >> b & 1 && !storage_buffer(d, st.gfx_sbuf[stage][b], false, out.buf[b])) return false;
     return true;
 }
 
@@ -392,18 +423,27 @@ bool setup_stream_index(Device& d, DrawSetup& s, uint32_t vertices) {
     return true;
 }
 
+// Key of the geometry shader for a draw
+VarKey gs_key(const Device& d, const P::State& st, const P::Draw& dr) {
+    VarKey k = stage_key(d, st, P::kStageGs, st.gs);
+    k.strip = hw_caps(d).gs_streams && (dr.prim == abi::PipePrim::kTriangleStrip || dr.prim == abi::PipePrim::kTriangleStripAdj);
+    k.pv_first = k.strip && st.rs.flags & abi::kPipeRsFlatFirst;
+    return k;
+}
+
 // Geometry program of a draw that writes streams, with or without a geometry shader
 HwShader* stream_program(Device& d, const P::State& st, const P::Draw& dr, DrawSetup& s) {
     gpu::Vec<eu::StreamOut> out;
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
         if (!out.push({st.so.decl[i].sem, st.so.decl[i].index, st.so.decl[i].first})) return nullptr;
-    VarKey key = st.gs ? stage_key(d, st, P::kStageGs, st.gs) : VarKey{};
+    VarKey key = st.gs ? gs_key(d, st, dr) : VarKey{};
     key.pv_first = st.rs.flags & abi::kPipeRsFlatFirst;
     if (st.gs) return st.gs_ir ? variant(d, ps(st.gs), *st.gs_ir, key, s.vs->prog.vue, nullptr, &out) : nullptr;
     const bool points = dr.prim == abi::PipePrim::kPoints;
     const bool lines = dr.prim == abi::PipePrim::kLines || dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop;
     s.gs_in = s.gs_out = points ? S::GsPrim::kPoints : lines ? S::GsPrim::kLines : S::GsPrim::kTriangles;
     key.pass = static_cast<uint8_t>(1 + static_cast<uint32_t>(s.gs_in));
+    key.pass_id = st.fs && any_program(ps(st.fs)).prim_id;
     key.polygon = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip || dr.prim == abi::PipePrim::kPolygon;
     return st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, key, s.vs->prog.vue, nullptr, &out) : nullptr;
 }
@@ -415,14 +455,19 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     const bool streams = st.so.nbuf && hw_caps(d).gs_streams;
     if (st.gs && st.gs_ir) s.gs_in = st.gs_ir->gs_in, s.gs_out = st.gs_ir->gs_out;
     if (streams) s.gs = stream_program(d, st, dr, s);
-    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, stage_key(d, st, P::kStageGs, st.gs), s.vs->prog.vue);
+    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, gs_key(d, st, dr), s.vs->prog.vue);
     if ((st.gs || streams) && !s.gs) return no(d, "geometry program variant");
     if (s.gs) s.gs_stage = gs_stage;
-    if (st.gs && !setup_stage(d, st, P::kStageGs, s.gs->prog, *gs_stage)) return false;
+    if (st.gs && !setup_stage(d, st, P::kStageGs, *s.gs, *gs_stage)) return false;
     VarKey fkey = st.fs ? stage_key(d, st, 1, st.fs) : VarKey{};
     if (st.fs && !hw_caps(d).polygon_ids && any_program(ps(st.fs)).prim_id) { // two triangles per quad, one polygon per draw
         const bool quads = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip;
         fkey.id_shift = quads ? 1 : dr.prim == abi::PipePrim::kPolygon ? 31 : 0;
+    }
+    s.samples = P::target_samples(st), s.ms = st.ms;
+    if (st.fs && st.fs_ir && hw_caps(d).sample_shading && s.samples > 1 && (st.rs.flags & abi::kPipeRsMultisample)) {
+        fkey.per_sample = st.ms.per_sample(s.samples) || S::per_sample(*st.fs_ir);
+        if (fkey.per_sample || any_program(ps(st.fs)).sample_table) fkey.samples = static_cast<uint8_t>(s.samples);
     }
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, fkey, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade,
                               st.ms.alpha_to_coverage, (s.gs ? s.gs : s.vs)->prog.vue)
@@ -462,9 +507,9 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
         s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
     }
-    s.samples = P::target_samples(st), s.ms = st.ms;
-    s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
-    if (!setup_stage(d, st, 0, s.vs->prog, s.stage[0]) || !setup_stage(d, st, 1, s.fs->prog, s.stage[1])) return false;
+    s.ds = st.ds, s.rs = st.rs, s.views = st.views;
+    for (uint32_t i = 0; i < s.views; ++i) s.view[i] = P::view(st, i);
+    if (!setup_stage(d, st, 0, *s.vs, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {
         const P::VertexBuffer& v = st.vb[i];
         if (!v.mem.size) continue;
@@ -604,6 +649,8 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
     auto stage = [&](const StageBind& x) {
         for (const HwCbuf& c : x.cb)
             if (!c.cpu && c.bytes) add({c.addr, c.addr + c.bytes});
+        for (const HwCbuf& c : x.buf)
+            if (c.bytes) add({c.addr, c.addr + c.bytes});
         for (const HwSurf& t : x.tex)
             if (t.bound() && !t.local) add(range_of(t));
     };
@@ -663,6 +710,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!q[k]) continue;
         s->count[k] = {q[k]->counted ? 0 : q[k]->open.gtt, q[k]->open.gtt + 8}, counts = true;
     }
+    s->statistics = s->count[kCountSamples].end || !d.r3d->query[kCountSamples]; // no draw counts in somebody else's query
     if (ok) keep_zs(d.r3d->od, *s, hw_caps(d).zs_combined);
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
@@ -734,14 +782,8 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     const S::Module& ir = *st.cs_ir;
     Images images;
     if (!setup_images(d, st, s, images)) return false;
-    for (const S::StorageBuf& sb : ir.sbufs) {
-        const P::Mem& m = st.sbuf[sb.binding];
-        s.buf_mask |= 1u << sb.binding;
-        if (!m.size) continue;
-        if (!(sb.writes ? before_gpu_write(d, m) : before_gpu_read(d, m))) return no(d, "storage buffer sync");
-        // whole dwords, below the 4 GiB of the address space
-        s.buf[sb.binding].addr = pool_va(d, m), s.buf[sb.binding].bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
-    }
+    for (const S::StorageBuf& sb : ir.sbufs)
+        if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, s.stage.buf[sb.binding])) return false;
     if (x.indirect.size) {
         if (!before_gpu_read(d, x.indirect)) return no(d, "indirect buffer sync");
         s.indirect = pool_va(d, x.indirect);
@@ -753,7 +795,7 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     gather_ones(st, P::kStageCs, any_program(ps(st.cs)), key);
     s.cs = !key.plain() || !ir.images.empty() ? variant(d, ps(st.cs), ir, key, {}, &images) : ps(st.cs)->var[0][0];
     if (!s.cs) return no_else(d, "compute program variant");
-    return setup_stage(d, st, P::kStageCs, s.cs->prog, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
+    return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
 }
 
 [[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {
@@ -840,16 +882,16 @@ abi::PipeFmt blit_fmt(abi::PipeFmt f) {
     return n == 2 ? abi::PipeFmt::kR16Uint : n == 4 ? abi::PipeFmt::kR32Uint : abi::PipeFmt::kR32G32Uint;
 }
 
-bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
-               abi::PipeFilter f, bool mirror_x, bool mirror_y) {
-    Device& d = dev(self);
+// Blit of sr, or of the pixels dr of the blit part, which read texels of sr
+bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+               abi::PipeFilter f, bool mirror_x, bool mirror_y, const P::Blit* part = nullptr) {
     P::Surface ds = dst, ss = src;
     if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt))
         return no(d, "depth blit between formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
     // Unfiltered blits copy texels of a colour format without render support as integers
     if (ds.fmt == ss.fmt && !fmt_render(ds.fmt) && !P::fmt_info(ds.fmt).compressed && P::fmt_info(ds.fmt).bytes == 4 &&
-        (f == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
+        (f == abi::PipeFilter::kNearest || (!part && dr.w == sr.w && dr.h == sr.h)))
         ds.fmt = ss.fmt = abi::PipeFmt::kR32Uint;
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat)
@@ -865,17 +907,35 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     } else if (!color_target(d, ds, false, to) || !color_source(d, ss, from)) {
         return no(d, "blit surface shadow");
     }
-    const bool copy = !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
+    const bool copy = !part && !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
     const bool done = !copy ? false
                       : from.tiled_y || to.tiled_y
                           ? d.blt_tiled && blt_copy(d, di.bytes, {to.addr, to.pitch, to.tiled_y}, dr.x, dr.y,
                                                     {from.addr, from.pitch, from.tiled_y}, sr.x, sr.y, dr.w, dr.h)
                           : blt_blit(d, ds, dr, ss, sr);
-    if (!done &&
-        !rect_blit(d, to, dr, from, sr, sint ? abi::PipeFilter::kNearest : f, sint, mirror_x, mirror_y))
+    if (sint) f = abi::PipeFilter::kNearest;
+    if (!done && !(part ? rect_blit(d, to, dr, from, *part, f, sint) : rect_blit(d, to, dr, from, sr, f, sint, mirror_x, mirror_y)))
         return no(d, "blit draw");
     shadows_gpu_wrote(d, ds.mem);
     return true;
+}
+
+bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+               abi::PipeFilter f, bool mirror_x, bool mirror_y) {
+    return blit_rect(dev(self), dst, dr, src, sr, f, mirror_x, mirror_y);
+}
+
+// Scaled colour blits with a clip, or a source rectangle that reaches beyond the surface
+bool blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    const P::BlitSpan x = P::blit_span(b, 0, dst.width, src.width), y = P::blit_span(b, 1, dst.height, src.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    // the texels that are read, with the neighbours of filtering
+    const auto lo = [](float a, float z) { const float v = (a < z ? a : z) - 1.0f; return v > 0.0f ? static_cast<uint32_t>(v) : 0u; };
+    const auto hi = [](float a, float z, uint32_t n) { const float v = (a < z ? z : a) + 2.0f; return v < static_cast<float>(n) ? static_cast<uint32_t>(v) : n; };
+    P::Rect sr{lo(x.s0, x.s1), lo(y.s0, y.s1), hi(x.s0, x.s1, src.width), hi(y.s0, y.s1, src.height)};
+    sr.w -= sr.x, sr.h -= sr.y;
+    return blit_rect(d, dst, dr, src, sr, b.filter, false, false, &b);
 }
 
 uint64_t tex_size_hook(FbDev* self, const P::Texture& t) { return ms_tex_size(dev(self), t); }
@@ -884,7 +944,8 @@ bool blit_region_hook(FbDev* self, const P::Surface& dst, const P::Surface& src,
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok) return false;
     ++d.r3d->serial;
-    return blit_region(d, dst, src, b);
+    if (blit_region(d, dst, src, b)) return true;
+    return b.mask == abi::kPipeBlitColor && dst.samples == 1 && src.samples == 1 && !P::unscaled(b) && blit_scaled(d, dst, src, b);
 }
 
 bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -895,7 +956,7 @@ bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uin
     if (x > pitch_px || w > pitch_px - x || y > max || h > max - y || (uint64_t{w} + 7) / 8 * h > len) return false;
     const uint32_t pitch = pitch_px * 4;
     const uint64_t first = dst_off + uint64_t{y} * pitch, bytes = uint64_t{h} * pitch;
-    if (first > pool_size(d) || bytes > pool_size(d) - first) return false;
+    if (!pool_has(d, first, bytes)) return false;
     const P::Mem m{first, bytes};
     HwSurf s;
     s.addr = pool_gtt(d) + first, s.format = fmt_uint_alias(4), s.integer = true;
@@ -913,12 +974,12 @@ bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data
     if (!row || !rows) return true;
     if (pitch < row && rows > 1) return false;
     const uint64_t span = pitch * (rows - 1) + row;
-    if (dst > pool_size(d) || span > pool_size(d) - dst) return false;
+    if (!pool_has(d, dst, span)) return false;
     const P::Mem m{dst, span};
     const auto* s = static_cast<const uint8_t*>(data);
     if (!d.r3d || !d.r3d->ok || !d.rcs->ok) {
         if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
-        for (uint32_t r = 0; r < rows; ++r) cpu_write(pool_cpu(d) + dst + r * pitch, s + size_t{r} * row, row);
+        for (uint32_t r = 0; r < rows; ++r) cpu_write(pool_cpu(d, dst) + r * pitch, s + size_t{r} * row, row);
         return true;
     }
     if (!before_gpu_write(d, m)) return false;
@@ -949,7 +1010,7 @@ bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     return true;
 }
 
-bool sync_read_hook(FbDev* self, uint32_t vram_off, uint32_t, uint32_t, uint32_t, uint32_t) {
+bool sync_read_hook(FbDev* self, uint64_t vram_off, uint32_t, uint32_t, uint32_t, uint32_t) {
     Device& d = dev(self);
     return before_cpu_access(d, P::Mem{vram_off, 1}, false) && gpu_idle(d);
 }
@@ -967,7 +1028,7 @@ void wait_idle_hook(FbDev* self) {
 
 bool vram_reclaim_hook(FbDev* self) { return vram_reclaim(dev(self)); }
 
-void vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
+void vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
 
 } // namespace
 

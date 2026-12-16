@@ -48,6 +48,7 @@ struct NicDev {
     uint32_t irq_id = 0;
     uint32_t irq_wakeups = 0;
     uint32_t irq_timeouts = 0;
+    uint32_t irq_silent = 0;       // of them since the last interrupt
     uint32_t rx_reposted = 0;
     uint32_t rx_overflows = 0;
     uint32_t rx_ring_size = 16;

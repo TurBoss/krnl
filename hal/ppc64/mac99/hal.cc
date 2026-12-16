@@ -7,6 +7,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
+#include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
 
 extern "C" {
@@ -125,7 +126,10 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
     g_aspaces.init(cb, phys_ptr, kMaxAspaces);
 }
 bool irq_enable(hal::IrqId) { return true; }
-uint64_t rtc_read_epoch() { return 0; }
+hal::BootClock g_clock;
+uint64_t rtc_read_epoch() {
+    return g_clock.now(hal::ieee1275::cuda_get_time, timer_now(), static_cast<uint32_t>(kPpc64TimebaseHz));
+}
 
 hal::AspaceId aspace_create() {
     const hal::AspaceId id = g_aspaces.alloc();
@@ -252,10 +256,14 @@ void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
     auto* d = reinterpret_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
-    for (size_t i = 0; i < len; i += 32) {
-        asm volatile("dcbst 0, %0; sync; icbi 0, %0" : : "r"(dst + i) : "memory");
-    }
-    asm volatile("isync" ::: "memory");
+}
+
+void icache_sync(hal::PhysAddr pa, size_t len) {
+    const uintptr_t start = static_cast<uintptr_t>(pa) & ~uintptr_t{31}, end = static_cast<uintptr_t>(pa) + len;
+    for (uintptr_t a = start; a < end; a += 32) asm volatile("dcbst 0, %0" : : "r"(a) : "memory");
+    asm volatile("sync" ::: "memory");
+    for (uintptr_t a = start; a < end; a += 32) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
+    asm volatile("sync; isync" ::: "memory");
 }
 
 void phys_zero(hal::PhysAddr dst, size_t len) {
@@ -313,7 +321,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* f = reinterpret_cast<TrapFrame64*>(ctx);
     *f = TrapFrame64{};
     ctx->step = false;
-    f->r[1]  = (user_sp - 32u) & ~15ULL; // ELFv2 caller save area (16(r1) LR slot inside stack page)
+    f->r[1]  = user_sp;                  // argc is at 0(r1), as on Linux
     f->r[3]  = arg0;
     f->r[12] = entry;                    // ELFv2 global entry point address for TOC (r2) setup
     f->srr0  = entry;
@@ -518,6 +526,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .icache_sync = icache_sync,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
@@ -541,6 +550,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .shutdown = shutdown,
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
+        .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
     };
 
@@ -576,6 +586,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .arch_name = "ppc64",
         .platform_name = "mac99",
         .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
+        .call_frame = 32, // back chain, CR, link register and TOC
     };
 
     kern_main(ops, boot);
