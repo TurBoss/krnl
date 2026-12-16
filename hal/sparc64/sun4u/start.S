@@ -26,22 +26,29 @@ _start:
 
     /*
      * OpenBIOS loads our ELF at PA 0x00400000, VA 0x40004000.
-     * Lock a 4 MiB identity-mapped TLB entry for VA=PA=0x00400000 in both
-     * ITLB and DTLB (Context 0, V=1, SIZE=3(4M), L=1, CP=1, CV=1, P=1, W=1)
-     * so our kernel + trap table + stacks at 0x00400000..0x007FFFFF never miss!
+     * Lock identity-mapped 4 MiB TLB entries up to _kernel_end in both ITLB and
+     * DTLB (Context 0, V=1, SIZE=3(4M), L=1, CP=1, CV=1, P=1, W=1), so that
+     * kernel, trap table and stacks never miss.
      */
-    sethi   %hi(0x00400000), %g1        /* %g1 = 0x00400000 (VA | ctx=0) */
+    sethi   %hi(0x00400000), %g1        /* VA | ctx=0 */
+    mov     %g1, %g5                    /* page size */
+    sethi   %hi(_kernel_end), %g4
+    or      %g4, %lo(_kernel_end), %g4
     mov     0x30, %g2                   /* Tag Access reg offset */
-    stxa    %g1, [%g2] 0x50             /* IMMU Tag Access = 0x00400000 */
-    stxa    %g1, [%g2] 0x58             /* DMMU Tag Access = 0x00400000 */
-    /* Build TTE = (0xEULL << 60) | 0x00400077 (V, 4M, L, CP, CV, P, W, G=Global!) */
-    mov     0xE, %g3
-    sllx    %g3, 60, %g3
-    or      %g3, %g1, %g3
-    or      %g3, 0x77, %g3
-    stxa    %g3, [%g0] 0x54             /* IMMU Data In (locked 4 MiB) */
-    stxa    %g3, [%g0] 0x5C             /* DMMU Data In (locked 4 MiB) */
+    mov     0xE, %g6
+    sllx    %g6, 60, %g6
+    or      %g6, 0x77, %g6              /* V, 4M, L, CP, CV, P, W, G */
+.Llock:
+    stxa    %g1, [%g2] 0x50             /* IMMU Tag Access */
+    stxa    %g1, [%g2] 0x58             /* DMMU Tag Access */
+    or      %g6, %g1, %g3
+    stxa    %g3, [%g0] 0x54             /* IMMU Data In */
+    stxa    %g3, [%g0] 0x5C             /* DMMU Data In */
     membar  #Sync
+    add     %g1, %g5, %g1
+    cmp     %g1, %g4
+    blu     %xcc, .Llock
+    nop
 
     /* Jump from OpenBIOS VA (0x40004xxx) to our linked identity VA (0x00400xxx) */
     sethi   %hi(.Llow), %g1
