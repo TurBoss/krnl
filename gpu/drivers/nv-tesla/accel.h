@@ -85,8 +85,6 @@ struct Prog {
     gpu::Vec<gpu::shader::Io> io; // module inputs (FP) or outputs (VP) for linkage
     uint32_t off = 0, bytes = 0;
     uint32_t last_use = 0; // fence sequence of the last draw using the code
-    bool color0_all = false;
-    Prog* bcast[8] = {};   // gl_FragColor broadcast to n render targets (index n - 1, n >= 2), built on first use
 };
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the
