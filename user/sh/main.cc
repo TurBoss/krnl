@@ -743,6 +743,23 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
+// hello mode 21 writes 64 console lines in a burst; its exit code counts the writes the kernel refused.
+[[gnu::noinline]] void run_constest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "hello";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 21u, 194));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    char out[64];
+    size_t pos = usr::append_str(out, 0, rc == 0 ? "[sh] cons_burst OK (refused=0)\n" : "[sh] cons_burst FAIL (refused=");
+    if (rc != 0) {
+        pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 999));
+        pos = usr::append_str(out, pos, ")\n");
+    }
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 [[gnu::noinline]] void run_forktest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "hello";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -5341,6 +5358,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/rtc");
     } else if (cmd_eq(cmd, "forktest")) {
         run_forktest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "constest")) {
+        run_constest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cowtest")) {
         run_cowtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sigtest")) {

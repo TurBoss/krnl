@@ -79,13 +79,13 @@ inline abi::Sqe make_sqe(abi::OpCode op,
 
 inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
     ring_push(ring, sqe);
-    // A synchronous service request stays at the SQ head while the server
-    // runs. Re-enter to collect its reply without submitting a second request.
+    // A synchronous service request, or a write held back by a full terminal queue, stays at the
+    // SQ head while the server runs. Re-enter to complete it without submitting a second request.
     do {
         abi::sys_ring_enter(&ring, 0);
         abi::Cqe cqe;
         if (ring_pop_cqe(ring, cqe)) return cqe.result;
-    } while ((sqe.flags & abi::kSqeFlagWaitReply) && ring.sq_head != ring.sq_tail);
+    } while (ring.sq_head != ring.sq_tail);
     return abi::kErrInval;
 }
 

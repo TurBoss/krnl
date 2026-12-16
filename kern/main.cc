@@ -1062,6 +1062,7 @@ struct Task {
     int32_t blocked_irq;
     int32_t blocked_pipe_idx;
     uint8_t blocked_pipe_dir; // 1 = read, 2 = write
+    uint32_t blocked_space_svc1; // terminal service + 1 whose full queue holds a write back, 0 = none
     bool blocked_needs_reply;
     uint64_t blocked_deadline_ticks;
     bool blocked_xcore;
@@ -1594,6 +1595,35 @@ void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_own
             kick_idle_cpu_for(i);
         }
     }
+}
+
+uint32_t g_space_waits = 0; // upper bound of tasks waiting for terminal queue space: 0 skips the scan on dequeue
+
+void wake_space_waiters(uint32_t svc_idx) {
+    if (!g_space_waits) return;
+    g_space_waits = 0;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state != TaskState::kBlocked || !g_tasks[i].blocked_space_svc1) continue;
+        if (g_tasks[i].blocked_space_svc1 != svc_idx + 1) {
+            ++g_space_waits;
+            continue;
+        }
+        g_tasks[i].state = TaskState::kRunnable;
+        g_tasks[i].blocked_space_svc1 = 0;
+        kick_idle_cpu_for(i);
+    }
+}
+
+// A write to a terminal whose queue is full waits for the server to take a message and is then
+// dispatched again (back-pressure): console output is never dropped. The server itself cannot wait.
+int32_t wait_service_space(Task* t, uint32_t svc_idx, bool* should_resched) {
+    if (g_services[svc_idx].terminal && g_services[svc_idx].owner_task_idx != current_idx_ref()) {
+        t->state = TaskState::kBlocked;
+        t->blocked_space_svc1 = svc_idx + 1;
+        ++g_space_waits;
+        *should_resched = true;
+    }
+    return abi::kErrAgain;
 }
 
 void wake_pipe_waiters(uint8_t pipe_idx, uint8_t dir) {
@@ -3058,7 +3088,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             g_hal->ipi_send(g_sec_cpu_id);
         } else {
             if (svc.tail - svc.head >= kServiceQueueCap) {
-                return abi::kErrAgain;
+                return wait_service_space(t, fd.service_idx, should_resched);
             }
             svc.queue[svc.tail % kServiceQueueCap] = msg;
             ++g_zero_copy_writes;
@@ -3097,7 +3127,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_hal->ipi_send(g_sec_cpu_id);
     } else {
         if (svc.tail - svc.head >= kServiceQueueCap) {
-            return abi::kErrAgain;
+            return wait_service_space(t, fd.service_idx, should_resched);
         }
         svc.queue[svc.tail % kServiceQueueCap] = msg;
         ++svc.tail;
@@ -4328,6 +4358,7 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     if (!copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
     ++svc.head;
     if (svc.head == svc.tail) g_ready_services &= ~(1ULL << endpoint);
+    wake_space_waiters(endpoint);
     return static_cast<int32_t>(sizeof(msg));
 }
 
@@ -6151,6 +6182,7 @@ struct DynamicElfStage {
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
+    t.blocked_space_svc1 = 0;
     t.blocked_pipe_dir = 0;
     t.pending_path_shm = 0;
     t.is_server = is_server;
@@ -6308,6 +6340,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
         }
         g_ready_services &= ~(1ULL << i);
         svc.active = false;
+        wake_space_waiters(static_cast<uint32_t>(i));
         svc.remote_cpu = 0;
         svc.path[0] = '\0';
         svc.path_len = 0;
@@ -6434,6 +6467,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         if (t.state == TaskState::kBlocked) {
             t.sleep_until_tick = 0;
             t.blocked_pipe_idx = -1;
+            t.blocked_space_svc1 = 0;
             t.blocked_wait_tid = -1;
             t.blocked_futex_va = 0;
             t.blocked_svc_idx = -1;
@@ -6472,6 +6506,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
     t.sleep_until_tick = 0;
     t.alarm_tick = 0;
     t.blocked_pipe_idx = -1;
+    t.blocked_space_svc1 = 0;
     t.blocked_wait_tid = -1;
     t.blocked_svc_idx = -1;
     t.blocked_needs_reply = false;
@@ -7364,6 +7399,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.blocked_wait_tid = -1;
     t.blocked_irq = -1;
     t.blocked_pipe_idx = -1;
+    t.blocked_space_svc1 = 0;
     t.blocked_pipe_dir = 0;
     t.blocked_needs_reply = false;
     t.blocked_deadline_ticks = 0;
@@ -7510,6 +7546,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_wait_tid = -1;
     child.blocked_irq = -1;
     child.blocked_pipe_idx = -1;
+    child.blocked_space_svc1 = 0;
     child.blocked_pipe_dir = 0;
     child.blocked_needs_reply = false;
     child.blocked_deadline_ticks = 0;
@@ -8168,7 +8205,7 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
     const bool wait_io = (sqe.flags & abi::kSqeFlagWaitReply) &&
                          (sqe.opcode == static_cast<uint8_t>(abi::OpCode::kRead) ||
                           sqe.opcode == static_cast<uint8_t>(abi::OpCode::kWrite));
-    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd || wait_io)) {
+    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd || wait_io || t->blocked_space_svc1)) {
         *retry_in_place = true;
         return res;
     }
@@ -9496,6 +9533,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
+    t.blocked_space_svc1 = 0;
     t.blocked_pipe_dir = 0;
     t.pending_path_shm = 0;
     for (size_t i = 0; i < kMaxFds; ++i) {
