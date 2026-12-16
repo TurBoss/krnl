@@ -91,10 +91,7 @@ void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
 void glBindBufferOffsetEXT(GLenum target, GLuint index, GLuint buffer, GLintptr offset) {
     if (!begin_reject() && buffer && !words(offset)) return set_err(GL_INVALID_VALUE);
     GlXfbBinding* b;
-    const GlBuffer* bo = bind_point(target, index, buffer, b);
-    if (!bo) return;
-    const size_t off = static_cast<size_t>(offset);
-    *b = {buffer, off, bo->size > off ? (bo->size - off) & ~size_t{3u} : 0u};
+    if (bind_point(target, index, buffer, b)) *b = {buffer, static_cast<size_t>(offset), 0u}; // to its current end
 }
 
 void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
