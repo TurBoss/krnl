@@ -405,6 +405,7 @@ bool compile_ir_to_tgsi(const gpu::shader::Module& m, gpu::Vec<char>& out) {
         // Texture ops
         const OpInfo& oi = op_info(in.op);
         if (oi.cls == OpClass::kTex) {
+            if (in.op == Op::kTg4 || in.op == Op::kLodq) return false;
             const char* tname = tex_target_name(in.target);
             if (in.op == Op::kTex || in.op == Op::kTxp) {
                 if (in.src[0].rel != kNoRel) emit_rel_addr(e, in.src[0].rel, in.src[0].rel_comp);

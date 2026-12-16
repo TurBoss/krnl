@@ -457,6 +457,7 @@ void Isel::cube_coord(Opnd c[3]) {
 }
 
 void Isel::tex(const S::Inst& x) {
+    if (x.op == S::Op::kTg4 || x.op == S::Op::kLodq) return fail("texture gather and lod query not implemented");
     const bool fs = m.stage == S::Stage::kFragment;
     if (x.unit >= kMaxTexUnits) return fail("texture unit beyond 31");
     const TexShape sh = shape(x.target);

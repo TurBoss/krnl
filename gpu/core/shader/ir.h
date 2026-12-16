@@ -71,6 +71,7 @@ struct Dst {
     X(ILt, 2, kI) X(IGe, 2, kI) X(IEq, 2, kI) X(INe, 2, kI) X(ULt, 2, kI) X(UGe, 2, kI) /* -> bool */                  \
     X(I2F, 1, kI) X(U2F, 1, kI) X(F2I, 1, kI) X(F2U, 1, kI) /* saturating, NaN -> 0 */                                 \
     X(Tex, 1, kTex) X(Txb, 2, kTex) X(Txl, 2, kTex) X(Txp, 1, kTex) X(Txd, 3, kTex) X(Txf, 2, kTex) X(Txs, 1, kTex)   \
+    X(Tg4, 2, kTex) X(Lodq, 1, kTex)                                                                                   \
     X(If, 1, kCtl) X(Else, 0, kCtl) X(EndIf, 0, kCtl) X(Loop, 0, kCtl) X(EndLoop, 0, kCtl) X(Break, 0, kCtl)           \
     X(Cont, 0, kCtl) X(Kill, 1, kCtl) /* discard if s0.x != 0, or always when s0 is kNone */ X(Ret, 0, kCtl)
 
@@ -94,6 +95,9 @@ const OpInfo& op_info(Op op);
 // array layer after the coordinates and before the reference); TXB s1.x = bias; TXL s1.x = lod;
 // TXP divides s0 by s0.w; TXD s1 = d/dx, s2 = d/dy; TXF s0 = i32 texel coords, s1.x = i32 lod;
 // TXS s0.x = i32 lod, result = i32 (width, height, depth/layers, levels).
+// TG4 (gather) s0 as TEX, s1.x = i32 component: that component of the base level's bilinear footprint texels
+// (i0,j1), (i1,j1), (i1,j0), (i0,j0), or their depth compare results for shadow targets.
+// LODQ (fragment only) s0 as TEX: result.x = mip level accessed by the sampler, .y = computed LOD (with bias).
 enum class TexTarget : uint8_t {
     k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kShadow1D, kShadow2D, kShadowCube, kShadow2DArray,
     kShadowRect, kShadow1DArray,

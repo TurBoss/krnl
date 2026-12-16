@@ -1189,6 +1189,10 @@ void Isel::alu(const Inst& in) {
 // Texture lookups: arguments x, y, z, layer, reference, bias / lod (texture.rst) in one register tuple that
 // also receives the results; the TIC / TSC entry selects the dimensionality and the depth compare
 void Isel::tex(const Inst& in) {
+    if (in.op == Op::kTg4 || in.op == Op::kLodq) {
+        fail("texture gather and lod query not implemented");
+        return;
+    }
     cnext_ = 0;
     const TexInfo t = tex_info(in.target);
     const uint8_t unit = in.unit;

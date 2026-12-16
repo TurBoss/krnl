@@ -309,8 +309,10 @@ bool validate(const Module& m, const char** err) {
             return fail("bad destination operand");
         }
         if (oi.cls == OpClass::kTex && !sampler_ok(m, in)) return fail("undeclared sampler or target mismatch");
-        if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill) && m.stage != Stage::kFragment)
+        if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq) && m.stage != Stage::kFragment)
             return fail("fragment-only op");
+        if (in.op == Op::kTg4 && (in.src[1].file != File::kImm || in.src[1].rel != kNoRel))
+            return fail("gather component is not an immediate");
         switch (in.op) {
         case Op::kIf: cf.push(1); break;
         case Op::kElse:

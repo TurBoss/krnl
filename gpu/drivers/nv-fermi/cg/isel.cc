@@ -964,6 +964,10 @@ void Isel::alu(const Inst& in) {
 
 // Texture sampling: s0 = [layer] + coordinates, s1 = [lod / bias] + [depth reference] (NVC0LoweringPass::handleTEX)
 void Isel::tex(const Inst& in) {
+    if (in.op == Op::kTg4 || in.op == Op::kLodq) {
+        fail("texture gather and lod query not implemented");
+        return;
+    }
     pnext_ = 0;
     const TexInfo t = tex_info(in.target);
     const uint8_t unit = in.unit;
