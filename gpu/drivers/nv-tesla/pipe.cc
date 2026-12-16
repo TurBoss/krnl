@@ -1871,7 +1871,7 @@ bool blit_formats(PipeFmt df, PipeFmt sf, bool raw, uint32_t& dfmt, uint32_t& sf
         return true;
     }
     dfmt = tex_fmt(df).rt, sfmt = tex_fmt(sf).rt;
-    if (!dfmt || !sfmt) return false;
+    if (!nv::g80::surf_2d(dfmt) || !nv::g80::surf_2d(sfmt)) return false;
     if (dfmt == sfmt) return true;
     auto rgba8 = [](PipeFmt f) {
         const P::FmtInfo& fi = P::fmt_info(f);

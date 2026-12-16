@@ -288,5 +288,7 @@ inline uint32_t blit_axis(uint32_t d0, uint32_t dn, uint32_t s0, uint32_t sn, bo
 
 // Formats the 2D engine copies only unconverted (NV50_ENG2D_NOCONVERT_FORMATS).
 inline bool noconv_2d(uint32_t f) { return f == 0xe5 || f == 0xee || f == 0xef || f == 0xf2 || f == 0xf3 || f == 0xf4 || f == 0xf7; }
+// Surface formats of the G80 2D engine (Mesa NV50_ENG2D_SUPPORTED_FORMATS); others are a DATA_ERROR on DST_FORMAT
+inline bool surf_2d(uint32_t f) { return f >= 0xc0 && (0xff0843e080608409ull >> (f - 0xc0) & 1); }
 
 } // namespace fb::nv::g80
