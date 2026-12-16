@@ -28,6 +28,7 @@ struct HwCaps {
     bool zs_combined = false;    // depth and stencil are one buffer
     bool logic_int = true;       // logic operations also on targets that are not UNORM
     bool compute = true;
+    bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
     bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
@@ -360,6 +361,7 @@ inline uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
 // render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 uint8_t channel_select(uint8_t swizzle); // of a pipe texture, as in HwSurf::swizzle
+bool gather_surface(HwSurf& s); // Gfx7.5: changes the surface of a texture to what gather4 needs; false: nothing to change
 Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible = false);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
 bool has_stencil(const gpu::pipe::Surface& zs);
