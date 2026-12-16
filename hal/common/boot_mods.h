@@ -108,6 +108,8 @@ extern const uint8_t g_mod_glgears_end[];
 #if defined(__x86_64__) || defined(__i386__)
 extern const uint8_t g_mod_intel_temp_drv_start[];
 extern const uint8_t g_mod_intel_temp_drv_end[];
+extern const uint8_t g_mod_intel_power_drv_start[];
+extern const uint8_t g_mod_intel_power_drv_end[];
 extern const uint8_t g_mod_amd_temp_drv_start[];
 extern const uint8_t g_mod_amd_temp_drv_end[];
 extern const uint8_t g_mod_acpi_srv_start[];
@@ -179,6 +181,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);
 #if defined(__x86_64__) || defined(__i386__)
     add("intel-temp-drv", g_mod_intel_temp_drv_start, g_mod_intel_temp_drv_end);
+    add("intel-power-drv", g_mod_intel_power_drv_start, g_mod_intel_power_drv_end);
     add("amd-temp-drv", g_mod_amd_temp_drv_start, g_mod_amd_temp_drv_end);
     add("acpi-srv", g_mod_acpi_srv_start, g_mod_acpi_srv_end);
     add("acpi-button-drv", g_mod_acpi_button_drv_start, g_mod_acpi_button_drv_end);

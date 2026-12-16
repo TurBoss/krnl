@@ -142,9 +142,7 @@ bool upload_submit(size_t cs_bytes) {
     return r >= 0;
 }
 
-void sleep_ms(uint32_t ms) {
-    (void)usr::ring_call(ctx().ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 0));
-}
+void sleep_ms(uint32_t ms) { usr::sleep_ms(ctx().ring, ms); }
 
 uint64_t now_us() { return usr::clock_us(ctx().ring); }
 

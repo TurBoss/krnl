@@ -1450,8 +1450,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             const char* rel = pv.data();
             const size_t rlen = pv.len();
-            const bool exclusive = (msg.file_offset & (abi::kOpenCreate | abi::kOpenExclusive)) ==
-                                   (abi::kOpenCreate | abi::kOpenExclusive);
+            const bool exclusive = abi::must_create(msg.file_offset);
             if (exclusive && fs.resolve_path(rel, rlen, false) != 0) {
                 reply_status = abi::kErrExists;
             } else if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {

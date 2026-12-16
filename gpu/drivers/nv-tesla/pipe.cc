@@ -452,9 +452,9 @@ PipeFmt zs_view(PipeFmt f) {
 // in their zeta storage type, as Mesa nv50_blit_set_dst) take their colour view
 PipeFmt rt_view(PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? zs_view(f) : f; }
 
-// Pitch targets of 4-byte formats may draw through the colour copies, which hold raw texels of 4 bytes (unaligned
-// pitches, depth). Other texel sizes draw into the pitch surface only (acquire). Native 3D slices are drawn in place,
-// 16-byte ones through the BLOCKLINEAR_128 window (native_base).
+// Pitch targets may draw through the colour copies, which hold raw bytes in 4-byte texels (unaligned pitches, depth),
+// 16-byte texels in BLOCKLINEAR_128 storage. Native 3D slices are drawn in place, 16-byte ones through the
+// BLOCKLINEAR_128 window (native_base).
 bool colour_ok(const Device& d, const P::Surface& s) {
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
     if (!nv::g80::rt_fmt(rt_view(s.fmt)) || (rt_view(s.fmt) != s.fmt && s.samples < 2))
@@ -591,25 +591,13 @@ bool zs_ok(const Device& d, const P::Surface& s) {
     return pitch_surf_ok(d, s) || no(d, "depth target pitch or size");
 }
 
-// Texels of 1, 2 and 8 bytes take raw 4-byte block-linear copies (CSurf) like 4-byte ones: the BLOCKLINEAR storage
-// type holds them and the layout depends on bytes per row only. 16-byte texels take BLOCKLINEAR_128 copies.
-bool wide_copy(const Device& d, const P::Surface& s) {
-    return !(s.pitch & 3) && (P::fmt_info(s.fmt).bytes != 16 || !((d.scanout_vram + s.mem.vram) & 15));
-}
-
 // Unbound (kPipeNone) colour targets become null render targets; bound ones may not share memory.
 bool targets_ok(const Device& d, const P::State& st) {
     if (st.ncolor > P::kMaxTargets) return no(d, "colour targets", st.ncolor);
-    bool wide = false, block = st.zs.valid() || st.count_samples;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) continue;
         if (!colour_ok(d, s)) return false;
-        if (s.pitch && P::fmt_info(s.fmt).bytes != 4 && !wide_copy(d, s)) {
-            if (!pitch_aligned(d, s)) return no(d, "colour target pitch or alignment of wide texels");
-            wide = true;
-        }
-        block |= !s.pitch;
         for (uint32_t j = 0; j < i; ++j) {
             const P::Surface& o = st.color[j];
             if (!o.valid()) continue;
@@ -620,8 +608,6 @@ bool targets_ok(const Device& d, const P::State& st) {
                 return no(d, "overlapping colour targets");
         }
     }
-    // targets without block-linear copies (wide_copy), which depth and native slices need
-    if (wide && block) return no(d, "uncopyable pitch colour target with depth or block-linear targets");
     return !st.zs.valid() || zs_ok(d, st.zs);
 }
 
@@ -859,8 +845,6 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
         const P::Surface& s = st.color[i];
         if (s.valid() && (s.layers > 512 || !layers_ok(d, s))) return no(d, "layered colour target", s.layers);
-        if (s.valid() && s.layers > 1 && s.pitch && P::fmt_info(s.fmt).bytes != 4 && !wide_copy(d, s))
-            return no(d, "layered colour target without a block-linear copy");
     }
     if (st.zs.valid() && (st.zs.layers > 512 || !layers_ok(d, st.zs))) return no(d, "layered depth target", st.zs.layers);
     const Prog& last = gp ? *gp : *vp;
@@ -920,7 +904,6 @@ struct Rt {
     uint64_t blk = 0;   // block-linear colour target VA of a native 3D slice (pitch holds its width)
     uint32_t pitch = 0; // bytes
     uint32_t rt_fmt = 0, h = 0;
-    bool wide = false;  // texels without block-linear copies (wide_copy): drawn only in the pitch surface
     uint32_t bytes = 4; // per texel; copies count 4-byte units
     uint32_t layers = 1;
     uint64_t layer_stride = 0; // pitch target: between its layers in the BO; drawn in place: in the storage
@@ -995,12 +978,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         r.layer_stride = r.layers > 1 ? s.layer_stride : 0;
         t.block |= r.layers > 1;
         r.bytes = P::fmt_info(s.fmt).bytes;
-        r.wide = r.bytes != 4 && !wide_copy(d, s);
-        if (r.wide) {
-            if (!pitch_aligned(d, s)) return no(d, "colour target pitch or alignment of wide texels");
-            continue;
-        }
-        const CSurf* cs = csurf_find(a, r.col, s.pitch / 4);
+        const CSurf* cs = csurf_find(a, r.col, s.pitch);
         t.block |= (cs && (cs->active || cs->clean)) || !pitch_aligned(d, s);
     }
     // samples are counted with a zeta surface bound only, so a counted draw without depth gets one
@@ -1008,7 +986,8 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     for (uint32_t i = 0; count && !t.z && i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.col && !r.blk) continue;
-        if (!(t.z = zeta_count(d, r.col ? r.pitch / 4 : r.pitch, r.h, t.layers))) return false;
+        // RT_HORIZ of the copy: its 4-byte row units in texels
+        if (!(t.z = zeta_count(d, r.col ? (r.pitch + 3) / 4 * 4 / r.bytes : r.pitch, r.h, t.layers))) return false;
         t.block = true;
     }
     if (!t.block) { // drawn in the pitch surface: copies of other ranges over it (layered ones) go back first
@@ -1022,13 +1001,12 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     for (uint32_t i = 0; i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.has_col) continue;
-        if (r.wide) return no(d, "block-linear copy of a colour target pitch", r.pitch);
-        const uint32_t px = r.pitch / 4;
+        const uint32_t px = (r.pitch + 3) / 4; // 4-byte units of a copy row
         const bool b128 = r.bytes == 16;
-        const CSurf* cs = csurf_find(a, r.col, px);
+        const CSurf* cs = csurf_find(a, r.col, r.pitch);
         if (cs && ((!cs->active && !cs->clean) || cs->b128 != b128)) cs = nullptr;
         const uint32_t w = cs && !t.z ? cs->w : px, h = cs && !t.z ? cs->h : r.h;
-        if (!csurf_acquire(d, r.col, px, w, h, (fill >> i & 1) && w == px && h == r.h && r.layers == 1, b128, r.layers,
+        if (!csurf_acquire(d, r.col, r.pitch, w, h, (fill >> i & 1) && w == px && h == r.h && r.layers == 1, b128, r.layers,
                            r.layer_stride))
             return no(d, "colour copy", r.bytes);
     }
@@ -1036,7 +1014,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     for (uint32_t i = 0; i < t.n; ++i) {
         Rt& r = t.rt[i];
         if (!r.has_col) continue;
-        if (!(r.cs = csurf_find(a, r.col, r.pitch / 4)) || !r.cs->active) return false;
+        if (!(r.cs = csurf_find(a, r.col, r.pitch)) || !r.cs->active) return false;
         const uint32_t w = r.cs->w * 4 / r.bytes;
         t.w = t.w < w ? t.w : w, t.h = t.h < r.cs->h ? t.h : r.cs->h;
     }
@@ -2342,14 +2320,16 @@ View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, S
         return va && s.width <= kMaxDim && s.height <= kMaxDim ? View::kDirect : View::kFail;
     }
     const uint64_t key = d.scanout_vram + s.mem.vram;
-    cs = s.pitch && !(s.pitch & 3) ? csurf_find(*d.accel, key, s.pitch / 4) : nullptr;
+    cs = csurf_find(*d.accel, key, s.pitch);
     if (cs && !cs->active) cs = nullptr;
     if (!csurf_unwide(d, cs)) return View::kFail;
-    if (cs && r.x + r.w <= cs->w && r.y + r.h <= cs->h) {
-        v = {kVmColorBase + cs->mem.vram, 0, cs->w, cs->h, true, fmt};
+    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
+    // the copy rows hold cs->w * 4 bytes: texels of the view format
+    const uint32_t cw = cs && bytes ? cs->w * 4 / bytes : 0;
+    if (cs && r.x + r.w <= cw && r.y + r.h <= cs->h) {
+        v = {kVmColorBase + cs->mem.vram, 0, cw, cs->h, true, fmt};
         return View::kDirect;
     }
-    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
     if (!in_fb(d, s.mem.vram, s.mem.size) || !bytes || !s.pitch || s.pitch / bytes < s.width || s.width > kMaxDim ||
         s.height > kMaxDim || uint64_t{s.pitch} * s.height > s.mem.size)
         return View::kFail;
@@ -2874,6 +2854,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     // Mesa nv50: 1024 output vertices and components in all, 15 input and 16 output vec4s per vertex
     c.max_gs_vertices = S::kMaxGsVertices, c.max_gs_vec4s = kGpOutputComponents / 4;
     c.max_gs_inputs = 15, c.max_gs_outputs = 16;
+    c.max_aniso = 16; // TSC MAX_ANISOTROPY up to 16 (make_tsc, Mesa nv50 PIPE_CAPF_MAX_TEXTURE_ANISOTROPY)
     c.max_xfb_components = 64; // STRMOUT_ADDRESS NUM_ATTRIBS (Mesa nv50 MAX_STREAM_OUTPUT_INTERLEAVED_COMPONENTS)
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
@@ -2926,6 +2907,16 @@ bool query_get(Device& d, const QSlot& s, uint32_t get) {
     if (!pb.ok()) return false;
     const uint64_t va = kVmBase + s.vram;
     pb.mthd(k3d, mQueryAddress, hi(va), lo(va), s.seq, get);
+    return true;
+}
+
+// STRMOUT writes the time once the vertices before passed; SERIALIZE first waits for their pixels too
+bool time_get(Device& d, const QSlot& s) {
+    Pb pb(d, 7);
+    if (!pb.ok()) return false;
+    const uint64_t va = kVmBase + s.vram;
+    pb.mthd(k3d, mSerialize, 0);
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), s.seq, kQueryGetTime);
     return true;
 }
 
@@ -3028,7 +3019,7 @@ bool query_begin(FbDev* self, P::Query* q) {
     if (h->active || !h->pend.reserve(h->pend.size() + 2) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
     batch_flush(d);
     if (h->timer) {
-        if (!query_get(d, h->open, kQueryGetTime)) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
+        if (!time_get(d, h->open)) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
         h->active = true;
         return true;
     }
@@ -3052,7 +3043,7 @@ bool query_end(FbDev* self, P::Query* q) {
     if (h->stamp) {
         QSlot at{};
         if (!slot_alloc(d, c, at)) return false;
-        if (!query_get(d, at, kQueryGetTime)) return (void)c.qfree.push(at.vram), false;
+        if (!time_get(d, at)) return (void)c.qfree.push(at.vram), false;
         h->active = false;
         for (const QSlot& o : h->pend) (void)c.qorphans.push(o); // only the last timestamp counts
         h->pend.clear(), (void)h->pend.push(at);                   // reserved at begin
@@ -3061,7 +3052,7 @@ bool query_end(FbDev* self, P::Query* q) {
     if (h->timer) {
         QSlot end{};
         if (!slot_alloc(d, c, end)) return false;
-        if (!query_get(d, end, kQueryGetTime)) return (void)c.qfree.push(end.vram), false;
+        if (!time_get(d, end)) return (void)c.qfree.push(end.vram), false;
         h->active = false;
         (void)h->pend.push(h->open), (void)h->pend.push(end); // reserved at begin
         return true;

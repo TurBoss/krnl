@@ -36,7 +36,7 @@ int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = k
         r = usr::ring_call(ring, sq);
         if (r != abi::kErrAgain) return r;
         // A yield returns at once on an idle CPU: after a few, wait for real time to pass.
-        if (i >= kYieldRetries) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 0));
+        if (i >= kYieldRetries) usr::sleep_ms(ring, 10);
         else if (i >= 1) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
     return abi::kErrAgain;
@@ -556,9 +556,28 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         }
         return false;
     };
+    // How often rshd ran, read from its status
+    auto switches = [&]() {
+        char path[48];
+        path[usr::append_str(path, usr::append_uint(path, usr::append_str(path, 0, "/proc/"), static_cast<uint32_t>(tid)), "/status")] = '\0';
+        static char status[512];
+        const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+        const int32_t n = fd >= 0 ? usr::p9_read(ring, fd, status, sizeof(status) - 1) : -1;
+        if (fd >= 0) usr::close(ring, fd);
+        status[n > 0 ? n : 0] = '\0';
+        for (const char* q = status; *q; ++q) if (starts_with(q, " sw=")) return parse_u32(q + 4);
+        return 0u;
+    };
     char got[64]{};
     bool ok = dfd >= 0 && !closed;
     if (ok) { stage = "login"; ok = send("selftest\r\n", 10) && expect("$ ", 1000); }
+    if (ok) {
+        stage = "idle"; // nothing to relay, nothing to do
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 100, 176));
+        const uint32_t before = switches();
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500, 176));
+        ok = before != 0 && switches() - before < 10;
+    }
     if (ok) {
         stage = "edit";
         static constexpr char kEdit[] = "echx\x7fo pty-rsh-ok\r";
@@ -839,11 +858,13 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                        : "[sh] sig_handler FAIL\n");
 }
 
-// PTY slave of "sh --pty": the stdio of external commands, and the session input that can hang up.
+// PTY slave of "sh --pty": the session input that can hang up.
 static int32_t g_tty_fd = -1;
 static bool g_input_eof = false;
+// Standard streams of external commands: those given to sh, or the PTY. Without one, libc opens the console.
+static int32_t g_std[3] = {-1, -1, -1};
 
-inline int32_t tty_or(int32_t fd) { return fd >= 0 ? fd : g_tty_fd; }
+inline int32_t std_or(int32_t fd, int i) { return fd >= 0 ? fd : g_std[i]; }
 
 bool sh_write_bytes(abi::IoRing& ring, int32_t fd, const char* data, size_t len, uint32_t& offset);
 
@@ -2116,7 +2137,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
                 char st[48]{};
                 shm_rd(cctl, st, sizeof(st));
                 if (starts_with(st, "state=ESTABLISHED")) break;
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5, 219));
+                usr::sleep_ms(ring, 5);
             }
             // Send 3 separate TCP segments to verify multi-segment stream reassembly.
             wr_str(cdat, "part1-");
@@ -2124,7 +2145,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
             wr_str(cdat, "END");
             for (uint32_t tries = 0; tries < 200 && rx[0] == '\0'; ++tries) {
                 shm_rd(cdat, rx, sizeof(rx));
-                if (rx[0] == '\0') usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5, 220));
+                if (rx[0] == '\0') usr::sleep_ms(ring, 5);
             }
             wr_str(cctl, "close");
             usr::close(ring, cdat);
@@ -2175,6 +2196,17 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
 [[gnu::noinline]] void run_pietest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "pietest";
+    // ld.lld creates no relocatable programs for sparc64, pietest has a fixed address there.
+    uint16_t ident[9]{}; // e_ident and e_type
+    const int32_t mfd = open_retry(ring, "/boot/pietest", abi::kOpenRead);
+    if (mfd >= 0) {
+        (void)usr::read(ring, mfd, ident, sizeof(ident));
+        usr::close(ring, mfd);
+    }
+    if (ident[8] == 2u) {
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] pie SKIP (pietest is not relocatable)\n");
+        return;
+    }
     static char out1[96];
     static char out2[96];
     auto run_once = [&](char* dst, size_t cap) -> int32_t {
@@ -2569,7 +2601,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
 [[gnu::noinline]] void run_filetest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "filetest";
-    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 0, 268));
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
@@ -2726,8 +2758,8 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
         }
         usr::close(ring, in[1]);
     }
-    const int32_t tid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, args, input ? in[0] : tty_or(-1),
-                                          capture ? p[1] : tty_or(-1), 0, g_tty_fd);
+    const int32_t tid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, args, input ? in[0] : g_std[0],
+                                          capture ? p[1] : g_std[1], 0, g_std[2]);
     if (input) usr::close(ring, in[0]);
     if (capture) usr::close(ring, p[1]);
     if (tid < 0) {
@@ -4739,20 +4771,6 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
     if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile, errfile);
     ShText path;
     if (!sh_exec_path(ring, name, path)) return abi::kErrNoEnt;
-    if (pipeline && starts_with(path.p, "/boot/") && !sh_program_caps(path.p)) {
-        ShText tail;
-        size_t need = 1;
-        for (size_t i = 1; i < words.count; ++i) need += usr::cstr_len(words.words[i]) + 1;
-        if (!tail.reserve(need)) return abi::kErrNoMem;
-        size_t len = 0;
-        for (size_t i = 1; i < words.count; ++i) {
-            if (i > 1) tail.p[len++] = ' ';
-            const char* w = words.words[i];
-            for (size_t k = 0; w[k] != '\0'; ++k) tail.p[len++] = w[k];
-        }
-        tail.p[len] = '\0';
-        return sh_spawn_module(ring, path.p + 6, tail.p, 0, infile, outfile, errfile);
-    }
     const int32_t pid = spawn_file_elf_bg(ring, shm_id, shm_buf, path.p, words.text.p, infile, outfile, words.bytes, errfile);
     return pid < 0 ? abi::kErrNoEnt : pid;
 }
@@ -4846,7 +4864,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const bool last = i + 1 == count;
         // An interactive shell gives the last stage the terminal, so pagers can draw and read keys;
         // the headless self-test captures it as pipeline_out.
-        const bool to_term = last && outfile < 0 && !g_pipe_stdout && (!pipeline || g_interactive);
+        const bool to_term = last && outfile < 0 && !g_pipe_stdout && (!pipeline || g_interactive || g_std[1] >= 0);
         const bool capture = !last || outfile >= 0 || (pipeline && !to_term && !g_pipe_stdout);
         int32_t pair[2] = {-1, -1};
         if (capture && usr::pipe(ring, pair) != 0) { status = 1; break; }
@@ -4854,9 +4872,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         else {
             const bool single = count == 1 && !pipeline;
             if (last && (single || to_term)) sh_return_typeahead(ring, cons_fd);
-            const int32_t output = capture ? pair[1] : g_pipe_stdout ? 1 : tty_or(-1);
-            pids[i] = sh_launch(ring, shm_id, shm_buf, words, single ? tty_or(infile) : infile, output,
-                                pipeline, g_tty_fd);
+            const int32_t output = capture ? pair[1] : g_pipe_stdout ? 1 : g_std[1];
+            pids[i] = sh_launch(ring, shm_id, shm_buf, words, i == 0 ? std_or(infile, 0) : infile, output,
+                                pipeline, g_std[2]);
             if (pair[1] >= 0) usr::close(ring, pair[1]);
             if (pids[i] < 0) status = pids[i] == abi::kErrNoEnt ? 127 : pids[i] == abi::kErrInval ? 2 : 126;
             else if (last && (single || to_term)) {
@@ -4913,7 +4931,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const char* mod_name = cmd_eq(base, "hello") ? kMod : base;
         abi::Sqe bsq = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(mod_name),
                                      static_cast<uint32_t>(usr::cstr_len(mod_name)), 2, 82);
-        if (g_tty_fd >= 0) bsq.aux[2] = abi::spawn_stdio(-1, g_tty_fd, g_tty_fd);
+        bsq.aux[2] = abi::spawn_stdio(-1, g_std[1], g_std[2]);
         const int32_t pid = usr::ring_call(ring, bsq);
         g_last_status = pid >= 0 ? 0 : 1;
         if (pid >= 0) {
@@ -5124,7 +5142,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
                         sp.aux[1] = args_len;
                     }
-                    if (g_tty_fd >= 0) sp.aux[2] = abi::spawn_stdio(g_tty_fd, g_tty_fd, g_tty_fd);
+                    sp.aux[2] = abi::spawn_stdio(g_std[0], g_std[1], g_std[2]);
                     const int32_t child = usr::ring_call(ring, sp);
                     if (child >= 0) {
                         sh_set_fg_pid(ring, child);
@@ -6999,7 +7017,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     usr::init_heap(&ring);
     // A pipeline reader that exits early must not end the shell.
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigPipe, abi::kSigIgn, 0, 0, 0));
-    // Probe inherited stdout before opening any descriptors of our own.
+    // Probe inherited streams before opening any descriptors of our own.
+    for (int32_t i = 0; i < 3; ++i)
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFileStatus, static_cast<uint32_t>(i), 0, 0, 0, 0)) >= 0) g_std[i] = i;
     g_pipe_stdout = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kIsatty, 1, 0, 0, 0, 0)) == 0;
 
     int32_t cons_fd = abi::kErrNoEnt;
@@ -7059,6 +7079,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     }
 
     if (starts_with(argp, "-c ") && argp[3] != '\0') {
+        if (g_std[1] >= 0 && !g_pipe_stdout) {
+            usr::close(ring, cons_fd);
+            cons_fd = g_std[1];
+        }
         run_cmd_chain(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, argp + 3);
         usr::queue_close(ring, ticks_fd, 60);
         usr::queue_close(ring, cons_fd, 61);
@@ -7071,7 +7095,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         const int32_t pfd = open_retry(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
         if (pfd >= 0) {
             usr::close(ring, cons_fd);
-            cons_fd = g_tty_fd = pfd;
+            cons_fd = g_tty_fd = g_std[0] = g_std[1] = g_std[2] = pfd;
             g_pipe_stdout = false;
         }
         char pty_ctl[48]{};

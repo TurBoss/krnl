@@ -1230,6 +1230,15 @@ void Isel::alu(const Inst& in) {
         case Op::kMul: op_fmul(d, s0, s1, sat); break;
         case Op::kMad: op_fmad(d, s0, s1, s2, sat); break;
         case Op::kDiv: { // a * rcp(b) (NV50LoweringPreSSA::handleDIV)
+            // The reciprocal of a constant folded exactly, as with NIR's lower_fdiv: 255.0 / 255.0 is 1.0. Denormals
+            // stay with RCP, which flushes them.
+            if (s1.k == kImm && (s1.v & 0x7f800000u)) {
+                float c = __builtin_bit_cast(float, s1.v);
+                if (s1.abs) c = __builtin_fabsf(c);
+                if (s1.neg) c = -c;
+                op_fmul(d, s0, imm(f2u(1.0f / c)), sat);
+                break;
+            }
             const uint32_t r = vnew();
             op_sfu(r, kRcp, s1, false);
             op_fmul(d, vr(r), s0, sat);

@@ -145,7 +145,8 @@ constexpr uint32_t m2mf_tiled_words(uint32_t lines) { return 11 + 13 * ((lines +
 // `active` means the copy is newer than the pitch surface, which resolve() brings up to date with a 2D blit.
 struct CSurf {
     uint64_t key = ~0ull; // VRAM address of the pitch target
-    uint32_t pitch_px = 0, w = 0, h = 0; // texels of 4 bytes, of any 4-byte format (2D copies are raw)
+    uint32_t pitch = 0;   // bytes, any (unaligned pitches and bases copy on M2MF)
+    uint32_t w = 0, h = 0; // texels of 4 bytes, raw bytes of any format (2D copies are raw)
     Mem mem;
     uint32_t last_use = 0;
     bool active = false;
@@ -157,7 +158,7 @@ struct CSurf {
     uint64_t src_stride = 0, layer_bytes = 0;
 };
 // Pitch bytes the copy stands for
-inline uint64_t csurf_span(const CSurf& c) { return c.src_stride * (c.layers - 1) + uint64_t{c.pitch_px} * 4 * c.h; }
+inline uint64_t csurf_span(const CSurf& c) { return c.src_stride * (c.layers - 1) + uint64_t{c.pitch} * c.h; }
 
 // Raw 2D copy of a fixed-function texture whose row pitch is not a multiple of the 64 bytes linear TICs
 // need (Mesa nv50_miptree_init_layout_linear), or whose base is not 256-byte aligned.
@@ -391,8 +392,8 @@ inline constexpr uint32_t kProgramWords = 16; // a GP takes 10
 void zeta_bind(Pb& pb, const ZSurf* z);
 inline constexpr uint32_t kZetaWords = 12;
 // Colour copy of a pitch target / zeta copy of a Z24S8 BO, made current (`fill`: overwritten completely by the caller).
-CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px);
-CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128 = false,
+CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch);
+CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch, uint32_t w, uint32_t h, bool fill, bool b128 = false,
                      uint32_t layers = 1, uint64_t src_stride = 0);
 inline uint64_t csurf_va(const CSurf& c) { return (c.b128 ? kVmColor128Base : kVmColorBase) + c.mem.vram; }
 // The copy written back and its pitch surface used instead: 2D and fixed-function users of 4-byte texels.
