@@ -142,7 +142,7 @@ constexpr uintptr_t kRegPpTxFormat1       = 0x1C70;
 constexpr uintptr_t kRegPpTxOffset1       = 0x1C74;
 constexpr uintptr_t kRegPpTxCBlend1       = 0x1C78;
 constexpr uintptr_t kRegPpTxABlend1       = 0x1C7C;
-constexpr uintptr_t kRegRb3dPlaneMask     = 0x1C84;
+constexpr uintptr_t kRegRb3dPlaneMask     = 0x1D84;
 constexpr uintptr_t kRegPpTexSize0        = 0x1D04;
 constexpr uintptr_t kRegPpTexPitch0       = 0x1D08;
 constexpr uintptr_t kRegPpTexSize1        = 0x1D0C;
@@ -163,7 +163,6 @@ constexpr uintptr_t kRegSeVfCntl          = 0x2084;
 constexpr uintptr_t kRegSeCntlStatus      = 0x2140;
 constexpr uintptr_t kRegReTopLeft         = 0x26C0;
 constexpr uintptr_t kRegReMisc            = 0x26C4;
-constexpr uintptr_t kRegReAuxScissorCntl  = 0x26F0;
 constexpr uintptr_t kRegRb3dDstCacheMode  = 0x3258;
 constexpr uintptr_t kRegRb3dDstCacheCtl   = 0x325C;
 
@@ -250,7 +249,7 @@ constexpr uint32_t kCArgT1Color           = 12u;
 constexpr uint32_t kCArgT1Alpha           = 13u;
 constexpr uint32_t kCCompArgA             = 1u << 15;
 constexpr uint32_t kBlendCtlAdd           = 0u << 18;
-constexpr uint32_t kBlendCtlBlend         = 3u << 18; // A * C + (1 - A) * B
+constexpr uint32_t kBlendCtlBlend         = 3u << 18; // B * C + A * (1 - C)
 constexpr uint32_t kScale1x               = 0u << 21;
 constexpr uint32_t kScale2x               = 1u << 21;
 constexpr uint32_t kClampTx               = 1u << 23;
@@ -1124,7 +1123,7 @@ void radeon_setup_tmu(RadeonDev* r, uint32_t unit,
     const uint32_t lh = rad_log2(tex_h) & 0xFu;
     txfmt |= (lw << 8) | (lh << 12) | (lw << 16) | (lh << 20);
     if (!is_pot) txfmt |= (1u << 7); // TXFORMAT_NON_POWER2
-    txfmt |= ((unit & 1u) << 24);    // ST_ROUTE_STQ0 / ST_ROUTE_STQ1
+    txfmt |= ((unit & 1u) << 24) | (1u << 31); // ST_ROUTE_STQ0 / ST_ROUTE_STQ1 | PERSPECTIVE_ENABLE
 
     uint32_t txfilt = filter_lin ? 1u : 0u; // MAG_FILTER
     if (use_mip) {
@@ -1133,10 +1132,10 @@ void radeon_setup_tmu(RadeonDev* r, uint32_t unit,
     } else {
         txfilt |= filter_lin ? (1u << 1) : (0u << 1); // MIN_FILTER_LINEAR : NEAREST
     }
-    if (clamp_u)       txfilt |= (2u << 6); // CLAMP_S_CLAMP_LAST
-    else if (mirror_u) txfilt |= (1u << 6); // CLAMP_S_MIRROR
-    if (clamp_v)       txfilt |= (2u << 9); // CLAMP_T_CLAMP_LAST
-    else if (mirror_v) txfilt |= (1u << 9); // CLAMP_T_MIRROR
+    if (clamp_u)       txfilt |= (2u << 23); // CLAMP_S_CLAMP_LAST
+    else if (mirror_u) txfilt |= (1u << 23); // CLAMP_S_MIRROR
+    if (clamp_v)       txfilt |= (2u << 27); // CLAMP_T_CLAMP_LAST
+    else if (mirror_v) txfilt |= (1u << 27); // CLAMP_T_MIRROR
 
     const uint32_t row_bytes = tex_w * bpp_bytes;
     const uint32_t txpitch = (row_bytes >= 32u) ? (row_bytes - 32u) : 0u;
@@ -1234,8 +1233,8 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
     radeon_set_reg(r, r->last_zstencil, kRegRb3dZStencilCntl, zst);
     if (stencil_on) {
         const uint32_t srm = static_cast<uint32_t>(r->stencil_ref) |
-                             (static_cast<uint32_t>(r->stencil_mask) << 8) |
-                             (static_cast<uint32_t>(r->stencil_writemask) << 16);
+                             (static_cast<uint32_t>(r->stencil_mask) << 16) |
+                             (static_cast<uint32_t>(r->stencil_writemask) << 24);
         radeon_set_reg(r, r->last_stencilref, kRegRb3dStencilRefMsk, srm);
     }
     radeon_set_reg(r, r->last_blendcntl, kRegRb3dBlendCntl, bcntl);
@@ -1245,7 +1244,6 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
         radeon_emit_reg(r, kRegRb3dPlaneMask, 0xFFFFFFFFu);
         radeon_emit_reg(r, kRegRb3dRopCntl, 0x00000C00u); // ROP_COPY
         radeon_emit_reg(r, kRegReMisc, 0u);
-        radeon_emit_reg(r, kRegReAuxScissorCntl, 0u);
         radeon_emit_reg(r, kRegSeVportXScale, f2u(1.0f));
         radeon_emit_reg(r, kRegSeVportXOffset, f2u(0.0f));
         radeon_emit_reg(r, kRegSeVportYScale, f2u(1.0f));
@@ -1254,7 +1252,7 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
         radeon_emit_reg(r, kRegSeVportZOffset, f2u(0.0f));
         radeon_emit_reg(r, kRegSeZBiasFactor, 0u);
         radeon_emit_reg(r, kRegSeZBiasConstant, 0u);
-        radeon_emit_reg(r, kRegSeCoordFmt, 0u);
+        radeon_emit_reg(r, kRegSeCoordFmt, 3u); // x, y and z are divided by w
         radeon_emit_reg(r, kRegSeCntlStatus, kSeTclBypass);
     }
     radeon_set_reg(r, r->last_pp_misc, kRegPpMisc, pp_misc);
@@ -1299,7 +1297,7 @@ void radeon_setup_stage1_blend(RadeonDev* r, uint32_t tex1_flags) {
     uint32_t ablend1;
     if ((tex1_flags & abi::kDualTex1Decal) != 0u) {
         // GL_DECAL: T1_ALPHA * T1_COLOR + (1 - T1_ALPHA) * CURRENT_COLOR
-        cblend1 = kCArgT1Alpha | (kCArgCurrentColor << 5) | (kCArgT1Color << 10) |
+        cblend1 = kCArgCurrentColor | (kCArgT1Color << 5) | (kCArgT1Alpha << 10) |
                   kBlendCtlBlend | kScale1x | kClampTx;
         ablend1 = (kAArgCurrentAlpha << 8) | kBlendCtlAdd | kScale1x | kClampTx;
     } else if ((tex1_flags & abi::kDualTex1Add) != 0u) {
