@@ -211,10 +211,10 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     return reinterpret_cast<P::Shader*>(p);
 }
 
-void pipe_shader_free(Device& d, PipeShader* p) {
+void pipe_shader_free(PipeShader* p) {
     for (auto& group : p->var)
-        for (HwShader* v : group) shader_destroy(d, v);
-    for (Variant* v : p->variants) shader_destroy(d, v->sh), gpu::destroy(v);
+        for (HwShader* v : group) shader_destroy(v);
+    for (Variant* v : p->variants) shader_destroy(v->sh), gpu::destroy(v);
     gpu::destroy(p);
 }
 
@@ -228,7 +228,7 @@ void shader_destroy_hook(FbDev* self, P::Shader* s) {
         for (const HwShader* v : group)
             if (v) add(*v);
     for (const Variant* v : ps(s)->variants) add(*v->sh);
-    if (d.r3d->shaders.release(ps(s), bytes)) return pipe_shader_free(d, ps(s));
+    if (d.r3d->shaders.release(ps(s), bytes)) return pipe_shader_free(ps(s));
     if (d.r3d->shaders.unused() > kUnusedBytes) (void)shaders_trim(d, kUnusedBytes / 2);
 }
 
@@ -1052,7 +1052,7 @@ void vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) { shadows_fr
 bool shaders_trim(Device& d, size_t bytes) {
     ShaderCache& c = d.r3d->shaders;
     if (c.unused() <= bytes) return false;
-    while (c.unused() > bytes) pipe_shader_free(d, static_cast<PipeShader*>(c.evict()));
+    while (c.unused() > bytes) pipe_shader_free(static_cast<PipeShader*>(c.evict()));
     return true;
 }
 
@@ -1063,7 +1063,7 @@ void render_hook(Device& d) {
     b.pipe_fmt_caps = fmt_caps_hook;
     b.hw_stencil = true;
     b.pipe_shader_create = shader_create_hook;
-    b.pipe_shader_destroy = shader_destroy_hook, b.pipe_shader_busy = true;
+    b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;
     if constexpr (kCompute)
         if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook;

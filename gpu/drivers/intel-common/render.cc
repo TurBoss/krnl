@@ -234,11 +234,25 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     return s;
 }
 
-void shader_destroy(Device& d, HwShader* s) {
+void shader_destroy(HwShader* s) {
     if (!s) return;
-    (void)render_idle(d); // the kernel may still execute
     s->chunk->heap.release(s->ksp, s->size);
     gpu::destroy(s);
+}
+
+void fence_hook(Device& d) {
+    FbDev& b = fbdev(d);
+    // The last request of either engine; a reset completes what it took
+    b.hw_fence = [](FbDev* self) {
+        Device& dv = dev(self);
+        if (dv.r3d) (void)draws_submit(dv);
+        return uint64_t{dv.bcs ? request_seqno(*dv.bcs) : 0u} << 32 | (dv.rcs ? request_seqno(*dv.rcs) : 0u);
+    };
+    b.hw_fence_passed = [](FbDev* self, uint64_t token) {
+        Device& dv = dev(self);
+        return (!dv.rcs || engine_poll(*dv.rcs, static_cast<uint32_t>(token))) &&
+               (!dv.bcs || engine_poll(*dv.bcs, static_cast<uint32_t>(token >> 32)));
+    };
 }
 
 void work_hook(Device& d) {

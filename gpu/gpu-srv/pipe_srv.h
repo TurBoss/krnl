@@ -65,6 +65,7 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& caps, const PipeClient* pc = nullp
 bool pipe_fmt_caps(fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t& caps, const PipeClient* pc = nullptr);
 
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
+void pipe_reap(fb::FbDev* dev, bool all); // frees shaders the GPU finished with; all: waits for it
 
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
     return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeSetStorageTexelBuffer;

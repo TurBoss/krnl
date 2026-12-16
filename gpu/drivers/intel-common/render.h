@@ -319,7 +319,7 @@ bool gpu_idle(Device& d);                    // both engines idle
 bool engine_order(Device& d, Engine& next);  // waits for the other engine before work on `next`
 
 HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o);
-void shader_destroy(Device& d, HwShader* s);
+void shader_destroy(HwShader* s); // the GPU must be done with it
 bool shaders_trim(Device& d, size_t bytes); // frees unused shaders of the cache until they hold no more; false: nothing freed
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
@@ -430,6 +430,7 @@ bool clock_read(Device& d, uint64_t& ticks); // valid bits as in stored timestam
 
 // render_query.cc
 void query_hook(Device& d);
+void fence_hook(Device& d); // gpu-srv releases memory and shaders later instead of waiting
 void work_hook(Device& d); // what gpu-srv needs to tell clients about lost work
 bool slot_alloc(Device& d, QuerySlot& s); // 16 bytes of GPU and CPU visible memory, returned to Render::qfree
 void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed
