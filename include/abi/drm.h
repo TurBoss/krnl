@@ -536,6 +536,7 @@ constexpr uint32_t kPipeFixedLogicOp     = 1u << 2;
 constexpr uint32_t kPipeFixedPolyStipple = 1u << 3; // any pattern
 constexpr uint32_t kPipeFixedColorMask   = 1u << 4;
 constexpr uint32_t kPipeFixedTwoStencil  = 1u << 5; // stencil state for back faces of its own
+constexpr uint32_t kPipeFixedRect        = 1u << 6; // PipeTexTarget::kRect without kPipeFeatNpot
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
 enum class PipeFmt : uint32_t {

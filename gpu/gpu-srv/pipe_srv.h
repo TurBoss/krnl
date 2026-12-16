@@ -46,12 +46,14 @@ extern const SwBackend g_sw_backend;
 // Monotonic CPU clock in nanoseconds for kTimeElapsed queries without a driver timer (gpu-srv: /dev/time)
 uint64_t host_now_ns();
 
-// Bytes of a depth BO in the driver's depth/stencil layout (FbDev::pipe_zs_size); 0: linear rows
-uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch);
-// The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.
-bool bo_driver_zs(const fb::FbDev* dev, const BoView& v);
-
 struct PipeClient;
+// Bytes of a depth BO of the client in the driver's depth/stencil layout (FbDev::pipe_zs_size); 0: linear rows
+uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc = nullptr);
+// The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.
+bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc = nullptr);
+// Reads such a BO through the driver, one word per texel
+bool bo_read_zs(fb::FbDev* dev, const BoView& v, const gpu::pipe::Rect& r, uint32_t* out);
+
 PipeClient* pipe_client_create(Losses* losses = nullptr); // losses: the client's, they outlive it
 // From now on the client gets PipeLevel::kFixed if that is what the hardware has (abi::kPipeCapsFixed); whether it does
 bool pipe_set_fixed(const fb::FbDev* dev, PipeClient& pc);

@@ -417,16 +417,29 @@ bool view_ok(abi::PipeTexTarget st, abi::PipeTexTarget vt, uint32_t n) {
 
 } // namespace
 
-uint64_t zs_layout_bytes(const fb::FbDev* dev, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch) {
-    if (!hw_mode(dev) || !dev->pipe_zs_size || pipe::fmt_info(fmt).kind != pipe::kDepth) return 0;
+uint64_t zs_layout_bytes(const fb::FbDev* dev, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc) {
+    if (!(hw_mode(dev) || pipe_is_fixed(pc)) || !dev->pipe_zs_size || pipe::fmt_info(fmt).kind != pipe::kDepth) return 0;
     return dev->pipe_zs_size(const_cast<fb::FbDev*>(dev), fmt, w, h, pitch);
 }
 
-bool bo_driver_zs(const fb::FbDev* dev, const BoView& v) {
-    if (!hw_mode(dev)) return false;
+bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
+    if (!hw_mode(dev) && !pipe_is_fixed(pc)) return false;
     if (v.tex.fmt != PipeFmt::kNone) return v.tex.driver_zs;
-    const uint64_t zb = zs_layout_bytes(dev, legacy_fmt(v), v.width, v.height, v.pitch);
+    const uint64_t zb = zs_layout_bytes(dev, legacy_fmt(v), v.width, v.height, v.pitch, pc);
     return zb && zb <= v.size;
+}
+
+bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* out) {
+    if (!dev->pipe_tex_read || !v.in_vram) return false;
+    pipe::Texture t = v.tex;
+    if (t.fmt == PipeFmt::kNone) t.fmt = legacy_fmt(v), t.width = v.width, t.height = v.height, t.pitch = v.pitch, t.driver_zs = true;
+    t.mem = {v.vram, v.size};
+    const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
+    if (cpp > 4 || !dev->pipe_tex_read(dev, t, 0, 0, r.x, r.y, r.w, r.h, out)) return false;
+    const auto* b = reinterpret_cast<const uint8_t*>(out);
+    for (size_t i = size_t{r.w} * r.h; i-- > 0;) // in place, from the end as 16 bits grow
+        out[i] = cpp == 2 ? uint32_t{b[i * 2]} | uint32_t{b[i * 2 + 1]} << 8 : abi::rd_le32(b + i * 4);
+    return true;
 }
 
 namespace {
