@@ -148,7 +148,13 @@ GP or FP. `maxVertexOutputComponents`, `maxFragmentInputComponents` and `maxGeom
 60, below Vulkan's minimum of 64; Mesa nv50 reports the same 15 vec4 inputs. GP results reach 0x7f, so
 `maxGeometryOutputComponents` is 64. Programs past 60 are refused, never truncated.
 
-Not implemented: M2MF (object bound, unused), interrupts (everything is polled), channel recovery after an error (the channel is
+Known GL limit (hardware): targets of 16-bit UNORM/SNORM and 8-bit SNORM components render but do not
+blend; the colour is written without blending. `pipe_fmt_caps` leaves out `kFmtCapBlend` for them, as Mesa nv50
+leaves out PIPE_BIND_BLENDABLE (nv50_formats.c U_IC and U_TC without blending below NVC0). Piglit
+fbo-blending-formats (the 12- and 16-bit formats) and fbo-blending-snorm fail for this reason; they skip
+such formats only when GL_ARB_internalformat_query2 reports GL_FRAMEBUFFER_BLEND as GL_NONE.
+
+Not implemented: interrupts (everything is polled), channel recovery after an error (the channel is
 abandoned).
 
 ## 7. Host test

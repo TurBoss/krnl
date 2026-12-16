@@ -59,6 +59,7 @@ constexpr uint32_t kDrmCapDepth24    = 1u << 11; // Hardware depth is 24-bit Z +
 constexpr uint32_t kDrmCapTexAny     = 1u << 12; // Textured draws take any size (NPOT, below 8x8) and mirrored repeat
 constexpr uint32_t kDrmCapComposite  = 1u << 13; // 2D surfaces (kGemFlag2d), kComposite, kText and converting kBlit2d
 constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute on the GPU
+constexpr uint32_t kDrmCapHwScanout  = 1u << 15; // Can switch the displayed BO instead of copying to a fixed framebuffer
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;

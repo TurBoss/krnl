@@ -395,6 +395,30 @@ on NVA0 / NVA3 or never enables them):
 - Possible later work, present in the hardware: depthBounds (DEPTH_BOUNDS, Mesa depth_bounds_test) and
   pipelineStatisticsQuery (Mesa query_pipeline_statistics), both need new ABI state or query types.
 
+### 12.1 OpenGL 3.3 limits and known piglit differences
+
+libGL reports GL 3.3 core (GLSL 3.30) from `pipe_caps`. Every GLSL 3.30 built-in function, sampler type,
+built-in variable and layout qualifier builds through the frontend and the G80 compiler for every stage
+(g80_test `glsl330_checks`; the ALU functions are also compared against their expected values).
+
+Hardware limits below the GL 3.3 minimums (Mesa nv50 has the same ones):
+- Interpolants: the VP/GP result map and the FP input map have 64 entries, of which the position takes 4
+  (`kVaryingSlots` 60). MAX_VARYING_COMPONENTS is 60, the GL 3.2/3.3 minimum (GL 3.0/3.1 ask for 64, so
+  piglit gl-3.0-minmax and gl-3.1-minmax fail). MAX_VERTEX_OUTPUT_COMPONENTS and
+  MAX_GEOMETRY_INPUT_COMPONENTS are 60 (minimum 64), MAX_GEOMETRY_OUTPUT_COMPONENTS and
+  MAX_FRAGMENT_INPUT_COMPONENTS 60 (minimum 128). Mesa nv50 reports 64 for vertex and geometry outputs
+  (16 outputs including the position) and 60 for geometry and fragment inputs.
+
+Rasterization the hardware does its own way (Mesa nv50 programs the same state; not emulated):
+- Smooth points (POINT_SMOOTH_ENABLE): edge coverage 0.322 where piglit's analytic disc gives 0.341, so
+  gl-2.1-point-smooth warns.
+- Smooth lines (LINE_WIDTH, LINE_SMOOTH_ENABLE, LINE_STIPPLE as nv50_rasterizer_state_create): the coverage of
+  abutting segments overlaps (general-line-smooth-coverage: 255 where 127 adds up to one), and stippled smooth
+  lines switch per pixel instead of with piglit's one-pixel analytic ramp (general-line-smooth-stipple: 24 94 24
+  where 0 127 0 is expected).
+- Blending of norm16 and snorm8 formats is not supported (fbo-blending-formats, fbo-blending-snorm); Mesa skips
+  these subtests through ARB_internalformat_query2 FRAMEBUFFER_BLEND.
+
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 
 Implementation: `gpu/drivers/nv-tesla/cg/` (namespace `fb::nvt`, internals `fb::nvt::cg`, encoders `fb::nvt::g80`):

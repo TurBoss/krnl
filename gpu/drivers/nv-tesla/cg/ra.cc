@@ -5,25 +5,89 @@
 #include "drivers/nv-tesla/cg/lir.h"
 
 namespace fb::nvt::cg {
+
+const char* liveness(const Lir& L, Live& lv) {
+    const size_t n = L.code.size(), nv = L.vregs.size();
+    // Blocks start at labels and after control transfers
+    Vec<uint32_t>& bstart = lv.bstart;
+    Vec<uint32_t> lblock;
+    bstart.clear();
+    if (!lblock.resize(L.labels)) return "out of memory";
+    for (uint32_t& b : lblock) b = kNoV;
+    for (size_t i = 0; i < n; ++i) {
+        const LInst& in = L.code[i];
+        const bool lead = i == 0 || in.kind == Kind::kLabel || ends_block(L.code[i - 1].kind);
+        if (lead && (bstart.empty() || bstart.back() != i)) bstart.push(static_cast<uint32_t>(i));
+        if (in.kind == Kind::kLabel) lblock[in.target] = static_cast<uint32_t>(bstart.size() - 1);
+    }
+    const size_t nb = lv.nb = bstart.size();
+    if (!bstart.push(static_cast<uint32_t>(n))) return "out of memory";
+
+    // Successors per lane path: at most two per block
+    Vec<uint32_t> succ;
+    if (!succ.resize(nb * 2)) return "out of memory";
+    for (size_t b = 0; b < nb; ++b) {
+        const LInst& last = L.code[bstart[b + 1] - 1];
+        uint32_t s0 = kNoV, s1 = kNoV;
+        const uint32_t fall = b + 1 < nb ? static_cast<uint32_t>(b + 1) : kNoV;
+        switch (last.kind) {
+        case Kind::kBra:
+        case Kind::kBrk:
+            s0 = lblock[last.target];
+            if (last.predicated()) s1 = fall;
+            break;
+        case Kind::kExit: break;
+        default: s0 = fall; break;
+        }
+        succ[b * 2] = s0, succ[b * 2 + 1] = s1;
+    }
+
+    // use / def / live-in / live-out per block
+    const size_t words = lv.words = nv / 32 + 1; // never empty: the per block rows are addressed directly
+    Vec<uint32_t> use, def;
+    Vec<uint32_t>&lin = lv.lin, &lout = lv.lout;
+    if (!use.resize(nb * words) || !def.resize(nb * words) || !lin.resize(nb * words) || !lout.resize(nb * words))
+        return "out of memory";
+    for (size_t i = 0; i < nb * words; ++i) use[i] = def[i] = lin[i] = lout[i] = 0;
+    for (size_t b = 0; b < nb; ++b) {
+        uint32_t* u = &use[b * words];
+        uint32_t* d = &def[b * words];
+        for (uint32_t i = bstart[b]; i < bstart[b + 1]; ++i) {
+            const LInst& in = L.code[i];
+            for_uses(L, in, [&](uint32_t v) {
+                if (!((d[v / 32] >> (v % 32)) & 1)) u[v / 32] |= 1u << (v % 32);
+            });
+            for_defs(in, [&](uint32_t v) {
+                if (!in.partial && !in.predicated()) d[v / 32] |= 1u << (v % 32);
+            });
+        }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t b = nb; b-- > 0;) {
+            uint32_t* o = &lout[b * words];
+            for (unsigned k = 0; k < 2; ++k) {
+                const uint32_t s = succ[b * 2 + k];
+                if (s == kNoV) continue;
+                const uint32_t* si = &lin[s * words];
+                for (size_t w = 0; w < words; ++w) o[w] |= si[w];
+            }
+            uint32_t* li = &lin[b * words];
+            const uint32_t* u = &use[b * words];
+            const uint32_t* d = &def[b * words];
+            for (size_t w = 0; w < words; ++w) {
+                const uint32_t x = u[w] | (o[w] & ~d[w]);
+                if (x != li[w]) li[w] = x, changed = true;
+            }
+        }
+    }
+    return nullptr;
+}
+
 namespace {
 
 constexpr uint32_t kNone = 0xffffffffu;
-
-bool ends_block(Kind k) { return k == Kind::kBra || k == Kind::kBrk || k == Kind::kExit; }
-
-// Per instruction uses and defs (whole vregs; tuples are one unit)
-template <class F> void for_uses(const Lir& L, const LInst& in, F f) {
-    for (unsigned s = 0; s < kSlots; ++s) {
-        if (in.slot[s].v == kNoV) continue;
-        const bool def = (in.defs >> s) & 1;
-        if (!def || in.partial || in.predicated()) f(in.slot[s].v);
-    }
-    for (uint32_t k = 0; k < in.imp_n; ++k) f(L.imp[in.imp_off + k]);
-}
-template <class F> void for_defs(const LInst& in, F f) {
-    for (unsigned s = 0; s < kSlots; ++s)
-        if (in.slot[s].v != kNoV && ((in.defs >> s) & 1)) f(in.slot[s].v);
-}
+constexpr uint8_t kNoReg = 0xff;
 
 struct Interval {
     uint32_t start = kNone, end = 0;
@@ -39,7 +103,8 @@ private:
     uint32_t max_;
     Vec<uint8_t>& phys_;
     Vec<Interval> iv_;
-    Vec<uint8_t> quad_; // defined between quadon and quadpop
+    Vec<uint8_t> quad_;     // defined between quadon and quadpop
+    Vec<uint32_t> partner_; // scalar move partner: its register is preferred
 
     const char* intervals();
     const char* scan(Vec<uint32_t>& spill, uint32_t& top);
@@ -48,76 +113,10 @@ private:
 
 const char* Ra::intervals() {
     const size_t n = L_.code.size(), nv = L_.vregs.size();
-    // Blocks start at labels and after control transfers
-    Vec<uint32_t> bstart, lblock;
-    if (!lblock.resize(L_.labels)) return "out of memory";
-    for (uint32_t& b : lblock) b = kNone;
-    for (size_t i = 0; i < n; ++i) {
-        const LInst& in = L_.code[i];
-        const bool lead = i == 0 || in.kind == Kind::kLabel || ends_block(L_.code[i - 1].kind);
-        if (lead && (bstart.empty() || bstart.back() != i)) bstart.push(static_cast<uint32_t>(i));
-        if (in.kind == Kind::kLabel) lblock[in.target] = static_cast<uint32_t>(bstart.size() - 1);
-    }
-    const size_t nb = bstart.size();
-    if (!bstart.push(static_cast<uint32_t>(n))) return "out of memory";
-
-    // Successors per lane path: at most two per block
-    Vec<uint32_t> succ;
-    if (!succ.resize(nb * 2)) return "out of memory";
-    for (size_t b = 0; b < nb; ++b) {
-        const LInst& last = L_.code[bstart[b + 1] - 1];
-        uint32_t s0 = kNone, s1 = kNone;
-        const uint32_t fall = b + 1 < nb ? static_cast<uint32_t>(b + 1) : kNone;
-        switch (last.kind) {
-        case Kind::kBra:
-        case Kind::kBrk:
-            s0 = lblock[last.target];
-            if (last.predicated()) s1 = fall;
-            break;
-        case Kind::kExit: break;
-        default: s0 = fall; break;
-        }
-        succ[b * 2] = s0, succ[b * 2 + 1] = s1;
-    }
-
-    // use / def / live-in / live-out per block
-    const size_t words = nv / 32 + 1; // never empty: the per block rows are addressed directly
-    Vec<uint32_t> use, def, lin, lout;
-    if (!use.resize(nb * words) || !def.resize(nb * words) || !lin.resize(nb * words) || !lout.resize(nb * words))
-        return "out of memory";
-    for (size_t i = 0; i < nb * words; ++i) use[i] = def[i] = lin[i] = lout[i] = 0;
-    for (size_t b = 0; b < nb; ++b) {
-        uint32_t* u = &use[b * words];
-        uint32_t* d = &def[b * words];
-        for (uint32_t i = bstart[b]; i < bstart[b + 1]; ++i) {
-            const LInst& in = L_.code[i];
-            for_uses(L_, in, [&](uint32_t v) {
-                if (!((d[v / 32] >> (v % 32)) & 1)) u[v / 32] |= 1u << (v % 32);
-            });
-            for_defs(in, [&](uint32_t v) {
-                if (!in.partial && !in.predicated()) d[v / 32] |= 1u << (v % 32);
-            });
-        }
-    }
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t b = nb; b-- > 0;) {
-            uint32_t* o = &lout[b * words];
-            for (unsigned k = 0; k < 2; ++k) {
-                const uint32_t s = succ[b * 2 + k];
-                if (s == kNone) continue;
-                const uint32_t* si = &lin[s * words];
-                for (size_t w = 0; w < words; ++w) o[w] |= si[w];
-            }
-            uint32_t* li = &lin[b * words];
-            const uint32_t* u = &use[b * words];
-            const uint32_t* d = &def[b * words];
-            for (size_t w = 0; w < words; ++w) {
-                const uint32_t x = u[w] | (o[w] & ~d[w]);
-                if (x != li[w]) li[w] = x, changed = true;
-            }
-        }
-    }
+    Live lv;
+    if (const char* e = liveness(L_, lv)) return e;
+    const Vec<uint32_t>&bstart = lv.bstart, &lin = lv.lin, &lout = lv.lout;
+    const size_t nb = lv.nb, words = lv.words;
 
     // quadon also runs lanes waiting on other paths: what it writes gets registers no other value uses
     if (!quad_.resize(nv)) return "out of memory";
@@ -128,6 +127,17 @@ const char* Ra::intervals() {
         if (in.bits == g80::flow(g80::kQuadOn, false)) in_quad = true;
         else if (in.bits == g80::flow(g80::kQuadPop, false)) in_quad = false;
         else if (in_quad) for_defs(in, [&](uint32_t v) { quad_[v] = 1; });
+    }
+
+    if (!partner_.resize(nv)) return "out of memory";
+    for (uint32_t& p : partner_) p = kNone;
+    for (const LInst& in : L_.code) {
+        const Ref d = in.slot[0], s = in.slot[1];
+        if (in.kind != Kind::kNormal || in.bits != g80::mov(0, 0) || d.v == kNoV || s.v == kNoV || d.sub || s.sub ||
+            d.half || s.half || L_.vregs[d.v].size != 1 || L_.vregs[s.v].size != 1)
+            continue;
+        if (partner_[d.v] == kNone) partner_[d.v] = s.v;
+        if (partner_[s.v] == kNone || L_.vregs[d.v].fixed >= 0) partner_[s.v] = d.v;
     }
 
     // Live hulls: use at 2i, def at 2i + 1, block borders for live-in / live-out
@@ -195,12 +205,20 @@ const char* Ra::scan(Vec<uint32_t>& spill, uint32_t& top) {
         const uint32_t sz = L_.vregs[v].size, al = sz > 2 ? 4 : sz;
         const uint8_t want = quad_[v] ? 2 : 1;
         auto other = [&](uint32_t r) { return cls[r] && cls[r] != want; };
-        uint32_t found = kNone;
-        for (uint32_t b = 0; b + sz <= max_ && found == kNone; b += al) {
+        auto fits = [&](uint32_t b) {
             bool ok = true;
             for (uint32_t k = 0; k < sz && ok; ++k) ok = !busy(b + k, x.start) && !fixed_hit(b + k, x) && !other(b + k);
-            if (ok) found = b;
+            return ok;
+        };
+        uint32_t found = kNone;
+        // a move partner's register makes the move an identity (dropped at encoding)
+        const uint32_t pv = partner_[v];
+        if (pv != kNone && (L_.vregs[pv].fixed >= 0 || (iv_[pv].start < x.start && phys_[pv] != kNoReg))) {
+            const uint32_t pr = L_.vregs[pv].fixed >= 0 ? uint32_t(L_.vregs[pv].fixed) : phys_[pv];
+            if (pr < max_ && fits(pr)) found = pr;
         }
+        for (uint32_t b = 0; b + sz <= max_ && found == kNone; b += al)
+            if (fits(b)) found = b;
         if (found == kNone) {
             // Window whose spillable scalar occupants end last (spill everywhere frees them for good)
             uint32_t best_end = 0;
@@ -246,6 +264,12 @@ const char* Ra::rewrite(const Vec<uint32_t>& spill) {
     if (!out.reserve(L_.code.size() + spill.size() * 4)) return "out of memory";
     for (size_t i = 0; i < L_.code.size(); ++i) {
         LInst in = L_.code[i];
+        if (in.kind == Kind::kLabel) { // keep alive uses: a spilled value stays in l[] of every lane
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < in.imp_n; ++k)
+                if (slot[L_.imp[in.imp_off + k]] == kNone) L_.imp[in.imp_off + n++] = L_.imp[in.imp_off + k];
+            in.imp_n = n;
+        }
         uint32_t tmp[kSlots] = {kNone, kNone, kNone, kNone};
         uint32_t store[kSlots], store_v[kSlots]; // temporaries stored after the instruction, their spilled vreg
         unsigned nstore = 0;
@@ -296,19 +320,135 @@ const char* Ra::rewrite(const Vec<uint32_t>& spill) {
     return nullptr;
 }
 
+// Copy coalescing: scalar moves whose source and destination live ranges (exact, with holes) do not overlap
+// share one vreg
+class Coalescer {
+public:
+    explicit Coalescer(Lir& L) : L_(L) {}
+    const char* run();
+
+private:
+    Lir& L_;
+    Vec<uint32_t> rep_, head_, ss_, se_, next_;
+
+    uint32_t find(uint32_t v) {
+        while (rep_[v] != v) v = rep_[v] = rep_[rep_[v]];
+        return v;
+    }
+    bool add_seg(uint32_t v, uint32_t a, uint32_t b) {
+        if (!ss_.push(a) || !se_.push(b) || !next_.push(head_[v])) return false;
+        head_[v] = static_cast<uint32_t>(ss_.size() - 1);
+        return true;
+    }
+    bool interfere(uint32_t a, uint32_t b) const {
+        for (uint32_t x = head_[a], y = head_[b]; x != kNone && y != kNone;) {
+            if (se_[x] < ss_[y]) x = next_[x];
+            else if (se_[y] < ss_[x]) y = next_[y];
+            else return true;
+        }
+        return false;
+    }
+    // b's segments into a's sorted list, b joins a's class
+    void merge(uint32_t a, uint32_t b) {
+        uint32_t h = kNone, *tail = &h;
+        for (uint32_t x = head_[a], y = head_[b]; x != kNone || y != kNone;) {
+            uint32_t& pick = y == kNone || (x != kNone && ss_[x] <= ss_[y]) ? x : y;
+            *tail = pick, tail = &next_[pick], pick = next_[pick];
+        }
+        *tail = kNone;
+        head_[a] = h, head_[b] = kNone, rep_[b] = a;
+        L_.vregs[a].nospill = L_.vregs[a].nospill || L_.vregs[b].nospill;
+    }
+    const char* segments();
+};
+
+// Live segments per vreg: use at 2i, def at 2i + 1 (as the allocator's hulls), built backwards so each list ascends
+const char* Coalescer::segments() {
+    Live lv;
+    if (const char* e = liveness(L_, lv)) return e;
+    const size_t nv = L_.vregs.size();
+    Vec<uint32_t> open, opened;
+    if (!open.resize(nv) || !head_.resize(nv)) return "out of memory";
+    for (size_t v = 0; v < nv; ++v) open[v] = head_[v] = kNone;
+    bool ok = true;
+    for (size_t b = lv.nb; b-- > 0;) {
+        auto touch = [&](uint32_t v, uint32_t p) {
+            if (open[v] == kNone) open[v] = p, ok &= opened.push(v);
+        };
+        for (size_t w = 0; w < lv.words; ++w)
+            for (uint32_t m = lv.lout[b * lv.words + w]; m; m &= m - 1)
+                touch(static_cast<uint32_t>(w * 32 + __builtin_ctz(m)), 2 * lv.bstart[b + 1] - 1);
+        for (uint32_t i = lv.bstart[b + 1]; i-- > lv.bstart[b];) {
+            const LInst& in = L_.code[i];
+            for_defs(in, [&](uint32_t v) {
+                touch(v, 2 * i + 1);
+                if (!in.partial && !in.predicated()) ok &= add_seg(v, 2 * i + 1, open[v]), open[v] = kNone;
+            });
+            for_uses(L_, in, [&](uint32_t v) { touch(v, 2 * i); });
+        }
+        for (const uint32_t v : opened)
+            if (open[v] != kNone) ok &= add_seg(v, 2 * lv.bstart[b], open[v]), open[v] = kNone;
+        opened.clear();
+    }
+    return ok && !opened.failed() ? nullptr : "out of memory";
+}
+
+const char* Coalescer::run() {
+    const size_t nv = L_.vregs.size();
+    if (!rep_.resize(nv)) return "out of memory";
+    for (uint32_t v = 0; v < nv; ++v) rep_[v] = v;
+    if (const char* e = segments()) return e;
+    // Values written between quadon and quadpop keep registers of their own: no mixing with others
+    Vec<uint8_t> quad;
+    if (!quad.resize(nv)) return "out of memory";
+    for (uint8_t& q : quad) q = 0;
+    bool in_quad = false;
+    for (const LInst& in : L_.code) {
+        if (in.bits == g80::flow(g80::kQuadOn, false)) in_quad = true;
+        else if (in.bits == g80::flow(g80::kQuadPop, false)) in_quad = false;
+        else if (in_quad) for_defs(in, [&](uint32_t v) { quad[v] = 1; });
+    }
+    const g80::Insn kMov = g80::mov(0, 0);
+    bool any = false;
+    for (const LInst& in : L_.code) {
+        if (in.kind != Kind::kNormal || in.bits != kMov || in.partial || in.defs != 1) continue;
+        const Ref d = in.slot[0], s = in.slot[1];
+        if (d.v == kNoV || s.v == kNoV || d.sub || s.sub || d.half || s.half) continue;
+        uint32_t a = find(s.v), b = find(d.v);
+        if (a == b || L_.vregs[a].size != 1 || L_.vregs[b].size != 1 || quad[s.v] != quad[d.v]) continue;
+        // precolored values are unspillable: they get allocation hints instead
+        if (L_.vregs[a].fixed >= 0 || L_.vregs[b].fixed >= 0 || interfere(a, b)) continue;
+        merge(a, b);
+        any = true;
+    }
+    if (!any) return nullptr;
+    for (uint32_t& v : L_.imp) v = find(v);
+    size_t w = 0;
+    for (size_t i = 0; i < L_.code.size(); ++i) {
+        LInst in = L_.code[i];
+        for (Ref& r : in.slot)
+            if (r.v != kNoV) r.v = find(r.v);
+        const bool ident = in.kind == Kind::kNormal && in.bits == kMov && in.slot[0].v == in.slot[1].v &&
+                           in.slot[0].sub == in.slot[1].sub && in.slot[0].half == in.slot[1].half;
+        if (!ident) L_.code[w++] = in;
+    }
+    return L_.code.resize(w) ? nullptr : "out of memory";
+}
+
 const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
     if (max_ > g80::kMaxGpr) max_ = g80::kMaxGpr;
     for (const VReg& r : L_.vregs) // the FP output registers are needed whatever the limit
         if (r.fixed >= 0 && uint32_t(r.fixed) + 1 > max_) max_ = uint32_t(r.fixed) + 1;
-    for (const uint32_t v : L_.imp) // exit uses are precolored
-        if (L_.vregs[v].fixed < 0) return "internal: implicit use of an unfixed register";
+    for (const LInst& in : L_.code) // exit uses are precolored, labels keep values alive
+        for (uint32_t k = 0; k < in.imp_n && in.kind != Kind::kLabel; ++k)
+            if (L_.vregs[L_.imp[in.imp_off + k]].fixed < 0) return "internal: implicit use of an unfixed register";
     spills = 0;
     // Every round spills at least one spillable vreg for good (its temporaries are not spillable)
     const size_t max_rounds = L_.vregs.size() + 1;
     for (uint32_t iter = 0;; ++iter) {
         if (const char* e = intervals()) return e;
         if (!phys_.resize(L_.vregs.size())) return "out of memory";
-        for (uint8_t& p : phys_) p = 0;
+        for (uint8_t& p : phys_) p = kNoReg;
         Vec<uint32_t> spill;
         uint32_t top = 0;
         if (const char* e = scan(spill, top)) return e;
@@ -323,6 +463,11 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
 }
 
 } // namespace
+
+const char* coalesce(Lir& L) {
+    Coalescer co(L);
+    return co.run();
+}
 
 const char* allocate(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys, uint32_t& gprs, uint32_t& spills) {
     Ra ra(L, max_gprs, phys);

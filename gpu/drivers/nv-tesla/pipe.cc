@@ -2490,7 +2490,10 @@ bool blit_3d(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Sur
     const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
                          mirror_x ? static_cast<float>(sr.x + sr.w) + static_cast<float>(dr.x) * kx : static_cast<float>(sr.x) - static_cast<float>(dr.x) * kx,
                          mirror_y ? static_cast<float>(sr.y + sr.h) + static_cast<float>(dr.y) * ky : static_cast<float>(sr.y) - static_cast<float>(dr.y) * ky};
-    return blit_draw(self, dst, dr, src, c0, filter, cmask);
+    const bool near = filter == abi::PipeFilter::kNearest; // edge ties on the upper texel, as pipe_blit_region
+    const float biased[4] = {c0[0], c0[1], c0[2] + (near ? 0.25f / static_cast<float>(dr.w) : 0.0f),
+                             c0[3] + (near ? 0.25f / static_cast<float>(dr.h) : 0.0f)};
+    return blit_draw(self, dst, dr, src, biased, filter, cmask);
 }
 
 // Destination span of one axis of a region blit: the edge pair clipped to [lo, lo + n) and the surface, then to the
@@ -2594,8 +2597,15 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
         return true;
     if (x1 - x0 > kMaxDim || y1 - y0 > kMaxDim) return false;
     const bool scaled = !P::unscaled(b);
+    const abi::PipeFilter filter = zs || !scaled ? abi::PipeFilter::kNearest : b.filter;
+    // GL source positions are multiples of 1 / (2 * extent): a quarter of that keeps edge ties on the upper texel
+    // (floor) against float rounding, and moves no other sample across an edge
+    if (filter == abi::PipeFilter::kNearest) {
+        c0[2] += 0.25f / static_cast<float>(b.dst[2] > b.dst[0] ? b.dst[2] - b.dst[0] : b.dst[0] - b.dst[2]);
+        c0[3] += 0.25f / static_cast<float>(b.dst[3] > b.dst[1] ? b.dst[3] - b.dst[1] : b.dst[1] - b.dst[3]);
+    }
     if (zs && dst.fmt != src.fmt) return zs_convert(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, cmask);
-    return blit_draw(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, zs || !scaled ? abi::PipeFilter::kNearest : b.filter, cmask);
+    return blit_draw(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, filter, cmask);
 }
 
 // Resolve (Mesa nv50_blit_3d with a multisampled source): the samples are a rectangle (w << sx) x (h << sy), so the
@@ -2836,8 +2846,9 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     // A pitch destination changes behind its clean copies and the padded and mip copies of textures
     if (!dcs && dst.pitch) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
     nv::g80::BlitSpan xs[2], ys[2];
-    const uint32_t nx = nv::g80::blit_axis(d2.x, d2.w, s2.x, s2.w, mirror_x, xs), ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
-    const bool scaled = dr.w != sr.w || dr.h != sr.h;
+    const bool scaled = dr.w != sr.w || dr.h != sr.h, near = filter == abi::PipeFilter::kNearest;
+    const uint32_t nx = nv::g80::blit_axis(d2.x, d2.w, s2.x, s2.w, mirror_x, near, xs),
+                   ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, near, ys);
     Pb pb(d, 2 * kSurf2dWords + 6 * 2 + 2 + 4 * 13 + m2mf_words(sr.h) + m2mf_words(dr.h));
     if (!pb.ok()) return no(d, "push buffer");
     pb.mthd(k3d, mSerialize, 0); // draws writing the source or reading the destination finish first
