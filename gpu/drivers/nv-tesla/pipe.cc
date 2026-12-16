@@ -164,12 +164,42 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
     return true;
 }
 
-Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
+// Storage image texel layout of a format, bits[0] 0 when the shader cannot convert it
+G80ImgFmt img_fmt(PipeFmt f) {
+    G80ImgFmt r;
+    switch (f) {
+    case PipeFmt::kR11G11B10Float: r.bits[0] = r.bits[1] = 11, r.bits[2] = 10, r.kind = kImgFloat; return r;
+    case PipeFmt::kR10G10B10A2Unorm: r.bits[0] = r.bits[1] = r.bits[2] = 10, r.bits[3] = 2; return r;
+    case PipeFmt::kR10G10B10A2Uint: r.bits[0] = r.bits[1] = r.bits[2] = 10, r.bits[3] = 2, r.kind = kImgUint; return r;
+    case PipeFmt::kB5G6R5Unorm: r.bits[0] = r.bits[2] = 5, r.bits[1] = 6, r.bgra = true; return r;
+    case PipeFmt::kB5G5R5A1Unorm: r.bits[0] = r.bits[1] = r.bits[2] = 5, r.bits[3] = 1, r.bgra = true; return r;
+    case PipeFmt::kB4G4R4A4Unorm: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 4, r.bgra = true; return r;
+    case PipeFmt::kB8G8R8A8Unorm: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.bgra = true; return r;
+    case PipeFmt::kB8G8R8A8Srgb: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.bgra = r.srgb = true; return r;
+    case PipeFmt::kR8G8B8A8Srgb: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.srgb = true; return r;
+    case PipeFmt::kNone: case PipeFmt::kCount: case PipeFmt::kR9G9B9E5Float: return r;
+    default: break;
+    }
+    const P::FmtInfo& fi = P::fmt_info(f);
+    const uint32_t b = fi.comps ? fi.bytes * 8u / fi.comps : 0;
+    if (fi.compressed || fi.srgb || fi.bgra || fi.bytes % fi.comps || (b != 8 && b != 16 && b != 32)) return r;
+    static constexpr uint8_t kKind[] = {kImgUnorm, kImgSnorm, kImgUint, kImgSint, kImgFloat};
+    if (fi.kind > P::kFloat || (fi.kind == P::kFloat && b == 8) || ((fi.kind == P::kUnorm || fi.kind == P::kSnorm) && b == 32))
+        return r;
+    r.kind = kKind[fi.kind];
+    for (uint32_t i = 0; i < fi.comps; ++i) r.bits[i] = static_cast<uint8_t>(b);
+    return r;
+}
+
+Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1, const G80ImgFmt* img = nullptr) {
     const bool cs = in.stage == S::Stage::kCompute;
     if (cs && !d.accel->cp_ok) return no(d, "compute init"), nullptr;
-    if (cs && !in.images.empty()) return no(d, "compute shader images"), nullptr;
     Prog* pr = gpu::make<Prog>();
     if (!pr) return no(d, "out of memory"), nullptr;
+    if (cs && !in.images.empty() && !img) { // formats come with the bindings: pipe_cp_variant
+        pr->stage = in.stage, pr->img_shell = true;
+        return pr;
+    }
     const char* err = nullptr;
     S::Module low;
     const bool lower = S::has_gather_lodq(in) || S::has_cube_filtering(in);
@@ -190,6 +220,7 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     bool remap = false;
     if (ok && !nv::map_units(m, map, pr->unit_src, remap)) ok = false, err = "more than 16 sampler units in a stage";
     o.unit_map = remap ? map : nullptr;
+    o.image_fmt = img;
     ok = ok && g80_compile(m, o, pr->p, &err);
     pr->stage = m.stage;
     for (const S::Io& io : m.stage == S::Stage::kFragment ? m.inputs : m.outputs)
@@ -2802,8 +2833,9 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     // shared memory beyond s[] lives in VRAM (cg isel), so the conformant 16 KiB minimum holds
     if (d.accel->cp_ok) c.features |= abi::kPipeFeatCompute;
     c.max_cs_threads = 512, c.max_cs_size_x = 512, c.max_cs_size_y = 512, c.max_cs_size_z = 64;
-    c.max_cs_shared = 16384, c.max_cs_storage_bufs = kG80CsBufs;
-    c.max_cs_images = P::kMaxImages; // shaders with images run in software for now
+    // storage buffers (dense from g[0]) and images share the kG80CsBufs g[] slots: any use within both limits fits
+    c.max_cs_shared = 16384, c.max_cs_storage_bufs = 7, c.max_cs_images = kG80CsBufs - 7;
+    static_assert(kG80CsBufs - 7 <= kG80MaxImages);
 }
 
 // ---- occlusion and timer queries (Mesa nv50_query_hw.c) ----
@@ -3040,6 +3072,10 @@ void shader_destroy(FbDev* self, P::Shader* sh) {
     PipeCtx& c = ctx(d);
     Prog* p = prog(sh);
     if (!p) return;
+    for (Prog* v : p->img_variants) {
+        code_free(d, *v);
+        gpu::destroy(v);
+    }
     for (Prog* v : p->bcast) {
         if (!v) continue;
         if (c.last_fp == v) c.valid = false, c.last_vp = c.last_fp = c.last_gp = nullptr;
@@ -3139,8 +3175,34 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
 
 // ---- compute.cc ----
 
+// The compute program for the bound image formats, compiled on first use; nullptr: software dispatch
+const Prog* pipe_cp_variant(Device& d, Prog& base, const P::State& st) {
+    if (!base.img_shell) return &base;
+    G80ImgFmt key[32] = {};
+    for (const S::Image& im : st.cs_ir->images)
+        if (im.unit < 32 && im.unit < P::kMaxImages && st.img[im.unit].bound()) key[im.unit] = img_fmt(st.img[im.unit].tex.fmt);
+    for (Prog* v : base.img_variants) {
+        bool same = true;
+        for (uint32_t u = 0; u < 32 && same; ++u) same = v->img_key[u] == key[u];
+        if (same) return v->img_failed ? nullptr : v;
+    }
+    Prog* v = prog_create(d, *st.cs_ir, 1, key);
+    if (!v) { // remembered: the next dispatch with these formats goes to software without compiling again
+        v = gpu::make<Prog>();
+        if (!v) return nullptr;
+        v->stage = S::Stage::kCompute, v->img_failed = true;
+    }
+    for (uint32_t u = 0; u < 32; ++u) v->img_key[u] = key[u];
+    if (!base.img_variants.push(v)) {
+        code_free(d, *v);
+        gpu::destroy(v);
+        return nullptr;
+    }
+    return v->img_failed ? nullptr : v;
+}
+
 bool pipe_resident(Device& d, const Prog* p) { return resident(d, p); }
-void pipe_busy(Device& d, uint64_t vram, uint64_t bytes) { busy_add(d, vram, bytes, false); }
+void pipe_busy(Device& d, uint64_t vram, uint64_t bytes, bool write) { busy_add(d, vram, bytes, write); }
 void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes) { writes_wait(d, vram, bytes); }
 
 // The compute engine runs after earlier 2D and 3D work
