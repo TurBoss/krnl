@@ -103,10 +103,10 @@ bool color_base(GLenum b) {
 GLenum rb_base(GLenum f) {
     switch (f) {
     case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: case GL_RGB8: case GL_RGB10: case GL_RGB12:
-    case GL_RGB16:
+    case GL_RGB16: case GL_SRGB: case GL_SRGB8:
         return GL_RGB;
     case GL_RGBA: case GL_RGBA2: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2: case GL_RGBA12:
-    case GL_RGBA16:
+    case GL_RGBA16: case GL_SRGB_ALPHA: case GL_SRGB8_ALPHA8:
         return GL_RGBA;
     case GL_ALPHA: case GL_ALPHA4: case GL_ALPHA8: case GL_ALPHA12: case GL_ALPHA16: return GL_ALPHA;
     case GL_LUMINANCE: case GL_LUMINANCE4: case GL_LUMINANCE8: case GL_LUMINANCE12: case GL_LUMINANCE16:

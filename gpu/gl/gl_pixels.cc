@@ -343,25 +343,15 @@ bool generic_compressed(GLenum f) {
     }
 }
 
-GLenum stored_format(GLenum f) {
-    switch (f) {
-    case GL_COMPRESSED_SRGB: return GL_SRGB;
-    case GL_COMPRESSED_SRGB_ALPHA: return GL_SRGB_ALPHA;
-    case GL_COMPRESSED_SLUMINANCE: return GL_SLUMINANCE;
-    case GL_COMPRESSED_SLUMINANCE_ALPHA: return GL_SLUMINANCE_ALPHA;
-    default: return base_internal_format(static_cast<GLint>(f));
-    }
-}
-
 // Base internal format of a texture internalformat (GL 2.1 tables 3.15 - 3.17), GL_NONE if unknown.
 GLenum base_internal_format(GLint f) {
     switch (f) {
     case 1: case GL_LUMINANCE: case GL_LUMINANCE4: case GL_LUMINANCE8: case GL_LUMINANCE12: case GL_LUMINANCE16:
-    case GL_SLUMINANCE: case GL_SLUMINANCE8: case GL_COMPRESSED_LUMINANCE:
+    case GL_SLUMINANCE: case GL_SLUMINANCE8: case GL_COMPRESSED_LUMINANCE: case GL_COMPRESSED_SLUMINANCE:
         return GL_LUMINANCE;
     case 2: case GL_LUMINANCE_ALPHA: case GL_LUMINANCE4_ALPHA4: case GL_LUMINANCE6_ALPHA2: case GL_LUMINANCE8_ALPHA8:
     case GL_LUMINANCE12_ALPHA4: case GL_LUMINANCE12_ALPHA12: case GL_LUMINANCE16_ALPHA16: case GL_SLUMINANCE_ALPHA:
-    case GL_SLUMINANCE8_ALPHA8: case GL_COMPRESSED_LUMINANCE_ALPHA:
+    case GL_SLUMINANCE8_ALPHA8: case GL_COMPRESSED_LUMINANCE_ALPHA: case GL_COMPRESSED_SLUMINANCE_ALPHA:
         return GL_LUMINANCE_ALPHA;
     case 3: case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: case GL_RGB8: case GL_RGB10:
     case GL_RGB12: case GL_RGB16: case GL_SRGB: case GL_SRGB8: case GL_COMPRESSED_RGB: case GL_COMPRESSED_SRGB:

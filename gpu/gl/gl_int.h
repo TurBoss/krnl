@@ -1311,7 +1311,6 @@ void px_pack_ds(GLenum type, const DsTexel& t, void* dst);
 DsTexel px_unpack_ds(GLenum type, const void* src);
 GLenum base_internal_format(GLint internalformat);
 bool generic_compressed(GLenum ifmt); // glTexImage stores these formats uncompressed
-GLenum stored_format(GLenum ifmt);    // the uncompressed format of a generic compressed one
 // Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images
 inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
 inline abi::PipeFmt image_fmt(GLenum base, GLenum ifmt) { return depth_base(base) ? ds_fmt(ifmt) : color_fmt(ifmt); }
