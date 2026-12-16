@@ -1530,6 +1530,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.max_attribs = pipe::kMaxAttribs, c.max_varyings = 32, c.max_cbuf_vec4s = 4096;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
     c.max_point_size = c.max_line_width = fm::bits(kMaxWide);
+    c.point_size_gran = c.line_width_gran = fm::bits(0.125f); // continuous coverage; a conservative step
 }
 
 pipe::Shader* sw_shader_create(const shader::Module& ir) {

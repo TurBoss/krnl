@@ -1182,7 +1182,10 @@ void emit_raster() {
     w[3] = poly_mode(g.poly_mode_front);
     w[4] = poly_mode(g.poly_mode_back);
     w[5] = fbits(g.poly_offset_factor), w[6] = fbits(g.poly_offset_units), w[7] = fbits(0.0f);
-    w[8] = fbits(g.point_size), w[9] = fbits(g.line_width), w[10] = g.clip_plane_mask;
+    // Widths clamp to the implementation range (GL 2.1 section 3.4); aliased widths round in the backend
+    const float lw_max = g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width) : g.line_width;
+    const float lw = g.line_width < 1.0f ? 1.0f : g.line_width > lw_max ? lw_max : g.line_width;
+    w[8] = fbits(g.point_size), w[9] = fbits(lw), w[10] = g.clip_plane_mask;
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
     uint32_t sw[35];
     hdr(sw, GpuCmdOp::kPipeSetStipple, 35);
