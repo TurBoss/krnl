@@ -34,7 +34,7 @@ bool has_result(uint16_t op) {
     case OpInBoundsAccessChain: case OpVectorExtractDynamic: case OpVectorInsertDynamic: case OpVectorShuffle:
     case OpCompositeConstruct: case OpCompositeExtract: case OpCompositeInsert: case OpCopyObject: case OpTranspose:
     case OpSampledImage: case OpImageFetch: case OpImage: case OpImageQuerySizeLod: case OpImageQuerySize:
-    case OpImageQueryLevels: case OpImageGather: case OpImageDrefGather: case OpImageQueryLod: case OpBitcast: case OpCopyLogical: case OpSelect: case OpIAddCarry: case OpISubBorrow:
+    case OpImageQueryLevels: case OpImageQuerySamples: case OpImageGather: case OpImageDrefGather: case OpImageQueryLod: case OpBitcast: case OpCopyLogical: case OpSelect: case OpIAddCarry: case OpISubBorrow:
     case OpUMulExtended: case OpSMulExtended: case OpArrayLength: case OpImageRead: case OpImageTexelPointer:
         return true;
     default: break;
@@ -335,7 +335,7 @@ bool Front::emit_inst(const In& in) {
     case OpExtInst: return ext_inst(in);
     case OpFunctionCall: return call(in);
     case OpSampledImage: case OpImage: case OpImageFetch: case OpImageQuerySizeLod: case OpImageQuerySize:
-    case OpImageQueryLevels: case OpImageRead: case OpImageGather: case OpImageDrefGather: case OpImageQueryLod:
+    case OpImageQueryLevels: case OpImageQuerySamples: case OpImageRead: case OpImageGather: case OpImageDrefGather: case OpImageQueryLod:
         return image_inst(in);
     case OpArrayLength: return array_length(in);
     case OpImageWrite: return fail("image stores unsupported in vertex and fragment shaders", op);

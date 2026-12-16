@@ -12,7 +12,7 @@ uint8_t dims_of(uint8_t dim) { return dim == Dim1D || dim == DimBuffer ? 1 : dim
 
 // Texel coordinate count of a Txf target
 uint8_t fetch_coords(TexTarget t) {
-    return is_1d(t) ? 1 : t == TexTarget::k2D || t == TexTarget::k1DArray ? 2 : 3;
+    return is_1d(t) ? 1 : t == TexTarget::k2D || t == TexTarget::k2DMS || t == TexTarget::k1DArray ? 2 : 3;
 }
 
 } // namespace
@@ -36,12 +36,12 @@ bool Front::load_res(const Ptr& p, uint32_t rid, uint32_t type) {
 bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, const Type*& it) {
     it = ty(r.itype);
     if (!it || r.ivar == kNo) return fail("texture operation without image");
-    if (it->ms) return fail("multisampled images unsupported");
+    if (it->ms && it->dim != DimSubpassData && (it->dim != Dim2D || it->sampled == 2)) return fail("multisampled storage images unsupported");
     const bool shadow = dref || it->shadow == 1, arr = it->arrayed;
     TexKind kind = TexKind::kSampled;
     if (it->dim == DimSubpassData) {
         if (m_.stage != Stage::kFragment || arr) return fail("input attachment outside a fragment shader");
-        kind = TexKind::kInputAttachment, tgt = TexTarget::k2D;
+        kind = TexKind::kInputAttachment, tgt = it->ms ? TexTarget::k2DMS : TexTarget::k2D;
     } else if (it->dim == DimBuffer) {
         if (arr) return fail("arrayed texel buffer");
         kind = TexKind::kTexelBuffer, tgt = TexTarget::kBuffer;
@@ -59,7 +59,8 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
         default: return fail("unsupported storage image dimension", it->dim);
         }
     }
-    if (kind == TexKind::kSampled) switch (it->dim) {
+    if (kind == TexKind::kSampled && it->ms) tgt = arr ? TexTarget::k2DMSArray : TexTarget::k2DMS;
+    else if (kind == TexKind::kSampled) switch (it->dim) {
     case 0:
         tgt = shadow ? (arr ? TexTarget::kShadow1DArray : TexTarget::kShadow1D) : arr ? TexTarget::k1DArray : TexTarget::k1D;
         break;
@@ -198,10 +199,30 @@ bool Front::image_inst(const In& in) {
         return ok();
     }
 
+    if (op == OpImageQuerySamples) {
+        if (!it->ms) return fail("sample count query of a single-sampled image");
+        const uint32_t t = temp();
+        emit(Op::kMov, rdst(t), imm_s(0));
+        for (uint32_t k = 0; k < nu; ++k) {
+            uint32_t& so = unit_info_[units[k]].samples_offset;
+            if (so == kNoBinding) {
+                nsizes_ = (nsizes_ + 3) & ~3u;
+                so = nsizes_ * 4, nsizes_ += 4;
+            }
+            if (r.dyn != kNo) emit(Op::kIf, {}, conds[k]);
+            emit(Op::kMov, rdst(t), csrc(kSizesBuf, so / 16));
+            if (r.dyn != kNo) emit(Op::kEndIf);
+        }
+        set_src(rid, rtype, rsrc(t));
+        return ok();
+    }
+
     if (op == OpImageRead) {
         if (kind == TexKind::kSampled) return fail("OpImageRead of a sampled image");
         if (in.wc < 5) return fail("short instruction", op);
-        if (in.wc > 5 && in[5]) return fail("unsupported image operand", in[5]);
+        const uint32_t rmask = in.wc > 5 ? in[5] : 0;
+        if (rmask != (it->ms ? uint32_t{ImSample} : 0u)) return fail("unsupported image operand", rmask);
+        if (it->ms && in.wc < 7) return fail("missing image operand");
         const Type* ct = val_type(in[4]);
         const uint8_t nc = fetch_coords(tgt);
         if (!ct || ct->slots != 1 || ct->scalar != kTInt || ct->comps < nc) return fail("bad image read coordinate");
@@ -217,13 +238,14 @@ bool Front::image_inst(const In& in) {
             emit(Op::kMov, rdst(c, mask_n(nc)), vsrc(in[4]));
         }
         const uint32_t t = temp();
-        tex(Op::kTxf, rdst(t), rsrc(c), imm_s(0));
+        tex(Op::kTxf, rdst(t), rsrc(c), it->ms ? comp(vsrc(in[6]), 0) : imm_s(0));
         set_src(rid, rtype, rsrc(t));
         return ok();
     }
     if (kind != TexKind::kSampled && kind != TexKind::kTexelBuffer)
         return fail("sampling a storage image or input attachment");
     if (kind == TexKind::kTexelBuffer && op != OpImageFetch) return fail("texel buffers only support fetch");
+    if (it->ms && op != OpImageFetch) return fail("multisampled images only support fetch");
 
     if (in.wc < 5) return fail("short instruction", op);
     const Type* ct = val_type(in[4]);
@@ -286,7 +308,8 @@ bool Front::image_inst(const In& in) {
         base = 6;
     }
     const uint32_t mask = in.wc > base ? in[base] : 0;
-    if (mask & (ImOffset | ImConstOffsets | ImSample | ImMinLod)) return fail("unsupported image operand", mask);
+    if (mask & (ImOffset | ImConstOffsets | ImMinLod)) return fail("unsupported image operand", mask);
+    if (!(mask & ImSample) != !it->ms || (it->ms && (mask & ImLod))) return fail("bad image operands for the sample count", mask);
     uint32_t at = base + 1;
     Src bias, lod, ddx, ddy, offset;
     auto next = [&]() -> Src {
@@ -300,6 +323,7 @@ bool Front::image_inst(const In& in) {
     if (mask & ImLod) lod = comp(next(), 0);
     if (mask & ImGrad) ddx = next(), ddy = next();
     if (mask & ImConstOffset) offset = next();
+    if (mask & ImSample) lod = comp(next(), 0); // the fetch takes the sample in place of the level
     if (!ok()) return false;
     if (offset.file != File::kNone && op != OpImageGather && op != OpImageDrefGather && native_offset(offset, spatial, tgt))
         offset = {};

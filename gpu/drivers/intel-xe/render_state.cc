@@ -923,7 +923,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     }
 
     const bool multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
+    const bool a2c = s.ms.alpha_to_coverage;
     // blend state
     {
         const uint32_t n = s.nrt ? s.nrt : 1;
@@ -931,7 +931,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         bool indep = false;
         for (uint32_t i = 0; i < s.nrt; ++i) indep |= indep_alpha(s.blend[i]);
         h.IndependentAlphaBlendEnable = indep;
-        h.AlphaToCoverageEnable = a2c, h.AlphaToOneEnable = s.samples > 1 && s.ms.alpha_to_one;
+        h.AlphaToCoverageEnable = a2c, h.AlphaToOneEnable = s.ms.alpha_to_one;
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(4 + 8 * n, 64, &q);
         if (!q) return false;

@@ -238,7 +238,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         if (!setup_stage(d, st, P::kStageGs, s.gs->prog, *gs_stage)) return false;
     }
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade, clamp_mask(st, 1),
-                              st.ms.alpha_to_coverage && P::target_samples(st) > 1, (s.gs ? s.gs : s.vs)->prog.vue)
+                              st.ms.alpha_to_coverage, (s.gs ? s.gs : s.vs)->prog.vue)
                  : d.r3d->empty_fs;
     if (!s.fs) return no(d, "fragment program variant");
     s.nrt = st.ncolor;

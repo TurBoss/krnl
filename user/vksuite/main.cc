@@ -117,12 +117,12 @@ VkImageAspectFlags aspects_of(VkFormat f) {
 }
 
 Img make_image(VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL,
-               VkImageCreateFlags flags = 0) {
+               VkImageCreateFlags flags = 0, uint32_t samples = 1, uint32_t layers = 1) {
     Img r;
     r.fmt = fmt, r.w = w, r.h = h;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ci.imageType = VK_IMAGE_TYPE_2D, ci.format = fmt, ci.extent = {w, h, 1}, ci.mipLevels = 1, ci.arrayLayers = 1;
-    ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = tiling, ci.usage = usage, ci.flags = flags;
+    ci.imageType = VK_IMAGE_TYPE_2D, ci.format = fmt, ci.extent = {w, h, 1}, ci.mipLevels = 1, ci.arrayLayers = layers;
+    ci.samples = static_cast<VkSampleCountFlagBits>(samples), ci.tiling = tiling, ci.usage = usage, ci.flags = flags;
     ci.initialLayout = tiling == VK_IMAGE_TILING_LINEAR ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED;
     if (!check_vk(vkCreateImage(C.dev, &ci, nullptr, &r.img), "vkCreateImage")) return r;
     VkMemoryRequirements req;
@@ -136,8 +136,8 @@ Img make_image(VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage, Vk
     if (usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) {
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = r.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = fmt;
-        vi.subresourceRange = {aspects_of(fmt), 0, 1, 0, 1};
+        vi.image = r.img, vi.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, vi.format = fmt;
+        vi.subresourceRange = {aspects_of(fmt), 0, 1, 0, layers};
         vkCreateImageView(C.dev, &vi, nullptr, &r.view);
     }
     return r;
@@ -171,17 +171,17 @@ void barrier(const Img& img, VkImageLayout from, VkImageLayout to) {
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     b.oldLayout = from, b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = img.img, b.subresourceRange = {aspects_of(img.fmt), 0, 1, 0, 1};
+    b.image = img.img, b.subresourceRange = {aspects_of(img.fmt), 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
     vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
 // Reads back a color image in `layout` (left in TRANSFER_SRC_OPTIMAL).
-void readback(const Img& img, VkImageLayout layout, Rgba* out) {
+void readback(const Img& img, VkImageLayout layout, Rgba* out, uint32_t layer = 0) {
     Buf rb = make_buffer(VkDeviceSize{img.w} * img.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     begin();
     if (layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) barrier(img, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy r{};
-    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {img.w, img.h, 1};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1}, r.imageExtent = {img.w, img.h, 1};
     vkCmdCopyImageToBuffer(C.cmd, img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &r);
     submit();
     memcpy(out, rb.map, size_t{img.w} * img.h * 4);
@@ -237,6 +237,8 @@ struct PipeDesc {
     bool depth_bias = false, dynamic_bias = false, dynamic_line_width = false;
     float bias_constant = 0.0f;
     VkPipelineCache cache = VK_NULL_HANDLE;
+    uint32_t samples = 1, sample_mask = ~0u;
+    bool alpha_to_coverage = false, alpha_to_one = false;
 };
 
 VkPipeline make_pipeline(const PipeDesc& d) {
@@ -264,7 +266,8 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     rs.lineWidth = 1.0f;
     rs.depthBiasEnable = d.depth_bias, rs.depthBiasConstantFactor = d.bias_constant;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(d.samples), ms.pSampleMask = &d.sample_mask;
+    ms.alphaToCoverageEnable = d.alpha_to_coverage, ms.alphaToOneEnable = d.alpha_to_one;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.depthTestEnable = d.depth, ds.depthWriteEnable = d.depth && d.depth_write, ds.depthCompareOp = d.depth_op;
     ds.stencilTestEnable = d.stencil, ds.front = ds.back = d.st, ds.maxDepthBounds = 1.0f;
@@ -331,9 +334,9 @@ VkRenderPass make_pass(uint32_t ncolor, VkFormat depth, VkAttachmentLoadOp load 
     return rp;
 }
 
-VkFramebuffer make_fb(VkRenderPass rp, const VkImageView* views, uint32_t n) {
+VkFramebuffer make_fb(VkRenderPass rp, const VkImageView* views, uint32_t n, uint32_t layers = 1) {
     VkFramebufferCreateInfo ci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    ci.renderPass = rp, ci.attachmentCount = n, ci.pAttachments = views, ci.width = W, ci.height = H, ci.layers = 1;
+    ci.renderPass = rp, ci.attachmentCount = n, ci.pAttachments = views, ci.width = W, ci.height = H, ci.layers = layers;
     VkFramebuffer fb = VK_NULL_HANDLE;
     check_vk(vkCreateFramebuffer(C.dev, &ci, nullptr, &fb), "vkCreateFramebuffer");
     return fb;
@@ -2105,6 +2108,427 @@ void test_queries_cache() {
     test_cache_pipelines();
 }
 
+// --- Multisampling ---
+
+constexpr uint32_t kCounts[4] = {2, 4, 8, 16};
+
+// Fragment shader reading one image at binding 1, drawn over the whole target
+struct ImagePass {
+    VkShaderModule fs = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkSampler smp = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+};
+
+ImagePass make_image_pass(const uint32_t* code, size_t bytes, VkDescriptorType type, PipeDesc pd) {
+    ImagePass r;
+    r.fs = module(code, bytes);
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    vkCreateSampler(C.dev, &sci, nullptr, &r.smp);
+    const VkDescriptorSetLayoutBinding lb{1, type, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 1, lci.pBindings = &lb;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &r.dsl);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &r.dsl;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &r.layout);
+    const VkDescriptorPoolSize ps{type, 1};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &r.pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = r.pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &r.dsl;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &r.set), "vkAllocateDescriptorSets");
+    pd.vs = G.tex_vs, pd.fs = r.fs, pd.layout = r.layout, pd.color_input = false;
+    r.pipe = make_pipeline(pd);
+    return r;
+}
+
+void image_pass_view(const ImagePass& p, VkDescriptorType type, VkImageView view) {
+    const VkDescriptorImageInfo ii{p.smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = p.set, w.dstBinding = 1, w.descriptorCount = 1, w.descriptorType = type, w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+}
+
+constexpr uint32_t kFullQuad = 60; // quad of the vertex buffer holding positions only
+
+void draw_image_pass(const ImagePass& p) {
+    const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+    memcpy(G.vb.map + kFullQuad * 6 * sizeof(Vtx), pos, sizeof(pos));
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipe);
+    vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &p.set, 0, nullptr);
+    bind_vb(kFullQuad * 6 * sizeof(Vtx));
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+}
+
+void free_image_pass(ImagePass& p) {
+    vkDestroyPipeline(C.dev, p.pipe, nullptr);
+    vkDestroyDescriptorPool(C.dev, p.pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, p.layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, p.dsl, nullptr);
+    vkDestroySampler(C.dev, p.smp, nullptr);
+    vkDestroyShaderModule(C.dev, p.fs, nullptr);
+    p = ImagePass{};
+}
+
+// Multisampled colour (and depth) cleared or loaded, resolved to a single-sampled attachment if resolve is set
+VkRenderPass make_ms_pass(uint32_t n, VkFormat depth, bool resolve, VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_CLEAR) {
+    VkAttachmentDescription att[3]{};
+    uint32_t k = 0;
+    const bool ld = load == VK_ATTACHMENT_LOAD_OP_LOAD;
+    for (VkAttachmentDescription& a : att) {
+        a.format = kColorFmt, a.samples = static_cast<VkSampleCountFlagBits>(n), a.loadOp = a.stencilLoadOp = load;
+        a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a.initialLayout = ld ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        a.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    const VkAttachmentReference cref{k++, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference rref{}, zref{};
+    if (resolve) {
+        att[k].samples = VK_SAMPLE_COUNT_1_BIT, att[k].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[k].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        rref = {k++, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    }
+    if (depth != VK_FORMAT_UNDEFINED) {
+        att[k].format = depth;
+        zref = {k++, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    }
+    VkSubpassDescription sp{};
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sp.colorAttachmentCount = 1, sp.pColorAttachments = &cref, sp.pResolveAttachments = resolve ? &rref : nullptr;
+    sp.pDepthStencilAttachment = depth != VK_FORMAT_UNDEFINED ? &zref : nullptr;
+    VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    ci.attachmentCount = k, ci.pAttachments = att, ci.subpassCount = 1, ci.pSubpasses = &sp;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    check_vk(vkCreateRenderPass(C.dev, &ci, nullptr, &rp), "vkCreateRenderPass multisampled");
+    return rp;
+}
+
+// Distinct colour of sample i
+void sample_color(uint32_t i, float* c) {
+    c[0] = static_cast<float>(i & 3) / 3.0f, c[1] = static_cast<float>(i >> 2 & 3) / 3.0f, c[2] = (i & 1) ? 1.0f : 0.0f, c[3] = 1.0f;
+}
+
+Rgba to_rgba(const float* c) {
+    return {static_cast<uint8_t>(c[0] * 255.0f + 0.5f), static_cast<uint8_t>(c[1] * 255.0f + 0.5f), static_cast<uint8_t>(c[2] * 255.0f + 0.5f),
+            static_cast<uint8_t>(c[3] * 255.0f + 0.5f)};
+}
+
+void expect_samples(const Rgba* px, uint32_t n, uint32_t y, uint32_t shift = 0) {
+    for (uint32_t i = 0; i < n; ++i) {
+        float c[4];
+        sample_color((i + shift) % n, c);
+        expect_px(px, W, i * W / n + W / n / 2, y, to_rgba(c));
+    }
+}
+
+void test_ms_limits() {
+    g_test = "ms-limits";
+    const VkPhysicalDeviceLimits& l = C.props.limits;
+    check(l.framebufferColorSampleCounts & 1, "single-sampled framebuffers");
+    if (l.framebufferColorSampleCounts == 1) printf("[vksuite] no multisampling\n");
+    VkImageFormatProperties ip{};
+    const VkImageUsageFlags rt = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    vkGetPhysicalDeviceImageFormatProperties(C.phys, kColorFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, rt, 0, &ip);
+    check((ip.sampleCounts & l.framebufferColorSampleCounts) == l.framebufferColorSampleCounts, "colour attachment sample counts");
+    vkGetPhysicalDeviceImageFormatProperties(C.phys, C.depth_fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0, &ip);
+    check((ip.sampleCounts & l.framebufferDepthSampleCounts) == l.framebufferDepthSampleCounts, "depth attachment sample counts");
+    vkGetPhysicalDeviceImageFormatProperties(C.phys, kColorFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, rt,
+                                             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ip);
+    check(ip.sampleCounts == VK_SAMPLE_COUNT_1_BIT, "cube compatible images have one sample");
+    vkGetPhysicalDeviceImageFormatProperties(C.phys, kColorFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &ip);
+    check(ip.sampleCounts == VK_SAMPLE_COUNT_1_BIT, "linear images have one sample");
+}
+
+// Coverage of an edge, resolve attachment, vkCmdResolveImage, sample mask, alpha to coverage and alpha to one
+void test_ms_resolve(uint32_t n) {
+    static char name[32];
+    snprintf(name, sizeof(name), "ms-resolve-%ux", n);
+    g_test = name;
+    const VkImageUsageFlags u = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    Img ms = make_image(kColorFmt, W, H, u, VK_IMAGE_TILING_OPTIMAL, 0, n);
+    Img rt = make_image(kColorFmt, W, H, u), cp = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_ms_pass(n, VK_FORMAT_UNDEFINED, true);
+    const VkImageView views[2] = {ms.view, rt.view};
+    VkFramebuffer fb = make_fb(rp, views, 2);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.samples = n;
+    VkPipeline p[4]{};
+    p[0] = make_pipeline(pd);
+    pd.sample_mask = 1;
+    p[1] = make_pipeline(pd);
+    pd.sample_mask = ~0u, pd.alpha_to_coverage = true;
+    p[2] = make_pipeline(pd);
+    pd.alpha_to_coverage = false, pd.alpha_to_one = true;
+    p[3] = C.features.alphaToOne ? make_pipeline(pd) : VK_NULL_HANDLE;
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    const Vtx tri[3] = {{-1, -1, 1, 1, 1, 1}, {1, -1, 1, 1, 1, 1}, {-1, 1, 1, 1, 1, 1}};
+    memcpy(v, tri, sizeof(tri));
+    quad(v + 6, -1, -1, 1, 1, 1, 1, 1, 0.5f);
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (!p[i]) continue;
+        begin();
+        const VkClearValue cc = clear_color(0, 0, 0, 0);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p[i]);
+        bind_vb();
+        push(0, 0, 0, kWhite);
+        vkCmdDraw(C.cmd, i ? 6 : 3, 1, i ? 6 : 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        barrier(cp, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageResolve r{};
+        r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.extent = {W, H, 1};
+        vkCmdResolveImage(C.cmd, ms.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cp.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        submit();
+        Rgba px[W * H], px2[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        readback(cp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, px2);
+        check(!memcmp(px, px2, sizeof(px)), "vkCmdResolveImage equals the resolve attachment");
+        if (i == 0) {
+            expect_px(px, W, 4, 4, {255, 255, 255, 255});
+            expect_px(px, W, 28, 28, {0, 0, 0, 0});
+            for (uint32_t y = 4; y < H; y += 12) { // the edge x + y = 32 halves these pixels
+                const uint8_t c = px[y * W + W - 1 - y].r;
+                check(c >= 255 / 5 && c <= 255 * 4 / 5, "partly covered edge pixel");
+            }
+        } else if (i == 1) {
+            const uint8_t c = static_cast<uint8_t>((255 + n / 2) / n);
+            expect_px(px, W, 4, 4, {c, c, c, static_cast<uint8_t>((128 + n / 2) / n)});
+        } else if (i == 2) { // average over a block: the coverage may be dithered
+            uint32_t sum = 0;
+            for (uint32_t y = 8; y < 16; ++y)
+                for (uint32_t x = 8; x < 16; ++x) sum += px[y * W + x].r;
+            check(sum / 64 >= 255 * 3 / 8 && sum / 64 <= 255 * 5 / 8, "alpha 0.5 covers half of the samples");
+        } else {
+            expect_px(px, W, 4, 4, {255, 255, 255, 255});
+        }
+    }
+    for (VkPipeline x : p) vkDestroyPipeline(C.dev, x, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(cp);
+    free_image(rt);
+    free_image(ms);
+}
+
+// Samples written one by one through the sample mask, then fetched as a texture, from a copy and from array layers
+void test_ms_fetch(uint32_t n) {
+    static char name[32];
+    snprintf(name, sizeof(name), "ms-fetch-%ux", n);
+    g_test = name;
+    if (!(C.props.limits.sampledImageColorSampleCounts & n)) return;
+    const VkImageUsageFlags u = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                VK_IMAGE_USAGE_SAMPLED_BIT;
+    Img ms = make_image(kColorFmt, W, H, u, VK_IMAGE_TILING_OPTIMAL, 0, n), arr = make_image(kColorFmt, W, H, u, VK_IMAGE_TILING_OPTIMAL, 0, n, 2);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    const bool depth = C.props.limits.sampledImageDepthSampleCounts & C.props.limits.framebufferDepthSampleCounts & n;
+    Img zs = depth ? make_image(C.depth_fmt, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                VK_IMAGE_TILING_OPTIMAL, 0, n) : Img{};
+    const VkFormat zf = depth ? C.depth_fmt : VK_FORMAT_UNDEFINED;
+    VkRenderPass rp = make_ms_pass(n, zf, false), out = make_pass(1, VK_FORMAT_UNDEFINED);
+    const VkImageView views[2] = {ms.view, zs.view};
+    VkFramebuffer fb = make_fb(rp, views, depth ? 2 : 1), ofb = make_fb(out, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.samples = n;
+    pd.depth = depth, pd.depth_op = VK_COMPARE_OP_ALWAYS;
+    VkPipeline p[16]{};
+    for (uint32_t i = 0; i < n; ++i) pd.sample_mask = 1u << i, p[i] = make_pipeline(pd);
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 1, 1, 1, 1, 1);
+    begin();
+    const VkClearValue cc[2] = {clear_color(0, 0, 0, 0), clear_ds(1, 0)};
+    begin_pass(rp, fb, cc, 2);
+    bind_vb();
+    for (uint32_t i = 0; i < n; ++i) {
+        float c[4];
+        sample_color(i, c);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p[i]);
+        push(0, 0, static_cast<float>(i) / 16.0f, c);
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    }
+    vkCmdEndRenderPass(C.cmd);
+    // layer 1 takes a copy, layer 0 a clear and a partial copy
+    barrier(arr, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkImageSubresourceRange sr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkClearColorValue green = clear_color(0, 1, 0, 1).color;
+    vkCmdClearColorImage(C.cmd, arr.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &green, 1, &sr);
+    VkImageCopy r[2]{};
+    for (VkImageCopy& x : r) x.srcSubresource = x.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, x.extent = {W, H, 1};
+    r[0].dstSubresource.baseArrayLayer = 1;
+    r[1].dstOffset = {0, 8, 0}, r[1].extent = {W, 4, 1};
+    vkCmdCopyImage(C.cmd, ms.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, arr.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, r);
+    barrier(ms, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    barrier(arr, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (depth) barrier(zs, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    submit();
+    const VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    PipeDesc od;
+    od.rp = out;
+    ImagePass ip[2] = {make_image_pass(kSpv_ms_fetch_frag, sizeof(kSpv_ms_fetch_frag), type, od),
+                       make_image_pass(kSpv_ms_array_frag, sizeof(kSpv_ms_array_frag), type, od)};
+    const VkImageView src[3] = {ms.view, arr.view, zs.view};
+    for (uint32_t k = 0; k < (depth ? 3u : 2u); ++k) {
+        const ImagePass& pass = ip[k == 1];
+        image_pass_view(pass, type, src[k]);
+        begin();
+        begin_pass(out, ofb, cc, 1);
+        draw_image_pass(pass);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        if (k == 0) expect_samples(px, n, 4), expect_samples(px, n, 28);
+        else if (k == 1) {
+            expect_px(px, W, 1, 4, {0, 255, 0, 255});
+            expect_px(px, W, 30, 13, {0, 255, 0, 255});
+            expect_samples(px, n, 10);
+            expect_samples(px, n, 24);
+        } else
+            for (uint32_t i = 0; i < n; ++i)
+                check(near(px[4 * W + i * W / n + W / n / 2].r, static_cast<int>(i * 255 / 16), 2), "depth of one sample");
+    }
+    for (ImagePass& x : ip) free_image_pass(x);
+    for (VkPipeline x : p) vkDestroyPipeline(C.dev, x, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyFramebuffer(C.dev, ofb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    vkDestroyRenderPass(C.dev, out, nullptr);
+    if (depth) free_image(zs);
+    free_image(rt);
+    free_image(arr);
+    free_image(ms);
+}
+
+// Multisampled input attachment read sample by sample in the next subpass, and resolve of a layered framebuffer
+void test_ms_input(uint32_t n) {
+    static char name[32];
+    snprintf(name, sizeof(name), "ms-input-%ux", n);
+    g_test = name;
+    if (!(C.props.limits.sampledImageColorSampleCounts & n)) return;
+    const VkImageUsageFlags u = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    Img ms = make_image(kColorFmt, W, H, u, VK_IMAGE_TILING_OPTIMAL, 0, n);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkAttachmentDescription att[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        att[i].format = kColorFmt, att[i].samples = static_cast<VkSampleCountFlagBits>(i ? 1u : n);
+        att[i].loadOp = att[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, att[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[i].finalLayout = i ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    const VkAttachmentReference c0{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, c1{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference in{0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkSubpassDescription sp[2]{};
+    sp[0].colorAttachmentCount = sp[1].colorAttachmentCount = 1, sp[0].pColorAttachments = &c0, sp[1].pColorAttachments = &c1;
+    sp[1].inputAttachmentCount = 1, sp[1].pInputAttachments = &in;
+    const VkSubpassDependency dep{0, 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT};
+    VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    ci.attachmentCount = 2, ci.pAttachments = att, ci.subpassCount = 2, ci.pSubpasses = sp, ci.dependencyCount = 1, ci.pDependencies = &dep;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    check_vk(vkCreateRenderPass(C.dev, &ci, nullptr, &rp), "vkCreateRenderPass input attachment");
+    const VkImageView views[2] = {ms.view, rt.view};
+    VkFramebuffer fb = make_fb(rp, views, 2);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.samples = n;
+    VkPipeline p[16]{};
+    for (uint32_t i = 0; i < n; ++i) pd.sample_mask = 1u << i, p[i] = make_pipeline(pd);
+    const VkSpecializationMapEntry me{0, 0, 4};
+    const VkSpecializationInfo si{1, &me, 4, &n};
+    PipeDesc id;
+    id.rp = rp, id.subpass = 1, id.fs_spec = &si;
+    ImagePass ip = make_image_pass(kSpv_ms_input_frag, sizeof(kSpv_ms_input_frag), VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, id);
+    image_pass_view(ip, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, ms.view);
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 1, 1, 1, 1, 1);
+    begin();
+    const VkClearValue cc[2] = {clear_color(0, 0, 0, 0), clear_color(0, 0, 0, 0)};
+    begin_pass(rp, fb, cc, 2);
+    bind_vb();
+    for (uint32_t i = 0; i < n; ++i) {
+        float c[4];
+        sample_color((i + 1) % n, c);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p[i]);
+        push(0, 0, 0, c);
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    }
+    vkCmdNextSubpass(C.cmd, VK_SUBPASS_CONTENTS_INLINE);
+    draw_image_pass(ip);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_samples(px, n, 4, 1);
+    expect_samples(px, n, 28, 1);
+    free_image_pass(ip);
+    for (VkPipeline x : p) vkDestroyPipeline(C.dev, x, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    // both layers are cleared and resolved
+    const VkImageUsageFlags lu = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    Img la = make_image(kColorFmt, W, H, lu, VK_IMAGE_TILING_OPTIMAL, 0, n, 2), lr = make_image(kColorFmt, W, H, lu, VK_IMAGE_TILING_OPTIMAL, 0, 1, 2);
+    rp = make_ms_pass(n, VK_FORMAT_UNDEFINED, true);
+    const VkImageView lv[2] = {la.view, lr.view};
+    fb = make_fb(rp, lv, 2, 2);
+    begin();
+    const VkClearValue blue = clear_color(0, 0, 1, 1);
+    begin_pass(rp, fb, &blue, 1);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    for (uint32_t l = 0; l < 2; ++l) {
+        readback(lr, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px, l);
+        expect_px(px, W, 4, 4, {0, 0, 255, 255});
+    }
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(lr);
+    free_image(la);
+    free_image(rt);
+    free_image(ms);
+}
+
+// Alpha to coverage also applies to single-sampled rasterization
+void test_alpha_coverage_1x() {
+    g_test = "alpha-to-coverage-1x";
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.alpha_to_coverage = true;
+    VkPipeline p = make_pipeline(pd);
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 1, 0, 0, 0);
+    quad(reinterpret_cast<Vtx*>(G.vb.map) + 6, 0, -1, 1, 1, 1, 0, 0, 1);
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 1, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    push(0, 0, 0, kWhite);
+    vkCmdDraw(C.cmd, 12, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 4, 4, {0, 0, 255, 255});
+    expect_px(px, W, 28, 28, {255, 0, 0, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
+void test_multisample() {
+    test_ms_limits();
+    test_alpha_coverage_1x();
+    for (uint32_t n : kCounts) {
+        if (!(C.props.limits.framebufferColorSampleCounts & n)) continue;
+        test_ms_resolve(n);
+        test_ms_fetch(n);
+        test_ms_input(n);
+    }
+}
+
 // --- Compute ---
 
 bool g_compute = false; // queue family 0 supports compute
@@ -2505,6 +2929,7 @@ bool init() {
     want.multiDrawIndirect = C.features.multiDrawIndirect;
     want.occlusionQueryPrecise = C.features.occlusionQueryPrecise;
     want.wideLines = C.features.wideLines;
+    want.alphaToOne = C.features.alphaToOne;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci, dci.pEnabledFeatures = &want;
     if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &C.dev), "vkCreateDevice")) return false;
@@ -2584,6 +3009,7 @@ extern "C" int main() { // krnl libc entry
         test_host_events();
         test_queries_cache();
         test_views_pools();
+        test_multisample();
         test_compute_limits();
         test_compute_ssbo();
         test_compute_shared();

@@ -28,7 +28,7 @@
 //   image view of image_* together with the sampler state of sampler_* (nearest filtering when none).
 //   Input attachments, storage images and storage texel buffers are such images without sampler.
 // - TexBinding::kind tells libvk what to bind on a unit (all read with Txf / Txs at lod 0):
-//   kInputAttachment: the attachment view as k2D, read at ivec2(FragCoord.xy) + offset;
+//   kInputAttachment: the attachment view as k2D or k2DMS, read at ivec2(FragCoord.xy) + offset;
 //   kStorageImage: the image view; cube and cube array views are bound as k2DArray of their faces;
 //   kTexelBuffer: a kBuffer texture holding the VkBufferView range (width = texel count, format of the view).
 // - Compute shaders access storage buffers, storage images and storage texel buffers directly: storage buffers get
@@ -62,6 +62,7 @@ struct TexBinding {
     uint32_t sampler_set = kNoBinding, sampler_binding = kNoBinding, sampler_index = 0; // separate samplers only
     uint32_t input_index = kNoBinding; // kInputAttachment: InputAttachmentIndex + array element
     uint32_t format = 0;               // SPIR-V ImageFormat of storage images / texel buffers (0 = Unknown)
+    uint32_t samples_offset = kNoBinding; // OpImageQuerySamples: byte offset of the sample count in sizes_cbuf
 };
 
 struct UboBinding {

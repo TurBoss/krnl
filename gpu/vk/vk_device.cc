@@ -62,6 +62,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.multiDrawIndirect = VK_TRUE;
     s.drawIndirectFirstInstance = VK_TRUE;
     s.depthClamp = (f & abi::kPipeFeatDepthClamp) ? VK_TRUE : VK_FALSE;
+    s.alphaToOne = sample_counts(p->inst->conn, false) > VK_SAMPLE_COUNT_1_BIT ? VK_TRUE : VK_FALSE;
     s.depthBiasClamp = VK_TRUE;
     s.fillModeNonSolid = VK_TRUE;
     s.wideLines = cap_f32(caps(p).max_line_width, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
@@ -216,6 +217,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysic
                           : (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ? 6u : 1u;
     if (tiling == VK_IMAGE_TILING_LINEAR) out->maxMipLevels = 1, out->maxArrayLayers = 1;
     out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    if (tiling == VK_IMAGE_TILING_OPTIMAL && type == VK_IMAGE_TYPE_2D && !(flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+        !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+        (ff & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+        out->sampleCounts = sample_counts(physicalDevice->inst->conn,
+                                          usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
     out->maxResourceSize = 256ull * 1024u * 1024u;
     return VK_SUCCESS;
 }
@@ -293,11 +299,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.subPixelInterpolationOffsetBits = 4;
     l.maxFramebufferWidth = l.maxFramebufferHeight = tex;
     l.maxFramebufferLayers = l.maxImageArrayLayers;
-    l.framebufferColorSampleCounts = l.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    l.framebufferStencilSampleCounts = l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    l.framebufferColorSampleCounts = l.framebufferDepthSampleCounts = sample_counts(cn, false);
+    l.framebufferStencilSampleCounts = l.framebufferColorSampleCounts;
+    l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT; // the pipe takes the sample count from the targets
     l.maxColorAttachments = l.maxFragmentOutputAttachments;
-    l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    l.sampledImageDepthSampleCounts = l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = sample_counts(cn, true);
+    l.sampledImageDepthSampleCounts = l.sampledImageColorSampleCounts;
+    l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT; // no texture views of the stencil aspect
     l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1;
     l.timestampComputeAndGraphics = VK_FALSE;
