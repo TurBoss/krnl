@@ -10,6 +10,7 @@
 #include "../../common/ieee1275.h"
 
 extern "C" {
+extern uint8_t _kernel_end[];
 extern char _trap_stack_top[];
 
 void hal_vec_dsi();
@@ -17,6 +18,7 @@ void hal_vec_isi();
 void hal_vec_prog();
 void hal_vec_dec();
 void hal_vec_sc();
+void hal_vec_trace();
 [[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp, uint32_t arg0);
 }
 
@@ -378,6 +380,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
+    ctx->step = false;
     f->r[1] = static_cast<uint32_t>(user_sp);
     f->r[3] = static_cast<uint32_t>(arg0);
     f->srr0 = static_cast<uint32_t>(entry);
@@ -385,6 +388,8 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
 }
 
 // Saved user registers in report order for kernel fault logs.
+constexpr uint32_t kMsrSe = 0x400; // trap after the next instruction
+
 constexpr hal::RegDesc kCtxRegs[] = {
     {"pc", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, srr0)), 4, hal::RegRole::kPc},
     {"sp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, r[1])), 4, hal::RegRole::kSp},
@@ -423,10 +428,19 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"ctr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, ctr)), 4, hal::RegRole::kGp},
     {"cr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, cr)), 4, hal::RegRole::kStatus},
     {"xer", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, xer)), 4, hal::RegRole::kStatus},
-    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, srr1)), 4, hal::RegRole::kStatus},
+    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, srr1)), 4, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
+}
+
+void ctx_set_step(hal::TaskContext* ctx, bool on) {
+    auto* f = reinterpret_cast<TrapFrame*>(ctx);
+    f->srr1 = on ? f->srr1 | kMsrSe : f->srr1 & ~static_cast<uint32_t>(kMsrSe);
+    ctx->step = on;
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -573,6 +587,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (!from_user) halt();
 
+    const bool step = frame->vector == 0xD00, brk = frame->vector == 0x700 && (frame->srr1 & 0x20000u) != 0; // trap instruction
+    if ((step || brk) && caller && g_callbacks &&
+        g_callbacks->on_debug_trap(step ? hal::DebugTrap::kStep : hal::DebugTrap::kBreakpoint)) {
+        *frame = *g_current_task;
+        return;
+    }
+
     uint32_t dar = 0;
     asm volatile("mfdar %0" : "=r"(dar));
     if (g_callbacks && g_callbacks->on_user_fault) {
@@ -598,6 +619,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
     install_vector(0x800, hal_vec_prog);
     install_vector(0x900, hal_vec_dec);
     install_vector(0xC00, hal_vec_sc);
+    install_vector(0xD00, hal_vec_trace);
 
     // Select 7400 doze mode (HID0.DOZE), keeping the decrementer running.
     uint32_t hid0;
@@ -609,8 +631,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
 
     // Below are the vectors and the kernel, above is the page table.
     g_mem_regions[0] = hal::MemRegion{
-        .base = 0x01800000ULL,
-        .size = reinterpret_cast<uint32_t>(g_htab) - 0x01800000u,
+        .base = reinterpret_cast<uintptr_t>(_kernel_end),
+        .size = reinterpret_cast<uintptr_t>(g_htab) - reinterpret_cast<uintptr_t>(_kernel_end),
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
@@ -642,6 +664,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
+        .ctx_set_step = ctx_set_step,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

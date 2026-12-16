@@ -28,6 +28,8 @@ void hal_ipi_entry();
 void hal_lapic_timer_entry();
 void hal_spurious_entry();
 void hal_exc_gp_entry();
+void hal_exc_db_entry();
+void hal_exc_bp_entry();
 void hal_exc_pf_entry();
 void hal_exc_err_entry();
 void hal_exc_default_entry();
@@ -765,6 +767,8 @@ void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
 void init_idt_and_pic() {
     for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
     g_idt[8] = IdtEntry{0, static_cast<uint16_t>(kGdtDfTss * 8u), 0, 0x85, 0}; // task gate
+    set_idt_gate(1,  hal_exc_db_entry, 0x8E);
+    set_idt_gate(3,  hal_exc_bp_entry, 0xEE);
     set_idt_gate(10, hal_exc_err_entry, 0x8E);
     set_idt_gate(11, hal_exc_err_entry, 0x8E);
     set_idt_gate(12, hal_exc_err_entry, 0x8E);
@@ -947,6 +951,8 @@ static_assert(sizeof(TrapFrame) == 76, "TrapFrame size must match hal_resume_use
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 
 // Saved user registers in report order for kernel fault logs.
+constexpr uint32_t kFlagTf = 1u << 8;
+
 constexpr hal::RegDesc kCtxRegs[] = {
     {"eip", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, eip)), 4, hal::RegRole::kPc},
     {"esp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, user_esp)), 4, hal::RegRole::kSp},
@@ -957,11 +963,20 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"edx", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, edx)), 4, hal::RegRole::kGp},
     {"esi", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, esi)), 4, hal::RegRole::kGp},
     {"edi", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, edi)), 4, hal::RegRole::kGp},
-    {"eflags", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, eflags)), 4, hal::RegRole::kStatus},
-    {"err", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, error_code)), 4, hal::RegRole::kStatus},
+    {"eflags", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, eflags)), 4, hal::RegRole::kStatus, 0xCD5},
+    {"err", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, error_code)), 4, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
+}
+
+void ctx_set_step(hal::TaskContext* ctx, bool on) {
+    auto* f = reinterpret_cast<TrapFrame*>(ctx);
+    f->eflags = on ? f->eflags | kFlagTf : f->eflags & ~kFlagTf;
+    ctx->step = on;
 }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
@@ -1409,6 +1424,16 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
+    if (from_user && me.task && (frame->vector == 1 || frame->vector == 3)) {
+        const bool step = frame->vector == 1;
+        if (!step) --caller->eip; // the address of INT3
+        if (g_callbacks && g_callbacks->on_debug_trap(step ? hal::DebugTrap::kStep : hal::DebugTrap::kBreakpoint)) {
+            *frame = *me.task;
+            return;
+        }
+        if (!step) ++caller->eip;
+    }
+
     if (!from_user) {
         uintptr_t ip = static_cast<uintptr_t>(frame->eip);
         if (hal::x86::rdmsr_fixup(&ip)) {
@@ -1511,6 +1536,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
+        .ctx_set_step = ctx_set_step,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

@@ -13,6 +13,8 @@
 .global hal_lapic_timer_entry
 .global hal_spurious_entry
 .global hal_exc_gp_entry
+.global hal_exc_db_entry
+.global hal_exc_bp_entry
 .global hal_exc_pf_entry
 .global hal_exc_err_entry
 .global hal_exc_default_entry
@@ -122,6 +124,16 @@ hal_lapic_timer_entry:
 
 hal_spurious_entry:
     iret
+
+hal_exc_db_entry:
+    pushl $0              /* dummy error code */
+    pushl $1              /* #DB */
+    jmp hal_trap_common
+
+hal_exc_bp_entry:
+    pushl $0              /* dummy error code */
+    pushl $3              /* #BP */
+    jmp hal_trap_common
 
 hal_exc_gp_entry:
     /* CPU already pushed error code */
