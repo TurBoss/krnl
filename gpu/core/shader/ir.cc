@@ -137,18 +137,29 @@ struct Rd {
     }
 };
 
-void put_src(Wr& w, const Src& s) {
+// The spare half word of each source record carries 4-bit fields of its instruction (src[0]: texel offsets)
+void put_src(Wr& w, const Src& s, uint16_t spare = 0) {
     w.u8(static_cast<uint8_t>(s.file)), w.u8(s.swizzle), w.u8(static_cast<uint8_t>(s.neg | s.abs << 1)), w.u8(s.rel_comp);
-    w.u16(s.buf), w.u16(0), w.u32(s.index), w.u32(s.rel);
+    w.u16(s.buf), w.u16(spare), w.u32(s.index), w.u32(s.rel);
 }
 
-Src get_src(Rd& r) {
+Src get_src(Rd& r, uint16_t* spare = nullptr) {
     Src s;
     s.file = static_cast<File>(r.u8()), s.swizzle = r.u8();
     const uint8_t f = r.u8();
     s.neg = f & 1, s.abs = f & 2, s.rel_comp = r.u8();
-    s.buf = r.u16(), (void)r.u16(), s.index = r.u32(), s.rel = r.u32();
+    s.buf = r.u16();
+    const uint16_t sp = r.u16();
+    if (spare) *spare = sp;
+    s.index = r.u32(), s.rel = r.u32();
     return s;
+}
+
+uint16_t pack_offsets(const int8_t* o) {
+    return static_cast<uint16_t>((o[0] & 0xf) | (o[1] & 0xf) << 4 | (o[2] & 0xf) << 8);
+}
+void unpack_offsets(uint16_t v, int8_t* o) {
+    for (int k = 0; k < 3; ++k) o[k] = static_cast<int8_t>(static_cast<int8_t>((v >> (4 * k) & 0xf) << 4) >> 4);
 }
 
 // Bounded text output for dump()
@@ -165,6 +176,10 @@ struct Out {
         int k = 0;
         do b[k++] = static_cast<char>('0' + v % 10); while (v /= 10);
         while (k) c(b[--k]);
+    }
+    void i(int32_t v) {
+        if (v < 0) c('-');
+        u(v < 0 ? 0u - static_cast<uint32_t>(v) : static_cast<uint32_t>(v));
     }
 };
 
@@ -257,6 +272,8 @@ static bool copy_compute(const Module& in, Module& out) {
     out.shared_bytes = in.shared_bytes;
     return out.sbufs.copy_from(in.sbufs) && out.images.copy_from(in.images);
 }
+
+bool has_tex_offset(const Inst& i) { return i.offset[0] || i.offset[1] || i.offset[2]; }
 
 bool has_gather_lodq(const Module& m) {
     for (const Inst& i : m.code)
@@ -571,6 +588,13 @@ bool validate(const Module& m, const char** err) {
             return fail("multisampled texture sampled with a filter");
         if (oi.cls == OpClass::kTex && in.target == TexTarget::kBuffer && in.op != Op::kTxf && in.op != Op::kTxs)
             return fail("texel buffer sampled with a filter");
+        if (has_tex_offset(in)) {
+            const bool op_ok = in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxl || in.op == Op::kTxd || in.op == Op::kTxf;
+            const uint8_t axes = op_ok ? offset_axes(in.target) : 0;
+            for (uint8_t k = 0; k < 3; ++k)
+                if (in.offset[k] < kMinTexelOffset || in.offset[k] > kMaxTexelOffset || (k >= axes && in.offset[k]))
+                    return fail("texel offset out of range or on an op or target without offsets");
+        }
         switch (in.op) {
         case Op::kIf: cf.push(1); break;
         case Op::kElse:
@@ -627,7 +651,8 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
         w.u8(static_cast<uint8_t>(in.op)), w.u8(in.unit), w.u8(static_cast<uint8_t>(in.target)), w.u8(static_cast<uint8_t>(in.atom));
         w.u8(static_cast<uint8_t>(in.dst.file)), w.u8(in.dst.mask), w.u8(in.dst.sat), w.u8(in.dst.rel_comp);
         w.u32(in.dst.index), w.u32(in.dst.rel);
-        for (const Src& s : in.src) put_src(w, s);
+        put_src(w, in.src[0], pack_offsets(in.offset));
+        put_src(w, in.src[1]), put_src(w, in.src[2]);
     }
     return !out.failed();
 }
@@ -701,7 +726,10 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         in.atom = static_cast<AtomOp>(r.u8());
         in.dst.file = static_cast<File>(r.u8()), in.dst.mask = r.u8(), in.dst.sat = r.u8() != 0;
         in.dst.rel_comp = r.u8(), in.dst.index = r.u32(), in.dst.rel = r.u32();
-        for (Src& s : in.src) s = get_src(r);
+        uint16_t offs = 0;
+        in.src[0] = get_src(r, &offs);
+        in.src[1] = get_src(r), in.src[2] = get_src(r);
+        unpack_offsets(offs, in.offset);
         m.code.push(in);
     }
     if (!r.ok) {
@@ -729,6 +757,10 @@ size_t dump(const Module& m, char* out, size_t cap) {
         o.s(op_info(in.op).name);
         if (in.dst.sat) o.s("_SAT");
         if (op_info(in.op).cls == OpClass::kTex || op_info(in.op).cls == OpClass::kMem) o.s(" u"), o.u(in.unit);
+        if (has_tex_offset(in)) {
+            o.s(" off(");
+            for (uint8_t k = 0; k < 3; ++k) o.i(in.offset[k]), o.c(k < 2 ? ',' : ')');
+        }
         if (in.op == Op::kAtomG || in.op == Op::kAtomS || in.op == Op::kAtomImg) o.s(" a"), o.u(static_cast<uint8_t>(in.atom));
         if (in.dst.file != File::kNone) {
             o.c(' ');

@@ -24,6 +24,7 @@ using shader::interp::TexReq;
 constexpr uint8_t kNo = 0xff, kRefS1 = 0xfe; // kRefS1: the reference is s1.y (kShadowCubeArray)
 constexpr uint32_t kMaxExtent = 1u << 16;
 
+constexpr int8_t kNoOffset[3] = {0, 0, 0};
 uint32_t mip(uint32_t v, uint32_t l) { return l < 32 && (v >> l) ? v >> l : 1; }
 
 // Coordinate layout of an IR texture target: coordinate count, layer and reference components.
@@ -201,7 +202,8 @@ void cube_texel(int32_t& x, int32_t& y, uint32_t& layer, int32_t n) {
 
 // Filters one level in texel space (c already scaled by the level extent).
 template <PipeFmt F>
-void sample_level(const TexUnit& u, uint32_t level, const float c[3], uint32_t layer, bool linear, float ref, float out[4]) {
+void sample_level(const TexUnit& u, uint32_t level, const float c[3], const int8_t off[3], uint32_t layer, bool linear, float ref,
+                  float out[4]) {
     const TexLevel& lv = u.lv[level];
     const uint32_t dims = u.dims;
     if (!lv.ok || (dims < 3 && layer >= lv.d)) {
@@ -216,6 +218,7 @@ void sample_level(const TexUnit& u, uint32_t level, const float c[3], uint32_t l
         // GL_CLAMP: the coordinate clamps to [0, n]; linear taps beyond the edge read the border
         const bool gl_clamp = u.wrap[k] == PipeWrap::kClamp;
         if (gl_clamp) x = fm::clamp(x, 0.0f, static_cast<float>(n[k]));
+        x += static_cast<float>(off[k]);
         if (linear) x -= 0.5f;
         const float fl = fm::floor(x);
         const int32_t i = static_cast<int32_t>(fl);
@@ -378,7 +381,8 @@ float lod_from(const float dx[3], const float dy[3], uint32_t n) {
     return 0.5f * fm::log2(sx > sy ? sx : sy);
 }
 
-void sample_lane(const TexUnit& u, bool rect, const float c[3], uint32_t layer, float lam, float ref, float out[4]) {
+void sample_lane(const TexUnit& u, bool rect, const float c[3], const int8_t off[3], uint32_t layer, float lam, float ref,
+                 float out[4]) {
     const pipe::Sampler& s = u.samp;
     const float cthr = (s.mag == PipeFilter::kLinear && s.min == PipeFilter::kNearest && s.mip != PipeMipFilter::kNone) ? 0.5f : 0.0f;
     const bool minify = lam > cthr;
@@ -404,7 +408,7 @@ void sample_lane(const TexUnit& u, bool rect, const float c[3], uint32_t layer, 
         const TexLevel& lv = u.lv[l];
         float tc[3] = {c[0], c[1], c[2]};
         if (!rect) tc[0] *= static_cast<float>(lv.w), tc[1] *= static_cast<float>(lv.h), tc[2] *= static_cast<float>(lv.d);
-        u.sample(u, l, tc, layer, linear, ref, o);
+        u.sample(u, l, tc, off, layer, linear, ref, o);
     };
     at(l0, out);
     if (l1 != l0 && frac > 0.0f) {
@@ -415,7 +419,7 @@ void sample_lane(const TexUnit& u, bool rect, const float c[3], uint32_t layer, 
 }
 
 // Integer formats: nearest texel of the nearest level; the border colour converts to integers.
-void sample_lane_i(const TexUnit& u, bool rect, const float c[3], uint32_t layer, float lam, uint32_t out[4]) {
+void sample_lane_i(const TexUnit& u, bool rect, const float c[3], const int8_t off[3], uint32_t layer, float lam, uint32_t out[4]) {
     const pipe::Sampler& s = u.samp;
     uint32_t l = u.base_level;
     if (lam > 0.5f && !rect && s.mip != PipeMipFilter::kNone) {
@@ -432,7 +436,7 @@ void sample_lane_i(const TexUnit& u, bool rect, const float c[3], uint32_t layer
     for (uint32_t k = 0; k < u.dims; ++k) {
         float x = rect ? c[k] : c[k] * ext[k];
         x = fm::isnan(x) ? 0.0f : fm::clamp(x, -16777216.0f, 16777216.0f);
-        i[k] = static_cast<int32_t>(fm::floor(x));
+        i[k] = static_cast<int32_t>(fm::floor(x)) + off[k];
         if (!u.cube) i[k] = wrap(i[k], n[k], u.wrap[k]);
         if (i[k] < 0 && !u.cube) {
             const bool sgn = pipe::fmt_info(u.tex.fmt).kind == pipe::kSint;
@@ -482,7 +486,7 @@ void tex_size(const TexUnit& u, const Target& ti, TexTarget tt, const TexReq& q)
     }
 }
 
-void tex_fetch(const TexUnit& u, const Target& ti, const TexReq& q) {
+void tex_fetch(const TexUnit& u, const Target& ti, const TexReq& q, const int8_t* off) {
     Reg& o = *q.dst;
     const bool ms = shader::is_ms(q.target);
     for (uint32_t l = 0; l < kLanes; ++l) {
@@ -492,8 +496,9 @@ void tex_fetch(const TexUnit& u, const Target& ti, const TexReq& q) {
         const int32_t lod = ms ? (smp < u.tex.samples ? 0 : -1) : static_cast<int32_t>(q.src[1]->v[0][l]);
         if ((q.lanes >> l & 1) && lod >= 0 && static_cast<uint32_t>(lod) <= u.last_level - u.base_level) {
             const TexLevel& lv = u.lv[u.base_level + static_cast<uint32_t>(lod)];
-            const uint32_t x = q.src[0]->v[0][l], y = ti.dims >= 2 ? q.src[0]->v[1][l] : 0;
-            const uint32_t a = u.dims == 3 ? q.src[0]->v[2][l] : (ti.layer != kNo ? q.src[0]->v[ti.layer][l] : 0);
+            const uint32_t x = q.src[0]->v[0][l] + static_cast<uint32_t>(off[0]);
+            const uint32_t y = ti.dims >= 2 ? q.src[0]->v[1][l] + static_cast<uint32_t>(off[1]) : 0;
+            const uint32_t a = u.dims == 3 ? q.src[0]->v[2][l] + static_cast<uint32_t>(off[2]) : (ti.layer != kNo ? q.src[0]->v[ti.layer][l] : 0);
             const uint32_t z = ms && a < lv.d ? a * u.tex.samples + smp : a;
             if (lv.ok && x < lv.w && y < lv.h && z < lv.d) {
                 if (u.fetch_i) u.fetch_i(u, lv, x, y, z, vi);
@@ -524,12 +529,12 @@ void gather_lane(const TexUnit& u, bool rect, const float c[3], uint32_t layer, 
         } else if (u.fetch_i) {
             const float nc[3] = {tx / ext[0], u.dims >= 2 ? ty / ext[1] : ty, c[2]};
             uint32_t vi[4];
-            sample_lane_i(u, rect, nc, layer, 0.0f, vi);
+            sample_lane_i(u, rect, nc, kNoOffset, layer, 0.0f, vi);
             v = vi[sel];
         } else {
             const float tc[3] = {tx, ty, c[2] * static_cast<float>(lv.d)};
             float vf[4];
-            u.sample(u, u.base_level, tc, layer, false, ref, vf);
+            u.sample(u, u.base_level, tc, kNoOffset, layer, false, ref, vf);
             const float g = vf[sel];
             v = ret == TexRet::kInt ? static_cast<uint32_t>(f2i(g)) : ret == TexRet::kUint ? f2u(g) : fm::bits(g);
         }
@@ -556,7 +561,8 @@ void tex_sample(void* stage, const TexReq& q) {
         for (uint32_t l = 0; l < kLanes; ++l) write_lane(o, l, v, nullptr, q.ret);
         return;
     }
-    if (q.op == Op::kTxf) return tex_fetch(u, ti, q);
+    const int8_t* off = q.offset ? q.offset : kNoOffset;
+    if (q.op == Op::kTxf) return tex_fetch(u, ti, q, off);
 
     // Coordinates per lane: c = s, t, r; cube directions become face coordinates.
     const Reg& s0 = *q.src[0];
@@ -655,11 +661,11 @@ void tex_sample(void* stage, const TexReq& q) {
         const float lm = fm::clamp(lam[l] + u.samp.lod_bias, u.samp.min_lod, u.samp.max_lod);
         if (u.fetch_i) {
             uint32_t vi[4] = {0, 0, 0, 0};
-            if (q.lanes >> l & 1) sample_lane_i(u, rect, c[l], layer[l], lm, vi);
+            if (q.lanes >> l & 1) sample_lane_i(u, rect, c[l], off, layer[l], lm, vi);
             write_lane_i(o, l, vi, u.tex);
             continue;
         }
-        if (q.lanes >> l & 1) sample_lane(u, rect, c[l], layer[l], lm, ref[l], v);
+        if (q.lanes >> l & 1) sample_lane(u, rect, c[l], off, layer[l], lm, ref[l], v);
         write_lane(o, l, v, &u.tex, q.ret);
     }
 }

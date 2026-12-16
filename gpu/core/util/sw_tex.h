@@ -19,8 +19,8 @@ struct TexLevel {
 };
 
 struct TexUnit;
-using TexLevelFn = void (*)(const TexUnit& u, uint32_t level, const float c[3], uint32_t layer, bool linear, float ref,
-                            float out[4]);
+using TexLevelFn = void (*)(const TexUnit& u, uint32_t level, const float c[3], const int8_t off[3], uint32_t layer,
+                            bool linear, float ref, float out[4]);
 using TexFetchFn = void (*)(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, float out[4]);
 // Raw (sign-extended) components of integer formats
 using TexFetchIFn = void (*)(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, uint32_t out[4]);

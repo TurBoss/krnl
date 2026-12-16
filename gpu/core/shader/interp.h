@@ -33,6 +33,7 @@ struct TexReq {
     bool quad;      // lanes form a 2x2 quad: implicit derivatives available
     const Reg* src[3];
     Reg* dst;
+    const int8_t* offset = nullptr; // three texel offsets (ir::Inst::offset), null for none
 };
 using TexFn = void (*)(void* user, const TexReq& req);
 
