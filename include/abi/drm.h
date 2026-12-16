@@ -309,6 +309,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeDispatch       = 0x0232, // [hdr, groups_x, groups_y, groups_z] runs the bound compute shader
     kPipeDispatchIndirect = 0x0233, // [hdr, buf_handle, offset]: three u32 group counts from the buffer
     kPipeBindCompute    = 0x0234, // [hdr, cs_id (kPipeNone)]: independent of kPipeBindShaders
+    kPipeSetStorageTexelBuffer = 0x0235, // [hdr, stage, slot, buf_handle (kPipeNone), fmt (PipeFmt), offset, texels]:
+                                  //  kPipeSetImage slot over a buffer range, texels <= PipeCaps::max_texel_buffer;
+                                  //  the last of the two binds of a slot holds
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
