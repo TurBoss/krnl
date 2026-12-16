@@ -147,17 +147,18 @@ uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base +
 void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
     w[0] = nv::g80::tic_format(t);
     const Layout ly = tex_layout(t);
-    const uint64_t va = gpu_va(d, bl_base(t.fmt), t.mem);
     using T = abi::PipeTexTarget;
-    uint32_t type = 0x4000, depth_field = t.depth;
+    // views start at their first layer (layer-major storage)
+    const uint64_t va = gpu_va(d, bl_base(t.fmt), t.mem) + (ly.l3d ? 0 : uint64_t{t.first_layer} * ly.layer_stride);
+    uint32_t type = 0x4000, depth_field = P::view_layers(t);
     switch (t.target) {
     case T::k1D: type = 0x0000; break;
     case T::k2D: case T::kRect: type = 0x4000; break;
     case T::k3D: type = 0x8000; break;
-    case T::kCube: type = 0xc000, depth_field = t.depth / 6; break;
+    case T::kCube: type = 0xc000, depth_field /= 6; break;
     case T::k1DArray: type = 0x10000; break;
     case T::k2DArray: type = 0x14000; break;
-    case T::kCubeArray: type = 0x20000, depth_field = t.depth / 6; break;
+    case T::kCubeArray: type = 0x20000, depth_field /= 6; break;
     }
     w[1] = lo(va);
     w[2] = 0x00001000 | 0x40000000 | (t.target == T::kRect ? 0u : 0x80000000u) | hi(va) | type |
@@ -177,6 +178,7 @@ bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb
     Accel& a = *d.accel;
     uint32_t w[16];
     make_tic(d, tb.tex, w);
+    if (tb.samp.unnormalized) w[2] &= ~0x80000000u; // NORMALIZED_COORDS
     make_tsc(tb.samp, w + 8);
     PipeCtx::TexCache& tc = c.tex[stage][unit];
     const uint16_t owner = static_cast<uint16_t>(stage * P::kMaxUnits + unit + 1);
@@ -995,6 +997,7 @@ void pipe_hook(Device& d) {
     b.pipe_blit = pipe_blit;
     b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_write = pipe_tex_write;
+    b.pipe_tex_views = true;
     b.pipe_tex_read = pipe_tex_read;
 }
 

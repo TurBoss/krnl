@@ -59,7 +59,14 @@ struct Texture {
     uint32_t base_level = 0, max_level = 1000;
     uint32_t serial = 0; // changes when the texture object is re-created
     bool driver_layout = false; // placed by the driver (FbDev::pipe_tex_size), not in the linear layout
+    // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
+    // (0 = all), never for 3D.
+    uint32_t first_layer = 0, layers = 0;
 };
+
+inline uint32_t view_layers(const Texture& t) {
+    return t.target == abi::PipeTexTarget::k3D ? t.depth : t.layers ? t.layers : t.depth - t.first_layer;
+}
 
 struct Sampler {
     abi::PipeWrap wrap[3] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kRepeat, abi::PipeWrap::kRepeat};
@@ -69,6 +76,7 @@ struct Sampler {
     uint32_t max_aniso = 1;
     uint32_t compare = abi::kPipeNone; // PipeCompare for shadow samplers
     float border[4] = {};
+    bool unnormalized = false; // abi::kPipeSamplerUnnormalized
 };
 
 struct TexBinding {

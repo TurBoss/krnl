@@ -244,7 +244,7 @@ void init_unit(TexStage& ts, uint32_t un) {
         return;
     const uint64_t size = t.mem.size < ts.vram_size - t.mem.vram ? t.mem.size : ts.vram_size - t.mem.vram;
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
-    const uint32_t depth = t.depth ? t.depth : 1;
+    const uint32_t depth = t.depth ? t.depth : 1, vl = pipe::view_layers(t) ? pipe::view_layers(t) : 1;
     uint32_t maxdim = t.width > t.height ? t.width : t.height, possible = 1;
     if (is3d && depth > maxdim) maxdim = depth;
     while (maxdim >> possible) ++possible;
@@ -253,8 +253,8 @@ void init_unit(TexStage& ts, uint32_t un) {
     const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
     for (uint32_t l = 0; l < u.levels; ++l) {
         TexLevel& lv = u.lv[l];
-        lv.w = mip(t.width, l), lv.h = mip(t.height, l), lv.d = is3d ? mip(depth, l) : depth;
-        lv.off = pipe::linear_offset(t, l, 0);
+        lv.w = mip(t.width, l), lv.h = mip(t.height, l), lv.d = is3d ? mip(depth, l) : vl;
+        lv.off = pipe::linear_offset(t, l, is3d ? 0 : t.first_layer);
         lv.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
         lv.pitch = fi.compressed ? ((lv.w + 3) / 4) * fi.bytes : lv.w * fi.bytes;
         lv.ok = lv.off <= size && lv.slice * lv.d <= size - lv.off;
@@ -444,7 +444,8 @@ void tex_sample(void* stage, const TexReq& q) {
 
     // Level of detail: explicit, gradients, or implicit from the quad (coarse derivatives).
     const TexLevel& b0 = u.lv[u.base_level];
-    const float scale[3] = {ti.rect ? 1.0f : static_cast<float>(b0.w), ti.rect ? 1.0f : static_cast<float>(b0.h),
+    const bool rect = ti.rect || u.samp.unnormalized;
+    const float scale[3] = {rect ? 1.0f : static_cast<float>(b0.w), rect ? 1.0f : static_cast<float>(b0.h),
                             static_cast<float>(b0.d)};
     const uint32_t nd = ti.cube ? 2 : ti.dims;
     float lam[kLanes] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -487,7 +488,7 @@ void tex_sample(void* stage, const TexReq& q) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (q.lanes >> l & 1) {
             const float lm = fm::clamp(lam[l] + u.samp.lod_bias, u.samp.min_lod, u.samp.max_lod);
-            sample_lane(u, ti.rect, c[l], layer[l], lm, ref[l], v);
+            sample_lane(u, rect, c[l], layer[l], lm, ref[l], v);
         }
         write_lane(o, l, v, &u.tex, q.ret);
     }

@@ -180,6 +180,9 @@ struct FbDev {
     // Reads the region back as packed rows (the pipe_tex_write data layout), ordered after submitted GPU work.
     bool (*pipe_tex_read)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) = nullptr;
+    // Draws honour Texture::first_layer/layers, view targets and Sampler::unnormalized; otherwise gpu-srv treats
+    // textures using them as unsupported by the driver.
+    bool pipe_tex_views = false;
     // Optional hardware mouse cursor hooks (64x64 ARGB8888; nullptr = built-in arrow).
     bool (*hw_cursor_set)(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) = nullptr;
     bool (*hw_cursor_move)(FbDev* self, int32_t x, int32_t y, bool visible) = nullptr;

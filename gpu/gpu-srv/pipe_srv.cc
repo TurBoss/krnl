@@ -39,7 +39,7 @@ struct CbBind {
     uint32_t handle = kPipeNone, offset = 0, size = 0;
 };
 struct TexBind {
-    uint32_t handle = kPipeNone, target = 0, base = 0, max = 1000;
+    uint32_t handle = kPipeNone, target = 0, base = 0, max = 1000, first_layer = 0, layers = 0;
     uint8_t swizzle[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
 };
 
@@ -70,6 +70,7 @@ float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : (v > hi ? h
 struct PipeClient {
     pipe::State st;
     bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
+    bool tex_views = false; // resolved textures use views or unnormalized samplers
     Vec<ShaderObj> shaders;
     uint32_t vs_id = 0, fs_id = 0;
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
@@ -218,6 +219,16 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
     return (pipe::fmt_info(s.fmt).kind == pipe::kDepth) == depth;
 }
 
+// View target vt over n layers of a texture stored as st: same dimensionality, cubes of 6 layers.
+bool view_ok(abi::PipeTexTarget st, abi::PipeTexTarget vt, uint32_t n) {
+    using T = abi::PipeTexTarget;
+    if (st == T::k3D || st == T::kRect || vt == T::k3D || vt == T::kRect) return vt == st;
+    if ((st == T::k1D || st == T::k1DArray) != (vt == T::k1D || vt == T::k1DArray)) return false;
+    if (vt == T::k1D || vt == T::k2D) return n == 1;
+    if (vt == T::kCube) return n == 6;
+    return vt != T::kCubeArray || n % 6 == 0;
+}
+
 // Re-resolves every bound handle; objects may have been closed since binding.
 int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool indexed = false, bool force_sw = false) {
     pipe::State& st = pc.st;
@@ -302,6 +313,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
                 c.cpu = pc.cb_data[s][b].data(), c.bytes = static_cast<uint32_t>(pc.cb_data[s][b].size());
             }
         }
+    pc.tex_views = false;
     for (uint32_t s = 0; s < pipe::kStages; ++s)
         for (uint32_t u = 0; u < pipe::kMaxUnits; ++u) {
             pipe::TexBinding& tb = st.tex[s][u];
@@ -309,12 +321,20 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
             tb.tex = {};
             if (b.handle == kPipeNone || !(tex_used[s] >> u & 1u)) continue;
             BoView v;
-            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone ||
-                b.target != static_cast<uint32_t>(v.tex.target) || !bo_mem(dev, v, 0, v.size, tb.tex.mem))
+            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone || !bo_mem(dev, v, 0, v.size, tb.tex.mem))
+                return abi::kErrInval;
+            const auto vt = static_cast<abi::PipeTexTarget>(b.target);
+            const uint32_t depth = v.tex.depth, first = b.first_layer;
+            const bool is3d = v.tex.target == abi::PipeTexTarget::k3D;
+            const uint32_t n = is3d ? depth : (b.layers ? b.layers : (first < depth ? depth - first : 0));
+            if ((is3d && (first || (b.layers && b.layers != depth))) || first >= depth || n > depth - first ||
+                !view_ok(v.tex.target, vt, n))
                 return abi::kErrInval;
             const pipe::Mem m = tb.tex.mem;
+            pc.tex_views |= vt != v.tex.target || first || n != depth || st.tex[s][u].samp.unnormalized;
             tb.tex = v.tex;
             tb.tex.mem = m;
+            tb.tex.target = vt, tb.tex.first_layer = first, tb.tex.layers = n;
             for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];
             tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
             tb.tex.max_level = b.max < v.tex.levels - 1 ? b.max : v.tex.levels - 1;
@@ -637,7 +657,8 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
     const SwMem sm(dev);
     // state the driver cannot execute runs in software for this draw only
-    if (!pc.sw_draw && dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)) {
+    if (!pc.sw_draw && ((pc.tex_views && !dev->pipe_tex_views) ||
+                        (dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)))) {
         if (!sw_fallback(dev) || !sw_linear(pc.st)) return abi::kErrNotImpl;
         if (const int32_t r = resolve(dev, pc, pid, true, d.indexed, true)) return r;
     }
@@ -907,6 +928,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
             return abi::kErrInval;
         TexBind& b = pc.tex[stage][unit];
         b.handle = arg(3), b.target = arg(4), b.base = arg(6), b.max = arg(7);
+        b.first_layer = need(10) ? arg(8) : 0, b.layers = need(10) ? arg(9) : 0;
         for (uint32_t k = 0; k < 4; ++k) {
             const uint8_t s = static_cast<uint8_t>(arg(5) >> (8 * k));
             b.swizzle[k] = s <= abi::kPipeSwz1 ? s : abi::kPipeSwz0;
@@ -930,6 +952,8 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         s.max_aniso = arg(12) < 1 ? 1 : (arg(12) > 16 ? 16 : arg(12));
         s.compare = arg(13);
         for (uint32_t k = 0; k < 4; ++k) s.border[k] = finite(argf(14 + k)) ? argf(14 + k) : 0.0f;
+        if (need(19) && (arg(18) & ~abi::kPipeSamplerUnnormalized)) return abi::kErrInval;
+        s.unnormalized = need(19) && (arg(18) & abi::kPipeSamplerUnnormalized);
         st.dirty |= pipe::kDirtyTextures;
         return 0;
     }

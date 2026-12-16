@@ -178,7 +178,11 @@ bool targets_ok(const Device& d, const P::State& st) {
 
 uint32_t tex_slices(const P::Texture& t, uint32_t l) { return t.target == abi::PipeTexTarget::k3D ? mip(t.depth, l) : 1; }
 // Images per level in the linear copy: the six faces of a cube map, else the 3D slices
-uint32_t tex_layers(const P::Texture& t) { return t.target == abi::PipeTexTarget::kCube ? t.depth : 1; }
+uint32_t tex_layers(const P::Texture& t) { return t.target == abi::PipeTexTarget::kCube ? P::view_layers(t) : 1; }
+// Offset of level l of the view's first layer
+uint64_t tex_off(const P::Texture& t, uint32_t l) {
+    return P::linear_offset(t, l, t.target == abi::PipeTexTarget::k3D ? 0 : t.first_layer);
+}
 
 // Level sampled: the base level, unless the sampler would reach smaller levels.
 // copy: the draw samples a block-linear copy of levels [level, level + levels) (mip_chain), for mip chains,
@@ -193,15 +197,15 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const bool cube = t.target == abi::PipeTexTarget::kCube;
     if (!d1 && !d3 && !cube && t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect)
         return false;
-    if (cube && t.depth != 6) return false;
+    if (cube && P::view_layers(t) != 6) return false;
     level = t.base_level, levels = 1;
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
     if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return false;
     if (tb.samp.mip != abi::PipeMipFilter::kNone && last > level) levels = last - level + 1;
-    const uint64_t off = P::linear_offset(t, level, 0);
+    const uint64_t off = tex_off(t, level);
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level), pitch = lw * fi.bytes;
     const uint32_t ll = level + levels - 1;
-    const uint64_t end = P::linear_offset(t, ll, 0) + uint64_t{mip(t.width, ll)} * mip(t.height, ll) * fi.bytes *
+    const uint64_t end = tex_off(t, ll) + uint64_t{mip(t.width, ll)} * mip(t.height, ll) * fi.bytes *
                                                          tex_slices(t, ll) * tex_layers(t);
     // TIC 5 holds 16-bit height and depth
     if (end > t.mem.size || lw > 8192 || lh > 8192 || tex_slices(t, level) > 2048) return false;
@@ -519,7 +523,7 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
 // ---- textures: pitch TICs (Mesa nv50_create_texture_view linear branch) and the shared TSC layout ----
 
 void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w) {
-    const uint64_t va = va_of(d, t.mem.vram + P::linear_offset(t, level, 0));
+    const uint64_t va = va_of(d, t.mem.vram + tex_off(t, level));
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
     w[0] = nv::g80::tic_format(t);
     w[1] = lo(va);
@@ -563,7 +567,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         const uint32_t bytes = P::fmt_info(t.fmt).bytes;
         uint64_t lvl[abi::kMaxTexLevels];
         if (levels > abi::kMaxTexLevels) return false;
-        for (uint32_t l = 0; l < levels; ++l) lvl[l] = d.scanout_vram + t.mem.vram + P::linear_offset(t, level + l, 0);
+        for (uint32_t l = 0; l < levels; ++l) lvl[l] = d.scanout_vram + t.mem.vram + tex_off(t, level + l);
         const uint32_t last = level + levels - 1;
         const uint64_t span = lvl[levels - 1] - lvl[0] + uint64_t{mip(t.width, last)} * mip(t.height, last) * bytes *
                                                              tex_slices(t, last) * tex_layers(t);
@@ -575,6 +579,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
     } else {
         make_tic(d, tb.tex, level, w);
     }
+    if (tb.samp.unnormalized) w[2] &= ~0x80000000u; // NORMALIZED_COORDS
     nv::g80::make_tsc(tb.samp, w + 8);
     PipeCtx::TexCache& tc = c.tex[s][u];
     const uint16_t owner = static_cast<uint16_t>(s * kHwUnits + u + 1);
@@ -1397,6 +1402,7 @@ void pipe_hook(Device& d) {
     b.pipe_query_begin = query_begin;
     b.pipe_query_end = query_end;
     b.pipe_query_result = query_result;
+    b.pipe_tex_views = true;
 }
 
 // Restores what the fixed-function draws expect after the pipe path programmed the 3D object.

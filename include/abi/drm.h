@@ -226,9 +226,10 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetIndexBuffer = 0x020D, // [hdr, handle (kPipeNone), offset, index_bytes (1, 2, 4), restart_en, restart_index]
     kPipeSetConstants   = 0x020E, // [hdr, stage, binding, nbytes, data...] (inline, replaces the binding)
     kPipeBindConstBuffer= 0x020F, // [hdr, stage, binding, handle (kPipeNone), offset, size]
-    kPipeSetTexture     = 0x0210, // [hdr, stage, unit, handle (kPipeNone), target, swizzle (4 x u8), base_level, max_level]
+    kPipeSetTexture     = 0x0210, // [hdr, stage, unit, handle (kPipeNone), target, swizzle (4 x u8), base_level, max_level,
+                                  //  optional first_layer, layers (0 = to the end)]: target and range form a view
     kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
-                                  //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32)]
+                                  //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32), optional kPipeSampler*]
     kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
     kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance,
                                   //  optional min_index, max_index: the index values used, before base_vertex]
@@ -397,6 +398,8 @@ static_assert(sizeof(PipeQueryResult) == 16);
 constexpr uint32_t kPipeCopyToBuffer = 1u << 0;
 constexpr uint32_t kPipeCopyDepth    = 1u << 1;
 constexpr uint32_t kPipeCopyStencil  = 1u << 2;
+// kPipeSetSampler flags: texel-space coordinates, sampling the view's base level
+constexpr uint32_t kPipeSamplerUnnormalized = 1u << 0;
 
 struct PipeStencil {
     uint32_t func, fail, zfail, zpass, ref, mask, writemask;
