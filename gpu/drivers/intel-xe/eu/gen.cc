@@ -311,8 +311,9 @@ constexpr TypeCodes kGfx4Codes = type_codes(kGfx4Types), kGfx11Codes = type_code
 constexpr uint32_t bit(Type t) { return 1u << static_cast<uint32_t>(t); }
 constexpr uint32_t kBaseTypes = bit(Type::kUB) | bit(Type::kB) | bit(Type::kUW) | bit(Type::kW) | bit(Type::kUD) |
                                 bit(Type::kD) | bit(Type::kF) | bit(Type::kV) | bit(Type::kVF);
-constexpr uint32_t kGfx6Types = kBaseTypes | bit(Type::kUV), kGfx7Types = kGfx6Types | bit(Type::kDF),
-                   kInt64 = bit(Type::kQ) | bit(Type::kUQ), kGfx12Types = kGfx6Types | bit(Type::kHF);
+// No UV on Gfx6, though elk_reg_type.c lists it: on an HD 3000 lanes numbered with it collide, 4 to 7 with 0 to 3
+constexpr uint32_t kGfx6Types = kBaseTypes, kGfx7Types = kBaseTypes | bit(Type::kUV) | bit(Type::kDF),
+                   kInt64 = bit(Type::kQ) | bit(Type::kUQ), kGfx12Types = kBaseTypes | bit(Type::kUV) | bit(Type::kHF);
 
 // --- Generations ---------------------------------------------------------------------------------------------------
 
