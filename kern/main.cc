@@ -42,6 +42,7 @@ volatile uint64_t g_timer_ticks = 0;
 // CPUs without work have no tick. Whoever is awake moves the clock, and g_alarm_cpu has its timer set for the next
 // deadline, between ticks if need be.
 kern::SpinLock g_clock_lock;  // innermost
+uint64_t g_clock_start = 0;   // timer_now() at the start of the kernel: the counter may run since power-on
 uint64_t g_clock_due = 0;     // timer_now() at the next tick
 uint64_t g_next_deadline = 0; // timer_now() at the earliest deadline, 0 without any
 uint64_t g_next_lazy = 0;     // of the waits that only a CPU with work ends
@@ -4731,7 +4732,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const uint64_t now = g_hal->timer_now(), idle = idle_time(g_per_cpu[c], now);
-            out.fmt("cpu%u busy_us=%llu idle_us=%llu wake=%u", c, static_cast<unsigned long long>(timer_to_us(now - idle)),
+            out.fmt("cpu%u busy_us=%llu idle_us=%llu wake=%u", c, static_cast<unsigned long long>(timer_to_us(now - g_clock_start - idle)),
                     static_cast<unsigned long long>(timer_to_us(idle)), g_per_cpu[c].wakeups);
             for (uint32_t i = 0; i < g_idle_count; ++i) {
                 const IdleUse& u = g_idle_use[static_cast<size_t>(c) * g_idle_limit + i];
@@ -11453,7 +11454,8 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_hal = &ops;
     g_boot = &boot;
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
-    g_clock_due = ops.timer_now() + g_tick_interval;
+    g_clock_start = ops.timer_now();
+    g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
 #ifndef KRNL_VERSION
