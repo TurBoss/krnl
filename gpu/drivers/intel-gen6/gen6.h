@@ -62,6 +62,12 @@ struct Engine {
     intel::HangWatch watch;
 };
 
+struct Power {
+    uint32_t rp0 = 0, rpn = 0;            // fastest and slowest clock in steps of 50 MHz
+    uint32_t clock = 0;                   // as requested
+    bool     clock_saving = true;         // slowest clock without work
+};
+
 struct Display {
     uint32_t pipe = 0, trans = 0;         // offsets of its register blocks
     uint32_t width = 0, height = 0;       // panel size
@@ -85,6 +91,7 @@ struct Device : FbDev, intel::Io {
     Engine* rcs = nullptr;
     Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
     Display disp;
+    Power power;
     uint64_t shown = 0;                   // pool offset of the surface on the screen
     Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
@@ -114,6 +121,8 @@ inline void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 // gt.cc
 bool forcewake_get(Device& d);
 void clocks_init(Device& d);
+void clock_request(Device& d, uint32_t steps);
+void power_hook(Device& d);
 
 // gtt.cc
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm);

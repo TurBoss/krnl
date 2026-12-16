@@ -110,6 +110,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!d.bcs || !d.bcs->ok) add(d, d.status);
     render_start(d);
     d.hw_info = d.info;
+    power_hook(d);
     return dp;
 }
 

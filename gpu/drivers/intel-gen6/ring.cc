@@ -184,6 +184,7 @@ bool ring_begin(Engine& e, uint32_t dwords) {
 }
 
 void ring_submit(Engine& e) {
+    clock_request(*e.d, e.d->power.rp0);
     if (e.tail & 4) ring_emit(e, reg::kMiNoop);
     if (e.empty_batch) {
         // The Gen6 ring is uncached to the GPU. Include partial cache lines.
