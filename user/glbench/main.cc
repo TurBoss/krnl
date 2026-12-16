@@ -1,0 +1,112 @@
+// OpenGL micro benchmark: time per draw, readback and upload on the current driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "GL/gl.h"
+#include "libc/fcntl.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/unistd.h"
+
+namespace {
+
+constexpr uint32_t kMinTime = 300000; // us per measurement
+
+int g_clock = -1;
+
+uint32_t now_us() {
+    char buf[96];
+    const int n = static_cast<int>(pread(g_clock, buf, sizeof(buf), 0));
+    uint32_t us = 0;
+    for (int i = 0; i + 3 < n; ++i) {
+        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=') continue;
+        for (int j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint32_t>(buf[j] - '0');
+        break;
+    }
+    return us;
+}
+
+// Repeats f until kMinTime has passed; reports the time of one call
+template <class F> void bench(const char* name, uint32_t per_call, const F& f) {
+    f(); // shaders, textures and buffers exist from here on
+    glFinish();
+    uint32_t n = 0, batch = 1, t = 0;
+    const uint32_t t0 = now_us();
+    do {
+        for (uint32_t i = 0; i < batch; ++i) f();
+        n += batch;
+        glFinish();
+        t = now_us() - t0;
+        if (t < kMinTime / 8u) batch *= 2u;
+    } while (t < kMinTime);
+    const uint64_t ns = uint64_t{t} * 1000u / (uint64_t{n} * per_call);
+    printf("%-28s %8u.%02u us  (%u)\n", name, static_cast<uint32_t>(ns / 1000u), static_cast<uint32_t>(ns % 1000u / 10u), n * per_call);
+}
+
+void quad(float x, float y, float s) {
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0), glVertex2f(x, y);
+    glTexCoord2f(1, 0), glVertex2f(x + s, y);
+    glTexCoord2f(1, 1), glVertex2f(x + s, y + s);
+    glTexCoord2f(0, 1), glVertex2f(x, y + s);
+    glEnd();
+}
+
+} // namespace
+
+extern "C" int main(int, char**) {
+    if (!glCreateContext()) return printf("[glbench] no GL context\n"), 1;
+    g_clock = open("/dev/time", O_RDONLY);
+    if (g_clock < 0) return printf("[glbench] no clock\n"), 1;
+    printf("[glbench] %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    glViewport(0, 0, 1024, 768);
+    glMatrixMode(GL_PROJECTION), glLoadIdentity(), glOrtho(0, 1024, 0, 768, -1, 1);
+    glMatrixMode(GL_MODELVIEW), glLoadIdentity();
+    glDisable(GL_DEPTH_TEST);
+    auto* px = static_cast<uint8_t*>(malloc(1024u * 768u * 4u));
+    if (!px) return 1;
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+
+    bench("clock", 1, [] { (void)now_us(); });
+    bench("flush, nothing queued", 1, [] { glFinish(); });
+    bench("clear + finish", 1, [] { glClear(GL_COLOR_BUFFER_BIT), glFinish(); });
+    uint32_t c = 0;
+    auto color = [&] { ++c, glColor3ub(static_cast<GLubyte>(c), static_cast<GLubyte>(c >> 8), 128); };
+    bench("quad, state unchanged", 100, [&] { for (int i = 0; i < 100; ++i) quad(static_cast<float>(i), 10, 8); });
+    bench("quad, matrix changed", 100, [&] {
+        for (int i = 0; i < 100; ++i) glLoadIdentity(), glTranslatef(static_cast<float>(i), 0, 0), color(), quad(0, 10, 8);
+        glLoadIdentity();
+    });
+    bench("quad + finish", 1, [&] { color(), quad(10, 10, 8), glFinish(); });
+    bench("read 1x1", 1, [&] { glReadPixels(12, 12, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px); });
+    bench("quad + read 1x1", 1, [&] { color(), quad(10, 10, 8), glReadPixels(12, 12, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px); });
+    bench("read 16x16", 1, [&] { glReadPixels(0, 0, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px); });
+    bench("read 256x256", 1, [&] { glReadPixels(0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, px); });
+    bench("read 1024x768", 1, [&] { glReadPixels(0, 0, 1024, 768, GL_RGBA, GL_UNSIGNED_BYTE, px); });
+    bench("define texture 16x16", 1, [&] { glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px); });
+    glEnable(GL_TEXTURE_2D);
+    bench("define 16x16 + draw", 1, [&] {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px), quad(10, 10, 16);
+    });
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    bench("update 16x16 + draw", 1, [&] {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 8, 8, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px), quad(10, 10, 16);
+    });
+    bench("update 256x256 + draw", 1, [&] {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, px), quad(10, 10, 16);
+    });
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    uint32_t k = 0;
+    bench("blend state + quad", 100, [&] {
+        for (int i = 0; i < 100; ++i, ++k) glBlendFunc(k & 1u ? GL_ONE : GL_SRC_ALPHA, k & 2u ? GL_ZERO : GL_ONE), quad(10, 10, 8);
+    });
+    glDisable(GL_BLEND);
+    if (const GLenum e = glGetError()) printf("[glbench] GL error %x\n", e);
+    free(px);
+    close(g_clock);
+    return 0;
+}
