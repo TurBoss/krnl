@@ -313,7 +313,11 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
 
     GcnShaderProg prog{};
     GcnPipeShader meta{};
-    if (!gcn_compile_pipe_shader(d->gen, ir, prog, meta, opts)) return no(d, "GCN shader compile"), nullptr;
+    GcnCgOpts o = opts;
+    // Tonga (0x692x/0x693x) and Iceland/Topaz (0x690x): Mesa SGPRInitBug
+    o.sgpr_init_bug = (d->device_id >= 0x6900u && d->device_id <= 0x690Fu) ||
+                      (d->device_id >= 0x6920u && d->device_id <= 0x693Fu);
+    if (!gcn_compile_pipe_shader(d->gen, ir, prog, meta, o)) return no(d, "GCN shader compile"), nullptr;
     if (meta.uses_scratch) return no(d, "scratch space", meta.scratch_lane_bytes), nullptr;
 
     const uint32_t bytes = prog.count * 4u;
@@ -927,12 +931,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
     // 8. Bind VS & PS Shaders + User Data SGPRs
     const uint64_t vs_mc = (d->vram_mc_base + d->shader_vram_off + vs->pool_off) >> 8;
+    // si_shader_encode_vgprs / _sgprs: allocated registers in granules of 4 VGPRs and 8 SGPRs, minus one
     const uint32_t vs_vgpr_blk = (vs->num_vgprs > 0u) ? ((vs->num_vgprs - 1u) >> 2) : 0u;
-    const uint32_t vs_sgpr_blk = (vs->num_sgprs + 3u) >> 3;
+    const uint32_t vs_sgpr_blk = (vs->num_sgprs > 0u) ? ((vs->num_sgprs - 1u) >> 3) : 0u;
     const uint32_t vs_pgm[4] = {
         static_cast<uint32_t>(vs_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(vs_mc >> 32),
-        (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) |
+        (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) | (1u << 21) /*DX10_CLAMP*/ |
             (vs->uses_instance_id ? (3u << 26) : 0u),
         (7u << 1), // USER_SGPR = 7 (s[0:1]=vtab, s[2:3]=vs_cb, s[4:5]=vs_tex, s[6]=base_instance)
     };
@@ -950,11 +955,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
     const uint64_t ps_mc = (d->vram_mc_base + d->shader_vram_off + fs->pool_off) >> 8;
     const uint32_t ps_vgpr_blk = (fs->num_vgprs > 0u) ? ((fs->num_vgprs - 1u) >> 2) : 0u;
-    const uint32_t ps_sgpr_blk = (fs->num_sgprs + 3u) >> 3;
+    const uint32_t ps_sgpr_blk = (fs->num_sgprs > 0u) ? ((fs->num_sgprs - 1u) >> 3) : 0u;
     const uint32_t ps_pgm[4] = {
         static_cast<uint32_t>(ps_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(ps_mc >> 32),
-        (ps_vgpr_blk & 0x3Fu) | ((ps_sgpr_blk & 0xFu) << 6) | (0xC0u << 12),
+        (ps_vgpr_blk & 0x3Fu) | ((ps_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) | (1u << 21) /*DX10_CLAMP*/,
         (6u << 1), // USER_SGPR = 6 (s[0:1]=ttab, s[2:3]=fs_cb, s6=prim_mask)
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoPs, ps_pgm, 4u);
