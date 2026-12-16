@@ -2371,7 +2371,7 @@ bool glsl_init() {
     o.max_vertex_texture_units = caps.features & abi::kPipeFeatVsTexture ? lim(caps.max_vs_units, kMaxStageTexUnits) : 0u;
     // Every combined unit is a context texture unit (glActiveTexture, sampler uniforms)
     o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxTexUnits);
-    if (caps.features & abi::kPipeFeatInteger) o.max_version = 130;
+    if (caps.features & abi::kPipeFeatInteger) o.max_version = 130, o.texture_lod = true;
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     g.glsl = st;
     o.texture_array = max_tex_layers() != 0u;

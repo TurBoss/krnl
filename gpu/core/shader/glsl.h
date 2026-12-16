@@ -49,6 +49,7 @@ struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
     bool instancing = false; // GL_ARB_draw_instanced
     bool texture_array = false; // GL_EXT_texture_array
+    bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support
     uint32_t max_uniform_vec4s = 4096; // per program (one shared constant buffer)
     // Built-in constants (gl_Max*)
