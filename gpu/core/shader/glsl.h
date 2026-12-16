@@ -267,6 +267,14 @@ struct CaptureDecl {
 
 constexpr uint32_t kMaxCaptureBuffers = 4;
 
+// Varying at the interface of a separable program to another one
+struct IoVar {
+    uint32_t name = 0; // "Block.member" for interface blocks, also gl_ClipDistance
+    uint32_t location = kNoSlot;
+    uint8_t component = 0;
+    uint32_t slot = 0, slots = 1; // Sem::kGeneric indices
+};
+
 struct SamplerUnit {
     uint32_t uniform = 0; // index into Program::uniforms
     uint32_t element = 0; // array element
@@ -314,14 +322,22 @@ struct Program {
     // Interpolation qualifier of gl_Color / gl_SecondaryColor in the FS; without one the shade model applies
     bool color_qualified[2] = {false, false};
     uint32_t flags = 0;
+    bool separable = false;
+    Vec<IoVar> io_in, io_out;    // of a separable program: inputs of its first and outputs of its last stage
     Vec<char> log;               // NUL-terminated link log
     const char* str(uint32_t off) const { return strings.data() + off; }
 };
 
 // Links one vertex and one fragment shader with an optional geometry shader between them; returns out.ok. binds are glBindAttribLocation pairs,
-// frag glBindFragDataLocation pairs, capture the varyings of glTransformFeedbackVaryings.
+// frag glBindFragDataLocation pairs, capture the varyings of glTransformFeedbackVaryings. A separable program
+// (GL_ARB_separate_shader_objects) keeps the interface of the stages that fixed-function stand-ins replace.
 bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out,
-          const AttribBinding* frag = nullptr, size_t nfrag = 0, const Capture& capture = {}, const Shader* gs = nullptr);
+          const AttribBinding* frag = nullptr, size_t nfrag = 0, const Capture& capture = {}, const Shader* gs = nullptr, bool separable = false);
+
+// Combines the stages of linked separable programs, src per stage (null: no geometry shader), into one that draws:
+// inputs are renumbered to the outputs of the stage before them. Uniforms, samplers and blocks of every distinct
+// program follow each other in stage order and keep their places in the stages' constant buffers.
+bool join(const Program* const (&src)[kLinkStages], Program& out);
 
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.

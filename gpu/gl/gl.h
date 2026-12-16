@@ -2758,6 +2758,59 @@ void glGetProgramLocalParameterdvARB(GLenum target, GLuint index, GLdouble *para
 void glGetProgramivARB(GLenum target, GLenum pname, GLint *params);
 void glGetProgramStringARB(GLenum target, GLenum pname, void *string);
 
+// GL_ARB_separate_shader_objects
+#define GL_VERTEX_SHADER_BIT                   0x00000001u
+#define GL_FRAGMENT_SHADER_BIT                 0x00000002u
+#define GL_GEOMETRY_SHADER_BIT                 0x00000004u
+#define GL_ALL_SHADER_BITS                     0xffffffffu
+#define GL_PROGRAM_SEPARABLE                   0x8258
+#define GL_ACTIVE_PROGRAM                      0x8259
+#define GL_PROGRAM_PIPELINE_BINDING            0x825A
+void glProgramParameteri(GLuint program, GLenum pname, GLint value);
+GLuint glCreateShaderProgramv(GLenum type, GLsizei count, const GLchar *const *strings);
+void glGenProgramPipelines(GLsizei n, GLuint *pipelines);
+void glDeleteProgramPipelines(GLsizei n, const GLuint *pipelines);
+GLboolean glIsProgramPipeline(GLuint pipeline);
+void glBindProgramPipeline(GLuint pipeline);
+void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program);
+void glActiveShaderProgram(GLuint pipeline, GLuint program);
+void glGetProgramPipelineiv(GLuint pipeline, GLenum pname, GLint *params);
+void glValidateProgramPipeline(GLuint pipeline);
+void glGetProgramPipelineInfoLog(GLuint pipeline, GLsizei bufSize, GLsizei *length, GLchar *infoLog);
+void glProgramUniform1f(GLuint program, GLint location, GLfloat v0);
+void glProgramUniform1fv(GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void glProgramUniform2f(GLuint program, GLint location, GLfloat v0, GLfloat v1);
+void glProgramUniform2fv(GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void glProgramUniform3f(GLuint program, GLint location, GLfloat v0, GLfloat v1, GLfloat v2);
+void glProgramUniform3fv(GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void glProgramUniform4f(GLuint program, GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
+void glProgramUniform4fv(GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void glProgramUniform1i(GLuint program, GLint location, GLint v0);
+void glProgramUniform1iv(GLuint program, GLint location, GLsizei count, const GLint *value);
+void glProgramUniform2i(GLuint program, GLint location, GLint v0, GLint v1);
+void glProgramUniform2iv(GLuint program, GLint location, GLsizei count, const GLint *value);
+void glProgramUniform3i(GLuint program, GLint location, GLint v0, GLint v1, GLint v2);
+void glProgramUniform3iv(GLuint program, GLint location, GLsizei count, const GLint *value);
+void glProgramUniform4i(GLuint program, GLint location, GLint v0, GLint v1, GLint v2, GLint v3);
+void glProgramUniform4iv(GLuint program, GLint location, GLsizei count, const GLint *value);
+void glProgramUniform1ui(GLuint program, GLint location, GLuint v0);
+void glProgramUniform1uiv(GLuint program, GLint location, GLsizei count, const GLuint *value);
+void glProgramUniform2ui(GLuint program, GLint location, GLuint v0, GLuint v1);
+void glProgramUniform2uiv(GLuint program, GLint location, GLsizei count, const GLuint *value);
+void glProgramUniform3ui(GLuint program, GLint location, GLuint v0, GLuint v1, GLuint v2);
+void glProgramUniform3uiv(GLuint program, GLint location, GLsizei count, const GLuint *value);
+void glProgramUniform4ui(GLuint program, GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3);
+void glProgramUniform4uiv(GLuint program, GLint location, GLsizei count, const GLuint *value);
+void glProgramUniformMatrix2fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix3fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix2x3fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix3x2fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix2x4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix4x2fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix3x4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix4x3fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 

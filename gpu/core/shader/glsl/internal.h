@@ -238,11 +238,13 @@ void log_str(Vec<char>& log, const char* s);
 
 // Type helpers
 void type_str(const Shader& sh, const Type& t, Str& out);
+constexpr uint8_t mask_n(uint32_t n) { return static_cast<uint8_t>((1u << n) - 1); } // the first n components
 uint32_t slots(const Shader& sh, const Type& t);    // vec4 slots (samplers take none)
 uint32_t samplers(const Shader& sh, const Type& t); // sampler leaves
 uint32_t comps(const Shader& sh, const Type& t);    // flattened scalar components
 bool has_sampler(const Shader& sh, const Type& t);
-bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb);
+// located: structures matched by location may have different names
+bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb, bool located = false);
 const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
 // std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows
@@ -408,6 +410,7 @@ struct SymLink {
     uint8_t comp = 0;      // first component of a uniform packed into a shared slot
     uint16_t cbuf = 0;     // IR constant buffer of a uniform block's first element
     uint8_t index = 0;     // fragment output: source colour 0 or 1
+    bool aligned = false;  // packed with layout(component): every element in a slot of its own, from component comp on
 };
 
 struct LowerIn {

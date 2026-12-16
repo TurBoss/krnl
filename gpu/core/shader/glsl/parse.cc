@@ -249,7 +249,7 @@ struct Parser {
     bool type_start(size_t k = 0) const;
     bool qual_start() const;
     bool parse_quals(Quals& q);
-    bool parse_layout(Quals& q, bool member = false);
+    bool parse_layout(Quals& q, uint8_t member = 0);
     bool layout_value(uint32_t& out);
     bool check_layout(const Quals& q);
     uint32_t init_list(Type t);
@@ -1198,27 +1198,29 @@ static constexpr GsLayout kGsLayouts[] = {
     {"line_strip", GsPrim::kLines, 2}, {"triangle_strip", GsPrim::kTriangles, 2},
 };
 
+enum : uint8_t { kInUniform = 1, kInIo = 2 }; // layout qualifiers of a uniform or interface block member
+
 // Layout qualifiers with a value, and the extensions that bring them
 struct LayoutValue {
     const char* name;
     uint32_t Quals::*at;
     uint32_t ext[3];
-    bool member; // also for members of a uniform block
+    uint8_t member; // also for members of a block: kInUniform, kInIo
 };
 static constexpr LayoutValue kLayoutValues[] = {
-    {"location", &Quals::loc, {kExtExplicitAttribLoc, kExtUniformLoc, kExtSeparate}, false},
-    {"index", &Quals::index, {kExtExplicitAttribLoc, kExtExplicitAttribLoc, kExtExplicitAttribLoc}, false},
-    {"binding", &Quals::binding, {kExt420Pack, kExt420Pack, kExt420Pack}, false},
-    {"component", &Quals::component, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, false},
-    {"offset", &Quals::offset, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, true},
-    {"align", &Quals::align, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, true},
-    {"xfb_buffer", &Quals::xfb_buffer, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, false},
-    {"xfb_offset", &Quals::xfb_offset, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, false},
-    {"xfb_stride", &Quals::xfb_stride, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, false},
+    {"location", &Quals::loc, {kExtExplicitAttribLoc, kExtUniformLoc, kExtSeparate}, kInIo},
+    {"index", &Quals::index, {kExtExplicitAttribLoc, kExtExplicitAttribLoc, kExtExplicitAttribLoc}, 0},
+    {"binding", &Quals::binding, {kExt420Pack, kExt420Pack, kExt420Pack}, 0},
+    {"component", &Quals::component, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, kInIo},
+    {"offset", &Quals::offset, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, kInUniform},
+    {"align", &Quals::align, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, kInUniform},
+    {"xfb_buffer", &Quals::xfb_buffer, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, kInIo},
+    {"xfb_offset", &Quals::xfb_offset, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, kInIo},
+    {"xfb_stride", &Quals::xfb_stride, {kExtEnhanced, kExtEnhanced, kExtEnhanced}, kInIo},
 };
 
-// layout(...): records the qualifiers, check_layout() tells whether they fit the declaration. member: of a uniform block
-bool Parser::parse_layout(Quals& q, bool member) {
+// layout(...): records the qualifiers, check_layout() tells whether they fit the declaration. member: kInUniform or kInIo
+bool Parser::parse_layout(Quals& q, uint8_t member) {
     if (!q.layout) q.at = cur();
     q.layout = true;
     advance();
@@ -1229,7 +1231,7 @@ bool Parser::parse_layout(Quals& q, bool member) {
         if (!is(T::kReserved) && !is(T::kIdent)) return expect(T::kIdent, "expected layout qualifier name");
         advance();
         const char* nm = sh.names.str(id.val);
-        if (ext[kExtUbo]) {
+        if (ext[kExtUbo] && member != kInIo) {
             constexpr const char* kPack[] = {"shared", "packed", "std140"};
             constexpr const char* kMajor[] = {"column_major", "row_major"};
             bool known = false;
@@ -1270,7 +1272,7 @@ bool Parser::parse_layout(Quals& q, bool member) {
         uint32_t bit = at ? 1u << 31 : 0;
         for (uint32_t k = 0; k < sizeof(kLayoutValues) / sizeof(kLayoutValues[0]); ++k) {
             const LayoutValue& v = kLayoutValues[k];
-            if (str_eq(nm, v.name) && (!member || v.member) && (ext[v.ext[0]] || ext[v.ext[1]] || ext[v.ext[2]])) at = v.at, bit = 1u << k;
+            if (str_eq(nm, v.name) && (!member || (v.member & member)) && (ext[v.ext[0]] || ext[v.ext[1]] || ext[v.ext[2]])) at = v.at, bit = 1u << k;
         }
         if (!at) {
             Str m;
@@ -1477,7 +1479,7 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
         Quals mq;
         for (bool uni = false;;) { // the only storage qualifier members may repeat
             if (is(T::kLayout) && (relaxed() || (!uni && !mq.layout))) {
-                if (!parse_layout(mq, true)) return false;
+                if (!parse_layout(mq, kInUniform)) return false;
             } else if (uni || !(uni = accept(T::kUniform))) {
                 break;
             }
@@ -1696,20 +1698,31 @@ void Parser::io_block(const Quals& q) {
     const bool gin = q.q == Qual::kGeomIn, in = gin || (q.q == Qual::kVarying && sh.stage == Stage::kFragment);
     advance(), advance();
     Vec<Symbol> mem;
+    uint32_t next_loc = q.loc; // of a member without a location of its own
+    bool with_loc = false, without = false;
     while (!is(T::kRBrace) && !is(T::kEof) && !dead) {
         Quals mq;
-        for (; qual_start(); advance()) {
+        mq.q = q.q, mq.io = q.io;
+        bool io = false;
+        for (; qual_start() || is(T::kLayout); advance()) {
+            if (is(T::kLayout)) {
+                if (!parse_layout(mq, kInIo)) dead = true;
+                --p; // the loop advances
+                if (dead) break;
+                continue;
+            }
             const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
             if (interp && !mq.interp) mq.interp = interp;
             else if (is(T::kCentroid) && !mq.centroid) mq.centroid = true;
             else if (is(T::kInvariant) && !mq.invariant && !in) mq.invariant = true;
-            else if (is(in ? T::kIn : T::kOut) && !mq.io) mq.io = true;
+            else if (is(in ? T::kIn : T::kOut) && !io) io = true;
             else if (dead) break;
             else {
                 error(cur(), "qualifier not allowed on an interface block member");
                 dead = true;
             }
         }
+        if (!dead && !check_layout(mq)) dead = true;
         if (is(T::kStruct)) error(cur(), "structures cannot be defined in an interface block");
         const Token mt = cur();
         bool prec = false;
@@ -1731,6 +1744,10 @@ void Parser::io_block(const Quals& q) {
                 error(cur(), "interface block members cannot be initialized");
                 dead = true;
             }
+            (mq.loc != kNone ? with_loc : without) = true;
+            if (mq.loc != kNone) next_loc = mq.loc;
+            s.loc = next_loc;
+            if (next_loc != kNone) next_loc += slots(sh, s.type);
             const char* ms = sh.names.str(n.val);
             if (!builtin && starts_with(ms, "gl_") && !str_eq(sh.names.str(nm.val), "gl_PerVertex")) error(n, "identifiers starting with 'gl_' are reserved");
             for (const Symbol& o : mem)
@@ -1741,6 +1758,8 @@ void Parser::io_block(const Quals& q) {
     }
     if (!expect(T::kRBrace, "expected '}'")) return;
     if (mem.empty()) error(nm, "interface block must have at least one member");
+    if (q.loc == kNone && with_loc && without) error(nm, "either all or none of the members need a location in a block without one");
+    if (q.component != kNone) error(q.at, "layout(component) does not apply to blocks");
     IoBlock b;
     b.name = nm.val, b.qual = q.q, b.count = static_cast<uint32_t>(mem.size());
     Token inst = nm;
@@ -1789,7 +1808,7 @@ void Parser::io_block(const Quals& q) {
         bool same = o.count == b.count && o.instance == b.instance && (o.array == b.array || gin);
         for (uint32_t k = 0; same && k < o.count; ++k) {
             const Symbol& m = sh.syms[o.first + k];
-            same = m.io_name == mem[k].io_name && m.type.base_elem() == mem[k].type.base_elem() &&
+            same = m.io_name == mem[k].io_name && m.type.base_elem() == mem[k].type.base_elem() && m.loc == mem[k].loc &&
                    ((m.flags ^ mem[k].flags) & (kSymInterp | kSymCentroid)) == 0;
         }
         if (!same) return error(nm, "interface block declared differently in another shader of the stage");
@@ -2164,6 +2183,11 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                 error(nm, "explicit bindings differ between shaders of the stage");
                 return kNone;
             }
+            if (q.component != kNone && ps.comp != kNoComp && q.component != ps.comp) {
+                error(nm, "explicit components differ between shaders of the stage");
+                return kNone;
+            }
+            if (q.component != kNone) ps.comp = static_cast<uint8_t>(q.component);
             if (q.binding != kNone) ps.binding = q.binding;
             if (q.loc != kNone) ps.loc = q.loc, ps.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
             if (ps.type.array < 0 && t.array > 0) ps.type = t;
@@ -2183,6 +2207,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     s.flags |= q.interp;
     if (constant) s.flags |= kSymReadOnly;
     s.binding = q.binding;
+    if (q.component != kNone) s.comp = static_cast<uint8_t>(q.component);
     if (q.loc != kNone) s.loc = q.loc, s.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
     if (!local) s.flags |= kSymGlobal;
     if (init != kNone && (qq == Qual::kConst || qq == Qual::kUniform)) s.value = sh.nodes[init].a;

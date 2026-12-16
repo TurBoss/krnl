@@ -91,6 +91,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_sampler_objects", kGlsl},
     {"GL_ARB_shader_objects", kGlsl},
     {"GL_ARB_shading_language_100", kGlsl, true},
+    {"GL_ARB_separate_shader_objects", kGlsl},
     {"GL_ARB_shader_bit_encoding", kInteger},
     {"GL_ARB_shading_language_420pack", kInteger},
     {"GL_ARB_shading_language_packing", kInteger},

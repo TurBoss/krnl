@@ -85,6 +85,10 @@ struct ProgObj {
     uint32_t mix_gen[2] = {};                        // mix_src constants copied as of its cb_gen per stage
     uint64_t sg_seen[kSgCount] = {}; // state generations the built-in uniforms and ARB parameters were updated for
     uint32_t sg_stale = kSgAll;      // groups to update regardless of sg_seen (constants replaced)
+    bool separable = false, retrievable = false; // glProgramParameteri, used by the next link
+    uint32_t pipe_refs = 0;                  // stages of pipeline objects using the program
+    ProgObj* join_src[sl::kLinkStages] = {}; // programs this one joins
+    uint32_t join_gen[sl::kLinkStages] = {}; // their cb_gen the constants were copied at
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -179,6 +183,12 @@ struct SharedImages {
 };
 
 // GLSL program lacking a stage combined with the ARB program for it
+// Programs of a pipeline object joined for drawing, one source per stage (GL_ARB_separate_shader_objects)
+struct JoinEntry {
+    ProgObj* src[sl::kLinkStages];
+    ProgObj* prog;
+};
+
 struct MixEntry {
     const ProgObj* glsl;
     const ArbProg* arb;
@@ -273,6 +283,10 @@ struct GlslState {
     Vec<ArbEntry> arb_cache;
     Vec<PixVariant> pix_var;
     Vec<MixEntry> mix_cache;
+    Vec<JoinEntry> join_cache;
+    bool pipe_stale = false;        // cur follows the bound pipeline object again before it is used
+    const char* pipe_bad = nullptr; // why that one cannot draw
+    ProgObj* uni_prog = nullptr;    // target of glProgramUniform*
 };
 
 namespace {
@@ -541,6 +555,19 @@ void release_link(ProgObj& p) {
             if (st->ff_cur == mp) st->ff_cur = nullptr;
             release_link(*mp);
             gpu::destroy(mp);
+        }
+        for (size_t i = 0; i < st->join_cache.size();) {
+            JoinEntry& e = st->join_cache[i];
+            if (e.src[0] != &p && e.src[1] != &p && e.src[2] != &p) {
+                ++i;
+                continue;
+            }
+            ProgObj* jp = e.prog;
+            e = st->join_cache.back();
+            st->join_cache.pop();
+            if (st->cur == jp) st->cur = nullptr, st->pipe_stale = true;
+            release_link(*jp);
+            gpu::destroy(jp);
         }
     }
     pipe_shader_destroy(p.vs_id);
@@ -1296,7 +1323,8 @@ void link_program(ProgObj& p) {
     GlslState* st = S();
     state_changed(kSgAll);
     // A program in use keeps its executables until a relink succeeds (GL 2.1 section 2.15.3)
-    const bool keep = st->cur == &p && p.exec;
+    const bool keep = (st->cur == &p || p.pipe_refs) && p.exec;
+    if (p.pipe_refs) st->pipe_stale = true;
     if (!keep) {
         release_link(p);
         p.exec = false;
@@ -1316,8 +1344,8 @@ void link_program(ProgObj& p) {
         else fs = &o->s->sh, ++nfs;
         if (!o->s->compiled) return set_log(p.log, "error: attached shader is not compiled");
     }
-    if (!nvs && ngs) return set_log(p.log, "error: a geometry shader needs a vertex shader");
-    if (!nvs && !nfs) {
+    if (!nvs && ngs && !p.separable) return set_log(p.log, "error: a geometry shader needs a vertex shader");
+    if (!nvs && !nfs && !ngs) {
         if (ctx().core) return set_log(p.log, "error: no shader objects are attached");
         // OpenGL 2.0 compatibility profile allows linking an empty program (fixed-function fallback).
         if (keep) release_link(p), p.exec = false, p.prg = sl::Program{};
@@ -1348,7 +1376,7 @@ void link_program(ProgObj& p) {
     for (uint32_t off : p.cap_off) names.push(p.cap_names.data() + off);
     const sl::Capture cap{names.data(), static_cast<uint32_t>(names.size()), p.cap_separate,
                           p.cap_separate ? max_cap_sep_comps() : max_cap_comps()};
-    if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), np, frag.data(), frag.size(), cap, gs)) {
+    if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), np, frag.data(), frag.size(), cap, gs, p.separable)) {
         p.log.clear();
         p.log.append(np.log.data(), np.log.size());
         return;
@@ -1420,9 +1448,15 @@ bool is_mat_type(sl::GlType t) {
 }
 
 // Resolves a location of the current program; nullptr (with error) when invalid, or for location -1.
+// glUniform* without a program in use change the active program of the bound pipeline object
+ProgObj* pipeline_active_prog() {
+    Obj* o = obj(pipeline_active());
+    return o && o->kind == kObjProgram ? o->p : nullptr;
+}
+
 const sl::Uniform* uniform_at(GLint loc, ProgObj*& p, uint32_t& elem) {
     GlslState* st = S();
-    p = st ? st->cur : nullptr;
+    p = !st ? nullptr : st->uni_prog ? st->uni_prog : st->cur_name ? st->cur : pipeline_active_prog();
     if (!p || !p->exec) { set_err(GL_INVALID_OPERATION); return nullptr; }
     if (loc == -1) return nullptr;
     const sl::UniformLoc at = loc >= 0 && static_cast<uint32_t>(loc) < p->prg.locations.size() ? p->prg.locations[static_cast<uint32_t>(loc)]
@@ -2100,10 +2134,17 @@ float sampling_lod_bias(const GlContext& g, uint32_t unit, const GlSampling& sm)
 bool units_clash(ProgObj& p) {
     if (p.clash >= 0) return p.clash;
     const auto& su = p.prg.samplers;
+    const gpu::shader::Module* const mods[sl::kLinkStages] = {&p.prg.vs, &p.prg.fs, &p.prg.gs};
+    auto read = [&](const sl::SamplerUnit& u) { // not so elements of a sampler array no lookup selects
+        for (uint32_t s = 0; s < sl::kLinkStages; ++s)
+            for (const gpu::shader::Sampler& m : mods[s]->samplers)
+                if ((u.stages >> s & 1u) && m.unit == u.unit[s]) return true;
+        return false;
+    };
     p.clash = 0;
     for (uint32_t i = 1; i < su.size(); ++i)
         for (uint32_t k = 0; k < i; ++k)
-            if (p.units[i] == p.units[k] && (su[i].target != su[k].target || su[i].buffer != su[k].buffer || su[i].ret != su[k].ret)) p.clash = 1;
+            if (p.units[i] == p.units[k] && (su[i].target != su[k].target || su[i].buffer != su[k].buffer || su[i].ret != su[k].ret) && read(su[i]) && read(su[k])) p.clash = 1;
     return p.clash;
 }
 
@@ -3130,7 +3171,7 @@ bool glsl_init() {
     o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
     o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
-    o.max_uniform_bindings = kMaxUboBindings;
+    o.max_uniform_bindings = kMaxUboBindings, o.separate = true;
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
@@ -3242,13 +3283,159 @@ GLint glsl_texel_offset_limit(GLenum pname) {
     return pname == GL_MIN_PROGRAM_TEXEL_OFFSET ? S()->opt.min_texel_offset : S()->opt.max_texel_offset;
 }
 
+namespace {
+
+// Values of the uniforms, units and block bindings of the joined programs
+void join_sync(ProgObj& p) {
+    uint32_t unit = 0, blk = 0;
+    for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
+        const ProgObj* q = p.join_src[s];
+        if (!q) continue;
+        if (p.join_gen[s] != q->cb_gen[s]) {
+            for (size_t i = 0; i < p.cb[s].size() && i < q->cb[s].size(); ++i) p.cb[s][i] = q->cb[s][i];
+            p.join_gen[s] = q->cb_gen[s], ++p.cb_gen[s], p.sg_stale = kSgAll;
+        }
+        bool seen = false;
+        for (uint32_t k = 0; k < s; ++k) seen |= p.join_src[k] == q;
+        if (seen) continue;
+        for (uint32_t i = 0; i < q->units.size(); ++i, ++unit)
+            if (p.units[unit] != q->units[i]) p.units[unit] = q->units[i], p.clash = -1;
+        for (uint32_t i = 0; i < q->block_bind.size(); ++i, ++blk) p.block_bind[blk] = q->block_bind[i];
+    }
+}
+
+ProgObj* join_build(ProgObj* const (&src)[sl::kLinkStages]) {
+    ProgObj* p = gpu::make<ProgObj>();
+    if (!p) return nullptr;
+    const sl::Program* in[sl::kLinkStages] = {};
+    bool ok = true;
+    for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
+        if (!(p->join_src[s] = src[s])) continue;
+        in[s] = &src[s]->prg;
+        ok = ok && p->cb[s].append(src[s]->cb[s].data(), src[s]->cb[s].size());
+    }
+    ok = ok && sl::join(in, p->prg) && p->units.resize(p->prg.samplers.size()) && p->block_bind.resize(p->prg.blocks.size());
+    for (uint32_t i = 0; ok && i < p->prg.uniforms.size(); ++i) {
+        const sl::Uniform& u = p->prg.uniforms[i];
+        BuiltinRef b{i, 0, 0};
+        if (u.builtin && parse_builtin(p->prg.str(u.name), b.kind, b.index)) ok = p->builtins.push(b);
+    }
+    if (ok && p->prg.has_gs) ok = (p->gs_id = create_vertex_shader(p->prg.gs, true)) != 0;
+    if (ok) {
+        p->vs_id = create_vertex_shader(p->prg.vs, !p->prg.has_gs), p->fs_id = create_pipe_shader(p->prg.fs);
+        ok = p->vs_id && p->fs_id;
+    }
+    if (!ok) {
+        release_link(*p);
+        gpu::destroy(p);
+        return nullptr;
+    }
+    p->clash = -1, p->linked = p->exec = p->user_fs = true;
+    p->own_vs = src[0]->own_vs, p->own_fs = src[1]->own_fs;
+    return p;
+}
+
+// Program the bound pipeline object draws with; null for fixed function
+ProgObj* pipeline_program(const GLuint (&name)[sl::kLinkStages], const char*& bad) {
+    GlslState* st = S();
+    ProgObj* src[sl::kLinkStages] = {};
+    bad = nullptr;
+    for (uint32_t s = 0; s < sl::kLinkStages; ++s)
+        if (name[s] && (glsl_stages(name[s]) >> s & 1u)) src[s] = obj(name[s])->p;
+    if (!src[0] && !src[1] && !src[2]) return nullptr;
+    uint32_t units = 0;
+    for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
+        const ProgObj* p = src[s];
+        if (!p) continue;
+        bool seen = false;
+        for (uint32_t k = 0; k < s; ++k) seen |= src[k] == p;
+        if (!seen) units += static_cast<uint32_t>(p->units.size());
+        if (!p->prg.separable) bad = "error: a program of the pipeline is not separable";
+        const uint32_t own = (p->own_vs ? 1u : 0u) | (p->own_fs ? 2u : 0u) | (p->prg.has_gs ? 4u : 0u);
+        for (uint32_t k = 0; k < sl::kLinkStages; ++k)
+            if ((own >> k & 1u) && src[k] != p) bad = "error: a program is not active for all of its stages";
+    }
+    if (src[2] && !src[0]) bad = "error: a geometry shader needs a vertex shader";
+    if (src[2] && src[0] == src[1] && src[0] != src[2]) bad = "error: another program is active between two stages of a program";
+    if (units > kMaxUnits) bad = "error: too many samplers";
+    if (bad) return nullptr;
+    if (!src[0]) src[0] = src[1]; // fixed-function stand-ins the programs were linked with
+    if (!src[1]) src[1] = src[2] ? src[2] : src[0];
+    if (src[0] == src[1] && (!src[2] || src[2] == src[0])) return src[0];
+    for (const JoinEntry& e : st->join_cache)
+        if (e.src[0] == src[0] && e.src[1] == src[1] && e.src[2] == src[2]) return e.prog;
+    ProgObj* p = join_build(src);
+    if (p && st->join_cache.push(JoinEntry{{src[0], src[1], src[2]}, p})) return p;
+    if (p) release_link(*p), gpu::destroy(p);
+    return bad = "error: out of memory", nullptr;
+}
+
+} // namespace
+
+// Stages of the last successful link an executable program has
+uint32_t glsl_stages(GLuint name) {
+    const Obj* o = obj(name);
+    const ProgObj* p = o && o->kind == kObjProgram ? o->p : nullptr;
+    return p && p->exec ? (p->own_vs ? 1u : 0u) | (p->own_fs ? 2u : 0u) | (p->prg.has_gs ? 4u : 0u) : 0u;
+}
+
+bool glsl_separable(GLuint name) {
+    ProgObj* p = program(name);
+    if (p && (!p->linked || !p->prg.separable)) set_err(GL_INVALID_OPERATION);
+    return p && p->linked && p->prg.separable;
+}
+
+bool glsl_linked(GLuint name) {
+    const ProgObj* p = program(name);
+    if (p && !p->linked) set_err(GL_INVALID_OPERATION);
+    return p && p->linked;
+}
+
+void glsl_prog_ref(GLuint name, bool add) {
+    Obj* o = obj(name);
+    if (!o || o->kind != kObjProgram) return;
+    if (add) ++o->p->pipe_refs;
+    else if (!--o->p->pipe_refs && o->p->del && S()->cur_name != name) free_program(name);
+}
+
+void glsl_pipeline_changed() {
+    GlslState* st = S();
+    if (!st) return;
+    flush_tris();
+    flush_cs();
+    state_changed(kSgAll);
+    if (st->cur_name) return;
+    st->cur = nullptr, st->pipe_stale = true;
+}
+
+const char* glsl_pipeline_invalid(const GLuint (&name)[sl::kLinkStages]) {
+    const char* bad;
+    if (ProgObj* p = pipeline_program(name, bad)) {
+        if (p->join_src[0]) join_sync(*p);
+        if (units_clash(*p)) bad = "error: samplers of different types use the same texture image unit";
+    }
+    return bad;
+}
+
 bool glsl_active() {
-    const GlslState* st = S();
+    GlslState* st = S();
+    if (st && st->pipe_stale) {
+        st->pipe_stale = false;
+        if (!st->cur_name) {
+            GLuint name[sl::kLinkStages];
+            st->cur = nullptr, st->pipe_bad = nullptr;
+            if (pipeline_stages(name)) st->cur = pipeline_program(name, st->pipe_bad);
+        }
+    }
+    if (st && st->cur && st->cur->join_src[0]) join_sync(*st->cur);
     return st && st->cur && st->cur->exec && st->cur->vs_id && st->cur->fs_id;
 }
 
 bool gs_ok() { return S() && S()->opt.max_version >= 150u; }
-bool units_invalid() { return glsl_active() && units_clash(*S()->cur); }
+bool units_invalid() {
+    if (glsl_active()) return units_clash(*S()->cur);
+    return S() && !S()->cur_name && S()->pipe_bad; // a pipeline object that cannot draw
+}
 
 bool gs_active() { return glsl_active() && S()->cur->gs_id; }
 
@@ -5644,6 +5831,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     if (ubo_get_integer(pname, o, *params)) return true;
     switch (pname) {
     case GL_CURRENT_PROGRAM: *params = static_cast<GLint>(st->cur_name); return true;
+    case GL_PROGRAM_PIPELINE_BINDING: *params = static_cast<GLint>(ctx().bound_pipeline); return true;
     case GL_MAX_VERTEX_ATTRIBS: *params = static_cast<GLint>(o.max_vertex_attribs); return true;
     case GL_MAX_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_texture_image_units); return true;
     case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_vertex_texture_units); return true;
@@ -5833,8 +6021,10 @@ void glDetachShader(GLuint prog, GLuint shader_name) {
 void glLinkProgram(GLuint prog) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
-    if (p && ctx().xfb.active && S()->cur == p) return set_err(GL_INVALID_OPERATION);
-    if (p) link_program(*p);
+    if (!p) return;
+    const ProgObj* c = ctx().xfb.active ? S()->cur : nullptr;
+    if (c && (c == p || c->join_src[0] == p || c->join_src[1] == p || c->join_src[2] == p)) return set_err(GL_INVALID_OPERATION);
+    link_program(*p);
 }
 
 void glUseProgram(GLuint prog) {
@@ -5851,10 +6041,10 @@ void glUseProgram(GLuint prog) {
     flush_tris();
     flush_cs();
     state_changed(kSgAll);
-    ProgObj* old = st->cur;
     const GLuint old_name = st->cur_name;
-    st->cur = p, st->cur_name = prog;
-    if (old && old != p && old->del) free_program(old_name);
+    ProgObj* old = old_name ? st->cur : nullptr;
+    st->cur = p, st->cur_name = prog, st->pipe_stale = !prog;
+    if (old && old != p && old->del && !old->pipe_refs) free_program(old_name);
 }
 
 void glValidateProgram(GLuint prog) {
@@ -5873,7 +6063,7 @@ void glDeleteProgram(GLuint prog) {
     ProgObj* p = program(prog);
     if (!p) return;
     p->del = true;
-    if (S()->cur != p) free_program(prog);
+    if (S()->cur_name != prog && !p->pipe_refs) free_program(prog);
 }
 
 GLboolean glIsProgram(GLuint name) {
@@ -5893,6 +6083,7 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
     case GL_DELETE_STATUS: *params = p->del; break;
     case GL_LINK_STATUS: *params = p->linked; break;
     case GL_VALIDATE_STATUS: *params = p->validated; break;
+    case GL_PROGRAM_SEPARABLE: *params = p->separable; break;
     case GL_INFO_LOG_LENGTH: *params = log_len(p->log); break;
     case GL_ATTACHED_SHADERS: *params = static_cast<GLint>(p->attached.size()); break;
     case GL_ACTIVE_UNIFORMS: *params = p->linked ? static_cast<GLint>(g.active_uniforms) : 0; break;
@@ -6171,6 +6362,89 @@ void glUniformMatrix2x4fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { s
 void glUniformMatrix4x2fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { set_uniform_matrix(l, 4, 2, n, t, v); }
 void glUniformMatrix3x4fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { set_uniform_matrix(l, 3, 4, n, t, v); }
 void glUniformMatrix4x3fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { set_uniform_matrix(l, 4, 3, n, t, v); }
+
+void glProgramParameteri(GLuint prog, GLenum pname, GLint value) {
+    if (begin_reject()) return;
+    ProgObj* p = program(prog);
+    if (!p) return;
+    if (pname != GL_PROGRAM_SEPARABLE) return set_err(GL_INVALID_ENUM);
+    if (value != GL_TRUE && value != GL_FALSE) return set_err(GL_INVALID_VALUE);
+    p->separable = value;
+}
+
+GLuint glCreateShaderProgramv(GLenum type, GLsizei count, const GLchar* const* strings) {
+    if (begin_reject()) return 0;
+    if (count < 0) return set_err(GL_INVALID_VALUE), 0u;
+    const GLuint s = glCreateShader(type);
+    if (!s) return 0;
+    const GLuint name = glCreateProgram();
+    if (name) {
+        glShaderSource(s, count, strings, nullptr), glCompileShader(s);
+        const ShaderObj* so = shader(s);
+        ProgObj* p = program(name);
+        p->separable = true;
+        if (so->compiled) glAttachShader(name, s), glLinkProgram(name), glDetachShader(name, s);
+        else p->log.append(so->sh.log.data(), so->sh.log.size());
+    }
+    glDeleteShader(s);
+    return name;
+}
+
+namespace {
+
+// glUniform* for a program that need not be in use
+struct UniformTarget {
+    ProgObj* p;
+    explicit UniformTarget(GLuint prog) : p(program(prog)) {
+        if (p && !p->linked) set_err(GL_INVALID_OPERATION), p = nullptr;
+        S()->uni_prog = p;
+    }
+    ~UniformTarget() { S()->uni_prog = nullptr; }
+    UniformTarget(const UniformTarget&) = delete;
+    UniformTarget& operator=(const UniformTarget&) = delete;
+};
+
+void prog_uniform(GLuint prog, GLint loc, uint32_t n, GLsizei count, const void* vals, GLenum src) {
+    const size_t bytes = (count > 0 ? static_cast<size_t>(count) : 0u) * n * 4u;
+    if (gl_compile_data(vals, bytes, [=](const void* d) { prog_uniform(prog, loc, n, count, d, src); })) return;
+    if (!S()) return set_err(GL_INVALID_OPERATION);
+    if (const UniformTarget t(prog); t.p) set_uniform(loc, n, count, vals, src);
+}
+
+void prog_matrix(GLuint prog, GLint loc, uint32_t cols, uint32_t rows, GLsizei count, GLboolean transpose, const GLfloat* v) {
+    const size_t bytes = (count > 0 ? static_cast<size_t>(count) : 0u) * cols * rows * 4u;
+    if (gl_compile_data(v, bytes, [=](const void* d) { prog_matrix(prog, loc, cols, rows, count, transpose, static_cast<const GLfloat*>(d)); })) return;
+    if (!S()) return set_err(GL_INVALID_OPERATION);
+    if (const UniformTarget t(prog); t.p) set_uniform_matrix(loc, cols, rows, count, transpose, v);
+}
+
+} // namespace
+
+#define PROG_UNIFORM(S, T, E) \
+    void glProgramUniform1##S(GLuint p, GLint l, T a) { prog_uniform(p, l, 1, 1, &a, E); } \
+    void glProgramUniform2##S(GLuint p, GLint l, T a, T b) { const T v[2] = {a, b}; prog_uniform(p, l, 2, 1, v, E); } \
+    void glProgramUniform3##S(GLuint p, GLint l, T a, T b, T c) { const T v[3] = {a, b, c}; prog_uniform(p, l, 3, 1, v, E); } \
+    void glProgramUniform4##S(GLuint p, GLint l, T a, T b, T c, T d) { const T v[4] = {a, b, c, d}; prog_uniform(p, l, 4, 1, v, E); } \
+    void glProgramUniform1##S##v(GLuint p, GLint l, GLsizei n, const T* v) { prog_uniform(p, l, 1, n, v, E); } \
+    void glProgramUniform2##S##v(GLuint p, GLint l, GLsizei n, const T* v) { prog_uniform(p, l, 2, n, v, E); } \
+    void glProgramUniform3##S##v(GLuint p, GLint l, GLsizei n, const T* v) { prog_uniform(p, l, 3, n, v, E); } \
+    void glProgramUniform4##S##v(GLuint p, GLint l, GLsizei n, const T* v) { prog_uniform(p, l, 4, n, v, E); }
+PROG_UNIFORM(f, GLfloat, GL_FLOAT)
+PROG_UNIFORM(i, GLint, GL_INT)
+PROG_UNIFORM(ui, GLuint, GL_UNSIGNED_INT)
+#undef PROG_UNIFORM
+#define PROG_MATRIX(N, C, R) \
+    void glProgramUniformMatrix##N##fv(GLuint p, GLint l, GLsizei n, GLboolean t, const GLfloat* v) { prog_matrix(p, l, C, R, n, t, v); }
+PROG_MATRIX(2, 2, 2)
+PROG_MATRIX(3, 3, 3)
+PROG_MATRIX(4, 4, 4)
+PROG_MATRIX(2x3, 2, 3)
+PROG_MATRIX(3x2, 3, 2)
+PROG_MATRIX(2x4, 2, 4)
+PROG_MATRIX(4x2, 4, 2)
+PROG_MATRIX(3x4, 3, 4)
+PROG_MATRIX(4x3, 4, 3)
+#undef PROG_MATRIX
 
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
                            const GLvoid* pointer) {

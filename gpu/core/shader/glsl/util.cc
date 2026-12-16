@@ -229,17 +229,17 @@ bool has_sampler(const Shader& sh, const Type& t) {
     return false;
 }
 
-bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb) {
+bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb, bool located) {
     if (ta.base != tb.base || ta.array != tb.array || ta.outer != tb.outer) return false;
     if (ta.base != Base::kStruct) return ta == tb;
     const Struct& sa = a.structs[ta.strct];
     const Struct& sb = b.structs[tb.strct];
-    if (sa.count != sb.count || !str_eq(a.names.str(sa.name), b.names.str(sb.name))) return false;
+    if (sa.count != sb.count || (!located && !str_eq(a.names.str(sa.name), b.names.str(sb.name)))) return false;
     for (uint32_t i = 0; i < sa.count; ++i) {
         const Member& ma = a.members[sa.first + i];
         const Member& mb = b.members[sb.first + i];
         if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || ma.row_major != mb.row_major ||
-            !same_struct_types(a, ma.type, b, mb.type))
+            !same_struct_types(a, ma.type, b, mb.type, located))
             return false;
     }
     return true;

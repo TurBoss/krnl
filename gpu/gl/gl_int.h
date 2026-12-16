@@ -168,6 +168,15 @@ struct GlUbo {
     GlUboBinding bind[kMaxUboBindings];
 };
 
+// Program pipeline object (gl_sso.cc): program names per stage, 0 vertex, 1 fragment, 2 geometry
+struct GlPipeline {
+    bool        allocated, created; // named by glGenProgramPipelines, and used since
+    bool        validated;
+    GLuint      stage[3];
+    GLuint      active;             // glActiveShaderProgram
+    const char* log;                // why glValidateProgramPipeline failed
+};
+
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
 enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgt1DArray, kTgt2DArray, kTgtCubeArray, kTgt2DMS, kTgt2DMSArray, kTgtBuffer, kTgtCount };
 constexpr uint32_t kTgtFixed = kTgt1DArray; // the targets before it texture without shaders
@@ -760,6 +769,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
     GLuint    base_instance; // first element of per-instance arrays in the draw in progress (ARB_base_instance)
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
+    DynArray<GlPipeline> pipelines;
+    uint32_t          bound_pipeline;
     DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
     bool      fwd_compat;    // created with the forward-compatible flag
@@ -1453,6 +1464,15 @@ bool glsl_init();
 void glsl_shutdown();
 bool glsl_active();
 bool units_invalid(); // the program in use reads one unit through samplers of different types
+// Program pipeline objects (gl_sso.cc) and the programs in them
+bool pipeline_stages(GLuint (&stage)[3]); // of the bound pipeline object, false without one
+GLuint pipeline_active();                 // its active program
+bool glsl_separable(GLuint prog);         // whether a pipeline can use the program, else sets the error
+bool glsl_linked(GLuint prog);            // the same for an active program
+uint32_t glsl_stages(GLuint prog);        // bit per stage with an executable
+void glsl_prog_ref(GLuint prog, bool add); // a pipeline stage takes or drops it
+void glsl_pipeline_changed();             // the bound pipeline object or its stages
+const char* glsl_pipeline_invalid(const GLuint (&stage)[3]); // why the stages cannot draw
 // GL 2.1 enables whose state is only stored and queried (GL 2.1 table 6.x); others are GL_INVALID_ENUM
 constexpr GLenum kMiscCaps[] = {
     GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,
