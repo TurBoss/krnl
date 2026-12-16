@@ -15,7 +15,7 @@
 namespace gpu::shader {
 
 // Enums carried by serialize() are defined through macros whose text feeds kWireVersion (see below).
-#define GPU_SHADER_STAGES kVertex, kFragment
+#define GPU_SHADER_STAGES kVertex, kFragment, kCompute
 enum class Stage : uint8_t { GPU_SHADER_STAGES };
 
 #define GPU_SHADER_FILES                                                                                               \
