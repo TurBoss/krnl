@@ -1328,6 +1328,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         r.offset_clamp = finite(argf(7)) ? argf(7) : 0.0f;
         r.point_size = clampf(argf(8), 0.125f, 2048.0f), r.line_width = clampf(argf(9), 0.125f, 64.0f);
         r.clip_mask = arg(10) & 0xff;
+        r.coord_row = need(12) && arg(11) <= 1u << 16 ? arg(11) : abi::kPipeNone;
         st.dirty |= pipe::kDirtyRaster;
         return 0;
     }

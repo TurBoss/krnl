@@ -444,7 +444,8 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
     for (uint32_t i = 0; i < kAttCount; ++i)
         if (f.att[i].type != GL_NONE && att_image(g, f.att[i], im)) {
             v.width = v.width && v.width < im.w ? v.width : im.w;
-            if (up) v.height = v.height && v.height < im.h ? v.height : im.h;
+            v.rows = v.rows && v.rows < im.h ? v.rows : im.h;
+            if (up) v.height = v.rows;
             else v.height = v.height > im.rows ? v.height : im.rows;
             v.samples = im.samples;
         }

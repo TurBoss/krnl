@@ -444,6 +444,7 @@ struct GlImagePlace {
 struct GlFbView {
     GLenum   status;
     uint32_t color, target, zs, width, height; // color: first colour buffer; target: it or the fixed-function stand-in
+    uint32_t rows;   // of the framebuffer itself; height covers the highest attachment in top-down ones
     GLenum   color_base;                         // GL_NONE without colour buffer
     bool     depth, stencil, zs_24s8;            // zs_24s8: the depth buffer has stencil bits
     abi::PipeFmt zs_fmt;

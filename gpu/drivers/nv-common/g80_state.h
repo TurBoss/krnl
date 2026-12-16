@@ -186,11 +186,12 @@ inline uint32_t color_mask(uint8_t m) {
 
 // Driver constants c[0] shared by the G80 and SM20 code generators: render target size and reciprocals,
 // FragCoord.y and PointCoord.t transforms.
-inline void aux_words(uint32_t flags, uint32_t fb_w, uint32_t fb_h, uint32_t* w) {
+inline void aux_words(uint32_t flags, uint32_t coord_row, uint32_t fb_w, uint32_t fb_h, uint32_t* w) {
     const float W = static_cast<float>(fb_w), H = static_cast<float>(fb_h);
-    const bool fc_ll = flags & abi::kPipeRsFragCoordLowerLeft, pc_ll = flags & abi::kPipeRsPointSpriteLowerLeft;
+    const gpu::pipe::CoordRows fc = gpu::pipe::coord_rows(flags, coord_row, fb_h);
+    const bool pc_ll = flags & abi::kPipeRsPointSpriteLowerLeft;
     w[0] = fu(W), w[1] = fu(H), w[2] = fu(1.0f / W), w[3] = fu(1.0f / H);
-    w[4] = fu(fc_ll ? -1.0f : 1.0f), w[5] = fu(fc_ll ? H : 0.0f);
+    w[4] = fu(fc.scale), w[5] = fu(fc.offset);
     w[6] = fu(pc_ll ? -1.0f : 1.0f), w[7] = fu(pc_ll ? 1.0f : 0.0f);
 }
 

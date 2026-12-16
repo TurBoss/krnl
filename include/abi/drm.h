@@ -251,7 +251,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetBlendColor  = 0x0207, // [hdr, r, g, b, a (f32)]
     kPipeSetDepthStencil= 0x0208, // [hdr, flags (kPipeDs*), zfunc, front PipeStencil (7), back PipeStencil (7)]
     kPipeSetRaster      = 0x0209, // [hdr, flags (kPipeRs*), cull, poly_front, poly_back, offset_factor, offset_units,
-                                  //  offset_clamp, point_size, line_width (f32), clip_mask]
+                                  //  offset_clamp, point_size, line_width (f32), clip_mask, coord_row (optional): the
+                                  //  target row FragCoord.y counts from, down, or up with kPipeRsFragCoordLowerLeft;
+                                  //  kPipeNone = the edge of the target]
     kPipeSetVertexBuffer= 0x020A, // [hdr, slot, handle (kPipeNone), offset, stride, divisor (0 = per vertex)]
     kPipeSetVertexAttribs=0x020B, // [hdr, count, PipeAttrib * count] (replaces all attribute bindings)
     kPipeSetAttribValue = 0x020C, // [hdr, location, 4 x 32-bit] (current value of an unbound attribute)

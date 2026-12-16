@@ -469,6 +469,7 @@ struct Ctx {
     bool line_aa = false, point_aa = false;
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
+    pipe::CoordRows fc{1.0f, 0.0f};
 
     uint32_t an = 0, instance = 0;
     float stip = 0; // line stipple counter of the current primitive (fragments, or distance for antialiased lines)
@@ -763,6 +764,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     ncd = static_cast<uint32_t>(__builtin_popcount(rs.clip_mask));
     flat_first = rs.flags & abi::kPipeRsFlatFirst, front_ccw = rs.flags & abi::kPipeRsFrontCcw;
     half_z = rs.flags & abi::kPipeRsClipHalfZ, depth_clamp = rs.flags & abi::kPipeRsDepthClamp;
+    fc = pipe::coord_rows(rs.flags, rs.coord_row, static_cast<uint32_t>(fbh));
     fc_lower = rs.flags & abi::kPipeRsFragCoordLowerLeft, pc_lower = rs.flags & abi::kPipeRsPointSpriteLowerLeft;
     line_w = fm::clamp(fm::round_even(rs.line_width), 1.0f, kMaxWide);
     line_aa = rs.flags & abi::kPipeRsLineSmooth, point_aa = rs.flags & abi::kPipeRsPointSmooth;
@@ -1641,7 +1643,7 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
             for (uint32_t l = 0; l < 4; ++l) {
                 const float y = static_cast<float>(qy + int32_t(l >> 1)) + 0.5f;
                 r.v[0][l] = u(static_cast<float>(qx + int32_t(l & 1)) + 0.5f);
-                r.v[1][l] = u(fc_lower ? static_cast<float>(fbh) - y : y);
+                r.v[1][l] = u(fc.scale * y + fc.offset);
                 r.v[2][l] = u(z[l]), r.v[3][l] = u(wi[l]);
             }
             break;

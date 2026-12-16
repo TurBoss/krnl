@@ -1900,19 +1900,27 @@ bool coord_upper_left() {
     return fp && fp->prg.ok && fp->prg.origin_upper_left;
 }
 
+// Target row the window coordinates count from: a window is the lower part of its buffers, attachments can be higher
+// than their framebuffer
+uint32_t coord_row(const GlContext& g, bool upper) {
+    if (!upper) return abi::kPipeNone;
+    const uint32_t rows = g.bound_fbo ? g.dfb.rows : g.win_h;
+    return draw_up(g) ? rows : active_fb_height(g) - rows;
+}
+
 // The pipe counts rows from the first one, which is GL row 0 in bottom-up targets only: what GL calls lower left is
 // the pipe's upper left there.
 void emit_raster() {
     GlContext& g = ctx();
     const bool upper = coord_upper_left(), up = draw_up(g);
-    uint32_t w[12];
+    uint32_t w[13];
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
     w[1] = fbits(g.vp.x), w[2] = fbits(up ? g.vp_gl_y : g.vp.y + g.vp.height);
     w[3] = fbits(g.vp.width), w[4] = fbits(up ? g.vp.height : -g.vp.height);
     w[5] = fbits(g.vp.min_depth), w[6] = fbits(g.vp.max_depth);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
 
-    hdr(w, GpuCmdOp::kPipeSetRaster, 11);
+    hdr(w, GpuCmdOp::kPipeSetRaster, 12);
     const bool prog_size = glsl_active() ? g.prog_point_size : S()->points && point_attenuated(g);
     w[1] = (g.front_ccw != up ? abi::kPipeRsFrontCcw : 0u) | (prog_size ? abi::kPipeRsProgPointSize : 0u) |
            (g.sprite_lower_left != up ? abi::kPipeRsPointSpriteLowerLeft : 0u) |
@@ -1945,7 +1953,8 @@ void emit_raster() {
     // min, then max: GL 2.1 equation 3.1 leaves the result undefined when the minimum is larger
     const float ps = g.point_size < g.point_size_min ? g.point_size_min : g.point_size;
     w[8] = fbits(ps > g.point_size_max ? g.point_size_max : ps), w[9] = fbits(lw), w[10] = g.clip_plane_mask;
-    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
+    w[11] = coord_row(g, upper);
+    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 12);
     uint32_t sw[35];
     hdr(sw, GpuCmdOp::kPipeSetStipple, 35);
     sw[1] = g.line_stipple_factor, sw[2] = g.line_stipple_pattern;
@@ -2903,11 +2912,12 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     const bool up = draw_up(g);
     w[1] = fbits(0.0f), w[2] = fbits(up ? 0.0f : fh), w[3] = fbits(fw), w[4] = fbits(up ? fh : -fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
-    hdr(w, GpuCmdOp::kPipeSetRaster, 11);
+    hdr(w, GpuCmdOp::kPipeSetRaster, 12);
     w[1] = coord_upper_left() != up ? 0u : abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
     w[3] = w[4] = static_cast<uint32_t>(abi::PipePolyMode::kFill);
     w[5] = w[6] = w[7] = fbits(0.0f), w[8] = w[9] = fbits(1.0f), w[10] = 0;
-    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
+    w[11] = coord_row(ctx(), coord_upper_left());
+    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 12);
     emit_constants(p);
     // Fixed-function pixel programs sample the image next to the enabled texture units
     const uint32_t slot = pix_image_slot(p);

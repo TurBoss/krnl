@@ -956,8 +956,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     {
         const uint32_t base = s.draw.indexed ? static_cast<uint32_t>(s.draw.base_vertex) : s.draw.first;
         const uint32_t vdrv[4] = {base, 0, 0, 0};
-        const bool ll = s.rs.flags & abi::kPipeRsFragCoordLowerLeft;
-        const uint32_t fdrv[4] = {fbits(ll ? -1.0f : 1.0f), fbits(ll ? static_cast<float>(s.fb_height) : 0.0f), 0, 0};
+        const P::CoordRows fc = P::coord_rows(s.rs.flags, s.rs.coord_row, s.fb_height);
+        const uint32_t fdrv[4] = {fbits(fc.scale), fbits(fc.offset), 0, 0};
         bool copied = false;
         if (!push_constants(b, vs, s.stage[0].cb, vdrv, st[0].push, copied) ||
             !push_constants(b, fs, s.stage[1].cb, fdrv, st[1].push, copied) ||
