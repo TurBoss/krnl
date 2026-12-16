@@ -184,7 +184,9 @@ inline uint32_t lod_fixed(float f, float lo_, float hi_, uint32_t mask) {
     return static_cast<uint32_t>(static_cast<int32_t>(f * 256.0f)) & mask;
 }
 
-inline void make_tsc(const P::Sampler& s, uint32_t* w) {
+// The TSC border colour bypasses the TIC swizzle, so it is swizzled here by the view it samples with (Mesa
+// PIPE_QUIRK_TEXTURE_BORDER_COLOR_SWIZZLE_NV50)
+inline void make_tsc(const P::Sampler& s, const P::Texture& t, uint32_t* w) {
     // repeat, mirrored repeat, clamp to edge, border, mirror once clamp to edge, CLAMP_OGL (G80_TSC_WRAP_*)
     constexpr uint32_t kWrap[] = {0, 1, 2, 3, 5, 4};
     auto wrap = [&](abi::PipeWrap m) { return kWrap[static_cast<uint32_t>(m) < 6 ? static_cast<uint32_t>(m) : 0]; };
@@ -202,10 +204,19 @@ inline void make_tsc(const P::Sampler& s, uint32_t* w) {
     if (s.compare != abi::kPipeNone) w[0] |= 1u << 9 | (s.compare & 7) << 10;
     w[1] |= lod_fixed(s.lod_bias, -16.0f, 15.0f, 0x1fff) << 12;
     w[2] = lod_fixed(s.max_lod, 0.0f, 15.0f, 0xfff) << 12 | lod_fixed(s.min_lod, 0.0f, 15.0f, 0xfff);
+    const uint8_t type = tex_fmt(t.fmt).type;
+    const uint32_t one = type == kSi || type == kUi ? 1u : fu(1.0f);
+    uint32_t b[4];
+    float c[4];
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint8_t sel = t.swizzle[k];
+        b[k] = sel <= abi::kPipeSwzA ? fu(s.border[sel]) : sel == abi::kPipeSwz1 ? one : 0u;
+        c[k] = sel <= abi::kPipeSwzA ? s.border[sel] : sel == abi::kPipeSwz1 ? 1.0f : 0.0f;
+    }
     // sRGB-encoded border colour for sRGB textures in 2 31:24, 3 19:12 and 27:20 (Mesa nv50_sampler_state_create)
-    w[2] |= gpu::sw::srgb_encode8(s.border[0]) << 24;
-    w[3] = gpu::sw::srgb_encode8(s.border[1]) << 12 | gpu::sw::srgb_encode8(s.border[2]) << 20;
-    for (uint32_t k = 0; k < 4; ++k) w[4 + k] = fu(s.border[k]);
+    w[2] |= gpu::sw::srgb_encode8(c[0]) << 24;
+    w[3] = gpu::sw::srgb_encode8(c[1]) << 12 | gpu::sw::srgb_encode8(c[2]) << 20;
+    for (uint32_t k = 0; k < 4; ++k) w[4 + k] = b[k];
 }
 
 inline uint32_t blend_fac(abi::PipeBlendFactor f, bool alpha) {

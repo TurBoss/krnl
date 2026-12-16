@@ -1248,7 +1248,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         make_tic(d, tb.tex, level, w);
     }
     if (tb.samp.unnormalized) w[2] &= ~0x80000000u; // NORMALIZED_COORDS
-    nv::g80::make_tsc(tb.samp, w + 8);
+    nv::g80::make_tsc(tb.samp, tb.tex, w + 8);
     PipeCtx::TexCache& tc = c.tex[s][u];
     const uint16_t owner = static_cast<uint16_t>(s * kHwUnits + u + 1);
     if (!(tc.valid && c.tex_owner[tc.idx] == owner && __builtin_memcmp(tc.words, w, sizeof(w)) == 0)) {
