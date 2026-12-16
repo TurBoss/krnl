@@ -98,16 +98,49 @@ uint32_t attr_used(const Prog& vp, uint32_t loc) { return vp.p.attr_en[loc / 8] 
 
 // ---- programs ----
 
-Prog* prog_create(Device& d, const S::Module& m, uint32_t targets = 1) {
-    if (m.stage != S::Stage::kVertex && m.stage != S::Stage::kFragment) return nullptr;
+// G80 has no gather or LOD query instruction: TG4 samples its footprint texels on a free unit bound to the
+// same texture with a nearest filtering sampler, LODQ evaluates the LOD with the sampler state in c[].
+bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
+    uint32_t used = 0, gather = 0;
+    bool lodq = false;
+    for (const S::Sampler& sp : m.samplers) used |= sp.unit < 32 ? 1u << sp.unit : 0u;
+    for (const S::Inst& i : m.code) {
+        if (i.op == S::Op::kTg4) gather |= i.unit < 32 ? 1u << i.unit : 0u;
+        lodq = lodq || i.op == S::Op::kLodq;
+    }
+    uint8_t gunit[kHwUnits] = {};
+    for (uint32_t u = 0; u < kHwUnits; ++u) {
+        if (!(gather >> u & 1)) continue;
+        uint32_t f = 0;
+        while (f < kHwUnits && (used >> f & 1)) ++f;
+        if (f == kHwUnits) return err = "texture gather needs a free sampler unit", false;
+        used |= 1u << f, gunit[u] = static_cast<uint8_t>(f);
+        pr.gather_mask |= 1u << f, pr.gather_src[f] = static_cast<uint8_t>(u);
+    }
+    uint32_t b = 0;
+    for (const S::ConstBuf& cb : m.cbufs)
+        if (cb.binding >= b) b = cb.binding + 1u;
+    if (lodq && b + 1 >= kCbSlots) return err = "texture LOD query needs a free constant buffer", false;
+    if (!S::lower_gather_lodq(m, gunit, static_cast<uint16_t>(b), out)) return err = "out of memory", false;
+    for (const S::ConstBuf& cb : out.cbufs)
+        if (cb.binding == b) pr.lodq_cb = b + 1, pr.lodq_units = cb.vec4s / S::kLodqVec4sPerUnit;
+    return true;
+}
+
+Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
+    if (in.stage != S::Stage::kVertex && in.stage != S::Stage::kFragment) return nullptr;
     Prog* pr = gpu::make<Prog>();
     if (!pr) return nullptr;
+    const char* err = nullptr;
+    S::Module low;
+    const bool lower = S::has_gather_lodq(in);
+    bool ok = !lower || lower_tex(in, *pr, low, err);
+    const S::Module& m = lower ? low : in;
     G80Options o;
     o.max_local_bytes = kTlsThreadBytes;
     o.color0_broadcast = pr->color0_all = m.stage == S::Stage::kFragment && m.color0_all;
     o.targets = targets;
-    const char* err = nullptr;
-    bool ok = g80_compile(m, o, pr->p, &err);
+    ok = ok && g80_compile(m, o, pr->p, &err);
     pr->stage = m.stage;
     for (const S::Io& io : m.stage == S::Stage::kVertex ? m.outputs : m.inputs)
         ok = ok && pr->io.push(io);
@@ -159,6 +192,17 @@ Prog* clear_vp(Device& d) {
         if (!m.failed()) c.clear_vp = prog_create(d, m);
     }
     return c.clear_vp;
+}
+
+uint32_t src_unit(const Prog& p, uint32_t u) { return p.gather_mask >> u & 1 ? p.gather_src[u] : u; }
+
+// Binding hardware unit u of stage s samples: a gather unit has its source unit's texture with the nearest
+// filtering sampler.
+const P::TexBinding& unit_binding(const P::State& st, const Prog& p, uint32_t s, uint32_t u, P::TexBinding& tmp) {
+    if (!(p.gather_mask >> u & 1)) return st.tex[s][u];
+    const P::TexBinding& src = st.tex[s][p.gather_src[u]];
+    tmp.tex = src.tex, tmp.samp = P::gather_sampler(src.samp);
+    return tmp;
 }
 
 // The fragment program of a draw: gl_FragColor programs are compiled per render target count.
@@ -340,11 +384,14 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
         for (uint32_t u = 0; u < 32; ++u) {
             uint32_t level, levels;
             bool copy;
-            if ((p.tex_mask >> u & 1) && (u >= kHwUnits || !st.tex[s][u].bound() || !tex_ok(d, st.tex[s][u], level, levels, copy)))
-                return false;
+            if (!(p.tex_mask >> u & 1)) continue;
+            if (u >= kHwUnits) return false;
+            P::TexBinding g;
+            const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
+            if (!tb.bound() || !tex_ok(d, tb, level, levels, copy)) return false;
         }
         for (uint32_t b = 1; b < 32; ++b) {
-            if (!(p.cbuf_mask >> b & 1)) continue;
+            if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
             if (b >= kCbSlots || b - 1 >= P::kMaxCbufs) return false;
             const P::CBuf& cb = st.cb[s][b - 1];
             if (cb.mem.size || !cb.cpu || !cb.bytes || cb.bytes > kCbBytes) return false;
@@ -672,8 +719,18 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
             nv::g80::aux_words(st.rs.flags, t.w, t.h, aux);
             if (!cb_update(d, s, kCbDriver, aux, 8)) return false;
         }
+        if (progs[s]->lodq_cb && (p.cbuf_mask >> progs[s]->lodq_cb & 1)) {
+            const uint32_t words = progs[s]->lodq_units * S::kLodqVec4sPerUnit * 4;
+            if (!c.scratch.resize(words)) return false;
+            for (uint32_t u = 0; u < progs[s]->lodq_units; ++u) {
+                float v[S::kLodqVec4sPerUnit * 4];
+                P::lodq_params(st.tex[s][u], v);
+                __builtin_memcpy(c.scratch.data() + u * S::kLodqVec4sPerUnit * 4, v, sizeof v);
+            }
+            if (!cb_update(d, s, progs[s]->lodq_cb, c.scratch.data(), words)) return false;
+        }
         for (uint32_t b = 1; b < kCbSlots; ++b) {
-            if (!(p.cbuf_mask >> b & 1)) continue;
+            if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
             const P::CBuf& cb = st.cb[s][b - 1];
             const uint32_t words = (cb.bytes + 3) / 4;
             if (!c.scratch.resize(words)) return false;
@@ -935,15 +992,20 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     // Copies of sampled surfaces go back to their BOs; texture entries may wait on fences.
     for (uint32_t s = 0; s < P::kStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u)
-            if (progs[s]->p.tex_mask >> u & 1) resolve(d, d.scanout_vram + st.tex[s][u].tex.mem.vram, st.tex[s][u].tex.mem.size);
+            if (progs[s]->p.tex_mask >> u & 1) {
+                const P::Texture& t = st.tex[s][src_unit(*progs[s], u)].tex;
+                resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
+            }
     uint32_t tic[P::kStages][kHwUnits]{}, tex_mask[P::kStages]{};
     bool tex_written = false;
     for (uint32_t s = 0; s < P::kStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u) {
             uint32_t level, levels;
             bool copy;
-            if (!(progs[s]->p.tex_mask >> u & 1) || !tex_ok(d, st.tex[s][u], level, levels, copy)) continue;
-            if (!tex_entry(d, s, u, st.tex[s][u], level, copy ? levels : 0, tex_written, tic[s][u])) return false;
+            P::TexBinding g;
+            const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
+            if (!(progs[s]->p.tex_mask >> u & 1) || !tex_ok(d, tb, level, levels, copy)) continue;
+            if (!tex_entry(d, s, u, tb, level, copy ? levels : 0, tex_written, tic[s][u])) return false;
             tex_mask[s] |= 1u << u;
         }
     if (dr.indexed) writes_wait(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size);
@@ -1044,8 +1106,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     busy_prune(d);
     for (uint32_t s = 0; s < P::kStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u)
-            if (tex_mask[s] >> u & 1)
-                busy_add(d, d.scanout_vram + st.tex[s][u].tex.mem.vram, st.tex[s][u].tex.mem.size, false);
+            if (tex_mask[s] >> u & 1) {
+                const P::Texture& t = st.tex[s][src_unit(*progs[s], u)].tex;
+                busy_add(d, d.scanout_vram + t.mem.vram, t.mem.size, false);
+            }
     // Only the fetched bytes stay busy, so later writes behind them in a streaming buffer take the BAR1 path.
     uint32_t slots = 0;
     for (uint32_t i = 0; i < st.nattrib; ++i)

@@ -86,6 +86,12 @@ struct Prog {
     uint32_t off = 0, bytes = 0;
     uint32_t last_use = 0; // fence sequence of the last draw using the code
     bool color0_all = false;
+    // In-driver TG4 / LODQ (shader::lower_gather_lodq): hardware unit u with gather_mask bit u samples unit
+    // gather_src[u]'s texture with its nearest filtering copy; program c[lodq_cb] (0 = none) holds the LODQ
+    // parameters of units [0, lodq_units).
+    uint32_t gather_mask = 0;
+    uint8_t gather_src[16] = {};
+    uint32_t lodq_cb = 0, lodq_units = 0;
     Prog* bcast[8] = {};   // gl_FragColor broadcast to n render targets (index n - 1, n >= 2), built on first use
 };
 
