@@ -2052,18 +2052,19 @@ constexpr uint32_t kStageMin = 4096, kBar1Max = 64u << 10;
 // Byte runs of the staging slots copied by M2MF behind the queued work (one line each, at most 128 KiB as Mesa
 // nv50_m2mf_copy_linear); 3D waits for them as for blits (order_after_2d).
 bool staged_write(Device& d, uint64_t vram, const uint8_t* src, uint32_t bytes) {
-    const uint32_t slot = d.stage.bytes / Staging::kSlots, run = slot < 0x20000 ? slot : 0x20000;
+    constexpr uint32_t run = Staging::kSlotBytes;
     for (uint32_t done = 0; done < bytes;) {
         const uint32_t n = bytes - done < run ? bytes - done : run;
         uint32_t off;
-        if (!stage_slot(d, off)) return false;
-        __builtin_memcpy(stage_cpu(d, off), src + done, n);
+        uint8_t* cpu;
+        if (!stage_slot(d, off, cpu)) return false;
+        __builtin_memcpy(cpu, src + done, n);
         {
             Pb pb(d, m2mf_words(1));
             if (!pb.ok()) return false;
             m2mf_rect(pb, kVmBase + vram + done, n, kVmSysBase + off, n, n, 1);
         }
-        if (!stage_used(d)) return false;
+        if (!stage_used(d, n)) return false;
         done += n;
     }
     return true;
@@ -2143,6 +2144,31 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
             w += k;
         }
         done += n;
+    }
+    busy_add(d, vram, bytes, true);
+    c.mem_dirty = c.busy2d = true;
+    return true;
+}
+
+// New BO ranges clear with 2D fills of 4 KiB rows; the range stays busy for BAR1 writes until they pass, a 2D
+// SERIALIZE orders later M2MF copies and draws order after 2D work (busy2d)
+bool hw_vram_clear(FbDev* self, uint64_t off, uint64_t bytes) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    constexpr uint32_t kRow = 4096, kRows = 8192;
+    const uint64_t vram = d.scanout_vram + off;
+    if (!bytes || bytes % kRow || vram & 0xff || !in_fb(d, off, bytes)) return false;
+    batch_flush(d);
+    csurf_dirty(d, vram, bytes);
+    for (uint64_t done = 0; done < bytes;) {
+        const auto rows = static_cast<uint32_t>((bytes - done) / kRow < kRows ? (bytes - done) / kRow : kRows);
+        Pb pb(d, 24);
+        if (!pb.ok()) return false;
+        surf2d(pb, k2dDstFormat, {kVmBase + vram + done, kRow, kRow / 4, rows, false});
+        pb.mthd(k2d, 0x0580, 4, kFmtBgra8, 0);         // DRAW_SHAPE rects, DRAW_COLOR_FORMAT, DRAW_COLOR
+        pb.mthd(k2d, 0x0600, 0, 0, kRow / 4, rows);     // DRAW_POINT32_X/Y(0), (1)
+        pb.mthd(k2d, mSerialize, 0);
+        done += uint64_t{rows} * kRow;
     }
     busy_add(d, vram, bytes, true);
     c.mem_dirty = c.busy2d = true;
@@ -2828,20 +2854,21 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
     const auto* src = static_cast<const uint8_t*>(data);
     // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
-    if (stage_map(d) && pitch <= d.stage.bytes / Staging::kSlots) {
+    if (stage_map(d) && pitch <= Staging::kSlotBytes) {
         batch_flush(d);
-        const uint32_t per = d.stage.bytes / Staging::kSlots / pitch;
+        const uint32_t per = Staging::kSlotBytes / pitch;
         for (uint32_t done = 0; done < h;) {
             const uint32_t n = h - done < per ? h - done : per;
             uint32_t off;
-            if (!stage_slot(d, off)) return false;
-            for (uint32_t r = 0; r < n; ++r) __builtin_memcpy(stage_cpu(d, off + r * pitch), src + uint64_t{done + r} * row, row);
+            uint8_t* cpu;
+            if (!stage_slot(d, off, cpu)) return false;
+            for (uint32_t r = 0; r < n; ++r) __builtin_memcpy(cpu + r * pitch, src + uint64_t{done + r} * row, row);
             {
                 Pb pb(d, kCopyWords);
                 if (!pb.ok()) return false;
                 copy_rect(pb, dst, {kVmSysBase + off, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
             }
-            if (!stage_used(d)) return false;
+            if (!stage_used(d, n * pitch)) return false;
             done += n;
         }
         ++d.stage.stats.tex;
@@ -2962,6 +2989,7 @@ void pipe_hook(Device& d) {
     b.pipe_dispatch = cp_dispatch;
     b.pipe_clear = pipe_clear;
     b.pipe_write = pipe_write;
+    b.hw_vram_clear = hw_vram_clear;
     b.pipe_blit = pipe_blit;
     b.pipe_blit_region = pipe_blit_region;
     b.pipe_2d_pitch = 64, b.pipe_tex_linear = true;

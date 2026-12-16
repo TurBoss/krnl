@@ -129,6 +129,7 @@ public:
 
         bool accepting = true;
         while (accepting || !sessions_.empty()) {
+            const uint64_t since = now();
             bool busy = accepting && accept_one(accepting);
             for (size_t i = 0; i < sessions_.size();) {
                 Session* s = sessions_[i];
@@ -141,7 +142,11 @@ public:
                 sessions_[i] = sessions_[sessions_.size() - 1];
                 sessions_.pop();
             }
-            if (!busy) sleep_ms(sessions_.empty() ? 20u : 5u);
+            if (const bool idle = sessions_.empty(); idle != waiting_) { // without a session the accept itself waits
+                waiting_ = idle;
+                (void)ctl(listen_id_, idle ? "block" : "nonblock", idle ? 5 : 8);
+            }
+            if (!busy && (!waiting_ || now() == since)) sleep_ms(waiting_ ? 20u : 5u);
         }
         return 0;
     }
@@ -226,6 +231,7 @@ private:
             return false;
         }
         char path[48];
+        listen_id_ = cid;
         make_path(path, "/net/tcp/", cid, "listen");
         listen_fd_ = open(path, abi::kOpenRead);
         if (listen_fd_ < 0) return false;
@@ -699,6 +705,8 @@ private:
 
     abi::IoRing& ring_;
     int32_t log_fd_ = -1, ticks_fd_ = -1, clone_fd_ = -1, listen_fd_ = -1, shm_id_ = -1;
+    uint32_t listen_id_ = 0;
+    bool waiting_ = false;
     char* shm_ = nullptr;
     uint16_t port_ = kDefaultPort;
     bool once_ = false;

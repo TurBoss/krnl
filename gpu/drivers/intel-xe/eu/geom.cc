@@ -29,8 +29,8 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 // g0 header, g1 URB handles and invocation ids, the primitive id, a GRF of URB handles per input vertex, push constants
 const char* Isel::gs_prologue() {
-    if (g.verx10 < 70) return "no geometry shaders on Gfx6 yet";
     if (!o.prev_vue) return "geometry shader without a vertex layout";
+    if (g.verx10 < 70) return gs6_prologue();
     if (g.vec4_dispatch) return gs_vec4_prologue();
     const uint32_t nv = S::gs_prim_vertices(m.gs_in);
     uint32_t next = 2;
@@ -85,11 +85,16 @@ uint32_t Isel::gs_slot(const S::Io& io) const {
 }
 
 // g0 header with the URB handles, the primitive id, push constants, then the slots of every input vertex: a GRF each with
-// the vec4 of two primitives, or two to a GRF for a single one
+// the vec4 of two primitives, or two to a GRF for a single one, which two invocations share
 const char* Isel::gs_vec4_prologue() {
-    if (m.gs_invocations > 1) return "geometry shader invocations";
     uint32_t next = 1, last = 0;
     for (size_t i = 0; i < m.inputs.size(); ++i) {
+        if (m.inputs[i].sem == S::Sem::kInvocationId) { // bits 31:27 of the two URB handles
+            const Opnd id = vtmp(Type::kUD);
+            emit(Op::kShr, id, Opnd{region(grf(0, Type::kUD), 1, 4, 0), kNoV}, imm(27, Type::kUD));
+            for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = id;
+            continue;
+        }
         if (m.inputs[i].sem != S::Sem::kPrimitiveId) {
             const uint32_t s = gs_slot(m.inputs[i]);
             if (s != kNoV && s > last) last = s;
@@ -97,10 +102,10 @@ const char* Isel::gs_vec4_prologue() {
         }
         if (!p.gs_prim_id) p.gs_prim_id = true, ++next;
         const Opnd id = vtmp(Type::kUD);
-        emit(Op::kMov, id, Opnd{region(grf(1, Type::kUD), 4, 4, 0), kNoV});
+        emit(Op::kMov, id, Opnd{m.gs_invocations > 1 ? scalar(grf(1, Type::kUD)) : region(grf(1, Type::kUD), 4, 4, 0), kNoV});
         for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = id;
     }
-    p.gs_dual = !o.gs_single;
+    p.gs_dual = !o.gs_single && m.gs_invocations == 1;
     p.urb_read_regs = last / 2 + 1;
     p.grf_start = push_base = next;
     gs.vertices = next + p.push_regs;

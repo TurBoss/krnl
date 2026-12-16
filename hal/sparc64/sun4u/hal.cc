@@ -27,6 +27,7 @@ constexpr uint64_t kUartBase    = kSabrePciIo + 0x3F8ULL;
 constexpr uint64_t kSparcTickHz = 100'000'000ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000000010000000ULL;
+constexpr hal::IrqId kConsoleIrq = 1;
 constexpr size_t   kUserVirtSize = 4u * 1024u * 1024u; // 4 MiB (512 x 8 KiB pages)
 constexpr size_t   kPageSize     = 8192u;
 constexpr size_t   kUserMaxPages = kUserVirtSize / kPageSize;
@@ -326,6 +327,13 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     return true;
 }
 
+bool user_writable(hal::VirtAddr va) {
+    const uint64_t* table = current_tte();
+    if (!table || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    constexpr uint64_t kWant = (1ULL << 63) | (1ULL << 1); // V | W
+    return (table[(va - kUserVirtBase) >> 13] & kWant) == kWant;
+}
+
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx);
     *f = TrapFrame64{};
@@ -379,25 +387,77 @@ void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) {} }
 [[noreturn]] void cpu_idle() { halt(); }
 
+void timer_interrupt() {
+    // Clear pending %tick_cmpr softint (bit 0 of CLEAR_SOFTINT = %asr21) and disarm %tick_cmpr
+    asm volatile("wr %0, 0, %%tick_cmpr\n wr %%g0, 1, %%asr21" : : "r"(1ULL << 63));
+    // The UART has no routed interrupt here.
+    if (g_callbacks && g_callbacks->on_irq && (phys_io_r8(kUartBase + 5u) & 1u)) g_callbacks->on_irq(kConsoleIrq);
+    if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+}
+
+// UltraSPARC II has no instruction to wait: polls for the softint of the timer with interrupts masked.
+void wait_for_interrupt() {
+    constexpr uint64_t kTickInt = 1u;
+    uint64_t pending = 0;
+    while ((pending & kTickInt) == 0) asm volatile("rd %%asr22, %0" : "=r"(pending));
+    timer_interrupt();
+}
+
 [[noreturn]] void shutdown() {
-    // QEMU sun4u EBus power-management register (auxio/power at Sabre PCI I/O + 0x7240)
-    phys_io_w8(0x1FE02007240ULL, 0x01u);
-    // Fallback: QEMU sun4u SuperIO / EBus power-off at 0x1FE00007240
-    phys_io_w8(0x1FE00007240ULL, 0x01u);
+    // Power register of the EBus in PCI I/O space: bit 24, as one 32-bit big-endian write.
+    phys_io_w32_le(0x1FE02007240ULL, 1u);
     halt();
 }
 
 } // namespace
 
+// Register windows of the user, taken off the CPU by the kernel entry (SPILL_64_SAVE).
+struct UserWindows {
+    uint64_t count;
+    struct {
+        uint64_t regs[16]; // %l0..%l7, %i0..%i7
+        uint64_t sp;
+    } w[8];
+};
+extern "C" {
+UserWindows hal_user_windows;
+}
+
+// Stores the windows on the stack of the running task, which may need its pages first. Afterwards g_current_task
+// is another one if the task could not go on.
+void store_user_windows() {
+    const uint64_t count = hal_user_windows.count;
+    hal_user_windows.count = 0;
+    const TrapFrame64* const task = g_current_task;
+    for (uint64_t k = 0; k < count && g_current_task == task; ++k) {
+        const auto& w = hal_user_windows.w[k];
+        const uint64_t va = w.sp + 2047u;
+        while (!copy_to_user(va, w.regs, sizeof(w.regs))) {
+            // The page that is not writable: the first one, or the second of a window that crosses into it.
+            const uint64_t at = user_writable(va) ? va + sizeof(w.regs) - 8u : va;
+            if (g_callbacks && g_callbacks->on_user_fault) g_callbacks->on_user_fault(0x6C, g_current_task->tpc, at & ~0x1FFFULL);
+            if (g_current_task != task) break;
+        }
+    }
+}
+
 extern "C" void hal_trap_handler(TrapFrame64* frame) {
     const bool from_user = (frame->tstate & (0x04ULL << 8)) == 0; // PSTATE.PRIV == 0
-    if (from_user && g_current_task) *g_current_task = *frame;
+    if (from_user && g_current_task) {
+        *g_current_task = *frame;
+        const TrapFrame64* const task = g_current_task;
+        store_user_windows();
+        // It is gone, or the store has resolved the fault of a save.
+        if (g_current_task != task || ((frame->tt == 0x6C || frame->tt == 0x68) && user_writable(frame->sfar))) {
+            if (!g_current_task) halt();
+            *frame = *g_current_task;
+            return;
+        }
+    }
     TrapFrame64* caller = from_user ? g_current_task : nullptr;
 
     if (frame->tt == 0x4E) { // PIL 14: %tick_cmpr timer interrupt
-        // Clear pending %tick_cmpr softint (bit 0 of CLEAR_SOFTINT = %asr21) and disarm %tick_cmpr
-        asm volatile("wr %0, 0, %%tick_cmpr\n wr %%g0, 1, %%asr21" : : "r"(1ULL << 63));
-        if (from_user && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        timer_interrupt();
         if (from_user && g_current_task) *frame = *g_current_task;
         return;
     }
@@ -424,13 +484,6 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
     }
 
     if (!from_user) {
-        if ((frame->tt == 0x6C || frame->tt == 0x68) && g_callbacks && g_callbacks->on_user_fault &&
-            (frame->sfar & ~0x1FFFULL) >= kUserVirtBase &&
-            (frame->sfar & ~0x1FFFULL) < kUserVirtBase + kUserVirtSize) {
-            // CoW or demand-stack-growth fault triggered while spilling a user window onto the user stack.
-            g_callbacks->on_user_fault(frame->tt, frame->tpc, frame->sfar & ~0x1FFFULL);
-            return;
-        }
         console_write("[sparc64] KERNEL TRAP tt=0x", 27);
         const char* hex = "0123456789abcdef";
         for (int s = 12; s >= 0; s -= 4) console_putc(hex[(frame->tt >> s) & 0xF]);
@@ -503,6 +556,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .shutdown = shutdown,
         .reboot = shutdown,
         .aspace_query_page = aspace_query_page,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     const hal::BootInfo boot{
@@ -519,9 +573,10 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = 1,
+        .idle_ticks = true,
         .console_kind = 1, // kConsole16550Mmio (Sabre PCI I/O COM1 UART)
         .console_io_port = 0,
-        .console_irq = 0,
+        .console_irq = kConsoleIrq,
         .reserved_pad = 0,
         .console_phys = kUartBase,
         .blk_mmio_phys = 0,

@@ -1708,6 +1708,10 @@ bool stage_map(Device& d) {
     }
     *st.report = 0;
     st.report_seq = 0;
+    st.slots.clear();
+    for (uint32_t o = 0; o + Staging::kSlotBytes <= st.bytes; o += Staging::kSlotBytes)
+        if (!st.slots.push({st.cpu + o, o, 0})) return (st.bytes = 0), (st.mapped = false);
+    st.next_slot = 0, st.sys_end = st.bytes + Staging::kReportBytes;
     d.log("stage: DMA staging bytes ", st.bytes, " at phys ", st.phys);
     return true;
 }
@@ -1722,15 +1726,17 @@ uint32_t stage_fence(Device& d, bool drain = false) {
     Staging& st = d.stage;
     Pb pb(d, 9);
     if (!pb.ok()) return 0;
-    const uint64_t va = kVmSysBase + st.bytes;
+    const uint64_t va = kVmSysBase + st.bytes; // the report page
     if (!++st.report_seq) st.report_seq = 1;
     if (drain) pb.mthd(k2d, mSerialize, 0), pb.mthd(k3d, mSerialize, 0);
     pb.mthd(k3d, mQueryAddress, hi(va), lo(va), st.report_seq, 0x1000f010u); // SHORT | UNIT_CROP | UNK4
     return st.report_seq;
 }
 
+bool report_done(Device& d, uint32_t seq) { return static_cast<int32_t>(abi::le32_to_cpu(*stage_report(d)) - seq) >= 0; }
+
 bool report_wait(Device& d, uint32_t seq) {
-    auto done = [&] { return static_cast<int32_t>(abi::le32_to_cpu(*stage_report(d)) - seq) >= 0; };
+    auto done = [&] { return report_done(d, seq); };
     if (done()) return true;
     ++d.stage.stats.waits;
     push_kick(d);
@@ -1749,23 +1755,84 @@ bool slot_wait(Device& d, uint32_t& seq) {
 
 } // namespace
 
-bool stage_slot(Device& d, uint32_t& off) {
+namespace {
+
+// Another DMA allocation of free slots, used next in the ring
+bool stage_grow(Device& d) {
     Staging& st = d.stage;
-    off = st.next_slot * (st.bytes / Staging::kSlots);
-    return slot_wait(d, st.slot_seq[st.next_slot]);
+    uint64_t pa;
+    uintptr_t va;
+    if (st.grow_off || !st.chunks.reserve(st.chunks.size() + 1) || !d.sys.dma_alloc_any(Staging::kChunkBytes, pa, va))
+        return !(st.grow_off = true);
+    if (!vm_map_sys(d, st.sys_end, pa, Staging::kChunkBytes)) {
+        (void)d.sys.dma_free(va, Staging::kChunkBytes);
+        return !(st.grow_off = true);
+    }
+    const size_t n = Staging::kChunkBytes / Staging::kSlotBytes, at = st.next_slot;
+    if (!st.slots.resize(st.slots.size() + n)) {
+        vm_unmap_sys(d, st.sys_end, Staging::kChunkBytes);
+        (void)d.sys.dma_free(va, Staging::kChunkBytes);
+        return !(st.grow_off = true);
+    }
+    for (size_t i = st.slots.size() - 1; i >= at + n; --i) st.slots[i] = st.slots[i - n];
+    for (size_t i = 0; i < n; ++i)
+        st.slots[at + i] = {reinterpret_cast<volatile uint8_t*>(va) + i * Staging::kSlotBytes,
+                            static_cast<uint32_t>(st.sys_end + i * Staging::kSlotBytes), 0};
+    (void)st.chunks.push(va);
+    st.sys_end += Staging::kChunkBytes;
+    ++st.stats.grown;
+    return true;
 }
 
-bool stage_used(Device& d) {
+} // namespace
+
+// Gives the grown allocations back once every staged copy passed and the GPU did not lag for kShrinkNs
+void stage_shrink(Device& d) {
     Staging& st = d.stage;
-    if (!(st.slot_seq[st.next_slot] = stage_fence(d))) return false;
+    if (!st.chunks.size() || !report_done(d, st.report_seq) || d.mmio.ns() - st.lag_ns < Staging::kShrinkNs) return;
+    const uint32_t base = st.bytes + Staging::kReportBytes;
+    vm_unmap_sys(d, base, st.sys_end - base);
+    for (uintptr_t va : st.chunks) (void)d.sys.dma_free(va, Staging::kChunkBytes);
+    st.chunks.clear();
+    size_t kept = 0;
+    for (size_t i = 0; i < st.slots.size(); ++i)
+        if (st.slots[i].off < base) st.slots[kept++] = st.slots[i];
+    (void)st.slots.resize(kept);
+    st.next_slot = 0, st.sys_end = base, st.burst = 0, st.grow_off = false;
+    ++st.stats.shrunk;
+}
+
+bool stage_slot(Device& d, uint32_t& off, uint8_t*& cpu) {
+    Staging& st = d.stage;
+    // The burst restarts once the GPU caught up with every staged copy; a slot still in use while the burst exceeds
+    // the staging means the GPU lags, more slots let the CPU go on
+    if (report_done(d, st.report_seq)) {
+        st.burst = 0;
+        stage_shrink(d);
+    } else if (st.chunks.size()) {
+        st.lag_ns = d.mmio.ns();
+    }
+    Staging::Slot* s = &st.slots[st.next_slot];
+    if (s->seq && !report_done(d, s->seq) && st.burst >= st.slots.size() * uint64_t{Staging::kSlotBytes} && stage_grow(d)) {
+        s = &st.slots[st.next_slot];
+        st.lag_ns = d.mmio.ns();
+    }
+    off = s->off, cpu = const_cast<uint8_t*>(s->cpu);
+    return slot_wait(d, s->seq);
+}
+
+bool stage_used(Device& d, uint32_t bytes) {
+    Staging& st = d.stage;
+    if (!(st.slots[st.next_slot].seq = stage_fence(d))) return false;
     push_kick(d);
-    st.next_slot = (st.next_slot + 1) % Staging::kSlots;
+    st.burst += bytes;
+    st.next_slot = static_cast<uint32_t>((st.next_slot + 1) % st.slots.size());
     return true;
 }
 
 bool stage_drain(Device& d) {
-    for (uint32_t& s : d.stage.slot_seq)
-        if (!slot_wait(d, s)) return false;
+    for (Staging::Slot& s : d.stage.slots)
+        if (!slot_wait(d, s.seq)) return false;
     return true;
 }
 
@@ -2359,6 +2426,8 @@ void stage_stats(Device& d) {
         d.log("stage:  bar1 ", s.bar1, " staged ", s.staged);
         d.log("stage:  staged bytes ", s.staged_bytes, " tex ", s.tex);
         d.log("stage:  slot waits ", s.waits, " pgraph idle waits ", s.idle_waits);
+        if (s.grown) d.log("stage:  grown by ", s.grown, " allocations, slots ", d.stage.slots.size());
+        if (s.shrunk) d.log("stage:  shrunk ", s.shrunk, " times");
     }
     s = {};
 }
@@ -2366,6 +2435,7 @@ void stage_stats(Device& d) {
 bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
     stage_stats(d);
+    stage_shrink(d);
     batch_flush(d);
     uint64_t sv;
     if (!to_vram(d, off, d.base.fb_bytes, sv)) return false;
@@ -2416,6 +2486,28 @@ void hw_vram_free(FbDev* self, uint32_t vram_off, uint64_t bytes) {
     drop_range(d, a.mips, &TexMip::mem, vram, bytes, [](const TexMip& m) { return m.span; });
 }
 
+// Tokens for retiring BO ranges: a staging report after 2D and 3D serialize, written once the engines finished
+// the queued work (a channel fence passes when PFIFO handed it on); 0 without staging
+uint64_t hw_fence(FbDev* self) {
+    Device& d = dev(self);
+    batch_flush(d);
+    if (!stage_map(d)) return 0;
+    const uint32_t seq = stage_fence(d, true);
+    if (seq) push_kick(d);
+    return seq;
+}
+
+bool hw_fence_passed(FbDev* self, uint64_t token) { return report_done(dev(self), static_cast<uint32_t>(token)); }
+
+// Waits for the queued work without hw_wait_idle's write-back of every active copy: only copies of the freed
+// range go, unresolved, and the rest keep rendering
+void hw_vram_retire(FbDev* self, uint32_t vram_off, uint64_t bytes) {
+    Device& d = dev(self);
+    batch_flush(d);
+    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    hw_vram_free(self, vram_off, bytes);
+}
+
 } // namespace
 
 void accel3d_hook_scanout(Device& d) {
@@ -2446,6 +2538,9 @@ void accel3d_lost(Device& d) {
     b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
     b.hw_flush = nullptr;
     b.hw_vram_free = nullptr;
+    b.hw_vram_retire = nullptr;
+    b.hw_fence = nullptr;
+    b.hw_fence_passed = nullptr;
     b.hw_sync_read = nullptr;
     b.hw_read_rect = nullptr;
     b.hw_upload_tex = nullptr;
@@ -2470,6 +2565,7 @@ void accel3d_lost(Device& d) {
     b.pipe_draw_supported = nullptr;
     b.pipe_clear = nullptr;
     b.pipe_write = nullptr;
+    b.hw_vram_clear = nullptr;
     b.pipe_copy = nullptr;
     b.pipe_blit = nullptr;
     b.pipe_tex_size = nullptr;
@@ -2495,6 +2591,9 @@ void accel3d_hook(Device& d) {
     b.hw_flush = hw_flush;
     b.hw_wait_idle = hw_wait_idle;
     b.hw_vram_free = hw_vram_free;
+    b.hw_vram_retire = hw_vram_retire;
+    b.hw_fence = hw_fence;
+    b.hw_fence_passed = hw_fence_passed;
     b.hw_sync_read = hw_sync_read;
     b.hw_read_rect = hw_read_rect;
     b.hw_upload_tex = hw_upload_tex;

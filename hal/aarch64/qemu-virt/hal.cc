@@ -11,12 +11,14 @@
 #include "../../common/fdt_cpus.h"
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
+#include "../../common/psci.h"
 
 extern "C" {
 
 extern char _kernel_end[];
 void hal_vectors();
 void hal_secondary_start();
+int64_t hal_psci_suspend(uint64_t function, uint64_t state, void* context, bool smc);
 [[noreturn]] void hal_enter_user_mode_asm(const void* frame);
 }
 
@@ -51,11 +53,13 @@ struct alignas(64) Cpu {
     hal::TaskContext* ctx;
     hal::arm::GicCpu gic;
     hal::CpuTopology topo;
+    alignas(64) uint64_t suspend[24]; // registers over a power-down, see hal_psci_suspend
     void (*entry)(hal::CpuId);
     alignas(16) uint8_t stack[16384]; // secondary CPUs only, the boot CPU keeps its boot stack
 };
 static_assert(__builtin_offsetof(Cpu, stack_top) == 0);
 hal::PerCpu<Cpu> g_cpu;
+hal::psci::Psci g_psci;
 
 void init_cpu_record(Cpu& c, uint32_t id, uint64_t hw_id) {
     c.stack_top = reinterpret_cast<uint64_t>(&c.stack[sizeof(c.stack)]);
@@ -782,12 +786,8 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     c.entry = entry;
     // The new CPU reads the record's first line before its caches are on.
     asm volatile("dc cvac, %0; dsb sy" : : "r"(&c) : "memory");
-    register uint64_t x0 asm("x0") = 0xC4000003ULL; // PSCI CPU_ON
-    register uint64_t x1 asm("x1") = c.hw_id;
-    register uint64_t x2 asm("x2") = reinterpret_cast<uint64_t>(&hal_secondary_start);
-    register uint64_t x3 asm("x3") = reinterpret_cast<uint64_t>(&c);
-    asm volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "memory");
-    return x0 == 0 ? nullptr : "refused by PSCI CPU_ON";
+    const int64_t rc = g_psci.call(hal::psci::kCpuOn, c.hw_id, reinterpret_cast<uint64_t>(&hal_secondary_start), reinterpret_cast<uint64_t>(&c));
+    return rc == 0 ? nullptr : "refused by PSCI CPU_ON";
 }
 
 void ipi_send(hal::CpuId target_cpu) {
@@ -806,9 +806,38 @@ void wait_for_interrupt() {
     asm volatile("dsb sy; wfi; msr daifclr, #2; isb; msr daifset, #2; isb" ::: "memory");
 }
 
+bool idle_state(uint32_t idx, hal::IdleState* out) {
+    if (idx >= g_psci.count()) return false;
+    *out = g_psci[idx].info;
+    return true;
+}
+
+// Comes back with the registers hal_psci_suspend does not keep set up again.
+int64_t suspend_powered_down(uint32_t param) {
+    Cpu& me = this_cpu();
+    uint64_t cval, ctl;
+    asm volatile("mrs %0, cntp_cval_el0; mrs %1, cntp_ctl_el0" : "=r"(cval), "=r"(ctl));
+    ctx_store(me.ctx);
+    const int64_t rc = hal_psci_suspend(hal::psci::kCpuSuspend, param, me.suspend, g_psci.smc);
+    asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(cval), "r"(ctl & 1u));
+    (void)g_gic.init_cpu(me.gic, kLocalIrqs);
+    ctx_load(me.ctx);
+    return rc;
+}
+
+void idle_enter(uint32_t idx, const volatile uint32_t*) {
+    const hal::psci::State& s = g_psci[idx];
+    int64_t rc = -1;
+    if (idx) {
+        asm volatile("dsb sy" ::: "memory");
+        rc = s.power_down ? suspend_powered_down(s.param) : g_psci.call(hal::psci::kCpuSuspend, s.param);
+    }
+    if (rc != 0) wait_for_interrupt(); // also when the firmware refuses the state
+    else asm volatile("msr daifclr, #2; isb; msr daifset, #2; isb" ::: "memory");
+}
+
 [[noreturn]] void shutdown() {
-    register uint64_t x0 asm("x0") = 0x84000008ULL;
-    asm volatile("hvc #0" : "+r"(x0) :: "memory");
+    (void)g_psci.call(hal::psci::kSystemOff);
     halt();
 }
 
@@ -825,12 +854,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
         if (irq == kTimerIrq) {
             // Finish the level-triggered IRQ before the scheduler can go idle.
             asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
-        } else if (irq != kIpiSgi && irq < 1020 && g_callbacks && g_callbacks->on_irq) {
+        } else if (irq != kIpiSgi && irq < 1020) {
             // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
             g_gic.mask(irq, me.gic);
-            g_callbacks->on_irq(irq);
         }
+        // The callbacks may switch to another task, so the interrupt ends here.
         if (irq < hal::arm::Gic::kSpurious) g_gic.eoi(iar);
+        if (irq != kTimerIrq && irq != kIpiSgi && irq < 1020 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
             g_callbacks->on_ipi(me.id);
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
@@ -899,6 +929,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     discover_dtb_memory(dtb_addr);
     if (hal::fdt::FdtView fdt; hal::fdt::FdtView::parse(dtb_addr, fdt)) g_mem.reserve(dtb_addr, fdt.header().totalsize);
     map_ram();
+    if (hal::fdt::FdtView fdt; hal::fdt::FdtView::parse(dtb_addr, fdt)) g_psci.init(fdt, g_mem, g_ram_end);
     init_cpu_records(dtb_addr);
     (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
     g_gic.init_distributor(g_cpu[0].gic);
@@ -949,6 +980,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
             return static_cast<uint64_t>(*reinterpret_cast<volatile uint32_t*>(0x09010000ULL));
         },
         .wait_for_interrupt = wait_for_interrupt,
+        .idle_state = idle_state,
+        .idle_enter = idle_enter,
         .cpu_topology = cpu_topology,
     };
 
