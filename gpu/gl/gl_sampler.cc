@@ -23,12 +23,6 @@ GlSampler* find_sampler(GLuint name) {
     return name && name <= g.samplers.count && g.samplers[name - 1u].allocated ? &g.samplers[name - 1u] : nullptr;
 }
 
-uint32_t sampler_units() {
-    GLint n = 0;
-    glsl_get_integer(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &n);
-    return static_cast<uint32_t>(n) < kMaxTexUnits ? static_cast<uint32_t>(n) : kMaxTexUnits;
-}
-
 // Number of values of a sampler parameter, 0 for other names
 uint32_t sampler_values(GLenum pname) {
     float v[4];
@@ -96,13 +90,13 @@ void tex_storage(uint32_t k, bool proxy, GLsizei levels, GLenum ifmt, GLsizei w,
     GlContext& g = ctx();
     if (!g.glsl) return set_err(GL_INVALID_OPERATION);
     if (!sized_format(ifmt) || ifmt_removed(ifmt)) return set_err(GL_INVALID_ENUM);
-    if (k >= kTgtFixed && !max_tex_layers()) return set_err(GL_INVALID_ENUM);
+    if (!tgt_ok(k)) return set_err(GL_INVALID_ENUM);
     if (levels < 1 || w < 1 || h < 1 || d < 1) return set_err(GL_INVALID_VALUE);
     const uint32_t id = g.tex_units[g.active_tex_unit].bound[k];
     GlTexture* t = proxy ? nullptr : id < kDefTex ? ensure_tex(g, id) : nullptr;
     if (!proxy && (!t || t->immutable)) return set_err(GL_INVALID_OPERATION);
     // Layers do not count for the chain
-    const GLsizei mh = k == kTgt1DArray ? 1 : h, md = k == kTgt2DArray ? 1 : d;
+    const GLsizei mh = k == kTgt1DArray ? 1 : h, md = tgt_depth_layers(k) ? 1 : d;
     const uint32_t top = static_cast<uint32_t>(w > mh ? (w > md ? w : md) : mh > md ? mh : md);
     GLsizei full = 1;
     while (k != kTgtRect && top >> full) ++full;
@@ -119,10 +113,10 @@ void tex_storage(uint32_t k, bool proxy, GLsizei levels, GLenum ifmt, GLsizei w,
     const ErrScope err;
     auto dim = [](GLsizei v, GLsizei l) { return v >> l ? v >> l : 1; };
     for (GLsizei l = 0; l < levels && err.ok(); ++l) {
-        const GLsizei lw = dim(w, l), lh = k == kTgt1DArray ? h : dim(h, l), ld = k == kTgt2DArray ? d : dim(d, l);
+        const GLsizei lw = dim(w, l), lh = k == kTgt1DArray ? h : dim(h, l), ld = tgt_depth_layers(k) ? d : dim(d, l);
         switch (k) {
         case kTgt1D: case kTgt2D: tex_image_12(tgt_enum(k), l, f, lw, lh, 0, format, type, nullptr); break;
-        case kTgt3D: case kTgt2DArray: glTexImage3D(tgt_enum(k), l, f, lw, lh, ld, 0, format, type, nullptr); break;
+        case kTgt3D: case kTgt2DArray: case kTgtCubeArray: glTexImage3D(tgt_enum(k), l, f, lw, lh, ld, 0, format, type, nullptr); break;
         case kTgtRect: case kTgt1DArray: glTexImage2D(tgt_enum(k), l, f, lw, lh, 0, format, type, nullptr); break;
         default:
             for (uint32_t i = 0; i < kCubeFaces; ++i)
@@ -243,7 +237,7 @@ GLboolean glIsSampler(GLuint sampler) {
 void glBindSampler(GLuint unit, GLuint sampler) {
     if (gl_compile([=] { glBindSampler(unit, sampler); })) return;
     if (begin_reject()) return;
-    if (unit >= sampler_units()) return set_err(GL_INVALID_VALUE);
+    if (unit >= image_units()) return set_err(GL_INVALID_VALUE);
     if (sampler && !find_sampler(sampler)) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     state_changed(kSgTexObj);
@@ -300,9 +294,9 @@ void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsize
 
 void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth) {
     if (begin_reject()) return;
-    const bool proxy = target == GL_PROXY_TEXTURE_3D || target == GL_PROXY_TEXTURE_2D_ARRAY;
+    const bool proxy = target == GL_PROXY_TEXTURE_3D || target == GL_PROXY_TEXTURE_2D_ARRAY || target == GL_PROXY_TEXTURE_CUBE_MAP_ARRAY;
     const uint32_t k = proxy ? proxy_tgt(target) : tex_tgt(target);
-    if (k != kTgt3D && k != kTgt2DArray) return set_err(GL_INVALID_ENUM);
+    if (k != kTgt3D && !tgt_depth_layers(k)) return set_err(GL_INVALID_ENUM);
     tex_storage(k, proxy, levels, internalformat, width, height, depth);
 }
 

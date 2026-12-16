@@ -83,6 +83,7 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
 
 // Appends the 16 pixel version of a fragment program, which shares all other state with the 8 pixel one.
 static const char* add_simd16(const gpu::shader::Module& m, const CgOptions& o, Program& p) {
+    if (p.dual_source) return nullptr;
     CgOptions opt = o;
     opt.max_push_regs = p.push_regs;
     Program w;

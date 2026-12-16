@@ -1274,11 +1274,17 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     }
     case GpuCmdOp::kPipeSetBlend: {
         if (!need(10) || arg(1) >= pipe::kMaxTargets) return abi::kErrInval;
-        constexpr uint32_t kFactors = static_cast<uint32_t>(abi::PipeBlendFactor::kSrcAlphaSaturate);
+        constexpr uint32_t kFactors = static_cast<uint32_t>(abi::PipeBlendFactor::kOneMinusSrc1Alpha);
         constexpr uint32_t kEqs = static_cast<uint32_t>(abi::PipeBlendEq::kMax);
         if (arg(3) > kFactors || arg(4) > kFactors || arg(6) > kFactors || arg(7) > kFactors || arg(5) > kEqs ||
             arg(8) > kEqs)
             return abi::kErrInval;
+        constexpr uint32_t kSrc1 = static_cast<uint32_t>(abi::PipeBlendFactor::kSrc1Color);
+        if (arg(3) >= kSrc1 || arg(4) >= kSrc1 || arg(6) >= kSrc1 || arg(7) >= kSrc1) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if (!(caps.features & abi::kPipeFeatDualSrc)) return abi::kErrInval;
+        }
         pipe::Blend& b = st.blend[arg(1)];
         b.enable = arg(2) != 0;
         b.src_rgb = static_cast<abi::PipeBlendFactor>(arg(3)), b.dst_rgb = static_cast<abi::PipeBlendFactor>(arg(4));
@@ -1328,6 +1334,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         r.offset_clamp = finite(argf(7)) ? argf(7) : 0.0f;
         r.point_size = clampf(argf(8), 0.125f, 2048.0f), r.line_width = clampf(argf(9), 0.125f, 64.0f);
         r.clip_mask = arg(10) & 0xff;
+        r.coord_row = need(12) && arg(11) <= 1u << 16 ? arg(11) : abi::kPipeNone;
         st.dirty |= pipe::kDirtyRaster;
         return 0;
     }

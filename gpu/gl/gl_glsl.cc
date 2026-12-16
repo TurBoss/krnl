@@ -26,7 +26,6 @@ using gpu::Vec;
 constexpr GLenum kGlClampToBorder = 0x812Du;
 constexpr uint32_t kMaxAttribs = gpu::pipe::kMaxAttribs;
 constexpr uint32_t kMaxUnits = gpu::pipe::kMaxUnits;
-constexpr uint32_t kLocShift = 13; // location = uniform << kLocShift | array element
 
 inline uint32_t fbits(float f) { return __builtin_bit_cast(uint32_t, f); }
 
@@ -49,13 +48,14 @@ struct FsVariant {
     uint32_t af, coords, faces, clamp, flat, up, id;
 };
 
+constexpr uint32_t kFragIndex1 = 1u << 31;
 struct ProgObj {
     bool del = false, linked = false, validated = false;
     bool exec = false; // executables of the last successful link (kept in use across a failed relink)
     Vec<GLuint> attached;
     Vec<char> bind_names;
     Vec<uint32_t> bind_off, bind_loc;
-    Vec<uint32_t> frag_off, frag_loc; // glBindFragDataLocation, names in bind_names
+    Vec<uint32_t> frag_off, frag_loc; // glBindFragDataLocation, names in bind_names; kFragIndex1 for index 1
     Vec<char> cap_names;              // glTransformFeedbackVaryings, used by the next link
     Vec<uint32_t> cap_off;
     bool cap_separate = false;
@@ -818,7 +818,8 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
         frag_color(g, g.fog_color, out);
     } else if (kind > kBiFog) {
         const float span = g.fog_end - g.fog_start;
-        const float v[4] = {g.fog_density, g.fog_start, g.fog_end, span != 0.0f ? 1.0f / span : 0.0f};
+        // An empty range scales by the largest float: as infinity, but 0 times it is not a NaN
+        const float v[4] = {g.fog_density, g.fog_start, g.fog_end, span != 0.0f ? 1.0f / span : __FLT_MAX__};
         out[0] = v[kind - kBiFog - 1];
     }
     return 1;
@@ -1326,7 +1327,7 @@ void link_program(ProgObj& p) {
     }
     Vec<sl::AttribBinding> binds, frag;
     for (size_t i = 0; i < p.bind_off.size(); ++i) binds.push({p.bind_names.data() + p.bind_off[i], p.bind_loc[i]});
-    for (size_t i = 0; i < p.frag_off.size(); ++i) frag.push({p.bind_names.data() + p.frag_off[i], p.frag_loc[i]});
+    for (size_t i = 0; i < p.frag_off.size(); ++i) frag.push({p.bind_names.data() + p.frag_off[i], p.frag_loc[i] & ~kFragIndex1, p.frag_loc[i] >> 31});
     Vec<const char*> names;
     for (uint32_t off : p.cap_off) names.push(p.cap_names.data() + off);
     const sl::Capture cap{names.data(), static_cast<uint32_t>(names.size()), p.cap_separate,
@@ -1390,6 +1391,7 @@ bool is_sampler_type(sl::GlType t) {
     return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRectShadow) ||
            (t >= sl::GlType::kSampler1DArray && t <= sl::GlType::kSamplerCubeShadow) ||
            (t >= sl::GlType::kISampler1D && t <= sl::GlType::kUSamplerBuffer) ||
+           (t >= sl::GlType::kSamplerCubeArray && t <= sl::GlType::kUSamplerCubeArray) ||
            (t >= sl::GlType::kSampler2DMS && t <= sl::GlType::kUSampler2DMSArray);
 }
 bool is_mat_type(sl::GlType t) {
@@ -1402,13 +1404,12 @@ const sl::Uniform* uniform_at(GLint loc, ProgObj*& p, uint32_t& elem) {
     p = st ? st->cur : nullptr;
     if (!p || !p->exec) { set_err(GL_INVALID_OPERATION); return nullptr; }
     if (loc == -1) return nullptr;
-    const uint32_t u = static_cast<uint32_t>(loc) >> kLocShift;
-    elem = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
-    if (loc < 0 || u >= p->prg.uniforms.size() || elem >= p->prg.uniforms[u].array || p->prg.uniforms[u].block != sl::kNoSlot) {
-        set_err(GL_INVALID_OPERATION);
-        return nullptr;
-    }
-    return &p->prg.uniforms[u];
+    const sl::UniformLoc at = loc >= 0 && static_cast<uint32_t>(loc) < p->prg.locations.size() ? p->prg.locations[static_cast<uint32_t>(loc)]
+                                                                                                : sl::UniformLoc{};
+    if (at.uniform == sl::kInactiveUniform) return nullptr; // ignored without an error
+    if (at.uniform == sl::kNoSlot) return set_err(GL_INVALID_OPERATION), nullptr;
+    elem = at.element;
+    return &p->prg.uniforms[at.uniform];
 }
 
 // glUniform{n}{f,i,ui}[v]: values as f32, i32 or u32 bits per component
@@ -1430,7 +1431,7 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, GLenum 
     const auto* iv = static_cast<const int32_t*>(vals);
     if (samp) {
         for (uint32_t k = 0; k < cnt; ++k)
-            if (iv[k] < 0 || static_cast<uint32_t>(iv[k]) >= kMaxTexUnits) return set_err(GL_INVALID_VALUE);
+            if (iv[k] < 0 || static_cast<uint32_t>(iv[k]) >= image_units()) return set_err(GL_INVALID_VALUE);
         for (uint32_t k = 0; k < cnt; ++k)
             if (u->sampler + elem + k < p->units.size()) p->units[u->sampler + elem + k] = static_cast<uint8_t>(iv[k]);
         state_changed(kSgTex);
@@ -1490,11 +1491,13 @@ uint32_t type_bytes(GLenum t) {
     }
 }
 
+uint32_t elem_bytes(GLint size, GLenum type) { return attr_packed(type) ? 4u : static_cast<uint32_t>(size) * type_bytes(type); }
+
 bool make_src(const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, Src& s) {
     GlContext& g = ctx();
     const bool bgra = size == GL_BGRA;
     if (bgra) size = 4;
-    s = {nullptr, 0, 0, size, type, norm, stride ? static_cast<uint32_t>(stride) : size * type_bytes(type)};
+    s = {nullptr, 0, 0, size, type, norm, stride ? static_cast<uint32_t>(stride) : elem_bytes(size, type)};
     s.bgra = bgra;
     if (vbo) {
         const GlBuffer* buf = find_buf(g, vbo);
@@ -1593,6 +1596,12 @@ void read_elem(const Src& s, const uint8_t* p, float* out) {
         __builtin_memcpy(out + c, &v, 4);
     }
     if (s.integer) return;
+    if (attr_packed(s.type)) {
+        uint32_t v;
+        __builtin_memcpy(&v, p, 4);
+        for (uint32_t c = 0; c < n; ++c) out[c] = packed_comp(v, s.type, s.bgra && c < 3u ? 2u - c : c, s.norm);
+        return;
+    }
     for (uint32_t c = 0; c < n; ++c) out[c] = read_comp(p + (s.bgra && c < 3u ? 2u - c : c) * tb, s.type, s.norm);
 }
 
@@ -1725,6 +1734,10 @@ uint32_t blend_factor(GLenum f) {
     case GL_CONSTANT_ALPHA: r = B::kConstAlpha; break;
     case GL_ONE_MINUS_CONSTANT_ALPHA: r = B::kOneMinusConstAlpha; break;
     case GL_SRC_ALPHA_SATURATE: r = B::kSrcAlphaSaturate; break;
+    case GL_SRC1_COLOR: r = B::kSrc1Color; break;
+    case GL_ONE_MINUS_SRC1_COLOR: r = B::kOneMinusSrc1Color; break;
+    case GL_SRC1_ALPHA: r = B::kSrc1Alpha; break;
+    case GL_ONE_MINUS_SRC1_ALPHA: r = B::kOneMinusSrc1Alpha; break;
     default: break;
     }
     return static_cast<uint32_t>(r);
@@ -1900,19 +1913,27 @@ bool coord_upper_left() {
     return fp && fp->prg.ok && fp->prg.origin_upper_left;
 }
 
+// Target row the window coordinates count from: a window is the lower part of its buffers, attachments can be higher
+// than their framebuffer
+uint32_t coord_row(const GlContext& g, bool upper) {
+    if (!upper) return abi::kPipeNone;
+    const uint32_t rows = g.bound_fbo ? g.dfb.rows : g.win_h;
+    return draw_up(g) ? rows : active_fb_height(g) - rows;
+}
+
 // The pipe counts rows from the first one, which is GL row 0 in bottom-up targets only: what GL calls lower left is
 // the pipe's upper left there.
 void emit_raster() {
     GlContext& g = ctx();
     const bool upper = coord_upper_left(), up = draw_up(g);
-    uint32_t w[12];
+    uint32_t w[13];
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
     w[1] = fbits(g.vp.x), w[2] = fbits(up ? g.vp_gl_y : g.vp.y + g.vp.height);
     w[3] = fbits(g.vp.width), w[4] = fbits(up ? g.vp.height : -g.vp.height);
     w[5] = fbits(g.vp.min_depth), w[6] = fbits(g.vp.max_depth);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
 
-    hdr(w, GpuCmdOp::kPipeSetRaster, 11);
+    hdr(w, GpuCmdOp::kPipeSetRaster, 12);
     const bool prog_size = glsl_active() ? g.prog_point_size : S()->points && point_attenuated(g);
     w[1] = (g.front_ccw != up ? abi::kPipeRsFrontCcw : 0u) | (prog_size ? abi::kPipeRsProgPointSize : 0u) |
            (g.sprite_lower_left != up ? abi::kPipeRsPointSpriteLowerLeft : 0u) |
@@ -1945,7 +1966,8 @@ void emit_raster() {
     // min, then max: GL 2.1 equation 3.1 leaves the result undefined when the minimum is larger
     const float ps = g.point_size < g.point_size_min ? g.point_size_min : g.point_size;
     w[8] = fbits(ps > g.point_size_max ? g.point_size_max : ps), w[9] = fbits(lw), w[10] = g.clip_plane_mask;
-    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
+    w[11] = coord_row(g, upper);
+    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 12);
     uint32_t sw[35];
     hdr(sw, GpuCmdOp::kPipeSetStipple, 35);
     sw[1] = g.line_stipple_factor, sw[2] = g.line_stipple_pattern;
@@ -1993,6 +2015,7 @@ uint32_t swizzle(const GlTexture& t, bool scalar) {
 abi::PipeTexTarget pipe_target(GLenum target) {
     return target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D : target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
          : target == GL_TEXTURE_CUBE_MAP ? abi::PipeTexTarget::kCube
+         : target == GL_TEXTURE_CUBE_MAP_ARRAY ? abi::PipeTexTarget::kCubeArray
          : target == GL_TEXTURE_1D_ARRAY ? abi::PipeTexTarget::k1DArray
          : target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? abi::PipeTexTarget::k2DArray
          : target == GL_TEXTURE_RECTANGLE ? abi::PipeTexTarget::kRect : abi::PipeTexTarget::k2D;
@@ -2009,6 +2032,7 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     case T::kRect: case T::kShadowRect: return kTgtRect;
     case T::k1DArray: case T::kShadow1DArray: return kTgt1DArray;
     case T::k2DArray: case T::kShadow2DArray: return kTgt2DArray;
+    case T::kCubeArray: case T::kShadowCubeArray: return kTgtCubeArray;
     case T::k2DMS: return kTgt2DMS;
     case T::k2DMSArray: return kTgt2DMSArray;
     default: return kTgtCount;
@@ -2033,7 +2057,7 @@ uint32_t absent_tex(uint32_t k, bool shadow, gpu::shader::TexRet ret) {
     constexpr abi::PipeFmt kFmts[4] = {abi::PipeFmt::kB8G8R8A8Unorm, abi::PipeFmt::kZ24UnormS8Uint, abi::PipeFmt::kR8G8B8A8Sint,
                                        abi::PipeFmt::kR8G8B8A8Uint};
     r.fmt = static_cast<uint32_t>(kFmts[kind]);
-    r.width = r.height = r.levels = 1u, r.depth = k == kTgtCube ? kCubeFaces : 1u;
+    r.width = r.height = r.levels = 1u, r.depth = k == kTgtCube || k == kTgtCubeArray ? kCubeFaces : 1u;
     r.target = static_cast<uint32_t>(pipe_target(tgt_enum(k)));
     if (tgt_ms(k)) r.pitch = sample_count(1u);
     h = gem_create(r);
@@ -2122,7 +2146,7 @@ void emit_textures(const ProgObj& p) {
             for (int c = 0; c < 4; ++c)
                 w[14 + c] = fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
             // Faces of cube maps filter by themselves without GL_TEXTURE_CUBE_MAP_SEAMLESS
-            const bool faces = k == kTgtCube && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
+            const bool faces = (k == kTgtCube || k == kTgtCubeArray) && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
             if (faces) hdr(w, GpuCmdOp::kPipeSetSampler, 19), w[18] = abi::kPipeSamplerCubeFaces;
             emit(kKeySamp + s * kMaxUnits + at, w, faces ? 19u : 18u);
         }
@@ -2212,15 +2236,14 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             if (b.loc >= kMaxAttribs) return false;
             b.array = attr_source(b.loc, a.builtin, b.s, b.cur);
             if (!b.array) continue;
-            b.lo = b.s.divisor ? 0u : lo, b.n = b.s.divisor ? (st->instances - 1u) / b.s.divisor + 1u : nverts;
-            const uint64_t end = uint64_t{b.s.stride} * (uint64_t{b.lo} + b.n - 1u) + uint64_t{b.s.size < 1 ? 1u : static_cast<uint32_t>(b.s.size)} *
-                                 type_bytes(b.s.type);
+            b.lo = b.s.divisor ? g.base_instance : lo, b.n = b.s.divisor ? (st->instances - 1u) / b.s.divisor + 1u : nverts;
+            const uint64_t end = uint64_t{b.s.stride} * (uint64_t{b.lo} + b.n - 1u) + elem_bytes(b.s.size < 1 ? 1 : b.s.size, b.s.type);
             const GlBuffer* vb = b.s.vbo ? find_buf(g, b.s.vbo) : nullptr;
             if (b.s.size < 1 || b.s.size > 4 || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return false;
             b.fmt = direct_fmt(b.s);
             b.direct = b.s.vbo && b.fmt != abi::PipeFmt::kNone && !(b.s.off & 3u) && !(b.s.stride & 3u);
             // Streamed in the source format when the pipe fetches it, else converted to floats
-            const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type)
+            const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? elem_bytes(b.s.size, b.s.type)
                                                                : static_cast<uint32_t>(b.s.size) * 4u;
             if (!b.direct) stream_bytes += ((b.n + (b.s.divisor ? 0u : first)) * elem + 15u) & ~15u;
         }
@@ -2244,7 +2267,7 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             handle = mirror(b.s.vbo), off = b.s.off + (b.lo - pad) * b.s.stride, stride = b.s.stride;
             if (!handle) return false;
         } else if (fmt != abi::PipeFmt::kNone) {
-            const uint32_t elem = static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type);
+            const uint32_t elem = elem_bytes(b.s.size, b.s.type);
             glsl_buffer_sync(b.s.vbo);
             const uint8_t* src = b.s.cpu + size_t{b.lo} * b.s.stride;
             if (b.s.stride != elem || pad) {
@@ -2903,11 +2926,12 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     const bool up = draw_up(g);
     w[1] = fbits(0.0f), w[2] = fbits(up ? 0.0f : fh), w[3] = fbits(fw), w[4] = fbits(up ? fh : -fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
-    hdr(w, GpuCmdOp::kPipeSetRaster, 11);
+    hdr(w, GpuCmdOp::kPipeSetRaster, 12);
     w[1] = coord_upper_left() != up ? 0u : abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
     w[3] = w[4] = static_cast<uint32_t>(abi::PipePolyMode::kFill);
     w[5] = w[6] = w[7] = fbits(0.0f), w[8] = w[9] = fbits(1.0f), w[10] = 0;
-    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
+    w[11] = coord_row(ctx(), coord_upper_left());
+    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 12);
     emit_constants(p);
     // Fixed-function pixel programs sample the image next to the enabled texture units
     const uint32_t slot = pix_image_slot(p);
@@ -3025,6 +3049,7 @@ bool glsl_init() {
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     o.tex_offsets = caps.features & abi::kPipeFeatTexOffset;
     g.glsl = st;
+    o.texture_gather = gather_ok();
     if (tex_buffer_ok()) o.max_version = 140;
     if (o.max_version == 140 && (caps.features & abi::kPipeFeatGeometry)) {
         o.max_version = 150;
@@ -3032,9 +3057,9 @@ bool glsl_init() {
         o.max_geometry_texture_units = o.max_vertex_texture_units;
         o.max_combined_texture_units = lim(o.max_combined_texture_units + o.max_geometry_texture_units, kMaxTexUnits);
     }
-    o.texture_array = max_tex_layers() != 0u;
+    o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
-    o.max_draw_buffers = max_draw_buffers(g);
+    o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
@@ -3139,6 +3164,8 @@ GLenum glsl_draw_class(GLenum mode) {
     if (gs.gs_in != want || (mode >= GL_QUADS && mode <= GL_POLYGON)) return kNoDrawClass;
     return gs.gs_out == P::kPoints ? GL_POINTS : gs.gs_out == P::kLines ? GL_LINES : GL_TRIANGLES;
 }
+
+bool gather_ok() { return ctx().glsl && integer_ok() && ctx().pipe_caps.max_gather_comps; }
 
 GLint glsl_texel_offset_limit(GLenum pname) {
     return pname == GL_MIN_PROGRAM_TEXEL_OFFSET ? S()->opt.min_texel_offset : S()->opt.max_texel_offset;
@@ -5403,6 +5430,8 @@ bool glsl_clear(GLbitfield mask, bool force) {
     return true;
 }
 
+uint32_t image_units() { return S() ? S()->opt.max_combined_texture_units : 0u; }
+
 bool glsl_get_integer(GLenum pname, GLint* params) {
     GlContext& g = ctx();
     const GlslState* st = g.glsl;
@@ -5417,6 +5446,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_combined_texture_units); return true;
     case GL_MAX_VERTEX_UNIFORM_COMPONENTS:
     case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: *params = static_cast<GLint>(sl::stage_uniform_components(o)); return true;
+    case GL_MAX_UNIFORM_LOCATIONS: *params = static_cast<GLint>(o.max_uniform_locations); return true;
     case GL_MAX_VARYING_FLOATS: *params = static_cast<GLint>(o.max_varying_vec4s * 4u); return true;
     // GL_ARB_ES2_compatibility: vec4 counts, an online compiler and no binary formats
     case GL_MAX_VERTEX_UNIFORM_VECTORS:
@@ -5433,6 +5463,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
         return true;
     }
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
+    case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS: *params = static_cast<GLint>(max_dual_source(g)); return max_dual_source(g);
     case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
     case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = kMaxCapComps; return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = kMaxCapSepComps; return xfb_ok();
@@ -5742,13 +5773,16 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar* name) {
     bind_name(*p, p->bind_off, p->bind_loc, name, index);
 }
 
-void glBindFragDataLocation(GLuint prog, GLuint color, const GLchar* name) {
+void glBindFragDataLocation(GLuint prog, GLuint color, const GLchar* name) { glBindFragDataLocationIndexed(prog, color, 0, name); }
+
+void glBindFragDataLocationIndexed(GLuint prog, GLuint color, GLuint index, const GLchar* name) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p || !name) return;
-    if (color >= S()->opt.max_draw_buffers) return set_err(GL_INVALID_VALUE);
+    const sl::Options& o = S()->opt;
+    if (index > 1u || color >= (index ? o.max_dual_source_draw_buffers : o.max_draw_buffers)) return set_err(GL_INVALID_VALUE);
     if (name[0] == 'g' && name[1] == 'l' && name[2] == '_') return set_err(GL_INVALID_OPERATION);
-    bind_name(*p, p->frag_off, p->frag_loc, name, color);
+    bind_name(*p, p->frag_off, p->frag_loc, name, color | (index ? kFragIndex1 : 0u));
 }
 
 void glTransformFeedbackVaryings(GLuint prog, GLsizei count, const GLchar* const* names, GLenum mode) {
@@ -5780,13 +5814,25 @@ void glGetTransformFeedbackVarying(GLuint prog, GLuint index, GLsizei bufsize, G
     if (type) *type = static_cast<GLenum>(c.type);
 }
 
-GLint glGetFragDataLocation(GLuint prog, const GLchar* name) {
+namespace {
+GLint frag_output(GLuint prog, const GLchar* name, uint32_t& index) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), -1;
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
     if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
-    return sl::find_frag_output(p->prg, name, cstr_len(name));
+    return sl::find_frag_output(p->prg, name, cstr_len(name), &index);
+}
+} // namespace
+
+GLint glGetFragDataLocation(GLuint prog, const GLchar* name) {
+    uint32_t index = 0;
+    return frag_output(prog, name, index);
+}
+
+GLint glGetFragDataIndex(GLuint prog, const GLchar* name) {
+    uint32_t index = 0;
+    return frag_output(prog, name, index) < 0 ? -1 : static_cast<GLint>(index);
 }
 
 GLint glGetAttribLocation(GLuint prog, const GLchar* name) {
@@ -5818,9 +5864,8 @@ GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
     if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
     uint32_t u, e;
-    if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || e >= (1u << kLocShift) || p->prg.uniforms[u].block != sl::kNoSlot)
-        return -1;
-    return static_cast<GLint>(u << kLocShift | e);
+    if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || p->prg.uniforms[u].location == sl::kNoSlot) return -1;
+    return static_cast<GLint>(p->prg.uniforms[u].location + e);
 }
 
 void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
@@ -5845,9 +5890,9 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
     ProgObj* p = program(prog);
     if (!p || !params) return;
     if (!p->linked) return set_err(GL_INVALID_OPERATION);
-    const uint32_t ui = static_cast<uint32_t>(loc) >> kLocShift, e = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
-    if (loc < 0 || ui >= p->prg.uniforms.size() || e >= p->prg.uniforms[ui].array || p->prg.uniforms[ui].block != sl::kNoSlot)
-        return set_err(GL_INVALID_OPERATION);
+    if (loc < 0 || static_cast<uint32_t>(loc) >= p->prg.locations.size()) return set_err(GL_INVALID_OPERATION);
+    const uint32_t ui = p->prg.locations[static_cast<uint32_t>(loc)].uniform, e = p->prg.locations[static_cast<uint32_t>(loc)].element;
+    if (ui >= p->prg.uniforms.size()) return set_err(GL_INVALID_OPERATION);
     const sl::Uniform& u = p->prg.uniforms[ui];
     if (is_sampler_type(u.type)) {
         params[0] = static_cast<T>(u.sampler + e < p->units.size() ? p->units[u.sampler + e] : 0);
@@ -5926,7 +5971,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
     if (begin_reject() || vao_missing()) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (ctx().core && pointer && !ctx().bound_vbo) return set_err(GL_INVALID_OPERATION);
-    if (!array_args(kArrAll | arr_type(GL_FIXED), 1, 4, true, size, type, stride, pointer)) return;
+    if (!array_args(kArrAll | kArrPacked | arr_type(GL_FIXED), 1, 4, true, size, type, stride, pointer)) return;
     if (size == GL_BGRA && !normalized) return set_err(GL_INVALID_OPERATION);
     GlContext::GlAttrib& a = ctx().attribs[index];
     a.size = size, a.type = type, a.normalized = normalized != GL_FALSE, a.stride = stride;
@@ -5975,7 +6020,7 @@ void glint::array_element(GLint i) {
         set4(v, 0.0f, 0.0f, 0.0f, 1.0f);
         if (!make_src(ptr, vbo, size, type, norm, stride, s) || s.size < 1 || s.size > 4) return false;
         s.integer = integer;
-        const size_t at = size_t{s.stride} * static_cast<size_t>(i), n = size_t{type_bytes(type)} * static_cast<size_t>(s.size);
+        const size_t at = size_t{s.stride} * static_cast<size_t>(i), n = elem_bytes(s.size, type);
         if (vbo) {
             const GlBuffer* buf = find_buf(g, vbo);
             if (s.off + at + n > buf->size) return false;

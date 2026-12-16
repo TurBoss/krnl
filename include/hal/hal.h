@@ -53,6 +53,7 @@ struct alignas(16) TaskContext {
     uint8_t storage[320];
     alignas(16) uint8_t fpu[544];
     uint8_t fpu_valid;
+    Word tls; // thread pointer, on the architectures that do not keep it in storage
 };
 
 // One saved user register for fault reports: arch name, value and role.
@@ -220,6 +221,12 @@ struct HalOps {
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
     Word (*ctx_get_retval)(const TaskContext* ctx);
     void (*ctx_set_retval)(TaskContext* ctx, Word value);
+    // User thread pointer; also loaded when ctx is current on this CPU.
+    void (*ctx_set_tls)(TaskContext* ctx, Word tls);
+    Word (*ctx_get_tls)(const TaskContext* ctx);
+    // State that stays in registers while a task is current (FPU, TLS): into ctx, or from a changed ctx. Optional.
+    void (*ctx_store)(TaskContext* ctx) = nullptr;
+    void (*ctx_load)(const TaskContext* ctx) = nullptr;
     // Saved user register idx (0..) for fault reports; false past the last one.
     bool (*ctx_reg)(const TaskContext* ctx, uint32_t idx, CtxReg& out);
     void (*task_grant_io)(TaskContext* ctx);

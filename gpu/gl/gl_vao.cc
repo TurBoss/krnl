@@ -117,11 +117,26 @@ bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint
     GlContext& g = ctx();
     bgra = bgra && size == GL_BGRA;
     if ((!bgra && (size < min_size || size > max_size)) || stride < 0) return set_err(GL_INVALID_VALUE), false;
-    if (type < GL_BYTE || type > GL_FIXED || !(types >> (type - GL_BYTE) & 1u)) return set_err(GL_INVALID_ENUM), false;
-    if (bgra && type != GL_UNSIGNED_BYTE) return set_err(GL_INVALID_OPERATION), false; // EXT_vertex_array_bgra
+    const bool packed = (types & kArrPacked) && ctx().glsl && attr_packed(type);
+    if (packed && !bgra && size != 4) return set_err(GL_INVALID_OPERATION), false;
+    if (!packed && (type < GL_BYTE || type > GL_FIXED || !(types >> (type - GL_BYTE) & 1u))) return set_err(GL_INVALID_ENUM), false;
+    if (bgra && type != GL_UNSIGNED_BYTE && !packed) return set_err(GL_INVALID_OPERATION), false; // EXT_vertex_array_bgra
     const GlVao* v = find_vao(g, g.bound_vao);
     if (v && v->arb && !g.bound_vbo && ptr) return set_err(GL_INVALID_OPERATION), false;
     return true;
+}
+
+// Signed components as GL 2.1 table 2.9 for the other signed types
+float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm) {
+    const uint32_t bits = c < 3u ? 10u : 2u;
+    const float max = static_cast<float>((1u << bits) - 1u);
+    v <<= 32u - bits - 10u * c;
+    if (type == GL_UNSIGNED_INT_2_10_10_10_REV) {
+        const float u = static_cast<float>(v >> (32u - bits));
+        return norm ? u / max : u;
+    }
+    const float i = static_cast<float>(static_cast<int32_t>(v) >> (32u - bits));
+    return norm ? (2.0f * i + 1.0f) / max : i;
 }
 
 bool vao_is_apple() {
@@ -141,7 +156,116 @@ bool vao_restore(uint32_t id, bool apple) {
 
 using namespace glint;
 
+namespace {
+// The first n components of a packed value; false with an error for other types
+bool unpack_attr(GLenum type, GLuint v, uint32_t n, bool norm, float out[4]) {
+    if (!attr_packed(type)) return set_err(GL_INVALID_ENUM), false;
+    for (uint32_t c = 0; c < 4u; ++c) out[c] = c < n ? packed_comp(v, type, c, norm) : c == 3u ? 1.0f : 0.0f;
+    return true;
+}
+void attrib_packed(GLuint index, GLenum type, GLboolean norm, GLuint v, uint32_t n) {
+    float f[4];
+    if (unpack_attr(type, v, n, norm, f)) glVertexAttrib4f(index, f[0], f[1], f[2], f[3]);
+}
+void texcoord_packed(GLenum unit, GLenum type, GLuint v, uint32_t n) {
+    float f[4];
+    if (unpack_attr(type, v, n, false, f)) glMultiTexCoord4f(unit, f[0], f[1], f[2], f[3]);
+}
+void vertex_packed(GLenum type, GLuint v, uint32_t n) {
+    float f[4];
+    if (unpack_attr(type, v, n, false, f)) glVertex4f(f[0], f[1], f[2], f[3]);
+}
+void color_packed(GLenum type, GLuint v, uint32_t n) {
+    float f[4];
+    if (unpack_attr(type, v, n, true, f)) glColor4f(f[0], f[1], f[2], f[3]);
+}
+} // namespace
+
 extern "C" {
+
+// GL_ARB_vertex_type_2_10_10_10_rev
+void glVertexAttribP1ui(GLuint index, GLenum type, GLboolean normalized, GLuint value) { attrib_packed(index, type, normalized, value, 1u); }
+void glVertexAttribP1uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value) {
+    if (value) glVertexAttribP1ui(index, type, normalized, *value);
+}
+void glVertexAttribP2ui(GLuint index, GLenum type, GLboolean normalized, GLuint value) { attrib_packed(index, type, normalized, value, 2u); }
+void glVertexAttribP2uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value) {
+    if (value) glVertexAttribP2ui(index, type, normalized, *value);
+}
+void glVertexAttribP3ui(GLuint index, GLenum type, GLboolean normalized, GLuint value) { attrib_packed(index, type, normalized, value, 3u); }
+void glVertexAttribP3uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value) {
+    if (value) glVertexAttribP3ui(index, type, normalized, *value);
+}
+void glVertexAttribP4ui(GLuint index, GLenum type, GLboolean normalized, GLuint value) { attrib_packed(index, type, normalized, value, 4u); }
+void glVertexAttribP4uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value) {
+    if (value) glVertexAttribP4ui(index, type, normalized, *value);
+}
+void glVertexP2ui(GLenum type, GLuint value) { vertex_packed(type, value, 2u); }
+void glVertexP2uiv(GLenum type, const GLuint* value) {
+    if (value) glVertexP2ui(type, *value);
+}
+void glVertexP3ui(GLenum type, GLuint value) { vertex_packed(type, value, 3u); }
+void glVertexP3uiv(GLenum type, const GLuint* value) {
+    if (value) glVertexP3ui(type, *value);
+}
+void glVertexP4ui(GLenum type, GLuint value) { vertex_packed(type, value, 4u); }
+void glVertexP4uiv(GLenum type, const GLuint* value) {
+    if (value) glVertexP4ui(type, *value);
+}
+void glTexCoordP1ui(GLenum type, GLuint coords) { texcoord_packed(GL_TEXTURE0, type, coords, 1u); }
+void glTexCoordP1uiv(GLenum type, const GLuint* coords) {
+    if (coords) glTexCoordP1ui(type, *coords);
+}
+void glTexCoordP2ui(GLenum type, GLuint coords) { texcoord_packed(GL_TEXTURE0, type, coords, 2u); }
+void glTexCoordP2uiv(GLenum type, const GLuint* coords) {
+    if (coords) glTexCoordP2ui(type, *coords);
+}
+void glTexCoordP3ui(GLenum type, GLuint coords) { texcoord_packed(GL_TEXTURE0, type, coords, 3u); }
+void glTexCoordP3uiv(GLenum type, const GLuint* coords) {
+    if (coords) glTexCoordP3ui(type, *coords);
+}
+void glTexCoordP4ui(GLenum type, GLuint coords) { texcoord_packed(GL_TEXTURE0, type, coords, 4u); }
+void glTexCoordP4uiv(GLenum type, const GLuint* coords) {
+    if (coords) glTexCoordP4ui(type, *coords);
+}
+void glMultiTexCoordP1ui(GLenum texture, GLenum type, GLuint coords) { texcoord_packed(texture, type, coords, 1u); }
+void glMultiTexCoordP1uiv(GLenum texture, GLenum type, const GLuint* coords) {
+    if (coords) glMultiTexCoordP1ui(texture, type, *coords);
+}
+void glMultiTexCoordP2ui(GLenum texture, GLenum type, GLuint coords) { texcoord_packed(texture, type, coords, 2u); }
+void glMultiTexCoordP2uiv(GLenum texture, GLenum type, const GLuint* coords) {
+    if (coords) glMultiTexCoordP2ui(texture, type, *coords);
+}
+void glMultiTexCoordP3ui(GLenum texture, GLenum type, GLuint coords) { texcoord_packed(texture, type, coords, 3u); }
+void glMultiTexCoordP3uiv(GLenum texture, GLenum type, const GLuint* coords) {
+    if (coords) glMultiTexCoordP3ui(texture, type, *coords);
+}
+void glMultiTexCoordP4ui(GLenum texture, GLenum type, GLuint coords) { texcoord_packed(texture, type, coords, 4u); }
+void glMultiTexCoordP4uiv(GLenum texture, GLenum type, const GLuint* coords) {
+    if (coords) glMultiTexCoordP4ui(texture, type, *coords);
+}
+void glColorP3ui(GLenum type, GLuint color) { color_packed(type, color, 3u); }
+void glColorP3uiv(GLenum type, const GLuint* color) {
+    if (color) glColorP3ui(type, *color);
+}
+void glColorP4ui(GLenum type, GLuint color) { color_packed(type, color, 4u); }
+void glColorP4uiv(GLenum type, const GLuint* color) {
+    if (color) glColorP4ui(type, *color);
+}
+void glNormalP3ui(GLenum type, GLuint coords) {
+    float f[4];
+    if (unpack_attr(type, coords, 3u, true, f)) glNormal3f(f[0], f[1], f[2]);
+}
+void glNormalP3uiv(GLenum type, const GLuint* coords) {
+    if (coords) glNormalP3ui(type, *coords);
+}
+void glSecondaryColorP3ui(GLenum type, GLuint color) {
+    float f[4];
+    if (unpack_attr(type, color, 3u, true, f)) glSecondaryColor3f(f[0], f[1], f[2]);
+}
+void glSecondaryColorP3uiv(GLenum type, const GLuint* color) {
+    if (color) glSecondaryColorP3ui(type, *color);
+}
 
 void glGenVertexArrays(GLsizei n, GLuint* arrays) { gen_vaos(n, arrays); }
 void glGenVertexArraysAPPLE(GLsizei n, GLuint* arrays) { gen_vaos(n, arrays); }

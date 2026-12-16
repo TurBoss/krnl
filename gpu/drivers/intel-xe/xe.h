@@ -157,6 +157,7 @@ Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible); // from the driver's
 inline constexpr bool kWideAddr = true;  // 64-bit addresses in commands and state
 inline constexpr bool kStencilW = false; // stencil buffers are Y-tiled
 inline constexpr bool kGeometry = true;
+inline constexpr bool kDualSource = true;
 inline constexpr uint32_t kSampleCounts = 1 | 2 | 4 | 8 | 16;
 inline FbDev& fbdev(Device& d) { return d.base; }
 inline const FbDev& fbdev(const Device& d) { return d.base; }

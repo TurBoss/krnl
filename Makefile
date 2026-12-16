@@ -188,6 +188,7 @@ USER_CXXFLAGS := \
 	-ffreestanding \
 	-fno-pic \
 	-fno-pie \
+	-ftls-model=local-exec \
 	-Iinclude \
 	-Iuser \
 	-Wall -Wextra -Werror \
@@ -261,6 +262,7 @@ USER_ELFS := \
 	$(USER_DIR)/smttest.elf \
 	$(USER_DIR)/tasktest.elf \
 	$(USER_DIR)/filetest.elf \
+	$(USER_DIR)/threadtest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso9660-srv.elf \
@@ -492,7 +494,7 @@ $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h include/usr/
 $(USER_LIB): $(LIBUSR_OBJS)
 	rm -f $@ && $(AR) rcs $@ $(LIBUSR_OBJS)
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libc.o: user/libc/libc.cc user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -500,7 +502,7 @@ $(USER_DIR)/libc_fltconv.o: user/libc/fltconv.cc user/libc/fltconv.h include/lib
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_stdlib_ext.o: user/libc/stdlib_ext.cc user/libc/fltconv.h include/libc/stdlib.h include/libc/inttypes.h include/libc/stdio.h include/libc/errno.h
+$(USER_DIR)/libc_stdlib_ext.o: user/libc/stdlib_ext.cc user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/stdlib.h include/libc/inttypes.h include/libc/stdio.h include/libc/errno.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -524,11 +526,15 @@ $(USER_DIR)/libc_scanf.o: user/libc/scanf.cc user/libc/fltconv.h include/libc/st
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h $(ABI_HDRS)
+$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc user/libc/internal.h user/libc/lock.h include/libc/errno.h include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_socket.o: user/libc/socket.cc user/libc/internal.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/net/if.h include/libc/ifaddrs.h include/libc/poll.h user/common/ring_client.h $(ABI_HDRS)
+$(USER_DIR)/libc_socket.o: user/libc/socket.cc user/libc/internal.h user/libc/lock.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/net/if.h include/libc/ifaddrs.h include/libc/poll.h user/common/ring_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(USER_DIR)/libc_pthread.o: user/libc/pthread.cc user/libc/internal.h user/libc/lock.h include/libc/pthread.h include/libc/semaphore.h include/libc/sched.h include/libc/time.h include/libc/errno.h user/common/ring_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -536,7 +542,7 @@ $(USER_DIR)/libc_posix_std.o: user/libc/posix_std.cc include/libc/stdio.h includ
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o
+$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
 	rm -f $@ && $(AR) rcs $@ $^
 
 LIBCXX_HEADERS := $(wildcard include/c++/*)
@@ -546,7 +552,7 @@ $(USER_DIR)/libcxx_new.o: user/libcxx/new.cc $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
 
-$(USER_DIR)/libcxx_cxa_abi.o: user/libcxx/cxa_abi.cc $(LIBCXX_HEADERS)
+$(USER_DIR)/libcxx_cxa_abi.o: user/libcxx/cxa_abi.cc user/libc/lock.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
 
@@ -848,6 +854,11 @@ $(USER_DIR)/filetest.elf: user/filetest/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)
+
+$(USER_DIR)/threadtest.elf: user/threadtest/main.cc include/libc/pthread.h include/libc/semaphore.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/threadtest/main.cc -o $(USER_DIR)/threadtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB)
 
 $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

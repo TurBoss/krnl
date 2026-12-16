@@ -497,17 +497,27 @@ void fpu_restore(const uint8_t* p) {
         : "memory");
 }
 
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+}
+
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) { reinterpret_cast<TrapFrame*>(ctx->storage)->r[2] = tls; }
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
+    return static_cast<hal::Word>(reinterpret_cast<const TrapFrame*>(ctx->storage)->r[2]);
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    if (g_current_ctx && g_current_ctx != ctx) {
-        fpu_save(g_current_ctx->fpu);
-        g_current_ctx->fpu_valid = 1;
-    }
-    // The scheduler clears the current task while waiting for an interrupt.
-    if (ctx && ctx != g_current_ctx) {
-        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
-        else fpu_restore(g_zero_fpu);
-    }
-    g_current_ctx = ctx;
+    const bool changed = g_current_ctx != ctx;
+    if (changed) ctx_store(g_current_ctx);
+    g_current_ctx = ctx; // none while the scheduler waits for an interrupt
+    if (changed) ctx_load(ctx);
     g_current_task = ctx ? reinterpret_cast<TrapFrame*>(ctx->storage) : nullptr;
     g_current_aspace = aspace;
     aspace_switch(aspace);
@@ -632,6 +642,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,

@@ -97,6 +97,7 @@ struct Program {
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
+    bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry
     uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
     uint32_t spilled = 0;         // values living in scratch for lack of registers
 };

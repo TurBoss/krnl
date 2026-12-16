@@ -46,6 +46,9 @@ struct Linker {
     Vec<uint8_t> fused[kLinkStages];
     Vec<SymLink> links[kLinkStages];
     Vec<UniSym> unis;
+    struct LocDecl { const char* name; uint32_t loc, count; };
+    Vec<LocDecl> loc_decls;    // uniforms with layout(location)
+    uint32_t next_loc = kNone; // of the next leaf flatten() adds
     Vec<uint32_t> block_at[kLinkStages]; // program block of every block a stage declares
     Vec<CapSym> caps;
 
@@ -92,6 +95,10 @@ struct Linker {
     void defaults(const UniSym& u);
     void uniform_blocks();
     void list_active();
+    uint32_t leaves(const Shader& sh, const Type& t) const;
+    uint32_t explicit_loc(const char* name) const;
+    void reserve_locations();
+    void assign_locations();
     void block_uniforms(const Shader& sh, const Type& t, Str& name, uint32_t off, bool rowm, uint32_t block, uint8_t stages);
     void varyings();
     void connect(uint32_t a, uint32_t b);
@@ -172,6 +179,84 @@ void Linker::match_stages(uint32_t a, uint32_t b) {
                 same = str_eq(co.names.str(co.syms[x.first + k].name), pr.names.str(pr.syms[y.first + k].name));
             if (!same) error_pair("interface block '", co.names.str(x.name), "' declared differently in the ", a, b);
         }
+    }
+}
+
+// Locations of a uniform: one for each element of each structure member that is no structure itself
+uint32_t Linker::leaves(const Shader& sh, const Type& t) const {
+    uint32_t n = 1;
+    if (t.base == Base::kStruct) {
+        const Struct& sd = sh.structs[t.strct];
+        n = 0;
+        for (uint32_t k = 0; k < sd.count; ++k) n += leaves(sh, sh.members[sd.first + k].type);
+    }
+    const uint64_t all = uint64_t{n} * (t.array > 0 ? static_cast<uint32_t>(t.array) : 1u);
+    return all < kNone ? static_cast<uint32_t>(all) : kNone - 1u;
+}
+
+uint32_t Linker::explicit_loc(const char* name) const {
+    for (const LocDecl& d : loc_decls)
+        if (str_eq(d.name, name)) return d.loc;
+    return kNone;
+}
+
+// Declared locations belong to one uniform each, whether used or not (GL_ARB_explicit_uniform_location)
+void Linker::reserve_locations() {
+    for (uint32_t s = 0; s < stages(); ++s) {
+        const Shader& sh = st(s);
+        for (uint32_t i = sh.prelude_syms; i < sh.syms.size(); ++i) {
+            const Symbol& sy = sh.syms[i];
+            if (!(sy.flags & kSymGlobal) || sy.qual != Qual::kUniform || sy.block != kNone || sy.loc == kNone) continue;
+            const char* nm = sh.names.str(sy.name);
+            Type t = sy.type;
+            if (t.arr() && t.array < 0) t.array = static_cast<int32_t>(active_size(t, use[s][i], 1));
+            const LocDecl d{nm, sy.loc, leaves(sh, t)};
+            const uint32_t same = explicit_loc(nm);
+            if (same != kNone && same != d.loc) error("uniform '", nm, "' has different explicit locations");
+            if (d.loc >= vs.opt.max_uniform_locations || d.count > vs.opt.max_uniform_locations - d.loc)
+                error("uniform '", nm, "' exceeds GL_MAX_UNIFORM_LOCATIONS");
+            for (const LocDecl& o : loc_decls)
+                if (!str_eq(o.name, nm) && d.loc < o.loc + o.count && o.loc < d.loc + d.count)
+                    return error("uniform '", nm, "' overlaps the location of another uniform");
+            if (!ok) return;
+            if (!loc_decls.push(d)) return error("out of memory");
+        }
+    }
+}
+
+// Table of all locations: the declared ones, then every other uniform in the first range that is free
+void Linker::assign_locations() {
+    auto grow = [&](uint32_t n) { // new entries are unused locations
+        if (n > p.locations.size() && !p.locations.resize(n)) error("out of memory");
+        return ok;
+    };
+    auto place = [&](uint32_t i) {
+        Uniform& u = p.uniforms[i];
+        if (!grow(u.location + u.array)) return;
+        for (uint32_t k = 0; k < u.array; ++k) p.locations[u.location + k] = {i, k};
+    };
+    for (const LocDecl& d : loc_decls) {
+        if (!grow(d.loc + d.count)) return;
+        for (uint32_t k = 0; k < d.count; ++k) p.locations[d.loc + k].uniform = kInactiveUniform;
+    }
+    for (uint32_t i = 0; i < p.uniforms.size() && ok; ++i)
+        if (p.uniforms[i].location != kNoSlot) place(i);
+    // First location from at on with n unused ones
+    auto fit = [&](uint32_t at, uint32_t n) {
+        uint32_t end = at;
+        for (; end < p.locations.size() && end - at < n; ++end)
+            if (p.locations[end].uniform != kNoSlot) at = end + 1u;
+        return at;
+    };
+    uint32_t next = 0;
+    for (uint32_t i = 0; i < p.uniforms.size() && ok; ++i) {
+        Uniform& u = p.uniforms[i];
+        if (u.location != kNoSlot || u.builtin || u.block != kNoSlot) continue;
+        uint32_t at = fit(next, u.array);
+        if (at + u.array > vs.opt.max_uniform_locations) at = fit(0, u.array); // gaps passed over before
+        if (at + u.array > vs.opt.max_uniform_locations) return error("too many uniform locations");
+        u.location = at, next = at + u.array;
+        place(i);
     }
 }
 
@@ -312,6 +397,7 @@ void Linker::layout_uniforms() {
         const uint32_t o = u.first();
         Str name;
         name << u.sh[o]->names.str(u.sh[o]->syms[u.sym[o]].name);
+        next_loc = explicit_loc(name.c_str());
         flatten(u, active_type(u), name, u.slot, u.samp, u.size, true);
         defaults(u);
     }
@@ -351,6 +437,7 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
     un.stages = u.stages;
     un.builtin = (sh.syms[u.sym[o]].flags & kSymBuiltin) != 0;
     un.has_init = u.init_sh != nullptr;
+    if (next_loc != kNone) un.location = next_loc, next_loc += cnt;
     if (e.base == Base::kSampler) {
         un.sampler = samp;
         un.rows = un.cols = 1;
@@ -469,7 +556,7 @@ void Linker::uniform_blocks() {
         }
         if (next[s] - 1 > sh.opt.max_stage_blocks) error("too many uniform blocks in the ", kStageName[s], " shader");
     }
-    if (total > vs.opt.max_combined_blocks) error("too many uniform blocks in the program");
+    if (total > combined_blocks(vs.opt)) error("too many uniform blocks in the program");
 }
 
 // Uniforms read only by the stand-ins for fixed-function stages follow the ones applications see
@@ -768,37 +855,39 @@ void Linker::color_qualifiers() {
     }
 }
 
-// User-defined fragment outputs: layout(location, index), then glBindFragDataLocation, then the lowest free locations
+// User-defined fragment outputs: layout(location, index), then glBindFragDataLocation(Indexed), then the lowest free
+// locations of index 0
 // (GL 3.0 section 3.9.2, GL_ARB_explicit_attrib_location)
 void Linker::frag_outputs(const AttribBinding* binds, size_t nb) {
     const uint32_t max = fs.opt.max_draw_buffers < 32 ? fs.opt.max_draw_buffers : 32;
-    uint32_t used = 0;
+    uint32_t used[2] = {};
     for (uint32_t pass = 0; pass < 3; ++pass)
         for (uint32_t i = 0; i < fs.syms.size(); ++i) {
             const Symbol& s = fs.syms[i];
             if (s.qual != Qual::kFragOut || s.bi != Bi::kNone || !(use[1][i].flags & kSymUsed)) continue;
             const char* nm = fs.names.str(s.name);
-            uint32_t loc = s.loc;
+            uint32_t loc = s.loc, index = s.loc != kNone ? s.index : 0;
             for (size_t b = 0; s.loc == kNone && b < nb; ++b)
-                if (binds[b].name && str_eq(binds[b].name, nm)) loc = binds[b].location;
+                if (binds[b].name && str_eq(binds[b].name, nm)) loc = binds[b].location, index = binds[b].index;
             if (pass != (s.loc != kNone ? 0u : loc != kNone ? 1u : 2u)) continue;
-            if (s.index > 0) { // no dual-source blending: MAX_DUAL_SOURCE_DRAW_BUFFERS is 0
+            const uint32_t limit = index ? fs.opt.max_dual_source_draw_buffers : max;
+            if (!limit) {
                 error("fragment shader output '", nm, "' uses index 1 without dual-source blending");
                 continue;
             }
             const uint32_t n = !s.type.arr() ? 1 : links[1][i].size ? links[1][i].size : static_cast<uint32_t>(s.type.array);
             const uint64_t bits = n < 32 ? (uint64_t{1} << n) - 1 : 0xffffffffu;
             if (pass == 2)
-                for (loc = 0; loc + n <= max && (used & (bits << loc));) ++loc;
-            if (loc >= max || n > max - loc) {
+                for (loc = 0; loc + n <= max && (used[0] & (bits << loc));) ++loc;
+            if (loc >= limit || n > limit - loc) {
                 error("fragment shader output '", nm, "' does not fit into the available draw buffers");
                 continue;
             }
-            if (used & (bits << loc)) error("fragment shader output '", nm, "' overlaps the location of another output");
-            used |= static_cast<uint32_t>(bits << loc);
+            if (used[index] & (bits << loc)) error("fragment shader output '", nm, "' overlaps the location of another output");
+            used[index] |= static_cast<uint32_t>(bits << loc);
             if (s.type.integer()) p.int_outputs |= static_cast<uint32_t>(bits << loc);
-            links[1][i].slot = loc;
-            p.frag_outputs.push({add_str(nm), gl_type(s.type.elem()), loc, n, s.type.arr()});
+            links[1][i].slot = loc, links[1][i].index = static_cast<uint8_t>(index);
+            p.frag_outputs.push({add_str(nm), gl_type(s.type.elem()), loc, n, s.type.arr(), static_cast<uint8_t>(index)});
         }
 }
 
@@ -945,9 +1034,11 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     check_globals();
     gather_uniforms();
     uniform_blocks();
+    reserve_locations();
     if (!ok) return false;
     layout_uniforms();
     list_active();
+    assign_locations();
     for (uint32_t s = 0; s < stages(); ++s) io_sizes(s);
     varyings();
     capture_decls(cap);
@@ -963,7 +1054,7 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     if (gs && comps * gs->gs_max_vertices > gs->opt.max_geometry_components) error("geometry shader exceeds gl_MaxGeometryTotalOutputComponents");
     for (const Io& o : p.fs.outputs)
         if (o.sem == Sem::kColor) p.color_outputs |= 1u << o.index;
-    return ok && !p.strings.failed() && !p.uniforms.failed() && !p.attribs.failed() && !p.frag_outputs.failed() &&
+    return ok && !p.strings.failed() && !p.uniforms.failed() && !p.locations.failed() && !p.attribs.failed() && !p.frag_outputs.failed() &&
            !p.captured.failed() && !p.capture_decls.failed();
 }
 
@@ -983,7 +1074,7 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
     out.int_outputs = out.clip_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
     out.frag_outputs.reset(), out.captured.reset(), out.capture_decls.reset(), out.capture_separate = false;
     for (uint16_t& s : out.capture_stride) s = 0;
-    out.strings.reset(), out.uniforms.reset(), out.blocks.reset(), out.samplers.reset(), out.attribs.reset();
+    out.strings.reset(), out.uniforms.reset(), out.locations.reset(), out.blocks.reset(), out.samplers.reset(), out.attribs.reset();
     for (uint32_t s = 0; s < kLinkStages; ++s) {
         out.uniform_vec4s[s] = 0, out.spare[s] = out.sampler_lod[s] = kNoSlot;
         out.defaults[s].reset();
@@ -1045,13 +1136,15 @@ int32_t find_attrib(const Program& p, const char* name, size_t len) {
     return -1;
 }
 
-int32_t find_frag_output(const Program& p, const char* name, size_t len) {
+int32_t find_frag_output(const Program& p, const char* name, size_t len, uint32_t* index) {
     size_t lb = len;
     uint32_t idx = 0;
     const bool sub = subscript(name, len, lb, idx);
     for (const FragOutput& o : p.frag_outputs)
-        if (str_eqn(name, sub ? lb : len, p.str(o.name)) && (!sub || (o.is_array && idx < o.array)))
+        if (str_eqn(name, sub ? lb : len, p.str(o.name)) && (!sub || (o.is_array && idx < o.array))) {
+            if (index) *index = o.index;
             return static_cast<int32_t>(o.location + idx);
+        }
     return -1;
 }
 

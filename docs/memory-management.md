@@ -23,10 +23,9 @@ faults work, what limits remain, and where the design should go.
 
 One `VmMap` per address space, embedded in the process leader's `Task`.
 Threads (`kThreadSpawn`) record their leader in `vm_slot`, and every VM path
-resolves the map through `vm_task(t)`. Before, each thread had its own (never
-initialized) VMA table: a thread could not demand-fault the process's lazy
-BSS/stack, its `kMap`s were invisible to the leader, and their pages leaked
-when the thread exited.
+resolves the map through `process_of(t)` (DESIGN.md section 38). When two threads
+fault on one page, the second finds it in order and repeats its access
+(`fault_was_raced`).
 
 - `vmas`: `kern::Vec<Vma>` sorted by `start`. Extents `[start, end + guard)`
   never overlap, so both `start` and extent end are monotonic, and lookups are
@@ -43,8 +42,8 @@ Storage grows on demand from the PMM and is returned by `VmMap::release()`
 when the process exits or is killed: the scheduler releases the address space,
 pages, SHM references, PCI bindings and IRQs of an exited process that no CPU
 runs (`reclaim_exited_tasks`), whether or not its parent ever waits. Only the
-task record with the exit code stays until the reap. A process with threads
-still alive is released by the reap, which stops the threads first. `exec` keeps the storage, so the new image's two
+task record with the exit code stays until the reap. The exit of a process stops
+all its threads first. `exec` keeps the storage, so the new image's two
 VMAs (BSS, stack) cannot fail to insert after the old address space is gone.
 
 ### Free-range search

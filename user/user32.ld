@@ -30,6 +30,18 @@ SECTIONS
         *(.data .data.* .sdata .sdata.*)
     }
 
+    /* libc relies on both parts being aligned to 64 bytes */
+    .tdata : ALIGN(64) {
+        PROVIDE_HIDDEN(__tdata_start = .);
+        *(.tdata .tdata.*)
+        PROVIDE_HIDDEN(__tdata_end = .);
+    }
+    .tbss : ALIGN(64) {
+        *(.tbss .tbss.* .tcommon)
+        PROVIDE_HIDDEN(__tbss_end = .);
+    }
+    ASSERT(MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)) <= 64, "thread-local variables are aligned to at most 64 bytes")
+
     .bss : ALIGN(4096) {
         *(.bss .bss.* .sbss .sbss.* COMMON)
     }
