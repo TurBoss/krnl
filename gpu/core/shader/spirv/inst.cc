@@ -1205,6 +1205,8 @@ void Front::mark_written(const Ptr& p, uint32_t type) {
 
 bool Front::store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0) {
     Var& v = vars_[p.var];
+    if (v.backing == kBSsbo && m_.stage != Stage::kCompute)
+        return fail("storage buffer stores unsupported in graphics shaders");
     if ((v.backing == kBSsbo || v.backing == kBShared) && p.texel == kNo) return mem_access(p, id(vid).type, slot0, vid, true);
     if (v.backing == kBUbo && storage_var(p.var))
         return fail("storage buffer stores unsupported in vertex and fragment shaders");
