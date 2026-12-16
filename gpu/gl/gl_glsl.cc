@@ -2589,6 +2589,9 @@ void raster_output(const gpu::shader::Io& io, const float v[4], RasterVertex& ou
     } else if (io.sem == Sem::kClipDist) {
         for (uint32_t c = 0; c < 4; ++c)
             if ((ctx().clip_plane_mask >> (io.index * 4u + c) & 1u) && v[c] < 0.0f) out.user_clipped = true;
+    } else if (io.sem == Sem::kCullDist) {
+        for (uint32_t c = 0; c < 4; ++c)
+            if ((io.mask >> c & 1u) && !(v[c] >= 0.0f)) out.user_clipped = true;
     }
 }
 
@@ -3277,6 +3280,7 @@ bool glsl_init() {
     o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
     o.sample_shading = sample_shading_ok();
+    o.max_cull_distances = cull_distance_ok() ? kMaxClipPlanes : 0u;
     o.max_viewports = viewports_ok() ? kMaxViewports : 0u, o.vertex_layer = vertex_layer_ok();
     o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
     o.max_uniform_bindings = kMaxUboBindings, o.separate = true;

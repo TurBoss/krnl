@@ -1063,6 +1063,7 @@ bool xfb_uses_program(GLuint prog);    // by an active object
 void xfb_release();
 // gl_viewport.cc
 bool viewports_ok(); // GL_ARB_viewport_array
+bool cull_distance_ok(); // GL_ARB_cull_distance
 uint32_t max_viewports();
 bool vertex_layer_ok(); // gl_Layer and gl_ViewportIndex in vertex shaders
 GlViewRect view_rect(const GlContext& g, uint32_t i);

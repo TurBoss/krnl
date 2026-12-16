@@ -3026,6 +3026,10 @@ void glGetVertexArrayIndexed64iv(GLuint vaobj, GLuint index, GLenum pname, GLint
 void glCreateSamplers(GLsizei n, GLuint *samplers);
 void glCreateProgramPipelines(GLsizei n, GLuint *pipelines);
 void glCreateQueries(GLenum target, GLsizei n, GLuint *ids);
+// GL_ARB_cull_distance
+#define GL_MAX_CULL_DISTANCES                   0x82F9u
+#define GL_MAX_COMBINED_CLIP_AND_CULL_DISTANCES 0x82FAu
+
 // GL_ARB_viewport_array
 #define GL_MAX_VIEWPORTS                  0x825B
 #define GL_VIEWPORT_SUBPIXEL_BITS         0x825C

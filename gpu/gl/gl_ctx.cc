@@ -2768,6 +2768,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.unpack_align);
     } else if (pname == GL_MAX_CLIP_PLANES) {
         params[0] = static_cast<GLint>(kMaxClipPlanes);
+    } else if ((pname == GL_MAX_CULL_DISTANCES || pname == GL_MAX_COMBINED_CLIP_AND_CULL_DISTANCES) && cull_distance_ok()) {
+        params[0] = static_cast<GLint>(kMaxClipPlanes);
     } else if (pname == GL_MAX_LIGHTS) {
         params[0] = static_cast<GLint>(kMaxGlLights);
     } else if (pname == GL_MAX_MODELVIEW_STACK_DEPTH) {
