@@ -4515,10 +4515,9 @@ int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->pending_ipc_op = 0;
         return t->pending_ipc_status == 1 ? 1 : 0;
     }
-    if (!t->fds.open(sqe.handle)) return abi::kErrBadFd;
-    const FdEntry& fd = t->fds[sqe.handle];
     // Unbound standard descriptors of disk executables fall back to /dev/cons.
-    if (fd.kind == FdKind::kNone) return t->reserve_stdio && sqe.handle < 3 ? 1 : abi::kErrBadFd;
+    if (!t->fds.open(sqe.handle)) return t->reserve_stdio && sqe.handle < 3 ? 1 : abi::kErrBadFd;
+    const FdEntry& fd = t->fds[sqe.handle];
     if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size()) return 0;
     ServiceEndpoint& svc = g_services[fd.service_idx];
     if (!svc.active || !svc.terminal || svc.remote_cpu != 0) return 0;
