@@ -155,6 +155,34 @@ template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint
     }
 }
 
+uint32_t cube_face(const float d[3]);
+void cube_st(const float d[3], uint32_t face, float& s, float& t);
+
+// Seamless cube maps (Vulkan 1.0 "Cube Map Edge Handling"): texel (x, y) of face layer % 6 outside the n x n face
+// is the texel the direction through its centre selects on the adjacent face; corners follow the same direction.
+void cube_texel(int32_t& x, int32_t& y, uint32_t& layer, int32_t n) {
+    if (x >= 0 && y >= 0 && x < n && y < n) return;
+    const uint32_t face = layer % 6;
+    const float sc = 2.0f * (static_cast<float>(x) + 0.5f) / static_cast<float>(n) - 1.0f;
+    const float tc = 2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(n) - 1.0f;
+    float d[3];
+    switch (face) { // inverse of cube_axes with ma = 1
+    case 0: d[0] = 1.0f, d[1] = -tc, d[2] = -sc; break;
+    case 1: d[0] = -1.0f, d[1] = -tc, d[2] = sc; break;
+    case 2: d[0] = sc, d[1] = 1.0f, d[2] = tc; break;
+    case 3: d[0] = sc, d[1] = -1.0f, d[2] = -tc; break;
+    case 4: d[0] = sc, d[1] = -tc, d[2] = 1.0f; break;
+    default: d[0] = -sc, d[1] = -tc, d[2] = -1.0f; break;
+    }
+    const uint32_t f = cube_face(d);
+    float s, t;
+    cube_st(d, f, s, t);
+    const float fn = static_cast<float>(n);
+    x = wrap(static_cast<int32_t>(fm::floor(s * fn)), n, PipeWrap::kClampToEdge);
+    y = wrap(static_cast<int32_t>(fm::floor(t * fn)), n, PipeWrap::kClampToEdge);
+    layer = layer - face + f;
+}
+
 // Filters one level in texel space (c already scaled by the level extent).
 template <PipeFmt F>
 void sample_level(const TexUnit& u, uint32_t level, const float c[3], uint32_t layer, bool linear, float ref, float out[4]) {
@@ -176,15 +204,17 @@ void sample_level(const TexUnit& u, uint32_t level, const float c[3], uint32_t l
         const float fl = fm::floor(x);
         const int32_t i = static_cast<int32_t>(fl);
         const PipeWrap m = gl_clamp ? (linear ? PipeWrap::kClampToBorder : PipeWrap::kClampToEdge) : u.wrap[k];
-        i0[k] = wrap(i, n[k], m);
-        if (linear) w[k] = x - fl, i1[k] = wrap(i + 1, n[k], m);
+        i0[k] = u.cube ? i : wrap(i, n[k], m);
+        if (linear) w[k] = x - fl, i1[k] = u.cube ? i + 1 : wrap(i + 1, n[k], m);
     }
     auto tap = [&](int32_t x, int32_t y, int32_t z, float o[4]) {
+        uint32_t ly = layer;
+        if (u.cube) cube_texel(x, y, ly, n[0]);
         if (x < 0 || y < 0 || z < 0) {
             for (int k = 0; k < 4; ++k) o[k] = u.samp.border[k];
         } else {
             fetch_texel<F>(u, lv, static_cast<uint32_t>(x), static_cast<uint32_t>(y),
-                           dims == 3 ? static_cast<uint32_t>(z) : layer, o);
+                           dims == 3 ? static_cast<uint32_t>(z) : ly, o);
         }
         if (u.compare) o[0] = compare(u.samp.compare, ref, o[0]) ? 1.0f : 0.0f, o[1] = o[2] = 0.0f, o[3] = 1.0f;
     };
@@ -284,6 +314,7 @@ void init_unit(TexStage& ts, uint32_t un) {
     }
     const bool cube = t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray;
     for (int k = 0; k < 3; ++k) u.wrap[k] = cube ? PipeWrap::kClampToEdge : b.samp.wrap[k];
+    u.cube = cube && t.width == t.height;
     u.compare = b.samp.compare <= static_cast<uint32_t>(PipeCompare::kAlways);
     u.sample = fn.sample, u.fetch = fn.fetch, u.fetch_i = fn.fetch_i;
     u.ok = true;
@@ -384,13 +415,15 @@ void sample_lane_i(const TexUnit& u, bool rect, const float c[3], uint32_t layer
     for (uint32_t k = 0; k < u.dims; ++k) {
         float x = rect ? c[k] : c[k] * ext[k];
         x = fm::isnan(x) ? 0.0f : fm::clamp(x, -16777216.0f, 16777216.0f);
-        i[k] = wrap(static_cast<int32_t>(fm::floor(x)), n[k], u.wrap[k]);
-        if (i[k] < 0) {
+        i[k] = static_cast<int32_t>(fm::floor(x));
+        if (!u.cube) i[k] = wrap(i[k], n[k], u.wrap[k]);
+        if (i[k] < 0 && !u.cube) {
             const bool sgn = pipe::fmt_info(u.tex.fmt).kind == pipe::kSint;
             for (int m = 0; m < 4; ++m) out[m] = sgn ? static_cast<uint32_t>(f2i(s.border[m])) : f2u(s.border[m]);
             return;
         }
     }
+    if (u.cube) cube_texel(i[0], i[1], layer, n[0]);
     u.fetch_i(u, lv, static_cast<uint32_t>(i[0]), static_cast<uint32_t>(i[1]),
               u.dims == 3 ? static_cast<uint32_t>(i[2]) : layer, out);
 }
