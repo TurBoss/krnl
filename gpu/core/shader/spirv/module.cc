@@ -39,6 +39,7 @@ bool str_prefix(const In& in, uint32_t at, const char* s) {
 constexpr const char* kExtensions[] = {
     "SPV_KHR_storage_buffer_storage_class", "SPV_GOOGLE_decorate_string", "SPV_GOOGLE_hlsl_functionality1",
     "SPV_GOOGLE_user_type", "SPV_KHR_non_semantic_info", "SPV_KHR_terminate_invocation",
+    "SPV_EXT_shader_viewport_index_layer",
 };
 
 constexpr uint32_t kCaps[] = {
@@ -46,6 +47,7 @@ constexpr uint32_t kCaps[] = {
     CapSampledCubeArray, CapImageQuery, CapDerivativeControl, CapUniformBufferArrayDynamicIndexing,
     CapSampledImageArrayDynamicIndexing, CapStorageImageExtendedFormats, CapStorageImageReadWithoutFormat,
     CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer, CapGeometry, CapGeometryPointSize,
+    CapSampleRateShading, CapInterpolationFunction, CapMultiViewport, CapShaderViewportIndexLayerEXT,
 };
 
 void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
@@ -236,6 +238,10 @@ bool Front::pass_a() {
             if (!known) return fail("unsupported capability", in[1]);
             if (!opt_.cube_arrays && (in[1] == CapImageCubeArray || in[1] == CapSampledCubeArray))
                 return fail("cube map arrays not supported by the device", in[1]);
+            if (!opt_.sample_shading && (in[1] == CapSampleRateShading || in[1] == CapInterpolationFunction))
+                return fail("sample shading not supported by the device", in[1]);
+            if ((!opt_.multi_viewport && in[1] == CapMultiViewport) || (!opt_.vertex_layer && in[1] == CapShaderViewportIndexLayerEXT))
+                return fail("viewport indices not supported by the device", in[1]);
             break;
         }
         case OpExtension: {
@@ -1046,15 +1052,27 @@ bool Front::map_input(Var& v) {
             case BiPointCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPointCoord; break;
             case BiPrimitiveId: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPrimitiveId; break;
             case BiLayer: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kLayer; break;
+            case BiViewportIndex:
+                if (!fs || !opt_.multi_viewport) return fail("bad input built-in", l.builtin);
+                sem = Sem::kViewport;
+                break;
+            case BiSampleId: case BiSamplePosition: case BiSampleMask:
+                if (!fs || !opt_.sample_shading) return fail("unsupported input built-in", l.builtin);
+                if (l.builtin == BiSampleMask && l.belem) { // at most 32 samples
+                    srcs_[base + l.slot] = imm_s(0);
+                    continue;
+                }
+                sem = l.builtin == BiSampleId ? Sem::kSampleId : l.builtin == BiSampleMask ? Sem::kSampleMask : Sem::kSamplePos;
+                break;
             default: return fail("unsupported input built-in", l.builtin);
             }
         } else {
             if (l.loc == kNo || l.loc >= 64) return fail("input without valid Location");
-            if (l.flags & (kDSample | kDPatch)) return fail("unsupported input interpolation");
+            if (l.flags & kDPatch || (l.flags & kDSample && !opt_.sample_shading)) return fail("unsupported input interpolation");
             index = l.loc;
         }
         Interp ip = Interp::kSmooth;
-        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer) ip = Interp::kFlat;
+        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || sem >= Sem::kSampleId) ip = Interp::kFlat;
         else if (l.flags & kDFlat || (fs && l.scalar != kTFloat && l.builtin == kNo)) ip = Interp::kFlat;
         else if (l.flags & kDNoPersp) ip = Interp::kNoPerspective;
         const uint8_t mask = static_cast<uint8_t>(mask_n(l.n) << l.comp);
@@ -1062,6 +1080,7 @@ bool Front::map_input(Var& v) {
         if (m_.failed() || r >= m_.inputs.size()) return fail("out of memory");
         m_.inputs[r].mask |= mask;
         if (l.flags & kDCentroid) m_.inputs[r].centroid = true;
+        if (fs && l.flags & kDSample) m_.inputs[r].sample = true;
         const uint8_t c = l.comp;
         const uint8_t sw = swz(c, static_cast<uint8_t>(c + 1 > 3 ? 3 : c + 1), static_cast<uint8_t>(c + 2 > 3 ? 3 : c + 2), 3);
         for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = gsrc(k, r, sw);
@@ -1073,7 +1092,7 @@ bool Front::map_input(Var& v) {
             refl_->inputs.push(b);
         }
     }
-    v.base = base, v.mapped = 1;
+    v.base = v.ibase = base, v.mapped = 1;
     return ok();
 }
 
@@ -1100,17 +1119,24 @@ bool Front::map_outputs() {
                     if (l.belem + 1 > clip) clip = l.belem + 1;
                     break;
                 case BiCullDistance: continue; // ignored: no cull distance support
-                case BiLayer: case BiPrimitiveId:
-                    if (m_.stage != Stage::kGeometry) return fail("bad output built-in", l.builtin);
-                    sem = l.builtin == BiLayer ? Sem::kLayer : Sem::kPrimitiveId, n = 1;
+                case BiLayer: case BiPrimitiveId: case BiViewportIndex:
+                    if (m_.stage != Stage::kGeometry && (fs || !opt_.vertex_layer || l.builtin == BiPrimitiveId))
+                        return fail("bad output built-in", l.builtin);
+                    if (l.builtin == BiViewportIndex && !opt_.multi_viewport) return fail("unsupported output built-in", l.builtin);
+                    sem = l.builtin == BiLayer ? Sem::kLayer : l.builtin == BiViewportIndex ? Sem::kViewport : Sem::kPrimitiveId, n = 1;
+                    break;
+                case BiSampleMask:
+                    if (!fs || !opt_.sample_shading) return fail("unsupported output built-in", l.builtin);
+                    if (l.belem) continue;
+                    sem = Sem::kSampleMask, n = 1;
                     break;
                 case BiFragDepth: if (!fs) return fail("bad output built-in", l.builtin); sem = Sem::kDepth, n = 1; break;
                 default: return fail("unsupported output built-in", l.builtin);
                 }
             } else {
                 if (l.loc == kNo || l.loc >= 64) return fail("output without valid Location");
-                if (fs && (d.index > 1 || (d.index && l.loc))) return fail("dual source output not at Location 0 Index 1");
-                sem = fs ? (d.index ? Sem::kColor1 : Sem::kColor) : Sem::kGeneric, index = d.index ? 0 : l.loc;
+                if (fs && d.index && (!opt_.dual_source || d.index > 1 || l.loc)) return fail("dual source blending unsupported");
+                sem = !fs ? Sem::kGeneric : d.index ? Sem::kColor1 : Sem::kColor, index = l.loc;
             }
             const uint8_t mask = static_cast<uint8_t>(mask_n(n) << comp);
             const uint32_t r = m_.output(sem, static_cast<uint8_t>(index), mask);

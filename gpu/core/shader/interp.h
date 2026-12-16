@@ -54,6 +54,9 @@ using MemFn = void (*)(void* user, const MemReq& req);
 // Geometry shaders: EmitVertex (the outputs hold the vertex) or, with end set, EndPrimitive in the given lanes
 using EmitFn = void (*)(void* user, uint32_t lanes, bool end);
 
+// Interpolation op: all components of an input at the centroid (at null), a sample (.x i32) or an offset (.xy f32)
+using InterpFn = void (*)(void* user, Op op, uint32_t input, const Reg* at, Reg* dst);
+
 struct Program;
 
 // m must have passed validate(); returns nullptr on allocation failure or malformed input.
@@ -64,6 +67,7 @@ struct Info {
     Stage stage;
     uint32_t inputs, outputs, temps;
     bool kills, writes_depth, early_depth, derivs; // derivs: Ddx/Ddy or implicit-LOD texturing
+    bool per_sample;                               // FS: see per_sample(const Module&)
     bool color0_all;                               // FS: kColor 0 goes to every render target
     bool barrier;                                  // CS: has Barrier instructions
     bool stores;                                   // writes global memory or images (stores, atomics)
@@ -89,6 +93,7 @@ public:
     void set_cbuf(uint16_t binding, const uint8_t* bytes, uint64_t n);
     void set_tex(TexFn fn, void* user) { tex_ = fn, tex_user_ = user; }
     void set_mem(MemFn fn, void* user) { mem_ = fn, mem_user_ = user; }
+    void set_interp(InterpFn fn, void* user) { interp_ = fn, interp_user_ = user; } // without: the value in the register
     void set_emit(EmitFn fn, void* user) { emit_ = fn, emit_user_ = user; }
 
     Reg* in(uint32_t i, uint32_t vertex = 0);
@@ -129,6 +134,8 @@ private:
     State s_;
     MemFn mem_ = nullptr;
     void* mem_user_ = nullptr;
+    InterpFn interp_ = nullptr;
+    void* interp_user_ = nullptr;
     EmitFn emit_ = nullptr;
     void* emit_user_ = nullptr;
     const Program* p_ = nullptr;

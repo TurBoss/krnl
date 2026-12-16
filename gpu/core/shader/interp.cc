@@ -291,6 +291,7 @@ Program* create(const Module& m) {
     if (!p) return nullptr;
     Info& inf = p->info;
     inf.stage = m.stage, inf.temps = m.temps, inf.early_depth = m.early_depth, inf.color0_all = m.color0_all;
+    inf.per_sample = per_sample(m);
     inf.inputs = static_cast<uint32_t>(m.inputs.size()), inf.outputs = static_cast<uint32_t>(m.outputs.size());
     for (uint32_t k = 0; k < 3; ++k) inf.local_size[k] = m.local_size[k];
     inf.shared_bytes = m.shared_bytes;
@@ -338,6 +339,7 @@ Program* create(const Module& m) {
             if (oi.cls == OpClass::kMem && d.s[i].kind != kSNone)
                 d.fm[i] = i == 0 ? (img ? 0xf : 0x1) : (in.op == Op::kStG || in.op == Op::kStS) ? fm : img && in.op == Op::kStImg ? 0xf : 0x1;
         }
+        if (is_interp(in.op)) d.fm[1] = in.op == Op::kInterpC ? 0 : in.op == Op::kInterpS ? 0x1 : 0x3;
         const bool st_op = in.op == Op::kStG || in.op == Op::kStS || in.op == Op::kStImg;
         if (oi.cls != OpClass::kCtl) ok = ok && decode_dst(m, *p, in.dst, float_result(in.op), d.d) && (st_op || d.d.kind != kDNone);
         inf.barrier |= in.op == Op::kBarrier;
@@ -542,6 +544,14 @@ bool Machine::resume() {
         OP1(U2F, r.f[k][l] = static_cast<float>(AU))
         OP1(F2I, r.i[k][l] = f2i(AF))
         OP1(F2U, r.u[k][l] = f2u(AF))
+        case Op::kInterpC:
+        case Op::kInterpS:
+        case Op::kInterpO: {
+            F2;
+            Reg v = R[in.s[0].idx];
+            if (interp_) interp_(interp_user_, in.op, in.s[0].idx - in_base_, in.op == Op::kInterpC ? nullptr : &b.r, &v);
+            EACH(r.u[k][l] = v.v[in.s[0].swz[k]][l]) break;
+        }
         case Op::kTex:
         case Op::kTxb:
         case Op::kTxl:

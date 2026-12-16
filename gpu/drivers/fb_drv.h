@@ -15,6 +15,10 @@ extern "C" char __user_image_end[]; // provided by the user linker scripts
 
 namespace fb {
 
+namespace tnl {
+struct Batch;
+}
+
 // Driver DMA windows sit at fixed offsets just above the user image (+0x1A0000 ...). Slide them
 // up together once the image grows into that range; fixed maps over the image are refused.
 inline uintptr_t driver_fixed_va(uintptr_t va) {
@@ -247,6 +251,13 @@ struct FbDev {
     // Draws honour Texture::first_layer/layers, view targets and Sampler::unnormalized; otherwise gpu-srv treats
     // textures using them as unsupported by the driver.
     bool pipe_tex_views = false;
+    // Fixed-function hardware (abi::PipeLevel::kFixed) instead of pipe_draw: draws triangles the T&L layer made of a draw
+    // (drivers/common/tnl.h) with State::ff and the state after the vertex stage. What the hardware lacks is drawn in its
+    // closest mode and reported to mode_missing. Textures are always in the driver's layout (pipe_tex_size 0: it cannot
+    // sample such a texture), vertex, index and constant buffers are not in VRAM.
+    bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
+    // Set by gpu-srv: logs the name of a mode once.
+    void (*mode_missing)(const FbDev* self, const char* mode) = nullptr;
     // Why the driver last declined a pipe operation (shader create, draw_supported, clear, blit, query create or
     // begin): a static string and an optional value (kPipeNoReasonVal: none). gpu-srv clears both before each call.
     static constexpr uint32_t kPipeNoReasonVal = 0xffffffffu;

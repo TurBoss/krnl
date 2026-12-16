@@ -5,6 +5,7 @@
 #include "core/util/sw_tex.h"
 #include "core/util/sw_fmt.h"
 #include "core/util/bc.h"
+#include "core/util/bptc.h"
 
 namespace gpu::sw {
 namespace {
@@ -163,6 +164,14 @@ template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint
         } else if constexpr (F == PipeFmt::kBc4Unorm || F == PipeFmt::kBc4Snorm || F == PipeFmt::kBc5Unorm || F == PipeFmt::kBc5Snorm) {
             auto red = [i](const uint8_t* p) { return bc::is_signed(F) ? bc4_snorm(p, i) : bc3_alpha(p, i); };
             o[0] = red(b), o[1] = bc::block_bytes(F) == 16u ? red(b + 8) : 0.0f, o[2] = 0.0f, o[3] = 1.0f;
+        } else if constexpr (F == PipeFmt::kBc6hUfloat || F == PipeFmt::kBc6hSfloat) {
+            uint16_t h[3];
+            bptc::decode6(b, i, F == PipeFmt::kBc6hSfloat, h);
+            o[0] = h2f(h[0]), o[1] = h2f(h[1]), o[2] = h2f(h[2]), o[3] = 1.0f;
+        } else if constexpr (F == PipeFmt::kBc7Unorm) {
+            uint8_t t[4];
+            bptc::decode7(b, i, t);
+            for (int k = 0; k < 4; ++k) o[k] = un8(t[k]);
         } else {
             bc_color(b + 8, i, true, o);
             o[3] = bc3_alpha(b, i);
@@ -301,7 +310,8 @@ bool select_fns(PipeFmt f, FmtFns& o) {
         SW_COLOR_FORMATS(SW_TEX_FMT)
         SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kZ32FloatS8X24Uint) SW_TEX_FMT(kBc1Unorm)
         SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb) SW_TEX_FMT(kBc4Unorm)
-        SW_TEX_FMT(kBc4Snorm) SW_TEX_FMT(kBc5Unorm) SW_TEX_FMT(kBc5Snorm)
+        SW_TEX_FMT(kBc4Snorm) SW_TEX_FMT(kBc5Unorm) SW_TEX_FMT(kBc5Snorm) SW_TEX_FMT(kBc6hUfloat) SW_TEX_FMT(kBc6hSfloat)
+        SW_TEX_FMT(kBc7Unorm) SW_TEX_FMT(kBc7Srgb)
 #undef SW_TEX_FMT
     default: return false;
     }

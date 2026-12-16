@@ -126,13 +126,13 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindP
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* vp) {
-    if (first == 0 && n) // one viewport without multiViewport
-        if (CViewport* c = rec<CViewport>(cb, Op::kViewport)) c->vp = vp[0];
+    for (uint32_t i = 0; i < n; ++i)
+        if (CViewport* c = rec<CViewport>(cb, Op::kViewport)) c->vp = vp[i], c->index = first + i;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D* sc) {
-    if (first == 0 && n)
-        if (CScissor* c = rec<CScissor>(cb, Op::kScissor)) c->sc = sc[0];
+    for (uint32_t i = 0; i < n; ++i)
+        if (CScissor* c = rec<CScissor>(cb, Op::kScissor)) c->sc = sc[i], c->index = first + i;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdSetLineWidth(VkCommandBuffer cb, float w) { float_cmd(cb, Op::kLineWidth, w); }

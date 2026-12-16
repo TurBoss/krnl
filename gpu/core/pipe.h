@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/drm.h"
+#include "core/fixed.h"
 #include "core/shader/ir.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -246,6 +247,8 @@ inline CoordRows coord_rows(uint32_t flags, uint32_t coord_row, uint32_t h) {
 struct Multisample {
     uint32_t mask = ~0u;
     bool alpha_to_coverage = false, alpha_to_one = false;
+    float min_shading = 0; // samples of a pixel shaded by invocations of their own, a fraction
+    bool per_sample(uint32_t samples) const { return min_shading * static_cast<float>(samples) > 1.0f; }
 };
 
 // Framebuffer coordinates: origin top-left, y down. xw = x + (xn + 1) w / 2, yw = y + (yn + 1) h / 2
@@ -256,6 +259,13 @@ struct Viewport {
 
 struct Rect {
     uint32_t x = 0, y = 0, w = 0, h = 0;
+};
+
+// Viewport and scissor of one viewport index
+struct View {
+    Viewport vp;
+    bool scissor_en = false;
+    Rect scissor;
 };
 
 // glBlitFramebuffer in surface coordinates: [x0, x1) x [y0, y1) edges, a reversed pair mirrors that axis.
@@ -347,9 +357,11 @@ struct State {
     uint32_t ncolor = 0;
     Surface zs;
     uint32_t empty_samples = 1; // samples of draws without any valid target
-    Viewport vp;
+    Viewport vp; // viewport index 0
     bool scissor_en = false;
     Rect scissor;
+    uint32_t views = 1; // viewport indices in use, those from 1 on in more_views
+    View more_views[abi::kPipeMaxViewports - 1];
     Blend blend[kMaxTargets];
     float blend_color[4] = {};
     DepthStencil ds;
@@ -361,6 +373,7 @@ struct State {
     const shader::Module* fs_ir = nullptr;
     Shader* gs = nullptr; // optional; constants and textures are stage kStageGs of cb / tex
     const shader::Module* gs_ir = nullptr;
+    const Fixed* ff = nullptr; // PipeLevel::kFixed: takes the place of the shaders
     EdgeFlags edge;
     VertexBuffer vb[kMaxVertexBuffers];
     Attrib attrib[kMaxAttribs];
@@ -389,6 +402,8 @@ struct Dispatch {
     uint32_t groups[3] = {1, 1, 1};
     Mem indirect;
 };
+
+inline View view(const State& st, uint32_t i) { return i ? st.more_views[i - 1] : View{st.vp, st.scissor_en, st.scissor}; }
 
 // Samples per pixel of the bound targets
 inline uint32_t target_samples(const State& st) {
