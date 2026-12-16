@@ -34,6 +34,6 @@ bool dispatch(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gp
 } // namespace
 
 constinit const SwBackend g_sw_backend{gpu::sw::sw_pipe_caps, shader_create, shader_destroy, draw, clear, blit,
-                                       blit_region, dispatch};
+                                       blit_region, dispatch, gpu::sw::sw_pipe_fmt_caps};
 
 } // namespace gpusrv

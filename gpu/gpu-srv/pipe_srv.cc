@@ -1212,6 +1212,13 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c) {
     c.size = sizeof(c);
 }
 
+bool pipe_fmt_caps(fb::FbDev* dev, PipeFmt fmt, uint32_t& caps) {
+    caps = 0;
+    if (hw_mode(dev)) return dev->pipe_fmt_caps && (caps = dev->pipe_fmt_caps(dev, fmt), true);
+    if (g_sw_backend.fmt_caps) caps = g_sw_backend.fmt_caps(fmt);
+    return g_sw_backend.fmt_caps != nullptr;
+}
+
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words) {
     auto arg = [&](uint32_t i) { return i < words ? abi::rd_le32(cmd + i * 4) : 0u; };
     auto argf = [&](uint32_t i) { return f32(arg(i)); };
@@ -1376,7 +1383,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (!need(3) || nb > abi::kPipeMaxStreamBuffers || nd > abi::kPipeMaxStreamDecls || !need(at + 3 * nd)) return abi::kErrInval;
         pc.nso = 0;
         if (!pc.so_decls.resize(nd)) return abi::kErrNoMem;
-        uint32_t end[abi::kPipeMaxStreamBuffers] = {};
+        uint32_t end[abi::kPipeMaxStreamBuffers] = {}, xfb_max = 0;
         for (uint32_t i = 0; i < nb; ++i) {
             const StreamBind b{arg(3 + 4 * i), arg(4 + 4 * i), arg(5 + 4 * i), arg(6 + 4 * i)};
             if (((b.offset | b.size | b.stride) & 3u) || b.stride > 2048u) return abi::kErrInval;
@@ -1389,6 +1396,12 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
                 n * 4u > pc.so[buf].stride - off)
                 return abi::kErrInval;
             end[buf] = off + n * 4u;
+            if (!xfb_max) {
+                abi::PipeCaps caps;
+                pipe_caps(dev, caps);
+                xfb_max = caps.max_xfb_components ? caps.max_xfb_components : ~0u;
+            }
+            if (end[buf] / 4u > xfb_max) return abi::kErrInval;
             pc.so_decls[i] = {static_cast<shader::Sem>(out & 0xffu), static_cast<uint8_t>(out >> 8), static_cast<uint8_t>(first),
                               static_cast<uint8_t>(n), static_cast<uint8_t>(buf), static_cast<uint16_t>(off)};
         }

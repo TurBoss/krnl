@@ -334,6 +334,8 @@ bool code_grow(Device& d, uint32_t s, uint32_t bytes) {
 
 } // namespace
 
+void gpu_wait_idle(Device& d) { gpu_idle(d); }
+
 // Mesa nv50_tls_realloc: a power of two per thread up to the 64 KiB the hardware addresses. Draws in flight use
 // the old area, so it is released once the GPU is idle.
 bool tls_reserve(Device& d, uint32_t bytes) {
@@ -346,14 +348,21 @@ bool tls_reserve(Device& d, uint32_t bytes) {
     const uint64_t old = a.tls.size;
     d.gpu_heap.release(a.tls.vram, old);
     Mem m = d.alloc(d.gpu_heap, tls_bytes(a, t), 0x10000);
+    if (!m && a.cp_shared) { // compute shared memory in VRAM regrows on its next dispatch
+        d.gpu_heap.release(a.cp_shared.vram, a.cp_shared.size);
+        a.cp_shared = {}, a.cp_groups = a.cp_group_bytes = 0;
+        m = d.alloc(d.gpu_heap, tls_bytes(a, t), 0x10000);
+    }
     const bool grown = static_cast<bool>(m);
     if (!grown) m = d.alloc(d.gpu_heap, old, 0x10000);
     if (!m) return d.fail("accel3d: TLS area lost");
     a.tls = m;
+    d.log("accel3d: TLS ", m.va(), " bytes ", m.size);
     if (grown) a.tls_thread = t;
-    Pb pb(d, 4);
+    Pb pb(d, 8);
     if (!pb.ok()) return false;
     pb.mthd(k3d, mLocalAddress, hi(m.va()), lo(m.va()), static_cast<uint32_t>(__builtin_ctz(a.tls_thread / 8)));
+    if (a.cp_ok) cp_local(pb, a);
     if (grown) d.log("accel3d: TLS area grown to ", t, " bytes per thread");
     return grown;
 }
@@ -454,7 +463,36 @@ uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bo
 
 } // namespace
 
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags, uint32_t clip_enable) {
+// Stream output layout (Mesa nv50_program_create_strmout_state): one interleaved buffer, or separate buffers
+// whose component ranges start at multiples of 4 in the STRMOUT_MAP offset space.
+bool so_layout(const gpu::pipe::StreamOut& so, SoLayout& l) {
+    l = {};
+    if (!so.nbuf) return true;
+    if (so.nbuf > abi::kPipeMaxStreamBuffers) return false;
+    for (uint32_t i = 0; i < so.ndecl; ++i) {
+        const gpu::pipe::StreamDecl& d = so.decl[i];
+        if (d.buffer >= so.nbuf || (d.offset & 3) || !d.count || d.first + d.count > 4) return false;
+        const uint32_t end = d.offset / 4u + d.count;
+        if (end > l.num[d.buffer]) l.num[d.buffer] = end;
+    }
+    if (so.nbuf == 1) {
+        if ((so.buf[0].stride & 3) || so.buf[0].stride >= 0x800 || l.num[0] * 4 > so.buf[0].stride || l.num[0] > 64)
+            return false;
+        l.ctrl = 1 | so.buf[0].stride << 8;
+        l.size = l.num[0];
+        return true;
+    }
+    for (uint32_t b = 0; b < so.nbuf; ++b) {
+        if (so.buf[b].stride != l.num[b] * 4 || l.num[b] > 64) return false;
+        l.base[b] = b ? (l.base[b - 1] + l.num[b - 1] + 3) & ~3u : 0;
+    }
+    l.size = l.base[so.nbuf - 1] + l.num[so.nbuf - 1];
+    l.ctrl = so.nbuf << 4;
+    return l.size <= 0x80;
+}
+
+uint32_t emit_linkage(Pb* pb_, const Prog& vp, const Prog& fp, uint32_t rs_flags, uint32_t clip_enable,
+                      const gpu::pipe::StreamOut* so) {
     const bool two_side = rs_flags & abi::kPipeRsTwoSide;
     uint8_t map[kLinkSlots];
     uint32_t pntc[8] = {};
@@ -510,7 +548,32 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags,
             psiz = m << 4 | ((rs_flags & abi::kPipeRsProgPointSize) ? 1u : 0u), map[m++] = static_cast<uint8_t>(vp.p.outputs[o].slot);
     }
     if (!m) map[m++] = 0x40;
+    // Captured components take the result map slot of their output, or one appended after the linked ones
+    uint8_t smap[kLinkSlots] = {};
+    SoLayout sl;
+    if (so && so->nbuf) {
+        if (!so_layout(*so, sl)) return 0;
+        for (uint32_t i = 0; i < so->ndecl; ++i) {
+            const gpu::pipe::StreamDecl& sd = so->decl[i];
+            const int o = vp_output(vp, sd.sem, sd.index);
+            for (uint32_t k = 0; k < sd.count; ++k) {
+                const uint32_t comp = sd.first + k, off = sl.base[sd.buffer] + sd.offset / 4u + k;
+                uint8_t r = 0x40;
+                if (o >= 0 && (vp.p.outputs[o].mask >> comp & 1))
+                    r = static_cast<uint8_t>(vp.p.outputs[o].slot + __builtin_popcount(vp.p.outputs[o].mask & ((1u << comp) - 1)));
+                uint32_t c = 0;
+                while (c < m && (map[c] != r || smap[c])) ++c;
+                if (c == m) {
+                    if (m >= kLinkSlots) return 0;
+                    map[m++] = r;
+                }
+                smap[c] = static_cast<uint8_t>(0x80 | off);
+            }
+        }
+    }
+    if (!pb_) return m;
     const uint32_t n = (m + 3) / 4;
+    Pb& pb = *pb_;
     pb.mthd(k3d, mBuiltinAttrEn, vp.p.builtin_en);
     pb.mthd(k3d, mSemanticPrimId, 0);
     pb.mthd(k3d, mVpResultMapSize, m);
@@ -527,6 +590,12 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags,
     pb.mthd(k3d, mGpEnable, 0);
     pb.hdr(k3d, mPointCoordReplaceMap, 8);
     for (uint32_t w : pntc) pb.word(w);
+    if (so && so->nbuf) {
+        pb.hdr(k3d, mStrmoutMap, n);
+        for (uint32_t i = 0; i < n; ++i)
+            pb.word(uint32_t{smap[i * 4]} | uint32_t{smap[i * 4 + 1]} << 8 | uint32_t{smap[i * 4 + 2]} << 16 |
+                    uint32_t{smap[i * 4 + 3]} << 24);
+    }
     return m;
 }
 
@@ -535,8 +604,9 @@ void zeta_bind(Pb& pb, const ZSurf* z) {
         pb.mthd(k3d, mZetaEnable, 0);
         return;
     }
-    const uint64_t va = (z->z32 ? kVmZ32Base : kVmZetaBase) + z->vram;
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), z->z32 ? kZetaZ32 : kZetaZ24S8, 0, 0); // tile mode 0: one GOB per block
+    constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
+    const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
+    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, 0); // tile mode 0: one GOB per block
     pb.mthd(k3d, mZetaEnable, 1);
     pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, 1u << 16 | 1);
 }
@@ -785,28 +855,36 @@ namespace {
 uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
 // Raw 32-bit 2D copies between the pitch BO and the zeta copy (Mesa nv50_2d_format: 4-byte formats copy as
-// colour); the storage type of the zeta view keeps the layout the 3D engine expects.
-Surf2d bo_of(const ZSurf& z) { return {kVmBase + z.key, z.pitch_px * 4, z.pitch_px, z.height, false}; }
-Surf2d zeta_of(const ZSurf& z) { return {(z.z32 ? kVmZ32Base : kVmZetaBase) + z.vram, 0, z.width_al, z.height_al, true}; }
+// colour, 8-byte depth as two texels); the storage type of the zeta view keeps the layout the 3D engine expects.
+uint32_t texels(const ZSurf& z, uint32_t px) { return px * zeta_bpp(z) / 4; }
+Surf2d bo_of(const ZSurf& z) { return {kVmBase + z.key, z.pitch_px * zeta_bpp(z), texels(z, z.pitch_px), z.height, false}; }
+Surf2d zeta_of(const ZSurf& z) { return {zeta_view(z.fmt) + z.vram, 0, texels(z, z.width_al), z.height_al, true}; }
 
 // Copies between the depth BO and its zeta copy. 2D pitch surfaces need 64-byte pitches and 256-byte bases
 // (DATA_ERROR otherwise, Mesa nv50 aligns linear pitches to 64): other BOs copy row by row, each row as a
 // one-row surface at the 256-byte boundary below it.
 bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
     const Surf2d bo = bo_of(z), zeta = zeta_of(z);
+    if (zeta_m2mf(z.fmt)) {
+        const uint32_t bpp = zeta_bpp(z);
+        Pb pb(d, m2mf_tiled_words(z.height));
+        if (!pb.ok()) return false;
+        m2mf_tiled(pb, zeta.va, z.width_al * bpp, z.height_al, 0, 0, bo.va, bo.pitch, z.pitch_px * bpp, z.height, to_bo);
+        return true;
+    }
     if (!(bo.pitch & 63) && !(z.key & 0xff)) {
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
-        to_bo ? copy2d(pb, bo, zeta, z.pitch_px, z.height) : copy2d(pb, zeta, bo, z.pitch_px, z.height);
+        to_bo ? copy2d(pb, bo, zeta, bo.w, z.height) : copy2d(pb, zeta, bo, bo.w, z.height);
         return true;
     }
     for (uint32_t y = 0; y < z.height; ++y) {
         const uint64_t row = z.key + uint64_t{y} * bo.pitch, base = row & ~uint64_t{0xff};
-        const uint32_t x = static_cast<uint32_t>(row - base) / 4, w = x + z.pitch_px;
+        const uint32_t x = static_cast<uint32_t>(row - base) / 4, w = x + bo.w;
         const Surf2d line{kVmBase + base, align_up(w * 4, 64), w, 1, false};
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
-        to_bo ? copy_rect(pb, line, zeta, x, 0, 0, y, z.pitch_px, 1) : copy_rect(pb, zeta, line, 0, y, x, 0, z.pitch_px, 1);
+        to_bo ? copy_rect(pb, line, zeta, x, 0, 0, y, bo.w, 1) : copy_rect(pb, zeta, line, 0, y, x, 0, bo.w, 1);
     }
     return true;
 }
@@ -858,10 +936,10 @@ bool evict_oldest(Device& d) {
 
 // The zeta copy of a Z24S8 or Z32F BO of pitch_px x height, made current (`fill`: the caller overwrites it
 // completely).
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, bool z32) {
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt) {
     Accel& a = *d.accel;
     ZSurf* z = zeta_find(a, key);
-    if (z && (z->pitch_px != pitch_px || z->height != height || z->z32 != z32)) {
+    if (z && (z->pitch_px != pitch_px || z->height != height || z->fmt != fmt)) {
         zeta_release(d, *z);
         *z = a.zs[a.zs.size() - 1];
         a.zs.pop();
@@ -869,10 +947,10 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
     }
     if (!z) {
         ZSurf n;
-        n.key = key, n.pitch_px = pitch_px, n.height = height, n.z32 = z32;
-        n.width_al = align_up(pitch_px, 16); // GOB: 64 bytes x 4 rows
+        n.key = key, n.pitch_px = pitch_px, n.height = height, n.fmt = fmt;
+        n.width_al = align_up(pitch_px, 64 / zeta_bpp(n)); // GOB: 64 bytes x 4 rows
         n.height_al = align_up(height, 4);
-        const uint64_t bytes = uint64_t{n.width_al} * n.height_al * 4;
+        const uint64_t bytes = uint64_t{n.width_al} * n.height_al * zeta_bpp(n);
         while (!(n.shadow = d.alloc(d.gpu_heap, bytes, 0x10000)))
             if (!evict_oldest(d)) return nullptr;
         n.vram = n.shadow.vram;
@@ -1182,7 +1260,7 @@ bool draw_hw(Device& d, const Draw& dr) {
     uint64_t zkey = 0;
     if (has_z) {
         // A depth BO the GPU never cleared has no known size: such draws stay in software.
-        if (!a.z24s8 || !to_vram(d, dr.z_off, 1, zkey) || !(z = zeta_find(a, zkey)) || z->z32) return false;
+        if (!a.z24s8 || !to_vram(d, dr.z_off, 1, zkey) || !(z = zeta_find(a, zkey)) || z->fmt != kZetaFmtZ24S8) return false;
         if (W > z->pitch_px) W = z->pitch_px;
         if (H > z->height) H = z->height;
         if (!(z = zeta_acquire(d, zkey, z->pitch_px, z->height, false))) return false;
@@ -1267,7 +1345,7 @@ bool draw_hw(Device& d, const Draw& dr) {
         }
         emit_program(pb, *vp);
         emit_program(pb, *fp);
-        emit_linkage(pb, *vp, *fp);
+        emit_linkage(&pb, *vp, *fp);
 
         const uint64_t vva = kVmBase + vb, vend = vva + bytes - 1;
         uint32_t used = 0;
@@ -1412,7 +1490,7 @@ bool gouraud_tri(Device& d, uint32_t dst, uint32_t pitch_px, uint32_t z_off, boo
         batch_flush(d);
     uint64_t key;
     const ZSurf* zsurf = z_off != 0xffffffffu && a.z24s8 && to_vram(d, z_off, 1, key) ? zeta_find(a, key) : nullptr;
-    if (z_off != 0xffffffffu && (!zsurf || zsurf->z32)) return false;
+    if (z_off != 0xffffffffu && (!zsurf || zsurf->fmt != kZetaFmtZ24S8)) return false;
     a.b_dst = dst, a.b_pitch = pitch_px, a.b_z = z_off, a.b_zw = z_write;
     Prog *vp, *fp;
     if (!a.batch.size() && !ff_progs(d, gouraud_draw(a), vp, fp)) return false; // batch only what can be drawn
@@ -1818,6 +1896,23 @@ bool self_test(Device& d) {
 
 } // namespace
 
+void m2mf_tiled(Pb& pb, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t x_bytes, uint32_t y, uint64_t lin,
+                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear) {
+    const uint32_t tiled = to_linear ? 0x0200 : 0x021c, linear = to_linear ? 0x021c : 0x0200; // LINEAR_IN / OUT
+    pb.mthd(kM2mf, tiled, 0, 0, width_bytes, height, 1, 0); // tile mode 0, one slice at z 0
+    pb.mthd(kM2mf, linear, 1);
+    pb.mthd(kM2mf, to_linear ? 0x0318 : 0x0314, pitch); // PITCH_OUT / PITCH_IN
+    for (uint32_t done = 0; done < lines;) {
+        const uint32_t n = lines - done < kM2mfTiledLines ? lines - done : kM2mfTiledLines;
+        const uint64_t l = lin + uint64_t{done} * pitch, si = to_linear ? blk : l, di = to_linear ? l : blk;
+        pb.mthd(kM2mf, 0x0238, hi(si), hi(di)); // OFFSET_IN_HIGH, OFFSET_OUT_HIGH
+        pb.mthd(kM2mf, 0x030c, lo(si), lo(di)); // OFFSET_IN, OFFSET_OUT
+        pb.mthd(kM2mf, to_linear ? 0x0218 : 0x0234, (y + done) << 16 | x_bytes); // TILING_POSITION_IN / OUT
+        pb.mthd(kM2mf, 0x031c, line_bytes, n, (1 << 8) | 1, 0); // LINE_LENGTH_IN, LINE_COUNT, FORMAT, BUFFER_NOTIFY
+        done += n;
+    }
+}
+
 // Block-linear level l of a TexMip copy: rows of 64-byte GOB width, 4-row GOB height (Mesa tile mode 0). BC
 // levels count rows and columns of 4x4 blocks (Mesa nv50_miptree_init_layout_tiled, util_format_get_nblocks).
 uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l, uint32_t blk) {
@@ -1832,7 +1927,7 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l, uint3
 // Layers (cube map faces) each hold their own chain, layer_stride apart: the chain size aligned to the
 // tile size of level 0 (Mesa nv50_miptree_init_layout_tiled, 64x4 bytes for tile mode 0).
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta, uint32_t layers, uint32_t blk) {
+                  uint64_t span, uint8_t zeta, uint32_t layers, uint32_t blk) {
     Accel& a = *d.accel;
     // BC blocks and wide texels are copied as the 4-byte texels of their bytes: the layout counts bytes, the copy
     // stays exact and needs no 2D float format (16-byte RGBA32_FLOAT copies trap DATA_ERROR on the G86)
@@ -1869,6 +1964,12 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
             for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l, blk)) {
                 const uint64_t base = lvl[l] + (uint64_t{f} * mip(depth, l) + z) * pitch * lh;
                 const Surf2d dst{tex_mip_va(*m) + off, 0, lw, lh, true, fmt};
+                if (zeta_m2mf(zeta)) {
+                    Pb pb(d, m2mf_tiled_words(lh));
+                    if (!pb.ok()) return nullptr;
+                    m2mf_tiled(pb, dst.va, pitch, lh, 0, 0, kVmBase + base, pitch, pitch, lh, false);
+                    continue;
+                }
                 if (!(pitch & 63) && !(base & 0xff)) {
                     Pb pb(d, kCopyWords);
                     if (!pb.ok()) return nullptr;
@@ -1912,7 +2013,7 @@ void resolve(Device& d, uint64_t vram, uint64_t bytes) {
     }
     for (size_t i = 0; i < a->zs.size(); ++i) {
         ZSurf& z = a->zs[i];
-        if (z.active && hit(z.key, uint64_t{z.pitch_px} * 4 * z.height)) (void)zeta_resolve_one(d, z);
+        if (z.active && hit(z.key, uint64_t{z.pitch_px} * zeta_bpp(z) * z.height)) (void)zeta_resolve_one(d, z);
     }
 }
 
@@ -1987,7 +2088,9 @@ bool accel3d_init(Device& d) {
     fifo_poll_errors(d);
     if (d.status != before) return false;
     d.log("accel3d: 3D class ", d.chip->cls_3d, " TPs/MPs ", uint64_t{a->tps} << 8 | a->mps);
-    return self_test(d);
+    if (!self_test(d)) return false;
+    cp_start(d);
+    return true;
 }
 
 namespace {
@@ -2204,7 +2307,7 @@ void hw_vram_free(FbDev* self, uint32_t vram_off, uint64_t bytes) {
         if (c.key < vram + bytes && vram < c.key + uint64_t{c.pitch_px} * 4 * c.h && scanned(d, c))
             (void)nv::disp_flip(d, d.scanout_vram, 0, false);
     drop_range(d, a.cs, &CSurf::mem, vram, bytes, [](const CSurf& c) { return uint64_t{c.pitch_px} * 4 * c.h; });
-    drop_range(d, a.zs, &ZSurf::shadow, vram, bytes, [](const ZSurf& z) { return uint64_t{z.pitch_px} * 4 * z.height; });
+    drop_range(d, a.zs, &ZSurf::shadow, vram, bytes, [](const ZSurf& z) { return uint64_t{z.pitch_px} * zeta_bpp(z) * z.height; });
     drop_range(d, a.pads, &TexPad::mem, vram, bytes, [](const TexPad& p) { return uint64_t{p.w} * p.bpp * p.h; });
     drop_range(d, a.mips, &TexMip::mem, vram, bytes, [](const TexMip& m) { return m.span; });
 }

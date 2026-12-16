@@ -200,6 +200,7 @@ struct ArbEntry {
 };
 
 struct GlslState {
+    Vec<uint32_t> fmt_caps; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps), empty when the pipe does not report them
     Vec<TexImage> tex_images;
     Vec<Obj> objs; // shader and program names share one namespace (name = index + 1)
     ProgObj* cur = nullptr;
@@ -1273,8 +1274,15 @@ bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stag
     return true;
 }
 
-// Components transform feedback records per vertex, and per varying in separate mode
-constexpr uint32_t kMaxCapComps = abi::kPipeMaxStreamDecls, kMaxCapSepComps = 16;
+// Components transform feedback records per vertex, and per varying in separate mode, within the pipe's limit
+uint32_t max_cap_comps() {
+    const uint32_t m = ctx().pipe_caps.max_xfb_components;
+    return m && m < abi::kPipeMaxStreamDecls ? m : abi::kPipeMaxStreamDecls;
+}
+uint32_t max_cap_sep_comps() {
+    const uint32_t m = ctx().pipe_caps.max_xfb_components;
+    return m && m < 16u ? m : 16u;
+}
 
 void link_program(ProgObj& p) {
     GlslState* st = S();
@@ -1331,7 +1339,7 @@ void link_program(ProgObj& p) {
     Vec<const char*> names;
     for (uint32_t off : p.cap_off) names.push(p.cap_names.data() + off);
     const sl::Capture cap{names.data(), static_cast<uint32_t>(names.size()), p.cap_separate,
-                          p.cap_separate ? kMaxCapSepComps : kMaxCapComps};
+                          p.cap_separate ? max_cap_sep_comps() : max_cap_comps()};
     if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), np, frag.data(), frag.size(), cap, gs)) {
         p.log.clear();
         p.log.append(np.log.data(), np.log.size());
@@ -1951,7 +1959,8 @@ void emit_raster() {
            ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on<GL_VERTEX_PROGRAM_TWO_SIDE>() : g.lighting_en && g.light_two_side)
                 ? abi::kPipeRsTwoSide : 0u) |
            (g.provoking == GL_FIRST_VERTEX_CONVENTION && !S()->quads ? abi::kPipeRsFlatFirst : 0u) |
-           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | (upper != up ? 0u : abi::kPipeRsFragCoordLowerLeft);
+           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | (upper != up ? 0u : abi::kPipeRsFragCoordLowerLeft) |
+           (fragment_clamp(g) ? abi::kPipeRsClampFragColor : 0u);
     abi::PipeCull cull = abi::PipeCull::kNone;
     if (g.cull_en)
         cull = g.cull_face == GL_FRONT ? abi::PipeCull::kFront
@@ -3014,6 +3023,12 @@ void pix_stencil_state(uint32_t ref, uint32_t writemask) {
 
 // --- Internal interface (gl_int.h) ---------------------------------------------------------------
 
+uint32_t glsl_fmt_caps(abi::PipeFmt f, uint32_t implied) {
+    const GlslState* st = ctx().glsl;
+    const uint32_t i = static_cast<uint32_t>(f);
+    return st && i < st->fmt_caps.size() ? st->fmt_caps[i] : implied;
+}
+
 bool glsl_init() {
     GlContext& g = ctx();
     if (g.glsl) return true;
@@ -3033,6 +3048,17 @@ bool glsl_init() {
     GlslState* st = gpu::make<GlslState>();
     if (!st) return false;
     g.pipe_caps = caps;
+    r = {};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kFormatCaps);
+    r.cs_shm_id = static_cast<uint32_t>(g.shm_id);
+    r.cs_shm_off = kCapsOff;
+    r.cs_bytes = static_cast<uint32_t>(g.shm_bytes - kCapsOff);
+    if (drm_call(r, &resp) && resp.size >= 4u) {
+        const auto* fc = reinterpret_cast<const uint8_t*>(g.shm_buf) + kCapsOff;
+        const uint32_t n = abi::rd_le32(fc), k = (resp.size - 4u) / 4u < n ? (resp.size - 4u) / 4u : n;
+        if (st->fmt_caps.resize(k))
+            for (uint32_t i = 0; i < k; ++i) st->fmt_caps[i] = abi::rd_le32(fc + 4u + i * 4u);
+    }
     auto lim = [](uint32_t cap, uint32_t max) { return cap && cap < max ? cap : max; };
     sl::Options& o = st->opt;
     o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096) - 1u; // one is kept for the alpha test reference
@@ -5465,8 +5491,8 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
     case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS: *params = static_cast<GLint>(max_dual_source(g)); return max_dual_source(g);
     case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
-    case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = kMaxCapComps; return xfb_ok();
-    case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = kMaxCapSepComps; return xfb_ok();
+    case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = static_cast<GLint>(max_cap_comps()); return xfb_ok();
+    case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = static_cast<GLint>(max_cap_sep_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: *params = sl::kMaxCaptureBuffers; return xfb_ok();
     case GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_geometry_texture_units); return gs_ok();
     case GL_MAX_GEOMETRY_UNIFORM_COMPONENTS: *params = static_cast<GLint>(sl::stage_uniform_components(o)); return gs_ok();

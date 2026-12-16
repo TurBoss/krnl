@@ -658,6 +658,7 @@ void fb_update() {
     state_changed(kSgFrag);
     GlContext& g = ctx();
     flush_tris();
+    const bool clamp = fragment_clamp(g);
     GlFbo *df = find_fbo(g, g.bound_fbo), *rf = find_fbo(g, g.read_fbo);
     // Images both use may get more rows for one of them, which the second pass gives to the other
     for (uint32_t pass = 0; pass < 3; ++pass) {
@@ -668,6 +669,7 @@ void fb_update() {
         if ((!df || fb_aligned(g, *df, g.dfb)) && (!rf || fb_aligned(g, *rf, g.rfb))) break;
     }
     if (active_fb_width(g) != g.coord_w || active_fb_height(g) != g.coord_h || draw_up(g) != g.coord_up) fb_apply_coords();
+    if (fragment_clamp(g) != clamp) state_changed(kSgRaster); // kPipeRsClampFragColor
     g.state_dirty = g.stencil_dirty = true;
     fb_color_write();
 }

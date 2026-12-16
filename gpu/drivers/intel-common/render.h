@@ -18,6 +18,7 @@ struct HwCaps {
     uint32_t max_pitch = 1u << 18;               // bytes
     uint32_t max_vs_rows = 16;                   // vertex URB entry, see UrbRows
     uint32_t max_gather_comps = 4;
+    uint32_t max_units = 32;                     // textures of a shader stage
     uint32_t samples = 1;                        // bit mask of the counts
     bool geometry = true, stream_out = true, cube_arrays = true;
     bool surface_swizzle = true; // surfaces select the channels, otherwise the shaders do (CgOptions::tex_swizzle)
