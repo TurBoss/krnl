@@ -316,6 +316,36 @@ void glResumeTransformFeedback() {
 
 void glDrawTransformFeedback(GLenum mode, GLuint id) { glDrawTransformFeedbackInstanced(mode, id, 1); }
 
+// GL_ARB_transform_feedback3
+namespace {
+bool stream_ok(GLenum target, GLuint index) {
+    const bool per_stream = xfb_ok() && (target == GL_PRIMITIVES_GENERATED || target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    return index < (per_stream ? kVertexStreams : 1u) || !query_slot(target) || (set_err(GL_INVALID_VALUE), false);
+}
+} // namespace
+
+void glBeginQueryIndexed(GLenum target, GLuint index, GLuint id) {
+    if (gl_compile([=] { glBeginQueryIndexed(target, index, id); })) return;
+    if (stream_ok(target, index)) glBeginQuery(target, id);
+}
+
+void glEndQueryIndexed(GLenum target, GLuint index) {
+    if (gl_compile([=] { glEndQueryIndexed(target, index); })) return;
+    if (stream_ok(target, index)) glEndQuery(target);
+}
+
+void glGetQueryIndexediv(GLenum target, GLuint index, GLenum pname, GLint* params) {
+    if (!begin_reject() && stream_ok(target, index)) glGetQueryiv(target, pname, params);
+}
+
+void glDrawTransformFeedbackStream(GLenum mode, GLuint id, GLuint stream) { glDrawTransformFeedbackStreamInstanced(mode, id, stream, 1); }
+
+void glDrawTransformFeedbackStreamInstanced(GLenum mode, GLuint id, GLuint stream, GLsizei instances) {
+    if (gl_compile([=] { glDrawTransformFeedbackStreamInstanced(mode, id, stream, instances); })) return;
+    if (stream >= kVertexStreams) return set_err(GL_INVALID_VALUE);
+    glDrawTransformFeedbackInstanced(mode, id, instances);
+}
+
 // GL_ARB_transform_feedback_instanced
 void glDrawTransformFeedbackInstanced(GLenum mode, GLuint id, GLsizei instances) {
     if (gl_compile([=] { glDrawTransformFeedbackInstanced(mode, id, instances); })) return;

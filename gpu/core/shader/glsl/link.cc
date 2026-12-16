@@ -34,7 +34,7 @@ struct LocUse { // components of one location taken by the inputs or outputs of 
 };
 
 struct CapSym {
-    uint32_t sym = kNone;
+    uint32_t sym = kNone; // kNone: elem components of the buffer are left out, 0 for gl_NextBuffer
     Type type;
     uint32_t slot = 0, comp = 0;
     uint32_t elem = kNone; // element of the output itself
@@ -43,6 +43,7 @@ struct CapSym {
 };
 
 bool subscript(const char* name, size_t len, size_t& base, uint32_t& idx);
+
 
 struct Linker {
     const Shader& vs;
@@ -747,7 +748,7 @@ void Linker::connect(uint32_t a, uint32_t b) {
     uint32_t next = 0;
     clip_distances(a, b, next);
     for (const CapSym& c : caps)
-        if (cap && pr.syms[c.sym].bi == Bi::kClipVertex) links[a][c.sym].slot = next++;
+        if (cap && c.sym != kNone && pr.syms[c.sym].bi == Bi::kClipVertex) links[a][c.sym].slot = next++;
     for (uint32_t i = 0, v; b == 2 && i < co.prelude_syms; ++i) // gl_in[].gl_ClipVertex
         if (co.syms[i].bi == Bi::kClipVertex && co.syms[i].qual == Qual::kGeomIn && (use[b][i].flags & kSymUsed) &&
             (v = find_sym(pr, "gl_ClipVertex")) != kNone && (use[a][v].flags & kSymWritten))
@@ -1038,10 +1039,17 @@ void Linker::capture_symbols(const Capture& c) {
     capture_layouts();
     if (!caps.empty()) return;
     if (c.count && (sh.flags & kShFixedFunction)) return error("transform feedback varyings need a vertex shader");
+    uint32_t buffer = 0;
     for (uint32_t k = 0; k < c.count; ++k) {
         const char* nm = c.names[k];
         CapSym cs;
         bool whole = false;
+        if (!c.separate && capture_layout_name(nm, cs.elem)) {
+            cs.name = add_str(nm), cs.buffer = buffer, buffer += !cs.elem;
+            if (buffer >= kMaxCaptureBuffers) return error("transform feedback varyings use too many buffers");
+            caps.push(cs);
+            continue;
+        }
         if (!capture_path(nm, cs, whole)) {
             error("transform feedback varying '", nm, cs.sym == kNone ? "' is not an output of the last vertex processing stage"
                                                                       : "' is not an element of an output array or structure");
@@ -1059,7 +1067,7 @@ void Linker::capture_symbols(const Capture& c) {
         Use& u = use[last()][cs.sym];
         u.flags |= kSymUsed | (sh.syms[cs.sym].bi == Bi::kClipDistance ? kSymWritten : 0);
         if (cs.elem != kNone && static_cast<int32_t>(cs.elem) > u.max_index) u.max_index = static_cast<int32_t>(cs.elem);
-        cs.name = add_str(nm), cs.buffer = c.separate ? k : 0;
+        cs.name = add_str(nm), cs.buffer = c.separate ? k : buffer;
         caps.push(cs);
     }
 }
@@ -1073,6 +1081,12 @@ void Linker::capture_decls(const Capture& c) {
     const uint32_t max = placed ? ls().opt.max_xfb_components : c.max_comps;
     for (uint32_t k = 0; k < caps.size(); ++k) {
         const CapSym& cs = caps[k];
+        if (cs.sym == kNone) {
+            p.captured.push({cs.name, GlType::kNone, cs.elem, cs.buffer, at[cs.buffer]});
+            if ((at[cs.buffer] += cs.elem * 4u) > max * 4u) return error("too many transform feedback components");
+            p.capture_stride[cs.buffer] = static_cast<uint16_t>(at[cs.buffer]);
+            continue;
+        }
         const Symbol& s = ls().syms[cs.sym];
         const SymLink& l = links[last()][cs.sym];
         const Type e = cs.type.elem();
@@ -1496,6 +1510,15 @@ int32_t find_attrib(const Program& p, const char* name, size_t len) {
         if (str_eqn(name, lb, p.str(a.name)) && (!sub || (a.is_array && idx < a.array)))
             return static_cast<int32_t>(a.location + idx * (a.locs / a.array));
     return -1;
+}
+
+bool capture_layout_name(const char* name, uint32_t& skip) {
+    skip = 0;
+    if (str_eq(name, "gl_NextBuffer")) return true;
+    if (!starts_with(name, "gl_SkipComponents")) return false;
+    const char* n = name + 17;
+    if (n[0] < '1' || n[0] > '4' || n[1]) return false;
+    return skip = static_cast<uint32_t>(n[0] - '0'), true;
 }
 
 int32_t find_frag_output(const Program& p, const char* name, size_t len, uint32_t* index) {

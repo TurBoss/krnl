@@ -5962,6 +5962,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = static_cast<GLint>(max_cap_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = static_cast<GLint>(max_cap_sep_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_BUFFERS: case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: *params = sl::kMaxCaptureBuffers; return xfb_ok();
+    case GL_MAX_VERTEX_STREAMS: *params = kVertexStreams; return xfb_ok();
     case GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_geometry_texture_units); return gs_ok();
     case GL_MAX_GEOMETRY_UNIFORM_COMPONENTS: *params = static_cast<GLint>(sl::stage_uniform_components(o)); return gs_ok();
     case GL_MAX_GEOMETRY_OUTPUT_VERTICES: *params = static_cast<GLint>(o.max_geometry_vertices); return gs_ok();
@@ -6320,6 +6321,11 @@ void glTransformFeedbackVaryings(GLuint prog, GLsizei count, const GLchar* const
     if (!xfb_ok() || (mode != GL_INTERLEAVED_ATTRIBS && mode != GL_SEPARATE_ATTRIBS)) return set_err(GL_INVALID_ENUM);
     if (count < 0 || (mode == GL_SEPARATE_ATTRIBS && count > static_cast<GLsizei>(sl::kMaxCaptureBuffers)))
         return set_err(GL_INVALID_VALUE);
+    uint32_t skip, buffers = 1;
+    for (GLsizei i = 0; i < count; ++i) {
+        if (!sl::capture_layout_name(names[i], skip)) continue;
+        if (mode == GL_SEPARATE_ATTRIBS || (!skip && ++buffers > sl::kMaxCaptureBuffers)) return set_err(GL_INVALID_OPERATION);
+    }
     p->cap_names.clear(), p->cap_off.clear();
     p->cap_separate = mode == GL_SEPARATE_ATTRIBS;
     for (GLsizei i = 0; i < count; ++i) {

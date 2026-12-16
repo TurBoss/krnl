@@ -257,7 +257,7 @@ struct Capture {
 
 struct Captured {
     uint32_t name = 0;
-    GlType type = GlType::kNone;
+    GlType type = GlType::kNone; // kNone for gl_NextBuffer and gl_SkipComponents
     uint32_t size = 1; // array elements recorded
     uint32_t buffer = 0, offset = 0; // bytes from the start of the vertex
 };
@@ -369,5 +369,7 @@ int32_t find_attrib(const Program& p, const char* name, size_t len);
 
 // Resolves a glGetFragDataLocation name ("a", "a[0]", "a[2]"); returns -1 if not active.
 int32_t find_frag_output(const Program& p, const char* name, size_t len, uint32_t* index = nullptr);
+// The names of GL_ARB_transform_feedback3 that are no variables: the components to leave out, 0 for gl_NextBuffer
+bool capture_layout_name(const char* name, uint32_t& skip);
 
 } // namespace gpu::shader::glsl

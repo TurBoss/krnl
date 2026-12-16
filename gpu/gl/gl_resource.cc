@@ -106,7 +106,7 @@ struct Query {
         const uint32_t b = xfb_buffer(i);
         uint32_t n = 0;
         for (uint32_t k = 0; k < p->captured.size(); ++k)
-            if (p->captured[k].buffer == b) {
+            if (p->captured[k].buffer == b && p->captured[k].type != sl::GlType::kNone) {
                 if (out) out[n] = static_cast<GLint>(k);
                 ++n;
             }
@@ -114,6 +114,7 @@ struct Query {
     }
     uint32_t find(const char* s) const {
         for (uint32_t i = 0; i < count(); ++i) {
+            if (iface == kVarying && p->captured[i].type == sl::GlType::kNone) continue; // not a variable
             bool array;
             const char *a = name(i, array), *b = s;
             while (*a && *a == *b) ++a, ++b;

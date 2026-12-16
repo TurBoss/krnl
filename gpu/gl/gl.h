@@ -2911,6 +2911,14 @@ void glResumeTransformFeedback(void);
 void glDrawTransformFeedback(GLenum mode, GLuint id);
 void glDrawTransformFeedbackInstanced(GLenum mode, GLuint id, GLsizei instances);
 
+// GL_ARB_transform_feedback3
+#define GL_MAX_VERTEX_STREAMS                  0x8E71
+void glBeginQueryIndexed(GLenum target, GLuint index, GLuint id);
+void glEndQueryIndexed(GLenum target, GLuint index);
+void glGetQueryIndexediv(GLenum target, GLuint index, GLenum pname, GLint* params);
+void glDrawTransformFeedbackStream(GLenum mode, GLuint id, GLuint stream);
+void glDrawTransformFeedbackStreamInstanced(GLenum mode, GLuint id, GLuint stream, GLsizei instances);
+
 // GL_ARB_query_buffer_object
 #define GL_QUERY_BUFFER                        0x9192
 #define GL_QUERY_BUFFER_BINDING                0x9193
