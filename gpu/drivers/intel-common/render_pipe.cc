@@ -114,7 +114,8 @@ uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
     if (tex && fmt_filter(f)) c |= abi::kFmtCapFilter;
     if (tex && !i.compressed && !zs) c |= abi::kFmtCapTexBuffer;
     if (!zs && !fmt_render(f)) return c;
-    c |= abi::kFmtCapRender | (hw_caps(dev(self)).samples > 1 ? abi::kFmtCapMultisample : 0u);
+    const HwCaps& hw = hw_caps(dev(self));
+    c |= abi::kFmtCapRender | (hw.samples > 1 && (!hw.ms_blocks || i.bytes <= 8) ? abi::kFmtCapMultisample : 0u);
     return c | (zs || integer ? 0u : abi::kFmtCapBlend);
 }
 
