@@ -54,10 +54,11 @@ usr::ShmVaMap g_shm;     // request buffers of the clients
 uint32_t load(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 void store(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
+// Wakes the client with the first event after its client_arm().
 void signal(Session* s) {
     if (!s->events) return;
-    __atomic_fetch_add(&s->events->event, 1u, __ATOMIC_SEQ_CST);
-    if (!__atomic_exchange_n(&s->events->waiting, 0u, __ATOMIC_SEQ_CST)) return;
+    const uint32_t before = __atomic_fetch_add(&s->events->event, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s->events->waiting, __ATOMIC_SEQ_CST) != before) return;
     usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kFutexWake, 0, reinterpret_cast<uintptr_t>(&s->events->event), 0, 0, 3));
 }
 
