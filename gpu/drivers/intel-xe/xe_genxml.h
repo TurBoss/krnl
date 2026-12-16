@@ -373,6 +373,31 @@ struct MI_COPY_MEM_MEM {
     }
 };
 
+// instruction MI_STORE_REGISTER_MEM (gen110.xml)
+struct MI_STORE_REGISTER_MEM {
+    static constexpr uint32_t kLength = 4;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 2;
+    uint32_t AddCSMMIOStartOffset = 0;
+    bool PredicateEnable = false;
+    bool UseGlobalGTT = false;
+    uint32_t MICommandOpcode = 36;
+    uint32_t CommandType = 0;
+    uint64_t RegisterAddress = 0;
+    uint64_t MemoryAddress = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(AddCSMMIOStartOffset, 19, 19));
+        dw[0] |= uint32_t(detail::u(PredicateEnable, 21, 21));
+        dw[0] |= uint32_t(detail::u(UseGlobalGTT, 22, 22));
+        dw[0] |= uint32_t(detail::u(MICommandOpcode, 23, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::a(RegisterAddress, 2, 22));
+        detail::put2(dw + 2, detail::a(MemoryAddress, 2, 63));
+    }
+};
+
 // instruction MI_FLUSH_DW (gen110.xml)
 struct MI_FLUSH_DW {
     static constexpr uint32_t kLength = 5;

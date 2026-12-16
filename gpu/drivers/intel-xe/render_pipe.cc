@@ -20,11 +20,19 @@ struct ClampVar {
     XeShader* sh;
 };
 
+// Geometry shader program for the outputs of a vertex shader
+struct GsVar {
+    gpu::Vec<eu::VueSlot> in;
+    uint64_t clamp = 0;
+    XeShader* sh = nullptr;
+};
+
 // pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour, and
 // variants that clamp the coordinates of GL_CLAMP samplers with linear filtering.
 struct PipeShader {
     XeShader* var[2][P::kMaxTargets] = {};
     gpu::Vec<ClampVar> clamp_var;
+    gpu::Vec<GsVar*> gs_var;
     bool color0_all = false, color_in = false;
 };
 
@@ -47,7 +55,8 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
-                 abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset;
+                 abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry;
+    c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = 16;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
@@ -58,14 +67,56 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.samples_bits = c.timer_bits = 64, c.sample_counts = 1 | 2 | 4 | 8 | 16;
 }
 
+void gs_var_free(Device& d, GsVar* v) {
+    shader_destroy(d, v->sh);
+    gpu::destroy(v);
+}
+
+bool clamp_module(const S::Module& ir, uint64_t clamp, S::Module& out) {
+    uint8_t units[eu::kMaxTexUnits];
+    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(clamp >> (u * 3) & 7);
+    return S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, out);
+}
+
+// Compiled on first use with vertex shader outputs in this order
+const XeShader* gs_variant(Device& d, PipeShader* p, const S::Module& ir, const gpu::Vec<eu::VueSlot>& in, uint64_t clamp) {
+    for (const GsVar* v : p->gs_var) {
+        bool same = v->clamp == clamp && v->in.size() == in.size();
+        for (size_t i = 0; same && i < in.size(); ++i) same = v->in[i].sem == in[i].sem && v->in[i].index == in[i].index;
+        if (same) return v->sh;
+    }
+    auto* v = gpu::make<GsVar>();
+    if (!v) return nullptr;
+    bool ok = p->gs_var.reserve(p->gs_var.size() + 1);
+    for (const eu::VueSlot& s : in) ok = ok && v->in.push(s);
+    S::Module m;
+    ok = ok && (!clamp || clamp_module(ir, clamp, m));
+    eu::CgOptions o;
+    o.gs_inputs = &v->in, v->clamp = clamp;
+    if (!ok || !(v->sh = shader_create(d, clamp ? m : ir, o))) return gpu::destroy(v), nullptr;
+    (void)p->gs_var.push(v);
+    return v->sh;
+}
+
+// A vertex shader with exactly the inputs of ir shows whether it can run at all
+bool gs_create(Device& d, PipeShader* p, const S::Module& ir) {
+    gpu::Vec<eu::VueSlot> in;
+    for (const S::Io& io : ir.inputs)
+        if (io.sem != S::Sem::kPosition && io.sem != S::Sem::kPointSize && io.sem != S::Sem::kPrimitiveId &&
+            !in.push({io.sem, io.index}))
+            return false;
+    return gs_variant(d, p, ir, in, 0) != nullptr;
+}
+
 P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     Device& d = dev(self);
     auto* p = gpu::make<PipeShader>();
     if (!p) return no(d, "out of memory"), nullptr;
     p->color0_all = ir.stage == S::Stage::kFragment && ir.color0_all;
     for (const S::Io& io : ir.inputs) p->color_in |= ir.stage == S::Stage::kFragment && io.sem == S::Sem::kColor;
-    p->var[0][0] = shader_create(d, ir, eu::CgOptions{});
-    if (!p->var[0][0]) {
+    const bool gs = ir.stage == S::Stage::kGeometry;
+    if (!gs) p->var[0][0] = shader_create(d, ir, eu::CgOptions{});
+    if (gs ? !gs_create(d, p, ir) : !p->var[0][0]) {
         gpu::destroy(p);
         return nullptr;
     }
@@ -77,6 +128,7 @@ void shader_destroy_hook(FbDev* self, P::Shader* s) {
     for (auto& group : ps(s)->var)
         for (XeShader* v : group) shader_destroy(dev(self), v);
     for (ClampVar& v : ps(s)->clamp_var) shader_destroy(dev(self), v.sh);
+    for (GsVar* v : ps(s)->gs_var) gs_var_free(dev(self), v);
     gpu::destroy(ps(s));
 }
 
@@ -96,10 +148,8 @@ uint64_t clamp_mask(const P::State& st, uint32_t stage) {
 XeShader* clamp_variant(Device& d, PipeShader* p, const S::Module& ir, uint64_t clamp, uint32_t n, bool flat, bool a0) {
     for (const ClampVar& v : p->clamp_var)
         if (v.clamp == clamp && v.n == n && v.flat == flat && v.a0 == a0) return v.sh;
-    uint8_t units[eu::kMaxTexUnits];
-    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(clamp >> (u * 3) & 7);
     S::Module m;
-    if (!S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m)) return nullptr;
+    if (!clamp_module(ir, clamp, m)) return nullptr;
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(n), o.flatshade = flat, o.src0_alpha = a0;
     XeShader* sh = shader_create(d, m, o);
@@ -140,19 +190,74 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
         if (st.color[i].valid() && !fmt_render(st.color[i].fmt)) return no(d, "colour target format", pipe_ev(st.color[i].fmt));
     if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil) && !depth_supported(d, st.zs))
         return false;
-    for (uint32_t s = 0; s < P::kGfxStages; ++s)
-        for (uint32_t u = 0; u < P::kMaxUnits; ++u)
+    for (uint32_t s = 0; s < P::kStages; ++s)
+        for (uint32_t u = 0; (s < P::kGfxStages || (s == P::kStageGs && st.gs)) && u < P::kMaxUnits; ++u)
             if (st.tex[s][u].bound() && !tex_supported(d, st.tex[s][u].tex)) return false;
     return true;
 }
 
-bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
+// Textures and constants of a pipe stage that its program reads
+bool setup_stage(Device& d, const P::State& st, uint32_t stage, const eu::Program& prog, StageBind& out) {
+    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
+        if (!(prog.tex_mask >> u & 1)) continue;
+        const P::TexBinding& tb = st.tex[stage][u];
+        if (!tb.bound()) {
+            out.tex[u] = HwSurf{}; // null surface: reads return 0
+            out.tex[u].type = kSurftypeNull;
+            continue;
+        }
+        if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
+        out.samp[u] = tb.samp;
+        out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
+    }
+    for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
+        const P::CBuf& c = st.cb[stage][b];
+        out.cb[b].cpu = c.cpu, out.cb[b].bytes = c.bytes;
+        out.cb[b].addr = c.cpu || !c.mem.size ? 0 : pool_va(d, c.mem);
+    }
+    return true;
+}
+
+// Where the hardware keeps the write position of each stream buffer for draws that append
+bool setup_stream_pos(Device& d, DrawSetup& s) {
+    Render& r = *d.r3d;
+    for (uint32_t i = 0; i < s.so.nbuf; ++i) {
+        const uint64_t start = s.so_addr[i], end = start + s.so.buf[i].mem.size;
+        if (start == end) continue;
+        for (size_t k = r.stream_pos.size(); k-- > 0;) {
+            const Render::StreamPos& p = r.stream_pos[k];
+            if (s.so.append ? p.start == start : p.start < end && start < p.end) {
+                if (s.so.append) {
+                    s.so_offset[i] = p.pos.gtt;
+                    break;
+                }
+                (void)r.qfree.push(p.pos); // recorded over
+                r.stream_pos[k] = r.stream_pos.back(), r.stream_pos.pop();
+            }
+        }
+        if (s.so_offset[i]) continue;
+        if (s.so.append) return no(d, "stream output appended to nothing");
+        Render::StreamPos p{start, end, {}};
+        if (!r.stream_pos.reserve(r.stream_pos.size() + 1) || !slot_alloc(d, p.pos)) return no(d, "stream output position");
+        (void)r.stream_pos.push(p);
+        s.so_offset[i] = p.pos.gtt;
+    }
+    return true;
+}
+
+bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage) {
     const uint64_t vclamp = clamp_mask(st, 0);
     s.vs = vclamp ? (st.vs_ir ? clamp_variant(d, ps(st.vs), *st.vs_ir, vclamp, 1, false, false) : nullptr) : ps(st.vs)->var[0][0];
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade, clamp_mask(st, 1),
                               st.ms.alpha_to_coverage && P::target_samples(st) > 1)
                  : d.r3d->empty_fs;
     if (!s.vs || !s.fs) return no(d, "program variant");
+    if (st.gs) {
+        s.gs = st.gs_ir ? gs_variant(d, ps(st.gs), *st.gs_ir, s.vs->prog.vue, clamp_mask(st, P::kStageGs)) : nullptr;
+        if (!s.gs) return no(d, "geometry program variant");
+        s.gs_in = st.gs_ir->gs_in, s.gs_out = st.gs_ir->gs_out, s.gs_stage = gs_stage;
+        if (!setup_stage(d, st, P::kStageGs, s.gs->prog, *gs_stage)) return false;
+    }
     s.nrt = st.ncolor;
     bool sized = false;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
@@ -167,6 +272,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
         s.fb_width = sized && s.fb_width < st.color[i].width ? s.fb_width : st.color[i].width;
         s.fb_height = sized && s.fb_height < st.color[i].height ? s.fb_height : st.color[i].height;
+        s.layers = s.layers > st.color[i].layers ? s.layers : st.color[i].layers;
         sized = true;
     }
     for (uint32_t k = 0; k < 4; ++k) s.blend_color[k] = st.blend_color[k];
@@ -181,37 +287,18 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
             return no(d, "stencil target shadow");
         s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
+        s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
     }
     s.samples = P::target_samples(st), s.ms = st.ms;
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
-    for (uint32_t stg = 0; stg < P::kGfxStages; ++stg) {
-        const XeShader* sh = stg ? s.fs : s.vs;
-        if (!sh) continue;
-        for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
-            if (!(sh->prog.tex_mask >> u & 1)) continue;
-            const P::TexBinding& tb = st.tex[stg][u];
-            if (!tb.bound()) {
-                s.tex[stg][u] = HwSurf{}; // null surface: reads return 0
-                s.tex[stg][u].type = kSurftypeNull;
-                continue;
-            }
-            if (!tex_surface(d, tb.tex, s.tex[stg][u])) return no_else(d, "texture shadow");
-            s.samp[stg][u] = tb.samp;
-            s.samp[stg][u].unnormalized |= sh->prog.rect_mask >> u & 1;
-        }
-        for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
-            const P::CBuf& c = st.cb[stg][b];
-            s.cb[stg][b].cpu = c.cpu, s.cb[stg][b].bytes = c.bytes;
-            s.cb[stg][b].addr = c.cpu || !c.mem.size ? 0 : pool_va(d, c.mem);
-        }
-    }
+    if (!setup_stage(d, st, 0, s.vs->prog, s.stage[0]) || !setup_stage(d, st, 1, s.fs->prog, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {
         const P::VertexBuffer& v = st.vb[i];
         if (!v.mem.size) continue;
         s.vb[i].addr = pool_va(d, v.mem), s.vb[i].size = v.mem.size > 0xffffffffu ? 0xffffffffu : uint32_t(v.mem.size);
         s.vb[i].stride = v.stride, s.vb[i].divisor = v.divisor;
     }
-    if (st.edge.on) {
+    if (st.edge.on && !st.gs) { // the edges of geometry shader output all are boundaries
         const uint64_t n = st.edge.mem.size;
         s.edge.addr = pool_va(d, st.edge.mem), s.edge.size = n > 0xffffffffu ? 0xffffffffu : uint32_t(n);
         s.edge.stride = st.edge.stride, s.edge_flags = true;
@@ -229,6 +316,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         for (uint32_t k = 0; k < 4; ++k) s.elem_const[l][k] = st.attrib_value[l][k];
     s.so = st.so;
     for (uint32_t i = 0; i < s.so.nbuf; ++i) s.so_addr[i] = pool_va(d, s.so.buf[i].mem);
+    if (!setup_stream_pos(d, s)) return false;
     if (dr.indexed) {
         s.ib_addr = pool_va(d, st.ib.mem), s.ib_bytes = st.ib.index_bytes;
         s.ib_size = st.ib.mem.size > 0xffffffffu ? 0xffffffffu : uint32_t(st.ib.mem.size);
@@ -252,7 +340,7 @@ Range range_of(const HwSurf& s) {
 bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < a.end; }
 bool same_surf(const HwSurf& a, const HwSurf& b) {
     return a.addr == b.addr && a.format == b.format && a.pitch == b.pitch && a.width == b.width && a.height == b.height &&
-           a.tiled_y == b.tiled_y;
+           a.tiled_y == b.tiled_y && a.depth == b.depth;
 }
 
 // Undoes a partly written addition to a batch
@@ -265,7 +353,7 @@ struct BatchMark {
 // A draw without depth or stencil tests leaves the buffers of the draws before it bound, if they cover its targets.
 void keep_zs(const OpenDraws& o, DrawSetup& s) {
     if (!o.open || o.samples != s.samples) return;
-    auto covers = [&](const HwSurf& z) { return z.width >= s.fb_width && z.height >= s.fb_height; };
+    auto covers = [&](const HwSurf& z) { return z.width >= s.fb_width && z.height >= s.fb_height && z.depth >= s.layers; };
     if (!s.has_depth && o.has_depth && covers(o.depth)) s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;
     if (!s.has_stencil && o.has_stencil && covers(o.stencil)) s.has_stencil = true, s.stencil = o.stencil, s.ds.stencil = false;
 }
@@ -331,12 +419,14 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
         const uint64_t b = a + uint64_t{s.draw.count} * s.ib_bytes;
         add({a < e ? a : e, b < e ? b : e});
     }
-    for (uint32_t stg = 0; stg < P::kGfxStages; ++stg) {
-        for (uint32_t b = 0; b < P::kMaxCbufs; ++b)
-            if (s.cb[stg][b].addr) add({s.cb[stg][b].addr, s.cb[stg][b].addr + s.cb[stg][b].bytes});
-        for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
-            if (s.tex[stg][u].addr) add(range_of(s.tex[stg][u]));
-    }
+    auto stage = [&](const StageBind& x) {
+        for (const HwCbuf& c : x.cb)
+            if (c.addr) add({c.addr, c.addr + c.bytes});
+        for (const HwSurf& t : x.tex)
+            if (t.addr) add(range_of(t));
+    };
+    stage(s.stage[0]), stage(s.stage[1]);
+    if (s.gs) stage(*s.gs_stage);
     return ok;
 }
 
@@ -351,9 +441,12 @@ bool append_draw(Device& d, const DrawSetup& s) {
         const Range r{s.so_addr[i], s.so_addr[i] + s.so.buf[i].mem.size};
         next = next && !draws_write(o, r) && !draws_read(o, r);
     }
+    const uint32_t rows = s.gs ? s.gs->prog.gs_entry_rows : 0;
+    next = next && rows <= o.gs_rows; // the URB is divided once per batch
     if (o.open && !next && !draws_submit(d)) return false;
+    if (!next) o.gs_rows = rows;
     const BatchMark at(o.draws);
-    if (!emit_draw(d, o.draws, s, next)) { // the draws before it stay complete
+    if (!emit_draw(d, o.draws, s, next, o.gs_rows)) { // the draws before it stay complete
         at.rewind(o.draws);
         if (!next) d.r3d->d16 = -1;
         return false;
@@ -375,19 +468,25 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!st.vs) return no(d, "no vertex shader");
     // shadows are refreshed by their own submissions before the draw batch is built
     DrawSetup* s = gpu::make<DrawSetup>();
-    if (!s) return no(d, "out of memory");
+    StageBind* gs_stage = st.gs ? gpu::make<StageBind>() : nullptr;
+    if (!s || (st.gs && !gs_stage)) return gpu::destroy(s), gpu::destroy(gs_stage), no(d, "out of memory");
     ++d.r3d->serial;
-    bool ok = setup_draw(d, st, dr, *s);
-    XeQuery* q = st.count_samples ? d.r3d->query : nullptr;
-    if (q) s->count = true, s->count_begin = q->counted ? 0 : q->open.gtt, s->count_end = q->open.gtt + 8;
+    bool ok = setup_draw(d, st, dr, *s, gs_stage), counts = false;
+    XeQuery* q[kCountKinds];
+    for (uint32_t k = 0; k < kCountKinds; ++k) {
+        q[k] = (k == kCountSamples ? st.count_samples : st.count_prims) ? d.r3d->query[k] : nullptr;
+        if (!q[k]) continue;
+        s->count[k] = {q[k]->counted ? 0 : q[k]->open.gtt, q[k]->open.gtt + 8}, counts = true;
+    }
     if (ok) keep_zs(d.r3d->od, *s);
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
-    ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!q || draws_submit(d) || no(d, "query submission"));
-    if (ok && q) q->counted = true, q->open.seqno = request_seqno(*d.rcs);
+    ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
+    for (XeQuery* x : q)
+        if (ok && x) x->counted = true, x->open.seqno = request_seqno(*d.rcs);
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
             if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem);
-    gpu::destroy(s);
+    gpu::destroy(s), gpu::destroy(gs_stage);
     return ok;
 }
 
@@ -424,7 +523,8 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
                 continue;
             }
             if (!color_target(d, s, full, t)) return no(d, "colour target shadow");
-            if (!rect_clear_color(d, t, r, bits, m)) return no(d, "colour clear", pipe_ev(s.fmt));
+            for (uint32_t l = 0; l < s.layers; ++l)
+                if (!rect_clear_color(d, layer_of(t, l), r, bits, m)) return no(d, "colour clear", pipe_ev(s.fmt));
             shadows_gpu_wrote(d, s.mem);
         }
     const P::Surface& z = st.zs;

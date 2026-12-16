@@ -52,7 +52,7 @@ uint64_t texture_bytes(P::PipeFmt f, uint32_t w, uint32_t h, uint32_t layers, ui
 // Single-sampled view of one sample of a colour surface
 HwSurf slice(const HwSurf& s, uint32_t i) {
     HwSurf h = s;
-    h.samples = 1, h.addr = s.addr + uint64_t{i} * s.pitch * s.qpitch, h.qpitch = 0, h.bytes = 0;
+    h.samples = 1, h.depth = 1, h.addr = s.addr + uint64_t{i} * s.pitch * s.qpitch, h.qpitch = 0, h.bytes = 0;
     return h;
 }
 
@@ -126,15 +126,16 @@ bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& ou
         out.addr += image(s.width, s.height, s.samples, ShadowKind::kDepth, z.bytes).bytes() * s.depth;
     }
     out.format = color ? fmt_tex(s.fmt) : a.hw, out.integer = color && P::fmt_is_integer(s.fmt);
-    out.width = s.width, out.height = s.height, out.pitch = m.pitch, out.qpitch = color ? m.rows : 0;
-    out.samples = s.samples, out.tiled_y = true, out.bytes = m.bytes() * (color ? s.samples : 1);
+    out.width = s.width, out.height = s.height, out.pitch = m.pitch, out.qpitch = color || s.layers > 1 ? m.rows : 0;
+    out.samples = s.samples, out.tiled_y = true, out.bytes = m.bytes() * (color ? s.samples : 1) * s.layers;
+    out.depth = s.layers;
     return true;
 }
 
 bool ms_clear_color(Device& d, const P::Surface& s, const P::Rect& r, const uint32_t c[4], uint8_t mask) {
     HwSurf t;
     if (!ms_target(d, s, ShadowKind::kColor, t)) return false;
-    for (uint32_t i = 0; i < s.samples; ++i)
+    for (uint32_t i = 0; i < s.samples * s.layers; ++i)
         if (!rect_clear_color(d, slice(t, i), r, c, mask)) return false;
     return true;
 }
