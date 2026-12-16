@@ -335,6 +335,8 @@ constexpr Gen gen(const char* name, uint16_t verx10, const Layout* l, const OpTa
     g.align16 = verx10 < 110, g.align1_3src = verx10 >= 110;
     g.has_lsc = g.has_systolic = verx10 >= 125;
     g.has_dword_mul = verx10 >= 80 && verx10 < 110;
+    g.vec4_dispatch = verx10 < 80, g.split_send = verx10 >= 90;
+    g.stateless_bti = verx10 >= 80 ? 253 : 255;
     return g;
 }
 

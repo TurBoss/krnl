@@ -29,7 +29,18 @@ enum class DrmOp : uint32_t {
     kPipeQuery    = 11, // Write PipeQueryResult of pipe query handle to client SHM (cs_shm_id, cs_shm_off); flags kPipeQueryWait
     kBufRead      = 12, // Copy width bytes at offset x of BO handle to client SHM (cs_shm_id, cs_shm_off) after prior work
     kShmRelease   = 13, // The client drops SHM cs_shm_id it presented before: the server unmaps it
+    kFormatCaps   = 14, // Write the PipeFmt capability table to client SHM (cs_shm_id, cs_shm_off, max cs_bytes): the
+                        // entry count, then one u32 of kFmtCap* per PipeFmt; resp.size = bytes written. kErrNotImpl:
+                        // the pipe does not report them, its formats keep their implied capabilities.
 };
+
+// kFormatCaps flags of one PipeFmt
+constexpr uint32_t kFmtCapRender      = 1u << 0; // colour or depth/stencil target
+constexpr uint32_t kFmtCapBlend       = 1u << 1; // colour target with blending
+constexpr uint32_t kFmtCapFilter      = 1u << 2; // linear texture filtering
+constexpr uint32_t kFmtCapMultisample = 1u << 3; // multisampled target at the PipeCaps sample counts
+constexpr uint32_t kFmtCapTexBuffer   = 1u << 4; // texel buffer format
+constexpr uint32_t kFmtCapVertex      = 1u << 5; // vertex attribute format
 
 // Capability bits reported in DrmResp::caps
 constexpr uint32_t kDrmCapDumbBuffer = 1u << 0; // CPU-accessible SHM GEM buffers
@@ -465,7 +476,8 @@ struct PipeCaps {
     uint32_t max_gs_vertices, max_gs_vec4s; // a geometry shader's output vertices, and vec4s over all of them
     uint32_t max_gs_inputs, max_gs_outputs; // vec4s per vertex
     uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
-    uint32_t reserved[2];
+    uint32_t reserved[1];
+    uint32_t max_xfb_components; // kPipeSetStreamOut components per buffer; 0 = not reported
 };
 static_assert(sizeof(PipeCaps) == 160);
 
@@ -551,6 +563,8 @@ constexpr uint32_t kPipeRsDiscard       = 1u << 16; // primitives are not raster
 constexpr uint32_t kPipeRsMultisample   = 1u << 17; // multisampled targets: coverage and depth per sample position, else
                                                     // all samples of a pixel follow its centre
 constexpr uint32_t kPipeRsPointSmooth   = 1u << 18; // antialiased round points, without sprite coordinates
+constexpr uint32_t kPipeRsClampFragColor = 1u << 19; // colour outputs clamp to [0, 1] before blending (ARB_color_buffer_float);
+                                                     // pipes that ignore it rely on the clamp in the shader
 
 // kPipeSetSamples flags, applied to the fragment before the depth and stencil tests. The alpha of colour output 0
 // selects the covered samples; afterwards alpha becomes 1 in all colour outputs.

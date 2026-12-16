@@ -5,7 +5,7 @@
 // Every batch programs the whole pipeline, in the order of Mesa iris_upload_dirty_render_state
 // (src/gallium/drivers/iris/iris_state.c). Field values follow iris / anv / isl unless noted.
 
-#include "render.h"
+#include "drivers/intel-common/render_state.h"
 #include "regs.h"
 #include "xe_genxml.h"
 
@@ -13,73 +13,17 @@ namespace fb::xe {
 
 namespace {
 
-namespace P = gpu::pipe;
-namespace S = gpu::shader;
 using namespace gx;
 
 // MOCS index 5 (WB, L3) << 1: DG1 table (i915 intel_mocs.c dg1_mocs_table, Mesa isl_mocs)
 constexpr uint32_t kMocs = 10;
 // DG1 (Mesa intel_device_info.c): 546 VS threads, 768 KB URB in 8 L3 banks, 32 KB push constants
-constexpr uint32_t kVsThreads = 546, kPsThreadsPerPsd = 63, kUrbKb = 768, kL3Banks = 8, kPushKb = 32;
-constexpr uint32_t kGsThreads = 336;
-constexpr uint32_t kVsUrbMin = 64, kVsUrbMax = 3576, kGsUrbMin = 16, kGsUrbMax = 1548;
+constexpr uint32_t kVsThreads = 546, kPsThreadsPerPsd = 63, kGsThreads = 336, kUrbKb = 768, kL3Banks = 8, kPushKb = 32;
+constexpr UrbLimits kUrb = {kUrbKb - 4 * kL3Banks, kPushKb, 64, 3576, 16, 1548};
 constexpr uint32_t kEdgeVb = 30;       // vertex buffer slot of the polygon edge flags
 constexpr uint32_t kConstVb = 31;       // vertex buffer slot of constant attributes and the SGVS element
 static_assert(P::kMaxVertexBuffers <= kEdgeVb);
 constexpr uint32_t kSlotBytes = 16;     // constant attribute bytes per location
-constexpr float kHwMaxLod = 14.0f;
-
-// Barycentric interpolation bits of eu::Program::bary_mask (WM BarycentricInterpolationMode order)
-constexpr uint32_t kBaryNonPersp = 0x38;
-
-uint32_t fbits(float f) {
-    uint32_t u;
-    __builtin_memcpy(&u, &f, 4);
-    return u;
-}
-
-float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
-float minf(float a, float b) { return a < b ? a : b; }
-float maxf(float a, float b) { return a > b ? a : b; }
-
-// Round to nearest through int32: 32-bit ppc lacks the 64-bit float conversion helpers.
-float roundf_(float v) {
-    v = clampf(v, -1e9f, 1e9f);
-    return static_cast<float>(static_cast<int32_t>(v >= 0 ? v + 0.5f : v - 0.5f));
-}
-
-// The URB behind the push constants in chunks of 8 KB: vertex, then geometry shader entries
-struct UrbSplit {
-    uint32_t vs = 0, gs = 0, vs_start = 0, gs_start = 0;
-};
-
-// Each stage gets its minimum and a share of the rest by what it could use (intel_get_urb_config).
-UrbSplit urb_split(const UrbRows& rows) {
-    struct Stage {
-        uint32_t rows, min, max;
-        uint32_t chunks(uint32_t n) const { return (n * rows * 64 + 8191) / 8192; }
-        uint32_t entries(uint32_t c) const {
-            uint32_t n = c * 8192 / (rows * 64);
-            n = n < max ? n : max;
-            return rows < 9 ? n & ~7u : n;
-        }
-    };
-    const uint32_t gs_rows = rows.gs;
-    const Stage vs{rows.vs, kVsUrbMin, kVsUrbMax}, gs{gs_rows, kGsUrbMin, kGsUrbMax};
-    uint32_t nv = vs.chunks(vs.min), ng = gs_rows ? gs.chunks(gs.min) : 0;
-    const uint32_t wv = vs.chunks(vs.max) - nv, wg = gs_rows ? gs.chunks(gs.max) - ng : 0;
-    uint32_t room = (kUrbKb - 4 * kL3Banks - kPushKb) / 8 - nv - ng;
-    room = room < wv + wg ? room : wv + wg;
-    const uint32_t more = (wv * room + (wv + wg) / 2) / (wv + wg);
-    nv += more, ng += room - more;
-    return {vs.entries(nv), gs_rows ? gs.entries(ng) : 0, kPushKb / 8, kPushKb / 8 + (gs_rows ? nv : 0)};
-}
-
-template <class T> uint32_t* put_cmd(Batch& b, const T& s) {
-    uint32_t* p = b.dw(T::kLength);
-    if (p) s.pack(p);
-    return p;
-}
 
 void pipe_control(Batch& b, const PIPE_CONTROL& pc, uint32_t scratch) {
     if (uint32_t* p = put_cmd(b, pc); p && pc.PostSyncOperation) {
@@ -202,134 +146,27 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     r.pack(p);
 }
 
-// GL_CLAMP has no TCM mode: nearest filtering clamps to the edge texel, linear filtering clamps to the border
-// with the shader clamping the coordinates to [0, 1] (clamp_variant, like i965's gl_clamp_mask).
-uint32_t wrap_mode(abi::PipeWrap w, bool linear) {
-    switch (w) {
-    case abi::PipeWrap::kClamp: return linear ? 4 : 2;
-    case abi::PipeWrap::kRepeat: return 0;            // TCM_WRAP
-    case abi::PipeWrap::kMirroredRepeat: return 1;    // TCM_MIRROR
-    case abi::PipeWrap::kClampToEdge: return 2;       // TCM_CLAMP
-    case abi::PipeWrap::kClampToBorder: return 4;     // TCM_CLAMP_BORDER
-    case abi::PipeWrap::kMirrorClampToEdge: return 5; // TCM_MIRROR_ONCE
-    }
-    return 0;
-}
-
-// Hardware compare functions (3D_Compare_Function) per abi::PipeCompare.
-constexpr uint32_t kCmp[] = {1, 2, 3, 4, 5, 6, 7, 0};
-// SAMPLER_STATE ShadowFunction passes when the comparison is false (iris translate_shadow_func).
-constexpr uint32_t kShadowCmp[] = {0, 4, 6, 2, 7, 3, 5, 1};
-
-// Hardware stencil operations (3D_Stencil_Operation) per abi::PipeStencilOp.
-uint32_t stencil_op(abi::PipeStencilOp o) {
-    constexpr uint32_t kOp[] = {0, 1, 2, 3, 4, 7, 5, 6};
-    return kOp[static_cast<uint32_t>(o) & 7];
-}
-
-uint32_t cmp_func(abi::PipeCompare c, const uint32_t* table) {
-    const uint32_t i = static_cast<uint32_t>(c);
-    return table[i < 8 ? i : 7];
+uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf&) {
+    SAMPLER_BORDER_COLOR_STATE bc;
+    bc.BorderColorFloatRed = s.border[0], bc.BorderColorFloatGreen = s.border[1];
+    bc.BorderColorFloatBlue = s.border[2], bc.BorderColorFloatAlpha = s.border[3];
+    return b.state_of(bc, 64);
 }
 
 void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t border_off) {
-    SAMPLER_STATE x;
-    const bool filter = !t.integer;
-    const bool lin_min = filter && s.min == abi::PipeFilter::kLinear;
-    const bool lin_mag = filter && s.mag == abi::PipeFilter::kLinear;
-    x.MinModeFilter = lin_min ? SAMPLER_STATE::MAPFILTER_LINEAR : SAMPLER_STATE::MAPFILTER_NEAREST;
-    x.MagModeFilter = lin_mag ? SAMPLER_STATE::MAPFILTER_LINEAR : SAMPLER_STATE::MAPFILTER_NEAREST;
-    x.MipModeFilter = s.mip == abi::PipeMipFilter::kNone      ? SAMPLER_STATE::MIPFILTER_NONE
-                      : s.mip == abi::PipeMipFilter::kNearest || !filter ? SAMPLER_STATE::MIPFILTER_NEAREST
-                                                                         : SAMPLER_STATE::MIPFILTER_LINEAR;
-    if (s.max_aniso >= 2 && filter) {
-        if (lin_min) x.MinModeFilter = SAMPLER_STATE::MAPFILTER_ANISOTROPIC, x.AnisotropicAlgorithm = 1;
-        if (lin_mag) x.MagModeFilter = SAMPLER_STATE::MAPFILTER_ANISOTROPIC;
-        const uint32_t r = (s.max_aniso - 2) / 2;
-        x.MaximumAnisotropy = r > SAMPLER_STATE::RATIO161 ? SAMPLER_STATE::RATIO161 : r;
-    }
-    x.UAddressMinFilterRoundingEnable = x.VAddressMinFilterRoundingEnable = x.RAddressMinFilterRoundingEnable = lin_min;
-    x.UAddressMagFilterRoundingEnable = x.VAddressMagFilterRoundingEnable = x.RAddressMagFilterRoundingEnable = lin_mag;
-    if (s.compare != abi::kPipeNone) x.ShadowFunction = cmp_func(static_cast<abi::PipeCompare>(s.compare), kShadowCmp);
+    auto x = sampler_state<SAMPLER_STATE>(s, t, border_off);
     x.LODPreClampMode = SAMPLER_STATE::CLAMP_MODE_OGL;
-    x.MinLOD = clampf(s.min_lod, 0.0f, kHwMaxLod), x.MaxLOD = clampf(s.max_lod, 0.0f, kHwMaxLod);
-    if (s.mip == abi::PipeMipFilter::kNone && x.MinLOD > 0.0f) x.MinLOD = 0.0f, x.MagModeFilter = x.MinModeFilter; // always the base level
-    x.TextureLODBias = clampf(s.lod_bias, -16.0f, 15.0f);
-    if (t.type == kSurftypeCube && !s.cube_faces) {
-        // seamless cube filtering, all coordinates in CUBE mode (i965 genX_state_upload.c)
-        // UNVERIFIED: edge texels against the software pipe's cube sampling
-        x.CubeSurfaceControlMode = SAMPLER_STATE::OVERRIDE;
-        x.TCXAddressControlMode = x.TCYAddressControlMode = x.TCZAddressControlMode = 3;
-    } else {
-        const bool linear = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
-        x.TCXAddressControlMode = wrap_mode(s.wrap[0], linear);
-        x.TCYAddressControlMode = wrap_mode(s.wrap[1], linear);
-        x.TCZAddressControlMode = wrap_mode(s.wrap[2], linear);
-    }
-    x.NonnormalizedCoordinateEnable = s.unnormalized;
-    x.BorderColorPointer = border_off;
     x.pack(p);
 }
 
-// BLENDFACTOR_* (3D_Color_Buffer_Blend_Factor); destination alpha is 1 for targets without alpha, the second
-// source's with alpha to one, which the hardware applies to the first only
-uint32_t blend_factor(abi::PipeBlendFactor f, bool dst_alpha_one, bool src1_alpha_one) {
-    using F = abi::PipeBlendFactor;
-    switch (f) {
-    case F::kZero: return 0x11;
-    case F::kOne: return 0x01;
-    case F::kSrcColor: return 0x02;
-    case F::kOneMinusSrcColor: return 0x12;
-    case F::kDstColor: return 0x05;
-    case F::kOneMinusDstColor: return 0x15;
-    case F::kSrcAlpha: return 0x03;
-    case F::kOneMinusSrcAlpha: return 0x13;
-    case F::kDstAlpha: return dst_alpha_one ? 0x01 : 0x04;
-    case F::kOneMinusDstAlpha: return dst_alpha_one ? 0x11 : 0x14;
-    case F::kConstColor: return 0x07;
-    case F::kOneMinusConstColor: return 0x17;
-    case F::kConstAlpha: return 0x08;
-    case F::kOneMinusConstAlpha: return 0x18;
-    case F::kSrcAlphaSaturate: return dst_alpha_one ? 0x11 : 0x06; // min(As, 1 - 1) = 0
-    case F::kSrc1Color: return 0x09;
-    case F::kOneMinusSrc1Color: return 0x19;
-    case F::kSrc1Alpha: return src1_alpha_one ? 0x01 : 0x0a;
-    case F::kOneMinusSrc1Alpha: return src1_alpha_one ? 0x11 : 0x1a;
-    }
-    return 0x01;
-}
-
-// GL logic op order to LOGICOP_*, whose bit n is the result for source / destination bits s d = n.
-uint32_t logic_op(abi::PipeLogicOp op) {
-    static constexpr uint8_t kMap[] = {LOGICOP_CLEAR, LOGICOP_AND, LOGICOP_AND_REVERSE, LOGICOP_COPY,
-                                       LOGICOP_AND_INVERTED, LOGICOP_NOOP, LOGICOP_XOR, LOGICOP_OR,
-                                       LOGICOP_NOR, LOGICOP_EQUIV, LOGICOP_INVERT, LOGICOP_OR_REVERSE,
-                                       LOGICOP_COPY_INVERTED, LOGICOP_OR_INVERTED, LOGICOP_NAND, LOGICOP_SET};
-    const auto k = static_cast<uint32_t>(op);
-    return k < sizeof(kMap) ? kMap[k] : LOGICOP_COPY;
-}
-
-// MIN / MAX ignore the factors in GL; program ONE like i965 (brw_cc.c).
-void blend_entry(BLEND_STATE_ENTRY& e, const P::Blend& bl, bool integer, bool alpha_one, bool to_one) {
-    e.ColorBufferBlendEnable = bl.enable && !integer && !bl.logic;
-    e.LogicOpEnable = bl.logic, e.LogicOpFunction = logic_op(bl.logic_op);
-    const bool mm_c = bl.eq_rgb == abi::PipeBlendEq::kMin || bl.eq_rgb == abi::PipeBlendEq::kMax;
-    const bool mm_a = bl.eq_a == abi::PipeBlendEq::kMin || bl.eq_a == abi::PipeBlendEq::kMax;
-    e.SourceBlendFactor = mm_c ? 1 : blend_factor(bl.src_rgb, alpha_one, to_one);
-    e.DestinationBlendFactor = mm_c ? 1 : blend_factor(bl.dst_rgb, alpha_one, to_one);
-    e.SourceAlphaBlendFactor = mm_a ? 1 : blend_factor(bl.src_a, alpha_one, to_one);
-    e.DestinationAlphaBlendFactor = mm_a ? 1 : blend_factor(bl.dst_a, alpha_one, to_one);
-    e.ColorBlendFunction = static_cast<uint32_t>(bl.eq_rgb);
-    e.AlphaBlendFunction = static_cast<uint32_t>(bl.eq_a);
-    e.WriteDisableRed = !(bl.color_mask & 1), e.WriteDisableGreen = !(bl.color_mask & 2);
-    e.WriteDisableBlue = !(bl.color_mask & 4), e.WriteDisableAlpha = !(bl.color_mask & 8);
-    e.PreBlendColorClampEnable = e.PostBlendColorClampEnable = true;
-    e.ColorClampRange = BLEND_STATE_ENTRY::COLORCLAMP_RTFORMAT;
-}
-
-bool indep_alpha(const P::Blend& b) {
-    return b.enable && (b.src_rgb != b.src_a || b.dst_rgb != b.dst_a || b.eq_rgb != b.eq_a);
-}
+// For stage_surfaces()
+struct Hw {
+    static constexpr uint32_t kSurf = 64, kAddr = 32;
+    static constexpr auto surf = fill_rss;
+    static constexpr auto raw = fill_raw;
+    static constexpr auto sampler = fill_sampler;
+    static constexpr auto border = border_color;
+};
 
 // Sample locations (intel_sample_positions.h has the same ones)
 T3DSTATE_SAMPLE_PATTERN sample_pattern() {
@@ -350,39 +187,6 @@ T3DSTATE_SAMPLE_PATTERN sample_pattern() {
 
 uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
 
-uint32_t topology(abi::PipePrim p) {
-    switch (p) {
-    case abi::PipePrim::kPoints: return 1;
-    case abi::PipePrim::kLines: return 2;
-    case abi::PipePrim::kLineLoop: return 16;
-    case abi::PipePrim::kLineStrip: return 3;
-    case abi::PipePrim::kTriangles: return 4;
-    case abi::PipePrim::kTriangleStrip: return 5;
-    case abi::PipePrim::kTriangleFan: return 6;
-    case abi::PipePrim::kQuads: return 7;      // _3DPRIM_QUADLIST
-    case abi::PipePrim::kQuadStrip: return 8;  // _3DPRIM_QUADSTRIP
-    case abi::PipePrim::kPolygon: return 0x0e; // _3DPRIM_POLYGON
-    case abi::PipePrim::kLinesAdj: return 9;   // _3DPRIM_LINELIST_ADJ and following
-    case abi::PipePrim::kLineStripAdj: return 10;
-    case abi::PipePrim::kTrianglesAdj: return 11;
-    case abi::PipePrim::kTriangleStripAdj: return 12;
-    }
-    return 4;
-}
-
-bool points_or_lines(const DrawSetup& s) {
-    if (s.gs) return s.gs_out != S::GsPrim::kTriangles || s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill;
-    const abi::PipePrim p = s.draw.prim;
-    if (p == abi::PipePrim::kPoints || p == abi::PipePrim::kLines || p == abi::PipePrim::kLineLoop ||
-        p == abi::PipePrim::kLineStrip || p == abi::PipePrim::kLinesAdj || p == abi::PipePrim::kLineStripAdj)
-        return true;
-    return s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill;
-}
-
-uint32_t fill_mode(abi::PipePolyMode m) {
-    return m == abi::PipePolyMode::kLine ? 1 : m == abi::PipePolyMode::kPoint ? 2 : 0;
-}
-
 uint32_t cull_mode(abi::PipeCull c) {
     switch (c) {
     case abi::PipeCull::kNone: return T3DSTATE_RASTER::CULLMODE_NONE;
@@ -393,140 +197,14 @@ uint32_t cull_mode(abi::PipeCull c) {
     return T3DSTATE_RASTER::CULLMODE_NONE;
 }
 
-// Binding table size: render targets 0..7, textures from kBtTex, pulled constants from kBtCbuf.
-uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
-    uint32_t n = fs ? 1 : 0;
-    if (fs) {
-        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-            if (p.color_mask >> i & 1) n = n > i + 1 ? n : i + 1;
-        n = n > nrt ? n : nrt;
-    }
-    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
-        if (p.tex_mask >> u & 1) n = n > eu::kBtTex + u + 1 ? n : eu::kBtTex + u + 1;
-    if (p.pull.size()) n = eu::kBtCbuf + static_cast<uint32_t>(p.pull.size());
-    return n;
+// UNVERIFIED: visibility to the push constant fetch after the CS-stall / constant-invalidate PIPE_CONTROL
+void copy_dword(Batch& b, uint32_t to, uint64_t from) {
+    MI_COPY_MEM_MEM m;
+    m.DestinationMemoryAddress = to, m.SourceMemoryAddress = from;
+    if (uint32_t* x = put_cmd(b, m)) b.reloc_cmd(x + 1);
 }
 
-uint32_t sampler_count(uint32_t n) {
-    const uint32_t c = (n + 3) / 4;
-    return c > 4 ? 4 : c;
-}
-
-struct StageState {
-    uint32_t bt = 0, nbt = 0;        // binding table offset and entries
-    uint32_t samplers = 0, nsamp = 0; // SAMPLER_STATE table
-    uint32_t push = 0;               // push constant buffer offset
-};
-
-// Push buffer: eu::Program::push vec4s gathered from the constant buffers and the driver values.
-// copied: the command streamer fills in some of them
-bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out, bool& copied) {
-    if (!p.push_regs) return true;
-    uint32_t* q = nullptr;
-    out = b.alloc(p.push_regs * 32, 32, &q);
-    if (!q) return false;
-    for (uint32_t k = 0; k < p.push.size() && k < 2 * p.push_regs; ++k) {
-        const eu::PushRef& r = p.push[k];
-        uint32_t* dst = &b.state[out / 4 + 4 * k];
-        if (r.binding == eu::kDriverCb) {
-            for (uint32_t c = 0; c < 4; ++c) dst[c] = drv[c];
-            continue;
-        }
-        if (r.binding >= P::kMaxCbufs) continue;
-        const HwCbuf& c = cb[r.binding];
-        const uint64_t at = uint64_t{r.vec4} * 16;
-        if (at >= c.bytes) continue; // beyond the bound range: zero, also the rest of a vec4
-        const uint32_t n = c.bytes - at < 16 ? static_cast<uint32_t>(c.bytes - at) / 4 : 4;
-        if (c.cpu) {
-            __builtin_memcpy(dst, c.cpu + at, n * 4);
-        } else if (c.addr) {
-            // UBO data in VRAM: copied by the command streamer ahead of the constant fetch
-            // UNVERIFIED: visibility to the push constant fetch after the CS-stall / constant-invalidate PIPE_CONTROL
-            copied = true;
-            for (uint32_t w = 0; w < n; ++w) {
-                MI_COPY_MEM_MEM m;
-                m.DestinationMemoryAddress = out + 16 * k + 4 * w;
-                m.SourceMemoryAddress = c.addr + at + 4 * w;
-                if (uint32_t* x = put_cmd(b, m)) b.reloc_cmd(x + 1);
-            }
-        }
-    }
-    return !b.oom;
-}
-
-// Surface states and binding table of one stage.
-bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
-                    StageState& st) {
-    const bool fs = p.stage == S::Stage::kFragment;
-    for (uint32_t i = 0; i < st.nbt; ++i) b.state[st.bt / 4 + i] = null_ss;
-    if (fs)
-        for (uint32_t i = 0; i < s.nrt && i < st.nbt; ++i) {
-            if (!s.rt[i].addr) continue; // unbound target keeps the null surface
-            uint32_t* q = nullptr;
-            const uint32_t off = b.alloc(64, 64, &q);
-            if (!q) return false;
-            fill_rss(q, s.rt[i], true);
-            b.state[st.bt / 4 + i] = off;
-        }
-    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
-        if (!(p.tex_mask >> u & 1)) continue;
-        uint32_t* q = nullptr;
-        const uint32_t off = b.alloc(64, 64, &q);
-        if (!q) return false;
-        fill_rss(q, bind.tex[u], false);
-        if (bind.tex[u].local) b.reloc_state(off + 32, true);
-        b.state[st.bt / 4 + eu::kBtTex + u] = off;
-    }
-    for (uint32_t k = 0; k < p.pull.size(); ++k) {
-        const uint16_t n = p.pull[k];
-        if (n >= P::kMaxCbufs) continue;
-        const HwCbuf& c = bind.cb[n];
-        if (!c.bytes || (!c.cpu && !c.addr)) continue;
-        uint64_t addr = c.addr;
-        uint32_t data = 0;
-        if (c.cpu) {
-            data = b.put(c.cpu, c.bytes, 64);
-            if (b.oom) return false;
-            addr = data;
-        }
-        uint32_t* q = nullptr;
-        const uint32_t off = b.alloc(64, 64, &q);
-        if (!q) return false;
-        fill_raw(q, addr, c.bytes);
-        if (c.cpu) b.reloc_state(off + 32);
-        b.state[st.bt / 4 + eu::kBtCbuf + k] = off;
-    }
-    // samplers and border colours
-    uint32_t n = 0;
-    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
-        if (p.tex_mask >> u & 1) n = u + 1;
-    st.nsamp = n;
-    if (!n) return true;
-    uint32_t border[eu::kMaxTexUnits] = {};
-    for (uint32_t u = 0; u < n; ++u) {
-        if (!(p.tex_mask >> u & 1)) continue;
-        SAMPLER_BORDER_COLOR_STATE bc;
-        const float* c = bind.samp[u].border;
-        bc.BorderColorFloatRed = c[0], bc.BorderColorFloatGreen = c[1];
-        bc.BorderColorFloatBlue = c[2], bc.BorderColorFloatAlpha = c[3];
-        border[u] = b.state_of(bc, 64);
-    }
-    uint32_t* q = nullptr;
-    st.samplers = b.alloc(16 * n, 32, &q);
-    if (!q) return false;
-    for (uint32_t u = 0; u < n; ++u)
-        if (p.tex_mask >> u & 1) fill_sampler(&b.state[st.samplers / 4 + 4 * u], bind.samp[u], bind.tex[u], border[u]);
-    return !b.oom;
-}
-
-// Fragment input k reads the VUE slot of the matching vertex output (-1: none).
-int32_t vue_slot(const eu::Program& vs, const eu::FsInput& in) {
-    for (uint32_t k = 0; k < vs.vue.size(); ++k)
-        if (vs.vue[k].sem == in.sem && vs.vue[k].index == in.index) return static_cast<int32_t>(k + 2);
-    return -1;
-}
-
-// Stream output stage: declarations name VUE slots in buffer order with holes for skipped components, at most 128
+// Stream output stage
 bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     const P::StreamOut& so = s.so;
     if (!so.nbuf) {
@@ -548,29 +226,8 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
         put_cmd(b, x);
     }
     gpu::Vec<SO_DECL> decls;
-    uint32_t next[abi::kPipeMaxStreamBuffers] = {}, used = 0;
-    for (uint32_t i = 0; i < so.ndecl; ++i) {
-        const P::StreamDecl& d = so.decl[i];
-        SO_DECL e;
-        e.OutputBufferSlot = d.buffer;
-        used |= 1u << d.buffer;
-        for (uint32_t hole = (d.offset - next[d.buffer]) / 4; hole;) {
-            const uint32_t n = hole < 4 ? hole : 4;
-            e.HoleFlag = true, e.ComponentMask = (1u << n) - 1;
-            if (!decls.push(e)) return false;
-            hole -= n;
-        }
-        next[d.buffer] = d.offset + d.count * 4u;
-        uint32_t first = d.first;
-        int32_t slot = vue_slot(vs, {d.sem, d.index});
-        if (d.sem == S::Sem::kPosition) slot = 1;
-        if (d.sem == S::Sem::kLayer) slot = vs.layer ? 0 : -1, first = 1; // header dword
-        if (d.sem == S::Sem::kPointSize) slot = vs.point_size ? 0 : -1, first = 3;
-        e.HoleFlag = slot < 0, e.RegisterIndex = slot < 0 ? 0 : static_cast<uint32_t>(slot);
-        e.ComponentMask = ((1u << d.count) - 1) << (slot < 0 ? 0 : first);
-        if (!decls.push(e)) return false;
-    }
-    if (decls.size() > 128) return false;
+    uint32_t used = 0;
+    if (!stream_decls(so, vs, decls, used)) return false;
     T3DSTATE_SO_DECL_LIST l;
     l.DWordLength = 1 + 2 * static_cast<uint32_t>(decls.size());
     l.StreamtoBufferSelects0 = used, l.NumEntries0 = static_cast<uint32_t>(decls.size());
@@ -606,51 +263,14 @@ bool emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Pro
         sw.Attribute[0].ComponentOverrideZ = sw.Attribute[0].ComponentOverrideW = true;
         sw.Attribute[0].ConstantSource = SF_OUTPUT_ATTRIBUTE_DETAIL::CONST_0000;
     }
-    // The attributes are read from 32 slots at most
-    int32_t first = static_cast<int32_t>(fs.fs_first_slot);
-    if (!first) {
-        for (const eu::FsInput& in : fs.fs_inputs)
-            if (const int32_t slot = vue_slot(vs, in); slot >= 0 && (!first || slot < first)) first = slot;
-        first = first ? first & ~1 : 2;
-    }
-    int32_t last = first;
-    for (uint32_t k = 0; k < fs.fs_inputs.size(); ++k) {
-        const eu::FsInput& in = fs.fs_inputs[k];
-        if (in.hole) continue;
-        SF_OUTPUT_ATTRIBUTE_DETAIL none; // attributes without swizzle are placed where they are read
-        SF_OUTPUT_ATTRIBUTE_DETAIL& a = k < eu::kSwizAttrs ? sw.Attribute[k] : none;
-        if (in.flat) sbe.ConstantInterpolationEnable |= 1u << k;
-        if (in.sem == S::Sem::kPointCoord) {
-            sbe.PointSpriteTextureCoordinateEnable |= 1u << k;
-            continue;
-        }
-        const int32_t slot = vue_slot(vs, in);
-        if (slot < 0 && in.sem == S::Sem::kPrimitiveId) {
-            sbe.PrimitiveIDOverrideAttributeSelect = k;
-            sbe.PrimitiveIDOverrideComponentX = sbe.PrimitiveIDOverrideComponentY = true;
-            sbe.PrimitiveIDOverrideComponentZ = sbe.PrimitiveIDOverrideComponentW = true;
-            continue;
-        }
-        if (slot < 0) {
-            a.ComponentOverrideX = a.ComponentOverrideY = a.ComponentOverrideZ = a.ComponentOverrideW = true;
-            a.ConstantSource = SF_OUTPUT_ATTRIBUTE_DETAIL::CONST_0001_FLOAT;
-            continue;
-        }
-        a.SourceAttribute = static_cast<uint32_t>(slot - first);
-        if (k >= eu::kSwizAttrs && slot != first + static_cast<int32_t>(k)) return false;
-        const bool facing = (s.rs.flags & abi::kPipeRsTwoSide) && in.sem == S::Sem::kColor &&
-                            vue_slot(vs, {S::Sem::kBackColor, in.index}) == slot + 1;
-        if (facing) a.SwizzleSelect = SF_OUTPUT_ATTRIBUTE_DETAIL::INPUTATTR_FACING;
-        last = slot + facing > last ? slot + facing : last;
-    }
-    sbe.AttributeSwizzleEnable = true;
+    const auto prim_id = [&](uint32_t k, SF_OUTPUT_ATTRIBUTE_DETAIL&) {
+        sbe.PrimitiveIDOverrideAttributeSelect = k;
+        sbe.PrimitiveIDOverrideComponentX = sbe.PrimitiveIDOverrideComponentY = true;
+        sbe.PrimitiveIDOverrideComponentZ = sbe.PrimitiveIDOverrideComponentW = true;
+    };
+    if (!sbe_attributes<SF_OUTPUT_ATTRIBUTE_DETAIL>(s, vs, fs, sbe, sw.Attribute, prim_id)) return false;
     sbe.NumberofSFOutputAttributes = nattr;
     sbe.ForceVertexURBEntryReadOffset = sbe.ForceVertexURBEntryReadLength = true;
-    if (last - first >= 32) return false;
-    sbe.VertexURBEntryReadOffset = static_cast<uint32_t>(first) / 2;
-    sbe.VertexURBEntryReadLength = static_cast<uint32_t>(last - first) / 2 + 1;
-    sbe.PointSpriteTextureCoordinateOrigin =
-        s.rs.flags & abi::kPipeRsPointSpriteLowerLeft ? T3DSTATE_SBE::LOWERLEFT : T3DSTATE_SBE::UPPERLEFT;
     for (uint32_t& f : sbe.AttributeActiveComponentFormat) f = T3DSTATE_SBE::ACTIVE_COMPONENT_XYZW;
     put_cmd(b, sbe);
     put_cmd(b, sw);
@@ -685,7 +305,7 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
         VERTEX_BUFFER_STATE v;
         v.VertexBufferIndex = i, v.AddressModifyEnable = true, v.MOCS = kMocs, v.L3BypassDisable = true;
         v.BufferPitch = s.vb[i].stride, v.BufferStartingAddress = s.vb[i].addr, v.BufferSize = s.vb[i].size;
-        v.NullVertexBuffer = !s.vb[i].addr && !s.vb[i].local;
+        v.NullVertexBuffer = !s.vb[i].size;
         if (uint32_t* x = put_cmd(b, v); x && s.vb[i].local) b.reloc_cmd(x + 1);
     }
     if (s.edge_flags) {
@@ -793,7 +413,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     const eu::Program& fs = s.fs->prog;
     const eu::Program* gs = s.gs ? &s.gs->prog : nullptr;
     const eu::Program& last = gs ? *gs : vs; // feeds stream output, the clipper and the fragment shader
-    const UrbSplit urb = urb_split(rows);
+    const UrbSplit urb = urb_split(kUrb, rows);
     StageState st[3]; // VS, PS, GS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
@@ -872,25 +492,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     // viewport, depth range, scissor
     const P::Viewport& v = s.vp;
     const bool halfz = s.rs.flags & abi::kPipeRsClipHalfZ, clamp = s.rs.flags & abi::kPipeRsDepthClamp;
-    SF_CLIP_VIEWPORT vp;
-    vp.ViewportMatrixElementm00 = v.w * 0.5f, vp.ViewportMatrixElementm11 = v.h * 0.5f;
-    vp.ViewportMatrixElementm22 = halfz ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
-    vp.ViewportMatrixElementm30 = v.x + v.w * 0.5f, vp.ViewportMatrixElementm31 = v.y + v.h * 0.5f;
-    vp.ViewportMatrixElementm32 = halfz ? v.znear : (v.zfar + v.znear) * 0.5f;
+    auto vp = sf_viewport<SF_CLIP_VIEWPORT>(s);
     {
-        // intel_calculate_guardband_size: 16K guardband centred on the render area
-        const float m00 = vp.ViewportMatrixElementm00, m11 = vp.ViewportMatrixElementm11;
-        const float m30 = vp.ViewportMatrixElementm30, m31 = vp.ViewportMatrixElementm31;
         const float fw = static_cast<float>(s.fb_width), fh = static_cast<float>(s.fb_height);
-        if (m00 != 0 && m11 != 0) {
-            const float x0 = minf(0, minf(m30 + m00, m30 - m00)), x1 = maxf(fw, maxf(m30 + m00, m30 - m00));
-            const float y0 = minf(0, minf(m31 + m11, m31 - m11)), y1 = maxf(fh, maxf(m31 + m11, m31 - m11));
-            const float gx0 = (x0 + x1) / 2 - 16384.0f, gx1 = (x0 + x1) / 2 + 16384.0f;
-            const float gy0 = (y0 + y1) / 2 - 16384.0f, gy1 = (y0 + y1) / 2 + 16384.0f;
-            vp.XMinClipGuardband = (gx0 - m30) / m00, vp.XMaxClipGuardband = (gx1 - m30) / m00;
-            const float ya = (gy0 - m31) / m11, yb = (gy1 - m31) / m11;
-            vp.YMinClipGuardband = minf(ya, yb), vp.YMaxClipGuardband = maxf(ya, yb);
-        }
         const float vx0 = minf(v.x, v.x + v.w), vx1 = maxf(v.x, v.x + v.w);
         const float vy0 = minf(v.y, v.y + v.h), vy1 = maxf(v.y, v.y + v.h);
         vp.XMinViewPort = clampf(vx0, 0, fw - 1), vp.XMaxViewPort = clampf(vx1, 0, fw) - 1;
@@ -964,9 +568,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         const P::CoordRows fc = P::coord_rows(s.rs.flags, s.rs.coord_row, s.fb_height);
         const uint32_t fdrv[4] = {fbits(fc.scale), fbits(fc.offset), 0, 0};
         bool copied = false;
-        if (!push_constants(b, vs, s.stage[0].cb, vdrv, st[0].push, copied) ||
-            !push_constants(b, fs, s.stage[1].cb, fdrv, st[1].push, copied) ||
-            (gs && !push_constants(b, *gs, s.gs_stage->cb, fdrv, st[2].push, copied)))
+        if (!push_constants(b, vs, s.stage[0].cb, vdrv, st[0].push, copied, copy_dword) ||
+            !push_constants(b, fs, s.stage[1].cb, fdrv, st[1].push, copied, copy_dword) ||
+            (gs && !push_constants(b, *gs, s.gs_stage->cb, fdrv, st[2].push, copied, copy_dword)))
             return false;
         if (copied) {
             // the copies above must land before the constant fetch
@@ -991,8 +595,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     }
 
     // surfaces, binding tables, samplers
-    if (!stage_surfaces(b, s, s.stage[0], vs, null_ss, st[0]) || !stage_surfaces(b, s, s.stage[1], fs, null_ss, st[1])) return false;
-    if (gs && !stage_surfaces(b, s, *s.gs_stage, *gs, null_ss, st[2])) return false;
+    if (!stage_surfaces<Hw>(b, s, s.stage[0], vs, null_ss, st[0]) || !stage_surfaces<Hw>(b, s, s.stage[1], fs, null_ss, st[1])) return false;
+    if (gs && !stage_surfaces<Hw>(b, s, *s.gs_stage, *gs, null_ss, st[2])) return false;
     {
         T3DSTATE_BINDING_TABLE_POINTERS_VS bv;
         bv.PointertoVSBindingTable = st[0].bt;
@@ -1218,18 +822,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         put_cmd(b, T3DSTATE_DEPTH_BOUNDS{});
     }
     {
-        SCISSOR_RECT sc;
-        if (s.scissor_en && s.scissor.w && s.scissor.h) {
-            const uint64_t x1 = uint64_t{s.scissor.x} + s.scissor.w - 1, y1 = uint64_t{s.scissor.y} + s.scissor.h - 1;
-            sc.ScissorRectangleXMin = s.scissor.x > 0xffff ? 0xffff : s.scissor.x;
-            sc.ScissorRectangleYMin = s.scissor.y > 0xffff ? 0xffff : s.scissor.y;
-            sc.ScissorRectangleXMax = static_cast<uint32_t>(x1 > 0xffff ? 0xffff : x1);
-            sc.ScissorRectangleYMax = static_cast<uint32_t>(y1 > 0xffff ? 0xffff : y1);
-        } else if (s.scissor_en) {
-            sc.ScissorRectangleXMin = sc.ScissorRectangleYMin = 1; // empty (iris)
-        }
         T3DSTATE_SCISSOR_STATE_POINTERS scp;
-        scp.ScissorRectPointer = b.state_of(sc, 64); // Wa_1409725701
+        scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s), 64); // Wa_1409725701
         put_cmd(b, scp);
     }
 

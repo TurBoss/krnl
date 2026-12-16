@@ -1,4 +1,4 @@
-// Intel Gen12 register spilling: values in scratch memory behind a small block-local register cache
+// Intel EU register spilling: values in scratch memory behind a small block-local register cache
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -19,13 +19,14 @@ struct Entry {
 
 // Every enabled channel reads or writes its own dword and nothing else
 bool per_channel(const Inst& i, const Reg& r, bool dst, uint32_t size) {
-    const bool lanes = dst ? r.hstride == 1 : r.hstride == 1 && r.vstride == r.width;
+    const bool lanes = dst ? r.hstride == 1 : r.hstride == 1 && r.vstride == r.width && !i.align16;
     return !i.nomask && !i.group && !r.nr && !r.subnr && i.exec == 8 * size && type_size(r.type) == 4 && lanes;
 }
 
 struct Spiller {
     const Vec<VReg>& regs;
     const Spill& sp;
+    const Gen& g;
     Vec<VInst> out;
     Entry e[Spill::kEntries];
     uint32_t clock = 0, header_at = kNoV;
@@ -60,12 +61,19 @@ struct Spiller {
             push(a);
             header_at = at;
         }
+        const bool split = write && g.split_send;
+        if (write && !split) {
+            Inst m;
+            m.op = Op::kMov, m.exec = static_cast<uint8_t>(8 * n), m.nomask = true;
+            m.dst = grf(header() + 1, Type::kUD), m.src[0] = grf(reg(k), Type::kUD);
+            push(m);
+        }
         Inst s;
         s.op = Op::kSend, s.exec = static_cast<uint8_t>(8 * n), s.nomask = nomask;
-        s.src[0] = grf(header(), Type::kUD), s.src[1] = write ? grf(reg(k), Type::kUD) : null_reg();
+        s.src[0] = grf(header(), Type::kUD), s.src[1] = split ? grf(reg(k), Type::kUD) : null_reg();
         s.dst = write ? null_reg() : grf(reg(k), Type::kUD);
-        if (!set_msg(s, hdc_oword_block(write, kBtiStateless, 2 * n, true), 1, write ? n : 0, write ? 0 : n, true))
-            err = "spill message";
+        const Msg d = hdc_oword_block(write, g.stateless_bti, 2 * n, true, g);
+        if (!set_msg(s, d, write && !split ? 1 + n : 1, split ? n : 0, write ? 0 : n, true, g)) err = "spill message";
         push(s);
     }
     uint32_t find(uint32_t v) const {
@@ -123,12 +131,12 @@ struct Spiller {
 
 } // namespace
 
-const char* insert_spills(Vec<VInst>& code, const Vec<VReg>& regs, const Spill& sp) {
+const char* insert_spills(Vec<VInst>& code, const Vec<VReg>& regs, const Spill& sp, const Gen& g) {
     Vec<CfgBlock> bl;
     Vec<CfgEdge> edges;
     Vec<uint32_t> block_of;
     if (const char* e = blocks_of(code, bl, edges, block_of)) return e;
-    Spiller S{regs, sp, {}, {}};
+    Spiller S{regs, sp, g, {}, {}};
     S.start();
     for (uint32_t ip = 0; ip < code.size(); ++ip) {
         if (ip && block_of[ip] != block_of[ip - 1]) {

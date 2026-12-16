@@ -13,6 +13,7 @@ inline constexpr uint32_t kHwsCsb = 0x10, kHwsCsbWrite = 0x2f, kHwsSeqno = 0x40,
 inline constexpr uint32_t kPphwspScratch = 0x34 * 4;
 
 // MI commands, MI_INSTR(op, len) = op << 23 | len (L/gt/intel_gpu_commands.h).
+inline constexpr uint32_t kMiBatchEnd = 0x0a << 23;
 inline constexpr uint32_t kMiNoop = 0, kMiUserInterrupt = 0x01000000, kMiArbCheck = 0x02800000;
 inline constexpr uint32_t kMiArbOnOff = 0x04000000, kMiLri1 = 0x11000001;
 inline constexpr uint32_t kMiFlushDw = 0x13000002, kFlushStoreIndex = 1u << 21, kFlushInvalidateTlb = 1u << 18;

@@ -1,11 +1,11 @@
-// Intel Xe (DG1) internal rectangle draws on the RCS: scaled blits, texel copies into shadows, masked clears and text
+// Intel internal rectangle draws: scaled blits, texel copies into shadows, masked clears and text
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "render.h"
 #include "core/mem.h"
 
-namespace fb::xe {
+namespace fb::INTEL_NS {
 
 namespace {
 
@@ -167,6 +167,48 @@ S::Module zs_fs() {
     return m;
 }
 
+// Texel copy between a linear surface and an image in W tiles, which is bound as a surface of Y tiles twice as wide and
+// half as high. W tiles interleave the address bits of 8 x 8 texels, the rest of both tilings agrees (isl_tiled_memcpy.c).
+// c0 = width, height, first row of the image. to: the W tiles are the target.
+S::Module w_fs(bool to) {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective), o = m.output(S::Sem::kColor);
+    m.sampler(0, S::TexTarget::k2D, S::TexRet::kUint);
+    m.cbuf(0, 1);
+    const uint32_t t = m.temp(), p = m.temp(), q = m.temp();
+    const auto X = S::swz_rep(0), Y = S::swz_rep(1), Z = S::swz_rep(2);
+    auto one = [&](uint32_t v) { return S::msrc(m.imm_u(v, v, v, v)); };
+    auto tsrc = [&](bool y) { return S::rsrc(t, y ? Y : X); };
+    // ORs the bits of one coordinate, moved up (left > 0) or down, into component c of p
+    auto bits = [&](uint32_t c, bool y, uint32_t mask, int32_t left) {
+        m.emit(S::Op::kAnd, S::rdst(q, 1), tsrc(y), one(mask));
+        if (left > 0) m.emit(S::Op::kShl, S::rdst(q, 1), S::rsrc(q, X), one(static_cast<uint32_t>(left)));
+        if (left < 0) m.emit(S::Op::kUShr, S::rdst(q, 1), S::rsrc(q, X), one(static_cast<uint32_t>(-left)));
+        m.emit(S::Op::kOr, S::rdst(p, static_cast<uint8_t>(1u << c)), S::rsrc(p, S::swz_rep(static_cast<uint8_t>(c))), S::rsrc(q, X));
+    };
+    m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
+    m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
+    m.emit(S::Op::kMov, S::rdst(p), one(0));
+    if (to) {
+        bits(0, false, ~15u, -1), bits(0, true, 1, 2), bits(0, false, 4, -1), bits(0, false, 1, 0);
+        bits(1, true, ~1u, 1), bits(1, false, 8, -2), bits(1, false, 2, -1);
+        m.emit(S::Op::kISub, S::rdst(p, 2), S::rsrc(p, Y), S::csrc(0, 0, Z));
+        m.emit(S::Op::kIGe, S::rdst(q, 3), S::rsrc(p), S::csrc(0, 0));
+        m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(q, Y));
+        m.emit(S::Op::kILt, S::rdst(q, 2), S::rsrc(p, Y), one(0));
+        m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(q, Y));
+        m.emit(S::Op::kKill, S::Dst{}, S::rsrc(q, X));
+    } else {
+        m.emit(S::Op::kIAdd, S::rdst(t, 2), S::rsrc(t, Y), S::csrc(0, 0, Z));
+        bits(0, false, ~7u, 1), bits(0, true, 2, 2), bits(0, false, 2, 1), bits(0, true, 1, 1), bits(0, false, 1, 0);
+        bits(1, true, ~3u, -1), bits(1, false, 4, -2);
+    }
+    S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(p), S::rsrc(p, Z));
+    f.unit = 0, f.target = S::TexTarget::k2D;
+    return m;
+}
+
 // No outputs: depth-only pipe draws without a fragment shader.
 S::Module empty_fs() {
     S::Module m;
@@ -174,13 +216,13 @@ S::Module empty_fs() {
     return m;
 }
 
-XeShader* build(Device& d, const S::Module& m, const char* name) {
+HwShader* build(Device& d, const S::Module& m, const char* name) {
     const char* err = nullptr;
     if (!S::validate(m, &err)) {
         d.log("render: internal shader invalid:", ~0ull, name);
         return nullptr;
     }
-    XeShader* s = shader_create(d, m, eu::CgOptions{});
+    HwShader* s = shader_create(d, m, eu::CgOptions{});
     if (!s) d.log("render: internal shader did not compile:", ~0ull, name);
     return s;
 }
@@ -197,7 +239,7 @@ struct RectBatch {
     ~RectBatch() { gpu::destroy(s); }
 
     // Fresh draw state for a rectangle r of dst; texture coordinates per corner (x0, y0, x1, y1).
-    DrawSetup& begin(const HwSurf& dst, const P::Rect& r, const float tc[4], const XeShader* fs) {
+    DrawSetup& begin(const HwSurf& dst, const P::Rect& r, const float tc[4], const HwShader* fs) {
         *s = DrawSetup{};
         const float x0 = ndc(r.x, dst.width), x1 = ndc(r.x + r.w, dst.width);
         const float y0 = ndc(r.y, dst.height), y1 = ndc(r.y + r.h, dst.height);
@@ -290,7 +332,7 @@ bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stenci
 
 bool rect_resolve(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, uint32_t samples, const P::Rect& sr,
                   bool mirror_x, bool mirror_y) {
-    XeShader*& fs = d.r3d->rect_resolve[__builtin_ctz(samples) - 1];
+    HwShader*& fs = d.r3d->rect_resolve[__builtin_ctz(samples) - 1];
     if (!fs && !(fs = build(d, resolve_fs(samples), "resolve_fs"))) return false;
     RectBatch rb(d);
     if (!rb.ok) return false;
@@ -383,15 +425,39 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
     return rb.ok;
 }
 
+namespace {
+
+// The surface of Y tiles over the W tiles s up to the end of its layer
+HwSurf w_view(HwSurf s) {
+    s.width = s.pitch, s.height = (s.layer * s.qpitch + ((s.height + 7) & ~7u)) / 2;
+    s.layer = 0, s.depth = 1, s.qpitch = 0, s.w_tiled = s.mip_rows = false;
+    return s;
+}
+
+} // namespace
+
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
     RectBatch rb(d);
     if (!rb.ok) return false;
     for (uint32_t i = 0; i < n && rb.ok; ++i) {
-        const P::Rect r{0, 0, c[i].w, c[i].h};
-        const float tc[4] = {0, 0, static_cast<float>(c[i].w), static_cast<float>(c[i].h)};
-        DrawSetup& s = rb.begin(c[i].dst, r, tc, d.r3d->rect_fetch);
+        HwSurf dst = c[i].dst, src = c[i].src;
+        P::Rect r{0, 0, c[i].w, c[i].h};
+        const HwShader* fs = d.r3d->rect_fetch;
+        uint32_t k[4] = {c[i].w, c[i].h, 0, 0};
+        const bool to = dst.w_tiled;
+        if (to || src.w_tiled) {
+            HwSurf& w = to ? dst : src;
+            k[2] = w.layer * w.qpitch; // a multiple of 8 rows
+            HwShader*& x = d.r3d->rect_w[to];
+            if (!x && !(x = build(d, w_fs(to), "w_fs"))) return false;
+            fs = x, w = w_view(w);
+            if (to) r = {0, k[2] / 2, ((c[i].w + 7) & ~7u) * 2, ((c[i].h + 7) & ~7u) / 2};
+        }
+        const float tc[4] = {0, static_cast<float>(r.y), static_cast<float>(r.w), static_cast<float>(r.y + r.h)};
+        DrawSetup& s = rb.begin(dst, r, tc, fs);
         s.blend[0].color_mask = c[i].mask;
-        s.stage[1].tex[0] = c[i].src;
+        s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
+        s.stage[1].tex[0] = src;
         P::Sampler& sm = s.stage[1].samp[0];
         sm.min = sm.mag = abi::PipeFilter::kNearest, sm.mip = abi::PipeMipFilter::kNone;
         rb.draw();
@@ -425,4 +491,4 @@ bool rect_mono(Device& d, const HwSurf& dst, const P::Rect& r, uint32_t fg, uint
     return rb.flush();
 }
 
-} // namespace fb::xe
+} // namespace fb::INTEL_NS

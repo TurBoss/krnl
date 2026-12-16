@@ -860,6 +860,7 @@ bool src_grfs(const Inst& i, uint32_t s, uint32_t& first, uint32_t& n, const Gen
         return n != 0;
     }
     uint32_t bytes = span(r, i.exec);
+    if (i.op == Op::kPln && s == 1) bytes = r.subnr + i.exec * 8u; // x and y per channel
     if (is_flow(i.op)) bytes = r.subnr + 8; // IP and call mask, or a JIP and UIP pair
     if (i.op == Op::kDpas) // accumulators, then sdepth rows of one GRF, then sdepth dwords per repetition
         bytes = r.subnr + (s == 0 ? i.exec * type_size(r.type) * i.rcount

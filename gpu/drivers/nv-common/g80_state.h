@@ -23,7 +23,9 @@ constexpr uint32_t fu(float f) { return __builtin_bit_cast(uint32_t, f); }
 struct TexFmt {
     uint8_t size, type, src[4], rt, zeta;
 };
-inline constexpr uint8_t kS = 1, kU = 2, kF = 7;
+// G80_TIC_TYPE and G80_TIC_SOURCE values (Mesa g80_texture.xml.h)
+inline constexpr uint8_t kS = 1, kU = 2, kSi = 3, kUi = 4, kF = 7;
+inline constexpr uint8_t kOneInt = 6, kOneFloat = 7;
 inline constexpr TexFmt kTexFmt[] = {
     {},
     {0x08, kU, {4, 3, 2, 5}, 0xcf, 0}, // B8G8R8A8
@@ -48,43 +50,96 @@ inline constexpr TexFmt kTexFmt[] = {
     {},                                // R32G32B32F (vertex only)
     {0x0c, kF, {2, 3, 0, 7}, 0, 0},    // R16G16F (texture only)
     {0x08, kS, {2, 3, 4, 5}, 0, 0},    // R8G8B8A8 snorm (texture only)
-    {},                                // R8G8B8A8 uint: integer formats sample in software
-    {},                                // R8G8B8A8 sint
+    {0x08, kUi, {2, 3, 4, 5}, 0, 0},   // R8G8B8A8 uint
+    {0x08, kSi, {2, 3, 4, 5}, 0, 0},   // R8G8B8A8 sint
     {0x0c, kU, {2, 3, 0, 7}, 0, 0},    // R16G16 (texture only)
     {0x0c, kS, {2, 3, 0, 7}, 0, 0},    // R16G16 snorm (texture only)
     {0x03, kU, {2, 3, 4, 5}, 0, 0},    // R16G16B16A16 (texture only)
     {0x03, kS, {2, 3, 4, 5}, 0, 0},    // R16G16B16A16 snorm (texture only)
 };
-// Further formats: R8 and R8G8 snorm, then integer formats (software), then the sRGB variants of RGBA8 / BGRA8
-inline constexpr TexFmt kTexFmtSnorm[] = {{0x1d, kS, {2, 0, 0, 7}, 0, 0}, {0x18, kS, {2, 3, 0, 7}, 0, 0}};
-inline constexpr TexFmt kTexFmtSrgb[] = {{0x08, kU, {2, 3, 4, 5}, 0, 0}, {0x08, kU, {4, 3, 2, 5}, 0, 0}};
-// Packed floats (Mesa nv50_formats.c): R11G11B10F renders (R11G11B10_FLOAT), the shared exponent format only samples
-inline constexpr TexFmt kTexFmtPackedFloat[] = {{0x21, kF, {2, 3, 4, 7}, 0xe0, 0}, {0x20, kF, {2, 3, 4, 7}, 0, 0}};
 
+// Formats after the table (Mesa nv50_formats.c sampler formats): integer, snorm, sRGB, packed float, RGTC, R16
 inline const TexFmt& tex_fmt(PipeFmt f) {
+    static constexpr TexFmt kNoFmt{};
     const uint32_t i = static_cast<uint32_t>(f);
     if (i < sizeof(kTexFmt) / sizeof(kTexFmt[0])) return kTexFmt[P::fmt_is_texture(f) ? i : 0];
-    if (f == PipeFmt::kR8Snorm || f == PipeFmt::kR8G8Snorm) return kTexFmtSnorm[f == PipeFmt::kR8G8Snorm];
-    if (f == PipeFmt::kR8G8B8A8Srgb || f == PipeFmt::kB8G8R8A8Srgb) return kTexFmtSrgb[f == PipeFmt::kB8G8R8A8Srgb];
-    // sRGB BC blocks: the BC format with TIC SRGB_CONVERSION (tic2_srgb), as Mesa's DXT1-5 SRGB entries
-    if (f == PipeFmt::kBc1Srgb) return tex_fmt(PipeFmt::kBc1Unorm);
-    if (f == PipeFmt::kBc2Srgb) return tex_fmt(PipeFmt::kBc2Unorm);
-    if (f == PipeFmt::kBc3Srgb) return tex_fmt(PipeFmt::kBc3Unorm);
-    if (f == PipeFmt::kR11G11B10Float || f == PipeFmt::kR9G9B9E5Float) return kTexFmtPackedFloat[f == PipeFmt::kR9G9B9E5Float];
-    return kTexFmt[0];
+    switch (f) {
+    case PipeFmt::kR16G16Sint: { static constexpr TexFmt t{0x0c, kSi, {2, 3, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR16G16B16A16Sint: { static constexpr TexFmt t{0x03, kSi, {2, 3, 4, 5}, 0, 0}; return t; }
+    case PipeFmt::kR32Uint: { static constexpr TexFmt t{0x0f, kUi, {2, 0, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR32G32Uint: { static constexpr TexFmt t{0x04, kUi, {2, 3, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR32G32B32A32Uint: { static constexpr TexFmt t{0x01, kUi, {2, 3, 4, 5}, 0, 0}; return t; }
+    case PipeFmt::kR32Sint: { static constexpr TexFmt t{0x0f, kSi, {2, 0, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR32G32Sint: { static constexpr TexFmt t{0x04, kSi, {2, 3, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR32G32B32A32Sint: { static constexpr TexFmt t{0x01, kSi, {2, 3, 4, 5}, 0, 0}; return t; }
+    case PipeFmt::kR8Snorm: { static constexpr TexFmt t{0x1d, kS, {2, 0, 0, 7}, 0, 0}; return t; }
+    case PipeFmt::kR8G8Snorm: { static constexpr TexFmt t{0x18, kS, {2, 3, 0, 7}, 0, 0}; return t; }
+    case PipeFmt::kR8Uint: { static constexpr TexFmt t{0x1d, kUi, {2, 0, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR8Sint: { static constexpr TexFmt t{0x1d, kSi, {2, 0, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR8G8Uint: { static constexpr TexFmt t{0x18, kUi, {2, 3, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR8G8Sint: { static constexpr TexFmt t{0x18, kSi, {2, 3, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR16Uint: { static constexpr TexFmt t{0x1b, kUi, {2, 0, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR16Sint: { static constexpr TexFmt t{0x1b, kSi, {2, 0, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR16G16Uint: { static constexpr TexFmt t{0x0c, kUi, {2, 3, 0, kOneInt}, 0, 0}; return t; }
+    case PipeFmt::kR16G16B16A16Uint: { static constexpr TexFmt t{0x03, kUi, {2, 3, 4, 5}, 0, 0}; return t; }
+    case PipeFmt::kR8G8B8A8Srgb:
+    case PipeFmt::kBc1Srgb:
+    case PipeFmt::kBc2Srgb:
+    case PipeFmt::kBc3Srgb: { // the unorm layouts with TIC SRGB_CONVERSION (tic2_srgb)
+        constexpr PipeFmt kBase[] = {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kBc1Unorm, PipeFmt::kBc2Unorm, PipeFmt::kBc3Unorm};
+        const uint32_t k = f == PipeFmt::kR8G8B8A8Srgb ? 0 : 1 + (i - static_cast<uint32_t>(PipeFmt::kBc1Srgb));
+        return kTexFmt[static_cast<uint32_t>(kBase[k])];
+    }
+    case PipeFmt::kB8G8R8A8Srgb: return kTexFmt[static_cast<uint32_t>(PipeFmt::kB8G8R8A8Unorm)];
+    case PipeFmt::kZ32FloatS8X24Uint: { static constexpr TexFmt t{0x30, kF, {2, 2, 2, 7}, 0, 0x19}; return t; }
+    case PipeFmt::kR11G11B10Float: { static constexpr TexFmt t{0x21, kF, {2, 3, 4, 7}, 0xe0, 0}; return t; }
+    case PipeFmt::kR9G9B9E5Float: { static constexpr TexFmt t{0x20, kF, {2, 3, 4, 7}, 0, 0}; return t; }
+    case PipeFmt::kR10G10B10A2Uint: { static constexpr TexFmt t{0x09, kUi, {2, 3, 4, 5}, 0, 0}; return t; }
+    case PipeFmt::kBc4Unorm: { static constexpr TexFmt t{0x27, kU, {2, 0, 0, 7}, 0, 0}; return t; }
+    case PipeFmt::kBc4Snorm: { static constexpr TexFmt t{0x27, kS, {2, 0, 0, 7}, 0, 0}; return t; }
+    case PipeFmt::kBc5Unorm: { static constexpr TexFmt t{0x28, kU, {2, 3, 0, 7}, 0, 0}; return t; }
+    case PipeFmt::kBc5Snorm: { static constexpr TexFmt t{0x28, kS, {2, 3, 0, 7}, 0, 0}; return t; }
+    case PipeFmt::kR16Unorm: { static constexpr TexFmt t{0x1b, kU, {2, 0, 0, 7}, 0, 0}; return t; }
+    case PipeFmt::kR16Snorm: { static constexpr TexFmt t{0x1b, kS, {2, 0, 0, 7}, 0, 0}; return t; }
+    default: return kNoFmt;
+    }
 }
 
-// Colour target formats beyond the sampled ones (Mesa nv50_formats.c render targets): sRGB and integer surfaces
+// Colour target formats beyond the sampled ones (Mesa nv50_formats.c render targets): sRGB, snorm, 16-bit
+// normalized, two-component float and integer surfaces
 inline uint8_t rt_fmt(PipeFmt f) {
     switch (f) {
     case PipeFmt::kR8G8B8A8Srgb: return 0xd6;
     case PipeFmt::kB8G8R8A8Srgb: return 0xd0;
+    case PipeFmt::kR8G8B8A8Snorm: return 0xd7;
+    case PipeFmt::kR8G8Snorm: return 0xeb;
+    case PipeFmt::kR8Snorm: return 0xf4;
+    case PipeFmt::kR16Unorm: return 0xee;
+    case PipeFmt::kR16Snorm: return 0xef;
+    case PipeFmt::kR16G16Unorm: return 0xda;
+    case PipeFmt::kR16G16Snorm: return 0xdb;
+    case PipeFmt::kR16G16B16A16Unorm: return 0xc6;
+    case PipeFmt::kR16G16B16A16Snorm: return 0xc7;
+    case PipeFmt::kR16G16Float: return 0xde;
+    case PipeFmt::kR32G32Float: return 0xcb;
+    case PipeFmt::kR8Uint: return 0xf6;
+    case PipeFmt::kR8Sint: return 0xf5;
+    case PipeFmt::kR8G8Uint: return 0xed;
+    case PipeFmt::kR8G8Sint: return 0xec;
     case PipeFmt::kR8G8B8A8Uint: return 0xd9;
     case PipeFmt::kR8G8B8A8Sint: return 0xd8;
+    case PipeFmt::kR16Uint: return 0xf1;
+    case PipeFmt::kR16Sint: return 0xf0;
     case PipeFmt::kR16G16Uint: return 0xdd;
     case PipeFmt::kR16G16Sint: return 0xdc;
+    case PipeFmt::kR16G16B16A16Uint: return 0xc9;
+    case PipeFmt::kR16G16B16A16Sint: return 0xc8;
     case PipeFmt::kR32Uint: return 0xe4;
     case PipeFmt::kR32Sint: return 0xe3;
+    case PipeFmt::kR32G32Uint: return 0xcd;
+    case PipeFmt::kR32G32Sint: return 0xcc;
+    case PipeFmt::kR32G32B32A32Uint: return 0xc2;
+    case PipeFmt::kR32G32B32A32Sint: return 0xc1;
     case PipeFmt::kR10G10B10A2Uint: return 0xd2;
     default: return tex_fmt(f).rt;
     }
@@ -98,9 +153,10 @@ inline uint32_t tic_format(const P::Texture& t) {
     const TexFmt& f = tex_fmt(t.fmt);
     const uint32_t tg = f.zeta ? 4u : f.type;
     uint32_t w = f.size | uint32_t{f.type} << 6 | tg << 9 | tg << 12 | tg << 15;
+    const uint32_t one = f.type == kSi || f.type == kUi ? kOneInt : kOneFloat;
     for (uint32_t k = 0; k < 4; ++k) {
         const uint8_t s = t.swizzle[k];
-        const uint32_t src = s <= abi::kPipeSwzA ? f.src[s] : s == abi::kPipeSwz0 ? 0u : 7u;
+        const uint32_t src = s <= abi::kPipeSwzA ? f.src[s] : s == abi::kPipeSwz0 ? 0u : one;
         w |= src << (18 + 3 * k);
     }
     return w;
@@ -237,5 +293,7 @@ inline uint32_t blit_axis(uint32_t d0, uint32_t dn, uint32_t s0, uint32_t sn, bo
 
 // Formats the 2D engine copies only unconverted (NV50_ENG2D_NOCONVERT_FORMATS).
 inline bool noconv_2d(uint32_t f) { return f == 0xe5 || f == 0xee || f == 0xef || f == 0xf2 || f == 0xf3 || f == 0xf4 || f == 0xf7; }
+// Surface formats of the G80 2D engine (Mesa NV50_ENG2D_SUPPORTED_FORMATS); others are a DATA_ERROR on DST_FORMAT
+inline bool surf_2d(uint32_t f) { return f >= 0xc0 && (0xff0843e080608409ull >> (f - 0xc0) & 1); }
 
 } // namespace fb::nv::g80

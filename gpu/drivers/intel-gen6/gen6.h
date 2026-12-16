@@ -9,7 +9,11 @@
 #include "drivers/fb_drv.h"
 #include "drivers/intel-common/io.h"
 
+namespace fb::xe::eu {}
+
 namespace fb::gen6 {
+
+namespace eu = xe::eu; // the shader compiler serves both drivers
 
 inline constexpr uint32_t kPage = 4096;
 
@@ -22,27 +26,33 @@ struct Chip {
 
 enum class Cache : uint8_t { kNone, kLlc };
 
-// Driver memory: CPU-cached pages, normally coherent through the last level cache. The SNB ring needs explicit flushes.
-struct SysMem {
+// Driver memory: CPU-cached system pages, coherent with the engines through the last level cache, or a part of the pool.
+// The blitter ring of Sandy Bridge needs explicit flushes.
+struct Mem {
     uint8_t* cpu = nullptr;
-    uint32_t gtt = 0, size = 0;
+    uint64_t gtt = 0, size = 0;
+    uint32_t handle = 0; // of the system pages
+    bool     pooled = false;
     explicit operator bool() const { return size != 0; }
 };
 
 struct Device;
+struct Render;
 
-// Ring buffer engine. Commands take effect at the next ring_submit(); a fence is only written when somebody waits.
+// Ring buffer engine. Commands take effect at the next ring_submit(). The blitter writes a fence when somebody waits,
+// the render engine behind every batch.
 struct Engine {
     const char* name = "";
     Device*  d = nullptr;
     uint32_t base = 0, hws_pga = 0, reset = 0; // reset: its bit in GDRST
     bool     render = false;
-    SysMem   ring, hws, empty_batch;
+    Mem      ring, hws, empty_batch;
     uint32_t tail = 0, submitted = 0, space = 0; // bytes
     uint32_t seqno = 0;           // last fence
     bool     dirty = false;       // commands behind the last fence
     bool     stale_tlb = false;
     bool     ok = false;
+    bool   (*setup)(Device&) = nullptr; // first commands after a start
 };
 
 struct Display {
@@ -63,10 +73,14 @@ struct Device : FbDev, intel::Io {
     volatile uint8_t* aperture = nullptr; // CPU view of `pool`
     uint64_t stolen = 0, stolen_size = 0; // memory the firmware set aside
     gpu::RangeHeap gtt_heap;              // addresses behind the aperture
-    Engine bcs;
+    Engine* bcs = nullptr;
+    Engine* rcs = nullptr;
+    Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
     Display disp;
-    SysMem readback;
+    uint64_t shown = 0;                   // pool offset of the surface on the screen
+    Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
+    bool blt_tiled = false;               // its copies from and to Y tiles passed their self-test
     char info[256]{};
     size_t info_len = 0;
 
@@ -87,7 +101,40 @@ void clocks_init(Device& d);
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm);
 bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture, uint64_t ram);
 void cache_flush(const uint8_t* p, size_t n);
-bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes, Cache cache = Cache::kLlc);
+bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes, Cache cache = Cache::kLlc);
+void sysmem_free(Device& d, Mem& m);
+
+// What drivers/intel-common asks for, see its device.h
+inline constexpr bool kWideAddr = false;
+inline constexpr bool kStencilW = true;
+inline constexpr bool kGeometry = true;
+inline constexpr bool kDualSource = true;
+inline constexpr uint32_t kSampleCounts = 1;
+inline constexpr uint32_t kBigPage = kPage; // the GTT has one page size
+inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
+inline uint32_t verx10(const Device& d) { return d.chip->verx10; }
+inline FbDev& fbdev(Device& d) { return d; }
+inline const FbDev& fbdev(const Device& d) { return d; }
+inline uint64_t pool_gtt(const Device& d) { return d.pool; }
+inline uint64_t pool_size(const Device& d) { return d.vram_bytes; }
+inline volatile uint8_t* pool_cpu(const Device& d) { return d.aperture; }
+inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {nullptr, d.pool + off, bytes, 0, true}; }
+inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return m.pooled ? d.aperture + (m.gtt - d.pool) : m.cpu; }
+// The driver's own memory is for data the CPU writes; what only the engines use comes from the pool.
+inline Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible) {
+    Mem m;
+    if (cpu_visible) (void)sysmem_alloc(d, m, bytes);
+    return m;
+}
+inline void mem_free(Device& d, Mem& m) {
+    if (!m.pooled) return sysmem_free(d, m);
+    d.vram_give(&d, m.gtt - d.pool, m.size);
+    m = Mem{};
+}
+// Declines a pipe operation with its reason (FbDev::pipe_reason)
+inline bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) { return pipe_decline(d, why, val); }
+// Declines with why unless a deeper check named its reason
+inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? false : no(d, why); }
 
 // ring.cc
 bool engine_start(Device& d, Engine& e);
@@ -95,12 +142,27 @@ bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the
 void ring_emit(Engine& e, uint32_t v);
 void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
+bool engine_wait(Engine& e, uint32_t seqno);
+bool seqno_passed(const Engine& e, uint32_t seqno);
+bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it
+inline bool request_flush(Engine&) { return true; }
+inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); } // covers everything submitted
+
+// rcs.cc
+inline constexpr uint32_t kPipeControlDwords = 4;
+struct PipeControl {
+    uint32_t dw[kPipeControlDwords];
+};
+PipeControl pipe_control_words(const Device& d, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
+void pipe_control(Engine& e, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
+bool rcs_init(Device& d);
 
 // blt.cc
 bool blt_init(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
+bool display_make_linear(Device& d, uint32_t fb);
 bool display_init(Device& d);
 
 } // namespace fb::gen6
