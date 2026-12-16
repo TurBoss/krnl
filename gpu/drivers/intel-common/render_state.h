@@ -278,7 +278,7 @@ bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint
         const uint32_t n = c.bytes - at < 16 ? static_cast<uint32_t>(c.bytes - at) / 4 : 4;
         if (c.cpu) {
             __builtin_memcpy(dst, c.cpu + at, n * 4);
-        } else if (c.addr) {
+        } else {
             // UBO data in VRAM: copied by the command streamer ahead of the constant fetch
             // UNVERIFIED: visibility to the push constant fetch after the CS-stall / constant-invalidate PIPE_CONTROL
             copied = true;
@@ -297,7 +297,7 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const e
     for (uint32_t i = 0; i < st.nbt; ++i) b.state[st.bt / 4 + i] = null_ss;
     if (fs)
         for (uint32_t i = 0; i < s.nrt && i < st.nbt; ++i) {
-            if (!s.rt[i].addr) continue; // unbound target keeps the null surface
+            if (!s.rt[i].bound()) continue; // unbound target keeps the null surface
             uint32_t* q = nullptr;
             const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
             if (!q) return false;
@@ -317,7 +317,7 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const e
         const uint16_t n = p.pull[k];
         if (n >= P::kMaxCbufs) continue;
         const HwCbuf& c = bind.cb[n];
-        if (!c.bytes || (!c.cpu && !c.addr)) continue;
+        if (!c.bytes) continue;
         uint64_t addr = c.addr;
         uint32_t data = 0;
         if (c.cpu) {

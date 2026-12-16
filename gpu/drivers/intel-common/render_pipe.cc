@@ -197,7 +197,7 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const eu::Progra
     }
     for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
         const P::CBuf& c = st.cb[stage][b];
-        out.cb[b].cpu = c.cpu, out.cb[b].bytes = c.bytes;
+        out.cb[b].cpu = c.cpu, out.cb[b].bytes = c.cpu || c.mem.size ? c.bytes : 0;
         out.cb[b].addr = c.cpu || !c.mem.size ? 0 : pool_va(d, c.mem);
     }
     return true;
@@ -357,7 +357,7 @@ bool same_targets(const OpenDraws& o, const DrawSetup& s) {
 // The open draws write into r
 bool draws_write(const OpenDraws& o, const Range& r) {
     for (uint32_t i = 0; i < o.nrt; ++i)
-        if (o.rt[i].addr && meet(range_of(o.rt[i]), r)) return true;
+        if (o.rt[i].bound() && meet(range_of(o.rt[i]), r)) return true;
     for (const Range& x : o.streams)
         if (meet(x, r)) return true;
     return (o.has_depth && meet(range_of(o.depth), r)) || (o.has_stencil && meet(range_of(o.stencil), r));
@@ -401,7 +401,7 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
         ok = out.push(r) && ok;
     };
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i)
-        if (s.vb[i].addr) add(vertex_range(s, i));
+        if (s.vb[i].size && !s.vb[i].local) add(vertex_range(s, i));
     if (s.edge_flags) add({s.edge.addr, s.edge.addr + s.edge.size});
     if (s.draw.indexed) {
         const uint64_t a = s.ib_addr + uint64_t{s.draw.first} * s.ib_bytes, e = s.ib_addr + s.ib_size;
@@ -410,9 +410,9 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
     }
     auto stage = [&](const StageBind& x) {
         for (const HwCbuf& c : x.cb)
-            if (c.addr) add({c.addr, c.addr + c.bytes});
+            if (!c.cpu && c.bytes) add({c.addr, c.addr + c.bytes});
         for (const HwSurf& t : x.tex)
-            if (t.addr) add(range_of(t));
+            if (t.bound() && !t.local) add(range_of(t));
     };
     stage(s.stage[0]), stage(s.stage[1]);
     if (s.gs) stage(*s.gs_stage);

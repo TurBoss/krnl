@@ -70,6 +70,7 @@ struct HwSurf {
     bool w_tiled = false;                // stencil before Gen12
     bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
+    bool bound() const { return pitch || bytes; } // the pool may start at address 0
 };
 
 struct HwVb {
