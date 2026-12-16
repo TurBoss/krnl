@@ -2337,6 +2337,19 @@ void hw_vram_free(FbDev* self, uint32_t vram_off, uint64_t bytes) {
     drop_range(d, a.mips, &TexMip::mem, vram, bytes, [](const TexMip& m) { return m.span; });
 }
 
+// Tokens for retiring BO ranges: a staging report after 2D and 3D serialize, written once the engines finished
+// the queued work (a channel fence passes when PFIFO handed it on); 0 without staging
+uint64_t hw_fence(FbDev* self) {
+    Device& d = dev(self);
+    batch_flush(d);
+    if (!stage_map(d)) return 0;
+    const uint32_t seq = stage_fence(d, true);
+    if (seq) push_kick(d);
+    return seq;
+}
+
+bool hw_fence_passed(FbDev* self, uint64_t token) { return report_done(dev(self), static_cast<uint32_t>(token)); }
+
 // Waits for the queued work without hw_wait_idle's write-back of every active copy: only copies of the freed
 // range go, unresolved, and the rest keep rendering
 void hw_vram_retire(FbDev* self, uint32_t vram_off, uint64_t bytes) {
@@ -2377,6 +2390,8 @@ void accel3d_lost(Device& d) {
     b.hw_flush = nullptr;
     b.hw_vram_free = nullptr;
     b.hw_vram_retire = nullptr;
+    b.hw_fence = nullptr;
+    b.hw_fence_passed = nullptr;
     b.hw_sync_read = nullptr;
     b.hw_read_rect = nullptr;
     b.hw_upload_tex = nullptr;
@@ -2428,6 +2443,8 @@ void accel3d_hook(Device& d) {
     b.hw_wait_idle = hw_wait_idle;
     b.hw_vram_free = hw_vram_free;
     b.hw_vram_retire = hw_vram_retire;
+    b.hw_fence = hw_fence;
+    b.hw_fence_passed = hw_fence_passed;
     b.hw_sync_read = hw_sync_read;
     b.hw_read_rect = hw_read_rect;
     b.hw_upload_tex = hw_upload_tex;
