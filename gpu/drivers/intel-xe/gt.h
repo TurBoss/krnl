@@ -31,6 +31,9 @@ struct Ppgtt {
 enum class EngineKind : uint8_t { kRender, kCopy };
 
 // One execlists engine running a single context with a ring of `ring_bytes`.
+// The Gfx12 counters stand still within a primitive. Below the 5 s after which the kernel ends a server call.
+inline constexpr uint32_t kHangUs = 4000000;
+
 struct Engine {
     Device* d = nullptr;
     const char* name = "";
@@ -44,7 +47,7 @@ struct Engine {
     uint32_t open = 0; // batches in the request that is not submitted yet
     uint32_t resets = 0;
     bool (*setup)(Device&) = nullptr; // first request of a new context
-    intel::HangWatch watch;
+    intel::HangWatch watch{kHangUs};
     bool pending = false, active = false, first = true, ok = false, resetting = false;
 };
 
