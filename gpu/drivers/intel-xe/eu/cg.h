@@ -31,6 +31,7 @@ struct CgOptions {
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
+    bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
 };

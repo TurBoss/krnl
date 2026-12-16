@@ -2,118 +2,12 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/intel-xe/eu/cg_int.h"
+#include "drivers/intel-xe/eu/live.h"
 
 namespace fb::xe::eu::cg {
 namespace {
 
 constexpr const char kNoMem[] = "out of memory";
-
-// Bit sets of nv bits stored as rows of `words` words.
-struct Sets {
-    Vec<uint32_t> w;
-    size_t words = 0;
-    bool init(size_t rows, size_t nbits) {
-        words = (nbits + 31) / 32;
-        if (!w.resize(rows * words)) return false;
-        for (uint32_t& x : w) x = 0;
-        return true;
-    }
-    uint32_t* row(size_t r) { return w.data() + r * words; }
-    const uint32_t* row(size_t r) const { return w.data() + r * words; }
-};
-
-inline void bset(uint32_t* b, uint32_t i) { b[i / 32] |= 1u << (i % 32); }
-inline void bclr(uint32_t* b, uint32_t i) { b[i / 32] &= ~(1u << (i % 32)); }
-inline bool bget(const uint32_t* b, uint32_t i) { return (b[i / 32] >> (i % 32)) & 1; }
-
-template <class F> void for_bits(const uint32_t* b, size_t words, F f) {
-    for (size_t w = 0; w < words; ++w)
-        for (uint32_t x = b[w]; x; x &= x - 1) f(static_cast<uint32_t>(w * 32 + __builtin_ctz(x)));
-}
-
-// Register nodes: virtual registers first, then one fixed node per payload GRF. Liveness works on units, the single
-// GRFs of all nodes.
-struct Nodes {
-    const Vec<VReg>& regs;
-    uint32_t payload; // payload GRFs g2 .. payload - 1 take part, g0 and g1 stay reserved
-    Vec<uint32_t> base, node_of;
-    uint32_t nv = 0, units = 0;
-
-    bool init() {
-        nv = static_cast<uint32_t>(regs.size());
-        if (!base.resize(nv + size_t{payload})) return false;
-        for (uint32_t v = 0; v < base.size(); ++v) base[v] = units, units += size_of(v);
-        if (!node_of.reserve(units)) return false;
-        for (uint32_t v = 0; v < base.size(); ++v)
-            for (uint32_t k = 0; k < size_of(v); ++k) node_of.push(v);
-        return true;
-    }
-    uint32_t size_of(uint32_t n) const { return n < nv ? regs[n].size : 1u; }
-
-    template <class F> void src(const VInst& v, uint32_t s, F f) const {
-        uint32_t first, n;
-        if (!src_grfs(v.i, s, first, n)) return;
-        if (v.vs[s] == kNoV) {
-            for (uint32_t r = first; r < first + n && r < payload; ++r)
-                if (r >= kFirstGrf) f(base[nv + r]);
-            return;
-        }
-        for (uint32_t k = first; k < first + n && k < regs[v.vs[s]].size; ++k) f(base[v.vs[s]] + k);
-    }
-    template <class F> void defs(const VInst& v, F f) const {
-        uint32_t first, n;
-        if (v.vd == kNoV || !dst_grfs(v.i, first, n)) return;
-        for (uint32_t k = first; k < first + n && k < regs[v.vd].size; ++k) f(base[v.vd] + k);
-    }
-    template <class F> void uses(const VInst& v, F f) const {
-        for (uint32_t s = 0; s < 3; ++s) src(v, s, f);
-        if (def_reads(v)) defs(v, f);
-    }
-};
-
-struct Liveness {
-    Vec<CfgBlock> bl;
-    Vec<CfgEdge> edges;
-    Vec<uint32_t> block_of;
-    Sets in, out;
-};
-
-const char* liveness(const Vec<VInst>& code, const Nodes& N, Liveness& L) {
-    if (const char* e = blocks_of(code, L.bl, L.edges, L.block_of)) return e;
-    const size_t nb = L.bl.size(), nu = N.units;
-    Sets use, def;
-    if (!use.init(nb, nu) || !def.init(nb, nu) || !L.in.init(nb, nu) || !L.out.init(nb, nu)) return "out of memory";
-    for (size_t b = 0; b < nb; ++b) {
-        uint32_t *u = use.row(b), *d = def.row(b);
-        for (uint32_t ip = L.bl[b].start; ip <= L.bl[b].end; ++ip) {
-            N.uses(code[ip], [&](uint32_t x) {
-                if (!bget(d, x)) bset(u, x);
-            });
-            N.defs(code[ip], [&](uint32_t x) { bset(d, x); });
-        }
-    }
-    const size_t W = use.words;
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t b = nb; b-- > 0;) {
-            uint32_t* o = L.out.row(b);
-            for (const CfgEdge& e : L.edges) {
-                if (e.from != b) continue;
-                const uint32_t* i = L.in.row(e.to);
-                for (size_t w = 0; w < W; ++w) o[w] |= i[w];
-            }
-            uint32_t* in = L.in.row(b);
-            const uint32_t *u = use.row(b), *d = def.row(b);
-            for (size_t w = 0; w < W; ++w) {
-                const uint32_t x = u[w] | (o[w] & ~d[w]);
-                changed |= x != in[w];
-                in[w] = x;
-            }
-        }
-    }
-    return nullptr;
-}
 
 void heap_sort(uint64_t* a, size_t n) {
     auto sift = [&](size_t i, size_t m) {
@@ -305,6 +199,42 @@ struct Graph {
 // Channels a predicate leaves out of a message response are never used.
 bool def_reads(const VInst& v) { return v.partial || (v.i.pred && v.i.op != Op::kSel && !is_send(v.i.op)); }
 
+const char* liveness(const Vec<VInst>& code, const Nodes& N, Liveness& L) {
+    if (const char* e = blocks_of(code, L.bl, L.edges, L.block_of)) return e;
+    const size_t nb = L.bl.size(), nu = N.units;
+    Sets use, def;
+    if (!use.init(nb, nu) || !def.init(nb, nu) || !L.in.init(nb, nu) || !L.out.init(nb, nu)) return "out of memory";
+    for (size_t b = 0; b < nb; ++b) {
+        uint32_t *u = use.row(b), *d = def.row(b);
+        for (uint32_t ip = L.bl[b].start; ip <= L.bl[b].end; ++ip) {
+            N.uses(code[ip], [&](uint32_t x) {
+                if (!bget(d, x)) bset(u, x);
+            });
+            N.defs(code[ip], [&](uint32_t x) { bset(d, x); });
+        }
+    }
+    const size_t W = use.words;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t b = nb; b-- > 0;) {
+            uint32_t* o = L.out.row(b);
+            for (const CfgEdge& e : L.edges) {
+                if (e.from != b) continue;
+                const uint32_t* i = L.in.row(e.to);
+                for (size_t w = 0; w < W; ++w) o[w] |= i[w];
+            }
+            uint32_t* in = L.in.row(b);
+            const uint32_t *u = use.row(b), *d = def.row(b);
+            for (size_t w = 0; w < W; ++w) {
+                const uint32_t x = u[w] | (o[w] & ~d[w]);
+                changed |= x != in[w];
+                in[w] = x;
+            }
+        }
+    }
+    return nullptr;
+}
+
 const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges, Vec<uint32_t>& block_of) {
     Vec<Inst> ops;
     if (!ops.resize(code.size())) return "out of memory";
@@ -312,7 +242,7 @@ const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& e
     return build_cfg(ops, bl, edges, block_of);
 }
 
-const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, uint32_t& scratch,
+const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, bool spill, uint32_t& scratch,
                      uint32_t& spilled) {
     spilled = 0;
     if (regs.empty()) return nullptr;
@@ -398,6 +328,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     }
     Vec<uint32_t> failed;
     if (const char* e = G.run({hi}, failed)) return e;
+    if (!failed.empty() && !spill) return kPressure;
     if (!failed.empty()) { // again, with fixed message registers and some for the values in scratch memory
         Graph::Places at{0, true, kGrfs - 1 - pay, kGrfs - 1 - pay - resp};
         Spill sp;

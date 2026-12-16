@@ -40,23 +40,37 @@ const char* eot_swsb(gpu::Vec<Inst>& prog) {
 
 namespace cg {
 
-const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint32_t simd, Program& p, gpu::Vec<Inst>* list) {
+// Tries the code that runs fastest first and settles for less when registers run out.
+const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint32_t simd, Program& p, gpu::Vec<Inst>* list,
+                          bool spill) {
     const char* e = nullptr;
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
-    do { // with fewer push constants when the payload leaves no registers to work with
+    uint32_t effort = o.optimize ? 2 : 0; // 2: scheduled, 1: message results used in place, 0: spilling
+    for (;;) {
         p = Program{};
         p.stage = m.stage;
         Isel is(m, opt, simd, p);
         e = is.run();
         uint32_t hi = kGrfs;
         if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;
-        if (!e) e = allocate(is.code, is.regs, is.payload_end, hi, p.scratch, p.spilled);
+        if (!e && o.optimize) e = optimize(is.code, is.regs, is.payload_end, simd, effort > 0);
+        if (!e) e = lower_constants(is.code, is.regs);
+        if (!e && effort == 2) e = schedule(is.code, is.regs, is.payload_end, hi * 3 / 4);
+        if (!e) e = allocate(is.code, is.regs, is.payload_end, hi, spill && !effort, p.scratch, p.spilled);
+        if (e == kPressure && effort) {
+            --effort;
+            continue;
+        }
+        if (e == kNoRoom && p.push_regs) { // fewer push constants leave more registers
+            opt.max_push_regs = p.push_regs / 2;
+            continue;
+        }
         if (!e && !prog.reserve(is.code.size())) e = "out of memory";
         if (!e)
             for (const VInst& v : is.code) prog.push(v.i);
-        opt.max_push_regs = p.push_regs / 2;
-    } while (e == kNoRoom && p.push_regs);
+        break;
+    }
     if (!e) e = lower_scoreboard(prog);
     if (!e) e = eot_swsb(prog);
     if (!e) e = assemble(prog, p.code);
@@ -72,7 +86,7 @@ static const char* add_simd16(const gpu::shader::Module& m, const CgOptions& o, 
     CgOptions opt = o;
     opt.max_push_regs = p.push_regs;
     Program w;
-    if (compile_width(m, opt, 16, w, nullptr) || w.spilled || w.push_regs != p.push_regs) return nullptr;
+    if (compile_width(m, opt, 16, w, nullptr, false) || w.push_regs != p.push_regs) return nullptr;
     while (p.code.size() % 16) p.code.push(0); // kernel start pointers are 64 byte aligned
     p.simd16 = static_cast<uint32_t>(p.code.size() * 4), p.grf_start16 = w.grf_start;
     p.insts += w.insts;

@@ -341,7 +341,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   Gfx9 to Xe2 with Mesa 27 (536688 checks).
 - Not built because the references leave them open: gather4 with per-pixel offsets on Xe2 (a packed parameter),
   float add atomics through the HDC, URB messages before Gfx8 and sampler messages before Gfx7.
-- The descriptors are verified; only the messages the shader compiler emits have run on hardware.
+- The descriptors are verified; only the SIMD8 messages of the shader compiler, without those for spilling, have run on hardware.
 
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
@@ -363,6 +363,17 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   edge of its face. Explicit gradients belong to the unscaled direction, so `cube_lod` comes first.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
+- **Optimizer** (`opt.cc`): works on virtual registers between selection and allocation. Values that stay in one block
+  get registers of their own; then copies and immediates are propagated (exchanging operands where only the second may
+  be immediate), compares of a mask the flag already holds are dropped, a test against zero and its only SEL become
+  CSEL, shift and mask pairs become BFE or BFI2, and dead code goes. Values sent or received by a message are computed
+  and used in its registers. Constants of instructions without immediates share registers written once at the start.
+  Over the programs of `cg_test` a third of the instructions disappear.
+- **Scheduling** (`sched.cc`): list scheduling per block before allocation, by latency (the rough values of Mesa's
+  scheduler) while fewer than three quarters of the registers are in use and by register pressure above that. Memory
+  writes keep their order with every other memory access.
+- **When registers run out** the program is compiled again without scheduling, then without in-place messages and with
+  spilling. `CgOptions::optimize` turns all of this off.
 - **Register allocation** (`ra.cc`): liveness per GRF on Mesa's CFG (including physical edges) and
   Chaitin-Briggs colouring over a dynamically sized interference graph, for registers of one or more GRFs.
   Thread payload registers are free after their last use. Message payloads and responses are registers of
@@ -376,10 +387,13 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   only; a partial write reads the register first. Register pressure never rejects a shader; a thread payload that
   fills the register file drops push constants.
 - **Test:** `tmp/xe-cg-test` runs compiled programs on a host EU simulator (`eusim.h`) and compares them
-  with the IR interpreter (70756 checks), with Mesa's validator on every program and the hazard model on those
+  with the IR interpreter (213176 checks), with Mesa's validator on every program and the hazard model on those
   without loops. Fragment programs run at both widths. All programs run again with 6, 8, 12 and 20 registers
-  for values.
-- **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch.
+  for values, and once without the optimizer. The simulated sampler takes cube coordinates as sent and checks their scale.
+  `opt_test` runs random programs on virtual registers (flow control, predication, NoMask code, 8 channel halves,
+  sampler messages) as they are and optimized, scheduled or spilled (29447 checks).
+- **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
+  the optimizer and the scheduler.
 
 ### 3D pipe (`render*.cc`, phase 4)
 

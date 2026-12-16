@@ -75,11 +75,10 @@ VInst& Isel::emit(Op op, Opnd d, Opnd a, Opnd b, Opnd c) {
     return push(v);
 }
 
-// Only src1 of a two-source instruction may be immediate; MAD, MATH and the bit ops take none here.
+// Only src1 of a two-source instruction may be immediate; lower_constants() serves MAD, MATH and the bit ops.
 VInst& Isel::push(VInst v) {
     Inst& i = v.i;
-    const bool three = is_3src(i.op);
-    const bool two = !three && i.op != Op::kMov && i.op != Op::kNot && i.op != Op::kFrc && i.op != Op::kRndd &&
+    const bool two = !is_3src(i.op) && i.op != Op::kMath && i.op != Op::kMov && i.op != Op::kNot && i.op != Op::kFrc && i.op != Op::kRndd &&
                      i.op != Op::kRnde && i.op != Op::kRndz && i.op != Op::kRndu && !is_send(i.op) &&
                      !is_flow(i.op) && i.op != Op::kSync && i.op != Op::kNop && i.op != Op::kLzd &&
                      i.op != Op::kFbh && i.op != Op::kFbl && i.op != Op::kCbit && i.op != Op::kBfrev;
@@ -89,10 +88,7 @@ VInst& Isel::push(VInst v) {
         return o;
     };
     auto put = [&](uint32_t k, Opnd o) { i.src[k] = o.r, v.vs[k] = o.v; };
-    if (three || i.op == Op::kMath) {
-        for (uint32_t k = 0; k < 3; ++k)
-            if (i.src[k].is_imm()) put(k, materialize(take(k)));
-    } else if (two && i.src[0].is_imm()) {
+    if (two && i.src[0].is_imm()) {
         if (!i.src[1].is_imm() && commutative(i)) {
             const Opnd x = take(0), y = take(1);
             put(0, y), put(1, x);
@@ -380,12 +376,26 @@ void Isel::pmov(Opnd d, Opnd s) {
 void Isel::imul(Opnd d, Opnd a, Opnd b) {
     const Opnd lo = vtmp(Type::kUD), hi = vtmp(Type::kUD);
     a = typed(a, Type::kUD);
+    if (a.r.is_imm() && b.r.is_imm()) {
+        emit(Op::kMov, typed(d, Type::kUD), imm(static_cast<uint32_t>(a.r.imm * b.r.imm), Type::kUD));
+        return;
+    }
     if (a.r.is_imm() && !b.r.is_imm()) { // the halves are taken from b, which alone may be immediate
         const Opnd t = a;
         a = typed(b, Type::kUD), b = t;
     }
     if (a.r.is_imm() || a.r.neg || a.r.abs) a = materialize(a); // Wa_1604601757: no modifiers with a word source
     if (b.r.is_imm()) {
+        const uint32_t k = static_cast<uint32_t>(b.r.imm);
+        if (!(k & (k - 1))) { // 0 or a power of two
+            if (k) emit(Op::kShl, typed(d, Type::kUD), a, imm(static_cast<uint32_t>(__builtin_ctz(k)), Type::kUD));
+            else emit(Op::kMov, typed(d, Type::kUD), imm(0, Type::kUD));
+            return;
+        }
+        if (k <= 0xffff) {
+            emit(Op::kMul, typed(d, Type::kUD), a, imm(k, Type::kUW));
+            return;
+        }
         emit(Op::kMul, lo, a, imm(b.r.imm & 0xffff, Type::kUW));
         emit(Op::kMul, hi, a, imm(b.r.imm >> 16, Type::kUW));
     } else {
@@ -533,7 +543,7 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
             emit(Op::kMov, df, imm(0, Type::kF));
             break;
         }
-        const Opnd s = a.r.is_imm() || a.r.file != File::kGrf || a.r.vstride == 0 ? materialize(a) : a;
+        const Opnd s = a.r.vstride ? a : materialize(a);
         if (in.op == S::Op::kDdx) {
             // fine: pixels 0/1 get p1 - p0, pixels 2/3 get p3 - p2 (generate_ddx, <2;2,0>)
             Opnd s0 = s, s1 = s;

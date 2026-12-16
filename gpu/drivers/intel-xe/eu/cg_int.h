@@ -25,6 +25,7 @@ struct VReg {
 };
 
 // One EU instruction; the nr of an operand with a virtual register counts GRFs from its start until allocation.
+// Registers NoMask instructions write or read are written by NoMask instructions only, values of f0.0 stay in their block.
 struct VInst {
     Inst i;
     uint32_t vd = kNoV, vs[3] = {kNoV, kNoV, kNoV};
@@ -35,9 +36,10 @@ const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& e
 
 // Graph colouring allocation of the virtual registers, values to GRFs below hi. Thread payload registers below payload
 // are free after their last use; entry-live registers are zeroed. Values that find no register live in scratch memory,
-// appended to scratch. kNoRoom when the thread payload leaves no registers to spill with.
-const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, uint32_t& scratch,
+// appended to scratch (spill). kNoRoom when the thread payload leaves no registers to spill with.
+const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, bool spill, uint32_t& scratch,
                      uint32_t& spilled);
+inline constexpr const char kPressure[] = "out of registers"; // without spill
 inline constexpr const char kNoRoom[] = "thread payload leaves too few registers";
 
 struct Spill {
@@ -49,7 +51,16 @@ struct Spill {
 };
 const char* insert_spills(Vec<VInst>& code, const Vec<VReg>& regs, const Spill& sp);
 
+// Copy and immediate propagation, redundant compares, bit field combining and dead code (opt.cc). With in_place, values
+// returned by messages are used and values sent are computed in place, which fixed message registers do not allow.
+const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32_t simd, bool in_place);
+// Immediates of instructions that take none become scalars of registers written at the start of the program.
+const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs);
+// Reorders each basic block for latency while the registers in use stay below limit (sched.cc).
+const char* schedule(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t limit);
+
 // One dispatch width of compile(), returning the final instruction list (after scoreboard lowering) for host tests.
-const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint32_t simd, Program& p, Vec<Inst>* list);
+const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint32_t simd, Program& p, Vec<Inst>* list,
+                          bool spill = true);
 
 } // namespace fb::xe::eu::cg
