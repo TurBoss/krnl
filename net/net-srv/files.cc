@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/pci_client.h"
+#include "common/ready_files.h"
 #include "net.h"
 
 namespace net {
@@ -65,6 +66,7 @@ Vec<TcpDir*> g_tcp;
 Vec<Udp*> g_udp;
 Vec<Session*> g_sessions;
 Vec<Request> g_waiting;
+usr::ReadyFiles g_polled;
 Query* g_last[static_cast<size_t>(QueryKind::kCount)];
 
 constexpr size_t kWindows = sizeof(void*) == 4 ? 1 : 8; // small address spaces hold one client mapping
@@ -111,6 +113,9 @@ int32_t reply_text(const abi::IpcMsg& m, const char* text, size_t n, uint64_t of
     if (!dst) return abi::kErrInval;
     return static_cast<int32_t>(usr::read_slice(text, n, off, reinterpret_cast<char*>(dst), m.len));
 }
+
+// Reading or writing would have to wait.
+int32_t again(const abi::IpcMsg& m) { return usr::msg_nonblock(m) ? abi::kErrWouldBlock : abi::kErrAgain; }
 
 // Waits up to `ms` from the first try.
 bool waits(Request& r, uint32_t ms) {
@@ -192,7 +197,7 @@ int32_t tcp_command(Request& r, TcpDir* d) {
         if (d->waiting) return kPend;
         if (e < 0) return e;
         r.taken = done;
-        return d->nonblock ? done : kPend;
+        return d->nonblock || usr::msg_nonblock(m) ? done : kPend;
     }
     if (w.next_is("announce")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc)) return abi::kErrInval;
@@ -222,17 +227,18 @@ int32_t tcp_command(Request& r, TcpDir* d) {
 }
 
 int32_t tcp_data_write(Request& r, TcpDir* d) {
+    const bool nonblock = d->nonblock || usr::msg_nonblock(r.msg);
     if (!r.taken) {
         if (!r.msg.len) return d->c && tcp_writable(d->c) ? 1 : 0;
-        if (!d->c) return d->waiting ? abi::kErrAgain : abi::kErrReset;
+        if (!d->c) return d->waiting ? again(r.msg) : static_cast<int32_t>(abi::kErrReset);
         size_t n = 0;
         const char* s = source(r.msg, &n);
         if (!s) return abi::kErrInval;
-        const int32_t e = tcp_write(d->c, s, n, d->nonblock);
-        if (e <= 0) return e;
+        const int32_t e = tcp_write(d->c, s, n, nonblock);
+        if (e <= 0) return e == abi::kErrAgain ? again(r.msg) : e;
         r.taken = e;
     }
-    return d->c && !d->nonblock && tcp_congested(d->c) ? kPend : r.taken;
+    return d->c && !nonblock && tcp_congested(d->c) ? kPend : r.taken;
 }
 
 int32_t tcp_data_read(Request& r, TcpDir* d) {
@@ -240,7 +246,7 @@ int32_t tcp_data_read(Request& r, TcpDir* d) {
     if (!d->c) return m.len ? abi::kErrReset : 1;
     const bool ready = !d->waiting && tcp_readable(d->c);
     if (!m.len) return ready ? 1 : 0;
-    if (!ready) return !d->nonblock && waits(r, kReadMs) ? kPend : abi::kErrAgain;
+    if (!ready) return !d->nonblock && !usr::msg_nonblock(m) && waits(r, kReadMs) ? kPend : again(m);
     uint8_t* dst = payload(m);
     if (!dst) return abi::kErrInval;
     const int32_t n = tcp_read(d->c, dst, m.len);
@@ -273,6 +279,7 @@ int32_t tcp_file(Request& r, uint32_t id, uint32_t leaf) {
         if (!m.len) return d->c && tcp_pending(d->c) ? 1 : 0;
         const bool listening = d->c && tcp_listening(d->c);
         Conn* c = listening ? tcp_accept(d->c) : nullptr;
+        if (listening && !c && usr::msg_nonblock(m)) return abi::kErrWouldBlock;
         if (listening && !c && !d->nonblock && waits(r, kReadMs)) return kPend;
         const int32_t a = c ? new_tcp(c) : -1;
         if (a >= 0) {
@@ -283,7 +290,7 @@ int32_t tcp_file(Request& r, uint32_t id, uint32_t leaf) {
         return reply_text(m, t.v.data(), t.v.size(), 0);
     }
     case kCtl:
-        if ((d->waiting || (d->c && tcp_connecting(d->c))) && !d->nonblock) return kPend;
+        if ((d->waiting || (d->c && tcp_connecting(d->c))) && !d->nonblock && !usr::msg_nonblock(m)) return kPend;
         if (d->c) tcp_text(d->c, t);
         else t.str("state=CLOSED");
         break;
@@ -298,9 +305,26 @@ int32_t tcp_file(Request& r, uint32_t id, uint32_t leaf) {
     return reply_text(m, t.v.data(), t.v.size(), m.file_offset);
 }
 
+uint32_t tcp_events(uint32_t id, uint32_t leaf) {
+    constexpr uint32_t kAll = abi::kPollIn | abi::kPollOut;
+    const TcpDir* d = slot(g_tcp, id);
+    if (!d) return abi::kPollHup;
+    const bool connecting = d->waiting || (d->c && tcp_connecting(d->c));
+    switch (leaf) {
+    case kData:
+        if (connecting) return 0;
+        if (!d->c || tcp_error(d->c) < 0) return kAll | abi::kPollHup;
+        return (tcp_readable(d->c) ? uint32_t{abi::kPollIn} : 0u) | (tcp_writable(d->c) ? uint32_t{abi::kPollOut} : 0u);
+    case kListen:
+        if (!d->c || !tcp_listening(d->c)) return abi::kPollHup;
+        return tcp_pending(d->c) ? abi::kPollIn : 0u;
+    case kClone: return kAll | abi::kPollHup; // not connected
+    case kCtl: return connecting ? uint32_t{abi::kPollOut} : kAll;
+    default: return kAll;
+    }
+}
+
 // --- /net/udp ---
-
-
 
 int32_t udp_command(const abi::IpcMsg& m, Udp* u) {
     size_t n = 0;
@@ -357,6 +381,11 @@ int32_t write_record(const abi::IpcMsg& m, Udp* u) {
     return e < 0 ? e : static_cast<int32_t>(n);
 }
 
+const Dgram* next_record(Udp* u) {
+    while (u->head && !u->head->src.v4()) udp_pop(u); // the format holds IPv4 only
+    return u->head;
+}
+
 int32_t read_record(const abi::IpcMsg& m, Udp* u) {
     uint8_t* out = payload(m);
     if (!out) return abi::kErrInval;
@@ -365,9 +394,8 @@ int32_t read_record(const abi::IpcMsg& m, Udp* u) {
         wr_be16(out + 4, u->lport);
         return 6;
     }
-    while (u->head && !u->head->src.v4()) udp_pop(u); // the format holds IPv4 only
-    const Dgram* g = u->head;
-    if (!g) return 0;
+    const Dgram* g = next_record(u);
+    if (!g) return usr::msg_nonblock(m) ? int32_t{abi::kErrWouldBlock} : 0;
     if (m.len == 1) { // only asks
         out[0] = 1;
         return 1;
@@ -411,7 +439,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
             return abi::kErrReset;
         }
         const Dgram* g = u->head;
-        if (!g) return !u->nonblock && waits(r, kReadMs) ? kPend : abi::kErrAgain;
+        if (!g) return !u->nonblock && !usr::msg_nonblock(m) && waits(r, kReadMs) ? kPend : again(m);
         uint8_t* dst = payload(m);
         if (!dst) return abi::kErrInval;
         const uint32_t n = g->len < m.len ? g->len : m.len;
@@ -891,7 +919,28 @@ int32_t handle(Request& r) {
     }
 }
 
+uint32_t events_of(uint32_t /*endpoint*/, uint32_t fid) {
+    const uint32_t id = (fid >> 8) & 0xFFFFu, leaf = fid & 0xFFu;
+    uint32_t events = abi::kPollIn | abi::kPollOut;
+    switch (fid >> 24) {
+    case kTcp: return tcp_events(id, leaf);
+    case kUdp: {
+        Udp* u = slot(g_udp, id);
+        if (!u) return abi::kPollHup;
+        if (leaf == kRecords ? !next_record(u) : leaf == kData && !u->head && !u->refused) events = abi::kPollOut;
+        return events;
+    }
+    case kSession: {
+        const Session* s = slot(g_sessions, id);
+        return !s ? uint32_t{abi::kPollHup} : s->query && !query_done(s->query) ? 0u : events;
+    }
+    default: return events;
+    }
+}
+
 void answer(const abi::IpcMsg& m, int32_t status) {
+    // A poll after the answer must not see what the request took away.
+    if (m.fid) g_polled.update(g_ring, events_of, [&](uint32_t, uint32_t fid) { return (fid ^ m.fid) >> 8 == 0; });
     usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, m.req_id, 0, 0, static_cast<uint32_t>(status), 0));
 }
 
@@ -900,14 +949,16 @@ void answer(const abi::IpcMsg& m, int32_t status) {
 bool files_init() {
     static constexpr char kPath[] = "/net";
     return usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1,
-                                                abi::kServePrefix, 0)) >= 0;
+                                                abi::kServePrefix | abi::kServePoll, 0)) >= 0;
 }
 
 void files_message(const abi::IpcMsg& msg) {
+    if (msg.op == static_cast<uint32_t>(abi::OpCode::kPoll)) return g_polled.add(g_ring, msg, events_of(0, msg.fid));
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) { // nobody waits for this file any more
         size_t k = 0;
         for (size_t i = 0; i < g_waiting.size(); ++i) if (g_waiting[i].msg.fid != msg.fid) g_waiting[k++] = g_waiting[i];
         while (g_waiting.size() > k) g_waiting.pop();
+        g_polled.closed(msg);
     }
     Request r{msg, 0, 0, false};
     const int32_t status = handle(r);
@@ -925,6 +976,7 @@ void files_retry() {
         else answer(r.msg, status);
     }
     while (g_waiting.size() > k) g_waiting.pop();
+    g_polled.update(g_ring, events_of);
 }
 
 void files_timers() {

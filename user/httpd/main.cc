@@ -47,7 +47,7 @@ extern "C" int main(void) {
 
     for (;;) {
         struct pollfd pfd{l_lis, POLLIN, 0};
-        poll(&pfd, 1, 0);
+        poll(&pfd, 1, -1);
 
         memset(idbuf, 0, sizeof(idbuf));
         read(l_lis, idbuf, sizeof(idbuf) - 1);
