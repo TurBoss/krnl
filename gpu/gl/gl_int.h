@@ -816,6 +816,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint8_t   cs[kGlCsBytes];
     size_t    cs_pos;
     uint32_t  submissions;
+    bool      gpu_idle; // the GPU completed all submissions
 
     // Batched screen-space triangles (pass 0 + multitexture pass 1 + float-native WARP)
     ScreenTri         tri_batch[kMaxBatchTris];
@@ -1283,7 +1284,6 @@ public:
 private:
     static constexpr uint32_t kOff = 128u; // texels follow the request in the window
     uint32_t handle_, level_, x_, y_, w_, h_, words_, tile_w_ = 0, tile_h_ = 0, at_x_ = 0, at_y_ = 0;
-    uint32_t idle_at_ = 0; // submissions when the GPU was last idle
 };
 
 // Bulk submission: command stream space of at least want bytes (avail on return, nullptr without an upload

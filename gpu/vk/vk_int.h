@@ -299,6 +299,7 @@ struct Display {
 struct Stream {
     Vec<uint32_t> words;
     uint32_t errors = 0; // server-rejected submissions
+    bool idle = false;   // the GPU completed all submissions
 };
 
 uint32_t f32_bits(float f);

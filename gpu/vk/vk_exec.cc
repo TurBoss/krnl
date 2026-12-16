@@ -36,6 +36,7 @@ bool cs_flush(VkDevice_T& d) {
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
     req.cs_shm_id = id, req.cs_shm_off = sizeof(abi::DrmReq), req.cs_bytes = static_cast<uint32_t>(w.size() * 4u);
     w.clear();
+    d.cs.idle = false;
     if (!drm_call(req, nullptr)) {
         ++d.cs.errors;
         return false;
@@ -100,11 +101,12 @@ bool query_wait(VkDevice_T& d, uint32_t query, uint64_t& value) {
 
 // Waits until the GPU completed every command
 bool gpu_idle(VkDevice_T& d) {
+    if (d.cs.idle && d.cs.words.empty()) return true;
     const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), kIdleQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence), 0,
                            abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), kIdleQuery};
     cs_words(d, w, 6);
     uint64_t v;
-    return query_wait(d, kIdleQuery, v);
+    return d.cs.idle = query_wait(d, kIdleQuery, v);
 }
 
 } // namespace

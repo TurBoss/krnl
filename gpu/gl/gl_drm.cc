@@ -33,6 +33,7 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
     GlContext& g = ctx();
     if (cs_bytes == 0u || sizeof(abi::DrmReq) + cs_bytes > g.shm_bytes) return false;
+    g.gpu_idle = false;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
     req.cs_bytes = static_cast<uint32_t>(cs_bytes);
@@ -74,14 +75,13 @@ RectReader::RectReader(uint32_t handle, uint32_t level, uint32_t x, uint32_t y, 
     (void)shm_reserve(want < kMaxReadBytes ? want : kMaxReadBytes); // smaller tiles otherwise
     const auto cap = static_cast<uint32_t>((ctx().shm_bytes - kOff) / bytes);
     tile_w_ = w < cap ? w : cap, tile_h_ = tile_w_ ? cap / tile_w_ : 0u;
-    idle_at_ = ctx().submissions;
 }
 
 bool RectReader::next(ReadTile& t) {
     GlContext& g = ctx();
     while (tile_w_ && tile_h_ && at_y_ < h_) {
         const uint32_t x = at_x_, y = at_y_;
-        if (g.cs_pos || idle_at_ != g.submissions) sync_finish(), idle_at_ = g.submissions; // commands between the tiles
+        sync_finish(); // commands between the tiles
         if ((at_x_ += tile_w_) >= w_) at_x_ = 0u, at_y_ += tile_h_;
         abi::DrmReq rp{};
         rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
@@ -131,6 +131,7 @@ uint8_t* upload_cs(size_t want, size_t& avail) {
 bool upload_submit(size_t cs_bytes) {
     GlContext& g = ctx();
     if (!cs_bytes) return true;
+    g.gpu_idle = false;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
     req.cs_bytes = static_cast<uint32_t>(cs_bytes);
