@@ -13,7 +13,8 @@
 ## Start
 
 1. The HAL passes the address of the RSDP in `BootInfo::acpi_rsdp`. `/dev/acpi` shows it as `rsdp=`.
-2. init starts `devmgr` on machines with ACPI, and devmgr starts `acpi-srv`.
+2. init starts `devmgr` and `acpi-srv` on machines with ACPI and waits until `/acpi` answers. `usb-srv` comes after
+   that, because start methods may switch devices off: a MacBook Air turns five UHCI controllers off in `\_SB._INI`.
 3. `acpi-srv` loads the DSDT and all SSDTs, runs `_INI`, `_REG` and `_PIC` (I/O APIC mode), takes the
    hardware over from the firmware and claims the SCI.
 4. It writes `acpi` to `/dev/drivers`. devmgr then reads `/acpi/devices` and starts the drivers of

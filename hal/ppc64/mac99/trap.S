@@ -11,6 +11,7 @@
 .global hal_vec_prog
 .global hal_vec_dec
 .global hal_vec_sc
+.global hal_vec_trace
 .global hal_enter_user_mode_asm
 
 /*
@@ -60,6 +61,11 @@ hal_vec_dec:
 hal_vec_sc:
     mtsprg  3, %r3
     li      %r3, 0xC00
+    b       hal_trap_common
+
+hal_vec_trace:
+    mtsprg  3, %r3
+    li      %r3, 0xD00
     b       hal_trap_common
 
 hal_trap_common:

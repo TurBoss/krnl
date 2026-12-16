@@ -18,7 +18,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 14;
+inline constexpr uint32_t kAbiVersion = 15;
 inline constexpr size_t kMaxBootModules = 64;
 inline constexpr AspaceId kInvalidAspace = 0;
 
@@ -54,7 +54,8 @@ struct alignas(16) TaskContext {
     uint8_t storage[320];
     alignas(16) uint8_t fpu[544];
     uint8_t fpu_valid;
-    Word tls; // thread pointer, on the architectures that do not keep it in storage
+    bool step; // set with ctx_set_step
+    Word tls;  // thread pointer, on the architectures that do not keep it in storage
 };
 
 // One saved user register for fault reports: arch name, value and role.
@@ -175,10 +176,14 @@ enum HwRegStatus : int32_t {
 };
 
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.
+enum class DebugTrap : uint8_t { kBreakpoint, kStep };
+
 struct KernelCallbacks {
     void (*on_timer_tick)();
     intptr_t (*on_syscall)(Word num, Word arg0, Word arg1, Word arg2);
     void (*on_user_fault)(Word cause, VirtAddr pc, VirtAddr fault_addr);
+    // With pc of the saved context at the breakpoint instruction or after the step; false: a fault like any other.
+    bool (*on_debug_trap)(DebugTrap kind);
     void (*on_ipi)(CpuId cpu_id);
     void (*on_irq)(IrqId irq);
     PhysAddr (*alloc_pt_page)() = nullptr;
@@ -260,6 +265,8 @@ struct HalOps {
     bool (*ctx_reg)(const TaskContext* ctx, uint32_t idx, CtxReg& out);
     // Changes a saved register for a debugger, but no bits with effect on privileges; false for read-only ones.
     bool (*ctx_set_reg)(TaskContext* ctx, uint32_t idx, Word value);
+    // The task traps after its next instruction; null where the CPU cannot do this.
+    void (*ctx_set_step)(TaskContext* ctx, bool on) = nullptr;
     void (*task_grant_io)(TaskContext* ctx);
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();

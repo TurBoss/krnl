@@ -887,6 +887,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (!from_user) halt();
 
+    if (frame->scause == 3 && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
+        *frame = *me.task;
+        return;
+    }
+
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->scause, frame->sepc, frame->stval);
         if (me.task) {
