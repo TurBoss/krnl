@@ -14,7 +14,9 @@ namespace fb::nvt {
 inline constexpr uint32_t k3d = 3, k2d = 4, kM2mf = 5; // Mesa SUBC_3D, SUBC_2D, SUBC_M2MF
 inline constexpr uint32_t kTexEntries = 2048;           // NV50_TIC/TSC_MAX_ENTRIES
 inline constexpr uint32_t kTexAccel = 1024;             // TIC/TSC [0, kTexAccel) for accel3d.cc, the rest for pipe.cc
-inline constexpr uint64_t kCodeStage = 512 * 1024;      // per stage code window (VP, FP, GP)
+inline constexpr uint64_t kCodeStage = 512 * 1024;      // initial per stage code window (VP, FP), as Mesa nv50
+inline constexpr uint64_t kCodeMax = 16u << 20;         // windows grow up to the 22-bit word branch targets
+inline constexpr uint64_t kCodeBias = 1ull << 40;       // code_heap ranges: window offset + kCodeBias
 inline constexpr uint32_t kCodeAlign = 0x40;
 inline constexpr uint32_t kTlsThreadMin = 256;          // initial l[] per thread; tls_reserve() grows it
 inline constexpr uint32_t kCbDriver = 0;                // c[0]: driver constants, IR binding b is c[b + 1]
@@ -216,9 +218,9 @@ inline constexpr uint64_t cb_offset(uint32_t stage, uint32_t slot) {
 struct PipeCtx;
 
 struct Accel {
-    Mem code, txc, cb, tls, stack;
+    Mem code[2], txc, cb, tls, stack; // code: VP, FP windows
     Ring vtx;
-    gpu::RangeHeap code_heap[2]; // VP, FP windows (absolute VRAM addresses)
+    gpu::RangeHeap code_heap[2]; // window offsets + kCodeBias, so a window moves when it grows
     gpu::Vec<Prog*> code_resident[2]; // evictable programs in each window
     uint32_t code_epoch = 0;          // counts evictions: programs move
     bool code_dirty = false;
