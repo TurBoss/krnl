@@ -406,12 +406,17 @@ const char* gcn_chip_fw_prefix(uint16_t dev_id) {
     return nullptr;
 }
 
+// kSleep returns kErrAgain when it has to be repeated to sleep at all
+void gcn_sleep_ms(abi::IoRing& ring, uint32_t ms) {
+    while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 155)) == abi::kErrAgain) {}
+}
+
 int32_t gcn_open_retry(abi::IoRing& ring, const char* path, uint32_t flags) {
     int32_t fd = abi::kErrAgain;
     for (uint32_t retry = 0; retry < 500u && fd == abi::kErrAgain; ++retry) {
         fd = usr::p9_open(ring, path, flags);
         if (fd == abi::kErrAgain) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+            gcn_sleep_ms(ring, 1u);
         }
     }
     return fd;
@@ -440,7 +445,7 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
         ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
         sr = usr::ring_call(ring, ssq);
         if (sr == abi::kErrAgain) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+            gcn_sleep_ms(ring, 1u);
         }
     }
     if (sr != 0 || st.kind != 1u || st.size < 64u || st.size > 1024u * 1024u) return false;
@@ -475,7 +480,7 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
         for (uint32_t retry = 0; retry < 2000u && r == abi::kErrAgain; ++retry) {
             r = usr::ring_call(ring, sq);
             if (r == abi::kErrAgain) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+                gcn_sleep_ms(ring, 1u);
             }
         }
         if (r <= 0) { ok = false; break; }
@@ -718,7 +723,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
     auto smc_send = [&](uint16_t msg, uint32_t arg, bool has_arg) -> uint32_t {
         for (uint32_t i = 0; i < 1000u; ++i) {
             if (r32(d, kRegSmcResp0) != 0u) break;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+            gcn_sleep_ms(ring, 1u);
         }
         if (has_arg) w32(d, kRegSmcMsgArg0, arg);
         w32(d, kRegSmcResp0, 0u);
@@ -726,7 +731,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
         for (uint32_t i = 0; i < 2000u; ++i) {
             const uint32_t resp = r32(d, kRegSmcResp0);
             if (resp != 0u) return resp;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+            gcn_sleep_ms(ring, 1u);
         }
         return 0u;
     };
@@ -885,7 +890,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
         bool loaded = false;
         for (uint32_t i = 0; i < 2000u; ++i) {
             if ((smc_r32(soft_regs + 0x6Cu) & fw_mask) == fw_mask) { loaded = true; break; }
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+            gcn_sleep_ms(ring, 1u);
         }
         if (!loaded) { d->base.hw_warp_info = 16u; return false; }
     }
@@ -1245,7 +1250,7 @@ void gcn_ring_disable(GcnDev* d) {
             }
             return pos;
         };
-        char msg[96]{};
+        char msg[160]{};
         size_t p = 0;
         p = usr::append_str(msg, p, "[amd-gcn] tmo grbm=");
         p = append_hex(msg, p, r32(d, kRegGrbmStatus));
@@ -1255,6 +1260,11 @@ void gcn_ring_disable(GcnDev* d) {
         p = append_hex(msg, p, r32(d, kRegCpStat));
         p = usr::append_str(msg, p, " sh=");
         p = append_hex(msg, p, r32(d, 0x9B7Cu));
+        // One EOP fence at a time: the hung one is the last submitted above the last written
+        p = usr::append_str(msg, p, " fence done=");
+        p = usr::append_uint(msg, p, d->wb_va ? abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->wb_va)[kWbFenceIdx]) : 0u);
+        p = usr::append_str(msg, p, " waited=");
+        p = usr::append_uint(msg, p, d->fence_seq);
         p = usr::append_str(msg, p, "\n");
         gcn_log_cons(*d->ring, msg, p);
     }
