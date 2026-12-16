@@ -914,6 +914,7 @@ inline GlBuffer* ensure_buf(GlContext& g, uint32_t id) {
     return &b;
 }
 bool xfb_ok();
+void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return ctx().glsl != nullptr; } // GL_PRIMITIVE_RESTART
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
@@ -1116,8 +1117,8 @@ struct SavedClientAttrib {
     GlClientArrays  arrays;
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
-    uint32_t        client_tex_unit, bound_vbo, bound_ibo, bound_vao;
-    bool            vao_apple;
+    uint32_t        client_tex_unit, bound_vbo, bound_ibo, bound_vao, restart_index;
+    bool            vao_apple, restart;
     uint32_t        bound_pack_buf, bound_unpack_buf; // pixel-store attributes (ARB_pixel_buffer_object)
 };
 constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
@@ -1395,6 +1396,7 @@ const char* extension_string();
 uint32_t extension_count();
 const char* extension_name(uint32_t i); // null past the last one
 bool gl30(); // the device has everything OpenGL 3.0 requires
+bool gl31(); // and OpenGL 3.1
 uint32_t max_cube_size(); // 0 without cube maps
 uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB

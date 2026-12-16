@@ -118,7 +118,7 @@ bool dl_compile_draw(GLenum mode, GLsizei count, const GLint* first, GLenum type
         if (!first && type == GL_UNSIGNED_BYTE) idx = indices[i];
         else if (!first && type == GL_UNSIGNED_SHORT) { uint16_t v; __builtin_memcpy(&v, indices + 2 * i, 2); idx = v; }
         else if (!first) { uint32_t v; __builtin_memcpy(&v, indices + 4 * i, 4); idx = static_cast<GLint>(v); }
-        glArrayElement(idx);
+        array_element(idx);
     }
     glEnd();
     *sub = g.recording;
@@ -1729,6 +1729,7 @@ void glDisable(GLenum cap) {
 // Enable state of cap, -1 when cap is no GL 2.1 enable
 static int cap_state(GLenum cap) {
     const GlContext& g = ctx();
+    if (cap == GL_PRIMITIVE_RESTART_NV && restart_ok()) cap = GL_PRIMITIVE_RESTART;
     if (cap == GL_DEPTH_TEST)                 return g.depth_test ? 1 : 0;
     if (cap == GL_STENCIL_TEST)               return g.stencil_test ? 1 : 0;
     if (tex_tgt(cap) < kTgtFixed)             return g.tex_units[g.active_tex_unit].tex_en[tex_tgt(cap)] ? 1 : 0;
@@ -2291,9 +2292,9 @@ const GLubyte* glGetString(GLenum name) {
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
     if (name == GL_VERSION)
-        return reinterpret_cast<const GLubyte*>(gl30() ? "3.0 krnl-gl" : ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
-    if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl) 
-        return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 130u ? "1.30" : "1.20");
+        return reinterpret_cast<const GLubyte*>(gl31() ? "3.1 krnl-gl" : gl30() ? "3.0 krnl-gl" : ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
+    if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl)
+        return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 140u ? "1.40" : glsl_max_version() >= 130u ? "1.30" : "1.20");
     if (name == GL_PROGRAM_ERROR_STRING_ARB && ctx().arb) return reinterpret_cast<const GLubyte*>(arb_error_string());
     if (name == GL_EXTENSIONS) return reinterpret_cast<const GLubyte*>(extension_string());
     set_err(GL_INVALID_ENUM);
@@ -2686,7 +2687,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.pipe_caps.max_texel_buffer);
     } else if (pname == GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT && tex_buffer_ok()) {
         params[0] = static_cast<GLint>(kTexBufferAlign);
-    } else if (pname == GL_PRIMITIVE_RESTART_INDEX && restart_ok()) {
+    } else if ((pname == GL_PRIMITIVE_RESTART_INDEX || pname == GL_PRIMITIVE_RESTART_INDEX_NV) && restart_ok()) {
         params[0] = static_cast<GLint>(g.restart_index);
     } else if (pname == GL_SAMPLER_BINDING) {
         params[0] = static_cast<GLint>(g.tex_units[g.active_tex_unit].sampler);
@@ -2785,7 +2786,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_MAJOR_VERSION) {
         params[0] = gl30() ? 3 : g.glsl ? 2 : 1;
     } else if (pname == GL_MINOR_VERSION) {
-        params[0] = gl30() ? 0 : g.glsl ? 1 : 5;
+        params[0] = gl31() ? 1 : gl30() ? 0 : g.glsl ? 1 : 5;
     } else if (pname == GL_NUM_EXTENSIONS) {
         params[0] = static_cast<GLint>(extension_count());
     } else if (pname == GL_CONTEXT_FLAGS) {
@@ -3114,7 +3115,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         w = ci->w, h = ci->h, d = ci->d, ifmt = ci->ifmt, base = base_internal_format(static_cast<GLint>(ifmt));
     } else if (pk < kTgtCount) {
         const GlProxy& p = g.proxy[pk];
-        if (p.level == l && p.base != GL_NONE) 
+        if (p.level == l && p.base != GL_NONE)
             w = p.width, h = p.height, d = p.depth, base = p.base, ifmt = p.ifmt, samples = p.samples, fixed = !p.samples || p.fixed_samples;
     } else if (const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
                t && t->width &&
@@ -3453,7 +3454,7 @@ void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
     case GL_COMBINE_ALPHA:     *params = static_cast<float>(tu.combine_alpha); break;
     case GL_RGB_SCALE:         *params = tu.rgb_scale; break;
     case GL_ALPHA_SCALE:       *params = tu.alpha_scale; break;
-    case GL_TEXTURE_ENV_COLOR: 
+    case GL_TEXTURE_ENV_COLOR:
         for (int i = 0; i < 4; ++i) params[i] = fragment_clamp(ctx()) ? clamp01(tu.env_color[i]) : tu.env_color[i];
         break;
     default:
@@ -5227,6 +5228,7 @@ void glPushClientAttrib(GLbitfield mask) {
     for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) s.attribs[i] = g.attribs[i];
     s.client_tex_unit = g.client_tex_unit, s.bound_vbo = g.bound_vbo, s.bound_ibo = g.bound_ibo;
     s.bound_vao = g.bound_vao, s.vao_apple = vao_is_apple();
+    s.restart = misc_cap_on<GL_PRIMITIVE_RESTART>(), s.restart_index = g.restart_index;
     s.bound_pack_buf = g.bound_pack_buf, s.bound_unpack_buf = g.bound_unpack_buf;
 }
 
@@ -5244,6 +5246,7 @@ void glPopClientAttrib() {
     }
     if ((s.mask & GL_CLIENT_VERTEX_ARRAY_BIT) && vao_restore(s.bound_vao, s.vao_apple)) {
         static_cast<GlClientArrays&>(g) = s.arrays;
+        set_gl_cap(GL_PRIMITIVE_RESTART, s.restart), g.restart_index = s.restart_index;
         for (size_t i = 0; i < kMaxTexUnits; ++i) static_cast<GlTexCoordArray&>(g.tex_units[i]) = s.tex[i];
         for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) g.attribs[i] = s.attribs[i];
         g.client_tex_unit = s.client_tex_unit, g.bound_vbo = s.bound_vbo, g.bound_ibo = s.bound_ibo;
@@ -5333,6 +5336,7 @@ void glEnableClientState(GLenum array) {
     else if (array == GL_EDGE_FLAG_ARRAY)       g.va_edge_en = true;
     else if (array == GL_INDEX_ARRAY)           g.va_idx_en = true;
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = true;
+    else if (array == GL_PRIMITIVE_RESTART_NV && restart_ok()) set_gl_cap(GL_PRIMITIVE_RESTART, true);
     else set_err(GL_INVALID_ENUM);
 }
 
@@ -5347,6 +5351,7 @@ void glDisableClientState(GLenum array) {
     else if (array == GL_EDGE_FLAG_ARRAY)       g.va_edge_en = false;
     else if (array == GL_INDEX_ARRAY)           g.va_idx_en = false;
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = false;
+    else if (array == GL_PRIMITIVE_RESTART_NV && restart_ok()) set_gl_cap(GL_PRIMITIVE_RESTART, false);
     else set_err(GL_INVALID_ENUM);
 }
 
@@ -6709,6 +6714,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glTexBufferARB, glTexBuffer),
         GL_PROC(glTexBufferRange),
         GL_PROC(glPrimitiveRestartIndex),
+        GL_PROC(glPrimitiveRestartIndexNV),
+        GL_PROC(glPrimitiveRestartNV),
         GL_PROC_ALIAS(glBindBufferRangeEXT, glBindBufferRange),
         GL_PROC(glBeginTransformFeedback),
         GL_PROC_ALIAS(glBeginTransformFeedbackEXT, glBeginTransformFeedback),

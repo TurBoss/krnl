@@ -3353,7 +3353,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     }
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
         if (fk.unit[u].mode) ff_tex_env(fs, fk, u);
-    if (csum || (lit && (sep || sum))) 
+    if (csum || (lit && (sep || sum)))
         sb_add(fs, noclamp ? "  c.rgb += gl_SecondaryColor.rgb;\n" : "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");
     if (af != 0u) {
         const char* cond = "true";
@@ -5595,6 +5595,11 @@ void glVertexAttrib4fv(GLuint i, const GLfloat* v) { if (v) glVertexAttrib4f(i, 
 
 // GL 2.1 section 2.8: element i of every enabled array as the matching immediate command, the vertex last
 void glArrayElement(GLint i) {
+    if (misc_cap_on<GL_PRIMITIVE_RESTART>() && static_cast<uint32_t>(i) == ctx().restart_index) return glPrimitiveRestartNV();
+    array_element(i);
+}
+
+void glint::array_element(GLint i) {
     GlContext& g = ctx();
     if (i < 0) return set_err(GL_INVALID_VALUE);
     auto fetch = [&](const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, float* v, bool integer = false) {

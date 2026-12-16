@@ -687,6 +687,8 @@ void      glUniformBlockBinding(GLuint program, GLuint index, GLuint binding);
 void      glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer);
 void      glTexBufferRange(GLenum target, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size);
 void      glPrimitiveRestartIndex(GLuint index);
+void      glPrimitiveRestartIndexNV(GLuint index);
+void      glPrimitiveRestartNV(void);
 void      glEndTransformFeedback(void);
 void      glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar* const* varyings, GLenum mode);
 void      glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLsizei* size,
@@ -1115,6 +1117,8 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_UNSIGNED_INT_SAMPLER_BUFFER        0x8DD8
 #define GL_PRIMITIVE_RESTART                  0x8F9D
 #define GL_PRIMITIVE_RESTART_INDEX            0x8F9E
+#define GL_PRIMITIVE_RESTART_NV               0x8558 // NV_primitive_restart: a client state
+#define GL_PRIMITIVE_RESTART_INDEX_NV         0x8559
 #define GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY 0x9103
 #define GL_TEXTURE_BINDING_2D_MULTISAMPLE     0x9104
 #define GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY 0x9105

@@ -288,6 +288,8 @@ else
             "glsl-1.30-execution:$PIGLIT_SRC/tests/spec/glsl-1.30/execution"
             "glsl-1.30-clipping:$PIGLIT_SRC/tests/spec/glsl-1.30/execution/clipping"
             "glsl-1.30-linker-clipping:$PIGLIT_SRC/tests/spec/glsl-1.30/linker/clipping"
+            "gl-3.1:$PIGLIT_SRC/tests/spec/gl-3.1"
+            "glsl-1.40:$PIGLIT_SRC/tests/spec/glsl-1.40"
             "texturing-shaders:$PIGLIT_SRC/tests/texturing/shaders"
             "texturing:$PIGLIT_SRC/tests/texturing"
             "fbo:$PIGLIT_SRC/tests/fbo"
@@ -301,7 +303,7 @@ else
                    ext_packed_depth_stencil ext_packed_float ext_texture_swizzle arb_sampler_objects arb_texture_storage \
                    ext_framebuffer_multisample arb_texture_multisample arb_texture_storage_multisample \
                    arb_seamless_cube_map arb_explicit_attrib_location ext_texture_array ext_texture_integer ext_transform_feedback nv_conditional_render \
-                   arb_uniform_buffer_object; do
+                   arb_uniform_buffer_object arb_texture_buffer_object arb_texture_buffer_range nv_primitive_restart ext_timer_query; do
             SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
         done
     fi

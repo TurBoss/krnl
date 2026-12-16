@@ -112,7 +112,7 @@ void Linker::check_globals() {
     }
     // GLSL 1.10 section 7.1: a well-formed vertex shader writes gl_Position (a link error before GLSL 1.40)
     const uint32_t pos = find_sym(vs, "gl_Position");
-    if (!vs.es && (pos == kNone || !(use[0][pos].flags & kSymWritten))) error("vertex shader does not write gl_Position");
+    if (!vs.es && !vs.v140() && (pos == kNone || !(use[0][pos].flags & kSymWritten))) error("vertex shader does not write gl_Position");
 }
 
 void Linker::gather_uniforms() {

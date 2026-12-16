@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat };
 
 struct Ext {
     const char* name;
@@ -41,6 +41,7 @@ constexpr Ext kExts[] = {
     {"GL_SGIS_generate_mipmap", kNone},
     {"GL_ARB_ES2_compatibility", kGlsl},
     {"GL_ARB_color_buffer_float", kColorFloat},
+    {"GL_ARB_compatibility", kCompat},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
     {"GL_ARB_depth_clamp", kDepthClamp},
     {"GL_ARB_depth_texture", kShadow},
@@ -112,6 +113,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_timer_query", kTimer},
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
+    {"GL_NV_primitive_restart", kGlsl},
     {"GL_NV_texture_rectangle", kGlsl},
     {"GL_OES_read_format", kGlsl},
 };
@@ -140,6 +142,7 @@ bool has(Need n) {
     case kSamples: return max_samples(g) != 0u;
     case kTexMs: return tex_ms_ok();
     case kTexBuffer: return tex_buffer_ok();
+    case kCompat: return !ctx().core && gl31();
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;
     case kTexLod: return f & abi::kPipeFeatInteger;
     case kTexArray: return max_tex_layers() != 0u;
@@ -169,6 +172,11 @@ bool gl30() {
     for (Need n : kNeeds)
         if (!has(n)) return false;
     return glsl_max_version() >= 130u && max_samples(ctx()) >= 4u;
+}
+
+// Copy buffer and rectangle textures come with every pipe
+bool gl31() {
+    return gl30() && has(kInstancing) && has(kNormWide) && has(kTexBuffer) && ubo_ok() && restart_ok() && glsl_max_version() >= 140u;
 }
 
 const char* extension_string() {

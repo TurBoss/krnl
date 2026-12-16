@@ -189,5 +189,18 @@ void glPrimitiveRestartIndex(GLuint index) {
     if (!restart_ok()) return set_err(GL_INVALID_OPERATION);
     ctx().restart_index = index;
 }
+void glPrimitiveRestartIndexNV(GLuint index) { glPrimitiveRestartIndex(index); }
+
+// Ends the primitive and begins another of the same mode
+void glPrimitiveRestartNV() {
+    if (dl_compile_attr([] { glPrimitiveRestartNV(); })) return;
+    GlContext& g = ctx();
+    if (!g.in_begin) return set_err(GL_INVALID_OPERATION);
+    const uint32_t rec = g.rec_list_id; // a list being compiled already has the restart
+    const GLenum mode = g.begin_mode;
+    g.rec_list_id = 0u;
+    glEnd(), glBegin(mode);
+    g.rec_list_id = rec;
+}
 
 } // extern "C"
