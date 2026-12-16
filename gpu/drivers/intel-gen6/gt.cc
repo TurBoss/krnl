@@ -57,7 +57,7 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
 }
 
 void sleep(Device& d) {
-    // Sent again before the next command: no logical context keeps the state of the pipeline while the GT sleeps.
+    // Sent again before the next command: the state of the pipeline is not kept while the GT sleeps.
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines) if (e) e->setup_due = e->setup != nullptr;
     const intel::Io& io = d;
@@ -72,8 +72,9 @@ bool rest_hook(FbDev* self) {
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines)
         if (e && !engine_poll(*e, request_seqno(*e))) return false;
+    const bool may_sleep = d.power.rc6 && d.power.awake && rcs_park(d);
     if (d.power.clock_saving) clock_request(d, d.power.rpn);
-    if (d.power.rc6 && d.power.awake) sleep(d);
+    if (may_sleep) sleep(d);
     return true;
 }
 
