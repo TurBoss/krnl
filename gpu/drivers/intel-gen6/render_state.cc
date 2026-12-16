@@ -318,7 +318,7 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
 
 bool emit_blend(Batch& b, const DrawSetup& s) {
     constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage, to_one = s.samples > 1 && s.ms.alpha_to_one;
+    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     const uint32_t n = s.nrt ? s.nrt : 1;
     uint32_t* q = nullptr;
     T3DSTATE_BLEND_STATE_POINTERS bp;
@@ -576,7 +576,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     if (!sbe_attributes(s, last, fs, sbe, sbe.Attribute, prim_id)) return false;
     put_cmd(b, sbe);
 
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
+    const bool a2c = s.ms.alpha_to_coverage;
     bool writable = false;
     for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
     T3DSTATE_WM wm;
