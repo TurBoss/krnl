@@ -191,7 +191,15 @@ GlslState* S() { return ctx().glsl; }
 
 // --- Command stream -----------------------------------------------------------------------------
 
-constexpr uint32_t kMaxPayload = (static_cast<uint32_t>(kGlCsBytes) - 64u) & ~15u;
+// Largest payload per command for an upload of want bytes; large ones grow the shared window up to the longest command.
+uint32_t payload_room(uint64_t want) {
+    constexpr uint32_t kHead = 64u, kMaxCmd = (0xffffu * 4u - kHead) & ~15u, kFixed = kGlShmBytes - kGlCsBytes + kHead;
+    GlContext& g = ctx();
+    if (want > kMaxCmd) want = kMaxCmd;
+    if (want + kFixed > g.shm_bytes) flush_cs(), (void)shm_reserve(static_cast<size_t>(want) + kFixed);
+    const size_t room = (g.shm_bytes - kFixed) & ~size_t{15};
+    return room < kMaxCmd ? static_cast<uint32_t>(room) : kMaxCmd;
+}
 
 void push_words(const uint32_t* w, uint32_t n) {
     cs_reserve(n * 4u);
@@ -214,8 +222,7 @@ uint32_t key_of(GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
 
 void hdr(uint32_t* w, GpuCmdOp op, uint32_t n) { w[0] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(n)); }
 
-// Command with a raw native-endian payload; nbytes <= kMaxPayload.
-// Command with nbytes of payload; the payload is written in place at the returned pointer
+// Command with nbytes of payload, at most payload_room(); it is written in place at the returned pointer
 uint8_t* push_payload(GpuCmdOp op, const uint32_t* args, uint32_t nargs, uint32_t nbytes) {
     GlContext& g = ctx();
     const uint32_t pad = (nbytes + 3u) & ~3u, words = 1u + nargs + pad / 4u;
@@ -234,8 +241,9 @@ void push_data(GpuCmdOp op, const uint32_t* args, uint32_t nargs, const void* da
 
 void buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
     const auto* p = static_cast<const uint8_t*>(data);
+    const uint32_t room = payload_room(n);
     for (uint32_t o = 0; o < n;) {
-        const uint32_t len = n - o < kMaxPayload ? n - o : kMaxPayload;
+        const uint32_t len = n - o < room ? n - o : room;
         const uint32_t a[3] = {handle, off + o, len};
         push_data(GpuCmdOp::kBufWrite, a, 3, p + o, len);
         o += len;
@@ -726,7 +734,7 @@ uint32_t create_pipe_shader(const gpu::shader::Module& m) {
     GlslState* st = S();
     const uint32_t id = st->next_pipe_id++;
     const uint32_t n = static_cast<uint32_t>(wire.size());
-    if (n <= kMaxPayload) {
+    if (n <= payload_room(n)) {
         const uint32_t a[2] = {id, n};
         push_data(GpuCmdOp::kPipeShaderCreate, a, 2, wire.data(), n);
         return id;
@@ -1540,7 +1548,7 @@ void emit_constants(ProgObj& p) {
     const uint32_t bytes = static_cast<uint32_t>(p.cb.size() * 4u);
     for (uint32_t s = 0; s < 2; ++s) {
         if (!(p.cb_stages & (1u << s))) continue;
-        if (bytes <= kMaxPayload) {
+        if (bytes <= payload_room(bytes)) {
             const uint32_t a[3] = {s, 0, bytes};
             push_data(GpuCmdOp::kPipeSetConstants, a, 3, p.cb.data(), bytes);
             continue;
@@ -3351,9 +3359,9 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     const size_t img_rows = use_pixel_store && is3d && g.unpack_img_height ? g.unpack_img_height : h;
     const size_t skip_img = use_pixel_store && is3d ? g.unpack_skip_imgs : 0u;
     // Rows (or row pieces) per kTexWrite chunk
-    const uint32_t row_bytes = w * 4u;
-    const uint32_t rows = row_bytes <= kMaxPayload ? kMaxPayload / row_bytes : 0u;
-    const uint32_t span = rows ? w : kMaxPayload / 4u;
+    const uint32_t row_bytes = w * 4u, room = payload_room(uint64_t{row_bytes} * h);
+    const uint32_t rows = row_bytes <= room ? room / row_bytes : 0u;
+    const uint32_t span = rows ? w : room / 4u;
     for (uint32_t i = 0; i < d; ++i) {
         const uint8_t* img = src8 + (skip_img + i) * img_rows * row_stride;
         for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
@@ -3419,8 +3427,8 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     const uint32_t tex = gem_create(r);
     if (!tex) return false;
     // Rows per kTexWrite chunk, or pieces of one row
-    const uint32_t row_bytes = w * 4u, rows = row_bytes <= kMaxPayload ? kMaxPayload / row_bytes : 0u;
-    const uint32_t span = rows ? w : kMaxPayload / 4u;
+    const uint32_t row_bytes = w * 4u, room = payload_room(uint64_t{row_bytes} * h);
+    const uint32_t rows = row_bytes <= room ? room / row_bytes : 0u, span = rows ? w : room / 4u;
     for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
         const uint32_t nr = rows ? (h - r0 < rows ? h - r0 : rows) : 1u;
         for (uint32_t c0 = 0; c0 < w; c0 += span) {
@@ -3528,8 +3536,8 @@ void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uin
     }
     flush_tris();
     const uint32_t bb = gpu::bc::block_bytes(im.fmt), stride = (im.w + 3u) / 4u * bb;
-    const uint32_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u, cols = kMaxPayload / bb < bw ? kMaxPayload / bb : bw;
-    const uint32_t rows = cols < bw ? 1u : kMaxPayload / (bw * bb);
+    const uint32_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u, room = payload_room(uint64_t{bw} * bh * bb);
+    const uint32_t cols = room / bb < bw ? room / bb : bw, rows = cols < bw ? 1u : room / (bw * bb);
     for (uint32_t r = 0; r < bh; r += rows)
         for (uint32_t c = 0; c < bw; c += cols) {
             const uint32_t nr = bh - r < rows ? bh - r : rows, nc = bw - c < cols ? bw - c : cols;

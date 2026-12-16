@@ -90,6 +90,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.lmem_cpu = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(pinfo, 2));
     d.lmem_bar = pinfo.bar[2].map_size;
     d.log("probe: DG1 device ", pinfo.device, " BAR2 bytes ", d.lmem_bar);
+    if (!(pinfo.bar[2].flags & abi::kPciBarWc)) d.log("probe: BAR2 is not write-combining, uploads are slow");
 
     // pcode reports uncore init complete; until then MMIO and LMEM accesses are blocked (xe_device.c:790-818).
     if (!mmio_alive(d) || !pcode_wait_init(d, 10000)) {

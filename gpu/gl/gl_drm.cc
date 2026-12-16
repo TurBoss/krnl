@@ -32,7 +32,7 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
 
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
     GlContext& g = ctx();
-    if (cs_bytes == 0u || sizeof(abi::DrmReq) + cs_bytes > kGlShmBytes) return false;
+    if (cs_bytes == 0u || sizeof(abi::DrmReq) + cs_bytes > g.shm_bytes) return false;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
     req.cs_bytes = static_cast<uint32_t>(cs_bytes);
@@ -109,6 +109,7 @@ void flush_cs() {
     g.cs_pos = 0u;
 }
 
+// Larger commands than kGlCsBytes travel alone; their sender has grown the window.
 void cs_reserve(size_t bytes) {
     if (ctx().imm_pending) glsl_imm_flush();
     if (ctx().cs_pos + bytes > kGlCsBytes) flush_cs();
