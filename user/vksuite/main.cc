@@ -232,6 +232,10 @@ struct PipeDesc {
     const VkSpecializationInfo* fs_spec = nullptr;
     VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool dynamic_stencil_ref = false, dynamic_blend = false;
+    bool instanced = false; // binding 0: vec2 per vertex; binding 1: vec4 colour, vec2 offset per instance
+    bool depth_bias = false, dynamic_bias = false, dynamic_line_width = false;
+    float bias_constant = 0.0f;
+    VkPipelineCache cache = VK_NULL_HANDLE;
 };
 
 VkPipeline make_pipeline(const PipeDesc& d) {
@@ -239,11 +243,15 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     for (int i = 0; i < 2; ++i) st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, st[i].pName = "main";
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT, st[0].module = d.vs;
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, st[1].module = d.fs, st[1].pSpecializationInfo = d.fs_spec;
-    const VkVertexInputBindingDescription bind{0, d.color_input ? uint32_t{sizeof(Vtx)} : 8u, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputBindingDescription bind[2] = {{0, d.color_input ? uint32_t{sizeof(Vtx)} : 8u, VK_VERTEX_INPUT_RATE_VERTEX},
+                                                     {1, 24, VK_VERTEX_INPUT_RATE_INSTANCE}};
     const VkVertexInputAttributeDescription attr[2] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 8}};
+    const VkVertexInputAttributeDescription iattr[3] = {
+        {0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {2, 1, VK_FORMAT_R32G32_SFLOAT, 16}};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = 1, vi.pVertexBindingDescriptions = &bind;
-    vi.vertexAttributeDescriptionCount = d.color_input ? 2 : 1, vi.pVertexAttributeDescriptions = attr;
+    vi.vertexBindingDescriptionCount = d.instanced ? 2 : 1, vi.pVertexBindingDescriptions = bind;
+    vi.vertexAttributeDescriptionCount = d.instanced ? 3 : d.color_input ? 2 : 1;
+    vi.pVertexAttributeDescriptions = d.instanced ? iattr : attr;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = d.topo;
     const VkViewport vp{0, 0, W, H, 0, 1};
@@ -253,6 +261,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
+    rs.depthBiasEnable = d.depth_bias, rs.depthBiasConstantFactor = d.bias_constant;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -266,7 +275,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = d.targets, cb.pAttachments = cba;
-    VkDynamicState dyn[5];
+    VkDynamicState dyn[8];
     uint32_t ndyn = 0;
     dyn[ndyn++] = VK_DYNAMIC_STATE_SCISSOR;
     if (d.dynamic_stencil_ref) {
@@ -275,6 +284,8 @@ VkPipeline make_pipeline(const PipeDesc& d) {
         dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_WRITE_MASK;
     }
     if (d.dynamic_blend) dyn[ndyn++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+    if (d.dynamic_bias) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
+    if (d.dynamic_line_width) dyn[ndyn++] = VK_DYNAMIC_STATE_LINE_WIDTH;
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = ndyn, dy.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -282,7 +293,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     ci.pRasterizationState = &rs, ci.pMultisampleState = &ms, ci.pDepthStencilState = &ds, ci.pColorBlendState = &cb;
     ci.pDynamicState = &dy, ci.layout = d.layout, ci.renderPass = d.rp, ci.subpass = d.subpass;
     VkPipeline p = VK_NULL_HANDLE;
-    check_vk(vkCreateGraphicsPipelines(C.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p), "vkCreateGraphicsPipelines");
+    check_vk(vkCreateGraphicsPipelines(C.dev, d.cache, 1, &ci, nullptr, &p), "vkCreateGraphicsPipelines");
     return p;
 }
 
@@ -359,7 +370,7 @@ void quad(Vtx* v, float x0, float y0, float x1, float y1, float r, float g, floa
 
 // Shared objects of the drawing tests
 struct Common {
-    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs, uint_fs;
+    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs, uint_fs, inst_vs;
     VkPipelineLayout push_layout;
     Buf vb; // up to 64 quads
 };
@@ -1108,6 +1119,22 @@ void test_formats() {
     const VkFormat need[4] = {VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UINT};
     for (VkFormat f : need)
         if (!check(format_has(f, kSample | kRender | VK_FORMAT_FEATURE_TRANSFER_DST_BIT), "mandatory format features")) return;
+    const VkFormatFeatureFlags kFilter = kSample | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if (!check(format_has(VK_FORMAT_B10G11R11_UFLOAT_PACK32, kFilter) && format_has(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, kFilter) &&
+                   format_has(VK_FORMAT_A2B10G10R10_UINT_PACK32, kSample | kRender),
+               "mandatory packed format features"))
+        return;
+    const VkFormat abgr[5][2] = {{VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_FORMAT_R8G8B8A8_UNORM},
+                                 {VK_FORMAT_A8B8G8R8_SNORM_PACK32, VK_FORMAT_R8G8B8A8_SNORM},
+                                 {VK_FORMAT_A8B8G8R8_UINT_PACK32, VK_FORMAT_R8G8B8A8_UINT},
+                                 {VK_FORMAT_A8B8G8R8_SINT_PACK32, VK_FORMAT_R8G8B8A8_SINT},
+                                 {VK_FORMAT_A8B8G8R8_SRGB_PACK32, VK_FORMAT_R8G8B8A8_SRGB}};
+    for (const auto& f : abgr) {
+        VkFormatProperties a, b;
+        vkGetPhysicalDeviceFormatProperties(C.phys, f[0], &a);
+        vkGetPhysicalDeviceFormatProperties(C.phys, f[1], &b);
+        check(a.optimalTilingFeatures == b.optimalTilingFeatures && a.optimalTilingFeatures, "A8B8G8R8 packed formats as R8G8B8A8");
+    }
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_NEAREST, sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1130,8 +1157,11 @@ void test_formats() {
 
     const uint32_t u32 = 0xfffffff0u;
     const uint8_t sn[4] = {0x7f, 0x81, 0x40, 0x80}, sr[4] = {188, 188, 188, 255};
-    Img tex[3] = {make_texel(VK_FORMAT_R32_UINT, &u32, 4), make_texel(VK_FORMAT_R8G8B8A8_SNORM, sn, 4),
-                  make_texel(VK_FORMAT_R8G8B8A8_SRGB, sr, 4)};
+    // 1.0, 0.5, 0.25 as unsigned 11/11/10-bit floats and with a shared exponent
+    const uint32_t rg11 = 0x3c0u | 0x380u << 11 | 0x1a0u << 22, e5 = 16u << 27 | 256u | 128u << 9 | 64u << 18;
+    Img tex[5] = {make_texel(VK_FORMAT_R32_UINT, &u32, 4), make_texel(VK_FORMAT_R8G8B8A8_SNORM, sn, 4),
+                  make_texel(VK_FORMAT_R8G8B8A8_SRGB, sr, 4), make_texel(VK_FORMAT_B10G11R11_UFLOAT_PACK32, &rg11, 4),
+                  make_texel(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, &e5, 4)};
     // pass: texture, fragment shader, target format, clear value
     struct Pass {
         int tex;
@@ -1140,12 +1170,14 @@ void test_formats() {
         VkClearValue clear;
         const char* what;
     };
-    Pass passes[4]{};
+    Pass passes[6]{};
     passes[0] = {0, G.uint_fs, VK_FORMAT_R32_UINT, {}, "R32_UINT sample, render and clear"};
     passes[0].clear.color.uint32[0] = 0x7f800001u; // a signalling NaN pattern stays exact
     passes[1] = {1, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "R8G8B8A8_SNORM sampling"};
     passes[2] = {2, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "R8G8B8A8_SRGB sampling"};
     passes[3] = {2, G.tex_fs, VK_FORMAT_R8G8B8A8_SRGB, clear_color(0, 0, 0, 0), "R8G8B8A8_SRGB render target"};
+    passes[4] = {3, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "B10G11R11_UFLOAT sampling"};
+    passes[5] = {4, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "E5B9G9R9_UFLOAT sampling"};
     // left half covered by the draw, right half keeps the clear
     const float pos[12] = {-1, -1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 1};
     for (const Pass& p : passes) {
@@ -1182,6 +1214,8 @@ void test_formats() {
             char msg[96];
             snprintf(msg, sizeof(msg), "drawn %08x expected fffffff1, cleared %08x expected 7f800001", a, b);
             check(a == 0xfffffff1u && b == 0x7f800001u, msg);
+        } else if (p.tex >= 3) {
+            expect_px(px, W, 4, 4, {255, 128, 64, 255}, 1);
         } else if (p.tex == 1) {
             expect_px(px, W, 4, 4, {255, 0, 128, 0});
         } else if (p.rt == kColorFmt) {
@@ -1208,6 +1242,18 @@ void test_formats() {
     readback(ui, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, px);
     expect_px(px, W, 9, 7, {1, 2, 3, 250}, 0);
     free_image(ui);
+    g_test = "A2B10G10R10_UINT image clear";
+    Img u10 = make_image(VK_FORMAT_A2B10G10R10_UINT_PACK32, W, H, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    cv.uint32[0] = 1000, cv.uint32[1] = 2, cv.uint32[2] = 513, cv.uint32[3] = 3;
+    begin();
+    barrier(u10, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdClearColorImage(C.cmd, u10.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &r);
+    submit();
+    readback(u10, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, px);
+    uint32_t word;
+    memcpy(&word, &px[7 * W + 9], 4);
+    check(word == (1000u | 2u << 10 | 513u << 20 | 3u << 30), "packed 10/10/10/2 integer words");
+    free_image(u10);
     for (Img& t : tex) free_image(t);
     vkDestroyDescriptorPool(C.dev, pool, nullptr);
     vkDestroyPipelineLayout(C.dev, layout, nullptr);
@@ -1513,6 +1559,23 @@ void test_linear_image() {
     memcpy(&t, p + lay.offset + 3 * lay.rowPitch + 5 * 4, 4);
     check(t.r == 255 && t.g == 0 && t.b == 0, "linear texel origin");
     vkUnmapMemory(C.dev, lin.mem);
+    // clear of a linear image, then a copy into part of it
+    begin();
+    barrier(lin, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkClearColorValue cv{{0.0f, 0.0f, 1.0f, 1.0f}};
+    const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(C.cmd, lin.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &all);
+    vkCmdCopyImage(C.cmd, src.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, lin.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    barrier(lin, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    submit();
+    vkMapMemory(C.dev, lin.mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&p));
+    memcpy(&t, p + lay.offset + 7 * lay.rowPitch + 15 * 4, 4);
+    check(t.r == 0 && t.g == 0 && t.b == 255 && t.a == 255, "linear clear, last texel");
+    memcpy(&t, p + lay.offset, 4);
+    check(t.r == 0 && t.g == 0 && t.b == 255, "linear clear, first texel");
+    memcpy(&t, p + lay.offset + 3 * lay.rowPitch + 5 * 4, 4);
+    check(t.r == 255 && t.g == 0 && t.b == 0, "copy after a linear clear");
+    vkUnmapMemory(C.dev, lin.mem);
     free_image(src);
     free_image(lin);
 }
@@ -1561,6 +1624,214 @@ void test_sync() {
     vkDestroySemaphore(C.dev, sem, nullptr);
     vkDestroyEvent(C.dev, ev, nullptr);
     vkDestroyFence(C.dev, f, nullptr);
+}
+
+size_t cache_size(VkPipelineCache c) {
+    size_t n = 0;
+    vkGetPipelineCacheData(C.dev, c, &n, nullptr);
+    return n;
+}
+
+// Pipelines compiled into a cache, saved, loaded into a new cache and drawn from it
+void test_cache_pipelines() {
+    g_test = "pipeline-cache-data";
+    VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache a = VK_NULL_HANDLE, b = VK_NULL_HANDLE, e = VK_NULL_HANDLE;
+    vkCreatePipelineCache(C.dev, &pci, nullptr, &a);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.cache = a;
+    VkPipeline p0 = make_pipeline(pd);
+    const size_t one = cache_size(a);
+    check(one > 32, "compiled stages stored in the cache");
+    VkPipeline p1 = make_pipeline(pd);
+    check(cache_size(a) == one, "an identical pipeline adds no data");
+    vkDestroyPipeline(C.dev, p1, nullptr);
+    vkDestroyPipeline(C.dev, p0, nullptr);
+    uint8_t* data = static_cast<uint8_t*>(malloc(one));
+    size_t got = one;
+    check(data && vkGetPipelineCacheData(C.dev, a, &got, data) == VK_SUCCESS && got == one, "cache data");
+    size_t part = 40;
+    check(one <= 40 || (vkGetPipelineCacheData(C.dev, a, &part, data) == VK_INCOMPLETE && part <= 40), "short buffer is incomplete");
+    got = one;
+    vkGetPipelineCacheData(C.dev, a, &got, data);
+    pci.initialDataSize = got, pci.pInitialData = data;
+    check_vk(vkCreatePipelineCache(C.dev, &pci, nullptr, &b), "cache from saved data");
+    const size_t loaded = cache_size(b);
+    pd.cache = b;
+    VkPipeline p2 = make_pipeline(pd);
+    check(cache_size(b) == loaded, "pipeline from loaded data adds no data");
+    data[16] ^= 0xff; // another pipelineCacheUUID: the data is ignored
+    VkPipelineCache c = VK_NULL_HANDLE;
+    vkCreatePipelineCache(C.dev, &pci, nullptr, &c);
+    check(cache_size(c) == 32, "data of another UUID ignored");
+    vkDestroyPipelineCache(C.dev, c, nullptr);
+    free(data);
+    pci.initialDataSize = 0, pci.pInitialData = nullptr;
+    vkCreatePipelineCache(C.dev, &pci, nullptr, &e);
+    check_vk(vkMergePipelineCaches(C.dev, e, 1, &a), "merge into an empty cache");
+    check(cache_size(e) == cache_size(a), "merged data");
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    quad(v, -1, -1, 1, 1, 0, 1, 0);
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
+    bind_vb();
+    push(0, 0, 0, kWhite);
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 16, 16, {0, 255, 0, 255});
+    vkDestroyPipeline(C.dev, p2, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+    const VkPipelineCache caches[3] = {a, b, e};
+    for (VkPipelineCache x : caches)
+        vkDestroyPipelineCache(C.dev, x, nullptr);
+}
+
+// Per-instance attributes with a first instance, direct, indexed and indirect
+void test_instancing() {
+    g_test = "instancing";
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.inst_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.instanced = true, pd.color_input = false;
+    VkPipeline p = make_pipeline(pd);
+    Buf vb = make_buffer(6 * 8 + 5 * 24, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    Buf ib = make_buffer(6 * 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    Buf ind = make_buffer(2 * sizeof(VkDrawIndexedIndirectCommand), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    const float pos[12] = {-1, -1, 0, -1, 0, 0, -1, -1, 0, 0, -1, 0}; // top-left quarter
+    memcpy(vb.map, pos, sizeof(pos));
+    // instances: top-left red, top-right green, bottom-left blue, bottom-right yellow, unused
+    const float inst[5][6] = {{1, 0, 0, 1, 0, 0}, {0, 1, 0, 1, 1, 0}, {0, 0, 1, 1, 0, 1}, {1, 1, 0, 1, 1, 1}, {1, 1, 1, 1, 0, 0}};
+    memcpy(vb.map + 48, inst, sizeof(inst));
+    const uint16_t idx[6] = {0, 1, 2, 3, 4, 5};
+    memcpy(ib.map, idx, sizeof(idx));
+    const VkDrawIndexedIndirectCommand cmd{6, 1, 0, 0, 3};
+    memcpy(ind.map, &cmd, sizeof(cmd));
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    const VkBuffer bufs[2] = {vb.buf, vb.buf};
+    const VkDeviceSize offs[2] = {0, 48};
+    vkCmdBindVertexBuffers(C.cmd, 0, 2, bufs, offs);
+    vkCmdBindIndexBuffer(C.cmd, ib.buf, 0, VK_INDEX_TYPE_UINT16);
+    push(0, 0, 0, kWhite);
+    vkCmdDraw(C.cmd, 6, 2, 0, 1);                                      // instances 1, 2
+    vkCmdDrawIndexed(C.cmd, 6, 1, 0, 0, 0);                            // instance 0
+    vkCmdDrawIndexedIndirect(C.cmd, ind.buf, 0, 1, sizeof(cmd));       // instance 3
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 8, 8, {255, 0, 0, 255});
+    expect_px(px, W, 24, 8, {0, 255, 0, 255});
+    expect_px(px, W, 8, 24, {0, 0, 255, 255});
+    expect_px(px, W, 24, 24, {255, 255, 0, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_buffer(vb);
+    free_buffer(ib);
+    free_buffer(ind);
+    free_image(rt);
+}
+
+// Coplanar draws pass a LESS depth test only with a negative bias, static or dynamic
+void test_depth_bias() {
+    g_test = "depth-bias";
+    if (C.depth_fmt == VK_FORMAT_UNDEFINED) return;
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    Img z = make_image(C.depth_fmt, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    VkRenderPass rp = make_pass(1, C.depth_fmt);
+    const VkImageView views[2] = {rt.view, z.view};
+    VkFramebuffer fb = make_fb(rp, views, 2);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.depth = true;
+    VkPipeline base = make_pipeline(pd);
+    pd.depth_bias = true, pd.dynamic_bias = true;
+    VkPipeline dyn = make_pipeline(pd);
+    pd.dynamic_bias = false, pd.bias_constant = -1000.0f;
+    VkPipeline fixed = make_pipeline(pd);
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    quad(v, -1, -1, 1, 1, 1, 0, 0);       // full red
+    quad(v + 6, -1, -1, 0, 0, 0, 1, 0);   // top-left green, bias 0
+    quad(v + 12, 0, -1, 1, 0, 0, 0, 1);   // top-right blue, dynamic bias -1000
+    quad(v + 18, -1, 0, 0, 1, 1, 1, 0);   // bottom-left yellow, static bias -1000
+    begin();
+    const VkClearValue cc[2] = {clear_color(0, 0, 0, 1), clear_ds(1.0f, 0)};
+    begin_pass(rp, fb, cc, 2);
+    bind_vb();
+    push(0, 0, 0.5f, kWhite);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, base);
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dyn);
+    vkCmdSetDepthBias(C.cmd, 0.0f, 0.0f, 0.0f);
+    vkCmdDraw(C.cmd, 6, 1, 6, 0);
+    vkCmdSetDepthBias(C.cmd, -1000.0f, 0.0f, 0.0f);
+    vkCmdDraw(C.cmd, 6, 1, 12, 0);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fixed);
+    vkCmdDraw(C.cmd, 6, 1, 18, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 8, 8, {255, 0, 0, 255});
+    expect_px(px, W, 24, 8, {0, 0, 255, 255});
+    expect_px(px, W, 8, 24, {255, 255, 0, 255});
+    expect_px(px, W, 24, 24, {255, 0, 0, 255});
+    const VkPipeline pipes[3] = {base, dyn, fixed};
+    for (VkPipeline x : pipes)
+        vkDestroyPipeline(C.dev, x, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(z);
+    free_image(rt);
+}
+
+// A dynamic line width of 4 covers four rows around a horizontal line through the middle
+void test_line_width() {
+    g_test = "line-width";
+    if (!C.features.wideLines || C.props.limits.lineWidthRange[1] < 4.0f) return;
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp;
+    pd.topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST, pd.dynamic_line_width = true;
+    VkPipeline p = make_pipeline(pd);
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    const Vtx line[2] = {{-1, 0, 0, 1, 0, 1}, {1, 0, 0, 1, 0, 1}};
+    memcpy(v, line, sizeof(line));
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    push(0, 0, 0, kWhite);
+    vkCmdSetLineWidth(C.cmd, 4.0f);
+    vkCmdDraw(C.cmd, 2, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 16, 14, {0, 255, 0, 255});
+    expect_px(px, W, 16, 17, {0, 255, 0, 255});
+    expect_px(px, W, 16, 12, {0, 0, 0, 255});
+    expect_px(px, W, 16, 19, {0, 0, 0, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
 }
 
 void test_queries_cache() {
@@ -1615,6 +1886,7 @@ void test_queries_cache() {
     check_vk(vkMergePipelineCaches(C.dev, pc[0], 1, &pc[1]), "vkMergePipelineCaches");
     vkDestroyPipelineCache(C.dev, pc[0], nullptr);
     vkDestroyPipelineCache(C.dev, pc[1], nullptr);
+    test_cache_pipelines();
 }
 
 void test_views_pools() {
@@ -1684,6 +1956,7 @@ bool init() {
     VkPhysicalDeviceFeatures want{};
     want.multiDrawIndirect = C.features.multiDrawIndirect;
     want.occlusionQueryPrecise = C.features.occlusionQueryPrecise;
+    want.wideLines = C.features.wideLines;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci, dci.pEnabledFeatures = &want;
     if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &C.dev), "vkCreateDevice")) return false;
@@ -1701,6 +1974,7 @@ bool init() {
     G.tex_vs = MODULE(kSpv_tex_vert), G.tex_fs = MODULE(kSpv_tex_frag), G.sep_fs = MODULE(kSpv_separate_frag);
     G.mrt_fs = MODULE(kSpv_mrt_frag), G.spec_fs = MODULE(kSpv_spec_frag);
     G.arr_fs = MODULE(kSpv_arr_frag), G.unorm_fs = MODULE(kSpv_unorm_frag), G.uint_fs = MODULE(kSpv_uint_frag);
+    G.inst_vs = MODULE(kSpv_inst_vert);
     const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushBlock)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
@@ -1712,8 +1986,8 @@ bool init() {
 void shutdown() {
     free_buffer(G.vb);
     vkDestroyPipelineLayout(C.dev, G.push_layout, nullptr);
-    const VkShaderModule mods[11] = {G.color_vs, G.color_fs, G.ubo_fs, G.tex_vs,   G.tex_fs,  G.sep_fs,
-                                     G.mrt_fs,   G.spec_fs,  G.arr_fs, G.unorm_fs, G.uint_fs};
+    const VkShaderModule mods[12] = {G.color_vs, G.color_fs, G.ubo_fs, G.tex_vs,    G.tex_fs,  G.sep_fs,
+                                     G.mrt_fs,   G.spec_fs,  G.arr_fs, G.unorm_fs, G.uint_fs, G.inst_vs};
     for (VkShaderModule m : mods)
         vkDestroyShaderModule(C.dev, m, nullptr);
     vkDestroyFence(C.dev, C.fence, nullptr);
@@ -1752,6 +2026,9 @@ extern "C" int main() { // krnl libc entry
         test_secondary();
         test_blend_constants_spec();
         test_linear_image();
+        test_instancing();
+        test_depth_bias();
+        test_line_width();
         test_sync();
         test_queries_cache();
         test_views_pools();
