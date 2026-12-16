@@ -211,9 +211,11 @@ struct Card {
     void iload(uint32_t v) {
         if (!il_left) return fail("ILOAD data without a blit");
         const int x0 = static_cast<int16_t>(R(0x1c84)), w = static_cast<int16_t>(R(0x1c84) >> 16) - x0 + 1;
-        put(x0 + static_cast<int>(il_x), static_cast<int>(R(0x1c90)) + static_cast<int>(il_y), v);
-        if (++il_x == static_cast<uint32_t>(w)) il_x = 0, ++il_y;
-        --il_left;
+        const bool mono = (R(0x1c00) >> 25 & 15) == 4; // BMONOWF: a bit per pixel, each byte from its highest
+        for (uint32_t i = 0; i < (mono ? 32 : 1) && il_left; ++i, --il_left) {
+            put(x0 + static_cast<int>(il_x), static_cast<int>(R(0x1c90)) + static_cast<int>(il_y), !mono ? v : R(v >> (i ^ 7) & 1 ? 0x1c24 : 0x1c20));
+            if (++il_x == static_cast<uint32_t>(w)) il_x = 0, ++il_y;
+        }
     }
 
     // --- pixels ---

@@ -398,6 +398,52 @@ void test_blit(const P::Surface& from) {
     check(ok && want == g_emu.vram, "%s: blit of %ux%u from %u,%u to %u,%u", g_where.c_str(), w, h, sr.x, sr.y, dr.x, dr.y);
 }
 
+// The hooks of the 2D commands: every byte of the card's memory after each
+void test_2d(CardKind kind, uint32_t rounds) {
+    open_card(kind);
+    fb::FbDev* d = &g_mga.base;
+    std::vector<uint8_t> want = g_emu.vram;
+    for (uint32_t round = 0; round < rounds; ++round) {
+        const uint32_t op = rnd(kind == kG400 ? 6 : 5), cpp = op == 4 ? 2 : 4, pitch = 32 * (2 + rnd(9)), at = 32 * (1 + rnd(100000)), from = one_in(2) ? at : 32 * (1 + rnd(100000));
+        const uint32_t w = op == 2 ? 8 * (1 + rnd(pitch / 8 - 1)) : 4 + rnd(pitch - 4), h = 4 + rnd(150), c = rnd(0x1000000), c2 = rnd(0x1000000);
+        const uint32_t x = op >= 4 ? 0 : rnd(pitch - w + 1), y = op >= 4 ? 0 : rnd(50), sx = rnd(pitch - w + 1), sy = rnd(50);
+        auto row = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t l) { return &v[base + l * pitch * cpp]; };
+        std::vector<uint32_t> px(w * h);
+        for (uint32_t& p : px) p = op == 0 ? c : static_cast<uint32_t>(rnd(1 << 24)) << 8 | rnd(256);
+        bool ok = false;
+        if (op == 0) {
+            ok = fb::mga_hw_fill_rect(d, at, pitch, x, y, w, h, c);
+        } else if (op == 1) {
+            for (uint32_t l = 0; l < h; ++l) memcpy(&px[l * w], row(want, from, sy + l) + sx * 4, w * 4);
+            if (at != from && at < from + (sy + h) * pitch * 4 && from < at + (y + h) * pitch * 4) continue; // the hook takes whole surfaces
+            ok = fb::mga_hw_blit_2d(d, at, from, pitch, x, y, sx, sy, w, h);
+        } else if (op == 2) {
+            std::vector<uint8_t> bits(w / 8 * h);
+            for (uint32_t i = 0; i < w * h; ++i) {
+                if (!(i & 7)) bits[i / 8] = static_cast<uint8_t>(rnd(256));
+                px[i] = bits[i / 8] >> (7 - (i & 7)) & 1 ? c : c2;
+            }
+            if (x + w > kW || y + h > kH) continue; // the hook draws inside the screen
+            ok = fb::mga_hw_blit_mono1bpp(d, at, pitch, x, y, w, h, c, c2, bits.data(), bits.size());
+        } else if (op == 3) {
+            ok = fb::mga_hw_upload_tex(d, at, pitch, y + h, x, y, w, h, px.data());
+        } else if (op == 4) {
+            ok = fb::mga_hw_clear_z16(d, at, pitch, w, h, static_cast<uint16_t>(c));
+            for (uint32_t& p : px) p = c;
+        } else {
+            const uint32_t which = 1 + rnd(3), mask = (which & 1 ? 0xffffffu : 0u) | (which & 2 ? 0xff000000u : 0u);
+            ok = fb::mga_hw_clear_z24s8(d, at, pitch, w, h, c << 8, which);
+            for (uint32_t l = 0; l < h; ++l) memcpy(&px[l * w], row(want, at, l), w * 4);
+            for (uint32_t& p : px) p = (p & ~mask) | (c << 8 & mask);
+        }
+        for (uint32_t l = 0; l < h; ++l)
+            for (uint32_t i = 0; i < w; ++i) memcpy(row(want, at, y + l) + (x + i) * cpp, &px[l * w + i], cpp);
+        fb::mga_wait_idle(d);
+        check(ok && want == g_emu.vram, "%s: 2D hook %u, %ux%u at %u,%u of %x, pitch %u", kName[kind], op, w, h, x, y, at, pitch);
+        want = g_emu.vram;
+    }
+}
+
 // The software pipe has every level; the G200 has five addresses and the G400 no level after one of up to 32 bytes
 void limit_levels(P::TexBinding& b, bool g400) {
     const P::Texture& t = b.tex;
@@ -648,7 +694,7 @@ int main(int argc, char** argv) {
     test_firmware();
     test_env(20);
     test_pattern();
-    for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm}) test_pictures(k, rounds);
+    for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm}) test_2d(k, rounds), test_pictures(k, rounds);
     g_emu.run();
     printf("MGA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

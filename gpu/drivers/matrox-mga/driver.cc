@@ -1082,6 +1082,61 @@ inline void mga_warp_suspend(MgaDev* m) {
     m->tex_stages = 0u;
 }
 
+// Destination in pixels where the chip has no DSTORG and SRCORG: YDSTORG, part of the clip and source addresses
+uint32_t mga_storm_org(const MgaDev* m, uint32_t off, uint32_t cpp) { return mga_is_storm(m) ? off / cpp : 0u; }
+
+// The plane mask and YDSTORG are only set between these two
+void mga_begin(MgaDev* m, uint32_t planes, uint32_t org) {
+    if (planes != ~0u) mga_emit(m, kMgaPlnWt, planes);
+    if (org) mga_emit(m, kMgaYDstOrg, org);
+}
+void mga_end(MgaDev* m, uint32_t planes, uint32_t org) {
+    if (planes != ~0u) mga_emit(m, kMgaPlnWt, ~0u);
+    if (org) mga_emit(m, kMgaYDstOrg, 0u);
+}
+
+void mga_fill(MgaDev* m, uint32_t off, uint32_t pitch, uint32_t cpp, const pipe::Rect& r, uint32_t pixel, uint32_t planes) {
+    if (!planes) return;
+    mga_warp_suspend(m);
+    const uint32_t org = mga_storm_org(m, off, cpp);
+    mga_set_clip(m, 0, 0, r.x + r.w, r.y + r.h, pitch, org);
+    mga_set_reg(m, m->last_maccess, kMgaMAccess, cpp == 2 ? 1u : 2u);
+    mga_set_reg(m, m->last_pitch, kMgaPitch, pitch);
+    mga_set_reg(m, m->last_dst_off, kMgaDstOrg, off);
+    mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
+    mga_set_reg(m, m->last_fcol, kMgaFCol, pixel);
+    mga_begin(m, planes, org);
+    mga_emit(m, kMgaFxBndry, (r.x + r.w) << 16 | r.x);
+    mga_emit(m, kMgaYDstLen | kMgaExec, r.y << 16 | r.h);
+    mga_end(m, planes, org);
+    if (!m->dma_enabled) mga_mb();
+}
+
+// Copy inside one format; back: from the last pixel to the first, for an overlap
+void mga_copy(MgaDev* m, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t src, uint32_t spitch, uint32_t sx, uint32_t sy,
+              uint32_t w, uint32_t h, uint32_t cpp) {
+    const bool back = dst == src && (dy > sy || (dy == sy && dx > sx));
+    const uint32_t org = mga_storm_org(m, dst, cpp);
+    mga_warp_suspend(m);
+    mga_set_clip(m, 0, 0, dx + w, dy + h, dpitch, org);
+    mga_set_reg(m, m->last_maccess, kMgaMAccess, cpp == 2 ? 1u : 2u);
+    mga_set_reg(m, m->last_pitch, kMgaPitch, dpitch);
+    mga_set_reg(m, m->last_src_off, kMgaSrcOrg, src);
+    mga_set_reg(m, m->last_dst_off, kMgaDstOrg, dst);
+    mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgBitBlt | kDwgShiftZero | (back ? 0u : kDwgSgnZero) | kDwgBfCol | kDwgReplace);
+    const uint32_t row = sy + (back ? h - 1u : 0u), left = mga_storm_org(m, src, cpp) + row * spitch + sx, right = left + w - 1u;
+    mga_begin(m, ~0u, org);
+    if (back) mga_emit(m, kMgaSgn, 5u);
+    mga_emit(m, kMgaAr5, back ? 0u - spitch : spitch);
+    mga_emit(m, kMgaAr0, back ? left : right);
+    mga_emit(m, kMgaAr3, back ? right : left);
+    mga_emit(m, kMgaFxBndry, (dx + w - 1u) << 16 | dx);
+    mga_emit(m, kMgaYDstLen | kMgaExec, (dy + (back ? h - 1u : 0u)) << 16 | h);
+    mga_end(m, ~0u, org);
+    m->tex_stages = 0;
+    if (!m->dma_enabled) mga_mb();
+}
+
 bool mga_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                       uint32_t w, uint32_t h, uint16_t z16) {
     auto* m = reinterpret_cast<MgaDev*>(self);
@@ -1090,18 +1145,7 @@ bool mga_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * pitch_px * 2u > m->base.vram_bytes) {
         return false;
     }
-    mga_warp_suspend(m);
-    mga_apply_clip(m, pitch_px, false);
-    const uint32_t zrep = (static_cast<uint32_t>(z16) << 16) | static_cast<uint32_t>(z16);
-    const uint32_t dwg = kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace;
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, 0x00000001u); // 16-bpp (PW16)
-    mga_set_reg(m, m->last_pitch,   kMgaPitch,   pitch_px);
-    mga_set_reg(m, m->last_dst_off, kMgaDstOrg,  z_vram_off);
-    mga_set_reg(m, m->last_dwgctl,  kMgaDwgCtl,  dwg);
-    mga_set_reg(m, m->last_fcol,    kMgaFCol,    zrep);
-    mga_emit(m, kMgaFxBndry, (w << 16) | 0u);
-    mga_emit(m, kMgaYDstLen | kMgaExec, (0u << 16) | (h & 0xFFFFu));
-    if (!m->dma_enabled) mga_mb();
+    mga_fill(m, z_vram_off, pitch_px, 2u, {0, 0, w, h}, uint32_t{z16} << 16 | z16, ~0u);
     return true;
 }
 
@@ -1116,20 +1160,7 @@ bool mga_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     }
     const uint32_t plnwt = ((clear_mask & 1u) ? 0x00FFFFFFu : 0u) |
                            ((clear_mask & 2u) ? 0xFF000000u : 0u);
-    if (plnwt == 0u) return true;
-    mga_warp_suspend(m);
-    mga_apply_clip(m, pitch_px, false);
-    const uint32_t dwg = kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace;
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, 0x00000002u); // 32-bpp (PW32)
-    mga_set_reg(m, m->last_pitch,   kMgaPitch,   pitch_px);
-    mga_set_reg(m, m->last_dst_off, kMgaDstOrg,  z_vram_off);
-    mga_set_reg(m, m->last_dwgctl,  kMgaDwgCtl,  dwg);
-    mga_set_reg(m, m->last_fcol,    kMgaFCol,    z24_s8);
-    mga_emit(m, kMgaPlnWt, plnwt);
-    mga_emit(m, kMgaFxBndry, (w << 16) | 0u);
-    mga_emit(m, kMgaYDstLen | kMgaExec, (0u << 16) | (h & 0xFFFFu));
-    mga_emit(m, kMgaPlnWt, 0xFFFFFFFFu);
-    if (!m->dma_enabled) mga_mb();
+    mga_fill(m, z_vram_off, pitch_px, 4u, {0, 0, w, h}, z24_s8, plnwt);
     return true;
 }
 
@@ -1266,13 +1297,15 @@ bool mga_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
     const uintptr_t mmio = m->mmio;
     if (m->dma_enabled) w32(mmio, kMgaOpMode, 0x00000004u);
 
-    mga_fifo(mmio, 13);
+    const uint32_t org = mga_storm_org(m, tex_vram_off, 4u);
+    mga_fifo(mmio, 14);
     w32(mmio, kMgaCxBndry, ((tex_w - 1u) << 16) | 0u);
-    w32(mmio, kMgaYTop, 0u);
-    w32(mmio, kMgaYBot, (tex_h - 1u) * tex_w);
+    w32(mmio, kMgaYTop, org);
+    w32(mmio, kMgaYBot, (tex_h - 1u) * tex_w + org);
     w32(mmio, kMgaMAccess, 0x00000002u); // PW32
     w32(mmio, kMgaPitch, tex_w);
     w32(mmio, kMgaDstOrg, tex_vram_off);
+    w32(mmio, kMgaYDstOrg, org);
     w32(mmio, kMgaPlnWt, 0xFFFFFFFFu);
     w32(mmio, kMgaDwgCtl, kDwgILoad | kDwgSgnZero | kDwgShiftZero |
                           kDwgBfCol | kDwgLinear | kDwgReplace);
@@ -1294,6 +1327,7 @@ bool mga_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
         if (avail > 0u) --avail;
     }
     mga_wait_idle_mmio(mmio);
+    w32(mmio, kMgaYDstOrg, 0u);
     if (m->dma_enabled) w32(mmio, kMgaOpMode, 0x00000000u);
     mga_invalidate_cache(m);
     return true;
@@ -1330,18 +1364,8 @@ bool mga_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * 4u > m->base.vram_bytes) {
         return false;
     }
-    mga_warp_suspend(m);
-    mga_apply_clip(m, pitch_px, false);
-    const uint32_t dwg = kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace;
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, 0x00000002u);
-    mga_set_reg(m, m->last_pitch,   kMgaPitch,   pitch_px);
-    mga_set_reg(m, m->last_dst_off, kMgaDstOrg,  dst_vram_off);
-    mga_set_reg(m, m->last_dwgctl,  kMgaDwgCtl,  dwg);
-    mga_set_reg(m, m->last_fcol,    kMgaFCol,    rgb & 0x00FFFFFFu);
-    mga_emit(m, kMgaFxBndry, ((x + w) << 16) | (x & 0xFFFFu));
-    mga_emit(m, kMgaYDstLen | kMgaExec, (y << 16) | (h & 0xFFFFu));
+    mga_fill(m, dst_vram_off, pitch_px, 4u, {x, y, w, h}, rgb & 0x00FFFFFFu, ~0u);
     if (m->dma_enabled) mga_dma_flush(m);
-    else mga_mb();
     return true;
 }
 
@@ -1358,37 +1382,8 @@ bool mga_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
         static_cast<uint64_t>(src_vram_off) + static_cast<uint64_t>(sy + h) * pitch_px * 4u > m->base.vram_bytes) {
         return false;
     }
-    mga_warp_suspend(m);
-    mga_apply_clip(m, pitch_px, false);
-    const uint32_t wm1 = w - 1u;
-    uint32_t start = 0, end = 0, y_dst = dy;
-
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, 0x00000002u);
-    mga_set_reg(m, m->last_pitch,   kMgaPitch,   pitch_px);
-    mga_set_reg(m, m->last_src_off, kMgaSrcOrg,  src_vram_off);
-    mga_set_reg(m, m->last_dst_off, kMgaDstOrg,  dst_vram_off);
-
-    const bool forward = (dst_vram_off != src_vram_off) ||
-                         (dy < sy) || (dy == sy && dx <= sx);
-    if (forward) {
-        mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgBitBlt | kDwgShiftZero | kDwgSgnZero | kDwgBfCol | kDwgReplace);
-        mga_emit(m, kMgaAr5, pitch_px);
-        start = sy * pitch_px + sx;
-        end = start + wm1;
-    } else {
-        mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgBitBlt | kDwgShiftZero | kDwgBfCol | kDwgReplace);
-        mga_emit(m, kMgaSgn, 5u);
-        mga_emit(m, kMgaAr5, static_cast<uint32_t>(-static_cast<int32_t>(pitch_px)));
-        end = (sy + h - 1u) * pitch_px + sx;
-        start = end + wm1;
-        y_dst = dy + h - 1u;
-    }
-    mga_emit(m, kMgaAr0, end);
-    mga_emit(m, kMgaAr3, start);
-    mga_emit(m, kMgaFxBndry, ((dx + wm1) << 16) | (dx & 0xFFFFu));
-    mga_emit(m, kMgaYDstLen | kMgaExec, (y_dst << 16) | (h & 0xFFFFu));
+    mga_copy(m, dst_vram_off, pitch_px, dx, dy, src_vram_off, pitch_px, sx, sy, w, h, 4u);
     if (m->dma_enabled) mga_dma_flush(m);
-    else mga_mb();
     return true;
 }
 
@@ -1406,22 +1401,23 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const size_t need_bytes = row_bytes * h;
     if (bits_len < need_bytes) return false;
 
-    // Ensure full-screen clip and drain any in-flight primary DMA before switching OPMODE to ILOAD.
+    // Drain any in-flight primary DMA before switching OPMODE to ILOAD.
+    const uint32_t org = mga_storm_org(m, dst_vram_off, 4u);
     mga_warp_suspend(m);
-    mga_apply_clip(m, pitch_px, false);
+    mga_set_clip(m, 0, 0, x + w, y + h, pitch_px, org);
     mga_wait_idle(self);
     const uintptr_t mmio = m->mmio;
     if (m->dma_enabled) w32(mmio, kMgaOpMode, 0x00000004u);
 
-    volatile uint32_t* iload = reinterpret_cast<volatile uint32_t*>(mmio + kMgaIload);
     const size_t full_words = need_bytes / 4u;
     const size_t rem_bytes = need_bytes & 3u;
 
     // Hardware 1-bpp monochrome expansion via ILOAD (32x less PCI bus traffic than 32-bpp writes).
-    mga_fifo(mmio, 10);
+    mga_fifo(mmio, 11);
     w32(mmio, kMgaMAccess, 0x00000002u);
     w32(mmio, kMgaPitch, pitch_px);
     w32(mmio, kMgaDstOrg, dst_vram_off);
+    w32(mmio, kMgaYDstOrg, org);
     w32(mmio, kMgaDwgCtl, kDwgILoad | kDwgSgnZero | kDwgShiftZero |
                           kDwgBMonoWf | kDwgLinear | kDwgReplace);
     w32(mmio, kMgaFCol, fg_rgb & 0x00FFFFFFu);
@@ -1439,19 +1435,20 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                 if (avail > 0) break;
             }
         }
-        iload[0] = word;
+        w32_fast(mmio, kMgaIload, word);
         if (avail > 0) --avail;
     };
     for (size_t i = 0; i < full_words; ++i) {
-        push_iload(abi::cpu_to_le32(abi::rd_le32(bits + i * 4u)));
+        push_iload(abi::rd_le32(bits + i * 4u));
     }
     if (rem_bytes > 0) {
         uint8_t tail[4]{};
         for (size_t k = 0; k < rem_bytes; ++k) tail[k] = bits[full_words * 4u + k];
-        push_iload(abi::cpu_to_le32(abi::rd_le32(tail)));
+        push_iload(abi::rd_le32(tail));
     }
     mga_mb();
     mga_wait_idle_mmio(mmio);
+    w32(mmio, kMgaYDstOrg, 0u);
     if (m->dma_enabled) w32(mmio, kMgaOpMode, 0x00000000u);
     mga_invalidate_cache(m);
     return true;
@@ -2591,36 +2588,6 @@ bool mga_surface(const pipe::Surface& s, uint32_t& off, uint32_t& pitch) {
     return pitch && !(pitch & 31u) && pitch < 4096u && s.height < 4096u;
 }
 
-// Destination in pixels where the chip has no DSTORG and SRCORG: YDSTORG, part of the clip and source addresses
-uint32_t mga_storm_org(const MgaDev* m, uint32_t off, uint32_t cpp) { return mga_is_storm(m) ? off / cpp : 0u; }
-
-// The old hooks write all planes and have no YDSTORG: it is only set between these two
-void mga_begin(MgaDev* m, uint32_t planes, uint32_t org) {
-    if (planes != ~0u) mga_emit(m, kMgaPlnWt, planes);
-    if (org) mga_emit(m, kMgaYDstOrg, org);
-}
-void mga_end(MgaDev* m, uint32_t planes, uint32_t org) {
-    if (planes != ~0u) mga_emit(m, kMgaPlnWt, ~0u);
-    if (org) mga_emit(m, kMgaYDstOrg, 0u);
-}
-
-void mga_fill(MgaDev* m, uint32_t off, uint32_t pitch, uint32_t cpp, const pipe::Rect& r, uint32_t pixel, uint32_t planes) {
-    if (!planes) return;
-    mga_warp_suspend(m);
-    const uint32_t org = mga_storm_org(m, off, cpp);
-    mga_set_clip(m, 0, 0, r.x + r.w, r.y + r.h, pitch, org);
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, cpp == 2 ? 1u : 2u);
-    mga_set_reg(m, m->last_pitch, kMgaPitch, pitch);
-    mga_set_reg(m, m->last_dst_off, kMgaDstOrg, off);
-    mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
-    mga_set_reg(m, m->last_fcol, kMgaFCol, pixel);
-    mga_begin(m, planes, org);
-    mga_emit(m, kMgaFxBndry, (r.x + r.w) << 16 | r.x);
-    mga_emit(m, kMgaYDstLen | kMgaExec, r.y << 16 | r.h);
-    mga_end(m, planes, org);
-    if (!m->dma_enabled) mga_mb();
-}
-
 // Part of a w x h target inside the scissor, false: none
 bool mga_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r) {
     r = {0, 0, w, h};
@@ -2997,8 +2964,8 @@ bool mga_pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uin
     mga_wait_idle(self);
     m->tex_stages = 0; // the next draw loads the texture again
     const uint32_t pitch = level_pitch(t, level);
-    // the engine writes faster than the CPU; its upload needs DSTORG
-    if (pipe::fmt_info(t.fmt).bytes == 4 && pitch >= 32u && size_t{w} * h >= 16u && !mga_is_storm(m)) {
+    // the engine writes faster than the CPU
+    if (pipe::fmt_info(t.fmt).bytes == 4 && pitch >= 32u && size_t{w} * h >= 16u) {
         gpu::Vec<uint32_t> px;
         if (!px.resize(size_t{w} * h)) return false;
         for (size_t i = 0; i < px.size(); ++i) px[i] = abi::rd_le32(src + i * 4u);
@@ -3022,26 +2989,7 @@ bool mga_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, c
     uint32_t dst, dpitch, src, spitch;
     if (mirror_x || mirror_y || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h) return pipe_decline(*self, "blit: scaled, mirrored or converting");
     if (!mga_surface(ds, dst, dpitch) || !mga_surface(ss, src, spitch)) return pipe_decline(*self, "blit: pitch");
-    const bool back = dst == src && (dr.y > sr.y || (dr.y == sr.y && dr.x > sr.x)); // an overlap needs the other direction
-    const uint32_t cpp = pipe::fmt_info(ds.fmt).bytes, org = mga_storm_org(m, dst, cpp);
-    mga_warp_suspend(m);
-    mga_set_clip(m, 0, 0, dr.x + dr.w, dr.y + dr.h, dpitch, org);
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, cpp == 2 ? 1u : 2u);
-    mga_set_reg(m, m->last_pitch, kMgaPitch, dpitch);
-    mga_set_reg(m, m->last_src_off, kMgaSrcOrg, src);
-    mga_set_reg(m, m->last_dst_off, kMgaDstOrg, dst);
-    mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgBitBlt | kDwgShiftZero | (back ? 0u : kDwgSgnZero) | kDwgBfCol | kDwgReplace);
-    const uint32_t row = sr.y + (back ? sr.h - 1u : 0u), left = mga_storm_org(m, src, cpp) + row * spitch + sr.x, right = left + sr.w - 1u;
-    mga_begin(m, ~0u, org);
-    if (back) mga_emit(m, kMgaSgn, 5u);
-    mga_emit(m, kMgaAr5, back ? 0u - spitch : spitch);
-    mga_emit(m, kMgaAr0, back ? left : right);
-    mga_emit(m, kMgaAr3, back ? right : left);
-    mga_emit(m, kMgaFxBndry, (dr.x + dr.w - 1u) << 16 | dr.x);
-    mga_emit(m, kMgaYDstLen | kMgaExec, (dr.y + (back ? dr.h - 1u : 0u)) << 16 | dr.h);
-    mga_end(m, ~0u, org);
-    m->tex_stages = 0;
-    if (!m->dma_enabled) mga_mb();
+    mga_copy(m, dst, dpitch, dr.x, dr.y, src, spitch, sr.x, sr.y, sr.w, sr.h, pipe::fmt_info(ds.fmt).bytes);
     return true;
 }
 
