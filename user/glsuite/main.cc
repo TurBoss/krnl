@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "GL/gl.h"
+#include "gl4.h"
 #include "libc/fcntl.h"
 #include "libc/math.h"
 #include "libc/stdio.h"
@@ -2165,6 +2166,7 @@ extern "C" int main(int argc, char** argv) {
             check("blit_scaled_depth_stencil", ok && glGetError() == GL_NO_ERROR);
             check("depth_mipmap_average", mips);
         }
+        gl4_tests(check);
     }
 
     glSwapBuffers(false);
