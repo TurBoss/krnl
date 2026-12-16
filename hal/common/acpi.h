@@ -22,6 +22,7 @@ struct AcpiPrtEntry {
 struct AcpiInfo {
     bool     valid = false;
     uint8_t  revision = 0;
+    uint64_t rsdp = 0;
     uint64_t lapic_base = 0;
     uint64_t ioapic_base = 0;
     uint32_t ioapic_gsi_base = 0;
@@ -508,7 +509,7 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
     if (!acpi_detail::checksum_ok(rsdp, 20u)) return false;
 
     const uint8_t rev = rsdp[15u];
-    out.revision = rev;
+    out.revision = rev, out.rsdp = rsdp_pa;
     uint64_t sdt_pa = acpi_detail::rd32(rsdp + 16u);
     bool use_xsdt = false;
     if (rev >= 2u && rsdp_pa + 36ULL <= max_phys && acpi_detail::checksum_ok(rsdp, 36u)) {
@@ -550,6 +551,15 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
     }
     out.valid = (out.lapic_base != 0 || out.ecam_base != 0 || out.pm1a_cnt != 0 || out.hpet_base != 0);
     return out.valid;
+}
+
+// Trigger and polarity bits of an I/O APIC entry. Without an override, lines 9 to 11 belong to PCI and the SCI.
+inline uint32_t ioapic_line_mode(const AcpiInfo& info, uint32_t irq) {
+    constexpr uint32_t kLow = 1u << 13, kLevel = 1u << 15;
+    if (irq >= 16u) return kLow | kLevel;
+    const uint16_t f = info.iso_flags[irq];
+    if (!(f & 0x0Fu)) return irq >= 9u && irq <= 11u ? kLow | kLevel : 0u;
+    return ((f & 0x03u) == 0x03u ? kLow : 0u) | ((f & 0x0Cu) == 0x0Cu ? kLevel : 0u);
 }
 
 // Looks up a direct PCI GSI in the AML-parsed DSDT _PRT table.

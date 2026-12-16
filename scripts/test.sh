@@ -585,6 +585,17 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-r
     -o build/test-hid-report scripts/test-hid-report.cc hid/core/hid_report.cc hid/core/hid_input.cc
 build/test-hid-report | grep -v '^ok'
 rm -f build/test-hid-report
+
+echo "=== ACPI interpreter, events and idle states (host) ==="
+if ! command -v iasl > /dev/null; then
+    echo "SKIP: iasl not installed"
+else
+    iasl -oa -p build/test-acpi scripts/test-acpi.asl > build/test-acpi.log || { cat build/test-acpi.log; exit 1; }
+    g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
+        -fno-sanitize-recover=undefined -Iinclude -Iuser -I. -o build/test-acpi scripts/test-acpi.cc acpi/core/*.cc
+    build/test-acpi build/test-acpi.aml
+    rm -f build/test-acpi build/test-acpi.aml build/test-acpi.log
+fi
 echo "PASS (hid-report)"
 
 # The emulated adapters and input devices need a QEMU with usb-redir (QEMU_REDIR, i386 or x86_64)

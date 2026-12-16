@@ -1296,7 +1296,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.core = want.version >= 32 ? want.core : want.version == 31 && want.forward;
     g.fwd_compat = want.version >= 30 && want.forward;
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
-    const int have = gl32() ? 32 : gl31() ? 31 : gl30() ? 30 : g.glsl ? 21 : 15;
+    const int have = gl33() ? 33 : gl32() ? 32 : gl31() ? 31 : gl30() ? 30 : g.glsl ? 21 : 15;
     if (want.version > have) {
         glDestroyContext();
         return false;
@@ -2343,9 +2343,9 @@ const GLubyte* glGetString(GLenum name) {
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
     if (name == GL_VERSION)
-        return reinterpret_cast<const GLubyte*>(gl32() ? "3.2 krnl-gl" : gl31() ? "3.1 krnl-gl" : gl30() ? "3.0 krnl-gl" : ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
+        return reinterpret_cast<const GLubyte*>(gl33() ? "3.3 krnl-gl" : gl32() ? "3.2 krnl-gl" : gl31() ? "3.1 krnl-gl" : gl30() ? "3.0 krnl-gl" : ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
     if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl)
-        return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 150u ? "1.50" : glsl_max_version() >= 140u ? "1.40" : glsl_max_version() >= 130u ? "1.30" : "1.20");
+        return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 330u ? "3.30" : glsl_max_version() >= 150u ? "1.50" : glsl_max_version() >= 140u ? "1.40" : glsl_max_version() >= 130u ? "1.30" : "1.20");
     if (name == GL_PROGRAM_ERROR_STRING_ARB && ctx().arb) return reinterpret_cast<const GLubyte*>(arb_error_string());
     if (name == GL_EXTENSIONS && !ctx().core) return reinterpret_cast<const GLubyte*>(extension_string());
     set_err(GL_INVALID_ENUM);
@@ -2847,7 +2847,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_MAJOR_VERSION) {
         params[0] = gl30() ? 3 : g.glsl ? 2 : 1;
     } else if (pname == GL_MINOR_VERSION) {
-        params[0] = gl32() ? 2 : gl31() ? 1 : gl30() ? 0 : g.glsl ? 1 : 5;
+        params[0] = gl33() ? 3 : gl32() ? 2 : gl31() ? 1 : gl30() ? 0 : g.glsl ? 1 : 5;
     } else if (pname == GL_NUM_EXTENSIONS) {
         params[0] = static_cast<GLint>(extension_count());
     } else if (pname == GL_CONTEXT_PROFILE_MASK && gl32()) {
@@ -4823,8 +4823,8 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const int32_t s[4] = {x, up ? y : fb_h - y, x + width, up ? y + height : fb_h - (y + height)};
     const uint32_t clip[4] = {0u, 0u, at.w, at.h};
     // Colour copies keep the stored values
-    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_fmt(fmt);
-    const abi::PipeFmt sf = depth ? abi::PipeFmt::kNone : g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt;
+    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_view(fmt);
+    const abi::PipeFmt sf = depth || !g.read_fbo ? abi::PipeFmt::kNone : raw_view(g.rfb.color_fmt);
     glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : layer, src.layer, df, sf);
     g.state_dirty = true;
     tex_changed(t);
@@ -6404,8 +6404,8 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
             const int32_t s[4] = {x, up ? y : top - y, x + width, up ? y + height : top - (y + height)};
             const GlImagePlace src = fb_color_place(g);
             const uint32_t clip[4] = {0u, 0u, tw, th};
-            glsl_blit(tp->pipe_handle, 0u, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, 0u, src.layer, raw_fmt(tp->pipe_fmt),
-                      g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt);
+            glsl_blit(tp->pipe_handle, 0u, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, 0u, src.layer, raw_view(tp->pipe_fmt),
+                      g.read_fbo ? raw_view(g.rfb.color_fmt) : abi::PipeFmt::kNone);
             tp->pipe_defined |= 1u;
             tp->gem_stale = true;
             if (tp->auto_mips) tex_gen_mips(*tp);

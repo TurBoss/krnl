@@ -22,7 +22,7 @@ struct Host {
     usr::Vec<uint8_t> connected{};   // per root port
     bool     irq_seen = false;       // its interrupt has arrived at least once
     uint32_t missed = 0;             // completions found without one
-    bool polled() const { return !hcd->irq_id || missed >= 3u; }
+    bool polled() const { return !hcd->irq_id || (!irq_seen && missed >= 3u); }
 };
 
 struct Device {

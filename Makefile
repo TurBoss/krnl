@@ -295,11 +295,20 @@ EXT2_DRV_ELFS := \
 	$(USER_DIR)/bochs-vbe-drv.elf \
 	$(USER_DIR)/virtio-gpu-drv.elf
 
-# x86 CPU temperature providers (spawned by devmgr into /ext2/drv)
+# x86 CPU temperature providers (spawned by devmgr from /ext2/drv or the boot image)
 HWMON_CPU_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 HWMON_CPU_DRVS := intel-temp-drv amd-temp-drv
 EXT2_DRV_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf)
+USER_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf) # in the boot image too, for boots without a disk
+endif
+
+# ACPI service and the drivers that use it
+ACPI_DRVS :=
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+ACPI_DRVS := acpi-srv acpi-button-drv cpu-power-drv
+EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
+USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
 
 RIVR_TOOLS := \
@@ -316,6 +325,10 @@ ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
 KRNL_RIVR_TOOLS += udptest
 endif
 EXT2_CXX_TOOLS := dmesg env fetch httpd ifconfig lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
+
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+EXT2_CXX_TOOLS += acpi cpupower
+endif
 
 EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
@@ -443,7 +456,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
-	@set -e; for d in $(HWMON_CPU_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
+	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/font8x16.psf $(IMAGE_DIR)/ext2root/etc/font8x16.psf
 	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
@@ -800,7 +813,7 @@ $(USER_DIR)/wc.elf: user/wc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(LIBC_LIB)
 
-$(USER_DIR)/init.elf: user/init/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/init.elf: user/init/main.cc user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)
@@ -982,6 +995,52 @@ $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf): $(USER_DIR)/%-drv.elf: hwmon/drivers/%/ma
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/$*-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*-drv.o $(USER_DIR)/hwmon_cpu_$(subst -,_,$*).o $(HWMON_CPU_OBJS) $(USER_LIB)
+
+# ACPI: interpreter and event core, service, client library and drivers. Objects are named by their directory.
+ACPI_HDRS := $(wildcard acpi/*/*.h power/cpu/*.h) user/common/vec.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+ACPI_CORE_OBJS := $(patsubst acpi/core/%.cc,$(USER_DIR)/acpi_core_%.o,$(wildcard acpi/core/*.cc))
+ACPI_CLIENT_OBJS := $(USER_DIR)/acpi_client_client.o $(USER_DIR)/acpi_core_device.o $(USER_DIR)/acpi_core_aml.o $(USER_DIR)/acpi_core_aml_data.o
+
+$(USER_DIR)/acpi_core_%.o: acpi/core/%.cc $(ACPI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
+$(USER_DIR)/acpi_client_%.o: acpi/client/%.cc $(ACPI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
+$(USER_DIR)/acpi_srv_%.o: acpi/acpi-srv/%.cc $(ACPI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
+$(USER_DIR)/power_cpu_%.o: power/cpu/%.cc $(ACPI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
+$(USER_DIR)/acpi_button.o: acpi/drivers/button/main.cc $(ACPI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
+$(USER_DIR)/cpu_power.o: power/drivers/cpu-power/main.cc $(ACPI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
+$(USER_DIR)/acpi-srv.elf: $(USER_DIR)/acpi_srv_main.o $(USER_DIR)/acpi_srv_hardware.o $(ACPI_CORE_OBJS) $(USER_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
+
+$(USER_DIR)/acpi-button-drv.elf: $(USER_DIR)/acpi_button.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
+
+$(USER_DIR)/cpu-power-drv.elf: $(USER_DIR)/cpu_power.o $(USER_DIR)/power_cpu_idle.o $(USER_DIR)/power_cpu_perf.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
+
+$(USER_DIR)/ext2_acpi.elf: user/ext2bin/acpi.cc $(ACPI_HDRS) $(ACPI_CLIENT_OBJS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $(USER_DIR)/ext2_acpi.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_acpi.o $(ACPI_CLIENT_OBJS) $(LIBC_LIB) $(USER_LIB)
+
+$(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)/power_cpu_perf.o $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $(USER_DIR)/ext2_cpupower.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_cpupower.o $(USER_DIR)/power_cpu_perf.o $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
@@ -1214,15 +1273,15 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard g
 
 # Render code shared by the Intel drivers, built for each of them
 INTEL_RENDER := render render_rect render_shadow render_ms render_pipe render_query render_fmt
-INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/device.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
+INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
-GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 layout $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
+GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute layout $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
 GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt rcs render_state render_compute layout $(INTEL_RENDER)
-XE_EU_SRCS := gen encode flow msg swsb isel stage geom compute opt sched ra spill legalize cg
+XE_EU_SRCS := gen encode flow msg swsb isel stage geom geom60 compute opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \

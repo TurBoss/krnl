@@ -137,7 +137,7 @@ void stage_alloc(Device& d) {
 #else
     const uintptr_t va = driver_fixed_va(0x10300000U);
 #endif
-    constexpr uint32_t kBytes = 256u * 1024u;
+    constexpr uint32_t kBytes = Staging::kChunkBytes;
     static_assert(kBytes <= abi::kDmaAllocMaxPages * 4096u);
     uint64_t pa, rpa;
     if (!d.sys.dma_alloc(va, kBytes, pa) || !d.sys.dma_alloc(va + kBytes, Staging::kReportBytes, rpa))

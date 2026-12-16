@@ -117,8 +117,8 @@ bool fmt_render(PipeFmt f) { return map(f).render; }
 bool fmt_filter(PipeFmt f) { return map(f).filter; }
 
 // Access of compute shaders to images of format f, and the format of their surfaces: what isl_format.c lists with typed reads
-// and writes on 12.0, the rest as R16_UINT or R32_UINT texels the shader converts.
-bool fmt_image(PipeFmt f, eu::ImageAccess& a, uint32_t& surface) {
+// and writes on 12.0, the rest as R16_UINT or R32_UINT texels the shader converts. raw: it converts the bytes of all formats.
+bool fmt_image(PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface) {
     const gpu::pipe::FmtInfo& i = gpu::pipe::fmt_info(f);
     gpu::sw::ChanLayout l;
     if (!gpu::pipe::fmt_is_texture(f) || !gpu::sw::chan_layout(f, l)) return false;
@@ -131,10 +131,20 @@ bool fmt_image(PipeFmt f, eu::ImageAccess& a, uint32_t& surface) {
     case PipeFmt::kR10G10B10A2Uint: a.pack = eu::ImageAccess::Pack::kUint; break;
     case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kB5G6R5Unorm: case PipeFmt::kB4G4R4A4Unorm: case PipeFmt::kB5G5R5A1Unorm:
     case PipeFmt::kR10G10B10A2Unorm: case PipeFmt::kR8G8B8A8Srgb: case PipeFmt::kB8G8R8A8Srgb: a.pack = eu::ImageAccess::Pack::kUnorm; break;
-    default: return surface != kNoFmt;
+    default:
+        if (!raw) return surface != kNoFmt;
+        switch (i.kind) {
+        case gpu::pipe::kUnorm: a.pack = eu::ImageAccess::Pack::kUnorm; break;
+        case gpu::pipe::kSnorm: a.pack = eu::ImageAccess::Pack::kSnorm; break;
+        case gpu::pipe::kUint: a.pack = eu::ImageAccess::Pack::kUint; break;
+        case gpu::pipe::kSint: a.pack = eu::ImageAccess::Pack::kSint; break;
+        case gpu::pipe::kFloat: a.pack = eu::ImageAccess::Pack::kFloat; break;
+        default: return false;
+        }
     }
+    if (raw) a.bytes = static_cast<uint8_t>(i.bytes);
     for (uint32_t c = 0; c < 4; ++c) a.off[c] = l.off[c], a.bits[c] = l.bits[c];
-    surface = fmt_uint_alias(i.bytes);
+    surface = raw ? 0 : fmt_uint_alias(i.bytes);
     return true;
 }
 

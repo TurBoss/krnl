@@ -108,4 +108,22 @@ const float (*sample_positions(uint32_t samples))[2] {
     return samples == 2 ? k2 : samples == 4 ? k4 : samples == 8 ? k8 : samples == 16 ? k16 : k1;
 }
 
+namespace {
+const uint8_t* device_pattern(const abi::PipeCaps& c, uint32_t samples) {
+    const uint32_t k = samples == 2 ? 0 : samples == 4 ? 1 : samples == 8 ? 2 : samples == 16 ? 3 : 4;
+    if (k > 3) return nullptr;
+    for (uint32_t i = 0; i < samples; ++i)
+        if (c.sample_pos[k][i]) return c.sample_pos[k];
+    return nullptr;
+}
+} // namespace
+
+void sample_position(const abi::PipeCaps& c, uint32_t samples, uint32_t i, float xy[2]) {
+    if (const uint8_t* p = device_pattern(c, samples)) {
+        xy[0] = static_cast<float>(p[i] & 0xf) / 16.0f, xy[1] = static_cast<float>(p[i] >> 4) / 16.0f;
+        return;
+    }
+    xy[0] = sample_positions(samples)[i][0], xy[1] = sample_positions(samples)[i][1];
+}
+
 } // namespace gpu::pipe

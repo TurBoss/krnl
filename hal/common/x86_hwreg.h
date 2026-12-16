@@ -10,6 +10,8 @@
 extern "C" int hal_rdmsr_safe(uint32_t msr, uint64_t* out);
 extern "C" char hal_rdmsr_insn[];
 extern "C" char hal_rdmsr_fault[];
+extern "C" int hal_wrmsr_safe(uint32_t msr, uint64_t value);
+extern "C" char hal_wrmsr_insn[];
 
 namespace hal::x86 {
 
@@ -31,9 +33,9 @@ inline CpuidSource native_source() {
     return CpuidSource{nullptr, cpuid_native, rdmsr_native};
 }
 
-// Exception fixup for the trap handlers: resume a faulting hal_rdmsr_safe() at its error exit.
+// Exception fixup for the trap handlers: resume a faulting hal_rdmsr_safe() or hal_wrmsr_safe() at the error exit.
 inline bool rdmsr_fixup(uintptr_t* ip) {
-    if (*ip != reinterpret_cast<uintptr_t>(hal_rdmsr_insn)) return false;
+    if (*ip != reinterpret_cast<uintptr_t>(hal_rdmsr_insn) && *ip != reinterpret_cast<uintptr_t>(hal_wrmsr_insn)) return false;
     *ip = reinterpret_cast<uintptr_t>(hal_rdmsr_fault);
     return true;
 }
@@ -47,6 +49,12 @@ inline int32_t cpu_reg_read_op(uint32_t reg, uint64_t* out) {
     if (!msr_allowed(reg)) return kHwRegDenied;
     if (!cpu_has_msr()) return kHwRegAbsent;
     return hal_rdmsr_safe(reg, out) == 0 ? kHwRegOk : kHwRegFault;
+}
+
+inline int32_t cpu_reg_write_op(uint32_t reg, uint64_t value) {
+    if (!msr_writable(reg)) return kHwRegDenied;
+    if (!cpu_has_msr()) return kHwRegAbsent;
+    return hal_wrmsr_safe(reg, value) == 0 ? kHwRegOk : kHwRegFault;
 }
 
 // Boot self-test: an x2APIC MSR read in xAPIC mode raises #GP, which must come back as an error.

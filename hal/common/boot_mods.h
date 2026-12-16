@@ -99,6 +99,18 @@ extern const uint8_t g_mod_vkdemo_start[];
 extern const uint8_t g_mod_vkdemo_end[];
 extern const uint8_t g_mod_glgears_start[];
 extern const uint8_t g_mod_glgears_end[];
+#if defined(__x86_64__) || defined(__i386__)
+extern const uint8_t g_mod_intel_temp_drv_start[];
+extern const uint8_t g_mod_intel_temp_drv_end[];
+extern const uint8_t g_mod_amd_temp_drv_start[];
+extern const uint8_t g_mod_amd_temp_drv_end[];
+extern const uint8_t g_mod_acpi_srv_start[];
+extern const uint8_t g_mod_acpi_srv_end[];
+extern const uint8_t g_mod_acpi_button_drv_start[];
+extern const uint8_t g_mod_acpi_button_drv_end[];
+extern const uint8_t g_mod_cpu_power_drv_start[];
+extern const uint8_t g_mod_cpu_power_drv_end[];
+#endif
 }
 
 namespace hal {
@@ -156,6 +168,13 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("gldemo",       g_mod_gldemo_start,   g_mod_gldemo_end);
     add("vkdemo",       g_mod_vkdemo_start,   g_mod_vkdemo_end);
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);
+#if defined(__x86_64__) || defined(__i386__)
+    add("intel-temp-drv", g_mod_intel_temp_drv_start, g_mod_intel_temp_drv_end);
+    add("amd-temp-drv", g_mod_amd_temp_drv_start, g_mod_amd_temp_drv_end);
+    add("acpi-srv", g_mod_acpi_srv_start, g_mod_acpi_srv_end);
+    add("acpi-button-drv", g_mod_acpi_button_drv_start, g_mod_acpi_button_drv_end);
+    add("cpu-power-drv", g_mod_cpu_power_drv_start, g_mod_cpu_power_drv_end);
+#endif
     return n;
 }
 
