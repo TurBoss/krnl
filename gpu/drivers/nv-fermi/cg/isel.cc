@@ -1095,14 +1095,59 @@ void Isel::tex(const Inst& in) {
         for (uint8_t k = 0; k < t.nc; ++k) dx[k] = src(in, 1, k), dy[k] = src(in, 2, k);
     // TXD takes the offsets after the coordinates in s0, four registers at most (NVC0LoweringPass::handleTXD)
     const bool txd_args = t.nc + t.array + (offs ? 1 : 0) > 4;
-    if (txd && (t.cube || t.shadow || t.dim == TexHwDim::k3d || txd_args)) {
-        if (fp_) {
-            uint32_t r[4] = {};
-            const uint8_t hw = t.shadow ? 1 : mask;
-            tex_manual_txd(in, t, layer, crd, dc, dx, dy, hw, r);
-            finish_with([&](uint8_t k) { return vr(r[k]); }, hw, t.shadow);
-            return;
+    const bool manual_txd = txd && (t.cube || t.shadow || t.dim == TexHwDim::k3d || txd_args);
+    if (manual_txd && fp_) {
+        uint32_t r[4] = {};
+        const uint8_t hw = t.shadow ? 1 : mask;
+        tex_manual_txd(in, t, layer, crd, dc, dx, dy, hw, r);
+        finish_with([&](uint8_t k) { return vr(r[k]); }, hw, t.shadow);
+        return;
+    }
+    // Vertex stage, no quads: an explicit lod from the gradients in texels of level 0 (GL 4.6 equations 8.4 to 8.6
+    // with the scale factor from the longer gradient); cube maps scale by the face coordinate derivative
+    Val vs_lod = kZ;
+    if (manual_txd) {
+        Val sz[3];
+        if (in.target == TexTarget::kRect || in.target == TexTarget::kShadowRect) {
+            for (uint8_t k = 0; k < t.nc; ++k) sz[k] = imm(f2u(1.0f));
+        } else {
+            const uint8_t dims = t.cube ? 2 : t.nc;
+            const uint32_t r = L_.vreg(dims);
+            LInst& q = emit(txq(kPh, RZ, unit, unit, static_cast<uint8_t>((1u << dims) - 1)), vr(r), kZ, kZ);
+            q.early_clobber = true;
+            for (uint8_t k = 0; k < t.nc; ++k) {
+                const uint32_t f = L_.vreg();
+                emit(i2f(kPh, kPh, true), vr(f), kZ, vr(r, k < dims ? k : 0));
+                sz[k] = vr(f);
+            }
         }
+        if (t.cube) { // 0.5 * size / |major axis|
+            Val ab[3];
+            for (uint8_t k = 0; k < 3; ++k) ab[k] = reg(crd[k], true), ab[k].abs = true;
+            const uint32_t mx = L_.vreg(), hs = L_.vreg(), v = L_.vreg();
+            op_fmnmx(mx, ab[0], ab[1], true, false);
+            op_fmnmx(mx, ab[2], vr(mx), true, false);
+            op_mufu(mx, Mufu::kRcp, vr(mx), false);
+            op_fmul(hs, vr(mx), imm(f2u(0.5f)), false);
+            op_fmul(v, sz[0], vr(hs), false);
+            for (uint8_t k = 0; k < 3; ++k) sz[k] = vr(v);
+        }
+        uint32_t rho[2];
+        for (uint8_t g = 0; g < 2; ++g) {
+            rho[g] = L_.vreg();
+            for (uint8_t k = 0; k < t.nc; ++k) {
+                const uint32_t d = L_.vreg();
+                op_fmul(d, g ? dy[k] : dx[k], sz[k], false);
+                if (k) op_ffma(rho[g], vr(d), vr(d), vr(rho[g]), false);
+                else op_fmul(rho[g], vr(d), vr(d), false);
+            }
+        }
+        const uint32_t r2 = L_.vreg(), lod = L_.vreg();
+        op_fmnmx(r2, vr(rho[0]), vr(rho[1]), true, false);
+        op_fmnmx(r2, vr(r2), imm(f2u(0x1p-60f)), true, false);
+        op_mufu(r2, Mufu::kLg2, vr(r2), false);
+        op_fmul(lod, vr(r2), imm(f2u(0.5f)), false);
+        vs_lod = vr(lod);
     }
 
     // Cube coordinates normalised by the major axis (handleTEX)
@@ -1130,7 +1175,10 @@ void Isel::tex(const Inst& in) {
 
     TexLod lod = fp_ ? TexLod::kAuto : TexLod::kZero;
     TexOp op = TexOp::kTex;
-    if (in.op == Op::kTxb || in.op == Op::kTxl) {
+    if (vs_lod.k == kVReg) {
+        lod = TexLod::kLod;
+        s1v[n1++] = vs_lod;
+    } else if (in.op == Op::kTxb || in.op == Op::kTxl) {
         Val l = src(in, 1, 0);
         if (in.op == Op::kTxl && !l.neg && l.k == kZero) {
             lod = TexLod::kZero;
@@ -1145,7 +1193,6 @@ void Isel::tex(const Inst& in) {
         for (uint8_t k = 0; k < t.nc; ++k) s1v[n1++] = dx[k], s1v[n1++] = dy[k];
         if (offs) s0v[n0++] = offw;
     }
-    // else: vertex stage TXD needing the quad based lowering samples level 0
     if (offs && !hw_txd) s1v[n1++] = offw;
     if (t.shadow) s1v[n1++] = dc;
 
