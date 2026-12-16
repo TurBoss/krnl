@@ -97,6 +97,7 @@ constexpr Insn fset(uint8_t d, Cc cc, uint8_t a, Opnd b, FMods m) {
 enum CvtType : uint32_t {
     kF32F32 = 0xc4004000, kF32S32 = 0x44014000, kF32U32 = 0x44004000,
     kS32F32 = 0x8c004000, kU32F32 = 0x84004000, kS32S32 = 0x0c014000,
+    kF32F16 = 0xc4000000, kF16F32 = 0xc0004000, // the f16 operand is a half register (Ref::half)
 };
 enum Rnd : uint32_t {
     kRn = 0, kRm = 0x00020000, kRp = 0x00040000, kRz = 0x00060000, // to float: nearest, down, up, zero
@@ -188,11 +189,12 @@ constexpr Insn ld_s_u16(uint8_t d, uint32_t off) { // u16 at s[off] zero extende
 constexpr Insn st_s(uint32_t off, uint8_t src, uint8_t areg) {
     return field(normal(0x00000000 | (off >> 2 & 0x3fffu) << 9 | (areg & 3u) << 26, 0xe4200000u | (areg & 4u)), kPosC, src);
 }
-constexpr Insn ld_g(uint8_t d, uint8_t slot, uint8_t a) { // b32 at g[slot][$r(a)] bytes
-    return regs(normal(0xd0000000 | (slot & 0xfu) << 16, 0x80000000u | 6u << 21), d, a);
+enum GSize : uint32_t { kGU8 = 0, kGS8 = 1, kGU16 = 2, kGS16 = 3, kGB32 = 6 }; // g[] / l[] access size (Mesa emitLoadStoreSizeLG)
+constexpr Insn ld_g(uint8_t d, uint8_t slot, uint8_t a, GSize sz = kGB32) { // at g[slot][$r(a)] bytes, zero / sign extended
+    return regs(normal(0xd0000000 | (slot & 0xfu) << 16, 0x80000000u | uint32_t{sz} << 21), d, a);
 }
-constexpr Insn st_g(uint8_t slot, uint8_t a, uint8_t src) { // the value is in the D field
-    return regs(normal(0xd0000000 | (slot & 0xfu) << 16, 0xa0000000u | 6u << 21), src, a);
+constexpr Insn st_g(uint8_t slot, uint8_t a, uint8_t src, GSize sz = kGB32) { // the value is in the D field
+    return regs(normal(0xd0000000 | (slot & 0xfu) << 16, 0xa0000000u | uint32_t{sz} << 21), src, a);
 }
 enum AtomSub : uint8_t { kAtomAdd = 0, kAtomExch = 1, kAtomCas = 2, kAtomMax = 6, kAtomMin = 7, kAtomAnd = 0xa, kAtomOr = 0xb, kAtomXor = 0xc };
 // d = old g[slot][$r(a)]; operand in B; cas compares with B and stores C
