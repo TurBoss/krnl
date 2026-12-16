@@ -732,6 +732,7 @@ bool Isel::prepass() {
             if (!fp_ && in.op == Op::kTxd && t.nc + t.array + t.shadow + 1 > 4)
                 return fail("gradient lookup outside the fragment stage needs more than 4 arguments (shadow 2D array)");
             p_.tex_mask |= 1u << hw_unit(in.unit);
+            if (in.op == Op::kTxf || in.op == Op::kTxs) p_.level_mask |= 1u << hw_unit(in.unit);
             if (is_ms(in.target)) p_.ms_units |= 1u << hw_unit(in.unit), p_.cbuf_mask |= 1;
         }
     }

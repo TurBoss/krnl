@@ -89,6 +89,7 @@ struct G80Program {
     uint32_t local_bytes = 0;  // temp arrays + spills per thread, 16 byte aligned
     uint32_t cbuf_mask = 0;    // program c[] slots read (bit 0 = driver c[0])
     uint32_t tex_mask = 0;     // TIC / TSC units used
+    uint32_t level_mask = 0;   // units of texel fetches and size queries: levels by number, whatever the sampler
     uint32_t ms_units = 0;     // units fetched by sample (k2DMS / k2DMSArray): their shape words in c[0]
     uint32_t insns = 0, spills = 0;
     // VP
