@@ -41,6 +41,7 @@ struct Emitter {
 const char* tex_target_name(TexTarget t) {
     switch (t) {
         case TexTarget::k1D:            return "1D";
+        case TexTarget::kBuffer:        return "1D"; // buffer textures are bound as 1D textures
         case TexTarget::k2D:            return "2D";
         case TexTarget::k3D:            return "3D";
         case TexTarget::kCube:          return "CUBE";

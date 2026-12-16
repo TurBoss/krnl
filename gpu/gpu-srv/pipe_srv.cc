@@ -2,7 +2,6 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "abi/syscall.h"
 #include "gpu-srv/pipe_srv.h"
 #include "gpu-srv/draw2d.h"
 #include "core/mem.h"
@@ -43,8 +42,7 @@ void app(gpu::Vec<char>& v, const char* t, bool underscores = false) {
 void app_u(gpu::Vec<char>& v, uint64_t n) {
     char d[20];
     uint32_t k = 0;
-    uint32_t r;
-    do n = abi::divmod_u64_u32(n, 10, &r), d[k++] = static_cast<char>('0' + r);
+    do d[k++] = static_cast<char>('0' + n % 10), n /= 10;
     while (n);
     while (k) (void)v.push(d[--k]);
 }

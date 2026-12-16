@@ -12,7 +12,7 @@ uint8_t dims_of(uint8_t dim) { return dim == Dim1D || dim == DimBuffer ? 1 : dim
 
 // Texel coordinate count of a Txf target
 uint8_t fetch_coords(TexTarget t) {
-    return t == TexTarget::k1D ? 1 : t == TexTarget::k2D || t == TexTarget::k1DArray ? 2 : 3;
+    return is_1d(t) ? 1 : t == TexTarget::k2D || t == TexTarget::k1DArray ? 2 : 3;
 }
 
 } // namespace
@@ -44,7 +44,7 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
         kind = TexKind::kInputAttachment, tgt = TexTarget::k2D;
     } else if (it->dim == DimBuffer) {
         if (arr) return fail("arrayed texel buffer");
-        kind = TexKind::kTexelBuffer, tgt = TexTarget::k1D;
+        kind = TexKind::kTexelBuffer, tgt = TexTarget::kBuffer;
     } else if (it->sampled == 2) {
         // Storage cube (array) views are read as 2D arrays of faces.
         kind = TexKind::kStorageImage;

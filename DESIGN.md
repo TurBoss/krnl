@@ -976,7 +976,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - The password travels in clear text (telnet) and is readable by every local task via `/proc/cmdline`.
 - Writers that do not wait for replies (external tools) can lose output when the 1 MiB PTY output queue
   is full.
-- 16 fds per task: rshd uses 4 plus 2 per session. 32 tasks system-wide bound the number of sessions.
+- 16 fds per task: rshd uses 4 plus 2 per session. System-wide, the pipe table (`kMaxPipes`, 32) bounds the number of sessions.
 - Background jobs keep running after a hangup. Any task may open a PTY slave or ctl; only the master is
   owner-restricted. No TCP keepalive, so a silently vanished peer is noticed only when output fails.
 - Only x86 and x86_64 pass a kernel command line, so rshd cannot be configured at boot elsewhere.
@@ -1055,7 +1055,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 
 - **No compile-time CPU limit**: `hal::kMaxCpus` is gone. Ids are dense: 0 is the boot CPU, the others follow the firmware's order. Each HAL keeps one `Cpu` record per CPU (`hal::PerCpu`, `hal/common/percpu.h`) with the hardware id, stack and trap state. The boot CPU's record is static, the others come from `boot_alloc()` on the boot memory map. The kernel sizes `g_per_cpu`, the fault reports, the page allocator's magazines and all CPU sets from `BootInfo.cpu_count`.
   - Tested in QEMU: 32 CPUs on x86; 128 on x86_64, riscv64 and aarch64 (GICv3).
-  - Limits that remain: xAPIC reaches APIC ids up to 254, GICv2 reaches 8 CPUs, `kMaxTasks` (32) bounds how many CPUs can be busy, and one global kernel lock serializes the kernel.
+  - Limits that remain: xAPIC reaches APIC ids up to 254, GICv2 reaches 8 CPUs, and one global kernel lock serializes the kernel.
 - **CPU sources**: ACPI MADT entries of type 0 and 9 on x86, the device tree's `/cpus` and `cpu-map` on riscv64 and aarch64.
 - **Local APIC** (`hal/common/x86_lapic.h`): one driver for xAPIC (MMIO) and x2APIC (MSR 0x800 + reg/16, 64-bit ICR). x2APIC is used when CPUID.1:ECX[21] is set, unless the DMAR table opts out or the command line has `nox2apic`. ICR writes in x2APIC mode are not serializing, so `mfence; lfence` comes first. In xAPIC mode, CPUs with higher ids stay off and are counted in the `[acpi] madt` line as `unreachable_cpus=N`.
 - **Secondary CPU start on x86_64**: the trampoline enters paging from 32-bit code, so it uses a copy of the kernel's top page table below 4 GiB. UEFI loads the kernel above 4 GiB on machines with 8 GiB of RAM or more, and no secondary CPU started there before. CPUs without 1 GiB pages map all RAM and the kernel image with 2 MiB pages.
@@ -1063,8 +1063,20 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - **Boot findings in the kernel log**: `HalOps::boot_report` prints the `[acpi]` and `[hal]` lines once the log exists. `cpu_start` returns the reason when a CPU does not start, logged as `[smp] cpuN: reason`.
 - **GIC** (`hal/common/arm_gic.h`): GICv2, or GICv3 with one redistributor per CPU found by affinity. With several redistributor regions each one is searched.
 - **riscv64 load address**: the kernel is linked at 0x80400000. OpenSBI 1.7 at 0x80000000 takes 2480 KiB with 128 harts and overwrote a kernel at 0x80200000.
-- **CPU sets** (`kern/cpuset.h`): word arrays sized at boot for the online and idle CPUs and each task slot's affinity. `kSetAffinity` keeps its 32-bit form; with a buffer it takes the whole mask, and the query returns `kErrTooBig` in the short form when CPUs above 30 are in the set.
+- **CPU sets** (`kern/idset.h`): word arrays sized at boot for the online and idle CPUs and each task slot's affinity. `kSetAffinity` keeps its 32-bit form; with a buffer it takes the whole mask, and the query returns `kErrTooBig` in the short form when CPUs above 30 are in the set.
 - **TLB shootdown**: request and acknowledge counters per CPU. Only CPUs running the changed address space are interrupted. Others find out when they load it: `hal::TlbGenerations` compares the address space's generation with the one this CPU last flushed, per PCID or ASID. The sender never continues without every answer; it repeats the IPI and logs a CPU that stays silent.
 - **Idle CPUs** look for work without the kernel lock after each wakeup. Before, every timer tick made all idle CPUs take it, which stalled 64 CPUs.
 - **SMT**: `link_smt_siblings()` links the online threads of a core into a ring. A woken task goes to its last CPU if that whole core is idle, then to an idle core (same package first), then to its last CPU, then to any idle thread. When its slice expires on a core shared with a busy sibling, a task moves to an idle core. `smttest` checks this through `/proc/top`.
 - **Driver start**: devmgr spawns drivers with `kSpawnStopped`, binds the PCI function and continues them with `kSigCont`. Before, a driver on another CPU could look up its device ahead of the bind and exit.
+
+## 36. Task Count & Tick Timing
+
+- **No compile-time task limit**: `g_tasks` (`TaskTable`) grows in chunks of 8 slots that never move, so `Task*` stays valid. The limit is the usable RAM divided by 128 KiB, between 64 and 32768, printed as `[kern] tasks: limit=N` (3621 with 512 MiB). At the limit `fork` and spawn fail with an error.
+  - Tested in QEMU on x86_64: 3000 tasks waiting on one pipe with 512 MiB of RAM.
+- **Task sets by state**: `Task::set_state()` is the only place that changes a state. It keeps one `TaskSet` (`kern/idset.h`) per state, so scheduling, timeouts and wakeups look at the tasks of one state instead of all slots. `kNoTask` means "none".
+- **Per-task masks are gone**: IRQ claims are a list per line, SHM permissions a sorted list of slots. The waiter of an IPC reply is found by a hash of its request id.
+- **Full service queues** make the client wait for room, at most 5 s, and wake as many clients as fit. Servers sending to a full queue still get `kErrAgain`, because two servers waiting for each other would never continue. Close notifications that find no room are kept and delivered later.
+- **Open files** in the file servers (`user/common/open_files.h`) grow on demand. Each server had 16 for the whole system (NFS 32), and further opens failed with `ENOENT`. `kMaxFds` (16 per task) and `kMaxPipes` (32 in the system) remain fixed.
+- **Close** searches for other descriptors of the same open file only if the descriptor was copied by `dup`, `fork` or spawn.
+- **Tick without drift**: each tick is due one interval after the previous one was due, not after it was handled, and missed ticks are counted. The uptime ran 0.2% slow on a Ryzen before. In QEMU it now follows the clock to within one tick over 100 s, with HPET and with the PIT alone.
+- `tasktest [tasks]` starts 150 tasks by default that wait together, read a file and exit. It reports the cost of open, read and close with few and with many tasks. The boot test runs it as `many_tasks`.

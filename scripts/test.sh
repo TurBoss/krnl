@@ -21,6 +21,9 @@ test_arch() {
     if [[ $cpus == 4 ]]; then
         smp_pattern='\[smp\] online_cpus=4 mask=0xf ipi_all=OK'
     fi
+    local route_pattern='10\.0\.2\.0/24 dev eth0 metric 100 origin dhcp'
+    # No network device in the O2 emulation
+    [[ $arch == mips64 ]] && route_pattern='127\.0\.0\.0/8 dev lo metric 0 origin kernel'
     rm -f build/test-disk.img
     echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
@@ -59,7 +62,7 @@ test_arch() {
         '\[sh\] \$ cat /net/arp' \
         '\[sh\] \$ ping 10\.0\.2\.2' \
         '\[sh\] lo loopback mtu 65535 up link' \
-        '10\.0\.2\.0/24 dev eth0 metric 100 origin dhcp' \
+        "$route_pattern" \
         '\[sh\] \$ cat /net/dns' \
         '\[sh\] \$ nettest' \
         '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
@@ -96,6 +99,7 @@ test_arch() {
         '\[sh\] smp_xcore_pipe OK \(rx=hello-from-core1! exit=0\)' \
         '\[sh\] vm_wx OK \(wx=EPERM ro_fault=[1-9][0-9]* unmap_fault=[1-9][0-9]*\)' \
         '\[sh\] vm_stress OK \(churn=[0-9]+MiB chunk=[0-9]+KiB maps=[0-9]+ shm=80 shm_auto=256 shm_hi=[0-9]+ cycles=16 leaked=[0-9]+ rc=0 ms=[0-9]+\)' \
+        '\[sh\] many_tasks OK' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \

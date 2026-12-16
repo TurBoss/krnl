@@ -584,7 +584,7 @@ bool stage_unblob(const uint8_t* p, uint32_t n, gpu::shader::Stage stage, gpu::s
         !get_vec(p, end, r.sbufs) || !get_vec(p, end, r.images) || !get_vec(p, end, wire) || p != end)
         return false;
     for (const gpu::shader::ImageBinding& im : r.images)
-        if (static_cast<uint32_t>(im.target) > static_cast<uint32_t>(gpu::shader::TexTarget::k2DMSArray) ||
+        if (static_cast<uint32_t>(im.target) > static_cast<uint32_t>(gpu::shader::TexTarget::kBuffer) ||
             static_cast<uint32_t>(im.ret) > static_cast<uint32_t>(gpu::shader::TexRet::kUint))
             return false;
     for (const gpu::shader::IoBinding& b : r.inputs)
