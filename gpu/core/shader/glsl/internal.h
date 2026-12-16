@@ -97,6 +97,7 @@ struct Member {
     uint32_t name;
     Type type;
     bool row_major = false; // matrices of a uniform block member
+    uint32_t offset = kNone, align = 0; // layout(offset, align) of a uniform block member
 };
 
 struct Struct {
@@ -113,6 +114,7 @@ struct Block {
     bool instance = false;  // members are accessed through an instance name
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
+    uint32_t binding = kNone; // layout(binding) of the first instance
 };
 
 // in / out Name { ... } [instance[array]]; every member is a symbol of its own called "Name.member"
@@ -123,6 +125,8 @@ struct IoBlock {
     bool instance = false;
     uint32_t first = 0, count = 0; // symbols of the members
 };
+
+constexpr uint8_t kNoComp = 0xff;
 
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
@@ -142,6 +146,8 @@ struct Symbol {
     bool hidden = false;     // left out of a gl_PerVertex redeclaration
     uint32_t loc = kNone;   // built-in attribute location, or layout(location) of a user input / output
     uint8_t index = 0;      // layout(index) of a fragment output
+    uint8_t comp = kNoComp; // layout(component) of an input or output
+    uint32_t binding = kNone; // layout(binding) of a sampler
     uint32_t line = 0;
     uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
     uint32_t io_block = kNone, io_name = kNone; // interface block and the member's own name
@@ -327,7 +333,9 @@ bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
                    kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
-                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17, kNumExt = 18;
+                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17,
+                   kExt420Pack = 18, kExtConsDepth = 19, kExtAmdConsDepth = 20, kExtSeparate = 21, kExtEnhanced = 22,
+                   kExtDrawParams = 23, kNumExt = 24;
 
 // Built-in functions
 enum class In : uint8_t {

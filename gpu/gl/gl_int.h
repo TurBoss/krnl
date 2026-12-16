@@ -1452,6 +1452,7 @@ void glsl_arb_forget(const ArbProg& p); // drops pipeline programs built from p 
 bool glsl_init();
 void glsl_shutdown();
 bool glsl_active();
+bool units_invalid(); // the program in use reads one unit through samplers of different types
 // GL 2.1 enables whose state is only stored and queried (GL 2.1 table 6.x); others are GL_INVALID_ENUM
 constexpr GLenum kMiscCaps[] = {
     GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,

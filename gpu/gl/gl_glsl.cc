@@ -65,6 +65,7 @@ struct ProgObj {
     int8_t fs_ddy = -1; // the fragment shader has y derivatives, -1 before the first draw
     Vec<uint32_t> cb[sl::kLinkStages]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
+    int8_t clash = 0;    // samplers of different types share a unit, -1 when units changed
     Vec<uint32_t> block_bind;          // uniform buffer binding point per block
     const ProgObj* blk_src = nullptr;  // program whose blocks this derived one reads
     Vec<BuiltinRef> builtins;
@@ -1373,7 +1374,12 @@ void link_program(ProgObj& p) {
         const sl::Uniform& u = p.prg.uniforms[i];
         BuiltinRef b{i, 0, 0};
         if (u.builtin && parse_builtin(p.prg.str(u.name), b.kind, b.index)) p.builtins.push(b);
+        for (uint32_t k = 0; u.binding != sl::kNoSlot && k < u.array && u.sampler + k < p.units.size(); ++k)
+            p.units[u.sampler + k] = static_cast<uint8_t>(u.binding + k);
     }
+    for (uint32_t i = 0; i < p.block_bind.size(); ++i)
+        if (p.prg.blocks[i].binding != sl::kNoSlot) p.block_bind[i] = p.prg.blocks[i].binding;
+    p.clash = -1;
     flush_tris();
     p.vs_id = create_vertex_shader(p.prg.vs, !gs);
     p.fs_id = create_pipe_shader(p.prg.fs);
@@ -1449,6 +1455,7 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, GLenum 
             if (iv[k] < 0 || static_cast<uint32_t>(iv[k]) >= image_units()) return set_err(GL_INVALID_VALUE);
         for (uint32_t k = 0; k < cnt; ++k)
             if (u->sampler + elem + k < p->units.size()) p->units[u->sampler + elem + k] = static_cast<uint8_t>(iv[k]);
+        p->clash = -1;
         state_changed(kSgTex);
         return;
     }
@@ -2087,6 +2094,17 @@ uint32_t absent_tex(uint32_t k, bool shadow, gpu::shader::TexRet ret) {
 float sampling_lod_bias(const GlContext& g, uint32_t unit, const GlSampling& sm) {
     const float bias = sm.lod_bias + (unit < kMaxTexUnits ? g.tex_units[unit].lod_bias : 0.0f);
     return bias < -kMaxTexLodBias ? -kMaxTexLodBias : bias > kMaxTexLodBias ? kMaxTexLodBias : bias;
+}
+
+// Two active samplers of different types must not refer to one texture image unit (GL 3.3 section 2.11.5)
+bool units_clash(ProgObj& p) {
+    if (p.clash >= 0) return p.clash;
+    const auto& su = p.prg.samplers;
+    p.clash = 0;
+    for (uint32_t i = 1; i < su.size(); ++i)
+        for (uint32_t k = 0; k < i; ++k)
+            if (p.units[i] == p.units[k] && (su[i].target != su[k].target || su[i].buffer != su[k].buffer || su[i].ret != su[k].ret)) p.clash = 1;
+    return p.clash;
 }
 
 // Typed texture view and sampler of every sampler index the program uses.
@@ -3112,6 +3130,7 @@ bool glsl_init() {
     o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
     o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
+    o.max_uniform_bindings = kMaxUboBindings;
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
@@ -3229,6 +3248,8 @@ bool glsl_active() {
 }
 
 bool gs_ok() { return S() && S()->opt.max_version >= 150u; }
+bool units_invalid() { return glsl_active() && units_clash(*S()->cur); }
+
 bool gs_active() { return glsl_active() && S()->cur->gs_id; }
 
 // Without a GPU pipe, fixed function runs on the software pipe while a query counts samples.
@@ -5840,8 +5861,10 @@ void glValidateProgram(GLuint prog) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
-    p->validated = p->linked;
-    if (!p->linked) set_log(p->log, "error: program is not linked");
+    const bool clash = p->linked && units_clash(*p);
+    p->validated = p->linked && !clash;
+    if (p->validated) p->log.clear();
+    else set_log(p->log, clash ? "error: samplers of different types use the same texture image unit" : "error: program is not linked");
 }
 
 void glDeleteProgram(GLuint prog) {

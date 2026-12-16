@@ -97,6 +97,7 @@ struct Linker {
     void list_active();
     uint32_t leaves(const Shader& sh, const Type& t) const;
     uint32_t explicit_loc(const char* name) const;
+    uint32_t explicit_binding(const char* name);
     void reserve_locations();
     void assign_locations();
     void block_uniforms(const Shader& sh, const Type& t, Str& name, uint32_t off, bool rowm, uint32_t block, uint8_t stages);
@@ -145,6 +146,8 @@ void Linker::check_globals() {
                 }
                 if (f.block != kNone) continue; // uniform_blocks()
                 if (!same_struct_types(a, o.type, b, f.type)) error_pair("uniform '", nm, "' declared with different types in the ", s0, s1);
+                if (o.binding != f.binding && o.binding != kNone && f.binding != kNone)
+                    error_pair("uniform '", nm, "' has different explicit bindings in the ", s0, s1);
             }
         }
     if (gs) match_stages(0, 2);
@@ -198,6 +201,20 @@ uint32_t Linker::explicit_loc(const char* name) const {
     for (const LocDecl& d : loc_decls)
         if (str_eq(d.name, name)) return d.loc;
     return kNone;
+}
+
+// layout(binding) of a sampler in any stage
+uint32_t Linker::explicit_binding(const char* name) {
+    uint32_t b = kNone;
+    for (uint32_t s = 0; s < stages(); ++s) {
+        const Shader& sh = st(s);
+        for (uint32_t i = sh.prelude_syms; i < sh.syms.size(); ++i) {
+            const Symbol& sy = sh.syms[i];
+            if (sy.qual != Qual::kUniform || sy.binding == kNone || !(sy.flags & kSymGlobal) || !str_eq(sh.names.str(sy.name), name)) continue;
+            b = sy.binding;
+        }
+    }
+    return b;
 }
 
 // Declared locations belong to one uniform each, whether used or not (GL_ARB_explicit_uniform_location)
@@ -438,6 +455,7 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
     un.builtin = (sh.syms[u.sym[o]].flags & kSymBuiltin) != 0;
     un.has_init = u.init_sh != nullptr;
     if (next_loc != kNone) un.location = next_loc, next_loc += cnt;
+    if (top && e.base == Base::kSampler) un.binding = explicit_binding(name.c_str());
     if (e.base == Base::kSampler) {
         un.sampler = samp;
         un.rows = un.cols = 1;
@@ -519,6 +537,8 @@ void Linker::uniform_blocks() {
                         !same_struct_types(os, mk_struct(o.strct), sh, mk_struct(b.strct)))
                         return error_pair("uniform block '", nm, "' declared differently in the ", e, s);
                     at = block_at[e][k];
+                    if (o.binding != kNone && b.binding != kNone && o.binding != b.binding)
+                        return error("uniform block '", nm, "' has different explicit bindings");
                 }
             }
             const Struct& sd = sh.structs[b.strct];
@@ -550,6 +570,7 @@ void Linker::uniform_blocks() {
             block_at[s].push(at);
             if (p.blocks.failed() || block_at[s].failed() || at + n > p.blocks.size()) return error("out of memory");
             for (uint32_t k = 0; k < n; ++k) p.blocks[at + k].cbuf[s] = static_cast<uint16_t>(next[s] + k);
+            for (uint32_t k = 0; k < n && b.binding != kNone; ++k) p.blocks[at + k].binding = b.binding + k;
             for (uint32_t y = 0; y < sh.syms.size(); ++y)
                 if (sh.syms[y].block == i) links[s][y].cbuf = static_cast<uint16_t>(next[s]);
             next[s] += n, total += n;

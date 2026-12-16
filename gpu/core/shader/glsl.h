@@ -60,11 +60,15 @@ struct Options {
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
     bool texture_gather = false; // GL_ARB_texture_gather, GL_ARB_texture_query_lod
     bool cube_array = false; // GL_ARB_texture_cube_map_array
+    bool separate = false;   // GL_ARB_separate_shader_objects
+    bool draw_parameters = false; // GL_ARB_shader_draw_parameters
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
                                 // shaders, 330 the other OpenGL 3.3 features
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     uint32_t max_uniform_locations = 65536; // GL_ARB_explicit_uniform_location
+    uint32_t max_uniform_bindings = 36;     // GL_MAX_UNIFORM_BUFFER_BINDINGS: layout(binding) of uniform blocks
+    uint32_t max_xfb_buffers = 4, max_xfb_components = 64; // layout(xfb_*) of GL_ARB_enhanced_layouts
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
@@ -199,6 +203,7 @@ struct Uniform {
     uint32_t location = kNoSlot; // first index into Program::locations, none for built-ins and block members
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
     bool has_init = false;      // 1.20 initializer stored in Program::defaults
+    uint32_t binding = kNoSlot; // layout(binding) of a sampler: texture unit of the first element
     uint8_t stages = 0;
     // Member of a uniform block: std140 layout in bytes, without a location
     uint32_t block = kNoSlot;
@@ -216,6 +221,7 @@ constexpr uint32_t kInactiveUniform = kNoSlot - 1u; // location of a declared un
 struct UniformBlock {
     uint32_t name = 0; // "Block", or "Block[n]" for an element of a block array
     uint32_t size = 0; // bytes
+    uint32_t binding = kNoSlot; // layout(binding)
     uint8_t stages = 0;
     uint16_t cbuf[kLinkStages] = {}; // IR constant buffer per stage, 0 if the stage does not declare the block
 };
