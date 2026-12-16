@@ -1,0 +1,11 @@
+#version 450
+// Storage buffers: runtime array length, push constants, a dynamic offset
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P { uint mul; uint add; } pc;
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint v[]; } src;
+layout(std430, set = 0, binding = 1) buffer Dst { uint n; uint pad[3]; uvec4 v[]; } dst;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i == 0u) dst.n = uint(src.v.length());
+    if (i < uint(src.v.length())) dst.v[i] = uvec4(src.v[i] * pc.mul + pc.add, i, gl_WorkGroupID.x, gl_LocalInvocationID.x);
+}

@@ -50,12 +50,15 @@ inline constexpr uint32_t kHandleNotify = 0xbeef0301; // NV_DMA_IN_MEMORY over t
 
 // Further channel VM views of all VRAM with block-linear storage types (g80_vm.xml), not bank swizzled so they
 // share VRAM with pitch data (nouveau nv50_mem_new type 1): Z24_S8_MS1, Z32_MS1 and Z32_S8_X24_MS1 (Mesa
-// nv50_mt_choose_storage_type 0x40 / 0x60 for Z32_FLOAT / Z32_FLOAT_S8X24_UINT) for zeta, BLOCKLINEAR for colour.
+// nv50_mt_choose_storage_type 0x40 / 0x60 for Z32_FLOAT / Z32_FLOAT_S8X24_UINT) for zeta, BLOCKLINEAR for colour,
+// BLOCKLINEAR_128 for the 16-byte texels of native 3D textures (Mesa: 0x74 for 128-bit formats; the ROP traps on
+// them in BLOCKLINEAR).
 inline constexpr uint64_t kVmZetaBase = 0x2000000000ull, kVmZ32Base = 0x2800000000ull, kVmColorBase = 0x3000000000ull;
-inline constexpr uint64_t kVmZ32S8Base = 0x4000000000ull;
+inline constexpr uint64_t kVmColor128Base = 0x3400000000ull, kVmZ32S8Base = 0x4000000000ull;
 // Channel VM window of system memory pages (snooped), 4 KiB pages
 inline constexpr uint64_t kVmSysBase = 0x3800000000ull;
 inline constexpr uint32_t kKindZ24S8 = 0x20, kKindZ32 = 0x40, kKindZ32S8 = 0x60, kKindBlockLinear = 0x70;
+inline constexpr uint32_t kKindBlockLinear128 = 0x74;
 // Views of further storage types (multisampled zeta and colour) are mapped on first use, one per kKindViews entry
 inline constexpr uint64_t kVmViewBase = 0x4800000000ull, kVmViewSpan = 0x0800000000ull;
 inline constexpr uint8_t kKindViews[] = {0x21, 0x22, 0x23, 0x41, 0x42, 0x43, 0x61, 0x62, 0x63, 0x78, 0x79, 0x7c, 0x7d};

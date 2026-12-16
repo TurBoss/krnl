@@ -146,6 +146,7 @@ private:
     SphDesc& sph_;
     const char* err_ = nullptr;
     bool fp_ = false;
+    uint8_t hw_unit(uint8_t u) const { return o_.unit_map && u < 32 ? o_.unit_map[u] : u; }
 
     Vec<uint32_t> tv_;       // IR temp component -> vreg
     Vec<int32_t> tarr_;      // IR temp -> local array index or -1
@@ -534,7 +535,7 @@ bool Isel::prepass() {
         }
         if (in.dst.file == File::kOutput) out_wr_[in.dst.index] |= in.dst.mask;
         if (in.op == Op::kKill) p_.kills = true;
-        if (op_info(in.op).cls == OpClass::kTex) p_.tex_mask |= 1u << in.unit;
+        if (op_info(in.op).cls == OpClass::kTex) p_.tex_mask |= 1u << hw_unit(in.unit);
     }
 
     // Control flow: SSY only where both arms reach the merge point (nv50_ir_from_nir visit(nir_if)), depth <= 6
@@ -969,7 +970,7 @@ void Isel::tex(const Inst& in) {
     pnext_ = 0;
     if (is_ms(in.target)) return void(fail("multisampled textures are not implemented"));
     const TexInfo t = tex_info(in.target);
-    const uint8_t unit = in.unit;
+    const uint8_t unit = hw_unit(in.unit);
     const bool sat = in.dst.sat && in.op != Op::kTxs; // as the IR interpreter: float_result()
     const uint8_t mask = in.dst.mask;
     const bool alias = aliases(in);
@@ -1175,7 +1176,7 @@ void Isel::tex(const Inst& in) {
 void Isel::tex_manual_txd(const Inst& in, const TexInfo& t, Val layer, const Val* crd_in, Val dc, const Val* dx,
                           const Val* dy, uint8_t mask, uint32_t* res) {
     constexpr uint8_t kQopMovAdd = 0xcc, kQopMovMovAddAdd = 0xf0; // QUADOP(MOV2, ADD, MOV2, ADD), (MOV2, MOV2, ADD, ADD)
-    const uint8_t unit = in.unit, n = popcount4(mask);
+    const uint8_t unit = hw_unit(in.unit), n = popcount4(mask);
     Val c0[3], ddx[3], ddy[3];
     for (uint8_t k = 0; k < t.nc; ++k) c0[k] = reg(crd_in[k], true), ddx[k] = reg(dx[k], true), ddy[k] = reg(dy[k], true);
     if (t.shadow) dc = reg(dc, true);

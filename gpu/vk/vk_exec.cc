@@ -267,8 +267,10 @@ struct Exec {
     uint32_t stencil[3][2] = {{0xff, 0xff}, {0xff, 0xff}, {0, 0}};
     CVb vb[16]{};
     CBindIndex ib{};
-    Vec<SetBind> sets;
+    Vec<SetBind> sets, csets; // graphics and compute bind points
     Vec<uint32_t> dyn;
+    Pipeline* cpipe = nullptr;
+    bool cpipe_dirty = true, cdesc_dirty = true, cpush_dirty = true;
     uint8_t push[128]{};
 
     template <size_t N> void emit(const uint32_t (&a)[N]) { cs_words(d, a, N); }
@@ -593,6 +595,7 @@ struct Exec {
     // --- resources ---
     const Descriptor* find_desc(uint32_t set, uint32_t binding, uint32_t index, const DescriptorSetLayoutBinding** lb,
                                 const SetBind** sb) {
+        const Vec<SetBind>& sets = bind_sets ? *bind_sets : this->sets;
         if (set >= sets.size() || !sets[set].set) return nullptr;
         const DescriptorSet* s = sets[set].set;
         const DescriptorSetLayoutBinding* b = s->layout->find(binding);
@@ -639,15 +642,58 @@ struct Exec {
         return true;
     }
 
-    void bind_stage(uint32_t stage, const StageProgram& prog) {
+    const Vec<SetBind>* bind_sets = nullptr; // bind point of the stage being bound, null: graphics
+
+    // Storage buffer descriptor range: handle, offset and size; false when unbound
+    bool sbuf_range(const gpu::shader::SbufBinding& u, uint32_t& h, uint32_t& off, uint32_t& size, Memory*& mem) {
+        const DescriptorSetLayoutBinding* lb = nullptr;
+        const SetBind* sb = nullptr;
+        const Descriptor* ds = find_desc(u.set, u.binding, u.index, &lb, &sb);
+        if (!ds || !ds->buffer || !ds->buffer->mem || !mem_gem(d, *ds->buffer->mem)) return false;
+        uint64_t o = ds->buffer->offset + ds->offset;
+        if (lb->dynamic != 0xffffffffu && lb->dynamic + u.index < sb->ndyn) o += dyn[sb->dyn + lb->dynamic + u.index];
+        const uint64_t avail = ds->buffer->size > ds->offset ? ds->buffer->size - ds->offset : 0;
+        const uint64_t n = ds->range == VK_WHOLE_SIZE || ds->range > avail ? avail : ds->range;
+        if (o > 0xffffffffu || !n) return false;
+        h = ds->buffer->mem->gem, off = static_cast<uint32_t>(o), size = static_cast<uint32_t>(n > 0xffffffffu ? 0xffffffffu : n);
+        mem = ds->buffer->mem;
+        return true;
+    }
+
+    void bind_stage(uint32_t stage, const StageProgram& prog, bool dirty) {
         const gpu::shader::SpirvReflection& r = prog.refl;
         if (!prog.id) return;
         if (r.push_constant_size) {
             const uint32_t a[3] = {stage, 0, sizeof(push)};
             cs_data(d, GpuCmdOp::kPipeSetConstants, a, 3, push, sizeof(push));
         }
-        if (!desc_dirty) return;
+        if (!dirty) return;
         Vec<uint32_t> sizes; // OpArrayLength ranges in the hidden sizes cbuf
+        for (const gpu::shader::SbufBinding& u : r.sbufs) {
+            uint32_t h = abi::kPipeNone, off = 0, size = 0;
+            Memory* mem = nullptr;
+            sbuf_range(u, h, off, size, mem);
+            if (u.size_offset != gpu::shader::kNoBinding) {
+                const size_t i = u.size_offset / 4u;
+                if (sizes.size() <= i) sizes.resize(i + 1);
+                if (i < sizes.size()) sizes[i] = size;
+            }
+            const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetStorageBuffer, 6), stage, u.unit, h, off, size};
+            emit(w);
+        }
+        for (const gpu::shader::ImageBinding& im : r.images) {
+            const Descriptor* ds = find_desc(im.set, im.binding, im.index, nullptr, nullptr);
+            const ImageView* v = ds ? ds->view : nullptr;
+            uint32_t h = abi::kPipeNone, fmt = abi::kPipeNone, level = 0, first = 0, layers = 0;
+            if (!im.buffer && v && v->image->gem && !v->image->swapchain) {
+                h = v->image->gem, level = v->range.baseMipLevel;
+                const uint32_t vf = static_cast<uint32_t>(format_info(v->format).pipe);
+                if (vf) fmt = vf;
+                if (v->image->type != VK_IMAGE_TYPE_3D) first = v->range.baseArrayLayer, layers = v->range.layerCount;
+            }
+            const uint32_t w[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetImage, 8), stage, im.unit, h, fmt, level, first, layers};
+            emit(w);
+        }
         for (const gpu::shader::UboBinding& u : r.ubos) {
             const DescriptorSetLayoutBinding* lb = nullptr;
             const SetBind* sb = nullptr;
@@ -766,11 +812,55 @@ struct Exec {
             ib_dirty = false;
         }
         if (push_dirty || desc_dirty) {
-            bind_stage(0, pipe->vs);
-            bind_stage(1, pipe->fs);
+            bind_stage(0, pipe->vs, desc_dirty);
+            bind_stage(1, pipe->fs, desc_dirty);
             push_dirty = desc_dirty = false;
         }
         return true;
+    }
+
+    // --- compute ---
+    bool prepare_dispatch() {
+        if (!cpipe || !cpipe->cs.id) return false;
+        if (cpipe_dirty) {
+            const uint32_t b[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBindCompute, 2), cpipe->cs.id};
+            emit(b);
+            cpipe_dirty = false, cdesc_dirty = cpush_dirty = true;
+        }
+        if (cpush_dirty || cdesc_dirty) {
+            bind_sets = &csets;
+            bind_stage(2, cpipe->cs, cdesc_dirty);
+            bind_sets = nullptr;
+            cpush_dirty = cdesc_dirty = false;
+        }
+        return true;
+    }
+
+    // Host-visible memory of the storage buffers the shader writes is read back after the submission
+    void dispatch_written() {
+        bind_sets = &csets;
+        for (const gpu::shader::SbufBinding& u : cpipe->cs.refl.sbufs) {
+            uint32_t h, off, size;
+            Memory* mem = nullptr;
+            if (u.writes && sbuf_range(u, h, off, size, mem)) mem_written(d, *mem, off, size);
+        }
+        bind_sets = nullptr;
+    }
+
+    void dispatch(uint32_t x, uint32_t y, uint32_t z) {
+        if (!x || !y || !z || !prepare_dispatch()) return;
+        const uint32_t w[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDispatch, 4), x, y, z};
+        emit(w);
+        dispatch_written();
+    }
+
+    void dispatch_indirect(const CDispatchIndirect& c) {
+        if (!c.buf || !c.buf->mem || !mem_gem(d, *c.buf->mem) || !prepare_dispatch()) return;
+        const uint64_t off = c.buf->offset + c.off;
+        if (off > 0xffffffffu) return;
+        const uint32_t w[3] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDispatchIndirect, 3), c.buf->mem->gem, static_cast<uint32_t>(off)};
+        emit(w);
+        dispatch_written();
     }
 
     void draw(uint32_t count, uint32_t inst, uint32_t first, uint32_t first_inst) {
@@ -1048,9 +1138,15 @@ bool Exec::resume() {
 void Exec::op(const Hdr& h, const void* a) {
     {
         switch (h.op) {
-        case Op::kBindPipeline:
-            if (static_cast<const CBindPipeline*>(a)->p != pipe) pipe = static_cast<const CBindPipeline*>(a)->p, pipe_dirty = true;
+        case Op::kBindPipeline: {
+            const CBindPipeline& c = *static_cast<const CBindPipeline*>(a);
+            if (c.compute) {
+                if (c.p != cpipe) cpipe = c.p, cpipe_dirty = true;
+            } else if (c.p != pipe) {
+                pipe = c.p, pipe_dirty = true;
+            }
             break;
+        }
         case Op::kViewport: vp = static_cast<const CViewport*>(a)->vp, vp_dirty = true; break;
         case Op::kScissor: sc = static_cast<const CScissor*>(a)->sc, sc_dirty = true; break;
         case Op::kLineWidth: line_width = static_cast<const CFloat*>(a)->v[0], rs_dirty = true; break;
@@ -1075,16 +1171,17 @@ void Exec::op(const Hdr& h, const void* a) {
             const auto* s = static_cast<DescriptorSet* const*>(trailing(a, sizeof(c)));
             const auto* dy = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(s) +
                                                                ((sizeof(DescriptorSet*) * c.count + 7u) & ~size_t{7}));
-            if (sets.size() < c.first + c.count) sets.resize(c.first + c.count);
+            Vec<SetBind>& bs = c.compute ? csets : sets;
+            if (bs.size() < c.first + c.count) bs.resize(c.first + c.count);
             uint32_t k = 0;
-            for (uint32_t i = 0; i < c.count && c.first + i < sets.size(); ++i) {
-                SetBind& b = sets[c.first + i];
+            for (uint32_t i = 0; i < c.count && c.first + i < bs.size(); ++i) {
+                SetBind& b = bs[c.first + i];
                 b.set = s[i];
                 b.ndyn = s[i] ? s[i]->layout->dynamic_count : 0u;
                 b.dyn = static_cast<uint32_t>(dyn.size());
                 for (uint32_t j = 0; j < b.ndyn; ++j) dyn.push(k < c.ndyn ? dy[k++] : 0u);
             }
-            desc_dirty = true;
+            (c.compute ? cdesc_dirty : desc_dirty) = true;
             break;
         }
         case Op::kBindIndex: ib = *static_cast<const CBindIndex*>(a), ib_dirty = true; break;
@@ -1100,9 +1197,15 @@ void Exec::op(const Hdr& h, const void* a) {
             const CPush& c = *static_cast<const CPush*>(a);
             if (c.offset < sizeof(push))
                 __builtin_memcpy(push + c.offset, trailing(a, sizeof(c)), c.offset + c.size > sizeof(push) ? sizeof(push) - c.offset : c.size);
-            push_dirty = true;
+            push_dirty = cpush_dirty = true;
             break;
         }
+        case Op::kDispatch: {
+            const CDispatch& c = *static_cast<const CDispatch*>(a);
+            dispatch(c.x, c.y, c.z);
+            break;
+        }
+        case Op::kDispatchIndirect: dispatch_indirect(*static_cast<const CDispatchIndirect*>(a)); break;
         case Op::kDraw: {
             const CDraw& c = *static_cast<const CDraw*>(a);
             draw(c.count, c.instances, c.first, c.first_instance);

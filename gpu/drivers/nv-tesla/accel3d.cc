@@ -62,10 +62,14 @@ void take_3d(Device& d, Pb& pb) {
 
 bool ff_compile(Device& d, const S::Module& m, Prog& pr) {
     G80Options o;
-    o.max_local_bytes = kTlsThreadBytes;
+    o.max_local_bytes = kG80LocalMax;
     const char* err = nullptr;
     if (!g80_compile(m, o, pr.p, &err)) {
         d.log(err ? err : "cg: compile failed");
+        return false;
+    }
+    if (!tls_reserve(d, pr.p.local_bytes)) {
+        d.log("accel3d: no VRAM for the program's local memory");
         return false;
     }
     pr.stage = m.stage;
@@ -282,13 +286,18 @@ bool sifc_rect16(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uin
 
 namespace {
 
+void gpu_idle(Device& d);
+
+// l[] for LOCAL_WARPS_ALLOC (32) warps of THREADS_IN_WARP on every MP (Mesa nv50_tls_alloc)
+uint64_t tls_bytes(const Accel& a, uint32_t thread) { return uint64_t{thread} * a.tp2 * a.mps * 32 * 32; }
+
 // Evicts the evictable programs of a window once the GPU is done with them; false when there are none.
 bool code_evict(Device& d, uint32_t s) {
     Accel& a = *d.accel;
     if (a.code_resident[s].empty()) return false;
     for (Prog* p : a.code_resident[s]) {
         wait_seq(d, p->last_use);
-        a.code_heap[s].release(a.code.vram + s * kCodeStage + p->off, p->bytes);
+        a.code_heap[s].release(kCodeBias + p->off, p->bytes);
         p->bytes = 0;
     }
     a.code_resident[s].clear();
@@ -297,25 +306,77 @@ bool code_evict(Device& d, uint32_t s) {
     return true;
 }
 
+// Doubles a window until bytes fit in its new tail: programs keep their offsets, the contents move along.
+bool code_grow(Device& d, uint32_t s, uint32_t bytes) {
+    Accel& a = *d.accel;
+    const Mem old = a.code[s];
+    uint64_t size = old.size;
+    while (size < old.size + bytes) size <<= 1;
+    if (size > kCodeMax) return false;
+    Mem m = d.alloc(d.cpu_heap, size, 0x10000);
+    const bool cpu = static_cast<bool>(m);
+    if (!cpu) m = d.alloc(d.gpu_heap, size, 0x10000);
+    if (!m) return false;
+    gpu_idle(d);
+    for (uint64_t i = 0; i < old.size; i += 4) d.vwr32(m.vram + i, d.vrd32(old.vram + i));
+    if (d.cpu_visible(old.vram, old.size)) d.cpu_heap.release(old.vram, old.size);
+    else d.gpu_heap.release(old.vram, old.size);
+    a.code[s] = m;
+    a.code_heap[s].release(kCodeBias + old.size, size - old.size);
+    Pb pb(d, 6);
+    if (!pb.ok()) return false;
+    if (s == 0) pb.mthd(k3d, mVpAddress, hi(m.va()), lo(m.va())), pb.mthd(k3d, mGpAddress, hi(m.va()), lo(m.va()));
+    else pb.mthd(k3d, mFpAddress, hi(m.va()), lo(m.va()));
+    a.code_dirty = true;
+    d.log("accel3d: code window grown to ", size, cpu ? " bytes, stage " : " bytes (not CPU mapped), stage ", s);
+    return true;
+}
+
 } // namespace
 
+// Mesa nv50_tls_realloc: a power of two per thread up to the 64 KiB the hardware addresses. Draws in flight use
+// the old area, so it is released once the GPU is idle.
+bool tls_reserve(Device& d, uint32_t bytes) {
+    Accel& a = *d.accel;
+    if (bytes <= a.tls_thread) return true;
+    if (bytes > kG80LocalMax) return false;
+    uint32_t t = a.tls_thread;
+    while (t < bytes) t <<= 1;
+    gpu_idle(d);
+    const uint64_t old = a.tls.size;
+    d.gpu_heap.release(a.tls.vram, old);
+    Mem m = d.alloc(d.gpu_heap, tls_bytes(a, t), 0x10000);
+    const bool grown = static_cast<bool>(m);
+    if (!grown) m = d.alloc(d.gpu_heap, old, 0x10000);
+    if (!m) return d.fail("accel3d: TLS area lost");
+    a.tls = m;
+    if (grown) a.tls_thread = t;
+    Pb pb(d, 4);
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mLocalAddress, hi(m.va()), lo(m.va()), static_cast<uint32_t>(__builtin_ctz(a.tls_thread / 8)));
+    if (grown) d.log("accel3d: TLS area grown to ", t, " bytes per thread");
+    return grown;
+}
+
 // Programs live in per-stage windows written by the CPU; CODE_CB_FLUSH precedes the next draw. A full window
-// evicts all evictable programs, which their next draw uploads again (Mesa nv50_program_upload_code).
+// evicts all evictable programs, which their next draw uploads again (Mesa nv50_program_upload_code); a
+// program that still does not fit grows the window.
 bool code_upload(Device& d, Prog& pr) {
     Accel& a = *d.accel;
     const uint32_t s = pr.stage == S::Stage::kVertex ? 0 : 1;
-    const uint64_t base = a.code.vram + s * kCodeStage;
     const uint32_t bytes = static_cast<uint32_t>((pr.p.code.size() * 4 + kCodeAlign - 1) & ~uint64_t{kCodeAlign - 1});
     if (!bytes || (pr.evictable && !a.code_resident[s].reserve(a.code_resident[s].size() + 1))) return false;
     uint64_t at = a.code_heap[s].alloc(bytes, kCodeAlign);
     if (!at && code_evict(d, s)) at = a.code_heap[s].alloc(bytes, kCodeAlign);
+    if (!at && code_grow(d, s, bytes)) at = a.code_heap[s].alloc(bytes, kCodeAlign);
     if (!at) return false;
-    pr.bytes = bytes, pr.off = static_cast<uint32_t>(at - base);
+    pr.bytes = bytes, pr.off = static_cast<uint32_t>(at - kCodeBias);
+    at = a.code[s].vram + pr.off;
     const auto* relocs = pr.p.relocs.data();
     const auto nrel = static_cast<uint32_t>(pr.p.relocs.size());
     if (pr.evictable) {
         gpu::Vec<uint32_t> w;
-        if (!w.resize(pr.p.code.size())) return a.code_heap[s].release(at, bytes), pr.bytes = 0, false;
+        if (!w.resize(pr.p.code.size())) return a.code_heap[s].release(kCodeBias + pr.off, bytes), pr.bytes = 0, false;
         __builtin_memcpy(w.data(), pr.p.code.data(), w.size() * 4);
         g80_relocate(w.data(), relocs, nrel, pr.off);
         for (size_t i = 0; i < w.size(); ++i) d.vwr32(at + i * 4, w[i]);
@@ -334,7 +395,7 @@ void code_free(Device& d, Prog& pr) {
     if (!pr.bytes) return;
     wait_seq(d, pr.last_use);
     const uint32_t s = pr.stage == S::Stage::kVertex ? 0 : 1;
-    a.code_heap[s].release(a.code.vram + s * kCodeStage + pr.off, pr.bytes);
+    a.code_heap[s].release(kCodeBias + pr.off, pr.bytes);
     pr.bytes = 0;
     gpu::Vec<Prog*>& r = a.code_resident[s];
     for (size_t i = 0; i < r.size(); ++i)
@@ -805,6 +866,7 @@ bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
 bool zeta_resolve_one(Device& d, ZSurf& z) {
     if (!z.active) return true;
     if (!zeta_copy(d, z, true)) return false;
+    pad_dirty(d, z.key, uint64_t{z.pitch_px} * 4 * z.height);
     z.active = false;
     z.last_use = next_seq(d);
     return true;
@@ -1625,7 +1687,7 @@ bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t p
 // One-time object binding and 3D defaults (Mesa nv50_screen_init_hwctx order).
 bool init_classes(Device& d) {
     Accel& a = *d.accel;
-    const uint64_t code = a.code.va(), tls = a.tls.va(), stack = a.stack.va();
+    const uint64_t vp = a.code[0].va(), fp = a.code[1].va(), tls = a.tls.va(), stack = a.stack.va();
     const uint64_t tic = a.txc.va(), tsc = tic + 0x10000;
     {
         Pb pb(d, 64);
@@ -1659,16 +1721,16 @@ bool init_classes(Device& d) {
         pb.mthd(k3d, mScreenYControl, 0);
         pb.mthd(k3d, mWindowOffset, 0, 0);
         pb.mthd(k3d, mZcullRegion, 0x3f);
-        pb.mthd(k3d, mVpAddress, hi(code), lo(code));
-        pb.mthd(k3d, mFpAddress, hi(code + kCodeStage), lo(code + kCodeStage));
-        pb.mthd(k3d, mGpAddress, hi(code), lo(code));
-        pb.mthd(k3d, mLocalAddress, hi(tls), lo(tls), static_cast<uint32_t>(__builtin_ctz(kTlsThreadBytes / 8)));
+        pb.mthd(k3d, mVpAddress, hi(vp), lo(vp));
+        pb.mthd(k3d, mFpAddress, hi(fp), lo(fp));
+        pb.mthd(k3d, mGpAddress, hi(vp), lo(vp));
+        pb.mthd(k3d, mLocalAddress, hi(tls), lo(tls), static_cast<uint32_t>(__builtin_ctz(a.tls_thread / 8)));
         pb.mthd(k3d, mStackAddress, hi(stack), lo(stack), 4);
         // Constant buffers b = stage * 16 + slot over the constant segment; slots 0 and 1 bound for VP and FP.
         for (uint32_t s = 0; s < kCbStages; ++s)
             for (uint32_t i = 0; i < kCbSlots; ++i) {
-                const uint64_t va = a.cb.va() + uint64_t{cb_index(s, i)} * kCbBytes;
-                pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), cb_index(s, i) << 16 | kCbBytes);
+                const uint64_t va = a.cb.va() + cb_offset(s, i);
+                pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), cb_index(s, i) << 16 | (cb_bytes(i) & 0xffff));
             }
         pb.hdr(k3d, mSetProgramCb, 4, true);
         pb.word(cb_index(kStageVp, 0) << 12 | 0 << 8 | kProgVp | 1);
@@ -1955,16 +2017,17 @@ bool accel3d_init(Device& d) {
     if (!a->tps || !a->mps) return d.fail("accel3d: no shader units in 0x1540");
     uint32_t tp2 = 1;
     while (tp2 < a->tps) tp2 <<= 1;
-    const uint64_t tls = uint64_t{kTlsThreadBytes} * tp2 * a->mps * 32 * 32; // LOCAL_WARPS_ALLOC x THREADS_IN_WARP
     const uint64_t stack = uint64_t{tp2} * a->mps * 32 * 64 * 8;            // STACK_WARPS_ALLOC x 64 x 8
-    a->code = d.alloc(d.cpu_heap, 2 * kCodeStage, 0x10000);
+    a->code[0] = d.alloc(d.cpu_heap, kCodeStage, 0x10000);
+    a->code[1] = d.alloc(d.cpu_heap, kCodeStage, 0x10000);
     a->txc = d.alloc(d.cpu_heap, 0x20000, 0x1000);
-    a->cb = d.alloc(d.cpu_heap, uint64_t{kCbStages} * kCbSlots * kCbBytes, 0x10000);
-    a->tls = d.alloc(d.gpu_heap, tls, 0x10000);
+    a->cb = d.alloc(d.cpu_heap, kCbStages * kCbStageBytes, 0x10000);
+    a->tp2 = tp2;
+    a->tls = d.alloc(d.gpu_heap, tls_bytes(*a, a->tls_thread), 0x10000);
     a->stack = d.alloc(d.gpu_heap, stack, 0x10000);
-    if (!a->code || !a->txc || !a->cb || !a->tls || !a->stack || !a->vtx.init(d, d.cpu_heap, kVtxSegShift, kVtxSegs))
+    if (!a->code[0] || !a->code[1] || !a->txc || !a->cb || !a->tls || !a->stack || !a->vtx.init(d, d.cpu_heap, kVtxSegShift, kVtxSegs))
         return d.fail("accel3d: no vram");
-    if (!a->code_heap[0].init(a->code.vram, kCodeStage) || !a->code_heap[1].init(a->code.vram + kCodeStage, kCodeStage))
+    if (!a->code_heap[0].init(kCodeBias, kCodeStage) || !a->code_heap[1].init(kCodeBias, kCodeStage))
         return d.fail("accel3d: code heap");
     d.vfill(a->txc);
     d.vfill(a->cb);

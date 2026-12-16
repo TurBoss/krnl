@@ -198,6 +198,7 @@ private:
         return emit(with_pred(bits, p), d, a, b, c);
     }
     uint32_t vnew() { return L_.vreg(); }
+    uint8_t hw_unit(uint8_t u) const { return o_.unit_map && u < 32 ? o_.unit_map[u] : u; }
 
     // --- operands ---
     uint32_t temp_vreg(uint32_t t, uint8_t c) {
@@ -639,14 +640,14 @@ bool Isel::prepass() {
         if (op_info(in.op).cls == OpClass::kTex) {
             const TexInfo t = tex_info(in.target);
             if (is_ms(in.target)) return fail("multisampled textures are not implemented");
-            if (in.unit >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
+            if (hw_unit(in.unit) >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
             if (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
             if ((in.op == Op::kTxb || in.op == Op::kTxl) && t.nc + t.array + t.shadow + 1 > 4)
                 return fail("texture lookup needs more than 4 arguments (shadow cube / shadow 2D array with lod or bias)");
             if (!fp_ && (in.op == Op::kTxb || in.op == Op::kTxd))
                 return fail("vertex stage texture bias / explicit derivatives are not supported on G80");
-            p_.tex_mask |= 1u << in.unit;
+            p_.tex_mask |= 1u << hw_unit(in.unit);
         }
     }
 
@@ -1218,7 +1219,7 @@ void Isel::tex(const Inst& in) {
     }
     cnext_ = 0;
     const TexInfo t = tex_info(in.target);
-    const uint8_t unit = in.unit;
+    const uint8_t unit = hw_unit(in.unit);
     const bool sat = in.dst.sat && in.op != Op::kTxs; // as the IR interpreter: float_result()
     const uint8_t mask = in.dst.mask;
     const bool alias = aliases(in);

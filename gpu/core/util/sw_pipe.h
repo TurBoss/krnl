@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/pipe.h"
+#include "core/shader/interp.h"
 
 // Fallback for drivers without a programmable backend. Shaders are compiled once with
 // sw_shader_create() (same contract as FbDev::pipe_shader_create) and the returned handle is
@@ -20,6 +21,11 @@ void sw_pipe_caps(abi::PipeCaps& caps);
 
 pipe::Shader* sw_shader_create(const shader::Module& ir); // ir must have passed shader::validate()
 void sw_shader_destroy(pipe::Shader* sh);
+const shader::interp::Program* sw_shader_program(const pipe::Shader* sh);
+
+// Runs the compute shader st.cs (or st.cs_ir) over the workgroups of d with the stage 2 constants and textures,
+// st.sbuf and st.img; accesses outside a bound range read 0 and are not written.
+bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Dispatch& d);
 
 // samples: when set, the samples that pass the depth/stencil tests and are not discarded are added to it
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw,

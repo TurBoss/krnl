@@ -15,7 +15,8 @@ struct Program {
     uint8_t gprs = 0;
     uint32_t local_bytes = 0; // per-thread local memory the TLS area must cover
     uint32_t cbuf_mask = 0;   // IR constant buffer bindings read
-    uint32_t tex_mask = 0;    // IR texture units read
+    uint32_t tex_mask = 0;    // hardware texture units read
+    uint8_t unit_src[16] = {}; // pipe sampler unit bound to hardware unit u (units from 16 up take free ones)
     uint32_t input_mask = 0;  // VS: generic attribute locations read
     uint8_t clip_mask = 0;    // VS: clip distances written
     bool writes_depth = false, kills = false, early_z = false;

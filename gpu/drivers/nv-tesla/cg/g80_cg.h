@@ -18,7 +18,7 @@ namespace fb::nvt {
 //      0x00 vec4 (rt_width, rt_height, 1 / rt_width, 1 / rt_height)
 //      0x10 vec4 (fragcoord_y_scale, fragcoord_y_offset, pointcoord_t_scale, pointcoord_t_offset)
 //    FP kFragCoord.y and kPointCoord.y (t) are transformed with these.
-//  - IR sampler unit u uses TIC unit u and TSC unit u of the stage (BIND_TIC / BIND_TSC), u < 16.
+//  - IR sampler unit u uses TIC and TSC unit unit_map[u] (u without a map) of the stage (BIND_TIC / BIND_TSC), < 16.
 //  - VP inputs: attribute location L (Sem::kGeneric) with components m enables VP_ATTR_EN[L / 8] nibble
 //    (L % 8) = m; the enabled components of all locations are numbered consecutively in location order.
 //    kVertexId / kInstanceId follow (in that order) with their VP_GP_BUILTIN_ATTR_EN bits.
@@ -27,12 +27,15 @@ namespace fb::nvt {
 //  - FP inputs: interpolant slots; the position components read come first (w always), then the inputs in
 //    G80Program::inputs order (non-flat before flat). FP_INTERPOLANT_CTRL = interp_ctrl | map_start << 8.
 //  - FP outputs: colour n component c in $r(4n + c) at exit; depth in $r(result_count - 1).
+inline constexpr uint32_t kG80LocalMax = 0x10000; // l[] per thread the hardware addresses (Mesa nv50 max_tls_space)
+
 struct G80Options {
     uint32_t max_gprs = 63;          // r0..r62 ($r63 above REG_ALLOC_TEMP reads 0); lower values force spilling
     uint32_t max_local_bytes = 2048; // l[] per thread available in the driver's TLS
     bool flatshade = false;          // smooth FP kColor inputs use flat interpolation (glShadeModel)
     bool color0_broadcast = false;   // colour 0 is copied to every render target register (gl_FragColor)
     uint32_t targets = 1;            // render targets for color0_broadcast
+    const uint8_t* unit_map = nullptr; // IR sampler unit -> TIC / TSC binding (32 entries), nullptr: the same
 };
 
 struct G80Reloc {

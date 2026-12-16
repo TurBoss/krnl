@@ -4,6 +4,7 @@
 
 #include "prog.h"
 #include "cg/sm20_cg.h"
+#include "../nv-common/units.h"
 #include "core/mem.h"
 
 namespace fb::nvf {
@@ -13,20 +14,27 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     if (ir.stage != gpu::shader::Stage::kVertex && ir.stage != gpu::shader::Stage::kFragment)
         return nv::no(d, "shader stage", nv::ev(ir.stage)), nullptr;
     Sm20Options o;
-    o.max_local_bytes = kTlsThreadBytes;
+    o.max_local_bytes = kSm20LocalMax;
     o.color0_broadcast = ir.color0_all;
+    uint8_t map[32], src[nv::kHwUnits];
+    bool remap = false;
+    if (!nv::map_units(ir, map, src, remap)) return nv::no(d, "more than 16 sampler units in a stage"), nullptr;
+    o.unit_map = remap ? map : nullptr;
     Sm20Program sp;
     const char* err = nullptr;
     if (!sm20_compile(ir, o, sp, &err)) return nv::no(d, err ? err : "SM20 compile"), nullptr;
+    if (!tls_reserve(d, sp.local_bytes)) return nv::no(d, "no VRAM for the program's local memory", sp.local_bytes), nullptr;
     const uint64_t bytes = sp.code.size() * 4ull;
     // SP_START_ID must be 0x40 aligned; RangeHeap rounds sizes to 256 bytes.
-    const uint64_t off = a.code_heap.alloc(bytes, 0x100);
-    if (!off) return nv::no(d, "code heap full"), nullptr;
+    uint64_t off = a.code_heap.alloc(bytes, 0x100);
+    if (!off && code_grow(d, bytes)) off = a.code_heap.alloc(bytes, 0x100);
+    if (!off) return nv::no(d, "code heap full", static_cast<uint32_t>(bytes)), nullptr;
     Program* p = gpu::make<Program>();
     if (!p) return nv::no(d, "out of memory"), a.code_heap.release(off, bytes), nullptr;
     p->stage = ir.stage == gpu::shader::Stage::kVertex ? 0 : 1;
     p->off = off, p->bytes = bytes, p->gprs = static_cast<uint8_t>(sp.gprs), p->local_bytes = sp.local_bytes;
     p->cbuf_mask = sp.cbuf_mask >> 1, p->tex_mask = sp.tex_mask, p->input_mask = sp.attr_mask;
+    __builtin_memcpy(p->unit_src, src, sizeof src);
     p->clip_mask = sp.clip_mask, p->writes_depth = sp.writes_depth, p->kills = sp.kills, p->early_z = sp.early_depth;
     // The range may have held code of a destroyed program that earlier draws still run: drain, then upload
     // in stream order; pipe_draw issues the code MEM_BARRIER.

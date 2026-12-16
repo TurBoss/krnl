@@ -9,6 +9,7 @@
 
 #include "abi/drm.h"
 #include "core/pipe.h"
+#include "core/util/sw_fmt.h"
 #include <stdint.h>
 
 namespace fb::nv::g80 {
@@ -201,7 +202,9 @@ inline void make_tsc(const P::Sampler& s, uint32_t* w) {
     if (s.compare != abi::kPipeNone) w[0] |= 1u << 9 | (s.compare & 7) << 10;
     w[1] |= lod_fixed(s.lod_bias, -16.0f, 15.0f, 0x1fff) << 12;
     w[2] = lod_fixed(s.max_lod, 0.0f, 15.0f, 0xfff) << 12 | lod_fixed(s.min_lod, 0.0f, 15.0f, 0xfff);
-    w[3] = 0;
+    // sRGB-encoded border colour for sRGB textures in 2 31:24, 3 19:12 and 27:20 (Mesa nv50_sampler_state_create)
+    w[2] |= gpu::sw::srgb_encode8(s.border[0]) << 24;
+    w[3] = gpu::sw::srgb_encode8(s.border[1]) << 12 | gpu::sw::srgb_encode8(s.border[2]) << 20;
     for (uint32_t k = 0; k < 4; ++k) w[4 + k] = fu(s.border[k]);
 }
 

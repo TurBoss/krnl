@@ -33,7 +33,8 @@ bool fmt_is_integer(PipeFmt f); // unnormalized integer components
 bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
-constexpr uint32_t kStages = 2;
+constexpr uint32_t kStages = 3, kGfxStages = 2; // vertex, fragment, compute
+constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
 constexpr uint32_t kMaxSamples = 16;
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
 const float (*sample_positions(uint32_t samples))[2];
@@ -120,6 +121,13 @@ inline void lodq_params(const TexBinding& b, float* v) {
     v[1] = b.samp.lod_bias, v[2] = b.samp.min_lod, v[3] = b.samp.max_lod;
     v[4] = last > t.base_level ? static_cast<float>(last - t.base_level) : 0.0f, v[5] = v[6] = v[7] = 0.0f;
 }
+
+// Storage image (kPipeSetImage): tex.fmt is the access format, layers [first_layer, first_layer + layers) of level
+struct Image {
+    Texture tex;
+    uint32_t level = 0;
+    bool bound() const { return tex.fmt != PipeFmt::kNone; }
+};
 
 // Constant data: inline CPU bytes (GL uniforms, push constants) or a GPU buffer range (UBO).
 struct CBuf {
@@ -242,7 +250,7 @@ struct Query;
 
 constexpr uint32_t kDirtyTargets = 1u << 0, kDirtyViewport = 1u << 1, kDirtyBlend = 1u << 2, kDirtyDs = 1u << 3,
                    kDirtyRaster = 1u << 4, kDirtyShaders = 1u << 5, kDirtyVertex = 1u << 6, kDirtyCbufs = 1u << 7,
-                   kDirtyTextures = 1u << 8, kDirtyAll = 0x1ff;
+                   kDirtyTextures = 1u << 8, kDirtyCompute = 1u << 9, kDirtyAll = 0x3ff;
 
 struct State {
     uint32_t dirty = kDirtyAll;
@@ -271,6 +279,19 @@ struct State {
     TexBinding tex[kStages][kMaxUnits];
     StreamOut so;
     bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
+    // Compute: the shader and its storage bindings; constants and textures are stage 2 of cb / tex
+    Shader* cs = nullptr;
+    const shader::Module* cs_ir = nullptr;
+    Mem sbuf[kMaxStorageBufs]; // size 0 = unbound
+    Image img[kMaxImages];
+};
+
+// Workgroup counts, or (indirect.size >= 12) three u32 counts in memory written by earlier commands; counts above
+// kMaxGroups (Vulkan maxComputeWorkGroupCount) are undefined behaviour of the client, but must not hang the GPU
+constexpr uint32_t kMaxGroups = 65535;
+struct Dispatch {
+    uint32_t groups[3] = {1, 1, 1};
+    Mem indirect;
 };
 
 // Samples per pixel of the bound targets
