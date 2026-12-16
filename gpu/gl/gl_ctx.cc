@@ -2869,6 +2869,7 @@ int glint::state_count(GLenum pname) {
     case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
     case GL_MAX_VIEWPORT_DIMS: return 2;
     case GL_COMPRESSED_TEXTURE_FORMATS: return static_cast<int>(comp_query_formats(nullptr));
+    case GL_SHADER_BINARY_FORMATS: return 0;
     default: return 1;
     }
 }
@@ -6817,6 +6818,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetProgramPipelineiv),
         GL_PROC(glValidateProgramPipeline),
         GL_PROC(glGetProgramPipelineInfoLog),
+        GL_PROC(glGetProgramBinary),
+        GL_PROC(glProgramBinary),
         GL_PROC(glGetProgramInterfaceiv),
         GL_PROC(glGetProgramResourceIndex),
         GL_PROC(glGetProgramResourceName),

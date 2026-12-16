@@ -89,6 +89,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_point_parameters", kGlsl, true},
     {"GL_ARB_point_sprite", kGlsl},
     {"GL_ARB_provoking_vertex", kGlsl},
+    {"GL_ARB_get_program_binary", kGlsl},
     {"GL_ARB_program_interface_query", kGlsl},
     {"GL_ARB_sampler_objects", kGlsl},
     {"GL_ARB_shader_draw_parameters", kDrawParams},

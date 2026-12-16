@@ -353,6 +353,10 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
 // program follow each other in stage order and keep their places in the stages' constant buffers.
 bool join(const Program* const (&src)[kLinkStages], Program& out);
 
+// Writes a linked program for load(), which refuses it under another key or from another build
+bool save(const Program& p, uint32_t key, Vec<uint8_t>& out);
+bool load(const uint8_t* data, size_t n, uint32_t key, Program& p);
+
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.
 bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& uniform, uint32_t& element);

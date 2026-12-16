@@ -86,6 +86,7 @@ struct ProgObj {
     uint64_t sg_seen[kSgCount] = {}; // state generations the built-in uniforms and ARB parameters were updated for
     uint32_t sg_stale = kSgAll;      // groups to update regardless of sg_seen (constants replaced)
     bool separable = false, retrievable = false; // glProgramParameteri, used by the next link
+    bool linked_retrievable = false;             // GL_PROGRAM_BINARY_RETRIEVABLE_HINT as of the last link
     uint32_t draw_param[3] = {};             // uniform of each DrawParam + 1, 0 if unused
     uint32_t pipe_refs = 0;                  // stages of pipeline objects using the program
     ProgObj* join_src[sl::kLinkStages] = {}; // programs this one joins
@@ -1333,7 +1334,10 @@ uint32_t max_cap_sep_comps() {
     return m && m < 16u ? m : 16u;
 }
 
-void link_program(ProgObj& p) {
+void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool own_fs);
+
+// Before a link or a load; returns whether the executables stay until it succeeds
+bool begin_link(ProgObj& p) {
     GlslState* st = S();
     state_changed(kSgAll);
     // A program in use keeps its executables until a relink succeeds (GL 2.1 section 2.15.3)
@@ -1345,6 +1349,17 @@ void link_program(ProgObj& p) {
         p.prg = sl::Program{};
     }
     p.linked = p.validated = false;
+    return keep;
+}
+
+// Program without shaders: fixed-function fallback
+void install_empty(ProgObj& p, bool keep) {
+    if (keep) release_link(p), p.exec = false, p.prg = sl::Program{};
+    p.linked = true, p.linked_retrievable = p.retrievable;
+}
+
+void link_program(ProgObj& p) {
+    const bool keep = begin_link(p);
     sl::Program np;
     const sl::Shader* vs = nullptr;
     const sl::Shader* fs = nullptr;
@@ -1362,9 +1377,7 @@ void link_program(ProgObj& p) {
     if (!nvs && !nfs && !ngs) {
         if (ctx().core) return set_log(p.log, "error: no shader objects are attached");
         // OpenGL 2.0 compatibility profile allows linking an empty program (fixed-function fallback).
-        if (keep) release_link(p), p.exec = false, p.prg = sl::Program{};
-        p.linked = true;
-        return;
+        return install_empty(p, keep);
     }
     sl::Shader ffv, fff, joined_gs;
     if (nvs > 1) {
@@ -1395,6 +1408,13 @@ void link_program(ProgObj& p) {
         p.log.append(np.log.data(), np.log.size());
         return;
     }
+    install_program(p, np, keep, nvs != 0, nfs != 0);
+}
+
+// Makes a linked program the executables of p
+void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool own_fs) {
+    GlslState* st = S();
+    const bool gs = np.has_gs;
     if (keep) release_link(p);
     p.exec = false;
     p.prg = static_cast<sl::Program&&>(np);
@@ -1430,8 +1450,8 @@ void link_program(ProgObj& p) {
         release_link(p);
         return set_log(p.log, "error: out of memory creating pipeline shaders");
     }
-    p.linked = p.exec = p.user_fs = true;
-    p.own_vs = nvs != 0, p.own_fs = nfs != 0;
+    p.linked = p.exec = p.user_fs = true, p.linked_retrievable = p.retrievable;
+    p.own_vs = own_vs, p.own_fs = own_fs;
     for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
         ++p.cb_gen[s];
         if (st->cur == &p) st->cb_owner[s] = nullptr;
@@ -5872,6 +5892,8 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_SHADER_COMPILER: *params = GL_TRUE; return true;
     case GL_NUM_SHADER_BINARY_FORMATS: *params = 0; return true;
     case GL_SHADER_BINARY_FORMATS: return true;
+    case GL_NUM_PROGRAM_BINARY_FORMATS: *params = 1; return true;
+    case GL_PROGRAM_BINARY_FORMATS: *params = GL_PROGRAM_BINARY_FORMAT_KRNL; return true;
     case GL_IMPLEMENTATION_COLOR_READ_FORMAT: case GL_IMPLEMENTATION_COLOR_READ_TYPE: {
         const abi::PipeFmt f = g.read_fbo ? g.rfb.color_fmt : kColorFmt;
         GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
@@ -6043,12 +6065,39 @@ void glDetachShader(GLuint prog, GLuint shader_name) {
     set_err(GL_INVALID_OPERATION);
 }
 
+namespace {
+
+// Active transform feedback records with the program
+bool feedback_uses(const ProgObj* p) {
+    const ProgObj* c = ctx().xfb.active ? S()->cur : nullptr;
+    return c && (c == p || c->join_src[0] == p || c->join_src[1] == p || c->join_src[2] == p);
+}
+
+// First byte of a program binary: the stages that are the application's own; 0 alone for a program without shaders
+constexpr uint8_t kBinVs = 1, kBinFs = 2, kBinExec = 4;
+
+// What else the compiler's output depends on: the capabilities of the pipe and the profile
+uint32_t binary_key() {
+    const auto* b = reinterpret_cast<const uint8_t*>(&ctx().pipe_caps);
+    uint32_t h = 0x811c9dc5u ^ static_cast<uint32_t>(ctx().core);
+    for (size_t i = 0; i < sizeof(abi::PipeCaps); ++i) h = (h ^ b[i]) * 0x01000193u;
+    return h;
+}
+
+bool program_binary(const ProgObj& p, Vec<uint8_t>& out) {
+    Vec<uint8_t> body;
+    if (p.exec && !sl::save(p.prg, binary_key(), body)) return false;
+    return out.push(static_cast<uint8_t>((p.own_vs ? kBinVs : 0) | (p.own_fs ? kBinFs : 0) | (p.exec ? kBinExec : 0))) &&
+           out.append(body.data(), body.size());
+}
+
+} // namespace
+
 void glLinkProgram(GLuint prog) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
-    const ProgObj* c = ctx().xfb.active ? S()->cur : nullptr;
-    if (c && (c == p || c->join_src[0] == p || c->join_src[1] == p || c->join_src[2] == p)) return set_err(GL_INVALID_OPERATION);
+    if (feedback_uses(p)) return set_err(GL_INVALID_OPERATION);
     link_program(*p);
 }
 
@@ -6109,6 +6158,13 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
     case GL_LINK_STATUS: *params = p->linked; break;
     case GL_VALIDATE_STATUS: *params = p->validated; break;
     case GL_PROGRAM_SEPARABLE: *params = p->separable; break;
+    case GL_PROGRAM_BINARY_RETRIEVABLE_HINT: *params = p->linked_retrievable; break;
+    case GL_PROGRAM_BINARY_LENGTH: {
+        Vec<uint8_t> bin;
+        if (p->linked && !program_binary(*p, bin)) return set_err(GL_OUT_OF_MEMORY);
+        *params = static_cast<GLint>(bin.size());
+        break;
+    }
     case GL_INFO_LOG_LENGTH: *params = log_len(p->log); break;
     case GL_ATTACHED_SHADERS: *params = static_cast<GLint>(p->attached.size()); break;
     case GL_ACTIVE_UNIFORMS: *params = p->linked ? static_cast<GLint>(g.active_uniforms) : 0; break;
@@ -6392,9 +6448,40 @@ void glProgramParameteri(GLuint prog, GLenum pname, GLint value) {
     if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
-    if (pname != GL_PROGRAM_SEPARABLE) return set_err(GL_INVALID_ENUM);
+    if (pname != GL_PROGRAM_SEPARABLE && pname != GL_PROGRAM_BINARY_RETRIEVABLE_HINT) return set_err(GL_INVALID_ENUM);
     if (value != GL_TRUE && value != GL_FALSE) return set_err(GL_INVALID_VALUE);
-    p->separable = value;
+    (pname == GL_PROGRAM_SEPARABLE ? p->separable : p->retrievable) = value;
+}
+
+void glGetProgramBinary(GLuint prog, GLsizei bufSize, GLsizei* length, GLenum* binaryFormat, GLvoid* binary) {
+    if (begin_reject()) return;
+    const ProgObj* p = program(prog);
+    if (!p) return;
+    if (bufSize < 0) return set_err(GL_INVALID_VALUE);
+    if (!p->linked) return set_err(GL_INVALID_OPERATION);
+    Vec<uint8_t> bin;
+    if (!program_binary(*p, bin)) return set_err(GL_OUT_OF_MEMORY);
+    if (bin.size() > static_cast<size_t>(bufSize)) return set_err(GL_INVALID_OPERATION);
+    if (binary) __builtin_memcpy(binary, bin.data(), bin.size());
+    if (binaryFormat) *binaryFormat = GL_PROGRAM_BINARY_FORMAT_KRNL;
+    if (length) *length = static_cast<GLsizei>(bin.size());
+}
+
+void glProgramBinary(GLuint prog, GLenum binaryFormat, const GLvoid* binary, GLsizei length) {
+    if (begin_reject()) return;
+    ProgObj* p = program(prog);
+    if (!p) return;
+    if (binaryFormat != GL_PROGRAM_BINARY_FORMAT_KRNL) return set_err(GL_INVALID_ENUM);
+    if (length < 0) return set_err(GL_INVALID_VALUE);
+    if (feedback_uses(p)) return set_err(GL_INVALID_OPERATION);
+    const bool keep = begin_link(*p);
+    const auto* b = static_cast<const uint8_t*>(binary);
+    if (b && length == 1 && !b[0] && !ctx().core) return install_empty(*p, keep);
+    sl::Program np;
+    if (!b || !length || !sl::load(b + 1, static_cast<size_t>(length) - 1u, binary_key(), np))
+        return set_log(p->log, "error: the program binary is damaged or from another implementation");
+    p->separable = np.separable;
+    install_program(*p, np, keep, b[0] & kBinVs, b[0] & kBinFs);
 }
 
 GLuint glCreateShaderProgramv(GLenum type, GLsizei count, const GLchar* const* strings) {

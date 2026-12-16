@@ -2852,6 +2852,15 @@ void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint inde
 GLint glGetProgramResourceLocation(GLuint program, GLenum programInterface, const GLchar *name);
 GLint glGetProgramResourceLocationIndex(GLuint program, GLenum programInterface, const GLchar *name);
 
+// GL_ARB_get_program_binary
+#define GL_PROGRAM_BINARY_RETRIEVABLE_HINT     0x8257
+#define GL_PROGRAM_BINARY_LENGTH               0x8741
+#define GL_NUM_PROGRAM_BINARY_FORMATS          0x87FE
+#define GL_PROGRAM_BINARY_FORMATS              0x87FF
+#define GL_PROGRAM_BINARY_FORMAT_KRNL          0x6B47 // the one format; experimental range, not registered with Khronos
+void glGetProgramBinary(GLuint program, GLsizei bufSize, GLsizei *length, GLenum *binaryFormat, GLvoid *binary);
+void glProgramBinary(GLuint program, GLenum binaryFormat, const GLvoid *binary, GLsizei length);
+
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 
