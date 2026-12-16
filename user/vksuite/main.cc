@@ -3307,9 +3307,13 @@ void test_compute_formats() {
         t[k] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     }
     t[kImages] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    CsPipe c = make_cs(kSpv_imgfmt_comp, sizeof(kSpv_imgfmt_comp), t, kImages + 1, 4);
-    Buf b = make_buffer(W * H * kImages * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    memset(b.map, 0xee, b.size);
+    CsPipe c = make_cs(kSpv_imgfmt_comp, sizeof(kSpv_imgfmt_comp), t, kImages + 1, 8);
+    // rows read back per dispatch: the buffer stays within maxStorageBufferRange
+    const uint32_t row_bytes = W * kImages * 16, max_rows = C.props.limits.maxStorageBufferRange / row_bytes;
+    const uint32_t rows = max_rows < H ? max_rows : H;
+    if (!check(rows > 0, "rows within maxStorageBufferRange")) return free_cs(c);
+    Buf b = make_buffer(rows * row_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto* out = static_cast<uint8_t*>(malloc(H * row_bytes));
     begin();
     for (uint32_t k = 0; k < kImages; ++k) {
         img[k] = make_image(fmts[k], W, H, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_TILING_OPTIMAL, 0, 1, k == 6 ? 3 : 1);
@@ -3318,12 +3322,23 @@ void test_compute_formats() {
     }
     cs_buffer(c, kImages, t[kImages], b, 0, VK_WHOLE_SIZE);
     bind_cs(c);
-    for (uint32_t pass = 0; pass < 2; ++pass) {
-        vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pass);
+    const uint32_t store[2] = {0, 0};
+    vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, store);
+    vkCmdDispatch(C.cmd, W / 8, H / 8, 1);
+    cs_memory_barrier();
+    submit();
+    for (uint32_t row0 = 0; row0 < H; row0 += rows) {
+        memset(b.map, 0xee, b.size);
+        begin();
+        bind_cs(c);
+        const uint32_t load[2] = {1, row0};
+        vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, load);
         vkCmdDispatch(C.cmd, W / 8, H / 8, 1);
         cs_memory_barrier();
+        submit();
+        const uint32_t n = H - row0 < rows ? H - row0 : rows;
+        memcpy(out + row0 * row_bytes, b.map, n * row_bytes);
     }
-    submit();
     const char* const what[kImages] = {"rgba32f", "rgba16f", "rgba8_snorm", "r32f", "rgba16i", "rgba8ui", "rgba32ui layers"};
     for (uint32_t k = 0; k < kImages; ++k) {
         bool good = true;
@@ -3334,12 +3349,13 @@ void test_compute_formats() {
             const uint32_t sn[4] = {x - 16, y - 16, 127, static_cast<uint32_t>(-127)};
             const void* want = k < 2 ? f : k == 2 ? static_cast<const void*>(sn) : k == 3 ? static_cast<const void*>(red) : u[k - 4];
             float got[4], wf[4];
-            memcpy(got, b.map + (i * kImages + k) * 16, 16), memcpy(wf, want, 16);
+            memcpy(got, out + (i * kImages + k) * 16, 16), memcpy(wf, want, 16);
             good &= k < 2 || k == 3 ? got[0] == wf[0] && got[1] == wf[1] && got[2] == wf[2] && got[3] == wf[3] : !memcmp(got, want, 16);
         }
         check(good, what[k]);
         free_image(img[k]);
     }
+    free(out);
     free_buffer(b);
     free_cs(c);
 }
