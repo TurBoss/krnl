@@ -2173,6 +2173,19 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_CURRENT_RASTER_DISTANCE:       return put(&g.raster_dist, 1);
     case GL_CURRENT_RASTER_INDEX:          return put(&g.raster_index, 1);
     case GL_CURRENT_INDEX:                 return put(&g.cur_index, 1);
+    case GL_CURRENT_COLOR: {
+        const float c[4] = {g.cur_r, g.cur_g, g.cur_b, g.cur_a};
+        return put(c, 4);
+    }
+    case GL_CURRENT_SECONDARY_COLOR: {
+        const float c[4] = {g.cur_sec_r, g.cur_sec_g, g.cur_sec_b, 1.0f};
+        return put(c, 4);
+    }
+    case GL_CURRENT_NORMAL: {
+        const float n[3] = {g.cur_nx, g.cur_ny, g.cur_nz};
+        return put(n, 3);
+    }
+    case GL_CURRENT_FOG_COORD:             return put(&g.cur_fog_coord, 1);
     case GL_INDEX_CLEAR_VALUE:             return put(&g.clear_index, 1);
     case GL_LINE_WIDTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE: {
         const float r[2] = {1.0f, g.glsl && g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width)
@@ -2282,7 +2295,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     if (const int n = get_float_state(pname, fs)) {
         // Colours map to the full integer range, other values round (GL 2.1 section 6.1.2).
         const bool color = pname == GL_CURRENT_RASTER_COLOR || pname == GL_FOG_COLOR || pname == GL_LIGHT_MODEL_AMBIENT ||
-                           pname == GL_ALPHA_TEST_REF || pname == GL_ACCUM_CLEAR_VALUE;
+                           pname == GL_ALPHA_TEST_REF || pname == GL_ACCUM_CLEAR_VALUE || pname == GL_CURRENT_COLOR ||
+                           pname == GL_CURRENT_SECONDARY_COLOR || pname == GL_CURRENT_NORMAL;
         for (int i = 0; i < n; ++i) {
             double v = color ? (4294967295.0 * fs[i] - 1.0) / 2.0 : fs[i];
             v = v < 0.0 ? v - 0.5 : v + 0.5;
