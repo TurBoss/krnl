@@ -608,7 +608,7 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
             }
         }
     }
-    uint8_t vmap[kLinkSlots];
+    uint8_t vmap[kLinkSlots] = {}; // the method words carry the padding bytes, as Mesa memsets them
     uint32_t vm = 0;
     if (gp && !gp_input_map(vs, *gp, vmap, vm)) return 0;
     if (!pb_) return m;
