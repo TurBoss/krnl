@@ -838,6 +838,30 @@ void cb_define(Device& d, Pb& pb, uint32_t s, uint32_t slot, uint64_t va, uint32
     pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), idx << 16 | (bytes & 0xffff));
 }
 
+void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spitch, uint32_t line_bytes, uint32_t lines);
+
+// The range goes into the driver's buffer of the slot, followed by zeros up to the next 256 bytes.
+bool cb_copy_padded(Device& d, uint32_t s, uint32_t slot, uint64_t src, uint32_t bytes) {
+    PipeCtx& c = ctx(d);
+    const uint32_t idx = cb_index(kHwStage[s], slot), first = (bytes + 3) / 4, end = ((bytes + 0xff) & ~0xffu) / 4;
+    const uint64_t va = d.accel->cb.va() + uint64_t{idx} * kCbBytes;
+    Pb pb(d, 2 + 19 + 2 + 4 + 2 + 2 + 1 + (end - first) + 2);
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mSerialize, 0); // draws reading the previous copy finish first
+    m2mf_rect(pb, va, bytes, src, bytes, bytes, 1);
+    pb.mthd(k3d, mSerialize, 0);
+    pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), idx << 16 | (end * 4 & 0xffff));
+    pb.mthd(k3d, mSetProgramCb, idx << 12 | slot << 8 | kHwProg[s] | 1);
+    pb.mthd(k3d, mCbAddr, first << 8 | idx);
+    pb.hdr(k3d, mCbData, end - first, true);
+    for (uint32_t i = first; i < end; ++i) pb.word(0);
+    pb.mthd(k3d, mCodeCbFlush, 0);
+    // the slot no longer holds inline constants; a later object or inline binding defines it again
+    c.cb_obj[s][slot] = va, c.cb_obj_bytes[s][slot] = 0, c.cb_bound[s][slot] = true;
+    c.cb_shadow[s][slot].clear();
+    return true;
+}
+
 bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* const* progs) {
     PipeCtx& c = ctx(d);
     bool objects = false;
@@ -861,6 +885,13 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
         for (uint32_t b = 1; b < kCbSlots; ++b) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
             const P::CBuf& cb = st.cb[s][b - 1];
+            if (cb.mem.size && (cb.bytes & 0xff) && cb.bytes <= kCbBytes) {
+                // CB_DEF counts 256-byte units: a range ending inside one reads from a zero-padded copy
+                writes_wait(d, d.scanout_vram + cb.mem.vram, cb.mem.size);
+                if (!cb_copy_padded(d, s, b, va_of(d, cb.mem.vram), cb.bytes)) return false;
+                objects = true;
+                continue;
+            }
             if (cb.mem.size) {
                 const uint64_t va = va_of(d, cb.mem.vram);
                 writes_wait(d, d.scanout_vram + cb.mem.vram, cb.mem.size);
@@ -1435,7 +1466,6 @@ bool copy_active(const Device& d, uint64_t vram, uint64_t bytes) {
 
 constexpr uint32_t kM2mfLines = 2047;
 constexpr uint32_t m2mf_words(uint32_t lines) { return 8 + 11 * ((lines + kM2mfLines - 1) / kM2mfLines); }
-void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spitch, uint32_t line_bytes, uint32_t lines);
 
 // Writes the GPU may still access go through the DMA staging and M2MF from this size instead of SIFC data; idle
 // ranges take CPU stores into BAR1 below kBar1Max, which need no copy, fence or ordering against 3D
