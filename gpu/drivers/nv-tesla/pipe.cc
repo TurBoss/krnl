@@ -2006,15 +2006,16 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
 }
 
 // Resolve (Mesa nv50_blit_3d with a multisampled source): the samples are a rectangle (w << sx) x (h << sy), so the
-// bilinear filter at the corner shared by the 2 or 4 samples of a pixel averages them. Integer formats take sample 0.
+// bilinear filter at the corner shared by the 2 or 4 samples of a pixel averages them. Integer formats and
+// multisampled destinations take sample 0 (as Mesa without per-sample shading).
 bool ms_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                 bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
     const P::FmtInfo &df = P::fmt_info(dst.fmt), &sf = P::fmt_info(src.fmt);
-    const bool integer = P::fmt_is_integer(src.fmt);
+    const bool integer = P::fmt_is_integer(src.fmt), nearest = integer || dst.samples > 1;
     MsShape ms;
     if (!ms_shape(src.samples, ms) || ms.sx > 1 || ms.sy > 1 || df.kind == P::kDepth || sf.kind == P::kDepth ||
-        df.srgb != sf.srgb || integer != P::fmt_is_integer(dst.fmt) || ms_vram(d, src) == ~0ull)
+        integer != P::fmt_is_integer(dst.fmt) || ms_vram(d, src) == ~0ull)
         return no(d, "resolve formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = blit_fp(d);
     if (!vp || !fp) return no(d, "blit programs");
@@ -2028,11 +2029,11 @@ bool ms_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
     tb.tex.width = src.width, tb.tex.height = src.height, tb.tex.depth = src.depth, tb.tex.samples = src.samples;
     tb.tex.first_layer = src.layer, tb.tex.driver_layout = true;
     tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
-    tb.samp.min = tb.samp.mag = integer ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear;
+    tb.samp.min = tb.samp.mag = nearest ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear;
     tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
-    // sample space = (source pixel centre) << s; integer formats move half a sample back onto sample 0
+    // sample space = (source pixel centre) << s; nearest sampling moves half a sample back onto sample 0
     const float kx = static_cast<float>(1u << ms.sx), ky = static_cast<float>(1u << ms.sy);
-    const float ax = integer ? 0.5f : 0.0f, ay = integer && ms.sy ? 0.5f : 0.0f;
+    const float ax = nearest ? 0.5f : 0.0f, ay = nearest && ms.sy ? 0.5f : 0.0f;
     const float fx = static_cast<float>(dr.x), fy = static_cast<float>(dr.y);
     const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
                          (mirror_x ? static_cast<float>(sr.x + sr.w) + fx : static_cast<float>(sr.x) - fx) * kx - ax,
@@ -2058,11 +2059,38 @@ bool ms_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, int64_t lo, int64_t
     return true;
 }
 
-// Region blits with multisampled surfaces: resolves, and single-sampled sources drawn into every sample
+// Multisampled to multisampled copy of one sample count and texel size: the 2D engine copies the sample rectangles
+// (Mesa nv50_resource_copy_region shifts the coordinates by ms_x / ms_y). Conversions and mirrors draw.
+bool ms_copy(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr, bool mx,
+             bool my) {
+    Device& d = dev(self);
+    MsShape ms;
+    const P::FmtInfo &df = P::fmt_info(dst.fmt), &sf = P::fmt_info(src.fmt);
+    const uint32_t fmt = sf.bytes <= 8 ? raw_2d_fmt(sf.bytes) : 0;
+    const uint64_t dv = ms_vram(d, dst), sv = ms_vram(d, src);
+    if (dst.samples != src.samples || !ms_shape(src.samples, ms) || dv == ~0ull || sv == ~0ull || df.kind == P::kDepth ||
+        sf.kind == P::kDepth)
+        return no(d, "multisampled to multisampled blit dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
+    if (dst.fmt != src.fmt || !fmt || mx || my) return ms_resolve(self, dst, dr, src, sr, mx, my);
+    const uint64_t dva = ms_va(d, dst), sva = ms_va(d, src);
+    if (!dva || !sva) return no(d, "multisampled view");
+    batch_flush(d);
+    const Surf2d ds{dva, 0, dst.width << ms.sx, dst.height << ms.sy, true, fmt};
+    const Surf2d ss{sva, 0, src.width << ms.sx, src.height << ms.sy, true, fmt};
+    Pb pb(d, kCopyWords);
+    if (!pb.ok()) return no(d, "push buffer");
+    copy_rect(pb, ds, ss, dr.x << ms.sx, dr.y << ms.sy, sr.x << ms.sx, sr.y << ms.sy, dr.w << ms.sx, dr.h << ms.sy);
+    busy_add(d, sv, ms_layer_bytes(src.fmt, src.width, src.height, ms), false);
+    busy_add(d, dv, ms_layer_bytes(dst.fmt, dst.width, dst.height, ms), true);
+    ctx(d).mem_dirty = true;
+    return true;
+}
+
+// Region blits with multisampled surfaces: resolves, copies between multisampled surfaces and single-sampled sources
+// drawn into every sample
 bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     Device& d = dev(self);
     if (b.mask != abi::kPipeBlitColor) return no(d, "multisampled depth or stencil blit");
-    if (dst.samples > 1 && src.samples > 1) return no(d, "multisampled to multisampled blit");
     P::Rect dr, sr;
     bool mx, my;
     const int64_t cx1 = int64_t{b.clip.x} + b.clip.w < dst.width ? int64_t{b.clip.x} + b.clip.w : dst.width;
@@ -2072,6 +2100,7 @@ bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, c
         return no(d, "multisampled blit rectangles");
     if (!dr.w || !dr.h) return true;
     sr.w = dr.w, sr.h = dr.h;
+    if (dst.samples > 1 && src.samples > 1) return ms_copy(self, dst, dr, src, sr, mx, my);
     if (src.samples > 1) return ms_resolve(self, dst, dr, src, sr, mx, my);
     return blit_3d(self, dst, dr, src, sr, abi::PipeFilter::kNearest, mx, my);
 }
