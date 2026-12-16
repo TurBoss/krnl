@@ -10,7 +10,8 @@ bool xfb_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatS
 
 uint32_t* query_slot(GLenum target) {
     GlContext& g = ctx();
-    if (target == GL_SAMPLES_PASSED) return &g.active_query;
+    const uint32_t t = query_target(target);
+    if (t != kNoQueryTarget) return &g.active_query[t];
     if (!xfb_ok()) return nullptr;
     return target == GL_PRIMITIVES_GENERATED ? &g.xfb.query[0]
          : target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? &g.xfb.query[1] : nullptr;

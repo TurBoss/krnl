@@ -565,7 +565,7 @@ uint32_t fb_read_zs(const GlContext& g) { return g.read_fbo ? g.rfb.zs : g.z_bo;
 bool fb_read_alpha(const GlContext& g) {
     if (g.read_fbo) return g.rfb.color_base == GL_RGBA || g.rfb.color_base == GL_LUMINANCE_ALPHA ||
                            g.rfb.color_base == GL_ALPHA;
-    return true;
+    return !g.win_rgb;
 }
 
 void fb_color_write() {
@@ -792,7 +792,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
         // Window-system framebuffer (GL 3.0 section 6.1.13)
         if (attachment == GL_FRONT || attachment == GL_BACK || attachment == GL_FRONT_LEFT ||
             attachment == GL_BACK_LEFT) {
-            type = GL_FRAMEBUFFER_DEFAULT, base = fb_read_alpha(g) ? GL_RGBA : GL_RGB;
+            type = GL_FRAMEBUFFER_DEFAULT, base = window_base(g);
         } else if (attachment == GL_DEPTH || attachment == GL_STENCIL) {
             const bool has = attachment == GL_DEPTH ? g.z_bo != 0u : g.z_bo && (g.z_is_24s8 || g.glsl);
             type = has ? GL_FRAMEBUFFER_DEFAULT : GL_NONE;

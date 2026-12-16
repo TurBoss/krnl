@@ -1102,6 +1102,12 @@ bool glCreateContext() {
 
 GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreateWindowContext(double_buffer, 0, 0); }
 
+namespace {
+bool g_win_alpha = true;
+} // namespace
+
+void glWindowAlpha(GLboolean alpha) { g_win_alpha = alpha != GL_FALSE; }
+
 GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei win_h) {
     for (size_t i = 0u; i < sizeof(GlContext); ++i) g_gl_storage[i] = 0u;
     if (g_dlists) {
@@ -1278,6 +1284,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
+    // The pipe keeps alpha out of draws and blending; the fixed-function paths always have it
+    g.win_rgb = !g_win_alpha && g.glsl;
     g.point_size_max = max_point_size();
     return true;
 }
@@ -2597,7 +2605,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         if (type != GL_NONE) glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, att, q, params);
     } else if (pname == GL_RED_BITS || pname == GL_GREEN_BITS ||
                pname == GL_BLUE_BITS || pname == GL_ALPHA_BITS) {
-        params[0] = 8;
+        params[0] = pname == GL_ALPHA_BITS && g.win_rgb ? 0 : 8;
     } else if (pname == GL_DEPTH_BITS) {
         params[0] = (g.z_is_24s8 || g.glsl) ? 24 : 16;
     } else if (pname == GL_STENCIL_BITS) {
@@ -3182,7 +3190,7 @@ void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
     const uint32_t* cur = query_slot(target);
     if (!cur) return set_err(GL_INVALID_ENUM);
     if (pname != GL_QUERY_COUNTER_BITS && pname != GL_CURRENT_QUERY) return set_err(GL_INVALID_ENUM);
-    if (params) *params = static_cast<GLint>(pname == GL_CURRENT_QUERY ? *cur : target == GL_SAMPLES_PASSED ? query_counter_bits() : 32u);
+    if (params) *params = static_cast<GLint>(pname == GL_CURRENT_QUERY ? *cur : query_bits(target));
 }
 
 // Raster position (GL 2.1 section 2.13): the point through the vertex stage drawing would use; the
@@ -5712,34 +5720,33 @@ void glGetBufferPointerv(GLenum target, GLenum pname, GLvoid** params) {
     if (bp) *params = bp->mapped && bp->ptr ? bp->ptr + bp->map_off : nullptr;
 }
 
-bool glint::query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t flags) {
+bool glint::query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type, uint32_t flags) {
     const bool begin = op == abi::GpuCmdOp::kPipeQueryBegin;
     cs_reserve(begin ? 16u : 8u);
     cs_push(abi::gpu_cmd_hdr(op, begin ? 4u : 2u));
     cs_push(id);
-    if (begin) cs_push(static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed)), cs_push(flags);
+    if (begin) cs_push(type), cs_push(flags);
     return true;
 }
 
 void glint::query_pause(bool pause) {
     GlContext& g = ctx();
-    const GlQuery* q = find_query(g, g.active_query);
+    const uint32_t id = g.active_query[kQuerySamples];
+    const GlQuery* q = find_query(g, id);
     if (!q || !q->on_server) return;
-    if (pause) query_cmd(abi::GpuCmdOp::kPipeQueryEnd, g.active_query);
-    else query_cmd(abi::GpuCmdOp::kPipeQueryBegin, g.active_query, abi::kPipeQueryResume);
+    if (pause) query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
+    else query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, kQuerySamples, abi::kPipeQueryResume);
 }
 
-// Query objects (GL 2.1 section 4.1.7): names from GenQueries become objects at their first BeginQuery.
-static void end_query(GlContext& g, GlQuery& q) {
+// Query objects (GL 2.1 section 4.1.7, EXT_timer_query): names from GenQueries become objects at their first
+// BeginQuery, which fixes their target.
+static void end_query(GlQuery& q) {
     flush_tris();
+    uint32_t& id = *query_slot(q.target);
     q.active = false;
-    if (q.target != GL_SAMPLES_PASSED) {
-        q.result = xfb_count(q.target) - q.result;
-        *query_slot(q.target) = 0u;
-        return;
-    }
-    q.pending = q.on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, g.active_query);
-    g.active_query = 0u;
+    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result;
+    else q.pending = q.on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
+    id = 0u;
 }
 
 void glGenQueries(GLsizei n, GLuint* ids) {
@@ -5766,7 +5773,7 @@ void glDeleteQueries(GLsizei n, const GLuint* ids) {
     for (GLsizei i = 0; i < n; ++i) {
         GlQuery* q = find_query(g, ids[i]);
         if (!q || !q->allocated) continue;
-        if (q->active) end_query(g, *q); // the name becomes unused at once
+        if (q->active) end_query(*q); // the name becomes unused at once
         if (q->on_server) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, ids[i]);
         *q = GlQuery{};
     }
@@ -5784,18 +5791,19 @@ void glBeginQuery(GLenum target, GLuint id) {
     GlContext& g = ctx();
     uint32_t* cur = query_slot(target);
     if (!cur) return set_err(GL_INVALID_ENUM);
-    const GlQuery* old = find_query(g, id);
-    if (id == 0u || *cur || id == g.cond_query || (old && old->created && (old->active || old->target != target)))
-        return set_err(GL_INVALID_OPERATION);
+    if (id == 0u || *cur || id == g.cond_query) return set_err(GL_INVALID_OPERATION);
     // Names never generated are accepted (compatibility profile)
     if (id > g.queries.count && !g.queries.resize(id)) return set_err(GL_OUT_OF_MEMORY);
-    flush_tris(); // earlier geometry is not counted
     GlQuery& q = g.queries[id - 1u];
+    // An object keeps its target; one active as another target cannot begin again
+    if (q.active || (q.created && q.target != target)) return set_err(GL_INVALID_OPERATION);
+    flush_tris(); // earlier geometry is not counted
     q.allocated = q.created = q.active = true;
     q.pending = false, q.result = 0u, q.target = target;
     *cur = id;
-    if (target != GL_SAMPLES_PASSED) q.result = xfb_count(target); // counted on the CPU, the difference is the result
-    else if (query_counter_bits()) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id);
+    const uint32_t t = query_target(target);
+    if (t == kNoQueryTarget) q.result = xfb_count(target); // counted on the CPU, the difference is the result
+    else if (query_bits(target)) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, t);
 }
 
 void glEndQuery(GLenum target) {
@@ -5805,7 +5813,7 @@ void glEndQuery(GLenum target) {
     if (!cur) return set_err(GL_INVALID_ENUM);
     GlQuery* q = find_query(g, *cur);
     if (!q) return set_err(GL_INVALID_OPERATION);
-    end_query(g, *q);
+    end_query(*q);
 }
 
 namespace {
@@ -5872,6 +5880,16 @@ void glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params) {
 void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) {
     uint64_t v;
     if (query_value(id, pname, v) && params) *params = static_cast<GLuint>(v > 0xffffffffu ? 0xffffffffu : v);
+}
+
+void glGetQueryObjecti64vEXT(GLuint id, GLenum pname, GLint64EXT* params) {
+    uint64_t v;
+    if (query_value(id, pname, v) && params) *params = static_cast<GLint64EXT>(v > 0x7fffffffffffffffu ? 0x7fffffffffffffffu : v);
+}
+
+void glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params) {
+    uint64_t v;
+    if (query_value(id, pname, v) && params) *params = v;
 }
 
 void glPolygonOffset(GLfloat factor, GLfloat units) {
@@ -6334,7 +6352,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const uint32_t col_bo = fb_read_color(g);
     const uint32_t target = (depth || stencil) ? zs : (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = fb_read_alpha(g);
-    const GLenum base = g.read_fbo ? g.rfb.color_base : GL_RGBA;
+    const GLenum base = g.read_fbo ? g.rfb.color_base : window_base(g);
     const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
     // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched
     // Clip [x, x+width) x [y, y+height) against the framebuffer: the window of the default one
@@ -6740,6 +6758,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glGetQueryObjectivARB, glGetQueryObjectiv),
         GL_PROC(glGetQueryObjectuiv),
         GL_PROC_ALIAS(glGetQueryObjectuivARB, glGetQueryObjectuiv),
+        GL_PROC(glGetQueryObjecti64vEXT),
+        GL_PROC(glGetQueryObjectui64vEXT),
         GL_PROC(glGetString),
         GL_PROC(glGetStringi),
         GL_PROC(glGetTexParameterfv),

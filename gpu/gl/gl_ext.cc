@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer };
 
 struct Ext {
     const char* name;
@@ -109,6 +109,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_texture_shared_exponent", kPackedFloat},
     {"GL_EXT_texture_snorm", kNormWide},
     {"GL_EXT_texture_swizzle", kGlsl},
+    {"GL_EXT_timer_query", kTimer},
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_texture_rectangle", kGlsl},
@@ -123,6 +124,7 @@ bool has(Need n) {
     switch (n) {
     case kCube: return max_cube_size() != 0u;
     case kQuery: return query_counter_bits() != 0u;
+    case kTimer: return query_timer_bits() != 0u;
     case kNpot: return f & abi::kPipeFeatNpot;
     case kShadow: return f & abi::kPipeFeatShadow;
     case kTex3d: return f & abi::kPipeFeatTex3d;

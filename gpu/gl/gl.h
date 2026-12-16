@@ -49,6 +49,8 @@ typedef void      GLvoid;
 typedef char      GLchar;
 typedef ptrdiff_t GLintptr;
 typedef ptrdiff_t GLsizeiptr;
+typedef int64_t   GLint64EXT;
+typedef uint64_t  GLuint64EXT;
 
 #define GL_FALSE 0u
 #define GL_TRUE  1u
@@ -419,6 +421,7 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_LOGIC_OP_MODE              0x0BF0u
 #define GL_QUERY_RESULT               0x8866u
 #define GL_QUERY_RESULT_AVAILABLE     0x8867u
+#define GL_TIME_ELAPSED_EXT           0x88BFu
 #define GL_SRC0_RGB                   0x8580u
 #define GL_SRC1_RGB                   0x8581u
 #define GL_SRC2_RGB                   0x8582u
@@ -434,6 +437,8 @@ typedef ptrdiff_t GLsizeiptr;
 GLboolean   glCreateContextWithBuffering(GLboolean double_buffer);
 // Window of width x height pixels at the top left of the screen; 0 takes the screen size
 GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsizei height);
+// Before glCreateWindowContext: GL_FALSE asks for window colour buffers without alpha bits (default GL_TRUE)
+void        glWindowAlpha(GLboolean alpha);
 uint32_t    glGetSubmissionCount(void); // Successful DRM command streams since context creation
 #ifdef __cplusplus
 bool        glCreateContext(void);
@@ -689,6 +694,8 @@ void      glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bu
 void      glEndConditionalRender(void);
 void      glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params);
 void      glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params);
+void      glGetQueryObjecti64vEXT(GLuint id, GLenum pname, GLint64EXT* params);
+void      glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params);
 
 // Vertex arrays & indexed draws (standard GL 1.1 signatures)
 void glEnableClientState(GLenum array);

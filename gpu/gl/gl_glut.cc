@@ -43,6 +43,7 @@ void glutInitDisplayMode(unsigned int mode) {
 int glutCreateWindow(const char* /*title*/) {
     if (!g_glut.ctx_open) {
         const bool dbl = (g_glut.mode & GLUT_DOUBLE) != 0u;
+        glWindowAlpha((g_glut.mode & GLUT_ALPHA) != 0u ? GL_TRUE : GL_FALSE);
         if (!glCreateWindowContext(dbl, g_glut.req_w, g_glut.req_h)) return 0;
         g_glut.ctx_open = true;
     }

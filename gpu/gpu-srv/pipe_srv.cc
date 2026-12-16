@@ -141,12 +141,13 @@ struct TexBind {
     uint8_t swizzle[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
 };
 
-// Result = driver intervals (hw) + draws run in software (sw).
+// Result = driver intervals (hw) + draws run in software or CPU-clock intervals (sw).
 struct QueryObj {
     uint32_t id = 0;
     abi::PipeQueryType type = abi::PipeQueryType::kSamplesPassed;
     pipe::Query* hw = nullptr;
     uint64_t sw = 0;
+    uint64_t t0 = 0; // kTimeElapsed without a driver timer: CPU clock at begin
     bool active = false;
 };
 
@@ -185,7 +186,8 @@ struct PipeClient {
     Vec<uint8_t> cb_data[pipe::kStages][pipe::kMaxCbufs];
     TexBind tex[pipe::kStages][pipe::kMaxUnits];
     Vec<QueryObj*> queries;
-    QueryObj* samples_q = nullptr; // active kSamplesPassed query
+    QueryObj* active_q[abi::kPipeQueryTypes] = {}; // active query per abi::PipeQueryType
+    QueryObj* samples_q() const { return active_q[static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed)]; }
 };
 
 PipeClient* pipe_client_create() { return make<PipeClient>(); }
@@ -256,7 +258,7 @@ QueryObj* find_query(PipeClient& pc, uint32_t id) {
 
 // Opens the driver interval of the client's samples query for a hardware draw; other intervals close first.
 void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
-    QueryObj* q = pc.samples_q;
+    QueryObj* q = pc.samples_q();
     if (g_open && g_open != q) query_close(dev);
     if (q && !pc.sw_draw && g_open != q && hw_queries(dev)) {
         reason_clear(dev);
@@ -364,7 +366,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     ShaderObj* fs = pc.fs_id ? find_shader(pc, pc.fs_id) : nullptr;
     if (!vs || (pc.fs_id && !fs)) return abi::kErrInval;
     // Without driver queries, draws of an active samples query are counted in software.
-    const bool sw_query = pc.samples_q && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev);
+    const bool sw_query = pc.samples_q() && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev);
     // Driver programs when every bound shader has one, otherwise the software programs.
     pc.sw_draw = force_sw || sw_query || !hw_mode(dev) || !vs->hw || (fs && !fs->hw);
     if (!force_sw)
@@ -880,12 +882,30 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
             dev->hw_sync_front(dev, static_cast<uint32_t>(cv.vram), 0u, 0u, dev->width, dev->height);
         }
     }
-    uint64_t* samples = pc.samples_q ? &pc.samples_q->sw : nullptr;
+    uint64_t* samples = pc.samples_q() ? &pc.samples_q()->sw : nullptr;
     return g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
 }
 
+// Time queries: a driver timer brackets the GPU work, otherwise the CPU clock after the GPU idles.
+bool timer_begin(fb::FbDev* dev, QueryObj& q) {
+    if (hw_mode(dev) && hw_queries(dev) && (q.hw || (q.hw = dev->pipe_query_create(dev, q.type))))
+        return dev->pipe_query_begin(dev, q.hw);
+    if (hw_mode(dev) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    q.t0 = host_now_ns();
+    return true;
+}
+
+void timer_end(fb::FbDev* dev, QueryObj& q) {
+    if (q.hw) {
+        if (hw_queries(dev)) dev->pipe_query_end(dev, q.hw);
+        return;
+    }
+    if (hw_mode(dev) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    q.sw += host_now_ns() - q.t0;
+}
+
 int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, uint32_t flags) {
-    if (!id || type > static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed) || pc.samples_q) return abi::kErrInval;
+    if (!id || type >= abi::kPipeQueryTypes || pc.active_q[type]) return abi::kErrInval;
     QueryObj* q = find_query(pc, id);
     if (q && q->active) return abi::kErrInval;
     if (!q) {
@@ -895,24 +915,30 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, 
     }
     const auto t = static_cast<abi::PipeQueryType>(type);
     if (!(flags & abi::kPipeQueryResume) || q->type != t) query_reset(dev, *q);
-    q->type = t, q->active = true;
-    pc.samples_q = q;
+    q->type = t;
+    if (t == abi::PipeQueryType::kTimeElapsed && !timer_begin(dev, *q)) return abi::kErrNotImpl;
+    q->active = true;
+    pc.active_q[type] = q;
     return 0;
 }
 
 int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     QueryObj* q = find_query(pc, id);
     if (!q || !q->active) return abi::kErrInval;
-    // A query without draws still completes after the work before it
-    if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);
-    if (g_open == q) query_close(dev);
+    if (q->type == abi::PipeQueryType::kTimeElapsed) {
+        timer_end(dev, *q);
+    } else {
+        // A query without draws still completes after the work before it
+        if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);
+        if (g_open == q) query_close(dev);
+    }
     q->active = false;
-    if (pc.samples_q == q) pc.samples_q = nullptr;
+    pc.active_q[static_cast<uint32_t>(q->type)] = nullptr;
     return 0;
 }
 
 void query_free(fb::FbDev* dev, PipeClient& pc, QueryObj* q) {
-    if (pc.samples_q == q) pc.samples_q = nullptr;
+    if (q->active) pc.active_q[static_cast<uint32_t>(q->type)] = nullptr;
     query_reset(dev, *q);
     destroy(q);
 }
@@ -956,11 +982,13 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c) {
         c.features |= abi::kPipeFeatHw | (sw_fallback(dev) ? abi::kPipeFeatFallback : 0u);
         c.hw_level = c.level;
         if (!hw_queries(dev)) c.samples_bits = sw_fallback(dev) ? 64 : 0;
+        if (!hw_queries(dev) || !c.timer_bits) c.timer_bits = 64; // the CPU clock without a driver timer
     } else {
         if (g_sw_backend.caps) g_sw_backend.caps(c);
         c.features &= ~(abi::kPipeFeatHw | abi::kPipeFeatFallback);
         c.hw_level = static_cast<uint32_t>(dev->hw_3d_accel ? abi::PipeLevel::kFixed : abi::PipeLevel::kNone);
         c.samples_bits = g_sw_backend.draw ? 64 : 0;
+        c.timer_bits = 64; // the CPU clock
     }
     c.size = sizeof(c);
 }

@@ -40,6 +40,9 @@ struct SwBackend {
 };
 extern const SwBackend g_sw_backend;
 
+// Monotonic CPU clock in nanoseconds for kTimeElapsed queries without a driver timer (gpu-srv: /dev/time)
+uint64_t host_now_ns();
+
 // Capabilities of the backend executing the pipe commands on this device.
 void pipe_caps(fb::FbDev* dev, abi::PipeCaps& caps);
 

@@ -705,11 +705,12 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint8_t   clip_plane_mask;
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
-    uint32_t  active_query;
+    uint32_t  active_query[abi::kPipeQueryTypes]; // per target: GL_SAMPLES_PASSED, GL_TIME_ELAPSED_EXT
     GlXfb     xfb;
     GlUbo             ubo;
     uint32_t  cond_query;   // query of the conditional rendering in progress
     bool      cond_discard; // its result discards rendering commands
+    bool      win_rgb; // window colour buffers without alpha bits: alpha reads as 1 and is not written
     uint32_t  sc_x, sc_y, sc_w, sc_h;
     bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty, stencil_dirty;
     CullMode  cull_mode;
@@ -974,8 +975,27 @@ inline uint32_t query_counter_bits() {
     const uint32_t b = g.glsl ? g.pipe_caps.samples_bits : 0u;
     return b < 32u ? b : 32u; // results are read as 32-bit values
 }
-// Queues a pipe query command for query name id (kPipeQueryBegin: GL_SAMPLES_PASSED, flags)
-bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t flags = 0u);
+// GL_QUERY_COUNTER_BITS of GL_TIME_ELAPSED_EXT: 0 without EXT_timer_query
+inline uint32_t query_timer_bits() {
+    const GlContext& g = ctx();
+    const uint32_t b = g.glsl ? g.pipe_caps.timer_bits : 0u;
+    return b < 64u ? b : 64u;
+}
+constexpr uint32_t kQuerySamples = static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed);
+constexpr uint32_t kQueryTime    = static_cast<uint32_t>(abi::PipeQueryType::kTimeElapsed);
+constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
+// Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
+inline uint32_t query_target(GLenum target) {
+    if (target == GL_SAMPLES_PASSED) return kQuerySamples;
+    return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : kNoQueryTarget;
+}
+// GL_QUERY_COUNTER_BITS of a target; primitives are counted by libGL
+inline uint32_t query_bits(GLenum target) {
+    const uint32_t t = query_target(target);
+    return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
+}
+// Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
+bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
 // Internal passes (stencil image bit planes) are excluded from the active query
 void query_pause(bool pause);
 
@@ -1209,6 +1229,8 @@ inline uint32_t window_draw_bos(const GlContext& g, uint32_t out[kMaxDrawBuffers
     if (both && front != back && n <= 1u) out[1] = front, n = 2u;
     return n;
 }
+// Base format of the window colour buffers
+inline GLenum window_base(const GlContext& g) { return g.win_rgb ? GL_RGB : GL_RGBA; }
 // First drawn window buffer, or the draw framebuffer's colour target
 inline uint32_t active_color_bo(const GlContext& g) {
     if (g.bound_fbo) return g.dfb.target;

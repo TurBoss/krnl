@@ -1480,8 +1480,13 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
     if (dr.w > kMaxDim || dr.h > kMaxDim) return no(d, "blit size");
     if (!blit_formats(dst.fmt, src.fmt, dfmt, sfmt)) return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-    batch_flush(d);
     const uint32_t sb = P::fmt_info(src.fmt).bytes, db = P::fmt_info(dst.fmt).bytes;
+    // 16-byte texels copy as four 4-byte texels each (mip_chain); scaled or mirrored blits of them are refused
+    const uint32_t k = sb == 16 ? 4u : 1u;
+    if (k > 1 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim))
+        return no(d, "scaled or mirrored 16-byte blit");
+    if (k > 1) dfmt = sfmt = kFmtBgra8;
+    batch_flush(d);
     const uint32_t spitch = (sr.w * sb + 63) & ~63u, dpitch = (dr.w * db + 63) & ~63u;
     const uint64_t soff = 0, doff = (uint64_t{spitch} * sr.h + 0xff) & ~uint64_t{0xff};
     Surf2d dv, sv;
@@ -1490,15 +1495,17 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (svk == View::kFail || dvk == View::kFail) return no(d, "blit surface view");
     if ((svk == View::kStaged || dvk == View::kStaged) && !stage_reserve(d, c, doff + uint64_t{dpitch} * dr.h))
         return no(d, "blit staging memory");
+    if (k > 1 && ((sv.w *= k) > kMaxDim || (dv.w *= k) > kMaxDim)) return no(d, "blit size");
     const uint64_t dkey = d.scanout_vram + dst.mem.vram, skey = d.scanout_vram + src.mem.vram;
     const uint64_t stage_va = kVmBase + c.stage.vram;
     P::Rect s2 = sr, d2 = dr;
-    if (svk == View::kStaged) sv = {stage_va + soff, spitch, sr.w, sr.h, false, sfmt}, s2.x = s2.y = 0;
-    if (dvk == View::kStaged) dv = {stage_va + doff, dpitch, dr.w, dr.h, false, dfmt}, d2.x = d2.y = 0;
+    if (svk == View::kStaged) sv = {stage_va + soff, spitch, sr.w * k, sr.h, false, sfmt}, s2.x = s2.y = 0;
+    if (dvk == View::kStaged) dv = {stage_va + doff, dpitch, dr.w * k, dr.h, false, dfmt}, d2.x = d2.y = 0;
+    s2.x *= k, s2.w *= k, d2.x *= k, d2.w *= k;
     // A pitch destination changes behind its clean copies and the padded and mip copies of textures
     if (!dcs && dst.pitch) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
     nv::g80::BlitSpan xs[2], ys[2];
-    const uint32_t nx = nv::g80::blit_axis(d2.x, dr.w, s2.x, sr.w, mirror_x, xs), ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
+    const uint32_t nx = nv::g80::blit_axis(d2.x, d2.w, s2.x, s2.w, mirror_x, xs), ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
     Pb pb(d, 2 * kSurf2dWords + 6 * 2 + 2 + 4 * 13 + m2mf_words(sr.h) + m2mf_words(dr.h));
     if (!pb.ok()) return no(d, "push buffer");
@@ -1552,18 +1559,38 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.point_size_gran = c.line_width_gran = fu(0.1f);
     c.samples_bits = 32; // per report; intervals sum in 64 bits
     c.max_texel_buffer = kTexelBufferMax;
+    c.timer_bits = 64;
 }
 
-// ---- occlusion queries (Mesa nv50_query_hw.c) ----
-// One interval: COUNTER_RESET at begin, a SAMPLECNT report (QUERY_GET 0x0100f002) at end, which the CPU
+// ---- occlusion and timer queries (Mesa nv50_query_hw.c) ----
+// Occlusion interval: COUNTER_RESET at begin, a SAMPLECNT report (QUERY_GET 0x0100f002) at end, which the CPU
 // sees complete once the slot's first word holds the sequence. gpu-srv keeps one interval open at a time.
+// Timer interval: a long report {sequence, 0, 64-bit PTIMER nanoseconds} (QUERY_GET 0x00005002) at begin and at
+// end, the result is their difference (PIPE_QUERY_TIME_ELAPSED).
 
 struct HwQuery {
-    gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding
-    QSlot open{};
+    gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding; timer: begin and end slot pairs
+    QSlot open{};         // occlusion: the end report's slot; timer: the begin report's slot
     bool active = false;
+    bool timer = false;
     uint64_t total = 0;
 };
+
+constexpr uint32_t kQueryGetSamples = 0x0100f002u; // WRITE_UNK2 | UNIT_CROP | SAMPLECNT
+constexpr uint32_t kQueryGetTime    = 0x00005002u; // long report with the timestamp
+
+uint64_t report_time(Device& d, const QSlot& s) {
+    volatile uint32_t* p = d.cpu32(s.vram);
+    return abi::le32_to_cpu(p[2]) | uint64_t{abi::le32_to_cpu(p[3])} << 32;
+}
+
+bool query_get(Device& d, const QSlot& s, uint32_t get) {
+    Pb pb(d, 5);
+    if (!pb.ok()) return false;
+    const uint64_t va = kVmBase + s.vram;
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), s.seq, get);
+    return true;
+}
 
 HwQuery* hwq(P::Query* q) { return reinterpret_cast<HwQuery*>(q); }
 
@@ -1602,8 +1629,10 @@ bool slot_alloc(Device& d, PipeCtx& c, QSlot& s) {
 }
 
 P::Query* query_create(FbDev*, abi::PipeQueryType type) {
-    if (type != abi::PipeQueryType::kSamplesPassed) return nullptr;
-    return reinterpret_cast<P::Query*>(gpu::make<HwQuery>());
+    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kTimeElapsed) return nullptr;
+    HwQuery* h = gpu::make<HwQuery>();
+    if (h) h->timer = type == abi::PipeQueryType::kTimeElapsed;
+    return reinterpret_cast<P::Query*>(h);
 }
 
 void query_destroy(FbDev* self, P::Query* q) {
@@ -1613,7 +1642,8 @@ void query_destroy(FbDev* self, P::Query* q) {
     if (!d.chan.lost && d.accel && d.accel->pipe) {
         PipeCtx& c = ctx(d);
         for (const QSlot& s : h->pend) (void)c.qorphans.push(s);
-        if (h->active) (void)c.qfree.push(h->open.vram); // no report was requested
+        if (h->active && h->timer) (void)c.qorphans.push(h->open);
+        else if (h->active) (void)c.qfree.push(h->open.vram); // no report was requested
     }
     gpu::destroy(h);
 }
@@ -1622,8 +1652,13 @@ bool query_begin(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
-    if (h->active || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
+    if (h->active || !h->pend.reserve(h->pend.size() + 2) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
     batch_flush(d);
+    if (h->timer) {
+        if (!query_get(d, h->open, kQueryGetTime)) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
+        h->active = true;
+        return true;
+    }
     Pb pb(d, 2);
     if (!pb.ok()) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
     pb.mthd(k3d, mCounterReset, 1); // COUNTER_RESET_SAMPLECNT
@@ -1637,10 +1672,18 @@ bool query_end(FbDev* self, P::Query* q) {
     HwQuery* h = hwq(q);
     if (!h->active) return false;
     batch_flush(d);
+    if (h->timer) {
+        QSlot end{};
+        if (!slot_alloc(d, c, end)) return false;
+        if (!query_get(d, end, kQueryGetTime)) return (void)c.qfree.push(end.vram), false;
+        h->active = false;
+        (void)h->pend.push(h->open), (void)h->pend.push(end); // reserved at begin
+        return true;
+    }
     Pb pb(d, 7);
     if (!pb.ok()) return false;
     const uint64_t va = kVmBase + h->open.vram;
-    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), h->open.seq, 0x0100f002u); // WRITE_UNK2 | UNIT_CROP | SAMPLECNT
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), h->open.seq, kQueryGetSamples);
     samplecnt(pb, c, false);
     h->active = false;
     (void)h->pend.push(h->open); // reserved at begin
@@ -1652,8 +1695,20 @@ bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
     auto collect = [&] {
-        uint32_t n;
-        for (size_t i = 0; i < h->pend.size();) {
+        uint32_t n, m;
+        for (size_t i = 0; h->timer && i + 1 < h->pend.size();) {
+            if (!report_done(d, h->pend[i], n) || !report_done(d, h->pend[i + 1], m)) {
+                i += 2;
+                continue;
+            }
+            h->total += report_time(d, h->pend[i + 1]) - report_time(d, h->pend[i]);
+            (void)c.qfree.push(h->pend[i].vram), (void)c.qfree.push(h->pend[i + 1].vram);
+            // the last pair moves into the gap, keeping begin and end adjacent
+            const size_t last = h->pend.size() - 2;
+            h->pend[i] = h->pend[last], h->pend[i + 1] = h->pend[last + 1];
+            h->pend.pop(), h->pend.pop();
+        }
+        for (size_t i = 0; !h->timer && i < h->pend.size();) {
             if (!report_done(d, h->pend[i], n)) {
                 ++i;
                 continue;
@@ -1668,7 +1723,7 @@ bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     if (!collect()) {
         if (!wait) return push_kick(d), false;
         if (!fence_wait(d, fence_emit(d))) return false;
-        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: occlusion report timeout"), false;
+        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), false;
     }
     value = h->total;
     return true;
@@ -1707,14 +1762,15 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
                     uint32_t w, uint32_t h, const void* data) {
     Device& d = dev(self);
     Accel& a = *d.accel;
-    const uint32_t bpp = P::fmt_info(t.fmt).bytes, fmt = raw_2d_fmt(bpp);
+    // Wide texels as 4-byte texels of their bytes (mip_chain)
+    const uint32_t bpp = P::fmt_info(t.fmt).bytes, cb = bpp > 4 ? 4u : bpp, k = bpp / cb, fmt = raw_2d_fmt(cb);
     if (!native_3d(t) || level >= t.levels || layer >= mip(t.depth, level) || !w || !h ||
         native_size(t) > t.mem.size || !in_fb(d, t.mem.vram, t.mem.size) || ((d.scanout_vram + t.mem.vram) & 0xff))
         return false;
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
     if (uint64_t{x} + w > lw || uint64_t{y} + h > lh) return false;
     const Surf2d dst{kVmColorBase + d.scanout_vram + t.mem.vram + native_offset(t.width, t.height, t.depth, bpp, level, layer),
-                     0, lw, lh, true, fmt};
+                     0, lw * k, lh, true, fmt};
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
     const auto* src = static_cast<const uint8_t*>(data);
     // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
@@ -1729,7 +1785,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
             {
                 Pb pb(d, kCopyWords);
                 if (!pb.ok()) return false;
-                copy_rect(pb, dst, {kVmSysBase + off, pitch, w, n, false, fmt}, x, y + done, 0, 0, w, n);
+                copy_rect(pb, dst, {kVmSysBase + off, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
             }
             if (!stage_used(d)) return false;
             done += n;
@@ -1758,7 +1814,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
         {
             Pb pb(d, kCopyWords);
             if (!pb.ok()) return false;
-            copy_rect(pb, dst, {kVmBase + stage, pitch, w, n, false, fmt}, x, y + done, 0, 0, w, n);
+            copy_rect(pb, dst, {kVmBase + stage, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
         }
         a.vtx.used(d, stage, uint64_t{pitch} * n);
         done += n;
