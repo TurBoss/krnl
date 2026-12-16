@@ -104,7 +104,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.hw_present = true;
     clocks_init(d);
     d.power.clock_saving = true;
-    rc6_enable(d, d.snb()); // Haswell: the engine locks up after the first sleep
+    rc6_enable(d, true);
     if (d.snb()) clock_floor(d, true);
     add(d, chip->name);
     add(d, " pool ");

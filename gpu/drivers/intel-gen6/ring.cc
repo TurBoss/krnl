@@ -10,8 +10,6 @@ namespace fb::gen6 {
 namespace {
 
 constexpr uint32_t kRingBytes = 128 * 1024;
-constexpr uint32_t kHwsSeqno = 0x40 * 4;  // offset in the status page (I915_GEM_HWS_SEQNO)
-constexpr uint32_t kHwsScratch = kHwsSeqno + 0x40; // written, never read
 constexpr uint32_t kGap = 128;            // between tail and head
 using intel::kHangLookUs;
 constexpr uint32_t kFenceRepeats = 32;    // Gen7 may announce a flush before its write landed (GEN7_XCS_WA)
@@ -60,7 +58,7 @@ bool ring_start(Engine& e) {
     wr(e, reg::kMiMode, intel::masked_dis(reg::kStopRing));
     e.tail = e.submitted = 0;
     e.space = static_cast<uint32_t>(e.ring.size) - kGap;
-    e.dirty = false;
+    e.dirty = e.rest_saved = false;
     return true;
 }
 
@@ -154,6 +152,7 @@ void engines_stop(Device& d) {
             if (!idle || !done) d.log(idle ? "ring: reset of engine " : "ring: reset of a busy engine ", base, " done ", done);
         }
         d.wr(base + reg::kRingCtl, 0);
+        if (base == reg::kRcsBase && d.hsw()) d.wr(reg::kCcid, 0); // the GT saves to it when it sleeps
         (void)d.rd(base + reg::kRingCtl);
     }
 }

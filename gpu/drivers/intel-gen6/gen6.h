@@ -54,6 +54,8 @@ struct Engine {
     uint32_t base = 0, hws_pga = 0, reset = 0; // reset: its bit in GDRST
     bool     render = false;
     Mem      ring, hws, empty_batch;
+    Mem      contexts;            // Haswell: one for draws, then one without any for RC6
+    bool     rest_saved = false;  // the latter holds its state
     uint32_t tail = 0, submitted = 0, space = 0; // bytes
     uint32_t seqno = 0;           // last fence
     bool     dirty = false;       // commands behind the last fence
@@ -188,6 +190,8 @@ inline bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoRe
 inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? false : no(d, why); }
 
 // ring.cc
+inline constexpr uint32_t kHwsSeqno = 0x40 * 4;  // offset in the status page (I915_GEM_HWS_SEQNO)
+inline constexpr uint32_t kHwsScratch = kHwsSeqno + 0x40; // written, never read
 void engines_stop(Device& d);
 bool engine_start(Device& d, Engine& e);
 bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the engine is lost
@@ -210,6 +214,7 @@ struct PipeControl {
 PipeControl pipe_control_words(const Device& d, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
 void pipe_control(Engine& e, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
 bool rcs_init(Device& d);
+void rcs_park(Device& d); // before the GT may sleep
 
 // blt.cc
 bool blt_init(Device& d);

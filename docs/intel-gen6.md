@@ -46,15 +46,14 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
 - The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
 - Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
-  it. There is no logical context, so the next command is preceded by the setup of the engine again.
+  it. No state of the pipeline is kept, so the next command is preceded by the setup of the engine again.
 - GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
   timestamp runs on in RC6 on Sandy Bridge.
 - `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
   and `set rc6 0` turn both off.
-- RC6 starts off on Haswell. Idle it works (package 2.6 W instead of 4.4 W on a Surface Pro 3), but after every wake the render
-  engine is stuck before the driver sends anything, with `IPEHR` at a `3DSTATE_VF` that comes from the state which the
-  hardware restores. A logical context set with `MI_SET_CONTEXT` alone does not change it. i915 also fills its context with
-  a full default state first, which is not tried yet.
+- On Haswell the render engine locks up after every sleep when it goes to sleep with the state that draws leave: the restore
+  never ends, with `IPEHR` at a `3DSTATE_VF`. So it has two contexts. `rcs_park` switches to one that has never drawn before
+  the GT may sleep, and the setup after the wake switches back, as i915 does with its kernel context.
 - Up to Gen7 the ring to the cache and the memory runs at the clock of the CPUs, which is low while they wait for the GT.
   `clock_floor` tells the power controller the lowest CPU clock for each GT clock. A 1024x768 clear on the MacBook Air
   went from 1.40 to 1.29 ms on the GPU. `set clock_floor 0` turns it off; it starts off on Haswell, too.

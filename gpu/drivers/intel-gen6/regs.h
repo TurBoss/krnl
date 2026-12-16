@@ -54,6 +54,10 @@ inline constexpr uint32_t kXyMonoSrcCopyImm = 2u << 29 | 0x71u << 22 | 5;
 inline constexpr uint32_t kRopSrcCopy = 0xccu << 16, kRopColorCopy = 0xf0u << 16;
 
 inline constexpr uint32_t kMiBatchBufferStart = 0x31u << 23; // 2 dwords, global GTT
+inline constexpr uint32_t kMiArbOnOff = 0x8u << 23, kMiSetContext = 0x18u << 23;
+inline constexpr uint32_t kCtxGtt = 1u << 8, kCtxSaveExt = 1u << 3, kCtxRestoreExt = 1u << 2, kCtxNoRestore = 1u << 0; // with the address
+inline constexpr uint32_t kCcid = 0x2180; // logical context of the render engine
+inline constexpr uint32_t kPsmiCtl = 0x50, kPsmiNoSleepMsg = 1u << 0; // of each engine
 inline constexpr uint32_t kPipeControl4 = 3u << 29 | 3u << 27 | 2u << 24 | 2;
 inline constexpr uint32_t kPcGtt = 1u << 24, kPcCsStall = 1u << 20, kPcTlbInvalidate = 1u << 18, kPcMediaClear = 1u << 16;
 inline constexpr uint32_t kPcWrite = 1u << 14, kPcScoreboardStall = 1u << 1;

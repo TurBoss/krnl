@@ -58,17 +58,51 @@ void emit_l3(Engine& e) {
                   [&] { pipe_control(e, kReadOnly | reg::kPcCsStall | reg::kPcScoreboardStall); }, load);
 }
 
+enum : uint32_t { kDraws, kRest, kContexts };
+constexpr uint32_t kHswContext = 17 * kPage, kContextDwords = 48; // HSW_CXT_TOTAL_SIZE of i915
+
+// The other engines send no sleep messages meanwhile, and the store at the end gives the switch time (mi_set_context() of i915).
+void emit_context(Engine& e, uint32_t index, uint32_t flags) {
+    static constexpr uint32_t kOthers[] = {reg::kBcsBase, reg::kVcsBase, reg::kVecsBase};
+    const auto sleep_messages = [&](bool on) {
+        for (uint32_t base : kOthers) {
+            MI_LOAD_REGISTER_IMM l;
+            l.RegisterOffset = base + reg::kPsmiCtl;
+            l.DataDWord = on ? intel::masked_dis(reg::kPsmiNoSleepMsg) : intel::masked_en(reg::kPsmiNoSleepMsg);
+            emit(e, l);
+        }
+    };
+    ring_emit(e, reg::kMiArbOnOff);
+    sleep_messages(false);
+    ring_emit(e, reg::kMiNoop);
+    ring_emit(e, reg::kMiSetContext);
+    ring_emit(e, static_cast<uint32_t>(e.contexts.gtt) + index * kHswContext | reg::kCtxGtt | reg::kCtxSaveExt | flags);
+    ring_emit(e, reg::kMiNoop);
+    sleep_messages(true);
+    MI_STORE_REGISTER_MEM m;
+    m.UseGlobalGTT = true, m.RegisterAddress = reg::kVecsBase + reg::kPsmiCtl, m.MemoryAddress = e.hws.gtt + kHwsScratch;
+    emit(e, m);
+    ring_emit(e, reg::kMiArbOnOff | 1u);
+}
+
+void emit_basics(Engine& e) {
+    emit(e, PIPELINE_SELECT{});
+    emit(e, STATE_SIP{});
+    if (e.d->gen7()) emit_l3(e);
+}
+
 // First commands after every start of the ring
 bool setup(Device& d) {
     Engine& e = *d.rcs;
     if (d.snb()) snb_workarounds(d);
     else hsw_workarounds(d);
-    if (!ring_begin(e, 64)) return false;
+    if (!ring_begin(e, 96 + (e.contexts ? 2 * kContextDwords + 64 : 0))) return false;
     pipe_control(e, reg::kPcFlush | reg::kPcCsStall);
     pipe_control(e, reg::kPcInvalidate | reg::kPcCsStall | reg::kPcScoreboardStall);
-    emit(e, PIPELINE_SELECT{});
-    emit(e, STATE_SIP{});
-    if (d.gen7()) emit_l3(e);
+    if (e.contexts && !e.rest_saved) emit_context(e, kRest, reg::kCtxNoRestore), emit_basics(e);
+    if (e.contexts) emit_context(e, kDraws, reg::kCtxNoRestore); // saves the other one
+    e.rest_saved = !!e.contexts;
+    emit_basics(e);
     ring_submit(e);
     return true;
 }
@@ -117,6 +151,16 @@ void pipe_control(Engine& e, uint32_t flags, uint32_t gtt, uint32_t value) {
     for (uint32_t v : pipe_control_words(*e.d, flags, gtt, value).dw) ring_emit(e, v);
 }
 
+// The state that draws leave does not come back from RC6: the first stall after the wake never ends. i915 sleeps in its
+// kernel context, too.
+void rcs_park(Device& d) {
+    if (!d.rcs || !d.rcs->ok || !d.rcs->contexts || d.rcs->setup_due || !ring_begin(*d.rcs, kContextDwords + 8)) return;
+    pipe_control(*d.rcs, reg::kPcFlush | reg::kPcCsStall);
+    emit_context(*d.rcs, kRest, reg::kCtxRestoreExt);
+    ring_submit(*d.rcs);
+    (void)engine_idle(*d.rcs);
+}
+
 // The register counts in steps of 80 ns
 uint32_t clock_hz(Device&) { return 12500000; }
 
@@ -135,6 +179,7 @@ bool rcs_init(Device& d) {
     d.rcs = e;
     e->name = "rcs", e->base = reg::kRcsBase, e->reset = reg::kResetRender, e->render = true;
     e->hws_pga = d.gen7() ? reg::kRcsHwsPgaGen7 : reg::kRcsBase + reg::kHwsPgaGen6, e->setup = setup;
+    if (d.hsw() && !sysmem_alloc(d, e->contexts, kContexts * kHswContext)) return d.fail("rcs: out of memory");
     if (engine_start(d, *e) && self_test(d)) return true;
     e->ok = false;
     return false;
