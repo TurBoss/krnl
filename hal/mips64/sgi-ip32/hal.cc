@@ -175,15 +175,8 @@ void timer_set_next(uint64_t deadline_ticks) {
     uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : kMinDelta;
     if (delta < kMinDelta) delta = kMinDelta;
     if (delta > 0x7FFFFFFFULL) delta = 0x7FFFFFFFULL;
-    uint32_t base = static_cast<uint32_t>(now);
-    // GXemul derives the periodic host timer from consecutive Compare writes.
-    // Advance from the previous deadline to avoid accumulating interrupt
-    // latency. Resync to Count if an entire period has already elapsed.
-    if (g_rm5200 && g_compare_target != 0 &&
-        static_cast<int32_t>(base - g_compare_target) < static_cast<int32_t>(delta)) {
-        base = g_compare_target;
-    }
-    cp0_write_compare(base + static_cast<uint32_t>(delta));
+    // GXemul derives its periodic host timer from consecutive Compare writes, so they must be whole deadlines.
+    cp0_write_compare(static_cast<uint32_t>(now + delta));
 }
 
 void install_vector(uintptr_t vec_addr, void (*handler)()) {
