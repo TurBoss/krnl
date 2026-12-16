@@ -65,6 +65,7 @@ struct Chan {
     uint32_t push_put = 0, push_words = 0, push_start = 0;
     uint32_t seq = 0, seq_kicked = 0;
     uint32_t seq_done = 0; // last completed sequence read from USERD, refreshed only when it is behind
+    bool work = false; // methods or data queued after the last fence
     bool lost = false; // a fence timed out: the channel is not used again
 };
 
@@ -123,6 +124,7 @@ bool push_data(Device& d, uint64_t va, uint32_t words);
 uint32_t fence_emit(Device& d);
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Device& d, uint32_t seq);
+[[nodiscard]] bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns);
 
 // gr.cc / grctx.cc
 bool gr_init(Device& d);

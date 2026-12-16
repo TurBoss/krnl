@@ -98,6 +98,9 @@ public:
                                              reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(len), 0, 0));
         usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
     }
+    void yield() const {
+        if (ring_) (void)usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+    }
 
 private:
     abi::IoRing* ring_ = nullptr;

@@ -65,6 +65,7 @@ void write_fence(Device& d) {
     c.push_put += kFenceWords;
     ++c.seq;
     push_kick(d);
+    c.work = false;
 }
 
 } // namespace
@@ -188,6 +189,7 @@ volatile uint32_t* push_reserve(Device& d, uint32_t words) {
 void push_commit(Device& d, volatile uint32_t* end) {
     Chan& c = d.chan;
     c.push_put = static_cast<uint32_t>((reinterpret_cast<volatile uint8_t*>(end) - d.bar1 - c.push.vram) / 4);
+    c.work = true;
 }
 
 namespace {
@@ -237,16 +239,17 @@ bool push_data(Device& d, uint64_t va, uint32_t words) {
     }
     if (!ib_entry(d, va, words)) return false;
     gp_put(d);
+    c.work = true;
     return true;
 }
 
 // A fence landing in the reserved tail drains the ring and restarts it at the beginning.
 uint32_t fence_emit(Device& d) {
     Chan& c = d.chan;
-    if (c.lost) return c.seq;
+    if (c.lost || !c.work) return c.seq; // nothing after the last fence: waiting for it covers all work
     if (c.push_put + 2 * kFenceWords > c.push_words) {
         if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
-        if (!d.mmio.wait(2000 * kMsec, [&] { return fence_done(d, c.seq); })) {
+        if (!fence_poll(d, c.seq, 2000 * kMsec)) {
             d.fail("fifo: fence timeout at ring wrap");
             accel_lost(d);
             return c.seq;
@@ -258,6 +261,18 @@ uint32_t fence_emit(Device& d) {
 }
 
 // Uncached MMIO reads are slow: only a sequence beyond the cached completion re-reads the reference counter.
+// Spins briefly for short GPU work, then gives the CPU to other threads between polls
+bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
+    constexpr uint64_t kSpinNs = 20'000;
+    const uint64_t start = d.mmio.ns(), end = start + timeout_ns;
+    for (;;) {
+        if (fence_done(d, seq)) return true;
+        const uint64_t now = d.mmio.ns();
+        if (now > end) return fence_done(d, seq);
+        if (now - start > kSpinNs) d.sys.yield();
+    }
+}
+
 bool fence_done(Device& d, uint32_t seq) {
     if (static_cast<int32_t>(d.chan.seq_done - seq) >= 0) return true;
     d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef));
@@ -310,7 +325,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     if (d.chan.lost) return false;
     if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_emit(d);
     if (static_cast<int32_t>(seq - d.chan.seq_kicked) > 0) push_kick(d);
-    if (d.mmio.wait(timeout_ns, [&] { return fence_done(d, seq); })) return true;
+    if (fence_poll(d, seq, timeout_ns)) return true;
     const char* before = d.status;
     fifo_poll_errors(d);
     gr_poll_errors(d);
