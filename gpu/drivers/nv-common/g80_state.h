@@ -292,10 +292,13 @@ struct BlitSpan {
 // 2D engine positions address texel centres (centre origin): pixel i reads o + step * i, rounded or filtered around it.
 // GL samples at destination pixel centres, so the origin moves by half a step less half a texel (verified on G86;
 // Mesa nv50/nvc0 send scaled blits to the 3D engine). Upscales from texel 0 start in [-0.5, 0): a span of their own.
+// Positions round up, never below the exact ones: GL samples texel floor(s), and s lies on a texel edge exactly
+// for some pixels (16 to 90 pixels: s = 4.0 at the 23rd), which a truncated step reads one texel low.
 inline uint32_t blit_axis(uint32_t d0, uint32_t dn, uint32_t s0, uint32_t sn, bool mirror, BlitSpan out[2]) {
-    const auto step = static_cast<int64_t>(step_32_32(sn, dn, mirror));
+    const uint64_t q = (uint64_t{sn} << 32) / dn, up = q + ((uint64_t{sn} << 32) % dn != 0);
+    const auto step = mirror ? -static_cast<int64_t>(q) : static_cast<int64_t>(up);
     constexpr int64_t kHalf = int64_t{1} << 31;
-    const int64_t o = mirror ? (int64_t{s0 + sn - 1} << 32) + kHalf + step / 2 : (int64_t{s0} << 32) - kHalf + step / 2;
+    const int64_t o = mirror ? (int64_t{s0 + sn - 1} << 32) + kHalf + step / 2 : (int64_t{s0} << 32) - kHalf + (step + 1) / 2;
     // pixels at negative positions, a prefix (a suffix when mirrored); only upscales (|step| < 1) start in [-0.5, 0)
     const int64_t low = mirror ? o + step * int64_t{dn - 1} : o;
     uint32_t k = 0;
