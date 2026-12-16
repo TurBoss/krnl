@@ -98,6 +98,25 @@ bool vertex_binding_get(const GlVertexBinding& b, GLenum pname, GLint64& v) {
     }
 }
 
+bool attrib_get(const GlVertexAttrib* arr, GLuint index, GLenum pname, GLint& v) {
+    const GlVertexAttrib& a = arr[index];
+    const GlVertexBinding& b = arr[a.binding].bind;
+    switch (pname) {
+    case GL_VERTEX_ATTRIB_BINDING: v = static_cast<GLint>(a.binding); return true;
+    case GL_VERTEX_ATTRIB_RELATIVE_OFFSET: v = static_cast<GLint>(a.rel); return true;
+    case GL_VERTEX_ATTRIB_ARRAY_ENABLED: v = a.enabled; return true;
+    case GL_VERTEX_ATTRIB_ARRAY_SIZE: v = a.size; return true;
+    case GL_VERTEX_ATTRIB_ARRAY_STRIDE: v = a.stride; return true;
+    case GL_VERTEX_ATTRIB_ARRAY_TYPE: v = static_cast<GLint>(a.type); return true;
+    case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: v = a.normalized; return true;
+    case GL_VERTEX_ATTRIB_ARRAY_INTEGER: v = a.integer; return true;
+    case GL_VERTEX_ATTRIB_ARRAY_LONG: v = GL_FALSE; return true;
+    case GL_VERTEX_ATTRIB_ARRAY_DIVISOR: v = static_cast<GLint>(b.divisor); return true;
+    case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: v = static_cast<GLint>(b.buf); return true;
+    default: return false;
+    }
+}
+
 // Texture to the target it was made with, name 0 resets every target of the unit
 void bind_unit_texture(GLuint unit, GLuint texture) {
     GlContext& g = ctx();

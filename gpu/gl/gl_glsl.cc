@@ -6740,24 +6740,9 @@ void glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer) {
 void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
     if (begin_reject()) return;
     if (index >= kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
-    const GlContext::GlAttrib& a = ctx().attribs[index];
-    const GlVertexBinding& b = ctx().attribs[a.binding].bind;
-    switch (pname) {
-    case GL_VERTEX_ATTRIB_BINDING: *params = static_cast<GLint>(a.binding); break;
-    case GL_VERTEX_ATTRIB_RELATIVE_OFFSET: *params = static_cast<GLint>(a.rel); break;
-    case GL_VERTEX_ATTRIB_ARRAY_ENABLED: *params = a.enabled; break;
-    case GL_VERTEX_ATTRIB_ARRAY_SIZE: *params = a.size; break;
-    case GL_VERTEX_ATTRIB_ARRAY_STRIDE: *params = a.stride; break;
-    case GL_VERTEX_ATTRIB_ARRAY_TYPE: *params = static_cast<GLint>(a.type); break;
-    case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: *params = a.normalized; break;
-    case GL_VERTEX_ATTRIB_ARRAY_INTEGER: *params = a.integer; break;
-    case GL_VERTEX_ATTRIB_ARRAY_DIVISOR: *params = static_cast<GLint>(b.divisor); break;
-    case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: *params = static_cast<GLint>(b.buf); break;
-    case GL_CURRENT_VERTEX_ATTRIB:
+    if (pname == GL_CURRENT_VERTEX_ATTRIB)
         for (int c = 0; c < 4; ++c) params[c] = static_cast<GLint>(__builtin_bit_cast(float, ctx().attr_cur[index][c]));
-        break;
-    default: set_err(GL_INVALID_ENUM); break;
-    }
+    else if (!attrib_get(ctx().attribs, index, pname, *params)) set_err(GL_INVALID_ENUM);
 }
 
 // GL_ARB_shader_objects: handles are the GL 2.0 shader and program names (one namespace)

@@ -2745,6 +2745,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.bound_tex_buf);
     } else if (pname == GL_DRAW_INDIRECT_BUFFER_BINDING && g.glsl) {
         params[0] = static_cast<GLint>(g.bound_indirect);
+    } else if (pname == GL_QUERY_BUFFER_BINDING && g.glsl) {
+        params[0] = static_cast<GLint>(g.bound_query_buf);
     } else if (pname == GL_MAX_TEXTURE_BUFFER_SIZE && tex_buffer_ok()) {
         params[0] = static_cast<GLint>(g.pipe_caps.max_texel_buffer);
     } else if (pname == GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT && tex_buffer_ok()) {
@@ -3487,9 +3489,8 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
 
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
     if (gl_compile([=] { glTexParameterf(target, pname, param); })) return;
-    if (pname == GL_TEXTURE_SWIZZLE_RGBA) return set_err(GL_INVALID_ENUM);
-    const GLfloat v[4] = {param, 0.0f, 0.0f, 0.0f}; // GL_TEXTURE_BORDER_COLOR takes param as red
-    glTexParameterfv(target, pname, v);
+    if (pname == GL_TEXTURE_SWIZZLE_RGBA || pname == GL_TEXTURE_BORDER_COLOR) return set_err(GL_INVALID_ENUM);
+    glTexParameterfv(target, pname, &param);
 }
 
 void glTexParameteri(GLenum target, GLenum pname, GLint param) {
@@ -5262,6 +5263,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.bound_unpack_buf == id) g.bound_unpack_buf = 0u;
             if (g.bound_copy_read == id) g.bound_copy_read = 0u;
             if (g.bound_indirect == id) g.bound_indirect = 0u;
+            if (g.bound_query_buf == id) g.bound_query_buf = 0u;
             if (g.bound_copy_write == id) g.bound_copy_write = 0u;
             xfb_buffer_deleted(id);
             ubo_buffer_deleted(id);
@@ -6122,13 +6124,14 @@ void glEndQuery(GLenum target) {
 
 namespace {
 
-// Ended query result; QUERY_RESULT waits, QUERY_RESULT_AVAILABLE does not.
+// Ended query result; only QUERY_RESULT waits. False also for a QUERY_RESULT_NO_WAIT that is not available
 bool query_value(GLuint id, GLenum pname, uint64_t& v) {
     if (begin_reject()) return false;
     GlContext& g = ctx();
     GlQuery* q = find_query(g, id);
     if (!q || !q->created || q->active) return set_err(GL_INVALID_OPERATION), false;
-    if (pname != GL_QUERY_RESULT && pname != GL_QUERY_RESULT_AVAILABLE) return set_err(GL_INVALID_ENUM), false;
+    if (pname == GL_QUERY_TARGET) return v = q->target, true;
+    if (pname != GL_QUERY_RESULT && pname != GL_QUERY_RESULT_AVAILABLE && pname != GL_QUERY_RESULT_NO_WAIT) return set_err(GL_INVALID_ENUM), false;
     if (q->pending) {
         uint64_t r = 0u;
         const bool wait = pname == GL_QUERY_RESULT;
@@ -6141,8 +6144,26 @@ bool query_value(GLuint id, GLenum pname, uint64_t& v) {
         }
     }
     const uint64_t n = q->target == GL_ANY_SAMPLES_PASSED ? q->result != 0u : q->result;
-    v = pname == GL_QUERY_RESULT ? n : (q->pending ? GL_FALSE : GL_TRUE);
-    return true;
+    v = pname != GL_QUERY_RESULT_AVAILABLE ? n : (q->pending ? GL_FALSE : GL_TRUE);
+    return pname != GL_QUERY_RESULT_NO_WAIT || !q->pending;
+}
+
+// To client memory, or at that offset in the buffer of GL_QUERY_BUFFER
+template <typename T> void query_get(GLuint id, GLenum pname, T* params, uint64_t max) {
+    GlContext& g = ctx();
+    GlBuffer* b = g.bound_query_buf ? find_buf(g, g.bound_query_buf) : nullptr;
+    const uintptr_t off = reinterpret_cast<uintptr_t>(params);
+    if (b && (b->locked() || off > b->size || sizeof(T) > b->size - off)) return set_err(GL_INVALID_OPERATION);
+    uint64_t v;
+    if (!query_value(id, pname, v)) return;
+    const T r = static_cast<T>(v < max ? v : max);
+    if (b) {
+        glsl_buffer_sync(g.bound_query_buf);
+        __builtin_memcpy(b->ptr + off, &r, sizeof(T));
+        glsl_buffer_changed(g.bound_query_buf);
+    } else if (params) {
+        *params = r;
+    }
 }
 
 } // namespace
@@ -6172,25 +6193,10 @@ void glEndConditionalRender() {
     g.cond_query = 0u, g.cond_discard = false;
 }
 
-void glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params) {
-    uint64_t v;
-    if (query_value(id, pname, v) && params) *params = static_cast<GLint>(v > 0x7fffffffu ? 0x7fffffffu : v);
-}
-
-void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) {
-    uint64_t v;
-    if (query_value(id, pname, v) && params) *params = static_cast<GLuint>(v > 0xffffffffu ? 0xffffffffu : v);
-}
-
-void glGetQueryObjecti64vEXT(GLuint id, GLenum pname, GLint64EXT* params) {
-    uint64_t v;
-    if (query_value(id, pname, v) && params) *params = static_cast<GLint64EXT>(v > 0x7fffffffffffffffu ? 0x7fffffffffffffffu : v);
-}
-
-void glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params) {
-    uint64_t v;
-    if (query_value(id, pname, v) && params) *params = v;
-}
+void glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params) { query_get(id, pname, params, 0x7fffffffu); }
+void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) { query_get(id, pname, params, 0xffffffffu); }
+void glGetQueryObjecti64vEXT(GLuint id, GLenum pname, GLint64EXT* params) { query_get(id, pname, params, 0x7fffffffffffffffu); }
+void glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params) { query_get(id, pname, params, ~uint64_t{0}); }
 
 void glGetQueryObjecti64v(GLuint id, GLenum pname, GLint64* params) { glGetQueryObjecti64vEXT(id, pname, params); }
 void glGetQueryObjectui64v(GLuint id, GLenum pname, GLuint64* params) { glGetQueryObjectui64vEXT(id, pname, params); }
@@ -6874,6 +6880,103 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glValidateProgramPipeline),
         GL_PROC(glGetProgramPipelineInfoLog),
         GL_PROC(glBufferStorage),
+        GL_PROC(glCreateTransformFeedbacks),
+        GL_PROC(glTransformFeedbackBufferBase),
+        GL_PROC(glTransformFeedbackBufferRange),
+        GL_PROC(glGetTransformFeedbackiv),
+        GL_PROC(glGetTransformFeedbacki_v),
+        GL_PROC(glGetTransformFeedbacki64_v),
+        GL_PROC(glCreateBuffers),
+        GL_PROC(glNamedBufferStorage),
+        GL_PROC(glNamedBufferData),
+        GL_PROC(glNamedBufferSubData),
+        GL_PROC(glCopyNamedBufferSubData),
+        GL_PROC(glClearNamedBufferData),
+        GL_PROC(glClearNamedBufferSubData),
+        GL_PROC(glMapNamedBuffer),
+        GL_PROC(glMapNamedBufferRange),
+        GL_PROC(glUnmapNamedBuffer),
+        GL_PROC(glFlushMappedNamedBufferRange),
+        GL_PROC(glGetNamedBufferParameteriv),
+        GL_PROC(glGetNamedBufferParameteri64v),
+        GL_PROC(glGetNamedBufferPointerv),
+        GL_PROC(glGetNamedBufferSubData),
+        GL_PROC(glCreateFramebuffers),
+        GL_PROC(glNamedFramebufferRenderbuffer),
+        GL_PROC(glNamedFramebufferParameteri),
+        GL_PROC(glNamedFramebufferTexture),
+        GL_PROC(glNamedFramebufferTextureLayer),
+        GL_PROC(glNamedFramebufferDrawBuffer),
+        GL_PROC(glNamedFramebufferDrawBuffers),
+        GL_PROC(glNamedFramebufferReadBuffer),
+        GL_PROC(glInvalidateNamedFramebufferData),
+        GL_PROC(glInvalidateNamedFramebufferSubData),
+        GL_PROC(glClearNamedFramebufferiv),
+        GL_PROC(glClearNamedFramebufferuiv),
+        GL_PROC(glClearNamedFramebufferfv),
+        GL_PROC(glClearNamedFramebufferfi),
+        GL_PROC(glBlitNamedFramebuffer),
+        GL_PROC(glCheckNamedFramebufferStatus),
+        GL_PROC(glGetNamedFramebufferParameteriv),
+        GL_PROC(glGetNamedFramebufferAttachmentParameteriv),
+        GL_PROC(glCreateRenderbuffers),
+        GL_PROC(glNamedRenderbufferStorage),
+        GL_PROC(glNamedRenderbufferStorageMultisample),
+        GL_PROC(glGetNamedRenderbufferParameteriv),
+        GL_PROC(glCreateTextures),
+        GL_PROC(glTextureBuffer),
+        GL_PROC(glTextureBufferRange),
+        GL_PROC(glTextureStorage1D),
+        GL_PROC(glTextureStorage2D),
+        GL_PROC(glTextureStorage3D),
+        GL_PROC(glTextureStorage2DMultisample),
+        GL_PROC(glTextureStorage3DMultisample),
+        GL_PROC(glTextureSubImage1D),
+        GL_PROC(glTextureSubImage2D),
+        GL_PROC(glTextureSubImage3D),
+        GL_PROC(glCompressedTextureSubImage1D),
+        GL_PROC(glCompressedTextureSubImage2D),
+        GL_PROC(glCompressedTextureSubImage3D),
+        GL_PROC(glCopyTextureSubImage1D),
+        GL_PROC(glCopyTextureSubImage2D),
+        GL_PROC(glCopyTextureSubImage3D),
+        GL_PROC(glTextureParameterf),
+        GL_PROC(glTextureParameterfv),
+        GL_PROC(glTextureParameteri),
+        GL_PROC(glTextureParameterIiv),
+        GL_PROC(glTextureParameterIuiv),
+        GL_PROC(glTextureParameteriv),
+        GL_PROC(glGenerateTextureMipmap),
+        GL_PROC(glBindTextureUnit),
+        GL_PROC(glGetTextureImage),
+        GL_PROC(glGetCompressedTextureImage),
+        GL_PROC(glGetTextureLevelParameterfv),
+        GL_PROC(glGetTextureLevelParameteriv),
+        GL_PROC(glGetTextureParameterfv),
+        GL_PROC(glGetTextureParameterIiv),
+        GL_PROC(glGetTextureParameterIuiv),
+        GL_PROC(glGetTextureParameteriv),
+        GL_PROC(glCreateVertexArrays),
+        GL_PROC(glDisableVertexArrayAttrib),
+        GL_PROC(glEnableVertexArrayAttrib),
+        GL_PROC(glVertexArrayElementBuffer),
+        GL_PROC(glVertexArrayVertexBuffer),
+        GL_PROC(glVertexArrayVertexBuffers),
+        GL_PROC(glVertexArrayAttribBinding),
+        GL_PROC(glVertexArrayAttribFormat),
+        GL_PROC(glVertexArrayAttribIFormat),
+        GL_PROC(glVertexArrayAttribLFormat),
+        GL_PROC(glVertexArrayBindingDivisor),
+        GL_PROC(glGetVertexArrayiv),
+        GL_PROC(glGetVertexArrayIndexediv),
+        GL_PROC(glGetVertexArrayIndexed64iv),
+        GL_PROC(glCreateSamplers),
+        GL_PROC(glCreateProgramPipelines),
+        GL_PROC(glCreateQueries),
+        GL_PROC(glGetQueryBufferObjecti64v),
+        GL_PROC(glGetQueryBufferObjectiv),
+        GL_PROC(glGetQueryBufferObjectui64v),
+        GL_PROC(glGetQueryBufferObjectuiv),
         GL_PROC(glGenTransformFeedbacks),
         GL_PROC(glDeleteTransformFeedbacks),
         GL_PROC(glIsTransformFeedback),

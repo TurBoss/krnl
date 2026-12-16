@@ -90,10 +90,17 @@ void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attrib
 GlVertexAttrib* vao_attribs(uint32_t id, uint32_t** ibo) {
     GlContext& g = ctx();
     GlVao* v = find_vao(g, id);
-    const bool bound = id == g.bound_vao;
-    if (!bound && (!v || !v->created)) return nullptr;
-    if (ibo) *ibo = bound ? &g.bound_ibo : &v->state.ibo;
-    return bound ? g.attribs : v->state.attribs;
+    if (id == g.bound_vao) return ibo ? void(*ibo = &g.bound_ibo) : void(), g.attribs;
+    GlArrayState* s = !id ? g.vao_default : v && v->created ? &v->state : nullptr;
+    if (s && ibo) *ibo = &s->ibo;
+    return s ? s->attribs : nullptr;
+}
+
+void vao_create(GLsizei n, GLuint* ids) {
+    if (begin_reject()) return;
+    const ErrScope err;
+    gen_vaos(n, ids);
+    for (GLsizei i = 0; err.ok() && ids && i < n; ++i) ctx().vaos[ids[i] - 1u]->created = ctx().vaos[ids[i] - 1u]->arb = true;
 }
 
 void vao_release() {

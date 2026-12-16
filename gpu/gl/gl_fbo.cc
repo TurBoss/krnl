@@ -989,9 +989,9 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
     const GLenum base = rb_base(internalformat);
     if (base == GL_NONE) return set_err(GL_INVALID_ENUM);
     const GLsizei lim = static_cast<GLsizei>(max_tex_size());
-    if (width < 0 || height < 0 || width > lim || height > lim || samples < 0 ||
-        static_cast<uint32_t>(samples) > max_samples(g))
-        return set_err(GL_INVALID_VALUE);
+    if (width < 0 || height < 0 || width > lim || height > lim || samples < 0) return set_err(GL_INVALID_VALUE);
+    // GL_ARB_internalformat_query: beyond the counts of the format
+    if (static_cast<uint32_t>(samples) > max_samples(g)) return set_err(g.glsl ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
     if ((base == GL_STENCIL_INDEX || base == GL_DEPTH_STENCIL) && !zs_packed(g)) return set_err(GL_INVALID_ENUM);
     const abi::PipeFmt fmt = color_base(base) ? color_fmt(internalformat) : zs_packed(g) ? ds_fmt(internalformat) : abi::PipeFmt::kZ16Unorm;
     if (samples > 1 && !sample_count(static_cast<uint32_t>(samples), fmt)) return set_err(GL_INVALID_OPERATION);

@@ -799,6 +799,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bound_copy_read, bound_copy_write; // ARB_copy_buffer
     uint32_t  bound_tex_buf;
     uint32_t  bound_indirect; // ARB_draw_indirect
+    uint32_t  bound_query_buf; // ARB_query_buffer_object
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
     GLuint    base_instance; // first element of per-instance arrays in the draw in progress (ARB_base_instance)
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
@@ -1089,6 +1090,7 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_TRANSFORM_FEEDBACK_BUFFER: return xfb_ok() ? &g.xfb.bound : nullptr;
     case GL_UNIFORM_BUFFER:       return ubo_ok() ? &g.ubo.bound : nullptr;
     case GL_DRAW_INDIRECT_BUFFER: return g.glsl ? &g.bound_indirect : nullptr;
+    case GL_QUERY_BUFFER:         return g.glsl ? &g.bound_query_buf : nullptr;
     case GL_TEXTURE_BUFFER:       return tex_buffer_ok() ? &g.bound_tex_buf : nullptr;
     default:                      return nullptr;
     }
@@ -1581,6 +1583,8 @@ void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integ
 uint32_t attrib_bytes(GLint size, GLenum type);
 bool vertex_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
 bool vertex_binding_get(const GlVertexBinding& b, GLenum pname, GLint64& v);
+bool attrib_get(const GlVertexAttrib* a, GLuint index, GLenum pname, GLint& v); // false for other names
+void vao_create(GLsizei n, GLuint* ids); // glCreateVertexArrays
 // Calls on the arrays a of an array object (gl_bind.cc)
 constexpr uint32_t kMaxVertexStride = 2048; // of buffers the pipe reads directly; offsets in an element are below it
 void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel);

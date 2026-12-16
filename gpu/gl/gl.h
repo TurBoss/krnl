@@ -2911,6 +2911,114 @@ void glResumeTransformFeedback(void);
 void glDrawTransformFeedback(GLenum mode, GLuint id);
 void glDrawTransformFeedbackInstanced(GLenum mode, GLuint id, GLsizei instances);
 
+// GL_ARB_query_buffer_object
+#define GL_QUERY_BUFFER                        0x9192
+#define GL_QUERY_BUFFER_BINDING                0x9193
+#define GL_QUERY_RESULT_NO_WAIT                0x9194
+#define GL_QUERY_BUFFER_BARRIER_BIT            0x00008000u
+
+// GL_ARB_direct_state_access
+#define GL_TEXTURE_TARGET                      0x1006
+#define GL_QUERY_TARGET                        0x82EA
+#define GL_VERTEX_ATTRIB_ARRAY_LONG            0x874E
+void glCreateTransformFeedbacks(GLsizei n, GLuint *ids);
+void glTransformFeedbackBufferBase(GLuint xfb, GLuint index, GLuint buffer);
+void glTransformFeedbackBufferRange(GLuint xfb, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
+void glGetTransformFeedbackiv(GLuint xfb, GLenum pname, GLint *param);
+void glGetTransformFeedbacki_v(GLuint xfb, GLenum pname, GLuint index, GLint *param);
+void glGetTransformFeedbacki64_v(GLuint xfb, GLenum pname, GLuint index, GLint64 *param);
+void glCreateBuffers(GLsizei n, GLuint *buffers);
+void glNamedBufferStorage(GLuint buffer, GLsizeiptr size, const GLvoid *data, GLbitfield flags);
+void glNamedBufferData(GLuint buffer, GLsizeiptr size, const GLvoid *data, GLenum usage);
+void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size, const GLvoid *data);
+void glCopyNamedBufferSubData(GLuint readBuffer, GLuint writeBuffer, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size);
+void glClearNamedBufferData(GLuint buffer, GLenum internalformat, GLenum format, GLenum type, const GLvoid *data);
+void glClearNamedBufferSubData(GLuint buffer, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type, const GLvoid *data);
+void *glMapNamedBuffer(GLuint buffer, GLenum access);
+void *glMapNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr length, GLbitfield access);
+GLboolean glUnmapNamedBuffer(GLuint buffer);
+void glFlushMappedNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr length);
+void glGetNamedBufferParameteriv(GLuint buffer, GLenum pname, GLint *params);
+void glGetNamedBufferParameteri64v(GLuint buffer, GLenum pname, GLint64 *params);
+void glGetNamedBufferPointerv(GLuint buffer, GLenum pname, GLvoid **params);
+void glGetNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size, GLvoid *data);
+void glCreateFramebuffers(GLsizei n, GLuint *framebuffers);
+void glNamedFramebufferRenderbuffer(GLuint framebuffer, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
+void glNamedFramebufferParameteri(GLuint framebuffer, GLenum pname, GLint param);
+void glNamedFramebufferTexture(GLuint framebuffer, GLenum attachment, GLuint texture, GLint level);
+void glNamedFramebufferTextureLayer(GLuint framebuffer, GLenum attachment, GLuint texture, GLint level, GLint layer);
+void glNamedFramebufferDrawBuffer(GLuint framebuffer, GLenum buf);
+void glNamedFramebufferDrawBuffers(GLuint framebuffer, GLsizei n, const GLenum *bufs);
+void glNamedFramebufferReadBuffer(GLuint framebuffer, GLenum src);
+void glInvalidateNamedFramebufferData(GLuint framebuffer, GLsizei numAttachments, const GLenum *attachments);
+void glInvalidateNamedFramebufferSubData(GLuint framebuffer, GLsizei numAttachments, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height);
+void glClearNamedFramebufferiv(GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLint *value);
+void glClearNamedFramebufferuiv(GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLuint *value);
+void glClearNamedFramebufferfv(GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLfloat *value);
+void glClearNamedFramebufferfi(GLuint framebuffer, GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil);
+void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
+GLenum glCheckNamedFramebufferStatus(GLuint framebuffer, GLenum target);
+void glGetNamedFramebufferParameteriv(GLuint framebuffer, GLenum pname, GLint *param);
+void glGetNamedFramebufferAttachmentParameteriv(GLuint framebuffer, GLenum attachment, GLenum pname, GLint *params);
+void glCreateRenderbuffers(GLsizei n, GLuint *renderbuffers);
+void glNamedRenderbufferStorage(GLuint renderbuffer, GLenum internalformat, GLsizei width, GLsizei height);
+void glNamedRenderbufferStorageMultisample(GLuint renderbuffer, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
+void glGetNamedRenderbufferParameteriv(GLuint renderbuffer, GLenum pname, GLint *params);
+void glCreateTextures(GLenum target, GLsizei n, GLuint *textures);
+void glTextureBuffer(GLuint texture, GLenum internalformat, GLuint buffer);
+void glTextureBufferRange(GLuint texture, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size);
+void glTextureStorage1D(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width);
+void glTextureStorage2D(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);
+void glTextureStorage3D(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);
+void glTextureStorage2DMultisample(GLuint texture, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+void glTextureStorage3DMultisample(GLuint texture, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
+void glTextureSubImage1D(GLuint texture, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type, const GLvoid *pixels);
+void glTextureSubImage2D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels);
+void glTextureSubImage3D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid *pixels);
+void glCompressedTextureSubImage1D(GLuint texture, GLint level, GLint xoffset, GLsizei width, GLenum format, GLsizei imageSize, const GLvoid *data);
+void glCompressedTextureSubImage2D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid *data);
+void glCompressedTextureSubImage3D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const GLvoid *data);
+void glCopyTextureSubImage1D(GLuint texture, GLint level, GLint xoffset, GLint x, GLint y, GLsizei width);
+void glCopyTextureSubImage2D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height);
+void glCopyTextureSubImage3D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y, GLsizei width, GLsizei height);
+void glTextureParameterf(GLuint texture, GLenum pname, GLfloat param);
+void glTextureParameterfv(GLuint texture, GLenum pname, const GLfloat *param);
+void glTextureParameteri(GLuint texture, GLenum pname, GLint param);
+void glTextureParameterIiv(GLuint texture, GLenum pname, const GLint *params);
+void glTextureParameterIuiv(GLuint texture, GLenum pname, const GLuint *params);
+void glTextureParameteriv(GLuint texture, GLenum pname, const GLint *param);
+void glGenerateTextureMipmap(GLuint texture);
+void glBindTextureUnit(GLuint unit, GLuint texture);
+void glGetTextureImage(GLuint texture, GLint level, GLenum format, GLenum type, GLsizei bufSize, GLvoid *pixels);
+void glGetCompressedTextureImage(GLuint texture, GLint level, GLsizei bufSize, GLvoid *pixels);
+void glGetTextureLevelParameterfv(GLuint texture, GLint level, GLenum pname, GLfloat *params);
+void glGetTextureLevelParameteriv(GLuint texture, GLint level, GLenum pname, GLint *params);
+void glGetTextureParameterfv(GLuint texture, GLenum pname, GLfloat *params);
+void glGetTextureParameterIiv(GLuint texture, GLenum pname, GLint *params);
+void glGetTextureParameterIuiv(GLuint texture, GLenum pname, GLuint *params);
+void glGetTextureParameteriv(GLuint texture, GLenum pname, GLint *params);
+void glCreateVertexArrays(GLsizei n, GLuint *arrays);
+void glDisableVertexArrayAttrib(GLuint vaobj, GLuint index);
+void glEnableVertexArrayAttrib(GLuint vaobj, GLuint index);
+void glVertexArrayElementBuffer(GLuint vaobj, GLuint buffer);
+void glVertexArrayVertexBuffer(GLuint vaobj, GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);
+void glVertexArrayVertexBuffers(GLuint vaobj, GLuint first, GLsizei count, const GLuint *buffers, const GLintptr *offsets, const GLsizei *strides);
+void glVertexArrayAttribBinding(GLuint vaobj, GLuint attribindex, GLuint bindingindex);
+void glVertexArrayAttribFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset);
+void glVertexArrayAttribIFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset);
+void glVertexArrayAttribLFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset);
+void glVertexArrayBindingDivisor(GLuint vaobj, GLuint bindingindex, GLuint divisor);
+void glGetVertexArrayiv(GLuint vaobj, GLenum pname, GLint *param);
+void glGetVertexArrayIndexediv(GLuint vaobj, GLuint index, GLenum pname, GLint *param);
+void glGetVertexArrayIndexed64iv(GLuint vaobj, GLuint index, GLenum pname, GLint64 *param);
+void glCreateSamplers(GLsizei n, GLuint *samplers);
+void glCreateProgramPipelines(GLsizei n, GLuint *pipelines);
+void glCreateQueries(GLenum target, GLsizei n, GLuint *ids);
+void glGetQueryBufferObjecti64v(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
+void glGetQueryBufferObjectiv(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
+void glGetQueryBufferObjectui64v(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
+void glGetQueryBufferObjectuiv(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
+
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 
