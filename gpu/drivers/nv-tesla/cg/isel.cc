@@ -189,8 +189,9 @@ private:
     RelIdx rel_last_;
     struct ImmReg {
         uint32_t bits, v;
+        uint8_t k, bank; // kImm or kCb (c[bank][bits])
     };
-    Vec<ImmReg> imm_cache_; // immediates in registers since the block start
+    Vec<ImmReg> imm_cache_; // immediates and c[] words in registers since the block start
     size_t imm_scan_ = 0;
     uint32_t a1_vtx_ = kNoV; // GP: vertex whose address $a1 holds from LIR index a1_at_ on
     size_t a1_at_ = 0;
@@ -321,13 +322,15 @@ private:
         imm_scan_ = L_.code.size();
         return v;
     }
-    Val imm_reg(uint32_t bits) {
+    Val imm_reg(uint32_t bits) { return const_reg(imm(bits)); }
+    // Immediate or c[] word in a register: the block's earlier copy if any (CSE)
+    Val const_reg(const Val& x) {
         block_scan();
         for (const ImmReg& e : imm_cache_)
-            if (e.bits == bits) return vr(e.v);
+            if (e.k == x.k && e.bits == x.v && (x.k != kCb || e.bank == x.bank)) return vr(e.v);
         const uint32_t t = vnew();
-        emit(mov_imm(0, bits), vr(t));
-        imm_cache_.push(ImmReg{bits, t});
+        mov_to(vr(t), x);
+        imm_cache_.push(ImmReg{x.v, t, x.k, x.bank});
         imm_scan_ = L_.code.size();
         return vr(t);
     }
@@ -336,10 +339,7 @@ private:
         if (flt) x = fmods(x);
         x.neg = x.abs = false;
         if (x.k == kVReg || x.k == kZero) return x;
-        if (x.k == kImm) return imm_reg(x.v);
-        const uint32_t t = vnew();
-        mov_to(vr(t), x);
-        return vr(t);
+        return const_reg(x);
     }
     // Value without float modifiers; folds immediates, sign bit logic on registers (bit exact)
     Val fmods(Val x) {
