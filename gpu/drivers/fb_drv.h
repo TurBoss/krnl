@@ -72,6 +72,10 @@ struct FbDev {
     void (*hw_wait_idle)(FbDev* self) = nullptr;
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
+    // Reads rectangle (x, y, w, h) of the 32 bpp surface at vram_off (pitch_px wide rows) current into dst, rows
+    // packed; false leaves the read to gpu-srv (hw_sync_read and CPU reads of VRAM).
+    bool (*hw_read_rect)(FbDev* self, uint32_t vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w,
+                         uint32_t h, uint32_t* dst) = nullptr;
     // Refresh the CPU view of a host-only primary/back surface before a pixel read or SW draw.
     bool (*hw_sync_front)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Hardware 16-bit depth (Z) and 24-bit Z + 8-bit stencil buffer clears.
@@ -173,10 +177,16 @@ struct FbDev {
     bool (*pipe_query_end)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     // False while the result is not available; with wait, false only when the GPU is lost.
     bool (*pipe_query_result)(FbDev* self, gpu::pipe::Query* q, bool wait, uint64_t& value) = nullptr;
-    // Driver texture layout; nullptr = gpu::pipe linear layout written by gpu-srv.
+    // Driver texture layout, chosen per texture: 0 (or nullptr) keeps the gpu::pipe linear layout written by gpu-srv.
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) = nullptr;
+    // Reads the region back as packed rows (the pipe_tex_write data layout), ordered after submitted GPU work.
+    bool (*pipe_tex_read)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
+                          uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) = nullptr;
+    // Draws honour Texture::first_layer/layers, view targets and Sampler::unnormalized; otherwise gpu-srv treats
+    // textures using them as unsupported by the driver.
+    bool pipe_tex_views = false;
     // Optional hardware mouse cursor hooks (64x64 ARGB8888; nullptr = built-in arrow).
     bool (*hw_cursor_set)(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) = nullptr;
     bool (*hw_cursor_move)(FbDev* self, int32_t x, int32_t y, bool visible) = nullptr;

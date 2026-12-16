@@ -73,6 +73,11 @@ constexpr FmtMap kMap[] = {
     {kNoFmt, kR8G8B8A8Uscaled, false, false},               // kR8G8B8A8Uscaled
     {kNoFmt, kR16G16Sscaled, false, false},                 // kR16G16Sscaled
     {kNoFmt, kR16G16B16A16Sscaled, false, false},           // kR16G16B16A16Sscaled
+    // R8/RG8 snorm, R8/RG8/R16 uint/sint, RG16u, RGBA16u, RGBA8/BGRA8 sRGB: not mapped yet
+    {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false},
+    {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false},
+    {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false},
+    {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false},
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 

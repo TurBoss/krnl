@@ -119,6 +119,7 @@ struct BootInfo {
     uint32_t fb_bpp = 0;       // Bits per pixel
     VirtAddr dev_vbase = 0;    // Per-process device-mapping VA window for PCI BARs / framebuffers
     size_t   dev_vsize = 0;    // (0 = none, the kernel then carves device mappings from the user window)
+    PhysAddr pci_io_phys = 0;  // Memory window onto PCI I/O space (0 = port instructions or none)
     uintptr_t phys_map_base = 0; // Kernel direct-map base for physical RAM (0 = identity, KSEG0 on mips64)
     PhysAddr acpi_lapic_base = 0;  // ACPI MADT Local APIC physical base (or 0)
     PhysAddr acpi_ioapic_base = 0; // ACPI MADT IOAPIC physical base (or 0)

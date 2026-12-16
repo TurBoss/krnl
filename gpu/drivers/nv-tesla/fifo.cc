@@ -65,6 +65,7 @@ void write_fence(Device& d) {
     c.push_put += kFenceWords;
     ++c.seq;
     push_kick(d);
+    c.work = false;
 }
 
 } // namespace
@@ -188,6 +189,7 @@ volatile uint32_t* push_reserve(Device& d, uint32_t words) {
 void push_commit(Device& d, volatile uint32_t* end) {
     Chan& c = d.chan;
     c.push_put = static_cast<uint32_t>((reinterpret_cast<volatile uint8_t*>(end) - d.bar1 - c.push.vram) / 4);
+    c.work = true;
 }
 
 namespace {
@@ -237,16 +239,17 @@ bool push_data(Device& d, uint64_t va, uint32_t words) {
     }
     if (!ib_entry(d, va, words)) return false;
     gp_put(d);
+    c.work = true;
     return true;
 }
 
 // A fence landing in the reserved tail drains the ring and restarts it at the beginning.
 uint32_t fence_emit(Device& d) {
     Chan& c = d.chan;
-    if (c.lost) return c.seq;
+    if (c.lost || !c.work) return c.seq; // nothing after the last fence: waiting for it covers all work
     if (c.push_put + 2 * kFenceWords > c.push_words) {
         if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
-        if (!d.mmio.wait(2000 * kMsec, [&] { return fence_done(d, c.seq); })) {
+        if (!fence_poll(d, c.seq, 2000 * kMsec)) {
             d.fail("fifo: fence timeout at ring wrap");
             accel_lost(d);
             return c.seq;
@@ -258,6 +261,18 @@ uint32_t fence_emit(Device& d) {
 }
 
 // Uncached MMIO reads are slow: only a sequence beyond the cached completion re-reads the reference counter.
+// Spins briefly for short GPU work, then gives the CPU to other threads between polls
+bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
+    constexpr uint64_t kSpinNs = 20'000;
+    const uint64_t start = d.mmio.ns(), end = start + timeout_ns;
+    for (;;) {
+        if (fence_done(d, seq)) return true;
+        const uint64_t now = d.mmio.ns();
+        if (now > end) return fence_done(d, seq);
+        if (now - start > kSpinNs) d.sys.yield();
+    }
+}
+
 bool fence_done(Device& d, uint32_t seq) {
     if (static_cast<int32_t>(d.chan.seq_done - seq) >= 0) return true;
     d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef));
@@ -266,28 +281,42 @@ bool fence_done(Device& d, uint32_t seq) {
 
 namespace {
 
-// Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer: the command the GPU hangs on.
+// Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer, and of the push ring entries before
+// it; entries outside the ring are data (index buffers, push_data). Then a pending VM fault (nv50_fb_intr).
 void log_stuck_entry(Device& d) {
     const Mmio& m = d.mmio;
     const Chan& c = d.chan;
-    const uint32_t e = (m.rd(userd(d, kUserdGpGet)) - 1) & (c.gp_entries - 1);
-    const uint32_t w1 = d.vrd32(c.gpfifo.vram + e * 8ull + 4);
-    const uint64_t va = d.vrd32(c.gpfifo.vram + e * 8ull) | uint64_t{w1 & 0xff} << 32, words = w1 >> 10;
+    const uint32_t get = m.rd(userd(d, kUserdGpGet));
     const uint64_t dget = uint64_t{m.rd(0x003328)} << 32 | m.rd(0x003244);
-    d.log("fifo: stuck entry ", va, " words ", words);
-    d.log("fifo: dma get ", dget);
-    if (va < c.push.va() || va + words * 4 > c.push.va() + c.push.size) return;
-    // Headers: count 28:18, subchannel 15:13, method 12:2; the last 24 before the get pointer
-    uint64_t hdr[24];
-    uint32_t n = 0;
-    for (uint64_t i = 0; i < words;) {
-        const uint64_t at = va + i * 4;
-        if (at >= dget) break;
-        const uint32_t h = d.vrd32(c.push.vram + (at - c.push.va()));
-        hdr[n++ % 24] = uint64_t{(h >> 13 & 7)} << 16 | (h & 0x1ffc) | uint64_t{h >> 18 & 0x7ff} << 32;
-        i += 1 + (h >> 18 & 0x7ff);
+    d.log("fifo: dma get ", dget, " trapped data ", m.rd(0x400708));
+    for (uint32_t back = 1, rings = 0; back <= 8 && rings < 3; ++back) {
+        const uint32_t e = (get - back) & (c.gp_entries - 1);
+        const uint32_t w1 = d.vrd32(c.gpfifo.vram + e * 8ull + 4);
+        const uint64_t va = d.vrd32(c.gpfifo.vram + e * 8ull) | uint64_t{w1 & 0xff} << 32, words = w1 >> 10;
+        d.log("fifo: entry ", va, " words ", words);
+        if (va < c.push.va() || va + words * 4 > c.push.va() + c.push.size) continue;
+        ++rings;
+        // NV50 headers: increasing, non-increasing (0x40000000), long non-increasing (0x00030000, count next)
+        constexpr uint32_t kKeep = 16;
+        uint32_t hdr[kKeep], val[kKeep], n = 0;
+        auto rd = [&](uint64_t i) { return i < words ? d.vrd32(c.push.vram + (va + i * 4 - c.push.va())) : 0u; };
+        for (uint64_t i = 0; i < words && !(back == 1 && va + i * 4 >= dget);) {
+            const uint32_t h = rd(i);
+            const bool inc = (h & 0xe0030003u) == 0, ni = (h & 0xe0030003u) == 0x40000000u;
+            const bool lng = (h & 0xffff0003u) == 0x00030000u;
+            hdr[n % kKeep] = h, val[n % kKeep] = rd(i + 1), ++n;
+            if (!inc && !ni && !lng) break; // not a method header: the walk lost the stream
+            i += lng ? 2 + rd(i + 1) : 1 + (h >> 18 & 0x7ff);
+        }
+        for (uint32_t k = n > kKeep ? n - kKeep : 0; k < n; ++k)
+            d.log("fifo:  header ", hdr[k % kKeep], " data ", val[k % kKeep]);
     }
-    for (uint32_t k = n > 24 ? n - 24 : 0; k < n; ++k) d.log("fifo:  count/subc/mthd ", hdr[k % 24]);
+    const uint32_t vm = m.rd(0x100c90);
+    if (!(vm & 0x80000000u)) return;
+    for (uint32_t i = 0; i < 6; ++i) {
+        m.wr(0x100c90, (vm & 0x00ffffffu) | i << 24);
+        d.log("fifo: vm fault ", i, " ", m.rd(0x100c94));
+    }
 }
 
 } // namespace
@@ -296,7 +325,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     if (d.chan.lost) return false;
     if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_emit(d);
     if (static_cast<int32_t>(seq - d.chan.seq_kicked) > 0) push_kick(d);
-    if (d.mmio.wait(timeout_ns, [&] { return fence_done(d, seq); })) return true;
+    if (fence_poll(d, seq, timeout_ns)) return true;
     const char* before = d.status;
     fifo_poll_errors(d);
     gr_poll_errors(d);

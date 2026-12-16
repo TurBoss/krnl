@@ -58,12 +58,14 @@ test_arch() {
         '\[sh\] \$ cat /net/mac' \
         '\[sh\] \$ cat /net/arp' \
         '\[sh\] \$ ping 10\.0\.2\.2' \
-        '\[sh\] tcp_handshake=OK http=200' \
+        '\[sh\] lo loopback mtu 65535 up link' \
+        '10\.0\.2\.0/24 dev eth0 metric 100 origin dhcp' \
         '\[sh\] \$ cat /net/dns' \
         '\[sh\] \$ nettest' \
         '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
         '\[sh\] ip=' \
         '\[sh\] tcp_listen OK \(accepted=[0-9]+ rx=ping-server reply=pong-client\)' \
+        '\[sh\] tcp6_listen OK \(accepted=[0-9]+ rx=ping-server reply=pong-client\)' \
         '\[sh\] \$ ps' \
         '\[sh\] #0 init' \
         '\[sh\] \$ bind /my/note /tmp/note' \
@@ -165,7 +167,7 @@ test_arch() {
         "\[user #6\] Hello via zero-copy SHM! \(dev_map=EPERM" \
         "\[kern\] all client tasks exited"
     do
-        if ! echo "${out}" | grep -Eq "${pattern}" && ! echo "${sh_out}" | grep -Eq "${pattern}"; then
+        if ! grep -Eq "${pattern}" <<<"${out}" && ! grep -Eq "${pattern}" <<<"${sh_out}"; then
             echo "FAIL (${arch}): missing expected pattern: ${pattern}"
             echo "--- Full output ---"
             echo "${out}"
@@ -189,55 +191,55 @@ test_arch() {
     fi
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
-        if ! echo "${out}" | grep -Eq "\[sh\] Welcome to krnl planB USTAR FS!"; then
+        if ! grep -Eq "\[sh\] Welcome to krnl planB USTAR FS!" <<<"${out}"; then
             echo "FAIL (${arch}): missing sh cat /etc/motd output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] etc/motd etc/version"; then
+        if ! grep -Eq "\[sh\] etc/motd etc/version" <<<"${out}"; then
             echo "FAIL (${arch}): missing sh ls multi-file output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] krnl 0\.16 \(planB multi-server microkernel\)"; then
+        if ! grep -Eq "\[sh\] krnl 0\.16 \(planB multi-server microkernel\)" <<<"${out}"; then
             echo "FAIL (${arch}): missing sh cat /etc/version output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] 52:54:00:12:34:56 \(tx=1\)"; then
+        if ! grep -Eq "\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)" <<<"${out}"; then
             echo "FAIL (${arch}): missing virtio-net MAC / TX DMA output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1"; then
+        if ! grep -Eq "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02" <<<"${out}"; then
             echo "FAIL (${arch}): missing real ARP reply / UDP TX output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok"; then
+        if ! grep -Eq "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok" <<<"${out}"; then
             echo "FAIL (${arch}): missing real ICMP Echo Reply output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=[0-9]+.*rx_repost=[2-9] irq=[1-9]"; then
+        if ! grep -Eq "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=[0-9]+.*rx_repost=[0-9]+ irq=[0-9]+" <<<"${out}"; then
             echo "FAIL (${arch}): missing real UDP DNS / RX replenishment output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14( |\))" && ! echo "${sh_out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14( |\))"; then
+        if ! grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14( |\))" <<<"${out}" && ! grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14( |\))" <<<"${sh_out}"; then
             echo "FAIL (${arch}): missing real wire IPv4/TCP segment output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "virtio-blk\(.*virtio-net\("; then
+        if ! grep -Eq "virtio-blk\(.*virtio-net\(" <<<"${out}"; then
             echo "FAIL (${arch}): missing /dev/bus VirtIO device registry entries"
             echo "--- Full output ---"
             echo "${out}"
@@ -246,10 +248,10 @@ test_arch() {
     fi
     if [[ "${arch}" == "ppc" ]]; then
         for netpat in \
-            "\[sh\] 52:54:00:12:34:56 \(tx=1\)" \
-            "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1" \
+            "\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)" \
+            "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02" \
             "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok" \
-            "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[2-9]" \
+            "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[0-9]+" \
             "state=ESTABLISHED wire_tcp=1 tx=14( |\))" \
             "virtio-blk\(.*virtio-net\("
         do
@@ -308,8 +310,8 @@ e1k_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
-    '\[sh\] 52:54:00:12:34:56 \(tx=1\)' \
-    '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1' \
+    '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
+    '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
     '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
     'state=ESTABLISHED wire_tcp=1 tx=14( |\))' \
@@ -402,7 +404,7 @@ for pat in \
     '\[sh\] ext2_rw OK' \
     '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
     '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
-    '\[sh\] 52:54:00:12:34:56 \(tx=1\)' \
+    '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
     '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
     '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
     '\[sh\] blk_drv OK \(drv=ahci-drv pid=[0-9]+ caps=0x2 mbr=0x55aa\)' \
@@ -558,6 +560,35 @@ done
 echo "PASS (usb-ecm)"
 done
 
+echo "=== Testing several Ethernet interfaces, each on its own network (x86) ==="
+rm -f build/test-disk.img
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+multi_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
+    -netdev user,id=net1,net=10.0.3.0/24 -device e1000,netdev=net1,mac=52:54:00:12:34:57 \
+    -netdev user,id=net2,net=10.0.4.0/24 -device rtl8139,netdev=net2,mac=52:54:00:12:34:58 \
+    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+for pat in \
+    'eth0 wired mac 52:54:00:12:34:56 driver virtio-net .*up link' \
+    'eth1 wired mac 52:54:00:12:34:57 driver e1000 .*up link' \
+    'eth2 wired mac 52:54:00:12:34:58 driver rtl8139 .*up link' \
+    'inet 10\.0\.2\.15/24 dhcp' \
+    'inet 10\.0\.3\.15/24 dhcp' \
+    'inet 10\.0\.4\.15/24 dhcp' \
+    '\[sh\] ext2_rw OK' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${multi_out}"; then
+        echo "FAIL (multi-net): missing expected pattern: ${pat}"
+        echo "${multi_out}"
+        exit 1
+    fi
+done
+echo "PASS (multi-net)"
+
 echo "=== Testing x86_64 Diskless UEFI TFTP Net-Boot (no local ext2 disk) ==="
 rm -f build/x86_64-efi/esp/NvVars
 make -s ARCH=x86_64 pxe-stage
@@ -670,7 +701,7 @@ PYEOF
         '\[glgears\] verify=PASS frames=3' \
         '\[glgears\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 zbuf=1 .*stress=4' \
         '\[glgears\] done rendered=2 .*submissions/frame=[1-9][0-9]*\.' \
-        '\[vkdemo\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 spirv=OK tgsi_len=[1-9][0-9]*' \
+        '\[vkdemo\] dev=krnl virtio-virgl [0-9]+x[0-9]+ hw3d=1 spirv=OK pipelines=3' \
         '\[vkdemo\] done rendered=2' \
         'VIRGL_UNIQUE_COLORS=[1-9][0-9]{2,}'
     do

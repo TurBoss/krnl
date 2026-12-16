@@ -511,6 +511,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .net_irq = 0,
         .arch_name = "ppc64",
         .platform_name = "mac99",
+        .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
     };
 
     kern_main(ops, boot);

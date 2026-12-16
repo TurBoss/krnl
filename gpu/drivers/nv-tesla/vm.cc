@@ -74,6 +74,20 @@ void vm_flush(Device& d, uint32_t engine) {
     (void)d.mmio.wait_eq(0x100c80, 1, 0);
 }
 
+// nv50_vmm_pde() 4 KiB page table of 64 KiB (0x3 | 0x60, VRAM target) spanning 32 MiB; PTEs with aperture 2
+// (snooped host memory, nv50_vmm_valid). The channel instance block takes the PDE directly.
+bool vm_map_sys(Device& d, uint64_t phys, uint64_t bytes) {
+    constexpr uint64_t kSysPage = 4096, kSysPgt = 0x10000;
+    if (!bytes || (phys & (kSysPage - 1)) || bytes > kSysPgt / 8 * kSysPage || !d.chan.inst) return false;
+    Mem& t = d.vm->sys;
+    if (!t && !(t = d.alloc(d.gpu_heap, kSysPgt, 0x1000))) return false;
+    d.vfill(t);
+    for (uint64_t off = 0; off < bytes; off += kSysPage) wr64(d, t.vram + off / kSysPage * 8, (phys + off) | 2u << 4 | 1);
+    wr64(d, d.chan.inst.vram + d.chip->pd_offset + kVmSysBase / kPdeSpan * 8, t.vram | 0x60 | 0x3);
+    vm_flush(d, 0x00);
+    return true;
+}
+
 // A word written through PRAMIN must appear at the same offset in BAR1.
 bool cpu_shows_vram(Device& d, volatile uint8_t* cpu, uint64_t vram) {
     const uint32_t keep = d.pramin.rd32(vram);

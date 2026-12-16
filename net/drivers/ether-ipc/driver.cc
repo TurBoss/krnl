@@ -13,9 +13,8 @@ struct EtherIpcDev {
     int32_t data_fd = -1;
     uint32_t shm_id = 0;
     uintptr_t shm_va = 0;
+    bool gone = false; // the driver process no longer answers
 };
-
-EtherIpcDev g_ether_ipc{};
 
 uint8_t hex_val(char c) {
     if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
@@ -70,6 +69,7 @@ bool ipc_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len_
     rd.aux[0] = d->shm_id;
     rd.offset = 2048;
     const int32_t n = usr::ring_call(*d->ring, rd);
+    d->gone = n < 0 && n != abi::kErrAgain;
     if (n <= 0) return false;
     *frame_out = reinterpret_cast<const volatile uint8_t*>(d->shm_va + 2048);
     *len_out = static_cast<uint32_t>(n);
@@ -81,10 +81,24 @@ void ipc_rx_repost(NicDev* self, uint32_t /*token*/) {
     ++self->rx_reposted;
 }
 
+bool ipc_link_up(NicDev* self) { return !reinterpret_cast<EtherIpcDev*>(self)->gone; }
+
+void ipc_stop(NicDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<EtherIpcDev*>(self);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(d->data_fd), 0, 0, 0, 138));
+    usr::shm_unmap(ring, d->shm_id);
+}
+
 } // namespace
 
-NicDev* probe_ether_ipc(abi::IoRing& ring) {
-    const int32_t afd = usr::p9_open(ring, "/dev/ether0/addr", abi::kOpenRead);
+NicDev* probe_ether_ipc(abi::IoRing& ring, uint32_t unit) {
+    char path[32];
+    const size_t dir = usr::append_uint(path, usr::append_str(path, 0, "/dev/ether"), unit);
+    auto open_file = [&](const char* name, uint32_t flags) {
+        path[usr::append_str(path, dir, name)] = '\0';
+        return usr::p9_open(ring, path, flags);
+    };
+    const int32_t afd = open_file("/addr", abi::kOpenRead);
     if (afd < 0) return nullptr;
     char mbuf[32]{};
     const int32_t mn = usr::p9_read(ring, afd, mbuf, sizeof(mbuf) - 1);
@@ -92,7 +106,9 @@ NicDev* probe_ether_ipc(abi::IoRing& ring) {
     uint8_t mac[6]{};
     if (!parse_mac_str(mbuf, mn, mac)) return nullptr;
 
-    const int32_t dfd = usr::p9_open(ring, "/dev/ether0/data", abi::kOpenRead | abi::kOpenWrite);
+    NicProbe<EtherIpcDev> probe(ring);
+    if (!probe.dev) return nullptr;
+    const int32_t dfd = open_file("/data", abi::kOpenRead | abi::kOpenWrite);
     if (dfd < 0) return nullptr;
 
     const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 137));
@@ -107,13 +123,16 @@ NicDev* probe_ether_ipc(abi::IoRing& ring) {
         return nullptr;
     }
 
-    auto& d = g_ether_ipc;
-    d = EtherIpcDev{};
+    EtherIpcDev& d = *probe.dev;
     d.ring = &ring;
     d.data_fd = dfd;
     d.shm_id = static_cast<uint32_t>(sid);
     d.shm_va = va;
     d.base.name = "ether-ipc";
+    d.base.bus = NicBus::kIsolated;
+    d.base.unit = unit;
+    d.base.stop = ipc_stop;
+    d.base.link_up = ipc_link_up;
     for (size_t i = 0; i < 6; ++i) d.base.mac[i] = mac[i];
     d.base.needs_rx_poll_sleep = true;
     d.base.tx_frame = ipc_tx_frame;
@@ -121,7 +140,7 @@ NicDev* probe_ether_ipc(abi::IoRing& ring) {
     d.base.rx_has_pending = ipc_rx_has_pending;
     d.base.rx_pop = ipc_rx_pop;
     d.base.rx_repost = ipc_rx_repost;
-    return &d.base;
+    return probe.done();
 }
 
 } // namespace net

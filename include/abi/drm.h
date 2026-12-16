@@ -26,6 +26,7 @@ enum class DrmOp : uint32_t {
     kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
     kPipeQuery    = 11, // Write PipeQueryResult of pipe query handle to client SHM (cs_shm_id, cs_shm_off); flags kPipeQueryWait
+    kBufRead      = 12, // Copy width bytes at offset x of BO handle to client SHM (cs_shm_id, cs_shm_off) after prior work
 };
 
 // Capability bits reported in DrmResp::caps
@@ -62,7 +63,10 @@ constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-
 constexpr uint32_t kTexCopyFlipY = 1u << 0; // destination row i takes source row sy + h - 1 - i (GL bottom-up reads)
 // Texel conversion to a GL texture base format (bits 8..10): RGB forces alpha 1, luminance and intensity replicate red
 constexpr uint32_t kTexCopyBaseShift = 8, kTexCopyBaseMask = 7u << kTexCopyBaseShift;
-enum : uint32_t { kTexCopyBaseRgba, kTexCopyBaseRgb, kTexCopyBaseLum, kTexCopyBaseLumAlpha, kTexCopyBaseAlpha, kTexCopyBaseInt };
+enum : uint32_t {
+    kTexCopyBaseRgba, kTexCopyBaseRgb, kTexCopyBaseLum, kTexCopyBaseLumAlpha, kTexCopyBaseAlpha, kTexCopyBaseInt,
+    kTexCopyBaseRed, kTexCopyBaseRg,
+};
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
@@ -225,13 +229,15 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetIndexBuffer = 0x020D, // [hdr, handle (kPipeNone), offset, index_bytes (1, 2, 4), restart_en, restart_index]
     kPipeSetConstants   = 0x020E, // [hdr, stage, binding, nbytes, data...] (inline, replaces the binding)
     kPipeBindConstBuffer= 0x020F, // [hdr, stage, binding, handle (kPipeNone), offset, size]
-    kPipeSetTexture     = 0x0210, // [hdr, stage, unit, handle (kPipeNone), target, swizzle (4 x u8), base_level, max_level]
+    kPipeSetTexture     = 0x0210, // [hdr, stage, unit, handle (kPipeNone), target, swizzle (4 x u8), base_level, max_level,
+                                  //  optional first_layer, layers (0 = to the end)]: target and range form a view
     kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
-                                  //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32)]
+                                  //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32), optional kPipeSampler*]
     kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
     kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance,
                                   //  optional min_index, max_index: the index values used, before base_vertex]
-    kPipeClear          = 0x0214, // [hdr, mask (kPipeClear*), r, g, b, a, depth (f32), stencil]
+    kPipeClear          = 0x0214, // [hdr, mask (kPipeClear*), r, g, b, a (f32; u32/i32 for integer targets), depth (f32),
+                                  //  stencil]
     kBufWrite           = 0x0215, // [hdr, handle, offset, nbytes, data...]
     kTexWrite           = 0x0216, // [hdr, handle, level, layer, x, y, w, h, data... (texture format, packed rows)]
     kPipeCopyBuffer     = 0x0217, // [hdr, dst_handle, dst_off, src_handle, src_off, nbytes]
@@ -252,6 +258,9 @@ enum class GpuCmdOp : uint16_t {
                                   //  one active query per type; the query object is created on first use
     kPipeQueryEnd       = 0x021F, // [hdr, id]; the result follows with DrmOp::kPipeQuery
     kPipeQueryDestroy   = 0x0220, // [hdr, id] ends the query if active and releases it
+    kPipeCopyTexBuffer  = 0x0221, // [hdr, flags (kPipeCopy*), tex_handle, level, layer, x, y, w, h, layers, buf_handle,
+                                  //  buf_offset, row_bytes, layer_bytes] raw texels (4x4 blocks when compressed) between
+                                  //  a texture region and a buffer; layer = first array layer, cube face or 3D slice
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -295,7 +304,8 @@ struct PipeCaps {
     uint32_t max_vs_insts, max_fs_insts, max_temps;
     uint32_t max_point_size, max_line_width; // f32 bits
     uint32_t samples_bits; // counter bits of PipeQueryType::kSamplesPassed, 0 when samples are not counted
-    uint32_t reserved[12];
+    uint32_t point_size_gran, line_width_gran; // antialiased size steps, f32 bits; 0 = integral sizes only
+    uint32_t reserved[10];
 };
 static_assert(sizeof(PipeCaps) == 128);
 
@@ -312,6 +322,9 @@ enum class PipeFmt : uint32_t {
     kR16G16B16A16Snorm, kR16G16Sint, kR16G16B16A16Sint, kR32Uint, kR32G32Uint, kR32G32B32Uint,
     kR32G32B32A32Uint, kR32Sint, kR32G32Sint, kR32G32B32Sint, kR32G32B32A32Sint, kR8G8B8A8Uscaled,
     kR16G16Sscaled, kR16G16B16A16Sscaled,
+    // Further texture formats
+    kR8Snorm, kR8G8Snorm, kR8Uint, kR8Sint, kR8G8Uint, kR8G8Sint, kR16Uint, kR16Sint, kR16G16Uint, kR16G16B16A16Uint,
+    kR8G8B8A8Srgb, kB8G8R8A8Srgb,
     kCount
 };
 
@@ -333,7 +346,9 @@ enum class PipeLogicOp : uint32_t {
     kClear, kAnd, kAndReverse, kCopy, kAndInverted, kNoop, kXor, kOr, kNor, kEquiv, kInvert, kOrReverse, kCopyInverted,
     kOrInverted, kNand, kSet,
 };
-enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge };
+// kClamp: GL_CLAMP (GL 2.1 section 3.8.7), coordinates clamped to [0, 1] (rectangles [0, size]); linear filtering
+// at the edges blends with the border colour, nearest filtering acts as clamp to edge.
+enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge, kClamp };
 enum class PipeFilter : uint32_t { kNearest, kLinear };
 enum class PipeMipFilter : uint32_t { kNone, kNearest, kLinear };
 enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect };
@@ -385,6 +400,13 @@ struct PipeQueryResult {
     uint64_t value;
 };
 static_assert(sizeof(PipeQueryResult) == 16);
+// kPipeCopyTexBuffer flags: direction and the aspect of a packed depth/stencil texel (Z24S8: depth as 4 bytes with
+// the 24-bit value in the low bits, upper byte 0 when read and kept when written; stencil as 1 byte)
+constexpr uint32_t kPipeCopyToBuffer = 1u << 0;
+constexpr uint32_t kPipeCopyDepth    = 1u << 1;
+constexpr uint32_t kPipeCopyStencil  = 1u << 2;
+// kPipeSetSampler flags: texel-space coordinates, sampling the view's base level
+constexpr uint32_t kPipeSamplerUnnormalized = 1u << 0;
 
 struct PipeStencil {
     uint32_t func, fail, zfail, zpass, ref, mask, writemask;

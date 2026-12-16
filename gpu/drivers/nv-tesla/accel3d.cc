@@ -7,6 +7,7 @@
 // vendor-neutral IR modules compiled by cg/ (docs/nv-tesla-3d.md).
 
 #include "accel.h"
+#include "../nv-common/g80_state.h"
 #include "core/mem.h"
 
 namespace fb::nvt {
@@ -476,7 +477,6 @@ void copy2d(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t w, uint32_t h
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k3d, mSerialize, 0);
 }
-constexpr uint32_t kCopyWords = 44;
 
 // One row from x = src_x of src to x = 0 of dst, ordered like copy2d.
 void copy_row(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t src_x, uint32_t w) {
@@ -491,6 +491,8 @@ void copy_row(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t src_x, uint
 }
 
 // w x h pixels from (sx, sy) of src to (dx, dy) of dst, ordered like copy2d.
+} // namespace
+
 void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
                uint32_t w, uint32_t h) {
     pb.mthd(k3d, mSerialize, 0);
@@ -502,6 +504,8 @@ void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k3d, mSerialize, 0);
 }
+
+namespace {
 
 Surf2d pitch_of(const CSurf& c) { return {kVmBase + c.key, c.pitch_px * 4, c.w, c.h, false}; }
 Surf2d block_of(const CSurf& c) { return {kVmColorBase + c.mem.vram, 0, c.w, c.h, true}; }
@@ -1344,6 +1348,50 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
     return fence_wait(d, fence_emit(d));
 }
 
+// Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
+// pitch surface in chunks of rows, the CPU reads cached memory instead of single uncached BAR1 words.
+bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                  uint32_t* dst) {
+    Device& d = dev(self);
+    Accel& a = *d.accel;
+    Staging& st = d.stage;
+    const uint32_t sp = (w * 4 + 63) & ~63u; // 2D pitches stay multiples of 64 bytes
+    uint64_t key;
+    // Small reads cost fewer BAR reads than a GPU copy round trip
+    if (!st.bytes || uint64_t{w} * h < 256 || w > 8192 || sp > st.bytes || !to_vram(d, vram_off, uint64_t{pitch_px} * 4 * (y + h), key))
+        return false;
+    if (!st.mapped && !(st.mapped = vm_map_sys(d, st.phys, st.bytes))) {
+        st.bytes = 0;
+        return false;
+    }
+    batch_flush(d);
+    Surf2d src{kVmBase + key, pitch_px * 4, pitch_px, y + h, false};
+    for (size_t i = 0; i < a.cs.size(); ++i)
+        if (a.cs[i].active && a.cs[i].key == key) {
+            if (x + w > a.cs[i].w || y + h > a.cs[i].h) return false;
+            src = block_of(a.cs[i]);
+        }
+    for (size_t i = 0; i < a.zs.size(); ++i)
+        if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
+    if (!src.block && ((src.pitch & 63) || (key & 0xff) || x + w > pitch_px)) return false;
+    const uint32_t rows = st.bytes / sp;
+    for (uint32_t r = 0; r < h; r += rows) {
+        const uint32_t n = h - r < rows ? h - r : rows;
+        {
+            Pb pb(d, kCopyWords);
+            if (!pb.ok()) return false;
+            copy_rect(pb, {kVmSysBase, sp, w, n, false}, src, 0, 0, x, y + r, w, n);
+        }
+        if (!fence_wait(d, fence_emit(d)) || !d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return false;
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto* row = reinterpret_cast<const uint32_t*>(const_cast<const uint8_t*>(st.cpu) + size_t{i} * sp);
+            uint32_t* out = dst + size_t{r + i} * w;
+            for (uint32_t j = 0; j < w; ++j) out[j] = abi::le32_to_cpu(row[j]);
+        }
+    }
+    return true;
+}
+
 // One-time object binding and 3D defaults (Mesa nv50_screen_init_hwctx order).
 bool init_classes(Device& d) {
     Accel& a = *d.accel;
@@ -1543,7 +1591,7 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
                   uint64_t span, bool zeta, uint32_t layers) {
     Accel& a = *d.accel;
-    const uint32_t fmt = bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
+    const uint32_t fmt = raw_2d_fmt(bpp);
     if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth || !layers) return nullptr;
     for (uint32_t l = 0; l < levels; ++l)
         if (lvl[l] & (bpp - 1)) return nullptr; // bpp is a power of two (fmt)
@@ -1813,13 +1861,14 @@ bool hw_tex_copy(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t 
     return true;
 }
 
-// Half-size mip level: an exact 2:1 bilinear blit with centre origin averages each 2x2 block.
+// Half-size mip level: a bilinear blit with centre origin. Positions address texel centres (pipe.cc blit_axis):
+// pixel i reads at step * i + step / 2 - 0.5, so 2:1 averages each 2x2 block; NPOT steps are 32.32 fixed point.
 bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h, uint8_t tex_fmt) {
     Device& d = dev(self);
     uint32_t fmt, bpp;
     uint64_t dv, sv;
     const uint32_t dw = w > 1 ? w / 2 : 1, dh = h > 1 ? h / 2 : 1;
-    if (w < 2 || h < 2 || w > kMaxDim || h > kMaxDim || !tex_fmt2d(tex_fmt, fmt, bpp) ||
+    if ((w < 2 && h < 2) || w > kMaxDim || h > kMaxDim || !tex_fmt2d(tex_fmt, fmt, bpp) ||
         !to_vram(d, dst_off, uint64_t{dw} * dh * bpp, dv) || !to_vram(d, src_off, uint64_t{w} * h * bpp, sv))
         return false;
     // 2D pitch surfaces need 64-byte pitches and 256-byte aligned bases (as tex_pad); small levels stay on the CPU
@@ -1833,7 +1882,11 @@ bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t
     surf2d(pb, k2dDstFormat + 0x30, {kVmBase + sv, w * bpp, w, h, false, fmt});
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k2d, 0x088c, 0x10); // BLIT_CONTROL: bilinear, centre origin
-    pb.mthd(k2d, 0x08b0, 0, 0, dw, dh, 0, w / dw, 0, h / dh, 0, 0, 0, 0);
+    const uint64_t du = nv::g80::step_32_32(w, dw, false), dv_dy = nv::g80::step_32_32(h, dh, false);
+    const uint64_t ox = (du >> 1) - (1ull << 31), oy = (dv_dy >> 1) - (1ull << 31);
+    pb.mthd(k2d, 0x08b0, 0, 0, dw, dh, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32),
+            static_cast<uint32_t>(dv_dy), static_cast<uint32_t>(dv_dy >> 32), static_cast<uint32_t>(ox),
+            static_cast<uint32_t>(ox >> 32), static_cast<uint32_t>(oy), static_cast<uint32_t>(oy >> 32));
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k3d, mSerialize, 0);
     return true;
@@ -1884,6 +1937,7 @@ void accel3d_lost(Device& d) {
     b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
     b.hw_flush = nullptr;
     b.hw_sync_read = nullptr;
+    b.hw_read_rect = nullptr;
     b.hw_upload_tex = nullptr;
     b.hw_upload_tex16 = nullptr;
     b.hw_tex_copy = nullptr;
@@ -1910,6 +1964,8 @@ void accel3d_lost(Device& d) {
     b.pipe_blit = nullptr;
     b.pipe_tex_size = nullptr;
     b.pipe_tex_write = nullptr;
+    b.pipe_tex_read = nullptr;
+    b.pipe_tex_views = false;
     b.pipe_query_create = nullptr; // pipe_query_destroy stays: gpu-srv still frees its objects
     b.pipe_query_begin = nullptr;
     b.pipe_query_end = nullptr;
@@ -1929,6 +1985,7 @@ void accel3d_hook(Device& d) {
     b.hw_flush = hw_flush;
     b.hw_wait_idle = hw_wait_idle;
     b.hw_sync_read = hw_sync_read;
+    b.hw_read_rect = hw_read_rect;
     b.hw_upload_tex = hw_upload_tex;
     b.hw_upload_tex16 = hw_upload_tex16;
     b.hw_tex_copy = hw_tex_copy;

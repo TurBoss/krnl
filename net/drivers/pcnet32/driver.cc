@@ -189,8 +189,6 @@ struct NicPcnet32 {
     }
 };
 
-NicPcnet32 g_pcnet32{};
-
 void pcnet32_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t len) {
     auto* d = reinterpret_cast<NicPcnet32*>(self);
     if (!frame || len == 0 || len > 1514u) return;
@@ -281,8 +279,9 @@ void pcnet32_ack_irq(NicDev* self) {
 } // namespace
 
 NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    NicPcnet32& d = g_pcnet32;
-    d = NicPcnet32{};
+    NicProbe<NicPcnet32> probe(ring);
+    if (!probe.dev) return nullptr;
+    NicPcnet32& d = *probe.dev;
 
     // BAR0 = I/O ports, BAR1 = memory-mapped registers.
     if (abi::pci_bar_va(pinfo, 1) != 0) {
@@ -337,11 +336,9 @@ NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     //    0x0200..0x027F: 8 x 16 B TX descriptors
     //    0x1000..0x6FFF: 16 x 1536 B RX buffers
     //    0x7000..0x9FFF: 8 x 1536 B dedicated TX buffers
-    const uintptr_t dma_va = nic_dma_va_base();
     uint64_t dma_pa = 0;
-    if (!nic_alloc_dma(ring, dma_va, kDmaSize, &dma_pa) || dma_pa + kDmaSize > 0x100000000ULL) {
-        return nullptr;
-    }
+    const uintptr_t dma_va = nic_dma_alloc(&d.base, ring, kDmaSize, &dma_pa, kDma32);
+    if (!dma_va) return nullptr;
     d.dma_pa = dma_pa;
 
     auto* raw = reinterpret_cast<uint8_t*>(dma_va);
@@ -404,12 +401,7 @@ NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!idon) return nullptr;
 
     // 6. Claim PCI IRQ (if available) and start the controller (clear IDON, set STRT and IENA).
-    if (pinfo.irq > 0 && pinfo.irq < 128u) {
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102)) == 0) {
-            d.base.irq_id = pinfo.irq;
-            d.irq_claimed = true;
-        }
-    }
+    d.irq_claimed = nic_claim_irq(&d.base, ring, pinfo.irq);
     d.write_csr(kCsr0, kCsr0Idon | kCsr0Strt | (d.irq_claimed ? kCsr0Iena : 0u));
 
     d.base.name = (pinfo.device == abi::kPciDevAmdPcnetHome) ? "pcnet-home" : "pcnet32";
@@ -419,7 +411,7 @@ NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop = pcnet32_rx_pop;
     d.base.rx_repost = pcnet32_rx_repost;
     d.base.ack_irq = pcnet32_ack_irq;
-    return &d.base;
+    return probe.done();
 }
 
 } // namespace net

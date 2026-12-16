@@ -51,6 +51,8 @@ inline constexpr uint32_t kHandleNotify = 0xbeef0301; // NV_DMA_IN_MEMORY over t
 // Further channel VM views of all VRAM with block-linear storage types (g80_vm.xml), not bank swizzled so they
 // share VRAM with pitch data (nouveau nv50_mem_new type 1): Z24_S8_MS1 for zeta, BLOCKLINEAR for colour.
 inline constexpr uint64_t kVmZetaBase = 0x2000000000ull, kVmColorBase = 0x3000000000ull;
+// Channel VM window of system memory pages (snooped), 4 KiB pages
+inline constexpr uint64_t kVmSysBase = 0x3800000000ull;
 inline constexpr uint32_t kKindZ24S8 = 0x20, kKindBlockLinear = 0x70;
 
 // NV50 PFIFO engine ids for RAMHT contexts (nv04_fifo_runl_ctor): DMA objects 0, PGRAPH 1.
@@ -65,6 +67,7 @@ struct Chan {
     uint32_t push_put = 0, push_words = 0, push_start = 0;
     uint32_t seq = 0, seq_kicked = 0;
     uint32_t seq_done = 0; // last completed sequence read from USERD, refreshed only when it is behind
+    bool work = false; // methods or data queued after the last fence
     bool lost = false; // a fence timed out: the channel is not used again
 };
 
@@ -75,6 +78,15 @@ struct Gr {
 // Page tables of the BAR1 VM and the channel VM, one per 512 MiB PDE.
 struct Vm {
     gpu::Vec<Mem> bar, gpu;
+    Mem sys; // 4 KiB page table of the kVmSysBase window
+};
+
+// Cached system memory the GPU writes through kVmSysBase: CPU reads of GPU results without uncached BAR reads
+struct Staging {
+    volatile uint8_t* cpu = nullptr;
+    uint64_t phys = 0;
+    uint32_t bytes = 0;
+    bool mapped = false; // in the channel VM
 };
 
 struct Accel;
@@ -92,6 +104,7 @@ struct Device : nv::Gpu {
     bool gddr5 = false;   // 0x100714 memory type 4 (nv50_ram_ctor), selects a ctxnv50 default
     uint8_t sifc_order = 0; // SIFC bitmap byte order in a data word, measured by accel_init (0: unusable)
     Accel* accel = nullptr; // 3D context (accel3d.cc), nullptr without 3D
+    Staging stage;
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
@@ -100,6 +113,8 @@ inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<
 bool vm_init(Device& d);
 void vm_join(Device& d, uint64_t inst);
 void vm_flush(Device& d, uint32_t engine);
+// Maps the physically contiguous system memory [phys, phys + bytes) at kVmSysBase in the channel VM
+bool vm_map_sys(Device& d, uint64_t phys, uint64_t bytes);
 // True when a PRAMIN write to VRAM `vram` reads back at the CPU address `cpu`.
 bool cpu_shows_vram(Device& d, volatile uint8_t* cpu, uint64_t vram);
 bool bar1_linear(Device& d, uint64_t at);
@@ -123,6 +138,7 @@ bool push_data(Device& d, uint64_t va, uint32_t words);
 uint32_t fence_emit(Device& d);
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Device& d, uint32_t seq);
+[[nodiscard]] bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns);
 
 // gr.cc / grctx.cc
 bool gr_init(Device& d);

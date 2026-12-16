@@ -534,17 +534,21 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         dfd = open_retry(ring, path, abi::kOpenRead | abi::kOpenWrite);
     }
 
+    // Isolated drivers run as elf-exec, too, so the program under test is the one that adds to the count.
+    auto live_programs = [&]() {
+        static char ps[4096];
+        const int32_t fd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
+        const int32_t n = (fd >= 0) ? usr::p9_read(ring, fd, ps, sizeof(ps) - 1) : -1;
+        if (fd >= 0) usr::close(ring, fd);
+        ps[n > 0 ? n : 0] = '\0';
+        uint32_t count = 0;
+        for (const char* q = ps; *q; ++q) count += starts_with(q, " elf-exec ") && q[10] != 'Z';
+        return count;
+    };
     // An external program only sees PTY input sent after sh switched the line back to cooked mode.
-    auto wait_child = [&]() {
-        static char ps[2048];
+    auto wait_child = [&](uint32_t before) {
         for (int i = 0; i < 500; ++i) {
-            const int32_t fd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
-            const int32_t n = (fd >= 0) ? usr::p9_read(ring, fd, ps, sizeof(ps) - 1) : -1;
-            if (fd >= 0) usr::close(ring, fd);
-            ps[n > 0 ? n : 0] = '\0';
-            for (const char* q = ps; *q; ++q) {
-                if (starts_with(q, " elf-exec ") && q[10] != 'Z') return true;
-            }
+            if (live_programs() > before) return true;
             pause();
         }
         return false;
@@ -560,8 +564,9 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     }
     if (ok) {
         stage = "elf-echo";
+        const uint32_t before = live_programs();
         ok = send("/fs/bin/wc\r", 11) && expect("/fs/bin/wc\r\n", 1000);
-        if (ok) stage = "elf-spawn", ok = wait_child();
+        if (ok) stage = "elf-spawn", ok = wait_child(before);
         if (ok) {
             stage = "elf-output";
             ok = send("one two\r", 8) && send("\x04", 1) && expect("lines=1 words=2 bytes=8", 1000) &&
@@ -2436,9 +2441,9 @@ static const char* g_ctl_path = "/dev/consctl";
                                            reinterpret_cast<uintptr_t>(s),
                                            static_cast<uint32_t>(usr::cstr_len(s)), 0, 233));
     };
-    auto make_path = [](char* dst, char id_ch, const char* leaf) {
+    auto make_path = [](char* dst, const char* id, const char* leaf) {
         size_t p = usr::append_str(dst, 0, "/net/tcp/");
-        dst[p++] = id_ch;
+        p = usr::append_str(dst, p, id);
         dst[p++] = '/';
         p = usr::append_str(dst, p, leaf);
         dst[p] = '\0';
@@ -2454,14 +2459,14 @@ static const char* g_ctl_path = "/dev/consctl";
         net_rd(c1_cl, c1id, sizeof(c1id));
         net_rd(c2_cl, c2id, sizeof(c2id));
         char lp[32], c1p[32], c2p[32];
-        make_path(lp, lid[0], "ctl");
+        make_path(lp, lid, "ctl");
         const int32_t l_ctl = open_retry(ring, lp, abi::kOpenWrite);
         net_wr(l_ctl, "announce 9090");
         usr::close(ring, l_ctl);
 
         // Connect BOTH clients before accepting either (tests accept_q backlog!).
-        make_path(c1p, c1id[0], "ctl");
-        make_path(c2p, c2id[0], "ctl");
+        make_path(c1p, c1id, "ctl");
+        make_path(c2p, c2id, "ctl");
         const int32_t c1_ctl = open_retry(ring, c1p, abi::kOpenWrite);
         const int32_t c2_ctl = open_retry(ring, c2p, abi::kOpenWrite);
         net_wr(c1_ctl, "connect 127.0.0.1!9090");
@@ -2470,16 +2475,16 @@ static const char* g_ctl_path = "/dev/consctl";
         usr::close(ring, c2_ctl);
 
         // Accept BOTH from backlog!
-        make_path(lp, lid[0], "listen");
+        make_path(lp, lid, "listen");
         const int32_t l_acc = open_retry(ring, lp, abi::kOpenRead);
         char a1id[8]{}, a2id[8]{};
         net_rd(l_acc, a1id, sizeof(a1id));
         net_rd(l_acc, a2id, sizeof(a2id));
         usr::close(ring, l_acc);
 
-        if (a1id[0] >= '0' && a1id[0] <= '7' && a2id[0] >= '0' && a2id[0] <= '7' && a1id[0] != a2id[0]) {
-            make_path(c1p, c1id[0], "data");
-            make_path(c2p, c2id[0], "data");
+        if (a1id[0] && a2id[0] && !cmd_eq(a1id, a2id)) {
+            make_path(c1p, c1id, "data");
+            make_path(c2p, c2id, "data");
             const int32_t c1_d = open_retry(ring, c1p, abi::kOpenWrite);
             const int32_t c2_d = open_retry(ring, c2p, abi::kOpenWrite);
             net_wr(c1_d, "C1-OK");
@@ -2488,8 +2493,8 @@ static const char* g_ctl_path = "/dev/consctl";
             usr::close(ring, c2_d);
 
             char a1p[32], a2p[32], rx1[16]{}, rx2[16]{};
-            make_path(a1p, a1id[0], "data");
-            make_path(a2p, a2id[0], "data");
+            make_path(a1p, a1id, "data");
+            make_path(a2p, a2id, "data");
             const int32_t a1_d = open_retry(ring, a1p, abi::kOpenRead);
             const int32_t a2_d = open_retry(ring, a2p, abi::kOpenRead);
             net_rd(a1_d, rx1, sizeof(rx1));
@@ -2499,8 +2504,8 @@ static const char* g_ctl_path = "/dev/consctl";
 
             backlog_ok = (rx1[0] == 'C' && rx1[1] == '1' && rx2[0] == 'C' && rx2[1] == '2');
 
-            make_path(a1p, a1id[0], "ctl");
-            make_path(a2p, a2id[0], "ctl");
+            make_path(a1p, a1id, "ctl");
+            make_path(a2p, a2id, "ctl");
             const int32_t a1_c = open_retry(ring, a1p, abi::kOpenWrite);
             const int32_t a2_c = open_retry(ring, a2p, abi::kOpenWrite);
             net_wr(a1_c, "close");
@@ -3142,10 +3147,15 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
                                     exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/df",
                                                   "/ext2/bin/df -i /ext2", df_out, sizeof(df_out)) == 0 &&
                                     str_contains(df_out, "Inodes") && str_contains(df_out, "% /ext2"));
-                char if_out[128]{}, pg_out[128]{};
+                static char if_out[640];
+                char pg_out[128]{};
                 const bool net_tools_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ifconfig",
-                                                         "/ext2/bin/ifconfig", if_out, sizeof(if_out)) == 0 &&
-                                           str_contains(if_out, "ip=") &&
+                                                         "/ext2/bin/ifconfig eth0 add 192.0.2.1/24", if_out, sizeof(if_out)) == 0 &&
+                                           exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ifconfig",
+                                                         "/ext2/bin/ifconfig eth0", if_out, sizeof(if_out)) == 0 &&
+                                           str_contains(if_out, "inet 10.0.2.15/24 dhcp") && str_contains(if_out, "inet 192.0.2.1/24 static") &&
+                                           exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ifconfig",
+                                                         "/ext2/bin/ifconfig eth0 del 192.0.2.1/24", if_out, sizeof(if_out)) == 0 &&
                                            exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ping",
                                                          "/ext2/bin/ping gateway", pg_out, sizeof(pg_out)) == 0 &&
                                            str_contains(pg_out, "10.0.2.2 icmp_echo_reply"));
@@ -3835,7 +3845,35 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
+// The network server gives up its second interface if that is an e1000, for the isolated driver.
+// Takes the second interface or disk out of its service, if `status` shows that `driver` runs it.
+bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* status, const char* driver,
+                   const char* ctl, const char* cmd) {
+    const int32_t fd = usr::p9_open(ring, status, abi::kOpenRead);
+    if (fd < 0) return false;
+    char* text = shm_buf + 2560;
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 256, 0, 88);
+    rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+    rd.aux[0] = shm_id;
+    rd.offset = 2560;
+    const int32_t n = ring_call_retry(ring, rd);
+    usr::close(ring, fd);
+    const int32_t len = static_cast<int32_t>(usr::cstr_len(driver));
+    bool found = false;
+    for (int32_t i = 0; i + len <= n && !found; ++i) found = starts_with(text + i, driver);
+    const int32_t cfd = found ? usr::p9_open(ring, ctl, abi::kOpenWrite) : -1;
+    if (cfd < 0) return false;
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), reinterpret_cast<uintptr_t>(cmd),
+                                static_cast<uint32_t>(usr::cstr_len(cmd)), 0, 88);
+    wr.flags = abi::kSqeFlagWaitReply;
+    const int32_t w = ring_call_retry(ring, wr);
+    usr::close(ring, cfd);
+    return w > 0;
+}
+
 [[gnu::noinline]] void run_pcitest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    (void)release_spare(ring, shm_id, shm_buf, "/net/eth1/status", "driver e1000 ", "/net/ctl", "detach eth1");
+    (void)release_spare(ring, shm_id, shm_buf, "/dev/blk0.ctl", " blk1=ahci", "/dev/blk0.ctl", "detach blk1");
     // 1. Start user-space devmgr via /proc/svc so it enumerates /dev/pci & binds matching drivers.
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
     if (sfd >= 0) {
@@ -6266,59 +6304,62 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
 
-        // Plan 9 TCP server socket test: announce 8080 -> connect 127.0.0.1!8080 -> listen -> data exchange.
-        int32_t l_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
-        char lcid[16]{};
-        shm_rd(l_clone, lcid, sizeof(lcid));
-        int32_t l_ctl = open_conv("tcp", lcid, "ctl", abi::kOpenRead | abi::kOpenWrite);
-        wr_str(l_ctl, "announce 8080");
-        cl_fd(l_ctl);
+        // Plan 9 TCP server socket test: announce 8080 -> connect -> listen -> data exchange, over IPv4 and IPv6.
+        for (uint32_t v6 = 0; v6 < 2; ++v6) {
+            int32_t l_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+            char lcid[16]{};
+            shm_rd(l_clone, lcid, sizeof(lcid));
+            int32_t l_ctl = open_conv("tcp", lcid, "ctl", abi::kOpenRead | abi::kOpenWrite);
+            wr_str(l_ctl, "announce 8080");
+            cl_fd(l_ctl);
 
-        int32_t c_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
-        char ccid[16]{};
-        shm_rd(c_clone, ccid, sizeof(ccid));
-        int32_t c_ctl = open_conv("tcp", ccid, "ctl", abi::kOpenRead | abi::kOpenWrite);
-        wr_str(c_ctl, "connect 127.0.0.1!8080");
-        cl_fd(c_ctl);
+            int32_t c_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+            char ccid[16]{};
+            shm_rd(c_clone, ccid, sizeof(ccid));
+            int32_t c_ctl = open_conv("tcp", ccid, "ctl", abi::kOpenRead | abi::kOpenWrite);
+            wr_str(c_ctl, v6 ? "connect [::1]!8080" : "connect 127.0.0.1!8080");
+            cl_fd(c_ctl);
 
-        int32_t l_lis = open_conv("tcp", lcid, "listen", abi::kOpenRead);
-        char acc_id[16]{};
-        shm_rd(l_lis, acc_id, sizeof(acc_id));
-        cl_fd(l_lis);
+            int32_t l_lis = open_conv("tcp", lcid, "listen", abi::kOpenRead);
+            char acc_id[16]{};
+            shm_rd(l_lis, acc_id, sizeof(acc_id));
+            cl_fd(l_lis);
 
-        int32_t c_data = open_conv("tcp", ccid, "data", abi::kOpenRead | abi::kOpenWrite);
-        int32_t a_data = open_conv("tcp", acc_id, "data", abi::kOpenRead | abi::kOpenWrite);
-        wr_str(c_data, "ping-server");
-        char srv_rx[32]{};
-        shm_rd(a_data, srv_rx, sizeof(srv_rx));
-        wr_str(a_data, "pong-client");
-        char cli_rx[32]{};
-        shm_rd(c_data, cli_rx, sizeof(cli_rx));
-        cl_fd(a_data);
-        cl_fd(c_data);
-        int32_t a_ctl = open_conv("tcp", acc_id, "ctl", abi::kOpenWrite);
-        wr_str(a_ctl, "close");
-        cl_fd(a_ctl);
-        int32_t c_ctl2 = open_conv("tcp", ccid, "ctl", abi::kOpenWrite);
-        wr_str(c_ctl2, "close");
-        cl_fd(c_ctl2);
-        int32_t l_ctl2 = open_conv("tcp", lcid, "ctl", abi::kOpenWrite);
-        wr_str(l_ctl2, "close");
-        cl_fd(l_ctl2);
-        cl_fd(c_clone);
-        cl_fd(l_clone);
+            int32_t c_data = open_conv("tcp", ccid, "data", abi::kOpenRead | abi::kOpenWrite);
+            int32_t a_data = open_conv("tcp", acc_id, "data", abi::kOpenRead | abi::kOpenWrite);
+            wr_str(c_data, "ping-server");
+            char srv_rx[32]{};
+            shm_rd(a_data, srv_rx, sizeof(srv_rx));
+            wr_str(a_data, "pong-client");
+            char cli_rx[32]{};
+            shm_rd(c_data, cli_rx, sizeof(cli_rx));
+            cl_fd(a_data);
+            cl_fd(c_data);
+            int32_t a_ctl = open_conv("tcp", acc_id, "ctl", abi::kOpenWrite);
+            wr_str(a_ctl, "close");
+            cl_fd(a_ctl);
+            int32_t c_ctl2 = open_conv("tcp", ccid, "ctl", abi::kOpenWrite);
+            wr_str(c_ctl2, "close");
+            cl_fd(c_ctl2);
+            int32_t l_ctl2 = open_conv("tcp", lcid, "ctl", abi::kOpenWrite);
+            wr_str(l_ctl2, "close");
+            cl_fd(l_ctl2);
+            cl_fd(c_clone);
+            cl_fd(l_clone);
 
-        pos = 0;
-        pos = usr::append_str(line, pos, (is_id(acc_id) && cmd_eq(srv_rx, "ping-server") && cmd_eq(cli_rx, "pong-client"))
-                                         ? "[sh] tcp_listen OK (accepted=" : "[sh] tcp_listen FAIL (accepted=");
-        pos = usr::append_str(line, pos, acc_id);
-        pos = usr::append_str(line, pos, " rx=");
-        pos = usr::append_str(line, pos, srv_rx);
-        pos = usr::append_str(line, pos, " reply=");
-        pos = usr::append_str(line, pos, cli_rx);
-        pos = usr::append_str(line, pos, ")\n");
-        line[pos] = '\0';
-        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            pos = 0;
+            pos = usr::append_str(line, pos, (is_id(acc_id) && cmd_eq(srv_rx, "ping-server") && cmd_eq(cli_rx, "pong-client"))
+                                             ? (v6 ? "[sh] tcp6_listen OK (accepted=" : "[sh] tcp_listen OK (accepted=")
+                                             : (v6 ? "[sh] tcp6_listen FAIL (accepted=" : "[sh] tcp_listen FAIL (accepted="));
+            pos = usr::append_str(line, pos, acc_id);
+            pos = usr::append_str(line, pos, " rx=");
+            pos = usr::append_str(line, pos, srv_rx);
+            pos = usr::append_str(line, pos, " reply=");
+            pos = usr::append_str(line, pos, cli_rx);
+            pos = usr::append_str(line, pos, ")\n");
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        }
     } else if (cmd_eq(cmd, "fstest")) {
         auto call_mkdir = [&](const char* path) -> int32_t {
             int32_t r = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
@@ -7048,10 +7089,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/dhcp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/arp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ping 10.0.2.2");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/tcp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/dns");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/ip");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/route");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nettest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/interfaces");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ps");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "bind /my/note /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "heaptest");

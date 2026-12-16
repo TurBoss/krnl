@@ -15,7 +15,7 @@ uint32_t format_comps(GLenum format) {
     case GL_RED: case GL_GREEN: case GL_BLUE: case GL_ALPHA: case GL_LUMINANCE: case GL_DEPTH_COMPONENT:
     case GL_INTENSITY: case GL_STENCIL_INDEX:
         return 1;
-    case GL_LUMINANCE_ALPHA: return 2;
+    case GL_LUMINANCE_ALPHA: case GL_RG: return 2;
     case GL_RGB: case GL_BGR: return 3;
     case GL_RGBA: case GL_BGRA: return 4;
     default: return 0;
@@ -181,6 +181,7 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     // Luminance converts to R = G = B = L (section 3.6.4, "Conversion to RGB")
     case GL_LUMINANCE: rgba[0] = rgba[1] = rgba[2] = c[0]; break;
     case GL_LUMINANCE_ALPHA: rgba[0] = rgba[1] = rgba[2] = c[0], rgba[3] = c[1]; break;
+    case GL_RG:   rgba[0] = c[0], rgba[1] = c[1]; break;
     case GL_RGB:  rgba[0] = c[0], rgba[1] = c[1], rgba[2] = c[2]; break;
     case GL_BGR:  rgba[0] = c[2], rgba[1] = c[1], rgba[2] = c[0]; break;
     case GL_RGBA: for (int i = 0; i < 4; ++i) rgba[i] = c[i]; break;
@@ -255,6 +256,7 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
         case GL_ALPHA: c[0] = x[3]; break;
         case GL_LUMINANCE: c[0] = l; break;
         case GL_LUMINANCE_ALPHA: c[0] = l, c[1] = x[3], n = 2; break;
+        case GL_RG:   c[0] = x[0], c[1] = x[1], n = 2; break;
         case GL_RGB:  c[0] = x[0], c[1] = x[1], c[2] = x[2], n = 3; break;
         case GL_BGR:  c[0] = x[2], c[1] = x[1], c[2] = x[0], n = 3; break;
         case GL_BGRA: c[0] = x[2], c[1] = x[1], c[2] = x[0], c[3] = x[3], n = 4; break;
@@ -302,6 +304,10 @@ GLenum base_internal_format(GLint f) {
     case GL_INTENSITY: case GL_INTENSITY4: case GL_INTENSITY8: case GL_INTENSITY12: case GL_INTENSITY16:
     case GL_COMPRESSED_INTENSITY:
         return GL_INTENSITY;
+    case GL_RED: case GL_R8: case GL_R16: case GL_COMPRESSED_RED: // GL_ARB_texture_rg
+        return GL_RED;
+    case GL_RG: case GL_RG8: case GL_RG16: case GL_COMPRESSED_RG:
+        return GL_RG;
     case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
         return GL_DEPTH_COMPONENT;
     // Packed depth/stencil textures are pipe textures (EXT_packed_depth_stencil comes with the pipeline)
@@ -322,6 +328,8 @@ uint32_t texel_base(uint32_t r, uint32_t g, uint32_t b, uint32_t a, GLenum base,
     case GL_LUMINANCE: case GL_DEPTH_COMPONENT: g = b = r, a = 255u; break;
     case GL_LUMINANCE_ALPHA: g = b = r; break;
     case GL_INTENSITY: g = b = a = r; break;
+    case GL_RED: g = b = 0u, a = 255u; break;
+    case GL_RG: b = 0u, a = 255u; break;
     case GL_ALPHA: r = g = b = ff ? 255u : 0u; break;
     case GL_RGB: a = 255u; break;
     default: break;

@@ -354,8 +354,6 @@ void write_row(char row[8], const abi::PciDevInfo& p) {
     row[7] = '\0';
 }
 
-constexpr char kProbing[] = "usb-probe";
-
 // True while another USB service has the controller claimed only for probing.
 bool being_probed(abi::IoRing& ring, const char row[8]) {
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
@@ -548,15 +546,6 @@ bool claim_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t 
     return usr::pci_bind(ring, row, kProbing, pid) >= 0;
 }
 
-void unclaim_controller(abi::IoRing& ring, const char row[8]) {
-    char cmd[16] = "unbind ";
-    for (size_t i = 0; i < 7u; ++i) cmd[7 + i] = row[i];
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenWrite);
-    if (fd < 0) return;
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(cmd), 14u, 0, 204));
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 205));
-}
-
 UsbHcd* open_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid) {
     char row[8];
     if (!claim_controller(ring, pinfo, pid, row)) return nullptr;
@@ -565,7 +554,7 @@ UsbHcd* open_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_
                 : pinfo.prog_if == kProgIfOhci ? probe_ohci_pci(ring, pinfo)
                 : pinfo.prog_if == kProgIfUhci ? probe_uhci_pci(ring, pinfo) : nullptr;
     if (!hcd) {
-        if (pid) unclaim_controller(ring, row);
+        if (pid) (void)usr::pci_unbind(ring, row);
         return nullptr;
     }
     for (size_t i = 0; i < sizeof(row); ++i) hcd->row[i] = row[i];
@@ -595,7 +584,7 @@ void close_controller(UsbHcd* hcd) {
         p = next;
     }
     usr::free(devs);
-    if (pid) unclaim_controller(ring, row);
+    if (pid) (void)usr::pci_unbind(ring, row);
 }
 
 bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus, uint8_t want_cls, uint8_t want_sub) {

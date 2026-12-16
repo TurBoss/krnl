@@ -162,6 +162,13 @@ Z bit 0, S bit 1, RGBA bits 2-5, RT 9:6, LAYER 20:10 (R3:1201-1211). The clear r
 | Alpha test | ALPHA_TEST_ENABLE, REF (float), FUNC | nv50_state.c zsa |
 | Viewport | VIEWPORT_SCALE/TRANSLATE 0xa00, VIEWPORT_HORIZ/VERT 0xc00 | S:596-606 |
 | Scissor | SCISSOR_ENABLE(0): enable, `x1<<16 \| x0`, `y1<<16 \| y0` | S:621-625 |
+| Lines | LINE_WIDTH (float, GL clamps it to [1, 10]), LINE_SMOOTH_ENABLE, LINE_STIPPLE_ENABLE, LINE_STIPPLE `pattern << 8 \| factor - 1`; LINE_SMOOTH_BLUR (0x1668) stays at its init value, as Mesa leaves it. Point and line width granularity 0.1 | nv50_state.c rasterizer, nv50_screen.c caps |
+
+Antialiased line coverage is the hardware's own (GL 2.1 section 3.4.2 leaves it implementation dependent).
+MEASURED on the G86 (tgt17): it differs from the ideal rectangle coverage that piglit probes, so
+`general-line-smooth-coverage` (255 at (0,1), 127 expected; each 1/4-pixel segment adds a full pixel) and
+`general-line-smooth-stipple` (24/94/24 at (9,1), 0/127/0 expected; stipple edges are blurred over about a pixel)
+fail. These are expected hardware coverage differences, not regressions. The software pipe computes exact coverage.
 
 ## 5. Programs
 

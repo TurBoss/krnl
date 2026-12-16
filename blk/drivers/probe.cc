@@ -123,6 +123,8 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
                     if (d->release) d->release(d, ring);
                     continue;
                 }
+                d->pci_bdf = abi::pci_encode_bdf(static_cast<uint8_t>(parse_hex_n(ln, 2)), static_cast<uint8_t>(parse_hex_n(ln + 3, 2)),
+                                                 static_cast<uint8_t>(ln[6] - '0'));
                 if (push(d)) return count;
             }
             continue;

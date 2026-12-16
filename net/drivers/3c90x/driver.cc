@@ -90,8 +90,6 @@ struct Nic3c90x {
     uint32_t rx_cur = 0;
 };
 
-Nic3c90x g_3c90x{};
-
 inline uint8_t r8(uintptr_t base, uintptr_t off) {
     return *reinterpret_cast<const volatile uint8_t*>(base + off);
 }
@@ -220,43 +218,44 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     issue_cmd(mmio, kCmdGlobalReset);
 
     // 2. Allocate contiguous DMA buffers: 4 KiB descriptor page + 16 KiB packet pool.
-    const uintptr_t desc_va = nic_dma_va_base();
-    const uintptr_t pkt_va  = desc_va + 0x2000u;
+    NicProbe<Nic3c90x> probe(ring);
+    if (!probe.dev) return nullptr;
+    Nic3c90x& d = *probe.dev;
     uint64_t desc_pa = 0, pkt_pa = 0;
-    if (!nic_alloc_dma(ring, desc_va, 4096u, &desc_pa) || desc_pa > 0xFFFFFFFFULL) return nullptr;
-    if (!nic_alloc_dma(ring, pkt_va, 16384u, &pkt_pa) || pkt_pa > 0xFFFFFFFFULL) return nullptr;
+    const uintptr_t desc_va = nic_dma_alloc(&d.base, ring, 4096u, &desc_pa, kDma32);
+    const uintptr_t pkt_va  = nic_dma_alloc(&d.base, ring, 16384u, &pkt_pa, kDma32);
+    if (!desc_va || !pkt_va) return nullptr;
 
-    g_3c90x = Nic3c90x{};
-    g_3c90x.mmio = mmio;
-    g_3c90x.rx_ring = reinterpret_cast<volatile Desc3c90x*>(desc_va);
-    g_3c90x.rx_ring_pa = desc_pa;
-    g_3c90x.tx_desc = reinterpret_cast<volatile Desc3c90x*>(desc_va + 512u);
-    g_3c90x.tx_desc_pa = desc_pa + 512u;
-    g_3c90x.pkt_buf = reinterpret_cast<volatile uint8_t*>(pkt_va);
-    g_3c90x.pkt_pa = pkt_pa;
-    g_3c90x.rx_cur = 0u;
+    d.mmio = mmio;
+    d.rx_ring = reinterpret_cast<volatile Desc3c90x*>(desc_va);
+    d.rx_ring_pa = desc_pa;
+    d.tx_desc = reinterpret_cast<volatile Desc3c90x*>(desc_va + 512u);
+    d.tx_desc_pa = desc_pa + 512u;
+    d.pkt_buf = reinterpret_cast<volatile uint8_t*>(pkt_va);
+    d.pkt_pa = pkt_pa;
+    d.rx_cur = 0u;
 
     for (size_t i = 0; i < 4096u; ++i) reinterpret_cast<volatile uint8_t*>(desc_va)[i] = 0;
-    for (size_t i = 0; i < 16384u; ++i) g_3c90x.pkt_buf[i] = 0;
+    for (size_t i = 0; i < 16384u; ++i) d.pkt_buf[i] = 0;
 
     // 3. Read 6-byte hardware MAC address (Window 2 StationAddr, fallback to EEPROM 0x0A..0x0C).
     select_win(mmio, 2u);
     bool mac_zero = true;
     for (size_t i = 0; i < 6u; ++i) {
-        g_3c90x.base.mac[i] = r8(mmio, kW2StationAddr + i);
-        if (g_3c90x.base.mac[i] != 0u) mac_zero = false;
+        d.base.mac[i] = r8(mmio, kW2StationAddr + i);
+        if (d.base.mac[i] != 0u) mac_zero = false;
     }
     if (mac_zero) {
         for (uint8_t w = 0; w < 3u; ++w) {
             const uint16_t word = read_eeprom(mmio, static_cast<uint8_t>(0x0Au + w));
-            g_3c90x.base.mac[w * 2u]     = static_cast<uint8_t>((word >> 8) & 0xFFu);
-            g_3c90x.base.mac[w * 2u + 1u] = static_cast<uint8_t>(word & 0xFFu);
+            d.base.mac[w * 2u]     = static_cast<uint8_t>((word >> 8) & 0xFFu);
+            d.base.mac[w * 2u + 1u] = static_cast<uint8_t>(word & 0xFFu);
         }
     }
     // Program StationAddr and clear StationMask in Window 2.
     select_win(mmio, 2u);
     for (size_t i = 0; i < 6u; ++i) {
-        w8(mmio, kW2StationAddr + i, g_3c90x.base.mac[i]);
+        w8(mmio, kW2StationAddr + i, d.base.mac[i]);
         w8(mmio, kW2StationMask + i, 0u);
     }
 
@@ -269,10 +268,10 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // 5. Build circular 8-entry UPD RX descriptor ring.
     for (uint32_t i = 0; i < kRxRingSize; ++i) {
         const uint32_t next_idx = (i + 1u) % kRxRingSize;
-        g_3c90x.rx_ring[i].next_ptr   = abi::cpu_to_le32(static_cast<uint32_t>(desc_pa + next_idx * sizeof(Desc3c90x)));
-        g_3c90x.rx_ring[i].status_hdr = 0u;
-        g_3c90x.rx_ring[i].frag_addr  = abi::cpu_to_le32(static_cast<uint32_t>(pkt_pa + i * kRxBufStride));
-        g_3c90x.rx_ring[i].frag_len   = abi::cpu_to_le32(kRxBufStride | kFragLast);
+        d.rx_ring[i].next_ptr   = abi::cpu_to_le32(static_cast<uint32_t>(desc_pa + next_idx * sizeof(Desc3c90x)));
+        d.rx_ring[i].status_hdr = 0u;
+        d.rx_ring[i].frag_addr  = abi::cpu_to_le32(static_cast<uint32_t>(pkt_pa + i * kRxBufStride));
+        d.rx_ring[i].frag_len   = abi::cpu_to_le32(kRxBufStride | kFragLast);
     }
     nic_mb();
 
@@ -295,20 +294,17 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     issue_cmd(mmio, kCmdTxEnable);
     nic_mb();
 
-    g_3c90x.base.name = "3c905c";
-    g_3c90x.base.rx_ring_size = kRxRingSize;
-    g_3c90x.base.irq_id = pinfo.irq;
-    g_3c90x.base.needs_rx_poll_sleep = true;
-    g_3c90x.base.tx_frame = nic3c90x_tx_frame;
-    g_3c90x.base.rx_has_pending = nic3c90x_rx_has_pending;
-    g_3c90x.base.rx_pop = nic3c90x_rx_pop;
-    g_3c90x.base.rx_repost = nic3c90x_rx_repost;
-    g_3c90x.base.ack_irq = nic3c90x_ack_irq;
+    d.base.name = "3c905c";
+    d.base.rx_ring_size = kRxRingSize;
+    d.base.needs_rx_poll_sleep = true;
+    d.base.tx_frame = nic3c90x_tx_frame;
+    d.base.rx_has_pending = nic3c90x_rx_has_pending;
+    d.base.rx_pop = nic3c90x_rx_pop;
+    d.base.rx_repost = nic3c90x_rx_repost;
+    d.base.ack_irq = nic3c90x_ack_irq;
 
-    if (pinfo.irq != 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102));
-    }
-    return &g_3c90x.base;
+    nic_claim_irq(&d.base, ring, pinfo.irq);
+    return probe.done();
 }
 
 } // namespace net

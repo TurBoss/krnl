@@ -10,6 +10,7 @@ KRNL_ROOT="${KRNL_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 PIGLIT_SRC="${PIGLIT_SRC:-/home/ai/src/krnl/piglit.git}"
 PIGLIT_GEN="${PIGLIT_GEN:-/home/ai/src/krnl/objs/piglit-gen}"
 ARCH="${ARCH:-x86_64}"
+PIGLIT_TARGET_SOURCE="${PIGLIT_TARGET_SOURCE:-/piglit/}"
 OUT_DIR="${OUT_DIR:-$KRNL_ROOT/build/$ARCH/piglit}"
 OBJ_DIR="$OUT_DIR/obj"
 BIN_DIR="$OUT_DIR/bin"
@@ -64,7 +65,7 @@ COMMON_DEFS=(
     -DPIGLIT_USE_GLUT
     -DPIGLIT_HAS_EGL
     -DPIGLIT_HAS_POSIX_CLOCK_MONOTONIC
-    -DSOURCE_DIR="\"/piglit/\""
+    -DSOURCE_DIR="\"$PIGLIT_TARGET_SOURCE\""
     -D_GNU_SOURCE
 )
 
@@ -102,6 +103,13 @@ LIBGL="$KRNL_ROOT/build/$ARCH/libGL.a"
 LIBC="$KRNL_ROOT/build/$ARCH/libc.a"
 LIBUSR="$KRNL_ROOT/build/$ARCH/libusr.a"
 LIBCXX="$KRNL_ROOT/build/$ARCH/libcxx.a"
+
+# Objects only track their source's timestamp: changed flags or defines rebuild everything
+FLAGS_SUM="$(printf '%s\n' "${CFLAGS[@]}" "${CXXFLAGS[@]}" | sha1sum | cut -d' ' -f1)"
+if [[ "$(cat "$OBJ_DIR/flags.sum" 2>/dev/null)" != "$FLAGS_SUM" ]]; then
+    find "$OBJ_DIR" -name '*.o' -delete
+    echo "$FLAGS_SUM" > "$OBJ_DIR/flags.sum"
+fi
 
 # Rebuild the krnl libraries first, piglit links them statically
 make -C "$KRNL_ROOT" -j"$(nproc)" ARCH="$ARCH" "build/$ARCH/libGL.a" "build/$ARCH/libc.a" \
@@ -171,7 +179,7 @@ if [[ -f "$LIBCXX" && -d "$KRNL_ROOT/include/c++" ]]; then
 fi
 
 LIBPIGLIT="$OUT_DIR/libpiglitutil_gl.a"
-llvm-ar rcs "$LIBPIGLIT" "${UTIL_OBJS[@]}"
+rm -f "$LIBPIGLIT" && llvm-ar rcs "$LIBPIGLIT" "${UTIL_OBJS[@]}"
 echo "AR  $LIBPIGLIT"
 
 link_test() {

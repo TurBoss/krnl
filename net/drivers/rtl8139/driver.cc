@@ -23,6 +23,8 @@ constexpr uintptr_t kRegImr       = 0x3C; // Interrupt Mask Register (16-bit)
 constexpr uintptr_t kRegIsr       = 0x3E; // Interrupt Status Register (16-bit, W1C)
 constexpr uintptr_t kRegTcr       = 0x40; // Transmit Configuration Register (32-bit)
 constexpr uintptr_t kRegRcr       = 0x44; // Receive Configuration Register (32-bit)
+constexpr uintptr_t kRegMsr       = 0x58; // Media Status Register (8-bit)
+constexpr uint8_t   kMsrLinkDown  = 1u << 2;
 constexpr uintptr_t kRegConfig1   = 0x52; // Configuration Register 1 (power on = 0x00)
 
 // Command bits
@@ -55,8 +57,6 @@ struct Rtl8139Nic {
     bool     tx_in_flight[4]{};
     uint8_t  rx_copy[1600]{};
 };
-
-Rtl8139Nic g_rtl8139{};
 
 inline uint8_t r8(uintptr_t base, uintptr_t off) {
     return *reinterpret_cast<const volatile uint8_t*>(base + off);
@@ -160,6 +160,10 @@ void rtl8139_rx_repost(NicDev* self, uint32_t token) {
     ++d->base.rx_reposted;
 }
 
+bool rtl8139_link_up(NicDev* self) {
+    return (r8(reinterpret_cast<Rtl8139Nic*>(self)->mmio, kRegMsr) & kMsrLinkDown) == 0u;
+}
+
 } // namespace
 
 NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -174,34 +178,33 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // 2. Allocate contiguous DMA buffers: 12 KiB RX ring + 8 KiB TX pool.
-    const uintptr_t rx_va = nic_dma_va_base();
-    const uintptr_t tx_va = rx_va + 0x4000u;
+    NicProbe<Rtl8139Nic> probe(ring);
+    if (!probe.dev) return nullptr;
+    Rtl8139Nic& d = *probe.dev;
     uint64_t rx_pa = 0, tx_pa = 0;
-    if (!nic_alloc_dma(ring, rx_va, 12288u, &rx_pa) || rx_pa > 0xFFFFFFFFULL) return nullptr;
-    if (!nic_alloc_dma(ring, tx_va, 8192u, &tx_pa) || tx_pa > 0xFFFFFFFFULL) return nullptr;
+    const uintptr_t rx_va = nic_dma_alloc(&d.base, ring, 12288u, &rx_pa, kDma32);
+    const uintptr_t tx_va = nic_dma_alloc(&d.base, ring, 8192u, &tx_pa, kDma32);
+    if (!rx_va || !tx_va) return nullptr;
 
-    g_rtl8139 = Rtl8139Nic{};
-    g_rtl8139.mmio = mmio;
-    g_rtl8139.rx_buf = reinterpret_cast<uint8_t*>(rx_va);
-    g_rtl8139.rx_pa = rx_pa;
-    g_rtl8139.tx_buf = reinterpret_cast<uint8_t*>(tx_va);
-    g_rtl8139.tx_pa = tx_pa;
-    g_rtl8139.rx_off = 0;
-    g_rtl8139.tx_cur = 0;
+    d.mmio = mmio;
+    d.rx_buf = reinterpret_cast<uint8_t*>(rx_va);
+    d.rx_pa = rx_pa;
+    d.tx_buf = reinterpret_cast<uint8_t*>(tx_va);
+    d.tx_pa = tx_pa;
+    d.rx_off = 0;
+    d.tx_cur = 0;
 
-    for (size_t i = 0; i < 12288u; ++i) g_rtl8139.rx_buf[i] = 0;
-    for (size_t i = 0; i < 8192u; ++i) g_rtl8139.tx_buf[i] = 0;
     nic_mb();
 
     // 3. Read 6-byte hardware MAC address.
     const uint32_t mac_lo = r32(mmio, kRegMac0);
     const uint16_t mac_hi = r16(mmio, kRegMac4);
-    g_rtl8139.base.mac[0] = static_cast<uint8_t>(mac_lo & 0xFFu);
-    g_rtl8139.base.mac[1] = static_cast<uint8_t>((mac_lo >> 8) & 0xFFu);
-    g_rtl8139.base.mac[2] = static_cast<uint8_t>((mac_lo >> 16) & 0xFFu);
-    g_rtl8139.base.mac[3] = static_cast<uint8_t>((mac_lo >> 24) & 0xFFu);
-    g_rtl8139.base.mac[4] = static_cast<uint8_t>(mac_hi & 0xFFu);
-    g_rtl8139.base.mac[5] = static_cast<uint8_t>((mac_hi >> 8) & 0xFFu);
+    d.base.mac[0] = static_cast<uint8_t>(mac_lo & 0xFFu);
+    d.base.mac[1] = static_cast<uint8_t>((mac_lo >> 8) & 0xFFu);
+    d.base.mac[2] = static_cast<uint8_t>((mac_lo >> 16) & 0xFFu);
+    d.base.mac[3] = static_cast<uint8_t>((mac_lo >> 24) & 0xFFu);
+    d.base.mac[4] = static_cast<uint8_t>(mac_hi & 0xFFu);
+    d.base.mac[5] = static_cast<uint8_t>((mac_hi >> 8) & 0xFFu);
 
     // 4. Program RBSTART, RCR (accept broadcast+multicast+physical+wrap), TCR, IMR, and enable RE+TE.
     w32(mmio, kRegRbStart, static_cast<uint32_t>(rx_pa));
@@ -213,20 +216,18 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w8(mmio, kRegCmd, kCmdRe | kCmdTe);
     nic_mb();
 
-    g_rtl8139.base.name = "rtl8139";
-    g_rtl8139.base.rx_ring_size = kRxRingBytes / 1536u;
-    g_rtl8139.base.irq_id = pinfo.irq;
-    g_rtl8139.base.needs_rx_poll_sleep = true;
-    g_rtl8139.base.tx_frame = rtl8139_tx_frame;
-    g_rtl8139.base.rx_has_pending = rtl8139_rx_has_pending;
-    g_rtl8139.base.rx_pop = rtl8139_rx_pop;
-    g_rtl8139.base.rx_repost = rtl8139_rx_repost;
-    g_rtl8139.base.ack_irq = rtl8139_ack_irq;
+    d.base.name = "rtl8139";
+    d.base.rx_ring_size = kRxRingBytes / 1536u;
+    d.base.needs_rx_poll_sleep = true;
+    d.base.tx_frame = rtl8139_tx_frame;
+    d.base.rx_has_pending = rtl8139_rx_has_pending;
+    d.base.rx_pop = rtl8139_rx_pop;
+    d.base.rx_repost = rtl8139_rx_repost;
+    d.base.ack_irq = rtl8139_ack_irq;
+    d.base.link_up = rtl8139_link_up;
 
-    if (pinfo.irq != 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102));
-    }
-    return &g_rtl8139.base;
+    nic_claim_irq(&d.base, ring, pinfo.irq);
+    return probe.done();
 }
 
 } // namespace net

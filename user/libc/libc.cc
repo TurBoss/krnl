@@ -20,6 +20,7 @@
 #include "../common/ring_client.h"
 #include "../common/tlsf.h"
 #include "fltconv.h"
+#include "internal.h"
 
 extern "C" int main(int argc, char** argv);
 extern "C" {
@@ -244,18 +245,6 @@ ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     return static_cast<ssize_t>(r);
 }
 
-struct SockSlot {
-    bool used;
-    bool is_udp;
-    char conn_id;
-    int  clone_fd;
-    int  data_fd;
-    int  listen_fd;
-};
-constexpr int kSockFdBase = 100;
-constexpr int kMaxSocks = 8;
-SockSlot g_socks[kMaxSocks];
-
 krnl_file g_stdin_obj  = {0, false, false, true, -1, 0, nullptr, 0, 0, 0};
 krnl_file g_stdout_obj = {1, false, false, true, -1, 0, nullptr, 0, 0, 0};
 krnl_file g_stderr_obj = {2, false, false, true, -1, 0, nullptr, 0, 0, 0};
@@ -331,6 +320,8 @@ char* read_proc_all(const char* path, size_t* out_len) {
 }
 
 } // namespace
+
+abi::IoRing& krnl_libc::ring() { return libc_ring(); }
 
 extern "C" {
 
@@ -659,6 +650,7 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
 }
 
 ssize_t read(int fd, void* buf, size_t count) {
+    if (krnl_libc::is_sock(fd)) return recv(fd, buf, count, 0);
     if (get_fd_path(fd)[0] != '\0') {
         auto* dst = static_cast<uint8_t*>(buf);
         size_t total = 0;
@@ -793,6 +785,7 @@ static ssize_t write_once(int fd, const void* buf, size_t count) {
 }
 
 ssize_t write(int fd, const void* buf, size_t count) {
+    if (krnl_libc::is_sock(fd)) return send(fd, buf, count, 0);
     // Inherited stdout/stderr may be pipes, which accept less than asked once their buffer fills.
     if ((fd != 1 && fd != 2) || get_fd_path(fd)[0] != '\0' || count == 0)
         return write_once(fd, buf, count);
@@ -807,27 +800,7 @@ ssize_t write(int fd, const void* buf, size_t count) {
 }
 
 int close(int fd) {
-    if (fd >= kSockFdBase && fd < kSockFdBase + kMaxSocks) {
-        SockSlot& s = g_socks[fd - kSockFdBase];
-        if (!s.used) return -1;
-        if (!s.is_udp && s.conn_id >= '0' && s.conn_id <= '9') {
-            char ctl_path[32];
-            snprintf(ctl_path, sizeof(ctl_path), "/net/tcp/%c/ctl", s.conn_id);
-            const int ctl_fd = open(ctl_path, O_WRONLY);
-            if (ctl_fd >= 0) {
-                write(ctl_fd, "close", 5);
-                close(ctl_fd);
-            }
-        }
-        if (s.data_fd >= 0) close(s.data_fd);
-        if (s.listen_fd >= 0) close(s.listen_fd);
-        if (s.clone_fd >= 0) close(s.clone_fd);
-        s.used = false;
-        s.clone_fd = -1;
-        s.data_fd = -1;
-        s.listen_fd = -1;
-        return 0;
-    }
+    if (krnl_libc::is_sock(fd)) return krnl_libc::sock_close(fd);
     clear_fd_path(fd);
     return static_cast<int>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3)));
 }
@@ -929,41 +902,25 @@ int execv(const char* path, char* const argv[]) {
 }
 
 int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
-    if (!fds || nfds == 0 || nfds > 32) return -1;
-    abi::PollFd kfds[32]{};
-    for (nfds_t i = 0; i < nfds; ++i) {
-        int raw_fd = fds[i].fd;
-        if (raw_fd >= kSockFdBase && raw_fd < kSockFdBase + kMaxSocks) {
-            const SockSlot& s = g_socks[raw_fd - kSockFdBase];
-            raw_fd = s.used ? ((s.listen_fd >= 0) ? s.listen_fd : s.data_fd) : -1;
-        }
-        kfds[i].fd = raw_fd;
-        kfds[i].events = static_cast<uint16_t>(fds[i].events);
-        kfds[i].revents = 0;
-    }
-    int elapsed = 0;
-    while (true) {
-        int32_t ready = 0;
-        for (nfds_t off = 0; off < nfds; off += 8) {
-            const uint32_t chunk = static_cast<uint32_t>((nfds - off > 8) ? 8 : (nfds - off));
-            const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0,
-                                                                        reinterpret_cast<uintptr_t>(&kfds[off]),
-                                                                        chunk, 0, 2));
-            if (r < 0) return -1;
-            ready += r;
-        }
-        if (ready > 0 || timeout_ms == 0 || (timeout_ms > 0 && elapsed >= timeout_ms)) {
-            for (nfds_t i = 0; i < nfds; ++i) {
-                fds[i].revents = static_cast<short>(kfds[i].revents);
+    if (!fds && nfds) { errno = EFAULT; return -1; }
+    for (int elapsed = 0;;) {
+        int ready = 0;
+        for (nfds_t i = 0; i < nfds; ++i) {
+            fds[i].revents = 0;
+            if (fds[i].fd < 0) continue;
+            if (krnl_libc::is_sock(fds[i].fd)) {
+                fds[i].revents = static_cast<short>(krnl_libc::sock_poll(fds[i].fd, fds[i].events));
+            } else {
+                abi::PollFd k{fds[i].fd, static_cast<uint16_t>(fds[i].events), 0};
+                if (usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&k), 1, 0, 2)) < 0) return -1;
+                fds[i].revents = static_cast<short>(k.revents);
             }
-            return static_cast<int>(ready);
+            ready += fds[i].revents != 0;
         }
-        uint32_t step = 10u;
-        if (timeout_ms > 0 && timeout_ms - elapsed < 10) {
-            step = static_cast<uint32_t>(timeout_ms - elapsed);
-        }
-        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, step, 2));
-        if (timeout_ms > 0) elapsed += static_cast<int>(step);
+        if (ready || (timeout_ms >= 0 && elapsed >= timeout_ms)) return ready;
+        const int step = timeout_ms > 0 && timeout_ms - elapsed < 10 ? timeout_ms - elapsed : 10;
+        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, static_cast<uint32_t>(step), 2));
+        if (timeout_ms > 0) elapsed += step;
     }
 }
 
@@ -1065,129 +1022,6 @@ int closedir(DIR* d) {
     return 0;
 }
 
-int socket(int domain, int type, int /*protocol*/) {
-    if (domain != AF_INET || (type != SOCK_STREAM && type != SOCK_DGRAM)) return -1;
-    int slot = -1;
-    for (int i = 0; i < kMaxSocks; ++i) {
-        if (!g_socks[i].used) { slot = i; break; }
-    }
-    if (slot < 0) return -1;
-    const char* clone_path = (type == SOCK_DGRAM) ? "/net/udp/clone" : "/net/tcp/clone";
-    const int cfd = open(clone_path, O_RDONLY);
-    if (cfd < 0) return -1;
-    char idbuf[8]{};
-    const ssize_t n = read(cfd, idbuf, sizeof(idbuf) - 1);
-    if (n <= 0 || idbuf[0] < '0' || idbuf[0] > '9') {
-        close(cfd);
-        return -1;
-    }
-    g_socks[slot].used = true;
-    g_socks[slot].is_udp = (type == SOCK_DGRAM);
-    g_socks[slot].conn_id = idbuf[0];
-    g_socks[slot].clone_fd = cfd;
-    g_socks[slot].data_fd = -1;
-    g_socks[slot].listen_fd = -1;
-    return kSockFdBase + slot;
-}
-
-int bind(int sockfd, const struct sockaddr* addr, uint32_t addrlen) {
-    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks || !addr || addrlen < sizeof(sockaddr_in)) return -1;
-    SockSlot& s = g_socks[sockfd - kSockFdBase];
-    if (!s.used) return -1;
-    const auto* sin = reinterpret_cast<const sockaddr_in*>(addr);
-    const uint16_t port = abi::be16_to_cpu(sin->sin_port);
-    char ctl_path[32];
-    snprintf(ctl_path, sizeof(ctl_path), "/net/%s/%c/ctl", s.is_udp ? "udp" : "tcp", s.conn_id);
-    char cmd[32];
-    snprintf(cmd, sizeof(cmd), "announce %u", static_cast<uint32_t>(port));
-    const int ctl_fd = open(ctl_path, O_WRONLY);
-    if (ctl_fd < 0) return -1;
-    const ssize_t wr = write(ctl_fd, cmd, strlen(cmd));
-    close(ctl_fd);
-    return (wr >= 0) ? 0 : -1;
-}
-
-int listen(int sockfd, int /*backlog*/) {
-    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks) return -1;
-    SockSlot& s = g_socks[sockfd - kSockFdBase];
-    if (!s.used || s.is_udp) return -1;
-    char lpath[32];
-    snprintf(lpath, sizeof(lpath), "/net/tcp/%c/listen", s.conn_id);
-    s.listen_fd = open(lpath, O_RDONLY);
-    return (s.listen_fd >= 0) ? 0 : -1;
-}
-
-int accept(int sockfd, struct sockaddr* /*addr*/, uint32_t* /*addrlen*/) {
-    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks) return -1;
-    SockSlot& s = g_socks[sockfd - kSockFdBase];
-    if (!s.used || s.listen_fd < 0) return -1;
-    char idbuf[8]{};
-    for (int tries = 0; tries < 300; ++tries) {
-        idbuf[0] = '\0';
-        const ssize_t n = read(s.listen_fd, idbuf, sizeof(idbuf) - 1);
-        if (n > 0 && idbuf[0] >= '0' && idbuf[0] <= '9') break;
-        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 2));
-    }
-    if (idbuf[0] < '0' || idbuf[0] > '9') return -1;
-    int slot = -1;
-    for (int i = 0; i < kMaxSocks; ++i) {
-        if (!g_socks[i].used) { slot = i; break; }
-    }
-    if (slot < 0) return -1;
-    g_socks[slot].used = true;
-    g_socks[slot].is_udp = false;
-    g_socks[slot].conn_id = idbuf[0];
-    g_socks[slot].clone_fd = -1;
-    g_socks[slot].listen_fd = -1;
-    char dpath[32];
-    snprintf(dpath, sizeof(dpath), "/net/tcp/%c/data", idbuf[0]);
-    g_socks[slot].data_fd = open(dpath, O_RDWR);
-    return (g_socks[slot].data_fd >= 0) ? (kSockFdBase + slot) : -1;
-}
-
-int connect(int sockfd, const struct sockaddr* addr, uint32_t addrlen) {
-    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks || !addr || addrlen < sizeof(sockaddr_in)) return -1;
-    SockSlot& s = g_socks[sockfd - kSockFdBase];
-    if (!s.used) return -1;
-    const auto* sin = reinterpret_cast<const sockaddr_in*>(addr);
-    const uint32_t ip = abi::be32_to_cpu(sin->sin_addr.s_addr);
-    const uint16_t port = abi::be16_to_cpu(sin->sin_port);
-    char ctl_path[32];
-    snprintf(ctl_path, sizeof(ctl_path), "/net/%s/%c/ctl", s.is_udp ? "udp" : "tcp", s.conn_id);
-    char cmd[48];
-    snprintf(cmd, sizeof(cmd), "connect %u.%u.%u.%u!%u",
-             (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu, ip & 0xFFu,
-             static_cast<uint32_t>(port));
-    const int ctl_fd = open(ctl_path, O_WRONLY);
-    if (ctl_fd < 0) return -1;
-    const ssize_t wr = write(ctl_fd, cmd, strlen(cmd));
-    close(ctl_fd);
-    if (wr < 0) return -1;
-    char data_path[32];
-    snprintf(data_path, sizeof(data_path), "/net/%s/%c/data", s.is_udp ? "udp" : "tcp", s.conn_id);
-    s.data_fd = open(data_path, O_RDWR);
-    return (s.data_fd >= 0) ? 0 : -1;
-}
-
-ssize_t send(int sockfd, const void* buf, size_t len, int /*flags*/) {
-    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks) return -1;
-    SockSlot& s = g_socks[sockfd - kSockFdBase];
-    if (!s.used || s.data_fd < 0) return -1;
-    return write(s.data_fd, buf, len);
-}
-
-ssize_t recv(int sockfd, void* buf, size_t len, int /*flags*/) {
-    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks) return -1;
-    SockSlot& s = g_socks[sockfd - kSockFdBase];
-    if (!s.used || s.data_fd < 0) return -1;
-    for (int tries = 0; tries < 100; ++tries) {
-        const ssize_t n = read(s.data_fd, buf, len);
-        if (n > 0) return n;
-        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 2));
-    }
-    return 0;
-}
-
 int pipe(int fds[2]) {
     int32_t p[2] = {-1, -1};
     const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPipe, 0,
@@ -1205,6 +1039,7 @@ pid_t fork(void) {
     if (r == 0) {
         g_shm_id = 0;
         g_shm_buf = nullptr;
+        krnl_libc::sock_forked();
     }
     return r;
 }
@@ -1989,41 +1824,6 @@ int munmap(void* addr, size_t length) {
 }
 
 int mprotect(void* /*addr*/, size_t /*len*/, int /*prot*/) { return 0; }
-
-ssize_t sendto(int sockfd, const void* buf, size_t len, int flags,
-               const struct sockaddr* dest_addr, socklen_t addrlen) {
-    if (dest_addr && addrlen >= sizeof(struct sockaddr_in)) {
-        (void)connect(sockfd, dest_addr, addrlen);
-    }
-    return send(sockfd, buf, len, flags);
-}
-
-ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags,
-                 struct sockaddr* src_addr, socklen_t* addrlen) {
-    if (src_addr && addrlen && *addrlen >= sizeof(struct sockaddr_in)) {
-        memset(src_addr, 0, sizeof(struct sockaddr_in));
-        src_addr->sa_family = AF_INET;
-        *addrlen = sizeof(struct sockaddr_in);
-    }
-    return recv(sockfd, buf, len, flags);
-}
-
-int getsockname(int /*sockfd*/, struct sockaddr* addr, socklen_t* addrlen) {
-    if (addr && addrlen && *addrlen >= sizeof(struct sockaddr_in)) {
-        memset(addr, 0, sizeof(struct sockaddr_in));
-        addr->sa_family = AF_INET;
-        *addrlen = sizeof(struct sockaddr_in);
-        return 0;
-    }
-    return -1;
-}
-
-int setsockopt(int /*sockfd*/, int /*level*/, int /*optname*/, const void* /*optval*/, socklen_t /*optlen*/) { return 0; }
-int getsockopt(int /*sockfd*/, int /*level*/, int /*optname*/, void* optval, socklen_t* optlen) {
-    if (optval && optlen && *optlen >= sizeof(int)) { *static_cast<int*>(optval) = 0; *optlen = sizeof(int); }
-    return 0;
-}
-int shutdown(int /*sockfd*/, int /*how*/) { return 0; }
 
 #if __SIZEOF_POINTER__ == 4
 static uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t* rem_out) {

@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/vec.h"
 
 uint32_t max_tex_size();
 uint32_t max_tex_3d_size();
@@ -87,7 +88,7 @@ uint32_t attach_slots(GLenum a) {
 
 bool color_base(GLenum b) {
     return b == GL_RGBA || b == GL_RGB || b == GL_ALPHA || b == GL_LUMINANCE || b == GL_LUMINANCE_ALPHA ||
-           b == GL_INTENSITY;
+           b == GL_INTENSITY || b == GL_RED || b == GL_RG;
 }
 
 // Base format of a renderbuffer internal format, GL_NONE when not renderable
@@ -106,6 +107,8 @@ GLenum rb_base(GLenum f) {
         return GL_LUMINANCE_ALPHA;
     case GL_INTENSITY: case GL_INTENSITY4: case GL_INTENSITY8: case GL_INTENSITY12: case GL_INTENSITY16:
         return GL_INTENSITY;
+    case GL_RED: case GL_R8: case GL_R16: return GL_RED;
+    case GL_RG: case GL_RG8: case GL_RG16: return GL_RG;
     case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
         return GL_DEPTH_COMPONENT;
     case GL_STENCIL_INDEX: case GL_STENCIL_INDEX1: case GL_STENCIL_INDEX4: case GL_STENCIL_INDEX8:
@@ -123,8 +126,9 @@ bool zs_packed(const GlContext& g) { return g.glsl || (g.caps & abi::kDrmCapDept
 void color_bits(GLenum base, GLint out[4]) {
     const bool rgb = base == GL_RGB || base == GL_RGBA;
     const bool lum = base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
-    out[0] = rgb || lum ? 8 : 0;
-    out[1] = out[2] = rgb ? 8 : 0;
+    out[0] = rgb || lum || base == GL_RED || base == GL_RG ? 8 : 0;
+    out[1] = rgb || base == GL_RG ? 8 : 0;
+    out[2] = rgb ? 8 : 0;
     out[3] = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ? 8 : 0;
 }
 
@@ -462,6 +466,8 @@ uint8_t tex_copy_base(GLenum base) {
     case GL_LUMINANCE_ALPHA: return abi::kTexCopyBaseLumAlpha;
     case GL_ALPHA: return abi::kTexCopyBaseAlpha;
     case GL_INTENSITY: return abi::kTexCopyBaseInt;
+    case GL_RED: return abi::kTexCopyBaseRed;
+    case GL_RG: return abi::kTexCopyBaseRg;
     default: return abi::kTexCopyBaseRgba;
     }
 }
@@ -818,7 +824,8 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
         } else {
             cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
             cs_push(r->handle);
-            cs_push(base == GL_RGB || base == GL_LUMINANCE || base == GL_INTENSITY ? 0xff000000u : 0u);
+            cs_push(base == GL_RGB || base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_RED || base == GL_RG
+                        ? 0xff000000u : 0u);
         }
     }
     for (size_t i = 0; i < g.fbos.count; ++i)
@@ -999,11 +1006,55 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
                     else if (base == GL_LUMINANCE_ALPHA) v[1] = v[2] = 0.0f;
                     else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
                     else if (base == GL_RGB) v[3] = 1.0f;
+                    else if (base == GL_RED) v[1] = v[2] = 0.0f, v[3] = 1.0f;
+                    else if (base == GL_RG) v[2] = 0.0f, v[3] = 1.0f;
                     px_pack(format, type, v, o, true);
                 }
         }
     }
     if (tmp) gem_free(tmp);
+}
+
+// glGenerateMipmap on the CPU (GL 2.1 section 3.8.8, ARB_framebuffer_object): each level is the box filter of
+// the one above over every dimension longer than 1, from the base level up to q. Images pass through the
+// float pixel transfer code, so every base format the GL stores reduces the same way.
+void tex_gen_mips_cpu(GlTexture& t) {
+    GlContext& g = ctx();
+    const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
+    const bool is3d = t.target == GL_TEXTURE_3D;
+    uint32_t w = level_dim(t.width, base), h = level_dim(t.height, base), d = is3d ? level_dim(t.depth, base) : 1u;
+    const uint32_t top = t.pipe_levels ? t.pipe_levels - 1u : 0u;
+    const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) < top ? static_cast<uint32_t>(t.max_level) : top;
+    if (base >= q) return;
+    const PlainTransfer plain;
+    gpu::Vec<float> src, dst;
+    if (!src.resize(size_t{w} * h * d * 4u)) return set_err(GL_OUT_OF_MEMORY);
+    const size_t row = size_t{w} * 16u;
+    for (uint32_t z = 0; z < d; ++z)
+        read_tex_slice(g, t, base, z, w, h, GL_RGBA, GL_FLOAT, reinterpret_cast<uint8_t*>(src.data() + size_t{z} * w * h * 4u),
+                       row, 16u, 0u);
+    for (uint32_t l = base + 1u; l <= q; ++l) {
+        const uint32_t dw = w > 1u ? w / 2u : 1u, dh = h > 1u ? h / 2u : 1u, dd = d > 1u ? d / 2u : 1u;
+        if (!dst.resize(size_t{dw} * dh * dd * 4u)) return set_err(GL_OUT_OF_MEMORY);
+        const uint32_t fx = w > 1u ? 2u : 1u, fy = h > 1u ? 2u : 1u, fz = d > 1u ? 2u : 1u;
+        const float inv = 1.0f / static_cast<float>(fx * fy * fz);
+        for (uint32_t z = 0; z < dd; ++z)
+            for (uint32_t y = 0; y < dh; ++y)
+                for (uint32_t x = 0; x < dw; ++x) {
+                    float acc[4] = {};
+                    for (uint32_t k = 0; k < fz; ++k)
+                        for (uint32_t j = 0; j < fy; ++j)
+                            for (uint32_t i = 0; i < fx; ++i) {
+                                const float* p = src.data() + ((size_t{z * fz + k} * h + y * fy + j) * w + x * fx + i) * 4u;
+                                for (int c = 0; c < 4; ++c) acc[c] += p[c];
+                            }
+                    float* o = dst.data() + ((size_t{z} * dh + y) * dw + x) * 4u;
+                    for (int c = 0; c < 4; ++c) o[c] = acc[c] * inv;
+                }
+        glsl_tex_image(t, l, 0, 0, dw, dh, dw, GL_RGBA, GL_FLOAT, dst.data(), true, false, 0, dd);
+        if (!src.copy_from(dst)) return set_err(GL_OUT_OF_MEMORY);
+        w = dw, h = dh, d = dd;
+    }
 }
 
 } // namespace glint

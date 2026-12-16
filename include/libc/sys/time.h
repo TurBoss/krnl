@@ -22,15 +22,16 @@ struct timezone {
     int tz_dsttime;
 };
 
-#define FD_SETSIZE 64
+#define FD_SETSIZE 1024
+
 typedef struct {
-    uint64_t bits;
+    uint32_t bits[FD_SETSIZE / 32];
 } fd_set;
 
-#define FD_ZERO(set)      ((set)->bits = 0ULL)
-#define FD_SET(fd, set)   ((set)->bits |= (1ULL << ((fd) & 63)))
-#define FD_CLR(fd, set)   ((set)->bits &= ~(1ULL << ((fd) & 63)))
-#define FD_ISSET(fd, set) ((((set)->bits >> ((fd) & 63)) & 1ULL) != 0)
+#define FD_ZERO(set)      do { for (int fd_i_ = 0; fd_i_ < FD_SETSIZE / 32; ++fd_i_) (set)->bits[fd_i_] = 0; } while (0)
+#define FD_SET(fd, set)   ((set)->bits[(fd) / 32] |= (1u << ((fd) & 31)))
+#define FD_CLR(fd, set)   ((set)->bits[(fd) / 32] &= ~(1u << ((fd) & 31)))
+#define FD_ISSET(fd, set) (((set)->bits[(fd) / 32] >> ((fd) & 31)) & 1u)
 
 int gettimeofday(struct timeval* tv, struct timezone* tz);
 int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struct timeval* timeout);

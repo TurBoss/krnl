@@ -22,10 +22,12 @@ struct FmtInfo {
     uint8_t kind;      // kUnorm, kSnorm, kUint, kSint, kFloat, kUscaled, kSscaled, kDepth
     bool compressed;
     bool bgra;         // vertex color data stored B, G, R, A
+    bool srgb = false; // colour components sRGB encoded (alpha linear)
 };
 enum : uint8_t { kUnorm, kSnorm, kUint, kSint, kFloat, kUscaled, kSscaled, kDepth };
 const FmtInfo& fmt_info(PipeFmt f);
 bool fmt_is_texture(PipeFmt f); // usable as texture / render target
+bool fmt_is_integer(PipeFmt f); // unnormalized integer components
 bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
@@ -58,7 +60,15 @@ struct Texture {
     uint8_t swizzle[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
     uint32_t base_level = 0, max_level = 1000;
     uint32_t serial = 0; // changes when the texture object is re-created
+    bool driver_layout = false; // placed by the driver (FbDev::pipe_tex_size), not in the linear layout
+    // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
+    // (0 = all), never for 3D.
+    uint32_t first_layer = 0, layers = 0;
 };
+
+inline uint32_t view_layers(const Texture& t) {
+    return t.target == abi::PipeTexTarget::k3D ? t.depth : t.layers ? t.layers : t.depth - t.first_layer;
+}
 
 struct Sampler {
     abi::PipeWrap wrap[3] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kRepeat, abi::PipeWrap::kRepeat};
@@ -68,6 +78,7 @@ struct Sampler {
     uint32_t max_aniso = 1;
     uint32_t compare = abi::kPipeNone; // PipeCompare for shadow samplers
     float border[4] = {};
+    bool unnormalized = false; // abi::kPipeSamplerUnnormalized
 };
 
 struct TexBinding {
@@ -210,6 +221,7 @@ struct Draw {
 struct Clear {
     uint32_t mask = 0; // abi::kPipeClear*
     float color[4] = {};
+    uint32_t color_bits[4] = {}; // the colour words as sent: values of integer targets
     float depth = 1.0f;
     uint8_t stencil = 0;
 };

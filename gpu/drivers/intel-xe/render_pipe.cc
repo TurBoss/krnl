@@ -12,9 +12,19 @@ namespace {
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
 
-// pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour.
+// Program of a GL_CLAMP coordinate mask (3 bits per unit), render target count and shade model.
+struct ClampVar {
+    uint64_t clamp;
+    uint32_t n;
+    bool flat;
+    XeShader* sh;
+};
+
+// pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour, and
+// variants that clamp the coordinates of GL_CLAMP samplers with linear filtering.
 struct PipeShader {
     XeShader* var[2][P::kMaxTargets] = {};
+    gpu::Vec<ClampVar> clamp_var;
     bool color0_all = false, color_in = false;
 };
 
@@ -40,6 +50,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // beyond the register file the shader runs in software
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
+    c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
     c.samples_bits = 64;
 }
 
@@ -61,13 +72,45 @@ void shader_destroy_hook(FbDev* self, P::Shader* s) {
     if (!s) return;
     for (auto& group : ps(s)->var)
         for (XeShader* v : group) shader_destroy(dev(self), v);
+    for (ClampVar& v : ps(s)->clamp_var) shader_destroy(dev(self), v.sh);
     gpu::destroy(ps(s));
 }
 
-// Program for the bound render target count and shade model, compiled on first use.
-const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor, bool flat) {
+// Units of a stage whose GL_CLAMP coordinates the shader clamps: linear filtering samples the border (wrap_mode).
+uint64_t clamp_mask(const P::State& st, uint32_t stage) {
+    uint64_t m = 0;
+    for (uint32_t u = 0; u < eu::kMaxTexUnits && u < P::kMaxUnits; ++u) {
+        const P::TexBinding& tb = st.tex[stage][u];
+        if (!tb.bound() || (tb.samp.min != abi::PipeFilter::kLinear && tb.samp.mag != abi::PipeFilter::kLinear)) continue;
+        for (uint32_t k = 0; k < 3; ++k)
+            if (tb.samp.wrap[k] == abi::PipeWrap::kClamp) m |= uint64_t{1} << (u * 3 + k);
+    }
+    return m;
+}
+
+// Program with clamped GL_CLAMP coordinates, compiled on first use.
+XeShader* clamp_variant(Device& d, PipeShader* p, const S::Module& ir, uint64_t clamp, uint32_t n, bool flat) {
+    for (const ClampVar& v : p->clamp_var)
+        if (v.clamp == clamp && v.n == n && v.flat == flat) return v.sh;
+    uint8_t units[eu::kMaxTexUnits];
+    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(clamp >> (u * 3) & 7);
+    S::Module m;
+    if (!S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m)) return nullptr;
+    eu::CgOptions o;
+    o.rt_count = static_cast<uint8_t>(n), o.flatshade = flat;
+    XeShader* sh = shader_create(d, m, o);
+    if (sh && !p->clamp_var.push({clamp, n, flat, sh})) {
+        shader_destroy(d, sh);
+        return nullptr;
+    }
+    return sh;
+}
+
+// Program for the bound render target count, shade model and GL_CLAMP samplers, compiled on first use.
+const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor, bool flat, uint64_t clamp) {
     PipeShader* p = ps(s);
     const uint32_t n = p->color0_all && ncolor > 1 ? ncolor : 1;
+    if (clamp) return ir ? clamp_variant(d, p, *ir, clamp, n, flat) : nullptr;
     XeShader*& v = p->var[flat && p->color_in][n - 1];
     if (!v && ir) {
         eu::CgOptions o;
@@ -107,8 +150,10 @@ HwSurf rt_surf(const Device& d, const P::Surface& s) {
 }
 
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
-    s.vs = ps(st.vs)->var[0][0];
-    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade) : d.r3d->empty_fs;
+    const uint64_t vclamp = clamp_mask(st, 0);
+    s.vs = vclamp ? (st.vs_ir ? clamp_variant(d, ps(st.vs), *st.vs_ir, vclamp, 1, false) : nullptr) : ps(st.vs)->var[0][0];
+    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade, clamp_mask(st, 1))
+                 : d.r3d->empty_fs;
     if (!s.vs || !s.fs) return false;
     s.nrt = st.ncolor;
     bool sized = false;

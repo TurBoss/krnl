@@ -682,6 +682,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .platform_name = "mac99",
         .dev_vbase = kUserVirtBase + kUserVirtSize,
         .dev_vsize = kFbApertureSize,
+        .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
     };
 
     kern_main(ops, boot);

@@ -1,0 +1,539 @@
+// Network interfaces, link layer addressing (ARP) and the neighbour table
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "common/pci_client.h"
+#include "net.h"
+
+namespace net {
+
+Vec<Iface*> g_ifaces;
+
+namespace {
+
+constexpr uint16_t kTypeIp4 = 0x0800, kTypeArp = 0x0806, kTypeIp6 = 0x86DD;
+constexpr uint32_t kLinkPoll = 500, kRetry = 1000, kFresh = 60000, kIdle = 600000;
+constexpr uint8_t kTries = 3;
+constexpr size_t kMaxQueued = 256u * 1024u; // per unresolved neighbour
+constexpr uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+struct Neigh {
+    Iface* ifc = nullptr;
+    Ip ip;
+    uint8_t mac[6]{};
+    bool resolved = false;
+    uint8_t tries = 0;      // requests sent since the last answer was due
+    uint32_t at = 0;        // next request
+    uint32_t confirmed = 0;
+    uint32_t used = 0;
+    Packet *head = nullptr, *tail = nullptr;
+    size_t queued = 0;
+};
+
+Vec<Neigh*> g_neighs;
+Packet *g_loop_head = nullptr, *g_loop_tail = nullptr;
+
+Packet* keep(const uint8_t* pkt, size_t len) {
+    const size_t room = kEthHdr + len < kMinFrame ? kMinFrame : kEthHdr + len;
+    auto* p = static_cast<Packet*>(usr::malloc(sizeof(Packet) + room));
+    if (!p) return nullptr;
+    p->next = nullptr;
+    p->len = len;
+    copy_bytes(p->frame, pkt - kEthHdr, kEthHdr + len);
+    return p;
+}
+
+void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint16_t type) {
+    __builtin_memcpy(frame, dst, 6);
+    __builtin_memcpy(frame + 6, ifc->mac, 6);
+    wr_be16(frame + 12, type);
+    while (len < kMinFrame) frame[len++] = 0;
+    ++ifc->tx_frames;
+    ifc->tx_bytes += len;
+    ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
+}
+
+// A request without `to` is broadcast; `src` may be unspecified.
+void send_arp(Iface* ifc, uint16_t op, const Ip& src, const uint8_t* to, const Ip& target) {
+    alignas(8) uint8_t f[kMinFrame]{};
+    uint8_t* a = f + kEthHdr;
+    wr_be16(a, 1);
+    wr_be16(a + 2, kTypeIp4);
+    a[4] = 6, a[5] = 4;
+    wr_be16(a + 6, op);
+    __builtin_memcpy(a + 8, ifc->mac, 6);
+    __builtin_memcpy(a + 14, src.b + 12, 4);
+    if (to) __builtin_memcpy(a + 18, to, 6);
+    __builtin_memcpy(a + 24, target.b + 12, 4);
+    send_frame(ifc, f, kEthHdr + 28, to ? to : kBroadcastMac, kTypeArp);
+}
+
+void solicit(Neigh* n) {
+    ++n->tries;
+    n->at = g_now + kRetry;
+    wake_at(n->at);
+    const uint8_t* to = n->resolved ? n->mac : nullptr;
+    if (!n->ip.v4()) return ndp_solicit(n->ifc, n->ip, to);
+    Hop hop;
+    if (route_find(n->ip, ip4(0), n->ifc, &hop)) send_arp(n->ifc, 1, hop.src, to, n->ip);
+}
+
+Neigh* find(const Iface* ifc, const Ip& ip) {
+    for (size_t i = 0; i < g_neighs.size(); ++i) {
+        Neigh* n = g_neighs[i];
+        if (n->ifc != ifc || !(n->ip == ip)) continue;
+        if (i) g_neighs[i] = g_neighs[i / 2], g_neighs[i / 2] = n; // busy neighbours move to the front
+        return n;
+    }
+    return nullptr;
+}
+
+Neigh* add(Iface* ifc, const Ip& ip) {
+    Neigh* n = make<Neigh>();
+    if (!n || !g_neighs.push(n)) {
+        destroy(n);
+        return nullptr;
+    }
+    n->ifc = ifc;
+    n->ip = ip;
+    n->used = g_now;
+    return n;
+}
+
+void forget(size_t i, bool report) {
+    Neigh* n = g_neighs[i];
+    g_neighs[i] = g_neighs.back();
+    g_neighs.pop();
+    while (Packet* p = n->head) {
+        n->head = p->next;
+        if (report) ip_undeliverable(p->frame + kEthHdr, p->len);
+        usr::free(p);
+    }
+    destroy(n);
+}
+
+void arp_input(Iface* ifc, const uint8_t* a, size_t len) {
+    if (len < 28 || rd_be16(a) != 1 || rd_be16(a + 2) != kTypeIp4 || a[4] != 6 || a[5] != 4) return;
+    const uint16_t op = rd_be16(a + 6);
+    const Ip sender = ip_from(a + 14, true), target = ip_from(a + 24, true);
+    const uint8_t* mac = a + 8;
+    if ((mac[0] & 1u) || sender.multicast() || sender.broadcast()) return;
+    const bool ours = !target.any() && iface_of(target) == ifc;
+    if (!sender.any()) neigh_learn(ifc, sender, mac, op == 2 && ours, ours);
+    if (op == 1 && ours) send_arp(ifc, 2, target, mac, sender);
+}
+
+void frame_input(Iface* ifc, const uint8_t* f, size_t len) {
+    ++ifc->rx_frames;
+    ifc->rx_bytes += len;
+    if (len <= kEthHdr || !ifc->online()) return;
+    const bool group = f[0] & 1u;
+    if (!group && __builtin_memcmp(f, ifc->mac, 6) != 0) return;
+    const uint16_t type = rd_be16(f + 12);
+    if (type == kTypeArp) arp_input(ifc, f + kEthHdr, len - kEthHdr);
+    else if (type == kTypeIp4 || type == kTypeIp6) ip_input(ifc, f + kEthHdr, len - kEthHdr, group);
+}
+
+void flush_neighs(const Iface* ifc) {
+    for (size_t i = g_neighs.size(); i-- > 0;) if (g_neighs[i]->ifc == ifc) forget(i, false);
+}
+
+void link_changed(Iface* ifc) {
+    flush_neighs(ifc);
+    if (!ifc->online()) {
+        iface_drop(ifc, Origin::kRouter);
+        ifc->mtu6 = ifc->mtu;
+        ifc->slaac = false;
+        ifc->rs_left = 0;
+        return;
+    }
+    Ip ll;
+    ll.b[0] = 0xFE, ll.b[1] = 0x80;
+    (void)iface_add_addr(ifc, ndp_eui64(ll, ifc->mac), 64, Origin::kKernel, kForever);
+    for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) send_arp(ifc, 1, a.ip, nullptr, a.ip);
+    ifc->rs_left = kTries;
+    ifc->rs_at = g_now;
+    if (ifc->use_dhcp) dhcp_start(ifc);
+    wake_at(g_now);
+}
+
+void check_link(Iface* ifc) {
+    if (!due(ifc->link_at)) return wake_at(ifc->link_at);
+    ifc->link_at = g_now + kLinkPoll;
+    wake_at(ifc->link_at);
+    const bool link = !ifc->nic->link_up || ifc->nic->link_up(ifc->nic);
+    if (link == ifc->link) return;
+    ifc->link = link;
+    if (ifc->up) link_changed(ifc);
+}
+
+void neigh_timers() {
+    for (size_t i = g_neighs.size(); i-- > 0;) {
+        if (i >= g_neighs.size()) continue;
+        Neigh* n = g_neighs[i];
+        if (!n->tries) {
+            if (g_now - n->used > kIdle) forget(i, false);
+        } else if (!due(n->at)) {
+            wake_at(n->at);
+        } else if (n->tries < kTries) {
+            solicit(n);
+        } else {
+            forget(i, true);
+        }
+    }
+}
+
+void addr_timers(Iface* ifc) {
+    for (size_t i = ifc->addrs.size(); i-- > 0;) {
+        const IfAddr& a = ifc->addrs[i];
+        if (!a.expires) continue;
+        if (due(a.until)) iface_del_addr(ifc, Ip(a.ip));
+        else wake_at(a.until);
+    }
+}
+
+void new_iface(NicDev* nic) {
+    Iface* ifc = make<Iface>();
+    if (!ifc || !g_ifaces.push(ifc)) {
+        destroy(ifc);
+        release_nic(g_ring, nic);
+        return;
+    }
+    ifc->nic = nic;
+    ifc->kind = nic->wifi ? IfKind::kWifi : IfKind::kWired;
+    auto used = [&](uint32_t unit) {
+        for (const Iface* o : g_ifaces) if (o != ifc && o->kind == ifc->kind && o->unit == unit) return true;
+        return false;
+    };
+    while (used(ifc->unit)) ++ifc->unit;
+    const size_t n = usr::append_str(ifc->name, 0, nic->wifi ? "wlan" : "eth");
+    ifc->name[usr::append_uint(ifc->name, n, ifc->unit)] = '\0';
+    __builtin_memcpy(ifc->mac, nic->mac, 6);
+    ifc->mtu = ifc->mtu4 = ifc->mtu6 = nic->mtu;
+    ifc->created = ifc->link_at = g_now;
+    check_link(ifc);
+}
+
+bool poll_nic(Iface* ifc) {
+    NicDev* nic = ifc->nic;
+    const uint32_t budget = nic->rx_ring_size < 16 ? 16 : nic->rx_ring_size;
+    const volatile uint8_t* f = nullptr;
+    uint32_t len = 0, token = 0, n = 0;
+    nic_mb();
+    for (; n < budget && nic->rx_pop(nic, &f, &len, &token); ++n) {
+        if (f) frame_input(ifc, const_cast<const uint8_t*>(f), len);
+        nic->rx_repost(nic, token);
+    }
+    if (n) ifc->active = g_now;
+    return n == budget;
+}
+
+// Packets the stack sent to itself; answers to them wait for the next round.
+bool poll_loopback() {
+    Packet* p = g_loop_head;
+    g_loop_head = g_loop_tail = nullptr;
+    while (p) {
+        Packet* next = p->next;
+        ++g_ifaces[0]->rx_frames;
+        g_ifaces[0]->rx_bytes += p->len;
+        ip_input(g_ifaces[0], p->frame + kEthHdr, p->len, false);
+        usr::free(p);
+        p = next;
+    }
+    return g_loop_head != nullptr;
+}
+
+} // namespace
+
+bool ifaces_init() {
+    Iface* lo = make<Iface>();
+    if (!lo || !g_ifaces.push(lo)) return false;
+    usr::append_str(lo->name, 0, "lo");
+    lo->kind = IfKind::kLoopback;
+    lo->mtu = lo->mtu4 = lo->mtu6 = 65535;
+    lo->link = true;
+    lo->use_dhcp = false;
+    Ip one;
+    one.b[15] = 1;
+    return iface_add_addr(lo, ip4(0x7F000001u), kV4Bits + 8, Origin::kKernel, kForever) &&
+           iface_add_addr(lo, one, 128, Origin::kKernel, kForever);
+}
+
+void scan_nics(bool usb) {
+    Vec<NicDev*> nics;
+    for (const Iface* i : g_ifaces) if (i->nic && !nics.push(i->nic)) return;
+    const size_t known = nics.size();
+    probe_nics(g_ring, g_pid, usb, nics);
+    for (size_t i = known; i < nics.size(); ++i) new_iface(nics[i]);
+}
+
+bool iface_remove(Iface* ifc) {
+    if (!ifc->nic) return false;
+    dhcp_stop(ifc);
+    dhcp_free(ifc);
+    tcp_detach(ifc);
+    udp_detach(ifc);
+    ip_detach(ifc);
+    flush_neighs(ifc);
+    route_drop(ifc, nullptr);
+    release_nic(g_ring, ifc->nic);
+    for (size_t i = 0; i < g_ifaces.size(); ++i) {
+        if (g_ifaces[i] != ifc) continue;
+        for (size_t k = i + 1; k < g_ifaces.size(); ++k) g_ifaces[k - 1] = g_ifaces[k];
+        g_ifaces.pop();
+        break;
+    }
+    destroy(ifc);
+    return true;
+}
+
+Iface* iface_named(const char* s, size_t n) {
+    for (Iface* i : g_ifaces) {
+        if (word_is(s, n, i->name)) return i;
+        if (!i->nic || i->nic->bus != NicBus::kPci) continue;
+        char row[8];
+        usr::pci_format_bdf(row, i->nic->unit);
+        if (n == 7 && __builtin_memcmp(row, s, 7) == 0) return i;
+    }
+    return nullptr;
+}
+
+Iface* iface_of(const Ip& ip) {
+    if (ip.loopback()) return g_ifaces[0];
+    for (Iface* i : g_ifaces)
+        for (const IfAddr& a : i->addrs) if (a.ip == ip) return i;
+    return nullptr;
+}
+
+Iface* iface_main() {
+    Ip via;
+    Iface* ifc = nullptr;
+    if (route_gateway(true, &via, &ifc) || route_gateway(false, &via, &ifc)) return ifc;
+    for (Iface* i : g_ifaces) if (i->nic && (!ifc || (i->online() && !ifc->online()))) ifc = i;
+    return ifc;
+}
+
+const IfAddr* iface_addr4(const Iface* ifc) {
+    for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) return &a;
+    return nullptr;
+}
+
+bool iface_add_addr(Iface* ifc, const Ip& ip, uint8_t prefix, Origin origin, uint32_t valid_s) {
+    const bool expires = valid_s != kForever;
+    if (valid_s > 0x7FFFFFFFu / 1000u) valid_s = 0x7FFFFFFFu / 1000u;
+    const uint32_t until = g_now + valid_s * 1000u;
+    if (expires) wake_at(until);
+    for (IfAddr& a : ifc->addrs) {
+        if (!(a.ip == ip)) continue;
+        a.expires = expires;
+        a.until = until;
+        if (a.prefix == prefix && a.origin == origin)
+            return prefix == 128 || route_add(mask_ip(ip, prefix), prefix, Ip{}, ifc, ifc->metric(), origin, expires ? valid_s : kForever);
+        iface_del_addr(ifc, ip);
+        break;
+    }
+    if (!ifc->addrs.push(IfAddr{ip, prefix, origin, expires, until, g_now + kRetry})) return false;
+    if (prefix < 128 && !route_add(mask_ip(ip, prefix), prefix, Ip{}, ifc, ifc->metric(), origin, expires ? valid_s : kForever)) return false;
+    if (!ifc->nic || !ifc->online()) return true;
+    if (ip.v4()) {
+        send_arp(ifc, 1, ip, nullptr, ip);
+    } else {
+        ndp_report(ifc, ip);
+        ndp_probe(ifc, ip);
+    }
+    return true;
+}
+
+void iface_del_addr(Iface* ifc, const Ip& ip) {
+    for (size_t i = 0; i < ifc->addrs.size(); ++i) {
+        const IfAddr a = ifc->addrs[i];
+        if (!(a.ip == ip)) continue;
+        for (size_t k = i + 1; k < ifc->addrs.size(); ++k) ifc->addrs[k - 1] = ifc->addrs[k];
+        ifc->addrs.pop();
+        bool shared = false;
+        for (const IfAddr& o : ifc->addrs) shared |= o.prefix == a.prefix && in_prefix(o.ip, a.ip, a.prefix);
+        const Ip none{};
+        if (!shared) (void)route_del(mask_ip(ip, a.prefix), a.prefix, ifc, &none);
+        return;
+    }
+}
+
+void iface_drop(Iface* ifc, Origin origin) {
+    for (size_t i = ifc->addrs.size(); i-- > 0;)
+        if (ifc->addrs[i].origin == origin) iface_del_addr(ifc, Ip(ifc->addrs[i].ip));
+    route_drop(ifc, &origin);
+}
+
+void iface_set_up(Iface* ifc, bool up) {
+    if (!ifc->nic || ifc->up == up) return;
+    if (!up) dhcp_stop(ifc);
+    ifc->up = up;
+    link_changed(ifc);
+}
+
+bool iface_configuring() {
+    for (const Iface* i : g_ifaces) {
+        if (!i->nic || !i->up || !i->use_dhcp || iface_addr4(i)) continue;
+        if (i->link ? dhcp_waiting(i) : g_now - i->created < 3000u) return true;
+    }
+    return false;
+}
+
+void ifaces_timers() {
+    for (Iface* i : g_ifaces) {
+        if (!i->nic) continue;
+        check_link(i);
+        addr_timers(i);
+        if (!i->online()) continue;
+        if (i->rs_left) {
+            if (due(i->rs_at)) {
+                --i->rs_left;
+                i->rs_at = g_now + 4000;
+                ndp_solicit_router(i);
+            }
+            wake_at(i->rs_at);
+        }
+        dhcp_timers(i);
+    }
+    neigh_timers();
+}
+
+bool poll_all() {
+    bool more = false;
+    for (Iface* i : g_ifaces) if (i->nic) more |= poll_nic(i);
+    return poll_loopback() || more;
+}
+
+bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
+    bool irq = false, hot = false, pending = g_loop_head != nullptr;
+    for (const Iface* i : g_ifaces) {
+        NicDev* nic = i->nic;
+        if (!nic) continue;
+        if (nic->tx_poll) nic->tx_poll(nic);
+        // Acknowledge before looking, so a frame that lands afterwards raises a new interrupt.
+        if (nic->irq_id && nic->ack_irq) nic->ack_irq(nic);
+        if (nic->irq_id && !nic->irq_wait_broken) {
+            irq = true;
+        } else {
+            if (timeout > 10) timeout = 10;
+            hot |= g_now - i->active < 3;
+        }
+    }
+    nic_mb();
+    for (const Iface* i : g_ifaces) pending |= i->nic && i->nic->rx_has_pending && i->nic->rx_has_pending(i->nic);
+    if (pending || hot) {
+        recv.op_flags = abi::kIpcRecvNoWait;
+        if (hot && !pending) usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+        return false;
+    }
+    recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u);
+    recv.aux[0] = abi::kIrqAny;
+    recv.aux[1] = timeout ? timeout : 1;
+    return true;
+}
+
+void note_wakeup(uint32_t waited, uint32_t timeout) {
+    constexpr uint32_t kTickMs = 10;
+    const bool expired = waited + kTickMs >= timeout;
+    if (expired && timeout < 5 * kTickMs) return; // too short to tell who ended it
+    nic_mb();
+    for (const Iface* i : g_ifaces) {
+        NicDev* nic = i->nic;
+        if (!nic || !nic->irq_id || nic->irq_wait_broken || !nic->rx_has_pending || !nic->rx_has_pending(nic)) continue;
+        if (!expired) ++nic->irq_wakeups;
+        else if (++nic->irq_timeouts >= 3 && !nic->irq_wakeups) nic->irq_wait_broken = true; // the line never fires: poll
+    }
+}
+
+bool link_broadcast(const Iface* ifc, const Ip& ip) {
+    if (!ip.v4()) return false;
+    if (ip.broadcast()) return true;
+    for (const IfAddr& a : ifc->addrs) {
+        if (!a.ip.v4() || a.prefix > 126) continue;
+        if (in_prefix(ip, a.ip, a.prefix) && (ip.host4() | (0xFFFFFFFFu << (128 - a.prefix))) == 0xFFFFFFFFu) return true;
+    }
+    return false;
+}
+
+bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
+    const bool v4 = (pkt[0] >> 4) == 4;
+    if (!ifc->nic) {
+        Packet* p = keep(pkt, len);
+        if (!p) return false;
+        ++ifc->tx_frames;
+        ifc->tx_bytes += len;
+        (g_loop_tail ? g_loop_tail->next : g_loop_head) = p;
+        g_loop_tail = p;
+        return true;
+    }
+    if (!ifc->online()) return false;
+    if (!v4) ++ifc->tx6;
+    uint8_t* frame = pkt - kEthHdr;
+    const uint16_t type = v4 ? kTypeIp4 : kTypeIp6;
+    if (link_broadcast(ifc, next)) {
+        send_frame(ifc, frame, kEthHdr + len, kBroadcastMac, type);
+        return true;
+    }
+    if (next.multicast()) {
+        const uint8_t* g = next.b + 12;
+        const uint8_t m4[6] = {0x01, 0x00, 0x5E, static_cast<uint8_t>(g[1] & 0x7Fu), g[2], g[3]};
+        const uint8_t m6[6] = {0x33, 0x33, g[0], g[1], g[2], g[3]};
+        send_frame(ifc, frame, kEthHdr + len, v4 ? m4 : m6, type);
+        return true;
+    }
+    Neigh* n = find(ifc, next);
+    if (!n && !(n = add(ifc, next))) return false;
+    n->used = g_now;
+    if (n->resolved) {
+        send_frame(ifc, frame, kEthHdr + len, n->mac, type);
+        if (!n->tries && g_now - n->confirmed > kFresh) solicit(n);
+        return true;
+    }
+    if (n->queued + len > kMaxQueued) return false;
+    Packet* p = keep(pkt, len);
+    if (!p) return false;
+    (n->tail ? n->tail->next : n->head) = p;
+    n->tail = p;
+    n->queued += len;
+    if (!n->tries) solicit(n);
+    return true;
+}
+
+void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited, bool create) {
+    Neigh* n = find(ifc, ip);
+    if (!n && (!create || !(n = add(ifc, ip)))) return;
+    const bool same = n->resolved && __builtin_memcmp(n->mac, mac, 6) == 0;
+    __builtin_memcpy(n->mac, mac, 6);
+    if (solicited || !same) n->confirmed = g_now, n->tries = 0;
+    n->resolved = true;
+    Packet* p = n->head;
+    n->head = n->tail = nullptr;
+    n->queued = 0;
+    while (p) {
+        Packet* next = p->next;
+        send_frame(ifc, p->frame, kEthHdr + p->len, mac, (p->frame[kEthHdr] >> 4) == 4 ? kTypeIp4 : kTypeIp6);
+        usr::free(p);
+        p = next;
+    }
+}
+
+const uint8_t* neigh_mac(const Iface* ifc, const Ip& ip) {
+    const Neigh* n = find(ifc, ip);
+    return n && n->resolved ? n->mac : nullptr;
+}
+
+void neigh_resolve(Iface* ifc, const Ip& ip) {
+    Neigh* n = find(ifc, ip);
+    if (!n) n = add(ifc, ip);
+    if (n && !n->resolved && !n->tries) solicit(n);
+}
+
+void neigh_text(Text& out) {
+    for (const Neigh* n : g_neighs) {
+        out.ip(n->ip).str(" dev ").str(n->ifc->name);
+        if (n->resolved) out.str(" mac ").mac(n->mac).str(" age ").num((g_now - n->confirmed) / 1000u).str("\n");
+        else out.str(" incomplete\n");
+    }
+}
+
+} // namespace net

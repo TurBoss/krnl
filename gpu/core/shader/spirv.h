@@ -8,14 +8,29 @@
 
 // Resource mapping convention (see SpirvResolver for overrides):
 // - Push constants live in IR constant buffer 0, byte offset 0 = c[0][0].x.
-// - Uniform buffers: default IR cbuf binding = 1 + rank of the (set, binding, array element) among the
-//   uniform blocks the entry point uses, sorted by set, then binding, then element (at most 15).
+// - Uniform and storage buffers: default IR cbuf binding = 1 + rank of the (set, binding, array element) among
+//   the uniform and storage blocks the entry point reads, ranked together, sorted by set, then binding, then
+//   element (at most 15 including the sizes cbuf below). Both are read through the constant buffer path with
+//   their explicit Offset / ArrayStride / MatrixStride layout. Storage buffers are read-only (Vulkan 1.0 without
+//   vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics): stores and atomics fail the compile.
+// - A storage block ending in a runtime array declares kMaxStorageBufferBytes (all of a bound constant buffer);
+//   libvk binds min(range, kMaxStorageBufferBytes) bytes and the backend zero pads to the declared size, so
+//   reads past the bound range return 0.
+// - OpArrayLength: the shader reads the bound range size in bytes (u32, VK_WHOLE_SIZE resolved) of the storage
+//   buffer from SpirvReflection::sizes_cbuf at byte offset UboBinding::size_offset; libvk fills that hidden
+//   constant buffer. sizes_cbuf is the lowest IR cbuf binding 1..15 not assigned to a buffer.
 // - Combined image samplers: default IR unit = rank of the (set, binding, element) among the combined image
 //   samplers the entry point uses (same sort order). A dynamically indexed array uses one unit per element.
+//   Uniform texel buffers (samplerBuffer: an OpTypeSampledImage of Dim Buffer) rank with them.
 // - Separate images and samplers: every distinct (image element, sampler element) pair the shader samples
 //   with, and every image element fetched or queried without a sampler, gets the next free unit after the
 //   combined ones, in order of first use. Each unit is listed in SpirvReflection::textures; libvk binds the
 //   image view of image_* together with the sampler state of sampler_* (nearest filtering when none).
+//   Input attachments, storage images and storage texel buffers are such images without sampler.
+// - TexBinding::kind tells libvk what to bind on a unit (all read with Txf / Txs at lod 0):
+//   kInputAttachment: the attachment view as k2D, read at ivec2(FragCoord.xy) + offset;
+//   kStorageImage: the image view; cube and cube array views are bound as k2DArray of their faces;
+//   kTexelBuffer: a k1D texture holding the VkBufferView range (width = texel count, format of the view).
 // - Numbering is per module and stage: libvk maps descriptors through the reflection of each stage.
 // - Location based varyings and vertex attributes map to Sem::kGeneric with index = Location (+ slot for
 //   matrices / arrays); fragment outputs map to Sem::kColor with index = Location.
@@ -28,19 +43,30 @@ struct SpecEntry {
     uint32_t id, offset, size;
 };
 
+// Largest constant buffer the backends bind (4096 vec4s).
+constexpr uint32_t kMaxStorageBufferBytes = 65536;
+
+enum class TexKind : uint8_t { kSampled, kInputAttachment, kStorageImage, kTexelBuffer };
+
 struct TexBinding {
     uint8_t unit = 0;
+    TexKind kind = TexKind::kSampled;
     TexTarget target = TexTarget::k2D;
     TexRet ret = TexRet::kFloat;
     bool combined = false; // image and sampler from one combined image sampler descriptor
     uint32_t image_set = 0, image_binding = 0, image_index = 0;
     uint32_t sampler_set = kNoBinding, sampler_binding = kNoBinding, sampler_index = 0; // separate samplers only
+    uint32_t input_index = kNoBinding; // kInputAttachment: InputAttachmentIndex + array element
+    uint32_t format = 0;               // SPIR-V ImageFormat of storage images / texel buffers (0 = Unknown)
 };
 
 struct UboBinding {
     uint32_t set = 0, binding = 0, index = 0; // index = element of an array of blocks
     uint16_t cbuf = 0;                         // IR constant buffer binding
-    uint32_t size = 0;                         // bytes covered by the block layout
+    uint32_t size = 0;                         // bytes covered by the block layout (without a runtime array)
+    bool storage = false;                      // storage buffer (read-only)
+    bool runtime_array = false;                // ends in a runtime array: cbuf declares kMaxStorageBufferBytes
+    uint32_t size_offset = kNoBinding;         // OpArrayLength: byte offset of the range size in sizes_cbuf
 };
 
 enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool };
@@ -59,6 +85,7 @@ struct SpirvReflection {
     Vec<UboBinding> ubos;
     Vec<TexBinding> textures;
     uint32_t push_constant_size = 0; // bytes used in cbuf 0
+    uint16_t sizes_cbuf = 0;         // hidden cbuf of storage buffer range sizes, 0 when unused
     uint32_t clip_distances = 0;     // clip distance components written
     bool origin_upper_left = true, pixel_center_integer = false;
     bool early_fragment_tests = false, depth_replacing = false, uses_discard = false;
@@ -67,7 +94,7 @@ struct SpirvReflection {
 // Optional caller mapping; a callback returning < 0 fails the compile.
 struct SpirvResolver {
     void* ctx = nullptr;
-    int (*ubo)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // -> cbuf 1..15
+    int (*ubo)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // -> cbuf 1..15, all buffers
     int (*texture)(void* ctx, const TexBinding& key) = nullptr;                      // -> unit 0..31
 };
 

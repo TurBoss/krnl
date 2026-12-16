@@ -22,7 +22,7 @@ constexpr uint32_t fu(float f) { return __builtin_bit_cast(uint32_t, f); }
 struct TexFmt {
     uint8_t size, type, src[4], rt, zeta;
 };
-inline constexpr uint8_t kU = 2, kF = 7;
+inline constexpr uint8_t kS = 1, kU = 2, kF = 7;
 inline constexpr TexFmt kTexFmt[] = {
     {},
     {0x08, kU, {4, 3, 2, 5}, 0xcf, 0}, // B8G8R8A8
@@ -43,10 +43,31 @@ inline constexpr TexFmt kTexFmt[] = {
     {0x24, kU, {2, 3, 4, 5}, 0, 0},    // BC1
     {0x25, kU, {2, 3, 4, 5}, 0, 0},    // BC2
     {0x26, kU, {2, 3, 4, 5}, 0, 0},    // BC3
+    {0x04, kF, {2, 3, 0, 7}, 0, 0},    // R32G32F (texture only)
+    {},                                // R32G32B32F (vertex only)
+    {0x0c, kF, {2, 3, 0, 7}, 0, 0},    // R16G16F (texture only)
+    {0x08, kS, {2, 3, 4, 5}, 0, 0},    // R8G8B8A8 snorm (texture only)
+    {},                                // R8G8B8A8 uint: integer formats sample in software
+    {},                                // R8G8B8A8 sint
+    {0x0c, kU, {2, 3, 0, 7}, 0, 0},    // R16G16 (texture only)
+    {0x0c, kS, {2, 3, 0, 7}, 0, 0},    // R16G16 snorm (texture only)
+    {0x03, kU, {2, 3, 4, 5}, 0, 0},    // R16G16B16A16 (texture only)
+    {0x03, kS, {2, 3, 4, 5}, 0, 0},    // R16G16B16A16 snorm (texture only)
 };
-static_assert(sizeof(kTexFmt) / sizeof(kTexFmt[0]) == static_cast<size_t>(PipeFmt::kBc3Unorm) + 1);
+// Further formats: R8 and R8G8 snorm, then integer formats (software), then the sRGB variants of RGBA8 / BGRA8
+inline constexpr TexFmt kTexFmtSnorm[] = {{0x1d, kS, {2, 0, 0, 7}, 0, 0}, {0x18, kS, {2, 3, 0, 7}, 0, 0}};
+inline constexpr TexFmt kTexFmtSrgb[] = {{0x08, kU, {2, 3, 4, 5}, 0, 0}, {0x08, kU, {4, 3, 2, 5}, 0, 0}};
 
-inline const TexFmt& tex_fmt(PipeFmt f) { return kTexFmt[P::fmt_is_texture(f) ? static_cast<uint32_t>(f) : 0]; }
+inline const TexFmt& tex_fmt(PipeFmt f) {
+    const uint32_t i = static_cast<uint32_t>(f);
+    if (i < sizeof(kTexFmt) / sizeof(kTexFmt[0])) return kTexFmt[P::fmt_is_texture(f) ? i : 0];
+    if (f == PipeFmt::kR8Snorm || f == PipeFmt::kR8G8Snorm) return kTexFmtSnorm[f == PipeFmt::kR8G8Snorm];
+    if (f == PipeFmt::kR8G8B8A8Srgb || f == PipeFmt::kB8G8R8A8Srgb) return kTexFmtSrgb[f == PipeFmt::kB8G8R8A8Srgb];
+    return kTexFmt[0];
+}
+
+// TIC word 2 SRGB_CONVERSION (Mesa G80_TIC_2_SRGB_CONVERSION); the TSC sets its SRGB_CONVERSION bit always.
+inline uint32_t tic2_srgb(PipeFmt f) { return P::fmt_info(f).srgb ? 0x400u : 0u; }
 
 // TIC word 0: format, component types (depth formats read as FLOAT) and the texture swizzle.
 inline uint32_t tic_format(const P::Texture& t) {
@@ -84,8 +105,9 @@ inline uint32_t lod_fixed(float f, float lo_, float hi_, uint32_t mask) {
 }
 
 inline void make_tsc(const P::Sampler& s, uint32_t* w) {
-    constexpr uint32_t kWrap[] = {0, 1, 2, 3, 5}; // repeat, mirrored repeat, clamp to edge, border, mirror clamp to edge
-    auto wrap = [&](abi::PipeWrap m) { return kWrap[static_cast<uint32_t>(m) < 5 ? static_cast<uint32_t>(m) : 0]; };
+    // repeat, mirrored repeat, clamp to edge, border, mirror once clamp to edge, CLAMP_OGL (G80_TSC_WRAP_*)
+    constexpr uint32_t kWrap[] = {0, 1, 2, 3, 5, 4};
+    auto wrap = [&](abi::PipeWrap m) { return kWrap[static_cast<uint32_t>(m) < 6 ? static_cast<uint32_t>(m) : 0]; };
     w[0] = 0x00026000 | wrap(s.wrap[0]) | wrap(s.wrap[1]) << 3 | wrap(s.wrap[2]) << 6;
     w[1] = (s.mag == abi::PipeFilter::kLinear ? 2u : 1u) | (s.min == abi::PipeFilter::kLinear ? 0x20u : 0x10u) |
            (s.mip == abi::PipeMipFilter::kLinear ? 0xc0u : s.mip == abi::PipeMipFilter::kNearest ? 0x80u : 0x40u);
@@ -152,11 +174,6 @@ inline uint64_t step_32_32(uint32_t src, uint32_t dst, bool mirror) {
     const uint32_t r = src % dst, h = (r << 16) / dst, r2 = (r << 16) % dst;
     const uint64_t v = uint64_t{src / dst} << 32 | (h << 16 | (r2 << 16) / dst);
     return mirror ? 0 - v : v;
-}
-
-// Source origin of a blit axis in 32.32: the first texel read, the far edge's texel when mirrored.
-inline uint64_t origin_32_32(uint32_t s, uint32_t n, bool mirror) {
-    return uint64_t{mirror ? s + n - 1 : s} << 32;
 }
 
 // Formats the 2D engine copies only unconverted (NV50_ENG2D_NOCONVERT_FORMATS).

@@ -98,6 +98,8 @@ struct Tri {
     float lx, ly;       // line start (window) and stipple counter there
     uint32_t lcount;
     bool ymajor;
+    bool aa = false;    // antialiased line: coverage from the line rectangle
+    float ux, uy, len, lh, lstip; // unit direction, length, half width, stipple distance at the start
 };
 
 struct Rt;
@@ -235,6 +237,15 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* const px[4]
     using P = Px<F>;
     for (uint32_t l = 0; l < 4; ++l) {
         if (!(mask >> l & 1)) continue;
+        if constexpr (px_int<F>()) {
+            // integer outputs are stored as written, without blending
+            const uint32_t v[4] = {col.v[0][l], col.v[1][l], col.v[2][l], col.v[3][l]};
+            uint8_t t[16];
+            P::pack_i(v, t);
+            for (uint32_t i = 0; i < P::kBytes; ++i)
+                px[l][i] = static_cast<uint8_t>((px[l][i] & ~rt.wmask[i]) | (t[i] & rt.wmask[i]));
+            continue;
+        }
         if constexpr (!Blend && (F == PipeFmt::kR32G32B32A32Float || F == PipeFmt::kR32Float)) {
             // Raw bits: no float register round trip (x87 would quiet signalling NaN payloads)
             uint8_t t[16];
@@ -311,9 +322,7 @@ bool select_rt(PipeFmt fmt, bool blend, RtFn& fn, bool& unorm) {
     switch (fmt) {
 #define SW_RT_FMT(x)                                                                                                   \
     case PipeFmt::x: fn = blend ? rt_quad<PipeFmt::x, true> : rt_quad<PipeFmt::x, false>, unorm = Px<PipeFmt::x>::kUnorm; return true;
-        SW_RT_FMT(kB8G8R8A8Unorm) SW_RT_FMT(kR8G8B8A8Unorm) SW_RT_FMT(kB5G6R5Unorm) SW_RT_FMT(kB4G4R4A4Unorm)
-        SW_RT_FMT(kB5G5R5A1Unorm) SW_RT_FMT(kR8Unorm) SW_RT_FMT(kR8G8Unorm) SW_RT_FMT(kR16G16B16A16Float)
-        SW_RT_FMT(kR32G32B32A32Float) SW_RT_FMT(kR32Float) SW_RT_FMT(kR16Float) SW_RT_FMT(kR10G10B10A2Unorm)
+        SW_COLOR_FORMATS(SW_RT_FMT)
 #undef SW_RT_FMT
     default: return false;
     }
@@ -426,11 +435,13 @@ struct Ctx {
     float zres = 0.0f;
     Rect32 r_tri{}, r_line{}, r_point{};
     float sx = 0, cx = 0, sy = 0, cy = 0, sz = 0, cz = 0, gxlo = 0, gxhi = 0, gylo = 0, gyhi = 0;
-    float zlo = 0, zhi = 1, line_w = 1, point_size = 1;
+    float zlo = 0, zhi = 1, line_w = 1, line_aw = 1, point_size = 1;
+    bool line_aa = false;
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
 
-    uint32_t an = 0, instance = 0, stip = 0; // stip: line stipple counter of the current primitive
+    uint32_t an = 0, instance = 0;
+    float stip = 0; // line stipple counter of the current primitive (fragments, or distance for antialiased lines)
     int32_t aa = -1, ab = -1, af = -1;
 
     ~Ctx() {
@@ -531,7 +542,7 @@ bool Ctx::setup_targets() {
         for (int k = 0; k < 16; ++k) used |= r.wmask[k] != 0, full &= r.wmask[k] == all[k];
         bool unorm = false;
         if (out == kNone || !used || !select_rt(sf.fmt, b.enable, r.quad, unorm)) continue;
-        if (b.logic && unorm) {
+        if (b.logic && (unorm || pipe::fmt_is_integer(sf.fmt))) {
             select_rt(sf.fmt, false, r.store, unorm);
             r.quad = rt_logic;
         }
@@ -684,6 +695,8 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     half_z = rs.flags & abi::kPipeRsClipHalfZ, depth_clamp = rs.flags & abi::kPipeRsDepthClamp;
     fc_lower = rs.flags & abi::kPipeRsFragCoordLowerLeft, pc_lower = rs.flags & abi::kPipeRsPointSpriteLowerLeft;
     line_w = fm::clamp(fm::round_even(rs.line_width), 1.0f, kMaxWide);
+    line_aa = rs.flags & abi::kPipeRsLineSmooth;
+    line_aw = fm::clamp(rs.line_width, 1.0f, kMaxWide); // antialiased widths are not rounded
     point_size = fm::clamp(rs.point_size, 1.0f, kMaxWide);
 
     // Viewport (clamped to a sane range) and guard band planes in NDC.
@@ -722,7 +735,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         return r;
     };
     r_tri = vp_rect(0.0f);
-    r_line = vp_rect(fm::ceil(line_w * 0.5f) + 1.0f);
+    r_line = vp_rect(fm::ceil(fm::max(line_w, line_aw) * 0.5f) + 2.0f);
 
     if (!setup_link() || !setup_vertex() || !setup_stage(vm, vsp, 0)) return false;
     if (fsp) {
@@ -1183,8 +1196,22 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     Tri t;
     t.flat = flat, t.front = front, t.kind = kPrimLine, t.offset = offset, t.rect = &r_line;
     t.px = t.py = t.psize = 0.0f;
-    t.lx = a->win[0], t.ly = a->win[1], t.lcount = stip, t.ymajor = ox != 0.0f;
-    stip += static_cast<uint32_t>(fm::iround(fm::fabs(t.ymajor ? dy : dx)));
+    t.lx = a->win[0], t.ly = a->win[1], t.lcount = static_cast<uint32_t>(stip), t.ymajor = ox != 0.0f;
+    if (line_aa) {
+        // Antialiased: the rectangle of the line's width around the segment, grown one pixel for partial coverage
+        const float len = fm::sqrt(dx * dx + dy * dy), ux = dx / len, uy = dy / len, ah = line_aw * 0.5f;
+        t.aa = true, t.ux = ux, t.uy = uy, t.len = len, t.lh = ah, t.lstip = stip;
+        stip += len;
+        const float ex = ux, ey = uy, nx = -uy * (ah + 1.0f), ny = ux * (ah + 1.0f);
+        const float cxs[4] = {a->win[0] - ex - nx, b->win[0] + ex - nx, b->win[0] + ex + nx, a->win[0] - ex + nx};
+        const float cys[4] = {a->win[1] - ey - ny, b->win[1] + ey - ny, b->win[1] + ey + ny, a->win[1] - ey + ny};
+        for (int k = 0; k < 4; ++k) {
+            X[k] = fm::iround(fm::clamp(cxs[k], -kCoordClamp, kCoordClamp) * kSub);
+            Y[k] = fm::iround(fm::clamp(cys[k], -kCoordClamp, kCoordClamp) * kSub);
+        }
+    } else {
+        stip += static_cast<float>(fm::iround(fm::fabs(t.ymajor ? dy : dx)));
+    }
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
         for (int k = 0; k < 3; ++k) {
@@ -1312,10 +1339,35 @@ void Ctx::raster(Tri& t) {
     }
 }
 
+// Fraction of pixel (x, y) inside an antialiased line (GL 2.1 section 3.4.2): the box filter of the pixel in
+// the line's frame against its rectangle; stippling keeps the counter ranges of set pattern bits.
+float line_coverage(const Tri& t, const pipe::Raster& rs, int32_t x, int32_t y) {
+    const float px = static_cast<float>(x) + 0.5f - t.lx, py = static_cast<float>(y) + 0.5f - t.ly;
+    const float c = px * t.ux + py * t.uy, d = py * t.ux - px * t.uy;
+    const float across = fm::clamp(fm::min(d + 0.5f, t.lh) - fm::max(d - 0.5f, -t.lh), 0.0f, 1.0f);
+    const float lo = fm::max(c - 0.5f, 0.0f), hi = fm::min(c + 0.5f, t.len);
+    if (across <= 0.0f || hi <= lo) return 0.0f;
+    if (!(rs.flags & abi::kPipeRsLineStipple)) return across * (hi - lo);
+    // Pattern bit floor((counter) / factor) over the counter range [lstip + lo, lstip + hi]
+    const float fac = static_cast<float>(rs.line_factor);
+    float along = 0.0f;
+    for (float k = fm::floor((t.lstip + lo) / fac); k * fac < t.lstip + hi; k += 1.0f) {
+        const float s0 = fm::max(k * fac, t.lstip + lo), s1 = fm::min((k + 1.0f) * fac, t.lstip + hi);
+        const uint32_t bit = static_cast<uint32_t>(static_cast<int64_t>(k) & 15);
+        if (rs.line_pattern >> bit & 1u) along += s1 - s0;
+    }
+    return across * along;
+}
+
 void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, const float* b1, const float* b2) {
     // Stipples (GL 2.1 sections 3.4.2, 3.5.6): the line counter counts fragments along the major axis
     const pipe::Raster& rs = st->rs;
-    if (t.kind == kPrimLine && (rs.flags & abi::kPipeRsLineStipple)) {
+    float aa_cov[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (t.aa) {
+        for (uint32_t l = 0; l < 4; ++l)
+            if (cov >> l & 1 && !(aa_cov[l] = line_coverage(t, rs, qx + int32_t(l & 1), qy + int32_t(l >> 1))))
+                cov &= ~(1u << l);
+    } else if (t.kind == kPrimLine && (rs.flags & abi::kPipeRsLineStipple)) {
         for (uint32_t l = 0; l < 4; ++l) {
             const float c = t.ymajor ? static_cast<float>(qy + int32_t(l >> 1)) + 0.5f - t.ly
                                      : static_cast<float>(qx + int32_t(l & 1)) + 0.5f - t.lx;
@@ -1388,6 +1440,15 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
     }
     if (ds_on && !early && !(mask = ds.quad(ds, zp, z, mask, t.front))) return;
     if (samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
+    // Antialiased lines multiply the fragment alpha by the coverage, once per colour output
+    if (t.aa)
+        for (uint32_t i = 0; i < nrt; ++i) {
+            bool seen = false;
+            for (uint32_t j = 0; j < i; ++j) seen = seen || rt[j].out == rt[i].out;
+            if (seen) continue;
+            ip::Reg& c = *fsm.out(rt[i].out);
+            for (uint32_t l = 0; l < 4; ++l) c.v[3][l] = u(f(c.v[3][l]) * aa_cov[l]);
+        }
     for (uint32_t i = 0; i < nrt; ++i) {
         const Rt& r = rt[i];
         uint8_t* px[4] = {};
@@ -1441,10 +1502,24 @@ bool pack_any(PipeFmt fmt, const float c[4], uint8_t* out) {
     switch (fmt) {
 #define SW_PACK_FMT(x)                                                                                                 \
     case PipeFmt::x: pack_color<PipeFmt::x>(c, out); return true;
-        SW_PACK_FMT(kB8G8R8A8Unorm) SW_PACK_FMT(kR8G8B8A8Unorm) SW_PACK_FMT(kB5G6R5Unorm) SW_PACK_FMT(kB4G4R4A4Unorm)
-        SW_PACK_FMT(kB5G5R5A1Unorm) SW_PACK_FMT(kR8Unorm) SW_PACK_FMT(kR8G8Unorm) SW_PACK_FMT(kR16G16B16A16Float)
-        SW_PACK_FMT(kR32G32B32A32Float) SW_PACK_FMT(kR32Float) SW_PACK_FMT(kR16Float) SW_PACK_FMT(kR10G10B10A2Unorm)
+        SW_COLOR_FORMATS(SW_PACK_FMT)
 #undef SW_PACK_FMT
+    default: return false;
+    }
+}
+
+template <PipeFmt F> bool pack_int_fmt(const uint32_t c[4], uint8_t* out) {
+    if constexpr (px_int<F>()) return Px<F>::pack_i(c, out), true;
+    else return false;
+}
+
+// Integer formats: raw components, low bits kept.
+bool pack_int(PipeFmt fmt, const uint32_t c[4], uint8_t* out) {
+    switch (fmt) {
+#define SW_PACK_INT(x)                                                                                                 \
+    case PipeFmt::x: return pack_int_fmt<PipeFmt::x>(c, out);
+        SW_COLOR_FORMATS(SW_PACK_INT)
+#undef SW_PACK_INT
     default: return false;
     }
 }
@@ -1454,10 +1529,7 @@ UnpackFn unpack_fn(PipeFmt fmt) {
     switch (fmt) {
 #define SW_UNPACK_FMT(x)                                                                                               \
     case PipeFmt::x: return Px<PipeFmt::x>::unpack;
-        SW_UNPACK_FMT(kB8G8R8A8Unorm) SW_UNPACK_FMT(kR8G8B8A8Unorm) SW_UNPACK_FMT(kB5G6R5Unorm)
-        SW_UNPACK_FMT(kB4G4R4A4Unorm) SW_UNPACK_FMT(kB5G5R5A1Unorm) SW_UNPACK_FMT(kR8Unorm) SW_UNPACK_FMT(kR8G8Unorm)
-        SW_UNPACK_FMT(kR16G16B16A16Float) SW_UNPACK_FMT(kR32G32B32A32Float) SW_UNPACK_FMT(kR32Float)
-        SW_UNPACK_FMT(kR16Float) SW_UNPACK_FMT(kR10G10B10A2Unorm)
+        SW_COLOR_FORMATS(SW_UNPACK_FMT)
 #undef SW_UNPACK_FMT
     default: return nullptr;
     }
@@ -1476,6 +1548,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.max_attribs = pipe::kMaxAttribs, c.max_varyings = 32, c.max_cbuf_vec4s = 4096;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
     c.max_point_size = c.max_line_width = fm::bits(kMaxWide);
+    c.point_size_gran = c.line_width_gran = fm::bits(0.125f); // continuous coverage; a conservative step
 }
 
 pipe::Shader* sw_shader_create(const shader::Module& ir) {
@@ -1720,7 +1793,8 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
             chan_mask(cl, 0xf, all);
             bool full = true, any = false;
             for (int k = 0; k < 16; ++k) full &= wm[k] == all[k], any |= wm[k] != 0;
-            if (!any || !pack_any(s.fmt, clear.color, px)) continue;
+            if (!any || !(pipe::fmt_is_integer(s.fmt) ? pack_int(s.fmt, clear.color_bits, px) : pack_any(s.fmt, clear.color, px)))
+                continue;
             fill_rows(mem_at(vram, s.mem.vram), s.pitch, clear_rect(st, w, h), bpp, px, wm, full);
         }
     }

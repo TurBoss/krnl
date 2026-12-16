@@ -127,6 +127,21 @@ const Chip* chip_find(uint32_t chipset) {
     return nullptr;
 }
 
+// Readback staging: 256 KiB of contiguous DMA memory (the kDmaAlloc limit) at a fixed driver window
+void stage_alloc(Device& d) {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    const uintptr_t va = driver_fixed_va(0x0000001000300000ULL);
+#elif defined(__i386__)
+    const uintptr_t va = driver_fixed_va(0x20200000U);
+#else
+    const uintptr_t va = driver_fixed_va(0x10300000U);
+#endif
+    constexpr uint32_t kBytes = 256u * 1024u;
+    uint64_t pa;
+    if (!d.sys.dma_alloc(va, kBytes, pa)) return d.log("probe: no DMA staging memory, readback through BAR1");
+    d.stage.cpu = reinterpret_cast<volatile uint8_t*>(va), d.stage.phys = pa, d.stage.bytes = kBytes;
+}
+
 } // namespace nvt
 
 FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -211,6 +226,7 @@ FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     b.pixels = reinterpret_cast<volatile uint32_t*>(d.bar1 + d.scanout_vram);
 
     if (!vm_init(d)) return nullptr;
+    stage_alloc(d);
     fb_init(d);
     if (boot_fb && b.fb_bytes > b.vram_bytes) {
         d.log("probe: boot framebuffer bytes ", b.fb_bytes, " exceed VRAM ", b.vram_bytes);

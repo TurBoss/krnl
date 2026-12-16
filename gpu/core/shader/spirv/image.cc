@@ -7,8 +7,13 @@
 namespace gpu::shader::spv {
 namespace {
 
-// Spatial coordinate count per SPIR-V Dim (1D, 2D, 3D, Cube)
-uint8_t dims_of(uint8_t dim) { return dim == 0 ? 1 : dim == 1 ? 2 : 3; }
+// Spatial coordinate count per SPIR-V Dim
+uint8_t dims_of(uint8_t dim) { return dim == Dim1D || dim == DimBuffer ? 1 : dim == Dim3D || dim == DimCube ? 3 : 2; }
+
+// Texel coordinate count of a Txf target
+uint8_t fetch_coords(TexTarget t) {
+    return t == TexTarget::k1D ? 1 : t == TexTarget::k2D || t == TexTarget::k1DArray ? 2 : 3;
+}
 
 } // namespace
 
@@ -32,9 +37,26 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
     it = ty(r.itype);
     if (!it || r.ivar == kNo) return fail("texture operation without image");
     if (it->ms) return fail("multisampled images unsupported");
-    if (it->sampled == 2) return fail("storage images unsupported");
     const bool shadow = dref || it->shadow == 1, arr = it->arrayed;
-    switch (it->dim) {
+    TexKind kind = TexKind::kSampled;
+    if (it->dim == DimSubpassData) {
+        if (m_.stage != Stage::kFragment || arr) return fail("input attachment outside a fragment shader");
+        kind = TexKind::kInputAttachment, tgt = TexTarget::k2D;
+    } else if (it->dim == DimBuffer) {
+        if (arr) return fail("arrayed texel buffer");
+        kind = TexKind::kTexelBuffer, tgt = TexTarget::k1D;
+    } else if (it->sampled == 2) {
+        // Storage cube (array) views are read as 2D arrays of faces.
+        kind = TexKind::kStorageImage;
+        switch (it->dim) {
+        case Dim1D: tgt = arr ? TexTarget::k1DArray : TexTarget::k1D; break;
+        case Dim2D: tgt = arr ? TexTarget::k2DArray : TexTarget::k2D; break;
+        case Dim3D: if (arr) return fail("arrayed 3D image"); tgt = TexTarget::k3D; break;
+        case DimCube: tgt = TexTarget::k2DArray; break;
+        default: return fail("unsupported storage image dimension", it->dim);
+        }
+    }
+    if (kind == TexKind::kSampled) switch (it->dim) {
     case 0:
         if (shadow && arr) return fail("shadow 1D array textures unsupported");
         tgt = shadow ? TexTarget::kShadow1D : arr ? TexTarget::k1DArray : TexTarget::k1D;
@@ -50,6 +72,7 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
         break;
     default: return fail("unsupported image dimension", it->dim);
     }
+    if (kind != TexKind::kSampled && r.svar != kNo) return fail("image kind used with a sampler");
     const TexRet ret = it->scalar == kTFloat ? TexRet::kFloat : it->sign ? TexRet::kInt : TexRet::kUint;
     for (uint32_t i = 0; i < units_.size(); ++i) {
         const UnitKey& u = units_[i];
@@ -62,7 +85,13 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
     if (units_.size() >= 32) return fail("too many texture units");
     units_.push({r.ivar, r.ielem, r.svar, r.selem, 0});
     TexBinding tb;
-    tb.target = tgt, tb.ret = ret;
+    tb.target = tgt, tb.ret = ret, tb.kind = kind;
+    if (kind == TexKind::kStorageImage || kind == TexKind::kTexelBuffer) tb.format = it->format;
+    if (kind == TexKind::kInputAttachment) {
+        const uint32_t ia = deco(vars_[r.ivar].id).input_index;
+        if (ia == kNo) return fail("input attachment without InputAttachmentIndex");
+        tb.input_index = ia + r.ielem;
+    }
     unit_info_.push(tb);
     if (units_.failed() || unit_info_.failed()) return fail("out of memory");
     unit = static_cast<uint8_t>(units_.size() - 1);
@@ -136,15 +165,47 @@ bool Front::image_inst(const In& in) {
     };
     const uint8_t dims = dims_of(it->dim), ncoord = static_cast<uint8_t>(dims + (it->arrayed ? 1 : 0));
     const uint8_t spatial = it->dim == 3 ? 0 : dims; // cube maps take no texel offsets
+    const TexKind kind = unit_info_[units[0]].kind;
+    const bool storage_cube = kind == TexKind::kStorageImage && it->dim == DimCube;
 
     if (op == OpImageQuerySizeLod || op == OpImageQuerySize || op == OpImageQueryLevels) {
+        if (kind == TexKind::kInputAttachment) return fail("size query of an input attachment");
         const Src lod = op == OpImageQuerySizeLod ? (in.wc >= 5 ? comp(vsrc(in[4]), 0) : Src{}) : imm_s(0);
         if (!ok() || lod.file == File::kNone) return fail("bad image query");
         const uint32_t t = temp();
         tex(Op::kTxs, rdst(t), lod);
+        // Cube arrays read as 2D arrays of faces: layers / 6 cubes.
+        if (storage_cube && it->arrayed) emit(Op::kUDiv, rdst(t, 4), rsrc(t), imm_s(6));
         set_src(rid, rtype, op == OpImageQueryLevels ? rsrc(t, swz_rep(3)) : rsrc(t));
         return ok();
     }
+
+    if (op == OpImageRead) {
+        if (kind == TexKind::kSampled) return fail("OpImageRead of a sampled image");
+        if (in.wc < 5) return fail("short instruction", op);
+        if (in.wc > 5 && in[5]) return fail("unsupported image operand", in[5]);
+        const Type* ct = val_type(in[4]);
+        const uint8_t nc = fetch_coords(tgt);
+        if (!ct || ct->slots != 1 || ct->scalar != kTInt || ct->comps < nc) return fail("bad image read coordinate");
+        const uint32_t c = temp();
+        if (kind == TexKind::kInputAttachment) {
+            // Attachment texel at the fragment position plus the (constant) coordinate offset.
+            if (frag_coord_ == kNo) frag_coord_ = m_.input(Sem::kFragCoord, 0);
+            if (m_.failed() || frag_coord_ >= m_.inputs.size()) return fail("out of memory");
+            m_.inputs[frag_coord_].mask |= 3;
+            emit(Op::kF2I, rdst(c, 3), isrc(frag_coord_));
+            emit(Op::kIAdd, rdst(c, 3), rsrc(c), vsrc(in[4]));
+        } else {
+            emit(Op::kMov, rdst(c, mask_n(nc)), vsrc(in[4]));
+        }
+        const uint32_t t = temp();
+        tex(Op::kTxf, rdst(t), rsrc(c), imm_s(0));
+        set_src(rid, rtype, rsrc(t));
+        return ok();
+    }
+    if (kind != TexKind::kSampled && kind != TexKind::kTexelBuffer)
+        return fail("sampling a storage image or input attachment");
+    if (kind == TexKind::kTexelBuffer && op != OpImageFetch) return fail("texel buffers only support fetch");
 
     if (in.wc < 5) return fail("short instruction", op);
     const Type* ct = val_type(in[4]);
