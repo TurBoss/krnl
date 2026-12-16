@@ -232,12 +232,17 @@ void kill_and_reap(abi::IoRing& ring, int32_t pid) {
     while (usr::ring_call(ring, wait) == abi::kErrAgain) {}
 }
 
-// A driver that lost the bind must not keep running against the device.
+// Drivers are spawned stopped: they look up their device at once, so it must be theirs by then.
+int32_t resume_driver(abi::IoRing& ring, int32_t pid) {
+    return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid), 0, 0, abi::kSigCont, 114));
+}
+
+// A driver that lost the bind must not run against the device.
 int32_t bind_or_reap(abi::IoRing& ring, const char* bdf, const char* drv, int32_t pid) {
     const int32_t rc = usr::pci_bind(ring, bdf, drv, static_cast<uint32_t>(pid));
-    if (rc >= 0) return pid;
+    if (rc >= 0 && resume_driver(ring, pid) == abi::kErrOk) return pid;
     kill_and_reap(ring, pid);
-    return rc;
+    return rc < 0 ? rc : abi::kErrPerm;
 }
 
 void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& report_len) {
@@ -302,6 +307,7 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                                 drv_pid = -1;
                             }
                         }
+                        if (spawned && drv_pid > 0) (void)resume_driver(ring, drv_pid);
                     }
 
                     if (pos + 96 < report_cap) {
@@ -447,6 +453,7 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
                            static_cast<uint32_t>(usr::cstr_len(mod)),
                            (smode & 0xFFu) | abi::kSpawnNoCaps, 108);
     }
+    sp.op_flags |= abi::kSpawnStopped;
     sp.aux[0] = reinterpret_cast<uintptr_t>(args);
     sp.aux[1] = 11;
     const int32_t rc = usr::ring_call(ring, sp);
@@ -476,7 +483,10 @@ void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, char* report, size_t re
     };
     for (size_t i = 0; i < 2; ++i) {
         if (!provs[i].want) continue;
-        if (pids[i] <= 0) pids[i] = spawn_driver_proc(ring, provs[i].bdf, provs[i].mod, true, 0, abi::kCapServer | abi::kCapHwmon);
+        if (pids[i] <= 0) {
+            pids[i] = spawn_driver_proc(ring, provs[i].bdf, provs[i].mod, true, 0, abi::kCapServer | abi::kCapHwmon);
+            if (pids[i] > 0) (void)resume_driver(ring, pids[i]);
+        }
         if (pos + 80 >= report_cap) continue;
         pos = usr::append_str(report, pos, i == 0 ? "cpu" : provs[i].bdf);
         pos = usr::append_str(report, pos, " cpu-temperature drv=");

@@ -5907,6 +5907,7 @@ struct DynamicElfStage {
     t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;
+    t.parent_tid = parent ? parent->id : 0;
     t.nice = parent ? parent->nice : 0;
     t.time_slice = slice_for_nice(t.nice);
     t.cpu_affinity = parent ? parent->cpu_affinity : static_cast<uint8_t>(g_online_cpu_mask);
@@ -6058,6 +6059,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
             child->cpu_affinity = static_cast<uint8_t>(1u << g_sec_cpu_id);
             child->last_cpu = g_sec_cpu_id;
         }
+        if ((sqe.op_flags & abi::kSpawnStopped) != 0) __atomic_store_n(&child->stopped, true, __ATOMIC_RELEASE);
         kick_idle_cpu_for(static_cast<size_t>(child - g_tasks));
     }
     return static_cast<int32_t>(new_id);
@@ -6118,16 +6120,16 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
 }
 
 int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
-    if ((caller->caps & kCapSuper) == 0) {
-        return abi::kErrPerm;
-    }
     const uint32_t target_id = sqe.handle;
+    const bool super = (caller->caps & kCapSuper) != 0;
+    if (!super && (caller->caps & kCapSpawn) == 0) return abi::kErrPerm;
     if (target_id == caller->id || target_id == 0) {
         return abi::kErrInval;
     }
     for (size_t i = 0; i < g_task_count; ++i) {
         Task& t = g_tasks[i];
         if (t.state != TaskState::kUnused && t.id == target_id) {
+            if (!super && t.parent_tid != caller->id) return abi::kErrPerm; // kCapSpawn covers own children
             if (t.state == TaskState::kExited) return abi::kErrOk;
             cleanup_task_services(static_cast<uint32_t>(i), false);
             close_task_fds(t);
@@ -6282,7 +6284,9 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
     for (size_t i = 0; i < g_task_count; ++i) {
         Task& t = g_tasks[i];
         if (t.state != TaskState::kUnused && t.id == target_id) {
-            if (t.is_server && (caller->caps & kCapSuper) == 0) {
+            // A parent may continue a server it spawned stopped.
+            const bool resume = sig == abi::kSigCont && t.parent_tid == caller->id;
+            if (t.is_server && !resume && (caller->caps & kCapSuper) == 0) {
                 return abi::kErrPerm;
             }
             if ((caller->caps & kCapSuper) == 0 &&

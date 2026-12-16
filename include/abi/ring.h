@@ -52,7 +52,7 @@ enum class OpCode : uint8_t {
     kIrqWait   = 22, // blocks until claimed hardware IRQ (handle = irq) fires -> pending count
     kStat      = 23, // queries metadata via prefix-mounted server (addr=path, len=path_len, aux[0]=StatInfo*) -> 0
     kMkdir     = 24, // creates directory via prefix-mounted server (addr=path, len=path_len) -> 0
-    kKill      = 25, // capability-gated (kCapSpawn): terminates task (handle = task_id) and cleans up its services -> 0
+    kKill      = 25, // kCapSuper, or kCapSpawn for own children: terminates task (handle = task_id), cleans up its services -> 0
     kSleep     = 26, // blocks task for op_flags milliseconds (woken by timer tick) -> 0
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
     kShmUnmap  = 28, // handle = shm_id: drops the caller's mapping and creator/pin reference, frees at refcount 0 -> 0
@@ -159,6 +159,7 @@ inline constexpr uint32_t kSpawnServer = 1u << 11;// op_flags bit: grant kCapSer
 // the spawn fails with kErrTooBig. Children read the exact NUL-separated block
 // back from /proc/argv; /proc/args keeps the legacy space-joined text form.
 inline constexpr uint32_t kSpawnArgv = 1u << 12;
+inline constexpr uint32_t kSpawnStopped = 1u << 13; // op_flags bit: the child first runs after kSignal with kSigCont
 // kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
 // fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
 inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;
