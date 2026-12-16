@@ -2818,10 +2818,15 @@ void glsl_tex_gen_mips(GlTexture& t) {
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint;
-    if ((t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm && !zs) || (t.pipe_d > 1u && !cube)) return;
+    // 3D textures and other storage reduce on the CPU through float images
+    if ((t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm && !zs) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
     flush_tris();
+    // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
+    const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
+    const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) + 1u < t.pipe_levels
+                     ? static_cast<uint32_t>(t.max_level) + 1u : t.pipe_levels;
     for (uint32_t f = 0; f < (cube ? kCubeFaces : 1u); ++f)
-        for (uint32_t l = 1; l < t.pipe_levels; ++l) {
+        for (uint32_t l = base + 1u; l < q; ++l) {
             const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u;
             const uint32_t sh = t.height >> (l - 1) ? t.height >> (l - 1) : 1u;
             const uint32_t dw = sw > 1u ? sw / 2u : 1u, dh = sh > 1u ? sh / 2u : 1u;

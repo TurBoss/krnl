@@ -1035,6 +1035,17 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
 
 // Window-space rectangles of glDrawPixels, glCopyPixels and glBitmap; texels are A8R8G8B8 words, depth as
 // 24-bit integers and stencil indices in the red channel.
+// Pack pixel store and pixel transfer state at their initial values for the object's lifetime
+struct PlainTransfer {
+    uint32_t pack[4];
+    float    scale[4], bias[4], dscale, dbias;
+    int32_t  shift, offset;
+    bool     map_c, map_s;
+    PlainTransfer();
+    ~PlainTransfer();
+};
+// Mip levels above the base level reduced on the CPU through float images (3D textures)
+void tex_gen_mips_cpu(GlTexture& t);
 // Colour, depth or stencil rectangle of the read framebuffer without pixel transfer or pack state
 void raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* dst);
 void accum_clear(); // glClear(GL_ACCUM_BUFFER_BIT) of the window's accumulation buffer
