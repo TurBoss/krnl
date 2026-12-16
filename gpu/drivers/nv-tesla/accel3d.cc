@@ -1649,14 +1649,23 @@ bool stage_grow(Device& d) {
     Staging& st = d.stage;
     uint64_t pa;
     uintptr_t va;
-    if (st.grow_off || !d.sys.dma_alloc_any(Staging::kChunkBytes, pa, va) || !vm_map_sys(d, st.sys_end, pa, Staging::kChunkBytes))
+    if (st.grow_off || !st.chunks.reserve(st.chunks.size() + 1) || !d.sys.dma_alloc_any(Staging::kChunkBytes, pa, va))
         return !(st.grow_off = true);
+    if (!vm_map_sys(d, st.sys_end, pa, Staging::kChunkBytes)) {
+        (void)d.sys.dma_free(va, Staging::kChunkBytes);
+        return !(st.grow_off = true);
+    }
     const size_t n = Staging::kChunkBytes / Staging::kSlotBytes, at = st.next_slot;
-    if (!st.slots.resize(st.slots.size() + n)) return !(st.grow_off = true);
+    if (!st.slots.resize(st.slots.size() + n)) {
+        vm_unmap_sys(d, st.sys_end, Staging::kChunkBytes);
+        (void)d.sys.dma_free(va, Staging::kChunkBytes);
+        return !(st.grow_off = true);
+    }
     for (size_t i = st.slots.size() - 1; i >= at + n; --i) st.slots[i] = st.slots[i - n];
     for (size_t i = 0; i < n; ++i)
         st.slots[at + i] = {reinterpret_cast<volatile uint8_t*>(va) + i * Staging::kSlotBytes,
                             static_cast<uint32_t>(st.sys_end + i * Staging::kSlotBytes), 0};
+    (void)st.chunks.push(va);
     st.sys_end += Staging::kChunkBytes;
     ++st.stats.grown;
     return true;
@@ -1664,14 +1673,37 @@ bool stage_grow(Device& d) {
 
 } // namespace
 
+// Gives the grown allocations back once every staged copy passed and the GPU did not lag for kShrinkNs
+void stage_shrink(Device& d) {
+    Staging& st = d.stage;
+    if (!st.chunks.size() || !report_done(d, st.report_seq) || d.mmio.ns() - st.lag_ns < Staging::kShrinkNs) return;
+    const uint32_t base = st.bytes + Staging::kReportBytes;
+    vm_unmap_sys(d, base, st.sys_end - base);
+    for (uintptr_t va : st.chunks) (void)d.sys.dma_free(va, Staging::kChunkBytes);
+    st.chunks.clear();
+    size_t kept = 0;
+    for (size_t i = 0; i < st.slots.size(); ++i)
+        if (st.slots[i].off < base) st.slots[kept++] = st.slots[i];
+    (void)st.slots.resize(kept);
+    st.next_slot = 0, st.sys_end = base, st.burst = 0, st.grow_off = false;
+    ++st.stats.shrunk;
+}
+
 bool stage_slot(Device& d, uint32_t& off, uint8_t*& cpu) {
     Staging& st = d.stage;
-    Staging::Slot* s = &st.slots[st.next_slot];
     // The burst restarts once the GPU caught up with every staged copy; a slot still in use while the burst exceeds
     // the staging means the GPU lags, more slots let the CPU go on
-    if (report_done(d, st.report_seq)) st.burst = 0;
-    else if (s->seq && !report_done(d, s->seq) && st.burst >= st.slots.size() * uint64_t{Staging::kSlotBytes} && stage_grow(d))
+    if (report_done(d, st.report_seq)) {
+        st.burst = 0;
+        stage_shrink(d);
+    } else if (st.chunks.size()) {
+        st.lag_ns = d.mmio.ns();
+    }
+    Staging::Slot* s = &st.slots[st.next_slot];
+    if (s->seq && !report_done(d, s->seq) && st.burst >= st.slots.size() * uint64_t{Staging::kSlotBytes} && stage_grow(d)) {
         s = &st.slots[st.next_slot];
+        st.lag_ns = d.mmio.ns();
+    }
     off = s->off, cpu = const_cast<uint8_t*>(s->cpu);
     return slot_wait(d, s->seq);
 }
@@ -2280,6 +2312,7 @@ void stage_stats(Device& d) {
         d.log("stage:  staged bytes ", s.staged_bytes, " tex ", s.tex);
         d.log("stage:  slot waits ", s.waits, " pgraph idle waits ", s.idle_waits);
         if (s.grown) d.log("stage:  grown by ", s.grown, " allocations, slots ", d.stage.slots.size());
+        if (s.shrunk) d.log("stage:  shrunk ", s.shrunk, " times");
     }
     s = {};
 }
@@ -2287,6 +2320,7 @@ void stage_stats(Device& d) {
 bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
     stage_stats(d);
+    stage_shrink(d);
     batch_flush(d);
     uint64_t sv;
     if (!to_vram(d, off, d.base.fb_bytes, sv)) return false;

@@ -320,6 +320,8 @@ bool stage_map(Device& d);
 bool stage_slot(Device& d, uint32_t& off, uint8_t*& cpu);
 bool stage_used(Device& d, uint32_t bytes);
 bool stage_drain(Device& d);
+// Gives grown staging back after a quiet period
+void stage_shrink(Device& d);
 // Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().
 void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).

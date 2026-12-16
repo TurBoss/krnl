@@ -120,6 +120,10 @@ public:
         va = static_cast<uintptr_t>(v);
         return true;
     }
+    // Unmaps and frees DMA memory of dma_alloc or dma_alloc_any
+    bool dma_free(uintptr_t va, uint32_t bytes) const {
+        return ring_ && usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kUnmap, 0, va, bytes, 0, 0)) == 0;
+    }
 
 private:
     abi::IoRing* ring_ = nullptr;
