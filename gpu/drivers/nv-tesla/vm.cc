@@ -105,6 +105,14 @@ uint64_t vm_view(Device& d, uint32_t kind) {
     return va;
 }
 
+void vm_unmap_sys(Device& d, uint64_t off, uint64_t bytes) {
+    constexpr uint64_t kSysPage = 4096;
+    const Mem& t = d.vm->sys;
+    if (!t) return;
+    for (uint64_t o = 0; o < bytes; o += kSysPage) wr64(d, t.vram + (off + o) / kSysPage * 8, 0);
+    vm_flush(d, 0x00);
+}
+
 // A word written through PRAMIN must appear at the same offset in BAR1.
 bool cpu_shows_vram(Device& d, volatile uint8_t* cpu, uint64_t vram) {
     const uint32_t keep = d.pramin.rd32(vram);

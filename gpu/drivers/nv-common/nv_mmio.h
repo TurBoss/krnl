@@ -109,6 +109,21 @@ public:
         sqe.aux[0] = reinterpret_cast<uintptr_t>(&phys);
         return usr::ring_call(*ring_, sqe) == 0 && phys;
     }
+    // The same at an address the kernel picks
+    bool dma_alloc_any(uint32_t bytes, uint64_t& phys, uintptr_t& va) const {
+        if (!ring_) return false;
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bytes, 0, 0);
+        uint64_t v = 0;
+        phys = 0;
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&phys), sqe.aux[1] = reinterpret_cast<uintptr_t>(&v);
+        if (usr::ring_call(*ring_, sqe) != 0 || !phys || !v) return false;
+        va = static_cast<uintptr_t>(v);
+        return true;
+    }
+    // Unmaps and frees DMA memory of dma_alloc or dma_alloc_any
+    bool dma_free(uintptr_t va, uint32_t bytes) const {
+        return ring_ && usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kUnmap, 0, va, bytes, 0, 0)) == 0;
+    }
 
 private:
     abi::IoRing* ring_ = nullptr;
