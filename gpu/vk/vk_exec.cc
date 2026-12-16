@@ -861,7 +861,8 @@ struct Exec {
                                      static_cast<uint32_t>(sc.addressModeW), sc.minFilter == VK_FILTER_LINEAR ? 1u : 0u,
                                      sc.magFilter == VK_FILTER_LINEAR ? 1u : 0u,
                                      sc.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? 2u : 1u, f32_bits(sc.mipLodBias),
-                                     f32_bits(sc.minLod), f32_bits(sc.maxLod), 1u,
+                                     f32_bits(sc.minLod), f32_bits(sc.maxLod),
+                                     sc.anisotropyEnable ? static_cast<uint32_t>(sc.maxAnisotropy) : 1u,
                                      sc.compareEnable ? static_cast<uint32_t>(sc.compareOp) & 7u : abi::kPipeNone,
                                      f32_bits(border[0]), f32_bits(border[1]), f32_bits(border[2]), f32_bits(border[3]),
                                      sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u};

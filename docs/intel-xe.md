@@ -437,14 +437,15 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   which has to be a null surface.
 - **Scratch:** byte scattered and OWORD block messages on surface 255 with base and size from g0.5 and g0.3. They need
   `PerThreadScratchSpace` and the base pointer in the stage's state. `Program::scratch` is in bytes and not rounded.
-- **Samplers:** `ld` takes u, level, v, r; multisample fetches use `ld2dms` with zero for the MCS.
+- **Samplers:** `ld` takes u, level, v, r; multisample fetches use `ld2dms` with zero for the MCS. Gathers use binding table
+  entries from `kBtGather` on (`Program::gather_mask`).
 - **Instructions** (`legalize.cc`): MAD, BFE and BFI2 only exist with align16 operands; derivatives are align16 ADDs.
   There is no CSEL, and BFI2 stays SIMD8 (WaForceSIMD8ForBFIInstruction). There is no SWSB and no split SEND, so spill
   writes copy their data behind the header.
 - **Test:** `cg_test 75` runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one primitives) and at both
   FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed instructions.
   2949238 checks; `tmp/mut75.sh` seeds faults to show that they are found.
-- **Not run on hardware.** Assumed from elk, which relies on it too: SINGLE dispatch enables channels 0-3 only.
+- **On hardware:** the results are in [intel-gen6.md](intel-gen6.md).
 
 ### 3D pipe (`render*.cc`, phase 4)
 

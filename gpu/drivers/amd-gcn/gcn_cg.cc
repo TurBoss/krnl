@@ -59,7 +59,9 @@ struct TexGeom {
     bool rect = false; // unnormalized coordinates (MIMG UNRM)
     bool da() const { return layer != kNoComp || cube; } // MIMG DA: array and cube addresses
 };
-TexGeom tex_geom(S::TexTarget t) {
+// Multisampled targets only for TXF and TXS (ms)
+TexGeom tex_geom(S::TexTarget t, bool ms = false) {
+    if (S::is_ms(t) && !ms) return {};
     switch (t) {
         case S::TexTarget::k1D:
         case S::TexTarget::kBuffer:          return {1u, kNoComp, kNoComp, false, true}; // texel buffers as 1D
@@ -77,6 +79,8 @@ TexGeom tex_geom(S::TexTarget t) {
         case S::TexTarget::kShadowCubeArray: return {3u, 3, kRefS1, true, true};
         case S::TexTarget::kRect:            return {2u, kNoComp, kNoComp, false, true, true};
         case S::TexTarget::kShadowRect:      return {2u, kNoComp, 2, false, true, true};
+        case S::TexTarget::k2DMS:            return {2u, kNoComp, kNoComp, false, true};
+        case S::TexTarget::k2DMSArray:       return {2u, 2, kNoComp, false, true};
         default:                             return {};
     }
 }
@@ -1527,9 +1531,10 @@ bool Cg::emit_sample(const S::Inst& ins) {
     return ok;
 }
 
-// TXF: IMAGE_LOAD_MIP (coordinates, layer, lod) or IMAGE_LOAD without a lod
+// TXF: IMAGE_LOAD_MIP (coordinates, layer, lod) or IMAGE_LOAD without a lod. Multisampled targets: IMAGE_LOAD
+// with the sample (fragment) index last, which addresses the samples directly without FMASK
 bool Cg::emit_fetch(const S::Inst& ins) {
-    const TexGeom g = tex_geom(ins.target);
+    const TexGeom g = tex_geom(ins.target, true);
     if (!g.ok || g.cube || g.ref != kNoComp || ins.unit >= kGcnTexUnits) return false;
     const uint8_t nc = static_cast<uint8_t>(g.dims + (g.layer != kNoComp ? 1u : 0u));
     Opd slot[5];
@@ -1540,9 +1545,11 @@ bool Cg::emit_fetch(const S::Inst& ins) {
             valu(VOp::kAddI, t, H(inline_int(ins.offset[k])), vgpr(slot[k]));
             slot[k] = t;
         }
-    const bool lod = ins.src[1].file != S::File::kNone;
+    const bool ms = S::is_ms(ins.target);
+    const bool lod = !ms && ins.src[1].file != S::File::kNone;
+    if (ms && ins.src[1].file == S::File::kNone) return false;
     uint8_t n = nc;
-    if (lod) slot[n++] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 0), false);
+    if (lod || ms) slot[n++] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 0), false);
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
     if (ins.target == S::TexTarget::kBuffer) { // typed load by index: 0 past NUM_RECORDS
         const Opd res = R(vreg(Rc::kV, 4, 1));
@@ -1566,7 +1573,7 @@ bool Cg::emit_fetch(const S::Inst& ins) {
 // TXS from the T# fields as Mesa ac_nir_lower_resinfo computes it on GFX6-8: sizes of BASE_LEVEL + lod, layers
 // LAST_ARRAY - BASE_ARRAY + 1 (cube arrays in cubes), levels LAST_LEVEL - BASE_LEVEL + 1
 bool Cg::emit_size(const S::Inst& ins) {
-    const TexGeom g = tex_geom(ins.target);
+    const TexGeom g = tex_geom(ins.target, true);
     if (!g.ok || ins.unit >= kGcnTexUnits) return false;
     const Opd lod = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, 0), false);
     if (!ok || !plan_dst(ins.dst)) return false;
@@ -2925,6 +2932,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     out_meta.exp_f32 = opts.exp_f32;
     out_meta.rt_count = opts.rt_count;
     out_meta.col_fmt = opts.col_fmt;
+    out_meta.raster = opts.raster, out_meta.clamp_mask = opts.clamp_mask;
 
     Cg g(gen, ir, out_meta, opts);
     const uint32_t n_in = static_cast<uint32_t>(ir.inputs.size()), n_out = static_cast<uint32_t>(ir.outputs.size());
@@ -2985,9 +2993,25 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             if (in.sem != S::Sem::kGeneric || in.index >= 16u) return false;
             out_meta.attrib_mask |= 1u << in.index;
             const Opd vb = g.smrd(kSmLoad4, R(g.r_vtab), in.index * 16u, 4);
+            // instance divisor {enabled, m, s1, s2} after the V#s: base_instance + INSTANCE_ID / divisor as
+            // (t + ((n - t) >> s1)) >> s2 with t = mulhi(m, n) (Granlund-Montgomery), else VERTEX_ID
+            const Opd dv = g.smrd(kSmLoad4, R(g.r_vtab), kGcnVtxDivOff + in.index * 16u, 4);
             g.wait_lgkm();
+            out_meta.uses_instance_id = true;
+            if (iid == kNone) iid = g.fixed(Rc::kV, 3);
+            hw_vgprs = 4;
+            const Opd t = g.tv(), u = g.tv(), u1 = g.tv(), u2 = g.tv(), q = g.tv(), ii = g.tv(), idx = g.tv();
+            const Opd on = R(g.vreg(Rc::kS, 2, 2));
+            g.valu(VOp::kMulHiU, t, R(dv.v, 1), R(iid));
+            g.valu(VOp::kSubI, u, R(iid), t);
+            g.valu(VOp::kLshrrev, u1, R(dv.v, 2), u);
+            g.valu(VOp::kAddI, u2, u1, t);
+            g.valu(VOp::kLshrrev, q, R(dv.v, 3), u2);
+            g.valu(VOp::kAddI, ii, R(g.r_base_inst), q);
+            g.valu(VOp::kCmpGtU, on, R(dv.v, 0), g.vgpr(H(kInl0)));
+            g.valu(VOp::kCndmask, idx, R(vid), ii, on);
             const Opd v = R(g.vreg(Rc::kV, 4, 1));
-            g.mubuf(kBufLoadFmt4, v, R(vid), vb, H(kInl0), 0, kFIdxen); // BUFFER_LOAD_FORMAT_XYZW by VERTEX_ID
+            g.mubuf(kBufLoadFmt4, v, idx, vb, H(kInl0), 0, kFIdxen); // BUFFER_LOAD_FORMAT_XYZW by vertex index
             g.wait_vm();
             for (uint8_t c = 0; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), R(v.v, c));
         }
@@ -2998,7 +3022,11 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         for (uint32_t i = 0; i < n_in; ++i) {
             if (ir.inputs[i].sem == S::Sem::kFragCoord) out_meta.uses_frag_coord = true;
             if (ir.inputs[i].sem == S::Sem::kFrontFace) out_meta.uses_front_face = true;
+            if (ir.inputs[i].sem == S::Sem::kColor && (opts.raster & kGcnFsTwoSide)) out_meta.uses_front_face = true;
         }
+        const uint8_t stip = opts.raster & kGcnFsStipple;
+        if (stip) out_meta.uses_frag_coord = true, out_meta.uses_kill = true;
+        if (stip && stip != kGcnFsStipple) out_meta.uses_front_face = true;
         // PERSP_CENTER in v0, v1, POS_X/Y/Z/W_FLOAT in v2..v5, FRONT_FACE after them
         const uint32_t vi_ = g.fixed(Rc::kV, 0), vj = g.fixed(Rc::kV, 1);
         hw_vgprs = 2u + (out_meta.uses_frag_coord ? 4u : 0u) + (out_meta.uses_front_face ? 1u : 0u);
@@ -3007,10 +3035,39 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.sop1(kSMovB64, R(g.r_live), H(kExec));
         g.sop1(kSMovB64, R(g.r_run), H(kExec));
         uint32_t param = 0;
+        // stipple: bit x % 32 of the row at (y % 32) * 4 in the stipple V#; the pixel stays a helper lane (only
+        // r_live drops it) so derivatives of its quad hold
+        if (stip) {
+            const Opd xi = g.tv(), yi = g.tv(), off = g.tv(), off4 = g.tv(), row = g.tv(), bit = g.tv(), b1 = g.tv();
+            const Opd desc = g.smrd(kSmLoad4, R(g.r_tab), kGcnStippleDescDw * 4u, 4);
+            g.valu(VOp::kCvtU32F32, xi, R(g.fixed(Rc::kV, 2)));
+            g.valu(VOp::kCvtU32F32, yi, R(g.fixed(Rc::kV, 3)));
+            g.valu(VOp::kAnd, off, H(128u + 31u), yi);
+            g.valu(VOp::kLshlrev, off4, H(128u + 2u), off);
+            g.wait_lgkm();
+            g.mubuf(kBufLoad1, row, off4, desc, H(kInl0), 0, kFOffen);
+            g.wait_vm();
+            g.valu(VOp::kLshrrev, bit, xi, row);
+            g.valu(VOp::kAnd, b1, H(128u + 1u), bit);
+            const Opd gap = R(g.vreg(Rc::kS, 2, 2));
+            g.valu(VOp::kCmpEqU, gap, H(kInl0), b1);
+            if (stip != kGcnFsStipple) { // one face fills: front where FRONT_FACE is not 0
+                const Opd face = R(g.vreg(Rc::kS, 2, 2));
+                g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, 6)));
+                g.sop2(stip == kGcnFsStippleFront ? kSAndB64 : kSAndn2B64, gap, gap, face);
+            }
+            g.has_kill_or_ret = true;
+            g.sop2(kSAndn2B64, R(g.r_live), R(g.r_live), gap);
+        }
         for (uint32_t i = 0; i < n_in; ++i) {
             const S::Io& in = ir.inputs[i];
-            if (in.sem == S::Sem::kFragCoord) {
-                for (uint8_t c = 0; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), R(g.fixed(Rc::kV, 2u + c)));
+            if (in.sem == S::Sem::kFragCoord) { // y = POS_Y * s5 + s4 (pipe::coord_rows), w = 1 / POS_W
+                const Opd ty = g.tv();
+                g.copy(R(g.io_reg(g.in_vr, i, 0)), R(g.fixed(Rc::kV, 2u)));
+                g.valu(VOp::kMulF, ty, R(g.fixed(Rc::kS, 5)), R(g.fixed(Rc::kV, 3u)));
+                g.valu(VOp::kAddF, R(g.io_reg(g.in_vr, i, 1)), R(g.fixed(Rc::kS, 4)), ty);
+                g.copy(R(g.io_reg(g.in_vr, i, 2)), R(g.fixed(Rc::kV, 4u)));
+                g.valu(VOp::kRcp, R(g.io_reg(g.in_vr, i, 3)), R(g.fixed(Rc::kV, 5u)));
                 continue;
             }
             if (in.sem == S::Sem::kFrontFace) {
@@ -3039,6 +3096,31 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                     g.put(m);
                 }
                 ++param;
+                // two-sided: the back colour in the next parameter replaces the front one on back faces
+                if (in.sem == S::Sem::kColor && (opts.raster & kGcnFsTwoSide)) {
+                    if (param >= GcnPipeShader::kMaxParams) return false;
+                    out_meta.varyings[param] = {S::Sem::kBackColor, in.index, in.interp};
+                    const uint32_t ff = g.fixed(Rc::kV, out_meta.uses_frag_coord ? 6u : 2u);
+                    const Opd face = R(g.vreg(Rc::kS, 2, 2));
+                    g.valu(VOp::kCmpNeU, face, H(kInl0), R(ff));
+                    for (uint8_t c = 0; c < 4; ++c) {
+                        const Opd b = g.tv();
+                        MInst m;
+                        m.k = Mk::kIntrp, m.d = b, m.a = param, m.b = c;
+                        if (in.interp == S::Interp::kFlat) {
+                            m.op = 2, m.fl = kFEarly;
+                            g.put(m);
+                        } else {
+                            m.op = 0, m.s[0] = R(vi_), m.fl = kFEarly;
+                            g.put(m);
+                            m.op = 1, m.s[0] = R(vj), m.fl = kFDefReads | kFEarly;
+                            g.put(m);
+                        }
+                        const Opd f = R(g.io_reg(g.in_vr, i, c));
+                        g.valu(VOp::kCndmask, f, b, f, face);
+                    }
+                    ++param;
+                }
                 continue;
             }
             return false; // unsupported FS input semantic
@@ -3076,7 +3158,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 clip_idx[o.index] = static_cast<int32_t>(i);
                 out_meta.clip_dist_mask |= static_cast<uint8_t>(0xFu << (o.index * 4u));
             } else if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
-                       o.sem == S::Sem::kFog) {
+                       o.sem == S::Sem::kFog || o.sem == S::Sem::kBackColor) {
                 if (params >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[params] = {o.sem, o.index, o.interp};
                 const Opd v[4] = {outv(i, 0), outv(i, 1), outv(i, 2), outv(i, 3)};
@@ -3131,6 +3213,13 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         auto emit_mrt = [&](const Mrt& e, bool done) {
             Opd v[4];
             for (uint8_t c = 0; c < 4; ++c) v[c] = R(g.io_reg(g.out_vr, e.o, c));
+            if (opts.clamp_mask >> e.target & 1u) // to [0, 1] (NaN to 0, as v_max_f32 picks the number)
+                for (uint8_t c = 0; c < 4; ++c) {
+                    const Opd lo = g.tv(), hi = g.tv();
+                    g.valu(VOp::kMaxF, lo, H(kInl0), v[c]);
+                    g.valu(VOp::kMinF, hi, H(kInlF1), lo);
+                    v[c] = hi;
+                }
             const uint16_t fl = static_cast<uint16_t>(kFVm | (done ? kFDone : 0));
             uint8_t en = 0xF;
             VOp pk = VOp::kPkrtz;

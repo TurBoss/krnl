@@ -732,6 +732,7 @@ bool Isel::prepass() {
             if (!fp_ && in.op == Op::kTxd && t.nc + t.array + t.shadow + 1 > 4)
                 return fail("gradient lookup outside the fragment stage needs more than 4 arguments (shadow 2D array)");
             p_.tex_mask |= 1u << hw_unit(in.unit);
+            if (in.op == Op::kTxf || in.op == Op::kTxs) p_.level_mask |= 1u << hw_unit(in.unit);
             if (is_ms(in.target)) p_.ms_units |= 1u << hw_unit(in.unit), p_.cbuf_mask |= 1;
         }
     }
@@ -844,6 +845,10 @@ bool Isel::assign_fp_outputs() {
             out_slot_[o] = 4u * io.index;
             if (4u * io.index + 4 > count) count = 4u * io.index + 4;
             if (out_wr_[o]) p_.color_mask |= static_cast<uint8_t>(1u << io.index), ++ncol;
+        } else if (io.sem == Sem::kColor1) {
+            out_slot_[o] = 4u;
+            if (count < 8) count = 8;
+            if (out_wr_[o]) p_.dual_source = true, ++ncol;
         } else if (io.sem != Sem::kDepth) {
             return fail("unsupported fragment output semantic");
         }
@@ -1072,7 +1077,7 @@ void Isel::exit_seq() {
             if (out_wr_[o] & 1) out_reg(out_slot_[o], vr(outv_[o * 4]));
             continue;
         }
-        const bool bcast = o_.color0_broadcast && io.index == 0;
+        const bool bcast = o_.color0_broadcast && io.sem == Sem::kColor && io.index == 0;
         const uint32_t ntarg = bcast && o_.targets > 1 ? o_.targets : 1;
         for (uint32_t t = 0; t < ntarg; ++t)
             for (uint8_t c = 0; c < 4; ++c)
@@ -1481,6 +1486,11 @@ void Isel::tex(const Inst& in) {
         return;
     }
 
+    // Implicit derivatives in divergent flow: the coordinates are set up with every quad lane running, so lanes
+    // that skip the branch still hold the values computed before it
+    const bool quad = fp_ && !cf_.empty() &&
+                      (in.op == Op::kTex || in.op == Op::kTxp || (in.op == Op::kTxb && src(in, 1, 0).k != kVReg));
+    if (quad) L_.put(g80::flow(kQuadOn, false));
     // Projection divides the coordinates and the reference by s0.w
     if (in.op == Op::kTxp) {
         const uint32_t rq = vnew();
@@ -1637,6 +1647,7 @@ void Isel::tex(const Inst& in) {
     if (kind == kTexAuto || lb.k != kVReg) { // uniform bias / lod
         const uint32_t tv = tuple(a, n, nres);
         texinst(ti, tv);
+        if (quad) L_.put(g80::flow(kQuadPop, false));
         finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
         return;
     }

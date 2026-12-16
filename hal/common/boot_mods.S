@@ -189,6 +189,13 @@ g_mod_threadtest_start:
 g_mod_threadtest_end:
 
 .balign 16
+.global g_mod_debugtest_start
+.global g_mod_debugtest_end
+g_mod_debugtest_start:
+    .incbin "debugtest.elf"
+g_mod_debugtest_end:
+
+.balign 16
 .global g_mod_ext2_srv_start
 .global g_mod_ext2_srv_end
 g_mod_ext2_srv_start:

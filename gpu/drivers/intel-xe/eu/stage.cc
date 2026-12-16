@@ -235,7 +235,7 @@ const char* Isel::prologue() {
     if (m.stage == S::Stage::kCompute) return cs_prologue();
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, push constants, setup data
-    bool fragcoord = false;
+    bool fragcoord = false, unlit = false;
     Vec<uint32_t> mode;
     if (!mode.resize(ni) || !attr_at.resize(ni)) return "out of memory";
     for (uint32_t i = 0; i < ni; ++i) {
@@ -250,10 +250,13 @@ const char* Isel::prologue() {
         const bool flat = io.interp == S::Interp::kFlat || io.sem == S::Sem::kPrimitiveId || (o.flatshade && io.sem == S::Sem::kColor);
         attr_at[i] = static_cast<uint32_t>(p.fs_inputs.size());
         p.fs_inputs.push({io.sem, io.index, flat});
+        p.prim_id |= io.sem == S::Sem::kPrimitiveId;
         if (!flat)
             mode[i] = io.interp == S::Interp::kNoPerspective ? (io.centroid ? kNonPerspCentroid : kNonPerspPixel)
                                                              : (io.centroid ? kPerspCentroid : kPerspPixel);
         if (!flat) p.bary_mask |= 1u << mode[i];
+        // Gfx6 has no centroid values for unlit pixels, which the derivatives of the others need (elk_private.h)
+        if (!flat && io.centroid && g.verx10 < 70) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
     }
     if (p.fs_inputs.failed()) return "out of memory";
     if (p.fs_inputs.size() > kSwizAttrs)
@@ -272,7 +275,7 @@ const char* Isel::prologue() {
     bool loops = false;
     for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
     halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
-    if (p.kills) {
+    if (p.kills || unlit) {
         // a flag tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
         Opnd f;
         f.r = flag(live_flag);
@@ -342,9 +345,16 @@ const char* Isel::prologue() {
             const Opnd a0 = Opnd{scalar(grf(at, Type::kF, b + 12)), kNoV};
             const Opnd r = vtmp(Type::kF);
             if (fi.flat) {
-                emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
+                const uint32_t shift = io.sem == S::Sem::kPrimitiveId ? o.prim_id_shift : 0;
+                if (shift) emit(Op::kShr, typed(r, Type::kUD), typed(a0, Type::kUD), imm(shift, Type::kUD));
+                else emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
             } else if (g.has(Op::kPln)) {
-                emit(Op::kPln, r, Opnd{scalar(grf(at, Type::kF, b)), kNoV}, phys(bary_reg[mode[i]], Type::kF));
+                const Opnd plane{scalar(grf(at, Type::kF, b)), kNoV};
+                emit(Op::kPln, r, plane, phys(bary_reg[mode[i]], Type::kF));
+                if (unlit && io.centroid) {
+                    VInst& v = emit(Op::kPln, r, plane, phys(bary_reg[mode[i] - 1], Type::kF));
+                    v.i.pred = kPredNormal, v.i.pred_inv = true, v.i.flag = live_flag, v.partial = true;
+                }
             } else {
                 const uint32_t br = bary_reg[mode[i]];
                 const Opnd cx = Opnd{scalar(grf(at, Type::kF, b)), kNoV}, cy = Opnd{scalar(grf(at, Type::kF, b + 4)), kNoV};
@@ -586,7 +596,7 @@ void Isel::tex(const S::Inst& x) {
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs, tg4 = op == S::Op::kTg4;
     constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9, kOnes = 1 | 1 << 3 | 1 << 6 | 1 << 9;
     uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] : 0, gather = 0;
-    if (!swz) swz = kIdentity;
+    swz = swz ? swz & 0xfff : kIdentity;
     if (tg4) { // one channel of four texels
         if (!sh.shadow) gather = m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3;
         const uint32_t from = swz >> (3 * gather) & 7;
@@ -594,7 +604,10 @@ void Isel::tex(const S::Inst& x) {
         if (from >= 4 && g.verx10 < 70 && (gather || int_texture(x.unit))) return fail("gather of other than the first channel of float textures");
     }
     SamplerMsg sm;
-    sm.bti = static_cast<uint8_t>(kBtTex + x.unit), sm.sampler = x.unit;
+    const bool gather_bt = tg4 && g.verx10 == 75;
+    if (gather_bt) p.gather_mask |= 1u << x.unit;
+    if (gather_bt && !sh.shadow && (o.tex_swizzle[x.unit] >> (12 + gather) & 1)) swz = kOnes;
+    sm.bti = static_cast<uint8_t>((gather_bt ? kBtGather : kBtTex) + x.unit), sm.sampler = x.unit;
     const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
                       x.target == S::TexTarget::kShadowCube || x.target == S::TexTarget::kShadowCubeArray;
     const bool rect = (x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs;

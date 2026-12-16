@@ -132,6 +132,17 @@ void Isel::gs_read_vec4(GsVertexIn& e) {
         cmp(kCmZ, vreg(temp_v(e.rel, e.rel_comp & 3), Type::kD), imm(k - e.vertex, Type::kD));
         for (uint32_t c = 0; c < nc; ++c) pmov(e.c[c], gs_attr(k, slot, slot ? c : 3));
     }
+    if (gs.even.v == kNoV) return;
+    // Odd triangles come as 1 2 3 instead of 2 1 3, or 1 3 2 with the first vertex provoking; with adjacency as for the latter
+    const uint32_t nv = S::gs_prim_vertices(m.gs_in), keep = o.pv_first ? 0 : 2;
+    const Opnd at = rel ? vtmp(Type::kUD) : gs.even; // an index of no vertex in even triangles
+    if (rel) emit(Op::kXor, at, vreg(temp_v(e.rel, e.rel_comp & 3), Type::kUD), gs.even);
+    for (uint32_t k = rel ? 0 : e.vertex; k < (rel ? nv : e.vertex + 1); ++k) {
+        const uint32_t from = nv == 6 ? (k + 4) % 6 : k == keep ? k : 3 - keep - k;
+        if (from == k) continue;
+        cmp(kCmZ, typed(at, Type::kD), imm(rel ? k - e.vertex : 0, Type::kD));
+        for (uint32_t c = 0; c < nc; ++c) pmov(e.c[c], gs_attr(from, slot, slot ? c : 3));
+    }
 }
 
 void Isel::gs_read(Opnd handle, GsVertexIn& e) {

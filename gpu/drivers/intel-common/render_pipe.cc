@@ -21,18 +21,20 @@ struct VarKey {
     uint16_t swizzle[eu::kMaxTexUnits] = {}; // channel selects the surfaces do not have (CgOptions::tex_swizzle)
     // Geometry programs with HwCaps::gs_streams
     uint8_t pass = 0;               // 1 + GsPrim: eu::stream_pass() of a vertex shader
-    bool polygon = false, pv_first = false;
+    bool pass_id = false;           // with the primitive ids
+    bool polygon = false, pv_first = false, strip = false; // CgOptions::gs_*
+    uint8_t id_shift = 0;           // CgOptions::prim_id_shift
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
-               polygon == k.polygon && pv_first == k.pv_first;
+               pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
         for (uint16_t s : swizzle)
             if (s) return false;
-        return !clamp && !a0 && !pull;
+        return !clamp && !a0 && !pull && !id_shift;
     }
 };
 
@@ -66,6 +68,9 @@ struct PipeShader {
 };
 
 PipeShader* ps(P::Shader* s) { return reinterpret_cast<PipeShader*>(s); }
+
+// What a program reads is the same in all variants
+const eu::Program& any_program(const PipeShader* p) { return (p->linked ? p->variants[0]->sh : p->var[0][0])->prog; }
 
 uint32_t fbits(float f) {
     uint32_t u;
@@ -102,7 +107,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
-    c.max_gather_comps = hw.max_gather_comps;
+    c.max_gather_comps = 4, c.max_aniso = 16;
     c.samples_bits = c.timer_bits = 64, c.sample_counts = hw.samples;
 }
 
@@ -114,7 +119,8 @@ uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
     if (tex && fmt_filter(f)) c |= abi::kFmtCapFilter;
     if (tex && !i.compressed && !zs) c |= abi::kFmtCapTexBuffer;
     if (!zs && !fmt_render(f)) return c;
-    c |= abi::kFmtCapRender | (hw_caps(dev(self)).samples > 1 ? abi::kFmtCapMultisample : 0u);
+    const HwCaps& hw = hw_caps(dev(self));
+    c |= abi::kFmtCapRender | (hw.samples > 1 && (!hw.ms_blocks || i.bytes <= 8) ? abi::kFmtCapMultisample : 0u);
     return c | (zs || integer ? 0u : abi::kFmtCapBlend);
 }
 
@@ -147,13 +153,14 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(key.clamp >> (u * 3) & 7);
         ok = S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m);
     }
-    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), m);
+    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m);
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.src0_alpha = key.a0;
-    o.pull_bufs = key.pull;
+    o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) o.tex_swizzle[u] = key.swizzle[u];
     if (linked) o.prev_vue = &v->prev;
-    if (ns) o.streams = &v->streams, o.pv_first = key.pv_first, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
+    if (ns) o.streams = &v->streams, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
+    o.pv_first = key.pv_first, o.gs_strip = key.strip;
     if (images) o.images = images->access;
     if (!ok || !(v->sh = shader_create(d, key.clamp || key.pass ? m : ir, o))) return gpu::destroy(v), nullptr;
     (void)p->variants.push(v);
@@ -210,20 +217,38 @@ uint64_t clamp_mask(const P::State& st, uint32_t stage) {
     return m;
 }
 
+// Gathers of integer textures whose constant one gather_surface() makes a float
+void gather_ones(const P::State& st, uint32_t stage, const eu::Program& prog, VarKey& k) {
+    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
+        const P::TexBinding& tb = st.tex[stage][u];
+        if (!(prog.gather_mask >> u & 1) || !tb.bound()) continue;
+        if (tb.tex.fmt != abi::PipeFmt::kR32G32Uint && tb.tex.fmt != abi::PipeFmt::kR32G32Sint) continue;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint8_t sel = channel_select(tb.tex.swizzle[c]);
+            if (sel == 1 || sel == 7) k.swizzle[u] |= static_cast<uint16_t>(0x1000u << c);
+        }
+    }
+}
+
 // What the program of a stage has to know about the bound textures and constant buffers
 VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader* s) {
     VarKey k;
     k.clamp = clamp_mask(st, stage);
     const PipeShader* p = ps(s);
-    const eu::Program& any = (p->linked ? p->variants[0]->sh : p->var[0][0])->prog; // reads the same in all variants
+    const HwShader& sh = *(p->linked ? p->variants[0]->sh : p->var[0][0]); // reads the same in all variants
+    const eu::Program& any = sh.prog;
+    uint32_t units = 0;
+    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
+        if (any.tex_mask >> u & 1) units |= 1u << sh.source(u);
     for (uint32_t u = 0; !hw_caps(d).surface_swizzle && u < eu::kMaxTexUnits; ++u) {
         constexpr uint16_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
         const P::TexBinding& tb = st.tex[stage][u];
-        if (!(any.tex_mask >> u & 1) || !tb.bound()) continue;
+        if (!(units >> u & 1) || !tb.bound()) continue;
         uint32_t v = 0;
         for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(tb.tex.swizzle[c])} << (3 * c);
-        k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v);
+        k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v | eu::CgOptions::kTexSwizzle);
     }
+    gather_ones(st, stage, any, k);
     if (hw_caps(d).copy_consts) return k;
     const auto in_gpu = [&](uint32_t b) { return b < P::kMaxCbufs && !st.cb[stage][b].cpu && st.cb[stage][b].mem.size; };
     for (const eu::PushRef& r : any.push)
@@ -261,6 +286,9 @@ bool restart_ok(const Device& d, const P::State& st, const P::Draw& dr) {
     const uint32_t ones = st.ib.index_bytes < 4 ? (1u << (8 * st.ib.index_bytes)) - 1 : ~0u;
     if (st.ib.restart_index != ones) return no(d, "primitive restart index", st.ib.restart_index);
     switch (dr.prim) {
+    case abi::PipePrim::kTriangleStripAdj: // the parity of a triangle in its strip is not known
+        if (!st.gs || !hw_caps(d).gs_streams) return true;
+        [[fallthrough]];
     case abi::PipePrim::kLineLoop:
     case abi::PipePrim::kTriangleFan:
     case abi::PipePrim::kQuads:
@@ -296,17 +324,18 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
 }
 
 // Textures and constants of a pipe stage that its program reads
-bool setup_stage(Device& d, const P::State& st, uint32_t stage, const eu::Program& prog, StageBind& out) {
+bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& sh, StageBind& out) {
+    const eu::Program& prog = sh.prog;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
         if (!(prog.tex_mask >> u & 1)) continue;
-        const P::TexBinding& tb = st.tex[stage][u];
+        const P::TexBinding& tb = st.tex[stage][sh.source(u)];
         if (!tb.bound()) {
             out.tex[u] = HwSurf{}; // null surface: reads return 0
             out.tex[u].type = kSurftypeNull;
             continue;
         }
         if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
-        out.samp[u] = tb.samp;
+        out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
     }
     for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
@@ -374,18 +403,27 @@ bool setup_stream_index(Device& d, DrawSetup& s, uint32_t vertices) {
     return true;
 }
 
+// Key of the geometry shader for a draw
+VarKey gs_key(const Device& d, const P::State& st, const P::Draw& dr) {
+    VarKey k = stage_key(d, st, P::kStageGs, st.gs);
+    k.strip = hw_caps(d).gs_streams && (dr.prim == abi::PipePrim::kTriangleStrip || dr.prim == abi::PipePrim::kTriangleStripAdj);
+    k.pv_first = k.strip && st.rs.flags & abi::kPipeRsFlatFirst;
+    return k;
+}
+
 // Geometry program of a draw that writes streams, with or without a geometry shader
 HwShader* stream_program(Device& d, const P::State& st, const P::Draw& dr, DrawSetup& s) {
     gpu::Vec<eu::StreamOut> out;
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
         if (!out.push({st.so.decl[i].sem, st.so.decl[i].index, st.so.decl[i].first})) return nullptr;
-    VarKey key = st.gs ? stage_key(d, st, P::kStageGs, st.gs) : VarKey{};
+    VarKey key = st.gs ? gs_key(d, st, dr) : VarKey{};
     key.pv_first = st.rs.flags & abi::kPipeRsFlatFirst;
     if (st.gs) return st.gs_ir ? variant(d, ps(st.gs), *st.gs_ir, key, s.vs->prog.vue, nullptr, &out) : nullptr;
     const bool points = dr.prim == abi::PipePrim::kPoints;
     const bool lines = dr.prim == abi::PipePrim::kLines || dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop;
     s.gs_in = s.gs_out = points ? S::GsPrim::kPoints : lines ? S::GsPrim::kLines : S::GsPrim::kTriangles;
     key.pass = static_cast<uint8_t>(1 + static_cast<uint32_t>(s.gs_in));
+    key.pass_id = st.fs && any_program(ps(st.fs)).prim_id;
     key.polygon = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip || dr.prim == abi::PipePrim::kPolygon;
     return st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, key, s.vs->prog.vue, nullptr, &out) : nullptr;
 }
@@ -397,11 +435,16 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     const bool streams = st.so.nbuf && hw_caps(d).gs_streams;
     if (st.gs && st.gs_ir) s.gs_in = st.gs_ir->gs_in, s.gs_out = st.gs_ir->gs_out;
     if (streams) s.gs = stream_program(d, st, dr, s);
-    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, stage_key(d, st, P::kStageGs, st.gs), s.vs->prog.vue);
+    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, gs_key(d, st, dr), s.vs->prog.vue);
     if ((st.gs || streams) && !s.gs) return no(d, "geometry program variant");
     if (s.gs) s.gs_stage = gs_stage;
-    if (st.gs && !setup_stage(d, st, P::kStageGs, s.gs->prog, *gs_stage)) return false;
-    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, stage_key(d, st, 1, st.fs), st.ncolor, st.rs.flags & abi::kPipeRsFlatShade,
+    if (st.gs && !setup_stage(d, st, P::kStageGs, *s.gs, *gs_stage)) return false;
+    VarKey fkey = st.fs ? stage_key(d, st, 1, st.fs) : VarKey{};
+    if (st.fs && !hw_caps(d).polygon_ids && any_program(ps(st.fs)).prim_id) { // two triangles per quad, one polygon per draw
+        const bool quads = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip;
+        fkey.id_shift = quads ? 1 : dr.prim == abi::PipePrim::kPolygon ? 31 : 0;
+    }
+    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, fkey, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade,
                               st.ms.alpha_to_coverage, (s.gs ? s.gs : s.vs)->prog.vue)
                  : d.r3d->empty_fs;
     if (!s.fs) return no(d, "fragment program variant");
@@ -441,7 +484,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     }
     s.samples = P::target_samples(st), s.ms = st.ms;
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
-    if (!setup_stage(d, st, 0, s.vs->prog, s.stage[0]) || !setup_stage(d, st, 1, s.fs->prog, s.stage[1])) return false;
+    if (!setup_stage(d, st, 0, *s.vs, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {
         const P::VertexBuffer& v = st.vb[i];
         if (!v.mem.size) continue;
@@ -725,10 +768,12 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     }
     for (uint32_t k = 0; k < 3; ++k) s.groups[k] = s.driver[0][k] = x.groups[k], s.local_size[k] = ir.local_size[k];
     s.shared_bytes = ir.shared_bytes;
-    const uint64_t clamp = clamp_mask(st, P::kStageCs);
-    s.cs = clamp || !ir.images.empty() ? variant(d, ps(st.cs), ir, {.clamp = clamp}, {}, &images) : ps(st.cs)->var[0][0];
+    VarKey key;
+    key.clamp = clamp_mask(st, P::kStageCs);
+    gather_ones(st, P::kStageCs, any_program(ps(st.cs)), key);
+    s.cs = !key.plain() || !ir.images.empty() ? variant(d, ps(st.cs), ir, key, {}, &images) : ps(st.cs)->var[0][0];
     if (!s.cs) return no_else(d, "compute program variant");
-    return setup_stage(d, st, P::kStageCs, s.cs->prog, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
+    return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
 }
 
 [[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {

@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso };
 
 struct Ext {
     const char* name;
@@ -84,6 +84,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_objects", kGlsl},
     {"GL_ARB_shading_language_100", kGlsl, true},
     {"GL_ARB_shader_bit_encoding", kInteger},
+    {"GL_ARB_shading_language_packing", kInteger},
     {"GL_ARB_shader_texture_lod", kTexLod},
     {"GL_ARB_seamless_cube_map", kCubeFaces},
     {"GL_ARB_shadow", kShadow, true},
@@ -121,6 +122,8 @@ constexpr Ext kExts[] = {
     {"GL_EXT_texture_array", kTexArray},
     {"GL_EXT_texture_cube_map", kCube, true},
     {"GL_EXT_texture_integer", kInteger},
+    {"GL_ARB_texture_filter_anisotropic", kAniso},
+    {"GL_EXT_texture_filter_anisotropic", kAniso},
     {"GL_EXT_texture_lod_bias", kGlsl, true},
     {"GL_EXT_texture_rectangle", kGlsl, true},
     {"GL_EXT_texture_sRGB", kSrgb},
@@ -165,6 +168,7 @@ bool has(Need n) {
     case kGather: return gather_ok();
     case kCubeArray: return cube_array_ok();
     case kRgb10Ui: return rgb10_a2ui_ok();
+    case kAniso: return max_aniso() != 0u;
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;
@@ -179,6 +183,8 @@ bool has(Need n) {
 bool listed(const Ext& e) { return has(e.need) && !(e.compat && ctx().core); }
 
 } // namespace
+
+uint32_t max_aniso() { return ctx().glsl && ctx().pipe_caps.max_aniso >= 2u ? ctx().pipe_caps.max_aniso : 0u; }
 
 uint32_t extension_count() {
     uint32_t n = 0;

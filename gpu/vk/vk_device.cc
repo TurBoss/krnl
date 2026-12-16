@@ -85,6 +85,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.fillModeNonSolid = VK_TRUE;
     s.wideLines = cap_f32(caps(p).max_line_width, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.largePoints = cap_f32(caps(p).max_point_size, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
+    s.samplerAnisotropy = caps(p).max_aniso >= 2 ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
@@ -313,7 +314,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxDrawIndexedIndexValue = 0xffffffffu;
     l.maxDrawIndirectCount = 0xffffffffu;
     l.maxSamplerLodBias = 16.0f;
-    l.maxSamplerAnisotropy = 1.0f;
+    l.maxSamplerAnisotropy = c.max_aniso >= 2 ? static_cast<float>(c.max_aniso) : 1.0f;
     l.maxViewports = 1;
     l.maxViewportDimensions[0] = l.maxViewportDimensions[1] = tex;
     l.viewportBoundsRange[0] = -32768.0f, l.viewportBoundsRange[1] = 32767.0f;

@@ -83,8 +83,13 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Tiled copies of textures and targets come from the pool. When it is full and no copy can go, they use system memory
   (`HwCaps::system_copies`).
 - Stream output keeps its write offsets in registers, saved to memory after each draw.
-
-Compute shaders are missing in both Intel drivers; `gpu-srv` runs them on the CPU (8 dispatches in `vksuite`).
+- Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
+  `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), as there are no typed
+  reads but of 32 bit formats; the program packs and unpacks the texels.
+- Without a geometry shader the hardware counts the triangles of quads and polygons in `gl_PrimitiveID`
+  (`HwCaps::polygon_ids`); a fragment program variant shifts the id.
+- `gather4` cannot select green of R32G32 surfaces. Programs gather from surfaces of their own (`kBtGather`) with the format
+  for `ld` messages, where green is in blue.
 
 ### Results on the HD 5000 (Surface Pro 3)
 
@@ -92,18 +97,14 @@ Compute shaders are missing in both Intel drivers; `gpu-srv` runs them on the CP
 |---|---|
 | 2dsuite | 2195 passed, nothing on the CPU (`draw_sw=0`) |
 | glsuite, gltest | 94 and 30 passed |
-| vksuite | 615 checks, 0 failures |
+| vksuite | 1209 checks, 0 failures, 57 dispatches on the GPU (`cs_sw=0`) |
 | piglit, multisample list (453) | 276 pass, 173 skip (2 and 16 samples), 4 fail: 128 MB textures, the pool has 255 MiB |
 | piglit, every fourth test of the rest (1104) | 1073 pass, 25 skip, 2 warn, 2 fail, 2 timeouts after 30 s; these 4 pass since the viewport and memory fixes, with a limit of 90 s |
-| piglit, viewport, scissor, clip, line and 3D texture tests (297) | 251 pass, 38 skip, 2 warn, 6 fail |
+| piglit, subset of draw, texture, gather, stream output and geometry tests (1158) | 1133 pass, 23 skip, 2 warn |
+| piglit, viewport, scissor, clip, line and 3D texture tests (293) | 252 pass, 37 skip, 4 fail |
 
-Of the 6, DG1 fails 4 too: smooth line coverage (2) and shaders over the instruction limit after inlining (2). Only Haswell
-fails `gl-3.2-adj-prims line cull-back/cull-front pv-first`: the geometry shader gets the vertices of odd triangles in
-`GL_TRIANGLE_STRIP_ADJACENCY` in another order when the first vertex is the provoking one.
-
-## Next: Sandy Bridge 3D
-
-The render engine starts and passes its self-test. The pipeline state for Gen6 is separate work.
+The last two rows are the current driver; the other piglit rows are older and were not run again. DG1 fails the same 4:
+smooth line coverage (2) and shaders over the instruction limit after inlining (2).
 
 ## 3D on Sandy Bridge (`render_state60.cc`)
 
@@ -120,7 +121,36 @@ What differs from Gen7.5:
 - Textures use `VALIGN_2`, compressed ones, depth and layered targets `VALIGN_4`. Array layers are always `h0 + h1 + 11 *
   valign` rows apart.
 - Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
-- No geometry shaders, stream output or multisampling yet.
+- 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
+  Formats up to 64 bits a pixel and surfaces up to 4096×4094.
+- Render targets of 128 bits a pixel cannot be Y-tiled and stay linear, layered ones through a linear shadow.
+- `gather4` is only right for texels up to 32 bits. Texture gather becomes four samples in the shader.
+- Barycentrics at the centroid are invalid for unlit pixels; those take the values at the pixel centre, which
+  derivatives need.
+- Geometry shaders get the odd triangles of a strip as vertices i, i+1, i+2 and reorder them themselves. With adjacency
+  the parity comes from the primitive id, so primitive restart inside such strips is declined, as are geometry
+  shader invocations.
+- `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
+  of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
+  uses them from Gfx7 on only.
+- The sampler filters in steps of 1/64, 65 levels between two texels in the three formats measured.
+- `gl_PrimitiveID` without a geometry shader counts the triangles of quads and polygons (`HwCaps::polygon_ids`). Behind the
+  program for stream output it is 0 for triangles, so that program writes the ids itself.
+
+Results on the MacBook Air (`8086:0116`), 1366×768, commit 9c6176a0:
+
+| Test | Result |
+|---|---|
+| `2dsuite` | 2195 pass |
+| `gltest` | 30 pass |
+| `glsuite` | 93 pass |
+| `vksuite` | 1039 checks, 0 failures |
+| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1744 pass, 348 skip, 4 warn, 6 fail |
+
+The failures: `arb_framebuffer_object-blit-scaled-linear` compares the filter with a float calculation and allows less than its
+steps of 1/64. `arb_texture_multisample-large-float-texture` (4 variants): RGBA32F has too many bits to multisample here, the
+array variants need more memory than the pool has, `--fp16` reads zeros without a GL error, probably for the same reason.
+`gl-3.3/fb-null-attachment` wants a window of 1920×1080.
 
 ## Testing without a reboot
 

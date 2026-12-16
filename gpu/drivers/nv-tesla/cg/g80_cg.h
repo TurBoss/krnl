@@ -89,6 +89,7 @@ struct G80Program {
     uint32_t local_bytes = 0;  // temp arrays + spills per thread, 16 byte aligned
     uint32_t cbuf_mask = 0;    // program c[] slots read (bit 0 = driver c[0])
     uint32_t tex_mask = 0;     // TIC / TSC units used
+    uint32_t level_mask = 0;   // units of texel fetches and size queries: levels by number, whatever the sampler
     uint32_t ms_units = 0;     // units fetched by sample (k2DMS / k2DMSArray): their shape words in c[0]
     uint32_t insns = 0, spills = 0;
     // VP
@@ -106,6 +107,7 @@ struct G80Program {
     uint32_t fp_ctrl_196c = 0; // FP_CTRL_UNK196C (0x11 with a depth export, as Mesa)
     uint8_t color_mask = 0;    // FP: render targets written
     bool kills = false, writes_depth = false, early_depth = false;
+    bool dual_source = false;  // FP: second source colour of target 0, in the result block of target 1
     bool vertex_id = false, instance_id = false, point_size = false;
     // CS
     uint32_t shared_bytes = 0; // SHARED_SIZE, 0x40 aligned

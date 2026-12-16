@@ -1,0 +1,762 @@
+// Debugging of processes: events, memory, registers, breakpoints and what happens when one side ends
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "common/ring_client.h"
+#include "libc/errno.h"
+#include "libc/fcntl.h"
+#include "libc/pthread.h"
+#include "libc/signal.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
+#include "libc/sys/mman.h"
+#include "libc/sys/wait.h"
+#include "libc/time.h"
+#include "libc/unistd.h"
+#include "libdbg/dbg.h"
+#include "libdbg/insn.h"
+
+namespace {
+
+// Seen by all processes of the test
+struct Shared {
+    volatile uint32_t go, count[8], value, signals;
+};
+
+abi::IoRing g_ring;
+Shared* g_shared;
+int g_bad = 0, g_checks = 0;
+uint32_t g_parent = 0; // process id
+volatile uint32_t g_private = 1111;
+extern const volatile uint32_t kReadOnly;
+const volatile uint32_t kReadOnly = 2222;
+uint8_t g_untouched[32768];
+
+bool check(bool ok, const char* what, long value = 0) {
+    ++g_checks;
+    if (ok) return true;
+    ++g_bad;
+    printf("[debugtest] %s failed (%ld)\n", what, value);
+    return false;
+}
+
+void sleep_ms(long ms) {
+    const timespec t{ms / 1000, ms % 1000 * 1000000};
+    nanosleep(&t, nullptr);
+}
+
+// Waits a limited time for another process.
+template <class Fn>
+bool soon(Fn fn) {
+    for (int i = 0; i < 300; ++i) {
+        if (fn()) return true;
+        sleep_ms(10);
+    }
+    return false;
+}
+
+[[gnu::noinline, gnu::aligned(64)]] uint32_t answer() {
+    asm volatile("" ::: "memory");
+    return 41;
+}
+[[gnu::noinline, gnu::aligned(64)]] uint32_t other_answer() {
+    asm volatile("" ::: "memory");
+    return 42;
+}
+[[noreturn, gnu::noinline]] void landing() {
+    g_shared->value = 77;
+    _exit(77);
+}
+uint32_t (*volatile g_answer)() = answer; // the compiler must not know the result
+uintptr_t code(uint32_t (*fn)()) { return reinterpret_cast<uintptr_t>(fn); }
+
+[[noreturn]] void busy(uint32_t i) {
+    while (g_shared->go == 0) g_shared->count[i] = g_shared->count[i] + 1;
+    _exit(static_cast<int>(g_private == 1111 && kReadOnly == 2222 ? g_answer() : 90));
+}
+
+template <class Fn>
+pid_t start(Fn fn) {
+    memset(const_cast<uint32_t*>(g_shared->count), 0, sizeof(g_shared->count));
+    g_shared->go = 0;
+    g_shared->value = 0;
+    g_shared->signals = 0;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        fn();
+        _exit(99);
+    }
+    check(pid > 0, "fork", errno);
+    return pid;
+}
+
+bool moves(const volatile uint32_t& n) {
+    const uint32_t before = n;
+    return soon([&] { return n != before; });
+}
+bool stands(const volatile uint32_t& n) {
+    const uint32_t before = n;
+    sleep_ms(30);
+    return n == before;
+}
+
+unsigned now_us() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<unsigned>(t.tv_sec) * 1000000u + static_cast<unsigned>(t.tv_nsec / 1000);
+}
+
+int exit_code(pid_t pid) {
+    int st = -1;
+    return waitpid(pid, &st, 0) == pid ? st : -1;
+}
+
+bool expect(dbg::Process& p, uint32_t kind, abi::DebugEvent& ev, const char* what) {
+    ev = {};
+    const int32_t rc = p.wait(ev, 3000);
+    return check(rc == 0 && ev.kind == kind, what, rc != 0 ? rc : static_cast<long>(ev.kind));
+}
+
+bool attach(dbg::Process& p, abi::DebugEvent& ev) {
+    const int32_t rc = p.attach();
+    return check(rc == 0, "attach", rc) && expect(p, abi::kDebugStopped, ev, "stop after attach") && check(ev.pid == p.pid(), "event pid", ev.pid);
+}
+
+void running_process() {
+    const pid_t pid = start([] { busy(0); });
+    check(moves(g_shared->count[0]), "child runs");
+    dbg::Process p(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    check(p.stop() == abi::kErrPerm, "stop without attaching");
+    if (!attach(p, ev)) return;
+    check(stands(g_shared->count[0]), "stopped process stands");
+    check(p.attach() == abi::kErrBusy, "attach twice");
+    check(p.wait(ev, 20) == abi::kErrTimedOut, "time limit of wait");
+
+    // Its CPU sleeps by now and has to be woken.
+    unsigned slowest = 0;
+    for (int i = 0; i < 5; ++i) {
+        sleep_ms(15);
+        const uint32_t before = g_shared->count[0];
+        const unsigned t0 = now_us();
+        check(p.cont() == 0, "continue");
+        while (g_shared->count[0] == before && now_us() - t0 < 1000000u)
+            for (volatile int spin = 0; spin < 1000;) spin = spin + 1;
+        const unsigned dt = now_us() - t0;
+        if (dt > slowest) slowest = dt;
+        if (!(p.stop() == 0 && expect(p, abi::kDebugStopped, ev, "stop again"))) return;
+    }
+    check(slowest < 200000u, "time to continue", slowest);
+    printf("[debugtest] continued within %u us\n", slowest);
+
+    const pid_t sibling = fork(); // shares pages with the process, over their parent
+    if (sibling == 0) busy(1);
+    abi::DebugInfo info{};
+    usr::Vec<abi::DebugThread> threads;
+    check(p.info(info, &threads) == 1 && info.pid == static_cast<uint32_t>(pid) && info.parent == static_cast<uint32_t>(getpid()), "info");
+    check(threads.size() == 1 && threads[0].tid == info.pid && threads[0].state == 'T', "thread state", threads.empty() ? 0 : threads[0].state);
+    check(usr::str_eq(info.name, "debugtest"), "name");
+
+    usr::Vec<abi::DebugReg> regs;
+    const int32_t n = p.regs(p.pid(), regs), pc = dbg::find_reg(regs, abi::kDebugRegPc), sp = dbg::find_reg(regs, abi::kDebugRegSp);
+    check(n > 8 && pc >= 0 && sp >= 0, "registers", n);
+    if (pc >= 0) check(regs[pc].value >= info.code_lo && regs[pc].value < info.code_hi && regs[pc].value == ev.pc, "pc in the program");
+
+    // Memory: changes are private to the process, also in pages it shares with parent and sibling
+    const auto priv = reinterpret_cast<uintptr_t>(&g_private), ro = reinterpret_cast<uintptr_t>(&kReadOnly);
+    uint32_t v = 0;
+    check(p.read(priv, &v, sizeof(v)) == sizeof(v) && v == 1111, "read data", v);
+    v = 3333;
+    check(p.write(priv, &v, sizeof(v)) == sizeof(v), "write data");
+    check(p.write(ro, &v, sizeof(v)) == sizeof(v), "write read-only data");
+    v = 0;
+    check(p.read(ro, &v, sizeof(v)) == sizeof(v) && v == 3333, "read back", v);
+    check(g_private == 1111 && kReadOnly == 2222, "own memory unchanged");
+    v = 1111;
+    p.write(priv, &v, sizeof(v));
+    v = 2222;
+    p.write(ro, &v, sizeof(v));
+    uint8_t text[32];
+    check(p.read(code(other_answer), text, sizeof(text)) == sizeof(text) && memcmp(text, reinterpret_cast<void*>(code(other_answer)), sizeof(text)) == 0, "read code");
+    check(p.write(code(answer), text, sizeof(text)) == sizeof(text), "write code");
+    check(g_answer() == 41, "own code unchanged");
+
+    uint8_t block[8192];
+    const auto blank = ((reinterpret_cast<uintptr_t>(g_untouched) + 16383u) & ~uintptr_t{8191}) - 100u; // across two pages
+    memset(block, 1, sizeof(block));
+    check(p.read(blank, block, sizeof(block)) == sizeof(block) && block[0] == 0 && block[sizeof(block) - 1] == 0, "read untouched memory");
+    memset(block, 5, sizeof(block));
+    check(p.write(blank, block, sizeof(block)) == sizeof(block), "write untouched memory");
+    memset(block, 1, sizeof(block));
+    check(p.read(blank, block, sizeof(block)) == sizeof(block) && block[0] == 5 && block[sizeof(block) - 1] == 5, "read it back");
+    check(*reinterpret_cast<uint8_t*>(blank + 100u) == 0, "own untouched memory unchanged");
+    check(p.read(16, block, 4) == 0, "read unmapped memory");
+    const auto shared = reinterpret_cast<uintptr_t>(g_shared);
+    const uint32_t count = g_shared->count[0];
+    check(p.read(shared + __builtin_offsetof(Shared, count), &v, sizeof(v)) == sizeof(v) && v == count, "read shared memory");
+    check(p.write(shared + __builtin_offsetof(Shared, value), &v, sizeof(v)) == 0, "shared memory is not written");
+
+    check(p.cont() == 0, "continue");
+    check(moves(g_shared->count[0]), "continued process runs");
+    g_shared->go = 1;
+    if (expect(p, abi::kDebugExit, ev, "exit event")) check(ev.code == 42, "exit code in the event", ev.code);
+    check(p.wait(ev, 20) == abi::kErrNoEnt, "wait after the exit");
+    check(exit_code(pid) == 42, "changed code ran");
+    check(exit_code(sibling) == 41, "code of the sibling unchanged");
+}
+
+// A process in a system call: what it waits for may come while it is stopped, and is not lost.
+void blocked_process() {
+    int data[2];
+    if (!check(pipe(data) == 0, "pipe")) return;
+    const pid_t pid = start([&] {
+        char c = 0;
+        g_shared->count[0] = 1;
+        const ssize_t n = read(data[0], &c, 1);
+        _exit(n == 1 ? c : 98);
+    });
+    dbg::Process p(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugInfo info{};
+    usr::Vec<abi::DebugThread> threads;
+    abi::DebugEvent ev{};
+    soon([] { return g_shared->count[0] != 0; });
+    sleep_ms(20);
+    if (!attach(p, ev)) return;
+    check(p.info(info, &threads) == 1 && threads[0].state == 'B', "blocked state", threads.empty() ? 0 : threads[0].state);
+    p.cont();
+    sleep_ms(20);
+    check(p.wait(ev, 10) == abi::kErrTimedOut, "still blocked");
+    check(p.stop() == 0 && expect(p, abi::kDebugStopped, ev, "stop again"), "stop");
+    const char c = 55;
+    check(write(data[1], &c, 1) == 1, "write");
+    sleep_ms(30);
+    check(waitpid(pid, nullptr, WNOHANG) == 0, "stopped reader stays");
+    check(p.detach() == 0, "detach");
+    check(exit_code(pid) == 55, "read result after the stop");
+    close(data[0]);
+    close(data[1]);
+}
+
+// Registers: any address of the program can be continued at, but no privilege gained.
+void registers() {
+    const pid_t pid = start([] { busy(0); });
+    dbg::Process p(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    moves(g_shared->count[0]);
+    if (!attach(p, ev)) return;
+#if defined(__x86_64__) || defined(__i386__)
+    constexpr uint64_t kOpen = 0xCD5;
+#elif defined(__aarch64__)
+    constexpr uint64_t kOpen = 0xF0000000;
+#elif defined(__sparc__)
+    constexpr uint64_t kOpen = 0xFF00000000;
+#else
+    constexpr uint64_t kOpen = 0;
+#endif
+    usr::Vec<abi::DebugReg> regs, after;
+    p.regs(p.pid(), regs);
+    for (uint32_t i = 0; i < regs.size(); ++i) {
+        if (regs[i].role != abi::kDebugRegStatus || usr::str_eq(regs[i].name, "cr") || usr::str_eq(regs[i].name, "xer")) continue;
+        (void)p.set_reg(p.pid(), i, static_cast<uintptr_t>(~regs[i].value));
+        p.regs(p.pid(), after);
+        check((((after[i].value ^ regs[i].value) & ~kOpen)) == 0, regs[i].name, static_cast<long>(after[i].value));
+        (void)p.set_reg(p.pid(), i, regs[i].value);
+    }
+    const int32_t pc = dbg::find_reg(regs, abi::kDebugRegPc);
+    check(p.set_reg(p.pid(), static_cast<uint32_t>(pc), 64) == abi::kErrInval, "pc outside of user space");
+    check(p.set_reg(p.pid(), static_cast<uint32_t>(regs.size()), 0) == abi::kErrInval, "register index");
+    check(p.enter(p.pid(), reinterpret_cast<uintptr_t>(landing)) == 0, "set pc");
+    p.cont();
+    if (expect(p, abi::kDebugExit, ev, "exit after the jump")) check(ev.code == 77 && g_shared->value == 77, "jump", ev.code);
+    exit_code(pid);
+}
+
+#if defined(__sparc__)
+constexpr bool kPageFaults = true; // the CPU reports the page of a fault
+#else
+constexpr bool kPageFaults = false;
+#endif
+
+void faults() {
+    auto fault = [] {
+        *reinterpret_cast<volatile uint32_t*>(uintptr_t{64}) = 1;
+        _exit(97);
+    };
+    auto held = [&] {
+        while (g_shared->go == 0) sleep_ms(1);
+        fault();
+    };
+    for (int round = 0; round < 2; ++round) {
+        const pid_t pid = start(held);
+        dbg::Process p(g_ring, static_cast<uint32_t>(pid));
+        abi::DebugEvent ev{};
+        if (!attach(p, ev)) return;
+        p.cont();
+        g_shared->go = 1;
+        if (!expect(p, abi::kDebugFault, ev, "fault event")) return;
+        check(ev.addr == (kPageFaults ? 0 : 64) && ev.tid == ev.pid, "fault address", static_cast<long>(ev.addr));
+        if (round == 0) {
+            check(p.enter(p.pid(), reinterpret_cast<uintptr_t>(landing)) == 0 && p.cont() == 0, "continue elsewhere");
+            if (expect(p, abi::kDebugExit, ev, "exit after the fault")) check(ev.code == 77, "exit code", ev.code);
+            exit_code(pid);
+        } else {
+            check(p.detach() == 0, "detach");
+            const int st = exit_code(pid);
+            check(st != 97 && st > 0, "fault without debugger", st);
+        }
+    }
+}
+
+// The debugger ends without detaching, in the second round by a fault.
+void debugger_ends() {
+    for (int round = 0; round < 2; ++round) {
+        const pid_t debugger = start([&] {
+            const pid_t target = fork();
+            if (target == 0) busy(0);
+            g_shared->value = static_cast<uint32_t>(target);
+            usr::ring_init(g_ring);
+            dbg::Process p(g_ring, static_cast<uint32_t>(target));
+            abi::DebugEvent ev{};
+            if (!moves(g_shared->count[0]) || !attach(p, ev)) _exit(1);
+            if (!stands(g_shared->count[0])) _exit(2);
+            g_shared->signals = 1;
+            sleep_ms(30);
+            if (round == 1) *reinterpret_cast<volatile uint32_t*>(uintptr_t{64}) = 1;
+            _exit(0);
+        });
+        check(soon([] { return g_shared->signals == 1; }), "second debugger attaches");
+        dbg::Process p(g_ring, g_shared->value);
+        const int32_t rc = p.attach();
+        check(rc == abi::kErrPerm || rc == abi::kErrBusy, "process of another", rc);
+        const int st = exit_code(debugger);
+        check(round == 0 ? st == 0 : st > 2, "debugger", st);
+        check(moves(g_shared->count[0]), "process runs after its debugger ended");
+        g_shared->go = 1;
+        check(soon([] { return stands(g_shared->count[0]); }), "it ends");
+    }
+}
+
+void refused(bool super) {
+    dbg::Process me(g_ring, static_cast<uint32_t>(getpid())), none(g_ring, 0x3FFFFFFF), init(g_ring, 0), service(g_ring, 5);
+    check(me.attach() == abi::kErrInval, "attach to oneself");
+    check(init.attach() == abi::kErrInval, "attach to init");
+    check(none.attach() == abi::kErrNoEnt, "attach to nobody");
+    abi::DebugEvent ev{};
+    if (!super) check(service.attach() == abi::kErrPerm, "attach to a service");
+    // A child cannot debug its parent, and no process its debugger.
+    const pid_t pid = start([] {
+        while (g_shared->go == 0) sleep_ms(1);
+        usr::ring_init(g_ring);
+        _exit(dbg::Process(g_ring, g_parent).attach() == abi::kErrPerm ? 1 : 2);
+    });
+    dbg::Process p(g_ring, static_cast<uint32_t>(pid));
+    if (!attach(p, ev)) return;
+    p.cont();
+    g_shared->go = 1;
+    if (expect(p, abi::kDebugExit, ev, "exit of the child")) check(ev.code == 1, "attach to the parent", ev.code);
+    exit_code(pid);
+    if (!super) return;
+
+    char mod[] = "debugtest", args[48];
+    const int len = snprintf(args, sizeof(args), "debugtest attach %u", g_parent);
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSuper, reinterpret_cast<uintptr_t>(mod), sizeof(mod) - 1, abi::kSpawnStopped, 0);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+    sp.aux[1] = static_cast<uint64_t>(len);
+    const int32_t id = usr::ring_call(g_ring, sp);
+    dbg::Process other(g_ring, static_cast<uint32_t>(id));
+    if (!check(id > 0, "spawn", id) || !attach(other, ev)) return;
+    other.cont();
+    check(other.wait(ev, 30) == abi::kErrTimedOut, "stopped by the spawn flag");
+    kill(id, abi::kSigCont);
+    if (expect(other, abi::kDebugExit, ev, "exit of the other")) check(ev.code == 1, "attach to the debugger", ev.code);
+    exit_code(id);
+
+    // A request to a stopped service is answered after it continues.
+    const pid_t client = start([] {
+        while (g_shared->go == 0) sleep_ms(1);
+        const int fd = open("/fs/debugtest", O_CREAT | O_RDWR | O_TRUNC, 0644);
+        g_shared->value = 1;
+        const bool ok = fd >= 0 && write(fd, "held", 4) == 4 && close(fd) == 0 && unlink("/fs/debugtest") == 0;
+        _exit(ok ? 12 : 13);
+    });
+    abi::DebugInfo info{};
+    uint32_t server = 0;
+    for (uint32_t id = 1; id < 4000 && server == 0; ++id) {
+        dbg::Process s(g_ring, id);
+        if (s.attach() != 0) continue;
+        s.info(info);
+        if (usr::str_eq(info.name, "fs-srv")) server = id;
+        else s.detach();
+    }
+    dbg::Process s(g_ring, server);
+    if (!check(server != 0, "find the service") || !expect(s, abi::kDebugStopped, ev, "stop the service")) return;
+    g_shared->go = 1;
+    sleep_ms(50);
+    check(g_shared->value == 0, "client waits for the stopped service");
+    check(s.detach() == 0 && exit_code(client) == 12, "client is answered");
+}
+
+void* count_thread(void* arg) {
+    const auto i = reinterpret_cast<uintptr_t>(arg);
+    while (g_shared->go == 0) g_shared->count[i] = g_shared->count[i] + 1;
+    return nullptr;
+}
+
+void threads() {
+    const pid_t pid = start([] {
+        pthread_t t[3];
+        for (uintptr_t i = 0; i < 3; ++i) pthread_create(&t[i], nullptr, count_thread, reinterpret_cast<void*>(i + 1u));
+        count_thread(nullptr);
+        for (pthread_t& th : t) pthread_join(th, nullptr);
+        _exit(33);
+    });
+    auto all = [] { return g_shared->count[0] && g_shared->count[1] && g_shared->count[2] && g_shared->count[3]; };
+    check(soon(all), "threads run");
+    dbg::Process p(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    if (!attach(p, ev)) return;
+    uint32_t sum = 0;
+    for (int i = 0; i < 4; ++i) sum += g_shared->count[i];
+    sleep_ms(30);
+    for (int i = 0; i < 4; ++i) sum -= g_shared->count[i];
+    check(sum == 0, "all threads stand");
+    abi::DebugInfo info{};
+    usr::Vec<abi::DebugThread> list;
+    usr::Vec<abi::DebugReg> regs;
+    check(p.info(info, &list) == 4 && list.size() == 4, "thread list", static_cast<long>(list.size()));
+    for (size_t i = 0; i < list.size(); ++i) check(p.regs(list[i].tid, regs) > 8, "thread registers");
+    if (list.size() == 4) {
+        uint32_t before[4], moved = 0;
+        for (int i = 0; i < 4; ++i) before[i] = g_shared->count[i];
+        check(p.cont_thread(list[1].tid) == 0, "continue a thread");
+        check(soon([&] {
+            moved = 0;
+            for (int i = 0; i < 4; ++i) moved += g_shared->count[i] != before[i];
+            return moved != 0;
+        }) && moved == 1, "one thread runs", moved);
+        check(p.regs(list[1].tid, regs) == abi::kErrBusy, "registers of a running thread");
+    }
+    check(p.stop() == 0 && expect(p, abi::kDebugStopped, ev, "stop the threads"), "stop");
+    p.cont();
+    check(moves(g_shared->count[0]) && moves(g_shared->count[2]), "all threads run");
+    g_shared->go = 1;
+    if (expect(p, abi::kDebugExit, ev, "exit with threads")) check(ev.code == 33, "exit code", ev.code);
+    exit_code(pid);
+}
+
+void fork_and_exec() {
+    const pid_t pid = start([] {
+        while (g_shared->go == 0) sleep_ms(1);
+        const pid_t child = fork();
+        if (child == 0) {
+            g_shared->count[1] = 1;
+            _exit(static_cast<int>(g_private - 1111u));
+        }
+        const int st = exit_code(child);
+        if (st != 5) _exit(st);
+        char* const argv[] = {const_cast<char*>("hello"), nullptr};
+        execv("/fs/bin/hello", argv);
+        _exit(96);
+    });
+    dbg::Process p(g_ring, static_cast<uint32_t>(pid)), any(g_ring, 0);
+    abi::DebugEvent ev{};
+    if (!attach(p, ev)) return;
+    uint32_t v = 1116;
+    p.write(reinterpret_cast<uintptr_t>(&g_private), &v, sizeof(v));
+    p.cont();
+    g_shared->go = 1;
+    if (!expect(any, abi::kDebugFork, ev, "fork event")) return;
+    check(ev.code == p.pid() && ev.pid != p.pid() && g_shared->count[1] == 0, "child before it runs", ev.code);
+    dbg::Process child(g_ring, ev.pid);
+    v = 0;
+    check(child.read(reinterpret_cast<uintptr_t>(&g_private), &v, sizeof(v)) == sizeof(v) && v == 1116, "memory of the child", v);
+    check(child.detach() == 0, "detach the child");
+    if (!expect(p, abi::kDebugExec, ev, "exec event")) return;
+    abi::DebugInfo info{};
+    p.info(info);
+    check(ev.pc >= info.code_lo && ev.pc < info.code_hi && !usr::str_eq(info.name, "debugtest"), "new program", static_cast<long>(ev.pc));
+    p.cont();
+    if (expect(p, abi::kDebugExit, ev, "exit of the new program")) check(ev.code == 0, "its exit code", ev.code);
+    exit_code(pid);
+}
+
+void count_signal(uintptr_t) {
+    g_shared->signals = g_shared->signals + 1;
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    usr::ring_push(ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 0));
+    abi::sys_ring_enter(&ring, 0);
+    for (;;) {}
+}
+
+void signals() {
+    const pid_t pid = start([] {
+        usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, reinterpret_cast<uintptr_t>(count_signal), 0, 0, 0));
+        g_shared->value = 1;
+        busy(0);
+    });
+    soon([] { return g_shared->value == 1; });
+    dbg::Process p(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    if (!attach(p, ev)) return;
+    kill(pid, abi::kSigUsr1);
+    kill(pid, abi::kSigCont);
+    check(stands(g_shared->count[0]) && g_shared->signals == 0, "signals wait");
+    p.cont();
+    check(soon([] { return g_shared->signals == 1; }) && moves(g_shared->count[0]), "signal after the stop");
+    p.stop();
+    if (!expect(p, abi::kDebugStopped, ev, "stop")) return;
+    kill(pid, SIGKILL);
+    expect(p, abi::kDebugExit, ev, "killed while stopped");
+    const int st = exit_code(pid);
+    check(st != 41 && st > 0, "status of the killed process", st);
+}
+
+// Counts the calls of a thread
+[[gnu::noinline, gnu::aligned(64)]] uint32_t work(uint32_t i) {
+    g_shared->count[i] = g_shared->count[i] + 1;
+    return g_shared->count[i];
+}
+uint32_t (*volatile g_work)(uint32_t) = work;
+
+void* work_thread(void* arg) {
+    while (g_shared->go == 0) g_work(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)));
+    return nullptr;
+}
+uintptr_t work_address() { return reinterpret_cast<uintptr_t>(work); }
+
+void breakpoints() {
+    const pid_t pid = start([] {
+        work_thread(nullptr);
+        _exit(21);
+    });
+    const pid_t sibling = fork();
+    if (sibling == 0) {
+        work_thread(reinterpret_cast<void*>(uintptr_t{1}));
+        _exit(22);
+    }
+    dbg::Session s(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    check(moves(g_shared->count[0]), "process works");
+    if (!attach(s, ev)) return;
+    uint8_t before[8], after[8];
+    s.memory(work_address(), before, sizeof(before));
+    check(s.set_break(work_address()) == 0 && s.set_break(work_address()) == abi::kErrExists, "set a breakpoint");
+    check(s.set_break(64) == abi::kErrPerm, "breakpoint in unmapped memory");
+    check(s.memory(work_address(), after, sizeof(after)) == sizeof(after) && memcmp(before, after, sizeof(after)) == 0, "breakpoint is hidden");
+    check(s.read(work_address(), after, sizeof(after)) == sizeof(after) && memcmp(dbg::kBreak, after, sizeof(dbg::kBreak)) == 0, "breakpoint is there");
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < 6; ++i) {
+        const int32_t rc = s.resume();
+        if (!check(rc == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak, "hit", rc ? rc : static_cast<long>(ev.kind))) return;
+        check(ev.pc == work_address(), "address of the hit", static_cast<long>(ev.pc));
+        if (i > 0) check(g_shared->count[0] == count + 1, "one call for a hit", static_cast<long>(g_shared->count[0] - count));
+        count = g_shared->count[0];
+    }
+    check(moves(g_shared->count[1]), "sibling without breakpoints works");
+    check(s.clear_break(work_address()) == 0 && s.clear_break(work_address()) == abi::kErrNoEnt, "clear the breakpoint");
+    s.read(work_address(), after, sizeof(after));
+    check(memcmp(before, after, sizeof(after)) == 0, "old instruction is back");
+    check(s.resume() == 0 && moves(g_shared->count[0]), "no more hits");
+    check(s.stop() == 0 && s.next(ev, 3000) == 0 && s.set_break(work_address()) == 0 && s.resume() == 0 && s.next(ev, 3000) == 0, "set it again");
+    check(s.release() == 0 && moves(g_shared->count[0]), "runs on without its debugger");
+    g_shared->go = 1;
+    check(exit_code(pid) == 21 && exit_code(sibling) == 22, "both end");
+}
+
+// Loop, branches, calls, an atomic sequence and system calls
+[[gnu::noinline, gnu::aligned(64)]] uint32_t mixed(uint32_t n) {
+    uint32_t sum = 0;
+    for (uint32_t i = 1; i <= n; ++i) sum += (i & 1u) != 0 ? i * 3u : g_answer();
+    __atomic_fetch_add(const_cast<uint32_t*>(&g_shared->count[2]), sum, __ATOMIC_SEQ_CST);
+#if defined(__riscv)
+    uint32_t old = 0, failed = 0; // the compiler uses AMOs, which are single instructions
+    asm volatile("1: lr.w %0, (%2)\n bltz %0, 2f\n addw %0, %0, %3\n sc.w %1, %0, (%2)\n bnez %1, 1b\n2:"
+                 : "=&r"(old), "=&r"(failed) : "r"(&g_shared->count[3]), "r"(sum) : "memory");
+#else
+    __atomic_fetch_add(const_cast<uint32_t*>(&g_shared->count[3]), sum, __ATOMIC_SEQ_CST);
+#endif
+    abi::Sqe yield = usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 0);
+    return sum + (usr::ring_call(g_ring, yield) == getpid() ? 1000u : 0u);
+}
+#if defined(__x86_64__) || defined(__i386__)
+constexpr bool kRepeats = true; // REP is stepped round by round
+#else
+constexpr bool kRepeats = false;
+#endif
+uint32_t (*volatile g_mixed)(uint32_t) = mixed;
+
+void steps() {
+    const pid_t pid = start([] {
+        usr::ring_init(g_ring);
+        while (g_shared->go == 0) sleep_ms(1);
+        g_shared->value = g_mixed(7);
+        _exit(static_cast<int>(g_answer()));
+    });
+    dbg::Session s(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    if (!attach(s, ev)) return;
+    check(s.set_break(reinterpret_cast<uintptr_t>(mixed)) == 0 && s.set_break(code(answer)) == 0 && s.resume() == 0, "start");
+    g_shared->go = 1;
+    if (!check(s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == reinterpret_cast<uintptr_t>(mixed), "hit", ev.kind)) return;
+    abi::DebugInfo info{};
+    s.info(info);
+    check(s.cont_thread(s.pid() + 100000u, true) == abi::kErrNoEnt, "step nobody");
+    const uint32_t want = (1 + 3 + 5 + 7) * 3u + 3 * 41u + 1000u, t0 = now_us();
+    uint32_t n = 0, calls = 0;
+    uint64_t pc = ev.pc;
+    for (; n < 5000 && g_shared->value == 0; ++n) {
+        const int32_t rc = s.step(s.pid(), ev);
+        if (!check(rc == 0 && ev.kind == abi::kDebugStepped, "step", rc ? rc : static_cast<long>(ev.kind))) return;
+        if (!check((ev.pc != pc || kRepeats) && ev.pc >= info.code_lo && ev.pc < info.code_hi, "pc after a step", static_cast<long>(ev.pc - info.code_lo))) return;
+        pc = ev.pc;
+        calls += pc == code(answer);
+    }
+    check(g_shared->value == want && g_shared->count[2] == want - 1000u && g_shared->count[3] == want - 1000u, "result of stepped code", static_cast<long>(g_shared->value));
+    check(calls == 3 && n > 60, "steps into a function", calls);
+    printf("[debugtest] %u steps, %u us each\n", n, n ? (now_us() - t0) / n : 0);
+    check(s.resume() == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == code(answer), "hit after steps", ev.kind);
+    for (n = 0; n < 5000 && ev.kind != abi::kDebugExit; ++n) // up to and over the exit
+        if (!check(s.step(s.pid(), ev, 100) == 0, "step to the end")) return;
+    check(ev.kind == abi::kDebugExit && ev.code == 41 && s.break_count() == 0, "stepped to the exit", ev.code);
+    exit_code(pid);
+}
+
+void breaks_in_threads() {
+    const pid_t pid = start([] {
+        pthread_t t[2];
+        for (uintptr_t i = 0; i < 2; ++i) pthread_create(&t[i], nullptr, work_thread, reinterpret_cast<void*>(i + 1u));
+        work_thread(nullptr);
+        for (pthread_t& th : t) pthread_join(th, nullptr);
+        _exit(33);
+    });
+    check(soon([] { return g_shared->count[0] && g_shared->count[1] && g_shared->count[2]; }), "threads work");
+    dbg::Session s(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    if (!attach(s, ev) || !check(s.set_break(work_address()) == 0, "set a breakpoint")) return;
+    auto sum = [] { return g_shared->count[0] + g_shared->count[1] + g_shared->count[2]; };
+    const uint32_t first = sum();
+    uint32_t tids[3]{}, seen = 0;
+    for (uint32_t i = 0; i < 60; ++i) {
+        if (!check(s.resume() == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == work_address(), "hit by a thread", ev.kind)) return;
+        uint32_t k = 0;
+        while (k < seen && tids[k] != ev.tid) ++k;
+        if (k == seen && seen < 3) tids[seen++] = ev.tid;
+        // One call for each hit so far; every thread can have been in one at the start, and be in one now.
+        const uint32_t calls = sum() - first;
+        check(calls <= i + 3 && calls + 3 >= i, "calls of all threads", static_cast<long>(calls) - static_cast<long>(i));
+    }
+    check(seen == 3, "all threads hit", seen);
+    g_shared->go = 1;
+    check(s.clear_break(work_address()) == 0 && s.resume() == 0, "continue without");
+    if (check(s.next(ev, 3000) == 0 && ev.kind == abi::kDebugExit, "exit of the threads", ev.kind)) check(ev.code == 33, "exit code", ev.code);
+    exit_code(pid);
+}
+
+void breaks_and_fork() {
+    const pid_t pid = start([] {
+        while (g_shared->go == 0) sleep_ms(1);
+        const pid_t child = fork();
+        if (child == 0) _exit(g_work(3) == 1 ? 6 : 7);
+        const int st = exit_code(child);
+        asm volatile(
+#if defined(__x86_64__) || defined(__i386__)
+            "int3"
+#elif defined(__aarch64__)
+            "brk #7"
+#elif defined(__riscv)
+            "ebreak"
+#elif defined(__powerpc__)
+            "trap"
+#elif defined(__mips__)
+            "break"
+#else
+            "ta 1"
+#endif
+        );
+        _exit(st + static_cast<int>(g_work(4)));
+    });
+    dbg::Session s(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    if (!attach(s, ev)) return;
+    check(s.set_break(work_address()) == 0 && s.resume() == 0, "set a breakpoint");
+    g_shared->go = 1;
+    if (!check(s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc != work_address(), "breakpoint of the program", ev.kind)) return;
+    check(g_shared->count[3] == 1, "child without breakpoints", g_shared->count[3]);
+    check(s.resume() == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == work_address(), "continue after it", ev.kind);
+    check(s.resume() == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugExit && ev.code == 7, "exit", ev.code);
+    exit_code(pid);
+}
+
+#if defined(__x86_64__)
+#define SET_TRAP_FLAG "pushfq; orl $0x100, (%%rsp); popfq"
+#else
+#define SET_TRAP_FLAG "pushfl; orl $0x100, (%%esp); popfl"
+#endif
+
+// Without a debugger a breakpoint ends the program, as does a trap flag it sets itself.
+void traps_alone() {
+    pid_t pid = start([] {
+        *reinterpret_cast<uint32_t volatile*>(g_shared) = 1;
+        __builtin_trap();
+    });
+    int st = exit_code(pid);
+    check(st > 99, "trap instruction", st);
+#if defined(__sparc__)
+    for (int kind = 0; kind < 3; ++kind) {
+        pid = start([kind] {
+            if (kind == 0) asm volatile("ta 127");
+            if (kind == 1) asm volatile("sdivx %%g0, %%g0, %%g0" ::: "memory");
+            if (kind == 2) asm volatile("taddcctv %0, 1, %%g0" :: "r"(1l) : "cc");
+            _exit(1);
+        });
+        st = exit_code(pid);
+        check(st > 99, "trap of the CPU", kind);
+    }
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+    pid = start([] {
+        asm volatile(SET_TRAP_FLAG ::: "memory", "cc");
+        getpid();
+        _exit(1);
+    });
+    st = exit_code(pid);
+    check(st > 99, "trap flag", st);
+#endif
+}
+
+} // namespace
+
+// debugtest [super]: the argument tells that it has kCapSuper, and "attach" that it runs under another debugtest
+extern "C" int main(int argc, char** argv) {
+    const bool super = argc > 1 && strcmp(argv[1], "super") == 0;
+    usr::ring_init(g_ring);
+    usr::init_heap(&g_ring);
+    g_parent = static_cast<uint32_t>(getpid());
+    if (argc > 2 && strcmp(argv[1], "attach") == 0)
+        return dbg::Process(g_ring, static_cast<uint32_t>(strtoul(argv[2], nullptr, 10))).attach() == abi::kErrInval ? 1 : 2;
+    g_shared = static_cast<Shared*>(mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    if (g_shared == MAP_FAILED) {
+        printf("[debugtest] setup failed, errno=%d\n", errno);
+        return 2;
+    }
+    refused(super);
+    debugger_ends();
+    if (!super) {
+        running_process();
+        blocked_process();
+        registers();
+        faults();
+        threads();
+        fork_and_exec();
+        signals();
+        breakpoints();
+        steps();
+        breaks_in_threads();
+        breaks_and_fork();
+        traps_alone();
+    }
+    printf("[debugtest] %s: checks=%d failed=%d\n", super ? "super" : "parent", g_checks, g_bad);
+    return g_bad == 0 ? 0 : 1;
+}
