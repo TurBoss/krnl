@@ -172,6 +172,9 @@ inline constexpr uint32_t kCreateModeShift = 8;
 inline constexpr uint32_t kCreateModeMask = 0777u;
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
 
+inline constexpr bool must_create(uint32_t flags) {
+    return (flags & (kOpenCreate | kOpenExclusive)) == (kOpenCreate | kOpenExclusive);
+}
 inline constexpr uint16_t creation_mode(uint32_t flags, uint16_t fallback) {
     return (flags & kCreateMode) ? static_cast<uint16_t>((flags >> kCreateModeShift) & kCreateModeMask)
                                  : fallback;

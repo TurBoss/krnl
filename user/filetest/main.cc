@@ -146,6 +146,21 @@ void large() {
     check(set && got && strcmp(got, value) == 0 && had_path == (getenv("PATH") != nullptr), "long environment", got ? static_cast<int>(strlen(got)) : -1);
 }
 
+void exclusive(const char* dir) {
+    char path[64];
+    snprintf(path, sizeof(path), "%s/filetest.new", dir);
+    unlink(path);
+    const int first = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    check(first >= 0 && write(first, "x", 1) == 1 && close(first) == 0, "O_EXCL of a new file", first);
+    errno = 0;
+    check(fails(open(path, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0644), EEXIST), "O_EXCL of an existing file", errno);
+    check(fails(open(dir, O_RDONLY | O_CREAT | O_EXCL, 0644), EEXIST), "O_EXCL of a directory", errno);
+    struct stat st = {};
+    check(stat(path, &st) == 0 && st.st_size == 1, "the file after O_EXCL", static_cast<int>(st.st_size));
+    const int again = open(path, O_WRONLY | O_CREAT, 0644);
+    check(again >= 0 && close(again) == 0 && unlink(path) == 0, "without O_EXCL", again);
+}
+
 // A terminal takes as much as fits: a short count, then EAGAIN.
 void short_write() {
     const int ctl = open("/dev/pts/1/ctl", O_WRONLY), master = open("/dev/pts/1/master", O_RDWR | O_NONBLOCK);
@@ -272,6 +287,8 @@ extern "C" int main(int argc, char** argv) {
     pipes(np);
     sockets(4);
     large();
+    exclusive("/fs");
+    if (access("/ext2/tmp", F_OK) == 0) exclusive("/ext2/tmp");
     short_write();
     close_on_exec();
     unlink(kFile);

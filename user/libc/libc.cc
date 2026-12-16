@@ -185,6 +185,7 @@ uint32_t to_kern_open_flags(int flags) {
     if (flags & O_CREAT)  kf |= abi::kOpenCreate;
     if (flags & O_APPEND) kf |= abi::kOpenAppend;
     if (flags & O_TRUNC)  kf |= abi::kOpenTrunc;
+    if (flags & O_EXCL)   kf |= abi::kOpenExclusive;
     if (flags & O_CLOEXEC) kf |= abi::kOpenCloseOnExec;
     return kf;
 }
@@ -274,6 +275,7 @@ ssize_t io_result(int32_t r) {
     switch (r) {
     case abi::kErrNoEnt: errno = ENOENT; break;
     case abi::kErrTooBig: errno = E2BIG; break;
+    case abi::kErrExists: errno = EEXIST; break;
     case abi::kErrBusy: errno = EBUSY; break;
     case abi::kErrWouldBlock: errno = EAGAIN; break;
     case abi::kErrBadFd: errno = EBADF; break;
@@ -749,7 +751,7 @@ int open(const char* path, int flags, ...) {
         if (flags & O_NONBLOCK) (void)krnl_libc::file_status(r, abi::kStatusSet | abi::kStatusNonBlock);
         return static_cast<int>(r);
     }
-    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE : ENOENT;
+    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE : r == abi::kErrExists ? EEXIST : ENOENT;
     return -1;
 }
 

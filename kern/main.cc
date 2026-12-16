@@ -3498,8 +3498,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path.data())) {
-            if ((sqe.op_flags & (abi::kOpenCreate | abi::kOpenExclusive)) ==
-                (abi::kOpenCreate | abi::kOpenExclusive)) return abi::kErrExists;
+            if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
             if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
             return alloc_fd(t, FdKind::kService, static_cast<uint32_t>(i), sqe.op_flags);
         }

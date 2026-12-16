@@ -825,6 +825,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 DirEntryLoc loc{};
                 bool is_root = false;
                 bool found = fs.resolve_path(rel, rlen, &loc, &is_root);
+                const bool exists = found && abi::must_create(msg.file_offset);
                 if (!found && (msg.file_offset & abi::kOpenCreate) != 0) {
                     uint32_t pclus = 0;
                     const char* leaf = nullptr;
@@ -835,6 +836,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 if (!found) {
                     reply_status = abi::kErrNoEnt;
+                } else if (exists) {
+                    reply_status = abi::kErrExists;
                 } else if ((msg.file_offset & abi::kOpenWrite) != 0 &&
                            !is_root && (loc.attr & kAttrReadOnly) != 0) {
                     reply_status = abi::kErrPerm;
