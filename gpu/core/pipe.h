@@ -50,6 +50,7 @@ struct Surface {
     uint32_t level = 0, layer = 0;
     abi::PipeTexTarget target = abi::PipeTexTarget::k2D;
     uint32_t tex_width = 0, tex_height = 0, depth = 1, levels = 1; // driver layout only
+    bool driver_zs = false; // depth/stencil in the driver's layout (FbDev::pipe_zs_size): mem is the whole BO
     bool valid() const { return fmt != PipeFmt::kNone; }
 };
 
@@ -63,6 +64,7 @@ struct Texture {
     uint32_t base_level = 0, max_level = 1000;
     uint32_t serial = 0; // changes when the texture object is re-created
     bool driver_layout = false; // placed by the driver (FbDev::pipe_tex_size), not in the linear layout
+    bool driver_zs = false;     // single-level depth in the driver's depth/stencil layout (FbDev::pipe_zs_size)
     uint32_t pitch = 0;  // row pitch of a single-level linear k2D texture, 0 = tight (FbDev::pipe_tex_linear)
     // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
     // (0 = all), never for 3D.
