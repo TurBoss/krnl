@@ -2156,7 +2156,8 @@ const GLubyte* glGetString(GLenum name) {
     "GL_ARB_multitexture GL_ARB_texture_env_combine GL_ARB_texture_env_crossbar "              \
     "GL_ARB_texture_mirrored_repeat GL_EXT_blend_func_separate GL_EXT_secondary_color "        \
     "GL_ARB_vertex_buffer_object GL_EXT_framebuffer_object "                                   \
-    "GL_ARB_pixel_buffer_object GL_EXT_pixel_buffer_object GL_ARB_map_buffer_range GL_EXT_vertex_array"
+    "GL_ARB_pixel_buffer_object GL_EXT_pixel_buffer_object GL_ARB_map_buffer_range GL_EXT_vertex_array "    \
+    "GL_ARB_window_pos"
 #define KRNL_GL_EXT_GLSL                                                                       \
     KRNL_GL_EXT_BASE " GL_ARB_shader_objects GL_ARB_vertex_shader GL_ARB_fragment_shader"     \
                      " GL_ARB_shading_language_100 GL_ARB_framebuffer_object GL_ARB_draw_buffers"  \
@@ -6527,6 +6528,23 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glWindowPos3iv),
         GL_PROC(glWindowPos3s),
         GL_PROC(glWindowPos3sv),
+        // GL_ARB_window_pos names of the GL 1.4 entry points
+        GL_PROC_ALIAS(glWindowPos2dARB, glWindowPos2d),
+        GL_PROC_ALIAS(glWindowPos2dvARB, glWindowPos2dv),
+        GL_PROC_ALIAS(glWindowPos2fARB, glWindowPos2f),
+        GL_PROC_ALIAS(glWindowPos2fvARB, glWindowPos2fv),
+        GL_PROC_ALIAS(glWindowPos2iARB, glWindowPos2i),
+        GL_PROC_ALIAS(glWindowPos2ivARB, glWindowPos2iv),
+        GL_PROC_ALIAS(glWindowPos2sARB, glWindowPos2s),
+        GL_PROC_ALIAS(glWindowPos2svARB, glWindowPos2sv),
+        GL_PROC_ALIAS(glWindowPos3dARB, glWindowPos3d),
+        GL_PROC_ALIAS(glWindowPos3dvARB, glWindowPos3dv),
+        GL_PROC_ALIAS(glWindowPos3fARB, glWindowPos3f),
+        GL_PROC_ALIAS(glWindowPos3fvARB, glWindowPos3fv),
+        GL_PROC_ALIAS(glWindowPos3iARB, glWindowPos3i),
+        GL_PROC_ALIAS(glWindowPos3ivARB, glWindowPos3iv),
+        GL_PROC_ALIAS(glWindowPos3sARB, glWindowPos3s),
+        GL_PROC_ALIAS(glWindowPos3svARB, glWindowPos3sv),
     };
 #undef GL_PROC
 #undef GL_PROC_ALIAS
