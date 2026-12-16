@@ -44,7 +44,13 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - The kernel ends a call to the server after 5 s. `glReadPixels` behind a longer draw returns without pixels; `glFinish`
   and `glClientWaitSync` poll and are not limited.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
-- The driver holds forcewake while it runs and requests the highest clock (RP0).
+- The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
+- Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
+  it. There is no logical context, so the next command is preceded by the setup of the engine again.
+- GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
+  timestamp runs on in RC6 on Sandy Bridge.
+- `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
+  and `set rc6 0` turn both off. They start off on Haswell until they have been tested there.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)

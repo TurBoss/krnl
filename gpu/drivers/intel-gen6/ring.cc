@@ -160,6 +160,10 @@ void ring_emit(Engine& e, uint32_t v) {
 
 bool ring_begin(Engine& e, uint32_t dwords) {
     if (!e.ok) return false;
+    if (e.setup_due) {
+        e.setup_due = false;
+        if (!e.setup(*e.d)) return false;
+    }
     // Commands do not cross the end; room for the fence remains, and for the padding to 8 bytes.
     const uint32_t bytes = (dwords + (e.empty_batch ? 2u : 0u) + (e.stale_tlb ? kInvalidateDwords : 0u) + kFenceDwords + 2u) * 4u;
     const uint32_t size = static_cast<uint32_t>(e.ring.size), left = size - e.tail;
