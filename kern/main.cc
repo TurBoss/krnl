@@ -787,6 +787,22 @@ void pci_stop_dma(PciDevice& d) {
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
 }
 
+// DMA and register accesses pass every bridge above the device; firmware may leave some of them disabled.
+void pci_enable_bridges(const PciDevice& d) {
+    constexpr uint32_t kNeed = abi::kPciCmdMemSpace | abi::kPciCmdBusMaster;
+    for (int32_t p = d.parent; p >= 0; p = g_pci_devs[static_cast<size_t>(p)].parent) {
+        PciDevice& up = g_pci_devs[static_cast<size_t>(p)];
+        const uint32_t cmd = g_hal->pci_read32(up.bus, up.slot, up.func, abi::kPciRegCommand) & 0xFFFFu;
+        if ((cmd & kNeed) == kNeed) continue;
+        up.cmd = static_cast<uint16_t>(cmd | kNeed);
+        g_hal->pci_write32(up.bus, up.slot, up.func, abi::kPciRegCommand, up.cmd);
+        kern::String out;
+        out.fmt("[kern] pci %02x:%02x.%u bridge enabled, command 0x%04x -> 0x%04x\n", up.bus, up.slot, up.func, cmd,
+                static_cast<uint32_t>(up.cmd));
+        kwrite(out.c_str());
+    }
+}
+
 // Memory windows a bridge forwards downstream; BARs outside of them are unreachable.
 void pci_log_bridge(const PciDevice& d) {
     const kern::pci::Bdf f{d.bus, d.slot, d.func};
@@ -3369,6 +3385,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
                 d.owner_pid = opid;
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
+                    pci_enable_bridges(d);
                     const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
                     const uint32_t en = cur | abi::kPciCmdBusMaster | pci_decode_bits(d);
                     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, en);
