@@ -18,8 +18,8 @@ namespace glint {
 
 // User clip planes: the G80 class hardware and the shader linkage provide 8 clip distances
 inline constexpr uint32_t kMaxClipPlanes = 8;
-// One colour output per fragment (GL_MAX_DRAW_BUFFERS, GL_MAX_COLOR_ATTACHMENTS)
-inline constexpr uint32_t kMaxDrawBuffers = 1;
+// Draw buffers and colour attachments the state holds; max_draw_buffers() is what the context provides
+inline constexpr uint32_t kMaxDrawBuffers = gpu::pipe::kMaxTargets;
 // Largest texture image in MB (proxy and specification limit)
 inline constexpr uint32_t kMaxTextureMbytes = 1024;
 
@@ -290,7 +290,8 @@ struct GlRbo {
     uint32_t handle, width, height;
 };
 
-enum : uint8_t { kAttColor, kAttDepth, kAttStencil, kAttCount };
+// Colour attachment i is att[kAttColor + i]
+enum : uint8_t { kAttColor, kAttDepth = kAttColor + kMaxDrawBuffers, kAttStencil, kAttCount };
 struct GlAttach {
     GLenum   type;      // GL_NONE, GL_TEXTURE or GL_RENDERBUFFER
     uint32_t name, level;
@@ -301,7 +302,7 @@ struct GlAttach {
 struct GlFbo {
     bool     allocated, created;
     GlAttach att[kAttCount];
-    GLenum   draw_buf, read_buf;
+    GLenum   draw_bufs[kMaxDrawBuffers], read_buf;
     uint32_t dummy_color, dummy_w, dummy_h; // fixed-function colour target without colour attachment
 };
 
@@ -316,9 +317,12 @@ struct GlTexRt {
 // Framebuffer as rendering and reading resolve it (window or FBO)
 struct GlFbView {
     GLenum   status;
-    uint32_t color, target, zs, width, height; // target: colour or the fixed-function stand-in
+    uint32_t color, target, zs, width, height; // color: first colour buffer; target: it or the fixed-function stand-in
     GLenum   color_base;                         // GL_NONE without colour buffer
     bool     depth, stencil, zs_24s8;
+    uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
+    GLenum   bases[kMaxDrawBuffers];
+    uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
 };
 
 struct SavedAttrib {
@@ -349,7 +353,7 @@ struct SavedAttrib {
     bool blend_add, blend_mul, blend_mul2x, blend_srccol, blend_dsta, color_mask_all;
     uint8_t color_mask;
     GLenum blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a, blend_eq, blend_eq_alpha;
-    GLenum alpha_func, draw_buffer, logic_op;
+    GLenum alpha_func, draw_bufs[kMaxDrawBuffers], logic_op;
     float alpha_ref, blend_color[4], clear_color[4];
     uint32_t clear_rgb;
     float clear_accum[4]; // GL_ACCUM_BUFFER_BIT
@@ -457,7 +461,7 @@ struct GlContext : GlClientArrays {
     bool      front_ccw, color_mask_all;
     GLenum    depth_func, alpha_func, shade_model, poly_mode, poly_mode_front, poly_mode_back;
     GLenum    blend_eq, blend_eq_alpha, color_ctrl, color_mat_mode;
-    GLenum    draw_buffer, read_buffer;
+    GLenum    draw_bufs[kMaxDrawBuffers], read_buffer; // window draw buffers
     GLenum    stencil_func, stencil_sfail, stencil_zfail, stencil_zpass;
     uint8_t   stencil_ref, stencil_mask, stencil_writemask, clear_stencil;
     GLenum    stencil_back_func, stencil_back_sfail, stencil_back_zfail, stencil_back_zpass; // GL 2.0 back-face state
@@ -890,20 +894,39 @@ inline uint32_t window_bo(const GlContext& g, GLenum buf) {
     const bool front = buf == GL_FRONT || buf == GL_FRONT_LEFT || buf == GL_LEFT;
     return g.double_buf && front ? g.bo[g.cur_buf ^ 1u] : g.bo[g.cur_buf];
 }
-// Window colour buffers written by a draw buffer (GL 2.1 table 4.4); returns their count
-inline uint32_t window_draw_bos(const GlContext& g, GLenum buf, uint32_t out[2]) {
-    if (buf == GL_NONE) return 0;
+// Window colour targets of the draw buffers (GL 2.1 table 4.4), 0 for GL_NONE; returns the count up to the last
+// target. A single GL_FRONT_AND_BACK or GL_LEFT draw buffer writes both buffers, its colour going to both.
+inline uint32_t window_draw_bos(const GlContext& g, uint32_t out[kMaxDrawBuffers]) {
     const uint32_t front = g.double_buf ? g.bo[g.cur_buf ^ 1u] : g.bo[g.cur_buf], back = g.bo[g.cur_buf];
-    const bool both = buf == GL_FRONT_AND_BACK || buf == GL_LEFT;
-    out[0] = buf == GL_FRONT || buf == GL_FRONT_LEFT ? front : back;
-    if (!both || front == back) return 1;
-    out[1] = front;
-    return 2;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) {
+        const GLenum buf = g.draw_bufs[i];
+        out[i] = buf == GL_NONE ? 0u : buf == GL_FRONT || buf == GL_FRONT_LEFT ? front : back;
+        if (out[i]) n = i + 1u;
+    }
+    const bool both = g.draw_bufs[0] == GL_FRONT_AND_BACK || g.draw_bufs[0] == GL_LEFT;
+    if (both && front != back && n <= 1u) out[1] = front, n = 2u;
+    return n;
 }
 // First drawn window buffer, or the draw framebuffer's colour target
 inline uint32_t active_color_bo(const GlContext& g) {
-    uint32_t b[2] = {};
-    return g.bound_fbo ? g.dfb.target : window_draw_bos(g, g.draw_buffer, b) ? b[0] : g.bo[g.cur_buf];
+    if (g.bound_fbo) return g.dfb.target;
+    uint32_t b[kMaxDrawBuffers] = {};
+    const uint32_t n = window_draw_bos(g, b);
+    for (uint32_t i = 0; i < n; ++i)
+        if (b[i]) return b[i];
+    return g.bo[g.cur_buf];
+}
+// Draw buffers the context provides: several with the programmable pipeline, which then runs every draw
+inline uint32_t max_draw_buffers(const GlContext& g) {
+    if (!g.glsl) return 1u;
+    const uint32_t m = g.pipe_caps.max_targets;
+    return m && m < kMaxDrawBuffers ? m : kMaxDrawBuffers;
+}
+// The draw writes several colour targets (or one past a hole), which only the pipe can
+inline bool multi_target(const GlContext& g) {
+    uint32_t b[kMaxDrawBuffers];
+    return (g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, b)) > 1u;
 }
 inline uint32_t active_fb_width(const GlContext& g) { return g.bound_fbo ? g.dfb.width : g.width; }
 inline uint32_t active_fb_height(const GlContext& g) { return g.bound_fbo ? g.dfb.height : g.height; }
@@ -973,7 +996,8 @@ bool fb_draw_ok();
 bool fb_read_ok();
 void fb_apply_coords();
 void fb_color_write();
-GLenum fb_draw_buffer(const GlContext& g);
+GLenum fb_draw_buffer(const GlContext& g, uint32_t i = 0);
+bool fb_any_draw_buffer(const GlContext& g);
 GLenum fb_read_buffer(const GlContext& g);
 uint32_t fb_read_color(const GlContext& g);
 uint32_t fb_read_width(const GlContext& g);
