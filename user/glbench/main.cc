@@ -98,6 +98,7 @@ extern "C" int main(int, char**) {
     bench("update 256x256 + draw", 1, [&] {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, px), quad(10, 10, 16);
     });
+    bench("update 256x256", 1, [&] { glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, px); });
     glDisable(GL_TEXTURE_2D);
     glEnable(GL_BLEND);
     uint32_t k = 0;

@@ -58,17 +58,20 @@ bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
 
 void flush_cs() {
     GlContext& g = ctx();
+    if (g.imm_pending) glsl_imm_flush();
     if (g.cs_pos == 0u) return;
     if (!drm_submit_cs(cs_buf(), g.cs_pos)) set_err(GL_INVALID_OPERATION);
     g.cs_pos = 0u;
 }
 
 void cs_reserve(size_t bytes) {
+    if (ctx().imm_pending) glsl_imm_flush();
     if (ctx().cs_pos + bytes > kGlCsBytes) flush_cs();
 }
 
 void cs_push(uint32_t v) {
     GlContext& g = ctx();
+    if (g.imm_pending) glsl_imm_flush();
     abi::wr_le32(cs_buf() + g.cs_pos, v);
     g.cs_pos += 4u;
 }

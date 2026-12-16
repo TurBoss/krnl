@@ -2856,7 +2856,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
     case GL_TEXTURE_DEPTH: *params = static_cast<GLint>(d); break;
-    case GL_TEXTURE_INTERNAL_FORMAT: *params = static_cast<GLint>(ifmt); break;
+    case GL_TEXTURE_INTERNAL_FORMAT: *params = static_cast<GLint>(generic_compressed(ifmt) ? base : ifmt); break;
     case GL_TEXTURE_BORDER: *params = 0; break;
     case GL_TEXTURE_COMPRESSED: *params = ci ? GL_TRUE : GL_FALSE; break;
     case GL_TEXTURE_COMPRESSED_IMAGE_SIZE:

@@ -1368,6 +1368,45 @@ extern "C" int main(int argc, char** argv) {
             glDeleteShader(fs), glDeleteProgram(p);
         }
 
+        {
+            // Primitives of consecutive Begin/End pairs join only while their state is the same
+            glClear(GL_COLOR_BUFFER_BIT);
+            auto box = [](GLenum mode, float x, float y) {
+                glBegin(mode);
+                glVertex2f(x, y), glVertex2f(x + 10, y), glVertex2f(x + 10, y + 10), glVertex2f(x, y + 10);
+                glEnd();
+            };
+            auto is = [](int x, int y, int r, int gr, int b) {
+                uint8_t q[4] = {};
+                glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, q);
+                const bool good = near_rgb(q, r, gr, b, 2);
+                if (!good) printf("[glsuite] joined at %d,%d: %u,%u,%u, not %d,%d,%d\n", x, y, q[0], q[1], q[2], r, gr, b);
+                return good;
+            };
+            glColor3f(1, 0, 0), box(GL_QUADS, 20, 20);
+            glColor3f(0, 1, 0), box(GL_POLYGON, 40, 20), box(GL_QUADS, 25, 25); // later primitives on top
+            glBegin(GL_TRIANGLES); // the second triangle is incomplete
+            glVertex2f(60, 20), glVertex2f(80, 20), glVertex2f(60, 40), glVertex2f(80, 40);
+            glEnd();
+            glColor3f(0, 0, 1);
+            glBegin(GL_TRIANGLES);
+            glVertex2f(100, 20), glVertex2f(120, 20), glVertex2f(100, 40);
+            glEnd();
+            glPushMatrix();
+            glTranslatef(100, 0, 0), box(GL_QUADS, 40, 20); // matrix change between primitives
+            glPopMatrix();
+            glEnable(GL_SCISSOR_TEST), glScissor(0, 0, 10, 10);
+            box(GL_QUADS, 160, 20);
+            glDisable(GL_SCISSOR_TEST);
+            glColor3f(1, 1, 1), box(GL_QUADS, 180, 20);
+            glClearColor(0, 0, 0, 1), glScissor(180, 20, 5, 10);
+            glEnable(GL_SCISSOR_TEST), glClear(GL_COLOR_BUFFER_BIT), glDisable(GL_SCISSOR_TEST); // after the quad
+            ok = is(22, 22, 255, 0, 0) && is(27, 27, 0, 255, 0) && is(45, 25, 0, 255, 0) && is(64, 24, 0, 255, 0);
+            ok = is(78, 38, 0, 0, 0) && is(104, 24, 0, 0, 255) && is(90, 30, 0, 0, 0) && is(145, 25, 0, 0, 255) && ok;
+            ok = is(165, 25, 0, 0, 0) && is(182, 25, 0, 0, 0) && is(187, 25, 255, 255, 255) && ok;
+            check("joined_primitives", ok && glGetError() == GL_NO_ERROR);
+        }
+
         if (ext && strstr(ext, "GL_ARB_point_sprite")) {
             // One 32 pixel point: texture coordinates of a program, then a 2x2 texture of the fixed function
             auto point = [](int x, int y) {
@@ -1437,6 +1476,25 @@ extern "C" int main(int argc, char** argv) {
             ok = at(282, 408, 255, 0, 0) && at(298, 408, 0, 255, 0) && at(282, 392, 0, 0, 255) && ok;
             ok = at(346, 400, 255, 255, 255) && at(350, 400, 0, 0, 0) && ok;
             ok = at(399, 400, 255, 255, 255) && at(404, 400, 0, 0, 0) && ok;
+            // Polygons drawn as points are sprites too; here only front faces, back faces keep their coordinates
+            glClear(GL_COLOR_BUFFER_BIT);
+            glPushAttrib(GL_POINT_BIT | GL_POLYGON_BIT | GL_ENABLE_BIT);
+            glUseProgram(p);
+            glPointSize(32.0f);
+            glEnable(GL_POINT_SPRITE);
+            glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+            for (int i = 0; i < 2; ++i) {
+                glPolygonMode(GL_FRONT, i ? GL_FILL : GL_POINT), glPolygonMode(GL_BACK, i ? GL_POINT : GL_FILL);
+                const float x = 100.0f + 100.0f * static_cast<float>(i);
+                glBegin(GL_TRIANGLES); // counter-clockwise: front
+                glTexCoord2f(0.0f, 1.0f);
+                glVertex2f(x, 100), glVertex2f(x + 60, 100), glVertex2f(x, 160);
+                glEnd();
+            }
+            glUseProgram(0);
+            glPopAttrib();
+            ok = at(108, 108, 195, 60, 0) && at(168, 108, 195, 60, 0) && at(125, 125, 0, 0, 0);
+            ok = at(208, 108, 0, 255, 0) && at(225, 125, 0, 255, 0) && ok;
             check("point_sprites", ok);
             glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
         }

@@ -469,6 +469,7 @@ struct EvalMap {
 };
 
 struct GlContext : GlClientArrays, GlPointState {
+    bool      imm_pending; // Begin/End primitives wait for more to join (glsl_imm_flush)
     bool      ready;
     abi::IoRing ring;
     int32_t   drm_fd, shm_id;
@@ -1025,6 +1026,7 @@ void buffer_free(uint32_t id);
 void glsl_imm_begin(GLenum mode);
 void glsl_imm_vertex(float x, float y, float z, float w);
 void glsl_imm_end();
+void glsl_imm_flush(); // emits the joined primitives not drawn yet, before any other command
 void glsl_imm_material(); // glMaterial between glBegin and glEnd
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store = true,
@@ -1108,6 +1110,7 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
 void px_pack_ds(uint32_t d24, uint32_t s, void* dst);
 void px_unpack_ds(const void* src, uint32_t& d24, uint32_t& s);
 GLenum base_internal_format(GLint internalformat);
+bool generic_compressed(GLenum ifmt); // glTexImage stores these formats uncompressed
 // Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images (stored Z24S8)
 inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
@@ -1132,7 +1135,7 @@ void tex_gen_mips_cpu(GlTexture& t);
 void raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* dst);
 void accum_clear(); // glClear(GL_ACCUM_BUFFER_BIT) of the window's accumulation buffer
 // kRaw: colour image written with only the scissor and colour masks (glAccum GL_RETURN)
-enum class PixDraw : uint32_t { kColor, kDepth, kStencil, kBitmap, kRaw };
+enum class PixDraw : uint32_t { kColor, kDepth, kStencil, kBitmap, kRaw, kDepthDirect }; // direct: no fragment operations
 bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
                      float y1);
 

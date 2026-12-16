@@ -40,7 +40,7 @@ struct BuiltinRef {
 
 // Fragment shader with lowered state: alpha function code and replaced texture coordinate sets
 struct FsVariant {
-    uint32_t af, coords, id;
+    uint32_t af, coords, faces, id;
 };
 
 struct ProgObj {
@@ -132,7 +132,7 @@ struct GlslState {
     uint32_t next_pipe_id = 1;
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0;
     uint32_t instances = 1; // of the draw being emitted
-    bool points = false;    // it draws GL_POINTS
+    uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
     Vec<Mirror> mirrors; // per GL buffer id - 1
     Vec<uint8_t> scratch;
     Vec<uint32_t> idx;
@@ -143,6 +143,16 @@ struct GlslState {
     uint8_t imm_locs[kMaxAttribs];
     uint32_t imm_nlocs = 0;
     GLenum imm_mode = 0;
+    // Begin/End primitives of one state and type joined into one draw
+    struct {
+        Vec<float> v;
+        Vec<uint32_t> idx; // triangles of quads and polygons
+        const ProgObj* prog = nullptr;
+        uint32_t n = 0, nlocs = 0;
+        uint8_t locs[kMaxAttribs];
+        abi::PipePrim prim = abi::PipePrim::kPoints;
+        bool native = false;
+    } joined;
     Vec<uint32_t> cache[kKeyCount];
     const ProgObj* cb_owner = nullptr;
     uint32_t cb_owner_gen = 0;
@@ -169,6 +179,7 @@ void emit(uint32_t key, const uint32_t* w, uint32_t n) {
     bool same = c.size() == n;
     for (uint32_t i = 0; same && i < n; ++i) same = c[i] == w[i];
     if (same) return;
+    if (ctx().imm_pending) glsl_imm_flush(); // drawn with the previous state
     c.clear();
     if (!c.append(w, n)) c.clear();
     push_words(w, n);
@@ -646,8 +657,8 @@ bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t slot) {
 }
 
 // Point sprites (GL 2.1 section 3.3): texture coordinate sets in `sets` read (s, t, 0, 1) of the point instead.
-// False when the program reads none of them.
-bool lower_point_coords(gpu::shader::Module& m, uint32_t sets) {
+// faces: only polygons of this facing (1 front, 2 back) are points, 3 all primitives. False when nothing is read.
+bool lower_point_coords(gpu::shader::Module& m, uint32_t sets, uint32_t faces) {
     namespace S = gpu::shader;
     const uint32_t n = static_cast<uint32_t>(m.inputs.size());
     auto replaced = [&](uint32_t i) {
@@ -660,11 +671,19 @@ bool lower_point_coords(gpu::shader::Module& m, uint32_t sets) {
         for (const S::Src& s : in.src) rel |= s.file == S::File::kInput && s.rel != S::kNoRel;
     const uint32_t base = m.temp(n), zw = m.imm_f(0.0f, 0.0f, 0.0f, 1.0f);
     const uint32_t pc = m.input(S::Sem::kPointCoord, 0, S::Interp::kSmooth, 3);
+    const uint32_t face = faces == 3u ? 0u : m.input(S::Sem::kFrontFace, 0, S::Interp::kFlat, 1);
     if (rel) m.array(base, n); // indexed reads of gl_TexCoord need all inputs side by side
     Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(m.code);
     m.code = Vec<S::Inst>{};
     for (uint32_t i = 0; i < n; ++i) {
-        if (replaced(i)) {
+        if (replaced(i) && faces != 3u) {
+            const S::Src f = S::isrc(face, S::swz_rep(0));
+            auto pick = [&](uint32_t mask, S::Src point) {
+                const S::Src in = S::isrc(i);
+                m.emit(S::Op::kSel, S::rdst(base + i, static_cast<uint8_t>(mask)), f, faces == 1u ? point : in, faces == 1u ? in : point);
+            };
+            pick(3, S::isrc(pc)), pick(12, S::msrc(zw));
+        } else if (replaced(i)) {
             m.emit(S::Op::kMov, S::rdst(base + i, 3), S::isrc(pc));
             m.emit(S::Op::kMov, S::rdst(base + i, 12), S::msrc(zw));
         } else if (rel) {
@@ -1462,6 +1481,7 @@ uint32_t fs_variant_id(ProgObj& p) {
     const GlContext& g = ctx();
     const uint32_t af = glsl_active() && S()->cur == &p ? ff_alpha_code(g) : 0u;
     const uint32_t coords = S()->points && misc_cap_on(GL_POINT_SPRITE) ? g.coord_replace : 0u;
+    const uint32_t faces = coords ? S()->points : 0u;
     if (!af && !coords) return p.fs_id;
     // The reference value lives in a vec4 after the program's uniforms
     const uint32_t slot = static_cast<uint32_t>(p.prg.defaults.size() / 4u);
@@ -1472,15 +1492,15 @@ uint32_t fs_variant_id(ProgObj& p) {
         if (p.cb[slot * 4u] != ref) p.cb[slot * 4u] = ref, ++p.cb_gen;
     }
     for (const FsVariant& v : p.fs_variants)
-        if (v.af == af && v.coords == coords) return v.id ? v.id : p.fs_id;
+        if (v.af == af && v.coords == coords && v.faces == faces) return v.id ? v.id : p.fs_id;
     Vec<uint8_t> wire;
     gpu::shader::Module m;
     uint32_t id = 0;
     if (gpu::shader::serialize(p.prg.fs, wire) && gpu::shader::deserialize(wire.data(), wire.size(), m)) {
-        const bool sprite = coords && lower_point_coords(m, coords), alpha = af && lower_alpha_test(m, af, slot);
+        const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, slot);
         if (sprite || alpha) id = create_pipe_shader(m);
     }
-    p.fs_variants.push(FsVariant{af, coords, id});
+    p.fs_variants.push(FsVariant{af, coords, faces, id});
     return id ? id : p.fs_id;
 }
 
@@ -1548,8 +1568,20 @@ bool emit_array_edge_flags(GLenum mode, uint32_t lo, uint32_t hi) {
     return true;
 }
 
+// Faces of a primitive drawn as points; a culled face counts like the other one
+uint32_t point_faces(GLenum mode) {
+    const GlContext& g = ctx();
+    if (mode == GL_POINTS) return 3u;
+    if (mode < GL_TRIANGLES) return 0u;
+    const bool f = g.poly_mode_front == GL_POINT, b = g.poly_mode_back == GL_POINT;
+    if (f == b) return f ? 3u : 0u;
+    if (g.cull_en && g.cull_face != GL_FRONT_AND_BACK) return (g.cull_face == GL_BACK ? f : b) ? 3u : 0u;
+    return f ? 1u : 2u;
+}
+
 bool prepare(GLenum mode, uint32_t lo, uint32_t hi, uint32_t extra) {
-    if (S()) S()->points = mode == GL_POINTS;
+    glsl_imm_flush();
+    if (S()) S()->points = point_faces(mode);
     ProgObj* p = active_prog();
     if (!p) return false;
     emit_program_state(*p);
@@ -1787,15 +1819,30 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     push_words(w, 6);
 }
 
+void pix_no_color() {
+    uint32_t w[10];
+    hdr(w, GpuCmdOp::kPipeSetBlend, 10);
+    w[1] = 0, w[2] = 0, w[3] = w[4] = w[6] = w[7] = static_cast<uint32_t>(abi::PipeBlendFactor::kOne);
+    w[5] = w[8] = static_cast<uint32_t>(abi::PipeBlendEq::kAdd), w[9] = 0;
+    emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
+}
+
+// Depth values of GL_DEPTH_STENCIL images: written as they are, only the depth mask applies
+void pix_depth_state() {
+    pix_no_color();
+    uint32_t w[17] = {};
+    hdr(w, GpuCmdOp::kPipeSetDepthStencil, 17);
+    w[1] = abi::kPipeDsDepthTest | (ctx().depth_write ? abi::kPipeDsDepthWrite : 0u);
+    w[2] = static_cast<uint32_t>(abi::PipeCompare::kAlways);
+    emit(key_of(GpuCmdOp::kPipeSetDepthStencil), w, 17);
+}
+
 // Stencil index writes (section 4.3.1): tests are bypassed, the writemask applies; one pass clears the
 // rectangle, then one pass per bit sets it where the index has that bit.
 void pix_stencil_state(uint32_t ref, uint32_t writemask) {
     GlContext& g = ctx();
     uint32_t w[17];
-    hdr(w, GpuCmdOp::kPipeSetBlend, 10);
-    w[1] = 0, w[2] = 0, w[3] = w[4] = w[6] = w[7] = static_cast<uint32_t>(abi::PipeBlendFactor::kOne);
-    w[5] = w[8] = static_cast<uint32_t>(abi::PipeBlendEq::kAdd), w[9] = 0;
-    emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
+    pix_no_color();
     hdr(w, GpuCmdOp::kPipeSetDepthStencil, 17);
     w[1] = abi::kPipeDsStencil, w[2] = static_cast<uint32_t>(abi::PipeCompare::kAlways);
     for (int f = 0; f < 2; ++f) {
@@ -2128,8 +2175,8 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         for (uint32_t i = 0; i < 8u; ++i) gen_all |= 1u << (fk.gen >> (i * 3u) & 7u);
         const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu) || attenuate;
         if (need_ep) sb_add(vs, "  vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n");
-        if (attenuate)
-            sb_add(vs, "  float pd = length(ep.xyz);\n  gl_PointSize = clamp(gl_Point.size * inversesqrt("
+        if (attenuate) // the distance to the eye is approximated by |ze|, as Mesa does
+            sb_add(vs, "  float pd = abs(ep.z);\n  gl_PointSize = clamp(gl_Point.size * inversesqrt("
                        "gl_Point.distanceConstantAttenuation + pd * (gl_Point.distanceLinearAttenuation + "
                        "pd * gl_Point.distanceQuadraticAttenuation)), gl_Point.sizeMin, gl_Point.sizeMax);\n");
         // Texture coordinate generation (GL 2.1 section 2.11.4)
@@ -2448,7 +2495,7 @@ void mat_snapshot(const GlMaterial& front, const GlMaterial& back, float* out) {
 
 void glsl_imm_begin(GLenum mode) {
     GlslState* st = S();
-    if (st) st->points = mode == GL_POINTS;
+    if (st) st->points = point_faces(mode);
     ProgObj* p = active_prog();
     if (!p) return;
     st->imm_mode = mode;
@@ -2538,6 +2585,46 @@ ProgObj* imm_material_program(ProgObj* p, uint32_t n) {
 }
 } // namespace
 
+namespace {
+// Draws the joined primitives with the pipeline state already sent: interleaved float4 per active location, one
+// vertex buffer slot per location
+void imm_draw(const uint8_t* edges) {
+    GlContext& g = ctx();
+    GlslState* st = S();
+    auto& jn = st->joined;
+    g.imm_pending = false; // the commands below must not come back here
+    const uint32_t n = jn.n, stride = jn.nlocs * 16u, nidx = static_cast<uint32_t>(jn.idx.size());
+    if (n && (jn.native || nidx) && stream_reserve(n * stride + 16u + nidx * 4u + 16u + (edges ? edge_bytes(n) : 0u))) {
+        const uint32_t off = stream_put(jn.v.data(), n * stride);
+        emit_edge_flags(edges, n);
+        uint32_t w[2 + 4 * kMaxAttribs];
+        for (uint32_t i = 0; i < jn.nlocs; ++i) {
+            const uint32_t loc = jn.locs[i];
+            uint32_t v[6];
+            hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
+            v[1] = loc, v[2] = st->stream_h, v[3] = off + i * 16u, v[4] = stride, v[5] = 0;
+            emit(kKeyVb + loc, v, 6);
+            w[2 + i * 4] = loc, w[3 + i * 4] = loc, w[4 + i * 4] = static_cast<uint32_t>(abi::PipeFmt::kR32G32B32A32Float);
+            w[5 + i * 4] = 0;
+        }
+        hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + jn.nlocs * 4);
+        w[1] = jn.nlocs;
+        emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + jn.nlocs * 4);
+        const uint32_t instances = st->instances;
+        st->instances = 1;
+        if (jn.native) {
+            hdr(w, GpuCmdOp::kPipeDraw, 6);
+            w[1] = static_cast<uint32_t>(jn.prim), w[2] = 0, w[3] = n, w[4] = 1, w[5] = 0;
+            push_words(w, 6);
+        } else {
+            draw_indexed_stream(abi::PipePrim::kTriangles, jn.idx.data(), nidx, 4, 0, 0, n - 1u);
+        }
+        st->instances = instances;
+    }
+    jn.v.clear(), jn.idx.clear(), jn.n = 0;
+}
+} // namespace
+
 void glsl_imm_end() {
     GlContext& g = ctx();
     GlslState* st = S();
@@ -2552,32 +2639,35 @@ void glsl_imm_end() {
     const bool native = native_prim(st->imm_mode, prim);
     const bool fb_ok = !g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE;
     if (!n || !g.ready || !fb_ok || (!native && !build_tris(st->imm_mode, nullptr, n))) { st->imm.clear(); return; }
-    emit_program_state(*p);
-    // Interleaved float4 per active location, one vertex buffer slot per location
-    const uint32_t bytes = n * stride;
     const bool edges = edge_flags_used(st->imm_mode) && st->imm_edge.size() == n;
-    if (!stream_reserve(bytes + 16u + (native ? 0u : idx_bytes()) + (edges ? edge_bytes(n) : 0u))) {
-        st->imm.clear();
-        return;
-    }
-    const uint32_t off = stream_put(st->imm.data(), bytes);
-    emit_edge_flags(edges ? st->imm_edge.data() : nullptr, n);
+    const bool list = !native || st->imm_mode == GL_POINTS || st->imm_mode == GL_LINES || st->imm_mode == GL_TRIANGLES;
+    // An incomplete last line or triangle must not take vertices of the next primitive
+    const uint32_t used = !native ? n : st->imm_mode == GL_LINES ? n & ~1u : st->imm_mode == GL_TRIANGLES ? n - n % 3u : n;
+    emit_program_state(*p); // draws the joined primitives first when the state differs
+    auto& jn = st->joined;
+    constexpr uint32_t kMaxJoinedBytes = 256u << 10;
+    const bool join = g.imm_pending && list && !edges && jn.prog == p && jn.prim == prim && jn.native == native &&
+                      jn.nlocs == st->imm_nlocs && !__builtin_memcmp(jn.locs, st->imm_locs, jn.nlocs) &&
+                      (jn.n + used) * stride <= kMaxJoinedBytes;
+    if (!join) glsl_imm_flush();
+    const size_t old_idx = jn.idx.size();
+    bool ok = jn.v.append(st->imm.data(), size_t{used} * st->imm_nlocs * 4u);
+    if (!native) ok = ok && jn.idx.append(st->idx.data(), st->idx.size());
     st->imm.clear();
-    st->imm_edge.clear();
-    uint32_t w[2 + 4 * kMaxAttribs];
-    for (uint32_t i = 0; i < st->imm_nlocs; ++i) {
-        const uint32_t loc = st->imm_locs[i];
-        uint32_t v[6];
-        hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
-        v[1] = loc, v[2] = st->stream_h, v[3] = off + i * 16u, v[4] = stride, v[5] = 0;
-        emit(kKeyVb + loc, v, 6);
-        w[2 + i * 4] = loc, w[3 + i * 4] = loc, w[4 + i * 4] = static_cast<uint32_t>(abi::PipeFmt::kR32G32B32A32Float);
-        w[5 + i * 4] = 0;
+    if (!ok) {
+        jn.v.clear(), jn.idx.clear(), jn.n = 0, g.imm_pending = false;
+        return set_err(GL_OUT_OF_MEMORY);
     }
-    hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + st->imm_nlocs * 4);
-    w[1] = st->imm_nlocs;
-    emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + st->imm_nlocs * 4);
-    draw_range(st->imm_mode, n);
+    for (size_t i = old_idx; i < jn.idx.size(); ++i) jn.idx[i] += jn.n;
+    jn.prog = p, jn.prim = prim, jn.native = native, jn.nlocs = st->imm_nlocs, jn.n += used;
+    __builtin_memcpy(jn.locs, st->imm_locs, jn.nlocs);
+    g.imm_pending = jn.n != 0;
+    if (!list || edges) imm_draw(edges ? st->imm_edge.data() : nullptr);
+    st->imm_edge.clear();
+}
+
+void glsl_imm_flush() {
+    if (ctx().imm_pending) imm_draw(nullptr);
 }
 
 void glsl_vertex_attrib(GLuint index) {
@@ -2890,7 +2980,8 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
                      float y1) {
     GlContext& g = ctx();
     if (!g.glsl || !w || !h) return true;
-    S()->points = false;
+    glsl_imm_flush();
+    S()->points = 0;
     // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
     bool ff = (kind == PixDraw::kColor || kind == PixDraw::kBitmap) && !glsl_active();
     ProgObj* p = ff ? ff_resolve_program(kind == PixDraw::kColor ? 1u : 2u) : nullptr;
@@ -2903,7 +2994,8 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
         pix_uniform(*p, "ff_pix_fog", &g.raster_dist, 1);
         pix_uniform(*p, "ff_pix_col", g.raster_color, 4);
     } else {
-        ff = false, p = pix_program(kind == PixDraw::kRaw ? PixDraw::kColor : kind);
+        ff = false;
+        p = pix_program(kind == PixDraw::kRaw ? PixDraw::kColor : kind == PixDraw::kDepthDirect ? PixDraw::kDepth : kind);
     }
     if (!p) return false;
     flush_tris();
@@ -2937,8 +3029,10 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
         break;
     case PixDraw::kDepth:
     case PixDraw::kBitmap:
+    case PixDraw::kDepthDirect:
         if (!ff) pix_uniform(*p, "col", g.raster_color, 4);
-        emit_fragment_ops();
+        emit_fragment_ops(kind == PixDraw::kDepthDirect);
+        if (kind == PixDraw::kDepthDirect) pix_depth_state();
         pix_rect(*p, tex, x0, y0, x1, y1, z);
         break;
     case PixDraw::kStencil:
