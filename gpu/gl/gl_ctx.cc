@@ -5855,8 +5855,11 @@ void glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GL
         if (count[i] < 0) { set_err(GL_INVALID_VALUE); return; }
     }
     for (GLsizei i = 0; i < drawcount; ++i) {
-        if (count[i] > 0) glDrawArrays(mode, first[i], count[i]);
+        if (count[i] <= 0) continue;
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
+        glDrawArrays(mode, first[i], count[i]);
     }
+    set_draw_param(kDrawId, 0);
 }
 
 void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei drawcount) {
@@ -5866,8 +5869,11 @@ void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const v
     for (GLsizei i = 0; i < drawcount; ++i)
         if (count[i] < 0) return set_err(GL_INVALID_VALUE);
     for (GLsizei i = 0; i < drawcount; ++i) {
-        if (count[i] > 0) glDrawElements(mode, count[i], type, indices[i]);
+        if (count[i] <= 0) continue;
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
+        glDrawElements(mode, count[i], type, indices[i]);
     }
+    set_draw_param(kDrawId, 0);
 }
 
 void glPointParameterf(GLenum pname, GLfloat param) {

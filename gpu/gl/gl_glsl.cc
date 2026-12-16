@@ -86,6 +86,7 @@ struct ProgObj {
     uint64_t sg_seen[kSgCount] = {}; // state generations the built-in uniforms and ARB parameters were updated for
     uint32_t sg_stale = kSgAll;      // groups to update regardless of sg_seen (constants replaced)
     bool separable = false, retrievable = false; // glProgramParameteri, used by the next link
+    uint32_t draw_param[3] = {};             // uniform of each DrawParam + 1, 0 if unused
     uint32_t pipe_refs = 0;                  // stages of pipeline objects using the program
     ProgObj* join_src[sl::kLinkStages] = {}; // programs this one joins
     uint32_t join_gen[sl::kLinkStages] = {}; // their cb_gen the constants were copied at
@@ -1019,7 +1020,20 @@ uint32_t load_uniform(const ProgObj& p, const sl::Uniform& u, uint32_t i) {
     return 0u;
 }
 
+// Registers built-in uniform i of the program for its updates
+bool add_builtin(ProgObj& p, uint32_t i) {
+    const char* nm = p.prg.str(p.prg.uniforms[i].name);
+    if (p.prg.uniforms[i].draw_param) {
+        p.draw_param[nm[3] == 'D' ? kDrawId : nm[7] == 'V' ? kBaseVertex : kBaseInstance] = i + 1u; // gl_DrawID, gl_BaseVertex, gl_BaseInstance
+        return true;
+    }
+    BuiltinRef b{i, 0, 0};
+    return !parse_builtin(nm, b.kind, b.index) || p.builtins.push(b);
+}
+
 void update_builtins(ProgObj& p) {
+    for (uint32_t k = 0; k < 3; ++k)
+        if (p.draw_param[k]) store_uniform(p, p.prg.uniforms[p.draw_param[k] - 1u], 0, ctx().draw_param[k]);
     // Only uniforms reading a state group changed since the last update; generations are read first
     const GlContext& g = ctx();
     uint32_t changed = p.sg_stale;
@@ -1398,10 +1412,10 @@ void link_program(ProgObj& p) {
     p.block_bind.clear();
     p.block_bind.resize(p.prg.blocks.size());
     p.builtins.clear();
+    for (uint32_t& d : p.draw_param) d = 0u;
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
-        BuiltinRef b{i, 0, 0};
-        if (u.builtin && parse_builtin(p.prg.str(u.name), b.kind, b.index)) p.builtins.push(b);
+        if (u.builtin) add_builtin(p, i);
         for (uint32_t k = 0; u.binding != sl::kNoSlot && k < u.array && u.sampler + k < p.units.size(); ++k)
             p.units[u.sampler + k] = static_cast<uint8_t>(u.binding + k);
     }
@@ -3178,6 +3192,7 @@ bool glsl_init() {
     o.texture_ms = tex_ms_ok();
     o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
     o.max_uniform_bindings = kMaxUboBindings, o.separate = true;
+    o.draw_parameters = (caps.features & abi::kPipeFeatInstancing) && tex_buffer_ok();
     o.max_xfb_buffers = xfb_ok() ? sl::kMaxCaptureBuffers : 0u, o.max_xfb_components = max_cap_comps();
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
@@ -3322,11 +3337,7 @@ ProgObj* join_build(ProgObj* const (&src)[sl::kLinkStages]) {
         ok = ok && p->cb[s].append(src[s]->cb[s].data(), src[s]->cb[s].size());
     }
     ok = ok && sl::join(in, p->prg) && p->units.resize(p->prg.samplers.size()) && p->block_bind.resize(p->prg.blocks.size());
-    for (uint32_t i = 0; ok && i < p->prg.uniforms.size(); ++i) {
-        const sl::Uniform& u = p->prg.uniforms[i];
-        BuiltinRef b{i, 0, 0};
-        if (u.builtin && parse_builtin(p->prg.str(u.name), b.kind, b.index)) ok = p->builtins.push(b);
-    }
+    for (uint32_t i = 0; ok && i < p->prg.uniforms.size(); ++i) ok = !p->prg.uniforms[i].builtin || add_builtin(*p, i);
     if (ok && p->prg.has_gs) ok = (p->gs_id = create_vertex_shader(p->prg.gs, true)) != 0;
     if (ok) {
         p->vs_id = create_vertex_shader(p->prg.vs, !p->prg.has_gs), p->fs_id = create_pipe_shader(p->prg.fs);
@@ -3422,6 +3433,12 @@ const char* glsl_pipeline_invalid(const GLuint (&name)[sl::kLinkStages]) {
         if (units_clash(*p)) bad = "error: samplers of different types use the same texture image unit";
     }
     return bad;
+}
+
+void set_draw_param(DrawParam k, uint32_t v) {
+    if (ctx().in_begin || gl_compile([=] { set_draw_param(k, v); }) || ctx().draw_param[k] == v) return;
+    glsl_imm_flush();
+    ctx().draw_param[k] = v;
 }
 
 bool glsl_active() {
@@ -3904,8 +3921,7 @@ bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t&
         const sl::Uniform& u = p.prg.uniforms[i];
         const char* un = p.prg.str(u.name);
         if (u.builtin) {
-            BuiltinRef b{i, 0, 0};
-            if (parse_builtin(un, b.kind, b.index)) p.builtins.push(b);
+            add_builtin(p, i);
         } else if ((u.type == sl::GlType::kSampler1D || u.type == sl::GlType::kSampler2D ||
                     u.type == sl::GlType::kSampler3D || u.type == sl::GlType::kSamplerCube ||
                     u.type == sl::GlType::kSampler2DRect) &&

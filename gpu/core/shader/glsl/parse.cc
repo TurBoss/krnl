@@ -1131,6 +1131,10 @@ uint32_t Parser::primary() {
             error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced'");
             return err_node(t);
         }
+        if (sh.syms[e->id].bi == Bi::kDrawParam && !ext[kExtDrawParams]) {
+            error(t, "draw parameters require '#extension GL_ARB_shader_draw_parameters'");
+            return err_node(t);
+        }
         return sym_ref(e->id, t);
     }
     default:

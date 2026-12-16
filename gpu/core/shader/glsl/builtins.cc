@@ -433,6 +433,9 @@ constexpr BiVar kBiVars[] = {
     {"gl_InstanceIDARB", Bi::kInstanceId, 1, 0, true},
     {"gl_InstanceID", Bi::kInstanceId, 1, 0, true}, // ARB_draw_instanced allows both names
     {"gl_VertexID", Bi::kVertexId, 1, 0, true},
+    {"gl_BaseVertexARB", Bi::kDrawParam, 1, 0, true},
+    {"gl_BaseInstanceARB", Bi::kDrawParam, 1, 0, true},
+    {"gl_DrawIDARB", Bi::kDrawParam, 1, 0, true},
     {"gl_ClipDistance", Bi::kClipDistance, 5, 0, false},
     {"gl_ClipDistance", Bi::kClipDistance, 2, 0, true},
     {"gl_PrimitiveIDIn", Bi::kPrimitiveIdIn, 4, 0, true},
@@ -543,7 +546,7 @@ Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly
     const uint8_t st = sh.stage == Stage::kVertex ? 1 : sh.stage == Stage::kFragment ? 2 : 4;
     for (const BiVar& v : kBiVars)
         if ((v.stage & st) && str_eq(v.name, name)) {
-            loc = v.loc, readonly = v.ro;
+            loc = v.bi == Bi::kDrawParam ? kNone : v.loc, readonly = v.ro;
             return v.bi;
         }
     loc = kNone, readonly = false;
@@ -633,6 +636,7 @@ void prelude_text(const Shader& sh, Str& s) {
                  "varying vec4 gl_BackSecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         }
         s << "int gl_InstanceIDARB;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
+        if (o.draw_parameters && sh.v140()) s << "uniform int gl_BaseVertexARB, gl_BaseInstanceARB, gl_DrawIDARB;\n";
         if (v13) s << "int gl_VertexID;\nvarying float gl_ClipDistance[];\n";
     } else {
         s << "vec4 gl_FragCoord;\nbool gl_FrontFacing;\nvec4 gl_FragColor;\nvec4 gl_FragData[gl_MaxDrawBuffers];\n"

@@ -481,7 +481,7 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
     un.array = cnt, un.is_array = t.arr();
     un.cols = e.cols, un.rows = e.rows;
     un.stages = u.stages;
-    un.builtin = (sh.syms[u.sym[o]].flags & kSymBuiltin) != 0;
+    un.builtin = (sh.syms[u.sym[o]].flags & kSymBuiltin) != 0, un.draw_param = sh.syms[u.sym[o]].bi == Bi::kDrawParam;
     un.has_init = u.init_sh != nullptr;
     if (next_loc != kNone) un.location = next_loc, next_loc += cnt;
     if (top && e.base == Base::kSampler) un.binding = explicit_binding(name.c_str());
@@ -618,7 +618,7 @@ void Linker::list_active() {
     uint32_t n = 0;
     for (uint32_t pass = 0; pass < 2; ++pass) {
         for (uint32_t i = 0; i < all.size(); ++i)
-            if ((all[i].stages & own) ? !pass : pass) p.uniforms[at[i] = n++] = all[i];
+            if (((all[i].stages & own) && !all[i].draw_param) ? !pass : pass) p.uniforms[at[i] = n++] = all[i];
         if (!pass) p.active_uniforms = n;
     }
     for (SamplerUnit& s : p.samplers) s.uniform = at[s.uniform];
@@ -1155,7 +1155,7 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
         const Symbol& s = vs.syms[i];
         if (!(use[0][i].flags & kSymUsed)) continue;
         if (s.bi == Bi::kAttrib) take(i, s.loc, 1);
-        if (s.bi != Bi::kVertexId && s.bi != Bi::kInstanceId) continue;
+        if (s.bi != Bi::kVertexId && s.bi != Bi::kInstanceId && s.bi != Bi::kDrawParam) continue;
         Attribute a; // active without a location (GL 3.2 section 2.11.3)
         a.name = add_str(vs.names.str(s.name)), a.type = gl_type(s.type), a.locs = 0, a.builtin = true;
         p.attribs.push(a);

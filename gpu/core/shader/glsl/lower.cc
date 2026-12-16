@@ -1991,7 +1991,7 @@ void Lower::prologue() {
             continue;
         }
         const bool frag_out = s.qual == Qual::kFragOut && s.bi == Bi::kNone;
-        const bool special = s.bi != Bi::kNone && s.bi != Bi::kState && s.bi != Bi::kAttrib && s.bi != Bi::kClipVertex;
+        const bool special = s.bi != Bi::kNone && s.bi != Bi::kState && s.bi != Bi::kDrawParam && s.bi != Bi::kAttrib && s.bi != Bi::kClipVertex;
         if (!user_var && !frag_out && !special) continue;
         if (user_var && links[i].slot == kNone) {
             if (!vs) {

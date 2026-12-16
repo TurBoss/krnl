@@ -24,14 +24,14 @@ bool poll(GLsync s, GlSync& o) {
 
 // Adds v to the indices of the draws in its scope
 struct BaseVertex {
-    explicit BaseVertex(GLint v) { ctx().base_vertex = v; }
-    ~BaseVertex() { ctx().base_vertex = 0; }
+    explicit BaseVertex(GLint v) { ctx().base_vertex = v, set_draw_param(kBaseVertex, static_cast<uint32_t>(v)); }
+    ~BaseVertex() { ctx().base_vertex = 0, set_draw_param(kBaseVertex, 0); }
     BaseVertex(const BaseVertex&) = delete;
     BaseVertex& operator=(const BaseVertex&) = delete;
 };
 struct BaseInstance {
-    explicit BaseInstance(GLuint v) { ctx().base_instance = v; }
-    ~BaseInstance() { ctx().base_instance = 0; }
+    explicit BaseInstance(GLuint v) { ctx().base_instance = v, set_draw_param(kBaseInstance, v); }
+    ~BaseInstance() { ctx().base_instance = 0, set_draw_param(kBaseInstance, 0); }
     BaseInstance(const BaseInstance&) = delete;
     BaseInstance& operator=(const BaseInstance&) = delete;
 };
@@ -62,9 +62,11 @@ void arrays_indirect(GLenum mode, const GLvoid* indirect, GLsizei draws, GLsizei
     for (GLsizei i = 0; p && i < draws; ++i, p += step) {
         uint32_t c[4]; // count, instances, first, base instance
         __builtin_memcpy(c, p, sizeof c);
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
         if (c[0] && c[1])
             glDrawArraysInstancedBaseInstance(mode, static_cast<GLint>(c[2]), static_cast<GLsizei>(c[0]), static_cast<GLsizei>(c[1]), c[3]);
     }
+    set_draw_param(kDrawId, 0);
 }
 
 void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei draws, GLsizei stride) {
@@ -78,10 +80,12 @@ void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei
     for (GLsizei i = 0; p && i < draws; ++i, p += step) {
         uint32_t c[5]; // count, instances, first index, base vertex, base instance
         __builtin_memcpy(c, p, sizeof c);
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
         if (c[0] && c[1])
             glDrawElementsInstancedBaseVertexBaseInstance(mode, static_cast<GLsizei>(c[0]), type, reinterpret_cast<const GLvoid*>(c[2] * size),
                                                           static_cast<GLsizei>(c[1]), static_cast<GLint>(c[3]), c[4]);
     }
+    set_draw_param(kDrawId, 0);
 }
 
 } // namespace
@@ -229,8 +233,12 @@ void glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum typ
     if (!count || !indices || !base) return;
     for (GLsizei i = 0; i < draws; ++i)
         if (count[i] < 0) return set_err(GL_INVALID_VALUE);
-    for (GLsizei i = 0; i < draws; ++i)
-        if (count[i]) glDrawElementsBaseVertex(mode, count[i], type, indices[i], base[i]);
+    for (GLsizei i = 0; i < draws; ++i) {
+        if (!count[i]) continue;
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
+        glDrawElementsBaseVertex(mode, count[i], type, indices[i], base[i]);
+    }
+    set_draw_param(kDrawId, 0);
 }
 
 } // extern "C"

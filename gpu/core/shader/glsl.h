@@ -204,6 +204,7 @@ struct Uniform {
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
     uint32_t location = kNoSlot; // first index into Program::locations, none for built-ins and block members
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
+    bool draw_param = false;    // gl_BaseVertexARB, gl_BaseInstanceARB or gl_DrawIDARB, an attribute to applications
     bool has_init = false;      // 1.20 initializer stored in Program::defaults
     uint32_t binding = kNoSlot; // layout(binding) of a sampler: texture unit of the first element
     uint8_t stages = 0;
@@ -233,7 +234,7 @@ struct Attribute {
     GlType type = GlType::kNone;
     uint8_t location = 0, locs = 1; // locs consecutive locations (matrix columns, array elements)
     uint8_t array = 1;              // elements of an array (GLSL 1.50)
-    bool builtin = false;           // locs 0: gl_VertexID or gl_InstanceID, without a location
+    bool builtin = false;           // locs 0: gl_VertexID, gl_InstanceID or a draw parameter, without a location
     bool is_array = false;
 };
 
@@ -301,7 +302,7 @@ struct Program {
     bool has_gs = false;
     Vec<char> strings;           // NUL-terminated names referenced by offset
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
-    uint32_t active_uniforms = 0; // those before it; the rest belong to fixed-function stand-ins only
+    uint32_t active_uniforms = 0; // those before it; the rest belong to fixed-function stand-ins only or are draw parameters
     Vec<UniformLoc> locations;
     Vec<UniformBlock> blocks;
     Vec<SamplerUnit> samplers;   // indexed by sampler index

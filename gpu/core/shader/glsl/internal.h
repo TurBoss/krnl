@@ -89,6 +89,7 @@ enum class Bi : uint8_t {
     kInstanceId,             // GL_ARB_draw_instanced
     kVertexId, kClipDistance, // GLSL 1.30
     kPrimitiveIdIn, kPrimitiveId, kLayer, // GLSL 1.50
+    kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
 };
 
 namespace detail {
