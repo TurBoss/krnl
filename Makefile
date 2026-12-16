@@ -879,7 +879,7 @@ $(USER_DIR)/smttest.elf: user/smttest/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/smttest/main.cc -o $(USER_DIR)/smttest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smttest.o $(LIBC_LIB)
 
-$(USER_DIR)/tasktest.elf: user/tasktest/main.cc user/common/stop.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/tasktest.elf: user/tasktest/main.cc include/abi/pci.h user/common/pci_client.h user/common/stop.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/tasktest/main.cc -o $(USER_DIR)/tasktest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)
@@ -1321,7 +1321,7 @@ INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/
 GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
 GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
-	include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
+	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt rcs render_state render_compute layout $(INTEL_RENDER)
 XE_EU_SRCS := gen encode flow msg swsb isel stage geom geom60 compute opt sched ra spill legalize cg
@@ -1330,7 +1330,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
 	gpu/drivers/intel-xe/display.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/common/mode.h \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
-	$(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -1402,7 +1402,7 @@ $(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc $(FB_DRV_H) user/common/rin
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) $(ABI_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

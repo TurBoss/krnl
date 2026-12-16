@@ -2560,12 +2560,22 @@ bool env_change(abi::IoRing& ring, const char* name, size_t name_len, const char
              rc == 0 ? "[sh] smt_place OK\n" : rc == 3 ? "[sh] smt_place n/a\n" : "[sh] smt_place FAIL\n");
 }
 
+// Runs a test program without rights, then with those of the shell and the argument "super".
+int32_t spawn_plain_and_super(abi::IoRing& ring, const char* mod, uint32_t len, const char* args, size_t args_len) {
+    int32_t rc = 0;
+    for (uint32_t super = 0; super < 2; ++super) {
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, super ? abi::kCapSuper | abi::kCapSpawn : 0u, reinterpret_cast<uintptr_t>(mod), len,
+                                    super ? static_cast<uint32_t>(abi::kSpawnArgv) : 0u, 268);
+        if (super) sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = args_len;
+        const int32_t tid = usr::ring_call(ring, sp);
+        rc |= (tid >= 0) ? wait_retry(ring, tid) : -1;
+    }
+    return rc;
+}
+
 [[gnu::noinline]] void run_tasktest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
-    static constexpr char kMod[] = "tasktest";
-    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                           reinterpret_cast<uintptr_t>(kMod),
-                                                           sizeof(kMod) - 1, 0, 268));
-    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    static constexpr char kMod[] = "tasktest", kArgs[] = "tasktest\0super";
+    const int32_t rc = spawn_plain_and_super(ring, kMod, sizeof(kMod) - 1, kArgs, sizeof(kArgs));
     sh_print(ring, cons_fd, shm_id, shm_buf,
              rc == 0 ? "[sh] many_tasks OK\n" : "[sh] many_tasks FAIL\n");
 }
@@ -2593,16 +2603,7 @@ bool env_change(abi::IoRing& ring, const char* name, size_t name_len, const char
 // Without rights it debugs its own children, with those of the shell also services.
 [[gnu::noinline]] void run_debugtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "debugtest", kArgs[] = "debugtest\0super";
-    static constexpr bool kRounds[] = {false, true};
-    int32_t rc = 0;
-    for (const bool super : kRounds) {
-        const uint32_t caps = super ? abi::kCapSuper | abi::kCapSpawn : 0u;
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, caps, reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1,
-                                    super ? static_cast<uint32_t>(abi::kSpawnArgv) : 0u, 268);
-        if (super) sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sp.aux[1] = sizeof(kArgs);
-        const int32_t tid = usr::ring_call(ring, sp);
-        rc |= (tid >= 0) ? wait_retry(ring, tid) : -1;
-    }
+    const int32_t rc = spawn_plain_and_super(ring, kMod, sizeof(kMod) - 1, kArgs, sizeof(kArgs));
     sh_print(ring, cons_fd, shm_id, shm_buf, rc == 0 ? "[sh] debug OK\n" : "[sh] debug FAIL\n");
 }
 
@@ -4017,69 +4018,60 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
     bool has_spare_ahci = false;
     bool has_bochs_bdf = false;
     bool has_vinput_bdf = false;
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (fd >= 0) {
-        scratch[0] = '\0';
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, kScratchLen, 0, 89);
-        rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = shm_id;
-        rd.offset = kScratchOff;
-        const int32_t n = usr::ring_call(ring, rd);
-        usr::close(ring, fd);
-        if (n > 0) {
-            ok = true;
-            const uint32_t ulen = (static_cast<uint32_t>(n) < kScratchLen) ? static_cast<uint32_t>(n) : kScratchLen;
-            scratch[ulen] = '\0';
-            if (!(scratch[0] == 'n' && scratch[1] == 'o' && scratch[2] == 'n' && scratch[3] == 'e')) {
-                auto h2 = [](const char* p) -> uint8_t {
-                    auto d = [](char c) -> uint8_t {
-                        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
-                        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
-                        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
-                        return 0;
-                    };
-                    return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
+    usr::Vec<char> rows;
+    if (usr::read_all(ring, "/dev/pci", rows) && rows.size() > 1) {
+        ok = true;
+        const char* const pci = rows.data();
+        const auto ulen = static_cast<uint32_t>(rows.size() - 1); // without the NUL
+        if (!(pci[0] == 'n' && pci[1] == 'o' && pci[2] == 'n' && pci[3] == 'e')) {
+            auto h2 = [](const char* p) -> uint8_t {
+                auto d = [](char c) -> uint8_t {
+                    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
+                    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
+                    return 0;
                 };
-                if (ulen >= 7 && scratch[2] == ':' && scratch[5] == '.') {
-                    for (size_t k = 0; k < 7; ++k) first_bdf_str[k] = scratch[k];
-                    first_bdf_str[7] = '\0';
-                    first_bdf = abi::pci_encode_bdf(h2(scratch), h2(scratch + 3),
-                                                    static_cast<uint8_t>(scratch[6] - '0'));
-                    has_first_bdf = true;
+                return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
+            };
+            if (ulen >= 7 && pci[2] == ':' && pci[5] == '.') {
+                for (size_t k = 0; k < 7; ++k) first_bdf_str[k] = pci[k];
+                first_bdf_str[7] = '\0';
+                first_bdf = abi::pci_encode_bdf(h2(pci), h2(pci + 3),
+                                                static_cast<uint8_t>(pci[6] - '0'));
+                has_first_bdf = true;
+            }
+            for (uint32_t i = 0; i < ulen; ++i) {
+                if (pci[i] == '\n') ++devs;
+            }
+            // Detect Intel e1000 (8086:100e) BDF for standalone isolated driver spawn test.
+            for (uint32_t i = 0; i + 17 <= ulen; ) {
+                uint32_t eol = i;
+                while (eol < ulen && pci[eol] != '\n') ++eol;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '8' && pci[i + 9] == '0' && pci[i + 10] == '8' &&
+                    pci[i + 11] == '6' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '0' && pci[i + 15] == '0' && pci[i + 16] == 'e') {
+                    has_spare_e1000 |= usr::pci_driver_is(pci + i, eol - i, "none");
                 }
-                for (uint32_t i = 0; i < ulen; ++i) {
-                    if (scratch[i] == '\n') ++devs;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '8' && pci[i + 9] == '0' && pci[i + 10] == '8' &&
+                    pci[i + 11] == '6' && pci[i + 12] == ':' && pci[i + 13] == '2' &&
+                    pci[i + 14] == '9' && pci[i + 15] == '2' && pci[i + 16] == '2') {
+                    has_spare_ahci |= usr::pci_driver_is(pci + i, eol - i, "none");
                 }
-                // Detect Intel e1000 (8086:100e) BDF for standalone isolated driver spawn test.
-                for (uint32_t i = 0; i + 17 <= ulen; ) {
-                    uint32_t eol = i;
-                    while (eol < ulen && scratch[eol] != '\n') ++eol;
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
-                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'e') {
-                        has_spare_e1000 |= usr::pci_driver_is(scratch + i, eol - i, "none");
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
-                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '2' &&
-                        scratch[i + 14] == '9' && scratch[i + 15] == '2' && scratch[i + 16] == '2') {
-                        has_spare_ahci |= usr::pci_driver_is(scratch + i, eol - i, "none");
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '1' && scratch[i + 9] == '2' && scratch[i + 10] == '3' &&
-                        scratch[i + 11] == '4' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '1' && scratch[i + 15] == '1' && scratch[i + 16] == '1') {
-                        has_bochs_bdf = true;
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '1' && scratch[i + 9] == 'a' && scratch[i + 10] == 'f' &&
-                        scratch[i + 11] == '4' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '0' && scratch[i + 15] == '5' && scratch[i + 16] == '2') {
-                        has_vinput_bdf = true;
-                    }
-                    i = (eol < ulen) ? (eol + 1) : ulen;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '1' && pci[i + 9] == '2' && pci[i + 10] == '3' &&
+                    pci[i + 11] == '4' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '1' && pci[i + 15] == '1' && pci[i + 16] == '1') {
+                    has_bochs_bdf = true;
                 }
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '1' && pci[i + 9] == 'a' && pci[i + 10] == 'f' &&
+                    pci[i + 11] == '4' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '0' && pci[i + 15] == '5' && pci[i + 16] == '2') {
+                    has_vinput_bdf = true;
+                }
+                i = (eol < ulen) ? (eol + 1) : ulen;
             }
         }
     }
