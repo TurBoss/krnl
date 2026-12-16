@@ -3609,6 +3609,49 @@ void glDeleteTextures(GLsizei n, const GLuint* textures) {
 }
 
 // A texture object takes the target of its first bind (GL 2.1 section 3.8.12).
+namespace {
+// Texture objects exist from their first bind (GL 2.1 section 3.8.12)
+GlTexture* named_tex(GlContext& g, GLuint id) {
+    GlTexture* t = id && id < kDefTex ? find_tex(g, id) : nullptr;
+    return t && t->allocated && t->target ? t : nullptr;
+}
+} // namespace
+
+GLboolean glIsTexture(GLuint texture) {
+    if (begin_reject()) return GL_FALSE;
+    return named_tex(ctx(), texture) ? GL_TRUE : GL_FALSE;
+}
+
+// All texture objects are resident: GL_TRUE leaves residences unchanged
+GLboolean glAreTexturesResident(GLsizei n, const GLuint* textures, GLboolean* residences) {
+    if (begin_reject()) return GL_FALSE;
+    if (n < 0) return set_err(GL_INVALID_VALUE), GL_FALSE;
+    (void)residences;
+    for (GLsizei i = 0; i < n; ++i)
+        if (!textures || !named_tex(ctx(), textures[i])) return set_err(GL_INVALID_VALUE), GL_FALSE;
+    return GL_TRUE;
+}
+
+void glPrioritizeTextures(GLsizei n, const GLuint* textures, const GLclampf* priorities) {
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (n && (!textures || !priorities)) return;
+    // Compiled with a copy of the names and priorities
+    const size_t un = static_cast<size_t>(n);
+    gpu::Vec<uint32_t> d;
+    if (!d.resize(un * 2u)) return set_err(GL_OUT_OF_MEMORY);
+    for (size_t i = 0; i < un; ++i) d[i] = textures[i], __builtin_memcpy(&d[un + i], &priorities[i], 4);
+    auto run = [un](const void* p) {
+        const auto* v = static_cast<const uint32_t*>(p);
+        for (size_t i = 0; i < un; ++i) {
+            float f;
+            __builtin_memcpy(&f, &v[un + i], 4);
+            if (GlTexture* t = named_tex(ctx(), v[i])) t->priority = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
+        }
+    };
+    if (gl_compile_data(un ? d.data() : nullptr, un * 8u, run)) return;
+    run(d.data());
+}
+
 void glBindTexture(GLenum target, GLuint texture) {
     const uint32_t k = tex_tgt(target);
     if (k == kTgtCount) return set_err(GL_INVALID_ENUM);
@@ -5995,6 +6038,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDrawPixels),
         GL_PROC(glCopyPixels),
         GL_PROC(glAccum),
+        GL_PROC(glIsTexture),
+        GL_PROC(glAreTexturesResident),
+        GL_PROC(glPrioritizeTextures),
         GL_PROC(glArrayElementEXT),
         GL_PROC(glDrawArraysEXT),
         GL_PROC(glGetPointervEXT),
