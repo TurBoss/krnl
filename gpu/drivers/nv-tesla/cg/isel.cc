@@ -1625,8 +1625,14 @@ void Isel::mem(const Inst& in) {
     }
     // sources first: relative temp array reads take $a1
     Val v[4] = {kZ, kZ, kZ, kZ};
-    for (uint8_t c = 0; c < 4; ++c)
-        if ((st || (atom && !c)) && (in.dst.mask & (1u << c))) v[c] = reg(src(in, 1, c), false);
+    for (uint8_t c = 0; c < 4; ++c) {
+        if (!(st || (atom && !c)) || !(in.dst.mask & (1u << c))) continue;
+        v[c] = reg(src(in, 1, c), false);
+        if (st && v[c].k == kZero) { // store data comes from the D field: $r63 there stored non-zero values (G86)
+            v[c] = vr(vnew());
+            emit(mov_imm(0, 0), v[c]);
+        }
+    }
     const Val cmp = atom && in.atom == AtomOp::kCmpXchg ? reg(src(in, 2, 0), false) : kZ;
     const Val a = reg(src(in, 0, 0), false), q = vr(vnew());
     emit(shift_imm(0, rf(a), 2, true, false), q, a);
