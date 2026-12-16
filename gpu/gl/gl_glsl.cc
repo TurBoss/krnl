@@ -1490,11 +1490,13 @@ uint32_t type_bytes(GLenum t) {
     }
 }
 
+uint32_t elem_bytes(GLint size, GLenum type) { return attr_packed(type) ? 4u : static_cast<uint32_t>(size) * type_bytes(type); }
+
 bool make_src(const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, Src& s) {
     GlContext& g = ctx();
     const bool bgra = size == GL_BGRA;
     if (bgra) size = 4;
-    s = {nullptr, 0, 0, size, type, norm, stride ? static_cast<uint32_t>(stride) : size * type_bytes(type)};
+    s = {nullptr, 0, 0, size, type, norm, stride ? static_cast<uint32_t>(stride) : elem_bytes(size, type)};
     s.bgra = bgra;
     if (vbo) {
         const GlBuffer* buf = find_buf(g, vbo);
@@ -1593,6 +1595,12 @@ void read_elem(const Src& s, const uint8_t* p, float* out) {
         __builtin_memcpy(out + c, &v, 4);
     }
     if (s.integer) return;
+    if (attr_packed(s.type)) {
+        uint32_t v;
+        __builtin_memcpy(&v, p, 4);
+        for (uint32_t c = 0; c < n; ++c) out[c] = packed_comp(v, s.type, s.bgra && c < 3u ? 2u - c : c, s.norm);
+        return;
+    }
     for (uint32_t c = 0; c < n; ++c) out[c] = read_comp(p + (s.bgra && c < 3u ? 2u - c : c) * tb, s.type, s.norm);
 }
 
@@ -2222,14 +2230,13 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             b.array = attr_source(b.loc, a.builtin, b.s, b.cur);
             if (!b.array) continue;
             b.lo = b.s.divisor ? 0u : lo, b.n = b.s.divisor ? (st->instances - 1u) / b.s.divisor + 1u : nverts;
-            const uint64_t end = uint64_t{b.s.stride} * (uint64_t{b.lo} + b.n - 1u) + uint64_t{b.s.size < 1 ? 1u : static_cast<uint32_t>(b.s.size)} *
-                                 type_bytes(b.s.type);
+            const uint64_t end = uint64_t{b.s.stride} * (uint64_t{b.lo} + b.n - 1u) + elem_bytes(b.s.size < 1 ? 1 : b.s.size, b.s.type);
             const GlBuffer* vb = b.s.vbo ? find_buf(g, b.s.vbo) : nullptr;
             if (b.s.size < 1 || b.s.size > 4 || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return false;
             b.fmt = direct_fmt(b.s);
             b.direct = b.s.vbo && b.fmt != abi::PipeFmt::kNone && !(b.s.off & 3u) && !(b.s.stride & 3u);
             // Streamed in the source format when the pipe fetches it, else converted to floats
-            const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type)
+            const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? elem_bytes(b.s.size, b.s.type)
                                                                : static_cast<uint32_t>(b.s.size) * 4u;
             if (!b.direct) stream_bytes += ((b.n + (b.s.divisor ? 0u : first)) * elem + 15u) & ~15u;
         }
@@ -2253,7 +2260,7 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             handle = mirror(b.s.vbo), off = b.s.off + (b.lo - pad) * b.s.stride, stride = b.s.stride;
             if (!handle) return false;
         } else if (fmt != abi::PipeFmt::kNone) {
-            const uint32_t elem = static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type);
+            const uint32_t elem = elem_bytes(b.s.size, b.s.type);
             glsl_buffer_sync(b.s.vbo);
             const uint8_t* src = b.s.cpu + size_t{b.lo} * b.s.stride;
             if (b.s.stride != elem || pad) {
@@ -5938,7 +5945,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
     if (begin_reject() || vao_missing()) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (ctx().core && pointer && !ctx().bound_vbo) return set_err(GL_INVALID_OPERATION);
-    if (!array_args(kArrAll | arr_type(GL_FIXED), 1, 4, true, size, type, stride, pointer)) return;
+    if (!array_args(kArrAll | kArrPacked | arr_type(GL_FIXED), 1, 4, true, size, type, stride, pointer)) return;
     if (size == GL_BGRA && !normalized) return set_err(GL_INVALID_OPERATION);
     GlContext::GlAttrib& a = ctx().attribs[index];
     a.size = size, a.type = type, a.normalized = normalized != GL_FALSE, a.stride = stride;
@@ -5987,7 +5994,7 @@ void glint::array_element(GLint i) {
         set4(v, 0.0f, 0.0f, 0.0f, 1.0f);
         if (!make_src(ptr, vbo, size, type, norm, stride, s) || s.size < 1 || s.size > 4) return false;
         s.integer = integer;
-        const size_t at = size_t{s.stride} * static_cast<size_t>(i), n = size_t{type_bytes(type)} * static_cast<size_t>(s.size);
+        const size_t at = size_t{s.stride} * static_cast<size_t>(i), n = elem_bytes(s.size, type);
         if (vbo) {
             const GlBuffer* buf = find_buf(g, vbo);
             if (s.off + at + n > buf->size) return false;

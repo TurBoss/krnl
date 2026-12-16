@@ -1493,6 +1493,10 @@ constexpr uint32_t arr_type(GLenum t) { return 1u << (t - GL_BYTE); }
 constexpr uint32_t kArrFloats = arr_type(GL_FLOAT) | arr_type(GL_DOUBLE) | arr_type(GL_HALF_FLOAT);
 constexpr uint32_t kArrCoord = kArrFloats | arr_type(GL_SHORT) | arr_type(GL_INT), kArrNormal = kArrCoord | arr_type(GL_BYTE);
 constexpr uint32_t kArrAll = kArrNormal | arr_type(GL_UNSIGNED_BYTE) | arr_type(GL_UNSIGNED_SHORT) | arr_type(GL_UNSIGNED_INT);
+// GL_ARB_vertex_type_2_10_10_10_rev: four components in one word
+constexpr uint32_t kArrPacked = 1u << 31;
+inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV; }
+float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
 void glsl_imm_begin(GLenum mode);
