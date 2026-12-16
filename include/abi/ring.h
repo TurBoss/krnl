@@ -70,7 +70,7 @@ enum class OpCode : uint8_t {
     kPoll      = 30, // waits for events of descriptors (addr = PollFd*, len = count) for op_flags ms, 0 = only looks,
                      // kPollForever = no limit -> ready count, kErrIntr: a signal was handled
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
-    kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
+    kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0; the caller may name itself
     kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0;
                        // no flags: no access, for demand-zero pages that were not touched yet
     kThreadSpawn = 34, // new thread of the process (addr = entry, aux[0] = stack_top, aux[1] = arg0, aux[2] = thread pointer;
@@ -260,6 +260,7 @@ struct StatInfo {
     uint32_t blocks; // 512-byte sectors allocated
 };
 
+// kPollHup of an open /proc/<pid>/status: the process has ended and kWait can collect it, or has done so.
 enum PollEvents : uint16_t {
     kPollIn   = 1u << 0,
     kPollOut  = 1u << 1,
@@ -278,6 +279,7 @@ struct PollFd {
 enum Signal : uint32_t {
     kSigHup  = 1,
     kSigInt  = 2,
+    kSigAbrt = 6,
     kSigKill = 9,
     kSigUsr1 = 10,
     kSigSegv = 11, // also stands for the other faults
