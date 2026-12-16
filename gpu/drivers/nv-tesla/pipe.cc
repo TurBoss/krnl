@@ -350,7 +350,8 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
 
 struct Rt {
     CSurf* cs = nullptr;
-    uint64_t col = 0;   // pitch colour target (VRAM), 0 for an unbound target or a native 3D slice
+    uint64_t col = 0;   // pitch colour target (VRAM), valid with has_col: VRAM 0 is the boot scanout
+    bool has_col = false;
     uint64_t blk = 0;   // block-linear colour target VA of a native 3D slice (pitch holds its width)
     uint32_t pitch = 0; // bytes
     uint32_t rt_fmt = 0, h = 0;
@@ -388,14 +389,14 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
             if (!r.blk) return false;
             continue;
         }
-        r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch;
+        r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch, r.has_col = true;
         const CSurf* cs = csurf_find(a, r.col, s.pitch / 4);
         t.block |= cs && (cs->active || cs->clean);
     }
     if (!t.block) return true;
     for (uint32_t i = 0; i < t.n; ++i) {
         const Rt& r = t.rt[i];
-        if (!r.col) continue;
+        if (!r.has_col) continue;
         const uint32_t px = r.pitch / 4;
         const CSurf* cs = csurf_find(a, r.col, px);
         if (cs && !cs->active && !cs->clean) cs = nullptr;
@@ -405,7 +406,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     // Acquiring may move or evict the copies of earlier targets
     for (uint32_t i = 0; i < t.n; ++i) {
         Rt& r = t.rt[i];
-        if (!r.col) continue;
+        if (!r.has_col) continue;
         if (!(r.cs = csurf_find(a, r.col, r.pitch / 4)) || !r.cs->active) return false;
         t.w = t.w < r.cs->w ? t.w : r.cs->w, t.h = t.h < r.cs->h ? t.h : r.cs->h;
     }
@@ -416,7 +417,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
 // nv50_fb_set_null_rt); one target emits as before multiple targets.
 void emit_targets(Pb& pb, const Targets& t) {
     bool any = false;
-    for (uint32_t i = 0; i < t.n; ++i) any |= t.rt[i].col || t.rt[i].blk;
+    for (uint32_t i = 0; i < t.n; ++i) any |= t.rt[i].has_col || t.rt[i].blk;
     if (any) {
         pb.mthd(k3d, mRtControl, (kRtControl1 & ~0xfu) | t.n);
         for (uint32_t i = 0; i < t.n; ++i) {
@@ -425,7 +426,7 @@ void emit_targets(Pb& pb, const Targets& t) {
             if (r.blk) {
                 pb.mthd(k3d, m, hi(r.blk), lo(r.blk), r.rt_fmt, 0, 0);
                 pb.mthd(k3d, mh, r.pitch, r.h);
-            } else if (!r.col) {
+            } else if (!r.has_col) {
                 pb.mthd(k3d, m, 0, 0, 0, 0, 0);
                 pb.mthd(k3d, mh, 64, 0);
             } else if (r.cs) {
@@ -457,7 +458,7 @@ void mark_used(Device& d, const Targets& t) {
         const Rt& r = t.rt[i];
         if (r.cs) {
             r.cs->last_use = next_seq(d);
-        } else if (r.col) { // pitch target drawn directly
+        } else if (r.has_col) { // pitch target drawn directly
             busy_add(d, r.col, uint64_t{r.pitch} * t.h, true);
             pad_dirty(d, r.col, uint64_t{r.pitch} * t.h);
         }
