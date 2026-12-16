@@ -735,8 +735,10 @@ struct GcnDev {
     struct SoPos {
         uint64_t start, end;
         GcnQSlot slot;
+        uint32_t use; // so_serial of the last draw into the range
     };
     gpu::Vec<SoPos> so_pos;
+    uint32_t     so_serial = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---

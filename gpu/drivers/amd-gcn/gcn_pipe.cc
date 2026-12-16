@@ -2829,17 +2829,21 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s);
 
 // The slot keeping the write position of a stream buffer range: the range's own when appending, else one
 // replacing those of overlapping ranges, which the draw starts over; the others return after an EOP fence
+// GL moves the range of every draw without a GS: the least recently drawn ranges beyond kSoPosKeep go, so
+// appending to them is refused
+constexpr uint32_t kSoPosKeep = 64u;
 bool so_position(GcnDev* d, uint64_t start, uint64_t end, bool append, uint64_t& off) {
     int64_t keep = -1;
+    const uint32_t use = ++d->so_serial;
     for (size_t i = 0; i < d->so_pos.size();) {
         GcnDev::SoPos& p = d->so_pos[i];
-        if (append && p.start == start) return off = p.slot.off, true;
+        if (append && p.start == start) return p.use = use, off = p.slot.off, true;
         if (append || !(p.start < end && start < p.end)) {
             ++i;
             continue;
         }
         if (keep < 0) {
-            p.start = start, p.end = end, keep = static_cast<int64_t>(i++);
+            p.start = start, p.end = end, p.use = use, keep = static_cast<int64_t>(i++);
             continue;
         }
         if (!d->qorphans.reserve(d->qorphans.size() + 1u) || !emit_fence(d, p.slot)) return no(d, "stream output position");
@@ -2848,7 +2852,16 @@ bool so_position(GcnDev* d, uint64_t start, uint64_t end, bool append, uint64_t&
     }
     if (keep >= 0) return off = d->so_pos[static_cast<size_t>(keep)].slot.off, true;
     if (append) return no(d, "stream output appended to nothing");
-    GcnDev::SoPos p{start, end, {}};
+    if (d->so_pos.size() >= kSoPosKeep) {
+        size_t old = 0;
+        for (size_t i = 1; i < d->so_pos.size(); ++i)
+            if (static_cast<int32_t>(d->so_pos[i].use - d->so_pos[old].use) < 0) old = i;
+        if (!d->qorphans.reserve(d->qorphans.size() + 1u) || !emit_fence(d, d->so_pos[old].slot))
+            return no(d, "stream output position");
+        (void)d->qorphans.push(d->so_pos[old].slot);
+        d->so_pos[old] = d->so_pos.back(), d->so_pos.pop();
+    }
+    GcnDev::SoPos p{start, end, {}, use};
     if (!d->so_pos.reserve(d->so_pos.size() + 1u) || !slot_alloc(d, p.slot)) return no(d, "stream output position");
     (void)d->so_pos.push(p);
     off = p.slot.off;

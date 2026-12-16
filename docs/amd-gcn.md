@@ -133,6 +133,9 @@ Legacy streamout of GFX6-8 as radeonsi does it (si_state_streamout.c, ac_nir_emi
 - **Write positions:** one query slot per buffer range, keyed by its start.
   - A non-appending draw reuses the slot of an overlapping range, and others overlapping it return
     after an EOP fence. Freed memory forgets its ranges.
+  - GL appends only for draws with a GS (pause / resume without one sends the moved range, not
+    append), so without a GS every draw is a new range: the least recently drawn beyond 64 go after
+    a fence, and appending to them is refused.
   - Refused by name: "stream output appended to nothing" when no draw wrote the range on the GPU
     (as intel does it), and "stream output buffers overlapping".
 - **Primitives:** the VGT writes points, lines and triangles (strips and fans decompose). Line loops,
