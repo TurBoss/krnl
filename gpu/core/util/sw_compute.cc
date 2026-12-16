@@ -105,7 +105,7 @@ uint8_t* texel(const ImgUnit& u, TexTarget tgt, const ip::Reg& c, uint32_t l) {
     const uint32_t x = c.v[0][l];
     uint32_t y = 0, z = 0;
     switch (tgt) {
-    case TexTarget::k1D: break;
+    case TexTarget::k1D: case TexTarget::kBuffer: break;
     case TexTarget::k1DArray: z = c.v[1][l]; break;
     case TexTarget::k2D: y = c.v[1][l]; break;
     default: y = c.v[1][l], z = c.v[2][l]; break;

@@ -96,7 +96,7 @@ bool sbuf_ok(const Module& m, const Inst& in) {
 
 bool image_target(TexTarget t) {
     return t == TexTarget::k1D || t == TexTarget::k2D || t == TexTarget::k3D || t == TexTarget::k1DArray ||
-           t == TexTarget::k2DArray;
+           t == TexTarget::k2DArray || t == TexTarget::kBuffer;
 }
 
 bool store_op(Op op) { return op == Op::kStG || op == Op::kStS || op == Op::kStImg; }
@@ -365,7 +365,8 @@ struct Lower {
         uint8_t n = 2;
         uint32_t st = c, sa, ta;
         switch (i.target) {
-        case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: case TexTarget::kShadow1DArray: n = 1; break;
+        case TexTarget::k1D: case TexTarget::kBuffer: case TexTarget::k1DArray: case TexTarget::kShadow1D:
+        case TexTarget::kShadow1DArray: n = 1; break;
         case TexTarget::k3D: n = 3; break;
         default: break;
         }
@@ -437,7 +438,8 @@ bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Mo
         // Coordinate components: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; cube maps never clamp
         uint8_t dims = 0;
         switch (i.target) {
-        case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: case TexTarget::kShadow1DArray: dims = 0x1; break;
+        case TexTarget::k1D: case TexTarget::kBuffer: case TexTarget::k1DArray: case TexTarget::kShadow1D:
+        case TexTarget::kShadow1DArray: dims = 0x1; break;
         case TexTarget::k3D: dims = 0x7; break;
         case TexTarget::kCube: case TexTarget::kCubeArray: case TexTarget::kShadowCube: case TexTarget::kShadowCubeArray: break;
         default: dims = 0x3; break;
@@ -511,7 +513,7 @@ bool validate(const Module& m, const char** err) {
     if (m.samplers.size() > kMaxUnits) return fail("too many samplers");
     for (size_t i = 0; i < m.samplers.size(); ++i) {
         const Sampler& s = m.samplers[i];
-        if (s.unit >= kMaxUnits || s.target > TexTarget::k2DMSArray || s.ret > TexRet::kUint)
+        if (s.unit >= kMaxUnits || s.target > TexTarget::kBuffer || s.ret > TexRet::kUint)
             return fail("bad sampler");
         for (size_t j = 0; j < i; ++j)
             if (m.samplers[j].unit == s.unit) return fail("duplicate sampler unit");
@@ -560,6 +562,8 @@ bool validate(const Module& m, const char** err) {
             return fail("shadow cube array sampled without its reference operand");
         if (oi.cls == OpClass::kTex && is_ms(in.target) && in.op != Op::kTxf && in.op != Op::kTxs)
             return fail("multisampled texture sampled with a filter");
+        if (oi.cls == OpClass::kTex && in.target == TexTarget::kBuffer && in.op != Op::kTxf && in.op != Op::kTxs)
+            return fail("texel buffer sampled with a filter");
         switch (in.op) {
         case Op::kIf: cf.push(1); break;
         case Op::kElse:
