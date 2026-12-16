@@ -107,6 +107,11 @@ int64_t st_l_off(const LInst& in) {
     if (in.kind != Kind::kNormal || (in.bits & ~(Insn{0xffff} << 9)) != g80::st_l(0, 0)) return -1;
     return (lo(in.bits) >> 9) & 0xffff;
 }
+// "ld b32 $r l[off]" without predicate or address register: off, else -1
+int64_t ld_l_off(const LInst& in) {
+    if (in.kind != Kind::kNormal || (in.bits & ~(Insn{0xffff} << 9)) != g80::ld_l(0, 0)) return -1;
+    return (lo(in.bits) >> 9) & 0xffff;
+}
 // Any l[] access: its byte range [a, b), the whole space for addressed ones; false for others
 bool l_range(const LInst& in, uint32_t& a, uint32_t& b) {
     const uint32_t l = lo(in.bits), h = hi(in.bits);
@@ -263,6 +268,83 @@ const char* vector_stores(Lir& L) {
             started[in.slot[0].v - first_tuple] = 1, in.partial = false;
     L.code = static_cast<Vec<LInst>&&>(out);
     return nullptr;
+}
+
+// Loads of 4 (2) words from l[16k] (l[8k]) in one block become one b128 (b64) load into a register tuple at the first
+// of them, the values read as its components (Mesa nv50 MemoryOpt::combineLd)
+const char* vector_loads(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    const size_t nv = L.vregs.size(), n = L.code.size();
+    Vec<uint32_t> ndef;
+    Vec<uint8_t> pinned; // implicit uses name whole vregs
+    if (!ndef.resize(nv) || !pinned.resize(nv)) return "out of memory";
+    for (size_t v = 0; v < nv; ++v) ndef[v] = 0, pinned[v] = 0;
+    for (const LInst& in : L.code) for_defs(in, [&](uint32_t v) { ++ndef[v]; });
+    for (const uint32_t v : L.imp) pinned[v] = 1;
+    Vec<uint8_t> act; // 0 kept, 1 merged away, 2 the first member: the group's load goes here
+    Vec<Ref> ren;     // per vreg: its tuple component, v kNoV if none
+    struct Group {
+        uint32_t base, tuple;
+        uint8_t words;
+    };
+    Vec<Group> grp;
+    Vec<uint32_t> gidx;
+    if (!act.resize(n) || !gidx.resize(n) || !ren.resize(nv)) return "out of memory";
+    for (uint8_t& a : act) a = 0;
+    for (Ref& r : ren) r = Ref{};
+    auto loadable = [&](const LInst& in) {
+        const Ref r = in.slot[0];
+        return r.v != kNoV && !r.sub && !r.half && L.vregs[r.v].size == 1 && L.vregs[r.v].fixed < 0 && ndef[r.v] == 1 &&
+               !pinned[r.v];
+    };
+    for (size_t b = 0; b < lv.nb; ++b) {
+        const uint32_t end = lv.bstart[b + 1];
+        for (uint32_t i = lv.bstart[b]; i < end; ++i) {
+            const int64_t off = ld_l_off(L.code[i]);
+            if (off < 0 || act[i] || !loadable(L.code[i])) continue;
+            for (uint8_t words = 4; words >= 2; words = static_cast<uint8_t>(words / 2)) {
+                const uint32_t base = static_cast<uint32_t>(off) & ~(4u * words - 1);
+                uint32_t mem[4] = {};
+                uint8_t have = 0;
+                // members while nothing writes the group's bytes (other loads of them may stay)
+                for (uint32_t j = i; j < end && have != (1u << words) - 1; ++j) {
+                    uint32_t a0, a1;
+                    if (!l_range(L.code[j], a0, a1) || a1 <= base || a0 >= base + 4 * words) continue;
+                    const int64_t o = ld_l_off(L.code[j]);
+                    if (o < 0) {
+                        if ((hi(L.code[j].bits) >> 29) == 3) break; // a store
+                        continue;
+                    }
+                    const uint32_t w = static_cast<uint32_t>(o - base) / 4;
+                    if (act[j] || ((have >> w) & 1) || !loadable(L.code[j])) continue;
+                    mem[w] = j, have |= static_cast<uint8_t>(1u << w);
+                }
+                if (have != (1u << words) - 1) continue;
+                const uint32_t t = L.vreg(words);
+                for (uint8_t k = 0; k < words; ++k) act[mem[k]] = 1, ren[L.code[mem[k]].slot[0].v] = Ref{t, k, 0};
+                act[i] = 2, gidx[i] = static_cast<uint32_t>(grp.size());
+                if (!grp.push(Group{base, t, words}) || L.vregs.failed()) return "out of memory";
+                break;
+            }
+        }
+    }
+    if (grp.empty()) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (act[i] == 1) continue;
+        LInst in = L.code[i];
+        if (act[i] == 2) {
+            const Group& g = grp[gidx[i]];
+            in.bits = (g80::ld_l(0, g.base) & ~(Insn{7} << 53)) | Insn{g.words == 4 ? 5u : 4u} << 53; // b128 / b64
+            in.slot[0] = Ref{g.tuple, 0, 0};
+        } else {
+            for (Ref& r : in.slot)
+                if (r.v != kNoV && r.v < nv && ren[r.v].v != kNoV) r = Ref{ren[r.v].v, static_cast<uint8_t>(ren[r.v].sub + r.sub), r.half};
+        }
+        L.code[w++] = in;
+    }
+    return L.code.resize(w) ? nullptr : "out of memory";
 }
 
 // "set $r cc a b; set $c # ne u32 $r 0" with $r dead after the test becomes "set $c # cc a b": the set results
