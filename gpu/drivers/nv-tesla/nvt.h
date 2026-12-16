@@ -93,7 +93,8 @@ struct Vm {
 // Cached system memory the GPU reaches through kVmSysBase: readback without uncached BAR reads, and uploads the
 // CPU fills with wide stores for M2MF or 2D copies into VRAM (slots, so filling overlaps copying)
 // A separate report page, mapped after the data, holds the sequence the 3D engine writes once earlier PGRAPH work
-// is done. Upload slots grow by further DMA allocations while the GPU lags behind a burst of uploads.
+// is done. Upload slots grow by further DMA allocations while the GPU lags behind a burst of uploads. Copies take
+// the free slot used last, so they stay in few cache-warm slots while the GPU keeps up.
 struct Staging {
     static constexpr uint32_t kSlotBytes = 64u << 10, kChunkBytes = 256u << 10, kReportBytes = 4096;
     static constexpr uint64_t kShrinkNs = 2000000000ull; // grown allocations go back after this long without lag
@@ -106,10 +107,12 @@ struct Staging {
     struct Slot {
         volatile uint8_t* cpu;
         uint32_t off; // in the kVmSysBase window
-        uint32_t seq; // report sequence after the last copy out of the slot, 0 = free
+        uint32_t seq;      // report sequence after the last copy out of the slot, 0 = free
+        uint64_t used = 0; // use counter value of its last copy, 0 = never
     };
     gpu::Vec<Slot> slots;
-    uint32_t next_slot = 0;
+    uint32_t next_slot = 0; // the slot of the copy in progress
+    uint64_t uses = 0;
     uint32_t sys_end = 0;  // end of the mapped kVmSysBase window
     uint64_t burst = 0;    // bytes staged since an upload last found its slot free
     bool grow_off = false; // no further DMA memory or window
