@@ -282,6 +282,10 @@ static bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
     check(b.verts && b.verts % 3 == 0 && b.stride == 6 + 4 * b.units && b.units == (used ? 32u - __builtin_clz(used) : 0u), "batch shape %u %u %u", b.verts, b.stride, b.units);
     for (uint32_t i = 0; i < b.verts; ++i) {
         const fb::tnl::Vertex& v = b.vertex(i);
+        const P::Surface& to = st.color[0];
+        const float g = fb::tnl::kGuard + 0.01f;
+        if (b.fill && !(v.x >= -g && v.y >= -g && v.x <= static_cast<float>(to.width) + g && v.y <= static_cast<float>(to.height) + g))
+            return check(false, "vertex %g %g outside of the guard band", v.x, v.y);
         if (!std::isfinite(v.x) || !std::isfinite(v.y) || !(v.z >= 0 && v.z <= 1) || !(v.rhw > 0)) return check(false, "vertex %g %g %g %g", v.x, v.y, v.z, v.rhw);
         for (uint32_t u = 0; u < b.units; ++u)
             for (int k = 0; k < 4; ++k)
@@ -876,6 +880,8 @@ static Scene random_scene(Kind k) {
     s.rs.flags = (rnd(2) ? abi::kPipeRsFrontCcw : 0) | (one_in(3) ? abi::kPipeRsFlatShade : 0);
     auto whole = [](uint32_t a, uint32_t b) { return static_cast<float>(a + rnd(b - a)) + 0.25f; }; // edges off the pixel centres
     if (one_in(3)) s.vp = {whole(0, 20), whole(0, 20), whole(60, 100), whole(40, 70), 0, 1};
+    if ((k == Kind::kFill || k == Kind::kClip || k == Kind::kStyle) && one_in(4)) // far larger than the target
+        s.vp = {-whole(0, 9000), -whole(0, 9000), whole(3000, 12000), whole(3000, 12000), 0, 1};
     if (rnd(2)) s.vp.y += s.vp.h, s.vp.h = -s.vp.h;
     s.depth = rnd(2);
     const uint32_t n = s.prim == PipePrim::kPolygon ? 4 + rnd(4) : 12;

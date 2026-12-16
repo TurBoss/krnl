@@ -12,6 +12,8 @@ struct FbDev;
 
 namespace fb::tnl {
 
+constexpr float kGuard = 1024.0f; // pixels filled triangles reach beyond the target, points and lines by their size more
+
 // Framebuffer coordinates with y down, z in [0, 1]. Colours are 0xAARRGGBB. `spec` has the secondary colour, 0 unless it
 // is to be added after texturing, and in the top byte the fog factor, 255 for no fog.
 struct Vertex {
@@ -35,6 +37,7 @@ struct Batch {
     const float* data = nullptr;
     uint32_t stride = 0; // floats per vertex
     uint32_t verts = 0, units = 0;
+    bool fill = true; // of filled polygons, not of points and lines: the polygon stipple applies
     const Vertex& vertex(uint32_t i) const { return *reinterpret_cast<const Vertex*>(data + size_t{i} * stride); }
     const float* tex(uint32_t i, uint32_t unit) const {
         return data + size_t{i} * stride + sizeof(Vertex) / sizeof(float) + unit * 4u;

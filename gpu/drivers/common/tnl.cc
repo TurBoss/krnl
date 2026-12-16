@@ -79,6 +79,7 @@ struct Engine {
     uint32_t codes;            // clip planes in use
     bool lit, two_side, sum, need_eye, need_normal, half_z, sprites;
     float sx, cx, sy, cy, sz, cz, zunit;
+    float lim[4]; // x from, to, y from, to: the part of the view volume that is drawn, normalized
     float point_size, line_width;
     pipe::Mat4 mvp;
     float nm[9]; // columns
@@ -95,6 +96,7 @@ struct Engine {
     uint32_t next, scratch;
     gpu::Vec<float> out;
     uint32_t nout;
+    bool fill; // kind of the triangles in out
     uint32_t extra; // work beyond one unit per vertex
     bool ok;
 
@@ -119,6 +121,7 @@ struct Engine {
 
     bool flush();
     void store(float* o, const TV* v, uint32_t face, const TV* flat, float offset) const;
+    void kind(bool filled);
     float* append();
     TV* lerp(const TV* a, const TV* b, float t);
     void tri(uint32_t a, uint32_t b, uint32_t c, uint32_t edges, uint32_t prov);
@@ -228,6 +231,17 @@ bool Engine::setup() {
     const pipe::Viewport& vp = st->vp;
     sx = vp.w * 0.5f, cx = vp.x + sx, sy = vp.h * 0.5f, cy = vp.y + sy;
     sz = half_z ? vp.zfar - vp.znear : (vp.zfar - vp.znear) * 0.5f, cz = half_z ? vp.znear : (vp.zfar + vp.znear) * 0.5f;
+    const pipe::Surface& target = st->ncolor && st->color[0].valid() ? st->color[0] : st->zs;
+    const float size[2] = {static_cast<float>(target.width), static_cast<float>(target.height)};
+    for (uint32_t i = 0; i < 2; ++i) { // the hardware has a limited range of coordinates
+        const float s = i ? sy : sx, c = i ? cy : cx;
+        float lo = s != 0.0f ? (-kGuard - c) / s : -1.0f, hi = s != 0.0f ? (size[i] + kGuard - c) / s : 1.0f;
+        if (lo > hi) {
+            const float t = lo;
+            lo = hi, hi = t;
+        }
+        lim[2 * i] = fm::max(lo, -1.0f), lim[2 * i + 1] = fm::min(hi, 1.0f);
+    }
     // two steps, one can round to the same stored value
     zunit = st->zs.fmt == abi::PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f;
     point_size = st->rs.point_size, line_width = fm::max(fm::round_even(st->rs.line_width), 1.0f);
@@ -236,7 +250,7 @@ bool Engine::setup() {
     if ((flags & abi::kPipeRsPointSmooth) && !sprites) note("smooth points");
 
     for (uint64_t& k : key) k = kNoKey;
-    next = scratch = nout = extra = 0, ok = true;
+    next = scratch = nout = extra = 0, ok = fill = true;
     const size_t nv = size_t{kCache + kScratch} * vstride, no = size_t{kBatchVerts} * ostride;
     return (vtx.size() >= nv || vtx.resize(nv)) && (out.size() >= no || out.resize(no));
 }
@@ -388,10 +402,10 @@ float Engine::dist(const TV* v, uint32_t plane) const {
     switch (plane) {
     case 0: return half_z ? c[2] : c[2] + c[3];
     case 1: return c[3] - c[2];
-    case 2: return c[0] + c[3];
-    case 3: return c[3] - c[0];
-    case 4: return c[1] + c[3];
-    case 5: return c[3] - c[1];
+    case 2: return c[0] - lim[0] * c[3];
+    case 3: return lim[1] * c[3] - c[0];
+    case 4: return c[1] - lim[2] * c[3];
+    case 5: return lim[3] * c[3] - c[1];
     default: return dot4(v->eye, ff->clip[plane - kFrustum]);
     }
 }
@@ -399,9 +413,9 @@ float Engine::dist(const TV* v, uint32_t plane) const {
 void Engine::window(TV* v) const {
     const float w = v->clip[3] > 1e-20f ? v->clip[3] : 1e-20f, iw = 1.0f / w;
     // inside the frustum but for rounding; a NaN that clipping made of huge numbers ends at the lower bound
-    auto ndc = [iw](float c, float lo) { return c * iw > lo ? fm::min(c * iw, 1.0f) : lo; };
-    v->win[0] = cx + ndc(v->clip[0], -1.0f) * sx, v->win[1] = cy + ndc(v->clip[1], -1.0f) * sy;
-    v->win[2] = cz + ndc(v->clip[2], half_z ? 0.0f : -1.0f) * sz, v->win[3] = fm::max(iw, 1e-20f);
+    auto ndc = [iw](float c, float lo, float hi) { return c * iw > lo ? fm::min(c * iw, hi) : lo; };
+    v->win[0] = cx + ndc(v->clip[0], lim[0], lim[1]) * sx, v->win[1] = cy + ndc(v->clip[1], lim[2], lim[3]) * sy;
+    v->win[2] = cz + ndc(v->clip[2], half_z ? 0.0f : -1.0f, 1.0f) * sz, v->win[3] = fm::max(iw, 1e-20f);
 }
 
 void Engine::finish(TV* v) {
@@ -432,7 +446,7 @@ TV* Engine::get(uint32_t id, uint32_t (&pin)[3], uint32_t k) {
 
 bool Engine::flush() {
     if (nout && ok) {
-        const Batch b{out.data(), ostride, nout, units};
+        const Batch b{out.data(), ostride, nout, units, fill};
         ok = dev->draw_tris(dev, *st, b);
     }
     nout = 0;
@@ -450,6 +464,10 @@ void Engine::store(float* o, const TV* v, uint32_t face, const TV* flat, float o
     w.spec = unorm8(v->fog) << 24 | (sum ? unorm8(s[0]) << 16 | unorm8(s[1]) << 8 | unorm8(s[2]) : 0u);
     const float* t = tc(v);
     for (uint32_t i = 0; i < units * 4u; ++i) o[kHead + i] = fm::isfinite(t[i]) ? t[i] : 0.0f;
+}
+
+void Engine::kind(bool filled) {
+    if (fill != filled) flush(), fill = filled;
 }
 
 float* Engine::append() {
@@ -535,6 +553,7 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, const TV* prov
     }
     const bool flat = flags & abi::kPipeRsFlatShade;
     if (mode == abi::PipePolyMode::kFill) {
+        kind(true);
         for (uint32_t i = 1; i + 1 < n; ++i)
             for (uint32_t k = 0; k < 3; ++k) {
                 const TV* w = v[k ? i + k - 1 : 0];
@@ -574,6 +593,7 @@ void Engine::line_prim(uint32_t ia, uint32_t ib) {
 
 void Engine::quad(const float (&corner)[4][kMaxOut]) {
     constexpr uint8_t kOrder[6] = {0, 1, 2, 0, 2, 3};
+    kind(false);
     for (uint8_t k : kOrder) __builtin_memcpy(append(), corner[k], size_t{ostride} * 4u);
 }
 
