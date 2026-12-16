@@ -2415,7 +2415,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_RGBA_SIGNED_COMPONENTS_EXT: {
         if (!packed_float_ok()) return 0;
         const abi::PipeFmt f = g.dfb.fmts[0];
-        const bool sgn = g.bound_fbo && g.dfb.colors[0] && ((fmt_is_float(f) && f != abi::PipeFmt::kR11G11B10Float) || fmt_is_sint(f));
+        const bool sgn = g.bound_fbo && g.dfb.colors[0] && ((fmt_is_float(f) && f != abi::PipeFmt::kR11G11B10Float) || fmt_is_sint(f) || fmt_is_snorm(f));
         GLint bits[4] = {};
         if (sgn) color_bits(g.dfb.bases[0], g.dfb.fmts[0], bits);
         // Luminance counts as red, green and blue
@@ -3026,7 +3026,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     GLint bits[4];
     color_fmt_bits(fmt, bits);
     const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : fmt_is_sint(fmt) ? GL_INT : fmt_is_int(fmt) ? GL_UNSIGNED_INT
-                                           : ci && gpu::bc::is_signed(ci->fmt) ? GL_SIGNED_NORMALIZED : GL_UNSIGNED_NORMALIZED);
+                                           : fmt_is_snorm(fmt) || (ci && gpu::bc::is_signed(ci->fmt)) ? GL_SIGNED_NORMALIZED : GL_UNSIGNED_NORMALIZED);
     switch (pname) {
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;

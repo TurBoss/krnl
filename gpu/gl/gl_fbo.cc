@@ -21,7 +21,7 @@ uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt, uint32_t samples = 0)
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     r.width = w, r.height = h;
-    if (samples || fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_is_float(fmt) || fmt_is_int(fmt)) {
+    if (samples || fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_wide(fmt) || fmt_is_int(fmt)) {
         r.flags = abi::kGemFlagTexture, r.fmt = static_cast<uint32_t>(fmt), r.levels = r.depth = 1u, r.pitch = samples;
         r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     } else {
@@ -106,7 +106,9 @@ GLenum rb_base(GLenum f) {
     case GL_LUMINANCE16F_ARB: case GL_LUMINANCE32F_ARB: case GL_LUMINANCE_ALPHA16F_ARB: case GL_LUMINANCE_ALPHA32F_ARB:
     case GL_INTENSITY16F_ARB: case GL_INTENSITY32F_ARB: case GL_R16F: case GL_R32F: case GL_RG16F: case GL_RG32F:
     case GL_DEPTH_COMPONENT32F: case GL_DEPTH32F_STENCIL8: return base_internal_format(static_cast<GLint>(f));
-    default: return int_base(f);
+    default:
+        if (fmt_is_snorm(color_fmt(f))) return base_internal_format(static_cast<GLint>(f));
+        return int_base(f);
     }
 }
 
@@ -385,6 +387,7 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
             if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
         v.colors[i] = h, v.bases[i] = im.base;
         v.fmts[i] = im.fmt;
+        v.any_signed |= h && fmt_is_snorm(im.fmt), v.any_wide |= h && fmt_wide(im.fmt);
         v.any_float |= h && fmt_is_float(im.fmt), v.any_srgb |= h && im.fmt == kSrgbFmt, v.any_int |= h && fmt_is_int(im.fmt);
         if (h) v.ncolors = i + 1u;
         if (!v.color) v.color = h, v.color_base = im.base, v.color_fmt = im.fmt;
@@ -798,7 +801,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE: *params = stencil; return;
     case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
         *params = static_cast<GLint>(depth == 32 || fmt_is_float(cfmt) ? GL_FLOAT : fmt_is_sint(cfmt) ? GL_INT
-                                     : fmt_is_int(cfmt) ? GL_UNSIGNED_INT : base != GL_NONE || depth ? GL_UNSIGNED_NORMALIZED
+                                     : fmt_is_int(cfmt) ? GL_UNSIGNED_INT : fmt_is_snorm(cfmt) ? GL_SIGNED_NORMALIZED : base != GL_NONE || depth ? GL_UNSIGNED_NORMALIZED
                                                                                      : GL_UNSIGNED_INT);
         return;
     case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: *params = static_cast<GLint>(cfmt == kSrgbFmt ? GL_SRGB : GL_LINEAR); return;
@@ -1017,7 +1020,7 @@ static void pack_tex_texel(GLenum base, abi::PipeFmt fmt, const uint32_t* p, GLe
     else if (base == GL_RGB) v[3] = 1.0f;
     else if (base == GL_RED) v[1] = v[2] = 0.0f, v[3] = 1.0f;
     else if (base == GL_RG) v[2] = 0.0f, v[3] = 1.0f;
-    px_pack(format, type, v, o, true, !fmt_is_float(fmt));
+    px_pack(format, type, v, o, true, !fmt_is_float(fmt) && !fmt_is_snorm(fmt));
 }
 
 static void pack_ds_texel(const DsTexel& t, GLenum format, GLenum type, uint8_t* o) {

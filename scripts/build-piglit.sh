@@ -221,7 +221,7 @@ build_one_c_test() {
     # Further sources of the test as its CMake file lists them, entries joined into one line each
     local objs=("$obj") more dir base
     dir="$(dirname "$src")" base="$(basename "$src")"
-    for more in $(tr '\n\t' '  ' < "$dir/CMakeLists.gl.txt" 2>/dev/null | sed 's/piglit_add_executable *(/\n&/g' | \
+    for more in $(cat "$dir/CMakeLists.gl.txt" 2>/dev/null | tr '\n\t' '  ' | sed 's/piglit_add_executable *(/\n&/g' | \
                   sed -n 's/^piglit_add_executable *( *[^ ]* *\([^)]*\)).*/ \1 /p' | \
                   grep -F " $base " | head -1 | tr ' ' '\n' | grep -E '\.(c|cpp)$' | grep -vxF "$base"); do
         local mobj="$(basename "${more%.*}")"

@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide };
 
 struct Ext {
     const char* name;
@@ -97,6 +97,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_texture_sRGB", kSrgb},
     {"GL_EXT_texture_sRGB_decode", kSrgb},
     {"GL_EXT_texture_shared_exponent", kPackedFloat},
+    {"GL_EXT_texture_snorm", kNormWide},
     {"GL_EXT_texture_swizzle", kGlsl},
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
@@ -122,6 +123,7 @@ bool has(Need n) {
     case kInteger: return integer_ok();
     case kXfb: return xfb_ok();
     case kRgtc: return rgtc_ok();
+    case kNormWide: return norm_wide_ok();
     case kSamples: return max_samples(g) != 0u;
     case kTexLod: return f & abi::kPipeFeatInteger;
     case kTexArray: return max_tex_layers() != 0u;

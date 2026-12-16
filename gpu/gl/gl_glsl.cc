@@ -1662,7 +1662,7 @@ void emit_fragment_ops(bool raw = false) {
 
     if (max_samples(g)) emit_samples(raw);
     hdr(w, GpuCmdOp::kPipeSetBlendColor, 5);
-    for (int i = 0; i < 4; ++i) w[1 + i] = fbits(draw_float(g) ? g.blend_color[i] : sat(g.blend_color[i]));
+    for (int i = 0; i < 4; ++i) w[1 + i] = fbits(draw_unclamped(g) ? g.blend_color[i] : sat(g.blend_color[i]));
     emit(key_of(GpuCmdOp::kPipeSetBlendColor), w, 5);
 
     if (!raw) return emit_depth_stencil(false);
@@ -1895,7 +1895,7 @@ void emit_textures(const ProgObj& p) {
             w[10] = fbits(sm->min_lod), w[11] = fbits(sm->max_lod), w[12] = 1;
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
             w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE ? sm->compare_func - GL_NEVER : abi::kPipeNone;
-            const bool border_float = fmt_is_float(t->pipe_fmt);
+            const bool border_float = fmt_is_float(t->pipe_fmt) || fmt_is_snorm(t->pipe_fmt);
             for (int c = 0; c < 4; ++c)
                 w[14 + c] = fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
             emit(kKeySamp + s * kMaxUnits + i, w, 18);
@@ -2047,7 +2047,7 @@ uint32_t fs_variant_id(ProgObj& p) {
     const uint32_t coords = S()->points && misc_cap_on<GL_POINT_SPRITE>() ? g.coord_replace : 0u;
     const uint32_t faces = coords ? S()->points : 0u;
     // Fixed-point buffers clamp on their own; the alpha test tells both cases apart
-    const uint32_t clamp = fragment_clamp(g) && (af || draw_float(g));
+    const uint32_t clamp = fragment_clamp(g) && (af || draw_unclamped(g));
     // With one colour qualified the other one still follows glShadeModel
     const uint32_t flat = g.shade_model == GL_FLAT && colors_qualified();
     if (!af && !coords && !clamp && !flat) return p.fs_id;
@@ -2065,7 +2065,7 @@ uint32_t fs_variant_id(ProgObj& p) {
     uint32_t id = 0;
     if (copy_module(p.prg.fs, m)) {
         const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, at, clamp);
-        const bool sat_out = clamp && draw_float(g) && lower_color_clamp(m, p.prg.int_outputs);
+        const bool sat_out = clamp && draw_unclamped(g) && lower_color_clamp(m, p.prg.int_outputs);
         for (gpu::shader::Io& in : m.inputs)
             if (flat && in.sem == gpu::shader::Sem::kColor && in.index < 2 && !p.prg.color_qualified[in.index])
                 in.interp = gpu::shader::Interp::kFlat;
@@ -2739,7 +2739,7 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
@@ -4173,7 +4173,7 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
                         if (fmt_is_int(zf)) px_texels_int(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
-                        else if (fmt_is_float(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
+                        else if (fmt_wide(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
                         else px_texels(format, type, row, nc, t.base_fmt, false, buf + r * nc);
                         continue;
                     }
@@ -4510,7 +4510,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
-    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || !fmt_renderable(t.pipe_fmt) || t.target == GL_TEXTURE_3D) return tex_gen_mips_cpu(t);
+    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_wide(t.pipe_fmt) && !zs) || !fmt_renderable(t.pipe_fmt) || t.target == GL_TEXTURE_3D) return tex_gen_mips_cpu(t);
     flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
@@ -4591,7 +4591,7 @@ void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
     for (int c = 0; c < 4; ++c) {
         float f;
         __builtin_memcpy(&f, &v[c], 4);
-        w[2 + c] = fmt_is_int(fmt) || fmt_is_float(fmt) ? v[c] : fbits(sat(f));
+        w[2 + c] = fmt_is_int(fmt) || fmt_is_float(fmt) || fmt_is_snorm(fmt) ? v[c] : fbits(sat(f));
     }
     push_words(w, 8);
 }
@@ -4622,7 +4622,7 @@ bool glsl_clear(GLbitfield mask, bool force) {
         uint32_t w[8];
         hdr(w, GpuCmdOp::kPipeClear, 8);
         w[1] = cm;
-        for (int i = 0; i < 4; ++i) w[2 + i] = fbits(draw_float(g) ? g.clear_color[i] : sat(g.clear_color[i]));
+        for (int i = 0; i < 4; ++i) w[2 + i] = fbits(draw_unclamped(g) ? g.clear_color[i] : sat(g.clear_color[i]));
         w[6] = fbits(g.clear_depth), w[7] = g.clear_stencil;
         push_words(w, 8);
     };

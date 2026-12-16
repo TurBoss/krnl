@@ -392,6 +392,8 @@ struct GlFbView {
     abi::PipeFmt color_fmt;                      // of the first colour buffer
     bool     any_srgb;                           // a colour buffer is sRGB encoded
     bool     any_float;                          // a colour buffer has floating-point components
+    bool     any_signed;                         // a colour buffer is signed normalized
+    bool     any_wide;                           // fmt_wide holds for a colour buffer
     bool     any_int;                            // a colour buffer has integer components
     uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
     GLenum   bases[kMaxDrawBuffers];
@@ -1158,6 +1160,9 @@ inline abi::PipeFmt read_zs_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.
 // Colour clamping (GL 3.0 sections 2.14.6, 3.8, 4.3.2): GL_FIXED_ONLY clamps while all colour buffers are fixed point
 inline bool draw_int(const GlContext& g) { return g.bound_fbo && g.dfb.any_int; }
 inline bool draw_float(const GlContext& g) { return g.bound_fbo && g.dfb.any_float; }
+// Buffers store colours outside [0, 1]
+inline bool draw_unclamped(const GlContext& g) { return g.bound_fbo && (g.dfb.any_float || g.dfb.any_signed); }
+inline bool draw_wide(const GlContext& g) { return g.bound_fbo && g.dfb.any_wide; }
 inline bool clamp_on(GLenum mode, bool any_float) { return mode == GL_TRUE || (mode == GL_FIXED_ONLY && !any_float); }
 inline bool vertex_clamp(const GlContext& g) { return clamp_on(g.clamp_color[0], draw_float(g)); }
 inline bool fragment_clamp(const GlContext& g) { return clamp_on(g.clamp_color[1], draw_float(g)); }
@@ -1400,7 +1405,7 @@ inline bool fmt_is_ds(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
 }
 // Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, half / float
-// RGBA for the GL_ARB_texture_float formats, or the packed float formats
+// RGBA for the GL_ARB_texture_float formats, the packed float formats, 16-bit or 10/10/10/2-bit normalized, or signed
 constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm, kSrgbFmt = abi::PipeFmt::kB8G8R8A8Srgb;
 bool srgb_ok();
 bool packed_float_ok(); // GL_EXT_packed_float and GL_EXT_texture_shared_exponent
@@ -1418,6 +1423,12 @@ inline bool fmt_is_float(abi::PipeFmt f) {
     return f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kR32G32B32A32Float ||
            f == abi::PipeFmt::kR11G11B10Float || f == abi::PipeFmt::kR9G9B9E5Float;
 }
+inline bool fmt_is_snorm(abi::PipeFmt f) { return f == abi::PipeFmt::kR8G8B8A8Snorm || f == abi::PipeFmt::kR16G16B16A16Snorm; }
+// Colours with more range or precision than 8-bit normalized components
+inline bool fmt_wide(abi::PipeFmt f) {
+    return fmt_is_float(f) || fmt_is_snorm(f) || f == abi::PipeFmt::kR16G16B16A16Unorm || f == abi::PipeFmt::kR10G10B10A2Unorm;
+}
+bool norm_wide_ok(); // the device has the normalized ones of them, GL_EXT_texture_snorm
 inline bool fmt_is_sint(abi::PipeFmt f) {
     return f == abi::PipeFmt::kR8G8B8A8Sint || f == abi::PipeFmt::kR16G16B16A16Sint || f == abi::PipeFmt::kR32G32B32A32Sint;
 }
@@ -1428,7 +1439,7 @@ inline uint32_t fmt_words(abi::PipeFmt f) {
     switch (f) {
     case abi::PipeFmt::kR32G32B32A32Float: case abi::PipeFmt::kR32G32B32A32Uint: case abi::PipeFmt::kR32G32B32A32Sint: return 4u;
     case abi::PipeFmt::kR16G16B16A16Float: case abi::PipeFmt::kR16G16B16A16Uint: case abi::PipeFmt::kR16G16B16A16Sint:
-    case abi::PipeFmt::kZ32FloatS8X24Uint: return 2u;
+    case abi::PipeFmt::kR16G16B16A16Unorm: case abi::PipeFmt::kR16G16B16A16Snorm: case abi::PipeFmt::kZ32FloatS8X24Uint: return 2u;
     default: return 1u;
     }
 }
