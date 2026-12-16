@@ -305,8 +305,9 @@ private:
 // Pseudo-terminals at /dev/pts/N/{master,slave,ctl}; "ptmx" allocates one and returns its ctl.
 class PtyTable {
 public:
-    void init(abi::IoRing& ring) {
+    void init(abi::IoRing& ring, int32_t endpoint) {
         ring_ = &ring;
+        ep_ = endpoint;
         for (uint32_t i = 0; i < kReserved; ++i) (void)add(true);
     }
 
@@ -314,12 +315,19 @@ public:
     void serve(const abi::IpcMsg& msg, char* client_page) {
         bool parked = false;
         const uint32_t status = handle(msg, client_page, parked);
+        const bool opened = msg.op == static_cast<uint32_t>(abi::OpCode::kOpen), closed = msg.op == static_cast<uint32_t>(abi::OpCode::kClose);
+        const uint32_t of = opened ? status : msg.fid, idx = (of - 1u) / 3u;
+        Pty* const p = static_cast<int32_t>(of) > 0 && idx < ptys_.size() ? ptys_[idx] : nullptr;
+        if (p && (opened || closed)) p->master_ready.forget(), p->slave_ready.forget();
+        if (p) report(*p);
         if (!parked) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, status, 103));
-        const uint32_t idx = (msg.fid - 1u) / 3u;
-        if (msg.fid == 0 || idx >= ptys_.size()) return;
-        Pty& p = *ptys_[idx];
-        while (!p.readers.empty() && p.readable())
-            p.readers.answer_first(*ring_, [&](char* dst, uint32_t len) { return read_to(p, kSlave, dst, len); });
+        if (!p || p->readers.empty()) return;
+        while (!p->readers.empty() && p->readable())
+            p->readers.answer_first(*ring_, [&](char* dst, uint32_t len) {
+                const int32_t n = read_to(*p, kSlave, dst, len);
+                report(*p);
+                return n;
+            });
     }
 
 private:
@@ -370,6 +378,7 @@ private:
     struct Pty {
         ByteQueue m2s{kInputLimit}, s2m{kOutputLimit};
         ParkedReads readers; // of the slave
+        usr::ReadyState master_ready, slave_ready;
         uint32_t idx = 0;
         uint32_t fg_pid = 0, owner = 0, eof_bytes = 0;
         uint8_t open_roles = 0;
@@ -390,6 +399,14 @@ private:
         bool readable() const { return hup || (raw ? !m2s.empty() : (eof && eof_bytes == 0) || line_ready()); }
         void echo_str(const char* s) { if (echo) (void)s2m.push(s, usr::cstr_len(s)); }
     };
+
+    // For kPoll on both sides.
+    void report(Pty& p) {
+        if (!p.used) return;
+        const uint32_t hup = p.hup ? abi::kPollIn | abi::kPollHup : 0u;
+        p.master_ready.report(*ring_, ep_, fid(p.idx, kMaster), hup | (p.s2m.empty() ? 0u : abi::kPollIn) | (p.m2s.size() < kInputLimit ? abi::kPollOut : 0u));
+        p.slave_ready.report(*ring_, ep_, fid(p.idx, kSlave), hup | (p.readable() ? abi::kPollIn : 0u) | (p.s2m.size() < kOutputLimit ? abi::kPollOut : 0u));
+    }
 
     static uint32_t fid(uint32_t idx, uint32_t role) { return idx * 3u + role + 1u; }
 
@@ -591,6 +608,7 @@ private:
     }
 
     abi::IoRing* ring_ = nullptr;
+    int32_t ep_ = -1;
     gpu::Vec<Pty*> ptys_;
 };
 
@@ -710,7 +728,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                           sizeof(kPath) - 1, abi::kServeTerminal, 101));
     usr::init_heap(&ring);
     PtyTable ptys;
-    ptys.init(ring);
+    ptys.init(ring, ep_pts);
 
     // From here the kernel hands its log lines to us instead of writing the UART itself.
     const int32_t kcons_fd = usr::p9_open(ring, "/dev/kcons", abi::kOpenRead);

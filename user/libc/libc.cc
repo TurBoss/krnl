@@ -1017,23 +1017,35 @@ int execv(const char* path, char* const argv[]) {
 }
 
 int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
+    static_assert(sizeof(struct pollfd) == sizeof(abi::PollFd));
     if (!fds && nfds) { errno = EFAULT; return -1; }
-    for (int elapsed = 0;;) {
-        static_assert(sizeof(struct pollfd) == sizeof(abi::PollFd));
-        if (nfds && usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(fds), nfds, 0, 2)) < 0) {
-            errno = EINVAL;
-            return -1;
+    const auto now_ms = []() {
+        timespec t{};
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        return static_cast<uint32_t>(t.tv_sec) * 1000u + static_cast<uint32_t>(t.tv_nsec / 1000000);
+    };
+    const uint32_t start = timeout_ms > 0 ? now_ms() : 0;
+    for (bool wait = false;;) {
+        uint32_t left = 0; // of the timeout, 0 = none
+        if (timeout_ms > 0) {
+            const uint32_t took = now_ms() - start;
+            left = took < static_cast<uint32_t>(timeout_ms) ? static_cast<uint32_t>(timeout_ms) - took : 0;
+            if (!left) wait = false;
         }
+        auto* pfds = reinterpret_cast<abi::PollFd*>(fds);
+        const int32_t found = wait ? usr::poll_wait(libc_ring(), pfds, nfds, left)
+                            : nfds ? usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(fds), nfds, 0, 2)) : 0;
+        if (found < 0) { errno = EINVAL; return -1; }
         int ready = 0;
         for (nfds_t i = 0; i < nfds; ++i) {
             // The kernel sees only the connection to the network server.
             if (krnl_libc::is_sock(fds[i].fd)) fds[i].revents = static_cast<short>(krnl_libc::sock_poll(fds[i].fd, fds[i].events));
             ready += fds[i].revents != 0;
         }
-        if (ready || (timeout_ms >= 0 && elapsed >= timeout_ms)) return ready;
-        const int step = timeout_ms > 0 && timeout_ms - elapsed < 10 ? timeout_ms - elapsed : 10;
-        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, static_cast<uint32_t>(step), 2));
-        if (timeout_ms > 0) elapsed += step;
+        if (ready || timeout_ms == 0 || (timeout_ms > 0 && !left)) return ready;
+        wait = found == 0;
+        // A socket that is not ready though its connection is, e.g. while it connects, is looked at again later.
+        if (!wait) (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, left && left < 10 ? left : 10, 2));
     }
 }
 

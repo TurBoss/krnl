@@ -64,7 +64,8 @@ enum class OpCode : uint8_t {
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
     kShmUnmap  = 28, // handle = shm_id: drops the caller's mapping and creator/pin reference, frees at refcount 0 -> 0
     kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
-    kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
+    kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count; op_flags = kPollWait blocks,
+                     // aux[0] = timeout in ms, 0 = none -> 0 after the timeout, kErrAgain: call again to go on waiting
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
     kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
     kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0;
@@ -97,6 +98,7 @@ enum class OpCode : uint8_t {
                        // kExit, faults and fatal signals end the whole process
     kGetId       = 56, // op_flags = 0: id of the process, 1: of the calling thread -> id
     kDebug       = 57, // op_flags = DebugOp: controls another process, see docs/debugging.md
+    kReady       = 58, // server: handle = endpoint, len = fid (0 for an exact path), op_flags = PollEvents of the file now -> 0
 };
 
 // kServe op_flags.
@@ -246,6 +248,12 @@ enum PollEvents : uint16_t {
     kPollNval = 1u << 3,
 };
 
+inline constexpr uint32_t kPollWait = 1u; // kPoll op_flags
+
+// A file of a service counts as readable until its server reports with kReady. A server that reports does so at the
+// open and at every change, before it answers the request that caused it. The state ends when the server receives
+// the kClose: where one fid stands for several opens, it reports again for those that remain.
+// /proc/<pid>/status polls kPollHup once the process has ended.
 struct PollFd {
     int32_t  fd;
     uint16_t events;

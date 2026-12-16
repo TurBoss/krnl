@@ -264,9 +264,26 @@ struct Dgram {
     uint8_t data[];
 };
 
+// Open files of a conversation by kind, and what kPoll was told about them.
+struct OpenFiles {
+    uint16_t count[8]{};
+    usr::ReadyState state[8];
+
+    bool has(uint32_t leaf) const { return count[leaf] != 0; }
+    bool any() const {
+        for (const uint16_t n : count) if (n) return true;
+        return false;
+    }
+    void add(uint32_t leaf) { ++count[leaf], state[leaf].forget(); }
+    void drop(uint32_t leaf) {
+        if (count[leaf]) --count[leaf];
+        state[leaf].forget();
+    }
+};
+
 struct Udp {
     uint32_t id = 0;
-    uint32_t open = 0; // files, one bit per kind
+    OpenFiles open;
     bool records = false; // /net/udp/datagram
     bool broadcast = false;
     bool nonblock = false;

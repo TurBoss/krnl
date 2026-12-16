@@ -2,12 +2,15 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/endian.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/poll.h"
 #include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/socket.h"
 #include "libc/sys/wait.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
@@ -181,6 +184,113 @@ bool short_sleeps() {
     return ok;
 }
 
+// A pseudo-terminal as a file of a service whose readiness changes on command
+struct Pty {
+    int ctl = -1, master = -1, slave = -1;
+
+    bool open_new() {
+        char text[96]{}, path[48];
+        ctl = open("/dev/pts/ptmx", O_RDWR);
+        if (ctl < 0 || read(ctl, text, sizeof(text) - 1) <= 4) return false;
+        const unsigned n = static_cast<unsigned>(strtoul(text + 4, nullptr, 10));
+        snprintf(path, sizeof(path), "/dev/pts/%u/master", n);
+        master = open(path, O_RDWR);
+        snprintf(path, sizeof(path), "/dev/pts/%u/slave", n);
+        slave = open(path, O_RDWR);
+        return master >= 0 && slave >= 0;
+    }
+    void empty() const { (void)write(ctl, "reset", 5); }
+    void shut() const { close(slave), close(master), close(ctl); }
+};
+
+template <class Fn> pid_t later(Fn fn) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        usleep(30000);
+        fn();
+        _exit(0);
+    }
+    return pid;
+}
+
+bool poll_waits() {
+    bool ok = true;
+    const auto check = [&](bool good, const char* what) {
+        if (!good) printf("[tasktest] poll: %s FAILED\n", what);
+        ok = ok && good;
+    };
+    Pty t;
+    int p[2];
+    if (!t.open_new() || pipe(p) != 0) return check(false, "setup"), false;
+    pollfd f[2] = {{t.slave, POLLIN, 0}, {p[0], POLLIN, 0}};
+    unsigned from = now_us();
+    check(poll(f, 2, 50) == 0 && now_us() - from >= 45000u, "timeout without input");
+
+    from = now_us();
+    pid_t pid = later([&] { (void)write(t.master, "x\n", 2); });
+    check(poll(f, 2, 5000) == 1 && f[0].revents == POLLIN && !f[1].revents, "input of a service");
+    check(now_us() - from < 2000000u, "wakeup by a service");
+    waitpid(pid, nullptr, 0);
+    t.empty();
+    check(poll(f, 1, 0) == 0, "input taken, and a child closed its copies");
+
+    pid = later([&] { (void)write(p[1], "x", 1); });
+    check(poll(f, 2, -1) == 1 && !f[0].revents && f[1].revents == POLLIN, "input of a pipe beside a service");
+    waitpid(pid, nullptr, 0);
+
+    if ((pid = fork()) == 0) _exit(poll(f, 1, -1));
+    usleep(30000);
+    kill(pid, SIGKILL);
+    int st = 0;
+    check(waitpid(pid, &st, 0) == pid && poll(f, 1, 0) == 0, "waiting task killed");
+    (void)write(t.master, "y\n", 2);
+    check(poll(f, 1, 1000) == 1, "input after a waiting task was killed");
+    (void)write(t.ctl, "hangup", 6);
+    f[0].events = 0;
+    check(poll(f, 1, 1000) == 1 && f[0].revents == POLLHUP, "hangup");
+    t.shut();
+
+    Pty again; // the server uses the number again
+    check(again.open_new(), "second terminal");
+    f[0] = {again.slave, POLLIN, 0};
+    check(poll(f, 1, 20) == 0, "no state left from the closed terminal");
+    again.shut();
+
+    pid = later([] {});
+    char path[40];
+    snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(pid));
+    f[0] = {open(path, O_RDONLY), 0, 0};
+    check(f[0].fd >= 0 && poll(f, 1, 0) == 0 && poll(f, 1, 5000) == 1 && f[0].revents == POLLHUP, "end of a process");
+    close(f[0].fd);
+    waitpid(pid, nullptr, 0);
+
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_port = abi::cpu_to_be16(7099);
+    at.sin_addr.s_addr = abi::cpu_to_be32(0x7F000001u);
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s >= 0 && bind(s, reinterpret_cast<sockaddr*>(&at), sizeof(at)) == 0 && listen(s, 1) == 0) {
+        f[0] = {s, POLLIN, 0};
+        check(poll(f, 1, 30) == 0, "timeout without a connection");
+        pid = later([&] {
+            const int c = socket(AF_INET, SOCK_STREAM, 0);
+            if (connect(c, reinterpret_cast<sockaddr*>(&at), sizeof(at)) == 0) (void)write(c, "z", 1);
+            usleep(50000);
+        });
+        check(poll(f, 1, 5000) == 1 && f[0].revents == POLLIN, "connection");
+        const int c = accept(s, nullptr, nullptr);
+        f[0] = {c, POLLIN, 0};
+        check(c >= 0 && poll(f, 1, 5000) == 1 && f[0].revents == POLLIN, "input of a connection");
+        close(c);
+        waitpid(pid, nullptr, 0);
+    }
+    if (s >= 0) close(s);
+    close(p[0]);
+    close(p[1]);
+    printf("[tasktest] poll %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
 } // namespace
 
 // tasktest [tasks]
@@ -234,6 +344,6 @@ extern "C" int main(int argc, char** argv) {
     printf("[tasktest] tasks=%u started=%u good=%u fork_errno=%d file_ns=%u with_all_waiting=%u\n",
            made, up, good, fork_errno, cost_few, cost_many);
     unlink(kFile);
-    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep(), exact = short_sleeps();
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact ? 0 : 1;
+    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep(), exact = short_sleeps(), polled = poll_waits();
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && polled ? 0 : 1;
 }
