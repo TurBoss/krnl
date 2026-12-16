@@ -446,11 +446,12 @@ do
 done
 echo "PASS (smp4)"
 
-# CPU data is sized at boot. Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
+# CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
+# Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
 ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
 while read -r arch cpus cores limit args; do
     echo "=== Testing ${cpus} CPUs (${arch}) ==="
-    rm -f build/test-disk.img
+    rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
     make -s ARCH="$arch" DISK_IMG=build/test-disk.img build/test-disk.img
     blk="virtio-blk-device" net="virtio-net-device" boot=()
     case $arch in
@@ -485,6 +486,8 @@ while read -r arch cpus cores limit args; do
 done <<'ROWS'
 x86 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 512M
 x86_64 32 0 90 -machine pc -smp 32 -m 512M
+x86_64 4 0 90 -machine pc -smp 4 -m 8G
+x86_64 4 0 90 -machine pc -cpu qemu64,+pdpe1gb -smp 4 -m 8G
 x86_64 128 64 120 -machine pc -cpu max -smp 128,sockets=2,cores=32,threads=2 -m 1G
 riscv64 128 0 90 -machine virt -smp 128 -m 1500M -bios default -global virtio-mmio.force-legacy=false
 aarch64 32 0 120 -machine virt,gic-version=3 -cpu cortex-a57 -smp 32 -m 1500M -global virtio-mmio.force-legacy=false
