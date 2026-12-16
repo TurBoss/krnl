@@ -354,18 +354,73 @@ void engine_tlb_invalidate(Engine& e) {
 }
 
 // Scattered pages at consecutive PPGTT addresses, snooped (write-back PAT entry 0 without the LMEM bit)
-bool sysmem_alloc(Device& d, SysMem& m, uint64_t size) {
+bool sysmem_alloc(Device& d, SysMem& m, uint64_t size, gpu::RangeHeap& space) {
     const uint32_t pages = static_cast<uint32_t>((size + kPage - 1) / kPage);
     gpu::Vec<uint64_t> bus;
     if (!d.ppgtt || !pages || !bus.resize(pages)) return false;
-    const uint64_t gtt = d.ggtt_heap.alloc(uint64_t{pages} * kPage, kPage); // unique in both address spaces
-    uint8_t* cpu = gtt ? d.sys.dma_alloc(pages, bus.data()) : nullptr;
-    bool ok = cpu != nullptr;
+    m = SysMem{};
+    m.size = uint64_t{pages} * kPage, m.gtt = space.alloc(m.size, kPage);
+    if (m.gtt) m.cpu = d.sys.dma_alloc(pages, bus.data(), &m.handle);
+    bool ok = m.cpu != nullptr;
     for (uint32_t i = 0; ok && i < pages; ++i)
-        ok = !(bus[i] & ~kAddrMask) && set_pte(d, gtt + i * kPage, bus[i] | kPteRw | kPteP, false);
+        ok = !(bus[i] & ~kAddrMask) && set_pte(d, m.gtt + i * kPage, bus[i] | kPteRw | kPteP, false);
     tlb_invalidate_all(d);
-    if (ok) m.cpu = cpu, m.gtt = gtt, m.size = uint64_t{pages} * kPage;
+    if (!ok) sysmem_free(d, m, space);
     return ok;
+}
+
+// No engine uses it any more
+void sysmem_free(Device& d, SysMem& m, gpu::RangeHeap& space) {
+    for (uint64_t off = 0; m.cpu && off < m.size; off += kPage) (void)set_pte(d, m.gtt + off, 0, false);
+    tlb_invalidate_all(d);
+    if (m.cpu) d.sys.dma_free(m.handle);
+    if (m.gtt) space.release(m.gtt, m.size);
+    m = SysMem{};
+}
+
+namespace {
+
+bool sys_take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+    Device& d = dev(self);
+    SysMem m;
+    if (!bytes || bytes >= 1ull << 32 || d.sys_bytes + bytes > self->sys_limit || !sysmem_alloc(d, m, bytes, d.sys_heap)) return false;
+    if (!d.sys_maps.push(m)) return sysmem_free(d, m, d.sys_heap), false;
+    d.sys_bytes += m.size;
+    off = m.gtt - pool_gtt(d), cpu = m.cpu;
+    return true;
+}
+
+void sys_give(FbDev* self, uint64_t off) {
+    Device& d = dev(self);
+    for (size_t i = 0; i < d.sys_maps.size(); ++i) {
+        if (d.sys_maps[i].gtt != pool_gtt(d) + off) continue;
+        d.sys_bytes -= d.sys_maps[i].size;
+        sysmem_free(d, d.sys_maps[i], d.sys_heap);
+        d.sys_maps[i] = d.sys_maps.back();
+        d.sys_maps.pop();
+        return;
+    }
+}
+
+} // namespace
+
+void sysmem_hook(Device& d) {
+    if (!d.sys_heap.init(kSysVa, kSysVaBytes)) return;
+    d.base.hw_sys_take = sys_take, d.base.hw_sys_give = sys_give;
+}
+
+Mem sys_alloc(Device& d, uint64_t bytes) {
+    uint64_t off = 0;
+    Mem m;
+    if (d.base.hw_sys_take && sys_take(&d.base, bytes, off, m.sys)) m.gtt = pool_gtt(d) + off, m.size = (bytes + kPage - 1) & ~(kPage - 1);
+    return m;
+}
+
+volatile uint8_t* pool_cpu(const Device& d, uint64_t off) {
+    if (off < sys_pool(d)) return cpu_ptr(d, d.scanout.lmem + off);
+    for (const SysMem& m : d.sys_maps)
+        if (const uint64_t at = pool_gtt(d) + off - m.gtt; at < m.size) return m.cpu + at;
+    return nullptr;
 }
 
 bool seqno_passed(Engine& e, uint32_t s) {

@@ -2320,7 +2320,7 @@ void gcn_zs_seen(GcnDev* d, uint64_t vram, P::PipeFmt fmt, uint32_t width, uint3
 
 namespace {
 
-void hw_vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) {
+void hw_vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     GcnDev* d = gcn_dev(self);
     so_forget(d, vram_off, uint64_t{vram_off} + bytes);
     for (size_t i = 0u; i < d->zs_seen.size();) {
@@ -2334,7 +2334,7 @@ void hw_vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) {
 }
 
 // Readback of DB layout depth (gpu-srv reads everything else linearly)
-bool hw_read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y,
+bool hw_read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y,
                        uint32_t w, uint32_t h, uint32_t* dst) {
     GcnDev* d = gcn_dev(self);
     (void)pitch;

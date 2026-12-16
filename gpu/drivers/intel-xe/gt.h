@@ -48,7 +48,8 @@ struct Engine {
 
 // engine.cc
 bool gt_init(Device& d);
-bool sysmem_alloc(Device& d, SysMem& m, uint64_t size);
+bool sysmem_alloc(Device& d, SysMem& m, uint64_t size, gpu::RangeHeap& space);
+void sysmem_free(Device& d, SysMem& m, gpu::RangeHeap& space);
 bool engine_start(Device& d, Engine& e);
 bool ring_begin(Engine& e, uint32_t dwords);
 void ring_emit(Engine& e, uint32_t v);

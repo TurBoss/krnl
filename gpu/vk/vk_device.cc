@@ -271,7 +271,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxImageArrayLayers = (c.features & abi::kPipeFeatTexArray) ? (c.max_layers ? c.max_layers : 256u) : 1u;
     l.maxTexelBufferElements = c.max_texel_buffer ? c.max_texel_buffer : tex; // else bound as 1D texture copies
     l.maxUniformBufferRange = 65536;
-    l.maxStorageBufferRange = gpu::shader::kMaxStorageBufferBytes; // read through constant buffers
+    l.maxStorageBufferRange = storage_range(c);
     l.maxPushConstantsSize = 128;
     l.maxMemoryAllocationCount = 4096;
     l.maxSamplerAllocationCount = 4000;
@@ -281,12 +281,15 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     const uint32_t units = c.max_fs_units ? c.max_fs_units : 16u;
     l.maxPerStageDescriptorSamplers = units;
     l.maxPerStageDescriptorUniformBuffers = 15; // IR constant buffers 1..15
-    // graphics stages read storage buffers as cbufs 1..15, shared with uniform buffers and range sizes
-    l.maxPerStageDescriptorStorageBuffers = c.max_cs_threads && c.max_cs_storage_bufs < 14 ? c.max_cs_storage_bufs : 14;
+    // graphics stages read storage buffers as their own bindings, else as cbufs 1..15 shared with uniform buffers
+    // and range sizes
+    uint32_t sbufs = c.max_gfx_storage_bufs ? (c.max_gfx_storage_bufs < 32 ? c.max_gfx_storage_bufs : 32) : 14;
+    if (c.max_cs_threads && c.max_cs_storage_bufs < sbufs) sbufs = c.max_cs_storage_bufs;
+    l.maxPerStageDescriptorStorageBuffers = sbufs;
     l.maxPerStageDescriptorSampledImages = units;
     l.maxPerStageDescriptorStorageImages = c.max_cs_threads && c.max_cs_images < units ? c.max_cs_images : units;
     l.maxPerStageDescriptorInputAttachments = units;
-    l.maxPerStageResources = units + 15 + (c.max_targets ? c.max_targets : 1u);
+    l.maxPerStageResources = units + 15 + (c.max_gfx_storage_bufs ? sbufs : 0) + (c.max_targets ? c.max_targets : 1u);
     l.maxDescriptorSetSamplers = l.maxDescriptorSetSampledImages = 4096;
     l.maxDescriptorSetUniformBuffers = 4096;
     l.maxDescriptorSetUniformBuffersDynamic = 4096;

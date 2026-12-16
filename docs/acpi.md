@@ -13,7 +13,8 @@
 ## Start
 
 1. The HAL passes the address of the RSDP in `BootInfo::acpi_rsdp`. `/dev/acpi` shows it as `rsdp=`.
-2. init starts `devmgr` on machines with ACPI, and devmgr starts `acpi-srv`.
+2. init starts `devmgr` and `acpi-srv` on machines with ACPI and waits until `/acpi` answers. `usb-srv` comes after
+   that, because start methods may switch devices off: a MacBook Air turns five UHCI controllers off in `\_SB._INI`.
 3. `acpi-srv` loads the DSDT and all SSDTs, runs `_INI`, `_REG` and `_PIC` (I/O APIC mode), takes the
    hardware over from the firmware and claims the SCI.
 4. It writes `acpi` to `/dev/drivers`. devmgr then reads `/acpi/devices` and starts the drivers of
@@ -78,6 +79,8 @@ Events:
 
 - x86 and x86_64 only. ACPI on ARM needs a HAL that starts from UEFI.
 - The kernel still looks up `_S5` and `_PRT` on its own when it boots, before any service runs.
+- Of the platform communication channels (PCCT), types 0 to 2 are supported, for `_CPC` only. AML cannot access them.
+- Speed control of the CPUs: see [power-management.md](power-management.md) for what `_CPC` and `_PSS` support.
 - `_PTS` is not called before power-off. There are no drivers for batteries, AC adapters and thermal zones yet.
 
 ## Tests

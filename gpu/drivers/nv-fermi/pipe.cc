@@ -182,7 +182,7 @@ bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb
     uint32_t w[16];
     make_tic(d, tb.tex, w);
     if (tb.samp.unnormalized) w[2] &= ~0x80000000u; // NORMALIZED_COORDS
-    make_tsc(tb.samp, w + 8);
+    make_tsc(tb.samp, tb.tex, w + 8);
     PipeCtx::TexCache& tc = c.tex[stage][unit];
     const uint16_t owner = static_cast<uint16_t>(stage * P::kMaxUnits + unit + 1);
     if (!(tc.valid && c.tex_owner[tc.idx] == owner && __builtin_memcmp(tc.words, w, sizeof(w)) == 0)) {
@@ -1007,9 +1007,26 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }
 
+// Formats as this backend's draws, textures and vertex fetch accept them: colour targets of the TIC table (sRGB
+// formats share the unorm entry without encoding, so they do not render), no texel buffers, no multisampling
+uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
+    uint32_t c = vtx_fmt(f) ? abi::kFmtCapVertex : 0u;
+    if (f == PipeFmt::kNone || f >= PipeFmt::kCount || !P::fmt_is_texture(f)) return c;
+    const P::FmtInfo& fi = P::fmt_info(f);
+    const TexFmt& t = tex_fmt(f);
+    const bool integer = P::fmt_is_integer(f);
+    if (t.size && !integer) c |= abi::kFmtCapFilter;
+    const bool zs = t.zeta && f != PipeFmt::kZ32FloatS8X24Uint;
+    const bool colour = t.rt && !fi.srgb && !fi.compressed && fi.kind != P::kDepth;
+    if (zs || colour) c |= abi::kFmtCapRender;
+    if (colour && !integer) c |= abi::kFmtCapBlend;
+    return c;
+}
+
 void pipe_hook(Device& d) {
     FbDev& b = d.base;
     b.pipe_caps = pipe_caps;
+    b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_shader_create = [](FbDev* self, const gpu::shader::Module& ir) {
         return handle(program_create(dev(self), ir));
     };

@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "x86_cpu.h"
+#include "x86_pstate.h"
 
 // trap.S: returns 0 and stores the MSR, or 1 when the rdmsr at hal_rdmsr_insn faulted.
 extern "C" int hal_rdmsr_safe(uint32_t msr, uint64_t* out);
@@ -54,6 +54,7 @@ inline int32_t cpu_reg_read_op(uint32_t reg, uint64_t* out) {
 inline int32_t cpu_reg_write_op(uint32_t reg, uint64_t value) {
     if (!msr_writable(reg)) return kHwRegDenied;
     if (!cpu_has_msr()) return kHwRegAbsent;
+    if (!msr_value_ok(native_source(), reg, value)) return kHwRegDenied;
     return hal_wrmsr_safe(reg, value) == 0 ? kHwRegOk : kHwRegFault;
 }
 
