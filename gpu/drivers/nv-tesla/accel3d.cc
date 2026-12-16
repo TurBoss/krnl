@@ -355,7 +355,7 @@ uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bo
 
 } // namespace
 
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags) {
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags, uint32_t clip_enable) {
     const bool two_side = rs_flags & abi::kPipeRsTwoSide;
     uint8_t map[kLinkSlots];
     uint32_t pntc[8] = {};
@@ -364,9 +364,11 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags)
     const int hpos = vp_output(vp, S::Sem::kPosition, 0);
     uint32_t m = vec4_map(map, 0, lin, 0xf, false, hpos >= 0 ? vp.p.outputs[hpos].mask : 0,
                           hpos >= 0 ? vp.p.outputs[hpos].slot : 0);
+    // Only enabled clip distances (Mesa links gl_ClipVertex planes per enable): with the eight distances of
+    // a clip vertex linked and none enabled, the G86 MP stalls once the fragment program samples a texture
     uint32_t clip_nr = 0;
     for (uint32_t c = 0; c < 8; ++c)
-        if (vp.p.clip_mask & (1u << c)) clip_nr = c + 1;
+        if (vp.p.clip_mask & clip_enable & (1u << c)) clip_nr = c + 1;
     for (uint32_t c = 0; c < clip_nr && m < kLinkSlots; ++c) {
         const int o = vp_output(vp, S::Sem::kClipDist, static_cast<uint8_t>(c / 4));
         map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : 0x40);

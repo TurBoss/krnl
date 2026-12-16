@@ -977,10 +977,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
         if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1] ||
-            ((l.rs.flags ^ st.rs.flags) & kLinkageFlags)) {
+            ((l.rs.flags ^ st.rs.flags) & kLinkageFlags) || l.rs.clip_mask != st.rs.clip_mask) {
             emit_program(pb, *progs[0]);
             emit_program(pb, *progs[1]);
-            emit_linkage(pb, *progs[0], *progs[1], st.rs.flags & kLinkageFlags);
+            emit_linkage(pb, *progs[0], *progs[1], st.rs.flags & kLinkageFlags, st.rs.clip_mask);
         }
     }
     a.pipe_state = true;
