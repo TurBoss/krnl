@@ -19,9 +19,9 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
 - All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
-  so GPU accesses outside of all allocations do no harm. Before entries change, engines that an earlier instance of
-  the driver left running are stopped, with a reset if they do not report idle, on Haswell always. Equal ring pointers do not mean idle: shaders
-  may still run.
+  so GPU accesses outside of all allocations do no harm. Before entries change, the engines are stopped and reset
+  (`engines_stop()`), as an earlier instance of the driver may have left them running. Equal ring pointers do not mean
+  idle: shaders may still run. An idle engine keeps state, too.
 - What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
   before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
   to the firmware framebuffer, as it may show a surface of an earlier instance.
