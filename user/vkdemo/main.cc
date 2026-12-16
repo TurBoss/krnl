@@ -314,7 +314,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app, ici.enabledExtensionCount = 2, ici.ppEnabledExtensionNames = inst_ext;
     VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) fail(ring, cons_fd, "[vkdemo] vkCreateInstance failed\n");
+    if (const VkResult r = vkCreateInstance(&ici, nullptr, &inst); r != VK_SUCCESS) {
+        char m[48] = "[vkdemo] vkCreateInstance failed: -";
+        size_t n = usr::cstr_len(m);
+        uint32_t v = static_cast<uint32_t>(-static_cast<int32_t>(r));
+        char d[12];
+        size_t k = 0;
+        do d[k++] = static_cast<char>('0' + v % 10), v /= 10;
+        while (v);
+        while (k && n + 2 < sizeof(m)) m[n++] = d[--k];
+        m[n++] = '\n', m[n] = 0;
+        fail(ring, cons_fd, m);
+    }
 
     uint32_t pcount = 1;
     VkPhysicalDevice phys = VK_NULL_HANDLE;

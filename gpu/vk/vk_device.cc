@@ -114,11 +114,17 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* ci, 
         else if (str_eq(n, VK_KHR_DISPLAY_EXTENSION_NAME)) disp = true;
         else return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
+    // the transport sets up the process heap: connect before the first allocation
+    Conn conn;
+    const bool connected = drm_open(conn);
     auto* inst = make<VkInstance_T>(pAllocator, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-    if (!inst) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!inst) {
+        if (connected) drm_close();
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     if (pAllocator) inst->alloc = *pAllocator, inst->has_alloc = true;
     inst->ext_surface = surf, inst->ext_display = disp;
-    inst->connected = drm_open(inst->conn);
+    inst->conn = conn, inst->connected = connected;
     if (inst->connected && (inst->conn.caps & abi::kDrmCapPipe)) {
         inst->phys = make<VkPhysicalDevice_T>(pAllocator, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
         if (!inst->phys) {

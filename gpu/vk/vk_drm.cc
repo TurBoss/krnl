@@ -28,6 +28,30 @@ int32_t ring_retry(const abi::Sqe& s) {
     return r;
 }
 
+// "[libvk] <what> <code>" on the console: why no device is available.
+void log_fail(const char* what, int32_t code) {
+    char m[96];
+    size_t n = 0;
+    auto put = [&](const char* s) {
+        while (*s && n + 1 < sizeof(m)) m[n++] = *s++;
+    };
+    put("[libvk] "), put(what), put(" ");
+    char d[12];
+    size_t k = 0;
+    uint32_t v = code < 0 ? 0u - static_cast<uint32_t>(code) : static_cast<uint32_t>(code);
+    do d[k++] = static_cast<char>('0' + v % 10), v /= 10;
+    while (v);
+    if (code < 0) put("-");
+    while (k && n + 1 < sizeof(m)) m[n++] = d[--k];
+    put("\n");
+    int32_t fd = usr::p9_open(g_tp.ring, "/dev/cons", abi::kOpenWrite);
+    while (fd == abi::kErrAgain) fd = usr::p9_open(g_tp.ring, "/dev/cons", abi::kOpenWrite);
+    if (fd < 0) return;
+    ring_retry(usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(m),
+                             static_cast<uint32_t>(n), 0, 206));
+    ring_retry(usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 207));
+}
+
 void teardown() {
     if (g_tp.fd >= 0) ring_retry(usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(g_tp.fd), 0, 0, 0, 205));
     if (g_tp.shm_id > 0) usr::shm_unmap(g_tp.ring, static_cast<uint32_t>(g_tp.shm_id));
@@ -74,6 +98,7 @@ bool drm_open(Conn& c) {
     const int32_t id = usr::ring_call(g_tp.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kShmBytes, 0, 200));
     const uintptr_t va = id > 0 ? usr::shm_map(g_tp.ring, static_cast<uint32_t>(id), kShmBytes) : 0;
     if (!va) {
+        log_fail("shared memory window failed:", id);
         if (id > 0) usr::shm_unmap(g_tp.ring, static_cast<uint32_t>(id));
         return false;
     }
@@ -81,14 +106,14 @@ bool drm_open(Conn& c) {
     g_tp.shm = reinterpret_cast<uint8_t*>(va);
     int32_t fd = usr::p9_open(g_tp.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
     while (fd == abi::kErrAgain) fd = usr::p9_open(g_tp.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
-    if (fd < 0) return teardown(), false;
+    if (fd < 0) return log_fail("open /dev/dri/card0 failed:", fd), teardown(), false;
     g_tp.fd = fd;
 
     Conn n;
     abi::DrmReq q{};
     q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
     abi::DrmResp r{};
-    if (!drm_call(q, &r)) return teardown(), false;
+    if (!drm_call(q, &r)) return log_fail("DRM resources query failed, status", r.status), teardown(), false;
     n.width = r.width, n.height = r.height, n.caps = r.caps, n.vram_bytes = r.size;
     for (size_t i = 0; i + 1 < sizeof(n.driver); ++i) n.driver[i] = r.driver[i];
     if (n.caps & abi::kDrmCapPipe) {
@@ -97,7 +122,11 @@ bool drm_open(Conn& c) {
         pc.cs_shm_id = static_cast<uint32_t>(g_tp.shm_id);
         pc.cs_shm_off = sizeof(abi::DrmReq);
         pc.cs_bytes = sizeof(abi::PipeCaps);
-        if (drm_call(pc, nullptr)) __builtin_memcpy(&n.pipe, g_tp.shm + sizeof(abi::DrmReq), sizeof(n.pipe));
+        abi::DrmResp pr{};
+        if (drm_call(pc, &pr)) __builtin_memcpy(&n.pipe, g_tp.shm + sizeof(abi::DrmReq), sizeof(n.pipe));
+        else log_fail("pipe caps query failed, status", pr.status);
+    } else {
+        log_fail("no programmable pipe on this display device, caps", static_cast<int32_t>(n.caps));
     }
     g_tp.conn = n;
     g_tp.refs = 1;
