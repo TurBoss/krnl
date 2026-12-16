@@ -999,8 +999,10 @@ void Isel::tex(const Inst& in) {
         for (unsigned k = 0; k < n; ++k) mov_to(vr(tv, static_cast<uint8_t>(k)), fmods(v[k]));
         return vr(tv);
     };
+    const bool offs = has_tex_offset(in);
+    const Val offw = imm(tex_offset_word(in.offset));
     auto texinst = [&](Insn bits, const Val& d, const Val& a, const Val& b) {
-        LInst& i = emit(bits, d, a, b);
+        LInst& i = emit(offs ? tex_offsets(bits) : bits, d, a, b);
         i.early_clobber = true;
     };
 
@@ -1051,7 +1053,11 @@ void Isel::tex(const Inst& in) {
         Val lod = src(in, 1, 0);
         lod.neg = lod.abs = false;
         const bool lz = lod.k == kZero;
-        const Val a = tuple(s0v, n0), b = lz ? kZ : reg(lod, false);
+        Val s1v[2];
+        unsigned n1 = 0;
+        if (!lz) s1v[n1++] = lod;
+        if (offs) s1v[n1++] = offw;
+        const Val a = tuple(s0v, n0), b = tuple(s1v, n1);
         const uint32_t r = L_.vreg(popcount4(mask));
         texinst(texop(TexOp::kTld, kPh, R(a), R(b), unit, unit, mask, dim, false, lz ? TexLod::kZero : TexLod::kLod),
                 vr(r), a, b);
@@ -1087,7 +1093,9 @@ void Isel::tex(const Inst& in) {
     Val dx[3] = {}, dy[3] = {};
     if (txd)
         for (uint8_t k = 0; k < t.nc; ++k) dx[k] = src(in, 1, k), dy[k] = src(in, 2, k);
-    if (txd && (t.cube || t.shadow || t.dim == TexHwDim::k3d)) {
+    // TXD takes the offsets after the coordinates in s0, four registers at most (NVC0LoweringPass::handleTXD)
+    const bool txd_args = t.nc + t.array + (offs ? 1 : 0) > 4;
+    if (txd && (t.cube || t.shadow || t.dim == TexHwDim::k3d || txd_args)) {
         if (fp_) {
             uint32_t r[4] = {};
             const uint8_t hw = t.shadow ? 1 : mask;
@@ -1131,11 +1139,14 @@ void Isel::tex(const Inst& in) {
             s1v[n1++] = l;
         }
     }
-    if (txd && !(t.cube || t.shadow || t.dim == TexHwDim::k3d)) { // s1 = (dPdx.x, dPdy.x, dPdx.y, dPdy.y)
+    const bool hw_txd = txd && !(t.cube || t.shadow || t.dim == TexHwDim::k3d || txd_args);
+    if (hw_txd) { // s1 = (dPdx.x, dPdy.x, dPdx.y, dPdy.y)
         op = TexOp::kTxd, lod = TexLod::kAuto;
         for (uint8_t k = 0; k < t.nc; ++k) s1v[n1++] = dx[k], s1v[n1++] = dy[k];
+        if (offs) s0v[n0++] = offw;
     }
     // else: vertex stage TXD needing the quad based lowering samples level 0
+    if (offs && !hw_txd) s1v[n1++] = offw;
     if (t.shadow) s1v[n1++] = dc;
 
     const Val a = tuple(s0v, n0), b = tuple(s1v, n1);
@@ -1225,10 +1236,17 @@ void Isel::tex_manual_txd(const Inst& in, const TexInfo& t, Val layer, const Val
             for (unsigned k = 0; k < n0; ++k) mov_to(vr(tv, static_cast<uint8_t>(k)), s0v[k]);
             a = vr(tv);
         }
+        // s1: constant texel offsets, then the reference
+        Val b = t.shadow ? ref : kZ;
+        if (has_tex_offset(in)) {
+            const uint32_t tv = L_.vreg(static_cast<uint8_t>(t.shadow ? 2 : 1));
+            mov_to(vr(tv, 0), imm(tex_offset_word(in.offset)));
+            if (t.shadow) mov_to(vr(tv, 1), ref);
+            b = vr(tv);
+        }
         const uint32_t r = L_.vreg(n);
-        LInst& ti = emit(texop(TexOp::kTex, kPh, R(a), t.shadow ? R(ref) : RZ, unit, unit, mask, t.dim, t.shadow,
-                               TexLod::kAuto, true),
-                         vr(r), a, t.shadow ? ref : kZ);
+        const Insn bits = texop(TexOp::kTex, kPh, R(a), b.k == kVReg ? kPh : RZ, unit, unit, mask, t.dim, t.shadow, TexLod::kAuto, true);
+        LInst& ti = emit(has_tex_offset(in) ? tex_offsets(bits) : bits, vr(r), a, b);
         ti.early_clobber = true;
         if (l) // broadcast lane 0's sample so the lane-masked move into lane l picks it up
             for (uint8_t k = 0; k < n; ++k) emit(quadop(kPh, kPh, RZ, 0, 0), vr(r, k), vr(r, k));
