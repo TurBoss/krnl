@@ -22,6 +22,10 @@ struct HidDev {
     bool hw_present = false;
     uint32_t kbd_irq = 0;
     uint32_t mouse_irq = 0;
+    uint32_t poll_ms = 0; // longest wait between two looks at hardware that does not announce its input, 0 = none needed
+    // A futex word that changes with new input; arm() returns the value to wait for, before the last look.
+    const uint32_t* event = nullptr;
+    uint32_t (*arm)(HidDev* self) = nullptr;
 
     void (*poll_hw)(HidDev* self, abi::IoRing& ring, const EventSink& sink) = nullptr;
     void (*feed_scancode)(HidDev* self, uint8_t sc, const EventSink& sink) = nullptr;

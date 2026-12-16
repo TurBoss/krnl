@@ -135,11 +135,22 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
 
 ## Measurements
 
-x86_64 in QEMU, 4 CPUs, booted to the shell: about 60 wakeups per second in total, 340 before
-`rshd` and the network server waited for a connection instead of asking for one.
+x86_64 in QEMU, 4 CPUs, graphical terminal, USB keyboard and USB network adapter, idle: about 20 wakeups per
+second in total. There were 1870 while services and programs looked for input at fixed intervals.
 
-The same with 2 CPUs (KVM), idle at the shell for 22 s: 893 wakeups with autonomous `_CPC`, where the driver has no timeout, 1087 with `_PSS` and the
-governor, and 2622 with an ordinary timeout in its place.
+What still wakes an idle machine:
+
+| Source | Interval |
+|--------|----------|
+| `net-srv`: link state and timers (`net/net-srv/iface.cc`) | 500 ms |
+| `usb-srv`: root ports of UHCI, OHCI and EHCI controllers; xHCI reports changes itself | 250 ms |
+| `cons-srv`: UART, until its first interrupts have arrived | 1 s |
+
+`/proc/cpuidle` counts the wakeups of each CPU (`wake=`), `/proc/perf` the switches to each task. A remote shell that
+reads them adds wakeups of its own.
+
+Before these changes, with 2 CPUs (KVM), idle at the text shell for 22 s: 893 wakeups with autonomous `_CPC`, where the
+driver has no timeout, 1087 with `_PSS` and the governor, and 2622 with an ordinary timeout in its place.
 
 Zen 2 with 32 CPUs (the DG1 machine), one boot, `_CPC` through PCC, autonomous. The clock comes from a chain of dependent additions
 over about 0.2 s, in MHz:
