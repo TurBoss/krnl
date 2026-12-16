@@ -22,6 +22,7 @@ struct HwCaps {
     bool geometry = true, stream_out = true, cube_arrays = true;
     bool surface_swizzle = true; // surfaces select the channels, otherwise the shaders do (CgOptions::tex_swizzle)
     bool copy_consts = true;     // constants in GPU memory can be copied into push buffers, otherwise they are pulled
+    bool system_copies = false;  // tiled copies may use system memory when the pool is full
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
     bool logic_int = true;       // logic operations also on targets that are not UNORM
