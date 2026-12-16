@@ -35,4 +35,9 @@ A file system registers with `kServeFiles`. It then gets
   whatever `file_offset` is. Appends of several open files do not overwrite each other. A `write()` of more than
   2 KiB is several requests, between which others can append.
 
-`filetest` checks all this on `/fs` and `/ext2/tmp`.
+- `kFtruncate` for files opened for writing (`/fs`, `/ext2`, `/fat`, `/host`, `/nfs`).
+
+`filetest` checks all this on `/fs` and `/ext2/tmp`, `filetest --directory DIR` on any other file system. `/fat` and
+`/host` need `echo start fat-srv > /proc/svc` or `p9-srv` before.
+
+Open: `/fs` and `/ext2` do not keep a file that was deleted or replaced for those who still have it open.

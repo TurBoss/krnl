@@ -5,8 +5,10 @@
 #pragma once
 
 #include "abi/endian.h"
+#include "abi/pci.h"
 #include "abi/ring.h"
 #include "common/ring_client.h"
+#include "common/stop.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -45,7 +47,14 @@ public:
     void yield() const {
         if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
+    bool stopping() const { return usr::stop_requested(); } // waits for long work have to end
     uint64_t now_us() const { return ring_ ? usr::clock_us(*ring_) : 0; }
+    // The device does no DMA now. With `keep` the kernel holds this process's DMA memory if it ends before a call without.
+    int32_t dma_keep(uint32_t bdf, bool keep) const {
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciDmaKeep, 0);
+        q.aux[0] = bdf, q.aux[1] = keep;
+        return ring_ ? usr::ring_call(*ring_, q) : abi::kErrInval;
+    }
     // Zeroed memory the device reaches as well; bus[i] is the address of its i-th 4 KiB page
     uint8_t* dma_alloc(uint32_t pages, uint64_t* bus, uint32_t* handle = nullptr) const {
         if (!ring_) return nullptr;

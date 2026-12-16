@@ -75,7 +75,11 @@ constexpr bool is_pipe_op(abi::GpuCmdOp op) {
 // server is taken off *slice; when that runs out in a draw it returns kPipeMore and pipe_resume() goes on with it.
 constexpr int32_t kPipeMore = 1;
 int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& slice);
-int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr);
+// payload: the data of an upload_head() command, nullptr when it follows its head in cmd.
+int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr,
+                  const uint8_t* payload = nullptr);
+// Words before the data of a command whose data is only copied to a BO, never interpreted; 0: any other command
+uint32_t upload_head(abi::GpuCmdOp op);
 
 // FbDev::mode_missing
 void mode_missing(const fb::FbDev* dev, const char* mode);

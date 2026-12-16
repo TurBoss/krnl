@@ -15,6 +15,7 @@ inline constexpr uint32_t kNoV = 0xffffffffu;
 
 inline constexpr uint32_t kFirstGrf = 2;          // g0 and g1 hold thread state for the whole program
 inline constexpr uint32_t kMaxScratch = 2u << 20; // bytes per thread
+inline uint32_t max_cs_threads(const Gen& g) { return g.verx10 < 70 ? kMaxCsThreads6 : kMaxCsThreads; }
 
 // Virtual register of size GRFs. Payloads and responses of messages need consecutive registers; a message that ends the
 // thread must be sourced from g112 and up. Before Gfx7 payloads are in message registers, which cannot be read.

@@ -91,6 +91,10 @@ const char* Isel::plan_constants() {
     Vec<PushRef> cand;
     if (driver) cand.push({kDriverCb, 0});
     for (const S::Image& i : m.images) cand.push({kDriverCb, 1u + i.unit});
+    uint32_t sizes = 0;
+    for (const S::StorageBuf& b : m.sbufs) sizes |= g.verx10 < 70 ? 1u << b.binding / 4 : 0;
+    for (uint32_t k = 0; k < kMaxBufs / 4; ++k)
+        if (sizes >> k & 1) cand.push({kDriverCb, kCsSizes + k});
     const size_t fixed = cand.size(); // never pulled
     auto note_pull = [&](uint16_t b) {
         for (uint16_t x : p.pull)
