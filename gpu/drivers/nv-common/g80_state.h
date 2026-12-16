@@ -69,6 +69,22 @@ inline const TexFmt& tex_fmt(PipeFmt f) {
     return kTexFmt[0];
 }
 
+// Colour target formats beyond the sampled ones (Mesa nv50_formats.c render targets): sRGB and integer surfaces
+inline uint8_t rt_fmt(PipeFmt f) {
+    switch (f) {
+    case PipeFmt::kR8G8B8A8Srgb: return 0xd6;
+    case PipeFmt::kB8G8R8A8Srgb: return 0xd0;
+    case PipeFmt::kR8G8B8A8Uint: return 0xd9;
+    case PipeFmt::kR8G8B8A8Sint: return 0xd8;
+    case PipeFmt::kR16G16Uint: return 0xdd;
+    case PipeFmt::kR16G16Sint: return 0xdc;
+    case PipeFmt::kR32Uint: return 0xe4;
+    case PipeFmt::kR32Sint: return 0xe3;
+    case PipeFmt::kR10G10B10A2Uint: return 0xd2;
+    default: return tex_fmt(f).rt;
+    }
+}
+
 // TIC word 2 SRGB_CONVERSION (Mesa G80_TIC_2_SRGB_CONVERSION); the TSC sets its SRGB_CONVERSION bit always.
 inline uint32_t tic2_srgb(PipeFmt f) { return P::fmt_info(f).srgb ? 0x400u : 0u; }
 

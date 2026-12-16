@@ -113,7 +113,7 @@ struct ZSurf {
 // `active` means the copy is newer than the pitch surface, which resolve() brings up to date with a 2D blit.
 struct CSurf {
     uint64_t key = ~0ull; // VRAM address of the pitch target
-    uint32_t pitch_px = 0, w = 0, h = 0;
+    uint32_t pitch_px = 0, w = 0, h = 0; // texels of 4 bytes, of any 4-byte format (2D copies are raw)
     Mem mem;
     uint32_t last_use = 0;
     bool active = false;

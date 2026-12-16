@@ -245,13 +245,14 @@ bool pitch_surf_ok(const Device& d, const P::Surface& s) {
 }
 
 // Linear render targets and their 2D copies need 64-byte pitches and 256-byte bases (DATA_ERROR otherwise).
+bool pitch_aligned(const Device& d, const P::Surface& s) { return !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff); }
 uint64_t native_slice_va(const Device& d, const P::Surface& s);
 
+// 4-byte formats: the colour copies hold raw texels of 4 bytes. Other pitches draw into a copy (acquire).
 bool colour_ok(const Device& d, const P::Surface& s) {
-    if (s.fmt != PipeFmt::kB8G8R8A8Unorm && s.fmt != PipeFmt::kR8G8B8A8Unorm) return no(d, "colour target format", ev(s.fmt));
+    if (!nv::g80::rt_fmt(s.fmt) || P::fmt_info(s.fmt).bytes != 4) return no(d, "colour target format", ev(s.fmt));
     if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
-    return (pitch_surf_ok(d, s) && !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff)) ||
-           no(d, "colour target pitch or alignment");
+    return pitch_surf_ok(d, s) || no(d, "colour target pitch");
 }
 
 // ---- native 3D layout (pipe_tex_size): the levels of a TexMip copy (mip_chain) in the texture's own storage, so
@@ -313,6 +314,17 @@ uint32_t valid_targets(const P::State& st) {
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) m |= st.color[i].valid() ? 1u << i : 0u;
     return m;
 }
+// Bound targets, then integer ones from bit 16: those change the blend enables
+uint32_t blend_targets(const P::State& st) {
+    uint32_t m = valid_targets(st);
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) m |= P::fmt_is_integer(st.color[i].fmt) ? 1u << (16 + i) : 0u;
+    return m;
+}
+
+// Integer targets do not blend (GL 4.6 section 17.3.6)
+bool blends(const P::State& st, uint32_t i) {
+    return st.color[i].valid() && st.blend[i].enable && !P::fmt_is_integer(st.color[i].fmt);
+}
 
 // G80 blends with one function (BLEND_INDEPENDENT is NVA3+, Mesa nv50_state.c) but enables per target: bound
 // targets that blend must agree on the function. Returns the blending target's state, else target 0's.
@@ -320,7 +332,7 @@ const P::Blend* common_blend(const P::State& st) {
     const P::Blend* f = nullptr;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Blend& b = st.blend[i];
-        if (!st.color[i].valid() || !b.enable) continue;
+        if (!blends(st, i)) continue;
         if (!f) f = &b;
         else if (b.eq_rgb != f->eq_rgb || b.src_rgb != f->src_rgb || b.dst_rgb != f->dst_rgb || b.eq_a != f->eq_a ||
                  b.src_a != f->src_a || b.dst_a != f->dst_a)
@@ -487,7 +499,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         if (!s.valid()) continue;
         Rt& r = t.rt[i];
         t.w = t.w < s.width ? t.w : s.width, t.h = t.h < s.height ? t.h : s.height;
-        r.rt_fmt = tex_fmt(s.fmt).rt, r.h = s.height;
+        r.rt_fmt = nv::g80::rt_fmt(s.fmt), r.h = s.height;
         if (!s.pitch) { // native 3D slice, drawn in place: block-linear like the copies
             r.blk = native_slice_va(d, s), r.pitch = s.width, t.block = true;
             if (!r.blk) return false;
@@ -495,7 +507,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         }
         r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch, r.has_col = true;
         const CSurf* cs = csurf_find(a, r.col, s.pitch / 4);
-        t.block |= cs && (cs->active || cs->clean);
+        t.block |= (cs && (cs->active || cs->clean)) || !pitch_aligned(d, s);
     }
     // samples are counted with a zeta surface bound only, so a counted draw without depth gets one
     for (uint32_t i = 0; count && !t.z && i < t.n; ++i) {
@@ -668,15 +680,16 @@ constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
 void emit_blend(Device& d, Pb& pb, const P::State& st) {
     const P::Blend& b = *common_blend(st);
     const uint32_t valid = valid_targets(st);
-    // LOGIC_OP_ENABLE, LOGIC_OP (GL enum); all bound targets are UNORM (colour_ok), float ones would be unaffected
+    // LOGIC_OP_ENABLE, LOGIC_OP (GL enum)
     const bool logic = st.blend[0].logic && valid;
     pb.mthd(k3d, mLogicOp, logic ? 1 : 0, 0x1500u + static_cast<uint32_t>(st.blend[0].logic_op));
     if (d.chip->cls_3d >= 0x8597) pb.mthd(k3d, mBlendIndependent, 0);
-    const bool blend = b.enable;
+    bool blend = false;
+    for (uint32_t i = 0; i < st.ncolor; ++i) blend |= blends(st, i);
     if (st.ncolor > 1) {
         pb.mthd(k3d, mBlendEnableCommon, 0);
         pb.hdr(k3d, mBlendEnable, P::kMaxTargets);
-        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.word(valid >> i & 1 && st.blend[i].enable ? 1 : 0);
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.word(i < st.ncolor && blends(st, i) ? 1 : 0);
     } else {
         pb.mthd(k3d, mBlendEnableCommon, 1);
         pb.mthd(k3d, mBlendEnable, blend ? 1 : 0);
@@ -1128,7 +1141,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] ||
             ((st.rs.flags & abi::kPipeRsPolyStipple) && t.h != c.fb_h))
             emit_raster(pb, st.rs, progs[0]->p.clip_mask, t.h);
-        if (!c.valid || l.ncolor != st.ncolor || valid_targets(l) != valid_targets(st) ||
+        if (!c.valid || l.ncolor != st.ncolor || blend_targets(l) != blend_targets(st) ||
             __builtin_memcmp(l.blend, st.blend, st.ncolor ? st.ncolor * sizeof(P::Blend) : sizeof(P::Blend)) ||
             __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)))
             emit_blend(d, pb, st);
@@ -1279,7 +1292,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         for (uint32_t i = 0; i < 6; ++i) out[i] = abi::cpu_to_le32(fu(v[i]));
         zs_mode &= ~2u;
     }
-    Pb pb(d, 42 + 2 * (st.ncolor ? st.ncolor - 1 : 0) + kOrderWords + target_words(t.n) + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
+    Pb pb(d, 42 + 7 * (st.ncolor ? st.ncolor - 1 : 0) + kOrderWords + target_words(t.n) + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
     if (!pb.ok()) return no(d, "push buffer");
     order_after_2d(pb, c);
     samplecnt(pb, c, false);
@@ -1296,14 +1309,23 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         pb.mthd(k3d, mStencilFrontRef + 4, 0xff);
         pb.mthd(k3d, mClearStencil, cl.stencil);
     }
+    // CLEAR_COLOR holds the colour bits: integer targets take the integer values (Mesa nv50_clear, a union)
+    int cint = -1;
+    auto clear_color = [&](uint32_t i) {
+        const int in = P::fmt_is_integer(st.color[i].fmt);
+        if (in == cint) return;
+        cint = in;
+        pb.mthd(k3d, mClearColor, in ? cl.color_bits[0] : fu(cl.color[0]), in ? cl.color_bits[1] : fu(cl.color[1]),
+                in ? cl.color_bits[2] : fu(cl.color[2]), in ? cl.color_bits[3] : fu(cl.color[3]));
+    };
     if (cany) {
         pb.mthd(k3d, mColorMaskCommon, 1);
         pb.mthd(k3d, mColorMask, 0x1111);
-        pb.mthd(k3d, mClearColor, fu(cl.color[0]), fu(cl.color[1]), fu(cl.color[2]), fu(cl.color[3]));
+        if (cmask[0]) clear_color(0);
     }
     if (zs_mode || cmask[0]) pb.mthd(k3d, mClearBuffers, cmask[0] << 2 | zs_mode);
     for (uint32_t i = 1; i < st.ncolor; ++i)
-        if (cmask[i]) pb.mthd(k3d, mClearBuffers, i << 6 | cmask[i] << 2);
+        if (cmask[i]) clear_color(i), pb.mthd(k3d, mClearBuffers, i << 6 | cmask[i] << 2);
     if (quad) {
         if (a.code_dirty) {
             pb.mthd(k3d, mCodeCbFlush, 0);

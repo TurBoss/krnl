@@ -562,11 +562,31 @@ namespace {
 Surf2d pitch_of(const CSurf& c) { return {kVmBase + c.key, c.pitch_px * 4, c.w, c.h, false}; }
 Surf2d block_of(const CSurf& c) { return {kVmColorBase + c.mem.vram, 0, c.w, c.h, true}; }
 
+// 2D pitch surfaces need 64-byte pitches and 256-byte bases: other targets copy row by row (as zeta_copy)
+bool pitch_aligned(const CSurf& c) { return !((c.pitch_px * 4) & 63) && !(c.key & 0xff); }
+
+bool csurf_copy(Device& d, const CSurf& c, bool to_pitch) {
+    if (pitch_aligned(c)) {
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        to_pitch ? copy2d(pb, pitch_of(c), block_of(c), c.w, c.h) : copy2d(pb, block_of(c), pitch_of(c), c.w, c.h);
+        return true;
+    }
+    const Surf2d blk = block_of(c);
+    for (uint32_t y = 0; y < c.h; ++y) {
+        const uint64_t row = c.key + uint64_t{y} * c.pitch_px * 4, base = row & ~uint64_t{0xff};
+        const uint32_t x = static_cast<uint32_t>(row - base) / 4, w = x + c.w;
+        const Surf2d line{kVmBase + base, (w * 4 + 63) & ~63u, w, 1, false};
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        to_pitch ? copy_rect(pb, line, blk, x, 0, 0, y, c.w, 1) : copy_rect(pb, blk, line, 0, y, x, 0, c.w, 1);
+    }
+    return true;
+}
+
 bool resolve_one(Device& d, CSurf& c) {
     if (!c.active) return true;
-    Pb pb(d, kCopyWords);
-    if (!pb.ok()) return false;
-    copy2d(pb, pitch_of(c), block_of(c), c.w, c.h);
+    if (!csurf_copy(d, c, true)) return false;
     pad_dirty(d, c.key, uint64_t{c.pitch_px} * 4 * c.h);
     c.active = false;
     c.clean = true;
@@ -676,11 +696,7 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
         }
         c = &a.cs[a.cs.size() - 1];
     }
-    if (!c->active && !c->clean && !fill) {
-        Pb pb(d, kCopyWords);
-        if (!pb.ok()) return nullptr;
-        copy2d(pb, block_of(*c), pitch_of(*c), w, h);
-    }
+    if (!c->active && !c->clean && !fill && !csurf_copy(d, *c, false)) return nullptr;
     c->active = true;
     c->clean = false;
     c->last_use = next_seq(d);
@@ -1402,7 +1418,7 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
         if (!c.active || c.key != key) continue;
         if (x >= c.w || y >= c.h) break;
         const uint32_t rw = w < c.w - x ? w : c.w - x, rh = h < c.h - y ? h : c.h - y;
-        if (rw == c.w && rh == c.h) {
+        if ((rw == c.w && rh == c.h) || !pitch_aligned(c)) { // unaligned pitch surfaces copy row by row
             if (!resolve_one(d, c)) return false;
             break;
         }
