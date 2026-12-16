@@ -168,6 +168,8 @@ void polygon(gpu::Vec<FbVert>& in) {
     }
 }
 
+bool provoking_first() { return ctx().provoking == GL_FIRST_VERTEX_CONVENTION; }
+
 // Polygon of the buffered vertices idx[0..n); flat shading gives every vertex the provoking colour
 void polygon_of(const uint32_t* idx, uint32_t n, uint32_t provoking, bool all_edges) {
     GlContext& g = ctx();
@@ -185,9 +187,10 @@ void polygon_of(const uint32_t* idx, uint32_t n, uint32_t provoking, bool all_ed
 void line_of(uint32_t a, uint32_t b, bool reset) {
     const GlContext& g = ctx();
     FbVert va = g.fb_verts[a];
+    FbVert vb = g.fb_verts[b];
     if (g.shade_model == GL_FLAT)
-        for (int c = 0; c < 4; ++c) va.col[c] = g.fb_verts[b].col[c];
-    line(va, g.fb_verts[b], reset);
+        for (int c = 0; c < 4; ++c) (provoking_first() ? vb : va).col[c] = (provoking_first() ? va : vb).col[c];
+    line(va, vb, reset);
 }
 
 // Raster position as one vertex of a pixel token (bitmap, draw and copy pixels)
@@ -250,6 +253,7 @@ void glint::fb_vertex(float x, float y, float z, float w) {
 
 void glint::fb_end(GLenum mode) {
     const uint32_t n = static_cast<uint32_t>(ctx().fb_verts.count);
+    const bool first = provoking_first();
     switch (mode) {
     case GL_POINTS:
         for (uint32_t i = 0; i < n; ++i) point(ctx().fb_verts[i]);
@@ -265,31 +269,31 @@ void glint::fb_end(GLenum mode) {
     case GL_TRIANGLES:
         for (uint32_t i = 0; i + 2u < n; i += 3u) {
             const uint32_t t[3] = {i, i + 1u, i + 2u};
-            polygon_of(t, 3u, i + 2u, false);
+            polygon_of(t, 3u, first ? i : i + 2u, false);
         }
         break;
     case GL_TRIANGLE_STRIP:
         for (uint32_t i = 0; i + 2u < n; ++i) {
             const uint32_t t[3] = {(i & 1u) ? i + 1u : i, (i & 1u) ? i : i + 1u, i + 2u};
-            polygon_of(t, 3u, i + 2u, true);
+            polygon_of(t, 3u, first ? i : i + 2u, true);
         }
         break;
     case GL_TRIANGLE_FAN:
         for (uint32_t i = 1; i + 1u < n; ++i) {
             const uint32_t t[3] = {0u, i, i + 1u};
-            polygon_of(t, 3u, i + 1u, true);
+            polygon_of(t, 3u, first ? i : i + 1u, true);
         }
         break;
     case GL_QUADS:
         for (uint32_t i = 0; i + 3u < n; i += 4u) {
             const uint32_t q[4] = {i, i + 1u, i + 2u, i + 3u};
-            polygon_of(q, 4u, i + 3u, false);
+            polygon_of(q, 4u, first ? i : i + 3u, false);
         }
         break;
     case GL_QUAD_STRIP:
         for (uint32_t i = 0; i + 3u < n; i += 2u) {
             const uint32_t q[4] = {i, i + 1u, i + 3u, i + 2u};
-            polygon_of(q, 4u, i + 3u, true);
+            polygon_of(q, 4u, first ? i : i + 3u, true);
         }
         break;
     case GL_POLYGON:

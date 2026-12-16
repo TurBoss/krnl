@@ -223,17 +223,21 @@ struct GlTexCoordArray {
     GLsizei     va_uv_count; // EXT_vertex_array: static elements given to glTexCoordPointerEXT
 };
 
-struct GlTexUnit : GlTexCoordArray {
+// Texture environment of a unit (GL 2.1 section 3.8.13)
+struct GlTexEnv {
+    GLenum env_mode, combine_rgb, combine_alpha;
+    GLenum src_rgb[3], src_alpha[3], op_rgb[3], op_alpha[3]; // GL_COMBINE arguments (GL 2.1 table 3.24)
+    float  rgb_scale, alpha_scale;
+    float  env_color[4];
+    float  lod_bias; // GL_TEXTURE_FILTER_CONTROL bias added to the object's (GL 2.1 section 3.8.8)
+};
+
+struct GlTexUnit : GlTexCoordArray, GlTexEnv {
     bool        tex_en[kTgtCount];
     uint8_t     gen_en; // bits: GL_TEXTURE_GEN_S, T, R, Q, GL_TEXTURE_CUBE_MAP
     GLenum      gen_mode[4];               // GL_TEXTURE_GEN_MODE of S, T, R, Q
     float       gen_obj[4][4], gen_eye[4][4]; // GL_OBJECT_PLANE, GL_EYE_PLANE (eye space)
     uint32_t    bound[kTgtCount];
-    GLenum      env_mode, combine_rgb, combine_alpha;
-    GLenum      src_rgb[3], src_alpha[3], op_rgb[3], op_alpha[3]; // GL_COMBINE arguments (GL 2.1 table 3.24)
-    float       rgb_scale, alpha_scale;
-    float       env_color[4];
-    float       lod_bias; // GL_TEXTURE_FILTER_CONTROL bias added to the object's (GL 2.1 section 3.8.8)
     Mat4        tex_stack[kMatrixStackDepth];
     size_t      tex_top;
     bool        tex_non_ident;
@@ -344,18 +348,46 @@ struct GlPointState {
     bool     sprite_lower_left;
 };
 
+// Blending and colour mask of a draw buffer
+struct GlBlend {
+    GLenum  src_rgb, dst_rgb, src_a, dst_a, eq, eq_alpha;
+    bool    en;
+    uint8_t mask; // RGBA write bits
+};
+// All draw buffers, and the modes of the first one as the fixed-function commands know them
+struct GlBlendState {
+    GlBlend blend[kMaxDrawBuffers];
+    bool    blend_add, blend_mul, blend_mul2x, blend_srccol, blend_dsta;
+};
+
+// Pixel transfer, map switches and zoom (GL_PIXEL_MODE_BIT)
+struct GlPixelMode {
+    float   px_scale[4], px_bias[4], depth_scale, depth_bias;
+    int32_t index_shift, index_offset;
+    bool    map_color, map_stencil;
+    float   zoom_x, zoom_y;
+};
+
 struct SavedAttrib {
     GLbitfield mask;
     // GL_ENABLE_BIT
-    bool depth_test, cull_en, blend_en, scissor_en, alpha_test, color_sum_en;
+    bool depth_test, cull_en, scissor_en, alpha_test, color_sum_en, multisample_en, sample_cov_en;
     bool lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en, stencil_test;
     bool poly_offset_fill, poly_offset_line, poly_offset_point;
     uint8_t clip_plane_mask;
-    bool light_en[kMaxGlLights];
+    GlLight lights[kMaxGlLights]; // enables, and GL_LIGHTING_BIT
     bool tex_en[kMaxTexUnits][kTgtCount];
     uint8_t gen_en[kMaxTexUnits];
     uint64_t misc_caps;
     GlPointState point; // GL_POINT_BIT
+    // GL_TRANSFORM_BIT, GL_HINT_BIT, GL_LIST_BIT, GL_MULTISAMPLE_BIT
+    GLenum mat_mode, hints[kHints];
+    float clip_planes[kMaxClipPlanes][4];
+    uint32_t list_base;
+    float sample_cov_val;
+    bool sample_cov_inv;
+    GlPixelMode pixel; // GL_PIXEL_MODE_BIT
+    GLenum read_buffer;
     // GL_EVAL_BIT
     uint64_t eval_caps;
     uint32_t grid1_n, grid2_n[2];
@@ -370,9 +402,7 @@ struct SavedAttrib {
     float vp_gl_y;
     int32_t sc_gl[4];
     // GL_COLOR_BUFFER_BIT
-    bool blend_add, blend_mul, blend_mul2x, blend_srccol, blend_dsta, color_mask_all;
-    uint8_t color_mask;
-    GLenum blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a, blend_eq, blend_eq_alpha;
+    GlBlendState blending; // GL_ENABLE_BIT takes the enables
     GLenum alpha_func, draw_bufs[kMaxDrawBuffers], logic_op;
     float alpha_ref, blend_color[4], clear_color[4];
     uint32_t clear_rgb;
@@ -394,10 +424,11 @@ struct SavedAttrib {
     GLenum cull_face, poly_mode, poly_mode_front, poly_mode_back;
     float poly_offset_factor, poly_offset_units;
     // GL_LINE_BIT, GL_POLYGON_STIPPLE_BIT
+    float line_width;
     uint16_t line_stipple_pattern, line_stipple_factor;
     uint32_t poly_stipple[32];
     // GL_LIGHTING_BIT
-    GLenum shade_model, color_mat_mode, color_mat_face, color_ctrl;
+    GLenum provoking, shade_model, color_mat_mode, color_mat_face, color_ctrl;
     GlMaterial mat, mat_back;
     float light_model_amb[4];
     bool light_two_side, light_local_viewer;
@@ -407,6 +438,7 @@ struct SavedAttrib {
     // GL_TEXTURE_BIT
     uint32_t active_tex_unit;
     uint32_t bound_tex[kMaxTexUnits][kTgtCount];
+    GlTexEnv env[kMaxTexUnits];
     GLenum gen_mode[kMaxTexUnits][4];
     float gen_obj[kMaxTexUnits][4][4], gen_eye[kMaxTexUnits][4][4];
 };
@@ -472,7 +504,7 @@ struct EvalMap {
     DynArray<float> pts; // uorder x vorder control points of k floats, v varying fastest
 };
 
-struct GlContext : GlClientArrays, GlPointState {
+struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      imm_pending; // Begin/End primitives wait for more to join (glsl_imm_flush)
     bool      ready;
     abi::IoRing ring;
@@ -496,22 +528,21 @@ struct GlContext : GlClientArrays, GlPointState {
     float     clear_color[4], clear_depth;
     uint16_t  clear_z16;
     bool      depth_test, depth_write, cull_en;
-    bool      blend_en, blend_add, blend_mul, blend_mul2x, blend_srccol, blend_dsta, scissor_en, alpha_test;
+    bool      scissor_en, alpha_test;
     bool      color_sum_en;
     bool      lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en, stencil_test;
     bool      poly_offset_fill, poly_offset_line, poly_offset_point;
     bool      multisample_en, sample_cov_en, sample_cov_inv, z_is_24s8;
     uint64_t  misc_caps; // enables without an implementation of their own, bit per kMiscCaps entry
     bool      front_ccw, color_mask_all;
-    GLenum    depth_func, alpha_func, shade_model, poly_mode, poly_mode_front, poly_mode_back;
-    GLenum    blend_eq, blend_eq_alpha, color_ctrl, color_mat_mode;
+    GLenum    depth_func, alpha_func, provoking, shade_model, poly_mode, poly_mode_front, poly_mode_back;
+    GLenum    color_ctrl, color_mat_mode;
     GLenum    draw_bufs[kMaxDrawBuffers], read_buffer; // window draw buffers
     GLenum    stencil_func, stencil_sfail, stencil_zfail, stencil_zpass;
     uint8_t   stencil_ref, stencil_mask, stencil_writemask, clear_stencil;
     GLenum    stencil_back_func, stencil_back_sfail, stencil_back_zfail, stencil_back_zpass; // GL 2.0 back-face state
     uint8_t   stencil_back_ref, stencil_back_mask, stencil_back_writemask;
     uint32_t  clear_z24;
-    GLenum    blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
     GLenum    fog_coord_src;
     float     alpha_ref, line_width, sample_cov_val;
     float     poly_offset_factor, poly_offset_units;
@@ -529,11 +560,7 @@ struct GlContext : GlClientArrays, GlPointState {
     uint32_t  index_mask;
     float     clear_index, clear_accum[4];
     GLenum    hints[kHints]; // GL_DONT_CARE (0x1100) when zero
-    // Pixel transfer (GL 2.1 section 3.6.5)
-    float     px_scale[4], px_bias[4], depth_scale, depth_bias;
-    int32_t   index_shift, index_offset;
-    bool      map_color, map_stencil, unpack_lsb, unpack_swap, pack_swap;
-    float     zoom_x, zoom_y;
+    bool      unpack_lsb, unpack_swap, pack_lsb, pack_swap;
     DynArray<float> pixel_maps[kPixelMaps]; // GL_PIXEL_MAP_I_TO_I.. A_TO_A; empty is the initial one-entry 0 map
     EvalMap   eval1[kEvalMaps], eval2[kEvalMaps];
     uint32_t  grid1_n, grid2_n[2]; // glMapGrid segments
@@ -552,7 +579,7 @@ struct GlContext : GlClientArrays, GlPointState {
     DynArray<GLuint> names;
     DynArray<FbVert> fb_verts;
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
-    uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
+    uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs;
     uint8_t   clip_plane_mask;
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
@@ -563,6 +590,7 @@ struct GlContext : GlClientArrays, GlPointState {
     uint32_t  active_tex_unit, client_tex_unit;
     uint32_t  bound_vbo, bound_ibo, active_prog, bound_fbo, read_fbo, bound_rbo;
     uint32_t  bound_pack_buf, bound_unpack_buf; // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
+    uint32_t  bound_copy_read, bound_copy_write; // ARB_copy_buffer
     DynArray<GlFbo>       fbos;
     DynArray<GlRbo>       rbos;
     DynArray<GlTexRt>     tex_rts;
@@ -613,7 +641,6 @@ struct GlContext : GlClientArrays, GlPointState {
     using GlAttrib = GlVertexAttrib;
     GlAttrib  attribs[gpu::pipe::kMaxAttribs];
     float     attr_cur[gpu::pipe::kMaxAttribs][4];
-    uint8_t   color_mask;     // RGBA write mask bits
     GLenum    cull_face;      // GL_FRONT, GL_BACK, GL_FRONT_AND_BACK
     bool      prog_point_size; // GL_VERTEX_PROGRAM_POINT_SIZE
 
@@ -742,6 +769,8 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_ELEMENT_ARRAY_BUFFER: return &g.bound_ibo;
     case GL_PIXEL_PACK_BUFFER:    return &g.bound_pack_buf;
     case GL_PIXEL_UNPACK_BUFFER:  return &g.bound_unpack_buf;
+    case GL_COPY_READ_BUFFER:     return &g.bound_copy_read;
+    case GL_COPY_WRITE_BUFFER:    return &g.bound_copy_write;
     default:                      return nullptr;
     }
 }
@@ -870,8 +899,8 @@ public:
 struct SavedClientAttrib {
     GLbitfield      mask;
     UnpackState     unpack;
-    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
-    bool            pack_swap;
+    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs;
+    bool            pack_lsb, pack_swap;
     GlClientArrays  arrays;
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
@@ -1119,6 +1148,17 @@ bool fb_draw_ok();
 bool fb_read_ok();
 void fb_apply_coords();
 void fb_color_write();
+// gl_blend.cc
+void blend_init(GlContext& g);
+void blend_enable(uint32_t first, uint32_t end, bool on); // draw buffers [first, end)
+bool blend_state_name(GLenum pname);
+GLenum blend_state(const GlBlend& b, GLenum pname); // GL_BLEND_SRC .. GL_BLEND_EQUATION_ALPHA
+// Colour channels any draw buffer writes, or with all those every one writes
+inline uint8_t color_write_mask(const GlContext& g, bool all = false) {
+    uint8_t any = 0, every = 0xf;
+    for (uint32_t i = 0, n = max_draw_buffers(g); i < n; ++i) any |= g.blend[i].mask, every &= g.blend[i].mask;
+    return all ? every : any;
+}
 GLenum fb_draw_buffer(const GlContext& g, uint32_t i = 0);
 bool fb_any_draw_buffer(const GlContext& g);
 GLenum fb_read_buffer(const GlContext& g);

@@ -455,6 +455,19 @@ void           glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a);
 void           glClearDepth(GLclampd depth);
 void           glClear(GLbitfield mask);
 void           glEnable(GLenum cap);
+// GL_EXT_draw_buffers2, GL_ARB_draw_buffers_blend
+void           glEnableIndexedEXT(GLenum target, GLuint index);
+void           glDisableIndexedEXT(GLenum target, GLuint index);
+GLboolean      glIsEnabledIndexedEXT(GLenum target, GLuint index);
+void           glColorMaskIndexedEXT(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a);
+void           glGetBooleanIndexedvEXT(GLenum target, GLuint index, GLboolean* data);
+void           glGetIntegerIndexedvEXT(GLenum target, GLuint index, GLint* data);
+void           glBlendEquationiARB(GLuint buf, GLenum mode);
+void           glBlendEquationSeparateiARB(GLuint buf, GLenum modeRGB, GLenum modeAlpha);
+void           glBlendFunciARB(GLuint buf, GLenum src, GLenum dst);
+void           glBlendFuncSeparateiARB(GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+// GL_EXT_provoking_vertex, GL_ARB_provoking_vertex
+void           glProvokingVertexEXT(GLenum mode);
 void           glDisable(GLenum cap);
 GLboolean      glIsEnabled(GLenum cap);
 void           glFrontFace(GLenum mode);
@@ -595,6 +608,9 @@ void      glGenBuffers(GLsizei n, GLuint* buffers);
 void      glDeleteBuffers(GLsizei n, const GLuint* buffers);
 void      glBindBuffer(GLenum target, GLuint buffer);
 void      glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage);
+// GL_ARB_copy_buffer
+void      glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset,
+                              GLsizeiptr size);
 void      glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data);
 GLvoid*   glMapBuffer(GLenum target, GLenum access);
 GLboolean glUnmapBuffer(GLenum target);
@@ -1680,6 +1696,14 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_DEPTH_TEXTURE_MODE                   0x884Bu
 #define GL_COMPARE_R_TO_TEXTURE                 0x884Eu
 #define GL_BLEND_COLOR                          0x8005u
+// GL_ARB_copy_buffer, GL_ARB_depth_clamp, GL_EXT_provoking_vertex
+#define GL_COPY_READ_BUFFER                     0x8F36u
+#define GL_COPY_WRITE_BUFFER                    0x8F37u
+#define GL_DEPTH_CLAMP                          0x864Fu
+#define GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION 0x8E4Cu
+#define GL_FIRST_VERTEX_CONVENTION              0x8E4Du
+#define GL_LAST_VERTEX_CONVENTION               0x8E4Eu
+#define GL_PROVOKING_VERTEX                     0x8E4Fu
 #define GL_BLEND_EQUATION                       0x8009u
 #define GL_QUERY_COUNTER_BITS                   0x8864u
 #define GL_CURRENT_QUERY                        0x8865u

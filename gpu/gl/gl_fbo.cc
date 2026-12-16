@@ -504,7 +504,7 @@ bool fb_read_alpha(const GlContext& g) {
 
 void fb_color_write() {
     GlContext& g = ctx();
-    const bool en = g.color_mask != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.color);
+    const bool en = color_write_mask(g) != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.color);
     if (en == g.color_mask_all) return;
     flush_tris();
     g.color_mask_all = en;
@@ -986,9 +986,11 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     const size_t row_px = g.pack_row_len ? g.pack_row_len : w;
     const size_t align = g.pack_align ? g.pack_align : 1u;
     const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
+    const bool is3d = k == kTgt3D; // images of a 3D texture follow each other at GL_PACK_IMAGE_HEIGHT rows
+    const size_t img_rows = is3d && g.pack_img_height ? g.pack_img_height : h, skip = is3d ? g.pack_skip_imgs : 0u;
     for (uint32_t z = 0; z < slices; ++z)
         read_tex_slice(g, t, static_cast<uint32_t>(level), face < kCubeFaces && !stored ? face : z, w, h, format, type,
-                       static_cast<uint8_t*>(pixels) + size_t{z} * h * stride, stride, bpp, stored);
+                       static_cast<uint8_t*>(pixels) + (size_t{z} + skip) * img_rows * stride, stride, bpp, stored);
 }
 
 namespace glint {

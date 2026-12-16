@@ -9,7 +9,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing };
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp };
 
 struct Ext {
     const char* name;
@@ -17,6 +17,7 @@ struct Ext {
 };
 
 constexpr Ext kExts[] = {
+    {"GL_ARB_copy_buffer", kNone},
     {"GL_ARB_map_buffer_range", kNone},
     {"GL_ARB_multitexture", kNone},
     {"GL_ARB_pixel_buffer_object", kNone},
@@ -34,8 +35,10 @@ constexpr Ext kExts[] = {
     {"GL_EXT_secondary_color", kNone},
     {"GL_EXT_vertex_array", kNone},
     {"GL_SGIS_generate_mipmap", kNone},
+    {"GL_ARB_depth_clamp", kDepthClamp},
     {"GL_ARB_depth_texture", kShadow},
     {"GL_ARB_draw_buffers", kGlsl},
+    {"GL_ARB_draw_buffers_blend", kIndepBlend},
     {"GL_ARB_draw_instanced", kInstancing},
     {"GL_ARB_fragment_program", kGlsl},
     {"GL_ARB_fragment_shader", kGlsl},
@@ -45,6 +48,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_occlusion_query", kQuery},
     {"GL_ARB_point_parameters", kGlsl},
     {"GL_ARB_point_sprite", kGlsl},
+    {"GL_ARB_provoking_vertex", kGlsl},
     {"GL_ARB_shader_objects", kGlsl},
     {"GL_ARB_shading_language_100", kGlsl},
     {"GL_ARB_shadow", kShadow},
@@ -58,9 +62,11 @@ constexpr Ext kExts[] = {
     {"GL_EXT_blend_equation_separate", kGlsl},
     {"GL_EXT_blend_minmax", kGlsl},
     {"GL_EXT_blend_subtract", kGlsl},
+    {"GL_EXT_draw_buffers2", kIndepBlend},
     {"GL_EXT_draw_instanced", kInstancing},
     {"GL_EXT_framebuffer_blit", kGlsl},
     {"GL_EXT_packed_depth_stencil", kGlsl},
+    {"GL_EXT_provoking_vertex", kGlsl},
     {"GL_EXT_shadow_funcs", kShadow},
     {"GL_EXT_stencil_wrap", kGlsl},
     {"GL_EXT_texture3D", kTex3d},
@@ -84,6 +90,8 @@ bool has(Need n) {
     case kShadow: return f & abi::kPipeFeatShadow;
     case kTex3d: return f & abi::kPipeFeatTex3d;
     case kInstancing: return f & abi::kPipeFeatInstancing;
+    case kIndepBlend: return f & abi::kPipeFeatIndepBlend;
+    case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
     default: return true;
     }
 }
