@@ -1,5 +1,5 @@
 #!/bin/bash
-# Type one line into the krnl shell on a serial console and print what comes back
+# Type one line into the krnl shell on a serial console or an rshd (telnet) login and print what comes back
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 #
@@ -8,39 +8,63 @@
 # the exit status is 1 on a timeout. HW_RETRY=<n> resends the line up to n times when the shell answers
 # "unknown command" (default 2: the first run of a binary just copied to NFS often does).
 # The line is written in one burst; HW_PACE=<ms> spaces the characters instead.
+# HW_HOST=<host>[:port] logs in to rshd instead (port 2323, password RSHD_PASSWORD or "test", prompt "$ ").
 set -u
 tty=${HW_TTY:-/dev/ttyUSB0}
 w=$1; shift
-until_re=${HW_UNTIL:-'^krnl\$ ?$'}
 tries=${HW_RETRY:-2}
-stty -F "$tty" 115200 cs8 -cstopb -parenb raw -echo -crtscts clocal
 mkdir -p "${HW_LOG:-tmp/hw}"
 log=$(mktemp "${HW_LOG:-tmp/hw}/serial.XXXXXX")
 line="$*"$'\n'
+if [ -n "${HW_HOST:-}" ]; then
+	until_re=${HW_UNTIL:-'^\$ ?$'}
+	host=${HW_HOST%:*}; port=2323; [ "$host" = "$HW_HOST" ] || port=${HW_HOST##*:}
+	exec 3<>"/dev/tcp/$host/$port" || { rm -f "$log"; echo "hw-serial: no rshd on $HW_HOST" >&2; exit 1; }
+else
+	until_re=${HW_UNTIL:-'^krnl\$ ?$'}
+	stty -F "$tty" 115200 cs8 -cstopb -parenb raw -echo -crtscts clocal
+fi
 
 send() {
-	if [ "${HW_PACE:-0}" -gt 0 ]; then
+	if [ -n "${HW_HOST:-}" ]; then
+		printf '%s' "$line" >&3
+	elif [ "${HW_PACE:-0}" -gt 0 ]; then
 		for ((i = 0; i < ${#line}; i++)); do printf '%s' "${line:i:1}" > "$tty"; sleep "0.$(printf '%03d' "$HW_PACE")"; done
 	else
 		printf '%s' "$line" > "$tty"
 	fi
 }
 
-# Output since byte offset $1 of the log.
-since() { tail -c +$(($1 + 1)) "$log" | tr -d '\r'; }
+# Output since byte offset $1 of the log, without CR and telnet negotiation bytes.
+since() { tail -c +$(($1 + 1)) "$log" | LC_ALL=C tr -d '\r\000\001\003\373\374\375\376\377'; }
 
-timeout $((w * (tries + 1) + 2)) cat "$tty" > "$log" & p=$!
+# Waits up to $1 s for the ERE $2 in the output since byte offset $3.
+wait_for() {
+	local end=$((SECONDS + $1))
+	while [ $SECONDS -lt $end ] && kill -0 $p 2>/dev/null; do
+		since "$3" | grep -a -q -E "$2" && return 0
+		sleep 0.2
+	done
+	return 1
+}
+
+if [ -n "${HW_HOST:-}" ]; then
+	timeout $((w * (tries + 1) + 20)) cat <&3 > "$log" & p=$!
+else
+	timeout $((w * (tries + 1) + 20)) cat "$tty" > "$log" & p=$!
+fi
 sleep 0.3
+if [ -n "${HW_HOST:-}" ]; then
+	wait_for 8 'assword:' 0 && printf '%s\n' "${RSHD_PASSWORD:-test}" >&3 && wait_for 8 '^\$ ?$' 0 ||
+		{ kill $p 2>/dev/null; rm -f "$log"; echo "hw-serial: rshd login on $HW_HOST failed" >&2; exit 1; }
+	skip=$(stat -c %s "$log")
+fi
 rc=1
 while :; do
 	from=$(stat -c %s "$log")
 	send
-	end=$((SECONDS + w))
 	rc=1
-	while [ $SECONDS -lt $end ] && kill -0 $p 2>/dev/null; do
-		sleep 0.2
-		since "$from" | grep -a -q -E "$until_re" && { rc=0; break; }
-	done
+	wait_for "$w" "$until_re" "$from" && rc=0
 	if [ $tries -gt 0 ] && since "$from" | grep -a -q 'unknown command:'; then
 		tries=$((tries - 1))
 		continue
@@ -49,7 +73,8 @@ while :; do
 done
 sleep 0.2
 kill $p 2>/dev/null; wait $p 2>/dev/null
-tr -d '\r' < "$log"
+[ -n "${HW_HOST:-}" ] && printf 'exit\n' >&3
+since "${skip:-0}"
 rm -f "$log"
 [ $rc -eq 0 ] || echo "hw-serial: no end pattern within ${w} s" >&2
 exit $rc

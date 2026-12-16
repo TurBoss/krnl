@@ -498,12 +498,15 @@ const Mat4& get_mvp() {
     return g.mvp_cached;
 }
 
-uint32_t unit_tex_gem(size_t unit) {
+// The fixed-function BO sampled by a unit; false when creating it failed (GL_OUT_OF_MEMORY)
+bool unit_tex_gem(size_t unit, uint32_t& bo) {
     GlContext& g = ctx();
-    if (unit >= kMaxTexUnits) return 0u;
+    bo = 0u;
+    if (unit >= kMaxTexUnits) return true;
     const GlTexUnit& tu = g.tex_units[unit];
-    const GlTexture* tp = tu.tex_en[kTgt2D] ? find_tex(g, tu.bound[kTgt2D]) : nullptr;
-    return tp ? tp->gem_handle : 0u;
+    GlTexture* tp = tu.tex_en[kTgt2D] ? find_tex(g, tu.bound[kTgt2D]) : nullptr;
+    if (!tp || !tex_gem_defined(*tp)) return true;
+    return (bo = tex_gem_bo(*tp)) != 0u;
 }
 
 void push_screen_tri_raw(const ScreenTri& tri, bool use_tex, uint32_t tgem) {
@@ -768,8 +771,8 @@ void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
     if (g.depth_test && g.depth_func == GL_NEVER) return;
     if (g.cull_en && g.cull_mode == CullMode::kNone) return;
 
-    const uint32_t tgem0 = unit_tex_gem(0u);
-    const uint32_t tgem1 = unit_tex_gem(1u);
+    uint32_t tgem0 = 0u, tgem1 = 0u;
+    if (!unit_tex_gem(0u, tgem0) || !unit_tex_gem(1u, tgem1)) return;
     const bool use_tex0 = (tgem0 != 0u);
     if (use_tex0 && g.tex_units[0].env_mode == GL_REPLACE) {
         a.r = a.g = a.b = a.a = 1.0f;
@@ -1246,33 +1249,20 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.width = g.width; gc.height = g.height; gc.bpp = 32u;
-    if ((g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u) {
-        gc.flags = abi::kGemFlagScanout | abi::kGemFlagVram;
-        abi::DrmResp r0{};
-        if (drm_call(gc, &r0) && r0.handle != 0u) {
-            g.bo[0] = r0.handle;
-            g.bo[1] = r0.handle;
-            gc.flags = abi::kGemFlagVram;
-            abi::DrmResp r1{};
-            if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
-                g.bo[1] = r1.handle;
-                g.double_buf = true;
-            }
-        }
-    } else {
-        // Software rasterizer: render into an offscreen cached-RAM backbuffer
-        // instead of directly into uncacheable MMIO scanout, then blit on kPresent.
+    // Both BOs take turns as the back buffer. On a fixed scanout, drawing
+    // into either one must leave the displayed frame intact until kPresent.
+    const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
+    const bool direct = accelerated && (!double_buffer || (g.caps & abi::kDrmCapHwScanout));
+    gc.flags = abi::kGemFlagVram | (direct ? abi::kGemFlagScanout : 0u);
+    abi::DrmResp r0{};
+    if (drm_call(gc, &r0) && r0.handle != 0u) {
+        g.bo[0] = g.bo[1] = r0.handle;
+        g.front_present = !direct;
         gc.flags = abi::kGemFlagVram;
-        abi::DrmResp r0{};
-        if (drm_call(gc, &r0) && r0.handle != 0u) {
-            g.bo[0] = r0.handle;
-            g.bo[1] = r0.handle;
-            g.front_present = true;
-            abi::DrmResp r1{};
-            if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
-                g.bo[1] = r1.handle;
-                g.double_buf = true;
-            }
+        abi::DrmResp r1{};
+        if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
+            g.bo[1] = r1.handle;
+            g.double_buf = true;
         }
     }
     // Z24S8 for hardware without 16-bit depth, and for pipe drivers, whose visual reports 24 depth and 8 stencil bits
@@ -3200,7 +3190,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
             w = p.width, h = p.height, d = p.depth, base = p.base, ifmt = p.ifmt, samples = p.samples, fixed = !p.samples || p.fixed_samples;
     } else if (const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
                t && t->width &&
-               (g.glsl && t->pipe_handle ? (tex_levels(*t, face) >> l & 1u) != 0u : l == 0u && t->gem_handle)) {
+               (g.glsl && t->pipe_handle ? (tex_levels(*t, face) >> l & 1u) != 0u : l == 0u && tex_gem_defined(*t))) {
         auto dim = [&](uint32_t v) { return v >> l ? v >> l : 1u; };
         w = dim(t->width), h = dim(t->height), d = tex_slices(*t, t->depth, l);
         samples = t->samples, fixed = t->fixed_samples;
@@ -4141,7 +4131,7 @@ void glDeleteTextures(GLsizei n, const GLuint* textures) {
             drm_call(cl, &clr);
         }
         t.allocated = false;
-        t.gem_handle = 0u;
+        t.gem_handle = 0u, t.gem_defer = false;
         if (t.buffer) t.buffer = 0u, sweep_buffers();
         for (size_t u = 0u; u < kMaxTexUnits; ++u)
             for (uint32_t k = 0; k < kTgtCount; ++k)
@@ -4375,10 +4365,16 @@ struct StripBorder {
 };
 } // namespace
 
-// Level 0 storage of the fixed-function copy; want_fmt is the GlTexture::tex_fmt code
+static bool gem_mips_ok(const GlContext& g, uint32_t w, uint32_t h) {
+    return (g.caps & abi::kDrmCapTex16) != 0u &&
+           ((g.caps & abi::kDrmCapTexAny) != 0u || ((w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u));
+}
+
+// Level 0 storage of the fixed-function copy; want_fmt is the GlTexture::tex_fmt code. Pipe drivers sample the
+// pipe copy, so their BO is created only when a fixed-function path needs it (tex_gem_bo).
 bool glint::tex_gem_alloc(GlTexture& tex, uint32_t w, uint32_t h, uint8_t want_fmt) {
     GlContext& g = ctx();
-    if (tex.gem_handle == 0u || tex.width != w || tex.height != h || tex.tex_fmt != want_fmt) {
+    if (!tex_gem_defined(tex) || tex.width != w || tex.height != h || tex.tex_fmt != want_fmt) {
         if (tex.gem_handle != 0u) {
             abi::DrmReq cl{};
             cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
@@ -4387,31 +4383,36 @@ bool glint::tex_gem_alloc(GlTexture& tex, uint32_t w, uint32_t h, uint8_t want_f
             drm_call(cl, &clr);
             tex.gem_handle = 0u;
         }
-        abi::DrmReq tgc{};
-        tgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
-        tgc.flags = abi::kGemFlagVram;
-        if (want_fmt == 1u)      tgc.flags |= abi::kGemFlagFmtRgb565;
-        else if (want_fmt == 2u) tgc.flags |= abi::kGemFlagFmtArgb4444;
-        else if (want_fmt == 3u) tgc.flags |= abi::kGemFlagFmtArgb1555;
-        if ((g.caps & abi::kDrmCapTex16) != 0u &&
-            ((g.caps & abi::kDrmCapTexAny) != 0u || ((w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u))) {
-            tgc.flags |= abi::kGemFlagMipmap;
-        }
-        tgc.width = w; tgc.height = h; tgc.bpp = (want_fmt != 0u) ? 16u : 32u;
-        abi::DrmResp tr{};
-        if (!drm_call(tgc, &tr) || tr.handle == 0u) return set_err(GL_OUT_OF_MEMORY), false;
-        tex.gem_handle = tr.handle;
         tex.width = w; tex.height = h;
         tex.tex_fmt = want_fmt;
         tex.has_mips = false;
-        tex.gem_mips = (tgc.flags & abi::kGemFlagMipmap) != 0u;
+        tex.gem_mips = gem_mips_ok(g, w, h);
+        tex.gem_defer = true;
+        if (!(g.glsl && (g.caps & abi::kDrmCapPipeHw)) && !tex_gem_bo(tex)) return tex.gem_defer = false, false;
     }
     return true;
 }
 
+// The fixed-function BO of a defined level 0, created on first use; 0 and GL_OUT_OF_MEMORY when that fails
+uint32_t glint::tex_gem_bo(GlTexture& tex) {
+    if (tex.gem_handle || !tex.gem_defer) return tex.gem_handle;
+    abi::DrmReq tgc{};
+    tgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+    tgc.flags = abi::kGemFlagVram;
+    if (tex.tex_fmt == 1u)      tgc.flags |= abi::kGemFlagFmtRgb565;
+    else if (tex.tex_fmt == 2u) tgc.flags |= abi::kGemFlagFmtArgb4444;
+    else if (tex.tex_fmt == 3u) tgc.flags |= abi::kGemFlagFmtArgb1555;
+    if (tex.gem_mips) tgc.flags |= abi::kGemFlagMipmap;
+    tgc.width = tex.width; tgc.height = tex.height; tgc.bpp = tex.tex_fmt != 0u ? 16u : 32u;
+    abi::DrmResp tr{};
+    if (!drm_call(tgc, &tr) || tr.handle == 0u) return set_err(GL_OUT_OF_MEMORY), 0u;
+    tex.gem_defer = false;
+    return tex.gem_handle = tr.handle;
+}
+
 void glint::tex_gem_write(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, GLenum format,
                           GLenum type, const void* pixels) {
-    if (level < abi::kMaxTexLevels) upload_tex_subrect(t.gem_handle, level, t.tex_fmt, t.base_fmt, x, y, w, h, format, type, pixels);
+    if (level < abi::kMaxTexLevels && tex_gem_bo(t)) upload_tex_subrect(t.gem_handle, level, t.tex_fmt, t.base_fmt, x, y, w, h, format, type, pixels);
 }
 
 void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
@@ -4440,10 +4441,10 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
     if (level > 0) {
         glsl_tex_image(tex, static_cast<uint32_t>(level), 0u, 0u, w, h, w, format, type, pixels, true);
-        if (tex.gem_handle != 0u && pixels && static_cast<uint32_t>(level) < abi::kMaxTexLevels) {
+        if (tex_gem_defined(tex) && pixels && static_cast<uint32_t>(level) < abi::kMaxTexLevels) {
             // Pipe drivers sample the pipe copy only: the fixed-function BO is not uploaded twice
             if (tex_pipe_primary(tex)) tex.gem_stale = true;
-            else upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt, tex.base_fmt,
+            else if (tex_gem_bo(tex)) upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt, tex.base_fmt,
                                     0u, 0u, w, h, format, type, pixels);
             tex.has_mips = true;
             g.state_dirty = true;
@@ -4469,7 +4470,7 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
     if (!tex_gem_alloc(tex, w, h, want_fmt)) return;
     glsl_tex_image(tex, 0u, 0u, 0u, w, h, w, format, type, pixels, true);
     const bool primary = tex_pipe_primary(tex);
-    if (pixels && !primary) upload_tex_subrect(tex.gem_handle, 0u, tex.tex_fmt, tex.base_fmt, 0u, 0u, w, h, format, type, pixels);
+    if (pixels && !primary && tex_gem_bo(tex)) upload_tex_subrect(tex.gem_handle, 0u, tex.tex_fmt, tex.base_fmt, 0u, 0u, w, h, format, type, pixels);
     if (pixels) tex.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase), tex.gem_stale = primary;
     if (pixels && tex.auto_mips) tex_gen_mips(tex);
     tex_changed(tex);
@@ -4481,7 +4482,7 @@ static GlTexture* sub_rect_tex(GLenum target, GLint level, GLint xoffset, GLint 
     GlContext& g = ctx();
     GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[tex_tgt(target)]);
     const uint32_t l = static_cast<uint32_t>(level);
-    if (!t || !t->width || !(g.glsl && t->pipe_handle ? tex_levels(*t, 0) >> l & 1u : t->gem_handle) ||
+    if (!t || !t->width || !(g.glsl && t->pipe_handle ? tex_levels(*t, 0) >> l & 1u : tex_gem_defined(*t)) ||
         (t->immutable && l >= t->storage_levels))
         return set_err(GL_INVALID_OPERATION), nullptr;
     const int64_t lw = t->width >> l ? t->width >> l : 1u, lh = t->height >> l ? t->height >> l : 1u;
@@ -4499,7 +4500,7 @@ static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yo
     GlTexture* texp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
     if (!texp || !sub_format_ok(*texp, format, type)) return;
     GlTexture& tex = *texp;
-    if (!g.ready || !pixels || width == 0 || height == 0 || tex.gem_handle == 0u) return;
+    if (!g.ready || !pixels || width == 0 || height == 0 || !tex_gem_defined(tex)) return;
     if (comp_find(tex, static_cast<uint32_t>(level), kCubeFaces))
         return comp_tex_sub_image(tex, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), xoffset, yoffset, 0, width, height, 1,
                                   format, type, pixels);
@@ -4511,7 +4512,7 @@ static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yo
                    static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<uint32_t>(width), format,
                    type, pixels, false);
     if (tex_pipe_primary(tex)) tex.gem_stale = true;
-    else if (level <= 4)
+    else if (level <= 4 && tex_gem_bo(tex))
         upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt, tex.base_fmt,
                            static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
                            static_cast<uint32_t>(width), static_cast<uint32_t>(height), format, type, pixels);
@@ -6253,11 +6254,12 @@ void glint::tex_gen_mips(GlTexture& t) {
         return;
     }
     // Textures of the programmable pipeline only (cube maps) have no fixed-function BO
-    if (!t.gem_handle) {
+    if (!tex_gem_defined(t)) {
         if (g.glsl && t.pipe_handle && (t.pipe_defined & 1u)) glsl_tex_gen_mips(t);
         g.state_dirty = true;
         return;
     }
+    if (!tex_gem_bo(t)) return;
     cs_reserve(8u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexGenMips, 2u));
     cs_push(t.gem_handle);
@@ -6285,7 +6287,7 @@ void glGenerateMipmap(GLenum target) {
         return tex_changed(*tp);
     }
     // Textures of the programmable pipeline only (3D, arrays) have no fixed-function BO
-    if (!tp || (!tp->gem_handle && !(g.glsl && tp->pipe_handle)) ||
+    if (!tp || (!tex_gem_defined(*tp) && !(g.glsl && tp->pipe_handle)) ||
         (tp->width <= 1u && tp->height <= 1u && tp->depth <= 1u))
         return;
     flush_tris();
@@ -6372,7 +6374,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
                             GLsizei height) {
     GlContext& g = ctx();
     GlTexture* tp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
-    if (!tp || tp->gem_handle == 0u || !fb_read_pixels_ok() || !width || !height) return;
+    if (!tp || !tex_gem_defined(*tp) || !fb_read_pixels_ok() || !width || !height) return;
     if (comp_find(*tp, static_cast<uint32_t>(level), kCubeFaces))
         return comp_copy_sub_image(*tp, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), xoffset, yoffset, 0, x, y, width,
                                    height);
@@ -6412,6 +6414,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
             tex_changed(*tp);
             return;
         }
+        if (!tex_gem_bo(*tp)) return;
         cs_reserve(44u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexCopy, 11u));
         cs_push(tp->gem_handle);
@@ -6444,7 +6447,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
     read_pixels(x, y, width, height, format, type, tmp);
     g.clamp_color[2] = clamp; g.pack_align = pa; g.pack_row_len = pr; g.pack_skip_px = px; g.pack_skip_rows = py;
 
-    if (level <= 4) {
+    if (level <= 4 && tex_gem_bo(*tp)) {
         upload_tex_subrect(tp->gem_handle, static_cast<uint32_t>(level), tp->tex_fmt, tp->base_fmt,
                            static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
                            static_cast<uint32_t>(width), static_cast<uint32_t>(height),

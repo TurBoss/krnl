@@ -12,11 +12,13 @@
 #   AM_RESET   reset command (required for up)
 #   AM_NFS     the tree on the target (/nfs/AM), AM_DIR the same on this host (/mnt/AM)
 #   AM_TREE    the krnl tree whose build check compares (this one)
+#   AM_ARCH    the deployed userland and kernel (x86_64; x86 stays as a fallback)
 #   NFS_SERVER (192.168.0.1), NFS_EXPORT (/srv/nfsroot/krnl), HW_LOG (tmp/hw-am)
 set -u
 d=$(cd "$(dirname "$0")" && pwd)
 nfs=${AM_NFS:-/nfs/AM}; host=${AM_DIR:-/mnt/AM}; logs=${HW_LOG:-tmp/hw-am}
-bin=$nfs/x86/bin
+arch=${AM_ARCH:-x86_64}
+bin=$nfs/$arch/bin
 need() { [ -n "${!1:-}" ] || { echo "hw-am: set $1" >&2; exit 2; }; }
 cmd=${1:-}; shift || true
 mkdir -p "$logs"
@@ -47,13 +49,17 @@ quake)
 check)
 	b=${AM_TREE:-$(cd "$d/.." && pwd)}/build
 	rc=0
-	cmp "$host/x86/krnl.elf" "$b/x86-pc-bios/krnl.elf" || rc=1
-	for f in gpu-srv gltest glsuite vksuite; do cmp "$host/x86/bin/$f" "$b/x86/user/$f.elf" || rc=1; done
-	ls -l --time-style=+%F.%T "$host/x86/bin/tyr-glquake" "$host/x86/piglit/bin/shader_runner" 2>/dev/null
+	# Multiboot kernels: x86 krnl.elf, x86_64 krnl64.elf with its bzImage
+	case $arch in
+	x86_64) for f in krnl64.elf krnl.bzImage; do cmp "$host/x86_64/$f" "$b/x86_64-efi/$f" || rc=1; done ;;
+	*) cmp "$host/$arch/krnl.elf" "$b/$arch-pc-bios/krnl.elf" || rc=1 ;;
+	esac
+	for f in gpu-srv gltest glsuite vksuite; do cmp "$host/$arch/bin/$f" "$b/$arch/user/$f.elf" || rc=1; done
+	ls -l --time-style=+%F.%T "$host/$arch/bin/tyr-glquake" "$host/$arch/piglit/bin/shader_runner" 2>/dev/null
 	[ $rc -eq 0 ] && echo "hw-am: kernel and clients match $b"
 	exit $rc
 	;;
 *)
-	sed -n '6,16p' "$0"; exit 2
+	sed -n '6,17p' "$0"; exit 2
 	;;
 esac
