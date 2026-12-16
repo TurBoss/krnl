@@ -755,6 +755,8 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     if (!common_blend(st)) return no(d, "per-target blend function");
     if (edges(st, dr) && !in_fb(d, st.edge.mem.vram, st.edge.mem.size)) return no(d, "edge flag buffer range");
     if (!linkage_fits(last, *fp, st.rs.flags & abi::kPipeRsTwoSide)) return no(d, "varying slots");
+    // VP_RESULT_MAP names VP results 0x00-0x3f, 0x40 / 0x41 are the constants 0 and 1 (Mesa nv50 16 VP outputs)
+    if (!gp && vp->p.result_count > 0x40) return no(d, "vertex results beyond VP_RESULT_MAP", vp->p.result_count);
     if (st.so.nbuf && !so_ok(d, st, *vp, *fp, dr, gp)) return false;
     if (!vertex_ok(d, st, *vp, dr)) return false;
     const Prog* progs[kDrvStages] = {vp, fp, gp};
