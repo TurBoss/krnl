@@ -106,6 +106,8 @@ struct DrawSetup {
     uint32_t elem_const[gpu::pipe::kMaxAttribs][4] = {}; // locations without a bound attribute
     HwVb edge;                            // polygon edge flag bytes
     bool edge_flags = false;
+    gpu::pipe::StreamOut so;              // addr of its buffers in so_addr
+    uint64_t so_addr[abi::kPipeMaxStreamBuffers] = {};
     uint64_t ib_addr = 0;
     uint32_t ib_size = 0, ib_bytes = 0;
     bool ib_restart = false;
@@ -157,6 +159,7 @@ struct OpenDraws {
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;
     gpu::Vec<Range> reads;   // textures and buffers
+    gpu::Vec<Range> streams; // stream output buffers
 };
 
 struct Render {

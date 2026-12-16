@@ -170,6 +170,22 @@ struct EdgeFlags {
     bool on = false;
 };
 
+// Stream output (kPipeSetStreamOut): draws write from the start of every mem while whole primitives fit in all
+struct StreamBuffer {
+    Mem mem;
+    uint32_t stride = 0;
+};
+struct StreamDecl {
+    shader::Sem sem;
+    uint8_t index, first, count, buffer;
+    uint16_t offset; // bytes in the vertex of the buffer
+};
+struct StreamOut {
+    StreamBuffer buf[abi::kPipeMaxStreamBuffers];
+    uint32_t nbuf = 0, ndecl = 0; // nbuf 0: off
+    const StreamDecl* decl = nullptr;
+};
+
 struct IndexBuffer {
     Mem mem;
     uint32_t index_bytes = 0; // 0 = unbound
@@ -210,6 +226,7 @@ struct State {
     IndexBuffer ib;
     CBuf cb[kStages][kMaxCbufs];
     TexBinding tex[kStages][kMaxUnits];
+    StreamOut so;
     bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
 };
 

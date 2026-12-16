@@ -449,6 +449,71 @@ int32_t vue_slot(const eu::Program& vs, const eu::FsInput& in) {
     return -1;
 }
 
+// Stream output stage: declarations name VUE slots in buffer order with holes for skipped components, at most 128
+bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
+    const P::StreamOut& so = s.so;
+    if (!so.nbuf) {
+        T3DSTATE_STREAMOUT off;
+        off.RenderingDisable = s.rs.flags & abi::kPipeRsDiscard;
+        put_cmd(b, off);
+        return !b.oom;
+    }
+    for (uint32_t i = 0; i < abi::kPipeMaxStreamBuffers; ++i) {
+        T3DSTATE_SO_BUFFER x;
+        x._3DCommandSubOpcode = 0x60 + i; // 3DSTATE_SO_BUFFER_INDEX_0.. of gen12
+        if (i < so.nbuf && so.buf[i].mem.size) {
+            x.SOBufferEnable = true, x.MOCS = kMocs;
+            x.SurfaceBaseAddress = s.so_addr[i], x.SurfaceSize = static_cast<uint32_t>(so.buf[i].mem.size / 4 - 1);
+            x.StreamOffsetWriteEnable = true, x.StreamOffset = 0;
+        }
+        put_cmd(b, x);
+    }
+    gpu::Vec<SO_DECL> decls;
+    uint32_t next[abi::kPipeMaxStreamBuffers] = {}, used = 0;
+    for (uint32_t i = 0; i < so.ndecl; ++i) {
+        const P::StreamDecl& d = so.decl[i];
+        SO_DECL e;
+        e.OutputBufferSlot = d.buffer;
+        used |= 1u << d.buffer;
+        for (uint32_t hole = (d.offset - next[d.buffer]) / 4; hole;) {
+            const uint32_t n = hole < 4 ? hole : 4;
+            e.HoleFlag = true, e.ComponentMask = (1u << n) - 1;
+            if (!decls.push(e)) return false;
+            hole -= n;
+        }
+        next[d.buffer] = d.offset + d.count * 4u;
+        uint32_t first = d.first;
+        int32_t slot = vue_slot(vs, {d.sem, d.index});
+        if (d.sem == S::Sem::kPosition) slot = 1;
+        if (d.sem == S::Sem::kPointSize) slot = vs.point_size ? 0 : -1, first = 3;
+        e.HoleFlag = slot < 0, e.RegisterIndex = slot < 0 ? 0 : static_cast<uint32_t>(slot);
+        e.ComponentMask = ((1u << d.count) - 1) << (slot < 0 ? 0 : first);
+        if (!decls.push(e)) return false;
+    }
+    if (decls.size() > 128) return false;
+    T3DSTATE_SO_DECL_LIST l;
+    l.DWordLength = 1 + 2 * static_cast<uint32_t>(decls.size());
+    l.StreamtoBufferSelects0 = used, l.NumEntries0 = static_cast<uint32_t>(decls.size());
+    put_cmd(b, l);
+    for (const SO_DECL& d : decls) {
+        SO_DECL_ENTRY e;
+        e.Stream0Decl = d;
+        put_cmd(b, e);
+    }
+    PIPE_CONTROL pc; // required after the list on gen11+
+    pc.CommandStreamerStallEnable = true, pc.StallAtPixelScoreboard = true;
+    put_cmd(b, pc);
+    T3DSTATE_STREAMOUT x;
+    x.SOFunctionEnable = x.SOStatisticsEnable = true;
+    x.RenderingDisable = s.rs.flags & abi::kPipeRsDiscard;
+    x.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_STREAMOUT::LEADING : T3DSTATE_STREAMOUT::TRAILING;
+    x.Stream0VertexReadLength = (vs.vue_slots + 1) / 2 - 1;
+    x.Buffer0SurfacePitch = so.buf[0].stride, x.Buffer1SurfacePitch = so.nbuf > 1 ? so.buf[1].stride : 0;
+    x.Buffer2SurfacePitch = so.nbuf > 2 ? so.buf[2].stride : 0, x.Buffer3SurfacePitch = so.nbuf > 3 ? so.buf[3].stride : 0;
+    put_cmd(b, x);
+    return !b.oom;
+}
+
 void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Program& fs) {
     T3DSTATE_SBE sbe;
     T3DSTATE_SBE_SWIZ sw;
@@ -863,7 +928,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         put_cmd(b, T3DSTATE_TE{});
         put_cmd(b, T3DSTATE_DS{});
         put_cmd(b, T3DSTATE_GS{});
-        put_cmd(b, T3DSTATE_STREAMOUT{});
+        if (!emit_streamout(b, s, vs)) return false;
     }
     const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst);
     {
@@ -875,6 +940,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         c.UserClipDistanceClipTestEnableBitmask = clip_mask, c.ForceUserClipDistanceClipTestEnableBitmask = true;
         c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
         c.ForceZeroRTAIndexEnable = true;
+        if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
         c.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0;
         c.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
         c.LineStripListProvokingVertexSelect = last_pv ? 1 : 0;
@@ -1090,6 +1156,12 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         p.InstanceCount = s.draw.instances, p.StartInstanceLocation = s.draw.base_instance;
         p.BaseVertexLocation = s.draw.indexed ? s.draw.base_vertex : 0;
         put_cmd(b, p);
+    }
+    if (s.so.nbuf) { // later batches and the CPU read the buffers
+        PIPE_CONTROL pc;
+        pc.PipeControlFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
+        pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
+        pipe_control(b, pc, scratch);
     }
     if (s.count_end) depth_count(b, s.count_end);
     if (st[0].bt >= 0x10000 || st[1].bt >= 0x10000) return false;

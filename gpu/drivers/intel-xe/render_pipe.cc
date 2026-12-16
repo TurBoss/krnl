@@ -45,7 +45,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
-                 abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide;
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
@@ -218,6 +218,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
     }
     for (uint32_t l = 0; l < P::kMaxAttribs; ++l)
         for (uint32_t k = 0; k < 4; ++k) s.elem_const[l][k] = st.attrib_value[l][k];
+    s.so = st.so;
+    for (uint32_t i = 0; i < s.so.nbuf; ++i) s.so_addr[i] = pool_va(d, s.so.buf[i].mem);
     if (dr.indexed) {
         s.ib_addr = pool_va(d, st.ib.mem), s.ib_bytes = st.ib.index_bytes;
         s.ib_size = st.ib.mem.size > 0xffffffffu ? 0xffffffffu : uint32_t(st.ib.mem.size);
@@ -269,6 +271,8 @@ bool same_targets(const OpenDraws& o, const DrawSetup& s) {
 bool draws_write(const OpenDraws& o, const Range& r) {
     for (uint32_t i = 0; i < o.nrt; ++i)
         if (o.rt[i].addr && meet(range_of(o.rt[i]), r)) return true;
+    for (const Range& x : o.streams)
+        if (meet(x, r)) return true;
     return (o.has_depth && meet(range_of(o.depth), r)) || (o.has_stencil && meet(range_of(o.stencil), r));
 }
 
@@ -333,6 +337,10 @@ bool append_draw(Device& d, const DrawSetup& s) {
     if (!read_ranges(s, reads)) return false;
     bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState;
     for (const Range& r : reads) next = next && !draws_write(o, r);
+    for (uint32_t i = 0; i < s.so.nbuf; ++i) {
+        const Range r{s.so_addr[i], s.so_addr[i] + s.so.buf[i].mem.size};
+        next = next && !draws_write(o, r) && !draws_read(o, r);
+    }
     if (o.open && !next && !draws_submit(d)) return false;
     const BatchMark at(o.draws);
     if (!emit_draw(d, o.draws, s, next)) { // the draws before it stay complete
@@ -343,6 +351,8 @@ bool append_draw(Device& d, const DrawSetup& s) {
     o.open = true;
     o.nrt = s.nrt, o.depth = s.depth, o.stencil = s.stencil, o.has_depth = s.has_depth, o.has_stencil = s.has_stencil;
     for (uint32_t i = 0; i < s.nrt; ++i) o.rt[i] = s.rt[i];
+    for (uint32_t i = 0; i < s.so.nbuf; ++i)
+        if (!o.streams.push({s.so_addr[i], s.so_addr[i] + s.so.buf[i].mem.size})) return draws_submit(d);
     for (const Range& r : reads)
         if (o.reads.empty() || r.start < o.reads.back().start || r.end > o.reads.back().end)
             if (!o.reads.push(r)) return draws_submit(d);

@@ -37,6 +37,9 @@ struct IbBind {
 struct EdgeBind {
     uint32_t handle = kPipeNone, offset = 0, stride = 0;
 };
+struct StreamBind {
+    uint32_t handle = kPipeNone, offset = 0, size = 0, stride = 0;
+};
 struct CbBind {
     uint32_t handle = kPipeNone, offset = 0, size = 0;
 };
@@ -82,6 +85,9 @@ struct PipeClient {
     VbBind vb[pipe::kMaxVertexBuffers];
     IbBind ib;
     EdgeBind edge;
+    StreamBind so[abi::kPipeMaxStreamBuffers];
+    uint32_t nso = 0;
+    Vec<pipe::StreamDecl> so_decls;
     CbBind cb[pipe::kStages][pipe::kMaxCbufs];
     Vec<uint8_t> cb_data[pipe::kStages][pipe::kMaxCbufs];
     TexBind tex[pipe::kStages][pipe::kMaxUnits];
@@ -295,6 +301,13 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
             !bo_mem(dev, v, pc.edge.offset, v.size - pc.edge.offset, st.edge.mem))
             return abi::kErrInval;
         st.edge.stride = pc.edge.stride, st.edge.on = true;
+    }
+    st.so.nbuf = pc.nso, st.so.ndecl = static_cast<uint32_t>(pc.so_decls.size()), st.so.decl = pc.so_decls.data();
+    for (uint32_t i = 0; i < pc.nso; ++i) {
+        BoView v;
+        if (!bo_view(dev, pc.so[i].handle, pid, v) || !bo_mem(dev, v, pc.so[i].offset, pc.so[i].size, st.so.buf[i].mem))
+            return abi::kErrInval;
+        st.so.buf[i].stride = pc.so[i].stride;
     }
     // Only bindings the shaders declare are resolved; stale handles on unused slots are not errors.
     uint32_t cb_used[pipe::kStages]{};
@@ -948,6 +961,30 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         pc.edge = {arg(1), arg(2), arg(3)};
         st.dirty |= pipe::kDirtyVertex;
         return 0;
+    case GpuCmdOp::kPipeSetStreamOut: {
+        const uint32_t nb = arg(1), nd = arg(2), at = 3 + 4 * nb;
+        if (!need(3) || nb > abi::kPipeMaxStreamBuffers || nd > abi::kPipeMaxStreamDecls || !need(at + 3 * nd)) return abi::kErrInval;
+        pc.nso = 0;
+        if (!pc.so_decls.resize(nd)) return abi::kErrNoMem;
+        uint32_t end[abi::kPipeMaxStreamBuffers] = {};
+        for (uint32_t i = 0; i < nb; ++i) {
+            const StreamBind b{arg(3 + 4 * i), arg(4 + 4 * i), arg(5 + 4 * i), arg(6 + 4 * i)};
+            if (((b.offset | b.size | b.stride) & 3u) || b.stride > 2048u) return abi::kErrInval;
+            pc.so[i] = b;
+        }
+        for (uint32_t i = 0; i < nd; ++i) {
+            const uint32_t out = arg(at + 3 * i), c = arg(at + 1 + 3 * i), off = arg(at + 2 + 3 * i);
+            const uint32_t first = c & 0xffu, n = c >> 8 & 0xffu, buf = c >> 16;
+            if (buf >= nb || !n || first + n > 4u || (off & 3u) || off < end[buf] || off > pc.so[buf].stride ||
+                n * 4u > pc.so[buf].stride - off)
+                return abi::kErrInval;
+            end[buf] = off + n * 4u;
+            pc.so_decls[i] = {static_cast<shader::Sem>(out & 0xffu), static_cast<uint8_t>(out >> 8), static_cast<uint8_t>(first),
+                              static_cast<uint8_t>(n), static_cast<uint8_t>(buf), static_cast<uint16_t>(off)};
+        }
+        pc.nso = nb, st.dirty |= pipe::kDirtyVertex;
+        return 0;
+    }
     case GpuCmdOp::kPipeSetConstants: {
         const uint32_t stage = arg(1), binding = arg(2), n = arg(3);
         if (!need(4) || stage >= pipe::kStages || binding >= pipe::kMaxCbufs || n > kMaxInlineCbuf ||

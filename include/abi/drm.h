@@ -286,6 +286,10 @@ enum class GpuCmdOp : uint16_t {
     kPipeCopyTexBuffer  = 0x0221, // [hdr, flags (kPipeCopy*), tex_handle, level, layer, x, y, w, h, layers, buf_handle,
                                   //  buf_offset, row_bytes, layer_bytes] raw texels (4x4 blocks when compressed) between
                                   //  a texture region and a buffer; layer = first array layer, cube face or 3D slice
+    kPipeSetStreamOut   = 0x0222, // [hdr, nbuffers (0..4, 0 = off), ndecls, PipeStreamBuffer * nbuffers,
+                                  //  PipeStreamDecl * ndecls (ascending offsets per buffer)]: draws write the vertices
+                                  //  of their points, lines and triangles from the start of every buffer range, as
+                                  //  long as whole primitives fit in all of them
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -396,6 +400,7 @@ constexpr uint32_t kPipeFeatDepthClamp   = 1u << 15;
 constexpr uint32_t kPipeFeatShadow       = 1u << 16; // depth compare sampling
 constexpr uint32_t kPipeFeatDepthFloat   = 1u << 24; // kZ32Float and kZ32FloatS8X24Uint
 constexpr uint32_t kPipeFeatSrgb         = 1u << 25; // sRGB formats filter, blend and render in linear space
+constexpr uint32_t kPipeFeatStreamOut    = 1u << 27; // kPipeSetStreamOut, kPipeRsDiscard
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
@@ -486,6 +491,7 @@ constexpr uint32_t kPipeRsFlatShade     = 1u << 12; // colour inputs (primary, s
 constexpr uint32_t kPipeRsTwoSide       = 1u << 13; // colour inputs take the back colour outputs on back faces
 constexpr uint32_t kPipeRsLineStipple   = 1u << 14; // kPipeSetStipple line pattern; counter restarts per primitive
 constexpr uint32_t kPipeRsPolyStipple   = 1u << 15; // kPipeSetStipple pattern masks filled polygons
+constexpr uint32_t kPipeRsDiscard       = 1u << 16; // primitives are not rasterized, only written to stream buffers
 
 constexpr uint32_t kPipeBlitColor   = 1u << 0;
 constexpr uint32_t kPipeBlitDepth   = 1u << 1;
@@ -525,6 +531,18 @@ struct PipeAttrib {
     uint32_t location, slot, fmt, offset;
 };
 static_assert(sizeof(PipeAttrib) == 16);
+
+constexpr uint32_t kPipeMaxStreamBuffers = 4, kPipeMaxStreamDecls = 128;
+struct PipeStreamBuffer {
+    uint32_t handle, offset, size, stride; // bytes, multiples of 4; stride <= 2048
+};
+// Components [first, first + count) of vertex output (sem, index) go to offset in the buffer's vertex
+struct PipeStreamDecl {
+    uint32_t output; // gpu::shader::Sem | index << 8
+    uint32_t comps;  // first | count << 8 | buffer << 16
+    uint32_t offset;
+};
+static_assert(sizeof(PipeStreamBuffer) == 16 && sizeof(PipeStreamDecl) == 12);
 
 struct alignas(4) GpuVertex3d {
     int32_t  x;
