@@ -49,9 +49,9 @@ struct Options {
     uint32_t max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
 };
 
-// Per-stage uniform components (gl_MaxVertexUniformComponents): both stages at their limit with vec4 data
-// fit the shared buffer; the program-wide slot count is checked as well since leaves take whole slots
-inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s; }
+// Per-stage uniform components (gl_MaxVertexUniformComponents): half of the shared buffer, so both stages at
+// their limit with vec4 data fit; the linker checks only the shared buffer, which a program may fill alone
+inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 2; }
 
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
 enum class GlType : uint32_t {
