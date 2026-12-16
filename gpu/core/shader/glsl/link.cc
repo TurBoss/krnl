@@ -469,7 +469,7 @@ void Linker::uniform_blocks() {
         }
         if (next[s] - 1 > sh.opt.max_stage_blocks) error("too many uniform blocks in the ", kStageName[s], " shader");
     }
-    if (total > vs.opt.max_combined_blocks) error("too many uniform blocks in the program");
+    if (total > combined_blocks(vs.opt)) error("too many uniform blocks in the program");
 }
 
 // Uniforms read only by the stand-ins for fixed-function stages follow the ones applications see

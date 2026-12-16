@@ -56,7 +56,7 @@ struct Options {
     bool texture_array = false; // GL_EXT_texture_array
     bool texture_ms = false;    // GL_ARB_texture_multisample
     bool uniform_blocks = false; // GL_ARB_uniform_buffer_object
-    uint32_t max_stage_blocks = 12, max_combined_blocks = 24, max_block_size = 65536;
+    uint32_t max_stage_blocks = 12, max_block_size = 65536;
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry shaders
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
@@ -72,6 +72,9 @@ struct Options {
 
 // Per-stage uniform components (gl_MaxVertexUniformComponents): the stage's whole buffer
 inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 4; }
+
+// Uniform blocks of a program (GL_MAX_COMBINED_UNIFORM_BLOCKS): those of every stage
+inline uint32_t combined_blocks(const Options& o) { return o.max_stage_blocks * (o.max_version >= 150 ? kLinkStages : 2u); }
 
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
 enum class GlType : uint32_t {
