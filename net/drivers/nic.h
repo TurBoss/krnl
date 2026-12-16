@@ -173,6 +173,7 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 // Appends every NIC that no process serves yet, bound to process `pid`. USB host controllers are searched with
 // `usb`, or if there is no other NIC, or first if the kernel command line has "net=usb" or "net=<USB driver>".

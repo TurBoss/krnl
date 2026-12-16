@@ -51,6 +51,16 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendApple,   abi::kPciDevAppleSungem,     probe_sungem_pci},
     {abi::kPciVendApple,   abi::kPciDevAppleSungem2,    probe_sungem_pci},
     {abi::kPciVendApple,   abi::kPciDevAppleK2Gmac,     probe_sungem_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57761,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57762,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57765,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57766,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57781,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57782,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57785,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57786,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57791,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57795,         probe_tg3_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {
@@ -171,6 +181,7 @@ struct Scan {
         const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
         if (platform_bdf == bdf + 1u) return;
         if (usr::pci_bind(ring, ln, "net-srv", pid) < 0) return;
+        pinfo.owner_pid = pid;
         if (NicDev* n = drv->probe(ring, pinfo)) add(n, NicBus::kPci, bdf);
         else usr::pci_unbind(ring, ln);
     }

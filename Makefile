@@ -683,7 +683,7 @@ USB_HCD_OBJS := \
 	$(USER_DIR)/usb_xhci.o
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem tg3 $(USB_NET_DRVS)
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_HCD_OBJS)
 NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h usb/core/usb.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS)

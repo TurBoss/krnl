@@ -1,0 +1,603 @@
+// Broadcom BCM57762/57766/57765 (Tigon3) PCIe Gigabit Ethernet driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "common/pci_client.h"
+#include "common/vec.h"
+#include "drivers/nic.h"
+
+// The BCM57765 class of the NetXtreme family: one transmit ring, one standard receive ring that hands buffers to the
+// chip, one return ring that brings them back filled, and a status block with the ring indices of the chip.
+
+namespace net {
+namespace {
+
+// PCI configuration space, mirrored at the start of the registers
+constexpr uint32_t kMiscHostCtrl = 0x68;
+constexpr uint32_t kMiscHostMaskInt = 1u << 1, kMiscHostWordSwap = 1u << 3, kMiscHostPciStateRw = 1u << 4,
+                   kMiscHostIndirect = 1u << 7, kMiscHostTaggedStatus = 1u << 9;
+constexpr uint32_t kMiscHost = kMiscHostWordSwap | kMiscHostPciStateRw | kMiscHostIndirect | kMiscHostTaggedStatus;
+constexpr uint32_t kDmaRwCtrl = 0x6C, kDmaRwNoCacheAlign = 1u << 0;
+constexpr uint32_t kPciState = 0x70, kPciStateRom = 1u << 5, kPciStateRomRetry = 1u << 6;
+constexpr uint32_t kRegBase = 0x78, kMemWinBase = 0x7C, kMemWinData = 0x84;
+constexpr uint32_t kProductId = 0xFC;
+
+// Mailboxes (low half of the 64-bit registers)
+constexpr uint32_t kMboxInt = 0x204, kMboxRxStdProd = 0x26C, kMboxRxRetCons = 0x284, kMboxTxProd = 0x304;
+
+constexpr uint32_t kMacMode = 0x400;
+constexpr uint32_t kMacHalfDuplex = 1u << 1, kMacPortMii = 1u << 2, kMacPortGmii = 1u << 3, kMacTxDma = 1u << 21;
+constexpr uint32_t kMacLinkBits = kMacHalfDuplex | kMacPortMii | kMacPortGmii;
+constexpr uint32_t kMacStatsAndDma = 0x00E0D800; // count and clear RX/TX statistics, TX, RX and header DMA engines
+constexpr uint32_t kMacEvent = 0x408, kMacLed = 0x40C, kMacAddrHi = 0x410, kMacAddrLo = 0x414;
+constexpr uint32_t kMacBackoffSeed = 0x438, kMacRxMtu = 0x43C;
+constexpr uint32_t kMiCom = 0x44C, kMiBusy = 1u << 29, kMiRead = 2u << 26, kMiWrite = 1u << 26, kMiPhyAddr = 1u << 21;
+constexpr uint32_t kMiMode = 0x454, kMiMode500KHz = 1u << 15;
+constexpr uint32_t kMacTxMode = 0x45C, kTxFlowCtrl = 1u << 4, kTxMbufLockupFix = 1u << 8;
+constexpr uint32_t kMacTxLengths = 0x464;
+constexpr uint32_t kMacRxMode = 0x468, kRxFlowCtrl = 1u << 2, kRxKeepVlan = 1u << 10;
+constexpr uint32_t kMacHash = 0x470, kMacRxRule = 0x480, kMacRxRuleCfg = 0x500, kMacLowWmarkFrames = 0x504;
+
+// Every block has its mode register at the start of its range, with the same enable bit.
+constexpr uint32_t kEnable = 1u << 1, kAttn = 1u << 2;
+constexpr uint32_t kSndDataI = 0xC00, kSndDataC = 0x1000, kSndBds = 0x1400, kSndBdI = 0x1800, kSndBdC = 0x1C00;
+constexpr uint32_t kRcvLpc = 0x2000, kRcvDbdI = 0x2400, kRcvDcc = 0x2800, kRcvBdI = 0x2C00, kRcvCc = 0x3000;
+constexpr uint32_t kHostCc = 0x3C00, kMemArb = 0x4000, kBufMgr = 0x4400, kRdMac = 0x4800, kWrMac = 0x4C00;
+
+constexpr uint32_t kSndStatsCtrl = 0xC08, kSndStatsEnable = 0xC0C;
+constexpr uint32_t kRcvLpcConfig = 0x2010, kRcvStatsCtrl = 0x2014, kRcvStatsEnable = 0x2018, kRcvStatsDackFix = 1u << 18;
+constexpr uint32_t kRcvJumboBd = 0x2440, kRcvStdBd = 0x2450;
+constexpr uint32_t kRcvDbdInvalidSize = 1u << 4;
+constexpr uint32_t kRcvStdThreshold = 0x2C18, kStdReplenish = 0x2D00;
+constexpr uint32_t kCpmu10MbClk = 0x3604, kCpmuPadRing = 0x3668, kCpmuEeeMode = 0x36B0;
+constexpr uint32_t kHostCc32Byte = 1u << 8, kHostCcClearTicks = 3u << 9, kHostCcNow = 1u << 3;
+constexpr uint32_t kRxTicks = 0x3C08, kTxTicks = 0x3C0C, kRxFrames = 0x3C10, kTxFrames = 0x3C14;
+constexpr uint32_t kRxFramesInt = 0x3C20, kTxFramesInt = 0x3C24, kStatusBlockHi = 0x3C38, kStatusBlockLo = 0x3C3C;
+constexpr uint32_t kCoalesceVec1 = 0x3D80, kCoalesceVecStride = 0x18, kExtraVectors = 4;
+constexpr uint32_t kRdmaLowWater = 0x4410, kMacRxLowWater = 0x4414, kMbufHighWater = 0x4418;
+constexpr uint32_t kDmaLowWater = 0x4434, kDmaHighWater = 0x4438;
+constexpr uint32_t kDmaErrors = 0x3FC; // aborts, parity, overflow, underrun, overread and long reads
+constexpr uint32_t kRdLongBurst = 3u << 16, kRd2kRequests = 1u << 23, kRdLso = 3u << 27;
+constexpr uint32_t kWrStatusTagFix = 1u << 29;
+constexpr uint32_t kRdmaReserve = 0x4900, kRdmaOverflowFix = 1u << 2;
+constexpr uint32_t kFtqReset = 0x5C00;
+constexpr uint32_t kMsiMode = 0x6000, kMsiOneShotOff = 1u << 5;
+constexpr uint32_t kGrcMode = 0x6800;
+constexpr uint32_t kGrcSwap = (1u << 2) | (1u << 4) | (1u << 5); // little-endian descriptors, frames in wire order
+constexpr uint32_t kGrcHostRings = (1u << 16) | (1u << 17), kGrcNoTxPseudoSum = 1u << 20, kGrcIrqOnMac = 1u << 26;
+constexpr uint32_t kGrcPciePortMask = (1u << 22) | (1u << 31), kGrcPcieDataLink = 1u << 29;
+constexpr uint32_t kGrcMiscCfg = 0x6804, kGrcCoreReset = 1u << 0, kGrcPcieReset = 1u << 29;
+constexpr uint32_t kGrcLocalCtrl = 0x6808;
+constexpr uint32_t kGrcIrqOnAttn = 1u << 3, kGrcUartSel = 1u << 4, kGrcGpio = 0x0001F800, kGrcAutoSeeprom = 1u << 24;
+constexpr uint32_t kGrcFastBootPc = 0x6894;
+constexpr uint32_t kNvramArb = 0x7020, kNvramRequest = 1u << 1, kNvramGrant = 1u << 9;
+constexpr uint32_t kPcieDataLinkFts = 0x7C0C;
+
+// On-chip memory
+constexpr uint32_t kSramSendRcb = 0x100, kSramReturnRcb = 0x200, kRcbSize = 16, kRcbDisabled = 1u << 1;
+constexpr uint32_t kSramFwMbox = 0xB50, kSramSig = 0xB54, kSramConfig = 0xB58, kSramMacHi = 0xC14, kSramMacLo = 0xC18;
+constexpr uint32_t kSramMagic = 0x4B657654;
+constexpr uint32_t kSramRxDescs = 0x6000;
+
+// PHY registers
+constexpr uint32_t kBmcr = 0, kBmcrReset = 1u << 15, kBmcrAutoneg = (1u << 12) | (1u << 9);
+constexpr uint32_t kBmsr = 1, kBmsrLink = 1u << 2;
+constexpr uint32_t kAdvertise = 4, kPartner = 5, kAdv10And100 = 0x1E1, kAdvPause = 1u << 10;
+constexpr uint32_t kGigCtrl = 9, kGigAdvertise = 3u << 8;
+constexpr uint32_t kMmdCtrl = 13, kMmdData = 14, kMmdNoIncrement = 1u << 14, kMmdAutoneg = 7, kMmdEeeAdvertise = 60;
+constexpr uint32_t kPhyAux = 0x18, kPhyAuxPower = 2, kPhyAuxMisc = 7, kPhyAuxWrite = 1u << 15;
+constexpr uint32_t kPhyAuxMdix = 1u << 9, kPhyAuxWireSpeed = 1u << 4;
+constexpr uint32_t kPhyAuxStatus = 0x19, kPhyIrqStatus = 0x1A, kPhyIrqMask = 0x1B;
+constexpr uint32_t kPhyShadow = 0x1C, kPhyShadowScr5 = 0x9400, kPhyShadowPowerDown = 0xA800;
+
+constexpr uint32_t kAsic57765 = 0x57785, kAsic57766 = 0x57766;
+constexpr uint32_t kRev57765A0 = 0x57785000; // pre-production, needs other settings
+
+// Ring sizes are fixed by the chip, the number of buffers is not.
+constexpr uint32_t kRxStdRing = 512, kRxRetRing = 1024, kTxRing = 512;
+constexpr uint32_t kRxBufSize = 2048, kRxMaxFrame = 1536, kTxBufSize = 1536, kRxChunk = 32;
+constexpr uint32_t kRxBufs = sizeof(void*) == 8 ? 256 : 64, kTxBufs = sizeof(void*) == 8 ? 64 : 16;
+static_assert(kRxBufs < kRxStdRing && kTxRing % kTxBufs == 0);
+
+constexpr uint32_t kTxdEnd = 1u << 2;
+constexpr uint32_t kRxdEnd = 1u << 2, kRxdStd = 1u << 16, kRxdErrors = 0x01EF0000;
+
+struct TxDesc {
+    uint32_t addr_hi, addr_lo, len_flags, vlan;
+};
+struct RxDesc {
+    uint32_t addr_hi, addr_lo, idx_len, type_flags, csum, err_vlan, reserved, opaque;
+};
+struct Status {
+    uint32_t status, tag, unused[2];
+    uint32_t tx_cons_rx_prod;
+};
+static_assert(sizeof(TxDesc) == 16 && sizeof(RxDesc) == 32);
+
+constexpr uint32_t kRxRetOff = kRxStdRing * sizeof(RxDesc), kTxOff = kRxRetOff + kRxRetRing * sizeof(RxDesc);
+constexpr uint32_t kStatusOff = kTxOff + kTxRing * sizeof(TxDesc), kRingBytes = kStatusOff + 4096;
+
+struct DmaBuf {
+    uintptr_t va;
+    uint64_t pa;
+};
+
+struct Tg3 {
+    NicDev base;
+    uintptr_t mmio = 0;
+    uint32_t bdf = 0, pid = 0; // PCI function and the process that owns it
+    uint32_t asic = 0;
+    bool gigabit = true;
+    bool link = false;
+    uint32_t mac_mode = 0, rx_mode = 0, tx_mode = 0;
+    DmaBuf rings{}, tx_bufs{};
+    usr::Vec<DmaBuf> rx_bufs; // kRxChunk buffers each
+    uint32_t rx_prod = 0, rx_cons = 0, tx_prod = 0;
+
+    uint32_t rd(uint32_t reg) const { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + reg)); }
+    void wr(uint32_t reg, uint32_t v) {
+        nic_mb();
+        *reinterpret_cast<volatile uint32_t*>(mmio + reg) = abi::cpu_to_le32(v);
+    }
+    // A register read crosses the bus and back, which takes a good part of a microsecond.
+    void delay_us(uint32_t us) const { for (uint32_t i = 0; i < us * 4u; ++i) (void)rd(kMacMode); }
+    void wr_wait(uint32_t reg, uint32_t v, uint32_t us) {
+        wr(reg, v);
+        (void)rd(reg);
+        delay_us(us);
+    }
+    bool wait(uint32_t reg, uint32_t mask, uint32_t want) const {
+        for (uint32_t i = 0; i < 200000u; ++i) {
+            const uint32_t v = rd(reg);
+            if ((v & mask) == want) return true;
+            if (v == ~0u) break; // unplugged
+        }
+        return false;
+    }
+
+    uint32_t sram_rd(uint32_t off) {
+        wr(kMemWinBase, off);
+        const uint32_t v = rd(kMemWinData);
+        wr(kMemWinBase, 0);
+        return v;
+    }
+    void sram_wr(uint32_t off, uint32_t v) {
+        wr(kMemWinBase, off);
+        wr(kMemWinData, v);
+        wr(kMemWinBase, 0);
+        (void)rd(kMemWinBase);
+    }
+
+    bool mdio(uint32_t cmd, uint32_t reg, uint32_t val, uint32_t* out) {
+        wr(kMiCom, cmd | kMiBusy | kMiPhyAddr | reg << 16 | val);
+        if (!wait(kMiCom, kMiBusy, 0)) return false;
+        delay_us(5);
+        if (out) *out = rd(kMiCom) & 0xFFFFu;
+        return true;
+    }
+    uint32_t phy_rd(uint32_t reg) {
+        uint32_t v = 0;
+        (void)mdio(kMiRead, reg, 0, &v);
+        return v;
+    }
+    void phy_wr(uint32_t reg, uint32_t v) { (void)mdio(kMiWrite, reg, v, nullptr); }
+
+    template <class T> volatile T* ring(uint32_t off) const { return reinterpret_cast<volatile T*>(rings.va + off); }
+    volatile Status* status() const { return ring<Status>(kStatusOff); }
+    uint32_t hw_indices() const { return abi::le32_to_cpu(status()->tx_cons_rx_prod); }
+};
+
+inline uint32_t hi32(uint64_t v) { return static_cast<uint32_t>(v >> 32); }
+inline uint32_t lo32(uint64_t v) { return static_cast<uint32_t>(v); }
+Tg3& dev(NicDev* n) { return *reinterpret_cast<Tg3*>(n); }
+const Tg3& dev(const NicDev* n) { return *reinterpret_cast<const Tg3*>(n); }
+
+void sleep_ms(abi::IoRing& ring, uint32_t ms) {
+    while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 114)) == abi::kErrAgain) {}
+}
+
+uint32_t cfg_rd(abi::IoRing& ring, uint32_t bdf, uint32_t reg) {
+    uint32_t v = ~0u;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&v), sizeof(v), 4, 115);
+    q.aux[0] = bdf, q.aux[1] = reg;
+    (void)usr::ring_call(ring, q);
+    return v;
+}
+
+void cfg_wr(abi::IoRing& ring, uint32_t bdf, uint32_t reg, uint32_t value, uint32_t mask = ~0u) {
+    abi::PciCfgWrite w{value, mask};
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 116);
+    q.aux[0] = bdf, q.aux[1] = reg;
+    (void)usr::ring_call(ring, q);
+}
+
+uint32_t find_cap(abi::IoRing& ring, uint32_t bdf, uint32_t id) {
+    uint32_t at = cfg_rd(ring, bdf, abi::kPciRegCapPtr) & 0xFCu;
+    for (uint32_t hops = 0; at >= abi::kPciCfgDevSpecific && hops < 48u; ++hops) {
+        const uint32_t v = cfg_rd(ring, bdf, at);
+        if ((v & 0xFFu) == id) return at;
+        at = v >> 8 & 0xFCu;
+    }
+    return 0;
+}
+
+// The chip must not address one buffer across a 4 GiB boundary.
+bool dma_alloc(Tg3& d, abi::IoRing& ring, uint32_t len, DmaBuf* b) {
+    b->va = nic_dma_alloc(&d.base, ring, len, &b->pa);
+    if (b->va && hi32(b->pa) != hi32(b->pa + len + 8u)) b->va = nic_dma_alloc(&d.base, ring, len, &b->pa, kDma32);
+    return b->va != 0;
+}
+
+// Stops receiver, DMA and transmitter in the order of the data flow.
+void quiesce(Tg3& d) {
+    constexpr uint32_t kBlocks[] = {kMacRxMode, kRcvBdI, kRcvLpc, kRcvDbdI, kRcvDcc, kRcvCc, kSndBds, kSndBdI, kSndDataI,
+                                    kRdMac, kSndDataC, kSndBdC, kMacTxMode, kHostCc, kWrMac};
+    d.wr(kMiscHostCtrl, kMiscHost | kMiscHostMaskInt);
+    d.wr(kMboxInt, 1);
+    for (uint32_t reg : kBlocks) {
+        if (reg == kMacTxMode) d.wr_wait(kMacMode, d.rd(kMacMode) & ~kMacTxDma, 40);
+        const uint32_t v = d.rd(reg);
+        if (!(v & kEnable) || v == ~0u) continue;
+        d.wr(reg, v & ~kEnable);
+        (void)d.wait(reg, kEnable, 0);
+    }
+    d.wr(kFtqReset, ~0u);
+    d.wr(kFtqReset, 0);
+}
+
+// Core clock reset. It takes the registers off the bus for a moment, may clear the PCI command register and the MSI
+// capability, and restarts the boot code, which loads the configuration from the NVRAM.
+bool chip_reset(Tg3& d, abi::IoRing& ring) {
+    d.wr(kMemArb, kEnable);
+    quiesce(d);
+    d.wr(kNvramArb, kNvramRequest); // keeps the boot code out of the NVRAM; the reset drops the lock
+    (void)d.wait(kNvramArb, kNvramGrant, kNvramGrant);
+    d.sram_wr(kSramFwMbox, kSramMagic);
+
+    const uint32_t msi = find_cap(ring, d.bdf, abi::kPciCapIdMsi), pcie = find_cap(ring, d.bdf, abi::kPciCapIdExp);
+    uint32_t msi_regs[4]{};
+    const uint32_t msi_len = !msi ? 0 : cfg_rd(ring, d.bdf, msi) & 1u << 23 ? 4 : 3; // 64-bit address or not
+    for (uint32_t i = 0; i < msi_len; ++i) msi_regs[i] = cfg_rd(ring, d.bdf, msi + i * 4u);
+
+    d.wr(kGrcFastBootPc, 0);
+    d.wr(kGrcMiscCfg, kGrcPcieReset);
+    d.wr(kGrcMiscCfg, kGrcPcieReset | kGrcCoreReset);
+    sleep_ms(ring, 1);
+    (void)cfg_rd(ring, d.bdf, abi::kPciRegCommand);
+    sleep_ms(ring, 1);
+
+    // No relaxed ordering and no snoop; acknowledge the errors of the reset.
+    if (pcie) cfg_wr(ring, d.bdf, pcie + 8u, 0x000F0000u, 0x000F0810u);
+    cfg_wr(ring, d.bdf, kMiscHostCtrl, kMiscHost | kMiscHostMaskInt);
+    cfg_wr(ring, d.bdf, kPciState, kPciStateRom | kPciStateRomRetry);
+    char row[8];
+    usr::pci_format_bdf(row, d.bdf);
+    if (usr::pci_bind(ring, row, "net-srv", d.pid) < 0) return false; // turns decoding and bus mastering on again
+    for (uint32_t i = msi_len; i-- > 0;) cfg_wr(ring, d.bdf, msi + i * 4u, msi_regs[i]);
+
+    d.wr(kMemArb, kEnable);
+    for (uint32_t ms = 0; d.sram_rd(kSramFwMbox) != ~kSramMagic; ms += 10) {
+        if (ms == 1000) break; // boards without boot code work, too
+        sleep_ms(ring, 10);
+    }
+    if (d.rd(kMiscHostCtrl) == ~0u) return false;
+    d.wr(kGrcMode, kGrcSwap);
+    d.wr_wait(kMacMode, 0, 40);
+    d.wr_wait(kMiMode, kMiMode500KHz, 80);
+    return true;
+}
+
+bool valid_mac(const uint8_t* m) {
+    uint32_t any = 0;
+    for (uint32_t i = 0; i < 6; ++i) any |= m[i];
+    return any && !(m[0] & 1u);
+}
+
+void mac_from(uint8_t* m, uint32_t hi, uint32_t lo) {
+    m[0] = static_cast<uint8_t>(hi >> 8), m[1] = static_cast<uint8_t>(hi);
+    for (uint32_t i = 0; i < 4; ++i) m[2 + i] = static_cast<uint8_t>(lo >> (24u - i * 8u));
+}
+
+bool phy_start(Tg3& d) {
+    d.phy_wr(kBmcr, kBmcrReset);
+    uint32_t v = kBmcrReset;
+    for (uint32_t i = 0; i < 5000u && (v & kBmcrReset); ++i) if (!d.mdio(kMiRead, kBmcr, 0, &v)) return false;
+    if (v & kBmcrReset) return false;
+    d.delay_us(40);
+
+    d.phy_wr(kPhyShadow, kPhyShadowScr5 | 0x1Fu);     // no low power modes of the DLL and the 125 MHz clock
+    d.phy_wr(kPhyShadow, kPhyShadowPowerDown | 0x1u); // no power-down while there is no link
+    d.phy_wr(kPhyAux, kPhyAuxMisc << 12 | kPhyAuxMisc);
+    d.phy_wr(kPhyAux, d.phy_rd(kPhyAux) | kPhyAuxWrite | kPhyAuxMdix | kPhyAuxWireSpeed | kPhyAuxMisc);
+    d.phy_wr(kPhyAux, kPhyAuxPower);
+    (void)d.phy_rd(kPhyIrqStatus);
+    d.phy_wr(kPhyIrqMask, 0xFFFFu);
+
+    // Energy Efficient Ethernet needs firmware on this chip, so do not offer it.
+    d.wr(kCpmuEeeMode, d.rd(kCpmuEeeMode) & ~(1u << 7));
+    d.phy_wr(kMmdCtrl, kMmdAutoneg);
+    d.phy_wr(kMmdData, kMmdEeeAdvertise);
+    d.phy_wr(kMmdCtrl, kMmdNoIncrement | kMmdAutoneg);
+    d.phy_wr(kMmdData, 0);
+
+    d.phy_wr(kAdvertise, kAdv10And100 | kAdvPause);
+    d.phy_wr(kGigCtrl, d.gigabit ? kGigAdvertise : 0);
+    d.phy_wr(kBmcr, kBmcrAutoneg);
+    return true;
+}
+
+// Also brings the MAC in line with the speed, duplex mode and flow control that were negotiated.
+bool tg3_link_up(NicDev* self) {
+    Tg3& d = dev(self);
+    (void)d.phy_rd(kBmsr); // a lost link is latched until read
+    const bool up = (d.phy_rd(kBmsr) & kBmsrLink) != 0;
+    const uint32_t speed = up ? d.phy_rd(kPhyAuxStatus) >> 8 & 7u : 0; // 1-2: 10, 3-5: 100, 6-7: 1000 MBit/s
+    d.link = speed != 0;
+    if (!d.link) return false;
+
+    const bool gigabit = speed >= 6, half = speed == 1 || speed == 3 || speed == 6;
+    const uint32_t mode = (d.mac_mode & ~kMacLinkBits) | (gigabit ? kMacPortGmii : kMacPortMii) | (half ? kMacHalfDuplex : 0);
+    const bool pause = !half && (d.phy_rd(kPartner) & kAdvPause);
+    const uint32_t rx = (d.rx_mode & ~kRxFlowCtrl) | (pause ? kRxFlowCtrl : 0);
+    const uint32_t tx = (d.tx_mode & ~kTxFlowCtrl) | (pause ? kTxFlowCtrl : 0);
+    if (rx != d.rx_mode) d.wr_wait(kMacRxMode, d.rx_mode = rx, 10);
+    if (tx != d.tx_mode) d.wr_wait(kMacTxMode, d.tx_mode = tx, 10);
+    if (mode != d.mac_mode) {
+        d.wr_wait(kMacMode, d.mac_mode = mode, 40);
+        d.wr(kMacTxLengths, 2u << 12 | 6u << 8 | (gigabit && half ? 0xFFu : 32u));
+    }
+    return true;
+}
+
+void post_rx(Tg3& d, uint32_t buf) {
+    const uint64_t pa = d.rx_bufs[buf / kRxChunk].pa + static_cast<uint64_t>(buf % kRxChunk) * kRxBufSize;
+    volatile RxDesc& r = d.ring<RxDesc>(0)[d.rx_prod];
+    r.addr_hi = abi::cpu_to_le32(hi32(pa));
+    r.addr_lo = abi::cpu_to_le32(lo32(pa));
+    r.idx_len = abi::cpu_to_le32(kRxMaxFrame);
+    r.type_flags = abi::cpu_to_le32(kRxdEnd);
+    r.opaque = abi::cpu_to_le32(kRxdStd | buf);
+    d.rx_prod = (d.rx_prod + 1u) % kRxStdRing;
+}
+
+// Register setup between the chip reset and the first frame.
+bool start(Tg3& d) {
+    d.wr(kCpmuPadRing, d.rd(kCpmuPadRing) | 1u << 18); // prevents transmit hangs
+    const uint32_t grc = d.rd(kGrcMode);
+    d.wr(kGrcMode, (grc & ~kGrcPciePortMask) | kGrcPcieDataLink); // window to the PCIe data link registers
+    d.wr(kPcieDataLinkFts, (d.rd(kPcieDataLinkFts) & ~0xFFu) | 0x2Cu);
+    d.wr(kGrcMode, grc);
+    d.wr(kCpmu10MbClk, (d.rd(kCpmu10MbClk) & ~(0x1Fu << 16)) | 0x13u << 16);
+
+    d.wr(kDmaRwCtrl, d.rd(kDmaRwCtrl) | kDmaRwNoCacheAlign);
+    d.wr(kGrcMode, kGrcSwap | kGrcHostRings | kGrcNoTxPseudoSum | kGrcIrqOnMac);
+    d.wr(kGrcMiscCfg, (d.rd(kGrcMiscCfg) & ~0xFEu) | 65u << 1); // timer prescaler: 66 MHz to 1 MHz
+
+    d.wr(kRdmaLowWater, 0);
+    d.wr(kMacRxLowWater, 0x2A);
+    d.wr(kMbufHighWater, 0xA0);
+    d.wr(kDmaLowWater, 5);
+    d.wr(kDmaHighWater, 10);
+    d.wr(kBufMgr, kEnable | kAttn);
+    if (!d.wait(kBufMgr, kEnable, kEnable)) return false;
+
+    const uint32_t bufs = static_cast<uint32_t>(d.rx_bufs.size()) * kRxChunk;
+    d.wr(kRcvStdThreshold, bufs / 8u);
+    d.wr(kStdReplenish, 128);
+    d.wr(kRcvStdBd, hi32(d.rings.pa));
+    d.wr(kRcvStdBd + 4, lo32(d.rings.pa));
+    d.wr(kRcvStdBd + 8, kRxStdRing << 16 | kRxMaxFrame << 2);
+    d.wr(kRcvStdBd + 12, kSramRxDescs);
+    d.wr(kRcvJumboBd + 8, kRcbDisabled);
+    for (uint32_t i = 0; i < bufs; ++i) post_rx(d, i);
+    d.wr(kMboxRxStdProd, d.rx_prod);
+
+    auto rcb = [&](uint32_t at, uint32_t ring_off, uint32_t entries) {
+        const uint64_t pa = d.rings.pa + ring_off;
+        d.sram_wr(at, hi32(pa));
+        d.sram_wr(at + 4, lo32(pa));
+        d.sram_wr(at + 8, entries << 16);
+    };
+    d.sram_wr(kSramSendRcb + kRcbSize + 8, kRcbDisabled);
+    for (uint32_t i = 1; i < 4; ++i) d.sram_wr(kSramReturnRcb + i * kRcbSize + 8, kRcbDisabled);
+    d.wr(kMboxInt, 1);
+    d.wr(kMboxTxProd, 0);
+    d.wr(kMboxRxRetCons, 0);
+    d.wr(kStatusBlockHi, hi32(d.rings.pa + kStatusOff));
+    d.wr(kStatusBlockLo, lo32(d.rings.pa + kStatusOff));
+    rcb(kSramSendRcb, kTxOff, kTxRing);
+    rcb(kSramReturnRcb, kRxRetOff, kRxRetRing);
+
+    const uint8_t* m = d.base.mac;
+    uint32_t seed = 0;
+    for (uint32_t i = 0; i < 6; ++i) seed += m[i];
+    for (uint32_t i = 0; i < 4; ++i) {
+        d.wr(kMacAddrHi + i * 8u, static_cast<uint32_t>(m[0]) << 8 | m[1]);
+        d.wr(kMacAddrLo + i * 8u, static_cast<uint32_t>(m[2]) << 24 | static_cast<uint32_t>(m[3]) << 16 |
+                                      static_cast<uint32_t>(m[4]) << 8 | m[5]);
+    }
+    d.wr(kMacBackoffSeed, seed & 0x3FFu);
+    d.wr(kMacRxMtu, d.base.mtu + 14u + 4u + 4u); // header, VLAN tag and FCS
+    d.wr(kMacTxLengths, 2u << 12 | 6u << 8 | 32u);
+    d.wr(kMacRxRuleCfg, 1u << 3);
+    d.wr(kRcvLpcConfig, 0x181);
+
+    d.wr(kRdmaReserve, d.rd(kRdmaReserve) | kRdmaOverflowFix);
+    d.wr(kRcvStatsEnable, d.rd(kRcvStatsEnable) & ~kRcvStatsDackFix);
+    d.wr(kRcvStatsCtrl, 1);
+    d.wr(kSndStatsEnable, 0xFFFFFF);
+    d.wr(kSndStatsCtrl, 3);
+
+    d.wr(kHostCc, 0);
+    if (!d.wait(kHostCc, kEnable, 0)) return false;
+    d.wr(kRxTicks, 20);
+    d.wr(kTxTicks, 72);
+    d.wr(kRxFrames, 5);
+    d.wr(kTxFrames, kTxBufs / 2u);
+    d.wr(kRxFramesInt, 5);
+    d.wr(kTxFramesInt, 5);
+    for (uint32_t i = 0; i < kExtraVectors; ++i)
+        for (uint32_t reg = 0; reg < kCoalesceVecStride; reg += 4u) d.wr(kCoalesceVec1 + i * kCoalesceVecStride + reg, 0);
+    d.wr(kHostCc, kEnable | kHostCc32Byte | kHostCcClearTicks);
+
+    d.wr(kRcvCc, kEnable | kAttn);
+    d.wr(kRcvLpc, kEnable);
+    d.mac_mode = kMacStatsAndDma | kMacPortGmii;
+    d.wr_wait(kMacMode, d.mac_mode, 40);
+    d.mac_mode &= ~(1u << 12 | 1u << 15); // the clear bits act once
+    d.wr_wait(kGrcLocalCtrl, (d.rd(kGrcLocalCtrl) & kGrcGpio) | kGrcIrqOnAttn | kGrcUartSel | kGrcAutoSeeprom, 100);
+    d.wr(kMsiMode, (d.rd(kMsiMode) & ~kMsiOneShotOff) | kEnable);
+
+    d.wr_wait(kWrMac, kEnable | kDmaErrors | kWrStatusTagFix, 40);
+    d.wr_wait(kRdMac, kEnable | kDmaErrors | kRdLongBurst | kRdLso | (d.asic == kAsic57766 ? kRd2kRequests : 0), 40);
+    d.wr(kRcvDcc, kEnable | kAttn);
+    d.wr(kSndDataC, kEnable);
+    d.wr(kSndBdC, kEnable | kAttn);
+    d.wr(kRcvBdI, kEnable | kAttn);
+    d.wr(kRcvDbdI, kEnable | kRcvDbdInvalidSize);
+    d.wr(kSndDataI, kEnable | 1u << 3);
+    d.wr(kSndBdI, kEnable | kAttn);
+    d.wr(kSndBds, kEnable | kAttn);
+
+    const uint32_t cfg = d.sram_rd(kSramSig) == kSramMagic ? d.sram_rd(kSramConfig) >> 2 & 3u : 1u;
+    d.wr(kMacLed, cfg == 0 ? 0 : cfg == 2 ? 1u << 12 : 1u << 11); // MAC, PHY mode 2 or PHY mode 1
+    d.wr(kMacEvent, 0); // the stack polls the link
+    d.wr(kMacLowWmarkFrames, 1);
+    for (uint32_t i = 0; i < 4; ++i) d.wr(kMacHash + i * 4u, ~0u); // all multicast
+    for (uint32_t i = 0; i < 8; ++i) if (i < 2 || i > 3) d.wr(kMacRxRule + i * 8u, 0);
+    d.tx_mode = kEnable | kTxMbufLockupFix;
+    d.wr_wait(kMacTxMode, d.tx_mode, 100);
+    d.rx_mode = kEnable | kRxKeepVlan;
+    d.wr_wait(kMacRxMode, d.rx_mode, 10);
+    return true;
+}
+
+// Free slots show up in the status block; a register read paces the wait.
+bool tx_slot(Tg3& d) {
+    for (uint32_t i = 0; i < 50000u; ++i) {
+        const uint32_t cons = d.hw_indices() >> 16;
+        if ((d.tx_prod - cons) % kTxRing < kTxBufs) return true;
+        if (d.rd(kMacMode) == ~0u) break;
+    }
+    return false;
+}
+
+void tg3_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t len) {
+    Tg3& d = dev(self);
+    if (!d.link || !len || len > d.base.mtu + 14u || !tx_slot(d)) return;
+    const uint32_t off = d.tx_prod % kTxBufs * kTxBufSize;
+    auto* buf = reinterpret_cast<uint8_t*>(d.tx_bufs.va + off);
+    nic_fast_copy(buf, frame, len);
+    while (len < 60u) buf[len++] = 0;
+    const uint64_t pa = d.tx_bufs.pa + off;
+    volatile TxDesc& t = d.ring<TxDesc>(kTxOff)[d.tx_prod];
+    t.addr_hi = abi::cpu_to_le32(hi32(pa));
+    t.addr_lo = abi::cpu_to_le32(lo32(pa));
+    t.len_flags = abi::cpu_to_le32(static_cast<uint32_t>(len) << 16 | kTxdEnd);
+    t.vlan = 0;
+    d.tx_prod = (d.tx_prod + 1u) % kTxRing;
+    d.wr(kMboxTxProd, d.tx_prod);
+}
+
+bool tg3_rx_has_pending(const NicDev* self) {
+    const Tg3& d = dev(self);
+    return (d.hw_indices() & 0xFFFFu) != d.rx_cons;
+}
+
+void tg3_rx_repost(NicDev* self, uint32_t token) {
+    Tg3& d = dev(self);
+    if (token >= d.rx_bufs.size() * kRxChunk) return;
+    post_rx(d, token);
+    d.wr(kMboxRxStdProd, d.rx_prod);
+    ++d.base.rx_reposted;
+}
+
+bool tg3_rx_pop(NicDev* self, const volatile uint8_t** frame, uint32_t* len, uint32_t* token) {
+    Tg3& d = dev(self);
+    while (tg3_rx_has_pending(self)) {
+        nic_mb();
+        const volatile RxDesc& r = d.ring<RxDesc>(kRxRetOff)[d.rx_cons];
+        const uint32_t buf = abi::le32_to_cpu(r.opaque) & 0xFFFFu, n = abi::le32_to_cpu(r.idx_len) & 0xFFFFu;
+        const bool bad = (abi::le32_to_cpu(r.err_vlan) & kRxdErrors) || n < 18u || n > kRxMaxFrame;
+        d.rx_cons = (d.rx_cons + 1u) % kRxRetRing;
+        d.wr(kMboxRxRetCons, d.rx_cons);
+        if (buf >= d.rx_bufs.size() * kRxChunk) continue;
+        if (bad) {
+            tg3_rx_repost(self, buf);
+            continue;
+        }
+        *frame = reinterpret_cast<const volatile uint8_t*>(d.rx_bufs[buf / kRxChunk].va + buf % kRxChunk * kRxBufSize);
+        *len = n - 4u; // without the FCS
+        *token = buf;
+        return true;
+    }
+    return false;
+}
+
+// The chip raises the next interrupt once its status tag differs from the one written here.
+void tg3_ack_irq(NicDev* self) {
+    Tg3& d = dev(self);
+    d.wr(kMboxInt, abi::le32_to_cpu(d.status()->tag) << 24);
+}
+
+void tg3_stop(NicDev* self, abi::IoRing& ring) {
+    Tg3& d = dev(self);
+    (void)chip_reset(d, ring);
+    d.rx_bufs.reset();
+}
+
+} // namespace
+
+NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
+    if (!mmio) return nullptr;
+    NicProbe<Tg3> probe(ring);
+    if (!probe.dev) return nullptr;
+    Tg3& d = *probe.dev;
+    d.mmio = mmio;
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
+    d.pid = pinfo.owner_pid;
+    d.gigabit = pinfo.device != abi::kPciDevBcm57791 && pinfo.device != abi::kPciDevBcm57795;
+
+    const uint32_t rev = cfg_rd(ring, d.bdf, kProductId);
+    d.asic = rev >> 12;
+    if ((d.asic != kAsic57765 && d.asic != kAsic57766) || rev == kRev57765A0) return nullptr;
+
+    // Word order of the registers first: the firmware may have left another one.
+    cfg_wr(ring, d.bdf, kMiscHostCtrl, kMiscHost | kMiscHostMaskInt);
+    d.wr(kRegBase, 0);
+    const uint32_t mac_hi = d.rd(kMacAddrHi), mac_lo = d.rd(kMacAddrLo);
+    if (!chip_reset(d, ring)) return nullptr;
+
+    const uint32_t sram_hi = d.sram_rd(kSramMacHi);
+    if (sram_hi >> 16 == 0x484Bu) mac_from(d.base.mac, sram_hi, d.sram_rd(kSramMacLo));
+    if (!valid_mac(d.base.mac)) mac_from(d.base.mac, mac_hi, mac_lo); // as set by the firmware driver
+    if (!valid_mac(d.base.mac) || !phy_start(d)) return nullptr;
+
+    if (!dma_alloc(d, ring, kRingBytes, &d.rings) || !dma_alloc(d, ring, kTxBufs * kTxBufSize, &d.tx_bufs)) return nullptr;
+    DmaBuf chunk{};
+    while (d.rx_bufs.size() * kRxChunk < kRxBufs && dma_alloc(d, ring, kRxChunk * kRxBufSize, &chunk) && d.rx_bufs.push(chunk)) {}
+    if (d.rx_bufs.empty()) return nullptr;
+    if (!start(d)) {
+        tg3_stop(&d.base, ring);
+        return nullptr;
+    }
+
+    (void)nic_claim_irq(&d.base, ring, pinfo.irq);
+    d.base.name           = "tg3";
+    d.base.rx_ring_size   = static_cast<uint32_t>(d.rx_bufs.size()) * kRxChunk;
+    d.base.needs_rx_poll_sleep = true;
+    d.base.tx_frame       = tg3_tx_frame;
+    d.base.rx_has_pending = tg3_rx_has_pending;
+    d.base.rx_pop         = tg3_rx_pop;
+    d.base.rx_repost      = tg3_rx_repost;
+    d.base.ack_irq        = tg3_ack_irq;
+    d.base.link_up        = tg3_link_up;
+    d.base.stop           = tg3_stop;
+    d.wr(kMiscHostCtrl, kMiscHost);
+    tg3_ack_irq(&d.base);
+    d.wr(kHostCc, kEnable | kHostCc32Byte | kHostCcClearTicks | kHostCcNow);
+    return probe.done();
+}
+
+} // namespace net
