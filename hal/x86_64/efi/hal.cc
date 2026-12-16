@@ -13,6 +13,7 @@
 #include "../../common/rtc.h"
 #include "../../common/x86_lapic.h"
 #include "../../common/amd_df.h"
+#include "uga.h"
 
 extern "C" {
 
@@ -310,6 +311,7 @@ uint64_t g_early_fb_va = 0;
 extern char g_cmdline[256];
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
 
 void serial_init() {
     if (hal::cmdline_has(g_cmdline, "noserial") || hal::cmdline_has(g_cmdline, "console=fb")) {
@@ -1518,6 +1520,48 @@ void probe_uefi_gop(EfiSystemTable* st) {
     g_gop_fb_bpp   = 32u;
 }
 
+// Tries every UGA device: with two graphics chips only one of them drives the panel.
+void probe_efi_uga(EfiSystemTable* st) {
+    static constexpr EfiGuid kUgaDrawGuid{0x982C298Bu, 0xF4FAu, 0x41CBu, {0xB8u, 0x38u, 0x77u, 0xAAu, 0x68u, 0x8Fu, 0xB8u, 0x39u}};
+    static constexpr EfiGuid kConsoleControlGuid{0xF42F7782u, 0x012Eu, 0x4C12u, {0x99u, 0x56u, 0x49u, 0xF9u, 0x43u, 0x04u, 0xF7u, 0x21u}};
+    using LocateHandlesFn = EfiStatus (*)(uint32_t type, const EfiGuid*, void* key, uint64_t* count, EfiHandle** handles);
+    using HandleProtocolFn = EfiStatus (*)(EfiHandle, const EfiGuid*, void**);
+    using FreePoolFn = EfiStatus (*)(void*);
+    constexpr uint32_t kByProtocol = 2;
+    if (!st || !st->boot_services) return;
+    EfiBootServices* bs = st->boot_services;
+    uint64_t count = 0;
+    EfiHandle* handles = nullptr;
+    if (reinterpret_cast<LocateHandlesFn>(bs->locate_handle_buffer)(kByProtocol, &kUgaDrawGuid, nullptr, &count, &handles) != 0) return;
+
+    using hal::uga::ConsoleControl;
+    void* iface = nullptr;
+    ConsoleControl* con = bs->locate_protocol(&kConsoleControlGuid, nullptr, &iface) == 0 ? static_cast<ConsoleControl*>(iface) : nullptr;
+    if (con) (void)con->set_mode(con, ConsoleControl::Mode::kGraphics);
+
+    hal::uga::Framebuffer fb{};
+    bool found = false;
+    for (uint64_t i = 0; i < count && !found; ++i) {
+        iface = nullptr;
+        if (reinterpret_cast<HandleProtocolFn>(bs->handle_protocol)(handles[i], &kUgaDrawGuid, &iface) == 0 && iface)
+            found = hal::uga::probe(static_cast<hal::uga::Draw*>(iface), {pci_read32, pci_write32}, fb);
+    }
+    (void)reinterpret_cast<FreePoolFn>(bs->free_pool)(handles);
+    if (!found) {
+        if (con) (void)con->set_mode(con, ConsoleControl::Mode::kText);
+        efi_puts(st, "krnl: uga ");
+        efi_put_dec(st, fb.width);
+        efi_puts(st, "x");
+        efi_put_dec(st, fb.height);
+        efi_puts(st, " framebuffer not found\n");
+        return;
+    }
+    g_gop_fb_phys = fb.phys;
+    g_gop_fb_w = fb.width, g_gop_fb_h = fb.height;
+    g_gop_fb_pitch = fb.pitch;
+    g_gop_fb_bpp = 32u;
+}
+
 void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
     EfiBootServices* bs = st->boot_services;
     EfiStatus last_mm_rc = 0, last_ebs_rc = 0;
@@ -2075,9 +2119,10 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         efi_puts(system_table, g_cmdline);
         efi_puts(system_table, "\n");
     }
-    probe_uefi_gop(system_table);
+    if (!hal::cmdline_has(g_cmdline, "fb=uga")) probe_uefi_gop(system_table);
+    if (g_gop_fb_phys == 0) probe_efi_uga(system_table);
     if (g_gop_fb_phys != 0) {
-        efi_puts(system_table, "krnl: gop ");
+        efi_puts(system_table, "krnl: fb ");
         efi_put_dec(system_table, g_gop_fb_w);
         efi_puts(system_table, "x");
         efi_put_dec(system_table, g_gop_fb_h);
@@ -2087,7 +2132,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         efi_put_dec(system_table, g_gop_fb_pitch);
         efi_puts(system_table, "\n");
     } else {
-        efi_puts(system_table, "krnl: gop=none\n");
+        efi_puts(system_table, "krnl: fb=none\n");
     }
     probe_acpi_madt(system_table);
     efi_puts(system_table, "krnl: acpi cpus=");

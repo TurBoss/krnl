@@ -138,6 +138,14 @@ The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs ever
 
 `docs/intel-gen6.md` shows how to replace `gpu-srv` without a reboot.
 
+### Intel Macs
+
+- The loader is 64-bit: `ioreg -l -p IODeviceTree | grep firmware-abi` on macOS has to say `EFI64`.
+- Copy `BOOTX64.EFI` to `EFI/BOOT/` on a FAT32 USB stick, hold Option at power-on and choose "EFI Boot".
+- Firmware without GOP offers the older UGA protocol, which does not tell where the framebuffer is. The loader paints a
+  few pixels, finds them in the prefetchable BARs of the display devices and measures the pitch the same way
+  (`hal/x86_64/efi/uga.h`). `fb=uga` on the command line skips GOP. Not tested on a Mac yet.
+
 ## 4. Console limitations
 
 - The serial console takes pasted input at the full 115200 baud (tested with 15 lines of 100
