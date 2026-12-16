@@ -65,8 +65,8 @@ void Batch::reloc_cmd(const uint32_t* at) {
     if (!relocs.push(static_cast<uint32_t>(at - cmd.data()))) oom = true;
 }
 
-void Batch::reloc_state(uint32_t byte_off) {
-    if (!relocs.push(byte_off / 4 | kRelocState)) oom = true;
+void Batch::reloc_state(uint32_t byte_off, bool to_bulk) {
+    if (!relocs.push(byte_off / 4 | kRelocState | (to_bulk ? kRelocBulk : 0u))) oom = true;
 }
 
 uint32_t Batch::put(const void* data, uint32_t bytes, uint32_t align) {
@@ -88,6 +88,17 @@ bool gpu_idle(Device& d) {
     return ok;
 }
 
+void cpu_write(volatile uint8_t* p, const uint8_t* s, uint32_t bytes) {
+    uint32_t i = 0;
+    for (; i < bytes && (reinterpret_cast<uintptr_t>(p + i) & 7); ++i) p[i] = s[i];
+    for (; bytes - i >= 8; i += 8) {
+        uint64_t v;
+        __builtin_memcpy(&v, s + i, 8);
+        *reinterpret_cast<volatile uint64_t*>(p + i) = v;
+    }
+    for (; i < bytes; ++i) p[i] = s[i];
+}
+
 // Copies the staged batch into the next arena chunk and adds it to the open request.
 bool submit(Device& d, Batch& b);
 
@@ -104,7 +115,8 @@ bool submit(Device& d, Batch& b) {
     b.emit(gx::MI_BATCH_BUFFER_END{});
     b.emit(gx::MI_NOOP{});
     const uint64_t state_bytes = align_up(static_cast<uint32_t>(b.state.size() * 4), 64);
-    const uint64_t bytes = (state_bytes + b.cmd.size() * 4 + kPage - 1) & ~(kPage - 1);
+    const uint64_t bulk = (state_bytes + b.cmd.size() * 4 + 63) & ~uint64_t{63};
+    const uint64_t bytes = (bulk + b.bulk_bytes + kPage - 1) & ~(kPage - 1);
     if (b.oom || bytes > kChunkMax) return false;
     if (r.arena_head + bytes > r.arena.size) {
         // the chunks of the unused tail are older than those at the start
@@ -116,14 +128,15 @@ bool submit(Device& d, Batch& b) {
     // chunk-relative addresses become GPU addresses
     const uint64_t base = r.arena.gtt + start;
     for (uint32_t at : b.relocs) {
-        uint32_t* q = at & kRelocState ? &b.state[at & ~kRelocState] : &b.cmd[at];
-        const uint64_t v = (uint64_t{q[1]} << 32 | q[0]) + base;
+        uint32_t* q = at & kRelocState ? &b.state[at & ~(kRelocState | kRelocBulk)] : &b.cmd[at];
+        const uint64_t v = (uint64_t{q[1]} << 32 | q[0]) + base + (at & kRelocBulk ? bulk : 0);
         q[0] = static_cast<uint32_t>(v), q[1] = static_cast<uint32_t>(v >> 32);
     }
     volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, r.arena.lmem + start));
     for (size_t i = 0; i < b.state.size(); ++i) p[i] = abi::cpu_to_le32(b.state[i]);
     volatile uint32_t* c = p + state_bytes / 4;
     for (size_t i = 0; i < b.cmd.size(); ++i) c[i] = abi::cpu_to_le32(b.cmd[i]);
+    cpu_write(reinterpret_cast<volatile uint8_t*>(p) + bulk, static_cast<const uint8_t*>(b.bulk), b.bulk_bytes);
     wmb();
     if (!request_batch(e, r.arena.gtt + start + state_bytes)) return false;
     r.arena_head = start + bytes;

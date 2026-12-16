@@ -37,7 +37,7 @@ struct Engine {
     const uint8_t* offsets = nullptr; // LRC image layout (set_offsets() byte code)
     Mem hwsp, ring, lrc;
     uint32_t tail = 0, seqno = 0, csb_head = kCsbEntries - 1;
-    uint32_t half_seqno[2]{}, touched = 0; // last request in each ring half, halves of the open request
+    uint32_t half_seqno[2]{}, touched = 0, half = 0; // last request in each ring half, halves of the open request, half of the tail
     uint32_t done = 0; // newest seqno seen complete, saves reads over the bus
     uint32_t open = 0; // batches in the request that is not submitted yet
     bool pending = false, active = false, first = true, ok = false;

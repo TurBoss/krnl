@@ -329,38 +329,32 @@ bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uin
 }
 
 // Writes in order with the draws, without waiting for them: the data travels in the batch.
-bool store(Device& d, uint64_t dst, const uint8_t* data, uint32_t bytes) {
-    constexpr uint32_t kMaxBatch = 1u << 20;
-    for (uint32_t at = 0; at < bytes;) {
-        const uint32_t n = bytes - at < kMaxBatch ? bytes - at : kMaxBatch;
-        Batch b;
-        if (!emit_store(b, d.scanout.gtt + dst + at, data + at, n) || !render_submit(d, b)) return false;
-        at += n;
+bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
+    constexpr uint64_t kMaxStore = 16 * 1024; // the command streamer stores slower than a draw copies
+    Device& d = dev(self);
+    if (!row || !rows) return true;
+    if (pitch < row && rows > 1) return false;
+    const uint64_t span = pitch * (rows - 1) + row;
+    if (dst > d.scanout.size || span > d.scanout.size - dst) return false;
+    const P::Mem m{dst, span};
+    const auto* s = static_cast<const uint8_t*>(data);
+    if (!d.r3d || !d.r3d->ok || !d.rcs->ok) {
+        if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
+        for (uint32_t r = 0; r < rows; ++r) cpu_write(cpu_ptr(d, d.scanout.lmem + dst + r * pitch), s + size_t{r} * row, row);
+        return true;
     }
+    if (!before_gpu_write(d, m)) return false;
+    const uint64_t va = d.scanout.gtt + dst;
+    Batch b;
+    const bool store = !((dst | pitch | row) & 3) && uint64_t{row} * rows <= kMaxStore;
+    if (store ? !emit_store(b, va, pitch, s, row, rows) || !render_submit(d, b) : !rect_upload(d, va, pitch, s, row, rows))
+        return false;
+    shadows_gpu_wrote(d, m);
     return true;
 }
 
 bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
-    Device& d = dev(self);
-    if (dst > d.scanout.size || bytes > d.scanout.size - dst) return false;
-    const P::Mem m{dst, bytes};
-    const auto* s = static_cast<const uint8_t*>(data);
-    if (d.r3d && d.r3d->ok && d.rcs->ok && !((dst | bytes) & 3)) {
-        if (!before_gpu_write(d, m) || !store(d, dst, s, bytes)) return false;
-        shadows_gpu_wrote(d, m);
-        return true;
-    }
-    if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
-    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + dst);
-    uint32_t i = 0;
-    for (; i < bytes && (reinterpret_cast<uintptr_t>(p + i) & 7); ++i) p[i] = s[i];
-    for (; bytes - i >= 8; i += 8) {
-        uint64_t v;
-        __builtin_memcpy(&v, s + i, 8);
-        *reinterpret_cast<volatile uint64_t*>(p + i) = v;
-    }
-    for (; i < bytes; ++i) p[i] = s[i];
-    return true;
+    return write_rows_hook(self, dst, bytes, data, bytes, 1);
 }
 
 bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
@@ -400,7 +394,7 @@ void render_hook(Device& d) {
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook;
-    b.pipe_write = write_hook;
+    b.pipe_write = write_hook, b.pipe_write_rows = write_rows_hook;
     b.pipe_copy = copy_hook;
     // linear surfaces take any multiple of the element size; every batch invalidates the read caches
     b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;

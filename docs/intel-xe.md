@@ -238,8 +238,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     `MI_ARB_ON_OFF` and `MI_ARB_CHECK` (`gen12_emit_fini_breadcrumb_xcs`), with the tail 8-byte aligned.
   - `hw_wait_idle` polls the seqno. A 2 s timeout logs HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS and disables the
     blitter; the hooks then return false and gpu-srv uses the CPU.
-- **Ring:** 64 KiB. As in i915, a request stays below half the ring. Entering a ring half waits for the last
-  request that used it on the previous lap. The wrap is padded with `MI_NOOP`.
+- **Ring:** 64 KiB. As in i915, a request stays below half the ring. Only moving to the other ring half waits, for the
+  last request that used it. The wrap is padded with `MI_NOOP`.
 - **PPGTT mirror:** `d.on_map`/`d.on_unmap` mirror every GGTT mapping. A change while the engine runs is
   followed by `GEN12_BLT_TLB_INV_CR` + the Wa_2207587034 OA TLB invalidation (`L/gt/intel_tlb.c`).
 - **Commands** (gen12 `XY_*` commands are not in Mesa genxml (`M/genxml/gen60.xml:15-17`), so the layout
@@ -426,8 +426,10 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - One ring request stays open for up to 32 batches (`request_batch`). A wait, the other engine, a full request
     or the end of the command stream (`hw_flush`) submits it (`request_flush`).
   - Each draw batch starts with a full flush, including the tile cache, and an invalidate.
-- **Ordered uploads:** `pipe_write` puts its data into a batch as `MI_STORE_DATA_IMM` after an end-of-pipe flush, so
-  it lands between the draws before and after it. Writes that are not dword aligned wait for the GPU and use the CPU.
+- **Ordered uploads:** `pipe_write` and `pipe_write_rows` put their data into a batch, so it lands between the draws
+  before and after it. Up to 16 KiB of dword aligned rows are `MI_STORE_DATA_IMM` commands after an end-of-pipe flush.
+  Everything else is bulk data behind the commands of the batch, and a rectangle draw fetches it as an UINT texture
+  (`rect_upload`).
 - **Pixel reads** (`hw_read_rect`): a blitter copy into 1 MiB of system memory, because CPU reads of LMEM are
   uncached. Reads below 64 texels go through the CPU.
   - Batches are placed in a 16 MiB ring-allocated arena, at most 4 MiB each. A chunk is reused only after
@@ -499,7 +501,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Edge flags** (`kPipeSetEdgeFlags`): vertex buffer 30 and a last vertex element with `EdgeFlagEnable`.
   The vertex fetcher consumes the flag, so shaders do not change.
 - **Occlusion queries** (`render_query.cc`): `PIPE_CONTROL` stores `PS_DEPTH_COUNT`, after a depth stall of its own
-  (required since gen10). The first counted draw of an interval stores the begin value and every counted draw the
+  (required since gen10). A query also remembers the last request before its end, so that results become available in
+  the order of the queries, with or without draws. The first counted draw of an interval stores the begin value and every counted draw the
   end value, in the draw's own batch, so begin and end need no submission. Only counted draws set
   `3DSTATE_WM` StatisticsEnable: clears, blits and shadow copies never count.
 - **PipeCaps:**
@@ -660,7 +663,7 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware assigned neither BAR.
 
 - **Working:** pcode, LMEM (4024 MiB), GGTT, HDMI output at 1920x1080, BCS0 and RCS0 self-tests, GL and Vulkan
-  through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 70/70, `vksuite` 22/22).
+  through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 83/83, `2dsuite` 2195/2195, `vksuite` 22/22).
 - **Not checked yet:** DisplayPort, page flip tearing, hardware cursor, long runs.
 - **Found on hardware:**
   - CMP converts its result mask from the source type. A D destination with F sources always reads 0, so the

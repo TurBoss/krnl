@@ -145,7 +145,8 @@ void csb_process(Engine& e) {
 
 // Requests stay below half the ring; entering a half waits for the last request of its previous lap.
 bool ring_enter(Engine& e, uint32_t half) {
-    if (!(e.touched & 1u << half) && e.half_seqno[half] && !engine_wait(e, e.half_seqno[half])) return false;
+    if (half != e.half && e.half_seqno[half] && !engine_wait(e, e.half_seqno[half])) return false;
+    e.half = half;
     e.touched |= 1u << half;
     return true;
 }

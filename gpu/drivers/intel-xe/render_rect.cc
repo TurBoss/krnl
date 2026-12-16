@@ -227,6 +227,39 @@ bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& sr
     return rb.draw() && rb.flush();
 }
 
+bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, uint32_t row, uint32_t rows) {
+    constexpr uint32_t kMaxDim = 16384, kMaxPitch = 1u << 18, kMaxBulk = 2u << 20;
+    uint32_t bpp = 4; // texel size that fits the alignment
+    while ((va | pitch | row) & (bpp - 1)) bpp /= 2;
+    const uint32_t max_row = kMaxDim * bpp;
+    if (rows > 1 && (row > max_row || pitch > kMaxPitch)) {
+        for (uint32_t r = 0; r < rows; ++r)
+            if (!rect_upload(d, va + r * pitch, row, data + size_t{r} * row, row, 1)) return false;
+        return true;
+    }
+    if (row > max_row) { // one long row as a rectangle and its rest
+        const uint32_t n = row / max_row, rest = row % max_row;
+        return rect_upload(d, va, max_row, data, max_row, n) &&
+               (!rest || rect_upload(d, va + uint64_t{n} * max_row, rest, data + size_t{n} * max_row, rest, 1));
+    }
+    const uint32_t fit = kMaxBulk / row, band = fit < kMaxDim ? fit : kMaxDim;
+    RectBatch rb(d);
+    for (uint32_t y = 0; y < rows && rb.ok; y += band) {
+        const uint32_t n = rows - y < band ? rows - y : band;
+        HwSurf dst, src;
+        dst.addr = va + y * pitch, dst.format = fmt_uint_alias(bpp), dst.integer = true;
+        dst.width = row / bpp, dst.height = n, dst.pitch = rows > 1 ? static_cast<uint32_t>(pitch) : row;
+        src = dst, src.addr = 0, src.pitch = row, src.local = true;
+        const float tc[4] = {0, 0, static_cast<float>(dst.width), static_cast<float>(n)};
+        DrawSetup& s = rb.begin(dst, P::Rect{0, 0, dst.width, n}, tc, d.r3d->rect_fetch);
+        s.tex[1][0] = src;
+        s.samp[1][0].min = s.samp[1][0].mag = abi::PipeFilter::kNearest, s.samp[1][0].mip = abi::PipeMipFilter::kNone;
+        rb.b.bulk = data + size_t{y} * row, rb.b.bulk_bytes = row * n;
+        rb.draw(), rb.flush();
+    }
+    return rb.ok;
+}
+
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
     RectBatch rb(d);
     if (!rb.ok) return false;

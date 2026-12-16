@@ -394,6 +394,7 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, uint32_t stage, const eu::Prog
         const uint32_t off = b.alloc(64, 64, &q);
         if (!q) return false;
         fill_rss(q, s.tex[stage][u], false);
+        if (s.tex[stage][u].local) b.reloc_state(off + 32, true);
         b.state[st.bt / 4 + eu::kBtTex + u] = off;
     }
     for (uint32_t k = 0; k < p.pull.size(); ++k) {
@@ -1090,25 +1091,28 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
 }
 
 // The flush and invalidation at the start of every draw batch make the stores visible to it.
-bool emit_store(Batch& b, uint64_t va, const void* data, uint32_t bytes) {
+bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
     constexpr uint32_t kHeader = 3, kMaxQwords = 510; // per command, the limit xe_migrate.c uses
     uint32_t* q = nullptr;
     end_of_pipe(b, b.alloc(16, 16, &q), true);
     const auto* s = static_cast<const uint8_t*>(data);
-    while (bytes) {
-        // qword stores need a qword address, so a dword goes first or last where necessary
-        const bool qwords = !(va & 7) && bytes >= 8;
-        const uint32_t n = !qwords ? 1 : 2 * (bytes / 8 < kMaxQwords ? bytes / 8 : kMaxQwords);
-        uint32_t* p = b.dw(kHeader + n);
-        if (!p) return false;
-        MI_STORE_DATA_IMM c;
-        uint32_t w[MI_STORE_DATA_IMM::kLength];
-        c.DWordLength = kHeader + n - MI_STORE_DATA_IMM::kBias, c.StoreQword = qwords, c.Address = va;
-        c.ForceWriteCompletionCheck = n * 4 == bytes;
-        c.pack(w);
-        for (uint32_t i = 0; i < kHeader; ++i) p[i] = w[i];
-        for (uint32_t i = 0; i < n; ++i, s += 4) p[kHeader + i] = abi::rd_le32(s);
-        va += n * 4, bytes -= n * 4;
+    for (uint32_t r = 0; r < rows; ++r, va += pitch) {
+        uint64_t at = va;
+        for (uint32_t bytes = row; bytes;) {
+            // qword stores need a qword address, so a dword goes first or last where necessary
+            const bool qwords = !(at & 7) && bytes >= 8;
+            const uint32_t n = !qwords ? 1 : 2 * (bytes / 8 < kMaxQwords ? bytes / 8 : kMaxQwords);
+            uint32_t* p = b.dw(kHeader + n);
+            if (!p) return false;
+            MI_STORE_DATA_IMM c;
+            uint32_t w[MI_STORE_DATA_IMM::kLength];
+            c.DWordLength = kHeader + n - MI_STORE_DATA_IMM::kBias, c.StoreQword = qwords, c.Address = at;
+            c.ForceWriteCompletionCheck = r + 1 == rows && n * 4 == bytes;
+            c.pack(w);
+            for (uint32_t i = 0; i < kHeader; ++i) p[i] = w[i];
+            for (uint32_t i = 0; i < n; ++i, s += 4) p[kHeader + i] = abi::rd_le32(s);
+            at += n * 4, bytes -= n * 4;
+        }
     }
     return !b.oom;
 }
