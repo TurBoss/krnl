@@ -215,8 +215,10 @@ inline void make_tsc(const P::Sampler& s, const P::Texture& t, uint32_t* w) {
     const uint32_t one = type == kSi || type == kUi ? 1u : fu(1.0f);
     uint32_t b[4];
     float c[4];
+    // shadow samplers compare the border depth in R (Mesa swizzles it by the user swizzle only, not the depth mode)
+    const bool raw = s.compare != abi::kPipeNone;
     for (uint32_t k = 0; k < 4; ++k) {
-        const uint8_t sel = t.swizzle[k];
+        const uint8_t sel = raw ? static_cast<uint8_t>(abi::kPipeSwzR + k) : t.swizzle[k];
         b[k] = sel <= abi::kPipeSwzA ? fu(s.border[sel]) : sel == abi::kPipeSwz1 ? one : 0u;
         c[k] = sel <= abi::kPipeSwzA ? s.border[sel] : sel == abi::kPipeSwz1 ? 1.0f : 0.0f;
     }
