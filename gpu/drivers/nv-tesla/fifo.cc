@@ -289,6 +289,35 @@ bool fence_done(Device& d, uint32_t seq) {
 
 namespace {
 
+// Every word of the entry PFIFO stopped in (up to kDumpWords); a push ring entry is walked as a method stream
+// ('hdr': subc 15:13, method 12:2, count 28:18), others are data (index buffers, push_data). 'get': DMA get word.
+void log_entry_words(Device& d, uint64_t va, uint64_t words, uint64_t dget) {
+    constexpr uint64_t kDumpWords = 256;
+    const Chan& c = d.chan;
+    const uint64_t n = words < kDumpWords ? words : kDumpWords;
+    const bool in_vram = va >= kVmBase && va - kVmBase + n * 4 <= d.vm_end;
+    const bool in_sys = d.stage.cpu && va >= kVmSysBase && va - kVmSysBase + n * 4 <= d.stage.bytes;
+    if (!in_vram && !in_sys) return d.log("fifo:  entry outside the VRAM and staging windows");
+    bool stream = va >= c.push.va() && va + words * 4 <= c.push.va() + c.push.size;
+    bool count_next = false; // the word after a long non-increasing header is its count
+    for (uint64_t i = 0, next = 0; i < n; ++i) {
+        uint32_t h;
+        if (in_vram) h = d.vrd32(va - kVmBase + i * 4);
+        else __builtin_memcpy(&h, const_cast<const uint8_t*>(d.stage.cpu) + (va - kVmSysBase + i * 4), 4);
+        const bool inc = (h & 0xe0030003u) == 0, ni = (h & 0xe0030003u) == 0x40000000u;
+        const bool lng = (h & 0xffff0003u) == 0x00030000u;
+        bool hdr = false;
+        if (count_next) next = i + 1 + h, count_next = false;
+        else if (stream && i == next) {
+            if (!inc && !ni && !lng) stream = false; // not a method header: the walk lost the stream
+            else hdr = true, count_next = lng, next = i + 1 + (h >> 18 & 0x7ff);
+        }
+        const bool get = va + i * 4 == dget;
+        d.log("fifo:  w", i, get ? (hdr ? " get hdr " : " get ") : hdr ? " hdr " : " ", h);
+    }
+    if (words > kDumpWords) d.log("fifo:  entry truncated at ", kDumpWords, " words");
+}
+
 // Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer, and of the push ring entries before
 // it; entries outside the ring are data (index buffers, push_data). Then a pending VM fault (nv50_fb_intr).
 void log_stuck_entry(Device& d) {
@@ -302,6 +331,7 @@ void log_stuck_entry(Device& d) {
         const uint32_t w1 = d.vrd32(c.gpfifo.vram + e * 8ull + 4);
         const uint64_t va = d.vrd32(c.gpfifo.vram + e * 8ull) | uint64_t{w1 & 0xff} << 32, words = w1 >> 10;
         d.log("fifo: entry ", va, " words ", words);
+        if (back == 1) log_entry_words(d, va, words, dget);
         if (va < c.push.va() || va + words * 4 > c.push.va() + c.push.size) continue;
         ++rings;
         // NV50 headers: increasing, non-increasing (0x40000000), long non-increasing (0x00030000, count next)
@@ -341,7 +371,10 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     const Mmio& m = d.mmio;
     d.log("fifo: timeout on seq ", seq, " reached ", m.rd(userd(d, kUserdRef)));
     d.log("fifo: gp get/put ", uint64_t{m.rd(userd(d, kUserdGpGet))} << 32 | m.rd(userd(d, kUserdGpPut)));
-    d.log("fifo: pgraph status ", m.rd(0x400700), " trap/method ", m.rd(0x400704));
+    d.log("fifo: pgraph status ", m.rd(0x400700), " last subc/method ", m.rd(0x400704));
+    // nv50_gr_intr: INTR, TRAP units, DATA_ERROR code, class; INTR 0 means a stall, not a trap
+    d.log("fifo: pgraph intr ", m.rd(0x400100), " trap ", m.rd(0x400108));
+    d.log("fifo: pgraph data error ", m.rd(0x400110), " class ", m.rd(0x400814) & 0xffff);
     log_stuck_entry(d);
     accel_lost(d);
     return false;
