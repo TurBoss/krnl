@@ -111,15 +111,14 @@ void comp_clamp(DynArray<uint32_t>& px) {
     }
 }
 
-// After images changed: the fixed-function copy where it is sampled, automatic mipmaps, dependent state
+// After images changed: the plain BO of the triangle commands, automatic mipmaps, dependent state
 void changed(GlTexture& t, uint32_t k, uint32_t level, uint32_t face) {
     GlContext& g = ctx();
     state_changed(kSgTexObj);
-    if (k == kTgt2D && tex_gem_defined(t)) {
+    if (k == kTgt2D && t.gem_handle) {
         const GlCompImage* im = comp_find(t, level, face);
         DynArray<uint32_t> px{};
-        if (tex_pipe_primary(t)) t.gem_stale = true;
-        else if (im && comp_decode(*im, 0u, 0u, im->w, im->h, px)) {
+        if (im && comp_decode(*im, 0u, 0u, im->w, im->h, px)) {
             if (gpu::bc::is_signed(im->fmt)) comp_clamp(px);
             with_packed_transfer([&] { tex_gem_write(t, level, 0u, 0u, im->w, im->h, GL_BGRA, GL_UNSIGNED_BYTE, px.data); });
         }
@@ -324,7 +323,7 @@ void comp_gen_mips(GlTexture& t) {
         }
         px.release(), one.release();
     }
-    if (k == kTgt2D) t.gem_stale = tex_pipe_primary(t);
+    if (k == kTgt2D) t.gem_stale = false;
 }
 
 } // namespace glint

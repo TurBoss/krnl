@@ -523,9 +523,17 @@ bool fixed_factor_ok(GLenum f, bool dst) {
 
 bool fixed_equation_ok(GLenum e) { return !hw_fixed(ctx()) || bit(ctx().pipe_caps.blend_eqs, blend_eq(e)); }
 
+namespace {
+
+// Textures of any size include rectangles
+uint32_t fixed_flags(const abi::PipeCaps& c) { return c.fixed_flags | (c.features & abi::kPipeFeatNpot ? abi::kPipeFixedRect : 0u); }
+
+} // namespace
+
 bool fixed_target_ok(uint32_t k) {
-    const uint32_t need = k == kTgt3D ? abi::kPipeFeatTex3d : k == kTgtCube ? abi::kPipeFeatTexCube : k == kTgtRect ? abi::kPipeFeatNpot : 0u;
-    return !hw_fixed(ctx()) || (k <= kTgtRect && (ctx().pipe_caps.features & need) == need);
+    const abi::PipeCaps& c = ctx().pipe_caps;
+    const uint32_t need = k == kTgt3D ? abi::kPipeFeatTex3d : k == kTgtCube ? abi::kPipeFeatTexCube : 0u;
+    return !hw_fixed(ctx()) || (k <= kTgtRect && (c.features & need) == need && (k != kTgtRect || (fixed_flags(c) & abi::kPipeFixedRect)));
 }
 
 bool fixed_image_ok(uint32_t k, GLenum base, uint32_t w, uint32_t h) {
@@ -604,9 +612,9 @@ constexpr Item kExts[] = {
     {"GL_EXT_texture_compression_s3tc", {.features = abi::kPipeFeatTexCompressed}},
     {"GL_EXT_texture_cube_map", {.features = abi::kPipeFeatTexCube}},
     {"GL_EXT_texture_edge_clamp", {.wraps = kEdge}},
-    {"GL_EXT_texture_rectangle", {.features = abi::kPipeFeatNpot}},
+    {"GL_EXT_texture_rectangle", {.flags = abi::kPipeFixedRect}},
     {"GL_EXT_vertex_array", {}},
-    {"GL_NV_texture_rectangle", {.features = abi::kPipeFeatNpot}},
+    {"GL_NV_texture_rectangle", {.flags = abi::kPipeFixedRect}},
     {"GL_OES_read_format", {}},
     {"GL_SGIS_generate_mipmap", {}},
     {"GL_SGIS_texture_edge_clamp", {.wraps = kEdge}},
@@ -624,7 +632,7 @@ bool meets(const GlContext& g, const Needs& n) {
     const abi::PipeCaps& c = g.pipe_caps;
     auto all = [](uint32_t have, uint32_t need) { return (have & need) == need; };
     return fixed_units(g) >= n.units && all(c.env_ops, n.env) && all(c.tex_wraps, n.wraps) && all(c.blend_src & c.blend_dst, n.factors) &&
-           all(c.blend_eqs, n.eqs) && all(c.stencil_ops, n.stencil) && all(c.fixed_flags, n.flags) && all(c.features, n.features);
+           all(c.blend_eqs, n.eqs) && all(c.stencil_ops, n.stencil) && all(fixed_flags(c), n.flags) && all(c.features, n.features);
 }
 
 } // namespace

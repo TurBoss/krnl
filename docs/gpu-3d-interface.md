@@ -44,6 +44,29 @@ and the polygon and line stipple are in the raster state and `kPipeSetStipple`.
 Vertex attributes have fixed locations (`kFixed*`): position, normal, colour, secondary colour, fog coordinate, texture
 coordinates from 8 on. Cards with shaders never see this state, libGL generates their shaders from it as before.
 
+## libGL
+
+| Device | State and vertices | Textures |
+|---|---|---|
+| cards with shaders | generated shaders, or the program of the client | pipe |
+| fixed-function cards with the pipe | fixed-function state (`gl/gl_fixed.cc`) and the buffers | pipe |
+| cards with the triangle commands only, software displays | vertex work in libGL, triangle commands | plain buffers, and a copy for the pipe |
+
+`old_3d()` tells the last row, `hw_fixed()` the one before, `has_glsl()` whether there are shaders. Software displays stay
+there for speed: in QEMU with KVM glgears runs at 667 frames per second with the triangle commands and at 159 through the
+software pipe. Step 5 needs an answer to that.
+
+On fixed-function cards:
+
+- Textures are stored as the RGBA of their base format, in 16 bits where the internal format allows it. Sizes other than
+  powers of two are an error where the card cannot sample them.
+- Materials that change between glBegin and glEnd are vertex attributes (`kPipeMatVertex`).
+- Colour images of glDrawPixels are a texture while texturing is off. Other images and bitmaps are rectangles of equal
+  neighbours in a row.
+- A window draw to the front and back buffer runs twice, as the cards have one colour target.
+- `PipeCaps::target_align` is the granularity of the width of render targets. Renderbuffers get columns beside the image, a
+  texture of another width is rendered through a copy.
+
 ## Shared T&L layer (`gpu/drivers/common/`)
 
 Fetches the vertices, transforms, lights, generates and transforms texture coordinates, computes fog, clips, culls, and
@@ -133,15 +156,18 @@ The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 li
 ## Steps
 
 1. [x] State commands, caps, T&L layer with host tests against the software pipe
-2. [x] matrox-mga, host-tested only; the old hooks stay until step 5
-3. [ ] libGL sends the fixed-function state, its CPU vertex path and the second copy of textures are removed
-4. [ ] The other fixed-function drivers: ati-radeon and intel-i915 done, host-tested only
+2. [x] matrox-mga, host-tested only, without the old hooks
+3. [x] libGL sends the fixed-function state. Its CPU vertex path and the second copy of textures are left for the devices
+   of steps 4 and 5, see the table in libGL above
+4. [ ] The other drivers: ati-radeon and intel-i915 done, host-tested only; amd-r300, amd-r600 and intel-i965 need a compiler
 5. [ ] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
 
 ## Tests
 
+- `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
+  layer, and random GL 1.x scenes on both.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
 - `gpu/drivers/matrox-mga/test/run_mga.sh`: registers and vertices of the Matrox driver on a model of the card, pictures

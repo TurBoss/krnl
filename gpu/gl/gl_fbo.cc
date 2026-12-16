@@ -163,7 +163,7 @@ bool tex_image(const GlContext& g, const GlTexture& t, uint32_t level, uint32_t&
     TexPlace at;
     if (fbo_direct(g)) return tex_place(t, level, face, at) && (w = at.w, h = at.h, true);
     if (g.glsl) return t.pipe_handle && level < t.pipe_levels && (tex_levels(t, face) >> level & 1u);
-    return level == 0u && tex_gem_defined(t);
+    return level == 0u && t.gem_handle;
 }
 
 // Attachment image: size, base format and storage; false when attachment-incomplete.
@@ -314,8 +314,7 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
     state_changed(kSgTexObj);
     flush_tris();
     const uint32_t w = rt.width, h = rt.height, rows = rt.rows;
-    const bool pipe_only = tex_pipe_primary(t) && rt.level < t.pipe_levels;
-    if (tex_gem_defined(t) && (rt.level == 0u || t.gem_mips) && !pipe_only && rt.fmt == kColorFmt && tex_gem_bo(t)) {
+    if (t.gem_handle && (rt.level == 0u || t.gem_mips) && rt.fmt == kColorFmt) {
         cs_reserve(44u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexCopy, 11u));
         cs_push(t.gem_handle);
@@ -336,7 +335,6 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
         glsl_blit(t.pipe_handle, rt.level, rt.handle, 0, d, fbo_direct(g) ? d : down, clip, rt_mask(rt.fmt), false, rt.layer);
         tex_mark_defined(t, t.target == GL_TEXTURE_CUBE_MAP ? rt.layer : kCubeFaces, rt.level);
         if (rt.level == 0u) t.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase);
-        if (pipe_only) t.gem_stale = true;
     }
     // The bound draw target keeps collecting rendering after this copy
     bool bound = g.bound_fbo && g.dfb.zs == rt.handle;
@@ -428,8 +426,6 @@ bool fb_place(GlContext& g, const GlAttach& a, const Image& im, uint32_t rows, b
         return (glsl_fmt_caps(at.fmt, 0u) & abi::kFmtCapRender) && (!align || im.w % align == 0u);
     };
     if (t && fbo_direct(g) && tex_place(*t, a.level, cube ? a.layer : kCubeFaces, at) && direct()) {
-        if (t->pipe_stale) tex_pipe_refresh(*t);
-        if (draw) t->gem_stale = true;
         // Reads take layer 0
         out = {at.handle, at.level, cube && at.stored ? 0u : a.layered ? (draw ? abi::kPipeAllLayers : 0u) : a.layer,
                at.d > 1u || cube || (!at.stored && t->pipe_levels > 1u) || at.fmt != im.fmt};
@@ -1282,7 +1278,7 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
         if (fit < rows) rows = fit ? static_cast<uint32_t>(fit) : 1u;
         if (!(tmp = gem_new(w, rows, fmt))) return set_err(GL_OUT_OF_MEMORY);
         src = tmp, src_level = 0u;
-    } else if (depth || z || !(src = tex_gem_bo(t))) {
+    } else if (depth || z) {
         return;
     }
     const PxRow direct = depth ? PxRow::kNone : px_row_kind(fmt, base, format, type);
