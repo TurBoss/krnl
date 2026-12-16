@@ -334,6 +334,8 @@ bool code_grow(Device& d, uint32_t s, uint32_t bytes) {
 
 } // namespace
 
+void gpu_wait_idle(Device& d) { gpu_idle(d); }
+
 // Mesa nv50_tls_realloc: a power of two per thread up to the 64 KiB the hardware addresses. Draws in flight use
 // the old area, so it is released once the GPU is idle.
 bool tls_reserve(Device& d, uint32_t bytes) {

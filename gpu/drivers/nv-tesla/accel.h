@@ -205,7 +205,7 @@ inline constexpr uint32_t kSifcChunk = 1792;
 // M2MF methods (nv_m2mf.xml.h)
 inline constexpr uint32_t kM2mfDmaNotify = 0x0180;
 
-inline constexpr uint32_t kStageVp = 0, kStageFp = 2; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
+inline constexpr uint32_t kStageVp = 0, kStageFp = 2, kStageCp = 3; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
 inline constexpr uint32_t kProgVp = 0x00, kProgFp = 0x30;  // SET_PROGRAM_CB program field
 
 inline constexpr uint32_t cb_index(uint32_t stage, uint32_t slot) { return stage * kCbSlots + slot; }
@@ -270,6 +270,12 @@ struct Accel {
 
     PipeCtx* pipe = nullptr;
     bool pipe_state = false; // 3D state currently programmed by pipe.cc
+
+    // Compute: driver constant buffers (cb_offset(0, slot) layout), memory barrier scratch, per-group shared
+    // memory of a launch (cp_groups groups of cp_group_bytes)
+    Mem cp_cb, cp_flush, cp_shared;
+    uint32_t cp_groups = 0, cp_group_bytes = 0;
+    uint64_t cp_obj[kCbSlots]{}; // buffer object VA bound in place of the driver buffer, 0: none
 };
 
 // 2D surface: pitch, or block-linear tile mode 0 through the BLOCKLINEAR view (Mesa nv50_2d_transfer_rect).
@@ -294,6 +300,15 @@ bool tls_reserve(Device& d, uint32_t bytes);
 // compute.cc
 bool cp_init(Device& d);
 void cp_local(Pb& pb, const Accel& a);
+bool cp_dispatch(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& dp);
+void gpu_wait_idle(Device& d); // accel3d.cc
+// pipe.cc helpers for compute
+bool pipe_resident(Device& d, const Prog* p);
+void pipe_busy(Device& d, uint64_t vram, uint64_t bytes);
+void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes);
+void pipe_order(Device& d, Pb& pb);
+void pipe_after_cp(Device& d, Pb& pb);
+inline constexpr uint32_t kPipeAfterCpWords = 8;
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
 // Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).
