@@ -35,10 +35,11 @@ Memory that the program and the GPU both use, with no copy, or with one copy tha
 |---|---|---|---|
 | intel-gen6 | global GTT, any page below 2^40 (2^39 on Haswell), cached entries see the CPU cache | own pages only | 1, 2, 3 |
 | intel-xe | page tables, system memory over PCIe | BOs in system memory (`hw_sys_take`) | 1, 2, 3 |
-| amd-gcn | GART | BOs in system memory (`hw_sys_take`) | 1, 2, 3 |
-| nv-tesla, nv-fermi | page tables of the channel | own staging memory | 1, 2, 3 |
-| amd-r600, amd-r300 | PCIe GART (Linux `r600.c`, `r300.c`) | not used | 1, 2 |
-| ati-radeon | PCI GART (`RADEON_AIC_*`, Linux `r100.c`), 32-bit addresses | not used | 1, 2 to check |
+| amd-gcn | GART, 4 KiB pages below 2^40, snooped; at most 8 times the size of the video memory | BOs in system memory (`hw_sys_take`) | 1, 2, 3 |
+| nv-tesla | page tables of the channel, 4 KiB pages, snooped | own staging memory, one page table of 32 MiB | 1, 2, 3 |
+| nv-fermi | page tables of the channel | none: staging memory is in video memory | 1, 2, 3 once system pages are mapped |
+| amd-r600, amd-r300 | PCIe GART (only known from Linux, `r600.c`, `r300.c`) | no code | 1, 2 to check |
+| ati-radeon | PCI GART, 32-bit addresses (only known from Linux, `RADEON_AIC_*` in `r100.c`) | no code | 1, 2 to check |
 | intel-i915, intel-i965 | GTT; all their memory is system memory, 32 and 36-bit addresses | own pages only | 1, 2 |
 | matrox-mga | no page table: bus master with physical addresses; `TEXORG` can name system memory | command DMA only | 1, in contiguous pieces |
 | virtio-gpu | page lists (`RESOURCE_ATTACH_BACKING`), the host copies | own window | 1 |
@@ -96,7 +97,8 @@ Each step can be merged on its own and is measured against step 0.
 2. **Shared buffers** in gpu-srv with the software path, then `hw_sys_map` for intel-gen6. Vulkan first, it gains the most.
 3. **Buffers of libGL**, with new memory for buffers in use.
 4. **Staging** for textures and reads from a BO, intel-gen6 and the CPU copy for all others.
-5. **Other new cards**: intel-xe, amd-gcn, nv-tesla, nv-fermi, each by the session that owns the driver.
+5. **Other new cards**, each by the session that owns the driver: intel-xe; amd-gcn, where `sys_take()` already maps single pages;
+   nv-tesla, which needs more page tables and an allocator for the window; nv-fermi, which needs system pages first.
 6. **Old cards**: i965 and i915 with the GTT, r600 and r300 with the PCIe GART, radeon with the PCI GART, then mga with
    contiguous staging pieces of at most `kDmaAllocMaxPages`. A card of each kind has to be at hand for the test.
 7. **User memory**: the kernel call, then `VK_EXT_external_memory_host` and large `glTexImage2D` calls.
