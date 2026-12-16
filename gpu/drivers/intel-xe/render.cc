@@ -19,18 +19,19 @@ void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
-// Waits for the submissions that still use [start, end) of the arena.
+// Waits for the submissions that still use [start, end) of the arena: always the oldest ones.
 bool arena_reserve(Device& d, uint64_t start, uint64_t end) {
     Render& r = *d.r3d;
-    for (size_t k = 0; k < r.pending.size();) {
-        const Render::Pending& p = r.pending[k];
-        if (seqno_passed(*d.rcs, p.seqno)) {
-            r.pending[k] = r.pending.back();
-            r.pending.pop();
-            continue;
-        }
-        if (p.start < end && start < p.end && !engine_wait(*d.rcs, p.seqno)) return false;
-        ++k;
+    for (; r.pending_first < r.pending.size(); ++r.pending_first) {
+        const Render::Pending& p = r.pending[r.pending_first];
+        if (p.start >= end || start >= p.end) break;
+        if (!engine_wait(*d.rcs, p.seqno)) return false;
+    }
+    // drop the finished half of the list
+    if (const size_t n = r.pending_first; n >= 64 && n * 2 >= r.pending.size()) {
+        for (size_t k = n; k < r.pending.size(); ++k) r.pending[k - n] = r.pending[k];
+        for (size_t k = 0; k < n; ++k) r.pending.pop();
+        r.pending_first = 0;
     }
     return true;
 }
@@ -87,7 +88,7 @@ bool gpu_idle(Device& d) {
     return ok;
 }
 
-// Copies the staged batch into the next arena chunk and runs it from the ring.
+// Copies the staged batch into the next arena chunk and adds it to the open request.
 bool submit(Device& d, Batch& b);
 
 bool render_submit(Device& d, Batch& b) {
@@ -105,7 +106,11 @@ bool submit(Device& d, Batch& b) {
     const uint64_t state_bytes = align_up(static_cast<uint32_t>(b.state.size() * 4), 64);
     const uint64_t bytes = (state_bytes + b.cmd.size() * 4 + kPage - 1) & ~(kPage - 1);
     if (b.oom || bytes > kChunkMax) return false;
-    if (r.arena_head + bytes > r.arena.size) r.arena_head = 0;
+    if (r.arena_head + bytes > r.arena.size) {
+        // the chunks of the unused tail are older than those at the start
+        if (!arena_reserve(d, r.arena_head, r.arena.size)) return false;
+        r.arena_head = 0;
+    }
     const uint64_t start = r.arena_head;
     if (!arena_reserve(d, start, start + bytes) || !engine_order(d, e)) return false;
     // chunk-relative addresses become GPU addresses
@@ -120,19 +125,9 @@ bool submit(Device& d, Batch& b) {
     volatile uint32_t* c = p + state_bytes / 4;
     for (size_t i = 0; i < b.cmd.size(); ++i) c[i] = abi::cpu_to_le32(b.cmd[i]);
     wmb();
-    const uint64_t va = r.arena.gtt + start + state_bytes;
-    if (!ring_begin(e, 4 + request_overhead(e))) return false;
-    emit_request_start(e);
-    gx::MI_BATCH_BUFFER_START bbs;
-    bbs.AddressSpaceIndicator = gx::MI_BATCH_BUFFER_START::ASI_PPGTT;
-    bbs.BatchBufferStartAddress = va;
-    uint32_t w[gx::MI_BATCH_BUFFER_START::kLength];
-    bbs.pack(w);
-    for (uint32_t x : w) ring_emit(e, x);
-    ring_emit(e, kMiNoop);
-    if (!request_end(e)) return false;
+    if (!request_batch(e, r.arena.gtt + start + state_bytes)) return false;
     r.arena_head = start + bytes;
-    return r.pending.push({start, start + bytes, e.seqno});
+    return r.pending.push({start, start + bytes, request_seqno(e)});
 }
 
 

@@ -4,6 +4,7 @@
 
 #include "gt.h"
 #include "regs.h"
+#include "xe_genxml.h"
 #include "xe_tables.h"
 #include "core/mem.h"
 
@@ -266,7 +267,26 @@ void engine_tlb_invalidate(Engine& e) {
     if (!d.wait(e.tlb_inv, 1, 0, 4000)) d.log(e.name, ~0ull, ": TLB invalidation timeout");
 }
 
-bool seqno_passed(Engine& e, uint32_t s) { return static_cast<int32_t>(ld(hws(e) + kHwsSeqno) - s) >= 0; }
+// Scattered pages at consecutive PPGTT addresses, snooped (write-back PAT entry 0 without the LMEM bit)
+bool sysmem_alloc(Device& d, SysMem& m, uint64_t size) {
+    const uint32_t pages = static_cast<uint32_t>((size + kPage - 1) / kPage);
+    gpu::Vec<uint64_t> bus;
+    if (!d.ppgtt || !pages || !bus.resize(pages)) return false;
+    const uint64_t gtt = d.ggtt_heap.alloc(uint64_t{pages} * kPage, kPage); // unique in both address spaces
+    uint8_t* cpu = gtt ? d.sys.dma_alloc(pages, bus.data()) : nullptr;
+    bool ok = cpu != nullptr;
+    for (uint32_t i = 0; ok && i < pages; ++i)
+        ok = !(bus[i] & ~kAddrMask) && set_pte(d, gtt + i * kPage, bus[i] | kPteRw | kPteP);
+    tlb_invalidate_all(d);
+    if (ok) m.cpu = cpu, m.gtt = gtt, m.size = uint64_t{pages} * kPage;
+    return ok;
+}
+
+bool seqno_passed(Engine& e, uint32_t s) {
+    if (static_cast<int32_t>(e.done - s) >= 0) return true;
+    e.done = ld(hws(e) + kHwsSeqno);
+    return static_cast<int32_t>(e.done - s) >= 0;
+}
 
 void engine_dump(Engine& e) {
     Device& d = *e.d;
@@ -279,14 +299,21 @@ void engine_dump(Engine& e) {
 }
 
 bool engine_wait(Engine& e, uint32_t s) {
-    if (e.d->wait_for([&] { return seqno_passed(e, s); }, 2000000)) return true;
+    if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return false;
+    // the limit applies to a single request: it starts again whenever one completes
+    for (uint32_t last;;) {
+        if (seqno_passed(e, s)) return true;
+        last = e.done;
+        if (e.d->wait_for([&] { return seqno_passed(e, s); }, 2000000)) return true;
+        if (e.done == last) break;
+    }
     e.d->log(e.name, ~0ull, ": timeout waiting for seqno ", s);
     engine_dump(e);
     e.ok = false;
     return false;
 }
 
-bool engine_idle(Engine& e) { return !e.seqno || engine_wait(e, e.seqno); }
+bool engine_idle(Engine& e) { return request_flush(e) && (!e.seqno || engine_wait(e, e.seqno)); }
 
 void ring_emit(Engine& e, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(cpu_ptr(*e.d, e.ring.lmem + e.tail)) = abi::cpu_to_le32(v);
@@ -358,6 +385,30 @@ bool request_end(Engine& e) {
     ring_emit(e, kMiArbCheck);
     if (e.tail & 7) ring_emit(e, kMiNoop);
     return submit(e);
+}
+
+bool request_flush(Engine& e) {
+    if (!e.open) return true;
+    e.open = 0;
+    return request_end(e);
+}
+
+// The first batch reserves ring space for a full request, so that later ones never wait for their own request.
+bool request_batch(Engine& e, uint64_t va) {
+    constexpr uint32_t kMaxBatches = 32, kDwords = 4;
+    if (!e.open) {
+        if (!ring_begin(e, kMaxBatches * kDwords + request_overhead(e))) return false;
+        emit_request_start(e);
+    }
+    gx::MI_BATCH_BUFFER_START bbs;
+    bbs.AddressSpaceIndicator = gx::MI_BATCH_BUFFER_START::ASI_PPGTT;
+    bbs.BatchBufferStartAddress = va;
+    uint32_t w[gx::MI_BATCH_BUFFER_START::kLength];
+    static_assert(gx::MI_BATCH_BUFFER_START::kLength < kDwords);
+    bbs.pack(w);
+    for (uint32_t x : w) ring_emit(e, x);
+    ring_emit(e, kMiNoop);
+    return ++e.open < kMaxBatches || request_flush(e);
 }
 
 uint32_t request_overhead(const Engine& e) { return e.kind == EngineKind::kRender ? 6 + 6 + 4 + 12 + 4 : 6 + 4 + 8 + 4; }

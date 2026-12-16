@@ -35,6 +35,12 @@ struct Mem {
     [[nodiscard]] explicit operator bool() const { return size != 0; }
 };
 
+// System memory both the CPU (cached) and the engines use
+struct SysMem {
+    uint8_t* cpu = nullptr;
+    uint64_t gtt = 0, size = 0; // address in the engines' PPGTT
+};
+
 struct Device {
     FbDev base{};
     Mmio mmio;
@@ -57,6 +63,7 @@ struct Device {
     Engine* rcs = nullptr;
     Render* r3d = nullptr;  // RCS 3D pipeline state (pipe hooks)
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
+    SysMem readback;      // blitter target of pixel reads, allocated on first use
     Mem scratch;          // zeroed page behind every unused GGTT entry
     gpu::Vec<Mem> maps;   // live GGTT mappings, mirrored into the blitter PPGTT
     bool (*on_map)(Device& d, const Mem& m) = nullptr;

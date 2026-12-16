@@ -123,6 +123,33 @@ bool blit_2d_hook(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t pitc
     return false;
 }
 
+// Reads of video memory cross the bus one by one, so the blitter copies the texels to system memory first.
+bool read_rect_hook(FbDev* self, uint32_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                    uint32_t* dst) {
+    Device& d = dev(self);
+    constexpr uint32_t kMinTexels = 64;
+    constexpr uint64_t kReadbackBytes = 1u << 20;
+    if (w > 0xffff || h > 0x7fff || uint64_t{w} * h < kMinTexels || !d.bcs->ok || !rect_ok(d, off, pitch, x, y, w, h)) return false;
+    if (d.r3d && !before_cpu_access(d, gpu::pipe::Mem{off, uint64_t{pitch} * (y + h)}, false)) return false;
+    SysMem& m = d.readback;
+    if (!m.size && !sysmem_alloc(d, m, kReadbackBytes)) {
+        d.log("blt: no system memory for pixel reads, using the CPU");
+        self->hw_read_rect = nullptr;
+        return false;
+    }
+    const uint32_t row = (w * 4 + 63) & ~63u, rows = static_cast<uint32_t>(m.size / row);
+    for (uint32_t at = 0; at < h;) {
+        const uint32_t n = h - at < rows ? h - at : rows;
+        if (row >= 0x10000 || !ring_begin(d, 10)) return false;
+        emit_invalidate(d);
+        emit_fast_copy(d, m.gtt, row, 0, 0, d.scanout.gtt + off, pitch, x, y + at, w, n);
+        if (!emit_fini(d) || !wait_idle(d)) return false;
+        for (uint32_t i = 0; i < n; ++i, dst += w) __builtin_memcpy(dst, m.cpu + size_t{i} * row, size_t{w} * 4);
+        at += n;
+    }
+    return true;
+}
+
 void wait_idle_hook(FbDev* self) { (void)wait_idle(dev(self)); }
 
 // First request: BLIT_CCTL MOCS for blitter commands without a MOCS field (gen12_ctx_gt_mocs_init).
@@ -216,6 +243,7 @@ void blt_hook(Device& d) {
     b.hw_2d_accel = true;
     b.hw_fill_rect = fill_rect_hook;
     b.hw_blit_2d = blit_2d_hook;
+    b.hw_read_rect = read_rect_hook;
     b.hw_wait_idle = wait_idle_hook;
 }
 

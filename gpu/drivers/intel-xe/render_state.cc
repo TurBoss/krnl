@@ -76,6 +76,7 @@ void pipe_control(Batch& b, const PIPE_CONTROL& pc, uint32_t scratch) {
 void end_of_pipe(Batch& b, uint32_t scratch, bool depth) {
     PIPE_CONTROL pc;
     pc.RenderTargetCacheFlushEnable = true, pc.DCFlushEnable = true, pc.CommandStreamerStallEnable = true;
+    pc.TileCacheFlushEnable = true; // batches of one request see each other's results
     pc.DepthCacheFlushEnable = depth, pc.DepthStallEnable = depth; // Wa_1409600907
     pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     pipe_control(b, pc, scratch);

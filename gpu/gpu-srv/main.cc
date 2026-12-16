@@ -1752,25 +1752,29 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             } else {
                 const uint32_t rw = (req.width <= lw - req.x) ? req.width : (lw - req.x);
                 const uint32_t rh = (req.height <= lh - req.y) ? req.height : (lh - req.y);
-                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
-                const bool region = s.is_vram && loff == 0 && dev->hw_sync_read &&
-                                    dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
-                if (!region && dev->hw_wait_idle) dev->hw_wait_idle(dev);
                 const uint64_t need64 = static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh) * 4u;
-                if (req.cs_shm_off > kFbShmMaxBytes || need64 > static_cast<uint64_t>(kFbShmMaxBytes - req.cs_shm_off)) {
+                const bool fits = req.cs_shm_off <= kFbShmMaxBytes && need64 <= kFbShmMaxBytes - req.cs_shm_off;
+                auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
+                const bool copied = fits && s.is_vram && s.bpp == 32u && dev->hw_read_rect &&
+                                    dev->hw_read_rect(dev, s.vram_off + loff, lp * 4u, req.x, req.y, rw, rh, out);
+                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
+                const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read &&
+                                    dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
+                if (!copied && !region && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                if (!fits) {
                     resp.status = abi::kErrNoMem;
                 } else {
                     // A virtual GPU may keep the rendered front/back buffer entirely on the host.
-                    if (s.width == dev->width && s.height == dev->height && dev->hw_sync_front &&
+                    if (!copied && s.width == dev->width && s.height == dev->height && dev->hw_sync_front &&
                         !dev->hw_sync_front(dev, s.vram_off, req.x, req.y, rw, rh)) {
                         resp.status = abi::kErrIo;
                         cctx.last_resp = resp;
                         return;
                     }
                     const size_t need = static_cast<size_t>(need64);
-                    auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
                     size_t k = 0;
-                    for (uint32_t row = 0; row < rh; ++row)
+                    for (; copied && k < need / 4u; ++k) out[k] = abi::le32_to_cpu(out[k]);
+                    for (uint32_t row = 0; !copied && row < rh; ++row)
                         for (uint32_t col = 0; col < rw; ++col)
                             out[k++] = tex_read(s, loff, (req.y + row) * lp + req.x + col);
                     resp.status = 0;

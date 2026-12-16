@@ -148,7 +148,8 @@ struct Render {
         uint64_t start, end;
         uint32_t seqno;
     };
-    gpu::Vec<Pending> pending;
+    gpu::Vec<Pending> pending; // in submission and arena order, entries before pending_first are done
+    size_t pending_first = 0;
     Mem kernels;              // instruction heap
     gpu::RangeHeap kheap;
     gpu::Vec<Shadow*> shadows;

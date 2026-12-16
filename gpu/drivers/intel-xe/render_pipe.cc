@@ -202,7 +202,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     XeQuery* q = st.count_samples ? d.r3d->query : nullptr;
     if (q) s->count = true, s->count_begin = q->counted ? 0 : q->open.gtt, s->count_end = q->open.gtt + 8;
     ok = ok && emit_draw(d, b, *s) && render_submit(d, b);
-    if (ok && q) q->counted = true, q->open.seqno = d.rcs->seqno;
+    if (ok && q) q->counted = true, q->open.seqno = request_seqno(*d.rcs);
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
             if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem);
@@ -272,7 +272,14 @@ bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
     volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + dst);
     const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t i = 0; i < bytes; ++i) p[i] = s[i];
+    uint32_t i = 0;
+    for (; i < bytes && (reinterpret_cast<uintptr_t>(p + i) & 7); ++i) p[i] = s[i];
+    for (; bytes - i >= 8; i += 8) {
+        uint64_t v;
+        __builtin_memcpy(&v, s + i, 8);
+        *reinterpret_cast<volatile uint64_t*>(p + i) = v;
+    }
+    for (; i < bytes; ++i) p[i] = s[i];
     return true;
 }
 
@@ -287,6 +294,11 @@ bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 bool sync_read_hook(FbDev* self, uint32_t vram_off, uint32_t, uint32_t, uint32_t, uint32_t) {
     Device& d = dev(self);
     return before_cpu_access(d, P::Mem{vram_off, 1}, false) && gpu_idle(d);
+}
+
+void flush_hook(FbDev* self) {
+    Device& d = dev(self);
+    if (d.rcs && d.rcs->ok) (void)request_flush(*d.rcs);
 }
 
 void wait_idle_hook(FbDev* self) {
@@ -311,6 +323,7 @@ void render_hook(Device& d) {
     b.pipe_write = write_hook;
     b.pipe_copy = copy_hook;
     query_hook(d);
+    b.hw_flush = flush_hook;
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
 }
