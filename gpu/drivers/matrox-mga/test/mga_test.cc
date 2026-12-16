@@ -219,6 +219,10 @@ void test_env(uint32_t rounds) {
 // --- pictures ---
 
 enum Classic { kModulateEnv, kReplaceEnv, kDecal, kBlendEnv, kAddEnv, kCombine, kClassics };
+// A colour in steps of 1/255, which the colour registers hold
+void rand_reg(float* o) {
+    for (int i = 0; i < 4; ++i) o[i] = static_cast<float>(rnd(256)) / 255;
+}
 // What libGL makes of glTexEnv for an RGBA texture (GL 2.1 table 3.22)
 void classic_env(abi::PipeTexEnv& e, Classic c) {
     constexpr auto S = [](PipeEnvSrc s) { return static_cast<uint32_t>(s); };
@@ -240,7 +244,7 @@ void classic_env(abi::PipeTexEnv& e, Classic c) {
         break;
     default: break;
     }
-    rand4(e.constant, 0, 1);
+    rand_reg(e.constant);
     if (c == kBlendEnv) e.constant[1] = e.constant[2] = e.constant[0];
 }
 
@@ -393,6 +397,15 @@ void test_blit(const P::Surface& from) {
     check(ok && want == g_emu.vram, "%s: blit of %ux%u from %u,%u to %u,%u", g_where.c_str(), w, h, sr.x, sr.y, dr.x, dr.y);
 }
 
+// The software pipe has every level; the G200 has five addresses and the G400 no level after one of up to 32 bytes
+void limit_levels(P::TexBinding& b, bool g400) {
+    const P::Texture& t = b.tex;
+    uint32_t last = t.base_level;
+    auto bytes = [&](uint32_t l) { return std::max(t.width >> l, 1u) * std::max(t.height >> l, 1u) * P::fmt_info(t.fmt).bytes; };
+    while (last < std::min(t.max_level, t.levels - 1) && (g400 ? bytes(last) > 32 : last < t.base_level + 4)) ++last;
+    b.tex.max_level = last;
+}
+
 struct Totals {
     uint64_t scenes = 0, drawn = 0, differ = 0, skipped = 0, edge = 0;
 };
@@ -446,7 +459,7 @@ void test_pictures(CardKind kind, uint32_t rounds) {
                 b.samp.min = trap || rnd(4) ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
                 b.samp.mag = trap || rnd(4) ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
                 b.samp.mip = trap ? abi::PipeMipFilter::kNone : static_cast<abi::PipeMipFilter>(rnd(3));
-                if (!trap && one_in(6)) b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClamp, b.samp.min = b.samp.mag, rand4(b.samp.border, 0, 1);
+                if (!trap && one_in(6)) b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClamp, b.samp.min = b.samp.mag, rand_reg(b.samp.border);
                 if (one_in(5) && b.tex.levels > 3) b.tex.base_level = 1, b.tex.max_level = 2;
             }
             g_notes.clear();
@@ -514,6 +527,8 @@ void test_pictures(CardKind kind, uint32_t rounds) {
             const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
             f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
         }
+        for (uint32_t u = 0; u < 2; ++u)
+            if (units >> u & 1) limit_levels(st->tex[1][u], g400);
         if (twice) st->ds.depth_func = PipeCompare::kAlways;
         card_draw(nullptr, *st, tri.b);
         if (twice) st->ds.depth_func = PipeCompare::kEqual, card_draw(nullptr, *st, tri.b);
@@ -554,10 +569,8 @@ void test_pictures(CardKind kind, uint32_t rounds) {
                 }
             differ = left;
         }
-        bool near_mip = false; // which of two levels is a matter of rounding
-        for (uint32_t u = 0; u < 2; ++u) near_mip |= (units >> u & 1) && st->tex[1][u].samp.mip == abi::PipeMipFilter::kNearest;
         ++t.scenes, t.drawn += drawn, t.differ += differ;
-        if (!check(differ <= 12 + drawn / (near_mip ? 20 : 200), "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
+        if (!check(differ <= 12 + drawn / 200, "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
                    static_cast<unsigned long>(drawn), worst, wx, wy, tol) && g_fail < 12) {
             const P::Surface& col = st->color[0];
             printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u logic %d %u mask %x depth %d %d %u stencil %d tris %u\n",

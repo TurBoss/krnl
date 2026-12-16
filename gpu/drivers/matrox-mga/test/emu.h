@@ -507,8 +507,10 @@ struct Card {
                 for (int u = 0; u < (dual ? 2 : 1); ++u) {
                     if ((R(0x1c00) & 15) != 6) break;
                     f.s[u] = coord(w, 6 + 2 * u), f.t[u] = coord(w, 7 + 2 * u);
-                    double wx[2][3], wy[2][3]; // the level of detail of 2x2 pixels, as the software pipe has it
-                    for (int i = 0; i < 2; ++i) weights((x & ~1) + i, sy, wx[i]), weights(x, (y & ~1) + i + 0.125, wy[i]);
+                    // one level of detail for 2x2 pixels, from their first row and column, as the software pipe has it
+                    double wx[2][3], wy[2][3];
+                    const int qx = x & ~1, qy = y & ~1;
+                    for (int i = 0; i < 2; ++i) weights(qx + i, qy + 0.125, wx[i]), weights(qx, qy + i + 0.125, wy[i]);
                     const double sw = std::exp2(log_of(tmu[u].width)), sh = std::exp2(log_of(tmu[u].height));
                     const double dx = std::hypot((coord(wx[1], 6 + 2 * u) - coord(wx[0], 6 + 2 * u)) * sw, (coord(wx[1], 7 + 2 * u) - coord(wx[0], 7 + 2 * u)) * sh);
                     const double dy = std::hypot((coord(wy[1], 6 + 2 * u) - coord(wy[0], 6 + 2 * u)) * sw, (coord(wy[1], 7 + 2 * u) - coord(wy[0], 7 + 2 * u)) * sh);
