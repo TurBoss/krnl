@@ -729,12 +729,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                 (map_stencil_op(st.ds.back.zpass) << 16) |
                                 (map_stencil_op(st.ds.back.zfail) << 20);
         pm4_set_context_reg(emit, kCtxDbStencilControl, st_ops);
+        // STENCILOPVAL 1: the step of ADD/SUB (incr/decr) ops; REPLACE takes the test value (Mesa si_emit_stencil_ref)
         const uint32_t st_ref_f = static_cast<uint32_t>(st.ds.front.ref) |
                                   (static_cast<uint32_t>(st.ds.front.mask) << 8) |
-                                  (static_cast<uint32_t>(st.ds.front.writemask) << 16);
+                                  (static_cast<uint32_t>(st.ds.front.writemask) << 16) | (1u << 24);
         const uint32_t st_ref_b = static_cast<uint32_t>(st.ds.back.ref) |
                                   (static_cast<uint32_t>(st.ds.back.mask) << 8) |
-                                  (static_cast<uint32_t>(st.ds.back.writemask) << 16);
+                                  (static_cast<uint32_t>(st.ds.back.writemask) << 16) | (1u << 24);
         pm4_set_context_reg(emit, kCtxDbStencilRefMask, st_ref_f);
         pm4_set_context_reg(emit, kCtxDbStencilRefMaskBf, st_ref_b);
     } else {
