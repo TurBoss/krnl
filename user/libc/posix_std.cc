@@ -448,14 +448,6 @@ void srand48(long seedval) {
     g_rand48_state = (static_cast<uint64_t>(static_cast<uint32_t>(seedval)) << 16) | 0x330eULL;
 }
 
-int unsetenv(const char* name) {
-    if (!name || *name == '\0' || strchr(name, '=')) {
-        errno = EINVAL;
-        return -1;
-    }
-    return setenv(name, "", 1);
-}
-
 int putenv(char* string) {
     if (!string) {
         errno = EINVAL;
