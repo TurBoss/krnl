@@ -536,7 +536,7 @@ bool pci_configure_msi(PciDevice& d) {
         const uint32_t toff = tbl & ~0x7u;
         const uint64_t bar_pa = (bir < abi::kPciNumBars && (d.bars[bir].flags & abi::kPciBarIo) == 0u)
                               ? d.bars[bir].addr : 0ULL;
-        auto* ent = bar_pa != 0 ? static_cast<volatile uint32_t*>(g_hal->map_mmio(bar_pa + toff, 16)) : nullptr;
+        auto* ent = bar_pa != 0 ? static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + bar_pa + toff, 16)) : nullptr;
         if (ent) {
             if (!alloc_msi(&route)) return false;
             const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
@@ -5881,13 +5881,14 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
                            size_t num_pages, bool* out_newly_mapped = nullptr) {
     if (out_newly_mapped) *out_newly_mapped = false;
     if (num_pages == 0) return abi::kErrOk;
+    const size_t page = g_boot->page_size;
     if (task_va_range_busy(t, va, num_pages)) {
         bool same = (g_hal->aspace_query_page != nullptr);
         if (same) {
             for (size_t p = 0; p < num_pages; ++p) {
                 hal::PhysAddr cur_pa = 0;
-                if (!g_hal->aspace_query_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * 4096u, &cur_pa, nullptr) ||
-                    cur_pa != pa + static_cast<hal::PhysAddr>(p) * 4096u) {
+                if (!g_hal->aspace_query_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page, &cur_pa, nullptr) ||
+                    cur_pa != pa + static_cast<hal::PhysAddr>(p) * page) {
                     same = false;
                     break;
                 }
@@ -5896,11 +5897,11 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
         return same ? abi::kErrOk : abi::kErrExists;
     }
     for (size_t p = 0; p < num_pages; ++p) {
-        if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * 4096u,
-                                    pa + static_cast<hal::PhysAddr>(p) * 4096u,
+        if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page,
+                                    pa + static_cast<hal::PhysAddr>(p) * page,
                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
             for (size_t u = 0; u < p; ++u) {
-                g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * 4096u, 0, 0);
+                g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * page, 0, 0);
             }
             return abi::kErrNoMem;
         }
@@ -6018,7 +6019,7 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     const bool io = (b.flags & abi::kPciBarIo) != 0u;
     if ((io && g_boot->pci_io_phys == 0) || b.size == 0 || b.addr == 0) return;
     const uint64_t page_sz = g_boot->page_size;
-    const uint64_t phys = io ? g_boot->pci_io_phys + b.addr : b.addr;
+    const uint64_t phys = (io ? g_boot->pci_io_phys : g_boot->pci_mem_phys) + b.addr;
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(phys & ~(page_sz - 1u));
     const uint64_t sub = phys - pa;
     const bool pref = (b.flags & abi::kPciBarPrefetch) != 0u;
@@ -6342,8 +6343,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint32_t dev_irq = is_net ? g_boot->net_irq : g_boot->blk_irq;
         abi::BlkDevInfo info{0, 0, 0, dev_irq, 0};
         if (dev_phys != 0) {
-            const hal::PhysAddr page_pa = dev_phys & ~0xFFFULL;
-            const uint64_t sub_off = dev_phys & 0xFFFULL;
+            const hal::PhysAddr page_pa = dev_phys & ~static_cast<hal::PhysAddr>(g_boot->page_size - 1u);
+            const uint64_t sub_off = dev_phys - page_pa;
             const hal::VirtAddr mmio_va = g_boot->user_vbase + (is_net ? 0x108000 : 0x104000);
             const int32_t rc = dev_map_mmio_range(t, mmio_va, page_pa, 1u);
             if (rc != abi::kErrOk) {
@@ -7700,6 +7701,9 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+// Stack pointer for a function that starts on the stack below top.
+hal::VirtAddr call_sp(hal::VirtAddr top) { return (top - g_boot->call_frame) & ~static_cast<hal::VirtAddr>(15); }
+
 // Below what a thread without a signal stack uses of its own stack (the largest red zone has 288 bytes).
 hal::VirtAddr own_signal_stack(const Task& t) {
     hal::CtxReg r{};
@@ -7750,7 +7754,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         Task* cur = current_task();
         const hal::AspaceId prev_as = cur ? cur->aspace : hal::kInvalidAspace;
         if (t.aspace != prev_as) g_hal->aspace_switch(t.aspace);
-        g_hal->task_init_context(&t.ctx, handler, stack, static_cast<hal::Word>(sig));
+        g_hal->task_init_context(&t.ctx, handler, call_sp(stack), static_cast<hal::Word>(sig));
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
         if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
         if (t.state == TaskState::kBlocked) {
@@ -8927,7 +8931,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     join_process(t, process_of(parent));
     t.set_state(TaskState::kRunnable);
 
-    g_hal->task_init_context(&t.ctx, entry, stack_top, arg0);
+    g_hal->task_init_context(&t.ctx, entry, call_sp(stack_top), arg0);
     g_hal->ctx_set_tls(&t.ctx, static_cast<hal::Word>(sqe.aux[2]));
     if (t.caps & (abi::kCapConsole | abi::kCapBlk | abi::kCapNet)) {
         g_hal->task_grant_io(&t.ctx);

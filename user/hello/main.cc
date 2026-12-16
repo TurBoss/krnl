@@ -249,7 +249,7 @@ int32_t vm_tmpfs_io(abi::IoRing& ring, bool write, uint32_t sid, uint32_t len) {
 // Kernel-placed SHM mappings for ids far above the former 64-entry tables, checked
 // through a server (tmpfs client window) and a forked child's own kernel-chosen VAs.
 uint32_t vm_stress_shm_auto(abi::IoRing& ring, VmStressStats& st) {
-    constexpr uint32_t kCount = kVmPage == 4096u ? 256u : 208u, kChild = 64, kMsg = 48;
+    constexpr uint32_t kCount = 256, kChild = 64, kMsg = 48;
     uint32_t ids[kCount];
     usr::ShmVaMap map;
     uint32_t made = 0, hi = 0, rc = 0;
@@ -856,11 +856,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 #else
         constexpr uintptr_t kSharedVa = 0x10170000U;
 #endif
-        constexpr uintptr_t kBootVa = kSharedVa + 4096;
-        constexpr uintptr_t kFsVa   = kSharedVa + 8192;
+        constexpr uintptr_t kBootVa = kSharedVa + kVmPage;
+        constexpr uintptr_t kFsVa   = kSharedVa + 2 * kVmPage;
 
         // 1. MAP_SHARED page across kFork
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kSharedVa, 4096,
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kSharedVa, kVmPage,
                                                abi::kProtRead | abi::kProtWrite | abi::kMapShared, 66)) != 0) {
             usr::queue_exit(ring, 1u);
             abi::sys_ring_enter(&ring, 0);
@@ -893,7 +893,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         bool boot_ok = false;
         if (bfd >= 0) {
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, static_cast<uint32_t>(bfd),
-                                                   kBootVa, 4096, abi::kProtRead | abi::kMapFile, 69)) == 0) {
+                                                   kBootVa, kVmPage, abi::kProtRead | abi::kMapFile, 69)) == 0) {
                 const volatile uint8_t* elf = reinterpret_cast<const volatile uint8_t*>(kBootVa);
                 boot_ok = (elf[0] == 0x7Fu && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F');
             }
@@ -902,7 +902,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
         // 3. Service file-backed mmap of /fs/persist + kProtect RO
         bool fs_ok = false;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kFsVa, 4096,
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kFsVa, kVmPage,
                                                abi::kProtRead | abi::kProtWrite, 71)) == 0) {
             const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 72));
             char* sbuf = sid > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(sid), 4096)) : nullptr;
@@ -918,13 +918,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ffd), 0, 0, 0, 75));
                 char* fp = reinterpret_cast<char*>(kFsVa);
                 for (size_t i = 0; i < 64; ++i) fp[i] = sbuf[i];
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, kFsVa, 4096, abi::kProtRead, 76));
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, kFsVa, kVmPage, abi::kProtRead, 76));
                 fs_ok = (fp[0] == 'p' && fp[11] == 'd' && fp[16] == 'o' && fp[17] == 'k');
             }
             if (sid > 0) usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         }
 
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, kSharedVa, 12288, 0, 78));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, kSharedVa, 3 * kVmPage, 0, 78));
         usr::queue_exit(ring, (shared_ok && boot_ok && fs_ok) ? 0u : 5u);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}

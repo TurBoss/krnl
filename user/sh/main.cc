@@ -2175,6 +2175,17 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
 [[gnu::noinline]] void run_pietest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "pietest";
+    // ld.lld creates no relocatable programs for sparc64, pietest has a fixed address there.
+    uint16_t ident[9]{}; // e_ident and e_type
+    const int32_t mfd = open_retry(ring, "/boot/pietest", abi::kOpenRead);
+    if (mfd >= 0) {
+        (void)usr::read(ring, mfd, ident, sizeof(ident));
+        usr::close(ring, mfd);
+    }
+    if (ident[8] == 2u) {
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] pie SKIP (pietest is not relocatable)\n");
+        return;
+    }
     static char out1[96];
     static char out2[96];
     auto run_once = [&](char* dst, size_t cap) -> int32_t {

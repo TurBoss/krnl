@@ -11,8 +11,7 @@ console and remote reset.
   submodule builds its own compiler (`git submodule update --init rivr`).
 - **Command:** `make ARCH=<arch> all`. `all` is the default goal; `ARCH` defaults to `riscv64`.
   Architectures: `x86_64`, `x86`, `aarch64`, `riscv64`, `mips64`, `ppc64`, `ppc`, `sparc64`.
-  All of them build. In QEMU `sparc64` traps early in the kernel entry code and `ppc64` stops after
-  `cons-srv` starts; the self-tests pass on the others. GXemul lacks the MIPS IV `MOVF`/`MOVT`
+  All of them build and the self-tests pass in QEMU, except on `mips64`: GXemul lacks the MIPS IV `MOVF`/`MOVT`
   instructions, which ends the `mips64` run at `cxxtest`.
 - **Variables:**
   - `INTERACTIVE=1`: boot to the shell instead of running the built-in self-tests and powering off.

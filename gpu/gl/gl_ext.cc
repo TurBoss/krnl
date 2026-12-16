@@ -52,6 +52,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_vertex_array", kNone, true},
     {"GL_SGIS_generate_mipmap", kNone, true},
     {"GL_ARB_ES2_compatibility", kGlsl},
+    {"GL_ARB_arrays_of_arrays", kGlsl},
     {"GL_ARB_base_instance", kInstancing},
     {"GL_ARB_blend_func_extended", kDualSrc},
     {"GL_ARB_clear_buffer_object", kGlsl},

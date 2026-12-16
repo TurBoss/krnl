@@ -221,6 +221,7 @@ struct Parser {
     uint32_t ternary(uint32_t c, uint32_t a, uint32_t b, const Token& at);
     uint32_t index(uint32_t base, uint32_t idx, const Token& at);
     uint32_t field(uint32_t base, const Token& name);
+    uint32_t block_member(uint32_t block, uint32_t sym, const Token& at);
     uint32_t ctor(const Type& t, Vec<uint32_t>& args, const Token& at);
     uint32_t call(uint32_t name, Vec<uint32_t>& args, const Token& at);
     uint32_t user_call(uint32_t name, Vec<uint32_t>& args, const Token& at);
@@ -487,9 +488,7 @@ uint32_t Parser::assign(Bop op, uint32_t l, uint32_t r, const Token& at) {
         for (uint32_t k = 0; same && k < x.count; ++k) same = sh.syms[x.first + k].name == sh.syms[y.first + k].name;
         uint32_t all = kNone;
         for (uint32_t k = 0; same && k < x.count; ++k) {
-            uint32_t d = sym_ref(x.first + k, at), s = sym_ref(y.first + k, at);
-            if (a.b != kNone) d = index(d, a.b, at);
-            if (b.b != kNone) s = index(s, b.b, at);
+            const uint32_t d = block_member(l, x.first + k, at), s = block_member(r, y.first + k, at);
             const uint32_t n = assign(op, d, s, at);
             all = all == kNone ? n : node(NK::kComma, ty(n), at, all, n);
         }
@@ -498,7 +497,7 @@ uint32_t Parser::assign(Bop op, uint32_t l, uint32_t r, const Token& at) {
     if (erroneous(l) || erroneous(r)) return err_node(at);
     if (!lvalue(l, true, "assignment")) return err_node(at);
     const Type lt = ty(l);
-    if (lt.array < 0) {
+    if (lt.arr() && lt.length() < 0) {
         error_n(l, "implicitly sized array cannot be assigned");
         return err_node(at);
     }
@@ -557,7 +556,7 @@ void Parser::note_index(uint32_t base, uint32_t idx) {
         if (is_const(idx) && static_cast<int32_t>(cval(idx)) > s.max_vertex) s.max_vertex = static_cast<int32_t>(cval(idx));
         return;
     }
-    const bool dim = s.type.outer ? sh.nodes[base].kind == NK::kIndex && sh.nodes[base].a == n : n == base;
+    const bool dim = index_depth(sh, base) == sized_dim(sh, s);
     if (!is_const(idx)) s.flags |= kSymDynIndex;
     else if (dim && static_cast<int32_t>(cval(idx)) > s.max_index) s.max_index = static_cast<int32_t>(cval(idx));
 }
@@ -586,7 +585,8 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
         const int32_t v = static_cast<int32_t>(cval(idx));
         // GLSL 1.10 section 7.6: implicitly sized gl_TexCoord holds at most gl_MaxTextureCoords
         const Node& bn = sh.nodes[base];
-        const Node& b = bn.kind == NK::kIndex && ty(bn.a).outer ? sh.nodes[bn.a] : bn;
+        const bool inner = bn.kind == NK::kIndex && sh.nodes[bn.a].kind == NK::kVar && sized_dim(sh, sh.syms[sh.nodes[bn.a].a]) == 1;
+        const Node& b = inner ? sh.nodes[bn.a] : bn;
         if (!size && b.kind == NK::kVar && sh.syms[b.a].qual == Qual::kGeomIn && &b == &bn) size = 6; // until the layout is known
         if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kTexCoord) size = sh.opt.max_texture_coords;
         if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kClipDistance) size = sh.opt.max_clip_planes;
@@ -613,9 +613,19 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             return err_node(at);
         }
     }
-    if (sh.nodes[base].kind == NK::kIoBlock) return node(NK::kIoBlock, rt, at, sh.nodes[base].a, idx);
+    if (sh.nodes[base].kind == NK::kIoBlock)
+        return node(NK::kIoBlock, rt, at, sh.nodes[base].a, idx, sh.nodes[base].b != kNone ? base : kNone);
     note_index(base, idx);
     return fold(node(NK::kIndex, rt, at, base, idx));
+}
+
+// Member sym of the interface block instance node block, with the instance indices applied outermost first
+uint32_t Parser::block_member(uint32_t block, uint32_t sym, const Token& at) {
+    Vec<uint32_t> idx;
+    for (uint32_t n = block; n != kNone && sh.nodes[n].b != kNone; n = sh.nodes[n].c) idx.push(sh.nodes[n].b);
+    uint32_t v = sym_ref(sym, at);
+    for (size_t i = idx.size(); i-- > 0;) v = index(v, idx[i], at);
+    return v;
 }
 
 uint32_t Parser::field(uint32_t base, const Token& nm) {
@@ -629,9 +639,7 @@ uint32_t Parser::field(uint32_t base, const Token& nm) {
             return err_node(nm);
         }
         for (uint32_t k = io.first; k < io.first + io.count; ++k) {
-            if (sh.syms[k].io_name != nm.val) continue;
-            const uint32_t v = sym_ref(k, nm);
-            return b.b == kNone ? v : index(v, b.b, nm);
+            if (sh.syms[k].io_name == nm.val) return block_member(base, k, nm);
         }
         Str m;
         m << "no member named '" << s << "' in interface block";
@@ -700,8 +708,8 @@ uint32_t Parser::ctor(const Type& t, Vec<uint32_t>& args, const Token& at) {
             error(at, "array constructors require GLSL 1.20");
             return err_node(at);
         }
-        if (rt.array < 0) rt.array = static_cast<int32_t>(args.size());
-        if (static_cast<uint32_t>(rt.array) != args.size()) {
+        if (rt.length() < 0) rt = rt.with_length(static_cast<int32_t>(args.size()));
+        if (static_cast<uint32_t>(rt.length()) != args.size()) {
             error(at, "wrong number of arguments to array constructor");
             return err_node(at);
         }
@@ -1097,9 +1105,7 @@ uint32_t Parser::primary() {
             return call(t.val, args, t);
         }
         if (e && e->kind == kEntIoBlock) {
-            Type b = mk(Base::kVoid);
-            b.array = sh.io_blocks[e->id].array;
-            return node(NK::kIoBlock, b, t, e->id);
+            return node(NK::kIoBlock, sh.io_blocks[e->id].arr, t, e->id);
         }
         if (!e || e->kind != kEntVar) {
             Str m;
@@ -1334,33 +1340,40 @@ bool Parser::parse_quals(Quals& q) {
     return true;
 }
 
+// Dimensions after a name or type, outermost first, around those of t (GL_ARB_arrays_of_arrays: float[3] a[2] is
+// float[2][3]); only the outermost may be unsized
 Type Parser::array_suffix(Type t) {
     if (!is(T::kLBracket)) return t;
     const Token at = cur();
-    advance();
-    if (t.arr()) {
-        error(at, "arrays of arrays are not supported");
-        return err_type();
-    }
-    if (accept(T::kRBracket)) {
-        t.array = -1;
-        return t;
-    }
-    const int32_t n = const_int("array size");
-    expect(T::kRBracket, "expected ']'");
-    if (is(T::kLBracket)) {
-        error(cur(), "arrays of arrays are not supported");
-        while (accept(T::kLBracket)) {
-            while (!is(T::kRBracket) && !is(T::kEof)) advance();
-            accept(T::kRBracket);
+    Vec<int32_t> dims;
+    bool bad = false;
+    while (is(T::kLBracket)) {
+        const Token lb = cur();
+        advance();
+        if ((t.arr() || !dims.empty()) && !ext[kExtAoA] && !bad) {
+            error(lb, "arrays of arrays require GL_ARB_arrays_of_arrays");
+            bad = true;
         }
-        return err_type();
+        int32_t n = -1;
+        if (!accept(T::kRBracket)) {
+            n = const_int("array size");
+            expect(T::kRBracket, "expected ']'");
+            if (n <= 0 && !bad) {
+                if (n != kBadInt) error(lb, "array size must be greater than zero");
+                bad = true;
+            }
+        } else if (!dims.empty() && !bad) {
+            error(lb, "only the outermost array dimension may be unsized");
+            bad = true;
+        }
+        if (!dims.push(n)) bad = true;
     }
-    if (n <= 0) {
-        if (n != kBadInt) error(at, "array size must be greater than zero");
-        return err_type();
+    if (!bad && t.arr() && t.length() < 0) {
+        error(at, "only the outermost array dimension may be unsized");
+        bad = true;
     }
-    t.array = n;
+    if (bad) return err_type();
+    for (size_t i = dims.size(); i-- > 0;) t = t.array_of(dims[i]);
     return t;
 }
 
@@ -1389,7 +1402,7 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
             if (!expect(T::kIdent, "expected member name")) return false;
             const Type t = array_suffix(base);
             if (t.err()) return false;
-            if (t.array < 0) error(nm, "uniform block member arrays must be sized");
+            if (t.unsized()) error(nm, "uniform block member arrays must be sized");
             if (is(T::kAssign)) {
                 error(cur(), "uniform block members cannot be initialized");
                 return false;
@@ -1422,8 +1435,8 @@ void Parser::uniform_block(const Quals& q) {
         advance();
         const Type t = array_suffix(mk(Base::kVoid));
         if (t.err()) return;
-        if (t.array < 0) error(inst, "uniform block arrays must be sized");
-        b.array = t.array;
+        if (t.unsized()) error(inst, "uniform block arrays must be sized");
+        b.arr = t;
     }
     expect(T::kSemi, "expected ';' after uniform block");
     if (dead || failed) return;
@@ -1452,7 +1465,7 @@ void Parser::uniform_block(const Quals& q) {
         const Block& o = sh.blocks[i];
         if (o.name != b.name) continue;
         const Struct& os = sh.structs[o.strct];
-        bool same = o.packing == b.packing && o.array == b.array && o.instance == b.instance && os.count == mem.size();
+        bool same = o.packing == b.packing && o.arr == b.arr && o.instance == b.instance && os.count == mem.size();
         for (uint32_t k = 0; same && k < os.count; ++k) {
             const Member& m = sh.members[os.first + k];
             same = m.name == mem[k].name && m.type == mem[k].type && m.row_major == mem[k].row_major;
@@ -1476,7 +1489,7 @@ void Parser::uniform_block(const Quals& q) {
     for (uint32_t k = 0; k < (b.instance ? 1 : s.count); ++k) {
         Symbol y;
         y.name = b.instance ? inst.val : mem[k].name, y.type = b.instance ? mk_struct(b.strct) : mem[k].type;
-        if (b.instance) y.type.array = b.array;
+        if (b.instance) y.type = y.type.wrap(b.arr);
         else y.memb = k;
         y.qual = Qual::kUniform, y.flags = kSymGlobal, y.block = id, y.line = nm.line;
         for (uint32_t g : sh.globals)
@@ -1494,12 +1507,12 @@ void Parser::gs_sizes(const Token& at) {
     const int32_t n = static_cast<int32_t>(gs_prim_vertices(sh.gs_in));
     for (Symbol& s : sh.syms) {
         if (s.qual != Qual::kGeomIn || !s.type.arr()) continue;
-        int32_t& len = s.type.outer ? s.type.outer : s.type.array;
+        const int32_t len = s.type.length();
         if ((len > 0 && len != n) || s.max_vertex >= n) error(at, "input array size or index does not match the input primitive");
-        len = n;
+        s.type = s.type.with_length(n);
     }
     for (IoBlock& b : sh.io_blocks)
-        if (b.qual == Qual::kGeomIn) b.array = n;
+        if (b.qual == Qual::kGeomIn) b.arr = b.arr.with_length(n);
 }
 
 // Size of an input array: that of the layout if known, all explicit ones have to agree
@@ -1560,14 +1573,14 @@ void Parser::per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm)
         Symbol* o = nullptr;
         for (uint32_t k : own)
             if ((in ? sh.syms[k].io_name : sh.syms[k].name) == m.io_name) o = &sh.syms[k];
-        const bool arr = o && (in ? o->type.outer : o->type.array) != 0;
-        if (!o || o->type.base_elem() != m.type.base_elem() || arr != (m.type.array != 0)) {
+        const bool arr = o && o->type.dims() > (in ? 1u : 0u);
+        if (!o || o->type.base_elem() != m.type.base_elem() || arr != (m.type.array != 0) || m.type.dims() > 1) {
             error(nm, "gl_PerVertex redeclared with a member the built-in block does not have");
             continue;
         }
         const uint32_t max = o->bi == Bi::kTexCoord ? sh.opt.max_texture_coords : sh.opt.max_clip_planes;
         if (m.type.array > 0 && static_cast<uint32_t>(m.type.array) > max) error(nm, "array in gl_PerVertex exceeds its maximum size");
-        else if (m.type.array > 0 && (in ? o->type.outer : 1)) o->type.array = m.type.array;
+        else if (m.type.array > 0 && (in ? o->type.dims() > 1 : true)) o->type.array = m.type.array;
         o->hidden = false, mask |= 1u << static_cast<uint32_t>(o->bi);
     }
     pv_decl[in] = true;
@@ -1634,17 +1647,18 @@ void Parser::io_block(const Quals& q) {
         advance();
         const Type t = array_suffix(mk(Base::kVoid));
         if (t.err()) return;
-        b.array = t.array;
+        b.arr = t;
     }
     expect(T::kSemi, "expected ';' after interface block");
     if (dead || failed) return;
-    if (gin && !b.array) return error(nm, "geometry shader input blocks must be arrays");
-    if (!gin && b.array < 0) return error(inst, "interface block arrays must be sized");
-    if (gin) b.array = gs_size(b.array, inst);
+    if (gin && !b.arr.arr()) return error(nm, "geometry shader input blocks must be arrays");
+    if (!gin && b.arr.unsized()) return error(inst, "interface block arrays must be sized");
+    if (gin) b.arr = b.arr.with_length(gs_size(b.arr.length(), inst));
     const char* bs = sh.names.str(b.name);
     if (!builtin && starts_with(bs, "gl_")) {
         const bool known = str_eq(bs, "gl_PerVertex") && (gin ? str_eq(sh.names.str(inst.val), "gl_in") : !b.instance);
         if (!known) return error(nm, "identifiers starting with 'gl_' are reserved");
+        if (b.arr.dims() > (gin ? 1u : 0u)) return error(inst, "gl_PerVertex redeclared with other array dimensions");
         return per_vertex(q, mem, nm);
     }
     auto taken = [&](uint32_t name) {
@@ -1671,7 +1685,7 @@ void Parser::io_block(const Quals& q) {
         if (o.name != b.name || o.qual != b.qual) continue;
         if (i >= unit_io) return error(nm, "interface block name used twice");
         // The same block in another compilation unit of the stage has to match
-        bool same = o.count == b.count && o.instance == b.instance && (o.array == b.array || gin);
+        bool same = o.count == b.count && o.instance == b.instance && (gin ? o.arr.elem() == b.arr.elem() : o.arr == b.arr);
         for (uint32_t k = 0; same && k < o.count; ++k) {
             const Symbol& m = sh.syms[o.first + k];
             same = m.io_name == mem[k].io_name && m.type.base_elem() == mem[k].type.base_elem() &&
@@ -1687,7 +1701,7 @@ void Parser::io_block(const Quals& q) {
             Str full;
             full << bs << '.' << sh.names.str(m.io_name);
             m.name = sh.names.intern(full.c_str(), full.v.size()), m.io_block = id;
-            if (b.array) (m.type.array ? m.type.outer : m.type.array) = b.array;
+            m.type = m.type.wrap(b.arr);
             sh.syms.push(m);
             sh.globals.push(static_cast<uint32_t>(sh.syms.size() - 1));
         }
@@ -1724,7 +1738,7 @@ Type Parser::struct_spec() {
             const Token nm = cur();
             if (!expect(T::kIdent, "expected member name")) return err_type();
             const Type t = array_suffix(base);
-            if (t.array < 0) error(nm, "structure member arrays must be sized");
+            if (t.unsized()) error(nm, "structure member arrays must be sized");
             for (const Member& m : mem)
                 if (m.name == nm.val) error(nm, "duplicate structure member name");
             mem.push({nm.val, t});
@@ -1918,12 +1932,12 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         // An implicitly sized array may be redeclared with a size (GLSL 1.20 section 4.1.9)
         Symbol* ps = prev->kind == kEntVar ? &sh.syms[prev->id] : nullptr;
         Type nt = t;
-        if (init != kNone && !erroneous(init) && nt.array < 0 && ty(init).array > 0 && ty(init).elem() == nt.elem())
+        if (init != kNone && !erroneous(init) && nt.unsized() && ty(init).arr() && ty(init).length() > 0 && ty(init).elem() == nt.elem())
             nt = ty(init);
-        if (ps && ps->type.array < 0 && ps->qual == q.q && q.q == Qual::kNone && nt.arr() &&
+        if (ps && ps->type.unsized() && ps->qual == q.q && q.q == Qual::kNone && nt.arr() &&
             nt.elem() == ps->type.elem() && !(ps->flags & kSymDynIndex)) {
-            if (nt.array < 0) return kNone; // repeated unsized declaration (as Mesa)
-            if (ps->max_index >= nt.array) {
+            if (nt.unsized()) return kNone; // repeated unsized declaration (as Mesa)
+            if (ps->max_index >= nt.length()) {
                 error(nm, "array redeclared smaller than an index already used");
                 return kNone;
             }
@@ -1948,11 +1962,11 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         return kNone;
     }
     if (init != kNone && erroneous(init)) init = kNone;
-    if (init != kNone && t.array < 0 && ty(init).array > 0 && ty(init).elem() == t.elem()) t = ty(init);
+    if (init != kNone && t.unsized() && ty(init).arr() && ty(init).length() > 0 && ty(init).elem() == t.elem()) t = ty(init);
     // Desktop GLSL sizes local arrays implicitly from their constant indices; GLSL ES requires a size
-    if (t.array < 0 && ((local && sh.es) || q.q == Qual::kConst || init != kNone)) {
+    if (t.unsized() && ((local && sh.es) || q.q == Qual::kConst || init != kNone)) {
         error(nm, "array must be sized");
-        t.array = 1; // keep declaring to avoid follow-on errors
+        t = t.with_length(1); // keep declaring to avoid follow-on errors
     }
     const Qual qq = q.q;
     const bool io = qq == Qual::kAttribute || qq == Qual::kVarying || qq == Qual::kFragOut || qq == Qual::kGeomIn;
@@ -1962,7 +1976,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         return kNone;
     }
     check_io_type(q, t, nm);
-    if (qq == Qual::kGeomIn && t.arr()) t.array = gs_size(t.array, nm);
+    if (qq == Qual::kGeomIn && t.arr()) t = t.with_length(gs_size(t.length(), nm));
     if (q.loc != kNone && qq != Qual::kUniform && !(q.io && (qq == Qual::kAttribute || qq == Qual::kFragOut)))
         error(nm, "layout(location) only applies to vertex shader inputs and fragment shader outputs");
     if (q.index != kNone && qq != Qual::kFragOut) error(nm, "layout(index) only applies to fragment shader outputs");
@@ -1998,9 +2012,9 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         for (uint32_t g : sh.globals) {
             if (g >= unit_syms || sh.syms[g].name != nm.val) continue;
             Symbol& ps = sh.syms[g];
-            const bool sized = t.array >= 0 && ps.type.array >= 0;
+            const bool sized = !t.unsized() && !ps.type.unsized();
             if (ps.block != kNone || ps.qual != qq || t.elem() != ps.type.elem() || t.arr() != ps.type.arr() || (sized && t != ps.type) ||
-                (t.array > 0 && ps.max_index >= t.array)) {
+                (t.arr() && t.length() > 0 && ps.max_index >= t.length())) {
                 error(nm, "global variable declared with a different type in another shader of the stage");
                 return kNone;
             }
@@ -2032,7 +2046,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                 return kNone;
             }
             if (q.loc != kNone) ps.loc = q.loc, ps.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
-            if (ps.type.array < 0 && t.array > 0) ps.type = t;
+            if (ps.type.unsized() && t.arr() && t.length() > 0) ps.type = t;
             if (q.invariant) ps.flags |= kSymInvariant;
             declare(nm.val, kEntVar, g);
             if (init == kNone) return kNone;
@@ -2090,7 +2104,7 @@ void Parser::function(const Type& ret, const Token& name) {
         error(name, m.c_str());
     }
     if (ret.arr() && (sh.es || sh.version < 120)) error(name, "array return types require GLSL 1.20");
-    if (ret.array < 0) error(name, "function return arrays must be sized");
+    if (ret.unsized()) error(name, "function return arrays must be sized");
     if (ret.base == Base::kSampler || has_sampler(sh, ret)) error(name, "functions cannot return samplers");
     bool declared = false;
     for (uint32_t i = marks.size() > 1 ? marks[1] : 0; i < ents.size(); ++i)
@@ -2117,7 +2131,7 @@ void Parser::function(const Type& ret, const Token& name) {
         uint32_t pname = kNone;
         if (is(T::kIdent)) pname = cur().val, advance();
         t = array_suffix(t);
-        if (t.array < 0) error(tt, "array parameters must be sized");
+        if (t.unsized()) error(tt, "array parameters must be sized");
         // GLSL 1.10 section 5.8: arrays are not l-values
         if (t.arr() && q.q != Qual::kIn && !sh.es && sh.version < 120) error(qt, "arrays cannot be out or inout parameters before GLSL 1.20");
         if ((t.base == Base::kSampler || has_sampler(sh, t)) && q.q != Qual::kIn) error(qt, "sampler parameters must be 'in'");
@@ -2274,7 +2288,7 @@ bool Parser::stmt_is_decl() const {
     case T::kIdent: {
         if (!type_start()) return false;
         size_t k = 1;
-        if (la(k).kind == T::kLBracket) {
+        while (la(k).kind == T::kLBracket) { // one group per dimension
             int depth = 0;
             for (;; ++k) {
                 const T kk = la(k).kind;
@@ -2714,9 +2728,13 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         log_str(out.log, "error: gl_FragCoord must be redeclared alike in all fragment shaders using it\n");
         failed = true;
     }
-    for (Symbol& s : out.syms) { // arrays in interface blocks get their size from the highest index
-        if (s.io_block == kNone || s.type.array >= 0 || s.bi != Bi::kNone || (s.qual == Qual::kGeomIn && !s.type.outer)) continue;
-        s.type.array = s.max_index >= 0 ? s.max_index + 1 : 1;
+    // Implicitly sized varyings and arrays in interface blocks get their size from the highest index before the
+    // stages are matched
+    for (Symbol& s : out.syms) {
+        const uint32_t sd = sized_dim(out, s);
+        if (s.bi != Bi::kNone || !(s.flags & kSymGlobal) || s.type.dims() <= sd || s.type.dim(sd) >= 0) continue;
+        if (s.io_block == kNone && s.qual != Qual::kVarying) continue;
+        s.type = s.type.with_dim(sd, s.max_index >= 0 ? s.max_index + 1 : 1);
     }
     for (int k = 0; k < 2; ++k)
         if (out.per_vertex[k] && out.per_vertex_bare[k]) {
