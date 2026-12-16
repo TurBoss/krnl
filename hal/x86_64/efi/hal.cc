@@ -1158,6 +1158,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame64); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
+    ctx->tls = 0;
     f->rip = static_cast<uint64_t>(entry);
     f->cs = 0x23;
     f->rflags = 0x00000202;
@@ -1184,6 +1185,30 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
     }
 }
 
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    asm volatile("fxsave64 %0" : "=m"(*ctx->fpu) :: "memory");
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    if (ctx->fpu_valid) {
+        asm volatile("fxrstor64 %0" : : "m"(*ctx->fpu) : "memory");
+    } else {
+        asm volatile("fxrstor64 %0" : : "m"(g_zero_fxsave) : "memory");
+    }
+    wrmsr(0xC0000100u, ctx->tls); // IA32_FS_BASE
+}
+
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
+    ctx_store(ctx);
+    ctx->tls = tls;
+    ctx_load(ctx);
+}
+
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
     if (!g_zero_fxsave_ready) {
@@ -1191,10 +1216,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         asm volatile("fninit; fxsave64 %0" : "=m"(g_zero_fxsave) :: "memory");
         for (size_t i = 160; i < 416; ++i) g_zero_fxsave[i] = 0;
     }
-    if (me.ctx && me.ctx != ctx) {
-        asm volatile("fxsave64 %0" : "=m"(*me.ctx->fpu) :: "memory");
-        me.ctx->fpu_valid = 1;
-    }
+    const bool changed = me.ctx != ctx;
+    if (changed) ctx_store(me.ctx);
     if (!ctx) {
         me.ctx = nullptr;
         me.task = nullptr;
@@ -1203,14 +1226,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         tss_set_io_bitmap(me, false);
         return;
     }
-    if (ctx != me.ctx) {
-        if (ctx->fpu_valid) {
-            asm volatile("fxrstor64 %0" : : "m"(*ctx->fpu) : "memory");
-        } else {
-            asm volatile("fxrstor64 %0" : : "m"(g_zero_fxsave) : "memory");
-        }
-    }
     me.ctx = ctx;
+    if (changed) ctx_load(ctx);
     me.task = reinterpret_cast<TrapFrame64*>(ctx->storage);
     me.aspace = aspace;
     aspace_switch(aspace);
@@ -1966,6 +1983,10 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,

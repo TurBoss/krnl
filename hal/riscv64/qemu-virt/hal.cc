@@ -712,12 +712,26 @@ void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
 
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+}
+
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) { reinterpret_cast<TrapFrame*>(ctx->storage)->tp = tls; }
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
+    return static_cast<hal::Word>(reinterpret_cast<const TrapFrame*>(ctx->storage)->tp);
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
-    if (me.ctx && me.ctx != ctx) {
-        fpu_save(me.ctx->fpu);
-        me.ctx->fpu_valid = 1;
-    }
+    const bool changed = me.ctx != ctx;
+    if (changed) ctx_store(me.ctx);
     if (!ctx) {
         me.ctx = nullptr;
         me.task = nullptr;
@@ -725,11 +739,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         aspace_switch(hal::kInvalidAspace);
         return;
     }
-    if (ctx != me.ctx) {
-        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
-        else fpu_restore(g_zero_fpu);
-    }
     me.ctx = ctx;
+    if (changed) ctx_load(ctx);
     me.task = reinterpret_cast<TrapFrame*>(ctx->storage);
     me.aspace = aspace;
     aspace_switch(aspace);
@@ -924,6 +935,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,

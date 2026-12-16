@@ -67,8 +67,10 @@ enum class OpCode : uint8_t {
     kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
     kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
-    kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0
-    kThreadSpawn = 34, // spawns thread sharing caller's aspace (addr=entry, aux[0]=stack_top, aux[1]=arg0) -> tid
+    kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0;
+                       // no flags: no access, for demand-zero pages that were not touched yet
+    kThreadSpawn = 34, // new thread of the process (addr = entry, aux[0] = stack_top, aux[1] = arg0, aux[2] = thread pointer;
+                       // offset = uint32_t* that receives the id before the thread runs, 0 = none) -> tid
     kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake or for aux[0] ms (0 = no limit) -> 0 or kErrAgain
     kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace, or on the same word of shared memory -> woken count
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
@@ -90,6 +92,10 @@ enum class OpCode : uint8_t {
     kAdvise      = 51, // madvise/msync: addr=va, len=bytes, op_flags=AdviseOp -> 0
     kFtruncate   = 52, // handle = writable fd, offset = new byte length
     kIsatty      = 53, // handle = fd -> 1 for a terminal, 0 otherwise (asked of kServeTerminal servers)
+    kSetTls      = 54, // addr = thread pointer of the calling thread, in the register the architecture's ABI defines -> 0
+    kThreadExit  = 55, // ends the calling thread, not for the first one; *(uint32_t*)addr = 0 and kFutexWake there (0 = none).
+                       // kExit, faults and fatal signals end the whole process
+    kGetId       = 56, // op_flags = 0: id of the process, 1: of the calling thread -> id
 };
 
 // kServe op_flags.

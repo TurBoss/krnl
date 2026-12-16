@@ -47,6 +47,9 @@
 #include <utility>
 #include <vector>
 
+#include <pthread.h>
+#include <unistd.h>
+
 namespace {
 
 int g_fails = 0;
@@ -78,6 +81,31 @@ GlobalTracker g_tracker;
 int get_local_static() {
     static int counter = 41;
     return ++counter;
+}
+
+int g_slow_count = 0;
+struct Slow {
+    int value;
+    Slow() : value(0) {
+        usleep(20000);
+        ++g_slow_count;
+        value = 5;
+    }
+};
+
+// Threads that come while a local static is being made wait for it.
+void test_static_in_threads() {
+    pthread_t t[4];
+    auto use = [](void*) -> void* {
+        static Slow slow;
+        return slow.value == 5 ? nullptr : &slow;
+    };
+    for (pthread_t& x : t) CHECK(pthread_create(&x, nullptr, use, nullptr) == 0);
+    for (pthread_t& x : t) {
+        void* bad = nullptr;
+        CHECK(pthread_join(x, &bad) == 0 && bad == nullptr);
+    }
+    CHECK(g_slow_count == 1);
 }
 
 struct alignas(64) OverAligned {
@@ -390,6 +418,7 @@ extern "C" int main() {
     CHECK(g_ctor_count == 1 && g_dtor_count == 0 && g_tracker.magic == 0x12345678);
     CHECK(get_local_static() == 42);
     CHECK(get_local_static() == 43);
+    test_static_in_threads();
 
     test_new_delete();
     test_vector();

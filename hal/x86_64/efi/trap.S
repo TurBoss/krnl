@@ -32,9 +32,10 @@ hal_gdt_flush:
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
+    mov %ax, %ss
+    xor %eax, %eax
     mov %ax, %fs
     mov %ax, %gs
-    mov %ax, %ss
     /* Far return to reload CS = 0x08 */
     pushq $0x08
     lea .Lgdt_done(%rip), %rax
@@ -54,8 +55,7 @@ hal_enter_user_mode_asm:
     mov $0x1B, %ax        /* Ring 3 data selector (0x18 | 3) */
     mov %ax, %ds
     mov %ax, %es
-    mov %ax, %fs
-    /* Keep %gs selector untouched; swapgs parks kernel GS in IA32_KERNEL_GS_BASE. */
+    /* Keep %fs and %gs: the bases are the thread pointer and, behind swapgs, the kernel's per-CPU record. */
 
     pushq $0x1B           /* SS */
     pushq %rdx            /* RSP */
@@ -90,8 +90,7 @@ hal_resume_user_frame_asm:
     mov $0x1B, %ax        /* Ring 3 data selector (0x18 | 3) */
     mov %ax, %ds
     mov %ax, %es
-    mov %ax, %fs
-    /* Keep %gs untouched so kernel IA32_GS_BASE per-CPU pointer stays intact. */
+    /* Keep %fs and %gs: their bases are the thread pointer and the per-CPU record. */
     mov %rdx, %rsp
     sub $176, %rsp        /* sizeof(TrapFrame64) == 22 * 8 == 176 */
     mov %rcx, %rsi

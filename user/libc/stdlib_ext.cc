@@ -9,6 +9,7 @@
 #include "libc/string.h"
 #include "libc/unistd.h"
 #include "fltconv.h"
+#include "internal.h"
 
 #include <limits.h>
 #include <stdint.h>
@@ -97,9 +98,9 @@ struct ExitHandler {
 };
 ExitHandler* g_exit_handlers = nullptr;
 size_t g_exit_count = 0, g_exit_cap = 0;
-bool g_exiting = false;
 
 int push_exit_handler(const ExitHandler& h) {
+    const krnl_libc::Guard g(krnl_libc::g_exit_list_lock);
     if (g_exit_count == g_exit_cap) {
         const size_t ncap = g_exit_cap ? g_exit_cap * 2u : 32u;
         auto* n = static_cast<ExitHandler*>(realloc(g_exit_handlers, ncap * sizeof(ExitHandler)));
@@ -112,6 +113,9 @@ int push_exit_handler(const ExitHandler& h) {
 }
 
 } // namespace
+
+krnl_libc::Lock krnl_libc::g_exit_list_lock, krnl_libc::g_exiting;
+krnl_libc::Thread* krnl_libc::g_exiting_thread = nullptr;
 
 extern "C" {
 
@@ -193,10 +197,15 @@ extern void (*__fini_array_start[])(void) __attribute__((weak, visibility("hidde
 extern void (*__fini_array_end[])(void) __attribute__((weak, visibility("hidden")));
 
 void exit(int status) {
-    if (!g_exiting) {
-        g_exiting = true;
-        while (g_exit_count > 0) {
-            const ExitHandler h = g_exit_handlers[--g_exit_count];
+    if (__atomic_load_n(&krnl_libc::g_exiting_thread, __ATOMIC_RELAXED) != krnl_libc::t_self) {
+        krnl_libc::g_exiting.lock();
+        __atomic_store_n(&krnl_libc::g_exiting_thread, krnl_libc::t_self, __ATOMIC_RELAXED);
+        for (;;) {
+            krnl_libc::g_exit_list_lock.lock();
+            const bool more = g_exit_count > 0;
+            const ExitHandler h = more ? g_exit_handlers[--g_exit_count] : ExitHandler{};
+            krnl_libc::g_exit_list_lock.unlock();
+            if (!more) break;
             if (h.fn) h.fn();
             else h.fn_arg(h.arg);
         }

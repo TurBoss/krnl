@@ -93,9 +93,9 @@ bool set_round(int r) {
 }
 #else
 // No accessible FPU environment: round-to-nearest only, exception flags are not tracked.
-unsigned g_soft_flags = 0;
-unsigned get_flags() { return g_soft_flags; }
-void set_flags(unsigned clear, unsigned set) { g_soft_flags = (g_soft_flags & ~clear) | (set & FE_ALL_EXCEPT); }
+__thread unsigned t_soft_flags;
+unsigned get_flags() { return t_soft_flags; }
+void set_flags(unsigned clear, unsigned set) { t_soft_flags = (t_soft_flags & ~clear) | (set & FE_ALL_EXCEPT); }
 int get_round() { return FE_TONEAREST; }
 bool set_round(int r) { return r == FE_TONEAREST; }
 #endif

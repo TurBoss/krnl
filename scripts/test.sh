@@ -44,7 +44,7 @@ test_arch() {
         out="$(timeout 25 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
-        out="$(timeout 15 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
+        out="$(timeout 40 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
@@ -114,6 +114,7 @@ test_arch() {
         '\[sh\] vm_stress OK \(churn=[0-9]+MiB chunk=[0-9]+KiB maps=[0-9]+ shm=80 shm_auto=256 shm_hi=[0-9]+ cycles=16 leaked=[0-9]+ rc=0 ms=[0-9]+\)' \
         '\[sh\] many_tasks OK' \
         '\[sh\] many_files OK' \
+        '\[sh\] pthreads OK' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \
@@ -182,7 +183,7 @@ test_arch() {
         '\[sh\] shm_refcount OK \(id=[0-9]+ unmap=OK\)' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
-        "\[user #[67]\] Hello via zero-copy SHM! \(dev_map=EPERM" \
+        "\[user #[0-9]+\] Hello via zero-copy SHM! \(dev_map=EPERM" \
         "\[kern\] all client tasks exited"
     do
         if ! grep -Eq "${pattern}" <<<"${out}" && ! grep -Eq "${pattern}" <<<"${sh_out}"; then
