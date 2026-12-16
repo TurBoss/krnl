@@ -1249,7 +1249,7 @@ void Isel::tex(const Inst& in) {
         return tv;
     };
     auto texinst = [&](Insn bits, uint32_t tv, Pred p = Pred{}) -> LInst& {
-        LInst& i = emit(with_pred(bits, p), vr(tv), kZ, kZ, kZ, 1);
+        LInst& i = emit(with_pred(g80::tex_offsets(bits, in.offset), p), vr(tv), kZ, kZ, kZ, 1);
         i.partial = true; // arguments in, results out of the same tuple
         return i;
     };
