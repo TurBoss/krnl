@@ -67,6 +67,15 @@ bool extended_storage_formats(const Conn& c) {
     return true;
 }
 
+// textureCompressionBC
+bool bc_formats(const Conn& c) {
+    constexpr VkFormatFeatureFlags kNeed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                           VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    for (uint32_t f = VK_FORMAT_BC1_RGB_UNORM_BLOCK; f <= VK_FORMAT_BC7_SRGB_BLOCK; ++f)
+        if ((format_props(c, static_cast<VkFormat>(f)).optimalTilingFeatures & kNeed) != kNeed) return false;
+    return true;
+}
+
 VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     const uint32_t f = caps(p).features;
     VkPhysicalDeviceFeatures s{};
@@ -89,6 +98,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.wideLines = cap_f32(caps(p).max_line_width, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.largePoints = cap_f32(caps(p).max_point_size, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.samplerAnisotropy = caps(p).max_aniso >= 2 ? VK_TRUE : VK_FALSE;
+    s.textureCompressionBC = bc_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;

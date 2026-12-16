@@ -94,6 +94,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
+    if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
@@ -120,7 +121,9 @@ uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
     uint32_t c = fmt_vtx(f) != kNoSurfaceFormat ? abi::kFmtCapVertex : 0u;
     if (f == abi::PipeFmt::kNone || f >= abi::PipeFmt::kCount) return c;
     const P::FmtInfo& i = P::fmt_info(f);
-    const bool tex = fmt_tex(f) != kNoSurfaceFormat, zs = i.kind == P::kDepth, integer = P::fmt_is_integer(f);
+    const bool bptc = f >= abi::PipeFmt::kBc6hUfloat && f <= abi::PipeFmt::kBc7Srgb;
+    const bool tex = fmt_tex(f) != kNoSurfaceFormat && (!bptc || hw_caps(dev(self)).bptc);
+    const bool zs = i.kind == P::kDepth, integer = P::fmt_is_integer(f);
     if (tex && fmt_filter(f)) c |= abi::kFmtCapFilter;
     if (tex && !i.compressed && !zs) c |= abi::kFmtCapTexBuffer;
     if (!zs && !fmt_render(f)) return c;

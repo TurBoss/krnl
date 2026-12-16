@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "core/util/bptc.h"
 #include "shaders.h"
 
 namespace {
@@ -1428,6 +1429,127 @@ void test_formats() {
     check(e == e5, msg);
     free_image(ui);
     for (Img& t : tex) free_image(t);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    vkDestroySampler(C.dev, smp, nullptr);
+}
+
+// Half float bits, with one zero
+uint16_t half(uint16_t h) { return h & 0x7fff ? h : 0; }
+
+// Block formats: 8 x 8 blocks of pseudo-random bits in all modes, a texel per pixel, and back through a buffer
+void test_bc_formats() {
+    const VkFormatFeatureFlags kNeed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    g_test = "bc-formats";
+    if (C.features.textureCompressionBC)
+        for (uint32_t f = VK_FORMAT_BC1_RGB_UNORM_BLOCK; f <= VK_FORMAT_BC7_SRGB_BLOCK; ++f)
+            check(format_has(static_cast<VkFormat>(f), kNeed), "block format features");
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler smp = VK_NULL_HANDLE;
+    vkCreateSampler(C.dev, &sci, nullptr, &smp);
+    const VkDescriptorSetLayoutBinding lb{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &smp};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 1, lci.pBindings = &lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    vkAllocateDescriptorSets(C.dev, &sai, &set);
+    struct Case {
+        VkFormat fmt, rt;
+        const char* name;
+    };
+    const Case cases[4] = {{VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_R16G16B16A16_SFLOAT, "BC6H_UFLOAT"},
+                           {VK_FORMAT_BC6H_SFLOAT_BLOCK, VK_FORMAT_R16G16B16A16_SFLOAT, "BC6H_SFLOAT"},
+                           {VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_UNORM, "BC7_UNORM"},
+                           {VK_FORMAT_BC7_SRGB_BLOCK, VK_FORMAT_R8G8B8A8_SRGB, "BC7_SRGB"}};
+    const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+    for (const Case& k : cases) {
+        if (!format_has(k.fmt, kNeed)) continue;
+        g_test = k.name;
+        const bool bc6 = k.rt == VK_FORMAT_R16G16B16A16_SFLOAT, sgned = k.fmt == VK_FORMAT_BC6H_SFLOAT_BLOCK;
+        const uint32_t px_bytes = bc6 ? 8 : 4, bytes = W / 4 * (H / 4) * 16;
+        uint8_t block[W / 4 * (H / 4)][16];
+        uint32_t seed = 1;
+        for (uint32_t b = 0; b < sizeof(block) / 16; ++b) {
+            for (uint8_t& v : block[b]) seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5, v = static_cast<uint8_t>(seed >> 8);
+            // two or five bits select the mode of BC6H, the lowest bit set that of BC7
+            if (bc6) block[b][0] = static_cast<uint8_t>((block[b][0] & 0xe0) | gpu::bptc::kModes6[b % 14].id);
+            else block[b][0] = static_cast<uint8_t>((block[b][0] << 1 | 1) << b % 8);
+        }
+        Img tex = make_image(k.fmt, W, H, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        Img rt = make_image(k.rt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        Buf up = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT), back = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        Buf out = make_buffer(W * H * px_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        memcpy(up.map, block, bytes), memset(back.map, 0, bytes);
+        VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR, k.rt);
+        VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+        PipeDesc pd;
+        pd.vs = G.tex_vs, pd.fs = G.tex_fs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
+        VkPipeline pipe = make_pipeline(pd);
+        const VkDescriptorImageInfo ii{VK_NULL_HANDLE, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set, w.dstBinding = 1, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+        memcpy(G.vb.map, pos, sizeof(pos));
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {W, H, 1};
+        const VkClearValue cc = clear_color(0, 0, 0, 0);
+        begin();
+        barrier(tex, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(C.cmd, up.buf, tex.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        barrier(tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(C.cmd, tex.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buf, 1, &r);
+        barrier(tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        bind_vb();
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        vkCmdCopyImageToBuffer(C.cmd, rt.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buf, 1, &r);
+        submit();
+        check(!memcmp(back.map, block, bytes), "blocks read back");
+        for (uint32_t b = 0; b < sizeof(block) / 16; ++b) {
+            bool ok = true;
+            char msg[160] = "";
+            for (uint32_t i = 0; i < 16 && ok; ++i) {
+                const uint8_t* p = out.map + ((b / (W / 4) * 4 + i / 4) * W + b % (W / 4) * 4 + i % 4) * px_bytes;
+                if (bc6) {
+                    uint16_t have[4], want[3];
+                    memcpy(have, p, 8), gpu::bptc::decode6(block[b], i, sgned, want);
+                    ok = half(have[0]) == half(want[0]) && half(have[1]) == half(want[1]) && half(have[2]) == half(want[2]) && have[3] == 0x3c00;
+                    snprintf(msg, sizeof(msg), "mode %u block %u texel %u: %04x %04x %04x %04x, expected %04x %04x %04x 3c00", b % 14, b, i,
+                             have[0], have[1], have[2], have[3], want[0], want[1], want[2]);
+                } else {
+                    uint8_t want[4];
+                    gpu::bptc::decode7(block[b], i, want);
+                    for (int c = 0; c < 4; ++c) ok = ok && near(p[c], want[c], k.rt == VK_FORMAT_R8G8B8A8_SRGB && c < 3 ? 1 : 0);
+                    snprintf(msg, sizeof(msg), "mode %u block %u texel %u: %02x %02x %02x %02x, expected %02x %02x %02x %02x", b % 8, b, i,
+                             p[0], p[1], p[2], p[3], want[0], want[1], want[2], want[3]);
+                }
+            }
+            check(ok, msg);
+        }
+        vkDestroyPipeline(C.dev, pipe, nullptr);
+        vkDestroyFramebuffer(C.dev, fb, nullptr);
+        vkDestroyRenderPass(C.dev, rp, nullptr);
+        free_buffer(up), free_buffer(back), free_buffer(out);
+        free_image(tex), free_image(rt);
+    }
     vkDestroyDescriptorPool(C.dev, pool, nullptr);
     vkDestroyPipelineLayout(C.dev, layout, nullptr);
     vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
@@ -4424,6 +4546,7 @@ extern "C" int main() { // krnl libc entry
         test_image_views();
         test_anisotropy();
         test_formats();
+        test_bc_formats();
         test_texel_buffer();
         test_varyings();
         test_blit();

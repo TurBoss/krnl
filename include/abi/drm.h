@@ -464,6 +464,7 @@ constexpr uint32_t kPipeFeat2SampleShading = 1u << 0; // min_shading of kPipeSet
                                                       // kSampleMask and the Interp ops of shaders
 constexpr uint32_t kPipeFeat2MultiViewport = 1u << 1; // kPipeSetViewports, Sem::kViewport in geometry and fragment shaders
 constexpr uint32_t kPipeFeat2VertexLayer   = 1u << 2; // vertex shaders write Sem::kLayer, and kViewport with the bit above
+constexpr uint32_t kPipeFeat2TexBptc       = 1u << 3; // BC6H and BC7 textures
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -522,6 +523,7 @@ enum class PipeFmt : uint32_t {
     kR10G10B10A2Uint, // packed 10/10/10/2-bit integer, after the formats above to keep their numbers
     kBc4Unorm, kBc4Snorm, kBc5Unorm, kBc5Snorm, // RGTC: red, red and green
     kR16Unorm, kR16Snorm,
+    kBc6hUfloat, kBc6hSfloat, kBc7Unorm, kBc7Srgb, // BPTC, kPipeFeat2TexBptc
     kCount
 };
 
