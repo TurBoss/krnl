@@ -5,6 +5,12 @@ Mesa (radeonsi, ACO) and the register JSONs serve as the hardware reference. No 
 copied from them. The compute path is host-tested only, in `tmp/gcn-test`: the PM4 ring is
 emulated and the results are compared with `gpu::sw`. It has not been tested on GCN hardware.
 
+## Shader compiler
+
+- **Component-wise ALU destinations:** each component is written in place unless a component
+  evaluated after it reads the same register. Components are evaluated after the other components
+  that read their register. Only cycles (swaps, rotations) go through a temp, one per cycle.
+
 ## Compute
 
 - **User SGPRs:** s[0:1] texture table (including the scratch V#), s[2:3] constant buffer
