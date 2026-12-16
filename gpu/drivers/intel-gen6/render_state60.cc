@@ -259,7 +259,7 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
     p.PointertoCC_VIEWPORT = b.state_of(cc, 32);
     put_cmd(b, p);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
-    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s), 64);
+    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s, true), 64);
     put_cmd(b, scp);
 }
 
@@ -436,7 +436,7 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     if (!sbe_attributes(s, last, fs, f, f.Attribute, prim_id)) return false;
     f.ViewportTransformEnable = f.StatisticsEnable = true;
     f.FrontWinding = s.rs.flags & abi::kPipeRsFrontCcw ? T3DSTATE_SF::FRONTWINDING_CCW : T3DSTATE_SF::FRONTWINDING_CW;
-    f.CullMode = cull_mode(s.rs.cull), f.ScissorRectangleEnable = s.scissor_en;
+    f.CullMode = cull_mode(s.rs.cull), f.ScissorRectangleEnable = true;
     f.FrontFaceFillMode = fill_mode(s.rs.poly_front), f.BackFaceFillMode = fill_mode(s.rs.poly_back);
     f.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
     f.GlobalDepthOffsetEnableWireframe = s.rs.flags & abi::kPipeRsOffsetLine;
