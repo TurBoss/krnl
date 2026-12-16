@@ -20,7 +20,7 @@ uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     r.width = w, r.height = h;
-    if (fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_is_float(fmt)) {
+    if (fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_is_float(fmt) || fmt_is_int(fmt)) {
         r.flags = abi::kGemFlagTexture, r.fmt = static_cast<uint32_t>(fmt), r.levels = r.depth = 1u;
         r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     } else {
@@ -105,7 +105,7 @@ GLenum rb_base(GLenum f) {
     case GL_LUMINANCE16F_ARB: case GL_LUMINANCE32F_ARB: case GL_LUMINANCE_ALPHA16F_ARB: case GL_LUMINANCE_ALPHA32F_ARB:
     case GL_INTENSITY16F_ARB: case GL_INTENSITY32F_ARB: case GL_R16F: case GL_R32F: case GL_RG16F: case GL_RG32F:
     case GL_DEPTH_COMPONENT32F: case GL_DEPTH32F_STENCIL8: return base_internal_format(static_cast<GLint>(f));
-    default: return GL_NONE;
+    default: return int_base(f);
     }
 }
 
@@ -379,7 +379,7 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
             if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
         v.colors[i] = h, v.bases[i] = im.base;
         v.fmts[i] = im.fmt;
-        v.any_float |= h && fmt_is_float(im.fmt), v.any_srgb |= h && im.fmt == kSrgbFmt;
+        v.any_float |= h && fmt_is_float(im.fmt), v.any_srgb |= h && im.fmt == kSrgbFmt, v.any_int |= h && fmt_is_int(im.fmt);
         if (h) v.ncolors = i + 1u;
         if (!v.color) v.color = h, v.color_base = im.base, v.color_fmt = im.fmt;
     }
@@ -782,7 +782,8 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     case GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE: *params = depth; return;
     case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE: *params = stencil; return;
     case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
-        *params = static_cast<GLint>(depth == 32 || fmt_is_float(cfmt) ? GL_FLOAT : base != GL_NONE || depth ? GL_UNSIGNED_NORMALIZED
+        *params = static_cast<GLint>(depth == 32 || fmt_is_float(cfmt) ? GL_FLOAT : fmt_is_sint(cfmt) ? GL_INT
+                                     : fmt_is_int(cfmt) ? GL_UNSIGNED_INT : base != GL_NONE || depth ? GL_UNSIGNED_NORMALIZED
                                                                                      : GL_UNSIGNED_INT);
         return;
     case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: *params = static_cast<GLint>(cfmt == kSrgbFmt ? GL_SRGB : GL_LINEAR); return;
@@ -918,6 +919,14 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     const bool zd = (mask & GL_DEPTH_BUFFER_BIT) && rd && active_has_depth(g);
     const bool zst = (mask & GL_STENCIL_BUFFER_BIT) && rs && active_has_stencil(g);
     if ((zd || zst) && read_zs_fmt(g) != active_zs_fmt(g)) return set_err(GL_INVALID_OPERATION);
+    // Integer buffers copy to integer buffers of their signedness, unfiltered (GL 3.0 section 4.3.3)
+    const abi::PipeFmt rf = g.read_fbo ? g.rfb.color_fmt : kColorFmt;
+    if ((mask & GL_COLOR_BUFFER_BIT) && fb_read_color(g)) {
+        if (fmt_is_int(rf) && filter == GL_LINEAR) return set_err(GL_INVALID_OPERATION);
+        for (uint32_t i = 0; i < (g.bound_fbo ? g.dfb.ncolors : 1u); ++i)
+            if ((!g.bound_fbo || g.dfb.colors[i]) && !fmt_class_ok(rf, g.bound_fbo ? g.dfb.fmts[i] : kColorFmt))
+                return set_err(GL_INVALID_OPERATION);
+    }
     if (!g.glsl) {
         if (mask) set_err(GL_INVALID_OPERATION);
         return;
@@ -945,7 +954,7 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     // sRGB buffers decode and encode while GL_FRAMEBUFFER_SRGB is on, else their stored values are blitted
     const bool conv = misc_cap_on<GL_FRAMEBUFFER_SRGB>();
     auto view = [&](abi::PipeFmt f) { return conv ? f : raw_fmt(f); };
-    const abi::PipeFmt sf = view(g.read_fbo ? g.rfb.color_fmt : kColorFmt);
+    const abi::PipeFmt sf = view(rf);
     const uint32_t rc = fb_read_color(g);
     uint32_t dcs[kMaxDrawBuffers] = {};
     const uint32_t nd = g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, dcs);
@@ -965,6 +974,13 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
 // Texel of a texture image of the given base format into a client pixel. Components the base format lacks read as 0,
 // alpha as 1 (GL 2.1 table 6.1)
 static void pack_tex_texel(GLenum base, abi::PipeFmt fmt, const uint32_t* p, GLenum format, GLenum type, uint8_t* o) {
+    if (fmt_is_int(fmt)) {
+        int64_t c[4];
+        int_load(fmt, p, c);
+        if (base == GL_LUMINANCE_ALPHA || base == GL_LUMINANCE || base == GL_INTENSITY) c[1] = c[2] = 0;
+        if (base == GL_INTENSITY) c[3] = 1;
+        return px_pack_int(format, type, c, o);
+    }
     float v[4];
     color_load(fmt, p, v);
     if (base == GL_LUMINANCE || base == GL_INTENSITY) v[1] = v[2] = 0.0f, v[3] = 1.0f;
@@ -1015,7 +1031,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     uint32_t w, h, d = 1u, stored = 0u;
     if (!tp || !g.shm_buf) return;
     if (const GlCompImage* ci = comp_find(*tp, static_cast<uint32_t>(level), face)) {
-        if (format == GL_DEPTH_COMPONENT || format == GL_DEPTH_STENCIL) return set_err(GL_INVALID_OPERATION);
+        if (depth_base(format) || int_pixels(format)) return set_err(GL_INVALID_OPERATION);
         return read_comp_image(*ci, format, type, pixels);
     }
     // Images kept apart from the mip chain read from their own texture
@@ -1024,7 +1040,8 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
         return;
     GlTexture& t = *tp;
     // GL_DEPTH_STENCIL reads need stencil in the image (EXT_packed_depth_stencil)
-    if (depth_base(format) != depth_base(t.base_fmt) || (format == GL_DEPTH_STENCIL && t.base_fmt != format))
+    if (depth_base(format) != depth_base(t.base_fmt) || (format == GL_DEPTH_STENCIL && t.base_fmt != format) ||
+        int_pixels(format) != fmt_is_int(image_fmt(t.base_fmt, t.ifmt)))
         return set_err(GL_INVALID_OPERATION);
     const uint32_t slices = stored ? d : tex_slices(t, t.depth, static_cast<uint32_t>(level));
     const void* p = pixels;

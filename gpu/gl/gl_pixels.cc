@@ -12,7 +12,7 @@ namespace glint {
 namespace {
 
 uint32_t format_comps(GLenum format) {
-    switch (format) {
+    switch (integer_ok() ? plain_format(format) : format) {
     case GL_RED: case GL_GREEN: case GL_BLUE: case GL_ALPHA: case GL_LUMINANCE: case GL_DEPTH_COMPONENT:
     case GL_INTENSITY: case GL_STENCIL_INDEX:
         return 1;
@@ -160,6 +160,9 @@ GLenum px_error(GLenum format, GLenum type) {
     // Packed depth/stencil pixels have types of their own (EXT_packed_depth_stencil, ARB_depth_buffer_float)
     const bool ds_type = ds_bytes(type) == 4u || (ds_bytes(type) && depth_float());
     if (format == GL_DEPTH_STENCIL) return ds_type ? GL_NO_ERROR : GL_INVALID_ENUM;
+    // Integer components come from integer types alone (EXT_texture_integer, section 3.6.4)
+    if (int_pixels(format))
+        return integer_ok() && type >= GL_BYTE && type <= GL_UNSIGNED_INT ? GL_NO_ERROR : GL_INVALID_ENUM;
     if (ds_type) return format_comps(format) ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
     if (!format_comps(format) || (!packed(type) && !type_bytes(type))) return GL_INVALID_ENUM;
     return px_valid(format, type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
@@ -403,7 +406,7 @@ GLenum base_internal_format(GLint f) {
     case GL_BGRA:
         return GL_RGBA;
     default:
-        return GL_NONE;
+        return int_base(static_cast<GLenum>(f));
     }
 }
 
@@ -446,6 +449,7 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
         return srgb_ok() ? kSrgbFmt : kColorFmt;
     default: break;
     }
+    if (const abi::PipeFmt f = int_fmt(ifmt); f != abi::PipeFmt::kNone) return f;
     if (!color_float()) return kColorFmt;
     switch (ifmt) {
     case GL_RGBA16F: case GL_RGB16F: case GL_ALPHA16F_ARB: case GL_INTENSITY16F_ARB: case GL_LUMINANCE16F_ARB:
@@ -611,6 +615,7 @@ void index_rgba(uint32_t i, float rgba[4]) {
 } // namespace
 
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store) {
+    if (integer_ok() && int_pixels(format)) return set_err(GL_INVALID_OPERATION); // GL 3.0 section 3.7.4
     GlContext& g = ctx();
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
     const bool both = format == GL_DEPTH_STENCIL; // EXT_packed_depth_stencil

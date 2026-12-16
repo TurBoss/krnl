@@ -1457,7 +1457,8 @@ void emit_fragment_ops(bool raw = false) {
             return blend_factor(f);
         };
         hdr(w, GpuCmdOp::kPipeSetBlend, 10);
-        w[1] = rt, w[2] = bl.en && !logic && !raw, w[3] = factor(bl.src_rgb), w[4] = factor(bl.dst_rgb);
+        const bool ints = g.bound_fbo && fmt_is_int(g.dfb.fmts[rt]);
+        w[1] = rt, w[2] = bl.en && !logic && !raw && !ints, w[3] = factor(bl.src_rgb), w[4] = factor(bl.dst_rgb);
         w[5] = blend_eq(bl.eq), w[6] = factor(bl.src_a), w[7] = factor(bl.dst_a);
         w[8] = blend_eq(bl.eq_alpha), w[9] = g.color_mask_all ? bl.mask & (alpha ? 0xfu : 0x7u) : 0u;
         emit(rt ? kKeyBlend1 + rt - 1u : key_of(GpuCmdOp::kPipeSetBlend), w, 10);
@@ -1680,7 +1681,8 @@ void emit_textures(const ProgObj& p) {
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
             w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE ? sm->compare_func - GL_NEVER : abi::kPipeNone;
             const bool border_float = fmt_is_float(t->pipe_fmt);
-            for (int c = 0; c < 4; ++c) w[14 + c] = fbits(border_float ? sm->border[c] : sat(sm->border[c]));
+            for (int c = 0; c < 4; ++c)
+                w[14 + c] = fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
             emit(kKeySamp + s * kMaxUnits + i, w, 18);
         }
     }
@@ -2382,14 +2384,14 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || (g.bound_fbo && g.dfb.any_srgb) || ff_pipe_tex_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
 namespace {
 
 uint32_t ff_alpha_code(const GlContext& g) {
-    if (!g.alpha_test) return 0u;
+    if (!g.alpha_test || (g.bound_fbo && fmt_is_int(g.dfb.fmts[0]))) return 0u; // not with integer colours
     switch (g.alpha_func) {
     case GL_NEVER:    return 1u;
     case GL_LESS:     return 2u;
@@ -3595,6 +3597,9 @@ bool glsl_tex_base_ready(GlTexture& t) {
 
 bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
     if (!glsl_tex_base_ready(t)) return false;
+    // Integer texels do not filter (EXT_texture_integer, section 3.8.10)
+    if (fmt_is_int(t.pipe_fmt) && (s.mag_filter != GL_NEAREST || (s.min_filter != GL_NEAREST && s.min_filter != GL_NEAREST_MIPMAP_NEAREST)))
+        return false;
     if (s.min_filter == GL_NEAREST || s.min_filter == GL_LINEAR) return true;
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     if (t.max_level < static_cast<int32_t>(base)) return false;
@@ -3723,7 +3728,8 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
-                        if (fmt_is_float(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
+                        if (fmt_is_int(zf)) px_texels_int(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
+                        else if (fmt_is_float(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
                         else px_texels(format, type, row, nc, t.base_fmt, false, buf + r * nc);
                         continue;
                     }
@@ -4069,6 +4075,37 @@ void glsl_tex_gen_mips(GlTexture& t) {
         }
 }
 
+// Clears draw buffer i alone, the window's buffers for 0: bound as the only target with its colour mask
+void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
+    GlContext& g = ctx();
+    uint32_t color[kMaxDrawBuffers] = {};
+    const uint32_t n = draw_targets(color);
+    emit_fragment_ops();
+    if (g.bound_fbo && (i >= n || !color[i])) return;
+    const abi::PipeFmt fmt = g.bound_fbo ? g.dfb.fmts[i] : kColorFmt;
+    uint32_t w[10];
+    if (g.bound_fbo && n > 1u) {
+        const bool raw = fmt == kSrgbFmt && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
+        hdr(w, GpuCmdOp::kPipeSetTargets, raw ? 9 : 8);
+        w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = color[i], w[6] = w[7] = 0u, w[8] = static_cast<uint32_t>(raw_fmt(fmt));
+        emit(key_of(GpuCmdOp::kPipeSetTargets), w, raw ? 9u : 8u);
+        const GLenum base = g.dfb.bases[i];
+        const bool alpha = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA;
+        hdr(w, GpuCmdOp::kPipeSetBlend, 10);
+        w[1] = w[2] = 0u, w[3] = w[4] = w[6] = w[7] = static_cast<uint32_t>(abi::PipeBlendFactor::kOne);
+        w[5] = w[8] = static_cast<uint32_t>(abi::PipeBlendEq::kAdd), w[9] = g.color_mask_all ? g.blend[i].mask & (alpha ? 0xfu : 0x7u) : 0u;
+        emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
+    }
+    hdr(w, GpuCmdOp::kPipeClear, 8);
+    w[1] = abi::kPipeClearColor, w[6] = w[7] = 0u;
+    for (int c = 0; c < 4; ++c) {
+        float f;
+        __builtin_memcpy(&f, &v[c], 4);
+        w[2 + c] = fmt_is_int(fmt) || fmt_is_float(fmt) ? v[c] : fbits(sat(f));
+    }
+    push_words(w, 8);
+}
+
 bool glsl_clear(GLbitfield mask, bool force) {
     GlContext& g = ctx();
     uint32_t color[kMaxDrawBuffers];
@@ -4076,7 +4113,16 @@ bool glsl_clear(GLbitfield mask, bool force) {
                     g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
-    const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g);
+    bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g);
+    if (clr_c && draw_int(g)) { // each buffer to the value of its type
+        for (uint32_t i = 0; i < g.dfb.ncolors; ++i) {
+            uint32_t v[4];
+            for (int c = 0; c < 4; ++c) v[c] = fmt_is_int(g.dfb.fmts[i]) ? g.clear_int[c] : fbits(g.clear_color[c]);
+            glsl_clear_color(i, v);
+        }
+        emit_fragment_ops(), emit_depth_stencil(true);
+        clr_c = false;
+    }
     const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u && g.depth_write && active_has_depth(g);
     const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u && active_zs_24s8(g) && active_has_stencil(g) &&
                        g.stencil_writemask != 0u;
@@ -4123,8 +4169,13 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_SHADER_COMPILER: *params = GL_TRUE; return true;
     case GL_NUM_SHADER_BINARY_FORMATS: *params = 0; return true;
     case GL_SHADER_BINARY_FORMATS: return true;
-    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: *params = GL_RGBA; return true;
-    case GL_IMPLEMENTATION_COLOR_READ_TYPE: *params = GL_UNSIGNED_BYTE; return true;
+    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: case GL_IMPLEMENTATION_COLOR_READ_TYPE: {
+        const abi::PipeFmt f = g.read_fbo ? g.rfb.color_fmt : kColorFmt;
+        GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
+        if (fmt_is_int(f)) copy_transfer(f, format, type);
+        *params = static_cast<GLint>(pname == GL_IMPLEMENTATION_COLOR_READ_FORMAT ? format : type);
+        return true;
+    }
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
     case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
     default: return false;

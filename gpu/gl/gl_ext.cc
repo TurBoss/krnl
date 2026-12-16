@@ -9,7 +9,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray };
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray, kInteger };
 
 struct Ext {
     const char* name;
@@ -85,6 +85,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_texture_compression_s3tc", kGlsl},
     {"GL_EXT_texture_array", kTexArray},
     {"GL_EXT_texture_cube_map", kCube},
+    {"GL_EXT_texture_integer", kInteger},
     {"GL_EXT_texture_lod_bias", kGlsl},
     {"GL_EXT_texture_rectangle", kGlsl},
     {"GL_EXT_texture_sRGB", kSrgb},
@@ -111,6 +112,7 @@ bool has(Need n) {
     case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
     case kDepthFloat: return f & abi::kPipeFeatDepthFloat;
     case kPackedFloat: return packed_float_ok();
+    case kInteger: return integer_ok();
     case kTexArray: return max_tex_layers() != 0u;
     case kSrgb: return f & abi::kPipeFeatSrgb;
     case kColorFloat: return (f & abi::kPipeFeatTexFloat) && (f & abi::kPipeFeatRtFloat);

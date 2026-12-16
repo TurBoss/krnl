@@ -1400,6 +1400,7 @@ void glClearColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf a) {
     if (begin_reject()) return;
     float* cc = ctx().clear_color;
     cc[0] = r, cc[1] = g_c, cc[2] = b, cc[3] = a;
+    for (int i = 0; i < 4; ++i) ctx().clear_int[i] = int_bits(cc[i]);
     ctx().clear_rgb = (static_cast<uint32_t>(clamp_u8(r)) << 16) |
                       (static_cast<uint32_t>(clamp_u8(g_c)) << 8) |
                       static_cast<uint32_t>(clamp_u8(b));
@@ -1927,7 +1928,7 @@ void glPushAttrib(GLbitfield mask) {
     s.alpha_func = g.alpha_func; s.alpha_ref = g.alpha_ref;
     for (int i = 0; i < 3; ++i) s.clamp_color[i] = g.clamp_color[i];
     for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) s.draw_bufs[i] = g.draw_bufs[i];
-    for (int i = 0; i < 4; ++i) { s.blend_color[i] = g.blend_color[i]; s.clear_color[i] = g.clear_color[i]; }
+    for (int i = 0; i < 4; ++i) { s.blend_color[i] = g.blend_color[i]; s.clear_color[i] = g.clear_color[i]; s.clear_int[i] = g.clear_int[i]; }
     s.logic_op = g.logic_op;
     s.clear_rgb = g.clear_rgb;
     for (int i = 0; i < 4; ++i) s.clear_accum[i] = g.clear_accum[i];
@@ -2032,7 +2033,7 @@ void glPopAttrib() {
         g.clamp_color[1] = s.clamp_color[1], g.clamp_color[2] = s.clamp_color[2];
         for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) g.draw_bufs[i] = s.draw_bufs[i];
         fb_color_write();
-        for (int i = 0; i < 4; ++i) { g.blend_color[i] = s.blend_color[i]; g.clear_color[i] = s.clear_color[i]; }
+        for (int i = 0; i < 4; ++i) { g.blend_color[i] = s.blend_color[i]; g.clear_color[i] = s.clear_color[i]; g.clear_int[i] = s.clear_int[i]; }
         g.logic_op = s.logic_op;
         g.clear_rgb = s.clear_rgb;
         g.alpha_dirty = true;
@@ -2348,6 +2349,9 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_CLAMP_VERTEX_COLOR: case GL_CLAMP_FRAGMENT_COLOR: case GL_CLAMP_READ_COLOR:
         return p[0] = static_cast<float>(g.clamp_color[pname - GL_CLAMP_VERTEX_COLOR]), 1;
     case GL_RGBA_FLOAT_MODE_ARB: return p[0] = draw_float(g) ? 1.0f : 0.0f, 1;
+    case GL_RGBA_INTEGER_MODE_EXT:
+        if (!integer_ok()) return 0;
+        return p[0] = draw_int(g) ? 1.0f : 0.0f, 1;
     case GL_RGBA_SIGNED_COMPONENTS_EXT: {
         if (!packed_float_ok()) return 0;
         const bool sgn = g.bound_fbo && g.dfb.colors[0] && fmt_is_float(g.dfb.fmts[0]) && g.dfb.fmts[0] != abi::PipeFmt::kR11G11B10Float;
@@ -2857,14 +2861,21 @@ void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
     if (params && get_tex_gen(coord, pname, v, n))
         for (uint32_t i = 0; i < n; ++i) params[i] = v[i];
 }
+// Integer images copy from integer buffers of their signedness, others from neither (GL 3.0 section 3.8.2)
+static bool read_class_ok(abi::PipeFmt f) {
+    const GlContext& g = ctx();
+    if (!fb_read_ok()) return false;
+    return fmt_class_ok(f, g.read_fbo ? g.rfb.color_fmt : kColorFmt) || (set_err(GL_INVALID_OPERATION), false);
+}
+
 // Pixel format a copied image is specified with: depth images copy the depth (and stencil) buffer, which the
 // read framebuffer must have (GL 2.1 section 3.8.2)
 static bool copy_image_format(GLenum internalformat, GLenum& format, GLenum& type) {
     const GLenum b = base_internal_format(static_cast<GLint>(internalformat));
-    format = depth_base(b) ? b : GL_RGBA;
-    const bool flt = b == GL_DEPTH_COMPONENT || fmt_is_float(color_fmt(internalformat));
-    type = b == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : flt ? GL_FLOAT : GL_UNSIGNED_BYTE;
-    if (depth_base(b) && !read_has_depth(ctx())) return set_err(GL_INVALID_OPERATION), false;
+    copy_transfer(color_fmt(internalformat), format, type);
+    if (!depth_base(b)) return read_class_ok(color_fmt(internalformat));
+    format = b, type = b == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : GL_FLOAT;
+    if (!read_has_depth(ctx())) return set_err(GL_INVALID_OPERATION), false;
     return true;
 }
 
@@ -2949,7 +2960,8 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     const abi::PipeFmt fmt = color_fmt(ifmt);
     GLint bits[4];
     color_fmt_bits(fmt, bits);
-    const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
+    const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : fmt_is_sint(fmt) ? GL_INT : fmt_is_int(fmt) ? GL_UNSIGNED_INT
+                                           : GL_UNSIGNED_NORMALIZED);
     switch (pname) {
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
@@ -3132,13 +3144,13 @@ void glPixelTransferf(GLenum pname, GLfloat v) {
 
 namespace {
 bool swizzle_ok(GLenum s) { return (s >= GL_RED && s <= GL_ALPHA) || s == GL_ZERO || s == GL_ONE; }
-GlTexture* param_tex(GLenum target) {
+} // namespace
+GlTexture* glint::param_tex(GLenum target) {
     const uint32_t k = tex_tgt(target);
     if (k == kTgtCount) { set_err(GL_INVALID_ENUM); return nullptr; }
     GlContext& g = ctx();
     return ensure_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
 }
-} // namespace
 
 // Texture parameters (GL 2.1 table 3.19); enum values arrive converted to float.
 void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
@@ -3971,12 +3983,13 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
         (border && (width < 2 || (k != kTgt1D && k != kTgt1DArray && height < 2) || (k == kTgt3D && depth < 2))))
         return set_err(GL_INVALID_VALUE), false;
     // Depth and depth/stencil data go into either depth base format (like Mesa's texture_formats_agree)
-    if (depth_base(base) != depth_base(format) || ((k == kTgt3D || k == kTgtCube) && depth_base(base)))
+    if (depth_base(base) != depth_base(format) || ((k == kTgt3D || k == kTgtCube) && depth_base(base)) ||
+        int_pixels(format) != fmt_is_int(color_fmt(static_cast<GLenum>(internalformat))))
         return set_err(GL_INVALID_OPERATION), false;
     const int64_t lim = max ? int64_t{max >> level} + 2 * border : 0;
     // Images above the texture memory budget are too large, like Mesa's max_texture_mb (gallium default 1024)
     const uint64_t faces = k == kTgtCube ? kCubeFaces : 1u;
-    const uint32_t texel = fmt_words(ds_fmt(static_cast<GLenum>(internalformat))) * 4u;
+    const uint32_t texel = fmt_words(image_fmt(base, static_cast<GLenum>(internalformat))) * 4u;
     const uint64_t bytes = uint64_t(width) * uint64_t(height) * uint64_t(depth) * texel * faces;
     const bool sized = bytes <= uint64_t{kMaxTextureMbytes} << 20;
     // Layers of array textures have a limit of their own, the same on every level (EXT_texture_array)
@@ -4122,9 +4135,9 @@ static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yo
     if (level < 0 || level > 15) return;
     GlContext& g = ctx();
     const uint32_t btex = g.tex_units[g.active_tex_unit].bound[tex_tgt(target)];
-    if (!g.ready || !pixels || width <= 0 || height <= 0) return;
     GlTexture* texp = find_tex(g, btex);
-    if (!texp) return;
+    if (!texp || !sub_format_ok(*texp, format, type)) return;
+    if (!g.ready || !pixels || width <= 0 || height <= 0) return;
     GlTexture& tex = *texp;
     if (tex.immutable && static_cast<uint32_t>(level) >= tex.storage_levels) return set_err(GL_INVALID_OPERATION);
     if (tex.gem_handle == 0u || xoffset < 0 || yoffset < 0) return;
@@ -4225,7 +4238,7 @@ static void tex_sub_image_pipe2d(uint32_t k, uint32_t face, GLint level, GLint x
                                  GLsizei height, GLenum format, GLenum type, const void* pixels) {
     if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
     GlTexture* tp = pipe2d_sub_args(k, face, level, xoffset, yoffset, width, height);
-    if (!tp || !pixels || !width || !height) return;
+    if (!tp || !sub_format_ok(*tp, format, type) || !pixels || !width || !height) return;
     if (comp_find(*tp, static_cast<uint32_t>(level), face))
         return comp_tex_sub_image(*tp, k, face, static_cast<uint32_t>(level), xoffset, yoffset, 0, width, height, 1, format,
                                   type, pixels);
@@ -4354,7 +4367,7 @@ static void tex_sub_image_slices(uint32_t k, GLint level, GLint x, GLint y, GLin
     if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
     if (const GLenum e = px_error(format, type)) return set_err(e);
     GlTexture* t = slice_sub_args(k, level, x, y, z, w, h, d);
-    if (!t || !pixels || !w || !h || !d) return;
+    if (!t || !sub_format_ok(*t, format, type) || !pixels || !w || !h || !d) return;
     if (comp_find(*t, static_cast<uint32_t>(level), kCubeFaces))
         return comp_tex_sub_image(*t, k, kCubeFaces, static_cast<uint32_t>(level), x, y, z, w, h, d, format, type, pixels);
     flush_tris();
@@ -4425,6 +4438,7 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     }
     // Depth images copy the depth buffer, packed depth/stencil images the stencil too
     const bool depth = depth_base(t.base_fmt);
+    if (!depth && !read_class_ok(t.pipe_fmt)) return;
     const uint32_t src = depth ? (read_has_depth(g) ? fb_read_zs(g) : 0u) : fb_read_color(g);
     if (!src) return set_err(GL_INVALID_OPERATION);
     // Whole texels of one depth format copy fastest; the stencil of depth textures has no meaning
@@ -5693,6 +5707,7 @@ void glGenerateMipmap(GLenum target) {
     GlContext& g = ctx();
     if (!g.ready) return;
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[tex_tgt(target)]);
+    if (tp && fmt_is_int(color_fmt(tp->ifmt))) return set_err(GL_INVALID_OPERATION); // does not filter, as in Mesa
     // Cube maps: per face, from a cube complete base level (ARB_framebuffer_object)
     if (target == GL_TEXTURE_CUBE_MAP) {
         if (!tp || !(tp->pipe_defined & 1u)) return set_err(GL_INVALID_OPERATION);
@@ -5797,6 +5812,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
     tex_resolve(*tp);
     if (depth_base(tp->base_fmt)) return copy_depth_12(*tp, static_cast<uint32_t>(level), xoffset, yoffset, x, y,
                                                        width, height);
+    if (!read_class_ok(color_fmt(tp->ifmt))) return;
 
     // Level 0 copies stay on the GPU: the read framebuffer rect goes straight into the texture BO.
     const uint32_t fb_w = fb_read_width(g), fb_h = fb_read_height(g);
@@ -5844,8 +5860,9 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
         return;
     }
 
-    const GLenum type = fmt_is_float(color_fmt(tp->ifmt)) ? GL_FLOAT : GL_UNSIGNED_BYTE;
-    const size_t nbytes = static_cast<size_t>(width) * static_cast<size_t>(height) * px_bytes(GL_RGBA, type);
+    GLenum format, type;
+    copy_transfer(color_fmt(tp->ifmt), format, type);
+    const size_t nbytes = static_cast<size_t>(width) * static_cast<size_t>(height) * px_bytes(format, type);
     auto* tmp = static_cast<uint8_t*>(usr::malloc(nbytes));
     if (!tmp) { set_err(GL_OUT_OF_MEMORY); return; }
 
@@ -5853,19 +5870,19 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
     const uint32_t pa = g.pack_align, pr = g.pack_row_len, px = g.pack_skip_px, py = g.pack_skip_rows;
     const GLenum clamp = g.clamp_color[2]; // glReadPixels alone clamps
     g.pack_align = 1u; g.pack_row_len = 0u; g.pack_skip_px = 0u; g.pack_skip_rows = 0u; g.clamp_color[2] = GL_FALSE;
-    read_pixels(x, y, width, height, GL_RGBA, type, tmp);
+    read_pixels(x, y, width, height, format, type, tmp);
     g.clamp_color[2] = clamp; g.pack_align = pa; g.pack_row_len = pr; g.pack_skip_px = px; g.pack_skip_rows = py;
 
     if (level <= 4) {
         upload_tex_subrect(tp->gem_handle, static_cast<uint32_t>(level), tp->tex_fmt, tp->base_fmt,
                            static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
                            static_cast<uint32_t>(width), static_cast<uint32_t>(height),
-                           GL_RGBA, type, tmp, false);
+                           format, type, tmp, false);
     }
     glsl_tex_image(*tp, static_cast<uint32_t>(level), static_cast<uint32_t>(xoffset),
                    static_cast<uint32_t>(yoffset), static_cast<uint32_t>(width),
                    static_cast<uint32_t>(height), static_cast<uint32_t>(width),
-                   GL_RGBA, type, tmp, false, false);
+                   format, type, tmp, false, false);
     usr::free(tmp);
     if (level == 0 && tp->auto_mips) tex_gen_mips(*tp);
     tex_changed(*tp);
@@ -5970,7 +5987,8 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const bool has_d = g.read_fbo ? g.rfb.depth : zs != 0u;
     const bool has_s = g.read_fbo ? g.rfb.stencil && g.rfb.zs_24s8 : zs != 0u && g.z_is_24s8;
     if ((depth && !has_d) || (stencil && !has_s)) return set_err(GL_INVALID_OPERATION);
-    if (!depth && !stencil && !fb_read_color(g)) return set_err(GL_INVALID_OPERATION);
+    if (!depth && !stencil && (!fb_read_color(g) || int_pixels(format) != (g.read_fbo && fmt_is_int(g.rfb.color_fmt))))
+        return set_err(GL_INVALID_OPERATION);
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     if (!pixels || width == 0 || height == 0 || !g.ready || g.shm_buf == nullptr) return;
     flush_tris();
@@ -6024,6 +6042,14 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
             }
             for (uint32_t c = 0; c < tile.w; ++c) {
                 float v[4];
+                if (fmt_is_int(zf)) {
+                    int64_t n[4];
+                    int_load(zf, srow + size_t{c} * words, n);
+                    if (base_lum(base)) n[1] = n[2] = 0;
+                    if (!has_alpha) n[3] = 1;
+                    px_pack_int(format, type, n, drow + c * bpp);
+                    continue;
+                }
                 if (depth || stencil) {
                     const DsTexel t = ds_load(zf, srow + size_t{c} * words);
                     if (packed_ds) {
@@ -6195,6 +6221,20 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glCallList),
         GL_PROC(glClear),
         GL_PROC(glClearColor),
+        GL_PROC(glClearColorIiEXT),
+        GL_PROC(glClearColorIuiEXT),
+        GL_PROC(glClearBufferiv),
+        GL_PROC(glClearBufferuiv),
+        GL_PROC(glClearBufferfv),
+        GL_PROC(glClearBufferfi),
+        GL_PROC(glTexParameterIiv),
+        GL_PROC(glTexParameterIuiv),
+        GL_PROC(glGetTexParameterIiv),
+        GL_PROC(glGetTexParameterIuiv),
+        GL_PROC_ALIAS(glTexParameterIivEXT, glTexParameterIiv),
+        GL_PROC_ALIAS(glTexParameterIuivEXT, glTexParameterIuiv),
+        GL_PROC_ALIAS(glGetTexParameterIivEXT, glGetTexParameterIiv),
+        GL_PROC_ALIAS(glGetTexParameterIuivEXT, glGetTexParameterIuiv),
         GL_PROC(glClearDepth),
         GL_PROC(glClearDepthf),
         GL_PROC(glClearStencil),

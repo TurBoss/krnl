@@ -1058,6 +1058,68 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_DRAW_FRAMEBUFFER                   0x8CA9
 #define GL_READ_FRAMEBUFFER_BINDING           0x8CAA
 #define GL_RENDERBUFFER_SAMPLES               0x8CAB
+
+// GL_EXT_texture_integer and the integer formats of GL_ARB_texture_rg
+#define GL_RGBA32UI                               0x8D70
+#define GL_RGB32UI                                0x8D71
+#define GL_ALPHA32UI_EXT                          0x8D72
+#define GL_INTENSITY32UI_EXT                      0x8D73
+#define GL_LUMINANCE32UI_EXT                      0x8D74
+#define GL_LUMINANCE_ALPHA32UI_EXT                0x8D75
+#define GL_RGBA16UI                               0x8D76
+#define GL_RGB16UI                                0x8D77
+#define GL_ALPHA16UI_EXT                          0x8D78
+#define GL_INTENSITY16UI_EXT                      0x8D79
+#define GL_LUMINANCE16UI_EXT                      0x8D7A
+#define GL_LUMINANCE_ALPHA16UI_EXT                0x8D7B
+#define GL_RGBA8UI                                0x8D7C
+#define GL_RGB8UI                                 0x8D7D
+#define GL_ALPHA8UI_EXT                           0x8D7E
+#define GL_INTENSITY8UI_EXT                       0x8D7F
+#define GL_LUMINANCE8UI_EXT                       0x8D80
+#define GL_LUMINANCE_ALPHA8UI_EXT                 0x8D81
+#define GL_RGBA32I                                0x8D82
+#define GL_RGB32I                                 0x8D83
+#define GL_ALPHA32I_EXT                           0x8D84
+#define GL_INTENSITY32I_EXT                       0x8D85
+#define GL_LUMINANCE32I_EXT                       0x8D86
+#define GL_LUMINANCE_ALPHA32I_EXT                 0x8D87
+#define GL_RGBA16I                                0x8D88
+#define GL_RGB16I                                 0x8D89
+#define GL_ALPHA16I_EXT                           0x8D8A
+#define GL_INTENSITY16I_EXT                       0x8D8B
+#define GL_LUMINANCE16I_EXT                       0x8D8C
+#define GL_LUMINANCE_ALPHA16I_EXT                 0x8D8D
+#define GL_RGBA8I                                 0x8D8E
+#define GL_RGB8I                                  0x8D8F
+#define GL_ALPHA8I_EXT                            0x8D90
+#define GL_INTENSITY8I_EXT                        0x8D91
+#define GL_LUMINANCE8I_EXT                        0x8D92
+#define GL_LUMINANCE_ALPHA8I_EXT                  0x8D93
+#define GL_R8I                                    0x8231
+#define GL_R8UI                                   0x8232
+#define GL_R16I                                   0x8233
+#define GL_R16UI                                  0x8234
+#define GL_R32I                                   0x8235
+#define GL_R32UI                                  0x8236
+#define GL_RG8I                                   0x8237
+#define GL_RG8UI                                  0x8238
+#define GL_RG16I                                  0x8239
+#define GL_RG16UI                                 0x823A
+#define GL_RG32I                                  0x823B
+#define GL_RG32UI                                 0x823C
+#define GL_RED_INTEGER                            0x8D94
+#define GL_GREEN_INTEGER                          0x8D95
+#define GL_BLUE_INTEGER                           0x8D96
+#define GL_ALPHA_INTEGER                          0x8D97
+#define GL_RGB_INTEGER                            0x8D98
+#define GL_RGBA_INTEGER                           0x8D99
+#define GL_BGR_INTEGER                            0x8D9A
+#define GL_BGRA_INTEGER                           0x8D9B
+#define GL_LUMINANCE_INTEGER_EXT                  0x8D9C
+#define GL_LUMINANCE_ALPHA_INTEGER_EXT            0x8D9D
+#define GL_RG_INTEGER                             0x8228
+#define GL_RGBA_INTEGER_MODE_EXT                  0x8D9E
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8CD0
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8CD1
 #define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL 0x8CD2
@@ -1145,6 +1207,16 @@ void glGetSamplerParameteriv(GLuint sampler, GLenum pname, GLint* params);
 void glGetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat* params);
 void glGetSamplerParameterIiv(GLuint sampler, GLenum pname, GLint* params);
 void glGetSamplerParameterIuiv(GLuint sampler, GLenum pname, GLuint* params);
+void glClearColorIiEXT(GLint red, GLint green, GLint blue, GLint alpha);
+void glClearColorIuiEXT(GLuint red, GLuint green, GLuint blue, GLuint alpha);
+void glTexParameterIiv(GLenum target, GLenum pname, const GLint* params);
+void glTexParameterIuiv(GLenum target, GLenum pname, const GLuint* params);
+void glGetTexParameterIiv(GLenum target, GLenum pname, GLint* params);
+void glGetTexParameterIuiv(GLenum target, GLenum pname, GLuint* params);
+void glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* value);
+void glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint* value);
+void glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value);
+void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil);
 void glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width);
 void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);
 void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);

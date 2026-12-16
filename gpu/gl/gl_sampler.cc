@@ -62,13 +62,18 @@ void sampler_set(GLuint name, GLenum pname, const float* v) {
 template <typename T> void sampler_set_raw(GLuint name, GLenum pname, const T* v) {
     float f[4] = {};
     for (uint32_t i = 0; v && i < sampler_values(pname); ++i) f[i] = static_cast<float>(v[i]);
+    const ErrScope err;
     sampler_set(name, pname, v ? f : nullptr);
+    if (GlSampler* s = v && pname == GL_TEXTURE_BORDER_COLOR && err.ok() ? find_sampler(name) : nullptr)
+        __builtin_memcpy(s->border_int, v, 16);
 }
 
 template <typename T> void sampler_get(GLuint name, GLenum pname, T* out, bool norm) {
     GlSampler* s;
     if (!sampler_call(name, pname, out, s)) return;
     float v[4];
+    if (!norm && sizeof(T) == 4u && T(0.5f) == T(0) && pname == GL_TEXTURE_BORDER_COLOR)
+        return void(__builtin_memcpy(out, s->border_int, 16));
     const uint32_t n = sampling_get(*s, pname, v);
     for (uint32_t i = 0; i < n; ++i)
         out[i] = norm && pname == GL_TEXTURE_BORDER_COLOR ? static_cast<T>(static_cast<double>(v[i]) * 2147483647.0)
@@ -101,8 +106,9 @@ void tex_storage(uint32_t k, bool proxy, GLsizei levels, GLenum ifmt, GLsizei w,
     while (k != kTgtRect && top >> full) ++full;
     if (levels > full) return set_err(GL_INVALID_OPERATION);
     const GLenum base = base_internal_format(static_cast<GLint>(ifmt));
-    const GLenum format = depth_base(base) ? base : GL_RGBA;
-    const GLenum type = base == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : GL_UNSIGNED_BYTE;
+    GLenum format, type;
+    copy_transfer(color_fmt(ifmt), format, type);
+    if (depth_base(base)) format = base, type = base == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : GL_UNSIGNED_BYTE;
     const GLint f = static_cast<GLint>(ifmt);
     if (!tex_image_args(k, proxy, 0, f, w, h, d, 0, format, type) || proxy || !g.ready) return;
     const uint32_t unpack = g.bound_unpack_buf; // images without data, not from a pixel buffer
@@ -152,6 +158,7 @@ bool sampling_set(GlSampling& s, GLenum pname, const float* v, bool rect, bool& 
     case GL_TEXTURE_MAG_FILTER:   if ((ok = e == GL_NEAREST || e == GL_LINEAR)) s.mag_filter = e; return true;
     case GL_TEXTURE_BORDER_COLOR:
         for (int i = 0; i < 4; ++i) s.border[i] = v[i]; // clamped when sampled with fixed-point images
+        for (int i = 0; i < 4; ++i) s.border_int[i] = int_bits(v[i]);
         return true;
     case GL_TEXTURE_MIN_LOD:      s.min_lod = v[0]; return true;
     case GL_TEXTURE_MAX_LOD:      s.max_lod = v[0]; return true;

@@ -162,6 +162,7 @@ struct GlProxy {
 struct GlSampling {
     GLenum wrap_s, wrap_t, wrap_r, min_filter, mag_filter, compare_mode, compare_func, srgb_decode;
     float  border[4], min_lod, max_lod, lod_bias;
+    uint32_t border_int[4]; // for integer images
 };
 inline void init_sampling(GlSampling& s) {
     s = GlSampling{};
@@ -368,6 +369,7 @@ struct GlFbView {
     abi::PipeFmt color_fmt;                      // of the first colour buffer
     bool     any_srgb;                           // a colour buffer is sRGB encoded
     bool     any_float;                          // a colour buffer has floating-point components
+    bool     any_int;                            // a colour buffer has integer components
     uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
     GLenum   bases[kMaxDrawBuffers];
     abi::PipeFmt fmts[kMaxDrawBuffers];
@@ -439,6 +441,7 @@ struct SavedAttrib {
     GLenum alpha_func, draw_bufs[kMaxDrawBuffers], logic_op;
     GLenum clamp_color[3]; // the vertex mode belongs to GL_LIGHTING_BIT
     float alpha_ref, blend_color[4], clear_color[4];
+    uint32_t clear_int[4];
     uint32_t clear_rgb;
     float clear_accum[4]; // GL_ACCUM_BUFFER_BIT
     // GL_DEPTH_BUFFER_BIT
@@ -563,6 +566,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  clear_rgb;
     GLenum    clamp_color[3]; // GL_CLAMP_VERTEX_COLOR, _FRAGMENT_COLOR, _READ_COLOR
     float     clear_color[4], clear_depth;
+    uint32_t  clear_int[4]; // glClearColorI*EXT, for integer buffers
     uint16_t  clear_z16;
     bool      depth_test, depth_write, cull_en;
     bool      scissor_en, alpha_test;
@@ -1094,6 +1098,7 @@ inline abi::PipeFmt window_zs_fmt(const GlContext& g) {
 inline abi::PipeFmt active_zs_fmt(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_fmt : window_zs_fmt(g); }
 inline abi::PipeFmt read_zs_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.zs_fmt : window_zs_fmt(g); }
 // Colour clamping (GL 3.0 sections 2.14.6, 3.8, 4.3.2): GL_FIXED_ONLY clamps while all colour buffers are fixed point
+inline bool draw_int(const GlContext& g) { return g.bound_fbo && g.dfb.any_int; }
 inline bool draw_float(const GlContext& g) { return g.bound_fbo && g.dfb.any_float; }
 inline bool clamp_on(GLenum mode, bool any_float) { return mode == GL_TRUE || (mode == GL_FIXED_ONLY && !any_float); }
 inline bool vertex_clamp(const GlContext& g) { return clamp_on(g.clamp_color[0], draw_float(g)); }
@@ -1344,9 +1349,19 @@ inline bool fmt_is_float(abi::PipeFmt f) {
     return f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kR32G32B32A32Float ||
            f == abi::PipeFmt::kR11G11B10Float || f == abi::PipeFmt::kR9G9B9E5Float;
 }
+inline bool fmt_is_sint(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kR8G8B8A8Sint || f == abi::PipeFmt::kR16G16B16A16Sint || f == abi::PipeFmt::kR32G32B32A32Sint;
+}
+inline bool fmt_is_int(abi::PipeFmt f) {
+    return fmt_is_sint(f) || f == abi::PipeFmt::kR8G8B8A8Uint || f == abi::PipeFmt::kR16G16B16A16Uint || f == abi::PipeFmt::kR32G32B32A32Uint;
+}
 inline uint32_t fmt_words(abi::PipeFmt f) {
-    return f == abi::PipeFmt::kR32G32B32A32Float ? 4u
-         : f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kZ32FloatS8X24Uint ? 2u : 1u;
+    switch (f) {
+    case abi::PipeFmt::kR32G32B32A32Float: case abi::PipeFmt::kR32G32B32A32Uint: case abi::PipeFmt::kR32G32B32A32Sint: return 4u;
+    case abi::PipeFmt::kR16G16B16A16Float: case abi::PipeFmt::kR16G16B16A16Uint: case abi::PipeFmt::kR16G16B16A16Sint:
+    case abi::PipeFmt::kZ32FloatS8X24Uint: return 2u;
+    default: return 1u;
+    }
 }
 void color_load(abi::PipeFmt f, const uint32_t* p, float v[4]);
 void color_store(abi::PipeFmt f, uint32_t* p, const float v[4]);
@@ -1368,6 +1383,25 @@ void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenu
 // As px_texels into texels of a floating-point storage format
 void px_texels_float(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, abi::PipeFmt fmt, uint32_t* out);
 uint32_t px_index(GLenum type, const void* src);
+// Float to integer state: toward zero, within the range of int
+inline uint32_t int_bits(float f) {
+    return static_cast<uint32_t>(f >= 2147483648.0f ? 0x7fffffff : f > -2147483648.0f ? static_cast<int32_t>(f) : f == f ? -0x7fffffff - 1 : 0);
+}
+// Integer images (gl_integer.cc), stored as RGBA of 8, 16 or 32 bits
+bool integer_ok();                // GL_EXT_texture_integer
+abi::PipeFmt int_fmt(GLenum ifmt); // storage, kNone unless an integer internal format
+GLenum int_base(GLenum ifmt);      // base format, GL_NONE unless an integer internal format
+GLenum plain_format(GLenum format); // pixel format without _INTEGER
+inline bool int_pixels(GLenum format) { return plain_format(format) != format; }
+void int_load(abi::PipeFmt f, const uint32_t* p, int64_t v[4]);
+void px_texels_int(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, abi::PipeFmt fmt, uint32_t* out);
+void px_pack_int(GLenum format, GLenum type, const int64_t v[4], void* dst);
+// Pixel format and type that hold the texels of a colour format
+void copy_transfer(abi::PipeFmt fmt, GLenum& format, GLenum& type);
+bool fmt_class_ok(abi::PipeFmt a, abi::PipeFmt b); // both signed, both unsigned integers or neither
+bool sub_format_ok(const GlTexture& t, GLenum format, GLenum type); // sub-image pixels fit the texture, sets the error
+GlTexture* param_tex(GLenum target); // bound texture of a glTexParameter target
+void glsl_clear_color(uint32_t i, const uint32_t v[4]); // draw buffer i to values of its type, float unless integer
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store);
 
 // Window-space rectangles of glDrawPixels, glCopyPixels and glBitmap; texels are A8R8G8B8 words, depth as
