@@ -478,9 +478,11 @@ int32_t buf_copy(fb::FbDev* dev, uint32_t pid, uint32_t dh, uint32_t doff, uint3
     return 0;
 }
 
-// One row between texels and buffer bytes; an aspect of Z24S8 moves 3 depth bytes (fourth zeroed) or the stencil byte.
+// One row between texels of tb bytes and buffer bytes; an aspect of Z24S8 moves 3 depth bytes (fourth zeroed) or the
+// stencil byte, of Z32F S8X24 the depth word or the stencil byte.
 void tex_row_copy(volatile uint8_t* tp, volatile uint8_t* bp, uint64_t row, uint32_t w, uint32_t aspect, bool zs,
-                  bool to_buf) {
+                  uint32_t tb, bool to_buf) {
+    const uint32_t zbytes = tb == 8 ? 4 : 3, sbyte = tb == 8 ? 4 : 3;
     if (!aspect || !zs) {
         for (uint64_t i = 0; i < row; ++i) {
             if (to_buf) bp[i] = tp[i];
@@ -489,16 +491,16 @@ void tex_row_copy(volatile uint8_t* tp, volatile uint8_t* bp, uint64_t row, uint
         return;
     }
     for (uint32_t i = 0; i < w; ++i) {
-        volatile uint8_t* t = tp + i * 4u;
+        volatile uint8_t* t = tp + i * tb;
         if (aspect == abi::kPipeCopyStencil) {
-            if (to_buf) bp[i] = t[3];
-            else t[3] = bp[i];
+            if (to_buf) bp[i] = t[sbyte];
+            else t[sbyte] = bp[i];
         } else {
-            for (uint32_t k = 0; k < 3; ++k) {
+            for (uint32_t k = 0; k < zbytes; ++k) {
                 if (to_buf) bp[i * 4u + k] = t[k];
                 else t[k] = bp[i * 4u + k];
             }
-            if (to_buf) bp[i * 4u + 3] = 0;
+            if (to_buf && zbytes == 3) bp[i * 4u + 3] = 0;
         }
     }
 }
@@ -527,13 +529,13 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     } else if (level) {
         return abi::kErrInval;
     }
-    const bool zs = fmt == PipeFmt::kZ24UnormS8Uint;
+    const bool zs = pipe::fmt_has_stencil(fmt);
     if ((aspect && fi.kind != pipe::kDepth) || (aspect == abi::kPipeCopyStencil && !zs)) return abi::kErrInval;
     const uint32_t bw = fi.compressed ? 4 : 1;
     if (uint64_t{x} + w > lw || uint64_t{y} + h > lh || uint64_t{layer} + layers > slices || x % bw || y % bw ||
         (w % bw && x + w != lw) || (h % bw && y + h != lh))
         return abi::kErrInval;
-    const uint32_t tb = aspect == abi::kPipeCopyStencil ? 1u : fi.bytes;
+    const uint32_t tb = aspect == abi::kPipeCopyStencil ? 1u : aspect == abi::kPipeCopyDepth && zs ? 4u : fi.bytes;
     const uint64_t row = uint64_t{(w + bw - 1) / bw} * tb, rows = (h + bw - 1) / bw;
     if (row_bytes < row || (layers > 1 && layer_bytes < row_bytes * rows)) return abi::kErrInval;
     const uint64_t span = uint64_t{layers - 1} * layer_bytes + (rows - 1) * row_bytes + row;
@@ -553,7 +555,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
             if (read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
             for (uint64_t r = 0; r < rows; ++r)
                 tex_row_copy(packed.data() + r * trow, bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes, row, w,
-                             aspect, zs, to_buf);
+                             aspect, zs, fi.bytes, to_buf);
             if (!to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
         }
         return 0;
@@ -566,7 +568,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         for (uint64_t r = 0; r < rows; ++r) {
             volatile uint8_t* tp = tv.cpu + tbase + (y / bw + r) * pitch + uint64_t{x / bw} * fi.bytes;
             volatile uint8_t* bp = bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes;
-            tex_row_copy(tp, bp, row, w, aspect, zs, to_buf);
+            tex_row_copy(tp, bp, row, w, aspect, zs, fi.bytes, to_buf);
         }
     }
     return 0;

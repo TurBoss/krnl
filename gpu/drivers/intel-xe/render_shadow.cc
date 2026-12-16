@@ -44,13 +44,17 @@ bool aspect(P::PipeFmt f, ShadowKind kind, Aspect& o) {
         return o.view != kNoSurfaceFormat;
     }
     if (kind == ShadowKind::kStencil) {
-        if (f != P::PipeFmt::kZ24UnormS8Uint) return false;
+        if (!P::fmt_has_stencil(f)) return false;
         o.bytes = 1, o.view = fmt_uint_alias(1), o.linear = kRgba8Uint, o.mask = 0x8, o.channel = 3;
+        if (f == P::PipeFmt::kZ32FloatS8X24Uint) o.linear = fmt_uint_alias(8), o.mask = 0x2, o.channel = 1;
         return true;
     }
     switch (f) {
     case P::PipeFmt::kZ16Unorm: o.hw = 5, o.bytes = 2, o.view = o.linear = fmt_uint_alias(2); return true; // D16_UNORM
     case P::PipeFmt::kZ32Float: o.hw = 1, o.bytes = 4, o.view = o.linear = fmt_uint_alias(4); return true; // D32_FLOAT
+    case P::PipeFmt::kZ32FloatS8X24Uint: // D32_FLOAT
+        o.hw = 1, o.bytes = 4, o.view = fmt_uint_alias(4), o.linear = fmt_uint_alias(8), o.mask = 0x1;
+        return true;
     case P::PipeFmt::kZ24UnormS8Uint: // D24_UNORM_X8_UINT
         o.hw = 3, o.bytes = 4, o.view = o.linear = kRgba8Uint, o.mask = 0x7;
         return true;
@@ -292,7 +296,7 @@ Mem driver_alloc(Device& d, uint64_t bytes) {
     }
 }
 
-bool has_stencil(const P::Surface& zs) { return zs.fmt == P::PipeFmt::kZ24UnormS8Uint; }
+bool has_stencil(const P::Surface& zs) { return P::fmt_has_stencil(zs.fmt); }
 
 bool depth_supported(Device& d, const P::Surface& zs) {
     Aspect a;
@@ -384,7 +388,7 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
         uint32_t c[4] = {};
         if (zs.fmt == P::PipeFmt::kZ16Unorm) {
             c[0] = gpu::sw::unorm(zc, 65535);
-        } else if (zs.fmt == P::PipeFmt::kZ32Float) {
+        } else if (zs.fmt != P::PipeFmt::kZ24UnormS8Uint) {
             __builtin_memcpy(&c[0], &zc, 4);
         } else {
             const uint32_t v = gpu::sw::unorm24(zc);

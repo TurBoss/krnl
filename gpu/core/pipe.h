@@ -27,6 +27,7 @@ struct FmtInfo {
 enum : uint8_t { kUnorm, kSnorm, kUint, kSint, kFloat, kUscaled, kSscaled, kDepth };
 const FmtInfo& fmt_info(PipeFmt f);
 bool fmt_is_texture(PipeFmt f); // usable as texture / render target
+bool fmt_has_stencil(abi::PipeFmt f);
 bool fmt_is_integer(PipeFmt f); // unnormalized integer components
 bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
 

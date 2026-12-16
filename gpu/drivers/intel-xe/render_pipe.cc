@@ -44,7 +44,8 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
-                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
+                 abi::kPipeFeatDepthFloat;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
@@ -402,7 +403,7 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     const P::Surface& z = st.zs;
     if (!z.valid() || !(c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil))) return true;
     const bool cd = (c.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
-    const uint8_t sm = (c.mask & abi::kPipeClearStencil) && z.fmt == P::PipeFmt::kZ24UnormS8Uint
+    const uint8_t sm = (c.mask & abi::kPipeClearStencil) && has_stencil(z)
                            ? (nomask ? 0xff : st.ds.front.writemask)
                            : 0;
     const P::Rect r = clear_rect(st, z.width, z.height);

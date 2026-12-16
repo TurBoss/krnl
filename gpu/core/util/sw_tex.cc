@@ -233,7 +233,7 @@ bool select_fns(PipeFmt f, FmtFns& o) {
 #define SW_TEX_FMT(x)                                                                                                  \
     case PipeFmt::x: o = fns<PipeFmt::x>(); return true;
         SW_COLOR_FORMATS(SW_TEX_FMT)
-        SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kBc1Unorm)
+        SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kZ32FloatS8X24Uint) SW_TEX_FMT(kBc1Unorm)
         SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm)
 #undef SW_TEX_FMT
     default: return false;
@@ -474,7 +474,8 @@ void tex_sample(void* stage, const TexReq& q) {
         const float qd = q.op == Op::kTxp ? f(s0.v[3][l]) : 1.0f;
         for (uint32_t k = 0; k < 3; ++k) c[l][k] = k < ti.dims ? f(s0.v[k][l]) / qd : 0.0f;
         ref[l] = ti.ref != kNo ? f(s0.v[ti.ref][l]) / (ti.ref == 3 ? 1.0f : qd) : 0.0f;
-        if (u.compare && pipe::fmt_info(u.tex.fmt).kind == pipe::kDepth && u.tex.fmt != PipeFmt::kZ32Float)
+        if (u.compare && pipe::fmt_info(u.tex.fmt).kind == pipe::kDepth && u.tex.fmt != PipeFmt::kZ32Float &&
+            u.tex.fmt != PipeFmt::kZ32FloatS8X24Uint)
             ref[l] = fm::clamp(ref[l], 0.0f, 1.0f);
         float lf = ti.layer != kNo ? f(s0.v[ti.layer][l]) : 0.0f;
         lf = fm::floor(fm::clamp(lf, 0.0f, 16777216.0f) + 0.5f);

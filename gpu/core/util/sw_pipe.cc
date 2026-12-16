@@ -157,6 +157,7 @@ inline uint32_t stencil_op(PipeStencilOp op, uint32_t s, uint32_t ref) {
 }
 
 template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* const px[4], const float z[4], uint32_t mask, bool front) {
+    constexpr bool kFloatS8 = Z == PipeFmt::kZ32FloatS8X24Uint, kFloat = Z == PipeFmt::kZ32Float || kFloatS8;
     const pipe::Stencil& sf = ds.face[front ? 0 : 1];
     uint32_t pass = 0;
     for (uint32_t l = 0; l < 4; ++l) {
@@ -171,6 +172,7 @@ template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* const px[4], const 
             zi = unorm24(z[l]), zs = word & 0xffffffu, sv = word >> 24;
         } else {
             zf = z[l], zsf = ldf(p);
+            if constexpr (kFloatS8) sv = p[4];
         }
         bool ok = true;
         uint32_t nsv = sv;
@@ -179,7 +181,7 @@ template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* const px[4], const 
         }
         if (ok && ds.test) {
             bool zp;
-            if constexpr (Z == PipeFmt::kZ32Float) zp = cmp(ds.zfunc, zf, zsf);
+            if constexpr (kFloat) zp = cmp(ds.zfunc, zf, zsf);
             else zp = cmp(ds.zfunc, zi, zs);
             if (!zp) {
                 if (ds.stencil) nsv = stencil_op(sf.zfail, sv, sf.ref);
@@ -196,6 +198,7 @@ template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* const px[4], const 
             if (nw != word) st32(p, nw);
         } else {
             if (wz) stf(p, zf);
+            if constexpr (kFloatS8) p[4] = static_cast<uint8_t>((sv & ~uint32_t{sf.writemask}) | (nsv & sf.writemask));
         }
         if (ok) pass |= 1u << l;
     }
@@ -333,6 +336,7 @@ DsFn select_ds(PipeFmt fmt) {
     case PipeFmt::kZ16Unorm: return ds_quad<PipeFmt::kZ16Unorm>;
     case PipeFmt::kZ24UnormS8Uint: return ds_quad<PipeFmt::kZ24UnormS8Uint>;
     case PipeFmt::kZ32Float: return ds_quad<PipeFmt::kZ32Float>;
+    case PipeFmt::kZ32FloatS8X24Uint: return ds_quad<PipeFmt::kZ32FloatS8X24Uint>;
     default: return nullptr;
     }
 }
@@ -559,7 +563,7 @@ bool Ctx::setup_targets() {
             fbw = w < fbw ? w : fbw, fbh = h < fbh ? h : fbh;
             ds.base = mem_at(vram, s.zs.mem.vram), ds.pitch = s.zs.pitch, ds.bpp = bpp, ds.fmt = s.zs.fmt;
             ds.test = s.ds.depth_test, ds.write = s.ds.depth_write, ds.zfunc = s.ds.depth_func;
-            ds.stencil = s.ds.stencil && s.zs.fmt == PipeFmt::kZ24UnormS8Uint;
+            ds.stencil = s.ds.stencil && pipe::fmt_has_stencil(s.zs.fmt);
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
             ds.quad = select_ds(s.zs.fmt);
             ds_on = ds.test || ds.stencil;
@@ -567,7 +571,7 @@ bool Ctx::setup_targets() {
             zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
         }
     }
-    if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float) zres = zres ? zres : 2.0f / 16777216.0f;
+    if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float && s.zs.fmt != PipeFmt::kZ32FloatS8X24Uint) zres = zres ? zres : 2.0f / 16777216.0f;
     return any && (nrt || ds_on || samples);
 }
 
@@ -1542,7 +1546,8 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
-                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
+                 abi::kPipeFeatDepthFloat;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = pipe::kMaxUnits, c.max_targets = pipe::kMaxTargets;
     c.max_attribs = pipe::kMaxAttribs, c.max_varyings = 32, c.max_cbuf_vec4s = 4096;
@@ -1717,7 +1722,9 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;
-    if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint && !zconv) {
+    const bool f32s8 = zs && dst.fmt == PipeFmt::kZ32FloatS8X24Uint && !zconv;
+    if (f32s8) {
+    } else if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint && !zconv) {
         if (!(b.mask & abi::kPipeBlitDepth)) keep |= 0xffffffu;
         if (!(b.mask & abi::kPipeBlitStencil)) keep |= 0xff000000u;
     } else if (zs && !(b.mask & abi::kPipeBlitDepth)) {
@@ -1751,6 +1758,9 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                 depth_store(dst.fmt, d, top + (bot - top) * fay);
             } else if (zconv) {
                 depth_store(dst.fmt, d, depth_load(src.fmt, s));
+            } else if (f32s8) {
+                if (b.mask & abi::kPipeBlitDepth) __builtin_memcpy(d, s, 4);
+                if (b.mask & abi::kPipeBlitStencil) __builtin_memcpy(d + 4, s + 4, 4);
             } else if (keep) {
                 st32(d, (ld32(d) & keep) | (ld32(s) & ~keep));
             } else if (raw) {
@@ -1804,14 +1814,15 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
     if ((clear.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) && select_ds(z.fmt) && surface_extent(z, vram_size, zb, w, h)) {
         const bool cd = (clear.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
         const uint8_t smask = (clear.mask & abi::kPipeClearStencil) ? (nomask ? 0xff : st.ds.front.writemask) : 0;
-        uint8_t px[4] = {}, wm[4] = {};
+        uint8_t px[8] = {}, wm[8] = {};
         const float d = fm::clamp(clear.depth, 0.0f, 1.0f);
         if (z.fmt == PipeFmt::kZ16Unorm) {
             st16(px, static_cast<uint16_t>(unorm(d, 65535)));
             wm[0] = wm[1] = cd ? 0xff : 0;
-        } else if (z.fmt == PipeFmt::kZ32Float) {
+        } else if (z.fmt == PipeFmt::kZ32Float || z.fmt == PipeFmt::kZ32FloatS8X24Uint) {
             stf(px, d);
             wm[0] = wm[1] = wm[2] = wm[3] = cd ? 0xff : 0;
+            if (zb == 8) px[4] = clear.stencil, wm[4] = smask, wm[5] = wm[6] = wm[7] = smask ? 0xff : 0;
         } else {
             st32(px, unorm24(d) | uint32_t{clear.stencil} << 24);
             wm[0] = wm[1] = wm[2] = cd ? 0xff : 0, wm[3] = smask;
