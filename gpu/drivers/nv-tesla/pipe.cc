@@ -2830,6 +2830,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     // Mesa nv50: 1024 output vertices and components in all, 15 input and 16 output vec4s per vertex
     c.max_gs_vertices = S::kMaxGsVertices, c.max_gs_vec4s = kGpOutputComponents / 4;
     c.max_gs_inputs = 15, c.max_gs_outputs = 16;
+    c.max_aniso = 16; // TSC MAX_ANISOTROPY up to 16 (make_tsc, Mesa nv50 PIPE_CAPF_MAX_TEXTURE_ANISOTROPY)
     c.max_xfb_components = 64; // STRMOUT_ADDRESS NUM_ATTRIBS (Mesa nv50 MAX_STREAM_OUTPUT_INTERLEAVED_COMPONENTS)
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
