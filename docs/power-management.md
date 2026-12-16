@@ -111,7 +111,9 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
 
 ### Limits
 
-- Nothing of `_CPC` and `_PSS` has run on real hardware yet.
+- `_CPC` with autonomous selection through a PCC channel has run on a Zen 2 (see Measurements). `_PSS`, K8 stepping and `_CPC` with
+  the governor have not run on real hardware yet.
+- Processors with a string as `_UID` are not matched with their local APIC, so they have no speed control. Idle states still work.
 - PCC subspace types 3 to 5 and functional fixed hardware other than the allowed MSRs are refused, also on ARM.
 - 64-bit kernels without HPET use the cycle counter as the clock. `_PSS` is not used there on CPUs whose counter follows the speed.
 - K8 with an I/O port in `_PCT`, and tables with more than one K8 state below 1600 MHz, are refused.
@@ -129,7 +131,7 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
   routes, `_PPC` changed with a `Notify`, and a PCC channel without a platform, after which `_PSS` is used. QEMU has no P-state MSRs.
 - aarch64 in QEMU with `idle-states` added to its device tree (`-dtb`). QEMU does not power CPUs down, so the resume
   path was tested by turning CPUs off and on again at its entry.
-- MWAIT states beyond `C1`, HWP and CPPC have not run on real hardware yet.
+- HWP and the CPPC registers have not run on real hardware yet.
 
 ## Measurements
 
@@ -149,3 +151,14 @@ reads them adds wakeups of its own.
 
 Before these changes, with 2 CPUs (KVM), idle at the text shell for 22 s: 893 wakeups with autonomous `_CPC`, where the
 driver has no timeout, 1087 with `_PSS` and the governor, and 2622 with an ordinary timeout in its place.
+
+Zen 2 with 32 CPUs (the DG1 machine), one boot, `_CPC` through PCC, autonomous. The clock comes from a chain of dependent additions
+over about 0.2 s, in MHz:
+
+| Preference | 1 busy task | 32 busy tasks (average) |
+| --- | --- | --- |
+| performance | 4541 to 4571 | 4174 |
+| balanced | 4131 to 4136 | 4124 |
+| powersave | 3864 to 3865 | 3854 |
+
+Idle for 20 s it had 73 wakeups per second over all CPUs, which were busy for 0.21 % of the time of one CPU.

@@ -2896,6 +2896,37 @@ void test_gs_prims() {
     free_gs_draw(g);
 }
 
+// 32 invocations with a strip of 32 vertices each, emitted in a loop
+void test_gs_rows() {
+    g_test = "geometry-rows";
+    GsDraw g = make_gs_draw();
+    VkPipelineLayout layout = empty_layout();
+    VkShaderModule m[3] = {MODULE(kSpv_gs_adj_vert), MODULE(kSpv_gs_rows_geom), MODULE(kSpv_gs_color_frag)};
+    PipeDesc pd;
+    pd.vs = m[0], pd.gs = m[1], pd.fs = m[2], pd.layout = layout, pd.rp = g.rp, pd.topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    VkPipeline p = make_pipeline(pd);
+    const Vtx v{0, 0, 1, 1, 1, 1};
+    memcpy(G.vb.map, &v, sizeof(v));
+    gs_begin(g, p);
+    vkCmdDraw(C.cmd, 1, 1, 0, 0);
+    Rgba px[W * H];
+    gs_end(g, px);
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            const Rgba& c = px[y * W + x];
+            const int green = static_cast<int>((2 * x + 1) * 255 / 64), off = c.g - green;
+            bad += x < 30 ? c.r != y * 8 || c.b != 255 || off < -1 || off > 1 : c.r || c.g || c.b;
+        }
+    char msg[48];
+    snprintf(msg, sizeof(msg), "%u pixels wrong", bad);
+    check(!bad, msg);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    for (VkShaderModule x : m) vkDestroyShaderModule(C.dev, x, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    free_gs_draw(g);
+}
+
 // Four invocations draw to layers 1 to 4 of an image, then a second subpass reads them as a layered input attachment
 void test_gs_layers() {
     g_test = "geometry-layers";
@@ -2983,6 +3014,7 @@ void test_geometry() {
     if (!C.features.geometryShader) return;
     test_gs_quads();
     test_gs_prims();
+    test_gs_rows();
     test_gs_layers();
 }
 
