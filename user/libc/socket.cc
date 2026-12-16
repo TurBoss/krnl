@@ -18,7 +18,7 @@
 #include "internal.h"
 
 struct krnl_libc::Sock {
-    bool udp, nonblock, connecting;
+    bool udp, connecting;
     uint32_t id; // of the TCP conversation
     enum : uint8_t { kIdle, kListening, kOpen } state; // what fd refers to: a TCP clone, listen or data file
     int error;
@@ -59,7 +59,7 @@ int fail_status(int32_t status) {
     case abi::kErrBadFd: return fail(EBADF);
     case abi::kErrPerm: return fail(EACCES);
     case abi::kErrNoMem: return fail(ENOBUFS);
-    case abi::kErrAgain: return fail(EAGAIN);
+    case abi::kErrWouldBlock: return fail(EAGAIN);
     case abi::kErrReset: return fail(ECONNRESET);
     case abi::kErrExists: return fail(EADDRINUSE);
     case abi::kErrBusy: return fail(EISCONN);
@@ -100,17 +100,17 @@ void close_fd(int& fd) {
     fd = -1;
 }
 
-// One transfer through the shared buffer; the server answers when it is done.
-int32_t transfer(abi::OpCode op, int fd, size_t len) {
+// One transfer through the shared buffer; with `nonblock`, or on a non-blocking file, kErrWouldBlock instead of waiting.
+int32_t transfer(abi::OpCode op, int fd, size_t len, bool nonblock = false) {
     abi::Sqe q = usr::make_sqe(op, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(len), 0, 0);
-    q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+    q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply | (nonblock ? abi::kSqeFlagNonBlock : 0);
     q.aux[0] = t_shm;
-    return usr::ring_call(ring(), q);
+    return krnl_libc::file_call(q);
 }
 
-void pause(uint32_t round) {
-    const bool sleep = round >= 16;
-    usr::ring_call(ring(), usr::make_sqe(sleep ? abi::OpCode::kSleep : abi::OpCode::kYield, 0, 0, 0, sleep ? 10 : 0, 0));
+bool is_nonblock(int fd) {
+    const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
+    return status >= 0 && (static_cast<uint32_t>(status) & abi::kStatusNonBlock);
 }
 
 int open_leaf(const Sock& s, const char* leaf, int flags) {
@@ -121,27 +121,28 @@ int open_leaf(const Sock& s, const char* leaf, int flags) {
 
 // The socket's descriptor moves on to another file of its conversation.
 bool switch_to(const SockRef& s, const char* leaf, int flags, decltype(Sock::state) state) {
+    const bool nonblock = is_nonblock(s.fd);
     const int by = open_leaf(*s, leaf, flags);
     if (by < 0 || !krnl_libc::replace_fd(s.fd, by)) return fail(EMFILE), false;
+    if (nonblock) (void)krnl_libc::file_status(s.fd, abi::kStatusSet | abi::kStatusNonBlock);
     s->state = state;
     return true;
 }
 
-int32_t command(const Sock& s, const char* cmd) {
+int32_t command(const Sock& s, const char* cmd, bool nonblock = false) {
     int fd = open_leaf(s, "ctl", O_WRONLY);
     if (fd < 0 || !shm()) return abi::kErrNoMem;
     const size_t n = strlen(cmd);
     memcpy(t_buf, cmd, n);
-    int32_t r;
-    for (uint32_t i = 0; (r = transfer(abi::OpCode::kWrite, fd, n)) == abi::kErrAgain && !s.nonblock; ++i) pause(i);
+    const int32_t r = transfer(abi::OpCode::kWrite, fd, n, nonblock);
     close_fd(fd);
     return r;
 }
 
-bool read_leaf(const Sock& s, const char* leaf, char* text, size_t cap) {
+bool read_leaf(const Sock& s, const char* leaf, char* text, size_t cap, bool nonblock = false) {
     int fd = open_leaf(s, leaf, O_RDONLY);
     if (fd < 0 || !shm()) return false;
-    const int32_t n = transfer(abi::OpCode::kRead, fd, cap - 1);
+    const int32_t n = transfer(abi::OpCode::kRead, fd, cap - 1, nonblock);
     close_fd(fd);
     if (n <= 0) return false;
     memcpy(text, t_buf, static_cast<size_t>(n));
@@ -195,7 +196,7 @@ bool take(const struct sockaddr* addr, socklen_t len, sockaddr_in* a) {
 bool settled(Sock& s) {
     if (!s.connecting) return true;
     char text[32];
-    if (read_leaf(s, "ctl", text, sizeof(text)) && strncmp(text, "state=SYN_", 10) == 0) return false;
+    if (read_leaf(s, "ctl", text, sizeof(text), true) && strncmp(text, "state=SYN_", 10) == 0) return false;
     s.connecting = false;
     if (strncmp(text, "state=CLOSED", 12) == 0) s.error = ECONNREFUSED;
     return true;
@@ -208,15 +209,14 @@ int32_t send_record(const SockRef& s, const void* buf, size_t len, const sockadd
     memcpy(t_buf + 4, &to.sin_port, 2);
     memcpy(t_buf + 6, &n, 2);
     memcpy(t_buf + 8, buf, len);
-    int32_t r;
-    for (uint32_t i = 0; (r = transfer(abi::OpCode::kWrite, s.fd, len + 8)) == abi::kErrAgain; ++i) pause(i);
+    const int32_t r = transfer(abi::OpCode::kWrite, s.fd, len + 8);
     return r < 0 ? fail_status(r) : static_cast<int32_t>(len);
 }
 
-ssize_t receive_record(const SockRef& s, void* buf, size_t len, bool wait, sockaddr_in* from) {
-    for (uint32_t i = 0;; ++i) {
-        const int32_t r = transfer(abi::OpCode::kRead, s.fd, kShmSize);
-        if (r < 0 && r != abi::kErrAgain) return fail_status(r);
+ssize_t receive_record(const SockRef& s, void* buf, size_t len, bool nonblock, sockaddr_in* from) {
+    for (;;) {
+        const int32_t r = transfer(abi::OpCode::kRead, s.fd, kShmSize, nonblock);
+        if (r < 0) return fail_status(r);
         if (r >= 8) {
             memcpy(&from->sin_addr, t_buf, 4);
             memcpy(&from->sin_port, t_buf + 4, 2);
@@ -225,41 +225,13 @@ ssize_t receive_record(const SockRef& s, void* buf, size_t len, bool wait, socka
             memcpy(buf, t_buf + 8, n);
             return static_cast<ssize_t>(n);
         }
-        if (!wait) return fail(EAGAIN);
-        pause(i);
+        (void)krnl_libc::wait_ready(s.fd, abi::kPollIn);
     }
 }
-
-bool ready(int fd, abi::OpCode op) { return transfer(op, fd, 0) > 0; }
 
 }
 
 namespace krnl_libc {
-
-int sock_poll(int fd, int events) {
-    const SockRef s(fd);
-    if (!s || !shm()) return POLLNVAL;
-    if (s->udp) {
-        const int in = events & POLLIN && transfer(abi::OpCode::kRead, s.fd, 1) > 0 ? POLLIN : 0;
-        return in | (events & POLLOUT);
-    }
-    if (s->state == Sock::kListening) return events & POLLIN && ready(s.fd, abi::OpCode::kRead) ? POLLIN : 0;
-    if (!settled(*s)) return 0;
-    if (s->error) return (events & (POLLIN | POLLOUT)) | POLLHUP;
-    if (s->state != Sock::kOpen) return POLLHUP;
-    return (events & POLLIN && ready(s.fd, abi::OpCode::kRead) ? POLLIN : 0) | (events & POLLOUT && ready(s.fd, abi::OpCode::kWrite) ? POLLOUT : 0);
-}
-
-int sock_fcntl(int fd, int cmd, long arg) {
-    const SockRef s(fd);
-    if (!s) return -1;
-    if (cmd == F_GETFL) return O_RDWR | (s->nonblock ? O_NONBLOCK : 0);
-    if (cmd != F_SETFL) return 0;
-    s->nonblock = arg & O_NONBLOCK;
-    if (s->udp) return 0;
-    const int32_t r = command(*s, s->nonblock ? "nonblock" : "block");
-    return r < 0 ? fail_status(r) : 0;
-}
 
 void sock_release_buffer(bool unmap) {
     if (t_buf && unmap) usr::shm_unmap(ring(), t_shm);
@@ -321,12 +293,13 @@ int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
     const SockRef l(sockfd);
     if (!l) return -1;
     if (l->state != Sock::kListening || !shm()) return fail(EINVAL);
-    for (uint32_t i = 0;; ++i) {
+    for (;;) {
         const int32_t n = transfer(abi::OpCode::kRead, l.fd, 16);
         if (n > 0) break;
-        if (n < 0 && n != abi::kErrAgain) return fail_status(n);
-        if (l->nonblock) return fail(EAGAIN);
-        pause(i);
+        if (n < 0) return fail_status(n);
+        uint16_t events = 0; // nothing yet, or the socket does not listen any more
+        (void)krnl_libc::wait_ready(l.fd, abi::kPollIn, &events);
+        if (!(events & abi::kPollIn)) return fail(EINVAL);
     }
     const uint32_t id = static_cast<uint32_t>(atoi(t_buf));
     Sock* const s = new_sock();
@@ -354,12 +327,13 @@ int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
     char where[32], cmd[64];
     snprintf(cmd, sizeof(cmd), "connect %s", format(a, where, sizeof(where)));
     if (s->local.sin_port) snprintf(cmd + strlen(cmd), sizeof(cmd) - strlen(cmd), "!%u", static_cast<unsigned>(abi::be16_to_cpu(s->local.sin_port)));
-    const int32_t r = command(*s, cmd);
+    const bool nonblock = is_nonblock(s.fd);
+    const int32_t r = command(*s, cmd, nonblock);
     if (r < 0) return r == abi::kErrReset ? fail(ECONNREFUSED) : fail_status(r);
     s->peer = a;
     if (!switch_to(s, "data", O_RDWR, Sock::kOpen)) return -1;
-    s->connecting = s->nonblock;
-    return s->nonblock ? fail(EINPROGRESS) : 0;
+    s->connecting = nonblock;
+    return nonblock ? fail(EINPROGRESS) : 0;
 }
 
 ssize_t sendto(int sockfd, const void* buf, size_t len, int flags, const struct sockaddr* dest_addr, socklen_t addrlen) {
@@ -372,18 +346,12 @@ ssize_t sendto(int sockfd, const void* buf, size_t len, int flags, const struct 
         return to.sin_port ? send_record(s, buf, len, to) : fail(ENOTCONN);
     }
     if (s->state != Sock::kOpen) return fail(ENOTCONN);
-    const bool wait = !s->nonblock && !(flags & MSG_DONTWAIT);
     const auto* p = static_cast<const char*>(buf);
     size_t done = 0;
-    for (uint32_t i = 0; done < len;) {
-        if (!wait && !ready(s.fd, abi::OpCode::kWrite)) return done ? static_cast<ssize_t>(done) : fail(EAGAIN);
+    while (done < len) {
         const size_t n = len - done < kShmSize ? len - done : kShmSize;
         memcpy(t_buf, p + done, n);
-        const int32_t r = transfer(abi::OpCode::kWrite, s.fd, n);
-        if (r == abi::kErrAgain) {
-            pause(i++);
-            continue;
-        }
+        const int32_t r = transfer(abi::OpCode::kWrite, s.fd, n, flags & MSG_DONTWAIT);
         if (r < 0) return done ? static_cast<ssize_t>(done) : r == abi::kErrReset ? fail(EPIPE) : fail_status(r);
         done += static_cast<size_t>(r);
     }
@@ -397,28 +365,23 @@ ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags, struct sockaddr* 
     if (!s) return -1;
     if (flags & MSG_PEEK) return fail(EOPNOTSUPP);
     if (!shm()) return fail(ENOMEM);
-    const bool wait = !s->nonblock && !(flags & MSG_DONTWAIT);
+    const bool nonblock = flags & MSG_DONTWAIT;
     if (s->udp) {
         sockaddr_in from{};
         from.sin_family = AF_INET;
-        const ssize_t n = receive_record(s, buf, len, wait, &from);
+        const ssize_t n = receive_record(s, buf, len, nonblock, &from);
         if (n >= 0) give(from, src_addr, addrlen);
         return n;
     }
     if (s->state != Sock::kOpen) return fail(ENOTCONN);
     if (!len) return 0;
     const size_t want = len < kShmSize ? len : kShmSize;
-    for (uint32_t i = 0;; ++i) {
-        if (!wait && !ready(s.fd, abi::OpCode::kRead)) return fail(EAGAIN);
-        const int32_t r = transfer(abi::OpCode::kRead, s.fd, want);
-        if (r > 0) {
-            memcpy(buf, t_buf, static_cast<size_t>(r));
-            give(s->peer, src_addr, addrlen);
-            return r;
-        }
-        if (r != abi::kErrAgain) return r == 0 || r == abi::kErrReset ? 0 : fail_status(r); // the stream ended
-        pause(i < 8 ? i : 8); // the server has waited already
-    }
+    const int32_t r = transfer(abi::OpCode::kRead, s.fd, want, nonblock);
+    if (r < 0 && r != abi::kErrReset) return fail_status(r);
+    if (r <= 0) return 0; // the stream ended
+    memcpy(buf, t_buf, static_cast<size_t>(r));
+    give(s->peer, src_addr, addrlen);
+    return r;
 }
 
 ssize_t recv(int sockfd, void* buf, size_t len, int flags) { return recvfrom(sockfd, buf, len, flags, nullptr, nullptr); }
