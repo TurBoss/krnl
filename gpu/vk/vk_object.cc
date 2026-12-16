@@ -616,6 +616,7 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.entry = st.pName;
     opt.cube_arrays = device->features.imageCubeArray == VK_TRUE; // ImageCubeArray needs the feature enabled
     opt.tex_offsets = device->phys->inst->conn.pipe.features & abi::kPipeFeatTexOffset;
+    opt.layered_inputs = device->phys->inst->conn.pipe.features & abi::kPipeFeatGeometry;
     Vec<gpu::shader::SpecEntry> spec;
     if (const VkSpecializationInfo* si = st.pSpecializationInfo) {
         for (uint32_t i = 0; i < si->mapEntryCount; ++i)
@@ -651,13 +652,18 @@ abi::PipePrim map_prim(VkPrimitiveTopology t, bool& ok) {
     case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return abi::PipePrim::kTriangles;
     case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return abi::PipePrim::kTriangleStrip;
     case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return abi::PipePrim::kTriangleFan;
-    default: ok = false; return abi::PipePrim::kTriangles; // adjacency and patches need geometry/tessellation
+    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return abi::PipePrim::kLinesAdj;
+    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return abi::PipePrim::kLineStripAdj;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return abi::PipePrim::kTrianglesAdj;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return abi::PipePrim::kTriangleStripAdj;
+    default: ok = false; return abi::PipePrim::kTriangles; // patches need tessellation
     }
 }
 
 void pipeline_free(VkDevice device, Pipeline* p, const VkAllocationCallbacks* a) {
     if (!p) return;
     shader_destroy(*device, p->vs.id);
+    shader_destroy(*device, p->gs.id);
     shader_destroy(*device, p->fs.id);
     shader_destroy(*device, p->cs.id);
     destroy(a, p);
@@ -673,7 +679,9 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
         const VkPipelineShaderStageCreateInfo& st = ci.pStages[i];
         if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) r = compile_stage(device, cache, st, gpu::shader::Stage::kVertex, p->vs);
         else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) r = compile_stage(device, cache, st, gpu::shader::Stage::kFragment, p->fs);
-        else r = VK_ERROR_INITIALIZATION_FAILED; // geometry and tessellation features are not supported
+        else if (st.stage == VK_SHADER_STAGE_GEOMETRY_BIT && device->features.geometryShader)
+            r = compile_stage(device, cache, st, gpu::shader::Stage::kGeometry, p->gs);
+        else r = VK_ERROR_INITIALIZATION_FAILED; // the tessellation feature is not supported
     }
     if (r != VK_SUCCESS) return pipeline_free(device, p, a), r;
     if (const auto* vi = ci.pVertexInputState) {
@@ -681,6 +689,7 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
         copy_array(p->attribs, vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount);
     }
     p->prim = map_prim(ci.pInputAssemblyState->topology, p->prim_ok);
+    if (p->prim >= abi::PipePrim::kLinesAdj && !device->features.geometryShader) p->prim_ok = false;
     p->restart = ci.pInputAssemblyState->primitiveRestartEnable;
     if (ci.pDynamicState)
         for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount; ++i)

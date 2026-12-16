@@ -327,6 +327,13 @@ PipeFmt legacy_fmt(const BoView& v) {
     return v.bpp == 32 ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kNone;
 }
 
+// First layer and number of layers of a kPipeSetTargets layer word
+uint32_t layer_range(uint32_t& layer, uint32_t slices) {
+    const uint32_t n = layer == abi::kPipeAllLayers ? slices : layer >> 16 ? layer >> 16 : 1;
+    layer = layer == abi::kPipeAllLayers ? 0 : layer & 0xffff;
+    return n;
+}
+
 // Render or blit surface of one level and layer (array layer, cube face or 3D slice), seen as view unless kNone.
 bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, uint32_t level, uint32_t layer,
              pipe::Surface& s, PipeFmt view = PipeFmt::kNone) {
@@ -339,9 +346,9 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
         const bool is3d = t.target == abi::PipeTexTarget::k3D;
         const uint32_t w = t.width >> level ? t.width >> level : 1, h = t.height >> level ? t.height >> level : 1;
         const uint32_t slices = is3d ? (t.depth >> level ? t.depth >> level : 1) : t.depth;
-        const bool all = layer == abi::kPipeAllLayers;
-        if (all) layer = 0, s.layers = slices;
-        if (fi.compressed || level >= t.levels || layer >= slices) return false;
+        const uint32_t n = layer_range(layer, slices);
+        if (fi.compressed || level >= t.levels || layer >= slices || n > slices - layer) return false;
+        s.layers = n;
         s.fmt = t.fmt, s.width = w, s.height = h, s.target = t.target, s.level = level, s.layer = layer;
         s.samples = t.samples;
         if (hw_mode(dev) && t.driver_layout) {
@@ -358,7 +365,7 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
             if (!bo_mem(dev, v, at, s.layer_stride * (s.layers - 1u) + s.sample_stride * s.samples, s.mem)) return false;
         }
     } else {
-        if (level || (layer && layer != abi::kPipeAllLayers)) return false;
+        if (level || layer_range(layer, 1) != 1 || layer) return false;
         s.fmt = legacy_fmt(v), s.width = v.width, s.height = v.height, s.pitch = v.pitch;
         s.driver_zs = bo_driver_zs(dev, v);
         if (s.fmt == PipeFmt::kNone || !s.pitch || uint64_t{s.pitch} * s.height > v.size ||
@@ -893,7 +900,7 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     const bool views = abi::gpu_cmd_words(arg(0)) >= 23;
     if (!surface(dev, pid, arg(1), zs, arg(2), arg(3), ds, views ? static_cast<PipeFmt>(arg(21)) : PipeFmt::kNone) ||
         !surface(dev, pid, arg(4), zs, arg(5), arg(6), ss, views ? static_cast<PipeFmt>(arg(22)) : PipeFmt::kNone) ||
-        !rect_in(b.clip, ds))
+        !rect_in(b.clip, ds) || ds.layers != 1 || ss.layers != 1)
         return abi::kErrInval;
     if ((ds.samples > 1 || ss.samples > 1) && (!pipe::unscaled(b) || (ds.samples > 1 && ss.samples > 1 && ds.samples != ss.samples)))
         return abi::kErrInval;
@@ -1566,14 +1573,20 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         uint32_t layers = st.zs.layers;
         for (uint32_t i = 0; i < st.ncolor; ++i) layers = st.color[i].layers > layers ? st.color[i].layers : layers;
         if (layers == 1) return run_clear(dev, pc, c);
+        uint32_t count[pipe::kMaxTargets], zs_first = pc.zs_layer;
+        for (uint32_t i = 0; i < st.ncolor; ++i) count[i] = st.color[i].layers;
+        const uint32_t zs_count = st.zs.layers;
+        (void)layer_range(zs_first, 1);
         for (uint32_t l = 0; l < layers; ++l) {
             st.zs = {}, st.dirty |= pipe::kDirtyTargets;
             for (uint32_t i = 0; i < st.ncolor; ++i) {
+                uint32_t first = pc.color_layer[i];
+                (void)layer_range(first, 1);
                 st.color[i] = {};
-                if (pc.color_h[i] != kPipeNone)
-                    (void)surface(dev, pid, pc.color_h[i], false, pc.color_level[i], l, st.color[i], pc.color_fmt[i]);
+                if (pc.color_h[i] != kPipeNone && l < count[i])
+                    (void)surface(dev, pid, pc.color_h[i], false, pc.color_level[i], first + l, st.color[i], pc.color_fmt[i]);
             }
-            if (pc.zs_h != kPipeNone) (void)surface(dev, pid, pc.zs_h, true, pc.zs_level, l, st.zs);
+            if (pc.zs_h != kPipeNone && l < zs_count) (void)surface(dev, pid, pc.zs_h, true, pc.zs_level, zs_first + l, st.zs);
             if (const int32_t r = run_clear(dev, pc, c)) return r;
         }
         return 0;

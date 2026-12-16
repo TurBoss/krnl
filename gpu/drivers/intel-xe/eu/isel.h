@@ -156,6 +156,7 @@ private:
     // geom.cc
     const char* gs_prologue();
     const char* gs_plan();
+    Opnd gs_vertex(uint32_t v);
     void gs_read(Opnd handle, GsVertexIn& e);
     Opnd gs_input(const gpu::shader::Src& s, uint32_t comp);
     void gs_emit();

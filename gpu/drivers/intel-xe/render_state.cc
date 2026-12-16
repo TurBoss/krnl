@@ -1063,7 +1063,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             g.Enable = g.StatisticsEnable = g.IncludeVertexHandles = true, g.IncludePrimitiveID = gs->gs_prim_id;
             g.DispatchMode = T3DSTATE_GS::DISPATCH_MODE_SIMD8, g.MaximumNumberofThreads = kGsThreads - 1;
             g.DispatchGRFStartRegisterForURBData = gs->grf_start & 15, g.DispatchGRFStartRegisterForURBData54 = gs->grf_start >> 4;
-            g.ExpectedVertexCount = S::gs_prim_vertices(s.gs_in);
+            g.ExpectedVertexCount = S::gs_prim_vertices(s.gs_in), g.InstanceControl = gs->gs_invocations - 1;
             g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
             g.OutputVertexSize = (gs->vue_slots + 1) / 2 * 2 - 1;
             g.ControlDataFormat = s.gs_out == S::GsPrim::kPoints ? T3DSTATE_GS::SID : T3DSTATE_GS::CUT;

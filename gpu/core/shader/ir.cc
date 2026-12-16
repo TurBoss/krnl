@@ -38,7 +38,7 @@ uint32_t f2u(float f) {
 bool sem_ok(Stage st, bool out, Sem s) {
     if (st == Stage::kCompute) return !out && s >= Sem::kLocalId && s <= Sem::kLocalIndex;
     if (st == Stage::kVertex && !out) return s == Sem::kGeneric || s == Sem::kVertexId || s == Sem::kInstanceId;
-    if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || (out && s == Sem::kLayer))) return true;
+    if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || s == (out ? Sem::kLayer : Sem::kInvocationId))) return true;
     if (st == Stage::kVertex || st == Stage::kGeometry)
         return s == Sem::kGeneric || s == Sem::kPosition || s == Sem::kColor || s == Sem::kBackColor ||
                s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPointSize || s == Sem::kClipDist;
@@ -52,7 +52,7 @@ bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
     if (v.size() > kMaxIo) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kColor1 || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kInvocationId || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)
@@ -75,7 +75,7 @@ bool src_ok(const Module& m, const Src& s) {
     case File::kTemp: return s.index < m.temps && (s.rel == kNoRel || in_array(m, s.index));
     case File::kInput:
         if (s.index >= m.inputs.size()) return false;
-        if (m.stage != Stage::kGeometry || m.inputs[s.index].sem == Sem::kPrimitiveId) return s.rel == kNoRel && !s.buf;
+        if (m.stage != Stage::kGeometry || gs_prim_input(m.inputs[s.index].sem)) return s.rel == kNoRel && !s.buf;
         return s.buf < gs_prim_vertices(m.gs_in);
     case File::kOutput: return s.rel == kNoRel && s.index < m.outputs.size();
     case File::kImm: return s.rel == kNoRel && s.index < m.imm.size() / 4;
@@ -452,7 +452,7 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
 
 bool Module::copy_header(const Module& m) {
     stage = m.stage, early_depth = m.early_depth, color0_all = m.color0_all, temps = m.temps;
-    gs_in = m.gs_in, gs_out = m.gs_out, gs_max_vertices = m.gs_max_vertices;
+    gs_in = m.gs_in, gs_out = m.gs_out, gs_max_vertices = m.gs_max_vertices, gs_invocations = m.gs_invocations;
     return inputs.copy_from(m.inputs) && outputs.copy_from(m.outputs) && cbufs.copy_from(m.cbufs) &&
            samplers.copy_from(m.samplers) && arrays.copy_from(m.arrays) && imm.copy_from(m.imm) && copy_compute(m, *this);
 }
@@ -784,7 +784,7 @@ bool validate(const Module& m, const char** err) {
             if (m.images[j].unit == im.unit) return fail("duplicate image unit");
     }
     if (m.gs_in > GsPrim::kTrianglesAdj || (m.gs_out != GsPrim::kPoints && m.gs_out != GsPrim::kLines && m.gs_out != GsPrim::kTriangles) ||
-        m.gs_max_vertices > kMaxGsVertices)
+        m.gs_max_vertices > kMaxGsVertices || !m.gs_invocations || m.gs_invocations > kMaxGsInvocations)
         return fail("bad geometry layout");
     uint64_t array_temps = 0;
     for (const TempArray& a : m.arrays) array_temps += a.len;
@@ -900,7 +900,7 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     w.u32(static_cast<uint32_t>(m.code.size()));
     w.u32(static_cast<uint32_t>(m.sbufs.size())), w.u32(static_cast<uint32_t>(m.images.size()));
     w.u32(m.local_size[0]), w.u32(m.local_size[1]), w.u32(m.local_size[2]), w.u32(m.shared_bytes);
-    w.u32(m.gs_max_vertices);
+    w.u16(m.gs_max_vertices), w.u8(m.gs_invocations), w.u8(0);
     const Vec<Io>* io[] = {&m.inputs, &m.outputs};
     for (const Vec<Io>* v : io)
         for (const Io& a : *v)
@@ -941,8 +941,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
     const uint32_t nb = r.u32(), ng = r.u32();
     for (uint32_t& l : m.local_size) l = r.u32();
     m.shared_bytes = r.u32();
-    const uint32_t gv = r.u32();
-    m.gs_max_vertices = static_cast<uint16_t>(gv < 0xffffu ? gv : 0xffffu);
+    m.gs_max_vertices = r.u16(), m.gs_invocations = r.u8(), (void)r.u8();
     // Reject counts the payload cannot hold before allocating anything
     const uint64_t need = (uint64_t{ni} + no) * 8 + uint64_t{nc} * 8 + uint64_t{ns} * 4 + uint64_t{na} * 8 + uint64_t{nb} * 4 + uint64_t{ng} * 4 +
                           uint64_t{nm} * 4 + uint64_t{nk} * 64;
@@ -1009,7 +1008,7 @@ size_t dump(const Module& m, char* out, size_t cap) {
     constexpr const char* kStage[] = {"VERT", "FRAG", "COMP", "GEOM"};
     o.s(kStage[static_cast<uint8_t>(m.stage) & 3]);
     if (m.stage == Stage::kGeometry)
-        o.s(" in="), o.u(static_cast<uint8_t>(m.gs_in)), o.s(" out="), o.u(static_cast<uint8_t>(m.gs_out)), o.s(" max="), o.u(m.gs_max_vertices);
+        o.s(" in="), o.u(static_cast<uint8_t>(m.gs_in)), o.s(" out="), o.u(static_cast<uint8_t>(m.gs_out)), o.s(" max="), o.u(m.gs_max_vertices), o.s(" runs="), o.u(m.gs_invocations);
     o.s(" temps="), o.u(m.temps), o.c('\n');
     for (uint32_t i = 0; i < m.inputs.size(); ++i)
         o.s("DCL in["), o.u(i), o.s("] sem="), o.u(static_cast<uint8_t>(m.inputs[i].sem)), o.c('.'), o.u(m.inputs[i].index), o.c('\n');

@@ -86,6 +86,7 @@ struct Program {
     uint8_t clip_slots = 0;       // VUE slots 2 / 3 hold clip distances 0-3 / 4-7 (bit per slot)
     // GS
     uint32_t gs_entry_rows = 0;   // URB entry size in 64 byte rows
+    uint32_t gs_invocations = 1;
     uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, 0 without
     uint32_t gs_vertices = 0;     // vertices written when gs_fixed, the most otherwise
     bool gs_fixed = false;        // the vertex count is not in the URB entry

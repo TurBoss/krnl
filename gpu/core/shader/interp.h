@@ -68,7 +68,8 @@ struct Info {
     bool barrier;                                  // CS: has Barrier instructions
     uint32_t local_size[3], shared_bytes;          // CS: workgroup size and shared memory
     GsPrim gs_in, gs_out;                          // GS: primitive types and vertex limit
-    uint32_t gs_max_vertices, vertices;            // vertices: input registers per input, 1 except for a GS
+    uint32_t gs_max_vertices, gs_invocations;
+    uint32_t vertices;                             // input registers per input, 1 except for a GS
 };
 const Info& info(const Program* p);
 const Io& input(const Program* p, uint32_t i);

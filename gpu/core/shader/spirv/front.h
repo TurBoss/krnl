@@ -74,6 +74,7 @@ struct Var {
     uint8_t backing = kBReg, arr = 0, mapped = 0;
     uint32_t base = kNo;  // reg/out: temps; in: srcs_; ubo: first cbuf key; res: descriptor key; shared: bytes
     uint32_t wbase = kNo; // out: written_ flags
+    uint32_t vslots = 0;  // in: slots of one vertex of a geometry shader input array, 0 for all other inputs
 };
 
 struct Ptr {
@@ -81,10 +82,11 @@ struct Ptr {
     uint32_t off = 0;                  // slots (registers), bytes (buffers)
     uint32_t elem = 0;                 // descriptor element (resources, arrays of blocks)
     uint32_t dyn = kNo;                // temp holding a dynamic offset in the same unit
+    uint32_t vdyn = kNo;               // temp holding the dynamic vertex of a geometry shader input
     uint32_t dcomp = kNo;              // temp holding a dynamic vector component (registers)
     uint32_t cstride = 4, mstride = 0; // buffers
     uint32_t texel = kNo;              // OpImageTexelPointer: texels_ index
-    uint8_t dyn_c = 0, dcomp_c = 0, comp = 0xff, row_major = 0, dyn16 = 1, vcomps = 4;
+    uint8_t dyn_c = 0, vdyn_c = 0, dcomp_c = 0, comp = 0xff, row_major = 0, dyn16 = 1, vcomps = 4;
 };
 
 struct Res {
@@ -235,7 +237,7 @@ public:
     bool access_chain(const In& in);
     bool load(uint32_t rid, uint32_t type, uint32_t pid);
     bool store(uint32_t pid, uint32_t vid);
-    bool load_ptr(const Ptr& p, uint32_t rid, uint32_t type);
+    bool load_ptr(const Ptr& p0, uint32_t rid, uint32_t type);
     bool store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0);
     bool buf_load(const Ptr& p, uint32_t type, uint32_t out_base, uint32_t depth);
     bool array_length(const In& in);
@@ -354,8 +356,9 @@ public:
     uint64_t work_ = 0, work_max_ = 0;
     uint32_t depth_ = 0;
     uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo, nsizes_ = 0;
-    uint32_t frag_coord_ = kNo;
-    uint32_t local_size_[3] = {1, 1, 1}, local_id_[3] = {kNo, kNo, kNo}, shared_ = 0; // FS position input for input attachment reads
+    uint32_t frag_coord_ = kNo, layer_in_ = kNo; // FS inputs of input attachment reads
+    uint32_t local_size_[3] = {1, 1, 1}, local_id_[3] = {kNo, kNo, kNo}, shared_ = 0;
+    uint32_t gs_modes_ = 0; // input primitive 1, output primitive 2, vertex count 4
     Inst sink_;
     bool upper_left_ = false, pixel_int_ = false, early_ = false, depth_repl_ = false, discard_ = false;
 };

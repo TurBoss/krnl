@@ -41,7 +41,8 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
     TexKind kind = TexKind::kSampled;
     if (it->dim == DimSubpassData) {
         if (m_.stage != Stage::kFragment || arr) return fail("input attachment outside a fragment shader");
-        kind = TexKind::kInputAttachment, tgt = it->ms ? TexTarget::k2DMS : TexTarget::k2D;
+        kind = TexKind::kInputAttachment;
+        tgt = opt_.layered_inputs ? it->ms ? TexTarget::k2DMSArray : TexTarget::k2DArray : it->ms ? TexTarget::k2DMS : TexTarget::k2D;
     } else if (it->dim == DimBuffer) {
         if (arr) return fail("arrayed texel buffer");
         kind = TexKind::kTexelBuffer, tgt = TexTarget::kBuffer;
@@ -224,7 +225,7 @@ bool Front::image_inst(const In& in) {
         if (rmask != (it->ms ? uint32_t{ImSample} : 0u)) return fail("unsupported image operand", rmask);
         if (it->ms && in.wc < 7) return fail("missing image operand");
         const Type* ct = val_type(in[4]);
-        const uint8_t nc = fetch_coords(tgt);
+        const uint8_t nc = kind == TexKind::kInputAttachment ? 2 : fetch_coords(tgt);
         if (!ct || ct->slots != 1 || ct->scalar != kTInt || ct->comps < nc) return fail("bad image read coordinate");
         const uint32_t c = temp();
         if (kind == TexKind::kInputAttachment) {
@@ -234,6 +235,10 @@ bool Front::image_inst(const In& in) {
             m_.inputs[frag_coord_].mask |= 3;
             emit(Op::kF2I, rdst(c, 3), isrc(frag_coord_));
             emit(Op::kIAdd, rdst(c, 3), rsrc(c), vsrc(in[4]));
+            if (opt_.layered_inputs) {
+                if (layer_in_ == kNo) layer_in_ = m_.input(Sem::kLayer, 0, Interp::kFlat, 1);
+                emit(Op::kMov, rdst(c, 4), isrc(layer_in_, swz_rep(0)));
+            }
         } else {
             emit(Op::kMov, rdst(c, mask_n(nc)), vsrc(in[4]));
         }

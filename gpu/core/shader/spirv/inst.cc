@@ -342,6 +342,11 @@ bool Front::emit_inst(const In& in) {
     case OpImageTexelPointer: return texel_ptr(in);
     case OpAtomicFlagTestAndSet: case OpAtomicFlagClear: return fail("atomics unsupported", op);
     case OpMemoryBarrier: case OpControlBarrier: return barrier(in);
+    case OpEmitVertex: case OpEndPrimitive:
+        if (m_.stage != Stage::kGeometry) return fail("geometry shader instruction in another stage", in.op);
+        if (in.op == OpEmitVertex) emit(Op::kNop).unit = 1; // output copies
+        emit(in.op == OpEmitVertex ? Op::kEmit : Op::kEndPrim);
+        return ok();
     default: break;
     }
     if (op >= OpAtomicLoad && op <= OpAtomicXor) return atomic(in);
@@ -1017,7 +1022,12 @@ bool Front::access_chain(const In& in) {
                 }
             } else {
                 if (t->kind != kTArr || eslots == kNo) return fail("bad array access");
-                if (cst) {
+                if (!cst && v.vslots && p.type == v.type) {
+                    const Type* xt = val_type(xi);
+                    if (!xt || xt->kind != kTInt) return fail("bad dynamic index");
+                    const Src s = to_temp(comp(vsrc(xi), 0), 1);
+                    p.vdyn = s.index, p.vdyn_c = swz_comp(s.swizzle, 0);
+                } else if (cst) {
                     if (k >= len) return fail("constant index out of range");
                     p.off += k * eslots;
                 } else {
@@ -1105,8 +1115,14 @@ bool Front::load(uint32_t rid, uint32_t type, uint32_t pid) {
     return load_ptr(p, rid, type);
 }
 
-bool Front::load_ptr(const Ptr& p, uint32_t rid, uint32_t type) {
+bool Front::load_ptr(const Ptr& p0, uint32_t rid, uint32_t type) {
+    Ptr p = p0;
     Var& v = vars_[p.var];
+    if (p.vdyn != kNo && v.backing == kBReg) { // the input became a temp array: the vertex is an offset like the others
+        Src i = op2(Op::kIMul, 1, rsrc(p.vdyn, swz_rep(p.vdyn_c)), imm_s(v.vslots));
+        if (p.dyn != kNo) i = op2(Op::kIAdd, 1, rsrc(p.dyn, swz_rep(p.dyn_c)), i);
+        p.dyn = i.index, p.dyn_c = swz_comp(i.swizzle, 0), p.vdyn = kNo;
+    }
     const Type* t = ty(type);
     if (!t) return false;
     switch (v.backing) {
@@ -1131,7 +1147,16 @@ bool Front::load_ptr(const Ptr& p, uint32_t rid, uint32_t type) {
         return ok();
     case kBIn:
         if (!map_input(v)) return false;
-        if (p.comp != 0xff) {
+        if (p.vdyn != kNo) {
+            const uint32_t n = t->slots, r = val_temps(rid, type, n);
+            for (uint32_t s = 0; s < n && ok(); ++s) {
+                Src src = srcs_[v.base + p.off + s];
+                if (src.file == File::kInput) src.rel = p.vdyn, src.rel_comp = p.vdyn_c;
+                if (p.comp != 0xff) src = comp(src, p.comp);
+                else if (p.dcomp != kNo) src = sel_comp(to_temp(src, p.vcomps), rsrc(p.dcomp, swz_rep(p.dcomp_c)), p.vcomps);
+                emit(Op::kMov, rdst(r + s, slot_mask(type, s)), src);
+            }
+        } else if (p.comp != 0xff) {
             set_src(rid, type, comp(srcs_[v.base + p.off], p.comp));
         } else if (p.dcomp != kNo) {
             set_src(rid, type, sel_comp(srcs_[v.base + p.off], rsrc(p.dcomp, swz_rep(p.dcomp_c)), p.vcomps));

@@ -97,7 +97,7 @@ bool linked_inputs(const S::Module& ir, gpu::Vec<eu::VueSlot>& out) {
     for (const S::Io& io : ir.inputs) {
         const bool own = io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kPrimitiveId ||
                          io.sem == S::Sem::kFragCoord || io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kPointCoord ||
-                         io.sem == S::Sem::kLayer;
+                         io.sem == S::Sem::kLayer || io.sem == S::Sem::kInvocationId;
         if (!own && !out.push({io.sem, io.index})) return false;
     }
     return true;

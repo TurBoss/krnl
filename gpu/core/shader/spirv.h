@@ -28,7 +28,8 @@
 //   image view of image_* together with the sampler state of sampler_* (nearest filtering when none).
 //   Input attachments, storage images and storage texel buffers are such images without sampler.
 // - TexBinding::kind tells libvk what to bind on a unit (all read with Txf / Txs at lod 0):
-//   kInputAttachment: the attachment view as k2D or k2DMS, read at ivec2(FragCoord.xy) + offset;
+//   kInputAttachment: the attachment view as k2D or k2DMS, an array with SpirvOptions::layered_inputs, read at
+//       ivec2(FragCoord.xy) + offset and the layer of the fragment;
 //   kStorageImage: the image view; cube and cube array views are bound as k2DArray of their faces;
 //   kTexelBuffer: a kBuffer texture holding the VkBufferView range (width = texel count, format of the view).
 // - Compute shaders access storage buffers, storage images and storage texel buffers directly: storage buffers get
@@ -140,6 +141,7 @@ struct SpirvOptions {
     const SpirvResolver* resolver = nullptr;
     bool cube_arrays = true; // the device has cube map arrays (Vulkan imageCubeArray)
     bool tex_offsets = false; // the driver takes constant texel offsets in Inst::offset (else coordinate shifts)
+    bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
 };
 
 struct SpirvError {
