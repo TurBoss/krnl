@@ -24,7 +24,8 @@ namespace fb::xe::eu {
 //    with no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
 inline constexpr uint16_t kDriverCb = 0xffff;
-inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 16, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
+inline constexpr uint32_t kSamplerStateBytes = 16;
+inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
 
 struct CgOptions {
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled

@@ -344,19 +344,35 @@ void Isel::kill(const S::Inst& x) {
 
 // One sampler message for all channels, or one per 8 channels where SIMD16 has none (gradients) or it is too long.
 void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat) {
-    const uint32_t n = static_cast<uint32_t>(arg.size());
-    const bool split = simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || n * wr > kMaxMlen);
+    SamplerMsg d = s;
+    if (s.op == Sample::kLd || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
+    // the descriptor has 4 bits for the sampler: a header moves the state pointer of g0.3 for higher ones
+    const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank ? 1 : 0;
+    d.sampler &= 15;
+    const bool split = simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || hdr + n * wr > kMaxMlen);
     const uint32_t parts = split ? 2 : 1, g = wr / parts;
-    if (arg.failed() || n * g > kMaxMlen) return fail("sampler message too long");
+    if (arg.failed() || hdr + n * g > kMaxMlen) return fail("sampler message too long");
+    Opnd head;
+    if (hdr) {
+        head = vreg(new_v(1), Type::kUD);
+        width(emit(Op::kMov, head, imm(0, Type::kUD)), 8).i.nomask = true;
+        Opnd ptr = head;
+        ptr.r = grf(0, Type::kUD, 12);
+        const Opnd g0{scalar(ptr.r), kNoV};
+        once(emit(Op::kAnd, ptr, g0, imm(0xffffffe0u, Type::kUD))).partial = true;
+        Opnd from = ptr;
+        from.r = scalar(ptr.r);
+        once(emit(Op::kAdd, ptr, from, imm(bank * 16 * kSamplerStateBytes, Type::kUD))).partial = true;
+    }
     for (uint32_t c = 0; c < 4; ++c)
         if (mask >> c & 1) res[c] = vtmp(Type::kUD);
     for (uint32_t h = 0; h < parts; ++h) {
         auto narrow = [&](VInst& v) -> VInst& { return split ? width(v, 8, 8 * h) : v; };
-        const Opnd msg = payload(n * g);
-        for (uint32_t k = 0; k < n; ++k) msg_mov(msg, k * g, split ? part(arg[k], h) : arg[k]), narrow(code.back());
-        SamplerMsg d = s;
+        const Opnd msg = payload(hdr + n * g);
+        if (hdr) msg_header(msg, head);
+        for (uint32_t k = 0; k < n; ++k) msg_mov(msg, hdr + k * g, split ? part(arg[k], h) : arg[k]), narrow(code.back());
         d.simd = static_cast<uint8_t>(8 * g);
-        const Opnd r = send(eu::sampler(d), msg, n * g, 4 * g);
+        const Opnd r = send(eu::sampler(d), msg, hdr + n * g, 4 * g, hdr);
         narrow(code.back());
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(mask >> c & 1)) continue;
@@ -441,7 +457,7 @@ void Isel::cube_coord(Opnd c[3]) {
 
 void Isel::tex(const S::Inst& x) {
     const bool fs = m.stage == S::Stage::kFragment;
-    if (x.unit >= kMaxTexUnits) return fail("texture unit beyond 15");
+    if (x.unit >= kMaxTexUnits) return fail("texture unit beyond 31");
     const TexShape sh = shape(x.target);
     const S::Op op = x.op;
     p.tex_mask |= 1u << x.unit;

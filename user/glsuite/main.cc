@@ -1218,6 +1218,60 @@ extern "C" int main(int argc, char** argv) {
         }
     }
 
+    {
+        // Each unit has its own texture and filter: units from 16 on sample (0, 255) red at 0.6 with nearest, the others
+        // with linear filtering, and every texture carries its number in blue.
+        GLint units = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+        constexpr int kUnits = 24;
+        if (units >= kUnits) {
+            static char src[4096];
+            int at = snprintf(src, sizeof(src), "uniform sampler2D t[%d];\nvoid main() {\n vec4 v; float lo = 0.0, hi = 0.0, ok = 1.0;\n", kUnits);
+            for (int u = 0; u < kUnits; ++u)
+                at += snprintf(src + at, sizeof(src) - static_cast<size_t>(at),
+                               " v = texture2D(t[%d], vec2(0.6, 0.5)); %s += v.r; if (abs(v.b * 255.0 - %d.0) > 0.5) ok = 0.0;\n",
+                               u, u < 16 ? "lo" : "hi", u * 10);
+            snprintf(src + at, sizeof(src) - static_cast<size_t>(at), " gl_FragColor = vec4(lo / 16.0, hi / %d.0, ok, 1.0);\n}\n", kUnits - 16);
+            const char* s = src;
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &s, nullptr);
+            glCompileShader(fs);
+            glAttachShader(p, fs);
+            glLinkProgram(p);
+            GLint linked = 0;
+            glGetProgramiv(p, GL_LINK_STATUS, &linked);
+            static GLuint tex[kUnits];
+            GLint unit[kUnits];
+            glGenTextures(kUnits, tex);
+            for (int u = 0; u < kUnits; ++u) {
+                const uint8_t b = static_cast<uint8_t>(u * 10);
+                const uint8_t px[8] = {0, 0, b, 255, 255, 0, b, 255};
+                unit[u] = u;
+                glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(u));
+                glBindTexture(GL_TEXTURE_2D, tex[u]);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, u < 16 ? GL_LINEAR : GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, u < 16 ? GL_LINEAR : GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            }
+            set_ortho_2d();
+            reset_state();
+            glUseProgram(p);
+            glUniform1iv(glGetUniformLocation(p, "t"), kUnits, unit);
+            glClear(GL_COLOR_BUFFER_BIT);
+            draw_quad(100, 100, 164, 164);
+            glUseProgram(0);
+            uint8_t px[4] = {};
+            glReadPixels(130, 130, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            const bool ok = linked && near_rgb(px, 178, 255, 255, 4); // 0.6 * 2 - 0.5 of the way to the second texel
+            ok ? ++g_pass : ++g_fail;
+            printf("[%s] texture_units_%d got=%u,%u,%u\n", ok ? "PASS" : "FAIL", kUnits, px[0], px[1], px[2]);
+            for (int u = kUnits - 1; u >= 0; --u) glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(u)), glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(kUnits, tex);
+            glDeleteShader(fs);
+            glDeleteProgram(p);
+        }
+    }
+
     glSwapBuffers(false);
     printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

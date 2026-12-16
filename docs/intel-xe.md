@@ -487,7 +487,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array
     textures, float textures and render targets, compressed textures, instancing, independent blend,
     depth clamp, shadow samplers.
-  - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 16 texture units per stage, 8 render
+  - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 32 texture units per stage (samplers 16 to 31 through a message header), 8 render
     targets, 16 varyings, 4096 constant vec4s.
   - No instruction or temp limits: values beyond the register file live in scratch memory.
   - Point size up to 255.875, line width up to 7.9921875.

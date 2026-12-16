@@ -93,7 +93,7 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
         return false;
     for (uint32_t s = 0; s < P::kStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u)
-            if (st.tex[s][u].bound() && (u >= eu::kMaxTexUnits || !tex_supported(d, st.tex[s][u].tex))) return false;
+            if (st.tex[s][u].bound() && !tex_supported(d, st.tex[s][u].tex)) return false;
     return true;
 }
 
