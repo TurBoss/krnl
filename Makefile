@@ -1442,6 +1442,11 @@ $(USER_DIR)/glsuite.elf: user/glsuite/main.cc include/GL/gl.h $(USER_GL_LIB) $(L
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/main.cc -o $(USER_DIR)/glsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glsuite.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
+$(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h include/abi/drm.h include/abi/endian.h $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/2dsuite/main.cc -o $(USER_DIR)/2dsuite.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/2dsuite.o $(LIBC_LIB) $(USER_LIB)
+
 $(USER_DIR)/vk_core.o: gpu/vk/vk_core.cc gpu/vk/vulkan.h gpu/core/shader/spirv.h gpu/core/shader/ir.h gpu/core/mem.h gpu/core/vec.h include/abi/drm.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
