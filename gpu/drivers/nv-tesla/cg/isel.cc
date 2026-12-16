@@ -164,6 +164,13 @@ private:
     Vec<uint32_t> out_slot_; // VP: first result slot per output; FP: colour register base or depth register
     Vec<uint8_t> out_mask_;  // VP: components with result slots
     Vec<uint32_t> in_slot_;  // GP: first input slot per per-vertex input
+    struct RelIdx {
+        Val rv;
+        uint32_t delta = 0, len = 0;
+        uint8_t shift = 0, c = 0;
+        size_t at = ~size_t{0}; // LIR size right after the setup
+    };
+    RelIdx rel_last_;
     uint32_t a1_vtx_ = kNoV; // GP: vertex whose address $a1 holds from LIR index a1_at_ on
     size_t a1_at_ = 0;
     uint32_t w_ = kNoV;      // FP perspective multiplier w = 1 / interpolated (1 / w)
@@ -287,8 +294,26 @@ private:
     }
 
     bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
-    // Loads $a1 with (rel + index - first) << shift and sets $c to the bounds check against len
+    // Loads $a1 with (rel + index - first) << shift and sets $c to the bounds check against len; the components of
+    // an access reuse both while nothing in between writes them or the index
     void rel_index(const Val& rv, uint32_t delta, uint32_t len, uint8_t shift, uint8_t& c) {
+        RelIdx& k = rel_last_;
+        if (k.at <= L_.code.size() && k.rv.k == rv.k && k.rv.v == rv.v && k.rv.sub == rv.sub && k.delta == delta &&
+            k.len == len && k.shift == shift && rv.k == kVReg) {
+            bool ok = true;
+            for (size_t i = k.at; i < L_.code.size() && ok; ++i) {
+                const LInst& in = L_.code[i];
+                const uint32_t l = lo(in.bits), h = hi(in.bits);
+                ok = in.kind == Kind::kNormal && !((l & 3) == 1 && (h & 3) == 2) && !((l & 0xf0000003u) == 1 && (h >> 29) == 6) &&
+                     !((l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == k.c);
+                for (unsigned sl = 0; sl < kSlots && ok; ++sl)
+                    if (((in.defs >> sl) & 1) && in.slot[sl].v == rv.v) ok = false;
+            }
+            if (ok) {
+                c = k.c;
+                return;
+            }
+        }
         Val idx = rv;
         if (delta) {
             idx = vr(vnew());
@@ -300,6 +325,7 @@ private:
         c = cnew();
         emit(discard_dst(cwrite(iset(0, kLt, rf(idx), R(0), false), c)), kZ, idx, lim, kZ, 0);
         emit(shl_a(kA1, 0, shift), kZ, idx, kZ, kZ, 0);
+        k = RelIdx{rv, delta, len, shift, c, L_.code.size()};
     }
     Val read_temp(uint32_t t, uint8_t c) {
         if (in_local(t)) {
