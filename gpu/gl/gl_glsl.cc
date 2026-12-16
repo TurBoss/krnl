@@ -36,6 +36,10 @@ struct BuiltinRef {
     uint16_t kind, index;
 };
 
+struct AlphaFs {
+    uint32_t af, id;
+};
+
 struct ProgObj {
     bool del = false, linked = false, validated = false;
     bool exec = false; // executables of the last successful link (kept in use across a failed relink)
@@ -50,6 +54,7 @@ struct ProgObj {
     Vec<BuiltinRef> builtins;
     uint32_t cb_gen = 1, cb_h = 0, cb_h_bytes = 0;
     uint8_t cb_stages = 0;
+    Vec<AlphaFs> alpha_fs; // fragment shaders with the alpha test of a function code (GL_ALPHA_TEST on)
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -276,6 +281,8 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.vs_id);
     pipe_shader_destroy(p.fs_id);
     p.vs_id = p.fs_id = 0;
+    for (const AlphaFs& v : p.alpha_fs) pipe_shader_destroy(v.id);
+    p.alpha_fs.clear();
     gem_close(p.cb_h);
     p.cb_h = p.cb_h_bytes = 0;
     if (S()->cb_owner == &p) S()->cb_owner = nullptr;
@@ -591,6 +598,44 @@ uint32_t create_pipe_shader(const gpu::shader::Module& m) {
     push_words(w, 5);
     gem_close(h);
     return id;
+}
+
+// Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on
+// colour output 0 against c[0][slot].x, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
+// that is tested and stored before every return and at the end. False when the program writes no testable colour.
+bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot, gpu::shader::Module& out) {
+    namespace S = gpu::shader;
+    Vec<uint8_t> wire;
+    if (!S::serialize(fs, wire) || !S::deserialize(wire.data(), wire.size(), out)) return false;
+    uint32_t o = 0;
+    while (o < out.outputs.size() && !(out.outputs[o].sem == S::Sem::kColor && out.outputs[o].index == 0)) ++o;
+    if (o == out.outputs.size()) return false;
+    for (const S::Inst& in : out.code)
+        if (in.dst.file == S::File::kOutput && in.dst.index == o && in.dst.rel != S::kNoRel) return false;
+    out.cbuf(0, slot + 1);
+    const uint32_t col = out.temp(), cmp = out.temp();
+    // Fragments are discarded when the test fails: NEVER always, else the negated comparison
+    constexpr S::Op kFail[8] = {S::Op::kNop, S::Op::kNop, S::Op::kSge, S::Op::kSne,
+                                S::Op::kSgt, S::Op::kSle, S::Op::kSeq, S::Op::kSlt};
+    Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(out.code);
+    out.code = Vec<S::Inst>{};
+    auto epilogue = [&] {
+        if (af == 1u) {
+            out.emit(S::Op::kKill);
+        } else {
+            out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3)), S::csrc(0, slot, S::swz_rep(0)));
+            out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
+        }
+        out.emit(S::Op::kMov, S::odst(o, out.outputs[o].mask), S::rsrc(col));
+    };
+    for (S::Inst in : code) {
+        if (in.op == S::Op::kRet) epilogue();
+        if (in.dst.file == S::File::kOutput && in.dst.index == o) in.dst.file = S::File::kTemp, in.dst.index = col;
+        out.code.push(in);
+    }
+    epilogue();
+    out.early_depth = false;
+    return !out.failed() && S::validate(out);
 }
 
 // Stand-ins for a missing stage (GL 2.0 allows one stage to stay fixed function).
@@ -1338,12 +1383,33 @@ void refresh_textures(const ProgObj& p) {
             tex_pipe_refresh(*t);
 }
 
+uint32_t ff_alpha_code(const GlContext& g);
+
+// Fragment shader of program p: GLSL programs in use get the alpha test lowered into a variant per function
+uint32_t alpha_fs_id(ProgObj& p) {
+    const GlContext& g = ctx();
+    const uint32_t af = glsl_active() && S()->cur == &p ? ff_alpha_code(g) : 0u;
+    if (!af) return p.fs_id;
+    // The reference value lives in a vec4 after the program's uniforms
+    const uint32_t slot = static_cast<uint32_t>(p.prg.defaults.size() / 4u);
+    if (p.cb.size() < slot * 4u + 4u && !p.cb.resize(slot * 4u + 4u)) return p.fs_id;
+    p.cb_stages |= 2u;
+    const uint32_t ref = fbits(g.alpha_ref);
+    if (p.cb[slot * 4u] != ref) p.cb[slot * 4u] = ref, ++p.cb_gen;
+    for (const AlphaFs& v : p.alpha_fs)
+        if (v.af == af) return v.id ? v.id : p.fs_id;
+    gpu::shader::Module m;
+    const uint32_t id = lower_alpha_test(p.prg.fs, af, slot, m) ? create_pipe_shader(m) : 0u;
+    p.alpha_fs.push(AlphaFs{af, id});
+    return id ? id : p.fs_id;
+}
+
 void emit_program_state(ProgObj& p) {
     flush_tris();
     refresh_textures(p);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
-    w[1] = p.vs_id, w[2] = p.fs_id;
+    w[1] = p.vs_id, w[2] = alpha_fs_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     emit_fragment_ops();
     emit_raster();
