@@ -72,9 +72,9 @@ bool rest_hook(FbDev* self) {
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines)
         if (e && !engine_poll(*e, request_seqno(*e))) return false;
-    if (d.power.rc6 && d.power.awake) rcs_park(d);
+    const bool may_sleep = d.power.rc6 && d.power.awake && rcs_park(d);
     if (d.power.clock_saving) clock_request(d, d.power.rpn);
-    if (d.power.rc6 && d.power.awake) sleep(d);
+    if (may_sleep) sleep(d);
     return true;
 }
 

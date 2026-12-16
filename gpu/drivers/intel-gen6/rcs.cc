@@ -153,12 +153,13 @@ void pipe_control(Engine& e, uint32_t flags, uint32_t gtt, uint32_t value) {
 
 // The state that draws leave does not come back from RC6: the first stall after the wake never ends. i915 sleeps in its
 // kernel context, too.
-void rcs_park(Device& d) {
-    if (!d.rcs || !d.rcs->ok || !d.rcs->contexts || d.rcs->setup_due || !ring_begin(*d.rcs, kContextDwords + 8)) return;
+bool rcs_park(Device& d) {
+    if (!d.rcs || !d.rcs->contexts || d.rcs->setup_due) return true;
+    if (!ring_begin(*d.rcs, kContextDwords + 8)) return false;
     pipe_control(*d.rcs, reg::kPcFlush | reg::kPcCsStall);
     emit_context(*d.rcs, kRest, reg::kCtxRestoreExt);
     ring_submit(*d.rcs);
-    (void)engine_idle(*d.rcs);
+    return engine_idle(*d.rcs);
 }
 
 // The register counts in steps of 80 ns

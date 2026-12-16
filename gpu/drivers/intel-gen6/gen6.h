@@ -214,7 +214,7 @@ struct PipeControl {
 PipeControl pipe_control_words(const Device& d, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
 void pipe_control(Engine& e, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
 bool rcs_init(Device& d);
-void rcs_park(Device& d); // before the GT may sleep
+bool rcs_park(Device& d); // before the GT may sleep; false: it must not
 
 // blt.cc
 bool blt_init(Device& d);
