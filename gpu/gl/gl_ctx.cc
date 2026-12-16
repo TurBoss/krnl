@@ -1165,6 +1165,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.stencil_back_ref = 0u, g.stencil_back_mask = g.stencil_back_writemask = 0xFFu;
     g.clear_z24 = 0x00FFFFFFu;
     g.misc_caps = 1u; // GL_DITHER
+    g.grid1_n = g.grid2_n[0] = g.grid2_n[1] = 1u;
+    g.grid1_u[1] = g.grid2_u[1] = g.grid2_v[1] = 1.0f;
 
     usr::ring_init(g.ring);
     // Display lists and GLSL objects live on the user heap; keep an application's own setup.
@@ -1282,6 +1284,7 @@ void glDestroyContext() {
     g.attrib_stack.release();
     g.client_attrib_stack.release();
     for (auto& m : g.pixel_maps) m.release();
+    for (uint32_t i = 0; i < kEvalMaps; ++i) g.eval1[i].pts.release(), g.eval2[i].pts.release();
     g.accum.release();
     close_bo(g.z_bo);
     if (g.double_buf) close_bo(g.bo[1]);
@@ -1620,6 +1623,14 @@ int misc_cap_bit(GLenum cap, bool& unit) {
     return -1;
 }
 
+uint64_t glint::eval_cap_mask() {
+    bool unit;
+    uint64_t m = uint64_t{1} << misc_cap_bit(GL_AUTO_NORMAL, unit);
+    for (GLenum c = GL_MAP1_COLOR_4; c <= GL_MAP1_VERTEX_4; ++c) m |= uint64_t{1} << misc_cap_bit(c, unit);
+    for (GLenum c = GL_MAP2_COLOR_4; c <= GL_MAP2_VERTEX_4; ++c) m |= uint64_t{1} << misc_cap_bit(c, unit);
+    return m;
+}
+
 bool glint::misc_cap_on(GLenum cap) {
     bool unit;
     const int b = misc_cap_bit(cap, unit);
@@ -1905,6 +1916,11 @@ void glPushAttrib(GLbitfield mask) {
     s.poly_offset_point = g.poly_offset_point; s.clip_plane_mask = g.clip_plane_mask;
     for (size_t i = 0; i < kMaxGlLights; ++i) s.light_en[i] = g.lights[i].enabled;
     s.misc_caps = g.misc_caps;
+    s.eval_caps = g.misc_caps, s.grid1_n = g.grid1_n;
+    for (int i = 0; i < 2; ++i) {
+        s.grid2_n[i] = g.grid2_n[i], s.grid1_u[i] = g.grid1_u[i];
+        s.grid2_u[i] = g.grid2_u[i], s.grid2_v[i] = g.grid2_v[i];
+    }
     for (size_t u = 0; u < kMaxTexUnits; ++u) {
         for (uint32_t k = 0; k < kTgtCount; ++k)
             s.tex_en[u][k] = g.tex_units[u].tex_en[k], s.bound_tex[u][k] = g.tex_units[u].bound[k];
@@ -1979,6 +1995,14 @@ void glPopAttrib() {
             for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].tex_en[k] = s.tex_en[u][k];
         for (size_t u = 0; u < kMaxTexUnits; ++u) g.tex_units[u].gen_en = s.gen_en[u];
         g.misc_caps = s.misc_caps;
+    }
+    if (m & GL_EVAL_BIT) {
+        const uint64_t em = eval_cap_mask();
+        g.misc_caps = (g.misc_caps & ~em) | (s.eval_caps & em), g.grid1_n = s.grid1_n;
+        for (int i = 0; i < 2; ++i) {
+            g.grid2_n[i] = s.grid2_n[i], g.grid1_u[i] = s.grid1_u[i];
+            g.grid2_u[i] = s.grid2_u[i], g.grid2_v[i] = s.grid2_v[i];
+        }
     }
     if (m & GL_CURRENT_BIT) {
         g.cur_r = s.cur_r; g.cur_g = s.cur_g; g.cur_b = s.cur_b; g.cur_a = s.cur_a;
@@ -2223,6 +2247,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
     }
     case GL_MAX_PIXEL_MAP_TABLE: p[0] = static_cast<float>(kMaxPixelMapTable); return 1;
     case GL_MAX_TEXTURE_LOD_BIAS: p[0] = kMaxTexLodBias; return 1;
+    case GL_MAX_EVAL_ORDER: case GL_MAP1_GRID_DOMAIN: case GL_MAP1_GRID_SEGMENTS:
+    case GL_MAP2_GRID_DOMAIN: case GL_MAP2_GRID_SEGMENTS: return eval_state(pname, p);
     // The window has a 16-bit signed accumulation buffer, framebuffer objects none
     case GL_ACCUM_RED_BITS: case GL_ACCUM_GREEN_BITS: case GL_ACCUM_BLUE_BITS: case GL_ACCUM_ALPHA_BITS:
         p[0] = g.bound_fbo ? 0.0f : 16.0f;
@@ -5907,6 +5933,29 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDrawPixels),
         GL_PROC(glCopyPixels),
         GL_PROC(glAccum),
+        GL_PROC(glMap1f),
+        GL_PROC(glMap1d),
+        GL_PROC(glMap2f),
+        GL_PROC(glMap2d),
+        GL_PROC(glGetMapfv),
+        GL_PROC(glGetMapdv),
+        GL_PROC(glGetMapiv),
+        GL_PROC(glEvalCoord1f),
+        GL_PROC(glEvalCoord1d),
+        GL_PROC(glEvalCoord1fv),
+        GL_PROC(glEvalCoord1dv),
+        GL_PROC(glEvalCoord2f),
+        GL_PROC(glEvalCoord2d),
+        GL_PROC(glEvalCoord2fv),
+        GL_PROC(glEvalCoord2dv),
+        GL_PROC(glEvalPoint1),
+        GL_PROC(glEvalPoint2),
+        GL_PROC(glMapGrid1f),
+        GL_PROC(glMapGrid1d),
+        GL_PROC(glMapGrid2f),
+        GL_PROC(glMapGrid2d),
+        GL_PROC(glEvalMesh1),
+        GL_PROC(glEvalMesh2),
         GL_PROC(glPixelZoom),
         GL_PROC(glCopyTexImage2D),
         GL_PROC(glGetTexLevelParameteriv),

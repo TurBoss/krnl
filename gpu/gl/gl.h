@@ -1007,6 +1007,31 @@ void   glBitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
 void   glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels);
 void   glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type);
 void   glAccum(GLenum op, GLfloat value);
+void   glMap1f(GLenum target, GLfloat u1, GLfloat u2, GLint stride, GLint order, const GLfloat* points);
+void   glMap1d(GLenum target, GLdouble u1, GLdouble u2, GLint stride, GLint order, const GLdouble* points);
+void   glMap2f(GLenum target, GLfloat u1, GLfloat u2, GLint ustride, GLint uorder, GLfloat v1, GLfloat v2,
+               GLint vstride, GLint vorder, const GLfloat* points);
+void   glMap2d(GLenum target, GLdouble u1, GLdouble u2, GLint ustride, GLint uorder, GLdouble v1, GLdouble v2,
+               GLint vstride, GLint vorder, const GLdouble* points);
+void   glGetMapfv(GLenum target, GLenum query, GLfloat* v);
+void   glGetMapdv(GLenum target, GLenum query, GLdouble* v);
+void   glGetMapiv(GLenum target, GLenum query, GLint* v);
+void   glEvalCoord1f(GLfloat u);
+void   glEvalCoord1d(GLdouble u);
+void   glEvalCoord1fv(const GLfloat* u);
+void   glEvalCoord1dv(const GLdouble* u);
+void   glEvalCoord2f(GLfloat u, GLfloat v);
+void   glEvalCoord2d(GLdouble u, GLdouble v);
+void   glEvalCoord2fv(const GLfloat* u);
+void   glEvalCoord2dv(const GLdouble* u);
+void   glEvalPoint1(GLint i);
+void   glEvalPoint2(GLint i, GLint j);
+void   glMapGrid1f(GLint un, GLfloat u1, GLfloat u2);
+void   glMapGrid1d(GLint un, GLdouble u1, GLdouble u2);
+void   glMapGrid2f(GLint un, GLfloat u1, GLfloat u2, GLint vn, GLfloat v1, GLfloat v2);
+void   glMapGrid2d(GLint un, GLdouble u1, GLdouble u2, GLint vn, GLdouble v1, GLdouble v2);
+void   glEvalMesh1(GLenum mode, GLint i1, GLint i2);
+void   glEvalMesh2(GLenum mode, GLint i1, GLint i2, GLint j1, GLint j2);
 void   glPixelZoom(GLfloat xfactor, GLfloat yfactor);
 void   glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                         GLint x, GLint y, GLsizei width, GLsizei height, GLint border);

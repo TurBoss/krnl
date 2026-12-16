@@ -331,6 +331,10 @@ struct SavedAttrib {
     bool tex_en[kMaxTexUnits][kTgtCount];
     uint8_t gen_en[kMaxTexUnits];
     uint64_t misc_caps;
+    // GL_EVAL_BIT
+    uint64_t eval_caps;
+    uint32_t grid1_n, grid2_n[2];
+    float grid1_u[2], grid2_u[2], grid2_v[2];
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
     bool edge_flag;
@@ -405,6 +409,15 @@ struct GlClientArrays {
     GLsizei     va_pos_stride, va_col_stride, va_norm_stride, va_sec_stride, va_fog_stride;
 };
 
+constexpr uint32_t kMaxEvalOrder = 30u;       // GL_MAX_EVAL_ORDER
+constexpr uint32_t kEvalMaps = 9u;            // GL_MAPn_COLOR_4 .. GL_MAPn_VERTEX_4
+// One evaluator map (GL 2.1 section 5.1); uorder 0 is the initial order-1 map over [0, 1]
+struct EvalMap {
+    float           u1, u2, v1, v2;
+    uint32_t        uorder, vorder;
+    DynArray<float> pts; // uorder x vorder control points of k floats, v varying fastest
+};
+
 struct GlContext : GlClientArrays {
     bool      ready;
     abi::IoRing ring;
@@ -467,6 +480,9 @@ struct GlContext : GlClientArrays {
     bool      map_color, map_stencil, unpack_lsb, unpack_swap, pack_swap;
     float     zoom_x, zoom_y;
     DynArray<float> pixel_maps[kPixelMaps]; // GL_PIXEL_MAP_I_TO_I.. A_TO_A; empty is the initial one-entry 0 map
+    EvalMap   eval1[kEvalMaps], eval2[kEvalMaps];
+    uint32_t  grid1_n, grid2_n[2]; // glMapGrid segments
+    float     grid1_u[2], grid2_u[2], grid2_v[2];
     DynArray<float> accum;                  // window accumulation buffer, RGBA floats bottom-up, allocated on use
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
@@ -891,6 +907,8 @@ bool glsl_init();
 void glsl_shutdown();
 bool glsl_active();
 bool misc_cap_on(GLenum cap); // state of an enable kept in misc_caps
+uint64_t eval_cap_mask();     // misc_caps bits of GL_EVAL_BIT: the maps and GL_AUTO_NORMAL
+int eval_state(GLenum pname, GLfloat* p); // grid and order limit queries, 0 if pname is none of them
 bool ff_pipe_active();
 void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count);
 void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices);
