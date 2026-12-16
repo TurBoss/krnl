@@ -510,6 +510,8 @@ const char* if_convert(Lir& L) {
         drop[i] = 1, any = true;
         if (has_else) drop[le - 1] = 1;
         if (joined) drop[i - 1] = drop[e_end] = 1;
+        for (size_t k = le; k < l_end; ++k) drop[k] = 1; // the labels were reached only from this IF
+        for (size_t k = e_lab; k < e_end; ++k) drop[k] = 1;
         i = e_end;
     }
     if (!any) return nullptr;

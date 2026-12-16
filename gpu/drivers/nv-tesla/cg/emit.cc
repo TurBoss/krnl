@@ -12,11 +12,11 @@ namespace {
 
 enum Act : uint8_t { kKeep, kDrop, kExitFlag, kJoinFlag };
 
-// Unpredicated long ALU forms without immediate (Mesa trySetExitModifier); no texture, interpolation, SFU or
-// memory loads, whose results arrive late
+// Long ALU forms without immediate, predicated too (Mesa trySetExitModifier: the exit applies to all lanes); no
+// texture, interpolation, SFU or memory loads, whose results arrive late
 bool exit_capable(const LInst& in) {
     const uint32_t l = g80::lo(in.bits), h = g80::hi(in.bits);
-    if (in.kind != Kind::kNormal || in.predicated() || (l & 3) != 1 || (h & 3) != 0) return false;
+    if (in.kind != Kind::kNormal || (l & 3) != 1 || (h & 3) != 0) return false;
     switch (l >> 28) {
     case 0x0: return (h & 0xffc00000u) == 0x80c00000u; // st o[]
     case 0x1: return in.bits == g80::mov(0, 0);
@@ -77,7 +77,8 @@ const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, V
         if (act[i] == kDrop || !is_join(i) || quad_kept(i)) continue;
         size_t j = i + 1;
         while (j < L.code.size() && act[j] == kDrop && L.code[j].kind != Kind::kLabel) ++j;
-        if (j < L.code.size() && act[j] == kKeep && exit_capable(L.code[j])) act[j] = kJoinFlag, act[i] = kDrop;
+        if (j < L.code.size() && act[j] == kKeep && exit_capable(L.code[j]) && !L.code[j].predicated())
+            act[j] = kJoinFlag, act[i] = kDrop;
     }
     Vec<uint32_t> addr;
     if (!addr.resize(L.labels)) return "out of memory";
