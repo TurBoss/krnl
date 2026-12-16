@@ -1927,18 +1927,22 @@ void qsort(void* base, size_t nmemb, size_t size, int (*compar)(const void*, con
 int system(const char* command) {
     if (!command) return 1;
     static constexpr char kShMod[] = "sh";
-    char args[192]{};
-    const int alen = snprintf(args, sizeof(args), "sh -c %s", command);
-    if (alen <= 0) return -1;
+    char* const argv[] = {const_cast<char*>(kShMod), const_cast<char*>("-c"), const_cast<char*>(command), nullptr};
+    size_t len = 0;
+    char* args = joined(argv, '\0', &len);
+    if (!args) { errno = ENOMEM; return -1; }
+    // The position of a file is known to this process only, so files are not passed on.
+    auto stream = [](int fd) { return is_stream(fd) ? fd : -1; };
     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
-                                sizeof(kShMod) - 1, 2u, 240);
+                                sizeof(kShMod) - 1, 2u | abi::kSpawnArgv, 240);
     sp.aux[0] = reinterpret_cast<uintptr_t>(args);
-    sp.aux[1] = static_cast<uint64_t>(alen);
+    sp.aux[1] = len;
+    sp.aux[2] = abi::spawn_stdio(stream(0), stream(1), stream(2));
     const int32_t pid = usr::ring_call(libc_ring(), sp);
-    if (pid < 0) return -1;
+    free(args);
+    if (pid < 0) return static_cast<int>(io_result(pid));
     int st = 0;
-    waitpid(pid, &st, 0);
-    return st;
+    return waitpid(pid, &st, 0) == pid ? st : -1;
 }
 
 int kill(pid_t pid, int sig) {

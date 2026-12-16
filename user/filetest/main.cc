@@ -250,6 +250,58 @@ void arguments() {
     free(big);
 }
 
+// Everything that system() writes into a pipe or terminal in place of descriptor to, with what is given as its input
+bool system_gives(const char* command, int to, int out, int in, const char* input, const char* want) {
+    int given[2];
+    if (pipe(given) != 0) return false;
+    write(given[1], input, strlen(input));
+    close(given[1]);
+    const int kept[2] = {dup(0), dup(to)};
+    dup2(given[0], 0), dup2(out, to);
+    const int st = system(command);
+    dup2(kept[0], 0), dup2(kept[1], to);
+    close(kept[0]), close(kept[1]), close(given[0]);
+    char got[600] = {};
+    size_t n = 0;
+    struct pollfd p = {in, POLLIN, 0};
+    while (n + 1 < sizeof(got) && poll(&p, 1, 0) == 1 && (p.revents & POLLIN)) {
+        const ssize_t r = read(in, got + n, sizeof(got) - 1 - n);
+        if (r <= 0) break;
+        n += static_cast<size_t>(r);
+    }
+    if (st == 0 && strcmp(got, want) == 0) return true;
+    printf("[filetest] system(%s) status %d gave: %s\n", command, st, got);
+    return false;
+}
+
+// The other program: copies its input to descriptor argv[2], then writes its other arguments there.
+int copy(int argc, char** argv) {
+    const int to = atoi(argv[2]);
+    char buf[64];
+    for (ssize_t n; (n = read(0, buf, sizeof(buf))) > 0;) if (write(to, buf, static_cast<size_t>(n)) != n) return 1;
+    for (int i = 3; i < argc; ++i) if (write(to, argv[i], strlen(argv[i])) < 0 || write(to, "\n", 1) != 1) return 1;
+    return 0;
+}
+
+void shell_command() {
+    int p[2];
+    if (pipe(p) != 0) return check(false, "pipe for system", errno);
+    check(system_gives("/boot/filetest --copy 1", 1, p[1], p[0], "some input\n", "some input\n"), "input and output of system", 1);
+    check(system_gives("/boot/filetest --copy 2 err", 2, p[1], p[0], "", "err\n"), "errors of system", 2);
+    check(system_gives("/boot/filetest --copy 1 'two  words' | /boot/filetest --copy 1 end", 1, p[1], p[0], "in\n", "in\ntwo  words\nend\n"), "pipeline of system", 1);
+    char command[500] = "/boot/filetest --copy 1 ", want[400] = {};
+    memset(want, 'w', 350);
+    strcat(command, want), strcat(want, "\n");
+    check(system_gives(command, 1, p[1], p[0], "", want), "long command of system", 350);
+    check(WEXITSTATUS(system("/boot/filetest --copy")) != 0, "status of system", 0);
+    close(p[0]), close(p[1]);
+    const int ctl = open("/dev/pts/1/ctl", O_WRONLY), master = open("/dev/pts/1/master", O_RDWR), slave = open("/dev/pts/1/slave", O_RDWR);
+    check(ctl >= 0 && master >= 0 && slave >= 0 && write(ctl, "reset", 5) == 5, "terminal for system", ctl);
+    check(system_gives("/boot/filetest --copy 1 one; /boot/filetest --copy 1 two | /boot/filetest --copy 1", 1, slave, master, "", "one\ntwo\n"), "system in a terminal", 1);
+    write(ctl, "reset", 5);
+    close(slave), close(master), close(ctl);
+}
+
 void close_on_exec() {
     enum { kPlain, kMarked, kOpened, kCopy, kCopy2, kCopy3, kLow, kCleared, kSocket, kBound, kUdp, kPipe, kPipeOut, kTerminal, kCount };
     int fd[kCount];
@@ -324,10 +376,11 @@ void close_on_exec() {
 
 } // namespace
 
-// filetest [files] [pipes]; with --after-exec, --arguments and --wait it is the program that the test executes
+// filetest [files] [pipes]; with --after-exec, --arguments, --copy and --wait it is the program that the test executes
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--after-exec") == 0) return after_exec(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--arguments") == 0) return long_arguments(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--copy") == 0) return argc > 2 ? copy(argc, argv) : 7;
     if (argc > 1 && strcmp(argv[1], "--wait") == 0) return getchar() == EOF && feof(stdin) ? 0 : 1;
     struct rlimit rl = {};
     getrlimit(RLIMIT_NOFILE, &rl);
@@ -343,6 +396,7 @@ extern "C" int main(int argc, char** argv) {
     short_write();
     close_on_exec();
     arguments();
+    shell_command();
     unlink(kFile);
     printf("[filetest] files=%d pipes=%d limit=%lu failed=%d\n", nf, np, static_cast<unsigned long>(rl.rlim_cur), g_bad);
     return g_bad ? 1 : 0;
