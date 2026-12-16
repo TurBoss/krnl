@@ -619,8 +619,8 @@ if [ -r /dev/dri/renderD128 ]; then
     virgl_out="$(LIBGL_DRIVERS_PATH=/usr/lib64/dri LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
         python3 - <<'PYEOF'
 import os, socket, struct, subprocess, sys, time
-vnc_sock = "/tmp/krnl_test_virgl_vnc.sock"
-mon_sock = "/tmp/krnl_test_virgl_mon.sock"
+vnc_sock = "build/test-virgl-vnc.sock"
+mon_sock = "build/test-virgl-mon.sock"
 for p in (vnc_sock, mon_sock):
     if os.path.exists(p): os.unlink(p)
 cmd = [
