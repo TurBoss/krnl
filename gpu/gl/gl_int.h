@@ -275,6 +275,10 @@ struct GlTexture : GlTexParams {
     GLenum   face_ifmt[6];    // cube maps: internal format of each face's level 0
     uint32_t buffer;          // buffer textures: the attached object, its texel format is ifmt
     size_t   buf_off, buf_size; // range of it, size 0 for all
+    // Texture views (GL_ARB_texture_view): textures share pipe_handle, each with its own format pipe_fmt and part of it
+    bool     shared;
+    uint32_t view_level, view_layer; // first ones in the storage
+    uint32_t imm_levels;             // GL_TEXTURE_IMMUTABLE_LEVELS
 };
 // Block data of a compressed image (gl_compress.cc)
 struct GlCompImage {
@@ -283,6 +287,7 @@ struct GlCompImage {
     abi::PipeFmt fmt;
     uint8_t* blocks; // of the layers in turn
     uint32_t z;      // of a single layer from comp_layer()
+    uint8_t* mem;    // allocation with the blocks, which the images of texture views share
 };
 constexpr uint8_t kPipeStaleBase = 1u << 0;
 constexpr uint8_t kPipeStaleMips = 1u << 1;
@@ -443,6 +448,7 @@ struct GlTexRt {
 struct GlImagePlace {
     uint32_t handle, level, layer;
     bool part = false; // one image of a mipmapped or layered texture, or stored in fewer components
+    abi::PipeFmt view = abi::PipeFmt::kNone; // format of a texture view, kNone: the storage's own
 };
 
 struct GlFbView {
@@ -651,6 +657,7 @@ constexpr uint32_t kSgTexObj = kSgTex | kSgFf | kSgFrag;
 struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      imm_pending; // Begin/End primitives wait for more to join (glsl_imm_flush)
     bool      ready;
+    uint8_t   image_caps; // of raw_images_ok() and classes_ok(), 0 before the first use
     uint64_t  sg_seq, sg_gen[kSgCount]; // state_changed: sequence of the last change of each group
     abi::IoRing ring;
     int32_t   drm_fd, shm_id;
@@ -973,6 +980,7 @@ struct TexBufferView {
     uint32_t swizzle, offset, elements;
 };
 bool tex_buffer_ok();
+abi::PipeFmt tex_buffer_fmt(GLenum ifmt); // kNone for formats buffer textures do not have
 bool tex_buffer_view(const GlTexture& t, TexBufferView& v);
 bool tex_buffer_level(const GlTexture& t, GLenum pname, GLint* v); // glGetTexLevelParameter
 void tex_buffer_deleted(uint32_t id);
@@ -1022,6 +1030,7 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     default:                      return nullptr;
     }
 }
+inline GlRbo* find_rbo(GlContext& g, uint32_t id) { return id && id <= g.rbos.count ? &g.rbos[id - 1u] : nullptr; }
 inline GlFbo* find_fbo(GlContext& g, uint32_t id) {
     return (id > 0u && id <= g.fbos.count) ? &g.fbos[id - 1u] : nullptr;
 }
@@ -1537,6 +1546,8 @@ struct TexPlace {
     uint32_t handle, level, w, h, d;
     abi::PipeFmt fmt;
     bool     stored; // apart from the chain, where a cube face has no layer
+    uint32_t first;  // storage layer of the first slice
+    abi::PipeFmt view; // format blits and targets name for texture views, else kNone
 };
 bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o);
 // Compressed textures (gl_compress.cc)
@@ -1562,11 +1573,48 @@ void comp_gen_mips(GlTexture& t);
 // Compressed image into the pipe texture: the whole image if it fits the mip chain, or a rectangle of one loaded layer
 void glsl_comp_load(GlTexture& t, const GlCompImage& im);
 void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+// Texels, or compressed blocks of dim x dim texels, of `bytes` each from rows at stride, as they are stored
+void glsl_tex_write(uint32_t dst, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bytes,
+                    uint32_t dim, const uint8_t* src, size_t stride);
+// A client pixel as a texel of t with the internal format ifmt, stored as fmt
+void glsl_texel(const GlTexture& t, GLenum ifmt, abi::PipeFmt fmt, GLenum format, GLenum type, const void* src, uint32_t out[4]);
+void glsl_clear_rect(uint32_t handle, uint32_t level, uint32_t layer, abi::PipeFmt fmt, const uint32_t r[4], const uint32_t texel[4]);
+// Texture image access by name (gl_image.cc)
+abi::PipeFmt raw_bits_fmt(uint32_t bytes);                               // integer format of that texel size
+void raw_comps(uint32_t bytes, const uint32_t* texel, uint32_t out[4]); // components of its texels
+bool raw_images_ok(); // texels of every format can be written and copied as they are stored
+bool classes_ok();    // and the formats of a view class have one texel size: GL_ARB_copy_image, GL_ARB_texture_view
+bool view_ok();       // GL_ARB_texture_view
+// Makes v, with target and formats set, a view of levels and layers of t
+struct ViewRange {
+    uint32_t level, levels, layer, layers;
+};
+bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r);
+void comp_view(GlTexture& t, GlTexture& v, const ViewRange& r); // its compressed images
+inline uint32_t tex_layer_count(const GlTexture& t) { return t.target == GL_TEXTURE_CUBE_MAP ? kCubeFaces : tex_layered(t) ? t.depth : 1u; }
+GLenum view_class(GLenum ifmt); // GL_NONE for formats without a class
+bool view_class_row(uint32_t i, GLenum& ifmt, GLenum& cls); // row of the table of them, false past the last
+// Extent of a level: cube map faces and the layers of every array are its depth
+struct TexBox {
+    uint32_t w, h, d;
+};
+bool level_box(const GlTexture& t, uint32_t level, TexBox& b); // false without an image
+// Region of a level as given to the API
+struct TexRegion {
+    GLint   x, y, z;
+    GLsizei w, h, d;
+    bool fit(const GlTexture& t, TexBox b); // in pipe slices from now on, false when it reaches out of b
+};
+// Decoded texels of one layer of a compressed image, like read_tex_slice
+void read_comp_slice(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, GLenum format, GLenum type,
+                     uint8_t* dst, size_t stride, size_t bpp);
+GlTexture* user_tex(GLuint name); // existing texture object, not a default one
 // Fixed-function BO of a texture: level 0 storage, and texels of one of its levels
 bool tex_gem_alloc(GlTexture& t, uint32_t w, uint32_t h, uint8_t fmt);
 void tex_gem_write(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, GLenum format,
                    GLenum type, const void* pixels);
 void tex_gen_mips(GlTexture& t);
+bool tex_format_param(GLenum base, GLenum ifmt, bool comp_signed, GLenum pname, GLint* params);
 bool tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
                     GLsizei depth, GLint border, GLenum format, GLenum type);
 void tex_image_12(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
@@ -1618,7 +1666,7 @@ void fb_tex_moved(const GlTexture& t); // its pipe storage was replaced
 bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
 void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
-                    GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored = 0);
+                    GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored = 0, uint32_t x = 0, uint32_t y = 0);
 void tex_discard(GlTexture& t); // before images are specified anew
 void tex_changed(GlTexture& t);
 void tex_detach(uint32_t name);
@@ -1648,6 +1696,7 @@ abi::PipeFmt ds_fmt(GLenum ifmt);
 inline bool fmt_is_ds(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
 }
+inline abi::PipeFmt tex_view_fmt(const GlTexture& t) { return t.shared && !fmt_is_ds(t.pipe_fmt) ? t.pipe_fmt : abi::PipeFmt::kNone; }
 // Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, half / float
 // RGBA for the GL_ARB_texture_float formats, the packed float formats, 16-bit or 10/10/10/2-bit normalized, or signed
 constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm, kSrgbFmt = abi::PipeFmt::kB8G8R8A8Srgb;
@@ -1657,10 +1706,12 @@ inline bool fmt_renderable(abi::PipeFmt f) { return f != abi::PipeFmt::kR9G9B9E5
 // Format that accesses the stored values without sRGB conversion
 inline abi::PipeFmt raw_fmt(abi::PipeFmt f) {
     using F = abi::PipeFmt;
-    return f == kSrgbFmt ? kColorFmt : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm : f;
+    return f == kSrgbFmt ? kColorFmt : f == F::kR8G8B8A8Srgb ? F::kR8G8B8A8Unorm : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm : f;
 }
 // The same as a view of an image, kNone: the image's own format
 inline abi::PipeFmt raw_view(abi::PipeFmt f) { return raw_fmt(f) == f ? abi::PipeFmt::kNone : raw_fmt(f); }
+// Of an image accessed as the format view, or as its own format f when that is kNone
+inline abi::PipeFmt raw_view(abi::PipeFmt view, abi::PipeFmt f) { return view != abi::PipeFmt::kNone ? raw_fmt(view) : raw_view(f); }
 abi::PipeFmt color_fmt(GLenum ifmt); // of the texels libGL converts from and to
 abi::PipeFmt store_fmt(GLenum base, abi::PipeFmt f); // of textures: f without the components the base format lacks
 uint32_t texel_bytes(abi::PipeFmt f);

@@ -28,9 +28,21 @@ GlCompImage* find(uint32_t serial, uint32_t level, uint32_t face) {
     return nullptr;
 }
 
+// Memory for blocks, counting the images that use it
+constexpr size_t kMemHead = 16u;
+uint32_t& mem_users(uint8_t* mem) { return *reinterpret_cast<uint32_t*>(mem - kMemHead); }
+uint8_t* mem_new(size_t bytes) {
+    auto* p = static_cast<uint8_t*>(usr::malloc(kMemHead + bytes));
+    if (!p) return nullptr;
+    return mem_users(p + kMemHead) = 1u, p + kMemHead;
+}
+void mem_drop(uint8_t* mem) {
+    if (mem && !--mem_users(mem)) usr::free(mem - kMemHead);
+}
+
 void remove(GlCompImage& im) {
     DynArray<GlCompImage>& v = ctx().comp_images;
-    usr::free(im.blocks);
+    mem_drop(im.mem);
     im = v[v.count - 1u];
     --v.count;
 }
@@ -88,7 +100,7 @@ void define(GlTexture& t, uint32_t k, uint32_t level, uint32_t face, GLenum ifmt
     if (level == 0u) {
         t.base_fmt = base_internal_format(static_cast<GLint>(ifmt)), t.ifmt = ifmt;
         if (face < kCubeFaces) t.face_ifmt[face] = ifmt;
-        if (k == kTgt2D && !tex_gem_alloc(t, w, h, 0u)) return usr::free(blk);
+        if (k == kTgt2D && !tex_gem_alloc(t, w, h, 0u)) return mem_drop(blk);
     }
     if (face < kCubeFaces) t.face_defined[face] &= ~(1u << level), cube_update(t);
     else t.pipe_defined &= ~(1u << level);
@@ -96,8 +108,8 @@ void define(GlTexture& t, uint32_t k, uint32_t level, uint32_t face, GLenum ifmt
         glsl_tex_image(t, 0u, 0u, 0u, w, h, w, GL_BGRA, GL_UNSIGNED_BYTE, nullptr, true, false, face < kCubeFaces ? face : 0u, d);
     comp_drop(t.serial, level, face);
     const size_t n = g.comp_images.count;
-    if (!g.comp_images.resize(n + 1u)) return usr::free(blk), set_err(GL_OUT_OF_MEMORY);
-    g.comp_images[n] = GlCompImage{t.serial, level, face, w, h, d, ifmt, comp_fmt(static_cast<GLint>(ifmt)), blk, 0u};
+    if (!g.comp_images.resize(n + 1u)) return mem_drop(blk), set_err(GL_OUT_OF_MEMORY);
+    g.comp_images[n] = GlCompImage{t.serial, level, face, w, h, d, ifmt, comp_fmt(static_cast<GLint>(ifmt)), blk, 0u, blk};
     glsl_comp_load(t, g.comp_images[n]);
     if (level == 0u) t.pipe_stale = 0u;
 }
@@ -206,9 +218,42 @@ void comp_drop_all(uint32_t serial) {
         else ++i;
 }
 
+// The images of v alias the memory of those of t; faces of cube maps move into one allocation first
+void comp_view(GlTexture& t, GlTexture& v, const ViewRange& r) {
+    DynArray<GlCompImage>& all = ctx().comp_images;
+    const bool from_cube = t.target == GL_TEXTURE_CUBE_MAP, to_cube = v.target == GL_TEXTURE_CUBE_MAP;
+    for (uint32_t l = 0; l < r.levels; ++l) {
+        const uint32_t sl = r.level + l;
+        const GlCompImage* im = comp_find(t, sl, from_cube ? 0u : kCubeFaces);
+        if (!im) return;
+        const size_t layer = static_cast<size_t>(comp_bytes(im->fmt, im->w, im->h, 1u));
+        bool joined = true;
+        for (uint32_t f = 1; from_cube && f < kCubeFaces; ++f) joined &= comp_find(t, sl, f)->blocks == im->blocks + f * layer;
+        if (!joined) {
+            uint8_t* mem = mem_new(layer * kCubeFaces);
+            if (!mem) return set_err(GL_OUT_OF_MEMORY);
+            mem_users(mem) = kCubeFaces;
+            for (uint32_t f = 0; f < kCubeFaces; ++f) {
+                GlCompImage& face = *find(t.serial, sl, f);
+                __builtin_memcpy(mem + f * layer, face.blocks, layer);
+                mem_drop(face.mem);
+                face.mem = mem, face.blocks = mem + f * layer;
+            }
+        }
+        const GlCompImage src = *im;
+        for (uint32_t f = 0; f < (to_cube ? kCubeFaces : 1u); ++f) {
+            const size_t n = all.count;
+            if (!all.resize(n + 1u)) return set_err(GL_OUT_OF_MEMORY);
+            all[n] = GlCompImage{v.serial, l, to_cube ? f : kCubeFaces, src.w, src.h, to_cube ? 1u : r.layers, v.ifmt,
+                                 comp_fmt(static_cast<GLint>(v.ifmt)), src.blocks + (r.layer + f) * layer, 0u, src.mem};
+            ++mem_users(src.mem);
+        }
+    }
+}
+
 void comp_release() {
     DynArray<GlCompImage>& v = ctx().comp_images;
-    for (size_t i = 0; i < v.count; ++i) usr::free(v[i].blocks);
+    for (size_t i = 0; i < v.count; ++i) mem_drop(v[i].mem);
     v.release();
 }
 
@@ -231,13 +276,13 @@ bool comp_decode(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint
 
 void comp_tex_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLenum ifmt, uint32_t w, uint32_t h,
                     uint32_t d, GLenum format, GLenum type, const void* pixels) {
-    GlCompImage im{0u, level, face, w, h, d, ifmt, comp_fmt(static_cast<GLint>(ifmt)), nullptr, 0u};
+    GlCompImage im{0u, level, face, w, h, d, ifmt, comp_fmt(static_cast<GLint>(ifmt)), nullptr, 0u, nullptr};
     const size_t n = comp_size(im);
     DynArray<uint32_t> px{};
-    if (!(im.blocks = static_cast<uint8_t*>(usr::malloc(n)))) return set_err(GL_OUT_OF_MEMORY);
+    if (!(im.blocks = mem_new(n))) return set_err(GL_OUT_OF_MEMORY);
     if (!pixels) __builtin_memset(im.blocks, 0, n);
     for (uint32_t z = 0; pixels && z < d; ++z) {
-        if (!unpack(ifmt, k, w, h, z, format, type, pixels, px)) return px.release(), usr::free(im.blocks);
+        if (!unpack(ifmt, k, w, h, z, format, type, pixels, px)) return px.release(), mem_drop(im.blocks);
         GlCompImage one = comp_layer(im, z);
         encode(one, 0u, 0u, w, h, px.data);
     }
@@ -312,8 +357,16 @@ void comp_gen_mips(GlTexture& t) {
                         px[(size_t{z} * nh + y) * nw + x] = o;
                     }
             w = nw, h = nh;
-            GlCompImage im{0u, l, f, w, h, d, ifmt, comp_fmt(static_cast<GLint>(ifmt)), nullptr, 0u};
-            if (!(im.blocks = static_cast<uint8_t*>(usr::malloc(comp_size(im))))) return quit(GL_OUT_OF_MEMORY);
+            if (const GlCompImage* have = t.immutable ? comp_find(t, l, f) : nullptr) { // in place, for the views of it
+                for (uint32_t z = 0; z < d; ++z) {
+                    GlCompImage lay = comp_layer(*have, z);
+                    encode(lay, 0u, 0u, w, h, px.data + size_t{z} * w * h);
+                    glsl_comp_upload(t, lay, 0u, 0u, w, h);
+                }
+                continue;
+            }
+            GlCompImage im{0u, l, f, w, h, d, ifmt, comp_fmt(static_cast<GLint>(ifmt)), nullptr, 0u, nullptr};
+            if (!(im.blocks = mem_new(comp_size(im)))) return quit(GL_OUT_OF_MEMORY);
             for (uint32_t z = 0; z < d; ++z) {
                 GlCompImage lay = comp_layer(im, z);
                 encode(lay, 0u, 0u, w, h, px.data + size_t{z} * w * h);
@@ -358,7 +411,7 @@ void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei wi
     if (static_cast<uint64_t>(size) != comp_bytes(f, w, h, d)) return set_err(GL_INVALID_VALUE);
     GlTexture* t = bound(k);
     if (!t || !ctx().ready || !w || !h || !d) return;
-    auto* blk = static_cast<uint8_t*>(usr::malloc(static_cast<size_t>(size)));
+    auto* blk = mem_new(static_cast<size_t>(size));
     if (!blk) return set_err(GL_OUT_OF_MEMORY);
     if (data) __builtin_memcpy(blk, data, static_cast<size_t>(size));
     else __builtin_memset(blk, 0, static_cast<size_t>(size));

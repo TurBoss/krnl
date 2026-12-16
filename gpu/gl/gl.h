@@ -2595,6 +2595,149 @@ void glWindowPos3iv(const GLint *v);
 void glWindowPos3s(GLshort x, GLshort y, GLshort z);
 void glWindowPos3sv(const GLshort *v);
 
+// GL_ARB_internalformat_query, GL_ARB_internalformat_query2, GL_ARB_clear_texture, GL_ARB_copy_image,
+// GL_ARB_get_texture_sub_image, GL_ARB_texture_view, GL_ARB_invalidate_subdata
+#define GL_NUM_SAMPLE_COUNTS                        0x9380u
+#define GL_IMAGE_FORMAT_COMPATIBILITY_TYPE          0x90C7u
+#define GL_INTERNALFORMAT_SUPPORTED                 0x826Fu
+#define GL_INTERNALFORMAT_PREFERRED                 0x8270u
+#define GL_INTERNALFORMAT_RED_SIZE                  0x8271u
+#define GL_INTERNALFORMAT_GREEN_SIZE                0x8272u
+#define GL_INTERNALFORMAT_BLUE_SIZE                 0x8273u
+#define GL_INTERNALFORMAT_ALPHA_SIZE                0x8274u
+#define GL_INTERNALFORMAT_DEPTH_SIZE                0x8275u
+#define GL_INTERNALFORMAT_STENCIL_SIZE              0x8276u
+#define GL_INTERNALFORMAT_SHARED_SIZE               0x8277u
+#define GL_INTERNALFORMAT_RED_TYPE                  0x8278u
+#define GL_INTERNALFORMAT_GREEN_TYPE                0x8279u
+#define GL_INTERNALFORMAT_BLUE_TYPE                 0x827Au
+#define GL_INTERNALFORMAT_ALPHA_TYPE                0x827Bu
+#define GL_INTERNALFORMAT_DEPTH_TYPE                0x827Cu
+#define GL_INTERNALFORMAT_STENCIL_TYPE              0x827Du
+#define GL_MAX_WIDTH                                0x827Eu
+#define GL_MAX_HEIGHT                               0x827Fu
+#define GL_MAX_DEPTH                                0x8280u
+#define GL_MAX_LAYERS                               0x8281u
+#define GL_MAX_COMBINED_DIMENSIONS                  0x8282u
+#define GL_COLOR_COMPONENTS                         0x8283u
+#define GL_DEPTH_COMPONENTS                         0x8284u
+#define GL_STENCIL_COMPONENTS                       0x8285u
+#define GL_COLOR_RENDERABLE                         0x8286u
+#define GL_DEPTH_RENDERABLE                         0x8287u
+#define GL_STENCIL_RENDERABLE                       0x8288u
+#define GL_FRAMEBUFFER_RENDERABLE                   0x8289u
+#define GL_FRAMEBUFFER_RENDERABLE_LAYERED           0x828Au
+#define GL_FRAMEBUFFER_BLEND                        0x828Bu
+#define GL_READ_PIXELS                              0x828Cu
+#define GL_READ_PIXELS_FORMAT                       0x828Du
+#define GL_READ_PIXELS_TYPE                         0x828Eu
+#define GL_TEXTURE_IMAGE_FORMAT                     0x828Fu
+#define GL_TEXTURE_IMAGE_TYPE                       0x8290u
+#define GL_GET_TEXTURE_IMAGE_FORMAT                 0x8291u
+#define GL_GET_TEXTURE_IMAGE_TYPE                   0x8292u
+#define GL_MIPMAP                                   0x8293u
+#define GL_MANUAL_GENERATE_MIPMAP                   0x8294u
+#define GL_AUTO_GENERATE_MIPMAP                     0x8295u
+#define GL_COLOR_ENCODING                           0x8296u
+#define GL_SRGB_READ                                0x8297u
+#define GL_SRGB_WRITE                               0x8298u
+#define GL_SRGB_DECODE_ARB                          0x8299u
+#define GL_FILTER                                   0x829Au
+#define GL_VERTEX_TEXTURE                           0x829Bu
+#define GL_TESS_CONTROL_TEXTURE                     0x829Cu
+#define GL_TESS_EVALUATION_TEXTURE                  0x829Du
+#define GL_GEOMETRY_TEXTURE                         0x829Eu
+#define GL_FRAGMENT_TEXTURE                         0x829Fu
+#define GL_COMPUTE_TEXTURE                          0x82A0u
+#define GL_TEXTURE_SHADOW                           0x82A1u
+#define GL_TEXTURE_GATHER                           0x82A2u
+#define GL_TEXTURE_GATHER_SHADOW                    0x82A3u
+#define GL_SHADER_IMAGE_LOAD                        0x82A4u
+#define GL_SHADER_IMAGE_STORE                       0x82A5u
+#define GL_SHADER_IMAGE_ATOMIC                      0x82A6u
+#define GL_IMAGE_TEXEL_SIZE                         0x82A7u
+#define GL_IMAGE_COMPATIBILITY_CLASS                0x82A8u
+#define GL_IMAGE_PIXEL_FORMAT                       0x82A9u
+#define GL_IMAGE_PIXEL_TYPE                         0x82AAu
+#define GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_TEST      0x82ACu
+#define GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_TEST    0x82ADu
+#define GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_WRITE     0x82AEu
+#define GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_WRITE   0x82AFu
+#define GL_TEXTURE_COMPRESSED_BLOCK_WIDTH           0x82B1u
+#define GL_TEXTURE_COMPRESSED_BLOCK_HEIGHT          0x82B2u
+#define GL_TEXTURE_COMPRESSED_BLOCK_SIZE            0x82B3u
+#define GL_CLEAR_BUFFER                             0x82B4u
+#define GL_TEXTURE_VIEW                             0x82B5u
+#define GL_VIEW_COMPATIBILITY_CLASS                 0x82B6u
+#define GL_FULL_SUPPORT                             0x82B7u
+#define GL_CAVEAT_SUPPORT                           0x82B8u
+#define GL_IMAGE_CLASS_4_X_32                       0x82B9u
+#define GL_IMAGE_CLASS_2_X_32                       0x82BAu
+#define GL_IMAGE_CLASS_1_X_32                       0x82BBu
+#define GL_IMAGE_CLASS_4_X_16                       0x82BCu
+#define GL_IMAGE_CLASS_2_X_16                       0x82BDu
+#define GL_IMAGE_CLASS_1_X_16                       0x82BEu
+#define GL_IMAGE_CLASS_4_X_8                        0x82BFu
+#define GL_IMAGE_CLASS_2_X_8                        0x82C0u
+#define GL_IMAGE_CLASS_1_X_8                        0x82C1u
+#define GL_IMAGE_CLASS_11_11_10                     0x82C2u
+#define GL_IMAGE_CLASS_10_10_10_2                   0x82C3u
+#define GL_VIEW_CLASS_128_BITS                      0x82C4u
+#define GL_VIEW_CLASS_96_BITS                       0x82C5u
+#define GL_VIEW_CLASS_64_BITS                       0x82C6u
+#define GL_VIEW_CLASS_48_BITS                       0x82C7u
+#define GL_VIEW_CLASS_32_BITS                       0x82C8u
+#define GL_VIEW_CLASS_24_BITS                       0x82C9u
+#define GL_VIEW_CLASS_16_BITS                       0x82CAu
+#define GL_VIEW_CLASS_8_BITS                        0x82CBu
+#define GL_VIEW_CLASS_S3TC_DXT1_RGB                 0x82CCu
+#define GL_VIEW_CLASS_S3TC_DXT1_RGBA                0x82CDu
+#define GL_VIEW_CLASS_S3TC_DXT3_RGBA                0x82CEu
+#define GL_VIEW_CLASS_S3TC_DXT5_RGBA                0x82CFu
+#define GL_VIEW_CLASS_RGTC1_RED                     0x82D0u
+#define GL_VIEW_CLASS_RGTC2_RG                      0x82D1u
+#define GL_VIEW_CLASS_BPTC_UNORM                    0x82D2u
+#define GL_VIEW_CLASS_BPTC_FLOAT                    0x82D3u
+#define GL_VIEW_CLASS_EAC_R11                       0x9383u
+#define GL_VIEW_CLASS_EAC_RG11                      0x9384u
+#define GL_VIEW_CLASS_ETC2_RGB                      0x9385u
+#define GL_VIEW_CLASS_ETC2_RGBA                     0x9386u
+#define GL_VIEW_CLASS_ETC2_EAC_RGBA                 0x9387u
+#define GL_VIEW_CLASS_ASTC_4x4_RGBA                 0x9388u
+#define GL_VIEW_CLASS_ASTC_5x4_RGBA                 0x9389u
+#define GL_VIEW_CLASS_ASTC_5x5_RGBA                 0x938Au
+#define GL_VIEW_CLASS_ASTC_6x5_RGBA                 0x938Bu
+#define GL_VIEW_CLASS_ASTC_6x6_RGBA                 0x938Cu
+#define GL_VIEW_CLASS_ASTC_8x5_RGBA                 0x938Du
+#define GL_VIEW_CLASS_ASTC_8x6_RGBA                 0x938Eu
+#define GL_VIEW_CLASS_ASTC_8x8_RGBA                 0x938Fu
+#define GL_VIEW_CLASS_ASTC_10x5_RGBA                0x9390u
+#define GL_VIEW_CLASS_ASTC_10x6_RGBA                0x9391u
+#define GL_VIEW_CLASS_ASTC_10x8_RGBA                0x9392u
+#define GL_VIEW_CLASS_ASTC_10x10_RGBA               0x9393u
+#define GL_VIEW_CLASS_ASTC_12x10_RGBA               0x9394u
+#define GL_VIEW_CLASS_ASTC_12x12_RGBA               0x9395u
+#define GL_CLEAR_TEXTURE                            0x9365u
+#define GL_TEXTURE_VIEW_MIN_LEVEL                   0x82DBu
+#define GL_TEXTURE_VIEW_NUM_LEVELS                  0x82DCu
+#define GL_TEXTURE_VIEW_MIN_LAYER                   0x82DDu
+#define GL_TEXTURE_VIEW_NUM_LAYERS                  0x82DEu
+#define GL_TEXTURE_IMMUTABLE_LEVELS                 0x82DFu
+void glGetInternalformativ(GLenum target, GLenum internalformat, GLenum pname, GLsizei count, GLint *params);
+void glGetInternalformati64v(GLenum target, GLenum internalformat, GLenum pname, GLsizei count, GLint64 *params);
+void glClearTexImage(GLuint texture, GLint level, GLenum format, GLenum type, const void *data);
+void glClearTexSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const void *data);
+void glCopyImageSubData(GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth);
+void glGetTextureSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, GLsizei bufSize, void *pixels);
+void glGetCompressedTextureSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLsizei bufSize, void *pixels);
+void glTextureView(GLuint texture, GLenum target, GLuint origtexture, GLenum internalformat, GLuint minlevel, GLuint numlevels, GLuint minlayer, GLuint numlayers);
+void glInvalidateTexSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth);
+void glInvalidateTexImage(GLuint texture, GLint level);
+void glInvalidateBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr length);
+void glInvalidateBufferData(GLuint buffer);
+void glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments);
+void glInvalidateSubFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height);
+
 void glGenProgramsARB(GLsizei n, GLuint *programs);
 void glDeleteProgramsARB(GLsizei n, const GLuint *programs);
 GLboolean glIsProgramARB(GLuint program);

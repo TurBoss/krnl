@@ -50,7 +50,7 @@ void tex_image_ms(uint32_t k, bool proxy, GLsizei samples, GLenum ifmt, GLsizei 
     tex_discard(*t);
     t->ifmt = ifmt, t->base_fmt = base;
     if (!glsl_tex_image_ms(*t, uw, uh, ud, n)) return set_err(GL_OUT_OF_MEMORY);
-    t->fixed_samples = fixed != GL_FALSE, t->immutable = storage;
+    t->fixed_samples = fixed != GL_FALSE, t->immutable = storage, t->imm_levels = storage;
     g.state_dirty = true;
     tex_changed(*t);
 }

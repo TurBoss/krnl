@@ -3169,6 +3169,44 @@ void glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLint x, GLi
     copy_tex_sub_12(target, level, xoffset, 0, x, y, width, 1);
 }
 
+// Component sizes and types of a texture image (GL 2.1 table 6.17); false for other parameters
+bool glint::tex_format_param(GLenum base, GLenum ifmt, bool comp_signed, GLenum pname, GLint* params) {
+    const bool rgb = base == GL_RGB || base == GL_RGBA;
+    const abi::PipeFmt fmt = color_fmt(ifmt);
+    GLint bits[4];
+    color_fmt_bits(fmt, bits);
+    const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : fmt_is_sint(fmt) ? GL_INT : fmt_is_int(fmt) ? GL_UNSIGNED_INT
+                                           : fmt_is_snorm(fmt) || comp_signed ? GL_SIGNED_NORMALIZED : GL_UNSIGNED_NORMALIZED);
+    switch (pname) {
+    case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_RED_TYPE:
+        *params = !rgb && base != GL_RED && base != GL_RG ? 0 : pname == GL_TEXTURE_RED_SIZE ? bits[0] : ctype;
+        break;
+    case GL_TEXTURE_GREEN_SIZE: case GL_TEXTURE_GREEN_TYPE:
+        *params = !rgb && base != GL_RG ? 0 : pname == GL_TEXTURE_GREEN_SIZE ? bits[1] : ctype;
+        break;
+    case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_BLUE_TYPE:
+        *params = !rgb ? 0 : pname == GL_TEXTURE_BLUE_SIZE ? bits[2] : ctype;
+        break;
+    case GL_TEXTURE_ALPHA_SIZE: case GL_TEXTURE_ALPHA_TYPE:
+        *params = base != GL_RGBA && base != GL_ALPHA && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_ALPHA_SIZE ? bits[3] : ctype;
+        break;
+    case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_LUMINANCE_TYPE:
+        *params = base != GL_LUMINANCE && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_LUMINANCE_SIZE ? bits[0] : ctype;
+        break;
+    case GL_TEXTURE_INTENSITY_SIZE: case GL_TEXTURE_INTENSITY_TYPE:
+        *params = base != GL_INTENSITY ? 0 : pname == GL_TEXTURE_INTENSITY_SIZE ? bits[0] : ctype;
+        break;
+    case GL_TEXTURE_SHARED_SIZE: *params = fmt == abi::PipeFmt::kR9G9B9E5Float ? 5 : 0; break;
+    case GL_TEXTURE_DEPTH_TYPE:
+        *params = !depth_base(base) ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
+        break;
+    case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
+    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL ? 8 : 0; break;
+    default: return false;
+    }
+    return true;
+}
+
 // Level parameters (GL 2.1 table 6.17) of the texture bound to target; undefined levels report zero.
 void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* params) {
     if (begin_reject()) return;
@@ -3214,12 +3252,6 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         base = t->base_fmt, ifmt = t->ifmt ? t->ifmt : 1;
         if (face < kCubeFaces) ifmt = t->face_ifmt[face], base = base_internal_format(static_cast<GLint>(ifmt));
     }
-    const bool rgb = base == GL_RGB || base == GL_RGBA;
-    const abi::PipeFmt fmt = color_fmt(ifmt);
-    GLint bits[4];
-    color_fmt_bits(fmt, bits);
-    const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : fmt_is_sint(fmt) ? GL_INT : fmt_is_int(fmt) ? GL_UNSIGNED_INT
-                                           : fmt_is_snorm(fmt) || (ci && gpu::bc::is_signed(ci->fmt)) ? GL_SIGNED_NORMALIZED : GL_UNSIGNED_NORMALIZED);
     switch (pname) {
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
@@ -3233,31 +3265,9 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         if (!ci) return set_err(GL_INVALID_OPERATION);
         *params = static_cast<GLint>(comp_size(*ci));
         break;
-    case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_RED_TYPE:
-        *params = !rgb && base != GL_RED && base != GL_RG ? 0 : pname == GL_TEXTURE_RED_SIZE ? bits[0] : ctype;
+    default:
+        if (!tex_format_param(base, ifmt, ci && gpu::bc::is_signed(ci->fmt), pname, params)) set_err(GL_INVALID_ENUM);
         break;
-    case GL_TEXTURE_GREEN_SIZE: case GL_TEXTURE_GREEN_TYPE:
-        *params = !rgb && base != GL_RG ? 0 : pname == GL_TEXTURE_GREEN_SIZE ? bits[1] : ctype;
-        break;
-    case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_BLUE_TYPE:
-        *params = !rgb ? 0 : pname == GL_TEXTURE_BLUE_SIZE ? bits[2] : ctype;
-        break;
-    case GL_TEXTURE_ALPHA_SIZE: case GL_TEXTURE_ALPHA_TYPE:
-        *params = base != GL_RGBA && base != GL_ALPHA && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_ALPHA_SIZE ? bits[3] : ctype;
-        break;
-    case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_LUMINANCE_TYPE:
-        *params = base != GL_LUMINANCE && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_LUMINANCE_SIZE ? bits[0] : ctype;
-        break;
-    case GL_TEXTURE_INTENSITY_SIZE: case GL_TEXTURE_INTENSITY_TYPE:
-        *params = base != GL_INTENSITY ? 0 : pname == GL_TEXTURE_INTENSITY_SIZE ? bits[0] : ctype;
-        break;
-    case GL_TEXTURE_SHARED_SIZE: *params = fmt == abi::PipeFmt::kR9G9B9E5Float ? 5 : 0; break;
-    case GL_TEXTURE_DEPTH_TYPE:
-        *params = !depth_base(base) ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
-        break;
-    case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
-    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL ? 8 : 0; break;
-    default: set_err(GL_INVALID_ENUM); break;
     }
 }
 void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat* params) {
@@ -3491,6 +3501,14 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     if (sampling_get(t, pname, params)) return;
     switch (pname) {
     case GL_TEXTURE_IMMUTABLE_FORMAT: *params = t.immutable ? 1.0f : 0.0f; break;
+    case GL_TEXTURE_IMMUTABLE_LEVELS: case GL_TEXTURE_VIEW_MIN_LEVEL: case GL_TEXTURE_VIEW_NUM_LEVELS:
+    case GL_TEXTURE_VIEW_MIN_LAYER: case GL_TEXTURE_VIEW_NUM_LAYERS: {
+        if (!view_ok()) return set_err(GL_INVALID_ENUM);
+        const uint32_t v = pname == GL_TEXTURE_IMMUTABLE_LEVELS ? t.imm_levels : pname == GL_TEXTURE_VIEW_MIN_LEVEL ? t.view_level
+                         : pname == GL_TEXTURE_VIEW_MIN_LAYER ? t.view_layer : pname == GL_TEXTURE_VIEW_NUM_LEVELS ? t.pipe_levels : tex_layer_count(t);
+        *params = t.immutable ? static_cast<float>(v) : 0.0f;
+        break;
+    }
     case GL_TEXTURE_PRIORITY:     *params = t.priority; break;
     case GL_TEXTURE_RESIDENT:     *params = 1.0f; break;
     case GL_TEXTURE_BASE_LEVEL:   *params = static_cast<float>(t.base_level); break;
@@ -4499,7 +4517,7 @@ static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yo
     GlTexture* texp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
     if (!texp || !sub_format_ok(*texp, format, type)) return;
     GlTexture& tex = *texp;
-    if (!g.ready || !pixels || width == 0 || height == 0 || tex.gem_handle == 0u) return;
+    if (!g.ready || !pixels || width == 0 || height == 0 || (tex.gem_handle == 0u && !tex.shared)) return;
     if (comp_find(tex, static_cast<uint32_t>(level), kCubeFaces))
         return comp_tex_sub_image(tex, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), xoffset, yoffset, 0, width, height, 1,
                                   format, type, pixels);
@@ -4822,9 +4840,9 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const int32_t s[4] = {x, up ? y : fb_h - y, x + width, up ? y + height : fb_h - (y + height)};
     const uint32_t clip[4] = {0u, 0u, at.w, at.h};
     // Colour copies keep the stored values
-    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_view(fmt);
-    const abi::PipeFmt sf = depth || !g.read_fbo ? abi::PipeFmt::kNone : raw_view(g.rfb.color_fmt);
-    glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : layer, src.layer, df, sf);
+    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_view(at.view, fmt);
+    const abi::PipeFmt sf = depth || !g.read_fbo ? abi::PipeFmt::kNone : raw_view(src.view, g.rfb.color_fmt);
+    glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : at.first + layer, src.layer, df, sf);
     g.state_dirty = true;
     tex_changed(t);
 }
@@ -6372,7 +6390,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
                             GLsizei height) {
     GlContext& g = ctx();
     GlTexture* tp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
-    if (!tp || tp->gem_handle == 0u || !fb_read_pixels_ok() || !width || !height) return;
+    if (!tp || (tp->gem_handle == 0u && !tp->shared) || !fb_read_pixels_ok() || !width || !height) return;
     if (comp_find(*tp, static_cast<uint32_t>(level), kCubeFaces))
         return comp_copy_sub_image(*tp, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), xoffset, yoffset, 0, x, y, width,
                                    height);
@@ -6403,8 +6421,8 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
             const int32_t s[4] = {x, up ? y : top - y, x + width, up ? y + height : top - (y + height)};
             const GlImagePlace src = fb_color_place(g);
             const uint32_t clip[4] = {0u, 0u, tw, th};
-            glsl_blit(tp->pipe_handle, 0u, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, 0u, src.layer, raw_view(tp->pipe_fmt),
-                      g.read_fbo ? raw_view(g.rfb.color_fmt) : abi::PipeFmt::kNone);
+            glsl_blit(tp->pipe_handle, tp->view_level, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, tp->view_layer, src.layer,
+                      raw_view(tex_view_fmt(*tp), tp->pipe_fmt), g.read_fbo ? raw_view(src.view, g.rfb.color_fmt) : abi::PipeFmt::kNone);
             tp->pipe_defined |= 1u;
             tp->gem_stale = true;
             if (tp->auto_mips) tex_gen_mips(*tp);
@@ -6617,7 +6635,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
         const int32_t s[4] = {cx0, static_cast<int32_t>(src_y), cx1, static_cast<int32_t>(src_y) + clip_h};
         const uint32_t clip[4] = {0u, 0u, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h)};
         const uint32_t mask = depth || stencil ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
-        glsl_blit(scratch, 0u, at.handle, at.level, d, s, clip, mask, false, 0u, at.layer);
+        glsl_blit(scratch, 0u, at.handle, at.level, d, s, clip, mask, false, 0u, at.layer, abi::PipeFmt::kNone, at.view);
         flush_cs();
         at = {scratch, 0u, 0u}, src_x = src_y = 0u;
     }
@@ -6772,6 +6790,21 @@ void* krnl_gl_get_proc_address(const char* name) {
 #define GL_PROC(fn) {#fn, reinterpret_cast<void*>(&fn)}
 #define GL_PROC_ALIAS(alias, fn) {#alias, reinterpret_cast<void*>(&fn)}
     static const Entry kEntries[] = {
+        // OpenGL 4.x extensions
+        GL_PROC(glGetInternalformativ),
+        GL_PROC(glGetInternalformati64v),
+        GL_PROC(glClearTexImage),
+        GL_PROC(glClearTexSubImage),
+        GL_PROC(glCopyImageSubData),
+        GL_PROC(glGetTextureSubImage),
+        GL_PROC(glGetCompressedTextureSubImage),
+        GL_PROC(glTextureView),
+        GL_PROC(glInvalidateTexSubImage),
+        GL_PROC(glInvalidateTexImage),
+        GL_PROC(glInvalidateBufferSubData),
+        GL_PROC(glInvalidateBufferData),
+        GL_PROC(glInvalidateFramebuffer),
+        GL_PROC(glInvalidateSubFramebuffer),
         // GL 1.0 - 1.5 core
         GL_PROC(glActiveTexture),
         GL_PROC_ALIAS(glActiveTextureARB, glActiveTexture),

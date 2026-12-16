@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView };
 
 struct Ext {
     const char* name;
@@ -52,8 +52,10 @@ constexpr Ext kExts[] = {
     {"GL_ARB_base_instance", kInstancing},
     {"GL_ARB_blend_func_extended", kDualSrc},
     {"GL_ARB_clear_buffer_object", kGlsl},
+    {"GL_ARB_clear_texture", kImgRaw},
     {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_compatibility", kCompat},
+    {"GL_ARB_copy_image", kImgCopy},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
     {"GL_ARB_depth_clamp", kDepthClamp},
     {"GL_ARB_depth_texture", kShadow, true},
@@ -70,9 +72,13 @@ constexpr Ext kExts[] = {
     {"GL_ARB_fragment_shader", kGlsl},
     {"GL_ARB_framebuffer_object", kGlsl},
     {"GL_ARB_framebuffer_sRGB", kSrgb},
+    {"GL_ARB_get_texture_sub_image", kGlsl},
     {"GL_ARB_half_float_pixel", kColorFloat},
     {"GL_ARB_half_float_vertex", kGlsl},
     {"GL_ARB_instanced_arrays", kInstancing},
+    {"GL_ARB_internalformat_query", kGlsl},
+    {"GL_ARB_internalformat_query2", kGlsl},
+    {"GL_ARB_invalidate_subdata", kGlsl},
     {"GL_ARB_multi_draw_indirect", kInstancing},
     {"GL_ARB_occlusion_query", kQuery, true},
     {"GL_ARB_occlusion_query2", kQuery},
@@ -96,6 +102,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_rectangle", kGlsl},
     {"GL_ARB_texture_storage", kGlsl},
     {"GL_ARB_texture_swizzle", kGlsl},
+    {"GL_ARB_texture_view", kTexView},
     {"GL_ARB_uniform_buffer_object", kGlsl},
     {"GL_ARB_vertex_program", kGlsl, true},
     {"GL_ARB_vertex_shader", kGlsl},
@@ -168,6 +175,9 @@ bool has(Need n) {
     case kCubeArray: return cube_array_ok();
     case kRgb10Ui: return rgb10_a2ui_ok();
     case kAniso: return max_aniso() != 0u;
+    case kImgRaw: return raw_images_ok();
+    case kImgCopy: return classes_ok();
+    case kTexView: return view_ok();
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;

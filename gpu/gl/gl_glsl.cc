@@ -171,6 +171,12 @@ struct TexImage {
     uint32_t face; // cube map face the image belongs to
 };
 
+// Storage of an immutable texture and its views
+struct SharedImages {
+    uint32_t handle, users;
+    abi::DrmReq req; // that created it
+};
+
 // GLSL program lacking a stage combined with the ARB program for it
 struct MixEntry {
     const ProgObj* glsl;
@@ -202,6 +208,7 @@ struct ArbEntry {
 struct GlslState {
     Vec<uint32_t> fmt_caps; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps), empty when the pipe does not report them
     Vec<TexImage> tex_images;
+    Vec<SharedImages> shared;
     Vec<Obj> objs; // shader and program names share one namespace (name = index + 1)
     ProgObj* cur = nullptr;
     GLuint cur_name = 0;
@@ -1794,13 +1801,16 @@ void emit_targets() {
     const GlImagePlace zs = g.bound_fbo ? g.dfb.zs_at : GlImagePlace{g.z_bo, 0u, 0u};
     // sRGB buffers take stored values unless GL_FRAMEBUFFER_SRGB encodes
     const bool raw = g.bound_fbo && g.dfb.any_srgb && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
-    const uint32_t len = 5 + (raw ? 4 : 3) * n;
+    bool views = raw;
+    for (uint32_t i = 0; i < n; ++i) views |= color[i].view != abi::PipeFmt::kNone;
+    const uint32_t len = 5 + (views ? 4 : 3) * n;
     uint32_t w[5 + 4 * kMaxDrawBuffers];
     hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(len));
     w[1] = n, w[2] = zs.handle ? zs.handle : abi::kPipeNone, w[3] = zs.level, w[4] = zs.layer;
     for (uint32_t i = 0; i < n; ++i)
         w[5 + 3 * i] = color[i].handle ? color[i].handle : abi::kPipeNone, w[6 + 3 * i] = color[i].level, w[7 + 3 * i] = color[i].layer;
-    for (uint32_t i = 0; raw && i < n; ++i) w[5 + 3 * n + i] = color[i].handle ? static_cast<uint32_t>(raw_view(g.dfb.fmts[i])) : 0u;
+    for (uint32_t i = 0; views && i < n; ++i)
+        w[5 + 3 * n + i] = color[i].handle ? static_cast<uint32_t>(raw ? raw_view(color[i].view, g.dfb.fmts[i]) : color[i].view) : 0u;
     emit(key_of(GpuCmdOp::kPipeSetTargets), w, len);
 }
 
@@ -2123,11 +2133,17 @@ void emit_textures(const ProgObj& p) {
             w[1] = pipe_stage(s), w[2] = at, w[3] = handle;
             w[4] = static_cast<uint32_t>(k == kTgt2DMS ? abi::PipeTexTarget::k2DMS : k == kTgt2DMSArray ? abi::PipeTexTarget::k2DMSArray : k < kTgtCount ? pipe_target(tgt_enum(k)) : abi::PipeTexTarget::k2D);
             w[5] = t ? swizzle(*t, su.scalar) : abi::kPipeSwz0 | abi::kPipeSwz0 << 8 | abi::kPipeSwz0 << 16 | abi::kPipeSwz1 << 24;
-            w[6] = base, w[7] = last;
+            const uint32_t first = t ? t->view_level : 0u;
+            w[6] = first + base, w[7] = first + last;
             // Stored values of sRGB images without decoding (EXT_texture_sRGB_decode)
             const bool raw = t && sm->srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t->pipe_fmt) != t->pipe_fmt;
-            if (raw) hdr(w, GpuCmdOp::kPipeSetTexture, 11), w[8] = w[9] = 0u, w[10] = static_cast<uint32_t>(raw_fmt(t->pipe_fmt));
-            emit(kKeyTex + s * kMaxUnits + at, w, raw ? 11u : 8u);
+            const bool view = raw || (t && t->shared);
+            if (view) {
+                hdr(w, GpuCmdOp::kPipeSetTexture, 11);
+                w[8] = t->view_layer, w[9] = t->shared && t->target != GL_TEXTURE_3D ? tex_layer_count(*t) : 0u;
+                w[10] = static_cast<uint32_t>(raw ? raw_fmt(t->pipe_fmt) : fmt_is_ds(t->pipe_fmt) ? abi::PipeFmt::kNone : t->pipe_fmt);
+            }
+            emit(kKeyTex + s * kMaxUnits + at, w, view ? 11u : 8u);
             hdr(w, GpuCmdOp::kPipeSetSampler, 18);
             if (!t) {
                 const uint32_t edge = wrap(GL_CLAMP_TO_EDGE), nearest = static_cast<uint32_t>(abi::PipeFilter::kNearest);
@@ -4513,7 +4529,15 @@ namespace {
 void tex_pipe_free(GlTexture& t) {
     state_changed(kSgTexObj);
     if (!t.pipe_handle) return;
-    gem_close(t.pipe_handle);
+    bool last = true;
+    for (size_t i = 0; t.shared && i < S()->shared.size(); ++i) {
+        Vec<SharedImages>& v = S()->shared;
+        if (v[i].handle != t.pipe_handle) continue;
+        if ((last = !--v[i].users)) v[i] = v.back(), v.pop();
+        break;
+    }
+    if (last) gem_close(t.pipe_handle);
+    t.shared = false, t.view_level = t.view_layer = 0u;
     t.pipe_handle = t.pipe_levels = t.pipe_defined = 0;
     t.pipe_w = t.pipe_h = t.pipe_d = 0, t.pipe_fmt = abi::PipeFmt::kNone;
 }
@@ -4821,10 +4845,73 @@ bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_
 bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o) {
     if (level < 32u && t.pipe_handle && tex_levels(t, face) >> level & 1u) {
         auto dim = [level](uint32_t v) { return v >> level ? v >> level : 1u; };
-        return o = {t.pipe_handle, level, dim(t.width), dim(t.height), tex_slices(t, t.depth, level), t.pipe_fmt, false}, true;
+        return o = {t.pipe_handle, t.view_level + level, dim(t.width), dim(t.height), tex_slices(t, t.depth, level), t.pipe_fmt, false,
+                    t.view_layer, tex_view_fmt(t)}, true;
     }
-    o = {0u, 0u, 0u, 0u, 1u, tex_pipe_fmt(t), true};
+    o = {0u, 0u, 0u, 0u, 1u, tex_pipe_fmt(t), true, 0u, abi::PipeFmt::kNone};
     return (o.handle = glsl_tex_stored(t, level, face, o.w, o.h, o.d)) != 0u;
+}
+
+// Stores the colours of a shared image in RGBA order, the one in which other 32-bit formats see the bits GL defines
+static bool shared_to_rgba(SharedImages& s) {
+    abi::DrmReq r = s.req;
+    const auto fmt = static_cast<abi::PipeFmt>(r.fmt) == kSrgbFmt ? abi::PipeFmt::kR8G8B8A8Srgb : abi::PipeFmt::kR8G8B8A8Unorm;
+    r.fmt = static_cast<uint32_t>(fmt);
+    const uint32_t h = gem_create(r), old = s.handle;
+    if (!h) return set_err(GL_OUT_OF_MEMORY), false;
+    const bool is3d = r.target == static_cast<uint32_t>(abi::PipeTexTarget::k3D);
+    for (uint32_t l = 0; l < r.levels; ++l) {
+        const uint32_t w = r.width >> l ? r.width >> l : 1u, lh = r.height >> l ? r.height >> l : 1u;
+        const uint32_t d = !is3d ? r.depth : r.depth >> l ? r.depth >> l : 1u;
+        const int32_t rc[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(lh)};
+        const uint32_t clip[4] = {0u, 0u, w, lh};
+        for (uint32_t z = 0; z < d; ++z)
+            glsl_blit(h, l, old, l, rc, rc, clip, abi::kPipeBlitColor, false, z, z, abi::PipeFmt::kR8G8B8A8Unorm, kColorFmt);
+    }
+    gem_close(old);
+    s.req = r, s.handle = h;
+    DynArray<GlTexture>& v = ctx().textures;
+    for (size_t i = 0; i < v.count; ++i) {
+        GlTexture& t = v[i];
+        if (!t.allocated || t.pipe_handle != old) continue;
+        t.pipe_handle = h, t.pipe_fmt = t.pipe_fmt == kSrgbFmt ? abi::PipeFmt::kR8G8B8A8Srgb : abi::PipeFmt::kR8G8B8A8Unorm;
+        tex_changed(t);
+    }
+    return true;
+}
+
+bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r) {
+    state_changed(kSgTexObj);
+    flush_tris();
+    Vec<SharedImages>& all = S()->shared;
+    size_t i = 0;
+    while (t.shared && i < all.size() && all[i].handle != t.pipe_handle) ++i;
+    if (!t.shared) {
+        SharedImages s{t.pipe_handle, 1u, {}};
+        s.req.flags = abi::kGemFlagTexture, s.req.width = t.pipe_w, s.req.height = t.pipe_h, s.req.depth = t.pipe_d;
+        s.req.levels = t.pipe_levels, s.req.pitch = t.samples, s.req.fmt = static_cast<uint32_t>(t.pipe_fmt);
+        s.req.target = static_cast<uint32_t>(pipe_target(t.target));
+        i = all.size();
+        if (!all.push(s)) return set_err(GL_OUT_OF_MEMORY), false;
+        t.shared = true;
+    }
+    auto bgra = [](abi::PipeFmt f) { return raw_fmt(f) == kColorFmt; };
+    abi::PipeFmt fmt = tex_pipe_fmt(v);
+    if (bgra(t.pipe_fmt) && !bgra(fmt) && !shared_to_rgba(all[i])) return false;
+    if (!bgra(t.pipe_fmt) && bgra(fmt)) fmt = fmt == kSrgbFmt ? abi::PipeFmt::kR8G8B8A8Srgb : abi::PipeFmt::kR8G8B8A8Unorm;
+    ++all[i].users;
+    auto dim = [&](uint32_t n) { return n >> r.level ? n >> r.level : 1u; };
+    const bool is3d = t.target == GL_TEXTURE_3D;
+    v.shared = true, v.pipe_handle = t.pipe_handle, v.pipe_fmt = fmt, v.samples = t.samples, v.fixed_samples = t.fixed_samples;
+    v.width = v.pipe_w = dim(t.width), v.height = v.pipe_h = dim(t.height), v.depth = v.pipe_d = is3d ? dim(t.depth) : r.layers;
+    v.view_level = t.view_level + r.level, v.view_layer = t.view_layer + r.layer;
+    v.pipe_levels = r.levels, v.pipe_defined = r.levels < 32u ? (1u << r.levels) - 1u : ~0u;
+    v.storage_levels = t.samples ? 0u : r.levels, v.imm_levels = t.imm_levels, v.immutable = true;
+    for (uint32_t f = 0; f < kCubeFaces && v.target == GL_TEXTURE_CUBE_MAP; ++f) v.face_defined[f] = v.pipe_defined, v.face_ifmt[f] = v.ifmt;
+    clamp_levels(v);
+    comp_view(t, v, r);
+    tex_changed(v);
+    return true;
 }
 
 uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint32_t& w, uint32_t& h, uint32_t& d) {
@@ -4836,6 +4923,33 @@ uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint
 }
 
 namespace {
+// n client pixels to texels of t in the format zf, and these to the storage format sf through tmp where it differs
+void store_texels(const GlTexture& t, abi::PipeFmt zf, abi::PipeFmt sf, GLenum format, GLenum type, const uint8_t* src,
+                  uint32_t n, uint32_t* tmp, uint8_t* dst) {
+    if (!depth_base(t.base_fmt)) {
+        uint32_t* out = sf != zf ? tmp : reinterpret_cast<uint32_t*>(dst);
+        if (fmt_is_int(zf)) px_texels_int(format, type, src, n, t.base_fmt, zf, out);
+        else if (fmt_wide(zf)) px_texels_float(format, type, src, n, t.base_fmt, zf, out);
+        else px_texels(format, type, src, n, t.base_fmt, false, out);
+        if (sf != zf) narrow_texels(zf, sf, out, n, dst);
+        return;
+    }
+    const size_t bpp = px_bytes(format, type);
+    const uint32_t words = fmt_words(zf);
+    for (uint32_t c = 0; c < n; ++c) {
+        DsTexel px{};
+        if (format == GL_DEPTH_STENCIL) {
+            px = px_unpack_ds(type, src + c * bpp);
+            if (t.base_fmt != GL_DEPTH_STENCIL) px.s = 0u;
+        } else {
+            float v[4];
+            px_unpack(format, type, src + c * bpp, v);
+            px.z = v[0] > 0.0f ? (v[0] < 1.0f ? v[0] : 1.0f) : 0.0f;
+        }
+        ds_store(zf, reinterpret_cast<uint32_t*>(dst) + size_t{c} * words, px);
+    }
+}
+
 // Texel rows of an image into (level, layer z) of pipe texture dst through kTexWrite chunks
 void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z, uint32_t x, uint32_t y, uint32_t w,
                 uint32_t h, uint32_t img_w, GLenum format, GLenum type, const void* pixels, bool use_pixel_store,
@@ -4843,7 +4957,6 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     GlContext& g = ctx();
     const bool is3d = tex_stacked(t);
     flush_tris();
-    const bool zfmt = depth_base(t.base_fmt);
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
     const size_t src_bpp = px_bytes(format, type);
     const size_t row_px = (use_pixel_store && g.unpack_row_len > 0u) ? g.unpack_row_len : img_w;
@@ -4856,10 +4969,11 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     const size_t skip_img = use_pixel_store && is3d ? g.unpack_skip_imgs : 0u;
     // Rows (or row pieces) per kTexWrite chunk; uploads beyond one command stream go out in bulk
     const abi::PipeFmt zf = image_fmt(t.base_fmt, t.ifmt);
-    const abi::PipeFmt sf = store_fmt(t.base_fmt, zf);
-    const uint32_t words = fmt_words(zf), tb = texel_bytes(sf), row_bytes = w * tb;
+    const abi::PipeFmt sf = dst == t.pipe_handle ? t.pipe_fmt : store_fmt(t.base_fmt, zf);
+    if (dst == t.pipe_handle) dst_level += t.view_level, z += t.view_layer;
+    const uint32_t tb = texel_bytes(sf), row_bytes = w * tb;
     Vec<uint32_t> texels; // a row before its components are dropped
-    if (sf != zf && !texels.resize(size_t{w} * words)) return set_err(GL_OUT_OF_MEMORY);
+    if (sf != zf && !texels.resize(size_t{w} * fmt_words(zf))) return set_err(GL_OUT_OF_MEMORY);
     const uint64_t total = uint64_t{row_bytes} * h * d;
     Bulk bk(total);
     const bool bulk = total > kCsPayload && row_bytes <= kMaxCmdPayload && bk.ready();
@@ -4877,29 +4991,9 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 auto* buf = reinterpret_cast<uint32_t*>(bulk ? bk.push(GpuCmdOp::kTexWrite, a, 7, nr * nc * tb)
                                                              : push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * tb));
                 if (!buf) return set_err(GL_OUT_OF_MEMORY);
-                for (uint32_t r = 0; r < nr; ++r) {
-                    const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
-                    if (!zfmt) {
-                        uint32_t* out = sf != zf ? texels.data() : buf + size_t{r} * nc * words;
-                        if (fmt_is_int(zf)) px_texels_int(format, type, row, nc, t.base_fmt, zf, out);
-                        else if (fmt_wide(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, out);
-                        else px_texels(format, type, row, nc, t.base_fmt, false, out);
-                        if (sf != zf) narrow_texels(zf, sf, out, nc, reinterpret_cast<uint8_t*>(buf) + size_t{r} * nc * tb);
-                        continue;
-                    }
-                    for (uint32_t c = 0; c < nc; ++c) {
-                        DsTexel px{};
-                        if (format == GL_DEPTH_STENCIL) {
-                            px = px_unpack_ds(type, row + c * src_bpp);
-                            if (t.base_fmt != GL_DEPTH_STENCIL) px.s = 0u;
-                        } else {
-                            float v[4];
-                            px_unpack(format, type, row + c * src_bpp, v);
-                            px.z = v[0] > 0.0f ? (v[0] < 1.0f ? v[0] : 1.0f) : 0.0f;
-                        }
-                        ds_store(zf, buf + size_t{r * nc + c} * words, px);
-                    }
-                }
+                for (uint32_t r = 0; r < nr; ++r)
+                    store_texels(t, zf, sf, format, type, img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp, nc,
+                                 texels.data(), reinterpret_cast<uint8_t*>(buf) + size_t{r} * nc * tb);
             }
         }
     }
@@ -5255,8 +5349,7 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
                abi::PipeFmt dst_fmt, abi::PipeFmt src_fmt) {
     if (!ctx().glsl) return;
     flush_tris();
-    // View formats matter for sRGB images only
-    const uint32_t n = srgb_ok() && (dst_fmt != abi::PipeFmt::kNone || src_fmt != abi::PipeFmt::kNone) ? 23u : 21u;
+    const uint32_t n = dst_fmt != abi::PipeFmt::kNone || src_fmt != abi::PipeFmt::kNone ? 23u : 21u;
     uint32_t w[23];
     hdr(w, GpuCmdOp::kPipeBlitRegion, n);
     w[1] = dst, w[2] = dst_level, w[3] = dst_layer, w[4] = src, w[5] = src_level, w[6] = src_layer;
@@ -5290,20 +5383,48 @@ void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uin
             });
         return px.release();
     }
-    flush_tris();
     const uint32_t bb = gpu::bc::block_bytes(im.fmt), stride = (im.w + 3u) / 4u * bb;
-    const uint32_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u, room = payload_room(uint64_t{bw} * bh * bb);
-    const uint32_t cols = room / bb < bw ? room / bb : bw, rows = cols < bw ? 1u : room / (bw * bb);
+    glsl_tex_write(t.pipe_handle, t.view_level + im.level, t.view_layer + layer, x, y, w, h, bb, 4u, im.blocks + size_t{y / 4u} * stride + size_t{x / 4u} * bb, stride);
+}
+
+void glsl_tex_write(uint32_t dst, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bytes,
+                    uint32_t dim, const uint8_t* src, size_t stride) {
+    flush_tris();
+    const uint32_t bw = (w + dim - 1u) / dim, bh = (h + dim - 1u) / dim, room = payload_room(uint64_t{bw} * bh * bytes);
+    const uint32_t cols = room / bytes < bw ? room / bytes : bw, rows = cols < bw ? 1u : room / (bw * bytes);
     for (uint32_t r = 0; r < bh; r += rows)
         for (uint32_t c = 0; c < bw; c += cols) {
             const uint32_t nr = bh - r < rows ? bh - r : rows, nc = bw - c < cols ? bw - c : cols;
-            const uint32_t tw = w - c * 4u < nc * 4u ? w - c * 4u : nc * 4u, th = h - r * 4u < nr * 4u ? h - r * 4u : nr * 4u;
-            const uint32_t a[7] = {t.pipe_handle, im.level, layer, x + c * 4u, y + r * 4u, tw, th};
-            uint8_t* d = push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * bb);
+            const uint32_t tw = w - c * dim < nc * dim ? w - c * dim : nc * dim, th = h - r * dim < nr * dim ? h - r * dim : nr * dim;
+            const uint32_t a[7] = {dst, level, layer, x + c * dim, y + r * dim, tw, th};
+            uint8_t* d = push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * bytes);
             for (uint32_t i = 0; i < nr; ++i)
-                __builtin_memcpy(d + size_t{i} * nc * bb,
-                                 im.blocks + size_t{y / 4u + r + i} * stride + size_t{x / 4u + c} * bb, nc * bb);
+                __builtin_memcpy(d + size_t{i} * nc * bytes, src + (size_t{r} + i) * stride + size_t{c} * bytes, nc * bytes);
         }
+}
+
+void glsl_texel(const GlTexture& t, GLenum ifmt, abi::PipeFmt fmt, GLenum format, GLenum type, const void* src, uint32_t out[4]) {
+    uint32_t tmp[4] = {};
+    store_texels(t, image_fmt(t.base_fmt, ifmt), fmt, format, type, static_cast<const uint8_t*>(src), 1u, tmp, reinterpret_cast<uint8_t*>(out));
+}
+
+void glsl_clear_rect(uint32_t handle, uint32_t level, uint32_t layer, abi::PipeFmt fmt, const uint32_t r[4], const uint32_t texel[4]) {
+    flush_tris();
+    const bool zs = fmt_is_ds(fmt);
+    uint32_t w[10];
+    hdr(w, GpuCmdOp::kPipeSetTargets, zs ? 5 : 9);
+    w[1] = zs ? 0u : 1u, w[2] = zs ? handle : abi::kPipeNone, w[3] = zs ? level : 0u, w[4] = zs ? layer : 0u;
+    w[5] = handle, w[6] = level, w[7] = layer, w[8] = static_cast<uint32_t>(raw_bits_fmt(texel_bytes(fmt)));
+    emit(key_of(GpuCmdOp::kPipeSetTargets), w, zs ? 5u : 9u);
+    hdr(w, GpuCmdOp::kPipeSetScissor, 6);
+    w[1] = 1u, w[2] = r[0], w[3] = r[1], w[4] = r[2], w[5] = r[3];
+    emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
+    const DsTexel d = zs ? ds_load(fmt, texel) : DsTexel{};
+    hdr(w, GpuCmdOp::kPipeClear, 8);
+    w[1] = abi::kPipeClearNoMasks | (zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : abi::kPipeClearColor);
+    raw_comps(texel_bytes(fmt), texel, w + 2);
+    w[6] = fbits(static_cast<float>(d.z)), w[7] = d.s;
+    push_words(w, 8);
 }
 
 // Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).
@@ -5321,6 +5442,8 @@ void glsl_tex_gen_mips(GlTexture& t) {
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) + 1u < t.pipe_levels
                      ? static_cast<uint32_t>(t.max_level) + 1u : t.pipe_levels;
+    const abi::PipeFmt own = tex_view_fmt(t);
+    const uint32_t vl = t.view_level, vf = t.view_layer;
     for (uint32_t f = 0; f < (cube ? kCubeFaces : tex_layered(t) ? t.pipe_d : 1u); ++f)
         for (uint32_t l = base + 1u; l < q; ++l) {
             const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u;
@@ -5330,17 +5453,19 @@ void glsl_tex_gen_mips(GlTexture& t) {
                 const int32_t d[4] = {0, 0, static_cast<int32_t>(dw), static_cast<int32_t>(dh)};
                 const int32_t s[4] = {0, 0, static_cast<int32_t>(sw), static_cast<int32_t>(sh)};
                 const uint32_t clip[4] = {0u, 0u, dw, dh};
-                glsl_blit(t.pipe_handle, l, t.pipe_handle, l - 1, d, s, clip, abi::kPipeBlitDepth, dw != sw || dh != sh,
-                          f, f);
+                glsl_blit(t.pipe_handle, vl + l, t.pipe_handle, vl + l - 1, d, s, clip, abi::kPipeBlitDepth, dw != sw || dh != sh,
+                          vf + f, vf + f);
                 tex_mark_defined(t, f, l);
                 continue;
             }
-            if (t.srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t.pipe_fmt) != t.pipe_fmt) { // averages the stored values
+            const bool skip = t.srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t.pipe_fmt) != t.pipe_fmt; // averages the stored values
+            if (skip || own != abi::PipeFmt::kNone) {
                 const int32_t d[4] = {0, 0, static_cast<int32_t>(dw), static_cast<int32_t>(dh)};
                 const int32_t s[4] = {0, 0, static_cast<int32_t>(sw), static_cast<int32_t>(sh)};
                 const uint32_t clip[4] = {0u, 0u, dw, dh};
-                glsl_blit(t.pipe_handle, l, t.pipe_handle, l - 1, d, s, clip, abi::kPipeBlitColor, dw != sw || dh != sh, f, f,
-                          raw_fmt(t.pipe_fmt), raw_fmt(t.pipe_fmt));
+                const abi::PipeFmt as = skip ? raw_fmt(t.pipe_fmt) : own;
+                glsl_blit(t.pipe_handle, vl + l, t.pipe_handle, vl + l - 1, d, s, clip, abi::kPipeBlitColor, dw != sw || dh != sh, vf + f,
+                          vf + f, as, as);
                 tex_mark_defined(t, f, l);
                 continue;
             }
@@ -5374,9 +5499,10 @@ void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32
     if (!ctx().glsl) return;
     flush_tris();
     uint32_t w[10];
-    hdr(w, GpuCmdOp::kPipeSetTargets, 8);
-    w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = at.handle, w[6] = at.level, w[7] = at.layer;
-    emit(key_of(GpuCmdOp::kPipeSetTargets), w, 8);
+    const uint32_t n = at.view != abi::PipeFmt::kNone ? 9u : 8u;
+    hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(n));
+    w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = at.handle, w[6] = at.level, w[7] = at.layer, w[8] = static_cast<uint32_t>(at.view);
+    emit(key_of(GpuCmdOp::kPipeSetTargets), w, n);
     hdr(w, GpuCmdOp::kPipeSetScissor, 6);
     w[1] = 1u, w[2] = r[0], w[3] = r[1], w[4] = r[2], w[5] = r[3];
     emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
@@ -5400,9 +5526,10 @@ void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
     uint32_t w[10];
     if (g.bound_fbo && n > 1u) {
         const bool raw = fmt == kSrgbFmt && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
-        hdr(w, GpuCmdOp::kPipeSetTargets, raw ? 9 : 8);
-        w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = color[i].handle, w[6] = color[i].level, w[7] = color[i].layer, w[8] = static_cast<uint32_t>(raw_fmt(fmt));
-        emit(key_of(GpuCmdOp::kPipeSetTargets), w, raw ? 9u : 8u);
+        const bool view = raw || color[i].view != abi::PipeFmt::kNone;
+        hdr(w, GpuCmdOp::kPipeSetTargets, view ? 9 : 8);
+        w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = color[i].handle, w[6] = color[i].level, w[7] = color[i].layer, w[8] = static_cast<uint32_t>(raw ? raw_view(color[i].view, fmt) : color[i].view);
+        emit(key_of(GpuCmdOp::kPipeSetTargets), w, view ? 9u : 8u);
         const GLenum base = g.dfb.bases[i];
         const bool alpha = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA;
         hdr(w, GpuCmdOp::kPipeSetBlend, 10);
