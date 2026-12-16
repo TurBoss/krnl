@@ -314,6 +314,7 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
     GcnShaderProg prog{};
     GcnPipeShader meta{};
     if (!gcn_compile_pipe_shader(d->gen, ir, prog, meta, opts)) return no(d, "GCN shader compile"), nullptr;
+    if (meta.uses_scratch) return no(d, "scratch space", meta.scratch_lane_bytes), nullptr;
 
     const uint32_t bytes = prog.count * 4u;
     const uint32_t blocks = (bytes + 255u) >> 8;

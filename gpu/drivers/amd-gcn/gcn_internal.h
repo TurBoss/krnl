@@ -908,7 +908,13 @@ struct GcnShaderProg {
 struct GcnCgOpts {
     uint8_t rt_count = 1u;   // for color0_all (gl_FragColor broadcast to MRT0..rt_count-1)
     bool    exp_f32 = false; // export 32-bit float ABGR instead of packed FP16_ABGR
+    bool    sgpr_init_bug = false; // Tonga / Iceland: every wave allocates 96 SGPRs (Mesa SGPRInitBug)
 };
+
+// Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring)
+constexpr uint32_t kGcnTexUnits = 8u;
+constexpr uint32_t kGcnTexDwords = 12u;
+constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
 
 struct GcnPipeShader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
@@ -931,6 +937,8 @@ struct GcnPipeShader {
     bool     color0_all = false;
     bool     exp_f32 = false;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
+    bool     uses_scratch = false;     // SCRATCH_EN: spills and temp arrays in the scratch ring
+    uint32_t scratch_lane_bytes = 0u;  // per invocation
 
     // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching
     struct VaryingInfo {
