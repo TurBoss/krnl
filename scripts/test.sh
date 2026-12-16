@@ -485,6 +485,7 @@ while read -r arch cpus cores limit args; do
 done <<'ROWS'
 x86 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 512M
 x86_64 32 0 90 -machine pc -smp 32 -m 512M
+x86_64 8 4 60 -machine pc -cpu max -smp 8,cores=4,threads=2 -m 8G
 x86_64 128 64 120 -machine pc -cpu max -smp 128,sockets=2,cores=32,threads=2 -m 1G
 riscv64 128 0 90 -machine virt -smp 128 -m 1500M -bios default -global virtio-mmio.force-legacy=false
 aarch64 32 0 120 -machine virt,gic-version=3 -cpu cortex-a57 -smp 32 -m 1500M -global virtio-mmio.force-legacy=false

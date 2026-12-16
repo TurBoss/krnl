@@ -9276,10 +9276,20 @@ void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
         }
         return false;
     };
+    auto report_failure = [](uint32_t c, const char* why) {
+        kwrite("[smp] cpu");
+        kwrite_uint(c);
+        kwrite(": ");
+        kwrite(why);
+        kwrite("\n");
+    };
     for (uint32_t c = 0; c < g_cpu_limit; ++c) {
         if (c == boot.boot_cpu_id) continue;
-        if (!ops.cpu_start(c, secondary_kernel_main) || !wait_for(g_per_cpu[c].online, 0u)) {
+        const char* why = ops.cpu_start(c, secondary_kernel_main);
+        if (!why && !wait_for(g_per_cpu[c].online, 0u)) why = "started but never reached the kernel";
+        if (why) {
             ++failed;
+            report_failure(c, why);
             continue;
         }
         if (ops.ipi_send) {
@@ -9295,6 +9305,7 @@ void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
             if (!wait_for(g_per_cpu[c].reply_seq, pseq) || g_per_cpu[c].reply_val != ping_val + 1u) {
                 ipi_all_ok = false;
                 ++failed;
+                report_failure(c, "does not answer IPIs");
                 continue;
             }
         }
@@ -9557,6 +9568,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kwrite("-bit) / ");
     kwrite(boot.platform_name);
     kwrite(" " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n");
+    if (ops.boot_report) ops.boot_report(kwrite_buf);
 
 #ifdef __mips__
     g_pmm.init(boot.mem_regions, boot.mem_region_count, 0xFFFFFFFF80000000ULL, boot.cpu_count);
