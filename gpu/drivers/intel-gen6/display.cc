@@ -31,6 +31,7 @@ void cursor_watermark(Device& d) {
     constexpr uint32_t kMask = 0xff, kLines = 16;
     const uint32_t n = d.disp.pipe / reg::kPipeStride, r = n == 0 ? reg::kWm0A : n == 1 ? reg::kWm0B : reg::kWm0C;
     if ((d.rd(r) & kMask) < kLines) d.rmw(r, kMask, kLines);
+    if (d.hsw() && d.disp.self_refresh) return; // these levels have room for it
     for (uint32_t i = 0; i < 3; ++i) d.rmw(reg::kWmLp1 + 4 * i, reg::kWmLpEnable, 0);
 }
 
@@ -97,6 +98,7 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     wr(d, reg::kDspSurf, d.pool);
     d.width = w, d.height = h, d.pitch = pitch;
     d.fb_bytes = size_t{pitch} * h;
+    if (s.self_refresh) watermarks(d, true);
     return true;
 }
 
