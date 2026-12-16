@@ -7,12 +7,25 @@ set -euo pipefail
 
 export OVMF="${OVMF:-/usr/share/qemu/edk2-x86_64-code.fd}"
 
-TARGETS=(riscv64 aarch64 x86 x86_64 ppc mips64)
-if [[ ${1:-} == --intel-pci ]]; then
-    TARGETS=()
+# test.sh [--smp] [arch...]: the given architectures only, otherwise all of them and the emulated devices.
+# --smp adds the runs with other CPU counts, --intel-pci runs only the PC device tests.
+SMP=0 ONLY=0 INTEL_PCI=0
+TARGETS=()
+for arg in "$@"; do
+    case $arg in
+    --smp) SMP=1 ;;
+    --intel-pci) INTEL_PCI=1 ;;
+    riscv64|aarch64|x86|x86_64|ppc|mips64) TARGETS+=("$arg") ONLY=1 ;;
+    *) echo "usage: $0 [--intel-pci] [--smp] [riscv64|aarch64|x86|x86_64|ppc|mips64]..." >&2; exit 2 ;;
+    esac
+done
+if [[ $INTEL_PCI == 1 ]]; then
+    ONLY=0 TARGETS=()
     for arch in x86 x86_64; do
         make --no-print-directory ARCH="$arch" DISK_IMG=build/test-disk.img all > /dev/null
     done
+elif [[ $ONLY == 0 ]]; then
+    TARGETS=(riscv64 aarch64 x86 x86_64 ppc mips64)
 fi
 
 test_arch() {
@@ -297,10 +310,13 @@ for arch in "${TARGETS[@]}"; do
     test_arch "$arch"
     # A migrated boot service can fault even when the shell exits zero.
     # Repeat all checks on modern VirtIO in addition to the standalone SMP boot.
-    if [[ $arch == riscv64 || $arch == aarch64 ]]; then
+    if [[ $SMP == 1 && ( $arch == riscv64 || $arch == aarch64 ) ]]; then
         test_arch "$arch" 4
     fi
 done
+if [[ $ONLY == 1 ]]; then
+    exit 0
+fi
 
 # Keep the boot NIC and disk live. Each isolated driver needs its own
 # PCI function so it can program its hardware queues independently.
@@ -426,10 +442,11 @@ done
 rm -f build/test-spare.img
 echo "PASS (x86_64-q35)"
 
-if [[ ${1:-} == --intel-pci ]]; then
+if [[ $INTEL_PCI == 1 ]]; then
     exit 0
 fi
 
+if [[ $SMP == 1 ]]; then
 echo "=== Testing 4-core SMP (riscv64 -smp 4) ==="
 rm -f build/test-disk.img
 make -s ARCH=riscv64 DISK_IMG=build/test-disk.img build/test-disk.img
@@ -497,6 +514,7 @@ x86_64 128 64 120 -machine pc -cpu max -smp 128,sockets=2,cores=32,threads=2 -m 
 riscv64 128 0 90 -machine virt -smp 128 -m 1500M -bios default -global virtio-mmio.force-legacy=false
 aarch64 32 0 120 -machine virt,gic-version=3 -cpu cortex-a57 -smp 32 -m 1500M -global virtio-mmio.force-legacy=false
 ROWS
+fi
 
 echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
