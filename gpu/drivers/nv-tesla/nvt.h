@@ -180,6 +180,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 bool gr_init(Device& d);
 void gr_tlb_flush(Device& d);
 void gr_poll_errors(Device& d);
+uint32_t gr_take_error(Device& d, bool fail);
 [[nodiscard]] bool gr_idle(Device& d);
 // nv50_grctx_init/fill (grctx.cc, port of nouveau ctxnv50.c): context program and default context values.
 bool grctx_generate(Device& d, uint32_t* prog, uint32_t prog_max, uint32_t& prog_len, uint32_t& ctx_bytes);
