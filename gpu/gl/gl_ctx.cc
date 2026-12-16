@@ -1100,6 +1100,12 @@ bool glCreateContext() {
 
 GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreateWindowContext(double_buffer, 0, 0); }
 
+namespace {
+bool g_win_alpha = true;
+} // namespace
+
+void glWindowAlpha(GLboolean alpha) { g_win_alpha = alpha != GL_FALSE; }
+
 GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei win_h) {
     for (size_t i = 0u; i < sizeof(GlContext); ++i) g_gl_storage[i] = 0u;
     if (g_dlists) {
@@ -1276,6 +1282,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
+    // The pipe keeps alpha out of draws and blending; the fixed-function paths always have it
+    g.win_rgb = !g_win_alpha && g.glsl;
     g.point_size_max = max_point_size();
     return true;
 }
@@ -2575,7 +2583,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         if (type != GL_NONE) glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, att, q, params);
     } else if (pname == GL_RED_BITS || pname == GL_GREEN_BITS ||
                pname == GL_BLUE_BITS || pname == GL_ALPHA_BITS) {
-        params[0] = 8;
+        params[0] = pname == GL_ALPHA_BITS && g.win_rgb ? 0 : 8;
     } else if (pname == GL_DEPTH_BITS) {
         params[0] = (g.z_is_24s8 || g.glsl) ? 24 : 16;
     } else if (pname == GL_STENCIL_BITS) {
@@ -6204,7 +6212,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const uint32_t col_bo = fb_read_color(g);
     const uint32_t target = (depth || stencil) ? zs : (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = fb_read_alpha(g);
-    const GLenum base = g.read_fbo ? g.rfb.color_base : GL_RGBA;
+    const GLenum base = g.read_fbo ? g.rfb.color_base : window_base(g);
     // 8-bit RGB(A)/BGR(A) without pixel transfer operations takes the bytes as they are
     const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
     const bool ident = raw_fmt(zf) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) && px_plain();

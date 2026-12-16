@@ -647,6 +647,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
     uint32_t  active_query[abi::kPipeQueryTypes]; // per target: GL_SAMPLES_PASSED, GL_TIME_ELAPSED_EXT
+    bool      win_rgb; // window colour buffers without alpha bits: alpha reads as 1 and is not written
     uint32_t  sc_x, sc_y, sc_w, sc_h;
     bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty, stencil_dirty;
     CullMode  cull_mode;
@@ -1113,6 +1114,8 @@ inline uint32_t window_draw_bos(const GlContext& g, uint32_t out[kMaxDrawBuffers
     if (both && front != back && n <= 1u) out[1] = front, n = 2u;
     return n;
 }
+// Base format of the window colour buffers
+inline GLenum window_base(const GlContext& g) { return g.win_rgb ? GL_RGB : GL_RGBA; }
 // First drawn window buffer, or the draw framebuffer's colour target
 inline uint32_t active_color_bo(const GlContext& g) {
     if (g.bound_fbo) return g.dfb.target;

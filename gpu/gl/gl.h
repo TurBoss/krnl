@@ -418,6 +418,8 @@ typedef uint64_t  GLuint64EXT;
 GLboolean   glCreateContextWithBuffering(GLboolean double_buffer);
 // Window of width x height pixels at the top left of the screen; 0 takes the screen size
 GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsizei height);
+// Before glCreateWindowContext: GL_FALSE asks for window colour buffers without alpha bits (default GL_TRUE)
+void        glWindowAlpha(GLboolean alpha);
 uint32_t    glGetSubmissionCount(void); // Successful DRM command streams since context creation
 #ifdef __cplusplus
 bool        glCreateContext(void);

@@ -1651,7 +1651,7 @@ void emit_fragment_ops(bool raw = false) {
     const uint32_t nrt = draw_targets(color);
     for (uint32_t rt = 0; rt < (nrt > 1u ? nrt : 1u); ++rt) {
         // Formats without alpha keep it at 1: destination alpha factors read it as 1 (as Mesa st_atom_blend.c)
-        const GLenum base = g.bound_fbo ? g.dfb.bases[rt] : GL_RGBA;
+        const GLenum base = g.bound_fbo ? g.dfb.bases[rt] : window_base(g);
         const bool alpha = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA;
         const GlBlend& bl = g.blend[g.bound_fbo ? rt : 0u];
         auto factor = [alpha](GLenum f) {
@@ -2609,7 +2609,7 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query[kQuerySamples] && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || (g.bound_fbo && g.dfb.any_srgb) || ff_pipe_tex_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || g.win_rgb || multi_target(g) || draw_float(g) || (g.bound_fbo && g.dfb.any_srgb) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
@@ -4463,6 +4463,7 @@ bool glsl_clear(GLbitfield mask, bool force) {
         hdr(w, GpuCmdOp::kPipeClear, 8);
         w[1] = cm;
         for (int i = 0; i < 4; ++i) w[2 + i] = fbits(draw_float(g) ? g.clear_color[i] : sat(g.clear_color[i]));
+        if (!g.bound_fbo && g.win_rgb) w[5] = fbits(1.0f); // the window's alpha stays 1 for copies of it
         w[6] = fbits(g.clear_depth), w[7] = g.clear_stencil;
         push_words(w, 8);
     };
