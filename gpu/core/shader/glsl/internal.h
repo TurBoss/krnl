@@ -86,11 +86,23 @@ namespace detail {
 struct Member {
     uint32_t name;
     Type type;
+    bool row_major = false; // matrices of a uniform block member
 };
 
 struct Struct {
     uint32_t name;
     uint32_t first, count; // into Shader::members
+};
+
+// layout(std140 / shared / packed) uniform Name { ... } [instance[array]]; every packing uses the std140 layout
+enum class Packing : uint8_t { kNone, kShared, kPacked, kStd140 };
+struct Block {
+    uint32_t name;
+    uint32_t strct;         // members
+    int32_t array = 0;      // instances, 0 without an array
+    bool instance = false;  // members are accessed through an instance name
+    Packing packing = Packing::kShared;
+    uint32_t sym = 0;       // the instance, or the first member's symbol
 };
 
 // Symbol flags
@@ -110,6 +122,7 @@ struct Symbol {
     uint32_t loc = kNone;   // built-in attribute location, or layout(location) of a user input / output
     uint8_t index = 0;      // layout(index) of a fragment output
     uint32_t line = 0;
+    uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
 };
 
 enum class NK : uint8_t {
@@ -197,6 +210,14 @@ bool has_sampler(const Shader& sh, const Type& t);
 bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb);
 const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
+// std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows
+struct Std140 {
+    uint32_t align = 4, size = 0, stride = 0; // stride: distance of array elements
+};
+Std140 std140(const Shader& sh, const Type& t, bool rowm);
+uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm);
+bool has_base(const Shader& sh, const Type& t, Base b);
+
 // Per-slot description of a type (in slot order)
 struct SlotDesc {
     uint32_t comp; // first flattened component
@@ -276,7 +297,7 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
-                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kNumExt = 8;
+                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kNumExt = 9;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -344,6 +365,7 @@ struct SymLink {
     uint32_t size = 0;     // active array size for I/O arrays
     bool packed = false;   // varying sharing slots: slot counts components
     uint8_t comp = 0;      // first component of a uniform packed into a shared slot
+    uint16_t cbuf = 0;     // IR constant buffer of a uniform block's first element
 };
 
 struct LowerIn {

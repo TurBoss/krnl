@@ -152,6 +152,44 @@ uint32_t slots(const Shader& sh, const Type& t) {
     return n * (t.array > 0 ? static_cast<uint32_t>(t.array) : 1);
 }
 
+bool has_base(const Shader& sh, const Type& t, Base b) {
+    if (t.base != Base::kStruct) return t.base == b;
+    const Struct& s = sh.structs[t.strct];
+    for (uint32_t i = 0; i < s.count; ++i)
+        if (has_base(sh, sh.members[s.first + i].type, b)) return true;
+    return false;
+}
+
+Std140 std140(const Shader& sh, const Type& t, bool rowm) {
+    Std140 l;
+    if (t.base == Base::kStruct) {
+        const Struct& s = sh.structs[t.strct];
+        l.align = 16, l.size = std140_offset(sh, s, s.count, rowm);
+    } else if (t.cols > 1) {
+        l.align = 16, l.size = 16u * (rowm ? t.rows : t.cols);
+    } else {
+        l.align = t.rows == 1 ? 4 : t.rows == 2 ? 8 : 16, l.size = 4u * t.rows;
+    }
+    if (t.arr()) {
+        l.align = 16, l.stride = (l.size + 15) & ~15u;
+        l.size = l.stride * (t.array > 0 ? static_cast<uint32_t>(t.array) : 1);
+    }
+    return l;
+}
+
+// Offset of a member; for member == s.count the size of the structure
+uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm) {
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < s.count; ++i) {
+        const Member& m = sh.members[s.first + i];
+        const Std140 l = std140(sh, m.type, rowm || m.row_major);
+        off = (off + l.align - 1) & ~(l.align - 1);
+        if (i == member) return off;
+        off += l.size;
+    }
+    return (off + 15) & ~15u;
+}
+
 uint32_t samplers(const Shader& sh, const Type& t) {
     uint32_t n = 0;
     if (t.base == Base::kStruct) {
@@ -192,7 +230,8 @@ bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const T
     for (uint32_t i = 0; i < sa.count; ++i) {
         const Member& ma = a.members[sa.first + i];
         const Member& mb = b.members[sb.first + i];
-        if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || !same_struct_types(a, ma.type, b, mb.type))
+        if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || ma.row_major != mb.row_major ||
+            !same_struct_types(a, ma.type, b, mb.type))
             return false;
     }
     return true;

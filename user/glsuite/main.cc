@@ -1761,6 +1761,33 @@ extern "C" int main(int argc, char** argv) {
             glDeleteShader(vs), glDeleteShader(fs), glDeleteProgram(p);
         }
 
+        if (ext && strstr(ext, "GL_ARB_texture_rectangle")) {
+            // Integer coordinates select the texel starting there
+            const char* fs_s = "#extension GL_ARB_texture_rectangle : require\nuniform sampler2DRect t;\n"
+                               "void main() { gl_FragColor = texture2DRect(t, floor(gl_FragCoord.xy)); }\n";
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, fs), glLinkProgram(p), glUseProgram(p);
+            GLuint tex;
+            glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_RECTANGLE, tex);
+            glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            static uint8_t img[255 * 255 * 4], out[255 * 255 * 4];
+            ok = true;
+            for (int n = 1; n < 256; n += 7) {
+                for (int i = 0; i < n * n; ++i)
+                    img[i * 4] = static_cast<uint8_t>(i % n), img[i * 4 + 1] = static_cast<uint8_t>(i / n), img[i * 4 + 3] = 255;
+                glTexImage2D(GL_TEXTURE_RECTANGLE, 0, GL_RGBA8, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+                glRecti(0, 0, n, n);
+                glReadPixels(0, 0, n, n, GL_RGBA, GL_UNSIGNED_BYTE, out);
+                int bad = 0;
+                for (int i = 0; i < n * n; ++i) bad += out[i * 4] != i % n || out[i * 4 + 1] != i / n;
+                if (bad) printf("  size %d: %d texels differ\n", n, bad), ok = false;
+            }
+            check("rectangle_texel_edges", ok && glGetError() == GL_NO_ERROR);
+            glUseProgram(0), glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
+        }
+
         if (ext && strstr(ext, "GL_EXT_transform_feedback")) {
             // Twelve vectors of uniforms and constants captured from one point
             const char* vs_s = "#version 120\nuniform vec4 u[12];\n"

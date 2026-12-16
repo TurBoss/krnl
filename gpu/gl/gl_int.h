@@ -15,6 +15,11 @@
 #include "core/pipe.h"
 #include "core/shader/arb.h"
 
+namespace gpu::shader::glsl {
+struct Options;
+struct Program;
+} // namespace gpu::shader::glsl
+
 namespace glint {
 
 // User clip planes: the G80 class hardware and the shader linkage provide 8 clip distances
@@ -132,6 +137,17 @@ struct GlXfb {
     uint64_t verts; // recorded since glBeginTransformFeedback
     uint64_t generated, written; // primitives so far
     uint32_t query[2];           // active queries of these counts
+};
+
+// Uniform buffer binding points (gl_ubo.cc)
+constexpr uint32_t kMaxUboBindings = 36u, kUboAlign = 256u;
+struct GlUboBinding {
+    uint32_t buf;
+    size_t   off, size; // size 0: up to the end of the buffer
+};
+struct GlUbo {
+    uint32_t     bound; // GL_UNIFORM_BUFFER
+    GlUboBinding bind[kMaxUboBindings];
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
@@ -686,6 +702,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<GlQuery>     queries;
     uint32_t  active_query;
     GlXfb     xfb;
+    GlUbo             ubo;
     uint32_t  cond_query;   // query of the conditional rendering in progress
     bool      cond_discard; // its result discards rendering commands
     uint32_t  sc_x, sc_y, sc_w, sc_h;
@@ -893,6 +910,17 @@ uint32_t* query_slot(GLenum target); // active query of a target, nullptr for un
 uint32_t glsl_capture_buffers(); // buffers the program in use records to, 0 without captured varyings
 void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
 
+bool ubo_ok();
+size_t ubo_range(const GlUboBinding& b);
+void ubo_buffer_deleted(uint32_t id);
+bool ubo_is_bound(uint32_t id);
+bool ubo_indexed(GLenum target, GLuint index, GLint& v); // as xfb_indexed
+bool ubo_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
+void ubo_bind(GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
+bool ubo_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v);
+// Reflection of a program object's last link and the binding point of each of its blocks; nullptr with an error
+const gpu::shader::glsl::Program* glsl_program(GLuint name, gpu::Vec<uint32_t>** block_bind);
+
 // Binding point of a buffer target, nullptr for an unknown target
 inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     switch (target) {
@@ -903,6 +931,7 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_COPY_READ_BUFFER:     return &g.bound_copy_read;
     case GL_COPY_WRITE_BUFFER:    return &g.bound_copy_write;
     case GL_TRANSFORM_FEEDBACK_BUFFER: return xfb_ok() ? &g.xfb.bound : nullptr;
+    case GL_UNIFORM_BUFFER:       return ubo_ok() ? &g.ubo.bound : nullptr;
     default:                      return nullptr;
     }
 }

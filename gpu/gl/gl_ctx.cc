@@ -5068,6 +5068,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.bound_copy_read == id) g.bound_copy_read = 0u;
             if (g.bound_copy_write == id) g.bound_copy_write = 0u;
             xfb_buffer_deleted(id);
+            ubo_buffer_deleted(id);
             if (g.va_pos_vbo == id)  { g.va_pos_vbo = 0u;  g.va_pos_ptr = nullptr; }
             if (g.va_col_vbo == id)  { g.va_col_vbo = 0u;  g.va_col_ptr = nullptr; }
             if (g.va_norm_vbo == id) { g.va_norm_vbo = 0u; g.va_norm_ptr = nullptr; }
@@ -6624,6 +6625,13 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glBindBufferBaseEXT, glBindBufferBase),
         GL_PROC(glBindBufferOffsetEXT),
         GL_PROC(glBindBufferRange),
+        GL_PROC(glGetUniformIndices),
+        GL_PROC(glGetActiveUniformsiv),
+        GL_PROC(glGetActiveUniformName),
+        GL_PROC(glGetUniformBlockIndex),
+        GL_PROC(glGetActiveUniformBlockiv),
+        GL_PROC(glGetActiveUniformBlockName),
+        GL_PROC(glUniformBlockBinding),
         GL_PROC_ALIAS(glBindBufferRangeEXT, glBindBufferRange),
         GL_PROC(glBeginTransformFeedback),
         GL_PROC_ALIAS(glBeginTransformFeedbackEXT, glBeginTransformFeedback),

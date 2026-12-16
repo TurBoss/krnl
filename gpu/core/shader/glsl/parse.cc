@@ -7,7 +7,7 @@
 namespace gpu::shader::glsl {
 namespace {
 
-enum EntKind : uint8_t { kEntVar, kEntStruct, kEntFn };
+enum EntKind : uint8_t { kEntVar, kEntStruct, kEntFn, kEntBlock };
 
 struct Ent {
     uint32_t name;
@@ -21,6 +21,8 @@ struct Quals {
     bool io = false;                     // declared with in / out instead of attribute / varying
     uint16_t interp = 0;                 // kSymFlat, kSymNoPersp or kSymSmooth
     uint32_t loc = kNone, index = kNone; // layout(location = N, index = M)
+    Packing packing = Packing::kNone;    // layout(std140 / shared / packed)
+    uint8_t major = 0;                   // layout(column_major: 1, row_major: 2)
 };
 
 struct Parser {
@@ -29,7 +31,9 @@ struct Parser {
     const Vec<Token>& tk;
     const Vec<uint32_t>& ext;
     size_t p = 0, start = 0; // start: first token of the compilation unit
-    uint32_t unit_syms = 0, unit_structs = 0; // symbols and structures of earlier compilation units lie below
+    uint32_t unit_syms = 0, unit_structs = 0, unit_blocks = 0; // those of earlier compilation units lie below
+    Packing def_packing = Packing::kShared; // layout(...) uniform;
+    uint8_t def_major = 1;
     bool builtin = false, dead = false, failed = false;
     uint32_t cur_fn = kNone;
     bool saw_return = false; // the function body being parsed has a return statement
@@ -230,7 +234,9 @@ struct Parser {
     bool type_start(size_t k = 0) const;
     bool qual_start() const;
     bool parse_quals(Quals& q);
-    bool parse_layout(Quals& q);
+    bool parse_layout(Quals& q, bool member = false);
+    void uniform_block(const Quals& q);
+    bool block_members(const Quals& q, Vec<Member>& mem);
     Type parse_type(bool& prec, bool allow_array = true);
     Type struct_spec();
     Type array_suffix(Type t);
@@ -552,6 +558,10 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
         }
         // Desktop GLSL before 1.30 allows non-constant indices into plain sampler arrays (as Mesa)
         const bool samp_dyn = !sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler;
+        if (const Node& b = sh.nodes[base]; b.kind == NK::kVar && sh.syms[b.a].block != kNone && sh.syms[b.a].memb == kNone) {
+            error_n(idx, "uniform block arrays must be indexed with constant expressions");
+            return err_node(at);
+        }
         if (has_sampler(sh, rt) && !samp_dyn) {
             error_n(idx, "sampler arrays must be indexed with constant expressions");
             return err_node(at);
@@ -1083,16 +1093,39 @@ bool Parser::qual_start() const {
     }
 }
 
-// layout(location = N [, index = M]) of GL_ARB_explicit_attrib_location: integer literals only, followed by 'in' or 'out'
-bool Parser::parse_layout(Quals& q) {
+// Layout qualifier names are not case sensitive
+static bool layout_name(const char* s, const char* name) {
+    for (; *s && *name; ++s, ++name)
+        if ((*s >= 'A' && *s <= 'Z' ? *s + 32 : *s) != *name) return false;
+    return *s == *name;
+}
+
+// layout(location = N [, index = M]) of GL_ARB_explicit_attrib_location: integer literals only, followed by 'in' or 'out';
+// packing and matrix layout of GL_ARB_uniform_buffer_object for uniform blocks, the latter also for a member
+bool Parser::parse_layout(Quals& q, bool member) {
     const Token at = cur();
     advance();
     if (!expect(T::kLParen, "expected '(' after 'layout'")) return false;
     do {
         const Token id = cur();
-        if (!expect(T::kIdent, "expected layout qualifier name")) return false;
+        if (!is(T::kReserved) && !is(T::kIdent)) return expect(T::kIdent, "expected layout qualifier name");
+        advance();
         const char* nm = sh.names.str(id.val);
-        const bool is_loc = str_eq(nm, "location"), is_idx = str_eq(nm, "index");
+        if (ext[kExtUbo]) {
+            constexpr const char* kPack[] = {"shared", "packed", "std140"};
+            constexpr const char* kMajor[] = {"column_major", "row_major"};
+            bool known = false;
+            for (uint8_t k = 0; k < 3; ++k)
+                if (layout_name(nm, kPack[k])) {
+                    q.packing = static_cast<Packing>(k + 1), known = true;
+                    if (member) error(id, "block packing qualifiers are not allowed on block members");
+                }
+            for (uint8_t k = 0; k < 2; ++k)
+                if (layout_name(nm, kMajor[k])) q.major = static_cast<uint8_t>(k + 1), known = true;
+            if (known) continue;
+        }
+        const bool is_loc = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "location");
+        const bool is_idx = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "index");
         if (!is_loc && !is_idx) {
             Str m;
             m << "unknown layout qualifier '" << nm << "'";
@@ -1109,6 +1142,14 @@ bool Parser::parse_layout(Quals& q) {
         (is_loc ? q.loc : q.index) = v.val;
     } while (accept(T::kComma));
     if (!expect(T::kRParen, "expected ')' after layout qualifiers")) return false;
+    const bool blk = q.packing != Packing::kNone || q.major;
+    if (blk) {
+        if (!member && (!is(T::kUniform) || q.loc != kNone || q.index != kNone)) {
+            error(at, "uniform block layout qualifiers must be followed by 'uniform'");
+            return false;
+        }
+        return true;
+    }
     if (q.loc == kNone) {
         error(at, "layout(index) requires a location");
         return false;
@@ -1195,6 +1236,131 @@ Type Parser::array_suffix(Type t) {
     }
     t.array = n;
     return t;
+}
+
+// Members between the braces of a uniform block
+bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
+    const uint8_t major = q.major ? q.major : def_major;
+    while (!is(T::kRBrace) && !dead && !is(T::kEof)) {
+        Quals mq;
+        if (is(T::kLayout) && !parse_layout(mq, true)) return false;
+        accept(T::kUniform); // the only storage qualifier members may repeat
+        if (qual_start()) {
+            error(cur(), "qualifiers are not allowed on uniform block members");
+            return false;
+        }
+        size_t k = 0;
+        while (la(k).kind == T::kLowp || la(k).kind == T::kMediump || la(k).kind == T::kHighp) ++k;
+        if (la(k).kind == T::kStruct) error(la(k), "structures cannot be defined in a uniform block");
+        const Token mt = cur();
+        bool prec = false;
+        const Type base = parse_type(prec, true);
+        if (dead || base.err()) return false;
+        if (base.base == Base::kVoid) error(mt, "uniform block member cannot be void");
+        if (has_sampler(sh, base) || base.base == Base::kSampler) error(mt, "samplers cannot be members of a uniform block");
+        do {
+            const Token nm = cur();
+            if (!expect(T::kIdent, "expected member name")) return false;
+            const Type t = array_suffix(base);
+            if (t.err()) return false;
+            if (t.array < 0) error(nm, "uniform block member arrays must be sized");
+            if (is(T::kAssign)) {
+                error(cur(), "uniform block members cannot be initialized");
+                return false;
+            }
+            for (const Member& m : mem)
+                if (m.name == nm.val) error(nm, "duplicate uniform block member name");
+            mem.push({nm.val, t, (mq.major ? mq.major : major) == 2});
+        } while (accept(T::kComma));
+        expect(T::kSemi, "expected ';' after uniform block member");
+    }
+    return expect(T::kRBrace, "expected '}'");
+}
+
+// uniform Name { members } [instance [ '[' size ']' ]];
+void Parser::uniform_block(const Quals& q) {
+    const Token nm = cur();
+    advance(), advance();
+    Vec<Member> mem;
+    if (!block_members(q, mem)) {
+        while (!is(T::kSemi) && !is(T::kEof)) advance();
+        advance();
+        return;
+    }
+    if (mem.empty()) error(nm, "uniform block must have at least one member");
+    Block b;
+    b.name = nm.val, b.packing = q.packing != Packing::kNone ? q.packing : def_packing;
+    Token inst = nm;
+    if (is(T::kIdent)) {
+        inst = cur(), b.instance = true;
+        advance();
+        const Type t = array_suffix(mk(Base::kVoid));
+        if (t.err()) return;
+        if (t.array < 0) error(inst, "uniform block arrays must be sized");
+        b.array = t.array;
+    }
+    expect(T::kSemi, "expected ';' after uniform block");
+    if (dead || failed) return;
+
+    auto taken = [&](uint32_t name) {
+        bool clash = lookup_local(name) != nullptr;
+        for (size_t i = marks.back(); i < ents.size(); ++i) clash |= ents[i].name == name;
+        const char* s = sh.names.str(name);
+        if (clash || starts_with(s, "gl_")) {
+            Str m;
+            m << (clash ? "redefinition of '" : "identifiers starting with 'gl_' are reserved: '") << s << "'";
+            error(nm, m.c_str());
+        }
+        return clash;
+    };
+    if (taken(b.name)) return;
+    declare(b.name, kEntBlock, static_cast<uint32_t>(sh.blocks.size()));
+    if (b.instance) {
+        if (taken(inst.val)) return;
+    } else {
+        for (const Member& m : mem)
+            if (taken(m.name)) return;
+    }
+    // The same block in another compilation unit of the stage has to match
+    for (uint32_t i = 0; i < unit_blocks; ++i) {
+        const Block& o = sh.blocks[i];
+        if (o.name != b.name) continue;
+        const Struct& os = sh.structs[o.strct];
+        bool same = o.packing == b.packing && o.array == b.array && o.instance == b.instance && os.count == mem.size();
+        for (uint32_t k = 0; same && k < os.count; ++k) {
+            const Member& m = sh.members[os.first + k];
+            same = m.name == mem[k].name && m.type == mem[k].type && m.row_major == mem[k].row_major;
+        }
+        if (!same) {
+            error(nm, "uniform block declared differently in another shader of the stage");
+        } else if (b.instance) {
+            declare(inst.val, kEntVar, o.sym);
+        } else {
+            for (uint32_t k = 0; k < os.count; ++k) declare(mem[k].name, kEntVar, o.sym + k);
+        }
+        return;
+    }
+    Struct s;
+    s.name = b.name, s.first = static_cast<uint32_t>(sh.members.size()), s.count = static_cast<uint32_t>(mem.size());
+    sh.members.append(mem.data(), mem.size());
+    sh.structs.push(s);
+    b.strct = static_cast<uint32_t>(sh.structs.size() - 1), b.sym = static_cast<uint32_t>(sh.syms.size());
+    const uint32_t id = static_cast<uint32_t>(sh.blocks.size());
+    sh.blocks.push(b);
+    for (uint32_t k = 0; k < (b.instance ? 1 : s.count); ++k) {
+        Symbol y;
+        y.name = b.instance ? inst.val : mem[k].name, y.type = b.instance ? mk_struct(b.strct) : mem[k].type;
+        if (b.instance) y.type.array = b.array;
+        else y.memb = k;
+        y.qual = Qual::kUniform, y.flags = kSymGlobal, y.block = id, y.line = nm.line;
+        for (uint32_t g : sh.globals)
+            if (g < unit_syms && sh.syms[g].name == y.name)
+                error(nm, "global variable declared with a different type in another shader of the stage");
+        sh.syms.push(y);
+        const uint32_t sid = static_cast<uint32_t>(sh.syms.size() - 1);
+        declare(y.name, kEntVar, sid);
+        sh.globals.push(sid);
+    }
 }
 
 Type Parser::struct_spec() {
@@ -1480,7 +1646,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
             if (g >= unit_syms || sh.syms[g].name != nm.val) continue;
             Symbol& ps = sh.syms[g];
             const bool sized = t.array >= 0 && ps.type.array >= 0;
-            if (ps.qual != qq || t.elem() != ps.type.elem() || t.arr() != ps.type.arr() || (sized && t != ps.type) ||
+            if (ps.block != kNone || ps.qual != qq || t.elem() != ps.type.elem() || t.arr() != ps.type.arr() || (sized && t != ps.type) ||
                 (t.array > 0 && ps.max_index >= t.array)) {
                 error(nm, "global variable declared with a different type in another shader of the stage");
                 return kNone;
@@ -1565,7 +1731,7 @@ void Parser::function(const Type& ret, const Token& name) {
     const char* nm = sh.names.str(name.val);
     if (!builtin && starts_with(nm, "gl_")) error(name, "identifiers starting with 'gl_' are reserved");
     if (sh.es && is_builtin_fn(nm)) error(name, "built-in functions cannot be redefined in GLSL ES");
-    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn && (e->kind == kEntStruct || !fn_namespace())) {
+    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn && (e->kind != kEntVar || !fn_namespace())) {
         Str m;
         m << "'" << nm << "' redeclared as a function";
         error(name, m.c_str());
@@ -1703,6 +1869,18 @@ void Parser::external() {
         advance();
         return;
     }
+    if (q.q == Qual::kUniform && ext[kExtUbo]) {
+        if (is(T::kIdent) && la(1).kind == T::kLBrace) {
+            uniform_block(q);
+            return;
+        }
+        if ((q.packing != Packing::kNone || q.major) && accept(T::kSemi)) {
+            if (q.packing != Packing::kNone) def_packing = q.packing;
+            if (q.major) def_major = q.major;
+            return;
+        }
+    }
+    if (q.packing != Packing::kNone || q.major) error(at, "block layout qualifiers require a uniform block");
     bool prec = false;
     const Type t = parse_type(prec);
     if (dead || t.err()) {
@@ -2146,6 +2324,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         Parser up(out, toks, ext);
         up.start = starts[u];
         up.unit_syms = static_cast<uint32_t>(out.syms.size()), up.unit_structs = static_cast<uint32_t>(out.structs.size());
+        up.unit_blocks = static_cast<uint32_t>(out.blocks.size());
         up.ents.copy_from(bp.ents);
         up.marks.copy_from(bp.marks);
         up.precf.push(0);

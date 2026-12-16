@@ -63,6 +63,8 @@ struct ProgObj {
     uint32_t vs_id = 0, fs_id = 0;
     Vec<uint32_t> cb[2]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
+    Vec<uint32_t> block_bind;          // uniform buffer binding point per block
+    const ProgObj* blk_src = nullptr;  // program whose blocks this derived one reads
     Vec<BuiltinRef> builtins;
     uint32_t cb_gen[2] = {1, 1}, cb_h[2] = {}, cb_h_bytes[2] = {};
     Vec<FsVariant> fs_variants;
@@ -107,7 +109,7 @@ enum class CapPass : uint8_t { kBoth, kRecord, kDraw };
 // Command cache keys: global commands by opcode, per-slot ones in their own ranges
 constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + kMaxAttribs,
                    kKeySamp = kKeyTex + 2 * kMaxUnits, kKeyBlend1 = kKeySamp + 2 * kMaxUnits,
-                   kKeyCount = kKeyBlend1 + kMaxDrawBuffers - 1;
+                   kKeyUbo = kKeyBlend1 + kMaxDrawBuffers - 1, kKeyCount = kKeyUbo + 2 * gpu::pipe::kMaxCbufs;
 
 } // namespace
 
@@ -1319,6 +1321,8 @@ void link_program(ProgObj& p) {
     p.sg_stale = kSgAll;
     p.units.clear();
     p.units.resize(p.prg.samplers.size());
+    p.block_bind.clear();
+    p.block_bind.resize(p.prg.blocks.size());
     p.builtins.clear();
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
@@ -1328,7 +1332,7 @@ void link_program(ProgObj& p) {
     flush_tris();
     p.vs_id = create_vertex_shader(p.prg.vs, true);
     p.fs_id = create_pipe_shader(p.prg.fs);
-    if (!p.vs_id || !p.fs_id || !cb_ok || p.units.failed()) {
+    if (!p.vs_id || !p.fs_id || !cb_ok || p.units.failed() || p.block_bind.failed()) {
         release_link(p);
         return set_log(p.log, "error: out of memory creating pipeline shaders");
     }
@@ -1370,7 +1374,7 @@ const sl::Uniform* uniform_at(GLint loc, ProgObj*& p, uint32_t& elem) {
     if (loc == -1) return nullptr;
     const uint32_t u = static_cast<uint32_t>(loc) >> kLocShift;
     elem = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
-    if (loc < 0 || u >= p->prg.uniforms.size() || elem >= p->prg.uniforms[u].array) {
+    if (loc < 0 || u >= p->prg.uniforms.size() || elem >= p->prg.uniforms[u].array || p->prg.uniforms[u].block != sl::kNoSlot) {
         set_err(GL_INVALID_OPERATION);
         return nullptr;
     }
@@ -2068,9 +2072,30 @@ void update_sampler_lod(ProgObj& p) {
     }
 }
 
+// Buffer ranges of the uniform blocks; a block without a buffer reads zeros
+void emit_block_buffers(const ProgObj& p) {
+    const ProgObj& src = p.blk_src ? *p.blk_src : p;
+    const GlContext& g = ctx();
+    for (uint32_t i = 0; i < src.prg.blocks.size(); ++i) {
+        const sl::UniformBlock& b = src.prg.blocks[i];
+        const GlUboBinding& u = g.ubo.bind[src.block_bind[i]];
+        const size_t room = ubo_range(u);
+        const uint32_t h = room ? mirror(u.buf) : 0u;
+        for (uint32_t s = 0; s < 2; ++s) {
+            if (!b.cbuf[s]) continue;
+            uint32_t w[6];
+            hdr(w, GpuCmdOp::kPipeBindConstBuffer, 6);
+            w[1] = s, w[2] = b.cbuf[s], w[3] = h ? h : abi::kPipeNone, w[4] = h ? static_cast<uint32_t>(u.off) : 0u;
+            w[5] = !h ? 0u : static_cast<uint32_t>(room < b.size ? room : b.size);
+            emit(kKeyUbo + s * gpu::pipe::kMaxCbufs + b.cbuf[s], w, 6);
+        }
+    }
+}
+
 void emit_constants(ProgObj& p) {
     GlslState* st = S();
     update_builtins(p);
+    emit_block_buffers(p);
     update_sampler_lod(p);
     for (uint32_t s = 0; s < 2; ++s) {
         if (p.cb[s].empty() || (st->cb_owner[s] == &p && st->cb_owner_gen[s] == p.cb_gen[s])) continue;
@@ -2272,6 +2297,14 @@ bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
     if (!m.bind(p->vs_cpu)) return false;
     update_builtins(*p);
     m.set_cbuf(0, reinterpret_cast<const uint8_t*>(p->cb[0].data()), p->cb[0].size() * 4u);
+    const ProgObj& blk = p->blk_src ? *p->blk_src : *p;
+    for (uint32_t i = 0; i < blk.prg.blocks.size(); ++i) {
+        const GlUboBinding& u = ctx().ubo.bind[blk.block_bind[i]];
+        const size_t n = ubo_range(u);
+        if (!n || !blk.prg.blocks[i].cbuf[0]) continue;
+        glsl_buffer_sync(u.buf);
+        m.set_cbuf(blk.prg.blocks[i].cbuf[0], find_buf(ctx(), u.buf)->ptr + u.off, n);
+    }
     const ip::Info& info = ip::info(p->vs_cpu);
     for (uint32_t i = 0; i < info.inputs; ++i) {
         const Io& io = ip::input(p->vs_cpu, i);
@@ -2783,6 +2816,7 @@ bool glsl_init() {
     o.texture_array = max_tex_layers() != 0u;
     o.texture_ms = tex_ms_ok();
     o.max_draw_buffers = max_draw_buffers(g);
+    o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
     };
@@ -3625,7 +3659,7 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) 
               vec_copy(p->units, g.units) && vec_copy(p->builtins, g.builtins) && vec_copy(p->cb[gs], g.cb[gs]) &&
               vec_copy(prg.defaults[gs], gp.defaults[gs]) && vec_copy(p->cb[stage], g.cb[stage]);
     prg.uniform_vec4s[gs] = gp.uniform_vec4s[gs];
-    p->arb[stage] = &ap, p->arb_base[stage] = base, p->mix_src = &g, p->user_fs = true;
+    p->arb[stage] = &ap, p->arb_base[stage] = base, p->mix_src = p->blk_src = &g, p->user_fs = true;
     SH::Module m;
     ok = ok && arb_module(ap, base, m);
     if (stage == 0) {
@@ -3889,6 +3923,7 @@ void glsl_imm_begin(GLenum mode) {
     for (const sl::Attribute& a : p->prg.attribs)
         for (uint32_t k = 0; k < a.locs && st->imm_nlocs < kMaxAttribs; ++k)
             st->imm_locs[st->imm_nlocs++] = static_cast<uint8_t>(a.location + k);
+    if (!st->imm_nlocs) st->imm_locs[st->imm_nlocs++] = 0; // counts the vertices of a shader without inputs
 }
 
 void glsl_imm_vertex(float x, float y, float z, float w) {
@@ -4535,7 +4570,7 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
     ok = ok && !vs.failed() && !fs.failed() && SH::validate(vs) && SH::validate(fs) &&
          prg.defaults[0].resize(size_t{kPixRasterSlots} * 4u) && vec_copy(prg.defaults[1], src.prg.defaults[1]) &&
          p->cb[0].resize(size_t{kPixRasterSlots} * 4u) && vec_copy(p->cb[1], src.cb[1]);
-    p->user_fs = true;
+    p->user_fs = true, p->blk_src = src.blk_src ? src.blk_src : &src;
     if (!ok || !(p = finish_program(p))) {
         if (ok) return nullptr;
         gpu::destroy(p);
@@ -4668,6 +4703,7 @@ void glsl_buffer_changed(uint32_t id) {
     GlslState* st = S();
     if (!st || !id || (st->mirrors.size() < id && !st->mirrors.resize(id))) return;
     Mirror& m = st->mirrors[id - 1u];
+    if (ctx().imm_pending && ubo_is_bound(id)) glsl_imm_flush(); // collected vertices read the old contents
     m.dirty = true, m.gpu = false, m.gen = ++st->buf_seq;
 }
 
@@ -4694,6 +4730,12 @@ void glsl_buffer_sync(uint32_t id) {
         __builtin_memcpy(b->ptr + pos, g.shm_buf + kOff, n);
         pos += n;
     }
+}
+
+const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind) {
+    ProgObj* p = program(name);
+    if (p && block_bind) *block_bind = &p->block_bind;
+    return p ? &p->prg : nullptr;
 }
 
 uint32_t glsl_capture_buffers() {
@@ -4909,6 +4951,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     const GlslState* st = g.glsl;
     if (!st) return false;
     const sl::Options& o = st->opt;
+    if (ubo_get_integer(pname, o, *params)) return true;
     switch (pname) {
     case GL_CURRENT_PROGRAM: *params = static_cast<GLint>(st->cur_name); return true;
     case GL_MAX_VERTEX_ATTRIBS: *params = static_cast<GLint>(o.max_vertex_attribs); return true;
@@ -5144,6 +5187,7 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
     if (!p || !params) return;
     const sl::Program& g = p->prg;
     GLint maxlen = 0;
+    if (ubo_program_iv(g, pname, params)) return;
     switch (pname) {
     case GL_DELETE_STATUS: *params = p->del; break;
     case GL_LINK_STATUS: *params = p->linked; break;
@@ -5300,7 +5344,8 @@ GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
     if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
     uint32_t u, e;
-    if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || e >= (1u << kLocShift)) return -1;
+    if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || e >= (1u << kLocShift) || p->prg.uniforms[u].block != sl::kNoSlot)
+        return -1;
     return static_cast<GLint>(u << kLocShift | e);
 }
 
@@ -5327,7 +5372,8 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
     if (!p || !params) return;
     if (!p->linked) return set_err(GL_INVALID_OPERATION);
     const uint32_t ui = static_cast<uint32_t>(loc) >> kLocShift, e = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
-    if (loc < 0 || ui >= p->prg.uniforms.size() || e >= p->prg.uniforms[ui].array) return set_err(GL_INVALID_OPERATION);
+    if (loc < 0 || ui >= p->prg.uniforms.size() || e >= p->prg.uniforms[ui].array || p->prg.uniforms[ui].block != sl::kNoSlot)
+        return set_err(GL_INVALID_OPERATION);
     const sl::Uniform& u = p->prg.uniforms[ui];
     if (is_sampler_type(u.type)) {
         params[0] = static_cast<T>(u.sampler + e < p->units.size() ? p->units[u.sampler + e] : 0);

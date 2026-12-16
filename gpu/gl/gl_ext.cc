@@ -74,6 +74,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_rectangle", kGlsl},
     {"GL_ARB_texture_storage", kGlsl},
     {"GL_ARB_texture_swizzle", kGlsl},
+    {"GL_ARB_uniform_buffer_object", kGlsl},
     {"GL_ARB_vertex_program", kGlsl},
     {"GL_ARB_vertex_shader", kGlsl},
     {"GL_EXT_abgr", kNone},
