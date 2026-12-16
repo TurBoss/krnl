@@ -1269,6 +1269,8 @@ extern "C" int main(int argc, char** argv) {
             glDeleteTextures(kUnits, tex);
             glDeleteShader(fs);
             glDeleteProgram(p);
+        } else {
+            printf("[glsuite] %d texture units, check of %d skipped\n", units, kUnits);
         }
     }
 

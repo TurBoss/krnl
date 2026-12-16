@@ -70,7 +70,7 @@ using gpu::core::util::ScreenTri;
 
 constexpr size_t kMatrixStackDepth = 32;
 constexpr size_t kMaxTexUnits      = 32; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
-constexpr size_t kMaxStageTexUnits = 16; // GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
+constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
 constexpr size_t kHints            = 8;   // hint targets of glHint
