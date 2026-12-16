@@ -266,28 +266,33 @@ bool fence_done(Device& d, uint32_t seq) {
 
 namespace {
 
-// Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer: the command the GPU hangs on.
+// Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer: the command the GPU hangs on. An entry
+// outside the push ring is data (index buffers, push_data): the headers of the ring entry before it lead to it.
 void log_stuck_entry(Device& d) {
     const Mmio& m = d.mmio;
     const Chan& c = d.chan;
-    const uint32_t e = (m.rd(userd(d, kUserdGpGet)) - 1) & (c.gp_entries - 1);
-    const uint32_t w1 = d.vrd32(c.gpfifo.vram + e * 8ull + 4);
-    const uint64_t va = d.vrd32(c.gpfifo.vram + e * 8ull) | uint64_t{w1 & 0xff} << 32, words = w1 >> 10;
+    const uint32_t get = m.rd(userd(d, kUserdGpGet));
     const uint64_t dget = uint64_t{m.rd(0x003328)} << 32 | m.rd(0x003244);
-    d.log("fifo: stuck entry ", va, " words ", words);
     d.log("fifo: dma get ", dget);
-    if (va < c.push.va() || va + words * 4 > c.push.va() + c.push.size) return;
-    // Headers: count 28:18, subchannel 15:13, method 12:2; the last 24 before the get pointer
-    uint64_t hdr[24];
-    uint32_t n = 0;
-    for (uint64_t i = 0; i < words;) {
-        const uint64_t at = va + i * 4;
-        if (at >= dget) break;
-        const uint32_t h = d.vrd32(c.push.vram + (at - c.push.va()));
-        hdr[n++ % 24] = uint64_t{(h >> 13 & 7)} << 16 | (h & 0x1ffc) | uint64_t{h >> 18 & 0x7ff} << 32;
-        i += 1 + (h >> 18 & 0x7ff);
+    for (uint32_t back = 1; back <= 2; ++back) {
+        const uint32_t e = (get - back) & (c.gp_entries - 1);
+        const uint32_t w1 = d.vrd32(c.gpfifo.vram + e * 8ull + 4);
+        const uint64_t va = d.vrd32(c.gpfifo.vram + e * 8ull) | uint64_t{w1 & 0xff} << 32, words = w1 >> 10;
+        d.log(back == 1 ? "fifo: stuck entry " : "fifo: entry before ", va, " words ", words);
+        if (va < c.push.va() || va + words * 4 > c.push.va() + c.push.size) continue;
+        // Headers: count 28:18, subchannel 15:13, method 12:2; the last 24 before the get pointer
+        uint64_t hdr[24];
+        uint32_t n = 0;
+        for (uint64_t i = 0; i < words;) {
+            const uint64_t at = va + i * 4;
+            if (back == 1 && at >= dget) break;
+            const uint32_t h = d.vrd32(c.push.vram + (at - c.push.va()));
+            hdr[n++ % 24] = uint64_t{(h >> 13 & 7)} << 16 | (h & 0x1ffc) | uint64_t{h >> 18 & 0x7ff} << 32;
+            i += 1 + (h >> 18 & 0x7ff);
+        }
+        for (uint32_t k = n > 24 ? n - 24 : 0; k < n; ++k) d.log("fifo:  count/subc/mthd ", hdr[k % 24]);
+        return;
     }
-    for (uint32_t k = n > 24 ? n - 24 : 0; k < n; ++k) d.log("fifo:  count/subc/mthd ", hdr[k % 24]);
 }
 
 } // namespace
