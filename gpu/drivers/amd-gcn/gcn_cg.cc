@@ -16,7 +16,7 @@ constexpr uint8_t kVScr2  = 16u; // src2 vec4 (v16..v19)
 constexpr uint8_t kVTmp   = 20u; // tmp vec4  (v20..v23)
 constexpr uint8_t kVFiles = 24u; // start of input/output/temp vec4 files
 
-constexpr uint32_t kMaxPipeCbufs = 4u;
+constexpr uint32_t kMaxPipeCbufs = gpu::pipe::kMaxCbufs; // V#s in the stage's table (si_set_constant_buffer slots)
 constexpr uint32_t kMaxPipeUnits = 8u;
 constexpr uint32_t kMaxCfDepth   = 8u;
 constexpr uint32_t kMaxLoopDepth = 4u;

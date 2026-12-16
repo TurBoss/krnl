@@ -7,6 +7,9 @@
 namespace net {
 namespace {
 
+// Waits until the driver has copied a frame, and tells an empty read from a full one.
+constexpr uint8_t kSyncShm = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+
 struct EtherIpcDev {
     NicDev base;
     abi::IoRing* ring = nullptr;
@@ -39,10 +42,10 @@ void ipc_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t 
     for (size_t i = 0; i < len; ++i) dst[i] = frame[i];
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(d->data_fd),
                                 0, static_cast<uint32_t>(len), 0, 140);
-    wr.flags = abi::kSqeFlagShm;
+    wr.flags = kSyncShm;
     wr.aux[0] = d->shm_id;
     wr.offset = 0;
-    usr::ring_call(ring, wr);
+    usr::call_service(ring, wr);
 }
 
 bool ipc_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t len) {
@@ -50,10 +53,10 @@ bool ipc_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint3
     if (d->data_fd < 0 || shm_id == 0 || len == 0 || len > 1514) return false;
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(d->data_fd),
                                 0, static_cast<uint32_t>(len), 0, 141);
-    wr.flags = abi::kSqeFlagShm;
+    wr.flags = kSyncShm;
     wr.aux[0] = shm_id;
     wr.offset = shm_off;
-    return usr::ring_call(ring, wr) > 0;
+    return usr::call_service(ring, wr) > 0;
 }
 
 bool ipc_rx_has_pending(const NicDev* /*self*/) {
@@ -65,11 +68,11 @@ bool ipc_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len_
     if (d->data_fd < 0 || !d->ring || d->shm_id == 0) return false;
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(d->data_fd),
                                 0, 1536, 0, 142);
-    rd.flags = abi::kSqeFlagShm;
+    rd.flags = kSyncShm;
     rd.aux[0] = d->shm_id;
     rd.offset = 2048;
-    const int32_t n = usr::ring_call(*d->ring, rd);
-    d->gone = n < 0 && n != abi::kErrAgain;
+    const int32_t n = usr::call_service(*d->ring, rd);
+    d->gone = n < 0;
     if (n <= 0) return false;
     *frame_out = reinterpret_cast<const volatile uint8_t*>(d->shm_va + 2048);
     *len_out = static_cast<uint32_t>(n);
@@ -98,28 +101,27 @@ NicDev* probe_ether_ipc(abi::IoRing& ring, uint32_t unit) {
         path[usr::append_str(path, dir, name)] = '\0';
         return usr::p9_open(ring, path, flags);
     };
+    auto close_file = [&](int32_t fd) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 138));
+    };
     const int32_t afd = open_file("/addr", abi::kOpenRead);
     if (afd < 0) return nullptr;
-    char mbuf[32]{};
-    const int32_t mn = usr::p9_read(ring, afd, mbuf, sizeof(mbuf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(afd), 0, 0, 0, 136));
-    uint8_t mac[6]{};
-    if (!parse_mac_str(mbuf, mn, mac)) return nullptr;
-
     NicProbe<EtherIpcDev> probe(ring);
-    if (!probe.dev) return nullptr;
-    const int32_t dfd = open_file("/data", abi::kOpenRead | abi::kOpenWrite);
-    if (dfd < 0) return nullptr;
-
-    const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 137));
-    if (sid <= 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dfd), 0, 0, 0, 138));
-        return nullptr;
+    const int32_t sid = probe.dev ? usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 137)) : 0;
+    const uintptr_t va = sid > 0 ? usr::shm_map(ring, static_cast<uint32_t>(sid), 4096) : 0;
+    uint8_t mac[6]{};
+    int32_t dfd = -1;
+    if (va) {
+        // Files of a service are read through shared memory only.
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(afd), 0, 32, 0, 139);
+        rd.flags = kSyncShm;
+        rd.aux[0] = static_cast<uint32_t>(sid);
+        const int32_t n = usr::call_service(ring, rd);
+        if (parse_mac_str(reinterpret_cast<const char*>(va), n, mac)) dfd = open_file("/data", abi::kOpenRead | abi::kOpenWrite);
     }
-    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096);
-    if (va == 0) {
-        usr::shm_unmap(ring, static_cast<uint32_t>(sid));
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dfd), 0, 0, 0, 138));
+    close_file(afd);
+    if (dfd < 0) {
+        if (sid > 0) usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         return nullptr;
     }
 

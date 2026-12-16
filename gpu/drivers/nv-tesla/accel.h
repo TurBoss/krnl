@@ -14,12 +14,15 @@ namespace fb::nvt {
 inline constexpr uint32_t k3d = 3, k2d = 4, kM2mf = 5; // Mesa SUBC_3D, SUBC_2D, SUBC_M2MF
 inline constexpr uint32_t kTexEntries = 2048;           // NV50_TIC/TSC_MAX_ENTRIES
 inline constexpr uint32_t kTexAccel = 1024;             // TIC/TSC [0, kTexAccel) for accel3d.cc, the rest for pipe.cc
-inline constexpr uint64_t kCodeStage = 512 * 1024;      // per stage code window (VP, FP, GP)
+inline constexpr uint64_t kCodeStage = 512 * 1024;      // initial per stage code window (VP, FP), as Mesa nv50
+inline constexpr uint64_t kCodeMax = 16u << 20;         // windows grow up to the 22-bit word branch targets
+inline constexpr uint64_t kCodeBias = 1ull << 40;       // code_heap ranges: window offset + kCodeBias
 inline constexpr uint32_t kCodeAlign = 0x40;
-inline constexpr uint32_t kTlsThreadBytes = 256;        // l[] per thread; larger programs run in software
+inline constexpr uint32_t kTlsThreadMin = 256;          // initial l[] per thread; tls_reserve() grows it
 inline constexpr uint32_t kCbDriver = 0;                // c[0]: driver constants, IR binding b is c[b + 1]
 inline constexpr uint32_t kCbSlots = 16;                // constant buffers per stage
 inline constexpr uint32_t kCbBytes = 0x4000;            // per buffer in the constant segment (1024 vec4)
+inline constexpr uint32_t kCbUniformBytes = 0x10000;    // c[1], the uniforms: 4096 vec4 (Mesa max_const_buffer0_size)
 inline constexpr uint32_t kCbObjectMax = 0x10000;       // buffer objects bound in place (CB_DEF SIZE, Mesa nv50)
 inline constexpr uint32_t kCbStages = 3;                // VP, GP, FP
 inline constexpr uint32_t kFlushesInFlight = 2;      // gpu-srv command buffers queued on the GPU
@@ -93,6 +96,8 @@ struct Prog {
     // parameters of units [0, lodq_units).
     uint32_t gather_mask = 0;
     uint8_t gather_src[16] = {};
+    // Pipe sampler unit bound to hardware unit u (units from 16 up take free bindings)
+    uint8_t unit_src[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint32_t lodq_cb = 0, lodq_units = 0;
     Prog* bcast[8] = {};   // gl_FragColor broadcast to n render targets (index n - 1, n >= 2), built on first use
 };
@@ -141,6 +146,7 @@ struct TexMip {
     uint64_t layer_stride = 0;
     bool zeta = false;    // depth format: written and sampled through the zeta-kind window
     uint32_t blk = 1;     // texels per block side: 4 for BC formats, whose rows are rows of blocks of bpp bytes
+    bool b128 = false;    // 16-byte texels of a native 3D texture: the BLOCKLINEAR_128 window
     Mem mem;
     uint32_t last_use = 0;
     bool valid = false;
@@ -202,13 +208,19 @@ inline constexpr uint32_t kStageVp = 0, kStageFp = 2; // Mesa NV50_SHADER_STAGE_
 inline constexpr uint32_t kProgVp = 0x00, kProgFp = 0x30;  // SET_PROGRAM_CB program field
 
 inline constexpr uint32_t cb_index(uint32_t stage, uint32_t slot) { return stage * kCbSlots + slot; }
+// Driver buffers in the constant segment: per stage c[0], c[1] (kCbUniformBytes), then c[2..15]
+inline constexpr uint32_t cb_bytes(uint32_t slot) { return slot == 1 ? kCbUniformBytes : kCbBytes; }
+inline constexpr uint64_t kCbStageBytes = kCbUniformBytes + (kCbSlots - 1) * uint64_t{kCbBytes};
+inline constexpr uint64_t cb_offset(uint32_t stage, uint32_t slot) {
+    return stage * kCbStageBytes + (slot == 0 ? 0 : slot == 1 ? kCbBytes : kCbBytes + kCbUniformBytes + (slot - 2) * uint64_t{kCbBytes});
+}
 
 struct PipeCtx;
 
 struct Accel {
-    Mem code, txc, cb, tls, stack;
+    Mem code[2], txc, cb, tls, stack; // code: VP, FP windows
     Ring vtx;
-    gpu::RangeHeap code_heap[2]; // VP, FP windows (absolute VRAM addresses)
+    gpu::RangeHeap code_heap[2]; // window offsets + kCodeBias, so a window moves when it grows
     gpu::Vec<Prog*> code_resident[2]; // evictable programs in each window
     uint32_t code_epoch = 0;          // counts evictions: programs move
     bool code_dirty = false;
@@ -229,6 +241,8 @@ struct Accel {
     decltype(FbDev::hw_blit_mono1bpp) mono_2d = nullptr;
     decltype(FbDev::hw_set_scanout) set_scanout = nullptr;
     uint32_t tps = 1, mps = 1;   // 0x1540: TP count, MPs per TP
+    uint32_t tls_thread = kTlsThreadMin; // l[] bytes per thread the TLS area holds (power of two)
+    uint32_t tp2 = 1;            // TP count rounded up to a power of two
     uint32_t fetch_mask = 0;     // vertex arrays enabled by the last draw
 
     // Fixed-function state from the hw_set_* hooks
@@ -274,6 +288,8 @@ void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32
 inline constexpr uint32_t kCopyWords = 44;
 void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
+// Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
+bool tls_reserve(Device& d, uint32_t bytes);
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
 // Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).
@@ -321,7 +337,9 @@ inline uint32_t raw_2d_fmt(uint32_t bpp) {
 }
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
                   uint64_t span, bool zeta = false, uint32_t layers = 1, uint32_t blk = 1);
-inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }
+inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : m.b128 ? kVmColor128Base : kVmColorBase) + m.mem.vram; }
+// Block-linear window of native 3D textures (pipe_tex_size) with texels of bpp bytes
+inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base : kVmColorBase; }
 
 // pipe.cc
 bool pipe_init(Device& d);

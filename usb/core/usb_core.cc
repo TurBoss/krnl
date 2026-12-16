@@ -122,17 +122,20 @@ void init_hid_boot_ep(UsbHcd* hcd, const UsbDevice& dev, const UsbHidEndpoint& e
     (void)hcd->control_xfer(hcd, dev.addr, dev.speed, dev.ep0_max_pkt, set_idle, nullptr, 0u);
 }
 
-bool has_interface(const uint8_t* cfg, uint16_t len, uint8_t cls, uint8_t sub) {
-    for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
-        if (cfg[off + 1u] == kDescInterface && cfg[off] >= 9u && cfg[off + 5u] == cls && cfg[off + 6u] == sub) return true;
-    }
-    return false;
+bool is_net_interface(UsbNetKind kind, const uint8_t* d) {
+    const uint8_t cls = d[5], sub = d[6], proto = d[7];
+    if (kind == UsbNetKind::kNcm) return cls == kClassComm && sub == kSubClassNcm;
+    if (kind == UsbNetKind::kEcm) return cls == kClassComm && sub == kSubClassEcm;
+    // RNDIS has no class code of its own: vendor specific ACM, "RF" wireless controller, ActiveSync and Ethernet.
+    return (cls == kClassComm && sub == kSubClassAcm && proto == 0xFFu) || (cls == kClassWireless && sub == 1u && proto == 3u) ||
+           (cls == kClassMisc && ((sub == 1u && proto == 1u) || (sub == 4u && proto == 1u)));
 }
 
-// Finds the ECM communications interface and, through its union descriptor, the data setting with both bulk pipes.
-bool parse_ecm(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbEcmFunction* out) {
-    UsbEcmFunction f{};
-    bool in_comm = false, have_union = false, have_eth = false;
+// Finds the communications interface of a network function and the data setting with both bulk pipes.
+bool parse_net_kind(UsbNetKind kind, const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
+    UsbNetFunction f{};
+    bool in_comm = false, have_comm = false, have_union = false, have_eth = false;
+    auto complete = [&] { return have_comm && (kind == UsbNetKind::kRndis || (have_union && have_eth)); };
     auto walk = [&](auto&& visit) {
         for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
             if (!visit(cfg + off, cfg[off])) return;
@@ -140,11 +143,13 @@ bool parse_ecm(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbEcmFun
     };
     walk([&](const uint8_t* d, uint8_t n) {
         if (d[1] == kDescInterface && n >= 9u) {
-            if (have_union && have_eth) return false;
-            in_comm = d[5] == kClassComm && d[6] == kSubClassEcm;
+            if (complete()) return false;
+            in_comm = is_net_interface(kind, d);
             if (in_comm) {
-                f = UsbEcmFunction{};
+                f = UsbNetFunction{};
                 f.ctrl_iface = d[2];
+                f.data_iface = static_cast<uint8_t>(d[2] + 1u); // RNDIS devices may leave the union descriptor out
+                have_comm = true;
                 have_union = have_eth = false;
             }
         } else if (in_comm && d[1] == kDescCsInterface && n >= 5u && d[2] == kCdcUnion) {
@@ -154,6 +159,8 @@ bool parse_ecm(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbEcmFun
             f.mac_string = d[3];
             f.max_segment = abi::rd_le16(d + 8);
             have_eth = true;
+        } else if (in_comm && d[1] == kDescCsInterface && n >= 6u && d[2] == kCdcNcm) {
+            f.ncm_caps = d[5];
         } else if (in_comm && d[1] == kDescEndpoint && n >= 7u && (d[2] & 0x80u) && (d[3] & 3u) == 3u) {
             f.ep_notify = d[2] & 0x0Fu;
             f.max_pkt_notify = abi::rd_le16(d + 4) & 0x7FFu;
@@ -161,7 +168,7 @@ bool parse_ecm(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbEcmFun
         }
         return true;
     });
-    if (!have_union || !have_eth) return false;
+    if (!complete()) return false;
 
     bool in_data = false;
     uint8_t* burst = nullptr;
@@ -188,6 +195,7 @@ bool parse_ecm(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbEcmFun
     });
     if (!f.ep_in || !f.ep_out || !f.max_pkt_in || !f.max_pkt_out) return false;
     f.present     = true;
+    f.kind        = kind;
     f.dev_addr    = dev.addr;
     f.speed       = dev.speed;
     f.ep0_max_pkt = dev.ep0_max_pkt;
@@ -195,11 +203,20 @@ bool parse_ecm(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbEcmFun
     return true;
 }
 
+// Best network function of a configuration among the wanted kinds.
+bool parse_net(uint8_t kinds, const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
+    for (uint8_t k = 0; k < static_cast<uint8_t>(UsbNetKind::kCount); ++k) {
+        const auto kind = static_cast<UsbNetKind>(k);
+        if ((kinds & net_kind_bit(kind)) && parse_net_kind(kind, dev, cfg, len, out)) return true;
+    }
+    return false;
+}
+
 struct Enumerator {
     UsbHcd*      hcd;
     abi::IoRing& ring;
     UsbBus*      bus;
-    uint8_t      want_cls, want_sub;
+    uint8_t      net_kinds;
     uint8_t      next_addr = 1;
 
     int32_t ctrl(const UsbDevice& d, const SetupPacket& s, void* data, uint16_t len) {
@@ -301,15 +318,21 @@ bool Enumerator::device(uint8_t port, UsbSpeed speed, uint8_t depth) {
     d.vendor    = abi::rd_le16(desc + 8);
     d.product   = abi::rd_le16(desc + 10);
 
-    // 3. Configuration with the wanted interface, else the first one.
+    // 3. Configuration with the best wanted network function, else the first one.
     uint16_t len = 0;
     uint8_t* cfg = nullptr;
+    UsbNetFunction net{};
     const uint8_t configs = desc[17];
-    for (uint8_t i = 0; want_cls && i < configs; ++i) {
-        uint8_t* c = read_config(d, i, &len);
-        if (c && has_interface(c, len, want_cls, want_sub)) {
+    for (uint8_t i = 0; net_kinds && i < configs; ++i) {
+        uint16_t n = 0;
+        UsbNetFunction f{};
+        uint8_t* c = read_config(d, i, &n);
+        if (c && parse_net(net_kinds, d, c, n, &f) && (!net.present || f.kind < net.kind)) {
+            net = f;
+            len = n;
+            uint8_t* old = cfg;
             cfg = c;
-            break;
+            c = old;
         }
         usr::free(c);
     }
@@ -320,7 +343,7 @@ bool Enumerator::device(uint8_t port, UsbSpeed speed, uint8_t depth) {
     if (ok) {
         const bool had_kbd = bus->kbd.present, had_mouse = bus->mouse.present;
         parse_config_descriptors(bus, d, cfg, len);
-        if (!bus->ecm.present) (void)parse_ecm(d, cfg, len, &bus->ecm);
+        if (!bus->net.present) bus->net = net;
         if (!had_kbd && bus->kbd.present) init_hid_boot_ep(hcd, d, bus->kbd);
         if (!had_mouse && bus->mouse.present) init_hid_boot_ep(hcd, d, bus->mouse);
     }
@@ -444,15 +467,22 @@ uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t 
 
 void usb_dma_free(uintptr_t va) {
     for (DmaBlock* b = g_dma; b; b = b->next) {
-        if (va && b->va == va) b->used = false;
+        if (va >= b->va && va - b->va < b->len) b->used = false; // aligned buffers may start inside their block
     }
 }
 
 bool usb_pipe_open(UsbHcd* hcd, UsbPipe* p) {
-    if (!hcd->pipe_open || !p->slots || (p->slots & (p->slots - 1u)) || !p->bufs || !p->buf_size) return false;
+    if (!hcd->pipe_open || !p->slots || (p->slots & (p->slots - 1u)) || !p->bufs || !p->buf_size || p->buf_size > kMaxPipeBuf ||
+        (p->buf_size & (p->buf_size - 1u))) return false;
     p->tail = p->done = p->head = 0;
     p->xfer = static_cast<UsbXfer*>(usr::malloc(p->slots * sizeof(UsbXfer)));
-    p->buf_va = usb_dma_alloc(*hcd->ring, p->bufs * p->buf_size, &p->buf_pa, hcd->dma_limit);
+    const uint32_t align = p->buf_size > 4096u ? p->buf_size : 0u;
+    p->buf_va = usb_dma_alloc(*hcd->ring, p->bufs * p->buf_size + align, &p->buf_pa, hcd->dma_limit);
+    if (p->buf_va && align) {
+        const uint32_t skip = static_cast<uint32_t>(-p->buf_pa) & (align - 1u);
+        p->buf_va += skip;
+        p->buf_pa += skip;
+    }
     if (!p->xfer || !p->buf_va || !hcd->pipe_open(hcd, p)) {
         usr::free(p->xfer);
         usb_dma_free(p->buf_va);
@@ -587,13 +617,13 @@ void close_controller(UsbHcd* hcd) {
     if (pid) (void)usr::pci_unbind(ring, row);
 }
 
-bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus, uint8_t want_cls, uint8_t want_sub) {
+bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus, uint8_t net_kinds) {
     if (!hcd || !out_bus || !hcd->port_reset || !hcd->control_xfer) return false;
     *out_bus = UsbBus{};
     out_bus->hcd = hcd;
 
     settle_ports(hcd, ring);
-    Enumerator e{hcd, ring, out_bus, want_cls, want_sub};
+    Enumerator e{hcd, ring, out_bus, net_kinds};
     for (uint32_t p = 0; p < hcd->num_ports; ++p) {
         for (uint32_t tries = 0; tries < 3u; ++tries) {
             UsbSpeed speed = UsbSpeed::kFull;

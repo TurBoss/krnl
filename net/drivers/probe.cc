@@ -4,6 +4,7 @@
 
 #include "common/pci_client.h"
 #include "drivers/nic.h"
+#include "drivers/usb-net.h"
 #include "core/usb.h"
 
 namespace net {
@@ -64,22 +65,36 @@ uint16_t parse_hex_n(const char* s, int digs) {
     return v;
 }
 
-// "net=usb" on the kernel command line puts USB adapters before the PCI NICs.
-bool prefer_usb(abi::IoRing& ring) {
+constexpr const UsbNetFraming* kUsbNetDrivers[] = {&kUsbNcm, &kUsbEcm, &kUsbRndis};
+constexpr size_t kUsbNetDriverCount = sizeof(kUsbNetDrivers) / sizeof(kUsbNetDrivers[0]);
+
+struct UsbChoice {
+    const UsbNetFraming* const* drivers = kUsbNetDrivers;
+    size_t count = kUsbNetDriverCount;
+    bool first = false;
+};
+
+// On the kernel command line "net=usb" puts USB adapters before the PCI NICs, "net=usb-ecm" and the like allow only
+// that driver, for adapters that offer several functions.
+UsbChoice usb_choice(abi::IoRing& ring) {
+    UsbChoice choice;
     const int32_t fd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
-    if (fd < 0) return false;
+    if (fd < 0) return choice;
     char buf[256]{};
     const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 110));
-    constexpr char kOpt[] = "net=usb";
-    for (int32_t i = 0; i < n; ++i) {
-        if (i && buf[i - 1] != ' ') continue;
-        size_t k = 0;
-        while (k < sizeof(kOpt) - 1 && buf[i + static_cast<int32_t>(k)] == kOpt[k]) ++k;
-        const char end = buf[i + static_cast<int32_t>(k)];
-        if (k == sizeof(kOpt) - 1 && (end == '\0' || end == ' ' || end == '\n')) return true;
+    auto word_is = [](const char* at, const char* word) {
+        while (*word && *at == *word) ++at, ++word;
+        return !*word && (*at == '\0' || *at == ' ' || *at == '\n');
+    };
+    for (int32_t i = 0; i + 4 <= n; ++i) {
+        if ((i && buf[i - 1] != ' ') || __builtin_memcmp(buf + i, "net=", 4) != 0) continue;
+        if (word_is(buf + i + 4, "usb")) choice.first = true;
+        for (size_t k = 0; k < kUsbNetDriverCount; ++k) {
+            if (word_is(buf + i + 4, kUsbNetDrivers[k]->name)) choice = UsbChoice{&kUsbNetDrivers[k], 1, true};
+        }
     }
-    return false;
+    return choice;
 }
 
 bool has_class(const char* ln, size_t ll, const char* cls) {
@@ -102,6 +117,7 @@ struct Scan {
     abi::IoRing& ring;
     uint32_t pid;
     usr::Vec<NicDev*>& nics;
+    UsbChoice usb_drivers;
     uint32_t platform_bdf = 0; // the platform NIC may be listed as a PCI function, too
 
     bool known(NicBus bus, uint32_t unit) const {
@@ -163,7 +179,8 @@ struct Scan {
         abi::PciDevInfo pinfo{};
         if (!has_class(ln, ll, "cls=0c:03") || !map_row(ring, ln, &pinfo)) return;
         if (!usr::pci_driver_is(ln, ll, "none") && !usr::pci_driver_is(ln, ll, usb::kProbing)) return;
-        if (NicDev* n = probe_usb_ecm_pci(ring, pinfo, pid)) add(n, NicBus::kPci, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
+        NicDev* n = probe_usb_net_pci(ring, pinfo, pid, usb_drivers.drivers, usb_drivers.count);
+        if (n) add(n, NicBus::kPci, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
     }
 };
 
@@ -199,7 +216,7 @@ void release_nic(abi::IoRing& ring, NicDev* nic) {
 
 void probe_nics(abi::IoRing& ring, uint32_t pid, bool usb, usr::Vec<NicDev*>& nics) {
     usr::init_heap(&ring);
-    Scan scan{ring, pid, nics};
+    Scan scan{ring, pid, nics, usb_choice(ring)};
     usr::Vec<char> list;
     const bool have_list = read_pci_list(ring, list);
     auto for_rows = [&](auto&& fn) {
@@ -212,7 +229,7 @@ void probe_nics(abi::IoRing& ring, uint32_t pid, bool usb, usr::Vec<NicDev*>& ni
             if (ll >= 17 && ln[2] == ':' && ln[5] == '.' && ln[12] == ':') fn(ln, ll);
         }
     };
-    const bool usb_first = prefer_usb(ring);
+    const bool usb_first = scan.usb_drivers.first;
     if (usb_first) for_rows([&](const char* ln, size_t ll) { scan.usb(ln, ll); });
     scan.platform();
     for_rows([&](const char* ln, size_t ll) { scan.pci(ln, ll); });

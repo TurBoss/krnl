@@ -167,7 +167,8 @@ bool vm_init(Device& d) {
     // Channel VM: all usable VRAM linear at kVmBase; joined into each channel instance block.
     if (!map_linear(d, d.vm->gpu, kVmBase, 0, vram_end)) return d.fail("vm: gpu page tables");
     if (!map_linear(d, d.vm->gpu, kVmZetaBase, 0, vram_end, kKindZ24S8) || !map_linear(d, d.vm->gpu, kVmZ32Base, 0, vram_end, kKindZ32) ||
-        !map_linear(d, d.vm->gpu, kVmColorBase, 0, vram_end, kKindBlockLinear))
+        !map_linear(d, d.vm->gpu, kVmColorBase, 0, vram_end, kKindBlockLinear) ||
+        !map_linear(d, d.vm->gpu, kVmColor128Base, 0, vram_end, kKindBlockLinear128))
         return d.fail("vm: block-linear page tables");
 
     // nv50_bar_bar2_init / bar1_init / init. BAR2 (PCI BAR3) is not used and stays disabled.

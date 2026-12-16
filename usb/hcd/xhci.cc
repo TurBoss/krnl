@@ -415,8 +415,6 @@ bool xhci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
     auto* x = self(hcd);
     XhciSlot* s = x->find(p->dev_addr);
     if (!s || !p->ep_num || p->ep_num > 15u || p->slots >= kRingTrbs - 1u) return false;
-    // A buffer must not cross 64 KiB: that is the limit of one TRB.
-    if (p->buf_size > 4096u || (p->buf_size & (p->buf_size - 1u))) return false;
     p->hc_va = usb_dma_alloc(*hcd->ring, kPage, &p->hc_pa, hcd->dma_limit);
     if (!p->hc_va) return false;
     p->hc_id = (static_cast<uint32_t>(s->slot_id) << 8) | (p->ep_num * 2u + (p->is_in ? 1u : 0u));
