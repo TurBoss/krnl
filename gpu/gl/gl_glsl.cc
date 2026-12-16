@@ -6,6 +6,7 @@
 #include "core/mem.h"
 #include "core/shader/fmath.h"
 #include "core/shader/glsl.h"
+#include "core/shader/interp.h"
 #include "core/vec.h"
 
 namespace glint {
@@ -58,6 +59,7 @@ struct ProgObj {
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
     const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at constant slot arb_base[stage]
     uint32_t arb_base[2] = {};
+    gpu::shader::interp::Program* vs_cpu = nullptr; // vertex stage on the CPU (raster position)
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -302,6 +304,8 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.vs_id);
     pipe_shader_destroy(p.fs_id);
     p.vs_id = p.fs_id = 0;
+    gpu::shader::interp::destroy(p.vs_cpu);
+    p.vs_cpu = nullptr;
     for (const AlphaFs& v : p.alpha_fs) pipe_shader_destroy(v.id);
     p.alpha_fs.clear();
     gem_close(p.cb_h);
@@ -1558,6 +1562,65 @@ ProgObj* active_prog() {
     if (ff_pipe_active()) return ff_resolve_program();
     return nullptr;
 }
+
+} // namespace
+
+bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
+    namespace ip = gpu::shader::interp;
+    using gpu::shader::Io;
+    using gpu::shader::Sem;
+    GlslState* st = S();
+    if (!st) return false;
+    out.programmable = glsl_active() || arb_stage(0);
+    ProgObj* p = glsl_active() ? st->cur : arb_active() ? arb_resolve_program() : ff_resolve_program();
+    if (!p || !p->exec || p->prg.vs.code.empty()) return false;
+    if (!p->vs_cpu && !(p->vs_cpu = ip::create(p->prg.vs))) return false;
+    ip::Machine m;
+    if (!m.bind(p->vs_cpu)) return false;
+    update_builtins(*p);
+    m.set_cbuf(0, reinterpret_cast<const uint8_t*>(p->cb.data()), p->cb.size() * 4u);
+    const ip::Info& info = ip::info(p->vs_cpu);
+    for (uint32_t i = 0; i < info.inputs; ++i) {
+        const Io& io = ip::input(p->vs_cpu, i);
+        float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (io.sem == Sem::kGeneric && io.index == 0) {
+            cpy4(v, pos);
+        } else if (io.sem == Sem::kGeneric) {
+            bool builtin = false;
+            for (const sl::Attribute& a : p->prg.attribs)
+                if (io.index >= a.location && io.index < a.location + a.locs) builtin = a.builtin;
+            Src s;
+            attr_source(io.index, builtin, s, v, false);
+        }
+        ip::Reg* r = m.in(i);
+        for (uint32_t c = 0; c < 4; ++c) r->v[c][0] = fbits(v[c]);
+    }
+    if ((m.run(1u, false) & 1u) == 0u) {
+        out.user_clipped = true;
+        return true;
+    }
+    const GlContext& g = ctx();
+    for (uint32_t o = 0; o < info.outputs; ++o) {
+        const Io& io = ip::output(p->vs_cpu, o);
+        float v[4];
+        for (uint32_t c = 0; c < 4; ++c) v[c] = __builtin_bit_cast(float, m.out(o)->v[c][0]);
+        if (io.sem == Sem::kPosition) {
+            cpy4(out.clip, v);
+        } else if (io.sem == Sem::kColor && io.index < 2) {
+            cpy4(out.color[io.index], v), out.color_written[io.index] = true;
+        } else if (io.sem == Sem::kTexCoord && io.index < kMaxTexCoords) {
+            cpy4(out.tex[io.index], v), out.tex_written |= 1u << io.index;
+        } else if (io.sem == Sem::kFog) {
+            out.fog = v[0], out.fog_written = true;
+        } else if (io.sem == Sem::kClipDist) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if ((g.clip_plane_mask >> (io.index * 4u + c) & 1u) && v[c] < 0.0f) out.user_clipped = true;
+        }
+    }
+    return true;
+}
+
+namespace {
 
 // Edge flags matter for outlines of independent triangles, quads and polygons (GL 2.1 section 3.5.4)
 bool edge_flags_used(GLenum mode) {

@@ -485,7 +485,7 @@ struct GlContext : GlClientArrays {
     bool      edge_flag; // glEdgeFlag
     float     cur_index;
     // Current raster position in window coordinates with its colour, texture coordinates and eye distance
-    float     raster_pos[4], raster_color[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
+    float     raster_pos[4], raster_color[4], raster_color2[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
     bool      raster_valid;
     uint32_t  index_mask;
     float     clear_index, clear_accum[4];
@@ -977,6 +977,13 @@ void arb_shutdown();
 const ArbProg* arb_stage(uint32_t stage);
 bool arb_active();  // an ARB program replaces a stage and no GLSL program is in use
 bool arb_invalid(); // an enabled stage has no valid program (GL_INVALID_OPERATION on draws)
+// Raster position vertex from the vertex stage drawing would use, run on the CPU (GL 2.1 section 2.13)
+struct RasterVertex {
+    float clip[4], color[2][4], tex[kMaxTexCoords][4], fog;
+    uint32_t tex_written; // texture coordinate sets the stage wrote
+    bool color_written[2], fog_written, user_clipped, programmable;
+};
+bool glsl_raster_vertex(const float pos[4], RasterVertex& out);
 int arb_state(GLenum pname, GLfloat* p); // single-value program queries, 0 if pname is none of them
 const char* arb_error_string();
 void glsl_arb_forget(const ArbProg& p); // drops pipeline programs built from p (gl_glsl.cc)
