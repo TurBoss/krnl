@@ -1370,12 +1370,26 @@ void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     fb_apply_coords();
 }
 
+namespace {
+// Blend factors of GL 2.1 tables 4.1 and 4.2; GL_SRC_ALPHA_SATURATE is a source factor only
+bool blend_factor_ok(GLenum f, bool src) {
+    return f == GL_ZERO || f == GL_ONE || (f >= GL_SRC_COLOR && f <= GL_ONE_MINUS_DST_COLOR) ||
+           (src && f == GL_SRC_ALPHA_SATURATE) || (f >= GL_CONSTANT_COLOR && f <= GL_ONE_MINUS_CONSTANT_ALPHA);
+}
+bool blend_eq_ok(GLenum m) {
+    return m == GL_FUNC_ADD || m == GL_FUNC_SUBTRACT || m == GL_FUNC_REVERSE_SUBTRACT || m == GL_MIN || m == GL_MAX;
+}
+} // namespace
+
 void glBlendFunc(GLenum sfactor, GLenum dfactor) {
     glBlendFuncSeparate(sfactor, dfactor, sfactor, dfactor);
 }
 
 void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {
     if (gl_compile([=] { glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha); })) return;
+    if (!blend_factor_ok(sfactorRGB, true) || !blend_factor_ok(dfactorRGB, false) ||
+        !blend_factor_ok(sfactorAlpha, true) || !blend_factor_ok(dfactorAlpha, false))
+        return set_err(GL_INVALID_ENUM);
     flush_tris();
     GlContext& g = ctx();
     g.blend_src_rgb = sfactorRGB;
@@ -1399,15 +1413,16 @@ void glBlendColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf a) {
 }
 
 void glBlendEquation(GLenum mode) {
-    if (gl_compile([=] { glBlendEquation(mode); })) return;
-    ctx().blend_eq = mode;
-    ctx().blend_eq_alpha = mode;
+    glBlendEquationSeparate(mode, mode);
 }
 
 void glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha) {
     if (gl_compile([=] { glBlendEquationSeparate(modeRGB, modeAlpha); })) return;
+    if (!blend_eq_ok(modeRGB) || !blend_eq_ok(modeAlpha)) return set_err(GL_INVALID_ENUM);
+    flush_tris();
     ctx().blend_eq = modeRGB;
     ctx().blend_eq_alpha = modeAlpha;
+    ctx().state_dirty = true;
 }
 
 void glSampleCoverage(GLclampf value, GLboolean invert) {
@@ -1418,6 +1433,7 @@ void glSampleCoverage(GLclampf value, GLboolean invert) {
 
 void glAlphaFunc(GLenum func, GLclampf ref) {
     if (gl_compile([=] { glAlphaFunc(func, ref); })) return;
+    if (func < GL_NEVER || func > GL_ALWAYS) return set_err(GL_INVALID_ENUM);
     GlContext& g = ctx();
     const float r = clamp01(ref);
     if (g.alpha_func == func && g.alpha_ref == r) return;
@@ -1430,6 +1446,7 @@ void glAlphaFunc(GLenum func, GLclampf ref) {
 
 void glDepthFunc(GLenum func) {
     if (gl_compile([=] { glDepthFunc(func); })) return;
+    if (func < GL_NEVER || func > GL_ALWAYS) return set_err(GL_INVALID_ENUM);
     GlContext& g = ctx();
     if (g.depth_func == func) return;
     flush_tris();
@@ -3801,7 +3818,8 @@ void glActiveTexture(GLenum texture) {
 
 void glClientActiveTexture(GLenum texture) {
     if (begin_reject()) return;
-    if (texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + kMaxTexUnits) { set_err(GL_INVALID_ENUM); return; }
+    // Texture coordinate sets end at GL_MAX_TEXTURE_COORDS (GL 2.1 section 2.8)
+    if (texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + kMaxTexCoords) { set_err(GL_INVALID_ENUM); return; }
     ctx().client_tex_unit = texture - GL_TEXTURE0;
 }
 
@@ -3821,7 +3839,8 @@ void glMultiTexCoord4f(GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q
 
 void glGenTextures(GLsizei n, GLuint* textures) {
     if (begin_reject()) return;
-    if (!textures || n <= 0) return;
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!textures || n == 0) return;
     GlContext& g = ctx();
     GLsizei out = 0;
     for (size_t i = 0; i < g.textures.count && out < n; ++i) {
@@ -3840,7 +3859,8 @@ void glGenTextures(GLsizei n, GLuint* textures) {
 
 void glDeleteTextures(GLsizei n, const GLuint* textures) {
     if (begin_reject()) return;
-    if (!textures || n <= 0) return;
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!textures || n == 0) return;
     GlContext& g = ctx();
     flush_tris();
     flush_cs();
@@ -3933,19 +3953,37 @@ void glBindTexture(GLenum target, GLuint texture) {
 void glTexEnvi(GLenum target, GLenum pname, GLint param) {
     if (gl_compile([=] { glTexEnvi(target, pname, param); })) return;
     if (target == GL_TEXTURE_FILTER_CONTROL) return glTexEnvf(target, pname, static_cast<float>(param));
-    if (target != GL_TEXTURE_ENV) return;
-    flush_tris();
+    if (target == GL_POINT_SPRITE && pname == GL_COORD_REPLACE) return;
+    if (target != GL_TEXTURE_ENV) return set_err(GL_INVALID_ENUM);
+    if (pname == GL_RGB_SCALE || pname == GL_ALPHA_SCALE) return glTexEnvf(target, pname, static_cast<float>(param));
     GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
     const GLenum e = static_cast<GLenum>(param);
-    if (pname == GL_TEXTURE_ENV_MODE)   tu.env_mode = e;
-    else if (pname == GL_COMBINE_RGB)   tu.combine_rgb = e;
-    else if (pname == GL_COMBINE_ALPHA) tu.combine_alpha = e;
-    else if (pname == GL_RGB_SCALE || pname == GL_ALPHA_SCALE) return glTexEnvf(target, pname, static_cast<float>(param));
-    else if (pname >= GL_SOURCE0_RGB && pname <= GL_SOURCE2_RGB) tu.src_rgb[pname - GL_SOURCE0_RGB] = e;
-    else if (pname >= GL_SOURCE0_ALPHA && pname <= GL_SOURCE2_ALPHA) tu.src_alpha[pname - GL_SOURCE0_ALPHA] = e;
-    else if (pname >= GL_OPERAND0_RGB && pname <= GL_OPERAND2_RGB) tu.op_rgb[pname - GL_OPERAND0_RGB] = e;
-    else if (pname >= GL_OPERAND0_ALPHA && pname <= GL_OPERAND2_ALPHA) tu.op_alpha[pname - GL_OPERAND0_ALPHA] = e;
-    else return set_err(GL_INVALID_ENUM);
+    // Values of GL 2.1 tables 3.22 - 3.24
+    const bool combine = e == GL_REPLACE || e == GL_MODULATE || e == GL_ADD || e == GL_ADD_SIGNED ||
+                         e == GL_INTERPOLATE || e == GL_SUBTRACT;
+    const bool alpha_op = e == GL_SRC_ALPHA || e == GL_ONE_MINUS_SRC_ALPHA;
+    GLenum* dst = nullptr;
+    bool ok = false;
+    if (pname == GL_TEXTURE_ENV_MODE) {
+        dst = &tu.env_mode;
+        ok = e == GL_MODULATE || e == GL_DECAL || e == GL_BLEND || e == GL_REPLACE || e == GL_ADD || e == GL_COMBINE;
+    } else if (pname == GL_COMBINE_RGB) {
+        dst = &tu.combine_rgb, ok = combine || e == GL_DOT3_RGB || e == GL_DOT3_RGBA;
+    } else if (pname == GL_COMBINE_ALPHA) {
+        dst = &tu.combine_alpha, ok = combine;
+    } else if ((pname >= GL_SOURCE0_RGB && pname <= GL_SOURCE2_RGB) ||
+               (pname >= GL_SOURCE0_ALPHA && pname <= GL_SOURCE2_ALPHA)) {
+        dst = pname <= GL_SOURCE2_RGB ? &tu.src_rgb[pname - GL_SOURCE0_RGB] : &tu.src_alpha[pname - GL_SOURCE0_ALPHA];
+        ok = e == GL_TEXTURE || (e >= GL_TEXTURE0 && e < GL_TEXTURE0 + kMaxTexUnits) || e == GL_CONSTANT ||
+             e == GL_PRIMARY_COLOR || e == GL_PREVIOUS;
+    } else if (pname >= GL_OPERAND0_RGB && pname <= GL_OPERAND2_RGB) {
+        dst = &tu.op_rgb[pname - GL_OPERAND0_RGB], ok = alpha_op || e == GL_SRC_COLOR || e == GL_ONE_MINUS_SRC_COLOR;
+    } else if (pname >= GL_OPERAND0_ALPHA && pname <= GL_OPERAND2_ALPHA) {
+        dst = &tu.op_alpha[pname - GL_OPERAND0_ALPHA], ok = alpha_op;
+    }
+    if (!ok) return set_err(GL_INVALID_ENUM);
+    flush_tris();
+    *dst = e;
     ctx().state_dirty = true;
 }
 
@@ -4132,14 +4170,20 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
 
 static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
                       GLenum format, GLenum type, const void* pixels) {
-    if (level < 0 || level > 15) return;
+    // Argument errors of GL 2.1 section 3.8.2: the level must be defined and hold the rectangle
+    if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
+    if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
     GlContext& g = ctx();
-    const uint32_t btex = g.tex_units[g.active_tex_unit].bound[tex_tgt(target)];
-    if (!g.ready || !pixels || width <= 0 || height <= 0) return;
-    GlTexture* texp = find_tex(g, btex);
-    if (!texp) return;
+    GlTexture* texp = find_tex(g, g.tex_units[g.active_tex_unit].bound[tex_tgt(target)]);
+    const uint32_t l = static_cast<uint32_t>(level);
+    if (!texp || !texp->width || !(g.glsl && texp->pipe_handle ? tex_levels(*texp, 0) >> l & 1u : texp->gem_handle))
+        return set_err(GL_INVALID_OPERATION);
     GlTexture& tex = *texp;
-    if (tex.gem_handle == 0u || xoffset < 0 || yoffset < 0) return;
+    const int64_t lw = tex.width >> l ? tex.width >> l : 1u, lh = tex.height >> l ? tex.height >> l : 1u;
+    if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > lw ||
+        int64_t{yoffset} + height > lh)
+        return set_err(GL_INVALID_VALUE);
+    if (!g.ready || !pixels || width == 0 || height == 0 || tex.gem_handle == 0u) return;
     flush_tris();
     tex_resolve(tex);
     flush_cs();
@@ -4616,7 +4660,8 @@ void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
 
 GLuint glGenLists(GLsizei range) {
     if (begin_reject()) return 0u;
-    if (range <= 0) return 0u;
+    if (range < 0) return set_err(GL_INVALID_VALUE), 0u;
+    if (range == 0) return 0u;
     const size_t n = static_cast<size_t>(range);
     // First fit among existing names, else extend the table.
     size_t start = 0u, run = 0u;
@@ -4632,7 +4677,8 @@ GLuint glGenLists(GLsizei range) {
 
 void glDeleteLists(GLuint list, GLsizei range) {
     if (begin_reject()) return;
-    if (list == 0u || range <= 0) return;
+    if (range < 0) return set_err(GL_INVALID_VALUE);
+    if (list == 0u || range == 0) return;
     for (GLsizei i = 0; i < range; ++i, ++list) {
         if (DisplayList* dl = dlist(list)) release_list(*dl);
     }
@@ -4769,7 +4815,8 @@ GLboolean glIsList(GLuint list) {
 
 void glGenBuffers(GLsizei n, GLuint* buffers) {
     if (begin_reject()) return;
-    if (!buffers || n <= 0) return;
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!buffers || n == 0) return;
     GlContext& g = ctx();
     GLsizei out = 0;
     for (size_t i = 0u; i < g.buffers.count && out < n; ++i) {
@@ -4788,7 +4835,8 @@ void glGenBuffers(GLsizei n, GLuint* buffers) {
 
 void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     if (begin_reject()) return;
-    if (!buffers || n <= 0) return;
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!buffers || n == 0) return;
     GlContext& g = ctx();
     for (GLsizei i = 0; i < n; ++i) {
         const GLuint id = buffers[i];
@@ -5007,6 +5055,7 @@ void glEnableClientState(GLenum array) {
     else if (array == GL_EDGE_FLAG_ARRAY)       g.va_edge_en = true;
     else if (array == GL_INDEX_ARRAY)           g.va_idx_en = true;
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = true;
+    else set_err(GL_INVALID_ENUM);
 }
 
 void glDisableClientState(GLenum array) {
@@ -5020,6 +5069,7 @@ void glDisableClientState(GLenum array) {
     else if (array == GL_EDGE_FLAG_ARRAY)       g.va_edge_en = false;
     else if (array == GL_INDEX_ARRAY)           g.va_idx_en = false;
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = false;
+    else set_err(GL_INVALID_ENUM);
 }
 
 // Sizes and types of GL 2.1 table 2.4; GL_FIXED is only a generic attribute type (GL_ARB_ES2_compatibility)
@@ -5242,7 +5292,8 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
     }
 }
 
-void glDrawRangeElements(GLenum mode, GLuint /*start*/, GLuint /*end*/, GLsizei count, GLenum type, const void* indices) {
+void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) {
+    if (end < start) return set_err(GL_INVALID_VALUE);
     glDrawElements(mode, count, type, indices);
 }
 
@@ -5263,6 +5314,9 @@ void glSecondaryColor3fv(const GLfloat* v) {
 void glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const void* ptr) {
     if (begin_reject()) return;
     if (size != 3 || stride < 0) { set_err(GL_INVALID_VALUE); return; }
+    if (type != GL_BYTE && type != GL_UNSIGNED_BYTE && type != GL_SHORT && type != GL_UNSIGNED_SHORT && type != GL_INT &&
+        type != GL_UNSIGNED_INT && type != GL_FLOAT && type != GL_DOUBLE)
+        return set_err(GL_INVALID_ENUM);
     GlContext& g = ctx();
     g.va_sec_sz = size;
     g.va_sec_type = type;
@@ -5280,6 +5334,7 @@ void glFogCoordfv(const GLfloat* coord) {
 void glFogCoordPointer(GLenum type, GLsizei stride, const void* ptr) {
     if (begin_reject()) return;
     if (stride < 0) { set_err(GL_INVALID_VALUE); return; }
+    if (type != GL_FLOAT && type != GL_DOUBLE) return set_err(GL_INVALID_ENUM);
     GlContext& g = ctx();
     g.va_fog_type = type;
     g.va_fog_stride = stride;
@@ -5300,7 +5355,11 @@ void glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GL
 }
 
 void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei drawcount) {
-    if (!count || !indices || drawcount <= 0) return;
+    if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
+    if (drawcount < 0) return set_err(GL_INVALID_VALUE);
+    if (!count || !indices || drawcount == 0) return;
+    for (GLsizei i = 0; i < drawcount; ++i)
+        if (count[i] < 0) return set_err(GL_INVALID_VALUE);
     for (GLsizei i = 0; i < drawcount; ++i) {
         if (count[i] > 0) glDrawElements(mode, count[i], type, indices[i]);
     }
