@@ -270,7 +270,7 @@ bool stage_map(Device& d);
 // Offset of the next upload slot (d.stage.bytes / kSlots) once the GPU finished reading it; stage_used after
 // queueing the copy out of it, stage_drain before the GPU writes the staging.
 bool stage_slot(Device& d, uint32_t& off);
-void stage_used(Device& d);
+bool stage_used(Device& d);
 bool stage_drain(Device& d);
 inline uint8_t* stage_cpu(Device& d, uint32_t off) { return const_cast<uint8_t*>(d.stage.cpu) + off; }
 // Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().

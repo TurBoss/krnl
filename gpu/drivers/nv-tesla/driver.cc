@@ -138,7 +138,8 @@ void stage_alloc(Device& d) {
 #endif
     constexpr uint32_t kBytes = 256u * 1024u;
     uint64_t pa;
-    if (!d.sys.dma_alloc(va, kBytes, pa)) return d.log("probe: no DMA staging memory, readback through BAR1");
+    if (!d.sys.dma_alloc(va, kBytes + Staging::kReportBytes, pa))
+        return d.log("probe: no DMA staging memory, readback through BAR1");
     d.stage.cpu = reinterpret_cast<volatile uint8_t*>(va), d.stage.phys = pa, d.stage.bytes = kBytes;
 }
 

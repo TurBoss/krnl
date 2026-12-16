@@ -1382,19 +1382,47 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
 
 bool stage_map(Device& d) {
     Staging& st = d.stage;
-    if (st.bytes && !st.mapped && !(st.mapped = vm_map_sys(d, st.phys, st.bytes))) st.bytes = 0;
-    return st.bytes != 0;
+    if (!st.bytes || st.mapped) return st.bytes != 0;
+    if (!(st.mapped = vm_map_sys(d, st.phys, uint64_t{st.bytes} + Staging::kReportBytes))) {
+        d.log("stage: system memory window not mapped, staging off at phys ", st.phys);
+        return (st.bytes = 0), false;
+    }
+    *reinterpret_cast<volatile uint32_t*>(st.cpu + st.bytes) = 0;
+    st.report_seq = 0;
+    d.log("stage: DMA staging bytes ", st.bytes, " at phys ", st.phys);
+    return true;
 }
 
 namespace {
 
-// A passed fence only means PFIFO handed the copy to PGRAPH: the slot is free once PGRAPH is idle after it.
-bool slot_wait(Device& d, uint32_t& seq) {
+volatile uint32_t* stage_report(Device& d) {
+    return reinterpret_cast<volatile uint32_t*>(d.stage.cpu + d.stage.bytes);
+}
+
+// 3D QUERY_GET of the next sequence into the report page (Mesa nv50_screen_fence_emit), unlike a fence, which
+// passes once PFIFO handed the methods on; `drain` serializes 2D and 3D first for data the CPU reads next.
+uint32_t stage_fence(Device& d, bool drain = false) {
     Staging& st = d.stage;
-    if (seq && static_cast<int32_t>(st.idle_seq - seq) < 0) {
-        if (!fence_wait(d, seq) || !d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return false;
-        st.idle_seq = d.chan.seq_done;
-    }
+    Pb pb(d, 9);
+    if (!pb.ok()) return 0;
+    const uint64_t va = kVmSysBase + st.bytes;
+    if (!++st.report_seq) st.report_seq = 1;
+    if (drain) pb.mthd(k2d, mSerialize, 0), pb.mthd(k3d, mSerialize, 0);
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), st.report_seq, 0x1000f010u); // SHORT | UNIT_CROP | UNK4
+    return st.report_seq;
+}
+
+bool report_wait(Device& d, uint32_t seq) {
+    auto done = [&] { return static_cast<int32_t>(abi::le32_to_cpu(*stage_report(d)) - seq) >= 0; };
+    if (done()) return true;
+    push_kick(d);
+    if (d.mmio.wait(2000 * kMsec, done)) return true;
+    // A fence timeout reports a lost channel; PGRAPH idle without the report is a driver error
+    return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); }) && done();
+}
+
+bool slot_wait(Device& d, uint32_t& seq) {
+    if (seq && !report_wait(d, seq)) return false;
     seq = 0;
     return true;
 }
@@ -1407,11 +1435,12 @@ bool stage_slot(Device& d, uint32_t& off) {
     return slot_wait(d, st.slot_seq[st.next_slot]);
 }
 
-void stage_used(Device& d) {
+bool stage_used(Device& d) {
     Staging& st = d.stage;
-    st.slot_seq[st.next_slot] = fence_emit(d);
+    if (!(st.slot_seq[st.next_slot] = stage_fence(d))) return false;
     push_kick(d);
     st.next_slot = (st.next_slot + 1) % Staging::kSlots;
+    return true;
 }
 
 bool stage_drain(Device& d) {
@@ -1453,7 +1482,9 @@ bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t pitch_px, uint32_t x,
             if (!pb.ok()) return false;
             copy_rect(pb, {kVmSysBase, sp, w, n, false}, src, 0, 0, x, y + r, w, n);
         }
-        if (!fence_wait(d, fence_emit(d)) || !d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return false;
+        // The fence after the report passes with it and retires the copy's sequence for later waits
+        const uint32_t seq = stage_fence(d, true);
+        if (!seq || !report_wait(d, seq) || !fence_wait(d, fence_emit(d))) return false;
         for (uint32_t i = 0; i < n; ++i) {
             const auto* row = reinterpret_cast<const uint32_t*>(const_cast<const uint8_t*>(st.cpu) + size_t{i} * sp);
             uint32_t* out = dst + size_t{r + i} * w;

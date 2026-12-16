@@ -1203,7 +1203,7 @@ bool staged_write(Device& d, uint64_t vram, const uint8_t* src, uint32_t bytes) 
             m2mf_rect(pb, kVmBase + vram + done, n, kVmSysBase + off, n, n, 1);
             pb.mthd(k3d, mSerialize, 0);
         }
-        stage_used(d);
+        if (!stage_used(d)) return false;
         done += n;
     }
     return true;
@@ -1640,7 +1640,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
                 if (!pb.ok()) return false;
                 copy_rect(pb, dst, {kVmSysBase + off, pitch, w, n, false, fmt}, x, y + done, 0, 0, w, n);
             }
-            stage_used(d);
+            if (!stage_used(d)) return false;
             done += n;
         }
         return true;
