@@ -49,7 +49,7 @@ bool ubo_get_integer(GLenum pname, const sl::Options& o, GLint& v) {
     case GL_MAX_VERTEX_UNIFORM_BLOCKS:
     case GL_MAX_FRAGMENT_UNIFORM_BLOCKS: v = static_cast<GLint>(o.max_stage_blocks); return true;
     case GL_MAX_GEOMETRY_UNIFORM_BLOCKS: v = static_cast<GLint>(gs_ok() ? o.max_stage_blocks : 0u); return true;
-    case GL_MAX_COMBINED_UNIFORM_BLOCKS: v = static_cast<GLint>(o.max_combined_blocks); return true;
+    case GL_MAX_COMBINED_UNIFORM_BLOCKS: v = static_cast<GLint>(sl::combined_blocks(o)); return true;
     case GL_MAX_UNIFORM_BUFFER_BINDINGS: v = static_cast<GLint>(kMaxUboBindings); return true;
     case GL_MAX_UNIFORM_BLOCK_SIZE: v = static_cast<GLint>(o.max_block_size); return true;
     case GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS:

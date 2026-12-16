@@ -919,7 +919,7 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
         const G80Program& p = progs[s]->p;
         if (p.cbuf_mask & 1) {
             uint32_t aux[8];
-            nv::g80::aux_words(st.rs.flags, t.w, t.h, aux);
+            nv::g80::aux_words(st.rs.flags, st.rs.coord_row, t.w, t.h, aux);
             if (!cb_update(d, s, kCbDriver, aux, 8)) return false;
         }
         if (progs[s]->lodq_cb && (p.cbuf_mask >> progs[s]->lodq_cb & 1)) {

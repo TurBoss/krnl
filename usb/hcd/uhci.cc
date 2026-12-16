@@ -1,4 +1,4 @@
-// USB 1.1 UHCI host controller driver (control, interrupt, bulk)
+// USB 1.1 UHCI host controller driver (control, queued bulk/interrupt/isochronous pipes)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -44,21 +44,26 @@ constexpr size_t kUhciMaxTds = kUhciMaxCtrl / 8 + 2; // one per packet, setup an
 
 struct UhciDmaMem {
     uint32_t frame_list[1024];     // 4 KiB aligned
-    UhciQh   qh;
-    UhciTd   intr_td;
+    UhciQh   qh;                   // control transfers: after the interrupt queues, before the bulk ones
     uint8_t  setup_buf[8];
-    uint8_t  intr_buf[64];
-    uint8_t  isoc_buf[512];
     UhciTd   tds[kUhciMaxTds];
     uint8_t  data_buf[kUhciMaxCtrl];
 };
+
+constexpr uint32_t kPage = 4096;
+constexpr uint32_t kTerminate = 1u, kQhSelect = 2u, kDepthFirst = 4u;
+constexpr uint32_t kTdActive = 1u << 23, kTdIoc = 1u << 24, kTdIsoc = 1u << 25, kTdLow = 1u << 26, kTdSpd = 1u << 29;
+constexpr uint32_t kTdErrors = 0x00760000u;
 
 struct UhciDev {
     UsbHcd      base;
     uint16_t    io_base = 0;
     UhciDmaMem* dma = nullptr;
     uint32_t    dma_pa = 0;
+    uint32_t    intr_first = 0; // link to the first interrupt queue, else to the control queue
 };
+
+inline UhciDev* self(UsbHcd* h) { return reinterpret_cast<UhciDev*>(h); }
 
 inline uint16_t inw(uint16_t port) {
     uint16_t v = 0;
@@ -94,6 +99,14 @@ bool uhci_port_connected(UsbHcd* hcd, uint8_t port) {
     return port < hcd->num_ports && (inw(static_cast<uint16_t>(d->io_base + kUhciPortSc1 + port * 2u)) & 1u) != 0u;
 }
 
+bool uhci_port_changed(UsbHcd* hcd, uint8_t port) {
+    const uint16_t psc = static_cast<uint16_t>(reinterpret_cast<const UhciDev*>(hcd)->io_base + kUhciPortSc1 + port * 2u);
+    const uint16_t st = inw(psc);
+    if (!(st & 2u)) return false;
+    outw(psc, static_cast<uint16_t>((st & ~0x000Au) | 2u)); // bits 1 and 3 are cleared by writing 1
+    return true;
+}
+
 bool uhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
     auto* d = reinterpret_cast<UhciDev*>(hcd);
     if (port >= d->base.num_ports) return false;
@@ -120,6 +133,13 @@ bool uhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
         }
     }
     return false;
+}
+
+inline uint32_t peek(const uint32_t& v) { return *const_cast<const volatile uint32_t*>(&v); }
+inline void poke(uint32_t& v, uint32_t x) {
+    usb_mb();
+    *const_cast<volatile uint32_t*>(&v) = x;
+    usb_mb();
 }
 
 inline uint32_t uhci_token(uint8_t pid, uint8_t addr, uint8_t ep, uint32_t toggle, uint16_t len) {
@@ -188,171 +208,216 @@ int32_t uhci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
 
     auto status = [&](size_t i) { return *reinterpret_cast<volatile uint32_t*>(&d->dma->tds[i].ctrl_sts); };
     bool ok = false;
-    uint16_t prev_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
-    uint32_t frames = 0, got = 0;
-    const uint32_t max_frames = 50u + len / max_pkt;
+    uint32_t got = 0;
     size_t i = 0;
-    for (uint32_t spin = 0; spin < 2000000u; ++spin) {
+    for (uint32_t t = 0; t < 4096u + 500u;) {
         const uint32_t cs = status(i);
-        if ((cs & (1u << 23)) == 0u) {
-            if ((cs & 0x00760000u) != 0u) break;
-            if (i == last_idx) {
-                ok = true;
-                break;
-            }
-            const uint32_t bytes = (cs + 1u) & 0x7FFu, asked = ((d->dma->tds[i].token >> 21) + 1u) & 0x7FFu;
-            if (i) got += bytes;
-            if (bytes < asked) { // the queue stops at a short packet: go on with the status stage
-                i = last_idx;
-                d->dma->qh.elem = dma_off(d, &d->dma->tds[i]);
-                usb_mb();
-            } else {
-                ++i;
-            }
+        if (cs & kTdActive) {
+            if (t++ < 4096u) usb_delay(*hcd->ring, 1u); else usb_sleep_ms(*hcd->ring, 10u);
             continue;
         }
-        const uint16_t cur_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
-        if (cur_fr != prev_fr) {
-            prev_fr = cur_fr;
-            if (++frames >= max_frames) break;
+        if (cs & kTdErrors) break;
+        if (i == last_idx) {
+            ok = true;
+            break;
+        }
+        const uint32_t bytes = (cs + 1u) & 0x7FFu, asked = ((d->dma->tds[i].token >> 21) + 1u) & 0x7FFu;
+        if (i) got += bytes;
+        if (bytes < asked) { // the queue stops at a short packet: go on with the status stage
+            i = last_idx;
+            poke(d->dma->qh.elem, dma_off(d, &d->dma->tds[i]));
+        } else {
+            ++i;
         }
     }
 
     d->dma->qh.elem = 1u; // Unlink
     usb_mb();
 
-    if (!ok) return -1;
+    if (!ok) {
+        usb_sleep_ms(*hcd->ring, 2u); // the controller may still hold the packet
+        return -1;
+    }
     if (dir_in && data) __builtin_memcpy(data, d->dma->data_buf, got);
     return static_cast<int32_t>(got);
 }
 
-int32_t uhci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
-                     uint16_t max_pkt, uint8_t* toggle, void* buf, uint16_t len) {
-    auto* d = reinterpret_cast<UhciDev*>(hcd);
-    if (!buf || len == 0u || len > sizeof(d->dma->intr_buf)) return -1;
-    if (len > max_pkt) len = max_pkt;
+// Memory of a pipe: its queue head, then the packets of the running transfer (isochronous: one packet per slot).
+inline UhciQh* qh_of(const UsbPipe* p) { return reinterpret_cast<UhciQh*>(p->hc_va); }
+inline UhciTd* td_of(const UsbPipe* p, uint32_t i) { return reinterpret_cast<UhciTd*>(p->hc_va + sizeof(UhciQh)) + i; }
+inline uint32_t td_pa(const UsbPipe* p, uint32_t i) { return static_cast<uint32_t>(p->hc_pa + sizeof(UhciQh) + i * sizeof(UhciTd)); }
+inline uint32_t frame_now(const UhciDev* d) { return inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu; }
+inline uint32_t packets(const UsbPipe* p, uint32_t len) { return len ? (len + p->max_pkt - 1u) / p->max_pkt : 1u; }
 
-    const uint32_t tog = toggle ? (*toggle & 1u) : 0u;
-    const uint32_t cs = (3u << 27) | (1u << 29) | (1u << 23) | ((speed == UsbSpeed::kLow) ? (1u << 26) : 0u);
-    d->dma->intr_td.link     = 1u;
-    d->dma->intr_td.ctrl_sts = cs;
-    d->dma->intr_td.token    = uhci_token(kPidIn, addr, ep_num, tog, len);
-    d->dma->intr_td.buffer   = dma_off(d, d->dma->intr_buf);
-    usb_mb();
+// Frame each isochronous packet is queued for, behind the descriptors
+inline uint16_t& frame_of(const UsbPipe* p, uint32_t i) { return reinterpret_cast<uint16_t*>(td_of(p, p->slots))[i]; }
 
-    d->dma->qh.elem = dma_off(d, &d->dma->intr_td);
-    usb_mb();
-
-    uint16_t prev_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
-    uint32_t frames = 0;
-    uint32_t final_cs = cs;
-    for (uint32_t spin = 0; spin < 500000u; ++spin) {
-        final_cs = *reinterpret_cast<volatile uint32_t*>(&d->dma->intr_td.ctrl_sts);
-        if ((final_cs & (1u << 23)) == 0u) break;
-        const uint16_t cur_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
-        if (cur_fr != prev_fr) {
-            prev_fr = cur_fr;
-            if (++frames >= 3u) break;
-        }
+// Descriptor of an isochronous packet in a frame's list. Only pipes of this controller get there.
+UhciTd* isoc_td(UhciDev* d, uint32_t pa) {
+    for (UsbPipe* p = d->base.pipes; p; p = p->next) {
+        const uint32_t off = (pa & ~0xFu) - td_pa(p, 0);
+        if (p->is_isoc && p->hc_va && off < p->slots * sizeof(UhciTd)) return td_of(p, off / sizeof(UhciTd));
     }
-
-    d->dma->qh.elem = 1u;
-    usb_mb();
-    if ((final_cs & (1u << 23)) != 0u) {
-        uhci_wait_frames(d->io_base, 1u); // data may still arrive in the current frame
-        final_cs = *reinterpret_cast<volatile uint32_t*>(&d->dma->intr_td.ctrl_sts);
-    }
-
-    if ((final_cs & (1u << 23)) != 0u) return 0; // NAK / idle
-    if ((final_cs & 0x00760000u) != 0u) return -1; // Fatal error (ignore NAK bit 19)
-
-    if (toggle) *toggle ^= 1u;
-    const uint32_t al = final_cs & 0x7FFu;
-    const uint16_t got = (al == 0x7FFu) ? 0u : static_cast<uint16_t>(al + 1u);
-    auto* dst = static_cast<uint8_t*>(buf);
-    for (uint16_t i = 0; i < got && i < len; ++i) dst[i] = d->dma->intr_buf[i];
-    return static_cast<int32_t>(got);
+    return nullptr;
 }
 
-int32_t uhci_isoc_out(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
-                      uint16_t max_pkt, const void* buf, uint16_t len) {
-    auto* d = reinterpret_cast<UhciDev*>(hcd);
-    if (!buf || len == 0u || len > sizeof(d->dma->isoc_buf) || speed == UsbSpeed::kLow) return -1;
-    if (len > max_pkt) len = max_pkt;
-
-    const auto* src = static_cast<const uint8_t*>(buf);
-    for (uint16_t i = 0; i < len; ++i) d->dma->isoc_buf[i] = src[i];
-
-    const uint32_t qh_ptr = dma_off(d, &d->dma->qh) | 2u;
-    d->dma->intr_td.link     = qh_ptr;
-    d->dma->intr_td.ctrl_sts = (1u << 25) | (1u << 23); // IOS=1 | Active=1
-    d->dma->intr_td.token    = uhci_token(kPidOut, addr, ep_num, 0u, len);
-    d->dma->intr_td.buffer   = dma_off(d, d->dma->isoc_buf);
-    usb_mb();
-
-    const uint16_t slot = static_cast<uint16_t>((inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) + 2u) & 0x03FFu);
-    d->dma->frame_list[slot] = dma_off(d, &d->dma->intr_td);
-    usb_mb();
-
-    uhci_wait_frames(d->io_base, 3u);
-    d->dma->frame_list[slot] = qh_ptr;
-    usb_mb();
-    return static_cast<int32_t>(len);
+// One packet per frame; after a pause the next frames that can still be reached.
+void queue_isoc(UhciDev* d, UsbPipe* p, uint32_t n) {
+    UsbXfer& x = p->slot(n);
+    const uint32_t now = frame_now(d);
+    if (p->done == n || ((p->hc_cycle - now) & 0x3FFu) - 2u >= p->slots + 2u) p->hc_cycle = (now + 2u) & 0x3FFu;
+    x.hw = n & (p->slots - 1u);
+    UhciTd* td = td_of(p, x.hw);
+    uint32_t& frame = d->dma->frame_list[p->hc_cycle];
+    td->link = peek(frame);
+    td->ctrl_sts = kTdIsoc | kTdActive | kTdIoc;
+    td->token = uhci_token(p->is_in ? kPidIn : kPidOut, p->dev_addr, p->ep_num, 0u, static_cast<uint16_t>(x.len));
+    td->buffer = x.len ? static_cast<uint32_t>(p->data_pa(x.buf)) : 0u;
+    frame_of(p, x.hw) = static_cast<uint16_t>(p->hc_cycle);
+    poke(frame, td_pa(p, x.hw));
+    p->hc_cycle = (p->hc_cycle + 1u) & 0x3FFu;
 }
 
-int32_t uhci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
-                       uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len) {
-    auto* d = reinterpret_cast<UhciDev*>(hcd);
-    if (len > 0 && !buf) return -1;
-    if (max_pkt == 0) max_pkt = 64u;
-    const uint32_t max_chunk = (max_pkt < sizeof(d->dma->intr_buf)) ? max_pkt : static_cast<uint32_t>(sizeof(d->dma->intr_buf));
-    const uint8_t pid = is_in ? kPidIn : kPidOut;
+bool isoc_over(UhciDev* d, UsbPipe* p, UsbXfer& x, bool* ok) {
+    const uint32_t cs = peek(td_of(p, x.hw)->ctrl_sts);
+    const bool missed = (cs & kTdActive) != 0u;
+    // A packet whose frame has passed unused is lost.
+    if (missed && ((frame_now(d) - frame_of(p, x.hw)) & 0x3FFu) - 1u >= 512u) return false;
+    *ok = !missed && !(cs & kTdErrors);
+    x.len = *ok ? (cs + 1u) & 0x7FFu : 0u;
+    return true;
+}
 
-    uint32_t done_bytes = 0;
-    auto* user_p = static_cast<uint8_t*>(buf);
-    while (done_bytes < len) {
-        const uint32_t chunk = (len - done_bytes > max_chunk) ? max_chunk : (len - done_bytes);
-        if (!is_in) {
-            for (uint32_t i = 0; i < chunk; ++i) d->dma->intr_buf[i] = user_p[done_bytes + i];
-        }
-        const uint32_t tog = toggle ? (*toggle & 1u) : 0u;
-        const uint32_t cs = (3u << 27) | (1u << 29) | (1u << 23) | ((speed == UsbSpeed::kLow) ? (1u << 26) : 0u);
-        d->dma->intr_td.link     = 1u;
-        d->dma->intr_td.ctrl_sts = cs;
-        d->dma->intr_td.token    = uhci_token(pid, addr, ep_num, tog, static_cast<uint16_t>(chunk));
-        d->dma->intr_td.buffer   = dma_off(d, d->dma->intr_buf);
-        usb_mb();
+void unlink_isoc(UhciDev* d, UsbPipe* p, uint32_t i) {
+    uint32_t* at = &d->dma->frame_list[frame_of(p, i)];
+    while (!(peek(*at) & kQhSelect) && peek(*at) != td_pa(p, i)) at = &isoc_td(d, *at)->link;
+    if (peek(*at) == td_pa(p, i)) poke(*at, td_of(p, i)->link);
+}
 
-        d->dma->qh.elem = dma_off(d, &d->dma->intr_td);
-        usb_mb();
-
-        uint16_t prev_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
-        uint32_t frames = 0;
-        uint32_t final_cs = cs;
-        for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-            final_cs = *reinterpret_cast<volatile uint32_t*>(&d->dma->intr_td.ctrl_sts);
-            if ((final_cs & (1u << 23)) == 0u) break;
-            const uint16_t cur_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
-            if (cur_fr != prev_fr) {
-                prev_fr = cur_fr;
-                if (++frames >= 100u) break;
-            }
-        }
-        d->dma->qh.elem = 1u;
-        usb_mb();
-
-        if ((final_cs & (1u << 23)) != 0u || (final_cs & 0x00760000u) != 0u) return -1;
-        if (toggle) *toggle ^= 1u;
-
-        const uint32_t al = final_cs & 0x7FFu;
-        const uint32_t got = (al == 0x7FFu) ? 0u : (al + 1u);
-        if (is_in) {
-            for (uint32_t i = 0; i < got && i < chunk; ++i) user_p[done_bytes + i] = d->dma->intr_buf[i];
-        }
-        done_bytes += got;
-        if (got < chunk) break;
+// The data toggle lies in each packet, and a short one changes it for all that follow: one transfer runs at a time.
+void run_next(UsbPipe* p) {
+    if (p->done == p->tail) return;
+    const UsbXfer& x = p->slot(p->done);
+    const uint32_t n = packets(p, x.len), pa = x.len ? static_cast<uint32_t>(p->data_pa(x.buf)) : 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t off = i * p->max_pkt, left = x.len - off;
+        UhciTd* td = td_of(p, i);
+        td->link = i + 1u == n ? kTerminate : td_pa(p, i + 1u) | kDepthFirst;
+        td->ctrl_sts = (3u << 27) | kTdActive | (p->is_in ? kTdSpd : 0u) | (p->speed == UsbSpeed::kLow ? kTdLow : 0u) |
+                       (i + 1u == n ? kTdIoc : 0u);
+        td->token = uhci_token(p->is_in ? kPidIn : kPidOut, p->dev_addr, p->ep_num, p->hc_cycle ^ (i & 1u),
+                               static_cast<uint16_t>(left < p->max_pkt ? left : p->max_pkt));
+        td->buffer = pa + off;
     }
-    return static_cast<int32_t>(done_bytes);
+    poke(qh_of(p)->elem, td_pa(p, 0));
+}
+
+void link_pipe(UhciDev* d, UsbPipe* p) {
+    UhciQh* q = qh_of(p);
+    const uint32_t link = static_cast<uint32_t>(p->hc_pa) | kQhSelect;
+    q->elem = kTerminate;
+    p->hc_cycle = 0;
+    if (p->is_isoc) return;
+    if (p->is_intr) { // visited every eight frames
+        uint32_t* const at = d->dma->frame_list;
+        q->head = d->intr_first;
+        for (uint32_t i = 0; i < 1024u; i += 8u) {
+            uint32_t* slot = &at[i];
+            while (!(peek(*slot) & kQhSelect)) slot = &isoc_td(d, *slot)->link; // isochronous packets come first
+            poke(*slot, link);
+        }
+        d->intr_first = link;
+    } else {
+        q->head = d->dma->qh.head;
+        poke(d->dma->qh.head, link);
+    }
+}
+
+// Afterwards the controller holds no reference to the pipe.
+void unlink_pipe(UhciDev* d, UsbPipe* p) {
+    if (p->is_isoc) {
+        while (p->done != p->tail) unlink_isoc(d, p, p->slot(p->done++).hw);
+    } else {
+        const uint32_t link = static_cast<uint32_t>(p->hc_pa) | kQhSelect, next = qh_of(p)->head;
+        auto relink = [&](uint32_t& at) { if (peek(at) == link) poke(at, next); };
+        for (UsbPipe* o = d->base.pipes; o; o = o->next) if (o != p && o->hc_va && !o->is_isoc) relink(qh_of(o)->head);
+        relink(d->dma->qh.head);
+        relink(d->intr_first);
+        for (uint32_t i = 0; p->is_intr && i < 1024u; i += 8u) {
+            uint32_t* slot = &d->dma->frame_list[i];
+            while (!(peek(*slot) & kQhSelect)) slot = &isoc_td(d, *slot)->link;
+            relink(*slot);
+        }
+        poke(qh_of(p)->elem, kTerminate);
+    }
+    usb_sleep_ms(*d->base.ring, 2u);
+}
+
+bool uhci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
+    if (!p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->speed > UsbSpeed::kFull || !p->max_pkt || p->max_pkt > 1023u) return false;
+    const uint32_t tds = p->is_isoc ? p->slots : packets(p, p->buf_size);
+    p->hc_va = usb_dma_alloc(*hcd->ring, sizeof(UhciQh) + tds * sizeof(UhciTd) + (p->is_isoc ? 2u * p->slots : 0u), &p->hc_pa, hcd->dma_limit);
+    if (!p->hc_va) return false;
+    link_pipe(self(hcd), p);
+    return true;
+}
+
+void uhci_pipe_queue(UsbHcd* hcd, UsbPipe* p, uint32_t n) {
+    if (p->is_isoc) queue_isoc(self(hcd), p, n);
+    else if (p->done == n) run_next(p);
+}
+
+void uhci_pipe_poll(UsbHcd* hcd, UsbPipe* p) {
+    while (p->done != p->tail) {
+        UsbXfer& x = p->slot(p->done);
+        bool ok = true;
+        if (p->is_isoc) {
+            if (!isoc_over(self(hcd), p, x, &ok)) return;
+            unlink_isoc(self(hcd), p, x.hw);
+            x.state = ok ? XferState::kDone : XferState::kError;
+            ++p->done;
+            continue;
+        }
+        const uint32_t n = packets(p, x.len);
+        uint32_t got = 0, i = 0;
+        for (bool more = true; more && i < n; ++i) {
+            const UhciTd* td = td_of(p, i);
+            const uint32_t cs = peek(td->ctrl_sts);
+            if (cs & kTdActive) return;
+            ok = !(cs & kTdErrors);
+            const uint32_t bytes = (cs + 1u) & 0x7FFu;
+            got += bytes;
+            more = ok && bytes == (((td->token >> 21) + 1u) & 0x7FFu);
+        }
+        p->hc_cycle ^= i & 1u;
+        x.len = ok ? got : 0u;
+        x.state = ok ? XferState::kDone : XferState::kError;
+        ++p->done;
+        if (!ok) return; // halted until it is reset
+        run_next(p);
+    }
+}
+
+bool uhci_pipe_reset(UsbHcd* hcd, UsbPipe* p) {
+    unlink_pipe(self(hcd), p);
+    link_pipe(self(hcd), p);
+    return true;
+}
+
+void uhci_pipe_close(UsbHcd* hcd, UsbPipe* p) { unlink_pipe(self(hcd), p); }
+
+bool uhci_irq_enable(UsbHcd* hcd, uint32_t irq) {
+    if (!irq || usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 217)) != 0) return false;
+    hcd->irq_id = irq;
+    const uint16_t io = self(hcd)->io_base;
+    outw(static_cast<uint16_t>(io + kUhciSts), 0x003Fu);
+    outw(static_cast<uint16_t>(io + kUhciIntr), 0x000Du); // errors, completion, short packets
+    return true;
+}
+
+void uhci_irq_ack(UsbHcd* hcd) {
+    const uint16_t sts = static_cast<uint16_t>(self(hcd)->io_base + kUhciSts);
+    outw(sts, inw(sts) & 0x001Fu);
 }
 
 void uhci_stop(UsbHcd* hcd) {
@@ -402,7 +467,8 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Initialize QH and point all 1024 Frame List entries to it
     d.dma->qh.head = 1u; // Terminate
     d.dma->qh.elem = 1u; // Terminate
-    const uint32_t qh_ptr = dma_off(&d, &d.dma->qh) | 2u; // QH select bit
+    const uint32_t qh_ptr = dma_off(&d, &d.dma->qh) | kQhSelect;
+    d.intr_first = qh_ptr;
     for (size_t i = 0; i < 1024u; ++i) d.dma->frame_list[i] = qh_ptr;
     usb_mb();
 
@@ -417,12 +483,18 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.max_ctrl     = kUhciMaxCtrl;
     d.base.num_ports    = 2u;
     d.base.port_connected = uhci_port_connected;
+    d.base.port_changed = uhci_port_changed;
     d.base.port_reset   = uhci_port_reset;
     d.base.control_xfer = uhci_control_xfer;
-    d.base.intr_in      = uhci_intr_in;
-    d.base.isoc_out     = uhci_isoc_out;
+    d.base.max_buf      = kPage;
+    d.base.pipe_open    = uhci_pipe_open;
+    d.base.pipe_queue   = uhci_pipe_queue;
+    d.base.pipe_poll    = uhci_pipe_poll;
+    d.base.pipe_reset   = uhci_pipe_reset;
+    d.base.pipe_close   = uhci_pipe_close;
+    d.base.irq_enable   = uhci_irq_enable;
+    d.base.irq_ack      = uhci_irq_ack;
     d.base.stop         = uhci_stop;
-    d.base.bulk_xfer    = uhci_bulk_xfer;
     return &d.base;
 }
 #else

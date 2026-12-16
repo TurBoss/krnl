@@ -117,6 +117,47 @@ void tex_buffer_deleted(uint32_t id) {
         }
 }
 
+uint32_t clear_texel(GLenum ifmt, GLenum format, GLenum type, const void* data, uint8_t out[16]) {
+    // Three component texels clear buffers even where buffer textures do not read them
+    static constexpr TexelFmt kRgb32[] = {{GL_RGB32F, F::kR32G32B32Float, kColor}, {GL_RGB32I, F::kR32G32B32Sint, kColor},
+                                          {GL_RGB32UI, F::kR32G32B32Uint, kColor}};
+    const TexelFmt* f = texel_fmt(ifmt);
+    for (const TexelFmt& t : kRgb32)
+        if (t.ifmt == ifmt) f = &t;
+    if (!f || (f->comps != kColor && ctx().core)) return set_err(GL_INVALID_ENUM), 0u;
+    if (format == GL_STENCIL_INDEX || format == GL_COLOR_INDEX || depth_base(format) || px_error(format, type)) return set_err(GL_INVALID_VALUE), 0u;
+    const gpu::pipe::FmtInfo& fi = gpu::pipe::fmt_info(f->fmt);
+    const bool sint = fi.kind == gpu::pipe::kSint, ints = sint || fi.kind == gpu::pipe::kUint;
+    if (ints != int_pixels(format)) return set_err(GL_INVALID_OPERATION), 0u;
+    __builtin_memset(out, 0, 16u);
+    if (!data) return fi.bytes;
+    // Stored components from red, green, blue and alpha
+    const uint32_t from[4] = {f->comps == kAlpha ? 3u : 0u, f->comps == kLumAlpha ? 3u : 1u, 2u, 3u};
+    const uint32_t size = fi.bytes / fi.comps;
+    constexpr GLenum kOrder[5] = {GL_NONE, GL_RED, GL_RG, GL_RGB, GL_RGBA}, kInts[5] = {GL_NONE, GL_RED_INTEGER, GL_RG_INTEGER, GL_RGB_INTEGER, GL_RGBA_INTEGER};
+    const PlainTransfer plain;
+    with_packed_transfer([&] {
+        if (ints) {
+            const F wide = sint ? F::kR32G32B32A32Sint : F::kR32G32B32A32Uint;
+            uint32_t w[4];
+            int64_t v[4], s[4];
+            px_texels_int(format, type, static_cast<const uint8_t*>(data), 1u, GL_RGBA, wide, w);
+            int_load(wide, w, v);
+            for (uint32_t i = 0; i < 4u; ++i) s[i] = v[from[i]];
+            const GLenum t = size == 1u ? GL_UNSIGNED_BYTE : size == 2u ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+            px_pack_int(kInts[fi.comps], sint ? t - 1u : t, s, out);
+        } else {
+            float v[4], s[4];
+            px_unpack(format, type, data, v);
+            for (uint32_t i = 0; i < 4u; ++i) s[i] = v[from[i]];
+            const bool fl = fi.kind == gpu::pipe::kFloat;
+            const GLenum t = size == 4u ? GL_FLOAT : fl ? GL_HALF_FLOAT : size == 2u ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+            px_pack(kOrder[fi.comps], t, s, out, true, !fl);
+        }
+    });
+    return fi.bytes;
+}
+
 // The texels a buffer texture reads; false when there are none
 bool tex_buffer_view(const GlTexture& t, TexBufferView& v) {
     const GlBuffer* b = t.buffer ? find_buf(ctx(), t.buffer) : nullptr;

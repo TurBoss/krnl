@@ -18,7 +18,6 @@ using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
 inline constexpr uint32_t kAbiVersion = 13;
-inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 48;
 inline constexpr AspaceId kInvalidAspace = 0;
 
@@ -54,6 +53,7 @@ struct alignas(16) TaskContext {
     uint8_t storage[320];
     alignas(16) uint8_t fpu[544];
     uint8_t fpu_valid;
+    Word tls; // thread pointer, on the architectures that do not keep it in storage
 };
 
 // One saved user register for fault reports: arch name, value and role.
@@ -185,6 +185,13 @@ struct PciHostInfo {
     uint64_t ram_top_high; // end of RAM above 4 GiB
 };
 
+// What a device writes where to raise interrupt irq.
+struct MsiRoute {
+    uint64_t addr;
+    uint32_t data;
+    IrqId irq;
+};
+
 // Direct-call operations table exported by the same-privilege HAL.
 struct HalOps {
     void (*console_putc)(char c);
@@ -214,6 +221,12 @@ struct HalOps {
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
     Word (*ctx_get_retval)(const TaskContext* ctx);
     void (*ctx_set_retval)(TaskContext* ctx, Word value);
+    // User thread pointer; also loaded when ctx is current on this CPU.
+    void (*ctx_set_tls)(TaskContext* ctx, Word tls);
+    Word (*ctx_get_tls)(const TaskContext* ctx);
+    // State that stays in registers while a task is current (FPU, TLS): into ctx, or from a changed ctx. Optional.
+    void (*ctx_store)(TaskContext* ctx) = nullptr;
+    void (*ctx_load)(const TaskContext* ctx) = nullptr;
     // Saved user register idx (0..) for fault reports; false past the last one.
     bool (*ctx_reg)(const TaskContext* ctx, uint32_t idx, CtxReg& out);
     void (*task_grant_io)(TaskContext* ctx);
@@ -237,6 +250,11 @@ struct HalOps {
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
     uint64_t (*rtc_unix_secs)() = nullptr;
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
+    // Message signalled interrupts of a started CPU; false when it has none left.
+    bool (*msi_alloc)(CpuId cpu, MsiRoute* out) = nullptr;
+    void (*msi_free)(IrqId irq) = nullptr;
+    // Kernel pointer to device registers, uncached; nullptr when they are out of reach. Before any address space exists.
+    void* (*map_mmio)(PhysAddr pa, size_t len) = nullptr;
     // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
     void (*wait_for_interrupt)() = nullptr;
 

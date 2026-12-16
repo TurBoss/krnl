@@ -8,6 +8,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/fdt_cpus.h"
+#include "../../common/direct_map.h"
 #include "../../common/percpu.h"
 
 extern "C" {
@@ -60,6 +61,7 @@ constexpr size_t    kDevVirtSize  = kDevL2Count * (1ULL << 30);
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
 uintptr_t g_plic_base = kPlicBase;
+uint32_t g_plic_irqs = 63;
 uint32_t g_ecam_buses = 256;
 uintptr_t g_ecam_base = 0x30000000ULL;
 uintptr_t g_virtio_mmio_base = 0x10001000ULL;
@@ -106,23 +108,34 @@ inline Cpu& this_cpu() {
 hal::CpuId current_cpu_id() { return this_cpu().id; }
 
 // Shared kernel L1 table (covers [0x80000000, 0xc0000000) with 2 MiB supervisor-only pages).
+// All RAM is mapped from g_direct_base on; the identity map stays for the kernel image and devices.
+constexpr uint64_t kIdentityMax = 64ULL << 30;
+constexpr uint64_t kSatpModeSv48 = 9ULL << 60;
+uint64_t g_satp_mode = kSatpModeSv39;
+uint64_t g_direct_base = 0xFFFFFFC000000000ULL; // Sv39: 256 GiB, or 0xFFFF800000000000 and 128 TiB with Sv48
+
+uintptr_t phys_ptr(hal::PhysAddr pa) { return static_cast<uintptr_t>(g_direct_base + pa); }
+uint64_t ptr_phys(const void* p) { return reinterpret_cast<uint64_t>(p) - g_direct_base; } // of a phys_ptr()
+
+alignas(4096) uint64_t g_kern_l3[512]; // root with Sv48
+alignas(4096) uint64_t g_direct_l2[512]; // the first 512 GiB
 alignas(4096) uint64_t g_kern_l2[512];
 alignas(4096) uint64_t g_kern_l1[512];
 
 // Per-process Sv39 root table; the user window's L1 and first L0 hang off root[64].
 struct AspaceRec {
+    uint64_t* root; // l2, or the table above it with Sv48
     uint64_t* l2;
     uint64_t tlb_gen; // tells a hart whether its cached entries for the ASID are stale
 };
 hal::AspaceRegistry<AspaceRec> g_aspaces;
 uint32_t g_asid_bits = 0; // satp.ASID width; IDs double as ASIDs when non-zero
 
-hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
-uint32_t g_mem_region_count = 0;
+hal::MemMap g_mem{64ULL << 30};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
-    if (irq == 0 || irq >= 64) return false;
+    if (irq == 0 || irq > g_plic_irqs) return false;
     const uintptr_t ctx = 2u * g_cpu[0].hw_id + 1u;
     *reinterpret_cast<volatile uint32_t*>(g_plic_base + irq * 4) = 1;
     volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
@@ -144,7 +157,7 @@ hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
 }
 
 void discover_dtb(uintptr_t dtb_addr) {
-    g_mem_region_count = 0;
+    g_mem.clear();
     // RAM up to the image end, rounded to the 2 MiB kernel mapping granule, stays reserved.
     const uintptr_t reserved_end = (reinterpret_cast<uintptr_t>(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
 
@@ -159,14 +172,9 @@ void discover_dtb(uintptr_t dtb_addr) {
                     uint64_t base = 0, size = 0;
                     if (!n.get_reg(i, base, size) || size == 0) continue;
                     const uint64_t end = base + size;
-                    if (end > reserved_end && g_mem_region_count < hal::kMaxMemRegions) {
+                    if (end > reserved_end) {
                         const uint64_t usable_base = base < reserved_end ? reserved_end : base;
-                        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-                            .base = usable_base,
-                            .size = end - usable_base,
-                            .kind = hal::kMemUsable,
-                            .reserved = 0,
-                        };
+                        g_mem.add(usable_base, end - usable_base);
                     }
                 }
             } else if (n.has_compatible("ns16550a") || n.has_compatible("ns16550")) {
@@ -177,6 +185,7 @@ void discover_dtb(uintptr_t dtb_addr) {
             } else if (n.has_compatible("riscv,plic0") || n.has_compatible("sifive,plic-1.0.0")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) g_plic_base = static_cast<uintptr_t>(addr);
+                if (n.irq_count != 0) g_plic_irqs = n.irq_count < 1023u ? n.irq_count : 1023u;
             } else if (n.has_compatible("pci-host-ecam-generic")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) {
@@ -194,16 +203,11 @@ void discover_dtb(uintptr_t dtb_addr) {
             }
         });
         // The kernel keeps reading the tree, which firmware places in RAM.
-        hal::boot_reserve(g_mem_regions, g_mem_region_count, dtb_addr, fdt.header().totalsize);
+        g_mem.reserve(dtb_addr, fdt.header().totalsize);
     }
 
-    if (g_mem_region_count == 0) {
-        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-            .base = reserved_end,
-            .size = 64 * 1024 * 1024,
-            .kind = hal::kMemUsable,
-            .reserved = 0,
-        };
+    if (g_mem.count() == 0) {
+        g_mem.add(reserved_end, 64 * 1024 * 1024);
     }
 }
 
@@ -254,14 +258,10 @@ uint64_t g_ram_end = kRamBase; // end of the identity-mapped RAM
 
 // Identity-maps the RAM the device tree describes, up to the user window at 64 GiB.
 void map_ram() {
-    constexpr uint64_t kWindowEnd = 64ULL << 30;
     uint64_t end = kRamBase;
-    for (uint32_t i = 0; i < g_mem_region_count; ++i) {
-        hal::MemRegion& r = g_mem_regions[i];
-        if (r.base >= kWindowEnd) r.kind = hal::kMemReserved;
-        else if (r.base + r.size > kWindowEnd) r.size = kWindowEnd - r.base;
-        if (r.kind == hal::kMemUsable && r.base + r.size > end) end = r.base + r.size;
-    }
+    for (const hal::MemRegion& r : g_mem)
+        if (r.size != 0 && r.base + r.size > end) end = r.base + r.size;
+    if (end > kIdentityMax) end = kIdentityMax;
     g_ram_end = end;
     g_kern_l2[2] = make_pte(reinterpret_cast<uintptr_t>(g_kern_l1), kPteV);
     for (size_t i = 2; i < 512 && kRamBase + i * kMega < end; ++i) { // OpenSBI is below the kernel
@@ -272,7 +272,7 @@ void map_ram() {
             g_kern_l2[pa >> 30] = make_pte(pa, kRamPte);
             continue;
         }
-        auto* l1 = static_cast<uint64_t*>(hal::boot_alloc(g_mem_regions, g_mem_region_count, 4096, end));
+        auto* l1 = static_cast<uint64_t*>(g_mem.alloc(4096, end));
         if (!l1) break;
         for (size_t i = 0; i < 512 && pa + i * kMega < end; ++i) l1[i] = make_pte(pa + i * kMega, kRamPte);
         g_kern_l2[pa >> 30] = make_pte(reinterpret_cast<uintptr_t>(l1), kPteV);
@@ -285,11 +285,11 @@ void init_cpu_records(uintptr_t dtb_addr) {
     if (!hal::fdt::FdtView::parse(dtb_addr, fdt)) return;
     const uint32_t cap = hal::fdt::count_cpus(fdt) + 1u;
     auto* nodes = static_cast<hal::fdt::CpuNode*>(
-        hal::boot_alloc(g_mem_regions, g_mem_region_count, cap * sizeof(hal::fdt::CpuNode), g_ram_end));
+        g_mem.alloc(cap * sizeof(hal::fdt::CpuNode), g_ram_end));
     if (!nodes) return;
     const uint32_t n = hal::fdt::list_cpus(fdt, g_cpu[0].hw_id, nodes, cap);
     g_cpu[0].topo = nodes[0].topo;
-    (void)g_cpu.grow(n, g_mem_regions, g_mem_region_count, g_ram_end, [&](uint32_t c, Cpu& rec) {
+    (void)g_cpu.grow(n, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
         init_cpu_record(rec, c, nodes[c].hw_id);
         rec.topo = nodes[c].topo;
     });
@@ -305,13 +305,47 @@ bool cpu_topology(hal::CpuTopology* out) {
     return true;
 }
 
-void init_sv39_mmu() {
+struct PageFmt {
+    static constexpr bool kGiant = true;
+    uint64_t table(uint64_t pa) const { return make_pte(pa, kPteV); }
+    uint64_t block(uint64_t pa) const { return make_pte(pa, kRamPte); }
+    bool valid(uint64_t e) const { return (e & kPteV) != 0; }
+    uint64_t* next(uint64_t e) const {
+        return (e & (kPteV | kPteR | kPteX)) == kPteV ? reinterpret_cast<uint64_t*>((e >> 10) << 12) : nullptr;
+    }
+};
+
+// Maps all RAM above g_direct_base, with Sv48 where the CPU has it. Runs on the identity map.
+void map_all_ram() {
+    g_kern_l3[0] = make_pte(reinterpret_cast<uintptr_t>(g_kern_l2), kPteV);
+    const uint64_t sv48 = kSatpModeSv48 | (reinterpret_cast<uintptr_t>(g_kern_l3) >> 12);
+    uint64_t got = 0;
+    asm volatile("sfence.vma; csrw satp, %1; csrr %0, satp; sfence.vma" : "=r"(got) : "r"(sv48) : "memory");
+    for (uint64_t g = 0; g < (kIdentityMax >> 30); ++g) g_direct_l2[g] = g_kern_l2[g];
+    const uint64_t first = make_pte(reinterpret_cast<uintptr_t>(g_direct_l2), kPteV);
+    if (got == sv48) { // an unsupported mode leaves satp as it was
+        g_satp_mode = kSatpModeSv48;
+        g_direct_base = 0xFFFF800000000000ULL;
+        g_kernel_satp = sv48;
+        g_mem.clip(1ULL << 47);
+        g_kern_l3[256] = first;
+        hal::map_direct(g_mem, &g_kern_l3[256], kIdentityMax >> 30, g_ram_end, PageFmt{});
+    } else {
+        uint64_t top = first;
+        g_mem.clip(256ULL << 30);
+        hal::map_direct(g_mem, &top, kIdentityMax >> 30, g_ram_end, PageFmt{});
+        for (size_t g = 0; g < 256; ++g) g_kern_l2[256 + g] = g_direct_l2[g];
+    }
+    asm volatile("csrw satp, %0; sfence.vma" : : "r"(g_kernel_satp) : "memory");
+}
+
+void init_mmu() {
     // L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0, G=1).
     g_kern_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteG | kPteA | kPteD);
     map_ram();
 
     g_kernel_satp = kSatpModeSv39 | (reinterpret_cast<uintptr_t>(g_kern_l2) >> 12);
-    asm volatile("sfence.vma" ::: "memory");
+    map_all_ram();
     // Unimplemented ASID bits read back as zero.
     uint64_t probe = g_kernel_satp | (0xFFFFULL << 44);
     asm volatile("csrw satp, %1; csrr %0, satp" : "=r"(probe) : "r"(probe) : "memory");
@@ -324,9 +358,7 @@ void init_sv39_mmu() {
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 
-uintptr_t phys_ptr(hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); }
-
-uint64_t* table_of(uint64_t e) { return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>((e >> 10) << 12)); }
+uint64_t* table_of(uint64_t e) { return reinterpret_cast<uint64_t*>(phys_ptr((e >> 10) << 12)); }
 
 uint64_t asid_of(hal::AspaceId aspace) { return g_asid_bits ? aspace : 0u; }
 
@@ -348,16 +380,24 @@ hal::AspaceId aspace_create() {
     uint64_t* l2 = zeroed_table();
     uint64_t* l1 = l2 ? zeroed_table() : nullptr;
     uint64_t* l0 = l1 ? zeroed_table() : nullptr;
-    if (!l0) {
-        if (l1) free_table(reinterpret_cast<uintptr_t>(l1));
-        if (l2) free_table(reinterpret_cast<uintptr_t>(l2));
+    const bool sv48 = g_satp_mode == kSatpModeSv48;
+    uint64_t* root = !sv48 ? l2 : l0 ? zeroed_table() : nullptr;
+    if (!l0 || !root) {
+        if (l0) free_table(ptr_phys(l0));
+        if (l1) free_table(ptr_phys(l1));
+        if (l2) free_table(ptr_phys(l2));
         g_aspaces.release(id);
         return hal::kInvalidAspace;
     }
     for (size_t i = 0; i < 512; ++i) l2[i] = g_kern_l2[i];
     // L2[64] (0x1000000000) -> L1 -> L0 for the private 2 MiB at the start of user space.
-    l2[64] = make_pte(reinterpret_cast<uintptr_t>(l1), kPteV);
-    l1[0] = make_pte(reinterpret_cast<uintptr_t>(l0), kPteV);
+    l2[64] = make_pte(ptr_phys(l1), kPteV);
+    l1[0] = make_pte(ptr_phys(l0), kPteV);
+    if (sv48) {
+        for (size_t i = 256; i < 512; ++i) root[i] = g_kern_l3[i];
+        root[0] = make_pte(ptr_phys(l2), kPteV);
+    }
+    g_aspaces.get(id)->root = root;
     g_aspaces.get(id)->l2 = l2;
     return id;
 }
@@ -369,14 +409,14 @@ uint64_t* next_table(uint64_t& e, bool allocate) {
         if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
         const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
         if (pt_pa == 0) return nullptr;
-        auto* p = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(pt_pa));
+        auto* p = reinterpret_cast<uint64_t*>(phys_ptr(pt_pa));
         for (size_t i = 0; i < 512; ++i) p[i] = 0;
         e = make_pte(static_cast<uintptr_t>(pt_pa), kPteV);
     }
-    return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>((e >> 10) << 12));
+    return reinterpret_cast<uint64_t*>(phys_ptr((e >> 10) << 12));
 }
 
-uint64_t* walk_or_alloc_sv39_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
+uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
@@ -399,9 +439,10 @@ void aspace_destroy(hal::AspaceId aspace) {
         for (size_t d = 0; d < 512; ++d) {
             if ((l1[d] & kPteV) != 0) free_table(static_cast<hal::PhysAddr>((l1[d] >> 10) << 12));
         }
-        free_table(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(l1)));
+        free_table(ptr_phys(l1));
     }
-    free_table(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(r->l2)));
+    if (r->root != r->l2) free_table(ptr_phys(r->root));
+    free_table(ptr_phys(r->l2));
     g_aspaces.release(aspace);
     for (uint32_t c = 0; c < g_cpu.count(); ++c) {
         if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
@@ -413,7 +454,7 @@ void aspace_destroy(hal::AspaceId aspace) {
 
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace, va, false);
+    const uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va, false);
     if (!pte_ptr || (*pte_ptr & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
     const uint64_t pte = *pte_ptr;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>((pte >> 10) << 12);
@@ -441,7 +482,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return false;
 
-    uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace, va, flags != 0);
+    uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va, flags != 0);
     if (!pte_ptr) return (flags == 0);
     if (flags == 0) {
         *pte_ptr = 0;
@@ -465,7 +506,7 @@ void aspace_switch(hal::AspaceId aspace) {
     me.loaded_aspace = aspace;
     uint64_t satp = g_kernel_satp;
     const AspaceRec* r = g_aspaces.get(aspace);
-    if (r) satp = kSatpModeSv39 | (asid_of(aspace) << 44) | (reinterpret_cast<uintptr_t>(r->l2) >> 12);
+    if (r) satp = g_satp_mode | (asid_of(aspace) << 44) | (ptr_phys(r->root) >> 12);
     asm volatile("csrw satp, %0" : : "r"(satp) : "memory");
     if (r && !g_asid_bits) {
         asm volatile("sfence.vma" ::: "memory");
@@ -476,13 +517,13 @@ void aspace_switch(hal::AspaceId aspace) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+    auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
     const auto* s = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+    auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
     for (size_t i = 0; i < len; ++i) d[i] = 0;
 }
 
@@ -495,7 +536,7 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     Cpu& me = this_cpu();
     const hal::AspaceId aspace = me.loaded_aspace;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace, va & ~0xFFFULL, false);
+    const uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va & ~0xFFFULL, false);
     if (!pte_ptr) return false;
     const uint64_t pte = *pte_ptr;
     constexpr uint64_t kReq = (1ULL << 0) | (1ULL << 4); // V | U
@@ -515,7 +556,7 @@ bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
         if (!translate_user_page(va, false, &pa)) return false;
         size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
         if (chunk > len - done) chunk = len - done;
-        const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+        const auto* s = reinterpret_cast<const uint8_t*>(phys_ptr(pa));
         for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
         done += chunk;
     }
@@ -532,7 +573,7 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
         if (!translate_user_page(va, true, &pa)) return false;
         size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
         if (chunk > len - done) chunk = len - done;
-        auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+        auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
         for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
         done += chunk;
     }
@@ -671,12 +712,26 @@ void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
 
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+}
+
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) { reinterpret_cast<TrapFrame*>(ctx->storage)->tp = tls; }
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
+    return static_cast<hal::Word>(reinterpret_cast<const TrapFrame*>(ctx->storage)->tp);
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
-    if (me.ctx && me.ctx != ctx) {
-        fpu_save(me.ctx->fpu);
-        me.ctx->fpu_valid = 1;
-    }
+    const bool changed = me.ctx != ctx;
+    if (changed) ctx_store(me.ctx);
     if (!ctx) {
         me.ctx = nullptr;
         me.task = nullptr;
@@ -684,11 +739,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         aspace_switch(hal::kInvalidAspace);
         return;
     }
-    if (ctx != me.ctx) {
-        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
-        else fpu_restore(g_zero_fpu);
-    }
     me.ctx = ctx;
+    if (changed) ctx_load(ctx);
     me.task = reinterpret_cast<TrapFrame*>(ctx->storage);
     me.aspace = aspace;
     aspace_switch(aspace);
@@ -789,11 +841,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (frame->scause == kScauseSExt) {
         const uintptr_t ctx = 2u * g_cpu[0].hw_id + 1u;
-        volatile uint32_t* claim = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x200000 + ctx * 0x1000 + 4);
+        volatile uint32_t* claim = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x200000 + ctx * 0x1000 + 4);
         const uint32_t irq = *claim;
-        if (irq != 0 && irq < 64) {
+        if (irq != 0) {
             // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
-            volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
+            volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
             *en &= ~(1u << (irq % 32));
             if (g_callbacks && g_callbacks->on_irq) {
                 g_callbacks->on_irq(irq);
@@ -855,8 +907,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     asm volatile("mv tp, %0" : : "r"(&g_cpu[0]));
 
     discover_dtb(dtb_addr);
-    init_sv39_mmu();
-    init_cpu_records(dtb_addr);
+    init_mmu();
+    init_cpu_records(phys_ptr(dtb_addr)); // may be beyond the identity map
 
     asm volatile("csrw sscratch, zero");
     asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
@@ -883,6 +935,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
@@ -919,8 +975,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .timer_freq_hz = kQemuVirtTimerHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
-        .mem_regions = g_mem_regions,
-        .mem_region_count = g_mem_region_count,
+        .mem_regions = g_mem.begin(),
+        .mem_region_count = g_mem.count(),
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
@@ -939,6 +995,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .platform_name = "qemu-virt",
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
+        .phys_map_base = g_direct_base,
     };
 
     kern_main(ops, boot);

@@ -452,7 +452,7 @@ uint32_t vm_stress(abi::IoRing& ring, char* out, size_t cap) {
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
-    const uint32_t mode = static_cast<uint32_t>((task_id >> 16) & 0xFFFFu);
+    const uint32_t mode = static_cast<uint32_t>((task_id >> 24) & 0xFFu);
     // Fault-isolation test mode (op_flags=1): trigger an unmapped user read.
     if (mode == 18u) {
         // Zero-privilege scoped PCI driver test: spawned by devmgr with kSpawnNoCaps and args="pci=BB:SS.F".
@@ -1244,6 +1244,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             const int32_t alias_fd = usr::p9_open(ring, "/my/ns", abi::kOpenRead);
             if (hidden_fd != abi::kErrNoEnt || alias_fd < 0) cok = false;
             if (alias_fd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(alias_fd), 0, 0, 0, 123));
+            // Many binds with long names, each then hidden.
+            char name[96];
+            for (uint32_t step = 0; step < 3; ++step) {
+                for (uint32_t i = 0; i < 60; ++i) {
+                    size_t len = usr::append_str(name, 0, "/my/a-directory-with-a-name-longer-than-thirty-two-characters/");
+                    len = usr::append_uint(name, len, i);
+                    name[len] = '\0';
+                    b.addr = reinterpret_cast<uintptr_t>(name);
+                    b.len = static_cast<uint32_t>(len);
+                    if (step == 0 && usr::ring_call(ring, b) != 0) cok = false;
+                    if (step == 2 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmount, 0, b.addr, b.len, 0, 122)) != 0) cok = false;
+                    if (step == 0) continue;
+                    const int32_t fd = usr::p9_open(ring, name, abi::kOpenRead);
+                    if (step == 1 ? fd < 0 : fd != abi::kErrNoEnt) cok = false;
+                    if (fd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 123));
+                }
+            }
             usr::queue_exit(ring, cok ? 0u : 2u);
             abi::sys_ring_enter(&ring, 0);
             for (;;) {}

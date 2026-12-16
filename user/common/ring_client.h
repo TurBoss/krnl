@@ -309,16 +309,26 @@ inline size_t append_uint(char* out, size_t pos, uint64_t value) {
     return pos;
 }
 
-inline int32_t thread_spawn(abi::IoRing& ring, uintptr_t entry, uintptr_t stack_top, uintptr_t arg0) {
+// tid, if given, receives the thread's id before it runs; thread_exit() clears and wakes it.
+inline int32_t thread_spawn(abi::IoRing& ring, uintptr_t entry, uintptr_t stack_top, uintptr_t arg0,
+                            uintptr_t tls = 0, volatile uint32_t* tid = nullptr) {
     abi::Sqe sqe = make_sqe(abi::OpCode::kThreadSpawn, 0, entry, 0, 0, 150);
+    sqe.offset = reinterpret_cast<uintptr_t>(tid);
     sqe.aux[0] = stack_top;
     sqe.aux[1] = arg0;
+    sqe.aux[2] = tls;
     return ring_call(ring, sqe);
 }
 
-inline int32_t futex_wait(abi::IoRing& ring, volatile uint32_t* addr, uint32_t expected) {
-    return ring_call(ring, make_sqe(abi::OpCode::kFutexWait, 0,
-                                    reinterpret_cast<uintptr_t>(addr), sizeof(uint32_t), expected, 151));
+[[noreturn]] inline void thread_exit(abi::IoRing& ring, volatile uint32_t* tid = nullptr) {
+    for (;;) ring_call(ring, make_sqe(abi::OpCode::kThreadExit, 0, reinterpret_cast<uintptr_t>(tid), 0, 0, 153));
+}
+
+// Returns after a wake, when *addr is not `expected`, after ms (0 = no limit), or for no reason.
+inline int32_t futex_wait(abi::IoRing& ring, volatile uint32_t* addr, uint32_t expected, uint32_t ms = 0) {
+    abi::Sqe sqe = make_sqe(abi::OpCode::kFutexWait, 0, reinterpret_cast<uintptr_t>(addr), sizeof(uint32_t), expected, 151);
+    sqe.aux[0] = ms;
+    return ring_call(ring, sqe);
 }
 
 inline int32_t futex_wake(abi::IoRing& ring, volatile uint32_t* addr, uint32_t max_wake = 1) {

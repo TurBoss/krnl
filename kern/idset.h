@@ -1,4 +1,4 @@
-// Sets of small ids (CPUs, task slots), sized at boot
+// Sets of CPUs and of task slots, sized at boot
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -101,6 +101,82 @@ private:
 };
 
 using CpuSet = IdSet;
-using TaskSet = IdSet;
+
+// Set of up to millions of slots: each bit of a level above the first tells whether a word below it has members,
+// so finding the next member takes a few steps however sparse the set is. Writers need the owner's lock; readers
+// without it may miss a change in progress.
+class TaskSet {
+public:
+    using Word = uintptr_t;
+    static constexpr uint32_t kWordBits = sizeof(Word) * 8u;
+    static constexpr uint32_t kNone = 0xFFFFFFFFu;
+
+    static size_t words_for(uint32_t n) {
+        size_t words = 0;
+        for (size_t w = n;;) {
+            w = (w + kWordBits - 1u) / kWordBits;
+            words += w;
+            if (w <= 1u) return words;
+        }
+    }
+    void attach(Word* words, uint32_t n) {
+        levels_ = 0;
+        for (size_t w = n;;) {
+            w = (w + kWordBits - 1u) / kWordBits;
+            level_[levels_] = words;
+            size_[levels_++] = w;
+            words += w;
+            if (w <= 1u) return;
+        }
+    }
+
+    void set(uint32_t id) {
+        for (uint32_t l = 0; l < levels_; ++l, id /= kWordBits)
+            if (__atomic_fetch_or(&level_[l][id / kWordBits], Word{1} << (id % kWordBits), __ATOMIC_ACQ_REL) != 0) return;
+    }
+    void clear(uint32_t id) {
+        for (uint32_t l = 0; l < levels_; ++l, id /= kWordBits)
+            if (__atomic_and_fetch(&level_[l][id / kWordBits], ~(Word{1} << (id % kWordBits)), __ATOMIC_ACQ_REL) != 0) return;
+    }
+
+    // Lowest member >= from, kNone past the last one.
+    uint32_t next(uint32_t from) const {
+        size_t at = from;
+        for (uint32_t l = 0; l < levels_;) {
+            const size_t i = at / kWordBits;
+            const Word w = i < size_[l] ? __atomic_load_n(&level_[l][i], __ATOMIC_ACQUIRE) & (~Word{0} << (at % kWordBits)) : 0;
+            if (w == 0) { // up, past this word
+                at = i + 1u;
+                ++l;
+                continue;
+            }
+            at = i * kWordBits + static_cast<size_t>(__builtin_ctzll(w));
+            if (l == 0) return static_cast<uint32_t>(at);
+            --l;
+            at *= kWordBits;
+        }
+        return kNone;
+    }
+
+    // Members in ascending order. The loop may remove the one it is at.
+    struct Iterator {
+        const TaskSet* set;
+        uint32_t at;
+        uint32_t operator*() const { return at; }
+        Iterator& operator++() {
+            at = set->next(at + 1u);
+            return *this;
+        }
+        bool operator!=(const Iterator& o) const { return at != o.at; }
+    };
+    Iterator begin() const { return {this, next(0)}; }
+    Iterator end() const { return {this, kNone}; }
+
+private:
+    static constexpr uint32_t kLevels = 7; // 32-bit ids with 32-bit words
+    Word* level_[kLevels] = {};
+    size_t size_[kLevels] = {};
+    uint32_t levels_ = 0;
+};
 
 } // namespace kern

@@ -70,7 +70,9 @@ pid_t   fork(void);
 #define _SC_PAGE_SIZE         _SC_PAGESIZE
 #define _SC_NPROCESSORS_CONF  83
 #define _SC_NPROCESSORS_ONLN  84
+#define _SC_CHILD_MAX         1
 #define _SC_CLK_TCK           2
+#define _SC_OPEN_MAX          4
 
 int     execv(const char* path, char* const argv[]);
 int     execvp(const char* file, char* const argv[]);

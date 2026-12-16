@@ -511,14 +511,14 @@ void tex_fetch(const TexUnit& u, const Target& ti, const TexReq& q, const int8_t
 }
 
 // Gather: component comp (after the swizzle) of the base level's bilinear footprint, or the compare results
-void gather_lane(const TexUnit& u, bool rect, const float c[3], uint32_t layer, float ref, uint32_t comp, TexRet ret,
+void gather_lane(const TexUnit& u, bool rect, const float c[3], const int8_t off[3], uint32_t layer, float ref, uint32_t comp, TexRet ret,
                  Reg& o, uint32_t l) {
     const TexLevel& lv = u.lv[u.base_level];
     const float ext[2] = {rect ? 1.0f : static_cast<float>(lv.w), rect ? 1.0f : static_cast<float>(lv.h)};
     float x = c[0] * ext[0] - 0.5f, y = u.dims >= 2 ? c[1] * ext[1] - 0.5f : 0.0f;
     x = fm::isnan(x) ? 0.0f : fm::clamp(x, -16777216.0f, 16777216.0f);
     y = fm::isnan(y) ? 0.0f : fm::clamp(y, -16777216.0f, 16777216.0f);
-    const float i0 = fm::floor(x), j0 = fm::floor(y);
+    const float i0 = fm::floor(x) + off[0], j0 = fm::floor(y) + off[1];
     static constexpr uint8_t kDi[4] = {0, 1, 1, 0}, kDj[4] = {1, 1, 0, 0};
     const uint8_t sel = u.compare ? 0 : u.tex.swizzle[comp & 3];
     for (uint32_t k = 0; k < 4; ++k) {
@@ -634,7 +634,7 @@ void tex_sample(void* stage, const TexReq& q) {
         for (uint32_t l = 0; l < kLanes; ++l) lam[l] += f(q.src[1]->v[0][l]);
     if (q.op == Op::kTg4) {
         for (uint32_t l = 0; l < kLanes; ++l) {
-            if (q.lanes >> l & 1) gather_lane(u, rect, c[l], layer[l], ref[l], q.src[1]->v[0][l], q.ret, o, l);
+            if (q.lanes >> l & 1) gather_lane(u, rect, c[l], off, layer[l], ref[l], q.src[1]->v[0][l], q.ret, o, l);
             else for (int k = 0; k < 4; ++k) o.v[k][l] = 0;
         }
         return;
