@@ -249,11 +249,17 @@ bool own_timeouts() {
     abi::Sqe lazy = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
                                   abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 1);
     lazy.aux[1] = 1;
-    (void)usr::ring_call(g_ring, lazy);
+    const pid_t busy = fork(); // the lazy timeout waits for a CPU with work
+    if (busy == 0) for (volatile unsigned i = 0;;) i = i + 1;
+    if (busy > 0) {
+        (void)usr::ring_call(g_ring, lazy);
+        kill(busy, SIGKILL);
+        waitpid(busy, nullptr, 0);
+    }
     from = now_us();
     for (unsigned i = 0; i < 5; ++i) (void)sleep_for(g_ring, 50);
     us = now_us() - from;
-    check(us >= 245000u && us < 350000u, "five times 50 ms after a lazy wait", us);
+    check(busy > 0 && us >= 245000u && us < 350000u, "five times 50 ms after a lazy wait", us);
     printf("[tasktest] timeouts %s\n", ok ? "ok" : "FAILED");
     return ok;
 }
@@ -367,6 +373,26 @@ bool lazy_wait_ends() {
     return ok;
 }
 
+// Runs a test in a process of its own and ends one that takes too long.
+bool in_time(const char* name, bool (*test)()) {
+    const pid_t pid = fork();
+    if (pid == 0) _exit(test() ? 0 : 1);
+    const pid_t limit = fork(); // one late deadline, so that no other timer hides a lost one
+    if (limit == 0) {
+        sleep(15);
+        kill(pid, SIGKILL);
+        _exit(0);
+    }
+    int st = -1;
+    const bool ended = pid > 0 && waitpid(pid, &st, 0) == pid;
+    if (limit > 0) {
+        kill(limit, SIGKILL);
+        waitpid(limit, nullptr, 0);
+    }
+    if (!ended || WIFSIGNALED(st)) printf("[tasktest] %s: no end in time FAILED\n", name);
+    return ended && limit > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
 } // namespace
 
 // tasktest [tasks]
@@ -422,6 +448,7 @@ extern "C" int main(int argc, char** argv) {
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
     const bool exact = short_sleeps(), lazy = lazy_wait_ends();
-    const bool own = own_timeouts(), statuses = exit_statuses(), itself = signals_to_itself();
+    const bool own = in_time("timeouts", own_timeouts), statuses = in_time("exit statuses", exit_statuses);
+    const bool itself = in_time("signals", signals_to_itself);
     return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses && itself ? 0 : 1;
 }
