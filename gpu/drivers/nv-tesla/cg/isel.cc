@@ -609,6 +609,11 @@ private:
             const Val t = a;
             a = b, b = t;
         }
+        if (b.k == kImm && !b.abs && ((b.v ^ (b.neg ? 0x80000000u : 0)) & 0x7fffffffu) == 0x3f800000u) {
+            a.neg = a.neg != (((b.v >> 31) != 0) != b.neg); // x * +-1 is exact (Mesa ConstantFolding: OP_MUL by 1)
+            op_mov(d, a, sat);
+            return;
+        }
         if (a.abs) a = fmods(a);
         if (a.k != kVReg && a.k != kZero) a = reg(a, true);
         if (b.abs || b.k == kImm) b = fmods(b);
