@@ -742,6 +742,31 @@ bool tls_reserve(Device& d, uint32_t bytes) {
     return grown;
 }
 
+// Mesa nvc0_screen_resize_text_area doubles the text area up to 8 MiB; programs keep no CPU copy here, so
+// the code moves along at the same offsets once the GPU is idle.
+bool code_grow(Device& d, uint64_t bytes) {
+    Accel& a = *d.accel;
+    const Mem old = a.code;
+    const uint64_t used = old.size - kCodePad;
+    uint64_t size = used;
+    while (size < used + bytes) size <<= 1;
+    if (size > kCodeMax) return false;
+    Mem m = d.alloc(d.cpu_heap, size + kCodePad, 0x1000);
+    if (!m) m = d.alloc(d.gpu_heap, size + kCodePad, 0x1000);
+    if (!m || !fence_wait(d, fence_emit(d))) return false;
+    for (uint64_t i = 0; i < used; i += 4) d.vwr32(m.vram + i, d.vrd32(old.vram + i));
+    if (d.cpu_visible(old.vram, old.size)) d.cpu_heap.release(old.vram, old.size);
+    else d.gpu_heap.release(old.vram, old.size);
+    a.code = m;
+    a.code_heap.release(used, size - used);
+    Pb pb(d, 3);
+    if (!pb.ok()) return false;
+    pb.sq(k3d, 0x1608, hi(m.va()), lo(m.va()));
+    a.code_dirty = true;
+    d.log("accel: code segment grown to ", size, " bytes");
+    return true;
+}
+
 bool accel_init(Device& d) {
     auto* a = gpu::make<Accel>();
     if (!a) return d.fail("accel: no memory");

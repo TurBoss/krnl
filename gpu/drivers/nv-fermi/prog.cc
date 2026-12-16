@@ -26,8 +26,9 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     if (!tls_reserve(d, sp.local_bytes)) return nv::no(d, "no VRAM for the program's local memory", sp.local_bytes), nullptr;
     const uint64_t bytes = sp.code.size() * 4ull;
     // SP_START_ID must be 0x40 aligned; RangeHeap rounds sizes to 256 bytes.
-    const uint64_t off = a.code_heap.alloc(bytes, 0x100);
-    if (!off) return nv::no(d, "code heap full"), nullptr;
+    uint64_t off = a.code_heap.alloc(bytes, 0x100);
+    if (!off && code_grow(d, bytes)) off = a.code_heap.alloc(bytes, 0x100);
+    if (!off) return nv::no(d, "code heap full", static_cast<uint32_t>(bytes)), nullptr;
     Program* p = gpu::make<Program>();
     if (!p) return nv::no(d, "out of memory"), a.code_heap.release(off, bytes), nullptr;
     p->stage = ir.stage == gpu::shader::Stage::kVertex ? 0 : 1;
