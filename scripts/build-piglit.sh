@@ -318,7 +318,7 @@ else
                    arb_seamless_cube_map arb_explicit_attrib_location ext_texture_array ext_texture_integer ext_transform_feedback nv_conditional_render \
                    arb_uniform_buffer_object arb_texture_buffer_object arb_texture_buffer_range nv_primitive_restart ext_timer_query \
                    arb_sync arb_draw_elements_base_vertex arb_timer_query arb_occlusion_query2 \
-                   arb_blend_func_extended arb_vertex_type_2_10_10_10_rev; do
+                   arb_blend_func_extended arb_vertex_type_2_10_10_10_rev arb_texture_cube_map_array; do
             for dir in "$PIGLIT_SRC/tests/spec/$ext"{,/api,/execution}; do SUITE_DIRS+=("$ext:$dir"); done
         done
     fi
