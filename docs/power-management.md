@@ -42,10 +42,11 @@ wait, so a service can look at the load periodically without waking an idle mach
 ```
 state0 C1 latency_us=2 residency_us=2
 state1 C2 latency_us=100 residency_us=300
-cpu0 busy_us=48211 idle_us=18206144 wake=324 C1=51/90ms C2=273/18116ms
+cpu0 busy_us=48211 idle_us=18206144 brief_us=5120 wake=324 C1=51/90ms C2=273/18116ms
 ```
 
-`busy_us` and `idle_us` include the current sleep, so two reads give the load of each CPU.
+`busy_us` and `idle_us` include the current sleep, so two reads give the load of each CPU. `brief_us` is the part of
+`idle_us` from idle periods under 200 us.
 
 A driver adds a state by writing an `abi::IdleStateSpec` there (superuser).
 
@@ -91,6 +92,13 @@ how much it could use. The higher need of the last two intervals counts, so one 
 A domain follows its busiest CPU. APERF and MPERF correct the load of a CPU above its nominal speed. They are only
 read on CPUs that were busy for a quarter of the interval: a read is an IPI, which would wake an idle one.
 
+Two CPUs that wait for each other in turns, such as a program and a service, are each idle a part of the time, although a
+higher speed would shorten the whole exchange. So idle periods under 200 us (`brief_us`) count as busy, unless the
+preference is above 128.
+
+The decision comes up to 30 ms late, or 40 ms from complete idleness. Work that is over before runs at the old speed, and so do
+short benchmarks: compare them at preference 0.
+
 An idle machine is not woken for it. Once all CPUs are at the lowest speed, only new load can change anything, so the
 driver waits with a lazy timeout. The load until then is of an unknown length, so a short interval of 10 ms follows before
 the next decision. At preference 0 the speed is fixed and the driver has no timeout at all.
@@ -113,6 +121,7 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
 
 - `_CPC` with autonomous selection through a PCC channel has run on a Zen 2 (see Measurements). `_PSS`, K8 stepping and `_CPC` with
   the governor have not run on real hardware yet.
+- Firmware may describe a CPU twice. The first object counts for the speed control.
 - Processors with a string as `_UID` are not matched with their local APIC, so they have no speed control. Idle states still work.
 - PCC subspace types 3 to 5 and functional fixed hardware other than the allowed MSRs are refused, also on ARM.
 - 64-bit kernels without HPET use the cycle counter as the clock. `_PSS` is not used there on CPUs whose counter follows the speed.

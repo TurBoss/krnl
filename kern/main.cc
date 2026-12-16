@@ -38,6 +38,7 @@ kern::SpinLock g_klog_lock;
 uintptr_t g_kern_lock_spins = 0;
 volatile uint32_t g_smp_sched_ready = 0;
 uint64_t g_tick_interval = 0;
+uint64_t g_brief_idle = 0; // 200 us
 volatile uint64_t g_timer_ticks = 0;
 // CPUs without work have no tick. Whoever is awake moves the clock, and g_alarm_cpu has its timer set for the next
 // deadline, between ticks if need be.
@@ -1736,6 +1737,7 @@ struct alignas(64) PerCpu {
     uint64_t idle_since = 0;       // timer_now() at the first sleep of this idle period, 0 before it
     uint64_t idle_until = 0;       // and at the end of the last one
     uint64_t idle_time = 0;        // of the finished idle periods
+    uint64_t idle_brief = 0;       // of them, the ones shorter than g_brief_idle
     uint32_t wakeups = 0;          // from idle, also without work
     uint32_t smt_next = 0;         // ring of the online threads of this core
     InterCoreRing to_cpu{};
@@ -3136,7 +3138,9 @@ void schedule_next() {
         kern_lock_acquire();
         g_idle_cpus.clear(cpu);
         if (PerCpu& pc = g_per_cpu[cpu]; pc.idle_since != 0) {
-            pc.idle_time += pc.idle_until - pc.idle_since;
+            const uint64_t slept = pc.idle_until - pc.idle_since;
+            pc.idle_time += slept;
+            if (slept < g_brief_idle) pc.idle_brief += slept;
             note_idle_since(pc, 0);
         }
         __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
@@ -4732,8 +4736,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const uint64_t now = g_hal->timer_now(), idle = idle_time(g_per_cpu[c], now);
-            out.fmt("cpu%u busy_us=%llu idle_us=%llu wake=%u", c, static_cast<unsigned long long>(timer_to_us(now - g_clock_start - idle)),
-                    static_cast<unsigned long long>(timer_to_us(idle)), g_per_cpu[c].wakeups);
+            out.fmt("cpu%u busy_us=%llu idle_us=%llu brief_us=%llu wake=%u", c, static_cast<unsigned long long>(timer_to_us(now - g_clock_start - idle)),
+                    static_cast<unsigned long long>(timer_to_us(idle)), static_cast<unsigned long long>(timer_to_us(g_per_cpu[c].idle_brief)),
+                    g_per_cpu[c].wakeups);
             for (uint32_t i = 0; i < g_idle_count; ++i) {
                 const IdleUse& u = g_idle_use[static_cast<size_t>(c) * g_idle_limit + i];
                 out.fmt(" %s=%u/%llums", g_idle_choices[i].info.name, u.entries,
@@ -11454,6 +11459,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_hal = &ops;
     g_boot = &boot;
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
+    g_brief_idle = abi::divmod_u64_u32(boot.timer_freq_hz, 5000);
     g_clock_start = ops.timer_now();
     g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
