@@ -2893,7 +2893,7 @@ void mga_trapezoids(MgaDev* m, const MgaDraw& d, const tnl::Batch& b, uint32_t f
     };
     order(0, 1), order(1, 2), order(0, 1);
     const int32_t dx1 = c[1].x - c[0].x, dy1 = c[1].y - c[0].y, dx2 = c[2].x - c[0].x, dy2 = c[2].y - c[0].y;
-    const int32_t cross = dx1 * dy2 - dx2 * dy1; // corners are within a few thousand pixels (tnl::kGuard)
+    const int32_t cross = dx1 * dy2 - dx2 * dy1; // corners are within -2049 and 4097 pixels (tnl::kPointReach)
     if (!cross) return;
     const uint32_t from = cross < 0 && !dy1 ? 1 : 0; // the corner the left edge starts at
     const double area = 1.0 / static_cast<double>(cross);

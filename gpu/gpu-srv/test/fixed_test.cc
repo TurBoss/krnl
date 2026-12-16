@@ -46,7 +46,7 @@ static bool check(bool ok, const char* fmt, ...) {
 constexpr size_t kVram = 48u << 20;
 static std::vector<uint32_t> g_vram(kVram / 4);
 static fb::FbDev g_card;
-static bool g_record, g_raster = true;
+static bool g_record, g_raster = true, g_line_batches = false; // draws under test make no points
 static std::vector<float> g_verts; // batches of recorded draws
 static uint32_t g_stride, g_batches, g_max_batch;
 
@@ -283,9 +283,9 @@ static bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
     for (uint32_t i = 0; i < b.verts; ++i) {
         const fb::tnl::Vertex& v = b.vertex(i);
         const P::Surface& to = st.color[0];
-        const float g = fb::tnl::kGuard + 0.01f;
-        if (b.fill && !(v.x >= -g && v.y >= -g && v.x <= static_cast<float>(to.width) + g && v.y <= static_cast<float>(to.height) + g))
-            return check(false, "vertex %g %g outside of the guard band", v.x, v.y);
+        const float g = (b.fill ? fb::tnl::kGuard : g_line_batches ? fb::tnl::kLineReach : fb::tnl::kPointReach) + 0.01f;
+        if (!(v.x >= -g && v.y >= -g && v.x <= static_cast<float>(to.width) + g && v.y <= static_cast<float>(to.height) + g))
+            return check(false, "vertex %g %g outside of the range of its kind", v.x, v.y);
         if (!std::isfinite(v.x) || !std::isfinite(v.y) || !(v.z >= 0 && v.z <= 1) || !(v.rhw > 0)) return check(false, "vertex %g %g %g %g", v.x, v.y, v.z, v.rhw);
         for (uint32_t u = 0; u < b.units; ++u)
             for (int k = 0; k < 4; ++k)
@@ -1129,6 +1129,43 @@ static void test_offset(const Objects& o, uint32_t rounds) {
     printf("offset: %u triangles, largest error of depth %.2g\n", rounds, worst);
 }
 
+// Coordinates stay in the range tnl.h documents for any size of points and lines and any viewport
+static void test_range(const Objects& o, uint32_t rounds) {
+    float far_fill = 0, far_line = 0, far_point = 0;
+    g_raster = false, g_record = true;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        Scene s;
+        plain_env(s.ff);
+        static const float kSizes[] = {0.0f, 1e-30f, 1.0f, 64.0f, 2048.0f, 5000.0f, 1e30f, 3e38f};
+        auto size = [] { return kSizes[rnd(8)]; };
+        s.ff.point_min = size(), s.ff.point_max = size();
+        for (float& a : s.ff.point_atten) a = size();
+        s.rs.point_size = size(), s.rs.line_width = size();
+        s.rs.flags = (rnd(2) ? abi::kPipeRsPointSprite : 0) | (rnd(2) ? abi::kPipeRsFrontCcw : 0);
+        static const float kPlaces[] = {0, 0, 0, 50, -50, 5000, -5000, 1e30f};
+        static const float kExtents[] = {kW, kH, 0, 1e-30f, -96, 8192, -40000, 1e30f};
+        s.vp = {kPlaces[rnd(8)], kPlaces[rnd(8)], kExtents[rnd(8)], kExtents[rnd(8)], 0, 1};
+        const uint32_t kind = rnd(3); // filled, lines, points
+        s.rs.poly_front = s.rs.poly_back = static_cast<abi::PipePolyMode>(rnd(2) ? kind : 0);
+        s.prim = kind && s.rs.poly_front == abi::PipePolyMode::kFill ? kind == 1 ? PipePrim::kLines : PipePrim::kPoints : PipePrim::kTriangles;
+        for (uint32_t i = 0; i < 36; ++i) {
+            Vtx v{};
+            rand4(v.pos, -1.5f, 1.5f), v.pos[3] = one_in(8) ? 0.0f : std::fabs(v.pos[3]);
+            if (one_in(8)) v.pos[rnd(3)] *= 1e30f;
+            s.v.push_back(v);
+        }
+        g_verts.clear(), g_line_batches = kind == 1;
+        emit_scene(g_fix, o, s, true, nullptr);
+        check(!g_fix.submit(), "range %u", r);
+        float& worst = kind == 0 ? far_fill : kind == 1 ? far_line : far_point;
+        for (size_t i = 0; i + 5 < g_verts.size(); i += g_stride)
+            worst = std::max({worst, -g_verts[i], -g_verts[i + 1], g_verts[i] - static_cast<float>(kW), g_verts[i + 1] - static_cast<float>(kH)});
+    }
+    g_raster = true, g_record = g_line_batches = false;
+    check(far_point > 2040 && far_point <= 2049 && far_line > 1050 && far_line <= 1057, "points reach %g pixels, lines %g", far_point, far_line);
+    printf("range: filled polygons, lines and points reach %g, %g and %g pixels beyond the target\n", far_fill, far_line, far_point);
+}
+
 // --- 3: draws in parts ---
 
 static void test_slices(const Objects& o, uint32_t rounds) {
@@ -1376,7 +1413,7 @@ int main(int argc, char** argv) {
     if (!g_fail) {
         test_vertices(fo, rounds * 2);
         test_images(fo, ro, rounds, out);
-        test_stipple(fo, rounds), test_offset(fo, rounds);
+        test_stipple(fo, rounds), test_offset(fo, rounds), test_range(fo, std::max(rounds * 20, 4000u));
         test_slices(fo, rounds);
         test_copies(fo);
         test_validation(fo, rounds * 40);

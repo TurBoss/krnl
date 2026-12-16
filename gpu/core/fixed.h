@@ -8,6 +8,8 @@
 
 namespace gpu::pipe {
 
+constexpr float kMaxPointSize = 2048.0f, kMaxLineWidth = 64.0f; // of the raster state, pixels
+
 struct Mat4 {
     float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; // columns
 };
@@ -34,7 +36,7 @@ struct Fixed {
     float fog_color[3]{}, fog_density = 1.0f, fog_start = 0.0f, fog_end = 1.0f;
     abi::PipeCompare alpha_func = abi::PipeCompare::kAlways;
     float alpha_ref = 0.0f;
-    float point_min = 0.0f, point_max = 1e6f, point_atten[3] = {1.0f, 0.0f, 0.0f};
+    float point_min = 0.0f, point_max = kMaxPointSize, point_atten[3] = {1.0f, 0.0f, 0.0f};
 };
 
 // The secondary colour is added after texturing

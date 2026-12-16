@@ -12,7 +12,11 @@ struct FbDev;
 
 namespace fb::tnl {
 
-constexpr float kGuard = 1024.0f; // pixels filled triangles reach beyond the target, points and lines by their size more
+// Farthest vertices in pixels beyond the edges of the target, whatever the client asks for: 1024 for filled polygons,
+// 1057 for lines (half of pipe::kMaxLineWidth and the shift of their ends more), 2049 for points (half of
+// pipe::kMaxPointSize and rounding). With targets of 2048 pixels, coordinates are within -2049 and 4097.
+constexpr float kGuard = 1024.0f, kLineReach = kGuard + gpu::pipe::kMaxLineWidth * 0.5f + 1.0f,
+                kPointReach = kGuard + gpu::pipe::kMaxPointSize * 0.5f + 1.0f;
 
 // Framebuffer coordinates with y down, z in [0, 1]. Colours are 0xAARRGGBB. `spec` has the secondary colour, 0 unless it
 // is to be added after texturing, and in the top byte the fog factor, 255 for no fog.
@@ -37,7 +41,7 @@ struct Batch {
     const float* data = nullptr;
     uint32_t stride = 0; // floats per vertex
     uint32_t verts = 0, units = 0;
-    bool fill = true; // of filled polygons, not of points and lines: the polygon stipple applies
+    bool fill = true; // of filled polygons, not of points and lines: the polygon stipple applies and kGuard is the reach
     const Vertex& vertex(uint32_t i) const { return *reinterpret_cast<const Vertex*>(data + size_t{i} * stride); }
     const float* tex(uint32_t i, uint32_t unit) const {
         return data + size_t{i} * stride + sizeof(Vertex) / sizeof(float) + unit * 4u;

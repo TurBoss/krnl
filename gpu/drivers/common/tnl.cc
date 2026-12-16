@@ -238,13 +238,16 @@ bool Engine::setup() {
     const pipe::Surface& target = st->ncolor && st->color[0].valid() ? st->color[0] : st->zs;
     const float size[2] = {static_cast<float>(target.width), static_cast<float>(target.height)};
     for (uint32_t i = 0; i < 2; ++i) { // the hardware has a limited range of coordinates
-        const float s = i ? sy : sx, c = i ? cy : cx;
+        const float s = i ? sy : sx;
+        float& c = i ? cy : cx;
+        if (s == 0.0f) c = fm::clamp(c, -kGuard, size[i] + kGuard);
         float lo = s != 0.0f ? (-kGuard - c) / s : -1.0f, hi = s != 0.0f ? (size[i] + kGuard - c) / s : 1.0f;
         if (lo > hi) {
             const float t = lo;
             lo = hi, hi = t;
         }
-        lim[2 * i] = fm::max(lo, -1.0f), lim[2 * i + 1] = fm::min(hi, 1.0f);
+        // A view volume beyond the range shrinks to the nearer bound, so that degenerate vertices stay within it too
+        lim[2 * i] = fm::max(lo, fm::min(hi, -1.0f)), lim[2 * i + 1] = fm::min(hi, fm::max(lo, 1.0f));
     }
     // two steps, one can round to the same stored value
     zunit = st->zs.fmt == abi::PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f;

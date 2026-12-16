@@ -1474,7 +1474,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
         if (words < 6 || !floats(1, 5, v)) return abi::kErrInval;
         for (float f : v)
             if (f < 0.0f) return abi::kErrInval;
-        ff.point_min = v[0], ff.point_max = v[1];
+        ff.point_max = clampf(v[1], 0.0f, pipe::kMaxPointSize), ff.point_min = clampf(v[0], 0.0f, ff.point_max); // the maximum wins
         for (uint32_t i = 0; i < 3; ++i) ff.point_atten[i] = v[2 + i];
         return 0;
     }
@@ -1627,7 +1627,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         r.poly_front = static_cast<abi::PipePolyMode>(arg(3)), r.poly_back = static_cast<abi::PipePolyMode>(arg(4));
         r.offset_factor = finite(argf(5)) ? argf(5) : 0.0f, r.offset_units = finite(argf(6)) ? argf(6) : 0.0f;
         r.offset_clamp = finite(argf(7)) ? argf(7) : 0.0f;
-        r.point_size = clampf(argf(8), 0.125f, 2048.0f), r.line_width = clampf(argf(9), 0.125f, 64.0f);
+        r.point_size = clampf(argf(8), 0.125f, pipe::kMaxPointSize), r.line_width = clampf(argf(9), 0.125f, pipe::kMaxLineWidth);
         r.clip_mask = arg(10) & 0xff;
         r.coord_row = need(12) && arg(11) <= 1u << 16 ? arg(11) : abi::kPipeNone;
         st.dirty |= pipe::kDirtyRaster;

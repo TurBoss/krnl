@@ -330,7 +330,7 @@ enum class GpuCmdOp : uint16_t {
                                   //  object space for kObjectLinear, eye space for kEyeLinear]
     kPipeSetFragment    = 0x022B, // [hdr, flags (kPipeFrag*), fog mode (PipeFog), fog r, g, b, density, start, end,
                                   //  alpha func (PipeCompare), alpha ref]
-    kPipeSetPoint       = 0x022C, // [hdr, size min, size max, attenuation constant, linear, quadratic]
+    kPipeSetPoint       = 0x022C, // [hdr, size min, size max (wins when smaller), attenuation constant, linear, quadratic]
     // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
     // kPipeSetSampler addresses the compute shader. Commands run in order: a dispatch's writes are visible to
     // every later command.
