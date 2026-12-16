@@ -315,6 +315,22 @@ bool Front::texel_ptr(const In& in) {
     return ok();
 }
 
+// OpImageQuerySize of storage images and texel buffers: the bound view size, which libvk keeps in the sizes cbuf
+bool Front::image_size_cs(const In& in) {
+    uint8_t unit;
+    const Type* it;
+    if (!img_unit(res_[id(in[3]).a], false, unit, it)) return false;
+    const Type* rt = ty(in[1]);
+    if (!rt || rt->scalar != kTInt || rt->slots != 1) return fail("bad image size query");
+    uint32_t& so = imgs_[unit].info.size_offset;
+    if (so == kNoBinding) {
+        nsizes_ = (nsizes_ + 3) & ~3u;
+        so = nsizes_ * 4, nsizes_ += 4;
+    }
+    set_src(in[2], in[1], csrc(kSizesBuf, so / 16));
+    return ok();
+}
+
 // OpImageRead / OpImageWrite of storage images and storage texel buffers
 bool Front::image_cs(const In& in) {
     const bool wr = in.op == OpImageWrite;
