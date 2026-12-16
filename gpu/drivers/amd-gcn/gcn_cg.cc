@@ -2992,9 +2992,25 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             if (in.sem != S::Sem::kGeneric || in.index >= 16u) return false;
             out_meta.attrib_mask |= 1u << in.index;
             const Opd vb = g.smrd(kSmLoad4, R(g.r_vtab), in.index * 16u, 4);
+            // instance divisor {enabled, m, s1, s2} after the V#s: base_instance + INSTANCE_ID / divisor as
+            // (t + ((n - t) >> s1)) >> s2 with t = mulhi(m, n) (Granlund-Montgomery), else VERTEX_ID
+            const Opd dv = g.smrd(kSmLoad4, R(g.r_vtab), kGcnVtxDivOff + in.index * 16u, 4);
             g.wait_lgkm();
+            out_meta.uses_instance_id = true;
+            if (iid == kNone) iid = g.fixed(Rc::kV, 3);
+            hw_vgprs = 4;
+            const Opd t = g.tv(), u = g.tv(), u1 = g.tv(), u2 = g.tv(), q = g.tv(), ii = g.tv(), idx = g.tv();
+            const Opd on = R(g.vreg(Rc::kS, 2, 2));
+            g.valu(VOp::kMulHiU, t, R(dv.v, 1), R(iid));
+            g.valu(VOp::kSubI, u, R(iid), t);
+            g.valu(VOp::kLshrrev, u1, R(dv.v, 2), u);
+            g.valu(VOp::kAddI, u2, u1, t);
+            g.valu(VOp::kLshrrev, q, R(dv.v, 3), u2);
+            g.valu(VOp::kAddI, ii, R(g.r_base_inst), q);
+            g.valu(VOp::kCmpGtU, on, R(dv.v, 0), g.vgpr(H(kInl0)));
+            g.valu(VOp::kCndmask, idx, R(vid), ii, on);
             const Opd v = R(g.vreg(Rc::kV, 4, 1));
-            g.mubuf(kBufLoadFmt4, v, R(vid), vb, H(kInl0), 0, kFIdxen); // BUFFER_LOAD_FORMAT_XYZW by VERTEX_ID
+            g.mubuf(kBufLoadFmt4, v, idx, vb, H(kInl0), 0, kFIdxen); // BUFFER_LOAD_FORMAT_XYZW by vertex index
             g.wait_vm();
             for (uint8_t c = 0; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), R(v.v, c));
         }

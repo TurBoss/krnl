@@ -846,7 +846,6 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if (!map_vtx_fmt(st.attrib[i].fmt).valid) return no(d, "vertex attribute format", pipe_ev(st.attrib[i].fmt));
         const uint32_t slot = st.attrib[i].slot;
         if (slot >= P::kMaxVertexBuffers) return no(d, "vertex buffer slot", slot);
-        if (st.vb[slot].divisor != 0u) return no(d, "instanced vertex attributes");
     }
 
     return tex_stage_ok(d, st, 0u, vs) && tex_stage_ok(d, st, 1u, fs);
@@ -1084,8 +1083,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
     // 1. Build VS Vertex Buffer V# descriptor table (16 x 4 dwords)
     volatile uint32_t* vtab = nullptr;
-    const uint64_t vtab_mc = gcn_alloc_vb(d, 16u * 4u * 4u, &vtab);
-    for (uint32_t i = 0u; i < 64u; ++i) vtab[i] = 0u;
+    const uint64_t vtab_mc = gcn_alloc_vb(d, kGcnVtxTabBytes, &vtab);
+    for (uint32_t i = 0u; i < kGcnVtxTabBytes / 4u; ++i) vtab[i] = 0u;
 
     bool loc_bound[16]{};
     for (uint32_t i = 0u; i < st.nattrib; ++i) {
@@ -1103,6 +1102,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         const uint32_t num_rec = static_cast<uint32_t>(avail > 0xFFFFFFFFu ? 0xFFFFFFFFu : avail);
         write_vsharp(vtab + a.location * 4u, mc, vb.stride, num_rec, vf.data_fmt, vf.num_fmt, vf.swz);
+        if (vb.divisor) {
+            uint32_t dv[4];
+            gcn_vtx_divisor(vb.divisor, dv);
+            for (uint32_t k = 0u; k < 4u; ++k) vtab[(kGcnVtxDivOff / 4u) + a.location * 4u + k] = abi::cpu_to_le32(dv[k]);
+        }
         loc_bound[a.location] = true;
     }
     for (uint32_t loc = 0u; loc < 16u; ++loc) {

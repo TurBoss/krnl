@@ -573,6 +573,17 @@ constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnPipeShader;
+// VS vertex table: 16 V#s, then per location the instance divisor {enabled, m, s1, s2} (gcn_vtx_divisor)
+constexpr uint32_t  kGcnVtxDivOff               = 16u * 16u;
+constexpr uint32_t  kGcnVtxTabBytes             = 2u * 16u * 16u;
+// n / d = (t + ((n - t) >> s1)) >> s2, t = mulhi(m, n), for every 32-bit n and d >= 1
+inline void gcn_vtx_divisor(uint32_t d, uint32_t out[4]) {
+    uint32_t l = 0u;
+    while (l < 32u && (uint64_t{1} << l) < d) ++l;
+    out[0] = 1u;
+    out[1] = static_cast<uint32_t>((uint64_t{1} << 32) * ((uint64_t{1} << l) - d) / d + 1u);
+    out[2] = l ? 1u : 0u, out[3] = l ? l - 1u : 0u;
+}
 // A query interval's VRAM slot and the EOP fence value that completes it
 struct GcnQSlot {
     uint64_t off = 0;
