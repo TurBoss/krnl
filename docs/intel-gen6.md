@@ -7,7 +7,7 @@ share the GTT format, ring buffer submission, the blitter and vec4 vertex shader
 |---|---|---|
 | Haswell GT1 to GT3, ULT, ULX | 75 | 2D and display, tested on `8086:0a26` (HD 5000) |
 | Ivy Bridge, Bay Trail | 70 | no PCI IDs yet: the display differs |
-| Sandy Bridge GT2, desktop and mobile | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 and `8086:0116` (MacBook Air 2011) at 1366×768 |
+| Sandy Bridge GT2, desktop and mobile | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 and `8086:0116` (MacBook Air 2011) at 1366×768; 3D tested on `8086:0116` with `glsuite` and `gltest` |
 
 Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`).
 
