@@ -1784,6 +1784,160 @@ struct T3DPRIMITIVE {
     }
 };
 
+// instruction MEDIA_VFE_STATE (gen60.xml)
+struct MEDIA_VFE_STATE {
+    static constexpr uint32_t kLength = 8;
+    static constexpr uint32_t kBias = 2;
+    static constexpr uint32_t Preemptonly_PRT = 0;
+    static constexpr uint32_t MaintainingOpenGatewayForwardMsgCloseGatewayprotocollegacymode = 0;
+    static constexpr uint32_t BypassingOpenGatewayCloseGatewayprotocol = 1;
+    static constexpr uint32_t Maintainingtheexistingtimestampstate = 0;
+    static constexpr uint32_t Resettingrelativetimerandlatchingtheglobaltimestamp = 1;
+    static constexpr uint32_t StallingScoreboard = 0;
+    static constexpr uint32_t Scoreboarddisabled = 0;
+    static constexpr uint32_t Scoreboardenabled = 1;
+    uint32_t DWordLength = 6;
+    uint32_t SubOpcode = 0;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t PerThreadScratchSpace = 0;
+    uint64_t ScratchSpaceBasePointer = 0;
+    uint32_t FastPreempt = 0;
+    uint32_t BypassGatewayControl = 0;
+    uint32_t ResetGatewayTimer = 0;
+    uint32_t NumberofURBEntries = 0;
+    uint32_t MaximumNumberofThreads = 0;
+    uint32_t CURBEAllocationSize = 0;
+    uint32_t URBEntryAllocationSize = 0;
+    uint32_t ScoreboardMask = 0;
+    uint32_t ScoreboardType = 0;
+    uint32_t ScoreboardEnable = 0;
+    int32_t Scoreboard0DeltaX = 0;
+    int32_t Scoreboard0DeltaY = 0;
+    int32_t Scoreboard1DeltaX = 0;
+    int32_t Scoreboard1DeltaY = 0;
+    int32_t Scoreboard2DeltaX = 0;
+    int32_t Scoreboard2DeltaY = 0;
+    int32_t Scoreboard3DeltaX = 0;
+    int32_t Scoreboard3DeltaY = 0;
+    int32_t Scoreboard4DeltaX = 0;
+    int32_t Scoreboard4DeltaY = 0;
+    int32_t Scoreboard5DeltaX = 0;
+    int32_t Scoreboard5DeltaY = 0;
+    int32_t Scoreboard6DeltaX = 0;
+    int32_t Scoreboard6DeltaY = 0;
+    int32_t Scoreboard7DeltaX = 0;
+    int32_t Scoreboard7DeltaY = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(PerThreadScratchSpace, 0, 3));
+        dw[1] |= uint32_t(detail::a(ScratchSpaceBasePointer, 10, 31));
+        dw[2] |= uint32_t(detail::u(FastPreempt, 5, 5));
+        dw[2] |= uint32_t(detail::u(BypassGatewayControl, 6, 6));
+        dw[2] |= uint32_t(detail::u(ResetGatewayTimer, 7, 7));
+        dw[2] |= uint32_t(detail::u(NumberofURBEntries, 8, 15));
+        dw[2] |= uint32_t(detail::u(MaximumNumberofThreads, 16, 31));
+        dw[4] |= uint32_t(detail::u(CURBEAllocationSize, 0, 15));
+        dw[4] |= uint32_t(detail::u(URBEntryAllocationSize, 16, 31));
+        dw[5] |= uint32_t(detail::u(ScoreboardMask, 0, 7));
+        dw[5] |= uint32_t(detail::u(ScoreboardType, 30, 30));
+        dw[5] |= uint32_t(detail::u(ScoreboardEnable, 31, 31));
+        dw[6] |= uint32_t(detail::i(Scoreboard0DeltaX, 0, 3));
+        dw[6] |= uint32_t(detail::i(Scoreboard0DeltaY, 4, 7));
+        dw[6] |= uint32_t(detail::i(Scoreboard1DeltaX, 8, 11));
+        dw[6] |= uint32_t(detail::i(Scoreboard1DeltaY, 12, 15));
+        dw[6] |= uint32_t(detail::i(Scoreboard2DeltaX, 16, 19));
+        dw[6] |= uint32_t(detail::i(Scoreboard2DeltaY, 20, 23));
+        dw[6] |= uint32_t(detail::i(Scoreboard3DeltaX, 24, 27));
+        dw[6] |= uint32_t(detail::i(Scoreboard3DeltaY, 28, 31));
+        dw[7] |= uint32_t(detail::i(Scoreboard4DeltaX, 0, 3));
+        dw[7] |= uint32_t(detail::i(Scoreboard4DeltaY, 4, 7));
+        dw[7] |= uint32_t(detail::i(Scoreboard5DeltaX, 8, 11));
+        dw[7] |= uint32_t(detail::i(Scoreboard5DeltaY, 12, 15));
+        dw[7] |= uint32_t(detail::i(Scoreboard6DeltaX, 16, 19));
+        dw[7] |= uint32_t(detail::i(Scoreboard6DeltaY, 20, 23));
+        dw[7] |= uint32_t(detail::i(Scoreboard7DeltaX, 24, 27));
+        dw[7] |= uint32_t(detail::i(Scoreboard7DeltaY, 28, 31));
+    }
+};
+
+// instruction MEDIA_CURBE_LOAD (gen60.xml)
+struct MEDIA_CURBE_LOAD {
+    static constexpr uint32_t kLength = 4;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 2;
+    uint32_t SubOpcode = 1;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t CURBETotalDataLength = 0;
+    uint32_t CURBEDataStartAddress = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[2] |= uint32_t(detail::u(CURBETotalDataLength, 0, 16));
+        dw[3] |= uint32_t(detail::u(CURBEDataStartAddress, 0, 31));
+    }
+};
+
+// instruction MEDIA_INTERFACE_DESCRIPTOR_LOAD (gen60.xml)
+struct MEDIA_INTERFACE_DESCRIPTOR_LOAD {
+    static constexpr uint32_t kLength = 4;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 2;
+    uint32_t SubOpcode = 2;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t InterfaceDescriptorTotalLength = 0;
+    uint64_t InterfaceDescriptorDataStartAddress = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[2] |= uint32_t(detail::u(InterfaceDescriptorTotalLength, 0, 16));
+        dw[3] |= uint32_t(detail::a(InterfaceDescriptorDataStartAddress, 0, 31));
+    }
+};
+
+// instruction MEDIA_STATE_FLUSH (gen60.xml)
+struct MEDIA_STATE_FLUSH {
+    static constexpr uint32_t kLength = 2;
+    static constexpr uint32_t kBias = 2;
+    static constexpr uint32_t NotWaiting = 0;
+    static constexpr uint32_t Waiting = 1;
+    uint32_t DWordLength = 0;
+    uint32_t SubOpcode = 4;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t BarrierMask = 0;
+    uint32_t ThreadCountWaterMark = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(BarrierMask, 0, 15));
+        dw[1] |= uint32_t(detail::u(ThreadCountWaterMark, 16, 23));
+    }
+};
+
 // struct RENDER_SURFACE_STATE (gen60.xml)
 struct RENDER_SURFACE_STATE {
     static constexpr uint32_t kLength = 6;
@@ -2176,6 +2330,55 @@ struct COLOR_CALC_STATE {
     }
 };
 
+// struct INTERFACE_DESCRIPTOR_DATA (gen60.xml)
+struct INTERFACE_DESCRIPTOR_DATA {
+    static constexpr uint32_t kLength = 8;
+    static constexpr uint32_t IEEE754 = 0;
+    static constexpr uint32_t Alternate = 1;
+    static constexpr uint32_t NormalPriority = 0;
+    static constexpr uint32_t HighPriority = 1;
+    static constexpr uint32_t Nosamplersused = 0;
+    static constexpr uint32_t Between1and4samplersused = 1;
+    static constexpr uint32_t Between5and8samplersused = 2;
+    static constexpr uint32_t Between9and12samplersused = 3;
+    static constexpr uint32_t Between13and16samplersused = 4;
+    uint64_t KernelStartPointer = 0;
+    bool SoftwareExceptionEnable = false;
+    bool MaskStackExceptionEnable = false;
+    bool IllegalOpcodeExceptionEnable = false;
+    uint32_t FloatingPointMode = 0;
+    uint32_t ThreadPriority = 0;
+    bool SingleProgramFlow = false;
+    uint32_t SamplerCount = 0;
+    uint64_t SamplerStatePointer = 0;
+    uint32_t BindingTableEntryCount = 0;
+    uint64_t BindingTablePointer = 0;
+    uint32_t ConstantURBEntryReadOffset = 0;
+    uint32_t ConstantURBEntryReadLength = 0;
+    uint32_t BarrierID = 0;
+    uint32_t BarrierReturnByte = 0;
+    uint32_t BarrierReturnGRFOffset = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::a(KernelStartPointer, 6, 31));
+        dw[1] |= uint32_t(detail::u(SoftwareExceptionEnable, 7, 7));
+        dw[1] |= uint32_t(detail::u(MaskStackExceptionEnable, 11, 11));
+        dw[1] |= uint32_t(detail::u(IllegalOpcodeExceptionEnable, 13, 13));
+        dw[1] |= uint32_t(detail::u(FloatingPointMode, 16, 16));
+        dw[1] |= uint32_t(detail::u(ThreadPriority, 17, 17));
+        dw[1] |= uint32_t(detail::u(SingleProgramFlow, 18, 18));
+        dw[2] |= uint32_t(detail::u(SamplerCount, 2, 4));
+        dw[2] |= uint32_t(detail::a(SamplerStatePointer, 5, 31));
+        dw[3] |= uint32_t(detail::u(BindingTableEntryCount, 0, 4));
+        dw[3] |= uint32_t(detail::a(BindingTablePointer, 5, 31));
+        dw[4] |= uint32_t(detail::u(ConstantURBEntryReadOffset, 0, 15));
+        dw[4] |= uint32_t(detail::u(ConstantURBEntryReadLength, 16, 31));
+        dw[5] |= uint32_t(detail::u(BarrierID, 0, 3));
+        dw[5] |= uint32_t(detail::u(BarrierReturnByte, 8, 15));
+        dw[5] |= uint32_t(detail::u(BarrierReturnGRFOffset, 24, 31));
+    }
+};
+
 // register INSTPM (gen60.xml)
 struct INSTPM {
     static constexpr uint32_t kLength = 1;
@@ -2426,6 +2629,76 @@ struct CLIP_VIEWPORT {
         dw[1] |= uint32_t(detail::f(XMaxClipGuardband, 0));
         dw[2] |= uint32_t(detail::f(YMinClipGuardband, 0));
         dw[3] |= uint32_t(detail::f(YMaxClipGuardband, 0));
+    }
+};
+
+// instruction MEDIA_GATEWAY_STATE (gen60.xml)
+struct MEDIA_GATEWAY_STATE {
+    static constexpr uint32_t kLength = 2;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 0;
+    uint32_t SubOpcode = 3;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t BarrierThreadCount = 0;
+    uint32_t BarrierByte = 0;
+    uint32_t BarrierID = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(BarrierThreadCount, 0, 7));
+        dw[1] |= uint32_t(detail::u(BarrierByte, 8, 15));
+        dw[1] |= uint32_t(detail::u(BarrierID, 16, 23));
+    }
+};
+
+// instruction MEDIA_OBJECT (gen60.xml)
+struct MEDIA_OBJECT {
+    static constexpr uint32_t kLength = 6;
+    static constexpr uint32_t kBias = 2;
+    static constexpr uint32_t Notusingscoreboard = 0;
+    static constexpr uint32_t Usingscoreboard = 1;
+    static constexpr uint32_t Nothreadsynchronization = 0;
+    static constexpr uint32_t Threaddispatchissynchronizedbythespawnrootthreadmessage = 1;
+    uint32_t DWordLength = 4;
+    uint32_t MediaCommandSubOpcode = 0;
+    uint32_t MediaCommandOpcode = 1;
+    uint32_t MediaCommandPipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t InterfaceDescriptorOffset = 0;
+    uint32_t IndirectDataLength = 0;
+    uint32_t UseScoreboard = 0;
+    uint32_t ThreadSynchronization = 0;
+    bool ChildrenPresent = false;
+    uint64_t IndirectDataStartAddress = 0;
+    uint32_t ScoreboardX = 0;
+    uint32_t ScoredboardY = 0;
+    uint32_t ScoreboardMask = 0;
+    uint32_t ScoreboardColor = 0;
+    // variable length: 32-bit elements from dword 6 bit 0, appended by the caller:
+    //   Inline Data (bits 0..31, uint)
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(MediaCommandSubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(MediaCommandPipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(InterfaceDescriptorOffset, 0, 4));
+        dw[2] |= uint32_t(detail::u(IndirectDataLength, 0, 16));
+        dw[2] |= uint32_t(detail::u(UseScoreboard, 21, 21));
+        dw[2] |= uint32_t(detail::u(ThreadSynchronization, 24, 24));
+        dw[2] |= uint32_t(detail::u(ChildrenPresent, 31, 31));
+        dw[3] |= uint32_t(detail::a(IndirectDataStartAddress, 0, 31));
+        dw[4] |= uint32_t(detail::u(ScoreboardX, 0, 8));
+        dw[4] |= uint32_t(detail::u(ScoredboardY, 16, 24));
+        dw[5] |= uint32_t(detail::u(ScoreboardMask, 0, 7));
+        dw[5] |= uint32_t(detail::u(ScoreboardColor, 16, 19));
     }
 };
 
