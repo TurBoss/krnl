@@ -7862,8 +7862,8 @@ int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return any ? abi::kErrTimedOut : abi::kErrNoEnt;
     }
     if (!waiting) {
-        t->sleep_until = sqe.aux[0] != 0 ? time_after_ms(static_cast<uint32_t>(sqe.aux[0])) : 0;
-        t->sleep_op = sqe.opcode;
+        t->sleep_until = 0;
+        if (sqe.aux[0] != 0) arm_sleep(*t, sqe.opcode, static_cast<uint32_t>(sqe.aux[0]));
     }
     if (t->sleep_until != 0) note_sleep(*t);
     t->wait_on(WaitOn::kDebug, t->pid);
