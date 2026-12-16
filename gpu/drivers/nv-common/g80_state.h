@@ -155,11 +155,6 @@ inline uint64_t step_32_32(uint32_t src, uint32_t dst, bool mirror) {
     return mirror ? 0 - v : v;
 }
 
-// Source origin of a blit axis in 32.32: the first texel read, the far edge's texel when mirrored.
-inline uint64_t origin_32_32(uint32_t s, uint32_t n, bool mirror) {
-    return uint64_t{mirror ? s + n - 1 : s} << 32;
-}
-
 // Formats the 2D engine copies only unconverted (NV50_ENG2D_NOCONVERT_FORMATS).
 inline bool noconv_2d(uint32_t f) { return f == 0xe5 || f == 0xee || f == 0xef || f == 0xf2 || f == 0xf3 || f == 0xf4 || f == 0xf7; }
 

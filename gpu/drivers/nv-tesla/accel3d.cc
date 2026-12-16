@@ -1814,8 +1814,8 @@ bool hw_tex_copy(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t 
     return true;
 }
 
-// Half-size mip level: a bilinear blit with centre origin. 2:1 averages each 2x2 block; odd (NPOT) sizes
-// scale by w / floor(w / 2) in 32.32 fixed point.
+// Half-size mip level: a bilinear blit with centre origin. Positions address texel centres (pipe.cc blit_axis):
+// pixel i reads at step * i + step / 2 - 0.5, so 2:1 averages each 2x2 block; NPOT steps are 32.32 fixed point.
 bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h, uint8_t tex_fmt) {
     Device& d = dev(self);
     uint32_t fmt, bpp;
@@ -1836,8 +1836,10 @@ bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k2d, 0x088c, 0x10); // BLIT_CONTROL: bilinear, centre origin
     const uint64_t du = nv::g80::step_32_32(w, dw, false), dv_dy = nv::g80::step_32_32(h, dh, false);
+    const uint64_t ox = (du >> 1) - (1ull << 31), oy = (dv_dy >> 1) - (1ull << 31);
     pb.mthd(k2d, 0x08b0, 0, 0, dw, dh, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32),
-            static_cast<uint32_t>(dv_dy), static_cast<uint32_t>(dv_dy >> 32), 0, 0, 0, 0);
+            static_cast<uint32_t>(dv_dy), static_cast<uint32_t>(dv_dy >> 32), static_cast<uint32_t>(ox),
+            static_cast<uint32_t>(ox >> 32), static_cast<uint32_t>(oy), static_cast<uint32_t>(oy >> 32));
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k3d, mSerialize, 0);
     return true;
