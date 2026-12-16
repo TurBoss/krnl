@@ -302,7 +302,7 @@ inline constexpr uint32_t kSurf2dWords = 11;
 // Unscaled rectangle of src at (sx, sy) to (dx, dy) of dst, ordered after earlier and before later 3D work.
 void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
                uint32_t w, uint32_t h);
-inline constexpr uint32_t kCopyWords = 44;
+inline constexpr uint32_t kCopyWords = 2 + 2 * kSurf2dWords + 2 + 2 + 13 + 2 + 2;
 void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 // Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
