@@ -8,13 +8,19 @@ namespace fb::gen6 {
 
 namespace {
 
-const StateGen& gen(const Device&) { return kState75; }
+const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 
 } // namespace
 
-const HwCaps& hw_caps(const Device&) {
+const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75;
-    return kGen75;
+    // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
+    static constexpr HwCaps kGen60 = {
+        .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10, .max_gather_comps = 1,
+        .geometry = false, .stream_out = false, .cube_arrays = false, .surface_swizzle = false, .copy_consts = false,
+        .any_restart = false, .zs_combined = true, .logic_int = false,
+    };
+    return d.snb() ? kGen60 : kGen75;
 }
 
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) { return gen(d).draw(d, b, s, next, rows); }

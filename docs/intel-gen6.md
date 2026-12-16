@@ -63,6 +63,23 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 3. Shader compiler: `intel-xe/eu` compiles vertex, geometry and fragment shaders for Gfx7.5 (tested on the host).
    [intel-xe.md](intel-xe.md), "Gfx7.5 programs", lists the state they need.
 
+## 3D on Sandy Bridge (`render_state60.cc`)
+
+`render_gen.cc` holds the limits of each generation (`HwCaps`) and calls the state packets through a `StateGen` table.
+What differs from Gen7.5:
+
+- Depth and stencil share one Y-tiled buffer, `D24_UNORM_S8_UINT` or `D32_FLOAT_S8X24_UINT`, with the same texels as the
+  linear surface. A separate stencil buffer forces the hierarchical depth buffer on, which would need its own memory
+  and resolves, and neither has a layout for array layers. The price is no hierarchical depth test.
+- Surfaces have no channel selects and the command streamer cannot copy constants from memory. Both go into the
+  shader variant: `CgOptions::tex_swizzle` and `pull_bufs`.
+- Primitive restart works with an index of all ones and with points, lines, triangles and strips. Logic operations
+  need UNORM targets. Other draws are declined with the reason.
+- Textures use `VALIGN_2`, compressed ones, depth and layered targets `VALIGN_4`. Array layers are always `h0 + h1 + 11 *
+  valign` rows apart.
+- Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
+- No geometry shaders, stream output or multisampling yet.
+
 ## Testing without a reboot
 
 `echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. The new one stops the rings first.

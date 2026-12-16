@@ -75,7 +75,6 @@ void render_start(Device& d) {
         add(d, " rcs failed: ");
         return add(d, d.status);
     }
-    if (!d.hsw()) return add(d, " rcs");
     if (!render_init(d) || !rect_init(d)) {
         add(d, " rcs 3d failed: ");
         return add(d, d.status);
