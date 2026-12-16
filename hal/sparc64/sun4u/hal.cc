@@ -6,13 +6,15 @@
 #include "abi/endian.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/ieee1275.h"
+#include "../../common/rtc.h"
+#include "../../common/soft_page_table.h"
 
 extern "C" {
 extern char _trap_stack_top[];
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
 
-// Physical address of the loaded address space's TTE table (512 x 8 KiB pages), read
-// by hal_immu_miss / hal_dmmu_miss in trap.S via ASI 0x14; 0 when none is loaded.
+// Physical address of the root page table of the loaded address space for the TLB miss handlers in trap.S, or 0.
 uint64_t g_cur_tte;
 }
 
@@ -21,22 +23,24 @@ namespace {
 // QEMU sun4u Sabre PBM PCI I/O window (NS16550A COM1 UART at +0x3F8) and PCI config window.
 constexpr uint64_t kSabrePciCfg = 0x1FE01000000ULL;
 constexpr uint64_t kSabrePciIo  = 0x1FE02000000ULL;
+constexpr uint64_t kSabrePciMem = 0x1FF00000000ULL;
 constexpr uint64_t kUartBase    = kSabrePciIo + 0x3F8ULL;
+constexpr uint64_t kClockBase   = kSabrePciIo + 0x2000ULL + 0x1FF8ULL; // registers of the M48T59 on the EBus
 
 // QEMU sun4u UltraSPARC %tick frequency (~100 MHz).
 constexpr uint64_t kSparcTickHz = 100'000'000ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000000010000000ULL;
 constexpr hal::IrqId kConsoleIrq = 1;
-constexpr size_t   kUserVirtSize = 4u * 1024u * 1024u; // 4 MiB (512 x 8 KiB pages)
+constexpr size_t   kUserVirtSize = 1024u * 1024u * 1024u; // USER_VIRT_SHIFT in trap.S
 constexpr size_t   kPageSize     = 8192u;
-constexpr size_t   kUserMaxPages = kUserVirtSize / kPageSize;
+static_assert(kUserVirtSize / kPageSize <= hal::SoftPageTable::kMaxPages);
 // AspaceIds double as 13-bit MMU contexts; context 0 is the kernel's.
 constexpr uint32_t kMaxContexts  = (1u << 13) - 1;
 
-// Kernel memory is identity-mapped, so a TTE table's address is also its physical address.
+// The entries are TTEs, which the TLB miss handlers load as they are.
 struct AspaceRec {
-    uint64_t* tte;
+    hal::SoftPageTable pt;
 };
 hal::AspaceRegistry<AspaceRec> g_aspaces;
 hal::MemRegion  g_mem_regions[1];
@@ -164,7 +168,23 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
     g_aspaces.init(cb, phys_ptr, kMaxContexts);
 }
 bool irq_enable(hal::IrqId) { return true; }
-uint64_t rtc_read_epoch() { return 0; }
+
+// The M48T59 counts its years from 1968 on Sun machines.
+uint64_t clock_chip_secs() {
+    constexpr uint8_t kRead = 0x40;
+    const uint8_t ctl = phys_io_r8(kClockBase);
+    phys_io_w8(kClockBase, ctl | kRead); // holds the registers
+    uint8_t v[8];
+    for (uint32_t i = 1; i < 8; ++i) v[i] = phys_io_r8(kClockBase + i);
+    phys_io_w8(kClockBase, ctl);
+    const uint32_t sec = hal::bcd_to_bin(v[1] & 0x7Fu), min = hal::bcd_to_bin(v[2] & 0x7Fu), hour = hal::bcd_to_bin(v[3] & 0x3Fu);
+    const uint32_t day = hal::bcd_to_bin(v[5] & 0x3Fu), month = hal::bcd_to_bin(v[6] & 0x1Fu), year = 1968u + hal::bcd_to_bin(v[7]);
+    if (year < 1970u || month < 1u || month > 12u || day < 1u || day > 31u || hour > 23u || min > 59u || sec > 59u) return 0;
+    return hal::ymd_to_epoch(year, month, day, hour, min, sec);
+}
+
+hal::BootClock g_clock;
+uint64_t rtc_read_epoch() { return g_clock.now(clock_chip_secs, timer_now(), static_cast<uint32_t>(kSparcTickHz)); }
 
 void set_primary_ctx(uint64_t ctx) {
     asm volatile("stxa %0, [%1] 0x58; membar #Sync" : : "r"(ctx), "r"(0x08ULL) : "memory");
@@ -185,15 +205,10 @@ void demap_ctx(uint64_t ctx) {
 hal::AspaceId aspace_create() {
     const hal::AspaceId id = g_aspaces.alloc();
     if (id == hal::kInvalidAspace) return id;
-    const hal::PhysAddr pa = g_callbacks && g_callbacks->alloc_pt_page ? g_callbacks->alloc_pt_page() : 0;
-    auto* tte = reinterpret_cast<uint64_t*>(pa ? phys_ptr(pa) : 0);
-    if (!tte) {
-        if (pa && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa);
+    if (!g_aspaces.get(id)->pt.init(g_callbacks, phys_ptr)) {
         g_aspaces.release(id);
         return hal::kInvalidAspace;
     }
-    for (size_t i = 0; i < kUserMaxPages; ++i) tte[i] = 0;
-    g_aspaces.get(id)->tte = tte;
     demap_ctx(id);
     return id;
 }
@@ -201,7 +216,7 @@ hal::AspaceId aspace_create() {
 void aspace_switch(hal::AspaceId aspace) {
     const AspaceRec* r = g_aspaces.get(aspace);
     g_current_aspace = r ? aspace : 0;
-    g_cur_tte = r ? reinterpret_cast<uintptr_t>(r->tte) : 0;
+    g_cur_tte = r ? r->pt.root() : 0;
     set_primary_ctx(g_current_aspace);
 }
 
@@ -210,26 +225,25 @@ void aspace_destroy(hal::AspaceId id) {
     if (!r) return;
     if (g_current_aspace == id) aspace_switch(hal::kInvalidAspace);
     demap_ctx(id);
-    if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(reinterpret_cast<uintptr_t>(r->tte));
+    r->pt.release(g_callbacks, phys_ptr);
     g_aspaces.release(id);
 }
 
-const uint64_t* current_tte() {
-    const AspaceRec* r = g_aspaces.get(g_current_aspace);
-    return r ? r->tte : nullptr;
+constexpr uint64_t kTteValid = 1ULL << 63, kTteWrite = 1ULL << 1, kTtePa = 0x1FFFFFFE000ULL;
+
+// The TTE of a user address, 0 = not mapped.
+uint64_t tte_at(hal::AspaceId aspace, uint64_t va) {
+    const AspaceRec* r = g_aspaces.get(aspace);
+    if (!r || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return 0;
+    return r->pt.get(static_cast<size_t>((va - kUserVirtBase) >> 13), phys_ptr);
 }
 
 // Reports a resident user page from the software TTE table the TLB miss handler loads.
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    const AspaceRec* r = g_aspaces.get(aspace);
-    if (!r) return false;
-    if ((va & 0x1FFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
-    if (pg >= kUserMaxPages) return false;
-    const uint64_t tte = r->tte[pg];
-    if ((tte & (1ULL << 63)) == 0) return false;
-    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(tte & 0x1FFFFFFFE000ULL);
-    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((tte & (1ULL << 1)) ? hal::kMapWrite : 0u);
+    const uint64_t tte = (va & 0x1FFF) == 0 ? tte_at(aspace, va) : 0;
+    if (!tte) return false;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(tte & kTtePa);
+    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((tte & kTteWrite) ? hal::kMapWrite : 0u);
     return true;
 }
 
@@ -237,19 +251,15 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
-    if (pg >= kUserMaxPages) return false;
-
-    if (flags == 0) {
-        r->tte[pg] = 0;
-    } else {
+    uint64_t tte = 0;
+    if (flags != 0) {
         // UltraSPARC 8 KiB TTE: V(63) | PA[40:13] | CV(5) | CP(4) | E(3 for device) | W(1)
-        uint64_t tte = (1ULL << 63) | (pa & ~0x1FFFULL);
+        tte = kTteValid | (pa & kTtePa);
         if ((flags & hal::kMapDevice) != 0) tte |= (1ULL << 3); // Side-effect, non-cacheable
         else                                tte |= (1ULL << 5) | (1ULL << 4); // CV | CP
-        if ((flags & hal::kMapWrite) != 0)  tte |= (1ULL << 1); // W
-        r->tte[pg] = tte;
+        if ((flags & hal::kMapWrite) != 0)  tte |= kTteWrite;
     }
+    if (!r->pt.set(static_cast<size_t>((va - kUserVirtBase) >> 13), tte, g_callbacks, phys_ptr)) return false;
 
     // Demap this page in Primary Context (if active or switch briefly)
     const uint64_t saved = g_current_aspace;
@@ -282,8 +292,6 @@ void phys_zero(hal::PhysAddr dst, size_t len) {
 
 bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
     if (len == 0) return true;
-    const uint64_t* table = current_tte();
-    if (!table) return false;
     if (src_va < kUserVirtBase || src_va >= kUserVirtBase + kUserVirtSize ||
         len > (kUserVirtBase + kUserVirtSize) - src_va) {
         return false;
@@ -292,11 +300,10 @@ bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
     size_t done = 0;
     while (done < len) {
         const uint64_t va = src_va + done;
-        const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
         const size_t off = static_cast<size_t>(va & 0x1FFFULL);
-        const uint64_t tte = table[pg];
-        if ((tte & (1ULL << 63)) == 0) return false;
-        const uint64_t pa = tte & 0x000001FFFFFFE000ULL;
+        const uint64_t tte = tte_at(g_current_aspace, va);
+        if (!tte) return false;
+        const uint64_t pa = tte & kTtePa;
         size_t chunk = kPageSize - off;
         if (chunk > len - done) chunk = len - done;
         const auto* src = reinterpret_cast<const uint8_t*>(pa + off);
@@ -308,8 +315,6 @@ bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
 
 bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     if (len == 0) return true;
-    const uint64_t* table = current_tte();
-    if (!table) return false;
     if (dst_va < kUserVirtBase || dst_va >= kUserVirtBase + kUserVirtSize ||
         len > (kUserVirtBase + kUserVirtSize) - dst_va) {
         return false;
@@ -318,11 +323,10 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     size_t done = 0;
     while (done < len) {
         const uint64_t va = dst_va + done;
-        const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
         const size_t off = static_cast<size_t>(va & 0x1FFFULL);
-        const uint64_t tte = table[pg];
-        if ((tte & ((1ULL << 63) | (1ULL << 1))) != ((1ULL << 63) | (1ULL << 1))) return false; // V | W
-        const uint64_t pa = tte & 0x000001FFFFFFE000ULL;
+        const uint64_t tte = tte_at(g_current_aspace, va);
+        if ((tte & kTteWrite) == 0) return false;
+        const uint64_t pa = tte & kTtePa;
         size_t chunk = kPageSize - off;
         if (chunk > len - done) chunk = len - done;
         auto* dst = reinterpret_cast<uint8_t*>(pa + off);
@@ -332,19 +336,12 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     return true;
 }
 
-bool user_writable(hal::VirtAddr va) {
-    const uint64_t* table = current_tte();
-    if (!table || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    constexpr uint64_t kWant = (1ULL << 63) | (1ULL << 1); // V | W
-    return (table[(va - kUserVirtBase) >> 13] & kWant) == kWant;
-}
+bool user_writable(hal::VirtAddr va) { return (tte_at(g_current_aspace, va) & kTteWrite) != 0; }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx);
     *f = TrapFrame64{};
-    // SPARCv9 ABI: %sp = actual_sp - 2047, with 192-byte frame space below user_sp.
-    const uint64_t aligned_sp = (user_sp - 192u) & ~15ULL;
-    f->o[6]   = aligned_sp - 2047u;
+    f->o[6]   = user_sp - 128u - 2047u; // biased, with the save area of a window below argc, as on Linux
     f->o[0]   = arg0;
     f->tpc    = entry;
     f->tnpc   = entry + 4u;
@@ -373,17 +370,25 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
-    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return 0xFFFFFFFFu;
-    const uint64_t addr = kSabrePciCfg + (static_cast<uint64_t>(slot) << 11) +
+    if (slot >= 32 || func >= 8 || offset >= 0x100u) return 0xFFFFFFFFu;
+    const uint64_t addr = kSabrePciCfg + (static_cast<uint64_t>(bus) << 16) + (static_cast<uint64_t>(slot) << 11) +
                           (static_cast<uint64_t>(func) << 8) + (offset & 0xFCu);
     return phys_io_r32_le(addr);
 }
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
-    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return;
-    const uint64_t addr = kSabrePciCfg + (static_cast<uint64_t>(slot) << 11) +
+    if (slot >= 32 || func >= 8 || offset >= 0x100u) return;
+    const uint64_t addr = kSabrePciCfg + (static_cast<uint64_t>(bus) << 16) + (static_cast<uint64_t>(slot) << 11) +
                           (static_cast<uint64_t>(func) << 8) + (offset & 0xFCu);
     phys_io_w32_le(addr, val);
+}
+
+// The root bus has only the two Simba bridges, the cards are behind them.
+void probe_virtio(hal::PhysAddr* blk_phys, hal::PhysAddr* net_phys) {
+    for (uint8_t func = 0; func < 2; ++func) {
+        const uint8_t bus = static_cast<uint8_t>(pci_read32(0, 1, func, 0x18) >> 8); // secondary bus number
+        if (bus != 0 && bus != 0xFFu) hal::ieee1275::probe_legacy_virtio(pci_read32, pci_write32, bus, kSabrePciIo, blk_phys, net_phys);
+    }
 }
 
 hal::CpuId current_cpu_id() { return 0; }
@@ -568,9 +573,12 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .shutdown = shutdown,
         .reboot = shutdown,
         .aspace_query_page = aspace_query_page,
+        .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
     };
 
+    hal::PhysAddr blk_mmio_phys = 0, net_mmio_phys = 0;
+    probe_virtio(&blk_mmio_phys, &net_mmio_phys);
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = 64,
@@ -591,14 +599,17 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .console_irq = kConsoleIrq,
         .reserved_pad = 0,
         .console_phys = kUartBase,
-        .blk_mmio_phys = 0,
-        .net_mmio_phys = 0,
+        .blk_mmio_phys = blk_mmio_phys,
+        .net_mmio_phys = net_mmio_phys,
         .blk_io_port = 0,
         .net_io_port = 0,
         .blk_irq = 0,
         .net_irq = 0,
         .arch_name = "sparc64",
         .platform_name = "sun4u",
+        .pci_io_phys = kSabrePciIo,
+        .pci_mem_phys = kSabrePciMem,
+        .call_frame = 48, // the six register arguments, above the save area of task_init_context
     };
 
     kern_main(ops, boot);

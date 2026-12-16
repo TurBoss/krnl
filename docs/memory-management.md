@@ -110,7 +110,7 @@ User space (`user/common/shm_map.h`, included by `ring_client.h`):
 `abi::kMaxShmObjects`, `usr::kShmStride`, `usr::kClientShmVa` and every
 per-server SHM base address are gone. Fixed VAs remain only for non-SHM
 mappings: `kDmaAlloc` buffers and MMIO windows in drivers. On the 4 MiB
-windows some of them lie above `mmap_base`, so they must be set up at driver
+window of mips64 some of them lie above `mmap_base`, so they must be set up at driver
 start, before kernel-chosen mappings can grow into them.
 
 ## Page faults and demand-zero memory
@@ -160,7 +160,7 @@ of memory surfaces at the first touch (the task is killed), not as
 |---|---|---|
 | task slots: usable RAM / 128 KiB, 64 to 4194303 | `kern/main.cc` `init_limits()` | process and thread count |
 | user window 1 GiB on x86_64, aarch64, riscv64 | each `hal.cc` | `user_vsize`: one process cannot use more, whatever the RAM |
-| user window 4 MiB on ppc, mips64, sparc64 | each `hal.cc` | `user_vsize` |
+| user window 4 MiB on mips64 | each `hal.cc` | `user_vsize` |
 | page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |
 | contiguous metadata arrays | `Vec`, `PageArray` | large VMA lists or owned lists need physically contiguous pages |
@@ -205,7 +205,7 @@ of memory surfaces at the first touch (the task is killed), not as
   requires the holes to be refilled in address order. It also covers a hole
   punch (VMA split), partial protect, fixed-address refill and remap growth,
   80 live SHM objects at explicit VAs plus a 32-page object, 256
-  (sparc64: 208) SHM objects at kernel-chosen VAs (every 8th guarded) with
+  SHM objects at kernel-chosen VAs (every 8th guarded) with
   ids above 200, verified through tmpfs-srv's client window and a forked
   child's own kernel-chosen mappings, and 16 spawn/exit plus
   fork/exit cycles. A killed child and a faulting child, each holding up to 2 MiB,
