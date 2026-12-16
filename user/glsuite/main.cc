@@ -1553,6 +1553,46 @@ extern "C" int main(int argc, char** argv) {
             check("incomplete_texture", ok && glGetError() == GL_NO_ERROR);
         }
 
+        {
+            // Linear filtering next to a cube edge: per face, it clamps to the face's edge texels (the +X colour);
+            // with GL_TEXTURE_CUBE_MAP_SEAMLESS it blends with the +Y face across the edge
+            static const uint8_t col[6][3] = {{255, 0, 0}, {0, 255, 255}, {0, 255, 0}, {255, 0, 255}, {0, 0, 255}, {255, 255, 0}};
+            static const char* const src = "uniform samplerCube s; void main() { gl_FragColor = textureCube(s, vec3(1.0, 0.995, 0.3)); }\n";
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, tex);
+            for (int f = 0; f < 6; ++f) {
+                uint8_t texel[2 * 2 * 4];
+                for (int i = 0; i < 4; ++i) texel[i * 4] = col[f][0], texel[i * 4 + 1] = col[f][1], texel[i * 4 + 2] = col[f][2], texel[i * 4 + 3] = 255;
+                glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+            }
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &src, nullptr), glCompileShader(fs), glAttachShader(p, fs), glLinkProgram(p);
+            const bool seamless = ext && strstr(ext, "GL_ARB_seamless_cube_map");
+            uint8_t px[2][4] = {};
+            for (int i = 0; i < (seamless ? 2 : 1); ++i) {
+                if (seamless) i ? glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS) : glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glUseProgram(p);
+                glBegin(GL_QUADS);
+                for (int k = 0; k < 4; ++k) glVertex2f(quad[2 * k] + 100, quad[2 * k + 1] + 100);
+                glEnd();
+                glUseProgram(0);
+                glReadPixels(110, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[i]);
+                printf("[glsuite] cube edge, seamless %d: %u,%u,%u\n", i, px[i][0], px[i][1], px[i][2]);
+            }
+            if (seamless) glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+            glDeleteProgram(p), glDeleteShader(fs), glDeleteTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+            // without the extension the driver decides (pipe drivers without kPipeFeatCubeFaces filter seamlessly)
+            check("cube_edge", glGetError() == GL_NO_ERROR && (!seamless || near_rgb(px[0], 255, 0, 0, 2)));
+            if (seamless) check("cube_edge_seamless", px[1][0] > 64 && px[1][1] > 64 && px[1][2] < 8);
+        }
+
         if (ext && strstr(ext, "GL_ARB_copy_buffer")) {
             GLuint buf[2] = {};
             const GLubyte src[8] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -1933,7 +1973,10 @@ extern "C" int main(int argc, char** argv) {
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex[zs]);
                     glUseProgram(p);
-                    glUniform1i(glGetUniformLocation(p, "n"), n);
+                    GLint got = 0; // may be more than requested
+                    glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_SAMPLES, &got);
+                    ok = got >= n && ok;
+                    glUniform1i(glGetUniformLocation(p, "n"), got);
                     glRecti(0, 0, 64, 64);
                     glUseProgram(0);
                     static uint8_t a[64 * 64 * 4], b[64 * 64 * 4];

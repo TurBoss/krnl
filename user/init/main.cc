@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "../common/read_all.h"
 #include "../common/ring_client.h"
 
 namespace {
@@ -83,35 +84,22 @@ int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint
     return usr::ring_call(ring, sq);
 }
 
-int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t fallback) {
-    const int32_t pfd = open_retry(ring, "/proc/ps", abi::kOpenRead, 200);
-    if (pfd < 0) return fallback;
-    char buf[256]{};
-    const int32_t n = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pfd),
-                                                          reinterpret_cast<uintptr_t>(buf),
-                                                          static_cast<uint32_t>(sizeof(buf) - 1), 0, 2),
-                                      200);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 28));
-    if (n <= 0) return fallback;
-    buf[n] = '\0';
-    // Format: "#<id> <name> <state> ..."
-    int32_t found = fallback;
-    for (int32_t i = 0; i < n; ++i) {
-        if (buf[i] != '#') continue;
-        ++i;
+// The known task in /proc/ps ("#<id> <name> <state> ..."), or one of that name, which has not exited; otherwise -1.
+// A program from a file has another name there.
+int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t known) {
+    usr::Vec<char> ps;
+    if (!usr::read_all(ring, "/proc/ps", ps)) return known;
+    int32_t found = -1;
+    for (const char* p = ps.data(); *p;) {
+        if (*p++ != '#') continue;
         int32_t id = 0;
-        while (i < n && buf[i] >= '0' && buf[i] <= '9') {
-            id = id * 10 + (buf[i++] - '0');
-        }
-        while (i < n && buf[i] == ' ') ++i;
-        size_t j = 0;
-        while (name[j] != '\0' && i + static_cast<int32_t>(j) < n && buf[i + static_cast<int32_t>(j)] == name[j]) {
-            ++j;
-        }
-        if (name[j] == '\0' && i + static_cast<int32_t>(j) < n && buf[i + static_cast<int32_t>(j)] == ' ') {
-            const char st = (i + static_cast<int32_t>(j) + 1 < n) ? buf[i + static_cast<int32_t>(j) + 1] : 'Z';
-            if (st != 'Z') found = id;
-        }
+        while (*p >= '0' && *p <= '9') id = id * 10 + (*p++ - '0');
+        while (*p == ' ') ++p;
+        const char* const word = p;
+        while (*p && *p != ' ') ++p;
+        if (p[0] != ' ' || p[1] == '\0' || p[1] == 'Z') continue;
+        if (id == known) return id;
+        if (starts_with(word, name) && word + usr::cstr_len(name) == p) found = id;
     }
     return found;
 }
@@ -156,10 +144,9 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     ++restarts;
 }
 
-bool has_usb_controller(abi::IoRing& ring) {
-    constexpr char kTag[] = "cls=0c:03";
-    constexpr size_t kTagLen = sizeof(kTag) - 1;
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
+bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
+    const size_t tag_len = usr::cstr_len(tag);
+    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
     if (fd < 0) return false;
     char buf[1024];
     size_t keep = 0; // the tag may lie across two reads
@@ -172,8 +159,8 @@ bool has_usb_controller(abi::IoRing& ring) {
         if (n <= 0) break;
         at += static_cast<uint32_t>(n);
         const size_t have = keep + static_cast<size_t>(n);
-        for (size_t i = 0; i + kTagLen <= have && !found; ++i) found = __builtin_memcmp(buf + i, kTag, kTagLen) == 0;
-        keep = have < kTagLen ? have : kTagLen - 1;
+        for (size_t i = 0; i + tag_len <= have && !found; ++i) found = __builtin_memcmp(buf + i, tag, tag_len) == 0;
+        keep = have < tag_len ? have : tag_len - 1;
         for (size_t i = 0; i < keep; ++i) buf[i] = buf[have - keep + i];
     }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 37));
@@ -215,7 +202,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // Login shells inherit rshd's caps, which match the console sh (#7).
         {"rshd",     abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, -1},
         {"ext2-srv", abi::kCapServer, -1},
-        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon, -1},
+        // It passes kCapSuper on to the ACPI and CPU power drivers.
+        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon | abi::kCapSuper, -1},
         {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"gpu-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1},
@@ -247,16 +235,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // blk-srv and the other class drivers are waiting for it.
     ManagedSvc& usb = daemons[14];
-    if (has_usb_controller(ring)) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
+    if (file_contains(ring, "/dev/pci", "cls=0c:03")) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
 
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
     // ext2-srv serves /ext2 once mounted; a diskless boot gets an empty in-memory volume.
     if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
+    // Starts the ACPI service; PCI devices wait until /dev/drivers is used.
+    if (file_contains(ring, "/dev/acpi", "acpi=ok")) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
 #else
     // The headless shell reads /fs/ls immediately.
     if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls", svcs[2].pid);
 #endif
+
+    // 3. Serve /proc/svc for live service inspection and supervised restarts. Early requests wait for the loop below.
+    static constexpr char kSvcPath[] = "/proc/svc";
+    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                          reinterpret_cast<uintptr_t>(kSvcPath),
+                                                          sizeof(kSvcPath) - 1, 0, 12));
+    if (ep < 0) {
+        usr::queue_exit(ring, 1);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
 
 #ifdef KRNL_GUI
     // Graphical desktop/terminal boot: start the devices, then term (-> sh over PTY).
@@ -266,7 +267,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (daemons[6].pid >= 0) wait_for_service(ring, "/dev/dri/card0", daemons[6].pid);
     (void)spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0);
 #else
-    // 3. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
+    // 4. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
     // so hello (#6) cannot preempt init and claim PID #7 before sh is spawned on slower targets.
     {
         static constexpr char kHello[] = "hello";
@@ -283,17 +284,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #endif
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
     if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
-
-    // 4. Serve /proc/svc for live service inspection and supervised restarts.
-    static constexpr char kSvcPath[] = "/proc/svc";
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                          reinterpret_cast<uintptr_t>(kSvcPath),
-                                                          sizeof(kSvcPath) - 1, 0, 12));
-    if (ep < 0) {
-        usr::queue_exit(ring, 1);
-        abi::sys_ring_enter(&ring, 0);
-        for (;;) {}
-    }
+#if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
+    // The first read of /dev/drivers binds the rest of the hardware (SMBus, CPU temperature sensors).
+    if (daemons[4].pid < 0) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
+    if (daemons[4].pid >= 0) wait_for_service(ring, "/dev/drivers", daemons[4].pid);
+    (void)file_contains(ring, "/dev/drivers", "\n");
+#endif
 
     uint32_t restarts = 0;
     uint32_t read_count = 0;
@@ -409,6 +405,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             cmd[clen] = '\0';
 
+            bool failed = false;
             if (starts_with(cmd, "restart ")) {
                 const char* target = cmd + 8;
                 for (size_t i = 0; i < 5; ++i) {
@@ -439,6 +436,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                      ? find_live_pid(ring, daemons[i].name, daemons[i].pid)
                                                      : -1;
                         if (live_pid < 0) {
+                            if (daemons[i].pid >= 0) {
+                                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(daemons[i].pid),
+                                                                         0, 0, abi::kWaitNoHang, 25));
+                            }
                             const uint32_t fl = ((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
                             daemons[i].pid = spawn_with_caps(ring, daemons[i].name, daemons[i].caps, fl);
                         }
@@ -473,19 +474,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 while (*p == ' ') ++p;
                 const char* path = p;
                 const size_t plen = usr::cstr_len(path);
+                failed = true;
                 for (size_t i = 0; plen > 0 && i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
                     if (!str_eq(daemons[i].name, target)) continue;
-                    if (daemons[i].pid >= 0) {
-                        const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
-                        if (live_pid >= 0) {
-                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
-                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
-                                                  200);
-                        }
-                        daemons[i].pid = -1;
-                    }
                     abi::StatInfo st{};
                     abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
                                                 static_cast<uint32_t>(plen), 0, 26);
@@ -529,13 +520,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 }
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
                                                                    static_cast<uint32_t>(efd), 0, 0, 0, 29));
+                                // The running one stops only when the new one is complete in memory.
+                                ok = ok && !__builtin_memcmp(elf_buf, "\177ELF", 4);
                                 if (ok) {
+                                    if (daemons[i].pid >= 0) {
+                                        const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
+                                        if (live_pid >= 0) {
+                                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
+                                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
+                                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
+                                                                  200);
+                                        }
+                                        daemons[i].pid = -1;
+                                    }
                                     const uint32_t sfl = abi::kSpawnElfBuf |
                                         (((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
                                     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, daemons[i].caps,
                                                                 reinterpret_cast<uintptr_t>(elf_buf),
                                                                 static_cast<uint32_t>(total), sfl, 30);
                                     daemons[i].pid = usr::ring_call(ring, sp);
+                                    failed = daemons[i].pid < 0;
                                 }
                             } else if (efd >= 0) {
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
@@ -551,7 +556,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.req_id != 0) {
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                reply_status = static_cast<uint32_t>(msg.len);
+                reply_status = static_cast<uint32_t>(failed ? abi::kErrInval : static_cast<int32_t>(msg.len));
             }
         } else if (msg.req_id != 0) {
             has_reply = true;

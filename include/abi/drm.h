@@ -254,8 +254,8 @@ enum class GpuCmdOp : uint16_t {
                                   //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice;
                                   //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i;
                                   //  optional view format * ncolor (PipeFmt, kNone: the image's);
-                                  //  layer kPipeAllLayers: clears reach every layer of the level, draws the one the
-                                  //  geometry shader selects (the first without)
+                                  //  layer kPipeAllLayers or pipe_layers(first, n): clears reach every such layer of the
+                                  //  level, draws the one the geometry shader selects from the first on (that without)
     kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
     kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]
     kPipeSetBlend       = 0x0206, // [hdr, rt, enable, src_rgb, dst_rgb, eq_rgb, src_a, dst_a, eq_a, color_mask]
@@ -333,6 +333,7 @@ enum class GpuCmdOp : uint16_t {
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
 constexpr uint32_t kPipeAllLayers = 0xffffffffu;    // kPipeSetTargets, kPipeFeatGeometry
+constexpr uint32_t pipe_layers(uint32_t first, uint32_t n) { return n > 1 ? n << 16 | first : first; } // both below 2^16
 constexpr uint32_t kPipeStreamAppend = 1u << 8;      // kPipeSetStreamOut: continue after the last vertex written
 
 // 2D pixel formats, named from the most to the least significant bit of a little-endian pixel word (DRM fourcc
@@ -478,8 +479,11 @@ struct PipeCaps {
     uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
     uint32_t reserved[1];
     uint32_t max_xfb_components; // kPipeSetStreamOut components per buffer; 0 = not reported
+    // Sample locations of 2, 4, 8 and 16 samples, x | y << 4 in 1/16 pixel from the top-left corner of a
+    // pixel in memory; a count with all zero entries has the standard locations (gpu::pipe::sample_positions)
+    uint8_t sample_pos[4][16];
 };
-static_assert(sizeof(PipeCaps) == 160);
+static_assert(sizeof(PipeCaps) == 224);
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
 enum class PipeFmt : uint32_t {

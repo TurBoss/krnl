@@ -81,12 +81,22 @@ struct Device : FbDev, intel::Io {
     Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
     bool blt_tiled = false;               // its copies from and to Y tiles passed their self-test
+    mutable uint32_t fifo_free = 0;       // GT register writes until the queue has to be looked at again
     char info[256]{};
     size_t info_len = 0;
 
     bool snb() const { return chip->verx10 == 60; }
     bool gen7() const { return chip->verx10 >= 70; }
     bool hsw() const { return chip->verx10 == 75; }
+
+    // Writes to GT registers go through a queue that loses them when it is full (__gen6_gt_wait_for_fifo).
+    void wr(uint32_t reg, uint32_t v) const {
+        constexpr uint32_t kGtEnd = 0x40000;
+        if (reg < kGtEnd) fifo_wait();
+        intel::Io::wr(reg, v);
+    }
+    void rmw(uint32_t reg, uint32_t clr, uint32_t set) const { wr(reg, (rd(reg) & ~clr) | set); }
+    void fifo_wait() const;
 };
 
 inline Device& dev(FbDev* f) { return static_cast<Device&>(*f); }
@@ -107,9 +117,7 @@ void sysmem_free(Device& d, Mem& m);
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = false;
 inline constexpr bool kStencilW = true;
-inline constexpr bool kGeometry = true;
-inline constexpr bool kDualSource = true;
-inline constexpr uint32_t kSampleCounts = 1;
+inline constexpr bool kCompute = true; // whether the driver has emit_compute()
 inline constexpr uint32_t kBigPage = kPage; // the GTT has one page size
 inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
 inline uint32_t verx10(const Device& d) { return d.chip->verx10; }

@@ -198,7 +198,7 @@ constexpr uint16_t kPciDevVirtioInpModern  = 0x1052u;
 // Common QEMU / PC / PowerMac PCI Device IDs
 constexpr uint16_t kPciDevIntelE1000       = 0x100Eu;
 constexpr uint16_t kPciDevIntelE1000e      = 0x10D3u;
-constexpr uint16_t kPciDevIntel82579V     = 0x1503u;
+constexpr uint16_t kPciDevIntel82579V      = 0x1503u;
 constexpr uint16_t kPciDevIntelE100        = 0x1229u; // Intel PRO/100 (82557/82558/82559, QEMU i82559b)
 constexpr uint16_t kPciDevIntelE100ER      = 0x1209u; // Intel 82559ER (QEMU i82559er)
 constexpr uint16_t kPciDevIntelE100_1029   = 0x1029u; // Intel 82559

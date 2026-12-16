@@ -4,6 +4,7 @@
 
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
@@ -65,6 +66,121 @@ int child(unsigned i, int ready, int go, const char* want, ssize_t want_len) {
     return static_cast<int>(i % 100u);
 }
 
+// Busy programs that run until a common end, beside one that wakes up with every tick: all must get their turn.
+bool busy_tasks_share() {
+    constexpr int kBusy = 4;
+    constexpr unsigned kRunUs = 600000;
+    int out[2];
+    if (pipe(out) != 0) return false;
+    const unsigned t0 = now_us();
+    pid_t pid[kBusy + 1];
+    for (int i = 0; i <= kBusy; ++i) {
+        pid[i] = fork();
+        if (pid[i] != 0) continue;
+        unsigned count = 0;
+        for (; now_us() - t0 < kRunUs; ++count) if (i == kBusy) usleep(1000);
+        if (i < kBusy) write(out[1], &count, sizeof(count));
+        _exit(0);
+    }
+    close(out[1]);
+    unsigned low = ~0u, high = 0, got = 0;
+    for (unsigned c; read(out[0], &c, sizeof(c)) == static_cast<ssize_t>(sizeof(c)); ++got) {
+        if (c < low) low = c;
+        if (c > high) high = c;
+    }
+    close(out[0]);
+    for (const pid_t p : pid) if (p > 0) waitpid(p, nullptr, 0);
+    const bool ok = got == kBusy && low > high / 20u;
+    printf("[tasktest] busy tasks=%u least=%u most=%u %s\n", got, low, high, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// Two programs that answer each other through pipes must not wait for the slices of busy ones every time.
+bool answers_beside_busy_tasks() {
+    constexpr int kBusy = 8, kRounds = 100;
+    int to[2], from[2];
+    if (pipe(to) != 0 || pipe(from) != 0) return false;
+    pid_t busy[kBusy];
+    for (pid_t& p : busy) {
+        p = fork();
+        if (p == 0) for (volatile unsigned i = 0;;) i = i + 1;
+    }
+    const pid_t peer = fork();
+    if (peer == 0) {
+        close(to[1]);
+        for (char c; read(to[0], &c, 1) == 1;) write(from[1], &c, 1);
+        _exit(0);
+    }
+    const unsigned t0 = now_us();
+    int rounds = 0;
+    for (char c = 1; rounds < kRounds && write(to[1], &c, 1) == 1 && read(from[0], &c, 1) == 1;) ++rounds;
+    const unsigned ms = (now_us() - t0) / 1000u;
+    for (const pid_t p : busy) if (p > 0) { kill(p, SIGKILL); waitpid(p, nullptr, 0); }
+    const int fds[] = {to[0], to[1], from[0], from[1]};
+    for (const int fd : fds) close(fd);
+    if (peer > 0) waitpid(peer, nullptr, 0);
+    const bool ok = rounds == kRounds && ms < 1000u;
+    printf("[tasktest] answers=%d beside %d busy tasks in %u ms %s\n", rounds, kBusy, ms, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// Wakeups of the quietest CPU so far; the number of CPUs in cpus.
+unsigned quietest_cpu(const unsigned* before, unsigned* now, unsigned* cpus) {
+    constexpr size_t kCap = 65536;
+    char* const text = static_cast<char*>(malloc(kCap));
+    *cpus = 0;
+    if (!text) return ~0u;
+    const int fd = open("/proc/cpuidle", O_RDONLY);
+    size_t len = 0;
+    for (ssize_t n; fd >= 0 && (n = read(fd, text + len, kCap - 1 - len)) > 0;) len += static_cast<size_t>(n);
+    if (fd >= 0) close(fd);
+    text[len] = 0;
+    unsigned least = ~0u;
+    for (const char* p = text; (p = strstr(p, " wake=")) && *cpus < 256; ++*cpus) {
+        now[*cpus] = static_cast<unsigned>(strtoul(p += 6, nullptr, 10));
+        const unsigned woken = now[*cpus] - (before ? before[*cpus] : 0);
+        if (woken < least) least = woken;
+    }
+    free(text);
+    return least;
+}
+
+// A CPU without work stops its tick, which would wake it 100 times a second.
+bool idle_cpus_sleep() {
+    static unsigned before[256], after[256];
+    unsigned cpus = 0, least = ~0u;
+    for (int round = 0; round < 3 && least >= 50; ++round) {
+        (void)quietest_cpu(nullptr, before, &cpus);
+        if (cpus < 2) return true; // the only CPU has the programs that poll
+        sleep(1);
+        least = quietest_cpu(before, after, &cpus);
+    }
+    printf("[tasktest] idle cpus=%u, quietest woke up %u times in 1 s %s\n", cpus, least, least < 50 ? "ok" : "FAILED");
+    return least < 50;
+}
+
+// Sleeps end at their time and not with a tick of 10 ms, beside a busy program too.
+bool short_sleeps() {
+    constexpr unsigned kSleeps = 50, kUs = 1000;
+    unsigned took[2];
+    for (unsigned& us : took) {
+        const pid_t busy = &us == took ? -1 : fork();
+        if (busy == 0) for (volatile unsigned i = 0;;) i = i + 1;
+        const unsigned t0 = now_us();
+        for (unsigned i = 0; i < kSleeps; ++i) usleep(kUs);
+        us = now_us() - t0;
+        if (busy > 0) { kill(busy, SIGKILL); waitpid(busy, nullptr, 0); }
+    }
+#if defined(__mips__)
+    constexpr unsigned kLongest = 20u * kUs; // GXemul's timer does not fire more often than every 10 ms
+#else
+    constexpr unsigned kLongest = 8u * kUs;
+#endif
+    const bool ok = took[0] >= kSleeps * kUs && took[1] >= kSleeps * kUs && took[0] < kSleeps * kLongest;
+    printf("[tasktest] %u sleeps of 1 ms took %u us, beside a busy task %u us %s\n", kSleeps, took[0], took[1], ok ? "ok" : "FAILED");
+    return ok;
+}
+
 } // namespace
 
 // tasktest [tasks]
@@ -118,5 +234,6 @@ extern "C" int main(int argc, char** argv) {
     printf("[tasktest] tasks=%u started=%u good=%u fork_errno=%d file_ns=%u with_all_waiting=%u\n",
            made, up, good, fork_errno, cost_few, cost_many);
     unlink(kFile);
-    return made == n && up == n && good == n && none_left ? 0 : 1;
+    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep(), exact = short_sleeps();
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact ? 0 : 1;
 }

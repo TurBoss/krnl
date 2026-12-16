@@ -4,48 +4,39 @@
 //
 // Field values follow Mesa crocus (crocus_state.c) and isl unless noted. All addresses are in the global GTT.
 
-#include "drivers/intel-common/render_state.h"
+#include "render_cmd75.h"
+#include "render_gen.h"
 #include "regs.h"
-#include "gen75_genxml.h"
 
 namespace fb::gen6 {
 
-namespace {
-
 using namespace gx75;
 
-constexpr uint32_t kMocs = 1;         // L3, the GTT entry decides about the last level cache
-constexpr uint32_t kEdgeVb = 30;      // vertex buffer slot of the polygon edge flags
-constexpr uint32_t kConstVb = 31;     // of constant attributes and the element with the vertex and instance id
-static_assert(P::kMaxVertexBuffers <= kEdgeVb);
-constexpr uint32_t kSlotBytes = 16;   // constant attribute bytes per location
-constexpr uint32_t kEndOfPipeReg = 0x243c, kGpr0 = 0x2600, kSoPrimsWritten = 0x5200, kSoWriteOffset = 0x5280;
+namespace {
 
-// Threads and URB of a GT (Mesa intel_device_info.c). The URB has half of the L3 cache, see rcs.cc.
-struct Limits {
-    uint32_t vs_threads, gs_threads, wm_threads;
-    UrbLimits urb;
-};
-constexpr Limits kLimits[3] = {
-    {70, 70, 102, {128, 16, 32, 640, 2, 256}},
-    {280, 256, 204, {256, 16, 64, 1664, 2, 640}},
-    {280, 256, 408, {512, 32, 64, 1664, 2, 640}},
-};
-const Limits& limits(const Device& d) { return kLimits[d.chip->gt - 1]; }
+constexpr uint32_t kEndOfPipeReg = 0x243c, kGpr0 = 0x2600;
+
+// Elements of pitch bytes (isl_buffer_fill_state)
+void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
+    const uint32_t n = elements - 1;
+    r.Width = n & 0x7f, r.Height = n >> 7 & 0x3fff, r.Depth = n >> 21 & 0x3ff;
+}
+
+} // namespace
 
 // Writes after the pipeline go to addr, relative to the batch when local.
-void flush(Batch& b, PIPE_CONTROL pc, uint64_t addr = 0, bool local = false) {
+void flush(Batch& b, PIPE_CONTROL pc, uint64_t addr, bool local) {
     if (pc.PostSyncOperation) pc.DestinationAddressType = PIPE_CONTROL::DAT_GGTT, pc.Address = addr;
     if (uint32_t* p = put_cmd(b, pc); p && local) b.reloc_cmd(p + 2);
 }
 
-void load_mem(Batch& b, uint32_t reg, uint64_t addr, bool local = false) {
+void load_mem(Batch& b, uint32_t reg, uint64_t addr, bool local) {
     MI_LOAD_REGISTER_MEM m;
     m.UseGlobalGTT = true, m.RegisterAddress = reg, m.MemoryAddress = addr;
     if (uint32_t* p = put_cmd(b, m); p && local) b.reloc_cmd(p + 2);
 }
 
-void store_reg(Batch& b, uint32_t reg, uint64_t addr, bool local = false) {
+void store_reg(Batch& b, uint32_t reg, uint64_t addr, bool local) {
     MI_STORE_REGISTER_MEM m;
     m.UseGlobalGTT = true, m.RegisterAddress = reg, m.MemoryAddress = addr;
     if (uint32_t* p = put_cmd(b, m); p && local) b.reloc_cmd(p + 2);
@@ -63,33 +54,9 @@ void end_of_pipe(Batch& b) {
     load_mem(b, kEndOfPipeReg, scratch, true);
 }
 
-void stall(Batch& b) {
-    PIPE_CONTROL pc;
-    pc.CommandStreamerStallEnable = pc.StallAtPixelScoreboard = true;
-    flush(b, pc);
-}
-
-void store_count(Batch& b, uint32_t kind, uint64_t addr) {
-    if (!addr) return;
-    if (kind == kCountSamples) {
-        PIPE_CONTROL pc;
-        pc.DepthStallEnable = true, pc.PostSyncOperation = PIPE_CONTROL::WritePSDepthCount;
-        return flush(b, pc, addr);
-    }
-    const uint32_t reg = kind == kCountGenerated ? CL_INVOCATION_COUNT::kNum : kSoPrimsWritten;
-    stall(b);
-    for (uint32_t k = 0; k < 8; k += 4) store_reg(b, reg + k, addr + k);
-}
-
 void copy_dword(Batch& b, uint32_t to, uint64_t from) {
     load_mem(b, kGpr0, from);
     store_reg(b, kGpr0, to, true);
-}
-
-// Elements of pitch bytes (isl_buffer_fill_state)
-void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
-    const uint32_t n = elements - 1;
-    r.Width = n & 0x7f, r.Height = n >> 7 & 0x3fff, r.Depth = n >> 21 & 0x3ff;
 }
 
 // isl_surf_fill_state for the subset the driver uses
@@ -180,14 +147,62 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     x.pack(p);
 }
 
-// For stage_surfaces()
-struct Hw {
-    static constexpr uint32_t kSurf = 32, kAddr = 4;
-    static constexpr auto surf = fill_surface;
-    static constexpr auto raw = fill_raw;
-    static constexpr auto sampler = fill_sampler;
-    static constexpr auto border = border_color;
+// Flush, then the state base addresses of the batch, then nothing cached from before is valid
+void emit_base(Batch& b) {
+    constexpr uint32_t kTop = 0xfffff000;
+    end_of_pipe(b);
+    STATE_BASE_ADDRESS a;
+    a.GeneralStateBaseAddressModifyEnable = a.SurfaceStateBaseAddressModifyEnable = a.DynamicStateBaseAddressModifyEnable = true;
+    a.IndirectObjectBaseAddressModifyEnable = a.InstructionBaseAddressModifyEnable = true;
+    a.GeneralStateAccessUpperBoundModifyEnable = a.DynamicStateAccessUpperBoundModifyEnable = true;
+    a.IndirectObjectAccessUpperBoundModifyEnable = a.InstructionAccessUpperBoundModifyEnable = true;
+    a.DynamicStateAccessUpperBound = kTop; // without a bound border colours are rejected
+    a.GeneralStateMOCS = a.StatelessDataPortAccessMOCS = a.SurfaceStateMOCS = a.DynamicStateMOCS = kMocs;
+    a.IndirectObjectMOCS = a.InstructionMOCS = kMocs;
+    if (uint32_t* p = put_cmd(b, a)) b.reloc_cmd(p + 2), b.reloc_cmd(p + 3);
+    PIPE_CONTROL inv;
+    inv.InstructionCacheInvalidateEnable = inv.TextureCacheInvalidationEnable = true;
+    inv.ConstantCacheInvalidationEnable = inv.StateCacheInvalidationEnable = inv.VFCacheInvalidationEnable = true;
+    flush(b, inv);
+}
+
+namespace {
+
+constexpr uint32_t kEdgeVb = 30;      // vertex buffer slot of the polygon edge flags
+constexpr uint32_t kConstVb = 31;     // of constant attributes and the element with the vertex and instance id
+static_assert(P::kMaxVertexBuffers <= kEdgeVb);
+constexpr uint32_t kSlotBytes = 16;   // constant attribute bytes per location
+constexpr uint32_t kSoPrimsWritten = 0x5200, kSoWriteOffset = 0x5280;
+
+// Threads and URB of a GT (Mesa intel_device_info.c). The URB has half of the L3 cache, see rcs.cc.
+struct Limits {
+    uint32_t vs_threads, gs_threads, wm_threads;
+    UrbLimits urb;
 };
+constexpr Limits kLimits[3] = {
+    {70, 70, 102, {128, 16, 32, 640, 2, 256}},
+    {280, 256, 204, {256, 16, 64, 1664, 2, 640}},
+    {280, 256, 408, {512, 32, 64, 1664, 2, 640}},
+};
+const Limits& limits(const Device& d) { return kLimits[d.chip->gt - 1]; }
+
+void stall(Batch& b) {
+    PIPE_CONTROL pc;
+    pc.CommandStreamerStallEnable = pc.StallAtPixelScoreboard = true;
+    flush(b, pc);
+}
+
+void store_count(Batch& b, uint32_t kind, uint64_t addr) {
+    if (!addr) return;
+    if (kind == kCountSamples) {
+        PIPE_CONTROL pc;
+        pc.DepthStallEnable = true, pc.PostSyncOperation = PIPE_CONTROL::WritePSDepthCount;
+        return flush(b, pc, addr);
+    }
+    const uint32_t reg = kind == kCountGenerated ? CL_INVOCATION_COUNT::kNum : kSoPrimsWritten;
+    stall(b);
+    for (uint32_t k = 0; k < 8; k += 4) store_reg(b, reg + k, addr + k);
+}
 
 T3DSTATE_MULTISAMPLE multisample_state(uint32_t samples) {
     T3DSTATE_MULTISAMPLE m;
@@ -211,25 +226,6 @@ uint32_t cull_mode(abi::PipeCull c) {
     case abi::PipeCull::kFrontAndBack: return T3DSTATE_SF::CULLMODE_BOTH;
     }
     return T3DSTATE_SF::CULLMODE_NONE;
-}
-
-// Flush, then the state base addresses of the batch, then nothing cached from before is valid
-void emit_base(Batch& b) {
-    constexpr uint32_t kTop = 0xfffff000;
-    end_of_pipe(b);
-    STATE_BASE_ADDRESS a;
-    a.GeneralStateBaseAddressModifyEnable = a.SurfaceStateBaseAddressModifyEnable = a.DynamicStateBaseAddressModifyEnable = true;
-    a.IndirectObjectBaseAddressModifyEnable = a.InstructionBaseAddressModifyEnable = true;
-    a.GeneralStateAccessUpperBoundModifyEnable = a.DynamicStateAccessUpperBoundModifyEnable = true;
-    a.IndirectObjectAccessUpperBoundModifyEnable = a.InstructionAccessUpperBoundModifyEnable = true;
-    a.DynamicStateAccessUpperBound = kTop; // without a bound border colours are rejected
-    a.GeneralStateMOCS = a.StatelessDataPortAccessMOCS = a.SurfaceStateMOCS = a.DynamicStateMOCS = kMocs;
-    a.IndirectObjectMOCS = a.InstructionMOCS = kMocs;
-    if (uint32_t* p = put_cmd(b, a)) b.reloc_cmd(p + 2), b.reloc_cmd(p + 3);
-    PIPE_CONTROL inv;
-    inv.InstructionCacheInvalidateEnable = inv.TextureCacheInvalidationEnable = true;
-    inv.ConstantCacheInvalidationEnable = inv.StateCacheInvalidationEnable = inv.VFCacheInvalidationEnable = true;
-    flush(b, inv);
 }
 
 // What all draws of a batch share besides the targets
@@ -311,13 +307,13 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
     sp.SFClipViewportPointer = b.state_of(sf_viewport<SF_CLIP_VIEWPORT>(s), 64);
     put_cmd(b, sp);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
-    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s), 64);
+    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s, true), 64);
     put_cmd(b, scp);
 }
 
 bool emit_blend(Batch& b, const DrawSetup& s) {
     constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage, to_one = s.samples > 1 && s.ms.alpha_to_one;
+    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     const uint32_t n = s.nrt ? s.nrt : 1;
     uint32_t* q = nullptr;
     T3DSTATE_BLEND_STATE_POINTERS bp;
@@ -496,12 +492,15 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     const eu::Program& gs = s.gs->prog;
     g.KernelStartPointer = s.gs->ksp, g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
     g.Enable = true, g.IncludePrimitiveID = gs.gs_prim_id, g.MaximumNumberofThreads = l.gs_threads - 1;
-    g.DispatchMode = gs.gs_dual ? T3DSTATE_GS::DISPATCH_MODE_DUAL_OBJECT : T3DSTATE_GS::DISPATCH_MODE_SINGLE;
+    g.DispatchMode = gs.gs_dual ? T3DSTATE_GS::DISPATCH_MODE_DUAL_OBJECT
+                   : gs.gs_invocations > 1 ? T3DSTATE_GS::DISPATCH_MODE_DUAL_INSTANCE : T3DSTATE_GS::DISPATCH_MODE_SINGLE;
+    g.InstanceControl = gs.gs_invocations - 1;
     g.DispatchGRFStartRegisterForURBData = gs.grf_start, g.VertexURBEntryReadLength = gs.urb_read_regs;
     g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
     g.OutputVertexSize = (gs.vue_slots + 1) / 2 * 2 - 1;
     g.ControlDataFormat = T3DSTATE_GS::GSCTL_CUT, g.ControlDataHeaderSize = gs.gs_ctl_hwords;
-    g.ReorderMode = T3DSTATE_GS::TRAILING;
+    // the provoking vertex of the odd triangles of a strip keeps its place
+    g.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_GS::LEADING : T3DSTATE_GS::TRAILING;
     if (gs.scratch) g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]), g.ScratchSpaceBasePointer = r.scratch[2].gtt;
     put_cmd(b, g);
 }
@@ -527,7 +526,7 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
 
     T3DSTATE_SF f;
     f.ViewportTransformEnable = f.StatisticsEnable = true;
-    f.FrontWinding = front, f.CullMode = cull, f.ScissorRectangleEnable = s.scissor_en;
+    f.FrontWinding = front, f.CullMode = cull, f.ScissorRectangleEnable = true;
     f.FrontFaceFillMode = fill_mode(s.rs.poly_front), f.BackFaceFillMode = fill_mode(s.rs.poly_back);
     f.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
     f.GlobalDepthOffsetEnableWireframe = s.rs.flags & abi::kPipeRsOffsetLine;
@@ -575,7 +574,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     if (!sbe_attributes(s, last, fs, sbe, sbe.Attribute, prim_id)) return false;
     put_cmd(b, sbe);
 
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
+    const bool a2c = s.ms.alpha_to_coverage;
     bool writable = false;
     for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
     T3DSTATE_WM wm;
@@ -672,31 +671,7 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     }
 }
 
-} // namespace
-
-// Grows the stages' scratch memory to what the bound programs need, before the batch is built
-bool scratch_ready(Device& d, const DrawSetup& s) {
-    const Limits& l = limits(d);
-    const uint32_t threads[3] = {l.vs_threads, l.wm_threads, l.gs_threads};
-    Render& r = *d.r3d;
-    const uint32_t need[3] = {s.vs->prog.scratch, s.fs->prog.scratch, s.gs ? s.gs->prog.scratch : 0};
-    for (uint32_t k = 0; k < 3; ++k) {
-        if (need[k] <= r.scratch_thread[k]) continue;
-        uint32_t bytes = 1024;
-        while (bytes < need[k]) bytes *= 2;
-        if (r.scratch[k]) {
-            if (!gpu_idle(d)) return false;
-            mem_free(d, r.scratch[k]);
-            r.scratch_thread[k] = 0;
-        }
-        r.scratch[k] = driver_alloc(d, uint64_t{bytes} * threads[k]);
-        if (!r.scratch[k]) return false;
-        r.scratch_thread[k] = bytes;
-    }
-    return true;
-}
-
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
+bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
     if (!s.vs || !s.fs || (s.gs && (!s.gs_stage || s.gs->prog.gs_entry_rows > rows.gs)) || s.vs->prog.vue_slots > 4 * rows.vs)
         return false;
     const eu::Program& last = (s.gs ? s.gs : s.vs)->prog; // feeds stream output, the clipper and the fragment shader
@@ -754,25 +729,6 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     return !b.oom;
 }
 
-void emit_finish(Batch&) {} // the fence behind every batch flushes
-
-bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first) {
-    constexpr uint32_t kStore = 0x20u << 23 | 1u << 22; // MI_STORE_DATA_IMM to the global GTT
-    if (first) end_of_pipe(b);
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t r = 0; r < rows; ++r, va += pitch) {
-        uint64_t at = va;
-        for (uint32_t bytes = row, n; bytes; at += n * 4, bytes -= n * 4) {
-            n = !(at & 7) && bytes >= 8 ? 2 : 1;
-            uint32_t* p = b.dw(3 + n);
-            if (!p) return false;
-            p[0] = kStore | (1 + n), p[2] = static_cast<uint32_t>(at);
-            for (uint32_t i = 0; i < n; ++i, s += 4) p[3 + i] = abi::rd_le32(s);
-        }
-    }
-    return !b.oom;
-}
-
 // Written once the commands before it have finished and their targets are flushed
 void timestamp(Batch& b, uint64_t addr) {
     PIPE_CONTROL pc;
@@ -780,5 +736,14 @@ void timestamp(Batch& b, uint64_t addr) {
     pc.PostSyncOperation = PIPE_CONTROL::WriteTimestamp;
     flush(b, pc, addr);
 }
+
+void threads(const Device& d, uint32_t n[3]) {
+    const Limits& l = limits(d);
+    n[0] = l.vs_threads, n[1] = l.wm_threads, n[2] = l.gs_threads;
+}
+
+} // namespace
+
+constexpr StateGen kState75 = {draw, end_of_pipe, timestamp, threads};
 
 } // namespace fb::gen6

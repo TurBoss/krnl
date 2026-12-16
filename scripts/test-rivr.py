@@ -135,6 +135,11 @@ def test_guest(command):
         fixture = b"hello from real Linux ext2!"
         try:
             receive(45)
+            # devmgr may still start drivers, whose logs look like those of a command: wait until the console is quiet.
+            quiet_by = time.monotonic() + 15
+            while time.monotonic() < quiet_by and selector.select(1):
+                if not os.read(guest.stdout.fileno(), 8192):
+                    raise RuntimeError("guest exited after its first prompt")
             check("seq 1 3", rb"1\n2\n3\n")
             check("ls /", rb"\bext2/", codes=())
             listing = check("ls /ext2/bin", rb"\[sh\] .*\bawk\b", rb"\byes\b", codes=())

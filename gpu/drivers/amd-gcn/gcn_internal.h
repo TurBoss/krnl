@@ -256,6 +256,14 @@ constexpr uint32_t  kCtxDbEqaa                  = 0x28804u;
 constexpr uint32_t  kCtxDbShaderControl         = 0x2880Cu;
 constexpr uint32_t  kCtxPaClVsOutCntl           = 0x2881Cu;
 constexpr uint32_t  kCtxPaScModeCntl0           = 0x28A48u;
+constexpr uint32_t  kCtxPaSuPointSize           = 0x28A00u;
+constexpr uint32_t  kCtxPaSuPointMinmax         = 0x28A04u;
+constexpr uint32_t  kCtxPaSuLineCntl            = 0x28A08u;
+constexpr uint32_t  kCtxPaScLineStipple         = 0x28A0Cu;
+constexpr uint32_t  kCtxSpiInterpControl0       = 0x286D4u;
+constexpr uint32_t  kCtxIaMultiVgtParam         = 0x28AA8u; // SI, VI
+constexpr uint32_t  kUcIaMultiVgtParam          = 0x30960u; // CIK
+constexpr float     kGcnMaxPointSize            = 2048.0f;  // point sizes and line widths (radeonsi)
 constexpr uint32_t  kCtxPaScModeCntl1           = 0x28A4Cu;
 constexpr uint32_t  kCtxVgtPrimitiveIdEn        = 0x28A84u;
 constexpr uint32_t  kCtxVgtShaderStagesEn       = 0x28B54u;
@@ -305,6 +313,10 @@ constexpr uint32_t  kVgtPrimLineStrip           = 3u;
 constexpr uint32_t  kVgtPrimTriList             = 4u;
 constexpr uint32_t  kVgtPrimTriFan              = 5u;
 constexpr uint32_t  kVgtPrimTriStrip            = 6u;
+constexpr uint32_t  kVgtPrimLineLoop            = 18u;
+constexpr uint32_t  kVgtPrimQuadList            = 19u;
+constexpr uint32_t  kVgtPrimQuadStrip           = 20u;
+constexpr uint32_t  kVgtPrimPolygon             = 21u;
 
 // GCN CB / Texture / Buffer Data Formats
 constexpr uint32_t  kGcnCbFmt8                  = 1u;
@@ -404,6 +416,7 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
     case gpu::pipe::PipeFmt::kZ16Unorm:       o.z_bpp = 2, o.db_fmt = kGcnDepthFmt16; break;
     case gpu::pipe::PipeFmt::kZ32Float:       o.z_bpp = 4, o.db_fmt = kGcnDepthFmt32F; break;
     case gpu::pipe::PipeFmt::kZ24UnormS8Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
+    case gpu::pipe::PipeFmt::kZ32FloatS8X24Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt32F, o.stencil = true; break;
     default: return false;
     }
     if (!width || !height || !levels || level >= levels || width > 16384u || height > 16384u || layer >= layers ||
@@ -440,7 +453,7 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
 }
 // Single-level BO (FbDev::pipe_zs_size) whose packed rows are pitch bytes
 inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch, GcnZsLayout& o) {
-    const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : 4u;
+    const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : fmt == gpu::pipe::PipeFmt::kZ32FloatS8X24Uint ? 8u : 4u;
     return gcn_zs_level(fmt, pitch / bpp > width ? pitch / bpp : width, height, 1u, 0u, o);
 }
 
@@ -559,7 +572,7 @@ constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnPipeShader;
-constexpr uint32_t  kGcnMetaShaders             = 13u; // internal clear, blit and compute shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 10u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
@@ -971,9 +984,16 @@ struct GcnShaderProg {
 };
 
 // --- Compiled gpu::pipe GCN Shader ---
+// SPI_SHADER_COL_FORMAT of a colour export (4 bits per MRT)
+constexpr uint32_t kGcnSpiZero = 0u, kGcnSpi32R = 1u, kGcnSpi32Gr = 2u, kGcnSpi32Ar = 3u, kGcnSpiFp16Abgr = 4u,
+                   kGcnSpiUnorm16Abgr = 5u, kGcnSpiSnorm16Abgr = 6u, kGcnSpiUint16Abgr = 7u, kGcnSpiSint16Abgr = 8u,
+                   kGcnSpi32Abgr = 9u;
+constexpr uint32_t kGcnColFmtAuto = 0xFFFFFFFFu; // every written MRT in FP16_ABGR (32_ABGR with exp_f32)
+
 struct GcnCgOpts {
     uint8_t rt_count = 1u;   // for color0_all (gl_FragColor broadcast to MRT0..rt_count-1)
     bool    exp_f32 = false; // export 32-bit float ABGR instead of packed FP16_ABGR
+    uint32_t col_fmt = kGcnColFmtAuto; // SPI_SHADER_COL_FORMAT the exports follow
     bool    sgpr_init_bug = false; // Tonga / Iceland: every wave allocates 96 SGPRs (Mesa SGPRInitBug)
 };
 
@@ -1023,6 +1043,10 @@ struct GcnPipeShader {
     bool     writes_depth = false;
     bool     color0_all = false;
     bool     exp_f32 = false;
+    // FS: export formats and broadcast count compiled for, the module to compile variants from, those variants
+    uint32_t col_fmt = kGcnColFmtAuto;
+    uint8_t  rt_count = 1u;
+    struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs
     uint32_t sbuf_mask = 0u;
@@ -1041,6 +1065,12 @@ struct GcnPipeShader {
         gpu::shader::Interp interp = gpu::shader::Interp::kSmooth;
     };
     VaryingInfo varyings[kMaxParams]{};
+};
+
+// Fragment shader variants for other SPI_SHADER_COL_FORMAT / broadcast counts (radeonsi's colour format key)
+struct GcnPsVariants {
+    gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module
+    gpu::Vec<GcnPipeShader*> list;
 };
 
 // Implemented in gcn_cg.cc

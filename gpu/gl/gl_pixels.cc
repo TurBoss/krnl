@@ -539,9 +539,69 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
     }
 }
 
+namespace {
+// Storage formats of one and two components, by the format with all of them
+struct Narrow {
+    abi::PipeFmt all, one, two;
+};
+using PF = abi::PipeFmt;
+constexpr Narrow kNarrow[] = {
+    {kColorFmt, PF::kR8Unorm, PF::kR8G8Unorm},
+    {PF::kR8G8B8A8Snorm, PF::kR8Snorm, PF::kR8G8Snorm},
+    {PF::kR16G16B16A16Unorm, PF::kR16Unorm, PF::kR16G16Unorm},
+    {PF::kR16G16B16A16Snorm, PF::kR16Snorm, PF::kR16G16Snorm},
+    {PF::kR16G16B16A16Float, PF::kR16Float, PF::kR16G16Float},
+    {PF::kR32G32B32A32Float, PF::kR32Float, PF::kR32G32Float},
+    {PF::kR8G8B8A8Uint, PF::kR8Uint, PF::kR8G8Uint},
+    {PF::kR8G8B8A8Sint, PF::kR8Sint, PF::kR8G8Sint},
+    {PF::kR16G16B16A16Uint, PF::kR16Uint, PF::kR16G16Uint},
+    {PF::kR16G16B16A16Sint, PF::kR16Sint, PF::kR16G16Sint},
+    {PF::kR32G32B32A32Uint, PF::kR32Uint, PF::kR32G32Uint},
+    {PF::kR32G32B32A32Sint, PF::kR32Sint, PF::kR32G32Sint},
+};
+} // namespace
+
+// Formats whose components stay where they are: luminance and intensity sample the red one, alpha has none to move to
+abi::PipeFmt store_fmt(GLenum base, abi::PipeFmt f) {
+    const bool one = base == GL_RED || base == GL_LUMINANCE || base == GL_INTENSITY;
+    if (!one && base != GL_RG) return f;
+    for (const Narrow& n : kNarrow) {
+        if (n.all != f) continue;
+        const uint32_t need = abi::kFmtCapRender | abi::kFmtCapMultisample | (fmt_is_int(f) ? 0u : abi::kFmtCapBlend | abi::kFmtCapFilter);
+        const abi::PipeFmt s = one ? n.one : n.two;
+        // All that the wide format can do
+        return (glsl_fmt_caps(s, 0u) & need) == (glsl_fmt_caps(f, 0u) & need) && glsl_fmt_caps(s, 0u) ? s : f;
+    }
+    return f;
+}
+
+uint32_t texel_bytes(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).bytes; }
+
+void narrow_texels(abi::PipeFmt from, abi::PipeFmt to, const uint32_t* src, uint32_t n, uint8_t* dst) {
+    const uint32_t step = fmt_words(from), bytes = texel_bytes(to);
+    const bool bgra = from == kColorFmt;
+    for (uint32_t i = 0; i < n; ++i, src += step, dst += bytes) {
+        if (bytes >= 4u) {
+            __builtin_memcpy(dst, src, bytes);
+            continue;
+        }
+        dst[0] = static_cast<uint8_t>(bgra ? src[0] >> 16 : src[0]);
+        if (bytes == 2u) dst[1] = static_cast<uint8_t>(src[0] >> 8);
+    }
+}
+
+bool fmt_is_float(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).kind == gpu::pipe::kFloat; }
+bool fmt_is_snorm(abi::PipeFmt f) { return !gpu::pipe::fmt_info(f).compressed && gpu::pipe::fmt_info(f).kind == gpu::pipe::kSnorm; }
+bool fmt_is_sint(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).kind == gpu::pipe::kSint; }
+bool fmt_is_int(abi::PipeFmt f) { return fmt_is_sint(f) || gpu::pipe::fmt_info(f).kind == gpu::pipe::kUint; }
+bool fmt_wide(abi::PipeFmt f) {
+    return fmt_is_float(f) || fmt_is_snorm(f) || f == PF::kR16G16B16A16Unorm || f == PF::kR16G16Unorm || f == PF::kR16Unorm ||
+           f == PF::kR10G10B10A2Unorm;
+}
+
 void color_fmt_bits(abi::PipeFmt f, GLint bits[4]) {
     const bool r11 = f == abi::PipeFmt::kR11G11B10Float;
-    const bool rgb10 = f == abi::PipeFmt::kR10G10B10A2Unorm;
+    const bool rgb10 = f == abi::PipeFmt::kR10G10B10A2Unorm || f == abi::PipeFmt::kR10G10B10A2Uint;
     const GLint n = r11 ? 11 : rgb10 ? 10 : f == abi::PipeFmt::kR9G9B9E5Float ? 9 : static_cast<GLint>(fmt_words(f) * 8u);
     bits[0] = bits[1] = bits[2] = bits[3] = n;
     if (r11) bits[2] = 10;

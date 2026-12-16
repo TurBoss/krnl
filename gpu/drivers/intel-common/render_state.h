@@ -26,6 +26,8 @@ inline uint32_t fbits(float f) {
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 inline float minf(float a, float b) { return a < b ? a : b; }
 inline float maxf(float a, float b) { return a > b ? a : b; }
+inline uint64_t minu(uint64_t a, uint64_t b) { return a < b ? a : b; }
+inline uint64_t maxu(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
 // Round to nearest through int32: 32-bit ppc lacks the 64-bit float conversion helpers.
 inline float roundf_(float v) {
@@ -113,7 +115,8 @@ template <class SAMPLER_STATE> SAMPLER_STATE sampler_state(const P::Sampler& s, 
                       : s.mip == abi::PipeMipFilter::kNearest || !filter ? SAMPLER_STATE::MIPFILTER_NEAREST
                                                                          : SAMPLER_STATE::MIPFILTER_LINEAR;
     if (s.max_aniso >= 2 && filter) {
-        if (lin_min) x.MinModeFilter = SAMPLER_STATE::MAPFILTER_ANISOTROPIC, x.AnisotropicAlgorithm = 1;
+        if (lin_min) x.MinModeFilter = SAMPLER_STATE::MAPFILTER_ANISOTROPIC;
+        if constexpr (requires { x.AnisotropicAlgorithm; }) x.AnisotropicAlgorithm = lin_min; // since Gen7
         if (lin_mag) x.MagModeFilter = SAMPLER_STATE::MAPFILTER_ANISOTROPIC;
         const uint32_t r = (s.max_aniso - 2) / 2;
         x.MaximumAnisotropy = r > SAMPLER_STATE::RATIO161 ? SAMPLER_STATE::RATIO161 : r;
@@ -127,7 +130,7 @@ template <class SAMPLER_STATE> SAMPLER_STATE sampler_state(const P::Sampler& s, 
     if (t.type == kSurftypeCube && !s.cube_faces) {
         // seamless cube filtering, all coordinates in CUBE mode (i965 genX_state_upload.c)
         // UNVERIFIED: edge texels against the software pipe's cube sampling
-        x.CubeSurfaceControlMode = SAMPLER_STATE::OVERRIDE;
+        x.CubeSurfaceControlMode = 1; // override
         x.TCXAddressControlMode = x.TCYAddressControlMode = x.TCZAddressControlMode = 3;
     } else {
         const bool linear = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
@@ -256,23 +259,15 @@ struct StageState {
     uint32_t push = 0;               // push constant buffer offset
 };
 
-// Push buffer: eu::Program::push vec4s gathered from the constant buffers and the driver values.
+// Writes eu::Program::push vec4s, gathered from the constant buffers and the driver values, to the state at offset out.
 // copied: the command streamer fills in some of them, copy(b, to, from) with the state offset and GPU address of a dword
 template <class Copy>
-bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
-    if (!p.push_regs) return true;
-    uint32_t* q = nullptr;
-    out = b.alloc(p.push_regs * 32, 32, &q);
-    if (!q) return false;
+void push_data(Batch& b, const eu::Program& p, const HwCbuf* cb, const HwCbuf& drv, uint32_t out, bool& copied, Copy&& copy) {
     for (uint32_t k = 0; k < p.push.size() && k < 2 * p.push_regs; ++k) {
         const eu::PushRef& r = p.push[k];
         uint32_t* dst = &b.state[out / 4 + 4 * k];
-        if (r.binding == eu::kDriverCb) {
-            for (uint32_t c = 0; c < 4; ++c) dst[c] = drv[c];
-            continue;
-        }
-        if (r.binding >= P::kMaxCbufs) continue;
-        const HwCbuf& c = cb[r.binding];
+        if (r.binding != eu::kDriverCb && r.binding >= P::kMaxCbufs) continue;
+        const HwCbuf& c = r.binding == eu::kDriverCb ? drv : cb[r.binding];
         const uint64_t at = uint64_t{r.vec4} * 16;
         if (at >= c.bytes) continue; // beyond the bound range: zero, also the rest of a vec4
         const uint32_t n = c.bytes - at < 16 ? static_cast<uint32_t>(c.bytes - at) / 4 : 4;
@@ -285,25 +280,31 @@ bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint
             for (uint32_t w = 0; w < n; ++w) copy(b, out + 16 * k + 4 * w, c.addr + at + 4 * w);
         }
     }
+}
+
+template <class Copy>
+bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
+    if (!p.push_regs) return true;
+    uint32_t* q = nullptr;
+    out = b.alloc(p.push_regs * 32, 32, &q);
+    if (q) push_data(b, p, cb, {reinterpret_cast<const uint8_t*>(drv), 0, 16}, out, copied, copy);
     return !b.oom;
 }
 
-// Surface states and binding table of one stage. Hw describes the generation: kSurf and kAddr are the size of
+// Surface states and binding table of one stage with nrt render targets. Hw describes the generation: kSurf and kAddr are the size of
 // RENDER_SURFACE_STATE and the place of the address in it, surf() and raw() fill it, sampler() and border() the others.
 template <class Hw>
-bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
+bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
                     StageState& st) {
-    const bool fs = p.stage == S::Stage::kFragment;
     for (uint32_t i = 0; i < st.nbt; ++i) b.state[st.bt / 4 + i] = null_ss;
-    if (fs)
-        for (uint32_t i = 0; i < s.nrt && i < st.nbt; ++i) {
-            if (!s.rt[i].bound()) continue; // unbound target keeps the null surface
-            uint32_t* q = nullptr;
-            const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
-            if (!q) return false;
-            Hw::surf(q, s.rt[i], true);
-            b.state[st.bt / 4 + i] = off;
-        }
+    for (uint32_t i = 0; i < nrt && i < st.nbt; ++i) {
+        if (!rt[i].bound()) continue; // unbound target keeps the null surface
+        uint32_t* q = nullptr;
+        const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+        if (!q) return false;
+        Hw::surf(q, rt[i], true);
+        b.state[st.bt / 4 + i] = off;
+    }
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
         if (!(p.tex_mask >> u & 1)) continue;
         uint32_t* q = nullptr;
@@ -349,6 +350,12 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const e
     for (uint32_t u = 0; u < n; ++u)
         if (p.tex_mask >> u & 1) Hw::sampler(&b.state[st.samplers / 4 + 4 * u], bind.samp[u], bind.tex[u], border[u]);
     return !b.oom;
+}
+
+template <class Hw>
+bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
+                    StageState& st) {
+    return stage_surfaces<Hw>(b, s.rt, p.stage == S::Stage::kFragment ? s.nrt : 0, bind, p, null_ss, st);
 }
 
 // Fragment input k reads the VUE slot of the matching vertex output (-1: none).
@@ -435,8 +442,8 @@ bool sbe_attributes(const DrawSetup& s, const eu::Program& vs, const eu::Program
     return true;
 }
 
-// Viewport transform and guardband of SF_CLIP_VIEWPORT
-template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& s) {
+// Viewport transform and guardband of SF_CLIP_VIEWPORT, half: pixels from its centre to the edges
+template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& s, float half = 16384.0f) {
     const P::Viewport& v = s.vp;
     const bool halfz = s.rs.flags & abi::kPipeRsClipHalfZ;
     SF_CLIP_VIEWPORT vp;
@@ -444,15 +451,15 @@ template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& 
     vp.ViewportMatrixElementm22 = halfz ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
     vp.ViewportMatrixElementm30 = v.x + v.w * 0.5f, vp.ViewportMatrixElementm31 = v.y + v.h * 0.5f;
     vp.ViewportMatrixElementm32 = halfz ? v.znear : (v.zfar + v.znear) * 0.5f;
-    // intel_calculate_guardband_size: 16K guardband centred on the render area
+    // intel_calculate_guardband_size: guardband centred on the render area
     const float m00 = vp.ViewportMatrixElementm00, m11 = vp.ViewportMatrixElementm11;
     const float m30 = vp.ViewportMatrixElementm30, m31 = vp.ViewportMatrixElementm31;
     const float fw = static_cast<float>(s.fb_width), fh = static_cast<float>(s.fb_height);
     if (m00 != 0 && m11 != 0) {
         const float x0 = minf(0, minf(m30 + m00, m30 - m00)), x1 = maxf(fw, maxf(m30 + m00, m30 - m00));
         const float y0 = minf(0, minf(m31 + m11, m31 - m11)), y1 = maxf(fh, maxf(m31 + m11, m31 - m11));
-        const float gx0 = (x0 + x1) / 2 - 16384.0f, gx1 = (x0 + x1) / 2 + 16384.0f;
-        const float gy0 = (y0 + y1) / 2 - 16384.0f, gy1 = (y0 + y1) / 2 + 16384.0f;
+        const float gx0 = (x0 + x1) / 2 - half, gx1 = (x0 + x1) / 2 + half;
+        const float gy0 = (y0 + y1) / 2 - half, gy1 = (y0 + y1) / 2 + half;
         vp.XMinClipGuardband = (gx0 - m30) / m00, vp.XMaxClipGuardband = (gx1 - m30) / m00;
         const float ya = (gy0 - m31) / m11, yb = (gy1 - m31) / m11;
         vp.YMinClipGuardband = minf(ya, yb), vp.YMaxClipGuardband = maxf(ya, yb);
@@ -460,16 +467,29 @@ template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& 
     return vp;
 }
 
-template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const DrawSetup& s) {
+// viewport: also cut at the viewport, as the guardband is larger and the extents test only exists since Gen8
+template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const DrawSetup& s, bool viewport = false) {
+    uint64_t x0 = 0, y0 = 0, x1 = 0x10000, y1 = 0x10000; // x1, y1 exclusive
+    if (s.scissor_en) {
+        x0 = s.scissor.x, y0 = s.scissor.y;
+        x1 = minu(x1, x0 + s.scissor.w), y1 = minu(y1, y0 + s.scissor.h);
+    }
+    if (viewport) {
+        auto first = [](float v) { // pixel with its centre at or behind v
+            v = clampf(v, 0.0f, 65536.0f);
+            const auto n = static_cast<uint32_t>(v);
+            return uint64_t{n} + (v - static_cast<float>(n) > 0.5f);
+        };
+        const P::Viewport& v = s.vp;
+        x0 = maxu(x0, first(minf(v.x, v.x + v.w))), x1 = minu(x1, first(maxf(v.x, v.x + v.w)));
+        y0 = maxu(y0, first(minf(v.y, v.y + v.h))), y1 = minu(y1, first(maxf(v.y, v.y + v.h)));
+    }
     SCISSOR_RECT sc;
-    if (s.scissor_en && s.scissor.w && s.scissor.h) {
-        const uint64_t x1 = uint64_t{s.scissor.x} + s.scissor.w - 1, y1 = uint64_t{s.scissor.y} + s.scissor.h - 1;
-        sc.ScissorRectangleXMin = s.scissor.x > 0xffff ? 0xffff : s.scissor.x;
-        sc.ScissorRectangleYMin = s.scissor.y > 0xffff ? 0xffff : s.scissor.y;
-        sc.ScissorRectangleXMax = static_cast<uint32_t>(x1 > 0xffff ? 0xffff : x1);
-        sc.ScissorRectangleYMax = static_cast<uint32_t>(y1 > 0xffff ? 0xffff : y1);
-    } else if (s.scissor_en) {
+    if (x0 >= x1 || y0 >= y1) {
         sc.ScissorRectangleXMin = sc.ScissorRectangleYMin = 1; // empty (iris)
+    } else if (s.scissor_en || viewport) {
+        sc.ScissorRectangleXMin = static_cast<uint32_t>(x0), sc.ScissorRectangleXMax = static_cast<uint32_t>(x1 - 1);
+        sc.ScissorRectangleYMin = static_cast<uint32_t>(y0), sc.ScissorRectangleYMax = static_cast<uint32_t>(y1 - 1);
     }
     return sc;
 }

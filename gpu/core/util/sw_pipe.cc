@@ -78,7 +78,7 @@ struct VsOut {
     uint32_t dst[4]; // attribute offsets per component (kNone = unused)
 };
 
-enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsConst };
+enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsConst };
 struct FsIn {
     uint32_t reg;
     uint8_t kind;
@@ -425,7 +425,7 @@ struct Ctx {
 
     // Geometry shader: the VS output of every input (vertices hold the inputs), the open output primitive
     Vec<uint32_t> gins;
-    uint32_t gprim_in = kNone, gcount = 0, gn = 0, gnext = 0;
+    uint32_t gprim_in = kNone, ginv_in = kNone, gcount = 0, gn = 0, gnext = 0;
     int32_t ga = -1, gb = -1;
     bool in_gs = false;
     uint32_t prim_id = 0, layers = 1, cur_layer = 0;
@@ -644,6 +644,7 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kFrontFace) in.kind = kFsFrontFace;
             else if (io.sem == Sem::kPointCoord) in.kind = kFsPointCoord;
             else if (io.sem == Sem::kPrimitiveId && !gsp) in.kind = kFsPrimId;
+            else if (io.sem == Sem::kLayer) in.kind = kFsLayer;
             else if (vs_find(io.sem, io.index) != kNone) {
                 const bool flat = io.interp == Interp::kFlat || io.sem == Sem::kPrimitiveId || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
                 const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
@@ -674,8 +675,9 @@ bool Ctx::setup_link() {
         if (!gins.resize(n)) return false;
         for (uint32_t i = 0; i < n; ++i) {
             const shader::Io& io = ip::input(gsp, i);
-            gins[i] = io.sem == Sem::kPrimitiveId ? kNone : ip::find_output(vsp, io.sem, io.index);
+            gins[i] = shader::gs_prim_input(io.sem) ? kNone : ip::find_output(vsp, io.sem, io.index);
             if (io.sem == Sem::kPrimitiveId) gprim_in = i;
+            if (io.sem == Sem::kInvocationId) ginv_in = i;
         }
         if (4 * n > words) words = 4 * n;
     }
@@ -970,8 +972,12 @@ void Ctx::geometry(const int32_t* slots, uint32_t n) {
         for (uint32_t i = 0; i < nin; ++i)
             for (uint32_t c = 0; c < 4; ++c) gm.in(i, k)->v[c][0] = i == gprim_in ? prim_id : at[4 * i + c];
     }
-    in_gs = true, gcount = gn = 0;
-    gm.run(1, false);
+    in_gs = true;
+    for (uint32_t i = 0; i < ip::info(gsp).gs_invocations; ++i) {
+        if (ginv_in != kNone) gm.in(ginv_in, 0)->v[0][0] = i;
+        gcount = gn = 0;
+        gm.run(1, false);
+    }
     in_gs = false;
 }
 
@@ -1488,8 +1494,8 @@ void Ctx::prim_setup(const Tri& t) {
                 __builtin_memcpy(&v, t.flat + off + c, 4);
                 r.v[c][0] = r.v[c][1] = r.v[c][2] = r.v[c][3] = v;
             }
-        } else if (in.kind == kFsFrontFace || in.kind == kFsPrimId) {
-            const uint32_t v = in.kind == kFsPrimId ? prim_id : t.front ? ~0u : 0u;
+        } else if (in.kind == kFsFrontFace || in.kind == kFsPrimId || in.kind == kFsLayer) {
+            const uint32_t v = in.kind == kFsPrimId ? prim_id : in.kind == kFsLayer ? cur_layer : t.front ? ~0u : 0u;
             for (uint32_t c = 0; c < 4; ++c) r.v[c][0] = r.v[c][1] = r.v[c][2] = r.v[c][3] = v;
         }
     }
@@ -1769,6 +1775,21 @@ bool pack_int(PipeFmt fmt, const uint32_t c[4], uint8_t* out) {
     }
 }
 
+template <PipeFmt F> bool unpack_int_fmt(const uint8_t* p, uint32_t o[4]) {
+    if constexpr (px_int<F>()) return Px<F>::unpack_i(p, o), true;
+    else return false;
+}
+
+bool unpack_int(PipeFmt fmt, const uint8_t* p, uint32_t o[4]) {
+    switch (fmt) {
+#define SW_UNPACK_INT(x)                                                                                               \
+    case PipeFmt::x: return unpack_int_fmt<PipeFmt::x>(p, o);
+        SW_COLOR_FORMATS(SW_UNPACK_INT)
+#undef SW_UNPACK_INT
+    default: return false;
+    }
+}
+
 using UnpackFn = void (*)(const uint8_t*, float[4]);
 UnpackFn unpack_fn(PipeFmt fmt) {
     switch (fmt) {
@@ -1903,7 +1924,8 @@ bool sw_pipe_blit(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, c
     if (!unpack || !pack_any(dst.fmt, probe, tmp)) return false;
     // Sample at destination pixel centres mapped into the source rectangle; linear clamps to the source surface.
     const float kx = static_cast<float>(sr.w) / static_cast<float>(dr.w), ky = static_cast<float>(sr.h) / static_cast<float>(dr.h);
-    const bool linear = scaled && filter == abi::PipeFilter::kLinear;
+    const bool ints = pipe::fmt_is_integer(src.fmt) && pipe::fmt_is_integer(dst.fmt); // beyond float precision
+    const bool linear = scaled && !ints && filter == abi::PipeFilter::kLinear;
     auto texel = [&](int32_t x, int32_t y, float o[4]) {
         x = x < 0 ? 0 : (x >= sw ? sw - 1 : x), y = y < 0 ? 0 : (y >= sh ? sh - 1 : y);
         unpack(sb + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
@@ -1927,7 +1949,13 @@ bool sw_pipe_blit(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, c
             } else {
                 int32_t sx = static_cast<int32_t>(fx), sy = static_cast<int32_t>(fy);
                 const int32_t xmax = static_cast<int32_t>(sr.x + sr.w) - 1, ymax = static_cast<int32_t>(sr.y + sr.h) - 1;
-                texel(sx < xmax ? sx : xmax, sy < ymax ? sy : ymax, c);
+                sx = sx < xmax ? sx : xmax, sy = sy < ymax ? sy : ymax;
+                if (uint32_t v[4]; ints) {
+                    (void)(unpack_int(src.fmt, sb + uint64_t(sy) * src.pitch + uint64_t(sx) * sbpp, v) &&
+                           pack_int(dst.fmt, v, row + uint64_t{dr.x + x} * dbpp));
+                    continue;
+                }
+                texel(sx, sy, c);
             }
             pack_any(dst.fmt, c, row + uint64_t{dr.x + x} * dbpp);
         }
@@ -2027,6 +2055,7 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     uint8_t tmp[16];
     const bool raw = dst.fmt == src.fmt && !linear && ns == 1;
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
+    const bool ints = color && pipe::fmt_is_integer(src.fmt) && pipe::fmt_is_integer(dst.fmt); // beyond float precision
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;
     const bool f32s8 = zs && dst.fmt == PipeFmt::kZ32FloatS8X24Uint && !zconv;
@@ -2073,6 +2102,8 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                 st32(d, (ld32(d) & keep) | (ld32(s) & ~keep));
             } else if (raw) {
                 __builtin_memcpy(d, s, dbpp);
+            } else if (uint32_t v[4]; ints) {
+                (void)(unpack_int(src.fmt, s, v) && pack_int(dst.fmt, v, d));
             } else {
                 float c[4];
                 if (linear) {

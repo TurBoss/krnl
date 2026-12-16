@@ -5,9 +5,8 @@
 // Every batch programs the whole pipeline, in the order of Mesa iris_upload_dirty_render_state
 // (src/gallium/drivers/iris/iris_state.c). Field values follow iris / anv / isl unless noted.
 
-#include "drivers/intel-common/render_state.h"
+#include "render_cmd.h"
 #include "regs.h"
-#include "xe_genxml.h"
 
 namespace fb::xe {
 
@@ -15,8 +14,6 @@ namespace {
 
 using namespace gx;
 
-// MOCS index 5 (WB, L3) << 1: DG1 table (i915 intel_mocs.c dg1_mocs_table, Mesa isl_mocs)
-constexpr uint32_t kMocs = 10;
 // DG1 (Mesa intel_device_info.c): 546 VS threads, 768 KB URB in 8 L3 banks, 32 KB push constants
 constexpr uint32_t kVsThreads = 546, kPsThreadsPerPsd = 63, kGsThreads = 336, kUrbKb = 768, kL3Banks = 8, kPushKb = 32;
 constexpr UrbLimits kUrb = {kUrbKb - 4 * kL3Banks, kPushKb, 64, 3576, 16, 1548};
@@ -24,6 +21,8 @@ constexpr uint32_t kEdgeVb = 30;       // vertex buffer slot of the polygon edge
 constexpr uint32_t kConstVb = 31;       // vertex buffer slot of constant attributes and the SGVS element
 static_assert(P::kMaxVertexBuffers <= kEdgeVb);
 constexpr uint32_t kSlotBytes = 16;     // constant attribute bytes per location
+
+} // namespace
 
 void pipe_control(Batch& b, const PIPE_CONTROL& pc, uint32_t scratch) {
     if (uint32_t* p = put_cmd(b, pc); p && pc.PostSyncOperation) {
@@ -41,6 +40,32 @@ void end_of_pipe(Batch& b, uint32_t scratch, bool depth) {
     pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     pipe_control(b, pc, scratch);
 }
+
+// iris_emit_end_of_pipe_sync around STATE_BASE_ADDRESS
+void base_addresses(Batch& b, uint32_t scratch) {
+    end_of_pipe(b, scratch, true);
+    STATE_BASE_ADDRESS sba;
+    sba.GeneralStateBaseAddressModifyEnable = sba.SurfaceStateBaseAddressModifyEnable = true;
+    sba.DynamicStateBaseAddressModifyEnable = sba.IndirectObjectBaseAddressModifyEnable = true;
+    sba.InstructionBaseAddressModifyEnable = true;
+    sba.GeneralStateMOCS = sba.StatelessDataPortAccessMOCS = sba.SurfaceStateMOCS = sba.DynamicStateMOCS = kMocs;
+    sba.IndirectObjectMOCS = sba.InstructionMOCS = sba.BindlessSurfaceStateMOCS = kMocs;
+    sba.BindlessSamplerStateMOCS = kMocs;
+    sba.InstructionBaseAddress = 0; // kernels are anywhere in the 4 GiB of the GGTT
+    sba.GeneralStateBufferSizeModifyEnable = sba.DynamicStateBufferSizeModifyEnable = true;
+    sba.IndirectObjectBufferSizeModifyEnable = sba.InstructionBuffersizeModifyEnable = true;
+    sba.GeneralStateBufferSize = sba.DynamicStateBufferSize = 0xfffff;
+    sba.IndirectObjectBufferSize = sba.InstructionBufferSize = 0xfffff;
+    if (uint32_t* x = put_cmd(b, sba)) b.reloc_cmd(x + 4), b.reloc_cmd(x + 6); // chunk start
+    PIPE_CONTROL inv;
+    inv.CommandStreamerStallEnable = true, inv.TextureCacheInvalidationEnable = true;
+    inv.ConstantCacheInvalidationEnable = true, inv.StateCacheInvalidationEnable = true;
+    inv.VFCacheInvalidationEnable = true, inv.L3ReadOnlyCacheInvalidationEnable = true;
+    inv.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
+    pipe_control(b, inv, scratch);
+}
+
+namespace {
 
 // Stores PS_DEPTH_COUNT; gen10+ needs a depth stall of its own first (iris_query.c write_value).
 void depth_count(Batch& b, uint64_t addr) {
@@ -69,18 +94,18 @@ void store_count(Batch& b, uint32_t kind, uint64_t addr) {
     else store_counter(b, kind == kCountGenerated ? reg::kClInvocationCount : reg::kSoNumPrimsWritten0, addr);
 }
 
+} // namespace
+
 void lri(Batch& b, uint32_t reg, uint32_t v) {
     MI_LOAD_REGISTER_IMM l;
     l.RegisterOffset = reg, l.DataDWord = v;
     put_cmd(b, l);
 }
 
-uint32_t surf_type(const HwSurf& s) { return s.type; }
-
 // RENDER_SURFACE_STATE (isl_genX(surf_fill_state) for the subset the driver uses).
 void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     RENDER_SURFACE_STATE r;
-    r.SurfaceType = surf_type(h);
+    r.SurfaceType = h.type;
     if (h.type == kSurftypeNull) {
         r.SurfaceFormat = 215; // R32_UINT (isl_null_fill_state)
         r.TileMode = RENDER_SURFACE_STATE::YMAJOR;
@@ -138,7 +163,7 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     r.SurfaceFormat = 511; // RAW
     r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4;
     r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
-    r.Width = n & 0x7f, r.Height = (n >> 7) & 0x3fff, r.Depth = (n >> 21) & 0x3ff;
+    r.Width = n & 0x7f, r.Height = (n >> 7) & 0x3fff, r.Depth = n >> 21;
     r.MOCS = kMocs;
     r.ShaderChannelSelectRed = 4, r.ShaderChannelSelectGreen = 5, r.ShaderChannelSelectBlue = 6;
     r.ShaderChannelSelectAlpha = 7;
@@ -159,14 +184,7 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     x.pack(p);
 }
 
-// For stage_surfaces()
-struct Hw {
-    static constexpr uint32_t kSurf = 64, kAddr = 32;
-    static constexpr auto surf = fill_rss;
-    static constexpr auto raw = fill_raw;
-    static constexpr auto sampler = fill_sampler;
-    static constexpr auto border = border_color;
-};
+namespace {
 
 // Sample locations (intel_sample_positions.h has the same ones)
 T3DSTATE_SAMPLE_PATTERN sample_pattern() {
@@ -185,7 +203,11 @@ T3DSTATE_SAMPLE_PATTERN sample_pattern() {
     return p;
 }
 
+} // namespace
+
 uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
+
+namespace {
 
 uint32_t cull_mode(abi::PipeCull c) {
     switch (c) {
@@ -197,12 +219,16 @@ uint32_t cull_mode(abi::PipeCull c) {
     return T3DSTATE_RASTER::CULLMODE_NONE;
 }
 
+} // namespace
+
 // UNVERIFIED: visibility to the push constant fetch after the CS-stall / constant-invalidate PIPE_CONTROL
 void copy_dword(Batch& b, uint32_t to, uint64_t from) {
     MI_COPY_MEM_MEM m;
     m.DestinationMemoryAddress = to, m.SourceMemoryAddress = from;
     if (uint32_t* x = put_cmd(b, m)) b.reloc_cmd(x + 1);
 }
+
+namespace {
 
 // Stream output stage
 bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
@@ -382,26 +408,28 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
 // UNVERIFIED (not applied, unclear for DG1 from i915 / Mesa): the binding table pool in a fresh context,
 // Wa_16011448509 and the gen12 A0 buffer workaround.
 
-// Grows the stages' scratch memory to what the bound programs need; runs before the draw batch is built.
-// The hardware indexes it by thread ID: max_vs_threads, and 128 per PSD for 8 subslices (intel_device_info.c).
-bool scratch_ready(Device& d, const DrawSetup& s) {
-    constexpr uint32_t kIds[3] = {kVsThreads, 128 * 8, kGsThreads};
+// Grows a stage's scratch memory to what a program needs; runs before its batch is built. The hardware indexes it by thread
+// ID: max_vs_threads, 128 per PSD for 8 subslices, 128 per dual subslice for compute (intel_device_info.c).
+bool scratch_grow(Device& d, ScratchStage k, uint32_t need) {
+    constexpr uint32_t kIds[kScratchStages] = {kVsThreads, 128 * 8, kGsThreads, 128 * 6};
     Render& r = *d.r3d;
-    const uint32_t need[3] = {s.vs->prog.scratch, s.fs->prog.scratch, s.gs ? s.gs->prog.scratch : 0};
-    for (uint32_t k = 0; k < 3; ++k) {
-        if (need[k] <= r.scratch_thread[k]) continue;
-        uint32_t bytes = 1024;
-        while (bytes < need[k]) bytes *= 2;
-        if (r.scratch[k]) {
-            if (!gpu_idle(d)) return false;
-            lmem_free(d, r.scratch[k]);
-            r.scratch_thread[k] = 0;
-        }
-        r.scratch[k] = driver_alloc(d, uint64_t{bytes} * kIds[k]);
-        if (!r.scratch[k]) return false;
-        r.scratch_thread[k] = bytes;
+    if (need <= r.scratch_thread[k]) return true;
+    uint32_t bytes = 1024;
+    while (bytes < need) bytes *= 2;
+    if (r.scratch[k]) {
+        if (!gpu_idle(d)) return false;
+        lmem_free(d, r.scratch[k]);
+        r.scratch_thread[k] = 0;
     }
+    r.scratch[k] = driver_alloc(d, uint64_t{bytes} * kIds[k]);
+    if (!r.scratch[k]) return false;
+    r.scratch_thread[k] = bytes;
     return true;
+}
+
+bool scratch_ready(Device& d, const DrawSetup& s) {
+    return scratch_grow(d, kScratchVs, s.vs->prog.scratch) && scratch_grow(d, kScratchFs, s.fs->prog.scratch) &&
+           (!s.gs || scratch_grow(d, kScratchGs, s.gs->prog.scratch));
 }
 
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
@@ -439,26 +467,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
 
     if (!next) {
         // pipeline flush, then state base addresses (iris_emit_end_of_pipe_sync around STATE_BASE_ADDRESS)
-        end_of_pipe(b, scratch, true);
-        STATE_BASE_ADDRESS sba;
-        sba.GeneralStateBaseAddressModifyEnable = sba.SurfaceStateBaseAddressModifyEnable = true;
-        sba.DynamicStateBaseAddressModifyEnable = sba.IndirectObjectBaseAddressModifyEnable = true;
-        sba.InstructionBaseAddressModifyEnable = true;
-        sba.GeneralStateMOCS = sba.StatelessDataPortAccessMOCS = sba.SurfaceStateMOCS = sba.DynamicStateMOCS = kMocs;
-        sba.IndirectObjectMOCS = sba.InstructionMOCS = sba.BindlessSurfaceStateMOCS = kMocs;
-        sba.BindlessSamplerStateMOCS = kMocs;
-        sba.InstructionBaseAddress = 0; // kernels are anywhere in the 4 GiB of the GGTT
-        sba.GeneralStateBufferSizeModifyEnable = sba.DynamicStateBufferSizeModifyEnable = true;
-        sba.IndirectObjectBufferSizeModifyEnable = sba.InstructionBuffersizeModifyEnable = true;
-        sba.GeneralStateBufferSize = sba.DynamicStateBufferSize = 0xfffff;
-        sba.IndirectObjectBufferSize = sba.InstructionBufferSize = 0xfffff;
-        if (uint32_t* x = put_cmd(b, sba)) b.reloc_cmd(x + 4), b.reloc_cmd(x + 6); // chunk start
-        PIPE_CONTROL inv;
-        inv.CommandStreamerStallEnable = true, inv.TextureCacheInvalidationEnable = true;
-        inv.ConstantCacheInvalidationEnable = true, inv.StateCacheInvalidationEnable = true;
-        inv.VFCacheInvalidationEnable = true, inv.L3ReadOnlyCacheInvalidationEnable = true;
-        inv.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
-        pipe_control(b, inv, scratch);
+        base_addresses(b, scratch);
 
         // context-level state, re-emitted per batch (iris_init_render_context)
         T3DSTATE_DRAWING_RECTANGLE dr;
@@ -528,7 +537,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     }
 
     const bool multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage, to_one = s.samples > 1 && s.ms.alpha_to_one;
+    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     // blend state
     {
         const uint32_t n = s.nrt ? s.nrt : 1;
@@ -668,7 +677,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             g.Enable = g.StatisticsEnable = g.IncludeVertexHandles = true, g.IncludePrimitiveID = gs->gs_prim_id;
             g.DispatchMode = T3DSTATE_GS::DISPATCH_MODE_SIMD8, g.MaximumNumberofThreads = kGsThreads - 1;
             g.DispatchGRFStartRegisterForURBData = gs->grf_start & 15, g.DispatchGRFStartRegisterForURBData54 = gs->grf_start >> 4;
-            g.ExpectedVertexCount = S::gs_prim_vertices(s.gs_in);
+            g.ExpectedVertexCount = S::gs_prim_vertices(s.gs_in), g.InstanceControl = gs->gs_invocations - 1;
             g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
             g.OutputVertexSize = (gs->vue_slots + 1) / 2 * 2 - 1;
             g.ControlDataFormat = s.gs_out == S::GsPrim::kPoints ? T3DSTATE_GS::SID : T3DSTATE_GS::CUT;
@@ -923,7 +932,7 @@ void emit_finish(Batch& b) {
 }
 
 // The flush and invalidation at the start of every draw batch make the stores visible to it.
-bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first) {
+bool emit_store(Device&, Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first) {
     constexpr uint32_t kHeader = 3, kMaxQwords = 510; // per command, the limit xe_migrate.c uses
     uint32_t* q = nullptr;
     if (first) end_of_pipe(b, b.alloc(16, 16, &q), true);
@@ -950,7 +959,7 @@ bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_
 }
 
 // Written once the commands before it have finished and their targets are flushed
-void timestamp(Batch& b, uint64_t addr) {
+void timestamp(Device&, Batch& b, uint64_t addr) {
     PIPE_CONTROL pc;
     pc.RenderTargetCacheFlushEnable = pc.DepthCacheFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
     pc.DepthStallEnable = true; // Wa_1409600907

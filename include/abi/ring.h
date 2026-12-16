@@ -104,6 +104,7 @@ enum ServeFlags : uint32_t {
     kServeBatch    = 2u, // accepts linked request batches
     kServeTerminal = 4u, // answers kIsatty for its descriptors
     kServeOpenNotify = 8u, // exact path: receives kOpen (file_offset = op_flags), replies fid or error
+    kServeStreaming = 16u, // replies take as long as it takes, e.g. until an event: they do not time out
 };
 
 enum ProtFlags : uint32_t {

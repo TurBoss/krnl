@@ -45,20 +45,25 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
                           bool spill) {
     const char* e = nullptr;
     const Gen& g = o.gen ? *o.gen : gfx12();
-    if (g.verx10 != 120 && g.verx10 != 75) return "no code generation for this hardware generation";
+    if (g.verx10 != 120 && g.verx10 != 75 && g.verx10 != 60) return "no code generation for this hardware generation";
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
+    const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
+    gpu::shader::Module steps;
+    if (gs6)
+        if (const char* bad = lower_gs6(m, o, steps)) return bad;
     uint32_t effort = o.optimize ? 2 : 0; // 2: scheduled, 1: message results used in place, 0: spilling
+    uint32_t pushed = ~0u;
     for (;;) {
         p = Program{};
         p.stage = m.stage;
-        Isel is(m, opt, g, simd, p);
+        Isel is(gs6 ? steps : m, opt, g, simd, p);
         e = is.run();
         uint32_t hi = kGrfs;
         if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;
         if (!e && o.optimize) e = optimize(is.code, is.regs, is.payload_end, simd, effort > 0, g);
         if (!e) e = lower_constants(is.code, is.regs);
-        if (!e && effort == 2) e = schedule(is.code, is.regs, is.payload_end, hi * 3 / 4);
+        if (!e && effort == 2) e = schedule(is.code, is.regs, is.payload_end, hi * 3 / 4, g);
         if (!e) e = allocate(is.code, is.regs, is.payload_end, hi, spill && !effort, p.scratch, p.spilled, g);
         if (p.gs_dual && (e == kNoRoom || (e == kPressure && effort < 2))) { // one primitive instead of two before spilling
             opt.gs_single = true, effort = o.optimize ? 2 : 0;
@@ -68,8 +73,8 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
             --effort;
             continue;
         }
-        if (e == kNoRoom && p.push_regs) { // fewer push constants leave more registers
-            opt.max_push_regs = p.push_regs / 2;
+        if (e == kNoRoom && p.push_regs && p.push_regs < pushed) { // fewer push constants leave more registers
+            opt.max_push_regs = p.push_regs / 2, pushed = p.push_regs;
             continue;
         }
         if (!e && !prog.reserve(is.code.size())) e = "out of memory";
@@ -102,10 +107,18 @@ static const char* add_simd16(const gpu::shader::Module& m, const CgOptions& o, 
     return p.code.append(w.code.data(), w.code.size()) && !p.code.failed() ? nullptr : "out of memory";
 }
 
+// 16 channels where a workgroup fills them and the registers suffice, else 8 as long as it has threads enough
+static const char* compile_compute(const gpu::shader::Module& m, const CgOptions& o, Program& p) {
+    const uint64_t n = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
+    const bool fits8 = n <= 8 * kMaxCsThreads;
+    if (n > 8 && o.simd16 && !compile_width(m, o, 16, p, nullptr, false)) return nullptr;
+    return compile_width(m, o, fits8 ? 8 : 16, p, nullptr);
+}
+
 } // namespace cg
 
 bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err) {
-    const char* e = cg::compile_width(m, o, 8, p, nullptr);
+    const char* e = m.stage == gpu::shader::Stage::kCompute ? cg::compile_compute(m, o, p) : cg::compile_width(m, o, 8, p, nullptr);
     if (!e && o.simd16 && m.stage == gpu::shader::Stage::kFragment) e = cg::add_simd16(m, o, p);
     if (e && err) *err = e;
     return !e;

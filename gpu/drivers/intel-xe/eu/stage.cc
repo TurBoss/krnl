@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
+// Gfx6 follows the elk compiler of current Mesa (elk_lower_logical_sends.cpp, elk_vec4_visitor.cpp, elk_eu_emit.c).
 // Payload layouts, message descriptors and payload orders follow Mesa 21.3.9 for verx10 120 and 75: brw_fs.cpp
 // (setup_vs_payload, setup_fs_payload_gfx6, assign_*_urb_setup, lower_fb_write_logical_send,
 // lower_sampler_logical_send_gfx7, lower_varying_pull_constant_logical_send), brw_fs_visitor.cpp
@@ -85,9 +86,11 @@ const char* Isel::plan_constants() {
     bool driver = false;
     for (const S::Io& io : m.inputs)
         driver |= (m.stage == S::Stage::kVertex && io.sem == S::Sem::kVertexId) ||
-                  (m.stage == S::Stage::kFragment && io.sem == S::Sem::kFragCoord);
+                  (m.stage == S::Stage::kFragment && io.sem == S::Sem::kFragCoord) || io.sem == S::Sem::kNumGroups;
     Vec<PushRef> cand;
     if (driver) cand.push({kDriverCb, 0});
+    for (const S::Image& i : m.images) cand.push({kDriverCb, 1u + i.unit});
+    const size_t fixed = cand.size(); // never pulled
     auto note_pull = [&](uint16_t b) {
         for (uint16_t x : p.pull)
             if (x == b) return;
@@ -98,7 +101,7 @@ const char* Isel::plan_constants() {
         for (uint32_t k = 0; k < ns; ++k) {
             const S::Src& s = in.src[k];
             if (s.file != S::File::kConst) continue;
-            if (s.rel != S::kNoRel) {
+            if (s.rel != S::kNoRel || (s.buf < 32 && o.pull_bufs >> s.buf & 1)) {
                 note_pull(s.buf);
                 continue;
             }
@@ -107,7 +110,7 @@ const char* Isel::plan_constants() {
             if (!seen) cand.push({s.buf, s.index});
         }
     }
-    const size_t max = size_t{o.max_push_regs} * 2;
+    const size_t max = size_t{o.max_push_regs} * 2 > fixed ? size_t{o.max_push_regs} * 2 : fixed;
     for (size_t k = 0; k < cand.size(); ++k) {
         if (k < max) p.push.push(cand[k]);
         else note_pull(cand[k].binding);
@@ -119,8 +122,8 @@ const char* Isel::plan_constants() {
     return nullptr;
 }
 
-// Constant buffer vec4 through an untyped surface read (Gfx12 varying pull constant path); lanes get
-// their own offsets, so uniform and relative accesses share it. Indices outside the declaration read 0.
+// Constant buffer vec4 through an untyped surface read (Gfx12 varying pull constant path), or a texel fetch on Gfx6; lanes
+// get their own offsets, so uniform and relative accesses share it. Indices outside the declaration read 0.
 Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
     for (const Pulled& e : pulled)
         if (e.buf == s.buf && e.index == s.index && e.rel == s.rel && e.rel_comp == s.rel_comp) return e.c[comp];
@@ -142,15 +145,15 @@ Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
         emit(Op::kAdd, typed(idx, Type::kD), vreg(temp_v(s.rel, s.rel_comp & 3), Type::kD),
              imm(s.index, Type::kD));
     }
-    const Opnd off = vtmp(Type::kUD);
-    if (idx.r.is_imm()) {
-        emit(Op::kMov, off, imm(idx.r.imm * 16, Type::kUD));
-    } else {
-        emit(Op::kShl, off, idx, imm(4, Type::kUD));
-    }
+    const bool texel = g.verx10 < 70;
+    const Opnd off = texel ? idx : vtmp(Type::kUD);
+    if (!texel && idx.r.is_imm()) emit(Op::kMov, off, imm(idx.r.imm * 16, Type::kUD));
+    else if (!texel) emit(Op::kShl, off, idx, imm(4, Type::kUD));
     const Opnd msg = payload(wr);
     msg_mov(msg, 0, off);
-    const Opnd r = send(hdc_untyped(false, static_cast<uint8_t>(kBtCbuf + k), 4, simd, g), msg, wr, 4 * wr);
+    SamplerMsg ld;
+    ld.op = Sample::kLd, ld.bti = static_cast<uint8_t>(kBtCbuf + k), ld.simd = static_cast<uint8_t>(simd);
+    const Opnd r = send(texel ? eu::sampler(ld, g) : hdc_untyped(false, ld.bti, 4, simd, g), msg, wr, 4 * wr);
     for (uint32_t c = 0; c < 4; ++c) {
         e.c[c] = vtmp(Type::kUD);
         emit(Op::kMov, e.c[c], resp(r, c, Type::kUD));
@@ -168,6 +171,17 @@ Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
 // ------------------------------------------------------------------------------------------- inputs
 
 Opnd Isel::input(uint32_t idx, uint32_t comp) { return in[idx * 4 + comp]; }
+
+bool Isel::used_inputs(Vec<uint8_t>& used) const {
+    const size_t ni = m.inputs.size();
+    if (!used.resize(ni)) return false;
+    for (uint8_t& u : used) u = 0;
+    for (const S::Inst& x : m.code)
+        for (uint32_t k = 0; k < S::op_info(x.op).srcs; ++k)
+            if (x.src[k].file == S::File::kInput && x.src[k].index < ni)
+                for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(x.src[k].swizzle, c);
+    return true;
+}
 
 const char* Isel::prologue() {
     const uint32_t ni = static_cast<uint32_t>(m.inputs.size());
@@ -218,6 +232,7 @@ const char* Isel::prologue() {
     }
 
     if (m.stage == S::Stage::kGeometry) return gs_prologue();
+    if (m.stage == S::Stage::kCompute) return cs_prologue();
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, push constants, setup data
     bool fragcoord = false;
@@ -258,22 +273,14 @@ const char* Isel::prologue() {
     for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
     halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
     if (p.kills) {
-        // f1.0 tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
+        // a flag tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
         Opnd f;
-        f.r = flag(2);
+        f.r = flag(live_flag);
         once(emit(Op::kMov, f, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}));
     }
 
-    // components read anywhere
     Vec<uint8_t> used;
-    if (!used.resize(ni)) return "out of memory";
-    for (uint8_t& u : used) u = 0;
-    for (const S::Inst& x : m.code) {
-        const uint32_t ns = S::op_info(x.op).srcs;
-        for (uint32_t k = 0; k < ns; ++k)
-            if (x.src[k].file == S::File::kInput && x.src[k].index < ni)
-                for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(x.src[k].swizzle, c);
-    }
+    if (!used_inputs(used)) return "out of memory";
 
     const Reg facing = g.verx10 >= 120 ? grf(1, Type::kUD, 4) : grf(0, Type::kUD);
     for (uint32_t i = 0; i < ni; ++i) {
@@ -402,11 +409,11 @@ void Isel::kill(const S::Inst& x) {
         c = &emit(Op::kCmp, n, v, imm(0, Type::kUD));
         c->i.cmod = kCmZ;
     }
-    // predicated on and updating f1.0: discarded pixels stay off
-    c->i.pred = kPredNormal, c->i.flag = 2;
+    // predicated on and updating the flag: discarded pixels stay off
+    c->i.pred = kPredNormal, c->i.flag = live_flag;
     if (!halts) return;
     VInst& h = emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV});
-    h.i.pred = kPredNormal, h.i.pred_inv = true, h.i.flag = 2;
+    h.i.pred = kPredNormal, h.i.pred_inv = true, h.i.flag = live_flag;
 }
 
 // One sampler message for all channels, or one per 8 channels where SIMD16 has none (gradients) or it is too long.
@@ -417,7 +424,9 @@ void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32
     if (fetch_op || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
     // the descriptor has 4 bits for the sampler: a header moves the state pointer of g0.3 for higher ones
     const bool g4 = s.op == Sample::kGather4 || s.op == Sample::kGather4C;
-    const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank || g4 || dw2 ? 1 : 0;
+    const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u;
+    const uint32_t hdr = bank || (g4 && g.verx10 >= 70) || dw2 ? 1 : 0;
+    if (bank && g.verx10 < 70) return fail("more than 16 samplers");
     d.sampler &= 15;
     const bool split = simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || hdr + n * wr > kMaxMlen);
     const uint32_t parts = split ? 2 : 1, pw = wr / parts;
@@ -425,11 +434,12 @@ void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32
     Opnd head;
     if (hdr) {
         head = vreg(new_v(1), Type::kUD);
-        width(emit(Op::kMov, head, imm(0, Type::kUD)), 8).i.nomask = true;
+        const bool copy = g.verx10 < 70; // all of g0
+        width(emit(Op::kMov, head, copy ? phys(0, Type::kUD) : imm(0, Type::kUD)), 8).i.nomask = true;
         Opnd ptr = head;
         ptr.r = grf(0, Type::kUD, 12);
         const Opnd g0{scalar(ptr.r), kNoV};
-        once(emit(Op::kAnd, ptr, g0, imm(0xffffffe0u, Type::kUD))).partial = true;
+        if (!copy) once(emit(Op::kAnd, ptr, g0, imm(0xffffffe0u, Type::kUD))).partial = true;
         Opnd from = ptr;
         from.r = scalar(ptr.r);
         if (bank) once(emit(Op::kAdd, ptr, from, imm(bank * 16 * kSamplerStateBytes, Type::kUD))).partial = true;
@@ -508,6 +518,43 @@ Opnd Isel::cube_lod(const Opnd p[3], const Opnd g[2][3], Opnd size) {
     return f(Op::kAdd, f(Op::kMul, l, imm(0x3f000000u, Type::kF)), imm(0xbf800000u, Type::kF));
 }
 
+// Level of detail of explicit gradients: log2 of the longer one in texels
+Opnd Isel::grad_lod(const Opnd gr[2][3], const Opnd* size, uint32_t n) {
+    Opnd len[2];
+    for (uint32_t k = 0; k < 2; ++k)
+        for (uint32_t c = 0; c < n; ++c) {
+            Opnd d = gr[k][c];
+            if (size) emit(Op::kMul, d = vtmp(Type::kF), gr[k][c], size[c]);
+            else if (d.r.is_imm()) d = materialize(d);
+            const Opnd t = vtmp(Type::kF);
+            if (c) emit(Op::kMad, t, len[k], d, d);
+            else emit(Op::kMul, t, d, d);
+            len[k] = t;
+        }
+    const Opnd m = vtmp(Type::kF), l = vtmp(Type::kF), r = vtmp(Type::kF);
+    emit(Op::kSel, m, len[0], len[1]).i.cmod = kCmGe;
+    math(kMathLog, l, m);
+    emit(Op::kMul, r, l, imm(0x3f000000u, Type::kF));
+    return r;
+}
+
+bool Isel::int_texture(uint32_t unit) const {
+    for (const S::Sampler& s : m.samplers)
+        if (s.unit == unit) return s.ret != S::TexRet::kFloat;
+    return false;
+}
+
+// Channel selects of the surface, for generations where the sampler has none
+void Isel::tex_swizzle(const S::Inst& x, uint32_t swz, Opnd res[4]) {
+    Opnd raw[4];
+    for (uint32_t c = 0; c < 4; ++c) raw[c] = res[c];
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t from = swz >> (3 * c) & 7;
+        if (!(x.dst.mask >> c & 1)) continue;
+        res[c] = from >= 4 ? raw[from - 4] : imm(!from ? 0 : int_texture(x.unit) ? 1u : 0x3f800000u, Type::kUD);
+    }
+}
+
 // Scales a direction so that its largest component is 1 or -1 (nir_normalize_cubemap_coords.c), which the sampler's
 // level of detail needs where a quad reaches beyond the edge of its face.
 void Isel::cube_coord(Opnd c[3]) {
@@ -536,9 +583,18 @@ void Isel::tex(const S::Inst& x) {
     const TexShape sh = shape(x.target);
     const S::Op op = x.op;
     p.tex_mask |= 1u << x.unit;
+    const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs, tg4 = op == S::Op::kTg4;
+    constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9, kOnes = 1 | 1 << 3 | 1 << 6 | 1 << 9;
+    uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] : 0, gather = 0;
+    if (!swz) swz = kIdentity;
+    if (tg4) { // one channel of four texels
+        if (!sh.shadow) gather = m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3;
+        const uint32_t from = swz >> (3 * gather) & 7;
+        swz = from >= 4 ? kIdentity : from ? kOnes : 0, gather = from & 3;
+        if (from >= 4 && g.verx10 < 70 && (gather || int_texture(x.unit))) return fail("gather of other than the first channel of float textures");
+    }
     SamplerMsg sm;
     sm.bti = static_cast<uint8_t>(kBtTex + x.unit), sm.sampler = x.unit;
-    const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs;
     const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
                       x.target == S::TexTarget::kShadowCube || x.target == S::TexTarget::kShadowCubeArray;
     const bool rect = (x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs;
@@ -580,22 +636,27 @@ void Isel::tex(const S::Inst& x) {
             dw2 = sampler_header(x.offset[0], x.offset[1], x.offset[2], 0, 0);
         }
     }
+    // gradients the sampler does not take: for cubes (brw_nir.c lower_txd_cb) and before Gfx7.5 for comparisons
+    const bool old = g.verx10 < 70, by_lod = op == S::Op::kTxd && (cube || (sh.shadow && g.verx10 < 75));
     Opnd size[4]; // of level 0
-    if (cube && op == S::Op::kTxd) {
+    if (by_lod && !rect) {
         Vec<Opnd> lod;
         lod.push(imm(0, Type::kUD));
         sm.op = Sample::kResinfo;
-        sample(sm, lod, size, 1, false);
+        sample(sm, lod, size, cube ? 1 : (1u << sh.grads) - 1, false);
     }
     if (cube && !txs && op != S::Op::kTxd) cube_coord(coord); // gradients belong to the given coordinate
 
     // all operands first: fetching one may need a message of its own
     Vec<Opnd> arg;
-    auto put = [&](Opnd v) { arg.push(v); };
+    auto put = [&](Opnd v) {
+        if (!old) arg.push(v);
+    };
+    Opnd level, grad[2][3], index; // lod or bias, gradients and sample for the order before Gfx7
     if (op == S::Op::kTg4) { // reference first for gather4_c, like sample_c
         sm.op = sh.shadow ? Sample::kGather4C : Sample::kGather4;
         const int8_t none[3] = {0, 0, 0}, *off = rect ? none : x.offset; // rectangles have it in their coordinates
-        if (!sh.shadow) dw2 = sampler_header(off[0], off[1], 0, m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3, 0);
+        if (!sh.shadow) dw2 = sampler_header(off[0], off[1], 0, old ? 0 : gather, 0);
         if (sh.shadow) put(ref);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (op == S::Op::kLodq) {
@@ -604,26 +665,34 @@ void Isel::tex(const S::Inst& x) {
     } else if (txs) {
         // cube surfaces have Depth = cubes - 1 (render_state.cc, as isl), so resinfo .z is the cube count (brw: no divide)
         sm.op = Sample::kResinfo;
-        put(fetch(x.src[0], 0, Type::kUD, false));
+        put(level = fetch(x.src[0], 0, Type::kUD, false));
     } else if (txf) { // the level or sample; no MCS surface: the fetch takes zero for its value
         const bool ms = S::is_ms(x.target);
-        sm.op = !ms ? Sample::kLd : g.verx10 >= 90 ? Sample::kLd2dmsW : Sample::kLd2dms;
+        sm.op = !ms || old ? Sample::kLd : g.verx10 >= 90 ? Sample::kLd2dmsW : Sample::kLd2dms;
         const Opnd at = fetch(x.src[1], 0, ms ? Type::kUD : Type::kD, false);
         Vec<Param> order;
         if (!sampler_params(sm.op, sh.coords, false, false, order, g)) return fail("texel fetch parameters");
+        level = ms ? imm(0, Type::kUD) : at;
+        if (ms) index = at;
         for (const Param k : order) {
             if (k <= Param::kAi) put(coord[static_cast<uint32_t>(k)]);
             else if (k == Param::kSi || k == Param::kLod) put(at);
             else put(imm(0, ms ? Type::kUD : Type::kD));
         }
-    } else if (op == S::Op::kTxd && cube) { // the sampler has no cube gradients (brw_nir.c lower_txd_cb)
+    } else if (by_lod) {
         sm.op = sh.shadow ? Sample::kLodCompare : Sample::kLod;
-        Opnd grad[2][3];
         for (uint32_t k = 0; k < 2; ++k)
-            for (uint32_t c = 0; c < 3; ++c) grad[k][c] = fetch(x.src[1 + k], c, Type::kF, true);
+            for (uint32_t c = 0; c < sh.grads; ++c) grad[k][c] = fetch(x.src[1 + k], c, Type::kF, true);
         if (sh.shadow) put(ref);
-        put(cube_lod(coord, grad, size[0]));
-        cube_coord(coord);
+        if (!cube) {
+            Opnd texels[3];
+            for (uint32_t c = 0; c < sh.grads && !rect; ++c) emit(Op::kMov, texels[c] = vtmp(Type::kF), typed(size[c], Type::kD));
+            level = grad_lod(grad, rect ? nullptr : texels, sh.grads);
+        } else {
+            level = cube_lod(coord, grad, size[0]);
+        }
+        put(level);
+        if (cube) cube_coord(coord);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (op == S::Op::kTxd) {
         sm.op = sh.shadow ? Sample::kDerivCompare : Sample::kDerivs;
@@ -631,10 +700,10 @@ void Isel::tex(const S::Inst& x) {
         for (uint32_t c = 0; c < sh.coords; ++c) {
             put(coord[c]);
             for (uint32_t k = 1; k <= 2 && c < sh.grads; ++k)
-                put(fetch(x.src[k], c, Type::kF, true));
+                put(grad[k - 1][c] = fetch(x.src[k], c, Type::kF, true));
         }
     } else {
-        Opnd lod;
+        Opnd& lod = level;
         bool has_lod = true;
         if (op == S::Op::kTxl || (!fs && op == S::Op::kTxb)) {
             sm.op = sh.shadow ? Sample::kLodCompare : Sample::kLod;
@@ -653,14 +722,34 @@ void Isel::tex(const S::Inst& x) {
         if (has_lod) put(lod);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     }
-    Opnd res[4];
-    sample(sm, arg, res, x.dst.mask & S::kMaskAll, x.dst.sat && !txs, dw2);
-    if (err) return;
-    for (uint32_t c = 0; c < 4; ++c) {
-        if (!(x.dst.mask >> c & 1)) continue;
-        if (in_memory(x.dst)) array_write(x.dst, c, res[c]);
-        else emit(Op::kMov, dst_comp(x.dst, c), res[c]);
+    if (old && txs) arg.push(level);
+    if (old && !txs) {
+        Vec<Param> order;
+        if (!sampler_params(sm.op, sh.coords, sh.array, false, order, g)) return fail("texture operation beyond this generation");
+        for (const Param k : order) {
+            const uint32_t d = static_cast<uint32_t>(k) - static_cast<uint32_t>(Param::kDudx);
+            arg.push(k <= Param::kAi ? coord[static_cast<uint32_t>(k)] : k == Param::kRef ? ref : k == Param::kPad ? imm(0, ct)
+                     : k >= Param::kDudx && k <= Param::kDrdy ? grad[d & 1][d / 2] : level);
+        }
+        if (S::is_ms(x.target)) arg.push(index);
     }
+    Opnd res[4];
+    uint32_t want = x.dst.mask & S::kMaskAll;
+    if (swz != kIdentity) {
+        want = 0;
+        for (uint32_t c = 0; c < 4; ++c)
+            if ((x.dst.mask >> c & 1) && (swz >> (3 * c) & 4)) want |= 1u << (swz >> (3 * c) & 3);
+    }
+    if (want) sample(sm, arg, res, want, x.dst.sat && !txs, dw2);
+    if (err) return;
+    if (swz != kIdentity) tex_swizzle(x, swz, res);
+    if (old && txs && res[2].v != kNoV) { // one layer reads 0
+        const Opnd t = vtmp(Type::kD);
+        emit(Op::kSel, t, typed(res[2], Type::kD), imm(1, Type::kD)).i.cmod = kCmGe;
+        res[2] = typed(t, Type::kUD);
+    }
+    for (uint32_t c = 0; c < 4; ++c)
+        if (x.dst.mask >> c & 1) store(x.dst, c, res[c]);
 }
 
 // ------------------------------------------------------------------------------------------- outputs
@@ -772,6 +861,7 @@ void Isel::vue_write(Opnd handle, uint32_t at, const Opnd* off, bool eot) {
 Opnd Isel::urb_header_vec4(uint32_t rows, const Opnd* off, const Opnd* channels, bool last) {
     const Opnd msg = payload(1 + rows, last);
     msg_header(msg, phys(0, Type::kUD));
+    if (g.verx10 < 70) return msg; // without channel masks
     auto dword = [&](uint32_t n) { return Opnd{grf(0, Type::kUD, n * 4), msg.v}; };
     if (off) { // dwords 3 and 4
         VInst& v = width(emit(Op::kMov, dword(3), Opnd{region(off->r, 4, 1, 0), off->v}), 2);
@@ -844,11 +934,14 @@ void Isel::rt_writes() {
     uint32_t last = kNone;
     for (uint32_t r = 0; r < 8; ++r)
         if (color[r] != kNone) p.color_mask |= static_cast<uint8_t>(1u << r), last = r;
+    if (last == kNone && src1 != kNone) p.color_mask = 1, last = 0; // blends with the second colour alone, the first is undefined
     p.dual_source = src1 != kNone && !last; // the second colour is dropped beside further targets
-    const uint32_t hdr = g.verx10 < 110 && p.color_mask > 1 ? 2 : 0; // g0 and g1
+    // g0 and g1, which carry the live pixels and the dispatched ones of dual source messages
+    const bool masks = g.verx10 < 70 && (p.kills || p.dual_source);
+    const uint32_t hdr = (g.verx10 < 110 && p.color_mask > 1) || masks ? 2 : 0;
     for (uint32_t r = 0; r < 8; ++r) {
         const bool null_rt = last == kNone;
-        if (!null_rt && color[r] == kNone) continue;
+        if (!null_rt && color[r] == kNone && r != last) continue;
         const bool is_last = null_rt || r == last;
         const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
         const uint32_t at = hdr + (a0 ? wr : 0), zat = at + (p.dual_source ? 8 : 4) * wr; // alpha, colours, depth
@@ -860,20 +953,20 @@ void Isel::rt_writes() {
             const Opnd g00{scalar(grf(0, Type::kUD)), kNoV};
             if (a0) once(emit(Op::kOr, field(0, Type::kUD), g00, imm(kRtSrc0Alpha, Type::kUD))).partial = true;
             once(emit(Op::kMov, field(2, Type::kUD), imm(r, Type::kUD))).partial = true;
-            if (p.kills) once(emit(Op::kMov, field(15, Type::kUW), Opnd{flag(2), kNoV})).partial = true;
+            if (p.kills) once(emit(Op::kMov, field(15, Type::kUW), Opnd{flag(live_flag), kNoV})).partial = true;
         }
         if (a0) msg_mov(msg, hdr, vreg(out_v(color[0], 3), Type::kUD));
         for (uint32_t c = 0; c < 4; ++c)
-            msg_mov(msg, at + c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
+            msg_mov(msg, at + c * wr, color[r] == kNone ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
         for (uint32_t c = 0; p.dual_source && c < 4; ++c) msg_mov(msg, at + (4 + c) * wr, vreg(out_v(src1, c), Type::kUD));
         if (depth_out != kNone) msg_mov(msg, zat, vreg(out_v(depth_out, 0), Type::kUD));
         RtMsg rt;
         rt.bti = rt.index = static_cast<uint8_t>(r), rt.simd = static_cast<uint8_t>(simd);
         rt.last = is_last, rt.null_rt = null_rt && g.verx10 >= 110, rt.src0_alpha = a0, rt.header = hdr;
-        rt.dual_source = p.dual_source;
+        rt.dual_source = p.dual_source, rt.depth = p.writes_depth;
         send(rt_write(rt, g), msg, mlen, 0, hdr);
         code.back().i.op = Op::kSendc, code.back().i.eot = is_last;
-        if (p.kills) code.back().i.pred = kPredNormal, code.back().i.flag = 2;
+        if (p.kills && g.verx10 >= 70) code.back().i.pred = kPredNormal, code.back().i.flag = live_flag;
         if (null_rt) break;
     }
 }
@@ -886,6 +979,8 @@ const char* Isel::epilogue() {
         else vue_write(phys(1, Type::kUD), 0, nullptr, true);
     } else if (m.stage == S::Stage::kGeometry) {
         gs_end();
+    } else if (m.stage == S::Stage::kCompute) {
+        cs_end();
     } else {
         rt_writes();
     }

@@ -41,7 +41,8 @@ enum class Param : uint8_t {
     kU, kV, kR, kAi, kRef, kBias, kLod, kMinLod, kDudx, kDudy, kDvdx, kDvdy, kDrdx, kDrdy, kSi, kMcsLow, kMcsHigh,
     kOffU, kOffV, kPad,
 };
-// coords: 1..4 texture coordinates including the array index. Returns false when the message has no such form.
+// coords: 1..4 texture coordinates including the array index. Returns false when the message has no such form. Before Gfx7
+// all coordinates come first, in fixed places when other parameters follow.
 bool sampler_params(Sample op, uint32_t coords, bool array, bool min_lod, gpu::Vec<Param>& out, const Gen& g = gfx12());
 
 // Header dword 2: texel offsets -8..7, gathered component and the response channels to leave out.
@@ -50,7 +51,7 @@ constexpr uint32_t sampler_header(int32_t off_u, int32_t off_v, int32_t off_r, u
            (static_cast<uint32_t>(off_r) & 0xf) | skip_channels << 12 | gather << 16;
 }
 
-// --- legacy data port (Gfx7.5 to Gfx12.5) ---
+// --- legacy data port (Gfx7.5 to Gfx12.5; on Gfx6 scratch memory is reached through the render cache) ---
 
 // Before Gfx8 kBtiCoherent is the only stateless surface (Gen::stateless_bti)
 inline constexpr uint8_t kBtiCoherent = 255, kBtiSlm = 254, kBtiStateless = 253, kBtiBindless = 252;
@@ -123,8 +124,9 @@ Msg rt_read(const RtMsg& m, const Gen& g = gfx12());
 enum class Urb : uint8_t { kAtomicMov = 4, kAtomicInc = 5, kAtomicAdd = 6, kWrite = 7, kRead = 8, kFence = 9 };
 Msg urb(Urb op, uint32_t offset, bool per_slot, bool channel_mask, const Gen& g = gfx12()); // offset in OWORDs
 
-// Gfx7 URB access of two vertices or primitives with vec4s interleaved in registers: header dword 0 / 1 handles, 3 / 4 offsets
-// with per_slot, 5 channel mask in bits 15:8. Offsets in 32 byte units, 16 byte ones for a single OWORD.
+// Gfx6 and 7 URB access of two vertices or primitives with vec4s interleaved in registers: header dword 0 / 1 handles, 3 / 4 offsets
+// with per_slot, 5 channel mask in bits 15:8. Offsets in 32 byte units, 16 byte ones for a single OWORD. Gfx6 has writes
+// only, of whole units, without per_slot and channel masks.
 struct UrbVec4Msg {
     bool read = false, oword = false, per_slot = false;
     bool complete = false; // last write of a vertex shader
@@ -132,6 +134,17 @@ struct UrbVec4Msg {
 };
 inline constexpr uint32_t kUrbAllChannels = 0xff00;
 Msg urb_vec4(const UrbVec4Msg& m, const Gen& g);
+
+// Gfx6 geometry threads: header dword 0 is the handle of one vertex whose vec4s follow each other, two to a register, dword 2
+// the kUrbPrim flags. Offset in 32 byte units; next: the vertex is complete, the response is the handle for another one.
+inline constexpr uint32_t kUrbPrimEnd = 1, kUrbPrimStart = 2, kUrbPrimTypeShift = 2;
+Msg urb_vertex(uint32_t offset, bool next, const Gen& g);
+Msg urb_release(const Gen& g); // ends the thread without using the handle; dword 2 bits 31:16: primitives streamed out
+// Waits for the threads before and allocates a vertex. Header dword 0: vertices to stream out << 16 | primitives, dword 1:
+// primitives; the response is the handle and, from dword 1 on, the stream output indices at the start of the thread.
+Msg ff_sync(const Gen& g);
+// Element `header dword 5` of a stream output surface from header dwords 0 to 3; commit: a response when it is written
+Msg svb_write(uint8_t bti, bool commit, const Gen& g);
 
 enum class Interp : uint8_t { kSharedOffset = 0, kSample = 1, kCentroid = 2, kPerSlotOffset = 3 };
 // data: shared offset as two signed 4-bit sixteenths of a pixel (y << 4 | x), or sample index << 4.

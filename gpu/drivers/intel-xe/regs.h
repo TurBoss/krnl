@@ -21,6 +21,7 @@ inline constexpr uint64_t kBdsmMask = 0xfffffffffff00000ull; // GEN11_BDSM_MASK,
 inline constexpr uint32_t kRpmConfig0 = 0x0d00, kCtcMode = 0xa26c, kTimestampOverride = 0x44074;
 inline constexpr uint32_t kRcsTimestamp = 0x2358; // 36 bits, the high dword follows
 inline constexpr uint32_t kClInvocationCount = 0x2338, kSoNumPrimsWritten0 = 0x5200; // 64 bits each
+// Command streamer predicate and general purpose registers, 64 bits each (Mesa genX_cmd_buffer.c, mi_builder.h)
 inline constexpr uint32_t kForcewakeMt = 0xa188;              // sanity_check_mmio_access() (intel_uncore.c:2501-2526)
 inline constexpr uint32_t kForcewakeRender = 0xa278, kForcewakeAckRender = 0x0d84;
 inline constexpr uint32_t kForcewakeGt = 0xa188, kForcewakeAckGt = 0x130044;

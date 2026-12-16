@@ -1,4 +1,5 @@
-// Intel shader compiler (Gfx12, Gfx7.5): vendor-neutral shader IR to EU programs (SIMD8 VS and GS, SIMD8 and SIMD16 FS)
+// Intel shader compiler (Gfx12, Gfx7.5, Gfx6): vendor-neutral shader IR to EU programs (SIMD8 VS and GS,
+// SIMD8 and SIMD16 FS, either for CS on Gfx12)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -18,7 +19,8 @@ struct Gen; // gen.h
 //  - Push constants: Program::push lists the vec4s of the push buffer in order (two per GRF); the
 //    driver gathers them from the bound constant buffers into one 3DSTATE_CONSTANT_XS buffer. Entries
 //    with binding kDriverCb hold driver values: VS (vertex id base u32 = indexed ? base_vertex : first,
-//    0, 0, 0); FS (fragcoord y scale, fragcoord y offset, 0, 0) as f32.
+//    0, 0, 0); FS (fragcoord y scale, fragcoord y offset, 0, 0) as f32; CS vec4 0 the workgroup counts, vec4 1 + u
+//    (width, height, depth or layers, texels per row) of image unit u, all u32.
 //  - VS: inputs are vertex elements in Program::vs_attrs order, 4 dwords each, then one element whose
 //    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
@@ -27,23 +29,62 @@ struct Gen; // gen.h
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
+//  - CS: storage buffer b at kBtBuf + b (RAW buffer surface of whole dwords), image unit u at ImageAccess::bti (buffer
+//    surfaces of kImageTexels texels each from the start of the level). The push constants are cross-thread constants, followed
+//    per thread by a GRF of 16-bit local ids for each dimension in local_ids; invocation n runs on channel n % simd of
+//    thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface instead, what generations before Gfx9 take, whose
+//    typed messages read too few formats.
 // Gfx7.5 differs in (docs/intel-xe.md, Gfx7.5 programs):
 //  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
 //  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
 //  - FS: color_mask 0 still writes to binding table entry 0, which then has to be a null surface.
+// Gfx6 is like Gfx7.5 and differs further in:
+//  - Pulled constant buffers are typed buffers of R32G32B32A32_FLOAT with a pitch of 16 bytes.
+//  - Texture channel selects of the surface come as CgOptions::tex_swizzle; 16 samplers per stage.
+//  - FS: programs writing depth or two colours are SIMD8 only.
+//  - GS: one primitive per thread, grf_start 2, SVBI payload always. gs_entry_rows is the size of one vertex, an entry each.
+//    Stream output is part of the program, also without a geometry shader: the driver builds one with stream_pass() from the
+//    vertex shader. Entry k of CgOptions::streams writes binding table entry kBtStream + k, a typed buffer with the stride of
+//    the stream buffer as its pitch, the offset of the entry in its address and a format of as many components as are kept.
+//    Stream index 0 (3DSTATE_GS_SVB_INDEX) counts vertices in all of them and its maximum is the room for vertices.
 inline constexpr uint16_t kDriverCb = 0xffff;
 inline constexpr uint32_t kSamplerStateBytes = 16;
 inline constexpr uint32_t kMaxAttrs = 32, kSwizAttrs = 16; // of a fragment shader, and those 3DSTATE_SBE_SWIZ covers
 inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
+inline constexpr uint32_t kBtBuf = kBtCbuf + kMaxPullBufs, kMaxBufs = 32, kBtImage = kBtBuf + kMaxBufs, kMaxImageUnits = 32;
+inline constexpr uint32_t kBtEnd = 240;         // binding table indices from here on are reserved
+inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
+inline constexpr uint32_t kMaxCsThreads = 64;   // of a workgroup
+inline constexpr uint32_t kBtStream = kBtCbuf + kMaxPullBufs, kMaxStreams = 128; // GS on Gfx6
 
 struct VueSlot {
     gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
     uint8_t index = 0;
 };
 
+// Four components of an output from first on, written to the buffer surface of this entry
+struct StreamOut {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
+    uint8_t index = 0, first = 0;
+};
+
+// How a compute shader accesses the texels of an image unit. Formats without typed messages are packed from R16_UINT or R32_UINT
+// texels or from the dwords of a raw buffer.
+struct ImageAccess {
+    enum class Pack : uint8_t { kNative, kUnorm, kUint, kUfloat, kSnorm, kSint, kFloat }; // the last three: raw buffers only
+    Pack pack = Pack::kNative;
+    uint8_t channels = 4;           // kNative: stored channels
+    uint8_t off[4] = {}, bits[4] = {}; // otherwise the bits of R, G, B and A, width 0 when absent
+    bool srgb = false, integer = false;
+    bool atomic = true;             // a 32-bit integer format
+    uint8_t bti = 0, surfaces = 1;  // binding table entries
+    uint8_t bytes = 0, skew = 0;    // raw buffers: texel size, 0 for typed ones, and the offset of the first texel
+};
+
 struct CgOptions {
-    const Gen* gen = nullptr;     // hardware generation: Gfx12.0 when not set, or gen_for(75)
+    const Gen* gen = nullptr;     // hardware generation: Gfx12.0 when not set, gen_for(75) or gen_for(60)
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
+    uint32_t pull_bufs = 0;       // constant buffer bindings that are only pulled, a bit each
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool src0_alpha = false;      // FS: targets after the first get the alpha of output 0 for alpha to coverage
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
@@ -52,7 +93,16 @@ struct CgOptions {
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
+    // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel; 0 for the
+    // entry is r g b a. Used where surfaces have none, before Gfx7.5.
+    uint16_t tex_swizzle[kMaxTexUnits] = {};
+    // GS on Gfx6
+    const gpu::Vec<StreamOut>* streams = nullptr; // stream output
+    bool pv_first = false;        // the first vertex of a primitive is the provoking one
+    bool gs_pass = false;         // one primitive in and out, which keeps its topology: stream_pass() programs
+    bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
+    const ImageAccess* images = nullptr; // CS: per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
 };
 
 struct PushRef {
@@ -74,7 +124,7 @@ struct FsInput {
 
 struct Program {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
-    gpu::Vec<uint32_t> code;      // native instructions, little-endian dwords
+    gpu::Vec<uint32_t> code;      // native instructions, dwords in host order
     uint32_t simd16 = 0;          // FS: byte offset of the 16 pixel program in code, 0 without one
     uint32_t grf_start16 = 0;     // and its dispatch GRF start register
     uint32_t grf_start = 0;       // dispatch GRF start register (data after g0 / g1 / barycentrics)
@@ -94,10 +144,11 @@ struct Program {
     uint8_t clip_slots = 0;       // VUE slots 2 / 3 hold clip distances 0-3 / 4-7 (bit per slot)
     // GS
     uint32_t gs_entry_rows = 0;   // URB entry size in 64 byte rows
+    uint32_t gs_invocations = 1;
     uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, 0 without
     uint32_t gs_vertices = 0;     // vertices written when gs_fixed, the most otherwise
     bool gs_fixed = false;        // the vertex count is known: not in the URB entry, where it never is on Gfx7.5
-    bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch, SINGLE otherwise
+    bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch; otherwise DUAL_INSTANCE with invocations, SINGLE without
     bool gs_prim_id = false, layer = false; // reads the primitive id; writes the layer
     // FS
     gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
@@ -107,6 +158,10 @@ struct Program {
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
     bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry
+    // CS
+    uint32_t simd = 8;            // channels per thread
+    uint8_t local_ids = 0;        // workgroup dimensions whose ids are in the payload
+    bool many_threads = false, barrier = false;
     uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
     uint32_t spilled = 0;         // values living in scratch for lack of registers
 };
@@ -114,5 +169,8 @@ struct Program {
 // Compiles a module that passed gpu::shader::validate(); false with *err when the module is beyond what
 // the backend supports (the caller then runs it in software).
 bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err);
+
+// Geometry program that passes points, lines or triangles of a vertex shader on
+bool stream_pass(const gpu::shader::Module& vs, gpu::shader::GsPrim prim, gpu::shader::Module& out);
 
 } // namespace fb::xe::eu

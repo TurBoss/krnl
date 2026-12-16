@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "core/pipe.h"
 #include "vk/vk_int.h"
 
 using namespace vki;
@@ -51,6 +52,21 @@ float cap_f32(uint32_t bits, float def) {
     return bits ? f : def;
 }
 
+// Whether compute shaders can load and store every format shaderStorageImageExtendedFormats stands for
+bool extended_storage_formats(const Conn& c) {
+    static constexpr VkFormat kFmts[] = {
+        VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R8_UNORM,
+        VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R8_SNORM,
+        VK_FORMAT_R16G16_SINT, VK_FORMAT_R8G8_SINT, VK_FORMAT_R16_SINT, VK_FORMAT_R8_SINT, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+        VK_FORMAT_R16G16_UINT, VK_FORMAT_R8G8_UINT, VK_FORMAT_R16_UINT, VK_FORMAT_R8_UINT,
+    };
+    if (!c.pipe.max_cs_threads) return false;
+    for (VkFormat f : kFmts)
+        if (!(format_props(c, f).optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return false;
+    return true;
+}
+
 VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     const uint32_t f = caps(p).features;
     VkPhysicalDeviceFeatures s{};
@@ -62,12 +78,16 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.multiDrawIndirect = VK_TRUE;
     s.drawIndirectFirstInstance = VK_TRUE;
     s.depthClamp = (f & abi::kPipeFeatDepthClamp) ? VK_TRUE : VK_FALSE;
+    s.geometryShader = (f & abi::kPipeFeatGeometry) ? VK_TRUE : VK_FALSE;
+    s.shaderTessellationAndGeometryPointSize = s.geometryShader;
+    s.alphaToOne = sample_counts(p->inst->conn, false) > VK_SAMPLE_COUNT_1_BIT ? VK_TRUE : VK_FALSE;
     s.depthBiasClamp = VK_TRUE;
     s.fillModeNonSolid = VK_TRUE;
     s.wideLines = cap_f32(caps(p).max_line_width, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.largePoints = cap_f32(caps(p).max_point_size, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
+    s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     return s;
 }
@@ -216,6 +236,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysic
                           : (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ? 6u : 1u;
     if (tiling == VK_IMAGE_TILING_LINEAR) out->maxMipLevels = 1, out->maxArrayLayers = 1;
     out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    if (tiling == VK_IMAGE_TILING_OPTIMAL && type == VK_IMAGE_TYPE_2D && !(flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+        !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+        (ff & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+        out->sampleCounts = sample_counts(physicalDevice->inst->conn,
+                                          usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
     out->maxResourceSize = 256ull * 1024u * 1024u;
     return VK_SUCCESS;
 }
@@ -272,6 +297,11 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxVertexInputBindingStride = 2048;
     l.maxVertexOutputComponents = (c.max_varyings ? c.max_varyings : 16u) * 4u;
     l.maxFragmentInputComponents = l.maxVertexOutputComponents;
+    if (c.features & abi::kPipeFeatGeometry) {
+        l.maxGeometryShaderInvocations = gpu::shader::kMaxGsInvocations;
+        l.maxGeometryInputComponents = c.max_gs_inputs * 4, l.maxGeometryOutputComponents = c.max_gs_outputs * 4;
+        l.maxGeometryOutputVertices = c.max_gs_vertices, l.maxGeometryTotalOutputComponents = c.max_gs_vec4s * 4;
+    }
     l.maxFragmentOutputAttachments = c.max_targets ? c.max_targets : 1u;
     l.maxFragmentCombinedOutputResources = l.maxFragmentOutputAttachments;
     l.subPixelPrecisionBits = 4;
@@ -293,11 +323,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.subPixelInterpolationOffsetBits = 4;
     l.maxFramebufferWidth = l.maxFramebufferHeight = tex;
     l.maxFramebufferLayers = l.maxImageArrayLayers;
-    l.framebufferColorSampleCounts = l.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    l.framebufferStencilSampleCounts = l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    l.framebufferColorSampleCounts = l.framebufferDepthSampleCounts = sample_counts(cn, false);
+    l.framebufferStencilSampleCounts = l.framebufferColorSampleCounts;
+    l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT; // the pipe takes the sample count from the targets
     l.maxColorAttachments = l.maxFragmentOutputAttachments;
-    l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    l.sampledImageDepthSampleCounts = l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = sample_counts(cn, true);
+    l.sampledImageDepthSampleCounts = l.sampledImageColorSampleCounts;
+    l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT; // no texture views of the stencil aspect
     l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1;
     l.timestampComputeAndGraphics = VK_FALSE;
@@ -317,7 +349,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     // the backend's size steps; integral sizes only without them
     l.pointSizeGranularity = cap_f32(c.point_size_gran, 1.0f), l.lineWidthGranularity = cap_f32(c.line_width_gran, 1.0f);
     l.strictLines = VK_FALSE;
-    l.standardSampleLocations = VK_TRUE;
+    l.standardSampleLocations = gpu::pipe::standard_sample_positions(c) ? VK_TRUE : VK_FALSE;
     l.optimalBufferCopyOffsetAlignment = 1;
     l.optimalBufferCopyRowPitchAlignment = 1;
     l.nonCoherentAtomSize = 64;

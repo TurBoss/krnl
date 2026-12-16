@@ -241,8 +241,26 @@ inline CpuTopology decode_topology(const CpuidSource& src) {
 }
 
 // Read-only MSRs hardware monitoring drivers may read (intel-temp).
-inline bool msr_allowed(uint32_t msr) {
+inline bool msr_writable(uint32_t msr) {
     switch (msr) {
+    case 0x1B0u:      // IA32_ENERGY_PERF_BIAS
+    case 0x770u:      // IA32_PM_ENABLE
+    case 0x774u:      // IA32_HWP_REQUEST
+    case 0xC00102B1u: // MSR_AMD_CPPC_ENABLE
+    case 0xC00102B3u: // MSR_AMD_CPPC_REQ
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool msr_allowed(uint32_t msr) {
+    if (msr_writable(msr)) return true;
+    switch (msr) {
+    case 0x0E7u:      // IA32_MPERF
+    case 0x0E8u:      // IA32_APERF
+    case 0x771u:      // IA32_HWP_CAPABILITIES
+    case 0xC00102B0u: // MSR_AMD_CPPC_CAP1
     case 0x017u: // IA32_PLATFORM_ID: mobile/platform bits for the TjMax heuristic
     case 0x0EEu: // MSR_IA32_EXT_CONFIG: TjMax EE bit on Core 2
     case 0x19Cu: // IA32_THERM_STATUS
