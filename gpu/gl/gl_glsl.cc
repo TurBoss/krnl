@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "core/util/bc.h"
 #include "gl/gl_int.h"
 #include "core/mem.h"
 #include "core/shader/fmath.h"
@@ -2469,12 +2470,19 @@ void tex_images_adopt(GlTexture& t) {
         gem_close(ti.handle);
         tex_image_remove(i);
     }
+    const DynArray<GlCompImage>& c = ctx().comp_images;
+    for (size_t i = 0; i < c.count; ++i)
+        if (c[i].serial == t.serial && !(tex_levels(t, c[i].face) >> c[i].level & 1u)) glsl_comp_load(t, c[i]);
 }
 void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z, uint32_t x, uint32_t y, uint32_t w,
                 uint32_t h, uint32_t img_w, GLenum format, GLenum type, const void* pixels, bool use_pixel_store,
                 uint32_t d);
 
 abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
+    // Compressed chains where the pipe samples them, else their decoded texels
+    if (const abi::PipeFmt f = comp_fmt(static_cast<GLint>(t.ifmt));
+        f != abi::PipeFmt::kNone && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed))
+        return f;
     return t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint : abi::PipeFmt::kB8G8R8A8Unorm;
 }
 
@@ -2500,7 +2508,7 @@ bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
 // Moves the defined levels of the pipe texture into separate images and frees it
 void tex_pipe_evict(GlTexture& t) {
     for (uint32_t l = 0; l < t.pipe_levels; ++l) {
-        if (!(t.pipe_defined >> l & 1u)) continue;
+        if (!(t.pipe_defined >> l & 1u) || comp_find(t, l, kCubeFaces)) continue;
         const uint32_t lw = t.pipe_w >> l ? t.pipe_w >> l : 1u, lh = t.pipe_h >> l ? t.pipe_h >> l : 1u;
         const uint32_t ld = t.pipe_d >> l ? t.pipe_d >> l : 1u;
         const uint32_t h = tex_image_store(t, l, lw, lh, ld, kCubeFaces);
@@ -2522,6 +2530,11 @@ bool glsl_tex_base_ready(GlTexture& t) {
     // Cube maps and rectangle textures keep their level 0 sized chain
     if (!b || !S() || t.target == GL_TEXTURE_CUBE_MAP || t.target == GL_TEXTURE_RECTANGLE) return false;
     const TexImage* ti = tex_image_find(t.serial, b, kCubeFaces);
+    TexImage comp{};
+    if (const GlCompImage* im = comp_find(t, b, kCubeFaces)) {
+        t.ifmt = im->ifmt, t.base_fmt = base_internal_format(static_cast<GLint>(im->ifmt));
+        comp = TexImage{t.serial, b, 0u, im->w, im->h, 1u, tex_pipe_fmt(t), kCubeFaces}, ti = &comp;
+    }
     if (!ti || ti->fmt != tex_pipe_fmt(t)) return false;
     const bool is3d = t.target == GL_TEXTURE_3D;
     uint32_t w = ti->w > 1 ? ti->w << b : 1u, h = ti->h > 1 ? ti->h << b : 1u;
@@ -2543,10 +2556,10 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     const bool is3d = t.target == GL_TEXTURE_3D;
     // Cube maps: z selects the face, each specified on its own
     const uint32_t face = t.target == GL_TEXTURE_CUBE_MAP ? z : kCubeFaces;
+    if (define) comp_drop(t.serial, level, face);
     if (define && level == 0) {
-        // Depth textures keep 24-bit depth for comparisons; colour images are stored as B8G8R8A8
-        const abi::PipeFmt fmt = t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint
-                                                                    : abi::PipeFmt::kB8G8R8A8Unorm;
+        // Depth textures keep 24-bit depth for comparisons; colour images are stored as B8G8R8A8 or their blocks
+        const abi::PipeFmt fmt = tex_pipe_fmt(t);
         const uint32_t dd = is3d ? d : face < kCubeFaces ? kCubeFaces : 1u;
         // A cube face of another size than the faces already in the chain is kept apart (cube incomplete)
         bool other = false;
@@ -2554,6 +2567,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         if (other && t.pipe_handle && (t.pipe_w != w || t.pipe_h != h || t.pipe_fmt != fmt)) {
             t.face_defined[face] = 0u;
             cube_update(t);
+            if (comp_fmt(static_cast<GLint>(t.ifmt)) != abi::PipeFmt::kNone) return;
             const uint32_t dst = tex_image_store(t, 0u, w, h, 1u, face);
             if (dst && pixels) tex_upload(t, dst, 0u, 0u, x, y, w, h, img_w, format, type, pixels, use_pixel_store, 1u);
             return;
@@ -2587,7 +2601,8 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     if (level > 0) {
         const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
         const uint32_t ld = is3d && t.depth >> level ? t.depth >> level : 1u;
-        const bool fits = t.pipe_handle && level < t.pipe_levels && w == lw && h == lh && (!is3d || d == ld);
+        const bool fits = t.pipe_handle && level < t.pipe_levels && w == lw && h == lh && (!is3d || d == ld) &&
+                          !gpu::bc::block_bytes(t.pipe_fmt);
         if (define && fits) {
             tex_image_drop(t.serial, level, face);
             tex_mark_defined(t, face, level);
@@ -2739,6 +2754,7 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
 
 void glsl_tex_delete(GlTexture& t) {
     if (!ctx().glsl) return;
+    comp_drop_all(t.serial);
     tex_pipe_free(t);
     Vec<TexImage>& v = S()->tex_images;
     for (size_t i = 0; i < v.size();)
@@ -2771,6 +2787,44 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
     w[19] = mask;
     w[20] = static_cast<uint32_t>(linear ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest);
     push_words(w, 21);
+}
+
+void glsl_comp_load(GlTexture& t, const GlCompImage& im) {
+    const uint32_t l = im.level;
+    if (!t.pipe_handle || l >= t.pipe_levels || im.ifmt != t.ifmt || im.w != (t.pipe_w >> l ? t.pipe_w >> l : 1u) ||
+        im.h != (t.pipe_h >> l ? t.pipe_h >> l : 1u))
+        return;
+    tex_image_drop(t.serial, l, im.face);
+    tex_mark_defined(t, im.face, l);
+    glsl_comp_upload(t, im, 0u, 0u, im.w, im.h);
+}
+
+// Block rows in kTexWrite chunks, split where a row exceeds one command
+void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    const uint32_t layer = im.face < kCubeFaces ? im.face : 0u;
+    if (!t.pipe_handle || !(tex_levels(t, im.face) >> im.level & 1u)) return;
+    if (t.pipe_fmt != im.fmt) {
+        DynArray<uint32_t> px{};
+        if (comp_decode(im, x, y, w, h, px))
+            with_packed_transfer([&] {
+                tex_upload(t, t.pipe_handle, im.level, layer, x, y, w, h, w, GL_BGRA, GL_UNSIGNED_BYTE, px.data, false, 1u);
+            });
+        return px.release();
+    }
+    flush_tris();
+    const uint32_t bb = gpu::bc::block_bytes(im.fmt), stride = (im.w + 3u) / 4u * bb;
+    const uint32_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u, cols = kMaxPayload / bb < bw ? kMaxPayload / bb : bw;
+    const uint32_t rows = cols < bw ? 1u : kMaxPayload / (bw * bb);
+    for (uint32_t r = 0; r < bh; r += rows)
+        for (uint32_t c = 0; c < bw; c += cols) {
+            const uint32_t nr = bh - r < rows ? bh - r : rows, nc = bw - c < cols ? bw - c : cols;
+            const uint32_t tw = w - c * 4u < nc * 4u ? w - c * 4u : nc * 4u, th = h - r * 4u < nr * 4u ? h - r * 4u : nr * 4u;
+            const uint32_t a[7] = {t.pipe_handle, im.level, layer, x + c * 4u, y + r * 4u, tw, th};
+            uint8_t* d = push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * bb);
+            for (uint32_t i = 0; i < nr; ++i)
+                __builtin_memcpy(d + size_t{i} * nc * bb,
+                                 im.blocks + size_t{y / 4u + r + i} * stride + size_t{x / 4u + c} * bb, nc * bb);
+        }
 }
 
 // Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).

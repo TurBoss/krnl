@@ -207,6 +207,7 @@ typedef ptrdiff_t GLsizeiptr;
 // Pixel / Texture formats & internal formats
 #define GL_COLOR_INDEX      0x1900u
 #define GL_RED              0x1903u
+#define GL_RG               0x8227u
 #define GL_GREEN            0x1904u
 #define GL_BLUE             0x1905u
 #define GL_ALPHA            0x1906u
@@ -523,6 +524,9 @@ void glMultiTexCoord2f(GLenum target, GLfloat s, GLfloat t);
 void glMultiTexCoord2fv(GLenum target, const GLfloat* v);
 void glGenTextures(GLsizei n, GLuint* textures);
 void glDeleteTextures(GLsizei n, const GLuint* textures);
+GLboolean glIsTexture(GLuint texture);
+GLboolean glAreTexturesResident(GLsizei n, const GLuint* textures, GLboolean* residences);
+void glPrioritizeTextures(GLsizei n, const GLuint* textures, const GLclampf* priorities);
 void glBindTexture(GLenum target, GLuint texture);
 void glTexParameteri(GLenum target, GLenum pname, GLint param);
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param);
@@ -540,6 +544,15 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                      const GLvoid* pixels);
 void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                          GLint x, GLint y, GLsizei width, GLsizei height);
+void glCompressedTexImage1D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLint border,
+                            GLsizei imageSize, const void* data);
+void glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height,
+                            GLsizei depth, GLint border, GLsizei imageSize, const void* data);
+void glCompressedTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format,
+                               GLsizei imageSize, const void* data);
+void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
+                               GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const void* data);
+void glGetCompressedTexImage(GLenum target, GLint level, void* img);
 void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
                             GLsizei width, GLsizei height, GLint border,
                             GLsizei imageSize, const GLvoid* data);
@@ -1396,6 +1409,10 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_TEXTURE_COMPRESSION_HINT             0x84EFu
 #define GL_TEXTURE_COMPRESSED_IMAGE_SIZE        0x86A0u
 #define GL_TEXTURE_COMPRESSED                   0x86A1u
+#define GL_COMPRESSED_RGB_S3TC_DXT1_EXT         0x83F0u
+#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT        0x83F1u
+#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT        0x83F2u
+#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT        0x83F3u
 #define GL_CLAMP_TO_BORDER                      0x812Du
 #define GL_TRANSPOSE_MODELVIEW_MATRIX           0x84E3u
 #define GL_TRANSPOSE_PROJECTION_MATRIX          0x84E4u

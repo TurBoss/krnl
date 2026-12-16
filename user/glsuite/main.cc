@@ -1151,6 +1151,73 @@ extern "C" int main(int argc, char** argv) {
         glDeleteQueries(1, &q);
     }
 
+    {
+        auto check = [](const char* name, bool ok) {
+            ok ? ++g_pass : ++g_fail;
+            printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
+        };
+        GLuint tex = 0;
+        GLint v = 0;
+        glGenTextures(1, &tex);
+        bool ok = !glIsTexture(tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &v);
+        ok = ok && glIsTexture(tex) && v == GL_NEAREST_MIPMAP_LINEAR;
+        glDeleteTextures(1, &tex);
+        check("tex_object_lifetime", ok && !glIsTexture(tex));
+
+        const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+        if (ext && strstr(ext, "GL_EXT_texture_compression_s3tc")) {
+            constexpr GLenum kFmts[] = {GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT,
+                                        GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT};
+            const char* names[] = {"s3tc_rgb_dxt1", "s3tc_rgba_dxt1", "s3tc_dxt3", "s3tc_dxt5"};
+            // Red, green, blue and white quadrants of 8 x 8 texels
+            static uint8_t img[16 * 16 * 4], blk[256], back[256];
+            for (int i = 0; i < 256; ++i) {
+                const bool r = i % 16 >= 8, t = i / 16 >= 8;
+                img[4 * i] = !r || t ? (r || !t ? 255 : 0) : 0;
+                img[4 * i + 1] = r ? 255 : 0, img[4 * i + 2] = t ? 255 : 0, img[4 * i + 3] = 255;
+            }
+            set_ortho_2d();
+            reset_state();
+            glColor3f(1, 1, 1);
+            for (int f = 0; f < 4; ++f) {
+                const GLint want = f < 2 ? 128 : 256;
+                GLint size = 0, ci = 0;
+                glGenTextures(1, &tex);
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(kFmts[f]), 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED, &ci);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED_IMAGE_SIZE, &size);
+                glGetCompressedTexImage(GL_TEXTURE_2D, 0, blk);
+                // The same blocks specified directly, then the top right quadrant copied over the bottom left one
+                const int bb = want / 16;
+                static uint8_t quad[64];
+                for (int r = 0; r < 2; ++r) memcpy(quad + 2 * r * bb, blk + ((2 + r) * 4 + 2) * bb, static_cast<size_t>(2 * bb));
+                glCompressedTexImage2D(GL_TEXTURE_2D, 0, kFmts[f], 16, 16, 0, want, blk);
+                glGetCompressedTexImage(GL_TEXTURE_2D, 0, back);
+                ok = ci && size == want && !memcmp(blk, back, static_cast<size_t>(want));
+                glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, 8, kFmts[f], want / 4, quad);
+                ok = ok && glGetError() == GL_NO_ERROR;
+                glClear(GL_COLOR_BUFFER_BIT);
+                glEnable(GL_TEXTURE_2D);
+                draw_quad(100, 100, 164, 164);
+                glDisable(GL_TEXTURE_2D);
+                uint8_t p[4][4] = {};
+                glReadPixels(110, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[0]);
+                glReadPixels(150, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[1]);
+                glReadPixels(110, 150, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[2]);
+                glReadPixels(150, 150, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[3]);
+                ok = ok && near_rgb(p[0], 255, 255, 255, 2) && near_rgb(p[1], 0, 255, 0, 2) &&
+                     near_rgb(p[2], 0, 0, 255, 2) && near_rgb(p[3], 255, 255, 255, 2);
+                check(names[f], ok);
+                glDeleteTextures(1, &tex);
+            }
+        }
+    }
+
     glSwapBuffers(false);
     printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -15,7 +15,7 @@ uint32_t format_comps(GLenum format) {
     case GL_RED: case GL_GREEN: case GL_BLUE: case GL_ALPHA: case GL_LUMINANCE: case GL_DEPTH_COMPONENT:
     case GL_INTENSITY: case GL_STENCIL_INDEX:
         return 1;
-    case GL_LUMINANCE_ALPHA: return 2;
+    case GL_LUMINANCE_ALPHA: case GL_RG: return 2;
     case GL_RGB: case GL_BGR: return 3;
     case GL_RGBA: case GL_BGRA: return 4;
     default: return 0;
@@ -177,6 +177,7 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     // Luminance converts to R = G = B = L (section 3.6.4, "Conversion to RGB")
     case GL_LUMINANCE: rgba[0] = rgba[1] = rgba[2] = c[0]; break;
     case GL_LUMINANCE_ALPHA: rgba[0] = rgba[1] = rgba[2] = c[0], rgba[3] = c[1]; break;
+    case GL_RG:   rgba[0] = c[0], rgba[1] = c[1]; break;
     case GL_RGB:  rgba[0] = c[0], rgba[1] = c[1], rgba[2] = c[2]; break;
     case GL_BGR:  rgba[0] = c[2], rgba[1] = c[1], rgba[2] = c[0]; break;
     case GL_RGBA: for (int i = 0; i < 4; ++i) rgba[i] = c[i]; break;
@@ -228,6 +229,7 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
         case GL_ALPHA: c[0] = x[3]; break;
         case GL_LUMINANCE: c[0] = l; break;
         case GL_LUMINANCE_ALPHA: c[0] = l, c[1] = x[3], n = 2; break;
+        case GL_RG:   c[0] = x[0], c[1] = x[1], n = 2; break;
         case GL_RGB:  c[0] = x[0], c[1] = x[1], c[2] = x[2], n = 3; break;
         case GL_BGR:  c[0] = x[2], c[1] = x[1], c[2] = x[0], n = 3; break;
         case GL_BGRA: c[0] = x[2], c[1] = x[1], c[2] = x[0], c[3] = x[3], n = 4; break;
@@ -266,6 +268,9 @@ GLenum base_internal_format(GLint f) {
     case 3: case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB8: case GL_RGB10: case GL_RGB12:
     case GL_RGB16: case GL_SRGB: case GL_SRGB8: case GL_COMPRESSED_RGB: case GL_COMPRESSED_SRGB:
         return GL_RGB;
+    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: return ctx().glsl ? GL_RGB : GL_NONE;
+    case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
+        return ctx().glsl ? GL_RGBA : GL_NONE;
     case 4: case GL_RGBA: case GL_RGBA2: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2:
     case GL_RGBA12: case GL_RGBA16: case GL_SRGB_ALPHA: case GL_SRGB8_ALPHA8: case GL_COMPRESSED_RGBA:
     case GL_COMPRESSED_SRGB_ALPHA:

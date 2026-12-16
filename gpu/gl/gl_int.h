@@ -172,6 +172,13 @@ struct GlTexture {
     uint32_t face_defined[6]; // cube maps: bit per level defined on the face
     GLenum   face_ifmt[6];    // cube maps: internal format of each face's level 0
 };
+// Block data of a compressed image (gl_compress.cc)
+struct GlCompImage {
+    uint32_t serial, level, face, w, h; // texture serial; cube map face or kCubeFaces
+    GLenum   ifmt;
+    abi::PipeFmt fmt;
+    uint8_t* blocks;
+};
 constexpr uint8_t kPipeStaleBase = 1u << 0;
 constexpr uint8_t kPipeStaleMips = 1u << 1;
 
@@ -467,6 +474,7 @@ struct GlContext : GlClientArrays {
     bool      map_color, map_stencil, unpack_lsb, unpack_swap, pack_swap;
     float     zoom_x, zoom_y;
     DynArray<float> pixel_maps[kPixelMaps]; // GL_PIXEL_MAP_I_TO_I.. A_TO_A; empty is the initial one-entry 0 map
+    DynArray<GlCompImage> comp_images;      // of all textures
     DynArray<float> accum;                  // window accumulation buffer, RGBA floats bottom-up, allocated on use
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
@@ -596,7 +604,7 @@ inline void init_tex(GlTexture& t) {
     t.allocated = true;
     t.serial = ++ctx().tex_serial;
     t.wrap_s = t.wrap_t = t.wrap_r = GL_REPEAT;
-    t.min_filter = GL_NEAREST;
+    t.min_filter = GL_NEAREST_MIPMAP_LINEAR;
     t.mag_filter = GL_LINEAR;
     t.compare_mode = GL_NONE, t.compare_func = GL_LEQUAL, t.depth_mode = GL_LUMINANCE, t.base_fmt = GL_RGBA;
     t.min_lod = -1000.0f, t.max_lod = 1000.0f, t.priority = 1.0f;
@@ -904,6 +912,30 @@ void glsl_tex_delete(GlTexture& t);
 // Mip image (of a cube face) stored apart from the mip chain: its one-level pipe texture and size, 0 for none
 uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint32_t& w, uint32_t& h, uint32_t& d);
 void tex_pipe_refresh(GlTexture& t);
+// Compressed textures (gl_compress.cc)
+abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC format
+uint32_t comp_query_formats(GLint* out);      // GL_COMPRESSED_TEXTURE_FORMATS, returns their count
+const GlCompImage* comp_find(const GlTexture& t, uint32_t level, uint32_t face);
+uint32_t comp_size(const GlCompImage& im);    // bytes of its blocks
+void comp_drop(uint32_t serial, uint32_t level, uint32_t face);
+void comp_drop_all(uint32_t serial);
+void comp_release();
+// Texels of a rectangle as tight A8R8G8B8
+bool comp_decode(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out);
+void comp_tex_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLenum ifmt, uint32_t w, uint32_t h,
+                    GLenum format, GLenum type, const void* pixels);
+void comp_tex_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLint x, GLint y, GLsizei w, GLsizei h,
+                        GLenum format, GLenum type, const void* pixels);
+void comp_copy_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLint xoff, GLint yoff, GLint x, GLint y,
+                         GLsizei w, GLsizei h);
+void comp_gen_mips(GlTexture& t);
+// Compressed image into the pipe texture: the whole image if it fits the mip chain, or a rectangle of a loaded one
+void glsl_comp_load(GlTexture& t, const GlCompImage& im);
+void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+// Fixed-function BO of a texture: level 0 storage, and texels of one of its levels
+bool tex_gem_alloc(GlTexture& t, uint32_t w, uint32_t h, uint8_t fmt);
+void tex_gem_write(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, GLenum format,
+                   GLenum type, const void* pixels);
 void tex_gen_mips(GlTexture& t);
 bool tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
                     GLsizei depth, GLint border, GLenum format, GLenum type);

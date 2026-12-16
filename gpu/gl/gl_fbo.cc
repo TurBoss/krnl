@@ -150,7 +150,8 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     const uint32_t face = t && t->target == GL_TEXTURE_CUBE_MAP ? a.layer : kCubeFaces;
     if (!t || !tex_image(g, *t, a.level, im.w, im.h, face)) return false;
     if (face == kCubeFaces && a.layer >= (t->target == GL_TEXTURE_3D ? level_dim(t->depth, a.level) : 1u)) return false;
-    im.base = t->base_fmt;
+    // Compressed images are not renderable
+    im.base = comp_find(*t, a.level, face) ? GL_NONE : t->base_fmt;
     return true;
 }
 
@@ -871,6 +872,38 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
 
 // --- Texture image queries ----------------------------------------------------------------------
 
+// Texel of a texture image of the given base format into a client pixel. Components the base format lacks read as 0,
+// alpha as 1 (GL 2.1 table 6.1)
+static void pack_tex_texel(GLenum base, uint32_t p, GLenum format, GLenum type, uint8_t* o) {
+    constexpr float k = 1.0f / 255.0f;
+    float v[4] = {((p >> 16) & 0xffu) * k, ((p >> 8) & 0xffu) * k, (p & 0xffu) * k, (p >> 24) * k};
+    if (base == GL_DEPTH_COMPONENT) v[0] = static_cast<float>((p & 0xffffffu) / 16777215.0);
+    if (base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_DEPTH_COMPONENT) v[1] = v[2] = 0.0f, v[3] = 1.0f;
+    else if (base == GL_LUMINANCE_ALPHA) v[1] = v[2] = 0.0f;
+    else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
+    else if (base == GL_RGB) v[3] = 1.0f;
+    px_pack(format, type, v, o, true);
+}
+
+// Decoded texels of a compressed image with the pack pixel store state
+static void read_comp_image(const GlCompImage& im, GLenum format, GLenum type, void* pixels) {
+    const GlContext& g = ctx();
+    const void* p = pixels;
+    if (!px_buffer_ptr(true, format, type, static_cast<GLsizei>(im.w), static_cast<GLsizei>(im.h), 1, p) || !p) return;
+    DynArray<uint32_t> px{};
+    if (comp_decode(im, 0u, 0u, im.w, im.h, px)) {
+        const size_t bpp = px_bytes(format, type), row_px = g.pack_row_len ? g.pack_row_len : im.w;
+        const size_t align = g.pack_align ? g.pack_align : 1u, stride = (row_px * bpp + align - 1u) & ~(align - 1u);
+        auto* dst = static_cast<uint8_t*>(const_cast<void*>(p)) + g.pack_skip_rows * stride + g.pack_skip_px * bpp;
+        const GLenum base = base_internal_format(static_cast<GLint>(im.ifmt));
+        for (uint32_t y = 0; y < im.h; ++y)
+            for (uint32_t x = 0; x < im.w; ++x)
+                pack_tex_texel(base, px[size_t{y} * im.w + x], format, type, dst + y * stride + x * bpp);
+    }
+    px.release();
+    px_buffer_written();
+}
+
 void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels) {
     if (begin_reject()) return;
     GlContext& g = ctx();
@@ -882,6 +915,10 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
     uint32_t w, h, d = 1u, stored = 0u;
     if (!tp || !g.shm_buf) return;
+    if (const GlCompImage* ci = comp_find(*tp, static_cast<uint32_t>(level), face)) {
+        if (format == GL_DEPTH_COMPONENT) return set_err(GL_INVALID_OPERATION);
+        return read_comp_image(*ci, format, type, pixels);
+    }
     // Images kept apart from the mip chain read from their own texture
     if (!tex_image(g, *tp, static_cast<uint32_t>(level), w, h, face) &&
         !(g.glsl && (stored = glsl_tex_stored(*tp, static_cast<uint32_t>(level), face, w, h, d))))
@@ -940,20 +977,9 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
             if (!drm_call(rp, &resp) || !resp.width) continue;
             const auto* px = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
             for (uint32_t r = 0; r < rh && r < resp.height; ++r)
-                for (uint32_t c = 0; c < rw && c < resp.width; ++c) {
-                    const uint32_t p = px[r * resp.width + c];
-                    constexpr float k = 1.0f / 255.0f;
-                    float v[4] = {((p >> 16) & 0xffu) * k, ((p >> 8) & 0xffu) * k, (p & 0xffu) * k, (p >> 24) * k};
-                    if (depth) v[0] = static_cast<float>((p & 0xffffffu) / 16777215.0);
-                    // Components the base format lacks read as 0, alpha as 1 (GL 2.1 table 6.1)
-                    if (base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_DEPTH_COMPONENT)
-                        v[1] = v[2] = 0.0f, v[3] = 1.0f;
-                    else if (base == GL_LUMINANCE_ALPHA) v[1] = v[2] = 0.0f;
-                    else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
-                    else if (base == GL_RGB) v[3] = 1.0f;
-                    uint8_t* o = dst + (g.pack_skip_rows + y + r) * stride + (g.pack_skip_px + x + c) * bpp;
-                    px_pack(format, type, v, o, true);
-                }
+                for (uint32_t c = 0; c < rw && c < resp.width; ++c)
+                    pack_tex_texel(base, px[r * resp.width + c], format, type,
+                                   dst + (g.pack_skip_rows + y + r) * stride + (g.pack_skip_px + x + c) * bpp);
         }
     }
     if (tmp) gem_free(tmp);
