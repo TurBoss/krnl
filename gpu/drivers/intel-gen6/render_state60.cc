@@ -483,7 +483,7 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
     put_constants<T3DSTATE_CONSTANT_PS>(b, fs.push_regs, st.push);
 
     T3DSTATE_WM x;
-    x.StatisticsEnable = s.count[kCountSamples].end != 0;
+    x.StatisticsEnable = s.statistics;
     x.KernelStartPointer0 = s.fs->ksp, x.BindingTableEntryCount = st.nbt, x.SamplerCount = sampler_count(st.nsamp);
     x._8PixelDispatchEnable = true, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
     if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2

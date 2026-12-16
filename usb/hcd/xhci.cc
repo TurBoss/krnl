@@ -40,6 +40,7 @@ constexpr uint32_t kTrbStopEp       = 15u;
 constexpr uint32_t kTrbSetDeq       = 16u;
 constexpr uint32_t kTrbXferEvent    = 32u;
 constexpr uint32_t kTrbCmdCompEvent = 33u;
+constexpr uint32_t kTrbPortEvent    = 34u;
 
 constexpr uint32_t kTrbIsp = 1u << 2, kTrbIoc = 1u << 5, kTrbIdt = 1u << 6;
 constexpr uint32_t kTrbSia = 1u << 31; // start isochronous ASAP
@@ -91,6 +92,7 @@ struct XhciHcd {
     XhciSlot* fresh = nullptr; // answers at address 0
 
     bool      cmd_done = false;
+    bool      port_event = false; // a root port has changed
     uint32_t  cmd_cc = 0;
     uint8_t   cmd_slot = 0;
     bool      ctl_done = false;
@@ -172,6 +174,8 @@ struct XhciHcd {
                 cmd_done = true;
             } else if (type == kTrbXferEvent) {
                 complete(slot, (ctrl >> 16) & 0x1Fu, param, status >> 24, status & 0xFFFFFFu);
+            } else if (type == kTrbPortEvent) {
+                port_event = true;
             }
         }
         if (any) w64(rt + 0x38u, (pa + kEvt + evt_deq * 16ull) | (1u << 3));
@@ -309,9 +313,17 @@ bool xhci_port_connected(UsbHcd* hcd, uint8_t port) {
 bool xhci_port_changed(UsbHcd* hcd, uint8_t port) {
     const uintptr_t reg = port_reg(self(hcd), port);
     const uint32_t st = mm32(reg);
-    if (!(st & kPortCsc)) return false;
-    w32(reg, (st & kPortKeep) | kPortCsc);
-    return true;
+    // The next event comes only after all changes have been acknowledged.
+    if (st & kPortChanges) w32(reg, (st & kPortKeep) | (st & kPortChanges));
+    return (st & kPortCsc) != 0u;
+}
+
+bool xhci_ports_event(UsbHcd* hcd) {
+    auto* x = self(hcd);
+    x->poll();
+    const bool any = x->port_event;
+    x->port_event = false;
+    return any;
 }
 
 bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
@@ -639,6 +651,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     b.name = "xhci-usb";
     b.port_connected = xhci_port_connected;
     b.port_changed = xhci_port_changed;
+    b.ports_event = xhci_ports_event;
     b.port_reset = xhci_port_reset;
     b.control_xfer = xhci_control_xfer;
     b.hub_child_attach = xhci_hub_child_attach;

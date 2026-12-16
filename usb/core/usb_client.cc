@@ -234,8 +234,10 @@ bool client_claim(UsbHcd* hcd, uint8_t iface, const char* driver) {
 const uint32_t* client_event() { return g_events ? &g_events->event : nullptr; }
 
 uint32_t client_arm() {
-    __atomic_store_n(&g_events->waiting, 1u, __ATOMIC_SEQ_CST);
-    return __atomic_load_n(&g_events->event, __ATOMIC_SEQ_CST);
+    const uint32_t seen = __atomic_load_n(&g_events->event, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_events->waiting, seen, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); // before the caller looks at its pipes
+    return seen;
 }
 
 } // namespace usb

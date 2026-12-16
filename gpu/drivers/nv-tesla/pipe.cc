@@ -2820,6 +2820,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     // Mesa nv50: 1024 output vertices and components in all, 15 input and 16 output vec4s per vertex
     c.max_gs_vertices = S::kMaxGsVertices, c.max_gs_vec4s = kGpOutputComponents / 4;
     c.max_gs_inputs = 15, c.max_gs_outputs = 16;
+    c.max_aniso = 16; // TSC MAX_ANISOTROPY up to 16 (make_tsc, Mesa nv50 PIPE_CAPF_MAX_TEXTURE_ANISOTROPY)
     c.max_xfb_components = 64; // STRMOUT_ADDRESS NUM_ATTRIBS (Mesa nv50 MAX_STREAM_OUTPUT_INTERLEAVED_COMPONENTS)
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
@@ -2869,6 +2870,16 @@ bool query_get(Device& d, const QSlot& s, uint32_t get) {
     if (!pb.ok()) return false;
     const uint64_t va = kVmBase + s.vram;
     pb.mthd(k3d, mQueryAddress, hi(va), lo(va), s.seq, get);
+    return true;
+}
+
+// STRMOUT writes the time once the vertices before passed; SERIALIZE first waits for their pixels too
+bool time_get(Device& d, const QSlot& s) {
+    Pb pb(d, 7);
+    if (!pb.ok()) return false;
+    const uint64_t va = kVmBase + s.vram;
+    pb.mthd(k3d, mSerialize, 0);
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), s.seq, kQueryGetTime);
     return true;
 }
 
@@ -2971,7 +2982,7 @@ bool query_begin(FbDev* self, P::Query* q) {
     if (h->active || !h->pend.reserve(h->pend.size() + 2) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
     batch_flush(d);
     if (h->timer) {
-        if (!query_get(d, h->open, kQueryGetTime)) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
+        if (!time_get(d, h->open)) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
         h->active = true;
         return true;
     }
@@ -2995,7 +3006,7 @@ bool query_end(FbDev* self, P::Query* q) {
     if (h->stamp) {
         QSlot at{};
         if (!slot_alloc(d, c, at)) return false;
-        if (!query_get(d, at, kQueryGetTime)) return (void)c.qfree.push(at.vram), false;
+        if (!time_get(d, at)) return (void)c.qfree.push(at.vram), false;
         h->active = false;
         for (const QSlot& o : h->pend) (void)c.qorphans.push(o); // only the last timestamp counts
         h->pend.clear(), (void)h->pend.push(at);                   // reserved at begin
@@ -3004,7 +3015,7 @@ bool query_end(FbDev* self, P::Query* q) {
     if (h->timer) {
         QSlot end{};
         if (!slot_alloc(d, c, end)) return false;
-        if (!query_get(d, end, kQueryGetTime)) return (void)c.qfree.push(end.vram), false;
+        if (!time_get(d, end)) return (void)c.qfree.push(end.vram), false;
         h->active = false;
         (void)h->pend.push(h->open), (void)h->pend.push(end); // reserved at begin
         return true;

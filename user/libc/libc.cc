@@ -1229,42 +1229,33 @@ pid_t getpid(void) {
 }
 
 pid_t waitpid(pid_t pid, int* status, int options) {
-    if (pid == -1) {
-        uint32_t code = 0;
-        const bool nohang = (options & WNOHANG) != 0;
-        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, abi::kWaitChildren | (nohang ? abi::kWaitNoHang : 0u), 6);
-        sqe.aux[0] = reinterpret_cast<uintptr_t>(&code);
-        const int32_t rc = nohang ? usr::ring_call(libc_ring(), sqe) : ring_call_retry(libc_ring(), sqe);
-        if (rc == abi::kErrAgain && nohang) return 0;
-        if (rc < 0) {
-            errno = rc == abi::kErrAgain ? EAGAIN : ECHILD;
-            return -1;
-        }
-        if (status) *status = static_cast<int>(code);
-        return rc;
-    }
-    if ((options & WNOHANG) != 0) {
-        const int32_t rc = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid),
-                                                                     0, 0, 1u, 6));
-        if (rc == abi::kErrAgain) return 0;
-        if (rc < 0) {
-            errno = ECHILD;
-            return -1;
-        }
-        if (status) *status = static_cast<int>(rc);
-        return pid;
-    }
-    const int32_t rc = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 6));
+    if (pid < -1) { errno = ECHILD; return -1; }
+    const bool nohang = (options & WNOHANG) != 0, any = pid <= 0; // all processes are in one group
+    uint32_t code = 0, sig = 0;
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kWait, any ? 0u : static_cast<uint32_t>(pid), 0, 0,
+                                 (any ? abi::kWaitChildren : 0u) | (nohang ? abi::kWaitNoHang : 0u), 6);
+    if (any) sqe.aux[0] = reinterpret_cast<uintptr_t>(&code);
+    sqe.aux[1] = reinterpret_cast<uintptr_t>(&sig);
+    const int32_t rc = nohang ? usr::ring_call(libc_ring(), sqe) : ring_call_retry(libc_ring(), sqe);
+    if (rc == abi::kErrAgain && nohang) return 0;
     if (rc < 0) {
-        errno = (rc == abi::kErrAgain) ? EAGAIN : ECHILD;
+        errno = rc == abi::kErrAgain ? EAGAIN : ECHILD;
         return -1;
     }
-    if (status) *status = static_cast<int>(rc);
-    return pid;
+    if (!any) code = static_cast<uint32_t>(rc);
+    if (status) *status = static_cast<int>(sig ? sig : (code & 0xFFu) << 8);
+    return any ? rc : pid;
+}
+
+// For functions that a signal handler may call: the ring of the thread can have a request in progress then.
+static int32_t call_in_handler(const abi::Sqe& sqe) {
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    return usr::ring_call(ring, sqe);
 }
 
 void _exit(int status) {
-    usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, static_cast<uint32_t>(status), 7));
+    (void)call_in_handler(usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, static_cast<uint32_t>(status) & 0xFFu, 7));
     for (;;) {}
 }
 
@@ -2018,11 +2009,23 @@ int system(const char* command) {
 }
 
 int kill(pid_t pid, int sig) {
-    if (pid <= 0 || sig <= 0 || sig > 31) return -1;
-    const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kSignal,
-                                                           static_cast<uint32_t>(pid), 0, 0,
-                                                           static_cast<uint32_t>(sig), 241));
-    return (r == 0) ? 0 : -1;
+    if (pid <= 0 || sig <= 0 || sig > 31) { errno = EINVAL; return -1; }
+    const int32_t r = call_in_handler(usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid), 0, 0,
+                                                    static_cast<uint32_t>(sig), 241));
+    if (r < 0) errno = r == abi::kErrPerm ? EPERM : ESRCH;
+    return r < 0 ? -1 : 0;
+}
+
+int raise(int sig) {
+    const int32_t self = call_in_handler(usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 1, 0));
+    return kill(self, sig);
+}
+
+void abort(void) {
+    (void)raise(abi::kSigAbrt); // returns if it is ignored or after a handler
+    (void)call_in_handler(usr::make_sqe(abi::OpCode::kSigAction, abi::kSigAbrt, abi::kSigDfl, 0, 0, 0));
+    (void)raise(abi::kSigAbrt);
+    _exit(127);
 }
 
 int usleep(uint32_t usec) {
