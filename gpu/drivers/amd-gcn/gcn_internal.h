@@ -6,6 +6,7 @@
 
 #include "abi/drm.h"
 #include "core/pipe.h"
+#include "core/vec.h"
 #include "core/shader/ir.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/pm4.h"
@@ -309,6 +310,7 @@ constexpr uint32_t  kGcnImgFmt8_8               = 3u;
 constexpr uint32_t  kGcnImgFmt32                = 4u;
 constexpr uint32_t  kGcnImgFmt16_16             = 5u;
 constexpr uint32_t  kGcnImgFmt2_10_10_10        = 9u;
+constexpr uint32_t  kGcnImgFmt8_24              = 20u; // Z24 in bits 0-23 (Mesa's depth view of Z_24)
 constexpr uint32_t  kGcnImgFmt8_8_8_8           = 10u;
 constexpr uint32_t  kGcnImgFmt32_32             = 11u;
 constexpr uint32_t  kGcnImgFmt16_16_16_16       = 12u;
@@ -449,7 +451,14 @@ constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnPipeShader;
-constexpr uint32_t  kGcnMetaShaders             = 10u; // internal clear and blit shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 12u; // internal clear and blit shaders (gcn_pipe.cc)
+
+// A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
+struct GcnZsSeen {
+    uint64_t vram = 0;
+    gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
+    uint32_t width = 0, height = 0, pitch = 0;
+};
 
 struct GcnDev {
     FbDev        base{};
@@ -503,6 +512,7 @@ struct GcnDev {
     uint64_t     last_pipe_zs_vram = ~0ULL;
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
+    gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
 
     int32_t      cur_x = 0;
     int32_t      cur_y = 0;
@@ -878,5 +888,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
 // Implemented in gcn_pipe.cc
 void gcn_pipe_attach(GcnDev* d);
 void gcn_pipe_flush_rt(GcnDev* d);
+// Records the DB layout depth surface at vram (draws, clears, blits, the legacy 3D path)
+void gcn_zs_seen(GcnDev* d, uint64_t vram, gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch);
 
 } // namespace fb::gcn

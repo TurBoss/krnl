@@ -2020,6 +2020,7 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
         const uint32_t pitch_tile = l.pitch_px >> 3, height_tile = l.height_px >> 3;
         const uint32_t slice_tile = pitch_tile * height_tile;
         if (z_fits) {
+            gcn_zs_seen(d, z_vram_off, zf, pitch_px, z_h, pitch_px * (d->z24s8 ? 4u : 2u));
             const uint64_t db_mc = d->vram_mc_base + z_vram_off;
             const uint64_t st_mc = db_mc + l.s_off;
             pm4_set_context_reg(emit, 0x2803Cu, 0u); // DB_DEPTH_INFO
