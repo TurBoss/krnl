@@ -213,13 +213,25 @@ build_one_c_test() {
             return 0
         fi
     fi
+    # Further C sources of the test as its CMake file lists them
+    local objs=("$obj") more dir base
+    dir="$(dirname "$src")" base="$(basename "$src")"
+    for more in $(sed -n "s/^piglit_add_executable *([^ ]* \(.*\))/ \1 /p" "$dir/CMakeLists.gl.txt" 2>/dev/null | \
+                  grep -F " $base " | head -1 | tr ' ' '\n' | grep '\.c$' | grep -vxF "$base"); do
+        local mobj="$OBJ_DIR/tests/${name}+${more%.c}.o"
+        if ! clang "${CFLAGS[@]}" "$dir_inc" -c "$dir/$more" -o "$mobj" >>"$log" 2>&1; then
+            echo "SKIP $name (compile $more)"
+            return 0
+        fi
+        objs+=("$mobj")
+    done
     local libs=("$LIBPIGLIT" "$LIBGL")
     if [[ -f "$LIBCXX" ]]; then
         libs+=("$LIBCXX")
     fi
     libs+=("$LIBC" "$LIBUSR" "$LIBC")
     if ! ld.lld -T "$USER_LD" -z max-page-size=4096 --gc-sections -nostdlib \
-        -o "$BIN_DIR/$name" "$obj" "${libs[@]}" >>"$log" 2>&1; then
+        -o "$BIN_DIR/$name" "${objs[@]}" "${libs[@]}" >>"$log" 2>&1; then
         rm -f "$BIN_DIR/$name"
         echo "SKIP $name (link)"
         return 0
@@ -261,6 +273,13 @@ else
         SUITE_DIRS+=(
             "gl-2.0:$PIGLIT_SRC/tests/spec/gl-2.0"
             "gl-2.1:$PIGLIT_SRC/tests/spec/gl-2.1"
+            "gl-3.0:$PIGLIT_SRC/tests/spec/gl-3.0"
+            "gl-3.0-api:$PIGLIT_SRC/tests/spec/gl-3.0/api"
+            "glsl-1.30:$PIGLIT_SRC/tests/spec/glsl-1.30"
+            "glsl-1.30-execution:$PIGLIT_SRC/tests/spec/glsl-1.30/execution"
+            "glsl-1.30-clipping:$PIGLIT_SRC/tests/spec/glsl-1.30/execution/clipping"
+            "glsl-1.30-linker-clipping:$PIGLIT_SRC/tests/spec/glsl-1.30/linker/clipping"
+            "texturing-shaders:$PIGLIT_SRC/tests/texturing/shaders"
             "texturing:$PIGLIT_SRC/tests/texturing"
             "fbo:$PIGLIT_SRC/tests/fbo"
             "shaders:$PIGLIT_SRC/tests/shaders"
