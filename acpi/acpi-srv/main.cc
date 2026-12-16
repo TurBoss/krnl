@@ -36,7 +36,6 @@ struct Service {
     explicit Service(abi::IoRing& r) : ring(r), hw(r), aml(hw.machine()), events(aml, hw.machine(), fadt, hw.ec, on_button) {}
 
     bool load();
-    bool may_start(const usr::Vec<char>& cmdline) const;
     void start();
     [[noreturn]] void serve();
 
@@ -69,7 +68,6 @@ struct Service {
     usr::Vec<File*> files;
     usr::ClientShmWindow shm;
     uint32_t device_count = 0;
-    bool mac = false;
     bool started = false; // otherwise the tables and eval only
 };
 
@@ -145,7 +143,7 @@ bool Service::load() {
     for (size_t at = 36; at + (wide ? 8 : 4) <= len; at += wide ? 8 : 4) (void)add_table(wide ? get64(list + at) : get32(list + at));
     const Table* const f = table("FACP");
     if (!f || !parse_fadt(f->data, f->len, fadt)) return false;
-    mac = !__builtin_memcmp(f->data + 10, "APPLE", 5); // vendor of the table
+    const bool mac = !__builtin_memcmp(f->data + 10, "APPLE", 5); // vendor of the table
     if (!add_table(fadt.dsdt)) return false; // moves the tables
     hw.set_fadt(fadt);
 
@@ -206,21 +204,19 @@ void Service::find_ec() {
     });
 }
 
-// "acpi=tables" leaves the hardware to the firmware, "acpi=on" takes it on a Mac as well.
-bool Service::may_start(const usr::Vec<char>& cmdline) const {
-    const auto has = [&](const char* word) {
-        const size_t n = usr::cstr_len(word);
-        for (size_t i = 0; i + n <= cmdline.size(); ++i) {
-            if ((!i || cmdline[i - 1] <= ' ') && !__builtin_memcmp(cmdline.data() + i, word, n) && (i + n == cmdline.size() || cmdline[i + n] <= ' ')) return true;
-        }
-        return false;
-    };
-    return !has("acpi=tables") && (!mac || has("acpi=on"));
+// "acpi=tables" leaves the hardware to the firmware.
+bool tables_only(const usr::Vec<char>& cmdline) {
+    static constexpr char kWord[] = "acpi=tables";
+    constexpr size_t n = sizeof(kWord) - 1;
+    for (size_t i = 0; i + n <= cmdline.size(); ++i) {
+        if ((!i || cmdline[i - 1] <= ' ') && !__builtin_memcmp(cmdline.data() + i, kWord, n) && (i + n == cmdline.size() || cmdline[i + n] <= ' ')) return true;
+    }
+    return false;
 }
 
 void Service::start() {
     usr::Vec<char> cmdline;
-    started = !usr::read_all(ring, "/proc/cmdline", cmdline) || may_start(cmdline);
+    started = !usr::read_all(ring, "/proc/cmdline", cmdline) || !tables_only(cmdline);
     if (!started) {
         Text l;
         num(l, tables.size()), add_text(l, " tables, no methods run at the start, no events");
