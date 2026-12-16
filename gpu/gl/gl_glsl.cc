@@ -10,6 +10,10 @@
 #include "core/shader/glsl.h"
 #include "core/shader/interp.h"
 #include "core/vec.h"
+#ifdef GL_STATE_VERIFY
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace glint {
 
@@ -68,6 +72,8 @@ struct ProgObj {
     bool own_vs = false, own_fs = false;             // GLSL: shaders of the stage attached at link
     const ProgObj* mix_src = nullptr;                // GLSL program whose missing stage an ARB program fills
     uint32_t mix_gen[2] = {};                        // mix_src constants copied as of its cb_gen per stage
+    uint64_t sg_builtin = ~uint64_t{0};              // built-in uniforms hold the kSgBuiltin state of this change
+    uint32_t sg_cb[2] = {};                          // and cb_gen after their update
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -199,6 +205,22 @@ struct GlslState {
         bool native = false;
     } joined;
     Vec<uint32_t> cache[kKeyCount];
+    // Commands of a state group sent as of its change sg_gen[group] that are still the last ones under their keys
+    struct SgSent {
+        uint64_t gen = 0;
+        uint32_t push = 0;
+        bool valid = false;
+    } sg_raster, sg_frag, sg_tex;
+    uint8_t key_grp[kKeyCount] = {}; // 1 + group index of a cache key, 0 for keys outside the groups
+    uint32_t sg_push[kSgCount] = {}; // commands sent under the keys of each group
+    uint32_t sg_prim = 0;            // points and quads of the raster group's commands
+    const ProgObj* sg_tex_prog = nullptr;
+    // ff_resolve_program result as of kSgFf change ff_gen for pix, pvm and draw points
+    uint64_t ff_gen = 0;
+    uint32_t ff_pix = 0, ff_pvm = 0, ff_entry = 0;
+    uint32_t ff_points = 0;
+    bool ff_valid = false;
+    bool sg_verify = false; // GL_STATE_VERIFY: emit compares with the cached commands instead of sending
     const ProgObj* cb_owner[2] = {}; // program whose constants are bound per stage
     uint32_t cb_owner_gen[2] = {};
     sl::Options opt;
@@ -233,17 +255,63 @@ void push_words(const uint32_t* w, uint32_t n) {
     g.cs_pos += n * 4u;
 }
 
+#ifdef GL_STATE_VERIFY
+// A cached state group whose commands differ from those of the current GL state: a setter misses its state_changed
+[[noreturn]] void sg_verify_failed(const char* what, uint32_t key) {
+    std::fprintf(stderr, "gl: cached %s state is stale (key 0x%x): a setter does not call state_changed\n", what, key);
+    std::abort();
+}
+#endif
+
 // Emits w unless it equals the last command sent under key.
 void emit(uint32_t key, const uint32_t* w, uint32_t n) {
-    Vec<uint32_t>& c = S()->cache[key];
+    GlslState* st = S();
+    Vec<uint32_t>& c = st->cache[key];
     if (c.size() == n && !__builtin_memcmp(c.data(), w, n * 4u)) return;
+#ifdef GL_STATE_VERIFY
+    if (st->sg_verify) sg_verify_failed("pipe", key);
+#endif
     if (ctx().imm_pending) glsl_imm_flush(); // drawn with the previous state
     c.clear();
     if (!c.append(w, n)) c.clear();
     push_words(w, n);
+    if (const uint8_t gr = st->key_grp[key]) ++st->sg_push[gr - 1u];
+}
+
+// Drops the cached command of key, so the next one under it is sent
+void drop_key(uint32_t key) {
+    GlslState* st = S();
+    st->cache[key].clear();
+    if (const uint8_t gr = st->key_grp[key]) ++st->sg_push[gr - 1u];
 }
 
 uint32_t key_of(GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
+
+// Group index of a kSg* bit
+constexpr uint32_t sg_index(uint32_t bit) { return static_cast<uint32_t>(__builtin_ctz(bit)); }
+
+// Whether the commands of group bit were sent for the current state and are still the last ones under their keys
+bool sg_current(const GlslState::SgSent& s, uint32_t bit) {
+    const uint32_t i = sg_index(bit);
+    return s.valid && s.gen == ctx().sg_gen[i] && s.push == S()->sg_push[i];
+}
+
+// Runs the emission f of group bit unless its commands are current; gen is read first, so a change while f runs
+// makes the next draw send them again. GL_STATE_VERIFY builds recompute and compare instead of skipping.
+template <class F> void sg_emit(GlslState::SgSent& s, uint32_t bit, bool extra_ok, F&& f) {
+    GlslState* st = S();
+    if (extra_ok && sg_current(s, bit)) {
+#ifdef GL_STATE_VERIFY
+        st->sg_verify = true;
+        f();
+        st->sg_verify = false;
+#endif
+        return;
+    }
+    const uint64_t gen = ctx().sg_gen[sg_index(bit)];
+    f();
+    s.gen = gen, s.push = st->sg_push[sg_index(bit)], s.valid = true;
+}
 
 void hdr(uint32_t* w, GpuCmdOp op, uint32_t n) { w[0] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(n)); }
 
@@ -401,6 +469,9 @@ void pipe_shader_destroy(uint32_t id) {
 
 void release_link(ProgObj& p) {
     flush_tris();
+    // Cached commands may name the program's shaders and samplers; its address may be reused
+    state_changed(kSgAll);
+    p.sg_builtin = ~uint64_t{0};
     if (GlslState* st = S()) {
         for (size_t i = 0; i < st->pix_var.size();) {
             PixVariant& v = st->pix_var[i];
@@ -843,15 +914,28 @@ uint32_t load_uniform(const ProgObj& p, const sl::Uniform& u, uint32_t i) {
 
 void update_builtins(ProgObj& p) {
     if (p.arb[0] || p.arb[1]) update_arb_params(p);
+    // Unchanged when no built-in state and no constant of the program changed since the last update
+    const uint64_t gen = ctx().sg_gen[sg_index(kSgBuiltin)];
+    const bool current = p.sg_builtin == gen && p.sg_cb[0] == p.cb_gen[0] && p.sg_cb[1] == p.cb_gen[1];
+#ifndef GL_STATE_VERIFY
+    if (current) return;
+#endif
     float v[16];
     for (const BuiltinRef& b : p.builtins) {
         const sl::Uniform& u = p.prg.uniforms[b.uniform];
         for (uint32_t e = 0; e < u.array; ++e) {
             const uint32_t cols = builtin_value(b.kind, b.index + e, v);
             for (uint32_t c = 0; c < cols && c < u.cols; ++c)
-                for (uint32_t r = 0; r < u.rows; ++r) store_uniform(p, u, (e * u.cols + c) * 4u + r, fbits(v[c * 4u + r]));
+                for (uint32_t r = 0; r < u.rows; ++r) {
+                    const uint32_t i = (e * u.cols + c) * 4u + r;
+#ifdef GL_STATE_VERIFY
+                    if (current && load_uniform(p, u, i) != fbits(v[c * 4u + r])) sg_verify_failed("built-in", b.kind);
+#endif
+                    store_uniform(p, u, i, fbits(v[c * 4u + r]));
+                }
         }
     }
+    p.sg_builtin = gen, p.sg_cb[0] = p.cb_gen[0], p.sg_cb[1] = p.cb_gen[1];
 }
 
 // --- Shader transport ---------------------------------------------------------------------------
@@ -1055,6 +1139,7 @@ bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stag
 
 void link_program(ProgObj& p) {
     GlslState* st = S();
+    state_changed(kSgAll);
     // A program in use keeps its executables until a relink succeeds (GL 2.1 section 2.15.3)
     const bool keep = st->cur == &p && p.exec;
     if (!keep) {
@@ -1189,6 +1274,7 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, bool is
             if (iv[k] < 0 || static_cast<uint32_t>(iv[k]) >= kMaxTexUnits) return set_err(GL_INVALID_VALUE);
         for (uint32_t k = 0; k < cnt; ++k)
             if (u->sampler + elem + k < p->units.size()) p->units[u->sampler + elem + k] = static_cast<uint8_t>(iv[k]);
+        state_changed(kSgTex);
         return;
     }
     for (uint32_t k = 0; k < cnt; ++k)
@@ -1892,16 +1978,21 @@ uint32_t fs_variant_id(ProgObj& p) {
 }
 
 void emit_program_state(ProgObj& p) {
+    GlslState* st = S();
     flush_tris();
-    refresh_textures(p);
+    const bool tex_prog = st->sg_tex_prog == &p;
+    if (!tex_prog || !sg_current(st->sg_tex, kSgTex)) refresh_textures(p);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
     w[1] = vs_variant_id(p), w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
-    emit_fragment_ops();
-    emit_raster();
+    sg_emit(st->sg_frag, kSgFrag, true, [] { emit_fragment_ops(); });
+    const uint32_t prim = st->points | (st->quads ? 4u : 0u);
+    sg_emit(st->sg_raster, kSgRaster, st->sg_prim == prim, [] { emit_raster(); });
+    st->sg_prim = prim;
     emit_constants(p);
-    emit_textures(p);
+    sg_emit(st->sg_tex, kSgTex, tex_prog, [&p] { emit_textures(p); });
+    st->sg_tex_prog = &p;
 }
 
 // State and vertex bindings of a draw over vertices [lo, hi]; extra = streamed index bytes to reserve.
@@ -2349,6 +2440,17 @@ bool glsl_init() {
     g.glsl = st;
     o.texture_array = max_tex_layers() != 0u;
     o.max_draw_buffers = max_draw_buffers(g);
+    auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
+        for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
+    };
+    constexpr GpuCmdOp kRaster[] = {GpuCmdOp::kPipeSetViewport, GpuCmdOp::kPipeSetRaster, GpuCmdOp::kPipeSetStipple};
+    constexpr GpuCmdOp kFrag[] = {GpuCmdOp::kPipeSetTargets, GpuCmdOp::kPipeSetScissor, GpuCmdOp::kPipeSetLogicOp,
+                                  GpuCmdOp::kPipeSetBlend, GpuCmdOp::kPipeSetBlendColor, GpuCmdOp::kPipeSetDepthStencil};
+    for (GpuCmdOp op : kRaster) grp(key_of(op), 1, kSgRaster);
+    for (GpuCmdOp op : kFrag) grp(key_of(op), 1, kSgFrag);
+    grp(kKeyBlend1, kMaxDrawBuffers - 1u, kSgFrag);
+    grp(kKeyTex, 4u * kMaxUnits, kSgTex);
+    state_changed(kSgAll);
     arb_init(caps);
     return true;
 }
@@ -2927,10 +3029,19 @@ void set_alpha_ref(ProgObj& p, uint32_t alpha_off) {
 ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
     GlslState* st = S();
     if (!st) return nullptr;
-    const FfKey key = ff_state_key(pix, pvm);
+    // The entry of the last lookup while no fixed-function key state changed
+    const uint64_t gen = ctx().sg_gen[sg_index(kSgFf)];
     FfEntry* found = nullptr;
-    for (size_t i = 0; i < st->ff_cache.size(); ++i) {
-        if (st->ff_cache[i].key == key) { found = &st->ff_cache[i]; break; }
+    if (st->ff_valid && st->ff_gen == gen && st->ff_pix == pix && st->ff_pvm == pvm && st->ff_points == st->points &&
+        st->ff_entry < st->ff_cache.size()) {
+        found = &st->ff_cache[st->ff_entry];
+#ifdef GL_STATE_VERIFY
+        if (!(ff_state_key(pix, pvm) == found->key)) sg_verify_failed("fixed-function key", 0);
+#endif
+    }
+    const FfKey key = found ? FfKey{} : ff_state_key(pix, pvm);
+    for (size_t i = 0; !found && i < st->ff_cache.size(); ++i) {
+        if (st->ff_cache[i].key == key) found = &st->ff_cache[i], st->ff_entry = static_cast<uint32_t>(i);
     }
     if (!found) {
         ProgObj* p = gpu::make<ProgObj>();
@@ -2946,8 +3057,10 @@ ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
             gpu::destroy(p);
             return nullptr;
         }
-        found = &st->ff_cache[st->ff_cache.size() - 1u];
+        st->ff_entry = static_cast<uint32_t>(st->ff_cache.size() - 1u);
+        found = &st->ff_cache[st->ff_entry];
     }
+    st->ff_gen = gen, st->ff_pix = pix, st->ff_pvm = pvm, st->ff_points = st->points, st->ff_valid = true;
     ProgObj* p = found->prog;
     set_alpha_ref(*p, found->alpha_off);
     if (!pix && !pvm) st->ff_cur = p;
@@ -3580,6 +3693,7 @@ void glsl_vertex_attrib(GLuint index) {
 
 namespace {
 void tex_pipe_free(GlTexture& t) {
+    state_changed(kSgTexObj);
     if (!t.pipe_handle) return;
     gem_close(t.pipe_handle);
     t.pipe_handle = t.pipe_levels = t.pipe_defined = 0;
@@ -3628,6 +3742,7 @@ uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_
 
 // Separately stored images that fit the (re)defined mip chain are copied in, like Mesa's st_finalize_texture
 void tex_images_adopt(GlTexture& t) {
+    state_changed(kSgTexObj);
     Vec<TexImage>& v = S()->tex_images;
     for (size_t i = 0; i < v.size();) {
         const TexImage& ti = v[i];
@@ -3665,6 +3780,7 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
 
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
 bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
+    state_changed(kSgTexObj);
     flush_tris();
     uint32_t levels = 1;
     while ((w >> levels) || (h >> levels) || (t.target == GL_TEXTURE_3D && (d >> levels))) ++levels;
@@ -3684,6 +3800,7 @@ bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
 
 // Moves the defined levels of the pipe texture into separate images and frees it
 void tex_pipe_evict(GlTexture& t) {
+    state_changed(kSgTexObj);
     for (uint32_t l = 0; l < t.pipe_levels; ++l) {
         if (!(t.pipe_defined >> l & 1u) || comp_find(t, l, kCubeFaces)) continue;
         const uint32_t lw = t.pipe_w >> l ? t.pipe_w >> l : 1u, lh = t.pipe_h >> l ? t.pipe_h >> l : 1u;
@@ -3741,6 +3858,7 @@ bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store, uint32_t z,
                     uint32_t d) {
+    state_changed(kSgTexObj);
     GlContext& g = ctx();
     if (!g.glsl || level >= 32u || !w || !h || !d) return;
     const bool is3d = t.target == GL_TEXTURE_3D, sliced = is3d || tex_layered(t);
@@ -4075,12 +4193,13 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     }
     gem_close(tex);
     // The handle may come back for the next object: its binding must be sent again
-    S()->cache[kKeyTex + kMaxUnits + pix_image_slot(*p)].clear();
+    drop_key(kKeyTex + kMaxUnits + pix_image_slot(*p));
     g.state_dirty = g.stencil_dirty = true; // fixed-function state is re-sent after the pipe draw
     return true;
 }
 
 void glsl_tex_delete(GlTexture& t) {
+    state_changed(kSgTexObj);
     if (!ctx().glsl) return;
     comp_drop_all(t.serial);
     tex_pipe_free(t);
@@ -4161,6 +4280,7 @@ void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uin
 
 // Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).
 void glsl_tex_gen_mips(GlTexture& t) {
+    state_changed(kSgTexObj);
     // The colour blit reduces 1D and 2D colour images, each cube map face and array layer
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
@@ -4433,6 +4553,7 @@ void glUseProgram(GLuint prog) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     flush_cs();
+    state_changed(kSgAll);
     ProgObj* old = st->cur;
     const GLuint old_name = st->cur_name;
     st->cur = p, st->cur_name = prog;

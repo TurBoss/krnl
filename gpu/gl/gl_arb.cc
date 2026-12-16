@@ -167,6 +167,7 @@ GLboolean glIsProgramARB(GLuint program) {
 }
 
 void glBindProgramARB(GLenum target, GLuint program) {
+    state_changed(kSgAll);
     if (gl_compile([=] { glBindProgramARB(target, program); })) return;
     ArbState* st = A();
     const int s = stage_of(target);
@@ -191,6 +192,7 @@ void glBindProgramARB(GLenum target, GLuint program) {
 }
 
 void glProgramStringARB(GLenum target, GLenum format, GLsizei len, const void* string) {
+    state_changed(kSgAll);
     if (begin_reject()) return;
     ArbState* st = A();
     const int s = stage_of(target);

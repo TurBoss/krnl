@@ -549,9 +549,16 @@ struct EvalMap {
     DynArray<float> pts; // uorder x vorder control points of k floats, v varying fastest
 };
 
+// Groups of GL state whose pipe commands are kept between draws; the setters of a group mark it changed
+enum : uint32_t { kSgRaster = 1u, kSgFrag = 2u, kSgTex = 4u, kSgFf = 8u, kSgBuiltin = 16u, kSgAll = 31u };
+constexpr uint32_t kSgCount = 5;
+// Texture objects feed the samplers, the fixed-function program (completeness, base format) and render targets
+constexpr uint32_t kSgTexObj = kSgTex | kSgFf | kSgFrag;
+
 struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      imm_pending; // Begin/End primitives wait for more to join (glsl_imm_flush)
     bool      ready;
+    uint64_t  sg_seq, sg_gen[kSgCount]; // state_changed: sequence of the last change of each group
     abi::IoRing ring;
     int32_t   drm_fd, shm_id;
     char*     shm_buf;
@@ -737,6 +744,13 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
 // Keep large pools in .bss so user ELF binaries stay compact.
 extern uint8_t g_gl_storage[];
 inline GlContext& ctx() { return *reinterpret_cast<GlContext*>(g_gl_storage); }
+
+inline void state_changed(uint32_t groups) {
+    GlContext& g = ctx();
+    const uint64_t v = ++g.sg_seq;
+    for (uint32_t i = 0; i < kSgCount; ++i)
+        if (groups >> i & 1u) g.sg_gen[i] = v;
+}
 
 // Internal names of the default texture objects; queries report them as 0
 constexpr uint32_t kDefTex = 0xfffffff0u;

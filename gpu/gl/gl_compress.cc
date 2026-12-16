@@ -92,6 +92,7 @@ void define(GlTexture& t, uint32_t k, uint32_t level, uint32_t face, GLenum ifmt
 // After images changed: the fixed-function copy where it is sampled, automatic mipmaps, dependent state
 void changed(GlTexture& t, uint32_t k, uint32_t level, uint32_t face) {
     GlContext& g = ctx();
+    state_changed(kSgTexObj);
     if (k == kTgt2D && t.gem_handle) {
         const GlCompImage* im = comp_find(t, level, face);
         DynArray<uint32_t> px{};
