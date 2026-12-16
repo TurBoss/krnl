@@ -264,6 +264,12 @@ const char* Ra::rewrite(const Vec<uint32_t>& spill) {
     if (!out.reserve(L_.code.size() + spill.size() * 4)) return "out of memory";
     for (size_t i = 0; i < L_.code.size(); ++i) {
         LInst in = L_.code[i];
+        if (in.kind == Kind::kLabel) { // keep alive uses: a spilled value stays in l[] of every lane
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < in.imp_n; ++k)
+                if (slot[L_.imp[in.imp_off + k]] == kNone) L_.imp[in.imp_off + n++] = L_.imp[in.imp_off + k];
+            in.imp_n = n;
+        }
         uint32_t tmp[kSlots] = {kNone, kNone, kNone, kNone};
         uint32_t store[kSlots], store_v[kSlots]; // temporaries stored after the instruction, their spilled vreg
         unsigned nstore = 0;
@@ -433,8 +439,9 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
     if (max_ > g80::kMaxGpr) max_ = g80::kMaxGpr;
     for (const VReg& r : L_.vregs) // the FP output registers are needed whatever the limit
         if (r.fixed >= 0 && uint32_t(r.fixed) + 1 > max_) max_ = uint32_t(r.fixed) + 1;
-    for (const uint32_t v : L_.imp) // exit uses are precolored
-        if (L_.vregs[v].fixed < 0) return "internal: implicit use of an unfixed register";
+    for (const LInst& in : L_.code) // exit uses are precolored, labels keep values alive
+        for (uint32_t k = 0; k < in.imp_n && in.kind != Kind::kLabel; ++k)
+            if (L_.vregs[L_.imp[in.imp_off + k]].fixed < 0) return "internal: implicit use of an unfixed register";
     spills = 0;
     // Every round spills at least one spillable vreg for good (its temporaries are not spillable)
     const size_t max_rounds = L_.vregs.size() + 1;

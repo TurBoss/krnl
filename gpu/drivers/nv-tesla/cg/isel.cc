@@ -204,6 +204,23 @@ private:
         uint32_t l_else, l_end, l_head;
     };
     Vec<Cf> cf_;
+    // Values that quadon regions inside an IF read from every quad lane: live until the end of the outermost IF, as
+    // the lanes on its other side may run first and must not reuse their registers
+    Vec<uint32_t> quad_keep_;
+    void quadpop() {
+        size_t on = L_.code.size();
+        while (on-- > 0 && L_.code[on].bits != g80::flow(kQuadOn, false)) {}
+        L_.put(g80::flow(kQuadPop, false));
+        bool in_if = false;
+        for (const Cf& c : cf_) in_if |= c.op == Op::kIf;
+        if (!in_if) return;
+        for (size_t i = on + 1; i + 1 < L_.code.size(); ++i)
+            for_uses(L_, L_.code[i], [&](uint32_t v) {
+                bool local = false;
+                for (size_t j = on + 1; j < i && !local; ++j) for_defs(L_.code[j], [&](uint32_t d) { local |= d == v; });
+                if (!local) quad_keep_.push(v);
+            });
+    }
 
     bool fail(const char* e) {
         if (!err_) err_ = e;
@@ -1748,7 +1765,7 @@ void Isel::tex(const Inst& in) {
             }
             const uint32_t tv = tuple(a, n, nres);
             texinst(g80::tex(0, kTexAuto, unit, n, hwmask, t.cube, true), tv);
-            L_.put(g80::flow(kQuadPop, false));
+            quadpop();
             for (uint8_t k = 0; k < nres; ++k) {
                 LInst& mv = emit(mov(0, 0, static_cast<uint8_t>(1u << l)), vr(out[k]), vr(tv, k));
                 mv.partial = l != 0;
@@ -1776,7 +1793,7 @@ void Isel::tex(const Inst& in) {
     if (kind == kTexAuto || lb.k != kVReg) { // uniform bias / lod
         const uint32_t tv = tuple(a, n, nres);
         texinst(ti, tv);
-        if (quad) L_.put(g80::flow(kQuadPop, false));
+        if (quad) quadpop();
         finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
         return;
     }
@@ -2297,6 +2314,14 @@ void Isel::flow(const Inst& in, size_t idx) {
         cf_.pop();
         if (!c.has_else) L_.place(c.l_else);
         L_.place(c.l_end);
+        bool outer = true;
+        for (const Cf& o : cf_) outer &= o.op != Op::kIf;
+        if (outer && !quad_keep_.empty()) {
+            LInst& x = L_.code.back();
+            x.imp_off = static_cast<uint32_t>(L_.imp.size()), x.imp_n = static_cast<uint32_t>(quad_keep_.size());
+            for (const uint32_t v : quad_keep_) L_.imp.push(v);
+            quad_keep_.clear();
+        }
         if (c.join) L_.put(set_join(nop()));
         break;
     }
@@ -2419,7 +2444,7 @@ const char* Isel::run() {
     }
     if (!err_) exit_seq();
     p_.early_depth = fp_ && m_.early_depth && !p_.kills && !p_.writes_depth;
-    if (!err_ && (L_.failed() || cf_.failed() || p_.inputs.failed() || p_.outputs.failed())) err_ = "out of memory";
+    if (!err_ && (L_.failed() || cf_.failed() || quad_keep_.failed() || p_.inputs.failed() || p_.outputs.failed())) err_ = "out of memory";
     return err_;
 }
 
