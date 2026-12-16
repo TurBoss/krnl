@@ -748,7 +748,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - `/proc/cputopo`: one line per online CPU, `cpu=N hwid=0x.. package= die= core= thread= node=`, recorded at bring-up.
 - **Providers** (`hwmon/drivers/{intel-temp,amd-temp}`, decode logic in `hwmon/cpu/`):
   - Both register `hwmon::Device`s with the bus-neutral provider interface and serve `/dev/hwmon/intel-temp` and `/dev/hwmon/amd-temp`. The `sensors` command reads them.
-  - Built for x86 and x86_64 only, installed to `/ext2/drv`. devmgr spawns them once with `kCapServer | kCapHwmon`: intel-temp on GenuineIntel, amd-temp when a node function 3 PCI ID from Linux's amd-temp table is present. init gives devmgr `kCapHwmon`.
+  - Built for x86 and x86_64 only, installed to `/ext2/drv` and part of the boot image, so that a netboot without a disk has them. Interactive and GUI images start devmgr at boot. It spawns them once with `kCapServer | kCapHwmon`: intel-temp on GenuineIntel, amd-temp when a node function 3 PCI ID from Linux's amd-temp table is present. init gives devmgr `kCapHwmon`.
   - Parameters from `/proc/cmdline`: `intel-temp.tjmax=N`, `intel-temp.force` (skip the CPUID DTS check, for testing the MSR path), `amd-temp.force` (ignore erratum 319).
 - **intel-temp** (port of Linux `coretemp.c`):
   - Requires CPUID.06H:EAX bit 0 (DTS); the package sensor requires bit 6 (PTM). Otherwise it logs `[intel-temp] no digital thermal sensor (...)` and exits.
