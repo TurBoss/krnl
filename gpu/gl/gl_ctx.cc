@@ -2272,6 +2272,7 @@ void glFinish() {
     if (begin_reject()) return;
     flush_tris(), present_front(), flush_cs();
     sync_finish();
+    glsl_maps_sync();
 }
 
 GLenum glGetError() {

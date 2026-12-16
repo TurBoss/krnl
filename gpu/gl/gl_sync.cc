@@ -101,7 +101,6 @@ void glint::sync_finish() {
     query_cmd(abi::GpuCmdOp::kPipeQueryEnd, kFinishQuery);
     uint64_t v;
     g.gpu_idle = query_poll(kFinishQuery, true, v) == QueryPoll::kReady;
-    glsl_maps_sync();
 }
 
 // Earlier commands reach the server first but need not have completed
