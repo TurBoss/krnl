@@ -5367,15 +5367,18 @@ void glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_
 static void clear_buffer(GLenum target, bool all, GLenum ifmt, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type,
                          const void* data) {
     if (begin_reject()) return;
-    uint32_t id = 0;
-    GlBuffer* b = target_buf(target, &id);
+    const uint32_t* bind = buf_binding(ctx(), target);
+    if (!bind) return set_err(GL_INVALID_ENUM);
+    const uint32_t id = *bind;
+    GlBuffer* b = find_buf(ctx(), id);
+    if (!b || !b->allocated) return set_err(GL_INVALID_VALUE);
     uint8_t texel[16];
-    const uint32_t n = b ? clear_texel(ifmt, format, type, data, texel) : 0u;
+    const uint32_t n = clear_texel(ifmt, format, type, data, texel);
     if (!n) return;
     if (all) offset = 0, size = static_cast<GLsizeiptr>(b->size);
     const size_t at = static_cast<size_t>(offset), bytes = static_cast<size_t>(size);
     if (offset < 0 || size < 0 || at > b->size || bytes > b->size - at || at % n || bytes % n) return set_err(GL_INVALID_VALUE);
-    if (b->mapped) return set_err(GL_INVALID_OPERATION);
+    if (b->mapped && at < b->map_off + b->map_len && b->map_off < at + bytes) return set_err(GL_INVALID_OPERATION);
     if (!bytes || !b->ptr) return;
     glsl_buffer_sync(id);
     uint8_t* p = b->ptr + at;

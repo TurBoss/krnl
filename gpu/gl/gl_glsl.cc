@@ -1391,6 +1391,7 @@ bool is_sampler_type(sl::GlType t) {
     return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRectShadow) ||
            (t >= sl::GlType::kSampler1DArray && t <= sl::GlType::kSamplerCubeShadow) ||
            (t >= sl::GlType::kISampler1D && t <= sl::GlType::kUSamplerBuffer) ||
+           (t >= sl::GlType::kSamplerCubeArray && t <= sl::GlType::kUSamplerCubeArray) ||
            (t >= sl::GlType::kSampler2DMS && t <= sl::GlType::kUSampler2DMSArray);
 }
 bool is_mat_type(sl::GlType t) {

@@ -312,6 +312,8 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     const Samp sk = samp ? args[0].samp : Samp::k2D;
     const SampShape ss = samp_shape(sk);
     const bool cube = ss.dims == 3 && sk != Samp::k3D, ref_arg = sk == Samp::kCubeArrayShadow; // the reference is an argument of its own
+    // The functions come with the types in GL_ARB_texture_cube_map_array, whatever the version
+    const uint16_t skip = samp && (sk == Samp::kCubeArray || ref_arg) ? f130 : 0;
     auto finish = [&](In in, const Type& ret, uint32_t np) {
         for (int pass = 0; pass < (allow_conv ? 2 : 1); ++pass)
             if (np == n && match_args(out.params, args, n, pass, out.conv_mask)) {
@@ -324,7 +326,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         if (!str_eq(f.name, name)) continue;
         named = true;
         const bool ms = samp && (sMs & sb(sk)); // these types come with their extension
-        if (const char* u = unavailable(sh, ms ? fDesk : f.flags, exts)) {
+        if (const char* u = unavailable(sh, ms ? fDesk : static_cast<uint16_t>(f.flags & ~skip), exts)) {
             *msg = u;
             return -3;
         }
@@ -349,7 +351,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     for (const TexFn& f : kTexFns) {
         if (!str_eq(f.name, name)) continue;
         named = true;
-        if (const char* u = unavailable(sh, f.flags, exts)) {
+        if (const char* u = unavailable(sh, static_cast<uint16_t>(f.flags & ~skip), exts)) {
             *msg = u;
             return -3;
         }

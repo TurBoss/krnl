@@ -62,7 +62,7 @@ const TypeKw kTypeKws[] = {
     {"sampler2DMS", ts(Samp::k2DMS), kAvDesktop}, {"sampler2DMSArray", ts(Samp::k2DMSArray), kAvDesktop},
     {"isampler2DMS", ts(Samp::k2DMS, Base::kInt), kAvDesktop}, {"isampler2DMSArray", ts(Samp::k2DMSArray, Base::kInt), kAvDesktop},
     {"usampler2DMS", ts(Samp::k2DMS, Base::kUint), kAvDesk130}, {"usampler2DMSArray", ts(Samp::k2DMSArray, Base::kUint), kAvDesk130},
-    {"samplerCubeArray", ts(Samp::kCubeArray), kAvDesk130}, {"samplerCubeArrayShadow", ts(Samp::kCubeArrayShadow), kAvDesk130},
+    {"samplerCubeArray", ts(Samp::kCubeArray), kAvDesktop}, {"samplerCubeArrayShadow", ts(Samp::kCubeArrayShadow), kAvDesktop},
     {"isamplerCubeArray", ts(Samp::kCubeArray, Base::kInt), kAvDesk130},
     {"usamplerCubeArray", ts(Samp::kCubeArray, Base::kUint), kAvDesk130},
     {"samplerBuffer", ts(Samp::kBuffer), kAvDesk140}, {"isamplerBuffer", ts(Samp::kBuffer, Base::kInt), kAvDesk140},
