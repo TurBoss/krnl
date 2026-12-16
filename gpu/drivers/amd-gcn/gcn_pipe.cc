@@ -3816,7 +3816,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
         return q->pend.empty();
     };
     if (!collect()) {
-        if (!wait) return QueryState::kPending;
+        if (!wait && d->ring_ready) return QueryState::kPending;
         gcn_wait_idle(&d->base);
         if (!collect()) return (void)no(d, "query results lost"), QueryState::kLost;
     }

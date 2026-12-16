@@ -718,6 +718,8 @@ struct GcnDev {
     uint32_t     ring_wptr = 0;
     uint32_t     ring_committed_wptr = 0;
     uint32_t     fence_seq = 0;
+    uint32_t     fence_wptr = 0; // ring_wptr after the newest fence: work past it completes with fence_seq + 1
+    uint32_t     ring_work = 0;  // changes with every dword of work, see FbDev::hw_work
     uint32_t     reset_count = 0;
     bool         ring_ready = false;
     bool         shaders_inited = false;

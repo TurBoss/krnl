@@ -313,6 +313,7 @@ void gcn_ring_emit(GcnDev* d, uint32_t dw) {
     auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     ring_mem[d->ring_wptr & kRingMaskDw] = abi::cpu_to_le32(dw);
     d->ring_wptr = (d->ring_wptr + 1u) & kRingMaskDw;
+    ++d->ring_work;
 }
 
 void gcn_ring_commit(GcnDev* d) {
@@ -1256,6 +1257,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
     }
 
     if (fence_ok) {
+        d->fence_wptr = d->ring_wptr;
         d->ring_ready = true;
         d->pipeline_inited = false;
         gcn_invalidate_cache(d);
@@ -1301,6 +1303,23 @@ void gcn_ring_disable(GcnDev* d) {
     d->base.hw_2d_accel = false;
     d->base.hw_3d_accel = false;
     d->base.hw_warp1    = false;
+    // The ring stays down: everything queued is lost and its fences count as reached
+    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
+    if (!wb) return;
+    gcn_hdp_flush(d);
+    const uint32_t hung = abi::le32_to_cpu(wb[kWbFenceIdx]) + 1u;
+    if (d->ring_wptr != d->fence_wptr) ++d->fence_seq, d->fence_wptr = d->ring_wptr;
+    wb[kWbFenceIdx] = abi::cpu_to_le32(d->fence_seq);
+    if (d->base.gpu_reset) d->base.gpu_reset(&d->base, {false, true, 0u, hung, d->fence_seq});
+}
+
+bool gcn_hw_work(FbDev* self, uint32_t n, GpuWork& w) {
+    const auto* d = reinterpret_cast<const GcnDev*>(self);
+    if (n) return false;
+    const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
+    const uint32_t last = d->fence_seq + (d->ring_wptr != d->fence_wptr ? 1u : 0u);
+    w = GpuWork{d->ring_work, d->fence_seq + 1u, last, wb ? abi::le32_to_cpu(wb[kWbFenceIdx]) : d->fence_seq};
+    return true;
 }
 
 bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
@@ -1384,9 +1403,9 @@ void gcn_wait_idle(FbDev* self) {
         return;
     }
 
-    const uint32_t seq = ++d->fence_seq;
     const uint64_t fence_mc = d->wb_mc + (kWbFenceIdx * 4u);
     if (!gcn_ring_wait_space(d, 28u)) return;
+    const uint32_t seq = ++d->fence_seq, work = d->ring_work;
 
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     // Flush CB+DB+TC and write EOP fence after cache flush completes
@@ -1394,6 +1413,7 @@ void gcn_wait_idle(FbDev* self) {
     pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop,
                         fence_mc, 1u, 0u, seq, 0u, 0u);
     gcn_ring_commit(d);
+    d->ring_work = work, d->fence_wptr = d->ring_wptr; // the fence itself is no work
 
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     // Low-latency poll on VRAM writeback fence (avoids 200ms+ kIrqWait stalls on lines without EOP IRQ)
@@ -3083,6 +3103,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_set_scanout          = gcn_hw_set_scanout;
     d.base.hw_flush                = gcn_hw_flush;
     d.base.hw_wait_idle            = gcn_wait_idle;
+    d.base.hw_work                 = gcn_hw_work;
     d.base.hw_clear_z16            = gcn_hw_clear_z16;
     d.base.hw_clear_z24s8          = gcn_hw_clear_z24s8;
     d.base.hw_draw_gouraud_tri     = gcn_hw_draw_gouraud_tri;

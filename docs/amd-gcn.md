@@ -332,6 +332,18 @@ verified.
     reference clock (xclk), which comes from the ATOM FirmwareInfo table, not parsed yet.
 
 
+## GPU reset status
+
+- **Requests:** wait_idle EOP fences at kWbFenceIdx, numbered by fence_seq. Work emitted after the
+  newest fence (fence_wptr) completes with fence_seq + 1. hw_work reports engine 0. Its count
+  (ring_work) changes with every dword the ring takes, except the fence itself.
+- **Ring timeout:** the ring stays down, and 2D/3D acceleration is disabled. Queued work is
+  lost and its fences count as reached. gpu_reset reports {ok = false, hung = completed + 1,
+  last = fence_seq} (fence_seq is bumped for unfenced work).
+- **Queries:** results that are not collected once the ring is down are kLost, with or without
+  waiting.
+- **Open:** no GRBM/SRBM soft reset and CP restart after a timeout (amdgpu gfx_v*_soft_reset).
+
 ## Rasterization
 
 - **Primitives:** points, lines, line strips and loops, triangles, strips, fans, quads, quad
