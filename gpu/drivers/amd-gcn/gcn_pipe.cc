@@ -385,7 +385,7 @@ bool db_layout(const P::Surface& s) {
 }
 bool zs_surf_layout(const P::Surface& s, GcnZsLayout& l) {
     if (s.driver_zs) return gcn_zs_layout(s.fmt, s.width, s.height, s.pitch, l);
-    if (db_layout(s)) return !s.layer && gcn_zs_level(s.fmt, s.tex_width, s.tex_height, s.levels, s.level, l);
+    if (db_layout(s)) return gcn_zs_level(s.fmt, s.tex_width, s.tex_height, s.levels, s.level, l, s.depth, s.layer);
     return gcn_zs_layout(s.fmt, s.width, s.height, s.pitch, l);
 }
 
@@ -403,13 +403,14 @@ uint64_t pipe_zs_size_hook(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t he
     return gcn_zs_layout(fmt, width, height, pitch, l) ? l.total : 0u;
 }
 
-// Depth textures the shaders sample (2D, any levels) take the DB layout of every level
+// Depth textures (1D, 2D, their arrays, cube maps, any levels) take the DB layout of every level and layer, as
+// Mesa tiles every depth surface
 uint64_t pipe_tex_size_hook(FbDev*, const P::Texture& t) {
     GcnZsLayout l;
-    if (P::fmt_info(t.fmt).kind != P::kDepth || t.depth != 1u || t.samples > 1u ||
-        (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect))
+    if (P::fmt_info(t.fmt).kind != P::kDepth || t.samples > 1u || t.target == abi::PipeTexTarget::k3D ||
+        !(img_type(t) || t.target == abi::PipeTexTarget::kRect))
         return 0u;
-    return gcn_zs_level(t.fmt, t.width, t.height, t.levels, 0u, l) ? l.total : 0u;
+    return gcn_zs_level(t.fmt, t.width, t.height, t.levels, 0u, l, t.depth) ? l.total : 0u;
 }
 
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
@@ -644,7 +645,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                     (static_cast<uint32_t>(s2) << 6) |
                                     (static_cast<uint32_t>(s3) << 9) | (base_lvl << 12) | (last_lvl << 16) |
                                     ((db_tiled ? 0u : 9u) << 20) | // TILING_INDEX: 0 DB, 9 LINEAR_GENERAL
-                                    ((last_lvl ? 1u : 0u) << 25) | // POW2_PAD of mip chains, as Mesa sets it
+                                    ((zs_chain && tb.tex.levels > 1u ? 1u : 0u) << 25) | // POW2_PAD: stored mip chains
                                     (hw_type << 28));  // TYPE: SQ_RSRC_IMG_*
             t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px - 1u) & 0x3FFFu) << 13));
             t[5] = abi::cpu_to_le32((first & 0x1FFFu) | ((last & 0x1FFFu) << 13)); // BASE_ARRAY, LAST_ARRAY
@@ -1560,10 +1561,10 @@ bool zs_write(GcnDev* d, const P::Surface& ds, uint32_t x, uint32_t y, uint32_t 
     return true;
 }
 
-// Level of a depth texture as gpu-srv makes its surface: a driver_zs BO or a level of the driver layout
-P::Surface zs_tex_surface(const P::Texture& t, uint32_t level) {
+// Level and layer of a depth texture as gpu-srv makes its surface: a driver_zs BO or a slice of the driver layout
+P::Surface zs_tex_surface(const P::Texture& t, uint32_t level, uint32_t layer = 0u) {
     P::Surface s;
-    s.mem = t.mem, s.fmt = t.fmt, s.level = level, s.target = t.target;
+    s.mem = t.mem, s.fmt = t.fmt, s.level = level, s.layer = layer, s.target = t.target;
     s.width = t.width >> level ? t.width >> level : 1u, s.height = t.height >> level ? t.height >> level : 1u;
     if (t.driver_layout) {
         s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels;
@@ -1573,8 +1574,8 @@ P::Surface zs_tex_surface(const P::Texture& t, uint32_t level) {
     return s;
 }
 bool zs_tex(const P::Texture& t, uint32_t level, uint32_t layer) {
-    return P::fmt_info(t.fmt).kind == P::kDepth && !layer && level < t.levels &&
-           (t.driver_zs || t.driver_layout);
+    return P::fmt_info(t.fmt).kind == P::kDepth && level < t.levels &&
+           ((t.driver_zs && !layer) || (t.driver_layout && layer < t.depth));
 }
 
 } // namespace
@@ -1625,7 +1626,7 @@ bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uin
     GcnDev* d = gcn_dev(self);
     if (!zs_tex(tex, level, layer)) return no(d, "driver layout texture");
     if (!d->ring_ready) return no(d, "no command ring");
-    return zs_write(d, zs_tex_surface(tex, level), x, y, w, h, static_cast<const uint8_t*>(data),
+    return zs_write(d, zs_tex_surface(tex, level, layer), x, y, w, h, static_cast<const uint8_t*>(data),
                     size_t{w} * P::fmt_info(tex.fmt).bytes);
 }
 
@@ -1634,7 +1635,7 @@ bool pipe_tex_read_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint
     GcnDev* d = gcn_dev(self);
     if (!zs_tex(tex, level, layer)) return no(d, "driver layout texture");
     if (!d->ring_ready) return no(d, "no command ring");
-    return zs_read(d, zs_tex_surface(tex, level), x, y, w, h, static_cast<uint8_t*>(data),
+    return zs_read(d, zs_tex_surface(tex, level, layer), x, y, w, h, static_cast<uint8_t*>(data),
                    size_t{w} * P::fmt_info(tex.fmt).bytes);
 }
 

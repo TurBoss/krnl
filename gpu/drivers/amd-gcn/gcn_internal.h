@@ -361,7 +361,8 @@ constexpr uint32_t  kGcnDbTileModeIndex         = 0u; // DB_Z_INFO / DB_STENCIL_
 // rules): every Z level (Z_16, Z_24 in 32-bit words, Z_32_FLOAT), then every STENCIL_8 level (zs.stencil_offset).
 // Pitch and height in 8x8 tiles, the pitch grown until a slice is 256-byte aligned; single-level Z24S8 also aligns
 // the stencil slice so both planes share the pitch the DB uses; mip chains are pow2-padded from the level 0 pitch
-// as the texture unit addresses them (POW2_PAD). Offsets from the BO start.
+// as the texture unit addresses them (POW2_PAD). A level holds its layers' slices, pow2-padded in number for mip
+// chains (addrlib PostComputeMipLevel). Offsets from the BO start, at the slice of layer; bytes per slice.
 struct GcnZsLayout {
     uint32_t pitch_px = 0, height_px = 0, z_bpp = 0, db_fmt = 0;
     uint32_t base_pitch_px = 0; // level 0 pitch: the T# PITCH of the mip chain
@@ -374,7 +375,7 @@ inline uint32_t gcn_next_pow2(uint32_t v) {
     return p;
 }
 inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t levels, uint32_t level,
-                         GcnZsLayout& o) {
+                         GcnZsLayout& o, uint32_t layers = 1u, uint32_t layer = 0u) {
     o = {};
     switch (fmt) {
     case gpu::pipe::PipeFmt::kZ16Unorm:       o.z_bpp = 2, o.db_fmt = kGcnDepthFmt16; break;
@@ -382,7 +383,10 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
     case gpu::pipe::PipeFmt::kZ24UnormS8Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
     default: return false;
     }
-    if (!width || !height || !levels || level >= levels || width > 16384u || height > 16384u) return false;
+    if (!width || !height || !levels || level >= levels || width > 16384u || height > 16384u || layer >= layers ||
+        layers > 16384u)
+        return false;
+    const uint32_t slices = levels > 1u ? gcn_next_pow2(layers) : layers;
     uint64_t size = 0;
     for (uint32_t plane = 0; plane < (o.stencil ? 2u : 1u); ++plane) {
         const uint32_t bpp = plane ? 1u : o.z_bpp;
@@ -398,13 +402,13 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
                 while ((uint64_t{p} * hh) & 255u) p += 8u;
             if (!l) base = p;
             const uint64_t off = (size + 255u) & ~uint64_t{255}, bytes = uint64_t{p} * hh * bpp;
-            size = off + bytes;
+            size = off + bytes * slices;
             if (l != level) continue;
             if (!plane) {
-                o.pitch_px = p, o.height_px = hh, o.base_pitch_px = base, o.z_off = off, o.z_bytes = bytes;
+                o.pitch_px = p, o.height_px = hh, o.base_pitch_px = base, o.z_off = off + bytes * layer, o.z_bytes = bytes;
             } else {
                 if (p < o.pitch_px) return false; // the DB addresses stencil with the depth pitch
-                o.s_off = off, o.s_bytes = bytes;
+                o.s_off = off + bytes * layer, o.s_bytes = bytes;
             }
         }
     }
