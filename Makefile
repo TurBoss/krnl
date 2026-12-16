@@ -1206,7 +1206,7 @@ NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h \
 	$(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
-NVT_SRCS := driver vm fifo gr grctx accel accel3d pipe
+NVT_SRCS := driver vm fifo gr grctx accel accel3d pipe compute
 NVT_CG_SRCS := $(basename $(notdir $(wildcard gpu/drivers/nv-tesla/cg/*.cc)))
 NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvt_cg_%.o,$(NVT_CG_SRCS))
 NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard gpu/drivers/nv-tesla/cg/*.h) \

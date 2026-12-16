@@ -334,6 +334,8 @@ bool code_grow(Device& d, uint32_t s, uint32_t bytes) {
 
 } // namespace
 
+void gpu_wait_idle(Device& d) { gpu_idle(d); }
+
 // Mesa nv50_tls_realloc: a power of two per thread up to the 64 KiB the hardware addresses. Draws in flight use
 // the old area, so it is released once the GPU is idle.
 bool tls_reserve(Device& d, uint32_t bytes) {
@@ -346,24 +348,34 @@ bool tls_reserve(Device& d, uint32_t bytes) {
     const uint64_t old = a.tls.size;
     d.gpu_heap.release(a.tls.vram, old);
     Mem m = d.alloc(d.gpu_heap, tls_bytes(a, t), 0x10000);
+    if (!m && a.cp_shared) { // compute shared memory in VRAM regrows on its next dispatch
+        d.gpu_heap.release(a.cp_shared.vram, a.cp_shared.size);
+        a.cp_shared = {}, a.cp_groups = a.cp_group_bytes = 0;
+        m = d.alloc(d.gpu_heap, tls_bytes(a, t), 0x10000);
+    }
     const bool grown = static_cast<bool>(m);
     if (!grown) m = d.alloc(d.gpu_heap, old, 0x10000);
     if (!m) return d.fail("accel3d: TLS area lost");
     a.tls = m;
+    d.log("accel3d: TLS ", m.va(), " bytes ", m.size);
     if (grown) a.tls_thread = t;
-    Pb pb(d, 4);
+    Pb pb(d, 8);
     if (!pb.ok()) return false;
     pb.mthd(k3d, mLocalAddress, hi(m.va()), lo(m.va()), static_cast<uint32_t>(__builtin_ctz(a.tls_thread / 8)));
+    if (a.cp_ok) cp_local(pb, a);
     if (grown) d.log("accel3d: TLS area grown to ", t, " bytes per thread");
     return grown;
 }
+
+// The GP shares the VP window (GP_ADDRESS), compute the FP window (Mesa nv50 code segment of the CP)
+uint32_t code_window(S::Stage st) { return st == S::Stage::kVertex || st == S::Stage::kGeometry ? 0 : 1; }
 
 // Programs live in per-stage windows written by the CPU; CODE_CB_FLUSH precedes the next draw. A full window
 // evicts all evictable programs, which their next draw uploads again (Mesa nv50_program_upload_code); a
 // program that still does not fit grows the window.
 bool code_upload(Device& d, Prog& pr) {
     Accel& a = *d.accel;
-    const uint32_t s = pr.stage == S::Stage::kFragment ? 1 : 0; // the GP shares the VP window (GP_ADDRESS)
+    const uint32_t s = code_window(pr.stage);
     const uint32_t bytes = static_cast<uint32_t>((pr.p.code.size() * 4 + kCodeAlign - 1) & ~uint64_t{kCodeAlign - 1});
     if (!bytes || (pr.evictable && !a.code_resident[s].reserve(a.code_resident[s].size() + 1))) return false;
     uint64_t at = a.code_heap[s].alloc(bytes, kCodeAlign);
@@ -394,7 +406,7 @@ void code_free(Device& d, Prog& pr) {
     Accel& a = *d.accel;
     if (!pr.bytes) return;
     wait_seq(d, pr.last_use);
-    const uint32_t s = pr.stage == S::Stage::kFragment ? 1 : 0; // the GP shares the VP window (GP_ADDRESS)
+    const uint32_t s = code_window(pr.stage);
     a.code_heap[s].release(kCodeBias + pr.off, pr.bytes);
     pr.bytes = 0;
     gpu::Vec<Prog*>& r = a.code_resident[s];
@@ -2180,7 +2192,9 @@ bool accel3d_init(Device& d) {
     fifo_poll_errors(d);
     if (d.status != before) return false;
     d.log("accel3d: 3D class ", d.chip->cls_3d, " TPs/MPs ", uint64_t{a->tps} << 8 | a->mps);
-    return self_test(d);
+    if (!self_test(d)) return false;
+    cp_start(d);
+    return true;
 }
 
 namespace {

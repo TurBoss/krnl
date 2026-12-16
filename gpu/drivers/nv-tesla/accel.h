@@ -11,7 +11,8 @@
 
 namespace fb::nvt {
 
-inline constexpr uint32_t k3d = 3, k2d = 4, kM2mf = 5; // Mesa SUBC_3D, SUBC_2D, SUBC_M2MF
+inline constexpr uint32_t k3d = 3, k2d = 4, kM2mf = 5, kCp = 6; // Mesa SUBC_3D, SUBC_2D, SUBC_M2MF, SUBC_CP
+inline constexpr uint32_t kCpGlobals = 16;              // COMPUTE g[] slots
 inline constexpr uint32_t kTexEntries = 2048;           // NV50_TIC/TSC_MAX_ENTRIES
 inline constexpr uint32_t kTexAccel = 1024;             // TIC/TSC [0, kTexAccel) for accel3d.cc, the rest for pipe.cc
 inline constexpr uint64_t kCodeStage = 512 * 1024;      // initial per stage code window (VP, FP), as Mesa nv50
@@ -237,7 +238,7 @@ inline constexpr uint32_t kSifcChunk = 1792;
 // M2MF methods (nv_m2mf.xml.h)
 inline constexpr uint32_t kM2mfDmaNotify = 0x0180;
 
-inline constexpr uint32_t kStageVp = 0, kStageGp = 1, kStageFp = 2; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
+inline constexpr uint32_t kStageVp = 0, kStageGp = 1, kStageFp = 2, kStageCp = 3; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
 inline constexpr uint32_t kProgVp = 0x00, kProgGp = 0x20, kProgFp = 0x30;  // SET_PROGRAM_CB program field
 
 inline constexpr uint32_t cb_index(uint32_t stage, uint32_t slot) { return stage * kCbSlots + slot; }
@@ -302,6 +303,12 @@ struct Accel {
 
     PipeCtx* pipe = nullptr;
     bool pipe_state = false; // 3D state currently programmed by pipe.cc
+
+    // Compute: driver constant buffers (cb_offset(0, slot) layout), memory barrier scratch, per-group shared
+    // memory of a launch (cp_groups groups of cp_group_bytes)
+    Mem cp_cb, cp_flush, cp_shared;
+    uint32_t cp_groups = 0, cp_group_bytes = 0;
+    bool cp_ok = false; // COMPUTE initialised without PGRAPH errors
 };
 
 // 2D surface: pitch, or block-linear tile mode 0 through the BLOCKLINEAR view (Mesa nv50_2d_transfer_rect).
@@ -323,6 +330,21 @@ void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 // Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
 bool tls_reserve(Device& d, uint32_t bytes);
+// compute.cc
+// COMPUTE channel state, own submission after the 3D self-test; sets Accel::cp_ok
+void cp_start(Device& d);
+void cp_local(Pb& pb, const Accel& a);
+bool cp_dispatch(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& dp);
+void gpu_wait_idle(Device& d); // accel3d.cc
+// pipe.cc helpers for compute
+bool pipe_resident(Device& d, const Prog* p);
+void pipe_busy(Device& d, uint64_t vram, uint64_t bytes);
+void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes);
+void pipe_order(Device& d, Pb& pb);
+void pipe_after_cp(Device& d, Pb& pb);
+// Compute sampler units: TIC/TSC index of unit u in tic[u] for the bits of mask (kHwUnits entries)
+bool pipe_cp_textures(Device& d, const gpu::pipe::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written);
+inline constexpr uint32_t kPipeAfterCpWords = 8;
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
 // Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).
