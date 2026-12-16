@@ -41,6 +41,7 @@ extern void (*g_thread_fork)(Fork phase);
 
 inline abi::IoRing& ring() { return t_self->ring; }
 void release_buffers(); // of the calling thread
+void sync_streams();    // before exit: others go on reading where the program stopped
 void sock_release_buffer(bool unmap);
 
 size_t tls_room();               // bytes a thread's static thread-local block takes
@@ -55,13 +56,12 @@ extern Thread* g_exiting_thread;
 
 struct Sock;
 
-// What libc knows about an open file; descriptors made by dup share it, and with it the offset.
+// What libc knows about an open file; descriptors made by dup share it. The kernel keeps the position.
 struct OpenFile {
     uint32_t refs; // descriptors and calls in progress
-    uint32_t offset;
     Sock* sock;    // from malloc, nullptr for files
-    Lock position; // held over reads and writes of a regular file once there are threads
-    enum : uint8_t { kUnknown, kRegular, kPipe, kOther } kind;
+    bool pipe;
+    bool append;   // known with the owner
     enum : uint8_t { kNotAsked, kKernel, kServer, kTerminal } owner;
     char path[];
 };

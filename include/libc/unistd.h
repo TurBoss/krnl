@@ -49,6 +49,7 @@ ssize_t write(int fd, const void* buf, size_t count);
 ssize_t pread(int fd, void* buf, size_t count, size_t offset);
 ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset);
 off_t   lseek(int fd, off_t offset, int whence);
+int     ftruncate(int fd, off_t length);
 ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int flags);
 ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count, int flags);
 int     close(int fd);

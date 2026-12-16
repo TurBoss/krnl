@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../../include/abi/pci.h"
+#include "../common/file_position.h"
 #include "../common/ring_client.h"
 #include "usr/usr.h"
 
@@ -530,8 +531,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     if (mode == 20u) {
         char out[160];
         const uint32_t rc = vm_stress(ring, out, sizeof(out));
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, 1, reinterpret_cast<uintptr_t>(out),
-                                           static_cast<uint32_t>(usr::cstr_len(out)), 0, 313));
+        (void)usr::write_all(ring, 1, out, usr::cstr_len(out));
         usr::queue_exit(ring, rc);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
@@ -599,9 +599,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             const int32_t n = usr::p9_read(ring, afd, buf, sizeof(buf) - 1);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(afd), 0, 0, 0, 20));
             if (n > 0) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, 1,
-                                                   reinterpret_cast<uintptr_t>(buf),
-                                                   static_cast<uint32_t>(n), 0, 21));
+                (void)usr::write_all(ring, 1, buf, static_cast<size_t>(n));
             }
         }
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, 1, 0, 0, 0, 22));
@@ -613,18 +611,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     // Pipeline uppercase filter mode (op_flags=4): read fd 0 (stdin pipe) -> uppercase -> write fd 1.
     if (mode == 4u) {
         char buf[64];
+        usr::FileReader input;
         for (;;) {
-            int32_t n = abi::kErrAgain;
-            while (n == abi::kErrAgain) {
-                n = usr::p9_read(ring, 0, buf, sizeof(buf));
-            }
+            const int32_t n = input.read(ring, 0, buf, sizeof(buf));
             if (n <= 0) break;
             for (int32_t i = 0; i < n; ++i) {
                 if (buf[i] >= 'a' && buf[i] <= 'z') buf[i] = static_cast<char>(buf[i] - 'a' + 'A');
             }
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, 1,
-                                               reinterpret_cast<uintptr_t>(buf),
-                                               static_cast<uint32_t>(n), 0, 23));
+            (void)usr::write_all(ring, 1, buf, static_cast<size_t>(n));
         }
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, 0, 0, 0, 0, 24));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, 1, 0, 0, 0, 25));

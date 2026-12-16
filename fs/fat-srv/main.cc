@@ -680,6 +680,18 @@ struct Fat32Fs {
         return pos;
     }
 
+    // Another open file may have changed the size or begun the chain.
+    void refresh_entry(DirEntryLoc& loc) {
+        size_t slot = 0;
+        const uint8_t* p = sec_get(loc.entry_sec, &slot);
+        if (!p || p[loc.entry_off] == 0xE5u) return;
+        const uint8_t* e = p + loc.entry_off;
+        const uint32_t first = static_cast<uint32_t>(rd_le16(e + 20)) << 16 | rd_le16(e + 26);
+        if (loc.first_clus >= 2u && first != loc.first_clus) return;
+        loc.first_clus = first;
+        loc.size = rd_le32(e + 28);
+    }
+
     bool update_entry(const DirEntryLoc& loc, uint16_t fat_date = 0, uint16_t fat_time = 0) {
         size_t slot = 0;
         uint8_t* p = sec_get(loc.entry_sec, &slot);
@@ -785,7 +797,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // op_flags=3: prefix mount + batched linked IPC chains
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kFatRoot),
-                                                               sizeof(kFatRoot) - 1, 3, 103));
+                                                               sizeof(kFatRoot) - 1,
+                                                               abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 103));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -884,7 +897,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!dst) {
                     reply_status = abi::kErrInval;
                 } else {
-                    const OpenFid& f = g_fids[fid - 1];
+                    OpenFid& f = g_fids[fid - 1];
                     if (f.is_root || (f.loc.attr & kAttrDir) != 0) {
                         char lbuf[512]{};
                         const uint32_t dclus = f.is_root ? fs.root_clus
@@ -898,6 +911,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         reply_status = static_cast<int32_t>(n);
                     } else {
+                        fs.refresh_entry(f.loc);
                         const uint32_t foff = msg.file_offset;
                         size_t to_read = (foff < f.loc.size) ? (f.loc.size - foff) : 0u;
                         if (to_read > msg.len) to_read = msg.len;
@@ -966,7 +980,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     wlen = sizeof(msg.data);
                 }
                 OpenFid& f = g_fids[fid - 1];
-                const uint32_t foff = msg.file_offset;
+                fs.refresh_entry(f.loc);
+                const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? f.loc.size : msg.file_offset;
                 if (wlen > 0 && f.loc.first_clus < 2u) {
                     f.loc.first_clus = fs.alloc_cluster();
                     if (f.loc.first_clus < 2u) { reply_status = abi::kErrNoMem; goto send_reply; }
@@ -1096,11 +1111,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
             }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kStat) && msg.fid == kCtlFid) {
+            reply_status = 4 << 28;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             usr::IpcPathView pv(ring, msg);
             DirEntryLoc loc{};
-            bool is_root = false;
-            if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &loc, &is_root)) {
+            bool is_root = false, found = false;
+            if (g_fids.open(msg.fid)) {
+                OpenFid& f = g_fids[msg.fid - 1];
+                is_root = f.is_root;
+                if (!is_root) fs.refresh_entry(f.loc);
+                loc = f.loc;
+                found = true;
+            } else if (msg.fid == 0) {
+                found = pv.ok() && fs.resolve_path(pv.data(), pv.len(), &loc, &is_root);
+            }
+            if (!found) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = (is_root || (loc.attr & kAttrDir) != 0) ? 2u : 1u;

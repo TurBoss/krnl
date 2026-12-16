@@ -5,6 +5,7 @@
 #include "common/pci_client.h"
 #include "../../include/abi/pci.h"
 #include "../common/env_text.h"
+#include "../common/file_position.h"
 #include "../common/read_all.h"
 #include "../common/ring_client.h"
 #include "abi/endian.h"
@@ -78,7 +79,6 @@ char* g_tx_shm_buf = nullptr;
 bool g_interactive = false;
 // Inherited stdout is not a terminal (sh in a pipeline or redirected): print there, appending.
 bool g_pipe_stdout = false;
-uint32_t g_stdout_off = 0;
 int32_t g_last_bg_pid = -1;
 
 struct Job {
@@ -868,11 +868,9 @@ static int32_t g_std[3] = {-1, -1, -1};
 
 inline int32_t std_or(int32_t fd, int i) { return fd >= 0 ? fd : g_std[i]; }
 
-bool sh_write_bytes(abi::IoRing& ring, int32_t fd, const char* data, size_t len, uint32_t& offset);
-
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     if (g_pipe_stdout) {
-        sh_write_bytes(ring, 1, s, usr::cstr_len(s), g_stdout_off);
+        (void)usr::write_all(ring, 1, s, usr::cstr_len(s));
         return;
     }
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
@@ -4606,52 +4604,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path) {
     return false;
 }
 
-int32_t sh_open_input(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, int32_t& feeder) {
-    int32_t fd = sh_open_retry(ring, path, abi::kOpenRead);
-    if (fd < 0) return fd;
-    abi::StatInfo info{};
-    if (sh_stat_path(ring, path, info) != 0 || info.kind != 1) return fd;
-    usr::close(ring, fd);
-
-    // File services require explicit offsets. Feed a stream to the inherited pipe.
-    const size_t plen = usr::cstr_len(path);
-    ShText args;
-    const size_t pfx_len = sizeof("cat\0--");
-    if (!args.reserve(pfx_len + plen + 1)) return abi::kErrNoMem;
-    static constexpr char kCatPfx[] = "cat\0--";
-    for (size_t i = 0; i < pfx_len; ++i) args.p[i] = kCatPfx[i];
-    for (size_t i = 0; i <= plen; ++i) args.p[pfx_len + i] = path[i];
-    int32_t pair[2];
-    if (usr::pipe(ring, pair) != 0) return abi::kErrNoMem;
-    feeder = spawn_file_elf_bg(ring, shm_id, shm_buf, "/ext2/bin/cat", args.p, -1, pair[1], pfx_len + plen + 1);
-    usr::close(ring, pair[1]);
-    if (feeder >= 0) return pair[0];
-    usr::close(ring, pair[0]);
-    return abi::kErrNotImpl;
-}
-
-bool sh_write_bytes(abi::IoRing& ring, int32_t fd, const char* data, size_t len, uint32_t& offset) {
-    while (len > 0) {
-        const size_t count = len < sizeof(abi::IpcMsg::data) ? len : sizeof(abi::IpcMsg::data);
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(data),
-                                    static_cast<uint32_t>(count), 0, 53);
-        sq.flags = abi::kSqeFlagWaitReply;
-        sq.aux[1] = offset;
-        const int32_t n = ring_call_retry(ring, sq);
-        if (n <= 0 || static_cast<size_t>(n) > count) return false;
-        offset += static_cast<uint32_t>(n);
-        data += n;
-        len -= static_cast<size_t>(n);
-    }
-    return true;
-}
-
-int32_t sh_open_output(abi::IoRing& ring, const ShRedirection& redir, uint32_t& offset) {
-    offset = 0;
-    if (redir.append) {
-        abi::StatInfo info{};
-        if (sh_stat_path(ring, redir.out, info) == 0) offset = info.size;
-    }
+int32_t sh_open_output(abi::IoRing& ring, const ShRedirection& redir) {
     const uint32_t flags = abi::kOpenWrite | abi::kOpenCreate | (redir.append ? abi::kOpenAppend : abi::kOpenTrunc);
     return sh_open_retry(ring, redir.out, flags);
 }
@@ -4696,30 +4649,29 @@ int32_t sh_echo(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_b
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
         return 0;
     }
-    uint32_t offset = 0;
-    const int32_t fd = sh_open_output(ring, redirect, offset);
+    const int32_t fd = sh_open_output(ring, redirect);
     if (fd < 0) {
         sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, fd);
         return 1;
     }
     // Keep a single write for message-oriented services such as /tmp/note.
-    const int32_t n = write_text(ring, shm_id, shm_buf, fd, text, offset, true);
+    const int32_t n = write_text(ring, shm_id, shm_buf, fd, text, 0, true);
     usr::close(ring, fd);
     if (n == static_cast<int32_t>(usr::cstr_len(text))) return 0;
     sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, n);
     return 1;
 }
 
-bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t to, uint32_t offset, bool console) {
+bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t cons_fd) {
     // Coalesce short results with their label after EOF, past the kernel's task-exit messages.
     static char buf[512];
-    size_t used = console ? usr::append_str(buf, 0, "[sh] pipeline_out=") : 0;
+    size_t used = usr::append_str(buf, 0, "[sh] pipeline_out=");
     bool ok = true;
     for (;;) {
         const int32_t n = read_retry(ring, from, buf + used, sizeof(buf) - used);
         if (n > 0) used += static_cast<size_t>(n);
         if (n <= 0 || used == sizeof(buf)) {
-            if (ok) ok = sh_write_bytes(ring, to, buf, used, offset);
+            if (ok) ok = usr::write_all(ring, cons_fd, buf, used);
             if (n <= 0) return ok && n == 0;
             used = 0;
         }
@@ -4814,18 +4766,16 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     size_t source_len = 0;
     const bool shell_source = pipeline && sh_pipeline_source(ring, shm_id, shm_buf, words, source, source_len);
 
-    int32_t infile = -1, outfile = -1, pipe_source = -1, feeder = -1;
-    uint32_t output_offset = 0;
+    int32_t infile = -1, outfile = -1, pipe_source = -1;
     if (redirect.in[0] != '\0') {
-        infile = sh_open_input(ring, shm_id, shm_buf, redirect.in, feeder);
+        infile = sh_open_retry(ring, redirect.in, abi::kOpenRead);
         if (infile < 0) return 1;
     }
     if (redirect.out[0] != '\0') {
-        outfile = sh_open_output(ring, redirect, output_offset);
+        outfile = sh_open_output(ring, redirect);
         if (outfile < 0) {
             sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, outfile);
             if (infile >= 0) usr::close(ring, infile);
-            if (feeder >= 0) usr::wait(ring, feeder);
             return 1;
         }
     }
@@ -4838,14 +4788,14 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         // An interactive shell gives the last stage the terminal, so pagers can draw and read keys;
         // the headless self-test captures it as pipeline_out.
         const bool to_term = last && outfile < 0 && !g_pipe_stdout && (!pipeline || g_interactive || g_std[1] >= 0);
-        const bool capture = !last || outfile >= 0 || (pipeline && !to_term && !g_pipe_stdout);
+        const bool capture = !last || (pipeline && outfile < 0 && !to_term && !g_pipe_stdout);
         int32_t pair[2] = {-1, -1};
         if (capture && usr::pipe(ring, pair) != 0) { status = 1; break; }
         if (i == 0 && shell_source) pipe_source = pair[1];
         else {
             const bool single = count == 1 && !pipeline;
             if (last && (single || to_term)) sh_return_typeahead(ring, cons_fd);
-            const int32_t output = capture ? pair[1] : g_pipe_stdout ? 1 : g_std[1];
+            const int32_t output = capture ? pair[1] : outfile >= 0 ? outfile : g_pipe_stdout ? 1 : g_std[1];
             pids[i] = sh_launch(ring, shm_id, shm_buf, words, i == 0 ? std_or(infile, 0) : infile, output,
                                 pipeline, g_std[2]);
             if (pair[1] >= 0) usr::close(ring, pair[1]);
@@ -4860,21 +4810,16 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         if (status != 0) break;
     }
     if (pipe_source >= 0) {
-        uint32_t offset = 0;
         // The shell's fallback producer always fits into one pipe buffer.
-        if (status == 0) sh_write_bytes(ring, pipe_source, source, source_len, offset);
+        if (status == 0) (void)usr::write_all(ring, pipe_source, source, source_len);
         usr::close(ring, pipe_source);
     }
     if (status == 0 && infile >= 0) {
-        if (!sh_copy_output(ring, infile, outfile >= 0 ? outfile : cons_fd, output_offset, outfile < 0)) {
-            if (outfile >= 0) sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, 0);
-            status = 1;
-        }
-        if (outfile < 0) sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+        if (!sh_copy_output(ring, infile, cons_fd)) status = 1;
+        sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     }
     if (infile >= 0) usr::close(ring, infile);
     if (outfile >= 0) usr::close(ring, outfile);
-    if (feeder >= 0) wait_retry(ring, feeder);
     for (size_t i = 0; i < count; ++i) {
         if (pids[i] < 0) continue;
         const int32_t result = wait_retry(ring, pids[i]);

@@ -1026,6 +1026,24 @@ struct NfsClient {
         return dec.ok;
     }
 
+    bool getattr(abi::IoRing& ring, const NfsFh& fh, uint32_t* out_type, uint64_t* out_size) {
+        if (!mounted || fh.len == 0) return false;
+        XdrEnc enc = begin_compound(3u);
+        put_sequence(enc);
+        enc.put_u32(kOpPutFh);
+        enc.put_opaque(fh.data, fh.len);
+        enc.put_u32(kOpGetAttr);
+        enc.put_u32(1u);
+        enc.put_u32(kFattrTypeBit | kFattrSizeBit);
+
+        XdrDec dec(nullptr, 0);
+        uint32_t cst = 1, nres = 0;
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
+        if (!parse_sequence(dec) || cst != kNfs4Ok) return false;
+        if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
+        return parse_getattr(dec, out_type, out_size);
+    }
+
     // OPEN file (existing or create) in parent dir FH
     bool open_file(abi::IoRing& ring, const NfsFh& dir_fh, const char* name, size_t nlen,
                    uint32_t open_flags, uint32_t owner_id, NfsFh* out_fh, NfsStateId* out_sid) {
@@ -1379,7 +1397,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 260));
     const int32_t ep_mnt = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMntPath), sizeof(kMntPath) - 1,
-        3u, 261));
+        abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 261));
 
     abi::IpcMsg msg{};
     for (;;) {
@@ -1593,8 +1611,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (wlen > sizeof(msg.data)) {
                     wlen = sizeof(msg.data);
                 }
+                uint64_t at = msg.file_offset;
+                if ((msg.reserved & abi::kIpcFlagAppend) && !g_nfs.getattr(ring, g_fids[fid - 1].fh, nullptr, &at)) {
+                    reply_status = abi::kErrIo;
+                    goto send_reply;
+                }
                 reply_status = g_nfs.write_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid,
-                                                msg.file_offset, src, static_cast<uint32_t>(wlen));
+                                                at, src, static_cast<uint32_t>(wlen));
                 g_nfs.wr_last = reply_status;
                 if (reply_status > 0) g_fids[fid - 1].dirty = true;
             }
@@ -1610,7 +1633,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::IpcPathView pv(ring, msg);
             uint32_t ftype = kNf4Reg;
             uint64_t fsize = 0;
-            if (!pv.ok() || !g_nfs.lookup_path(ring, pv.data(), pv.len(), nullptr, &ftype, &fsize)) {
+            const bool found = msg.fid != 0 ? g_fids.open(msg.fid) && g_nfs.getattr(ring, g_fids[msg.fid - 1].fh, &ftype, &fsize)
+                                            : pv.ok() && g_nfs.lookup_path(ring, pv.data(), pv.len(), nullptr, &ftype, &fsize);
+            if (!found) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = (ftype == kNf4Dir) ? 2u : 1u;
