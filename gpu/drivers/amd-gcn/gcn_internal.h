@@ -171,6 +171,16 @@ constexpr uint32_t  kShSpiPgmRsrc3Vs            = 0x0B118u;
 constexpr uint32_t  kShSpiPgmLoVs               = 0x0B120u;
 constexpr uint32_t  kShSpiUserDataVs0           = 0x0B130u;
 
+// Compute SH registers (gfx6.json / gfx8.json)
+constexpr uint32_t  kShComputeNumThreadX        = 0x0B81Cu; // X, Y, Z consecutive
+constexpr uint32_t  kShComputePgmLo             = 0x0B830u; // LO, HI
+constexpr uint32_t  kShComputePgmRsrc1          = 0x0B848u; // RSRC1, RSRC2
+constexpr uint32_t  kShComputeResourceLimits    = 0x0B854u;
+constexpr uint32_t  kShComputeStaticThreadMgmtSe0 = 0x0B858u; // SE0, SE1
+constexpr uint32_t  kShComputeTmpringSize       = 0x0B860u;
+constexpr uint32_t  kShComputeStaticThreadMgmtSe2 = 0x0B864u; // SE2, SE3 (CIK / VI)
+constexpr uint32_t  kShComputeUserData0         = 0x0B900u;
+
 // Context Registers (SET_CONTEXT_REG base 0x28000)
 constexpr uint32_t  kCtxDbRenderControl         = 0x28000u;
 constexpr uint32_t  kCtxDbCountControl          = 0x28004u;
@@ -271,6 +281,7 @@ constexpr uint32_t  kCoherShKcActionEna         = 1u << 27;
 constexpr uint32_t  kCoherShIcActionEna         = 1u << 29;
 constexpr uint32_t  kCoherCb0DestBaseEna        = 1u << 6;
 constexpr uint32_t  kCoherDbDestBaseEna         = 1u << 14;
+constexpr uint32_t  kCoherTcWbActionEna         = 1u << 18; // VI: L2 write back (TC_ACTION_ENA alone invalidates)
 constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1ActionEna |
                                                   kCoherCbActionEna | kCoherDbActionEna |
                                                   kCoherShKcActionEna | kCoherShIcActionEna |
@@ -281,6 +292,11 @@ constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
 constexpr uint32_t  kEventIdxEop                = 5u;
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 constexpr uint32_t  kPm4WriteData               = 0x37u;
+constexpr uint32_t  kPm4DispatchDirect          = 0x15u;
+constexpr uint32_t  kPm4DispatchIndirect        = 0x16u;
+constexpr uint32_t  kPm4PfpSyncMe               = 0x42u;
+constexpr uint32_t  kPm4ShaderTypeCompute       = 1u << 1; // type 3 header SHADER_TYPE of compute packets
+constexpr uint32_t  kEventCsPartialFlush        = 7u;
 
 // VGT Primitive Types
 constexpr uint32_t  kVgtPrimPointList           = 1u;
@@ -535,7 +551,7 @@ constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnPipeShader;
-constexpr uint32_t  kGcnMetaShaders             = 12u; // internal clear and blit shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 13u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
@@ -957,6 +973,10 @@ struct GcnCgOpts {
 constexpr uint32_t kGcnTexUnits = 8u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
+// CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
+// counts; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
+constexpr uint32_t kGcnCsUserSgprs = 8u;
+constexpr uint32_t kGcnCsSgprs = kGcnCsUserSgprs + 4u;
 
 struct GcnPipeShader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
@@ -984,6 +1004,11 @@ struct GcnPipeShader {
     bool     color0_all = false;
     bool     exp_f32 = false;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
+    // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs
+    uint32_t sbuf_mask = 0u;
+    uint32_t local_size[3] = {1u, 1u, 1u};
+    uint32_t lds_bytes = 0u;
+    uint8_t  tid_comps = 1u;
 
     // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching: PARAM0..31, SPI_PS_INPUT_CNTL_0..31
     static constexpr uint32_t kMaxParams = 32u;
