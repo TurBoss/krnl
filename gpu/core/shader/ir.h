@@ -71,9 +71,10 @@ struct Dst {
     X(ILt, 2, kI) X(IGe, 2, kI) X(IEq, 2, kI) X(INe, 2, kI) X(ULt, 2, kI) X(UGe, 2, kI) /* -> bool */                  \
     X(I2F, 1, kI) X(U2F, 1, kI) X(F2I, 1, kI) X(F2U, 1, kI) /* saturating, NaN -> 0 */                                 \
     X(Tex, 1, kTex) X(Txb, 2, kTex) X(Txl, 2, kTex) X(Txp, 1, kTex) X(Txd, 3, kTex) X(Txf, 2, kTex) X(Txs, 1, kTex)   \
-    X(Tg4, 2, kTex) X(Lodq, 1, kTex)                                                                                   \
     X(If, 1, kCtl) X(Else, 0, kCtl) X(EndIf, 0, kCtl) X(Loop, 0, kCtl) X(EndLoop, 0, kCtl) X(Break, 0, kCtl)           \
-    X(Cont, 0, kCtl) X(Kill, 1, kCtl) /* discard if s0.x != 0, or always when s0 is kNone */ X(Ret, 0, kCtl)
+    X(Cont, 0, kCtl) X(Kill, 1, kCtl) /* discard if s0.x != 0, or always when s0 is kNone */ X(Ret, 0, kCtl)           \
+    /* opcodes are the serialize() wire numbers: new ops are appended */                                               \
+    X(Tg4, 2, kTex) X(Lodq, 1, kTex)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
