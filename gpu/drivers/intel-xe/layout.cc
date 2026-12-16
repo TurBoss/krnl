@@ -20,7 +20,7 @@ uint32_t ah(const P::Texture& t, uint32_t l) { return align(minify(t.height, l),
 
 } // namespace
 
-TexLayout tex_layout(const P::Texture& t) {
+TexLayout tex_layout(const Device&, const P::Texture& t) {
     TexLayout y;
     const uint32_t bw = block(t), bytes = P::fmt_info(t.fmt).bytes;
     if (is_1d(t)) { // GFX9_1D: levels side by side, aligned to 64 elements, QPitch in elements (isl_get_qpitch)
@@ -43,7 +43,7 @@ TexLayout tex_layout(const P::Texture& t) {
     return y;
 }
 
-TexImage tex_image(const P::Texture& t, const TexLayout& y, uint32_t level, uint32_t slice) {
+TexImage tex_image(const Device&, const P::Texture& t, const TexLayout& y, uint32_t level, uint32_t slice) {
     const uint32_t bw = block(t), bytes = P::fmt_info(t.fmt).bytes;
     uint32_t x = 0, row = 0;
     if (is_1d(t)) {
@@ -57,7 +57,12 @@ TexImage tex_image(const P::Texture& t, const TexLayout& y, uint32_t level, uint
     return {(uint64_t{slice} * y.qpitch + row / bw) * y.pitch + uint64_t{x / bw} * bytes, y.pitch};
 }
 
-uint32_t target_rows(ShadowKind, uint32_t height) { return align(height, 32); }
+uint32_t target_rows(const Device&, ShadowKind, uint32_t height) { return align(height, 32); }
+
+const HwCaps& hw_caps(const Device&) {
+    static constexpr HwCaps kCaps = {.samples = 1 | 2 | 4 | 8 | 16};
+    return kCaps;
+}
 
 HwSurf layer_of(HwSurf s, uint32_t layer) {
     s.addr += uint64_t{layer} * s.pitch * s.qpitch * (s.interleaved || s.samples == 1 ? 1 : s.samples);

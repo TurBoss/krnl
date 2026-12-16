@@ -2,7 +2,6 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "abi/endian.h"
 #include "gen.h"
 
 namespace fb::xe::eu {
@@ -203,8 +202,8 @@ const char* assemble(gpu::Vec<Inst>& p, gpu::Vec<uint32_t>& out, const Gen& g) {
         const char* err = nullptr;
         if (!encode(p[k], q, &err, g)) return err ? err : "encoding failed";
         for (uint64_t w : q) {
-            out.push(abi::cpu_to_le32(static_cast<uint32_t>(w)));
-            out.push(abi::cpu_to_le32(static_cast<uint32_t>(w >> 32)));
+            out.push(static_cast<uint32_t>(w));
+            out.push(static_cast<uint32_t>(w >> 32));
         }
     }
     return out.failed() ? kNoMemory : nullptr;

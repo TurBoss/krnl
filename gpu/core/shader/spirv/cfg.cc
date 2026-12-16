@@ -223,7 +223,7 @@ uint8_t Front::ret_exit(const In& in) {
         return fail("missing return value"), 0;
     }
     if (f.main) {
-        emit(Op::kNop).unit = 1;
+        if (m_.stage != Stage::kGeometry) emit(Op::kNop).unit = 1;
         emit(Op::kRet);
         return 0;
     }
