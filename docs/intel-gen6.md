@@ -46,8 +46,8 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 
 1. Render ring with `PIPE_CONTROL` fences and workarounds.
 2. State packets from `gen75.xml`.
-3. Shader compiler: `intel-xe/eu` encodes Gfx7.5 already. Pixel shaders can use the SIMD8 code generator, vertex
-   shaders need vec4 (align16) code.
+3. Shader compiler: `intel-xe/eu` compiles vertex, geometry and fragment shaders for Gfx7.5 (tested on the host).
+   [intel-xe.md](intel-xe.md), "Gfx7.5 programs", lists the state they need.
 
 ## Testing without a reboot
 
