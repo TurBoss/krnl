@@ -402,6 +402,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             cmd[clen] = '\0';
 
+            bool failed = false;
             if (starts_with(cmd, "restart ")) {
                 const char* target = cmd + 8;
                 for (size_t i = 0; i < 5; ++i) {
@@ -470,19 +471,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 while (*p == ' ') ++p;
                 const char* path = p;
                 const size_t plen = usr::cstr_len(path);
+                failed = true;
                 for (size_t i = 0; plen > 0 && i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
                     if (!str_eq(daemons[i].name, target)) continue;
-                    if (daemons[i].pid >= 0) {
-                        const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
-                        if (live_pid >= 0) {
-                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
-                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
-                                                  200);
-                        }
-                        daemons[i].pid = -1;
-                    }
                     abi::StatInfo st{};
                     abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
                                                 static_cast<uint32_t>(plen), 0, 26);
@@ -526,13 +517,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 }
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
                                                                    static_cast<uint32_t>(efd), 0, 0, 0, 29));
+                                // The running one stops only when the new one is complete in memory.
+                                ok = ok && !__builtin_memcmp(elf_buf, "\177ELF", 4);
                                 if (ok) {
+                                    if (daemons[i].pid >= 0) {
+                                        const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
+                                        if (live_pid >= 0) {
+                                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
+                                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
+                                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
+                                                                  200);
+                                        }
+                                        daemons[i].pid = -1;
+                                    }
                                     const uint32_t sfl = abi::kSpawnElfBuf |
                                         (((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
                                     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, daemons[i].caps,
                                                                 reinterpret_cast<uintptr_t>(elf_buf),
                                                                 static_cast<uint32_t>(total), sfl, 30);
                                     daemons[i].pid = usr::ring_call(ring, sp);
+                                    failed = daemons[i].pid < 0;
                                 }
                             } else if (efd >= 0) {
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
@@ -548,7 +553,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.req_id != 0) {
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                reply_status = static_cast<uint32_t>(msg.len);
+                reply_status = static_cast<uint32_t>(failed ? abi::kErrInval : static_cast<int32_t>(msg.len));
             }
         } else if (msg.req_id != 0) {
             has_reply = true;
