@@ -964,10 +964,6 @@ void Isel::alu(const Inst& in) {
 
 // Texture sampling: s0 = [layer] + coordinates, s1 = [lod / bias] + [depth reference] (NVC0LoweringPass::handleTEX)
 void Isel::tex(const Inst& in) {
-    if (in.op == Op::kTg4 || in.op == Op::kLodq) {
-        fail("texture gather and lod query not implemented");
-        return;
-    }
     pnext_ = 0;
     const TexInfo t = tex_info(in.target);
     const uint8_t unit = in.unit;
@@ -1014,10 +1010,11 @@ void Isel::tex(const Inst& in) {
     }
 
     // Coordinates, layer and reference as IR components
+    const bool lodq = in.op == Op::kLodq, gather = in.op == Op::kTg4;
     Val crd[3] = {}, layer = kZ, dc = kZ;
     for (uint8_t k = 0; k < t.nc; ++k) crd[k] = src(in, 0, k);
     if (t.array) layer = src(in, 0, t.nc);
-    if (t.shadow && in.op != Op::kTxf) dc = src(in, 0, static_cast<uint8_t>(t.nc + t.array));
+    if (t.shadow && in.op != Op::kTxf && !lodq) dc = src(in, 0, static_cast<uint8_t>(t.nc + t.array));
 
     if (in.op == Op::kTxf) { // integer texel coordinates; cube faces addressed as 2D array layers
         Val lay = layer;
@@ -1138,6 +1135,32 @@ void Isel::tex(const Inst& in) {
     if (t.shadow) s1v[n1++] = dc;
 
     const Val a = tuple(s0v, n0), b = tuple(s1v, n1);
+    if (gather) { // TLD4: four texels, or four compare results, of the component (OP_TXG)
+        const uint32_t r = L_.vreg(popcount4(mask));
+        const uint8_t comp = t.shadow ? 0 : static_cast<uint8_t>(src(in, 1, 0).v & 3);
+        texinst(texop(TexOp::kTld4, kPh, R(a), R(b), unit, unit, mask, t.dim, t.shadow, TexLod::kAuto, false, comp), vr(r), a, b);
+        finish(r, mask, false);
+        return;
+    }
+    if (lodq) { // TMML: (s16 computed LOD, u16 accessed level) in 8.8 fixed point (NVC0LoweringPass::handleTXLQ)
+        const uint32_t r = L_.vreg(2);
+        texinst(texop(TexOp::kTmml, kPh, R(a), R(b), unit, unit, 0x3, t.dim, false, TexLod::kAuto), vr(r), a, b);
+        uint32_t q[2];
+        for (uint8_t k = 0; k < 2; ++k) {
+            const uint32_t v = L_.vreg();
+            if (k == 0) {
+                emit(shl(kPh, kPh, IImm{16}), vr(v), vr(r, 0));
+                emit(shr(kPh, kPh, IImm{16}, true), vr(v), vr(v));
+            } else {
+                emit(lop(kPh, LogicOp::kAnd, kPh, IImm{0xffff}), vr(v), vr(r, 1));
+            }
+            emit(i2f(kPh, kPh, true), vr(v), kZ, vr(v));
+            q[k] = L_.vreg();
+            op_fmul(q[k], vr(v), imm(f2u(1.0f / 256.0f)), false);
+        }
+        finish_with([&](uint8_t k) { return k < 2 ? vr(q[k ^ 1]) : kZ; }, 0x3, false);
+        return;
+    }
     const uint8_t hwmask = t.shadow ? 1 : mask;
     const uint32_t r = L_.vreg(popcount4(hwmask));
     texinst(texop(op, kPh, R(a), R(b), unit, unit, hwmask, t.dim, t.shadow, lod), vr(r), a, b);

@@ -207,7 +207,7 @@ enum class Unit : uint8_t { kFloat = 0, kImm32 = 2, kInt = 3, kMove = 4, kMem = 
 // --- Encoders for the shader compiler (cg/); field layouts cross-checked with NAK sm20.rs ---
 enum class Rnd : uint8_t { kN = 0, kM = 1, kP = 2, kZ = 3 };
 enum class LogicOp : uint8_t { kAnd = 0, kOr = 1, kXor = 2, kPassB = 3 };
-enum class TexOp : uint8_t { kTex = 0x20, kTld = 0x24, kTxd = 0x38 };
+enum class TexOp : uint8_t { kTex = 0x20, kTld = 0x24, kTld4 = 0x28, kTmml = 0x2c, kTxd = 0x38 };
 enum class TexLod : uint8_t { kAuto = 0, kZero = 1, kBias = 2, kLod = 3 };
 enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3d = 4, kCube = 6, kCubeArray = 7 };
 
@@ -344,16 +344,19 @@ enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3
     return base(Unit::kMem, 0x32) | f(4, 5) | reg(data, 14) | reg(addr, 20) | f(off, 26);
 }
 
-// emitTEX (:1321) p-mode: s0 = [layer] coords, s1 = lod/bias, depth reference (or TXD derivatives)
+// emitTEX (:1321) p-mode: s0 = [layer] coords, s1 = lod/bias, depth reference (or TXD derivatives);
+// TLD4 (OP_TXG) gathers component gcomp
 [[nodiscard]] constexpr Insn texop(TexOp op, Reg d, Reg s0, Reg s1, uint8_t tic, uint8_t tsc, uint8_t mask,
-                                   TexHwDim dim, bool shadow, TexLod lod, bool deriv_all = false) {
+                                   TexHwDim dim, bool shadow, TexLod lod, bool deriv_all = false, uint8_t gcomp = 0) {
     using namespace sm20;
-    if (!valid(d) || !valid(s0) || !valid(s1) || tsc > 31 || !mask || mask > 0xf) return kBadInsn;
+    if (!valid(d) || !valid(s0) || !valid(s1) || tsc > 31 || !mask || mask > 0xf || gcomp > 3 || (gcomp && op != TexOp::kTld4))
+        return kBadInsn;
     if ((op == TexOp::kTld && lod != TexLod::kZero && lod != TexLod::kLod) || (op == TexOp::kTxd && lod != TexLod::kAuto))
         return kBadInsn;
     const unsigned lodf = op == TexOp::kTld ? (lod == TexLod::kLod ? 1 : 0) : uint8_t(lod);
     return base(Unit::kTex, uint8_t(op)) | f(1, 8) | reg(d, 14) | reg(s0, 20) | reg(s1, 26) | f(tic, 32) | f(tsc, 40) |
-           f(deriv_all, 45) | f(mask, 46) | f(uint8_t(dim), 51) | f(shadow && op != TexOp::kTld, 56) | f(lodf, 57);
+           f(deriv_all, 45) | f(mask, 46) | f(uint8_t(dim), 51) | f(shadow && op != TexOp::kTld, 56) | f(lodf, 57) |
+           f(gcomp, 5);
 }
 
 // emitTXQ (:1402) TXQ_DIMS: (width, height, depth/layers, levels) for lod s0
