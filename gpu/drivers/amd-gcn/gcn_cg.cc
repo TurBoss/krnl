@@ -552,6 +552,8 @@ struct CgCtx {
                 return true;
             }
 
+            // No cube targets. With them, TXS on cube arrays must report cubes: Mesa reads it from descriptor fields
+            // with the cube descriptor depth = layers / 6 (ac_nir_lower_resinfo.c, radv_image_view.c), not IMAGE_GET_RESINFO.
             case S::Op::kTex:
             case S::Op::kTxp:
             case S::Op::kTxl:

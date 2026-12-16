@@ -480,7 +480,7 @@ void Isel::tex(const S::Inst& x) {
     Opnd coord[4], ref;
     const Type ct = txf ? Type::kD : Type::kF;
     for (uint32_t c = 0; c < sh.coords && !txs; ++c) coord[c] = fetch(x.src[0], c, ct, !txf);
-    if (sh.shadow && op != S::Op::kLodq)
+    if (sh.shadow && op != S::Op::kLodq && !txs)
         ref = x.target == S::TexTarget::kShadowCubeArray ? fetch(x.src[1], 1, Type::kF, true) : fetch(x.src[0], sh.coords, Type::kF, true);
     if (op == S::Op::kTxp) {
         const Opnd r = vtmp(Type::kF);
@@ -530,6 +530,7 @@ void Isel::tex(const S::Inst& x) {
         sm.op = Sample::kQueryLod; // (clamped LOD, unclamped LOD), as Mesa uses it for nir_texop_lod
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (txs) {
+        // cube surfaces have Depth = cubes - 1 (render_state.cc, as isl), so resinfo .z is the cube count (brw: no divide)
         sm.op = Sample::kResinfo;
         put(fetch(x.src[0], 0, Type::kUD, false));
     } else if (txf) {
