@@ -33,8 +33,7 @@ The kernel knows the state of pipes. For the files of a service it has to be tol
 Messages to such a service can carry `kIpcFlagNonBlock` in the upper half of `reserved`, so `usr::msg_endpoint()`
 has to be used for the endpoint. Such a request is answered at once, with `kErrWouldBlock` if it would have to wait.
 
-The terminals (`/dev/cons`, `/dev/tty*`, `/dev/pts`) and `/net` do this. Keyboards and mice are read from the
-hardware only on request, so their files are always ready.
+The terminals (`/dev/cons`, `/dev/tty*`, `/dev/pts`), `/net` and the input events (`/dev/kbd`, `/dev/mouse`) do this.
 
 ## Limits
 
