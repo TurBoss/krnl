@@ -1773,13 +1773,24 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             } else {
                 const uint32_t rw = (req.width <= lw - req.x) ? req.width : (lw - req.x);
                 const uint32_t rh = (req.height <= lh - req.y) ? req.height : (lh - req.y);
-                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
-                const bool region = s.is_vram && loff == 0 && dev->hw_sync_read &&
-                                    dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
-                if (!region && dev->hw_wait_idle) dev->hw_wait_idle(dev);
                 const uint64_t need64 = static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh) * 4u;
-                if (req.cs_shm_off > kFbShmMaxBytes || need64 > static_cast<uint64_t>(kFbShmMaxBytes - req.cs_shm_off)) {
+                const bool fits = req.cs_shm_off <= kFbShmMaxBytes &&
+                                  need64 <= static_cast<uint64_t>(kFbShmMaxBytes - req.cs_shm_off);
+                auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
+                // The driver reads level 0 of 32 bpp surfaces itself (GPU copy to cached memory)
+                const bool hw = fits && s.is_vram && loff == 0 && s.bpp == 32u && dev->hw_read_rect &&
+                                dev->hw_read_rect(dev, s.vram_off, lp, req.x, req.y, rw, rh, out);
+                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
+                const bool region = hw || (s.is_vram && loff == 0 && dev->hw_sync_read &&
+                                           dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh));
+                if (!region && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                if (!fits) {
                     resp.status = abi::kErrNoMem;
+                } else if (hw) {
+                    resp.status = 0;
+                    resp.width = rw;
+                    resp.height = rh;
+                    resp.size = static_cast<uint32_t>(need64);
                 } else {
                     // A virtual GPU may keep the rendered front/back buffer entirely on the host.
                     if (s.width == dev->width && s.height == dev->height && dev->hw_sync_front &&
@@ -1789,7 +1800,6 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                         return;
                     }
                     const size_t need = static_cast<size_t>(need64);
-                    auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
                     size_t k = 0;
                     for (uint32_t row = 0; row < rh; ++row)
                         for (uint32_t col = 0; col < rw; ++col)
