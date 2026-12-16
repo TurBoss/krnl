@@ -2580,7 +2580,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
 [[gnu::noinline]] void run_filetest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "filetest";
-    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 0, 268));
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;

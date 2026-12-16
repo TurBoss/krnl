@@ -1,7 +1,8 @@
-// Many descriptors at once: files, pipes and sockets, shared offsets, poll over all and inheritance
+// Files and descriptors: many at once, shared offsets, inheritance, close-on-exec, large reads and writes
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/ring_client.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/poll.h"
@@ -10,6 +11,7 @@
 #include "libc/string.h"
 #include "libc/sys/resource.h"
 #include "libc/sys/socket.h"
+#include "libc/sys/stat.h"
 #include "libc/sys/wait.h"
 #include "libc/unistd.h"
 
@@ -97,10 +99,170 @@ void sockets(int n) {
     }
 }
 
+constexpr size_t kLarge = 10000;
+
+bool fails(ssize_t r, int error) { return r == -1 && errno == error; }
+
+void large() {
+    static char out[kLarge], in[kLarge + 1];
+    for (size_t i = 0; i < kLarge; ++i) out[i] = static_cast<char>(i % 64 == 63 ? '\n' : 'a' + i / 64 % 26);
+    const int fd = open(kFile, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ssize_t n = pwrite(fd, out, kLarge, 0);
+    check(n == static_cast<ssize_t>(kLarge), "pwrite of 10000 bytes", static_cast<int>(n));
+    n = pread(fd, in, sizeof(in), 0);
+    check(n == static_cast<ssize_t>(kLarge) && memcmp(in, out, kLarge) == 0, "pread of 10000 bytes", static_cast<int>(n));
+    n = pread(fd, in, 5000, 3000);
+    check(n == 5000 && memcmp(in, out + 3000, 5000) == 0, "pread at an offset", static_cast<int>(n));
+    check(read(fd, in, 1) == 1 && in[0] == out[0], "position after pwrite and pread", 0);
+    close(fd);
+    errno = 0;
+    check(fails(pwrite(fd, out, kLarge, 0), EBADF) && fails(write(fd, out, 1), EBADF) && fails(pread(fd, in, kLarge, 0), EBADF), "closed file", errno);
+    const int ro = open(kFile, O_RDONLY);
+    errno = 0;
+    check(pwrite(ro, out, kLarge, 0) == -1 && errno != 0, "pwrite without the right to write", errno);
+    close(ro);
+
+    check(writefile(AT_FDCWD, kFile, out, 5000, 0) == 5000 && readfile(AT_FDCWD, kFile, in, kLarge, 0) == 5000 && memcmp(in, out, 5000) == 0, "writefile and readfile", 5000);
+    check(fails(readfile(AT_FDCWD, "/fs/none", in, 10, 0), ENOENT), "readfile without the file", errno);
+    FILE* f = fopen(kFile, "w");
+    const size_t put = f ? fwrite(out, 1, kLarge, f) : 0;
+    if (f) fclose(f);
+    f = fopen(kFile, "r");
+    size_t lines = 0;
+    while (f && fgets(in, 100, f) && memcmp(in, out + 64 * lines, strlen(in)) == 0) ++lines;
+    check(put == kLarge && lines == (kLarge + 63) / 64 && f && feof(f) && !ferror(f), "lines of a stream", static_cast<int>(lines));
+    if (f) fclose(f);
+
+    int p[2];
+    check(pipe(p) == 0 && fails(pwrite(p[1], out, 10, 0), ESPIPE) && fails(pread(p[0], in, 10, 0), ESPIPE) && fails(lseek(p[0], 0, SEEK_CUR), ESPIPE), "pipe without a position", errno);
+    close(p[0]), close(p[1]);
+
+    char* value = in;
+    memset(value, 'v', 3000);
+    value[3000] = '\0';
+    const bool had_path = getenv("PATH") != nullptr;
+    const bool set = setenv("FILETEST", value, 1) == 0;
+    const char* got = getenv("FILETEST");
+    check(set && got && strcmp(got, value) == 0 && had_path == (getenv("PATH") != nullptr), "long environment", got ? static_cast<int>(strlen(got)) : -1);
+}
+
+// A terminal takes as much as fits: a short count, then EAGAIN.
+void short_write() {
+    const int ctl = open("/dev/pts/1/ctl", O_WRONLY), master = open("/dev/pts/1/master", O_RDWR | O_NONBLOCK);
+    constexpr size_t kSize = 100000;
+    char* text = static_cast<char*>(calloc(kSize, 1));
+    if (ctl < 0 || master < 0 || !text || write(ctl, "reset", 5) != 5 || write(ctl, "rawon", 5) != 5) return check(false, "terminal", ctl);
+    const ssize_t n = write(master, text, kSize);
+    check(n > 4096 && n < static_cast<ssize_t>(kSize), "short write", static_cast<int>(n));
+    errno = 0;
+    check(fails(write(master, text, kSize), EAGAIN) && fails(write(master, text, 1), EAGAIN), "write to a full terminal", errno);
+    write(ctl, "reset", 5);
+    free(text);
+    close(ctl), close(master);
+}
+
+int flag(int fd) { return fcntl(fd, F_GETFD); }
+
+// The other program: argv has the descriptors it must have, and those it must not have after "-".
+int after_exec(int argc, char** argv) {
+    bool open = true;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "-") == 0) open = false;
+        else if (flag(atoi(argv[i])) != (open ? 0 : -1)) return i;
+    }
+    return 0;
+}
+
+constexpr char kProgram[] = "/boot/filetest";
+
+int run(char* const argv[]) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execv(kProgram, argv);
+        _exit(100);
+    }
+    int st = -1;
+    return waitpid(pid, &st, 0) == pid ? st : -1;
+}
+
+void close_on_exec() {
+    enum { kPlain, kMarked, kOpened, kCopy, kCopy2, kCopy3, kLow, kCleared, kSocket, kBound, kUdp, kPipe, kPipeOut, kTerminal, kCount };
+    int fd[kCount];
+    fd[kPlain] = open(kFile, O_RDONLY | O_CREAT);
+    fd[kMarked] = dup(fd[kPlain]);
+    check(flag(fd[kMarked]) == 0 && fcntl(fd[kMarked], F_SETFD, FD_CLOEXEC) == 0 && flag(fd[kMarked]) == FD_CLOEXEC, "F_SETFD", fd[kMarked]);
+    check(flag(fd[kPlain]) == 0, "flag of the other descriptor", fd[kPlain]); // of the same open file
+    fd[kOpened] = open(kFile, O_RDONLY | O_CLOEXEC);
+    fd[kCopy] = dup(fd[kOpened]);
+    fd[kCopy2] = dup2(fd[kOpened], 150);
+    fd[kCopy3] = dup3(fd[kPlain], 151, O_CLOEXEC);
+    fd[kLow] = fcntl(fd[kPlain], F_DUPFD_CLOEXEC, 100);
+    fd[kCleared] = open(kFile, O_RDONLY | O_CLOEXEC);
+    check(fcntl(fd[kCleared], F_SETFL, O_NONBLOCK) == 0 && flag(fd[kCleared]) == FD_CLOEXEC && fcntl(fd[kCleared], F_SETFD, 0) == 0 &&
+              fcntl(fd[kCleared], F_GETFL) == (O_RDONLY | O_NONBLOCK), "flags beside each other", fd[kCleared]);
+    fd[kSocket] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    fd[kBound] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    check(listen(fd[kBound], 1) == 0 && fcntl(fd[kBound], F_GETFL) == (O_RDWR | O_NONBLOCK), "listener", fd[kBound]); // its file is another one now
+    fd[kUdp] = socket(AF_INET, SOCK_DGRAM, 0);
+    check(pipe2(fd + kPipe, O_CLOEXEC | O_NONBLOCK) == 0, "pipe2", fd[kPipe]);
+    char c;
+    check(fails(read(fd[kPipe], &c, 1), EAGAIN), "pipe2 with O_NONBLOCK", errno);
+    fd[kTerminal] = open("/dev/pts/1/slave", O_RDWR | O_CLOEXEC);
+    check(fails(dup3(fd[kPlain], fd[kPlain], 0), EINVAL) && fails(dup3(fd[kPlain], 152, O_APPEND), EINVAL) && fails(pipe2(fd + kPipe, O_APPEND), EINVAL), "wrong flags", errno);
+
+    constexpr bool kStays[kCount] = {true, false, false, true, true, false, false, true, false, false, true, false, false, false};
+    char text[kCount][12];
+    char* argv[kCount + 4] = {const_cast<char*>("filetest"), const_cast<char*>("--after-exec")};
+    int n = 2;
+    for (int stays = 1; stays >= 0; --stays) {
+        if (!stays) argv[n++] = const_cast<char*>("-");
+        for (int i = 0; i < kCount; ++i) {
+            check(fd[i] >= 0 && flag(fd[i]) == (kStays[i] ? 0 : FD_CLOEXEC), "flag", i);
+            if (kStays[i] != (stays != 0)) continue;
+            snprintf(text[i], sizeof(text[i]), "%d", fd[i]);
+            argv[n++] = text[i];
+        }
+    }
+    const int st = run(argv);
+    check(st == 0, "descriptors of the other program", st);
+    // Spawn gives the standard streams of its request only, which the new program keeps.
+    const char child[] = "filetest\0--after-exec\0" "0\0" "1\0" "2\0-\0" "150";
+    static constexpr char kModule[] = "filetest";
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kModule), sizeof(kModule) - 1, abi::kSpawnArgv, 0);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(child), sp.aux[1] = sizeof(child);
+    sp.aux[2] = abi::spawn_stdio(fd[kOpened], fd[kPipeOut], fd[kMarked]);
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    const int32_t spawned = usr::ring_call(ring, sp);
+    int status = -1;
+    check(spawned > 0 && waitpid(spawned, &status, 0) == spawned && status == 0, "descriptors of a spawned program", spawned > 0 ? status : spawned);
+    // An exec that fails closes nothing, and the end of the copy in the other program is told to readers.
+    execv("/boot/none", argv);
+    check(flag(fd[kMarked]) == FD_CLOEXEC, "after a failed exec", fd[kMarked]);
+    int go[2], done[2];
+    check(pipe(go) == 0 && pipe2(done, O_CLOEXEC) == 0, "pipes", go[0]);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]), dup2(go[0], 0);
+        char* const wait[] = {const_cast<char*>("filetest"), const_cast<char*>("--wait"), nullptr};
+        execv(kProgram, wait);
+        _exit(100);
+    }
+    close(done[1]), close(go[0]);
+    struct pollfd p = {done[0], POLLIN, 0};
+    check(poll(&p, 1, 5000) == 1 && p.revents == POLLHUP && waitpid(pid, nullptr, WNOHANG) == 0, "hang-up by exec", p.revents);
+    close(go[1]), close(done[0]);
+    int end = -1;
+    check(waitpid(pid, &end, 0) == pid && end == 0, "program after exec", end);
+    for (const int one : fd) close(one);
+}
+
 } // namespace
 
-// filetest [files] [pipes]
+// filetest [files] [pipes]; with --after-exec and --wait it is the program that the test executes
 extern "C" int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "--after-exec") == 0) return after_exec(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--wait") == 0) return getchar() == EOF && feof(stdin) ? 0 : 1;
     struct rlimit rl = {};
     getrlimit(RLIMIT_NOFILE, &rl);
     const int nf = argc > 1 ? atoi(argv[1]) : 400, np = argc > 2 ? atoi(argv[2]) : 150;
@@ -109,6 +271,9 @@ extern "C" int main(int argc, char** argv) {
     files(nf);
     pipes(np);
     sockets(4);
+    large();
+    short_write();
+    close_on_exec();
     unlink(kFile);
     printf("[filetest] files=%d pipes=%d limit=%lu failed=%d\n", nf, np, static_cast<unsigned long>(rl.rlim_cur), g_bad);
     return g_bad ? 1 : 0;

@@ -108,6 +108,10 @@ int32_t transfer(abi::OpCode op, int fd, size_t len, bool nonblock = false) {
     return krnl_libc::file_call(q);
 }
 
+// The descriptor flags of socket() and accept4() as those of open()
+constexpr int kSockFlags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+static_assert(SOCK_NONBLOCK == O_NONBLOCK && SOCK_CLOEXEC == O_CLOEXEC);
+
 bool is_nonblock(int fd) {
     const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
     return status >= 0 && (static_cast<uint32_t>(status) & abi::kStatusNonBlock);
@@ -122,7 +126,7 @@ int open_leaf(const Sock& s, const char* leaf, int flags) {
 // The socket's descriptor moves on to another file of its conversation.
 bool switch_to(const SockRef& s, const char* leaf, int flags, decltype(Sock::state) state) {
     const bool nonblock = is_nonblock(s.fd);
-    const int by = open_leaf(*s, leaf, flags);
+    const int by = open_leaf(*s, leaf, flags | O_CLOEXEC);
     if (by < 0 || !krnl_libc::replace_fd(s.fd, by)) return fail(EMFILE), false;
     if (nonblock) (void)krnl_libc::file_status(s.fd, abi::kStatusSet | abi::kStatusNonBlock);
     s->state = state;
@@ -130,7 +134,7 @@ bool switch_to(const SockRef& s, const char* leaf, int flags, decltype(Sock::sta
 }
 
 int32_t command(const Sock& s, const char* cmd, bool nonblock = false) {
-    int fd = open_leaf(s, "ctl", O_WRONLY);
+    int fd = open_leaf(s, "ctl", O_WRONLY | O_CLOEXEC);
     if (fd < 0 || !shm()) return abi::kErrNoMem;
     const size_t n = strlen(cmd);
     memcpy(t_buf, cmd, n);
@@ -140,7 +144,7 @@ int32_t command(const Sock& s, const char* cmd, bool nonblock = false) {
 }
 
 bool read_leaf(const Sock& s, const char* leaf, char* text, size_t cap, bool nonblock = false) {
-    int fd = open_leaf(s, leaf, O_RDONLY);
+    int fd = open_leaf(s, leaf, O_RDONLY | O_CLOEXEC);
     if (fd < 0 || !shm()) return false;
     const int32_t n = transfer(abi::OpCode::kRead, fd, cap - 1, nonblock);
     close_fd(fd);
@@ -244,12 +248,14 @@ extern "C" {
 
 int socket(int domain, int type, int /*protocol*/) {
     if (domain != AF_INET) return fail(EAFNOSUPPORT);
+    const int flags = type & kSockFlags;
+    type &= ~kSockFlags;
     if (type != SOCK_STREAM && type != SOCK_DGRAM) return fail(EINVAL);
     if (!shm()) return fail(ENOMEM);
     Sock* const s = new_sock();
     if (!s) return fail(ENOMEM);
     s->udp = type == SOCK_DGRAM;
-    const int fd = s->udp ? open("/net/udp/datagram", O_RDWR) : open("/net/tcp/clone", O_RDONLY);
+    const int fd = s->udp ? open("/net/udp/datagram", O_RDWR | flags) : open("/net/tcp/clone", O_RDONLY | flags);
     if (fd < 0) return drop_sock(s, fd, EMFILE);
     if (s->udp) {
         s->state = Sock::kOpen;
@@ -289,7 +295,10 @@ int listen(int sockfd, int /*backlog*/) {
     return switch_to(s, "listen", O_RDONLY, Sock::kListening) ? 0 : -1;
 }
 
-int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
+int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) { return accept4(sockfd, addr, addrlen, 0); }
+
+int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen, int flags) {
+    if (flags & ~kSockFlags) return fail(EINVAL);
     const SockRef l(sockfd);
     if (!l) return -1;
     if (l->state != Sock::kListening || !shm()) return fail(EINVAL);
@@ -305,7 +314,7 @@ int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
     Sock* const s = new_sock();
     if (!s) return fail(ENOMEM);
     s->id = id;
-    const int fd = open_leaf(*s, "data", O_RDWR);
+    const int fd = open_leaf(*s, "data", O_RDWR | flags);
     if (fd < 0) return drop_sock(s, fd, EMFILE);
     s->state = Sock::kOpen;
     char text[64];
