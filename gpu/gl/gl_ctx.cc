@@ -1917,6 +1917,13 @@ void glPixelStorei(GLenum pname, GLint param) {
     } else if (pname == GL_UNPACK_IMAGE_HEIGHT || pname == GL_UNPACK_SKIP_IMAGES) {
         if (param < 0) { set_err(GL_INVALID_VALUE); return; }
         (pname == GL_UNPACK_IMAGE_HEIGHT ? g.unpack_img_height : g.unpack_skip_imgs) = static_cast<uint32_t>(param);
+    } else if (pname == GL_PACK_IMAGE_HEIGHT || pname == GL_PACK_SKIP_IMAGES) {
+        if (param < 0) { set_err(GL_INVALID_VALUE); return; }
+        (pname == GL_PACK_IMAGE_HEIGHT ? g.pack_img_height : g.pack_skip_imgs) = static_cast<uint32_t>(param);
+    } else if (pname == GL_PACK_LSB_FIRST) {
+        g.pack_lsb = param != 0;
+    } else {
+        set_err(GL_INVALID_ENUM);
     }
 }
 
@@ -2475,6 +2482,9 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_UNPACK_LSB_FIRST: p[0] = g.unpack_lsb ? 1.0f : 0.0f; return 1;
     case GL_UNPACK_SWAP_BYTES: p[0] = g.unpack_swap ? 1.0f : 0.0f; return 1;
     case GL_PACK_SWAP_BYTES: p[0] = g.pack_swap ? 1.0f : 0.0f; return 1;
+    case GL_PACK_LSB_FIRST:  p[0] = g.pack_lsb ? 1.0f : 0.0f; return 1;
+    case GL_PACK_IMAGE_HEIGHT: p[0] = static_cast<float>(g.pack_img_height); return 1;
+    case GL_PACK_SKIP_IMAGES:  p[0] = static_cast<float>(g.pack_skip_imgs); return 1;
     case GL_FOG_START:       return put(&g.fog_start, 1);
     case GL_FOG_END:         return put(&g.fog_end, 1);
     case GL_FOG_DENSITY:     return put(&g.fog_density, 1);
@@ -2856,7 +2866,7 @@ void glGetPolygonStipple(GLubyte* mask) {
         uint8_t* row = mask + (g.pack_skip_rows + y) * row_bytes;
         for (uint32_t x = 0; x < 32; ++x) {
             const uint32_t bit = g.pack_skip_px + x;
-            const uint8_t m = static_cast<uint8_t>(0x80u >> (bit & 7u));
+            const uint8_t m = static_cast<uint8_t>(g.pack_lsb ? 1u << (bit & 7u) : 0x80u >> (bit & 7u));
             row[bit >> 3] = (g.poly_stipple[y] >> (31 - x) & 1u) ? row[bit >> 3] | m : row[bit >> 3] & ~m;
         }
     }
@@ -4945,7 +4955,8 @@ void glPushClientAttrib(GLbitfield mask) {
     s.mask = mask;
     s.unpack = UnpackState::save();
     s.pack_align = g.pack_align, s.pack_row_len = g.pack_row_len, s.pack_skip_px = g.pack_skip_px;
-    s.pack_skip_rows = g.pack_skip_rows, s.pack_swap = g.pack_swap;
+    s.pack_skip_rows = g.pack_skip_rows, s.pack_swap = g.pack_swap, s.pack_lsb = g.pack_lsb;
+    s.pack_img_height = g.pack_img_height, s.pack_skip_imgs = g.pack_skip_imgs;
     s.arrays = g;
     for (size_t i = 0; i < kMaxTexUnits; ++i) s.tex[i] = g.tex_units[i];
     for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) s.attribs[i] = g.attribs[i];
@@ -4961,7 +4972,8 @@ void glPopClientAttrib() {
     if (s.mask & GL_CLIENT_PIXEL_STORE_BIT) {
         s.unpack.apply();
         g.pack_align = s.pack_align, g.pack_row_len = s.pack_row_len, g.pack_skip_px = s.pack_skip_px;
-        g.pack_skip_rows = s.pack_skip_rows, g.pack_swap = s.pack_swap;
+        g.pack_skip_rows = s.pack_skip_rows, g.pack_swap = s.pack_swap, g.pack_lsb = s.pack_lsb;
+        g.pack_img_height = s.pack_img_height, g.pack_skip_imgs = s.pack_skip_imgs;
         g.bound_pack_buf = s.bound_pack_buf, g.bound_unpack_buf = s.bound_unpack_buf;
     }
     if (s.mask & GL_CLIENT_VERTEX_ARRAY_BIT) {

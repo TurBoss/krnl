@@ -942,7 +942,8 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
         return set_err(GL_INVALID_OPERATION);
     const uint32_t slices = stored ? d : k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
     const void* p = pixels;
-    const GLsizei sw = static_cast<GLsizei>(w), sh = static_cast<GLsizei>(h), sd = static_cast<GLsizei>(slices);
+    const GLsizei sw = static_cast<GLsizei>(w), sh = static_cast<GLsizei>(h);
+    const GLsizei sd = k == kTgt3D || slices > 1u ? static_cast<GLsizei>(slices) : 0; // 0: no image pack state
     if (!px_buffer_ptr(true, format, type, sw, sh, sd, p)) return;
     if (!(pixels = const_cast<void*>(p))) return;
     struct Written { ~Written() { px_buffer_written(); } } written;
@@ -950,9 +951,13 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     const size_t row_px = g.pack_row_len ? g.pack_row_len : w;
     const size_t align = g.pack_align ? g.pack_align : 1u;
     const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
+    // 3D images: GL_PACK_IMAGE_HEIGHT rows per image after GL_PACK_SKIP_IMAGES images (GL 2.1 section 6.1.4)
+    const bool is3d = k == kTgt3D;
+    const size_t img = (is3d && g.pack_img_height ? g.pack_img_height : h) * stride;
+    uint8_t* const base = static_cast<uint8_t*>(pixels) + (is3d ? g.pack_skip_imgs * img : 0u);
     for (uint32_t z = 0; z < slices; ++z)
         read_tex_slice(g, t, static_cast<uint32_t>(level), face < kCubeFaces && !stored ? face : z, w, h, format, type,
-                       static_cast<uint8_t*>(pixels) + size_t{z} * h * stride, stride, bpp, stored);
+                       base + size_t{z} * img, stride, bpp, stored);
 }
 
 namespace glint {

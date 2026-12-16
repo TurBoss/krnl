@@ -536,7 +536,8 @@ struct GlContext : GlClientArrays {
     DynArray<GLuint> names;
     DynArray<FbVert> fb_verts;                  // window accumulation buffer, RGBA floats bottom-up, allocated on use
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
-    uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
+    uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs;
+    bool      pack_lsb;
     uint8_t   clip_plane_mask;
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
@@ -857,8 +858,8 @@ public:
 struct SavedClientAttrib {
     GLbitfield      mask;
     UnpackState     unpack;
-    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
-    bool            pack_swap;
+    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs;
+    bool            pack_swap, pack_lsb;
     GlClientArrays  arrays;
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
