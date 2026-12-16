@@ -1178,8 +1178,37 @@ bool copy_active(const Device& d, uint64_t vram, uint64_t bytes) {
     return false;
 }
 
-// Bytes nothing on the GPU still accesses go through BAR1; others follow the queued work through SIFC R8 into
-// a pitch view, 32 KiB per transfer (Mesa nv50_sifc_linear_u8).
+constexpr uint32_t kM2mfLines = 2047;
+constexpr uint32_t m2mf_words(uint32_t lines) { return 8 + 11 * ((lines + kM2mfLines - 1) / kM2mfLines); }
+void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spitch, uint32_t line_bytes, uint32_t lines);
+
+// Writes of at least this size go through the DMA staging and M2MF instead of CPU stores into BAR1 or SIFC data
+constexpr uint32_t kStageMin = 4096;
+
+// Byte runs of the staging slots copied by M2MF behind the queued work (one line each, at most 128 KiB as Mesa
+// nv50_m2mf_copy_linear); 3D waits for them as for blits.
+bool staged_write(Device& d, uint64_t vram, const uint8_t* src, uint32_t bytes) {
+    const uint32_t slot = d.stage.bytes / Staging::kSlots, run = slot < 0x20000 ? slot : 0x20000;
+    for (uint32_t done = 0; done < bytes;) {
+        const uint32_t n = bytes - done < run ? bytes - done : run;
+        uint32_t off;
+        if (!stage_slot(d, off)) return false;
+        __builtin_memcpy(stage_cpu(d, off), src + done, n);
+        {
+            Pb pb(d, m2mf_words(1) + 2);
+            if (!pb.ok()) return false;
+            m2mf_rect(pb, kVmBase + vram + done, n, kVmSysBase + off, n, n, 1);
+            pb.mthd(k3d, mSerialize, 0);
+        }
+        stage_used(d);
+        done += n;
+    }
+    return true;
+}
+
+// Small writes of bytes nothing on the GPU still accesses go through BAR1, larger ones through the DMA staging;
+// without staging, others follow the queued work through SIFC R8 into a pitch view, 32 KiB per transfer (Mesa
+// nv50_sifc_linear_u8).
 bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
@@ -1188,7 +1217,8 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     const uint64_t vram = d.scanout_vram + dst;
     const auto* src = static_cast<const uint8_t*>(data);
     busy_prune(d);
-    if (d.cpu_visible(vram, bytes) && !copy_active(d, vram, bytes) && !busy_hit(d, vram, bytes, false)) {
+    const bool staged = bytes >= kStageMin && stage_map(d);
+    if (!staged && d.cpu_visible(vram, bytes) && !copy_active(d, vram, bytes) && !busy_hit(d, vram, bytes, false)) {
         csurf_dirty(d, vram, bytes);
         volatile uint8_t* p = d.bar1 + vram;
         uint32_t i = 0;
@@ -1210,6 +1240,12 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
         if (!pb.ok()) return false;
         pb.mthd(k3d, mSerialize, 0); // draws reading the old bytes finish first
         c.busy3d = false;
+    }
+    if (staged) {
+        if (!staged_write(d, vram, src, bytes)) return false;
+        busy_add(d, vram, bytes, true);
+        c.mem_dirty = true;
+        return true;
     }
     constexpr uint32_t kChunk = 0x8000, kFmtR8 = 0xf3;
     for (uint32_t done = 0; done < bytes;) {
@@ -1288,8 +1324,6 @@ bool stage_reserve(Device& d, PipeCtx& c, uint64_t bytes) {
 }
 
 // Linear byte rectangle copy on M2MF (Mesa nv50_m2mf_transfer_rect, linear in and out), 2047 lines per pass.
-constexpr uint32_t kM2mfLines = 2047;
-constexpr uint32_t m2mf_words(uint32_t lines) { return 8 + 11 * ((lines + kM2mfLines - 1) / kM2mfLines); }
 void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spitch, uint32_t line_bytes, uint32_t lines) {
     pb.mthd(kM2mf, 0x0200, 1);       // LINEAR_IN
     pb.mthd(kM2mf, 0x0314, spitch);  // PITCH_IN
@@ -1588,10 +1622,29 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const Surf2d dst{kVmColorBase + d.scanout_vram + t.mem.vram + native_offset(t.width, t.height, t.depth, bpp, level, layer),
                      0, lw, lh, true, fmt};
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
+    const auto* src = static_cast<const uint8_t*>(data);
+    // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
+    if (stage_map(d) && pitch <= d.stage.bytes / Staging::kSlots) {
+        batch_flush(d);
+        const uint32_t per = d.stage.bytes / Staging::kSlots / pitch;
+        for (uint32_t done = 0; done < h;) {
+            const uint32_t n = h - done < per ? h - done : per;
+            uint32_t off;
+            if (!stage_slot(d, off)) return false;
+            for (uint32_t r = 0; r < n; ++r) __builtin_memcpy(stage_cpu(d, off + r * pitch), src + uint64_t{done + r} * row, row);
+            {
+                Pb pb(d, kCopyWords);
+                if (!pb.ok()) return false;
+                copy_rect(pb, dst, {kVmSysBase + off, pitch, w, n, false, fmt}, x, y + done, 0, 0, w, n);
+            }
+            stage_used(d);
+            done += n;
+        }
+        return true;
+    }
     const uint32_t per = static_cast<uint32_t>(a.vtx.seg_bytes()) / pitch;
     if (!per) return false;
     batch_flush(d);
-    const auto* src = static_cast<const uint8_t*>(data);
     for (uint32_t done = 0; done < h;) {
         const uint32_t n = h - done < per ? h - done : per;
         uint64_t stage;

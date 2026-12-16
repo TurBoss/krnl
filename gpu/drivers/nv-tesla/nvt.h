@@ -81,12 +81,17 @@ struct Vm {
     Mem sys; // 4 KiB page table of the kVmSysBase window
 };
 
-// Cached system memory the GPU writes through kVmSysBase: CPU reads of GPU results without uncached BAR reads
+// Cached system memory the GPU reaches through kVmSysBase: readback without uncached BAR reads, and uploads the
+// CPU fills with wide stores for M2MF or 2D copies into VRAM (slots, so filling overlaps copying)
 struct Staging {
+    static constexpr uint32_t kSlots = 4;
     volatile uint8_t* cpu = nullptr;
     uint64_t phys = 0;
     uint32_t bytes = 0;
     bool mapped = false; // in the channel VM
+    uint32_t slot_seq[kSlots]{}; // fence after the last copy out of each upload slot, 0 = free
+    uint32_t next_slot = 0;
+    uint32_t idle_seq = 0; // fences up to this one passed with PGRAPH idle afterwards
 };
 
 struct Accel;

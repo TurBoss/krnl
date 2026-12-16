@@ -264,6 +264,14 @@ void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
 // Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).
 void resolve(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
+// Upload staging (d.stage): mapped into the channel VM on first use, false without DMA memory.
+bool stage_map(Device& d);
+// Offset of the next upload slot (d.stage.bytes / kSlots) once the GPU finished reading it; stage_used after
+// queueing the copy out of it, stage_drain before the GPU writes the staging.
+bool stage_slot(Device& d, uint32_t& off);
+void stage_used(Device& d);
+bool stage_drain(Device& d);
+inline uint8_t* stage_cpu(Device& d, uint32_t off) { return const_cast<uint8_t*>(d.stage.cpu) + off; }
 // Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().
 void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).

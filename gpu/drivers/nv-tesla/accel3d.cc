@@ -1366,6 +1366,50 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
     return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
 }
 
+} // namespace
+
+bool stage_map(Device& d) {
+    Staging& st = d.stage;
+    if (st.bytes && !st.mapped && !(st.mapped = vm_map_sys(d, st.phys, st.bytes))) st.bytes = 0;
+    return st.bytes != 0;
+}
+
+namespace {
+
+// A passed fence only means PFIFO handed the copy to PGRAPH: the slot is free once PGRAPH is idle after it.
+bool slot_wait(Device& d, uint32_t& seq) {
+    Staging& st = d.stage;
+    if (seq && static_cast<int32_t>(st.idle_seq - seq) < 0) {
+        if (!fence_wait(d, seq) || !d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return false;
+        st.idle_seq = d.chan.seq_done;
+    }
+    seq = 0;
+    return true;
+}
+
+} // namespace
+
+bool stage_slot(Device& d, uint32_t& off) {
+    Staging& st = d.stage;
+    off = st.next_slot * (st.bytes / Staging::kSlots);
+    return slot_wait(d, st.slot_seq[st.next_slot]);
+}
+
+void stage_used(Device& d) {
+    Staging& st = d.stage;
+    st.slot_seq[st.next_slot] = fence_emit(d);
+    push_kick(d);
+    st.next_slot = (st.next_slot + 1) % Staging::kSlots;
+}
+
+bool stage_drain(Device& d) {
+    for (uint32_t& s : d.stage.slot_seq)
+        if (!slot_wait(d, s)) return false;
+    return true;
+}
+
+namespace {
+
 // Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
 // pitch surface in chunks of rows, the CPU reads cached memory instead of single uncached BAR1 words.
 bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -1378,10 +1422,7 @@ bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t pitch_px, uint32_t x,
     // Small reads cost fewer BAR reads than a GPU copy round trip
     if (!st.bytes || uint64_t{w} * h < 256 || w > 8192 || sp > st.bytes || !to_vram(d, vram_off, uint64_t{pitch_px} * 4 * (y + h), key))
         return false;
-    if (!st.mapped && !(st.mapped = vm_map_sys(d, st.phys, st.bytes))) {
-        st.bytes = 0;
-        return false;
-    }
+    if (!stage_map(d) || !stage_drain(d)) return false;
     batch_flush(d);
     Surf2d src{kVmBase + key, pitch_px * 4, pitch_px, y + h, false};
     for (size_t i = 0; i < a.cs.size(); ++i)
