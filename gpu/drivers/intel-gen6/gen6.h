@@ -109,7 +109,7 @@ inline constexpr bool kWideAddr = false;
 inline constexpr bool kStencilW = true;
 inline constexpr bool kGeometry = true;
 inline constexpr bool kDualSource = true;
-inline constexpr uint32_t kSampleCounts = 1;
+inline uint32_t sample_counts(const Device& d) { return d.gen7() ? 1 | 4 | 8 : 1; }
 inline constexpr uint32_t kBigPage = kPage; // the GTT has one page size
 inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
 inline uint32_t verx10(const Device& d) { return d.chip->verx10; }

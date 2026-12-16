@@ -45,7 +45,8 @@ uint32_t fbits(float f) {
 uint64_t pool_va(const Device& d, const P::Mem& m) { return pool_gtt(d) + m.vram; }
 
 // Limits since Gen7: 16 samplers without a message header (cg.h), 16 KiB surfaces (RENDER_SURFACE_STATE Width/Height).
-void caps_hook(FbDev*, abi::PipeCaps& c) {
+void caps_hook(FbDev* self, abi::PipeCaps& c) {
+    const uint32_t samples = sample_counts(dev(self));
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
@@ -53,7 +54,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset;
-    if (kSampleCounts > 1) c.features |= abi::kPipeFeatTexMs;
+    if (samples > 1) c.features |= abi::kPipeFeatTexMs;
     if (kGeometry) c.features |= abi::kPipeFeatGeometry;
     if (kDualSource) c.features |= abi::kPipeFeatDualSrc;
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
@@ -65,7 +66,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
     c.max_gather_comps = 4;
-    c.samples_bits = c.timer_bits = 64, c.sample_counts = kSampleCounts;
+    c.samples_bits = c.timer_bits = 64, c.sample_counts = samples;
 }
 
 // Program for a key and, when linked, outputs of the stage before in this order; compiled on first use
@@ -581,7 +582,7 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     return true;
 }
 
-uint64_t tex_size_hook(FbDev*, const P::Texture& t) { return ms_tex_size(t); }
+uint64_t tex_size_hook(FbDev* self, const P::Texture& t) { return ms_tex_size(dev(self), t); }
 
 bool blit_region_hook(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     Device& d = dev(self);

@@ -158,7 +158,7 @@ inline constexpr bool kWideAddr = true;  // 64-bit addresses in commands and sta
 inline constexpr bool kStencilW = false; // stencil buffers are Y-tiled
 inline constexpr bool kGeometry = true;
 inline constexpr bool kDualSource = true;
-inline constexpr uint32_t kSampleCounts = 1 | 2 | 4 | 8 | 16;
+inline uint32_t sample_counts(const Device&) { return 1 | 2 | 4 | 8 | 16; }
 inline uint32_t verx10(const Device&) { return 120; }
 inline FbDev& fbdev(Device& d) { return d.base; }
 inline const FbDev& fbdev(const Device& d) { return d.base; }

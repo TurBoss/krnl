@@ -119,19 +119,47 @@ S::Module resolve_fs(uint32_t samples) {
     return m;
 }
 
+// W tiles interleave the address bits of 8 x 8 texels, the rest agrees with Y tiles twice as wide and half as high
+// (isl_tiled_memcpy.c). p.xy = the texel of one tiling at the place of texel t of the other; q is overwritten.
+void tile_swizzle(S::Module& m, uint32_t p, uint32_t t, uint32_t q, bool to_w) {
+    auto one = [&](uint32_t v) { return S::msrc(m.imm_u(v, v, v, v)); };
+    // ORs the bits of one coordinate, moved up (left > 0) or down, into component c of p
+    auto bits = [&](uint32_t c, bool y, uint32_t mask, int32_t left) {
+        m.emit(S::Op::kAnd, S::rdst(q, 1), S::rsrc(t, S::swz_rep(y)), one(mask));
+        if (left > 0) m.emit(S::Op::kShl, S::rdst(q, 1), S::rsrc(q, S::swz_rep(0)), one(static_cast<uint32_t>(left)));
+        if (left < 0) m.emit(S::Op::kUShr, S::rdst(q, 1), S::rsrc(q, S::swz_rep(0)), one(static_cast<uint32_t>(-left)));
+        m.emit(S::Op::kOr, S::rdst(p, static_cast<uint8_t>(1u << c)), S::rsrc(p, S::swz_rep(static_cast<uint8_t>(c))),
+               S::rsrc(q, S::swz_rep(0)));
+    };
+    m.emit(S::Op::kMov, S::rdst(p, 3), one(0));
+    if (to_w) {
+        bits(0, false, ~15u, -1), bits(0, true, 1, 2), bits(0, false, 4, -1), bits(0, false, 1, 0);
+        bits(1, true, ~1u, 1), bits(1, false, 8, -2), bits(1, false, 2, -1);
+    } else {
+        bits(0, false, ~7u, 1), bits(0, true, 2, 2), bits(0, false, 2, 1), bits(0, true, 1, 1), bits(0, false, 1, 0);
+        bits(1, true, ~3u, -1), bits(1, false, 4, -2);
+    }
+}
+
 // Depth and stencil texel copy (ZsCopy): c0 = dl, sl, c1 = scale, offset, c2 = destination pixel bounds.
-S::Module zs_fs() {
+// w: both are images in W tiles seen as Y tiles, c3 = first row of the destination and the source.
+S::Module zs_fs(bool w) {
     S::Module m;
     m.stage = S::Stage::kFragment;
     const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
     const uint32_t o = m.output(S::Sem::kColor);
     m.sampler(0, S::TexTarget::k2D, S::TexRet::kUint);
-    m.cbuf(0, 3);
+    m.cbuf(0, w ? 4 : 3);
     const uint32_t t = m.temp(), p = m.temp(), s = m.temp(), q = m.temp(), n = m.temp();
     const uint32_t one = m.imm_u(1, 1, 1, 1);
     const auto XY = S::swz(0, 1, 0, 1), ZW = S::swz(2, 3, 2, 3);
     m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
     m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
+    if (w) {
+        tile_swizzle(m, p, t, q, true);
+        m.emit(S::Op::kMov, S::rdst(t, 3), S::rsrc(p));
+        m.emit(S::Op::kISub, S::rdst(t, 2), S::rsrc(t), S::csrc(0, 3, S::swz_rep(0)));
+    }
     // pixel p and sample bits s of the destination texel t
     m.emit(S::Op::kIAdd, S::rdst(n, 3), S::csrc(0, 0, XY), S::msrc(one));
     m.emit(S::Op::kIShr, S::rdst(p, 3), S::rsrc(t), S::rsrc(n));
@@ -161,14 +189,18 @@ S::Module zs_fs() {
     m.emit(S::Op::kIAdd, S::rdst(n, 3), S::csrc(0, 0, ZW), S::msrc(one));
     m.emit(S::Op::kShl, S::rdst(p, 3), S::rsrc(p), S::rsrc(n));
     m.emit(S::Op::kOr, S::rdst(p, 3), S::rsrc(p), S::rsrc(s));
+    if (w) {
+        m.emit(S::Op::kMov, S::rdst(t, 3), S::rsrc(p));
+        m.emit(S::Op::kIAdd, S::rdst(t, 2), S::rsrc(t), S::csrc(0, 3, S::swz_rep(1)));
+        tile_swizzle(m, p, t, q, false);
+    }
     m.emit(S::Op::kMov, S::rdst(p, 4), S::msrc(m.imm_u(0, 0, 0, 0)));
     S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(p), S::rsrc(p, S::swz_rep(2)));
     f.unit = 0, f.target = S::TexTarget::k2D;
     return m;
 }
 
-// Texel copy between a linear surface and an image in W tiles, which is bound as a surface of Y tiles twice as wide and
-// half as high. W tiles interleave the address bits of 8 x 8 texels, the rest of both tilings agrees (isl_tiled_memcpy.c).
+// Texel copy between a linear surface and an image in W tiles, which is bound as a surface of Y tiles.
 // c0 = width, height, first row of the image. to: the W tiles are the target.
 S::Module w_fs(bool to) {
     S::Module m;
@@ -178,31 +210,21 @@ S::Module w_fs(bool to) {
     m.cbuf(0, 1);
     const uint32_t t = m.temp(), p = m.temp(), q = m.temp();
     const auto X = S::swz_rep(0), Y = S::swz_rep(1), Z = S::swz_rep(2);
-    auto one = [&](uint32_t v) { return S::msrc(m.imm_u(v, v, v, v)); };
-    auto tsrc = [&](bool y) { return S::rsrc(t, y ? Y : X); };
-    // ORs the bits of one coordinate, moved up (left > 0) or down, into component c of p
-    auto bits = [&](uint32_t c, bool y, uint32_t mask, int32_t left) {
-        m.emit(S::Op::kAnd, S::rdst(q, 1), tsrc(y), one(mask));
-        if (left > 0) m.emit(S::Op::kShl, S::rdst(q, 1), S::rsrc(q, X), one(static_cast<uint32_t>(left)));
-        if (left < 0) m.emit(S::Op::kUShr, S::rdst(q, 1), S::rsrc(q, X), one(static_cast<uint32_t>(-left)));
-        m.emit(S::Op::kOr, S::rdst(p, static_cast<uint8_t>(1u << c)), S::rsrc(p, S::swz_rep(static_cast<uint8_t>(c))), S::rsrc(q, X));
-    };
+    const uint32_t zero = m.imm_u(0, 0, 0, 0);
     m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
     m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
-    m.emit(S::Op::kMov, S::rdst(p), one(0));
+    m.emit(S::Op::kMov, S::rdst(p, 4), S::msrc(zero));
     if (to) {
-        bits(0, false, ~15u, -1), bits(0, true, 1, 2), bits(0, false, 4, -1), bits(0, false, 1, 0);
-        bits(1, true, ~1u, 1), bits(1, false, 8, -2), bits(1, false, 2, -1);
+        tile_swizzle(m, p, t, q, true);
         m.emit(S::Op::kISub, S::rdst(p, 2), S::rsrc(p, Y), S::csrc(0, 0, Z));
         m.emit(S::Op::kIGe, S::rdst(q, 3), S::rsrc(p), S::csrc(0, 0));
         m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(q, Y));
-        m.emit(S::Op::kILt, S::rdst(q, 2), S::rsrc(p, Y), one(0));
+        m.emit(S::Op::kILt, S::rdst(q, 2), S::rsrc(p, Y), S::msrc(zero));
         m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(q, Y));
         m.emit(S::Op::kKill, S::Dst{}, S::rsrc(q, X));
     } else {
         m.emit(S::Op::kIAdd, S::rdst(t, 2), S::rsrc(t, Y), S::csrc(0, 0, Z));
-        bits(0, false, ~7u, 1), bits(0, true, 2, 2), bits(0, false, 2, 1), bits(0, true, 1, 1), bits(0, false, 1, 0);
-        bits(1, true, ~3u, -1), bits(1, false, 4, -2);
+        tile_swizzle(m, p, t, q, false);
     }
     S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(p), S::rsrc(p, Z));
     f.unit = 0, f.target = S::TexTarget::k2D;
@@ -280,6 +302,19 @@ struct RectBatch {
     }
 };
 
+// The surface of Y tiles over the W tiles s up to the end of its layer
+HwSurf w_view(HwSurf s) {
+    s.width = s.pitch, s.height = (s.layer * s.qpitch + ((s.height + 7) & ~7u)) / 2;
+    s.layer = 0, s.depth = 1, s.qpitch = 0, s.w_tiled = s.mip_rows = false;
+    return s;
+}
+
+// The rectangle of w_view() with the 8 x 8 blocks of r; row: first row of the image, a multiple of 8
+P::Rect w_rect(const P::Rect& r, uint32_t row) {
+    const uint32_t x = r.x & ~7u, y = r.y & ~7u;
+    return {x * 2, (y + row) / 2, (((r.x + r.w + 7) & ~7u) - x) * 2, (((r.y + r.h + 7) & ~7u) - y) / 2};
+}
+
 } // namespace
 
 bool rect_init(Device& d) {
@@ -289,7 +324,7 @@ bool rect_init(Device& d) {
     r.rect_fetch = build(d, fetch_fs(), "fetch_fs");
     r.rect_const = build(d, const_fs(), "const_fs");
     r.rect_mono = build(d, mono_fs(), "mono_fs");
-    r.rect_zs = build(d, zs_fs(), "zs_fs");
+    r.rect_zs = build(d, zs_fs(false), "zs_fs");
     r.empty_fs = build(d, empty_fs(), "empty_fs");
     return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_const && r.rect_mono && r.rect_zs && r.empty_fs;
 }
@@ -341,7 +376,7 @@ bool rect_resolve(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf&
     const float tc[4] = {mirror_x ? x1 : x0, mirror_y ? y1 : y0, mirror_x ? x0 : x1, mirror_y ? y0 : y1};
     DrawSetup& s = rb.begin(dst, dr, tc, fs);
     HwSurf& t = s.stage[1].tex[0] = src;
-    t.samples = 1, t.depth = samples; // the samples are slices of an array
+    t.layer *= samples, t.samples = 1, t.depth = samples; // the samples are slices of an array
     s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
     return rb.draw() && rb.flush();
 }
@@ -356,16 +391,22 @@ bool rect_copy_zs(Device& d, const ZsCopy& c) {
         at = (at & ~1u) << l, n = (end << l) - at;
     };
     span(r.x, r.w, c.dl[0]), span(r.y, r.h, c.dl[1]);
+    const bool w = c.dst.w_tiled;
+    if (w != c.src.w_tiled) return false;
+    const uint32_t dst_row = w ? c.dst.layer * c.dst.qpitch : 0, src_row = w ? c.src.layer * c.src.qpitch : 0;
+    HwShader*& fs = w ? d.r3d->rect_zs_w : d.r3d->rect_zs;
+    if (!fs && !(fs = build(d, zs_fs(w), "zs_fs"))) return false;
+    if (w) r = w_rect(r, dst_row);
     const float tc[4] = {static_cast<float>(r.x), static_cast<float>(r.y), static_cast<float>(r.x + r.w),
                          static_cast<float>(r.y + r.h)};
-    const int32_t k[12] = {static_cast<int32_t>(c.dl[0]), static_cast<int32_t>(c.dl[1]), static_cast<int32_t>(c.sl[0]),
+    const int32_t k[16] = {static_cast<int32_t>(c.dl[0]), static_cast<int32_t>(c.dl[1]), static_cast<int32_t>(c.sl[0]),
                            static_cast<int32_t>(c.sl[1]), c.scale[0], c.scale[1], c.offset[0], c.offset[1],
                            static_cast<int32_t>(c.r.x), static_cast<int32_t>(c.r.y), static_cast<int32_t>(c.r.x + c.r.w),
-                           static_cast<int32_t>(c.r.y + c.r.h)};
-    DrawSetup& s = rb.begin(c.dst, r, tc, d.r3d->rect_zs);
+                           static_cast<int32_t>(c.r.y + c.r.h), static_cast<int32_t>(dst_row), static_cast<int32_t>(src_row)};
+    DrawSetup& s = rb.begin(w ? w_view(c.dst) : c.dst, r, tc, fs);
     s.blend[0].color_mask = c.mask;
-    s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
-    s.stage[1].tex[0] = c.src;
+    s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = w ? sizeof(k) : 48;
+    s.stage[1].tex[0] = w ? w_view(c.src) : c.src;
     s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
     return rb.draw() && rb.flush();
 }
@@ -425,17 +466,6 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
     return rb.ok;
 }
 
-namespace {
-
-// The surface of Y tiles over the W tiles s up to the end of its layer
-HwSurf w_view(HwSurf s) {
-    s.width = s.pitch, s.height = (s.layer * s.qpitch + ((s.height + 7) & ~7u)) / 2;
-    s.layer = 0, s.depth = 1, s.qpitch = 0, s.w_tiled = s.mip_rows = false;
-    return s;
-}
-
-} // namespace
-
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
     RectBatch rb(d);
     if (!rb.ok) return false;
@@ -451,7 +481,7 @@ bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
             HwShader*& x = d.r3d->rect_w[to];
             if (!x && !(x = build(d, w_fs(to), "w_fs"))) return false;
             fs = x, w = w_view(w);
-            if (to) r = {0, k[2] / 2, ((c[i].w + 7) & ~7u) * 2, ((c[i].h + 7) & ~7u) / 2};
+            if (to) r = w_rect(r, k[2]);
         }
         const float tc[4] = {0, static_cast<float>(r.y), static_cast<float>(r.w), static_cast<float>(r.y + r.h)};
         DrawSetup& s = rb.begin(dst, r, tc, fs);
