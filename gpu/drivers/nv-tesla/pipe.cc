@@ -280,21 +280,22 @@ const Prog* fp_for(Device& d, const P::State& st) {
 
 // ---- support checks: everything else runs in software ----
 
+// Colour copies count 4-byte texels: the pitch holds whole pixels and whole 4-byte texels.
 bool pitch_surf_ok(const Device& d, const P::Surface& s) {
-    return in_fb(d, s.mem.vram, s.mem.size) && s.pitch && !(s.pitch & 3) && s.pitch / 4 >= s.width && s.width && s.height && s.pitch / 4 <= 8192 &&
-           s.height <= 8192 && uint64_t{s.pitch} * s.height <= s.mem.size;
+    const uint32_t b = P::fmt_info(s.fmt).bytes;
+    return in_fb(d, s.mem.vram, s.mem.size) && b && s.pitch && !(s.pitch & 3) && !(s.pitch % b) && s.pitch / b >= s.width &&
+           s.width && s.height && s.width <= 8192 && s.pitch / 4 <= 8192 && s.height <= 8192 && uint64_t{s.pitch} * s.height <= s.mem.size;
 }
 
 // Linear render targets and their 2D copies need 64-byte pitches and 256-byte bases (DATA_ERROR otherwise).
 bool pitch_aligned(const Device& d, const P::Surface& s) { return !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff); }
 uint64_t native_slice_va(const Device& d, const P::Surface& s);
 
-// Pitch targets of 4-byte formats: the colour copies hold raw texels of 4 bytes. Other pitches draw into a copy
-// (acquire). Native 3D slices are drawn in place up to 8-byte texels: the ROP traps on 16-byte formats in the
-// BLOCKLINEAR view (measured on G86; envytools g80-surface: they need storage type 0x74 BLOCKLINEAR_128).
+// Pitch targets draw in place or into a copy (acquire) whose raw 4-byte texels hold pixels of up to 8 bytes: the
+// block-linear layout counts bytes. 16-byte formats trap in the BLOCKLINEAR view (measured on G86; envytools
+// g80-surface: they need storage type 0x74 BLOCKLINEAR_128).
 bool colour_ok(const Device& d, const P::Surface& s) {
-    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
-    if (!nv::g80::rt_fmt(s.fmt) || (s.pitch ? bytes != 4 : bytes > 8)) return no(d, "colour target format", ev(s.fmt));
+    if (!nv::g80::rt_fmt(s.fmt) || P::fmt_info(s.fmt).bytes > 8) return no(d, "colour target format", ev(s.fmt));
     if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
     return pitch_surf_ok(d, s) || no(d, "colour target pitch");
 }
@@ -514,7 +515,8 @@ struct Rt {
     bool has_col = false;
     uint64_t blk = 0;   // block-linear colour target VA of a native 3D slice (pitch holds its width)
     uint32_t pitch = 0; // bytes
-    uint32_t rt_fmt = 0, h = 0;
+    uint32_t rt_fmt = 0, h = 0, bpp = 4;
+    uint32_t cs_width() const { return cs->w * 4 / bpp; } // pixels of the colour copy
 };
 
 struct Targets {
@@ -544,7 +546,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         if (!s.valid()) continue;
         Rt& r = t.rt[i];
         t.w = t.w < s.width ? t.w : s.width, t.h = t.h < s.height ? t.h : s.height;
-        r.rt_fmt = nv::g80::rt_fmt(s.fmt), r.h = s.height;
+        r.rt_fmt = nv::g80::rt_fmt(s.fmt), r.h = s.height, r.bpp = P::fmt_info(s.fmt).bytes;
         if (!s.pitch) { // native 3D slice, drawn in place: block-linear like the copies
             r.blk = native_slice_va(d, s), r.pitch = s.width, t.block = true;
             if (!r.blk) return false;
@@ -558,7 +560,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     for (uint32_t i = 0; count && !t.z && i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.col && !r.blk) continue;
-        if (!(t.z = zeta_count(d, r.col ? r.pitch / 4 : r.pitch, r.h))) return false;
+        if (!(t.z = zeta_count(d, r.col ? r.pitch / r.bpp : r.pitch, r.h))) return false;
         t.block = true;
     }
     if (!t.block) return true;
@@ -576,7 +578,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         Rt& r = t.rt[i];
         if (!r.has_col) continue;
         if (!(r.cs = csurf_find(a, r.col, r.pitch / 4)) || !r.cs->active) return false;
-        t.w = t.w < r.cs->w ? t.w : r.cs->w, t.h = t.h < r.cs->h ? t.h : r.cs->h;
+        t.w = t.w < r.cs_width() ? t.w : r.cs_width(), t.h = t.h < r.cs->h ? t.h : r.cs->h;
     }
     return true;
 }
@@ -600,7 +602,7 @@ void emit_targets(Pb& pb, const Targets& t) {
             } else if (r.cs) {
                 const uint64_t va = kVmColorBase + r.cs->mem.vram;
                 pb.mthd(k3d, m, hi(va), lo(va), r.rt_fmt, 0, 0);
-                pb.mthd(k3d, mh, r.cs->w, r.cs->h);
+                pb.mthd(k3d, mh, r.cs_width(), r.cs->h);
             } else {
                 const uint64_t va = kVmBase + r.col;
                 pb.mthd(k3d, m, hi(va), lo(va), r.rt_fmt, 0, 0);
@@ -1556,11 +1558,12 @@ View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, S
     const uint64_t key = d.scanout_vram + s.mem.vram;
     cs = s.pitch && !(s.pitch & 3) ? csurf_find(*d.accel, key, s.pitch / 4) : nullptr;
     if (cs && !cs->active) cs = nullptr;
-    if (cs && r.x + r.w <= cs->w && r.y + r.h <= cs->h) {
-        v = {kVmColorBase + cs->mem.vram, 0, cs->w, cs->h, true, fmt};
+    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
+    const uint32_t cw = cs && bytes ? cs->w * 4 / bytes : 0; // pixels of the copy
+    if (cs && r.x + r.w <= cw && r.y + r.h <= cs->h) {
+        v = {kVmColorBase + cs->mem.vram, 0, cw, cs->h, true, fmt};
         return View::kDirect;
     }
-    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
     if (!in_fb(d, s.mem.vram, s.mem.size) || !bytes || !s.pitch || s.pitch / bytes < s.width || s.width > kMaxDim ||
         s.height > kMaxDim || uint64_t{s.pitch} * s.height > s.mem.size)
         return View::kFail;
@@ -1597,7 +1600,13 @@ void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spi
 }
 
 // Conversions the 2D engine performs faithfully: none between differing formats except 8-bit RGBA orderings.
-bool blit_formats(PipeFmt df, PipeFmt sf, uint32_t& dfmt, uint32_t& sfmt) {
+// raw: equal formats copy as raw texels of their size (texels wider than 4 bytes as 4-byte ones, mip_chain).
+bool blit_formats(PipeFmt df, PipeFmt sf, bool raw, uint32_t& dfmt, uint32_t& sfmt) {
+    const P::FmtInfo& fi = P::fmt_info(sf);
+    if (raw && df == sf && !fi.compressed && fi.kind != P::kDepth && raw_2d_fmt(fi.bytes)) {
+        dfmt = sfmt = raw_2d_fmt(fi.bytes > 4 ? 4 : fi.bytes);
+        return true;
+    }
     dfmt = tex_fmt(df).rt, sfmt = tex_fmt(sf).rt;
     if (!dfmt || !sfmt) return false;
     if (dfmt == sfmt) return true;
@@ -1646,10 +1655,12 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
     if (dr.w > kMaxDim || dr.h > kMaxDim) return no(d, "blit size");
     const uint32_t sb = P::fmt_info(src.fmt).bytes, db = P::fmt_info(dst.fmt).bytes;
-    // 16-byte texels copy as four 4-byte texels each (mip_chain); scaled or mirrored ones draw (blit_3d)
-    const uint32_t k = sb == 16 ? 4u : 1u;
-    if (!blit_formats(dst.fmt, src.fmt, dfmt, sfmt) ||
-        (k > 1 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim)))
+    // Texels wider than 4 bytes copy as 4-byte texels (mip_chain); scaled or mirrored ones draw (blit_3d)
+    const bool plain = dr.w == sr.w && dr.h == sr.h && !mirror_x && !mirror_y;
+    const bool raw = plain || (filter == abi::PipeFilter::kNearest && sb <= 4);
+    const uint32_t k = raw && sb > 4 && src.fmt == dst.fmt ? sb / 4 : sb == 16 ? 4u : 1u;
+    if (!blit_formats(dst.fmt, src.fmt, raw, dfmt, sfmt) ||
+        (k > 1 && (!plain || dr.w * k > kMaxDim)))
         return blit_3d(self, dst, dr, src, sr, filter, mirror_x, mirror_y);
     if (k > 1) dfmt = sfmt = kFmtBgra8;
     batch_flush(d);
