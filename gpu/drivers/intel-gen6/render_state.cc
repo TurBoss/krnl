@@ -318,7 +318,7 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
 
 bool emit_blend(Batch& b, const DrawSetup& s) {
     constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage, to_one = s.samples > 1 && s.ms.alpha_to_one;
+    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     const uint32_t n = s.nrt ? s.nrt : 1;
     uint32_t* q = nullptr;
     T3DSTATE_BLEND_STATE_POINTERS bp;
@@ -497,12 +497,15 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     const eu::Program& gs = s.gs->prog;
     g.KernelStartPointer = s.gs->ksp, g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
     g.Enable = true, g.IncludePrimitiveID = gs.gs_prim_id, g.MaximumNumberofThreads = l.gs_threads - 1;
-    g.DispatchMode = gs.gs_dual ? T3DSTATE_GS::DISPATCH_MODE_DUAL_OBJECT : T3DSTATE_GS::DISPATCH_MODE_SINGLE;
+    g.DispatchMode = gs.gs_dual ? T3DSTATE_GS::DISPATCH_MODE_DUAL_OBJECT
+                   : gs.gs_invocations > 1 ? T3DSTATE_GS::DISPATCH_MODE_DUAL_INSTANCE : T3DSTATE_GS::DISPATCH_MODE_SINGLE;
+    g.InstanceControl = gs.gs_invocations - 1;
     g.DispatchGRFStartRegisterForURBData = gs.grf_start, g.VertexURBEntryReadLength = gs.urb_read_regs;
     g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
     g.OutputVertexSize = (gs.vue_slots + 1) / 2 * 2 - 1;
     g.ControlDataFormat = T3DSTATE_GS::GSCTL_CUT, g.ControlDataHeaderSize = gs.gs_ctl_hwords;
-    g.ReorderMode = T3DSTATE_GS::TRAILING;
+    // the provoking vertex of the odd triangles of a strip keeps its place
+    g.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_GS::LEADING : T3DSTATE_GS::TRAILING;
     if (gs.scratch) g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]), g.ScratchSpaceBasePointer = r.scratch[2].gtt;
     put_cmd(b, g);
 }
@@ -576,7 +579,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     if (!sbe_attributes(s, last, fs, sbe, sbe.Attribute, prim_id)) return false;
     put_cmd(b, sbe);
 
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
+    const bool a2c = s.ms.alpha_to_coverage;
     bool writable = false;
     for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
     T3DSTATE_WM wm;
