@@ -274,7 +274,7 @@ struct Render {
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
-             *rect_mono = nullptr, *rect_zs = nullptr;
+             *rect_mono = nullptr, *rect_zs = nullptr, *rect_nearest = nullptr;
     HwShader* rect_zs_w = nullptr;   // the same between W tiles, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
@@ -434,8 +434,8 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
-// The same from the texel coordinates x0, y0, x1, y1
-bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const float at[4],
+// The pixels dr of the blit b, which read inside the source
+bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Blit& b,
                abi::PipeFilter f, bool integer);
 // Average of the samples of src (filterable format): planes of a single-level array, or HwCaps::ms_blocks. A mirrored axis runs
 // from sr's far edge

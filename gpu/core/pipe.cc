@@ -144,4 +144,24 @@ BlitSpan blit_span(const Blit& b, uint32_t axis, uint32_t dst_size, uint32_t src
             static_cast<float>(at(static_cast<double>(p1)))};
 }
 
+BlitSteps blit_steps(const Blit& b, uint32_t axis, uint32_t p0, uint32_t p1, uint32_t src_size) {
+    int64_t d0 = b.dst[axis], d1 = b.dst[axis + 2], s0 = b.src[axis], s1 = b.src[axis + 2];
+    if (d0 > d1) d0 = b.dst[axis + 2], d1 = b.dst[axis], s0 = b.src[axis + 2], s1 = b.src[axis];
+    const bool down = s0 > s1; // counted from the end that reads the lowest texel
+    const uint64_t div = 2 * static_cast<uint64_t>(d1 - d0), len = static_cast<uint64_t>(down ? s0 - s1 : s1 - s0);
+    const int64_t origin = down ? int64_t{p1} - 1 : p0;
+    const uint64_t half = 2 * static_cast<uint64_t>(down ? d1 - 1 - origin : origin - d0) + 1;
+    // half * len / div without 128 bit products
+    uint64_t quot = 0, rest = 0;
+    for (uint32_t i = 64; i--;) {
+        quot *= 2, rest *= 2;
+        if (half >> i & 1) quot += len / div, rest += len % div;
+        for (; rest >= div; rest -= div) ++quot;
+    }
+    uint32_t shift = 0;
+    while ((div >> shift) * (uint64_t{src_size} + 1) > 0xffffffffu) ++shift;
+    return {static_cast<int32_t>(origin), static_cast<int32_t>((down ? s1 : s0) + static_cast<int64_t>(quot)),
+            static_cast<uint32_t>(2 * len >> shift), static_cast<uint32_t>(rest >> shift), static_cast<uint32_t>(div >> shift)};
+}
+
 } // namespace gpu::pipe

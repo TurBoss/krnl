@@ -280,6 +280,14 @@ struct BlitSpan {
 };
 BlitSpan blit_span(const Blit& b, uint32_t axis, uint32_t dst_size, uint32_t src_size);
 
+// Unfiltered samples of one axis in integers, so that no clip changes a texel: pixel p of a span that blit_span() gives
+// reads texel first + (|p - origin| * step + rest) / div, in 32 bits; exact for destinations up to 64K pixels
+struct BlitSteps {
+    int32_t origin = 0, first = 0;
+    uint32_t step = 0, rest = 0, div = 1;
+};
+BlitSteps blit_steps(const Blit& b, uint32_t axis, uint32_t p0, uint32_t p1, uint32_t src_size);
+
 struct VertexBuffer {
     Mem mem; // starts at the bound offset
     uint32_t stride = 0, divisor = 0;
