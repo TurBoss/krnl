@@ -210,10 +210,14 @@ void emit_shared(Batch& b, const Limits& l, const DrawSetup& s, const UrbRows& r
     vst.StatisticsEnable = true;
     put_cmd(b, vst);
 
-    const uint32_t size = (rows.vs + kRowsPerUnit - 1) / kRowsPerUnit, fit = l.urb_kb * 1024 / (size * 128);
+    // Halves with a geometry program. The flush before every batch covers the URB changing hands.
+    const uint32_t space = l.urb_kb * 1024 / (rows.gs ? 2 : 1);
+    const auto units = [](uint32_t r) { return (r + kRowsPerUnit - 1) / kRowsPerUnit; };
+    const auto entries = [&](uint32_t size) { return (space / (size * 128) < l.entries ? space / (size * 128) : l.entries) & ~3u; };
+    const uint32_t vs = units(rows.vs), gs = rows.gs ? units(rows.gs) : vs; // the size counts without entries too
     T3DSTATE_URB u;
-    u.VSURBEntryAllocationSize = u.GSURBEntryAllocationSize = size - 1; // the size counts without entries too
-    u.VSNumberofURBEntries = (fit < l.entries ? fit : l.entries) & ~3u;
+    u.VSURBEntryAllocationSize = vs - 1, u.GSURBEntryAllocationSize = gs - 1;
+    u.VSNumberofURBEntries = entries(vs), u.GSNumberofURBEntries = rows.gs ? entries(gs) : 0;
     put_cmd(b, u);
 }
 
@@ -260,7 +264,7 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
 
 bool emit_blend(Batch& b, const DrawSetup& s, const HwSurf* zs) {
     constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage, to_one = s.samples > 1 && s.ms.alpha_to_one;
+    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     const uint32_t n = s.nrt ? s.nrt : 1;
     uint32_t* q = nullptr;
     T3DSTATE_CC_STATE_POINTERS p;
@@ -314,7 +318,8 @@ bool gather_constants(Batch& b, const DrawSetup& s, StageState st[3]) {
     bool copied = false;
     const auto none = [](Batch&, uint32_t, uint64_t) {}; // what is in GPU memory is pulled (HwCaps::copy_consts)
     return push_constants(b, s.vs->prog, s.stage[0].cb, vdrv, st[0].push, copied, none) &&
-           push_constants(b, s.fs->prog, s.stage[1].cb, fdrv, st[1].push, copied, none) && !copied;
+           push_constants(b, s.fs->prog, s.stage[1].cb, fdrv, st[1].push, copied, none) &&
+           (!s.gs || push_constants(b, s.gs->prog, s.gs_stage->cb, vdrv, st[2].push, copied, none)) && !copied;
 }
 
 // Buffer 0 is relative to the dynamic state.
@@ -324,9 +329,45 @@ template <class T> void put_constants(Batch& b, uint32_t regs, uint32_t data) {
     put_cmd(b, c);
 }
 
+// A typed buffer per output, as many elements as fit completely (crocus emit_sol_surface)
+bool stream_surfaces(Batch& b, const DrawSetup& s, const StageState& st) {
+    constexpr uint32_t kFloat[4] = {216, 133, 64, 0}; // R32_FLOAT, R32G32_FLOAT, R32G32B32_FLOAT, R32G32B32A32_FLOAT
+    for (uint32_t k = 0; k < s.so.ndecl; ++k) {
+        const P::StreamDecl& o = s.so.decl[k];
+        const P::StreamBuffer& buf = s.so.buf[o.buffer];
+        const uint32_t bytes = 4u * o.count;
+        if (buf.mem.size < o.offset + bytes) continue; // without room, which the stream index limit tells the program
+        const uint64_t n = (buf.mem.size - o.offset - bytes) / buf.stride + 1;
+        HwSurf h;
+        h.type = kSurftypeBuffer, h.format = kFloat[o.count - 1], h.pitch = buf.stride, h.addr = s.so_addr[o.buffer] + o.offset;
+        h.width = n < kMaxTexelBuffer ? static_cast<uint32_t>(n) : kMaxTexelBuffer;
+        uint32_t* q = nullptr;
+        const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+        if (!q) return false;
+        fill_surface(q, h, false);
+        b.state[st.bt / 4 + eu::kBtStream + k] = off;
+    }
+    return true;
+}
+
+// The vertex to go on with and the room in all buffers; the other indices count without a limit
+void emit_stream_index(Batch& b, const DrawSetup& s) {
+    uint32_t room = 0xffffffff;
+    for (uint32_t i = 0; i < s.so.nbuf; ++i) {
+        const uint64_t n = s.so.buf[i].stride ? s.so.buf[i].mem.size / s.so.buf[i].stride : 0;
+        if (n < room) room = static_cast<uint32_t>(n);
+    }
+    for (uint32_t k = 0; k < 4; ++k) {
+        T3DSTATE_GS_SVB_INDEX x;
+        x.IndexNumber = k, x.StreamedVertexBufferIndex = k ? 0 : s.so_first, x.MaximumIndex = k ? 0xffffffff : room;
+        put_cmd(b, x);
+    }
+}
+
 bool emit_tables(Batch& b, const DrawSetup& s, StageState st[3], uint32_t null_ss) {
     if (!stage_surfaces<Hw>(b, s, s.stage[0], s.vs->prog, null_ss, st[0]) ||
-        !stage_surfaces<Hw>(b, s, s.stage[1], s.fs->prog, null_ss, st[1]))
+        !stage_surfaces<Hw>(b, s, s.stage[1], s.fs->prog, null_ss, st[1]) ||
+        (s.gs && !stage_surfaces<Hw>(b, s, *s.gs_stage, s.gs->prog, null_ss, st[2])) || !stream_surfaces(b, s, st[2]))
         return false;
     T3DSTATE_BINDING_TABLE_POINTERS bt;
     bt.VSBindingTableChange = bt.GSBindingTableChange = bt.PSBindingTableChange = true;
@@ -353,9 +394,18 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     pc.DepthStallEnable = pc.InstructionCacheInvalidateEnable = pc.StateCacheInvalidationEnable = true;
     flush(b, pc);
 
-    put_constants<T3DSTATE_CONSTANT_GS>(b, 0, 0);
+    if (s.so.nbuf) emit_stream_index(b, s);
+    put_constants<T3DSTATE_CONSTANT_GS>(b, s.gs ? s.gs->prog.push_regs : 0, st[2].push);
     T3DSTATE_GS g;
     g.DispatchGRFStartRegisterForURBData = 1, g.StatisticsEnable = true, g.RenderingEnabled = 1;
+    if (s.gs) {
+        const eu::Program& gs = s.gs->prog;
+        g.Enable = g.VectorMaskEnable = g.SOStatisticsEnable = g.SVBIPayloadEnable = true;
+        g.KernelStartPointer = s.gs->ksp, g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
+        g.DispatchGRFStartRegisterForURBData = gs.grf_start, g.VertexURBEntryReadLength = gs.urb_read_regs;
+        g.MaximumNumberofThreads = limits(d).gs_threads - 1;
+        if (gs.scratch) g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]), g.ScratchSpaceBasePointer = r.scratch[2].gtt;
+    }
     put_cmd(b, g);
 }
 
@@ -423,7 +473,7 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
 void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
     const eu::Program& fs = s.fs->prog;
     const Render& r = *d.r3d;
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
+    const bool a2c = s.ms.alpha_to_coverage;
     bool writable = false;
     for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
     T3DSTATE_SAMPLE_MASK sm;
@@ -517,12 +567,14 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
 }
 
 bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
-    if (!s.vs || !s.fs || s.gs || s.so.nbuf || s.vs->prog.vue_slots > 4 * rows.vs) return false;
+    if (!s.vs || !s.fs || (s.so.nbuf && !s.gs) || s.vs->prog.vue_slots > 4 * rows.vs) return false;
+    if (s.gs && s.gs->prog.gs_entry_rows > rows.gs) return false;
     const eu::Program& vs = s.vs->prog;
     StageState st[3]; // VS, PS, GS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
     st[0].nbt = bt_entries(vs, false, 0), st[1].nbt = bt_entries(s.fs->prog, true, s.nrt);
+    if (s.gs) st[2].nbt = s.so.ndecl ? eu::kBtStream + s.so.ndecl : bt_entries(s.gs->prog, false, 0);
     for (StageState& x : st) {
         uint32_t* q = nullptr;
         x.bt = b.alloc((x.nbt ? x.nbt : 1) * 4, 32, &q);
@@ -542,7 +594,7 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
     emit_viewports(b, s);
     if (!emit_blend(b, s, zs) || !gather_constants(b, s, st) || !emit_tables(b, s, st, null_ss)) return false;
     emit_geometry_stages(d, b, s, st);
-    if (!emit_raster(b, s, vs)) return false;
+    if (!emit_raster(b, s, s.gs ? s.gs->prog : vs)) return false;
     emit_pixel(d, b, s, st[1]);
     emit_vertex_fetch(b, s, vs);
 
@@ -554,6 +606,7 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
         put_cmd(b, ib);
     }
     for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].begin);
+    store_count(b, kCountWritten, s.so_count);
     T3DPRIMITIVE p;
     p.PrimitiveTopologyType = topology(s.draw.prim);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
@@ -562,6 +615,7 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
     p.BaseVertexLocation = s.draw.indexed ? s.draw.base_vertex : 0;
     put_cmd(b, p);
     for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].end);
+    if (s.so_count) store_count(b, kCountWritten, s.so_count + 8);
     return !b.oom;
 }
 

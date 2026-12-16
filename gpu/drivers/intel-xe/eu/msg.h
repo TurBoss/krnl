@@ -135,6 +135,17 @@ struct UrbVec4Msg {
 inline constexpr uint32_t kUrbAllChannels = 0xff00;
 Msg urb_vec4(const UrbVec4Msg& m, const Gen& g);
 
+// Gfx6 geometry threads: header dword 0 is the handle of one vertex whose vec4s follow each other, two to a register, dword 2
+// the kUrbPrim flags. Offset in 32 byte units; next: the vertex is complete, the response is the handle for another one.
+inline constexpr uint32_t kUrbPrimEnd = 1, kUrbPrimStart = 2, kUrbPrimTypeShift = 2;
+Msg urb_vertex(uint32_t offset, bool next, const Gen& g);
+Msg urb_release(const Gen& g); // ends the thread without using the handle; dword 2 bits 31:16: primitives streamed out
+// Waits for the threads before and allocates a vertex. Header dword 0: vertices to stream out << 16 | primitives, dword 1:
+// primitives; the response is the handle and, from dword 1 on, the stream output indices at the start of the thread.
+Msg ff_sync(const Gen& g);
+// Element `header dword 5` of a stream output surface from header dwords 0 to 3; commit: a response when it is written
+Msg svb_write(uint8_t bti, bool commit, const Gen& g);
+
 enum class Interp : uint8_t { kSharedOffset = 0, kSample = 1, kCentroid = 2, kPerSlotOffset = 3 };
 // data: shared offset as two signed 4-bit sixteenths of a pixel (y << 4 | x), or sample index << 4.
 Msg pixel_interp(Interp mode, uint32_t data, bool noperspective, bool coarse, uint32_t simd, uint32_t group,

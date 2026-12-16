@@ -1048,8 +1048,8 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   layer that never blocks on one peer. `docs/networking.md` describes it and replaces the older sections
   on a single NIC.
 - **Shared interrupt lines**: a device that shares its line may open it again up to 32 times per tick once
-  it was serviced. Otherwise the timer tick opens it after a grace period, so a busy neighbour cannot keep
-  a line masked.
+  it was serviced, though not before every driver the interrupt woke has taken notice. Otherwise the timer
+  tick opens it after a grace period, so a busy neighbour cannot keep a line masked.
 
 ## 35. CPU Count, x2APIC & SMT Placement
 

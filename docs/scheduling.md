@@ -1,0 +1,58 @@
+# Scheduling
+
+One scheduler, `schedule_next()` in `kern/main.cc`, picks the next task for the CPU
+that calls it. It runs with `g_kern_lock` held.
+
+## Order
+
+1. **Services that have finished waiting**, for example a driver with an interrupt.
+2. **IPC handoff:** the service a request went to, or the client a reply went to.
+3. **Services with queued requests.**
+4. **Ready tasks** by nice value (`pick_ready()`). Within the same value: programs
+   that have finished waiting, then the task that was interrupted, then round robin
+   with a preference for tasks that last ran on this CPU.
+
+`g_woken` holds the tasks that have finished waiting. A task leaves it as soon as it
+runs, so this is a head start and not a higher priority.
+
+## Time slices
+
+A slice is 2 ticks of 10 ms, 4 with a negative nice value and 1 with a positive one.
+A task with a head start, and the target of a handoff, use what is left of the slice
+of the task before them. Once it is used up, only round robin counts, so tasks that
+keep waking each other cannot lock out busy ones.
+
+A task that is interrupted keeps the rest of its slice and goes on with it; waiting
+ends a slice. Round robin continues after the task it chose last
+(`PerCpu::robin_idx`), not after the service that ran in between. Both matter: with a
+new slice after every interruption, and a round robin that starts at the service
+again, a busy program kept the ones behind it from running for up to 20 seconds.
+
+`tasktest` checks that busy programs get equal shares beside one that wakes up with
+every tick, and that two programs answer each other quickly beside busy ones.
+
+## Interrupts
+
+`on_irq()` marks the claims of the line as pending and wakes the drivers that wait
+for it. An idle CPU takes the driver if there is one. Otherwise the driver replaces
+the running program at once. A running service finishes what it is doing first. Once
+a timer tick has passed since it last waited (`Task::computes`) it makes way like a
+program: `i2c-srv` waits actively for its bus and kept USB waiting for 20 ms at a
+time, long enough to lose input reports.
+
+A shared line stays masked until every driver the interrupt has woken has taken
+notice of it, for two ticks at most. If the first one opened it, the device of the
+next would raise it again and again before that driver gets to run.
+
+The HAL has to acknowledge the interrupt **before** it calls `on_irq()`, because the
+call may return in another task, and has to load the frame of the current task
+afterwards.
+
+## Why not a nice value
+
+Nice values are strict: a ready task with a lower value always goes first. Several
+services call `kYield` in a loop while they wait for another process, and with a
+permanently higher priority they would keep that process from running on one CPU.
+
+Programs that poll with `kYield` gain nothing from the rules above: to the scheduler
+they are busy. They have to block to be woken.
