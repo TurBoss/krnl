@@ -118,6 +118,7 @@ private:
     Opnd pulled_comp(const gpu::shader::Src& s, uint32_t comp);
     void tex(const gpu::shader::Inst& in);
     Opnd cube_lod(const Opnd p[3], const Opnd g[2][3], Opnd size);
+    void cube_coord(Opnd c[3]);
     void kill(const gpu::shader::Inst& in);
     Opnd payload(uint32_t grfs, bool last = false);
     void msg_mov(Opnd msg, uint32_t k, Opnd v); // value at GRF k of a payload

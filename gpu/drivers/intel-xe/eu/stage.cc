@@ -417,6 +417,28 @@ Opnd Isel::cube_lod(const Opnd p[3], const Opnd g[2][3], Opnd size) {
     return f(Op::kAdd, f(Op::kMul, l, imm(0x3f000000u, Type::kF)), imm(0xbf800000u, Type::kF));
 }
 
+// Scales a direction so that its largest component is 1 or -1 (nir_normalize_cubemap_coords.c), which the sampler's
+// level of detail needs where a quad reaches beyond the edge of its face.
+void Isel::cube_coord(Opnd c[3]) {
+    Opnd major;
+    for (uint32_t k = 0; k < 3; ++k) {
+        if (c[k].r.is_imm()) c[k] = materialize(c[k]);
+        Opnd a = c[k];
+        a.r.abs = true, a.r.neg = false;
+        const Opnd t = vtmp(Type::kF);
+        if (k) emit(Op::kSel, t, major, a).i.cmod = kCmGe;
+        else emit(Op::kMov, t, a);
+        major = t;
+    }
+    const Opnd r = vtmp(Type::kF);
+    math(kMathInv, r, major);
+    for (uint32_t k = 0; k < 3; ++k) {
+        const Opnd t = vtmp(Type::kF);
+        emit(Op::kMul, t, c[k], r);
+        c[k] = t;
+    }
+}
+
 void Isel::tex(const S::Inst& x) {
     const bool fs = m.stage == S::Stage::kFragment;
     if (x.unit >= kMaxTexUnits) return fail("texture unit beyond 15");
@@ -465,6 +487,8 @@ void Isel::tex(const S::Inst& x) {
         }
     }
 
+    if (cube && !txs && op != S::Op::kTxd) cube_coord(coord); // gradients belong to the given coordinate
+
     // all operands first: fetching one may need a message of its own
     Vec<Opnd> arg;
     auto put = [&](Opnd v) { arg.push(v); };
@@ -484,6 +508,7 @@ void Isel::tex(const S::Inst& x) {
             for (uint32_t c = 0; c < 3; ++c) g[k][c] = fetch(x.src[1 + k], c, Type::kF, true);
         if (sh.shadow) put(ref);
         put(cube_lod(coord, g, size[0]));
+        cube_coord(coord);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (op == S::Op::kTxd) {
         sm.op = sh.shadow ? Sample::kDerivCompare : Sample::kDerivs;

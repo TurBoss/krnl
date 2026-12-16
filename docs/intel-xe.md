@@ -358,6 +358,9 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Samplers:** messages for every IR target. Gradients on cube maps become an explicit level of detail in the
   shader, as Mesa does on every generation; other gradients use `sample_d` and `sample_d_c`. `resinfo` counts
   whole cubes for cube arrays, as the surface's Depth field does.
+  Cube directions are scaled so that their largest component is 1 (`cube_coord`, `nir_normalize_cubemap_coords` in
+  Mesa on every generation); without it the DG1 picks a level of detail one too low where a quad reaches beyond the
+  edge of its face. Explicit gradients belong to the unscaled direction, so `cube_lod` comes first.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
 - **Register allocation** (`ra.cc`): liveness per GRF on Mesa's CFG (including physical edges) and
