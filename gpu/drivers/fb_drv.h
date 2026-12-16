@@ -40,6 +40,7 @@ struct FbDev {
     bool hw_stencil = false;
     bool hw_depth24 = false; // hardware depth buffers are Z24S8 only (kDrmCapDepth24)
     bool hw_tex_any = false; // textured draws take any size and mirrored repeat (kDrmCapTexAny)
+    uint32_t scanout_align = 4096u; // VRAM offset alignment hw_set_scanout needs (power of two, at least 4096)
     uint32_t tex_pitch_align = 0u; // required VRAM texture level-0 row pitch alignment in bytes (0 = tight)
     bool hw_cursor = false;
     uint32_t hw_warp_info = 0;

@@ -859,10 +859,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (perm_denied) return abi::kErrPerm;
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
-                if (src.is_vram && dev->hw_set_scanout) {
-                    if (dev->hw_set_scanout(dev, src.vram_off, vsync)) {
-                        g_active_crtc_handle = arg(1);
-                    }
+                if (src.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+                    g_active_crtc_handle = arg(1);
                 } else if (src.pixels != dst.pixels) {
                     const uint32_t w = arg(4) ? arg(4) : src.width;
                     const uint32_t h = arg(5) ? arg(5) : src.height;
@@ -1388,7 +1386,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 }
 
 // Offscreen VRAM for BOs; returns false when the device has none (or it is exhausted).
-bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off) {
+bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
     if (!g_vram_heap_ready) {
         const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
@@ -1396,7 +1394,7 @@ bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off) {
         g_vram_heap_ready = true;
         if (total > base && !g_vram_heap.init(base, total - base)) return false;
     }
-    off = g_vram_heap.alloc(bytes);
+    off = g_vram_heap.alloc(bytes, align);
     return off != 0;
 }
 
@@ -1505,11 +1503,12 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     if (want_vram) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
+        const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
         if ((req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
-        } else if (vram_alloc(dev, aligned, off)) {
+        } else if (vram_alloc(dev, aligned, flippable ? dev->scanout_align : 4096u, off)) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = static_cast<uint32_t>(off);
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             volatile uint64_t* z = reinterpret_cast<volatile uint64_t*>(dev->pixels + off / 4u);
@@ -1665,9 +1664,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         bool perm_denied = false;
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid, cctx.client_uid, &perm_denied) &&
             resolve_surface(dev, req.handle, &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
-            if (src.is_vram && dev->hw_set_scanout) {
-                const bool vsync = (req.flags & abi::kPageFlipFlagVsync) != 0u;
-                dev->hw_set_scanout(dev, src.vram_off, vsync);
+            const bool vsync = (req.flags & abi::kPageFlipFlagVsync) != 0u;
+            if (src.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+                g_active_crtc_handle = req.handle;
             } else if (src.pixels != dst.pixels) {
                 const uint32_t w = req.width ? req.width : src.width;
                 const uint32_t h = req.height ? req.height : src.height;
