@@ -76,7 +76,13 @@ void sw_used_driver(const fb::FbDev* dev, const char* op) { note(dev, false, op,
 void hw_failed(const fb::FbDev* dev, const char* op) { note(dev, true, op, driver_why(dev), dev->pipe_reason_val); }
 
 void reason_clear(const fb::FbDev* dev) {
-    dev->pipe_reason = nullptr, dev->pipe_reason_val = fb::FbDev::kPipeNoReasonVal;
+    dev->pipe_reason = nullptr, dev->pipe_reason_val = fb::FbDev::kPipeNoReasonVal, dev->pipe_reason_sw = false;
+}
+
+// A driver operation that succeeded on the CPU inside the driver counts as a software stand-in as well
+bool driver_ok(const fb::FbDev* dev, const char* op) {
+    if (dev->pipe_reason_sw) sw_used_driver(dev, op);
+    return true;
 }
 } // namespace
 
@@ -710,7 +716,7 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     const SwMem sm(dev);
     reason_clear(dev);
     if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter), false, false))
-        return 0;
+        return driver_ok(dev, kOpBlit), 0;
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
         return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
@@ -800,7 +806,7 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     const uint32_t aspects = abi::kPipeBlitDepth | (pipe::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
     const bool texels = !zs || (ds.fmt == ss.fmt && (b.mask & aspects) == aspects);
     reason_clear(dev);
-    if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return 0;
+    if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return driver_ok(dev, kOpBlit), 0;
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
         return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit_region) return abi::kErrNotImpl;
@@ -833,7 +839,8 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     query_for_draw(dev, pc);
     if (!pc.sw_draw) {
         reason_clear(dev);
-        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, d)) return ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
+        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, d))
+            return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
         return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
     if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(pc.st))) return abi::kErrNotImpl;
@@ -1179,7 +1186,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         const SwMem sm(dev);
         // targets the driver cannot clear are cleared in software when its layouts are linear
         reason_clear(dev);
-        if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return 0;
+        if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
         if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
             return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
         if (hw_mode(dev)) dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");
