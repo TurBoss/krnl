@@ -68,9 +68,16 @@ GlFbo* bound_fbo(GlContext& g, GLenum target) {
 
 bool fb_target_ok(GLenum t) { return t == GL_FRAMEBUFFER || t == GL_DRAW_FRAMEBUFFER || t == GL_READ_FRAMEBUFFER; }
 
+// Colour attachment index of a draw or read buffer of a framebuffer object, kMaxDrawBuffers if none
+uint32_t color_att(GLenum buf) {
+    const uint32_t i = buf - GL_COLOR_ATTACHMENT0;
+    return buf >= GL_COLOR_ATTACHMENT0 && i < kMaxDrawBuffers ? i : kMaxDrawBuffers;
+}
+
 // Attachment slot mask of an attachment enum; 0 with the error set when invalid.
 uint32_t attach_slots(GLenum a) {
-    if (a == GL_COLOR_ATTACHMENT0) return 1u << kAttColor;
+    const uint32_t c = color_att(a);
+    if (c < max_draw_buffers(ctx())) return 1u << (kAttColor + c);
     if (a == GL_DEPTH_ATTACHMENT) return 1u << kAttDepth;
     if (a == GL_STENCIL_ATTACHMENT) return 1u << kAttStencil;
     if (a == GL_DEPTH_STENCIL_ATTACHMENT) return 1u << kAttDepth | 1u << kAttStencil;
@@ -163,15 +170,20 @@ GLenum fbo_status(GlContext& g, const GlFbo& f) {
         ++n;
         if (!att_image(g, a, im[i])) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         const GLenum b = im[i].base;
-        const bool ok = i == kAttColor ? color_base(b)
+        const bool ok = i < kAttDepth ? color_base(b)
                       : i == kAttDepth ? b == GL_DEPTH_COMPONENT || b == GL_DEPTH_STENCIL
                                        : b == GL_STENCIL_INDEX || b == GL_DEPTH_STENCIL;
         if (!ok) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
     }
     if (!n) return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
-    const bool color = f.att[kAttColor].type != GL_NONE;
-    if (f.draw_buf != GL_NONE && !color) return GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER;
-    if (f.read_buf != GL_NONE && !color) return GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER;
+    // Every draw buffer and the read buffer name an attached image (GL 3.0 section 4.4.4)
+    auto has = [&f](GLenum buf) {
+        const uint32_t i = color_att(buf);
+        return buf == GL_NONE || (i < kMaxDrawBuffers && f.att[kAttColor + i].type != GL_NONE);
+    };
+    for (GLenum b : f.draw_bufs)
+        if (!has(b)) return GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER;
+    if (!has(f.read_buf)) return GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER;
     // Depth textures render through pipe copies; depth and stencil share one packed buffer (image)
     for (uint32_t i = kAttDepth; i < kAttCount; ++i)
         if (f.att[i].type == GL_TEXTURE && !g.glsl) return GL_FRAMEBUFFER_UNSUPPORTED;
@@ -281,7 +293,9 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
         if (pipe_only) t.gem_stale = true;
     }
     // The bound draw target keeps collecting rendering after this copy
-    rt.dirty = g.bound_fbo && (g.dfb.color == rt.handle || g.dfb.zs == rt.handle);
+    bool bound = g.bound_fbo && g.dfb.zs == rt.handle;
+    for (uint32_t i = 0; g.bound_fbo && i < g.dfb.ncolors; ++i) bound |= g.dfb.colors[i] == rt.handle;
+    rt.dirty = bound;
     rt.gen = ++t.gen;
     g.state_dirty = true;
     if (rt.level == 0u && t.auto_mips) tex_gen_mips(t);
@@ -325,13 +339,18 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
     Image im{};
     for (uint32_t i = 0; i < kAttCount; ++i)
         if (f.att[i].type != GL_NONE && att_image(g, f.att[i], im)) v.width = im.w, v.height = im.h;
-    const GlAttach& c = f.att[kAttColor];
-    const GLenum buf = draw ? f.draw_buf : f.read_buf;
-    if (c.type != GL_NONE && buf != GL_NONE && att_image(g, c, im)) {
-        v.color_base = im.base;
-        v.color = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h);
+    // Colour buffer of each draw buffer, or of the read buffer
+    for (uint32_t i = 0; i < (draw ? kMaxDrawBuffers : 1u); ++i) {
+        const uint32_t k = color_att(draw ? f.draw_bufs[i] : f.read_buf);
+        if (k == kMaxDrawBuffers) continue;
+        const GlAttach& c = f.att[kAttColor + k];
+        if (c.type == GL_NONE || !att_image(g, c, im)) continue;
+        const uint32_t h = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h);
         if (draw && c.type == GL_TEXTURE)
             if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
+        v.colors[i] = h, v.bases[i] = im.base;
+        if (h) v.ncolors = i + 1u;
+        if (!v.color) v.color = h, v.color_base = im.base;
     }
     for (uint32_t i = kAttDepth; i < kAttCount; ++i) {
         const GlAttach& a = f.att[i];
@@ -381,7 +400,7 @@ void attach(GLenum target, GLenum attachment, const GlAttach& a) {
     GlFbo* f = bound_fbo(g, target);
     if (!f) return set_err(GL_INVALID_OPERATION);
     flush_tris();
-    if (f == find_fbo(g, g.bound_fbo)) g.dfb.color = 0u, rt_resolve_all(g);
+    if (f == find_fbo(g, g.bound_fbo)) g.dfb.color = g.dfb.ncolors = 0u, rt_resolve_all(g);
     for (uint32_t i = 0; i < kAttCount; ++i)
         if (slots >> i & 1u) f->att[i] = a;
     fb_update();
@@ -447,9 +466,15 @@ uint8_t tex_copy_base(GLenum base) {
     }
 }
 
-GLenum fb_draw_buffer(const GlContext& g) {
+GLenum fb_draw_buffer(const GlContext& g, uint32_t i) {
     const GlFbo* f = find_fbo(g, g.bound_fbo);
-    return f ? f->draw_buf : g.draw_buffer;
+    return i >= kMaxDrawBuffers ? GL_NONE : f ? f->draw_bufs[i] : g.draw_bufs[i];
+}
+
+bool fb_any_draw_buffer(const GlContext& g) {
+    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i)
+        if (fb_draw_buffer(g, i) != GL_NONE) return true;
+    return false;
 }
 
 GLenum fb_read_buffer(const GlContext& g) {
@@ -472,7 +497,7 @@ bool fb_read_alpha(const GlContext& g) {
 
 void fb_color_write() {
     GlContext& g = ctx();
-    const bool en = g.color_mask != 0u && fb_draw_buffer(g) != GL_NONE && (!g.bound_fbo || g.dfb.color);
+    const bool en = g.color_mask != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.color);
     if (en == g.color_mask_all) return;
     flush_tris();
     g.color_mask_all = en;
@@ -601,12 +626,12 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
         bool first;
         GlFbo* f = bind_name(g.fbos, framebuffer, first);
         if (!f) return set_err(GL_OUT_OF_MEMORY);
-        if (first) f->draw_buf = f->read_buf = GL_COLOR_ATTACHMENT0;
+        if (first) f->draw_bufs[0] = f->read_buf = GL_COLOR_ATTACHMENT0;
     }
     const bool draw = target != GL_READ_FRAMEBUFFER, read = target != GL_DRAW_FRAMEBUFFER;
     if ((!draw || g.bound_fbo == framebuffer) && (!read || g.read_fbo == framebuffer)) return;
     flush_tris();
-    if (draw && g.bound_fbo != framebuffer) g.dfb.color = 0u, rt_resolve_all(g);
+    if (draw && g.bound_fbo != framebuffer) g.dfb.color = g.dfb.ncolors = 0u, rt_resolve_all(g);
     if (draw) g.bound_fbo = framebuffer;
     if (read) g.read_fbo = framebuffer;
     fb_update();
@@ -675,16 +700,17 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     } else {
         const uint32_t slots = attach_slots(attachment);
         if (!slots) return;
-        const uint32_t i = slots & 1u ? kAttColor : slots & 2u ? kAttDepth : kAttStencil;
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(slots));
         const GlAttach& a = f->att[i];
-        if (slots == 6u && (a.type != f->att[kAttStencil].type || a.name != f->att[kAttStencil].name))
+        const bool ds = slots == (1u << kAttDepth | 1u << kAttStencil);
+        if (ds && (a.type != f->att[kAttStencil].type || a.name != f->att[kAttStencil].name))
             return set_err(GL_INVALID_OPERATION);
         type = a.type, name = static_cast<GLint>(a.name), level = static_cast<GLint>(a.level);
         layer = static_cast<GLint>(a.layer), face_tgt = a.textarget;
         Image im{};
         if (type != GL_NONE && att_image(g, a, im)) {
             base = color_base(im.base) ? im.base : GL_NONE;
-            if (i != kAttColor) {
+            if (i >= kAttDepth) {
                 depth = im.base == GL_DEPTH_COMPONENT || im.base == GL_DEPTH_STENCIL ? (zs_packed(g) ? 24 : 16) : 0;
                 stencil = im.base == GL_STENCIL_INDEX || im.base == GL_DEPTH_STENCIL ? 8 : 0;
             }
@@ -871,10 +897,13 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     uint32_t clip[4] = {0, 0, active_fb_width(g), static_cast<uint32_t>(dh)};
     if (g.scissor_en) clip[0] = g.sc_x, clip[1] = g.sc_y, clip[2] = g.sc_w, clip[3] = g.sc_h;
     if (!clip[2] || !clip[3]) return;
+    // Colour goes to every draw buffer (GL 3.0 section 4.3.3)
     const uint32_t rc = fb_read_color(g);
-    const uint32_t dc = g.bound_fbo ? g.dfb.color : (fb_draw_buffer(g) == GL_NONE ? 0u : active_color_bo(g));
-    if ((mask & GL_COLOR_BUFFER_BIT) && rc && dc)
-        glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR);
+    uint32_t dcs[kMaxDrawBuffers] = {};
+    const uint32_t nd = g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, dcs);
+    for (uint32_t i = 0; (mask & GL_COLOR_BUFFER_BIT) && rc && i < nd; ++i)
+        if (const uint32_t dc = g.bound_fbo ? g.dfb.colors[i] : dcs[i])
+            glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR);
     const uint32_t zmask = (zd ? abi::kPipeBlitDepth : 0u) | (zst && r24 ? abi::kPipeBlitStencil : 0u);
     if (zmask) glsl_blit(dzs, 0, rzs, 0, d, s, clip, zmask, false);
 }
