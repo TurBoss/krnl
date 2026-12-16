@@ -264,6 +264,34 @@ bool fence_done(Device& d, uint32_t seq) {
     return static_cast<int32_t>(d.chan.seq_done - seq) >= 0;
 }
 
+namespace {
+
+// Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer: the command the GPU hangs on.
+void log_stuck_entry(Device& d) {
+    const Mmio& m = d.mmio;
+    const Chan& c = d.chan;
+    const uint32_t e = (m.rd(userd(d, kUserdGpGet)) - 1) & (c.gp_entries - 1);
+    const uint32_t w1 = d.vrd32(c.gpfifo.vram + e * 8ull + 4);
+    const uint64_t va = d.vrd32(c.gpfifo.vram + e * 8ull) | uint64_t{w1 & 0xff} << 32, words = w1 >> 10;
+    const uint64_t dget = uint64_t{m.rd(0x003328)} << 32 | m.rd(0x003244);
+    d.log("fifo: stuck entry ", va, " words ", words);
+    d.log("fifo: dma get ", dget);
+    if (va < c.push.va() || va + words * 4 > c.push.va() + c.push.size) return;
+    // Headers: count 28:18, subchannel 15:13, method 12:2; the last 24 before the get pointer
+    uint64_t hdr[24];
+    uint32_t n = 0;
+    for (uint64_t i = 0; i < words;) {
+        const uint64_t at = va + i * 4;
+        if (at >= dget) break;
+        const uint32_t h = d.vrd32(c.push.vram + (at - c.push.va()));
+        hdr[n++ % 24] = uint64_t{(h >> 13 & 7)} << 16 | (h & 0x1ffc) | uint64_t{h >> 18 & 0x7ff} << 32;
+        i += 1 + (h >> 18 & 0x7ff);
+    }
+    for (uint32_t k = n > 24 ? n - 24 : 0; k < n; ++k) d.log("fifo:  count/subc/mthd ", hdr[k % 24]);
+}
+
+} // namespace
+
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     if (d.chan.lost) return false;
     if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_emit(d);
@@ -277,6 +305,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     d.log("fifo: timeout on seq ", seq, " reached ", m.rd(userd(d, kUserdRef)));
     d.log("fifo: gp get/put ", uint64_t{m.rd(userd(d, kUserdGpGet))} << 32 | m.rd(userd(d, kUserdGpPut)));
     d.log("fifo: pgraph status ", m.rd(0x400700), " trap/method ", m.rd(0x400704));
+    log_stuck_entry(d);
     accel_lost(d);
     return false;
 }
