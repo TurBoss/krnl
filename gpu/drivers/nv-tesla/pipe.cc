@@ -480,7 +480,7 @@ bool vertex_ok(const Device& d, const P::State& st, const Prog& vp, const P::Dra
     const uint32_t ib = st.ib.index_bytes;
     if (ib != 1 && ib != 2 && ib != 4) return no(d, "index size", ib);
     return (in_fb(d, st.ib.mem.vram, st.ib.mem.size) && (uint64_t{dr.first} + dr.count) * ib <= st.ib.mem.size &&
-            uint64_t{dr.count} * ib / 4 + 2 < kIbMaxWords) ||
+            uint64_t{dr.count} * ib / 4 + 2 <= kNiMaxWords) ||
            no(d, "index buffer range or count");
 }
 
@@ -1127,7 +1127,7 @@ void writes_wait(Device& d, uint64_t vram, uint64_t bytes) {
         if (a.write && overlaps(a.vram, a.bytes, vram, bytes)) wait_seq(d, a.seq);
 }
 
-// Index data straight from the buffer (nouveau_pushbuf_data): a long non-incrementing header, then an IB entry.
+// Index data straight from the buffer (nouveau_pushbuf_data): a long non-incrementing header, then IB entries.
 bool draw_indexed(Device& d, const P::State& st, uint32_t prim, uint32_t first, uint32_t count) {
     const uint32_t ib = st.ib.index_bytes;
     const uint64_t at = d.scanout_vram + st.ib.mem.vram;
@@ -1152,7 +1152,12 @@ bool draw_indexed(Device& d, const P::State& st, uint32_t prim, uint32_t first, 
         pb.word(0x00030000u | k3d << 13 | mthd); // NV50_FIFO_PKHDR_L: the count follows
         pb.word(words);
     }
-    if (!push_data(d, kVmBase + base + off, words)) return false;
+    // the long header's count spans IB entries (envytools dma-pusher: dma_state.mcnt carries over)
+    for (uint32_t done = 0; done < words;) {
+        const uint32_t n = words - done < kIbMaxWords - 1 ? words - done : kIbMaxWords - 1;
+        if (!push_data(d, kVmBase + base + off + uint64_t{done} * 4, n)) return false;
+        done += n;
+    }
     Pb pb(d, 4);
     if (!pb.ok()) return false;
     if (ib != 4) pb.mthd(k3d, setup_mthd, 0);
