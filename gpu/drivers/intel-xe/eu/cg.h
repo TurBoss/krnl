@@ -66,7 +66,7 @@ struct FsInput {
 
 struct Program {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
-    gpu::Vec<uint32_t> code;      // native instructions, little-endian dwords
+    gpu::Vec<uint32_t> code;      // native instructions, dwords in host order
     uint32_t simd16 = 0;          // FS: byte offset of the 16 pixel program in code, 0 without one
     uint32_t grf_start16 = 0;     // and its dispatch GRF start register
     uint32_t grf_start = 0;       // dispatch GRF start register (data after g0 / g1 / barycentrics)

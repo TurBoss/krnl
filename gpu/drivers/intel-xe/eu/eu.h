@@ -183,7 +183,7 @@ bool dst_grfs(const Inst& i, uint32_t& first, uint32_t& n, const Gen& g = gfx12(
 bool src_grfs(const Inst& i, uint32_t s, uint32_t& first, uint32_t& n, const Gen& g = gfx12());
 
 // Resolve structured flow control (IF/ELSE/ENDIF, DO/WHILE, BREAK/CONT, HALT) and labels, then encode the program.
-// Halted channels resume after the last HALT of the program. Output is little-endian 32-bit words ready to upload;
+// Halted channels resume after the last HALT of the program. Output is dwords in host order, converted at upload;
 // nullptr on success, otherwise the reason.
 const char* assemble(gpu::Vec<Inst>& prog, gpu::Vec<uint32_t>& out, const Gen& g = gfx12());
 
