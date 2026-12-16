@@ -23,7 +23,7 @@ inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u <
 
 inline constexpr uint64_t kLmemReserved = 1ull << 20; // legacy low memory (intel_region_lmem.c:156-166)
 inline constexpr uint32_t kGsmOffset = 8u << 20;      // GGTT PTEs at BAR0 + 8 MiB (intel_ggtt.c:1190)
-inline constexpr uint64_t kPage = 4096;
+inline constexpr uint64_t kPage = 4096, kBigPage = 2ull << 20; // PPGTT page sizes in use
 
 // 64-bit by 32-bit division without libgcc helpers on 32-bit targets.
 [[nodiscard]] inline uint64_t div64(uint64_t n, uint32_t d) { return abi::divmod_u64_u32(n, d); }

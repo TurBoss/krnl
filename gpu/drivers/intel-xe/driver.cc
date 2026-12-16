@@ -15,7 +15,7 @@ namespace {
 constexpr uint64_t kRegBytes = 16ull << 20;        // BAR0: registers [0, 8 MiB), GSM [8 MiB, 16 MiB)
 constexpr uint64_t kDriverLmem = 32ull << 20;      // CPU-visible LMEM kept for driver objects and page tables
 constexpr uint64_t kDriverGgtt = 16ull << 20;      // GGTT space kept for driver objects
-constexpr uint64_t kPoolAlign = 2ull << 20;
+constexpr uint64_t kPoolAlign = kBigPage;
 
 size_t put_dec(char* out, size_t p, uint64_t v) {
     char t[20];
