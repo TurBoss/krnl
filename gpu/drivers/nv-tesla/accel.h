@@ -114,8 +114,18 @@ struct ZSurf {
     uint8_t fmt = 0; // ZetaFmt
     uint64_t va = 0; // set: bound in place at this address (multisampled depth), no copy
 };
-enum ZetaFmt : uint8_t { kZetaFmtZ24S8, kZetaFmtZ32, kZetaFmtZ32S8 };
+enum ZetaFmt : uint8_t { kZetaFmtZ24S8, kZetaFmtZ32, kZetaFmtZ32S8, kZetaFmtNone = 0xff };
 inline uint32_t zeta_bpp(const ZSurf& z) { return z.fmt == kZetaFmtZ32S8 ? 8 : 4; }
+// Window of the zeta storage type of a ZetaFmt (vm.cc)
+inline uint64_t zeta_view(uint8_t fmt) { return fmt == kZetaFmtZ32 ? kVmZ32Base : fmt == kZetaFmtZ32S8 ? kVmZ32S8Base : kVmZetaBase; }
+// Mesa copies depth formats on M2MF: the 2D engine traps (PROP) in ZF32_X24S8 pages on the G86, Z24S8 copies on 2D
+inline bool zeta_m2mf(uint8_t fmt) { return fmt == kZetaFmtZ32 || fmt == kZetaFmtZ32S8; }
+// M2MF copy of lines x line_bytes between a block-linear surface (tile mode 0, width_bytes x height) at position
+// (x_bytes, y) and a pitch range (Mesa nv50_m2mf_transfer_rect)
+void m2mf_tiled(Pb& pb, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t x_bytes, uint32_t y, uint64_t lin,
+                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear);
+constexpr uint32_t kM2mfTiledLines = 2047;
+constexpr uint32_t m2mf_tiled_words(uint32_t lines) { return 11 + 13 * ((lines + kM2mfTiledLines - 1) / kM2mfTiledLines); }
 
 // Block-linear colour copy of a pitch render target: G80 disables zeta while the colour target is pitch
 // (measured on G86; Mesa nv50_validate_fb asserts no zeta with a linear target). Draws with depth render here;
@@ -147,7 +157,7 @@ struct TexMip {
     uint32_t w = 0, h = 0, d = 1, bpp = 0, levels = 0; // d: 3D slices of level 0
     uint32_t layers = 1;  // cube map faces, each with its own mip chain every layer_stride bytes
     uint64_t layer_stride = 0;
-    bool zeta = false;    // depth format: written and sampled through the zeta-kind window
+    uint8_t zeta = kZetaFmtNone; // depth format (ZetaFmt): written and sampled through its zeta-kind window
     uint64_t va = 0;      // set: sampled at this address (a multisampled image in its storage type's view)
     uint32_t blk = 1;     // texels per block side: 4 for BC formats, whose rows are rows of blocks of bpp bytes
     bool b128 = false;    // 16-byte texels of a native 3D texture: the BLOCKLINEAR_128 window
@@ -350,9 +360,9 @@ inline uint32_t raw_2d_fmt(uint32_t bpp) {
     return bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
 }
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta = false, uint32_t layers = 1, uint32_t blk = 1);
+                  uint64_t span, uint8_t zeta = kZetaFmtNone, uint32_t layers = 1, uint32_t blk = 1);
 inline uint64_t tex_mip_va(const TexMip& m) {
-    return m.va ? m.va : (m.zeta ? kVmZetaBase : m.b128 ? kVmColor128Base : kVmColorBase) + m.mem.vram;
+    return m.va ? m.va : (m.zeta != kZetaFmtNone ? zeta_view(m.zeta) : m.b128 ? kVmColor128Base : kVmColorBase) + m.mem.vram;
 }
 // Block-linear window of native 3D textures (pipe_tex_size) with texels of bpp bytes
 inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base : kVmColorBase; }

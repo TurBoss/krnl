@@ -308,6 +308,12 @@ uint64_t ms_vram(const Device& d, const P::Surface& s);
 
 // Pitch targets draw in place, or into a copy (acquire) whose raw 4-byte texels hold pixels of up to 8 bytes: the
 // block-linear layout counts bytes. 16-byte ones draw in place only, as they trap in the BLOCKLINEAR view of a
+// Zeta format of a depth format, kZetaFmtNone for others
+uint8_t zeta_fmt(PipeFmt f) {
+    return f == PipeFmt::kZ24UnormS8Uint ? kZetaFmtZ24S8 : f == PipeFmt::kZ32Float ? kZetaFmtZ32 :
+           f == PipeFmt::kZ32FloatS8X24Uint ? kZetaFmtZ32S8 : kZetaFmtNone;
+}
+
 // copy (measured on G86). Native 3D slices are drawn in place, 16-byte ones through the BLOCKLINEAR_128 window.
 bool colour_ok(const Device& d, const P::Surface& s) {
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
@@ -662,7 +668,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     if (st.zs.valid() && ms.mode) {
         const P::Surface& zs = st.zs;
         ZSurf& z = t.msz;
-        z.fmt = zs.fmt == PipeFmt::kZ32Float ? kZetaFmtZ32 : zs.fmt == PipeFmt::kZ32FloatS8X24Uint ? kZetaFmtZ32S8 : kZetaFmtZ24S8;
+        z.fmt = zeta_fmt(zs.fmt);
         z.vram = ms_vram(d, zs);
         z.va = ms_va(d, zs);
         if (!z.va) return no(d, "multisampled depth view");
@@ -672,7 +678,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         t.z = &z, t.w = zs.width, t.h = zs.height;
     } else if (st.zs.valid()) {
         const P::Surface& zs = st.zs;
-        const uint8_t zf = zs.fmt == PipeFmt::kZ32Float ? kZetaFmtZ32 : zs.fmt == PipeFmt::kZ32FloatS8X24Uint ? kZetaFmtZ32S8 : kZetaFmtZ24S8;
+        const uint8_t zf = zeta_fmt(zs.fmt);
         if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / P::fmt_info(zs.fmt).bytes, zs.height, fill_z, zf)))
             return false;
         t.w = zs.width, t.h = zs.height;
@@ -1185,7 +1191,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
                                                              tex_slices(t, last) * tex_layers(t);
         const TexMip* m =
             mip_chain(d, lvl, levels, mip(t.width, level), mip(t.height, level), tex_slices(t, level), bytes, span,
-                      t.fmt == PipeFmt::kZ24UnormS8Uint, tex_layers(t), P::fmt_info(t.fmt).compressed ? 4u : 1u);
+                      zeta_fmt(t.fmt), tex_layers(t), P::fmt_info(t.fmt).compressed ? 4u : 1u);
         if (!m) return false;
         make_tic_chain(d, t, *m, w);
     } else {

@@ -595,9 +595,8 @@ void zeta_bind(Pb& pb, const ZSurf* z) {
         pb.mthd(k3d, mZetaEnable, 0);
         return;
     }
-    constexpr uint64_t kView[] = {kVmZetaBase, kVmZ32Base, kVmZ32S8Base};
     constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
-    const uint64_t va = z->va ? z->va : kView[z->fmt] + z->vram;
+    const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
     pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, 0); // tile mode 0: one GOB per block
     pb.mthd(k3d, mZetaEnable, 1);
     pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, 1u << 16 | 1);
@@ -836,16 +835,20 @@ uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 // colour, 8-byte depth as two texels); the storage type of the zeta view keeps the layout the 3D engine expects.
 uint32_t texels(const ZSurf& z, uint32_t px) { return px * zeta_bpp(z) / 4; }
 Surf2d bo_of(const ZSurf& z) { return {kVmBase + z.key, z.pitch_px * zeta_bpp(z), texels(z, z.pitch_px), z.height, false}; }
-Surf2d zeta_of(const ZSurf& z) {
-    constexpr uint64_t kView[] = {kVmZetaBase, kVmZ32Base, kVmZ32S8Base};
-    return {kView[z.fmt] + z.vram, 0, texels(z, z.width_al), z.height_al, true};
-}
+Surf2d zeta_of(const ZSurf& z) { return {zeta_view(z.fmt) + z.vram, 0, texels(z, z.width_al), z.height_al, true}; }
 
 // Copies between the depth BO and its zeta copy. 2D pitch surfaces need 64-byte pitches and 256-byte bases
 // (DATA_ERROR otherwise, Mesa nv50 aligns linear pitches to 64): other BOs copy row by row, each row as a
 // one-row surface at the 256-byte boundary below it.
 bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
     const Surf2d bo = bo_of(z), zeta = zeta_of(z);
+    if (zeta_m2mf(z.fmt)) {
+        const uint32_t bpp = zeta_bpp(z);
+        Pb pb(d, m2mf_tiled_words(z.height));
+        if (!pb.ok()) return false;
+        m2mf_tiled(pb, zeta.va, z.width_al * bpp, z.height_al, 0, 0, bo.va, bo.pitch, z.pitch_px * bpp, z.height, to_bo);
+        return true;
+    }
     if (!(bo.pitch & 63) && !(z.key & 0xff)) {
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
@@ -1869,6 +1872,23 @@ bool self_test(Device& d) {
 
 } // namespace
 
+void m2mf_tiled(Pb& pb, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t x_bytes, uint32_t y, uint64_t lin,
+                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear) {
+    const uint32_t tiled = to_linear ? 0x0200 : 0x021c, linear = to_linear ? 0x021c : 0x0200; // LINEAR_IN / OUT
+    pb.mthd(kM2mf, tiled, 0, 0, width_bytes, height, 1, 0); // tile mode 0, one slice at z 0
+    pb.mthd(kM2mf, linear, 1);
+    pb.mthd(kM2mf, to_linear ? 0x0318 : 0x0314, pitch); // PITCH_OUT / PITCH_IN
+    for (uint32_t done = 0; done < lines;) {
+        const uint32_t n = lines - done < kM2mfTiledLines ? lines - done : kM2mfTiledLines;
+        const uint64_t l = lin + uint64_t{done} * pitch, si = to_linear ? blk : l, di = to_linear ? l : blk;
+        pb.mthd(kM2mf, 0x0238, hi(si), hi(di)); // OFFSET_IN_HIGH, OFFSET_OUT_HIGH
+        pb.mthd(kM2mf, 0x030c, lo(si), lo(di)); // OFFSET_IN, OFFSET_OUT
+        pb.mthd(kM2mf, to_linear ? 0x0218 : 0x0234, (y + done) << 16 | x_bytes); // TILING_POSITION_IN / OUT
+        pb.mthd(kM2mf, 0x031c, line_bytes, n, (1 << 8) | 1, 0); // LINE_LENGTH_IN, LINE_COUNT, FORMAT, BUFFER_NOTIFY
+        done += n;
+    }
+}
+
 // Block-linear level l of a TexMip copy: rows of 64-byte GOB width, 4-row GOB height (Mesa tile mode 0). BC
 // levels count rows and columns of 4x4 blocks (Mesa nv50_miptree_init_layout_tiled, util_format_get_nblocks).
 uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l, uint32_t blk) {
@@ -1883,7 +1903,7 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l, uint3
 // Layers (cube map faces) each hold their own chain, layer_stride apart: the chain size aligned to the
 // tile size of level 0 (Mesa nv50_miptree_init_layout_tiled, 64x4 bytes for tile mode 0).
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta, uint32_t layers, uint32_t blk) {
+                  uint64_t span, uint8_t zeta, uint32_t layers, uint32_t blk) {
     Accel& a = *d.accel;
     // BC blocks and wide texels are copied as the 4-byte texels of their bytes: the layout counts bytes, the copy
     // stays exact and needs no 2D float format (16-byte RGBA32_FLOAT copies trap DATA_ERROR on the G86)
@@ -1920,6 +1940,12 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
             for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l, blk)) {
                 const uint64_t base = lvl[l] + (uint64_t{f} * mip(depth, l) + z) * pitch * lh;
                 const Surf2d dst{tex_mip_va(*m) + off, 0, lw, lh, true, fmt};
+                if (zeta_m2mf(zeta)) {
+                    Pb pb(d, m2mf_tiled_words(lh));
+                    if (!pb.ok()) return nullptr;
+                    m2mf_tiled(pb, dst.va, pitch, lh, 0, 0, kVmBase + base, pitch, pitch, lh, false);
+                    continue;
+                }
                 if (!(pitch & 63) && !(base & 0xff)) {
                     Pb pb(d, kCopyWords);
                     if (!pb.ok()) return nullptr;
