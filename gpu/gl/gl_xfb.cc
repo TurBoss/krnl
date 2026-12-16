@@ -17,6 +17,7 @@ uint32_t* query_slot(GLenum target) {
 }
 
 uint64_t xfb_count(GLenum target) {
+    glsl_imm_flush(); // counted when drawn
     const GlXfb& x = ctx().xfb;
     return target == GL_PRIMITIVES_GENERATED ? x.generated : x.written;
 }
@@ -114,7 +115,7 @@ void glBeginTransformFeedback(GLenum mode) {
     if (g.xfb.active || !n) return set_err(GL_INVALID_OPERATION);
     for (uint32_t i = 0; i < n; ++i)
         if (!find_buf(g, g.xfb.bind[i].buf)) return set_err(GL_INVALID_OPERATION);
-    flush_tris(); // earlier primitives are not recorded
+    glsl_imm_flush(), flush_tris(); // earlier primitives are not recorded
     g.xfb.active = true, g.xfb.mode = mode, g.xfb.verts = 0u;
 }
 
@@ -122,7 +123,7 @@ void glEndTransformFeedback() {
     if (gl_compile([] { glEndTransformFeedback(); })) return;
     GlContext& g = ctx();
     if (!g.xfb.active) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
+    glsl_imm_flush(), flush_tris();
     g.xfb.active = false;
 }
 

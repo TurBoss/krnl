@@ -148,6 +148,17 @@ extern "C" int main(int, char**) {
         for (int i = 0; i < 100; ++i, ++k) glBlendFunc(k & 1u ? GL_ONE : GL_SRC_ALPHA, k & 2u ? GL_ZERO : GL_ONE), quad(10, 10, 8);
     });
     glDisable(GL_BLEND);
+    // Float images: definition without data, and reads of the whole image
+    if (auto* f = static_cast<GLfloat*>(malloc(1024u * 1024u * 16u))) {
+        const auto define = [&](GLenum fmt, int n) { glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(fmt), n, n, 0, GL_RGBA, GL_FLOAT, nullptr); };
+        bench("define RGBA32F 1024x1024", 1, [&] { define(GL_RGBA32F, 1024), glFinish(); });
+        bench("get RGBA32F 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, f); });
+        define(GL_RGBA16F, 1024);
+        bench("get RGBA16F 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, f); });
+        define(GL_RGBA8, 1024);
+        bench("get RGBA8 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, f); });
+        free(f);
+    }
     if (const GLenum e = glGetError()) printf("[glbench] GL error %x\n", e);
     free(px);
     close(g_clock);

@@ -1183,11 +1183,16 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
     }
     const GLenum base = t.base_fmt;
     const uint32_t words = fmt_words(fmt);
+    const PxRow direct = depth ? PxRow::kNone : px_row_kind(fmt, base, format, type);
     RectReader rd(src, src_level, 0u, 0u, w, h, words);
     for (ReadTile tile; rd.next(tile);)
         for (uint32_t r = 0; r < tile.h; ++r) {
             const uint32_t* row = tile.row(r);
             uint8_t* o = dst + (g.pack_skip_rows + tile.y + r) * stride + (g.pack_skip_px + tile.x) * bpp;
+            if (direct != PxRow::kNone) {
+                px_row(direct, o, row, tile.w, format, base == GL_RGBA);
+                continue;
+            }
             for (uint32_t c = 0; c < tile.w; ++c, o += bpp) {
                 if (depth) pack_ds_texel(ds_load(fmt, row + size_t{c} * words), format, type, o);
                 else pack_tex_texel(base, fmt, row + size_t{c} * words, format, type, o);

@@ -6243,6 +6243,19 @@ void read_row(uint8_t* d, const uint32_t* s, uint32_t n, bool bgr, bool has_alph
 
 } // namespace
 
+PxRow glint::px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum type) {
+    if (!px_plain()) return PxRow::kNone;
+    if (raw_fmt(fmt) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) &&
+        (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR))
+        return PxRow::kBytes;
+    return fmt == abi::PipeFmt::kR32G32B32A32Float && type == GL_FLOAT && base == GL_RGBA && format == GL_RGBA ? PxRow::kFloats : PxRow::kNone;
+}
+
+void glint::px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha) {
+    if (kind == PxRow::kFloats) __builtin_memcpy(d, s, size_t{n} * 16u);
+    else read_row(d, s, n, format == GL_BGRA || format == GL_BGR, has_alpha, format == GL_RGBA || format == GL_BGRA);
+}
+
 void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels) {
     GlContext& g = ctx();
     // Argument errors of GL 2.1 section 4.3.2
@@ -6278,11 +6291,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const uint32_t target = (depth || stencil) ? zs : (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = fb_read_alpha(g);
     const GLenum base = g.read_fbo ? g.rfb.color_base : GL_RGBA;
-    // 8-bit RGB(A)/BGR(A) without pixel transfer operations takes the bytes as they are
     const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
-    const bool ident = raw_fmt(zf) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) && px_plain();
-    const bool fast = ident && (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR);
-    const bool fast_bgr = format == GL_BGRA || format == GL_BGR;
     // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched
     // Clip [x, x+width) x [y, y+height) against the framebuffer: the window of the default one
     const int32_t lim_w = static_cast<int32_t>(g.read_fbo ? fb_w : g.win_w);
@@ -6299,6 +6308,8 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const auto vram_y = static_cast<uint32_t>(static_cast<int32_t>(fb_h) - cy1);
     const uint32_t words = fmt_words(zf);
     const bool clamp = read_clamp(g);
+    PxRow direct = depth || stencil ? PxRow::kNone : px_row_kind(zf, base, format, type);
+    if (clamp && direct == PxRow::kFloats) direct = PxRow::kNone;
     RectReader rd(target, 0u, static_cast<uint32_t>(cx0), vram_y, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h),
                   words);
     for (ReadTile tile; rd.next(tile);) {
@@ -6307,8 +6318,8 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
             uint8_t* drow = dst + (gl_row + g.pack_skip_rows) * pack_stride +
                             (static_cast<size_t>(r_off_x) + tile.x + g.pack_skip_px) * bpp;
             const uint32_t* srow = tile.row(r);
-            if (fast) {
-                read_row(drow, srow, tile.w, fast_bgr, has_alpha, bpp == 4u);
+            if (direct != PxRow::kNone) {
+                px_row(direct, drow, srow, tile.w, format, has_alpha);
                 continue;
             }
             for (uint32_t c = 0; c < tile.w; ++c) {
