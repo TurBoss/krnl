@@ -145,13 +145,17 @@ The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs ever
 - Copy `BOOTX64.EFI` to `EFI/BOOT/` on a FAT32 USB stick, hold Option at power-on and choose "EFI Boot".
 - Firmware without GOP offers the older UGA protocol, which does not tell where the framebuffer is. The loader paints a
   few pixels, finds them in the prefetchable BARs of the display devices and measures the pitch the same way
-  (`hal/x86_64/efi/uga.h`). `fb=uga` on the command line skips GOP. Not tested on a Mac yet.
+  (`hal/x86_64/efi/uga.h`). `fb=uga` on the command line skips GOP. The boot log names the source:
+  `[hal] gop framebuffer at ...`. UGA detection has not run on a Mac yet.
+- MacBook Air 2011 (Core i7-2677M, HD 3000 `8086:0116`): its firmware offers GOP. Netboot over the Thunderbolt adapter,
+  `intel-gen6` 2D and the USB keyboard service work. Build with `GUI=1` for a terminal on the panel; `INTERACTIVE=1` alone
+  starts neither `hid-srv` nor `term`. `2dsuite` needs the screen for itself: with `term` running its screen checks fail.
 
 ### Broadcom Ethernet (`tg3`)
 
 - `net/drivers/tg3` drives the BCM57765 and BCM57766 chips: Apple's Thunderbolt to Gigabit Ethernet adapter (BCM57762,
-  `14e4:1682`) and the Ethernet port of many Intel Macs (`14e4:16b4`, `14e4:1686`). QEMU has no model of them and the
-  driver has not run on hardware yet.
+  `14e4:1682`) and the Ethernet port of many Intel Macs (`14e4:16b4`, `14e4:1686`). QEMU has no model of them.
+  The adapter runs at 1 GBit/s on a MacBook Air 2011.
 - There is no Thunderbolt driver: the firmware has to set up the PCIe tunnel, so plug the adapter in before power-on.
   `lspci` then shows it behind several bridges.
 - The stack polls the link twice a second; that poll also sets the MAC to the negotiated speed, duplex mode and flow
