@@ -138,7 +138,7 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 | 2dsuite | 2195 passed, nothing on the CPU (`draw_sw=0`) |
 | glsuite, gltest | 101 and 30 passed, no draw or blit on the CPU (`pipe_sw=0`) |
 | vksuite | 1336 checks, 0 failures, 59 dispatches on the GPU (`cs_sw=0`) |
-| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102), commit 578782e3 | 1886 pass, 208 skip, 4 warn, 4 fail: `large-float-texture` |
+| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102), commit b753d612 with RC6 | 1887 pass, 207 skip, 4 warn, 4 fail: `large-float-texture` |
 | piglit, depth and stencil blits, copies and mipmaps (221), commit a72d48fa | 189 pass, 32 skip, no blit on the CPU |
 | piglit, viewport, scissor, clip, line and 3D texture tests (293), older | 252 pass, 37 skip, 4 fail |
 
@@ -252,3 +252,7 @@ A `gpu-srv` that crashes or is killed leaves its engines running, and those of S
 bit: with the bit cleared, the memory a long draw wrote to still changed in all of 100 samples. Such writes once hit a page table.
 So the kernel keeps the DMA memory of the driver (`kDevMapPciDmaKeep`, see device-model.md) until the next one has stopped the
 engines and the planes show the firmware's framebuffer again.
+
+Measured on the Surface Pro 3 (9ef52ac5) with a `gpu-srv` that ends at once, under a draw of 30 s: the kernel kept 251284 KiB
+and nothing was written into 7.6 GB of other memory, which test processes held and watched for 40 s. The next `gpu-srv`, started at
+once, met a busy render engine, reset it and released the memory. Two crashes in a row left as much free memory as before.
