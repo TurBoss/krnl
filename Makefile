@@ -1464,6 +1464,9 @@ $(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc $(VK_HDRS) $(USER_VK_LIB) user/commo
 	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Igpu -c user/vkdemo/main.cc -o $(USER_DIR)/vkdemo.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vkdemo.o $(USER_VK_LIB) $(USER_LIB)
 
+# Vulkan conformance suite: built with the system, deployed over NFS (not in the initrd)
+all: $(USER_DIR)/vksuite.elf
+
 $(USER_DIR)/vksuite.elf: user/vksuite/main.cc user/vksuite/shaders.h $(VK_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Iuser/vksuite -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
@@ -1513,7 +1516,7 @@ deploy-nfs: all
 	@if [ -f $(BUILD_DIR)/krnl.bzImage ]; then cp $(BUILD_DIR)/krnl.bzImage $(NFS_DIR)/$(ARCH)/krnl.bzImage; fi
 	@if [ -f $(BUILD_DIR)/krnl64.elf ]; then cp $(BUILD_DIR)/krnl64.elf $(NFS_DIR)/$(ARCH)/krnl64.elf; fi
 	@if [ -f $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI ]; then cp $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI $(NFS_DIR)/$(ARCH)/BOOTX64.EFI; fi
-	@for f in gpu-srv term gltest tri3d; do \
+	@for f in gpu-srv term gltest tri3d vksuite; do \
 		if [ -f $(USER_DIR)/$$f.elf ]; then cp $(USER_DIR)/$$f.elf $(NFS_DIR)/$(ARCH)/bin/$$f; fi; \
 	done
 	@for f in $(EXT2_BIN_ELFS); do \
