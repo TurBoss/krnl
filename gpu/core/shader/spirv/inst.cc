@@ -282,6 +282,11 @@ bool Front::emit_inst(const In& in) {
         if (op != OpVariable && op != OpUndef && !ty(in[1])) return false;
     }
     if (m_.stage == Stage::kCompute && (op == OpImageRead || op == OpImageWrite)) return image_cs(in);
+    if (m_.stage == Stage::kCompute && op == OpImageQuerySize && in.wc >= 4) {
+        const Id& ii = id(in[3]);
+        const Type* it = ok() && ii.kind == kIdRes ? ty(res_[ii.a].itype) : nullptr;
+        if (it && it->kind == kTImage && it->sampled == 2) return image_size_cs(in);
+    }
     switch (op) {
     case OpUndef: return define_const(in);
     case OpVariable: return define_var(in, true);

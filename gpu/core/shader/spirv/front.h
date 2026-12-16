@@ -286,6 +286,7 @@ public:
     bool barrier(const In& in);
     bool texel_ptr(const In& in);
     bool image_cs(const In& in);
+    bool image_size_cs(const In& in);
     bool compute_modes();
     bool assign_compute();
     bool compute_input(uint32_t builtin, Sem& sem);
