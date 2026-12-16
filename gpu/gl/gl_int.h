@@ -1501,6 +1501,7 @@ const char* extension_name(uint32_t i); // null past the last one
 bool gl30(); // the device has everything OpenGL 3.0 requires
 bool gl31(); // and OpenGL 3.1
 bool gl32(); // and OpenGL 3.2
+bool gl33(); // and OpenGL 3.3
 uint32_t max_cube_size(); // 0 without cube maps
 uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB
@@ -1708,6 +1709,7 @@ inline uint32_t int_bits(float f) {
 uint32_t glsl_max_version(); // highest #version accepted
 GLint glsl_texel_offset_limit(GLenum pname);
 bool integer_ok();                // GL_EXT_texture_integer
+bool rgb10_a2ui_ok();             // GL_ARB_texture_rgb10_a2ui
 abi::PipeFmt int_fmt(GLenum ifmt); // storage, kNone unless an integer internal format
 GLenum int_base(GLenum ifmt);      // base format, GL_NONE unless an integer internal format
 GLenum plain_format(GLenum format); // pixel format without _INTEGER

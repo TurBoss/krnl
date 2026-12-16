@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui };
 
 struct Ext {
     const char* name;
@@ -31,6 +31,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_mirrored_repeat", kNone, true},
     {"GL_ARB_texture_compression_rgtc", kRgtc},
     {"GL_ARB_texture_rg", kNone},
+    {"GL_ARB_texture_rgb10_a2ui", kRgb10Ui},
     {"GL_ARB_texture_multisample", kTexMs},
     {"GL_ARB_texture_cube_map_array", kCubeArray},
     {"GL_ARB_texture_gather", kGather},
@@ -163,6 +164,7 @@ bool has(Need n) {
     case kTexMs: return tex_ms_ok();
     case kGather: return gather_ok();
     case kCubeArray: return cube_array_ok();
+    case kRgb10Ui: return rgb10_a2ui_ok();
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;
@@ -206,6 +208,9 @@ bool gl31() {
 bool gl32() {
     return gl31() && gs_ok() && fbo_direct(ctx()) && has(kDepthClamp) && has(kTexMs) && has(Need::kCubeFaces) && glsl_max_version() >= 150u;
 }
+
+// Sampler objects, texture swizzles and the packed vertex formats come with every pipe
+bool gl33() { return gl32() && has(kDualSrc) && has(kRgb10Ui) && has(kTimer) && has(kQuery) && glsl_max_version() >= 330u; }
 
 const char* extension_string() {
     DynArray<char>& s = ctx().extensions;

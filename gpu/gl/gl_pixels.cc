@@ -601,7 +601,7 @@ bool fmt_wide(abi::PipeFmt f) {
 
 void color_fmt_bits(abi::PipeFmt f, GLint bits[4]) {
     const bool r11 = f == abi::PipeFmt::kR11G11B10Float;
-    const bool rgb10 = f == abi::PipeFmt::kR10G10B10A2Unorm;
+    const bool rgb10 = f == abi::PipeFmt::kR10G10B10A2Unorm || f == abi::PipeFmt::kR10G10B10A2Uint;
     const GLint n = r11 ? 11 : rgb10 ? 10 : f == abi::PipeFmt::kR9G9B9E5Float ? 9 : static_cast<GLint>(fmt_words(f) * 8u);
     bits[0] = bits[1] = bits[2] = bits[3] = n;
     if (r11) bits[2] = 10;
