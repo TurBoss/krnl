@@ -289,14 +289,18 @@ bool pitch_surf_ok(const Device& d, const P::Surface& s) {
 bool pitch_aligned(const Device& d, const P::Surface& s) { return !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff); }
 uint64_t native_slice_va(const Device& d, const P::Surface& s);
 
-// Pitch targets of 4-byte formats: the colour copies hold raw texels of 4 bytes. Other pitches draw into a copy
-// (acquire). Native 3D slices are drawn in place up to 8-byte texels: the ROP traps on 16-byte formats in the
-// BLOCKLINEAR view (measured on G86; envytools g80-surface: they need storage type 0x74 BLOCKLINEAR_128).
+// Pitch targets of 4-byte formats may draw through the colour copies, which hold raw texels of 4 bytes (unaligned
+// pitches, depth). Other texel sizes draw into the pitch surface only (acquire). Native 3D slices are drawn in place
+// up to 8-byte texels: the ROP traps on 16-byte formats in the BLOCKLINEAR view (measured on G86; envytools
+// g80-surface: they need storage type 0x74 BLOCKLINEAR_128).
 bool colour_ok(const Device& d, const P::Surface& s) {
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
-    if (!nv::g80::rt_fmt(s.fmt) || (s.pitch ? bytes != 4 : bytes > 8)) return no(d, "colour target format", ev(s.fmt));
+    if (!nv::g80::rt_fmt(s.fmt) || (!s.pitch && bytes > 8)) return no(d, "colour target format", ev(s.fmt));
     if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
-    return pitch_surf_ok(d, s) || no(d, "colour target pitch");
+    if (bytes == 4) return pitch_surf_ok(d, s) || no(d, "colour target pitch");
+    return (in_fb(d, s.mem.vram, s.mem.size) && s.width && s.height && s.width <= 8192 && s.height <= 8192 &&
+            !(s.pitch % bytes) && s.pitch / bytes >= s.width && uint64_t{s.pitch} * s.height <= s.mem.size) ||
+           no(d, "colour target pitch");
 }
 
 // ---- native 3D layout (pipe_tex_size): the levels of a TexMip copy (mip_chain) in the texture's own storage, so
@@ -337,10 +341,16 @@ bool zs_ok(const Device& d, const P::Surface& s) {
 // Unbound (kPipeNone) colour targets become null render targets; bound ones may not share memory.
 bool targets_ok(const Device& d, const P::State& st) {
     if (st.ncolor > P::kMaxTargets) return no(d, "colour targets", st.ncolor);
+    bool wide = false, block = st.zs.valid() || st.count_samples;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) continue;
         if (!colour_ok(d, s)) return false;
+        if (s.pitch && P::fmt_info(s.fmt).bytes != 4) {
+            if (!pitch_aligned(d, s)) return no(d, "colour target pitch or alignment of wide texels");
+            wide = true;
+        }
+        block |= !s.pitch;
         for (uint32_t j = 0; j < i; ++j) {
             const P::Surface& o = st.color[j];
             if (!o.valid()) continue;
@@ -350,6 +360,8 @@ bool targets_ok(const Device& d, const P::State& st) {
                 return no(d, "overlapping colour targets");
         }
     }
+    // wide pitch targets have no block-linear copies, which depth and native slices need
+    if (wide && block) return no(d, "wide pitch colour target with depth or block-linear targets");
     return !st.zs.valid() || zs_ok(d, st.zs);
 }
 
@@ -515,6 +527,7 @@ struct Rt {
     uint64_t blk = 0;   // block-linear colour target VA of a native 3D slice (pitch holds its width)
     uint32_t pitch = 0; // bytes
     uint32_t rt_fmt = 0, h = 0;
+    bool wide = false; // texels other than 4 bytes: drawn only in the pitch surface
 };
 
 struct Targets {
@@ -551,6 +564,11 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
             continue;
         }
         r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch, r.has_col = true;
+        r.wide = P::fmt_info(s.fmt).bytes != 4;
+        if (r.wide) {
+            if (!pitch_aligned(d, s)) return no(d, "colour target pitch or alignment of wide texels");
+            continue;
+        }
         const CSurf* cs = csurf_find(a, r.col, s.pitch / 4);
         t.block |= (cs && (cs->active || cs->clean)) || !pitch_aligned(d, s);
     }
@@ -565,6 +583,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     for (uint32_t i = 0; i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.has_col) continue;
+        if (r.wide) return no(d, "block-linear copy of a wide colour target");
         const uint32_t px = r.pitch / 4;
         const CSurf* cs = csurf_find(a, r.col, px);
         if (cs && !cs->active && !cs->clean) cs = nullptr;
