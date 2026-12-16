@@ -54,6 +54,7 @@ const char* tex_target_name(TexTarget t) {
         case TexTarget::kShadow2DArray: return "SHADOW2D_ARRAY";
         case TexTarget::kShadowRect:    return "SHADOWRECT";
         case TexTarget::kShadow1DArray: return "SHADOW1D_ARRAY";
+        case TexTarget::kShadowCubeArray: return "SHADOWCUBEARRAY";
         default:                        return "2D";
     }
 }
@@ -414,7 +415,10 @@ bool compile_ir_to_tgsi(const gpu::shader::Module& m, gpu::Vec<char>& out) {
                 e.str(", ");
                 emit_src(e, m, in.src[0], sv_map.data(), fface_temp, true);
                 e.str(", ");
-                emit_src(e, m, in.src[1], sv_map.data(), fface_temp, false);
+                if (in.target == TexTarget::kShadowCubeArray) // the reference takes the component operand's place
+                    emit_src(e, m, in.src[1], sv_map.data(), fface_temp, true, swz_rep(swz_comp(in.src[1].swizzle, 1)));
+                else
+                    emit_src(e, m, in.src[1], sv_map.data(), fface_temp, false);
                 e.str(", SAMP["); e.u32(in.unit); e.str("], "); e.str(tname); e.nl();
             } else if (in.op == Op::kTex || in.op == Op::kTxp || in.op == Op::kLodq) {
                 if (in.src[0].rel != kNoRel) emit_rel_addr(e, in.src[0].rel, in.src[0].rel_comp);
@@ -425,8 +429,8 @@ bool compile_ir_to_tgsi(const gpu::shader::Module& m, gpu::Vec<char>& out) {
                 e.str(", SAMP["); e.u32(in.unit); e.str("], "); e.str(tname); e.nl();
             } else if ((in.op == Op::kTxb || in.op == Op::kTxl) &&
                        (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCube ||
-                        in.target == TexTarget::kShadow2DArray)) {
-                // four coordinate components: TXB2 / TXL2 with bias / lod in src1.x
+                        in.target == TexTarget::kShadow2DArray || in.target == TexTarget::kShadowCubeArray)) {
+                // four coordinate components: TXB2 / TXL2 with bias / lod in src1.x (shadow cube array reference in .y)
                 if (in.src[1].rel != kNoRel && in.src[0].rel != kNoRel) return false; // one address register
                 if (in.src[0].rel != kNoRel) emit_rel_addr(e, in.src[0].rel, in.src[0].rel_comp);
                 else if (in.src[1].rel != kNoRel) emit_rel_addr(e, in.src[1].rel, in.src[1].rel_comp);
@@ -435,7 +439,8 @@ bool compile_ir_to_tgsi(const gpu::shader::Module& m, gpu::Vec<char>& out) {
                 e.str(", ");
                 emit_src(e, m, in.src[0], sv_map.data(), fface_temp, true);
                 e.str(", ");
-                emit_src(e, m, in.src[1], sv_map.data(), fface_temp, true, swz_rep(swz_comp(in.src[1].swizzle, 0)));
+                if (in.target == TexTarget::kShadowCubeArray) emit_src(e, m, in.src[1], sv_map.data(), fface_temp, true);
+                else emit_src(e, m, in.src[1], sv_map.data(), fface_temp, true, swz_rep(swz_comp(in.src[1].swizzle, 0)));
                 e.str(", SAMP["); e.u32(in.unit); e.str("], "); e.str(tname); e.nl();
             } else if (in.op == Op::kTxb || in.op == Op::kTxl || in.op == Op::kTxf) {
                 // Pack coords (.xyz) + bias/lod (.w) into scr_temp

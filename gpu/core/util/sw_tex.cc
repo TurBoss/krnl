@@ -21,7 +21,7 @@ using shader::interp::kLanes;
 using shader::interp::Reg;
 using shader::interp::TexReq;
 
-constexpr uint8_t kNo = 0xff;
+constexpr uint8_t kNo = 0xff, kRefS1 = 0xfe; // kRefS1: the reference is s1.y (kShadowCubeArray)
 constexpr uint32_t kMaxExtent = 1u << 16;
 
 uint32_t mip(uint32_t v, uint32_t l) { return l < 32 && (v >> l) ? v >> l : 1; }
@@ -48,6 +48,7 @@ Target target_info(TexTarget t) {
     case TexTarget::kShadow2DArray: return {2, 2, 3, false, false};
     case TexTarget::kShadow1DArray: return {1, 1, 2, false, false};
     case TexTarget::kShadowRect: return {2, kNo, 2, false, true};
+    case TexTarget::kShadowCubeArray: return {3, 3, kRefS1, true, false};
     }
     return {2, kNo, kNo, false, false};
 }
@@ -458,7 +459,7 @@ void tex_size(const TexUnit& u, const Target& ti, TexTarget tt, const TexReq& q)
             if (tt == TexTarget::k1DArray || tt == TexTarget::kShadow1DArray) r[1] = lv.d;
             else if (ti.dims >= 2 || ti.cube) r[1] = lv.h;
             if (tt == TexTarget::k3D || tt == TexTarget::k2DArray || tt == TexTarget::kShadow2DArray) r[2] = lv.d;
-            else if (tt == TexTarget::kCubeArray) r[2] = lv.d / 6;
+            else if (tt == TexTarget::kCubeArray || tt == TexTarget::kShadowCubeArray) r[2] = lv.d / 6;
         }
         for (int k = 0; k < 4; ++k) o.v[k][l] = r[k];
     }
@@ -544,7 +545,7 @@ void tex_sample(void* stage, const TexReq& q) {
     for (uint32_t l = 0; l < kLanes; ++l) {
         const float qd = q.op == Op::kTxp ? f(s0.v[3][l]) : 1.0f;
         for (uint32_t k = 0; k < 3; ++k) c[l][k] = k < ti.dims ? f(s0.v[k][l]) / qd : 0.0f;
-        ref[l] = ti.ref != kNo ? f(s0.v[ti.ref][l]) / (ti.ref == 3 ? 1.0f : qd) : 0.0f;
+        ref[l] = ti.ref == kRefS1 ? f(q.src[1]->v[1][l]) : ti.ref != kNo ? f(s0.v[ti.ref][l]) / (ti.ref == 3 ? 1.0f : qd) : 0.0f;
         if (u.compare && pipe::fmt_info(u.tex.fmt).kind == pipe::kDepth && u.tex.fmt != PipeFmt::kZ32Float &&
             u.tex.fmt != PipeFmt::kZ32FloatS8X24Uint)
             ref[l] = fm::clamp(ref[l], 0.0f, 1.0f);

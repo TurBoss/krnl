@@ -267,10 +267,12 @@ struct Lower {
         return r;
     }
     static bool rect(TexTarget t) { return t == TexTarget::kRect || t == TexTarget::kShadowRect; }
-    bool cube(TexTarget t) { return t == TexTarget::kCube || t == TexTarget::kCubeArray || t == TexTarget::kShadowCube; }
+    bool cube(TexTarget t) {
+        return t == TexTarget::kCube || t == TexTarget::kCubeArray || t == TexTarget::kShadowCube || t == TexTarget::kShadowCubeArray;
+    }
     bool shadow(TexTarget t) {
         return t == TexTarget::kShadow1D || t == TexTarget::kShadow2D || t == TexTarget::kShadowCube || t == TexTarget::kShadow2DArray ||
-               t == TexTarget::kShadowRect || t == TexTarget::kShadow1DArray;
+               t == TexTarget::kShadowRect || t == TexTarget::kShadow1DArray || t == TexTarget::kShadowCubeArray;
     }
 
     const uint8_t* gunit;
@@ -286,6 +288,10 @@ struct Lower {
         if (!r) c0 = op2(Op::kMul, 3, rsrc(c0), rsrc(inv)), c1 = op2(Op::kMul, 3, rsrc(c1), rsrc(inv));
         static constexpr uint8_t kDi[4] = {0, 1, 1, 0}, kDj[4] = {1, 1, 0, 0};
         const uint8_t comp = shadow(i.target) ? 0 : static_cast<uint8_t>(m.imm[i.src[1].index * 4 + swz_comp(i.src[1].swizzle, 0)] & 3);
+        // shadow cube arrays sample with TXB: zero bias, the reference stays in .y
+        const bool scube = i.target == TexTarget::kShadowCubeArray;
+        uint32_t br = 0;
+        if (scube) br = op1(Op::kMov, kMaskAll, i.src[1]), m.emit(Op::kMov, rdst(br, 1), cf(0));
         for (uint32_t k = 0; k < 4; ++k) {
             const uint32_t cc = op1(Op::kMov, kMaskAll, rsrc(c));
             const uint32_t pt = m.temp();
@@ -303,7 +309,7 @@ struct Lower {
             }
             const uint32_t v = m.temp();
             // the gather sampler has no mipmaps, so the implicit LOD always reads the base level
-            Inst& q = m.emit(Op::kTex, rdst(v), rsrc(cc));
+            Inst& q = scube ? m.emit(Op::kTxb, rdst(v), rsrc(cc), rsrc(br)) : m.emit(Op::kTex, rdst(v), rsrc(cc));
             q.unit = gunit[i.unit], q.target = i.target;
             m.emit(Op::kMov, rdst(res, static_cast<uint8_t>(1u << k)), rsrc(v, swz_rep(comp)));
         }
@@ -387,7 +393,7 @@ bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Mo
         switch (i.target) {
         case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: case TexTarget::kShadow1DArray: dims = 0x1; break;
         case TexTarget::k3D: dims = 0x7; break;
-        case TexTarget::kCube: case TexTarget::kCubeArray: case TexTarget::kShadowCube: break;
+        case TexTarget::kCube: case TexTarget::kCubeArray: case TexTarget::kShadowCube: case TexTarget::kShadowCubeArray: break;
         default: dims = 0x3; break;
         }
         const uint8_t mask = coords && i.unit < units ? static_cast<uint8_t>(clamp[i.unit] & dims) : 0u;
@@ -442,7 +448,7 @@ bool validate(const Module& m, const char** err) {
     if (m.samplers.size() > kMaxUnits) return fail("too many samplers");
     for (size_t i = 0; i < m.samplers.size(); ++i) {
         const Sampler& s = m.samplers[i];
-        if (s.unit >= kMaxUnits || s.target > TexTarget::kShadow1DArray || s.ret > TexRet::kUint)
+        if (s.unit >= kMaxUnits || s.target > TexTarget::kShadowCubeArray || s.ret > TexRet::kUint)
             return fail("bad sampler");
         for (size_t j = 0; j < i; ++j)
             if (m.samplers[j].unit == s.unit) return fail("duplicate sampler unit");
@@ -473,8 +479,11 @@ bool validate(const Module& m, const char** err) {
         if (oi.cls == OpClass::kTex && !sampler_ok(m, in)) return fail("undeclared sampler or target mismatch");
         if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq) && m.stage != Stage::kFragment)
             return fail("fragment-only op");
-        if (in.op == Op::kTg4 && (in.src[1].file != File::kImm || in.src[1].rel != kNoRel))
+        const bool scube_arr = oi.cls == OpClass::kTex && in.target == TexTarget::kShadowCubeArray;
+        if (in.op == Op::kTg4 && !scube_arr && (in.src[1].file != File::kImm || in.src[1].rel != kNoRel))
             return fail("gather component is not an immediate");
+        if (scube_arr && (in.op == Op::kTex || in.op == Op::kTxp || in.op == Op::kTxd || in.op == Op::kTxf))
+            return fail("shadow cube array sampled without its reference operand");
         switch (in.op) {
         case Op::kIf: cf.push(1); break;
         case Op::kElse:

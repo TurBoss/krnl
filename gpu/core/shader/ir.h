@@ -98,9 +98,11 @@ const OpInfo& op_info(Op op);
 // TG4 (gather) s0 as TEX, s1.x = i32 component: that component of the base level's bilinear footprint texels
 // (i0,j1), (i1,j1), (i1,j0), (i0,j0), or their depth compare results for shadow targets.
 // LODQ (fragment only) s0 as TEX: result.x = mip level accessed by the sampler, .y = computed LOD (with bias).
+// kShadowCubeArray has no room for the reference in s0 (direction, layer): it is s1.y, so only TXB, TXL and TG4
+// (besides TXS and LODQ) sample it; TG4 then has no component immediate.
 enum class TexTarget : uint8_t {
     k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kShadow1D, kShadow2D, kShadowCube, kShadow2DArray,
-    kShadowRect, kShadow1DArray,
+    kShadowRect, kShadow1DArray, kShadowCubeArray,
 };
 enum class TexRet : uint8_t { kFloat, kInt, kUint };
 

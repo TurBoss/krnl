@@ -76,6 +76,7 @@ TexInfo tex_info(TexTarget t) {
     case TexTarget::kShadow2DArray: return {2, true, false, true, TexHwDim::k2dArray};
     case TexTarget::kShadow1DArray: return {1, true, false, true, TexHwDim::k1dArray};
     case TexTarget::kShadowRect: return {2, false, false, true, TexHwDim::k2d};
+    case TexTarget::kShadowCubeArray: return {3, true, true, true, TexHwDim::kCubeArray};
     }
     return {2, false, false, false, TexHwDim::k2d};
 }
@@ -1014,7 +1015,8 @@ void Isel::tex(const Inst& in) {
     Val crd[3] = {}, layer = kZ, dc = kZ;
     for (uint8_t k = 0; k < t.nc; ++k) crd[k] = src(in, 0, k);
     if (t.array) layer = src(in, 0, t.nc);
-    if (t.shadow && in.op != Op::kTxf && !lodq) dc = src(in, 0, static_cast<uint8_t>(t.nc + t.array));
+    if (t.shadow && in.op != Op::kTxf && !lodq)
+        dc = in.target == TexTarget::kShadowCubeArray ? src(in, 1, 1) : src(in, 0, static_cast<uint8_t>(t.nc + t.array));
 
     if (in.op == Op::kTxf) { // integer texel coordinates; cube faces addressed as 2D array layers
         Val lay = layer;

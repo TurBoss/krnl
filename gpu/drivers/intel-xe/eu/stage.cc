@@ -35,6 +35,7 @@ TexShape shape(S::TexTarget t) {
     case S::TexTarget::kShadowCube: return {3, 3, true, false};
     case S::TexTarget::kShadow2DArray: return {3, 2, true, true};
     case S::TexTarget::kShadow1DArray: return {2, 1, true, true};
+    case S::TexTarget::kShadowCubeArray: return {4, 3, true, true};
     }
     return {2, 2, false, false};
 }
@@ -472,13 +473,15 @@ void Isel::tex(const S::Inst& x) {
     SamplerMsg sm;
     sm.bti = static_cast<uint8_t>(kBtTex + x.unit), sm.sampler = x.unit;
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs;
-    const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray || x.target == S::TexTarget::kShadowCube;
+    const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
+                      x.target == S::TexTarget::kShadowCube || x.target == S::TexTarget::kShadowCubeArray;
     const bool rect = (x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs;
 
     Opnd coord[4], ref;
     const Type ct = txf ? Type::kD : Type::kF;
     for (uint32_t c = 0; c < sh.coords && !txs; ++c) coord[c] = fetch(x.src[0], c, ct, !txf);
-    if (sh.shadow) ref = fetch(x.src[0], sh.coords, Type::kF, true);
+    if (sh.shadow && op != S::Op::kLodq)
+        ref = x.target == S::TexTarget::kShadowCubeArray ? fetch(x.src[1], 1, Type::kF, true) : fetch(x.src[0], sh.coords, Type::kF, true);
     if (op == S::Op::kTxp) {
         const Opnd r = vtmp(Type::kF);
         Opnd w = fetch(x.src[0], 3, Type::kF, true);

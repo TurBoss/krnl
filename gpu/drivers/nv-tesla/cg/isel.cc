@@ -75,6 +75,7 @@ TexInfo tex_info(TexTarget t) {
     case TexTarget::kShadow2DArray: return {2, true, false, true};
     case TexTarget::kShadow1DArray: return {1, true, false, true};
     case TexTarget::kShadowRect: return {2, false, false, true};
+    case TexTarget::kShadowCubeArray: return {3, true, true, true};
     }
     return {2, false, false, false};
 }
@@ -617,7 +618,7 @@ bool Isel::prepass() {
         if (op_info(in.op).cls == OpClass::kTex) {
             const TexInfo t = tex_info(in.target);
             if (in.unit >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
-            if (in.target == TexTarget::kCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
+            if (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
             if ((in.op == Op::kTxb || in.op == Op::kTxl) && t.nc + t.array + t.shadow + 1 > 4)
                 return fail("texture lookup needs more than 4 arguments (shadow cube / shadow 2D array with lod or bias)");

@@ -44,13 +44,15 @@ const char* tex_name(TexTarget t) {
     case TexTarget::kShadow2DArray: return "SHADOW2D_ARRAY";
     case TexTarget::kShadowRect: return "SHADOWRECT";
     case TexTarget::kShadow1DArray: return "SHADOW1D_ARRAY";
+    case TexTarget::kShadowCubeArray: return "SHADOWCUBEARRAY";
     }
     return "2D";
 }
 
 // Targets whose coordinates fill all four components (bias / lod go to a separate operand).
 bool full_coord(TexTarget t) {
-    return t == TexTarget::kCubeArray || t == TexTarget::kShadowCube || t == TexTarget::kShadow2DArray;
+    return t == TexTarget::kCubeArray || t == TexTarget::kShadowCube || t == TexTarget::kShadow2DArray ||
+           t == TexTarget::kShadowCubeArray;
 }
 
 struct Reg {
@@ -365,7 +367,9 @@ void Emitter::tex(const Inst& in, const int* sa, int da) {
         return;
     }
     if (o == Op::kTg4) {
-        op("TG4", sat), put_dst(), sep(), src(c, true, sa[0]), sep(), src(in.src[1], false, sa[1]);
+        // shadow cube arrays: the reference takes the component operand's place
+        const bool scube = tg == TexTarget::kShadowCubeArray;
+        op("TG4", sat), put_dst(), sep(), src(c, true, sa[0]), sep(), src(scube ? swizzled(in.src[1], swz_rep(1)) : in.src[1], scube, sa[1]);
         tail();
         return;
     }
@@ -381,7 +385,7 @@ void Emitter::tex(const Inst& in, const int* sa, int da) {
     }
     // TXB / TXL / TXF: second operand in .w, or TXB2 / TXL2 for four-component coordinates.
     Src l = in.src[1];
-    l.swizzle = swz_rep(swz_comp(l.swizzle, 0));
+    if (tg != TexTarget::kShadowCubeArray) l.swizzle = swz_rep(swz_comp(l.swizzle, 0)); // else TXB2 / TXL2 reference in .y
     if (o != Op::kTxf && full_coord(tg)) {
         op(o == Op::kTxb ? "TXB2" : "TXL2", sat), put_dst(), sep(), src(c, true, sa[0]), sep(), src(l, true, sa[1]);
         tail();

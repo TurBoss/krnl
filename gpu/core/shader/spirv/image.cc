@@ -70,8 +70,7 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
         break;
     case 3:
         if (arr && !opt_.cube_arrays) return fail("cube map arrays not supported by the device");
-        if (shadow && arr) return fail("shadow cube array textures unsupported");
-        tgt = shadow ? TexTarget::kShadowCube : arr ? TexTarget::kCubeArray : TexTarget::kCube;
+        tgt = shadow ? (arr ? TexTarget::kShadowCubeArray : TexTarget::kShadowCube) : arr ? TexTarget::kCubeArray : TexTarget::kCube;
         break;
     default: return fail("unsupported image dimension", it->dim);
     }
@@ -240,7 +239,9 @@ bool Front::image_inst(const In& in) {
         if (ct->scalar != kTFloat || ct->comps < ncoord) return fail("bad gather coordinate");
         const uint32_t c = temp();
         emit(Op::kMov, rdst(c, mask_n(ncoord)), coord);
-        if (dref) emit(Op::kMov, rdst(c, static_cast<uint8_t>(1u << ncoord)), gref);
+        // shadow cube arrays carry the reference in s1.y
+        const bool scube = tgt == TexTarget::kShadowCubeArray;
+        if (dref && !scube) emit(Op::kMov, rdst(c, static_cast<uint8_t>(1u << ncoord)), gref);
         if ((gmask & ImConstOffset) && spatial) {
             if (in.wc < 8) return fail("missing image operand");
             // Texel offsets in units of the base level
@@ -250,7 +251,14 @@ bool Front::image_inst(const In& in) {
             emit(Op::kAdd, rdst(c, mask_n(spatial)), rsrc(c), op2(Op::kMul, spatial, op1(Op::kI2F, spatial, vsrc(in[7])), inv));
         }
         const uint32_t t = temp();
-        tex(Op::kTg4, rdst(t), rsrc(c), imm_s(cmp));
+        if (scube) {
+            const uint32_t r = temp();
+            emit(Op::kMov, rdst(r), imm_f(0.0f));
+            emit(Op::kMov, rdst(r, 2), gref);
+            tex(Op::kTg4, rdst(t), rsrc(c), rsrc(r));
+        } else {
+            tex(Op::kTg4, rdst(t), rsrc(c), imm_s(cmp));
+        }
         set_src(rid, rtype, rsrc(t));
         return ok();
     }
@@ -301,7 +309,8 @@ bool Front::image_inst(const In& in) {
     const bool txp = proj && lod.file == File::kNone && bias.file == File::kNone && ddx.file == File::kNone && offset.file == File::kNone;
     const uint32_t c = temp();
     emit(Op::kMov, rdst(c, mask_n(ncoord)), coord);
-    if (dref) emit(Op::kMov, rdst(c, static_cast<uint8_t>(1u << ncoord)), ref);
+    const bool scube = tgt == TexTarget::kShadowCubeArray;
+    if (dref && !scube) emit(Op::kMov, rdst(c, static_cast<uint8_t>(1u << ncoord)), ref);
     if (txp) {
         emit(Op::kMov, rdst(c, 8), comp(coord, qc));
     } else if (proj) {
@@ -318,7 +327,16 @@ bool Front::image_inst(const In& in) {
         emit(Op::kAdd, rdst(c, mask_n(spatial)), rsrc(c), off);
     }
     const uint32_t t = temp();
-    if (ddx.file != File::kNone) tex(Op::kTxd, rdst(t), rsrc(c), ddx, ddy);
+    if (scube) {
+        // shadow cube arrays: s1 = (lod or bias, reference); implicit LOD is a zero bias
+        if (ddx.file != File::kNone) return fail("gradients with a shadow cube array");
+        const uint32_t r = temp();
+        emit(Op::kMov, rdst(r), imm_f(0.0f));
+        if (lod.file != File::kNone) emit(Op::kMov, rdst(r, 1), lod);
+        else if (bias.file != File::kNone) emit(Op::kMov, rdst(r, 1), bias);
+        emit(Op::kMov, rdst(r, 2), ref);
+        tex(lod.file != File::kNone ? Op::kTxl : Op::kTxb, rdst(t), rsrc(c), rsrc(r));
+    } else if (ddx.file != File::kNone) tex(Op::kTxd, rdst(t), rsrc(c), ddx, ddy);
     else if (lod.file != File::kNone) tex(Op::kTxl, rdst(t), rsrc(c), lod);
     else if (bias.file != File::kNone) tex(Op::kTxb, rdst(t), rsrc(c), bias);
     else tex(txp ? Op::kTxp : Op::kTex, rdst(t), rsrc(c));
