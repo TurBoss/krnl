@@ -1464,8 +1464,8 @@ bool Cg::emit_size(const S::Inst& ins) {
     return ok;
 }
 
-// IMAGE_GATHER4_LZ / _C_LZ (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py) with the
-// coordinates of emit_sample; gathers take 2D and cube targets, LOD queries ignore the layer and the reference
+// IMAGE_GATHER4_LZ / _C_LZ{,_O} (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py) with
+// the coordinates of emit_sample; gathers take 2D and cube targets, LOD queries ignore the layer and the reference
 bool Cg::emit_gather_lod(const S::Inst& ins) {
     const bool gather = ins.op == S::Op::kTg4;
     const TexGeom g = tex_geom(ins.target);
@@ -1488,14 +1488,16 @@ bool Cg::emit_gather_lod(const S::Inst& ins) {
     }
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
     tex_coords(g, c, gather);
-    Opd slot[5];
+    Opd slot[6];
     uint8_t n = 0;
+    const bool offs = S::has_tex_offset(ins);
+    if (offs) slot[n++] = vgpr(L(mimg_offsets(ins.offset)));
     if (sh) slot[n++] = ref;
     n = tex_addr(g, c, slot, n);
     const Opd addr = collect(slot, n);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const uint16_t op = !gather ? 0x60u : sh ? 0x4Fu : 0x47u;
+    const uint16_t op = static_cast<uint16_t>((!gather ? 0x60u : sh ? 0x4Fu : 0x47u) + (offs ? kMimgO : 0u));
     const Opd res = mimg(op, addr, t, s, gather ? dmask : 0x3, g.da() ? kFDa : 0, gather);
     for (uint8_t k = 0; k < 4; ++k) {
         if (!((ins.dst.mask >> k) & 1u)) continue;
@@ -1541,11 +1543,11 @@ bool Cg::emit_txd(const S::Inst& ins) {
 
 bool Cg::emit_inst(const S::Inst& ins) {
     begin_inst();
-    // texel offsets only on the ops and axes taking them: none for cubes, TXP, gathers and LOD queries
+    // texel offsets only on the ops and axes taking them: none for cubes, TXP and LOD queries
     if (S::has_tex_offset(ins)) {
         const S::Op o = ins.op;
         const bool op_ok =
-            o == S::Op::kTex || o == S::Op::kTxb || o == S::Op::kTxl || o == S::Op::kTxd || o == S::Op::kTxf;
+            o == S::Op::kTex || o == S::Op::kTxb || o == S::Op::kTxl || o == S::Op::kTxd || o == S::Op::kTxf || o == S::Op::kTg4;
         for (uint8_t k = 0; k < 3; ++k)
             if (ins.offset[k] && (!op_ok || k >= S::offset_axes(ins.target) || ins.offset[k] < S::kMinTexelOffset ||
                                   ins.offset[k] > S::kMaxTexelOffset))
