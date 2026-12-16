@@ -1,4 +1,4 @@
-// Intel Gen12 register allocation: per GRF liveness, interference graph, Chaitin-Briggs colouring with sized registers
+// Intel EU register allocation: per GRF liveness, interference graph, Chaitin-Briggs colouring with sized registers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -272,7 +272,7 @@ const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& e
 }
 
 const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, bool spill, uint32_t& scratch,
-                     uint32_t& spilled) {
+                     uint32_t& spilled, const Gen& g) {
     spilled = 0;
     if (regs.empty()) return nullptr;
     if (code.empty() || regs.failed()) return "out of memory";
@@ -361,7 +361,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     if (!failed.empty()) { // again, with fixed message registers and some for the values in scratch memory
         Graph::Places at{0, true, kGrfs - 1 - pay, kGrfs - 1 - pay - resp};
         Spill sp;
-        sp.unit = unit, sp.first = (at.response - Spill::regs(unit)) & ~1u;
+        sp.unit = unit, sp.first = (at.response - Spill::regs(unit, g)) & ~1u;
         sp.base = (scratch + kGrfBytes - 1) & ~(kGrfBytes - 1);
         if (sp.first < payload) return kNoRoom;
         at.hi = hi < sp.first ? hi : sp.first;
@@ -373,7 +373,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
         if (sp.base + sp.bytes > kMaxScratch) return "spilled registers exceed the scratch space";
         spilled = static_cast<uint32_t>(failed.size());
         scratch = sp.base + sp.bytes;
-        if (const char* e = insert_spills(code, regs, sp)) return e;
+        if (const char* e = insert_spills(code, regs, sp, g)) return e;
     }
     for (VInst& v : code) {
         if (v.vd != kNoV) v.i.dst.nr = static_cast<uint8_t>(v.i.dst.nr + G.color[v.vd]);

@@ -151,6 +151,24 @@ void lmem_free(Device& d, Mem& m);
 bool ggtt_map(Device& d, Mem& m, uint64_t align = kPage);
 void ggtt_flush(Device& d);
 [[nodiscard]] inline volatile uint8_t* cpu_ptr(const Device& d, uint64_t lmem) { return d.lmem_cpu + lmem; }
+Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible); // from the driver's share, mapped
+
+// What drivers/intel-common asks for, see its device.h
+inline constexpr bool kWideAddr = true;  // 64-bit addresses in commands and state
+inline constexpr bool kStencilW = false; // stencil buffers are Y-tiled
+inline constexpr bool kGeometry = true;
+inline constexpr bool kDualSource = true;
+inline constexpr bool kCompute = true;
+inline constexpr uint32_t kSampleCounts = 1 | 2 | 4 | 8 | 16;
+inline uint32_t verx10(const Device&) { return 120; }
+inline FbDev& fbdev(Device& d) { return d.base; }
+inline const FbDev& fbdev(const Device& d) { return d.base; }
+inline uint64_t pool_gtt(const Device& d) { return d.scanout.gtt; }
+inline uint64_t pool_size(const Device& d) { return d.scanout.size; }
+inline volatile uint8_t* pool_cpu(const Device& d) { return cpu_ptr(d, d.scanout.lmem); }
+inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {d.scanout.lmem + off, bytes, d.scanout.gtt + off, true}; }
+inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return cpu_ptr(d, m.lmem); }
+inline void mem_free(Device& d, Mem& m) { lmem_free(d, m); }
 
 // display/*.cc
 bool display_init(Device& d);

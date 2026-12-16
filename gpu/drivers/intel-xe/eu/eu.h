@@ -42,6 +42,7 @@ inline constexpr uint32_t kGrfs = 128, kGrfBytes = 32;
 
 // BRW_CONDITIONAL_*, BRW_PREDICATE_*, BRW_MATH_FUNCTION_*, TGL_SYNC_*, SFIDs (brw_eu_defines.h).
 enum CondMod : uint8_t { kCmNone = 0, kCmZ = 1, kCmNz = 2, kCmG = 3, kCmGe = 4, kCmL = 5, kCmLe = 6, kCmO = 8, kCmU = 9 };
+inline constexpr uint8_t kThreadSwitch = 2;
 enum Pred : uint8_t { kPredNone = 0, kPredNormal = 1, kPredAnyV = 2, kPredAllV = 3, kPredAny2H = 4, kPredAll2H = 5,
                       kPredAny4H = 6, kPredAll4H = 7, kPredAny8H = 8, kPredAll8H = 9, kPredAny16H = 10,
                       kPredAll16H = 11, kPredAny32H = 12, kPredAll32H = 13 };

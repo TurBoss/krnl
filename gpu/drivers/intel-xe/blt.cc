@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "render.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "xe_tables.h"
 #include "core/mem.h"

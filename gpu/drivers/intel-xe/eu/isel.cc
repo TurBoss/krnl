@@ -1,4 +1,4 @@
-// Intel Gen12 shader compiler: IR to SIMD8 or SIMD16 EU instructions (a dword per channel and IR register component)
+// Intel shader compiler: IR to SIMD8 or SIMD16 EU instructions (a dword per channel and IR register component)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -215,7 +215,7 @@ Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
     if (ranged) emit(Op::kMov, r, imm(0, Type::kUD));
     const Opnd msg = payload(1 + wr);
     msg_header(msg, scratch_hdr), msg_mov(msg, 1, off);
-    const Opnd v = resp(send(hdc_byte_scattered(false, kBtiStateless, 32, simd), msg, 1 + wr, wr, true), 0, Type::kUD);
+    const Opnd v = resp(send(hdc_byte_scattered(false, g.stateless_bti, 32, simd, g), msg, 1 + wr, wr, true), 0, Type::kUD);
     if (ranged) code.back().i.pred = kPredNormal, pmov(r, v);
     else emit(Op::kMov, r, v);
     return r;
@@ -226,7 +226,7 @@ void Isel::scratch_write(const ScratchArray& a, const S::Dst& d, uint32_t comp, 
     const bool ranged = scratch_addr(a, d.index, d.rel, d.rel_comp, comp, off);
     const Opnd msg = payload(1 + 2 * wr);
     msg_header(msg, scratch_hdr), msg_mov(msg, 1, off), msg_mov(msg, 1 + wr, typed(val, Type::kUD));
-    send(hdc_byte_scattered(true, kBtiStateless, 32, simd), msg, 1 + 2 * wr, 0, true);
+    send(hdc_byte_scattered(true, g.stateless_bti, 32, simd, g), msg, 1 + 2 * wr, 0, true);
     if (ranged) code.back().i.pred = kPredNormal;
 }
 
@@ -451,6 +451,13 @@ void Isel::idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem) {
     emit(Op::kMov, typed(d, t), q);
 }
 
+// Difference of two pixels of each quad, selected by align16 swizzles
+void Isel::quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to) {
+    Opnd a = s, b = s;
+    a.r.neg = !a.r.neg, a.r.swizzle = static_cast<uint8_t>(from), b.r.swizzle = static_cast<uint8_t>(to);
+    emit(Op::kAdd, d, a, b).i.align16 = true;
+}
+
 void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
     const bool sat = in.dst.sat;
     // source modifiers apply to float class ops only (IR Src)
@@ -549,7 +556,11 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
             break;
         }
         const Opnd s = a.r.vstride ? a : materialize(a);
-        if (in.op == S::Op::kDdx) {
+        if (g.verx10 < 80) { // the regions below fail in compressed instructions (elk generate_ddx)
+            const bool x = in.op == S::Op::kDdx;
+            quad_diff(df, s, x ? 0xa0 : 0x44, x ? 0xf5 : 0xee); // xxzz, yyww and xyxy, zwzw
+            fin(code.back());
+        } else if (in.op == S::Op::kDdx) {
             // fine: pixels 0/1 get p1 - p0, pixels 2/3 get p3 - p2 (generate_ddx, <2;2,0>)
             Opnd s0 = s, s1 = s;
             s0.r = region(offset(s.r, 4), 2, 2, 0), s1.r = region(s.r, 2, 2, 0);
@@ -558,12 +569,12 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
         } else {
             // fine on Gfx11+: two SIMD4 adds over <0;2,1> (generate_ddy)
             const Opnd t = vtmp(Type::kF);
-            for (uint32_t g = 0; g < simd; g += 4) {
+            for (uint32_t q = 0; q < simd; q += 4) {
                 Opnd dg = t, a0 = s, a2 = s;
-                dg.r = offset(t.r, g * 4);
-                a0.r = region(offset(s.r, g * 4), 0, 2, 1), a2.r = region(offset(s.r, (g + 2) * 4), 0, 2, 1);
+                dg.r = offset(t.r, q * 4);
+                a0.r = region(offset(s.r, q * 4), 0, 2, 1), a2.r = region(offset(s.r, (q + 2) * 4), 0, 2, 1);
                 a0.r.neg = !a0.r.neg;
-                width(emit(Op::kAdd, dg, a0, a2), 4, g).partial = g % 8 != 0;
+                width(emit(Op::kAdd, dg, a0, a2), 4, q).partial = q % 8 != 0;
             }
             fin(emit(Op::kMov, df, t));
         }

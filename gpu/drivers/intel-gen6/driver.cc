@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gen6.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "common/lru_cache.h"
 #include "core/mem.h"
@@ -70,6 +70,22 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     return d.snb() ? display_make_linear(d, fb) : display_init(d);
 }
 
+void render_start(Device& d) {
+    if (!rcs_init(d)) {
+        add(d, " rcs failed: ");
+        return add(d, d.status);
+    }
+    if (!d.hsw()) return add(d, " rcs");
+    if (!render_init(d) || !rect_init(d)) {
+        add(d, " rcs 3d failed: ");
+        return add(d, d.status);
+    }
+    const auto text = d.hw_blit_mono1bpp; // the blitter needs no change of engines for text
+    render_hook(d);
+    if (text) d.hw_blit_mono1bpp = text;
+    add(d, " rcs 3d");
+}
+
 } // namespace
 } // namespace gen6
 
@@ -90,7 +106,8 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     add(d, " pool ");
     add(d, d.vram_bytes >> 20);
     add(d, blt_init(d) ? " MiB blt ok" : " MiB blt failed: ");
-    if (!d.bcs.ok) add(d, d.status);
+    if (!d.bcs || !d.bcs->ok) add(d, d.status);
+    render_start(d);
     d.hw_info = d.info;
     return dp;
 }

@@ -87,6 +87,9 @@ struct Gen {
     uint32_t type_mask;        // operand types the execution units implement
     bool align16, align1_3src;
     bool has_lsc, has_dword_mul, has_systolic;
+    bool vec4_dispatch;        // vertex and geometry threads hold two vertices or primitives of four channels each (before Gfx8)
+    bool split_send;           // messages take a second payload
+    uint8_t stateless_bti;     // surface index of the scratch space
 
     bool has(Op op) const { return ops->hw[static_cast<uint8_t>(op)] != 0xff; }
     bool has(Type t) const { return type_mask >> static_cast<uint32_t>(t) & 1; }

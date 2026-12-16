@@ -120,7 +120,7 @@ bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) {
     HwSurf none;
     none.type = kSurftypeNull;
     fill_rss(q, none, false);
-    if (!stage_surfaces(b, s.stage, p, null_ss, st)) return false;
+    if (!stage_surfaces<Hw>(b, nullptr, 0, s.stage, p, null_ss, st)) return false;
     for (uint32_t k = 0; k < eu::kMaxBufs; ++k)
         if (s.buf[k].bytes && !surface(b, st, eu::kBtBuf + k, nullptr, &s.buf[k])) return false;
     for (const ComputeSetup::ImageSurf& i : s.images)
@@ -135,15 +135,11 @@ bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) {
     if (regs) st.push = b.alloc((regs * 32 + 63) & ~63u, kCurbeAlign, &q);
     if (b.oom) return false;
     bool copied = false;
-    push_constants(b, p, s.stage.cb, {reinterpret_cast<const uint8_t*>(s.driver), 0, sizeof(s.driver)}, st.push, copied);
+    push_data(b, p, s.stage.cb, {reinterpret_cast<const uint8_t*>(s.driver), 0, sizeof(s.driver)}, st.push, copied, copy_dword);
     if (s.indirect)
         for (uint32_t k = 0; k < p.push.size(); ++k)
-            for (uint32_t c = 0; c < 3 && p.push[k].binding == eu::kDriverCb && !p.push[k].vec4; ++c) {
-                MI_COPY_MEM_MEM m;
-                m.DestinationMemoryAddress = st.push + 16 * k + 4 * c, m.SourceMemoryAddress = s.indirect + 4 * c;
-                if (uint32_t* x = put_cmd(b, m)) b.reloc_cmd(x + 1);
-                copied = true;
-            }
+            for (uint32_t c = 0; c < 3 && p.push[k].binding == eu::kDriverCb && !p.push[k].vec4; ++c)
+                copy_dword(b, st.push + 16 * k + 4 * c, s.indirect + 4 * c), copied = true;
     uint32_t at = st.push / 4 + p.push_regs * 8;
     for (uint32_t i = 0; ids && i < threads * p.simd; i += p.simd)
         for (uint32_t k = 0; k < 3; ++k) {

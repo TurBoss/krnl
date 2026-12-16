@@ -356,16 +356,18 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   order), HDC untyped, typed, byte, dword and OWORD block, A64, integer and float atomics, fences, render
   target read and write (dual source, replicated, per sample, coarse, slot groups), URB, pixel interpolator,
   gateway and barrier, thread end, and LSC load, store, atomic, 2D block and fence.
-- SLM is the HDC with binding table index 254, scratch is index 253 with the per-thread offset in the header.
+- SLM is the HDC with binding table index 254, scratch is index 253 (255 before Gfx8, `Gen::stateless_bti`) with the
+  per-thread offset in the header.
 - **Verified:** `msg_old_test` compares Gfx7.5 to Gfx12 with Mesa 21.3.9 (18834 checks), `msg_test` compares
   Gfx9 to Xe2 with Mesa 27 (536688 checks).
 - Not built because the references leave them open: gather4 with per-pixel offsets on Xe2 (a packed parameter),
-  float add atomics through the HDC, URB messages before Gfx8 and sampler messages before Gfx7.
+  float add atomics through the HDC, URB messages before Gfx7 and sampler messages before Gfx7.
 - The descriptors are verified; only the SIMD8 messages of the shader compiler, without those for spilling, have run on hardware.
 
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
-- Compiles `gpu::shader::Module` to Gen12 code: SIMD8 VS, SIMD8 and SIMD16 FS. Hardware ABI details follow Mesa 21.3.9
+- Compiles `gpu::shader::Module` to Gfx12 code: SIMD8 VS and GS, SIMD8 and SIMD16 FS. `CgOptions::gen` selects Gfx7.5
+  instead, see below. Hardware ABI details follow Mesa 21.3.9
   (`brw_fs*`, `brw_vec4*`, genxml).
 - **Instruction selection:** all IR ALU, integer, conversion, derivative, texture and flow control ops.
   Integer division, float-to-int conversion and the min/max NaN cases follow the IR's definitions explicitly.
@@ -414,6 +416,35 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
 - **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
   the optimizer and the scheduler.
+
+### Gfx7.5 programs (`CgOptions::gen = gen_for(75)`)
+
+The same backend compiles for Haswell; `Gen` holds the differences. Facts follow Mesa's `elk` compiler and crocus.
+
+- **Vertex and geometry threads** are SIMD4x2: channels 0-3 belong to the first vertex or primitive, 4-7 to the second.
+  The code is SIMD8 align1 code in which the four channels of a vertex compute the same value. Payload vec4s are read
+  with `<4;4,0>` regions, outputs leave as interleaved URB writes filled by NoMask moves of the first channel.
+- **VS state:** GRF start 1 (push constants, then a GRF per vertex element), URB read length `urb_read_regs`, read offset
+  0. Vertex and instance id are components 2 and 3 of one more element. The last write marks the URB entry complete.
+- **GS state:** GRF start `grf_start`, read length `urb_read_regs`, read offset 0, no vertex handles, primitive id as
+  `gs_prim_id` says. Dispatch is DUAL_OBJECT with `gs_dual`, SINGLE otherwise; the compiler picks SINGLE when two
+  primitives need too many registers. Output vertex size is `(vue_slots + 1) / 2 * 2 - 1`, control data header size
+  `gs_ctl_hwords`, control data format CUT, URB entry size `gs_entry_rows`. The entry holds the strip ends, then the
+  vertices; the vertex counts travel in the header of the last message. Reorder mode is TRAILING in crocus.
+- **FS state:** payload order as on Gfx12 (barycentrics, depth, W, push constants, setup data). Facing and layer come from
+  g0. Interpolation is `PLN`. With more than one target or source 0 alpha the write carries g0 and g1 with target index,
+  pixel mask and alpha flag. There is no null target bit: a program with `color_mask` 0 writes to binding table entry 0,
+  which has to be a null surface.
+- **Scratch:** byte scattered and OWORD block messages on surface 255 with base and size from g0.5 and g0.3. They need
+  `PerThreadScratchSpace` and the base pointer in the stage's state. `Program::scratch` is in bytes and not rounded.
+- **Samplers:** `ld` takes u, level, v, r; multisample fetches use `ld2dms` with zero for the MCS.
+- **Instructions** (`legalize.cc`): MAD, BFE and BFI2 only exist with align16 operands; derivatives are align16 ADDs.
+  There is no CSEL, and BFI2 stays SIMD8 (WaForceSIMD8ForBFIInstruction). There is no SWSB and no split SEND, so spill
+  writes copy their data behind the header.
+- **Test:** `cg_test 75` runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one primitives) and at both
+  FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed instructions.
+  2949238 checks; `tmp/mut75.sh` seeds faults to show that they are found.
+- **Not run on hardware.** Assumed from elk, which relies on it too: SINGLE dispatch enables channels 0-3 only.
 
 ### 3D pipe (`render*.cc`, phase 4)
 
