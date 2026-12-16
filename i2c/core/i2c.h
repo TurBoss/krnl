@@ -101,6 +101,7 @@ const char* strerror(int32_t err);
 // calibrated spin loop with virtual time. Calibration needs a ring and runs once.
 void     clock_init(abi::IoRing& ring);
 uint64_t now_us();
+uint32_t counter_khz(); // rate of the cycle counter, 0 without one
 void     udelay(uint32_t us);
 // Wait without burning the CPU when the delay exceeds a scheduler tick.
 void     msleep(abi::IoRing* ring, uint32_t ms);
