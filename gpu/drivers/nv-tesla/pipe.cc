@@ -2760,8 +2760,9 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     // A pitch destination changes behind its clean copies and the padded and mip copies of textures
     if (!dcs && dst.pitch) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
     nv::g80::BlitSpan xs[2], ys[2];
-    const uint32_t nx = nv::g80::blit_axis(d2.x, d2.w, s2.x, s2.w, mirror_x, xs), ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
-    const bool scaled = dr.w != sr.w || dr.h != sr.h;
+    const bool scaled = dr.w != sr.w || dr.h != sr.h, near = filter == abi::PipeFilter::kNearest;
+    const uint32_t nx = nv::g80::blit_axis(d2.x, d2.w, s2.x, s2.w, mirror_x, near, xs),
+                   ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, near, ys);
     Pb pb(d, 2 * kSurf2dWords + 6 * 2 + 2 + 4 * 13 + m2mf_words(sr.h) + m2mf_words(dr.h));
     if (!pb.ok()) return no(d, "push buffer");
     pb.mthd(k3d, mSerialize, 0); // draws writing the source or reading the destination finish first
