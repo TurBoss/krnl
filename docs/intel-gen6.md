@@ -206,7 +206,7 @@ What differs from Gen7.5:
 - `gl_PrimitiveID` without a geometry shader counts the triangles of quads and polygons (`HwCaps::polygon_ids`). Behind the
   program for stream output it is 0 for triangles, so that program writes the ids itself.
 
-Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit 9c6176a0, the others with the geometry shader invocations:
+Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b, the others with the geometry shader invocations:
 
 | Test | Result |
 |---|---|
@@ -214,7 +214,7 @@ Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit 9c6176a0
 | `gltest` | 30 pass |
 | `glsuite` | 96 pass |
 | `vksuite` | 1166 checks, 0 failures, no draw in software, 59 dispatches in software |
-| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1744 pass, 348 skip, 4 warn, 6 fail |
+| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
 
 The failures: `arb_framebuffer_object-blit-scaled-linear` compares the filter with a float calculation and allows less than its
 steps of 1/64. `arb_texture_multisample-large-float-texture` (4 variants): RGBA32F has too many bits to multisample here, the
