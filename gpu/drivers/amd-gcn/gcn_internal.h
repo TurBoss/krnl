@@ -1080,6 +1080,7 @@ struct GcnCgOpts {
     const struct GcnGsIn* es = nullptr;
     uint32_t es_slots = 0u;
     uint16_t gs_copy_max = 0u;
+    bool vs_primid = false; // VS without a GS: export the VGT primitive id (v2) for the FS
 };
 // A per-vertex geometry shader input: its ESGS slot is its position in the list
 struct GcnGsIn {
@@ -1136,6 +1137,7 @@ struct GcnPipeShader {
     bool     uses_frag_coord = false;
     bool     uses_front_face = false;
     bool     uses_instance_id = false;
+    bool     vs_primid = false; // VS: exports VSPrimID, needs VGT_PRIMITIVEID_EN and VGPR_COMP_CNT 2
     bool     writes_point_size = false, writes_layer = false;
     uint8_t  clip_dist_mask = 0u;
     uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it

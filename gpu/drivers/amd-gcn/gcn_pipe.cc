@@ -605,7 +605,7 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
         }
         for (uint32_t i = 0; i < opts.es_slots; ++i) sh->so->es[i] = opts.es[i];
     }
-    const bool base = opts.col_fmt == kGcnColFmtAuto && !opts.so && !opts.es;
+    const bool base = opts.col_fmt == kGcnColFmtAuto && !opts.so && !opts.es && !opts.vs_primid;
     if (base && (ir.stage == S::Stage::kFragment || ir.stage == S::Stage::kVertex) &&
         (!(sh->variants = gpu::make<GcnPsVariants>()) || !S::serialize(ir, sh->variants->wire))) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
@@ -648,11 +648,13 @@ void gs_copy_module(const GcnGsInfo& gi, S::Module& cm) {
     }
     cm.emit(S::Op::kRet);
 }
-GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, const GcnGsInfo* gi = nullptr) {
-    if (!st.so.nbuf) return vs;
+// primid: without a GS the VS exports the VGT primitive id for an FS that reads it (radeonsi vs_export_prim_id)
+GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, const GcnGsInfo* gi = nullptr,
+                             bool primid = false) {
+    if (!st.so.nbuf && !primid) return vs;
     if (!vs->variants) return no(d, "stream output variant"), nullptr;
     for (GcnPipeShader* v : vs->variants->list)
-        if (so_same(v->so, st.so)) return v;
+        if (!v->es && v->vs_primid == primid && (st.so.nbuf ? so_same(v->so, st.so) : !v->so)) return v;
     S::Module m;
     if (gi) gs_copy_module(*gi, m);
     else if (!S::deserialize(vs->variants->wire.data(), vs->variants->wire.size(), m))
@@ -660,6 +662,7 @@ GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, c
     GcnCgOpts o;
     o.so = &st.so;
     o.gs_copy_max = vs->gs_copy ? vs->gs_max_vert : 0u;
+    o.vs_primid = primid;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (!v) return no(d, "stream output variant"), nullptr;
     if (!vs->variants->list.push(v)) {
@@ -724,7 +727,10 @@ struct DrawShaders {
 };
 bool draw_shaders(GcnDev* d, const P::State& st, abi::PipePrim prim, DrawShaders& ds) {
     if (!st.gs) {
-        ds.vx = ds.vs = vs_for_stream(d, gcn_sh(st.vs), st);
+        bool primid = false;
+        const GcnPipeShader* fs = gcn_sh(st.fs);
+        for (uint32_t k = 0u; k < fs->num_params; ++k) primid |= fs->varyings[k].sem == S::Sem::kPrimitiveId;
+        ds.vx = ds.vs = vs_for_stream(d, gcn_sh(st.vs), st, nullptr, primid);
         return ds.vs != nullptr;
     }
     ds.gs = gcn_sh(st.gs);
@@ -1165,8 +1171,6 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     if (const char* why = raster_refusal(st, dr.prim, fs)) return no(d, why);
-    for (uint32_t k = 0u; !st.gs && k < fs->num_params; ++k) // the VS does not export VGT primitive ids yet
-        if (fs->varyings[k].sem == S::Sem::kPrimitiveId) return no(d, "primitive id without a geometry shader");
     if (dual_src(st)) { // the second colour takes MRT1, target 1's slot
         if (!fs->writes_color1) return no(d, "dual-source blending without a second colour");
         for (uint32_t i = 1u; i < st.ncolor; ++i)
@@ -1976,7 +1980,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(vs_mc >> 32),
         (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) | (1u << 21) /*DX10_CLAMP*/ |
-            (vs->uses_instance_id ? (3u << 24) : 0u), // VGPR_COMP_CNT 3: INSTANCE_ID in v3
+            (vs->uses_instance_id ? 3u << 24 : vs->vs_primid ? 2u << 24 : 0u), // VGPR_COMP_CNT: INSTANCE_ID in v3, VSPrimID v2
         // USER_SGPR (vtab, vs_cb, vs_tex, base_instance), SCRATCH_EN, SO_BASEn_EN and SO_EN: streamout config,
         // write index and buffer offsets follow the user SGPRs, then the scratch wave offset
         (kGcnVsUserSgprs << 1) | (vs->uses_scratch ? 1u : 0u) |
@@ -1998,7 +2002,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         gs_program(d, vx, gs, vx_ud, gstab_mc, gs_cb_mc, gs_tex_mc, emit);
     } else {
         pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, vx_ud, 7u);
+        pm4_set_context_reg(emit, kCtxVgtGsMode, vs->vs_primid ? 1u : 0u); // VSPrimID needs GS SCENARIO_A
     }
+    pm4_set_context_reg(emit, kCtxVgtPrimitiveIdEn, vs->vs_primid ? 1u : 0u);
 
     const uint64_t ps_mc = (d->vram_mc_base + fs->code_off) >> 8;
     const uint32_t ps_vgpr_blk = (fs->num_vgprs > 0u) ? ((fs->num_vgprs - 1u) >> 2) : 0u;
