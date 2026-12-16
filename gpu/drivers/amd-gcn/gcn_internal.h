@@ -319,6 +319,13 @@ constexpr uint32_t  kGcnImgFmt5_6_5             = 16u;
 constexpr uint32_t  kGcnImgFmt1_5_5_5           = 17u;
 constexpr uint32_t  kGcnImgFmt4_4_4_4           = 19u;
 
+constexpr uint32_t  kGcnImgType1D               = 8u;  // SQ_RSRC_IMG_TYPE (gfx6.json)
+constexpr uint32_t  kGcnImgType2D               = 9u;
+constexpr uint32_t  kGcnImgType3D               = 10u;
+constexpr uint32_t  kGcnImgTypeCube             = 11u;
+constexpr uint32_t  kGcnImgType1DArray          = 12u;
+constexpr uint32_t  kGcnImgType2DArray          = 13u;
+
 constexpr uint32_t  kGcnImgNumUnorm             = 0u;
 constexpr uint32_t  kGcnImgNumSnorm             = 1u;
 constexpr uint32_t  kGcnImgNumUint              = 4u;
@@ -761,15 +768,26 @@ struct GcnShaderProg {
     void v_add_i32(uint8_t d, uint16_t s0, uint8_t v1)     { vop2(37u, 25u, d, s0, v1); }
     void v_sub_i32(uint8_t d, uint16_t s0, uint8_t v1)     { vop2(38u, 26u, d, s0, v1); }
 
-    // VOP3a (64-bit)
-    void v_mul_lo_u32(uint8_t d, uint16_t s0, uint16_t s1) {
-        if (gen == GcnGen::kVi) {
-            emit(0xD0000000u | (0x285u << 16) | d);
-        } else {
-            emit(0xD0000000u | (0x169u << 17) | d);
-        }
-        emit((s0 & 0x1FFu) | ((static_cast<uint32_t>(s1) & 0x1FFu) << 9));
+    // VOP2 with a literal K: v_madmk d = s0 * K + v1, v_madak d = s0 * v1 + K
+    void v_madmk_f32(uint8_t d, uint16_t s0, uint8_t v1, uint32_t k) { vop2(32u, 23u, d, s0, v1); emit(k); }
+    void v_madak_f32(uint8_t d, uint16_t s0, uint8_t v1, uint32_t k) { vop2(33u, 24u, d, s0, v1); emit(k); }
+
+    // VOP3a (64-bit): OP[25:17] on SI/CIK, OP[25:16] on VI; ABS[10:8]; SRC0..2 9-bit, NEG[31:29]
+    void vop3(uint32_t op_si_cik, uint32_t op_vi, uint8_t d, uint16_t s0, uint16_t s1, uint16_t s2 = 0u,
+              uint8_t abs = 0u, uint8_t neg = 0u) {
+        if (gen == GcnGen::kVi) emit(0xD0000000u | ((op_vi & 0x3FFu) << 16) | ((abs & 7u) << 8) | d);
+        else                    emit(0xD0000000u | ((op_si_cik & 0x1FFu) << 17) | ((abs & 7u) << 8) | d);
+        emit((s0 & 0x1FFu) | ((static_cast<uint32_t>(s1) & 0x1FFu) << 9) | ((static_cast<uint32_t>(s2) & 0x1FFu) << 18) |
+             ((neg & 7u) << 29));
     }
+    void v_mul_lo_u32(uint8_t d, uint16_t s0, uint16_t s1) { vop3(0x169u, 0x285u, d, s0, s1); }
+    void v_mul_hi_u32(uint8_t d, uint16_t s0, uint16_t s1) { vop3(0x16Au, 0x286u, d, s0, s1); }
+    void v_bfe_u32(uint8_t d, uint16_t s0, uint16_t s1, uint16_t s2) { vop3(0x148u, 0x1C8u, d, s0, s1, s2); }
+    // Cube face coordinates of the direction (s0, s1, s2): face id, sc, tc and 2 * major axis (aco_opcodes.py)
+    void v_cubeid_f32(uint8_t d, uint16_t x, uint16_t y, uint16_t z) { vop3(0x144u, 0x1C4u, d, x, y, z); }
+    void v_cubesc_f32(uint8_t d, uint16_t x, uint16_t y, uint16_t z) { vop3(0x145u, 0x1C5u, d, x, y, z); }
+    void v_cubetc_f32(uint8_t d, uint16_t x, uint16_t y, uint16_t z) { vop3(0x146u, 0x1C6u, d, x, y, z); }
+    void v_cubema_f32(uint8_t d, uint16_t x, uint16_t y, uint16_t z) { vop3(0x147u, 0x1C7u, d, x, y, z); }
 
     // VINTRP (32-bit): PS attribute interpolation
     void v_interp(uint32_t op, uint8_t vdst, uint8_t vsrc, uint8_t attr, uint8_t chan) {
@@ -811,9 +829,12 @@ struct GcnShaderProg {
         emit((static_cast<uint32_t>(vdst) << 24) | static_cast<uint32_t>(vsrc));
     }
 
-    // MIMG load (64-bit): op=0 IMAGE_LOAD, 1 IMAGE_LOAD_MIP (unnormalized integer coords, no sampler)
-    void mimg_load_op(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr, uint8_t dmask = 0xFu) {
-        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | (1u << 12) /*UNRM*/ | ((dmask & 0xFu) << 8);
+    // MIMG load (64-bit): op=0 IMAGE_LOAD, 1 IMAGE_LOAD_MIP (unnormalized integer coords, no sampler);
+    // da (bit 14, GFX6-9) declares an array or cube address with the slice after the coordinates
+    void mimg_load_op(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr, uint8_t dmask = 0xFu,
+                      bool da = false) {
+        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | (da ? (1u << 14) : 0u) | (1u << 12) /*UNRM*/ |
+                            ((dmask & 0xFu) << 8);
         const uint32_t w1 = vaddr | (static_cast<uint32_t>(vdata) << 8) |
                             (((srsrc_sgpr >> 2) & 0x1Fu) << 16);
         emit(w0);
@@ -822,8 +843,8 @@ struct GcnShaderProg {
 
     // MIMG (64-bit): op=32 IMAGE_SAMPLE, 36 IMAGE_SAMPLE_L, 37 IMAGE_SAMPLE_B
     void mimg_sample_op(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr,
-                        uint8_t ssamp_sgpr, uint8_t dmask = 0xFu) {
-        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | ((dmask & 0xFu) << 8);
+                        uint8_t ssamp_sgpr, uint8_t dmask = 0xFu, bool da = false) {
+        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | (da ? (1u << 14) : 0u) | ((dmask & 0xFu) << 8);
         const uint32_t w1 = vaddr | (static_cast<uint32_t>(vdata) << 8) |
                             (((srsrc_sgpr >> 2) & 0x1Fu) << 16) |
                             (((ssamp_sgpr >> 2) & 0x1Fu) << 21);

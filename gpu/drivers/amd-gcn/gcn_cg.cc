@@ -27,6 +27,34 @@ uint32_t f32_bits(float f) {
     return u;
 }
 
+// Texture target address layout: coordinates, then the s0 components of the array layer and the shadow reference
+// (kRefS1: s1.y of kShadowCubeArray), as gpu::sw target_info reads them
+constexpr int8_t kNoComp = -1, kRefS1 = 4;
+struct TexGeom {
+    uint8_t dims = 0; // coordinates; cube maps take a direction
+    int8_t layer = kNoComp, ref = kNoComp;
+    bool cube = false, ok = false;
+    bool da() const { return layer != kNoComp || cube; } // MIMG DA: array and cube addresses
+};
+TexGeom tex_geom(S::TexTarget t) {
+    switch (t) {
+        case S::TexTarget::k1D:              return {1u, kNoComp, kNoComp, false, true};
+        case S::TexTarget::k2D:              return {2u, kNoComp, kNoComp, false, true};
+        case S::TexTarget::k3D:              return {3u, kNoComp, kNoComp, false, true};
+        case S::TexTarget::kCube:            return {3u, kNoComp, kNoComp, true, true};
+        case S::TexTarget::k1DArray:         return {1u, 1, kNoComp, false, true};
+        case S::TexTarget::k2DArray:         return {2u, 2, kNoComp, false, true};
+        case S::TexTarget::kCubeArray:       return {3u, 3, kNoComp, true, true};
+        case S::TexTarget::kShadow1D:        return {1u, kNoComp, 1, false, true};
+        case S::TexTarget::kShadow2D:        return {2u, kNoComp, 2, false, true};
+        case S::TexTarget::kShadowCube:      return {3u, kNoComp, 3, true, true};
+        case S::TexTarget::kShadow2DArray:   return {2u, 2, 3, false, true};
+        case S::TexTarget::kShadow1DArray:   return {1u, 1, 2, false, true};
+        case S::TexTarget::kShadowCubeArray: return {3u, 3, kRefS1, true, true};
+        default:                             return {};
+    }
+}
+
 struct LoopFrame {
     uint32_t header_pos = 0u;
     uint32_t exit_br = 0u;
@@ -176,6 +204,141 @@ struct CgCtx {
                 p.v_min_f32(vd, 242u, vd); // min(1.0, v)
             }
         }
+    }
+
+    void load_tex_desc(uint8_t unit, bool sampler) {
+        meta.tex_mask |= (1u << unit);
+        const uint8_t sbase = is_vs() ? 4u : 0u; // VS: s[4:5]=vs_tex, FS: s[0:1]=fs_tex
+        const uint8_t dw_off = static_cast<uint8_t>(unit * 12u);
+        p.s_load_dwords(3u, s_tdesc, sbase, dw_off); // T# (8 dwords)
+        if (sampler) p.s_load_dwords(2u, s_sdesc, sbase, static_cast<uint8_t>(dw_off + 8u)); // S# (4 dwords)
+        p.s_waitcnt(15u, 7u, 0u);
+    }
+
+    // TEX / TXP / TXL / TXB: the MIMG address is (bias, reference, coordinates, slice, lod) as ACO orders it;
+    // cube directions become face coordinates in [1, 2] and the slice face + 8 * layer (ac_nir_lower_tex_coords)
+    bool emit_sample(const S::Inst& ins) {
+        const TexGeom g = tex_geom(ins.target);
+        const bool txp = ins.op == S::Op::kTxp, txl = ins.op == S::Op::kTxl, txb = ins.op == S::Op::kTxb;
+        if (!g.ok || ins.unit >= kMaxPipeUnits || (txp && g.da()) || (g.ref == kRefS1 && !txl && !txb)) return false;
+        uint8_t dst_v = 0;
+        if (!resolve_dst(ins.dst, &dst_v)) return false;
+        const uint8_t c = kVScr2; // s0 in v16..v19, s1.x and s1.y in v20, v21
+        if (!load_src(ins.src[0], c, false)) return false;
+        if (txl || txb || g.ref == kRefS1) {
+            if (!load_src(ins.src[1], kVScr1, false)) return false;
+            p.v_mov_b32(kVTmp, static_cast<uint16_t>(256u + kVScr1));
+            p.v_mov_b32(static_cast<uint8_t>(kVTmp + 1u), static_cast<uint16_t>(256u + kVScr1 + 1u));
+        }
+        if (txp) {
+            p.v_rcp_f32(kVScr1, static_cast<uint16_t>(256u + c + 3u));
+            for (uint8_t k = 0u; k < 3u; ++k)
+                if (k < g.dims || k == g.ref)
+                    p.v_mul_f32(static_cast<uint8_t>(c + k), static_cast<uint16_t>(256u + c + k), kVScr1);
+        }
+        if (g.layer != kNoComp) { // GFX6-8 truncate the layer: round half to even first
+            const uint8_t l = static_cast<uint8_t>(c + g.layer);
+            if (g.cube) p.v_max_f32(l, 128u, l); // the hardware clamps face + 8 * layer, not the layer
+            p.v_rndne_f32(l, static_cast<uint16_t>(256u + l));
+        }
+        if (g.cube) {
+            const uint16_t x = 256u + c, y = 256u + c + 1u, z = 256u + c + 2u;
+            const uint8_t sc = kVScr1, tc = kVScr1 + 1u, ma = kVScr1 + 2u, id = kVScr1 + 3u;
+            p.v_cubesc_f32(sc, x, y, z);
+            p.v_cubetc_f32(tc, x, y, z);
+            p.v_cubema_f32(ma, x, y, z);
+            p.v_cubeid_f32(id, x, y, z);
+            p.v_and_b32(ma, 255u, ma);
+            p.emit(0x7FFFFFFFu);
+            p.v_rcp_f32(ma, static_cast<uint16_t>(256u + ma));
+            p.v_madak_f32(c, static_cast<uint16_t>(256u + sc), ma, f32_bits(1.5f));
+            p.v_madak_f32(static_cast<uint8_t>(c + 1u), static_cast<uint16_t>(256u + tc), ma, f32_bits(1.5f));
+            if (g.layer != kNoComp)
+                p.v_madmk_f32(static_cast<uint8_t>(c + 2u), static_cast<uint16_t>(256u + c + g.layer), id, f32_bits(8.0f));
+            else
+                p.v_mov_b32(static_cast<uint8_t>(c + 2u), static_cast<uint16_t>(256u + id));
+        }
+        uint16_t slot[8];
+        uint8_t n = 0u;
+        if (txb) slot[n++] = 256u + kVTmp;
+        if (g.ref != kNoComp) slot[n++] = g.ref == kRefS1 ? 256u + kVTmp + 1u : 256u + c + g.ref;
+        for (uint8_t k = 0u; k < g.dims; ++k) slot[n++] = static_cast<uint16_t>(256u + c + k);
+        if (g.layer != kNoComp && !g.cube) slot[n++] = static_cast<uint16_t>(256u + c + g.layer);
+        if (txl) slot[n++] = 256u + kVTmp;
+        for (uint8_t k = 0u; k < n; ++k) p.v_mov_b32(static_cast<uint8_t>(kVScr0 + k), slot[k]); // v8.. below v16
+        const bool sh = g.ref != kNoComp;
+        // IMAGE_SAMPLE{,_C}{,_L,_B,_LZ}: the vertex stage has no derivatives and samples level 0
+        const uint32_t op = txl ? (sh ? 0x2Cu : 0x24u) : txb ? (sh ? 0x2Du : 0x25u) : is_vs() ? (sh ? 0x2Fu : 0x27u)
+                                                                                                : (sh ? 0x28u : 0x20u);
+        load_tex_desc(ins.unit, true);
+        p.mimg_sample_op(op, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu, g.da());
+        p.s_waitcnt(0u, 7u, 15u);
+        store_dst(ins.dst, dst_v, kVTmp, true);
+        return true;
+    }
+
+    // TXF: IMAGE_LOAD_MIP (coordinates, layer, lod) or IMAGE_LOAD without a lod
+    bool emit_fetch(const S::Inst& ins) {
+        const TexGeom g = tex_geom(ins.target);
+        if (!g.ok || g.cube || g.ref != kNoComp || ins.unit >= kMaxPipeUnits) return false;
+        uint8_t dst_v = 0;
+        if (!resolve_dst(ins.dst, &dst_v)) return false;
+        if (!load_src(ins.src[0], kVScr0, false)) return false;
+        const bool lod = ins.src[1].file != S::File::kNone;
+        if (lod && !load_src(ins.src[1], kVScr1, false)) return false;
+        load_tex_desc(ins.unit, false);
+        if (lod) {
+            const uint8_t n = static_cast<uint8_t>(g.dims + (g.layer != kNoComp ? 1u : 0u));
+            p.v_mov_b32(static_cast<uint8_t>(kVScr0 + n), static_cast<uint16_t>(256u + kVScr1));
+        }
+        p.mimg_load_op(lod ? 1u : 0u, kVTmp, kVScr0, s_tdesc, 0xFu, g.da());
+        p.s_waitcnt(0u, 7u, 15u);
+        store_dst(ins.dst, dst_v, kVTmp, false);
+        return true;
+    }
+
+    // TXS from the T# fields as Mesa ac_nir_lower_resinfo computes it on GFX6-8: sizes of BASE_LEVEL + lod, layers
+    // LAST_ARRAY - BASE_ARRAY + 1 (cube arrays in cubes), levels LAST_LEVEL - BASE_LEVEL + 1
+    bool emit_size(const S::Inst& ins) {
+        const TexGeom g = tex_geom(ins.target);
+        if (!g.ok || ins.unit >= kMaxPipeUnits) return false;
+        uint8_t dst_v = 0;
+        if (!resolve_dst(ins.dst, &dst_v)) return false;
+        if (!load_src(ins.src[0], kVScr0, false)) return false;
+        load_tex_desc(ins.unit, false);
+        const uint16_t t2 = s_tdesc + 2u, t3 = s_tdesc + 3u, t4 = s_tdesc + 4u, t5 = s_tdesc + 5u;
+        auto ic = [](uint32_t v) { return static_cast<uint16_t>(128u + v); }; // inline integer constant
+        const uint8_t lvl = kVScr1, w = kVTmp, h = kVTmp + 1u, z = kVTmp + 2u, n = kVTmp + 3u, t = kVScr1 + 1u;
+        p.v_bfe_u32(lvl, t3, ic(12u), ic(4u)); // BASE_LEVEL
+        p.v_add_i32(lvl, static_cast<uint16_t>(256u + kVScr0), lvl);
+        auto minified = [&](uint8_t d, uint16_t word, uint32_t off, uint32_t bits) {
+            p.v_bfe_u32(d, word, ic(off), ic(bits));
+            p.v_add_i32(d, ic(1u), d);
+            p.v_lshrrev_b32(d, static_cast<uint16_t>(256u + lvl), d);
+            p.v_max_u32(d, ic(1u), d);
+        };
+        minified(w, t2, 0u, 14u);
+        p.v_mov_b32(h, 128u), p.v_mov_b32(z, 128u);
+        if (g.dims >= 2u) minified(h, t2, 14u, 14u);
+        if (ins.target == S::TexTarget::k3D) minified(z, t4, 0u, 13u);
+        if (g.layer != kNoComp) {
+            const uint8_t l = g.dims == 1u ? h : z; // 1D arrays report layers in y
+            p.v_bfe_u32(l, t5, ic(13u), ic(13u));
+            p.v_bfe_u32(t, t5, ic(0u), ic(13u));
+            p.v_sub_i32(l, static_cast<uint16_t>(256u + l), t);
+            p.v_add_i32(l, ic(1u), l);
+            if (g.cube) { // faces / 6 = mulhi(faces, 0xAAAAAAAB) >> 2
+                p.v_mov_imm32(t, 0xAAAAAAABu);
+                p.v_mul_hi_u32(l, static_cast<uint16_t>(256u + l), static_cast<uint16_t>(256u + t));
+                p.v_lshrrev_b32(l, ic(2u), l);
+            }
+        }
+        p.v_bfe_u32(n, t3, ic(16u), ic(4u)); // LAST_LEVEL
+        p.v_bfe_u32(t, t3, ic(12u), ic(4u));
+        p.v_sub_i32(n, static_cast<uint16_t>(256u + n), t);
+        p.v_add_i32(n, ic(1u), n);
+        store_dst(ins.dst, dst_v, kVTmp, false);
+        return true;
     }
 
     bool emit_inst(const S::Inst& ins) {
@@ -552,82 +715,11 @@ struct CgCtx {
                 return true;
             }
 
-            // No cube targets. With them, TXS on cube arrays must report cubes: Mesa reads it from descriptor fields
-            // with the cube descriptor depth = layers / 6 (ac_nir_lower_resinfo.c, radv_image_view.c), not IMAGE_GET_RESINFO.
             case S::Op::kTex:
             case S::Op::kTxp:
             case S::Op::kTxl:
-            case S::Op::kTxb: {
-                const bool is_1d = (ins.target == S::TexTarget::k1D);
-                const bool is_2d = (ins.target == S::TexTarget::k2D);
-                const bool is_3d = (ins.target == S::TexTarget::k3D);
-                const bool is_sh2d = (ins.target == S::TexTarget::kShadow2D);
-                if ((!is_1d && !is_2d && !is_3d && !is_sh2d) || ins.unit >= kMaxPipeUnits) return false;
-                uint8_t dst_v = 0;
-                if (!resolve_dst(ins.dst, &dst_v)) return false;
-                if (!load_src(ins.src[0], kVScr0, false)) return false;
-
-                if (ins.op == S::Op::kTxp) {
-                    p.v_rcp_f32(kVScr2, static_cast<uint16_t>(256u + kVScr0 + 3u));
-                    p.v_mul_f32(kVScr0, static_cast<uint16_t>(256u + kVScr0), kVScr2);
-                    if (!is_1d) {
-                        p.v_mul_f32(static_cast<uint8_t>(kVScr0 + 1u),
-                                    static_cast<uint16_t>(256u + kVScr0 + 1u), kVScr2);
-                    }
-                    if (is_3d || is_sh2d) {
-                        p.v_mul_f32(static_cast<uint8_t>(kVScr0 + 2u),
-                                    static_cast<uint16_t>(256u + kVScr0 + 2u), kVScr2);
-                    }
-                }
-
-                meta.tex_mask |= (1u << ins.unit);
-                const uint8_t sbase = is_vs() ? 4u : 0u; // VS: s[4:5]=vs_tex, FS: s[0:1]=fs_tex
-                const uint8_t dw_off = static_cast<uint8_t>(ins.unit * 12u);
-                p.s_load_dwords(3u, s_tdesc, sbase, dw_off);                           // T# (8 dwords)
-                p.s_load_dwords(2u, s_sdesc, sbase, static_cast<uint8_t>(dw_off + 8u)); // S# (4 dwords)
-                p.s_waitcnt(15u, 7u, 0u);
-
-                if (is_sh2d) {
-                    // Shadow 2D: input (u, v, ref_z) -> MIMG vaddr (ref_z, u, v[, lod])
-                    p.v_mov_b32(kVScr2, static_cast<uint16_t>(256u + kVScr0 + 2u)); // ref_z
-                    p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 2u), static_cast<uint16_t>(256u + kVScr0 + 1u)); // v
-                    p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 1u), static_cast<uint16_t>(256u + kVScr0));      // u
-                    p.v_mov_b32(kVScr0, static_cast<uint16_t>(256u + kVScr2));                                 // ref_z
-                    if (ins.op == S::Op::kTxl) {
-                        if (!load_src(ins.src[1], kVScr1, false)) return false;
-                        p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 3u), static_cast<uint16_t>(256u + kVScr1));
-                        p.mimg_sample_op(44u /*IMAGE_SAMPLE_C_L*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
-                    } else if (is_vs()) {
-                        p.mimg_sample_op(47u /*IMAGE_SAMPLE_C_LZ*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
-                    } else {
-                        p.mimg_sample_op(40u /*IMAGE_SAMPLE_C*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
-                    }
-                } else if (ins.op == S::Op::kTxl || ins.op == S::Op::kTxb) {
-                    if (!load_src(ins.src[1], kVScr1, false)) return false;
-                    const uint8_t ncoord = is_1d ? 1u : (is_3d ? 3u : 2u);
-                    if (ins.op == S::Op::kTxl) {
-                        p.v_mov_b32(static_cast<uint8_t>(kVScr0 + ncoord), static_cast<uint16_t>(256u + kVScr1));
-                        p.mimg_sample_op(36u /*IMAGE_SAMPLE_L*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
-                    } else {
-                        // IMAGE_SAMPLE_B: bias comes FIRST (bias, coords...)
-                        for (uint8_t c = ncoord; c > 0u; --c) {
-                            p.v_mov_b32(static_cast<uint8_t>(kVScr0 + c),
-                                        static_cast<uint16_t>(256u + kVScr0 + c - 1u));
-                        }
-                        p.v_mov_b32(kVScr0, static_cast<uint16_t>(256u + kVScr1));
-                        p.mimg_sample_op(37u /*IMAGE_SAMPLE_B*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
-                    }
-                } else if (is_vs()) {
-                    // Vertex stage has no pixel-quad derivatives -> use IMAGE_SAMPLE_LZ (op 39)
-                    p.mimg_sample_op(39u /*IMAGE_SAMPLE_LZ*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
-                } else {
-                    p.mimg_sample(kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
-                }
-                p.s_waitcnt(0u, 7u, 15u);
-                store_dst(ins.dst, dst_v, kVTmp, true);
-                return true;
-            }
-
+            case S::Op::kTxb:
+                return emit_sample(ins);
             case S::Op::kTg4:
             case S::Op::kLodq: {
                 // IMAGE_GATHER4_LZ / _C_LZ (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py)
@@ -668,31 +760,11 @@ struct CgCtx {
                 return true;
             }
 
-            case S::Op::kTxf: {
-                const bool is_1d = (ins.target == S::TexTarget::k1D);
-                const bool is_2d = (ins.target == S::TexTarget::k2D);
-                const bool is_3d = (ins.target == S::TexTarget::k3D);
-                if ((!is_1d && !is_2d && !is_3d) || ins.unit >= kMaxPipeUnits) return false;
-                uint8_t dst_v = 0;
-                if (!resolve_dst(ins.dst, &dst_v)) return false;
-                if (!load_src(ins.src[0], kVScr0, false)) return false;
-                meta.tex_mask |= (1u << ins.unit);
-                const uint8_t sbase = is_vs() ? 4u : 0u;
-                const uint8_t dw_off = static_cast<uint8_t>(ins.unit * 12u);
-                p.s_load_dwords(3u, s_tdesc, sbase, dw_off);
-                p.s_waitcnt(15u, 7u, 0u);
-                if (ins.src[1].file != S::File::kNone) {
-                    if (!load_src(ins.src[1], kVScr1, false)) return false;
-                    const uint8_t ncoord = is_1d ? 1u : (is_3d ? 3u : 2u);
-                    p.v_mov_b32(static_cast<uint8_t>(kVScr0 + ncoord), static_cast<uint16_t>(256u + kVScr1));
-                    p.mimg_load_op(1u /*IMAGE_LOAD_MIP*/, kVTmp, kVScr0, s_tdesc, 0xFu);
-                } else {
-                    p.mimg_load_op(0u /*IMAGE_LOAD*/, kVTmp, kVScr0, s_tdesc, 0xFu);
-                }
-                p.s_waitcnt(0u, 7u, 15u);
-                store_dst(ins.dst, dst_v, kVTmp, false);
-                return true;
-            }
+            case S::Op::kTxf:
+                return emit_fetch(ins);
+
+            case S::Op::kTxs:
+                return emit_size(ins);
 
             case S::Op::kTxd: {
                 if (ins.target != S::TexTarget::k2D || ins.unit >= kMaxPipeUnits) return false;
