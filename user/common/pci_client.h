@@ -7,20 +7,17 @@
 
 namespace usr {
 
-// Match one complete driver field within a /dev/pci row.
-inline bool pci_driver_is(const char* line, size_t len, const char* driver) {
-    constexpr char key[] = " drv=";
-    const size_t n = cstr_len(driver);
-    for (size_t i = 0; i + sizeof(key) - 1 + n < len; ++i) {
-        size_t j = 0;
-        while (j < sizeof(key) - 1 && line[i + j] == key[j]) ++j;
-        if (j != sizeof(key) - 1) continue;
-        const char* name = line + i + j;
-        for (size_t k = 0; k < n; ++k) if (name[k] != driver[k]) return false;
-        return name[n] == ' ';
+// Match one complete field within a /dev/pci row, key with the space before and the '=' after it.
+inline bool pci_field_is(const char* line, size_t len, const char* key, const char* value) {
+    const size_t k = cstr_len(key), n = cstr_len(value);
+    for (size_t i = 0; i + k + n < len; ++i) {
+        if (__builtin_memcmp(line + i, key, k) != 0) continue;
+        return __builtin_memcmp(line + i + k, value, n) == 0 && line[i + k + n] == ' ';
     }
     return false;
 }
+
+inline bool pci_driver_is(const char* line, size_t len, const char* driver) { return pci_field_is(line, len, " drv=", driver); }
 
 inline int32_t pci_command(abi::IoRing& ring, const char* cmd, size_t len) {
     const int32_t fd = p9_open(ring, "/dev/pci", abi::kOpenWrite);

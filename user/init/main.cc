@@ -196,7 +196,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"net-srv",   abi::kCapNet | abi::kCapServer,     -1},
         {"tmpfs-srv", abi::kCapServer,                    -1},
     };
-    ManagedSvc daemons[15] = {
+    ManagedSvc daemons[] = {
         {"syslogd",  abi::kCapBind, -1},
         {"httpd",    abi::kCapBind, -1},
         // Login shells inherit rshd's caps, which match the console sh (#7).
@@ -214,6 +214,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"hfs-srv",  abi::kCapServer, -1},
         {"wm-srv",   abi::kCapConsole | abi::kCapServer, -1},
         {"usb-srv",  abi::kCapConsole | abi::kCapServer, -1},
+        {"acpi-srv", abi::kCapServer | abi::kCapSuper, -1},
     };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.
@@ -233,6 +234,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         svcs[4].pid = spawn_with_caps(ring, svcs[4].name, svcs[4].caps, abi::kSpawnServer);
     }
 
+#if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
+    // The ACPI start methods come before the drivers: they may switch devices off.
+    if (file_contains(ring, "/dev/acpi", "acpi=ok")) {
+        ManagedSvc& acpi = daemons[15];
+        daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
+        acpi.pid = spawn_with_caps(ring, acpi.name, acpi.caps, abi::kSpawnServer);
+        if (acpi.pid >= 0) wait_for_service(ring, "/acpi/devices", acpi.pid);
+    }
+#endif
+
     // blk-srv and the other class drivers are waiting for it.
     ManagedSvc& usb = daemons[14];
     if (file_contains(ring, "/dev/pci", "cls=0c:03")) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
@@ -241,8 +252,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
     // ext2-srv serves /ext2 once mounted; a diskless boot gets an empty in-memory volume.
     if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
-    // Starts the ACPI service; PCI devices wait until /dev/drivers is used.
-    if (file_contains(ring, "/dev/acpi", "acpi=ok")) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
 #else
     // The headless shell reads /fs/ls immediately.
     if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls", svcs[2].pid);
