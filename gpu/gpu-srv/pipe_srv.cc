@@ -2004,7 +2004,10 @@ int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait
     const QueryObj* q = find_query(pc, id);
     if (!q || q->active) return abi::kErrInval;
     uint64_t hw = 0;
-    const fb::QueryState s = q->hw && hw_queries(dev) ? dev->pipe_query_result(dev, q->hw, wait, hw) : fb::QueryState::kReady;
+    // A lost device keeps at most pipe_query_result of its query hooks
+    const fb::QueryState s = !q->hw                 ? fb::QueryState::kReady
+                             : dev->pipe_query_result ? dev->pipe_query_result(dev, q->hw, wait, hw)
+                                                      : fb::QueryState::kLost;
     if (s == fb::QueryState::kPending) return wait ? abi::kErrIo : 0;
     bool lost = q->lost || s == fb::QueryState::kLost;
     if (s == fb::QueryState::kLost && pc.losses) {
