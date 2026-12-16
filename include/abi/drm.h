@@ -310,8 +310,9 @@ enum class Fmt2d : uint32_t {
 // alpha 1. Pixels outside the rectangles never change. Same-format kSrc without scaling is exact. Otherwise
 // one rectangle is within 1 step of the destination format for kClear, kSrc, kDst and kAdd, and within 2 for the
 // operators with other factors: a GPU may round the colour and the factors to the precision of the destination
-// before it blends. kCompLinear adds 1 step. Rectangles draw in order; source and mask are read as they were before
-// the command, also when they overlap the destination. Rectangles with a zero or negative destination size or
+// before it blends. kCompLinear adds 1 step, and 5 or 6-bit sources into 10-bit destinations add 2, as samplers may
+// widen them to 8 bits first. Rectangles draw in order; source and mask are read as they were before the command,
+// also when they overlap the destination. Rectangles with a zero or negative destination size or
 // without source pixels draw nothing. Invalid commands fail before anything is drawn.
 enum class CompOp : uint32_t { //   Fs       Fd
     kClear,       //   0        0

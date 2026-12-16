@@ -57,9 +57,13 @@ Precision for one rectangle, in steps of the destination format:
 | `kClear`, `kSrc`, `kDst`, `kAdd` | 1 |
 | Operators with other factors, text | 2 |
 | With `kCompLinear` | 1 more |
+| 5 and 6-bit sources into the 10-bit formats | 2 more |
 
 The second step exists because a blend unit may round colour and factors to the precision of the target before
 it blends. llvmpipe does so and was measured at up to 1.43 steps. The CPU path stays within 1 step.
+
+Samplers may widen 5 and 6-bit channels to 8 bits by repeating the top bits, as the DG1 does. That is at most 2.9
+steps of a 10-bit channel away from the exact value.
 
 ### Text
 

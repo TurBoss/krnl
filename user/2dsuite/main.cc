@@ -197,6 +197,11 @@ struct Expect {
     static int tolerance(CompOp op, bool linear) {
         return 1 + (op > CompOp::kDst && op < CompOp::kAdd) + linear;
     }
+    // A sampler may widen 5 and 6-bit channels to 8 bits by repeating the top ones, up to 2.9 steps of 10 bits off.
+    static int widened(Fmt2d src, Fmt2d dst) {
+        const int from = layout(src).bits[0], to = layout(dst).bits[0];
+        return (from == 5 || from == 6) && to == 10 ? 2 : 0;
+    }
     void draw(int x, int y, const Color& v, int tol) {
         Color& o = at(x, y);
         o = v;
@@ -335,7 +340,7 @@ template <int N> bool composite(const Comp& c, const Rect (&rects)[N], const cha
                 const bool exact = c.op == CompOp::kClear ||
                                    (c.op == CompOp::kSrc && c.src && c.src->f == dst.f && !c.mask && !straight && !linear &&
                                     c.color == 0xffffffffu && r.sw == r.dw && r.sh == r.dh);
-                e.draw(x, y, blend(c.op, s, e.at(x, y)), exact ? 0 : e.tolerance(c.op, linear));
+                e.draw(x, y, blend(c.op, s, e.at(x, y)), exact ? 0 : e.tolerance(c.op, linear) + (c.src ? e.widened(c.src->f, dst.f) : 0));
             }
     usr::Drm2d& d = dst.d;
     d.begin(GpuCmdOp::kComposite);
@@ -413,7 +418,7 @@ void fills_and_copies(usr::Drm2d& d) {
             Expect e(a);
             for (int y = 0; y < 10; ++y)
                 for (int x = 0; x < 30; ++x)
-                    e.draw(4 + x, 1 + y, same ? a.unpack(b.raw(b.px, 2 + x, 3 + y)) : b.get(2 + x, 3 + y), same ? 0 : 1);
+                    e.draw(4 + x, 1 + y, same ? a.unpack(b.raw(b.px, 2 + x, 3 + y)) : b.get(2 + x, 3 + y), same ? 0 : 1 + e.widened(b.f, a.f));
             d.begin(GpuCmdOp::kBlit2d), d.put(a.h, b.h, 4u, 1u, 2u, 3u, 30u, 10u), d.end();
             compare(a, e, d.submit(), label("copy", name(b.f), "to", name(a.f)));
         }
