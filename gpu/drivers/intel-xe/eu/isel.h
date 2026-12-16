@@ -126,7 +126,7 @@ private:
     // Sends mlen GRFs of msg and returns the response of rlen GRFs
     Opnd send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header = false);
     Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
-    void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat);
+    void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t gather = 0);
     void urb_writes();
     void rt_writes();
 };
