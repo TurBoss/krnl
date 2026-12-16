@@ -16,7 +16,6 @@
 
 namespace {
 
-constexpr size_t kFbShmMaxBytes = abi::kDrmShmMaxBytes;
 
 usr::ShmVaMap g_shm; // Mapping::owner = client pid
 
@@ -40,7 +39,7 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t client_pid = 0
         // Stale mapping from an exited client whose shm_id was recycled by the kernel.
         unmap_client_shm_id(ring, shm_id);
     }
-    char* va = g_shm.map(ring, shm_id, kFbShmMaxBytes);
+    char* va = g_shm.map(ring, shm_id, abi::kDrmShmWindowMax);
     if (!va) return nullptr;
     usr::ShmVaMap::Mapping* m = g_shm.entry(shm_id);
     if (m->owner == 0u) m->owner = client_pid;
@@ -261,6 +260,21 @@ size_t shm_lower(const gpu::Vec<uint32_t>& v, uint32_t id) {
 bool client_can_use_shm(const DrmClientCtx& cctx, uint32_t shm_id) {
     const size_t i = shm_lower(cctx.allowed_shms, shm_id);
     return shm_id > 0u && i < cctx.allowed_shms.size() && cctx.allowed_shms[i] == shm_id;
+}
+
+// Client memory of a request, need bytes at cs_shm_off; avail is all from there to the object's end.
+// nullptr leaves the reason in status.
+uint8_t* client_data(abi::IoRing& ring, const DrmClientCtx& cctx, const abi::DrmReq& req, uint64_t need, int32_t& status,
+                     uint64_t* avail = nullptr) {
+    status = abi::kErrInval;
+    if (!req.cs_shm_id) return nullptr;
+    if (!client_can_use_shm(cctx, req.cs_shm_id)) return status = abi::kErrPerm, nullptr;
+    char* base = map_client_shm(ring, req.cs_shm_id);
+    const uint64_t size = base ? g_shm.entry(req.cs_shm_id)->size : 0u;
+    if (!base || req.cs_shm_off > size || need > size - req.cs_shm_off) return nullptr;
+    if (avail) *avail = size - req.cs_shm_off;
+    status = 0;
+    return reinterpret_cast<uint8_t*>(base) + req.cs_shm_off;
 }
 
 void allow_client_shm(DrmClientCtx& cctx, uint32_t shm_id) {
@@ -1616,14 +1630,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         const uint8_t* cs_ptr = nullptr;
         size_t cs_len = req.cs_bytes;
         if (req.cs_shm_id != 0) {
-            if (!client_can_use_shm(cctx, req.cs_shm_id)) {
-                resp.status = abi::kErrPerm;
+            cs_ptr = client_data(ring, cctx, req, cs_len, resp.status);
+            if (resp.status == abi::kErrPerm) {
                 cctx.last_resp = resp;
                 return;
-            }
-            char* cshm = map_client_shm(ring, req.cs_shm_id);
-            if (cshm && req.cs_shm_off <= kFbShmMaxBytes && cs_len <= kFbShmMaxBytes - req.cs_shm_off) {
-                cs_ptr = reinterpret_cast<const uint8_t*>(cshm + req.cs_shm_off);
             }
         } else if (len >= sizeof(abi::DrmReq) && cs_len <= len - sizeof(abi::DrmReq)) {
             cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
@@ -1636,65 +1646,42 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kPipeCaps) {
         abi::PipeCaps caps;
         gpusrv::pipe_caps(dev, caps);
-        char* cshm = nullptr;
-        if (req.cs_shm_id == 0u || req.cs_shm_off > kFbShmMaxBytes || kFbShmMaxBytes - req.cs_shm_off < sizeof(caps)) {
-            resp.status = abi::kErrInval;
-        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
-            resp.status = abi::kErrPerm;
-        } else if (!(cshm = map_client_shm(ring, req.cs_shm_id))) {
-            resp.status = abi::kErrInval;
-        } else {
+        if (uint8_t* out = client_data(ring, cctx, req, sizeof(caps), resp.status)) {
             const auto* src = reinterpret_cast<const uint32_t*>(&caps);
-            for (size_t i = 0; i < sizeof(caps) / 4; ++i) abi::wr_le32(reinterpret_cast<uint8_t*>(cshm + req.cs_shm_off) + i * 4, src[i]);
-            resp.status = 0;
+            for (size_t i = 0; i < sizeof(caps) / 4; ++i) abi::wr_le32(out + i * 4, src[i]);
             resp.size = sizeof(caps);
         }
     } else if (op == abi::DrmOp::kPipeQuery) {
         abi::PipeQueryResult r{};
-        char* cshm = nullptr;
-        if (!cctx.pipe || req.cs_shm_id == 0u || req.cs_shm_off > kFbShmMaxBytes ||
-            kFbShmMaxBytes - req.cs_shm_off < sizeof(r)) {
+        uint8_t* out = client_data(ring, cctx, req, sizeof(r), resp.status);
+        if (out && !cctx.pipe) {
             resp.status = abi::kErrInval;
-        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
-            resp.status = abi::kErrPerm;
-        } else if (!(cshm = map_client_shm(ring, req.cs_shm_id))) {
-            resp.status = abi::kErrInval;
-        } else if ((resp.status = gpusrv::pipe_query_result(dev, *cctx.pipe, req.handle,
-                                                            req.flags & abi::kPipeQueryWait, r)) == 0) {
-            auto* out = reinterpret_cast<uint8_t*>(cshm + req.cs_shm_off);
+        } else if (out && (resp.status = gpusrv::pipe_query_result(dev, *cctx.pipe, req.handle,
+                                                                   req.flags & abi::kPipeQueryWait, r)) == 0) {
             abi::wr_le32(out, r.size), abi::wr_le32(out + 4, r.available);
             abi::wr_le32(out + 8, static_cast<uint32_t>(r.value)), abi::wr_le32(out + 12, static_cast<uint32_t>(r.value >> 32));
             resp.size = sizeof(r);
         }
     } else if (op == abi::DrmOp::kBufRead) {
         gpusrv::BoView v;
-        char* cshm = nullptr;
-        if (req.cs_shm_id == 0u || req.cs_shm_off > kFbShmMaxBytes || req.width > kFbShmMaxBytes - req.cs_shm_off) {
+        uint8_t* out = client_data(ring, cctx, req, req.width, resp.status);
+        if (out && (!gpusrv::bo_view(dev, req.handle, cctx.client_pid, v) || req.x > v.size || req.width > v.size - req.x)) {
             resp.status = abi::kErrInval;
-        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
-            resp.status = abi::kErrPerm;
-        } else if (!gpusrv::bo_view(dev, req.handle, cctx.client_pid, v) || req.x > v.size || req.width > v.size - req.x ||
-                   !(cshm = map_client_shm(ring, req.cs_shm_id))) {
-            resp.status = abi::kErrInval;
-        } else {
+        } else if (out) {
             if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
             const volatile uint8_t* src = v.cpu + req.x;
-            for (uint32_t i = 0; i < req.width; ++i) cshm[req.cs_shm_off + i] = static_cast<char>(src[i]);
-            resp.status = 0;
+            for (uint32_t i = 0; i < req.width; ++i) out[i] = src[i];
             resp.size = req.width;
         }
     } else if (op == abi::DrmOp::kReadPixels) {
         const uint32_t target_h = (req.handle != 0u) ? req.handle : g_active_crtc_handle;
         SurfaceView s{};
         bool perm_denied = false;
-        if (req.cs_shm_id == 0u) {
-            resp.status = abi::kErrInval;
-        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
-            resp.status = abi::kErrPerm;
-        } else if (!resolve_surface(dev, target_h, &s, cctx.client_pid, cctx.client_uid, &perm_denied)) {
+        uint64_t avail = 0;
+        uint8_t* data = client_data(ring, cctx, req, 0, resp.status, &avail);
+        if (data && !resolve_surface(dev, target_h, &s, cctx.client_pid, cctx.client_uid, &perm_denied)) {
             resp.status = perm_denied ? abi::kErrPerm : abi::kErrInval;
-        } else {
-            char* cshm = map_client_shm(ring, req.cs_shm_id);
+        } else if (data) {
             uint32_t loff = 0, lw = s.width, lh = s.height, lp = s.stride;
             const bool raw = (req.flags & abi::kReadPixelsRaw) != 0u;
             gpusrv::BoView v;
@@ -1702,7 +1689,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                                (raw || (v.flags & abi::kGemFlag2d) != 0u);
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
                                       : !raw && (s.bpp == 32u || s.bpp == 16u);
-            if (!fmt_ok || !cshm || req.width == 0 || req.height == 0 ||
+            if (!fmt_ok || req.width == 0 || req.height == 0 ||
                 !tex_level(s, req.levels, loff, lw, lh, lp) || req.x >= lw || req.y >= lh) {
                 resp.status = abi::kErrInval;
             } else {
@@ -1710,8 +1697,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 const uint32_t rh = (req.height <= lh - req.y) ? req.height : (lh - req.y);
                 const uint64_t raw_row = as_2d ? gpu::fmt2d(v.fmt).row_bytes(rw) : 0u;
                 const uint64_t need64 = raw ? ((raw_row + 3u) & ~uint64_t{3}) * rh : uint64_t{rw} * rh * 4u;
-                const bool fits = req.cs_shm_off <= kFbShmMaxBytes && need64 <= kFbShmMaxBytes - req.cs_shm_off;
-                auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
+                const bool fits = need64 <= avail;
+                auto* out = reinterpret_cast<uint32_t*>(data);
                 const bool copied = fits && !as_2d && s.is_vram && s.bpp == 32u && dev->hw_read_rect &&
                                     dev->hw_read_rect(dev, s.vram_off, loff, lp * 4u, req.x, req.y, rw, rh, out);
                 // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
@@ -1831,21 +1818,12 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (req.cs_shm_id == 0u) {
             resp.status = 0;
             resp.size   = total_bytes;
-        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
-            resp.status = abi::kErrPerm;
-        } else if (req.cs_shm_off > kFbShmMaxBytes) {
-            resp.status = abi::kErrInval;
-        } else if (char* cshm = map_client_shm(ring, req.cs_shm_id)) {
-            const uint32_t max_avail = static_cast<uint32_t>(kFbShmMaxBytes - req.cs_shm_off);
-            uint32_t cap = (req.cs_bytes != 0u && req.cs_bytes < max_avail) ? req.cs_bytes : max_avail;
+        } else if (uint64_t avail; uint8_t* dst = client_data(ring, cctx, req, 0, resp.status, &avail)) {
+            const uint32_t cap = static_cast<uint32_t>(req.cs_bytes != 0u && req.cs_bytes < avail ? req.cs_bytes : avail);
             const uint32_t ncopy = (total_bytes < cap) ? total_bytes : (cap - (cap % static_cast<uint32_t>(sizeof(abi::DrmModeInfo))));
-            auto* dst = reinterpret_cast<uint8_t*>(cshm + req.cs_shm_off);
             const auto* src = reinterpret_cast<const uint8_t*>(modes.data());
             for (uint32_t i = 0u; i < ncopy; ++i) dst[i] = src[i];
-            resp.status = 0;
             resp.size   = ncopy;
-        } else {
-            resp.status = abi::kErrInval;
         }
     } else if (op == abi::DrmOp::kModeGetEdid) {
         const uint32_t total = (dev->edid_data && dev->edid_len > 0u) ? static_cast<uint32_t>(dev->edid_len) : 0u;
@@ -1853,21 +1831,12 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.status = 0;
             resp.size   = total;
             resp.handle = 0u;
-        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
-            resp.status = abi::kErrPerm;
-        } else if (req.cs_shm_off > kFbShmMaxBytes) {
-            resp.status = abi::kErrInval;
-        } else if (char* cshm = map_client_shm(ring, req.cs_shm_id)) {
-            const uint32_t max_avail = static_cast<uint32_t>(kFbShmMaxBytes - req.cs_shm_off);
-            const uint32_t cap = (req.cs_bytes != 0u && req.cs_bytes < max_avail) ? req.cs_bytes : max_avail;
+        } else if (uint64_t avail; uint8_t* dst = client_data(ring, cctx, req, 0, resp.status, &avail)) {
+            const uint32_t cap = static_cast<uint32_t>(req.cs_bytes != 0u && req.cs_bytes < avail ? req.cs_bytes : avail);
             const uint32_t ncopy = (total < cap) ? total : cap;
-            auto* dst = reinterpret_cast<uint8_t*>(cshm + req.cs_shm_off);
             for (uint32_t i = 0u; i < ncopy; ++i) dst[i] = dev->edid_data[i];
-            resp.status = 0;
             resp.size   = total;
             resp.handle = ncopy;
-        } else {
-            resp.status = abi::kErrInval;
         }
     }
     cctx.last_resp = resp;
@@ -1916,13 +1885,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         int32_t reply_code = 0;
         char* shm = nullptr;
         if (msg.shm_id != 0) {
-            if (msg.shm_offset > kFbShmMaxBytes || msg.len > kFbShmMaxBytes - msg.shm_offset) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                                   0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
-                continue;
-            }
             shm = map_client_shm(ring, msg.shm_id, msg.client_id);
-            if (!shm) {
+            const uint64_t size = shm ? g_shm.entry(msg.shm_id)->size : 0u;
+            if (!shm || msg.shm_offset > size || msg.len > size - msg.shm_offset) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
                 continue;

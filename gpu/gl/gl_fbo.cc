@@ -234,39 +234,26 @@ void rt_load(GlContext& g, GlTexture& t, GlTexRt& rt) {
     }
     if (!g.shm_buf || !t.gem_handle) return;
     flush_tris();
-    flush_cs();
-    const uint32_t cap = static_cast<uint32_t>((kGlShmBytes - 128u) / 4u);
-    const uint32_t rows = w <= cap ? cap / w : 0u;
-    if (!rows) return;
-    auto* line = static_cast<uint32_t*>(usr::malloc(static_cast<size_t>(w) * rows * 4u));
-    if (!line) return set_err(GL_OUT_OF_MEMORY);
-    const uint32_t up_rows = static_cast<uint32_t>((kGlCsBytes / 4u - 6u) / w);
-    for (uint32_t y = 0; y < h; y += rows) {
-        const uint32_t rh = h - y < rows ? h - y : rows;
-        abi::DrmReq rp{};
-        rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
-        rp.handle = t.gem_handle, rp.levels = rt.level;
-        rp.x = 0, rp.y = y, rp.width = w, rp.height = rh;
-        rp.cs_shm_id = g.shm_id, rp.cs_shm_off = 128u, rp.cs_bytes = w * rh * 4u;
-        abi::DrmResp resp{};
-        if (!drm_call(rp, &resp) || resp.width != w) continue;
-        __builtin_memcpy(line, g.shm_buf + 128u, static_cast<size_t>(w) * rh * 4u);
+    gpu::Vec<uint32_t> copy; // the command stream shares the window with the tile
+    RectReader rd(t.gem_handle, rt.level, 0u, 0u, w, h);
+    for (ReadTile tile; rd.next(tile); flush_cs()) {
+        if (!copy.resize(size_t{tile.w} * tile.h)) return set_err(GL_OUT_OF_MEMORY);
+        __builtin_memcpy(copy.data(), tile.px, copy.size() * 4u);
+        const uint32_t up_rows = static_cast<uint32_t>((kGlCsBytes / 4u - 6u) / tile.w);
         // texture row y + r is render target row h - 1 - (y + r)
-        for (uint32_t r0 = 0; r0 < rh && up_rows; r0 += up_rows) {
-            const uint32_t n = rh - r0 < up_rows ? rh - r0 : up_rows;
-            cs_reserve((6u + n * w) * 4u);
-            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUpload, static_cast<uint16_t>(6u + n * w)));
+        for (uint32_t r0 = 0; r0 < tile.h && up_rows; r0 += up_rows) {
+            const uint32_t n = tile.h - r0 < up_rows ? tile.h - r0 : up_rows;
+            cs_reserve((6u + n * tile.w) * 4u);
+            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUpload, static_cast<uint16_t>(6u + n * tile.w)));
             cs_push(rt.handle);
-            cs_push(0u);
-            cs_push(h - (y + r0 + n));
-            cs_push(w);
+            cs_push(tile.x);
+            cs_push(h - (tile.y + r0 + n));
+            cs_push(tile.w);
             cs_push(n);
             for (uint32_t r = 0; r < n; ++r)
-                for (uint32_t c = 0; c < w; ++c) cs_push(line[(r0 + n - 1u - r) * w + c]);
+                for (uint32_t c = 0; c < tile.w; ++c) cs_push(copy[size_t{r0 + n - 1u - r} * tile.w + c]);
         }
     }
-    usr::free(line);
-    flush_cs();
 }
 
 // Copies a render target back into both texture copies, flipping it to the texture's bottom-up rows.
@@ -1016,27 +1003,13 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
     } else if (depth || z) {
         return;
     }
-    flush_cs();
-    const uint32_t cap = static_cast<uint32_t>((kGlShmBytes - 128u) / 4u);
-    const uint32_t tile_w = w < cap ? w : cap, rows = cap / tile_w;
     const GLenum base = t.base_fmt;
-    for (uint32_t y = 0; y < h; y += rows) {
-        const uint32_t rh = h - y < rows ? h - y : rows;
-        for (uint32_t x = 0; x < w; x += tile_w) {
-            const uint32_t rw = w - x < tile_w ? w - x : tile_w;
-            abi::DrmReq rp{};
-            rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
-            rp.handle = src, rp.levels = src_level, rp.x = x, rp.y = y, rp.width = rw, rp.height = rh;
-            rp.cs_shm_id = g.shm_id, rp.cs_shm_off = 128u, rp.cs_bytes = rw * rh * 4u;
-            abi::DrmResp resp{};
-            if (!drm_call(rp, &resp) || !resp.width) continue;
-            const auto* px = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
-            for (uint32_t r = 0; r < rh && r < resp.height; ++r)
-                for (uint32_t c = 0; c < rw && c < resp.width; ++c)
-                    pack_tex_texel(base, px[r * resp.width + c], format, type,
-                                   dst + (g.pack_skip_rows + y + r) * stride + (g.pack_skip_px + x + c) * bpp);
-        }
-    }
+    RectReader rd(src, src_level, 0u, 0u, w, h);
+    for (ReadTile tile; rd.next(tile);)
+        for (uint32_t r = 0; r < tile.h; ++r)
+            for (uint32_t c = 0; c < tile.w; ++c)
+                pack_tex_texel(base, tile.row(r)[c], format, type,
+                               dst + (g.pack_skip_rows + tile.y + r) * stride + (g.pack_skip_px + tile.x + c) * bpp);
     if (tmp) gem_free(tmp);
 }
 

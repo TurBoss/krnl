@@ -46,7 +46,9 @@ constexpr uint32_t kDrmCapTexAny     = 1u << 12; // Textured draws take any size
 constexpr uint32_t kDrmCapComposite  = 1u << 13; // 2D surfaces (kGemFlag2d), kComposite, kText and converting kBlit2d
 constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute on the GPU
 
-// Largest client SHM object the server maps: command streams and read-back data.
+// Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
+constexpr uint32_t kDrmShmWindowMax = 64u << 20;
+// Usual size of a client's SHM object: command streams and small transfers. Larger ones save round trips.
 #if (__SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)) || defined(__i386__)
 constexpr uint32_t kDrmShmMaxBytes = 65536u;
 #else

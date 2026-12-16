@@ -1190,14 +1190,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     usr::ring_init(g.ring);
     // Display lists and GLSL objects live on the user heap; keep an application's own setup.
     usr::init_heap(&g.ring);
-    const int32_t shm_id = usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(kGlShmBytes), 0, 1));
-    const uintptr_t shm_va = shm_id > 0 ? usr::shm_map(g.ring, static_cast<uint32_t>(shm_id), static_cast<uint32_t>(kGlShmBytes)) : 0;
-    if (shm_va == 0) {
-        if (shm_id > 0) usr::shm_unmap(g.ring, static_cast<uint32_t>(shm_id));
-        return false;
-    }
-    g.shm_id = shm_id;
-    g.shm_buf = reinterpret_cast<char*>(shm_va);
+    if (!shm_reserve(kGlShmBytes)) return false;
 
     int32_t fd = usr::p9_open(g.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
     while (fd == abi::kErrAgain) fd = usr::p9_open(g.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
@@ -5585,28 +5578,10 @@ void glint::tex_pipe_refresh(GlTexture& t) {
     const uint32_t w0 = t.width, h0 = t.height;
     auto* cur = static_cast<uint32_t*>(usr::malloc(static_cast<size_t>(w0) * h0 * 4u));
     if (!cur) { set_err(GL_OUT_OF_MEMORY); return; }
-    const uint32_t max_tile_w = static_cast<uint32_t>((kGlShmBytes - 128u) / 4u);
-    const uint32_t tile_w = (w0 <= max_tile_w) ? w0 : max_tile_w;
-    const size_t max_rows = (kGlShmBytes - 128u) / (static_cast<size_t>(tile_w) * 4u);
-    const uint32_t strip_h = (max_rows > 0u) ? static_cast<uint32_t>(max_rows) : 1u;
-    for (uint32_t y = 0u; y < h0; y += strip_h) {
-        const uint32_t rh = (y + strip_h <= h0) ? strip_h : (h0 - y);
-        for (uint32_t x = 0u; x < w0; x += tile_w) {
-            const uint32_t rw = (x + tile_w <= w0) ? tile_w : (w0 - x);
-            abi::DrmReq rp{};
-            rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
-            rp.handle = t.gem_handle;
-            rp.x = x; rp.y = y; rp.width = rw; rp.height = rh;
-            rp.cs_shm_id = g.shm_id; rp.cs_shm_off = 128u; rp.cs_bytes = rw * rh * 4u;
-            abi::DrmResp resp{};
-            if (!drm_call(rp, &resp) || resp.status != 0) continue;
-            const auto* src = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
-            const uint32_t cw = (resp.width <= rw) ? resp.width : rw;
-            for (uint32_t r = 0u; r < rh && r < resp.height; ++r)
-                for (uint32_t c = 0u; c < cw; ++c)
-                    cur[static_cast<size_t>(y + r) * w0 + (x + c)] = src[static_cast<size_t>(r) * resp.width + c];
-        }
-    }
+    RectReader rd(t.gem_handle, 0u, 0u, 0u, w0, h0);
+    for (ReadTile tile; rd.next(tile);)
+        for (uint32_t r = 0u; r < tile.h; ++r)
+            __builtin_memcpy(cur + static_cast<size_t>(tile.y + r) * w0 + tile.x, tile.row(r), size_t{tile.w} * 4u);
     if (stale & kPipeStaleBase) glsl_tex_image(t, 0u, 0u, 0u, w0, h0, w0, GL_BGRA, GL_UNSIGNED_BYTE, cur, false, false);
     if (!(stale & kPipeStaleMips)) { usr::free(cur); return; }
     // The pipe copy carries the full chain; rebuild it from the base level with the same 2x2 box filter.
@@ -5799,6 +5774,27 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
     px_buffer_written();
 }
 
+namespace {
+
+// One row of B8G8R8A8 words as 8-bit BGR(A) or RGB(A)
+void read_row(uint8_t* d, const uint32_t* s, uint32_t n, bool bgr, bool has_alpha, bool four) {
+    const uint32_t a = has_alpha ? 0u : 0xff000000u;
+    auto word = [&](uint32_t p) { return (bgr ? p : (p & 0xff00ff00u) | (p >> 16 & 0xffu) | (p & 0xffu) << 16) | a; };
+    if (four) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t v = abi::cpu_to_le32(word(s[i]));
+            __builtin_memcpy(d + size_t{i} * 4u, &v, 4);
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i, d += 3) {
+        const uint32_t v = word(s[i]);
+        d[0] = static_cast<uint8_t>(v), d[1] = static_cast<uint8_t>(v >> 8), d[2] = static_cast<uint8_t>(v >> 16);
+    }
+}
+
+} // namespace
+
 void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels) {
     GlContext& g = ctx();
     // Argument errors of GL 2.1 section 4.3.2
@@ -5826,12 +5822,6 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const size_t pack_align = (g.pack_align > 0u) ? g.pack_align : 1u;
     const size_t pack_stride = ((pack_row_px * bpp) + pack_align - 1u) & ~(pack_align - 1u);
     auto* dst = reinterpret_cast<uint8_t*>(pixels);
-    const uint32_t max_tile_w = static_cast<uint32_t>((kGlShmBytes - 128u) / 4u);
-    if (max_tile_w == 0u) return;
-    const uint32_t tile_w = (static_cast<uint32_t>(width) <= max_tile_w)
-        ? static_cast<uint32_t>(width) : max_tile_w;
-    const size_t max_rows = (kGlShmBytes - 128u) / (static_cast<size_t>(tile_w) * 4u);
-    const uint32_t strip_h = (max_rows > 0u) ? static_cast<uint32_t>(max_rows) : 1u;
 
     // OpenGL glReadPixels y=0 is bottom of framebuffer; VRAM y=0 is top.
     const uint32_t fb_w = fb_read_width(g);
@@ -5858,70 +5848,42 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const GLsizei r_off_y = cy0 - y;
     const GLsizei clip_w = cx1 - cx0;
     const GLsizei clip_h = cy1 - cy0;
-    for (GLsizei row0 = 0; row0 < clip_h; row0 += static_cast<GLsizei>(strip_h)) {
-        const uint32_t rh = (row0 + static_cast<GLsizei>(strip_h) <= clip_h)
-            ? strip_h : static_cast<uint32_t>(clip_h - row0);
-        const int32_t vram_y = static_cast<int32_t>(fb_h) - (cy0 + row0 + static_cast<int32_t>(rh));
-        for (GLsizei col0 = 0; col0 < clip_w; col0 += static_cast<GLsizei>(tile_w)) {
-            const uint32_t rw = (col0 + static_cast<GLsizei>(tile_w) <= clip_w)
-                ? tile_w : static_cast<uint32_t>(clip_w - col0);
-            const int32_t vram_x = cx0 + col0;
-            abi::DrmReq rp{};
-            rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
-            rp.handle = target;
-            rp.x = static_cast<uint32_t>(vram_x);
-            rp.y = static_cast<uint32_t>(vram_y);
-            rp.width = rw;
-            rp.height = rh;
-            rp.cs_shm_id = g.shm_id;
-            rp.cs_shm_off = 128u;
-            rp.cs_bytes = rw * rh * 4u;
-            abi::DrmResp resp{};
-            if (!drm_call(rp, &resp) || resp.status != 0) continue;
-
-            const auto* src = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
-            const uint32_t copy_w = (resp.width <= rw) ? resp.width : rw;
-            for (uint32_t r = 0; r < rh; ++r) {
-                const size_t gl_row = static_cast<size_t>(r_off_y + row0) + static_cast<size_t>(rh - 1u - r);
-                uint8_t* drow = dst + (gl_row + g.pack_skip_rows) * pack_stride +
-                                (static_cast<size_t>(r_off_x + col0) + g.pack_skip_px) * bpp;
-                const uint32_t* srow = src + static_cast<size_t>(r) * static_cast<size_t>(resp.width);
-                if (fast) {
-                    for (uint32_t c = 0; c < copy_w; ++c) {
-                        const uint32_t px = srow[c];
-                        uint8_t* o = drow + c * bpp;
-                        o[0] = static_cast<uint8_t>(fast_bgr ? px : px >> 16);
-                        o[1] = static_cast<uint8_t>(px >> 8);
-                        o[2] = static_cast<uint8_t>(fast_bgr ? px >> 16 : px);
-                        if (bpp == 4u) o[3] = has_alpha ? static_cast<uint8_t>(px >> 24) : 0xffu;
-                    }
+    const auto vram_y = static_cast<uint32_t>(static_cast<int32_t>(fb_h) - cy1);
+    RectReader rd(target, 0u, static_cast<uint32_t>(cx0), vram_y, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h));
+    for (ReadTile tile; rd.next(tile);) {
+        for (uint32_t r = 0; r < tile.h; ++r) {
+            const size_t gl_row = static_cast<size_t>(r_off_y + clip_h) - 1u - (tile.y + r);
+            uint8_t* drow = dst + (gl_row + g.pack_skip_rows) * pack_stride +
+                            (static_cast<size_t>(r_off_x) + tile.x + g.pack_skip_px) * bpp;
+            const uint32_t* srow = tile.row(r);
+            if (fast) {
+                read_row(drow, srow, tile.w, fast_bgr, has_alpha, bpp == 4u);
+                continue;
+            }
+            for (uint32_t c = 0; c < tile.w; ++c) {
+                const uint32_t px = srow[c];
+                float v[4];
+                if (packed_ds) {
+                    px_pack_ds(px & 0xFFFFFFu, px >> 24, drow + c * bpp);
                     continue;
                 }
-                for (uint32_t c = 0; c < copy_w; ++c) {
-                    const uint32_t px = srow[c];
-                    float v[4];
-                    if (packed_ds) {
-                        px_pack_ds(px & 0xFFFFFFu, px >> 24, drow + c * bpp);
-                        continue;
-                    }
-                    if (depth) {
-                        v[0] = static_cast<float>(px & 0xFFFFFFu) / 16777215.0f; // Z24S8: depth in the low 24 bits
-                    } else if (stencil) {
-                        v[0] = static_cast<float>(px >> 24);
-                    } else {
-                        constexpr float kInv255 = 1.0f / 255.0f;
-                        v[0] = static_cast<float>((px >> 16) & 0xFFu) * kInv255;
-                        v[1] = static_cast<float>((px >> 8) & 0xFFu) * kInv255;
-                        v[2] = static_cast<float>(px & 0xFFu) * kInv255;
-                        v[3] = has_alpha ? static_cast<float>(px >> 24) * kInv255 : 1.0f;
-                        // Luminance and alpha buffers read back as R = L and missing components 0
-                        if (base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY || base == GL_RED)
-                            v[1] = v[2] = 0.0f;
-                        else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
-                        else if (base == GL_RG) v[2] = 0.0f;
-                    }
-                    px_pack(format, type, v, drow + c * bpp);
+                if (depth) {
+                    v[0] = static_cast<float>(px & 0xFFFFFFu) / 16777215.0f; // Z24S8: depth in the low 24 bits
+                } else if (stencil) {
+                    v[0] = static_cast<float>(px >> 24);
+                } else {
+                    constexpr float kInv255 = 1.0f / 255.0f;
+                    v[0] = static_cast<float>((px >> 16) & 0xFFu) * kInv255;
+                    v[1] = static_cast<float>((px >> 8) & 0xFFu) * kInv255;
+                    v[2] = static_cast<float>(px & 0xFFu) * kInv255;
+                    v[3] = has_alpha ? static_cast<float>(px >> 24) * kInv255 : 1.0f;
+                    // Luminance and alpha buffers read back as R = L and missing components 0
+                    if (base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY || base == GL_RED)
+                        v[1] = v[2] = 0.0f;
+                    else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
+                    else if (base == GL_RG) v[2] = 0.0f;
                 }
+                px_pack(format, type, v, drow + c * bpp);
             }
         }
     }

@@ -92,6 +92,7 @@ constexpr size_t kGlShmBytes       = 4096u;
 constexpr size_t kMaxBatchTris     = 30;
 #endif
 constexpr size_t kGlCsBytes        = kGlShmBytes - 128u;
+constexpr size_t kMaxReadBytes     = 16u << 20; // most the shared window grows to for reads
 constexpr size_t kDlBlockOps       = 128;
 
 struct GlBuffer {
@@ -510,6 +511,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     abi::IoRing ring;
     int32_t   drm_fd, shm_id;
     char*     shm_buf;
+    size_t    shm_bytes;
     char      driver[16];
     uint32_t  width, height, caps;  // colour and depth BOs: screen pitch, at least the window's height
     uint32_t  win_w, win_h;         // window (default framebuffer), at the bottom left of the BOs
@@ -956,6 +958,27 @@ template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei 
 }
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out);
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes);
+// Grows the shared window to at least bytes; needs a flushed command stream.
+bool shm_reserve(size_t bytes);
+
+// Part of a read rectangle: (x, y) is relative to it, texels are B8G8R8A8 words, valid until the next command.
+struct ReadTile {
+    uint32_t x, y, w, h;
+    const uint32_t* px;
+    const uint32_t* row(uint32_t r) const { return px + size_t{r} * w; }
+};
+
+// Reads a rectangle of a buffer or texture level in tiles as large as the shared window; refused tiles are left out.
+class RectReader {
+public:
+    RectReader(uint32_t handle, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    bool next(ReadTile& t);
+
+private:
+    static constexpr uint32_t kOff = 128u; // texels follow the request in the window
+    uint32_t handle_, level_, x_, y_, w_, h_, tile_w_ = 0, tile_h_ = 0, at_x_ = 0, at_y_ = 0;
+};
+
 void flush_cs();
 void cs_reserve(size_t bytes);
 void cs_push(uint32_t v);
