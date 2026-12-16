@@ -17,6 +17,18 @@ struct Opnd {
 
 inline constexpr uint32_t kMaxMlen = 11; // GRFs of one sampler payload (brw MAX_SAMPLER_MESSAGE_SIZE)
 
+// Steps of a Gfx6 geometry program in place of EMIT, in Inst::unit (geom60.cc)
+enum class Gs6 : uint8_t {
+    kEmit,   // not lowered
+    kInfo,   // dst.x = maximum of the stream output index, dst.y = g0.2
+    kSync,   // s0.x = FF_SYNC sizes, s1.x = primitives; dst.x = first stream output index
+    kWrite,  // the outputs as a vertex with the flags s0.x
+    kStream, // s0 to element s1.x of stream output declaration dst.index; dst.sat: waits until it is written
+    kTail,   // reached by lanes that returned, too
+    kEnd,    // s0.x = primitives streamed out
+};
+const char* lower_gs6(const gpu::shader::Module& in, const CgOptions& o, gpu::shader::Module& out);
+
 class Isel {
 public:
     Isel(const gpu::shader::Module& mod, const CgOptions& opt, const Gen& gen, uint32_t width, Program& prog)
@@ -184,6 +196,10 @@ private:
     void gs_end_prim();
     void gs_write_cuts();
     void gs_end();
+
+    // geom60.cc
+    const char* gs6_prologue();
+    void gs6(const gpu::shader::Inst& in);
 
     // compute.cc
     const char* cs_prologue();
