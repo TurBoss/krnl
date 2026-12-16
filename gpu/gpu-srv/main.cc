@@ -379,6 +379,11 @@ struct SurfaceView {
     bool     is_vram  = false;
 };
 
+// The display reads rows of the screen's pitch
+bool flippable(const fb::FbDev* dev, const SurfaceView& s) {
+    return s.is_vram && dev->hw_set_scanout && s.stride * (s.bpp / 8u) == dev->pitch && s.height >= dev->height;
+}
+
 bool valid_surface_bounds(const fb::FbDev* dev, const SurfaceView& s) {
     if (!dev || !s.pixels || s.width == 0u || s.height == 0u || s.stride < s.width) return false;
     const uint32_t bps = (s.bpp >= 8u) ? (s.bpp / 8u) : 4u;
@@ -842,7 +847,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (perm_denied) return abi::kErrPerm;
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
-                if (src.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+                if (flippable(dev, src) && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
                     note_shown(cctx, arg(1));
                 } else if (src.pixels != dst.pixels) {
                     const uint32_t w = arg(4) ? arg(4) : src.width;
@@ -1789,7 +1794,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid, cctx.client_uid, &perm_denied) &&
             resolve_surface(dev, req.handle, &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
             const bool vsync = (req.flags & abi::kPageFlipFlagVsync) != 0u;
-            if (src.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+            if (flippable(dev, src) && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
                 note_shown(cctx, req.handle);
             } else if (src.pixels != dst.pixels) {
                 const uint32_t w = req.width ? req.width : src.width;

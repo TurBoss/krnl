@@ -1233,10 +1233,12 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     if (!drm_call(q, &res)) return false;
 
     // The window is the bottom left of buffers with the screen's pitch, so GL and buffer rows flip alike;
-    // a window taller than the screen makes them taller
-    g.win_w = win_w > 0 && static_cast<uint32_t>(win_w) < res.width ? static_cast<uint32_t>(win_w) : res.width;
+    // a window larger than the screen makes them larger, in width only with the pipe and in steps of 256 bytes
+    const uint32_t want_w = win_w > 0 ? static_cast<uint32_t>(win_w) : res.width;
+    const bool wide = want_w > res.width && want_w <= abi::kMaxTexDim && (res.caps & abi::kDrmCapPipe) != 0u;
+    g.win_w = want_w < res.width || wide ? want_w : res.width;
     g.win_h = win_h > 0 ? static_cast<uint32_t>(win_h) : res.height;
-    g.width = res.width, g.height = g.win_h > res.height ? g.win_h : res.height;
+    g.width = wide ? (want_w + 63u) & ~63u : res.width, g.height = g.win_h > res.height ? g.win_h : res.height;
     g.caps   = res.caps;
     for (size_t i = 0; i < sizeof(g.driver); ++i) g.driver[i] = res.driver[i];
     g.vp = ViewportState{0.0f, static_cast<float>(g.height - g.win_h), static_cast<float>(g.win_w),
@@ -1254,7 +1256,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     // Both BOs take turns as the back buffer. On a fixed scanout, drawing
     // into either one must leave the displayed frame intact until kPresent.
     const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
-    const bool direct = accelerated && (!double_buffer || (g.caps & abi::kDrmCapHwScanout));
+    const bool direct = accelerated && !wide && (!double_buffer || (g.caps & abi::kDrmCapHwScanout));
     gc.flags = abi::kGemFlagVram | (direct ? abi::kGemFlagScanout : 0u);
     abi::DrmResp r0{};
     if (drm_call(gc, &r0) && r0.handle != 0u) {
