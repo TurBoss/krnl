@@ -18,6 +18,8 @@ streams, up to `kDrmShmBulkBytes` (16 MiB) for large uploads, one round trip eac
 - Writes between draws cost a copy by the GPU on top (`rect_upload()` of the Intel drivers), so that they stay in order.
 - **Vulkan sends a memory object again in full with every submit while it is mapped** (`mem_gem()`, `upload_epoch`).
   Programs keep memory mapped, so a small change in a 64 MiB object moves 64 MiB, twice.
+- Measured on the G86 (nv-tesla) by its session: with the piglit test streaming-texture-leak about 30 % of the samples are in the copy of
+  gpu-srv from the shared memory into the staging memory of the driver.
 - A BO with `kGemFlagShm` can be mapped by the client, but it has one page and the GPU does not see it.
 
 ## Goal
@@ -59,13 +61,14 @@ table of the CPU cannot be shared. Memory has to be present while the GPU uses i
   the program must not get other pages for the same range unnoticed.
 
 **gpu-srv and drivers**
-- `kGemCreate` with `kGemFlagBuffer | kGemFlagShm` returns a BO of any size with `shm_id`; the client maps it.
+- `kGemCreate` with `kGemFlagBuffer | kGemFlagShm` returns a BO of any size with `shm_id`; the client maps it. gpu-srv allocates the
+  pages. For kinds 1 and 2 a client never names memory to hold, and it never sees bus or GPU addresses.
 - A pair of hooks beside `hw_sys_take`/`hw_sys_give`: `hw_sys_map(pages, count, flags, off)` and `hw_sys_unmap(off)`. The BO gets
   an offset past the end of video memory like those of `hw_sys_take`, so draws and copies need no change.
 - `hw_sys_unmap` does not wait. gpu-srv calls it once the token of `hw_fence` has passed; a driver needs that pair of hooks first.
 - A flag for memory that the GPU only reads. It is a wish, not a guarantee: not every page table has a bit for it (to check on Gfx12).
-- `kTexWrite` and `kBufWrite` with a BO and an offset as the source in place of data in the command stream, and a read
-  into a BO. A driver without the hooks copies with the CPU from the shared memory, one copy less than today.
+- No new commands for uploads: `kPipeCopyTexBuffer` and `kPipeCopyBuffer` with the shared BO as the source, and as the target for reads.
+  A driver without the hooks copies with the CPU from the shared memory, one copy less than today.
 - A cap bit tells the client that such BOs exist, a second one that CPU and GPU see each other's writes without a flush.
 - The fence of `kPipeQuery` tells the client when a piece of staging memory is free again.
 
@@ -80,7 +83,9 @@ table of the CPU cannot be shared. Memory has to be present while the GPU uses i
 ## Rules
 
 - **gpu-srv never trusts shared memory twice.** The program can change it at any time. What is checked (indirect
-  arguments, shader code) is copied first. Command streams stay as they are now.
+  arguments) is copied first. Commands, descriptors and shaders never come from memory that the client can still write.
+- **Sizes and offsets** come from the checked command and are compared with the BO without overflow.
+- **Completion** is written by gpu-srv or the GPU only, not to memory that the client can write.
 - **The hardware limits what it fetches**: each vertex, index and storage buffer is given to it with its size. An index range from the
   client or from shared indices only helps to order the work; it is never a limit, as the program can make it untrue.
 - **Pages are free again only after the fence**, also when the client ends, and after a driver crash only when the next
@@ -110,7 +115,8 @@ Each step can be merged on its own and is measured against step 0.
    nv-tesla, which needs more page tables and an allocator for the window; nv-fermi, which needs system pages first.
 6. **Old cards**: i965 and i915 with the GTT, r600 and r300 with the PCIe GART, radeon with the PCI GART, then mga with
    contiguous staging pieces of at most `kDmaAllocMaxPages`. A card of each kind has to be at hand for the test.
-7. **User memory**: the kernel call, then `VK_EXT_external_memory_host` and large `glTexImage2D` calls.
+7. **User memory**: the kernel call, then `VK_EXT_external_memory_host` and large `glTexImage2D` calls. Here the client does name the
+   memory, against the rule for kinds 1 and 2, so this step needs a decision of its own.
 8. **Page tables per program** (PPGTT on Gen6 and Gen7.5, VMIDs on GCN, a VM per client on NVIDIA). They keep shaders out of the
    memory of others and are the condition for command buffers written by the program itself.
 
