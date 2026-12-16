@@ -4504,18 +4504,39 @@ void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffse
     copy_to_pipe(t, l, static_cast<uint32_t>(zoffset), xoffset, yoffset, x, y, width, height);
 }
 
-void glCompressedTexImage2D(GLenum /*target*/, GLint /*level*/, GLenum /*internalformat*/,
-                            GLsizei /*width*/, GLsizei /*height*/, GLint /*border*/,
-                            GLsizei /*imageSize*/, const void* /*data*/) {
+namespace {
+// No compressed internal format is supported (GL_NUM_COMPRESSED_TEXTURE_FORMATS is 0); the commands
+// compile into display lists and fail at execution (GL 2.1 section 3.8.3)
+void compressed_unsupported() {
+    if (gl_compile([] { compressed_unsupported(); })) return;
     if (begin_reject()) return;
     set_err(GL_INVALID_ENUM);
 }
+} // namespace
 
-void glCompressedTexSubImage2D(GLenum /*target*/, GLint /*level*/, GLint /*xoffset*/, GLint /*yoffset*/,
-                               GLsizei /*width*/, GLsizei /*height*/, GLenum /*format*/,
-                               GLsizei /*imageSize*/, const void* /*data*/) {
+void glCompressedTexImage1D(GLenum, GLint, GLenum, GLsizei, GLint, GLsizei, const void*) { compressed_unsupported(); }
+void glCompressedTexImage2D(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void*) {
+    compressed_unsupported();
+}
+void glCompressedTexImage3D(GLenum, GLint, GLenum, GLsizei, GLsizei, GLsizei, GLint, GLsizei, const void*) {
+    compressed_unsupported();
+}
+void glCompressedTexSubImage1D(GLenum, GLint, GLint, GLsizei, GLenum, GLsizei, const void*) { compressed_unsupported(); }
+void glCompressedTexSubImage2D(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void*) {
+    compressed_unsupported();
+}
+void glCompressedTexSubImage3D(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLsizei,
+                               const void*) {
+    compressed_unsupported();
+}
+
+// Every texture image is uncompressed (GL 2.1 section 6.1.4)
+void glGetCompressedTexImage(GLenum target, GLint level, void*) {
     if (begin_reject()) return;
-    set_err(GL_INVALID_ENUM);
+    const uint32_t k = cube_face(target) < kCubeFaces ? kTgtCube : tex_tgt(target);
+    if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
+    if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
+    set_err(GL_INVALID_OPERATION);
 }
 
 void glBegin(GLenum mode) {
@@ -6242,6 +6263,16 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glCompressedTexImage2DARB, glCompressedTexImage2D),
         GL_PROC(glCompressedTexSubImage2D),
         GL_PROC_ALIAS(glCompressedTexSubImage2DARB, glCompressedTexSubImage2D),
+        GL_PROC(glCompressedTexImage1D),
+        GL_PROC_ALIAS(glCompressedTexImage1DARB, glCompressedTexImage1D),
+        GL_PROC(glCompressedTexImage3D),
+        GL_PROC_ALIAS(glCompressedTexImage3DARB, glCompressedTexImage3D),
+        GL_PROC(glCompressedTexSubImage1D),
+        GL_PROC_ALIAS(glCompressedTexSubImage1DARB, glCompressedTexSubImage1D),
+        GL_PROC(glCompressedTexSubImage3D),
+        GL_PROC_ALIAS(glCompressedTexSubImage3DARB, glCompressedTexSubImage3D),
+        GL_PROC(glGetCompressedTexImage),
+        GL_PROC_ALIAS(glGetCompressedTexImageARB, glGetCompressedTexImage),
         GL_PROC(glCopyTexSubImage2D),
         GL_PROC(glCullFace),
         GL_PROC(glDeleteBuffers),
