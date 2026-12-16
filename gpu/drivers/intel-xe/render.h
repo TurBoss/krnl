@@ -130,12 +130,12 @@ struct XeQuery {
 
 // Driver copy of a gpu::pipe surface in a layout the 3D pipeline needs: Intel mip layout textures, Y-tiled depth
 // and Y-tiled stencil (Gen12 keeps the two apart, gpu::pipe packs them in kZ24UnormS8Uint).
-enum class ShadowKind : uint8_t { kTexture, kDepth, kStencil };
+enum class ShadowKind : uint8_t { kTexture, kDepth, kStencil, kColor };
 struct Shadow {
     gpu::pipe::Mem src;       // linear source range in the pool
     gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
     uint32_t width = 0, height = 0, depth = 1, levels = 1, dim = 2, serial = 0;
-    uint32_t src_pitch = 0;   // linear row pitch (depth and stencil)
+    uint32_t src_pitch = 0;   // linear row pitch (all but textures)
     Mem mem;                  // shadow storage (GPU only)
     uint32_t pitch = 0;
     ShadowKind kind = ShadowKind::kTexture;
@@ -199,7 +199,7 @@ bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
 
-// render_shadow.cc: Y-tiled depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
+// render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 Mem driver_alloc(Device& d, uint64_t bytes);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
@@ -209,6 +209,15 @@ bool zs_target(Device& d, const gpu::pipe::Surface& zs, ShadowKind kind, bool wr
 bool depth_clear(Device& d, const gpu::pipe::Surface& zs, const gpu::pipe::Rect& r, bool depth, float z,
                  uint8_t stencil_mask, uint8_t stencil);
 bool tex_surface(Device& d, const gpu::pipe::Texture& t, HwSurf& out);
+HwSurf rt_surf(const Device& d, const gpu::pipe::Surface& s); // linear view
+// Colour surface for a write: its Y-tiled copy from a write that overwrites every texel (discard) until something needs
+// the linear texels.
+bool color_target(Device& d, const gpu::pipe::Surface& s, bool discard, HwSurf& out);
+// Colour surface for a read: the Y-tiled copy while it is current
+bool color_source(Device& d, const gpu::pipe::Surface& s, HwSurf& out);
+// Y-tiled copy that is newer than the linear surface at vram; null if the linear texels are current
+const Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
+void shadows_free(Device& d, const gpu::pipe::Mem& m);                // the linear range no longer exists
 void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear range written by the GPU
 bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next
 bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... written next (partially)
@@ -236,6 +245,14 @@ bool rect_mono(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, uint32_t 
 
 // blt.cc
 bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes);
+struct BltSurf {
+    uint64_t addr = 0; // GPU address
+    uint32_t pitch = 0;
+    bool tiled_y = false;
+};
+// Unscaled copy of w x h elements of 1 to 16 bytes between surfaces that do not overlap
+bool blt_copy(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t dx, uint32_t dy, const BltSurf& src, uint32_t sx,
+              uint32_t sy, uint32_t w, uint32_t h);
 bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& ss,
               const gpu::pipe::Rect& sr);
 
