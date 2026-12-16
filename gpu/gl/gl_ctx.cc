@@ -4335,6 +4335,8 @@ void glNewList(GLuint list, GLenum mode) {
 
 void glEndList() {
     GlContext& g = ctx();
+    // Between Begin and End of a GL_COMPILE_AND_EXECUTE list the list stays open
+    if (begin_reject()) return;
     if (!g.rec_list_id) { set_err(GL_INVALID_OPERATION); return; }
     // Publish only complete recordings. A failed replacement leaves the old list usable.
     if (g.rec_failed) {
