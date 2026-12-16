@@ -52,6 +52,8 @@ struct Options {
     bool instancing = false; // GL_ARB_draw_instanced
     bool texture_array = false; // GL_EXT_texture_array
     bool texture_ms = false;    // GL_ARB_texture_multisample
+    bool uniform_blocks = false; // GL_ARB_uniform_buffer_object
+    uint32_t max_stage_blocks = 12, max_combined_blocks = 24, max_block_size = 65536;
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
@@ -103,6 +105,7 @@ struct Symbol;
 struct Node;
 struct Function;
 struct Edge;
+struct Block;
 } // namespace detail
 
 // Shader flags
@@ -110,7 +113,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShInvariantAll = 1u << 4, // #pragma STDGL invariant(all)
                    kShFixedFunction = 1u << 5, // stand-in for a fixed-function stage, set by the caller
                    kShFragOut = 1u << 6,       // writes a user-defined fragment output
-                   kShTexOffset = 1u << 7;     // texture lookups with texel offsets
+                   kShTexOffset = 1u << 7,     // texture lookups with texel offsets
+                   kShUpperLeft = 1u << 8, kShPixelInteger = 1u << 9; // layout qualifiers of gl_FragCoord
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -130,6 +134,7 @@ struct Shader {
     Vec<detail::Node> nodes;
     Vec<detail::Function> fns;
     Vec<detail::Edge> edges;
+    Vec<detail::Block> blocks;
     Vec<uint32_t> lists;   // child lists of nodes and function parameters
     Vec<uint32_t> consts;  // flattened 32-bit constant components
     Vec<uint32_t> globals; // global symbols in declaration order
@@ -163,6 +168,17 @@ struct Uniform {
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
     bool has_init = false;      // 1.20 initializer stored in Program::defaults
     uint8_t stages = 0;         // bit 0 vertex, bit 1 fragment
+    // Member of a uniform block: std140 layout in bytes, without a location
+    uint32_t block = kNoSlot;
+    uint32_t block_offset = 0, array_stride = 0, matrix_stride = 0;
+    bool row_major = false;
+};
+
+struct UniformBlock {
+    uint32_t name = 0; // "Block", or "Block[n]" for an element of a block array
+    uint32_t size = 0; // bytes
+    uint8_t stages = 0;
+    uint16_t cbuf[2] = {0, 0}; // IR constant buffer per stage, 0 if the stage does not declare the block
 };
 
 struct Attribute {
@@ -216,13 +232,15 @@ struct SamplerUnit {
 constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscard = 1u << 2,
                    kPrgFragDepth = 1u << 3, kPrgFragData = 1u << 4,
                    kPrgVertexId = 1u << 5,     // reads gl_VertexID, which counts from the first array element
-                   kPrgClipDistance = 1u << 6; // writes gl_ClipDistance[0..clip_distances-1]
+                   kPrgClipDistance = 1u << 6, // writes gl_ClipDistance[0..clip_distances-1]
+                   kPrgUpperLeft = 1u << 7;    // gl_FragCoord.y counts from the top (layout(origin_upper_left))
 
 struct Program {
     bool ok = false;
     Module vs, fs;               // validated IR
     Vec<char> strings;           // NUL-terminated names referenced by offset
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
+    Vec<UniformBlock> blocks;
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<Attribute> attribs;
     Vec<FragOutput> frag_outputs;

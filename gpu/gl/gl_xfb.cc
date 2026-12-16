@@ -17,6 +17,7 @@ uint32_t* query_slot(GLenum target) {
 }
 
 uint64_t xfb_count(GLenum target) {
+    glsl_imm_flush(); // counted when drawn
     const GlXfb& x = ctx().xfb;
     return target == GL_PRIMITIVES_GENERATED ? x.generated : x.written;
 }
@@ -84,6 +85,7 @@ using namespace glint;
 extern "C" {
 
 void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
+    if (target == GL_UNIFORM_BUFFER && ubo_ok() && !begin_reject()) return ubo_bind(index, buffer, 0, 0);
     GlXfbBinding* b;
     if (bind_point(target, index, buffer, b)) *b = {buffer, 0u, 0u};
 }
@@ -95,6 +97,10 @@ void glBindBufferOffsetEXT(GLenum target, GLuint index, GLuint buffer, GLintptr 
 }
 
 void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
+    if (target == GL_UNIFORM_BUFFER && ubo_ok() && !begin_reject()) {
+        if (buffer && (offset < 0 || size <= 0 || offset % static_cast<GLintptr>(kUboAlign))) return set_err(GL_INVALID_VALUE);
+        return ubo_bind(index, buffer, offset, size);
+    }
     if (!begin_reject() && buffer && (!words(offset) || !words(size) || !size)) return set_err(GL_INVALID_VALUE);
     GlXfbBinding* b;
     if (bind_point(target, index, buffer, b)) *b = {buffer, static_cast<size_t>(offset), static_cast<size_t>(size)};
@@ -109,7 +115,7 @@ void glBeginTransformFeedback(GLenum mode) {
     if (g.xfb.active || !n) return set_err(GL_INVALID_OPERATION);
     for (uint32_t i = 0; i < n; ++i)
         if (!find_buf(g, g.xfb.bind[i].buf)) return set_err(GL_INVALID_OPERATION);
-    flush_tris(); // earlier primitives are not recorded
+    glsl_imm_flush(), flush_tris(); // earlier primitives are not recorded
     g.xfb.active = true, g.xfb.mode = mode, g.xfb.verts = 0u;
 }
 
@@ -117,7 +123,7 @@ void glEndTransformFeedback() {
     if (gl_compile([] { glEndTransformFeedback(); })) return;
     GlContext& g = ctx();
     if (!g.xfb.active) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
+    glsl_imm_flush(), flush_tris();
     g.xfb.active = false;
 }
 

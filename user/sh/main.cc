@@ -2852,7 +2852,7 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
         const int32_t dfd = open_retry(ring, kBinHello, abi::kOpenWrite | abi::kOpenCreate);
         if (sfd >= 0 && dfd >= 0) {
             cp_ok = true;
-            while (total < 65536) {
+            for (;;) { // to the end of the file, whatever size hello has
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd),
                                             reinterpret_cast<uintptr_t>(shm_buf + 2560),
                                             1536, 0, 243);

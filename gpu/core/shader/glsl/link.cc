@@ -38,6 +38,7 @@ struct Linker {
     Vec<uint8_t> fused[2];
     Vec<SymLink> links[2];
     Vec<UniSym> unis;
+    Vec<uint32_t> block_at[2]; // program block of every block a stage declares
     Vec<CapSym> caps;
 
     Linker(const Shader& v, const Shader& f, Program& out) : vs(v), fs(f), p(out) {}
@@ -73,6 +74,8 @@ struct Linker {
     uint32_t pack_uniforms(int s);
     void flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* slot, uint32_t samp, uint32_t n, bool top);
     void defaults(const UniSym& u);
+    void uniform_blocks();
+    void block_uniforms(const Shader& sh, const Type& t, Str& name, uint32_t off, bool rowm, uint32_t block, uint8_t stages);
     void varyings();
     uint32_t pack_varyings(uint32_t first);
     void attributes(const AttribBinding* binds, size_t nb);
@@ -94,6 +97,13 @@ void Linker::check_globals() {
         const char* nm = fs.names.str(f.name);
         const uint32_t v = find_sym(vs, nm);
         if (v == kNone || vs.syms[v].qual != f.qual) continue;
+        const Symbol& o = vs.syms[v];
+        if ((o.block != kNone && o.memb == kNone) || (f.block != kNone && f.memb == kNone)) continue; // instance names are local
+        if ((o.block == kNone) != (f.block == kNone)) {
+            error("uniform '", nm, "' is a uniform block member in only one shader");
+            continue;
+        }
+        if (f.block != kNone) continue; // uniform_blocks()
         if (!same_struct_types(vs, vs.syms[v].type, fs, f.type))
             error(f.qual == Qual::kUniform ? "uniform '" : "varying '", nm,
                   f.qual == Qual::kUniform ? "' declared with different types in the vertex and fragment shader"
@@ -109,7 +119,7 @@ void Linker::gather_uniforms() {
         const Shader& sh = st(s);
         for (uint32_t i = 0; i < sh.syms.size(); ++i) {
             const Symbol& sy = sh.syms[i];
-            if (sy.qual != Qual::kUniform || !(use[s][i].flags & kSymUsed)) continue;
+            if (sy.qual != Qual::kUniform || sy.block != kNone || !(use[s][i].flags & kSymUsed)) continue;
             const char* nm = sh.names.str(sy.name);
             UniSym* u = nullptr;
             for (UniSym& x : unis) {
@@ -306,6 +316,92 @@ void Linker::defaults(const UniSym& u) {
         for (uint32_t k = 0; k < sl.size() && k < ns; ++k)
             for (uint8_t c = 0; c < sl[k].n; ++c) p.defaults[s][base + k * 4 + c] = sh.consts[sy.value + sl[k].comp + c];
     }
+}
+
+void Linker::block_uniforms(const Shader& sh, const Type& t, Str& name, uint32_t off, bool rowm, uint32_t block, uint8_t stages) {
+    const Type e = t.elem();
+    const Std140 l = std140(sh, t, rowm);
+    const size_t mark = name.v.size();
+    if (e.base == Base::kStruct) {
+        const Struct& sd = sh.structs[e.strct];
+        for (uint32_t i = 0; i < (t.arr() ? static_cast<uint32_t>(t.array) : 1); ++i) {
+            if (t.arr()) name << '[' << i << ']';
+            const size_t m2 = name.v.size();
+            for (uint32_t k = 0; k < sd.count; ++k) {
+                const Member& mb = sh.members[sd.first + k];
+                name << '.' << sh.names.str(mb.name);
+                block_uniforms(sh, mb.type, name, off + i * l.stride + std140_offset(sh, sd, k, rowm), rowm || mb.row_major, block, stages);
+                name.v.resize(m2);
+            }
+            name.v.resize(mark);
+        }
+        return;
+    }
+    Uniform un;
+    un.name = add_str(name.c_str());
+    un.type = gl_type(e), un.cols = e.cols, un.rows = e.rows;
+    un.array = t.arr() ? static_cast<uint32_t>(t.array) : 1, un.is_array = t.arr();
+    un.stages = stages;
+    un.block = block, un.block_offset = off, un.array_stride = l.stride;
+    if (e.cols > 1) un.matrix_stride = 16, un.row_major = rowm;
+    p.uniforms.push(un);
+}
+
+// Blocks are active whether used or not; one declared in both stages has to match
+void Linker::uniform_blocks() {
+    uint32_t next[2] = {1, 1}; // constant buffer 0 holds the other uniforms
+    uint32_t total = 0;
+    for (int s = 0; s < 2; ++s) {
+        const Shader& sh = st(s);
+        for (uint32_t i = 0; i < sh.blocks.size(); ++i) {
+            const Block& b = sh.blocks[i];
+            const char* nm = sh.names.str(b.name);
+            const uint32_t n = b.array ? static_cast<uint32_t>(b.array) : 1;
+            uint32_t at = kNone;
+            for (uint32_t k = 0; s && k < vs.blocks.size(); ++k) {
+                const Block& o = vs.blocks[k];
+                if (!str_eq(vs.names.str(o.name), nm)) continue;
+                if (o.packing != b.packing || o.array != b.array || o.instance != b.instance ||
+                    !same_struct_types(vs, mk_struct(o.strct), fs, mk_struct(b.strct))) {
+                    error("uniform block '", nm, "' declared differently in the vertex and fragment shader");
+                    return;
+                }
+                at = block_at[0][k];
+            }
+            const Struct& sd = sh.structs[b.strct];
+            const uint32_t size = std140_offset(sh, sd, sd.count, false);
+            if (size > sh.opt.max_block_size) error("uniform block '", nm, "' is larger than GL_MAX_UNIFORM_BLOCK_SIZE");
+            if (at == kNone) {
+                at = static_cast<uint32_t>(p.blocks.size());
+                // a block declared by the fragment shader too is listed with the members of the vertex shader's declaration
+                uint8_t stages = static_cast<uint8_t>(1u << s);
+                for (const Block& o : fs.blocks) stages |= static_cast<uint8_t>(str_eq(fs.names.str(o.name), nm) ? 2 : 0);
+                for (uint32_t k = 0; k < n; ++k) {
+                    Str name;
+                    name << nm;
+                    if (b.array) name << '[' << k << ']';
+                    UniformBlock u;
+                    u.name = add_str(name.c_str()), u.size = size, u.stages = stages;
+                    p.blocks.push(u);
+                }
+                for (uint32_t k = 0; k < sd.count; ++k) {
+                    const Member& mb = sh.members[sd.first + k];
+                    Str name;
+                    if (b.instance) name << nm << '.';
+                    name << sh.names.str(mb.name);
+                    block_uniforms(sh, mb.type, name, std140_offset(sh, sd, k, false), mb.row_major, at, stages);
+                }
+            }
+            block_at[s].push(at);
+            if (p.blocks.failed() || block_at[s].failed() || at + n > p.blocks.size()) return error("out of memory");
+            for (uint32_t k = 0; k < n; ++k) p.blocks[at + k].cbuf[s] = static_cast<uint16_t>(next[s] + k);
+            for (uint32_t y = 0; y < sh.syms.size(); ++y)
+                if (sh.syms[y].block == i) links[s][y].cbuf = static_cast<uint16_t>(next[s]);
+            next[s] += n, total += n;
+        }
+        if (next[s] - 1 > sh.opt.max_stage_blocks) error("too many uniform blocks in the ", s ? "fragment" : "vertex", " shader");
+    }
+    if (total > vs.opt.max_combined_blocks) error("too many uniform blocks in the program");
 }
 
 // Packs the components of all varyings with the same interpolation side by side; returns the slots after them
@@ -654,9 +750,12 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     if (vid != kNone && (use[0][vid].flags & kSymUsed)) p.flags |= kPrgVertexId;
     if (fs.flags & kShDiscard) p.flags |= kPrgDiscard;
     if (fs.flags & kShFragDepth) p.flags |= kPrgFragDepth;
+    if (fs.flags & kShUpperLeft) p.flags |= kPrgUpperLeft;
     if (fs.flags & kShFragData) p.flags |= kPrgFragData;
     check_globals();
     gather_uniforms();
+    uniform_blocks();
+    if (!ok) return false;
     layout_uniforms();
     io_sizes(0), io_sizes(1);
     varyings();

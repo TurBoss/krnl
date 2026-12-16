@@ -4709,7 +4709,7 @@ void glBegin(GLenum mode) {
     if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     // An enabled program that failed to load rejects rendering (ARB_vertex_program section 2.14.1.9)
-    if (arb_invalid()) return set_err(GL_INVALID_OPERATION);
+    if (draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if (!xfb_mode_ok(mode)) return;
     fb_draw_ok();
     g.in_begin = true;
@@ -5068,6 +5068,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.bound_copy_read == id) g.bound_copy_read = 0u;
             if (g.bound_copy_write == id) g.bound_copy_write = 0u;
             xfb_buffer_deleted(id);
+            ubo_buffer_deleted(id);
             if (g.va_pos_vbo == id)  { g.va_pos_vbo = 0u;  g.va_pos_ptr = nullptr; }
             if (g.va_col_vbo == id)  { g.va_col_vbo = 0u;  g.va_col_ptr = nullptr; }
             if (g.va_norm_vbo == id) { g.va_norm_vbo = 0u; g.va_norm_ptr = nullptr; }
@@ -6242,6 +6243,19 @@ void read_row(uint8_t* d, const uint32_t* s, uint32_t n, bool bgr, bool has_alph
 
 } // namespace
 
+PxRow glint::px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum type) {
+    if (!px_plain()) return PxRow::kNone;
+    if (raw_fmt(fmt) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) &&
+        (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR))
+        return PxRow::kBytes;
+    return fmt == abi::PipeFmt::kR32G32B32A32Float && type == GL_FLOAT && base == GL_RGBA && format == GL_RGBA ? PxRow::kFloats : PxRow::kNone;
+}
+
+void glint::px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha) {
+    if (kind == PxRow::kFloats) __builtin_memcpy(d, s, size_t{n} * 16u);
+    else read_row(d, s, n, format == GL_BGRA || format == GL_BGR, has_alpha, format == GL_RGBA || format == GL_BGRA);
+}
+
 void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels) {
     GlContext& g = ctx();
     // Argument errors of GL 2.1 section 4.3.2
@@ -6277,11 +6291,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const uint32_t target = (depth || stencil) ? zs : (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = fb_read_alpha(g);
     const GLenum base = g.read_fbo ? g.rfb.color_base : GL_RGBA;
-    // 8-bit RGB(A)/BGR(A) without pixel transfer operations takes the bytes as they are
     const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
-    const bool ident = raw_fmt(zf) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) && px_plain();
-    const bool fast = ident && (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR);
-    const bool fast_bgr = format == GL_BGRA || format == GL_BGR;
     // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched
     // Clip [x, x+width) x [y, y+height) against the framebuffer: the window of the default one
     const int32_t lim_w = static_cast<int32_t>(g.read_fbo ? fb_w : g.win_w);
@@ -6298,6 +6308,8 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const auto vram_y = static_cast<uint32_t>(static_cast<int32_t>(fb_h) - cy1);
     const uint32_t words = fmt_words(zf);
     const bool clamp = read_clamp(g);
+    PxRow direct = depth || stencil ? PxRow::kNone : px_row_kind(zf, base, format, type);
+    if (clamp && direct == PxRow::kFloats) direct = PxRow::kNone;
     RectReader rd(target, 0u, static_cast<uint32_t>(cx0), vram_y, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h),
                   words);
     for (ReadTile tile; rd.next(tile);) {
@@ -6306,8 +6318,8 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
             uint8_t* drow = dst + (gl_row + g.pack_skip_rows) * pack_stride +
                             (static_cast<size_t>(r_off_x) + tile.x + g.pack_skip_px) * bpp;
             const uint32_t* srow = tile.row(r);
-            if (fast) {
-                read_row(drow, srow, tile.w, fast_bgr, has_alpha, bpp == 4u);
+            if (direct != PxRow::kNone) {
+                px_row(direct, drow, srow, tile.w, format, has_alpha);
                 continue;
             }
             for (uint32_t c = 0; c < tile.w; ++c) {
@@ -6624,6 +6636,13 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glBindBufferBaseEXT, glBindBufferBase),
         GL_PROC(glBindBufferOffsetEXT),
         GL_PROC(glBindBufferRange),
+        GL_PROC(glGetUniformIndices),
+        GL_PROC(glGetActiveUniformsiv),
+        GL_PROC(glGetActiveUniformName),
+        GL_PROC(glGetUniformBlockIndex),
+        GL_PROC(glGetActiveUniformBlockiv),
+        GL_PROC(glGetActiveUniformBlockName),
+        GL_PROC(glUniformBlockBinding),
         GL_PROC_ALIAS(glBindBufferRangeEXT, glBindBufferRange),
         GL_PROC(glBeginTransformFeedback),
         GL_PROC_ALIAS(glBeginTransformFeedbackEXT, glBeginTransformFeedback),

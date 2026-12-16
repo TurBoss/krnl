@@ -512,6 +512,7 @@ constexpr uint32_t kPipeRsPolyStipple   = 1u << 15; // kPipeSetStipple pattern m
 constexpr uint32_t kPipeRsDiscard       = 1u << 16; // primitives are not rasterized, only written to stream buffers
 constexpr uint32_t kPipeRsMultisample   = 1u << 17; // multisampled targets: coverage and depth per sample position, else
                                                     // all samples of a pixel follow its centre
+constexpr uint32_t kPipeRsPointSmooth   = 1u << 18; // antialiased round points, without sprite coordinates
 
 // kPipeSetSamples flags, applied to the fragment before the depth and stencil tests. The alpha of colour output 0
 // selects the covered samples; afterwards alpha becomes 1 in all colour outputs.

@@ -27,6 +27,9 @@ struct Val {
     uint32_t samp_dyn = kNone; // register (.samp_dyn_comp) indexing a sampler array of samp_n units from samp
     uint8_t samp_dyn_comp = 0;
     uint32_t samp_n = 0;
+    // Location in a uniform block without a slot per vector: static byte offset, rel counts vec4s
+    bool blk = false, rowm = false;
+    uint32_t boff = 0;
 };
 
 struct FnCtx {
@@ -331,6 +334,11 @@ struct Lower {
 
     // Reads a location as a value
     Val load(Val v) {
+        if (v.blk) {
+            Val r = tmp(v.t);
+            block_copy(r, v);
+            return r;
+        }
         if (v.dyn != kNone) {
             Val r = tmp(mk(v.t.base));
             Val base = v;
@@ -374,7 +382,19 @@ struct Lower {
             const Symbol& s = sh.syms[sym];
             Val v;
             v.t = eff_type(sym);
-            if (s.qual == Qual::kUniform) {
+            if (s.block != kNone) {
+                if (!links || !links[sym].cbuf) {
+                    fail("uniform block not allocated");
+                    return v;
+                }
+                const Struct& st = sh.structs[sh.blocks[s.block].strct];
+                const int32_t n = sh.blocks[s.block].array;
+                for (int32_t k = 0; k < (n ? n : 1); ++k)
+                    m.cbuf(static_cast<uint16_t>(links[sym].cbuf + k), std140_offset(sh, st, st.count, false) / 16);
+                v.file = File::kConst, v.buf = links[sym].cbuf, v.blk = true;
+                if (s.memb != kNone) v.rowm = sh.members[st.first + s.memb].row_major, v.boff = std140_offset(sh, st, s.memb, false);
+                v = block_slots(v);
+            } else if (s.qual == Qual::kUniform) {
                 if (!links || (links[sym].slot == kNone && links[sym].samp == kNone)) {
                     fail("uniform not allocated");
                     return v;
@@ -397,9 +417,57 @@ struct Lower {
         return v;
     }
 
+    // ---- uniform blocks ----
+    // Vectors, matrices stored by columns and arrays of these have one vector per vec4: plain constant operands
+    Val block_slots(Val v) {
+        if (!v.blk || v.t.base == Base::kStruct || (v.rowm && v.t.cols > 1)) return v;
+        v.blk = v.rowm = false, v.index = v.boff / 16;
+        if (const uint8_t c = v.boff / 4 % 4) {
+            const uint8_t l = static_cast<uint8_t>(c + v.t.rows - 1);
+            auto at = [&](uint32_t k) { return static_cast<uint8_t>(c + k < l ? c + k : l); };
+            v.swz = swz(at(0), at(1), at(2), at(3));
+        }
+        return v;
+    }
+    // Row r of a matrix stored by rows, as a vector of its columns
+    static Val block_row(Val v, uint8_t r) {
+        v.t = mk(v.t.base, v.t.cols), v.blk = v.rowm = false, v.index = v.boff / 16 + r;
+        return v;
+    }
+    void block_copy(const Val& d, const Val& s) {
+        if (!s.blk) {
+            copy(d, s);
+        } else if (s.t.arr() || s.t.base == Base::kStruct) {
+            const uint32_t n = s.t.arr() ? static_cast<uint32_t>(s.t.array) : sh.structs[s.t.strct].count;
+            for (uint32_t k = 0; k < n; ++k) {
+                Val a = d, b = s;
+                if (s.t.arr()) static_index(a, k), static_index(b, k);
+                else field_off(a, k), field_off(b, k);
+                block_copy(a, b);
+            }
+        } else {
+            for (uint8_t r = 0; r < s.t.rows; ++r)
+                for (uint8_t c = 0; c < s.t.cols; ++c)
+                    emit(Op::kMov, dst(d, c, static_cast<uint8_t>(1u << r)), src(comp(block_row(s, r), c)));
+        }
+    }
+
     // ---- references ----
     void static_index(Val& v, uint32_t k) {
         const Type t = v.t;
+        if (v.blk) {
+            if (t.arr() && t.base == Base::kStruct && is_block(t)) v.buf = static_cast<uint16_t>(v.buf + k);
+            else if (t.arr()) v.boff += k * std140(sh, t, v.rowm).stride;
+            v.t = t.elem();
+            if (!t.arr()) { // column of a matrix stored by rows
+                Val r = tmp(t.col());
+                for (uint8_t i = 0; i < t.rows; ++i)
+                    emit(Op::kMov, dst(r, 0, static_cast<uint8_t>(1u << i)), src(comp(block_row(v, i), static_cast<uint8_t>(k))));
+                v = r;
+            }
+            v = block_slots(v);
+            return;
+        }
         if (t.arr()) {
             const Type e = t.elem();
             v.index += k * slots(sh, e);
@@ -429,6 +497,10 @@ struct Lower {
             v.t = mk(t.base);
             return;
         }
+        if (v.blk) {
+            block_dyn_index(v, i);
+            return;
+        }
         const Type e = t.arr() ? t.elem() : t.col();
         if (t.arr() && e.base == Base::kSampler && v.samp != kNone && t.array > 0) {
             // The texture call selects among the array's units
@@ -439,7 +511,11 @@ struct Lower {
         if (v.file == File::kImm || v.file == File::kInput || v.file == File::kOutput || v.neg || v.abs)
             v = materialize(v);
         if (v.file == File::kTemp) declare_array(v.index);
-        const uint32_t stride = t.arr() ? slots(sh, e) : 1;
+        add_rel(v, i, t.arr() ? slots(sh, e) : 1);
+        v.t = e;
+    }
+    // Adds i * stride vec4s to the relative index
+    void add_rel(Val& v, const Val& i, uint32_t stride) {
         Val r = i;
         if (stride != 1) r = alu(Op::kIMul, mk(Base::kInt), i, iimm(static_cast<int32_t>(stride)));
         if (v.rel != kNoRel) {
@@ -447,10 +523,36 @@ struct Lower {
             r = alu(Op::kIAdd, mk(Base::kInt), r, prev);
         }
         v.rel = r.index, v.rel_comp = swz_comp(r.swz, 0);
-        v.t = e;
+    }
+    void block_dyn_index(Val& v, const Val& i) {
+        const Type t = v.t;
+        if (t.arr()) {
+            add_rel(v, i, std140(sh, t, v.rowm).stride / 16);
+            v.t = t.elem();
+            v = block_slots(v);
+            return;
+        }
+        Val r = tmp(t.col());
+        for (uint8_t k = 0; k < t.rows; ++k) {
+            Val row = block_row(v, k);
+            dyn_index(row, i);
+            emit(Op::kMov, dst(r, 0, static_cast<uint8_t>(1u << k)), src(comp(load(row), 0)));
+        }
+        v = r;
+    }
+    bool is_block(const Type& t) const {
+        for (const Block& b : sh.blocks)
+            if (b.strct == t.strct) return true;
+        return false;
     }
     void field_off(Val& v, uint32_t mi) {
         const Struct& st = sh.structs[v.t.strct];
+        if (v.blk) {
+            v.boff += std140_offset(sh, st, mi, v.rowm);
+            v.t = sh.members[st.first + mi].type, v.rowm |= sh.members[st.first + mi].row_major;
+            v = block_slots(v);
+            return;
+        }
         for (uint32_t i = 0; i < mi; ++i) {
             const Type& mt = sh.members[st.first + i].type;
             v.index += slots(sh, mt);
@@ -1732,6 +1834,12 @@ void Lower::prologue() {
             else if (idx != first + k) fail("internal error: varying slots not contiguous");
         }
         v.file = output ? File::kOutput : File::kInput, v.index = first;
+        if (s.bi == Bi::kFragCoord && (sh.flags & kShPixelInteger)) {
+            const Val c = tmp(t);
+            emit(Op::kAdd, dst(c, 0, 0xf), src(v), msrc(m.imm_f(-0.5f, -0.5f, 0.0f, 0.0f)));
+            bind(i, c);
+            continue;
+        }
         if (unwritten)
             for (uint32_t k = 0; k < nslots; ++k) emit(Op::kMov, odst(first + k, rmask), src(fimm(0.0f)));
         if (dyn) {

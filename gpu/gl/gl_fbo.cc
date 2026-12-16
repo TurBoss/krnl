@@ -132,6 +132,25 @@ void color_bits(GLenum base, abi::PipeFmt fmt, GLint out[4]) {
 
 namespace {
 
+// Components (bit 0 red .. bit 3 alpha) an image of the base format has
+uint32_t base_comps(GLenum b) {
+    return b == GL_RGBA ? 0xfu : b == GL_RGB ? 0x7u : b == GL_RG ? 0x3u : b == GL_ALPHA ? 0x8u
+         : b == GL_LUMINANCE_ALPHA ? 0x9u : 0x1u;
+}
+
+// Destination pixels [lo, hi) of a blit axis whose centres read inside a source of n pixels
+void blit_cover(int64_t d0, int64_t d1, int64_t s0, int64_t s1, uint32_t n, int64_t& lo, int64_t& hi) {
+    const double k = static_cast<double>(d1 - d0) / static_cast<double>(s1 - s0);
+    const double a = static_cast<double>(d0) - static_cast<double>(s0) * k, b = a + static_cast<double>(n) * k;
+    auto up = [](double v) {
+        const int64_t i = static_cast<int64_t>(v);
+        return static_cast<double>(i) < v ? i + 1 : i;
+    };
+    const int64_t p0 = up((a < b ? a : b) - 0.5), p1 = up((a < b ? b : a) - 0.5);
+    lo = d0 < d1 ? d0 : d1, hi = d0 < d1 ? d1 : d0;
+    lo = lo > p0 ? lo : p0, hi = hi < p1 ? hi : p1;
+}
+
 uint32_t level_dim(uint32_t d, uint32_t level) { return d >> level ? d >> level : 1u; }
 
 // Size of a defined texture image (of a cube map face); false when the level has no image.
@@ -1015,9 +1034,27 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     uint32_t dcs[kMaxDrawBuffers] = {};
     const uint32_t nd = g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, dcs);
     for (uint32_t i = 0; (mask & GL_COLOR_BUFFER_BIT) && rc && i < nd; ++i)
-        if (const uint32_t dc = g.bound_fbo ? g.dfb.colors[i] : dcs[i])
-            glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR, 0u, 0u,
-                      view(g.bound_fbo ? g.dfb.fmts[i] : kColorFmt), sf);
+        if (const uint32_t dc = g.bound_fbo ? g.dfb.colors[i] : dcs[i]) {
+            const abi::PipeFmt df = g.bound_fbo ? g.dfb.fmts[i] : kColorFmt;
+            glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR, 0u, 0u, view(df), sf);
+            // Components the source lacks read as (0, 0, 0, 1), its storage may hold other values
+            GLint bits[4];
+            color_fmt_bits(rf, bits);
+            uint32_t lack = base_comps(g.bound_fbo ? g.dfb.bases[i] : GL_RGBA) & ~base_comps(g.read_fbo ? g.rfb.color_base : GL_RGBA);
+            for (uint32_t c = 0; c < 4; ++c) lack &= bits[c] ? ~0u : ~(1u << c);
+            if (!lack) continue;
+            int64_t lo[2], hi[2];
+            blit_cover(d[0], d[2], s[0], s[2], fb_read_width(g), lo[0], hi[0]);
+            blit_cover(d[1], d[3], s[1], s[3], static_cast<uint32_t>(sh), lo[1], hi[1]);
+            for (uint32_t a = 0; a < 2; ++a) {
+                lo[a] = lo[a] > clip[a] ? lo[a] : clip[a];
+                hi[a] = hi[a] < int64_t{clip[a]} + clip[a + 2] ? hi[a] : int64_t{clip[a]} + clip[a + 2];
+            }
+            if (lo[0] >= hi[0] || lo[1] >= hi[1]) continue;
+            const uint32_t r[4] = {static_cast<uint32_t>(lo[0]), static_cast<uint32_t>(lo[1]),
+                                   static_cast<uint32_t>(hi[0] - lo[0]), static_cast<uint32_t>(hi[1] - lo[1])};
+            glsl_fill_components(dc, df, r, lack);
+        }
     uint32_t zmask = (zd ? abi::kPipeBlitDepth : 0u) | (zst && r24 ? abi::kPipeBlitStencil : 0u);
     // Whole texels copy fastest where the destination lacks the other aspect
     if (zd && r24 && !active_has_stencil(g)) zmask |= abi::kPipeBlitStencil;
@@ -1146,11 +1183,16 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
     }
     const GLenum base = t.base_fmt;
     const uint32_t words = fmt_words(fmt);
+    const PxRow direct = depth ? PxRow::kNone : px_row_kind(fmt, base, format, type);
     RectReader rd(src, src_level, 0u, 0u, w, h, words);
     for (ReadTile tile; rd.next(tile);)
         for (uint32_t r = 0; r < tile.h; ++r) {
             const uint32_t* row = tile.row(r);
             uint8_t* o = dst + (g.pack_skip_rows + tile.y + r) * stride + (g.pack_skip_px + tile.x) * bpp;
+            if (direct != PxRow::kNone) {
+                px_row(direct, o, row, tile.w, format, base == GL_RGBA);
+                continue;
+            }
             for (uint32_t c = 0; c < tile.w; ++c, o += bpp) {
                 if (depth) pack_ds_texel(ds_load(fmt, row + size_t{c} * words), format, type, o);
                 else pack_tex_texel(base, fmt, row + size_t{c} * words, format, type, o);

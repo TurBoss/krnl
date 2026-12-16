@@ -595,6 +595,10 @@ struct Parser {
             m.emit(Op::kMov, rdst(reg, 1), isrc(in, kSwzX));
             m.emit(Op::kMov, rdst(reg, 0xe), msrc(m.imm_f(0.0f, 0.0f, 0.0f, 1.0f)));
         }
+        if (sem == Sem::kFragCoord && out.pixel_center_integer) {
+            file = File::kTemp, reg = m.temp();
+            m.emit(Op::kAdd, rdst(reg), isrc(in), msrc(m.imm_f(-0.5f, -0.5f, 0.0f, 0.0f)));
+        }
         attribs.push(AttribBind{sem, static_cast<uint8_t>(idx), loc, file, reg});
         ++out.use.attribs;
         if (out.use.attribs > lim.attribs) return error(at, "too many attributes");
@@ -1145,6 +1149,10 @@ struct Parser {
         } else if (accept_word("ARB_fragment_program_shadow")) {
             if (vp()) return error(at, "ARB_fragment_program_shadow requires a fragment program");
             shadow = true;
+        } else if (is("ARB_fragment_coord_origin_upper_left") || is("ARB_fragment_coord_pixel_center_integer")) {
+            if (vp()) return error("fragment coordinate options require a fragment program");
+            (is("ARB_fragment_coord_origin_upper_left") ? out.origin_upper_left : out.pixel_center_integer) = true;
+            next();
         } else if (accept_word("ARB_draw_buffers")) {
             if (vp()) return error(at, "ARB_draw_buffers requires a fragment program");
             out.draw_buffers = true;

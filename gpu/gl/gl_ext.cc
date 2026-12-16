@@ -48,6 +48,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_draw_buffers_blend", kIndepBlend},
     {"GL_ARB_draw_instanced", kInstancing},
     {"GL_ARB_explicit_attrib_location", kGlsl},
+    {"GL_ARB_fragment_coord_conventions", kGlsl},
     {"GL_ARB_fragment_program", kGlsl},
     {"GL_ARB_fragment_program_shadow", kGlsl},
     {"GL_ARB_fragment_shader", kGlsl},
@@ -74,6 +75,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_rectangle", kGlsl},
     {"GL_ARB_texture_storage", kGlsl},
     {"GL_ARB_texture_swizzle", kGlsl},
+    {"GL_ARB_uniform_buffer_object", kGlsl},
     {"GL_ARB_vertex_program", kGlsl},
     {"GL_ARB_vertex_shader", kGlsl},
     {"GL_EXT_abgr", kNone},
@@ -108,6 +110,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_texture_rectangle", kGlsl},
+    {"GL_OES_read_format", kGlsl},
 };
 
 bool has(Need n) {

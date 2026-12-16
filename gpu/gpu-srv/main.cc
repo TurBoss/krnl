@@ -162,7 +162,6 @@ struct GemBo {
 
 constexpr uint64_t kPoolMinBytes = 256u * 1024u; // first mapping of system memory for BOs without VRAM
 constexpr uint64_t kMaxBoBytes = 256u * 1024u * 1024u;
-uint64_t g_slab_bytes = 0; // mapped so far
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
 constinit gpu::RangeHeap g_slab_heap;
 bool g_vram_heap_ready = false;
@@ -432,7 +431,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t
             out->tex_fmt  = g_gem_bos[i].tex_fmt;
             out->mip_levels = g_gem_bos[i].mip_levels;
             for (uint32_t k = 0; k + 1u < out->mip_levels; ++k) out->mip_rel[k] = g_gem_bos[i].mip_rel[k];
-            out->is_vram  = ((g_gem_bos[i].flags & (abi::kGemFlagVram | abi::kGemFlagScanout)) != 0u) && dev->hw_present;
+            out->is_vram  = g_gem_bos[i].in_vram && dev->hw_present;
             return true;
         }
     }
@@ -640,6 +639,28 @@ bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, 
     off = t.mip_rel[lvl - 1u];
     pitch = lw;
     return true;
+}
+
+// Bytes of a linear buffer; the GPU copies larger parts of video memory, whose CPU reads cross the bus one by one
+void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out) {
+    constexpr uint32_t kRow = 16384, kMaxRows = 1024; // as a surface of 32-bit texels
+    uint64_t at = v.vram + off;
+    uint32_t done = 0;
+    while (v.in_vram && dev->hw_read_rect && !((at | reinterpret_cast<uintptr_t>(out)) & 3u) && n - done >= 4u) {
+        const uint32_t x = static_cast<uint32_t>(at % kRow), left = n - done;
+        const uint32_t h = x || left < kRow ? 1u : left / kRow < kMaxRows ? left / kRow : kMaxRows;
+        const uint32_t w = h > 1u || left >= kRow - x ? kRow - x : left & ~3u;
+        auto* d = reinterpret_cast<uint32_t*>(out + done);
+        if (!dev->hw_read_rect(dev, static_cast<uint32_t>(at - x), 0, kRow, x / 4u, 0, w / 4u, h, d)) break;
+        for (uint32_t i = 0; i < w / 4u * h; ++i) d[i] = abi::le32_to_cpu(d[i]);
+        at += uint64_t{w} * h, done += w * h;
+    }
+    if (done == n) return;
+    if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    const volatile uint8_t* src = v.cpu + off;
+    for (; done < n && ((reinterpret_cast<uintptr_t>(src + done) | reinterpret_cast<uintptr_t>(out + done)) & 3u); ++done) out[done] = src[done];
+    for (; n - done >= 4u; done += 4u) *reinterpret_cast<uint32_t*>(out + done) = *reinterpret_cast<const volatile uint32_t*>(src + done);
+    for (; done < n; ++done) out[done] = src[done];
 }
 
 uint32_t texel_from_argb(uint32_t px, uint8_t fmt) {
@@ -1315,25 +1336,19 @@ void gpusrv::vram_free(uint64_t off, uint64_t bytes) { g_vram_heap.release(off, 
 
 namespace {
 
-// The pool doubles when it is full; a small address space gets smaller steps.
+// The pool grows by committed mappings: a BO the free memory cannot back fails here (GL_OUT_OF_MEMORY) instead of
+// a demand fault killing gpu-srv later. Steps stay small so free memory is not tied up ahead of use.
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
     va = g_slab_heap.alloc(bytes);
     if (va) return true;
-    uint64_t step = g_slab_bytes < kPoolMinBytes ? kPoolMinBytes : g_slab_bytes < kMaxBoBytes ? g_slab_bytes : kMaxBoBytes;
-    for (;; step /= 2) {
-        if (step < bytes) step = bytes;
-        uint64_t sva = 0;
-        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(step),
-                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 202);
-        mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
-        if (usr::ring_call(ring, mp) == 0 && sva) {
-            g_slab_heap.release(sva, step);
-            g_slab_bytes += step;
-            va = g_slab_heap.alloc(bytes);
-            return va != 0;
-        }
-        if (step == bytes) return false;
-    }
+    const uint64_t step = bytes < kPoolMinBytes ? kPoolMinBytes : bytes;
+    uint64_t sva = 0;
+    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(step), abi::kProtRead | abi::kProtWrite, 202);
+    mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
+    if (usr::ring_call(ring, mp) != 0 || !sva) return false;
+    g_slab_heap.release(sva, step);
+    va = g_slab_heap.alloc(bytes);
+    return va != 0;
 }
 
 // Typed pipe texture: validates dimensions and computes the size in the driver's layout.
@@ -1652,7 +1667,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
         }
         resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len);
-        if (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
+        while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
         if (resp.status == 0) {
             ++g_drm_fence_seq;
             resp.fence_seq = g_drm_fence_seq;
@@ -1693,9 +1708,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (out && (!gpusrv::bo_view(dev, req.handle, cctx.client_pid, v) || req.x > v.size || req.width > v.size - req.x)) {
             resp.status = abi::kErrInval;
         } else if (out) {
-            if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-            const volatile uint8_t* src = v.cpu + req.x;
-            for (uint32_t i = 0; i < req.width; ++i) out[i] = src[i];
+            buf_read(dev, v, req.x, req.width, out);
             resp.size = req.width;
         }
     } else if (op == abi::DrmOp::kReadPixels) {
@@ -1972,6 +1985,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
                     app_s(" bo_sys_kib="), app_u(sys >> 10);
                     app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
+                    gpusrv::pipe_sw_stats(out);
                     app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
                 } else {
                     app_s("NO-FB");

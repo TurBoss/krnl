@@ -300,7 +300,8 @@ else
                    arb_vertex_buffer_object arb_vertex_program ext_draw_instanced ext_framebuffer_blit ext_framebuffer_object \
                    ext_packed_depth_stencil ext_packed_float ext_texture_swizzle arb_sampler_objects arb_texture_storage \
                    ext_framebuffer_multisample arb_texture_multisample arb_texture_storage_multisample \
-                   arb_seamless_cube_map arb_explicit_attrib_location ext_texture_array ext_texture_integer ext_transform_feedback nv_conditional_render; do
+                   arb_seamless_cube_map arb_explicit_attrib_location ext_texture_array ext_texture_integer ext_transform_feedback nv_conditional_render \
+                   arb_uniform_buffer_object; do
             SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
         done
     fi
@@ -321,6 +322,8 @@ else
 fi
 
 echo "Building ${#GL_C_TESTS[@]} GL C tests (PIGLIT_SUITE=$PIGLIT_SUITE, JOBS=$JOBS)..."
+# Binary name and source of each test, for mapping piglit's command lines onto the binaries
+for entry in "${GL_C_TESTS[@]}"; do printf '%s\t%s\n' "${entry%%:*}" "${entry#*:}"; done > "$OUT_DIR/tests.tsv"
 running=0
 for entry in "${GL_C_TESTS[@]}"; do
     name="${entry%%:*}"

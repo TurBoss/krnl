@@ -672,6 +672,13 @@ void      glBindBufferBase(GLenum target, GLuint index, GLuint buffer);
 void      glBindBufferOffsetEXT(GLenum target, GLuint index, GLuint buffer, GLintptr offset);
 void      glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
 void      glBeginTransformFeedback(GLenum mode);
+void      glGetUniformIndices(GLuint program, GLsizei count, const GLchar* const* names, GLuint* indices);
+void      glGetActiveUniformsiv(GLuint program, GLsizei count, const GLuint* indices, GLenum pname, GLint* params);
+void      glGetActiveUniformName(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLchar* name);
+GLuint    glGetUniformBlockIndex(GLuint program, const GLchar* name);
+void      glGetActiveUniformBlockiv(GLuint program, GLuint index, GLenum pname, GLint* params);
+void      glGetActiveUniformBlockName(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLchar* name);
+void      glUniformBlockBinding(GLuint program, GLuint index, GLuint binding);
 void      glEndTransformFeedback(void);
 void      glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar* const* varyings, GLenum mode);
 void      glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLsizei* size,
@@ -1089,6 +1096,37 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY   0x910C
 #define GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY 0x910D
 #define GL_MAX_COLOR_TEXTURE_SAMPLES          0x910E
+#define GL_UNIFORM_BUFFER                     0x8A11
+#define GL_UNIFORM_BUFFER_BINDING             0x8A28
+#define GL_UNIFORM_BUFFER_START               0x8A29
+#define GL_UNIFORM_BUFFER_SIZE                0x8A2A
+#define GL_MAX_VERTEX_UNIFORM_BLOCKS          0x8A2B
+#define GL_MAX_GEOMETRY_UNIFORM_BLOCKS        0x8A2C
+#define GL_MAX_FRAGMENT_UNIFORM_BLOCKS        0x8A2D
+#define GL_MAX_COMBINED_UNIFORM_BLOCKS        0x8A2E
+#define GL_MAX_UNIFORM_BUFFER_BINDINGS        0x8A2F
+#define GL_MAX_UNIFORM_BLOCK_SIZE             0x8A30
+#define GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS 0x8A31
+#define GL_MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS 0x8A33
+#define GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT    0x8A34
+#define GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH 0x8A35
+#define GL_ACTIVE_UNIFORM_BLOCKS              0x8A36
+#define GL_UNIFORM_TYPE                       0x8A37
+#define GL_UNIFORM_SIZE                       0x8A38
+#define GL_UNIFORM_NAME_LENGTH                0x8A39
+#define GL_UNIFORM_BLOCK_INDEX                0x8A3A
+#define GL_UNIFORM_OFFSET                     0x8A3B
+#define GL_UNIFORM_ARRAY_STRIDE               0x8A3C
+#define GL_UNIFORM_MATRIX_STRIDE              0x8A3D
+#define GL_UNIFORM_IS_ROW_MAJOR               0x8A3E
+#define GL_UNIFORM_BLOCK_BINDING              0x8A3F
+#define GL_UNIFORM_BLOCK_DATA_SIZE            0x8A40
+#define GL_UNIFORM_BLOCK_NAME_LENGTH          0x8A41
+#define GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS      0x8A42
+#define GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES 0x8A43
+#define GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER 0x8A44
+#define GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER 0x8A46
+#define GL_INVALID_INDEX                      0xFFFFFFFFu
 #define GL_MAX_DEPTH_TEXTURE_SAMPLES          0x910F
 #define GL_MAX_INTEGER_SAMPLES                0x9110
 #define GL_TEXTURE_SWIZZLE_R                  0x8E42

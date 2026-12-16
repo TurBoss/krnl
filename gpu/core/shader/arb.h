@@ -88,6 +88,7 @@ struct Program {
     uint32_t tex_units = 0;       // texture image units sampled
     bool position_invariant = false;
     bool draw_buffers = false;    // OPTION ARB_draw_buffers
+    bool origin_upper_left = false, pixel_center_integer = false; // OPTION ARB_fragment_coord_*
     Fog fog = Fog::kNone;
 };
 

@@ -517,6 +517,8 @@ void Isel::tex(const S::Inst& x) {
             const Opnd sz = vtmp(Type::kF), r = vtmp(Type::kF), t = vtmp(Type::kF);
             emit(Op::kMov, sz, typed(size[c], Type::kD));
             math(kMathInv, r, sz);
+            // two steps up make good for the inverse and the product rounding down: an integer coordinate is the texel's edge
+            emit(Op::kAdd, typed(r, Type::kUD), typed(r, Type::kUD), imm(2, Type::kUD));
             emit(Op::kMul, t, coord[c], r);
             coord[c] = t, texel[c] = r;
         }
