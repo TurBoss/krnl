@@ -992,6 +992,7 @@ struct TexBufferView {
     uint32_t swizzle, offset, elements;
 };
 bool tex_buffer_ok();
+inline bool enhanced_ok() { return xfb_ok() && tex_buffer_ok(); } // GL_ARB_enhanced_layouts: GLSL 1.40
 abi::PipeFmt tex_buffer_fmt(GLenum ifmt); // kNone for formats buffer textures do not have
 bool tex_buffer_view(const GlTexture& t, TexBufferView& v);
 bool tex_buffer_level(const GlTexture& t, GLenum pname, GLint* v); // glGetTexLevelParameter
@@ -1022,7 +1023,9 @@ bool ubo_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v
 void ubo_bind(GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
 bool ubo_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v);
 // Reflection of a program object's last link and the binding point of each of its blocks; nullptr with an error
-const gpu::shader::glsl::Program* glsl_program(GLuint name, gpu::Vec<uint32_t>** block_bind);
+const gpu::shader::glsl::Program* glsl_program(GLuint name, gpu::Vec<uint32_t>** block_bind, bool* linked = nullptr);
+// Indices of the uniforms in a block, returns their number
+uint32_t ubo_block_members(const gpu::shader::glsl::Program& p, uint32_t block, GLint* out);
 // abi::kFmtCap* the pipe reports for f, or implied (GL's own assumption) when it reports none
 uint32_t glsl_fmt_caps(abi::PipeFmt f, uint32_t implied);
 // Whether f has all of the caps kFmtCapRender, Blend, Filter and Multisample, implied ones if the pipe reports none

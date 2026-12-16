@@ -277,6 +277,17 @@ struct IoVar {
     uint32_t slot = 0, slots = 1; // Sem::kGeneric indices
 };
 
+// Active input of a program's first stage or output of its last one, one per basic type or array of it
+struct Resource {
+    uint32_t name = 0; // of the array itself if is_array
+    GlType type = GlType::kNone;
+    uint32_t array = 1;
+    uint32_t location = kNoSlot; // none for built-ins and variables of inner interfaces without a layout qualifier
+    uint32_t step = 0;           // locations from one array element to the next
+    uint8_t component = 0, index = 0, stages = 0;
+    bool is_array = false, builtin = false;
+};
+
 struct SamplerUnit {
     uint32_t uniform = 0; // index into Program::uniforms
     uint32_t element = 0; // array element
@@ -326,6 +337,7 @@ struct Program {
     uint32_t flags = 0;
     bool separable = false;
     Vec<IoVar> io_in, io_out;    // of a separable program: inputs of its first and outputs of its last stage
+    Vec<Resource> inputs, outputs;
     Vec<char> log;               // NUL-terminated link log
     const char* str(uint32_t off) const { return strings.data() + off; }
 };
@@ -344,6 +356,9 @@ bool join(const Program* const (&src)[kLinkStages], Program& out);
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.
 bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& uniform, uint32_t& element);
+
+// The same for an input or output in Program::inputs or Program::outputs
+bool find_resource(const Program& p, const Vec<Resource>& list, const char* name, size_t len, uint32_t& resource, uint32_t& element);
 
 // Resolves a glGetAttribLocation name; returns -1 if not active.
 int32_t find_attrib(const Program& p, const char* name, size_t len);

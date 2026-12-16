@@ -148,6 +148,8 @@ struct Linker {
     void capture_decls(const Capture& c);
     void color_qualifiers();
     void frag_outputs(const AttribBinding* binds, size_t nb);
+    void io_leaves(Vec<Resource>& to, const Shader& sh, const Type& t, Str& name, Resource r);
+    void io_resources(uint32_t s, bool out);
     void io_sizes(uint32_t s);
     bool lower(uint32_t s, Module& m);
     bool run(const AttribBinding* binds, size_t nb, const AttribBinding* frag, size_t nf, const Capture& cap);
@@ -1118,6 +1120,66 @@ void Linker::frag_outputs(const AttribBinding* binds, size_t nb) {
         }
 }
 
+void Linker::io_leaves(Vec<Resource>& to, const Shader& sh, const Type& t, Str& name, Resource r) {
+    const Type e = t.elem();
+    const size_t mark = name.v.size();
+    if (e.base != Base::kStruct && !e.arr()) {
+        r.name = add_str(name.c_str()), r.type = gl_type(e);
+        if (t.arr()) r.is_array = true, r.array = t.array > 0 ? static_cast<uint32_t>(t.array) : 1u, r.step *= slots(sh, e);
+        to.push(r);
+        return;
+    }
+    for (uint32_t i = 0; i < (t.arr() ? static_cast<uint32_t>(t.length()) : 1u); ++i) {
+        if (t.arr()) name << '[' << i << ']';
+        Resource m = r;
+        if (r.location != kNoSlot) m.location += i * r.step * slots(sh, e);
+        if (e.arr()) io_leaves(to, sh, e, name, m);
+        const uint32_t members = e.arr() ? 0 : sh.structs[e.strct].count;
+        for (uint32_t k = 0; k < members; ++k) {
+            const Member& mb = sh.members[sh.structs[e.strct].first + k];
+            const size_t m2 = name.v.size();
+            name << '.' << sh.names.str(mb.name);
+            m.step = 1;
+            io_leaves(to, sh, mb.type, name, m);
+            if (m.location != kNoSlot) m.location += slots(sh, mb.type);
+            name.v.resize(m2);
+        }
+        name.v.resize(mark);
+    }
+}
+
+// Lists the active inputs or outputs of a stage for GL_ARB_program_interface_query
+void Linker::io_resources(uint32_t s, bool out) {
+    const Shader& sh = st(s);
+    const Qual q = !out ? (s ? in_qual(sh) : Qual::kAttribute) : s == 1 ? Qual::kFragOut : Qual::kVarying;
+    for (uint32_t i = 0; i < sh.syms.size(); ++i) {
+        const Symbol& y = sh.syms[i];
+        const bool builtin = y.bi > Bi::kState, api = out ? s == 1 : !s; // locations are assigned for the application
+        if (builtin ? out == ((y.flags & kSymReadOnly) != 0) : y.qual != q || !(y.flags & kSymGlobal)) continue;
+        if (!(use[s][i].flags & (out && (s != 1 || builtin) ? kSymWritten : kSymUsed))) continue;
+        Type t = y.type;
+        if (links[s][i].size && t.arr() && (t.array < 0 || y.bi == Bi::kFragData)) t.array = static_cast<int32_t>(links[s][i].size);
+        Resource r;
+        r.stages = static_cast<uint8_t>(1u << s), r.builtin = builtin, r.step = y.qual == Qual::kGeomIn ? 0 : 1;
+        if (!builtin) {
+            r.location = api ? links[s][i].slot : y.loc;
+            r.component = first_comp(y), r.index = links[s][i].index;
+        }
+        Str name;
+        const IoBlock* b = y.io_block != kNone ? &sh.io_blocks[y.io_block] : nullptr;
+        if (b && y.qual == Qual::kGeomIn) t = t.elem(), r.step = 1; // the block name stands for every vertex
+        if (b && b->instance && b->array && y.qual != Qual::kGeomIn) {
+            for (uint32_t k = 0; k < static_cast<uint32_t>(b->array); ++k, name.v.resize(0)) {
+                name << sh.names.str(b->name) << '[' << k << "]." << sh.names.str(y.io_name);
+                io_leaves(out ? p.outputs : p.inputs, sh, t.elem(), name, r);
+            }
+            continue;
+        }
+        name << sh.names.str(b && !b->instance ? y.io_name : y.name);
+        io_leaves(out ? p.outputs : p.inputs, sh, t, name, r);
+    }
+}
+
 void Linker::io_sizes(uint32_t s) {
     const Shader& sh = st(s);
     for (uint32_t i = 0; i < sh.syms.size(); ++i) {
@@ -1273,6 +1335,8 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     attributes(binds, nb);
     frag_outputs(frag, nf);
     if (!ok) return false;
+    io_resources(!(vs.flags & kShFixedFunction) ? 0 : gs ? 2 : 1, false);
+    io_resources(!(fs.flags & kShFixedFunction) ? 1 : last(), true);
     if ((gs && !lower(2, p.gs)) || !lower(0, p.vs) || !lower(1, p.fs)) {
         ok = false;
         return false;
@@ -1283,7 +1347,8 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     for (const Io& o : p.fs.outputs)
         if (o.sem == Sem::kColor) p.color_outputs |= 1u << o.index;
     return ok && !p.strings.failed() && !p.uniforms.failed() && !p.locations.failed() && !p.attribs.failed() && !p.frag_outputs.failed() &&
-           !p.captured.failed() && !p.capture_decls.failed() && !p.io_in.failed() && !p.io_out.failed();
+           !p.captured.failed() && !p.capture_decls.failed() && !p.io_in.failed() && !p.io_out.failed() && !p.inputs.failed() &&
+           !p.outputs.failed();
 }
 
 } // namespace
@@ -1307,7 +1372,7 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
         out.uniform_vec4s[s] = 0, out.spare[s] = out.sampler_lod[s] = kNoSlot;
         out.defaults[s].reset();
     }
-    out.log.reset(), out.io_in.reset(), out.io_out.reset();
+    out.log.reset(), out.io_in.reset(), out.io_out.reset(), out.inputs.reset(), out.outputs.reset();
     out.has_gs = gs != nullptr, out.separable = separable;
     Linker l(vs, fs, gs, out, separable);
     out.ok = l.run(binds, nbinds, frag, nfrag, capture);
@@ -1324,6 +1389,7 @@ bool subscript(const char* name, size_t len, size_t& base, uint32_t& idx) {
     size_t lb = len - 1;
     while (lb > 0 && name[lb] != '[') --lb;
     if (name[lb] != '[' || lb + 2 > len - 1) return false;
+    if (name[lb + 1] == '0' && lb + 2 < len - 1) return false; // no leading zeros (GL 4.3 section 7.3.1)
     idx = 0;
     for (size_t k = lb + 1; k < len - 1; ++k) {
         if (name[k] < '0' || name[k] > '9' || idx > 100000000u) return false;
@@ -1350,6 +1416,20 @@ bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& unif
             uniform = i, element = idx;
             return true;
         }
+    }
+    return false;
+}
+
+bool find_resource(const Program& p, const Vec<Resource>& list, const char* name, size_t len, uint32_t& resource, uint32_t& element) {
+    size_t lb = len;
+    uint32_t idx = 0;
+    const bool sub = subscript(name, len, lb, idx);
+    for (uint32_t i = 0; i < list.size(); ++i) {
+        const Resource& r = list[i];
+        const bool whole = str_eqn(name, len, p.str(r.name));
+        if (!whole && !(sub && r.is_array && idx < r.array && str_eqn(name, lb, p.str(r.name)))) continue;
+        resource = i, element = whole ? 0 : idx;
+        return true;
     }
     return false;
 }

@@ -5575,8 +5575,9 @@ void glsl_buffer_sync(uint32_t id) {
     if (!buf_read(h, b->ptr, b->size)) set_err(GL_OUT_OF_MEMORY);
 }
 
-const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind) {
+const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind, bool* linked) {
     ProgObj* p = program(name);
+    if (p && linked) *linked = p->linked;
     if (p && block_bind) *block_bind = &p->block_bind;
     return p ? &p->prg : nullptr;
 }

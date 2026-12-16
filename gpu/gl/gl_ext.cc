@@ -89,6 +89,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_point_parameters", kGlsl, true},
     {"GL_ARB_point_sprite", kGlsl},
     {"GL_ARB_provoking_vertex", kGlsl},
+    {"GL_ARB_program_interface_query", kGlsl},
     {"GL_ARB_sampler_objects", kGlsl},
     {"GL_ARB_shader_draw_parameters", kDrawParams},
     {"GL_ARB_shader_objects", kGlsl},
@@ -186,7 +187,7 @@ bool has(Need n) {
     case kImgCopy: return classes_ok();
     case kTexView: return view_ok();
     case kDrawParams: return (f & abi::kPipeFeatInstancing) && tex_buffer_ok();
-    case kEnhanced: return xfb_ok() && tex_buffer_ok(); // GLSL 1.40
+    case kEnhanced: return enhanced_ok();
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;

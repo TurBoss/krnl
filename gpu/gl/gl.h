@@ -2812,6 +2812,46 @@ void glProgramUniformMatrix4x2fv(GLuint program, GLint location, GLsizei count, 
 void glProgramUniformMatrix3x4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 void glProgramUniformMatrix4x3fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 
+// GL_ARB_program_interface_query
+#define GL_UNIFORM                             0x92E1
+#define GL_UNIFORM_BLOCK                       0x92E2
+#define GL_PROGRAM_INPUT                       0x92E3
+#define GL_PROGRAM_OUTPUT                      0x92E4
+#define GL_BUFFER_VARIABLE                     0x92E5
+#define GL_SHADER_STORAGE_BLOCK                0x92E6
+#define GL_ATOMIC_COUNTER_BUFFER               0x92C0
+#define GL_TRANSFORM_FEEDBACK_VARYING          0x92F4
+#define GL_ACTIVE_RESOURCES                    0x92F5
+#define GL_MAX_NAME_LENGTH                     0x92F6
+#define GL_MAX_NUM_ACTIVE_VARIABLES            0x92F7
+#define GL_MAX_NUM_COMPATIBLE_SUBROUTINES      0x92F8
+#define GL_NAME_LENGTH                         0x92F9
+#define GL_TYPE                                0x92FA
+#define GL_ARRAY_SIZE                          0x92FB
+#define GL_OFFSET                              0x92FC
+#define GL_BLOCK_INDEX                         0x92FD
+#define GL_ARRAY_STRIDE                        0x92FE
+#define GL_MATRIX_STRIDE                       0x92FF
+#define GL_IS_ROW_MAJOR                        0x9300
+#define GL_BUFFER_BINDING                      0x9302
+#define GL_BUFFER_DATA_SIZE                    0x9303
+#define GL_NUM_ACTIVE_VARIABLES                0x9304
+#define GL_ACTIVE_VARIABLES                    0x9305
+#define GL_REFERENCED_BY_VERTEX_SHADER         0x9306
+#define GL_REFERENCED_BY_GEOMETRY_SHADER       0x9309
+#define GL_REFERENCED_BY_FRAGMENT_SHADER       0x930A
+#define GL_LOCATION                            0x930E
+#define GL_LOCATION_INDEX                      0x930F
+#define GL_LOCATION_COMPONENT                  0x934A
+#define GL_TRANSFORM_FEEDBACK_BUFFER_INDEX     0x934B
+#define GL_TRANSFORM_FEEDBACK_BUFFER_STRIDE    0x934C
+void glGetProgramInterfaceiv(GLuint program, GLenum programInterface, GLenum pname, GLint *params);
+GLuint glGetProgramResourceIndex(GLuint program, GLenum programInterface, const GLchar *name);
+void glGetProgramResourceName(GLuint program, GLenum programInterface, GLuint index, GLsizei bufSize, GLsizei *length, GLchar *name);
+void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint index, GLsizei propCount, const GLenum *props, GLsizei bufSize, GLsizei *length, GLint *params);
+GLint glGetProgramResourceLocation(GLuint program, GLenum programInterface, const GLchar *name);
+GLint glGetProgramResourceLocationIndex(GLuint program, GLenum programInterface, const GLchar *name);
+
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 
