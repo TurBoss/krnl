@@ -955,7 +955,7 @@ void Isel::entry() {
     const uint32_t npos = nslot;
     auto is_flat = [&](const Io& io) {
         return io.interp == Interp::kFlat || (o_.flatshade && io.sem == Sem::kColor) || io.sem == Sem::kPrimitiveId ||
-               io.sem == Sem::kLayer;
+               io.sem == Sem::kLayer || io.sem == Sem::kViewport;
     };
     auto varying = [&](const Io& io) {
         switch (io.sem) {
@@ -965,7 +965,8 @@ void Isel::entry() {
         case Sem::kFog:
         case Sem::kPointCoord:
         case Sem::kPrimitiveId:
-        case Sem::kLayer: return true;
+        case Sem::kLayer:
+        case Sem::kViewport: return true;
         default: return false;
         }
     };
@@ -984,7 +985,7 @@ void Isel::entry() {
                 return;
             }
             uint8_t rd = in_read_[i];
-            if (io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer) rd &= 1;
+            if (io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer || io.sem == Sem::kViewport) rd &= 1;
             if (io.sem == Sem::kPointCoord) rd &= 3;
             if (io.sem == Sem::kPrimitiveId && rd) p_.builtin_en |= 0x100; // VP_GP_BUILTIN_ATTR_EN_PRIMITIVE_ID
             if (!rd || is_flat(io) != (pass == 1)) continue;
@@ -2267,7 +2268,8 @@ const char* Isel::run() {
                 if ((io.sem == Sem::kPosition) != (pass == 0)) continue;
                 if (io.sem == Sem::kPosition && (io.index || slot)) return fail("more than one position output"), err_;
                 uint8_t wr = out_wr_[o];
-                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer)
+                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer ||
+                    io.sem == Sem::kViewport)
                     wr &= 1;
                 switch (io.sem) {
                 case Sem::kPosition: wr = 0xf; break;
@@ -2282,7 +2284,8 @@ const char* Isel::run() {
                 case Sem::kTexCoord:
                 case Sem::kFog:
                 case Sem::kPrimitiveId:
-                case Sem::kLayer: break;
+                case Sem::kLayer:
+                case Sem::kViewport: break;
                 default: return fail("unsupported vertex output semantic"), err_;
                 }
                 out_wr_[o] &= wr;

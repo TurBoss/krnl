@@ -1110,31 +1110,35 @@ float fabs_(float f) { return f < 0 ? -f : f; }
 int32_t to_px(float f) { return static_cast<int32_t>(f < -1.0f ? -1.0f : f > 8193.0f ? 8193.0f : f); }
 int32_t clampi(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-// VIEWPORT_HORIZ stays the target size; the scissor (or the target) intersected with the viewport clips, within
-// the 8192 limit of the scissor (nv50_validate_scissor).
+// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size; the scissor (or the target) intersected
+// with the viewport clips, within the 8192 limit of the scissor (nv50_validate_scissor, nv50_validate_viewport).
 void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
-    const P::Viewport& v = st.vp;
     const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
-    const float sx = v.w * 0.5f, sy = v.h * 0.5f, tx = v.x + sx, ty = v.y + sy;
-    const float sz = halfz ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
-    const float tz = halfz ? v.znear : (v.zfar + v.znear) * 0.5f;
-    pb.mthd(k3d, mVpScale, fu(sx), fu(sy), fu(sz), fu(tx), fu(ty), fu(tz));
-    const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
-    pb.mthd(k3d, mDepthRange, fu(zmin), fu(zmax));
-    int32_t x0 = 0, y0 = 0, x1 = static_cast<int32_t>(fb_w), y1 = static_cast<int32_t>(fb_h);
-    if (st.scissor_en) {
-        const P::Rect& r = st.scissor;
-        x0 = static_cast<int32_t>(r.x < 8192 ? r.x : 8192), y0 = static_cast<int32_t>(r.y < 8192 ? r.y : 8192);
-        x1 = static_cast<int32_t>(r.x + uint64_t{r.w} < 8192 ? r.x + r.w : 8192);
-        y1 = static_cast<int32_t>(r.y + uint64_t{r.h} < 8192 ? r.y + r.h : 8192);
+    for (uint32_t i = 0; i < st.views; ++i) {
+        const P::View w = P::view(st, i);
+        const P::Viewport& v = w.vp;
+        const float sx = v.w * 0.5f, sy = v.h * 0.5f, tx = v.x + sx, ty = v.y + sy;
+        const float sz = halfz ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
+        const float tz = halfz ? v.znear : (v.zfar + v.znear) * 0.5f;
+        pb.mthd(k3d, mVpScale + 32 * i, fu(sx), fu(sy), fu(sz), fu(tx), fu(ty), fu(tz));
+        const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
+        if (i) pb.mthd(k3d, mVpHoriz + 16 * i, fb_w << 16, fb_h << 16);
+        pb.mthd(k3d, mDepthRange + 16 * i, fu(zmin), fu(zmax));
+        int32_t x0 = 0, y0 = 0, x1 = static_cast<int32_t>(fb_w), y1 = static_cast<int32_t>(fb_h);
+        if (w.scissor_en) {
+            const P::Rect& r = w.scissor;
+            x0 = static_cast<int32_t>(r.x < 8192 ? r.x : 8192), y0 = static_cast<int32_t>(r.y < 8192 ? r.y : 8192);
+            x1 = static_cast<int32_t>(r.x + uint64_t{r.w} < 8192 ? r.x + r.w : 8192);
+            y1 = static_cast<int32_t>(r.y + uint64_t{r.h} < 8192 ? r.y + r.h : 8192);
+        }
+        const int32_t vx0 = to_px(tx - fabs_(sx)), vx1 = to_px(tx + fabs_(sx));
+        const int32_t vy0 = to_px(ty - fabs_(sy)), vy1 = to_px(ty + fabs_(sy));
+        x0 = clampi(x0 > vx0 ? x0 : vx0, 0, 8192), y0 = clampi(y0 > vy0 ? y0 : vy0, 0, 8192);
+        x1 = clampi(x1 < vx1 ? x1 : vx1, x0, 8192), y1 = clampi(y1 < vy1 ? y1 : vy1, y0, 8192);
+        pb.mthd(k3d, mScissorEnable + 16 * i, 1, static_cast<uint32_t>(x1 << 16 | x0), static_cast<uint32_t>(y1 << 16 | y0));
     }
-    const int32_t vx0 = to_px(tx - fabs_(sx)), vx1 = to_px(tx + fabs_(sx));
-    const int32_t vy0 = to_px(ty - fabs_(sy)), vy1 = to_px(ty + fabs_(sy));
-    x0 = clampi(x0 > vx0 ? x0 : vx0, 0, 8192), y0 = clampi(y0 > vy0 ? y0 : vy0, 0, 8192);
-    x1 = clampi(x1 < vx1 ? x1 : vx1, x0, 8192), y1 = clampi(y1 < vy1 ? y1 : vy1, y0, 8192);
-    pb.mthd(k3d, mScissorEnable, 1, static_cast<uint32_t>(x1 << 16 | x0), static_cast<uint32_t>(y1 << 16 | y0));
 }
-constexpr uint32_t kViewportWords = 7 + 3 + 4;
+constexpr uint32_t kViewportWords = (7 + 3 + 3 + 4) * abi::kPipeMaxViewports;
 
 // nv50_rasterizer_state_create
 void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
@@ -1880,8 +1884,14 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         samplecnt(pb, c, st.count_samples);
         emit_targets(pb, t);
         const P::State& l = c.last;
+        bool views_same = l.views == st.views;
+        for (uint32_t i = 1; i < st.views && views_same; ++i) {
+            const P::View a = P::view(l, i), b = P::view(st, i);
+            views_same = !__builtin_memcmp(&a.vp, &b.vp, sizeof(a.vp)) && a.scissor_en == b.scissor_en &&
+                         !__builtin_memcmp(&a.scissor, &b.scissor, sizeof(a.scissor));
+        }
         if (!c.valid || t.w != c.fb_w || t.h != c.fb_h || __builtin_memcmp(&l.vp, &st.vp, sizeof(st.vp)) ||
-            l.scissor_en != st.scissor_en ||
+            l.scissor_en != st.scissor_en || !views_same ||
             __builtin_memcmp(&l.scissor, &st.scissor, sizeof(st.scissor)) ||
             ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ))
             emit_viewport(pb, st, t.w, t.h);
@@ -2845,7 +2855,8 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_tex_bindings = kG80UnitBinds;
-    c.features2 |= abi::kPipeFeat2EmptySamples; // MULTISAMPLE_MODE from target_samples without surfaces (UNVERIFIED)
+    // MULTISAMPLE_MODE from target_samples without surfaces (UNVERIFIED); 16 viewports selected by the GP
+    c.features2 |= abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MultiViewport;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
     c.sample_counts = 1 | 2 | 4;
     // Fixed G80 sample locations (Mesa nv50_context_get_sample_position); 4 samples match the standard ones
