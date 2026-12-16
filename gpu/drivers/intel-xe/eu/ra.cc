@@ -48,6 +48,28 @@ struct Edges {
     }
 };
 
+// Sparse set of live units: visiting costs what is live, not the size of the program.
+struct LiveSet {
+    Vec<uint32_t> list, pos;
+    bool init(size_t n) { return pos.resize(n) && list.reserve(n); }
+    void load(const uint32_t* bits, size_t words) {
+        list.clear();
+        for_bits(bits, words, [&](uint32_t u) { add(u); });
+    }
+    bool has(uint32_t u) const { return pos[u] < list.size() && list[pos[u]] == u; }
+    void add(uint32_t u) {
+        if (has(u)) return;
+        pos[u] = static_cast<uint32_t>(list.size());
+        list.push(u);
+    }
+    void remove(uint32_t u) {
+        if (!has(u)) return;
+        const uint32_t l = list.back();
+        list[pos[u]] = l, pos[l] = pos[u];
+        list.pop();
+    }
+};
+
 // A wide instruction runs as two halves: the first half's result must not land on operands of the second.
 bool halves_overlap(const VInst& v, uint32_t s, const Nodes& N) {
     if (is_send(v.i.op)) return true;
@@ -60,6 +82,8 @@ bool halves_overlap(const VInst& v, uint32_t s, const Nodes& N) {
 // that wait at a join or left a loop keep their values there, which only writes without an execution mask reach.
 struct Spans {
     Vec<uint32_t> lo, hi;
+    Vec<uint32_t> head, next; // per block, the nodes that start in it and reach another one
+    Vec<uint32_t> over;       // nodes across the current block
     bool init(const Vec<VInst>& code, const Nodes& N, const Liveness& L) {
         const size_t n = N.base.size();
         if (!lo.resize(n) || !hi.resize(n)) return false;
@@ -87,9 +111,20 @@ struct Spans {
                 lo[v] = lo[v] < s ? lo[v] : s, hi[v] = hi[v] > e ? hi[v] : e;
             }
         }
+        if (!head.resize(L.bl.size()) || !next.resize(n) || !over.reserve(n)) return false;
+        for (uint32_t& x : head) x = kNoV;
+        for (uint32_t v = static_cast<uint32_t>(n); v-- > 0;)
+            if (lo[v] < hi[v]) next[v] = head[lo[v]], head[lo[v]] = v;
         return !loops.failed() && !done.failed();
     }
-    bool across(uint32_t v, uint32_t b) const { return lo[v] < hi[v] && lo[v] <= b && b <= hi[v]; }
+    // Moves on to block b; blocks are entered in order.
+    void enter(uint32_t b) {
+        size_t k = 0;
+        for (const uint32_t v : over)
+            if (hi[v] >= b) over[k++] = v;
+        over.resize(k);
+        for (uint32_t v = head[b]; v != kNoV; v = next[v]) over.push(v);
+    }
 };
 
 // Adjacency in CSR form plus the colouring state.
@@ -276,8 +311,8 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     // Interference: a def conflicts with everything live after it. Spill costs weigh loops.
     Graph G{N, {}, {}, {}, {}};
     Edges E;
-    Vec<uint32_t> live;
-    if (!live.resize(L.out.words) || !G.cost.resize(N.nv)) return "out of memory";
+    LiveSet live;
+    if (!live.init(N.units) || !G.cost.resize(N.nv)) return "out of memory";
     Spans span;
     if (!span.init(code, N, L)) return kNoMem;
     bool wide = false;
@@ -292,7 +327,8 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
         if (v.vd != kNoV) G.cost[v.vd] += weight;
     }
     for (size_t b = 0; b < L.bl.size(); ++b) {
-        for (size_t w = 0; w < live.size(); ++w) live[w] = L.out.row(b)[w];
+        live.load(L.out.row(b), L.out.words);
+        span.enter(static_cast<uint32_t>(b));
         for (uint32_t ip = L.bl[b].end + 1; ip-- > L.bl[b].start;) {
             const VInst& v = code[ip];
             uint32_t first, n;
@@ -303,19 +339,18 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
                     if (x != v.vd && x != last) E.add(v.vd, x);
                     last = x;
                 };
-                for_bits(live.data(), live.size(), conflict);
+                for (const uint32_t u : live.list) conflict(u);
                 // NoMask writes reach the disabled channels of values that span this block, and so do 16 channel messages:
                 // their channels are not where a value in the same registers has them.
-                for (uint32_t x = 0; x < N.base.size(); ++x)
-                    if (x != v.vd && (v.i.nomask || (wide && (message(v.vd) || message(x)))) &&
-                        span.across(x, static_cast<uint32_t>(b)))
-                        E.add(v.vd, x);
+                if (v.i.nomask || wide)
+                    for (const uint32_t x : span.over)
+                        if (x != v.vd && (v.i.nomask || message(v.vd) || message(x))) E.add(v.vd, x);
                 if (v.i.exec > 8 || is_send(v.i.op))
                     for (uint32_t s = 0; s < 3; ++s)
                         if (halves_overlap(v, s, N)) N.src(v, s, conflict);
-                if (!def_reads(v)) N.defs(v, [&](uint32_t u) { bclr(live.data(), u); });
+                if (!def_reads(v)) N.defs(v, [&](uint32_t u) { live.remove(u); });
             }
-            N.uses(v, [&](uint32_t u) { bset(live.data(), u); });
+            N.uses(v, [&](uint32_t u) { live.add(u); });
         }
     }
     if (E.e.failed() || !G.build(E)) return "out of memory";

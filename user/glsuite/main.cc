@@ -1597,6 +1597,40 @@ extern "C" int main(int argc, char** argv) {
             check("attrib_groups", ok && glGetError() == GL_NO_ERROR);
         }
 
+        if (ext && strstr(ext, "GL_ARB_fragment_program")) {
+            // A base 16 counter in rotating components, long enough for the large module path
+            constexpr int kLen = 12293;
+            auto* text = static_cast<char*>(malloc(kLen * 72 + 128));
+            bool ok = text != nullptr;
+            if (text) {
+                char* p = text + sprintf(text, "!!ARBfp1.0\nTEMP r;\nMOV r, 0;\n");
+                for (int i = 1; i <= kLen; ++i) {
+                    int add[4] = {};
+                    add[(i - 1) % 4] = i % 16 ? 1 : -15;
+                    add[i % 4] = i % 16 ? 0 : i % 256 ? 1 : -15;
+                    add[(i + 1) % 4] = i % 256 ? 0 : i % 4096 ? 1 : -15;
+                    add[(i + 2) % 4] = i % 4096 ? 0 : 1;
+                    p += sprintf(p, "ADD %s, r.wxyz, {%f, %f, %f, %f};\n", i == kLen ? "result.color" : "r", add[0] / 16.0,
+                                 add[1] / 16.0, add[2] / 16.0, add[3] / 16.0);
+                }
+                p += sprintf(p, "END\n");
+                GLuint prg = 0;
+                glGenProgramsARB(1, &prg), glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, prg);
+                glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, static_cast<GLsizei>(p - text), text);
+                const GLenum e0 = glGetError();
+                glEnable(GL_FRAGMENT_PROGRAM_ARB);
+                draw_quad(100, 100, 120, 120);
+                glDisable(GL_FRAGMENT_PROGRAM_ARB), glDeleteProgramsARB(1, &prg);
+                const GLenum e1 = glGetError();
+                uint8_t px[4] = {};
+                glReadPixels(110, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                ok = !e0 && !e1 && near_rgb(px, 80, 0, 0, 2);
+                if (!ok) printf("[glsuite] long program: errors 0x%x 0x%x, pixel %u,%u,%u\n", e0, e1, px[0], px[1], px[2]);
+                free(text);
+            }
+            check("arb_long_program", ok);
+        }
+
         if (ext && strstr(ext, "GL_ARB_point_sprite")) {
             // One 32 pixel point: texture coordinates of a program, then a 2x2 texture of the fixed function
             auto point = [](int x, int y) {
