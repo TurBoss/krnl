@@ -4823,8 +4823,8 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const int32_t s[4] = {x, up ? y : fb_h - y, x + width, up ? y + height : fb_h - (y + height)};
     const uint32_t clip[4] = {0u, 0u, at.w, at.h};
     // Colour copies keep the stored values
-    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_fmt(fmt);
-    const abi::PipeFmt sf = depth ? abi::PipeFmt::kNone : g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt;
+    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_view(fmt);
+    const abi::PipeFmt sf = depth || !g.read_fbo ? abi::PipeFmt::kNone : raw_view(g.rfb.color_fmt);
     glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : layer, src.layer, df, sf);
     g.state_dirty = true;
     tex_changed(t);
@@ -6404,8 +6404,8 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
             const int32_t s[4] = {x, up ? y : top - y, x + width, up ? y + height : top - (y + height)};
             const GlImagePlace src = fb_color_place(g);
             const uint32_t clip[4] = {0u, 0u, tw, th};
-            glsl_blit(tp->pipe_handle, 0u, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, 0u, src.layer, raw_fmt(tp->pipe_fmt),
-                      g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt);
+            glsl_blit(tp->pipe_handle, 0u, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, 0u, src.layer, raw_view(tp->pipe_fmt),
+                      g.read_fbo ? raw_view(g.rfb.color_fmt) : abi::PipeFmt::kNone);
             tp->pipe_defined |= 1u;
             tp->gem_stale = true;
             if (tp->auto_mips) tex_gen_mips(*tp);

@@ -442,7 +442,7 @@ struct GlTexRt {
 // Where the image of an attachment lies in its storage
 struct GlImagePlace {
     uint32_t handle, level, layer;
-    bool part = false; // one image of a mipmapped or layered texture
+    bool part = false; // one image of a mipmapped or layered texture, or stored in fewer components
 };
 
 struct GlFbView {
@@ -1657,26 +1657,21 @@ inline abi::PipeFmt raw_fmt(abi::PipeFmt f) {
     using F = abi::PipeFmt;
     return f == kSrgbFmt ? kColorFmt : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm : f;
 }
-abi::PipeFmt color_fmt(GLenum ifmt);
+// The same as a view of an image, kNone: the image's own format
+inline abi::PipeFmt raw_view(abi::PipeFmt f) { return raw_fmt(f) == f ? abi::PipeFmt::kNone : raw_fmt(f); }
+abi::PipeFmt color_fmt(GLenum ifmt); // of the texels libGL converts from and to
+abi::PipeFmt store_fmt(GLenum base, abi::PipeFmt f); // of textures: f without the components the base format lacks
+uint32_t texel_bytes(abi::PipeFmt f);
+void narrow_texels(abi::PipeFmt from, abi::PipeFmt to, const uint32_t* src, uint32_t n, uint8_t* dst); // to store_fmt()
 void color_fmt_bits(abi::PipeFmt f, GLint bits[4]);
 inline bool base_lum(GLenum b) { return b == GL_LUMINANCE || b == GL_LUMINANCE_ALPHA || b == GL_INTENSITY; }
 void color_bits(GLenum base, abi::PipeFmt fmt, GLint out[4]); // of the components a base format has
-inline bool fmt_is_float(abi::PipeFmt f) {
-    return f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kR32G32B32A32Float ||
-           f == abi::PipeFmt::kR11G11B10Float || f == abi::PipeFmt::kR9G9B9E5Float;
-}
-inline bool fmt_is_snorm(abi::PipeFmt f) { return f == abi::PipeFmt::kR8G8B8A8Snorm || f == abi::PipeFmt::kR16G16B16A16Snorm; }
-// Colours with more range or precision than 8-bit normalized components
-inline bool fmt_wide(abi::PipeFmt f) {
-    return fmt_is_float(f) || fmt_is_snorm(f) || f == abi::PipeFmt::kR16G16B16A16Unorm || f == abi::PipeFmt::kR10G10B10A2Unorm;
-}
+bool fmt_is_float(abi::PipeFmt f);
+bool fmt_is_snorm(abi::PipeFmt f);
+bool fmt_wide(abi::PipeFmt f); // colours with more range or precision than 8-bit normalized components
 bool norm_wide_ok(); // the device has the normalized ones of them, GL_EXT_texture_snorm
-inline bool fmt_is_sint(abi::PipeFmt f) {
-    return f == abi::PipeFmt::kR8G8B8A8Sint || f == abi::PipeFmt::kR16G16B16A16Sint || f == abi::PipeFmt::kR32G32B32A32Sint;
-}
-inline bool fmt_is_int(abi::PipeFmt f) {
-    return fmt_is_sint(f) || f == abi::PipeFmt::kR8G8B8A8Uint || f == abi::PipeFmt::kR16G16B16A16Uint || f == abi::PipeFmt::kR32G32B32A32Uint;
-}
+bool fmt_is_sint(abi::PipeFmt f);
+bool fmt_is_int(abi::PipeFmt f);
 inline uint32_t fmt_words(abi::PipeFmt f) {
     switch (f) {
     case abi::PipeFmt::kR32G32B32A32Float: case abi::PipeFmt::kR32G32B32A32Uint: case abi::PipeFmt::kR32G32B32A32Sint: return 4u;

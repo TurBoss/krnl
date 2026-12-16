@@ -1800,7 +1800,7 @@ void emit_targets() {
     w[1] = n, w[2] = zs.handle ? zs.handle : abi::kPipeNone, w[3] = zs.level, w[4] = zs.layer;
     for (uint32_t i = 0; i < n; ++i)
         w[5 + 3 * i] = color[i].handle ? color[i].handle : abi::kPipeNone, w[6 + 3 * i] = color[i].level, w[7 + 3 * i] = color[i].layer;
-    for (uint32_t i = 0; raw && i < n; ++i) w[5 + 3 * n + i] = color[i].handle ? static_cast<uint32_t>(raw_fmt(g.dfb.fmts[i])) : 0u;
+    for (uint32_t i = 0; raw && i < n; ++i) w[5 + 3 * n + i] = color[i].handle ? static_cast<uint32_t>(raw_view(g.dfb.fmts[i])) : 0u;
     emit(key_of(GpuCmdOp::kPipeSetTargets), w, len);
 }
 
@@ -4540,7 +4540,7 @@ void tex_image_drop(uint32_t serial, uint32_t level, uint32_t face) {
 // One-level pipe texture holding mip `level` of t (of one cube face) on its own
 uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_t h, uint32_t d, uint32_t face) {
     tex_image_drop(t.serial, level, face);
-    const abi::PipeFmt fmt = image_fmt(t.base_fmt, t.ifmt);
+    const abi::PipeFmt fmt = store_fmt(t.base_fmt, image_fmt(t.base_fmt, t.ifmt));
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture;
     r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt), r.levels = 1, r.depth = d;
@@ -4591,7 +4591,7 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
     if (const abi::PipeFmt f = comp_fmt(static_cast<GLint>(t.ifmt));
         f != abi::PipeFmt::kNone && (f >= abi::PipeFmt::kBc4Unorm || (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed)))
         return f;
-    return image_fmt(t.base_fmt, t.ifmt);
+    return store_fmt(t.base_fmt, image_fmt(t.base_fmt, t.ifmt));
 }
 
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
@@ -4854,13 +4854,16 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     const size_t skip_img = use_pixel_store && is3d ? g.unpack_skip_imgs : 0u;
     // Rows (or row pieces) per kTexWrite chunk; uploads beyond one command stream go out in bulk
     const abi::PipeFmt zf = image_fmt(t.base_fmt, t.ifmt);
-    const uint32_t words = fmt_words(zf), row_bytes = w * words * 4u;
+    const abi::PipeFmt sf = store_fmt(t.base_fmt, zf);
+    const uint32_t words = fmt_words(zf), tb = texel_bytes(sf), row_bytes = w * tb;
+    Vec<uint32_t> texels; // a row before its components are dropped
+    if (sf != zf && !texels.resize(size_t{w} * words)) return set_err(GL_OUT_OF_MEMORY);
     const uint64_t total = uint64_t{row_bytes} * h * d;
     Bulk bk(total);
     const bool bulk = total > kCsPayload && row_bytes <= kMaxCmdPayload && bk.ready();
     const uint32_t room = bulk ? kMaxCmdPayload : payload_room(uint64_t{row_bytes} * h);
     const uint32_t rows = row_bytes <= room ? room / row_bytes : 0u;
-    const uint32_t span = rows ? w : room / (words * 4u);
+    const uint32_t span = rows ? w : room / tb;
     for (uint32_t i = 0; i < d; ++i) {
         const uint8_t* img = src8 + (skip_img + i) * img_rows * row_stride;
         for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
@@ -4869,15 +4872,17 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 const uint32_t nc = w - c0 < span ? w - c0 : span;
                 // Texels convert straight into the command stream
                 const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
-                auto* buf = reinterpret_cast<uint32_t*>(bulk ? bk.push(GpuCmdOp::kTexWrite, a, 7, nr * nc * words * 4u)
-                                                             : push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * words * 4u));
+                auto* buf = reinterpret_cast<uint32_t*>(bulk ? bk.push(GpuCmdOp::kTexWrite, a, 7, nr * nc * tb)
+                                                             : push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * tb));
                 if (!buf) return set_err(GL_OUT_OF_MEMORY);
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
-                        if (fmt_is_int(zf)) px_texels_int(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
-                        else if (fmt_wide(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, buf + size_t{r} * nc * words);
-                        else px_texels(format, type, row, nc, t.base_fmt, false, buf + r * nc);
+                        uint32_t* out = sf != zf ? texels.data() : buf + size_t{r} * nc * words;
+                        if (fmt_is_int(zf)) px_texels_int(format, type, row, nc, t.base_fmt, zf, out);
+                        else if (fmt_wide(zf)) px_texels_float(format, type, row, nc, t.base_fmt, zf, out);
+                        else px_texels(format, type, row, nc, t.base_fmt, false, out);
+                        if (sf != zf) narrow_texels(zf, sf, out, nc, reinterpret_cast<uint8_t*>(buf) + size_t{r} * nc * tb);
                         continue;
                     }
                     for (uint32_t c = 0; c < nc; ++c) {
@@ -5308,7 +5313,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
-    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_wide(t.pipe_fmt) && !zs) || !fmt_renderable(t.pipe_fmt) || t.target == GL_TEXTURE_3D) return tex_gen_mips_cpu(t);
+    if (fmt_is_int(t.pipe_fmt) || gpu::bc::block_bytes(t.pipe_fmt) || !fmt_renderable(t.pipe_fmt) || t.target == GL_TEXTURE_3D) return tex_gen_mips_cpu(t);
     flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
