@@ -15,7 +15,17 @@ constexpr OpInfo kOps[] = {
 static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<size_t>(Op::kCount));
 
 // Resource limits for untrusted modules
-constexpr uint32_t kMaxIo = 32, kMaxTemps = 4096, kMaxImm = 65536;
+constexpr uint32_t kMaxIo = 32;
+// Temps and immediates follow what the code can address (wire indices are 32 bits): 8 temp operands and 3
+// immediate vec4s per instruction, plus temp arrays of up to kMaxCode temps in all; declared but unused ones
+// (ARB TEMP / PARAM) stay valid up to the floors.
+constexpr uint64_t kTempsPerInst = 8, kImmVec4sPerInst = 3, kTempFloor = 4096, kImmFloor = 65536;
+constexpr uint64_t kMaxTemps = kMaxCode * (kTempsPerInst + 1);
+uint64_t temp_limit(uint64_t array_temps, uint64_t code) {
+    const uint64_t n = array_temps + kTempsPerInst * code;
+    return n > kTempFloor ? n : kTempFloor;
+}
+uint64_t imm_limit(uint64_t code) { return 4 * kImmVec4sPerInst * code > kImmFloor ? 4 * kImmVec4sPerInst * code : kImmFloor; }
 constexpr uint32_t kMaxCbufVec4 = 4096, kMaxCbufs = 16, kMaxUnits = 32, kMaxArrays = 64;
 constexpr uint32_t kMaxSbufs = 32, kMaxImages = 32, kMaxShared = 1u << 16, kMaxLocal = 1024;
 constexpr uint32_t kMagic = 0x31524947; // "GIR1"
@@ -754,7 +764,10 @@ bool validate(const Module& m, const char** err) {
         for (size_t j = 0; j < i; ++j)
             if (m.images[j].unit == im.unit) return fail("duplicate image unit");
     }
-    if (m.temps > kMaxTemps || m.code.size() > kMaxCode || m.imm.size() > kMaxImm || m.imm.size() % 4)
+    uint64_t array_temps = 0;
+    for (const TempArray& a : m.arrays) array_temps += a.len;
+    if (m.code.size() > kMaxCode || array_temps > kMaxCode || m.temps > temp_limit(array_temps, m.code.size()) ||
+        m.imm.size() > imm_limit(m.code.size()) || m.imm.size() % 4)
         return fail("size limit");
     if (!io_ok(m, m.inputs, false) || !io_ok(m, m.outputs, true)) return fail("bad io declaration");
     if (m.cbufs.size() > kMaxCbufs) return fail("too many constant buffers");
@@ -895,7 +908,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
     const uint64_t need = (uint64_t{ni} + no) * 8 + uint64_t{nc} * 8 + uint64_t{ns} * 4 + uint64_t{na} * 8 + uint64_t{nb} * 4 + uint64_t{ng} * 4 +
                           uint64_t{nm} * 4 + uint64_t{nk} * 64;
     if (!r.ok || need != n - r.pos || m.temps > kMaxTemps || ni > kMaxIo || no > kMaxIo || nc > kMaxCbufs ||
-        ns > kMaxUnits || na > kMaxArrays || nm > kMaxImm || nk > kMaxCode || nb > kMaxSbufs || ng > kMaxImages) {
+        ns > kMaxUnits || na > kMaxArrays || nm > imm_limit(nk) || nk > kMaxCode || nb > kMaxSbufs || ng > kMaxImages) {
         if (err) *err = "bad size";
         return false;
     }
