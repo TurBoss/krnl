@@ -20,7 +20,7 @@ inline constexpr uint32_t kMaxMlen = 11; // GRFs of one sampler payload (brw MAX
 class Isel {
 public:
     Isel(const gpu::shader::Module& mod, const CgOptions& opt, const Gen& gen, uint32_t width, Program& prog)
-        : m(mod), o(opt), p(prog), g(gen), simd(width), wr(width / 8) {}
+        : m(mod), o(opt), p(prog), g(gen), simd(width), wr(width / 8), live_flag(gen.verx10 < 70 ? 1 : 2) {}
     const char* run();
 
     Vec<VInst> code;
@@ -33,6 +33,7 @@ private:
     Program& p;
     const Gen& g;
     const uint32_t simd, wr; // dispatch width and the GRFs of one dword per channel
+    const uint8_t live_flag;  // flag of the pixels that are not discarded; Gfx6 has f0 only
     const char* err = nullptr;
     VInst sink;
     Vec<uint32_t> tv, ov;   // IR temp / output components -> virtual registers
@@ -90,6 +91,7 @@ private:
     Opnd typed(Opnd o, Type t);
     Opnd vreg(uint32_t v, Type t);
     Opnd materialize(Opnd a);
+    Opnd whole(Opnd a); // an operand for math instructions of Gfx6: a register per 8 channels without modifiers
     static Opnd part(Opnd o, uint32_t half); // channels 8 * half .. of an operand
     VInst& width(VInst& v, uint32_t exec, uint32_t group = 0);
     VInst& once(VInst& v); // one channel, whatever the execution mask
@@ -123,11 +125,12 @@ private:
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
 
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
-    VInst& math(uint8_t fn, Opnd d, Opnd a, Opnd b = {});
+    void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);
+    void mul_word(Opnd d, Opnd a, Opnd w);
     void imul(Opnd d, Opnd a, Opnd b);
     void idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem);
     void f2int(Opnd d, Opnd x, bool sign);
-    void quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to);
+    void quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to, bool sat);
     void alu(const gpu::shader::Inst& in, uint32_t c, Opnd d);
     void inst(const gpu::shader::Inst& in);
 
@@ -140,6 +143,9 @@ private:
     Opnd pulled_comp(const gpu::shader::Src& s, uint32_t comp);
     void tex(const gpu::shader::Inst& in);
     Opnd cube_lod(const Opnd p[3], const Opnd g[2][3], Opnd size);
+    Opnd grad_lod(const Opnd g[2][3], const Opnd* size, uint32_t n);
+    void tex_swizzle(const gpu::shader::Inst& in, uint32_t swz, Opnd res[4]);
+    bool int_texture(uint32_t unit) const;
     void cube_coord(Opnd c[3]);
     void kill(const gpu::shader::Inst& in);
     Opnd payload(uint32_t grfs, bool last = false);

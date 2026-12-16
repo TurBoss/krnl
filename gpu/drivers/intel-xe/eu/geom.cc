@@ -27,6 +27,7 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 // g0 header, g1 URB handles, the primitive id, a GRF of URB handles per input vertex, push constants
 const char* Isel::gs_prologue() {
+    if (g.verx10 < 70) return "no geometry shaders on Gfx6 yet";
     if (!o.prev_vue) return "geometry shader without a vertex layout";
     if (g.vec4_dispatch) return gs_vec4_prologue();
     const uint32_t nv = S::gs_prim_vertices(m.gs_in);

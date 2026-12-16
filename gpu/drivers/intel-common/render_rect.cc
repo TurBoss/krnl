@@ -434,11 +434,12 @@ bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& sr
 }
 
 bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, uint32_t row, uint32_t rows) {
-    constexpr uint32_t kMaxDim = 16384, kMaxPitch = 1u << 18, kMaxBulk = 2u << 20;
+    constexpr uint32_t kMaxBulk = 2u << 20;
+    const uint32_t max_dim = hw_caps(d).max_dim;
     uint32_t bpp = 4; // texel size that fits the alignment
     while ((va | pitch | row) & (bpp - 1)) bpp /= 2;
-    const uint32_t max_row = kMaxDim * bpp;
-    if (rows > 1 && (row > max_row || pitch > kMaxPitch)) {
+    const uint32_t max_row = max_dim * bpp;
+    if (rows > 1 && (row > max_row || pitch > hw_caps(d).max_pitch)) {
         for (uint32_t r = 0; r < rows; ++r)
             if (!rect_upload(d, va + r * pitch, row, data + size_t{r} * row, row, 1)) return false;
         return true;
@@ -448,7 +449,7 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
         return rect_upload(d, va, max_row, data, max_row, n) &&
                (!rest || rect_upload(d, va + uint64_t{n} * max_row, rest, data + size_t{n} * max_row, rest, 1));
     }
-    const uint32_t fit = kMaxBulk / row, band = fit < kMaxDim ? fit : kMaxDim;
+    const uint32_t fit = kMaxBulk / row, band = fit < max_dim ? fit : max_dim;
     RectBatch rb(d);
     for (uint32_t y = 0; y < rows && rb.ok; y += band) {
         const uint32_t n = rows - y < band ? rows - y : band;

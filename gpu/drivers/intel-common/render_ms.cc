@@ -35,23 +35,23 @@ void zs_log2(uint32_t samples, uint32_t l[2]) {
 }
 
 // One sample of a colour image, all samples of a depth or stencil image
-MsImage image(uint32_t w, uint32_t h, uint32_t samples, ShadowKind kind, uint32_t bytes) {
+MsImage image(const Device& d, uint32_t w, uint32_t h, uint32_t samples, ShadowKind kind, uint32_t bytes) {
     if (kind != ShadowKind::kColor) {
         uint32_t l[2];
         zs_log2(samples, l);
         w = align(w, 2) << l[0], h = align(h, 2) << l[1];
     }
     const bool wt = kStencilW && kind == ShadowKind::kStencil;
-    return {wt ? align(w, 64) * 2 : align(w * bytes, 128), target_rows(kind, h), wt};
+    return {wt ? align(w, 64) * 2 : align(w * bytes, 128), target_rows(d, kind, h), wt};
 }
 
-uint64_t texture_bytes(P::PipeFmt f, uint32_t w, uint32_t h, uint32_t layers, uint32_t samples) {
+uint64_t texture_bytes(const Device& d, P::PipeFmt f, uint32_t w, uint32_t h, uint32_t layers, uint32_t samples) {
     Aspect a;
     if (P::fmt_info(f).kind != P::kDepth)
-        return fmt_render(f) ? image(w, h, samples, ShadowKind::kColor, P::fmt_info(f).bytes).bytes(samples * layers) : 0;
+        return fmt_render(f) ? image(d, w, h, samples, ShadowKind::kColor, P::fmt_info(f).bytes).bytes(samples * layers) : 0;
     if (!aspect(f, ShadowKind::kDepth, a)) return 0;
-    const uint64_t depth = image(w, h, samples, ShadowKind::kDepth, a.bytes).bytes(layers);
-    return depth + (aspect(f, ShadowKind::kStencil, a) ? image(w, h, samples, ShadowKind::kStencil, a.bytes).bytes(layers) : 0);
+    const uint64_t depth = image(d, w, h, samples, ShadowKind::kDepth, a.bytes).bytes(layers);
+    return depth + (aspect(f, ShadowKind::kStencil, a) ? image(d, w, h, samples, ShadowKind::kStencil, a.bytes).bytes(layers) : 0);
 }
 
 // Single-sampled view of one sample of a colour surface
@@ -87,8 +87,12 @@ bool zs_aspect_blit(Device& d, const P::Surface& dst, const P::Surface& src, Sha
     Aspect da, sa;
     if (!aspect(dst.fmt, kind, da) || !aspect(src.fmt, kind, sa) || da.hw != sa.hw) return false;
     ZsCopy c;
+    const bool both = hw_caps(d).zs_combined && has_stencil(dst);
+    if (both) c.mask = da.mask;
+    if (hw_caps(d).zs_combined && da.channel != sa.channel) return false;
+    if (!target_aspect(d, dst.fmt, kind, da) || !target_aspect(d, src.fmt, kind, sa)) return false;
     c.r = {x.at(), y.at(), x.size(), y.size()};
-    const bool full = c.r.w == dst.width && c.r.h == dst.height;
+    const bool full = !both && c.r.w == dst.width && c.r.h == dst.height;
     if (!zs_target(d, src, kind, false, false, c.src) || !zs_target(d, dst, kind, true, full, c.dst)) return false;
     zs_log2(dst.samples, c.dl), zs_log2(src.samples, c.sl);
     c.scale[0] = x.scale, c.scale[1] = y.scale;
@@ -104,15 +108,16 @@ bool zs_aspect_blit(Device& d, const P::Surface& dst, const P::Surface& src, Sha
 } // namespace
 
 uint64_t ms_tex_size(const Device& d, const P::Texture& t) {
-    if (t.samples < 2 || !(sample_counts(d) & t.samples) || t.depth * t.samples > 2048) return 0; // the surface state counts slices
-    return texture_bytes(t.fmt, t.width, t.height, t.depth, t.samples);
+    if (t.samples < 2 || !(hw_caps(d).samples & t.samples) || t.depth * t.samples > hw_caps(d).max_layers)
+        return 0; // the surface state counts slices
+    return texture_bytes(d, t.fmt, t.width, t.height, t.depth, t.samples);
 }
 
 bool ms_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     const bool color = P::fmt_info(t.fmt).kind != P::kDepth;
     Aspect a;
     if (!aspect(t.fmt, color ? ShadowKind::kColor : ShadowKind::kDepth, a)) return false;
-    const MsImage m = image(t.width, t.height, t.samples, color ? ShadowKind::kColor : ShadowKind::kDepth, a.bytes);
+    const MsImage m = image(d, t.width, t.height, t.samples, color ? ShadowKind::kColor : ShadowKind::kDepth, a.bytes);
     out.addr = pool_gtt(d) + t.mem.vram, out.bytes = t.mem.size;
     // the depth of a packed 64-bit format is an R32_FLOAT surface of its own here
     out.format = fmt_tex(t.fmt == P::PipeFmt::kZ32FloatS8X24Uint ? P::PipeFmt::kZ32Float : t.fmt);
@@ -125,13 +130,13 @@ bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& ou
     Aspect a;
     if (!aspect(s.fmt, kind, a)) return false;
     const bool color = kind == ShadowKind::kColor;
-    const MsImage m = image(s.width, s.height, s.samples, kind, a.bytes);
+    const MsImage m = image(d, s.width, s.height, s.samples, kind, a.bytes);
     out = HwSurf{};
     out.addr = pool_gtt(d) + s.mem.vram;
     if (kind == ShadowKind::kStencil) {
         Aspect z;
         if (!aspect(s.fmt, ShadowKind::kDepth, z)) return false;
-        out.addr += image(s.width, s.height, s.samples, ShadowKind::kDepth, z.bytes).bytes(s.depth);
+        out.addr += image(d, s.width, s.height, s.samples, ShadowKind::kDepth, z.bytes).bytes(s.depth);
     }
     out.format = color ? fmt_tex(s.fmt) : a.hw, out.integer = color && P::fmt_is_integer(s.fmt);
     out.width = s.width, out.height = s.height, out.pitch = m.pitch, out.qpitch = m.rows;

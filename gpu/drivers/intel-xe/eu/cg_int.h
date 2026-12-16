@@ -17,7 +17,7 @@ inline constexpr uint32_t kFirstGrf = 2;          // g0 and g1 hold thread state
 inline constexpr uint32_t kMaxScratch = 2u << 20; // bytes per thread
 
 // Virtual register of size GRFs. Payloads and responses of messages need consecutive registers; a message that ends the
-// thread must be sourced from g112 and up.
+// thread must be sourced from g112 and up. Before Gfx7 payloads are in message registers, which cannot be read.
 enum class RegKind : uint8_t { kValue, kPayload, kLastPayload, kResponse };
 struct VReg {
     uint8_t size = 1;
@@ -44,8 +44,9 @@ inline constexpr const char kNoRoom[] = "thread payload leaves too few registers
 
 struct Spill {
     static constexpr uint32_t kEntries = 5; // three sources, a destination and one to keep
+    static constexpr uint32_t kMrfs = 3;    // message registers of a header and the data
     // Entries, the message header, and the data of a write behind it where messages have a single payload
-    static constexpr uint32_t regs(uint32_t unit, const Gen& g) { return (kEntries + (g.split_send ? 1 : 2)) * unit; }
+    static constexpr uint32_t regs(uint32_t unit, const Gen& g) { return (kEntries + (g.mrfs ? 0 : g.split_send ? 1 : 2)) * unit; }
     uint32_t unit = 1, first = 0;  // entry size, first register of the cache
     uint32_t base = 0, bytes = 0;  // scratch area
     Vec<uint32_t> slot;            // byte offset per register, kNoV when it has a GRF
@@ -58,7 +59,7 @@ const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32
 // Immediates of instructions that take none become scalars of registers written at the start of the program.
 const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs);
 // Reorders each basic block for latency while the registers in use stay below limit (sched.cc).
-const char* schedule(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t limit);
+const char* schedule(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t limit, const Gen& g);
 
 // Rewrites instructions to the forms older generations have, with align16 operands for 3 sources (legalize.cc).
 const char* legalize(Vec<Inst>& prog, const Gen& g);
