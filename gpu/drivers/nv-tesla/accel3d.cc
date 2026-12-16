@@ -363,7 +363,7 @@ bool tls_reserve(Device& d, uint32_t bytes) {
 // program that still does not fit grows the window.
 bool code_upload(Device& d, Prog& pr) {
     Accel& a = *d.accel;
-    const uint32_t s = pr.stage == S::Stage::kVertex ? 0 : 1;
+    const uint32_t s = pr.stage == S::Stage::kFragment ? 1 : 0; // the GP shares the VP window (GP_ADDRESS)
     const uint32_t bytes = static_cast<uint32_t>((pr.p.code.size() * 4 + kCodeAlign - 1) & ~uint64_t{kCodeAlign - 1});
     if (!bytes || (pr.evictable && !a.code_resident[s].reserve(a.code_resident[s].size() + 1))) return false;
     uint64_t at = a.code_heap[s].alloc(bytes, kCodeAlign);
@@ -394,7 +394,7 @@ void code_free(Device& d, Prog& pr) {
     Accel& a = *d.accel;
     if (!pr.bytes) return;
     wait_seq(d, pr.last_use);
-    const uint32_t s = pr.stage == S::Stage::kVertex ? 0 : 1;
+    const uint32_t s = pr.stage == S::Stage::kFragment ? 1 : 0; // the GP shares the VP window (GP_ADDRESS)
     a.code_heap[s].release(kCodeBias + pr.off, pr.bytes);
     pr.bytes = 0;
     gpu::Vec<Prog*>& r = a.code_resident[s];
@@ -415,6 +415,12 @@ void emit_program(Pb& pb, const Prog& pr) {
         pb.mthd(k3d, mVpRegAllocResult, p.result_count ? p.result_count : 1);
         pb.mthd(k3d, mVpRegAllocTemp, p.alloc_temp);
         pb.mthd(k3d, mVpStartId, pr.off);
+    } else if (pr.stage == S::Stage::kGeometry) { // nv50_gmtyprog_validate
+        pb.mthd(k3d, mGpRegAllocTemp, p.alloc_temp);
+        pb.mthd(k3d, mGpRegAllocResult, p.result_count ? p.result_count : 1);
+        pb.mthd(k3d, mGpOutputPrimitiveType, p.gp_prim);
+        pb.mthd(k3d, mGpVertexOutputCount, p.gp_vertices);
+        pb.mthd(k3d, mGpStartId, pr.off);
     } else {
         pb.mthd(k3d, mFpRegAllocTemp, p.alloc_temp);
         pb.mthd(k3d, mFpResultCount, p.result_count ? p.result_count : 4);
@@ -482,13 +488,48 @@ bool so_layout(const gpu::pipe::StreamOut& so, SoLayout& l) {
     return l.size <= 0x80;
 }
 
-uint32_t emit_linkage(Pb* pb_, const Prog& vp, const Prog& fp, uint32_t rs_flags, uint32_t clip_enable,
-                      const gpu::pipe::StreamOut* so) {
+namespace {
+
+// nv50_vp_gp_mapping(): the GP input components in slot order take the VP results; missing ones read 0 (w: 1).
+// False if a result is at or above the constants 0x40 / 0x41 or the map exceeds kLinkSlots.
+bool gp_input_map(const Prog& vp, const Prog& gp, uint8_t* map, uint32_t& m) {
+    m = 0;
+    for (const G80Io& in : gp.p.inputs) {
+        if (in.ir_index >= gp.gp_in.size()) return false;
+        const S::Io& io = gp.gp_in[in.ir_index];
+        const int o = vp_output(vp, io.sem, io.index);
+        const uint8_t vmask = o >= 0 ? vp.p.outputs[o].mask : 0;
+        uint32_t oid = o >= 0 ? vp.p.outputs[o].slot : 0;
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (in.mask >> c & 1) {
+                if (m >= kLinkSlots || ((vmask >> c & 1) && oid >= 0x40)) return false;
+                map[m++] = static_cast<uint8_t>(vmask >> c & 1 ? oid : c == 3 ? 0x41 : 0x40);
+            }
+            oid += vmask >> c & 1;
+        }
+    }
+    if (!m) map[m++] = 0;
+    return true;
+}
+
+} // namespace
+
+bool gp_linkage_ok(const Prog& vp, const Prog& gp) {
+    uint8_t map[kLinkSlots];
+    uint32_t m;
+    return gp_input_map(vp, gp, map, m);
+}
+
+uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags, uint32_t clip_enable,
+                      const gpu::pipe::StreamOut* so, const Prog* gp) {
+    const Prog& vp = gp ? *gp : vs; // the last vertex stage feeds the rasterizer
+    const uint8_t undef = gp ? 0x80 : 0x40; // GP results reach 0x7f
     const bool two_side = rs_flags & abi::kPipeRsTwoSide;
     uint8_t map[kLinkSlots];
     uint32_t pntc[8] = {};
     uint32_t lin[4] = {};
-    for (uint8_t& b : map) b = 0x40;
+    uint32_t primid = 0, layerid = 0;
+    for (uint8_t& b : map) b = undef;
     const int hpos = vp_output(vp, S::Sem::kPosition, 0);
     uint32_t m = vec4_map(map, 0, lin, 0xf, false, hpos >= 0 ? vp.p.outputs[hpos].mask : 0,
                           hpos >= 0 ? vp.p.outputs[hpos].slot : 0);
@@ -499,7 +540,7 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vp, const Prog& fp, uint32_t rs_flags
         if (vp.p.clip_mask & clip_enable & (1u << c)) clip_nr = c + 1;
     for (uint32_t c = 0; c < clip_nr && m < kLinkSlots; ++c) {
         const int o = vp_output(vp, S::Sem::kClipDist, static_cast<uint8_t>(c / 4));
-        map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : 0x40);
+        map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : undef);
     }
     // Two-sided: the back colours precede the front block at BFC0 (nv50_fp_linkage_validate)
     const uint32_t bfc = m;
@@ -527,10 +568,15 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vp, const Prog& fp, uint32_t rs_flags
             for (uint32_t c = 0; c < 4; ++c)
                 if ((in.mask >> c & 1) && k < 64) pntc[k / 8] |= (c + 1) << (k % 8 * 4), ++k;
         }
+        if (io.sem == S::Sem::kPrimitiveId) primid = m;
+        if (io.sem == S::Sem::kLayer) layerid = m;
         const int o = vp_output(vp, io.sem, io.index);
         m = vec4_map(map, m, lin, in.mask, in.linear, o >= 0 ? vp.p.outputs[o].mask : 0,
                      o >= 0 ? vp.p.outputs[o].slot : 0);
     }
+    // The layer a GP writes selects the target layer, read by the FP or not
+    const int layer = gp ? vp_output(vp, S::Sem::kLayer, 0) : -1;
+    if (layer >= 0 && !layerid && m < kLinkSlots) layerid = m, map[m++] = vp.p.outputs[layer].slot;
     uint32_t psiz = 0;
     if (vp.p.point_size && m < kLinkSlots) {
         const int o = vp_output(vp, S::Sem::kPointSize, 0);
@@ -538,7 +584,7 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vp, const Prog& fp, uint32_t rs_flags
         if (o >= 0)
             psiz = m << 4 | ((rs_flags & abi::kPipeRsProgPointSize) ? 1u : 0u), map[m++] = static_cast<uint8_t>(vp.p.outputs[o].slot);
     }
-    if (!m) map[m++] = 0x40;
+    if (!m) map[m++] = undef;
     // Captured components take the result map slot of their output, or one appended after the linked ones
     uint8_t smap[kLinkSlots] = {};
     SoLayout sl;
@@ -549,7 +595,7 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vp, const Prog& fp, uint32_t rs_flags
             const int o = vp_output(vp, sd.sem, sd.index);
             for (uint32_t k = 0; k < sd.count; ++k) {
                 const uint32_t comp = sd.first + k, off = sl.base[sd.buffer] + sd.offset / 4u + k;
-                uint8_t r = 0x40;
+                uint8_t r = undef;
                 if (o >= 0 && (vp.p.outputs[o].mask >> comp & 1))
                     r = static_cast<uint8_t>(vp.p.outputs[o].slot + __builtin_popcount(vp.p.outputs[o].mask & ((1u << comp) - 1)));
                 uint32_t c = 0;
@@ -562,23 +608,38 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vp, const Prog& fp, uint32_t rs_flags
             }
         }
     }
+    uint8_t vmap[kLinkSlots];
+    uint32_t vm = 0;
+    if (gp && !gp_input_map(vs, *gp, vmap, vm)) return 0;
     if (!pb_) return m;
     const uint32_t n = (m + 3) / 4;
     Pb& pb = *pb_;
-    pb.mthd(k3d, mBuiltinAttrEn, vp.p.builtin_en);
-    pb.mthd(k3d, mSemanticPrimId, 0);
-    pb.mthd(k3d, mVpResultMapSize, m);
-    pb.hdr(k3d, mVpResultMap, n);
-    for (uint32_t i = 0; i < n; ++i)
-        pb.word(uint32_t{map[i * 4]} | uint32_t{map[i * 4 + 1]} << 8 | uint32_t{map[i * 4 + 2]} << 16 |
-                uint32_t{map[i * 4 + 3]} << 24);
+    auto words = [&](const uint8_t* b, uint32_t k) {
+        for (uint32_t i = 0; i < (k + 3) / 4; ++i)
+            pb.word(uint32_t{b[i * 4]} | uint32_t{b[i * 4 + 1]} << 8 | uint32_t{b[i * 4 + 2]} << 16 | uint32_t{b[i * 4 + 3]} << 24);
+    };
+    if (gp) { // nv50_gp_linkage_validate, then the GP side of nv50_fp_linkage_validate
+        pb.mthd(k3d, mBuiltinAttrEn, vs.p.builtin_en | gp->p.builtin_en);
+        pb.mthd(k3d, mSemanticPrimId, 0); // the FP reads the id the GP writes
+        pb.mthd(k3d, mVpResultMapSize, vm);
+        pb.hdr(k3d, mVpResultMap, (vm + 3) / 4);
+        words(vmap, vm);
+        pb.mthd(k3d, mGpResultMapSize, m);
+        pb.hdr(k3d, mGpResultMap, n);
+    } else {
+        pb.mthd(k3d, mBuiltinAttrEn, vp.p.builtin_en | fp.p.builtin_en);
+        pb.mthd(k3d, mSemanticPrimId, primid);
+        pb.mthd(k3d, mVpResultMapSize, m);
+        pb.hdr(k3d, mVpResultMap, n);
+    }
+    words(map, m);
     // FFC0 == BFC0 keeps two-sided colour selection off
-    pb.mthd(k3d, mGpViewportIdEnable, 0, start | bfc << 8 | colr_nr << 16, clip_nr << 8 | 4, 0, psiz);
+    pb.mthd(k3d, mGpViewportIdEnable, 0, start | bfc << 8 | colr_nr << 16, clip_nr << 8 | 4, layerid, psiz);
     pb.mthd(k3d, mSemanticViewport, 0);
-    pb.mthd(k3d, mLayer, 0);
+    pb.mthd(k3d, mLayer, layer >= 0 ? 1u << 16 : 0u);
     pb.mthd(k3d, mFpInterpolant, fp.p.interp_ctrl | start << 8);
     pb.mthd(k3d, mNoPerspective, lin[0], lin[1], lin[2], lin[3]);
-    pb.mthd(k3d, mGpEnable, 0);
+    pb.mthd(k3d, mGpEnable, gp ? 1u : 0u);
     pb.hdr(k3d, mPointCoordReplaceMap, 8);
     for (uint32_t w : pntc) pb.word(w);
     if (so && so->nbuf) {

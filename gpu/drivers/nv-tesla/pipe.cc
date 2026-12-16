@@ -22,14 +22,21 @@ namespace {
 using nv::kHwUnits;
 constexpr uint32_t kTexelBufferMax = 1u << 27; // Mesa nv50_screen max_texel_buffer_elements (TIC 4 WIDTH: 30 bits)
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
-constexpr uint32_t kHwStage[P::kGfxStages] = {kStageVp, kStageFp};
-constexpr uint32_t kHwProg[P::kGfxStages] = {kProgVp, kProgFp};
+// Program stages of a draw: vertex, fragment and geometry (pipe stage kStageGs)
+constexpr uint32_t kDrvStages = 3;
+constexpr uint32_t kPipeStage[kDrvStages] = {0, 1, P::kStageGs};
+constexpr uint32_t kHwStage[kDrvStages] = {kStageVp, kStageFp, kStageGp};
+constexpr uint32_t kHwProg[kDrvStages] = {kProgVp, kProgFp, kProgGp};
 } // namespace
 
 struct QSlot {
     uint64_t vram;
     uint32_t seq;
+    bool fence = false; // seq is the fence sequence of a report without a sequence word
 };
+namespace {
+struct HwQuery;
+}
 
 struct PipeCtx {
     struct TexCache {
@@ -42,12 +49,12 @@ struct PipeCtx {
         uint32_t seq;
         bool write;
     };
-    gpu::Vec<uint32_t> cb_shadow[P::kGfxStages][kCbSlots]; // words last uploaded to c[slot] of the stage
+    gpu::Vec<uint32_t> cb_shadow[kDrvStages][kCbSlots]; // words last uploaded to c[slot] of the stage
     gpu::Vec<uint32_t> scratch;
-    bool cb_bound[P::kGfxStages][kCbSlots]{};
-    uint64_t cb_obj[P::kGfxStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
-    uint32_t cb_obj_bytes[P::kGfxStages][kCbSlots]{};
-    TexCache tex[P::kGfxStages][kHwUnits];
+    bool cb_bound[kDrvStages][kCbSlots]{};
+    uint64_t cb_obj[kDrvStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
+    uint32_t cb_obj_bytes[kDrvStages][kCbSlots]{};
+    TexCache tex[kDrvStages][kHwUnits];
     uint32_t tex_seq[kTexPipe]{};
     uint16_t tex_owner[kTexPipe]{};
     uint32_t tex_next = 0;
@@ -57,7 +64,8 @@ struct PipeCtx {
     P::State last;
     const Prog* last_vp = nullptr;
     const Prog* last_fp = nullptr;
-    uint32_t code_epoch = 0; // Accel::code_epoch last_vp/last_fp were emitted at
+    const Prog* last_gp = nullptr;
+    uint32_t code_epoch = 0; // Accel::code_epoch last_vp/last_fp/last_gp were emitted at
     bool valid = false;     // `last` and the shadows match the hardware
     bool mem_dirty = true;  // buffer contents changed since the last draw
     bool busy3d = false;    // 3D work since the last 3D SERIALIZE
@@ -74,6 +82,7 @@ struct PipeCtx {
     gpu::Vec<uint64_t> qfree;
     gpu::Vec<QSlot> qorphans; // slots of destroyed queries the GPU may still write
     uint32_t qseq = 0;
+    HwQuery* prims[2]{}; // open kPrimsGenerated / kPrimsWritten intervals, counted per draw
     bool samplecnt = false; // SAMPLECNT_ENABLE as last emitted
     bool so_on = false;      // STRMOUT_ENABLE as last emitted
     bool so_written = false; // stream output since the last SERIALIZE: later fetches wait for it
@@ -141,7 +150,7 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
 }
 
 Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
-    if (in.stage != S::Stage::kVertex && in.stage != S::Stage::kFragment) return no(d, "shader stage", ev(in.stage)), nullptr;
+    if (in.stage == S::Stage::kCompute) return no(d, "shader stage", ev(in.stage)), nullptr;
     Prog* pr = gpu::make<Prog>();
     if (!pr) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
@@ -159,8 +168,11 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     o.unit_map = remap ? map : nullptr;
     ok = ok && g80_compile(m, o, pr->p, &err);
     pr->stage = m.stage;
-    for (const S::Io& io : m.stage == S::Stage::kVertex ? m.outputs : m.inputs)
+    for (const S::Io& io : m.stage == S::Stage::kFragment ? m.inputs : m.outputs)
         if (ok && !pr->io.push(io)) ok = false, err = "out of memory";
+    for (const S::Io& io : m.inputs)
+        if (ok && m.stage == S::Stage::kGeometry && !pr->gp_in.push(io)) ok = false, err = "out of memory";
+    pr->gs_in_prim = m.gs_in;
     pr->evictable = true;
     if (ok && !tls_reserve(d, pr->p.local_bytes)) {
         (void)no(d, "no VRAM for the program's local memory", pr->p.local_bytes);
@@ -266,8 +278,8 @@ uint32_t src_unit(const Prog& p, uint32_t u) { return p.gather_mask >> u & 1 ? p
 // Binding hardware unit u of stage s samples: a gather unit has its source unit's texture with the nearest
 // filtering sampler.
 const P::TexBinding& unit_binding(const P::State& st, const Prog& p, uint32_t s, uint32_t u, P::TexBinding& tmp) {
-    if (!(p.gather_mask >> u & 1)) return st.tex[s][p.unit_src[u]];
-    const P::TexBinding& src = st.tex[s][p.gather_src[u]];
+    if (!(p.gather_mask >> u & 1)) return st.tex[kPipeStage[s]][p.unit_src[u]];
+    const P::TexBinding& src = st.tex[kPipeStage[s]][p.gather_src[u]];
     tmp.tex = src.tex, tmp.samp = P::gather_sampler(src.samp);
     return tmp;
 }
@@ -279,7 +291,7 @@ bool resident(Device& d, const Prog* p) {
     Prog& pr = *const_cast<Prog*>(p);
     if (!pr.bytes && !code_upload(d, pr)) return false;
     PipeCtx& c = ctx(d);
-    if (c.code_epoch != d.accel->code_epoch) c.code_epoch = d.accel->code_epoch, c.last_vp = c.last_fp = nullptr;
+    if (c.code_epoch != d.accel->code_epoch) c.code_epoch = d.accel->code_epoch, c.last_vp = c.last_fp = c.last_gp = nullptr;
     return true;
 }
 
@@ -620,39 +632,75 @@ uint32_t so_prim_verts(abi::PipePrim p) {
     return p == abi::PipePrim::kPoints ? 1u : p <= abi::PipePrim::kLineStrip ? 2u : 3u;
 }
 
-bool so_ok(Device& d, const P::State& st, const Prog& vp, const Prog& fp, const P::Draw& dr) {
+// Vertices of one primitive of the last vertex stage: the GP's output strips are decomposed too
+uint32_t so_verts(const P::State& st, abi::PipePrim p) {
+    return st.gs ? prog(st.gs)->p.gp_prim : so_prim_verts(p); // GP_OUTPUT_PRIMITIVE_TYPE counts them (Mesa prim_size)
+}
+
+bool so_ok(Device& d, const P::State& st, const Prog& vp, const Prog& fp, const P::Draw& dr, const Prog* gp) {
     SoLayout l;
-    if (dr.prim >= abi::PipePrim::kQuads) return no(d, "stream output primitive", ev(dr.prim));
+    if (!gp && dr.prim >= abi::PipePrim::kQuads) return no(d, "stream output primitive", ev(dr.prim));
     if (!so_layout(st.so, l)) return no(d, "stream output layout");
     for (uint32_t b = 0; b < st.so.nbuf; ++b) {
         const P::Mem& m = st.so.buf[b].mem;
         if (!m.size || !in_fb(d, m.vram, m.size) || ((d.scanout_vram + m.vram) & 3)) return no(d, "stream output buffer", b);
     }
-    if (!emit_linkage(nullptr, vp, fp, st.rs.flags & kLinkageFlags, st.rs.clip_mask, &st.so))
+    if (!emit_linkage(nullptr, vp, fp, st.rs.flags & kLinkageFlags, st.rs.clip_mask, &st.so, gp))
         return no(d, "stream output result slots");
     return true;
 }
 
-// Edge flags matter for polygons only (points and lines have no boundary edges)
+// Edge flags matter for polygons only (points and lines have no boundary edges), and not with a geometry shader,
+// whose output strips carry none
 bool edges(const P::State& st, const P::Draw& dr) {
-    return st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
+    return st.edge.on && !st.gs && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
                           dr.prim == abi::PipePrim::kPolygon);
+}
+
+// The GP takes the draw's primitives (GL 3.2 section 2.12.1), its inputs fit VP_RESULT_MAP and its output stays
+// within the 1024 components PipeCaps reports (Mesa nv50 max_geometry_total_output_components)
+bool gp_ok(Device& d, const Prog& vp, const Prog& gp, const P::Draw& dr) {
+    using P = abi::PipePrim;
+    if (gp.stage != S::Stage::kGeometry) return no(d, "geometry program");
+    S::GsPrim want;
+    switch (dr.prim) {
+    case P::kPoints: want = S::GsPrim::kPoints; break;
+    case P::kLines: case P::kLineLoop: case P::kLineStrip: want = S::GsPrim::kLines; break;
+    case P::kTriangles: case P::kTriangleStrip: case P::kTriangleFan: want = S::GsPrim::kTriangles; break;
+    case P::kLinesAdj: case P::kLineStripAdj: want = S::GsPrim::kLinesAdj; break;
+    case P::kTrianglesAdj: case P::kTriangleStripAdj: want = S::GsPrim::kTrianglesAdj; break;
+    default: return no(d, "primitive for a geometry shader", ev(dr.prim));
+    }
+    if (want != gp.gs_in_prim) return no(d, "primitive differs from the geometry shader input", ev(dr.prim));
+    if (!gp_linkage_ok(vp, gp)) return no(d, "geometry inputs beyond VP_RESULT_MAP");
+    // VP_REG_ALLOC_RESULT above 64 traps on a G86; GP_REG_ALLOC_RESULT is held to it as well
+    if (gp.p.result_count > kLinkSlots || gp.p.result_count * gp.p.gp_vertices > kGpOutputComponents)
+        return no(d, "geometry output components", gp.p.result_count * gp.p.gp_vertices);
+    return true;
 }
 
 bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     const Prog* vp = st.vs ? prog(st.vs) : nullptr;
     const Prog* fp = fp_for(d, st);
     if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment) return no(d, "program pair");
+    const Prog* gp = st.gs ? prog(st.gs) : nullptr;
+    if (gp && !gp_ok(d, *vp, *gp, dr)) return false;
+    // Layered targets (RT_ARRAY_MODE over the layers, Mesa nv50_validate_fb) are not bound yet
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i)
+        if (st.color[i].valid() && st.color[i].layers > 1) return no(d, "layered colour target", st.color[i].layers);
+    if (st.zs.valid() && st.zs.layers > 1) return no(d, "layered depth target", st.zs.layers);
+    const Prog& last = gp ? *gp : *vp;
     if (!dr.count) return no(d, "empty draw");
     if (!targets_ok(d, st)) return false;
     if (!valid_targets(st) && !st.zs.valid()) return no(d, "no render target");
     if (!common_blend(st)) return no(d, "per-target blend function");
     if (edges(st, dr) && !in_fb(d, st.edge.mem.vram, st.edge.mem.size)) return no(d, "edge flag buffer range");
-    if (!linkage_fits(*vp, *fp, st.rs.flags & abi::kPipeRsTwoSide)) return no(d, "varying slots");
-    if (st.so.nbuf && !so_ok(d, st, *vp, *fp, dr)) return false;
+    if (!linkage_fits(last, *fp, st.rs.flags & abi::kPipeRsTwoSide)) return no(d, "varying slots");
+    if (st.so.nbuf && !so_ok(d, st, *vp, *fp, dr, gp)) return false;
     if (!vertex_ok(d, st, *vp, dr)) return false;
-    const Prog* progs[P::kGfxStages] = {vp, fp};
-    for (uint32_t s = 0; s < P::kGfxStages; ++s) {
+    const Prog* progs[kDrvStages] = {vp, fp, gp};
+    for (uint32_t s = 0; s < kDrvStages; ++s) {
+        if (!progs[s]) continue;
         const G80Program& p = progs[s]->p;
         for (uint32_t u = 0; u < 32; ++u) {
             uint32_t level, levels;
@@ -667,7 +715,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
         for (uint32_t b = 1; b < 32; ++b) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
             if (b >= kCbSlots || b - 1 >= P::kMaxCbufs) return no(d, "constant buffer slot", b);
-            const P::CBuf& cb = st.cb[s][b - 1];
+            const P::CBuf& cb = st.cb[kPipeStage[s]][b - 1];
             if (cb.mem.size) { // a buffer object is bound in place (Mesa nv50_constbufs_validate), 256-byte aligned
                 if (!cb.bytes || cb.bytes > kCbObjectMax || cb.bytes > cb.mem.size || !in_fb(d, cb.mem.vram, cb.mem.size) ||
                     ((d.scanout_vram + cb.mem.vram) & 0xff))
@@ -1091,7 +1139,8 @@ bool cb_copy_padded(Device& d, uint32_t s, uint32_t slot, uint64_t src, uint32_t
 bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* const* progs) {
     PipeCtx& c = ctx(d);
     bool objects = false;
-    for (uint32_t s = 0; s < P::kGfxStages; ++s) {
+    for (uint32_t s = 0; s < kDrvStages; ++s) {
+        if (!progs[s]) continue;
         const G80Program& p = progs[s]->p;
         if (p.cbuf_mask & 1) {
             uint32_t aux[8];
@@ -1103,14 +1152,14 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
             if (!c.scratch.resize(words)) return false;
             for (uint32_t u = 0; u < progs[s]->lodq_units; ++u) {
                 float v[S::kLodqVec4sPerUnit * 4];
-                P::lodq_params(st.tex[s][u], v);
+                P::lodq_params(st.tex[kPipeStage[s]][u], v);
                 __builtin_memcpy(c.scratch.data() + u * S::kLodqVec4sPerUnit * 4, v, sizeof v);
             }
             if (!cb_update(d, s, progs[s]->lodq_cb, c.scratch.data(), words)) return false;
         }
         for (uint32_t b = 1; b < kCbSlots; ++b) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
-            const P::CBuf& cb = st.cb[s][b - 1];
+            const P::CBuf& cb = st.cb[kPipeStage[s]][b - 1];
             if (cb.mem.size && (cb.bytes & 0xff) && cb.bytes <= cb_bytes(b)) {
                 // CB_DEF counts 256-byte units: a range ending inside one reads from a zero-padded copy
                 writes_wait(d, d.scanout_vram + cb.mem.vram, cb.mem.size);
@@ -1430,7 +1479,7 @@ void emit_so(Device& d, Pb& pb, PipeCtx& c, const P::State& st, const P::Draw& d
     (void)so_layout(st.so, l); // draw_ok
     pb.mthd(k3d, mSerialize, 0); // the previous draw's stream output completes
     pb.mthd(k3d, mStrmoutBuffersCtrl, l.ctrl);
-    const uint32_t vpp = so_prim_verts(dr.prim);
+    const uint32_t vpp = so_verts(st, dr.prim);
     uint32_t prims = ~0u;
     for (uint32_t b = 0; b < st.so.nbuf; ++b) {
         const P::StreamBuffer& sb = st.so.buf[b];
@@ -1513,6 +1562,8 @@ bool draw_edges(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t pri
     return true;
 }
 
+bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[2][2], uint32_t e);
+
 bool pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return draw_ok(dev(self), st, dr); }
 
 bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
@@ -1521,21 +1572,23 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     PipeCtx& c = ctx(d);
     if (!draw_ok(d, st, dr)) return false;
     batch_flush(d);
-    const Prog* progs[P::kGfxStages] = {prog(st.vs), fp_for(d, st)};
+    const Prog* progs[kDrvStages] = {prog(st.vs), fp_for(d, st), st.gs ? prog(st.gs) : nullptr};
+    const Prog* last = progs[2] ? progs[2] : progs[0];
     if (!a.pipe_state) c.valid = false, c.fetch_mask |= a.fetch_mask;
-    if (!resident(d, progs[0]) || !resident(d, progs[1])) return no(d, "program larger than its code window");
+    if (!resident(d, progs[0]) || !resident(d, progs[1]) || (progs[2] && !resident(d, progs[2])))
+        return no(d, "program larger than its code window");
 
     // Copies of sampled surfaces go back to their BOs; texture entries may wait on fences.
-    for (uint32_t s = 0; s < P::kGfxStages; ++s)
-        for (uint32_t u = 0; u < kHwUnits; ++u)
+    for (uint32_t s = 0; s < kDrvStages; ++s)
+        for (uint32_t u = 0; u < kHwUnits && progs[s]; ++u)
             if (progs[s]->p.tex_mask >> u & 1) {
-                const P::Texture& t = st.tex[s][src_unit(*progs[s], u)].tex;
+                const P::Texture& t = st.tex[kPipeStage[s]][src_unit(*progs[s], u)].tex;
                 resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
             }
-    uint32_t tic[P::kGfxStages][kHwUnits]{}, tex_mask[P::kGfxStages]{};
+    uint32_t tic[kDrvStages][kHwUnits]{}, tex_mask[kDrvStages]{};
     bool tex_written = false;
-    for (uint32_t s = 0; s < P::kGfxStages; ++s)
-        for (uint32_t u = 0; u < kHwUnits; ++u) {
+    for (uint32_t s = 0; s < kDrvStages; ++s)
+        for (uint32_t u = 0; u < kHwUnits && progs[s]; ++u) {
             uint32_t level, levels;
             bool copy;
             P::TexBinding g;
@@ -1554,7 +1607,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
 
     {
         Pb pb(d, 4 + kOrderWords + target_words(t.n) + kViewportWords + kRasterWords + blend_words(st.ncolor) + kDsWords +
-                     2 * kProgramWords + kLinkageWords + kSoWords + kMsWords);
+                     3 * kProgramWords + kLinkageWords + kSoWords + kMsWords);
         if (!pb.ok()) return false;
         order_after_2d(pb, c);
         if (c.so_written) { // vertex, constant and texture fetches of stream output wait for it
@@ -1573,20 +1626,21 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             __builtin_memcmp(&l.scissor, &st.scissor, sizeof(st.scissor)) ||
             ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ))
             emit_viewport(pb, st, t.w, t.h);
-        if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] ||
+        if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] || c.last_gp != progs[2] ||
             ((st.rs.flags & abi::kPipeRsPolyStipple) && t.h != c.fb_h))
-            emit_raster(pb, st.rs, progs[0]->p.clip_mask, t.h);
+            emit_raster(pb, st.rs, last->p.clip_mask, t.h);
         if (!c.valid || l.ncolor != st.ncolor || blend_targets(l) != blend_targets(st) ||
             __builtin_memcmp(l.blend, st.blend, st.ncolor ? st.ncolor * sizeof(P::Blend) : sizeof(P::Blend)) ||
             __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)))
             emit_blend(d, pb, st);
         if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
-        if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1] ||
+        if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1] || c.last_gp != progs[2] ||
             ((l.rs.flags ^ st.rs.flags) & kLinkageFlags) || l.rs.clip_mask != st.rs.clip_mask || !so_same(c, st.so)) {
             emit_program(pb, *progs[0]);
             emit_program(pb, *progs[1]);
-            emit_linkage(&pb, *progs[0], *progs[1], st.rs.flags & kLinkageFlags, st.rs.clip_mask, &st.so);
+            if (progs[2]) emit_program(pb, *progs[2]);
+            emit_linkage(&pb, *progs[0], *progs[1], st.rs.flags & kLinkageFlags, st.rs.clip_mask, &st.so, progs[2]);
             if (!so_keep(c, st.so)) return false;
         }
         if (c.so_on || st.so.nbuf) emit_so(d, pb, c, st, dr);
@@ -1595,16 +1649,16 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     a.pipe_state = true;
     if (!emit_cbufs(d, st, t, progs)) return false;
     {
-        Pb pb(d, 6 + 2 * 4 * kHwUnits + kVertexWords + 12);
+        Pb pb(d, 6 + kDrvStages * 4 * kHwUnits + kVertexWords + 12);
         if (!pb.ok()) return false;
-        if (tex_mask[0] | tex_mask[1]) {
+        if (tex_mask[0] | tex_mask[1] | tex_mask[2]) {
             if (tex_written) {
                 pb.mthd(k3d, mTicFlush, 0);
                 pb.mthd(k3d, mTscFlush, 0);
             }
             pb.mthd(k3d, mTexCacheCtl, 0x20); // texels may have been rendered or uploaded since the last draw
         }
-        for (uint32_t s = 0; s < P::kGfxStages; ++s)
+        for (uint32_t s = 0; s < kDrvStages; ++s)
             for (uint32_t u = 0; u < kHwUnits; ++u)
                 if (tex_mask[s] >> u & 1) {
                     pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, tic[s][u] << 12 | u << 4 | 1);
@@ -1630,6 +1684,8 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     c.mem_dirty = false;
 
+    QSlot pq[2][2]{};
+    if (!prims_report(d, c, st, pq, 0)) return false;
     const uint32_t prim = static_cast<uint32_t>(dr.prim);
     for (uint32_t i = 0; i < dr.instances; ++i) {
         const uint32_t p = prim | (i ? 0x10000000u : 0u); // VERTEX_BEGIN_GL_INSTANCE_NEXT
@@ -1648,17 +1704,19 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         pb.mthd(k3d, mVertexEnd, 0);
     }
 
+    if (!prims_report(d, c, st, pq, 1)) return false;
     const uint32_t seq = next_seq(d);
-    const_cast<Prog*>(progs[0])->last_use = const_cast<Prog*>(progs[1])->last_use = seq;
-    for (uint32_t s = 0; s < P::kGfxStages; ++s)
+    for (const Prog* pr : progs)
+        if (pr) const_cast<Prog*>(pr)->last_use = seq;
+    for (uint32_t s = 0; s < kDrvStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u)
             if (tex_mask[s] >> u & 1) c.tex_seq[tic[s][u] - kTexAccel] = seq;
     mark_used(d, t);
     busy_prune(d);
-    for (uint32_t s = 0; s < P::kGfxStages; ++s)
+    for (uint32_t s = 0; s < kDrvStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u)
             if (tex_mask[s] >> u & 1) {
-                const P::Texture& t = st.tex[s][src_unit(*progs[s], u)].tex;
+                const P::Texture& t = st.tex[kPipeStage[s]][src_unit(*progs[s], u)].tex;
                 busy_add(d, d.scanout_vram + t.mem.vram, t.mem.size, false);
             }
     // Only the fetched bytes stay busy, so later writes behind them in a streaming buffer take the BAR1 path.
@@ -1671,10 +1729,12 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         vb_fetch_range(st, *progs[0], dr, slot, off, bytes);
         if (bytes) busy_add(d, d.scanout_vram + st.vb[slot].mem.vram + off, bytes, false);
     }
-    for (uint32_t s = 0; s < P::kGfxStages; ++s)
-        for (uint32_t b = 1; b < kCbSlots; ++b)
-            if ((progs[s]->p.cbuf_mask >> b & 1) && b != progs[s]->lodq_cb && st.cb[s][b - 1].mem.size)
-                busy_add(d, d.scanout_vram + st.cb[s][b - 1].mem.vram, st.cb[s][b - 1].mem.size, false);
+    for (uint32_t s = 0; s < kDrvStages; ++s)
+        for (uint32_t b = 1; b < kCbSlots && progs[s]; ++b) {
+            const P::CBuf& cb = st.cb[kPipeStage[s]][b - 1];
+            if ((progs[s]->p.cbuf_mask >> b & 1) && b != progs[s]->lodq_cb && cb.mem.size)
+                busy_add(d, d.scanout_vram + cb.mem.vram, cb.mem.size, false);
+        }
     for (uint32_t b = 0; b < st.so.nbuf; ++b) busy_add(d, d.scanout_vram + st.so.buf[b].mem.vram, st.so.buf[b].mem.size, true);
     if (dr.indexed) {
         const uint64_t ib = st.ib.index_bytes, start = uint64_t{dr.first} * ib, end = start + uint64_t{dr.count} * ib;
@@ -1682,7 +1742,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (e0 > s0) busy_add(d, d.scanout_vram + st.ib.mem.vram + s0, e0 - s0, false);
     }
     __builtin_memcpy(&c.last, &st, sizeof(st));
-    c.last_vp = progs[0], c.last_fp = progs[1];
+    c.last_vp = progs[0], c.last_fp = progs[1], c.last_gp = progs[2];
     c.fb_w = t.w, c.fb_h = t.h;
     c.valid = c.busy3d = true;
     return true;
@@ -2324,11 +2384,14 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb |
-                 abi::kPipeFeatStreamOut | abi::kPipeFeatTexOffset;
+                 abi::kPipeFeatStreamOut | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
     c.sample_counts = 1 | 2 | 4;
+    // Mesa nv50: 1024 output vertices and components in all, 15 input and 16 output vec4s per vertex
+    c.max_gs_vertices = S::kMaxGsVertices, c.max_gs_vec4s = kGpOutputComponents / 4;
+    c.max_gs_inputs = 15, c.max_gs_outputs = 16;
     c.max_xfb_components = 64; // STRMOUT_ADDRESS NUM_ATTRIBS (Mesa nv50 MAX_STREAM_OUTPUT_INTERLEAVED_COMPONENTS)
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
@@ -2344,13 +2407,19 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
 // Timer interval: a long report {sequence, 0, 64-bit PTIMER nanoseconds} (QUERY_GET 0x00005002) at begin and at
 // end, the result is their difference (PIPE_QUERY_TIME_ELAPSED).
 
+// Primitive intervals: every draw while one is open gets a pair of long reports {u64 count, u64 time} around it
+// (QUERY_GET 0x06805002 generated, 0x05805002 written into stream buffers, Mesa nv50_hw_query_begin), which have
+// no sequence word: a fence completes them. Internal draws (blits, clear quads) stay outside the pairs.
 struct HwQuery {
-    gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding; timer: begin and end slot pairs
+    gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding; timer, primitives: begin and end pairs
     QSlot open{};         // occlusion: the end report's slot; timer: the begin report's slot
     bool active = false;
     bool timer = false;
+    int8_t prims = -1;    // kPrimsGenerated 0, kPrimsWritten 1
     uint64_t total = 0;
 };
+
+constexpr uint32_t kQueryGetPrims[2] = {0x06805002u, 0x05805002u};
 
 constexpr uint32_t kQueryGetSamples = 0x0100f002u; // WRITE_UNK2 | UNIT_CROP | SAMPLECNT
 constexpr uint32_t kQueryGetTime    = 0x00005002u; // long report with the timestamp
@@ -2371,10 +2440,16 @@ bool query_get(Device& d, const QSlot& s, uint32_t get) {
 HwQuery* hwq(P::Query* q) { return reinterpret_cast<HwQuery*>(q); }
 
 bool report_done(Device& d, const QSlot& s, uint32_t& count) {
+    if (s.fence) return count = 0, fence_done(d, s.seq);
     volatile uint32_t* p = d.cpu32(s.vram);
     if (abi::le32_to_cpu(p[0]) != s.seq) return false;
     count = abi::le32_to_cpu(p[1]);
     return true;
+}
+
+uint64_t report_count(Device& d, const QSlot& s) {
+    volatile uint32_t* p = d.cpu32(s.vram);
+    return abi::le32_to_cpu(p[0]) | uint64_t{abi::le32_to_cpu(p[1])} << 32;
 }
 
 bool slot_alloc(Device& d, PipeCtx& c, QSlot& s) {
@@ -2404,10 +2479,26 @@ bool slot_alloc(Device& d, PipeCtx& c, QSlot& s) {
     return true;
 }
 
+// Report e (0 before, 1 after the draw) of each open primitive interval; the pair joins it with the draw's fence
+bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[2][2], uint32_t e) {
+    for (uint32_t k = 0; k < 2 && st.count_prims; ++k) {
+        HwQuery* h = c.prims[k];
+        if (!h || (e && !pq[k][0].vram)) continue;
+        if ((!e && !h->pend.reserve(h->pend.size() + 2)) || !slot_alloc(d, c, pq[k][e])) return no(d, "query report slot");
+        if (!query_get(d, pq[k][e], kQueryGetPrims[k])) return no(d, "push buffer");
+        if (!e) continue;
+        pq[k][0].seq = pq[k][1].seq = next_seq(d), pq[k][0].fence = pq[k][1].fence = true;
+        (void)h->pend.push(pq[k][0]), (void)h->pend.push(pq[k][1]); // reserved before the draw
+    }
+    return true;
+}
+
 P::Query* query_create(FbDev*, abi::PipeQueryType type) {
-    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kTimeElapsed) return nullptr;
+    const bool prims = type == abi::PipeQueryType::kPrimsGenerated || type == abi::PipeQueryType::kPrimsWritten;
+    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kTimeElapsed && !prims) return nullptr;
     HwQuery* h = gpu::make<HwQuery>();
     if (h) h->timer = type == abi::PipeQueryType::kTimeElapsed;
+    if (h && prims) h->prims = type == abi::PipeQueryType::kPrimsWritten ? 1 : 0;
     return reinterpret_cast<P::Query*>(h);
 }
 
@@ -2418,6 +2509,8 @@ void query_destroy(FbDev* self, P::Query* q) {
     if (!d.chan.lost && d.accel && d.accel->pipe) {
         PipeCtx& c = ctx(d);
         for (const QSlot& s : h->pend) (void)c.qorphans.push(s);
+        if (h->prims >= 0 && c.prims[h->prims] == h) c.prims[h->prims] = nullptr;
+        if (h->prims >= 0) h->active = false;
         if (h->active && h->timer) (void)c.qorphans.push(h->open);
         else if (h->active) (void)c.qfree.push(h->open.vram); // no report was requested
     }
@@ -2428,6 +2521,11 @@ bool query_begin(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
+    if (h->prims >= 0) {
+        if (h->active || c.prims[h->prims]) return no(d, "primitive query open");
+        c.prims[h->prims] = h, h->active = true;
+        return true;
+    }
     if (h->active || !h->pend.reserve(h->pend.size() + 2) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
     batch_flush(d);
     if (h->timer) {
@@ -2447,6 +2545,10 @@ bool query_end(FbDev* self, P::Query* q) {
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
     if (!h->active) return false;
+    if (h->prims >= 0) {
+        c.prims[h->prims] = nullptr, h->active = false;
+        return true;
+    }
     batch_flush(d);
     if (h->timer) {
         QSlot end{};
@@ -2472,19 +2574,21 @@ bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     HwQuery* h = hwq(q);
     auto collect = [&] {
         uint32_t n, m;
-        for (size_t i = 0; h->timer && i + 1 < h->pend.size();) {
+        const bool pairs = h->timer || h->prims >= 0;
+        for (size_t i = 0; pairs && i + 1 < h->pend.size();) {
             if (!report_done(d, h->pend[i], n) || !report_done(d, h->pend[i + 1], m)) {
                 i += 2;
                 continue;
             }
-            h->total += report_time(d, h->pend[i + 1]) - report_time(d, h->pend[i]);
+            if (h->timer) h->total += report_time(d, h->pend[i + 1]) - report_time(d, h->pend[i]);
+            else h->total += report_count(d, h->pend[i + 1]) - report_count(d, h->pend[i]);
             (void)c.qfree.push(h->pend[i].vram), (void)c.qfree.push(h->pend[i + 1].vram);
             // the last pair moves into the gap, keeping begin and end adjacent
             const size_t last = h->pend.size() - 2;
             h->pend[i] = h->pend[last], h->pend[i + 1] = h->pend[last + 1];
             h->pend.pop(), h->pend.pop();
         }
-        for (size_t i = 0; !h->timer && i < h->pend.size();) {
+        for (size_t i = 0; !pairs && i < h->pend.size();) {
             if (!report_done(d, h->pend[i], n)) {
                 ++i;
                 continue;
@@ -2497,6 +2601,9 @@ bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
         return h->pend.empty();
     };
     if (!collect()) {
+        if (!wait && h->prims >= 0 && !h->pend.empty() && !fence_done(d, h->pend.back().seq) &&
+            d.chan.seq < h->pend.back().seq)
+            (void)fence_emit(d); // the reports' fence
         if (!wait) return push_kick(d), false;
         if (!fence_wait(d, fence_emit(d))) return false;
         if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), false;
@@ -2512,12 +2619,12 @@ void shader_destroy(FbDev* self, P::Shader* sh) {
     if (!p) return;
     for (Prog* v : p->bcast) {
         if (!v) continue;
-        if (c.last_fp == v) c.valid = false, c.last_vp = c.last_fp = nullptr;
+        if (c.last_fp == v) c.valid = false, c.last_vp = c.last_fp = c.last_gp = nullptr;
         code_free(d, *v);
         gpu::destroy(v);
     }
     // A new program may reuse the code range, so a pointer match must not skip START_ID.
-    if (c.last_vp == p || c.last_fp == p) c.valid = false, c.last_vp = c.last_fp = nullptr;
+    if (c.last_vp == p || c.last_fp == p || c.last_gp == p) c.valid = false, c.last_vp = c.last_fp = c.last_gp = nullptr;
     code_free(d, *p);
     gpu::destroy(p);
 }
@@ -2670,7 +2777,7 @@ void pipe_leave(Device& d, Pb& pb) {
         so_off(pb, *c);
         c->so_nbuf = 0, c->so_decl.clear();
         // fixed-function constants go to the driver buffers
-        for (uint32_t s = 0; s < P::kGfxStages; ++s)
+        for (uint32_t s = 0; s < kDrvStages; ++s)
             for (uint32_t b = 0; b < kCbSlots; ++b)
                 if (c->cb_obj[s][b]) cb_define(d, pb, s, b, 0, 0);
     }

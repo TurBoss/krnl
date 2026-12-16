@@ -86,7 +86,9 @@ struct Ring {
 struct Prog {
     G80Program p;
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
-    gpu::Vec<gpu::shader::Io> io; // module inputs (FP) or outputs (VP) for linkage
+    gpu::Vec<gpu::shader::Io> io; // module inputs (FP) or outputs (VP, GP) for linkage
+    gpu::Vec<gpu::shader::Io> gp_in; // GP: module inputs
+    gpu::shader::GsPrim gs_in_prim = gpu::shader::GsPrim::kPoints; // GP: primitives it takes
     uint32_t off = 0, bytes = 0;
     uint32_t last_use = 0; // fence sequence of the last draw using the code
     bool evictable = false; // keeps its code (unrelocated) to upload again after an eviction; bytes 0 while evicted
@@ -215,6 +217,8 @@ enum : uint32_t {
     mFpCtrl196c = 0x196c, mSemanticViewport = 0x0fd4, mLayer = 0x15cc, mDepthClipNegZ = 0x0d7c,
     mVtxAttr4f = 0x0500, mStencilBackRef = 0x0f54, mBlendColor = 0x131c, mPolyOffsetFactor = 0x156c,
     mPolyOffsetUnits = 0x15bc, mPolyOffsetClamp = 0x187c, mVbElementU8Setup = 0x1300, mVbElementU8 = 0x1304,
+    mGpStartId = 0x1410, mGpVertexOutputCount = 0x1420, mGpRegAllocTemp = 0x17a0, mGpRegAllocResult = 0x17a8,
+    mGpResultMapSize = 0x17ac, mGpOutputPrimitiveType = 0x17b0, mGpResultMap = 0x17fc,
     mVbInstanceBase = 0x1438, mVbElementU32 = 0x15e8, mVbElementU16Setup = 0x15ec, mVbElementU16 = 0x15f0,
 };
 // 2D methods (nv50_2d.xml.h)
@@ -223,8 +227,8 @@ inline constexpr uint32_t kSifcChunk = 1792;
 // M2MF methods (nv_m2mf.xml.h)
 inline constexpr uint32_t kM2mfDmaNotify = 0x0180;
 
-inline constexpr uint32_t kStageVp = 0, kStageFp = 2; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
-inline constexpr uint32_t kProgVp = 0x00, kProgFp = 0x30;  // SET_PROGRAM_CB program field
+inline constexpr uint32_t kStageVp = 0, kStageGp = 1, kStageFp = 2; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
+inline constexpr uint32_t kProgVp = 0x00, kProgGp = 0x20, kProgFp = 0x30;  // SET_PROGRAM_CB program field
 
 inline constexpr uint32_t cb_index(uint32_t stage, uint32_t slot) { return stage * kCbSlots + slot; }
 // Driver buffers in the constant segment: per stage c[0], c[1] (kCbUniformBytes), then c[2..15]
@@ -326,9 +330,12 @@ void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
 // rs_flags: kPipeRsTwoSide, kPipeRsProgPointSize and kPipeRsPointSprite of the draw
 // so: captured outputs get STRMOUT_MAP entries. pb nullptr only counts the slots; 0: they do not fit.
+// With a GP, GP_RESULT_MAP links it to the FP and VP_RESULT_MAP the VP to its inputs (nv50_gp_linkage_validate).
 uint32_t emit_linkage(Pb* pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0, uint32_t clip_enable = 0,
-                      const gpu::pipe::StreamOut* so = nullptr);
-inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9 + 17;
+                      const gpu::pipe::StreamOut* so = nullptr, const Prog* gp = nullptr);
+inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9 + 17 + 2 + 18;
+// GP inputs fit VP_RESULT_MAP, from VP results below its constants 0x40 / 0x41
+bool gp_linkage_ok(const Prog& vp, const Prog& gp);
 // STRMOUT_BUFFERS_CTRL and the per buffer component counts and STRMOUT_MAP offsets
 struct SoLayout {
     uint32_t ctrl, size, num[abi::kPipeMaxStreamBuffers], base[abi::kPipeMaxStreamBuffers];
@@ -338,9 +345,10 @@ bool so_layout(const gpu::pipe::StreamOut& so, SoLayout& l);
 // FP inputs), though VP_RESULT_MAP holds 17 words.
 inline constexpr uint32_t kVaryingSlots = 60;
 inline constexpr uint32_t kLinkSlots = 4 + kVaryingSlots;
+inline constexpr uint32_t kGpOutputComponents = 1024; // PipeCaps max_gs_vec4s * 4 (Mesa nv50)
 static_assert(kLinkSlots <= 17 * 4, "VP_RESULT_MAP words in kLinkageWords");
 void emit_program(Pb& pb, const Prog& pr);
-inline constexpr uint32_t kProgramWords = 16;
+inline constexpr uint32_t kProgramWords = 16; // a GP takes 10
 void zeta_bind(Pb& pb, const ZSurf* z);
 inline constexpr uint32_t kZetaWords = 12;
 // Colour copy of a pitch target / zeta copy of a Z24S8 BO, made current (`fill`: overwritten completely by the caller).
@@ -376,6 +384,6 @@ inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base :
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 2 + 6 + 4 + 2 * kCbSlots * 4; // + constant buffer object restores
+inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 2 + 6 + 4 + 3 * kCbSlots * 4; // + constant buffer object restores (VP, FP, GP)
 
 } // namespace fb::nvt
