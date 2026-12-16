@@ -44,6 +44,8 @@ struct Conn {
     uint32_t width = 0, height = 0, caps = 0, vram_bytes = 0;
     char driver[16]{};
     abi::PipeCaps pipe{};
+    uint32_t fmt_caps[static_cast<uint32_t>(abi::PipeFmt::kCount)]{}; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps)
+    bool has_fmt_caps = false;                                        // false: the pipe does not report them
 };
 bool drm_open(Conn& c);                                       // connects and fills c; refcounted
 void drm_close();
@@ -60,6 +62,7 @@ struct FormatInfo {
     uint8_t swz[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA}; // view of the storage channels
     bool texture = false, render = false, vertex = false, filter = false, blend = false;
     bool soft = false; // beyond the common hardware formats: needs a software pipe or software fallback
+    bool vertex_ext = false; // vertex buffer format only where the pipe reports kFmtCapVertex or takes soft formats
     bool srgb = false; // colour components sRGB encoded
 };
 const FormatInfo& format_info(VkFormat f);

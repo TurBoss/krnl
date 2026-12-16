@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "vk/vk_int.h"
+#include "abi/endian.h"
 #include "common/ring_client.h"
 #include "usr/usr.h"
 
@@ -125,6 +126,20 @@ bool drm_open(Conn& c) {
         abi::DrmResp pr{};
         if (drm_call(pc, &pr)) __builtin_memcpy(&n.pipe, g_tp.shm + sizeof(abi::DrmReq), sizeof(n.pipe));
         else log_fail("pipe caps query failed, status", pr.status);
+        // per format capabilities: the entry count, then one word per PipeFmt
+        abi::DrmReq fq{};
+        fq.op = static_cast<uint32_t>(abi::DrmOp::kFormatCaps);
+        fq.cs_shm_id = static_cast<uint32_t>(g_tp.shm_id);
+        fq.cs_shm_off = sizeof(abi::DrmReq);
+        fq.cs_bytes = static_cast<uint32_t>(kShmBytes - sizeof(abi::DrmReq));
+        abi::DrmResp fr{};
+        if (drm_call(fq, &fr) && fr.size >= 4) {
+            const uint8_t* fc = g_tp.shm + sizeof(abi::DrmReq);
+            const uint32_t cnt = abi::rd_le32(fc), got = (fr.size - 4) / 4, have = got < cnt ? got : cnt;
+            constexpr uint32_t kN = static_cast<uint32_t>(abi::PipeFmt::kCount);
+            for (uint32_t i = 0; i < have && i < kN; ++i) n.fmt_caps[i] = abi::rd_le32(fc + 4 + i * 4);
+            n.has_fmt_caps = true;
+        }
     } else {
         log_fail("no programmable pipe on this display device, caps", static_cast<int32_t>(n.caps));
     }
