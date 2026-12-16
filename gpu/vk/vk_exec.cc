@@ -1364,6 +1364,8 @@ void Exec::op(const Hdr& h, const void* a) {
         case Op::kResetQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
             for (uint32_t i = 0; i < c.count; ++i) c.pool->avail[c.first + i] = 0, c.pool->value[c.first + i] = 0;
+            for (size_t i = d.queries.size(); i-- > 0;)
+                if (d.queries[i].pool == c.pool && d.queries[i].index - c.first < c.count) d.queries[i] = d.queries.back(), d.queries.pop();
             break;
         }
         case Op::kBeginQuery: {
@@ -1387,9 +1389,20 @@ void Exec::op(const Hdr& h, const void* a) {
             break;
         }
         case Op::kTimestamp: {
-            // timestampValidBits is 0: the value carries no timing information
             const CQuery& c = *static_cast<const CQuery*>(a);
-            c.pool->value[c.first] = 0, c.pool->avail[c.first] = 1;
+            QueryPool& q = *c.pool;
+            if (q.type != VK_QUERY_TYPE_TIMESTAMP) break;
+            if (!timestamp_bits(d.phys->inst->conn.pipe)) { // the value carries no timing information
+                q.value[c.first] = 0, q.avail[c.first] = 1;
+                break;
+            }
+            if (!q.ids[c.first]) q.ids[c.first] = d.next_query++;
+            // written once all earlier commands completed, whatever the stage: stages may be later ones
+            const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), q.ids[c.first],
+                                   static_cast<uint32_t>(abi::PipeQueryType::kTimestamp), 0,
+                                   abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), q.ids[c.first]};
+            emit(w);
+            d.queries.push({&q, c.first});
             break;
         }
         case Op::kCopyQueryResults: copy_queries(*static_cast<const CCopyQuery*>(a)); break;

@@ -540,6 +540,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Dual source blending** (`Sem::kColor1`, Vulkan `dualSrcBlend`): the render target message carries both colours, which
   only SIMD8 messages can, so such programs have no SIMD16 kernel. Target 0 only. The `SRC1` factors are switched off for
   programs without a second colour, where the hardware does not allow them.
+- **Timestamps** (`PipeQueryType::kTimestamp`): `PIPE_CONTROL` stores the time stamp counter after all commands before it,
+  scaled to nanoseconds. libvk uses the query for `vkCmdWriteTimestamp` and reports `timestampValidBits` from
+  `PipeCaps::timer_bits`, with 0 and no time where a pipe has no timer.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array

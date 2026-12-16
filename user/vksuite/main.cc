@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "shaders.h"
 
@@ -1960,6 +1961,83 @@ void test_host_events() {
     free_buffer(b);
 }
 
+uint64_t host_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000u + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+// Timestamps around a draw and in a later submission ascend and stay within the time the host measures
+void test_timestamps() {
+    g_test = "timestamps";
+    uint32_t n = 1;
+    VkQueueFamilyProperties qf{};
+    vkGetPhysicalDeviceQueueFamilyProperties(C.phys, &n, &qf);
+    const uint32_t bits = qf.timestampValidBits;
+    check(bits == 0 || (bits >= 36 && bits <= 64), "timestampValidBits 0 or 36 to 64");
+    if (!bits) {
+        check(!C.props.limits.timestampComputeAndGraphics, "timestampComputeAndGraphics without timestamps");
+        printf("[vksuite] no timestamps\n");
+        return;
+    }
+    check(C.props.limits.timestampPeriod > 0, "timestampPeriod");
+    const uint64_t mask = bits == 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_TIMESTAMP, qci.queryCount = 5;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    check_vk(vkCreateQueryPool(C.dev, &qci, nullptr, &qp), "vkCreateQueryPool");
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp;
+    VkPipeline p = make_pipeline(pd);
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 1, 1, 0, 1, 0);
+    Buf qb = make_buffer(32, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const uint64_t h0 = host_ns();
+    begin();
+    vkCmdResetQueryPool(C.cmd, qp, 0, 5);
+    vkCmdWriteTimestamp(C.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+    const VkClearValue cc = clear_color(0, 0, 0, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    push(0, 0, 0, kWhite);
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdWriteTimestamp(C.cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, qp, 1); // inside the render pass
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    vkCmdWriteTimestamp(C.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 2);
+    vkCmdCopyQueryPoolResults(C.cmd, qp, 0, 3, qb.buf, 0, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    submit();
+    begin();
+    vkCmdWriteTimestamp(C.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 3);
+    vkCmdWriteTimestamp(C.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 4);
+    vkCmdResetQueryPool(C.cmd, qp, 4, 1);
+    submit();
+    uint64_t t[4] = {}, u[3], x;
+    check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 4, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+             "vkGetQueryPoolResults");
+    const uint64_t host = host_ns() - h0;
+    check(vkGetQueryPoolResults(C.dev, qp, 4, 1, sizeof(x), &x, 8, VK_QUERY_RESULT_64_BIT) == VK_NOT_READY, "reset timestamp unavailable");
+    memcpy(u, qb.map, sizeof(u));
+    check(memcmp(t, u, sizeof(u)) == 0, "copied results");
+    for (uint64_t v : t) check((v & ~mask) == 0, "bits above timestampValidBits are 0");
+    check(t[0] != 0, "timestamp written");
+    for (uint32_t i = 1; i < 4; ++i) check(((t[i] - t[i - 1]) & mask) <= mask / 2, "timestamps ascend");
+    const double ns = static_cast<double>((t[3] - t[0]) & mask) * static_cast<double>(C.props.limits.timestampPeriod);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%u us between timestamps, %u us on the host", static_cast<uint32_t>(ns / 1e3),
+             static_cast<uint32_t>(host / 1000));
+    check(ns > 0 && ns <= static_cast<double>(host) * 1.05 + 1e6, msg);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    vkDestroyQueryPool(C.dev, qp, nullptr);
+    free_buffer(qb);
+    free_image(rt);
+}
+
 size_t cache_size(VkPipelineCache c) {
     size_t n = 0;
     vkGetPipelineCacheData(C.dev, c, &n, nullptr);
@@ -3905,6 +3983,7 @@ extern "C" int main() { // krnl libc entry
         test_sync();
         test_host_events();
         test_queries_cache();
+        test_timestamps();
         test_views_pools();
         test_dual_source();
         test_multisample();

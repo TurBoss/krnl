@@ -45,6 +45,8 @@ struct Conn {
     char driver[16]{};
     abi::PipeCaps pipe{};
 };
+// VkQueueFamilyProperties::timestampValidBits: 0 when the pipe measures no time, else at least 36
+inline uint32_t timestamp_bits(const abi::PipeCaps& c) { return c.timer_bits < 36 ? 0 : c.timer_bits < 64 ? c.timer_bits : 64; }
 bool drm_open(Conn& c);                                       // connects and fills c; refcounted
 void drm_close();
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp);    // true when resp.status == 0
@@ -232,10 +234,10 @@ struct QueryPool {
     uint32_t count = 0;
     Vec<uint64_t> value;
     Vec<uint8_t> avail;
-    Vec<uint32_t> ids; // occlusion: pipe query id per query (0: not created yet)
+    Vec<uint32_t> ids; // pipe query id per query (0: not created yet)
 };
 
-// Occlusion query ended in the current submission, result fetched after the stream
+// Query ended in the current submission, result fetched after the stream
 struct PendingQuery {
     QueryPool* pool;
     uint32_t index;
@@ -346,7 +348,7 @@ struct VkDevice_T {
     uint32_t scratch = 0;                     // GEM buffer for image to image copies
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
-    vki::Vec<vki::PendingQuery> queries;      // occlusion results to fetch
+    vki::Vec<vki::PendingQuery> queries;      // query results to fetch
     uint32_t next_query = 1;                  // pipe query ids (per gpu-srv client)
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };

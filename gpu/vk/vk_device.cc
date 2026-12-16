@@ -335,7 +335,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT; // no texture views of the stencil aspect
     l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1;
-    l.timestampComputeAndGraphics = VK_FALSE;
+    l.timestampComputeAndGraphics = timestamp_bits(c) ? VK_TRUE : VK_FALSE;
     if (c.max_cs_threads) {
         l.maxComputeSharedMemorySize = c.max_cs_shared;
         l.maxComputeWorkGroupCount[0] = l.maxComputeWorkGroupCount[1] = l.maxComputeWorkGroupCount[2] = 65535;
@@ -343,7 +343,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
         l.maxComputeWorkGroupSize[0] = c.max_cs_size_x, l.maxComputeWorkGroupSize[1] = c.max_cs_size_y;
         l.maxComputeWorkGroupSize[2] = c.max_cs_size_z;
     }
-    l.timestampPeriod = 1.0f;
+    l.timestampPeriod = 1.0f; // the pipe reports nanoseconds
     l.maxClipDistances = 8;
     l.maxCombinedClipAndCullDistances = 8;
     l.discreteQueuePriorities = 2;
@@ -364,7 +364,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDe
     q.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT;
     if (physicalDevice->inst->conn.pipe.max_cs_threads) q.queueFlags |= VK_QUEUE_COMPUTE_BIT;
     q.queueCount = 1;
-    q.timestampValidBits = 0;
+    q.timestampValidBits = timestamp_bits(physicalDevice->inst->conn.pipe);
     q.minImageTransferGranularity = {1, 1, 1};
     fill_array(&q, 1, pCount, pProps);
 }
@@ -628,7 +628,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryP
     if (!q) return VK_ERROR_OUT_OF_HOST_MEMORY;
     q->type = ci->queryType, q->count = ci->queryCount;
     if (!q->value.resize(q->count) || !q->avail.resize(q->count) ||
-        (q->type == VK_QUERY_TYPE_OCCLUSION && !q->ids.resize(q->count)))
+        !q->ids.resize(q->count))
         return destroy(pick(device, pAllocator), q), VK_ERROR_OUT_OF_HOST_MEMORY;
     for (uint32_t i = 0; i < q->count; ++i) q->value[i] = 0, q->avail[i] = 0;
     for (uint32_t& id : q->ids) id = 0;
