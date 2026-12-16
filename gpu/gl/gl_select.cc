@@ -287,13 +287,13 @@ void glint::fb_end(GLenum mode) {
     case GL_QUADS:
         for (uint32_t i = 0; i + 3u < n; i += 4u) {
             const uint32_t q[4] = {i, i + 1u, i + 2u, i + 3u};
-            polygon_of(q, 4u, first ? i : i + 3u, false);
+            polygon_of(q, 4u, i + 3u, false);
         }
         break;
     case GL_QUAD_STRIP:
         for (uint32_t i = 0; i + 3u < n; i += 2u) {
             const uint32_t q[4] = {i, i + 1u, i + 3u, i + 2u};
-            polygon_of(q, 4u, first ? i : i + 3u, true);
+            polygon_of(q, 4u, i + 3u, true);
         }
         break;
     case GL_POLYGON:

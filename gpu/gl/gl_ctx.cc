@@ -1582,41 +1582,12 @@ void glClear(GLbitfield mask) {
     }
 }
 
-// GL 2.1 enables whose state is only stored and queried (GL 2.1 table 6.x); others are GL_INVALID_ENUM
-constexpr GLenum kMiscCaps[] = {
-    GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,
-    GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
-    GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
-};
-constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
-static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
-
-// Bit of a stored-only cap in misc_caps (evaluator maps follow the list) or per-unit gen_en, -1 if neither
-int misc_cap_bit(GLenum cap, bool& unit) {
-    unit = false;
-    constexpr int n = sizeof(kMiscCaps) / sizeof(kMiscCaps[0]);
-    for (int i = 0; i < n; ++i)
-        if (kMiscCaps[i] == cap) return i;
-    if (cap >= GL_MAP1_COLOR_4 && cap <= GL_MAP1_VERTEX_4) return n + static_cast<int>(cap - GL_MAP1_COLOR_4);
-    if (cap >= GL_MAP2_COLOR_4 && cap <= GL_MAP2_VERTEX_4) return n + 9 + static_cast<int>(cap - GL_MAP2_COLOR_4);
-    unit = true;
-    for (int i = 0; i < 4; ++i)
-        if (kUnitCaps[i] == cap) return i;
-    return -1;
-}
-
 uint64_t glint::eval_cap_mask() {
     bool unit;
     uint64_t m = uint64_t{1} << misc_cap_bit(GL_AUTO_NORMAL, unit);
     for (GLenum c = GL_MAP1_COLOR_4; c <= GL_MAP1_VERTEX_4; ++c) m |= uint64_t{1} << misc_cap_bit(c, unit);
     for (GLenum c = GL_MAP2_COLOR_4; c <= GL_MAP2_VERTEX_4; ++c) m |= uint64_t{1} << misc_cap_bit(c, unit);
     return m;
-}
-
-bool glint::misc_cap_on(GLenum cap) {
-    bool unit;
-    const int b = misc_cap_bit(cap, unit);
-    return b >= 0 && !unit && (ctx().misc_caps >> b & 1u);
 }
 
 static void set_gl_cap(GLenum cap, bool en) {
@@ -2194,7 +2165,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_POLYGON_MODE:
         return p[0] = static_cast<float>(g.poly_mode_front), p[1] = static_cast<float>(g.poly_mode_back), 2;
     case GL_PROVOKING_VERTEX:              return p[0] = static_cast<float>(g.provoking), 1;
-    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 1.0f, 1;
+    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, 1;
     case GL_INDEX_BITS:                    return p[0] = 0.0f, 1;
     case GL_ATTRIB_STACK_DEPTH:            return p[0] = static_cast<float>(g.attrib_stack.count), 1;
     case GL_MODELVIEW_STACK_DEPTH:         return p[0] = static_cast<float>(g.mv_top + 1u), 1;
@@ -2947,13 +2918,15 @@ void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     const float cy = m.m[1] * x + m.m[5] * y + m.m[9]  * z + m.m[13] * w;
     const float cz = m.m[2] * x + m.m[6] * y + m.m[10] * z + m.m[14] * w;
     const float cw = m.m[3] * x + m.m[7] * y + m.m[11] * z + m.m[15] * w;
-    g.raster_valid = cw > 0.0f && cx >= -cw && cx <= cw && cy >= -cw && cy <= cw && cz >= -cw && cz <= cw;
+    g.raster_valid = cw > 0.0f && cx >= -cw && cx <= cw && cy >= -cw && cy <= cw &&
+                     ((cz >= -cw && cz <= cw) || misc_cap_on<GL_DEPTH_CLAMP>());
     if (!g.raster_valid) return;
     const float iw = 1.0f / cw;
     const float vy = g.vp_gl_y;
     g.raster_pos[0] = g.vp.x + (cx * iw + 1.0f) * 0.5f * g.vp.width;
     g.raster_pos[1] = vy + (cy * iw + 1.0f) * 0.5f * g.vp.height;
-    g.raster_pos[2] = g.vp.min_depth + (cz * iw + 1.0f) * 0.5f * (g.vp.max_depth - g.vp.min_depth);
+    const float zn = cz * iw < -1.0f ? -1.0f : cz * iw > 1.0f ? 1.0f : cz * iw; // beyond the planes with depth clamp
+    g.raster_pos[2] = g.vp.min_depth + (zn + 1.0f) * 0.5f * (g.vp.max_depth - g.vp.min_depth);
     g.raster_pos[3] = iw;
     const Mat4& mv = g.mv_stack[g.mv_top];
     const float ex = mv.m[0] * x + mv.m[4] * y + mv.m[8]  * z + mv.m[12] * w;

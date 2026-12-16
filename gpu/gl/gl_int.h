@@ -1058,7 +1058,40 @@ void glsl_arb_forget(const ArbProg& p); // drops pipeline programs built from p 
 bool glsl_init();
 void glsl_shutdown();
 bool glsl_active();
-bool misc_cap_on(GLenum cap); // state of an enable kept in misc_caps
+// GL 2.1 enables whose state is only stored and queried (GL 2.1 table 6.x); others are GL_INVALID_ENUM
+constexpr GLenum kMiscCaps[] = {
+    GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,
+    GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
+    GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
+};
+constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
+static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
+
+// Bit of a stored-only cap in misc_caps (evaluator maps follow the list) or per-unit gen_en, -1 if neither
+constexpr int misc_cap_bit(GLenum cap, bool& unit) {
+    unit = false;
+    constexpr int n = sizeof(kMiscCaps) / sizeof(kMiscCaps[0]);
+    for (int i = 0; i < n; ++i)
+        if (kMiscCaps[i] == cap) return i;
+    if (cap >= GL_MAP1_COLOR_4 && cap <= GL_MAP1_VERTEX_4) return n + static_cast<int>(cap - GL_MAP1_COLOR_4);
+    if (cap >= GL_MAP2_COLOR_4 && cap <= GL_MAP2_VERTEX_4) return n + 9 + static_cast<int>(cap - GL_MAP2_COLOR_4);
+    unit = true;
+    for (int i = 0; i < 4; ++i)
+        if (kUnitCaps[i] == cap) return i;
+    return -1;
+}
+
+// State of an enable kept in misc_caps
+inline bool misc_cap_on(GLenum cap) {
+    bool unit = false;
+    const int b = misc_cap_bit(cap, unit);
+    return b >= 0 && !unit && (ctx().misc_caps >> b & 1u);
+}
+template <GLenum cap> bool misc_cap_on() {
+    constexpr int b = [] { bool unit = false; const int n = misc_cap_bit(cap, unit); return unit ? -1 : n; }();
+    static_assert(b >= 0);
+    return ctx().misc_caps >> b & 1u;
+}
 uint64_t eval_cap_mask();     // misc_caps bits of GL_EVAL_BIT: the maps and GL_AUTO_NORMAL
 int eval_state(GLenum pname, GLfloat* p); // grid and order limit queries, 0 if pname is none of them
 // Selection and feedback (gl_select.cc): primitives between fb_begin and fb_end are reported, not drawn

@@ -85,7 +85,7 @@ void eval_coord(bool two, float u, float v) {
     bool set_col = false, set_nrm = false, set_idx = false, set_tc = false;
     if (map_on(two, 0) && (set_col = eval(0))) glColor4f(e.v[0], e.v[1], e.v[2], e.v[3]);
     if (map_on(two, 1) && (set_idx = eval(1))) glIndexf(e.v[0]);
-    if (two && vtx >= 0 && misc_cap_on(GL_AUTO_NORMAL)) {
+    if (two && vtx >= 0 && misc_cap_on<GL_AUTO_NORMAL>()) {
         // Analytic normal: cross product of the partial derivatives of the (projected) position
         if ((set_nrm = eval(vtx))) {
             if (vtx == 8)

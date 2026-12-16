@@ -153,6 +153,7 @@ struct GlslState {
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0;
     uint32_t instances = 1; // of the draw being emitted
     uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
+    bool quads = false;     // it draws quads, whose provoking vertex is always the last
     Vec<Mirror> mirrors; // per GL buffer id - 1
     Vec<uint8_t> scratch;
     Vec<uint32_t> idx;
@@ -1300,7 +1301,7 @@ void emit_fragment_ops(bool raw = false) {
     emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
 
     // RGBA logic op replaces blending (GL 2.1 section 4.1.10)
-    const bool logic = !raw && misc_cap_on(GL_COLOR_LOGIC_OP);
+    const bool logic = !raw && misc_cap_on<GL_COLOR_LOGIC_OP>();
     hdr(w, GpuCmdOp::kPipeSetLogicOp, 3);
     w[1] = logic, w[2] = g.logic_op - GL_CLEAR;
     emit(key_of(GpuCmdOp::kPipeSetLogicOp), w, 3);
@@ -1376,14 +1377,14 @@ void emit_raster() {
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
            (g.shade_model == GL_FLAT ? abi::kPipeRsFlatShade : 0u) | abi::kPipeRsPointSprite |
-           (misc_cap_on(GL_LINE_STIPPLE) ? abi::kPipeRsLineStipple : 0u) |
-           (misc_cap_on(GL_LINE_SMOOTH) ? abi::kPipeRsLineSmooth : 0u) |
-           (misc_cap_on(GL_POLYGON_STIPPLE) ? abi::kPipeRsPolyStipple : 0u) |
+           (misc_cap_on<GL_LINE_STIPPLE>() ? abi::kPipeRsLineStipple : 0u) |
+           (misc_cap_on<GL_LINE_SMOOTH>() ? abi::kPipeRsLineSmooth : 0u) |
+           (misc_cap_on<GL_POLYGON_STIPPLE>() ? abi::kPipeRsPolyStipple : 0u) |
            // Back colours: two-sided lighting for fixed function, GL_VERTEX_PROGRAM_TWO_SIDE for programs
-           ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on(GL_VERTEX_PROGRAM_TWO_SIDE) : g.lighting_en && g.light_two_side)
+           ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on<GL_VERTEX_PROGRAM_TWO_SIDE>() : g.lighting_en && g.light_two_side)
                 ? abi::kPipeRsTwoSide : 0u) |
-           (g.provoking == GL_FIRST_VERTEX_CONVENTION ? abi::kPipeRsFlatFirst : 0u) |
-           (misc_cap_on(GL_DEPTH_CLAMP) ? abi::kPipeRsDepthClamp : 0u) | abi::kPipeRsFragCoordLowerLeft;
+           (g.provoking == GL_FIRST_VERTEX_CONVENTION && !S()->quads ? abi::kPipeRsFlatFirst : 0u) |
+           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | abi::kPipeRsFragCoordLowerLeft;
     abi::PipeCull cull = abi::PipeCull::kNone;
     if (g.cull_en)
         cull = g.cull_face == GL_FRONT ? abi::PipeCull::kFront
@@ -1638,7 +1639,7 @@ bool copy_module(const gpu::shader::Module& in, gpu::shader::Module& out) {
 uint32_t fs_variant_id(ProgObj& p) {
     const GlContext& g = ctx();
     const uint32_t af = p.user_fs ? ff_alpha_code(g) : 0u;
-    const uint32_t coords = S()->points && misc_cap_on(GL_POINT_SPRITE) ? g.coord_replace : 0u;
+    const uint32_t coords = S()->points && misc_cap_on<GL_POINT_SPRITE>() ? g.coord_replace : 0u;
     const uint32_t faces = coords ? S()->points : 0u;
     if (!af && !coords) return p.fs_id;
     // The reference value lives in a vec4 after the program's uniforms
@@ -1740,7 +1741,7 @@ uint32_t point_faces(GLenum mode) {
 
 bool prepare(GLenum mode, uint32_t lo, uint32_t hi, uint32_t extra) {
     glsl_imm_flush();
-    if (S()) S()->points = point_faces(mode);
+    if (S()) S()->points = point_faces(mode), S()->quads = mode == GL_QUADS || mode == GL_QUAD_STRIP;
     ProgObj* p = active_prog();
     if (!p) return false;
     emit_program_state(*p);
@@ -1777,14 +1778,14 @@ bool to_triangles(GLenum mode, const uint32_t* in, uint32_t n, Vec<uint32_t>& ou
     out.clear();
     auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { return out.push(in[a]) && out.push(in[b]) && out.push(in[c]); };
     bool ok = true;
-    // The provoking vertex is the first or last of each triangle: that of the quad, vertex 0 of a polygon
+    // The provoking vertex is the last of each triangle of a quad, vertex 0 of a polygon
     const bool first = ctx().provoking == GL_FIRST_VERTEX_CONVENTION;
     if (mode == GL_QUADS) {
         for (uint32_t i = 0; i + 3 < n; i += 4)
-            ok &= first ? tri(i, i + 1, i + 2) && tri(i, i + 2, i + 3) : tri(i, i + 1, i + 3) && tri(i + 1, i + 2, i + 3);
+            ok &= tri(i, i + 1, i + 3) && tri(i + 1, i + 2, i + 3);
     } else if (mode == GL_QUAD_STRIP) {
         for (uint32_t i = 0; i + 3 < n; i += 2)
-            ok &= first ? tri(i, i + 1, i + 3) && tri(i, i + 3, i + 2) : tri(i, i + 1, i + 3) && tri(i + 2, i, i + 3);
+            ok &= tri(i, i + 1, i + 3) && tri(i + 2, i, i + 3);
     } else {
         for (uint32_t i = 1; i + 1 < n; ++i) ok &= first ? tri(0, i, i + 1) : tri(i, i + 1, 0);
     }
@@ -2840,7 +2841,7 @@ void mat_snapshot(const GlMaterial& front, const GlMaterial& back, float* out) {
 
 void glsl_imm_begin(GLenum mode) {
     GlslState* st = S();
-    if (st) st->points = point_faces(mode);
+    if (st) st->points = point_faces(mode), st->quads = mode == GL_QUADS || mode == GL_QUAD_STRIP;
     ProgObj* p = active_prog();
     if (!p) return;
     st->imm_mode = mode;

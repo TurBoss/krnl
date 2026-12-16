@@ -894,13 +894,10 @@ void Ctx::put(int32_t s, bool last) {
     case PipePrim::kQuads:
         if (an % 4 == 0) af = s;
         else if (an % 4 == 1) aa = s;
-        else if (an % 4 == 3) {
-            const int32_t pv = flat_first ? af : s;
-            tri(af, aa, s, edge_bits(af, aa, s, 5), vtx(pv)), tri(aa, ab, s, edge_bits(aa, ab, s, 3), vtx(pv));
-        }
+        else if (an % 4 == 3) tri(af, aa, s, edge_bits(af, aa, s, 5)), tri(aa, ab, s, edge_bits(aa, ab, s, 3));
         break;
     case PipePrim::kQuadStrip:
-        if (an >= 3 && (an & 1)) tri(af, aa, s, 3, vtx(flat_first ? af : s)), tri(ab, af, s, 5, vtx(flat_first ? af : s));
+        if (an >= 3 && (an & 1)) tri(af, aa, s, 3), tri(ab, af, s, 5);
         af = aa, aa = ab;
         break;
     case PipePrim::kPolygon:

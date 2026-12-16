@@ -100,7 +100,7 @@ void glint::arb_shutdown() {
 
 const ArbProg* glint::arb_stage(uint32_t stage) {
     const ArbState* st = A();
-    if (!st || !misc_cap_on(stage ? GL_FRAGMENT_PROGRAM_ARB : GL_VERTEX_PROGRAM_ARB)) return nullptr;
+    if (!st || !(stage ? misc_cap_on<GL_FRAGMENT_PROGRAM_ARB>() : misc_cap_on<GL_VERTEX_PROGRAM_ARB>())) return nullptr;
     return st->cur[stage];
 }
 

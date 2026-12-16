@@ -1408,7 +1408,7 @@ extern "C" int main(int argc, char** argv) {
         }
 
         if (ext && strstr(ext, "GL_ARB_provoking_vertex")) {
-            // Flat colour of the second primitive of each type, filled and as outline
+            // Flat colour of the second primitive of each type, filled and as outline; quads keep the last vertex
             const GLubyte cols[8][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0},
                                         {0, 255, 255}, {255, 0, 255}, {128, 128, 128}, {255, 128, 0}};
             struct Case {
@@ -1417,8 +1417,8 @@ extern "C" int main(int argc, char** argv) {
             };
             static const GLfloat strip[8][2] = {{0, 0}, {0, 20}, {20, 0}, {20, 20}, {40, 0}, {40, 20}, {60, 0}, {60, 20}};
             static const GLfloat quads[8][2] = {{0, 0}, {0, 20}, {20, 20}, {20, 0}, {20, 0}, {20, 20}, {40, 20}, {40, 0}};
-            static const Case cases[] = {{GL_TRIANGLE_STRIP, 4, 1, 3, 15, 14}, {GL_QUAD_STRIP, 6, 2, 5, 30, 10},
-                                         {GL_QUADS, 8, 4, 7, 30, 10}, {GL_POLYGON, 4, 0, 0, 10, 10}};
+            static const Case cases[] = {{GL_TRIANGLE_STRIP, 4, 1, 3, 15, 14}, {GL_QUAD_STRIP, 6, 5, 5, 30, 10},
+                                         {GL_QUADS, 8, 7, 7, 30, 10}, {GL_POLYGON, 4, 0, 0, 10, 10}};
             bool ok = true;
             GLint v = 0;
             glGetIntegerv(GL_PROVOKING_VERTEX, &v);
