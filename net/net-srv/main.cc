@@ -59,9 +59,7 @@ void run_timers() {
         if (r > 0) {
             files_message(msg);
         } else if (blocking) {
-            const uint32_t since = g_now;
-            read_clock();
-            note_wakeup(g_now - since, static_cast<uint32_t>(recv.aux[1]));
+            note_wakeup(r == abi::kErrAgain, static_cast<uint32_t>(recv.aux[1]));
         }
     }
 }

@@ -450,10 +450,8 @@ bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
     return true;
 }
 
-void note_wakeup(uint32_t waited, uint32_t timeout) {
-    constexpr uint32_t kTickMs = 10;
-    const bool expired = waited + kTickMs >= timeout;
-    if (expired && timeout < 5 * kTickMs) return; // too short to tell who ended it
+void note_wakeup(bool expired, uint32_t timeout) {
+    if (expired && timeout < 50) return; // the interrupt of a frame that has just landed may be on its way
     nic_mb();
     for (const Iface* i : g_ifaces) {
         NicDev* nic = i->nic;
