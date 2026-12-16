@@ -306,6 +306,7 @@ struct GlRbo {
     GLenum   ifmt, base;         // requested format; colour base format, GL_DEPTH_COMPONENT, GL_STENCIL_INDEX or GL_DEPTH_STENCIL
     uint32_t handle, width, height;
     uint32_t rows;               // of the storage, the image is at the bottom
+    abi::PipeFmt fmt;
 };
 
 // Colour attachment i is att[kAttColor + i]
@@ -330,7 +331,7 @@ struct GlTexRt {
     uint32_t tex, level, layer, handle, width, height, gen;
     uint32_t rows;  // of the storage, the image is at the bottom
     bool     dirty; // rendered since the last copy to the texture
-    bool     depth; // Z24S8 target of a depth texture
+    abi::PipeFmt fmt;
 };
 
 // Framebuffer as rendering and reading resolve it (window or FBO). The attachments of an FBO share their storage height,
@@ -339,7 +340,8 @@ struct GlFbView {
     GLenum   status;
     uint32_t color, target, zs, width, height; // color: first colour buffer; target: it or the fixed-function stand-in
     GLenum   color_base;                         // GL_NONE without colour buffer
-    bool     depth, stencil, zs_24s8;
+    bool     depth, stencil, zs_24s8;            // zs_24s8: the depth buffer has stencil bits
+    abi::PipeFmt zs_fmt;
     uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
     GLenum   bases[kMaxDrawBuffers];
     uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
@@ -968,18 +970,19 @@ bool shm_reserve(size_t bytes);
 struct ReadTile {
     uint32_t x, y, w, h;
     const uint32_t* px;
-    const uint32_t* row(uint32_t r) const { return px + size_t{r} * w; }
+    uint32_t words; // per texel
+    const uint32_t* row(uint32_t r) const { return px + size_t{r} * w * words; }
 };
 
 // Reads a rectangle of a buffer or texture level in tiles as large as the shared window; refused tiles are left out.
 class RectReader {
 public:
-    RectReader(uint32_t handle, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    RectReader(uint32_t handle, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t words = 1u);
     bool next(ReadTile& t);
 
 private:
     static constexpr uint32_t kOff = 128u; // texels follow the request in the window
-    uint32_t handle_, level_, x_, y_, w_, h_, tile_w_ = 0, tile_h_ = 0, at_x_ = 0, at_y_ = 0;
+    uint32_t handle_, level_, x_, y_, w_, h_, words_, tile_w_ = 0, tile_h_ = 0, at_x_ = 0, at_y_ = 0;
 };
 
 void flush_cs();
@@ -1040,6 +1043,11 @@ inline uint32_t active_zs_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.zs
 inline bool active_has_depth(const GlContext& g) { return g.bound_fbo ? g.dfb.depth : g.z_bo != 0u; }
 inline bool active_has_stencil(const GlContext& g) { return g.bound_fbo ? g.dfb.stencil : g.z_bo != 0u && g.z_is_24s8; }
 inline bool active_zs_24s8(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_24s8 : g.z_is_24s8; }
+inline abi::PipeFmt window_zs_fmt(const GlContext& g) {
+    return g.z_is_24s8 ? abi::PipeFmt::kZ24UnormS8Uint : abi::PipeFmt::kZ16Unorm;
+}
+inline abi::PipeFmt active_zs_fmt(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_fmt : window_zs_fmt(g); }
+inline abi::PipeFmt read_zs_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.zs_fmt : window_zs_fmt(g); }
 inline bool read_has_depth(const GlContext& g) { return g.read_fbo ? g.rfb.depth : g.z_bo != 0u; }
 inline bool read_has_stencil(const GlContext& g) {
     return g.read_fbo ? g.rfb.stencil && g.rfb.zs_24s8 : g.z_bo != 0u && g.z_is_24s8;
@@ -1250,12 +1258,28 @@ GLenum px_error(GLenum format, GLenum type);
 size_t px_bytes(GLenum format, GLenum type);
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false);
-// GL_DEPTH_STENCIL / UNSIGNED_INT_24_8 words with the depth and index transfer operations; depth as 24-bit unorm
-void px_pack_ds(uint32_t d24, uint32_t s, void* dst);
-void px_unpack_ds(const void* src, uint32_t& d24, uint32_t& s);
+// Depth and stencil of one texel; double holds 24-bit unorm and float depth exactly
+struct DsTexel {
+    double   z;
+    uint32_t s;
+};
+// Storage of depth and stencil images: Z24S8, or float depth for the GL_ARB_depth_buffer_float formats
+abi::PipeFmt ds_fmt(GLenum ifmt);
+inline bool fmt_is_ds(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
+}
+inline uint32_t fmt_words(abi::PipeFmt f) { return f == abi::PipeFmt::kZ32FloatS8X24Uint ? 2u : 1u; }
+inline GLint ds_depth_bits(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kZ32FloatS8X24Uint ? 32 : f == abi::PipeFmt::kZ16Unorm ? 16 : 24;
+}
+DsTexel ds_load(abi::PipeFmt f, const uint32_t* p);
+void ds_store(abi::PipeFmt f, uint32_t* p, const DsTexel& t);
+// GL_DEPTH_STENCIL pixels with the depth and index transfer operations
+void px_pack_ds(GLenum type, const DsTexel& t, void* dst);
+DsTexel px_unpack_ds(GLenum type, const void* src);
 GLenum base_internal_format(GLint internalformat);
 bool generic_compressed(GLenum ifmt); // glTexImage stores these formats uncompressed
-// Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images (stored Z24S8)
+// Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images
 inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
 void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out);
@@ -1280,6 +1304,7 @@ void raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type
 void accum_clear(); // glClear(GL_ACCUM_BUFFER_BIT) of the window's accumulation buffer
 // kRaw: colour image written with only the scissor and colour masks (glAccum GL_RETURN)
 enum class PixDraw : uint32_t { kColor, kDepth, kStencil, kBitmap, kRaw, kDepthDirect }; // direct: no fragment operations
+// Depth texels are 24-bit unorm, or floats for a float depth buffer
 bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
                      float y1);
 

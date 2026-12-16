@@ -122,6 +122,13 @@ uint32_t swap_elem(GLenum type) {
     return pk ? pk->bytes : type_bytes(type);
 }
 
+// Pixel size of the packed depth/stencil types, else 0
+uint32_t ds_bytes(GLenum type) {
+    return type == GL_UNSIGNED_INT_24_8 ? 4u : type == GL_FLOAT_32_UNSIGNED_INT_24_8_REV ? 8u : 0u;
+}
+
+bool depth_float() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatDepthFloat); }
+
 uint32_t to8(float v) { return static_cast<uint32_t>(clamp01(v) * 255.0f + 0.5f); }
 
 } // namespace
@@ -137,15 +144,16 @@ bool px_valid(GLenum format, GLenum type) {
 // Unknown formats or types are GL_INVALID_ENUM, packed types whose component count the format does not
 // match GL_INVALID_OPERATION (GL 2.1 section 3.6.4).
 GLenum px_error(GLenum format, GLenum type) {
-    // Packed depth/stencil pixels are GL_DEPTH_STENCIL with UNSIGNED_INT_24_8 only (EXT_packed_depth_stencil)
-    if (format == GL_DEPTH_STENCIL) return type == GL_UNSIGNED_INT_24_8 ? GL_NO_ERROR : GL_INVALID_ENUM;
-    if (type == GL_UNSIGNED_INT_24_8) return format_comps(format) ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
+    // Packed depth/stencil pixels have types of their own (EXT_packed_depth_stencil, ARB_depth_buffer_float)
+    const bool ds_type = ds_bytes(type) == 4u || (ds_bytes(type) && depth_float());
+    if (format == GL_DEPTH_STENCIL) return ds_type ? GL_NO_ERROR : GL_INVALID_ENUM;
+    if (ds_type) return format_comps(format) ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
     if (!format_comps(format) || (!packed(type) && !type_bytes(type))) return GL_INVALID_ENUM;
     return px_valid(format, type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
 }
 
 size_t px_bytes(GLenum format, GLenum type) {
-    if (type == GL_UNSIGNED_INT_24_8) return 4u;
+    if (const uint32_t n = ds_bytes(type)) return n;
     if (const Packed* pk = packed(type)) return pk->bytes;
     return static_cast<size_t>(format_comps(format)) * type_bytes(type);
 }
@@ -207,26 +215,55 @@ uint32_t stencil_transfer(int64_t s) {
 }
 
 namespace {
-uint32_t depth_transfer(uint32_t d24) {
+constexpr double kD24 = 16777215.0;
+
+double depth_transfer(double z) {
     const GlContext& g = ctx();
-    if (g.depth_scale == 1.0f && g.depth_bias == 0.0f) return d24;
-    const double v = clamp01(static_cast<float>(d24 / 16777215.0 * g.depth_scale + g.depth_bias));
-    return static_cast<uint32_t>(v * 16777215.0 + 0.5);
+    z = z * g.depth_scale + g.depth_bias;
+    return z > 0.0 ? (z < 1.0 ? z : 1.0) : 0.0;
 }
+
+uint32_t to_d24(double z) { return static_cast<uint32_t>(z * kD24 + 0.5); }
 } // namespace
 
-void px_pack_ds(uint32_t d24, uint32_t s, void* dst) {
-    const uint32_t w = depth_transfer(d24) << 8 | (stencil_transfer(s) & 0xffu);
-    __builtin_memcpy(dst, &w, 4);
-    if (ctx().pack_swap) swap_elems(static_cast<uint8_t*>(dst), 4u, 4u);
+abi::PipeFmt ds_fmt(GLenum ifmt) {
+    return ifmt == GL_DEPTH_COMPONENT32F || ifmt == GL_DEPTH32F_STENCIL8 ? abi::PipeFmt::kZ32FloatS8X24Uint
+                                                                        : abi::PipeFmt::kZ24UnormS8Uint;
 }
 
-void px_unpack_ds(const void* src, uint32_t& d24, uint32_t& s) {
-    uint8_t b[4];
-    __builtin_memcpy(b, src, 4);
-    if (ctx().unpack_swap) swap_elems(b, 4u, 4u);
-    const uint32_t w = load<uint32_t>(b);
-    d24 = depth_transfer(w >> 8), s = stencil_transfer(w & 0xffu) & 0xffu;
+DsTexel ds_load(abi::PipeFmt f, const uint32_t* p) {
+    if (fmt_words(f) == 1u) return {(p[0] & 0xffffffu) / kD24, p[0] >> 24};
+    float z;
+    __builtin_memcpy(&z, p, 4);
+    return {z, p[1] & 0xffu};
+}
+
+void ds_store(abi::PipeFmt f, uint32_t* p, const DsTexel& t) {
+    if (fmt_words(f) == 1u) {
+        p[0] = to_d24(t.z) | t.s << 24;
+        return;
+    }
+    const float z = static_cast<float>(t.z);
+    __builtin_memcpy(p, &z, 4);
+    p[1] = t.s;
+}
+
+void px_pack_ds(GLenum type, const DsTexel& t, void* dst) {
+    const double z = depth_transfer(t.z);
+    const uint32_t s = stencil_transfer(t.s) & 0xffu;
+    uint32_t w[2] = {to_d24(z) << 8 | s, 0u};
+    if (ds_bytes(type) == 8u) ds_store(abi::PipeFmt::kZ32FloatS8X24Uint, w, {z, s});
+    __builtin_memcpy(dst, w, ds_bytes(type));
+    if (ctx().pack_swap) swap_elems(static_cast<uint8_t*>(dst), ds_bytes(type), 4u);
+}
+
+DsTexel px_unpack_ds(GLenum type, const void* src) {
+    uint32_t w[2];
+    const uint32_t n = ds_bytes(type);
+    __builtin_memcpy(w, src, n);
+    if (ctx().unpack_swap) swap_elems(reinterpret_cast<uint8_t*>(w), n, 4u);
+    const DsTexel t = n == 8u ? ds_load(abi::PipeFmt::kZ32FloatS8X24Uint, w) : DsTexel{(w[0] >> 8) / kD24, w[0] & 0xffu};
+    return {depth_transfer(t.z), stencil_transfer(t.s) & 0xffu};
 }
 
 // Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
@@ -327,6 +364,8 @@ GLenum base_internal_format(GLint f) {
     // Packed depth/stencil textures are pipe textures (EXT_packed_depth_stencil comes with the pipeline)
     case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8:
         return ctx().glsl ? GL_DEPTH_STENCIL : GL_NONE;
+    case GL_DEPTH_COMPONENT32F: return depth_float() ? GL_DEPTH_COMPONENT : GL_NONE;
+    case GL_DEPTH32F_STENCIL8: return depth_float() ? GL_DEPTH_STENCIL : GL_NONE;
     case GL_BGRA:
         return GL_RGBA;
     default:
@@ -469,6 +508,8 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
     }
     const size_t bpp = bitmap ? 0u : ci ? type_bytes(type) : px_bytes(format, type);
     const UnpackRows src(pixels, uw, bpp, packed(type) ? bpp : type_bytes(type), store);
+    const bool zfloat = depth && active_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
+    auto depth_texel = [zfloat](double z) { return zfloat ? gpu::fmath::bits(static_cast<float>(z)) : to_d24(z); };
     for (uint32_t y = 0; y < uh; ++y) {
         const uint8_t* p = src.row(y);
         uint32_t* out = img.data() + size_t{y} * uw;
@@ -485,15 +526,15 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
                 continue;
             }
             if (both) {
-                uint32_t st;
-                px_unpack_ds(p, out[x], st);
-                st_img[size_t{y} * uw + x] = st << 16; // red channel
+                const DsTexel t = px_unpack_ds(type, p);
+                out[x] = depth_texel(t.z);
+                st_img[size_t{y} * uw + x] = t.s << 16; // red channel
                 continue;
             }
             float v[4];
             px_unpack(format, type, p, v);
             if (depth) {
-                out[x] = static_cast<uint32_t>(clamp01(v[0]) * 16777215.0f + 0.5f);
+                out[x] = depth_texel(clamp01(v[0]));
                 continue;
             }
             out[x] = to8(v[3]) << 24 | to8(v[0]) << 16 | to8(v[1]) << 8 | to8(v[2]);
@@ -684,7 +725,8 @@ void glGetPixelMapusv(GLenum map, GLushort* values) { pixel_map_pack(map, values
 // Element size of a pixel type: the whole pixel for packed types, one bit's byte for GL_BITMAP, 0 if unknown
 uint32_t glint::px_elem_bytes(GLenum type) {
     if (const Packed* pk = packed(type)) return pk->bytes;
-    return type == GL_UNSIGNED_INT_24_8 ? 4u : type == GL_BITMAP ? 1u : type_bytes(type);
+    if (const uint32_t n = ds_bytes(type)) return n;
+    return type == GL_BITMAP ? 1u : type_bytes(type);
 }
 
 // Bytes from an image's pointer past the last byte a pack or unpack transfer accesses (GL 2.1 sections 3.6.4,
@@ -705,9 +747,7 @@ uint64_t glint::image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum f
         stride = ((row_px + 7u) / 8u + align - 1u) & ~(align - 1u);
         last = (skip_px + static_cast<uint64_t>(w) + 7u) / 8u;
     } else {
-        // GL_DEPTH_STENCIL pixels are one packed 24/8 word
-        const uint64_t bpp = type == GL_UNSIGNED_INT_24_8 ? 4u
-                           : format == GL_COLOR_INDEX ? type_bytes(type) : px_bytes(format, type);
+        const uint64_t bpp = format == GL_COLOR_INDEX ? type_bytes(type) : px_bytes(format, type);
         const uint64_t elem = px_elem_bytes(type);
         if (!bpp) return 0u;
         stride = elem >= align ? row_px * bpp : (row_px * bpp + align - 1u) & ~(align - 1u);

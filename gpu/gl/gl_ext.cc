@@ -9,7 +9,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp };
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat };
 
 struct Ext {
     const char* name;
@@ -36,6 +36,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_vertex_array", kNone},
     {"GL_SGIS_generate_mipmap", kNone},
     {"GL_ARB_ES2_compatibility", kGlsl},
+    {"GL_ARB_depth_buffer_float", kDepthFloat},
     {"GL_ARB_depth_clamp", kDepthClamp},
     {"GL_ARB_depth_texture", kShadow},
     {"GL_ARB_draw_buffers", kGlsl},
@@ -94,6 +95,7 @@ bool has(Need n) {
     case kInstancing: return f & abi::kPipeFeatInstancing;
     case kIndepBlend: return f & abi::kPipeFeatIndepBlend;
     case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
+    case kDepthFloat: return f & abi::kPipeFeatDepthFloat;
     default: return true;
     }
 }

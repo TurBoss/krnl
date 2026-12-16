@@ -1002,6 +1002,9 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_DEPTH_STENCIL                      0x84F9
 #define GL_UNSIGNED_INT_24_8                  0x84FA
 #define GL_DEPTH24_STENCIL8                   0x88F0
+#define GL_DEPTH_COMPONENT32F                 0x8CAC
+#define GL_DEPTH32F_STENCIL8                  0x8CAD
+#define GL_FLOAT_32_UNSIGNED_INT_24_8_REV     0x8DAD
 #define GL_TEXTURE_STENCIL_SIZE               0x88F1
 #define GL_DRAW_FRAMEBUFFER_BINDING           0x8CA6
 #define GL_RENDERBUFFER_BINDING               0x8CA7
