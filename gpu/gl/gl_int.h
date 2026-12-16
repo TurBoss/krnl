@@ -309,6 +309,7 @@ struct GlFbo {
 struct GlTexRt {
     uint32_t tex, level, layer, handle, width, height, gen;
     bool     dirty; // rendered since the last copy to the texture
+    bool     depth; // Z24S8 target of a depth texture
 };
 
 // Framebuffer as rendering and reading resolve it (window or FBO)
