@@ -893,7 +893,7 @@ struct GcnPipeShader {
     uint32_t num_sgprs = 0u;
     uint32_t num_params = 0u; // VS: exported PARAM count; FS: interpolated input count
     uint32_t tex_mask = 0u;   // bitmask of texture units [0..7] sampled
-    uint32_t cbuf_mask = 0u;  // bitmask of constant buffers [0..3] read
+    uint32_t cbuf_mask = 0u;  // bitmask of constant buffers [0..15] read
     uint32_t attrib_mask = 0u;// VS: bitmask of input attribute locations [0..15] read
     bool     uses_frag_coord = false;
     bool     uses_front_face = false;

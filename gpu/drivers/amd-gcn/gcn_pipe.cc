@@ -14,7 +14,7 @@ namespace P = gpu::pipe;
 namespace S = gpu::shader;
 
 constexpr uint32_t kPipeMaxUnits   = 8u;
-constexpr uint32_t kPipeMaxCbufs   = 4u;
+constexpr uint32_t kPipeMaxCbufs   = P::kMaxCbufs; // uniforms in 0, uniform blocks bound as buffers after it
 constexpr uint32_t kPipeMaxTargets = 4u;
 
 uint32_t f32_bits(float f) {
@@ -281,7 +281,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_targets = kPipeMaxTargets;
     c.max_attribs = P::kMaxAttribs;
     c.max_varyings = 16u;
-    c.max_cbuf_vec4s = 1024u;
+    c.max_cbuf_vec4s = 4096u; // 64 KiB buffers: offsets past the MUBUF immediate go through VGPR offsets
     c.max_vs_insts = 0u;
     c.max_fs_insts = 0u;
     c.max_temps = 0u;
