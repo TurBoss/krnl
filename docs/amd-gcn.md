@@ -61,6 +61,8 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   rows. Every V# stays below the 256-dword SMRD offset limit of SI and CIK.
 - **Vertex textures (kPipeFeatVsTexture):** the VS texture table is at s[4:5]. The VS samples at
   LOD 0 (IMAGE_SAMPLE_LZ); max_vs_units is kPipeMaxUnits.
+- **Colour targets:** up to 8 (CB_COLOR0..7). SPI_SHADER_COL_FORMAT and CB_SHADER_MASK give
+  4 bits per target.
 - **Graphics storage buffers:** VS, GS and FS load from up to 8 read-only storage buffers
   (max_gfx_storage_bufs). Their V#s are in the stage's texture table. Loads work as in compute;
   stores and atomics are not compiled. max_storage_range is 2 GiB (32-bit offsets).

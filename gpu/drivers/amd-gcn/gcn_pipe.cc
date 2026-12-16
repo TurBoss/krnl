@@ -15,7 +15,7 @@ namespace S = gpu::shader;
 
 constexpr uint32_t kPipeMaxUnits   = kGcnTexUnits;
 constexpr uint32_t kPipeMaxCbufs   = P::kMaxCbufs; // uniforms in 0, uniform blocks bound as buffers after it
-constexpr uint32_t kPipeMaxTargets = 4u;
+constexpr uint32_t kPipeMaxTargets = P::kMaxTargets; // CB_COLOR0..7
 
 uint32_t f32_bits(float f) {
     uint32_t u = 0u;
