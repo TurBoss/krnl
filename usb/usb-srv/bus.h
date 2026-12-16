@@ -48,6 +48,7 @@ uint32_t now_ms();
 // Takes over every host controller that no process owns.
 void hosts_init(uint32_t pid);
 // Attaches and removes devices after changes on root ports and hubs.
+bool hosts_changed();
 void hosts_check();
 
 Device* device_find(uint32_t id);

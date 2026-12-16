@@ -13,7 +13,8 @@ abi::IoRing g_ring;
 
 namespace {
 
-constexpr uint32_t kCheckMs = 250;  // looks at the root ports
+constexpr uint32_t kCheckMs = 250;  // looks at the root ports of a controller that does not announce changes
+constexpr uint32_t kCheckAnnouncedMs = 10000;
 constexpr uint32_t kPollMs = 10;    // controllers without a working interrupt
 constexpr uint32_t kHotMs = 3;      // after a completion on such a controller the next one is waited for actively
 constexpr uint32_t kPage = 4096;
@@ -487,7 +488,8 @@ int32_t receive(const abi::Sqe& recv) {
 }
 
 [[noreturn]] void serve() {
-    uint32_t checked = now_ms() - kCheckMs;
+    uint32_t checked = now_ms();
+    bool look = true;
     abi::IpcMsg msg;
     bool has_reply = false;
     uint32_t reply_id = 0;
@@ -496,14 +498,18 @@ int32_t receive(const abi::Sqe& recv) {
         g_progress = false;
         (void)service_all();
         uint32_t now = now_ms();
-        if (now - checked >= kCheckMs) {
-            hosts_check();
-            checked = now = now_ms();
-        }
-        bool polled = false, unsure = false;
+        bool polled = false, unsure = false, announced = true;
         for (const Host* h = g_hosts; h; h = h->next) {
             polled |= h->polled();
             unsure |= !h->irq_seen;
+            announced &= h->irq_seen && h->hcd->ports_event;
+        }
+        const uint32_t every = announced ? kCheckAnnouncedMs : kCheckMs;
+        look |= hosts_changed();
+        if (look || now - checked >= every) {
+            look = false;
+            hosts_check();
+            checked = now = now_ms();
         }
         const bool active = pending();
         if (g_progress && polled) g_hot_until = now + kHotMs;
@@ -515,9 +521,10 @@ int32_t receive(const abi::Sqe& recv) {
             // Clients announce transfers from here on; those queued before are taken up now.
             set_idle(1u);
             ack_all();
-            blocking = !service_all();
+            look = hosts_changed();
+            blocking = !service_all() && !look;
             if (blocking) {
-                const uint32_t check = kCheckMs - (now - checked), wait = active && (polled || unsure) ? kPollMs : check;
+                const uint32_t check = every - (now - checked), wait = active && (polled || unsure) ? kPollMs : check;
                 bool irq = false;
                 for (const Host* h = g_hosts; h; h = h->next) irq |= h->hcd->irq_id != 0u;
                 recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u);
