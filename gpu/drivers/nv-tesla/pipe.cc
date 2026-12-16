@@ -2378,8 +2378,9 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     // shared memory beyond s[] lives in VRAM (cg isel), so the conformant 16 KiB minimum holds
     if (d.accel->cp_ok) c.features |= abi::kPipeFeatCompute;
     c.max_cs_threads = 512, c.max_cs_size_x = 512, c.max_cs_size_y = 512, c.max_cs_size_z = 64;
-    c.max_cs_shared = 16384, c.max_cs_storage_bufs = kG80CsBufs;
-    c.max_cs_images = P::kMaxImages; // shaders with images run in software for now
+    // storage buffers (dense from g[0]) and images share the kG80CsBufs g[] slots: any use within both limits fits
+    c.max_cs_shared = 16384, c.max_cs_storage_bufs = 7, c.max_cs_images = kG80CsBufs - 7;
+    static_assert(kG80CsBufs - 7 <= kG80MaxImages);
 }
 
 // ---- occlusion and timer queries (Mesa nv50_query_hw.c) ----
