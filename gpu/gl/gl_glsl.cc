@@ -59,6 +59,8 @@ struct ProgObj {
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
     const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at constant slot arb_base[stage]
     uint32_t arb_base[2] = {};
+    Vec<gpu::shader::arb::State> arb_extra; // state the colour-material lowering reads, from slot arb_extra_base
+    uint32_t arb_extra_base = 0;
     gpu::shader::interp::Program* vs_cpu = nullptr; // vertex stage on the CPU (raster position)
 };
 
@@ -137,6 +139,7 @@ struct ArbEntry {
     const ArbProg* fp;
     uint32_t fs_serial;
     FfKey key;
+    uint32_t cm; // colour material lowering of the vertex program (arb_cm_key)
     ProgObj* prog;
     uint32_t alpha_off;
 };
@@ -675,6 +678,15 @@ bool update_arb_params(ProgObj& p) {
                 changed |= w[c] != nv;
                 w[c] = nv;
             }
+        }
+    }
+    for (uint32_t k = 0; k < p.arb_extra.size(); ++k) {
+        arb_state_value(p.arb_extra[k], v);
+        uint32_t* w = p.cb.data() + size_t{p.arb_extra_base + k} * 4u;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t nv = fbits(v[c]);
+            changed |= w[c] != nv;
+            w[c] = nv;
         }
     }
     return changed;
@@ -2571,7 +2583,89 @@ FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp) {
     return k;
 }
 
-ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t& alpha_off) {
+// GL_COLOR_MATERIAL members (bit = arb material member: ambient, diffuse, specular, emission) and faces
+// (bits 4-5) a vertex program's state bindings follow per vertex; 0 when nothing it reads is tracked
+uint32_t arb_cm_key(const ArbProg* vp) {
+    namespace A = gpu::shader::arb;
+    const GlContext& g = ctx();
+    if (!vp || !g.color_mat_en || (vp->prg.attr_generic >> 3 & 1u)) return 0u;
+    const GLenum m = g.color_mat_mode;
+    const uint32_t members = m == GL_AMBIENT ? 1u : m == GL_DIFFUSE ? 2u : m == GL_AMBIENT_AND_DIFFUSE ? 3u
+                           : m == GL_SPECULAR ? 4u : 8u;
+    const uint32_t faces = g.color_mat_face == GL_FRONT ? 1u : g.color_mat_face == GL_BACK ? 2u : 3u;
+    for (const A::Param& q : vp->prg.params) {
+        if (q.kind != A::ParamKind::kState || !(faces >> q.state.a & 1u)) continue;
+        const A::StateKind k = q.state.kind;
+        if ((k == A::StateKind::kMaterial || k == A::StateKind::kLightProd) && q.state.b < 4 && (members >> q.state.b & 1u))
+            return members | faces << 4;
+        if (k == A::StateKind::kLightModelScene && (members & 0xbu)) return members | faces << 4;
+    }
+    return 0u;
+}
+
+// Tracked material state read per vertex from the colour (GL 2.1 section 2.14.3): computed into temps at
+// the start of the vertex program; untracked inputs of products come from extra state slots
+bool arb_lower_color_material(ProgObj& p, const ArbProg& vp, uint32_t cm, uint32_t& slots) {
+    namespace S = gpu::shader;
+    namespace A = gpu::shader::arb;
+    S::Module& m = p.prg.vs;
+    const uint32_t members = cm & 0xfu, faces = cm >> 4 & 3u, base = p.arb_base[0];
+    const uint32_t col = m.input(S::Sem::kGeneric, 3);
+    const size_t head = m.code.size();
+    p.arb_extra_base = slots;
+    auto extra = [&](A::StateKind kind, uint8_t a, uint8_t b, uint16_t index) {
+        A::State st;
+        st.kind = kind, st.a = a, st.b = b, st.index = index;
+        for (uint32_t k = 0; k < p.arb_extra.size(); ++k)
+            if (p.arb_extra[k] == st) return S::csrc(0, p.arb_extra_base + k);
+        p.arb_extra.push(st);
+        return S::csrc(0, slots++);
+    };
+    auto tracked = [&](uint32_t member) { return (members >> member & 1u) != 0u; };
+    Vec<uint32_t> temp_of;
+    if (!temp_of.resize(vp.prg.params.size())) return false;
+    for (uint32_t i = 0; i < vp.prg.params.size(); ++i) {
+        temp_of[i] = ~0u;
+        const A::Param& q = vp.prg.params[i];
+        if (q.kind != A::ParamKind::kState || !(faces >> q.state.a & 1u)) continue;
+        const A::State& st = q.state;
+        const S::Src c = S::isrc(col);
+        if (st.kind == A::StateKind::kMaterial && st.b < 4 && tracked(st.b)) {
+            temp_of[i] = m.temp();
+            m.emit(S::Op::kMov, S::rdst(temp_of[i]), c);
+        } else if (st.kind == A::StateKind::kLightProd && st.b < 3 && tracked(st.b)) {
+            temp_of[i] = m.temp();
+            m.emit(S::Op::kMul, S::rdst(temp_of[i], 7), c, extra(A::StateKind::kLight, 0, st.b, st.index));
+            m.emit(S::Op::kMov, S::rdst(temp_of[i], 8), c);
+        } else if (st.kind == A::StateKind::kLightModelScene && (members & 0xbu)) {
+            const S::Src amb = tracked(0) ? c : extra(A::StateKind::kMaterial, st.a, 0, 0);
+            const S::Src emis = tracked(3) ? c : extra(A::StateKind::kMaterial, st.a, 3, 0);
+            const S::Src diff = tracked(1) ? c : extra(A::StateKind::kMaterial, st.a, 1, 0);
+            temp_of[i] = m.temp();
+            m.emit(S::Op::kMad, S::rdst(temp_of[i], 7), amb, extra(A::StateKind::kLightModelAmbient, 0, 0, 0), emis);
+            m.emit(S::Op::kMov, S::rdst(temp_of[i], 8), diff);
+        }
+    }
+    // The computation runs first; static reads of the replaced parameters take the temps
+    Vec<S::Inst> code;
+    for (size_t k = head; k < m.code.size(); ++k) code.push(m.code[k]);
+    for (size_t k = 0; k < head; ++k) {
+        S::Inst in = m.code[k];
+        for (S::Src& sr : in.src) {
+            if (sr.file != S::File::kConst || sr.rel != S::kNoRel || sr.index < base) continue;
+            const uint32_t i = sr.index - base;
+            if (i < temp_of.size() && temp_of[i] != ~0u) sr.file = S::File::kTemp, sr.index = temp_of[i];
+        }
+        code.push(in);
+    }
+    if (code.failed() || p.arb_extra.failed()) return false;
+    m.code = static_cast<Vec<S::Inst>&&>(code);
+    for (S::ConstBuf& cb : m.cbufs)
+        if (cb.binding == 0) cb.vec4s = slots;
+    return !m.failed();
+}
+
+ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t& alpha_off) {
     namespace S = gpu::shader;
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
@@ -2590,13 +2684,14 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
         ok = arb_module(*vp, slots, m);
         prg.vs = static_cast<S::Module&&>(m);
         slots += static_cast<uint32_t>(vp->prg.params.size());
+        ok = ok && (!cm || arb_lower_color_material(*p, *vp, cm, slots));
         // Conventional bindings read the built-in attribute state, vertex.attrib[n] the generic one
         prg.attribs.clear();
         if (prg.strings.empty()) prg.strings.push('\0');
         for (const S::Io& in : prg.vs.inputs) {
             sl::Attribute a;
             a.type = sl::GlType::kVec4, a.location = in.index;
-            a.builtin = (vp->prg.attr_conv >> in.index & 1u) != 0u;
+            a.builtin = (vp->prg.attr_conv >> in.index & 1u) != 0u || (cm && in.index == 3);
             prg.attribs.push(a);
         }
     }
@@ -2638,17 +2733,18 @@ ProgObj* arb_resolve_program() {
     if (vp && !vp->prg.ok) vp = nullptr;
     if (fp && !fp->prg.ok) fp = nullptr;
     const FfKey key = vp && fp ? FfKey{} : arb_ff_key(vp, fp);
+    const uint32_t cm = arb_cm_key(vp);
     for (const ArbEntry& e : st->arb_cache) {
         if (e.vp != vp || e.fp != fp || (vp && e.vs_serial != vp->serial) || (fp && e.fs_serial != fp->serial) ||
-            !(e.key == key))
+            !(e.key == key) || e.cm != cm)
             continue;
         set_alpha_ref(*e.prog, e.alpha_off);
         return st->ff_cur = e.prog;
     }
     uint32_t alpha_off;
-    ProgObj* p = arb_build_program(vp, fp, key, alpha_off);
+    ProgObj* p = arb_build_program(vp, fp, key, cm, alpha_off);
     if (!p) return nullptr;
-    if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, key, p, alpha_off})) {
+    if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, key, cm, p, alpha_off})) {
         release_link(*p);
         gpu::destroy(p);
         return nullptr;
