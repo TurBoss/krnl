@@ -190,7 +190,7 @@ array variants need more memory than the pool has, and so does `--fp16`: the tes
 
 `echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. The new one stops the engines first.
 
-Stop all drawing before. The kernel turns off bus mastering only for the process that a device is bound to, and init
-does not bind a loaded driver (`/dev/pci`: `drv=none bm=1`). When it is killed, its memory is free while the GPU still writes:
-after a kill under a stream of fills the next `gpu-srv` took a page fault at an instruction that cannot cause it, most likely
-because its code had been overwritten.
+Stop all drawing before. After a kill the engines go on and write into memory that has other owners by then. Measured with
+bus mastering still on: 0xffff80ff, the colour of a long draw, was in pages handed out after the kill, and a page table entry had
+reserved bits set. The kernel now clears the bus master bit when a loaded driver ends. Whether that stops the engines on
+Haswell is not tested. The Ivy Bridge PRM (vol. 1 part 6, 1.1.18) says that the bit only enables the interrupt messages there.
