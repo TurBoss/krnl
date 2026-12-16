@@ -4,6 +4,7 @@
 
 #include "core/usb_hid.h"
 #include "drivers/hid_drv.h"
+#include "common/read_all.h"
 
 namespace hid {
 namespace {
@@ -28,14 +29,10 @@ HidDev* probe_hid(abi::IoRing& ring, uint32_t pid) {
     if (HidDev* ipc = probe_hid_ipc(ring)) return ipc;
 
     // 1. Scan /dev/pci for VirtIO-Input (1af4:1052).
-    const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (pfd >= 0) {
-        static char pbuf[8192]{};
-        const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
-        if (pn > 0) {
-            pbuf[pn] = '\0';
-            const char* p = pbuf;
+    {
+        usr::Vec<char> pbuf;
+        if (usr::read_all(ring, "/dev/pci", pbuf)) {
+            const char* p = pbuf.data();
             while (*p != '\0') {
                 const char* ln = p;
                 while (*p != '\0' && *p != '\n') ++p;

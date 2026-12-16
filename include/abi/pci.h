@@ -71,14 +71,14 @@ struct PciDevInfo {
     uint8_t  bus;
     uint8_t  slot;
     uint8_t  func;
-    uint8_t  irq;
     uint8_t  cls;
     uint8_t  sub;
     uint8_t  prog_if;
     uint8_t  rev;
     uint8_t  present;
     uint8_t  fb_boot_bar;    // BAR holding the firmware framebuffer (valid if fb_boot_off != ~0)
-    uint8_t  pad[2];
+    uint8_t  pad[3];
+    uint32_t irq;            // 0 = none
     uint32_t owner_pid;
     PciBar   bar[kPciNumBars];
     VirtioPciCaps virtio;

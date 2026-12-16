@@ -2574,6 +2574,16 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
              rc == 0 ? "[sh] many_tasks OK\n" : "[sh] many_tasks FAIL\n");
 }
 
+[[gnu::noinline]] void run_filetest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "filetest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 268));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] many_files OK\n" : "[sh] many_files FAIL\n");
+}
+
 [[gnu::noinline]] void run_cxxtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "cxxtest";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -5544,6 +5554,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_smttest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "tasktest")) {
         run_tasktest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "filetest")) {
+        run_filetest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cxxtest")) {
         run_cxxtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "ext2test")) {
@@ -6201,10 +6213,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         uint32_t crashed_pid = 0;
         uint32_t crashed_code = 0;
         for (uint32_t tries = 0; tries < 16; ++tries) {
-            int32_t packed = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, 0, 99));
-            if (packed > 0) {
-                const uint32_t tid = static_cast<uint32_t>(packed) >> 16;
-                const uint32_t code = static_cast<uint32_t>(packed) & 0xFFFFu;
+            uint32_t code = 0;
+            abi::Sqe any = usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, 0, 99);
+            any.aux[0] = reinterpret_cast<uintptr_t>(&code);
+            const int32_t got = ring_call_retry(ring, any);
+            if (got > 0) {
+                const uint32_t tid = static_cast<uint32_t>(got);
                 // kWait(0) can also reap a task that exited before this test.
                 if (tid == static_cast<uint32_t>(tmpfs_pid)) {
                     crashed_pid = tid;
@@ -7193,6 +7207,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "schedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "tasktest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "filetest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");

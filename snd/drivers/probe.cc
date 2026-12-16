@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/snd_drv.h"
+#include "common/read_all.h"
 
 namespace snd {
 namespace {
@@ -35,19 +36,14 @@ bool match_cls(const char* ln, size_t ll, const char* tag) {
 
 size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards, uint32_t pid) {
     if (!out || max_cards == 0) return 0;
-    const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (pfd < 0) return 0;
-    char pbuf[2048]{};
-    const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 230));
-    if (pn <= 0) return 0;
-    pbuf[pn] = '\0';
+    usr::Vec<char> pbuf;
+    if (!usr::read_all(ring, "/dev/pci", pbuf)) return 0;
 
     size_t found = 0;
     // Pass 0: Intel HDA (cls=04:03), Pass 1: Intel AC'97 (cls=04:01), Pass 2: USB Audio (cls=0c:03)
     for (int pass = 0; pass < 3 && found < max_cards; ++pass) {
         const char* want_cls = (pass == 0) ? "cls=04:03" : ((pass == 1) ? "cls=04:01" : "cls=0c:03");
-        const char* p = pbuf;
+        const char* p = pbuf.data();
         while (*p != '\0' && found < max_cards) {
             const char* ln = p;
             while (*p != '\0' && *p != '\n') ++p;

@@ -96,6 +96,7 @@ struct Node {
     uint32_t       phandle           = 0;
     uint32_t       cpu               = 0; // phandle a /cpus/cpu-map leaf refers to
     uint32_t       redist_regions    = 1; // GICv3 #redistributor-regions
+    uint32_t       irq_count         = 0; // riscv,ndev of a PLIC
 
     const char*    device_type       = nullptr;
     const char*    status            = nullptr;
@@ -406,6 +407,8 @@ public:
                     n.phandle = abi::rd_be32(pdata);
                 } else if (detail::str_eq(pname, "#redistributor-regions") && plen == 4u) {
                     n.redist_regions = abi::rd_be32(pdata);
+                } else if (detail::str_eq(pname, "riscv,ndev") && plen == 4u) {
+                    n.irq_count = abi::rd_be32(pdata);
                 } else if (detail::str_eq(pname, "cpu") && plen == 4u) {
                     n.cpu = abi::rd_be32(pdata);
                 } else if (detail::str_eq(pname, "device_type") && plen > 0u) {
