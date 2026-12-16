@@ -133,6 +133,25 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
   path was tested by turning CPUs off and on again at its entry.
 - HWP and the CPPC registers have not run on real hardware yet.
 
+## Power and idle states: `powerstat`
+
+```sh
+powerstat             # over 5 s
+powerstat 30 4        # four times 30 s
+powerstat -u          # the raw counters
+```
+
+It shows the power of the package, the cores and graphics in watts, the share of time in each idle state of the package and the cores, and the
+deepest package state the firmware allows. "other" is the time in C0 and C1. The counters are read before and after and nothing runs in
+between, so the measurement wakes no CPU. With a remote shell open, its own traffic counts.
+
+`intel-power` (`hwmon/drivers/intel-power`) reads the registers. Supported are the client CPUs of Sandy Bridge, Ivy Bridge and Haswell; which
+counters and which codes of the limit they have follows Linux's `turbostat` and `rapl`. Package C8 to C10 exist on Haswell ULT only. The
+energy counters have 32 bits: at 15 W they start over after about 70 minutes, and a longer measurement would be wrong. Only the superuser
+may read them, because precise energy values tell what other programs compute.
+
+`scripts/test-cpu-power.cc` checks the registers of each CPU against the filter of the kernel. QEMU has none of the counters.
+
 ## Measurements
 
 x86_64 in QEMU, 4 CPUs, graphical terminal, USB keyboard and USB network adapter, idle: about 20 wakeups per

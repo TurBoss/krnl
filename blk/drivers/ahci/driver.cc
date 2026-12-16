@@ -259,7 +259,7 @@ bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector,
         }
         if ((t & 0xFF) == 0xFF) {
             if (t >= 4096 && (t & 0x3FF) == 0x3FF) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 123));
+                usr::sleep_ms(ring, 1u);
             } else {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
             }

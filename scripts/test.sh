@@ -566,6 +566,12 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-r
 build/test-hid-report | grep -v '^ok'
 rm -f build/test-hid-report
 
+echo "=== Energy and idle state counters of Intel CPUs (host) ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -Iinclude -Iuser -Ihwmon -I. -o build/test-cpu-power scripts/test-cpu-power.cc hwmon/cpu/intel_power.cc
+build/test-cpu-power
+rm -f build/test-cpu-power
+
 echo "=== x86 system clock from the cycle counters (host) ==="
 g++ -std=c++20 -g -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude -pthread -o build/test-clock scripts/test-clock.cc
 build/test-clock

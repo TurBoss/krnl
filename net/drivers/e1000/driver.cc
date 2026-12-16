@@ -79,7 +79,7 @@ inline void e_w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
 }
 
 void e1000_sleep(abi::IoRing& ring, uint32_t ms) {
-    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 116));
+    usr::sleep_ms(ring, ms);
 }
 
 void pch_quiesce(uintptr_t mmio, abi::IoRing& ring) {

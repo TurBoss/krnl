@@ -117,7 +117,7 @@ void wait_hook(abi::IoRing& ring, uint32_t ms) {
         const uint32_t left = ms - (now_ms() - start);
         if (left > ms) return;
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, abi::kIrqAny, 0, 0, left ? left : 1u, 4));
-        if (r < 0 && r != abi::kErrAgain) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, left ? left : 1u, 5));
+        if (r < 0 && r != abi::kErrAgain) usr::sleep_ms(ring, left ? left : 1u);
     } while (now_ms() - start < ms);
 }
 
