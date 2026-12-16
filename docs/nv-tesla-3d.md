@@ -59,7 +59,7 @@ The driver binds every DMA slot to the single 40-bit VM ctxdma, so every address
 | Stack | STACK_ADDRESS (hi, lo, log2 size) | S:517-521 |
 | Constant buffers | CB_DEF_ADDRESS (hi, lo, `b<<16 \| size&0xffff`) per buffer | S:522-547 |
 | Runout | VERTEX_RUNOUT_ADDRESS at the end of the CB segment | S:555-558 |
-| Textures | TEX_LIMITS(s) 0x54, TIC/TSC_ADDRESS (hi, lo, entries-1), LINKED_TSC 0 | S:567-585 |
+| Textures | TEX_LIMITS(s) 0x64 (Mesa 0x54, see 12), TIC/TSC_ADDRESS (hi, lo, entries-1), LINKED_TSC 0 | S:567-585 |
 | Clip | CLIP_RECTS_EN 0, CLIPID_ENABLE 0 | S:586-595 |
 | Viewport | VIEWPORT_TRANSFORM_EN 1, DEPTH_RANGE 0..1, VIEW_VOLUME_CLIP_CTRL | S:596-612 |
 | Clear | CLEAR_FLAGS = CLEAR_RECT_VIEWPORT (0x10) | S:614-615 |
@@ -357,10 +357,43 @@ Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
 - Compute storage buffers (dense from g[0]) and storage images share the 14 free g[] slots: caps report 7 + 7, so
   every combination within both limits compiles. Storage images are pitch linear with per-format compiled variants
   (`pipe_cp_variant`), sRGB through the transfer function in the shader.
-- Open: graphics stages read storage buffers through c[1..15] (maxStorageBufferRange 64 KiB, spec 2^27), and
-  sampled images, storage images, texel buffers and input attachments share the 16 units, so the per-stage
-  descriptor minimums cannot all hold at once. Plan: fetch-only resources on TIC slots above 16 (TEX TIC index
-  bits 9-16, Mesa E:1715; UNVERIFIED on the G86).
+- Graphics stages read storage buffer b (read only) as texel fetches of an R32UI ONE_D_BUFFER TIC bound at slot
+  16 + b with TSC 0 (`ldg_tic`, `sbuf_tex`): 16 per stage, 512 MiB per binding (the 2^27 texel limit), so
+  maxStorageBufferRange is 512 MiB. TIC slots 16..31 (TEX TIC index bits 9-16, Mesa E:1715) and fetches past a
+  buffer view returning 0 were verified on the G86 (cs-ticprobe). TSC 0 is bound to a storage buffer entry when
+  no texture uses unit 0.
+- The first draw after a dispatch serializes the compute and 3D engines and flushes the constant and vertex caches.
+- Texture units: Vulkan's per-stage minimums (16 sampled images, 4 storage images, 4 input attachments, and
+  maxPerStageResources at least their sum with the other types, up to 128) cannot hold together in a shared pool of
+  16 units. Units only fetched or size-queried (storage image reads, texel buffers, input attachments, `texelFetch`)
+  take bindings 16..31 = TIC slots 32..47 with TSC 0 (`nv::map_units`, `g80_unit_tic`); TEX_LIMITS is 0x64
+  (16 samplers, 64 TICs; rnndb allows TEXTURES_LOG2 up to 7, Mesa uses 0x54). A fetch-only unit below 16 moves up
+  when a sampling unit from 16 up needs its binding. Caps max_tex_bindings 32 (the IR unit space), so libvk reports
+  16 sampled images, 7 storage images (limited by the compute images) and 8 input attachments. TIC slots 32..35
+  were verified on the G86 (vksuite texture-units, 16 sampled and 4 storage images in one fragment shader).
+- Stencil views (`kS8Uint`): TIC G8R24 / R32_B24G8 UINT reading G, as Mesa X24S8_UINT / X32_S8X24_UINT; with the
+  multisampled views this gives sampledImageStencilSampleCounts 1 | 4. UNVERIFIED on hardware.
+- Draws without targets: RT_CONTROL 0, no zeta, the 8192 window (Mesa nv50_validate_fb with no attachments).
+  MULTISAMPLE_MODE follows the kPipeSetTargets sample count (framebufferNoAttachmentsSampleCounts); Mesa keeps MS1
+  there, so whether the G86 rasterizes several samples without a target is UNVERIFIED.
+- Viewport arrays (multiViewport): 16 VIEWPORT_SCALE / TRANSLATE, DEPTH_RANGE, VIEWPORT_HORIZ and SCISSOR entries;
+  the GP's viewport index through GP_VIEWPORT_ID_ENABLE and SEMANTIC_VIEWPORT, also for the FP (Mesa
+  nv50_fp_linkage_validate). The VP cannot write it (no kPipeFeat2VertexLayer, as Mesa nv50).
+- Cull distances: after the enabled clip distances in the 8 hardware distances, CULL in CLIP_DISTANCE_MODE 0x1940
+  and enabled in CLIP_DISTANCE_ENABLE (Mesa nv50_program.c); more than 8 together are declined.
+
+Vulkan 1.0 features and limits the G86 cannot report (the class 0x8297 lacks them; Mesa nv50_screen.c gates them
+on NVA0 / NVA3 or never enables them):
+- 60 interpolant components: maxVertexOutputComponents, maxGeometryInputComponents and maxFragmentInputComponents
+  are 60 against the minimum 64: VP_REG_ALLOC_RESULT above 64 (with HPOS) is a DATA_ERROR on the G86, as Mesa
+  nv50 limits the FP to 15 inputs (`kVaryingSlots`).
+- imageCubeArray, independentBlend (per-target blend functions, BLEND_INDEPENDENT traps), sampleRateShading,
+  shaderImageGatherExtended (no TEX gather): NVA3 and later.
+- shaderFloat64 (NVA0, GT200), shaderInt64, shaderInt16.
+- fragmentStoresAndAtomics, vertexPipelineStoresAndAtomics: graphics storage buffers are read-only texel fetches;
+  Mesa nv50 exposes shader buffers and images only to compute. Global stores from graphics programs are UNVERIFIED.
+- Possible later work, present in the hardware: depthBounds (DEPTH_BOUNDS, Mesa depth_bounds_test) and
+  pipelineStatisticsQuery (Mesa query_pipeline_statistics), both need new ABI state or query types.
 
 ### 12.1 OpenGL 3.3 limits and known piglit differences
 

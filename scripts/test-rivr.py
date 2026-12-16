@@ -223,7 +223,7 @@ def test_guest(command):
             check("dirname /ext2/etc/hello.txt", rb"\n/ext2/etc\n")
             check(r"printf 'a\tb\n' | expand", b"a       b", codes=(0, 0))
             check(r"printf '123\000456\n' | /ext2/bin/wc -c", rb"\b8\n", codes=(0, 0))
-            check("rev < /ext2/etc/hostname", rb"\blnrk\n", codes=(0, 0))
+            check("rev < /ext2/etc/hostname", rb"\blnrk\n")
             check("expr 6 '*' 7", rb"\n42\n")
             check("file /ext2/etc/hello.txt", b"ASCII text")
             check("echo one two three | fmt -w 8", rb"one two\nthree")

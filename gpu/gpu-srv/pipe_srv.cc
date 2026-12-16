@@ -199,6 +199,7 @@ struct PipeClient {
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
     PipeFmt color_fmt[pipe::kMaxTargets] = {}; // kNone: the image's
     uint32_t zs_h = kPipeNone, zs_level = 0, zs_layer = 0;
+    uint32_t empty_samples = 0; // kPipeSetTargets samples of draws without targets, 0 = unset
     VbBind vb[pipe::kMaxVertexBuffers];
     IbBind ib;
     EdgeBind edge;
@@ -499,10 +500,16 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
             return abi::kErrInval;
         const pipe::Mem m = tb.tex.mem;
         pc.tex_views |= (!ms && vt != v.tex.target) || first || n != depth || st.tex[s][u].samp.unnormalized;
-        if (b.fmt != PipeFmt::kNone && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
+        const bool stencil = b.fmt == PipeFmt::kS8Uint;
+        uint32_t fcaps = 0;
+        if (stencil && (!pipe::fmt_has_stencil(v.tex.fmt) || !pipe_fmt_caps(dev, PipeFmt::kS8Uint, fcaps)))
+            return abi::kErrInval;
+        if (stencil && !(fcaps & abi::kFmtCapTexture)) return abi::kErrNotImpl;
+        if (b.fmt != PipeFmt::kNone && !stencil && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
         tb.tex = v.tex;
         tb.tex.mem = m;
-        if (b.fmt != PipeFmt::kNone) tb.tex.fmt = b.fmt;
+        if (b.fmt != PipeFmt::kNone && !stencil) tb.tex.fmt = b.fmt;
+        tb.tex.stencil = stencil;
         tb.tex.target = vt, tb.tex.first_layer = first, tb.tex.layers = n;
         for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
@@ -562,9 +569,13 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     if (pc.zs_h != kPipeNone && !surface(dev, pid, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs))
         return abi::kErrInval;
     const uint32_t samples = pipe::target_samples(st);
-    for (uint32_t i = 0; i < st.ncolor; ++i)
+    bool bound = st.zs.valid();
+    for (uint32_t i = 0; i < st.ncolor; ++i) {
         if (st.color[i].valid() && st.color[i].samples != samples) return abi::kErrInval;
+        bound |= st.color[i].valid();
+    }
     if (st.zs.valid() && st.zs.samples != samples) return abi::kErrInval;
+    if (bound && pc.empty_samples && pc.empty_samples != samples) return abi::kErrInval;
     if (!draw) return 0;
 
     st.ff = pc.fixed ? &pc.ff : nullptr;
@@ -630,15 +641,21 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
 
 // Built-in values that take a feature of the driver
 bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
-    bool view = false, vertex = false;
-    for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport;
+    bool view = false, vertex = false, cull = false;
+    uint32_t clip_n = 0, cull_n = 0;
+    for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport, cull |= i.sem == shader::Sem::kCullDist;
     for (const shader::Io& i : m.outputs) {
         view |= i.sem == shader::Sem::kViewport;
         vertex |= m.stage == shader::Stage::kVertex && (i.sem == shader::Sem::kViewport || i.sem == shader::Sem::kLayer);
+        const uint32_t n = static_cast<uint32_t>(__builtin_popcount(i.mask & 0xfu));
+        if (i.sem == shader::Sem::kClipDist) clip_n += n;
+        if (i.sem == shader::Sem::kCullDist) cull = true, cull_n += n;
     }
-    if (!view && !vertex) return true;
+    if (!view && !vertex && !cull) return true;
     abi::PipeCaps c;
     pipe_caps(dev, c);
+    // cull distances share the 8 distances of the hardware with the clip distances
+    if (cull && (!(c.features2 & abi::kPipeFeat2CullDistance) || clip_n + cull_n > 8)) return false;
     return (!view || c.features2 & abi::kPipeFeat2MultiViewport) && (!vertex || c.features2 & abi::kPipeFeat2VertexLayer);
 }
 
@@ -1596,6 +1613,14 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
             pc.color_h[i] = arg(5 + 3 * i), pc.color_level[i] = arg(6 + 3 * i), pc.color_layer[i] = arg(7 + 3 * i);
         const bool views = need(5 + 4 * n);
         for (uint32_t i = 0; i < n; ++i) pc.color_fmt[i] = views ? static_cast<PipeFmt>(arg(5 + 3 * n + i)) : PipeFmt::kNone;
+        const uint32_t es = need(6 + 4 * n) ? arg(5 + 4 * n) : 0;
+        if (es) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if ((es & (es - 1)) || es > 16 || (es > 1 && !(caps.sample_counts & es))) return abi::kErrInval;
+            if (es > 1 && !(caps.features2 & abi::kPipeFeat2EmptySamples)) return abi::kErrNotImpl;
+        }
+        pc.empty_samples = es, st.empty_samples = es ? es : 1;
         st.dirty |= pipe::kDirtyTargets;
         return resolve(dev, pc, pid, false);
     }

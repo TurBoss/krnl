@@ -70,6 +70,7 @@ struct Info {
     bool per_sample;                               // FS: see per_sample(const Module&)
     bool color0_all;                               // FS: kColor 0 goes to every render target
     bool barrier;                                  // CS: has Barrier instructions
+    bool stores;                                   // writes global memory or images (stores, atomics)
     uint32_t local_size[3], shared_bytes;          // CS: workgroup size and shared memory
     GsPrim gs_in, gs_out;                          // GS: primitive types and vertex limit
     uint32_t gs_max_vertices, gs_invocations;

@@ -756,6 +756,7 @@ private:
     void alu(const Inst& in);
     void tex(const Inst& in);
     void mem(const Inst& in);
+    void ldg_tic(const Inst& in);
     void image(const Inst& in);
     Val img_unpack(const G80ImgFmt& f, const Val* raw, uint8_t m);
     Val img_pack(const G80ImgFmt& f, Val v, uint8_t m);
@@ -847,14 +848,17 @@ bool Isel::prepass() {
             p_.img_units |= 1u << in.unit;
         }
         if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
-            if (in.unit >= kG80CsBufs) return fail("storage buffer binding >= 14 (G80 has g[0..15], two are the driver's)");
+            if (!cs_ && in.op != Op::kLdG) return fail("storage buffer stores outside compute shaders");
+            if (!cs_ && in.unit >= kG80GfxSbufs) return fail("storage buffer binding >= 16 (buffer TIC slots 16..31)");
+            if (cs_ && in.unit >= kG80CsBufs) return fail("storage buffer binding >= 14 (G80 has g[0..15], two are the driver's)");
             p_.gmem_mask |= 1u << in.unit;
         }
         if (in.op == Op::kAtomS) p_.vram_shared = m_.shared_bytes;
         if (op_info(in.op).cls == OpClass::kTex) {
             const TexInfo t = tex_info(in.target);
             if (is_ms(in.target) && in.op != Op::kTxf && in.op != Op::kTxs) return fail("multisampled texture lookup other than TXF / TXS");
-            if (hw_unit(in.unit) >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
+            if (hw_unit(in.unit) >= 16 + kG80FetchUnits) return fail("unit binding >= 32");
+            if (hw_unit(in.unit) >= 16 && in.op != Op::kTxf && in.op != Op::kTxs) return fail("sampling through a binding without a sampler");
             if (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
             if ((in.op == Op::kTxb || in.op == Op::kTxl || (cs_ && in.op == Op::kTex)) && t.nc + t.array + t.shadow + 1 > 4)
@@ -1090,7 +1094,7 @@ void Isel::entry() {
     const uint32_t npos = nslot;
     auto is_flat = [&](const Io& io) {
         return io.interp == Interp::kFlat || (o_.flatshade && io.sem == Sem::kColor) || io.sem == Sem::kPrimitiveId ||
-               io.sem == Sem::kLayer;
+               io.sem == Sem::kLayer || io.sem == Sem::kViewport;
     };
     auto varying = [&](const Io& io) {
         switch (io.sem) {
@@ -1100,7 +1104,9 @@ void Isel::entry() {
         case Sem::kFog:
         case Sem::kPointCoord:
         case Sem::kPrimitiveId:
-        case Sem::kLayer: return true;
+        case Sem::kLayer:
+        case Sem::kViewport:
+        case Sem::kCullDist: return true;
         default: return false;
         }
     };
@@ -1119,7 +1125,7 @@ void Isel::entry() {
                 return;
             }
             uint8_t rd = in_read_[i];
-            if (io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer) rd &= 1;
+            if (io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer || io.sem == Sem::kViewport) rd &= 1;
             if (io.sem == Sem::kPointCoord) rd &= 3;
             if (io.sem == Sem::kPrimitiveId && rd) p_.builtin_en |= 0x100; // VP_GP_BUILTIN_ATTR_EN_PRIMITIVE_ID
             if (!rd || is_flat(io) != (pass == 1)) continue;
@@ -1538,6 +1544,7 @@ void Isel::tex(const Inst& in) {
     cnext_ = 0;
     const TexInfo t = tex_info(in.target);
     const uint8_t unit = hw_unit(in.unit);
+    const uint8_t tsc = unit < 16 ? unit : 0; // bindings 16 up: fetch TIC, TSC 0
     const bool sat = in.dst.sat && in.op != Op::kTxs; // as the IR interpreter: float_result()
     const uint8_t mask = in.dst.mask;
     const bool alias = aliases(in);
@@ -1568,6 +1575,7 @@ void Isel::tex(const Inst& in) {
         return tv;
     };
     auto texinst = [&](Insn bits, uint32_t tv, Pred p = Pred{}, bool offs = true) -> LInst& {
+        if (unit >= 16) bits = g80::with_tic(bits, static_cast<uint8_t>(kG80FetchTic + unit - 16));
         LInst& i = emit(with_pred(offs ? g80::tex_offsets(bits, in.offset) : bits, p), vr(tv), kZ, kZ, kZ, 1);
         i.partial = true; // arguments in, results out of the same tuple
         return i;
@@ -1586,7 +1594,7 @@ void Isel::tex(const Inst& in) {
         lod.neg = lod.abs = false;
         const uint8_t n = popcount4(mask);
         const uint32_t tv = tuple(&lod, 1, n);
-        texinst(g80::tex(0, kTexSize, unit, 1, mask, false), tv);
+        texinst(g80::tex(0, kTexSize, tsc, 1, mask, false), tv);
         if (!is_ms(in.target)) {
             finish([&](uint8_t k) { return vr(tv, k); }, mask);
             return;
@@ -1635,7 +1643,7 @@ void Isel::tex(const Inst& in) {
         if (t.array) a[n] = layer, a[n].neg = a[n].abs = false, ++n;
         a[n] = is_ms(in.target) ? kZ : src(in, 1, 0), a[n].neg = a[n].abs = false, ++n;
         const uint32_t tv = tuple(a, n, nres);
-        texinst(g80::tex(0, kTexFetch, unit, n, hwmask, false), tv);
+        texinst(g80::tex(0, kTexFetch, tsc, n, hwmask, false), tv);
         finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
         return;
     }
@@ -1697,7 +1705,7 @@ void Isel::tex(const Inst& in) {
             const uint8_t dims = t.cube ? 2 : t.nc, m = static_cast<uint8_t>((1u << dims) - 1);
             const Val z = kZ;
             const uint32_t tv = tuple(&z, 1, dims);
-            texinst(g80::tex(0, kTexSize, unit, 1, m, false), tv, Pred{}, false);
+            texinst(g80::tex(0, kTexSize, tsc, 1, m, false), tv, Pred{}, false);
             for (uint8_t k = 0; k < t.nc; ++k) {
                 const uint32_t f = vnew();
                 emit(cvt(0, 0, kF32S32, kRn), vr(f), vr(tv, k < dims ? k : 0));
@@ -1772,7 +1780,7 @@ void Isel::tex(const Inst& in) {
                 a[n++] = rv;
             }
             const uint32_t tv = tuple(a, n, nres);
-            texinst(g80::tex(0, kTexAuto, unit, n, hwmask, t.cube, true), tv);
+            texinst(g80::tex(0, kTexAuto, tsc, n, hwmask, t.cube, true), tv);
             quadpop();
             for (uint8_t k = 0; k < nres; ++k) {
                 LInst& mv = emit(mov(0, 0, static_cast<uint8_t>(1u << l)), vr(out[k]), vr(tv, k));
@@ -1797,7 +1805,7 @@ void Isel::tex(const Inst& in) {
         lb = vs_lod.k == kVReg ? vs_lod : cs_lod0 ? imm(0) : fmods(src(in, 1, 0));
         a[n++] = lb;
     }
-    const Insn ti = g80::tex(0, kind, unit, n, hwmask, t.cube);
+    const Insn ti = g80::tex(0, kind, tsc, n, hwmask, t.cube);
     if (kind == kTexAuto || lb.k != kVReg) { // uniform bias / lod
         const uint32_t tv = tuple(a, n, nres);
         texinst(ti, tv);
@@ -1929,6 +1937,33 @@ void Isel::cs_entry() {
     }
 }
 
+// Graphics storage buffer loads: dword s0.x / 4 + c is texel s0.x / 4 + c of the R32UI buffer TIC at slot
+// kG80SbufTic + unit; fetches past the texel count read 0 (verified on the G86)
+void Isel::ldg_tic(const Inst& in) {
+    const bool alias = aliases(in);
+    const Val a = reg(src(in, 0, 0), false), q = vr(vnew());
+    emit(shift_imm(0, rf(a), 2, true, false), q, a);
+    uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
+    for (uint8_t c = 0; c < 4 && !err_; ++c) {
+        if (!(in.dst.mask & (1u << c))) continue;
+        Val qc = q;
+        if (c) {
+            qc = vr(vnew());
+            emit(iadd_imm(0, 0, c), qc, q);
+        }
+        const uint32_t tv = L_.vreg(2); // x, lod 0; the texel returns in .x
+        mov_to(vr(tv, 0), qc);
+        mov_to(vr(tv, 1), kZ);
+        L_.code.back().partial = true;
+        const Insn bits = g80::with_tic(g80::tex(0, kTexFetch, 0, 2, 1, false), static_cast<uint8_t>(kG80SbufTic + in.unit));
+        emit(bits, vr(tv), kZ, kZ, kZ, 1).partial = true;
+        res[c] = res_vreg(in, c, alias);
+        mov_to(vr(res[c]), vr(tv, 0));
+    }
+    for (uint8_t c = 0; c < 4; ++c)
+        if (res[c] != kNoV) commit(in, c, res[c]);
+}
+
 // Pending global stores are flushed by loads from other addresses (Mesa nv50 handleMEMBAR)
 void Isel::gflush() {
     p_.flush_slot = true;
@@ -1943,6 +1978,7 @@ void Isel::gflush() {
 // outside the bound range read 0 and are dropped (the dword index avoids address wrap around)
 void Isel::mem(const Inst& in) {
     if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) return image(in);
+    if (!cs_) return ldg_tic(in);
     const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
     const bool st = in.op == Op::kStG || in.op == Op::kStS, atom = in.op == Op::kAtomG || in.op == Op::kAtomS;
     const bool vram = !g && p_.vram_shared;
@@ -2401,7 +2437,8 @@ const char* Isel::run() {
                 if ((io.sem == Sem::kPosition) != (pass == 0)) continue;
                 if (io.sem == Sem::kPosition && (io.index || slot)) return fail("more than one position output"), err_;
                 uint8_t wr = out_wr_[o];
-                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer)
+                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer ||
+                    io.sem == Sem::kViewport)
                     wr &= 1;
                 switch (io.sem) {
                 case Sem::kPosition: wr = 0xf; break;
@@ -2410,13 +2447,18 @@ const char* Isel::run() {
                     if (io.index >= 2) return fail("clip distance index >= 2"), err_;
                     p_.clip_mask |= static_cast<uint8_t>((wr & 0xf) << (4 * io.index));
                     break;
+                case Sem::kCullDist:
+                    if (io.index >= 2) return fail("cull distance index >= 2"), err_;
+                    p_.cull_mask |= static_cast<uint8_t>((wr & 0xf) << (4 * io.index));
+                    break;
                 case Sem::kGeneric:
                 case Sem::kColor:
                 case Sem::kBackColor:
                 case Sem::kTexCoord:
                 case Sem::kFog:
                 case Sem::kPrimitiveId:
-                case Sem::kLayer: break;
+                case Sem::kLayer:
+                case Sem::kViewport: break;
                 default: return fail("unsupported vertex output semantic"), err_;
                 }
                 out_wr_[o] &= wr;

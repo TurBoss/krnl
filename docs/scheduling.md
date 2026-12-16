@@ -31,6 +31,25 @@ again, a busy program kept the ones behind it from running for up to 20 seconds.
 `tasktest` checks that busy programs get equal shares beside one that wakes up with
 every tick, and that two programs answer each other quickly beside busy ones.
 
+## Waking idle CPUs
+
+A task that becomes ready goes to an idle CPU if there is one (`pick_idle_cpu()`).
+The CPU is chosen when the kernel lock is released: the task may be running by then.
+
+A program that answers or asks another one mostly waits next. Waking an idle CPU for
+the other one is useless then, and can start a state in which both wake each other on
+different CPUs with every message, at ten times the cost. So each task counts whether
+it waits soon after it has made another one ready (`Task::hands_over`). After two
+such waits its CPU keeps the next task for itself (`PerCpu::held`).
+
+The timer limits this guess: if the task still runs after 250 to 500 us, an idle CPU
+gets the held one. The task then has to wait 2 times before the next guess, and twice
+as often after each further wrong one, up to 128. Tasks that hand work to others and
+go on computing therefore lose next to nothing.
+
+The medians of `bench_ipc` in a KVM guest with 4 CPUs, 5 boots with 10 runs each:
+`pipe_pingpong` between 4.2 and 51 ms before, between 3.8 and 5.5 ms with it.
+
 ## Interrupts
 
 `on_irq()` marks the claims of the line as pending and wakes the drivers that wait

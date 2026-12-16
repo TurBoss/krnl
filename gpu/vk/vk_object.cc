@@ -555,12 +555,12 @@ template <class T> bool get_vec(const uint8_t*& p, const uint8_t* end, Vec<T>& v
 }
 
 struct ReflScalars {
-    uint32_t stage, push_constant_size, sizes_cbuf, clip_distances, flags, local_size[3], shared_bytes;
+    uint32_t stage, push_constant_size, sizes_cbuf, clip_distances, cull_distances, flags, local_size[3], shared_bytes;
 };
 
 // Reflection, then the IR wire format.
 bool stage_blob(const gpu::shader::SpirvReflection& r, const Vec<uint8_t>& wire, Vec<uint8_t>& o) {
-    const ReflScalars s{static_cast<uint32_t>(r.stage), r.push_constant_size, r.sizes_cbuf, r.clip_distances,
+    const ReflScalars s{static_cast<uint32_t>(r.stage), r.push_constant_size, r.sizes_cbuf, r.clip_distances, r.cull_distances,
                         (r.origin_upper_left ? 1u : 0u) | (r.pixel_center_integer ? 2u : 0u) | (r.early_fragment_tests ? 4u : 0u) |
                             (r.depth_replacing ? 8u : 0u) | (r.uses_discard ? 16u : 0u),
                         {r.local_size[0], r.local_size[1], r.local_size[2]}, r.shared_bytes};
@@ -576,7 +576,8 @@ bool stage_unblob(const uint8_t* p, uint32_t n, gpu::shader::Stage stage, gpu::s
     __builtin_memcpy(&s, p, sizeof(s)), p += sizeof(s);
     if (s.stage != static_cast<uint32_t>(stage) || s.sizes_cbuf > 0xffffu) return false;
     r.stage = stage, r.push_constant_size = s.push_constant_size, r.sizes_cbuf = static_cast<uint16_t>(s.sizes_cbuf);
-    r.clip_distances = s.clip_distances;
+    if (s.clip_distances + uint64_t{s.cull_distances} > 8) return false;
+    r.clip_distances = s.clip_distances, r.cull_distances = s.cull_distances;
     r.origin_upper_left = s.flags & 1, r.pixel_center_integer = s.flags & 2, r.early_fragment_tests = s.flags & 4;
     r.depth_replacing = s.flags & 8, r.uses_discard = s.flags & 16;
     for (uint32_t k = 0; k < 3; ++k) r.local_size[k] = s.local_size[k];
@@ -619,6 +620,7 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.dual_source = device->phys->inst->conn.pipe.features & abi::kPipeFeatDualSrc;
     opt.sample_shading = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2SampleShading;
     opt.multi_viewport = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2MultiViewport;
+    opt.cull_distance = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance;
     opt.vertex_layer = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2VertexLayer;
     opt.layered_inputs = device->phys->inst->conn.pipe.features & abi::kPipeFeatGeometry;
     const uint32_t gsb = device->phys->inst->conn.pipe.max_gfx_storage_bufs;
