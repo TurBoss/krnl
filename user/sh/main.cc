@@ -4017,69 +4017,60 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
     bool has_spare_ahci = false;
     bool has_bochs_bdf = false;
     bool has_vinput_bdf = false;
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (fd >= 0) {
-        scratch[0] = '\0';
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, kScratchLen, 0, 89);
-        rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = shm_id;
-        rd.offset = kScratchOff;
-        const int32_t n = usr::ring_call(ring, rd);
-        usr::close(ring, fd);
-        if (n > 0) {
-            ok = true;
-            const uint32_t ulen = (static_cast<uint32_t>(n) < kScratchLen) ? static_cast<uint32_t>(n) : kScratchLen;
-            scratch[ulen] = '\0';
-            if (!(scratch[0] == 'n' && scratch[1] == 'o' && scratch[2] == 'n' && scratch[3] == 'e')) {
-                auto h2 = [](const char* p) -> uint8_t {
-                    auto d = [](char c) -> uint8_t {
-                        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
-                        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
-                        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
-                        return 0;
-                    };
-                    return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
+    usr::Vec<char> rows;
+    if (usr::read_all(ring, "/dev/pci", rows) && rows.size() > 1) {
+        ok = true;
+        const char* const pci = rows.data();
+        const auto ulen = static_cast<uint32_t>(rows.size() - 1); // without the NUL
+        if (!(pci[0] == 'n' && pci[1] == 'o' && pci[2] == 'n' && pci[3] == 'e')) {
+            auto h2 = [](const char* p) -> uint8_t {
+                auto d = [](char c) -> uint8_t {
+                    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
+                    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
+                    return 0;
                 };
-                if (ulen >= 7 && scratch[2] == ':' && scratch[5] == '.') {
-                    for (size_t k = 0; k < 7; ++k) first_bdf_str[k] = scratch[k];
-                    first_bdf_str[7] = '\0';
-                    first_bdf = abi::pci_encode_bdf(h2(scratch), h2(scratch + 3),
-                                                    static_cast<uint8_t>(scratch[6] - '0'));
-                    has_first_bdf = true;
+                return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
+            };
+            if (ulen >= 7 && pci[2] == ':' && pci[5] == '.') {
+                for (size_t k = 0; k < 7; ++k) first_bdf_str[k] = pci[k];
+                first_bdf_str[7] = '\0';
+                first_bdf = abi::pci_encode_bdf(h2(pci), h2(pci + 3),
+                                                static_cast<uint8_t>(pci[6] - '0'));
+                has_first_bdf = true;
+            }
+            for (uint32_t i = 0; i < ulen; ++i) {
+                if (pci[i] == '\n') ++devs;
+            }
+            // Detect Intel e1000 (8086:100e) BDF for standalone isolated driver spawn test.
+            for (uint32_t i = 0; i + 17 <= ulen; ) {
+                uint32_t eol = i;
+                while (eol < ulen && pci[eol] != '\n') ++eol;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '8' && pci[i + 9] == '0' && pci[i + 10] == '8' &&
+                    pci[i + 11] == '6' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '0' && pci[i + 15] == '0' && pci[i + 16] == 'e') {
+                    has_spare_e1000 |= usr::pci_driver_is(pci + i, eol - i, "none");
                 }
-                for (uint32_t i = 0; i < ulen; ++i) {
-                    if (scratch[i] == '\n') ++devs;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '8' && pci[i + 9] == '0' && pci[i + 10] == '8' &&
+                    pci[i + 11] == '6' && pci[i + 12] == ':' && pci[i + 13] == '2' &&
+                    pci[i + 14] == '9' && pci[i + 15] == '2' && pci[i + 16] == '2') {
+                    has_spare_ahci |= usr::pci_driver_is(pci + i, eol - i, "none");
                 }
-                // Detect Intel e1000 (8086:100e) BDF for standalone isolated driver spawn test.
-                for (uint32_t i = 0; i + 17 <= ulen; ) {
-                    uint32_t eol = i;
-                    while (eol < ulen && scratch[eol] != '\n') ++eol;
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
-                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'e') {
-                        has_spare_e1000 |= usr::pci_driver_is(scratch + i, eol - i, "none");
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
-                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '2' &&
-                        scratch[i + 14] == '9' && scratch[i + 15] == '2' && scratch[i + 16] == '2') {
-                        has_spare_ahci |= usr::pci_driver_is(scratch + i, eol - i, "none");
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '1' && scratch[i + 9] == '2' && scratch[i + 10] == '3' &&
-                        scratch[i + 11] == '4' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '1' && scratch[i + 15] == '1' && scratch[i + 16] == '1') {
-                        has_bochs_bdf = true;
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '1' && scratch[i + 9] == 'a' && scratch[i + 10] == 'f' &&
-                        scratch[i + 11] == '4' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '0' && scratch[i + 15] == '5' && scratch[i + 16] == '2') {
-                        has_vinput_bdf = true;
-                    }
-                    i = (eol < ulen) ? (eol + 1) : ulen;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '1' && pci[i + 9] == '2' && pci[i + 10] == '3' &&
+                    pci[i + 11] == '4' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '1' && pci[i + 15] == '1' && pci[i + 16] == '1') {
+                    has_bochs_bdf = true;
                 }
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '1' && pci[i + 9] == 'a' && pci[i + 10] == 'f' &&
+                    pci[i + 11] == '4' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '0' && pci[i + 15] == '5' && pci[i + 16] == '2') {
+                    has_vinput_bdf = true;
+                }
+                i = (eol < ulen) ? (eol + 1) : ulen;
             }
         }
     }
