@@ -429,7 +429,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 
 ## Generic layers
 
-- No generic changes in gpu-srv, GL, VK or the kernel were needed. The driver plugs into `FbDev`, using the
+- The 2D commands (`kComposite`, `kText`, all pixel formats) are described in [gpu-2d.md](gpu-2d.md).
+- Bring-up needed no generic changes in gpu-srv, GL, VK or the kernel. The driver plugs into `FbDev`, using the
   `pci-bars` work (`kDevMap` op 3, BAR mapping, WC).
 - `gpu/drivers/common/mode.{h,cc}` and `dmt_data.h` (with `gen/dmtgen.cc`) are the vendor-neutral mode code
   shared with the NVIDIA display core (`gpu/drivers/nv-common/disp.cc`).
@@ -624,3 +625,7 @@ First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware 
     - then the depth formats Z16, Z24S8 and Z32F.
 
     On a GPU hang, record the HEAD/ACTHD/EIR/ESR dump of the RCS. There is no on-target batch dump yet.
+15. **2D:** run `2dsuite` (see [gpu-2d.md](gpu-2d.md)):
+    - `composition on the GPU` in the first line and `SUMMARY: ... 0 failed` in the last;
+    - few `commands on the CPU`: only `kBlitMono1bpp` into `kA8` has no hardware path here;
+    - then `2dsuite --bench`, and a full-screen scroll in `term`.
