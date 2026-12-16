@@ -640,47 +640,81 @@ struct Cg {
     struct DstPlan {
         Opd target[4]; // where the result of component c is written
         uint32_t ir[4]; // IR component vreg (kNone: scratch array)
-        bool deferred = false;
+        bool def[4] = {}; // component c through a temp, copied (or stored to the scratch array) by commit_dst
+        uint8_t order[4] = {0, 1, 2, 3}; // evaluation order of the components (kLater)
         Opd arr_off, arr_cond;
         uint32_t arr_imm = 0;
     };
     DstPlan dp;
 
-    // Hazard of writing the destination in place: kAll any source, kLater sources of later components (comp_first),
-    // kNone (all sources read before the first write)
+    // Hazard of writing a destination component in place: kAll any source, kLater sources of components evaluated
+    // later (comp_first ranges, dp.order), kNone (all sources read before the first write); only hazards defer
     enum class Haz : uint8_t { kAll, kLater, kNone };
     uint32_t comp_first[5] = {};
+    bool reads(uint8_t j, uint32_t r) const {
+        for (uint32_t i = comp_first[j]; i < comp_first[j + 1]; ++i)
+            if (src_regs[i] == r) return true;
+        return false;
+    }
+    // kLater: a component is evaluated after the other components reading its register, cycles defer the lowest
+    void order_dst(uint8_t mask) {
+        uint8_t left = mask, n = 0;
+        while (left) {
+            uint8_t pick = 4;
+            for (uint8_t c = 0; c < 4 && pick == 4; ++c) {
+                if (!((left >> c) & 1u)) continue;
+                bool read = false;
+                for (uint8_t j = 0; j < 4; ++j)
+                    read |= j != c && ((left >> j) & 1u) && reads(j, dp.ir[c]);
+                if (!read) pick = c;
+            }
+            if (pick == 4) pick = static_cast<uint8_t>(__builtin_ctz(left));
+            dp.order[n++] = pick;
+            left &= static_cast<uint8_t>(~(1u << pick));
+        }
+        for (uint8_t c = 0; c < 4; ++c)
+            if (!((mask >> c) & 1u)) dp.order[n++] = c;
+    }
     bool plan_dst(const S::Dst& d, Haz hz = Haz::kAll) {
         dp = DstPlan{};
         const ScrArray* a = d.file == S::File::kTemp ? arr_of(d.index) : nullptr;
         if (d.file != S::File::kTemp && d.file != S::File::kOutput) return false;
         if (d.rel != S::kNoRel && !a) return false;
         if (a) {
-            dp.deferred = true;
             dp.arr_off = array_offset(*a, d.index, d.rel, d.rel_comp, dp.arr_cond, dp.arr_imm);
         }
-        bool hazard = false;
         for (uint8_t c = 0; c < 4; ++c) {
             dp.ir[c] = kNone;
-            if (!((d.mask >> c) & 1u) || a) continue;
+            if (!((d.mask >> c) & 1u)) continue;
+            dp.def[c] = a != nullptr;
+            if (a) continue;
             dp.ir[c] = d.file == S::File::kTemp ? temp_reg(d.index, c) : io_reg(out_vr, d.index, c);
-            if (hz == Haz::kNone) continue;
-            for (uint32_t i = hz == Haz::kLater ? comp_first[c + 1] : 0; i < src_regs.size(); ++i)
-                hazard |= src_regs[i] == dp.ir[c];
         }
-        dp.deferred |= hazard;
+        if (hz == Haz::kLater && !a) order_dst(d.mask & 0xFu);
+        for (uint8_t k = 0; k < 4 && hz != Haz::kNone && !a; ++k) {
+            const uint8_t c = dp.order[k];
+            if (!((d.mask >> c) & 1u)) continue;
+            if (hz == Haz::kAll) {
+                for (uint32_t i = 0; i < src_regs.size(); ++i)
+                    dp.def[c] |= src_regs[i] == dp.ir[c];
+                continue;
+            }
+            for (uint8_t l = k + 1; l < 4; ++l)
+                dp.def[c] |= reads(dp.order[l], dp.ir[c]);
+            for (uint32_t i = comp_first[4]; i < src_regs.size(); ++i)
+                dp.def[c] |= src_regs[i] == dp.ir[c];
+        }
         for (uint8_t c = 0; c < 4; ++c) {
             if (!((d.mask >> c) & 1u)) continue;
-            if (!dp.deferred) dp.target[c] = R(dp.ir[c]);
+            if (!dp.def[c]) dp.target[c] = R(dp.ir[c]);
             else dp.target[c] = (dp.ir[c] != kNone && regs[dp.ir[c]].rc == Rc::kS) ? ts() : tv();
         }
         return true;
     }
     // Writes the deferred results: copies, or stores to the scratch array (out-of-range lanes hit the dummy slot)
     void commit_dst(const S::Dst& d) {
-        if (!dp.deferred) return;
         for (uint8_t c = 0; c < 4; ++c) {
-            if (!((d.mask >> c) & 1u)) continue;
+            if (!((d.mask >> c) & 1u) || !dp.def[c]) continue;
             if (dp.ir[c] != kNone) copy(R(dp.ir[c]), dp.target[c]);
             else scratch_access(true, vgpr(dp.target[c]), dp.arr_off, dp.arr_imm + c * 4u);
         }
@@ -1152,7 +1186,8 @@ bool Cg::emit_alu(const S::Inst& ins) {
         commit_dst(d);
         return ok;
     }
-    for (uint8_t c = 0; c < 4; ++c) {
+    for (uint8_t k = 0; k < 4; ++k) {
+        const uint8_t c = dp.order[k];
         if (!((d.mask >> c) & 1u)) continue;
         const Opd D = dp.target[c];
         const Opd a = op[c][0], b = op[c][1], e = op[c][2];
@@ -2985,14 +3020,15 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 for (uint8_t c = 1; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), H(kInl0));
                 continue;
             }
+            // point coordinates: a parameter the SPI fills with the sprite's (s, t, 0, 1) (PT_SPRITE_TEX)
             if (in.sem == S::Sem::kGeneric || in.sem == S::Sem::kColor || in.sem == S::Sem::kTexCoord ||
-                in.sem == S::Sem::kFog) {
+                in.sem == S::Sem::kFog || in.sem == S::Sem::kPointCoord) {
                 if (param >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[param] = {in.sem, in.index, in.interp};
                 for (uint8_t c = 0; c < 4; ++c) {
                     MInst m;
                     m.k = Mk::kIntrp, m.d = R(g.io_reg(g.in_vr, i, c)), m.a = param, m.b = c;
-                    if (in.interp == S::Interp::kFlat) {
+                    if (in.interp == S::Interp::kFlat && in.sem != S::Sem::kPointCoord) {
                         m.op = 2, m.fl = kFEarly; // v_interp_mov_f32 P0
                         g.put(m);
                         continue;

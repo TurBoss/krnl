@@ -256,6 +256,14 @@ constexpr uint32_t  kCtxDbEqaa                  = 0x28804u;
 constexpr uint32_t  kCtxDbShaderControl         = 0x2880Cu;
 constexpr uint32_t  kCtxPaClVsOutCntl           = 0x2881Cu;
 constexpr uint32_t  kCtxPaScModeCntl0           = 0x28A48u;
+constexpr uint32_t  kCtxPaSuPointSize           = 0x28A00u;
+constexpr uint32_t  kCtxPaSuPointMinmax         = 0x28A04u;
+constexpr uint32_t  kCtxPaSuLineCntl            = 0x28A08u;
+constexpr uint32_t  kCtxPaScLineStipple         = 0x28A0Cu;
+constexpr uint32_t  kCtxSpiInterpControl0       = 0x286D4u;
+constexpr uint32_t  kCtxIaMultiVgtParam         = 0x28AA8u; // SI, VI
+constexpr uint32_t  kUcIaMultiVgtParam          = 0x30960u; // CIK
+constexpr float     kGcnMaxPointSize            = 2048.0f;  // point sizes and line widths (radeonsi)
 constexpr uint32_t  kCtxPaScModeCntl1           = 0x28A4Cu;
 constexpr uint32_t  kCtxVgtPrimitiveIdEn        = 0x28A84u;
 constexpr uint32_t  kCtxVgtShaderStagesEn       = 0x28B54u;
@@ -305,6 +313,10 @@ constexpr uint32_t  kVgtPrimLineStrip           = 3u;
 constexpr uint32_t  kVgtPrimTriList             = 4u;
 constexpr uint32_t  kVgtPrimTriFan              = 5u;
 constexpr uint32_t  kVgtPrimTriStrip            = 6u;
+constexpr uint32_t  kVgtPrimLineLoop            = 18u;
+constexpr uint32_t  kVgtPrimQuadList            = 19u;
+constexpr uint32_t  kVgtPrimQuadStrip           = 20u;
+constexpr uint32_t  kVgtPrimPolygon             = 21u;
 
 // GCN CB / Texture / Buffer Data Formats
 constexpr uint32_t  kGcnCbFmt8                  = 1u;
@@ -404,6 +416,7 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
     case gpu::pipe::PipeFmt::kZ16Unorm:       o.z_bpp = 2, o.db_fmt = kGcnDepthFmt16; break;
     case gpu::pipe::PipeFmt::kZ32Float:       o.z_bpp = 4, o.db_fmt = kGcnDepthFmt32F; break;
     case gpu::pipe::PipeFmt::kZ24UnormS8Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
+    case gpu::pipe::PipeFmt::kZ32FloatS8X24Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt32F, o.stencil = true; break;
     default: return false;
     }
     if (!width || !height || !levels || level >= levels || width > 16384u || height > 16384u || layer >= layers ||
@@ -440,7 +453,7 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
 }
 // Single-level BO (FbDev::pipe_zs_size) whose packed rows are pitch bytes
 inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch, GcnZsLayout& o) {
-    const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : 4u;
+    const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : fmt == gpu::pipe::PipeFmt::kZ32FloatS8X24Uint ? 8u : 4u;
     return gcn_zs_level(fmt, pitch / bpp > width ? pitch / bpp : width, height, 1u, 0u, o);
 }
 
