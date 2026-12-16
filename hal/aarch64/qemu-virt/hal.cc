@@ -733,8 +733,8 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
     *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
 }
 
-bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
-    if (target_cpu == 0 || !g_cpu.has(target_cpu)) return false;
+const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
+    if (target_cpu == 0 || !g_cpu.has(target_cpu)) return "unknown CPU";
     Cpu& c = g_cpu[target_cpu];
     c.entry = entry;
     // The new CPU reads the record's first line before its caches are on.
@@ -744,7 +744,7 @@ bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     register uint64_t x2 asm("x2") = reinterpret_cast<uint64_t>(&hal_secondary_start);
     register uint64_t x3 asm("x3") = reinterpret_cast<uint64_t>(&c);
     asm volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "memory");
-    return x0 == 0;
+    return x0 == 0 ? nullptr : "refused by PSCI CPU_ON";
 }
 
 void ipi_send(hal::CpuId target_cpu) {

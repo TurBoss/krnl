@@ -369,7 +369,7 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
 }
 
 hal::CpuId current_cpu_id() { return 0; }
-bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
+const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU platform"; }
 void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) {} }
 [[noreturn]] void cpu_idle() { halt(); }

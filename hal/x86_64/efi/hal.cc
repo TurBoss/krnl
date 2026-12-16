@@ -7,6 +7,8 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
+#include "../../common/report.h"
+#include "../../common/x86_stopwatch.h"
 #include "../../common/percpu.h"
 #include "../../common/rtc.h"
 #include "../../common/x86_lapic.h"
@@ -1260,8 +1262,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* cpu);
 
 void delay_us(uint32_t us) {
-    // Use I/O port 0x80 (~1us per write on PC/QEMU) for short INIT/SIPI delays.
-    for (uint32_t i = 0; i < us; ++i) io_wait();
+    hal::x86::Stopwatch watch(g_hpet);
+    while (watch.us() < us) asm volatile("pause");
 }
 
 // Resets all secondary CPUs into wait-for-SIPI at once, so the 10 ms INIT delay is spent only once.
@@ -1276,9 +1278,10 @@ void init_secondary_cpus() {
     delay_us(10000);
 }
 
-bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
-    if (target_cpu == 0 || !g_cpu.has(target_cpu) || !g_lapic.active() || !entry) return false;
-    if (!g_ap_pml4) return false;
+const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
+    if (target_cpu == 0 || !g_cpu.has(target_cpu) || !entry) return "unknown CPU";
+    if (!g_lapic.active()) return "no local APIC";
+    if (!g_ap_pml4) return "no page table memory below 4 GiB";
     Cpu& c = g_cpu[target_cpu];
 
     // Copy 16->32->64-bit AP trampoline to physical 0x8000 (SIPI vector 0x08).
@@ -1311,19 +1314,39 @@ bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     init_secondary_cpus();
     for (uint32_t attempt = 0; attempt < 2; ++attempt) {
         g_lapic.startup(c.hw_id, 0x08);
-        for (uint32_t us = 0; us < (attempt ? 1000000u : 1000u); us += 10) {
-            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return true;
-            delay_us(10);
+        hal::x86::Stopwatch watch(g_hpet);
+        while (watch.us() < (attempt ? 1000000u : 1000u)) {
+            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return nullptr;
+            asm volatile("pause");
         }
     }
     // Back to wait-for-SIPI, so a late start cannot read the next CPU's mailbox.
     g_lapic.init_assert(c.hw_id);
     g_lapic.init_deassert(c.hw_id);
-    return false;
+    return "no answer to the startup IPI";
 }
 
 void ipi_send(hal::CpuId target_cpu) {
     if (g_cpu.has(target_cpu)) g_lapic.ipi(g_cpu[target_cpu].hw_id, 0xF0);
+}
+
+bool g_rdmsr_fixup_ok = false;
+
+void boot_report(void (*put)(const char* s, size_t len)) {
+    hal::Report r{put};
+    if (g_acpi_lapic_addr != 0) {
+        r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi_lapic_addr).s(" ioapic=").x(g_ioapic_base);
+        r.s(" iso0=").u(g_irq_to_gsi[0]);
+        if (g_pcie_ecam_base != 0) {
+            r.s(" ecam=").x(g_pcie_ecam_base).s(" buses=").u(g_pcie_ecam_start_bus).s("..").u(g_pcie_ecam_end_bus);
+        }
+        if (g_hpet.active) r.s(" hpet_hz=").u(static_cast<uint32_t>(g_hpet.freq_hz));
+        r.s(g_lapic.x2apic() ? " x2apic=on" : " x2apic=off");
+        if (g_unreachable_cpus != 0) r.s(" unreachable_cpus=").u(g_unreachable_cpus);
+        r.s("\n");
+    }
+    r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
+    r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
 
 [[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
@@ -1927,52 +1950,10 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     init_cpu_records();
     init_ioapic();
 
-    if (g_acpi_lapic_addr != 0) {
-        auto put_s = [](const char* s) { while (*s) console_putc(*s++); };
-        auto put_u = [&](uint64_t v) {
-            char b[21]; int n = 0;
-            if (v == 0) { console_putc('0'); return; }
-            while (v > 0) { b[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
-            while (n > 0) console_putc(b[--n]);
-        };
-        auto put_x = [&](uint64_t v) {
-            put_s("0x");
-            char b[16]; int n = 0;
-            if (v == 0) { console_putc('0'); return; }
-            while (v > 0) {
-                uint8_t d = static_cast<uint8_t>(v & 0xFu);
-                b[n++] = (d < 10) ? static_cast<char>('0' + d) : static_cast<char>('a' + d - 10);
-                v >>= 4;
-            }
-            while (n > 0) console_putc(b[--n]);
-        };
-        put_s("[acpi] madt cpus="); put_u(g_cpu.count());
-        put_s(" lapic="); put_x(g_acpi_lapic_addr);
-        put_s(" ioapic="); put_x(g_ioapic_base);
-        put_s(" iso0="); put_u(g_irq_to_gsi[0]);
-        if (g_pcie_ecam_base != 0) {
-            put_s(" ecam="); put_x(g_pcie_ecam_base);
-            put_s(" buses="); put_u(g_pcie_ecam_start_bus); put_s(".."); put_u(g_pcie_ecam_end_bus);
-        }
-        if (g_hpet.active) {
-            put_s(" hpet_hz="); put_u(g_hpet.freq_hz);
-        }
-        put_s(g_lapic.x2apic() ? " x2apic=on" : " x2apic=off");
-        if (g_unreachable_cpus != 0) {
-            put_s(" unreachable_cpus="); put_u(g_unreachable_cpus);
-        }
-        put_s("\n");
-    }
-
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     hal::x86::sideband_init(pci_read32, pci_write32);
-    {
-        static constexpr char kOk[] = "[hal] rdmsr #GP fixup self-test OK\n";
-        static constexpr char kFail[] = "[hal] rdmsr #GP fixup self-test FAILED\n";
-        const bool ok = hal::x86::rdmsr_fault_selftest();
-        console_write(ok ? kOk : kFail, ok ? sizeof(kOk) - 1 : sizeof(kFail) - 1);
-    }
+    g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -2014,6 +1995,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .pci_route_irq = pci_route_irq,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = hal::x86::cpu_topology_op,
+        .boot_report = boot_report,
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
         .sideband_read = hal::x86::sideband_read_op,
         .pci_host_info = hal::x86::pci_host_info_op,

@@ -722,8 +722,8 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
     *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
 }
 
-bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId cpu_id)) {
-    if (target_cpu == 0 || !g_cpu.has(target_cpu)) return false;
+const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId cpu_id)) {
+    if (target_cpu == 0 || !g_cpu.has(target_cpu)) return "unknown CPU";
     Cpu& c = g_cpu[target_cpu];
     c.entry = entry;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -733,7 +733,7 @@ bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId cpu_id)) {
     register uintptr_t a6 asm("a6") = 0;
     register uintptr_t a7 asm("a7") = 0x48534D;
     asm volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a2), "r"(a6), "r"(a7) : "memory");
-    return a0 == 0;
+    return a0 == 0 ? nullptr : "refused by SBI hart_start";
 }
 
 void ipi_send(hal::CpuId target_cpu) {

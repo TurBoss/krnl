@@ -374,7 +374,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 hal::CpuId current_cpu_id() { return 0; }
-bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
+const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU platform"; }
 void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) {} }
 [[noreturn]] void cpu_idle() { halt(); }
