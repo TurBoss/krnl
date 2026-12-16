@@ -264,6 +264,7 @@ USER_ELFS := \
 	$(USER_DIR)/filetest.elf \
 	$(USER_DIR)/threadtest.elf \
 	$(USER_DIR)/debugtest.elf \
+	$(USER_DIR)/polltest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso9660-srv.elf \
@@ -888,6 +889,11 @@ $(USER_DIR)/debugtest.elf: user/debugtest/main.cc user/libdbg/dbg.h user/common/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/debugtest/main.cc -o $(USER_DIR)/debugtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/debugtest.o $(DBG_LIB) $(LIBC_LIB) $(USER_LIB)
+
+$(USER_DIR)/polltest.elf: user/polltest/main.cc include/libc/pthread.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/polltest/main.cc -o $(USER_DIR)/polltest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/polltest.o $(LIBC_LIB)
 
 $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

@@ -1,0 +1,44 @@
+# Waiting for files: kPoll, kReady, kFileStatus
+
+`include/abi/ring.h` has the exact fields of the operations below.
+
+## Programs
+
+- **`kPoll`** takes an array of `PollFd` and a time in milliseconds. 0 only looks, `kPollForever` has no limit.
+  The task blocks until an event is true. The result is the number of descriptors with events, 0 after the time.
+  `kErrIntr` means that a signal handler ran meanwhile. Like other requests that wait, it stays at the head of the
+  ring until it is done, and `usr::ring_call` enters the kernel again for it.
+- `kPollHup` and `kPollNval` are reported whether asked for or not. A descriptor that another thread closes
+  during the wait gets `kPollNval`.
+- A pipe has `kPollOut` when `PIPE_BUF` (4096) bytes fit. A write of up to that size is not split.
+- **`kFileStatus`** reads the open mode and sets `kStatusNonBlock`. The flag belongs to the open file, so copies
+  made by `kDup2`, fork and spawn share it. Reads and writes that would wait then give `kErrWouldBlock`.
+  `kSqeFlagNonBlock` does the same for one request.
+- libc builds `poll`, `select`, `fcntl`, `O_NONBLOCK` and `MSG_DONTWAIT` on these.
+
+## Services
+
+The kernel knows the state of pipes. For the files of a service it has to be told:
+
+1. The service passes `kServePoll` to `kServe`. Without it, its files are always ready, as before.
+2. The first poll of an open file sends the service one message with the operation `kPoll`.
+3. The service answers at once with `kReady` and the events that are true now, and again on **every** change until
+   the file is closed. It has to do so before it replies to the request that made the change.
+4. From then on polls use the last events and send no messages.
+
+`usr::ReadyFiles` (`user/common/ready_files.h`) keeps the polled files of a service and sends only changes.
+Messages to such a service can carry `kIpcFlagNonBlock` in the upper half of `reserved`, so `usr::msg_endpoint()`
+has to be used for the endpoint. Such a request is answered at once, with `kErrWouldBlock` if it would have to wait.
+
+The terminals (`/dev/cons`, `/dev/tty*`, `/dev/pts`) and `/net` do this. Keyboards and mice are read from the
+hardware only on request, so their files are always ready.
+
+## Limits
+
+- There is no `kPollErr`. An error of a socket shows as readable and writable with `kPollHup`.
+- The kernel has no close-on-exec flag: `F_SETFD` with `FD_CLOEXEC` fails with `EINVAL`.
+- `F_SETFL` changes only `O_NONBLOCK`.
+
+## Test
+
+`polltest` (`waittest` in the shell) runs in the boot test. It ends with the time of a round trip through pipes and TCP.
