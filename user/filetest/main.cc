@@ -146,10 +146,28 @@ void large() {
     check(set && got && strcmp(got, value) == 0 && had_path == (getenv("PATH") != nullptr), "long environment", got ? static_cast<int>(strlen(got)) : -1);
 }
 
-void exclusive(const char* dir) {
+void environment() {
+    constexpr char kValue[] = " two  words\tand\na = more ";
+    const auto is = [](const char* name, const char* want) {
+        const char* v = getenv(name);
+        return v && want ? strcmp(v, want) == 0 : !v && !want;
+    };
+    check(setenv("SPACES", kValue, 0) == 0 && is("SPACES", kValue), "value with spaces", errno);
+    check(setenv("SPACES", "x", 0) == 0 && is("SPACES", kValue), "setenv without overwriting", errno);
+    check(setenv("SPACE", "", 1) == 0 && is("SPACE", "") && is("SPACES", kValue), "empty value", errno);
+    check(setenv("SPACES", "y z", 1) == 0 && is("SPACES", "y z"), "setenv of a new value", errno);
+    check(unsetenv("SPACES") == 0 && is("SPACES", nullptr) && is("SPACE", "") && unsetenv("SPACES") == 0, "unsetenv", errno);
+    check(fails(setenv("", "x", 1), EINVAL) && fails(setenv("A=B", "x", 1), EINVAL) && fails(unsetenv("A=B"), EINVAL), "name of no variable", errno);
+    unsetenv("SPACE");
+}
+
+void creation(const char* dir) {
     char path[64];
     snprintf(path, sizeof(path), "%s/filetest.new", dir);
     unlink(path);
+    struct stat none = {};
+    check(fails(open(path, O_WRONLY), ENOENT) && fails(open(path, O_RDWR | O_TRUNC | O_APPEND), ENOENT) &&
+          fails(stat(path, &none), ENOENT), "open of no file without O_CREAT", errno);
     const int first = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     check(first >= 0 && write(first, "x", 1) == 1 && close(first) == 0, "O_EXCL of a new file", first);
     errno = 0;
@@ -218,7 +236,7 @@ int long_arguments(int argc, char** argv) {
         if (strcmp(argv[i], want) != 0) return 1;
     }
     const char *env = getenv("LONG"), *last = getenv("LAST");
-    return argc != kArgs ? 2 : !env || strlen(env) != 2000 ? 3 : !last || strcmp(last, "1") != 0 ? 4 : getenv("PATH") ? 5 : 0;
+    return argc != kArgs ? 2 : !env || strlen(env) != 2000 ? 3 : !last || strcmp(last, " 1  2 ") != 0 ? 4 : getenv("PATH") ? 5 : 0;
 }
 
 void arguments() {
@@ -227,7 +245,7 @@ void arguments() {
     for (int i = 2; i < kArgs; ++i) (void)argument(i, text[i]), argv[i] = text[i];
     argv[0] = strcpy(text[0], "filetest"), argv[1] = strcpy(text[1], "--arguments");
     memset(env + 5, 'e', 2000);
-    char* const envp[] = {env, const_cast<char*>("LAST=1"), nullptr};
+    char* const envp[] = {env, const_cast<char*>("LAST= 1  2 "), nullptr};
     const pid_t pid = fork();
     if (pid == 0) {
         execve(kProgram, argv, envp);
@@ -391,8 +409,9 @@ extern "C" int main(int argc, char** argv) {
     pipes(np);
     sockets(4);
     large();
-    exclusive("/fs");
-    if (access("/ext2/tmp", F_OK) == 0) exclusive("/ext2/tmp");
+    environment();
+    creation("/fs");
+    if (access("/ext2/tmp", F_OK) == 0) creation("/ext2/tmp");
     short_write();
     close_on_exec();
     arguments();

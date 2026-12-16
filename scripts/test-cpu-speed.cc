@@ -493,9 +493,12 @@ static void test_load() {
         CHECK(changes == 0 && speed > work);
     }
     std::string seen;
-    const std::string text = "state0 C1 latency_us=1\ncpu0 busy_us=12 idle_us=34 wake=5 C1=1/2ms\ncpu11 busy_us=5000000000 idle_us=0 wake=1\ncpu2 wake=3\n";
-    each_cpu_time(text.data(), text.data() + text.size(), [&](uint32_t c, uint64_t b, uint64_t i) { seen += std::to_string(c) + ":" + std::to_string(b) + "/" + std::to_string(i) + " "; });
-    CHECK(seen == "0:12/34 11:5000000000/0 ");
+    const std::string text = "state0 C1 latency_us=1\ncpu0 busy_us=12 idle_us=34 brief_us=7 wake=5 C1=1/2ms\ncpu11 busy_us=5000000000 idle_us=0 wake=1\ncpu2 wake=3\n";
+    each_cpu_time(text.data(), text.data() + text.size(), [&](uint32_t c, uint64_t b, uint64_t i, uint64_t w) {
+        seen += std::to_string(c) + ":" + std::to_string(b) + "/" + std::to_string(i) + "/" + std::to_string(w) + " ";
+    });
+    CHECK(seen == "0:12/34/7 11:5000000000/0/0 ");
+    CHECK(waiting(7, kPerformance) == 7 && waiting(7, kBalanced) == 7 && waiting(7, kPowerSave) == 0);
 }
 
 // --- All of it, with four CPUs ---
@@ -534,7 +537,7 @@ struct Machine4 {
     acpi::Fadt fadt;
     CpuFacts facts{CpuFacts::Vendor::kIntel, 6, 23, 10, true, false, false, true, true};
     usr::Vec<char> pcct;
-    uint64_t busy[4]{}, idle[4]{};
+    uint64_t busy[4]{}, idle[4]{}, brief[4]{};
 
     Machine4() {
         objects.clear(), calls.clear(), turbo_percent = 0;
@@ -559,7 +562,7 @@ struct Machine4 {
     Method load(uint8_t preference = kBalanced) { return control.load(processors, pcct, fadt, facts, preference); }
     usr::Vec<char> times() {
         std::string t;
-        for (uint32_t i = 0; i < 4; ++i) t += "cpu" + std::to_string(i) + " busy_us=" + std::to_string(busy[i]) + " idle_us=" + std::to_string(idle[i]) + " wake=1\n";
+        for (uint32_t i = 0; i < 4; ++i) t += "cpu" + std::to_string(i) + " busy_us=" + std::to_string(busy[i]) + " idle_us=" + std::to_string(idle[i]) + " brief_us=" + std::to_string(brief[i]) + " wake=1\n";
         usr::Vec<char> v;
         v.append(t.data(), t.size());
         return v;
@@ -581,11 +584,40 @@ struct Machine4 {
     }
 };
 
+// CPU a is busy for `load` percent of the interval and sleeps briefly for the rest.
+static void exchange(Machine4& t, uint32_t a, uint32_t load) {
+    t.brief[a] += (100 - load) * 300;
+    uint32_t l[4]{};
+    l[a] = load;
+    t.step(l[0], l[1], l[2], l[3]);
+}
+
 static const std::vector<StateRow> kRows = {{3000, 10, 0x11, 0}, {2000, 10, 0x22, 0}, {1000, 10, 0x33, 0}};
 static const Register kPort{1, 8, 0, 0, 0x80}, kMsr{0x7F, 64, 0, 0, 0};
 
 static void test_control() {
     using Need = FirmwarePerf::Need;
+    for (const uint8_t preference : {kBalanced, kPowerSave}) { // an exchange with another CPU
+        Machine4 t;
+        t.pss(kPort, kRows);
+        CHECK(t.load(preference) == Method::kPss);
+        t.control.begin(t.times());
+        t.step(0, 0, 0, 0);
+        exchange(t, 0, 40), exchange(t, 0, 40);
+        CHECK(t.speeds() == (preference == kBalanced ? "3000 3000 1000 1000 " : "1000 1000 1000 1000 "));
+        t.step(40, 0, 0, 0), t.step(40, 0, 0, 0), t.step(40, 0, 0, 0);
+        CHECK(t.speeds() == (preference == kBalanced ? "2000 2000 1000 1000 " : "1000 1000 1000 1000 "));
+    }
+    { // a second object for each CPU
+        Machine4 t;
+        t.pss(kPort, kRows, false);
+        const size_t n = t.processors.list.size();
+        for (size_t i = 0; i < n; ++i) t.processors.list.push(power::Processor(t.processors.list[i]));
+        CHECK(t.load() == Method::kPss && t.control.cpus() == 4);
+        t.control.begin(t.times());
+        t.step(0, 0, 0, 0), t.step(100, 0, 0, 100);
+        CHECK(t.speeds() == "3000 1000 1000 3000 " && t.ports() == "17 51 51 17 ");
+    }
     {
         Machine4 t;
         t.pss(kPort, kRows);
