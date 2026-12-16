@@ -199,6 +199,13 @@ What differs from Gen7.5:
     such writes are dropped, with absolute addresses they hit other memory; the machine stopped in a run that did that.
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
+  The shader compiler builds such threads (`eu/compute60.cc`, payload in `eu/cg.h`), the driver does not start them yet. So far
+  they ran on the simulator of the host test only. What they rely on beyond the probe:
+  - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
+    read whose answer is waited for, before each barrier and at the end of the thread.
+  - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
+  - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
+
   Open: indirect dispatch, the group of 60 after a reset at the start, push constants by `MEDIA_CURBE_LOAD`.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
@@ -207,7 +214,7 @@ What differs from Gen7.5:
 - `gl_PrimitiveID` without a geometry shader counts the triangles of quads and polygons (`HwCaps::polygon_ids`). Behind the
   program for stream output it is 0 for triangles, so that program writes the ids itself.
 
-Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit 9c6176a0, the others with the geometry shader invocations:
+Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b, the others with the geometry shader invocations:
 
 | Test | Result |
 |---|---|
@@ -215,12 +222,20 @@ Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit 9c6176a0
 | `gltest` | 30 pass |
 | `glsuite` | 96 pass |
 | `vksuite` | 1166 checks, 0 failures, no draw in software, 59 dispatches in software |
-| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1744 pass, 348 skip, 4 warn, 6 fail |
+| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
 
-The failures: `arb_framebuffer_object-blit-scaled-linear` compares the filter with a float calculation and allows less than its
-steps of 1/64. `arb_texture_multisample-large-float-texture` (4 variants): RGBA32F has too many bits to multisample here, the
-array variants need more memory than the pool has, and so does `--fp16`: the test drops the `GL_OUT_OF_MEMORY` it gets.
-`gl-3.3/fb-null-attachment` wants a window of 1920×1080.
+The failures, from the logs of that run unless stated:
+
+- `arb_framebuffer_object-blit-scaled-linear`: up to 4/255 away from a filter calculated in the shader. The filter steps of 1/64
+  were measured with a program of their own (see above). Volumes 1, 2 and 4 of the PRM give no precision, Mesa gives 8 bits for
+  Gfx7 and 8 (`anv_device.c` of hasvk) and nothing for Gfx6. That the steps are the cause here is inferred.
+- `arb_texture_multisample-large-float-texture`: RGBA32F cannot be created with samples, it has too many bits to multisample
+  here. Both `--array` variants report `GL_OUT_OF_MEMORY`. `--fp16` alone reads zeros and reports no error. Inferred from its
+  source: it runs out of memory as well, and `create_float4_tex()` takes the error.
+- `gl-3.3/fb-null-attachment` wants a window of 1920×1080 and fails at x = 1366, the width of the screen.
+
+Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
+`blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
 
 ## Testing without a reboot
 
