@@ -105,6 +105,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     clocks_init(d);
     d.power.clock_saving = d.snb(); // not tested on Haswell yet
     rc6_enable(d, d.snb());
+    if (d.snb()) clock_floor(d, true);
     add(d, chip->name);
     add(d, " pool ");
     add(d, d.vram_bytes >> 20);

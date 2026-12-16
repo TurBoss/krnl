@@ -51,6 +51,9 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   timestamp runs on in RC6 on Sandy Bridge.
 - `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
   and `set rc6 0` turn both off. They start off on Haswell until they have been tested there.
+- Up to Gen7 the ring to the cache and the memory runs at the clock of the CPUs, which is low while they wait for the GT.
+  `clock_floor` tells the power controller the lowest CPU clock for each GT clock. A 1024x768 clear on the MacBook Air
+  went from 1.40 to 1.29 ms on the GPU. `set clock_floor 0` turns it off; it starts off on Haswell, too.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)

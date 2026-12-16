@@ -29,6 +29,8 @@ inline constexpr uint32_t kMaxIdle = 0x54; // of each engine
 inline constexpr uint32_t kRc6Time = 0x138108;
 inline constexpr uint32_t kPcode = 0x138124, kPcodeData = 0x138128, kPcodeData1 = 0x13812c, kPcodeReady = 1u << 31;
 inline constexpr uint32_t kPcodeWriteRc6Vids = 4, kPcodeReadRc6Vids = 5;
+inline constexpr uint32_t kPcodeWriteClockFloor = 8; // lowest CPU and ring clock for a GT clock
+inline constexpr uint32_t kDramClock = 0x145e04;
 
 // Fences that show a tiled surface linear in the aperture, 8 bytes each
 inline constexpr uint32_t kFenceLo = 0x100000, kFenceHi = 0x100004, kFenceValid = 1, kFenceTileY = 2;

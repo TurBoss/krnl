@@ -139,6 +139,7 @@ bool forcewake_init(Device& d);
 void gt_stop(Device& d); // after the engines: the GT sleeps until the next access
 void clocks_init(Device& d);
 void rc6_enable(Device& d, bool on);
+void clock_floor(Device& d, bool on);
 void clock_request(Device& d, uint32_t steps);
 void power_hook(Device& d);
 

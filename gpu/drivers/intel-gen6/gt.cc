@@ -5,6 +5,8 @@
 #include "gen6.h"
 #include "regs.h"
 
+#include "core/i2c.h"
+
 namespace fb::gen6 {
 
 namespace {
@@ -48,6 +50,7 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
         return true;
     }
     if (is("rc6")) return rc6_enable(d, value != 0), true;
+    if (is("clock_floor")) return clock_floor(d, value != 0), true;
     return false;
 }
 
@@ -164,6 +167,26 @@ void rc6_enable(Device& d, bool on) {
     if (d.snb()) rc6_voltage(d);
     d.wr(reg::kRcControl, reg::kRcHwEnable | reg::kRcEventMode | reg::kRcRc6);
     d.power.rc6 = true;
+}
+
+// A CPU that waits for the GT runs slowly, and with it the ring to the memory: gen6_update_ring_freq() of i915.
+void clock_floor(Device& d, bool on) {
+    constexpr uint32_t kMhz = 100, kLeastCpu = 8, kFastGt = 750 / kStepMhz, kCpuDropMhz = 90;
+    const uint32_t cpu_mhz = i2c::counter_khz() / 1000;
+    if (!d.power.rp0 || (!cpu_mhz && !d.hsw())) return;
+    const uint32_t dram = (d.rd(reg::kDramClock) & 0xf) * 8 / 3; // in steps of 100 MHz, from 266 MHz
+    for (uint32_t gt = d.power.rpn; gt <= d.power.rp0; ++gt) {
+        uint32_t cpu = 0, ring = 0;
+        if (on && d.hsw()) {
+            ring = gt * 5 / 4 > dram ? gt * 5 / 4 : dram;
+        } else if (on) {
+            const uint32_t drop = (d.power.rp0 - gt) * kCpuDropMhz;
+            cpu = gt < kFastGt || cpu_mhz < drop + kLeastCpu * kMhz ? kLeastCpu : (cpu_mhz - drop + kMhz / 2) / kMhz;
+        }
+        uint32_t entry = ring << 16 | cpu << 8 | gt;
+        if (!pcode(d, reg::kPcodeWriteClockFloor, entry)) return d.log("gt: no lowest CPU clock for GT clock ", gt);
+    }
+    if (on) d.log("gt: lowest CPU clock set for a CPU of MHz ", cpu_mhz);
 }
 
 void gt_stop(Device& d) {
