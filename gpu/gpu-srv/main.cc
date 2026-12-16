@@ -6,6 +6,7 @@
 #include "abi/drm.h"
 #include "common/lru_cache.h"
 #include "common/ring_client.h"
+#include "common/stop.h"
 #include "core/i2c.h"
 #include "core/util/range_heap.h"
 #include "core/util/sw_2d.h"
@@ -2123,6 +2124,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
     constexpr uint32_t kRestMs = 50; // longer than a frame
+    if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
     abi::IpcMsg msg{};
     for (bool awake = true;;) {
         // unfinished command streams and new requests take turns
@@ -2131,7 +2133,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
         else if (awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = kRestMs;
+        usr::stop_ends_wait(recv);
         const int32_t r = usr::ipc_recv(ring, recv);
+        if (usr::stop_requested()) {
+            dev->hw_stop(dev);
+            cons_log(ring, "stopped", nullptr, nullptr, 0, "");
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
+        }
         if (!busy && awake && r == abi::kErrAgain) awake = !dev->hw_rest(dev); // wakes an idle CPU once after the last request
         if (r <= 0) continue;
         awake = true;
