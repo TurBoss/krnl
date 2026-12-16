@@ -292,6 +292,8 @@ else
 fi
 
 echo "Building ${#GL_C_TESTS[@]} GL C tests (PIGLIT_SUITE=$PIGLIT_SUITE, JOBS=$JOBS)..."
+# Binary name and source of each test, for mapping piglit's command lines onto the binaries
+for entry in "${GL_C_TESTS[@]}"; do printf '%s\t%s\n' "${entry%%:*}" "${entry#*:}"; done > "$OUT_DIR/tests.tsv"
 running=0
 for entry in "${GL_C_TESTS[@]}"; do
     name="${entry%%:*}"
