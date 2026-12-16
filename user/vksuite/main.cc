@@ -1095,6 +1095,120 @@ void test_image_views() {
     free_image(arr);
 }
 
+// Stripes squeezed 16:1 along their length: grey from the mipmaps, distinct with anisotropic filtering
+void test_anisotropy() {
+    g_test = "anisotropic-filter";
+    const float most = C.props.limits.maxSamplerAnisotropy;
+    if (!C.features.samplerAnisotropy) return void(check(most == 1.0f, "limit without the feature"));
+    if (!check(most >= 16.0f, "limit of at least 16")) return; // required of implementations with the feature
+    constexpr uint32_t kH = H * 16, kLevels = 10;
+    Img tex;
+    tex.fmt = kColorFmt, tex.w = W, tex.h = kH;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D, ci.format = kColorFmt, ci.extent = {W, kH, 1}, ci.mipLevels = kLevels, ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!check_vk(vkCreateImage(C.dev, &ci, nullptr, &tex.img), "vkCreateImage with mipmaps")) return;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(C.dev, tex.img, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size, mai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    vkAllocateMemory(C.dev, &mai, nullptr, &tex.mem);
+    vkBindImageMemory(C.dev, tex.img, tex.mem, 0);
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = tex.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = kColorFmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kLevels, 0, 1};
+    check_vk(vkCreateImageView(C.dev, &vi, nullptr, &tex.view), "view with mipmaps");
+    Buf st = make_buffer(W * kH * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    for (uint32_t i = 0; i < W * kH; ++i) memset(static_cast<uint8_t*>(st.map) + i * 4, (i & 2) ? 255 : 0, 4);
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = tex.img, b.subresourceRange = vi.subresourceRange;
+    begin();
+    vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkBufferImageCopy c{};
+    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, c.imageExtent = {W, kH, 1};
+    vkCmdCopyBufferToImage(C.cmd, st.buf, tex.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    const VkClearColorValue grey{{0.5f, 0.5f, 0.5f, 1.0f}};
+    const VkImageSubresourceRange small{VK_IMAGE_ASPECT_COLOR_BIT, 1, kLevels - 1, 0, 1};
+    vkCmdClearColorImage(C.cmd, tex.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &grey, 1, &small);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    submit();
+    free_buffer(st);
+
+    const VkDescriptorSetLayoutBinding lb{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 1, lci.pBindings = &lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.tex_vs, pd.fs = G.tex_fs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
+    VkPipeline p = make_pipeline(pd);
+    const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+    int spread[2]{};
+    for (int k = 0; k < 2; ++k) {
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR, sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxLod = VK_LOD_CLAMP_NONE, sci.anisotropyEnable = k ? VK_TRUE : VK_FALSE, sci.maxAnisotropy = most;
+        VkSampler smp = VK_NULL_HANDLE;
+        check_vk(vkCreateSampler(C.dev, &sci, nullptr, &smp), "vkCreateSampler");
+        const VkDescriptorImageInfo ii{smp, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set, w.dstBinding = 1, w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+        memcpy(G.vb.map, pos, sizeof(pos));
+        begin();
+        const VkClearValue cc = clear_color(0, 0, 0, 0);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        bind_vb();
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        int lo = 255, hi = 0;
+        for (uint32_t x = 0; x < W; ++x) {
+            const int v = px[H / 2 * W + x].r;
+            lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+        }
+        spread[k] = hi - lo;
+        vkDestroySampler(C.dev, smp, nullptr);
+    }
+    if (!check(spread[0] < 16 && spread[1] > 160, "stripes")) printf("  contrast %d without, %d with the filter\n", spread[0], spread[1]);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    free_image(tex);
+}
+
 // 1x1 texture of `fmt` holding `bytes`, ready for sampling.
 Img make_texel(VkFormat fmt, const void* bytes, uint32_t n, VkImageCreateFlags flags = 0) {
     Img t = make_image(fmt, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TILING_OPTIMAL, flags);
@@ -3379,6 +3493,67 @@ void test_compute_packed_formats() {
     free_cs(c);
 }
 
+void test_compute_gather() {
+    g_test = "compute-gather";
+    if (!g_compute || !C.features.shaderStorageImageExtendedFormats) return;
+    constexpr uint32_t kOut = 10;
+    const VkDescriptorType t[5] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    CsPipe c = make_cs(kSpv_gather_comp, sizeof(kSpv_gather_comp), t, 5, 4);
+    Buf b = make_buffer(W * H * kOut * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    memset(b.map, 0xee, b.size);
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler samp = VK_NULL_HANDLE;
+    vkCreateSampler(C.dev, &sci, nullptr, &samp);
+    Img img[2];
+    begin();
+    for (uint32_t k = 0; k < 2; ++k) {
+        img[k] = make_image(k ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R32G32_UINT, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        barrier(img[k], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        const VkDescriptorImageInfo ii{samp, img[k].view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = c.set, w.dstBinding = k, w.descriptorCount = 1, w.descriptorType = t[0], w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+        cs_image(c, 3 + k, img[k].view);
+    }
+    cs_buffer(c, 2, t[2], b, 0, VK_WHOLE_SIZE);
+    bind_cs(c);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pass);
+        vkCmdDispatch(C.cmd, W / 4, H / 4, 1);
+        cs_memory_barrier();
+    }
+    submit();
+    const char* const what[kOut] = {"uint r", "uint g", "uint b", "uint a", "uint fetch", "float r", "float g", "float b", "float a", "float fetch"};
+    for (uint32_t k = 0; k < kOut; ++k) {
+        uint32_t bad = W * H;
+        for (uint32_t i = W * H; i-- > 0;) {
+            const auto texel = [&](uint32_t dx, uint32_t dy, uint32_t ch) {
+                const uint32_t x = i % W + dx < W ? i % W + dx : W - 1, y = i / W + dy < H ? i / W + dy : H - 1;
+                if (k < 5) return ch == 0 ? x + 16 * y : ch == 1 ? 0x80000000u + x * y : ch - 2;
+                const float f = ch == 0 ? static_cast<float>(x + 16 * y) : ch == 1 ? -static_cast<float>(x * y) : static_cast<float>(ch - 2);
+                uint32_t u;
+                memcpy(&u, &f, 4);
+                return ch == 1 && !(x * y) ? 0u : u; // -int(0) converts to +0
+            };
+            const uint32_t ch = k % 5;
+            const uint32_t gathered[4] = {texel(0, 1, ch), texel(1, 1, ch), texel(1, 0, ch), texel(0, 0, ch)};
+            const uint32_t fetched[4] = {texel(0, 0, 0), texel(0, 0, 1), texel(0, 0, 2), texel(0, 0, 3)};
+            if (memcmp(b.map + (i * kOut + k) * 16, ch == 4 ? fetched : gathered, 16)) bad = i;
+        }
+        uint32_t got[4] = {};
+        if (bad < W * H) memcpy(got, b.map + (bad * kOut + k) * 16, 16);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: first wrong invocation %u, %08x %08x %08x %08x", what[k], bad, got[0], got[1], got[2], got[3]);
+        check(bad == W * H, msg);
+    }
+    vkDestroySampler(C.dev, samp, nullptr);
+    for (Img& i : img) free_image(i);
+    free_buffer(b);
+    free_cs(c);
+}
+
 void test_compute_scratch() {
     g_test = "compute-scratch";
     if (!g_compute) return;
@@ -3593,6 +3768,7 @@ bool init() {
     want.multiDrawIndirect = C.features.multiDrawIndirect;
     want.occlusionQueryPrecise = C.features.occlusionQueryPrecise;
     want.wideLines = C.features.wideLines;
+    want.samplerAnisotropy = C.features.samplerAnisotropy;
     want.alphaToOne = C.features.alphaToOne;
     want.geometryShader = C.features.geometryShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
@@ -3660,6 +3836,7 @@ extern "C" int main() { // krnl libc entry
         test_ubo_dynamic();
         test_texture();
         test_image_views();
+        test_anisotropy();
         test_formats();
         test_texel_buffer();
         test_varyings();
@@ -3691,6 +3868,7 @@ extern "C" int main() { // krnl libc entry
         test_compute_exchange();
         test_compute_formats();
         test_compute_packed_formats();
+        test_compute_gather();
         test_compute_scratch();
         test_compute_graphics();
         shutdown();

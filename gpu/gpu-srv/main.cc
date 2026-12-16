@@ -1450,6 +1450,21 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     return bytes && bytes <= kMaxBoBytes;
 }
 
+enum class BoHome : uint8_t { kVram, kSystem, kShm }; // VRAM falls back to system memory, kShm is one page the client maps
+
+// Pipe BOs and 2D surfaces live in VRAM only for a driver that executes pipe draws; the software tier reads system memory.
+constexpr BoHome bo_home(uint32_t flags, bool pipe_driver, bool host_2d) {
+    if (flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) return BoHome::kVram;
+    const bool pipe_bo = flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture);
+    const bool surface_2d = !pipe_bo && (flags & abi::kGemFlag2d) && !(flags & abi::kGemFlagShm);
+    if (pipe_driver && (pipe_bo || (surface_2d && !host_2d))) return BoHome::kVram;
+    return pipe_bo || surface_2d ? BoHome::kSystem : BoHome::kShm;
+}
+static_assert(bo_home(abi::kGemFlagBuffer, false, false) == BoHome::kSystem && bo_home(abi::kGemFlagTexture, false, false) == BoHome::kSystem);
+static_assert(bo_home(abi::kGemFlagBuffer, true, true) == BoHome::kVram && bo_home(abi::kGemFlagDepth, false, false) == BoHome::kVram);
+static_assert(bo_home(abi::kGemFlag2d, true, true) == BoHome::kSystem && bo_home(abi::kGemFlag2d, true, false) == BoHome::kVram);
+static_assert(bo_home(0, false, false) == BoHome::kShm && bo_home(abi::kGemFlag2d | abi::kGemFlagShm, true, false) == BoHome::kShm);
+
 void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi::DrmReq& request, abi::DrmResp& resp) {
     abi::DrmReq req = request;
     const bool is_2d = (req.flags & abi::kGemFlag2d) && !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture));
@@ -1531,14 +1546,11 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex;
     for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
-    // Pipe BOs live in VRAM only for a driver that executes pipe draws; the software tier reads system memory.
-    const bool surface_2d = is_2d && !(req.flags & abi::kGemFlagShm);
     // Fixed-function cards sample their own VRAM, the server reads vertices and indices.
     const bool fixed = pipe_bo && gpusrv::pipe_is_fixed(cctx.pipe), fixed_buf = fixed && (req.flags & abi::kGemFlagBuffer);
-    const bool want_vram = !fixed_buf && (((pipe_bo || (surface_2d && !host_2d)) && (dev->pipe_draw || fixed)) ||
-                                          (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
-                                                        abi::kGemFlagDepth24S8)) != 0u);
-    if (want_vram || surface_2d || (pipe_bo && !(req.flags & abi::kGemFlagShm))) {
+    const BoHome home = fixed_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed, host_2d);
+    const bool want_vram = home == BoHome::kVram;
+    if (home != BoHome::kShm) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout

@@ -497,7 +497,7 @@ struct PipeCaps {
     uint32_t max_gs_vertices, max_gs_vec4s; // a geometry shader's output vertices, and vec4s over all of them
     uint32_t max_gs_inputs, max_gs_outputs; // vec4s per vertex
     uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
-    uint32_t reserved[1];
+    uint32_t max_aniso; // highest max_aniso of kPipeSetSampler, below 2 = no anisotropic filtering
     uint32_t max_xfb_components; // kPipeSetStreamOut components per buffer; 0 = not reported
     // Sample locations of 2, 4, 8 and 16 samples, x | y << 4 in 1/16 pixel from the top-left corner of a
     // pixel in memory; a count with all zero entries has the standard locations (gpu::pipe::sample_positions)

@@ -1159,3 +1159,11 @@ Not scaled yet:
 - **SCI polarity**: the x86 HALs set interrupts 9 to 11 to active-low whatever the MADT said. They use the polarity and trigger mode of the interrupt source overrides now.
 - **Services**: `kServeStreaming` marks one whose replies take as long as it takes. `usr::read_all()` reads services too; `usr::SharedPage` is the page it uses.
 - **Listen conversations** of net-srv wait up to 1 s for a connection, so `rshd` no longer asks every 20 ms.
+
+## 40. Debugging User Processes
+
+- **`kDebug`**: one system call with a few operations to stop a process, read and change its registers and memory, and wait for events. Breakpoint lists, symbols and formats stay in user space (`user/libdbg`). See [docs/debugging.md](docs/debugging.md).
+- **`Task::stopped`** has a bit for job control and one for the debugger. A stop leaves the reason a task waits for alone, so a blocked call completes normally later. The debugger hears of a stop once the last thread left its CPU (`task_left_cpu()`).
+- **Register tables** of the HALs name the bits a debugger may change (`RegDesc::writable`), so a register value cannot raise the privilege of a task.
+- **Breakpoints and steps**: the kernel reports the trap (`on_debug_trap()`) and sets the single-step bit of the CPU (`ctx_set_step`). On riscv64, mips64 and sparc64, which have none, the library places temporary breakpoints; there is no instruction emulation in the kernel.
+- **`icache_sync`** of the HAL follows writes to program text where `phys_write` is not enough: aarch64, riscv64 and mips64.

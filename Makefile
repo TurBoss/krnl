@@ -263,6 +263,7 @@ USER_ELFS := \
 	$(USER_DIR)/tasktest.elf \
 	$(USER_DIR)/filetest.elf \
 	$(USER_DIR)/threadtest.elf \
+	$(USER_DIR)/debugtest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso9660-srv.elf \
@@ -499,6 +500,7 @@ $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 ABI_HDRS := $(wildcard include/abi/*.h include/usr/*.h) user/common/read_all.h
+LIBC_HDRS := $(wildcard include/libc/*.h include/libc/*/*.h)
 
 $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
@@ -506,6 +508,15 @@ $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h include/usr/
 
 $(USER_LIB): $(LIBUSR_OBJS)
 	rm -f $@ && $(AR) rcs $@ $(LIBUSR_OBJS)
+
+DBG_LIB := build/$(ARCH)/libdbg.a
+
+$(USER_DIR)/libdbg.o: user/libdbg/dbg.cc user/libdbg/dbg.h user/libdbg/insn.h user/common/vec.h user/common/ring_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(DBG_LIB): $(USER_DIR)/libdbg.o
+	rm -f $@ && $(AR) rcs $@ $<
 
 $(USER_DIR)/libc.o: user/libc/libc.cc user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
@@ -872,6 +883,11 @@ $(USER_DIR)/threadtest.elf: user/threadtest/main.cc include/libc/pthread.h inclu
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/threadtest/main.cc -o $(USER_DIR)/threadtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB)
+
+$(USER_DIR)/debugtest.elf: user/debugtest/main.cc user/libdbg/dbg.h user/common/vec.h $(DBG_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/debugtest/main.cc -o $(USER_DIR)/debugtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/debugtest.o $(DBG_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1505,11 +1521,11 @@ $(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $
 	@mkdir -p $(dir $@)
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h include/SDL/SDL_audio.h include/SDL/SDL_endian.h include/GL/gl.h $(ABI_HDRS)
+$(USER_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h include/SDL/SDL_audio.h include/SDL/SDL_endian.h include/GL/gl.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h include/SDL/SDL.h $(ABI_HDRS)
+$(USER_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h include/SDL/SDL.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 

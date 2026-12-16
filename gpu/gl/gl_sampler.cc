@@ -160,6 +160,12 @@ bool sampling_set(GlSampling& s, GLenum pname, const float* v, bool rect, bool& 
     case GL_TEXTURE_MIN_LOD:      s.min_lod = v[0]; return true;
     case GL_TEXTURE_MAX_LOD:      s.max_lod = v[0]; return true;
     case GL_TEXTURE_LOD_BIAS:     s.lod_bias = v[0]; return true;
+    case GL_TEXTURE_MAX_ANISOTROPY_EXT: {
+        const float most = static_cast<float>(max_aniso());
+        if (!(ok = most != 0.0f)) return true;
+        if (!(v[0] >= 1.0f)) return set_err(GL_INVALID_VALUE), true;
+        return s.max_aniso = v[0] < most ? v[0] : most, true;
+    }
     case GL_TEXTURE_COMPARE_MODE: if ((ok = e == GL_NONE || e == GL_COMPARE_R_TO_TEXTURE)) s.compare_mode = e; return true;
     case GL_TEXTURE_COMPARE_FUNC: if ((ok = e >= GL_NEVER && e <= GL_ALWAYS)) s.compare_func = e; return true;
     case GL_TEXTURE_SRGB_DECODE_EXT:
@@ -180,6 +186,7 @@ uint32_t sampling_get(const GlSampling& s, GLenum pname, float* v) {
     case GL_TEXTURE_MIN_LOD:      return put(s.min_lod);
     case GL_TEXTURE_MAX_LOD:      return put(s.max_lod);
     case GL_TEXTURE_LOD_BIAS:     return put(s.lod_bias);
+    case GL_TEXTURE_MAX_ANISOTROPY_EXT: return max_aniso() ? put(s.max_aniso) : 0u;
     case GL_TEXTURE_COMPARE_MODE: return put(s.compare_mode);
     case GL_TEXTURE_COMPARE_FUNC: return put(s.compare_func);
     case GL_TEXTURE_SRGB_DECODE_EXT: return srgb_ok() ? put(s.srgb_decode) : 0u;

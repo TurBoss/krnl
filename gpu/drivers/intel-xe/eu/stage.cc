@@ -250,6 +250,7 @@ const char* Isel::prologue() {
         const bool flat = io.interp == S::Interp::kFlat || io.sem == S::Sem::kPrimitiveId || (o.flatshade && io.sem == S::Sem::kColor);
         attr_at[i] = static_cast<uint32_t>(p.fs_inputs.size());
         p.fs_inputs.push({io.sem, io.index, flat});
+        p.prim_id |= io.sem == S::Sem::kPrimitiveId;
         if (!flat)
             mode[i] = io.interp == S::Interp::kNoPerspective ? (io.centroid ? kNonPerspCentroid : kNonPerspPixel)
                                                              : (io.centroid ? kPerspCentroid : kPerspPixel);
@@ -342,7 +343,9 @@ const char* Isel::prologue() {
             const Opnd a0 = Opnd{scalar(grf(at, Type::kF, b + 12)), kNoV};
             const Opnd r = vtmp(Type::kF);
             if (fi.flat) {
-                emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
+                const uint32_t shift = io.sem == S::Sem::kPrimitiveId ? o.prim_id_shift : 0;
+                if (shift) emit(Op::kShr, typed(r, Type::kUD), typed(a0, Type::kUD), imm(shift, Type::kUD));
+                else emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
             } else if (g.has(Op::kPln)) {
                 emit(Op::kPln, r, Opnd{scalar(grf(at, Type::kF, b)), kNoV}, phys(bary_reg[mode[i]], Type::kF));
             } else {
@@ -594,7 +597,10 @@ void Isel::tex(const S::Inst& x) {
         if (from >= 4 && g.verx10 < 70 && (gather || int_texture(x.unit))) return fail("gather of other than the first channel of float textures");
     }
     SamplerMsg sm;
-    sm.bti = static_cast<uint8_t>(kBtTex + x.unit), sm.sampler = x.unit;
+    const bool gather_bt = tg4 && g.verx10 == 75;
+    if (gather_bt) p.gather_mask |= 1u << x.unit;
+    if (gather_bt && !sh.shadow && (o.tex_swizzle[x.unit] >> (12 + gather) & 1)) swz = kOnes;
+    sm.bti = static_cast<uint8_t>((gather_bt ? kBtGather : kBtTex) + x.unit), sm.sampler = x.unit;
     const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
                       x.target == S::TexTarget::kShadowCube || x.target == S::TexTarget::kShadowCubeArray;
     const bool rect = (x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs;
@@ -934,13 +940,14 @@ void Isel::rt_writes() {
     uint32_t last = kNone;
     for (uint32_t r = 0; r < 8; ++r)
         if (color[r] != kNone) p.color_mask |= static_cast<uint8_t>(1u << r), last = r;
+    if (last == kNone && src1 != kNone) p.color_mask = 1, last = 0; // blends with the second colour alone, the first is undefined
     p.dual_source = src1 != kNone && !last; // the second colour is dropped beside further targets
     // g0 and g1, which carry the live pixels and the dispatched ones of dual source messages
     const bool masks = g.verx10 < 70 && (p.kills || p.dual_source);
     const uint32_t hdr = (g.verx10 < 110 && p.color_mask > 1) || masks ? 2 : 0;
     for (uint32_t r = 0; r < 8; ++r) {
         const bool null_rt = last == kNone;
-        if (!null_rt && color[r] == kNone) continue;
+        if (!null_rt && color[r] == kNone && r != last) continue;
         const bool is_last = null_rt || r == last;
         const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
         const uint32_t at = hdr + (a0 ? wr : 0), zat = at + (p.dual_source ? 8 : 4) * wr; // alpha, colours, depth
@@ -956,7 +963,7 @@ void Isel::rt_writes() {
         }
         if (a0) msg_mov(msg, hdr, vreg(out_v(color[0], 3), Type::kUD));
         for (uint32_t c = 0; c < 4; ++c)
-            msg_mov(msg, at + c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
+            msg_mov(msg, at + c * wr, color[r] == kNone ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
         for (uint32_t c = 0; p.dual_source && c < 4; ++c) msg_mov(msg, at + (4 + c) * wr, vreg(out_v(src1, c), Type::kUD));
         if (depth_out != kNone) msg_mov(msg, zat, vreg(out_v(depth_out, 0), Type::kUD));
         RtMsg rt;

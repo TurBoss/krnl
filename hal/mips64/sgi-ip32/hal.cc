@@ -62,12 +62,15 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"gp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[28])), 8, hal::RegRole::kGp},
     {"lo", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, lo)), 8, hal::RegRole::kGp},
     {"hi", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, hi)), 8, hal::RegRole::kGp},
-    {"status", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, status)), 8, hal::RegRole::kStatus},
-    {"cause", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, cause)), 8, hal::RegRole::kStatus},
-    {"badva", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, badvaddr)), 8, hal::RegRole::kStatus},
+    {"status", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, status)), 8, hal::RegRole::kStatus, 0},
+    {"cause", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, cause)), 8, hal::RegRole::kStatus, 0},
+    {"badva", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, badvaddr)), 8, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
@@ -401,6 +404,19 @@ void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
     asm volatile("sync" ::: "memory");
 }
 
+// Writes the data back, then drops the whole primary instruction cache: user addresses index it differently.
+void icache_sync(hal::PhysAddr pa, size_t len) {
+    uint32_t config = 0, prid = 0;
+    asm volatile("mfc0 %0, $16; mfc0 %1, $15" : "=r"(config), "=r"(prid));
+    const bool r10000 = (prid >> 8 & 0xFFu) < 0x10; // also its successors
+    const uint32_t size = 4096u << (config >> (r10000 ? 29 : 9) & 7u);
+    const uintptr_t start = kKseg0Base + (pa & ~hal::PhysAddr{15}), end = kKseg0Base + pa + len;
+    for (uintptr_t a = start; a < end; a += 16) asm volatile(".set push; .set mips3; cache 0x15, 0(%0); .set pop" : : "r"(a) : "memory");
+    for (uintptr_t a = kKseg0Base; a < kKseg0Base + size; a += 16) // the R10000 selects the way with bit 0
+        asm volatile(".set push; .set mips3; cache 0, 0(%0); cache 0, 1(%0); .set pop" : : "r"(a) : "memory");
+    asm volatile("sync" ::: "memory");
+}
+
 void phys_zero(hal::PhysAddr pa, size_t len) {
     auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(kKseg0Base + pa));
     for (size_t i = 0; i < len; ++i) d[i] = 0;
@@ -703,6 +719,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         }
     }
 
+    if (exc_code == 9 && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
+        *frame = *g_current_task;
+        return;
+    }
+
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(
             static_cast<hal::Word>(exc_code),
@@ -745,6 +766,7 @@ extern "C" [[noreturn]] void hal_main() {
         .aspace_switch      = aspace_switch,
         .phys_write         = phys_write,
         .phys_zero          = phys_zero,
+        .icache_sync        = icache_sync,
         .copy_from_user     = copy_from_user,
         .copy_to_user       = copy_to_user,
         .task_init_context  = task_init_context,
@@ -755,6 +777,7 @@ extern "C" [[noreturn]] void hal_main() {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
         .task_grant_io      = task_grant_io,
         .task_set_current   = task_set_current,
         .task_run_current   = task_run_current,

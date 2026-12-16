@@ -184,13 +184,21 @@ hal_trap_table:
     /* 0x020: fp_disabled — enable FPRS.FEF and retry */
     wr      %g0, 4, %fprs
     retry
-    .org hal_trap_table + 0x024 * 32
+    .org hal_trap_table + 0x021 * 32
+    BAD_TRAP 0x21                   /* fp_exception_ieee_754 */
+    BAD_TRAP 0x22                   /* fp_exception_other */
+    BAD_TRAP 0x23                   /* tag_overflow */
     /* 0x024..0x027: clean_window (128 bytes) */
     CLEAN_WINDOW
+    .org hal_trap_table + 0x028 * 32
+    BAD_TRAP 0x28                   /* division_by_zero */
     .org hal_trap_table + 0x030 * 32
     BAD_TRAP 0x30
     .org hal_trap_table + 0x034 * 32
     BAD_TRAP 0x34
+    BAD_TRAP 0x35                   /* LDDF_mem_address_not_aligned */
+    BAD_TRAP 0x36                   /* STDF_mem_address_not_aligned */
+    BAD_TRAP 0x37                   /* privileged_action */
 
     /* TL=0: 0x04E */
     .org hal_trap_table + 0x04E * 32
@@ -236,10 +244,13 @@ hal_trap_table:
     FILL_64_KERN
     FILL_64_KERN
 
-    .org hal_trap_table + 0x16D * 32
-    /* 0x16D: ta 0x6d (krnl/Linux SPARC64 syscall) */
+    .org hal_trap_table + 0x100 * 32
+    /* 0x100..0x17F: ta 0..127, among them the breakpoint 1 and the system call 0x6d (as on Linux) */
+    .rept 128
     ba      %xcc, hal_trap_common
-    mov     0x16D, %g2
+    rdpr    %tt, %g2
+    .balign 32
+    .endr
 
     /* TL>0 (offset +0x4000): handle nested IMMU/DMMU miss, clean_window & spill/fill */
     .org hal_trap_table + 0x4000 + 0x024 * 32
