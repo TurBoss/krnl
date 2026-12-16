@@ -415,7 +415,7 @@ void emit_ds(Pb& pb, const P::State& st) {
 
 // ---- constants ----
 
-void aux_words(const P::State& st, const Fb& fb, uint32_t* w) { nv::g80::aux_words(st.rs.flags, fb.w, fb.h, w); }
+void aux_words(const P::State& st, const Fb& fb, uint32_t* w) { nv::g80::aux_words(st.rs.flags, st.rs.coord_row, fb.w, fb.h, w); }
 
 // CB_POS/CB_DATA upload into the selected buffer: ordered with draws, no fence needed (nvc0_cb_bo_push).
 void cb_data(Device& d, uint64_t va, uint32_t size, uint32_t off, const uint32_t* w, uint32_t n) {

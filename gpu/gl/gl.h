@@ -421,6 +421,7 @@ typedef struct __GLsync* GLsync;
 #define GL_INCR_WRAP                  0x8507u
 #define GL_DECR_WRAP                  0x8508u
 #define GL_SAMPLES_PASSED             0x8914u
+#define GL_ANY_SAMPLES_PASSED         0x8C2Fu
 #define GL_QUERY_WAIT                 0x8E13u
 #define GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH        0x8C76u
 #define GL_TRANSFORM_FEEDBACK_BUFFER_MODE               0x8C7Fu
@@ -453,6 +454,10 @@ typedef struct __GLsync* GLsync;
 #define GL_SRC0_RGB                   0x8580u
 #define GL_SRC1_RGB                   0x8581u
 #define GL_SRC2_RGB                   0x8582u
+#define GL_SRC1_COLOR                 0x88F9u
+#define GL_ONE_MINUS_SRC1_COLOR       0x88FAu
+#define GL_ONE_MINUS_SRC1_ALPHA       0x88FBu
+#define GL_MAX_DUAL_SOURCE_DRAW_BUFFERS 0x88FCu
 #define GL_SRC0_ALPHA                 0x8588u
 #define GL_SRC1_ALPHA                 0x8589u
 #define GL_SRC2_ALPHA                 0x858Au
@@ -669,6 +674,9 @@ void      glDeleteBuffers(GLsizei n, const GLuint* buffers);
 void      glBindBuffer(GLenum target, GLuint buffer);
 void      glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage);
 // GL_ARB_copy_buffer
+void      glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data);
+void      glClearBufferSubData(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format,
+                               GLenum type, const void* data);
 void      glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset,
                               GLsizeiptr size);
 void      glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data);
@@ -726,6 +734,17 @@ void      glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, 
 void      glGetInteger64v(GLenum pname, GLint64* params);
 void      glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint base);
 void      glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices, GLint base);
+#define GL_DRAW_INDIRECT_BUFFER             0x8F3F
+#define GL_DRAW_INDIRECT_BUFFER_BINDING     0x8F43
+void      glDrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint baseinstance);
+void      glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances,
+                                              GLuint baseinstance);
+void      glDrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices,
+                                                        GLsizei instances, GLint base, GLuint baseinstance);
+void      glDrawArraysIndirect(GLenum mode, const GLvoid* indirect);
+void      glDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect);
+void      glMultiDrawArraysIndirect(GLenum mode, const GLvoid* indirect, GLsizei drawcount, GLsizei stride);
+void      glMultiDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei drawcount, GLsizei stride);
 void      glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances, GLint base);
 void      glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices, GLsizei draws, const GLint* base);
 void      glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer);
@@ -792,10 +811,14 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS     0x8B4C
 #define GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS   0x8B4D
 #define GL_MAX_VERTEX_UNIFORM_COMPONENTS      0x8B4A
+#define GL_MAX_UNIFORM_LOCATIONS              0x826E
 #define GL_MAX_FRAGMENT_UNIFORM_COMPONENTS    0x8B49
 #define GL_MAX_VARYING_FLOATS                 0x8B4B
 #define GL_MIN_PROGRAM_TEXEL_OFFSET           0x8904
 #define GL_MAX_PROGRAM_TEXEL_OFFSET           0x8905
+#define GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET_ARB     0x8E5E
+#define GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET_ARB     0x8E5F
+#define GL_MAX_PROGRAM_TEXTURE_GATHER_COMPONENTS_ARB 0x8F9F
 #define GL_MAX_DRAW_BUFFERS                   0x8824
 #define GL_MAX_TEXTURE_COORDS                 0x8871
 #define GL_VERTEX_PROGRAM_POINT_SIZE          0x8642
@@ -1071,6 +1094,8 @@ void   glUniform4uiv(GLint location, GLsizei count, const GLuint* value);
 void   glGetUniformuiv(GLuint program, GLint location, GLuint* params);
 void   glBindFragDataLocation(GLuint program, GLuint color, const GLchar* name);
 GLint  glGetFragDataLocation(GLuint program, const GLchar* name);
+void   glBindFragDataLocationIndexed(GLuint program, GLuint colorNumber, GLuint index, const GLchar* name);
+GLint  glGetFragDataIndex(GLuint program, const GLchar* name);
 void   glUniformMatrix2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
 void   glUniformMatrix3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
 void   glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
@@ -1984,6 +2009,14 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_PROXY_TEXTURE_2D_ARRAY               0x8C1Bu
 #define GL_TEXTURE_BINDING_1D_ARRAY             0x8C1Cu
 #define GL_TEXTURE_BINDING_2D_ARRAY             0x8C1Du
+// GL_ARB_texture_cube_map_array
+#define GL_TEXTURE_CUBE_MAP_ARRAY               0x9009u
+#define GL_TEXTURE_BINDING_CUBE_MAP_ARRAY       0x900Au
+#define GL_PROXY_TEXTURE_CUBE_MAP_ARRAY         0x900Bu
+#define GL_SAMPLER_CUBE_MAP_ARRAY               0x900Cu
+#define GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW        0x900Du
+#define GL_INT_SAMPLER_CUBE_MAP_ARRAY           0x900Eu
+#define GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY  0x900Fu
 #define GL_MAX_ARRAY_TEXTURE_LAYERS             0x88FFu
 #define GL_TEXTURE_DEPTH                        0x8071u
 #define GL_TEXTURE_WRAP_R                       0x8072u
@@ -2502,6 +2535,46 @@ void glVertexAttrib4iv(GLuint index, const GLint *v);
 void glVertexAttrib4s(GLuint index, GLshort x, GLshort y, GLshort z, GLshort w);
 void glVertexAttrib4sv(GLuint index, const GLshort *v);
 void glVertexAttrib4ubv(GLuint index, const GLubyte *v);
+// GL_ARB_vertex_type_2_10_10_10_rev
+#define GL_INT_2_10_10_10_REV                   0x8D9Fu
+void glVertexAttribP1ui(GLuint index, GLenum type, GLboolean normalized, GLuint value);
+void glVertexAttribP1uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value);
+void glVertexAttribP2ui(GLuint index, GLenum type, GLboolean normalized, GLuint value);
+void glVertexAttribP2uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value);
+void glVertexAttribP3ui(GLuint index, GLenum type, GLboolean normalized, GLuint value);
+void glVertexAttribP3uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value);
+void glVertexAttribP4ui(GLuint index, GLenum type, GLboolean normalized, GLuint value);
+void glVertexAttribP4uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value);
+void glVertexP2ui(GLenum type, GLuint value);
+void glVertexP2uiv(GLenum type, const GLuint* value);
+void glVertexP3ui(GLenum type, GLuint value);
+void glVertexP3uiv(GLenum type, const GLuint* value);
+void glVertexP4ui(GLenum type, GLuint value);
+void glVertexP4uiv(GLenum type, const GLuint* value);
+void glTexCoordP1ui(GLenum type, GLuint coords);
+void glTexCoordP1uiv(GLenum type, const GLuint* coords);
+void glTexCoordP2ui(GLenum type, GLuint coords);
+void glTexCoordP2uiv(GLenum type, const GLuint* coords);
+void glTexCoordP3ui(GLenum type, GLuint coords);
+void glTexCoordP3uiv(GLenum type, const GLuint* coords);
+void glTexCoordP4ui(GLenum type, GLuint coords);
+void glTexCoordP4uiv(GLenum type, const GLuint* coords);
+void glMultiTexCoordP1ui(GLenum texture, GLenum type, GLuint coords);
+void glMultiTexCoordP1uiv(GLenum texture, GLenum type, const GLuint* coords);
+void glMultiTexCoordP2ui(GLenum texture, GLenum type, GLuint coords);
+void glMultiTexCoordP2uiv(GLenum texture, GLenum type, const GLuint* coords);
+void glMultiTexCoordP3ui(GLenum texture, GLenum type, GLuint coords);
+void glMultiTexCoordP3uiv(GLenum texture, GLenum type, const GLuint* coords);
+void glMultiTexCoordP4ui(GLenum texture, GLenum type, GLuint coords);
+void glMultiTexCoordP4uiv(GLenum texture, GLenum type, const GLuint* coords);
+void glColorP3ui(GLenum type, GLuint color);
+void glColorP3uiv(GLenum type, const GLuint* color);
+void glColorP4ui(GLenum type, GLuint color);
+void glColorP4uiv(GLenum type, const GLuint* color);
+void glNormalP3ui(GLenum type, GLuint coords);
+void glNormalP3uiv(GLenum type, const GLuint* coords);
+void glSecondaryColorP3ui(GLenum type, GLuint color);
+void glSecondaryColorP3uiv(GLenum type, const GLuint* color);
 void glVertexAttrib4uiv(GLuint index, const GLuint *v);
 void glVertexAttrib4usv(GLuint index, const GLushort *v);
 void glWindowPos2d(GLdouble x, GLdouble y);

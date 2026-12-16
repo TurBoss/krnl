@@ -84,7 +84,7 @@ using gpu::core::util::ScreenTri;
 constexpr size_t kMatrixStackDepth = 32;
 // ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
 constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
-constexpr size_t kMaxTexUnits      = 48; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
+constexpr size_t kMaxTexUnits      = 48; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
@@ -169,19 +169,22 @@ struct GlUbo {
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
-enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgt1DArray, kTgt2DArray, kTgt2DMS, kTgt2DMSArray, kTgtBuffer, kTgtCount };
+enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgt1DArray, kTgt2DArray, kTgtCubeArray, kTgt2DMS, kTgt2DMSArray, kTgtBuffer, kTgtCount };
 constexpr uint32_t kTgtFixed = kTgt1DArray; // the targets before it texture without shaders
 inline uint32_t tex_tgt(GLenum target) {
     return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D
          : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect
          : target == GL_TEXTURE_1D_ARRAY ? kTgt1DArray : target == GL_TEXTURE_2D_ARRAY ? kTgt2DArray
+         : target == GL_TEXTURE_CUBE_MAP_ARRAY ? kTgtCubeArray
          : target == GL_TEXTURE_2D_MULTISAMPLE ? kTgt2DMS : target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? kTgt2DMSArray
          : target == GL_TEXTURE_BUFFER ? kTgtBuffer : kTgtCount;
 }
+// Layers given as the depth of the image; cube map arrays count each face
+constexpr bool tgt_depth_layers(uint32_t k) { return k == kTgt2DArray || k == kTgtCubeArray; }
 constexpr bool tgt_ms(uint32_t k) { return k == kTgt2DMS || k == kTgt2DMSArray; }
 inline GLenum tgt_enum(uint32_t k) {
     constexpr GLenum e[kTgtCount] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
-                                     GL_TEXTURE_RECTANGLE, GL_TEXTURE_1D_ARRAY, GL_TEXTURE_2D_ARRAY,
+                                     GL_TEXTURE_RECTANGLE, GL_TEXTURE_1D_ARRAY, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_CUBE_MAP_ARRAY,
                                      GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_TEXTURE_BUFFER};
     return e[k];
 }
@@ -190,7 +193,8 @@ inline uint32_t proxy_tgt(GLenum target) {
     return target == GL_PROXY_TEXTURE_1D ? kTgt1D : target == GL_PROXY_TEXTURE_2D ? kTgt2D
          : target == GL_PROXY_TEXTURE_3D ? kTgt3D : target == GL_PROXY_TEXTURE_CUBE_MAP ? kTgtCube
          : target == GL_PROXY_TEXTURE_RECTANGLE ? kTgtRect : target == GL_PROXY_TEXTURE_1D_ARRAY ? kTgt1DArray
-         : target == GL_PROXY_TEXTURE_2D_ARRAY ? kTgt2DArray : target == GL_PROXY_TEXTURE_2D_MULTISAMPLE ? kTgt2DMS
+         : target == GL_PROXY_TEXTURE_2D_ARRAY ? kTgt2DArray : target == GL_PROXY_TEXTURE_CUBE_MAP_ARRAY ? kTgtCubeArray
+         : target == GL_PROXY_TEXTURE_2D_MULTISAMPLE ? kTgt2DMS
          : target == GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY ? kTgt2DMSArray : kTgtCount;
 }
 // Target index for image data, levels and mipmaps, which multisampled and buffer textures do not have
@@ -444,6 +448,7 @@ struct GlImagePlace {
 struct GlFbView {
     GLenum   status;
     uint32_t color, target, zs, width, height; // color: first colour buffer; target: it or the fixed-function stand-in
+    uint32_t rows;   // of the framebuffer itself; height covers the highest attachment in top-down ones
     GLenum   color_base;                         // GL_NONE without colour buffer
     bool     depth, stencil, zs_24s8;            // zs_24s8: the depth buffer has stencil bits
     abi::PipeFmt zs_fmt;
@@ -744,7 +749,9 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bound_pack_buf, bound_unpack_buf; // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
     uint32_t  bound_copy_read, bound_copy_write; // ARB_copy_buffer
     uint32_t  bound_tex_buf;
+    uint32_t  bound_indirect; // ARB_draw_indirect
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
+    GLuint    base_instance; // first element of per-instance arrays in the draw in progress (ARB_base_instance)
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
     DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
@@ -882,14 +889,17 @@ inline void init_tex(GlTexture& t) {
 }
 // Array textures keep their layers in the depth, 1D arrays with a height of 1
 inline bool tex_layered(const GlTexture& t) {
-    return t.target == GL_TEXTURE_1D_ARRAY || t.target == GL_TEXTURE_2D_ARRAY || t.target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+    return t.target == GL_TEXTURE_1D_ARRAY || t.target == GL_TEXTURE_2D_ARRAY || t.target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ||
+           t.target == GL_TEXTURE_CUBE_MAP_ARRAY;
 }
 // Slices of a level of 3D depth or of as many layers
 inline uint32_t tex_slices(const GlTexture& t, uint32_t depth, uint32_t level) {
     return tex_layered(t) ? depth : t.target == GL_TEXTURE_3D && depth >> level ? depth >> level : 1u;
 }
 // Images follow each other at the image height of the pixel store state
-inline bool tex_stacked(const GlTexture& t) { return t.target == GL_TEXTURE_3D || t.target == GL_TEXTURE_2D_ARRAY; }
+inline bool tex_stacked(const GlTexture& t) {
+    return t.target == GL_TEXTURE_3D || t.target == GL_TEXTURE_2D_ARRAY || t.target == GL_TEXTURE_CUBE_MAP_ARRAY;
+}
 // Levels defined on one image: a face of a cube map, else the texture
 inline uint32_t tex_levels(const GlTexture& t, uint32_t face) {
     return t.target != GL_TEXTURE_CUBE_MAP ? t.pipe_defined : face < kCubeFaces ? t.face_defined[face] : 0u;
@@ -1007,6 +1017,7 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_COPY_WRITE_BUFFER:    return &g.bound_copy_write;
     case GL_TRANSFORM_FEEDBACK_BUFFER: return xfb_ok() ? &g.xfb.bound : nullptr;
     case GL_UNIFORM_BUFFER:       return ubo_ok() ? &g.ubo.bound : nullptr;
+    case GL_DRAW_INDIRECT_BUFFER: return g.glsl ? &g.bound_indirect : nullptr;
     case GL_TEXTURE_BUFFER:       return tex_buffer_ok() ? &g.bound_tex_buf : nullptr;
     default:                      return nullptr;
     }
@@ -1038,12 +1049,13 @@ constexpr uint32_t kQueryStamp   = static_cast<uint32_t>(abi::PipeQueryType::kTi
 constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
 // Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
 inline uint32_t query_target(GLenum target) {
-    if (target == GL_SAMPLES_PASSED) return kQuerySamples;
+    if (target == GL_SAMPLES_PASSED || (target == GL_ANY_SAMPLES_PASSED && query_counter_bits())) return kQuerySamples;
     return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : kNoQueryTarget;
 }
 // GL_QUERY_COUNTER_BITS of a target; primitives are counted by libGL
 inline uint32_t query_bits(GLenum target) {
     const uint32_t t = query_target(target);
+    if (target == GL_ANY_SAMPLES_PASSED) return 1u;
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
 // Result of an ended server query; kPending only without wait
@@ -1320,6 +1332,7 @@ inline uint32_t active_color_bo(const GlContext& g) {
         if (b[i]) return b[i];
     return g.bo[g.cur_buf];
 }
+uint32_t max_dual_source(const GlContext& g); // draw buffers blending takes a second source colour for, or 0
 // Draw buffers the context provides: several with the programmable pipeline, which then runs every draw
 inline uint32_t max_draw_buffers(const GlContext& g) {
     if (!g.glsl) return 1u;
@@ -1339,6 +1352,11 @@ inline uint32_t max_samples(const GlContext& g) {
     return c ? 1u << (31 - __builtin_clz(c)) : 0u;
 }
 bool tex_ms_ok();                   // GL_ARB_texture_multisample
+// Pixel as a texel of a buffer texture format, zeros without data; its size or 0 with an error set
+uint32_t clear_texel(GLenum ifmt, GLenum format, GLenum type, const void* data, uint8_t out[16]);
+bool cube_array_ok();               // GL_ARB_texture_cube_map_array
+bool tgt_ok(uint32_t k);            // whether the context has the texture target
+bool gather_ok();                   // GL_ARB_texture_gather, GL_ARB_texture_query_lod
 uint32_t sample_count(uint32_t n);  // smallest supported count of at least n samples, 0 for none
 GLenum fb_base_format(GLenum ifmt); // base format of a renderable internal format, GL_NONE for others
 bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples);
@@ -1404,7 +1422,8 @@ void arb_shutdown();
 // Enabled stage program, nullptr when disabled; draws fail while an enabled program is not loaded
 const ArbProg* arb_stage(uint32_t stage);
 bool arb_active();  // an ARB program replaces a stage and no GLSL program is in use
-bool draw_invalid(); // arb_invalid(), or fixed-function fragments for integer colour buffers
+bool dual_source_invalid(const GlContext& g);
+bool draw_invalid(); // arb_invalid(), fixed-function fragments for integer colour buffers, second sources for further targets
 bool arb_invalid(); // an enabled stage has no valid program (GL_INVALID_OPERATION on draws)
 bool glsl_stage_owned(uint32_t stage); // the GLSL program in use has its own vertex (0) or fragment (1) shader
 // Raster position vertex from the vertex stage drawing would use, run on the CPU (GL 2.1 section 2.13)
@@ -1494,6 +1513,10 @@ constexpr uint32_t arr_type(GLenum t) { return 1u << (t - GL_BYTE); }
 constexpr uint32_t kArrFloats = arr_type(GL_FLOAT) | arr_type(GL_DOUBLE) | arr_type(GL_HALF_FLOAT);
 constexpr uint32_t kArrCoord = kArrFloats | arr_type(GL_SHORT) | arr_type(GL_INT), kArrNormal = kArrCoord | arr_type(GL_BYTE);
 constexpr uint32_t kArrAll = kArrNormal | arr_type(GL_UNSIGNED_BYTE) | arr_type(GL_UNSIGNED_SHORT) | arr_type(GL_UNSIGNED_INT);
+// GL_ARB_vertex_type_2_10_10_10_rev: four components in one word
+constexpr uint32_t kArrPacked = 1u << 31;
+inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV; }
+float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
 void glsl_imm_begin(GLenum mode);
@@ -1603,6 +1626,9 @@ uint8_t tex_copy_base(GLenum base);
 void glsl_vertex_attrib(GLuint index);
 void read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels);
 bool glsl_get_integer(GLenum pname, GLint* params);
+uint32_t image_units(); // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS of the device
+// Units glActiveTexture selects: images or coordinate sets (GL 2.1 section 2.7)
+inline uint32_t tex_unit_limit() { return image_units() > kMaxTexCoords ? image_units() : static_cast<uint32_t>(kMaxTexCoords); }
 // Pixel unpacking (gl_pixels.cc)
 bool px_valid(GLenum format, GLenum type);
 GLenum px_error(GLenum format, GLenum type);

@@ -148,6 +148,10 @@ struct Blend {
     uint8_t color_mask = 0xf;
     bool logic = false; // kPipeSetLogicOp, the same for every target
     abi::PipeLogicOp logic_op = abi::PipeLogicOp::kCopy;
+    bool dual_source() const { // reads the second fragment colour
+        constexpr auto kFirst = abi::PipeBlendFactor::kSrc1Color;
+        return enable && (src_rgb >= kFirst || dst_rgb >= kFirst || src_a >= kFirst || dst_a >= kFirst);
+    }
 };
 
 struct Stencil {
@@ -170,9 +174,20 @@ struct Raster {
     float offset_factor = 0.0f, offset_units = 0.0f, offset_clamp = 0.0f;
     float point_size = 1.0f, line_width = 1.0f;
     uint32_t clip_mask = 0; // enabled clip distances
+    uint32_t coord_row = abi::kPipeNone; // target row FragCoord.y counts from, kPipeNone: the edge
     uint16_t line_factor = 1, line_pattern = 0xffff; // kPipeSetStipple
     uint32_t poly_stipple[32] = {};
 };
+
+// FragCoord.y = scale * row + offset on a target of h rows
+struct CoordRows {
+    float scale, offset;
+};
+inline CoordRows coord_rows(uint32_t flags, uint32_t coord_row, uint32_t h) {
+    const bool up = flags & abi::kPipeRsFragCoordLowerLeft;
+    const float at = static_cast<float>(coord_row != abi::kPipeNone ? coord_row : up ? h : 0u);
+    return up ? CoordRows{-1.0f, at} : CoordRows{1.0f, -at};
+}
 
 // kPipeSetSamples
 struct Multisample {
