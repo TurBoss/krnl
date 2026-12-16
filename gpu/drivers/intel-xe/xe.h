@@ -62,6 +62,8 @@ struct Device {
     Engine* bcs = nullptr;
     bool blt_narrow = false; // 8 and 16 bpp blitter commands passed their self-test
     bool blt_fast32 = false; // ... and the fast colour fill at 32 bpp
+    bool blt_tiled = false;  // ... and block copies from and to Y tiles
+    uint64_t shown = 0;      // pool offset of the surface on the screen
     Engine* rcs = nullptr;
     Render* r3d = nullptr;  // RCS 3D pipeline state (pipe hooks)
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels

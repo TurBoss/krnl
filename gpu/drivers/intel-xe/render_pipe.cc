@@ -140,15 +140,6 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     return true;
 }
 
-// Linear colour surface (render target or blit source).
-HwSurf rt_surf(const Device& d, const P::Surface& s) {
-    HwSurf h;
-    const P::FmtInfo& fi = P::fmt_info(s.fmt);
-    h.addr = pool_va(d, s.mem), h.format = fmt_tex(s.fmt), h.width = s.width, h.height = s.height;
-    h.pitch = s.pitch, h.integer = fi.kind == P::kUint || fi.kind == P::kSint;
-    return h;
-}
-
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
     const uint64_t vclamp = clamp_mask(st, 0);
     s.vs = vclamp ? (st.vs_ir ? clamp_variant(d, ps(st.vs), *st.vs_ir, vclamp, 1, false) : nullptr) : ps(st.vs)->var[0][0];
@@ -164,8 +155,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
             s.rt[i] = HwSurf{}, s.blend[i].color_mask = 0, s.blend[i].enable = s.blend[i].logic = false;
             continue;
         }
-        if (!before_gpu_write(d, st.color[i].mem)) return false;
-        s.rt[i] = rt_surf(d, st.color[i]);
+        if (!color_target(d, st.color[i], false, s.rt[i])) return false;
         s.rt_alpha_one[i] = P::fmt_info(st.color[i].fmt).comps < 4;
         s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
         s.fb_width = sized && s.fb_width < st.color[i].width ? s.fb_width : st.color[i].width;
@@ -280,7 +270,10 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
             uint32_t bits[4];
             if (P::fmt_is_integer(s.fmt)) __builtin_memcpy(bits, c.color_bits, sizeof(bits));
             else __builtin_memcpy(bits, c.color, sizeof(bits));
-            if (!before_gpu_write(d, s.mem) || !rect_clear_color(d, rt_surf(d, s), r, bits, m)) return false;
+            const bool full = m == 0xf && !r.x && !r.y && r.w == s.width && r.h == s.height;
+            HwSurf t;
+            ++d.r3d->serial;
+            if (!color_target(d, s, full, t) || !rect_clear_color(d, t, r, bits, m)) return false;
             shadows_gpu_wrote(d, s.mem);
         }
     const P::Surface& z = st.zs;
@@ -294,6 +287,13 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     return depth_clear(d, z, r, cd, c.depth, sm, c.stencil);
 }
 
+// May the copy read what it writes? Different views of the same memory count as overlapping.
+bool rects_overlap(const P::Surface& a, const P::Rect& ar, const P::Surface& b, const P::Rect& br) {
+    if (a.mem.vram >= b.mem.vram + b.mem.size || b.mem.vram >= a.mem.vram + a.mem.size) return false;
+    if (a.mem.vram != b.mem.vram || a.pitch != b.pitch || P::fmt_info(a.fmt).bytes != P::fmt_info(b.fmt).bytes) return true;
+    return ar.x < br.x + br.w && br.x < ar.x + ar.w && ar.y < br.y + br.h && br.y < ar.y + ar.h;
+}
+
 bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr,
                abi::PipeFilter f, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
@@ -301,9 +301,22 @@ bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Su
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;
     if (dint != sint) return false; // float <-> integer conversions are not defined for blits
-    if (!before_gpu_read(d, ss.mem) || !before_gpu_write(d, ds.mem)) return false;
-    if ((mirror_x || mirror_y || !blt_blit(d, ds, dr, ss, sr)) &&
-        !rect_blit(d, rt_surf(d, ds), dr, rt_surf(d, ss), sr, sint ? abi::PipeFilter::kNearest : f, sint, mirror_x, mirror_y))
+    HwSurf from, to;
+    ++d.r3d->serial;
+    if (rects_overlap(ds, dr, ss, sr)) { // the linear paths copy in bands
+        if (!before_gpu_write(d, ds.mem) || !before_gpu_read(d, ss.mem)) return false;
+        to = rt_surf(d, ds), from = rt_surf(d, ss);
+    } else if (!color_target(d, ds, false, to) || !color_source(d, ss, from)) {
+        return false;
+    }
+    const bool copy = !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
+    const bool done = !copy ? false
+                      : from.tiled_y || to.tiled_y
+                          ? d.blt_tiled && blt_copy(d, di.bytes, {to.addr, to.pitch, to.tiled_y}, dr.x, dr.y,
+                                                    {from.addr, from.pitch, from.tiled_y}, sr.x, sr.y, dr.w, dr.h)
+                          : blt_blit(d, ds, dr, ss, sr);
+    if (!done &&
+        !rect_blit(d, to, dr, from, sr, sint ? abi::PipeFilter::kNearest : f, sint, mirror_x, mirror_y))
         return false;
     shadows_gpu_wrote(d, ds.mem);
     return true;
@@ -380,6 +393,8 @@ void wait_idle_hook(FbDev* self) {
     (void)gpu_idle(d);
 }
 
+void vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
+
 } // namespace
 
 void render_hook(Device& d) {
@@ -402,6 +417,7 @@ void render_hook(Device& d) {
     b.hw_flush = flush_hook;
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
+    b.hw_vram_free = vram_free_hook;
 }
 
 } // namespace fb::xe

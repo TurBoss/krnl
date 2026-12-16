@@ -90,8 +90,11 @@ bool set_mode_hook(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
 bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
     Device& d = dev(self);
     if (static_cast<uint64_t>(vram_off) + d.base.fb_bytes > d.scanout.size || vram_off % kScanoutAlign) return false;
+    if (d.r3d && !before_gpu_read(d, {vram_off, d.base.fb_bytes})) return false;
     if (!gpu_idle(d)) return false; // the picture must be complete before the plane shows it
-    return plane_flip(d, d.scanout.gtt + vram_off, vsync);
+    if (!plane_flip(d, d.scanout.gtt + vram_off, vsync)) return false;
+    d.shown = vram_off;
+    return true;
 }
 
 bool cursor_set_hook(FbDev* self, const uint32_t* argb, uint32_t hot_x, uint32_t hot_y) {
