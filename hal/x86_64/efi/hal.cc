@@ -263,6 +263,7 @@ bool g_has_com1 = false;
 bool g_boot_efi = false;
 uint64_t g_gop_fb_phys = 0;
 uint32_t g_gop_fb_w = 0, g_gop_fb_h = 0, g_gop_fb_pitch = 0, g_gop_fb_bpp = 0;
+const char* g_fb_source = nullptr; // firmware protocol that described it
 uint64_t g_early_fb_va = 0;
 
 extern char g_cmdline[256];
@@ -1345,6 +1346,10 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s("\n");
     }
     if (g_vtd_units != 0) r.s("[acpi] vt-d units=").u(g_vtd_units).s(" left on by the firmware=").u(g_vtd_stopped).s("\n");
+    if (g_fb_source) {
+        r.s("[hal] ").s(g_fb_source).s(" framebuffer at ").x(g_gop_fb_phys).s(" ").u(g_gop_fb_w).s("x").u(g_gop_fb_h);
+        r.s(" pitch=").u(g_gop_fb_pitch).s("\n");
+    }
     r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
@@ -1516,6 +1521,7 @@ void probe_uefi_gop(EfiSystemTable* st) {
     g_gop_fb_h     = mi->vertical_res;
     g_gop_fb_pitch = mi->pixels_per_scan_line * 4u;
     g_gop_fb_bpp   = 32u;
+    g_fb_source    = "gop";
 }
 
 // Tries every UGA device: with two graphics chips only one of them drives the panel.
@@ -1558,6 +1564,7 @@ void probe_efi_uga(EfiSystemTable* st) {
     g_gop_fb_w = fb.width, g_gop_fb_h = fb.height;
     g_gop_fb_pitch = fb.pitch;
     g_gop_fb_bpp = 32u;
+    g_fb_source = "uga";
 }
 
 void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {

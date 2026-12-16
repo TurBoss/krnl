@@ -7,7 +7,7 @@ share the GTT format, ring buffer submission, the blitter and vec4 vertex shader
 |---|---|---|
 | Haswell GT1 to GT3, ULT, ULX | 75 | 2D and display, tested on `8086:0a26` (HD 5000) |
 | Ivy Bridge, Bay Trail | 70 | no PCI IDs yet: the display differs |
-| Sandy Bridge desktop GT2 | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 |
+| Sandy Bridge GT2, desktop and mobile | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 and `8086:0116` (MacBook Air 2011) at 1366×768 |
 
 Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`).
 
@@ -40,8 +40,10 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 
 ## Display (`display.cc`)
 
-Sandy Bridge validates a single active linear XRGB8888 primary plane on pipe A or B against the firmware
-framebuffer before changing the GTT. It keeps the firmware mode. Check `pipe`, `scanline`, `bcs` and
+Sandy Bridge validates a single active XRGB8888 primary plane on pipe A or B against the firmware
+framebuffer before changing the GTT. It keeps the firmware mode. Apple's firmware scans out an X-tiled surface that a
+fence shows linear in the aperture. The driver checks that fence, saves the image, turns off framebuffer compression and
+the fences, and switches the plane to linear. Check `pipe`, `scanline`, `bcs` and
 `bcs_seqno` in `/dev/fb0/ctl`. The blitter handles overlapping copies with a 64-byte aligned pitch.
 On Sandy Bridge, immediate monochrome blits split glyphs into groups of whole rows up to 64 bytes
 per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use the CPU.
