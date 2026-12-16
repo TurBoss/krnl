@@ -195,11 +195,12 @@ char* strerror(int errnum) {
 }
 
 // PRNG & bsearch & atexit
-static uint32_t g_rand_state = 1u;
+static uint64_t g_rand_state = 1;
 void srand(unsigned int seed) { g_rand_state = seed ? seed : 1u; }
+// The high 31 bits of a 64-bit linear congruential generator (Knuth's MMIX multiplier): 0 .. RAND_MAX
 int rand(void) {
-    g_rand_state = g_rand_state * 1103515245u + 12345u;
-    return static_cast<int>((g_rand_state >> 16) & 0x7FFFu);
+    g_rand_state = g_rand_state * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<int>(g_rand_state >> 33);
 }
 
 void* bsearch(const void* key, const void* base, size_t nmemb, size_t size,
