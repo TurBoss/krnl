@@ -103,8 +103,8 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.name = "intel-gen6";
     d.hw_present = true;
     clocks_init(d);
-    d.power.clock_saving = d.snb(); // not tested on Haswell yet
-    rc6_enable(d, d.snb());
+    d.power.clock_saving = true;
+    rc6_enable(d, d.snb()); // Haswell: the engine locks up after the first sleep
     add(d, chip->name);
     add(d, " pool ");
     add(d, d.vram_bytes >> 20);
