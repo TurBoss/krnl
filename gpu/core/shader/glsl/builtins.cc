@@ -18,12 +18,14 @@ enum P : uint8_t {
     pVN, pIN, pUN, pBN, // vecN / ivecN / uvecN / bvecN, N = 2..4
     pM, pMT,         // matCxR / matRxC
     pMR, pMC,        // vecR / vecC (outerProduct)
+    pMS,             // square matCxC
 };
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
                   fLod = 128; // GL_ARB_shader_texture_lod
 constexpr uint16_t fGeom = 256, fBits = 512, // GL_ARB_shader_bit_encoding
-                   fGather = 1024, fLodq = 2048, fLevels = 4096; // GL_ARB_texture_gather, _query_lod, _query_levels
+                   fGather = 1024, fLodq = 2048, fLevels = 4096, // GL_ARB_texture_gather, _query_lod, _query_levels
+                   f140 = 8192, f150 = 16384;
 
 struct Fn {
     const char* name;
@@ -116,6 +118,8 @@ constexpr Fn kFns[] = {
     {"matrixCompMult", In::kMatrixCompMult, pM, 2, {pM, pM}, 0},
     {"outerProduct", In::kOuterProduct, pM, 2, {pMR, pMC}, fDesk | f120},
     {"transpose", In::kTranspose, pMT, 1, {pM}, fDesk | f120},
+    {"determinant", In::kDeterminant, pF, 1, {pMS}, fDesk | f150},
+    {"inverse", In::kInverse, pMS, 1, {pMS}, fDesk | f140},
     {"lessThan", In::kLessThan, pBN, 2, {pVN, pVN}, 0},
     {"lessThan", In::kLessThan, pBN, 2, {pIN, pIN}, 0},
     {"lessThanEqual", In::kLessThanEqual, pBN, 2, {pVN, pVN}, 0},
@@ -246,7 +250,7 @@ constexpr TexelFn kTexelFns[] = {
 };
 
 bool uses_n(P p) { return p == pG || p == pGO || p == pGB || p == pGI || p == pGU || p == pVN || p == pIN || p == pUN || p == pBN; }
-bool uses_m(P p) { return p == pM || p == pMT || p == pMR || p == pMC; }
+bool uses_m(P p) { return p == pM || p == pMT || p == pMR || p == pMC || p == pMS; }
 
 Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     switch (p) {
@@ -266,6 +270,7 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pMT: return mk(Base::kFloat, c, r);
     case pMR: return mk(Base::kFloat, r);
     case pMC: return mk(Base::kFloat, c);
+    case pMS: return c == r ? mk(Base::kFloat, r, c) : mk(Base::kVoid);
     }
     return mk(Base::kVoid);
 }
@@ -277,6 +282,8 @@ const char* unavailable(const Shader& sh, uint16_t flags, const uint32_t* exts) 
     if ((flags & f130) && !v13) return "requires GLSL 1.30";
     if ((flags & fArr) && !v13 && !exts[kExtTexArray]) return "requires '#extension GL_EXT_texture_array'";
     if ((flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
+    if ((flags & f140) && (sh.es || sh.version < 140)) return "requires GLSL 1.40";
+    if ((flags & f150) && (sh.es || sh.version < 150)) return "requires GLSL 1.50";
     if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
     if ((flags & fLod) && !exts[kExtTexLod]) return "requires '#extension GL_ARB_shader_texture_lod'";
     if ((flags & fBits) && !exts[kExtBitEnc]) return "requires '#extension GL_ARB_shader_bit_encoding'";

@@ -455,6 +455,25 @@ struct Lower {
     }
 
     // ---- references ----
+    // Determinant of the square sub-matrix of m over the columns and rows in the masks, expanded along its
+    // first column
+    Val minor_det(const Val& m, uint8_t cols, uint8_t rows) {
+        const uint8_t c0 = static_cast<uint8_t>(__builtin_ctz(cols)), rest = static_cast<uint8_t>(cols & (cols - 1u));
+        Val col = m;
+        static_index(col, c0);
+        if (!rest) return comp(col, static_cast<uint8_t>(__builtin_ctz(rows)));
+        Val acc{};
+        bool first = true, odd = false;
+        for (uint8_t r = 0; r < 4; ++r) {
+            if (!(rows >> r & 1u)) continue;
+            const Val sub = minor_det(m, rest, static_cast<uint8_t>(rows & ~(1u << r)));
+            const Val e = odd ? neg(comp(col, r)) : comp(col, r);
+            acc = first ? alu(Op::kMul, mk(Base::kFloat), e, sub) : alu(Op::kMad, mk(Base::kFloat), e, sub, acc);
+            first = false, odd = !odd;
+        }
+        return acc;
+    }
+
     void static_index(Val& v, uint32_t k) {
         const Type t = v.t;
         if (v.vtx) {
@@ -1295,6 +1314,23 @@ Val Lower::intrin(const Node& n) {
                 Val c = mt;
                 static_index(c, j);
                 emit(Op::kMov, dst(r, i, static_cast<uint8_t>(1u << j)), src(bcast(comp(c, i), 4)));
+            }
+        return r;
+    }
+    case In::kDeterminant: {
+        const uint8_t all = static_cast<uint8_t>((1u << a[0].t.cols) - 1u);
+        return minor_det(plain(a[0]), all, all);
+    }
+    case In::kInverse: {
+        // adj(M) / det(M): element (column c, row r) is the cofactor of row c, column r
+        const Val m = plain(a[0]);
+        const uint8_t all = static_cast<uint8_t>((1u << rt.cols) - 1u);
+        const Val rd = f1(Op::kRcp, minor_det(m, all, all));
+        Val r = tmp(rt);
+        for (uint8_t c = 0; c < rt.cols; ++c)
+            for (uint8_t w = 0; w < rt.rows; ++w) {
+                const Val cof = minor_det(m, static_cast<uint8_t>(all & ~(1u << w)), static_cast<uint8_t>(all & ~(1u << c)));
+                emit(Op::kMul, dst(r, c, static_cast<uint8_t>(1u << w)), src(bcast((c + w) & 1 ? neg(cof) : cof, 4)), src(bcast(rd, 4)));
             }
         return r;
     }

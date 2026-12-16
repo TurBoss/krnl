@@ -334,7 +334,7 @@ enum class In : uint8_t {
     kRadians, kDegrees, kSin, kCos, kTan, kAsin, kAcos, kAtan, kAtan2, kPow, kExp, kLog, kExp2, kLog2, kSqrt,
     kInvSqrt, kAbs, kSign, kFloor, kCeil, kFract, kMod, kMin, kMax, kClamp, kMix, kStep, kSmoothstep, kLength,
     kDistance, kDot, kCross, kNormalize, kFtransform, kFaceforward, kReflect, kRefract, kMatrixCompMult,
-    kOuterProduct, kTranspose, kLessThan, kLessThanEqual, kGreaterThan, kGreaterThanEqual, kEqual, kNotEqual,
+    kOuterProduct, kTranspose, kDeterminant, kInverse, kLessThan, kLessThanEqual, kGreaterThan, kGreaterThanEqual, kEqual, kNotEqual,
     kAny, kAll, kNot, kDFdx, kDFdy, kFwidth, kNoise1, kNoise2, kNoise3, kNoise4,
     kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel, kBitcast,
     kEmitVertex, kEndPrimitive,
