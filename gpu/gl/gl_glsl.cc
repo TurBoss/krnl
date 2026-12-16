@@ -1355,7 +1355,8 @@ bool is_bool_type(sl::GlType t) {
 bool is_sampler_type(sl::GlType t) {
     return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRectShadow) ||
            (t >= sl::GlType::kSampler1DArray && t <= sl::GlType::kSamplerCubeShadow) ||
-           (t >= sl::GlType::kISampler1D && t <= sl::GlType::kUSampler2DArray);
+           (t >= sl::GlType::kISampler1D && t <= sl::GlType::kUSampler2DArray) ||
+           (t >= sl::GlType::kSampler2DMS && t <= sl::GlType::kUSampler2DMSArray);
 }
 bool is_mat_type(sl::GlType t) {
     return (t >= sl::GlType::kMat2 && t <= sl::GlType::kMat4) || (t >= sl::GlType::kMat2x3 && t <= sl::GlType::kMat4x3);
@@ -1750,6 +1751,7 @@ void emit_samples(bool raw) {
     const GlContext& g = ctx();
     const uint32_t n = draw_samples(g), all = (1u << n) - 1u;
     const bool on = n && g.multisample_en && !raw;
+    const uint32_t want = on && misc_cap_on<GL_SAMPLE_MASK>() ? g.sample_mask : ~0u;
     uint32_t w[3], mask = ~0u;
     if (on && misc_cap_on<GL_SAMPLE_COVERAGE>()) {
         mask = (1u << static_cast<uint32_t>(g.sample_cov_val * static_cast<float>(n) + 0.5f)) - 1u;
@@ -1758,7 +1760,7 @@ void emit_samples(bool raw) {
     // Integer colours have no alpha value to derive coverage from
     const bool ints = fmt_is_int(g.dfb.fmts[0]);
     hdr(w, GpuCmdOp::kPipeSetSamples, 3);
-    w[1] = mask;
+    w[1] = mask & want;
     w[2] = (on && !ints && g.sample_cov_en ? abi::kPipeMsAlphaToCoverage : 0u) |
            (on && !ints && misc_cap_on<GL_SAMPLE_ALPHA_TO_ONE>() ? abi::kPipeMsAlphaToOne : 0u);
     emit(key_of(GpuCmdOp::kPipeSetSamples), w, 3);
@@ -1930,7 +1932,8 @@ uint32_t swizzle(const GlTexture& t, bool scalar) {
 abi::PipeTexTarget pipe_target(GLenum target) {
     return target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D : target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
          : target == GL_TEXTURE_CUBE_MAP ? abi::PipeTexTarget::kCube
-         : target == GL_TEXTURE_1D_ARRAY ? abi::PipeTexTarget::k1DArray : target == GL_TEXTURE_2D_ARRAY ? abi::PipeTexTarget::k2DArray
+         : target == GL_TEXTURE_1D_ARRAY ? abi::PipeTexTarget::k1DArray
+         : target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? abi::PipeTexTarget::k2DArray
          : target == GL_TEXTURE_RECTANGLE ? abi::PipeTexTarget::kRect : abi::PipeTexTarget::k2D;
 }
 
@@ -1945,6 +1948,8 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     case T::kRect: case T::kShadowRect: return kTgtRect;
     case T::k1DArray: case T::kShadow1DArray: return kTgt1DArray;
     case T::k2DArray: case T::kShadow2DArray: return kTgt2DArray;
+    case T::k2DMS: return kTgt2DMS;
+    case T::k2DMSArray: return kTgt2DMSArray;
     default: return kTgtCount;
     }
 }
@@ -1968,6 +1973,7 @@ uint32_t absent_tex(uint32_t k, bool shadow, gpu::shader::TexRet ret) {
     r.fmt = static_cast<uint32_t>(kFmts[kind]);
     r.width = r.height = r.levels = 1u, r.depth = k == kTgtCube ? kCubeFaces : 1u;
     r.target = static_cast<uint32_t>(pipe_target(tgt_enum(k)));
+    if (k >= kTgt2DMS) r.pitch = sample_count(1u);
     h = gem_create(r);
     return h ? h : abi::kPipeNone;
 }
@@ -2004,7 +2010,7 @@ void emit_textures(const ProgObj& p) {
             uint32_t w[20];
             hdr(w, GpuCmdOp::kPipeSetTexture, 8);
             w[1] = s, w[2] = i, w[3] = handle;
-            w[4] = static_cast<uint32_t>(k < kTgtCount ? pipe_target(tgt_enum(k)) : abi::PipeTexTarget::k2D);
+            w[4] = static_cast<uint32_t>(k == kTgt2DMS ? abi::PipeTexTarget::k2DMS : k == kTgt2DMSArray ? abi::PipeTexTarget::k2DMSArray : k < kTgtCount ? pipe_target(tgt_enum(k)) : abi::PipeTexTarget::k2D);
             w[5] = t ? swizzle(*t, su.scalar) : abi::kPipeSwz0 | abi::kPipeSwz0 << 8 | abi::kPipeSwz0 << 16 | abi::kPipeSwz1 << 24;
             w[6] = base, w[7] = last;
             // Stored values of sRGB images without decoding (EXT_texture_sRGB_decode)
@@ -2037,7 +2043,10 @@ void emit_textures(const ProgObj& p) {
             const bool border_float = fmt_is_float(t->pipe_fmt) || fmt_is_snorm(t->pipe_fmt);
             for (int c = 0; c < 4; ++c)
                 w[14 + c] = fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
-            emit(kKeySamp + s * kMaxUnits + i, w, 18);
+            // Faces of cube maps filter by themselves without GL_TEXTURE_CUBE_MAP_SEAMLESS
+            const bool faces = k == kTgtCube && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
+            if (faces) hdr(w, GpuCmdOp::kPipeSetSampler, 19), w[18] = abi::kPipeSamplerCubeFaces;
+            emit(kKeySamp + s * kMaxUnits + i, w, faces ? 19u : 18u);
         }
     }
 }
@@ -2772,6 +2781,7 @@ bool glsl_init() {
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     g.glsl = st;
     o.texture_array = max_tex_layers() != 0u;
+    o.texture_ms = tex_ms_ok();
     o.max_draw_buffers = max_draw_buffers(g);
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
@@ -4256,6 +4266,7 @@ bool glsl_tex_base_ready(GlTexture& t) {
 
 bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
     if (!glsl_tex_base_ready(t)) return false;
+    if (t.samples) return true; // fetched without filters
     // Integer texels do not filter (EXT_texture_integer, section 3.8.10)
     if (fmt_is_int(t.pipe_fmt) && (s.mag_filter != GL_NEAREST || (s.min_filter != GL_NEAREST && s.min_filter != GL_NEAREST_MIPMAP_NEAREST)))
         return false;
@@ -4342,6 +4353,25 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     if (face < kCubeFaces && dst != t.pipe_handle) z = 0;
     if (!pixels || !dst || (dst == t.pipe_handle && level >= t.pipe_levels)) return;
     tex_upload(t, dst, dst_level, z, x, y, w, h, img_w, format, type, pixels, use_pixel_store, d);
+}
+
+// Storage of a multisampled texture, whose contents come from rendering
+bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples) {
+    if (!ctx().glsl) return false;
+    flush_tris();
+    tex_pipe_free(t);
+    t.pipe_levels = t.pipe_defined = 0u;
+    t.width = t.pipe_w = w, t.height = t.pipe_h = h, t.depth = t.pipe_d = d, t.samples = samples;
+    if (!w || !h || !d) return true;
+    t.pipe_fmt = tex_pipe_fmt(t);
+    abi::DrmReq r{};
+    r.flags = abi::kGemFlagTexture;
+    r.width = w, r.height = h, r.depth = d, r.levels = 1u, r.pitch = samples;
+    r.fmt = static_cast<uint32_t>(t.pipe_fmt), r.target = static_cast<uint32_t>(pipe_target(t.target));
+    t.pipe_handle = gem_create(r);
+    if (!t.pipe_handle) return t.width = t.height = t.depth = t.samples = 0u, false;
+    t.pipe_levels = t.pipe_defined = 1u;
+    return true;
 }
 
 bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o) {

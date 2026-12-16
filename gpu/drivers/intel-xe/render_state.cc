@@ -118,6 +118,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.SurfacePitch = h.type == kSurftype1D ? 0 : h.pitch - 1; // ignored for 1D
     r.SurfaceQPitch = h.qpitch >> 2;
     r.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(h.samples)); // MSFMT_MSS: a slice per sample
+    if (h.interleaved) r.MultisampledSurfaceStorageFormat = RENDER_SURFACE_STATE::MSFMT_DEPTH_STENCIL;
     r.MOCS = kMocs;
     r.EnableUnormPathInColorPipe = !h.integer;
     r.CubeFaceEnablePositiveZ = r.CubeFaceEnableNegativeZ = r.CubeFaceEnablePositiveY = true;
@@ -207,7 +208,7 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     x.LODPreClampMode = SAMPLER_STATE::CLAMP_MODE_OGL;
     x.MinLOD = clampf(s.min_lod, 0.0f, kHwMaxLod), x.MaxLOD = clampf(s.max_lod, 0.0f, kHwMaxLod);
     x.TextureLODBias = clampf(s.lod_bias, -16.0f, 15.0f);
-    if (t.type == kSurftypeCube) {
+    if (t.type == kSurftypeCube && !s.cube_faces) {
         // seamless cube filtering, all coordinates in CUBE mode (i965 genX_state_upload.c)
         // UNVERIFIED: edge texels against the software pipe's cube sampling
         x.CubeSurfaceControlMode = SAMPLER_STATE::OVERRIDE;

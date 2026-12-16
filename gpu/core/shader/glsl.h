@@ -51,6 +51,7 @@ struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
     bool instancing = false; // GL_ARB_draw_instanced
     bool texture_array = false; // GL_EXT_texture_array
+    bool texture_ms = false;    // GL_ARB_texture_multisample
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
@@ -81,6 +82,8 @@ enum class GlType : uint32_t {
     kISampler1DArray = 0x8DCE, kISampler2DArray = 0x8DCF,
     kUSampler1D = 0x8DD1, kUSampler2D = 0x8DD2, kUSampler3D = 0x8DD3, kUSamplerCube = 0x8DD4,
     kUSampler1DArray = 0x8DD6, kUSampler2DArray = 0x8DD7,
+    kSampler2DMS = 0x9108, kISampler2DMS = 0x9109, kUSampler2DMS = 0x910A,
+    kSampler2DMSArray = 0x910B, kISampler2DMSArray = 0x910C, kUSampler2DMSArray = 0x910D,
 };
 
 // Interned identifier pool

@@ -219,6 +219,11 @@ void glGetIntegerIndexedvEXT(GLenum target, GLuint index, GLint* data) {
         if (data && err.ok()) *data = v[0];
         return;
     }
+    if (target == GL_SAMPLE_MASK_VALUE && tex_ms_ok()) {
+        if (index) return set_err(GL_INVALID_VALUE);
+        if (data) *data = static_cast<GLint>(ctx().sample_mask);
+        return;
+    }
     const int n = indexed_state(target, index, v);
     for (int i = 0; data && i < n; ++i) data[i] = v[i];
 }

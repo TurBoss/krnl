@@ -1760,6 +1760,105 @@ extern "C" int main(int argc, char** argv) {
             glUseProgram(0);
             glDeleteShader(vs), glDeleteShader(fs), glDeleteProgram(p);
         }
+
+        if (ext && strstr(ext, "GL_EXT_transform_feedback")) {
+            // Twelve vectors of uniforms and constants captured from one point
+            const char* vs_s = "#version 120\nuniform vec4 u[12];\n"
+                               "varying vec4 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11;\n"
+                               "void main() { gl_Position = vec4(0.0); v0 = u[0]; v1 = u[1]; v2 = u[2]; v3 = u[3]; v4 = vec4(u[4].xy, 0.0, 0.0);"
+                               " v5 = u[5]; v6 = u[6]; v7 = u[7]; v8 = u[8]; v9 = u[9]; v10 = u[10]; v11 = u[11]; }\n";
+            const char* names[12] = {"v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11"};
+            const GLuint vs = glCreateShader(GL_VERTEX_SHADER), p = glCreateProgram();
+            glShaderSource(vs, 1, &vs_s, nullptr), glCompileShader(vs);
+            glAttachShader(p, vs);
+            glTransformFeedbackVaryings(p, 12, names, GL_INTERLEAVED_ATTRIBS);
+            glLinkProgram(p);
+            glUseProgram(p);
+            float u[48], out[48] = {};
+            for (int i = 0; i < 48; ++i) u[i] = static_cast<float>(i) + 0.5f;
+            glUniform4fv(glGetUniformLocation(p, "u"), 12, u);
+            u[18] = u[19] = 0.0f;
+            GLuint buf = 0;
+            glGenBuffers(1, &buf);
+            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+            glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(out), nullptr, GL_STREAM_READ);
+            glEnable(GL_RASTERIZER_DISCARD);
+            glBeginTransformFeedback(GL_POINTS);
+            glBegin(GL_POINTS), glVertex2f(0, 0), glEnd();
+            glEndTransformFeedback();
+            glDisable(GL_RASTERIZER_DISCARD);
+            glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(out), out);
+            ok = glGetError() == GL_NO_ERROR;
+            for (int i = 0; i < 48; ++i) {
+                if (out[i] == u[i]) continue;
+                uint32_t b;
+                memcpy(&b, &out[i], 4);
+                printf("  v%d.%c = %08x, expected %d + 1/2\n", i / 4, "xyzw"[i % 4], b, i);
+                ok = false;
+            }
+            check("xfb_twelve_vectors", ok);
+            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0), glDeleteBuffers(1, &buf);
+            glUseProgram(0), glDeleteShader(vs), glDeleteProgram(p);
+        }
+
+        if (ext && strstr(ext, "GL_ARB_texture_multisample")) {
+            // A slanted edge in multisampled textures: its samples averaged by a shader match the resolve
+            const char* fs_s = "#version 130\n#extension GL_ARB_texture_multisample : require\nuniform sampler2DMS t; uniform int n;\n"
+                               "void main() { vec4 c = vec4(0.0); for (int i = 0; i < n; ++i) c += texelFetch(t, ivec2(gl_FragCoord.xy), i);"
+                               " gl_FragColor = textureSize(t) == ivec2(64) ? c / float(n) : vec4(1.0, 0.0, 1.0, 1.0); }\n";
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, fs), glLinkProgram(p);
+            GLuint tex[2] = {}, fb = 0;
+            glGenTextures(2, tex), glGenFramebuffers(1, &fb);
+            GLint max = 0;
+            glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &max);
+            ok = glGetError() == GL_NO_ERROR && max >= 4;
+            for (int n = 2; n <= max; n *= 2)
+                for (int zs = 0; zs < 2; ++zs) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+                    for (int i = 0; i < 2; ++i) {
+                        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex[i]);
+                        glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, n, i ? GL_DEPTH24_STENCIL8 : GL_RGBA8, 64, 64, GL_TRUE);
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, i ? GL_DEPTH_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, tex[i], 0);
+                    }
+                    ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && ok;
+                    glViewport(0, 0, 64, 64);
+                    glMatrixMode(GL_PROJECTION), glPushMatrix(), glLoadIdentity(), glMatrixMode(GL_MODELVIEW);
+                    glEnable(GL_DEPTH_TEST), glDepthFunc(GL_ALWAYS);
+                    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    glColor4f(1, 1, 1, 1);
+                    glBegin(GL_TRIANGLES), glVertex3f(-0.9f, -0.8f, -1), glVertex3f(0.8f, -0.7f, -1), glVertex3f(-0.3f, 0.95f, -1), glEnd();
+                    glDisable(GL_DEPTH_TEST), glDepthFunc(GL_LESS);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                    glMatrixMode(GL_PROJECTION), glPopMatrix(), glMatrixMode(GL_MODELVIEW);
+                    glViewport(0, 0, g_W, g_H);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    glBlitFramebuffer(0, 0, 64, 64, 100, 0, 164, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex[zs]);
+                    glUseProgram(p);
+                    glUniform1i(glGetUniformLocation(p, "n"), n);
+                    glRecti(0, 0, 64, 64);
+                    glUseProgram(0);
+                    static uint8_t a[64 * 64 * 4], b[64 * 64 * 4];
+                    glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, a);
+                    glReadPixels(100, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, b);
+                    int bad = 0, edge = 0, first = -1;
+                    for (int i = 0; i < 64 * 64; ++i) {
+                        const int want = zs ? 255 - b[i * 4] : b[i * 4]; // depth 0 inside, 1 outside
+                        edge += b[i * 4] != 0 && b[i * 4] != 255;
+                        if (iabs_val(a[i * 4] - want) <= 2) continue;
+                        if (!bad++) first = i;
+                    }
+                    if (bad || !edge)
+                        printf("  %d samples %s: %d pixels differ, %d edge pixels, first (%d, %d) %u, resolved %u\n", n, zs ? "depth" : "colour", bad,
+                               edge, first & 63, first / 64, first < 0 ? 0u : a[first * 4], first < 0 ? 0u : b[first * 4]);
+                    ok = ok && !bad && edge && glGetError() == GL_NO_ERROR;
+                }
+            check("multisample_textures", ok);
+            glDeleteFramebuffers(1, &fb), glDeleteTextures(2, tex), glDeleteShader(fs), glDeleteProgram(p);
+        }
     }
 
     glSwapBuffers(false);

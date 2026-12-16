@@ -77,6 +77,7 @@ struct Parser {
     Vec<Sym> syms;
     Vec<AttribBind> attribs;
     Vec<OutCopy> copies;
+    bool shadow = false;     // OPTION ARB_fragment_program_shadow
     Vec<uint8_t> tex_target; // per unit: target + 1, 0 unused
     uint32_t scratch[4] = {};
     Vec<uint8_t> written;           // temps written since the last indirection start
@@ -967,7 +968,9 @@ struct Parser {
             else if (accept_word("3D")) tgt = TexTarget::k3D;
             else if (accept_word("CUBE")) tgt = TexTarget::kCube;
             else if (lim.rect && accept_word("RECT")) tgt = TexTarget::kRect;
-            else if (is("SHADOW1D") || is("SHADOW2D") || is("SHADOWRECT")) return error("shadow targets are not supported");
+            else if (shadow && accept_word("SHADOW1D")) tgt = TexTarget::kShadow1D;
+            else if (shadow && accept_word("SHADOW2D")) tgt = TexTarget::kShadow2D;
+            else if (shadow && lim.rect && accept_word("SHADOWRECT")) tgt = TexTarget::kShadowRect;
             else return error("invalid texture target");
             if (!expect(';')) return false;
             if (unit >= tex_target.size() && !tex_target.resize(unit + 1)) return error("out of memory");
@@ -985,7 +988,9 @@ struct Parser {
             const uint32_t t = scratch[1];
             Op op = op_is("TEX") ? Op::kTex : op_is("TXB") ? Op::kTxb : Op::kTxp;
             if (tgt == TexTarget::kCube && op == Op::kTxp) op = Op::kTex;
-            Inst& in = m.emit(op, rdst(t), a[0], op == Op::kTxb ? swizzled(a[0], swz_rep(3)) : Src{});
+            // The depth reference is the third coordinate, the IR has it after the coordinates
+            const Src crd = tgt == TexTarget::kShadow1D ? swizzled(a[0], swz(0, 2, 2, 3)) : a[0];
+            Inst& in = m.emit(op, rdst(t), crd, op == Op::kTxb ? swizzled(a[0], swz_rep(3)) : Src{});
             in.unit = static_cast<uint8_t>(unit), in.target = tgt;
             store(fd, t);
             if (fd.file == File::kTemp) note_write(fd.index);
@@ -1137,6 +1142,9 @@ struct Parser {
             if (precision && precision != hint) return error("conflicting precision hints");
             precision = hint;
             next();
+        } else if (accept_word("ARB_fragment_program_shadow")) {
+            if (vp()) return error(at, "ARB_fragment_program_shadow requires a fragment program");
+            shadow = true;
         } else if (accept_word("ARB_draw_buffers")) {
             if (vp()) return error(at, "ARB_draw_buffers requires a fragment program");
             out.draw_buffers = true;

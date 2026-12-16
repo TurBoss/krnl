@@ -435,7 +435,7 @@ void glCompressedTexSubImage1D(GLenum, GLint, GLint, GLsizei, GLenum, GLsizei, c
 void glGetCompressedTexImage(GLenum target, GLint level, void* img) {
     if (begin_reject()) return;
     const GlContext& g = ctx();
-    const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_tgt(target);
+    const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_img_tgt(target);
     if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
     const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);

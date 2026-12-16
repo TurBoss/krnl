@@ -117,6 +117,8 @@ bool zs_packed(const GlContext& g) { return g.glsl || (g.caps & abi::kDrmCapDept
 
 } // namespace
 
+GLenum fb_base_format(GLenum ifmt) { return rb_base(ifmt); }
+
 // Colour channel sizes of a base format (R, G, B, A)
 void color_bits(GLenum base, abi::PipeFmt fmt, GLint out[4]) {
     GLint n[4];
@@ -148,6 +150,7 @@ struct Image {
     uint32_t rows; // storage height
     abi::PipeFmt fmt;
     uint32_t samples;
+    bool fixed; // sample locations
 };
 GlTexRt* find_rt(GlContext& g, uint32_t tex, uint32_t level, uint32_t layer);
 bool att_image(GlContext& g, const GlAttach& a, Image& im) {
@@ -155,7 +158,7 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     if (a.type == GL_RENDERBUFFER) {
         const GlRbo* r = find_rbo(g, a.name);
         if (!r || !r->created || !r->handle || !r->width || !r->height) return false;
-        im = {r->width, r->height, r->handle, fmt_renderable(r->fmt) ? r->base : GL_NONE, r->rows, r->fmt, r->samples};
+        im = {r->width, r->height, r->handle, fmt_renderable(r->fmt) ? r->base : GL_NONE, r->rows, r->fmt, r->samples, true};
         return true;
     }
     const GlTexture* t = find_tex(g, a.name);
@@ -165,6 +168,7 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     if (face == kCubeFaces && a.layer >= tex_slices(*t, t->depth, a.level)) return false;
     const GlTexRt* rt = find_rt(g, a.name, a.level, a.layer);
     im.rows = rt && rt->width == im.w && rt->height == im.h ? rt->rows : im.h;
+    im.samples = t->samples, im.fixed = t->fixed_samples;
     im.fmt = image_fmt(t->base_fmt, face < kCubeFaces ? t->face_ifmt[face] : t->ifmt);
     // Compressed and shared exponent images are not renderable
     im.base = comp_find(*t, a.level, face) || !fmt_renderable(im.fmt) ? GL_NONE : t->base_fmt;
@@ -174,13 +178,14 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
 GLenum fbo_status(GlContext& g, const GlFbo& f) {
     Image im[kAttCount];
     uint32_t n = 0, samples = 0;
-    bool mixed = false;
+    bool mixed = false, fixed = true;
     for (uint32_t i = 0; i < kAttCount; ++i) {
         const GlAttach& a = f.att[i];
         if (a.type == GL_NONE) continue;
         ++n;
         if (!att_image(g, a, im[i])) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
-        mixed |= n > 1u && im[i].samples != samples, samples = im[i].samples;
+        mixed |= n > 1u && (im[i].samples != samples || im[i].fixed != fixed);
+        samples = im[i].samples, fixed = im[i].fixed;
         const GLenum b = im[i].base;
         const bool ok = i < kAttDepth ? color_base(b)
                       : i == kAttDepth ? b == GL_DEPTH_COMPONENT || b == GL_DEPTH_STENCIL
@@ -308,11 +313,11 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
 
 // Render target of a texture level of the given size with at least so many rows, loaded from the texture when it changed.
 uint32_t rt_get(GlContext& g, uint32_t name, uint32_t level, uint32_t layer, uint32_t w, uint32_t h, uint32_t rows,
-                abi::PipeFmt fmt) {
+                abi::PipeFmt fmt, uint32_t samples) {
     GlTexture* t = find_tex(g, name);
     if (!t) return 0u;
     GlTexRt* rt = find_rt(g, name, level, layer);
-    if (rt && (rt->width != w || rt->height != h || rt->fmt != fmt)) {
+    if (rt && (rt->width != w || rt->height != h || rt->fmt != fmt || rt->samples != samples)) {
         gem_free(rt->handle), *rt = {}, rt = nullptr;
     } else if (rt && rt->rows < rows) {
         if (rt->dirty) rt_store(g, *t, *rt);
@@ -322,10 +327,10 @@ uint32_t rt_get(GlContext& g, uint32_t name, uint32_t level, uint32_t layer, uin
         size_t i = 0;
         while (i < g.tex_rts.count && g.tex_rts[i].handle) ++i;
         if (i == g.tex_rts.count && !g.tex_rts.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), 0u;
-        const uint32_t hnd = gem_new(w, rows, fmt);
+        const uint32_t hnd = gem_new(w, rows, fmt, samples);
         if (!hnd) return set_err(GL_OUT_OF_MEMORY), 0u;
         rt = &g.tex_rts[i];
-        *rt = GlTexRt{name, level, layer, hnd, w, h, t->gen - 1u, rows, false, fmt};
+        *rt = GlTexRt{name, level, layer, hnd, w, h, t->gen - 1u, rows, false, fmt, samples};
     }
     if (rt->gen != t->gen) {
         rt_load(g, *t, *rt);
@@ -384,7 +389,7 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
         if (k == kMaxDrawBuffers) continue;
         const GlAttach& c = f.att[kAttColor + k];
         if (c.type == GL_NONE || !att_image(g, c, im)) continue;
-        const uint32_t h = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h, v.height, im.fmt);
+        const uint32_t h = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h, v.height, im.fmt, im.samples);
         if (draw && c.type == GL_TEXTURE)
             if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
         v.colors[i] = h, v.bases[i] = im.base;
@@ -397,7 +402,7 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
     for (uint32_t i = kAttDepth; i < kAttCount; ++i) {
         const GlAttach& a = f.att[i];
         if (a.type == GL_NONE || !att_image(g, a, im)) continue;
-        v.zs = a.type == GL_RENDERBUFFER ? im.handle : rt_get(g, a.name, a.level, a.layer, im.w, im.h, v.height, im.fmt);
+        v.zs = a.type == GL_RENDERBUFFER ? im.handle : rt_get(g, a.name, a.level, a.layer, im.w, im.h, v.height, im.fmt, im.samples);
         v.zs_fmt = im.fmt;
         if (draw && a.type == GL_TEXTURE)
             if (GlTexRt* rt = find_rt(g, a.name, a.level, a.layer)) rt->dirty = true;
@@ -459,7 +464,8 @@ void tex_attach(GLenum target, GLenum attachment, GLenum textarget, GLuint textu
     if (!t || !t->allocated) return set_err(GL_INVALID_OPERATION);
     // dims 4: a layer (glFramebufferTextureLayer). A 3D attachment renders one slice, a cube map attachment one face (its layer); rectangles have level 0 only
     const uint32_t face = cube_face(textarget);
-    const bool cube = face < kCubeFaces, rect = textarget == GL_TEXTURE_RECTANGLE;
+    const bool cube = face < kCubeFaces, ms = tex_tgt(t->target) >= kTgt2DMS;
+    const bool rect = textarget == GL_TEXTURE_RECTANGLE || ms; // level 0 only
     const bool arr = dims == 4u && tex_layered(*t);
     const bool ok = arr ? true
                   : dims == 1u ? textarget == GL_TEXTURE_1D && t->target == GL_TEXTURE_1D
@@ -619,6 +625,14 @@ void tex_resolve(GlTexture& t) {
         GlTexRt& rt = g.tex_rts[i];
         if (rt.handle && rt.dirty && rt.tex == name) rt_store(g, t, rt);
     }
+}
+
+// Rendering to images that are specified anew is dropped.
+void tex_discard(GlTexture& t) {
+    GlContext& g = ctx();
+    const uint32_t name = tex_name(g, t);
+    for (size_t i = 0; i < g.tex_rts.count; ++i)
+        if (g.tex_rts[i].tex == name) g.tex_rts[i].dirty = false;
 }
 
 // The texture's images changed: bound framebuffers reload their render targets of it.
@@ -879,9 +893,7 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
     if (w && h) {
         const bool zs = !color_base(base);
         r->fmt = !zs ? color_fmt(internalformat) : zs_packed(g) ? ds_fmt(internalformat) : abi::PipeFmt::kZ16Unorm;
-        // The smallest supported count that is not below the requested one
-        for (uint32_t n = 2; samples && !r->samples; n *= 2u)
-            if ((g.pipe_caps.sample_counts & n) && n >= static_cast<uint32_t>(samples)) r->samples = n;
+        r->samples = sample_count(static_cast<uint32_t>(samples));
         r->handle = gem_new(w, h, r->fmt, r->samples);
         if (!r->handle) return set_err(GL_OUT_OF_MEMORY);
         r->width = w, r->height = r->rows = h;
@@ -1071,7 +1083,7 @@ static void read_comp_image(const GlCompImage& im, GLenum format, GLenum type, v
 void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels) {
     if (begin_reject()) return;
     GlContext& g = ctx();
-    const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_tgt(target);
+    const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_img_tgt(target);
     if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
     if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);

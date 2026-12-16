@@ -62,12 +62,12 @@ struct TexInfo {
 TexInfo tex_info(TexTarget t) {
     switch (t) {
     case TexTarget::k1D: return {1, false, false, false};
-    case TexTarget::k2D:
+    case TexTarget::k2D: case TexTarget::k2DMS:
     case TexTarget::kRect: return {2, false, false, false};
     case TexTarget::k3D: return {3, false, false, false};
     case TexTarget::kCube: return {3, false, true, false};
     case TexTarget::k1DArray: return {1, true, false, false};
-    case TexTarget::k2DArray: return {2, true, false, false};
+    case TexTarget::k2DArray: case TexTarget::k2DMSArray: return {2, true, false, false};
     case TexTarget::kCubeArray: return {3, true, true, false};
     case TexTarget::kShadow1D: return {1, false, false, true};
     case TexTarget::kShadow2D: return {2, false, false, true};
@@ -617,6 +617,7 @@ bool Isel::prepass() {
         if (in.op == Op::kKill) p_.kills = true;
         if (op_info(in.op).cls == OpClass::kTex) {
             const TexInfo t = tex_info(in.target);
+            if (is_ms(in.target)) return fail("multisampled textures are not implemented");
             if (in.unit >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
             if (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");

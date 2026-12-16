@@ -1068,6 +1068,29 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_SKIP_DECODE_EXT                    0x8A4A
 #define GL_SAMPLER_BINDING                    0x8919
 #define GL_TEXTURE_IMMUTABLE_FORMAT           0x912F
+#define GL_ABGR_EXT                           0x8000
+#define GL_TEXTURE_CUBE_MAP_SEAMLESS          0x884F
+#define GL_SAMPLE_POSITION                    0x8E50
+#define GL_SAMPLE_MASK                        0x8E51
+#define GL_SAMPLE_MASK_VALUE                  0x8E52
+#define GL_MAX_SAMPLE_MASK_WORDS              0x8E59
+#define GL_TEXTURE_2D_MULTISAMPLE             0x9100
+#define GL_PROXY_TEXTURE_2D_MULTISAMPLE       0x9101
+#define GL_TEXTURE_2D_MULTISAMPLE_ARRAY       0x9102
+#define GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY 0x9103
+#define GL_TEXTURE_BINDING_2D_MULTISAMPLE     0x9104
+#define GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY 0x9105
+#define GL_TEXTURE_SAMPLES                    0x9106
+#define GL_TEXTURE_FIXED_SAMPLE_LOCATIONS     0x9107
+#define GL_SAMPLER_2D_MULTISAMPLE             0x9108
+#define GL_INT_SAMPLER_2D_MULTISAMPLE         0x9109
+#define GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE 0x910A
+#define GL_SAMPLER_2D_MULTISAMPLE_ARRAY       0x910B
+#define GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY   0x910C
+#define GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY 0x910D
+#define GL_MAX_COLOR_TEXTURE_SAMPLES          0x910E
+#define GL_MAX_DEPTH_TEXTURE_SAMPLES          0x910F
+#define GL_MAX_INTEGER_SAMPLES                0x9110
 #define GL_TEXTURE_SWIZZLE_R                  0x8E42
 #define GL_TEXTURE_SWIZZLE_G                  0x8E43
 #define GL_TEXTURE_SWIZZLE_B                  0x8E44
@@ -1287,6 +1310,12 @@ void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stenc
 void glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width);
 void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);
 void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);
+void glTexStorage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+void glTexStorage3DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
+void glTexImage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+void glTexImage3DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
+void glGetMultisamplefv(GLenum pname, GLuint index, GLfloat* val);
+void glSampleMaski(GLuint maskNumber, GLbitfield mask);
 void   glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
 void   glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width,
                                         GLsizei height);

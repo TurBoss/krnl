@@ -49,6 +49,8 @@ Target target_info(TexTarget t) {
     case TexTarget::kShadow1DArray: return {1, 1, 2, false, false};
     case TexTarget::kShadowRect: return {2, kNo, 2, false, true};
     case TexTarget::kShadowCubeArray: return {3, 3, kRefS1, true, false};
+    case TexTarget::k2DMS: return {2, kNo, kNo, false, false};
+    case TexTarget::k2DMSArray: return {2, 2, kNo, false, false};
     }
     return {2, kNo, kNo, false, false};
 }
@@ -310,7 +312,7 @@ void init_unit(TexStage& ts, uint32_t un) {
     const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
     for (uint32_t l = 0; l < u.levels; ++l) {
         TexLevel& lv = u.lv[l];
-        lv.w = mip(t.width, l), lv.h = mip(t.height, l), lv.d = is3d ? mip(depth, l) : vl;
+        lv.w = mip(t.width, l), lv.h = mip(t.height, l), lv.d = is3d ? mip(depth, l) : vl * t.samples; // a plane per sample
         lv.off = pipe::linear_offset(t, l, is3d ? 0 : t.first_layer);
         lv.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
         lv.pitch = fi.compressed ? ((lv.w + 3) / 4) * fi.bytes : lv.w * fi.bytes;
@@ -328,8 +330,8 @@ void init_unit(TexStage& ts, uint32_t un) {
     default: u.dims = 2; break;
     }
     const bool cube = t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray;
-    for (int k = 0; k < 3; ++k) u.wrap[k] = cube ? PipeWrap::kClampToEdge : b.samp.wrap[k];
-    u.cube = cube && t.width == t.height;
+    for (int k = 0; k < 3; ++k) u.wrap[k] = cube && !b.samp.cube_faces ? PipeWrap::kClampToEdge : b.samp.wrap[k];
+    u.cube = cube && t.width == t.height && !b.samp.cube_faces;
     u.compare = b.samp.compare <= static_cast<uint32_t>(PipeCompare::kAlways);
     u.sample = fn.sample, u.fetch = fn.fetch, u.fetch_i = fn.fetch_i;
     u.ok = true;
@@ -473,6 +475,7 @@ void tex_size(const TexUnit& u, const Target& ti, TexTarget tt, const TexReq& q)
             if (tt == TexTarget::k1DArray || tt == TexTarget::kShadow1DArray) r[1] = lv.d;
             else if (ti.dims >= 2 || ti.cube) r[1] = lv.h;
             if (tt == TexTarget::k3D || tt == TexTarget::k2DArray || tt == TexTarget::kShadow2DArray) r[2] = lv.d;
+            else if (tt == TexTarget::k2DMSArray) r[2] = lv.d / u.tex.samples;
             else if (tt == TexTarget::kCubeArray || tt == TexTarget::kShadowCubeArray) r[2] = lv.d / 6;
         }
         for (int k = 0; k < 4; ++k) o.v[k][l] = r[k];
@@ -481,14 +484,17 @@ void tex_size(const TexUnit& u, const Target& ti, TexTarget tt, const TexReq& q)
 
 void tex_fetch(const TexUnit& u, const Target& ti, const TexReq& q) {
     Reg& o = *q.dst;
+    const bool ms = shader::is_ms(q.target);
     for (uint32_t l = 0; l < kLanes; ++l) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         uint32_t vi[4] = {0, 0, 0, 0};
-        const int32_t lod = static_cast<int32_t>(q.src[1]->v[0][l]);
+        const uint32_t smp = ms ? q.src[1]->v[0][l] : 0;
+        const int32_t lod = ms ? (smp < u.tex.samples ? 0 : -1) : static_cast<int32_t>(q.src[1]->v[0][l]);
         if ((q.lanes >> l & 1) && lod >= 0 && static_cast<uint32_t>(lod) <= u.last_level - u.base_level) {
             const TexLevel& lv = u.lv[u.base_level + static_cast<uint32_t>(lod)];
             const uint32_t x = q.src[0]->v[0][l], y = ti.dims >= 2 ? q.src[0]->v[1][l] : 0;
-            const uint32_t z = u.dims == 3 ? q.src[0]->v[2][l] : (ti.layer != kNo ? q.src[0]->v[ti.layer][l] : 0);
+            const uint32_t a = u.dims == 3 ? q.src[0]->v[2][l] : (ti.layer != kNo ? q.src[0]->v[ti.layer][l] : 0);
+            const uint32_t z = ms && a < lv.d ? a * u.tex.samples + smp : a;
             if (lv.ok && x < lv.w && y < lv.h && z < lv.d) {
                 if (u.fetch_i) u.fetch_i(u, lv, x, y, z, vi);
                 else u.fetch(u, lv, x, y, z, v);
@@ -545,7 +551,7 @@ void tex_sample(void* stage, const TexReq& q) {
     const Target ti = target_info(q.target);
     Reg& o = *q.dst;
     if (q.op == Op::kTxs) return tex_size(u, ti, q.target, q);
-    if (!u.ok) {
+    if (!u.ok || shader::is_ms(q.target) != (u.tex.samples > 1)) {
         const float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         for (uint32_t l = 0; l < kLanes; ++l) write_lane(o, l, v, nullptr, q.ret);
         return;

@@ -36,6 +36,8 @@ TexShape shape(S::TexTarget t) {
     case S::TexTarget::kShadow2DArray: return {3, 2, true, true};
     case S::TexTarget::kShadow1DArray: return {2, 1, true, true};
     case S::TexTarget::kShadowCubeArray: return {4, 3, true, true};
+    case S::TexTarget::k2DMS: return {2, 2, false, false};
+    case S::TexTarget::k2DMSArray: return {3, 2, false, true};
     }
     return {2, 2, false, false};
 }
@@ -353,7 +355,7 @@ void Isel::kill(const S::Inst& x) {
 // gather: header dword 2 of gather4 (sampler_header), which always has a header (brw shader_opcode_needs_header)
 void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t gather) {
     SamplerMsg d = s;
-    if (s.op == Sample::kLd || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
+    if (s.op == Sample::kLd || s.op == Sample::kLd2dmsW || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
     // the descriptor has 4 bits for the sampler: a header moves the state pointer of g0.3 for higher ones
     const bool g4 = s.op == Sample::kGather4 || s.op == Sample::kGather4C;
     const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank || g4 ? 1 : 0;
@@ -538,6 +540,11 @@ void Isel::tex(const S::Inst& x) {
         // cube surfaces have Depth = cubes - 1 (render_state.cc, as isl), so resinfo .z is the cube count (brw: no divide)
         sm.op = Sample::kResinfo;
         put(fetch(x.src[0], 0, Type::kUD, false));
+    } else if (txf && S::is_ms(x.target)) { // no MCS surface: the fetch takes zero for its value
+        sm.op = Sample::kLd2dmsW;
+        put(fetch(x.src[1], 0, Type::kUD, false));
+        for (uint32_t k = 0; k < 2; ++k) put(imm(0, Type::kUD));
+        for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (txf) {
         sm.op = Sample::kLd;
         put(coord[0]);

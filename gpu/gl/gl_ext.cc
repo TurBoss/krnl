@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces };
 
 struct Ext {
     const char* name;
@@ -27,6 +27,8 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_mirrored_repeat", kNone},
     {"GL_ARB_texture_compression_rgtc", kRgtc},
     {"GL_ARB_texture_rg", kNone},
+    {"GL_ARB_texture_multisample", kTexMs},
+    {"GL_ARB_texture_storage_multisample", kTexMs},
     {"GL_ARB_vertex_array_object", kNone},
     {"GL_ARB_vertex_buffer_object", kNone},
     {"GL_ARB_window_pos", kNone},
@@ -47,6 +49,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_draw_instanced", kInstancing},
     {"GL_ARB_explicit_attrib_location", kGlsl},
     {"GL_ARB_fragment_program", kGlsl},
+    {"GL_ARB_fragment_program_shadow", kGlsl},
     {"GL_ARB_fragment_shader", kGlsl},
     {"GL_ARB_framebuffer_object", kGlsl},
     {"GL_ARB_framebuffer_sRGB", kSrgb},
@@ -62,6 +65,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_objects", kGlsl},
     {"GL_ARB_shading_language_100", kGlsl},
     {"GL_ARB_shader_texture_lod", kTexLod},
+    {"GL_ARB_seamless_cube_map", kCubeFaces},
     {"GL_ARB_shadow", kShadow},
     {"GL_ARB_texture_compression", kGlsl},
     {"GL_ARB_texture_cube_map", kCube},
@@ -72,6 +76,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_swizzle", kGlsl},
     {"GL_ARB_vertex_program", kGlsl},
     {"GL_ARB_vertex_shader", kGlsl},
+    {"GL_EXT_abgr", kNone},
     {"GL_EXT_blend_color", kGlsl},
     {"GL_EXT_blend_equation_separate", kGlsl},
     {"GL_EXT_blend_minmax", kGlsl},
@@ -126,6 +131,8 @@ bool has(Need n) {
     case kRgtc: return rgtc_ok();
     case kNormWide: return norm_wide_ok();
     case kSamples: return max_samples(g) != 0u;
+    case kTexMs: return tex_ms_ok();
+    case kCubeFaces: return f & abi::kPipeFeatCubeFaces;
     case kTexLod: return f & abi::kPipeFeatInteger;
     case kTexArray: return max_tex_layers() != 0u;
     case kSrgb: return f & abi::kPipeFeatSrgb;
