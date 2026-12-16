@@ -161,7 +161,7 @@ struct GemBo {
 };
 
 constexpr uint64_t kPoolMinBytes = 256u * 1024u; // first mapping of system memory for BOs without VRAM
-constexpr uint64_t kMaxBoBytes = 256u * 1024u * 1024u;
+constexpr uint64_t kMaxBoBytes = 0xfffff000u; // sizes and offsets of the ABI are 32-bit, the heaps refuse what does not fit
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
 constinit gpu::RangeHeap g_slab_heap;
 bool g_vram_heap_ready = false;
@@ -1320,8 +1320,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 
 } // namespace
 
-// Offscreen VRAM for BOs and the 2D engine; returns false when the device has none (or it is exhausted).
-bool gpusrv::vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint64_t align) {
+static bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
     if (!g_vram_heap_ready) {
         const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
@@ -1331,6 +1330,15 @@ bool gpusrv::vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint64_t 
     }
     off = g_vram_heap.alloc(bytes, align);
     return off != 0;
+}
+
+static void vram_give(fb::FbDev*, uint64_t off, uint64_t bytes) { g_vram_heap.release(off, bytes); }
+
+// Offscreen VRAM for BOs and the 2D engine; returns false when the device has none (or it is exhausted).
+bool gpusrv::vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint64_t align) {
+    while (!vram_take(dev, bytes, align, off))
+        if (!dev->hw_vram_reclaim || !dev->hw_vram_reclaim(dev)) return false;
+    return true;
 }
 
 void gpusrv::vram_free(uint64_t off, uint64_t bytes) { g_vram_heap.release(off, bytes); }
@@ -1497,7 +1505,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             volatile uint64_t* z = reinterpret_cast<volatile uint64_t*>(dev->pixels + off / 4u);
             for (uint64_t i = 0; i < aligned / 8; ++i) z[i] = 0;
-        } else if (!(req.flags & abi::kGemFlagScanout) && slab_alloc(ring, aligned, va)) {
+        } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && dev->pipe_tex_vram) &&
+                   slab_alloc(ring, aligned, va)) {
             static bool warned = false;
             if (!warned && want_vram) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
             bo.flags &= ~abi::kGemFlagVram;
@@ -1904,22 +1913,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
 
 } // namespace
 
-// /dev/time: "uptime_ms=... ticks=... us=<microseconds>"
-uint64_t gpusrv::host_now_ns() {
-    if (!g_ring) return 0;
-    const int32_t fd = usr::p9_open(*g_ring, "/dev/time", abi::kOpenRead);
-    if (fd < 0) return 0;
-    char buf[96]{};
-    const int32_t n = usr::p9_read(*g_ring, fd, buf, sizeof(buf) - 1u);
-    usr::ring_call(*g_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
-    uint64_t us = 0;
-    for (int32_t i = 0; i + 3 < n; ++i) {
-        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=' || (i && buf[i - 1] != ' ')) continue;
-        for (int32_t j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint64_t>(buf[j] - '0');
-        break;
-    }
-    return us * 1000u;
-}
+uint64_t gpusrv::host_now_ns() { return g_ring ? usr::clock_us(*g_ring) * 1000u : 0u; }
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
@@ -1930,6 +1924,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     fb::FbDev* dev = fb::probe_fb(ring);
     g_dev = dev;
+    if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give;
 
     static constexpr char kCtlPath[]   = "/dev/fb0/ctl";
     static constexpr char kDataPath[]  = "/dev/fb0/data";

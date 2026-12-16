@@ -41,14 +41,37 @@ There is no USB service. A service that wants a USB device opens a PCI host cont
 
 | Device | Service | Controllers |
 |--------|---------|-------------|
-| HID keyboard, mouse | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
+| HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
 | Mass storage | `blk-srv` | UHCI, OHCI, EHCI, xHCI |
 | Audio | `snd-srv` | UHCI, OHCI |
-| CDC ECM Ethernet (`usb-ecm`) | `net-srv` | EHCI, xHCI |
+| Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | EHCI, xHCI |
 
-Enumeration selects the configuration that holds the wanted class. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM.
+`hid-srv` serves every HID interface of every device on its controller. `hid/core/hid_report.cc` parses the report descriptor and `hid/core/hid_input.cc` turns reports into events; neither depends on USB. A device without a usable descriptor runs in the boot protocol, described by a built-in descriptor.
 
-`net-srv` uses a USB adapter at boot when it finds no supported PCI NIC. `net=usb` on the kernel command line (x86 and x86_64) tries USB first, and `echo scan > /net/ctl` adds an adapter beside the other interfaces (`docs/networking.md`). The isolated driver `usb-ecm-drv` serves an adapter as `/dev/etherN`, which a scan finds, too.
+| Reports | Events |
+|---------|--------|
+| Keyboard, keypad, consumer and system control keys | `/dev/kbd`: Set-1 scancodes, Linux key codes for keys without one |
+| Mouse: buttons, motion, wheel, tilt | `/dev/mouse`: `kBtn`, `kRel` |
+| Tablet, touch screen, pen | `/dev/mouse`: `kAbs` on a scale of 0..65535; the first finger or the tip is the left button, the barrel switch the right one |
+| Touchpad | works as a mouse, the mode it starts in; gestures are not implemented |
+
+`scripts/test-hid-report.cc` tests the parser on the host and takes a file with further descriptors. `scripts/usb-hid-device.cc` emulates a composite input device for QEMU.
+
+For Ethernet, enumeration reads every configuration of a device and selects the best network function: NCM before ECM before RNDIS. A function that fails to start leaves the choice to the next kind. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM.
+
+`net-srv` uses a USB adapter at boot when it finds no supported PCI NIC. `net=usb` on the kernel command line (x86 and x86_64) tries USB first, `net=usb-ncm`, `net=usb-ecm` and `net=usb-rndis` also allow only that driver, and `echo scan > /net/ctl` adds an adapter beside the other interfaces (`docs/networking.md`). The isolated drivers `usb-ncm-drv`, `usb-ecm-drv` and `usb-rndis-drv` serve an adapter as `/dev/etherN`, which a scan finds, too.
+
+The three drivers share one engine (`net/drivers/usb-net.cc`: transfer queues, notifications, link state) and differ in how they set a function up and pack frames into transfers:
+
+| Driver | Transfer | Setup |
+|--------|----------|-------|
+| `usb-ecm` | one frame; a transfer that fills its last packet is followed by an empty one | packet filter |
+| `usb-ncm` | NTB16 block with many frames, up to 16 KiB, aligned as the device asks | NTB parameters, input size, CRC and datagram size |
+| `usb-rndis` | packet messages, several per transfer if the device allows it | initialize, query and set messages; later status messages and keepalives |
+
+Frames leave at once while fewer than two transfers are under way. Behind those they are collected, and the next transfer takes all that fit.
+
+`scripts/usb-net-device.cc` emulates such adapters for QEMU's `usb-redir` and reports every message of the host that breaks the protocol. `scripts/test.sh` uses it if `QEMU_REDIR` names a QEMU (i386 or x86_64) built with `--enable-usb-redir`, and otherwise reports these tests as skipped.
 
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities
 To move device register I/O completely out of the HAL into standalone user-space PCI drivers (`virtio-blk-drv`, `virtio-net-drv`, `e1000-drv`, `fb-drv`):

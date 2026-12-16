@@ -1295,7 +1295,7 @@ bool Front::run() {
         emit(Op::kNop).unit = 1; // final output copies
     if (!map_outputs() || !assemble() || !assign_bindings()) return false;
     const char* e = nullptr;
-    if (!compact_temps(m_, tcls_, &e)) return fail(e ? e : "temp compaction failed");
+    if (!gpu::shader::compact_temps(m_, &tcls_, &e)) return fail(e ? e : "temp compaction failed");
     if (!validate(m_, &e)) return fail(e ? e : "IR validation failed");
     if (refl_) {
         refl_->stage = m_.stage;

@@ -74,6 +74,11 @@ Mem lmem_alloc(Device& d, uint64_t size, uint64_t align, bool cpu_visible) {
 
 void lmem_free(Device& d, Mem& m) {
     if (!m) return;
+    if (m.pooled) {
+        d.base.vram_give(&d.base, m.lmem - d.scanout.lmem, m.size);
+        m = Mem{};
+        return;
+    }
     if (m.gtt) {
         for (uint64_t off = 0; off < m.size; off += kPage)
             d.mmio.wr64(static_cast<uint32_t>(kGsmOffset + ((m.gtt + off) >> 12) * 8), ggtt_pte(d.scratch.lmem));

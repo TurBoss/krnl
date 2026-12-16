@@ -10,7 +10,7 @@
 namespace usb {
 
 // Claim a USB host controller for process `pid` (0 = already owned), enumerate its root ports,
-// and return a hid::HidDev* driving any attached USB HID Boot Keyboard and/or Boot Mouse.
+// and return a hid::HidDev* driving all attached keyboards and pointing devices.
 hid::HidDev* probe_usb_hid_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid = 0);
 
 // Query discovered USB HID device counts/addresses on the active USB HID driver.

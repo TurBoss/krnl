@@ -98,10 +98,10 @@ void vao_release() {
 // Frees deleted buffers that no array state and no texture uses any more
 void sweep_buffers() {
     GlContext& g = ctx();
-    for (size_t i = 0; i < g.buffers.count && g.deleted_bufs; ++i) {
-        const uint32_t id = static_cast<uint32_t>(i + 1u);
-        if (g.buffers[i].deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
-    }
+    if (!g.deleted_bufs) return;
+    g.buffers.each([&](uint32_t id, const GlBuffer& b) {
+        if (b.deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
+    });
 }
 
 // Array objects other than the bound one keep a deleted buffer alive (GL 3.0 appendix D.1.2)
@@ -187,18 +187,22 @@ void glVertexAttribDivisor(GLuint index, GLuint divisor) {
 }
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
+    if (ctx().rec_list_id) return set_err(GL_INVALID_OPERATION); // not allowed in display lists (GL_ARB_draw_instanced)
     if (instances < 0) return set_err(GL_INVALID_VALUE);
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawArrays(mode, first, count); });
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
+    if (g.in_begin || (g.core && draw_invalid())) return set_err(GL_INVALID_OPERATION);
     if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_arrays(mode, first, count, static_cast<uint32_t>(instances));
 }
 
 void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances) {
+    if (ctx().rec_list_id) return set_err(GL_INVALID_OPERATION);
     if (instances < 0) return set_err(GL_INVALID_VALUE);
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawElements(mode, count, type, indices); });
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
+    if (g.in_begin || (g.core && (draw_invalid() || !g.bound_ibo))) return set_err(GL_INVALID_OPERATION);
     if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_elements(mode, count, type, indices, static_cast<uint32_t>(instances));
 }
 

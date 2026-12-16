@@ -259,7 +259,7 @@ void unlink_pipe(EhciHcd* d, UsbPipe* p) {
 }
 
 bool ehci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
-    if (!p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->slots + 1u > kMaxPipeTds || p->buf_size > 4u * kPage) return false;
+    if (!p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->slots + 1u > kMaxPipeTds) return false;
     p->hc_va = usb_dma_alloc(*hcd->ring, kPipeMem, &p->hc_pa, hcd->dma_limit);
     if (!p->hc_va) return false;
     start_pipe(self(hcd), p);

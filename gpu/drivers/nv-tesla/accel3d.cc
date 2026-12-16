@@ -623,8 +623,12 @@ void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32
 
 namespace {
 
-Surf2d pitch_of(const CSurf& c) { return {kVmBase + c.key, c.pitch_px * 4, c.w, c.h, false}; }
-Surf2d block_of(const CSurf& c) { return {kVmColorBase + c.mem.vram, 0, c.w, c.h, true}; }
+constexpr uint32_t kFmtRgba32f = 0xc0; // G80_SURFACE_FORMAT_RGBA32_FLOAT
+uint32_t units(const CSurf& c) { return c.b128 ? 4 : 1; } // 4-byte texels per copy texel
+Surf2d pitch_of(const CSurf& c) {
+    return {kVmBase + c.key, c.pitch_px * 4, c.w / units(c), c.h, false, c.b128 ? kFmtRgba32f : kFmtBgra8};
+}
+Surf2d block_of(const CSurf& c) { return {csurf_va(c), 0, c.w / units(c), c.h, true, c.b128 ? kFmtRgba32f : kFmtBgra8}; }
 
 // 2D pitch surfaces need 64-byte pitches and 256-byte bases: other targets copy row by row (as zeta_copy)
 bool pitch_aligned(const CSurf& c) { return !((c.pitch_px * 4) & 63) && !(c.key & 0xff); }
@@ -633,17 +637,19 @@ bool csurf_copy(Device& d, const CSurf& c, bool to_pitch) {
     if (pitch_aligned(c)) {
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
-        to_pitch ? copy2d(pb, pitch_of(c), block_of(c), c.w, c.h) : copy2d(pb, block_of(c), pitch_of(c), c.w, c.h);
+        const uint32_t cw = c.w / units(c);
+        to_pitch ? copy2d(pb, pitch_of(c), block_of(c), cw, c.h) : copy2d(pb, block_of(c), pitch_of(c), cw, c.h);
         return true;
     }
     const Surf2d blk = block_of(c);
+    const uint32_t tb = 4 * units(c), cw = c.w / units(c);
     for (uint32_t y = 0; y < c.h; ++y) {
         const uint64_t row = c.key + uint64_t{y} * c.pitch_px * 4, base = row & ~uint64_t{0xff};
-        const uint32_t x = static_cast<uint32_t>(row - base) / 4, w = x + c.w;
-        const Surf2d line{kVmBase + base, (w * 4 + 63) & ~63u, w, 1, false};
+        const uint32_t x = static_cast<uint32_t>(row - base) / tb, w = x + cw;
+        const Surf2d line{kVmBase + base, (w * tb + 63) & ~63u, w, 1, false, blk.fmt};
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
-        to_pitch ? copy_rect(pb, line, blk, x, 0, 0, y, c.w, 1) : copy_rect(pb, blk, line, 0, y, x, 0, c.w, 1);
+        to_pitch ? copy_rect(pb, line, blk, x, 0, 0, y, cw, 1) : copy_rect(pb, blk, line, 0, y, x, 0, cw, 1);
     }
     return true;
 }
@@ -723,10 +729,11 @@ CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px) {
 }
 
 // The colour copy of a pitch target, made current (`fill`: the caller overwrites it completely).
-CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill) {
+CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128) {
     Accel& a = *d.accel;
     CSurf* c = csurf_find(a, key, pitch_px);
-    if (c && (c->w != w || c->h != h)) {
+    if (b128 && ((w & 3) || (key & 15))) return nullptr; // whole RGBA32_FLOAT texels
+    if (c && (c->w != w || c->h != h || c->b128 != b128)) {
         csurf_release(d, *c);
         *c = a.cs[a.cs.size() - 1];
         a.cs.pop();
@@ -745,7 +752,7 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
             }
         }
         CSurf n;
-        n.key = key, n.pitch_px = pitch_px, n.w = w, n.h = h;
+        n.key = key, n.pitch_px = pitch_px, n.w = w, n.h = h, n.b128 = b128;
         const uint64_t bytes = uint64_t{(w + 15) & ~15u} * ((h + 3) & ~3u) * 4;
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000))) {
             if (pad_drop_oldest(d)) continue;
@@ -765,6 +772,13 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
     c->clean = false;
     c->last_use = next_seq(d);
     return c;
+}
+
+bool csurf_unwide(Device& d, CSurf*& c) {
+    if (!c || !c->b128) return true;
+    const bool ok = resolve_one(d, *c);
+    c = nullptr;
+    return ok;
 }
 
 namespace {
@@ -1186,6 +1200,7 @@ bool draw_hw(Device& d, const Draw& dr) {
     // Zeta needs a block-linear colour target; without depth a current copy stays the target (order, no load).
     CSurf* cs = csurf_find(a, dst, dr.pitch_px);
     if (cs && !cs->active && !cs->clean) cs = nullptr;
+    if (!csurf_unwide(d, cs)) return false;
     if (has_z || cs) {
         if (cs && (cs->w != W || cs->h != H) && !has_z) W = cs->w, H = cs->h;
         if (!(cs = csurf_acquire(d, dst, dr.pitch_px, W, H, false))) return false;
@@ -1485,7 +1500,7 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
         if (!c.active || c.key != key) continue;
         if (x >= c.w || y >= c.h) break;
         const uint32_t rw = w < c.w - x ? w : c.w - x, rh = h < c.h - y ? h : c.h - y;
-        if ((rw == c.w && rh == c.h) || !pitch_aligned(c)) { // unaligned pitch surfaces copy row by row
+        if ((rw == c.w && rh == c.h) || !pitch_aligned(c) || c.b128) { // unaligned pitch surfaces copy row by row
             if (!resolve_one(d, c)) return false;
             break;
         }
@@ -2022,7 +2037,9 @@ bool fill_2d(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t 
     batch_flush(d);
     // A current colour copy, or one the fill overwrites completely, takes the fill and skips a copy each way.
     uint64_t vram;
-    if (CSurf* c = to_vram(d, dst, 4, vram) ? csurf_find(*d.accel, vram, pitch_px) : nullptr) {
+    CSurf* fc = to_vram(d, dst, 4, vram) ? csurf_find(*d.accel, vram, pitch_px) : nullptr;
+    if (!csurf_unwide(d, fc)) return false;
+    if (CSurf* c = fc) {
         const bool full = !x && !y && w == c->w && h == c->h;
         if (uint64_t{x} + w <= c->w && uint64_t{y} + h <= c->h && (c->active || full)) {
             if ((c = csurf_acquire(d, vram, pitch_px, c->w, c->h, full)) && fill_block(d, *c, x, y, w, h, rgb))
@@ -2073,6 +2090,7 @@ bool hw_tex_copy(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t 
     csurf_dirty(d, dv, uint64_t{dst_pitch_px} * dst_h * bpp);
     // A current block-linear colour copy is the up to date source; the pitch surface otherwise.
     CSurf* c = csurf_find(*d.accel, sv, src_pitch_px);
+    if (!csurf_unwide(d, c)) return false;
     const Surf2d src = c && c->active ? block_of(*c) : Surf2d{kVmBase + sv, src_pitch_px * 4, src_pitch_px, src_h, false};
     const Surf2d dst{kVmBase + dv, dst_pitch_px * bpp, dst_pitch_px, dst_h, false, fmt};
     constexpr uint32_t kRowsPerPb = 64;
@@ -2150,6 +2168,7 @@ bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     if (!to_vram(d, off, d.base.fb_bytes, sv)) return false;
     // A current colour copy is scanned out as it is once its rendering is done, sparing the resolve.
     CSurf* c = csurf_find(*d.accel, sv, d.base.pitch / 4);
+    if (c && c->b128) c = nullptr; // written back by resolve_colour below
     if (c && (c->active || c->clean) && c->w >= d.base.width && c->h >= d.base.height) {
         wait_seq(d, c->last_use);
         if (nv::disp_flip(d, c->mem.vram, (c->w + 15) / 16, vsync)) return true;

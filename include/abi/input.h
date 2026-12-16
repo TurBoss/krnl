@@ -11,8 +11,9 @@ namespace abi {
 enum class InputEvType : uint16_t {
     kSync  = 0,
     kKey   = 1, // code = scancode/keycode, value = 1 (press) / 0 (release), ascii in flags
-    kRel   = 2, // code = 0 (X) / 1 (Y) / 2 (Wheel), value = signed delta
+    kRel   = 2, // code = 0 (X) / 1 (Y) / 2 (Wheel) / 3 (horizontal wheel), value = signed delta
     kBtn   = 3, // code = 0 (Left) / 1 (Right) / 2 (Middle), value = 1 (down) / 0 (up)
+    kAbs   = 4, // code = 0 (X) / 1 (Y), value = position on the screen, 0..65535
 };
 
 struct InputEvent {

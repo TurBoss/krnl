@@ -158,6 +158,7 @@ struct QueryObj {
     uint64_t sw = 0;
     uint64_t t0 = 0; // kTimeElapsed without a driver timer: CPU clock at begin
     bool active = false;
+    bool now = false; // kPipeQueryNow
 };
 
 // Query whose driver interval is open: draws of other clients must not reach it.
@@ -1030,6 +1031,29 @@ void timer_end(fb::FbDev* dev, QueryObj& q) {
     q.sw += host_now_ns() - q.t0;
 }
 
+// Fences need the driver's only when ended; others idle the GPU there
+void fence_end(fb::FbDev* dev, QueryObj& q) {
+    if (!hw_mode(dev)) return;
+    if (hw_queries(dev) && (q.hw || (q.hw = dev->pipe_query_create(dev, q.type))) && dev->pipe_query_begin(dev, q.hw) &&
+        dev->pipe_query_end(dev, q.hw))
+        return;
+    if (q.hw) query_reset(dev, q);
+    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+}
+
+// The driver's clock after the GPU, otherwise the same clock or the CPU's read once the GPU idles
+void timestamp_end(fb::FbDev* dev, QueryObj& q) {
+    const bool clock = hw_mode(dev) && dev->pipe_timestamp;
+    if (hw_mode(dev) && !q.now) {
+        if (clock && hw_queries(dev) && (q.hw = dev->pipe_query_create(dev, q.type)) && dev->pipe_query_begin(dev, q.hw) &&
+            dev->pipe_query_end(dev, q.hw))
+            return;
+        query_reset(dev, q);
+        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    }
+    q.sw = clock ? dev->pipe_timestamp(dev) : host_now_ns();
+}
+
 int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, uint32_t flags) {
     if (!id || type >= abi::kPipeQueryTypes || pc.active_q[type]) return abi::kErrInval;
     QueryObj* q = find_query(pc, id);
@@ -1041,7 +1065,7 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, 
     }
     const auto t = static_cast<abi::PipeQueryType>(type);
     if (!(flags & abi::kPipeQueryResume) || q->type != t) query_reset(dev, *q);
-    q->type = t;
+    q->type = t, q->now = (flags & abi::kPipeQueryNow) != 0u;
     if (t == abi::PipeQueryType::kTimeElapsed && !timer_begin(dev, *q)) return abi::kErrNotImpl;
     q->active = true;
     pc.active_q[type] = q;
@@ -1053,6 +1077,10 @@ int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     if (!q || !q->active) return abi::kErrInval;
     if (q->type == abi::PipeQueryType::kTimeElapsed) {
         timer_end(dev, *q);
+    } else if (q->type == abi::PipeQueryType::kFence) {
+        fence_end(dev, *q);
+    } else if (q->type == abi::PipeQueryType::kTimestamp) {
+        timestamp_end(dev, *q);
     } else {
         // A query without draws still completes after the work before it
         if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);

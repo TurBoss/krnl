@@ -39,6 +39,7 @@ size_t          g_kbd_count = 0;
 abi::InputEvent g_mouse_batch[kInputBatchCap]{};
 size_t          g_mouse_head = 0;
 size_t          g_mouse_count = 0;
+int32_t         g_mouse_pos[2]{};
 
 SDL_Scancode translate_krnl_scancode(const abi::InputEvent& ev) {
     // Map PS/2 Set-1 scancodes to USB HID Usage Page 0x07 (SDL2 SDL_SCANCODE_*).
@@ -84,6 +85,10 @@ SDL_Scancode translate_krnl_scancode(const abi::InputEvent& ev) {
     case 83:  return 76;  // DELETE
     case 87:  return 68;  // F11
     case 88:  return 69;  // F12
+    case 96:  return 88;  case 98: return 84;  // KP_ENTER, KP_DIVIDE
+    case 97:  return 228; case 100: return 230; // RCTRL, RALT
+    case 99:  return 70;  case 119: return 72;  // PRINTSCREEN, PAUSE
+    case 125: return 227; case 126: return 231; case 127: return 101; // LGUI, RGUI, APPLICATION
     default:  return 0;   // SDL_SCANCODE_UNKNOWN
     }
 }
@@ -142,6 +147,14 @@ SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
     case 83:  return SDLK_DELETE;
     case 87:  return SDLK_F11;
     case 88:  return SDLK_F12;
+    case 58:  return SDLK_CAPSLOCK;
+    case 97:  return SDLK_RCTRL;
+    case 99:  return SDLK_PRINTSCREEN;
+    case 100: return SDLK_RALT;
+    case 119: return SDLK_PAUSE;
+    case 125: return SDLK_LGUI;
+    case 126: return SDLK_RGUI;
+    case 127: return SDLK_MENU;
     default:  return SDLK_UNKNOWN;
     }
 }
@@ -430,21 +443,29 @@ int SDL_PollEvent(SDL_Event* event) {
             if (ev.type == static_cast<uint16_t>(abi::InputEvType::kBtn)) {
                 event->type = ev.value ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
                 event->button.type = event->type;
-                event->button.button = static_cast<Uint8>(ev.code == 0 ? SDL_BUTTON_LEFT
-                                                          : (ev.code == 1 ? SDL_BUTTON_RIGHT : SDL_BUTTON_MIDDLE));
+                event->button.button = static_cast<Uint8>(ev.code == 1 ? SDL_BUTTON_RIGHT : ev.code == 2 ? SDL_BUTTON_MIDDLE
+                                                                       : ev.code == 0 ? SDL_BUTTON_LEFT : ev.code + 1);
+                event->button.x = g_mouse_pos[0];
+                event->button.y = g_mouse_pos[1];
                 event->button.state = ev.value ? 1 : 0;
                 return 1;
             }
-            if (ev.type == static_cast<uint16_t>(abi::InputEvType::kRel)) {
-                if (ev.code == 2) {
+            const bool abs = ev.type == static_cast<uint16_t>(abi::InputEvType::kAbs) && ev.code < 2;
+            if (abs || ev.type == static_cast<uint16_t>(abi::InputEvType::kRel)) {
+                if (ev.code >= 2) {
                     event->type = SDL_MOUSEWHEEL;
                     event->wheel.type = SDL_MOUSEWHEEL;
-                    event->wheel.y = ev.value;
+                    (ev.code == 2 ? event->wheel.y : event->wheel.x) = ev.value;
                 } else {
                     event->type = SDL_MOUSEMOTION;
                     event->motion.type = SDL_MOUSEMOTION;
-                    event->motion.xrel = (ev.code == 0) ? ev.value : 0;
-                    event->motion.yrel = (ev.code == 1) ? ev.value : 0;
+                    const int32_t size = ev.code ? g_win.h : g_win.w;
+                    int32_t& pos = g_mouse_pos[ev.code];
+                    const int32_t to = abs ? static_cast<int32_t>(static_cast<int64_t>(ev.value) * (size - 1) / 65535) : pos + ev.value;
+                    (ev.code ? event->motion.yrel : event->motion.xrel) = to - pos;
+                    pos = to < 0 ? 0 : to >= size ? size - 1 : to;
+                    event->motion.x = g_mouse_pos[0];
+                    event->motion.y = g_mouse_pos[1];
                 }
                 return 1;
             }

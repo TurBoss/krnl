@@ -320,7 +320,7 @@ for pat in \
     '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
     'state=ESTABLISHED wire_tcp=1 tx=14( |\))' \
     '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
-    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${e1k_out}"; then
@@ -410,7 +410,7 @@ for pat in \
     '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
     '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
     '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
-    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
     '\[sh\] blk_drv OK \(drv=ahci-drv pid=[0-9]+ caps=0x2 mbr=0x55aa\)' \
     '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
     '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
@@ -541,31 +541,136 @@ do
 done
 echo "PASS (xhci)"
 
-for hub in "" "-device usb-hub,bus=xhci.0,port=1"; do
-echo "=== Testing USB CDC ECM Ethernet (x86, xHCI${hub:+, behind a hub}) ==="
-rm -f build/test-disk.img
+echo "=== Testing the HID report parser on the host ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -Iuser -Ihid \
+    -o build/test-hid-report scripts/test-hid-report.cc hid/core/hid_report.cc hid/core/hid_input.cc
+build/test-hid-report | grep -v '^ok'
+rm -f build/test-hid-report
+echo "PASS (hid-report)"
+
+# The emulated adapters and input devices need a QEMU with usb-redir (QEMU_REDIR, i386 or x86_64)
+QEMU_REDIR="${QEMU_REDIR:-qemu-system-i386}"
+have_redir=1
+grep -q '"usb-redir"' <<<"$("$QEMU_REDIR" -device help 2>/dev/null)" || have_redir=0
+
+if [[ $have_redir == 0 ]] || ! g++ -std=c++20 -O2 -Wall -Wextra -o build/usb-hid-device scripts/usb-hid-device.cc -lusbredirparser; then
+    echo "SKIP (usb-hid-device): needs libusbredirparser and a QEMU with usb-redir"
+else
+while read -r hc opts; do
+echo "=== Testing emulated USB input device (x86, ${hc}) ==="
+rm -f build/test-disk.img build/usb-hid.*
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-ecm_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+# shellcheck disable=SC2086
+build/usb-hid-device build/usb-hid.usb $opts > build/usb-hid.log 2>&1 &
+usb_dev=$!
+hid_out="$(timeout 40 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
-    -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat \
-    -device qemu-xhci,id=xhci ${hub} -device usb-net,bus=xhci.0,port=${hub:+1.}1,netdev=net0,mac=52:54:00:12:34:56 \
+    -chardev socket,id=usb0,path=build/usb-hid.usb,server=on,wait=off \
+    -device "$hc",id=usb -device usb-redir,chardev=usb0,bus=usb.0 \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
-for pat in \
-    '\[sh\] 52:54:00:12:34:56 ' \
-    '\[sh\] dhcp=OK\(lease\) ip=10\.0\.2\.15/24' \
-    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
-    '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
-    '\[sh\] exit 0'
-do
-    if ! grep -Eq "${pat}" <<<"${ecm_out}"; then
-        echo "FAIL (usb-ecm): missing expected pattern: ${pat}"
-        echo "${ecm_out}"
+if ! wait "$usb_dev"; then
+    echo "FAIL (usb-hid-device ${hc}): the device objected"
+    cat build/usb-hid.log
+    exit 1
+fi
+hid_events="$(awk '{ sub(/\r$/, "") } $2 == "hid_events" { $1 = $2 = $3 = ""; printf "%s ", $0 }' <<<"$hid_out")"
+want="key42=1 key37=1'K key42=0 key37=0'k key113=1 key113=0 key142=1 key142=0"
+[[ $opts == *touchpad* ]] && want+=" rel0=7 rel1=-9 abs0=32768 abs1=65535 btn0=1 btn0=0"
+for ev in $want; do
+    if [[ " $hid_events " != *" $ev "* ]]; then
+        echo "FAIL (usb-hid-device ${hc}): missing event ${ev} in: ${hid_events}"
+        echo "${hid_out}"
         exit 1
     fi
 done
-echo "PASS (usb-ecm)"
+echo "PASS (usb-hid-device ${hc} ${opts})"
+done <<'ROWS'
+qemu-xhci keyboard,keys,touchpad,touchscreen
+usb-ehci keyboard,keys,touchpad,touchscreen speed=2
+pci-ohci keyboard,keys,touchpad,touchscreen
+pci-ohci noreport,keys
+ROWS
+rm -f build/usb-hid.* build/usb-hid-device
+fi
+
+# usb_net_check <name> <driver> <output>
+usb_net_check() {
+    local pat
+    for pat in \
+        '\[sh\] 52:54:00:12:34:56 ' \
+        '\[sh\] dhcp=OK\(lease\) ip=10\.0\.2\.15/24' \
+        '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
+        '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
+        "eth0 wired mac 52:54:00:12:34:56 driver $2 .*up link" \
+        '\[sh\] exit 0'
+    do
+        if ! grep -Eq "${pat}" <<<"$3"; then
+            echo "FAIL ($1): missing expected pattern: ${pat}"
+            echo "$3"
+            exit 1
+        fi
+    done
+}
+
+# QEMU's adapter offers RNDIS and ECM
+for row in "usb-ecm" "usb-ecm hub" "usb-rndis"; do
+read -r drv hub <<<"$row"
+echo "=== Testing USB Ethernet adapter (x86, xHCI, ${drv}${hub:+, behind a hub}) ==="
+rm -f build/test-disk.img
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+usb_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat \
+    -device qemu-xhci,id=xhci ${hub:+-device usb-hub,bus=xhci.0,port=1} \
+    -device usb-net,bus=xhci.0,port=${hub:+1.}1,netdev=net0,mac=52:54:00:12:34:56 \
+    -kernel build/x86-pc-bios/krnl.elf -append "net=${drv}" < /dev/null 2>&1 || true)"
+usb_net_check "$drv" "$drv" "$usb_out"
+echo "PASS (${drv}${hub:+ ${hub}})"
 done
+
+# The emulated adapter has NCM and checks every message
+if [[ $have_redir == 0 ]]; then
+    echo "SKIP (usb-ncm, usb-net-device): ${QEMU_REDIR} has no usb-redir device"
+elif ! g++ -std=c++20 -O2 -Wall -Wextra -o build/usb-net-device scripts/usb-net-device.cc -lusbredirparser; then
+    echo "SKIP (usb-ncm, usb-net-device): no usbredirparser library"
+else
+while read -r drv hc functions opts; do
+echo "=== Testing emulated USB adapter (x86, ${hc}, ${functions}${opts:+, ${opts}}) ==="
+rm -f build/test-disk.img build/usb-net.*
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+# shellcheck disable=SC2086
+build/usb-net-device build/usb-net.usb build/usb-net.net "$functions" $opts > build/usb-net.log 2>&1 &
+usb_dev=$!
+usb_out="$(timeout 40 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -netdev hubport,id=hub0,hubid=0,netdev=net0 \
+    -netdev stream,id=net1,server=on,addr.type=unix,addr.path=build/usb-net.net -netdev hubport,id=hub1,hubid=0,netdev=net1 \
+    -chardev socket,id=usb0,path=build/usb-net.usb,server=on,wait=off \
+    -device "$hc",id=usb -device usb-redir,chardev=usb0,bus=usb.0 \
+    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+if ! wait "$usb_dev"; then
+    echo "FAIL (usb-net-device): the adapter objected"
+    cat build/usb-net.log
+    exit 1
+fi
+usb_net_check "usb-net-device ${functions}" "$drv" "$usb_out"
+tail -1 build/usb-net.log
+echo "PASS (usb-net-device ${functions})"
+done <<'ROWS'
+usb-ncm qemu-xhci vendor,ecm,ncm hold=2000
+usb-ncm qemu-xhci ncm speed=3 ndps=3 blocklen=0 in=65536 out=65536 hold=2000
+usb-ncm usb-ehci ncm div=32 rem=2 ndpalign=16 frames=3 hold=2000
+usb-ncm usb-ehci ncm in=2048 out=2048 caps=0
+usb-ecm qemu-xhci ncm,ecm fail=1
+usb-ecm usb-ehci ecm,rndis
+usb-rndis usb-ehci rndis out=8192 frames=4 rndisalign=3 hold=2000
+usb-rndis qemu-xhci rndis speed=3 out=1558
+ROWS
+rm -f build/usb-net.* build/usb-net-device
+fi
 
 echo "=== Testing several Ethernet interfaces, each on its own network (x86) ==="
 rm -f build/test-disk.img
@@ -585,7 +690,7 @@ for pat in \
     'inet 10\.0\.3\.15/24 dhcp' \
     'inet 10\.0\.4\.15/24 dhcp' \
     '\[sh\] ext2_rw OK' \
-    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${multi_out}"; then

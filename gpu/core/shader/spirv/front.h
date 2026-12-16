@@ -380,7 +380,6 @@ template <class Less> bool sort_idx(Vec<uint32_t>& v, Less less) {
     return true;
 }
 
-bool compact_temps(Module& m, const Vec<uint8_t>& var_class, const char** err);
 bool has_result(uint16_t op);
 
 } // namespace gpu::shader::spv

@@ -389,14 +389,15 @@ bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint
         if (r.binding >= P::kMaxCbufs) continue;
         const HwCbuf& c = cb[r.binding];
         const uint64_t at = uint64_t{r.vec4} * 16;
-        if (at + 16 > c.bytes) continue; // beyond the bound range: zero
+        if (at >= c.bytes) continue; // beyond the bound range: zero, also the rest of a vec4
+        const uint32_t n = c.bytes - at < 16 ? static_cast<uint32_t>(c.bytes - at) / 4 : 4;
         if (c.cpu) {
-            __builtin_memcpy(dst, c.cpu + at, 16);
+            __builtin_memcpy(dst, c.cpu + at, n * 4);
         } else if (c.addr) {
             // UBO data in VRAM: copied by the command streamer ahead of the constant fetch
             // UNVERIFIED: visibility to the push constant fetch after the CS-stall / constant-invalidate PIPE_CONTROL
             copied = true;
-            for (uint32_t w = 0; w < 4; ++w) {
+            for (uint32_t w = 0; w < n; ++w) {
                 MI_COPY_MEM_MEM m;
                 m.DestinationMemoryAddress = out + 16 * k + 4 * w;
                 m.SourceMemoryAddress = c.addr + at + 4 * w;
@@ -752,7 +753,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         sba.GeneralStateMOCS = sba.StatelessDataPortAccessMOCS = sba.SurfaceStateMOCS = sba.DynamicStateMOCS = kMocs;
         sba.IndirectObjectMOCS = sba.InstructionMOCS = sba.BindlessSurfaceStateMOCS = kMocs;
         sba.BindlessSamplerStateMOCS = kMocs;
-        sba.InstructionBaseAddress = r.kernels.gtt;
+        sba.InstructionBaseAddress = 0; // kernels are anywhere in the 4 GiB of the GGTT
         sba.GeneralStateBufferSizeModifyEnable = sba.DynamicStateBufferSizeModifyEnable = true;
         sba.IndirectObjectBufferSizeModifyEnable = sba.InstructionBuffersizeModifyEnable = true;
         sba.GeneralStateBufferSize = sba.DynamicStateBufferSize = 0xfffff;
