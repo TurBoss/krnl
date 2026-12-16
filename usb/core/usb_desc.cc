@@ -1,0 +1,181 @@
+// USB configuration descriptors: functions and their endpoints
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "core/usb.h"
+
+namespace usb {
+namespace {
+
+bool is_net_interface(UsbNetKind kind, const uint8_t* d) {
+    const uint8_t cls = d[5], sub = d[6], proto = d[7];
+    if (kind == UsbNetKind::kNcm) return cls == kClassComm && sub == kSubClassNcm;
+    if (kind == UsbNetKind::kEcm) return cls == kClassComm && sub == kSubClassEcm;
+    // RNDIS has no class code of its own: vendor specific ACM, "RF" wireless controller, ActiveSync and Ethernet.
+    return (cls == kClassComm && sub == kSubClassAcm && proto == 0xFFu) || (cls == kClassWireless && sub == 1u && proto == 3u) ||
+           (cls == kClassMisc && ((sub == 1u && proto == 1u) || (sub == 4u && proto == 1u)));
+}
+
+// Finds the communications interface of a network function and the data setting with both bulk pipes.
+bool parse_net_kind(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
+    UsbNetFunction f{};
+    bool in_comm = false, have_comm = false, have_union = false, have_eth = false;
+    auto complete = [&] { return have_comm && (kind == UsbNetKind::kRndis || (have_union && have_eth)); };
+    auto walk = [&](auto&& visit) {
+        for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+            if (!visit(cfg + off, cfg[off])) return;
+        }
+    };
+    walk([&](const uint8_t* d, uint8_t n) {
+        if (d[1] == kDescInterface && n >= 9u) {
+            if (complete()) return false;
+            in_comm = is_net_interface(kind, d);
+            if (in_comm) {
+                f = UsbNetFunction{};
+                f.ctrl_iface = d[2];
+                f.data_iface = static_cast<uint8_t>(d[2] + 1u); // RNDIS devices may leave the union descriptor out
+                have_comm = true;
+                have_union = have_eth = false;
+            }
+        } else if (in_comm && d[1] == kDescCsInterface && n >= 5u && d[2] == kCdcUnion) {
+            f.data_iface = d[4];
+            have_union = true;
+        } else if (in_comm && d[1] == kDescCsInterface && n >= 13u && d[2] == kCdcEthernet) {
+            f.mac_string = d[3];
+            f.max_segment = abi::rd_le16(d + 8);
+            have_eth = true;
+        } else if (in_comm && d[1] == kDescCsInterface && n >= 6u && d[2] == kCdcNcm) {
+            f.ncm_caps = d[5];
+        } else if (in_comm && d[1] == kDescEndpoint && n >= 7u && (d[2] & 0x80u) && (d[3] & 3u) == 3u) {
+            f.ep_notify = d[2] & 0x0Fu;
+            f.max_pkt_notify = abi::rd_le16(d + 4) & 0x7FFu;
+            f.notify_interval = d[6];
+        }
+        return true;
+    });
+    if (!complete()) return false;
+
+    bool in_data = false;
+    uint8_t* burst = nullptr;
+    walk([&](const uint8_t* d, uint8_t n) {
+        if (d[1] == kDescInterface && n >= 9u) {
+            if (f.ep_in && f.ep_out) return false;
+            in_data = d[2] == f.data_iface && d[5] == kClassCdcData;
+            if (in_data) {
+                f.data_alt = d[3];
+                f.ep_in = f.ep_out = 0;
+            }
+            burst = nullptr;
+        } else if (in_data && d[1] == kDescEndpoint && n >= 7u) {
+            burst = nullptr;
+            if ((d[3] & 3u) != 2u) return true;
+            const bool is_in = (d[2] & 0x80u) != 0u;
+            (is_in ? f.ep_in : f.ep_out) = d[2] & 0x0Fu;
+            (is_in ? f.max_pkt_in : f.max_pkt_out) = abi::rd_le16(d + 4) & 0x7FFu;
+            burst = is_in ? &f.burst_in : &f.burst_out;
+        } else if (burst && d[1] == kDescSsCompanion && n >= 6u) {
+            *burst = d[2];
+        }
+        return true;
+    });
+    if (!f.ep_in || !f.ep_out || !f.max_pkt_in || !f.max_pkt_out) return false;
+    f.present     = true;
+    f.kind        = kind;
+    *out = f;
+    return true;
+}
+
+} // namespace
+
+void parse_functions(const uint8_t* cfg, uint16_t total_len, UsbFunctions* out) {
+    uint16_t off = 0;
+    uint8_t cur_iface = 0, cur_alt = 0, cur_cls = 0, cur_sub = 0, cur_proto = 0;
+    uint8_t aud_ch = 2u, aud_bits = 16u;
+    uint32_t aud_rate = 48000u;
+    uint16_t hid_desc = 0;
+    bool hid_done = false; // one Interrupt-IN endpoint per interface
+    while (off + 2u <= total_len) {
+        const uint8_t bLen  = cfg[off];
+        const uint8_t bType = cfg[off + 1u];
+        if (bLen < 2u || off + bLen > total_len) break;
+
+        if (bType == kDescInterface && bLen >= 9u) {
+            cur_iface = cfg[off + 2u];
+            cur_alt   = cfg[off + 3u];
+            cur_cls   = cfg[off + 5u];
+            cur_sub   = cfg[off + 6u];
+            cur_proto = cfg[off + 7u];
+            aud_ch = 2u; aud_bits = 16u; aud_rate = 48000u;
+            hid_desc = 0;
+            hid_done = false;
+        } else if (bType == kDescHid && cur_cls == kClassHid) {
+            for (uint32_t i = 6u; i + 3u <= bLen; i += 3u) {
+                if (cfg[off + i] == kDescHidReport) hid_desc = abi::rd_le16(cfg + off + i + 1u);
+            }
+        } else if (bType == kDescCsInterface && cur_cls == kClassAudio && cur_sub == kSubClassAudioStream && bLen >= 11u) {
+            // UAC1 Format Type I descriptor (subtype 2, format type 1)
+            if (cfg[off + 2u] == 0x02u && cfg[off + 3u] == 0x01u) {
+                aud_ch   = cfg[off + 4u] ? cfg[off + 4u] : 2u;
+                aud_bits = cfg[off + 6u] ? cfg[off + 6u] : 16u;
+                const uint32_t r = static_cast<uint32_t>(cfg[off + 8u]) |
+                                   (static_cast<uint32_t>(cfg[off + 9u]) << 8) |
+                                   (static_cast<uint32_t>(cfg[off + 10u]) << 16);
+                if (r >= 8000u && r <= 96000u) aud_rate = r;
+            }
+        } else if (bType == kDescEndpoint && bLen >= 7u) {
+            const uint8_t ep_addr = cfg[off + 2u];
+            const uint8_t ep_attr = cfg[off + 3u];
+            const uint16_t max_p  = abi::rd_le16(cfg + off + 4u) & 0x07FFu;
+            const uint8_t interval = cfg[off + 6u];
+            const bool is_in   = (ep_addr & 0x80u) != 0u;
+            const uint8_t xtype = ep_attr & 0x03u;
+            if (is_in && xtype == 0x03u && cur_cls == kClassHid && cur_alt == 0u && max_p && !hid_done) {
+                UsbHidEndpoint ep{};
+                ep.iface_num   = cur_iface;
+                ep.ep_num      = ep_addr & 0x0Fu;
+                ep.max_pkt     = max_p;
+                ep.interval    = interval ? interval : 10u;
+                ep.boot        = cur_sub == kSubClassBoot ? cur_proto : 0u;
+                ep.report_desc = hid_desc;
+                hid_done = out->hid.push(ep);
+            } else if (!is_in && xtype == 0x01u && cur_cls == kClassAudio &&
+                       cur_sub == kSubClassAudioStream && cur_alt != 0u && !out->audio.present) {
+                UsbAudioEndpoint aep{};
+                aep.present     = true;
+                aep.iface_num   = cur_iface;
+                aep.alt_setting = cur_alt;
+                aep.ep_num      = ep_addr & 0x0Fu;
+                aep.max_pkt     = max_p ? max_p : 192u;
+                aep.interval    = interval ? interval : 1u;
+                aep.sample_rate = aud_rate;
+                aep.channels    = aud_ch;
+                aep.bits        = aud_bits;
+                out->audio      = aep;
+            } else if (xtype == 0x02u && cur_cls == 0x08u && cur_sub == 0x06u && cur_proto == 0x50u) {
+                // USB Mass Storage Class (0x08), SCSI Transparent (0x06), Bulk-Only Transport (0x50)
+                if ((out->msc.empty() || out->msc[out->msc.size() - 1u].iface_num != cur_iface) && out->msc.push(UsbMscEndpoint{})) {
+                    out->msc[out->msc.size() - 1u].iface_num = cur_iface;
+                }
+                UsbMscEndpoint* m = out->msc.empty() || !max_p ? nullptr : &out->msc[out->msc.size() - 1u];
+                if (m && is_in && !m->ep_in) {
+                    m->ep_in = ep_addr & 0x0Fu;
+                    m->max_pkt_in = max_p;
+                } else if (m && !is_in && !m->ep_out) {
+                    m->ep_out = ep_addr & 0x0Fu;
+                    m->max_pkt_out = max_p;
+                }
+            }
+        }
+        off = static_cast<uint16_t>(off + bLen);
+    }
+}
+
+bool parse_net(uint8_t kinds, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
+    for (uint8_t k = 0; k < static_cast<uint8_t>(UsbNetKind::kCount); ++k) {
+        const auto kind = static_cast<UsbNetKind>(k);
+        if ((kinds & net_kind_bit(kind)) && parse_net_kind(kind, cfg, len, out)) return true;
+    }
+    return false;
+}
+
+} // namespace usb

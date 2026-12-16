@@ -109,7 +109,10 @@ void run_nic_server(abi::IoRing& ring, NicDev* (*probe)(abi::IoRing&, const abi:
         for (;;) {}
     }
 
-    NicDev* nic = probe(ring, pinfo);
+    serve_nic(ring, probe(ring, pinfo));
+}
+
+void serve_nic(abi::IoRing& ring, NicDev* nic) {
     if (!nic) {
         usr::queue_exit(ring, 3);
         abi::sys_ring_enter(&ring, 0);

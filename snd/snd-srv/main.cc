@@ -113,12 +113,12 @@ void play_synth_tone(CardState& c, abi::IoRing& ring, uint32_t freq_hz, uint32_t
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
     snd::SndDev* probed[snd::kMaxSndCards]{};
-    const size_t card_count = snd::probe_all_snd(ring, probed, snd::kMaxSndCards, static_cast<uint32_t>(task_id));
+    const size_t card_count = snd::probe_all_snd(ring, probed, snd::kMaxSndCards);
     if (card_count == 0) {
         usr::queue_exit(ring, 0);
         abi::sys_ring_enter(&ring, 0);

@@ -82,55 +82,50 @@ constexpr uint8_t kCdcUnion           = 0x06u;
 constexpr uint8_t kCdcEthernet        = 0x0Fu;
 constexpr uint8_t kCdcNcm             = 0x1Au;
 
-struct UsbAudioEndpoint {
-    bool     present = false;
-    uint8_t  dev_addr = 0;
+struct UsbDevice {
+    uint8_t  addr = 0;
     UsbSpeed speed = UsbSpeed::kFull;
+    uint16_t ep0_max_pkt = 8;
+    uint16_t vendor = 0, product = 0;
+    uint8_t  dev_class = 0;
+    uint8_t  configs = 1;
+    uint8_t  config_val = 0;
+};
+
+struct UsbAudioEndpoint {
     uint8_t  iface_num = 0;
     uint8_t  alt_setting = 0;
     uint8_t  ep_num = 0;
+    uint8_t  interval = 1;
     uint16_t max_pkt = 192;
     uint32_t sample_rate = 48000u;
     uint8_t  channels = 2u;
     uint8_t  bits = 16u;
+    bool     present = false;
 };
 
 // HID interface with its Interrupt-IN endpoint
 struct UsbHidEndpoint {
-    uint8_t  dev_addr = 0;
-    UsbSpeed speed = UsbSpeed::kFull;
-    uint16_t ep0_max_pkt = 8;
     uint8_t  iface_num = 0;
     uint8_t  ep_num = 0;
     uint16_t max_pkt = 8;
     uint8_t  interval = 10;
-    uint8_t  toggle = 0;
     uint8_t  boot = 0;        // boot protocol: kProtoKeyboard, kProtoMouse or 0
     uint16_t report_desc = 0; // length of the report descriptor
 };
 
-struct UsbDevice {
-    bool     active = false;
-    uint8_t  port = 0;
-    uint8_t  addr = 0;
-    UsbSpeed speed = UsbSpeed::kFull;
-    uint16_t vendor = 0, product = 0;
-    uint16_t ep0_max_pkt = 8;
-    uint8_t  dev_class = 0;
-    uint8_t  config_val = 0;
+struct UsbMscEndpoint {
+    uint8_t  iface_num = 0;
+    uint8_t  ep_in = 0, ep_out = 0;
+    uint16_t max_pkt_in = 512, max_pkt_out = 512;
+    bool present() const { return ep_in && ep_out; }
 };
 
-struct UsbMscEndpoint {
-    bool     present = false;
-    uint8_t  dev_addr = 0;
-    UsbSpeed speed = UsbSpeed::kHigh;
-    uint8_t  iface_num = 0;
-    uint8_t  ep_in = 0;
-    uint8_t  ep_out = 0;
-    uint16_t max_pkt_in = 512;
-    uint16_t max_pkt_out = 512;
-    uint8_t  toggle_in = 0;
-    uint8_t  toggle_out = 0;
+// What the class drivers look for in a configuration
+struct UsbFunctions {
+    usr::Vec<UsbHidEndpoint> hid{};
+    UsbAudioEndpoint audio{};
+    usr::Vec<UsbMscEndpoint> msc{};
 };
 
 // Network function models, the preferred one first.
@@ -141,9 +136,6 @@ constexpr uint8_t net_kind_bit(UsbNetKind k) { return static_cast<uint8_t>(1u <<
 struct UsbNetFunction {
     bool     present = false;
     UsbNetKind kind = UsbNetKind::kEcm;
-    uint8_t  dev_addr = 0;
-    UsbSpeed speed = UsbSpeed::kHigh;
-    uint16_t ep0_max_pkt = 64;
     uint8_t  ctrl_iface = 0, data_iface = 0, data_alt = 0;
     uint8_t  ncm_caps = 0;       // bmNetworkCapabilities
     uint8_t  mac_string = 0;     // iMACAddress, ECM and NCM only
@@ -165,12 +157,13 @@ struct UsbXfer {
     XferState state;
 };
 
-// Open bulk or interrupt endpoint: up to `slots` queued transfers that complete in order, each using one of `bufs`
+// Open endpoint: up to `slots` queued transfers that complete in order, each using one of `bufs`
 // DMA buffers of `buf_size` bytes.
 struct UsbPipe {
     uint8_t    dev_addr = 0, ep_num = 0;
     UsbSpeed   speed = UsbSpeed::kHigh;
-    bool       is_in = false, is_intr = false;
+    bool       is_in = false, is_intr = false, is_isoc = false; // isochronous: one packet per transfer and frame
+    bool       own_buf = false;
     bool       on_heap = false; // freed with the controller
     uint16_t   ep0_max_pkt = 64, max_pkt = 512;
     uint8_t    max_burst = 0, interval = 0;
@@ -192,73 +185,52 @@ struct UsbPipe {
 struct UsbHcd {
     const char* name = "usb-hcd";
     uint8_t     num_ports = 0;
-    uint16_t    max_ctrl = 512; // largest control data stage
+    bool        remote = false; // a device of the USB service, which provides the transfer buffers
+    uint16_t    max_ctrl = 4096;  // largest control data stage
+    uint32_t    max_buf = 16384;  // largest pipe buffer
     uint32_t    irq_id = 0;     // claimed interrupt line, 0 = polled
     abi::IoRing* ring = nullptr;
     UsbPipe*    pipes = nullptr;
     uint64_t    dma_limit = 0x100000000ull; // end of the memory the controller can address
-    char        row[8]{};       // PCI address BB:SS.F
-    uint32_t    claim_pid = 0;  // owner recorded by open_controller, 0 = not claimed here
-    UsbDevice*  devs = nullptr;
-    uint8_t     dev_count = 0;
 
-    // Device attached to the root port, before any reset.
-    bool    (*port_connected)(UsbHcd* hcd, uint8_t port) = nullptr;
+    int32_t (*control_xfer)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t max_pkt,
+                            const SetupPacket& setup, void* data, uint16_t len) = nullptr;
     // Queued transfers; callers use usb_pipe_*() below.
     bool    (*pipe_open)(UsbHcd* hcd, UsbPipe* p) = nullptr;
     void    (*pipe_queue)(UsbHcd* hcd, UsbPipe* p, uint32_t n) = nullptr; // transfer number n
     void    (*pipe_poll)(UsbHcd* hcd, UsbPipe* p) = nullptr;
     bool    (*pipe_reset)(UsbHcd* hcd, UsbPipe* p) = nullptr;
-    // Claims the line and turns completion interrupts on. A claimer has to service the line, so it is opt-in.
+    void    (*pipe_close)(UsbHcd* hcd, UsbPipe* p) = nullptr; // afterwards the controller leaves its memory alone
+    bool    (*pipe_wait)(UsbHcd* hcd, UsbPipe* p, uint32_t ms) = nullptr; // optional: see usb_pipe_wait()
+
+    // Device attached to the root port, before any reset.
+    bool    (*port_connected)(UsbHcd* hcd, uint8_t port) = nullptr;
+    // Connection change since the last call
+    bool    (*port_changed)(UsbHcd* hcd, uint8_t port) = nullptr;
+    bool    (*port_reset)(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) = nullptr;
+    bool    (*hub_child_attach)(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port,
+                                uint8_t hub_nports, UsbSpeed child_speed) = nullptr;
+    void    (*detach)(UsbHcd* hcd, uint8_t addr) = nullptr; // optional: forgets a removed device
+    // Claims the line and turns completion interrupts on.
     bool    (*irq_enable)(UsbHcd* hcd, uint32_t irq) = nullptr;
     void    (*irq_ack)(UsbHcd* hcd) = nullptr;
     void    (*stop)(UsbHcd* hcd) = nullptr; // halts the controller and frees it
-
-    bool    (*port_reset)(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) = nullptr;
-    int32_t (*control_xfer)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t max_pkt,
-                            const SetupPacket& setup, void* data, uint16_t len) = nullptr;
-    // Non-blocking / short-poll Interrupt-IN transfer:
-    // returns >0 bytes received, 0 if NAK/no data yet, <0 on error.
-    int32_t (*intr_in)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
-                       uint16_t max_pkt, uint8_t* toggle, void* buf, uint16_t len) = nullptr;
-    // Synchronous 1-frame Isochronous-OUT transfer (for USB Audio PCM streaming).
-    int32_t (*isoc_out)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
-                        uint16_t max_pkt, const void* buf, uint16_t len) = nullptr;
-    // Synchronous Bulk-IN / Bulk-OUT transfer (for USB Mass Storage BOT).
-    int32_t (*bulk_xfer)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
-                         uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len) = nullptr;
-    bool    (*hub_child_attach)(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port,
-                                uint8_t hub_nports, UsbSpeed child_speed) = nullptr;
 };
-
-struct UsbBus {
-    UsbHcd*          hcd = nullptr;
-    UsbDevice*       devs = nullptr; // dev_count entries, owned by the controller
-    uint8_t          dev_count = 0;
-    usr::Vec<UsbHidEndpoint> hid{};
-    UsbAudioEndpoint audio{};
-    UsbMscEndpoint   msc{};
-    UsbNetFunction   net{};
-};
-
-// Root ports with a device attached, one bit each (ports above 63 share bits).
-inline uint64_t usb_connected_ports(UsbHcd* hcd) {
-    uint64_t mask = 0;
-    for (uint32_t p = 0; hcd->port_connected && p < hcd->num_ports; ++p) {
-        if (hcd->port_connected(hcd, static_cast<uint8_t>(p))) mask |= 1ull << (p & 63u);
-    }
-    return mask;
-}
 
 inline void usb_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+// Called while a transfer or a delay is waited for; `ms` = 0 stands for one yield.
+extern void (*usb_wait_hook)(abi::IoRing& ring, uint32_t ms);
+
 inline void usb_delay(abi::IoRing& ring, uint32_t yields) {
     for (uint32_t i = 0; i < yields; ++i) {
+        if (usb_wait_hook) usb_wait_hook(ring, 0u);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 200));
     }
 }
 
 inline void usb_sleep_ms(abi::IoRing& ring, uint32_t ms) {
+    if (usb_wait_hook) return usb_wait_hook(ring, ms);
     while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 201)) == abi::kErrAgain) {}
 }
 
@@ -276,39 +248,25 @@ inline SetupPacket make_setup(uint8_t bm, uint8_t req, uint16_t val, uint16_t id
 uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = ~0ull);
 void      usb_dma_free(uintptr_t va);
 
-// Opens a pipe whose endpoint fields, slots (power of two), bufs and buf_size are set by the caller. Buffers above 4 KiB
-// are a power of two up to kMaxPipeBuf and lie at a multiple of their size.
-constexpr uint32_t kMaxPipeBuf = 16384;
+// Sets the endpoint fields of a pipe.
+void usb_pipe_endpoint(UsbPipe* p, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt);
+// Opens a pipe whose endpoint fields, slots (power of two), bufs and buf_size are set by the caller. Buffers are a power
+// of two up to UsbHcd::max_buf; above 4 KiB they lie at a multiple of their size.
 bool usb_pipe_open(UsbHcd* hcd, UsbPipe* p);
+void usb_pipe_close(UsbHcd* hcd, UsbPipe* p);
 bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len);
 // Oldest completed transfer, or false if it is still running.
 bool usb_pipe_next(UsbHcd* hcd, UsbPipe* p, UsbXfer* out);
+// Sleeps until a transfer completes; true if about `ms` have passed without any event.
+bool usb_pipe_wait(UsbHcd* hcd, UsbPipe* p, uint32_t ms);
 // Clears an endpoint halt on both sides; all queued transfers are dropped.
 bool usb_pipe_recover(UsbHcd* hcd, UsbPipe* p);
-// Synchronous bulk transfer over a pipe, opened on first use (UsbHcd::bulk_xfer of controllers with pipes).
-int32_t usb_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
-                      uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len);
+// Synchronous bulk transfer over a pipe that is opened on first use.
+int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt, void* buf, uint32_t len);
 
-// Interrupt-IN report over a pipe that keeps one transfer queued (UsbHcd::intr_in); 0 = nothing new.
-int32_t usb_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
-                    uint16_t max_pkt, uint8_t* toggle, void* buf, uint16_t len);
-
-// /dev/pci driver name of a controller while a service searches it for devices.
-constexpr char kProbing[] = "usb-probe";
-
-// Claims the controller for process `pid` (0 = already owned) and starts it. Other USB services wait while it is
-// being probed and skip it once keep_controller() has named the service that uses it.
-UsbHcd* open_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid);
-void    keep_controller(UsbHcd* hcd, const char* owner);
-// Stops the controller, releases its memory and the claim.
-void    close_controller(UsbHcd* hcd);
-// The claim alone, for drivers with their own controller code. `row` receives the PCI address.
-bool    claim_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid, char row[8]);
-void    unclaim_controller(abi::IoRing& ring, const char row[8]);
-
-// Shared USB core enumeration (assigns addresses, configures devices, finds their functions). A device with a network
-// function of the kinds `net_kinds` (net_kind_bit) is set to the configuration with the best one, others to their first.
-bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus, uint8_t net_kinds = 0);
+// Functions in a configuration descriptor (usb_desc.cc). `kinds`: net_kind_bit() of the wanted network functions.
+void parse_functions(const uint8_t* cfg, uint16_t len, UsbFunctions* out);
+bool parse_net(uint8_t kinds, const uint8_t* cfg, uint16_t len, UsbNetFunction* out);
 
 // Host Controller Drivers (usb/hcd/)
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

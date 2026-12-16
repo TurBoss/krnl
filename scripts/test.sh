@@ -58,7 +58,7 @@ test_arch() {
         "\[kern\] spawned task #1 \(cons-srv\)" \
         "\[kern\] spawned task #4 \(net-srv\)" \
         "\[kern\] spawned task #5 \(tmpfs-srv\)" \
-        "\[kern\] spawned task #7 \(sh\)" \
+        "\[kern\] spawned task #[78] \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
         '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/' \
@@ -140,7 +140,7 @@ test_arch() {
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
         '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01] spawn=OK\)' \
-        '\[sh\] hid_input OK \(drv=ps2-i8042 kbd=A mouse=5,2,L\)' \
+        '\[sh\] hid_input OK \(drv=(ps2-i8042|usb-hid) kbd=A mouse=5,2,L\)' \
         '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
         '\[sh\] ipc_bench OK \(fs500=[0-9]+us svc250=[0-9]+us batch512=[0-9]+us\)' \
         '\[sh\] pipeline_out=last-line-ok' \
@@ -158,9 +158,9 @@ test_arch() {
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
-        '\[sh\] pid=7 name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
+        '\[sh\] pid=[78] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
-        '#7:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
+        '#[78]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
         '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
@@ -182,7 +182,7 @@ test_arch() {
         '\[sh\] shm_refcount OK \(id=[0-9]+ unmap=OK\)' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
-        "\[user #6\] Hello via zero-copy SHM! \(dev_map=EPERM" \
+        "\[user #[67]\] Hello via zero-copy SHM! \(dev_map=EPERM" \
         "\[kern\] all client tasks exited"
     do
         if ! grep -Eq "${pattern}" <<<"${out}" && ! grep -Eq "${pattern}" <<<"${sh_out}"; then
@@ -537,28 +537,47 @@ do
 done
 echo "PASS (nvme)"
 
-echo "=== Testing xHCI USB 3.0 + USB HID Keyboard & Mouse (x86, zero-BootInfo) ==="
-rm -f build/test-disk.img
+# One USB controller serves a keyboard, a mouse, a disk, an Ethernet adapter and a sound card at once
+while read -r hc speed opts; do
+echo "=== Testing USB devices of all kinds on one controller (x86, ${hc%%,*}) ==="
+rm -f build/test-disk.img build/usb-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-xhci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+truncate -s 4M build/usb-disk.img
+# shellcheck disable=SC2086
+usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
-    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
-    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
-    -device qemu-xhci,id=xhci2 -device usb-kbd,bus=xhci2.0 -device usb-mouse,bus=xhci2.0 \
+    -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -audiodev none,id=snd0 \
+    -drive file=build/usb-disk.img,format=raw,if=none,id=hd1 \
+    -device "$hc",id=usb $opts \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
-    '\[sh\] hid_input OK \(drv=xhci-usb kbd=A mouse=5,2,L\)' \
-    '\[sh\] usb_drv OK \(drv=xhci-drv kbd=[1-9] mouse=[1-9]\)' \
+    '\[kern\] spawned task #6 \(usb-srv\)' \
+    'blk-srv /dev/blk1 devfs' \
+    'eth0 wired mac 52:54:00:12:34:56 driver usb-ecm usb [0-9]+ .*up link' \
+    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
+    "\[sh\] usb [0-9.-]+ id=[0-9]+ 46f4:0001 ${speed} cfg=1/1 if=0:blk-srv" \
+    '\[sh\] usb [0-9.-]+ id=[0-9]+ 0525:a4a2 full cfg=1/2 if=0:net-srv,1:net-srv' \
+    '\[sh\] usb [0-9.-]+ id=[0-9]+ 46f4:0002 full ' \
+    '\[sh\] hid_input OK \(drv=usb-hid kbd=A mouse=5,2,L\)' \
+    '\[sh\] cap_audit OK' \
     '\[sh\] exit 0'
 do
-    if ! grep -Eq "${pat}" <<<"${xhci_out}"; then
-        echo "FAIL (xhci): missing expected pattern: ${pat}"
-        echo "${xhci_out}"
+    [[ $opts != *usb-audio* && $pat == *46f4:0002* ]] && continue
+    if ! grep -Eq "${pat}" <<<"${usb_out}"; then
+        echo "FAIL (usb ${hc}): missing expected pattern: ${pat}"
+        echo "${usb_out}"
         exit 1
     fi
 done
-echo "PASS (xhci)"
+echo "PASS (usb ${hc%%,*})"
+done <<'ROWS'
+qemu-xhci super -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 -device usb-storage,drive=hd1,bus=usb.0 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=usb.0 -device usb-audio,audiodev=snd0,bus=usb.0
+pci-ohci,num-ports=6 full -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 -device usb-storage,drive=hd1,bus=usb.0 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=usb.0 -device usb-audio,audiodev=snd0,bus=usb.0
+piix3-usb-uhci full -device usb-hub,bus=usb.0,port=1 -device usb-kbd,bus=usb.0,port=1.1 -device usb-storage,drive=hd1,bus=usb.0,port=1.2 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=usb.0,port=2 -device usb-audio,audiodev=snd0,bus=usb.0,port=1.3
+usb-ehci high -device pci-ohci,id=slow -device usb-kbd,bus=usb.0 -device usb-storage,drive=hd1,bus=usb.0 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=slow.0 -device usb-audio,audiodev=snd0,bus=slow.0
+ROWS
+rm -f build/usb-disk.img
 
 echo "=== Testing the HID report parser on the host ==="
 g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -Iuser -Ihid \
@@ -608,6 +627,7 @@ done <<'ROWS'
 qemu-xhci keyboard,keys,touchpad,touchscreen
 usb-ehci keyboard,keys,touchpad,touchscreen speed=2
 pci-ohci keyboard,keys,touchpad,touchscreen
+piix3-usb-uhci keyboard,keys,touchpad,touchscreen
 pci-ohci noreport,keys
 ROWS
 rm -f build/usb-hid.* build/usb-hid-device
