@@ -8,4 +8,3 @@
 #include "core/shader/spirv/glsl.cc"
 #include "core/shader/spirv/image.cc"
 #include "core/shader/spirv/compute.cc"
-#include "core/shader/spirv/regalloc.cc"
