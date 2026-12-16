@@ -132,6 +132,13 @@ struct TexImage {
     uint32_t face; // cube map face the image belongs to
 };
 
+// glDrawPixels / glBitmap version of a program with an application fragment stage
+struct PixVariant {
+    const ProgObj* src;
+    uint32_t kind; // PixDraw
+    ProgObj* prog;
+};
+
 // Pipeline program of a combination of ARB programs and the fixed-function stage they leave
 struct ArbEntry {
     const ArbProg* vp;
@@ -169,6 +176,7 @@ struct GlslState {
     sl::Options opt;
     ProgObj* pix[4] = {}; // window-space image programs, by PixDraw
     Vec<ArbEntry> arb_cache;
+    Vec<PixVariant> pix_var;
 };
 
 namespace {
@@ -304,6 +312,20 @@ void pipe_shader_destroy(uint32_t id) {
 
 void release_link(ProgObj& p) {
     flush_tris();
+    if (GlslState* st = S()) {
+        for (size_t i = 0; i < st->pix_var.size();) {
+            PixVariant& v = st->pix_var[i];
+            if (v.src != &p) {
+                ++i;
+                continue;
+            }
+            ProgObj* vp = v.prog;
+            v = st->pix_var.back();
+            st->pix_var.pop();
+            release_link(*vp);
+            gpu::destroy(vp);
+        }
+    }
     pipe_shader_destroy(p.vs_id);
     pipe_shader_destroy(p.fs_id);
     p.vs_id = p.fs_id = 0;
@@ -1859,7 +1881,7 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     const float fw = static_cast<float>(active_fb_width(g)), fh = static_cast<float>(active_fb_height(g));
     uint32_t w[24];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
-    w[1] = p.vs_id, w[2] = p.fs_id;
+    w[1] = p.vs_id, w[2] = p.user_fs ? alpha_fs_id(p) : p.fs_id;
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
     w[1] = fbits(0.0f), w[2] = fbits(fh), w[3] = fbits(fw), w[4] = fbits(-fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
@@ -3250,15 +3272,130 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
 }
 } // namespace
 
+namespace {
+// Raster position values after the program's uniforms: colours, fog distance, texture coordinate sets
+constexpr uint32_t kPixRasterSlots = 3 + kMaxTexCoords;
+
+// Pixel rectangle fragments through the program's fragment stage (GL 2.1 sections 3.6.5, 3.7, 3.11): a
+// window-space quad whose varyings carry the raster position's associated data; DrawPixels colours come
+// from the image in place of the primary colour, a bitmap discards where it has no bit set
+ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
+    namespace SH = gpu::shader;
+    GlslState* st = S();
+    for (const PixVariant& v : st->pix_var)
+        if (v.src == &src && v.kind == static_cast<uint32_t>(kind)) return v.prog;
+    ProgObj* p = gpu::make<ProgObj>();
+    if (!p) return nullptr;
+    sl::Program& prg = p->prg;
+    const uint32_t base = src.prg.uniform_vec4s, slots = base + kPixRasterSlots;
+    bool ok = copy_module(src.prg.fs, prg.fs);
+    for (const sl::SamplerUnit& su : src.prg.samplers) ok = ok && prg.samplers.push(su);
+    for (uint8_t u : src.units) ok = ok && p->units.push(u);
+    const uint8_t img = static_cast<uint8_t>(prg.samplers.size());
+    sl::SamplerUnit isu;
+    isu.target = SH::TexTarget::k2D, isu.stages = 2;
+    ok = ok && img < kMaxUnits && prg.samplers.push(isu) && p->units.push(kPixImageUnit);
+    // Image coordinates in the varying after the fragment stage's own
+    uint8_t vary = 0;
+    for (const SH::Io& in : prg.fs.inputs)
+        if (in.sem == SH::Sem::kGeneric && in.index + 1u > vary) vary = static_cast<uint8_t>(in.index + 1u);
+    SH::Module& vs = prg.vs;
+    vs.stage = SH::Stage::kVertex;
+    const uint32_t pos = vs.input(SH::Sem::kGeneric, 0), tc = vs.input(SH::Sem::kGeneric, 1);
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kPosition)), SH::isrc(pos));
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kGeneric, vary)), SH::isrc(tc));
+    for (const SH::Io& in : prg.fs.inputs) {
+        uint32_t slot = ~0u;
+        if (in.sem == SH::Sem::kColor && in.index < 2) slot = in.index;
+        else if (in.sem == SH::Sem::kFog) slot = 2;
+        else if (in.sem == SH::Sem::kTexCoord && in.index < kMaxTexCoords) slot = 3u + in.index;
+        else if (in.sem != SH::Sem::kGeneric) continue;
+        const uint32_t o = vs.output(in.sem, in.index);
+        vs.emit(SH::Op::kMov, SH::odst(o), slot == ~0u ? SH::msrc(vs.imm_f(0, 0, 0, 0)) : SH::csrc(0, base + slot));
+    }
+    vs.cbuf(0, slots);
+    // Image sample first; the primary colour reads it, or a bitmap kills unset pixels
+    SH::Module& fs = prg.fs;
+    const size_t head = fs.code.size();
+    const uint32_t t = fs.temp(), tin = fs.input(SH::Sem::kGeneric, vary);
+    fs.sampler(img, SH::TexTarget::k2D);
+    SH::Inst& tex = fs.emit(SH::Op::kTex, SH::rdst(t), SH::isrc(tin));
+    tex.unit = img, tex.target = SH::TexTarget::k2D;
+    if (kind == PixDraw::kBitmap) {
+        const uint32_t k = fs.temp();
+        fs.emit(SH::Op::kSlt, SH::rdst(k, 1), SH::rsrc(t, SH::swz(3, 3, 3, 3)), SH::msrc(fs.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+        fs.emit(SH::Op::kKill, SH::Dst{}, SH::rsrc(k));
+    }
+    uint32_t col = ~0u;
+    for (uint32_t i = 0; i < fs.inputs.size(); ++i)
+        if (fs.inputs[i].sem == SH::Sem::kColor && fs.inputs[i].index == 0) col = i;
+    Vec<SH::Inst> code;
+    for (size_t i = head; i < fs.code.size(); ++i) ok = ok && code.push(fs.code[i]);
+    for (size_t i = 0; i < head; ++i) {
+        SH::Inst in = fs.code[i];
+        if (kind == PixDraw::kColor)
+            for (SH::Src& sr : in.src)
+                if (sr.file == SH::File::kInput && sr.index == col && sr.rel == SH::kNoRel) sr.file = SH::File::kTemp, sr.index = t;
+        ok = ok && code.push(in);
+    }
+    fs.code = static_cast<Vec<SH::Inst>&&>(code);
+    for (SH::ConstBuf& cb : fs.cbufs)
+        if (cb.binding == 0 && cb.vec4s < slots) cb.vec4s = slots;
+    if (fs.cbufs.empty()) fs.cbuf(0, slots);
+    // Window quad attributes as pix_rect binds them
+    ok = ok && prg.strings.append("pos\0tc\0", 7);
+    sl::Attribute a;
+    a.type = sl::GlType::kVec4, a.name = 0, a.location = 0;
+    ok = ok && prg.attribs.push(a);
+    a.type = sl::GlType::kVec2, a.name = 4, a.location = 1;
+    ok = ok && prg.attribs.push(a);
+    prg.uniform_vec4s = slots, prg.uniform_bytes = slots * 16u;
+    ok = ok && !vs.failed() && !fs.failed() && SH::validate(vs) && SH::validate(fs) &&
+         prg.defaults.resize(size_t{slots} * 4u) && p->cb.resize(size_t{slots} * 4u);
+    p->user_fs = true, p->cb_stages = 3;
+    if (!ok || !(p = finish_program(p))) {
+        if (ok) return nullptr;
+        gpu::destroy(p);
+        return nullptr;
+    }
+    if (!st->pix_var.push(PixVariant{&src, static_cast<uint32_t>(kind), p})) {
+        release_link(*p);
+        gpu::destroy(p);
+        return nullptr;
+    }
+    return p;
+}
+
+// The source program's constants plus the raster position's data
+void pix_variant_constants(ProgObj& src, ProgObj& p) {
+    const GlContext& g = ctx();
+    update_builtins(src);
+    const uint32_t base = src.prg.uniform_vec4s;
+    for (uint32_t i = 0; i < base * 4u && i < src.cb.size(); ++i) p.cb[i] = src.cb[i];
+    float v[kPixRasterSlots * 4] = {};
+    cpy4(v, g.raster_color), cpy4(v + 4, g.raster_color2), v[8] = g.raster_dist;
+    for (uint32_t u = 0; u < kMaxTexCoords; ++u) cpy4(v + 12 + u * 4, g.raster_tex[u]);
+    for (uint32_t i = 0; i < kPixRasterSlots * 4; ++i) p.cb[base * 4u + i] = fbits(v[i]);
+    ++p.cb_gen;
+}
+} // namespace
+
 bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
                      float y1) {
     GlContext& g = ctx();
     if (!g.glsl || !w || !h) return true;
     // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
-    const ArbProg* afp = arb_stage(1);
-    bool ff = (kind == PixDraw::kColor || kind == PixDraw::kBitmap) && !glsl_active() && !(afp && afp->prg.ok);
+    const bool colour = kind == PixDraw::kColor || kind == PixDraw::kBitmap;
+    ProgObj* user = colour && (glsl_active() || arb_active()) ? active_prog() : nullptr;
+    if (user && !user->user_fs) user = nullptr;
+    bool ff = colour && !user;
     ProgObj* p = ff ? ff_resolve_program(kind == PixDraw::kColor ? 1u : 2u) : nullptr;
-    if (p) {
+    if (user) {
+        ff = true; // no "col" uniform
+        if (!(p = pix_variant(*user, kind))) return false;
+        refresh_textures(*p);
+        pix_variant_constants(*user, *p);
+    } else if (p) {
         refresh_textures(*p);
         for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
             const char name[] = {'f', 'f', '_', 'p', 'i', 'x', '_', 't', 'c', static_cast<char>('0' + u), 0};
