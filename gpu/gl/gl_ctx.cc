@@ -2157,7 +2157,7 @@ const GLubyte* glGetString(GLenum name) {
     "GL_ARB_texture_mirrored_repeat GL_EXT_blend_func_separate GL_EXT_secondary_color "        \
     "GL_ARB_vertex_buffer_object GL_EXT_framebuffer_object "                                   \
     "GL_ARB_pixel_buffer_object GL_EXT_pixel_buffer_object GL_ARB_map_buffer_range GL_EXT_vertex_array "    \
-    "GL_ARB_window_pos"
+    "GL_ARB_window_pos GL_ARB_texture_rg"
 #define KRNL_GL_EXT_GLSL                                                                       \
     KRNL_GL_EXT_BASE " GL_ARB_shader_objects GL_ARB_vertex_shader GL_ARB_fragment_shader"     \
                      " GL_ARB_shading_language_100 GL_ARB_framebuffer_object GL_ARB_draw_buffers"  \
@@ -2848,7 +2848,9 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     case GL_TEXTURE_DEPTH: *params = static_cast<GLint>(d); break;
     case GL_TEXTURE_INTERNAL_FORMAT: *params = static_cast<GLint>(ifmt); break;
     case GL_TEXTURE_BORDER: case GL_TEXTURE_COMPRESSED: *params = 0; break;
-    case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_GREEN_SIZE: case GL_TEXTURE_BLUE_SIZE: *params = rgb ? 8 : 0; break;
+    case GL_TEXTURE_RED_SIZE: *params = rgb || base == GL_RED || base == GL_RG ? 8 : 0; break;
+    case GL_TEXTURE_GREEN_SIZE: *params = rgb || base == GL_RG ? 8 : 0; break;
+    case GL_TEXTURE_BLUE_SIZE: *params = rgb ? 8 : 0; break;
     case GL_TEXTURE_ALPHA_SIZE:
         *params = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ? 8 : 0;
         break;
@@ -3019,7 +3021,7 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     case GL_TEXTURE_COMPARE_MODE: if ((ok = e == GL_NONE || e == GL_COMPARE_R_TO_TEXTURE)) t.compare_mode = e; break;
     case GL_TEXTURE_COMPARE_FUNC: if ((ok = e >= GL_NEVER && e <= GL_ALWAYS)) t.compare_func = e; break;
     case GL_DEPTH_TEXTURE_MODE:
-        if ((ok = e == GL_LUMINANCE || e == GL_INTENSITY || e == GL_ALPHA)) t.depth_mode = e;
+        if ((ok = e == GL_LUMINANCE || e == GL_INTENSITY || e == GL_ALPHA || e == GL_RED)) t.depth_mode = e;
         break;
     case GL_TEXTURE_MAX_ANISOTROPY_EXT: ok = v[0] >= 1.0f; break;
     default:                      ok = false; break;
@@ -5721,8 +5723,10 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
                         v[2] = static_cast<float>(px & 0xFFu) * kInv255;
                         v[3] = has_alpha ? static_cast<float>(px >> 24) * kInv255 : 1.0f;
                         // Luminance and alpha buffers read back as R = L and missing components 0
-                        if (base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY) v[1] = v[2] = 0.0f;
+                        if (base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY || base == GL_RED)
+                            v[1] = v[2] = 0.0f;
                         else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
+                        else if (base == GL_RG) v[2] = 0.0f;
                     }
                     px_pack(format, type, v, drow + c * bpp);
                 }

@@ -1201,6 +1201,7 @@ uint32_t swizzle(const GlTexture& t) {
     // Depth textures return depth (or the comparison result) as GL_DEPTH_TEXTURE_MODE selects (section 3.8.14)
     if (depth_base(t.base_fmt)) {
         if (t.depth_mode == GL_ALPHA) return sw(kPipeSwz0, kPipeSwz0, kPipeSwz0, kPipeSwzR);
+        if (t.depth_mode == GL_RED) return sw(kPipeSwzR, kPipeSwz0, kPipeSwz0, kPipeSwz1);
         return t.depth_mode == GL_INTENSITY ? sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzR)
                                             : sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwz1);
     }
@@ -1210,6 +1211,8 @@ uint32_t swizzle(const GlTexture& t) {
     case GL_LUMINANCE_ALPHA: return sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzA);
     case GL_INTENSITY: return sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzR);
     case GL_ALPHA: return sw(kPipeSwz0, kPipeSwz0, kPipeSwz0, kPipeSwzA);
+    case GL_RED: return sw(kPipeSwzR, kPipeSwz0, kPipeSwz0, kPipeSwz1);
+    case GL_RG: return sw(kPipeSwzR, kPipeSwzG, kPipeSwz0, kPipeSwz1);
     default: return sw(kPipeSwzR, kPipeSwzG, kPipeSwzB, kPipeSwzA);
     }
 }
@@ -1857,10 +1860,12 @@ uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c) {
     return m == GL_OBJECT_LINEAR ? 1u : m == GL_EYE_LINEAR ? 2u : m == GL_SPHERE_MAP ? 3u : m == GL_NORMAL_MAP ? 4u : 5u;
 }
 
-// Base format a texture samples as; depth textures by GL_DEPTH_TEXTURE_MODE
+// Base format a texture samples as; depth textures by GL_DEPTH_TEXTURE_MODE. RED and RG apply as RGB
+// (GL 3.0 table 3.22, the texel has B = 0 and A = 1).
 GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k) {
     const GlTexture* t = find_tex(g, g.tex_units[unit].bound[k]);
-    return depth_base(t->base_fmt) ? t->depth_mode : t->base_fmt;
+    const GLenum b = depth_base(t->base_fmt) ? t->depth_mode : t->base_fmt;
+    return b == GL_RED || b == GL_RG ? GL_RGB : b;
 }
 
 // pix: fragments of glDrawPixels (1) or glBitmap (2) at the raster position; vertex stages do not apply

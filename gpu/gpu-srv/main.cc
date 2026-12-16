@@ -755,6 +755,8 @@ uint32_t texel_to_base(uint32_t argb, uint32_t base) {
     case abi::kTexCopyBaseLumAlpha: return a | rrr;
     case abi::kTexCopyBaseAlpha:    return a | 0xffffffu;
     case abi::kTexCopyBaseInt:      return r << 24 | rrr;
+    case abi::kTexCopyBaseRed:      return 0xff000000u | (argb & 0xff0000u);
+    case abi::kTexCopyBaseRg:       return 0xff000000u | (argb & 0xffff00u);
     default:                        return argb;
     }
 }
