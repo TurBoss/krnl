@@ -45,14 +45,14 @@ bool sem_ok(Stage st, bool out, Sem s) {
     if (!out)
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
                s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer;
-    return s == Sem::kColor || s == Sem::kDepth;
+    return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1;
 }
 
 bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
     if (v.size() > kMaxIo) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kLayer || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kColor1 || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)
@@ -390,7 +390,12 @@ struct Lower {
         // Footprint origin (i0, j0) = floor(st * size - 0.5); texel centres at (i0 + 0.5) / size and (i0 + 1.5) / size
         const bool r = rect(i.target);
         const uint32_t f = r ? op2(Op::kAdd, 3, rsrc(st), neg(cf(1))) : op3(Op::kMad, 3, rsrc(st), rsrc(sz), neg(cf(1)));
-        const uint32_t o = op1(Op::kFloor, 3, rsrc(f)), inv = r ? 0 : op1(Op::kRcp, 3, rsrc(sz));
+        uint32_t o = op1(Op::kFloor, 3, rsrc(f));
+        if (has_tex_offset(i)) {
+            const uint32_t k = m.imm_f(static_cast<float>(i.offset[0]), static_cast<float>(i.offset[1]), 0.0f, 0.0f);
+            o = op2(Op::kAdd, 3, rsrc(o), msrc(k));
+        }
+        const uint32_t inv = r ? 0 : op1(Op::kRcp, 3, rsrc(sz));
         uint32_t c0 = op2(Op::kAdd, 3, rsrc(o), cf(1)), c1 = op2(Op::kAdd, 3, rsrc(o), cf(3));
         if (!r) c0 = op2(Op::kMul, 3, rsrc(c0), rsrc(inv)), c1 = op2(Op::kMul, 3, rsrc(c1), rsrc(inv));
         static constexpr uint8_t kDi[4] = {0, 1, 1, 0}, kDj[4] = {1, 1, 0, 0};
@@ -659,7 +664,8 @@ bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Mo
     const uint32_t zero_f = out.imm_f(0.0f, 0.0f, 0.0f, 0.0f), zero_i = out.imm_u(0, 0, 0, 0);
     for (const Inst& i : in.code) {
         Inst t = i;
-        const bool coords = i.op == Op::kTex || i.op == Op::kTxb || i.op == Op::kTxl || i.op == Op::kTxd || i.op == Op::kTxp;
+        const bool coords = i.op == Op::kTex || i.op == Op::kTxb || i.op == Op::kTxl || i.op == Op::kTxd || i.op == Op::kTxp ||
+                            i.op == Op::kTg4;
         // Coordinate components: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; cube maps never clamp
         uint8_t dims = 0;
         switch (i.target) {
@@ -1050,7 +1056,8 @@ bool validate(const Module& m, const char** err) {
         if (oi.cls == OpClass::kTex && in.target == TexTarget::kBuffer && in.op != Op::kTxf && in.op != Op::kTxs)
             return fail("texel buffer sampled with a filter");
         if (has_tex_offset(in)) {
-            const bool op_ok = in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxl || in.op == Op::kTxd || in.op == Op::kTxf;
+            const bool op_ok = in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxl || in.op == Op::kTxd || in.op == Op::kTxf ||
+                               in.op == Op::kTg4;
             const uint8_t axes = op_ok ? offset_axes(in.target) : 0;
             for (uint8_t k = 0; k < 3; ++k)
                 if (in.offset[k] < kMinTexelOffset || in.offset[k] > kMaxTexelOffset || (k >= axes && in.offset[k]))

@@ -640,7 +640,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - Every register is read back. A placement that does not stick is rolled back on the whole path.
   - Without host windows (other CPUs, other HALs) only the former small-BAR0 placement at `0xE0000000` applies.
   - Every change is logged: `[kern] pci write bb:ss.f +0xREG OLD -> NEW ok`, the result as `barN SIZE assigned ADDR` or the reason it was not, plus `pci host window`, `pci host reserved` and `bridge bus=.. mem=.. pref=..` lines. BARs still at 0 show `,unassigned`.
-- **Logging**: one `[kern] pci bb:ss.f vvvv:dddd barN=ADDR/SIZE,mem64,pref ... pcie rebar@0x...` line per function with BARs. The klog ring is 32 KiB on 64-bit and 8 KiB on 32-bit kernels to keep the boot banner. `/dev/klog` is writable, so servers can log into it.
+- **Logging**: one `[kern] pci bb:ss.f vvvv:dddd barN=ADDR/SIZE,mem64,pref ... pcie rebar@0x...` line per function with BARs. The size of the kernel log follows the RAM (section 37). `/dev/klog` is writable, so servers can log into it.
 - **Remaining work**:
   - moving BARs that already have an address (only unassigned BARs are placed, and windows only grow);
   - IOMMU / DMA remapping;
@@ -976,7 +976,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - The password travels in clear text (telnet) and is readable by every local task via `/proc/cmdline`.
 - Writers that do not wait for replies (external tools) can lose output when the 1 MiB PTY output queue
   is full.
-- 16 fds per task: rshd uses 4 plus 2 per session. System-wide, the pipe table (`kMaxPipes`, 32) bounds the number of sessions.
+- rshd uses 4 descriptors plus 2 per session. Descriptors per task and pipe memory follow the RAM (section 37).
 - Background jobs keep running after a hangup. Any task may open a PTY slave or ctl; only the master is
   owner-restricted. No TCP keepalive, so a silently vanished peer is noticed only when output fails.
 - Only x86 and x86_64 pass a kernel command line, so rshd cannot be configured at boot elsewhere.
@@ -1071,12 +1071,80 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 
 ## 36. Task Count & Tick Timing
 
-- **No compile-time task limit**: `g_tasks` (`TaskTable`) grows in chunks of 8 slots that never move, so `Task*` stays valid. The limit is the usable RAM divided by 128 KiB, between 64 and 32768, printed as `[kern] tasks: limit=N` (3621 with 512 MiB). At the limit `fork` and spawn fail with an error.
+- **No compile-time task limit**: `g_tasks` (`TaskTable`) grows in chunks of 8 slots that never move, so `Task*` stays valid. The limit is the usable RAM divided by 128 KiB, between 64 and 4194303, printed as `[kern] tasks: limit=N` (3621 with 512 MiB). At the limit `fork` and spawn fail with an error.
   - Tested in QEMU on x86_64: 3000 tasks waiting on one pipe with 512 MiB of RAM.
 - **Task sets by state**: `Task::set_state()` is the only place that changes a state. It keeps one `TaskSet` (`kern/idset.h`) per state, so scheduling, timeouts and wakeups look at the tasks of one state instead of all slots. `kNoTask` means "none".
 - **Per-task masks are gone**: IRQ claims are a list per line, SHM permissions a sorted list of slots. The waiter of an IPC reply is found by a hash of its request id.
 - **Full service queues** make the client wait for room, at most 5 s, and wake as many clients as fit. Servers sending to a full queue still get `kErrAgain`, because two servers waiting for each other would never continue. Close notifications that find no room are kept and delivered later.
-- **Open files** in the file servers (`user/common/open_files.h`) grow on demand. Each server had 16 for the whole system (NFS 32), and further opens failed with `ENOENT`. `kMaxFds` (16 per task) and `kMaxPipes` (32 in the system) remain fixed.
+- **Open files** in the file servers (`user/common/open_files.h`) grow on demand. Each server had 16 for the whole system (NFS 32), and further opens failed with `ENOENT`. Descriptors and pipes followed in section 37.
 - **Close** searches for other descriptors of the same open file only if the descriptor was copied by `dup`, `fork` or spawn.
 - **Tick without drift**: each tick is due one interval after the previous one was due, not after it was handled, and missed ticks are counted. The uptime ran 0.2% slow on a Ryzen before. In QEMU it now follows the clock to within one tick over 100 s, with HPET and with the PIT alone.
 - `tasktest [tasks]` starts 150 tasks by default that wait together, read a file and exit. It reports the cost of open, read and close with few and with many tasks. The boot test runs it as `many_tasks`.
+
+## 37. Limits That Follow the Memory
+
+Tables start small and grow on demand. Where a limit is needed, it comes from the usable RAM, so the same kernel runs from 16 MiB to several TiB. `/proc/limits` prints the limits and what is in use.
+
+| Resource | Limit | 512 MiB | 1 TiB |
+|---|---|---|---|
+| tasks | RAM / 128 KiB, 64 to 4194303 | 3618 | 4194303 |
+| open files per task | RAM / 16 KiB, at least 64 | 28945 | 67105106 |
+| pipe memory | RAM / 8 | 59 MiB | 128 GiB |
+| requests queued per service | 16 up to 4096 | 512 | 4096 |
+| binds per namespace | RAM / 1 MiB, 64 to 65536 | 452 | 65536 |
+| kernel log | RAM / 8 KiB plus 4 KiB per CPU, up to 16 MiB | 64 KiB | 16 MiB |
+
+- **Descriptors** (`FdTable`): 16 per task are inline, more come in page chunks that never move. The kernel counts how many descriptors share one open file of a server (`FdEntry::copies`), so a close needs no search.
+- **Pipes** hold a ring of pages. New pipes get one page once half of the pipe memory is used.
+- **Task ids** have 24 bits and are found through a hash. Waiting tasks are linked in a hash of what they wait for (`WaitOn`), and ready tasks are in one set per nice level. Waking and choosing a task therefore does not depend on the number of tasks. `TaskSet` is a bitmap with up to 7 summary levels.
+- **Namespaces** are shared after `fork` and copied by the task that changes one. Paths have any length up to `kPathMax`.
+- **Physical memory**: see `docs/memory-management.md`. x86_64, aarch64 and riscv64 map all RAM for the kernel (`hal/common/direct_map.h`). The one-to-one map below 64 GiB stays for the kernel image and devices.
+
+  | Arch | Map of all RAM | Most RAM |
+  |---|---|---|
+  | x86_64 | `0xFFFF800000000000` | 64 TiB |
+  | aarch64 | `0xFFFF000000000000` (TTBR1) | 256 TiB, less if the CPU has fewer address bits |
+  | riscv64, Sv48 | `0xFFFF800000000000` | 128 TiB |
+  | riscv64, Sv39 | `0xFFFFFFC000000000` | 256 GiB |
+
+- **Interrupts**: `g_irq_lines` grows to the highest interrupt claimed, and each task lists its own. The GIC and the PLIC report how many they have.
+- **MSI** (`hal/common/x86_msi.h`): each CPU has 175 vectors (`0x40..0xEF` without `0x80`), numbered from 256 on. The boot CPU's are used first, then those of the other CPUs once they run. An MSI-X table above 4 GiB is reached through `map_mmio`.
+- **Device lists**: driver hosts read `/dev/pci` whole with `usr::read_all()`. They had buffers of 2 to 16 KiB and missed the devices after that.
+- **Exit messages** are limited to 50 per second, and the rest is reported as a count.
+
+Tested in QEMU:
+- x86_64 with 1 TiB (KVM), aarch64 and riscv64 with 1 TiB (emulated): complete boot test
+- x86_64 with 24 GiB and 8 CPUs: 20000 tasks waiting together, 100000 files and 20000 pipes open in one task
+- x86_64 with an NVMe disk behind 208 MSI devices, its interrupt on the second CPU
+
+Not scaled yet:
+- One kernel lock serializes all system calls.
+- A process has 1 GiB of address space on x86_64, aarch64, riscv64 and ppc64, whatever the RAM, and 4 MiB on ppc, sparc64 and mips64.
+- The I/O APIC driver handles 24 lines. MSI needs APIC ids up to 254.
+- Number of ISA devices, boot modules, partitions per disk and kpfs inodes.
+- ppc, ppc64 and sparc64 use a fixed RAM size instead of asking the firmware.
+
+## 38. User Threads
+
+- **Processes and threads** (`kern/main.cc`): the first thread's `Task` is the leader and has the state of the process: address space, open files, working directory, environment, namespace, signal handlers, alarm and exit code (`process_of(t)`). `Task::pid` is the same for all threads. Services, shared memory and devices belong to the process.
+- **End of a process**: `kExit`, a fault or a fatal signal in any thread ends all of them. Their memory is released once no CPU runs one of them any more (`begin_exit`, `finish_exit`). `kThreadExit` ends only the caller. It sets a word to 0 and wakes the threads waiting there, so a join is a futex wait and the stack can be freed right after it.
+- **`fork`** copies the calling thread alone. **`exec`** ends the other threads, and the process keeps its id.
+- **Page faults**: two threads can fault on one page at the same time. The second one repeats its access (`fault_was_raced`). `kProtect` without access rights makes untouched demand-zero pages inaccessible; the guard page below a stack is such a page.
+- **Thread-local storage**: `kSetTls` and `kThreadSpawn` set the register that the ABI defines. The kernel keeps it per thread.
+
+  | Arch | Register | Layout |
+  |---|---|---|
+  | x86_64 | FS base (MSR) | data below the thread pointer |
+  | x86 | `%gs`, GDT entry per CPU | data below |
+  | sparc64 | `%g7` | data below |
+  | aarch64 | `TPIDR_EL0` | data above, after 64 bytes |
+  | riscv64 | `tp` | data above |
+  | ppc, ppc64 | `r2`, `r13` | data above, pointer 0x7000 further |
+  | mips64 | `rdhwr $29`, emulated | data above, pointer 0x7000 further |
+
+  Programs are static and use the local-exec model. The linker scripts align the initial data to 64 bytes, the largest alignment of a thread-local variable.
+- **libc** (`user/libc/pthread.cc`, `internal.h`): each thread has a control block above its stack with its own `IoRing`, so system calls of different threads need no lock. `errno` and the buffers shared with servers are per thread. Heap, descriptor table, streams, environment, exit handlers and the positions of regular files have locks, which `fork` takes, so the child can use all of them.
+- **pthreads**: create, join, detach, exit, cleanup handlers, keys, once, `atfork`, mutexes (normal, recursive, error checking, timed), condition variables with either clock, read-write locks, barriers, spin locks and semaphores. Uncontended locks make no system call. A stack has 256 KiB by default, 64 KiB on ppc, sparc64 and mips64, allocated on first use.
+- **Not there**: `pthread_cancel`, signal masks per thread, locks shared between processes (`ENOTSUP`), priorities. `std::thread` is missing in the C++ library. The FPU state is not saved on ppc64 and sparc64, as for processes.
+- **Clock**: `CLOCK_REALTIME` is the uptime plus an offset taken from the hardware clock, so it runs evenly and can be up to a second off. Before, its seconds and fractions came from two clocks. `gettimeofday` returns this time instead of the uptime.
+- `threadtest` checks all this in the boot test (`pthreads OK`), including the overflow of a stack, `fork` while other threads use the heap, and `exec` from a thread.

@@ -97,14 +97,26 @@ extern "C" int main(int argc, char** argv) {
     const unsigned cost_many = file_cost();
     close(go[1]);
     unsigned good = 0;
-    for (unsigned i = 0; i < made; ++i) {
+    const unsigned named = made > 100 ? 100 : made; // the others follow in any order
+    for (unsigned i = 0; i < named; ++i) {
         int st = 0;
         const bool ok = waitpid(pid[i], &st, 0) == pid[i] && st == static_cast<int>(i % 100u); // the plain exit code here
         if (!ok) printf("[tasktest] task %u pid %d status 0x%x\n", i, static_cast<int>(pid[i]), st);
         good += ok;
     }
+    for (unsigned left = made - named; left; --left) {
+        int st = 0;
+        const pid_t got = waitpid(-1, &st, 0);
+        unsigned i = named;
+        while (i < made && pid[i] != got) ++i;
+        if (got > 0 && i < made && st == static_cast<int>(i % 100u)) ++good;
+        else printf("[tasktest] wait for any: pid %d status 0x%x errno=%d\n", static_cast<int>(got), st, errno);
+        if (i < made) pid[i] = -1;
+    }
+    const bool none_left = waitpid(-1, nullptr, 0) == -1 && errno == ECHILD;
+    if (!none_left) printf("[tasktest] wait without children: errno=%d\n", errno);
     printf("[tasktest] tasks=%u started=%u good=%u fork_errno=%d file_ns=%u with_all_waiting=%u\n",
            made, up, good, fork_errno, cost_few, cost_many);
     unlink(kFile);
-    return made == n && up == n && good == n ? 0 : 1;
+    return made == n && up == n && good == n && none_left ? 0 : 1;
 }

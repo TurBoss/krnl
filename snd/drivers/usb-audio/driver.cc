@@ -2,128 +2,150 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "core/usb.h"
+#include "common/mem.h"
+#include "core/usb_client.h"
 #include "drivers/snd_drv.h"
-
-// Native USB Audio Class 1.0 (UAC1) Driver (C-Media CM6501 & QEMU usb-audio).
-// Activates the AudioStreaming alt-setting, configures sample rate via SET_CUR,
-// and streams 16-bit PCM frames over Isochronous-OUT (OHCI IsoTD / UHCI IsoTD).
 
 namespace snd {
 namespace {
 
+constexpr uint32_t kPackets = 64;   // queued ahead
+constexpr uint32_t kWaitMs = 100;   // without any packet leaving the device is gone or stuck
+
 struct UsbAudioDev {
-    SndDev      base;
-    usb::UsbBus bus;
+    SndDev       base{};
+    usb::UsbHcd* hcd = nullptr;
+    usb::UsbAudioEndpoint ep{};
+    usb::UsbPipe pipe{};
+    uint32_t     frame_bytes = 4;
+    uint32_t     packet_rate = 1000;
+    uint32_t     fraction = 0;      // of a sample frame carried to the next packet, in 1 / packet_rate
+    uint32_t     next_buf = 0;
+    uint32_t     filled = 0, size = 0; // of the packet being put together, which may take several writes
 };
 
-UsbAudioDev g_usb_audio{};
-
 bool usb_audio_set_volume(SndDev* self, uint8_t vol) {
-    if (vol > 100u) vol = 100u;
-    self->volume = vol;
+    self->volume = vol > 100u ? 100u : vol;
     return true;
+}
+
+// Completed packets make room; errors are packets the controller could not send in time.
+bool room(UsbAudioDev* d) {
+    usb::UsbPipe& p = d->pipe;
+    usb::UsbXfer x{};
+    for (;;) {
+        while (usb::usb_pipe_next(d->hcd, &p, &x)) {}
+        if (p.tail - p.head < p.slots) return true;
+        uint32_t ms = 0;
+        for (const uint32_t done = p.done; p.done == done && ms < kWaitMs;) {
+            if (usb::usb_pipe_wait(d->hcd, &p, 10u)) ms += 10u;
+            d->hcd->pipe_poll(d->hcd, &p);
+        }
+        if (ms >= kWaitMs) return false;
+    }
+}
+
+// The sample rate need not be a multiple of the packet rate.
+uint32_t packet_size(UsbAudioDev* d) {
+    const uint32_t sum = d->ep.sample_rate + d->fraction;
+    d->fraction = sum % d->packet_rate;
+    const uint32_t frames = sum / d->packet_rate, most = d->ep.max_pkt / d->frame_bytes;
+    return (frames < most ? frames : most) * d->frame_bytes;
+}
+
+void scale(const UsbAudioDev* d, uint8_t* p) {
+    if (d->ep.bits != 16u || d->base.volume >= 100u) return;
+    for (uint32_t i = 0; i + 1u < d->size; i += 2u) {
+        abi::wr_le16(p + i, static_cast<uint16_t>(static_cast<int16_t>(abi::rd_le16(p + i)) * d->base.volume / 100));
+    }
 }
 
 int32_t usb_audio_write_pcm(SndDev* self, abi::IoRing& /*ring*/, const void* pcm, size_t bytes) {
     auto* d = reinterpret_cast<UsbAudioDev*>(self);
-    usb::UsbHcd* hcd = d->bus.hcd;
-    if (!hcd || !hcd->isoc_out || !d->bus.audio.present || !pcm || bytes == 0u) return 0;
-
-    const auto& ep = d->bus.audio;
-    const uint32_t frame_bytes = static_cast<uint32_t>(ep.channels) * (ep.bits / 8u);
-    if (frame_bytes == 0u) return 0;
-    uint16_t pkt_bytes = static_cast<uint16_t>((ep.sample_rate * frame_bytes) / 1000u);
-    if (pkt_bytes == 0u || pkt_bytes > ep.max_pkt) pkt_bytes = ep.max_pkt;
-    if (pkt_bytes > 512u) pkt_bytes = 512u;
-
+    if (!pcm) return 0;
     const auto* src = static_cast<const uint8_t*>(pcm);
-    const int32_t vol = static_cast<int32_t>(d->base.volume);
-    uint8_t scaled[512]{};
-
-    size_t sent = 0;
-    while (sent < bytes) {
-        uint16_t chunk = static_cast<uint16_t>((bytes - sent > pkt_bytes) ? pkt_bytes : (bytes - sent));
-        if (ep.bits == 16u && vol < 100) {
-            for (uint16_t i = 0; i + 1u < chunk; i = static_cast<uint16_t>(i + 2u)) {
-                const int16_t s = static_cast<int16_t>(abi::rd_le16(src + sent + i));
-                const int16_t v = static_cast<int16_t>((static_cast<int32_t>(s) * vol) / 100);
-                abi::wr_le16(scaled + i, static_cast<uint16_t>(v));
-            }
-            if (hcd->isoc_out(hcd, ep.dev_addr, ep.speed, ep.ep_num, ep.max_pkt, scaled, chunk) < 0) {
-                break;
-            }
-        } else {
-            if (hcd->isoc_out(hcd, ep.dev_addr, ep.speed, ep.ep_num, ep.max_pkt, src + sent, chunk) < 0) {
-                break;
-            }
+    size_t at = 0;
+    while (at < bytes) {
+        if (!d->filled) {
+            if (!room(d)) break;
+            d->size = packet_size(d);
         }
-        sent += chunk;
+        // Packets below the nominal size would let the device run dry, so the rest waits for the next write.
+        uint8_t* dst = d->pipe.data(d->next_buf);
+        const size_t n = bytes - at < d->size - d->filled ? bytes - at : d->size - d->filled;
+        __builtin_memcpy(dst + d->filled, src + at, n);
+        at += n;
+        d->filled += static_cast<uint32_t>(n);
+        if (d->filled < d->size) break;
+        scale(d, dst);
+        d->filled = 0;
+        if (!usb::usb_pipe_submit(d->hcd, &d->pipe, d->next_buf, d->size)) break;
+        d->next_buf = (d->next_buf + 1u) % d->pipe.bufs;
+        d->base.frames_played += d->size / d->frame_bytes;
     }
+    return static_cast<int32_t>(at);
+}
 
-    d->base.frames_played += sent / frame_bytes;
-    return static_cast<int32_t>(sent);
+bool start(UsbAudioDev* d) {
+    const usb::UsbAudioEndpoint& ep = d->ep;
+    const usb::UsbDevice& dev = usb::client_device(d->hcd);
+    d->frame_bytes = static_cast<uint32_t>(ep.channels) * (ep.bits / 8u);
+    if (!d->frame_bytes || ep.max_pkt < d->frame_bytes || !ep.sample_rate) return false;
+    auto request = [&](uint8_t type, uint8_t req, uint16_t value, uint16_t index, void* data, uint16_t len) {
+        return d->hcd->control_xfer(d->hcd, dev.addr, dev.speed, dev.ep0_max_pkt, usb::make_setup(type, req, value, index, len), data, len) >= 0;
+    };
+    if (!request(0x01u, usb::kReqSetInterface, ep.alt_setting, ep.iface_num, nullptr, 0u)) return false;
+    // SET_CUR of SAMPLING_FREQ_CONTROL, which endpoints with a single rate may refuse.
+    uint8_t rate[3] = {static_cast<uint8_t>(ep.sample_rate), static_cast<uint8_t>(ep.sample_rate >> 8), static_cast<uint8_t>(ep.sample_rate >> 16)};
+    (void)request(0x22u, 0x01u, 0x0100u, ep.ep_num, rate, sizeof(rate));
+
+    const uint32_t shift = ep.interval > 1u ? ep.interval - 1u : 0u;
+    d->packet_rate = (dev.speed >= usb::UsbSpeed::kHigh ? 8000u : 1000u) >> (shift < 8u ? shift : 8u);
+    usb::UsbPipe& p = d->pipe;
+    usb::usb_pipe_endpoint(&p, dev, ep.ep_num, false, ep.max_pkt);
+    p.is_isoc  = true;
+    p.interval = ep.interval;
+    p.slots = p.bufs = kPackets;
+    p.buf_size = 64;
+    while (p.buf_size < ep.max_pkt) p.buf_size *= 2u;
+    return ep.sample_rate >= d->packet_rate && usb::usb_pipe_open(d->hcd, &p);
+}
+
+SndDev* open_card(const abi::UsbDevInfo& info, const usb::UsbAudioEndpoint& ep) {
+    auto* d = usr::make<UsbAudioDev>();
+    if (!d) return nullptr;
+    d->hcd = usb::client_open(info);
+    d->ep = ep;
+    if (!d->hcd || !usb::client_claim(d->hcd, ep.iface_num, "snd-srv") || !start(d)) {
+        usb::client_close(d->hcd);
+        usr::destroy(d);
+        return nullptr;
+    }
+    d->base.name        = "usb-audio";
+    d->base.hw_present  = true;
+    d->base.sample_rate = ep.sample_rate;
+    d->base.channels    = ep.channels;
+    d->base.bits        = ep.bits;
+    d->base.write_pcm   = usb_audio_write_pcm;
+    d->base.set_volume  = usb_audio_set_volume;
+    return &d->base;
 }
 
 } // namespace
 
-SndDev* probe_usb_audio_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid) {
-    // One device, and only OHCI and UHCI have isochronous transfers.
-    if (g_usb_audio.bus.hcd || (pinfo.prog_if != usb::kProgIfOhci && pinfo.prog_if != usb::kProgIfUhci)) return nullptr;
-    usb::UsbHcd* hcd = usb::open_controller(ring, pinfo, pid);
-    if (!hcd) return nullptr;
-    usb::UsbBus bus{};
-    if (!hcd->isoc_out || !usb::enumerate_bus(hcd, ring, &bus) || !bus.audio.present) {
-        usb::close_controller(hcd);
-        return nullptr;
+size_t probe_usb_audio(abi::IoRing& ring, SndDev** out, size_t max) {
+    constexpr uint32_t kServiceMs = 10000;
+    if (!max || !usb::client_attach(ring, kServiceMs)) return 0;
+    size_t n = 0;
+    abi::UsbDevInfo info{};
+    for (uint32_t id = 0; n < max && usb::client_next(id, &info); id = info.id) {
+        usr::Vec<uint8_t> cfg;
+        usb::UsbFunctions f;
+        if (!usb::client_selected_config(info, &cfg)) continue;
+        usb::parse_functions(cfg.data(), static_cast<uint16_t>(cfg.size()), &f);
+        if (f.audio.present && (out[n] = open_card(info, f.audio)) != nullptr) ++n;
     }
-
-    const auto& ep = bus.audio;
-    uint16_t mps0 = 64u;
-    for (uint8_t i = 0; i < bus.dev_count; ++i) {
-        if (bus.devs[i].addr == ep.dev_addr) { mps0 = bus.devs[i].ep0_max_pkt; break; }
-    }
-
-    // 1. Activate AudioStreaming alternate setting via SET_INTERFACE
-    usb::SetupPacket set_if{};
-    set_if.bmRequestType = 0x01u; // Host-to-Device | Standard | Interface
-    set_if.bRequest      = usb::kReqSetInterface;
-    set_if.wValue        = abi::cpu_to_le16(ep.alt_setting);
-    set_if.wIndex        = abi::cpu_to_le16(ep.iface_num);
-    set_if.wLength       = 0u;
-    if (hcd->control_xfer(hcd, ep.dev_addr, ep.speed, mps0, set_if, nullptr, 0u) < 0) {
-        usb::close_controller(hcd);
-        return nullptr;
-    }
-    usb::keep_controller(hcd, "snd-srv");
-
-    // 2. Best-effort UAC1 SET_CUR Sampling Frequency Control on the isochronous OUT endpoint
-    uint8_t freq3[3] = {
-        static_cast<uint8_t>(ep.sample_rate & 0xFFu),
-        static_cast<uint8_t>((ep.sample_rate >> 8) & 0xFFu),
-        static_cast<uint8_t>((ep.sample_rate >> 16) & 0xFFu),
-    };
-    usb::SetupPacket set_rate{};
-    set_rate.bmRequestType = 0x22u; // Host-to-Device | Class | Endpoint
-    set_rate.bRequest      = 0x01u; // SET_CUR
-    set_rate.wValue        = abi::cpu_to_le16(0x0100u); // SAMPLING_FREQ_CONTROL
-    set_rate.wIndex        = abi::cpu_to_le16(ep.ep_num);
-    set_rate.wLength       = abi::cpu_to_le16(3u);
-    (void)hcd->control_xfer(hcd, ep.dev_addr, ep.speed, mps0, set_rate, freq3, 3u);
-
-    UsbAudioDev& d = g_usb_audio;
-    d = UsbAudioDev{};
-    d.bus                = static_cast<usb::UsbBus&&>(bus);
-    d.base.name          = "usb-audio";
-    d.base.hw_present    = true;
-    d.base.sample_rate   = ep.sample_rate;
-    d.base.channels      = ep.channels;
-    d.base.bits          = ep.bits;
-    d.base.volume        = 100u;
-    d.base.frames_played = 0u;
-    d.base.write_pcm     = usb_audio_write_pcm;
-    d.base.set_volume    = usb_audio_set_volume;
-    return &d.base;
+    return n;
 }
 
 } // namespace snd

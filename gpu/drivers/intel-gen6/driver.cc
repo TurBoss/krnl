@@ -1,8 +1,8 @@
-// Intel Gen6 to Gen7.5 GPU driver (Haswell so far): probe
+// Intel Gen6 to Gen7.5 GPU driver: probe
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gen6.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "common/lru_cache.h"
 #include "core/mem.h"
@@ -12,8 +12,9 @@ namespace fb {
 namespace gen6 {
 namespace {
 
-// include/drm/intel/pciids.h: INTEL_HSW_IDS without pre-production parts
+// include/drm/intel/pciids.h: Sandy Bridge GT2 and INTEL_HSW_IDS without pre-production parts
 constexpr Chip kChips[] = {
+    {0x0112, 60, 2, "snb gt2"}, {0x0116, 60, 2, "snb mobile gt2"}, {0x0126, 60, 2, "snb mobile gt2"},
     {0x0402, 75, 1, "hsw gt1"}, {0x0406, 75, 1, "hsw gt1"}, {0x040a, 75, 1, "hsw gt1"},
     {0x0412, 75, 2, "hsw gt2"}, {0x0416, 75, 2, "hsw gt2"}, {0x041a, 75, 2, "hsw gt2"}, {0x041e, 75, 2, "hsw gt2"},
     {0x0422, 75, 3, "hsw gt3"}, {0x0426, 75, 3, "hsw gt3"}, {0x042a, 75, 3, "hsw gt3"},
@@ -57,11 +58,32 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     d.width = p.fb_boot_width, d.height = p.fb_boot_height, d.pitch = p.fb_boot_pitch, d.bpp = 32;
     d.fb_bytes = bytes;
     const auto fb = static_cast<uint32_t>(p.fb_boot_off);
+    // Validate the firmware display before pool_init rewrites any GTT entries.
+    if (d.snb()) {
+        if (ap.map_size != ap.size || ap.size > (256u << 20)) return d.fail("probe: unsupported Sandy Bridge aperture");
+        if (!snb_display_init(d, fb)) return false;
+    }
     if (!forcewake_get(d) || !gtt_init(d, cfg_read(ring, p, reg::kCfgGmch), cfg_read(ring, p, reg::kCfgBdsm)) ||
         !pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
     d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
     d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
-    return display_init(d);
+    return d.snb() ? display_make_linear(d, fb) : display_init(d);
+}
+
+void render_start(Device& d) {
+    if (!rcs_init(d)) {
+        add(d, " rcs failed: ");
+        return add(d, d.status);
+    }
+    if (!d.hsw()) return add(d, " rcs");
+    if (!render_init(d) || !rect_init(d)) {
+        add(d, " rcs 3d failed: ");
+        return add(d, d.status);
+    }
+    const auto text = d.hw_blit_mono1bpp; // the blitter needs no change of engines for text
+    render_hook(d);
+    if (text) d.hw_blit_mono1bpp = text;
+    add(d, " rcs 3d");
 }
 
 } // namespace
@@ -84,7 +106,8 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     add(d, " pool ");
     add(d, d.vram_bytes >> 20);
     add(d, blt_init(d) ? " MiB blt ok" : " MiB blt failed: ");
-    if (!d.bcs.ok) add(d, d.status);
+    if (!d.bcs || !d.bcs->ok) add(d, d.status);
+    render_start(d);
     d.hw_info = d.info;
     return dp;
 }

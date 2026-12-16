@@ -13,7 +13,7 @@ faults work, what limits remain, and where the design should go.
 
 | Layer | Where | State |
 |---|---|---|
-| Physical pages | `kern/pmm.cc` | bitmap + per-page refcount, per-CPU order-0 magazines |
+| Physical pages | `kern/pmm.cc` | bitmap + per-page refcount for each RAM segment, per-CPU order-0 magazines |
 | Kernel metadata | `kern/vec.h`, `kern/page_array.h`, `kern/bytebuf.h` | page-granular, doubling, physically contiguous arrays from the PMM |
 | Address-space map | `kern/vm.h` (`kern::VmMap`) | sorted VMA list, SHM references, mmap base |
 | VM syscalls and faults | `kern/main.cc` | `handle_map/unmap/protect/remap/advise`, `fault_user_page`, `handle_shm_*` |
@@ -23,10 +23,9 @@ faults work, what limits remain, and where the design should go.
 
 One `VmMap` per address space, embedded in the process leader's `Task`.
 Threads (`kThreadSpawn`) record their leader in `vm_slot`, and every VM path
-resolves the map through `vm_task(t)`. Before, each thread had its own (never
-initialized) VMA table: a thread could not demand-fault the process's lazy
-BSS/stack, its `kMap`s were invisible to the leader, and their pages leaked
-when the thread exited.
+resolves the map through `process_of(t)` (DESIGN.md section 38). When two threads
+fault on one page, the second finds it in order and repeats its access
+(`fault_was_raced`).
 
 - `vmas`: `kern::Vec<Vma>` sorted by `start`. Extents `[start, end + guard)`
   never overlap, so both `start` and extent end are monotonic, and lookups are
@@ -43,8 +42,8 @@ Storage grows on demand from the PMM and is returned by `VmMap::release()`
 when the process exits or is killed: the scheduler releases the address space,
 pages, SHM references, PCI bindings and IRQs of an exited process that no CPU
 runs (`reclaim_exited_tasks`), whether or not its parent ever waits. Only the
-task record with the exit code stays until the reap. A process with threads
-still alive is released by the reap, which stops the threads first. `exec` keeps the storage, so the new image's two
+task record with the exit code stays until the reap. The exit of a process stops
+all its threads first. `exec` keeps the storage, so the new image's two
 VMAs (BSS, stack) cannot fail to insert after the old address space is gone.
 
 ### Free-range search
@@ -136,6 +135,15 @@ of memory surfaces at the first touch (the task is killed), not as
   from `next_hint_` (lowered on free). The cost is O(1) amortized, and O(N/32)
   only when memory is nearly exhausted. `free_pages()` is exact, including
   magazine contents.
+- Segments: bitmap and reference counts exist only for address ranges with RAM.
+  Gaps of up to 64 MiB, or 1/16 of the segment, are included. The tables are
+  stored in the highest region they fit in.
+- Two zones, below and above 4 GiB, each with one search hint per allocation
+  size. Pages above 4 GiB are used first, and the last quarter of the low
+  memory is kept for devices that need 32-bit addresses.
+- The firmware's memory map (`hal::MemMap`) has no maximum number of entries.
+- Startup takes 146 ms for 1 TiB and 223 ms for 2 TiB (host test). One page
+  takes about 20 ns, 8 pages between holes about 1.1 us.
 - Contiguous: first fit over the bitmap. It now consumes whole free or used
   32-page words at once, a 32x shorter scan through used or free stretches.
   It is used for kernel metadata arrays (`Vec`, `PageArray`, `ByteBuf`,
@@ -150,7 +158,8 @@ of memory surfaces at the first touch (the task is killed), not as
 
 | Limit | Where | Effect |
 |---|---|---|
-| task slots: usable RAM / 128 KiB, 64 to 32768 | `kern/main.cc` `init_tasks()` | process and thread count |
+| task slots: usable RAM / 128 KiB, 64 to 4194303 | `kern/main.cc` `init_limits()` | process and thread count |
+| user window 1 GiB on x86_64, aarch64, riscv64 | each `hal.cc` | `user_vsize`: one process cannot use more, whatever the RAM |
 | user window 4 MiB on ppc, mips64, sparc64 | each `hal.cc` | `user_vsize` |
 | page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |

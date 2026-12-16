@@ -1,4 +1,4 @@
-// Intel Gen12 register allocation: per GRF liveness, interference graph, Chaitin-Briggs colouring with sized registers
+// Intel EU register allocation: per GRF liveness, interference graph, Chaitin-Briggs colouring with sized registers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -9,31 +9,24 @@ namespace {
 
 constexpr const char kNoMem[] = "out of memory";
 
-void heap_sort(uint64_t* a, size_t n) {
-    auto sift = [&](size_t i, size_t m) {
-        for (;;) {
-            size_t c = 2 * i + 1;
-            if (c >= m) return;
-            if (c + 1 < m && a[c] < a[c + 1]) ++c;
-            if (!(a[i] < a[c])) return;
-            const uint64_t t = a[i];
-            a[i] = a[c], a[c] = t, i = c;
-        }
-    };
-    for (size_t i = n / 2; i-- > 0;) sift(i, n);
-    for (size_t m = n; m > 1; --m) {
-        const uint64_t t = a[0];
-        a[0] = a[m - 1], a[m - 1] = t;
-        sift(0, m - 1);
-    }
-}
-
-// Node pairs, kept sorted and unique up to `done` so that repeated conflicts do not grow the list.
+// Node pairs, made sorted and unique from time to time so that repeated conflicts do not grow the list.
 struct Edges {
-    Vec<uint64_t> e;
+    size_t nodes; // number of them
+    Vec<uint64_t> e, tmp;
+    Vec<uint32_t> at;
     size_t limit = 1u << 16;
+    bool failed = false;
+
+    // Stable counting sort by the node in the bits from shift on
+    void sort(const Vec<uint64_t>& from, Vec<uint64_t>& to, uint32_t shift) {
+        for (uint32_t& c : at) c = 0;
+        for (const uint64_t x : from) ++at[static_cast<uint32_t>(x >> shift) + 1];
+        for (size_t k = 0; k < nodes; ++k) at[k + 1] += at[k];
+        for (const uint64_t x : from) to[at[static_cast<uint32_t>(x >> shift)]++] = x;
+    }
     void unique() {
-        heap_sort(e.data(), e.size());
+        if (e.failed() || !tmp.resize(e.size()) || !at.resize(nodes + 1)) return (void)(failed = true);
+        sort(e, tmp, 0), sort(tmp, e, 32);
         size_t n = 0;
         for (size_t k = 0; k < e.size(); ++k)
             if (!n || e[n - 1] != e[k]) e[n++] = e[k];
@@ -42,7 +35,7 @@ struct Edges {
     void add(uint32_t a, uint32_t b) {
         e.push(uint64_t{a} << 32 | b);
         e.push(uint64_t{b} << 32 | a);
-        if (e.size() < limit) return;
+        if (e.size() < limit || failed) return;
         unique();
         if (e.size() > limit / 2) limit = e.size() * 2;
     }
@@ -141,6 +134,7 @@ struct Graph {
 
     bool build(Edges& E) {
         E.unique();
+        if (E.failed) return false;
         const size_t n = N.base.size();
         if (!off.resize(n + 1) || !adj.reserve(E.e.size()) || !color.resize(n)) return false;
         for (const uint64_t e : E.e) {
@@ -148,7 +142,7 @@ struct Graph {
             ++off[(e >> 32) + 1];
         }
         for (size_t v = 0; v < n; ++v) off[v + 1] += off[v];
-        E.e.reset();
+        E.e.reset(), E.tmp.reset();
         return !adj.failed();
     }
 
@@ -278,7 +272,7 @@ const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& e
 }
 
 const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, bool spill, uint32_t& scratch,
-                     uint32_t& spilled) {
+                     uint32_t& spilled, const Gen& g) {
     spilled = 0;
     if (regs.empty()) return nullptr;
     if (code.empty() || regs.failed()) return "out of memory";
@@ -310,7 +304,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
 
     // Interference: a def conflicts with everything live after it. Spill costs weigh loops.
     Graph G{N, {}, {}, {}, {}};
-    Edges E;
+    Edges E{N.base.size(), {}, {}, {}};
     LiveSet live;
     if (!live.init(N.units) || !G.cost.resize(N.nv)) return "out of memory";
     Spans span;
@@ -367,7 +361,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     if (!failed.empty()) { // again, with fixed message registers and some for the values in scratch memory
         Graph::Places at{0, true, kGrfs - 1 - pay, kGrfs - 1 - pay - resp};
         Spill sp;
-        sp.unit = unit, sp.first = (at.response - Spill::regs(unit)) & ~1u;
+        sp.unit = unit, sp.first = (at.response - Spill::regs(unit, g)) & ~1u;
         sp.base = (scratch + kGrfBytes - 1) & ~(kGrfBytes - 1);
         if (sp.first < payload) return kNoRoom;
         at.hi = hi < sp.first ? hi : sp.first;
@@ -379,7 +373,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
         if (sp.base + sp.bytes > kMaxScratch) return "spilled registers exceed the scratch space";
         spilled = static_cast<uint32_t>(failed.size());
         scratch = sp.base + sp.bytes;
-        if (const char* e = insert_spills(code, regs, sp)) return e;
+        if (const char* e = insert_spills(code, regs, sp, g)) return e;
     }
     for (VInst& v : code) {
         if (v.vd != kNoV) v.i.dst.nr = static_cast<uint8_t>(v.i.dst.nr + G.color[v.vd]);

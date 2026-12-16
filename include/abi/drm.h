@@ -262,7 +262,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetBlendColor  = 0x0207, // [hdr, r, g, b, a (f32)]
     kPipeSetDepthStencil= 0x0208, // [hdr, flags (kPipeDs*), zfunc, front PipeStencil (7), back PipeStencil (7)]
     kPipeSetRaster      = 0x0209, // [hdr, flags (kPipeRs*), cull, poly_front, poly_back, offset_factor, offset_units,
-                                  //  offset_clamp, point_size, line_width (f32), clip_mask]
+                                  //  offset_clamp, point_size, line_width (f32), clip_mask, coord_row (optional): the
+                                  //  target row FragCoord.y counts from, down, or up with kPipeRsFragCoordLowerLeft;
+                                  //  kPipeNone = the edge of the target]
     kPipeSetVertexBuffer= 0x020A, // [hdr, slot, handle (kPipeNone), offset, stride, divisor (0 = per vertex)]
     kPipeSetVertexAttribs=0x020B, // [hdr, count, PipeAttrib * count] (replaces all attribute bindings)
     kPipeSetAttribValue = 0x020C, // [hdr, location, 4 x 32-bit] (current value of an unbound attribute)
@@ -448,6 +450,7 @@ constexpr uint32_t kPipeFeatTexMs       = 1u << 29; // multisampled textures are
 constexpr uint32_t kPipeFeatCompute      = 1u << 20; // compute shaders, storage buffers and images (PipeCaps max_cs_*)
 constexpr uint32_t kPipeFeatTexOffset    = 1u << 21; // constant texel offsets of texture instructions (shader::Inst::offset)
 constexpr uint32_t kPipeFeatGeometry    = 1u << 22; // geometry shaders, adjacency, layered targets, primitive queries
+constexpr uint32_t kPipeFeatDualSrc     = 1u << 23; // second fragment colour for target 0 (PipeBlendFactor::kSrc1Color ...)
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
@@ -472,7 +475,8 @@ struct PipeCaps {
     uint32_t features2;
     uint32_t max_gs_vertices, max_gs_vec4s; // a geometry shader's output vertices, and vec4s over all of them
     uint32_t max_gs_inputs, max_gs_outputs; // vec4s per vertex
-    uint32_t reserved[2];
+    uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
+    uint32_t reserved[1];
     uint32_t max_xfb_components; // kPipeSetStreamOut components per buffer; 0 = not reported
 };
 static_assert(sizeof(PipeCaps) == 160);
@@ -512,6 +516,7 @@ enum class PipeStencilOp : uint32_t { kKeep, kZero, kReplace, kIncrSat, kDecrSat
 enum class PipeBlendFactor : uint32_t {
     kZero, kOne, kSrcColor, kOneMinusSrcColor, kDstColor, kOneMinusDstColor, kSrcAlpha, kOneMinusSrcAlpha,
     kDstAlpha, kOneMinusDstAlpha, kConstColor, kOneMinusConstColor, kConstAlpha, kOneMinusConstAlpha, kSrcAlphaSaturate,
+    kSrc1Color, kOneMinusSrc1Color, kSrc1Alpha, kOneMinusSrc1Alpha, // kPipeFeatDualSrc
 };
 enum class PipeBlendEq : uint32_t { kAdd, kSubtract, kReverseSubtract, kMin, kMax };
 enum class PipeCull : uint32_t { kNone, kFront, kBack, kFrontAndBack };

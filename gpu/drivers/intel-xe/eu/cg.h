@@ -1,4 +1,4 @@
-// Intel Gen12 shader compiler: vendor-neutral shader IR to EU programs (SIMD8 VS and GS, SIMD8 and SIMD16 FS)
+// Intel shader compiler (Gfx12, Gfx7.5): vendor-neutral shader IR to EU programs (SIMD8 VS and GS, SIMD8 and SIMD16 FS)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -9,6 +9,8 @@
 #include <stdint.h>
 
 namespace fb::xe::eu {
+
+struct Gen; // gen.h
 
 // Driver contract:
 //  - Binding table: FS render target n at n; texture unit u at kBtTex + u (sampler state u);
@@ -25,6 +27,10 @@ namespace fb::xe::eu {
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
+// Gfx7.5 differs in (docs/intel-xe.md, Gfx7.5 programs):
+//  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
+//  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
+//  - FS: color_mask 0 still writes to binding table entry 0, which then has to be a null surface.
 inline constexpr uint16_t kDriverCb = 0xffff;
 inline constexpr uint32_t kSamplerStateBytes = 16;
 inline constexpr uint32_t kMaxAttrs = 32, kSwizAttrs = 16; // of a fragment shader, and those 3DSTATE_SBE_SWIZ covers
@@ -36,6 +42,7 @@ struct VueSlot {
 };
 
 struct CgOptions {
+    const Gen* gen = nullptr;     // hardware generation: Gfx12.0 when not set, or gen_for(75)
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool src0_alpha = false;      // FS: targets after the first get the alpha of output 0 for alpha to coverage
@@ -44,6 +51,7 @@ struct CgOptions {
     bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
+    bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
 };
 
@@ -80,7 +88,7 @@ struct Program {
     // VS and GS
     gpu::Vec<VsAttr> vs_attrs;    // vertex elements read, in payload order
     gpu::Vec<VueSlot> vue;        // VUE slots from 2 on
-    uint32_t urb_read_regs = 0;   // VS: vertex URB entry read length in 256-bit units
+    uint32_t urb_read_regs = 0;   // VS, and GS on Gfx7.5: vertex URB entry read length in 256-bit units
     uint32_t vue_slots = 0;       // total VUE slots including the header and position
     bool point_size = false, vertex_id = false, instance_id = false;
     uint8_t clip_slots = 0;       // VUE slots 2 / 3 hold clip distances 0-3 / 4-7 (bit per slot)
@@ -88,7 +96,8 @@ struct Program {
     uint32_t gs_entry_rows = 0;   // URB entry size in 64 byte rows
     uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, 0 without
     uint32_t gs_vertices = 0;     // vertices written when gs_fixed, the most otherwise
-    bool gs_fixed = false;        // the vertex count is not in the URB entry
+    bool gs_fixed = false;        // the vertex count is known: not in the URB entry, where it never is on Gfx7.5
+    bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch, SINGLE otherwise
     bool gs_prim_id = false, layer = false; // reads the primitive id; writes the layer
     // FS
     gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
@@ -97,6 +106,7 @@ struct Program {
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
+    bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry
     uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
     uint32_t spilled = 0;         // values living in scratch for lack of registers
 };

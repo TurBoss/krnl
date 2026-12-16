@@ -1,10 +1,10 @@
-// Intel Xe (DG1) gpu::pipe format mapping: SURFACE_FORMAT codes for textures, render targets and vertex fetch
+// Intel gpu::pipe format mapping: SURFACE_FORMAT codes for textures, render targets and vertex fetch
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "render.h"
 
-namespace fb::xe {
+namespace fb::INTEL_NS {
 
 namespace {
 
@@ -126,4 +126,4 @@ uint32_t fmt_uint_alias(uint32_t bytes) {
     }
 }
 
-} // namespace fb::xe
+} // namespace fb::INTEL_NS

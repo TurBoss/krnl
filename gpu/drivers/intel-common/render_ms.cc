@@ -1,4 +1,4 @@
-// Intel Xe (DG1) multisampled surfaces: layout, clears, copies and resolves
+// Intel multisampled surfaces: layout, clears, copies and resolves
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -11,7 +11,7 @@
 #include "render.h"
 #include "core/mem.h"
 
-namespace fb::xe {
+namespace fb::INTEL_NS {
 
 namespace {
 
@@ -97,7 +97,7 @@ bool zs_aspect_blit(Device& d, const P::Surface& dst, const P::Surface& src, Sha
 } // namespace
 
 uint64_t ms_tex_size(const P::Texture& t) {
-    if (t.samples < 2 || t.depth * t.samples > 2048) return 0; // the surface state counts slices
+    if (t.samples < 2 || !(kSampleCounts & t.samples) || t.depth * t.samples > 2048) return 0; // the surface state counts slices
     return texture_bytes(t.fmt, t.width, t.height, t.depth, t.samples);
 }
 
@@ -106,7 +106,7 @@ bool ms_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     Aspect a;
     if (!aspect(t.fmt, color ? ShadowKind::kColor : ShadowKind::kDepth, a)) return false;
     const MsImage m = image(t.width, t.height, t.samples, color ? ShadowKind::kColor : ShadowKind::kDepth, a.bytes);
-    out.addr = d.scanout.gtt + t.mem.vram, out.bytes = t.mem.size;
+    out.addr = pool_gtt(d) + t.mem.vram, out.bytes = t.mem.size;
     // the depth of a packed 64-bit format is an R32_FLOAT surface of its own here
     out.format = fmt_tex(t.fmt == P::PipeFmt::kZ32FloatS8X24Uint ? P::PipeFmt::kZ32Float : t.fmt);
     out.pitch = m.pitch, out.qpitch = m.rows, out.samples = t.samples, out.interleaved = !color, out.tiled_y = true;
@@ -119,7 +119,7 @@ bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& ou
     const bool color = kind == ShadowKind::kColor;
     const MsImage m = image(s.width, s.height, s.samples, kind, a.bytes);
     out = HwSurf{};
-    out.addr = d.scanout.gtt + s.mem.vram + m.bytes() * (color ? s.samples : 1) * s.layer;
+    out.addr = pool_gtt(d) + s.mem.vram + m.bytes() * (color ? s.samples : 1) * s.layer;
     if (kind == ShadowKind::kStencil) {
         Aspect z;
         if (!aspect(s.fmt, ShadowKind::kDepth, z)) return false;
@@ -177,4 +177,4 @@ bool blit_region(Device& d, const P::Surface& dst, const P::Surface& src, const 
     return true;
 }
 
-} // namespace fb::xe
+} // namespace fb::INTEL_NS

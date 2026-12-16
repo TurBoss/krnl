@@ -1,19 +1,15 @@
-// Generic USB HID class driver interface
+// USB HID class driver entry point
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
-#include "core/usb.h"
 #include "drivers/hid_drv.h"
 
 namespace usb {
 
-// Claim a USB host controller for process `pid` (0 = already owned), enumerate its root ports,
-// and return a hid::HidDev* driving all attached keyboards and pointing devices.
-hid::HidDev* probe_usb_hid_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid = 0);
-
-// Query discovered USB HID device counts/addresses on the active USB HID driver.
-void usb_hid_info(const hid::HidDev* dev, uint8_t* kbd_addr, uint8_t* mouse_addr, uint8_t* dev_count);
+// Serves the HID interfaces of all USB devices, also those plugged in later, next to a PS/2 keyboard and mouse.
+// Null without a USB controller.
+hid::HidDev* probe_usb_hid(abi::IoRing& ring);
 
 } // namespace usb

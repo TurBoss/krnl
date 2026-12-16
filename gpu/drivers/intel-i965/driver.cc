@@ -258,7 +258,7 @@ struct I965Dev {
     abi::IoRing* ring = nullptr;
     I965Gen gen = I965Gen::kGen4;
     uint16_t device_id = 0;
-    uint8_t irq = 0;
+    uint32_t irq = 0;
     bool irq_claimed = false;
 
     // DMA allocation (HWS + physical cursor for Gen4)
@@ -1991,7 +1991,7 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_cursor_set           = i965_hw_cursor_set;
     d.base.hw_cursor_move          = i965_hw_cursor_move;
 
-    if (pinfo.irq != 0u && pinfo.irq != 0xFFu) {
+    if (pinfo.irq != 0u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 143)) == 0) {
             d.irq_claimed = true;
         }

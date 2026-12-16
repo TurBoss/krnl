@@ -444,7 +444,8 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
     for (uint32_t i = 0; i < kAttCount; ++i)
         if (f.att[i].type != GL_NONE && att_image(g, f.att[i], im)) {
             v.width = v.width && v.width < im.w ? v.width : im.w;
-            if (up) v.height = v.height && v.height < im.h ? v.height : im.h;
+            v.rows = v.rows && v.rows < im.h ? v.rows : im.h;
+            if (up) v.height = v.rows;
             else v.height = v.height > im.rows ? v.height : im.rows;
             v.samples = im.samples;
         }
@@ -542,7 +543,7 @@ void tex_attach(GLenum target, GLenum attachment, GLenum textarget, GLuint textu
                                        : (textarget == GL_TEXTURE_2D || rect) && t->target == textarget)
                                : textarget == GL_TEXTURE_3D && t->target == GL_TEXTURE_3D;
     if (!ok) return set_err(GL_INVALID_OPERATION);
-    const uint32_t max = dims >= 3u && !arr ? max_tex_3d_size() : cube ? max_cube_size() : max_tex_size();
+    const uint32_t max = dims >= 3u && !arr ? max_tex_3d_size() : cube || t->target == GL_TEXTURE_CUBE_MAP_ARRAY ? max_cube_size() : max_tex_size();
     uint32_t maxl = 0;
     while (!rect && (max >> maxl) > 1u) ++maxl;
     if (level < 0 || static_cast<uint32_t>(level) > maxl) return set_err(GL_INVALID_VALUE);
@@ -833,7 +834,7 @@ void glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLin
     if (t->target == GL_TEXTURE_BUFFER) return set_err(GL_INVALID_OPERATION);
     const bool cube = t->target == GL_TEXTURE_CUBE_MAP, is3d = t->target == GL_TEXTURE_3D;
     const bool one_level = t->target == GL_TEXTURE_RECTANGLE || tgt_ms(tex_tgt(t->target));
-    const uint32_t max = is3d ? max_tex_3d_size() : cube ? max_cube_size() : max_tex_size();
+    const uint32_t max = is3d ? max_tex_3d_size() : cube || t->target == GL_TEXTURE_CUBE_MAP_ARRAY ? max_cube_size() : max_tex_size();
     if (level < 0 || level > (one_level ? 0 : 31 - __builtin_clz(max))) return set_err(GL_INVALID_VALUE);
     attach(target, attachment, GlAttach{GL_TEXTURE, texture, static_cast<uint32_t>(level), t->target, 0u, cube || is3d || tex_layered(*t)});
 }

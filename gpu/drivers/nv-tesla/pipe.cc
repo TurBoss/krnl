@@ -1217,7 +1217,7 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
         if (p.cbuf_mask & 1) {
             // then the sample shape of multisampled units at 0x20 + 16 * u (g80_cg.h)
             uint32_t aux[8 + 4 * kHwUnits] = {};
-            nv::g80::aux_words(st.rs.flags, t.w, t.h, aux);
+            nv::g80::aux_words(st.rs.flags, st.rs.coord_row, t.w, t.h, aux);
             uint32_t words = 8;
             for (uint32_t u = 0; u < kHwUnits; ++u) {
                 MsShape ms{0, 0, 0};

@@ -344,6 +344,11 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
 
 void task_grant_io(hal::TaskContext*) {}
 
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) { reinterpret_cast<TrapFrame64*>(ctx->storage)->g[7] = tls; }
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
+    return static_cast<hal::Word>(reinterpret_cast<const TrapFrame64*>(ctx->storage)->g[7]);
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     g_current_task = reinterpret_cast<TrapFrame64*>(ctx);
     aspace_switch(aspace);
@@ -482,6 +487,8 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .ctx_set_retval = [](hal::TaskContext* ctx, hal::Word value) {
             reinterpret_cast<TrapFrame64*>(ctx)->o[0] = value;
         },
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
         .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
