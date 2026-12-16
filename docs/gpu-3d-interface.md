@@ -23,6 +23,25 @@ What the hardware lacks is not drawn by a software rasterizer. The CPU only does
 vertex work, texture format conversion, mipmap reduction. A mode outside the caps uses the closest one of the hardware
 and is logged once, with its name.
 
+### OpenGL 4 extensions
+
+libGL offers an extension when the caps have what it needs, and nothing has to be added to libGL for a card:
+
+| Extension | Needs from the driver |
+|---|---|
+| ARB_texture_view, ARB_copy_image, ARB_clear_texture | views of textures as other formats of the same size; `kFormatCaps` of these formats |
+| ARB_sample_shading | `kPipeFeat2SampleShading`, multisampling |
+| ARB_viewport_array, ARB_fragment_layer_viewport | `kPipeFeat2MultiViewport`, geometry shaders |
+| AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |
+| ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
+| ARB_shader_draw_parameters | instancing, buffer textures |
+
+`glGetInternalformativ` answers from `kFormatCaps` of the format that the texture is stored in, so a missing bit there
+makes framebuffers with the format incomplete.
+
+Persistent maps (ARB_buffer_storage) are memory of the program. libGL compares it with the last state before each draw
+and sends what changed. Writes of the GPU are visible after a fence or glFinish.
+
 ## Commands
 
 Buffers, textures, samplers, targets, viewport, scissor, blending, depth, stencil, raster state, clears and draws are
@@ -104,9 +123,7 @@ Clears are rectangles of the 3D engine.
 Tested on a model of the chips only, for the layouts of the i915 and the i945. Not certain are: colours and fog that are
 linear on the screen, the row order of the stipple, linear depth buffers (Mesa tiles them), targets at any level of a
 texture, 3D textures less than four texels wide and compressed cube maps less than four texels wide on the i915, overlapping
-2D copies, anisotropic filters, and where magnification ends with different filters. On the G33 and Pineview the
-address of the status page has to be one of the graphics memory according to Linux; the driver still writes a physical
-one, so waiting for the GPU may not work there.
+2D copies, anisotropic filters, and where magnification ends with different filters.
 
 The triangle commands of this driver have wrong encodings in many places (vertex format, stencil, scissor, samplers, shader
 instructions). They are not corrected, as step 5 removes them.
@@ -149,8 +166,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 
 ## Tests
 
+- `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
-
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
 - `gpu/drivers/matrox-mga/test/run_mga.sh`: registers and vertices of the Matrox driver on a model of the card, pictures

@@ -1166,7 +1166,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.mvp_dirty = true;
     g.cull_face = GL_BACK;
     for (auto& a : g.attr_cur) a[3] = __builtin_bit_cast(uint32_t, 1.0f);
-    for (auto& a : g.attribs) a.size = 4, a.type = GL_FLOAT;
+    attribs_init(g.attribs);
     g.cur_r = g.cur_g = g.cur_b = g.cur_a = 1.0f;
     g.cur_nz = 1.0f;
     g.edge_flag = true;
@@ -1242,6 +1242,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.vp = ViewportState{0.0f, static_cast<float>(g.height - g.win_h), static_cast<float>(g.win_w),
                          static_cast<float>(g.win_h), 0.0f, 1.0f};
     g.sc_gl[2] = static_cast<int32_t>(g.win_w), g.sc_gl[3] = static_cast<int32_t>(g.win_h);
+    views_init(g);
     fb_apply_coords();
     g.mv_stack[0]   = Mat4::identity();
     for (uint32_t i = 0; i < kMaxProgramMatrices; ++i) g.prog_stack[i][0] = Mat4::identity(), g.prog_top[i] = 0;
@@ -1333,12 +1334,12 @@ void glDestroyContext() {
     fb_release_all();
     for (size_t i = 0; i < g.textures.count; ++i) close_bo(g.textures[i].gem_handle);
     for (GlTexture& t : g.def_tex) close_bo(t.gem_handle), t = {};
-    g.buffers.each([](uint32_t, GlBuffer& b) { usr::free(b.ptr); });
+    g.buffers.each([](uint32_t, GlBuffer& b) { usr::free(b.ptr), usr::free(b.seen); });
     g.textures.release();
     g.buffers.release();
     g.buf_names.release();
     g.queries.release();
-    g.syncs.release();
+    g.syncs.release(), g.pipelines.release(), xfb_release();
     for (size_t i = 0; i < g.attrib_stack.count; ++i)
         for (DynArray<float>& pm : g.attrib_stack[i].pixel_maps) pm.release();
     g.attrib_stack.release();
@@ -1381,36 +1382,26 @@ bool        glHasDoubleBuffer() { return ctx().double_buf; }
 bool        glHasDepthBuffer()  { return ctx().z_bo != 0u; }
 
 void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    state_changed(kSgRaster | kSgBuiltin);
     if (gl_compile([=] { glViewport(x, y, width, height); })) return;
     if (width < 0 || height < 0) { set_err(GL_INVALID_VALUE); return; }
     flush_tris();
-    GlContext& g = ctx();
-    g.vp.x = static_cast<float>(x);
-    g.vp_gl_y = static_cast<float>(y);
-    g.vp.y = static_cast<float>(active_fb_height(g)) - (g.vp_gl_y + static_cast<float>(height));
-    g.vp.width = static_cast<float>(width);
-    g.vp.height = static_cast<float>(height);
+    viewport_set(0, kMaxViewports, static_cast<float>(x), static_cast<float>(y), static_cast<float>(width), static_cast<float>(height));
 }
 
 void glDepthRange(GLclampd znear, GLclampd zfar) {
-    state_changed(kSgRaster | kSgBuiltin);
     if (gl_compile([=] { glDepthRange(znear, zfar); })) return;
     flush_tris();
-    ctx().vp.min_depth = clamp01(static_cast<float>(znear));
-    ctx().vp.max_depth = clamp01(static_cast<float>(zfar));
+    depth_range_set(0, kMaxViewports, znear, zfar);
 }
 
 void glDepthRangef(GLfloat n, GLfloat f) { glDepthRange(n, f); }
 
 void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
-    state_changed(kSgFrag);
     if (gl_compile([=] { glScissor(x, y, width, height); })) return;
     if (width < 0 || height < 0) { set_err(GL_INVALID_VALUE); return; }
     flush_tris();
-    GlContext& g = ctx();
-    g.sc_gl[0] = x, g.sc_gl[1] = y, g.sc_gl[2] = width, g.sc_gl[3] = height;
-    fb_apply_coords();
+    const int32_t box[4] = {x, y, width, height};
+    scissor_set(0, kMaxViewports, box);
 }
 
 void glSampleCoverage(GLclampf value, GLboolean invert) {
@@ -1669,7 +1660,7 @@ static uint32_t cap_groups(GLenum cap) {
     if (cap == GL_TEXTURE_CUBE_MAP_SEAMLESS) return kSgTex;
     if (cap == GL_PRIMITIVE_RESTART) return 0u;
     if (cap == GL_MULTISAMPLE) return kSgRaster | kSgFrag;
-    if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE || cap == GL_SAMPLE_MASK) return kSgFrag;
+    if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE || cap == GL_SAMPLE_MASK || cap == GL_SAMPLE_SHADING) return kSgFrag;
     return kSgAll;
 }
 
@@ -1696,7 +1687,7 @@ static void set_gl_cap(GLenum cap, bool en) {
     else if (tex_tgt(cap) < kTgtFixed)        apply(g.tex_units[g.active_tex_unit].tex_en[tex_tgt(cap)], true);
     else if (cap == GL_CULL_FACE)             apply(g.cull_en, false);
     else if (cap == GL_BLEND)                 blend_enable(0, kMaxDrawBuffers, en);
-    else if (cap == GL_SCISSOR_TEST)          apply(g.scissor_en, true);
+    else if (cap == GL_SCISSOR_TEST)          scissor_enable(0, kMaxViewports, en);
     else if (cap == GL_COLOR_SUM)             apply(g.color_sum_en, true);
     else if (cap == GL_ALPHA_TEST)            apply(g.alpha_test, true);
     else if (cap == GL_LIGHTING)              apply(g.lighting_en, false);
@@ -1726,7 +1717,7 @@ static void set_gl_cap(GLenum cap, bool en) {
         bool unit;
         const int b = misc_cap_bit(cap, unit);
         if (b < 0 || (cap == GL_FRAMEBUFFER_SRGB && !srgb_ok()) || (cap == GL_RASTERIZER_DISCARD && !xfb_ok()) ||
-            (cap == GL_PRIMITIVE_RESTART && !restart_ok())) return set_err(GL_INVALID_ENUM);
+            (cap == GL_PRIMITIVE_RESTART && !restart_ok()) || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return set_err(GL_INVALID_ENUM);
         uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
         flush_tris();
         if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
@@ -1785,7 +1776,7 @@ static int cap_state(GLenum cap) {
     if (cap == GL_INDEX_ARRAY)                return g.va_idx_en ? 1 : 0;
     bool unit;
     const int b = misc_cap_bit(cap, unit);
-    if (b < 0) return -1;
+    if (b < 0 || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return -1;
     return (unit ? g.tex_units[g.active_tex_unit].gen_en >> b : g.misc_caps >> b) & 1u ? 1 : 0;
 }
 
@@ -1993,7 +1984,7 @@ void glPushAttrib(GLbitfield mask) {
     s.mask = mask;
     s.depth_test = g.depth_test; s.cull_en = g.cull_en;
     s.multisample_en = g.multisample_en; s.sample_cov_en = g.sample_cov_en; s.prog_point_size = g.prog_point_size;
-    s.sample_mask = g.sample_mask;
+    s.sample_mask = g.sample_mask, s.min_sample_shading = g.min_sample_shading;
     s.sample_cov_val = g.sample_cov_val; s.sample_cov_inv = g.sample_cov_inv;
     s.scissor_en = g.scissor_en; s.alpha_test = g.alpha_test; s.color_sum_en = g.color_sum_en;
     s.lighting_en = g.lighting_en; s.color_mat_en = g.color_mat_en;
@@ -2048,6 +2039,8 @@ void glPushAttrib(GLbitfield mask) {
     s.sc_x = g.sc_x; s.sc_y = g.sc_y; s.sc_w = g.sc_w; s.sc_h = g.sc_h;
     s.vp_gl_y = g.vp_gl_y;
     for (int i = 0; i < 4; ++i) s.sc_gl[i] = g.sc_gl[i];
+    __builtin_memcpy(s.more_vp, g.more_vp, sizeof(s.more_vp)), __builtin_memcpy(s.more_sc, g.more_sc, sizeof(s.more_sc));
+    s.more_sc_en = g.more_sc_en;
     s.blending = g;
     s.alpha_func = g.alpha_func; s.alpha_ref = g.alpha_ref;
     for (int i = 0; i < 3; ++i) s.clamp_color[i] = g.clamp_color[i];
@@ -2101,7 +2094,7 @@ void glPopAttrib() {
         g.depth_test = s.depth_test; g.cull_en = s.cull_en;
         for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) g.blend[i].en = s.blending.blend[i].en;
         g.multisample_en = s.multisample_en; g.sample_cov_en = s.sample_cov_en; g.prog_point_size = s.prog_point_size;
-        g.scissor_en = s.scissor_en; g.alpha_test = s.alpha_test; g.color_sum_en = s.color_sum_en;
+        g.scissor_en = s.scissor_en; g.more_sc_en = s.more_sc_en; g.alpha_test = s.alpha_test; g.color_sum_en = s.color_sum_en;
         g.lighting_en = s.lighting_en; g.color_mat_en = s.color_mat_en;
         g.normalize_en = s.normalize_en; g.rescale_norm_en = s.rescale_norm_en;
         g.fog_en = s.fog_en; g.stencil_test = s.stencil_test;
@@ -2130,7 +2123,8 @@ void glPopAttrib() {
     if (m & GL_MULTISAMPLE_BIT) {
         g.multisample_en = s.multisample_en; g.sample_cov_en = s.sample_cov_en;
         g.sample_cov_val = s.sample_cov_val; g.sample_cov_inv = s.sample_cov_inv; g.sample_mask = s.sample_mask;
-        caps(GL_SAMPLE_ALPHA_TO_ONE, GL_SAMPLE_COVERAGE, GL_SAMPLE_MASK);
+        g.min_sample_shading = s.min_sample_shading;
+        caps(GL_SAMPLE_ALPHA_TO_ONE, GL_SAMPLE_COVERAGE, GL_SAMPLE_MASK, GL_SAMPLE_SHADING);
     }
     if (m & GL_PIXEL_MODE_BIT) {
         static_cast<GlPixelMode&>(g) = s.pixel, g.read_buffer = s.read_buffer;
@@ -2161,9 +2155,10 @@ void glPopAttrib() {
         g.raster_dist = s.raster_dist, g.raster_index = s.raster_index, g.raster_valid = s.raster_valid;
         g.edge_flag = s.edge_flag;
     }
-    if (m & GL_VIEWPORT_BIT) g.vp = s.vp, g.vp_gl_y = s.vp_gl_y;
+    if (m & GL_VIEWPORT_BIT) g.vp = s.vp, g.vp_gl_y = s.vp_gl_y, __builtin_memcpy(g.more_vp, s.more_vp, sizeof(g.more_vp));
     if (m & GL_SCISSOR_BIT) {
-        g.scissor_en = s.scissor_en;
+        g.scissor_en = s.scissor_en, g.more_sc_en = s.more_sc_en;
+        __builtin_memcpy(g.more_sc, s.more_sc, sizeof(g.more_sc));
         for (int i = 0; i < 4; ++i) g.sc_gl[i] = s.sc_gl[i];
     }
     if (m & (GL_VIEWPORT_BIT | GL_SCISSOR_BIT)) fb_apply_coords();
@@ -2277,6 +2272,7 @@ void glFinish() {
     if (begin_reject()) return;
     flush_tris(), present_front(), flush_cs();
     sync_finish();
+    glsl_maps_sync();
 }
 
 GLenum glGetError() {
@@ -2362,6 +2358,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     };
     if (const int v = cap_state(pname); v >= 0) return p[0] = static_cast<float>(v), 1;
     if (const int n = arb_state(pname, p)) return n;
+    if (const int n = view_state(pname, p)) return n;
     if (blend_state_name(pname)) return p[0] = static_cast<float>(blend_state(g.blend[0], pname)), 1;
     switch (pname) {
     case GL_ALPHA_TEST_FUNC:               return p[0] = static_cast<float>(g.alpha_func), 1;
@@ -2371,6 +2368,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_POLYGON_OFFSET_FACTOR:         return put(&g.poly_offset_factor, 1);
     case GL_POLYGON_OFFSET_UNITS:          return put(&g.poly_offset_units, 1);
     case GL_SAMPLE_COVERAGE_VALUE:         return put(&g.sample_cov_val, 1);
+    case GL_MIN_SAMPLE_SHADING_VALUE:      return put(&g.min_sample_shading, sample_shading_ok());
     case GL_SAMPLE_COVERAGE_INVERT:        return p[0] = g.sample_cov_inv ? 1.0f : 0.0f, 1;
     case GL_POLYGON_MODE:
         return p[0] = static_cast<float>(g.poly_mode_front), p[1] = static_cast<float>(g.poly_mode_back), 2;
@@ -2623,10 +2621,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     }
     const GlContext& g = ctx();
     if (pname == GL_VIEWPORT) {
-        params[0] = static_cast<GLint>(g.vp.x);
-        params[1] = static_cast<GLint>(g.vp_gl_y);
-        params[2] = static_cast<GLint>(g.vp.width);
-        params[3] = static_cast<GLint>(g.vp.height);
+        const float v[4] = {g.vp.x, g.vp_gl_y, g.vp.width, g.vp.height};
+        for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(v[i] + (v[i] < 0.0f ? -0.5f : 0.5f));
     } else if (pname == GL_MAX_TEXTURE_SIZE) {
         params[0] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_MAX_TEXTURE_UNITS) {
@@ -2707,6 +2703,10 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.bound_pack_buf);
     } else if (pname == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING && xfb_ok()) {
         params[0] = static_cast<GLint>(g.xfb.bound);
+    } else if (pname == GL_TRANSFORM_FEEDBACK_BINDING && xfb_ok()) {
+        params[0] = static_cast<GLint>(g.xfb.object);
+    } else if ((pname == GL_TRANSFORM_FEEDBACK_BUFFER_ACTIVE || pname == GL_TRANSFORM_FEEDBACK_BUFFER_PAUSED) && xfb_ok()) {
+        params[0] = pname == GL_TRANSFORM_FEEDBACK_BUFFER_ACTIVE ? g.xfb.active : g.xfb.paused;
     } else if (pname == GL_PIXEL_UNPACK_BUFFER_BINDING) {
         params[0] = static_cast<GLint>(g.bound_unpack_buf);
     } else if (pname == GL_COPY_READ_BUFFER || pname == GL_COPY_WRITE_BUFFER) {
@@ -2732,6 +2732,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.bound_tex_buf);
     } else if (pname == GL_DRAW_INDIRECT_BUFFER_BINDING && g.glsl) {
         params[0] = static_cast<GLint>(g.bound_indirect);
+    } else if (pname == GL_QUERY_BUFFER_BINDING && g.glsl) {
+        params[0] = static_cast<GLint>(g.bound_query_buf);
     } else if (pname == GL_MAX_TEXTURE_BUFFER_SIZE && tex_buffer_ok()) {
         params[0] = static_cast<GLint>(g.pipe_caps.max_texel_buffer);
     } else if (pname == GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT && tex_buffer_ok()) {
@@ -2860,6 +2862,7 @@ int glint::state_count(GLenum pname) {
     case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
     case GL_MAX_VIEWPORT_DIMS: return 2;
     case GL_COMPRESSED_TEXTURE_FORMATS: return static_cast<int>(comp_query_formats(nullptr));
+    case GL_SHADER_BINARY_FORMATS: return 0;
     default: return 1;
     }
 }
@@ -3160,6 +3163,44 @@ void glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLint x, GLi
     copy_tex_sub_12(target, level, xoffset, 0, x, y, width, 1);
 }
 
+// Component sizes and types of a texture image (GL 2.1 table 6.17); false for other parameters
+bool glint::tex_format_param(GLenum base, GLenum ifmt, bool comp_signed, GLenum pname, GLint* params) {
+    const bool rgb = base == GL_RGB || base == GL_RGBA;
+    const abi::PipeFmt fmt = color_fmt(ifmt);
+    GLint bits[4];
+    color_fmt_bits(fmt, bits);
+    const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : fmt_is_sint(fmt) ? GL_INT : fmt_is_int(fmt) ? GL_UNSIGNED_INT
+                                           : fmt_is_snorm(fmt) || comp_signed ? GL_SIGNED_NORMALIZED : GL_UNSIGNED_NORMALIZED);
+    switch (pname) {
+    case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_RED_TYPE:
+        *params = !rgb && base != GL_RED && base != GL_RG ? 0 : pname == GL_TEXTURE_RED_SIZE ? bits[0] : ctype;
+        break;
+    case GL_TEXTURE_GREEN_SIZE: case GL_TEXTURE_GREEN_TYPE:
+        *params = !rgb && base != GL_RG ? 0 : pname == GL_TEXTURE_GREEN_SIZE ? bits[1] : ctype;
+        break;
+    case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_BLUE_TYPE:
+        *params = !rgb ? 0 : pname == GL_TEXTURE_BLUE_SIZE ? bits[2] : ctype;
+        break;
+    case GL_TEXTURE_ALPHA_SIZE: case GL_TEXTURE_ALPHA_TYPE:
+        *params = base != GL_RGBA && base != GL_ALPHA && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_ALPHA_SIZE ? bits[3] : ctype;
+        break;
+    case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_LUMINANCE_TYPE:
+        *params = base != GL_LUMINANCE && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_LUMINANCE_SIZE ? bits[0] : ctype;
+        break;
+    case GL_TEXTURE_INTENSITY_SIZE: case GL_TEXTURE_INTENSITY_TYPE:
+        *params = base != GL_INTENSITY ? 0 : pname == GL_TEXTURE_INTENSITY_SIZE ? bits[0] : ctype;
+        break;
+    case GL_TEXTURE_SHARED_SIZE: *params = fmt == abi::PipeFmt::kR9G9B9E5Float ? 5 : 0; break;
+    case GL_TEXTURE_DEPTH_TYPE:
+        *params = !depth_base(base) ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
+        break;
+    case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
+    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL ? 8 : 0; break;
+    default: return false;
+    }
+    return true;
+}
+
 // Level parameters (GL 2.1 table 6.17) of the texture bound to target; undefined levels report zero.
 void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* params) {
     if (begin_reject()) return;
@@ -3205,12 +3246,6 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         base = t->base_fmt, ifmt = t->ifmt ? t->ifmt : 1;
         if (face < kCubeFaces) ifmt = t->face_ifmt[face], base = base_internal_format(static_cast<GLint>(ifmt));
     }
-    const bool rgb = base == GL_RGB || base == GL_RGBA;
-    const abi::PipeFmt fmt = color_fmt(ifmt);
-    GLint bits[4];
-    color_fmt_bits(fmt, bits);
-    const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : fmt_is_sint(fmt) ? GL_INT : fmt_is_int(fmt) ? GL_UNSIGNED_INT
-                                           : fmt_is_snorm(fmt) || (ci && gpu::bc::is_signed(ci->fmt)) ? GL_SIGNED_NORMALIZED : GL_UNSIGNED_NORMALIZED);
     switch (pname) {
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
@@ -3224,31 +3259,9 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         if (!ci) return set_err(GL_INVALID_OPERATION);
         *params = static_cast<GLint>(comp_size(*ci));
         break;
-    case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_RED_TYPE:
-        *params = !rgb && base != GL_RED && base != GL_RG ? 0 : pname == GL_TEXTURE_RED_SIZE ? bits[0] : ctype;
+    default:
+        if (!tex_format_param(base, ifmt, ci && gpu::bc::is_signed(ci->fmt), pname, params)) set_err(GL_INVALID_ENUM);
         break;
-    case GL_TEXTURE_GREEN_SIZE: case GL_TEXTURE_GREEN_TYPE:
-        *params = !rgb && base != GL_RG ? 0 : pname == GL_TEXTURE_GREEN_SIZE ? bits[1] : ctype;
-        break;
-    case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_BLUE_TYPE:
-        *params = !rgb ? 0 : pname == GL_TEXTURE_BLUE_SIZE ? bits[2] : ctype;
-        break;
-    case GL_TEXTURE_ALPHA_SIZE: case GL_TEXTURE_ALPHA_TYPE:
-        *params = base != GL_RGBA && base != GL_ALPHA && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_ALPHA_SIZE ? bits[3] : ctype;
-        break;
-    case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_LUMINANCE_TYPE:
-        *params = base != GL_LUMINANCE && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_LUMINANCE_SIZE ? bits[0] : ctype;
-        break;
-    case GL_TEXTURE_INTENSITY_SIZE: case GL_TEXTURE_INTENSITY_TYPE:
-        *params = base != GL_INTENSITY ? 0 : pname == GL_TEXTURE_INTENSITY_SIZE ? bits[0] : ctype;
-        break;
-    case GL_TEXTURE_SHARED_SIZE: *params = fmt == abi::PipeFmt::kR9G9B9E5Float ? 5 : 0; break;
-    case GL_TEXTURE_DEPTH_TYPE:
-        *params = !depth_base(base) ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
-        break;
-    case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
-    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL ? 8 : 0; break;
-    default: set_err(GL_INVALID_ENUM); break;
     }
 }
 void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat* params) {
@@ -3463,9 +3476,8 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
 
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
     if (gl_compile([=] { glTexParameterf(target, pname, param); })) return;
-    if (pname == GL_TEXTURE_SWIZZLE_RGBA) return set_err(GL_INVALID_ENUM);
-    const GLfloat v[4] = {param, 0.0f, 0.0f, 0.0f}; // GL_TEXTURE_BORDER_COLOR takes param as red
-    glTexParameterfv(target, pname, v);
+    if (pname == GL_TEXTURE_SWIZZLE_RGBA || pname == GL_TEXTURE_BORDER_COLOR) return set_err(GL_INVALID_ENUM);
+    glTexParameterfv(target, pname, &param);
 }
 
 void glTexParameteri(GLenum target, GLenum pname, GLint param) {
@@ -3482,6 +3494,14 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     if (sampling_get(t, pname, params)) return;
     switch (pname) {
     case GL_TEXTURE_IMMUTABLE_FORMAT: *params = t.immutable ? 1.0f : 0.0f; break;
+    case GL_TEXTURE_IMMUTABLE_LEVELS: case GL_TEXTURE_VIEW_MIN_LEVEL: case GL_TEXTURE_VIEW_NUM_LEVELS:
+    case GL_TEXTURE_VIEW_MIN_LAYER: case GL_TEXTURE_VIEW_NUM_LAYERS: {
+        if (!view_ok()) return set_err(GL_INVALID_ENUM);
+        const uint32_t v = pname == GL_TEXTURE_IMMUTABLE_LEVELS ? t.imm_levels : pname == GL_TEXTURE_VIEW_MIN_LEVEL ? t.view_level
+                         : pname == GL_TEXTURE_VIEW_MIN_LAYER ? t.view_layer : pname == GL_TEXTURE_VIEW_NUM_LEVELS ? t.pipe_levels : tex_layer_count(t);
+        *params = t.immutable ? static_cast<float>(v) : 0.0f;
+        break;
+    }
     case GL_TEXTURE_PRIORITY:     *params = t.priority; break;
     case GL_TEXTURE_RESIDENT:     *params = 1.0f; break;
     case GL_TEXTURE_BASE_LEVEL:   *params = static_cast<float>(t.base_level); break;
@@ -4301,9 +4321,9 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     if (const GlTexture* t = proxy ? nullptr : find_tex(ctx(), ctx().tex_units[ctx().active_tex_unit].bound[k]); t && t->immutable)
         return set_err(GL_INVALID_OPERATION), false;
     const GLenum base = ifmt_removed(static_cast<GLenum>(internalformat)) ? GL_NONE : base_internal_format(internalformat);
-    // S3TC and RGTC images are two-dimensional, in layers too, and without border (EXT_texture_compression_s3tc)
+    // S3TC and RGTC images are two-dimensional, in layers too, BPTC also in slices, all without border
     if (comp_fmt(internalformat) != abi::PipeFmt::kNone) {
-        if (k != kTgt2D && k != kTgtCube && !tgt_depth_layers(k)) return set_err(GL_INVALID_ENUM), false;
+        if (k != kTgt2D && k != kTgtCube && !comp_sliced(k, internalformat)) return set_err(GL_INVALID_ENUM), false;
         if (border) return set_err(GL_INVALID_OPERATION), false;
     }
     const uint32_t max = k == kTgt3D ? max_tex_3d_size() : k == kTgtCube || k == kTgtCubeArray ? max_cube_size()
@@ -4427,9 +4447,10 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
     }
     GlContext& g = ctx();
     const uint32_t btex = g.tex_units[g.active_tex_unit].bound[tex_tgt(target)];
-    if (!g.ready || width == 0 || height == 0) return;
+    if (!g.ready) return;
     GlTexture* texp = ensure_tex(g, btex);
     if (!texp) return;
+    if (!width || !height) return glsl_tex_undefine(*texp, static_cast<uint32_t>(level));
     if (comp_fmt(internalformat) != abi::PipeFmt::kNone)
         return comp_tex_image(*texp, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), static_cast<GLenum>(internalformat),
                               static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, format, type, pixels);
@@ -4501,7 +4522,7 @@ static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yo
     GlTexture* texp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
     if (!texp || !sub_format_ok(*texp, format, type)) return;
     GlTexture& tex = *texp;
-    if (!g.ready || !pixels || width == 0 || height == 0 || !tex_gem_defined(tex)) return;
+    if (!g.ready || !pixels || width == 0 || height == 0 || (!tex_gem_defined(tex) && !tex.shared)) return;
     if (comp_find(tex, static_cast<uint32_t>(level), kCubeFaces))
         return comp_tex_sub_image(tex, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), xoffset, yoffset, 0, width, height, 1,
                                   format, type, pixels);
@@ -4824,9 +4845,9 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const int32_t s[4] = {x, up ? y : fb_h - y, x + width, up ? y + height : fb_h - (y + height)};
     const uint32_t clip[4] = {0u, 0u, at.w, at.h};
     // Colour copies keep the stored values
-    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_view(fmt);
-    const abi::PipeFmt sf = depth || !g.read_fbo ? abi::PipeFmt::kNone : raw_view(g.rfb.color_fmt);
-    glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : layer, src.layer, df, sf);
+    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_view(at.view, fmt);
+    const abi::PipeFmt sf = depth || !g.read_fbo ? abi::PipeFmt::kNone : raw_view(src.view, g.rfb.color_fmt);
+    glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : at.first + layer, src.layer, df, sf);
     g.state_dirty = true;
     tex_changed(t);
 }
@@ -5240,6 +5261,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.bound_unpack_buf == id) g.bound_unpack_buf = 0u;
             if (g.bound_copy_read == id) g.bound_copy_read = 0u;
             if (g.bound_indirect == id) g.bound_indirect = 0u;
+            if (g.bound_query_buf == id) g.bound_query_buf = 0u;
             if (g.bound_copy_write == id) g.bound_copy_write = 0u;
             xfb_buffer_deleted(id);
             ubo_buffer_deleted(id);
@@ -5258,8 +5280,9 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
                 }
             }
             for (GlVertexAttrib& a : g.attribs)
-                if (a.vbo == id) a.vbo = 0u, a.ptr = nullptr;
-            if (buffer_in_vao(id) || buffer_in_texture(id)) bp->deleted = true, ++g.deleted_bufs;
+                if (a.bind.buf == id) a.bind.buf = 0u, a.bind.off = 0u, a.ptr = nullptr;
+            if (bp->mapped) buffer_unmap(id, *bp);
+            if (buffer_in_vao(id) || buffer_in_texture(id) || xfb_uses_buffer(id)) bp->deleted = true, ++g.deleted_bufs;
             else buffer_free(id);
         }
     }
@@ -5292,13 +5315,22 @@ GlBuffer* target_buf(GLenum target, uint32_t* id = nullptr) {
 }
 } // namespace
 
+namespace {
+void buffer_data(uint32_t bid, GlBuffer& bo, ptrdiff_t size, const void* data, GLenum usage);
+}
+
 void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage) {
     if (begin_reject()) return;
     if (size < 0) { set_err(GL_INVALID_VALUE); return; }
     uint32_t bid = 0;
     GlBuffer* bp = target_buf(target, &bid);
     if (!bp) return;
-    GlBuffer& bo = *bp;
+    if (bp->immutable) return set_err(GL_INVALID_OPERATION);
+    buffer_data(bid, *bp, size, data, usage);
+}
+
+namespace {
+void buffer_data(uint32_t bid, GlBuffer& bo, ptrdiff_t size, const void* data, GLenum usage) {
     bo.usage = usage;
     bo.mapped = false, bo.map_access = 0, bo.map_off = bo.map_len = 0;
     const size_t sz = (static_cast<size_t>(size) + 15u) & ~size_t{15u};
@@ -5329,6 +5361,23 @@ void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage)
         set_err(GL_OUT_OF_MEMORY);
     }
 }
+} // namespace
+
+// GL_ARB_buffer_storage
+void glBufferStorage(GLenum target, GLsizeiptr size, const GLvoid* data, GLbitfield flags) {
+    if (begin_reject()) return;
+    uint32_t id = 0;
+    GlBuffer* bp = target_buf(target, &id);
+    if (!bp) return;
+    const GLbitfield rw = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT;
+    if (size <= 0 || (flags & ~(rw | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | GL_DYNAMIC_STORAGE_BIT | GL_CLIENT_STORAGE_BIT)) ||
+        ((flags & GL_MAP_PERSISTENT_BIT) && !(flags & rw)) || ((flags & GL_MAP_COHERENT_BIT) && !(flags & GL_MAP_PERSISTENT_BIT)))
+        return set_err(GL_INVALID_VALUE);
+    if (bp->immutable) return set_err(GL_INVALID_OPERATION);
+    const ErrScope err;
+    buffer_data(id, *bp, size, data, GL_DYNAMIC_DRAW);
+    if (err.ok()) bp->immutable = true, bp->storage = flags;
+}
 
 void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void* data) {
     if (begin_reject()) return;
@@ -5339,7 +5388,7 @@ void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void
     if (offset < 0 || size < 0 || static_cast<size_t>(offset) > bo.size ||
         static_cast<size_t>(size) > bo.size - static_cast<size_t>(offset))
         return set_err(GL_INVALID_VALUE);
-    if (bo.mapped) return set_err(GL_INVALID_OPERATION);
+    if (bo.locked() || (bo.immutable && !(bo.storage & GL_DYNAMIC_STORAGE_BIT))) return set_err(GL_INVALID_OPERATION);
     if (!size || !data || !bo.ptr) return;
     glsl_buffer_sync(bid);
     __builtin_memcpy(bo.ptr + static_cast<size_t>(offset), data, static_cast<size_t>(size));
@@ -5353,7 +5402,7 @@ void glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_
     GlBuffer* src = target_buf(read_target, &src_id);
     GlBuffer* dst = src ? target_buf(write_target, &dst_id) : nullptr;
     if (!dst) return;
-    if (src->mapped || dst->mapped) return set_err(GL_INVALID_OPERATION);
+    if (src->locked() || dst->locked()) return set_err(GL_INVALID_OPERATION);
     const size_t r = static_cast<size_t>(read_offset), w = static_cast<size_t>(write_offset), n = static_cast<size_t>(size);
     if (read_offset < 0 || write_offset < 0 || size < 0 || r > src->size || n > src->size - r || w > dst->size ||
         n > dst->size - w || (src_id == dst_id && r < w + n && w < r + n))
@@ -5379,7 +5428,7 @@ static void clear_buffer(GLenum target, bool all, GLenum ifmt, GLintptr offset, 
     if (all) offset = 0, size = static_cast<GLsizeiptr>(b->size);
     const size_t at = static_cast<size_t>(offset), bytes = static_cast<size_t>(size);
     if (offset < 0 || size < 0 || at > b->size || bytes > b->size - at || at % n || bytes % n) return set_err(GL_INVALID_VALUE);
-    if (b->mapped && at < b->map_off + b->map_len && b->map_off < at + bytes) return set_err(GL_INVALID_OPERATION);
+    if (b->locked() && at < b->map_off + b->map_len && b->map_off < at + bytes) return set_err(GL_INVALID_OPERATION);
     if (!bytes || !b->ptr) return;
     glsl_buffer_sync(id);
     uint8_t* p = b->ptr + at;
@@ -5838,8 +5887,11 @@ void glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GL
         if (count[i] < 0) { set_err(GL_INVALID_VALUE); return; }
     }
     for (GLsizei i = 0; i < drawcount; ++i) {
-        if (count[i] > 0) glDrawArrays(mode, first[i], count[i]);
+        if (count[i] <= 0) continue;
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
+        glDrawArrays(mode, first[i], count[i]);
     }
+    set_draw_param(kDrawId, 0);
 }
 
 void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei drawcount) {
@@ -5849,8 +5901,11 @@ void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const v
     for (GLsizei i = 0; i < drawcount; ++i)
         if (count[i] < 0) return set_err(GL_INVALID_VALUE);
     for (GLsizei i = 0; i < drawcount; ++i) {
-        if (count[i] > 0) glDrawElements(mode, count[i], type, indices[i]);
+        if (count[i] <= 0) continue;
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
+        glDrawElements(mode, count[i], type, indices[i]);
     }
+    set_draw_param(kDrawId, 0);
 }
 
 void glPointParameterf(GLenum pname, GLfloat param) {
@@ -5896,7 +5951,7 @@ void glGetBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, void* d
     if (offset < 0 || size < 0 || static_cast<size_t>(offset) > bp->size ||
         static_cast<size_t>(size) > bp->size - static_cast<size_t>(offset))
         return set_err(GL_INVALID_VALUE);
-    if (bp->mapped) return set_err(GL_INVALID_OPERATION);
+    if (bp->locked()) return set_err(GL_INVALID_OPERATION);
     if (!data || !size || !bp->ptr) return;
     glsl_buffer_sync(bid);
     __builtin_memcpy(data, bp->ptr + static_cast<size_t>(offset), static_cast<size_t>(size));
@@ -5925,6 +5980,8 @@ void glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64* params) {
     case GL_BUFFER_ACCESS_FLAGS: *params = static_cast<GLint>(bp->map_access); break;
     case GL_BUFFER_MAP_OFFSET:   *params = static_cast<GLint64>(bp->map_off); break;
     case GL_BUFFER_MAP_LENGTH:   *params = static_cast<GLint64>(bp->map_len); break;
+    case GL_BUFFER_IMMUTABLE_STORAGE: *params = bp->immutable; break;
+    case GL_BUFFER_STORAGE_FLAGS: *params = bp->storage; break;
     default:                     set_err(GL_INVALID_ENUM); break;
     }
 }
@@ -5985,7 +6042,7 @@ static void end_query(GlQuery& q) {
     flush_tris();
     uint32_t& id = *query_slot(q.target);
     q.active = false;
-    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result, q.pending = q.gpu_part;
+    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result, q.pending = q.gpu_part, xfb_count_close();
     else q.pending = q.on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
     id = 0u;
 }
@@ -6016,6 +6073,7 @@ void glDeleteQueries(GLsizei n, const GLuint* ids) {
         if (!q || !q->allocated) continue;
         if (q->active) end_query(*q); // the name becomes unused at once
         if (q->on_server) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, ids[i]);
+        xfb_query_drop(ids[i]);
         *q = GlQuery{};
     }
 }
@@ -6044,6 +6102,7 @@ void glBeginQuery(GLenum target, GLuint id) {
     q.pending = q.gpu_part = false, q.result = 0u, q.target = target;
     *cur = id;
     const uint32_t t = query_target(target);
+    xfb_query_drop(id);
     if (t == kNoQueryTarget) q.result = xfb_count(target); // counted on the CPU, the difference is the result
     else if (query_bits(target)) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, t);
 }
@@ -6072,22 +6131,46 @@ void glEndQuery(GLenum target) {
 
 namespace {
 
-// Ended query result; QUERY_RESULT waits, QUERY_RESULT_AVAILABLE does not.
+// Ended query result; only QUERY_RESULT waits. False also for a QUERY_RESULT_NO_WAIT that is not available
 bool query_value(GLuint id, GLenum pname, uint64_t& v) {
     if (begin_reject()) return false;
     GlContext& g = ctx();
     GlQuery* q = find_query(g, id);
     if (!q || !q->created || q->active) return set_err(GL_INVALID_OPERATION), false;
-    if (pname != GL_QUERY_RESULT && pname != GL_QUERY_RESULT_AVAILABLE) return set_err(GL_INVALID_ENUM), false;
+    if (pname == GL_QUERY_TARGET) return v = q->target, true;
+    if (pname != GL_QUERY_RESULT && pname != GL_QUERY_RESULT_AVAILABLE && pname != GL_QUERY_RESULT_NO_WAIT) return set_err(GL_INVALID_ENUM), false;
     if (q->pending) {
         uint64_t r = 0u;
-        const QueryPoll p = query_poll(id, pname == GL_QUERY_RESULT, r);
-        if (p == QueryPoll::kReady) q->result = r + (q->gpu_part ? q->result : 0u);
-        q->pending = p == QueryPoll::kPending;
+        const bool wait = pname == GL_QUERY_RESULT;
+        if (q->target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
+            q->pending = !xfb_query_result(id, wait, q->result);
+        } else {
+            const QueryPoll p = query_poll(id, wait, r);
+            if (p == QueryPoll::kReady) q->result = r + (q->gpu_part ? q->result : 0u);
+            q->pending = p == QueryPoll::kPending;
+        }
     }
     const uint64_t n = q->target == GL_ANY_SAMPLES_PASSED ? q->result != 0u : q->result;
-    v = pname == GL_QUERY_RESULT ? n : (q->pending ? GL_FALSE : GL_TRUE);
-    return true;
+    v = pname != GL_QUERY_RESULT_AVAILABLE ? n : (q->pending ? GL_FALSE : GL_TRUE);
+    return pname != GL_QUERY_RESULT_NO_WAIT || !q->pending;
+}
+
+// To client memory, or at that offset in the buffer of GL_QUERY_BUFFER
+template <typename T> void query_get(GLuint id, GLenum pname, T* params, uint64_t max) {
+    GlContext& g = ctx();
+    GlBuffer* b = g.bound_query_buf ? find_buf(g, g.bound_query_buf) : nullptr;
+    const uintptr_t off = reinterpret_cast<uintptr_t>(params);
+    if (b && (b->locked() || off > b->size || sizeof(T) > b->size - off)) return set_err(GL_INVALID_OPERATION);
+    uint64_t v;
+    if (!query_value(id, pname, v)) return;
+    const T r = static_cast<T>(v < max ? v : max);
+    if (b) {
+        glsl_buffer_sync(g.bound_query_buf);
+        __builtin_memcpy(b->ptr + off, &r, sizeof(T));
+        glsl_buffer_changed(g.bound_query_buf);
+    } else if (params) {
+        *params = r;
+    }
 }
 
 } // namespace
@@ -6117,25 +6200,10 @@ void glEndConditionalRender() {
     g.cond_query = 0u, g.cond_discard = false;
 }
 
-void glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params) {
-    uint64_t v;
-    if (query_value(id, pname, v) && params) *params = static_cast<GLint>(v > 0x7fffffffu ? 0x7fffffffu : v);
-}
-
-void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) {
-    uint64_t v;
-    if (query_value(id, pname, v) && params) *params = static_cast<GLuint>(v > 0xffffffffu ? 0xffffffffu : v);
-}
-
-void glGetQueryObjecti64vEXT(GLuint id, GLenum pname, GLint64EXT* params) {
-    uint64_t v;
-    if (query_value(id, pname, v) && params) *params = static_cast<GLint64EXT>(v > 0x7fffffffffffffffu ? 0x7fffffffffffffffu : v);
-}
-
-void glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params) {
-    uint64_t v;
-    if (query_value(id, pname, v) && params) *params = v;
-}
+void glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params) { query_get(id, pname, params, 0x7fffffffu); }
+void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) { query_get(id, pname, params, 0xffffffffu); }
+void glGetQueryObjecti64vEXT(GLuint id, GLenum pname, GLint64EXT* params) { query_get(id, pname, params, 0x7fffffffffffffffu); }
+void glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params) { query_get(id, pname, params, ~uint64_t{0}); }
 
 void glGetQueryObjecti64v(GLuint id, GLenum pname, GLint64* params) { glGetQueryObjecti64vEXT(id, pname, params); }
 void glGetQueryObjectui64v(GLuint id, GLenum pname, GLuint64* params) { glGetQueryObjectui64vEXT(id, pname, params); }
@@ -6238,7 +6306,7 @@ void glint::buffer_free(uint32_t id) {
     GlBuffer* b = find_buf(ctx(), id);
     if (!b) return;
     glsl_buffer_deleted(id);
-    usr::free(b->ptr);
+    usr::free(b->ptr), usr::free(b->seen);
     *b = GlBuffer{};
     ctx().buf_names.remove(id);
 }
@@ -6384,7 +6452,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
                             GLsizei height) {
     GlContext& g = ctx();
     GlTexture* tp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
-    if (!tp || !tex_gem_defined(*tp) || !fb_read_pixels_ok() || !width || !height) return;
+    if (!tp || (!tex_gem_defined(*tp) && !tp->shared) || !fb_read_pixels_ok() || !width || !height) return;
     if (comp_find(*tp, static_cast<uint32_t>(level), kCubeFaces))
         return comp_copy_sub_image(*tp, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), xoffset, yoffset, 0, x, y, width,
                                    height);
@@ -6415,8 +6483,8 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
             const int32_t s[4] = {x, up ? y : top - y, x + width, up ? y + height : top - (y + height)};
             const GlImagePlace src = fb_color_place(g);
             const uint32_t clip[4] = {0u, 0u, tw, th};
-            glsl_blit(tp->pipe_handle, 0u, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, 0u, src.layer, raw_view(tp->pipe_fmt),
-                      g.read_fbo ? raw_view(g.rfb.color_fmt) : abi::PipeFmt::kNone);
+            glsl_blit(tp->pipe_handle, tp->view_level, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, tp->view_layer, src.layer,
+                      raw_view(tex_view_fmt(*tp), tp->pipe_fmt), g.read_fbo ? raw_view(src.view, g.rfb.color_fmt) : abi::PipeFmt::kNone);
             tp->pipe_defined |= 1u;
             tp->gem_stale = true;
             if (tp->auto_mips) tex_gen_mips(*tp);
@@ -6642,7 +6710,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
         const int32_t s[4] = {cx0, static_cast<int32_t>(src_y), cx1, static_cast<int32_t>(src_y) + clip_h};
         const uint32_t clip[4] = {0u, 0u, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h)};
         const uint32_t mask = depth || stencil ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
-        glsl_blit(scratch, 0u, at.handle, at.level, d, s, clip, mask, false, 0u, at.layer);
+        glsl_blit(scratch, 0u, at.handle, at.level, d, s, clip, mask, false, 0u, at.layer, abi::PipeFmt::kNone, at.view);
         flush_cs();
         at = {scratch, 0u, 0u}, src_x = src_y = 0u;
     }
@@ -6704,16 +6772,25 @@ GLvoid* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbi
     if (!bp) return nullptr;
     GlBuffer& bo = *bp;
     if (offset < 0 || length <= 0 || static_cast<size_t>(offset) > bo.size ||
-        static_cast<size_t>(length) > bo.size - static_cast<size_t>(offset) || (access & ~0x3fu))
+        static_cast<size_t>(length) > bo.size - static_cast<size_t>(offset) || (access & ~0xffu))
         return set_err(GL_INVALID_VALUE), nullptr;
     const bool rd = access & GL_MAP_READ_BIT, wr = access & GL_MAP_WRITE_BIT;
     if (bo.mapped || (!rd && !wr) ||
         (rd && (access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT))) ||
-        ((access & GL_MAP_FLUSH_EXPLICIT_BIT) && !wr))
+        ((access & GL_MAP_FLUSH_EXPLICIT_BIT) && !wr) ||
+        (access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT) &
+         ~(bo.immutable ? bo.storage : GLbitfield{GL_MAP_READ_BIT | GL_MAP_WRITE_BIT})))
         return set_err(GL_INVALID_OPERATION), nullptr;
     if (!bo.ptr) return set_err(GL_OUT_OF_MEMORY), nullptr;
     flush_tris();
     glsl_buffer_sync(bid);
+    // Every persistent mapping is coherent: commands compare what they read with the contents earlier ones were given
+    if (wr && (access & GL_MAP_PERSISTENT_BIT)) {
+        bo.seen = static_cast<uint8_t*>(usr::malloc(bo.size));
+        if (!bo.seen) return set_err(GL_OUT_OF_MEMORY), nullptr;
+        __builtin_memcpy(bo.seen, bo.ptr, bo.size);
+    }
+    if (access & GL_MAP_PERSISTENT_BIT) ++ctx().persistent_maps;
     bo.mapped = true, bo.map_access = access;
     bo.map_off = static_cast<size_t>(offset), bo.map_len = static_cast<size_t>(length);
     return bo.ptr + bo.map_off;
@@ -6748,10 +6825,16 @@ GLboolean glUnmapBuffer(GLenum target) {
     GlBuffer* bp = target_buf(target, &bid);
     if (!bp) return GL_FALSE;
     if (!bp->mapped) return set_err(GL_INVALID_OPERATION), GL_FALSE;
-    const bool wrote = bp->map_access & GL_MAP_WRITE_BIT;
-    bp->mapped = false, bp->map_access = 0, bp->map_off = bp->map_len = 0;
-    if (wrote) glsl_buffer_changed(bid);
+    buffer_unmap(bid, *bp);
     return GL_TRUE;
+}
+
+void glint::buffer_unmap(uint32_t id, GlBuffer& b) {
+    const bool wrote = (b.map_access & GL_MAP_WRITE_BIT) && !b.seen;
+    if (!b.locked()) --ctx().persistent_maps;
+    if (b.seen) glsl_buffer_sync(id), glsl_buffer_refresh(id), usr::free(b.seen), b.seen = nullptr;
+    b.mapped = false, b.map_access = 0, b.map_off = b.map_len = 0;
+    if (wrote) glsl_buffer_changed(id);
 }
 
 // Pixel operations with a pixel buffer bound take their pointer as an offset into it (GL 2.1 sections 3.6.1, 4.3.5);
@@ -6769,7 +6852,7 @@ bool glint::px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void
     if (!id) return true;
     const GlBuffer* bp = find_buf(g, id);
     const uint64_t off = reinterpret_cast<uintptr_t>(p);
-    if (!bp || bp->mapped || (off & (elem - 1u)) || off > bp->size || bytes > bp->size - off)
+    if (!bp || bp->locked() || (off & (elem - 1u)) || off > bp->size || bytes > bp->size - off)
         return set_err(GL_INVALID_OPERATION), false;
     glsl_buffer_sync(id);
     p = bp->ptr ? bp->ptr + off : nullptr;
@@ -6797,6 +6880,201 @@ void* krnl_gl_get_proc_address(const char* name) {
 #define GL_PROC(fn) {#fn, reinterpret_cast<void*>(&fn)}
 #define GL_PROC_ALIAS(alias, fn) {#alias, reinterpret_cast<void*>(&fn)}
     static const Entry kEntries[] = {
+        // OpenGL 4.x extensions
+        GL_PROC(glGetInternalformativ),
+        GL_PROC(glGetInternalformati64v),
+        GL_PROC(glClearTexImage),
+        GL_PROC(glClearTexSubImage),
+        GL_PROC(glCopyImageSubData),
+        GL_PROC(glGetTextureSubImage),
+        GL_PROC(glGetCompressedTextureSubImage),
+        GL_PROC(glTextureView),
+        GL_PROC(glProgramParameteri),
+        GL_PROC(glCreateShaderProgramv),
+        GL_PROC(glGenProgramPipelines),
+        GL_PROC(glDeleteProgramPipelines),
+        GL_PROC(glIsProgramPipeline),
+        GL_PROC(glBindProgramPipeline),
+        GL_PROC(glUseProgramStages),
+        GL_PROC(glActiveShaderProgram),
+        GL_PROC(glGetProgramPipelineiv),
+        GL_PROC(glValidateProgramPipeline),
+        GL_PROC(glGetProgramPipelineInfoLog),
+        GL_PROC(glBufferStorage),
+        GL_PROC(glCreateTransformFeedbacks),
+        GL_PROC(glTransformFeedbackBufferBase),
+        GL_PROC(glTransformFeedbackBufferRange),
+        GL_PROC(glGetTransformFeedbackiv),
+        GL_PROC(glGetTransformFeedbacki_v),
+        GL_PROC(glGetTransformFeedbacki64_v),
+        GL_PROC(glCreateBuffers),
+        GL_PROC(glNamedBufferStorage),
+        GL_PROC(glNamedBufferData),
+        GL_PROC(glNamedBufferSubData),
+        GL_PROC(glCopyNamedBufferSubData),
+        GL_PROC(glClearNamedBufferData),
+        GL_PROC(glClearNamedBufferSubData),
+        GL_PROC(glMapNamedBuffer),
+        GL_PROC(glMapNamedBufferRange),
+        GL_PROC(glUnmapNamedBuffer),
+        GL_PROC(glFlushMappedNamedBufferRange),
+        GL_PROC(glGetNamedBufferParameteriv),
+        GL_PROC(glGetNamedBufferParameteri64v),
+        GL_PROC(glGetNamedBufferPointerv),
+        GL_PROC(glGetNamedBufferSubData),
+        GL_PROC(glCreateFramebuffers),
+        GL_PROC(glNamedFramebufferRenderbuffer),
+        GL_PROC(glNamedFramebufferParameteri),
+        GL_PROC(glNamedFramebufferTexture),
+        GL_PROC(glNamedFramebufferTextureLayer),
+        GL_PROC(glNamedFramebufferDrawBuffer),
+        GL_PROC(glNamedFramebufferDrawBuffers),
+        GL_PROC(glNamedFramebufferReadBuffer),
+        GL_PROC(glInvalidateNamedFramebufferData),
+        GL_PROC(glInvalidateNamedFramebufferSubData),
+        GL_PROC(glClearNamedFramebufferiv),
+        GL_PROC(glClearNamedFramebufferuiv),
+        GL_PROC(glClearNamedFramebufferfv),
+        GL_PROC(glClearNamedFramebufferfi),
+        GL_PROC(glBlitNamedFramebuffer),
+        GL_PROC(glCheckNamedFramebufferStatus),
+        GL_PROC(glGetNamedFramebufferParameteriv),
+        GL_PROC(glGetNamedFramebufferAttachmentParameteriv),
+        GL_PROC(glCreateRenderbuffers),
+        GL_PROC(glNamedRenderbufferStorage),
+        GL_PROC(glNamedRenderbufferStorageMultisample),
+        GL_PROC(glGetNamedRenderbufferParameteriv),
+        GL_PROC(glCreateTextures),
+        GL_PROC(glTextureBuffer),
+        GL_PROC(glTextureBufferRange),
+        GL_PROC(glTextureStorage1D),
+        GL_PROC(glTextureStorage2D),
+        GL_PROC(glTextureStorage3D),
+        GL_PROC(glTextureStorage2DMultisample),
+        GL_PROC(glTextureStorage3DMultisample),
+        GL_PROC(glTextureSubImage1D),
+        GL_PROC(glTextureSubImage2D),
+        GL_PROC(glTextureSubImage3D),
+        GL_PROC(glCompressedTextureSubImage1D),
+        GL_PROC(glCompressedTextureSubImage2D),
+        GL_PROC(glCompressedTextureSubImage3D),
+        GL_PROC(glCopyTextureSubImage1D),
+        GL_PROC(glCopyTextureSubImage2D),
+        GL_PROC(glCopyTextureSubImage3D),
+        GL_PROC(glTextureParameterf),
+        GL_PROC(glTextureParameterfv),
+        GL_PROC(glTextureParameteri),
+        GL_PROC(glTextureParameterIiv),
+        GL_PROC(glTextureParameterIuiv),
+        GL_PROC(glTextureParameteriv),
+        GL_PROC(glGenerateTextureMipmap),
+        GL_PROC(glBindTextureUnit),
+        GL_PROC(glGetTextureImage),
+        GL_PROC(glGetCompressedTextureImage),
+        GL_PROC(glGetTextureLevelParameterfv),
+        GL_PROC(glGetTextureLevelParameteriv),
+        GL_PROC(glGetTextureParameterfv),
+        GL_PROC(glGetTextureParameterIiv),
+        GL_PROC(glGetTextureParameterIuiv),
+        GL_PROC(glGetTextureParameteriv),
+        GL_PROC(glCreateVertexArrays),
+        GL_PROC(glDisableVertexArrayAttrib),
+        GL_PROC(glEnableVertexArrayAttrib),
+        GL_PROC(glVertexArrayElementBuffer),
+        GL_PROC(glVertexArrayVertexBuffer),
+        GL_PROC(glVertexArrayVertexBuffers),
+        GL_PROC(glVertexArrayAttribBinding),
+        GL_PROC(glVertexArrayAttribFormat),
+        GL_PROC(glVertexArrayAttribIFormat),
+        GL_PROC(glVertexArrayAttribLFormat),
+        GL_PROC(glVertexArrayBindingDivisor),
+        GL_PROC(glGetVertexArrayiv),
+        GL_PROC(glGetVertexArrayIndexediv),
+        GL_PROC(glGetVertexArrayIndexed64iv),
+        GL_PROC(glCreateSamplers),
+        GL_PROC(glCreateProgramPipelines),
+        GL_PROC(glCreateQueries),
+        GL_PROC(glDepthRangeArrayv), GL_PROC(glDepthRangeIndexed), GL_PROC(glGetDoublei_v), GL_PROC(glGetFloati_v),
+        GL_PROC(glScissorArrayv), GL_PROC(glScissorIndexed), GL_PROC(glScissorIndexedv),
+        GL_PROC(glViewportArrayv), GL_PROC(glViewportIndexedf), GL_PROC(glViewportIndexedfv),
+        GL_PROC(glMinSampleShading),
+        GL_PROC_ALIAS(glMinSampleShadingARB, glMinSampleShading),
+        GL_PROC(glGetQueryBufferObjecti64v),
+        GL_PROC(glGetQueryBufferObjectiv),
+        GL_PROC(glGetQueryBufferObjectui64v),
+        GL_PROC(glGetQueryBufferObjectuiv),
+        GL_PROC(glGenTransformFeedbacks),
+        GL_PROC(glDeleteTransformFeedbacks),
+        GL_PROC(glIsTransformFeedback),
+        GL_PROC(glBindTransformFeedback),
+        GL_PROC(glPauseTransformFeedback),
+        GL_PROC(glResumeTransformFeedback),
+        GL_PROC(glDrawTransformFeedback),
+        GL_PROC(glDrawTransformFeedbackInstanced),
+        GL_PROC(glBeginQueryIndexed),
+        GL_PROC(glEndQueryIndexed),
+        GL_PROC(glGetQueryIndexediv),
+        GL_PROC(glDrawTransformFeedbackStream),
+        GL_PROC(glDrawTransformFeedbackStreamInstanced),
+        GL_PROC(glBindVertexBuffer),
+        GL_PROC(glVertexAttribFormat),
+        GL_PROC(glVertexAttribIFormat),
+        GL_PROC(glVertexAttribLFormat),
+        GL_PROC(glVertexAttribBinding),
+        GL_PROC(glVertexBindingDivisor),
+        GL_PROC(glBindBuffersBase),
+        GL_PROC(glBindBuffersRange),
+        GL_PROC(glBindTextures),
+        GL_PROC(glBindSamplers),
+        GL_PROC(glBindImageTextures),
+        GL_PROC(glBindVertexBuffers),
+        GL_PROC(glGetProgramBinary),
+        GL_PROC(glProgramBinary),
+        GL_PROC(glGetProgramInterfaceiv),
+        GL_PROC(glGetProgramResourceIndex),
+        GL_PROC(glGetProgramResourceName),
+        GL_PROC(glGetProgramResourceiv),
+        GL_PROC(glGetProgramResourceLocation),
+        GL_PROC(glGetProgramResourceLocationIndex),
+        GL_PROC(glProgramUniform1f),
+        GL_PROC(glProgramUniform1fv),
+        GL_PROC(glProgramUniform2f),
+        GL_PROC(glProgramUniform2fv),
+        GL_PROC(glProgramUniform3f),
+        GL_PROC(glProgramUniform3fv),
+        GL_PROC(glProgramUniform4f),
+        GL_PROC(glProgramUniform4fv),
+        GL_PROC(glProgramUniform1i),
+        GL_PROC(glProgramUniform1iv),
+        GL_PROC(glProgramUniform2i),
+        GL_PROC(glProgramUniform2iv),
+        GL_PROC(glProgramUniform3i),
+        GL_PROC(glProgramUniform3iv),
+        GL_PROC(glProgramUniform4i),
+        GL_PROC(glProgramUniform4iv),
+        GL_PROC(glProgramUniform1ui),
+        GL_PROC(glProgramUniform1uiv),
+        GL_PROC(glProgramUniform2ui),
+        GL_PROC(glProgramUniform2uiv),
+        GL_PROC(glProgramUniform3ui),
+        GL_PROC(glProgramUniform3uiv),
+        GL_PROC(glProgramUniform4ui),
+        GL_PROC(glProgramUniform4uiv),
+        GL_PROC(glProgramUniformMatrix2fv),
+        GL_PROC(glProgramUniformMatrix3fv),
+        GL_PROC(glProgramUniformMatrix4fv),
+        GL_PROC(glProgramUniformMatrix2x3fv),
+        GL_PROC(glProgramUniformMatrix3x2fv),
+        GL_PROC(glProgramUniformMatrix2x4fv),
+        GL_PROC(glProgramUniformMatrix4x2fv),
+        GL_PROC(glProgramUniformMatrix3x4fv),
+        GL_PROC(glProgramUniformMatrix4x3fv),
+        GL_PROC(glInvalidateTexSubImage),
+        GL_PROC(glInvalidateTexImage),
+        GL_PROC(glInvalidateBufferSubData),
+        GL_PROC(glInvalidateBufferData),
+        GL_PROC(glInvalidateFramebuffer),
+        GL_PROC(glInvalidateSubFramebuffer),
         // GL 1.0 - 1.5 core
         GL_PROC(glActiveTexture),
         GL_PROC_ALIAS(glActiveTextureARB, glActiveTexture),

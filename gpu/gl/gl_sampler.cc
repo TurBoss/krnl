@@ -127,7 +127,7 @@ void tex_storage(uint32_t k, bool proxy, GLsizei levels, GLenum ifmt, GLsizei w,
     g.bound_unpack_buf = unpack;
     if (!err.ok()) return void(t->storage_levels = 0u);
     state_changed(kSgTexObj);
-    t->immutable = true;
+    t->immutable = true, t->imm_levels = t->storage_levels;
     clamp_levels(*t);
 }
 
@@ -203,7 +203,7 @@ uint32_t sampling_get(const GlSampling& s, GLenum pname, float* v) {
 // Base and maximum level stay within the levels of an immutable texture
 void clamp_levels(GlTexture& t) {
     if (!t.immutable) return;
-    const int32_t top = static_cast<int32_t>(t.storage_levels) - 1;
+    const int32_t top = t.storage_levels ? static_cast<int32_t>(t.storage_levels) - 1 : 0;
     t.base_level = t.base_level < 0 ? 0 : t.base_level < top ? t.base_level : top;
     t.max_level = t.max_level < t.base_level ? t.base_level : t.max_level < top ? t.max_level : top;
 }

@@ -128,6 +128,7 @@ constexpr uint32_t kRingBytes      = 32768u; // [0x0000..0x7FFF] 8192 dwords (8 
 constexpr uint32_t kRingDwords     = kRingBytes >> 2;
 constexpr uint32_t kRingMask       = kRingBytes - 1u;
 constexpr uint32_t kHwsOffset      = 32768u; // [0x8000..0x8FFF] 4 KiB Hardware Status Page
+constexpr uint32_t kHwsBytes       = 4096u;
 constexpr uint32_t kHwsFenceIdx    = 0x20u;  // Dword index in HWS for MI_STORE_DATA_INDEX
 constexpr uint32_t kCursorDmaOff   = 40960u; // [0xA000..0xDFFF] 16 KiB 64x64 ARGB8888 cursor
 
@@ -320,6 +321,8 @@ struct I915Dev {
     uintptr_t    dma_va = 0;
     uint32_t     dma_pa = 0;
     uintptr_t    ring_va = 0;
+    uintptr_t    hws_va = 0;
+    uint32_t     hws_addr = 0; // physical before the G33, then of the graphics memory
     uint32_t     ring_gtt_off = 0;
     uint32_t     ring_tail = 0; // Byte offset into 32 KiB ring (always 4-byte aligned, 8-byte on commit)
     uint32_t     fence_seq = 0;
@@ -491,7 +494,7 @@ void i915_ring_reset(I915Dev* d) {
     for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = 0u;
     i915_mb();
 
-    w32(mmio, kRegHwsPga, (d->dma_pa + kHwsOffset) & ~0xFFFu);
+    w32(mmio, kRegHwsPga, d->hws_addr);
     w32(mmio, kRegPrb0Start, d->ring_gtt_off & ~0xFFFu);
     w32(mmio, kRegPrb0Head, 0u);
     w32(mmio, kRegPrb0Tail, 0u);
@@ -510,19 +513,28 @@ void i915_ring_reset(I915Dev* d) {
     }
 }
 
+// The page at gtt_off of the aperture is for the chips that want the status page there
+void i915_place_status_page(I915Dev* d, uintptr_t aperture_va, uint32_t gtt_off) {
+    const bool gtt = is_g33_or_pnv(d->gen);
+    d->hws_va = gtt ? aperture_va + gtt_off : d->dma_va + kHwsOffset;
+    d->hws_addr = (gtt ? gtt_off : d->dma_pa + kHwsOffset) & ~0xFFFu;
+}
+
 bool i915_ring_init(I915Dev* d) {
-    if (!d->dma_va || !d->dma_pa || !d->ring_va) return false;
+    if (!d->dma_va || !d->dma_pa || !d->ring_va || !d->hws_va) return false;
     auto* z = reinterpret_cast<uint8_t*>(d->dma_va);
     for (uint32_t i = 0; i < kDmaTotalBytes; ++i) z[i] = 0u;
     auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = 0u;
+    auto* hws = reinterpret_cast<volatile uint32_t*>(d->hws_va);
+    for (uint32_t i = 0; i < kHwsBytes / 4u; ++i) hws[i] = 0u;
     i915_mb();
 
     const uintptr_t mmio = d->mmio;
     w32(mmio, kRegPrb0Ctl, 0u);
     w32(mmio, kRegPrb0Head, 0u);
     w32(mmio, kRegPrb0Tail, 0u);
-    w32(mmio, kRegHwsPga, (d->dma_pa + kHwsOffset) & ~0xFFFu);
+    w32(mmio, kRegHwsPga, d->hws_addr);
     w32(mmio, kRegPrb0Start, d->ring_gtt_off & ~0xFFFu);
     w32(mmio, kRegPrb0Ctl, ((kRingBytes - 4096u) & 0x001FF000u) | kPrb0CtlValid);
     w32(mmio, kRegMiMode, kMiModeMaskStopRing); // Ensure ring is running
@@ -598,7 +610,7 @@ void i915_wait_idle(FbDev* self) {
     i915_ring_commit(d);
     d->last_engine = 0u;
 
-    auto* hws = reinterpret_cast<volatile uint32_t*>(d->dma_va + kHwsOffset);
+    auto* hws = reinterpret_cast<volatile uint32_t*>(d->hws_va);
     const uintptr_t mmio = d->mmio;
 
     // Fast micro-poll first (wait for HWS fence retirement, not just ring fetch)
@@ -2302,10 +2314,10 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const char* name = i915_chip_name(pinfo.device, &d.gen);
 
     // Mapped linear GMADR graphics aperture (up to 32 MiB mapped by kernel).
-    // Reserve top 48 KiB: 16 KiB HW cursor at [vram-16K..vram) and 32 KiB PRB0 ring at [vram-48K..vram-16K).
+    // Reserve top 52 KiB: 16 KiB HW cursor at the end, 32 KiB PRB0 ring and 4 KiB status page (G33, Pineview) below it.
     constexpr size_t kDefaultVramBytes = 32u * 1024u * 1024u;
     constexpr size_t kCursorReserveBytes = 16384u;
-    constexpr size_t kTailReserveBytes = kRingBytes + kCursorReserveBytes; // 48 KiB
+    constexpr size_t kTailReserveBytes = kHwsBytes + kRingBytes + kCursorReserveBytes;
 
     // Verify GTT enable status via PGETBL_CTL and clamp usable VRAM if readable GTT has <32 MiB valid.
     d.gtt_enabled = (r32(d.mmio, kRegPgetblCtl) & kPgetblEnabled) != 0u;
@@ -2346,7 +2358,7 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 2));
     d.cursor_vram_off  = static_cast<uint32_t>(total_vram_bytes - kCursorReserveBytes);
-    d.ring_gtt_off     = static_cast<uint32_t>(total_vram_bytes - kTailReserveBytes);
+    d.ring_gtt_off     = static_cast<uint32_t>(total_vram_bytes - kCursorReserveBytes - kRingBytes);
     d.ring_va          = abi::pci_bar_va(pinfo, 2) + d.ring_gtt_off;
     d.base.vram_bytes  = total_vram_bytes - kTailReserveBytes;
 
@@ -2391,6 +2403,7 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + kDmaTotalBytes <= 0x100000000ULL) {
         d.dma_va = i915_dma_va_base();
         d.dma_pa = static_cast<uint32_t>(dma_pa);
+        i915_place_status_page(&d, abi::pci_bar_va(pinfo, 2), static_cast<uint32_t>(d.base.vram_bytes));
         (void)i915_ring_init(&d);
     }
 
