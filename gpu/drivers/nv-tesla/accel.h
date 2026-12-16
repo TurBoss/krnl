@@ -20,6 +20,7 @@ inline constexpr uint32_t kTlsThreadBytes = 256;        // l[] per thread; large
 inline constexpr uint32_t kCbDriver = 0;                // c[0]: driver constants, IR binding b is c[b + 1]
 inline constexpr uint32_t kCbSlots = 16;                // constant buffers per stage
 inline constexpr uint32_t kCbBytes = 0x4000;            // per buffer in the constant segment (1024 vec4)
+inline constexpr uint32_t kCbObjectMax = 0x10000;       // buffer objects bound in place (CB_DEF SIZE, Mesa nv50)
 inline constexpr uint32_t kCbStages = 3;                // VP, GP, FP
 inline constexpr uint32_t kFlushesInFlight = 2;      // gpu-srv command buffers queued on the GPU
 
@@ -324,6 +325,6 @@ inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVm
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162;
+inline constexpr uint32_t kPipeLeaveWords = 162 + 2 * kCbSlots * 4; // + constant buffer object restores
 
 } // namespace fb::nvt

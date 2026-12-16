@@ -44,6 +44,8 @@ struct PipeCtx {
     gpu::Vec<uint32_t> cb_shadow[P::kStages][kCbSlots]; // words last uploaded to c[slot] of the stage
     gpu::Vec<uint32_t> scratch;
     bool cb_bound[P::kStages][kCbSlots]{};
+    uint64_t cb_obj[P::kStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
+    uint32_t cb_obj_bytes[P::kStages][kCbSlots]{};
     TexCache tex[P::kStages][kHwUnits];
     uint32_t tex_seq[kTexPipe]{};
     uint16_t tex_owner[kTexPipe]{};
@@ -437,7 +439,13 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
             if (b >= kCbSlots || b - 1 >= P::kMaxCbufs) return no(d, "constant buffer slot", b);
             const P::CBuf& cb = st.cb[s][b - 1];
-            if (cb.mem.size || !cb.cpu || !cb.bytes || cb.bytes > kCbBytes) return no(d, "constant buffer source or size");
+            if (cb.mem.size) { // a buffer object is bound in place (Mesa nv50_constbufs_validate), 256-byte aligned
+                if (!cb.bytes || cb.bytes > kCbObjectMax || cb.bytes > cb.mem.size || !in_fb(d, cb.mem.vram, cb.mem.size) ||
+                    ((d.scanout_vram + cb.mem.vram) & 0xff))
+                    return no(d, "constant buffer object size or alignment", cb.bytes);
+            } else if (!cb.cpu || !cb.bytes || cb.bytes > kCbBytes) {
+                return no(d, "constant buffer source or size", cb.bytes);
+            }
         }
     }
     return true;
@@ -755,8 +763,20 @@ bool cb_update(Device& d, uint32_t s, uint32_t slot, const uint32_t* w, uint32_t
     return true;
 }
 
+void writes_wait(Device& d, uint64_t vram, uint64_t bytes);
+
+// CB_DEF of buffer cb_index(stage, slot): a buffer object range (SIZE 0 is 64 KiB), or the driver buffer for va 0.
+void cb_define(Device& d, Pb& pb, uint32_t s, uint32_t slot, uint64_t va, uint32_t bytes) {
+    PipeCtx& c = ctx(d);
+    const uint32_t idx = cb_index(kHwStage[s], slot);
+    c.cb_obj[s][slot] = va, c.cb_obj_bytes[s][slot] = bytes;
+    if (!va) va = d.accel->cb.va() + uint64_t{idx} * kCbBytes, bytes = kCbBytes;
+    pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), idx << 16 | (bytes & 0xffff));
+}
+
 bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* const* progs) {
     PipeCtx& c = ctx(d);
+    bool objects = false;
     for (uint32_t s = 0; s < P::kStages; ++s) {
         const G80Program& p = progs[s]->p;
         if (p.cbuf_mask & 1) {
@@ -777,6 +797,25 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
         for (uint32_t b = 1; b < kCbSlots; ++b) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
             const P::CBuf& cb = st.cb[s][b - 1];
+            if (cb.mem.size) {
+                const uint64_t va = va_of(d, cb.mem.vram);
+                writes_wait(d, d.scanout_vram + cb.mem.vram, cb.mem.size);
+                if (c.cb_obj[s][b] != va || c.cb_obj_bytes[s][b] != cb.bytes || !c.cb_bound[s][b]) {
+                    Pb pb(d, 6);
+                    if (!pb.ok()) return false;
+                    cb_define(d, pb, s, b, va, cb.bytes);
+                    pb.mthd(k3d, mSetProgramCb, cb_index(kHwStage[s], b) << 12 | b << 8 | kHwProg[s] | 1);
+                    c.cb_bound[s][b] = true;
+                    c.mem_dirty = true; // the constant cache flush below
+                }
+                objects = true;
+                continue;
+            }
+            if (c.cb_obj[s][b]) {
+                Pb pb(d, 4);
+                if (!pb.ok()) return false;
+                cb_define(d, pb, s, b, 0, 0);
+            }
             const uint32_t words = (cb.bytes + 3) / 4;
             if (!c.scratch.resize(words)) return false;
             for (uint32_t i = 0; i < words; ++i) {
@@ -786,6 +825,12 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
             }
             if (!cb_update(d, s, b, c.scratch.data(), words)) return false;
         }
+    }
+    // buffer objects are read through the constant cache (Mesa nv50 cb_dirty)
+    if (objects && c.mem_dirty) {
+        Pb pb(d, 2);
+        if (!pb.ok()) return false;
+        pb.mthd(k3d, mCodeCbFlush, 0);
     }
     return true;
 }
@@ -1169,6 +1214,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         vb_fetch_range(st, *progs[0], dr, slot, off, bytes);
         if (bytes) busy_add(d, d.scanout_vram + st.vb[slot].mem.vram + off, bytes, false);
     }
+    for (uint32_t s = 0; s < P::kStages; ++s)
+        for (uint32_t b = 1; b < kCbSlots; ++b)
+            if ((progs[s]->p.cbuf_mask >> b & 1) && b != progs[s]->lodq_cb && st.cb[s][b - 1].mem.size)
+                busy_add(d, d.scanout_vram + st.cb[s][b - 1].mem.vram, st.cb[s][b - 1].mem.size, false);
     if (dr.indexed) {
         const uint64_t ib = st.ib.index_bytes, start = uint64_t{dr.first} * ib, end = start + uint64_t{dr.count} * ib;
         const uint64_t size = st.ib.mem.size, s0 = start < size ? start : size, e0 = end < size ? end : size;
@@ -1872,7 +1921,13 @@ void pipe_leave(Device& d, Pb& pb) {
     pb.mthd(k3d, mVbInstanceBase, 0);
     a.fetch_mask = 0;
     a.pipe_state = false;
-    if (PipeCtx* c = a.pipe) samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
+    if (PipeCtx* c = a.pipe) {
+        samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
+        // fixed-function constants go to the driver buffers
+        for (uint32_t s = 0; s < P::kStages; ++s)
+            for (uint32_t b = 0; b < kCbSlots; ++b)
+                if (c->cb_obj[s][b]) cb_define(d, pb, s, b, 0, 0);
+    }
 }
 
 } // namespace fb::nvt
