@@ -537,6 +537,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   the order of the queries, with or without draws. The first counted draw of an interval stores the begin value and every counted draw the
   end value, in the draw's own batch, so begin and end need no submission. Only counted draws set
   `3DSTATE_WM` StatisticsEnable: clears, blits and shadow copies never count.
+- **Dual source blending** (`Sem::kColor1`, Vulkan `dualSrcBlend`): the render target message carries both colours, which
+  only SIMD8 messages can, so such programs have no SIMD16 kernel. Target 0 only. The `SRC1` factors are switched off for
+  programs without a second colour, where the hardware does not allow them.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array

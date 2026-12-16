@@ -74,6 +74,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.fullDrawIndexUint32 = VK_TRUE;
     s.imageCubeArray = (f & abi::kPipeFeatTexCubeArray) ? VK_TRUE : VK_FALSE;
     s.independentBlend = (f & abi::kPipeFeatIndepBlend) ? VK_TRUE : VK_FALSE;
+    s.dualSrcBlend = (f & abi::kPipeFeatDualSrc) ? VK_TRUE : VK_FALSE;
     s.logicOp = VK_TRUE;
     s.multiDrawIndirect = VK_TRUE;
     s.drawIndirectFirstInstance = VK_TRUE;
@@ -304,6 +305,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
         l.maxGeometryOutputVertices = c.max_gs_vertices, l.maxGeometryTotalOutputComponents = c.max_gs_vec4s * 4;
     }
     l.maxFragmentOutputAttachments = c.max_targets ? c.max_targets : 1u;
+    l.maxFragmentDualSrcAttachments = (c.features & abi::kPipeFeatDualSrc) ? 1 : 0;
     l.maxFragmentCombinedOutputResources = l.maxFragmentOutputAttachments;
     l.subPixelPrecisionBits = 4;
     l.subTexelPrecisionBits = 4;

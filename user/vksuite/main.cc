@@ -2227,6 +2227,57 @@ void test_queries_cache() {
 
 constexpr uint32_t kCounts[4] = {2, 4, 8, 16};
 
+// Blend factors of the second fragment colour, one per quarter, and the same program without blending
+void test_dual_source() {
+    g_test = "dual-source";
+    if (!C.features.dualSrcBlend) {
+        printf("[vksuite] no dual source blending\n");
+        return;
+    }
+    check(C.props.limits.maxFragmentDualSrcAttachments >= 1, "maxFragmentDualSrcAttachments >= 1");
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    VkShaderModule fs = MODULE(kSpv_dual_frag);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = rp, pd.blend = true;
+    const VkBlendFactor f[4][2] = {{VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR},
+                                   {VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA},
+                                   {VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA},
+                                   {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO}};
+    VkPipeline p[4];
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    for (uint32_t i = 0; i < 4; ++i) {
+        pd.src = f[i][0], pd.dst = f[i][1], pd.blend = i < 3;
+        p[i] = make_pipeline(pd);
+        const float x = i & 1 ? 0.0f : -1.0f, y = i & 2 ? 0.0f : -1.0f;
+        quad(v + 6 * i, x, y, x + 1, y + 1, 0.8f, 0.6f, 0.4f, 1.0f);
+    }
+    begin();
+    const VkClearValue cc = clear_color(0.2f, 0.4f, 1, 0.6f);
+    begin_pass(rp, fb, &cc, 1);
+    bind_vb();
+    const float c1[4] = {1, 0.5f, 0, 0.25f};
+    push(0, 0, 0, c1);
+    for (uint32_t i = 0; i < 4; ++i) {
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p[i]);
+        vkCmdDraw(C.cmd, 6, 1, 6 * i, 0);
+    }
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 8, 8, {204, 128, 255, 179});   // c1 c0 + (1 - c1) dst; alpha 0.25 + 0.75 * 0.6
+    expect_px(px, W, 24, 8, {89, 115, 217, 179});   // 0.25 c0 + 0.75 dst
+    expect_px(px, W, 8, 24, {13, 102, 166, 230});   // (1 - c1) c0 + 0.25 dst
+    expect_px(px, W, 24, 24, {204, 153, 102, 255}); // c0
+    for (VkPipeline x : p) vkDestroyPipeline(C.dev, x, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
 // Fragment shader reading one image at binding 1, drawn over the whole target
 struct ImagePass {
     VkShaderModule fs = VK_NULL_HANDLE;
@@ -3770,6 +3821,7 @@ bool init() {
     want.wideLines = C.features.wideLines;
     want.samplerAnisotropy = C.features.samplerAnisotropy;
     want.alphaToOne = C.features.alphaToOne;
+    want.dualSrcBlend = C.features.dualSrcBlend;
     want.geometryShader = C.features.geometryShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
     want.shaderClipDistance = C.features.shaderClipDistance;
@@ -3854,6 +3906,7 @@ extern "C" int main() { // krnl libc entry
         test_host_events();
         test_queries_cache();
         test_views_pools();
+        test_dual_source();
         test_multisample();
         test_geometry();
         test_compute_limits();

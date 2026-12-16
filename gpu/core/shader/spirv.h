@@ -38,7 +38,7 @@
 //   use a texture unit (kStorageImage). Workgroup variables are packed into IR shared memory without padding.
 // - Numbering is per module and stage: libvk maps descriptors through the reflection of each stage.
 // - Location based varyings and vertex attributes map to Sem::kGeneric with index = Location (+ slot for
-//   matrices / arrays); fragment outputs map to Sem::kColor with index = Location.
+//   matrices / arrays); fragment outputs map to Sem::kColor with index = Location, and Index 1 to Sem::kColor1.
 namespace gpu::shader {
 
 constexpr uint32_t kNoBinding = 0xffffffffu;
@@ -141,6 +141,7 @@ struct SpirvOptions {
     const SpirvResolver* resolver = nullptr;
     bool cube_arrays = true; // the device has cube map arrays (Vulkan imageCubeArray)
     bool tex_offsets = false; // the driver takes constant texel offsets in Inst::offset (else coordinate shifts)
+    bool dual_source = false; // outputs with Index 1 at Location 0 (Vulkan dualSrcBlend)
     bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
 };
 
