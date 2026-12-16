@@ -85,6 +85,9 @@ struct FbDev {
     void (*hw_wait_idle)(FbDev* self) = nullptr;
     // The BO range [vram_off, vram_off + bytes) is freed after hw_wait_idle: driver copies of it must not outlive it.
     void (*hw_vram_free)(FbDev* self, uint32_t vram_off, uint64_t bytes) = nullptr;
+    // Optional, replaces hw_wait_idle and hw_vram_free when a BO goes: returns once queued GPU work no longer
+    // accesses [vram_off, vram_off + bytes), with driver copies of it dropped and other surfaces left as they are.
+    void (*hw_vram_retire)(FbDev* self, uint32_t vram_off, uint64_t bytes) = nullptr;
     // Set by gpu-srv: offscreen video memory for the driver itself, at an offset like vram_off.
     bool (*vram_take)(FbDev* self, uint64_t bytes, uint64_t align, uint64_t& off) = nullptr;
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;

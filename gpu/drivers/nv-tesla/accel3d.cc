@@ -2301,6 +2301,15 @@ void hw_vram_free(FbDev* self, uint32_t vram_off, uint64_t bytes) {
     drop_range(d, a.mips, &TexMip::mem, vram, bytes, [](const TexMip& m) { return m.span; });
 }
 
+// Waits for the queued work without hw_wait_idle's write-back of every active copy: only copies of the freed
+// range go, unresolved, and the rest keep rendering
+void hw_vram_retire(FbDev* self, uint32_t vram_off, uint64_t bytes) {
+    Device& d = dev(self);
+    batch_flush(d);
+    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    hw_vram_free(self, vram_off, bytes);
+}
+
 } // namespace
 
 void accel3d_hook_scanout(Device& d) {
@@ -2331,6 +2340,7 @@ void accel3d_lost(Device& d) {
     b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
     b.hw_flush = nullptr;
     b.hw_vram_free = nullptr;
+    b.hw_vram_retire = nullptr;
     b.hw_sync_read = nullptr;
     b.hw_read_rect = nullptr;
     b.hw_upload_tex = nullptr;
@@ -2381,6 +2391,7 @@ void accel3d_hook(Device& d) {
     b.hw_flush = hw_flush;
     b.hw_wait_idle = hw_wait_idle;
     b.hw_vram_free = hw_vram_free;
+    b.hw_vram_retire = hw_vram_retire;
     b.hw_sync_read = hw_sync_read;
     b.hw_read_rect = hw_read_rect;
     b.hw_upload_tex = hw_upload_tex;

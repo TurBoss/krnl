@@ -1550,8 +1550,13 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
             if (bo.in_vram && dev->hw_set_scanout) dev->hw_set_scanout(dev, 0u, false);
         }
         // The GPU may still read or write the range; it is reused only once idle.
-        if (bo.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-        if (bo.in_vram && dev->hw_vram_free) dev->hw_vram_free(dev, bo.vram_off, bo.alloc_sz ? bo.alloc_sz : bo.size);
+        const uint64_t vbytes = bo.alloc_sz ? bo.alloc_sz : bo.size;
+        if (bo.in_vram && dev->hw_vram_retire) {
+            dev->hw_vram_retire(dev, bo.vram_off, vbytes);
+        } else if (bo.in_vram) {
+            if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+            if (dev->hw_vram_free) dev->hw_vram_free(dev, bo.vram_off, vbytes);
+        }
         if (bo.is_kmap && bo.pixels)
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(bo.pixels),
                                                (bo.size + 4095u) & ~4095u, 0, 203));
