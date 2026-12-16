@@ -12,6 +12,7 @@
 #include "libc/time.h"
 #include "libc/unistd.h"
 #include "common/ring_client.h"
+#include "common/stop.h"
 
 namespace {
 
@@ -379,6 +380,49 @@ bool lazy_wait_ends() {
     return ok;
 }
 
+// A server that waits for requests ends in its own way, also when the signal comes just as it starts to wait.
+bool servers_stop() {
+    unsigned good = 0;
+    constexpr unsigned kRounds = 80;
+    int ready[2];
+    if (pipe(ready) != 0) return false;
+    for (unsigned i = 0; i < kRounds; ++i) {
+        const unsigned at = now_us() + 3000u;
+        const pid_t server = fork();
+        if (server == 0) {
+            static abi::IoRing ring;
+            static abi::IpcMsg msg;
+            usr::ring_init(ring);
+            const char up = usr::take_stop_requests(ring) ? 1 : 0;
+            if (write(ready[1], &up, 1) != 1) _exit(1);
+            while (static_cast<int>(now_us() - at) < static_cast<int>(i / 4u * 2u) - 20) {}
+            while (!usr::stop_requested()) {
+                abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 1);
+                if (i % 4u == 1) recv.op_flags = abi::kIpcRecvTimeout | abi::kIpcRecvLazy, recv.aux[1] = 20;
+                usr::stop_ends_wait(recv);
+                (void)usr::ipc_recv(ring, recv);
+            }
+            _exit(42);
+        }
+        char up = 0;
+        int st = -1;
+        if (server < 0 || read(ready[0], &up, 1) != 1 || !up) break;
+        while (static_cast<int>(now_us() - at) < 0) {}
+        // Stopped in that moment it must stay so, and continue with the signal that came before or after.
+        const bool stopped = i % 4u >= 2, early = i % 4u == 3;
+        bool ok = !stopped || (kill(server, abi::kSigTstp) == 0 && (!early || kill(server, SIGTERM) == 0));
+        if (stopped) {
+            usleep(2000);
+            ok = waitpid(server, &st, WNOHANG) == 0 && ok && kill(server, abi::kSigCont) == 0;
+        }
+        ok = (early || kill(server, SIGTERM) == 0) && waitpid(server, &st, 0) == server && ok && WIFEXITED(st) && WEXITSTATUS(st) == 42;
+        if (!ok) printf("[tasktest] stop of a server, round %u: status 0x%x FAILED\n", i, static_cast<unsigned>(st));
+        good += ok;
+    }
+    printf("[tasktest] servers stopped: %u of %u %s\n", good, kRounds, good == kRounds ? "ok" : "FAILED");
+    return good == kRounds;
+}
+
 // Runs a test in a process of its own and ends one that takes too long.
 bool in_time(const char* name, bool (*test)()) {
     const pid_t pid = fork();
@@ -455,6 +499,6 @@ extern "C" int main(int argc, char** argv) {
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
     const bool exact = short_sleeps(), lazy = lazy_wait_ends();
     const bool own = in_time("timeouts", own_timeouts), statuses = in_time("exit statuses", exit_statuses);
-    const bool itself = in_time("signals", signals_to_itself);
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses && itself ? 0 : 1;
+    const bool itself = in_time("signals", signals_to_itself), stopped = in_time("servers stop", servers_stop);
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses && itself && stopped ? 0 : 1;
 }

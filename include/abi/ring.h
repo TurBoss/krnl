@@ -150,7 +150,6 @@ enum OpenFlags : uint32_t {
     kOpenCreate = 1u << 2,
     kOpenAppend = 1u << 3,
     kOpenTrunc  = 1u << 4,
-    kOpenExisting = 1u << 7, // suppress implicit creation by legacy write opens
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
     kOpenCloseOnExec = 1u << 17, // kExec closes the descriptor; copies do not have the flag, except those of kFork
 };

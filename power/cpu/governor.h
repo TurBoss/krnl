@@ -29,7 +29,11 @@ private:
 // Busy share in percent that a preference between 0 (performance) and 255 (saving) aims at.
 constexpr uint32_t target_load(uint8_t preference) { return 60 + preference * 30u / 255; }
 
-// Calls fn(cpu, busy_us, idle_us) for the CPUs in the text of /proc/cpuidle.
+// Idle time in short sleeps mostly waits for another CPU or a device that this one gives work to: both sides of such
+// an exchange sleep a part of the time, and only a higher speed shortens it. Unless saving is preferred, it counts as busy.
+constexpr uint64_t waiting(uint64_t brief_us, uint8_t preference) { return preference <= 128 ? brief_us : 0; }
+
+// Calls fn(cpu, busy_us, idle_us, brief_us) for the CPUs in the text of /proc/cpuidle.
 template <class F> void each_cpu_time(const char* p, const char* end, const F& fn) {
     const auto word = [&](const char* s) {
         const char* q = p;
@@ -46,7 +50,10 @@ template <class F> void each_cpu_time(const char* p, const char* end, const F& f
             const uint32_t cpu = static_cast<uint32_t>(number());
             if (word(" busy_us=")) {
                 const uint64_t busy = number();
-                if (word(" idle_us=")) fn(cpu, busy, number());
+                if (word(" idle_us=")) {
+                    const uint64_t idle = number();
+                    fn(cpu, busy, idle, word(" brief_us=") ? number() : 0);
+                }
             }
         }
         while (p < end && *p++ != '\n') {}
