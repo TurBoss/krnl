@@ -393,6 +393,33 @@ Msg urb_vec4(const UrbVec4Msg& u, const Gen& g) {
     return m;
 }
 
+// Bits 13 allocate, 14 used, 15 complete
+Msg urb_vertex(uint32_t offset, bool next, const Gen& g) {
+    if (g.verx10 != 60) return fail(kNoMsg);
+    if (offset > 0x3f) return fail("URB offset out of range");
+    Msg m;
+    m.sfid = kSfidUrb, m.desc = offset << 4 | 1u << 14 | (next ? 1u << 13 | 1u << 15 : 0);
+    return m;
+}
+Msg urb_release(const Gen& g) {
+    if (g.verx10 != 60) return fail(kNoMsg);
+    Msg m;
+    m.sfid = kSfidUrb, m.desc = 1u << 15;
+    return m;
+}
+Msg ff_sync(const Gen& g) {
+    if (g.verx10 != 60) return fail(kNoMsg);
+    Msg m;
+    m.sfid = kSfidUrb, m.desc = 1u | 1u << 13;
+    return m;
+}
+Msg svb_write(uint8_t bti, bool commit, const Gen& g) {
+    if (g.verx10 != 60) return fail(kNoMsg);
+    Msg m = dp6(13, 0, bti);
+    if (commit) m.desc |= 1u << 17;
+    return m;
+}
+
 Msg pixel_interp(Interp mode, uint32_t data, bool noperspective, bool coarse, uint32_t simd, uint32_t group, const Gen& g) {
     if (g.verx10 < 70 || g.verx10 > 125) return fail(kNoMsg);
     if (!simd_ok(simd)) return fail(kBadSimd);
