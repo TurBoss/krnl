@@ -771,6 +771,7 @@ void cb_define(Device& d, Pb& pb, uint32_t s, uint32_t slot, uint64_t va, uint32
     const uint32_t idx = cb_index(kHwStage[s], slot);
     c.cb_obj[s][slot] = va, c.cb_obj_bytes[s][slot] = bytes;
     if (!va) va = d.accel->cb.va() + uint64_t{idx} * kCbBytes, bytes = kCbBytes;
+    else bytes = (bytes + 0xff) & ~0xffu; // the size is in 256-byte units, else a DATA_ERROR (Mesa nv50_set_constant_buffer)
     pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), idx << 16 | (bytes & 0xffff));
 }
 
