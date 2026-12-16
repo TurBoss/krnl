@@ -221,6 +221,12 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcM
     return recv_res;
 }
 
+// The call that sleeps returns kErrAgain; unless it is repeated, the next sleep finds its deadline passed and ends at once
+inline void sleep_ms(abi::IoRing& ring, uint32_t ms) {
+    const abi::Sqe sqe = make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 0);
+    while (ring_call(ring, sqe) == abi::kErrAgain) {}
+}
+
 // A call answered by a service returns kErrAgain until reissued after the reply (or a full queue drains).
 inline int32_t call_service(abi::IoRing& ring, const abi::Sqe& sqe) {
     int32_t r = ring_call(ring, sqe);
