@@ -10,13 +10,13 @@ namespace {
 
 using abi::PipeFmt;
 
-enum : uint8_t { kTex = 1, kRt = 2, kVtx = 4, kFlt = 8, kBlend = 16, kFloatFmt = 32, kSoft = 64 };
+enum : uint8_t { kTex = 1, kRt = 2, kVtx = 4, kFlt = 8, kBlend = 16, kFloatFmt = 32, kSoft = 64, kSrgb = 128 };
 
 FormatInfo mk(PipeFmt p, uint8_t bytes, uint8_t flags, uint8_t aspects = kAspColor, uint8_t block = 1) {
     FormatInfo f;
     f.pipe = p, f.bytes = bytes, f.block = block, f.aspects = aspects;
     f.texture = flags & kTex, f.render = flags & kRt, f.vertex = flags & kVtx, f.filter = flags & kFlt;
-    f.blend = flags & kBlend, f.soft = flags & kSoft;
+    f.blend = flags & kBlend, f.soft = flags & (kSoft | kSrgb), f.srgb = flags & kSrgb;
     return f;
 }
 
@@ -61,8 +61,13 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R16G16_SNORM] = mk(PipeFmt::kR16G16Snorm, 4, kVtx | kSoftNorm);
         t[VK_FORMAT_R16G16B16A16_UNORM] = mk(PipeFmt::kR16G16B16A16Unorm, 8, kVtx | kSoftNorm);
         t[VK_FORMAT_R16G16B16A16_SNORM] = mk(PipeFmt::kR16G16B16A16Snorm, 8, kVtx | kSoftNorm);
-        t[VK_FORMAT_R8G8B8A8_SRGB] = mk(PipeFmt::kR8G8B8A8Srgb, 4, kSoftNorm);
-        t[VK_FORMAT_B8G8R8A8_SRGB] = mk(PipeFmt::kB8G8R8A8Srgb, 4, kSoftNorm);
+        t[VK_FORMAT_BC1_RGB_SRGB_BLOCK] = mk(PipeFmt::kBc1Srgb, 8, kTex | kFlt | kSrgb, kAspColor, 4);
+        t[VK_FORMAT_BC1_RGB_SRGB_BLOCK].swz[3] = abi::kPipeSwz1;
+        t[VK_FORMAT_BC1_RGBA_SRGB_BLOCK] = mk(PipeFmt::kBc1Srgb, 8, kTex | kFlt | kSrgb, kAspColor, 4);
+        t[VK_FORMAT_BC2_SRGB_BLOCK] = mk(PipeFmt::kBc2Srgb, 16, kTex | kFlt | kSrgb, kAspColor, 4);
+        t[VK_FORMAT_BC3_SRGB_BLOCK] = mk(PipeFmt::kBc3Srgb, 16, kTex | kFlt | kSrgb, kAspColor, 4);
+        t[VK_FORMAT_R8G8B8A8_SRGB] = mk(PipeFmt::kR8G8B8A8Srgb, 4, kSoftNorm | kSrgb);
+        t[VK_FORMAT_B8G8R8A8_SRGB] = mk(PipeFmt::kB8G8R8A8Srgb, 4, kSoftNorm | kSrgb);
         t[VK_FORMAT_R8_UINT] = mk(PipeFmt::kR8Uint, 1, kSoftInt);
         t[VK_FORMAT_R8_SINT] = mk(PipeFmt::kR8Sint, 1, kSoftInt);
         t[VK_FORMAT_R8G8_UINT] = mk(PipeFmt::kR8G8Uint, 2, kSoftInt);
@@ -106,7 +111,7 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
     bool rt = fi.render && (!fl || (feat & abi::kPipeFeatRtFloat));
     // a software pipe implements every listed format; hardware tiers report float and compressed support, and the
     // remaining formats need draws to fall back to software
-    if (fi.soft && !(feat & abi::kPipeFeatFallback)) tex = rt = false;
+    if (fi.soft && !(feat & (abi::kPipeFeatFallback | (fi.srgb ? abi::kPipeFeatSrgb : abi::kPipeFeatFmtWide)))) tex = rt = false;
     if (!hw) tex = fi.texture, rt = fi.render;
     if (tex) {
         p.optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |

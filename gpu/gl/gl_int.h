@@ -343,9 +343,11 @@ struct GlFbView {
     bool     depth, stencil, zs_24s8;            // zs_24s8: the depth buffer has stencil bits
     abi::PipeFmt zs_fmt;
     abi::PipeFmt color_fmt;                      // of the first colour buffer
+    bool     any_srgb;                           // a colour buffer is sRGB encoded
     bool     any_float;                          // a colour buffer has floating-point components
     uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
     GLenum   bases[kMaxDrawBuffers];
+    abi::PipeFmt fmts[kMaxDrawBuffers];
     uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
 };
 
@@ -1115,6 +1117,7 @@ constexpr GLenum kMiscCaps[] = {
     GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
+    GL_FRAMEBUFFER_SRGB,
 };
 constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
@@ -1222,7 +1225,8 @@ void glsl_buffer_changed(uint32_t id);
 void glsl_buffer_deleted(uint32_t id);
 bool glsl_clear(GLbitfield mask, bool force);
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
-               const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer = 0, uint32_t src_layer = 0);
+               const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer = 0, uint32_t src_layer = 0,
+               abi::PipeFmt dst_fmt = abi::PipeFmt::kNone, abi::PipeFmt src_fmt = abi::PipeFmt::kNone);
 void glsl_tex_gen_mips(GlTexture& t);
 bool glsl_tex_base_ready(GlTexture& t);
 // Texture completeness for sampling (GL 2.1 section 3.8.10): mipmap filters need levels base..q defined
@@ -1280,8 +1284,12 @@ abi::PipeFmt ds_fmt(GLenum ifmt);
 inline bool fmt_is_ds(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
 }
-// Storage of colour images: 8 bits per component, or half / float RGBA for the GL_ARB_texture_float formats
-constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm;
+// Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, or half / float
+// RGBA for the GL_ARB_texture_float formats
+constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm, kSrgbFmt = abi::PipeFmt::kB8G8R8A8Srgb;
+bool srgb_ok();
+// Format that accesses the stored values without sRGB conversion
+inline abi::PipeFmt raw_fmt(abi::PipeFmt f) { return f == kSrgbFmt ? kColorFmt : f; }
 abi::PipeFmt color_fmt(GLenum ifmt);
 GLint color_fmt_bits(abi::PipeFmt f);
 inline bool fmt_is_float(abi::PipeFmt f) {
@@ -1303,6 +1311,7 @@ void px_pack_ds(GLenum type, const DsTexel& t, void* dst);
 DsTexel px_unpack_ds(GLenum type, const void* src);
 GLenum base_internal_format(GLint internalformat);
 bool generic_compressed(GLenum ifmt); // glTexImage stores these formats uncompressed
+GLenum stored_format(GLenum ifmt);    // the uncompressed format of a generic compressed one
 // Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images
 inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
 inline abi::PipeFmt image_fmt(GLenum base, GLenum ifmt) { return depth_base(base) ? ds_fmt(ifmt) : color_fmt(ifmt); }

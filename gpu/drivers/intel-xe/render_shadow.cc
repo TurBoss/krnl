@@ -440,7 +440,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     }
     if (!before_gpu_read(d, t.mem)) return false;
     Shadow* s = find(d, t.mem.vram, ShadowKind::kTexture);
-    if (s && (s->fmt != t.fmt || s->width != t.width || s->height != t.height || s->depth != t.depth ||
+    if (s && (!P::fmt_view_ok(s->fmt, t.fmt) || s->width != t.width || s->height != t.height || s->depth != t.depth ||
               s->levels != t.levels || s->dim != dim || s->serial != t.serial)) {
         drop(d, s);
         s = nullptr;

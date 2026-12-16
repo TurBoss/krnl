@@ -42,6 +42,7 @@ struct CbBind {
 };
 struct TexBind {
     uint32_t handle = kPipeNone, target = 0, base = 0, max = 1000, first_layer = 0, layers = 0;
+    PipeFmt fmt = PipeFmt::kNone; // kNone: the image's
     uint8_t swizzle[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
 };
 
@@ -76,6 +77,7 @@ struct PipeClient {
     Vec<ShaderObj> shaders;
     uint32_t vs_id = 0, fs_id = 0;
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
+    PipeFmt color_fmt[pipe::kMaxTargets] = {}; // kNone: the image's
     uint32_t zs_h = kPipeNone, zs_level = 0, zs_layer = 0;
     VbBind vb[pipe::kMaxVertexBuffers];
     IbBind ib;
@@ -190,9 +192,9 @@ PipeFmt legacy_fmt(const BoView& v) {
     return v.bpp == 32 ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kNone;
 }
 
-// Render or blit surface of one level and layer (array layer, cube face or 3D slice).
+// Render or blit surface of one level and layer (array layer, cube face or 3D slice), seen as view unless kNone.
 bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, uint32_t level, uint32_t layer,
-             pipe::Surface& s) {
+             pipe::Surface& s, PipeFmt view = PipeFmt::kNone) {
     BoView v;
     if (!bo_view(const_cast<fb::FbDev*>(dev), handle, pid, v)) return false;
     s = {};
@@ -218,6 +220,10 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
             !bo_mem(dev, v, 0, uint64_t{s.pitch} * s.height, s.mem))
             return false;
     }
+    if (view != PipeFmt::kNone) {
+        if (!pipe::fmt_view_ok(s.fmt, view)) return false;
+        s.fmt = view;
+    }
     return (pipe::fmt_info(s.fmt).kind == pipe::kDepth) == depth;
 }
 
@@ -237,7 +243,8 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         st.color[i] = {};
         if (pc.color_h[i] != kPipeNone &&
-            !surface(dev, pid, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i]))
+            !surface(dev, pid, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i],
+                     pc.color_fmt[i]))
             return abi::kErrInval;
     }
     st.zs = {};
@@ -334,8 +341,10 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
                 return abi::kErrInval;
             const pipe::Mem m = tb.tex.mem;
             pc.tex_views |= vt != v.tex.target || first || n != depth || st.tex[s][u].samp.unnormalized;
+            if (b.fmt != PipeFmt::kNone && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
             tb.tex = v.tex;
             tb.tex.mem = m;
+            if (b.fmt != PipeFmt::kNone) tb.tex.fmt = b.fmt;
             tb.tex.target = vt, tb.tex.first_layer = first, tb.tex.layers = n;
             for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];
             tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
@@ -668,7 +677,9 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         return abi::kErrInval;
     b.filter = static_cast<abi::PipeFilter>(filter);
     pipe::Surface ds, ss;
-    if (!surface(dev, pid, arg(1), zs, arg(2), arg(3), ds) || !surface(dev, pid, arg(4), zs, arg(5), arg(6), ss) ||
+    const bool views = abi::gpu_cmd_words(arg(0)) >= 23;
+    if (!surface(dev, pid, arg(1), zs, arg(2), arg(3), ds, views ? static_cast<PipeFmt>(arg(21)) : PipeFmt::kNone) ||
+        !surface(dev, pid, arg(4), zs, arg(5), arg(6), ss, views ? static_cast<PipeFmt>(arg(22)) : PipeFmt::kNone) ||
         !rect_in(b.clip, ds))
         return abi::kErrInval;
     const SwMem sm(dev);
@@ -827,6 +838,8 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         st.ncolor = n, pc.zs_h = arg(2), pc.zs_level = arg(3), pc.zs_layer = arg(4);
         for (uint32_t i = 0; i < n; ++i)
             pc.color_h[i] = arg(5 + 3 * i), pc.color_level[i] = arg(6 + 3 * i), pc.color_layer[i] = arg(7 + 3 * i);
+        const bool views = need(5 + 4 * n);
+        for (uint32_t i = 0; i < n; ++i) pc.color_fmt[i] = views ? static_cast<PipeFmt>(arg(5 + 3 * n + i)) : PipeFmt::kNone;
         st.dirty |= pipe::kDirtyTargets;
         return resolve(dev, pc, pid, false);
     }
@@ -964,6 +977,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         TexBind& b = pc.tex[stage][unit];
         b.handle = arg(3), b.target = arg(4), b.base = arg(6), b.max = arg(7);
         b.first_layer = need(10) ? arg(8) : 0, b.layers = need(10) ? arg(9) : 0;
+        b.fmt = need(11) ? static_cast<PipeFmt>(arg(10)) : PipeFmt::kNone;
         for (uint32_t k = 0; k < 4; ++k) {
             const uint8_t s = static_cast<uint8_t>(arg(5) >> (8 * k));
             b.swizzle[k] = s <= abi::kPipeSwz1 ? s : abi::kPipeSwz0;

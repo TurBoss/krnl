@@ -39,7 +39,7 @@ void remove(GlCompImage& im) {
 // reaching over the image edge repeat the edge texels.
 void encode(GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* px) {
     const uint32_t bb = gpu::bc::block_bytes(im.fmt), stride = blocks(im.w) * bb;
-    const bool punch = im.ifmt == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
+    const bool punch = im.ifmt == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT || im.ifmt == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
     for (uint32_t by = 0; by < blocks(h); ++by)
         for (uint32_t bx = 0; bx < blocks(w); ++bx) {
             uint8_t t[64];
@@ -134,6 +134,9 @@ abi::PipeFmt comp_fmt(GLint ifmt) {
     case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: return PipeFmt::kBc1Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: return PipeFmt::kBc2Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return PipeFmt::kBc3Unorm;
+    case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: return srgb_ok() ? PipeFmt::kBc1Srgb : PipeFmt::kBc1Unorm;
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: return srgb_ok() ? PipeFmt::kBc2Srgb : PipeFmt::kBc2Unorm;
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: return srgb_ok() ? PipeFmt::kBc3Srgb : PipeFmt::kBc3Unorm;
     default: return PipeFmt::kNone;
     }
 }

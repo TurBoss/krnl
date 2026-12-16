@@ -4,6 +4,7 @@
 
 #include "core/util/sw_tex.h"
 #include "core/util/sw_fmt.h"
+#include "core/util/bc.h"
 
 namespace gpu::sw {
 namespace {
@@ -133,8 +134,11 @@ float bc3_alpha(const uint8_t* b, uint32_t i) {
 
 template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, float o[4]) {
     const uint8_t* row = u.base + lv.off + layer * lv.slice;
-    if constexpr (F == PipeFmt::kBc1Unorm || F == PipeFmt::kBc2Unorm || F == PipeFmt::kBc3Unorm) {
-        const uint8_t* b = row + uint64_t{y >> 2} * lv.pitch + (x >> 2) * (F == PipeFmt::kBc1Unorm ? 8u : 16u);
+    if constexpr (bc::linear_fmt(F) != F) {
+        fetch_texel<bc::linear_fmt(F)>(u, lv, x, y, layer, o);
+        for (int k = 0; k < 3; ++k) o[k] = srgb_decode(o[k]);
+    } else if constexpr (bc::block_bytes(F) != 0) {
+        const uint8_t* b = row + uint64_t{y >> 2} * lv.pitch + (x >> 2) * bc::block_bytes(F);
         const uint32_t i = (y & 3) * 4 + (x & 3);
         if constexpr (F == PipeFmt::kBc1Unorm) {
             bc_color(b, i, false, o);
@@ -234,7 +238,7 @@ bool select_fns(PipeFmt f, FmtFns& o) {
     case PipeFmt::x: o = fns<PipeFmt::x>(); return true;
         SW_COLOR_FORMATS(SW_TEX_FMT)
         SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kZ32FloatS8X24Uint) SW_TEX_FMT(kBc1Unorm)
-        SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm)
+        SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb)
 #undef SW_TEX_FMT
     default: return false;
     }

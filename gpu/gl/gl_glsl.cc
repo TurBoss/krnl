@@ -1414,11 +1414,16 @@ uint32_t draw_targets(uint32_t out[kMaxDrawBuffers]) {
 void emit_targets() {
     uint32_t color[kMaxDrawBuffers] = {};
     const uint32_t zs = active_zs_bo(ctx()), n = draw_targets(color);
-    uint32_t w[5 + 3 * kMaxDrawBuffers];
-    hdr(w, GpuCmdOp::kPipeSetTargets, 5 + 3 * n);
+    // sRGB buffers take stored values unless GL_FRAMEBUFFER_SRGB encodes
+    const GlContext& g = ctx();
+    const bool raw = g.bound_fbo && g.dfb.any_srgb && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
+    const uint32_t len = 5 + (raw ? 4 : 3) * n;
+    uint32_t w[5 + 4 * kMaxDrawBuffers];
+    hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(len));
     w[1] = n, w[2] = zs ? zs : abi::kPipeNone, w[3] = 0, w[4] = 0;
     for (uint32_t i = 0; i < n; ++i) w[5 + 3 * i] = color[i] ? color[i] : abi::kPipeNone, w[6 + 3 * i] = 0, w[7 + 3 * i] = 0;
-    emit(key_of(GpuCmdOp::kPipeSetTargets), w, 5 + 3 * n);
+    for (uint32_t i = 0; raw && i < n; ++i) w[5 + 3 * n + i] = color[i] ? static_cast<uint32_t>(raw_fmt(g.dfb.fmts[i])) : 0u;
+    emit(key_of(GpuCmdOp::kPipeSetTargets), w, len);
 }
 
 void emit_depth_stencil(bool clear);
@@ -2335,14 +2340,14 @@ bool glsl_active() {
 
 // Without a GPU pipe, fixed function runs on the software pipe while a query counts samples.
 namespace {
-// A fixed-function unit textures from a depth texture by comparison (ARB_shadow): only the pipe compares
-bool ff_shadow_bound(const GlContext& g) {
+// A fixed-function unit textures from a depth texture by comparison (ARB_shadow) or an sRGB image: pipe only
+bool ff_pipe_tex_bound(const GlContext& g) {
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         const GlTexUnit& tu = g.tex_units[u];
-        if (tu.tex_en[kTgtCube] || tu.tex_en[kTgt3D]) continue;
-        const uint32_t k = tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
+        const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgt3D] ? kTgt3D : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
         const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
         if (t && depth_base(t->base_fmt) && t->compare_mode == GL_COMPARE_R_TO_TEXTURE) return true;
+        if (t && !depth_base(t->base_fmt) && color_fmt(t->ifmt) == kSrgbFmt) return true;
     }
     return false;
 }
@@ -2353,7 +2358,7 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || ff_shadow_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || (g.bound_fbo && g.dfb.any_srgb) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
@@ -3938,17 +3943,21 @@ void glsl_buffer_deleted(uint32_t id) {
 
 // kPipeBlitRegion in surface coordinates (pipe::Blit)
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
-               const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer, uint32_t src_layer) {
+               const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer, uint32_t src_layer,
+               abi::PipeFmt dst_fmt, abi::PipeFmt src_fmt) {
     if (!ctx().glsl) return;
     flush_tris();
-    uint32_t w[21];
-    hdr(w, GpuCmdOp::kPipeBlitRegion, 21);
+    // View formats matter for sRGB images only
+    const uint32_t n = srgb_ok() && (dst_fmt != abi::PipeFmt::kNone || src_fmt != abi::PipeFmt::kNone) ? 23u : 21u;
+    uint32_t w[23];
+    hdr(w, GpuCmdOp::kPipeBlitRegion, n);
     w[1] = dst, w[2] = dst_level, w[3] = dst_layer, w[4] = src, w[5] = src_level, w[6] = src_layer;
     for (int i = 0; i < 4; ++i)
         w[7 + i] = static_cast<uint32_t>(d[i]), w[11 + i] = static_cast<uint32_t>(s[i]), w[15 + i] = clip[i];
     w[19] = mask;
     w[20] = static_cast<uint32_t>(linear ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest);
-    push_words(w, 21);
+    w[21] = static_cast<uint32_t>(dst_fmt), w[22] = static_cast<uint32_t>(src_fmt);
+    push_words(w, n);
 }
 
 void glsl_comp_load(GlTexture& t, const GlCompImage& im) {
@@ -3996,7 +4005,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
-    if ((t.pipe_fmt != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
+    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
     flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;

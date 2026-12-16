@@ -1647,7 +1647,7 @@ static void set_gl_cap(GLenum cap, bool en) {
     } else {
         bool unit;
         const int b = misc_cap_bit(cap, unit);
-        if (b < 0) return set_err(GL_INVALID_ENUM);
+        if (b < 0 || (cap == GL_FRAMEBUFFER_SRGB && !srgb_ok())) return set_err(GL_INVALID_ENUM);
         uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
         flush_tris();
         if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
@@ -2026,7 +2026,7 @@ void glPopAttrib() {
     if (m & GL_COLOR_BUFFER_BIT) {
         static_cast<GlBlendState&>(g) = s.blending;
         g.alpha_test = s.alpha_test;
-        caps(GL_DITHER, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP);
+        caps(GL_DITHER, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_FRAMEBUFFER_SRGB);
         g.alpha_func = s.alpha_func; g.alpha_ref = s.alpha_ref;
         g.clamp_color[1] = s.clamp_color[1], g.clamp_color[2] = s.clamp_color[2];
         for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) g.draw_bufs[i] = s.draw_bufs[i];
@@ -2339,6 +2339,9 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_CLAMP_VERTEX_COLOR: case GL_CLAMP_FRAGMENT_COLOR: case GL_CLAMP_READ_COLOR:
         return p[0] = static_cast<float>(g.clamp_color[pname - GL_CLAMP_VERTEX_COLOR]), 1;
     case GL_RGBA_FLOAT_MODE_ARB: return p[0] = draw_float(g) ? 1.0f : 0.0f, 1;
+    case GL_FRAMEBUFFER_SRGB_CAPABLE_EXT:
+        if (!srgb_ok()) return 0;
+        return p[0] = g.bound_fbo && g.dfb.any_srgb ? 1.0f : 0.0f, 1;
     case GL_FOG_MODE:        p[0] = static_cast<float>(g.fog_mode); return 1;
     case GL_FOG_COORD_SRC:   p[0] = static_cast<float>(g.fog_coord_src); return 1;
     case GL_LIGHT_MODEL_AMBIENT:       return put(g.light_model_amb, 4);
@@ -2917,7 +2920,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
     case GL_TEXTURE_DEPTH: *params = static_cast<GLint>(d); break;
-    case GL_TEXTURE_INTERNAL_FORMAT: *params = static_cast<GLint>(generic_compressed(ifmt) ? base : ifmt); break;
+    case GL_TEXTURE_INTERNAL_FORMAT: *params = static_cast<GLint>(generic_compressed(ifmt) ? stored_format(ifmt) : ifmt); break;
     case GL_TEXTURE_BORDER: *params = 0; break;
     case GL_TEXTURE_COMPRESSED: *params = ci ? GL_TRUE : GL_FALSE; break;
     case GL_TEXTURE_COMPRESSED_IMAGE_SIZE:
@@ -4343,7 +4346,10 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
     const int32_t s[4] = {x, fb_h - y, x + width, fb_h - (y + height)};
     const uint32_t clip[4] = {0u, 0u, lw, lh};
-    glsl_blit(t.pipe_handle, l, src, 0u, d, s, clip, mask, false, layer);
+    // Colour copies keep the stored values
+    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_fmt(t.pipe_fmt);
+    const abi::PipeFmt sf = depth ? abi::PipeFmt::kNone : g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt;
+    glsl_blit(t.pipe_handle, l, src, 0u, d, s, clip, mask, false, layer, 0u, df, sf);
     g.state_dirty = true;
     tex_changed(t);
 }
@@ -5720,13 +5726,16 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
         static_cast<uint32_t>(height) <= th - static_cast<uint32_t>(yoffset)) {
         const uint32_t col_bo = fb_read_color(g);
         if (!col_bo) return set_err(GL_INVALID_OPERATION);
-        if (tex_pipe_primary(*tp) || (tp->pipe_handle && fmt_is_float(tp->pipe_fmt))) {
+        // The fixed-function copy takes plain surfaces only
+        const bool typed = tp->pipe_fmt != kColorFmt || (g.read_fbo && g.rfb.color_fmt != kColorFmt);
+        if (tex_pipe_primary(*tp) || (tp->pipe_handle && typed)) {
             if (tp->pipe_stale) tex_pipe_refresh(*tp);
             // Bottom-up GL rows of the read buffer to the texture's bottom-up rows
             const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
             const int32_t s[4] = {x, static_cast<int32_t>(fb_h) - y, x + width, static_cast<int32_t>(fb_h) - (y + height)};
             const uint32_t clip[4] = {0u, 0u, tw, th};
-            glsl_blit(tp->pipe_handle, 0u, col_bo, 0u, d, s, clip, abi::kPipeBlitColor, false);
+            glsl_blit(tp->pipe_handle, 0u, col_bo, 0u, d, s, clip, abi::kPipeBlitColor, false, 0u, 0u, raw_fmt(tp->pipe_fmt),
+                      g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt);
             tp->pipe_defined |= 1u;
             tp->gem_stale = true;
             if (tp->auto_mips) tex_gen_mips(*tp);
@@ -5900,7 +5909,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const GLenum base = g.read_fbo ? g.rfb.color_base : GL_RGBA;
     // 8-bit RGB(A)/BGR(A) without pixel transfer operations takes the bytes as they are
     const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
-    const bool ident = zf == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) && px_plain();
+    const bool ident = raw_fmt(zf) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) && px_plain();
     const bool fast = ident && (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR);
     const bool fast_bgr = format == GL_BGRA || format == GL_BGR;
     // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched

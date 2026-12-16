@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/util/sw_fmt.h"
 #include "core/vec.h"
 
 uint32_t max_tex_size();
@@ -14,12 +15,12 @@ namespace glint {
 
 namespace {
 
-// Zeroed render target; float colour and depth are stored as single-level pipe textures
+// Zeroed render target; float and sRGB formats are stored as single-level pipe textures
 uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     r.width = w, r.height = h;
-    if (fmt_words(fmt) > 1u) {
+    if (fmt_words(fmt) > 1u || fmt == kSrgbFmt) {
         r.flags = abi::kGemFlagTexture, r.fmt = static_cast<uint32_t>(fmt), r.levels = r.depth = 1u;
         r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     } else {
@@ -396,7 +397,8 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
         if (draw && c.type == GL_TEXTURE)
             if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
         v.colors[i] = h, v.bases[i] = im.base;
-        v.any_float |= h && fmt_is_float(im.fmt);
+        v.fmts[i] = im.fmt;
+        v.any_float |= h && fmt_is_float(im.fmt), v.any_srgb |= h && im.fmt == kSrgbFmt;
         if (h) v.ncolors = i + 1u;
         if (!v.color) v.color = h, v.color_base = im.base, v.color_fmt = im.fmt;
     }
@@ -800,7 +802,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
         *params = static_cast<GLint>(depth == 32 || fmt_is_float(cfmt) ? GL_FLOAT : base != GL_NONE || depth ? GL_UNSIGNED_NORMALIZED
                                                                                      : GL_UNSIGNED_INT);
         return;
-    case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: *params = static_cast<GLint>(GL_LINEAR); return;
+    case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: *params = static_cast<GLint>(cfmt == kSrgbFmt ? GL_SRGB : GL_LINEAR); return;
     default: return set_err(GL_INVALID_ENUM);
     }
 }
@@ -957,12 +959,17 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     if (g.scissor_en) clip[0] = g.sc_x, clip[1] = g.sc_y, clip[2] = g.sc_w, clip[3] = g.sc_h;
     if (!clip[2] || !clip[3]) return;
     // Colour goes to every draw buffer (GL 3.0 section 4.3.3)
+    // sRGB buffers decode and encode while GL_FRAMEBUFFER_SRGB is on, else their stored values are blitted
+    const bool conv = misc_cap_on<GL_FRAMEBUFFER_SRGB>();
+    auto view = [&](abi::PipeFmt f) { return conv ? f : raw_fmt(f); };
+    const abi::PipeFmt sf = view(g.read_fbo ? g.rfb.color_fmt : kColorFmt);
     const uint32_t rc = fb_read_color(g);
     uint32_t dcs[kMaxDrawBuffers] = {};
     const uint32_t nd = g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, dcs);
     for (uint32_t i = 0; (mask & GL_COLOR_BUFFER_BIT) && rc && i < nd; ++i)
         if (const uint32_t dc = g.bound_fbo ? g.dfb.colors[i] : dcs[i])
-            glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR);
+            glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR, 0u, 0u,
+                      view(g.bound_fbo ? g.dfb.fmts[i] : kColorFmt), sf);
     uint32_t zmask = (zd ? abi::kPipeBlitDepth : 0u) | (zst && r24 ? abi::kPipeBlitStencil : 0u);
     // Whole texels copy fastest where the destination lacks the other aspect
     if (zd && r24 && !active_has_stencil(g)) zmask |= abi::kPipeBlitStencil;
@@ -1100,12 +1107,15 @@ void tex_gen_mips_cpu(GlTexture& t) {
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) < top ? static_cast<uint32_t>(t.max_level) : top;
     if (base >= q) return;
     const PlainTransfer plain;
-    gpu::Vec<float> src, dst;
+    const bool srgb = color_fmt(t.ifmt) == kSrgbFmt; // averages in linear space
+    gpu::Vec<float> src, dst, enc;
     if (!src.resize(size_t{w} * h * d * 4u)) return set_err(GL_OUT_OF_MEMORY);
     const size_t row = size_t{w} * 16u;
     for (uint32_t z = 0; z < d; ++z)
         read_tex_slice(g, t, base, z, w, h, GL_RGBA, GL_FLOAT, reinterpret_cast<uint8_t*>(src.data() + size_t{z} * w * h * 4u),
                        row, 16u, 0u);
+    for (size_t i = 0; srgb && i < src.size(); ++i)
+        if (i % 4u != 3u) src[i] = gpu::sw::srgb_decode(src[i]);
     for (uint32_t l = base + 1u; l <= q; ++l) {
         const uint32_t dw = w > 1u ? w / 2u : 1u, dh = h > 1u ? h / 2u : 1u, dd = d > 1u ? d / 2u : 1u;
         if (!dst.resize(size_t{dw} * dh * dd * 4u)) return set_err(GL_OUT_OF_MEMORY);
@@ -1124,7 +1134,10 @@ void tex_gen_mips_cpu(GlTexture& t) {
                     float* o = dst.data() + ((size_t{z} * dh + y) * dw + x) * 4u;
                     for (int c = 0; c < 4; ++c) o[c] = acc[c] * inv;
                 }
-        glsl_tex_image(t, l, 0, 0, dw, dh, dw, GL_RGBA, GL_FLOAT, dst.data(), true, false, 0, dd);
+        if (srgb && !enc.copy_from(dst)) return set_err(GL_OUT_OF_MEMORY);
+        for (size_t i = 0; srgb && i < enc.size(); ++i)
+            if (i % 4u != 3u) enc[i] = gpu::sw::srgb_encode(enc[i]);
+        glsl_tex_image(t, l, 0, 0, dw, dh, dw, GL_RGBA, GL_FLOAT, srgb ? enc.data() : dst.data(), true, false, 0, dd);
         if (!src.copy_from(dst)) return set_err(GL_OUT_OF_MEMORY);
         w = dw, h = dh, d = dd;
     }

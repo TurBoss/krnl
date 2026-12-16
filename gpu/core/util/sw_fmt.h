@@ -241,10 +241,11 @@ inline float srgb8(uint32_t v) {
     }
     return t[v & 0xff];
 }
-inline uint32_t srgb_encode8(float c) {
-    if (!(c > 0.0031308f)) return unorm(c * 12.92f, 255);
-    return unorm(1.055f * fmath::pow(c < 1.0f ? c : 1.0f, 1.0f / 2.4f) - 0.055f, 255);
+inline float srgb_encode(float c) {
+    if (!(c > 0.0031308f)) return c * 12.92f;
+    return 1.055f * fmath::pow(c < 1.0f ? c : 1.0f, 1.0f / 2.4f) - 0.055f;
 }
+inline uint32_t srgb_encode8(float c) { return unorm(srgb_encode(c), 255); }
 
 template <> struct Px<PipeFmt::kR8G8B8A8Srgb> {
     static constexpr uint32_t kBytes = 4;

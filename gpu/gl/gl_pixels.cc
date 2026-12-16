@@ -343,6 +343,16 @@ bool generic_compressed(GLenum f) {
     }
 }
 
+GLenum stored_format(GLenum f) {
+    switch (f) {
+    case GL_COMPRESSED_SRGB: return GL_SRGB;
+    case GL_COMPRESSED_SRGB_ALPHA: return GL_SRGB_ALPHA;
+    case GL_COMPRESSED_SLUMINANCE: return GL_SLUMINANCE;
+    case GL_COMPRESSED_SLUMINANCE_ALPHA: return GL_SLUMINANCE_ALPHA;
+    default: return base_internal_format(static_cast<GLint>(f));
+    }
+}
+
 // Base internal format of a texture internalformat (GL 2.1 tables 3.15 - 3.17), GL_NONE if unknown.
 GLenum base_internal_format(GLint f) {
     switch (f) {
@@ -356,8 +366,10 @@ GLenum base_internal_format(GLint f) {
     case 3: case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: case GL_RGB8: case GL_RGB10:
     case GL_RGB12: case GL_RGB16: case GL_SRGB: case GL_SRGB8: case GL_COMPRESSED_RGB: case GL_COMPRESSED_SRGB:
         return GL_RGB;
-    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: return ctx().glsl ? GL_RGB : GL_NONE;
+    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: return ctx().glsl ? GL_RGB : GL_NONE;
     case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
         return ctx().glsl ? GL_RGBA : GL_NONE;
     case 4: case GL_RGBA: case GL_RGBA2: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2:
     case GL_RGBA12: case GL_RGBA16: case GL_SRGB_ALPHA: case GL_SRGB8_ALPHA8: case GL_COMPRESSED_RGBA:
@@ -419,7 +431,18 @@ bool px_plain() {
     return ident;
 }
 
+bool srgb_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatSrgb); }
+
 abi::PipeFmt color_fmt(GLenum ifmt) {
+    switch (ifmt) {
+    case GL_SRGB: case GL_SRGB8: case GL_SRGB_ALPHA: case GL_SRGB8_ALPHA8: case GL_SLUMINANCE: case GL_SLUMINANCE8:
+    case GL_SLUMINANCE_ALPHA: case GL_SLUMINANCE8_ALPHA8: case GL_COMPRESSED_SRGB: case GL_COMPRESSED_SRGB_ALPHA:
+    case GL_COMPRESSED_SLUMINANCE: case GL_COMPRESSED_SLUMINANCE_ALPHA: case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
+        return srgb_ok() ? kSrgbFmt : kColorFmt;
+    default: break;
+    }
     if (!color_float()) return kColorFmt;
     switch (ifmt) {
     case GL_RGBA16F: case GL_RGB16F: case GL_ALPHA16F_ARB: case GL_INTENSITY16F_ARB: case GL_LUMINANCE16F_ARB:

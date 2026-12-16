@@ -236,6 +236,12 @@ struct SetBind {
     uint32_t dyn = 0, ndyn = 0; // range in Exec::dyn
 };
 
+// View format for the pipe, kNone where the view has the image's own; swapchain surfaces are B8G8R8A8 unorm
+uint32_t view_fmt(const ImageView& v) {
+    return (v.format == v.image->format && !v.image->swapchain) || !(v.range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+               ? 0u : static_cast<uint32_t>(format_info(v.format).pipe);
+}
+
 struct Exec {
     VkDevice_T& d;
     explicit Exec(VkDevice_T& dev) : d(dev) {}
@@ -264,7 +270,7 @@ struct Exec {
     // --- render targets and clears ---
     void targets(uint32_t ncolor, const ImageView* const* color, const ImageView* zs, uint32_t layer_add = 0) {
         Vec<uint32_t> t;
-        t.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(5 + 3 * ncolor)));
+        t.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(5 + 4 * ncolor)));
         t.push(ncolor);
         t.push(zs ? zs->image->gem : abi::kPipeNone);
         t.push(zs ? zs->range.baseMipLevel : 0);
@@ -274,6 +280,7 @@ struct Exec {
             t.push(color[i]->range.baseMipLevel);
             t.push(color[i]->range.baseArrayLayer + layer_add);
         }
+        for (uint32_t i = 0; i < ncolor; ++i) t.push(view_fmt(*color[i]));
         cs_words(d, t.data(), t.size());
     }
 
@@ -368,13 +375,13 @@ struct Exec {
 
     void blit_views(const ImageView* s, const ImageView* t) {
         const uint32_t x1 = area.offset.x + area.extent.width, y1 = area.offset.y + area.extent.height;
-        const uint32_t b[21] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, 21), t->image->gem, t->range.baseMipLevel,
+        const uint32_t b[23] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, 23), t->image->gem, t->range.baseMipLevel,
                                 t->range.baseArrayLayer, s->image->gem, s->range.baseMipLevel, s->range.baseArrayLayer,
                                 static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y), x1, y1,
                                 static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y), x1, y1,
                                 static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
                                 area.extent.width, area.extent.height, abi::kPipeBlitColor,
-                                static_cast<uint32_t>(abi::PipeFilter::kNearest)};
+                                static_cast<uint32_t>(abi::PipeFilter::kNearest), view_fmt(*t), view_fmt(*s)};
         emit(b);
     }
 
@@ -598,7 +605,7 @@ struct Exec {
             else if (t.sampler_set != gpu::shader::kNoBinding)
                 if (const Descriptor* sd = find_desc(t.sampler_set, t.sampler_binding, t.sampler_index, nullptr, nullptr)) s = sd->sampler;
             uint32_t h = abi::kPipeNone, target = static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz = 0, base = 0, maxl = 0;
-            uint32_t first = 0, layers = 0;
+            uint32_t first = 0, layers = 0, fmt = 0;
             swz = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | uint32_t{abi::kPipeSwzA} << 24;
             if (t.kind == gpu::shader::TexKind::kTexelBuffer) {
                 // texel buffers are read as a 1D texture copy of the view's range
@@ -607,7 +614,7 @@ struct Exec {
                 if (!h) h = abi::kPipeNone;
             } else if (v && v->image->gem && !v->image->swapchain) {
                 const abi::PipeTexTarget vt = view_target(v->type);
-                h = v->image->gem, target = static_cast<uint32_t>(vt);
+                h = v->image->gem, target = static_cast<uint32_t>(vt), fmt = view_fmt(*v);
                 swz = v->swz[0] | v->swz[1] << 8 | v->swz[2] << 16 | uint32_t{v->swz[3]} << 24;
                 base = v->range.baseMipLevel, maxl = base + v->range.levelCount - 1u;
                 if (vt != abi::PipeTexTarget::k3D) first = v->range.baseArrayLayer, layers = v->range.layerCount;
@@ -621,8 +628,8 @@ struct Exec {
                         target = static_cast<uint32_t>(abi::PipeTexTarget::k2DArray);
                 }
             }
-            const uint32_t tw[10] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 10), stage, t.unit, h, target, swz, base, maxl,
-                                     first, layers};
+            const uint32_t tw[11] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 11), stage, t.unit, h, target, swz, base, maxl,
+                                     first, layers, fmt};
             emit(tw);
             VkSamplerCreateInfo sc{};
             if (s) sc = s->ci;

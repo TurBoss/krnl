@@ -236,7 +236,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeBindShaders    = 0x0202, // [hdr, vs_id, fs_id]
     kPipeSetTargets     = 0x0203, // [hdr, ncolor (0..8), zs_handle (kPipeNone), zs_level, zs_layer,
                                   //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice;
-                                  //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i
+                                  //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i;
+                                  //  optional view format * ncolor (PipeFmt, kNone: the image's)
     kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
     kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]
     kPipeSetBlend       = 0x0206, // [hdr, rt, enable, src_rgb, dst_rgb, eq_rgb, src_a, dst_a, eq_a, color_mask]
@@ -251,7 +252,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetConstants   = 0x020E, // [hdr, stage, binding, nbytes, data...] (inline, replaces the binding)
     kPipeBindConstBuffer= 0x020F, // [hdr, stage, binding, handle (kPipeNone), offset, size]
     kPipeSetTexture     = 0x0210, // [hdr, stage, unit, handle (kPipeNone), target, swizzle (4 x u8), base_level, max_level,
-                                  //  optional first_layer, layers (0 = to the end)]: target and range form a view
+                                  //  optional first_layer, layers (0 = to the end), view format (kNone: the image's)]:
+                                  //  target, range and format form a view
     kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
                                   //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32), optional kPipeSampler*]
     kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
@@ -268,7 +270,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeShaderCreateBo = 0x0219, // [hdr, id, handle, offset, nbytes] wire module read from a buffer (large modules)
     kPipeBlitRegion     = 0x021A, // [hdr, dst_handle, dst_level, dst_layer, src_handle, src_level, src_layer, dx0, dy0,
                                   //  dx1, dy1, sx0, sy0, sx1, sy1 (i32, reversed edges mirror), clip x, y, w, h,
-                                  //  mask (kPipeBlit*), filter] glBlitFramebuffer semantics, see pipe::Blit
+                                  //  mask (kPipeBlit*), filter, optional dst and src view format (kNone: the image's)]
+                                  //  glBlitFramebuffer semantics, see pipe::Blit
     kPipeSetLogicOp     = 0x021B, // [hdr, enable, op (PipeLogicOp)] replaces blending on normalized/integer targets
     kPipeSetStipple     = 0x021C, // [hdr, line_factor (1..256), line_pattern (16 bits, bit 0 first), poly rows (32):
                                   //  row 0 at window y % 32 == 0 in the kPipeRsFragCoordLowerLeft orientation,
@@ -392,6 +395,8 @@ constexpr uint32_t kPipeFeatIndepBlend   = 1u << 14; // per render target blend 
 constexpr uint32_t kPipeFeatDepthClamp   = 1u << 15;
 constexpr uint32_t kPipeFeatShadow       = 1u << 16; // depth compare sampling
 constexpr uint32_t kPipeFeatDepthFloat   = 1u << 24; // kZ32Float and kZ32FloatS8X24Uint
+constexpr uint32_t kPipeFeatSrgb         = 1u << 25; // sRGB formats filter, blend and render in linear space
+constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized and integer formats sample and render
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -426,6 +431,7 @@ enum class PipeFmt : uint32_t {
     kR8Snorm, kR8G8Snorm, kR8Uint, kR8Sint, kR8G8Uint, kR8G8Sint, kR16Uint, kR16Sint, kR16G16Uint, kR16G16B16A16Uint,
     kR8G8B8A8Srgb, kB8G8R8A8Srgb,
     kZ32FloatS8X24Uint, // 8 bytes: the depth, then the stencil in the low byte of the second word
+    kBc1Srgb, kBc2Srgb, kBc3Srgb,
     kCount
 };
 

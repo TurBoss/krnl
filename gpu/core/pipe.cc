@@ -29,6 +29,7 @@ constexpr FmtInfo kFmt[] = {
     {2, 1, kUint, false, false},  {2, 1, kSint, false, false},  {4, 2, kUint, false, false},   // R16u, R16i, RG16u
     {8, 4, kUint, false, false},  {4, 4, kUnorm, false, false, true},                         // RGBA16u, RGBA8 sRGB
     {4, 4, kUnorm, false, true, true},  {8, 2, kDepth, false, false},                          // BGRA8 sRGB, Z32F S8X24
+    {8, 4, kUnorm, true, false, true}, {16, 4, kUnorm, true, false, true}, {16, 4, kUnorm, true, false, true}, // BC1-3 sRGB
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -44,6 +45,12 @@ bool fmt_is_texture(PipeFmt f) {
     // vertex-only: three-component and scaled formats
     const FmtInfo& i = fmt_info(f);
     return i.comps != 3 && i.kind != kUscaled && i.kind != kSscaled;
+}
+
+bool fmt_view_ok(PipeFmt image, PipeFmt view) {
+    const FmtInfo &i = fmt_info(image), &v = fmt_info(view);
+    return image == view || (i.bytes && i.bytes == v.bytes && i.compressed == v.compressed && i.kind != kDepth && v.kind != kDepth &&
+                             fmt_is_texture(view));
 }
 
 bool fmt_has_stencil(PipeFmt f) { return f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ32FloatS8X24Uint; }

@@ -22,7 +22,7 @@ enum : uint16_t {
     kR8G8B8A8Uscaled = 245, kR16G16Sscaled = 246, kB5G6R5Unorm = 256, kB5G5R5A1Unorm = 258, kB4G4R4A4Unorm = 260,
     kR8G8Unorm = 262, kR8G8Snorm = 263, kR8G8Sint = 264, kR8G8Uint = 265, kR16Unorm = 266, kR16Sint = 268,
     kR16Uint = 269, kR16Float = 270, kR8Unorm = 320, kR8Snorm = 321, kR8Sint = 322, kR8Uint = 323,
-    kBc1Unorm = 390, kBc2Unorm = 391, kBc3Unorm = 392, kNoFmt = 0xffff,
+    kBc1Unorm = 390, kBc2Unorm = 391, kBc3Unorm = 392, kBc1Srgb = 395, kBc2Srgb = 396, kBc3Srgb = 397, kNoFmt = 0xffff,
 };
 
 // Per PipeFmt: sampled / render format, vertex fetch format; render and filter support from Mesa isl_format.c
@@ -88,6 +88,9 @@ constexpr FmtMap kMap[] = {
     {kR8G8B8A8Srgb, kNoFmt, true, true},                    // kR8G8B8A8Srgb
     {kB8G8R8A8Srgb, kNoFmt, true, true},                    // kB8G8R8A8Srgb
     {kR32FloatX8X24Typeless, kNoFmt, false, true},          // kZ32FloatS8X24Uint (sampled depth)
+    {kBc1Srgb, kNoFmt, false, true},                        // kBc1Srgb
+    {kBc2Srgb, kNoFmt, false, true},                        // kBc2Srgb
+    {kBc3Srgb, kNoFmt, false, true},                        // kBc3Srgb
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 

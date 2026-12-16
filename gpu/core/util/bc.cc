@@ -224,6 +224,7 @@ void encode_alpha(const uint8_t rgba[64], uint8_t* o) {
 } // namespace
 
 void decode(abi::PipeFmt f, const uint8_t* b, uint8_t rgba[64]) {
+    f = linear_fmt(f);
     const bool bc1 = f == abi::PipeFmt::kBc1Unorm;
     const uint8_t* c = bc1 ? b : b + 8;
     const uint32_t c0 = rd16(c), c1 = rd16(c + 2), sel = rd16(c + 4) | rd16(c + 6) << 16;
@@ -243,6 +244,7 @@ void decode(abi::PipeFmt f, const uint8_t* b, uint8_t rgba[64]) {
 }
 
 void encode(abi::PipeFmt f, const uint8_t rgba[64], bool punch, uint8_t* o) {
+    f = linear_fmt(f);
     uint32_t opaque = 0xffff;
     if (f == abi::PipeFmt::kBc1Unorm) {
         for (uint32_t i = 0; i < 16 && punch; ++i)

@@ -1711,6 +1711,10 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT        0x83F1u
 #define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT        0x83F2u
 #define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT        0x83F3u
+#define GL_COMPRESSED_SRGB_S3TC_DXT1_EXT        0x8C4Cu
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT  0x8C4Du
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT  0x8C4Eu
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT  0x8C4Fu
 #define GL_CLAMP_TO_BORDER                      0x812Du
 #define GL_TRANSPOSE_MODELVIEW_MATRIX           0x84E3u
 #define GL_TRANSPOSE_PROJECTION_MATRIX          0x84E4u
@@ -1756,6 +1760,9 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_COPY_READ_BUFFER                     0x8F36u
 #define GL_COPY_WRITE_BUFFER                    0x8F37u
 #define GL_DEPTH_CLAMP                          0x864Fu
+// GL_ARB_framebuffer_sRGB, GL_EXT_framebuffer_sRGB
+#define GL_FRAMEBUFFER_SRGB                     0x8DB9u
+#define GL_FRAMEBUFFER_SRGB_CAPABLE_EXT         0x8DBAu
 #define GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION 0x8E4Cu
 #define GL_FIRST_VERTEX_CONVENTION              0x8E4Du
 #define GL_LAST_VERTEX_CONVENTION               0x8E4Eu
