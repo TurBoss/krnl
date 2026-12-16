@@ -1022,7 +1022,12 @@ $(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/pci_client.h hwmon/cpu/am
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
 
-USB_CORE_OBJS := $(USB_HCD_OBJS) $(USER_DIR)/usb_hid.o
+HID_CORE_HDRS := hid/core/hid_report.h hid/core/hid_input.h hid/drivers/hid_drv.h user/common/vec.h include/usr/usr.h include/abi/input.h
+USB_CORE_OBJS := $(USB_HCD_OBJS) $(USER_DIR)/usb_hid.o $(USER_DIR)/hid_report.o $(USER_DIR)/hid_input.o
+
+$(USER_DIR)/hid_report.o $(USER_DIR)/hid_input.o: $(USER_DIR)/%.o: hid/core/%.cc $(HID_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
 HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
@@ -1031,11 +1036,11 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_virtio.o \
 	$(USB_CORE_OBJS)
 
-$(USER_DIR)/usb_core.o: usb/core/usb_core.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/usb_core.o: usb/core/usb_core.cc usb/core/usb.h user/common/vec.h include/abi/pci.h include/abi/endian.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
-$(USER_DIR)/usb_hid.o: usb/core/usb_hid.cc usb/core/usb_hid.h usb/core/usb.h hid/drivers/hid_drv.h include/abi/input.h
+$(USER_DIR)/usb_hid.o: usb/core/usb_hid.cc usb/core/usb_hid.h usb/core/usb.h user/common/mem.h $(HID_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -Ihid -c $< -o $@
 

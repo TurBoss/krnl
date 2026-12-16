@@ -850,6 +850,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kRel)) {
                         if (evs[i].code == 0) mx += evs[i].value;
                         else if (evs[i].code == 1) my += evs[i].value;
+                    } else if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kAbs)) {
+                        const int64_t at = evs[i].value;
+                        if (evs[i].code == 0) mx = static_cast<int32_t>(at * static_cast<int32_t>(width) / 65536);
+                        else if (evs[i].code == 1) my = static_cast<int32_t>(at * static_cast<int32_t>(height) / 65536);
                     }
                 }
                 if (mx < 0) mx = 0;

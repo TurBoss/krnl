@@ -1,18 +1,25 @@
-// Generic USB HID boot-protocol keyboard and mouse class driver
+// USB HID class driver: keyboards, mice, tablets, touch screens and pens
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/usb_hid.h"
+#include "common/mem.h"
+#include "core/hid_input.h"
 
 namespace usb {
 namespace {
 
+struct HidIface {
+    UsbHidEndpoint ep{};
+    hid::Input input{};
+    usr::Vec<uint8_t> report{}; // packets of the report being received
+    HidIface* next = nullptr;
+};
+
 struct UsbHidDev {
     hid::HidDev base;
     UsbBus      bus;
-    uint8_t     prev_keys[6]{};
-    uint8_t     prev_mods = 0;
-    uint8_t     prev_btns = 0;
+    HidIface*   ifaces = nullptr;
     hid::HidDev* ps2_fb = nullptr;
     abi::PciDevInfo pci{};
     uint32_t    pid = 0;
@@ -22,74 +29,44 @@ struct UsbHidDev {
 
 UsbHidDev g_usb_hid{};
 
-uint16_t usb_usage_to_set1(uint8_t usage) {
-    // Letters A-Z (0x04..0x1D) -> PS/2 Set-1 scancodes
-    static constexpr uint8_t kAlpha[26] = {
-        30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,31,20,22,47,17,45,21,44
-    };
-    if (usage >= 0x04u && usage <= 0x1Du) return kAlpha[usage - 0x04u];
-    if (usage >= 0x1Eu && usage <= 0x27u) return static_cast<uint16_t>(2u + (usage - 0x1Eu)); // 1..0
-    if (usage >= 0x3Au && usage <= 0x43u) return static_cast<uint16_t>(59u + (usage - 0x3Au)); // F1..F10
-    switch (usage) {
-        case 0x28u: return 28u; // Return
-        case 0x29u: return 1u;  // Escape
-        case 0x2Au: return 14u; // Backspace
-        case 0x2Bu: return 15u; // Tab
-        case 0x2Cu: return 57u; // Space
-        case 0x2Du: return 12u; // -
-        case 0x2Eu: return 13u; // =
-        case 0x2Fu: return 26u; // [
-        case 0x30u: return 27u; // ]
-        case 0x31u: return 43u; // backslash
-        case 0x33u: return 39u; // ;
-        case 0x34u: return 40u; // '
-        case 0x35u: return 41u; // `
-        case 0x36u: return 51u; // ,
-        case 0x37u: return 52u; // .
-        case 0x38u: return 53u; // /
-        case 0x44u: return 87u; // F11
-        case 0x45u: return 88u; // F12
-        case 0x49u: return 82u; // Insert
-        case 0x4Au: return 71u; // Home
-        case 0x4Bu: return 73u; // PageUp
-        case 0x4Cu: return 83u; // Delete
-        case 0x4Du: return 79u; // End
-        case 0x4Eu: return 81u; // PageDown
-        case 0x4Fu: return 77u; // Right
-        case 0x50u: return 75u; // Left
-        case 0x51u: return 80u; // Down
-        case 0x52u: return 72u; // Up
-        default:    return usage;
-    }
+// Boot protocol reports (HID 1.11 appendix B), for devices without a usable descriptor of their own
+constexpr uint8_t kBootKeyboard[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08,
+    0x81, 0x02, 0x75, 0x08, 0x95, 0x01, 0x81, 0x01, 0x95, 0x06, 0x26, 0xFF, 0x00, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x81, 0x00, 0xC0,
+};
+constexpr uint8_t kBootMouse[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03,
+    0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08,
+    0x95, 0x02, 0x81, 0x06, 0xC0,
+};
+
+int32_t request(UsbHcd* hcd, const UsbHidEndpoint& ep, uint8_t type, uint8_t req, uint16_t value, void* data = nullptr, uint16_t len = 0) {
+    return hcd->control_xfer(hcd, ep.dev_addr, ep.speed, ep.ep0_max_pkt, make_setup(type, req, value, ep.iface_num, len), data, len);
 }
 
-uint8_t usb_hid_to_ascii(uint8_t usage, bool shift) {
-    if (usage >= 0x04u && usage <= 0x1Du) {
-        return static_cast<uint8_t>((shift ? 'A' : 'a') + (usage - 0x04u));
-    }
-    static constexpr char kNum[]  = "1234567890";
-    static constexpr char kNumS[] = "!@#$%^&*()";
-    if (usage >= 0x1Eu && usage <= 0x27u) {
-        return static_cast<uint8_t>((shift ? kNumS : kNum)[usage - 0x1Eu]);
-    }
-    switch (usage) {
-        case 0x28u: return '\n';
-        case 0x29u: return 0x1Bu; // Esc
-        case 0x2Au: return '\b';
-        case 0x2Bu: return '\t';
-        case 0x2Cu: return ' ';
-        case 0x2Du: return shift ? '_' : '-';
-        case 0x2Eu: return shift ? '+' : '=';
-        case 0x2Fu: return shift ? '{' : '[';
-        case 0x30u: return shift ? '}' : ']';
-        case 0x31u: return shift ? '|' : '\\';
-        case 0x33u: return shift ? ':' : ';';
-        case 0x34u: return shift ? '"' : '\'';
-        case 0x35u: return shift ? '~' : '`';
-        case 0x36u: return shift ? '<' : ',';
-        case 0x37u: return shift ? '>' : '.';
-        case 0x38u: return shift ? '?' : '/';
-        default:    return 0u;
+bool read_descriptor(UsbHcd* hcd, HidIface* h) {
+    const uint16_t len = h->ep.report_desc;
+    usr::Vec<uint8_t> desc;
+    if (!len || !desc.resize(len)) return false;
+    const int32_t n = request(hcd, h->ep, 0x81u, kReqGetDescriptor, kDescHidReport << 8, desc.data(), len);
+    return n == len && h->input.init(desc.data(), len);
+}
+
+bool start_iface(UsbHcd* hcd, HidIface* h) {
+    const uint8_t boot = h->ep.boot;
+    const bool own = read_descriptor(hcd, h);
+    if (!own && !(boot == kProtoKeyboard && h->input.init(kBootKeyboard, sizeof(kBootKeyboard))) &&
+        !(boot == kProtoMouse && h->input.init(kBootMouse, sizeof(kBootMouse)))) return false;
+    // Only boot interfaces have two protocols; reports on changes alone may be refused.
+    if (boot) (void)request(hcd, h->ep, 0x21u, kReqHidSetProtocol, own ? 1u : 0u);
+    (void)request(hcd, h->ep, 0x21u, kReqHidSetIdle, 0u);
+    return true;
+}
+
+void drop_ifaces(UsbHidDev* d) {
+    while (HidIface* h = d->ifaces) {
+        d->ifaces = h->next;
+        usr::destroy(h);
     }
 }
 
@@ -101,12 +78,24 @@ bool start(UsbHidDev* d, abi::IoRing& ring) {
     (void)enumerate_bus(hcd, ring, &d->bus);
     d->bus.hcd = hcd;
     d->ports = usb_connected_ports(hcd);
-    return d->bus.kbd.present || d->bus.mouse.present;
+    HidIface** tail = &d->ifaces;
+    for (const UsbHidEndpoint& ep : d->bus.hid) {
+        auto* h = usr::make<HidIface>();
+        if (!h) break;
+        h->ep = ep;
+        if (!hcd->intr_in || !start_iface(hcd, h)) {
+            usr::destroy(h);
+            continue;
+        }
+        *tail = h;
+        tail = &h->next;
+    }
+    return d->ifaces != nullptr;
 }
 
 // Starts over when a device was plugged in, or when one stopped answering because it was removed or its port was
 // handed to another controller.
-void check_bus(UsbHidDev* d, abi::IoRing& ring) {
+void check_bus(UsbHidDev* d, abi::IoRing& ring, const hid::EventSink& sink) {
     UsbHcd* hcd = d->bus.hcd;
     if (!hcd) {
         if (++d->errors >= 500u) (void)start(d, ring);
@@ -115,10 +104,29 @@ void check_bus(UsbHidDev* d, abi::IoRing& ring) {
         const bool added = (now & ~d->ports) != 0u;
         d->ports &= now;
         if (!added && d->errors < 4u) return;
+        for (HidIface* h = d->ifaces; h; h = h->next) h->input.release(sink);
+        drop_ifaces(d);
         close_controller(hcd);
         (void)start(d, ring);
     }
     if (d->bus.hcd) keep_controller(d->bus.hcd, "hid-srv");
+}
+
+// Takes the packets that have arrived; false if the device does not answer.
+bool poll_iface(UsbHcd* hcd, HidIface* h, const hid::EventSink& sink) {
+    for (uint32_t packets = 0; packets < 64u; ++packets) {
+        const size_t have = h->report.size();
+        if (!h->report.resize(have + h->ep.max_pkt)) return true;
+        const int32_t n = hcd->intr_in(hcd, h->ep.dev_addr, h->ep.speed, h->ep.ep_num, h->ep.max_pkt, &h->ep.toggle,
+                                       h->report.data() + have, h->ep.max_pkt);
+        (void)h->report.resize(n > 0 ? have + static_cast<size_t>(n) : n < 0 ? 0u : have);
+        if (n <= 0) return n == 0;
+        // A long report comes in several packets. A short packet ends it, too.
+        if (n == h->ep.max_pkt && h->report.size() < h->input.map().report_bytes(h->report[0])) continue;
+        h->input.report(h->report.data(), h->report.size(), sink);
+        h->report.clear();
+    }
+    return true;
 }
 
 void usb_hid_poll_hw(hid::HidDev* self, abi::IoRing& ring, const hid::EventSink& sink) {
@@ -127,123 +135,9 @@ void usb_hid_poll_hw(hid::HidDev* self, abi::IoRing& ring, const hid::EventSink&
     if (d->ps2_fb && d->ps2_fb->poll_hw) {
         d->ps2_fb->poll_hw(d->ps2_fb, ring, sink);
     }
-    check_bus(d, ring);
-    UsbHcd* hcd = d->bus.hcd;
-    if (!hcd || !hcd->intr_in) return;
+    check_bus(d, ring, sink);
     bool failed = false;
-
-    // 1. Poll USB Boot Keyboard (8-byte report: [mods, reserved, key0..key5])
-    if (d->bus.kbd.present) {
-        uint8_t rep[8]{};
-        const int32_t n = hcd->intr_in(hcd, d->bus.kbd.dev_addr, d->bus.kbd.speed,
-                                       d->bus.kbd.ep_num, d->bus.kbd.max_pkt,
-                                       &d->bus.kbd.toggle, rep, 8u);
-        failed |= n < 0;
-        if (n >= 8) {
-            const uint8_t mods = rep[0];
-            const bool shift = (mods & 0x22u) != 0u;
-            uint8_t kmods = 0u;
-            if (mods & 0x22u) kmods |= abi::kModShift;
-            if (mods & 0x11u) kmods |= abi::kModCtrl;
-            if (mods & 0x44u) kmods |= abi::kModAlt;
-            // Modifier key press/release transitions (Ctrl, Shift, Alt)
-            static constexpr uint8_t kModBits[6] = {0x01u, 0x02u, 0x04u, 0x10u, 0x20u, 0x40u};
-            static constexpr uint16_t kModSc[6]  = {29u,   42u,   56u,   29u,   54u,   56u};
-            const uint8_t mod_diff = mods ^ d->prev_mods;
-            if (mod_diff != 0u && sink.push_kbd) {
-                for (int m = 0; m < 6; ++m) {
-                    if (mod_diff & kModBits[m]) {
-                        abi::InputEvent iev{};
-                        iev.type  = static_cast<uint16_t>(abi::InputEvType::kKey);
-                        iev.code  = kModSc[m];
-                        iev.value = (mods & kModBits[m]) ? 1 : 0;
-                        iev.mods  = kmods;
-                        sink.push_kbd(sink.ctx, iev);
-                    }
-                }
-            }
-            d->prev_mods = mods;
-            // Key releases (was in prev_keys, no longer in rep[2..7])
-            for (int i = 0; i < 6; ++i) {
-                const uint8_t k = d->prev_keys[i];
-                if (k == 0u) continue;
-                bool still_down = false;
-                for (int j = 0; j < 6; ++j) {
-                    if (rep[2 + j] == k) { still_down = true; break; }
-                }
-                if (!still_down && sink.push_kbd) {
-                    abi::InputEvent iev{};
-                    iev.type  = static_cast<uint16_t>(abi::InputEvType::kKey);
-                    iev.code  = usb_usage_to_set1(k);
-                    iev.value = 0;
-                    iev.ascii = usb_hid_to_ascii(k, shift);
-                    iev.mods  = kmods;
-                    sink.push_kbd(sink.ctx, iev);
-                }
-            }
-            // Key presses (in rep[2..7], was not in prev_keys)
-            for (int i = 0; i < 6; ++i) {
-                const uint8_t k = rep[2 + i];
-                if (k == 0u) continue;
-                bool was_down = false;
-                for (int j = 0; j < 6; ++j) {
-                    if (d->prev_keys[j] == k) { was_down = true; break; }
-                }
-                if (!was_down && sink.push_kbd) {
-                    abi::InputEvent iev{};
-                    iev.type  = static_cast<uint16_t>(abi::InputEvType::kKey);
-                    iev.code  = usb_usage_to_set1(k);
-                    iev.value = 1;
-                    iev.ascii = usb_hid_to_ascii(k, shift);
-                    iev.mods  = kmods;
-                    sink.push_kbd(sink.ctx, iev);
-                }
-            }
-            for (int i = 0; i < 6; ++i) d->prev_keys[i] = rep[2 + i];
-        }
-    }
-
-    // 2. Poll USB Boot Mouse (3..4-byte report: [buttons, dx, dy, (wheel)])
-    if (d->bus.mouse.present) {
-        uint8_t rep[8]{};
-        const uint16_t rlen = (d->bus.mouse.max_pkt <= 8u) ? d->bus.mouse.max_pkt : 8u;
-        const int32_t n = hcd->intr_in(hcd, d->bus.mouse.dev_addr, d->bus.mouse.speed,
-                                       d->bus.mouse.ep_num, d->bus.mouse.max_pkt,
-                                       &d->bus.mouse.toggle, rep, rlen);
-        failed |= n < 0;
-        if (n >= 3) {
-            const uint8_t btns = rep[0] & 0x07u;
-            const int8_t dx = static_cast<int8_t>(rep[1]);
-            const int8_t dy = static_cast<int8_t>(rep[2]);
-            if (sink.push_mouse) {
-                if (dx != 0) {
-                    abi::InputEvent mev{};
-                    mev.type  = static_cast<uint16_t>(abi::InputEvType::kRel);
-                    mev.code  = 0;
-                    mev.value = dx;
-                    sink.push_mouse(sink.ctx, mev);
-                }
-                if (dy != 0) {
-                    abi::InputEvent mev{};
-                    mev.type  = static_cast<uint16_t>(abi::InputEvType::kRel);
-                    mev.code  = 1;
-                    mev.value = dy;
-                    sink.push_mouse(sink.ctx, mev);
-                }
-                for (uint16_t b = 0; b < 3u; ++b) {
-                    const uint8_t mask = static_cast<uint8_t>(1u << b);
-                    if ((btns & mask) != (d->prev_btns & mask)) {
-                        abi::InputEvent bev{};
-                        bev.type  = static_cast<uint16_t>(abi::InputEvType::kBtn);
-                        bev.code  = b;
-                        bev.value = (btns & mask) ? 1 : 0;
-                        sink.push_mouse(sink.ctx, bev);
-                    }
-                }
-            }
-            d->prev_btns = btns;
-        }
-    }
+    for (HidIface* h = d->ifaces; h; h = h->next) failed |= !poll_iface(d->bus.hcd, h, sink);
     d->errors = failed ? d->errors + 1u : 0u;
 }
 
@@ -269,6 +163,7 @@ hid::HidDev* probe_usb_hid_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, 
     d.pci = pinfo;
     d.pid = pid;
     if (!start(&d, ring)) {
+        drop_ifaces(&d);
         close_controller(d.bus.hcd);
         d.bus = UsbBus{};
         return nullptr;
@@ -289,8 +184,10 @@ void usb_hid_info(const hid::HidDev* dev, uint8_t* kbd_addr, uint8_t* mouse_addr
     if (mouse_addr) *mouse_addr = 0;
     if (dev_count) *dev_count = 0;
     if (!dev || dev != &g_usb_hid.base) return;
-    if (kbd_addr) *kbd_addr = g_usb_hid.bus.kbd.present ? g_usb_hid.bus.kbd.dev_addr : 0u;
-    if (mouse_addr) *mouse_addr = g_usb_hid.bus.mouse.present ? g_usb_hid.bus.mouse.dev_addr : 0u;
+    for (const HidIface* h = g_usb_hid.ifaces; h; h = h->next) {
+        if (kbd_addr && !*kbd_addr && h->input.keyboard()) *kbd_addr = h->ep.dev_addr;
+        if (mouse_addr && !*mouse_addr && h->input.pointer()) *mouse_addr = h->ep.dev_addr;
+    }
     if (dev_count) *dev_count = g_usb_hid.bus.dev_count;
 }
 
