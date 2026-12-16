@@ -1068,6 +1068,11 @@ void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt, GL
 
 using namespace glint;
 
+float max_point_size() {
+    const GlContext& g = ctx();
+    return g.glsl && g.pipe_caps.max_point_size ? __builtin_bit_cast(float, g.pipe_caps.max_point_size) : 64.0f;
+}
+
 bool glCreateContext() {
     return glCreateWindowContext(GL_TRUE, 0, 0);
 }
@@ -1165,6 +1170,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.stencil_back_ref = 0u, g.stencil_back_mask = g.stencil_back_writemask = 0xFFu;
     g.clear_z24 = 0x00FFFFFFu;
     g.misc_caps = 1u; // GL_DITHER
+    g.point_fade_thresh = g.point_atten[0] = 1.0f;
     g.grid1_n = g.grid2_n[0] = g.grid2_n[1] = 1u;
     g.grid1_u[1] = g.grid2_u[1] = g.grid2_v[1] = 1.0f;
 
@@ -1252,6 +1258,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
+    g.point_size_max = max_point_size();
     return true;
 }
 
@@ -1924,7 +1931,7 @@ void glPushAttrib(GLbitfield mask) {
     s.poly_offset_fill = g.poly_offset_fill; s.poly_offset_line = g.poly_offset_line;
     s.poly_offset_point = g.poly_offset_point; s.clip_plane_mask = g.clip_plane_mask;
     for (size_t i = 0; i < kMaxGlLights; ++i) s.light_en[i] = g.lights[i].enabled;
-    s.misc_caps = g.misc_caps;
+    s.misc_caps = g.misc_caps, s.point = g;
     s.eval_caps = g.misc_caps, s.grid1_n = g.grid1_n;
     for (int i = 0; i < 2; ++i) {
         s.grid2_n[i] = g.grid2_n[i], s.grid1_u[i] = g.grid1_u[i];
@@ -2005,6 +2012,12 @@ void glPopAttrib() {
             for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].tex_en[k] = s.tex_en[u][k];
         for (size_t u = 0; u < kMaxTexUnits; ++u) g.tex_units[u].gen_en = s.gen_en[u];
         g.misc_caps = s.misc_caps;
+    }
+    if (m & GL_POINT_BIT) {
+        static_cast<GlPointState&>(g) = s.point;
+        bool unit;
+        const uint64_t pm = uint64_t{1} << misc_cap_bit(GL_POINT_SMOOTH, unit) | uint64_t{1} << misc_cap_bit(GL_POINT_SPRITE, unit);
+        g.misc_caps = (g.misc_caps & ~pm) | (s.misc_caps & pm);
     }
     if (m & GL_EVAL_BIT) {
         const uint64_t em = eval_cap_mask();
@@ -2210,10 +2223,17 @@ int get_float_state(GLenum pname, GLfloat* p) {
         return put(&r, 1);
     }
     case GL_POINT_SIZE_RANGE: case GL_ALIASED_POINT_SIZE_RANGE: {
-        const float r[2] = {1.0f, g.glsl && g.pipe_caps.max_point_size ? __builtin_bit_cast(float, g.pipe_caps.max_point_size)
-                                                                       : 64.0f};
+        const float r[2] = {1.0f, max_point_size()};
         return put(r, 2);
     }
+    case GL_POINT_SIZE:                return put(&g.point_size, 1);
+    case GL_POINT_SIZE_MIN:            return put(&g.point_size_min, 1);
+    case GL_POINT_SIZE_MAX:            return put(&g.point_size_max, 1);
+    case GL_POINT_FADE_THRESHOLD_SIZE: return put(&g.point_fade_thresh, 1);
+    case GL_POINT_DISTANCE_ATTENUATION: return put(g.point_atten, 3);
+    case GL_POINT_SPRITE_COORD_ORIGIN:
+        p[0] = static_cast<float>(g.sprite_lower_left ? GL_LOWER_LEFT : GL_UPPER_LEFT);
+        return 1;
     case GL_RED_SCALE:   return put(&g.px_scale[0], 1);
     case GL_GREEN_SCALE: return put(&g.px_scale[1], 1);
     case GL_BLUE_SCALE:  return put(&g.px_scale[2], 1);
@@ -3086,6 +3106,10 @@ void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
         *params = tu.lod_bias;
         return;
     }
+    if (target == GL_POINT_SPRITE && pname == GL_COORD_REPLACE) {
+        *params = ctx().coord_replace >> ctx().active_tex_unit & 1u ? 1.0f : 0.0f;
+        return;
+    }
     if (target != GL_TEXTURE_ENV) { set_err(GL_INVALID_ENUM); return; }
     switch (pname) {
     case GL_TEXTURE_ENV_MODE:  *params = static_cast<float>(tu.env_mode); break;
@@ -3682,7 +3706,15 @@ void glBindTexture(GLenum target, GLuint texture) {
 void glTexEnvi(GLenum target, GLenum pname, GLint param) {
     if (gl_compile([=] { glTexEnvi(target, pname, param); })) return;
     if (target == GL_TEXTURE_FILTER_CONTROL) return glTexEnvf(target, pname, static_cast<float>(param));
-    if (target != GL_TEXTURE_ENV) return;
+    if (target == GL_POINT_SPRITE) {
+        if (pname != GL_COORD_REPLACE) return set_err(GL_INVALID_ENUM);
+        if (param != GL_TRUE && param != GL_FALSE) return set_err(GL_INVALID_VALUE);
+        GlContext& g = ctx();
+        const uint32_t bit = 1u << g.active_tex_unit;
+        g.coord_replace = param ? g.coord_replace | bit : g.coord_replace & ~bit;
+        return;
+    }
+    if (target != GL_TEXTURE_ENV) return set_err(GL_INVALID_ENUM);
     flush_tris();
     GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
     const GLenum e = static_cast<GLenum>(param);
@@ -5062,9 +5094,16 @@ void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const v
 void glPointParameterf(GLenum pname, GLfloat param) {
     if (gl_compile([=] { glPointParameterf(pname, param); })) return;
     GlContext& g = ctx();
-    if (pname == GL_POINT_SIZE_MIN) g.point_size_min = param;
-    else if (pname == GL_POINT_SIZE_MAX) g.point_size_max = param;
-    else if (pname == GL_POINT_FADE_THRESHOLD_SIZE) g.point_fade_thresh = param;
+    if (pname == GL_POINT_SPRITE_COORD_ORIGIN) {
+        if (param != static_cast<float>(GL_LOWER_LEFT) && param != static_cast<float>(GL_UPPER_LEFT)) return set_err(GL_INVALID_VALUE);
+        g.sprite_lower_left = param == static_cast<float>(GL_LOWER_LEFT);
+        return;
+    }
+    float* v = pname == GL_POINT_SIZE_MIN ? &g.point_size_min : pname == GL_POINT_SIZE_MAX ? &g.point_size_max
+             : pname == GL_POINT_FADE_THRESHOLD_SIZE ? &g.point_fade_thresh : nullptr;
+    if (!v) return set_err(GL_INVALID_ENUM);
+    if (param < 0.0f) return set_err(GL_INVALID_VALUE);
+    *v = param;
 }
 
 void glPointParameterfv(GLenum pname, const GLfloat* params) {

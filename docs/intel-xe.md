@@ -295,6 +295,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   6. A `PIPE_CONTROL` post-sync write self-test.
 - **Requests:** the gen12 RCS invalidate and fini breadcrumbs (`gen12_emit_flush_rcs`,
   `gen12_emit_fini_breadcrumb_rcs`).
+- **GT clock** (`gt_set_max_clock`): without a request the GT stays at its 200 MHz boot clock. The driver requests RP0
+  from `RP_STATE_CAP` (0x145998) in `RPNSWREQ` (0xa008) and logs the clock of 0x1381b4.
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
   runs in software.
 
@@ -421,6 +423,13 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Batches** (`render.cc`):
   - Each pipe draw is one batch with the full state, started from the ring by `MI_BATCH_BUFFER_START`
     through the PPGTT.
+  - One ring request stays open for up to 32 batches (`request_batch`). A wait, the other engine, a full request
+    or the end of the command stream (`hw_flush`) submits it (`request_flush`).
+  - Each draw batch starts with a full flush, including the tile cache, and an invalidate.
+- **Ordered uploads:** `pipe_write` puts its data into a batch as `MI_STORE_DATA_IMM` after an end-of-pipe flush, so
+  it lands between the draws before and after it. Writes that are not dword aligned wait for the GPU and use the CPU.
+- **Pixel reads** (`hw_read_rect`): a blitter copy into 1 MiB of system memory, because CPU reads of LMEM are
+  uncached. Reads below 64 texels go through the CPU.
   - Batches are placed in a 16 MiB ring-allocated arena, at most 4 MiB each. A chunk is reused only after
     the request that last used it has completed.
   - Kernels live in a 4 MiB heap that is the instruction base.
@@ -477,7 +486,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Per-draw software fallback** (`pipe_draw_supported`, a new optional gpu-srv hook):
   - vertex formats without a Gen12 equivalent;
   - render target formats that cannot be rendered;
-  - texture units 16 and above.
+  - texture units 32 and above.
 
   Shaders the backend rejects (more than 32 VUE slots) fall back per shader.
 - **Temp arrays:** up to 48 GRFs in total stay in registers, larger arrays live in scratch memory

@@ -256,6 +256,14 @@ else
             "texturing:$PIGLIT_SRC/tests/texturing"
             "fbo:$PIGLIT_SRC/tests/fbo"
         )
+        # Extensions libGL advertises (gpu/gl/gl_ext.cc)
+        for ext in arb_draw_buffers arb_framebuffer_object arb_instanced_arrays arb_map_buffer_range \
+                   arb_occlusion_query arb_point_parameters arb_point_sprite arb_shader_objects \
+                   arb_texture_compression arb_texture_cube_map arb_texture_rectangle arb_vertex_array_object \
+                   arb_vertex_buffer_object ext_draw_instanced ext_framebuffer_blit ext_framebuffer_object \
+                   ext_packed_depth_stencil; do
+            SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
+        done
     fi
     for dentry in "${SUITE_DIRS[@]}"; do
         prefix="${dentry%%:*}"

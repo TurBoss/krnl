@@ -42,6 +42,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_instanced_arrays", kInstancing},
     {"GL_ARB_occlusion_query", kQuery},
     {"GL_ARB_point_parameters", kGlsl},
+    {"GL_ARB_point_sprite", kGlsl},
     {"GL_ARB_shader_objects", kGlsl},
     {"GL_ARB_shading_language_100", kGlsl},
     {"GL_ARB_shadow", kShadow},

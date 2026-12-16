@@ -1368,6 +1368,79 @@ extern "C" int main(int argc, char** argv) {
             glDeleteShader(fs), glDeleteProgram(p);
         }
 
+        if (ext && strstr(ext, "GL_ARB_point_sprite")) {
+            // One 32 pixel point: texture coordinates of a program, then a 2x2 texture of the fixed function
+            auto point = [](int x, int y) {
+                glBegin(GL_POINTS);
+                glTexCoord2f(0.0f, 1.0f), glVertex2f(static_cast<float>(x), static_cast<float>(y));
+                glEnd();
+            };
+            auto at = [](int x, int y, int r, int gr, int b) {
+                uint8_t q[4] = {};
+                glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, q);
+                const bool good = near_rgb(q, r, gr, b, 8);
+                if (!good) printf("[glsuite] point at %d,%d: %u,%u,%u, not %d,%d,%d\n", x, y, q[0], q[1], q[2], r, gr, b);
+                return good;
+            };
+            const char* fs_s = "void main() { gl_FragColor = vec4(gl_TexCoord[0].xyz, 1.0); }\n";
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, fs), glLinkProgram(p);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glPushAttrib(GL_POINT_BIT | GL_TEXTURE_BIT | GL_ENABLE_BIT);
+            glPointSize(32.0f);
+            glUseProgram(p);
+            point(40, 400); // no sprite: the vertex coordinates
+            glEnable(GL_POINT_SPRITE);
+            glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+            point(90, 400);
+            glPointParameteri(GL_POINT_SPRITE_COORD_ORIGIN, GL_LOWER_LEFT);
+            point(140, 400);
+            glBegin(GL_QUADS); // other primitives keep their coordinates
+            for (int i = 0; i < 4; ++i) glTexCoord2f(0.0f, 1.0f), glVertex2f(quad[2 * i] + 174, quad[2 * i + 1] + 384);
+            glEnd();
+            glUseProgram(0);
+            const GLubyte texels[4][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
+            GLuint tex = 0;
+            glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+            glEnable(GL_TEXTURE_2D);
+            glColor3f(1, 1, 1);
+            point(240, 400);
+            glPointParameteri(GL_POINT_SPRITE_COORD_ORIGIN, GL_UPPER_LEFT);
+            point(290, 400);
+            glDisable(GL_TEXTURE_2D);
+            const GLfloat half[3] = {4.0f, 0.0f, 0.0f};
+            glPointParameterfv(GL_POINT_DISTANCE_ATTENUATION, half);
+            point(340, 400); // 32 / sqrt(4)
+            glPointParameterf(GL_POINT_SIZE_MIN, 24.0f);
+            point(390, 400);
+            glPopAttrib();
+            GLfloat size = 0, atten[3] = {};
+            GLint origin = 0, replace = 1;
+            glGetFloatv(GL_POINT_SIZE, &size), glGetFloatv(GL_POINT_DISTANCE_ATTENUATION, atten);
+            glGetIntegerv(GL_POINT_SPRITE_COORD_ORIGIN, &origin);
+            glGetTexEnviv(GL_POINT_SPRITE, GL_COORD_REPLACE, &replace);
+            ok = glGetError() == GL_NO_ERROR && size == 1.0f && atten[0] == 1.0f && origin == GL_UPPER_LEFT && !replace &&
+                 !glIsEnabled(GL_POINT_SPRITE);
+            glPointParameterf(GL_POINT_SIZE_MIN, -1.0f);
+            ok = ok && glGetError() == GL_INVALID_VALUE;
+            glPointParameterf(GL_TEXTURE_2D, 1.0f);
+            ok = ok && glGetError() == GL_INVALID_ENUM;
+            ok = at(48, 408, 0, 255, 0) && ok;
+            ok = at(98, 408, 195, 60, 0) && ok; // 8.5 pixels right of and above the centre
+            ok = at(148, 408, 195, 195, 0) && ok;
+            ok = at(190, 400, 0, 255, 0) && ok;
+            ok = at(232, 392, 255, 0, 0) && at(248, 392, 0, 255, 0) && at(232, 408, 0, 0, 255) && ok;
+            ok = at(282, 408, 255, 0, 0) && at(298, 408, 0, 255, 0) && at(282, 392, 0, 0, 255) && ok;
+            ok = at(346, 400, 255, 255, 255) && at(350, 400, 0, 0, 0) && ok;
+            ok = at(399, 400, 255, 255, 255) && at(404, 400, 0, 0, 0) && ok;
+            check("point_sprites", ok);
+            glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
+        }
+
         if (ext && strstr(ext, "GL_ARB_instanced_arrays") && strstr(ext, "GL_ARB_draw_instanced")) {
             // Six instances side by side: the colour array advances every second one, gl_InstanceIDARB places them
             const char* vs_s = "#version 120\n#extension GL_ARB_draw_instanced : enable\n"

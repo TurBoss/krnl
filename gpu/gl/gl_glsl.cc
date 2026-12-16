@@ -38,8 +38,9 @@ struct BuiltinRef {
     uint16_t kind, index;
 };
 
-struct AlphaFs {
-    uint32_t af, id;
+// Fragment shader with lowered state: alpha function code and replaced texture coordinate sets
+struct FsVariant {
+    uint32_t af, coords, id;
 };
 
 struct ProgObj {
@@ -56,7 +57,7 @@ struct ProgObj {
     Vec<BuiltinRef> builtins;
     uint32_t cb_gen = 1, cb_h = 0, cb_h_bytes = 0;
     uint8_t cb_stages = 0;
-    Vec<AlphaFs> alpha_fs; // fragment shaders with the alpha test of a function code (GL_ALPHA_TEST on)
+    Vec<FsVariant> fs_variants;
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -131,6 +132,7 @@ struct GlslState {
     uint32_t next_pipe_id = 1;
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0;
     uint32_t instances = 1; // of the draw being emitted
+    bool points = false;    // it draws GL_POINTS
     Vec<Mirror> mirrors; // per GL buffer id - 1
     Vec<uint8_t> scratch;
     Vec<uint32_t> idx;
@@ -284,8 +286,8 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.vs_id);
     pipe_shader_destroy(p.fs_id);
     p.vs_id = p.fs_id = 0;
-    for (const AlphaFs& v : p.alpha_fs) pipe_shader_destroy(v.id);
-    p.alpha_fs.clear();
+    for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
+    p.fs_variants.clear();
     gem_close(p.cb_h);
     p.cb_h = p.cb_h_bytes = 0;
     if (S()->cb_owner == &p) S()->cb_owner = nullptr;
@@ -606,10 +608,8 @@ uint32_t create_pipe_shader(const gpu::shader::Module& m) {
 // Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on
 // colour output 0 against c[0][slot].x, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
 // that is tested and stored before every return and at the end. False when the program writes no testable colour.
-bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot, gpu::shader::Module& out) {
+bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t slot) {
     namespace S = gpu::shader;
-    Vec<uint8_t> wire;
-    if (!S::serialize(fs, wire) || !S::deserialize(wire.data(), wire.size(), out)) return false;
     uint32_t o = 0;
     while (o < out.outputs.size() && !(out.outputs[o].sem == S::Sem::kColor && out.outputs[o].index == 0)) ++o;
     if (o == out.outputs.size()) return false;
@@ -643,6 +643,41 @@ bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot,
     epilogue();
     out.early_depth = false;
     return !out.failed() && S::validate(out);
+}
+
+// Point sprites (GL 2.1 section 3.3): texture coordinate sets in `sets` read (s, t, 0, 1) of the point instead.
+// False when the program reads none of them.
+bool lower_point_coords(gpu::shader::Module& m, uint32_t sets) {
+    namespace S = gpu::shader;
+    const uint32_t n = static_cast<uint32_t>(m.inputs.size());
+    auto replaced = [&](uint32_t i) {
+        return m.inputs[i].sem == S::Sem::kTexCoord && m.inputs[i].index < 32u && (sets >> m.inputs[i].index & 1u);
+    };
+    bool any = false, rel = false;
+    for (uint32_t i = 0; i < n; ++i) any |= replaced(i);
+    if (!any) return false;
+    for (const S::Inst& in : m.code)
+        for (const S::Src& s : in.src) rel |= s.file == S::File::kInput && s.rel != S::kNoRel;
+    const uint32_t base = m.temp(n), zw = m.imm_f(0.0f, 0.0f, 0.0f, 1.0f);
+    const uint32_t pc = m.input(S::Sem::kPointCoord, 0, S::Interp::kSmooth, 3);
+    if (rel) m.array(base, n); // indexed reads of gl_TexCoord need all inputs side by side
+    Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(m.code);
+    m.code = Vec<S::Inst>{};
+    for (uint32_t i = 0; i < n; ++i) {
+        if (replaced(i)) {
+            m.emit(S::Op::kMov, S::rdst(base + i, 3), S::isrc(pc));
+            m.emit(S::Op::kMov, S::rdst(base + i, 12), S::msrc(zw));
+        } else if (rel) {
+            m.emit(S::Op::kMov, S::rdst(base + i), S::isrc(i));
+        }
+    }
+    for (S::Inst in : code) {
+        for (S::Src& s : in.src)
+            if (s.file == S::File::kInput && s.index < n && (s.rel != S::kNoRel || replaced(s.index)))
+                s.file = S::File::kTemp, s.index += base;
+        m.code.push(in);
+    }
+    return !m.failed() && S::validate(m);
 }
 
 // Stand-ins for a missing stage (GL 2.0 allows one stage to stay fixed function).
@@ -1178,6 +1213,11 @@ void emit_depth_stencil(bool clear) {
     emit(key_of(GpuCmdOp::kPipeSetDepthStencil), w, 17);
 }
 
+// Distance attenuation changes the size of fixed-function points (GL 2.1 section 3.3)
+bool point_attenuated(const GlContext& g) {
+    return g.point_atten[0] != 1.0f || g.point_atten[1] != 0.0f || g.point_atten[2] != 0.0f;
+}
+
 void emit_raster() {
     GlContext& g = ctx();
     uint32_t w[12];
@@ -1187,7 +1227,9 @@ void emit_raster() {
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
 
     hdr(w, GpuCmdOp::kPipeSetRaster, 11);
-    w[1] = (g.front_ccw ? abi::kPipeRsFrontCcw : 0u) | (g.prog_point_size ? abi::kPipeRsProgPointSize : 0u) |
+    const bool prog_size = glsl_active() ? g.prog_point_size : S()->points && point_attenuated(g);
+    w[1] = (g.front_ccw ? abi::kPipeRsFrontCcw : 0u) | (prog_size ? abi::kPipeRsProgPointSize : 0u) |
+           (g.sprite_lower_left ? abi::kPipeRsPointSpriteLowerLeft : 0u) |
            (g.poly_offset_fill ? abi::kPipeRsOffsetFill : 0u) |
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
@@ -1210,7 +1252,9 @@ void emit_raster() {
     // Widths clamp to the implementation range (GL 2.1 section 3.4); aliased widths round in the backend
     const float lw_max = g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width) : g.line_width;
     const float lw = g.line_width < 1.0f ? 1.0f : g.line_width > lw_max ? lw_max : g.line_width;
-    w[8] = fbits(g.point_size), w[9] = fbits(lw), w[10] = g.clip_plane_mask;
+    // min, then max: GL 2.1 equation 3.1 leaves the result undefined when the minimum is larger
+    const float ps = g.point_size < g.point_size_min ? g.point_size_min : g.point_size;
+    w[8] = fbits(ps > g.point_size_max ? g.point_size_max : ps), w[9] = fbits(lw), w[10] = g.clip_plane_mask;
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
     uint32_t sw[35];
     hdr(sw, GpuCmdOp::kPipeSetStipple, 35);
@@ -1412,22 +1456,31 @@ void refresh_textures(const ProgObj& p) {
 
 uint32_t ff_alpha_code(const GlContext& g);
 
-// Fragment shader of program p: GLSL programs in use get the alpha test lowered into a variant per function
-uint32_t alpha_fs_id(ProgObj& p) {
+// Fragment shader of program p for the current state: GLSL programs in use get the alpha test and all programs
+// the point sprite coordinates lowered into variants
+uint32_t fs_variant_id(ProgObj& p) {
     const GlContext& g = ctx();
     const uint32_t af = glsl_active() && S()->cur == &p ? ff_alpha_code(g) : 0u;
-    if (!af) return p.fs_id;
+    const uint32_t coords = S()->points && misc_cap_on(GL_POINT_SPRITE) ? g.coord_replace : 0u;
+    if (!af && !coords) return p.fs_id;
     // The reference value lives in a vec4 after the program's uniforms
     const uint32_t slot = static_cast<uint32_t>(p.prg.defaults.size() / 4u);
-    if (p.cb.size() < slot * 4u + 4u && !p.cb.resize(slot * 4u + 4u)) return p.fs_id;
-    p.cb_stages |= 2u;
-    const uint32_t ref = fbits(g.alpha_ref);
-    if (p.cb[slot * 4u] != ref) p.cb[slot * 4u] = ref, ++p.cb_gen;
-    for (const AlphaFs& v : p.alpha_fs)
-        if (v.af == af) return v.id ? v.id : p.fs_id;
+    if (af) {
+        if (p.cb.size() < slot * 4u + 4u && !p.cb.resize(slot * 4u + 4u)) return p.fs_id;
+        p.cb_stages |= 2u;
+        const uint32_t ref = fbits(g.alpha_ref);
+        if (p.cb[slot * 4u] != ref) p.cb[slot * 4u] = ref, ++p.cb_gen;
+    }
+    for (const FsVariant& v : p.fs_variants)
+        if (v.af == af && v.coords == coords) return v.id ? v.id : p.fs_id;
+    Vec<uint8_t> wire;
     gpu::shader::Module m;
-    const uint32_t id = lower_alpha_test(p.prg.fs, af, slot, m) ? create_pipe_shader(m) : 0u;
-    p.alpha_fs.push(AlphaFs{af, id});
+    uint32_t id = 0;
+    if (gpu::shader::serialize(p.prg.fs, wire) && gpu::shader::deserialize(wire.data(), wire.size(), m)) {
+        const bool sprite = coords && lower_point_coords(m, coords), alpha = af && lower_alpha_test(m, af, slot);
+        if (sprite || alpha) id = create_pipe_shader(m);
+    }
+    p.fs_variants.push(FsVariant{af, coords, id});
     return id ? id : p.fs_id;
 }
 
@@ -1436,7 +1489,7 @@ void emit_program_state(ProgObj& p) {
     refresh_textures(p);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
-    w[1] = p.vs_id, w[2] = alpha_fs_id(p);
+    w[1] = p.vs_id, w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     emit_fragment_ops();
     emit_raster();
@@ -1496,6 +1549,7 @@ bool emit_array_edge_flags(GLenum mode, uint32_t lo, uint32_t hi) {
 }
 
 bool prepare(GLenum mode, uint32_t lo, uint32_t hi, uint32_t extra) {
+    if (S()) S()->points = mode == GL_POINTS;
     ProgObj* p = active_prog();
     if (!p) return false;
     emit_program_state(*p);
@@ -1936,7 +1990,7 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
         if (k.unit[u].mode)
             for (uint32_t c = 0; c < 4u; ++c) k.gen |= ff_gen_code(g.tex_units[u], c) << (u * 12u + c * 3u);
     k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
-              uint64_t{sum} << 31 | lmodel << 32;
+              uint64_t{sum} << 31 | lmodel << 32 | uint64_t{S()->points && point_attenuated(g)} << 44;
     return k;
 }
 
@@ -2049,6 +2103,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const bool two_side = ((key >> 32) & 1u) != 0u, local = ((key >> 33) & 1u) != 0u, sep = ((key >> 34) & 1u) != 0u;
     const uint32_t cm_bits = static_cast<uint32_t>(key >> 35) & 0xfu, cm_faces = static_cast<uint32_t>(key >> 39) & 3u;
     const uint32_t pix = static_cast<uint32_t>(key >> 48) & 3u;
+    const bool attenuate = (key >> 44 & 1u) != 0u;
 
     // --- Vertex shader ---
     if (pix) {
@@ -2071,8 +2126,12 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         sb_add(vs, "  gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n");
         uint32_t gen_all = 0; // bit per mode code in use
         for (uint32_t i = 0; i < 8u; ++i) gen_all |= 1u << (fk.gen >> (i * 3u) & 7u);
-        const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu);
+        const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu) || attenuate;
         if (need_ep) sb_add(vs, "  vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n");
+        if (attenuate)
+            sb_add(vs, "  float pd = length(ep.xyz);\n  gl_PointSize = clamp(gl_Point.size * inversesqrt("
+                       "gl_Point.distanceConstantAttenuation + pd * (gl_Point.distanceLinearAttenuation + "
+                       "pd * gl_Point.distanceQuadraticAttenuation)), gl_Point.sizeMin, gl_Point.sizeMax);\n");
         // Texture coordinate generation (GL 2.1 section 2.11.4)
         if (gen_all & 0x38u) {
             sb_add(vs, nrm || (gen_all & 0x28u) ? "  vec3 tn = normalize(gl_NormalMatrix * gl_Normal);\n"
@@ -2389,6 +2448,7 @@ void mat_snapshot(const GlMaterial& front, const GlMaterial& back, float* out) {
 
 void glsl_imm_begin(GLenum mode) {
     GlslState* st = S();
+    if (st) st->points = mode == GL_POINTS;
     ProgObj* p = active_prog();
     if (!p) return;
     st->imm_mode = mode;
@@ -2830,6 +2890,7 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
                      float y1) {
     GlContext& g = ctx();
     if (!g.glsl || !w || !h) return true;
+    S()->points = false;
     // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
     bool ff = (kind == PixDraw::kColor || kind == PixDraw::kBitmap) && !glsl_active();
     ProgObj* p = ff ? ff_resolve_program(kind == PixDraw::kColor ? 1u : 2u) : nullptr;

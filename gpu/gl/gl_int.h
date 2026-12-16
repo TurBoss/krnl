@@ -333,6 +333,13 @@ struct GlFbView {
     uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
 };
 
+// Point size, distance attenuation and point sprites (GL 2.1 table 6.7)
+struct GlPointState {
+    float    point_size, point_size_min, point_size_max, point_fade_thresh, point_atten[3];
+    uint32_t coord_replace; // bit per texture unit
+    bool     sprite_lower_left;
+};
+
 struct SavedAttrib {
     GLbitfield mask;
     // GL_ENABLE_BIT
@@ -344,6 +351,7 @@ struct SavedAttrib {
     bool tex_en[kMaxTexUnits][kTgtCount];
     uint8_t gen_en[kMaxTexUnits];
     uint64_t misc_caps;
+    GlPointState point; // GL_POINT_BIT
     // GL_EVAL_BIT
     uint64_t eval_caps;
     uint32_t grid1_n, grid2_n[2];
@@ -460,7 +468,7 @@ struct EvalMap {
     DynArray<float> pts; // uorder x vorder control points of k floats, v varying fastest
 };
 
-struct GlContext : GlClientArrays {
+struct GlContext : GlClientArrays, GlPointState {
     bool      ready;
     abi::IoRing ring;
     int32_t   drm_fd, shm_id;
@@ -500,9 +508,8 @@ struct GlContext : GlClientArrays {
     uint32_t  clear_z24;
     GLenum    blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
     GLenum    fog_coord_src;
-    float     alpha_ref, point_size, point_size_min, point_size_max, point_fade_thresh, line_width, sample_cov_val;
+    float     alpha_ref, line_width, sample_cov_val;
     float     poly_offset_factor, poly_offset_units;
-    float     point_atten[3];
     float     blend_color[4];
     GLenum    logic_op; // glLogicOp
     uint16_t  line_stipple_pattern, line_stipple_factor;
