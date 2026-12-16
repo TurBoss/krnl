@@ -18,6 +18,12 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   stolen memory and then system memory, at most an eighth of it.
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
+- All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
+  so GPU accesses outside of all allocations do no harm. Before entries change, engines that an earlier instance of
+  the driver left running are stopped, with a reset if they are busy.
+- What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
+  before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
+  to the firmware framebuffer, as it may show a surface of an earlier instance.
 - Rings, status pages and the readback buffer live behind the aperture. Sandy Bridge uses uncached GTT entries
   for the blitter ring and its empty batch. The CPU flushes new commands before each tail update. The status
   page and readback buffer use the shared last level cache.
