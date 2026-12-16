@@ -91,6 +91,7 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
     const char* e = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr;
     if (!e) e = cg::select(loop ? looped : m, o, L, p);
     cg::Vec<uint8_t> phys;
+    if (!e) e = cg::fuse_conditions(L);
     if (!e) e = cg::allocate(L, o.max_gprs, phys, p.alloc_temp, p.spills);
     if (!e) {
         p.local_bytes = (L.local_bytes + 15) & ~15u;

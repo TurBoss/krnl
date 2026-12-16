@@ -5,55 +5,6 @@
 #include "drivers/nv-tesla/cg/lir.h"
 
 namespace fb::nvt::cg {
-namespace {
-
-constexpr uint32_t kNone = 0xffffffffu;
-constexpr uint8_t kNoReg = 0xff;
-
-bool ends_block(Kind k) { return k == Kind::kBra || k == Kind::kBrk || k == Kind::kExit; }
-
-// Per instruction uses and defs (whole vregs; tuples are one unit)
-template <class F> void for_uses(const Lir& L, const LInst& in, F f) {
-    for (unsigned s = 0; s < kSlots; ++s) {
-        if (in.slot[s].v == kNoV) continue;
-        const bool def = (in.defs >> s) & 1;
-        if (!def || in.partial || in.predicated()) f(in.slot[s].v);
-    }
-    for (uint32_t k = 0; k < in.imp_n; ++k) f(L.imp[in.imp_off + k]);
-}
-template <class F> void for_defs(const LInst& in, F f) {
-    for (unsigned s = 0; s < kSlots; ++s)
-        if (in.slot[s].v != kNoV && ((in.defs >> s) & 1)) f(in.slot[s].v);
-}
-
-struct Interval {
-    uint32_t start = kNone, end = 0;
-};
-
-class Ra {
-public:
-    Ra(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys) : L_(L), max_(max_gprs), phys_(phys) {}
-    const char* run(uint32_t& gprs, uint32_t& spills);
-
-private:
-    Lir& L_;
-    uint32_t max_;
-    Vec<uint8_t>& phys_;
-    Vec<Interval> iv_;
-    Vec<uint8_t> quad_;     // defined between quadon and quadpop
-    Vec<uint32_t> partner_; // scalar move partner: its register is preferred
-
-    const char* intervals();
-    const char* scan(Vec<uint32_t>& spill, uint32_t& top);
-    const char* rewrite(const Vec<uint32_t>& spill);
-};
-
-// Blocks and per vreg block liveness (bitsets of words per block)
-struct Live {
-    Vec<uint32_t> bstart; // block first instructions, plus the code size
-    Vec<uint32_t> lin, lout;
-    size_t nb = 0, words = 0;
-};
 
 const char* liveness(const Lir& L, Live& lv) {
     const size_t n = L.code.size(), nv = L.vregs.size();
@@ -62,7 +13,7 @@ const char* liveness(const Lir& L, Live& lv) {
     Vec<uint32_t> lblock;
     bstart.clear();
     if (!lblock.resize(L.labels)) return "out of memory";
-    for (uint32_t& b : lblock) b = kNone;
+    for (uint32_t& b : lblock) b = kNoV;
     for (size_t i = 0; i < n; ++i) {
         const LInst& in = L.code[i];
         const bool lead = i == 0 || in.kind == Kind::kLabel || ends_block(L.code[i - 1].kind);
@@ -77,8 +28,8 @@ const char* liveness(const Lir& L, Live& lv) {
     if (!succ.resize(nb * 2)) return "out of memory";
     for (size_t b = 0; b < nb; ++b) {
         const LInst& last = L.code[bstart[b + 1] - 1];
-        uint32_t s0 = kNone, s1 = kNone;
-        const uint32_t fall = b + 1 < nb ? static_cast<uint32_t>(b + 1) : kNone;
+        uint32_t s0 = kNoV, s1 = kNoV;
+        const uint32_t fall = b + 1 < nb ? static_cast<uint32_t>(b + 1) : kNoV;
         switch (last.kind) {
         case Kind::kBra:
         case Kind::kBrk:
@@ -117,7 +68,7 @@ const char* liveness(const Lir& L, Live& lv) {
             uint32_t* o = &lout[b * words];
             for (unsigned k = 0; k < 2; ++k) {
                 const uint32_t s = succ[b * 2 + k];
-                if (s == kNone) continue;
+                if (s == kNoV) continue;
                 const uint32_t* si = &lin[s * words];
                 for (size_t w = 0; w < words; ++w) o[w] |= si[w];
             }
@@ -132,6 +83,33 @@ const char* liveness(const Lir& L, Live& lv) {
     }
     return nullptr;
 }
+
+namespace {
+
+constexpr uint32_t kNone = 0xffffffffu;
+constexpr uint8_t kNoReg = 0xff;
+
+struct Interval {
+    uint32_t start = kNone, end = 0;
+};
+
+class Ra {
+public:
+    Ra(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys) : L_(L), max_(max_gprs), phys_(phys) {}
+    const char* run(uint32_t& gprs, uint32_t& spills);
+
+private:
+    Lir& L_;
+    uint32_t max_;
+    Vec<uint8_t>& phys_;
+    Vec<Interval> iv_;
+    Vec<uint8_t> quad_;     // defined between quadon and quadpop
+    Vec<uint32_t> partner_; // scalar move partner: its register is preferred
+
+    const char* intervals();
+    const char* scan(Vec<uint32_t>& spill, uint32_t& top);
+    const char* rewrite(const Vec<uint32_t>& spill);
+};
 
 const char* Ra::intervals() {
     const size_t n = L_.code.size(), nv = L_.vregs.size();
