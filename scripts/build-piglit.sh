@@ -82,6 +82,7 @@ COMMON_INCS=(
 )
 
 CFLAGS=(
+    -D__thread= # the tests run one thread and user space has no thread-local storage
     --target="$TRIPLE" $ARCH_FLAGS
     -ffreestanding -fno-pic -fno-pie -nostdinc
     -std=gnu99 -O2 -ffunction-sections -fdata-sections
