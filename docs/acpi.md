@@ -20,6 +20,9 @@
    `kAcpiTable` (`srv/devmgr/main.cc`), which match a `_HID` or `_CID`. An entry without an id is started on
    every machine with ACPI.
 
+The boot option `acpi=tables` leaves out the steps 3 and 4. The tables and `/acpi/eval` work then, which helps to find a
+method that does harm.
+
 The PCI scan of devmgr happens when `/dev/drivers` is first read, as before.
 
 ## Files
@@ -61,7 +64,8 @@ Add the driver to `kAcpiTable` in devmgr and to `ACPI_DRVS` in the `Makefile`.
   runs at a time, so mutexes and events never wait.
 - Regions in memory, I/O ports, PCI configuration space and the embedded controller. Others (SMBus, GPIO,
   IPMI, CMOS, PCC) fail with an error in the method that uses them.
-- `_OSI` answers yes for the Windows versions that firmware checks.
+- `_OSI` answers yes for the Windows versions that firmware checks. On a Mac (table vendor `APPLE`) it answers
+  yes for `Darwin` only: for any other system the firmware turns Thunderbolt off, with every device behind it.
 - A method that loops forever ends with an error after a fixed number of steps.
 - Memory that the kernel manages cannot be mapped (`kDevMapPhys`), whatever a table says.
 

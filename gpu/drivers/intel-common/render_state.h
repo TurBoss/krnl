@@ -234,7 +234,7 @@ inline uint32_t fill_mode(abi::PipePolyMode m) {
     return m == abi::PipePolyMode::kLine ? 1 : m == abi::PipePolyMode::kPoint ? 2 : 0;
 }
 
-// Binding table size: render targets 0..7, textures from kBtTex, pulled constants from kBtCbuf.
+// Binding table size: render targets 0..7, textures from kBtTex, pulled constants from kBtCbuf, gathers from kBtGather.
 inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
     uint32_t n = fs ? 1 : 0;
     if (fs) {
@@ -245,6 +245,7 @@ inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
         if (p.tex_mask >> u & 1) n = n > eu::kBtTex + u + 1 ? n : eu::kBtTex + u + 1;
     if (p.pull.size()) n = eu::kBtCbuf + static_cast<uint32_t>(p.pull.size());
+    if (p.gather_mask) n = eu::kBtGather + 32 - static_cast<uint32_t>(__builtin_clz(p.gather_mask));
     return n;
 }
 
@@ -313,6 +314,17 @@ bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& b
         Hw::surf(q, bind.tex[u], false);
         if (bind.tex[u].local) b.reloc_state(off + Hw::kAddr, true);
         b.state[st.bt / 4 + eu::kBtTex + u] = off;
+        if (!(p.gather_mask >> u & 1)) continue;
+        HwSurf t = bind.tex[u];
+        if (!gather_surface(t)) {
+            b.state[st.bt / 4 + eu::kBtGather + u] = off;
+            continue;
+        }
+        const uint32_t own = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+        if (!q) return false;
+        Hw::surf(q, t, false);
+        if (t.local) b.reloc_state(own + Hw::kAddr, true);
+        b.state[st.bt / 4 + eu::kBtGather + u] = own;
     }
     for (uint32_t k = 0; k < p.pull.size(); ++k) {
         const uint16_t n = p.pull[k];

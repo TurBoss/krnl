@@ -7,6 +7,7 @@
 #include "acpi/client/value.h"
 #include "acpi/core/aml_util.h"
 #include "acpi/core/events.h"
+#include "user/common/klog.h"
 #include "user/common/read_all.h"
 #include "user/common/shm_map.h"
 
@@ -59,7 +60,6 @@ struct Service {
     Ptr decode(Reader& r, uint32_t depth);
 
     abi::IoRing& ring;
-    int32_t cons = -1;
     Hardware hw;
     Fadt fadt;
     Aml aml;
@@ -68,6 +68,7 @@ struct Service {
     usr::Vec<File*> files;
     usr::ClientShmWindow shm;
     uint32_t device_count = 0;
+    bool started = false; // otherwise the tables and eval only
 };
 
 Service* g = nullptr;
@@ -93,12 +94,9 @@ bool sum_ok(const uint8_t* p, size_t n) {
 }
 
 void Service::log(const Text& t) {
-    for (uint32_t i = 0; i < 100 && cons < 0; ++i) cons = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     Text line;
-    add_text(line, "[acpi] ");
     line.append(t.data(), t.size());
-    line.push('\n');
-    if (cons >= 0) (void)usr::write(ring, cons, line.data(), line.size());
+    if (line.push('\0')) usr::KlogLine(ring).s("[acpi] ").s(line.data());
 }
 
 // --- Tables and start ---
@@ -144,10 +142,12 @@ bool Service::load() {
     if (!list) return false;
     for (size_t at = 36; at + (wide ? 8 : 4) <= len; at += wide ? 8 : 4) (void)add_table(wide ? get64(list + at) : get32(list + at));
     const Table* const f = table("FACP");
-    if (!f || !parse_fadt(f->data, f->len, fadt) || !add_table(fadt.dsdt)) return false;
+    if (!f || !parse_fadt(f->data, f->len, fadt)) return false;
+    const bool mac = !__builtin_memcmp(f->data + 10, "APPLE", 5); // vendor of the table
+    if (!add_table(fadt.dsdt)) return false; // moves the tables
     hw.set_fadt(fadt);
 
-    if (!aml.init()) return false;
+    if (!aml.init(mac)) return false;
     const auto run = [this](const Table& t) {
         if (aml.load(t.data, t.len)) return;
         Text l;
@@ -204,7 +204,24 @@ void Service::find_ec() {
     });
 }
 
+// "acpi=tables" leaves the hardware to the firmware.
+bool tables_only(const usr::Vec<char>& cmdline) {
+    static constexpr char kWord[] = "acpi=tables";
+    constexpr size_t n = sizeof(kWord) - 1;
+    for (size_t i = 0; i + n <= cmdline.size(); ++i) {
+        if ((!i || cmdline[i - 1] <= ' ') && !__builtin_memcmp(cmdline.data() + i, kWord, n) && (i + n == cmdline.size() || cmdline[i + n] <= ' ')) return true;
+    }
+    return false;
+}
+
 void Service::start() {
+    usr::Vec<char> cmdline;
+    started = !usr::read_all(ring, "/proc/cmdline", cmdline) || !tables_only(cmdline);
+    if (!started) {
+        Text l;
+        num(l, tables.size()), add_text(l, " tables, no methods run at the start, no events");
+        return log(l);
+    }
     const bool ours = events.take_hardware();
     // The boot resources table gives the controller before the namespace is ready.
     if (const Table* const t = table("ECDT"); t && t->len >= 66) {
@@ -469,14 +486,14 @@ void Service::serve() {
     static constexpr char kPath[] = "/acpi";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1, abi::kServePrefix | abi::kServeStreaming, 20));
     if (ep < 0) usr::exit(ring, 1);
-    const bool irq = fadt.sci && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, fadt.sci, 0, 0, 0, 21)) == 0;
+    const bool irq = started && fadt.sci && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, fadt.sci, 0, 0, 0, 21)) == 0;
     // The device manager starts the drivers; it reads /acpi/devices then.
     int32_t drivers = -1;
     for (uint32_t i = 0; i < 200 && drivers < 0; ++i) {
         drivers = usr::p9_open(ring, "/dev/drivers", abi::kOpenWrite);
         if (drivers < 0) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 24));
     }
-    if (drivers >= 0) (void)usr::write(ring, drivers, "acpi", 4);
+    if (started && drivers >= 0) (void)usr::write(ring, drivers, "acpi", 4);
     // Data goes through the client's shared memory, the message holds only the status.
     const auto reply = [this](const abi::IpcMsg& msg, int32_t status, const uint8_t* data) {
         const uint32_t n = status > 0 && data ? static_cast<uint32_t>(status) : 0;
@@ -486,7 +503,7 @@ void Service::serve() {
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(status), 22));
     };
     for (;;) {
-        events.handle();
+        if (started) events.handle();
         for (File* f : files) {
             const uint8_t* data = nullptr;
             if (f->kind != Kind::kEvent || !f->waits || f->out.empty()) continue;
@@ -499,7 +516,7 @@ void Service::serve() {
         abi::IpcMsg msg{};
         // Without the interrupt, the event registers are looked at once a second.
         abi::Sqe q = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
-                                   irq ? abi::kIpcRecvWakeIrq : abi::kIpcRecvTimeout, 23);
+                                   irq ? abi::kIpcRecvWakeIrq : started ? abi::kIpcRecvTimeout : 0u, 23);
         if (irq) q.aux[0] = fadt.sci;
         else q.aux[1] = 1000;
         if (usr::ring_call(ring, q) <= 0) continue;

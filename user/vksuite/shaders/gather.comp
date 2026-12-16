@@ -1,0 +1,29 @@
+#version 450
+// Gathers of every component from 32 bit RG textures, next to fetches from the same binding
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(binding = 0) uniform usampler2D ut;
+layout(binding = 1) uniform sampler2D ft;
+layout(std430, binding = 2) buffer O { uvec4 v[]; } o;
+layout(rg32ui, binding = 3) uniform uimage2D ui;
+layout(rg32f, binding = 4) uniform image2D fi;
+layout(push_constant) uniform P { uint pass; } pc;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(ui);
+    if (pc.pass == 0u) {
+        imageStore(ui, p, uvec4(p.x + 16 * p.y, 0x80000000u + p.x * p.y, 7, 7));
+        imageStore(fi, p, vec4(p.x + 16 * p.y, -p.x * p.y, 7, 7));
+        return;
+    }
+    uint at = uint(p.y * size.x + p.x) * 10u;
+    vec2 c = (vec2(p) + 1.0) / vec2(size);
+    o.v[at] = textureGather(ut, c, 0);
+    o.v[at + 1u] = textureGather(ut, c, 1);
+    o.v[at + 2u] = textureGather(ut, c, 2);
+    o.v[at + 3u] = textureGather(ut, c, 3);
+    o.v[at + 4u] = texelFetch(ut, p, 0);
+    o.v[at + 5u] = floatBitsToUint(textureGather(ft, c, 0));
+    o.v[at + 6u] = floatBitsToUint(textureGather(ft, c, 1));
+    o.v[at + 7u] = floatBitsToUint(textureGather(ft, c, 2));
+    o.v[at + 8u] = floatBitsToUint(textureGather(ft, c, 3));
+    o.v[at + 9u] = floatBitsToUint(texelFetch(ft, p, 0));
+}
