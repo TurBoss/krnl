@@ -18,7 +18,7 @@ using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
 inline constexpr uint32_t kAbiVersion = 13;
-inline constexpr size_t kMaxBootModules = 48;
+inline constexpr size_t kMaxBootModules = 64;
 inline constexpr AspaceId kInvalidAspace = 0;
 
 enum MemRegionKind : uint32_t {

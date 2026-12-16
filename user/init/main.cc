@@ -268,6 +268,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #endif
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
     if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
+#if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
+    // Binds the rest of the hardware (SMBus, CPU temperature sensors). The headless shell tests that start themselves.
+    daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
+#endif
 
     // 4. Serve /proc/svc for live service inspection and supervised restarts.
     static constexpr char kSvcPath[] = "/proc/svc";
