@@ -448,6 +448,15 @@ LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
 	$(USER_DIR)/libusr_alloc.o
 
+ifneq ($(filter x86 ppc,$(ARCH)),)
+LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
+$(LIBC_LIB): $(USER_DIR)/libusr_div64.o
+
+$(USER_DIR)/libusr_div64.o: user/libusr/div64.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+endif
+
 ifeq ($(ARCH),ppc)
 LIBUSR_OBJS += $(USER_DIR)/libusr_ppc_float.o
 $(LIBC_LIB): $(USER_DIR)/libusr_ppc_float.o

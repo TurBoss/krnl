@@ -9,7 +9,6 @@
 #include "render.h"
 #include "regs.h"
 #include "core/mem.h"
-#include "abi/syscall.h"
 
 namespace fb::xe {
 
@@ -62,9 +61,7 @@ uint32_t timestamp_hz(Device& d) {
 // Timestamps have 36 valid bits (TIMESTAMP_BITS in Mesa's iris_query.c)
 uint64_t elapsed_ns(uint64_t ticks, uint32_t hz) {
     ticks &= (uint64_t{1} << 36) - 1;
-    uint32_t part;
-    const uint64_t s = abi::divmod_u64_u32(ticks, hz, &part);
-    return s * 1000000000u + abi::divmod_u64_u32(uint64_t{part} * 1000000000u, hz);
+    return ticks / hz * 1000000000u + ticks % hz * 1000000000u / hz;
 }
 
 bool store_time(Device& d, uint64_t addr) {
