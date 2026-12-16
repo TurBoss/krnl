@@ -25,7 +25,7 @@ constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr =
                   fLod = 128; // GL_ARB_shader_texture_lod
 constexpr uint16_t fGeom = 256, fBits = 512, // GL_ARB_shader_bit_encoding
                    fGather = 1024, fLodq = 2048, fLevels = 4096, // GL_ARB_texture_gather, _query_lod, _query_levels
-                   f140 = 8192, f150 = 16384;
+                   f140 = 8192, f150 = 16384, fPack = 32768; // GL_ARB_shading_language_packing
 
 struct Fn {
     const char* name;
@@ -120,6 +120,16 @@ constexpr Fn kFns[] = {
     {"transpose", In::kTranspose, pMT, 1, {pM}, fDesk | f120},
     {"determinant", In::kDeterminant, pF, 1, {pMS}, fDesk | f150},
     {"inverse", In::kInverse, pMS, 1, {pMS}, fDesk | f140},
+    {"packUnorm2x16", In::kPackUnorm2x16, pU, 1, {pV2}, fDesk | fPack},
+    {"packSnorm2x16", In::kPackSnorm2x16, pU, 1, {pV2}, fDesk | fPack},
+    {"packUnorm4x8", In::kPackUnorm4x8, pU, 1, {pV4}, fDesk | fPack},
+    {"packSnorm4x8", In::kPackSnorm4x8, pU, 1, {pV4}, fDesk | fPack},
+    {"unpackUnorm2x16", In::kUnpackUnorm2x16, pV2, 1, {pU}, fDesk | fPack},
+    {"unpackSnorm2x16", In::kUnpackSnorm2x16, pV2, 1, {pU}, fDesk | fPack},
+    {"unpackUnorm4x8", In::kUnpackUnorm4x8, pV4, 1, {pU}, fDesk | fPack},
+    {"unpackSnorm4x8", In::kUnpackSnorm4x8, pV4, 1, {pU}, fDesk | fPack},
+    {"packHalf2x16", In::kPackHalf2x16, pU, 1, {pV2}, fDesk | fPack},
+    {"unpackHalf2x16", In::kUnpackHalf2x16, pV2, 1, {pU}, fDesk | fPack},
     {"lessThan", In::kLessThan, pBN, 2, {pVN, pVN}, 0},
     {"lessThan", In::kLessThan, pBN, 2, {pIN, pIN}, 0},
     {"lessThanEqual", In::kLessThanEqual, pBN, 2, {pVN, pVN}, 0},
@@ -287,6 +297,7 @@ const char* unavailable(const Shader& sh, uint16_t flags, const uint32_t* exts) 
     if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
     if ((flags & fLod) && !exts[kExtTexLod]) return "requires '#extension GL_ARB_shader_texture_lod'";
     if ((flags & fBits) && !exts[kExtBitEnc]) return "requires '#extension GL_ARB_shader_bit_encoding'";
+    if ((flags & fPack) && !exts[kExtPacking]) return "requires '#extension GL_ARB_shading_language_packing'";
     if ((flags & fGather) && !exts[kExtTexGather]) return "requires '#extension GL_ARB_texture_gather'";
     if ((flags & fLodq) && !exts[kExtTexLodq]) return "requires '#extension GL_ARB_texture_query_lod'";
     if ((flags & fLevels) && !exts[kExtTexLevels]) return "requires '#extension GL_ARB_texture_query_levels'";
