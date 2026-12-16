@@ -115,9 +115,13 @@ struct ZSurf {
     bool active = false;
     uint8_t fmt = 0; // ZetaFmt
     uint64_t va = 0; // set: bound in place at this address (multisampled depth), no copy
+    // layered target: layers images src_stride apart in the BO and layer_bytes apart in the copy
+    uint32_t layers = 1;
+    uint64_t src_stride = 0, layer_bytes = 0;
 };
 enum ZetaFmt : uint8_t { kZetaFmtZ24S8, kZetaFmtZ32, kZetaFmtZ32S8, kZetaFmtNone = 0xff };
 inline uint32_t zeta_bpp(const ZSurf& z) { return z.fmt == kZetaFmtZ32S8 ? 8 : 4; }
+inline uint64_t zeta_span(const ZSurf& z) { return z.src_stride * (z.layers - 1) + uint64_t{z.pitch_px} * zeta_bpp(z) * z.height; }
 // Window of the zeta storage type of a ZetaFmt (vm.cc)
 inline uint64_t zeta_view(uint8_t fmt) { return fmt == kZetaFmtZ32 ? kVmZ32Base : fmt == kZetaFmtZ32S8 ? kVmZ32S8Base : kVmZetaBase; }
 // Mesa copies depth formats on M2MF: the 2D engine traps (PROP) in ZF32_X24S8 pages on the G86, Z24S8 copies on 2D
@@ -141,7 +145,12 @@ struct CSurf {
     bool clean = false; // the copy equals the pitch surface and is reused without a load
     // 16-byte texels: BLOCKLINEAR_128 storage through kVmColor128Base, copied as RGBA32_FLOAT (w a multiple of 4)
     bool b128 = false;
+    // layered target: layers images src_stride apart in the BO and layer_bytes apart in the copy (layer 0 at its base)
+    uint32_t layers = 1;
+    uint64_t src_stride = 0, layer_bytes = 0;
 };
+// Pitch bytes the copy stands for
+inline uint64_t csurf_span(const CSurf& c) { return c.src_stride * (c.layers - 1) + uint64_t{c.pitch_px} * 4 * c.h; }
 
 // Raw 2D copy of a fixed-function texture whose row pitch is not a multiple of the 64 bytes linear TICs
 // need (Mesa nv50_miptree_init_layout_linear), or whose base is not 256-byte aligned.
@@ -353,14 +362,16 @@ void zeta_bind(Pb& pb, const ZSurf* z);
 inline constexpr uint32_t kZetaWords = 12;
 // Colour copy of a pitch target / zeta copy of a Z24S8 BO, made current (`fill`: overwritten completely by the caller).
 CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px);
-CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128 = false);
+CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128 = false,
+                     uint32_t layers = 1, uint64_t src_stride = 0);
 inline uint64_t csurf_va(const CSurf& c) { return (c.b128 ? kVmColor128Base : kVmColorBase) + c.mem.vram; }
 // The copy written back and its pitch surface used instead: 2D and fixed-function users of 4-byte texels.
 bool csurf_unwide(Device& d, CSurf*& c);
 ZSurf* zeta_find(Accel& a, uint64_t key);
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt = kZetaFmtZ24S8);
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt = kZetaFmtZ24S8,
+                    uint32_t layers = 1, uint64_t src_stride = 0);
 // Zeta for counting samples of draws without depth: the G86 counts none while zeta is disabled.
-ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height);
+ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height, uint32_t layers = 1);
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
 void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: padded copies stale

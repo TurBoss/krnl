@@ -658,9 +658,10 @@ void zeta_bind(Pb& pb, const ZSurf* z) {
     }
     constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
     const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, 0); // tile mode 0: one GOB per block
+    // tile mode 0: one GOB per block; layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
+    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, static_cast<uint32_t>(z->layer_bytes >> 2));
     pb.mthd(k3d, mZetaEnable, 1);
-    pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, 1u << 16 | 1);
+    pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, (z->layers > 1 ? 0u : 1u << 16) | z->layers);
 }
 
 namespace {
@@ -744,26 +745,30 @@ namespace {
 
 constexpr uint32_t kFmtRgba32f = 0xc0; // G80_SURFACE_FORMAT_RGBA32_FLOAT
 uint32_t units(const CSurf& c) { return c.b128 ? 4 : 1; } // 4-byte texels per copy texel
-Surf2d pitch_of(const CSurf& c) {
-    return {kVmBase + c.key, c.pitch_px * 4, c.w / units(c), c.h, false, c.b128 ? kFmtRgba32f : kFmtBgra8};
+Surf2d pitch_of(const CSurf& c, uint32_t l = 0) {
+    return {kVmBase + c.key + l * c.src_stride, c.pitch_px * 4, c.w / units(c), c.h, false, c.b128 ? kFmtRgba32f : kFmtBgra8};
 }
-Surf2d block_of(const CSurf& c) { return {csurf_va(c), 0, c.w / units(c), c.h, true, c.b128 ? kFmtRgba32f : kFmtBgra8}; }
+Surf2d block_of(const CSurf& c, uint32_t l = 0) {
+    return {csurf_va(c) + l * c.layer_bytes, 0, c.w / units(c), c.h, true, c.b128 ? kFmtRgba32f : kFmtBgra8};
+}
 
 // 2D pitch surfaces need 64-byte pitches and 256-byte bases: other targets copy row by row (as zeta_copy)
-bool pitch_aligned(const CSurf& c) { return !((c.pitch_px * 4) & 63) && !(c.key & 0xff); }
+bool pitch_aligned(const CSurf& c) {
+    return !((c.pitch_px * 4) & 63) && !(c.key & 0xff) && (c.layers == 1 || !(c.src_stride & 0xff));
+}
 
-bool csurf_copy(Device& d, const CSurf& c, bool to_pitch) {
+bool csurf_copy_layer(Device& d, const CSurf& c, bool to_pitch, uint32_t l) {
     if (pitch_aligned(c)) {
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
         const uint32_t cw = c.w / units(c);
-        to_pitch ? copy2d(pb, pitch_of(c), block_of(c), cw, c.h) : copy2d(pb, block_of(c), pitch_of(c), cw, c.h);
+        to_pitch ? copy2d(pb, pitch_of(c, l), block_of(c, l), cw, c.h) : copy2d(pb, block_of(c, l), pitch_of(c, l), cw, c.h);
         return true;
     }
-    const Surf2d blk = block_of(c);
+    const Surf2d blk = block_of(c, l);
     const uint32_t tb = 4 * units(c), cw = c.w / units(c);
     for (uint32_t y = 0; y < c.h; ++y) {
-        const uint64_t row = c.key + uint64_t{y} * c.pitch_px * 4, base = row & ~uint64_t{0xff};
+        const uint64_t row = c.key + l * c.src_stride + uint64_t{y} * c.pitch_px * 4, base = row & ~uint64_t{0xff};
         const uint32_t x = static_cast<uint32_t>(row - base) / tb, w = x + cw;
         const Surf2d line{kVmBase + base, (w * tb + 63) & ~63u, w, 1, false, blk.fmt};
         Pb pb(d, kCopyWords);
@@ -773,10 +778,16 @@ bool csurf_copy(Device& d, const CSurf& c, bool to_pitch) {
     return true;
 }
 
+bool csurf_copy(Device& d, const CSurf& c, bool to_pitch) {
+    for (uint32_t l = 0; l < c.layers; ++l)
+        if (!csurf_copy_layer(d, c, to_pitch, l)) return false;
+    return true;
+}
+
 bool resolve_one(Device& d, CSurf& c) {
     if (!c.active) return true;
     if (!csurf_copy(d, c, true)) return false;
-    pad_dirty(d, c.key, uint64_t{c.pitch_px} * 4 * c.h);
+    pad_dirty(d, c.key, csurf_span(c));
     c.active = false;
     c.clean = true;
     c.last_use = next_seq(d);
@@ -835,7 +846,7 @@ void csurf_dirty(Device& d, uint64_t vram, uint64_t bytes) {
     pad_dirty(d, vram, bytes);
     for (size_t i = 0; i < a->cs.size(); ++i) {
         CSurf& c = a->cs[i];
-        if (bytes && (c.key >= vram + bytes || vram >= c.key + uint64_t{c.pitch_px} * 4 * c.h)) continue;
+        if (bytes && (c.key >= vram + bytes || vram >= c.key + csurf_span(c))) continue;
         unscan(d, c); // pitch writes must be what the display shows
         c.clean = false;
     }
@@ -848,11 +859,14 @@ CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px) {
 }
 
 // The colour copy of a pitch target, made current (`fill`: the caller overwrites it completely).
-CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128) {
+// A layered copy serves single-layer use of its layer 0, which lies at its base.
+CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128,
+                     uint32_t layers, uint64_t src_stride) {
     Accel& a = *d.accel;
     CSurf* c = csurf_find(a, key, pitch_px);
-    if (b128 && ((w & 3) || (key & 15))) return nullptr; // whole RGBA32_FLOAT texels
-    if (c && (c->w != w || c->h != h || c->b128 != b128)) {
+    if (b128 && ((w & 3) || (key & 15) || (layers > 1 && (src_stride & 15)))) return nullptr; // whole RGBA32_FLOAT texels
+    if (c && (c->w != w || c->h != h || c->b128 != b128 || c->layers < layers ||
+              (layers > 1 && c->src_stride != src_stride))) {
         csurf_release(d, *c);
         *c = a.cs[a.cs.size() - 1];
         a.cs.pop();
@@ -862,7 +876,7 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
         // Targets overlapping the new one are resolved and dropped first.
         for (size_t i = 0; i < a.cs.size();) {
             CSurf& o = a.cs[i];
-            if (o.key < key + uint64_t{pitch_px} * 4 * h && key < o.key + uint64_t{o.pitch_px} * 4 * o.h) {
+            if (o.key < key + src_stride * (layers - 1) + uint64_t{pitch_px} * 4 * h && key < o.key + csurf_span(o)) {
                 csurf_release(d, o);
                 a.cs[i] = a.cs[a.cs.size() - 1];
                 a.cs.pop();
@@ -872,7 +886,9 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
         }
         CSurf n;
         n.key = key, n.pitch_px = pitch_px, n.w = w, n.h = h, n.b128 = b128;
-        const uint64_t bytes = uint64_t{(w + 15) & ~15u} * ((h + 3) & ~3u) * 4;
+        n.layers = layers, n.src_stride = layers > 1 ? src_stride : 0;
+        n.layer_bytes = uint64_t{(w + 15) & ~15u} * ((h + 3) & ~3u) * 4; // whole GOBs (NV50_TILE_SIZE(0))
+        const uint64_t bytes = n.layer_bytes * layers;
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000))) {
             if (pad_drop_oldest(d)) continue;
             if (!a.cs.size()) return nullptr; // depth shadows hold live data: only colour copies are dropped
@@ -915,8 +931,10 @@ Surf2d zeta_of(const ZSurf& z) { return {zeta_view(z.fmt) + z.vram, 0, texels(z,
 // Copies between the depth BO and its zeta copy. 2D pitch surfaces need 64-byte pitches and 256-byte bases
 // (DATA_ERROR otherwise, Mesa nv50 aligns linear pitches to 64): other BOs copy row by row, each row as a
 // one-row surface at the 256-byte boundary below it.
-bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
-    const Surf2d bo = bo_of(z), zeta = zeta_of(z);
+bool zeta_copy_layer(Device& d, const ZSurf& z, bool to_bo, uint32_t l) {
+    Surf2d bo = bo_of(z), zeta = zeta_of(z);
+    const uint64_t key = z.key + l * z.src_stride;
+    bo.va += l * z.src_stride, zeta.va += l * z.layer_bytes;
     if (zeta_m2mf(z.fmt)) {
         const uint32_t bpp = zeta_bpp(z);
         Pb pb(d, m2mf_tiled_words(z.height));
@@ -924,14 +942,14 @@ bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
         m2mf_tiled(pb, zeta.va, z.width_al * bpp, z.height_al, 0, 0, bo.va, bo.pitch, z.pitch_px * bpp, z.height, to_bo);
         return true;
     }
-    if (!(bo.pitch & 63) && !(z.key & 0xff)) {
+    if (!(bo.pitch & 63) && !(key & 0xff)) {
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
         to_bo ? copy2d(pb, bo, zeta, bo.w, z.height) : copy2d(pb, zeta, bo, bo.w, z.height);
         return true;
     }
     for (uint32_t y = 0; y < z.height; ++y) {
-        const uint64_t row = z.key + uint64_t{y} * bo.pitch, base = row & ~uint64_t{0xff};
+        const uint64_t row = key + uint64_t{y} * bo.pitch, base = row & ~uint64_t{0xff};
         const uint32_t x = static_cast<uint32_t>(row - base) / 4, w = x + bo.w;
         const Surf2d line{kVmBase + base, align_up(w * 4, 64), w, 1, false};
         Pb pb(d, kCopyWords);
@@ -941,10 +959,16 @@ bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
     return true;
 }
 
+bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
+    for (uint32_t l = 0; l < z.layers; ++l)
+        if (!zeta_copy_layer(d, z, to_bo, l)) return false;
+    return true;
+}
+
 bool zeta_resolve_one(Device& d, ZSurf& z) {
     if (!z.active) return true;
     if (!zeta_copy(d, z, true)) return false;
-    pad_dirty(d, z.key, uint64_t{z.pitch_px} * 4 * z.height);
+    pad_dirty(d, z.key, zeta_span(z));
     z.active = false;
     z.last_use = next_seq(d);
     return true;
@@ -988,10 +1012,12 @@ bool evict_oldest(Device& d) {
 
 // The zeta copy of a Z24S8 or Z32F BO of pitch_px x height, made current (`fill`: the caller overwrites it
 // completely).
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt) {
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt, uint32_t layers,
+                    uint64_t src_stride) {
     Accel& a = *d.accel;
     ZSurf* z = zeta_find(a, key);
-    if (z && (z->pitch_px != pitch_px || z->height != height || z->fmt != fmt)) {
+    if (z && (z->pitch_px != pitch_px || z->height != height || z->fmt != fmt || z->layers != layers ||
+              (layers > 1 && z->src_stride != src_stride))) {
         zeta_release(d, *z);
         *z = a.zs[a.zs.size() - 1];
         a.zs.pop();
@@ -1000,9 +1026,22 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
     if (!z) {
         ZSurf n;
         n.key = key, n.pitch_px = pitch_px, n.height = height, n.fmt = fmt;
+        n.layers = layers, n.src_stride = layers > 1 ? src_stride : 0;
+        // copies of other layers in the range are brought back and dropped first
+        for (size_t i = 0; i < a.zs.size();) {
+            ZSurf& o = a.zs[i];
+            if (o.key < key + zeta_span(n) && key < o.key + zeta_span(o)) {
+                zeta_release(d, o);
+                a.zs[i] = a.zs[a.zs.size() - 1];
+                a.zs.pop();
+            } else {
+                ++i;
+            }
+        }
         n.width_al = align_up(pitch_px, 64 / zeta_bpp(n)); // GOB: 64 bytes x 4 rows
         n.height_al = align_up(height, 4);
-        const uint64_t bytes = uint64_t{n.width_al} * n.height_al * zeta_bpp(n);
+        n.layer_bytes = layers > 1 ? uint64_t{n.width_al} * n.height_al * zeta_bpp(n) : 0;
+        const uint64_t bytes = uint64_t{n.width_al} * n.height_al * zeta_bpp(n) * layers;
         while (!(n.shadow = d.alloc(d.gpu_heap, bytes, 0x10000)))
             if (!evict_oldest(d)) return nullptr;
         n.vram = n.shadow.vram;
@@ -1019,9 +1058,9 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
 }
 
 // Contents are never tested or written: depth and stencil stay disabled without a depth surface (emit_ds).
-ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height) {
+ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height, uint32_t layers) {
     ZSurf& z = d.accel->zcount;
-    if (z.shadow.size && z.pitch_px == pitch_px && z.height == height) return &z;
+    if (z.shadow.size && z.pitch_px == pitch_px && z.height == height && z.layers == layers) return &z;
     if (z.shadow.size) {
         wait_seq(d, z.last_use);
         d.gpu_heap.release(z.shadow.vram, z.shadow.size);
@@ -1029,7 +1068,8 @@ ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height) {
     }
     z.pitch_px = pitch_px, z.height = height;
     z.width_al = align_up(pitch_px, 16), z.height_al = align_up(height, 4);
-    const uint64_t bytes = uint64_t{z.width_al} * z.height_al * 4;
+    z.layers = layers, z.layer_bytes = layers > 1 ? uint64_t{z.width_al} * z.height_al * 4 : 0;
+    const uint64_t bytes = uint64_t{z.width_al} * z.height_al * 4 * layers;
     while (!(z.shadow = d.alloc(d.gpu_heap, bytes, 0x10000)))
         if (!evict_oldest(d)) return nullptr;
     z.vram = z.shadow.vram;
@@ -2050,7 +2090,7 @@ void resolve_colour(Device& d, uint64_t vram, uint64_t bytes) {
     if (!a) return;
     for (size_t i = 0; i < a->cs.size(); ++i) {
         CSurf& c = a->cs[i];
-        if (c.active && (!bytes || (c.key < vram + bytes && vram < c.key + uint64_t{c.pitch_px} * 4 * c.h)))
+        if (c.active && (!bytes || (c.key < vram + bytes && vram < c.key + csurf_span(c))))
             (void)resolve_one(d, c);
     }
 }
@@ -2061,11 +2101,11 @@ void resolve(Device& d, uint64_t vram, uint64_t bytes) {
     auto hit = [&](uint64_t key, uint64_t len) { return !bytes || (key < vram + bytes && vram < key + len); };
     for (size_t i = 0; i < a->cs.size(); ++i) {
         CSurf& c = a->cs[i];
-        if (c.active && hit(c.key, uint64_t{c.pitch_px} * 4 * c.h)) (void)resolve_one(d, c);
+        if (c.active && hit(c.key, csurf_span(c))) (void)resolve_one(d, c);
     }
     for (size_t i = 0; i < a->zs.size(); ++i) {
         ZSurf& z = a->zs[i];
-        if (z.active && hit(z.key, uint64_t{z.pitch_px} * zeta_bpp(z) * z.height)) (void)zeta_resolve_one(d, z);
+        if (z.active && hit(z.key, zeta_span(z))) (void)zeta_resolve_one(d, z);
     }
 }
 
@@ -2354,10 +2394,10 @@ void hw_vram_free(FbDev* self, uint32_t vram_off, uint64_t bytes) {
     if (!to_vram(d, vram_off, bytes, vram)) return;
     batch_flush(d);
     for (CSurf& c : a.cs)
-        if (c.key < vram + bytes && vram < c.key + uint64_t{c.pitch_px} * 4 * c.h && scanned(d, c))
+        if (c.key < vram + bytes && vram < c.key + csurf_span(c) && scanned(d, c))
             (void)nv::disp_flip(d, d.scanout_vram, 0, false);
-    drop_range(d, a.cs, &CSurf::mem, vram, bytes, [](const CSurf& c) { return uint64_t{c.pitch_px} * 4 * c.h; });
-    drop_range(d, a.zs, &ZSurf::shadow, vram, bytes, [](const ZSurf& z) { return uint64_t{z.pitch_px} * zeta_bpp(z) * z.height; });
+    drop_range(d, a.cs, &CSurf::mem, vram, bytes, [](const CSurf& c) { return csurf_span(c); });
+    drop_range(d, a.zs, &ZSurf::shadow, vram, bytes, [](const ZSurf& z) { return zeta_span(z); });
     drop_range(d, a.pads, &TexPad::mem, vram, bytes, [](const TexPad& p) { return uint64_t{p.w} * p.bpp * p.h; });
     drop_range(d, a.mips, &TexMip::mem, vram, bytes, [](const TexMip& m) { return m.span; });
 }

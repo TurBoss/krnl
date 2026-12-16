@@ -420,6 +420,28 @@ uint64_t ms_vram(const Device& d, const P::Surface& s) {
     return d.scanout_vram + s.mem.vram + lb * s.layer;
 }
 
+// Bytes between the layers of a layered target drawn in place (multisampled or native 3D slices), 0 if they do
+// not all fit its storage
+uint64_t inplace_stride(const P::Surface& s) {
+    MsShape m;
+    if (s.layers <= 1) return 0;
+    const uint32_t bpp = P::fmt_info(s.fmt).bytes;
+    const bool ms = ms_shape(s.samples, m);
+    const uint64_t lb = ms ? ms_layer_bytes(s.fmt, s.width, s.height, m) : mip_level_bytes(s.tex_width, s.tex_height, bpp, s.level);
+    const uint32_t slices = ms ? s.depth : mip(s.depth, s.level);
+    if (uint64_t{s.layer} + s.layers > slices) return 0;
+    const uint64_t first = ms ? lb * s.layer : native_offset(s.tex_width, s.tex_height, s.depth, bpp, s.level, s.layer);
+    return first + lb * s.layers <= s.mem.size ? lb : 0;
+}
+
+// Layers of a target fit its memory: pitch targets layer_stride apart (one block-linear copy of them all)
+bool layers_ok(const Device& d, const P::Surface& s) {
+    if (s.layers <= 1) return true;
+    if (!s.pitch) return inplace_stride(s) != 0;
+    return s.layer_stride >= uint64_t{s.pitch} * s.height && !(s.layer_stride & 3) &&
+           s.layer_stride * (s.layers - 1) + uint64_t{s.pitch} * s.height <= s.mem.size && in_fb(d, s.mem.vram, s.mem.size);
+}
+
 // Channel VM address of VRAM 0 in the view of a storage type, 0 if unmapped
 uint64_t kind_base(Device& d, uint32_t kind) {
     return kind == kKindBlockLinear ? kVmColorBase : kind == kKindBlockLinear128 ? kVmColor128Base : vm_view(d, kind);
@@ -685,10 +707,14 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment) return no(d, "program pair");
     const Prog* gp = st.gs ? prog(st.gs) : nullptr;
     if (gp && !gp_ok(d, *vp, *gp, dr)) return false;
-    // Layered targets (RT_ARRAY_MODE over the layers, Mesa nv50_validate_fb) are not bound yet
-    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i)
-        if (st.color[i].valid() && st.color[i].layers > 1) return no(d, "layered colour target", st.color[i].layers);
-    if (st.zs.valid() && st.zs.layers > 1) return no(d, "layered depth target", st.zs.layers);
+    // Layered targets: RT_ARRAY_MODE over the layers (Mesa nv50_validate_fb), at most 512 (PipeCaps max_layers)
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
+        const P::Surface& s = st.color[i];
+        if (s.valid() && (s.layers > 512 || !layers_ok(d, s))) return no(d, "layered colour target", s.layers);
+        if (s.valid() && s.layers > 1 && s.pitch && P::fmt_info(s.fmt).bytes != 4 && !wide_copy(d, s))
+            return no(d, "layered colour target without a block-linear copy");
+    }
+    if (st.zs.valid() && (st.zs.layers > 512 || !layers_ok(d, st.zs))) return no(d, "layered depth target", st.zs.layers);
     const Prog& last = gp ? *gp : *vp;
     if (!dr.count) return no(d, "empty draw");
     if (!targets_ok(d, st)) return false;
@@ -739,6 +765,8 @@ struct Rt {
     uint32_t rt_fmt = 0, h = 0;
     bool wide = false;  // texels without block-linear copies (wide_copy): drawn only in the pitch surface
     uint32_t bytes = 4; // per texel; copies count 4-byte units
+    uint32_t layers = 1;
+    uint64_t layer_stride = 0; // pitch target: between its layers in the BO; drawn in place: in the storage
 };
 
 struct Targets {
@@ -749,6 +777,7 @@ struct Targets {
     ZSurf msz;             // multisampled depth, bound in place
     uint32_t w = 0, h = 0; // render area
     uint32_t ms_mode = 0;  // MULTISAMPLE_MODE
+    uint32_t layers = 1;   // RT_ARRAY_MODE: the fewest layers of the targets
 };
 
 // fill: bit i means the caller overwrites colour target i completely; count: the draw counts samples.
@@ -768,14 +797,20 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         z.width_al = (((zs.width << ms.sx) * zeta_bpp(z) + 63) & ~63u) / zeta_bpp(z); // GOB: 64 bytes x 4 rows
         z.height_al = ((zs.height << ms.sy) + 3) & ~3u;
         z.pitch_px = zs.width << ms.sx, z.height = zs.height << ms.sy;
+        z.layers = zs.layers, z.layer_bytes = inplace_stride(zs);
         t.z = &z, t.w = zs.width, t.h = zs.height;
     } else if (st.zs.valid()) {
         const P::Surface& zs = st.zs;
         const uint8_t zf = zeta_fmt(zs.fmt);
-        if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / P::fmt_info(zs.fmt).bytes, zs.height, fill_z, zf)))
+        if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / P::fmt_info(zs.fmt).bytes, zs.height, fill_z, zf,
+                                 zs.layers, zs.layer_stride)))
             return false;
         t.w = zs.width, t.h = zs.height;
     }
+    t.layers = st.zs.valid() ? st.zs.layers : ~0u;
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid() && st.color[i].layers < t.layers) t.layers = st.color[i].layers;
+    if (t.layers == ~0u || !t.layers) t.layers = 1;
     t.n = st.ncolor;
     // Zeta needs block-linear colour targets; without depth current copies stay the targets (as draw_hw), and
     // then all targets take copies (one RT_ARRAY_MODE).
@@ -785,18 +820,23 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         if (!s.valid()) continue;
         Rt& r = t.rt[i];
         t.w = t.w < s.width ? t.w : s.width, t.h = t.h < s.height ? t.h : s.height;
-        r.rt_fmt = nv::g80::rt_fmt(s.fmt), r.h = s.height;
+        r.rt_fmt = nv::g80::rt_fmt(s.fmt), r.h = s.height, r.layers = s.layers > 1 ? s.layers : 1;
         if (ms.mode) { // multisampled, drawn in place: RT_HORIZ counts samples
             r.blk = ms_va(d, s), r.pitch = s.width << ms.sx, r.h = s.height << ms.sy, t.block = true;
+            r.layer_stride = inplace_stride(s);
             if (!r.blk) return no(d, "multisampled colour view");
             continue;
         }
         if (!s.pitch) { // native 3D slice, drawn in place: block-linear like the copies
             r.blk = native_slice_va(d, s), r.pitch = s.width, t.block = true;
+            r.layer_stride = inplace_stride(s);
             if (!r.blk) return false;
             continue;
         }
+        // layered pitch targets need one block-linear copy of all layers
         r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch, r.has_col = true;
+        r.layer_stride = r.layers > 1 ? s.layer_stride : 0;
+        t.block |= r.layers > 1;
         r.bytes = P::fmt_info(s.fmt).bytes;
         r.wide = r.bytes != 4 && !wide_copy(d, s);
         if (r.wide) {
@@ -811,10 +851,17 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     for (uint32_t i = 0; count && !t.z && i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.col && !r.blk) continue;
-        if (!(t.z = zeta_count(d, r.col ? r.pitch / 4 : r.pitch, r.h))) return false;
+        if (!(t.z = zeta_count(d, r.col ? r.pitch / 4 : r.pitch, r.h, t.layers))) return false;
         t.block = true;
     }
-    if (!t.block) return true;
+    if (!t.block) { // drawn in the pitch surface: copies of other ranges over it (layered ones) go back first
+        for (uint32_t i = 0; i < t.n; ++i)
+            if (t.rt[i].has_col) {
+                resolve(d, t.rt[i].col, uint64_t{t.rt[i].pitch} * t.rt[i].h);
+                csurf_dirty(d, t.rt[i].col, uint64_t{t.rt[i].pitch} * t.rt[i].h);
+            }
+        return true;
+    }
     for (uint32_t i = 0; i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.has_col) continue;
@@ -824,7 +871,8 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         const CSurf* cs = csurf_find(a, r.col, px);
         if (cs && ((!cs->active && !cs->clean) || cs->b128 != b128)) cs = nullptr;
         const uint32_t w = cs && !t.z ? cs->w : px, h = cs && !t.z ? cs->h : r.h;
-        if (!csurf_acquire(d, r.col, px, w, h, (fill >> i & 1) && w == px && h == r.h, b128))
+        if (!csurf_acquire(d, r.col, px, w, h, (fill >> i & 1) && w == px && h == r.h && r.layers == 1, b128, r.layers,
+                           r.layer_stride))
             return no(d, "colour copy", r.bytes);
     }
     // Acquiring may move or evict the copies of earlier targets
@@ -849,14 +897,14 @@ void emit_targets(Pb& pb, const Targets& t) {
             const Rt& r = t.rt[i];
             const uint32_t m = mRtAddress + 0x20 * i, mh = mRtHoriz + 8 * i;
             if (r.blk) {
-                pb.mthd(k3d, m, hi(r.blk), lo(r.blk), r.rt_fmt, 0, 0);
+                pb.mthd(k3d, m, hi(r.blk), lo(r.blk), r.rt_fmt, 0, static_cast<uint32_t>(r.layer_stride >> 2));
                 pb.mthd(k3d, mh, r.pitch, r.h);
             } else if (!r.has_col) {
                 pb.mthd(k3d, m, 0, 0, 0, 0, 0);
                 pb.mthd(k3d, mh, 64, 0);
             } else if (r.cs) {
                 const uint64_t va = csurf_va(*r.cs);
-                pb.mthd(k3d, m, hi(va), lo(va), r.rt_fmt, 0, 0);
+                pb.mthd(k3d, m, hi(va), lo(va), r.rt_fmt, 0, static_cast<uint32_t>(r.cs->layer_bytes >> 2));
                 pb.mthd(k3d, mh, r.cs->w * 4 / r.bytes, r.cs->h);
             } else {
                 const uint64_t va = kVmBase + r.col;
@@ -864,10 +912,11 @@ void emit_targets(Pb& pb, const Targets& t) {
                 pb.mthd(k3d, mh, 0x80000000u | r.pitch, t.h); // LINEAR
             }
         }
-        pb.mthd(k3d, mRtArrayMode, t.block ? 1 : 0);
+        pb.mthd(k3d, mRtArrayMode, t.block ? t.layers : 0);
     } else {
         pb.mthd(k3d, mRtControl, 0x0fac6880u); // no colour target: RT_HORIZ without LINEAR (docs §3.5)
         pb.mthd(k3d, mRtHoriz, t.z->width_al, t.z->height_al);
+        pb.mthd(k3d, mRtArrayMode, t.layers); // layers of a depth-only layered target
     }
     zeta_bind(pb, t.z);
     pb.mthd(k3d, mMsMode, t.ms_mode);
@@ -1883,9 +1932,9 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
 bool copy_active(const Device& d, uint64_t vram, uint64_t bytes) {
     const Accel& a = *d.accel;
     for (const CSurf& cs : a.cs)
-        if (cs.active && overlaps(cs.key, uint64_t{cs.pitch_px} * 4 * cs.h, vram, bytes)) return true;
+        if (cs.active && overlaps(cs.key, csurf_span(cs), vram, bytes)) return true;
     for (const ZSurf& z : a.zs)
-        if (z.active && overlaps(z.key, uint64_t{z.pitch_px} * zeta_bpp(z) * z.height, vram, bytes)) return true;
+        if (z.active && overlaps(z.key, zeta_span(z), vram, bytes)) return true;
     return false;
 }
 
