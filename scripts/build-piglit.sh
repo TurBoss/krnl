@@ -17,6 +17,11 @@ BIN_DIR="$OUT_DIR/bin"
 
 mkdir -p "$OBJ_DIR/util" "$OBJ_DIR/tests" "$BIN_DIR" "$OUT_DIR/gen"
 
+# Reference images of the raytrace tests (tests/shaders/CMakeLists.gl.txt)
+for t in glsl-fs-raytrace-bug27060 glsl-vs-raytrace-bug26691; do
+    python3 -I "$PIGLIT_SRC/tests/shaders/bin2h.py" "$PIGLIT_SRC/tests/shaders/$t.bin" pixel_data > "$OUT_DIR/gen/$t.h"
+done
+
 # Generate config.h matching krnl libc capabilities
 cat > "$OUT_DIR/gen/config.h" <<'EOF'
 #define HAVE_ASPRINTF 1
