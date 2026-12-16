@@ -310,7 +310,7 @@ else
                    ext_framebuffer_multisample arb_texture_multisample arb_texture_storage_multisample \
                    arb_seamless_cube_map arb_explicit_attrib_location ext_texture_array ext_texture_integer ext_transform_feedback nv_conditional_render \
                    arb_uniform_buffer_object arb_texture_buffer_object arb_texture_buffer_range nv_primitive_restart ext_timer_query \
-                   arb_sync arb_draw_elements_base_vertex; do
+                   arb_sync arb_draw_elements_base_vertex arb_timer_query; do
             SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
         done
     fi
