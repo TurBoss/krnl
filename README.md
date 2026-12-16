@@ -32,7 +32,7 @@ A minimal, ISA-specific microkernel built on top of the HAL contract. It provide
 - Address space and memory protection primitives
 - Thread/execution contexts and scheduling (see [docs/scheduling.md](docs/scheduling.md) and [docs/power-management.md](docs/power-management.md))
 - Debugging of user processes (see [docs/debugging.md](docs/debugging.md))
-- Capability-based, fast-path IPC
+- Capability-based, fast-path IPC, and waits for many files at once (see [docs/poll.md](docs/poll.md))
 - IRQ and MMIO delegation to user-space servers
 
 ### 3. Multi-Kernel Model

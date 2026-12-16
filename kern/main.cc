@@ -1021,36 +1021,58 @@ struct FdEntry {
     uint32_t service_idx;
     uint32_t flags;
     uint32_t server_fid;
-    uint32_t copies; // entry of g_open_copies once dup, fork or spawn copied a server's file, 0 before
+    uint32_t file; // entry of g_open_files once it is needed, 0 before
 };
 
-// Descriptors that name one open file of a server; the last one to close tells the server.
-struct OpenCopies {
-    uint32_t refs; // 0 = free
+// What a kServePoll server told about a file.
+struct Readiness {
+    uint64_t answer_by; // when it was asked, the end of the wait for the first answer
+    uint16_t events;
+    bool known;
+    uint32_t pollers;   // first entry of g_poll_waits + 1
 };
-kern::Table<OpenCopies> g_open_copies;
-size_t g_open_copies_free = 1; // none free below, 0 stays unused
+
+// An open file of descriptors other than pipes: has an entry once it is copied, polled or has a status.
+struct OpenFile {
+    uint32_t refs; // descriptors, 0 = free
+    uint32_t service_idx, server_fid;
+    bool nonblock;
+    Readiness ready;
+};
+kern::Table<OpenFile> g_open_files;
+size_t g_open_files_free = 1; // none free below, 0 stays unused
+
+bool is_pipe(const FdEntry& fd) {
+    return fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket;
+}
+
+// The open file of a descriptor, nullptr without memory. Pipes keep their state themselves.
+OpenFile* open_file(FdEntry& fd) {
+    if (fd.file == 0) {
+        size_t i = g_open_files_free;
+        while (i < g_open_files.size() && g_open_files[i].refs != 0) ++i;
+        if (!g_open_files.reserve(i + 1u)) return nullptr;
+        const bool service = fd.kind == FdKind::kService;
+        g_open_files[i] = OpenFile{1, service ? fd.service_idx : ~0u, fd.server_fid, false, {}};
+        g_open_files_free = i + 1u;
+        fd.file = static_cast<uint32_t>(i);
+    }
+    return &g_open_files[fd.file];
+}
 
 // Counts one more descriptor for the same open file. The copy is made after this.
 bool retain_open(FdEntry& fd) {
-    if (fd.kind != FdKind::kService) return true;
-    if (fd.copies == 0) {
-        size_t i = g_open_copies_free;
-        while (i < g_open_copies.size() && g_open_copies[i].refs != 0) ++i;
-        if (!g_open_copies.reserve(i + 1u)) return false;
-        g_open_copies[i].refs = 1;
-        g_open_copies_free = i + 1u;
-        fd.copies = static_cast<uint32_t>(i);
-    }
-    ++g_open_copies[fd.copies].refs;
-    return true;
+    if (is_pipe(fd)) return true;
+    OpenFile* f = open_file(fd);
+    if (f) ++f->refs;
+    return f != nullptr;
 }
 
 // True when no other descriptor names the open file.
 bool release_open(const FdEntry& fd) {
-    if (fd.copies == 0) return true;
-    if (--g_open_copies[fd.copies].refs != 0) return false;
-    if (fd.copies < g_open_copies_free) g_open_copies_free = fd.copies;
+    if (fd.file == 0) return true;
+    if (--g_open_files[fd.file].refs != 0) return false;
+    if (fd.file < g_open_files_free) g_open_files_free = fd.file;
     return true;
 }
 
@@ -1135,6 +1157,8 @@ struct Pipe {
     uint8_t* buf;
     hal::PhysAddr pa;
     uint32_t cap;       // power of two
+    bool nonblock[2];   // of the open file that reads, the one that writes; a socket pair has its own with the reader
+    uint32_t pollers;   // as in Readiness
 
     uint32_t used() const { return tail - head; }
     uint32_t space() const { return cap - used(); }
@@ -1160,9 +1184,11 @@ struct Namespace {
     }
 };
 
-// Close notification that found the queue full; it takes the next free slot, ahead of later requests.
-struct LateClose {
-    uint32_t client_id, fid;
+// Note to a server, without a reply: kClose, or kPoll with the entry of g_open_files as token. One that finds
+// the queue full takes the next free slot, ahead of later requests.
+struct ServiceNote {
+    abi::OpCode op;
+    uint32_t client_id, fid, token;
     uint16_t uid, gid;
 };
 
@@ -1173,6 +1199,8 @@ struct ServiceEndpoint {
     bool terminal;
     bool open_notify; // exact-path server that tracks opens (kServeOpenNotify)
     bool streaming;   // kServeStreaming
+    bool polls;       // kServePoll
+    Readiness ready;  // of all files of an exact path, which share fid 0
     uint32_t remote_cpu;
     kern::ByteBuf path;
     uint32_t owner_task_idx;
@@ -1188,7 +1216,7 @@ struct ServiceEndpoint {
     bool room(uint32_t n = 1); // grows the queue up to the limit
     bool grow_queue();
     void free_queue();
-    kern::Vec<LateClose> late_closes;
+    kern::Vec<ServiceNote> late_notes;
 };
 
 uint32_t g_service_queue_max = kServiceQueueMin; // set from the memory size
@@ -1331,6 +1359,9 @@ struct Task {
     void set_nice(int8_t value);
     void enqueue_ready();
     uint8_t ready_level; // index in g_ready + 1 while runnable
+    uint64_t poll_until;   // end of the kPoll in progress, 0 = none
+    bool poll_interrupted; // a signal handler ran during it
+    uint32_t poll_waits;   // first entry of g_poll_waits + 1
     void wait_on(WaitOn kind, uint64_t id); // blocks until for_waiters(kind, id) wakes it or its state changes
     WaitOn wait_kind;
     uint64_t wait_id;
@@ -1387,8 +1418,67 @@ WaitList& wait_list(WaitOn kind, uint64_t id) {
     return g_waits[static_cast<uint32_t>(h >> 32) & g_wait_mask];
 }
 
+constexpr uint16_t kPollAny = 0xFFFF;
+
+// One object a blocked task polls. The entries last until the task leaves its wait for any reason.
+struct PollWait {
+    uint32_t* head;        // of the object's list, nullptr = free
+    uint32_t task, events;
+    uint32_t next, prev;   // entry + 1, in the list
+    uint32_t next_of_task; // entry + 1; of a free one the next free one
+};
+kern::Table<PollWait> g_poll_waits;
+uint32_t g_poll_waits_free = 0; // entry + 1
+
+// Has to be undone by end_poll_waits() unless the task blocks.
+bool add_poll_wait(Task& t, uint32_t& head, uint16_t events) {
+    if (g_poll_waits_free == 0) {
+        const size_t first = g_poll_waits.size();
+        if (!g_poll_waits.reserve(first + 1u)) return false;
+        for (size_t i = g_poll_waits.size(); i > first; --i) {
+            g_poll_waits[i - 1u].next_of_task = g_poll_waits_free;
+            g_poll_waits_free = static_cast<uint32_t>(i);
+        }
+    }
+    const uint32_t at = g_poll_waits_free;
+    PollWait& w = g_poll_waits[at - 1u];
+    g_poll_waits_free = w.next_of_task;
+    w = PollWait{&head, t.slot, events, head, 0, t.poll_waits};
+    if (head) g_poll_waits[head - 1u].prev = at;
+    head = t.poll_waits = at;
+    return true;
+}
+
+void end_poll_waits(Task& t) {
+    while (const uint32_t at = t.poll_waits) {
+        PollWait& w = g_poll_waits[at - 1u];
+        (w.prev ? g_poll_waits[w.prev - 1u].next : *w.head) = w.next;
+        if (w.next) g_poll_waits[w.next - 1u].prev = w.prev;
+        t.poll_waits = w.next_of_task;
+        w = PollWait{nullptr, 0, 0, 0, 0, g_poll_waits_free};
+        g_poll_waits_free = at;
+    }
+}
+
+void kick_idle_cpu_for(size_t task_idx);
+
+// Wakes the tasks that poll for one of the events; they look again.
+void wake_pollers(uint32_t& head, uint16_t events) {
+    for (uint32_t at = head; at != 0;) {
+        const PollWait& w = g_poll_waits[at - 1u];
+        const uint32_t slot = w.task;
+        const bool wanted = (w.events & events) != 0;
+        at = w.next;
+        if (!wanted) continue;
+        while (at != 0 && g_poll_waits[at - 1u].task == slot) at = g_poll_waits[at - 1u].next;
+        g_tasks[slot].set_state(TaskState::kRunnable);
+        kick_idle_cpu_for(slot);
+    }
+}
+
 void Task::set_state(TaskState s) {
     if (ending && (s == TaskState::kRunnable || s == TaskState::kBlocked)) return;
+    if (poll_waits != 0 && s != TaskState::kBlocked) end_poll_waits(*this);
     if (wait_kind != WaitOn::kNothing) {
         WaitList& l = wait_list(wait_kind, wait_id);
         (wait_prev ? g_tasks[wait_prev - 1u].wait_next : l.first) = wait_next;
@@ -2243,6 +2333,7 @@ void close_pipe_end(uint32_t idx, bool writer) {
     uint32_t& open = writer ? p->write_open : p->read_open;
     if (open > 0) --open;
     wake_pipe_waiters(idx, 0);
+    wake_pollers(p->pollers, kPollAny); // one of them may have had the descriptor that was closed
     if (p->read_open == 0 && p->write_open == 0) pipe_free(idx);
 }
 
@@ -2271,6 +2362,33 @@ void wake_task_waiters(const Task& exited) {
     for_waiters(WaitOn::kTask, exited.id, wake);
     for_waiters(WaitOn::kTask, 0, wake); // any task
     for_waiters(WaitOn::kChild, exited.parent_tid, wake);
+}
+
+// Tells the tasks that poll a pipe what its state allows now.
+void wake_pipe_pollers(Pipe& p) {
+    if (p.pollers == 0) return;
+    uint16_t events = 0;
+    if (p.used() > 0) events |= abi::kPollIn;
+    if (p.space() >= kPipeBuf) events |= abi::kPollOut;
+    if (p.read_open == 0 || p.write_open == 0) events |= abi::kPollHup;
+    wake_pollers(p.pollers, events);
+}
+
+bool* pipe_nonblock(const FdEntry& fd) {
+    Pipe* p = active_pipe(fd.service_idx);
+    return p ? &p->nonblock[fd.kind == FdKind::kPipeWrite] : nullptr;
+}
+
+bool nonblocking(const FdEntry& fd, const abi::Sqe& sqe) {
+    if ((sqe.flags & abi::kSqeFlagNonBlock) != 0) return true;
+    if (!is_pipe(fd)) return fd.file != 0 && g_open_files[fd.file].nonblock;
+    const bool* set = pipe_nonblock(fd);
+    return set && *set;
+}
+
+// Reads and writes of a kServePoll server's file tell it when they must not wait.
+uint32_t nonblock_flag(const ServiceEndpoint& svc, const FdEntry& fd, const abi::Sqe& sqe) {
+    return svc.polls && nonblocking(fd, sqe) ? uint32_t{abi::kIpcFlagNonBlock} : 0u;
 }
 
 bool any_client_alive() {
@@ -2559,6 +2677,17 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only);
 void close_task_fds(Task& t);
 void reap_task(Task& child);
 
+// A server has told nothing about its files any more.
+void forget_readiness(uint32_t svc_idx) {
+    const auto forget = [](Readiness& r) {
+        wake_pollers(r.pollers, kPollAny);
+        r = Readiness{};
+    };
+    forget(g_services[svc_idx].ready);
+    for (size_t i = 1; i < g_open_files.size(); ++i)
+        if (g_open_files[i].refs != 0 && g_open_files[i].service_idx == svc_idx) forget(g_open_files[i].ready);
+}
+
 // Makes another CPU that runs t look at its state.
 void interrupt_task(const Task& t) {
     const int32_t cpu = __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE);
@@ -2569,6 +2698,8 @@ void interrupt_task(const Task& t) {
 // Drops whatever an ending task waits for.
 void forget_waits(Task& t) {
     t.sleep_until = 0;
+    t.poll_until = 0;
+    t.poll_interrupted = false;
     t.blocked_pipe_idx = -1;
     t.blocked_space_svc1 = 0;
     t.blocked_wait_tid = -1;
@@ -2988,6 +3119,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.terminal = (sqe.op_flags & abi::kServeTerminal) != 0;
     svc.streaming = (sqe.op_flags & abi::kServeStreaming) != 0;
     svc.open_notify = !svc.is_prefix && (sqe.op_flags & abi::kServeOpenNotify) != 0;
+    svc.polls = (sqe.op_flags & abi::kServePoll) != 0;
     svc.active = true;
     return static_cast<int32_t>(i);
 }
@@ -4015,6 +4147,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t avail = p.space();
         if (n > avail) n = n <= kPipeBuf ? 0 : avail;
         if (n == 0) {
+            if (sqe.len && nonblocking(fd, sqe)) return abi::kErrWouldBlock;
             // A producer may fill the pipe before the shell has spawned the
             // next stage on another CPU. Wake on a read or last reader close.
             if (sqe.len && (sqe.flags & abi::kSqeFlagWaitReply)) {
@@ -4042,6 +4175,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             p.passed_shm = pshm;
         }
         wake_pipe_waiters(pidx, 1);
+        wake_pipe_pollers(p);
         return static_cast<int32_t>(done);
     }
     if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size() || !g_services[fd.service_idx].active) {
@@ -4058,6 +4192,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     msg.op = sqe.opcode;
     msg.file_offset = resize ? sqe.offset : sqe.aux[1];
     msg.fid = fd.server_fid;
+    msg.reserved = resize ? 0 : nonblock_flag(svc, fd, sqe);
+    if (msg.reserved && svc.terminal && !svc.room()) return abi::kErrWouldBlock;
 
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
@@ -4212,6 +4348,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t avail = p.tail - p.head;
         if (avail == 0) {
             if (p.write_open == 0) return 0;
+            if (nonblocking(fd, sqe)) return abi::kErrWouldBlock;
             t->wait_on(WaitOn::kPipe, fd.service_idx);
             t->blocked_pipe_idx = static_cast<int32_t>(fd.service_idx);
             t->blocked_pipe_dir = 1;
@@ -4236,6 +4373,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t chunk = n - done < p.cap - at ? n - done : p.cap - at;
             if (!copy_to_user(dst_va + done, p.buf + at, chunk)) {
                 if (done > 0) wake_pipe_waiters(fd.service_idx, 2);
+                if (done > 0) wake_pipe_pollers(p);
                 return (done > 0) ? static_cast<int32_t>(done) : abi::kErrPerm;
             }
             p.head += chunk;
@@ -4248,6 +4386,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pshm, sizeof(pshm));
         }
         wake_pipe_waiters(fd.service_idx, 2);
+        wake_pipe_pollers(p);
         return static_cast<int32_t>(done);
     }
     if (fd.kind == FdKind::kTicks) {
@@ -5109,6 +5248,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         msg.shm_offset = static_cast<uint32_t>(sqe.offset);
         msg.file_offset = sqe.aux[1];
         msg.fid = fd.server_fid;
+        msg.reserved = nonblock_flag(svc, fd, sqe);
         if (svc.remote_cpu != 0) {
             if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
             g_hal->ipi_send(g_sec_cpu_id);
@@ -5171,16 +5311,25 @@ int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return abi::kErrAgain;
 }
 
-void queue_close(ServiceEndpoint& svc, const LateClose& c) {
+void queue_note(ServiceEndpoint& svc, const ServiceNote& n) {
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
-    msg.client_id = c.client_id;
-    msg.client_uid = c.uid;
-    msg.client_gid = c.gid;
-    msg.op = static_cast<uint32_t>(abi::OpCode::kClose);
-    msg.fid = c.fid;
+    msg.client_id = n.client_id;
+    msg.client_uid = n.uid;
+    msg.client_gid = n.gid;
+    msg.op = static_cast<uint32_t>(n.op);
+    msg.fid = n.fid;
+    msg.file_offset = n.token;
     ++svc.tail;
+}
+
+bool send_note(uint32_t svc_idx, const ServiceNote& n) {
+    ServiceEndpoint& svc = g_services[svc_idx];
+    if (!svc.late_notes.empty() || !svc.room()) return svc.late_notes.push_back(n) != nullptr;
+    queue_note(svc, n);
+    wake_service_waiters(svc_idx);
+    return true;
 }
 
 // Tells a server one of its opens went away. Prefix servers hold per-open fids shared
@@ -5198,27 +5347,29 @@ void notify_service_close(Task& t, size_t fd_idx) {
             if (fi != fd_idx && e.kind == FdKind::kService && e.service_idx == fd.service_idx && e.server_fid == fd.server_fid) return;
         }
     }
-    const LateClose c{t.id, fd.server_fid, t.uid, t.gid};
-    if (!svc.room()) {
-        (void)svc.late_closes.push_back(c);
-        return;
+    (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kClose, t.id, fd.server_fid, 0, t.uid, t.gid});
+}
+
+// Closes what a descriptor names; tasks that poll it look again.
+void close_entry(Task& t, size_t fd_idx) {
+    const FdEntry& fd = t.fds[fd_idx];
+    if (fd.file != 0) wake_pollers(g_open_files[fd.file].ready.pollers, kPollAny);
+    if (is_pipe(fd)) {
+        close_pipe_fd(fd);
+    } else if (fd.kind == FdKind::kService) {
+        if (fd.service_idx < g_services.size()) wake_pollers(g_services[fd.service_idx].ready.pollers, kPollAny);
+        notify_service_close(t, fd_idx);
+    } else {
+        (void)release_open(fd);
+        if (fd.kind == FdKind::kDevKcons) kcons_release(static_cast<int32_t>(t.pid));
     }
-    queue_close(svc, c);
-    wake_service_waiters(fd.service_idx);
 }
 
 int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     if (!process_of(t).fds.open(sqe.handle)) {
         return abi::kErrBadFd;
     }
-    const FdEntry& fd = process_of(t).fds[sqe.handle];
-    if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
-        close_pipe_fd(fd);
-    } else if (fd.kind == FdKind::kService) {
-        notify_service_close(*t, sqe.handle);
-    } else if (fd.kind == FdKind::kDevKcons) {
-        kcons_release(static_cast<int32_t>(t->pid));
-    }
+    close_entry(process_of(t), sqe.handle);
     process_of(t).fds.drop(sqe.handle);
     return abi::kErrOk;
 }
@@ -5229,12 +5380,14 @@ int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
     if (oldfd == sqe.op_flags) return static_cast<int32_t>(oldfd);
     int32_t newfd = static_cast<int32_t>(sqe.op_flags);
     const bool lowest = sqe.op_flags == abi::kDupLowest;
+    if (lowest && sqe.aux[0] >= g_fd_limit) return abi::kErrInval;
     if (!lowest && (newfd < 0 || static_cast<size_t>(newfd) >= g_fd_limit)) return abi::kErrBadFd;
     if (!lowest && !process_of(t).fds.reserve(static_cast<size_t>(newfd) + 1u)) return abi::kErrNoMem;
     if (!retain_open(process_of(t).fds[oldfd])) return abi::kErrNoMem;
     const FdEntry src = process_of(t).fds[oldfd];
     if (lowest) {
-        newfd = process_of(t).fds.add(src, t->reserve_stdio ? 3 : 0);
+        const size_t from = static_cast<size_t>(sqe.aux[0]);
+        newfd = process_of(t).fds.add(src, t->reserve_stdio && from < 3 ? 3 : from);
         if (newfd < 0) {
             (void)release_open(src);
             return newfd;
@@ -5251,7 +5404,7 @@ int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
     return newfd;
 }
 
-uint16_t poll_fd(const FdEntry& fd) {
+uint16_t pipe_events(const FdEntry& fd) {
     uint16_t rev = 0;
     auto readable = [&](const Pipe& p) {
         if (p.used() > 0) rev |= abi::kPollIn;
@@ -5261,43 +5414,147 @@ uint16_t poll_fd(const FdEntry& fd) {
         if (p.space() >= kPipeBuf && (!room_needs_reader || p.read_open > 0)) rev |= abi::kPollOut;
         if (p.read_open == 0) rev |= abi::kPollHup;
     };
-    if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
-        const Pipe* p = active_pipe(fd.service_idx);
-        if (p && fd.kind == FdKind::kPipeWrite) writable(*p, false);
-        else if (p) readable(*p);
-        if (fd.kind == FdKind::kSocket) {
-            if (const Pipe* out = active_pipe(fd.server_fid)) writable(*out, true);
-        }
-        return p || fd.kind == FdKind::kSocket ? rev : abi::kPollIn;
+    const Pipe* p = active_pipe(fd.service_idx);
+    if (p && fd.kind == FdKind::kPipeWrite) writable(*p, false);
+    else if (p) readable(*p);
+    if (fd.kind == FdKind::kSocket) {
+        if (const Pipe* out = active_pipe(fd.server_fid)) writable(*out, true);
     }
-    rev = abi::kPollIn;
-    if (fd.kind == FdKind::kService && fd.service_idx < g_services.size() && g_services[fd.service_idx].active &&
-        g_services[fd.service_idx].room()) rev |= abi::kPollOut;
-    return rev;
+    return p || fd.kind == FdKind::kSocket ? rev : uint16_t{abi::kPollIn};
 }
 
-// Any number of descriptors up to the limit of a task; negative ones are skipped.
-int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
-    const size_t count = sqe.len;
-    if (count == 0 || count > g_fd_limit) return abi::kErrInval;
+// Where the readiness of a descriptor is kept, nullptr when its server does not tell it.
+Readiness* file_readiness(const Task* t, FdEntry& fd, bool* no_memory) {
+    if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size()) return nullptr;
+    ServiceEndpoint& svc = g_services[fd.service_idx];
+    if (!svc.active || !svc.polls || svc.remote_cpu != 0 || svc.owner_task_idx == process_of(t).slot) return nullptr;
+    const bool own = svc.is_prefix || svc.open_notify;
+    OpenFile* f = own ? open_file(fd) : nullptr;
+    *no_memory = own && !f;
+    if (*no_memory) return nullptr;
+    Readiness& r = f ? f->ready : svc.ready;
+    if (r.answer_by == 0) {
+        *no_memory = !send_note(fd.service_idx, ServiceNote{abi::OpCode::kPoll, t->pid, fd.server_fid, fd.file, t->uid, t->gid});
+        if (*no_memory) return nullptr;
+        r.answer_by = reply_deadline();
+    }
+    return &r;
+}
+
+// Looks at every descriptor and prepares the wait for them unless one is ready. *answer_by is when to stop waiting
+// for servers that have not told anything yet. Any number up to the limit of a task; negative ones are skipped.
+int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by) {
+    FdTable& fds = process_of(t).fds;
     abi::PollFd pfds[16];
     int32_t ready = 0;
-    for (size_t at = 0; at < count;) {
-        const size_t n = count - at < 16u ? count - at : 16u;
+    for (size_t at = 0; at < sqe.len;) {
+        const size_t n = sqe.len - at < 16u ? sqe.len - at : 16u;
         const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr + at * sizeof(abi::PollFd));
         if (!copy_from_user(pfds, va, n * sizeof(abi::PollFd))) return abi::kErrPerm;
         for (size_t i = 0; i < n; ++i) {
             abi::PollFd& p = pfds[i];
             p.revents = 0;
             if (p.fd < 0) continue;
-            const uint16_t rev = process_of(t).fds.open(static_cast<uint32_t>(p.fd)) ? poll_fd(process_of(t).fds[static_cast<size_t>(p.fd)]) : uint16_t{abi::kPollNval};
-            p.revents = static_cast<uint16_t>(rev & (p.events | abi::kPollHup | abi::kPollNval));
+            const uint16_t wanted = static_cast<uint16_t>(p.events | abi::kPollHup | abi::kPollNval);
+            uint16_t rev = abi::kPollIn;
+            uint32_t *list = nullptr, *out_list = nullptr;
+            if (!fds.open(static_cast<uint32_t>(p.fd))) {
+                rev = abi::kPollNval;
+            } else if (FdEntry& fd = fds[static_cast<size_t>(p.fd)]; is_pipe(fd)) {
+                rev = pipe_events(fd);
+                if (Pipe* in = active_pipe(fd.service_idx)) list = &in->pollers;
+                Pipe* out = fd.kind == FdKind::kSocket ? active_pipe(fd.server_fid) : nullptr;
+                if (out) out_list = &out->pollers;
+            } else {
+                bool no_memory = false;
+                if (Readiness* r = file_readiness(t, fd, &no_memory)) {
+                    rev = r->events;
+                    list = &r->pollers;
+                    if (!r->known && !has_passed(r->answer_by) && r->answer_by > *answer_by) *answer_by = r->answer_by;
+                } else if (no_memory) {
+                    return abi::kErrNoMem;
+                } else if (fd.kind == FdKind::kService && fd.service_idx < g_services.size() &&
+                           g_services[fd.service_idx].active && g_services[fd.service_idx].room()) {
+                    rev |= abi::kPollOut;
+                }
+            }
+            p.revents = static_cast<uint16_t>(rev & wanted);
             if (p.revents != 0) ++ready;
+            // A pipe has one list for both ends, and a socket pair reads from one and writes to the other.
+            const uint16_t in_events = out_list ? static_cast<uint16_t>(wanted & ~abi::kPollOut) : wanted;
+            const uint16_t out_events = static_cast<uint16_t>(wanted & ~abi::kPollIn);
+            if ((list && !add_poll_wait(*t, *list, in_events)) || (out_list && !add_poll_wait(*t, *out_list, out_events))) return abi::kErrNoMem;
         }
         if (!copy_to_user(va, pfds, n * sizeof(abi::PollFd))) return abi::kErrPerm;
         at += n;
     }
     return ready;
+}
+
+int32_t handle_poll(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const auto ended = [t](int32_t status) {
+        end_poll_waits(*t);
+        t->poll_until = t->sleep_until = 0;
+        return status;
+    };
+    if (sqe.len > g_fd_limit) return ended(abi::kErrInval);
+    if (t->poll_interrupted && !t->in_signal) {
+        t->poll_interrupted = false;
+        return ended(abi::kErrIntr);
+    }
+    constexpr uint64_t kPassed = 1, kNever = ~uint64_t{0};
+    if (t->poll_until == 0) {
+        t->poll_until = sqe.op_flags == 0 ? kPassed : sqe.op_flags == abi::kPollForever ? kNever : time_after_ms(sqe.op_flags);
+    }
+    uint64_t wake_at = 0;
+    const int32_t ready = look_at_fds(t, sqe, &wake_at);
+    const bool over = ready != 0 || has_passed(t->poll_until);
+    if (ready < 0 || (over && wake_at == 0)) return ended(ready);
+    if (!over) wake_at = t->poll_until == kNever ? 0 : t->poll_until;
+    t->sleep_until = wake_at;
+    t->sleep_op = sqe.opcode;
+    note_task_deadline(*t, wake_at);
+    t->set_state(TaskState::kBlocked);
+    if (t->ending) end_poll_waits(*t);
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
+// A server tells which events of a file are true now.
+int32_t handle_ready(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle >= g_services.size() || !g_services[sqe.handle].active) return abi::kErrBadFd;
+    ServiceEndpoint& svc = g_services[sqe.handle];
+    if (svc.owner_task_idx != process_of(t).slot || !svc.polls) return abi::kErrPerm;
+    Readiness* r = &svc.ready;
+    if (svc.is_prefix || svc.open_notify) {
+        if (sqe.addr == 0 || sqe.addr >= g_open_files.size()) return abi::kErrNoEnt;
+        OpenFile& f = g_open_files[static_cast<size_t>(sqe.addr)];
+        if (f.refs == 0 || f.service_idx != sqe.handle || f.server_fid != sqe.len) return abi::kErrNoEnt;
+        r = &f.ready;
+    }
+    const bool first = !r->known;
+    r->known = true;
+    r->events = static_cast<uint16_t>(sqe.op_flags & (abi::kPollIn | abi::kPollOut | abi::kPollHup));
+    if (first || r->events != 0) wake_pollers(r->pollers, first ? kPollAny : r->events);
+    return abi::kErrOk;
+}
+
+int32_t handle_file_status(Task* t, const abi::Sqe& sqe) {
+    if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
+    FdEntry& fd = process_of(t).fds[sqe.handle];
+    if ((sqe.op_flags & abi::kStatusSet) != 0) {
+        if ((sqe.op_flags & ~(abi::kStatusSet | abi::kStatusNonBlock)) != 0) return abi::kErrInval;
+        const bool on = (sqe.op_flags & abi::kStatusNonBlock) != 0;
+        OpenFile* f = is_pipe(fd) ? nullptr : open_file(fd);
+        bool* set = is_pipe(fd) ? pipe_nonblock(fd) : f ? &f->nonblock : nullptr;
+        if (!set) return abi::kErrNoMem;
+        *set = on;
+    } else if (sqe.op_flags != abi::kStatusGet) {
+        return abi::kErrInval;
+    }
+    constexpr uint32_t kOpenBits = abi::kOpenRead | abi::kOpenWrite | abi::kOpenAppend;
+    return static_cast<int32_t>((fd.flags & kOpenBits) | (nonblocking(fd, abi::Sqe{}) ? abi::kStatusNonBlock : 0u) |
+                                (is_pipe(fd) ? abi::kStatusPipe : 0u));
 }
 
 // Hands two new descriptors to the caller, or opens none.
@@ -5345,9 +5602,9 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     msg.reserved = (msg.reserved & 0xFFFF0000u) | endpoint;
     if (!copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
     ++svc.head;
-    if (!svc.late_closes.empty()) {
-        queue_close(svc, svc.late_closes[0]);
-        svc.late_closes.erase(0);
+    if (!svc.late_notes.empty()) {
+        queue_note(svc, svc.late_notes[0]);
+        svc.late_notes.erase(0);
     }
     if (svc.head == svc.tail) service_drained(endpoint);
     wake_space_waiters(endpoint);
@@ -6668,14 +6925,7 @@ Task* find_task_by_id(uint32_t tid) {
 
 void close_task_fds(Task& t) {
     for (size_t i = 0; i < t.fds.size(); ++i) {
-        const FdEntry& fd = t.fds[i];
-        if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
-            close_pipe_fd(fd);
-        } else if (fd.kind == FdKind::kService) {
-            notify_service_close(t, i);
-        } else if (fd.kind == FdKind::kDevKcons) {
-            kcons_release(static_cast<int32_t>(t.pid));
-        }
+        close_entry(t, i);
         t.fds[i].kind = FdKind::kNone;
     }
     t.fds.release();
@@ -7155,6 +7405,8 @@ struct DynamicElfStage {
     t.last_cpu = current_cpu();
     t.sleep_until = 0;
     t.alarm_at = 0;
+    t.poll_until = 0;
+    t.poll_interrupted = false;
     for (size_t s = 0; s < 32; ++s) t.sig_handlers[s] = 0;
     t.sig_stack_top = 0;
     t.pending_sig_mask = 0;
@@ -7301,7 +7553,8 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
         service_drained(i);
         svc.active = false;
         svc.free_queue();
-        svc.late_closes.release();
+        svc.late_notes.release();
+        if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
         wake_space_waiters(static_cast<uint32_t>(i));
         svc.remote_cpu = 0;
         svc.path.release();
@@ -7412,6 +7665,8 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         if (g_hal->ctx_store) g_hal->ctx_store(&t.ctx);
         t.saved_sig_ctx = t.ctx;
         t.in_signal = true;
+        if (t.poll_until != 0) t.poll_interrupted = true;
+        t.poll_until = 0;
         Task* cur = current_task();
         const hal::AspaceId prev_as = cur ? cur->aspace : hal::kInvalidAspace;
         if (t.aspace != prev_as) g_hal->aspace_switch(t.aspace);
@@ -8570,6 +8825,8 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.blocked_futex_va = 0;
     t.sleep_until = 0;
     t.alarm_at = 0;
+    t.poll_until = 0;
+    t.poll_interrupted = false;
     for (size_t s = 0; s < 32; ++s) t.sig_handlers[s] = 0;
     t.sig_stack_top = 0;
     t.pending_sig_mask = 0;
@@ -8708,6 +8965,8 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.last_cpu = current_cpu();
     child.sleep_until = 0;
     child.alarm_at = 0;
+    child.poll_until = 0;
+    child.poll_interrupted = false;
     for (size_t s = 0; s < 32; ++s) child.sig_handlers[s] = parent->sig_handlers[s];
     child.sig_stack_top = caller->sig_stack_top;
     child.pending_sig_mask = 0;
@@ -9106,6 +9365,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t) ++t->syscalls;
     // A deadline left by a sleep or timed wait the caller did not retry must not wake a later, unrelated block.
     if (t && t->sleep_until != 0 && t->sleep_op != sqe.opcode) t->sleep_until = 0;
+    if (t && static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kPoll) {
+        t->poll_until = 0;
+        if (!t->in_signal) t->poll_interrupted = false;
+    }
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;
@@ -9210,7 +9473,11 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_affinity(t, *target, sqe, should_resched);
         }
         case abi::OpCode::kPoll:
-            return handle_poll(t, sqe);
+            return handle_poll(t, sqe, should_resched);
+        case abi::OpCode::kReady:
+            return handle_ready(t, sqe);
+        case abi::OpCode::kFileStatus:
+            return handle_file_status(t, sqe);
         case abi::OpCode::kYield:
             *should_resched = true;
             return abi::kErrOk;
@@ -9396,7 +9663,7 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
     const bool wait_io = (sqe.flags & abi::kSqeFlagWaitReply) &&
                          (sqe.opcode == static_cast<uint8_t>(abi::OpCode::kRead) ||
                           sqe.opcode == static_cast<uint8_t>(abi::OpCode::kWrite));
-    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd || wait_io || t->blocked_space_svc1)) {
+    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || t->blocked_space_svc1)) {
         *retry_in_place = true;
         return res;
     }
@@ -10885,6 +11152,8 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.last_cpu = current_cpu();
     t.sleep_until = 0;
     t.alarm_at = 0;
+    t.poll_until = 0;
+    t.poll_interrupted = false;
     for (size_t s = 0; s < 32; ++s) t.sig_handlers[s] = 0;
     t.sig_stack_top = 0;
     t.pending_sig_mask = 0;

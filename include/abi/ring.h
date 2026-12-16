@@ -65,7 +65,8 @@ enum class OpCode : uint8_t {
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
     kShmUnmap  = 28, // handle = shm_id: drops the caller's mapping and creator/pin reference, frees at refcount 0 -> 0
     kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
-    kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
+    kPoll      = 30, // waits for events of descriptors (addr = PollFd*, len = count) for op_flags ms, 0 = only looks,
+                     // kPollForever = no limit -> ready count, kErrIntr: a signal was handled
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
     kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
     kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0;
@@ -88,7 +89,7 @@ enum class OpCode : uint8_t {
                        // (kErrTooBig when it has CPUs above 30). Else addr/len = uint32_t[] mask, op_flags = kAffinityGet/Set;
                        // get returns the full mask size in bytes
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
-    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free) -> newfd
+    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free from aux[0] on) -> newfd
     kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
     kAdvise      = 51, // madvise/msync: addr=va, len=bytes, op_flags=AdviseOp -> 0
     kFtruncate   = 52, // handle = writable fd, offset = new byte length
@@ -98,6 +99,10 @@ enum class OpCode : uint8_t {
                        // kExit, faults and fatal signals end the whole process
     kGetId       = 56, // op_flags = 0: id of the process, 1: of the calling thread -> id
     kDebug       = 57, // op_flags = DebugOp: controls another process, see docs/debugging.md
+    kReady       = 58, // kServePoll servers: handle = endpoint, addr = file_offset and len = fid of the kPoll message,
+                       // op_flags = the PollEvents that are true now -> 0, kErrNoEnt once nobody has the file open
+    kFileStatus  = 59, // handle = fd, op_flags = kStatusGet, or kStatusSet with the StatusFlags the open file shall have
+                       // -> its OpenFlags and StatusFlags
 };
 
 // kServe op_flags.
@@ -107,6 +112,9 @@ enum ServeFlags : uint32_t {
     kServeTerminal = 4u, // answers kIsatty for its descriptors
     kServeOpenNotify = 8u, // exact path: receives kOpen (file_offset = op_flags), replies fid or error
     kServeStreaming = 16u, // replies take as long as it takes, e.g. until an event: they do not time out
+    kServePoll = 32u, // tells when its files are ready: gets one kPoll message without reply for a file that is polled
+                      // (fid, file_offset) and calls kReady at once and on every change, before a reply that causes
+                      // one; requests may have kIpcFlagNonBlock
 };
 
 enum ProtFlags : uint32_t {
@@ -130,6 +138,7 @@ enum SqeFlags : uint8_t {
     kSqeFlagLink      = 1u << 1, // Linked SQE chain: retry on kErrAgain in-place, cancel rest on error
     kSqeFlagLastFd    = 1u << 2, // Substitute handle with fd produced by preceding kOpen in chain
     kSqeFlagWaitReply = 1u << 3, // Synchronous kWrite: block until server sends kIpcReply
+    kSqeFlagNonBlock  = 1u << 4, // kRead, kWrite: kErrWouldBlock instead of waiting, as on a kStatusNonBlock file
 };
 
 enum OpenFlags : uint32_t {
@@ -141,6 +150,14 @@ enum OpenFlags : uint32_t {
     kOpenExisting = 1u << 7, // suppress implicit creation by legacy write opens
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
 };
+
+// kFileStatus result above the OpenFlags. Descriptors made by kDup2, kFork and kSpawn share the status.
+enum StatusFlags : uint32_t {
+    kStatusNonBlock = 1u << 24,
+    kStatusPipe     = 1u << 25, // a pipe or socket pair
+};
+inline constexpr uint32_t kStatusGet = 0u;
+inline constexpr uint32_t kStatusSet = 1u << 31;
 
 // Optional creation permissions for kOpen and kMkdir. Older clients use server defaults.
 inline constexpr uint32_t kCreateMode = 1u << 6;
@@ -245,6 +262,8 @@ enum PollEvents : uint16_t {
     kPollNval = 1u << 3,
 };
 
+inline constexpr uint32_t kPollForever = 0xFFFFFFFFu;
+
 struct PollFd {
     int32_t  fd;
     uint16_t events;
@@ -335,6 +354,8 @@ enum ErrCode : int32_t {
     kErrExists   = -9,
     kErrIo       = -10, // hardware access faulted
     kErrTooBig   = -11, // argument list/environment exceeds the kernel's ARG_MAX budget (E2BIG)
+    kErrIntr     = -12, // a signal handler ran during the wait (EINTR)
+    kErrWouldBlock = -13, // the file is non-blocking and the operation would have to wait
     kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
     kErrTimedOut = -110,
 };
@@ -344,6 +365,7 @@ enum IpcMsgFlags : uint32_t {
     kIpcFlagLink    = 1u << 16, // next IpcMsg in server queue is linked to this one
     kIpcFlagLastFid = 1u << 17, // substitute fid opened by preceding linked kOpen
     kIpcFlagPathShm = 1u << 18, // path payload is in SHM (msg.shm_id, msg.shm_offset)
+    kIpcFlagNonBlock = 1u << 19, // kServePoll servers: reply kErrWouldBlock instead of waiting
 };
 
 struct IpcMsg {
