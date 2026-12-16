@@ -518,7 +518,9 @@ struct Cg {
                 for (CacheEnt& e : cache)
                     if (e.kind == 2 && e.index == s.index && e.rel == s.rel && e.rel_comp == s.rel_comp) ce = &e;
                 if (!ce) {
-                    CacheEnt e{2, 0, s.index, s.rel, s.rel_comp, vreg(Rc::kV, 4, 1), 0};
+                    // one vreg per component (consecutive numbers), each loaded in place
+                    CacheEnt e{2, 0, s.index, s.rel, s.rel_comp, vreg(Rc::kV), 0};
+                    for (uint8_t k = 1; k < 4; ++k) vreg(Rc::kV);
                     cache.push(e);
                     ce = &cache.back();
                 }
@@ -526,14 +528,13 @@ struct Cg {
                     Opd cond;
                     uint32_t imm = 0;
                     const Opd voff = array_offset(*a, s.index, s.rel, s.rel_comp, cond, imm);
-                    const Opd t = tv();
+                    const Opd d = R(ce->vr + c), t = cond.k != Opd::kNo ? tv() : d;
                     scratch_access(false, t, voff, imm + c * 4u);
                     wait_vm();
-                    if (cond.k != Opd::kNo) valu(VOp::kCndmask, R(ce->vr, c), H(kInl0), t, cond);
-                    else copy(R(ce->vr, c), t);
+                    if (cond.k != Opd::kNo) valu(VOp::kCndmask, d, H(kInl0), t, cond);
                     ce->mask |= static_cast<uint8_t>(1u << c);
                 }
-                o = R(ce->vr, c);
+                o = R(ce->vr + c);
                 break;
             }
             case S::File::kInput:
