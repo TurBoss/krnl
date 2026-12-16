@@ -74,6 +74,11 @@ Mem lmem_alloc(Device& d, uint64_t size, uint64_t align, bool cpu_visible) {
 
 void lmem_free(Device& d, Mem& m) {
     if (!m) return;
+    if (m.sys) {
+        d.base.hw_sys_give(&d.base, m.gtt - pool_gtt(d));
+        m = Mem{};
+        return;
+    }
     if (m.pooled) {
         d.base.vram_give(&d.base, m.lmem - d.scanout.lmem, m.size);
         m = Mem{};

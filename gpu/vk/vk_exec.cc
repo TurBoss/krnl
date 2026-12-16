@@ -682,8 +682,10 @@ struct Exec {
         if (lb->dynamic != 0xffffffffu && lb->dynamic + u.index < sb->ndyn) o += dyn[sb->dyn + lb->dynamic + u.index];
         const uint64_t avail = ds->buffer->size > ds->offset ? ds->buffer->size - ds->offset : 0;
         const uint64_t n = ds->range == VK_WHOLE_SIZE || ds->range > avail ? avail : ds->range;
+        const uint32_t r = d.phys->inst->conn.pipe.max_storage_range; // addressable bytes, 0: the whole range
+        const uint64_t lim = r ? r : 0xffffffffu;
         if (o > 0xffffffffu || !n) return false;
-        h = ds->buffer->mem->gem, off = static_cast<uint32_t>(o), size = static_cast<uint32_t>(n > 0xffffffffu ? 0xffffffffu : n);
+        h = ds->buffer->mem->gem, off = static_cast<uint32_t>(o), size = static_cast<uint32_t>(n > lim ? lim : n);
         mem = ds->buffer->mem;
         return true;
     }

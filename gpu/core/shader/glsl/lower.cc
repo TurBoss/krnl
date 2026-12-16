@@ -455,6 +455,93 @@ struct Lower {
     }
 
     // ---- references ----
+    // GL_ARB_shading_language_packing: n components of `bits` bits, component 0 in the low bits
+    Val pack_norm(const Val& in, uint8_t n, uint32_t bits, bool snorm) {
+        const Type F = mk(Base::kFloat), U = mk(Base::kUint);
+        const Val v = plain(in);
+        const float scale = static_cast<float>((1u << (snorm ? bits - 1u : bits)) - 1u);
+        Val r{};
+        for (uint8_t k = 0; k < n; ++k) {
+            Val c = alu(Op::kMin, F, alu(Op::kMax, F, comp(v, k), fimm(snorm ? -1.0f : 0.0f)), fimm(1.0f));
+            c = alu(Op::kRound, F, alu(Op::kMul, F, c, fimm(scale)));
+            Val u = snorm ? with_type(alu(Op::kF2I, mk(Base::kInt), c), U) : alu(Op::kF2U, U, c);
+            if (snorm) u = alu(Op::kAnd, U, u, uimm((1u << bits) - 1u, U));
+            if (k) u = alu(Op::kShl, U, u, uimm(k * bits, U));
+            r = k ? alu(Op::kOr, U, r, u) : u;
+        }
+        return r;
+    }
+    Val unpack_norm(const Val& in, uint8_t n, uint32_t bits, bool snorm) {
+        const Type F = mk(Base::kFloat), U = mk(Base::kUint), I = mk(Base::kInt);
+        const Val p = plain(in);
+        const float scale = static_cast<float>((1u << (snorm ? bits - 1u : bits)) - 1u);
+        Val r = tmp(mk(Base::kFloat, n));
+        for (uint8_t k = 0; k < n; ++k) {
+            Val f;
+            if (snorm) { // sign extension: the field to the top, then an arithmetic shift down
+                Val s = alu(Op::kShl, U, p, uimm(32u - (k + 1u) * bits, U));
+                f = alu(Op::kI2F, F, alu(Op::kIShr, I, with_type(s, I), uimm(32u - bits, U)));
+            } else {
+                f = alu(Op::kU2F, F, alu(Op::kAnd, U, alu(Op::kUShr, U, p, uimm(k * bits, U)), uimm((1u << bits) - 1u, U)));
+            }
+            f = alu(Op::kDiv, F, f, fimm(scale));
+            if (snorm) f = alu(Op::kMax, F, f, fimm(-1.0f)); // -2^(bits-1) maps below -1
+            emit(Op::kMov, dst(r, 0, static_cast<uint8_t>(1u << k)), src(bcast(f, 4)));
+        }
+        return r;
+    }
+    // Half-float bits of f, rounded to nearest even; NaN stays NaN, overflow becomes infinity
+    Val half_bits(const Val& f) {
+        const Type F = mk(Base::kFloat), U = mk(Base::kUint), B = mk(Base::kBool);
+        auto u = [&](uint32_t x) { return uimm(x, U); };
+        const Val bits = with_type(f.neg || f.abs ? alu(Op::kMov, F, f) : f, U);
+        const Val sign = alu(Op::kAnd, U, alu(Op::kUShr, U, bits, u(16)), u(0x8000));
+        const Val ab = alu(Op::kAnd, U, bits, u(0x7fffffff));
+        const Val odd = alu(Op::kAnd, U, alu(Op::kUShr, U, ab, u(13)), u(1));
+        const Val norm = alu(Op::kUShr, U, alu(Op::kIAdd, U, alu(Op::kIAdd, U, ab, u(0xc8000fffu)), odd), u(13)); // - (112 << 23) + 0xfff
+        // below 2^-14: adding 0.5 leaves the rounded subnormal half in the low mantissa bits
+        const Val sub = alu(Op::kISub, U, with_type(alu(Op::kAdd, F, with_type(ab, F), fimm(0.5f)), U), u(0x3f000000));
+        Val h = sel(alu(Op::kULt, B, ab, u(0x38800000)), sub, norm);
+        h = sel(alu(Op::kUGe, B, ab, u(0x477ff000)), u(0x7c00), h); // 65520 and up round to infinity
+        h = sel(alu(Op::kUGe, B, ab, u(0x7f800001)), u(0x7e00), h);
+        return alu(Op::kOr, U, h, sign);
+    }
+    // Float of the half in bits [shift, shift + 16) of p
+    Val half_float(const Val& p, uint32_t shift) {
+        const Type F = mk(Base::kFloat), U = mk(Base::kUint), B = mk(Base::kBool);
+        auto u = [&](uint32_t x) { return uimm(x, U); };
+        const Val h = shift ? alu(Op::kUShr, U, p, u(shift)) : p;
+        const Val mag = alu(Op::kShl, U, alu(Op::kAnd, U, h, u(0x7fff)), u(13));
+        const Val e = alu(Op::kAnd, U, mag, u(0x0f800000));
+        const Val norm = alu(Op::kIAdd, U, mag, u(0x38000000)); // exponent bias 15 to 127
+        const Val inf = alu(Op::kIAdd, U, norm, u(0x38000000));
+        // subnormal: 2^-14 * (1 + m) - 2^-14
+        const Val den = with_type(alu(Op::kAdd, F, with_type(alu(Op::kIAdd, U, norm, u(0x00800000)), F), fimm(-0x1p-14f)), U);
+        Val o = sel(alu(Op::kIEq, B, e, u(0)), den, norm);
+        o = sel(alu(Op::kIEq, B, e, u(0x0f800000)), inf, o);
+        o = alu(Op::kOr, U, o, alu(Op::kShl, U, alu(Op::kAnd, U, h, u(0x8000)), u(16)));
+        return with_type(o, F);
+    }
+
+    // Determinant of the square sub-matrix of m over the columns and rows in the masks, expanded along its
+    // first column
+    Val minor_det(const Val& m, uint8_t cols, uint8_t rows) {
+        const uint8_t c0 = static_cast<uint8_t>(__builtin_ctz(cols)), rest = static_cast<uint8_t>(cols & (cols - 1u));
+        Val col = m;
+        static_index(col, c0);
+        if (!rest) return comp(col, static_cast<uint8_t>(__builtin_ctz(rows)));
+        Val acc{};
+        bool first = true, odd = false;
+        for (uint8_t r = 0; r < 4; ++r) {
+            if (!(rows >> r & 1u)) continue;
+            const Val sub = minor_det(m, rest, static_cast<uint8_t>(rows & ~(1u << r)));
+            const Val e = odd ? neg(comp(col, r)) : comp(col, r);
+            acc = first ? alu(Op::kMul, mk(Base::kFloat), e, sub) : alu(Op::kMad, mk(Base::kFloat), e, sub, acc);
+            first = false, odd = !odd;
+        }
+        return acc;
+    }
+
     void static_index(Val& v, uint32_t k) {
         const Type t = v.t;
         if (v.vtx) {
@@ -1296,6 +1383,43 @@ Val Lower::intrin(const Node& n) {
                 static_index(c, j);
                 emit(Op::kMov, dst(r, i, static_cast<uint8_t>(1u << j)), src(bcast(comp(c, i), 4)));
             }
+        return r;
+    }
+    case In::kDeterminant: {
+        const uint8_t all = static_cast<uint8_t>((1u << a[0].t.cols) - 1u);
+        return minor_det(plain(a[0]), all, all);
+    }
+    case In::kInverse: {
+        // adj(M) / det(M): element (column c, row r) is the cofactor of row c, column r
+        const Val m = plain(a[0]);
+        const uint8_t all = static_cast<uint8_t>((1u << rt.cols) - 1u);
+        const Val rd = f1(Op::kRcp, minor_det(m, all, all));
+        Val r = tmp(rt);
+        for (uint8_t c = 0; c < rt.cols; ++c)
+            for (uint8_t w = 0; w < rt.rows; ++w) {
+                const Val cof = minor_det(m, static_cast<uint8_t>(all & ~(1u << w)), static_cast<uint8_t>(all & ~(1u << c)));
+                emit(Op::kMul, dst(r, c, static_cast<uint8_t>(1u << w)), src(bcast((c + w) & 1 ? neg(cof) : cof, 4)), src(bcast(rd, 4)));
+            }
+        return r;
+    }
+    case In::kPackUnorm2x16: return pack_norm(a[0], 2, 16, false);
+    case In::kPackSnorm2x16: return pack_norm(a[0], 2, 16, true);
+    case In::kPackUnorm4x8: return pack_norm(a[0], 4, 8, false);
+    case In::kPackSnorm4x8: return pack_norm(a[0], 4, 8, true);
+    case In::kUnpackUnorm2x16: return unpack_norm(a[0], 2, 16, false);
+    case In::kUnpackSnorm2x16: return unpack_norm(a[0], 2, 16, true);
+    case In::kUnpackUnorm4x8: return unpack_norm(a[0], 4, 8, false);
+    case In::kUnpackSnorm4x8: return unpack_norm(a[0], 4, 8, true);
+    case In::kPackHalf2x16: {
+        const Val v = plain(a[0]);
+        const Val lo = half_bits(comp(v, 0)), hi = half_bits(comp(v, 1));
+        return alu(Op::kOr, rt, lo, alu(Op::kShl, rt, hi, uimm(16, rt)));
+    }
+    case In::kUnpackHalf2x16: {
+        Val r = tmp(rt);
+        const Val p = plain(a[0]);
+        for (uint8_t k = 0; k < 2; ++k)
+            emit(Op::kMov, dst(r, 0, static_cast<uint8_t>(1u << k)), src(bcast(half_float(p, k * 16u), 4)));
         return r;
     }
     case In::kLessThan: return binary(kLt, a[0], a[1], rt);

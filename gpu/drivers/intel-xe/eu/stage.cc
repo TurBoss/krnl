@@ -351,7 +351,7 @@ const char* Isel::prologue() {
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, sample positions, coverage masks,
     // push constants, setup data
-    bool fragcoord = false, sample_input = false;
+    bool fragcoord = false, sample_input = false, unlit = false;
     p.per_sample = o.samples > 1 && (o.per_sample || S::per_sample(m));
     Vec<uint32_t> mode;
     if (!mode.resize(ni) || !attr_at.resize(ni)) return "out of memory";
@@ -374,6 +374,8 @@ const char* Isel::prologue() {
         p.fs_inputs.push({io.sem, io.index, flat});
         p.prim_id |= io.sem == S::Sem::kPrimitiveId;
         if (!flat) mode[i] = bary_mode(io), p.bary_mask |= 1u << mode[i];
+        // Gfx6 has no centroid values for unlit pixels, which the derivatives of the others need (elk_private.h)
+        if (!flat && io.centroid && g.verx10 < 70) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
     }
     for (const S::Inst& x : m.code) {
         if (!S::is_interp(x.op) || mode[x.src[0].index] == ~0u) continue;
@@ -402,7 +404,7 @@ const char* Isel::prologue() {
     bool loops = false;
     for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
     halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
-    if (p.kills) {
+    if (p.kills || unlit) {
         // a flag tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
         Opnd f;
         f.r = flag(live_flag);
@@ -510,8 +512,12 @@ const char* Isel::prologue() {
                 else emit(Op::kMov, r, a0);
                 in[i * 4 + c] = r;
             } else if (g.has(Op::kPln)) {
-                const Opnd r = vtmp(Type::kF);
-                emit(Op::kPln, r, Opnd{scalar(grf(at, Type::kF, b)), kNoV}, phys(bary_reg[mode[i]], Type::kF));
+                const Opnd plane{scalar(grf(at, Type::kF, b)), kNoV}, r = vtmp(Type::kF);
+                emit(Op::kPln, r, plane, phys(bary_reg[mode[i]], Type::kF));
+                if (unlit && io.centroid) {
+                    VInst& v = emit(Op::kPln, r, plane, phys(bary_reg[mode[i] - 1], Type::kF));
+                    v.i.pred = kPredNormal, v.i.pred_inv = true, v.i.flag = live_flag, v.partial = true;
+                }
                 in[i * 4 + c] = typed(r, Type::kUD);
             } else {
                 in[i * 4 + c] = interpolated(i, c, x, y);
@@ -747,7 +753,7 @@ void Isel::tex(const S::Inst& x) {
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs, tg4 = op == S::Op::kTg4;
     constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9, kOnes = 1 | 1 << 3 | 1 << 6 | 1 << 9;
     uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] : 0, gather = 0;
-    if (!swz) swz = kIdentity;
+    swz = swz ? swz & 0xfff : kIdentity;
     if (tg4) { // one channel of four texels
         if (!sh.shadow) gather = m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3;
         const uint32_t from = swz >> (3 * gather) & 7;

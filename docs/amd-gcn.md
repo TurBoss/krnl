@@ -50,6 +50,12 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 
 ## Textures
 
+- **Anisotropy:** Sampler::max_aniso maps as radeonsi does:
+  - MAX_ANISO_RATIO = log2 of 1x..16x, ANISO_THRESHOLD ratio / 2, ANISO_BIAS ratio;
+  - PERF_MIP ratio + 6;
+  - ANISO_POINT / ANISO_BILINEAR filters;
+  - ANISO_OVERRIDE on GFX8.
+  PipeCaps::max_aniso (16) follows once the field is in the ABI.
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
@@ -90,6 +96,10 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Vertex formats:** every vertex format but sRGB fetches with a buffer DATA_FORMAT /
   NUM_FORMAT pair: 1, 2 or 4 components of 8, 16 or 32 bits (3 only of 32 bits), UNORM, SNORM,
   USCALED, SSCALED, UINT, SINT and FLOAT (not of 8 bits). BGRA swaps through DST_SEL.
+- **Instance divisors:** the vertex table holds per location {enabled, m, s1, s2} after the
+  16 V#s. The VS fetches base_instance + INSTANCE_ID / divisor, computed as
+  (t + ((n - t) >> s1)) >> s2 with t = mulhi(m, n) (Granlund-Montgomery, exact for 32-bit),
+  else VERTEX_ID. There are no VS variants: every attribute pays a few VALU instructions.
 - **NUM_RECORDS:** bytes on GFX8. On GFX6-7 it counts whole vertices of STRIDE, as radeonsi
   sets it.
 - **pipe_fmt_caps:** derived from the maps draws use:
@@ -99,6 +109,46 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - TexBuffer: texel buffer formats.
   - Vertex: the vertex formats above.
   - No Multisample yet.
+
+## Multisampling (planned)
+
+- **Shader side:** done. TXF on k2DMS / k2DMSArray is IMAGE_LOAD with the sample index after x,
+  y (and the layer), which addresses the samples directly without FMASK (radeonsi's no-FMASK
+  path). Other sampling ops on these targets are refused.
+- **Surfaces:** must be 2D (macro) tiled on GFX6-8 (radeonsi si_choose_tiling, addrlib: no
+  linear or 1D MSAA on real hardware). Today the driver has only LINEAR_ALIGNED / GENERAL and
+  1D_TILED_THIN1 (GB_TILE_MODE 0, 8, 9).
+- **Plan, waiting for a GCN board to test on:**
+  - Per-ASIC GB_TILE_MODE (SI) and GB_MACROTILE_MODE (CIK+) entries: PIPE_CONFIG, TILE_SPLIT,
+    bank width / height, number of banks, macro tile aspect. Values from amdgpu's golden tiling
+    tables (gfx_v6/v7/v8 tiling_mode_table_init, Linux sources via t2 dl linux), selected by
+    device ID as gcn_raster_config does.
+  - Pitch, height and base aligned to the macro tile.
+  - CB: NUM_SAMPLES / NUM_FRAGMENTS, COMPRESSION off (no FMASK). DB_Z_INFO NUM_SAMPLES.
+  - PA_SC_AA_CONFIG, DB_EQAA, sample locations (PipeCaps::sample_pos), PA_SC_AA_MASK and
+    DB_ALPHA_TO_MASK.
+  - 2D_MSAA T#s with LAST_LEVEL = log2(samples).
+  - Resolves and copies through pipe_blit_region with TXF draws.
+  - Caps: sample_counts and kPipeFeatTexMs.
+
+## Queries
+
+- **Samples passed:** each interval takes a 512-byte VRAM slot. ZPASS_DONE events write every
+  RB's 64-bit count (bit 63 = valid) at begin and at end, in 16 bytes per RB. Up to 16 RBs
+  (GFX6-8).
+  - Slots start zeroed. RBs that do not exist never set the valid bits and add nothing.
+  - An EOP fence with a sequence number completes the slot.
+  - DB_COUNT_CONTROL counts exactly (PERFECT_ZPASS_COUNTS, ZPASS_ENABLE from CIK) only for
+    draws with State::count_samples. Other draws, and the static init, disable counting
+    (ZPASS_INCREMENT_DISABLE on SI).
+- **Fences:** an EOP fence into a slot.
+- **Slots:** come from 4 KiB pages of vram_take.
+  - Slots of destroyed queries return once their fence passes.
+  - hw_vram_reclaim gives back the pages once no slot is in use.
+- **Open:**
+  - Time elapsed and timestamps stay on gpu-srv's CPU clock. EOP timestamps need the
+    reference clock (xclk), which comes from the ATOM FirmwareInfo table, not parsed yet.
+  - Primitives generated / written wait for streamout (SAMPLE_STREAMOUTSTATS).
 
 ## Rasterization
 
@@ -116,12 +166,22 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   replaces them by (s, t, 0, 1), with PNT_SPRITE_TOP_1 for kPipeRsPointSpriteLowerLeft.
 - **Flat shading:** kPipeRsFlatShade sets FLAT_SHADE on the unqualified colour inputs, as
   radeonsi does (FLAT_SHADE_ENA is always on).
+- **Two-sided colours:** an FS variant (kGcnFsTwoSide) interpolates the back colour as the
+  parameter after each colour input and selects it where FRONT_FACE is 0. The VS exports
+  kBackColor outputs. Without one, SPI_PS_INPUT_CNTL routes the front colour.
+- **Colour clamp:** an FS variant clamps the outputs of float and normalized targets other than
+  UNORM to [0, 1] (v_max / v_min, NaN to 0). The CB clamps UNORM targets itself.
+- **FragCoord:** x and z come from the SPI as given. y = POS_Y * s5 + s4, where the PS user
+  SGPRs s4 and s5 hold the pipe::coord_rows offset and scale (kPipeRsFragCoordLowerLeft,
+  coord_row). w = 1 / POS_W, since POS_W_FLOAT holds clip w (as in radeonsi's frag_coord_w_rcp).
+- **Polygon stipple:** an FS variant, one per filled face (kGcnFsStippleFront / Back), reads
+  bit x % 32 of row y % 32 from a stipple V# after the scratch V# in the FS texture table.
+  The rows are stored bit-reversed and in target row order; with kPipeRsFragCoordLowerLeft
+  they count from the bottom of the target. Stippled pixels leave only the live mask, so
+  they stay helper lanes for derivatives until export.
 - **Refused, named:**
-  - "two-sided colours";
-  - "polygon stipple";
   - "smooth points";
-  - "smooth lines";
-  - "fragment colour clamp" on targets that are not UNORM.
+  - "smooth lines".
 
 ## Render targets and colour exports
 

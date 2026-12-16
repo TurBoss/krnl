@@ -13,6 +13,8 @@
 //   element (at most 15 including the sizes cbuf below). Both are read through the constant buffer path with
 //   their explicit Offset / ArrayStride / MatrixStride layout. Storage buffers are read-only (Vulkan 1.0 without
 //   vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics): stores and atomics fail the compile.
+//   With SpirvOptions::gfx_storage_buffers, graphics stages read storage blocks as compute does (IR storage buffer
+//   bindings in SpirvReflection::sbufs, below that count) instead, without the constant buffer size limit.
 // - A storage block ending in a runtime array declares kMaxStorageBufferBytes (all of a bound constant buffer);
 //   libvk binds min(range, kMaxStorageBufferBytes) bytes and the backend zero pads to the declared size, so
 //   reads past the bound range return 0.
@@ -75,7 +77,8 @@ struct UboBinding {
     uint32_t size_offset = kNoBinding;         // OpArrayLength: byte offset of the range size in sizes_cbuf
 };
 
-// Compute shader storage buffer (IR storage buffer `unit`).
+// Storage buffer of a compute shader, or of a graphics stage with SpirvOptions::gfx_storage_buffers (IR storage
+// buffer `unit`).
 struct SbufBinding {
     uint32_t set = 0, binding = 0, index = 0;
     uint8_t unit = 0;
@@ -144,6 +147,9 @@ struct SpirvOptions {
     bool dual_source = false; // outputs with Index 1 at Location 0 (Vulkan dualSrcBlend)
     bool sample_shading = false; // SampleId, SamplePosition, SampleMask, Sample inputs and interpolateAt*()
     bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
+    // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);
+    // 0: through constant buffers
+    uint8_t gfx_storage_buffers = 0;
 };
 
 struct SpirvError {

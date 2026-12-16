@@ -1,4 +1,5 @@
-// Host test of the ACPI interpreter, resources, embedded controller and events, and of the x86 idle state rules
+// Host test of the ACPI interpreter, resources, embedded controller and events, and of the x86 idle state rules.
+// test-cpu-speed.cc adds the speed control of the CPUs.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -19,6 +20,8 @@ void* usr::malloc(size_t n) { return ::malloc(n); }
 void  usr::free(void* p) { ::free(p); }
 
 using namespace acpi;
+
+int test_cpu_speed();
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
@@ -226,6 +229,7 @@ int main(int argc, char** argv) {
     }
     test_osi();
     test_idle();
+    fails += test_cpu_speed();
     printf("%s test-acpi: %d failed\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;
 }

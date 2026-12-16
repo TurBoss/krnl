@@ -101,19 +101,17 @@ void emit_block_copy(Device& d, uint32_t cpp, const BltSurf& to, uint32_t dx, ui
 }
 
 // Byte range [off, off + bytes) inside the pool.
-bool in_pool(const Device& d, uint64_t off, uint64_t bytes) { return off <= d.scanout.size && bytes <= d.scanout.size - off; }
-
 // Surface bases 64-byte aligned (xe_migrate rejects others without MEM_COPY), 16-bit pitch and coordinates.
 bool rect_ok(const Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return w && h && !(off & 63) && pitch && !(pitch & 3) && pitch < 0x10000 && (uint64_t{x} + w) * cpp <= pitch &&
            uint64_t{x} + w <= 0x7fff && uint64_t{y} + h <= 0x7fff &&
-           in_pool(d, off + uint64_t{y} * pitch, uint64_t{h - 1} * pitch + uint64_t{x + w} * cpp);
+           pool_has(d, off + uint64_t{y} * pitch, uint64_t{h - 1} * pitch + uint64_t{x + w} * cpp);
 }
 
 // The same for 32-bit words of surfaces that only the block copy reaches
 bool wide_ok(const Device& d, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return !(off & 63) && !(pitch & 3) && pitch <= kMaxBlockPitch && (uint64_t{x} + w) * 4 <= pitch && uint64_t{y} + h <= 0x7fff &&
-           in_pool(d, off + uint64_t{y} * pitch, uint64_t{h - 1} * pitch + (uint64_t{x} + w) * 4);
+           pool_has(d, off + uint64_t{y} * pitch, uint64_t{h - 1} * pitch + (uint64_t{x} + w) * 4);
 }
 
 bool fill(Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
@@ -204,10 +202,11 @@ bool blit_2d_hook(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t pitc
 }
 
 // Reads of video memory cross the bus one by one, so the blitter copies the texels to system memory first.
-bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
+bool read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
                     uint32_t h, uint32_t* dst) {
-    const uint32_t off = vram_off + level_off;
+    const uint64_t off = vram_off + level_off;
     Device& d = dev(self);
+    if (off >= sys_pool(d)) return false; // the CPU reads system memory itself
     constexpr uint32_t kMinTexels = 64, kMaxSmallReads = 8, kColumn = 8192;
     constexpr uint64_t kReadbackBytes = 1u << 20;
     // Pitches from 64 KiB need the block copy, which takes positions within a column
@@ -221,7 +220,7 @@ bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t
     if (!t && small) return false;
     if (!t && d.r3d && !before_cpu_access(d, gpu::pipe::Mem{off, uint64_t{pitch} * (y + h)}, false)) return false;
     SysMem& m = d.readback;
-    if (!m.size && !sysmem_alloc(d, m, kReadbackBytes)) {
+    if (!m.size && !sysmem_alloc(d, m, kReadbackBytes, d.ggtt_heap)) {
         d.log("blt: no system memory for pixel reads, using the CPU");
         self->hw_read_rect = nullptr;
         return false;
@@ -385,7 +384,7 @@ bool blt_init(Device& d) {
 
 // Linear copies as 32 bpp rows of 4096 pixels; unaligned or overlapping ranges use the CPU after a wait.
 bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
-    if (!in_pool(d, dst, bytes) || !in_pool(d, src, bytes)) return false;
+    if (!pool_has(d, dst, bytes) || !pool_has(d, src, bytes)) return false;
     constexpr uint32_t kRow = 16384, kRowsPerCopy = 0x4000;
     const bool overlap = dst < src + bytes && src < dst + bytes;
     if (!overlap && !((dst | src) & 63) && !(bytes & 3)) {
@@ -400,11 +399,12 @@ bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
         if (ok) return true;
     }
     if (!gpu_idle(d)) return false;
-    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem);
+    volatile uint8_t *to = pool_cpu(d, dst), *from = pool_cpu(d, src);
+    if (!to || !from) return false;
     if (dst < src)
-        for (uint64_t i = 0; i < bytes; ++i) p[dst + i] = p[src + i];
+        for (uint64_t i = 0; i < bytes; ++i) to[i] = from[i];
     else
-        for (uint64_t i = bytes; i--;) p[dst + i] = p[src + i];
+        for (uint64_t i = bytes; i--;) to[i] = from[i];
     return true;
 }
 

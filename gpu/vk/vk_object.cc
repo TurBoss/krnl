@@ -619,6 +619,8 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.dual_source = device->phys->inst->conn.pipe.features & abi::kPipeFeatDualSrc;
     opt.sample_shading = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2SampleShading;
     opt.layered_inputs = device->phys->inst->conn.pipe.features & abi::kPipeFeatGeometry;
+    const uint32_t gsb = device->phys->inst->conn.pipe.max_gfx_storage_bufs;
+    opt.gfx_storage_buffers = static_cast<uint8_t>(gsb < 32 ? gsb : 32);
     Vec<gpu::shader::SpecEntry> spec;
     if (const VkSpecializationInfo* si = st.pSpecializationInfo) {
         for (uint32_t i = 0; i < si->mapEntryCount; ++i)

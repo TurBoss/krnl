@@ -325,7 +325,8 @@ bool has_cube_filtering(const Module& m);
 // vec4 5n + 1 .y is set: the filter footprint's texels are fetched on unit seam_unit[u] (k2DArray, bound to
 // u's faces with pipe::seam_texture()) and for kShadowCube compared in the shader with
 // vec4 5n + 2 = (result for ref < texel, ref == texel, ref > texel, clamp ref to [0, 1]), giving r A + B with
-// A = vec4 5n + 3, B = vec4 5n + 4 (the texture swizzle of (r, 0, 0, 1)).
+// A = vec4 5n + 3, B = vec4 5n + 4 (the texture swizzle of (r, 0, 0, 1)). kKeepLodq as the binding leaves LODQ alone.
+constexpr uint16_t kKeepLodq = 0xffff;
 bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out,
                        const uint8_t* seam_unit = nullptr);
 constexpr uint32_t kLodqVec4sPerUnit = 5;

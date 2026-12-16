@@ -292,7 +292,7 @@ public:
     bool image_cs(const In& in);
     bool image_size_cs(const In& in);
     bool compute_modes();
-    bool assign_compute();
+    bool assign_compute(); // storage buffers and images; graphics stages: storage buffers only
     bool compute_input(uint32_t builtin, Sem& sem);
 
     // images (image.cc)

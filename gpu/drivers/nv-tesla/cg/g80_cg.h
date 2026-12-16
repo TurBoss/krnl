@@ -38,7 +38,10 @@ namespace fb::nvt {
 //    s[0x10] uvec3 group id of launch group (0, 0) (z: the launch's slice), USER_PARAM latched per LAUNCH.
 //    c[0] holds per dispatch values: 0x10 uvec3 group counts,
 //      0x20 + 4b storage buffer binding b: bound bytes / 4 (accesses beyond read 0 and are dropped).
+//      kG80ImgInfo + kG80ImgInfoStride * k image k (k-th set bit of img_units): byte offset in its g[] slot, row
+//      pitch, layer (3D: slice) stride, width, height and layers (3D: depth) of the bound level, pitch-linear.
 //    Storage buffer binding b is g[b], b < kG80CsBufs. shared_bytes is SHARED_SIZE (user data at kG80SharedBase).
+//    Image k is g[img_slot[k]], a slot no storage buffer uses; texels converted per G80Options::image_fmt.
 //    With vram_shared, all shared memory is g[kG80SharedSlot] at (ctaid.y * nctaid.x + ctaid.x) * vram_shared.
 //    flush_slot: g[kG80FlushSlot] maps kG80FlushBytes of scratch read by memory barriers.
 inline constexpr uint32_t kG80LocalMax = 0x10000; // l[] per thread the hardware addresses (Mesa nv50 max_tls_space)
@@ -46,6 +49,17 @@ inline constexpr uint32_t kG80SharedMax = 0x4000;  // SHARED_SIZE limit, the fir
 inline constexpr uint32_t kG80SharedBase = 0x20;   // after the hardware words and the launch base user params
 inline constexpr uint32_t kG80CsBufs = 14, kG80SharedSlot = 14, kG80FlushSlot = 15;
 inline constexpr uint32_t kG80FlushBytes = 0x800;
+inline constexpr uint32_t kG80MaxImages = 8, kG80ImgInfo = 0x60, kG80ImgInfoStride = 0x20;
+
+// Storage image texel layout of the bound format: components from bit 0 in memory order
+enum G80ImgKind : uint8_t { kImgUnorm, kImgSnorm, kImgUint, kImgSint, kImgFloat };
+struct G80ImgFmt {
+    uint8_t bits[4] = {}; // per component; 16 float: half, 11 / 10 float: unsigned small floats; 0 ends
+    uint8_t kind = kImgUnorm;
+    bool bgra = false; // memory order B, G, R, A
+    bool srgb = false; // unorm R, G, B sRGB encoded
+    bool operator==(const G80ImgFmt&) const = default;
+};
 
 struct G80Options {
     uint32_t max_gprs = 63;          // r0..r62 ($r63 above REG_ALLOC_TEMP reads 0); lower values force spilling
@@ -54,6 +68,7 @@ struct G80Options {
     bool color0_broadcast = false;   // colour 0 is copied to every render target register (gl_FragColor)
     uint32_t targets = 1;            // render targets for color0_broadcast
     const uint8_t* unit_map = nullptr; // IR sampler unit -> TIC / TSC binding (32 entries), nullptr: the same
+    const G80ImgFmt* image_fmt = nullptr; // CS: per IR image unit (32 entries), the bound format
 };
 
 struct G80Reloc {
@@ -74,6 +89,7 @@ struct G80Program {
     uint32_t local_bytes = 0;  // temp arrays + spills per thread, 16 byte aligned
     uint32_t cbuf_mask = 0;    // program c[] slots read (bit 0 = driver c[0])
     uint32_t tex_mask = 0;     // TIC / TSC units used
+    uint32_t level_mask = 0;   // units of texel fetches and size queries: levels by number, whatever the sampler
     uint32_t ms_units = 0;     // units fetched by sample (k2DMS / k2DMSArray): their shape words in c[0]
     uint32_t insns = 0, spills = 0;
     // VP
@@ -91,11 +107,14 @@ struct G80Program {
     uint32_t fp_ctrl_196c = 0; // FP_CTRL_UNK196C (0x11 with a depth export, as Mesa)
     uint8_t color_mask = 0;    // FP: render targets written
     bool kills = false, writes_depth = false, early_depth = false;
+    bool dual_source = false;  // FP: second source colour of target 0, in the result block of target 1
     bool vertex_id = false, instance_id = false, point_size = false;
     // CS
     uint32_t shared_bytes = 0; // SHARED_SIZE, 0x40 aligned
     uint32_t vram_shared = 0;  // shared memory bytes per group in g[kG80SharedSlot], 0: in s[]
     uint32_t gmem_mask = 0;    // g[] slots of storage buffers used
+    uint32_t img_units = 0;    // IR image units used, at most kG80MaxImages
+    uint8_t img_slot[kG80MaxImages] = {}; // g[] slot of the k-th image
     bool flush_slot = false;
 };
 
