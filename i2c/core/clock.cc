@@ -108,6 +108,8 @@ void clock_init(abi::IoRing& ring) {
     }
 }
 
+uint32_t counter_khz() { return g_ticks_per_ms; }
+
 uint64_t now_us() {
     uint64_t c = 0;
     if (g_ticks_per_ms && counter_read(&c)) {

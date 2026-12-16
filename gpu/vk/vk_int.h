@@ -248,6 +248,8 @@ struct QueryPool {
     Vec<uint32_t> ids; // pipe query id per query (0: not created yet)
 };
 
+constexpr uint32_t kIdleQuery = 1; // pipe query id of the fence that gpu_idle waits for
+
 // Query ended in the current submission, result fetched after the stream
 struct PendingQuery {
     QueryPool* pool;
@@ -297,6 +299,9 @@ struct Display {
 struct Stream {
     Vec<uint32_t> words;
     uint32_t errors = 0; // server-rejected submissions
+    bool idle = false;   // the GPU completed all submissions
+    bool lost = false;   // a GPU reset took work of the device: it stays lost
+    uint32_t losses = 0; // of the process when the device was created (abi::DrmResetStatus)
 };
 
 uint32_t f32_bits(float f);
@@ -360,7 +365,7 @@ struct VkDevice_T {
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
     vki::Vec<vki::PendingQuery> queries;      // query results to fetch
-    uint32_t next_query = 1;                  // pipe query ids (per gpu-srv client)
+    uint32_t next_query = vki::kIdleQuery + 1; // pipe query ids (per gpu-srv client)
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };
 
@@ -381,6 +386,12 @@ const VkAllocationCallbacks* pick(VkDevice_T* d, const VkAllocationCallbacks* a)
 void cs_words(VkDevice_T& d, const uint32_t* w, size_t n);
 void cs_data(VkDevice_T& d, abi::GpuCmdOp op, const uint32_t* args, size_t nargs, const void* data, size_t bytes);
 bool cs_flush(VkDevice_T& d);
+bool gpu_idle(VkDevice_T& d); // waits until the GPU completed every command; false when it is lost
+bool losses_read(Stream& s); // sets Stream::losses; false when the GPU executes nothing any more
+// After commands that began with `errors`
+inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
+    return d.cs.lost || d.cs.errors != errors ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
 uint32_t gem_create(abi::DrmReq& r);
 void gem_close(VkDevice_T& d, uint32_t h);
 bool buf_read(VkDevice_T& d, uint32_t gem, uint64_t off, void* dst, uint64_t bytes);

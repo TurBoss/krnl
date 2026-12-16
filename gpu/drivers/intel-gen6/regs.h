@@ -29,6 +29,8 @@ inline constexpr uint32_t kMaxIdle = 0x54; // of each engine
 inline constexpr uint32_t kRc6Time = 0x138108;
 inline constexpr uint32_t kPcode = 0x138124, kPcodeData = 0x138128, kPcodeData1 = 0x13812c, kPcodeReady = 1u << 31;
 inline constexpr uint32_t kPcodeWriteRc6Vids = 4, kPcodeReadRc6Vids = 5;
+inline constexpr uint32_t kPcodeWriteClockFloor = 8; // lowest CPU and ring clock for a GT clock
+inline constexpr uint32_t kDramClock = 0x145e04, kMemLatency = 0x145d10;
 
 // Fences that show a tiled surface linear in the aperture, 8 bytes each
 inline constexpr uint32_t kFenceLo = 0x100000, kFenceHi = 0x100004, kFenceValid = 1, kFenceTileY = 2;
@@ -52,6 +54,10 @@ inline constexpr uint32_t kXyMonoSrcCopyImm = 2u << 29 | 0x71u << 22 | 5;
 inline constexpr uint32_t kRopSrcCopy = 0xccu << 16, kRopColorCopy = 0xf0u << 16;
 
 inline constexpr uint32_t kMiBatchBufferStart = 0x31u << 23; // 2 dwords, global GTT
+inline constexpr uint32_t kMiArbOnOff = 0x8u << 23, kMiSetContext = 0x18u << 23;
+inline constexpr uint32_t kCtxGtt = 1u << 8, kCtxSaveExt = 1u << 3, kCtxRestoreExt = 1u << 2, kCtxNoRestore = 1u << 0; // with the address
+inline constexpr uint32_t kCcid = 0x2180; // logical context of the render engine
+inline constexpr uint32_t kPsmiCtl = 0x50, kPsmiNoSleepMsg = 1u << 0; // of each engine
 inline constexpr uint32_t kPipeControl4 = 3u << 29 | 3u << 27 | 2u << 24 | 2;
 inline constexpr uint32_t kPcGtt = 1u << 24, kPcCsStall = 1u << 20, kPcTlbInvalidate = 1u << 18, kPcMediaClear = 1u << 16;
 inline constexpr uint32_t kPcWrite = 1u << 14, kPcScoreboardStall = 1u << 1;
@@ -85,6 +91,8 @@ inline constexpr uint32_t kDspEnable = 1u << 31, kDspGamma = 1u << 30, kDspCsc =
 inline constexpr uint32_t kCurCntr = 0x70080, kCurBase = 0x70084, kCurPos = 0x70088, kCurFbc = 0x700a0;
 inline constexpr uint32_t kCurMode64Argb = 0x27, kCurGamma = 1u << 26, kCurCsc = 1u << 24;
 inline constexpr uint32_t kWm0A = 0x45100, kWm0B = 0x45104, kWm0C = 0x45200, kWmLp1 = 0x45108, kWmLpEnable = 1u << 31;
+inline constexpr uint32_t kDispChicken1 = 0x42000, kDispChicken2 = 0x42004, kDispClockGate = 0x42020;
+inline constexpr uint32_t kDeImr = 0x44004, kDeIir = 0x44008, kDeIer = 0x4400c;
 inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfStride = 0x800;
 inline constexpr uint32_t kPfEnable = 1u << 31, kPfMedium = 1u << 23;
 inline constexpr uint32_t kDpfcCtl = 0x43208, kDpfcStride = 0x40, kDpfcEnable = 1u << 31;

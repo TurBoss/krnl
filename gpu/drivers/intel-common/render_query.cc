@@ -30,7 +30,7 @@ bool slot_alloc(Device& d, QuerySlot& s) {
         if (!m) return false;
         if (!r.qfree.reserve(kPage / kSlotBytes)) return mem_free(d, m), false;
         for (uint64_t off = kPage; off; off -= kSlotBytes)
-            (void)r.qfree.push({m.gtt + off - kSlotBytes, reinterpret_cast<volatile uint32_t*>(mem_cpu(d, m) + off - kSlotBytes), 0});
+            (void)r.qfree.push({m.gtt + off - kSlotBytes, reinterpret_cast<volatile uint32_t*>(mem_cpu(d, m) + off - kSlotBytes)});
     }
     s = r.qfree.back();
     r.qfree.pop();
@@ -88,6 +88,12 @@ bool store_time(Device& d, uint64_t addr) {
     return render_submit(d, b);
 }
 
+// Later resets may take what the query waits for
+void mark_resets(const Device& d, HwQuery& h) {
+    if (d.rcs) h.since = d.rcs->reset_log.count();
+    if (d.bcs) h.blt_since = d.bcs->reset_log.count();
+}
+
 P::Query* create_hook(FbDev* self, abi::PipeQueryType type) {
     const bool stamp = type == abi::PipeQueryType::kTimestamp, timer = stamp || type == abi::PipeQueryType::kTimeElapsed;
     Device& d = dev(self);
@@ -99,6 +105,7 @@ P::Query* create_hook(FbDev* self, abi::PipeQueryType type) {
     if (!d.r3d || (!timer && !fence && kind == kCountKinds)) return nullptr;
     if (timer && !clock_init(*d.r3d, d)) return nullptr;
     HwQuery* h = gpu::make<HwQuery>();
+    if (h) mark_resets(d, *h);
     if (h) h->timer = timer, h->fence = fence, h->stamp = stamp, h->kind = static_cast<uint8_t>(kind);
     return reinterpret_cast<P::Query*>(h);
 }
@@ -116,7 +123,7 @@ void destroy_hook(FbDev* self, P::Query* q) {
 bool begin_hook(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     HwQuery* h = xq(q);
-    if (h->fence) return !h->active && (h->active = true);
+    if (h->fence) return !h->active && (mark_resets(d, *h), h->active = true);
     if (h->active || (!h->timer && d.r3d->query[h->kind]) || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, h->open)) return false;
     if (h->timer && !h->stamp && !store_time(d, h->open.gtt)) return (void)d.r3d->qfree.push(h->open), false;
     h->active = true, h->counted = h->timer;
@@ -138,7 +145,6 @@ bool end_hook(FbDev* self, P::Query* q) {
     if (h->timer) {
         if (h->stamp) h->expected = ticks_now(dev(self));
         h->counted = store_time(dev(self), h->open.gtt + 8);
-        if (h->counted) h->open.seqno = request_seqno(*dev(self).rcs);
     }
     if (h->counted) (void)h->pend.push(h->open); // reserved at begin
     else (void)r.qfree.push(h->open);
@@ -148,30 +154,29 @@ bool end_hook(FbDev* self, P::Query* q) {
     return true;
 }
 
-// Asks an engine; with wait it blocks, else a locked up one is found by asking again
-bool reached(Engine& e, uint32_t seqno, bool wait) { return wait ? seqno_passed(e, seqno) || engine_wait(e, seqno) : engine_poll(e, seqno); }
+// Asks an engine about work that began after `since` resets; with wait it blocks, else a locked up one is found by asking again
+QueryState reached(Engine& e, uint32_t since, uint32_t seqno, bool wait) {
+    if (wait) (void)(seqno_passed(e, seqno) || engine_wait(e, seqno));
+    else if (!engine_poll(e, seqno)) return QueryState::kPending;
+    return e.reset_log.lost(since, seqno) || !seqno_passed(e, seqno) ? QueryState::kLost : QueryState::kReady;
+}
 
-bool result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
+QueryState result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     Device& d = dev(self);
     HwQuery* h = xq(q);
-    if (!reached(*d.rcs, h->end_seqno, wait)) return false;
-    if (h->fence && d.bcs && !reached(*d.bcs, h->blt_seqno, wait)) return false;
+    QueryState state = reached(*d.rcs, h->since, h->end_seqno, wait);
+    if (state == QueryState::kReady && h->fence && d.bcs) state = reached(*d.bcs, h->blt_since, h->blt_seqno, wait);
+    if (state != QueryState::kReady) return state;
     for (size_t i = 0; i < h->pend.size();) {
         const QuerySlot s = h->pend[i];
-        if (!reached(*d.rcs, s.seqno, wait)) {
-            if (wait) return false;
-            ++i;
-            continue;
-        }
         if (h->stamp) h->total = ticks_ns(extend(slot_end(s) & kTimeMask, h->expected), d.r3d->clock_hz);
         else h->total += h->timer ? ticks_ns(slot_count(s) & kTimeMask, d.r3d->clock_hz) : slot_count(s);
         (void)d.r3d->qfree.push(s);
         h->pend[i] = h->pend.back();
         h->pend.pop();
     }
-    if (!h->pend.empty()) return false;
     value = h->total;
-    return true;
+    return QueryState::kReady;
 }
 
 } // namespace
