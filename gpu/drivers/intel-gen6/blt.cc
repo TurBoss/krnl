@@ -151,7 +151,7 @@ bool mono_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_
 }
 
 // Reads through the aperture are uncached, so the blitter copies to cached memory first.
-bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+bool read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                     uint32_t* dst) {
     constexpr uint32_t kReadbackBytes = 1u << 20, kMinTexels = 64;
     Device& d = dev(self);
