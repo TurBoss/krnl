@@ -52,8 +52,8 @@ const char* tex_target_name(TexTarget t) {
         case TexTarget::kShadow2D:      return "SHADOW2D";
         case TexTarget::kShadowCube:    return "SHADOWCUBE";
         case TexTarget::kShadow2DArray: return "SHADOW2D_ARRAY";
-        case TexTarget::kShadow1DArray: return "SHADOW1D_ARRAY";
         case TexTarget::kShadowRect:    return "SHADOWRECT";
+        case TexTarget::kShadow1DArray: return "SHADOW1D_ARRAY";
         default:                        return "2D";
     }
 }
@@ -405,11 +405,20 @@ bool compile_ir_to_tgsi(const gpu::shader::Module& m, gpu::Vec<char>& out) {
         // Texture ops
         const OpInfo& oi = op_info(in.op);
         if (oi.cls == OpClass::kTex) {
-            if (in.op == Op::kTg4 || in.op == Op::kLodq) return false;
             const char* tname = tex_target_name(in.target);
-            if (in.op == Op::kTex || in.op == Op::kTxp) {
+            if (in.op == Op::kTg4) {
+                // TG4 dst, coordinates, component, sampler (the IR component is an immediate)
                 if (in.src[0].rel != kNoRel) emit_rel_addr(e, in.src[0].rel, in.src[0].rel_comp);
-                e.str(in.op == Op::kTex ? "TEX " : "TXP ");
+                e.str("TG4 ");
+                emit_dst(e, m, in.dst, false);
+                e.str(", ");
+                emit_src(e, m, in.src[0], sv_map.data(), fface_temp, true);
+                e.str(", ");
+                emit_src(e, m, in.src[1], sv_map.data(), fface_temp, false);
+                e.str(", SAMP["); e.u32(in.unit); e.str("], "); e.str(tname); e.nl();
+            } else if (in.op == Op::kTex || in.op == Op::kTxp || in.op == Op::kLodq) {
+                if (in.src[0].rel != kNoRel) emit_rel_addr(e, in.src[0].rel, in.src[0].rel_comp);
+                e.str(in.op == Op::kTex ? "TEX " : in.op == Op::kTxp ? "TXP " : "LODQ ");
                 emit_dst(e, m, in.dst, false);
                 e.str(", ");
                 emit_src(e, m, in.src[0], sv_map.data(), fface_temp, true);

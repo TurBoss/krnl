@@ -42,8 +42,8 @@ const char* tex_name(TexTarget t) {
     case TexTarget::kShadow2D: return "SHADOW2D";
     case TexTarget::kShadowCube: return "SHADOWCUBE";
     case TexTarget::kShadow2DArray: return "SHADOW2D_ARRAY";
-    case TexTarget::kShadow1DArray: return "SHADOW1D_ARRAY";
     case TexTarget::kShadowRect: return "SHADOWRECT";
+    case TexTarget::kShadow1DArray: return "SHADOW1D_ARRAY";
     }
     return "2D";
 }
@@ -364,8 +364,13 @@ void Emitter::tex(const Inst& in, const int* sa, int da) {
         tail();
         return;
     }
-    if (o == Op::kTex || o == Op::kTxp) {
-        op(o == Op::kTex ? "TEX" : "TXP", sat), put_dst(), sep(), src(c, true, sa[0]);
+    if (o == Op::kTg4) {
+        op("TG4", sat), put_dst(), sep(), src(c, true, sa[0]), sep(), src(in.src[1], false, sa[1]);
+        tail();
+        return;
+    }
+    if (o == Op::kTex || o == Op::kTxp || o == Op::kLodq) {
+        op(o == Op::kTex ? "TEX" : o == Op::kTxp ? "TXP" : "LODQ", sat), put_dst(), sep(), src(c, true, sa[0]);
         tail();
         return;
     }
@@ -485,7 +490,9 @@ bool Emitter::inst_impl(const Inst& in) {
     case Op::kTxp:
     case Op::kTxd:
     case Op::kTxf:
-    case Op::kTxs: tex(in, sa, da); break;
+    case Op::kTxs:
+    case Op::kTg4:
+    case Op::kLodq: tex(in, sa, da); break;
     case Op::kIf: b_.s("UIF "), src(in.src[0], false, sa[0]), nl(); break;
     case Op::kElse: b_.s("ELSE\n"); break;
     case Op::kEndIf: b_.s("ENDIF\n"); break;
