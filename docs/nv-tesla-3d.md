@@ -351,6 +351,15 @@ software). UNVERIFIED: multiple render targets, point sprites, non-2D textures, 
 render targets and Z16 stay in software; GPU writes by fixed-function draws into pipe BOs are not ordered
 against BAR1 writes.
 
+Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
+- Compute storage buffers (dense from g[0]) and storage images share the 14 free g[] slots: caps report 7 + 7, so
+  every combination within both limits compiles. Storage images are pitch linear with per-format compiled variants
+  (`pipe_cp_variant`), sRGB through the transfer function in the shader.
+- Open: graphics stages read storage buffers through c[1..15] (maxStorageBufferRange 64 KiB, spec 2^27), and
+  sampled images, storage images, texel buffers and input attachments share the 16 units, so the per-stage
+  descriptor minimums cannot all hold at once. Plan: fetch-only resources on TIC slots above 16 (TEX TIC index
+  bits 9-16, Mesa E:1715; UNVERIFIED on the G86).
+
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 
 Implementation: `gpu/drivers/nv-tesla/cg/` (namespace `fb::nvt`, internals `fb::nvt::cg`, encoders `fb::nvt::g80`):
