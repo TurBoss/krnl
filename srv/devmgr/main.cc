@@ -45,11 +45,11 @@ constexpr DriverRule kDriverTable[] = {
     {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0xFFu, 0, "fb-srv",   "gpu",    "bochs-vbe-drv"},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0xFFu, 0, "fb-srv",   "gpu",    "virtio-gpu-drv"},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioInpModern, 0, 0xFFu, 0, "hid-srv",  "hid",    "virtio-input-drv"},
-    // Class-based fallbacks
-    {0, 0, abi::kPciClassStorage, 0xFFu, 1, "blk-srv",  "blk",    nullptr},
-    {0, 0, abi::kPciClassNetwork, 0xFFu, 1, "net-srv",  "net",    nullptr},
+    // Class-based fallbacks: what a running service left unbound has no driver, so it gets no bus mastering
+    {0, 0, abi::kPciClassStorage, 0xFFu, 0, "blk-srv",  "blk",    nullptr},
+    {0, 0, abi::kPciClassNetwork, 0xFFu, 0, "net-srv",  "net",    nullptr},
     {0, 0, abi::kPciClassDisplay, 0xFFu, 0, "fb-srv",   "gpu",    nullptr},
-    {0, 0, abi::kPciClassSerial,  0x00u, 1, "blk-srv",  "firewire", nullptr},
+    {0, 0, abi::kPciClassSerial,  0x00u, 0, "blk-srv",  "firewire", nullptr},
     {0, 0, abi::kPciClassSerial,  0x03u, 0, "usb-srv",  "usb",    nullptr},
     {0, 0, abi::kPciClassBridge,  0xFFu, 1, "pci-host", "bridge", nullptr},
 };

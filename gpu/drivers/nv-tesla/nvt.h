@@ -40,23 +40,28 @@ inline constexpr InstLayout kInstG84 = {0x5400, 0x0000, 0x0020, 0x0200, 0x4400};
 inline constexpr uint32_t kInstSize = 0x10000;
 inline constexpr uint32_t kRamhtOff = 0x6000, kRamhtSize = 0x1000, kRamhtBits = 9;
 inline constexpr uint32_t kObjPush = 0x7000, kObjVm = 0x7020, kObj2d = 0x7040; // 16-byte aligned objects
-inline constexpr uint32_t kObjM2mf = 0x7060, kObj3d = 0x7080, kObjNotify = 0x70a0;
+inline constexpr uint32_t kObjM2mf = 0x7060, kObj3d = 0x7080, kObjNotify = 0x70a0, kObjCp = 0x70c0;
 
 // Object handles in the channel RAMHT.
 inline constexpr uint32_t kHandleVm = 0xbeef0000; // NV_DMA_IN_MEMORY over the whole channel VM
 inline constexpr uint32_t kHandle2d = 0xbeef502d;
-inline constexpr uint32_t kHandleM2mf = 0xbeef5039, kHandle3d = 0xbeef5097;
+inline constexpr uint32_t kHandleM2mf = 0xbeef5039, kHandle3d = 0xbeef5097, kHandleCp = 0xbeef50c0;
 inline constexpr uint32_t kHandleNotify = 0xbeef0301; // NV_DMA_IN_MEMORY over the channel's notifier page
 
 // Further channel VM views of all VRAM with block-linear storage types (g80_vm.xml), not bank swizzled so they
-// share VRAM with pitch data (nouveau nv50_mem_new type 1): Z24_S8_MS1 and Z32_MS1 (Mesa
-// nv50_mt_choose_storage_type 0x40 for Z32_FLOAT) for zeta, BLOCKLINEAR for colour, BLOCKLINEAR_128 for the
-// 16-byte texels of native 3D textures (Mesa: 0x74 for 128-bit formats; the ROP traps on them in BLOCKLINEAR).
+// share VRAM with pitch data (nouveau nv50_mem_new type 1): Z24_S8_MS1, Z32_MS1 and Z32_S8_X24_MS1 (Mesa
+// nv50_mt_choose_storage_type 0x40 / 0x60 for Z32_FLOAT / Z32_FLOAT_S8X24_UINT) for zeta, BLOCKLINEAR for colour,
+// BLOCKLINEAR_128 for the 16-byte texels of native 3D textures (Mesa: 0x74 for 128-bit formats; the ROP traps on
+// them in BLOCKLINEAR).
 inline constexpr uint64_t kVmZetaBase = 0x2000000000ull, kVmZ32Base = 0x2800000000ull, kVmColorBase = 0x3000000000ull;
-inline constexpr uint64_t kVmColor128Base = 0x3400000000ull;
+inline constexpr uint64_t kVmColor128Base = 0x3400000000ull, kVmZ32S8Base = 0x4000000000ull;
 // Channel VM window of system memory pages (snooped), 4 KiB pages
 inline constexpr uint64_t kVmSysBase = 0x3800000000ull;
-inline constexpr uint32_t kKindZ24S8 = 0x20, kKindZ32 = 0x40, kKindBlockLinear = 0x70, kKindBlockLinear128 = 0x74;
+inline constexpr uint32_t kKindZ24S8 = 0x20, kKindZ32 = 0x40, kKindZ32S8 = 0x60, kKindBlockLinear = 0x70;
+inline constexpr uint32_t kKindBlockLinear128 = 0x74;
+// Views of further storage types (multisampled zeta and colour) are mapped on first use, one per kKindViews entry
+inline constexpr uint64_t kVmViewBase = 0x4800000000ull, kVmViewSpan = 0x0800000000ull;
+inline constexpr uint8_t kKindViews[] = {0x21, 0x22, 0x23, 0x41, 0x42, 0x43, 0x61, 0x62, 0x63, 0x78, 0x79, 0x7c, 0x7d};
 
 // NV50 PFIFO engine ids for RAMHT contexts (nv04_fifo_runl_ctor): DMA objects 0, PGRAPH 1.
 inline constexpr uint32_t kEngnDma = 0, kEngnGr = 1;
@@ -81,6 +86,7 @@ struct Gr {
 // Page tables of the BAR1 VM and the channel VM, one per 512 MiB PDE.
 struct Vm {
     gpu::Vec<Mem> bar, gpu;
+    uint32_t views = 0; // kKindViews entries mapped
     Mem sys; // 4 KiB page table of the kVmSysBase window
 };
 
@@ -148,6 +154,8 @@ inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<
 bool vm_init(Device& d);
 void vm_join(Device& d, uint64_t inst);
 void vm_flush(Device& d, uint32_t engine);
+// Channel VM address of VRAM 0 in a view of storage type kind (one of kKindViews), 0 if it cannot be mapped
+uint64_t vm_view(Device& d, uint32_t kind);
 // Maps the physically contiguous system memory [phys, phys + bytes) at kVmSysBase + off in the channel VM
 bool vm_map_sys(Device& d, uint64_t off, uint64_t phys, uint64_t bytes);
 // True when a PRAMIN write to VRAM `vram` reads back at the CPU address `cpu`.
@@ -180,6 +188,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 bool gr_init(Device& d);
 void gr_tlb_flush(Device& d);
 void gr_poll_errors(Device& d);
+uint32_t gr_take_error(Device& d, bool fail);
 [[nodiscard]] bool gr_idle(Device& d);
 // nv50_grctx_init/fill (grctx.cc, port of nouveau ctxnv50.c): context program and default context values.
 bool grctx_generate(Device& d, uint32_t* prog, uint32_t prog_max, uint32_t& prog_len, uint32_t& ctx_bytes);
@@ -192,6 +201,8 @@ void accel_lost(Device& d);
 
 // accel3d.cc: 3D (class cls_3d) and M2MF (0x5039); false leaves the device 2D only.
 bool accel3d_init(Device& d);
+// compute.cc: COMPUTE class of a chipset and its channel state
+uint16_t cp_class(uint32_t chipset);
 void accel3d_hook(Device& d);
 void accel3d_lost(Device& d);
 void accel3d_hook_scanout(Device& d); // after nv::disp_hook: flips wait for resolved, finished rendering

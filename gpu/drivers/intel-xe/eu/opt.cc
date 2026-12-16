@@ -28,6 +28,11 @@ bool plain(const Reg& r) {
     return r.is_grf() && !r.subnr && r.vstride == 8 && r.width == 8 && r.hstride == 1 && type_size(r.type) == 4;
 }
 
+// <4;4,0>: a component of the vec4 each group of four channels belongs to
+bool splat(const Reg& r) { return r.is_grf() && r.vstride == 4 && r.width == 4 && !r.hstride; }
+// <4;1,0>: the first channel of every group of four
+bool leaders(const Reg& r) { return r.is_grf() && !r.subnr && r.vstride == 4 && r.width == 1 && type_size(r.type) == 4; }
+
 // Mirrored condition for exchanged operands
 uint8_t mirror(uint8_t cm) {
     switch (cm) {
@@ -44,6 +49,7 @@ struct Pass {
     Vec<VReg>& regs;
     const uint32_t payload, simd;
     const bool in_place;
+    const Gen& g;
     Vec<CfgBlock> bl;
     Vec<CfgEdge> edges;
     Vec<uint32_t> block_of;
@@ -86,7 +92,7 @@ struct Pass {
     // --- one register per value where a value stays within its block ---
 
     const char* split() {
-        Nodes N{regs, payload, {}, {}};
+        Nodes N{regs, payload, g.mrfs, {}, {}};
         Liveness L;
         if (!N.init()) return kNoMem;
         if (const char* e = liveness(code, N, L)) return e;
@@ -138,7 +144,7 @@ struct Pass {
         if (!s.is_grf() || (v.vs[0] == kNoV && s.nr >= payload)) return false;
         if ((s.neg || s.abs) && s.type != Type::kF) return false;
         if (v.vs[0] != kNoV && regs[v.vs[0]].kind == RegKind::kResponse && !in_place) return false;
-        return plain(s) || (!s.vstride && s.width == 1 && !s.hstride);
+        return plain(s) || splat(s) || (!s.vstride && s.width == 1 && !s.hstride);
     }
 
     void exchange(VInst& v) {
@@ -153,8 +159,9 @@ struct Pass {
         Reg& u = i.src[s];
         if (is_send(i.op) || is_flow(i.op)) return false;
         const bool mods = u.neg || u.abs;
+        if (i.op == Op::kMath && g.verx10 < 70 && !(plain(u) && plain(c.r) && !c.r.neg && !c.r.abs)) return false; // whole registers only
         if (c.r.is_imm()) {
-            if (!plain(u) || logic(i.op) * mods) return false;
+            if (!(plain(u) || leaders(u)) || i.align16 || logic(i.op) * mods) return false;
             uint32_t x = static_cast<uint32_t>(c.r.imm);
             if (u.type == Type::kF) x = (u.abs ? x & 0x7fffffffu : x) ^ (u.neg ? 0x80000000u : 0);
             else if (mods) return false;
@@ -180,11 +187,12 @@ struct Pass {
             }
             return true;
         }
-        const bool scalar_src = !c.r.hstride, cmods = c.r.neg || c.r.abs;
-        if (!plain(u) && (scalar_src || cmods)) return false;
+        const bool fixed = !c.r.hstride, cmods = c.r.neg || c.r.abs; // fixed: a region of its own instead of a whole register
+        if (!plain(u) && (cmods || (fixed && !leaders(u)))) return false;
+        if (fixed && (i.align16 || (splat(c.r) && i.op == Op::kMath))) return false;
         if (cmods && (u.type != Type::kF || logic(i.op))) return false;
         Reg n = u;
-        if (scalar_src) n = scalar(c.r), n.type = u.type, n.neg = u.neg, n.abs = u.abs;
+        if (fixed) n = c.r, n.type = u.type, n.neg = u.neg, n.abs = u.abs, n.width = leaders(u) ? uint8_t{1} : c.r.width;
         else n.nr = static_cast<uint8_t>(u.nr + c.r.nr);
         if (cmods && !u.abs) n.abs = c.r.abs, n.neg = c.r.neg != u.neg;
         u = n, v.vs[s] = c.v;
@@ -228,8 +236,8 @@ struct Pass {
             VInst& v = code[ip];
             Inst& i = v.i;
             if (block_of[ip] != block) block = block_of[ip], held = kNoV, flip = false;
-            if (i.flag < 2 && i.pred && flip) i.pred_inv = !i.pred_inv;
-            if (i.op == Op::kCmp && i.flag < 2) {
+            if (!i.flag && i.pred && flip) i.pred_inv = !i.pred_inv;
+            if (i.op == Op::kCmp && !i.flag) {
                 const bool wide = !i.pred && i.exec == simd && !i.group && !i.nomask;
                 const bool test = wide && i.dst.is_null() && v.vs[0] != kNoV && plain(i.src[0]) && !i.src[0].nr &&
                                   int32(i.src[0].type) && !i.src[0].neg && !i.src[0].abs && i.src[1].is_imm() && !i.src[1].imm &&
@@ -250,6 +258,7 @@ struct Pass {
 
     // A test of a register against zero whose flag serves one SEL becomes part of it
     void selects() {
+        if (!g.has(Op::kCsel)) return;
         uint32_t test = kNoV, reader = kNoV, block = kNoV;
         bool one = false;
         auto close = [&] {
@@ -268,7 +277,7 @@ struct Pass {
             const Inst& i = v.i;
             if (block_of[ip] != block) close(), block = block_of[ip];
             if (drop[ip]) continue;
-            if (i.pred && i.flag < 2 && test != kNoV) {
+            if (i.pred && !i.flag && test != kNoV) {
                 const bool raw = i.op == Op::kSel && i.pred == kPredNormal && !i.sat && whole_select(v);
                 one = raw && reader == kNoV, reader = ip;
                 if (!raw) test = kNoV;
@@ -276,7 +285,7 @@ struct Pass {
             if (test != kNoV && v.vd != kNoV && v.vd == code[test].vs[0]) {
                 if (reader == kNoV) test = kNoV;
             }
-            if (i.op != Op::kCmp || i.flag >= 2) continue;
+            if (i.op != Op::kCmp || i.flag) continue;
             close();
             const Reg& a = i.src[0];
             if (!i.pred && i.exec == simd && !i.group && !i.nomask && i.dst.is_null() && v.vs[0] != kNoV && int32(a.type) && !a.neg &&
@@ -324,17 +333,17 @@ struct Pass {
             VInst* f = feeder(ip, 0);
             const bool imm1 = v.i.src[1].is_imm();
             const uint32_t k = static_cast<uint32_t>(v.i.src[1].imm);
-            if (v.i.op == Op::kAnd && imm1 && by_imm(f, Op::kShr) && k && !(k & (k + 1)) && ~k) {
+            if (v.i.op == Op::kAnd && g.has(Op::kBfe) && imm1 && by_imm(f, Op::kShr) && k && !(k & (k + 1)) && ~k) {
                 const uint32_t at = static_cast<uint32_t>(f->i.src[1].imm) & 31, w = static_cast<uint32_t>(__builtin_popcount(k));
                 if (!at) continue;
                 three(v, Op::kBfe, Type::kUD, w < 32 - at ? w : 32 - at, at, *f);
                 drop[f - code.data()] = 1;
-            } else if (v.i.op == Op::kAsr && imm1 && by_imm(f, Op::kShl)) {
+            } else if (v.i.op == Op::kAsr && g.has(Op::kBfe) && imm1 && by_imm(f, Op::kShl)) {
                 const uint32_t l = static_cast<uint32_t>(f->i.src[1].imm) & 31, r = k & 31;
                 if (!l || r < l) continue;
                 three(v, Op::kBfe, Type::kD, 32 - r, r - l, *f);
                 drop[f - code.data()] = 1;
-            } else if (v.i.op == Op::kOr && by_imm(f, Op::kAnd)) {
+            } else if (v.i.op == Op::kOr && by_imm(f, Op::kAnd) && g.has(Op::kBfi2) && (simd == 8 || g.verx10 >= 80)) { // WaForceSIMD8ForBFIInstruction
                 VInst* g = feeder(ip, 1);
                 if (!by_imm(g, Op::kAnd) || static_cast<uint32_t>(f->i.src[1].imm) != ~static_cast<uint32_t>(g->i.src[1].imm)) continue;
                 // BFI2: (src0 & src1) | (~src0 & src2)
@@ -353,12 +362,14 @@ struct Pass {
         if (!at.resize(regs.size()) || !last.resize(regs.size())) return kNoMem;
         for (uint32_t& x : at) x = kNoV;
         Vec<uint8_t> apart, off; // referenced in more than one block
-        if (!apart.resize(regs.size()) || !off.resize(regs.size())) return kNoMem;
+        Vec<uint8_t> stay;       // message registers cannot be read, and MATH cannot write them
+        if (!apart.resize(regs.size()) || !off.resize(regs.size()) || !stay.resize(regs.size())) return kNoMem;
         for (uint32_t ip = 0; ip < code.size(); ++ip) {
             auto ref = [&](uint32_t x) {
                 if (x != kNoV) last[x] = ip, apart[x] |= block_of[first[x]] != block_of[ip];
             };
             ref(code[ip].vd);
+            if (g.mrfs && code[ip].vd != kNoV && code[ip].i.op == Op::kMath) stay[code[ip].vd] = 1;
             for (uint32_t s = 0; s < 3; ++s) ref(code[ip].vs[s]);
         }
         for (uint32_t ip = 0; ip < code.size(); ++ip) {
@@ -369,7 +380,7 @@ struct Pass {
             const Reg &d = v.i.dst, &s = v.i.src[0];
             const VInst& def = code[first[x]];
             const bool raw = d.type == s.type || (int32(d.type) && int32(s.type));
-            if (regs[x].kind != RegKind::kValue || apart[x] || last[x] != ip || def.vd != x || def_reads(def) || !plain(s) || !plain(d) ||
+            if (regs[x].kind != RegKind::kValue || stay[x] || (g.mrfs && nuse[x] != 1) || apart[x] || last[x] != ip || def.vd != x || def_reads(def) || !plain(s) || !plain(d) ||
                 s.nr || s.neg || s.abs || !raw || v.i.sat || v.i.pred || v.i.nomask || v.i.group || v.i.exec != 8 * regs[x].size)
                 continue;
             at[x] = v.vd, off[x] = d.nr, drop[ip] = 1;
@@ -389,7 +400,7 @@ struct Pass {
     // --- dead code ---
 
     const char* dead(bool& changed) {
-        Nodes N{regs, payload, {}, {}};
+        Nodes N{regs, payload, g.mrfs, {}, {}};
         Liveness L;
         if (!N.init()) return kNoMem;
         if (const char* e = liveness(code, N, L)) return e;
@@ -397,7 +408,7 @@ struct Pass {
         if (!drop.resize(code.size())) return kNoMem;
         for (size_t b = 0; b < L.bl.size(); ++b) {
             uint32_t* live = L.out.row(b);
-            bool flag = false; // f0.0 is read later in this block; no flag crosses blocks but f1.0
+            bool flag = false; // f0.0 is read later in this block; no flag crosses blocks but the one of live pixels
             for (uint32_t ip = L.bl[b].end + 1; ip-- > L.bl[b].start;) {
                 VInst& v = code[ip];
                 if (v.vd != kNoV && !is_send(v.i.op)) {
@@ -406,13 +417,13 @@ struct Pass {
                     if (!used && v.i.op == Op::kCmp) v.i.dst = null_reg(v.i.dst.type), v.vd = kNoV, changed = true;
                     else if (!used) drop[ip] = 1;
                 }
-                if (v.i.op == Op::kCmp && v.i.flag < 2 && v.vd == kNoV && !flag) drop[ip] = 1;
+                if (v.i.op == Op::kCmp && !v.i.flag && v.vd == kNoV && !flag) drop[ip] = 1;
                 if (drop[ip]) {
                     changed = true;
                     continue;
                 }
-                if (v.i.op == Op::kCmp && v.i.flag < 2 && !v.i.pred && v.i.exec == simd) flag = false;
-                if (v.i.pred && v.i.flag < 2) flag = true;
+                if (v.i.op == Op::kCmp && !v.i.flag && !v.i.pred && v.i.exec == simd) flag = false;
+                if (v.i.pred && !v.i.flag) flag = true;
                 if (!def_reads(v)) N.defs(v, [&](uint32_t u) { bclr(live, u); });
                 N.uses(v, [&](uint32_t u) { bset(live, u); });
             }
@@ -424,17 +435,17 @@ struct Pass {
 
 } // namespace
 
-const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32_t simd, bool in_place) {
+const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32_t simd, bool in_place, const Gen& g) {
     if (regs.empty()) return nullptr;
     {
-        Pass p{code, regs, payload, simd, in_place, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+        Pass p{code, regs, payload, simd, in_place, g, {}, {}, {}, {}, {}, {}, {}, {}, {}};
         if (const char* e = p.count()) return e;
         if (const char* e = p.split()) return e;
     }
     bool changed = true;
     for (uint32_t round = 0; changed && round < 8; ++round) {
         changed = false;
-        Pass p{code, regs, payload, simd, in_place, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+        Pass p{code, regs, payload, simd, in_place, g, {}, {}, {}, {}, {}, {}, {}, {}, {}};
         if (const char* e = p.count()) return e;
         if (const char* e = p.copies(changed)) return e;
         if (const char* e = p.count()) return e;
@@ -444,7 +455,7 @@ const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32
         if (const char* e = p.dead(changed)) return e;
     }
     if (!in_place) return nullptr;
-    Pass p{code, regs, payload, simd, in_place, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+    Pass p{code, regs, payload, simd, in_place, g, {}, {}, {}, {}, {}, {}, {}, {}, {}};
     if (const char* e = p.count()) return e;
     return p.payloads();
 }

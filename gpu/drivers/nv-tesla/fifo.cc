@@ -128,9 +128,11 @@ bool chan_init(Device& d) {
     d.vwr32(inst + kObj2d, 0x502d);
     d.vwr32(inst + kObjM2mf, 0x5039);
     d.vwr32(inst + kObj3d, d.chip->cls_3d);
+    d.vwr32(inst + kObjCp, cp_class(d.chip->chipset));
     if (!ramht_insert(d, kHandleVm, kEngnDma, kObjVm) || !ramht_insert(d, kHandleNotify, kEngnDma, kObjNotify) ||
         !ramht_insert(d, kHandle2d, kEngnGr, kObj2d) ||
-        !ramht_insert(d, kHandleM2mf, kEngnGr, kObjM2mf) || !ramht_insert(d, kHandle3d, kEngnGr, kObj3d))
+        !ramht_insert(d, kHandleM2mf, kEngnGr, kObjM2mf) || !ramht_insert(d, kHandle3d, kEngnGr, kObj3d) ||
+        !ramht_insert(d, kHandleCp, kEngnGr, kObjCp))
         return d.fail("fifo: ramht full");
 
     const uint64_t ramfc = inst + l.ramfc, ib = c.gpfifo.va();

@@ -1,4 +1,4 @@
-// Intel Gen12 shader compiler: instruction selection state shared by isel.cc, stage.cc and geom.cc
+// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc and compute.cc
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -19,8 +19,8 @@ inline constexpr uint32_t kMaxMlen = 11; // GRFs of one sampler payload (brw MAX
 
 class Isel {
 public:
-    Isel(const gpu::shader::Module& mod, const CgOptions& opt, uint32_t width, Program& prog)
-        : m(mod), o(opt), p(prog), simd(width), wr(width / 8) {}
+    Isel(const gpu::shader::Module& mod, const CgOptions& opt, const Gen& gen, uint32_t width, Program& prog)
+        : m(mod), o(opt), p(prog), g(gen), simd(width), wr(width / 8), live_flag(gen.verx10 < 70 ? 1 : 2) {}
     const char* run();
 
     Vec<VInst> code;
@@ -31,7 +31,9 @@ private:
     const gpu::shader::Module& m;
     const CgOptions& o;
     Program& p;
+    const Gen& g;
     const uint32_t simd, wr; // dispatch width and the GRFs of one dword per channel
+    const uint8_t live_flag;  // flag of the pixels that are not discarded; Gfx6 has f0 only
     const char* err = nullptr;
     VInst sink;
     Vec<uint32_t> tv, ov;   // IR temp / output components -> virtual registers
@@ -89,6 +91,7 @@ private:
     Opnd typed(Opnd o, Type t);
     Opnd vreg(uint32_t v, Type t);
     Opnd materialize(Opnd a);
+    Opnd whole(Opnd a); // an operand for math instructions of Gfx6: a register per 8 channels without modifiers
     static Opnd part(Opnd o, uint32_t half); // channels 8 * half .. of an operand
     VInst& width(VInst& v, uint32_t exec, uint32_t group = 0);
     VInst& once(VInst& v); // one channel, whatever the execution mask
@@ -120,23 +123,31 @@ private:
     Opnd push_const(uint32_t slot, uint32_t comp, Type t);
     bool overlaps(const gpu::shader::Inst& in) const;
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
+    void store(const gpu::shader::Dst& d, uint32_t c, Opnd v);
 
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
-    VInst& math(uint8_t fn, Opnd d, Opnd a, Opnd b = {});
+    void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);
+    void mul_word(Opnd d, Opnd a, Opnd w);
     void imul(Opnd d, Opnd a, Opnd b);
     void idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem);
     void f2int(Opnd d, Opnd x, bool sign);
+    void quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to, bool sat);
     void alu(const gpu::shader::Inst& in, uint32_t c, Opnd d);
     void inst(const gpu::shader::Inst& in);
 
     // stage.cc: payloads, messages and the program ends
     const char* plan_constants();
     const char* prologue();
+    const char* vs_vec4_prologue();
     const char* epilogue();
     Opnd input(uint32_t idx, uint32_t comp);
+    bool used_inputs(Vec<uint8_t>& used) const; // components read anywhere
     Opnd pulled_comp(const gpu::shader::Src& s, uint32_t comp);
     void tex(const gpu::shader::Inst& in);
     Opnd cube_lod(const Opnd p[3], const Opnd g[2][3], Opnd size);
+    Opnd grad_lod(const Opnd g[2][3], const Opnd* size, uint32_t n);
+    void tex_swizzle(const gpu::shader::Inst& in, uint32_t swz, Opnd res[4]);
+    bool int_texture(uint32_t unit) const;
     void cube_coord(Opnd c[3]);
     void kill(const gpu::shader::Inst& in);
     Opnd payload(uint32_t grfs, bool last = false);
@@ -151,17 +162,46 @@ private:
     Vec<uint32_t> attr_at;
     Opnd vue_comp(uint32_t slot, uint32_t comp);
     void vue_write(Opnd handle, uint32_t at, const Opnd* off, bool eot);
+    // The same for the two vertices of a vec4 dispatch; at and off in 32 byte units
+    void vue_write_vec4(uint32_t at, const Opnd* off, bool eot);
+    Opnd urb_header_vec4(uint32_t rows, const Opnd* off, const Opnd* channels, bool last);
+    void urb_row_vec4(Opnd msg, uint32_t row, Opnd v[4]);
     void rt_writes();
 
     // geom.cc
     const char* gs_prologue();
     const char* gs_plan();
+    Opnd gs_handle(uint32_t v);
+    const char* gs_vec4_prologue();
+    uint32_t gs_slot(const gpu::shader::Io& io) const; // kNoV: the vertex shader does not write it
     void gs_read(Opnd handle, GsVertexIn& e);
+    Opnd gs_attr(uint32_t vertex, uint32_t slot, uint32_t comp) const;
+    void gs_read_vec4(GsVertexIn& e);
+    void gs_vertex(uint32_t at, const Opnd* off, bool eot);
+    Opnd live_or_zero(Opnd v);
     Opnd gs_input(const gpu::shader::Src& s, uint32_t comp);
     void gs_emit();
     void gs_end_prim();
     void gs_write_cuts();
     void gs_end();
+
+    // compute.cc
+    const char* cs_prologue();
+    void cs_end();
+    void sync(uint8_t fn);
+    void fence();
+    void barrier();
+    bool slm_range(Opnd a, uint32_t bytes, bool& pred);
+    Opnd selected(Opnd v, bool pred);
+    void mem_access(const gpu::shader::Inst& in);
+    void mem_atomic(const gpu::shader::Inst& in);
+    void atomic_result(const gpu::shader::Inst& in, Opnd old);
+    void image(const gpu::shader::Inst& in);
+    Opnd calc(Op op, Type t, Opnd a, Opnd b = {}, Opnd c = {});
+    Opnd power(Opnd x, float e);
+    Opnd unpack_channel(const ImageAccess& ia, Opnd raw, uint32_t k);
+    Opnd pack_texel(const ImageAccess& ia, const Opnd v[4]);
+    Opnd pack_ufloat(Opnd x, uint32_t man);
 };
 
 } // namespace fb::xe::eu::cg

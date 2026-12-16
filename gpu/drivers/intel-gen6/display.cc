@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gen6.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 
 namespace fb::gen6 {
@@ -17,8 +17,10 @@ void wr(const Device& d, uint32_t r, uint32_t v) { d.wr(d.disp.pipe + r, v); }
 bool set_scanout_hook(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
     if (off & (kPage - 1) || uint64_t{off} + uint64_t{d.pitch} * d.height > d.vram_bytes) return false;
-    (void)engine_idle(d.bcs); // the image is complete
+    if (d.r3d && !before_gpu_read(d, {off, uint64_t{d.pitch} * d.height})) return false;
+    (void)gpu_idle(d); // the image is complete
     const uint32_t at = d.pool + off;
+    d.shown = off;
     wr(d, reg::kDspSurf, at); // taken up at the next vertical blank
     if (vsync) (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == at; }, kFrameUs);
     return true;
@@ -70,7 +72,7 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     if (w < 64 || h < 64 || w > s.width || h > s.height || uint64_t{pitch} * h > d.vram_bytes) return false;
     const bool native = w == s.width && h == s.height;
     if (!native && !s.can_scale) return false;
-    (void)engine_idle(d.bcs);
+    (void)gpu_idle(d);
     uint32_t fw = s.width, fh = s.height;
     if (w * s.height > h * s.width) fh = (h * s.width / w) & ~1u;
     else fw = (w * s.height / h) & ~1u;
@@ -147,6 +149,19 @@ bool find_pipe(Device& d) {
     return d.fail("display: no active pipe");
 }
 
+uint32_t fence_count(const Device& d) { return d.gen7() ? 32 : 16; }
+
+// Whether an X-tiled fence shows the surface at `fb` linear to the CPU.
+bool fenced(const Device& d, uint32_t fb) {
+    const uint64_t end = uint64_t{fb} + uint64_t{d.pitch} * d.height;
+    for (uint32_t i = 0; i < fence_count(d); ++i) {
+        const uint32_t lo = d.rd(reg::kFenceLo + i * 8), hi = d.rd(reg::kFenceHi + i * 8);
+        if ((lo & (reg::kFenceValid | reg::kFenceTileY)) == reg::kFenceValid && (lo & ~0xfffu) == fb &&
+            uint64_t{hi & ~0xfffu} + kPage >= end && ((hi & 0xfff) + 1) * 128 == d.pitch) return true;
+    }
+    return false;
+}
+
 void snb_status(FbDev* self, gpu::Vec<char>& out) {
     const Device& d = dev(self);
     char buf[96];
@@ -154,15 +169,15 @@ void snb_status(FbDev* self, gpu::Vec<char>& out) {
     n = usr::append_str(buf, n, " scanline=");
     n = usr::append_uint(buf, n, rd(d, reg::kScanline) & 0x1fff);
     n = usr::append_str(buf, n, " bcs_seqno=");
-    n = usr::append_uint(buf, n, d.bcs.seqno);
-    n = usr::append_str(buf, n, d.bcs.ok ? " bcs=up" : " bcs=down");
+    n = usr::append_uint(buf, n, d.bcs->seqno);
+    n = usr::append_str(buf, n, d.bcs->ok ? " bcs=up" : " bcs=down");
     (void)out.append(buf, n);
 }
 
 } // namespace
 
 // Sandy Bridge has two fixed plane/pipe pairs and a separate linear offset.
-// Keep firmware timings and expose only the verified linear XRGB8888 scanout.
+// Keep firmware timings and accept only a verified XRGB8888 scanout that the CPU sees linear.
 bool snb_display_init(Device& d, uint32_t fb) {
     constexpr uint32_t kFormat = 0xfu << 26, kXrgb = 6u << 26, kRotate = 1u << 15;
     constexpr uint32_t kCursorMode = 0x27;
@@ -175,17 +190,43 @@ bool snb_display_init(Device& d, uint32_t fb) {
         d.disp.pipe = i * reg::kPipeStride;
         if (!(rd(d, reg::kPipeConf) & (1u << 31))) continue;
         const uint32_t ctl = rd(d, reg::kDspCntr);
-        if ((ctl & (reg::kDspEnable | kFormat | kRotate | reg::kDspTiled)) != (reg::kDspEnable | kXrgb)) continue;
+        d.log("display: plane ", ctl, " stride ", rd(d, reg::kDspStride));
+        d.log("display: surface ", rd(d, reg::kDspSurf) + uint64_t{rd(d, reg::kDspLinOff)}, " source size ", rd(d, reg::kPipeSrc));
+        if ((ctl & (reg::kDspEnable | kFormat | kRotate)) != (reg::kDspEnable | kXrgb)) continue;
         if (d.rd(reg::kDspCntr + (1 - i) * reg::kPipeStride) & reg::kDspEnable) continue;
         const uint32_t src = rd(d, reg::kPipeSrc);
         if (((src >> 16) & 0x1fff) + 1 != d.width || (src & 0xfff) + 1 != d.height ||
             (rd(d, reg::kDspStride) & ~63u) != d.pitch) continue;
         const uint64_t surface = rd(d, reg::kDspSurf) & ~(kPage - 1);
-        if (surface + rd(d, reg::kDspLinOff) != fb) continue;
+        const bool tiled = ctl & reg::kDspTiled;
+        if (surface + (tiled ? 0 : rd(d, reg::kDspLinOff)) != fb) continue;
+        if (tiled && (rd(d, reg::kDspOffset) || !fenced(d, fb))) return d.fail("display: tiled surface without a matching fence");
         d.hw_status = snb_status;
         return true;
     }
     return d.fail("display: no matching Sandy Bridge plane");
+}
+
+// Apple's firmware shows an X-tiled surface behind a fence; the pool, the blitter and page flips are linear.
+bool display_make_linear(Device& d, uint32_t fb) {
+    const uint32_t ctl = rd(d, reg::kDspCntr), words = d.pitch / 4 * d.height;
+    const bool tiled = ctl & reg::kDspTiled;
+    gpu::Vec<uint32_t> image;
+    if (tiled) {
+        if (!image.resize(words)) return d.fail("display: no memory for the firmware image");
+        for (uint32_t i = 0; i < words; ++i) image[i] = d.pixels[i];
+        for (uint32_t i = 0; i < 2; ++i) d.rmw(reg::kDpfcCtl + i * reg::kDpfcStride, reg::kDpfcEnable, 0);
+    }
+    for (uint32_t i = 0; i < fence_count(d); ++i) d.wr(reg::kFenceLo + i * 8, 0);
+    (void)d.rd(reg::kFenceLo);
+    if (!tiled) return true;
+    for (uint32_t i = 0; i < words; ++i) d.pixels[i] = image[i];
+    wmb();
+    wr(d, reg::kDspLinOff, 0);
+    wr(d, reg::kDspCntr, ctl & ~reg::kDspTiled);
+    wr(d, reg::kDspSurf, fb);
+    d.log("display: firmware surface made linear, plane ", rd(d, reg::kDspCntr));
+    return true;
 }
 
 bool display_init(Device& d) {

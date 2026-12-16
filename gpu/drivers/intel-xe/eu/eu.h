@@ -42,6 +42,7 @@ inline constexpr uint32_t kGrfs = 128, kGrfBytes = 32;
 
 // BRW_CONDITIONAL_*, BRW_PREDICATE_*, BRW_MATH_FUNCTION_*, TGL_SYNC_*, SFIDs (brw_eu_defines.h).
 enum CondMod : uint8_t { kCmNone = 0, kCmZ = 1, kCmNz = 2, kCmG = 3, kCmGe = 4, kCmL = 5, kCmLe = 6, kCmO = 8, kCmU = 9 };
+inline constexpr uint8_t kThreadSwitch = 2;
 enum Pred : uint8_t { kPredNone = 0, kPredNormal = 1, kPredAnyV = 2, kPredAllV = 3, kPredAny2H = 4, kPredAll2H = 5,
                       kPredAny4H = 6, kPredAll4H = 7, kPredAny8H = 8, kPredAll8H = 9, kPredAny16H = 10,
                       kPredAll16H = 11, kPredAny32H = 12, kPredAll32H = 13 };
@@ -183,7 +184,7 @@ bool dst_grfs(const Inst& i, uint32_t& first, uint32_t& n, const Gen& g = gfx12(
 bool src_grfs(const Inst& i, uint32_t s, uint32_t& first, uint32_t& n, const Gen& g = gfx12());
 
 // Resolve structured flow control (IF/ELSE/ENDIF, DO/WHILE, BREAK/CONT, HALT) and labels, then encode the program.
-// Halted channels resume after the last HALT of the program. Output is little-endian 32-bit words ready to upload;
+// Halted channels resume after the last HALT of the program. Output is dwords in host order, converted at upload;
 // nullptr on success, otherwise the reason.
 const char* assemble(gpu::Vec<Inst>& prog, gpu::Vec<uint32_t>& out, const Gen& g = gfx12());
 

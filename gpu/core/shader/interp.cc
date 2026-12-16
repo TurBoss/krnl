@@ -294,7 +294,7 @@ Program* create(const Module& m) {
     inf.inputs = static_cast<uint32_t>(m.inputs.size()), inf.outputs = static_cast<uint32_t>(m.outputs.size());
     for (uint32_t k = 0; k < 3; ++k) inf.local_size[k] = m.local_size[k];
     inf.shared_bytes = m.shared_bytes;
-    inf.gs_in = m.gs_in, inf.gs_out = m.gs_out, inf.gs_max_vertices = m.gs_max_vertices;
+    inf.gs_in = m.gs_in, inf.gs_out = m.gs_out, inf.gs_max_vertices = m.gs_max_vertices, inf.gs_invocations = m.gs_invocations;
     inf.vertices = m.stage == Stage::kGeometry ? gs_prim_vertices(m.gs_in) : 1;
     p->ins.append(m.inputs.data(), m.inputs.size());
     p->outs.append(m.outputs.data(), m.outputs.size());

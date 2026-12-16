@@ -19,6 +19,9 @@ inline constexpr uint32_t kGdrst = 0x941c, kGfxFlushCntl = 0x101008, kStolenRese
 inline constexpr uint32_t kRpnSwReq = 0xa008, kRpDownTimeout = 0xa010, kRpIntLimits = 0xa014, kRpControl = 0xa024;
 inline constexpr uint32_t kRpIdleHyst = 0xa070, kRcControl = 0xa090, kRpStat = 0xa01c, kRpStateCap = 0x145998;
 
+// Fences that show a tiled surface linear in the aperture, 8 bytes each
+inline constexpr uint32_t kFenceLo = 0x100000, kFenceHi = 0x100004, kFenceValid = 1, kFenceTileY = 2;
+
 // Engines, relative to the ring base
 inline constexpr uint32_t kRcsBase = 0x2000, kBcsBase = 0x22000;
 inline constexpr uint32_t kRingTail = 0x30, kRingHead = 0x34, kRingStart = 0x38, kRingCtl = 0x3c;
@@ -37,6 +40,23 @@ inline constexpr uint32_t kXyColorBlt = 2u << 29 | 0x50u << 22 | 4, kXySrcCopyBl
 inline constexpr uint32_t kXyMonoSrcCopyImm = 2u << 29 | 0x71u << 22 | 5;
 inline constexpr uint32_t kRopSrcCopy = 0xccu << 16, kRopColorCopy = 0xf0u << 16;
 
+inline constexpr uint32_t kMiBatchBufferStart = 0x31u << 23; // 2 dwords, global GTT
+inline constexpr uint32_t kPipeControl4 = 3u << 29 | 3u << 27 | 2u << 24 | 2;
+inline constexpr uint32_t kPcGtt = 1u << 24, kPcCsStall = 1u << 20, kPcTlbInvalidate = 1u << 18, kPcMediaClear = 1u << 16;
+inline constexpr uint32_t kPcWrite = 1u << 14, kPcScoreboardStall = 1u << 1;
+inline constexpr uint32_t kPcFlush = 1u << 12 | 1u << 0 | 1u << 5 | 1u << 7; // render target, depth and data caches
+inline constexpr uint32_t kPcInvalidate = 1u << 11 | 1u << 10 | 1u << 4 | 1u << 3 | 1u << 2; // instructions to state
+
+// Render engine workarounds
+inline constexpr uint32_t kFfThreadMode = 0x20a0, kPredicateResult2 = 0x2214, kRcsMode = 0x229c, kRcsMiMode = 0x209c;
+inline constexpr uint32_t kEcochk = 0x4090, kCacheMode0 = 0x7000, kGtMode = 0x7008, kIdicr = 0x9008, kSqChickenMbc = 0x9030;
+inline constexpr uint32_t kScratch1 = 0xb038, kHalfSliceChicken3 = 0xe184, kRowChicken3 = 0xe49c, kEdramCap = 0x120010;
+inline constexpr uint32_t kFfVsRefCnt = 1u << 15, kGfxPpgtt = 1u << 9, kGfxTlbExplicit = 1u << 13, kGfxReplay = 1u << 11;
+inline constexpr uint32_t kRcsTimestamp = 0x2358;
+inline constexpr uint32_t kChicken3d = 0x2084, kChicken3d3 = 0x2090, kGtModeGen6 = 0x20d0, kCacheMode0Gen6 = 0x2120, kRcsModeGen6 = 0x2520;
+inline constexpr uint32_t kUcgCtl1 = 0x9400, kUcgCtl2 = 0x9404;
+inline constexpr uint32_t kPcGttGen6 = 1u << 2; // in the address
+
 // Display pipes, 0x1000 apart
 inline constexpr uint32_t kPipeStride = 0x1000;
 inline constexpr uint32_t kPipeSrc = 0x6001c, kDdiFuncCtl = 0x60400, kDdiFuncCtlEdp = 0x6f400;
@@ -52,6 +72,7 @@ inline constexpr uint32_t kCurMode64Argb = 0x27, kCurGamma = 1u << 26, kCurCsc =
 inline constexpr uint32_t kWm0A = 0x45100, kWm0B = 0x45104, kWm0C = 0x45200, kWmLp1 = 0x45108, kWmLpEnable = 1u << 31;
 inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfStride = 0x800;
 inline constexpr uint32_t kPfEnable = 1u << 31, kPfMedium = 1u << 23;
+inline constexpr uint32_t kDpfcCtl = 0x43208, kDpfcStride = 0x40, kDpfcEnable = 1u << 31;
 inline constexpr uint32_t kIpsCtl = 0x43408, kIpsEnable = 1u << 31;
 inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404;
 

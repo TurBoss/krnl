@@ -33,7 +33,7 @@ constexpr uint16_t kEnd = 0xffff;
 constexpr SampleRow kSampleRows[] = {
     {Sample::kSample, 0, 50, kEnd}, {Sample::kBias, 1, 50, kEnd}, {Sample::kLod, 2, 50, kEnd},
     {Sample::kCompare, 3, 50, kEnd}, {Sample::kDerivs, 4, 50, kEnd}, {Sample::kBiasCompare, 5, 50, kEnd},
-    {Sample::kLodCompare, 6, 50, kEnd}, {Sample::kLd, 7, 50, kEnd}, {Sample::kGather4, 8, 70, kEnd},
+    {Sample::kLodCompare, 6, 50, kEnd}, {Sample::kLd, 7, 50, kEnd}, {Sample::kGather4, 8, 60, kEnd},
     {Sample::kQueryLod, 9, 50, kEnd}, {Sample::kResinfo, 10, 50, kEnd}, {Sample::kSampleInfo, 11, 60, kEnd},
     {Sample::kGather4C, 16, 70, kEnd}, {Sample::kGather4Po, 17, 70, 125}, {Sample::kGather4Po, 40, 200, kEnd},
     {Sample::kGather4PoC, 18, 70, 125}, {Sample::kGather4PoC, 48, 200, kEnd}, {Sample::kDerivCompare, 20, 75, kEnd},
@@ -54,6 +54,12 @@ Msg dp(uint8_t sfid, uint32_t type, uint32_t ctrl, uint8_t bti, const Gen& g, ui
     if (g.verx10 < from || g.verx10 > to) return fail(kNoMsg);
     Msg m;
     m.sfid = sfid, m.desc = type << 14 | ctrl << 8 | bti;
+    return m;
+}
+// Gfx6 data port: the type field sits a bit lower
+Msg dp6(uint32_t type, uint32_t ctrl, uint8_t bti) {
+    Msg m;
+    m.sfid = kSfidRenderCache, m.desc = type << 13 | ctrl << 8 | bti;
     return m;
 }
 constexpr uint32_t skip_mask(uint32_t channels) { return 0xfu << channels & 0xf; } // set bits are not transferred
@@ -96,7 +102,7 @@ bool set_msg(Inst& i, const Msg& m, uint32_t mlen, uint32_t ex_mlen, uint32_t rl
 
 Msg sampler(const SamplerMsg& s, const Gen& g) {
     const int32_t type = sample_code(s.op, g);
-    if (type < 0 || g.verx10 < 70) return fail(kNoMsg);
+    if (type < 0 || g.verx10 < 60) return fail(kNoMsg);
     if (s.sampler > 15) return fail("sampler index needs a header");
     if ((s.half_coords || s.half_return) && g.verx10 < 110) return fail("16-bit sampler messages need Gfx11");
     const uint32_t base = g.verx10 >= 200 ? 16 : 8;
@@ -104,9 +110,26 @@ Msg sampler(const SamplerMsg& s, const Gen& g) {
     Msg m;
     m.sfid = kSfidSampler;
     const uint32_t t = static_cast<uint32_t>(type), mode = s.simd == base ? 1 : 2;
-    m.desc = s.bti | static_cast<uint32_t>(s.sampler) << 8 | (t & 0x1f) << 12 | mode << 17 |
+    m.desc = s.bti | static_cast<uint32_t>(s.sampler) << 8 | (t & 0x1f) << 12 | mode << (g.verx10 < 70 ? 16 : 17) |
              (s.half_coords ? 1u << 29 : 0) | (s.half_return ? 1u << 30 : 0) | t >> 5 << 31;
     return m;
+}
+
+// Gfx5 and 6: u, v, r and ai first, the level of a fetch in place of ai
+static bool sampler_params_gfx5(Sample op, uint32_t coords, bool array, gpu::Vec<Param>& out) {
+    const bool compare = op == Sample::kCompare || op == Sample::kBiasCompare || op == Sample::kLodCompare;
+    const bool bias = op == Sample::kBias || op == Sample::kBiasCompare, lod = op == Sample::kLod || op == Sample::kLodCompare;
+    const bool ld = op == Sample::kLd, derivs = op == Sample::kDerivs;
+    if (ld && coords > 3) return false;
+    const Param xyz[] = {Param::kU, Param::kV, Param::kR, Param::kAi};
+    const uint32_t places = ld ? 3 : compare || bias || lod || derivs ? 4 : coords;
+    for (uint32_t k = 0; k < places; ++k) out.push(k < coords ? xyz[k] : Param::kPad);
+    if (compare) out.push(Param::kRef);
+    if (bias) out.push(Param::kBias);
+    if (lod || ld) out.push(Param::kLod);
+    const Param d[][2] = {{Param::kDudx, Param::kDudy}, {Param::kDvdx, Param::kDvdy}, {Param::kDrdx, Param::kDrdy}};
+    for (uint32_t k = 0; derivs && k < coords - array; ++k) out.push(d[k][0]), out.push(d[k][1]);
+    return !out.failed();
 }
 
 bool sampler_params(Sample op, uint32_t coords, bool array, bool min_lod, gpu::Vec<Param>& out, const Gen& g) {
@@ -114,6 +137,7 @@ bool sampler_params(Sample op, uint32_t coords, bool array, bool min_lod, gpu::V
     if (op == Sample::kSampleInfo) return true; // the header alone
     if (op == Sample::kResinfo) return out.push(Param::kLod);
     if (coords < 1 || coords > 4 || (array && coords < 2)) return false;
+    if (g.verx10 < 70) return !min_lod && sample_code(op, g) >= 0 && sampler_params_gfx5(op, coords, array, out);
     const Param xyz[] = {Param::kU, Param::kV, Param::kR, Param::kAi};
     auto coord = [&](uint32_t k) { return k < coords ? xyz[k] : Param::kPad; };
     const bool ld = op == Sample::kLd || op == Sample::kLdLz;
@@ -195,16 +219,19 @@ Msg hdc_byte_scattered(bool write, uint8_t bti, uint32_t bits, uint32_t simd, co
 }
 Msg hdc_dword_scattered(bool write, uint8_t bti, uint32_t simd, const Gen& g) {
     if (!simd_ok(simd)) return fail(kBadSimd);
-    return dp(kSfidDataCache, write ? 11 : 3, 2 | (simd == 16 ? 1u : 0), bti, g, 75);
+    const uint32_t ctrl = 2 | (simd == 16 ? 1u : 0);
+    if (g.verx10 == 60) return dp6(write ? 11 : 6, ctrl, bti);
+    return dp(kSfidDataCache, write ? 11 : 3, ctrl, bti, g, 75);
 }
 Msg hdc_oword_block(bool write, uint8_t bti, uint32_t owords, bool aligned, const Gen& g) {
     const int32_t n = block_code(owords, g);
     if (n < 0 || (write && !aligned)) return fail(kBadSize);
+    if (g.verx10 == 60) return dp6(write ? 8 : aligned ? 0 : 5, static_cast<uint32_t>(n), bti);
     return dp(kSfidDataCache, write ? 8 : aligned ? 0 : 1, static_cast<uint32_t>(n), bti, g, 75);
 }
 Msg hdc_constant_block(uint8_t bti, uint32_t owords, bool aligned, const Gen& g) {
     Msg m = hdc_oword_block(false, bti, owords, aligned, g);
-    if (!m.err) m.sfid = kSfidConstCache;
+    if (!m.err) m.sfid = kSfidConstCache; // on Gfx6, too
     return m;
 }
 Msg a64_untyped(bool write, uint32_t channels, uint32_t simd, const Gen& g) {
@@ -310,13 +337,14 @@ Msg lsc_fence(uint8_t sfid, LscFenceScope scope, LscFlush flush, bool route_to_l
 
 Msg rt_write(const RtMsg& m, const Gen& g) {
     const bool xe2 = g.verx10 >= 200;
-    if (g.verx10 < 70) return fail(kNoMsg);
+    if (g.verx10 < 60) return fail(kNoMsg);
     if (xe2 ? m.simd != 16 && m.simd != 32 : !simd_ok(m.simd)) return fail(kBadSimd);
     if (m.dual_source && m.simd != (xe2 ? 16 : 8)) return fail("dual source writes are SIMD8 (Xe2: SIMD16)");
     if (m.replicated && (xe2 || m.simd != 16)) return fail("replicated data needs SIMD16");
     if (m.coarse && g.verx10 < 110) return fail("no coarse pixel writes");
     if (m.index > 7) return fail("render target index out of range");
-    Msg r = dp(kSfidRenderCache, 12, rt_subtype(m, g), m.bti, g, 70, kEnd);
+    if (g.verx10 < 70 && m.depth && m.simd != 8) return fail("depth writes are SIMD8 on Gfx6");
+    Msg r = g.verx10 < 70 ? dp6(12, rt_subtype(m, g), m.bti) : dp(kSfidRenderCache, 12, rt_subtype(m, g), m.bti, g, 70, kEnd);
     if (m.last) r.desc |= 1u << 12;
     if (m.group >= 16) r.desc |= 1u << 11; // slot group of SIMD32 threads
     if (m.coarse) r.desc |= 1u << 18;
@@ -325,7 +353,9 @@ Msg rt_write(const RtMsg& m, const Gen& g) {
                     (m.stencil ? 1u << 14 : 0) | (m.depth ? 1u << 13 : 0) | (m.omask ? 1u << 12 : 0);
     } else if (g.verx10 >= 110) {
         r.ex_desc = static_cast<uint32_t>(m.index) << 12 | (m.null_rt ? 1u << 20 : 0) | (m.src0_alpha ? 1u << 15 : 0);
-    } else if (m.index || m.null_rt || m.src0_alpha) {
+    } else if (m.null_rt) {
+        return fail("null render targets are surfaces before Gfx11");
+    } else if ((m.index || m.src0_alpha) && !m.header) {
         return fail("index and source 0 alpha travel in the header before Gfx11");
     }
     return r;
@@ -347,6 +377,19 @@ Msg urb(Urb op, uint32_t offset, bool per_slot, bool channel_mask, const Gen& g)
     Msg m;
     m.sfid = kSfidUrb;
     m.desc = static_cast<uint32_t>(op) | offset << 4 | (channel_mask ? 1u << 15 : 0) | (per_slot ? 1u << 17 : 0);
+    return m;
+}
+
+Msg urb_vec4(const UrbVec4Msg& u, const Gen& g) {
+    if (g.verx10 < 60 || g.verx10 > 75 || (g.verx10 < 70 && (u.read || u.per_slot || u.oword))) return fail(kNoMsg);
+    if (u.offset > (g.verx10 < 70 ? 0x3fu : 0x7ffu)) return fail("URB offset out of range");
+    Msg m;
+    m.sfid = kSfidUrb;
+    if (g.verx10 < 70) { // the entry stays in use
+        m.desc = u.offset << 4 | 1u << 10 | 1u << 14 | (u.complete ? 1u << 15 : 0);
+        return m;
+    }
+    m.desc = (u.read ? 2u : 0) | (u.oword ? 1u : 0) | u.offset << 3 | 1u << 14 | (u.complete ? 1u << 15 : 0) | (u.per_slot ? 1u << 16 : 0);
     return m;
 }
 

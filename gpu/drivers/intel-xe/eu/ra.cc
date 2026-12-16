@@ -1,4 +1,4 @@
-// Intel Gen12 register allocation: per GRF liveness, interference graph, Chaitin-Briggs colouring with sized registers
+// Intel EU register allocation: per GRF liveness, interference graph, Chaitin-Briggs colouring with sized registers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -120,7 +120,7 @@ struct Spans {
     }
 };
 
-// Adjacency in CSR form plus the colouring state.
+// Adjacency in CSR form plus the colouring state. Message registers only neighbour each other.
 struct Graph {
     const Nodes& N;
     Vec<uint32_t> off, adj, cost, color;
@@ -152,9 +152,10 @@ struct Graph {
         bool pin = false;
         uint32_t payload = 0, response = 0;
     };
-    static uint32_t first(RegKind k) { return k == RegKind::kLastPayload ? 112 : kFirstGrf; }
-    static uint32_t end(RegKind k, const Places& at) { // r127 is not allowed as a message destination
-        return k == RegKind::kValue ? at.hi : k == RegKind::kResponse ? kGrfs - 1 : kGrfs;
+    uint32_t first(uint32_t v) const { return N.in_mrf(v) ? 1 : N.regs[v].kind == RegKind::kLastPayload ? 112 : kFirstGrf; }
+    uint32_t end(uint32_t v, const Places& at) const { // r127 is not allowed as a message destination
+        const RegKind k = N.regs[v].kind;
+        return N.in_mrf(v) ? N.mrfs : k == RegKind::kValue ? at.hi : k == RegKind::kResponse ? kGrfs - 1 : kGrfs;
     }
 
     // Colours all virtual registers; those without a free place are listed in failed.
@@ -162,7 +163,7 @@ struct Graph {
         const uint32_t nv = N.nv, none = kNoV;
         auto fixed = [&](uint32_t v) { return v >= nv || (at.pin && N.regs[v].kind != RegKind::kValue); };
         auto places = [&](uint32_t v) {
-            const uint32_t s = N.size_of(v), lo = first(N.regs[v].kind), hi = end(N.regs[v].kind, at);
+            const uint32_t s = N.size_of(v), lo = first(v), hi = end(v, at);
             return hi < lo + s ? 0 : (hi - lo - s) / align(s) + 1;
         };
         for (uint32_t v = 0; v < color.size(); ++v)
@@ -205,12 +206,12 @@ struct Graph {
         Vec<uint32_t> used;
         if (!used.resize((kGrfs + 31) / 32)) return kNoMem;
         for (size_t s = stack.size(); s-- > 0;) {
-            const uint32_t v = stack[s], sz = N.size_of(v), hi = end(N.regs[v].kind, at);
+            const uint32_t v = stack[s], sz = N.size_of(v), hi = end(v, at);
             for (uint32_t& w : used) w = 0;
             for (uint32_t a = off[v]; a < off[v + 1]; ++a)
                 if (color[adj[a]] != none)
                     for (uint32_t k = 0; k < N.size_of(adj[a]); ++k) bset(used.data(), color[adj[a]] + k);
-            uint32_t r = first(N.regs[v].kind);
+            uint32_t r = first(v);
             for (; r + sz <= hi; r += align(sz)) {
                 bool free = true;
                 for (uint32_t k = 0; k < sz; ++k) free &= !bget(used.data(), r + k);
@@ -272,11 +273,11 @@ const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& e
 }
 
 const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, bool spill, uint32_t& scratch,
-                     uint32_t& spilled) {
+                     uint32_t& spilled, const Gen& g) {
     spilled = 0;
     if (regs.empty()) return nullptr;
     if (code.empty() || regs.failed()) return "out of memory";
-    Nodes N{regs, payload, {}, {}};
+    Nodes N{regs, payload, g.mrfs, {}, {}};
     Liveness L;
     if (!N.init()) return "out of memory";
     if (const char* e = liveness(code, N, L)) return e;
@@ -330,7 +331,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
                 uint32_t last = kNoV;
                 auto conflict = [&](uint32_t u) {
                     const uint32_t x = N.node_of[u];
-                    if (x != v.vd && x != last) E.add(v.vd, x);
+                    if (x != v.vd && x != last && N.in_mrf(x) == N.in_mrf(v.vd)) E.add(v.vd, x);
                     last = x;
                 };
                 for (const uint32_t u : live.list) conflict(u);
@@ -338,7 +339,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
                 // their channels are not where a value in the same registers has them.
                 if (v.i.nomask || wide)
                     for (const uint32_t x : span.over)
-                        if (x != v.vd && (v.i.nomask || message(v.vd) || message(x))) E.add(v.vd, x);
+                        if (x != v.vd && N.in_mrf(x) == N.in_mrf(v.vd) && (v.i.nomask || message(v.vd) || message(x))) E.add(v.vd, x);
                 if (v.i.exec > 8 || is_send(v.i.op))
                     for (uint32_t s = 0; s < 3; ++s)
                         if (halves_overlap(v, s, N)) N.src(v, s, conflict);
@@ -359,11 +360,14 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     if (const char* e = G.run({hi}, failed)) return e;
     if (!failed.empty() && !spill) return kPressure;
     if (!failed.empty()) { // again, with fixed message registers and some for the values in scratch memory
-        Graph::Places at{0, true, kGrfs - 1 - pay, kGrfs - 1 - pay - resp};
+        if (g.mrfs) pay = 0;
+        Graph::Places at{0, true, g.mrfs ? 1 : kGrfs - 1 - pay, kGrfs - 1 - pay - resp};
         Spill sp;
-        sp.unit = unit, sp.first = (at.response - Spill::regs(unit)) & ~1u;
+        sp.unit = unit, sp.first = (at.response - Spill::regs(unit, g)) & ~1u;
         sp.base = (scratch + kGrfBytes - 1) & ~(kGrfBytes - 1);
         if (sp.first < payload) return kNoRoom;
+        for (uint32_t v = 0; v < N.nv; ++v)
+            if (N.in_mrf(v) && regs[v].size > g.mrfs - 1 - Spill::kMrfs) return "message leaves no room to spill";
         at.hi = hi < sp.first ? hi : sp.first;
         if (!sp.slot.resize(N.nv)) return kNoMem;
         for (uint32_t& x : sp.slot) x = kNoV;
@@ -373,12 +377,16 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
         if (sp.base + sp.bytes > kMaxScratch) return "spilled registers exceed the scratch space";
         spilled = static_cast<uint32_t>(failed.size());
         scratch = sp.base + sp.bytes;
-        if (const char* e = insert_spills(code, regs, sp)) return e;
+        if (const char* e = insert_spills(code, regs, sp, g)) return e;
     }
     for (VInst& v : code) {
-        if (v.vd != kNoV) v.i.dst.nr = static_cast<uint8_t>(v.i.dst.nr + G.color[v.vd]);
-        for (uint32_t s = 0; s < 3; ++s)
-            if (v.vs[s] != kNoV) v.i.src[s].nr = static_cast<uint8_t>(v.i.src[s].nr + G.color[v.vs[s]]);
+        auto place = [&](uint32_t x, Reg& r) {
+            if (x == kNoV) return;
+            r.nr = static_cast<uint8_t>(r.nr + G.color[x]);
+            if (N.in_mrf(x)) r.file = File::kMrf;
+        };
+        place(v.vd, v.i.dst);
+        for (uint32_t s = 0; s < 3; ++s) place(v.vs[s], v.i.src[s]);
     }
     return nullptr;
 }

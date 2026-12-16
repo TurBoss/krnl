@@ -1,12 +1,12 @@
-// Intel Xe (DG1) RCS 3D pipeline infrastructure: batch arena, submission, engine ordering and the kernel heap
+// Intel 3D pipeline infrastructure: batch arena, submission, engine ordering and the kernel heap
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "render.h"
-#include "xe_genxml.h"
+#include "drivers/intel-xe/eu/gen.h"
 #include "core/mem.h"
 
-namespace fb::xe {
+namespace fb::INTEL_NS {
 
 namespace {
 
@@ -14,8 +14,6 @@ namespace {
 constexpr uint64_t kArenaBytes = 16ull << 20, kChunkMax = 4ull << 20, kKernelChunk = 4ull << 20;
 // BSpec 56653 (quoted in Mesa anv_shader_heap.c): EUs may prefetch up to 3584 bytes past a kernel
 constexpr uint64_t kPrefetchGuard = 4096;
-
-void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -130,8 +128,7 @@ bool submit(Device& d, Batch& b) {
     Render& r = *d.r3d;
     Engine& e = *d.rcs;
     if (b.oom || !r.ok || !e.ok) return false;
-    b.emit(gx::MI_BATCH_BUFFER_END{});
-    b.emit(gx::MI_NOOP{});
+    if (uint32_t* p = b.dw(2)) p[0] = kMiBatchEnd;
     const uint64_t state_bytes = align_up(static_cast<uint32_t>(b.state.size() * 4), 64);
     const uint64_t bulk = (state_bytes + b.cmd.size() * 4 + 63) & ~uint64_t{63};
     const uint64_t bytes = (bulk + b.bulk_bytes + kPage - 1) & ~(kPage - 1);
@@ -147,15 +144,16 @@ bool submit(Device& d, Batch& b) {
     const uint64_t base = r.arena.gtt + start;
     for (uint32_t at : b.relocs) {
         uint32_t* q = at & kRelocState ? &b.state[at & ~(kRelocState | kRelocBulk)] : &b.cmd[at];
-        const uint64_t v = (uint64_t{q[1]} << 32 | q[0]) + base + (at & kRelocBulk ? bulk : 0);
-        q[0] = static_cast<uint32_t>(v), q[1] = static_cast<uint32_t>(v >> 32);
+        const uint64_t v = (uint64_t{kWideAddr ? q[1] : 0u} << 32 | q[0]) + base + (at & kRelocBulk ? bulk : 0);
+        q[0] = static_cast<uint32_t>(v);
+        if (kWideAddr) q[1] = static_cast<uint32_t>(v >> 32);
     }
-    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, r.arena.lmem + start));
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(mem_cpu(d, r.arena) + start);
     for (size_t i = 0; i < b.state.size(); ++i) p[i] = abi::cpu_to_le32(b.state[i]);
     volatile uint32_t* c = p + state_bytes / 4;
     for (size_t i = 0; i < b.cmd.size(); ++i) c[i] = abi::cpu_to_le32(b.cmd[i]);
     cpu_write(reinterpret_cast<volatile uint8_t*>(p) + bulk, static_cast<const uint8_t*>(b.bulk), b.bulk_bytes);
-    wmb();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!request_batch(e, r.arena.gtt + start + state_bytes)) return false;
     r.arena_head = start + bytes;
     return r.pending.push({start, start + bytes, request_seqno(e)});
@@ -165,7 +163,7 @@ bool submit(Device& d, Batch& b) {
 // ---------------------------------------------------------------------------------------------- shaders
 
 // Finds room for s in the instruction memory, in a new chunk when the others are full.
-static bool kernel_alloc(Device& d, XeShader& s) {
+static bool kernel_alloc(Device& d, HwShader& s) {
     Render& r = *d.r3d;
     for (KernelChunk* c : r.kernels)
         if ((s.ksp = c->heap.alloc(s.size, 64))) return s.chunk = c, true;
@@ -173,7 +171,7 @@ static bool kernel_alloc(Device& d, XeShader& s) {
     auto* c = gpu::make<KernelChunk>();
     if (!c) return false;
     if (!r.kernels.reserve(r.kernels.size() + 1) || !(c->mem = driver_alloc(d, bytes, true)) || !c->heap.init(c->mem.gtt, bytes - kPrefetchGuard)) {
-        if (c->mem) lmem_free(d, c->mem);
+        if (c->mem) mem_free(d, c->mem);
         gpu::destroy(c);
         return false;
     }
@@ -183,12 +181,14 @@ static bool kernel_alloc(Device& d, XeShader& s) {
     return true;
 }
 
-XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o) {
-    auto* s = gpu::make<XeShader>();
+HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& options) {
+    auto* s = gpu::make<HwShader>();
     if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
+    eu::CgOptions o = options;
+    o.gen = eu::gen_for(verx10(d));
     bool ok = eu::compile(ir, o, s->prog, &err);
-    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * kMaxVsRows)
+    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * hw_caps(d).max_vs_rows)
         ok = false, err = "VUE larger than the URB entry";
     if (ok && s->prog.gs_entry_rows > kMaxGsRows) ok = false, err = "geometry shader output larger than a URB entry";
     if (!ok) {
@@ -205,13 +205,13 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
         return nullptr;
     }
     (void)draws_submit(d); // the next batch invalidates the instruction cache
-    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, s->chunk->mem.lmem + (s->ksp - s->chunk->mem.gtt)));
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(mem_cpu(d, s->chunk->mem) + (s->ksp - s->chunk->mem.gtt));
     for (size_t i = 0; i < s->prog.code.size(); ++i) p[i] = abi::cpu_to_le32(s->prog.code[i]);
-    wmb();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return s;
 }
 
-void shader_destroy(Device& d, XeShader* s) {
+void shader_destroy(Device& d, HwShader* s) {
     if (!s) return;
     (void)render_idle(d); // the kernel may still execute
     s->chunk->heap.release(s->ksp, s->size);
@@ -223,11 +223,9 @@ bool render_init(Device& d) {
     auto* r = gpu::make<Render>();
     if (!r) return d.fail("render: out of memory");
     d.r3d = r;
-    r->arena = lmem_alloc(d, kArenaBytes, kPage, true);
-    if (!r->arena || !ggtt_map(d, r->arena))
-        return d.fail("render: arena allocation failed");
+    if (!(r->arena = mem_alloc(d, kArenaBytes, true))) return d.fail("render: arena allocation failed");
     r->ok = true;
     return true;
 }
 
-} // namespace fb::xe
+} // namespace fb::INTEL_NS

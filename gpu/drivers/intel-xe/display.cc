@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "display.h"
-#include "render.h"
+#include "drivers/intel-common/render.h"
 #include "core/mem.h"
 
 namespace fb::xe {

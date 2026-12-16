@@ -356,16 +356,18 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   order), HDC untyped, typed, byte, dword and OWORD block, A64, integer and float atomics, fences, render
   target read and write (dual source, replicated, per sample, coarse, slot groups), URB, pixel interpolator,
   gateway and barrier, thread end, and LSC load, store, atomic, 2D block and fence.
-- SLM is the HDC with binding table index 254, scratch is index 253 with the per-thread offset in the header.
+- SLM is the HDC with binding table index 254, scratch is index 253 (255 before Gfx8, `Gen::stateless_bti`) with the
+  per-thread offset in the header.
 - **Verified:** `msg_old_test` compares Gfx7.5 to Gfx12 with Mesa 21.3.9 (18834 checks), `msg_test` compares
   Gfx9 to Xe2 with Mesa 27 (536688 checks).
 - Not built because the references leave them open: gather4 with per-pixel offsets on Xe2 (a packed parameter),
-  float add atomics through the HDC, URB messages before Gfx8 and sampler messages before Gfx7.
+  float add atomics through the HDC, URB messages before Gfx7 and sampler messages before Gfx7.
 - The descriptors are verified; only the SIMD8 messages of the shader compiler, without those for spilling, have run on hardware.
 
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
-- Compiles `gpu::shader::Module` to Gen12 code: SIMD8 VS, SIMD8 and SIMD16 FS. Hardware ABI details follow Mesa 21.3.9
+- Compiles `gpu::shader::Module` to Gfx12 code: SIMD8 VS and GS, SIMD8 and SIMD16 FS. `CgOptions::gen` selects Gfx7.5
+  instead, see below. Hardware ABI details follow Mesa 21.3.9
   (`brw_fs*`, `brw_vec4*`, genxml).
 - **Instruction selection:** all IR ALU, integer, conversion, derivative, texture and flow control ops.
   Integer division, float-to-int conversion and the min/max NaN cases follow the IR's definitions explicitly.
@@ -414,6 +416,35 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
 - **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
   the optimizer and the scheduler.
+
+### Gfx7.5 programs (`CgOptions::gen = gen_for(75)`)
+
+The same backend compiles for Haswell; `Gen` holds the differences. Facts follow Mesa's `elk` compiler and crocus.
+
+- **Vertex and geometry threads** are SIMD4x2: channels 0-3 belong to the first vertex or primitive, 4-7 to the second.
+  The code is SIMD8 align1 code in which the four channels of a vertex compute the same value. Payload vec4s are read
+  with `<4;4,0>` regions, outputs leave as interleaved URB writes filled by NoMask moves of the first channel.
+- **VS state:** GRF start 1 (push constants, then a GRF per vertex element), URB read length `urb_read_regs`, read offset
+  0. Vertex and instance id are components 2 and 3 of one more element. The last write marks the URB entry complete.
+- **GS state:** GRF start `grf_start`, read length `urb_read_regs`, read offset 0, no vertex handles, primitive id as
+  `gs_prim_id` says. Dispatch is DUAL_OBJECT with `gs_dual`, SINGLE otherwise; the compiler picks SINGLE when two
+  primitives need too many registers. Output vertex size is `(vue_slots + 1) / 2 * 2 - 1`, control data header size
+  `gs_ctl_hwords`, control data format CUT, URB entry size `gs_entry_rows`. The entry holds the strip ends, then the
+  vertices; the vertex counts travel in the header of the last message. Reorder mode is TRAILING in crocus.
+- **FS state:** payload order as on Gfx12 (barycentrics, depth, W, push constants, setup data). Facing and layer come from
+  g0. Interpolation is `PLN`. With more than one target or source 0 alpha the write carries g0 and g1 with target index,
+  pixel mask and alpha flag. There is no null target bit: a program with `color_mask` 0 writes to binding table entry 0,
+  which has to be a null surface.
+- **Scratch:** byte scattered and OWORD block messages on surface 255 with base and size from g0.5 and g0.3. They need
+  `PerThreadScratchSpace` and the base pointer in the stage's state. `Program::scratch` is in bytes and not rounded.
+- **Samplers:** `ld` takes u, level, v, r; multisample fetches use `ld2dms` with zero for the MCS.
+- **Instructions** (`legalize.cc`): MAD, BFE and BFI2 only exist with align16 operands; derivatives are align16 ADDs.
+  There is no CSEL, and BFI2 stays SIMD8 (WaForceSIMD8ForBFIInstruction). There is no SWSB and no split SEND, so spill
+  writes copy their data behind the header.
+- **Test:** `cg_test 75` runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one primitives) and at both
+  FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed instructions.
+  2949238 checks; `tmp/mut75.sh` seeds faults to show that they are found.
+- **Not run on hardware.** Assumed from elk, which relies on it too: SINGLE dispatch enables channels 0-3 only.
 
 ### 3D pipe (`render*.cc`, phase 4)
 
@@ -515,6 +546,31 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - No instruction or temp limits: values beyond the register file live in scratch memory.
   - Point size up to 255.875, line width up to 7.9921875.
 
+### Compute (`eu/compute.cc`, `render_compute.cc`)
+
+Gfx12.0 still runs compute shaders on the media pipeline (`GPGPU_WALKER`, not the `COMPUTE_WALKER` of 12.5). Sources: Mesa
+`anv/genX_cmd_compute.c`, `iris_upload_gpgpu_walker`, `brw_compile_cs.cpp`.
+
+- **A dispatch is one batch:** end-of-pipe sync, `STATE_BASE_ADDRESS` while the 3D pipeline is selected (Wa_1607854226),
+  read cache invalidation, HDC flush, `PIPELINE_SELECT` GPGPU, CS stall, `MEDIA_VFE_STATE`, `MEDIA_CURBE_LOAD`,
+  `MEDIA_INTERFACE_DESCRIPTOR_LOAD`, `GPGPU_WALKER`, `MEDIA_STATE_FLUSH`, HDC + DC + tile cache flush with a post-sync write,
+  invalidation, `PIPELINE_SELECT` 3D. Draws therefore always start from the 3D pipeline.
+- **SIMD width:** 16 channels for more than 8 invocations when that needs no spilling, else 8; more than 512 invocations
+  always take 16. 64 threads at most, so 1024 invocations.
+- **Payload:** g0 (workgroup id in dwords 1, 6 and 7, barrier id in 2), push constants as cross-thread constants, then one GRF of
+  16-bit local ids per thread and dimension that is used. The driver writes the ids, x fastest.
+- **Storage buffers:** RAW surfaces, bounds checked by the hardware. Unbound ones are null surfaces.
+- **Images:** the linear texels of the level as typed buffer surfaces of up to 2^27 texels each. The shader checks the
+  coordinates against (width, height, layers, row length) in a driver constant. Formats without typed messages (BGRA8, 565,
+  4444, 5551, 10:10:10:2, sRGB, R11G11B10) are packed and unpacked by the shader from R16_UINT or R32_UINT, so programs with
+  images are variants by bound format. R9G9B9E5 is refused.
+- **Shared memory:** BTI 254, 64 KB at most. The shader checks addresses, because the hardware rounds the size up.
+- **Barriers:** data cache fences (buffers, shared memory), then the gateway message and `SYNC.BAR`. A workgroup that fits
+  one thread only needs the fence.
+- **Indirect dispatch:** the command streamer loads `GPGPU_DISPATCHDIM*` from the buffer. `MI_MATH` and `MI_PREDICATE` skip
+  the walker when a count exceeds 65535, and gl_NumWorkGroups is copied into the push constants.
+- **Time limit:** a request that runs longer than two seconds counts as a lock-up (`kHangUs`), also a long dispatch.
+
 ## Generic layers
 
 - The 2D commands (`kComposite`, `kText`, all pixel formats) are described in [gpu-2d.md](gpu-2d.md).
@@ -599,6 +655,11 @@ Coverage:
   - the stencil-preserving channel masks of the Z24S8 resolve and clear;
   - when shadows are refreshed or resolved, and the stencil fallback.
 
+- **Compute** (`tmp/xe-test/compute.inc`): the commands of a dispatch are interpreted, including the register, predicate and
+  copy commands, and its workgroups run on the EU simulator with only the state the packets point to. Memory has to match
+  the software pipeline. `tmp/xe-cg-test/cs_test.cc` does the same with generated programs: ids, masks, atomics, barriers,
+  every image format and target, spilling, random access orders.
+
 - **1 bpp text:** target, vertices and glyph words are read back from the submitted batch, the fragment shader runs in
   the IR interpreter, and every pixel is compared with the glyph bits.
 
@@ -642,7 +703,8 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
    The driver uses the i915 `intel_migrate.c` encoding (32 bpp, byte pitch). `XY_COLOR_BLT` uses the gen5
    genxml layout, with the 64-bit address as in i915's gen8+ `XY_COLOR_BLT` users. The 8 and 16 bpp commands follow
    genxml gen120, but have not run on the card yet.
-7. **3D facts not established from i915, xe, Mesa or genxml** (marked unverified in the code). These need
+7. **3D facts not established from i915, xe, Mesa or genxml** (marked unverified in the code; the first one also
+   concerns the push constants of dispatches, which `MEDIA_CURBE_LOAD` reads). These need
    hardware tests:
    - whether `MI_COPY_MEM_MEM` writes are visible to the following constant fetch after the CS-stall /
      constant-invalidate `PIPE_CONTROL`;

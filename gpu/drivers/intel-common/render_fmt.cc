@@ -1,10 +1,12 @@
-// Intel Xe (DG1) gpu::pipe format mapping: SURFACE_FORMAT codes for textures, render targets and vertex fetch
+// Intel gpu::pipe format mapping: SURFACE_FORMAT codes for textures, render targets and vertex fetch
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "render.h"
 
-namespace fb::xe {
+#include "core/util/sw_fmt.h"
+
+namespace fb::INTEL_NS {
 
 namespace {
 
@@ -114,6 +116,44 @@ uint32_t fmt_vtx(PipeFmt f) { return map(f).vtx; }
 bool fmt_render(PipeFmt f) { return map(f).render; }
 bool fmt_filter(PipeFmt f) { return map(f).filter; }
 
+// Access of compute shaders to images of format f, and the format of their surfaces: what isl_format.c lists with typed reads
+// and writes on 12.0, the rest as R16_UINT or R32_UINT texels the shader converts.
+bool fmt_image(PipeFmt f, eu::ImageAccess& a, uint32_t& surface) {
+    const gpu::pipe::FmtInfo& i = gpu::pipe::fmt_info(f);
+    gpu::sw::ChanLayout l;
+    if (!gpu::pipe::fmt_is_texture(f) || !gpu::sw::chan_layout(f, l)) return false;
+    a = eu::ImageAccess{};
+    a.srgb = i.srgb, a.integer = i.kind == gpu::pipe::kUint || i.kind == gpu::pipe::kSint;
+    a.atomic = f == PipeFmt::kR32Uint || f == PipeFmt::kR32Sint;
+    a.channels = i.comps, surface = fmt_tex(f);
+    switch (f) {
+    case PipeFmt::kR11G11B10Float: a.pack = eu::ImageAccess::Pack::kUfloat; break;
+    case PipeFmt::kR10G10B10A2Uint: a.pack = eu::ImageAccess::Pack::kUint; break;
+    case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kB5G6R5Unorm: case PipeFmt::kB4G4R4A4Unorm: case PipeFmt::kB5G5R5A1Unorm:
+    case PipeFmt::kR10G10B10A2Unorm: case PipeFmt::kR8G8B8A8Srgb: case PipeFmt::kB8G8R8A8Srgb: a.pack = eu::ImageAccess::Pack::kUnorm; break;
+    default: return surface != kNoFmt;
+    }
+    for (uint32_t c = 0; c < 4; ++c) a.off[c] = l.off[c], a.bits[c] = l.bits[c];
+    surface = fmt_uint_alias(i.bytes);
+    return true;
+}
+
+bool image_level(const gpu::pipe::Image& im, ImageLevel& l) {
+    const gpu::pipe::Texture& t = im.tex;
+    const uint32_t bytes = gpu::pipe::fmt_info(t.fmt).bytes;
+    if (!im.bound() || t.driver_layout || t.samples > 1 || im.level >= t.levels || !bytes) return false;
+    auto mip = [&](uint32_t v) { return v >> im.level ? v >> im.level : 1u; };
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
+    l.width = mip(t.width), l.height = mip(t.height), l.depth = is3d ? mip(t.depth ? t.depth : 1) : gpu::pipe::view_layers(t);
+    l.offset = gpu::pipe::linear_offset(t, im.level, is3d ? 0 : t.first_layer);
+    uint32_t pitch = l.width * bytes;
+    if (t.pitch >= pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D) pitch = t.pitch;
+    if (pitch % bytes || !l.depth) return false;
+    l.row = pitch / bytes;
+    l.texels = (uint64_t{l.height} * l.depth - 1) * l.row + l.width;
+    return l.offset <= t.mem.size && l.texels * bytes <= t.mem.size - l.offset;
+}
+
 // Same-size unsigned integer format for bit-exact copies (block formats copy whole blocks).
 uint32_t fmt_uint_alias(uint32_t bytes) {
     switch (bytes) {
@@ -126,4 +166,4 @@ uint32_t fmt_uint_alias(uint32_t bytes) {
     }
 }
 
-} // namespace fb::xe
+} // namespace fb::INTEL_NS

@@ -1,4 +1,4 @@
-// Intel Xe (DG1) queries: PS_DEPTH_COUNT snapshots around the counted draws, timestamps for elapsed time
+// Intel queries: PS_DEPTH_COUNT snapshots around the counted draws, timestamps for elapsed time
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -8,10 +8,9 @@
 // the end value, which makes begin and end free of GPU work; the last draw's seqno completes the interval.
 
 #include "render.h"
-#include "regs.h"
 #include "core/mem.h"
 
-namespace fb::xe {
+namespace fb::INTEL_NS {
 
 namespace {
 
@@ -19,7 +18,7 @@ namespace P = gpu::pipe;
 
 constexpr uint64_t kSlotBytes = 16; // begin and end counter values
 
-XeQuery* xq(P::Query* q) { return reinterpret_cast<XeQuery*>(q); }
+HwQuery* xq(P::Query* q) { return reinterpret_cast<HwQuery*>(q); }
 
 } // namespace
 
@@ -27,11 +26,11 @@ XeQuery* xq(P::Query* q) { return reinterpret_cast<XeQuery*>(q); }
 bool slot_alloc(Device& d, QuerySlot& s) {
     Render& r = *d.r3d;
     if (r.qfree.empty()) {
-        Mem m = lmem_alloc(d, kPage, kPage, true);
+        Mem m = mem_alloc(d, kPage, true);
         if (!m) return false;
-        if (!ggtt_map(d, m) || !r.qfree.reserve(kPage / kSlotBytes)) return lmem_free(d, m), false;
+        if (!r.qfree.reserve(kPage / kSlotBytes)) return mem_free(d, m), false;
         for (uint64_t off = kPage; off; off -= kSlotBytes)
-            (void)r.qfree.push({m.gtt + off - kSlotBytes, m.lmem + off - kSlotBytes, 0});
+            (void)r.qfree.push({m.gtt + off - kSlotBytes, reinterpret_cast<volatile uint32_t*>(mem_cpu(d, m) + off - kSlotBytes), 0});
     }
     s = r.qfree.back();
     r.qfree.pop();
@@ -40,28 +39,9 @@ bool slot_alloc(Device& d, QuerySlot& s) {
 
 namespace {
 
-uint64_t slot_value(const Device& d, uint64_t lmem) {
-    const auto* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, lmem));
-    return uint64_t{abi::le32_to_cpu(p[1])} << 32 | abi::le32_to_cpu(p[0]);
-}
-uint64_t slot_end(const Device& d, const QuerySlot& s) { return slot_value(d, s.lmem + 8); }
-uint64_t slot_count(const Device& d, const QuerySlot& s) { return slot_end(d, s) - slot_value(d, s.lmem); }
-
-uint32_t read_reg(Device& d, uint32_t reg) {
-    FwGuard fw(d, fw_domains_for(reg));
-    return fw.ok() ? d.rd(reg) : 0;
-}
-
-// Frequency of the timestamps: the crystal clock divided by the CTC shift, or the display reference
-uint32_t timestamp_hz(Device& d) {
-    if (read_reg(d, reg::kCtcMode) & 1) {
-        const uint32_t v = read_reg(d, reg::kTimestampOverride);
-        return ((v & 0x3ff) + 1) * 1000000 + 1000000 / ((v >> 12 & 0xf) + 1);
-    }
-    constexpr uint32_t kCrystal[4] = {24000000, 19200000, 38400000, 25000000};
-    const uint32_t c = read_reg(d, reg::kRpmConfig0), sel = c >> 3 & 7;
-    return sel < 4 ? kCrystal[sel] >> (3 - (c >> 1 & 3)) : 0;
-}
+uint64_t slot_value(const volatile uint32_t* p) { return uint64_t{abi::le32_to_cpu(p[1])} << 32 | abi::le32_to_cpu(p[0]); }
+uint64_t slot_end(const QuerySlot& s) { return slot_value(s.cpu + 2); }
+uint64_t slot_count(const QuerySlot& s) { return slot_end(s) - slot_value(s.cpu); }
 
 // Timestamps have 36 valid bits (TIMESTAMP_BITS in Mesa's iris_query.c)
 constexpr uint64_t kTimeMask = (uint64_t{1} << 36) - 1;
@@ -72,7 +52,7 @@ uint64_t ticks_ns(uint64_t ticks, uint32_t hz) {
     return s * 1000000000u + abi::divmod_u64_u32(uint64_t{part} * 1000000000u, hz);
 }
 
-bool clock_init(Render& r, Device& d) { return r.clock_hz || (r.clock_hz = timestamp_hz(d)); }
+bool clock_init(Render& r, Device& d) { return r.clock_hz || (r.clock_hz = clock_hz(d)); }
 
 // The 64-bit value with the low 36 bits of raw that is nearest to near
 uint64_t extend(uint64_t raw, uint64_t near) {
@@ -85,14 +65,10 @@ uint64_t extend(uint64_t raw, uint64_t near) {
 // Current timestamp; the CPU clock tells how often the 36 bits wrapped since the last one, which takes an hour
 uint64_t ticks_now(Device& d) {
     Render& r = *d.r3d;
-    uint32_t hi = 0, lo = 0;
-    {
-        FwGuard fw(d, fw_domains_for(reg::kRcsTimestamp));
-        if (!fw.ok()) return r.clock_ticks;
-        do hi = d.rd(reg::kRcsTimestamp + 4), lo = d.rd(reg::kRcsTimestamp);
-        while (hi != d.rd(reg::kRcsTimestamp + 4));
-    }
-    const uint64_t raw = (uint64_t{hi} << 32 | lo) & kTimeMask, us = d.sys.now_us();
+    uint64_t raw = 0;
+    if (!clock_read(d, raw)) return r.clock_ticks;
+    const uint64_t us = d.sys.now_us();
+    raw &= kTimeMask;
     uint32_t part;
     const uint64_t s = abi::divmod_u64_u32(us - r.clock_cpu_us, 1000000u, &part);
     const uint64_t passed = s * r.clock_hz + abi::divmod_u64_u32(uint64_t{part} * r.clock_hz, 1000000u);
@@ -108,7 +84,7 @@ uint64_t timestamp_hook(FbDev* self) {
 
 bool store_time(Device& d, uint64_t addr) {
     Batch b;
-    timestamp(b, addr);
+    timestamp(d, b, addr);
     return render_submit(d, b);
 }
 
@@ -122,13 +98,13 @@ P::Query* create_hook(FbDev* self, abi::PipeQueryType type) {
                                                                          : kCountKinds;
     if (!d.r3d || (!timer && !fence && kind == kCountKinds)) return nullptr;
     if (timer && !clock_init(*d.r3d, d)) return nullptr;
-    XeQuery* h = gpu::make<XeQuery>();
+    HwQuery* h = gpu::make<HwQuery>();
     if (h) h->timer = timer, h->fence = fence, h->stamp = stamp, h->kind = static_cast<uint8_t>(kind);
     return reinterpret_cast<P::Query*>(h);
 }
 
 void destroy_hook(FbDev* self, P::Query* q) {
-    XeQuery* h = xq(q);
+    HwQuery* h = xq(q);
     if (!h) return;
     Render* r = dev(self).r3d;
     for (const QuerySlot& s : h->pend) (void)r->qfree.push(s);
@@ -139,7 +115,7 @@ void destroy_hook(FbDev* self, P::Query* q) {
 
 bool begin_hook(FbDev* self, P::Query* q) {
     Device& d = dev(self);
-    XeQuery* h = xq(q);
+    HwQuery* h = xq(q);
     if (h->fence) return !h->active && (h->active = true);
     if (h->active || (!h->timer && d.r3d->query[h->kind]) || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, h->open)) return false;
     if (h->timer && !h->stamp && !store_time(d, h->open.gtt)) return (void)d.r3d->qfree.push(h->open), false;
@@ -150,7 +126,7 @@ bool begin_hook(FbDev* self, P::Query* q) {
 
 bool end_hook(FbDev* self, P::Query* q) {
     Render& r = *dev(self).r3d;
-    XeQuery* h = xq(q);
+    HwQuery* h = xq(q);
     if (!h->active) return false;
     if (h->fence) {
         Device& d = dev(self);
@@ -174,7 +150,7 @@ bool end_hook(FbDev* self, P::Query* q) {
 
 bool result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     Device& d = dev(self);
-    XeQuery* h = xq(q);
+    HwQuery* h = xq(q);
     if (!seqno_passed(*d.rcs, h->end_seqno) && (!wait || !engine_wait(*d.rcs, h->end_seqno))) return false;
     if (h->fence && d.bcs && !seqno_passed(*d.bcs, h->blt_seqno) && (!wait || !engine_wait(*d.bcs, h->blt_seqno))) return false;
     for (size_t i = 0; i < h->pend.size();) {
@@ -184,8 +160,8 @@ bool result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
             ++i;
             continue;
         }
-        if (h->stamp) h->total = ticks_ns(extend(slot_end(d, s) & kTimeMask, h->expected), d.r3d->clock_hz);
-        else h->total += h->timer ? ticks_ns(slot_count(d, s) & kTimeMask, d.r3d->clock_hz) : slot_count(d, s);
+        if (h->stamp) h->total = ticks_ns(extend(slot_end(s) & kTimeMask, h->expected), d.r3d->clock_hz);
+        else h->total += h->timer ? ticks_ns(slot_count(s) & kTimeMask, d.r3d->clock_hz) : slot_count(s);
         (void)d.r3d->qfree.push(s);
         h->pend[i] = h->pend.back();
         h->pend.pop();
@@ -198,7 +174,7 @@ bool result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
 } // namespace
 
 void query_hook(Device& d) {
-    FbDev& b = d.base;
+    FbDev& b = fbdev(d);
     b.pipe_query_create = create_hook;
     b.pipe_query_destroy = destroy_hook;
     b.pipe_query_begin = begin_hook;
@@ -207,4 +183,4 @@ void query_hook(Device& d) {
     b.pipe_timestamp = timestamp_hook;
 }
 
-} // namespace fb::xe
+} // namespace fb::INTEL_NS

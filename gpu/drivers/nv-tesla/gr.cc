@@ -106,14 +106,17 @@ void gr_tlb_flush(Device& d) {
 bool gr_idle(Device& d) { return d.mmio.rd(0x400700) == 0; }
 
 // nv50_gr_intr(): records the first error, acknowledges it and re-enables PGRAPH FIFO access.
-void gr_poll_errors(Device& d) {
+void gr_poll_errors(Device& d) { (void)gr_take_error(d, true); }
+
+// Logs and acknowledges a pending PGRAPH error, PGRAPH then continues with the next method; fail records it.
+uint32_t gr_take_error(Device& d, bool fail) {
     const Mmio& m = d.mmio;
     const uint32_t stat = m.rd(0x400100);
-    if (!stat) return;
-    if (stat & 0x00100000) d.fail("gr: data error");
-    else if (stat & 0x00200000) d.fail("gr: trap");
-    else if (stat & 0x00000010) d.fail("gr: illegal method");
-    else d.fail("gr: error interrupt");
+    if (!stat) return 0;
+    const char* what = stat & 0x00100000 ? "gr: data error" : stat & 0x00200000 ? "gr: trap" :
+                       stat & 0x00000010 ? "gr: illegal method" : "gr: error interrupt";
+    if (fail) d.fail(what);
+    else d.log(what);
     // nv50_gr_intr: 0x400704 = subchannel 18:16 | method, 0x400708 data, 0x400814 class
     d.log("gr: status ", stat, " subc/method ", m.rd(0x400704));
     d.log("gr: data ", m.rd(0x400708), " class ", m.rd(0x400814) & 0xffff);
@@ -141,9 +144,44 @@ void gr_poll_errors(Device& d) {
                 d.log("gr: texture +c/+10 ", m.rd(at + 12), " ", m.rd(at + 16));
             }
         }
+        // MP (bit 7) and PROP (bit 8, l[] / g[] / stack accesses), nv50_gr_tp_trap / nv50_gr_mp_trap / nv50_gr_prop_trap
+        if (units & 0x180) {
+            const uint32_t tps = m.rd(0x001540);
+            const bool old = d.chip->chipset < 0xa0;
+            for (uint32_t i = 0; i < 16; ++i) {
+                if (!(tps & 1u << i)) continue;
+                const uint32_t mpc = old ? 0x408314 + (i << 12) : 0x40831c + (i << 11);
+                if (const uint32_t st = m.rd(mpc) & 0x7fffffff; (units & 0x080) && st) {
+                    d.log("gr: mp trap tp ", i, " status ", st);
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        if (!(tps & 1u << (24 + j))) continue;
+                        const uint32_t mp = (old ? 0x408200 + (i << 12) : 0x408100 + (i << 11)) + (j << 7);
+                        const uint32_t es = m.rd(mp + 0x14);
+                        if (!es) continue;
+                        (void)m.rd(mp + 0x20);
+                        d.log("gr: mp exec error ", uint64_t{j} << 32 | es, " pc/warp ", m.rd(mp + 0x24));
+                        d.log("gr: mp opcode ", m.rd(mp + 0x70), " ", m.rd(mp + 0x74));
+                        m.wr(mp + 0x10, m.rd(mp + 0x10));
+                        m.wr(mp + 0x14, 0);
+                    }
+                    m.wr(mpc, 0xc0000000);
+                }
+                const uint32_t prop = old ? 0x408e08 + (i << 12) : 0x408708 + (i << 11);
+                if (const uint32_t st = m.rd(prop) & 0x7fffffff; (units & 0x100) && st) {
+                    // CUDA_FAULT (0x80): e18 bit 31 global read, bits 3:2 global write; address e14:e10
+                    d.log("gr: prop trap tp/status ", uint64_t{i} << 32 | st, " address ", uint64_t{m.rd(prop + 0xc)} << 32 | m.rd(prop + 8));
+                    d.log("gr: prop e0c ", m.rd(prop + 4), " e18 ", m.rd(prop + 0x10));
+                    d.log("gr: prop e1c ", m.rd(prop + 0x14));
+                    d.log("gr: prop e20 ", m.rd(prop + 0x18), " e24 ", m.rd(prop + 0x1c));
+                    m.wr(prop, 0xc0000000);
+                }
+            }
+            m.wr(0x400108, units & 0x180);
+        }
     }
     m.wr(0x400100, stat);
     m.wr(0x400500, 0x00010001);
+    return stat;
 }
 
 } // namespace fb::nvt

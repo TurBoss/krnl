@@ -1,0 +1,19 @@
+#version 450
+// Vertices of a quad from the colours a render pass left and a uniform buffer
+layout(local_size_x = 6) in;
+layout(binding = 0) uniform sampler2D tex;
+layout(std140, binding = 1) uniform U { vec4 tint; } u;
+struct Vertex { float p[2]; float c[4]; };
+layout(std430, binding = 2) writeonly buffer V { Vertex v[]; } o;
+layout(push_constant) uniform P { uint first; } pc;
+void main() {
+    uint quad = pc.first + gl_WorkGroupID.x;
+    vec2 corner = vec2(uvec2(0x1au, 0x34u) >> gl_LocalInvocationID.x & 1u);
+    vec2 uv = (vec2(quad & 1u, quad >> 1) + 0.5) * 0.5;
+    vec4 c = quad < 2u ? texture(tex, uv) : texelFetch(tex, ivec2(uv * vec2(textureSize(tex, 0))), 0);
+    vec2 pos = vec2(quad) * vec2(0.5, 0.0) + vec2(-1.0) + corner * vec2(0.5, 2.0);
+    uint at = quad * 6u + gl_LocalInvocationID.x;
+    o.v[at].p[0] = pos.x, o.v[at].p[1] = pos.y;
+    c *= u.tint;
+    for (int k = 0; k < 4; ++k) o.v[at].c[k] = c[k];
+}

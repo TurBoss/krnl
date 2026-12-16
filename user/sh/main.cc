@@ -276,6 +276,8 @@ struct ThreadTestState {
     usr::Mutex lock;
     volatile uint32_t go{0};
     volatile uint32_t counter{0};
+    volatile uint32_t done{0};
+    volatile uint32_t exited[2]{};
 };
 
 extern "C" void thread_test_worker(uintptr_t arg) {
@@ -292,9 +294,8 @@ extern "C" void thread_test_worker(uintptr_t arg) {
         st->lock.unlock(ring);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 155));
     }
-    usr::queue_exit(ring, 0);
-    abi::sys_ring_enter(&ring, 0);
-    for (;;) {}
+    const uint32_t slot = __atomic_fetch_add(&st->done, 1u, __ATOMIC_RELAXED);
+    usr::thread_exit(ring, &st->exited[slot]);
 }
 
 uint32_t parse_u32(const char* s) {
@@ -2584,6 +2585,16 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     sh_print(ring, cons_fd, shm_id, shm_buf,
              rc == 0 ? "[sh] many_files OK\n" : "[sh] many_files FAIL\n");
+}
+
+[[gnu::noinline]] void run_pthreadtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "threadtest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 268));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] pthreads OK\n" : "[sh] pthreads FAIL\n");
 }
 
 [[gnu::noinline]] void run_cxxtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
@@ -5274,6 +5285,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         st.lock.state = 0;
         st.go = 0;
         st.counter = 0;
+        st.done = 0;
+        for (volatile uint32_t& e : st.exited) e = 1u;
 
         int32_t t1 = -1, t2 = -1, woke = 0, rc1 = -1, rc2 = -1;
         if (rm1 == abi::kErrOk && rm2 == abi::kErrOk && stk1 != 0 && stk2 != 0) {
@@ -5292,8 +5305,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             __atomic_store_n(&st.go, 1u, __ATOMIC_RELEASE);
             // On SMP a woken worker may have already gone back to sleep.
             usr::futex_wake(ring, &st.go, 2u);
-            if (t1 >= 0) rc1 = wait_retry(ring, t1);
-            if (t2 >= 0) rc2 = wait_retry(ring, t2);
+            auto join = [&](volatile uint32_t* exited) {
+                while (__atomic_load_n(exited, __ATOMIC_ACQUIRE) != 0u) usr::futex_wait(ring, exited, 1u);
+                return 0;
+            };
+            if (t1 >= 0) rc1 = join(&st.exited[0]);
+            if (t2 >= 0) rc2 = join(&st.exited[1]);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk1), 4096, 0, 160));
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk2), 4096, 0, 161));
         }
@@ -5525,6 +5542,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_tasktest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "filetest")) {
         run_filetest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "pthreadtest")) {
+        run_pthreadtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cxxtest")) {
         run_cxxtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "ext2test")) {
@@ -7180,6 +7199,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "tasktest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "filetest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pthreadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");

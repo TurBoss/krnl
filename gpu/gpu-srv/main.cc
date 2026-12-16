@@ -1703,6 +1703,23 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             for (size_t i = 0; i < sizeof(caps) / 4; ++i) abi::wr_le32(out + i * 4, src[i]);
             resp.size = sizeof(caps);
         }
+    } else if (op == abi::DrmOp::kFormatCaps) {
+        constexpr uint32_t n = static_cast<uint32_t>(abi::PipeFmt::kCount);
+        uint32_t c;
+        uint64_t avail = 0;
+        if (!gpusrv::pipe_fmt_caps(dev, abi::PipeFmt::kNone, c)) {
+            resp.status = abi::kErrNotImpl;
+        } else if (uint8_t* out = client_data(ring, cctx, req, 4, resp.status, &avail)) {
+            const uint64_t room = req.cs_bytes && req.cs_bytes < avail ? req.cs_bytes : avail;
+            const uint64_t slots = room >= 4 ? room / 4 - 1 : 0;
+            const uint32_t k = slots < n ? static_cast<uint32_t>(slots) : n;
+            abi::wr_le32(out, n);
+            for (uint32_t i = 0; i < k; ++i) {
+                (void)gpusrv::pipe_fmt_caps(dev, static_cast<abi::PipeFmt>(i), c);
+                abi::wr_le32(out + 4 + i * 4, c);
+            }
+            resp.size = 4 + k * 4;
+        }
     } else if (op == abi::DrmOp::kPipeQuery) {
         abi::PipeQueryResult r{};
         uint8_t* out = client_data(ring, cctx, req, sizeof(r), resp.status);

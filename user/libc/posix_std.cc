@@ -99,6 +99,12 @@ ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* stream) {
         *lineptr = buf;
         *n = init;
     }
+    struct Held {
+        FILE* f;
+        ~Held() { funlockfile(f); }
+    };
+    flockfile(stream);
+    const Held held{stream};
     size_t len = 0;
     for (;;) {
         const int c = fgetc(stream);
@@ -300,9 +306,13 @@ long sysconf(int name) {
     switch (name) {
         case _SC_OPEN_MAX: return proc_limit("fds_per_task=");
         case _SC_CHILD_MAX: return proc_limit("tasks=");
+#ifdef __sparc__
+        case _SC_PAGESIZE: return 8192L;
+#else
         case _SC_PAGESIZE: return 4096L;
+#endif
         case _SC_NPROCESSORS_CONF:
-        case _SC_NPROCESSORS_ONLN: return 1L;
+        case _SC_NPROCESSORS_ONLN: return proc_limit("cpus=");
         case _SC_CLK_TCK: return 100L;
         default:
             errno = EINVAL;
@@ -409,8 +419,10 @@ int posix_memalign(void** memptr, size_t alignment, size_t size) {
 }
 
 long random(void) {
-    g_random_state = g_random_state * 1103515245u + 12345u;
-    return static_cast<long>(g_random_state & 0x7fffffffu);
+    uint32_t was = __atomic_load_n(&g_random_state, __ATOMIC_RELAXED), next;
+    do next = was * 1103515245u + 12345u;
+    while (!__atomic_compare_exchange_n(&g_random_state, &was, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return static_cast<long>(next & 0x7fffffffu);
 }
 
 void srandom(unsigned int seed) {
