@@ -22,7 +22,7 @@ template <class... T> void add(gpu::Vec<char>& out, const char* key, T... value)
 }
 
 void status_hook(FbDev* self, gpu::Vec<char>& out) {
-    const Device& d = dev(self);
+    Device& d = dev(self);
     (void)out.append(" pipe=", 6);
     (void)out.push(static_cast<char>('A' + d.disp.pipe / reg::kPipeStride));
     add(out, " scanline=", d.rd(reg::kScanline + d.disp.pipe) & 0x1fff);
@@ -39,6 +39,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     add(out, " gt_request_mhz=", d.power.clock * kStepMhz);
     add(out, " rc6=", d.power.rc6 ? 1u : 0u);
     add(out, " rc6_ms=", uint64_t{d.rd(reg::kRc6Time)} * 128 / 100000);
+    if (d.disp.self_refresh) add(out, " self_refresh=1 underrun=", underrun_seen(d) ? 1u : 0u);
 }
 
 bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
@@ -50,6 +51,7 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
         return true;
     }
     if (is("rc6")) return rc6_enable(d, value != 0), true;
+    if (is("watermarks")) return watermarks(d, value != 0), true;
     if (is("clock_floor")) return clock_floor(d, value != 0), true;
     return false;
 }

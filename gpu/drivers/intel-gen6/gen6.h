@@ -81,6 +81,8 @@ struct Display {
     uint32_t cursor = 0;                  // pool offset of the cursor image
     uint32_t hot_x = 0, hot_y = 0;
     bool     cursor_on = false;
+    bool     self_refresh = false;        // the LP watermarks are on
+    bool     underrun = false;            // the FIFO ran empty since then
 };
 
 struct Device : FbDev, intel::Io {
@@ -140,6 +142,8 @@ void gt_stop(Device& d); // after the engines: the GT sleeps until the next acce
 void clocks_init(Device& d);
 void rc6_enable(Device& d, bool on);
 void clock_floor(Device& d, bool on);
+void watermarks(Device& d, bool on);
+bool underrun_seen(Device& d);
 void clock_request(Device& d, uint32_t steps);
 void power_hook(Device& d);
 
