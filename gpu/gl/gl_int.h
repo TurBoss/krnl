@@ -721,6 +721,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bound_tex_buf;
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
     bool      core;          // core profile: fixed function and the other removed features do not exist
+    bool      fwd_compat;    // created with the forward-compatible flag
     DynArray<GlFbo>       fbos;
     DynArray<GlRbo>       rbos;
     DynArray<GlTexRt>     tex_rts;
@@ -844,7 +845,7 @@ inline void init_tex(GlTexture& t) {
     t.allocated = true;
     t.serial = ++ctx().tex_serial;
     init_sampling(t);
-    t.depth_mode = GL_LUMINANCE, t.base_fmt = GL_RGBA;
+    t.depth_mode = ctx().core ? GL_RED : GL_LUMINANCE, t.base_fmt = GL_RGBA;
     for (uint32_t i = 0; i < 4; ++i) t.swizzle[i] = GL_RED + i;
     t.priority = 1.0f;
     t.max_level = 1000;
@@ -912,6 +913,11 @@ inline GlBuffer* ensure_buf(GlContext& g, uint32_t id) {
     GlBuffer& b = g.buffers[id - 1u];
     b.allocated = true;
     return &b;
+}
+// Names not from glGenBuffers are errors in the core profile
+inline bool buf_name_ok(const GlContext& g, uint32_t id) {
+    const GlBuffer* b = find_buf(g, id);
+    return !g.core || !id || (b && b->allocated);
 }
 bool xfb_ok();
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
@@ -1030,6 +1036,19 @@ template <class F> struct DlCallOf : DlCall { F fn; };
 bool dl_record_call(DlCall* call); // takes ownership; true when the command is only compiled
 
 // Commands not allowed between Begin and End (GL 2.1 section 2.6.3); true when the caller returns
+// Functions the core profile removes
+inline bool core_rejects() {
+    if (!ctx().core) return false;
+    set_err(GL_INVALID_OPERATION);
+    return true;
+}
+bool enum_removed(GLenum e);    // e does not exist in this core context (enums from 0x0b00 on)
+inline bool cap_removed(GLenum cap) { return enum_removed(cap) || (ctx().core && tex_tgt(cap) != kTgtCount); }
+bool ifmt_removed(GLenum ifmt); // the same of texture and renderbuffer formats
+bool vao_missing();             // INVALID_OPERATION in core contexts without a vertex array object
+// Highest mode of the draw commands
+inline GLenum last_draw_mode() { return ctx().core ? GL_TRIANGLE_FAN : GL_POLYGON; }
+
 inline bool begin_reject() {
     if (!ctx().in_begin) return false;
     set_err(GL_INVALID_OPERATION);
@@ -1662,9 +1681,10 @@ template <typename T> void gen_names(DynArray<T>& tab, GLsizei n, GLuint* out) {
     }
 }
 
-// Object of a name, created when bound first (names need not come from Gen in the compatibility profile)
+// Object of a name, created when bound first; nullptr for names not from Gen in the core profile
 template <typename T> T* bind_name(DynArray<T>& tab, GLuint id, bool& first) {
-    if (id > tab.count && !tab.resize(id)) return nullptr;
+    if (ctx().core && (id > tab.count || !tab[id - 1u].allocated)) return set_err(GL_INVALID_OPERATION), nullptr;
+    if (id > tab.count && !tab.resize(id)) return set_err(GL_OUT_OF_MEMORY), nullptr;
     T& o = tab[id - 1u];
     if (!o.allocated) o = T{}, o.allocated = true;
     first = !o.created;

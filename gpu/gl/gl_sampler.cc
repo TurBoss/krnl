@@ -10,6 +10,7 @@ using namespace glint;
 namespace {
 
 bool wrap_ok(GLenum w) {
+    if (enum_removed(w)) return false;
     return w == GL_CLAMP || w == GL_CLAMP_TO_EDGE || w == GL_REPEAT || w == GL_CLAMP_TO_BORDER || w == GL_MIRRORED_REPEAT;
 }
 
@@ -94,7 +95,7 @@ bool sized_format(GLenum f) {
 void tex_storage(uint32_t k, bool proxy, GLsizei levels, GLenum ifmt, GLsizei w, GLsizei h, GLsizei d) {
     GlContext& g = ctx();
     if (!g.glsl) return set_err(GL_INVALID_OPERATION);
-    if (!sized_format(ifmt)) return set_err(GL_INVALID_ENUM);
+    if (!sized_format(ifmt) || ifmt_removed(ifmt)) return set_err(GL_INVALID_ENUM);
     if (k >= kTgtFixed && !max_tex_layers()) return set_err(GL_INVALID_ENUM);
     if (levels < 1 || w < 1 || h < 1 || d < 1) return set_err(GL_INVALID_VALUE);
     const uint32_t id = g.tex_units[g.active_tex_unit].bound[k];

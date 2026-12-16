@@ -1104,7 +1104,14 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreat
 
 namespace {
 bool g_win_alpha = true;
+struct { GLint version; bool core, forward; } g_attribs{}; // of the next context
 } // namespace
+
+static void set_gl_cap(GLenum cap, bool en);
+
+void glContextAttribs(GLint major, GLint minor, GLboolean core, GLboolean forward) {
+    g_attribs = {major * 10 + minor, core != GL_FALSE, forward != GL_FALSE};
+}
 
 void glWindowAlpha(GLboolean alpha) { g_win_alpha = alpha != GL_FALSE; }
 
@@ -1283,7 +1290,18 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
 
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
+    // Versions as WGL/GLX_ARB_create_context: 3.1 is core when forward compatible, the profile counts from 3.2 on
+    const auto want = g_attribs;
+    g_attribs = {};
+    g.core = want.version >= 32 ? want.core : want.version == 31 && want.forward;
+    g.fwd_compat = want.version >= 30 && want.forward;
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
+    const int have = gl31() ? 31 : gl30() ? 30 : g.glsl ? 21 : 15;
+    if (want.version > have) {
+        glDestroyContext();
+        return false;
+    }
+    if (g.core) set_gl_cap(GL_POINT_SPRITE, true); // always on there
     // The pipe keeps alpha out of draws and blending; the fixed-function paths always have it
     g.win_rgb = !g_win_alpha && g.glsl;
     g.point_size_max = max_point_size();
@@ -1402,6 +1420,7 @@ void glSampleCoverage(GLclampf value, GLboolean invert) {
 }
 
 void glAlphaFunc(GLenum func, GLclampf ref) {
+    if (core_rejects()) return;
     state_changed(kSgFf);
     if (gl_compile([=] { glAlphaFunc(func, ref); })) return;
     if (func < GL_NEVER || func > GL_ALWAYS) return set_err(GL_INVALID_ENUM);
@@ -1715,12 +1734,14 @@ static void set_gl_cap(GLenum cap, bool en) {
 }
 
 void glEnable(GLenum cap) {
+    if (cap_removed(cap)) return set_err(GL_INVALID_ENUM);
     if (dl_record(DlOp{DlOpKind::kEnable, cap, {}})) return;
     if (begin_reject()) return;
     set_gl_cap(cap, true);
 }
 
 void glDisable(GLenum cap) {
+    if (cap_removed(cap)) return set_err(GL_INVALID_ENUM);
     if (dl_record(DlOp{DlOpKind::kDisable, cap, {}})) return;
     if (begin_reject()) return;
     set_gl_cap(cap, false);
@@ -1729,6 +1750,7 @@ void glDisable(GLenum cap) {
 // Enable state of cap, -1 when cap is no GL 2.1 enable
 static int cap_state(GLenum cap) {
     const GlContext& g = ctx();
+    if (cap_removed(cap)) return -1;
     if (cap == GL_PRIMITIVE_RESTART_NV && restart_ok()) cap = GL_PRIMITIVE_RESTART;
     if (cap == GL_DEPTH_TEST)                 return g.depth_test ? 1 : 0;
     if (cap == GL_STENCIL_TEST)               return g.stencil_test ? 1 : 0;
@@ -1802,6 +1824,7 @@ void glDepthMask(GLboolean flag) {
 }
 
 void glShadeModel(GLenum mode) {
+    if (core_rejects()) return;
     state_changed(kSgRaster);
     if (dl_record(DlOp{DlOpKind::kShadeModel, mode, {}})) return;
     if (begin_reject()) return;
@@ -1821,7 +1844,7 @@ void glProvokingVertexEXT(GLenum mode) {
 // GL_ARB_color_buffer_float
 void glClampColor(GLenum target, GLenum clamp) {
     if (gl_compile([=] { glClampColor(target, clamp); })) return;
-    if (target < GL_CLAMP_VERTEX_COLOR || target > GL_CLAMP_READ_COLOR ||
+    if (enum_removed(target) || target < GL_CLAMP_VERTEX_COLOR || target > GL_CLAMP_READ_COLOR ||
         (clamp != GL_TRUE && clamp != GL_FALSE && clamp != GL_FIXED_ONLY))
         return set_err(GL_INVALID_ENUM);
     flush_tris();
@@ -1833,7 +1856,7 @@ void glClampColor(GLenum target, GLenum clamp) {
 void glPolygonMode(GLenum face, GLenum mode) {
     state_changed(kSgRaster);
     if (gl_compile([=] { glPolygonMode(face, mode); })) return;
-    if (mode != GL_POINT && mode != GL_LINE && mode != GL_FILL) { set_err(GL_INVALID_ENUM); return; }
+    if ((mode != GL_POINT && mode != GL_LINE && mode != GL_FILL) || (ctx().core && face != GL_FRONT_AND_BACK)) { set_err(GL_INVALID_ENUM); return; }
     GlContext& g = ctx();
     if (face == GL_FRONT) { g.poly_mode_front = mode; g.poly_mode = mode; }
     else if (face == GL_BACK) { g.poly_mode_back = mode; }
@@ -1851,7 +1874,8 @@ void glPointSize(GLfloat size) {
 void glLineWidth(GLfloat width) {
     state_changed(kSgRaster);
     if (gl_compile([=] { glLineWidth(width); })) return;
-    if (width <= 0.0f) { set_err(GL_INVALID_VALUE); return; }
+    if (width <= 0.0f || (ctx().core && ctx().fwd_compat && width > 1.0f)) { // wide lines are deprecated
+        set_err(GL_INVALID_VALUE); return; }
     ctx().line_width = width;
 }
 
@@ -1870,7 +1894,7 @@ size_t hint_slot(GLenum target) {
 void glHint(GLenum target, GLenum mode) {
     if (gl_compile([=] { glHint(target, mode); })) return;
     const size_t slot = hint_slot(target);
-    if (slot == kHints || (mode != GL_FASTEST && mode != GL_NICEST && mode != GL_DONT_CARE))
+    if (slot == kHints || enum_removed(target) || (mode != GL_FASTEST && mode != GL_NICEST && mode != GL_DONT_CARE))
         return set_err(GL_INVALID_ENUM);
     ctx().hints[slot] = mode;
 }
@@ -1920,11 +1944,13 @@ void glPixelStorei(GLenum pname, GLint param) {
 }
 
 void glPixelZoom(GLfloat xfactor, GLfloat yfactor) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glPixelZoom(xfactor, yfactor); })) return;
     ctx().zoom_x = xfactor, ctx().zoom_y = yfactor;
 }
 
 void glClipPlane(GLenum plane, const GLdouble* equation) {
+    if (core_rejects()) return;
     state_changed(kSgBuiltin);
     if (gl_compile_data(equation, 4u * sizeof(GLdouble), [=](const void* d_) { glClipPlane(plane, static_cast<const GLdouble*>(d_)); })) return;
     if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + kMaxClipPlanes) { set_err(GL_INVALID_ENUM); return; }
@@ -1941,6 +1967,7 @@ void glClipPlane(GLenum plane, const GLdouble* equation) {
 }
 
 void glGetClipPlane(GLenum plane, GLdouble* equation) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + kMaxClipPlanes) { set_err(GL_INVALID_ENUM); return; }
     if (!equation) return;
@@ -1956,6 +1983,7 @@ void copy_map(DynArray<float>& d, const DynArray<float>& m) {
 } // namespace
 
 void glPushAttrib(GLbitfield mask) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glPushAttrib(mask); })) return;
     GlContext& g = ctx();
     const size_t n = g.attrib_stack.count;
@@ -2054,6 +2082,7 @@ void glPushAttrib(GLbitfield mask) {
 }
 
 void glPopAttrib() {
+    if (core_rejects()) return;
     state_changed(kSgAll);
     if (gl_compile([=] { glPopAttrib(); })) return;
     GlContext& g = ctx();
@@ -2296,7 +2325,7 @@ const GLubyte* glGetString(GLenum name) {
     if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl)
         return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 140u ? "1.40" : glsl_max_version() >= 130u ? "1.30" : "1.20");
     if (name == GL_PROGRAM_ERROR_STRING_ARB && ctx().arb) return reinterpret_cast<const GLubyte*>(arb_error_string());
-    if (name == GL_EXTENSIONS) return reinterpret_cast<const GLubyte*>(extension_string());
+    if (name == GL_EXTENSIONS && !ctx().core) return reinterpret_cast<const GLubyte*>(extension_string());
     set_err(GL_INVALID_ENUM);
     return nullptr;
 }
@@ -2556,6 +2585,7 @@ static int array_state(const GlContext& g, GLenum pname) {
 
 void glGetIntegerv(GLenum pname, GLint* params) {
     if (begin_reject()) return;
+    if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params || glsl_get_integer(pname, params)) return;
     GLfloat fs[16];
     if (const int n = get_float_state(pname, fs)) {
@@ -2790,7 +2820,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_NUM_EXTENSIONS) {
         params[0] = static_cast<GLint>(extension_count());
     } else if (pname == GL_CONTEXT_FLAGS) {
-        params[0] = 0;
+        params[0] = g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0;
     } else {
         set_err(GL_INVALID_ENUM);
     }
@@ -2811,6 +2841,7 @@ static int state_count(GLenum pname) {
 
 void glGetFloatv(GLenum pname, GLfloat* params) {
     if (begin_reject()) return;
+    if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params || get_float_state(pname, params)) return;
     const GlContext& g = ctx();
     if ((pname == GL_CURRENT_MATRIX_ARB || pname == GL_TRANSPOSE_CURRENT_MATRIX_ARB) && g.arb) {
@@ -2837,6 +2868,7 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
 
 void glGetDoublev(GLenum pname, GLdouble* params) {
     if (begin_reject()) return;
+    if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
     GLfloat fv[16]{};
     glGetFloatv(pname, fv);
@@ -2845,6 +2877,7 @@ void glGetDoublev(GLenum pname, GLdouble* params) {
 
 void glVertex2fv(const GLfloat* v) { if (v) glVertex2f(v[0], v[1]); }
 void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    if (core_rejects()) return;
     // Selection and feedback keep the clip w; compiled lists store the projected vertex
     if (!ctx().rec_list_id && ctx().in_begin && fb_mode()) return fb_vertex(x, y, z, w);
     if (w != 0.0f && w != 1.0f) glVertex3f(x / w, y / w, z / w);
@@ -2860,6 +2893,7 @@ void glTexCoord1f(GLfloat s) { glTexCoord2f(s, 0.0f); }
 void glTexCoord3f(GLfloat s, GLfloat t, GLfloat r) { glMultiTexCoord4f(GL_TEXTURE0, s, t, r, 1.0f); }
 void glTexCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q) { glMultiTexCoord4f(GL_TEXTURE0, s, t, r, q); }
 void glEdgeFlag(GLboolean flag) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kEdgeFlag, flag != GL_FALSE ? 1u : 0u, {}})) return;
     ctx().edge_flag = flag != GL_FALSE;
 }
@@ -2867,6 +2901,7 @@ void glEdgeFlagv(const GLboolean* flag) {
     if (flag) glEdgeFlag(*flag);
 }
 void glLineStipple(GLint factor, GLushort pattern) {
+    if (core_rejects()) return;
     state_changed(kSgRaster);
     if (gl_compile([=] { glLineStipple(factor, pattern); })) return;
     flush_tris();
@@ -2882,17 +2917,20 @@ void glLogicOp(GLenum opcode) {
     ctx().logic_op = opcode;
 }
 void glClearAccum(GLfloat r, GLfloat g_c, GLfloat b, GLfloat a) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glClearAccum(r, g_c, b, a); })) return;
     const float v[4] = {r, g_c, b, a};
     for (int i = 0; i < 4; ++i) ctx().clear_accum[i] = v[i] < -1.0f ? -1.0f : v[i] > 1.0f ? 1.0f : v[i];
 }
 void glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (!array_args(kArrAll, 1, 1, false, 1, GL_UNSIGNED_BYTE, stride, pointer)) return;
     GlContext& g = ctx();
     g.va_edge_stride = stride, g.va_edge_ptr = pointer, g.va_edge_vbo = g.bound_vbo;
 }
 void glPolygonStipple(const GLubyte* mask) {
+    if (core_rejects()) return;
     state_changed(kSgRaster);
     const void* src = mask;
     UnpackSource us(GL_COLOR_INDEX, GL_BITMAP, 32, 32, 0, src);
@@ -2912,6 +2950,7 @@ void glPolygonStipple(const GLubyte* mask) {
 }
 
 void glGetPolygonStipple(GLubyte* mask) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     const GlContext& g = ctx();
     const void* p = mask;
@@ -2961,6 +3000,7 @@ static void tex_gen(GLenum coord, GLenum pname, const GLfloat* p) {
 
 
 void glTexGenf(GLenum coord, GLenum pname, GLfloat param) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glTexGenf(coord, pname, param); })) return;
     const float v[4] = {param, 0.0f, 0.0f, 0.0f}; // vector parameters take param as first component
     tex_gen(coord, pname, v);
@@ -2968,10 +3008,12 @@ void glTexGenf(GLenum coord, GLenum pname, GLfloat param) {
 void glTexGeni(GLenum coord, GLenum pname, GLint param) { glTexGenf(coord, pname, static_cast<GLfloat>(param)); }
 void glTexGend(GLenum coord, GLenum pname, GLdouble param) { glTexGenf(coord, pname, static_cast<GLfloat>(param)); }
 void glTexGenfv(GLenum coord, GLenum pname, const GLfloat* params) {
+    if (core_rejects()) return;
     if (gl_compile_data(params, (pname == GL_TEXTURE_GEN_MODE ? 1u : 4u) * sizeof(GLfloat), [=](const void* d_) { glTexGenfv(coord, pname, static_cast<const GLfloat*>(d_)); })) return;
     if (params) tex_gen(coord, pname, params);
 }
 void glTexGeniv(GLenum coord, GLenum pname, const GLint* params) {
+    if (core_rejects()) return;
     if (gl_compile_data(params, (pname == GL_TEXTURE_GEN_MODE ? 1u : 4u) * sizeof(GLint), [=](const void* d_) { glTexGeniv(coord, pname, static_cast<const GLint*>(d_)); })) return;
     if (!params) return;
     float v[4] = {static_cast<float>(params[0]), 0, 0, 0};
@@ -2980,6 +3022,7 @@ void glTexGeniv(GLenum coord, GLenum pname, const GLint* params) {
     tex_gen(coord, pname, v);
 }
 void glTexGendv(GLenum coord, GLenum pname, const GLdouble* params) {
+    if (core_rejects()) return;
     if (gl_compile_data(params, (pname == GL_TEXTURE_GEN_MODE ? 1u : 4u) * sizeof(GLdouble), [=](const void* d_) { glTexGendv(coord, pname, static_cast<const GLdouble*>(d_)); })) return;
     if (!params) return;
     float v[4] = {static_cast<float>(params[0]), 0, 0, 0};
@@ -3006,6 +3049,7 @@ static bool get_tex_gen(GLenum coord, GLenum pname, float* out, uint32_t& n) {
 }
 
 void glGetTexGenfv(GLenum coord, GLenum pname, GLfloat* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     float v[4];
     uint32_t n = 0;
@@ -3013,6 +3057,7 @@ void glGetTexGenfv(GLenum coord, GLenum pname, GLfloat* params) {
         for (uint32_t i = 0; i < n; ++i) params[i] = v[i];
 }
 void glGetTexGeniv(GLenum coord, GLenum pname, GLint* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     float v[4];
     uint32_t n = 0;
@@ -3020,6 +3065,7 @@ void glGetTexGeniv(GLenum coord, GLenum pname, GLint* params) {
         for (uint32_t i = 0; i < n; ++i) params[i] = static_cast<GLint>(v[i]);
 }
 void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     float v[4];
     uint32_t n = 0;
@@ -3050,7 +3096,7 @@ void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
     if (gl_compile([=] { glCopyTexImage2D(target, level, internalformat, x, y, width, height, border); })) return;
     uint32_t pk, pface;
     if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D_ARRAY && !pipe2d_target(target, pk, pface)) return set_err(GL_INVALID_ENUM);
-    if (internalformat >= 1u && internalformat <= 4u) return set_err(GL_INVALID_ENUM); // GL 1.1 section 3.8
+    if ((internalformat >= 1u && internalformat <= 4u) || ifmt_removed(internalformat)) return set_err(GL_INVALID_ENUM); // GL 1.1 section 3.8
     GLenum format, type;
     if (!copy_image_format(internalformat, format, type)) return;
     if (border == 1) { // stripped as in tex_image_12; layers have none
@@ -3105,6 +3151,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     uint32_t samples = 0;
     bool fixed = true;
     const GlTexture* ct = pk < kTgtCount ? nullptr : find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
+    if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (k == kTgtBuffer) {
         if (!tex_buffer_ok() || !ct || !tex_buffer_level(*ct, pname, params)) return set_err(GL_INVALID_ENUM);
         if (l) return set_err(GL_INVALID_VALUE);
@@ -3197,6 +3244,7 @@ void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
 // Raster position (GL 2.1 section 2.13): the point through the vertex stage drawing would use; the
 // fixed-function CPU path remains for devices without the programmable pipe
 void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kRasterPos4f, 0u, {x, y, z, w}})) return;
     if (begin_reject()) return;
     if (arb_invalid()) return set_err(GL_INVALID_OPERATION);
@@ -3268,6 +3316,7 @@ void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
 
 // Window position (GL 2.1 section 2.13): window coordinates directly, depth through the depth range.
 void glWindowPos3f(GLfloat x, GLfloat y, GLfloat z) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kWindowPos3f, 0u, {x, y, z, 0.0f}})) return;
     if (begin_reject()) return;
     GlContext& g = ctx();
@@ -3289,17 +3338,21 @@ void glWindowPos3f(GLfloat x, GLfloat y, GLfloat z) {
 }
 
 void glIndexf(GLfloat c) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kIndexf, 0u, {c, 0.0f, 0.0f, 0.0f}})) return;
     ctx().cur_index = c;
 }
 void glIndexMask(GLuint mask) {
+    if (core_rejects()) return;
     if (!gl_compile([=] { glIndexMask(mask); })) ctx().index_mask = mask;
 }
 void glClearIndex(GLfloat c) {
+    if (core_rejects()) return;
     if (!gl_compile([=] { glClearIndex(c); })) ctx().clear_index = c;
 }
 
 void glPixelTransferf(GLenum pname, GLfloat v) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glPixelTransferf(pname, v); })) return;
     GlContext& g = ctx();
     switch (pname) {
@@ -3336,6 +3389,7 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     state_changed(kSgTexObj);
     if (gl_compile_data(v, (pname == GL_TEXTURE_BORDER_COLOR || pname == GL_TEXTURE_SWIZZLE_RGBA ? 4u : 1u) * sizeof(GLfloat), [=](const void* d_) { glTexParameterfv(target, pname, static_cast<const GLfloat*>(d_)); })) return;
     if (!v) return;
+    if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     GlTexture* tp = param_tex(target);
     if (!tp) return;
     GlTexture& t = *tp;
@@ -3354,8 +3408,8 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     case GL_TEXTURE_PRIORITY:     t.priority = v[0] < 0.0f ? 0.0f : (v[0] > 1.0f ? 1.0f : v[0]); break;
     case GL_TEXTURE_BASE_LEVEL:
     case GL_TEXTURE_MAX_LEVEL:
-        if (v[0] < 0.0f || (rect && pname == GL_TEXTURE_BASE_LEVEL && v[0] != 0.0f)) return set_err(GL_INVALID_VALUE);
-        if (ms && pname == GL_TEXTURE_BASE_LEVEL && v[0] != 0.0f) return set_err(GL_INVALID_OPERATION);
+        if (v[0] < 0.0f) return set_err(GL_INVALID_VALUE);
+        if ((ms || rect) && pname == GL_TEXTURE_BASE_LEVEL && v[0] != 0.0f) return set_err(GL_INVALID_OPERATION);
         (pname == GL_TEXTURE_BASE_LEVEL ? t.base_level : t.max_level) = static_cast<int32_t>(v[0]);
         clamp_levels(t);
         break;
@@ -3393,6 +3447,7 @@ void glTexParameteri(GLenum target, GLenum pname, GLint param) {
 void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     if (begin_reject()) return;
     if (!params) return;
+    if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     GlTexture* tp = param_tex(target);
     if (!tp) return;
     const GlTexture& t = *tp;
@@ -3436,6 +3491,7 @@ void glGetTexParameteriv(GLenum target, GLenum pname, GLint* params) {
 }
 
 void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (!params) return;
     const GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
@@ -3468,6 +3524,7 @@ void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
 }
 
 void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (!params) return;
     GLfloat f[4]{};
@@ -3483,6 +3540,7 @@ void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
 
 void glGetBooleanv(GLenum pname, GLboolean* params) {
     if (begin_reject()) return;
+    if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
     if (const int v = cap_state(pname); v >= 0) {
         *params = v ? GL_TRUE : GL_FALSE;
@@ -3496,6 +3554,7 @@ void glGetBooleanv(GLenum pname, GLboolean* params) {
 }
 
 void glMatrixMode(GLenum mode) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glMatrixMode(mode); })) return;
     if (mode != GL_MODELVIEW && mode != GL_PROJECTION && mode != GL_TEXTURE && !(prog_matrix(mode) >= 0 && ctx().arb)) {
         set_err(GL_INVALID_ENUM);
@@ -3505,6 +3564,7 @@ void glMatrixMode(GLenum mode) {
 }
 
 void glLoadIdentity() {
+    if (core_rejects()) return;
     if (gl_compile([=] { glLoadIdentity(); })) return;
     if (!tex_matrix_ok()) return;
     cur_matrix() = Mat4::identity();
@@ -3522,6 +3582,7 @@ void mark_matrix_dirty() {
 } // namespace
 
 void glLoadMatrixf(const GLfloat* m16) {
+    if (core_rejects()) return;
     if (gl_compile_data(m16, 16u * sizeof(GLfloat), [=](const void* d_) { glLoadMatrixf(static_cast<const GLfloat*>(d_)); })) return;
     if (!tex_matrix_ok()) return;
     if (!m16) return;
@@ -3531,6 +3592,7 @@ void glLoadMatrixf(const GLfloat* m16) {
 }
 
 void glLoadTransposeMatrixf(const GLfloat* m16) {
+    if (core_rejects()) return;
     if (gl_compile_data(m16, 16u * sizeof(GLfloat), [=](const void* d_) { glLoadTransposeMatrixf(static_cast<const GLfloat*>(d_)); })) return;
     if (!tex_matrix_ok()) return;
     if (!m16) return;
@@ -3542,6 +3604,7 @@ void glLoadTransposeMatrixf(const GLfloat* m16) {
 }
 
 void glPushMatrix() {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kPushMat, 0u, {}})) return;
     if (begin_reject()) return;
     if (!tex_matrix_ok()) return;
@@ -3567,6 +3630,7 @@ void glPushMatrix() {
 }
 
 void glPopMatrix() {
+    if (core_rejects()) return;
     state_changed(mat_group());
     if (dl_record(DlOp{DlOpKind::kPopMat, 0u, {}})) return;
     if (begin_reject()) return;
@@ -3586,6 +3650,7 @@ void glPopMatrix() {
 }
 
 void glMultMatrixf(const GLfloat* m16) {
+    if (core_rejects()) return;
     if (gl_compile_data(m16, 16u * sizeof(GLfloat), [=](const void* d_) { glMultMatrixf(static_cast<const GLfloat*>(d_)); })) return;
     if (!tex_matrix_ok()) return;
     if (!m16) return;
@@ -3596,6 +3661,7 @@ void glMultMatrixf(const GLfloat* m16) {
 }
 
 void glMultTransposeMatrixf(const GLfloat* m16) {
+    if (core_rejects()) return;
     if (gl_compile_data(m16, 16u * sizeof(GLfloat), [=](const void* d_) { glMultTransposeMatrixf(static_cast<const GLfloat*>(d_)); })) return;
     if (!tex_matrix_ok()) return;
     if (!m16) return;
@@ -3608,6 +3674,7 @@ void glMultTransposeMatrixf(const GLfloat* m16) {
 }
 
 void glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kTranslate, 0u, {x, y, z, 0.0f}})) return;
     if (begin_reject()) return;
     if (!tex_matrix_ok()) return;
@@ -3618,6 +3685,7 @@ void glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
 }
 
 void glScalef(GLfloat x, GLfloat y, GLfloat z) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kScale, 0u, {x, y, z, 0.0f}})) return;
     if (begin_reject()) return;
     if (!tex_matrix_ok()) return;
@@ -3628,6 +3696,7 @@ void glScalef(GLfloat x, GLfloat y, GLfloat z) {
 }
 
 void glRotatef(GLfloat angle_deg, GLfloat x, GLfloat y, GLfloat z) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kRotate, 0u, {angle_deg, x, y, z}})) return;
     if (begin_reject()) return;
     if (!tex_matrix_ok()) return;
@@ -3645,6 +3714,7 @@ void glRotatef(GLfloat angle_deg, GLfloat x, GLfloat y, GLfloat z) {
 }
 
 void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble znear, GLdouble zfar) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glOrtho(left, right, bottom, top, znear, zfar); })) return;
     if (!tex_matrix_ok()) return;
     const float rl = static_cast<float>(right - left);
@@ -3664,6 +3734,7 @@ void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdou
 }
 
 void glFrustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble znear, GLdouble zfar) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glFrustum(left, right, bottom, top, znear, zfar); })) return;
     if (!tex_matrix_ok()) return;
     const float l = static_cast<float>(left), r = static_cast<float>(right),
@@ -3691,6 +3762,7 @@ void glPerspective(GLfloat fovy_deg, GLfloat aspect, GLfloat znear, GLfloat zfar
 }
 
 void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kNormal3f, 0u, {nx, ny, nz, 0.0f}})) return;
     ctx().cur_nx = nx; ctx().cur_ny = ny; ctx().cur_nz = nz;
 }
@@ -3743,6 +3815,7 @@ void color_material_apply() {
 } // namespace glint
 
 void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
+    if (core_rejects()) return;
     state_changed(kSgBuiltin);
     if (light < GL_LIGHT0 || light >= GL_LIGHT0 + kMaxGlLights || !light_count(pname)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
@@ -3778,6 +3851,7 @@ void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
 }
 
 void glGetLightfv(GLenum light, GLenum pname, GLfloat* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (light < GL_LIGHT0 || light >= GL_LIGHT0 + kMaxGlLights || !light_count(pname)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
@@ -3796,6 +3870,7 @@ void glGetLightfv(GLenum light, GLenum pname, GLfloat* params) {
 }
 
 void glGetLightiv(GLenum light, GLenum pname, GLint* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     GLfloat f[4] = {};
     glGetLightfv(light, pname, f);
@@ -3807,6 +3882,7 @@ void glGetLightiv(GLenum light, GLenum pname, GLint* params) {
 }
 
 void glLightModelfv(GLenum pname, const GLfloat* params) {
+    if (core_rejects()) return;
     state_changed(kSgRaster | kSgFf | kSgBuiltin);
     if (pname != GL_LIGHT_MODEL_AMBIENT && pname != GL_LIGHT_MODEL_LOCAL_VIEWER && pname != GL_LIGHT_MODEL_TWO_SIDE &&
         pname != GL_LIGHT_MODEL_COLOR_CONTROL)
@@ -3828,12 +3904,14 @@ void glLightModelfv(GLenum pname, const GLfloat* params) {
 }
 
 void glLightModeli(GLenum pname, GLint param) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glLightModeli(pname, param); })) return;
     const GLfloat f[4] = {static_cast<GLfloat>(param), 0.0f, 0.0f, 0.0f};
     glLightModelfv(pname, f);
 }
 
 void glMaterialfv(GLenum face, GLenum pname, const GLfloat* params) {
+    if (core_rejects()) return;
     state_changed(kSgBuiltin);
     const uint32_t bits = color_mat_bits(pname);
     if (!face_ok(face) || (!bits && pname != GL_SHININESS && pname != GL_COLOR_INDEXES)) return set_err(GL_INVALID_ENUM);
@@ -3865,6 +3943,7 @@ void glMaterialf(GLenum face, GLenum pname, GLfloat param) {
 }
 
 void glGetMaterialfv(GLenum face, GLenum pname, GLfloat* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if ((face != GL_FRONT && face != GL_BACK) ||
         (pname != GL_AMBIENT && pname != GL_DIFFUSE && pname != GL_SPECULAR && pname != GL_EMISSION &&
@@ -3880,6 +3959,7 @@ void glGetMaterialfv(GLenum face, GLenum pname, GLfloat* params) {
 }
 
 void glGetMaterialiv(GLenum face, GLenum pname, GLint* params) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     GLfloat f[4] = {};
     glGetMaterialfv(face, pname, f);
@@ -3891,6 +3971,7 @@ void glGetMaterialiv(GLenum face, GLenum pname, GLint* params) {
 }
 
 void glColorMaterial(GLenum face, GLenum mode) {
+    if (core_rejects()) return;
     state_changed(kSgFf | kSgBuiltin);
     if (!face_ok(face) || !color_mat_bits(mode)) return set_err(GL_INVALID_ENUM);
     if (dl_record(DlOp{DlOpKind::kColorMaterial, face, {}, mode})) return;
@@ -3930,16 +4011,19 @@ void fog_set(GLenum pname, GLfloat v) {
 } // namespace
 
 void glFogi(GLenum pname, GLint param) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glFogi(pname, param); })) return;
     fog_set(pname, static_cast<GLfloat>(param));
 }
 
 void glFogf(GLenum pname, GLfloat param) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glFogf(pname, param); })) return;
     fog_set(pname, param);
 }
 
 void glFogfv(GLenum pname, const GLfloat* params) {
+    if (core_rejects()) return;
     state_changed(kSgFf | kSgBuiltin);
     if (gl_compile_data(params, (pname == GL_FOG_COLOR ? 4u : 1u) * sizeof(GLfloat), [=](const void* d_) { glFogfv(pname, static_cast<const GLfloat*>(d_)); })) return;
     if (!params) return;
@@ -3956,6 +4040,7 @@ void glActiveTexture(GLenum texture) {
 }
 
 void glClientActiveTexture(GLenum texture) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     // Texture coordinate sets end at GL_MAX_TEXTURE_COORDS (GL 2.1 section 2.8)
     if (texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + kMaxTexCoords) { set_err(GL_INVALID_ENUM); return; }
@@ -3969,6 +4054,7 @@ void glMultiTexCoord2fv(GLenum target, const GLfloat* v) {
 }
 
 void glMultiTexCoord4f(GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q) {
+    if (core_rejects()) return;
     if (target < GL_TEXTURE0 || target >= GL_TEXTURE0 + kMaxTexUnits) return;
     const uint32_t u = target - GL_TEXTURE0;
     if (u == 0u && dl_record(DlOp{DlOpKind::kTexCoord2f, 0u, {s, t, r, q}})) return;
@@ -4042,6 +4128,7 @@ GLboolean glIsTexture(GLuint texture) {
 
 // All texture objects are resident: GL_TRUE leaves residences unchanged
 GLboolean glAreTexturesResident(GLsizei n, const GLuint* textures, GLboolean* residences) {
+    if (core_rejects()) return GL_FALSE;
     if (begin_reject()) return GL_FALSE;
     if (n < 0) return set_err(GL_INVALID_VALUE), GL_FALSE;
     (void)residences;
@@ -4051,6 +4138,7 @@ GLboolean glAreTexturesResident(GLsizei n, const GLuint* textures, GLboolean* re
 }
 
 void glPrioritizeTextures(GLsizei n, const GLuint* textures, const GLclampf* priorities) {
+    if (core_rejects()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     if (n && (!textures || !priorities)) return;
     // Compiled with a copy of the names and priorities
@@ -4081,6 +4169,7 @@ void glBindTexture(GLenum target, GLuint texture) {
     if (texture >= kDefTex) return set_err(GL_INVALID_VALUE);
     if (texture == 0u) texture = kDefTex + k;
     {
+        if (g.core && texture < kDefTex && !find_tex(g, texture)) return set_err(GL_INVALID_OPERATION); // not from glGenTextures
         GlTexture* t = ensure_tex(g, texture);
         if (!t) return set_err(GL_OUT_OF_MEMORY);
         if (t->target && t->target != target) return set_err(GL_INVALID_OPERATION);
@@ -4093,6 +4182,7 @@ void glBindTexture(GLenum target, GLuint texture) {
 }
 
 void glTexEnvi(GLenum target, GLenum pname, GLint param) {
+    if (core_rejects()) return;
     state_changed(kSgTex | kSgFf | kSgBuiltin);
     if (gl_compile([=] { glTexEnvi(target, pname, param); })) return;
     if (target == GL_TEXTURE_FILTER_CONTROL) return glTexEnvf(target, pname, static_cast<float>(param));
@@ -4138,6 +4228,7 @@ void glTexEnvi(GLenum target, GLenum pname, GLint param) {
 }
 
 void glTexEnvf(GLenum target, GLenum pname, GLfloat param) {
+    if (core_rejects()) return;
     state_changed(kSgTex | kSgFf | kSgBuiltin);
     if (gl_compile([=] { glTexEnvf(target, pname, param); })) return;
     if (target == GL_TEXTURE_FILTER_CONTROL) {
@@ -4160,6 +4251,7 @@ void glTexEnvf(GLenum target, GLenum pname, GLfloat param) {
 }
 
 void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
+    if (core_rejects()) return;
     state_changed(kSgTex | kSgFf | kSgBuiltin);
     if (gl_compile_data(params, (pname == GL_TEXTURE_ENV_COLOR ? 4u : 1u) * sizeof(GLfloat), [=](const void* d_) { glTexEnvfv(target, pname, static_cast<const GLfloat*>(d_)); })) return;
     if (target == GL_TEXTURE_ENV && pname == GL_TEXTURE_ENV_COLOR && params) {
@@ -4181,7 +4273,7 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     if (const GLenum e = px_error(format, type)) return set_err(e), false;
     if (const GlTexture* t = proxy ? nullptr : find_tex(ctx(), ctx().tex_units[ctx().active_tex_unit].bound[k]); t && t->immutable)
         return set_err(GL_INVALID_OPERATION), false;
-    const GLenum base = base_internal_format(internalformat);
+    const GLenum base = ifmt_removed(static_cast<GLenum>(internalformat)) ? GL_NONE : base_internal_format(internalformat);
     // S3TC and RGTC images are two-dimensional, in layers too, and without border (EXT_texture_compression_s3tc)
     if (comp_fmt(internalformat) != abi::PipeFmt::kNone) {
         if (k != kTgt2D && k != kTgtCube && k != kTgt2DArray) return set_err(GL_INVALID_ENUM), false;
@@ -4734,9 +4826,10 @@ void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffse
 }
 
 void glBegin(GLenum mode) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kBegin, mode, {}})) return;
     GlContext& g = ctx();
-    if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
+    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     // An enabled program that failed to load rejects rendering (ARB_vertex_program section 2.14.1.9)
     if (draw_invalid()) return set_err(GL_INVALID_OPERATION);
@@ -4752,6 +4845,7 @@ void glBegin(GLenum mode) {
 }
 
 void glEnd() {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kEnd, 0u, {}})) return;
     GlContext& g = ctx();
     if (!g.in_begin) return set_err(GL_INVALID_OPERATION);
@@ -4771,6 +4865,7 @@ void glEnd() {
 void glColor3f(GLfloat r, GLfloat g_c, GLfloat b) { glColor4f(r, g_c, b, 1.0f); }
 
 void glColor4f(GLfloat r, GLfloat g_c, GLfloat b, GLfloat a) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kColor4f, 0u, {r, g_c, b, a}})) return;
     GlContext& g = ctx();
     g.cur_r = r; g.cur_g = g_c; g.cur_b = b; g.cur_a = a;
@@ -4801,6 +4896,7 @@ void glVertex2i(GLint x, GLint y) { glVertex3f(static_cast<float>(x), static_cas
 void glVertex3fv(const GLfloat* v) { if (v) glVertex3f(v[0], v[1], v[2]); }
 
 void glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kRect, 0u, {x1, y1, x2, y2}})) return;
     GlContext& g = ctx();
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
@@ -4814,6 +4910,7 @@ void glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2) {
 }
 
 void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kVertex3f, 0u, {x, y, z, 0.0f}})) return;
     GlContext& g = ctx();
     if (!g.in_begin) return;
@@ -4908,6 +5005,7 @@ void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
 }
 
 GLuint glGenLists(GLsizei range) {
+    if (core_rejects()) return 0u;
     if (begin_reject()) return 0u;
     if (range < 0) return set_err(GL_INVALID_VALUE), 0u;
     if (range == 0) return 0u;
@@ -4925,6 +5023,7 @@ GLuint glGenLists(GLsizei range) {
 }
 
 void glDeleteLists(GLuint list, GLsizei range) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (range < 0) return set_err(GL_INVALID_VALUE);
     if (list == 0u || range == 0) return;
@@ -4934,6 +5033,7 @@ void glDeleteLists(GLuint list, GLsizei range) {
 }
 
 void glNewList(GLuint list, GLenum mode) {
+    if (core_rejects()) return;
     GlContext& g = ctx();
     if (g.rec_list_id || g.in_begin) { set_err(GL_INVALID_OPERATION); return; }
     if (list == 0u) { set_err(GL_INVALID_VALUE); return; }
@@ -4946,6 +5046,7 @@ void glNewList(GLuint list, GLenum mode) {
 }
 
 void glEndList() {
+    if (core_rejects()) return;
     GlContext& g = ctx();
     // Between Begin and End of a GL_COMPILE_AND_EXECUTE list the list stays open
     if (begin_reject()) return;
@@ -4966,6 +5067,7 @@ void glEndList() {
 static void exec_list(const DisplayList& dl);
 
 void glCallList(GLuint list) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kCallList, list, {}})) return;
     const DisplayList* found = dlist(list);
     if (!found || !found->allocated) return;
@@ -5024,6 +5126,7 @@ static void exec_list(const DisplayList& dl) {
 }
 
 void glListBase(GLuint base) {
+    if (core_rejects()) return;
     if (dl_record(DlOp{DlOpKind::kListBase, base, {}})) return;
     if (begin_reject()) return;
     ctx().list_base = base;
@@ -5031,6 +5134,7 @@ void glListBase(GLuint base) {
 
 // Lists named by an array of the given type, offset by the list base at execution (GL 2.1 section 5.4)
 void glCallLists(GLsizei n, GLenum type, const GLvoid* lists) {
+    if (core_rejects()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     const uint32_t size = type == GL_BYTE || type == GL_UNSIGNED_BYTE ? 1u
                         : type == GL_SHORT || type == GL_UNSIGNED_SHORT || type == GL_2_BYTES ? 2u
@@ -5057,6 +5161,7 @@ void glCallLists(GLsizei n, GLenum type, const GLvoid* lists) {
 }
 
 GLboolean glIsList(GLuint list) {
+    if (core_rejects()) return GL_FALSE;
     if (begin_reject()) return GL_FALSE;
     const DisplayList* dl = dlist(list);
     return (dl && dl->allocated) ? GL_TRUE : GL_FALSE;
@@ -5126,6 +5231,7 @@ void glBindBuffer(GLenum target, GLuint buffer) {
     GlContext& g = ctx();
     uint32_t* bind = buf_binding(g, target);
     if (!bind) return set_err(GL_INVALID_ENUM);
+    if (!buf_name_ok(g, buffer)) return set_err(GL_INVALID_OPERATION);
     GlBuffer* bp = buffer ? ensure_buf(g, buffer) : nullptr;
     if (buffer != 0u && !bp) { set_err(GL_OUT_OF_MEMORY); return; }
     // The name of a deleted buffer starts a new object
@@ -5213,6 +5319,7 @@ void glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_
 
 // Client attribute stack (GL 2.1 section 6.1.14)
 void glPushClientAttrib(GLbitfield mask) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     GlContext& g = ctx();
     const size_t n = g.client_attrib_stack.count;
@@ -5233,6 +5340,7 @@ void glPushClientAttrib(GLbitfield mask) {
 }
 
 void glPopClientAttrib() {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     GlContext& g = ctx();
     if (!g.client_attrib_stack.count) return set_err(GL_STACK_UNDERFLOW);
@@ -5254,6 +5362,7 @@ void glPopClientAttrib() {
 }
 
 void glGetPointerv(GLenum pname, GLvoid** params) {
+    if (core_rejects()) return;
     if (begin_reject() || !params) return;
     const GlContext& g = ctx();
     switch (pname) {
@@ -5273,6 +5382,7 @@ void glGetPointerv(GLenum pname, GLvoid** params) {
 
 // Interleaved array layouts (GL 2.1 section 2.8, table 2.5)
 void glInterleavedArrays(GLenum format, GLsizei stride, const GLvoid* pointer) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (stride < 0) return set_err(GL_INVALID_VALUE);
     struct Layout { GLenum format; uint8_t tc, cc, nv, vc; GLenum ctype; uint8_t pc, pn, pv, s; };
@@ -5326,6 +5436,7 @@ void glInterleavedArrays(GLenum format, GLsizei stride, const GLvoid* pointer) {
 }
 
 void glEnableClientState(GLenum array) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     GlContext& g = ctx();
     if (array == GL_VERTEX_ARRAY)               g.va_pos_en = true;
@@ -5341,6 +5452,7 @@ void glEnableClientState(GLenum array) {
 }
 
 void glDisableClientState(GLenum array) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     GlContext& g = ctx();
     if (array == GL_VERTEX_ARRAY)               g.va_pos_en = false;
@@ -5356,24 +5468,28 @@ void glDisableClientState(GLenum array) {
 }
 
 void glVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
+    if (core_rejects()) return;
     if (begin_reject() || !array_args(kArrCoord, 2, 4, false, size, type, stride, ptr)) return;
     ctx().va_pos_sz = size; ctx().va_pos_type = type; ctx().va_pos_stride = stride;
     ctx().va_pos_ptr = ptr; ctx().va_pos_vbo = ctx().bound_vbo;
 }
 
 void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
+    if (core_rejects()) return;
     if (begin_reject() || !array_args(kArrAll, 3, 4, true, size, type, stride, ptr)) return;
     ctx().va_col_sz = size; ctx().va_col_type = type; ctx().va_col_stride = stride;
     ctx().va_col_ptr = ptr; ctx().va_col_vbo = ctx().bound_vbo;
 }
 
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
+    if (core_rejects()) return;
     if (begin_reject() || !array_args(kArrNormal, 3, 3, false, 3, type, stride, ptr)) return;
     ctx().va_norm_type = type; ctx().va_norm_stride = stride;
     ctx().va_norm_ptr = ptr; ctx().va_norm_vbo = ctx().bound_vbo;
 }
 
 void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (!array_args(kArrCoord, 1, 4, false, size, type, stride, ptr)) return;
     GlTexUnit& tu = ctx().tex_units[ctx().client_tex_unit];
@@ -5381,6 +5497,7 @@ void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pt
 }
 
 void glIndexPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     constexpr uint32_t kTypes = (kArrCoord & ~arr_type(GL_HALF_FLOAT)) | arr_type(GL_UNSIGNED_BYTE);
     if (!array_args(kTypes, 1, 1, false, 1, type, stride, ptr)) return;
@@ -5425,7 +5542,7 @@ void glEdgeFlagPointerEXT(GLsizei stride, GLsizei count, const GLboolean* ptr) {
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     GlContext& g = ctx();
     if (g.rec_list_id && count > 0 && dl_compile_draw(mode, count, &first, 0u, nullptr)) return;
-    if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
+    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (g.in_begin || draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if (!xfb_mode_ok(mode) || !fb_draw_ok()) return;
@@ -5502,7 +5619,7 @@ static bool draw_restart_runs(GLenum mode, GLsizei count, GLenum type, const voi
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     GlContext& g = ctx();
-    if (misc_cap_on<GL_PRIMITIVE_RESTART>() && count > 0 && mode <= GL_POLYGON && !g.in_begin &&
+    if (misc_cap_on<GL_PRIMITIVE_RESTART>() && count > 0 && mode <= last_draw_mode() && !g.in_begin &&
         (type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT) &&
         (g.rec_list_id || fb_mode() || !(glsl_active() || ff_pipe_active())) && draw_restart_runs(mode, count, type, indices))
         return;
@@ -5511,10 +5628,10 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
         const uint8_t* ib = resolve_vbo_elem(indices, g.bound_ibo, 0u, sz, static_cast<size_t>(count) * sz);
         if (ib && dl_compile_draw(mode, count, nullptr, type, ib)) return;
     }
-    if (mode > GL_POLYGON || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
+    if (mode > last_draw_mode() || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
         return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
-    if (g.in_begin || draw_invalid()) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
     if (!xfb_mode_ok(mode) || !fb_draw_ok()) return;
     if (fb_mode()) {
         const size_t sz = type == GL_UNSIGNED_BYTE ? 1u : type == GL_UNSIGNED_SHORT ? 2u : 4u;
@@ -5590,6 +5707,7 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 // --- GL 1.4 & GL 1.5 Entry Points ---
 
 void glSecondaryColor3f(GLfloat r, GLfloat g_c, GLfloat b) {
+    if (core_rejects()) return;
     if (dl_compile_attr([=] { glSecondaryColor3f(r, g_c, b); })) return;
     GlContext& g = ctx();
     g.cur_sec_r = r, g.cur_sec_g = g_c, g.cur_sec_b = b;
@@ -5600,6 +5718,7 @@ void glSecondaryColor3fv(const GLfloat* v) {
 }
 
 void glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const void* ptr) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (!array_args(kArrAll, 3, 3, true, size, type, stride, ptr)) return;
     GlContext& g = ctx();
@@ -5611,12 +5730,14 @@ void glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const void
 }
 
 void glFogCoordf(GLfloat coord) {
+    if (core_rejects()) return;
     if (!dl_compile_attr([=] { glFogCoordf(coord); })) ctx().cur_fog_coord = coord;
 }
 void glFogCoordfv(const GLfloat* coord) {
     if (coord) glFogCoordf(*coord);
 }
 void glFogCoordPointer(GLenum type, GLsizei stride, const void* ptr) {
+    if (core_rejects()) return;
     if (begin_reject()) return;
     if (!array_args(kArrFloats, 1, 1, false, 1, type, stride, ptr)) return;
     GlContext& g = ctx();
@@ -5627,7 +5748,7 @@ void glFogCoordPointer(GLenum type, GLsizei stride, const void* ptr) {
 }
 
 void glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount) {
-    if (mode > GL_POLYGON) { set_err(GL_INVALID_ENUM); return; }
+    if (mode > last_draw_mode()) { set_err(GL_INVALID_ENUM); return; }
     if (drawcount < 0) { set_err(GL_INVALID_VALUE); return; }
     if (!first || !count || drawcount == 0) return;
     for (GLsizei i = 0; i < drawcount; ++i) {
@@ -5639,7 +5760,7 @@ void glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GL
 }
 
 void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei drawcount) {
-    if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
+    if (mode > last_draw_mode()) return set_err(GL_INVALID_ENUM);
     if (drawcount < 0) return set_err(GL_INVALID_VALUE);
     if (!count || !indices || drawcount == 0) return;
     for (GLsizei i = 0; i < drawcount; ++i)
@@ -5797,6 +5918,7 @@ void glBeginQuery(GLenum target, GLuint id) {
     uint32_t* cur = query_slot(target);
     if (!cur) return set_err(GL_INVALID_ENUM);
     if (id == 0u || *cur || id == g.cond_query) return set_err(GL_INVALID_OPERATION);
+    if (g.core && !(find_query(g, id) && find_query(g, id)->allocated)) return set_err(GL_INVALID_OPERATION);
     // Names never generated are accepted (compatibility profile)
     if (id > g.queries.count && !g.queries.resize(id)) return set_err(GL_OUT_OF_MEMORY);
     GlQuery& q = g.queries[id - 1u];
@@ -6228,6 +6350,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
 // Copies a framebuffer rectangle to the raster position (section 4.3.3); the pixel transfer operations
 // apply once, when the read pixels are drawn.
 void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glCopyPixels(x, y, w, h, type); })) return;
     GlContext& g = ctx();
     if (w < 0 || h < 0) { set_err(GL_INVALID_VALUE); return; }

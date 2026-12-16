@@ -343,6 +343,7 @@ int glint::select_state(GLenum pname, GLfloat* p) {
 }
 
 GLint glRenderMode(GLenum mode) {
+    if (core_rejects()) return 0;
     GlContext& g = ctx();
     if (g.in_begin) return set_err(GL_INVALID_OPERATION), 0;
     if (mode != GL_RENDER && mode != GL_SELECT && mode != GL_FEEDBACK) return set_err(GL_INVALID_ENUM), 0;
@@ -363,6 +364,7 @@ GLint glRenderMode(GLenum mode) {
 }
 
 void glSelectBuffer(GLsizei size, GLuint* buffer) {
+    if (core_rejects()) return;
     GlContext& g = ctx();
     if (begin_reject()) return;
     if (size < 0) return set_err(GL_INVALID_VALUE);
@@ -371,6 +373,7 @@ void glSelectBuffer(GLsizei size, GLuint* buffer) {
 }
 
 void glFeedbackBuffer(GLsizei size, GLenum type, GLfloat* buffer) {
+    if (core_rejects()) return;
     GlContext& g = ctx();
     if (begin_reject()) return;
     if (type != GL_2D && type != GL_3D && type != GL_3D_COLOR && type != GL_3D_COLOR_TEXTURE &&
@@ -382,19 +385,24 @@ void glFeedbackBuffer(GLsizei size, GLenum type, GLfloat* buffer) {
 }
 
 void glInitNames() {
+    if (core_rejects()) return;
     if (!gl_compile([] { glInitNames(); })) name_op(0, 0u);
 }
 void glPushName(GLuint name) {
+    if (core_rejects()) return;
     if (!gl_compile([=] { glPushName(name); })) name_op(1, name);
 }
 void glPopName() {
+    if (core_rejects()) return;
     if (!gl_compile([] { glPopName(); })) name_op(2, 0u);
 }
 void glLoadName(GLuint name) {
+    if (core_rejects()) return;
     if (!gl_compile([=] { glLoadName(name); })) name_op(3, name);
 }
 
 void glPassThrough(GLfloat t) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glPassThrough(t); })) return;
     if (ctx().render_mode != GL_FEEDBACK) return;
     feedback_write(static_cast<float>(GL_PASS_THROUGH_TOKEN));

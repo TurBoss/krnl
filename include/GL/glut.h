@@ -5,6 +5,7 @@
 #pragma once
 
 #include <GL/gl.h>
+#include <stdarg.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,11 +28,21 @@ extern "C" {
 #define GLUT_WINDOW_HEIGHT 103
 #define GLUT_ELAPSED_TIME  700
 
+// Context requests as FreeGLUT's
+#define GLUT_CORE_PROFILE          0x0001
+#define GLUT_COMPATIBILITY_PROFILE 0x0002
+#define GLUT_DEBUG                 0x0001
+#define GLUT_FORWARD_COMPATIBLE    0x0002
+
 void glutInit(int* argcp, char** argv);
 void glutInitWindowPosition(int x, int y);
 void glutInitWindowSize(int width, int height);
 void glutInitDisplayMode(unsigned int mode);
-int  glutCreateWindow(const char* title);
+void glutInitContextVersion(int major, int minor);
+void glutInitContextProfile(int profile);
+void glutInitContextFlags(int flags);
+void glutInitErrorFunc(void (*func)(const char* fmt, va_list ap));
+int  glutCreateWindow(const char* title); // 0 when no such context exists
 void glutDestroyWindow(int win);
 void glutDisplayFunc(void (*func)(void));
 void glutReshapeFunc(void (*func)(int width, int height));

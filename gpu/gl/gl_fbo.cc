@@ -728,7 +728,7 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
     if (framebuffer) {
         bool first;
         GlFbo* f = bind_name(g.fbos, framebuffer, first);
-        if (!f) return set_err(GL_OUT_OF_MEMORY);
+        if (!f) return;
         if (first) f->draw_bufs[0] = f->read_buf = GL_COLOR_ATTACHMENT0;
     }
     const bool draw = target != GL_READ_FRAMEBUFFER, read = target != GL_DRAW_FRAMEBUFFER;
@@ -881,7 +881,7 @@ void glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
     GlContext& g = ctx();
     if (target != GL_RENDERBUFFER) return set_err(GL_INVALID_ENUM);
     bool first;
-    if (renderbuffer && !bind_name(g.rbos, renderbuffer, first)) return set_err(GL_OUT_OF_MEMORY);
+    if (renderbuffer && !bind_name(g.rbos, renderbuffer, first)) return;
     g.bound_rbo = renderbuffer;
 }
 

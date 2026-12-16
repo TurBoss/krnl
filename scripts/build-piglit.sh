@@ -133,6 +133,11 @@ compile_cxx() {
     fi
 }
 
+# GLUT framework with the context fallback
+GLUT_FW="$OUT_DIR/gen/piglit_glut_framework.c"
+patch -s -p1 -o "$GLUT_FW.new" "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_glut_framework.c" < "$SCRIPT_DIR/piglit-glut-context.patch"
+if cmp -s "$GLUT_FW.new" "$GLUT_FW"; then rm "$GLUT_FW.new"; else mv "$GLUT_FW.new" "$GLUT_FW"; fi
+
 UTIL_C_SRCS=(
     "$PIGLIT_SRC/tests/util/piglit-log.c"
     "$PIGLIT_SRC/tests/util/piglit-util.c"
@@ -146,7 +151,7 @@ UTIL_C_SRCS=(
     "$PIGLIT_SRC/tests/util/piglit-util-png.c"
     "$PIGLIT_SRC/tests/util/piglit-framework-gl.c"
     "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_gl_framework.c"
-    "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_glut_framework.c"
+    "$GLUT_FW"
     "$PIGLIT_SRC/tests/util/piglit-shader.c"
     "$PIGLIT_SRC/tests/util/piglit-shader-test.c"
     "$PIGLIT_SRC/tests/util/piglit_ktx.c"

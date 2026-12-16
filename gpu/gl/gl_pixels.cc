@@ -794,6 +794,7 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
 using namespace glint;
 
 void glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const GLvoid* pixels) {
+    if (core_rejects()) return;
     UnpackSource us(format, type, w, h, 0, pixels);
     if (!us.ok) return;
     if (gl_compile_image(pixels, w, h, 0, format, type, [=](const void* d_) { glDrawPixels(w, h, format, type, static_cast<const GLvoid*>(d_)); })) return;
@@ -839,6 +840,7 @@ void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* 
 
 void glBitmap(GLsizei w, GLsizei h, GLfloat xorig, GLfloat yorig, GLfloat xmove, GLfloat ymove,
               const GLubyte* bitmap) {
+    if (core_rejects()) return;
     GlContext& g = ctx();
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
@@ -951,17 +953,20 @@ template <typename T> static void pixel_map_pack(GLenum map, T* values, float sc
 }
 
 void glPixelMapfv(GLenum map, GLsizei mapsize, const GLfloat* values) {
+    if (core_rejects()) return;
     pixel_map_unpack(map, mapsize, values, 0.0f, glPixelMapfv);
 }
 void glPixelMapuiv(GLenum map, GLsizei mapsize, const GLuint* values) {
+    if (core_rejects()) return;
     pixel_map_unpack(map, mapsize, values, 4294967295.0f, glPixelMapuiv);
 }
 void glPixelMapusv(GLenum map, GLsizei mapsize, const GLushort* values) {
+    if (core_rejects()) return;
     pixel_map_unpack(map, mapsize, values, 65535.0f, glPixelMapusv);
 }
-void glGetPixelMapfv(GLenum map, GLfloat* values) { pixel_map_pack(map, values, 0.0f); }
-void glGetPixelMapuiv(GLenum map, GLuint* values) { pixel_map_pack(map, values, 4294967295.0f); }
-void glGetPixelMapusv(GLenum map, GLushort* values) { pixel_map_pack(map, values, 65535.0f); }
+void glGetPixelMapfv(GLenum map, GLfloat* values) { if (core_rejects()) return; pixel_map_pack(map, values, 0.0f); }
+void glGetPixelMapuiv(GLenum map, GLuint* values) { if (core_rejects()) return; pixel_map_pack(map, values, 4294967295.0f); }
+void glGetPixelMapusv(GLenum map, GLushort* values) { if (core_rejects()) return; pixel_map_pack(map, values, 65535.0f); }
 
 // Element size of a pixel type: the whole pixel for packed types, one bit's byte for GL_BITMAP, 0 if unknown
 uint32_t glint::px_elem_bytes(GLenum type) {
@@ -1071,6 +1076,7 @@ void glint::accum_clear() {
 }
 
 void glAccum(GLenum op, GLfloat value) {
+    if (core_rejects()) return;
     if (gl_compile([=] { glAccum(op, value); })) return;
     GlContext& g = ctx();
     if (begin_reject()) return;

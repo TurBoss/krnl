@@ -11,7 +11,10 @@ struct GlutState {
     int          req_w = 160;
     int          req_h = 160;
     unsigned int mode  = GLUT_RGB | GLUT_DOUBLE;
+    int          major = 0, minor = 0; // 0: highest compatibility version
+    int          profile = 0, flags = 0;
     int          win_id = 0;
+    void (*error_fn)(const char*, va_list) = nullptr;
     bool         ctx_open = false;
     bool         redisplay = false;
     void (*display_fn)(void) = nullptr;
@@ -22,6 +25,14 @@ struct GlutState {
 };
 
 GlutState g_glut{};
+
+void glut_error(const char* fmt, ...) {
+    if (!g_glut.error_fn) return;
+    va_list ap;
+    va_start(ap, fmt);
+    g_glut.error_fn(fmt, ap);
+    va_end(ap);
+}
 
 } // namespace
 
@@ -40,11 +51,22 @@ void glutInitDisplayMode(unsigned int mode) {
     g_glut.mode = mode;
 }
 
+void glutInitContextVersion(int major, int minor) { g_glut.major = major, g_glut.minor = minor; }
+void glutInitContextProfile(int profile) { g_glut.profile = profile; }
+void glutInitContextFlags(int flags) { g_glut.flags = flags; }
+void glutInitErrorFunc(void (*func)(const char* fmt, va_list ap)) { g_glut.error_fn = func; }
+
 int glutCreateWindow(const char* /*title*/) {
     if (!g_glut.ctx_open) {
         const bool dbl = (g_glut.mode & GLUT_DOUBLE) != 0u;
         glWindowAlpha((g_glut.mode & GLUT_ALPHA) != 0u ? GL_TRUE : GL_FALSE);
-        if (!glCreateWindowContext(dbl, g_glut.req_w, g_glut.req_h)) return 0;
+        // Without a profile bit the attribute defaults to core (GLX_ARB_create_context_profile)
+        glContextAttribs(g_glut.major, g_glut.minor, (g_glut.profile & GLUT_COMPATIBILITY_PROFILE) == 0,
+                         (g_glut.flags & GLUT_FORWARD_COMPATIBLE) != 0);
+        if (!glCreateWindowContext(dbl, g_glut.req_w, g_glut.req_h)) {
+            glut_error("Unable to create OpenGL %d.%d context", g_glut.major, g_glut.minor);
+            return 0;
+        }
         g_glut.ctx_open = true;
     }
     g_glut.win_id = 1;

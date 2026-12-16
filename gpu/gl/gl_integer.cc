@@ -285,8 +285,9 @@ void get_attrib_int(GLuint index, GLenum pname, GLint* v) {
 extern "C" {
 
 void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
-    if (begin_reject()) return;
+    if (begin_reject() || vao_missing()) return;
     if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
+    if (ctx().core && pointer && !ctx().bound_vbo) return set_err(GL_INVALID_OPERATION);
     if (!array_args(kArrAll & ~kArrFloats, 1, 4, false, size, type, stride, pointer)) return;
     GlVertexAttrib& a = ctx().attribs[index];
     a.size = size, a.type = type, a.normalized = false, a.integer = true, a.stride = stride;
