@@ -70,8 +70,9 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
   components (no 8-bit float). Also the packed 16-bit formats, R10G10B10A2 UNORM / UINT, R11G11B10
-  float (10_11_11), RGB9E5 (5_9_9_9), RGBA8 / BGRA8 sRGB, and BC1-3 (also sRGB) and BC4-5 (UNORM /
-  SNORM). The R32 / R16 / R8 UINT entries also serve the raw plane views of internal depth copies.
+  float (10_11_11), RGB9E5 (5_9_9_9), RGBA8 / BGRA8 sRGB, BC1-3 (also sRGB), BC4-5 (UNORM /
+  SNORM), BC6H (IMG_DATA_FORMAT_BC6; UNORM for unsigned, SNORM for signed half floats, as radeonsi)
+  and BC7 (also sRGB), so features2 has kPipeFeat2TexBptc. The R32 / R16 / R8 UINT entries also serve the raw plane views of internal depth copies.
   96-bit texels are not sampled; draws using them are refused as "texture format".
 - **Views:** view targets and layer ranges go into the T# (BASE_ARRAY / LAST_ARRAY), so the driver
   sets pipe_tex_views. Without it gpu-srv would run such draws, and those with unnormalized

@@ -400,7 +400,7 @@ constexpr uint32_t  kGcnImgFmt1_5_5_5           = 17u;
 constexpr uint32_t  kGcnImgFmt4_4_4_4           = 19u;
 constexpr uint32_t  kGcnImgFmt10_11_11          = 6u;
 constexpr uint32_t  kGcnImgFmt5_9_9_9           = 34u;
-constexpr uint32_t  kGcnImgFmtBc1               = 35u; // BC2 .. BC5 follow
+constexpr uint32_t  kGcnImgFmtBc1               = 35u; // BC2 .. BC7 follow
 // Texel buffer elements: index * stride of 16-byte texels stays within the 32-bit MUBUF address
 constexpr uint32_t  kGcnMaxTexelBuffer          = 1u << 27;
 

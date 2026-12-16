@@ -286,6 +286,11 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
         case P::PipeFmt::kBc4Snorm:      return {kGcnImgFmtBc1 + 3u, kGcnImgNumSnorm, {4u, 0u, 0u, 1u}, 8u, true};
         case P::PipeFmt::kBc5Unorm:      return {kGcnImgFmtBc1 + 4u, kGcnImgNumUnorm, {4u, 5u, 0u, 1u}, 16u, true};
         case P::PipeFmt::kBc5Snorm:      return {kGcnImgFmtBc1 + 4u, kGcnImgNumSnorm, {4u, 5u, 0u, 1u}, 16u, true};
+        // BC6H: the number format gives the signedness of the half floats (ac_translate_tex_numformat)
+        case P::PipeFmt::kBc6hUfloat:    return {kGcnImgFmtBc1 + 5u, kGcnImgNumUnorm, {4u, 5u, 6u, 1u}, 16u, true};
+        case P::PipeFmt::kBc6hSfloat:    return {kGcnImgFmtBc1 + 5u, kGcnImgNumSnorm, {4u, 5u, 6u, 1u}, 16u, true};
+        case P::PipeFmt::kBc7Unorm:      return {kGcnImgFmtBc1 + 6u, kGcnImgNumUnorm, {4u, 5u, 6u, 7u}, 16u, true};
+        case P::PipeFmt::kBc7Srgb:       return {kGcnImgFmtBc1 + 6u, kGcnImgNumSrgb,  {4u, 5u, 6u, 7u}, 16u, true};
         default: break;
     }
     // R, RG, RGBA of 8-, 16- or 32-bit components (R32 / R16 / R8 UINT are also the raw plane words of internal
@@ -530,6 +535,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
+    c.features2 = abi::kPipeFeat2TexBptc;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
     c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
