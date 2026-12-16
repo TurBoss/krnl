@@ -460,7 +460,7 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     }
     for (uint32_t i = 0; i < abi::kPipeMaxStreamBuffers; ++i) {
         T3DSTATE_SO_BUFFER x;
-        x._3DCommandSubOpcode = 0x60 + i; // 3DSTATE_SO_BUFFER_INDEX_0.. of gen12
+        x._3DCommandOpcode = 0, x._3DCommandSubOpcode = 0x60 + i; // 3DSTATE_SO_BUFFER_INDEX_0.. of gen12
         if (i < so.nbuf && so.buf[i].mem.size) {
             x.SOBufferEnable = true, x.MOCS = kMocs;
             x.SurfaceBaseAddress = s.so_addr[i], x.SurfaceSize = static_cast<uint32_t>(so.buf[i].mem.size / 4 - 1);
