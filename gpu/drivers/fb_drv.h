@@ -223,6 +223,7 @@ struct FbDev {
     uint32_t (*pipe_fmt_caps)(FbDev* self, abi::PipeFmt fmt) = nullptr;
     gpu::pipe::Shader* (*pipe_shader_create)(FbDev* self, const gpu::shader::Module& ir) = nullptr;
     void (*pipe_shader_destroy)(FbDev* self, gpu::pipe::Shader* sh) = nullptr;
+    bool pipe_shader_busy = false; // the GPU may still use a shader that is destroyed, else gpu-srv waits for it before
     bool (*pipe_draw)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
     // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img
     bool (*pipe_dispatch)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;

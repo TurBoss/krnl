@@ -6,6 +6,7 @@
 
 #include "device.h"
 #include "core/pipe.h"
+#include "drivers/common/shader_cache.h"
 #include "drivers/intel-xe/eu/cg.h"
 
 namespace fb::INTEL_NS {
@@ -281,6 +282,7 @@ struct Render {
     gpu::Vec<Pending> pending; // in submission and arena order, entries before pending_first are done
     size_t pending_first = 0;
     gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
+    ShaderCache shaders;            // those of the pipe hooks
     gpu::Vec<Shadow*> shadows;
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
@@ -318,6 +320,7 @@ bool engine_order(Device& d, Engine& next);  // waits for the other engine befor
 
 HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o);
 void shader_destroy(Device& d, HwShader* s);
+bool shaders_trim(Device& d, size_t bytes); // frees unused shaders of the cache until they hold no more; false: nothing freed
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept

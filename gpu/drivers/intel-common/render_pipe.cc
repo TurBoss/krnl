@@ -64,7 +64,7 @@ bool same_key(const gpu::Vec<uint32_t>& a, const gpu::Vec<uint32_t>& b) {
 
 // pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour, and
 // variants, also by the outputs of the stage before where the program depends on them (linked).
-struct PipeShader {
+struct PipeShader : ShaderCache::Node {
     HwShader* var[2][P::kMaxTargets] = {};
     gpu::Vec<Variant*> variants;
     bool color0_all = false, color_in = false, linked = false;
@@ -190,6 +190,9 @@ bool linked_inputs(const S::Module& ir, gpu::Vec<eu::VueSlot>& out) {
 
 P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     Device& d = dev(self);
+    gpu::Vec<uint8_t> wire;
+    uint64_t hash = 0;
+    if (ShaderCache::Node* n = d.r3d->shaders.find(ir, wire, hash)) return reinterpret_cast<P::Shader*>(static_cast<PipeShader*>(n));
     auto* p = gpu::make<PipeShader>();
     if (!p) return no(d, "out of memory"), nullptr;
     p->color0_all = ir.stage == S::Stage::kFragment && ir.color0_all;
@@ -204,15 +207,29 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
         gpu::destroy(p);
         return nullptr;
     }
+    d.r3d->shaders.add(p, static_cast<gpu::Vec<uint8_t>&&>(wire), hash);
     return reinterpret_cast<P::Shader*>(p);
 }
 
+void pipe_shader_free(Device& d, PipeShader* p) {
+    for (auto& group : p->var)
+        for (HwShader* v : group) shader_destroy(d, v);
+    for (Variant* v : p->variants) shader_destroy(d, v->sh), gpu::destroy(v);
+    gpu::destroy(p);
+}
+
 void shader_destroy_hook(FbDev* self, P::Shader* s) {
+    constexpr size_t kUnusedBytes = 8u << 20; // kept for later programs
     if (!s) return;
+    Device& d = dev(self);
+    size_t bytes = sizeof(PipeShader);
+    const auto add = [&bytes](const HwShader& v) { bytes += sizeof(v) + 2 * v.size; }; // and the copy in Program::code
     for (auto& group : ps(s)->var)
-        for (HwShader* v : group) shader_destroy(dev(self), v);
-    for (Variant* v : ps(s)->variants) shader_destroy(dev(self), v->sh), gpu::destroy(v);
-    gpu::destroy(ps(s));
+        for (const HwShader* v : group)
+            if (v) add(*v);
+    for (const Variant* v : ps(s)->variants) add(*v->sh);
+    if (d.r3d->shaders.release(ps(s), bytes)) return pipe_shader_free(d, ps(s));
+    if (d.r3d->shaders.unused() > kUnusedBytes) (void)shaders_trim(d, kUnusedBytes / 2);
 }
 
 // Units of a stage whose GL_CLAMP coordinates the shader clamps: linear filtering samples the border (wrap_mode).
@@ -1032,6 +1049,13 @@ void vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) { shadows_fr
 
 } // namespace
 
+bool shaders_trim(Device& d, size_t bytes) {
+    ShaderCache& c = d.r3d->shaders;
+    if (c.unused() <= bytes) return false;
+    while (c.unused() > bytes) pipe_shader_free(d, static_cast<PipeShader*>(c.evict()));
+    return true;
+}
+
 void render_hook(Device& d) {
     if (!d.r3d || !d.r3d->ok) return;
     FbDev& b = fbdev(d);
@@ -1039,7 +1063,7 @@ void render_hook(Device& d) {
     b.pipe_fmt_caps = fmt_caps_hook;
     b.hw_stencil = true;
     b.pipe_shader_create = shader_create_hook;
-    b.pipe_shader_destroy = shader_destroy_hook;
+    b.pipe_shader_destroy = shader_destroy_hook, b.pipe_shader_busy = true;
     b.pipe_draw = draw_hook;
     if constexpr (kCompute)
         if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook;

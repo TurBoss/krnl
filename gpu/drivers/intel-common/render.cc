@@ -221,7 +221,7 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
         return nullptr;
     }
     s->size = s->prog.code.size() * 4;
-    if (!kernel_alloc(d, *s)) {
+    if (!kernel_alloc(d, *s) && !(shaders_trim(d, 0) && kernel_alloc(d, *s))) {
         d.log("render: no kernel memory for shader bytes ", s->size);
         (void)no(d, "no kernel memory");
         gpu::destroy(s);

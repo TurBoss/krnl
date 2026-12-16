@@ -230,7 +230,10 @@ PipeClient* pipe_client_create(Losses* losses) {
 namespace {
 
 void shader_free(fb::FbDev* dev, ShaderObj& s) {
-    if (s.hw && dev->pipe_shader_destroy) dev->pipe_shader_destroy(dev, s.hw);
+    if (s.hw && dev->pipe_shader_destroy) {
+        if (!dev->pipe_shader_busy && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        dev->pipe_shader_destroy(dev, s.hw);
+    }
     if (s.sw && g_sw_backend.shader_destroy) g_sw_backend.shader_destroy(s.sw);
     destroy(s.ir);
     s = {};
@@ -682,7 +685,6 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         if (!obj.sw) return shader_free(dev, obj), abi::kErrNoMem;
     }
     if (ShaderObj* old = find_shader(pc, id)) {
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // the old code may still execute
         shader_free(dev, *old);
         *old = obj;
         return 0;
@@ -694,7 +696,6 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
 int32_t shader_destroy(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     for (size_t i = 0; i < pc.shaders.size(); ++i) {
         if (pc.shaders[i].id != id) continue;
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
         shader_free(dev, pc.shaders[i]);
         pc.shaders[i] = pc.shaders.back();
         pc.shaders.pop();
