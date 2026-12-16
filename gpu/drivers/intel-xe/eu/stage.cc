@@ -1,11 +1,12 @@
-// Intel Gen12 shader compiler: thread payloads, interpolation, sampler / data port / URB / render target messages
+// Intel shader compiler: thread payloads, interpolation, sampler / data port / URB / render target messages
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Payload layouts, message descriptors and payload orders follow Mesa 21.3.9 for verx10 120: brw_fs.cpp
+// Payload layouts, message descriptors and payload orders follow Mesa 21.3.9 for verx10 120 and 75: brw_fs.cpp
 // (setup_vs_payload, setup_fs_payload_gfx6, assign_*_urb_setup, lower_fb_write_logical_send,
 // lower_sampler_logical_send_gfx7, lower_varying_pull_constant_logical_send), brw_fs_visitor.cpp
-// (emit_urb_writes, emit_interpolation_setup_gfx6), brw_fs_nir.cpp (interpolation, discard) and brw_eu.h.
+// (emit_urb_writes, emit_interpolation_setup_gfx6), brw_vec4_visitor.cpp (emit_vertex), brw_fs_nir.cpp (interpolation,
+// discard) and brw_eu.h.
 
 #include "drivers/intel-xe/eu/isel.h"
 
@@ -14,6 +15,8 @@ namespace fb::xe::eu::cg {
 namespace S = gpu::shader;
 
 namespace {
+
+constexpr uint32_t kMaxPayload = 15; // GRFs of any message
 
 enum Bary : uint32_t { kPerspPixel, kPerspCentroid, kPerspSample, kNonPerspPixel, kNonPerspCentroid };
 
@@ -47,7 +50,7 @@ TexShape shape(S::TexTarget t) {
 // ------------------------------------------------------------------------------------------- messages
 
 Opnd Isel::payload(uint32_t grfs, bool last) {
-    if (grfs > 15) fail("message payload too long");
+    if (grfs > kMaxPayload) fail("message payload too long");
     return vreg(new_v(grfs, last ? RegKind::kLastPayload : RegKind::kPayload), Type::kUD);
 }
 
@@ -61,7 +64,7 @@ void Isel::msg_header(Opnd msg, Opnd v) { width(emit(Op::kMov, typed(msg, v.r.ty
 Opnd Isel::send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header) {
     VInst v;
     v.i.op = Op::kSend, v.i.exec = static_cast<uint8_t>(simd);
-    if (!set_msg(v.i, d, mlen, 0, rlen, header)) fail(d.err ? d.err : "message length");
+    if (!set_msg(v.i, d, mlen, 0, rlen, header, g)) fail(d.err ? d.err : "message length");
     Opnd r;
     if (rlen) r = vreg(new_v(rlen, RegKind::kResponse), Type::kUD);
     else r.r = null_reg();
@@ -147,7 +150,7 @@ Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
     }
     const Opnd msg = payload(wr);
     msg_mov(msg, 0, off);
-    const Opnd r = send(hdc_untyped(false, static_cast<uint8_t>(kBtCbuf + k), 4, simd), msg, wr, 4 * wr);
+    const Opnd r = send(hdc_untyped(false, static_cast<uint8_t>(kBtCbuf + k), 4, simd, g), msg, wr, 4 * wr);
     for (uint32_t c = 0; c < 4; ++c) {
         e.c[c] = vtmp(Type::kUD);
         emit(Op::kMov, e.c[c], resp(r, c, Type::kUD));
@@ -171,6 +174,7 @@ const char* Isel::prologue() {
     if (!in.resize(size_t{ni} * 4)) return "out of memory";
     for (Opnd& x : in) x = imm(0, Type::kUD);
 
+    if (m.stage == S::Stage::kVertex && g.vec4_dispatch) return vs_vec4_prologue();
     if (m.stage == S::Stage::kVertex) {
         // g0 header, g1 URB handles, push constants, then 4 GRFs per vertex element (SoA)
         p.grf_start = 2, push_base = 2;
@@ -194,12 +198,12 @@ const char* Isel::prologue() {
         p.vertex_id = vid, p.instance_id = iid;
         p.urb_read_regs = (slots + 1) / 2;
         const uint32_t base = push_base + p.push_regs;
-        uint32_t g = 0;
+        uint32_t at = 0;
         for (uint32_t i = 0; i < ni; ++i) {
             const S::Io& io = m.inputs[i];
             if (io.sem == S::Sem::kGeneric) {
-                for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = phys(base + 4 * g + c, Type::kUD);
-                ++g;
+                for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = phys(base + 4 * at + c, Type::kUD);
+                ++at;
             } else if (io.sem == S::Sem::kVertexId) {
                 // hardware VertexID is relative to the first vertex / base vertex (Mesa vertex_id_zero_based)
                 const Opnd v = vtmp(Type::kD);
@@ -271,20 +275,27 @@ const char* Isel::prologue() {
                 for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(x.src[k].swizzle, c);
     }
 
+    const Reg facing = g.verx10 >= 120 ? grf(1, Type::kUD, 4) : grf(0, Type::kUD);
     for (uint32_t i = 0; i < ni; ++i) {
         const S::Io& io = m.inputs[i];
         if (io.sem == S::Sem::kFragCoord) {
             if (!used[i]) continue;
             // pixel corners from the subspan origins from g1.2 on (emit_interpolation_setup_gfx6)
-            const Opnd xy = vtmp(Type::kUW);
-            for (uint32_t h = 0; h < wr; ++h) {
+            const bool apart = g.verx10 < 80 && simd == 16; // sources of a two register result have to span two registers
+            const Opnd xy = apart ? vreg(new_v(1), Type::kUW) : vtmp(Type::kUW), yy = apart ? vreg(new_v(1), Type::kUW) : xy;
+            for (uint32_t k = 0; apart && k < 2; ++k) {
+                const Opnd at{region(grf(1, Type::kUW, 8 + 2 * k), 2, 4, 0), kNoV};
+                emit(Op::kAdd, k ? yy : xy, at, Opnd{imm_v(k ? 0x11001100 : 0x10101010), kNoV}).i.nomask = true;
+            }
+            for (uint32_t h = 0; !apart && h < wr; ++h) {
                 Opnd d = xy;
                 d.r = offset(xy.r, h * kGrfBytes);
                 const Opnd at{region(grf(1, Type::kUW, 8 + 8 * h), 1, 4, 0), kNoV};
                 width(emit(Op::kAdd, d, at, Opnd{imm_v(0x11001010), kNoV}), 16).i.nomask = true;
             }
             Opnd px = xy, py = xy;
-            px.r = region(xy.r, 8, 4, 1), py.r = region(offset(xy.r, 8), 8, 4, 1);
+            if (apart) py = yy;
+            else px.r = region(xy.r, 8, 4, 1), py.r = region(offset(xy.r, 8), 8, 4, 1);
             const Opnd x = vtmp(Type::kF), y = vtmp(Type::kF), yc = vtmp(Type::kF), z = vtmp(Type::kF),
                        w = vtmp(Type::kF);
             emit(Op::kMov, x, px);
@@ -300,17 +311,17 @@ const char* Isel::prologue() {
         }
         if (io.sem == S::Sem::kFrontFace) {
             if (!used[i]) continue;
-            // g1.1 bit 15 set = back facing; ASR spreads it, NOT gives ~0 for front facing
+            // bit 15 of the facing dword set = back facing; ASR spreads it, NOT gives ~0 for front facing
             const Opnd t = vtmp(Type::kD), f = vtmp(Type::kUD);
-            emit(Op::kAsr, t, Opnd{scalar(grf(1, Type::kW, 4)), kNoV}, imm(15, Type::kD));
+            emit(Op::kAsr, t, Opnd{scalar(retype(facing, Type::kW)), kNoV}, imm(15, Type::kD));
             emit(Op::kNot, f, typed(t, Type::kUD));
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = f;
             continue;
         }
-        if (io.sem == S::Sem::kLayer) { // render target array index in bits 26:16 of g1.1
+        if (io.sem == S::Sem::kLayer) { // render target array index in bits 26:16
             if (!used[i]) continue;
             const Opnd l = vtmp(Type::kUD);
-            emit(Op::kShr, l, Opnd{scalar(grf(1, Type::kUD, 4)), kNoV}, imm(16, Type::kUD));
+            emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(16, Type::kUD));
             emit(Op::kAnd, l, l, imm(0x7ff, Type::kUD));
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
             continue;
@@ -320,14 +331,16 @@ const char* Isel::prologue() {
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(used[i] >> c & 1)) continue;
             // component c: dwords 4 * (c % 2) .. +3 of GRF setup + c / 2 hold (dx, dy, -, a0)
-            const uint32_t g = setup + c / 2, b = (c % 2) * 16;
-            const Opnd a0 = Opnd{scalar(grf(g, Type::kF, b + 12)), kNoV};
+            const uint32_t at = setup + c / 2, b = (c % 2) * 16;
+            const Opnd a0 = Opnd{scalar(grf(at, Type::kF, b + 12)), kNoV};
             const Opnd r = vtmp(Type::kF);
             if (fi.flat) {
                 emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
+            } else if (g.has(Op::kPln)) {
+                emit(Op::kPln, r, Opnd{scalar(grf(at, Type::kF, b)), kNoV}, phys(bary_reg[mode[i]], Type::kF));
             } else {
                 const uint32_t br = bary_reg[mode[i]];
-                const Opnd cx = Opnd{scalar(grf(g, Type::kF, b)), kNoV}, cy = Opnd{scalar(grf(g, Type::kF, b + 4)), kNoV};
+                const Opnd cx = Opnd{scalar(grf(at, Type::kF, b)), kNoV}, cy = Opnd{scalar(grf(at, Type::kF, b + 4)), kNoV};
                 const Opnd t = vtmp(Type::kF);
                 for (uint32_t h = 0; h < wr; ++h) {
                     width(emit(Op::kMad, part(t, h), a0, phys(br + 2 * h + 1, Type::kF), cy), 8, 8 * h);
@@ -338,6 +351,38 @@ const char* Isel::prologue() {
         }
     }
     return nullptr;
+}
+
+// SIMD4x2: channels 0-3 belong to the first vertex and 4-7 to the second one, and every value is the same in all four. g0
+// header with the URB handles, push constants, a GRF per vertex element with its vec4 of both vertices.
+const char* Isel::vs_vec4_prologue() {
+    p.grf_start = 1, push_base = 1;
+    const uint32_t ni = static_cast<uint32_t>(m.inputs.size()), base = push_base + p.push_regs;
+    auto attr = [&](uint32_t slot, uint32_t c, Type t) { return Opnd{region(grf(base + slot, t, c * 4), 4, 4, 0), kNoV}; };
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < ni; ++i) {
+        const S::Io& io = m.inputs[i];
+        if (io.sem != S::Sem::kGeneric) continue;
+        p.vs_attrs.push({io.sem, io.index});
+        for (uint32_t c = 0; c < 4; ++c) emit(Op::kMov, in[i * 4 + c] = vtmp(Type::kUD), attr(slots, c, Type::kUD));
+        ++slots;
+    }
+    const uint32_t ids = slots;
+    for (uint32_t i = 0; i < ni; ++i) {
+        const S::Io& io = m.inputs[i];
+        if (io.sem == S::Sem::kGeneric) continue;
+        if (io.sem != S::Sem::kVertexId && io.sem != S::Sem::kInstanceId) return "unsupported vertex input";
+        const bool vid = io.sem == S::Sem::kVertexId;
+        (vid ? p.vertex_id : p.instance_id) = true, slots = ids + 1;
+        const Opnd v = vtmp(Type::kD);
+        if (vid) emit(Op::kAdd, v, attr(ids, 2, Type::kD), push_const(0, 0, Type::kD)); // relative to the first vertex
+        else emit(Op::kMov, v, attr(ids, 3, Type::kD));
+        for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = typed(v, Type::kUD);
+    }
+    if (slots > 30) return "vertex inputs exceed the URB read length";
+    p.urb_read_regs = (slots + 1) / 2;
+    payload_end = base + slots < kFirstGrf ? kFirstGrf : base + slots;
+    return p.vs_attrs.failed() ? "out of memory" : nullptr;
 }
 
 // ------------------------------------------------------------------------------------------- texturing
@@ -367,14 +412,15 @@ void Isel::kill(const S::Inst& x) {
 // dw2: header dword 2 (sampler_header); gather4 always has a header (brw shader_opcode_needs_header)
 void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2) {
     SamplerMsg d = s;
-    if (s.op == Sample::kLd || s.op == Sample::kLd2dmsW || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
+    const bool fetch_op = s.op == Sample::kLd || s.op == Sample::kLd2dmsW || s.op == Sample::kLd2dms;
+    if (fetch_op || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
     // the descriptor has 4 bits for the sampler: a header moves the state pointer of g0.3 for higher ones
     const bool g4 = s.op == Sample::kGather4 || s.op == Sample::kGather4C;
     const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank || g4 || dw2 ? 1 : 0;
     d.sampler &= 15;
     const bool split = simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || hdr + n * wr > kMaxMlen);
-    const uint32_t parts = split ? 2 : 1, g = wr / parts;
-    if (arg.failed() || hdr + n * g > kMaxMlen) return fail("sampler message too long");
+    const uint32_t parts = split ? 2 : 1, pw = wr / parts;
+    if (arg.failed() || hdr + n * pw > kMaxMlen) return fail("sampler message too long");
     Opnd head;
     if (hdr) {
         head = vreg(new_v(1), Type::kUD);
@@ -396,16 +442,16 @@ void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32
         if (mask >> c & 1) res[c] = vtmp(Type::kUD);
     for (uint32_t h = 0; h < parts; ++h) {
         auto narrow = [&](VInst& v) -> VInst& { return split ? width(v, 8, 8 * h) : v; };
-        const Opnd msg = payload(hdr + n * g);
+        const Opnd msg = payload(hdr + n * pw);
         if (hdr) msg_header(msg, head);
-        for (uint32_t k = 0; k < n; ++k) msg_mov(msg, hdr + k * g, split ? part(arg[k], h) : arg[k]), narrow(code.back());
-        d.simd = static_cast<uint8_t>(8 * g);
-        const Opnd r = send(eu::sampler(d), msg, hdr + n * g, 4 * g, hdr);
+        for (uint32_t k = 0; k < n; ++k) msg_mov(msg, hdr + k * pw, split ? part(arg[k], h) : arg[k]), narrow(code.back());
+        d.simd = static_cast<uint8_t>(8 * pw);
+        const Opnd r = send(eu::sampler(d, g), msg, hdr + n * pw, 4 * pw, hdr);
         narrow(code.back());
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(mask >> c & 1)) continue;
             Opnd from = r, to = split ? part(res[c], h) : res[c];
-            from.r = offset(r.r, c * g * kGrfBytes);
+            from.r = offset(r.r, c * pw * kGrfBytes);
             if (sat) from = typed(from, Type::kF), to = typed(to, Type::kF);
             narrow(emit(Op::kMov, to, from)).i.sat = sat;
         }
@@ -558,24 +604,24 @@ void Isel::tex(const S::Inst& x) {
         // cube surfaces have Depth = cubes - 1 (render_state.cc, as isl), so resinfo .z is the cube count (brw: no divide)
         sm.op = Sample::kResinfo;
         put(fetch(x.src[0], 0, Type::kUD, false));
-    } else if (txf && S::is_ms(x.target)) { // no MCS surface: the fetch takes zero for its value
-        sm.op = Sample::kLd2dmsW;
-        put(fetch(x.src[1], 0, Type::kUD, false));
-        for (uint32_t k = 0; k < 2; ++k) put(imm(0, Type::kUD));
-        for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
-    } else if (txf) {
-        sm.op = Sample::kLd;
-        put(coord[0]);
-        put(sh.coords >= 2 ? coord[1] : imm(0, Type::kD));
-        put(fetch(x.src[1], 0, Type::kD, false));
-        for (uint32_t c = 2; c < sh.coords; ++c) put(coord[c]);
+    } else if (txf) { // the level or sample; no MCS surface: the fetch takes zero for its value
+        const bool ms = S::is_ms(x.target);
+        sm.op = !ms ? Sample::kLd : g.verx10 >= 90 ? Sample::kLd2dmsW : Sample::kLd2dms;
+        const Opnd at = fetch(x.src[1], 0, ms ? Type::kUD : Type::kD, false);
+        Vec<Param> order;
+        if (!sampler_params(sm.op, sh.coords, false, false, order, g)) return fail("texel fetch parameters");
+        for (const Param k : order) {
+            if (k <= Param::kAi) put(coord[static_cast<uint32_t>(k)]);
+            else if (k == Param::kSi || k == Param::kLod) put(at);
+            else put(imm(0, ms ? Type::kUD : Type::kD));
+        }
     } else if (op == S::Op::kTxd && cube) { // the sampler has no cube gradients (brw_nir.c lower_txd_cb)
         sm.op = sh.shadow ? Sample::kLodCompare : Sample::kLod;
-        Opnd g[2][3];
+        Opnd grad[2][3];
         for (uint32_t k = 0; k < 2; ++k)
-            for (uint32_t c = 0; c < 3; ++c) g[k][c] = fetch(x.src[1 + k], c, Type::kF, true);
+            for (uint32_t c = 0; c < 3; ++c) grad[k][c] = fetch(x.src[1 + k], c, Type::kF, true);
         if (sh.shadow) put(ref);
-        put(cube_lod(coord, g, size[0]));
+        put(cube_lod(coord, grad, size[0]));
         cube_coord(coord);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (op == S::Op::kTxd) {
@@ -716,7 +762,65 @@ void Isel::vue_write(Opnd handle, uint32_t at, const Opnd* off, bool eot) {
         if (off) msg_mov(msg, 1, *off);
         for (uint32_t j = 0; j < ns; ++j)
             for (uint32_t c = 0; c < 4; ++c) msg_mov(msg, hdr + 4 * j + c, vue_comp(s + j, c));
-        send(urb(Urb::kWrite, at + s, off, false), msg, hdr + 4 * ns, 0, true);
+        send(urb(Urb::kWrite, at + s, off, false, g), msg, hdr + 4 * ns, 0, true);
+        code.back().i.eot = last;
+    }
+}
+
+// Message of rows GRFs after a header with the URB handles; off: offset per vertex
+Opnd Isel::urb_header_vec4(uint32_t rows, const Opnd* off, const Opnd* channels, bool last) {
+    const Opnd msg = payload(1 + rows, last);
+    msg_header(msg, phys(0, Type::kUD));
+    auto dword = [&](uint32_t n) { return Opnd{grf(0, Type::kUD, n * 4), msg.v}; };
+    if (off) { // dwords 3 and 4
+        VInst& v = width(emit(Op::kMov, dword(3), Opnd{region(off->r, 4, 1, 0), off->v}), 2);
+        v.i.nomask = v.partial = true;
+    }
+    if (m.stage == S::Stage::kGeometry) once(emit(Op::kMov, dword(2), imm(0, Type::kUD))).partial = true; // primitive type in g0
+    const Opnd g05{scalar(grf(0, Type::kUD, 20)), kNoV};
+    if (!channels) {
+        once(emit(Op::kOr, dword(5), g05, imm(kUrbAllChannels, Type::kUD))).partial = true;
+        return msg;
+    }
+    auto lane = [&](Opnd v, uint32_t l) { return v.r = scalar(offset(v.r, l * 4)), v; };
+    const Opnd all = vtmp(Type::kUD), keep = vtmp(Type::kUD);
+    once(emit(Op::kShl, all, lane(*channels, 4), imm(4, Type::kUD)));
+    once(emit(Op::kOr, all, lane(all, 0), lane(*channels, 0)));
+    once(emit(Op::kAnd, keep, g05, imm(~kUrbAllChannels, Type::kUD)));
+    once(emit(Op::kOr, dword(5), lane(keep, 0), lane(all, 0))).partial = true;
+    return msg;
+}
+
+// A vec4 of both vertices
+void Isel::urb_row_vec4(Opnd msg, uint32_t row, Opnd v[4]) {
+    uint32_t in_regs = 0;
+    for (uint32_t c = 0; c < 4; ++c) in_regs += !v[c].r.is_imm();
+    const bool same = v[0].r.is_imm() && v[1].r.imm == v[0].r.imm && v[2].r.imm == v[0].r.imm && v[3].r.imm == v[0].r.imm && !in_regs;
+    if (in_regs < 4) msg_header(Opnd{offset(msg.r, row * kGrfBytes), msg.v}, same ? v[0] : imm(0, Type::kUD));
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (v[c].r.is_imm() && (same || !v[c].r.imm)) continue;
+        Opnd d{grf(row, Type::kUD, c * 4), msg.v};
+        d.r.hstride = 4;
+        if (!v[c].r.is_imm()) v[c].r = region(v[c].r, 4, 1, 0);
+        VInst& w = width(emit(Op::kMov, d, v[c]), 2);
+        w.i.nomask = true, w.partial = in_regs < 4 || c;
+    }
+}
+
+void Isel::vue_write_vec4(uint32_t at, const Opnd* off, bool eot) {
+    const uint32_t n = static_cast<uint32_t>(vue_out.size()), max = (kMaxPayload - 1) & ~1u;
+    for (uint32_t s = 0; s < n; s += max) {
+        const uint32_t ns = n - s < max ? n - s : max, rows = (ns + 1) & ~1u;
+        const bool last = eot && s + ns >= n;
+        const Opnd msg = urb_header_vec4(rows, off, nullptr, last);
+        for (uint32_t j = 0; j < rows; ++j) {
+            Opnd v[4];
+            for (uint32_t c = 0; c < 4; ++c) v[c] = j < ns ? vue_comp(s + j, c) : imm(0, Type::kUD);
+            urb_row_vec4(msg, 1 + j, v);
+        }
+        UrbVec4Msg u;
+        u.offset = at + s / 2, u.per_slot = off, u.complete = last && m.stage == S::Stage::kVertex;
+        send(urb_vec4(u, g), msg, 1 + rows, 0, true);
         code.back().i.eot = last;
     }
 }
@@ -740,23 +844,33 @@ void Isel::rt_writes() {
     for (uint32_t r = 0; r < 8; ++r)
         if (color[r] != kNone) p.color_mask |= static_cast<uint8_t>(1u << r), last = r;
     p.dual_source = src1 != kNone && !last; // the second colour is dropped beside further targets
+    const uint32_t hdr = g.verx10 < 110 && p.color_mask > 1 ? 2 : 0; // g0 and g1
     for (uint32_t r = 0; r < 8; ++r) {
         const bool null_rt = last == kNone;
         if (!null_rt && color[r] == kNone) continue;
         const bool is_last = null_rt || r == last;
         const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
-        const uint32_t at = a0 ? wr : 0, zat = at + (p.dual_source ? 8 : 4) * wr; // alpha, colours, depth
+        const uint32_t at = hdr + (a0 ? wr : 0), zat = at + (p.dual_source ? 8 : 4) * wr; // alpha, colours, depth
         const uint32_t mlen = zat + (depth_out != kNone ? wr : 0);
         const Opnd msg = payload(mlen, is_last);
-        if (a0) msg_mov(msg, 0, vreg(out_v(color[0], 3), Type::kUD));
+        if (hdr) {
+            auto field = [&](uint32_t dw, Type t) { return Opnd{offset(grf(0, t), dw * 4), msg.v}; };
+            for (uint32_t k = 0; k < 2; ++k) msg_header(Opnd{offset(msg.r, k * kGrfBytes), msg.v}, phys(k, Type::kUD));
+            const Opnd g00{scalar(grf(0, Type::kUD)), kNoV};
+            if (a0) once(emit(Op::kOr, field(0, Type::kUD), g00, imm(kRtSrc0Alpha, Type::kUD))).partial = true;
+            once(emit(Op::kMov, field(2, Type::kUD), imm(r, Type::kUD))).partial = true;
+            if (p.kills) once(emit(Op::kMov, field(15, Type::kUW), Opnd{flag(2), kNoV})).partial = true;
+        }
+        if (a0) msg_mov(msg, hdr, vreg(out_v(color[0], 3), Type::kUD));
         for (uint32_t c = 0; c < 4; ++c)
             msg_mov(msg, at + c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
         for (uint32_t c = 0; p.dual_source && c < 4; ++c) msg_mov(msg, at + (4 + c) * wr, vreg(out_v(src1, c), Type::kUD));
         if (depth_out != kNone) msg_mov(msg, zat, vreg(out_v(depth_out, 0), Type::kUD));
         RtMsg rt;
         rt.bti = rt.index = static_cast<uint8_t>(r), rt.simd = static_cast<uint8_t>(simd);
-        rt.last = is_last, rt.null_rt = null_rt, rt.src0_alpha = a0, rt.dual_source = p.dual_source;
-        send(rt_write(rt), msg, mlen, 0);
+        rt.last = is_last, rt.null_rt = null_rt && g.verx10 >= 110, rt.src0_alpha = a0, rt.header = hdr;
+        rt.dual_source = p.dual_source;
+        send(rt_write(rt, g), msg, mlen, 0, hdr);
         code.back().i.op = Op::kSendc, code.back().i.eot = is_last;
         if (p.kills) code.back().i.pred = kPredNormal, code.back().i.flag = 2;
         if (null_rt) break;
@@ -764,9 +878,16 @@ void Isel::rt_writes() {
 }
 
 const char* Isel::epilogue() {
-    if (m.stage == S::Stage::kVertex) plan_vue(), err ? void() : vue_write(phys(1, Type::kUD), 0, nullptr, true);
-    else if (m.stage == S::Stage::kGeometry) gs_end();
-    else rt_writes();
+    if (m.stage == S::Stage::kVertex) {
+        plan_vue();
+        if (err) return err;
+        if (g.vec4_dispatch) vue_write_vec4(0, nullptr, true);
+        else vue_write(phys(1, Type::kUD), 0, nullptr, true);
+    } else if (m.stage == S::Stage::kGeometry) {
+        gs_end();
+    } else {
+        rt_writes();
+    }
     return err;
 }
 
