@@ -100,6 +100,23 @@ struct Staging {
     } stats{};
 };
 
+// The last 2D and M2MF operations for the channel-lost dump: method shadows of both engines and a ring of the
+// triggered blits, fills, SIFC transfers and M2MF copies with the function that queued them.
+struct EngTrace {
+    static constexpr uint32_t kOps = 8, k2dWords = 0x900 / 4, kM2mfWords = 0x340 / 4;
+    enum Kind : uint8_t { kBlit, kFill, kSifc, kM2mfCopy };
+    struct Op {
+        const char* fn;
+        uint64_t dst, src, size; // VAs (window = storage kind), w << 32 | h or line bytes << 32 | lines
+        uint32_t fmt;            // dst format | dst linear << 8 | src format << 16 | src linear << 24
+        uint32_t seq;            // channel fence sequence when queued
+        Kind kind;
+    };
+    uint32_t s2d[k2dWords]{}, sm2mf[kM2mfWords]{};
+    Op ops[kOps]{};
+    uint32_t count = 0;
+};
+
 struct Accel;
 
 struct Device : nv::Gpu {
@@ -116,6 +133,7 @@ struct Device : nv::Gpu {
     uint8_t sifc_order = 0; // SIFC bitmap byte order in a data word, measured by accel_init (0: unusable)
     Accel* accel = nullptr; // 3D context (accel3d.cc), nullptr without 3D
     Staging stage;
+    EngTrace trace;
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
@@ -174,7 +192,8 @@ void accel3d_hook_scanout(Device& d); // after nv::disp_hook: flips wait for res
 // Push buffer writer: NV50 method headers (subchannel 13:15, method 2:12, count 18:28; 0x40000000 non-incr).
 class Pb {
 public:
-    Pb(Device& d, uint32_t words) : d_(d), p_(push_reserve(d, words)), end_(p_ ? p_ + words : nullptr) {}
+    Pb(Device& d, uint32_t words, const char* fn = __builtin_FUNCTION())
+        : d_(d), p_(push_reserve(d, words)), end_(p_ ? p_ + words : nullptr), fn_(fn) {}
     ~Pb() {
         if (p_ && !over_) push_commit(d_, p_);
     }
@@ -192,12 +211,45 @@ public:
     template <class... V> void mthd(uint32_t subc, uint32_t m, V... v) {
         hdr(subc, m, sizeof...(v));
         (word(static_cast<uint32_t>(v)), ...);
+        if (subc == 4 || subc == 5) { // SUBC_2D, SUBC_M2MF
+            uint32_t at = m;
+            ((trace(subc, at, static_cast<uint32_t>(v)), at += 4), ...);
+        }
     }
 
 private:
+    void trace(uint32_t subc, uint32_t m, uint32_t v) {
+        EngTrace& t = d_.trace;
+        auto hi_lo = [](const uint32_t* s, uint32_t h, uint32_t l) { return uint64_t{s[h / 4] & 0xff} << 32 | s[l / 4]; };
+        EngTrace::Op op{fn_, 0, 0, 0, 0, d_.chan.seq + 1, EngTrace::kBlit};
+        if (subc == 4) {
+            if (m / 4 >= EngTrace::k2dWords) return;
+            uint32_t* s = t.s2d;
+            s[m / 4] = v;
+            if (m != 0x08dc && m != 0x060c && m != 0x085c) return; // BLIT_SRC_Y_INT, FILL rect end, SIFC_DST_Y_INT
+            op.kind = m == 0x08dc ? EngTrace::kBlit : m == 0x060c ? EngTrace::kFill : EngTrace::kSifc;
+            op.dst = hi_lo(s, 0x220, 0x224), op.src = op.kind == EngTrace::kBlit ? hi_lo(s, 0x250, 0x254) : 0;
+            op.size = op.kind == EngTrace::kBlit ? uint64_t{s[0x8b8 / 4]} << 32 | s[0x8bc / 4]
+                      : op.kind == EngTrace::kSifc ? uint64_t{s[0x838 / 4]} << 32 | s[0x83c / 4]
+                                                   : uint64_t{s[0x608 / 4] - s[0x600 / 4]} << 32 | (s[0x60c / 4] - s[0x604 / 4]);
+            op.fmt = (s[0x200 / 4] & 0xff) | (s[0x204 / 4] & 1) << 8 | (s[0x230 / 4] & 0xff) << 16 | (s[0x234 / 4] & 1) << 24;
+        } else {
+            if (m / 4 >= EngTrace::kM2mfWords) return;
+            uint32_t* s = t.sm2mf;
+            s[m / 4] = v;
+            if (m != 0x0328) return; // BUFFER_NOTIFY ends a copy
+            op.kind = EngTrace::kM2mfCopy;
+            op.dst = hi_lo(s, 0x23c, 0x310), op.src = hi_lo(s, 0x238, 0x30c);
+            op.size = uint64_t{s[0x31c / 4]} << 32 | s[0x320 / 4];
+            op.fmt = (s[0x21c / 4] & 1) << 8 | (s[0x200 / 4] & 1) << 24;
+        }
+        t.ops[t.count++ % EngTrace::kOps] = op;
+    }
+
     Device& d_;
     volatile uint32_t* p_;
     volatile uint32_t* end_;
+    const char* fn_;
     bool over_ = false;
 };
 

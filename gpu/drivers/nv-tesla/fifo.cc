@@ -318,6 +318,20 @@ void log_entry_words(Device& d, uint64_t va, uint64_t words, uint64_t dget) {
     if (words > kDumpWords) d.log("fifo:  entry truncated at ", kDumpWords, " words");
 }
 
+// The last 2D and M2MF operations, oldest first; the VA window gives the storage kind (kVmZetaBase zeta,
+// kVmColorBase block-linear colour, kVmSysBase system memory, kVmBase linear VRAM).
+void log_engine_ops(Device& d) {
+    static constexpr const char* kKind[] = {"fifo: blit ", "fifo: fill ", "fifo: sifc ", "fifo: m2mf "};
+    const EngTrace& t = d.trace;
+    for (uint32_t i = t.count > EngTrace::kOps ? t.count - EngTrace::kOps : 0; i < t.count; ++i) {
+        const EngTrace::Op& o = t.ops[i % EngTrace::kOps];
+        d.log(kKind[o.kind], o.seq);
+        d.log("fifo:  fn ", ~0ull, o.fn);
+        d.log("fifo:  dst ", o.dst, " src ", o.src);
+        d.log("fifo:  size ", o.size, " formats ", o.fmt);
+    }
+}
+
 // Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer, and of the push ring entries before
 // it; entries outside the ring are data (index buffers, push_data). Then a pending VM fault (nv50_fb_intr).
 void log_stuck_entry(Device& d) {
@@ -350,6 +364,7 @@ void log_stuck_entry(Device& d) {
         for (uint32_t k = n > kKeep ? n - kKeep : 0; k < n; ++k)
             d.log("fifo:  header ", hdr[k % kKeep], " data ", val[k % kKeep]);
     }
+    log_engine_ops(d);
     const uint32_t vm = m.rd(0x100c90);
     if (!(vm & 0x80000000u)) return;
     for (uint32_t i = 0; i < 6; ++i) {
