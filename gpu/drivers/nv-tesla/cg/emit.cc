@@ -9,17 +9,23 @@ namespace fb::nvt {
 namespace cg {
 
 const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, Vec<G80Reloc>& relocs, uint32_t& insns) {
+    // Moves the allocator turned into register identities are dropped
+    auto reg_of = [&](const Ref& r) { return r.v == kNoV ? 2u * g80::kRZ : 2u * (phys[r.v] + r.sub) + (r.half ? r.half - 1u : 0); };
+    auto dropped = [&](const LInst& in) {
+        return in.kind == Kind::kNormal && in.bits == g80::mov(0, 0) && !in.slot[0].half && !in.slot[1].half &&
+               reg_of(in.slot[0]) == reg_of(in.slot[1]);
+    };
     Vec<uint32_t> addr;
     if (!addr.resize(L.labels)) return "out of memory";
     uint32_t pc = 0;
     for (const LInst& in : L.code) {
         if (in.kind == Kind::kLabel) addr[in.target] = pc;
-        else pc += 8;
+        else if (!dropped(in)) pc += 8;
     }
     if (pc > 0x1000000) return "program exceeds the 16 MiB code space";
     insns = pc / 8;
     for (const LInst& in : L.code) {
-        if (in.kind == Kind::kLabel) continue;
+        if (in.kind == Kind::kLabel || dropped(in)) continue;
         Insn w = in.bits;
         for (unsigned s = 0; s < kSlots; ++s) {
             const Ref r = in.slot[s];
