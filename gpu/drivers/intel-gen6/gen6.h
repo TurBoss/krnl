@@ -149,8 +149,12 @@ inline bool request_flush(Engine&) { return true; }
 inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); } // covers everything submitted
 
 // rcs.cc
-void pipe_control(Engine& e, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
 inline constexpr uint32_t kPipeControlDwords = 4;
+struct PipeControl {
+    uint32_t dw[kPipeControlDwords];
+};
+PipeControl pipe_control_words(const Device& d, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
+void pipe_control(Engine& e, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
 bool rcs_init(Device& d);
 
 // blt.cc

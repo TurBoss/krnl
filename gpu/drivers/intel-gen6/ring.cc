@@ -16,7 +16,7 @@ constexpr uint32_t kGap = 128;            // between tail and head
 constexpr uint32_t kHangUs = 2000000;
 constexpr uint32_t kFenceRepeats = 32;    // Gen7 may announce a flush before its write landed (GEN7_XCS_WA)
 constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 1;
-constexpr uint32_t kInvalidateDwords = 2 * kPipeControlDwords;
+constexpr uint32_t kInvalidateDwords = 3 * kPipeControlDwords;
 
 uint32_t rd(const Engine& e, uint32_t r) { return e.d->rd(e.base + r); }
 void wr(const Engine& e, uint32_t r, uint32_t v) { e.d->wr(e.base + r, v); }
@@ -82,10 +82,16 @@ bool recover(Engine& e) {
     return false;
 }
 
+// Sandy Bridge: ahead of flushes a stall and then a write (gen6_emit_post_sync_nonzero_flush)
+void emit_before_flush(Engine& e) {
+    pipe_control(e, reg::kPcCsStall | reg::kPcScoreboardStall);
+    if (e.d->snb()) pipe_control(e, reg::kPcWrite | reg::kPcGtt, static_cast<uint32_t>(e.hws.gtt) + kHwsScratch);
+}
+
 // Nothing the caches hold from before may be used. The stall before it ends earlier work (gen7_emit_flush_rcs).
 void emit_invalidate(Engine& e) {
     const auto scratch = static_cast<uint32_t>(e.hws.gtt) + kHwsScratch;
-    pipe_control(e, reg::kPcCsStall | reg::kPcScoreboardStall);
+    emit_before_flush(e);
     pipe_control(e, reg::kPcCsStall | reg::kPcTlbInvalidate | reg::kPcInvalidate | reg::kPcMediaClear | reg::kPcWrite | reg::kPcGtt, scratch);
     e.stale_tlb = false;
 }
@@ -93,6 +99,7 @@ void emit_invalidate(Engine& e) {
 void emit_fence(Engine& e) {
     ++e.seqno;
     if (e.render) {
+        if (e.d->snb()) emit_before_flush(e);
         pipe_control(e, reg::kPcCsStall | reg::kPcFlush | reg::kPcWrite | reg::kPcGtt, static_cast<uint32_t>(e.hws.gtt) + kHwsSeqno, e.seqno);
         return;
     }
