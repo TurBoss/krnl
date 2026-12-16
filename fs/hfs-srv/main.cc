@@ -4,6 +4,7 @@
 
 #include "abi/endian.h"
 #include "abi/ring.h"
+#include "common/open_files.h"
 #include "common/ring_client.h"
 
 // Read-only HFS+ / HFSX (Mac OS Extended) filesystem server mounted at /hfs.
@@ -13,8 +14,6 @@
 
 namespace {
 
-constexpr size_t   kMaxOpenFids   = 16;
-constexpr size_t   kMaxClients    = 16;
 constexpr uint32_t kHfsRootCnid   = 2u;
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
@@ -293,33 +292,15 @@ struct OpenFid {
     bool    is_ctl = false;
     HfsNode node{};
 };
-OpenFid g_fids[kMaxOpenFids]{};
-
-struct ClientChain {
-    uint32_t client_id = 0;
-    uint32_t fid = 0;
-    int32_t  err = 0;
-};
-ClientChain g_chains[kMaxClients]{};
-
-ClientChain& get_chain(uint32_t cid) {
-    for (size_t i = 0; i < kMaxClients; ++i) {
-        if (g_chains[i].client_id == cid) return g_chains[i];
-    }
-    for (size_t i = 0; i < kMaxClients; ++i) {
-        if (g_chains[i].client_id == 0) {
-            g_chains[i] = ClientChain{cid, 0, 0};
-            return g_chains[i];
-        }
-    }
-    return g_chains[0];
-}
+usr::OpenFiles<OpenFid> g_fids;
+usr::ClientChains g_chains;
 
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
     const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 10));
     if (sid > 0) {
@@ -362,7 +343,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const bool is_link = (msg.reserved & abi::kIpcFlagLink) != 0u;
         const bool use_last = (msg.reserved & abi::kIpcFlagLastFid) != 0u;
-        ClientChain& ch = get_chain(msg.client_id);
+        usr::ClientChain none{};
+        usr::ClientChain* known = g_chains.get(msg.client_id);
+        usr::ClientChain& ch = known ? *known : none;
         uint32_t fid = use_last ? ch.fid : msg.fid;
         int32_t rc = abi::kErrOk;
 
@@ -380,22 +363,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 slen -= 4;
             }
             while (slen > 0 && sub[0] == '/') { ++sub; --slen; }
-            uint32_t slot = 0;
-            for (uint32_t i = 1; i < kMaxOpenFids; ++i) {
-                if (!g_fids[i].used) { slot = i; break; }
-            }
-            if (slot == 0) {
+            const int32_t slot = g_fids.free_slot();
+            if (slot < 0) {
                 rc = abi::kErrNoMem;
             } else if (slen == 4 && sub[0] == '.' && sub[1] == 'c' && sub[2] == 't' && sub[3] == 'l') {
                 g_fids[slot] = OpenFid{true, true, HfsNode{}};
-                rc = static_cast<int32_t>(slot);
+                rc = slot + 1;
             } else if (!g_hfs.mounted) {
                 rc = abi::kErrNoEnt;
             } else {
                 HfsNode node{};
                 if (resolve_path(ring, sub, slen, &node)) {
                     g_fids[slot] = OpenFid{true, false, node};
-                    rc = static_cast<int32_t>(slot);
+                    rc = slot + 1;
                 } else {
                     rc = abi::kErrNoEnt;
                 }
@@ -406,7 +386,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 else { ch.fid = 0; ch.err = rc; }
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (fid == 0 || fid >= kMaxOpenFids || !g_fids[fid].used) {
+            if (!g_fids.open(fid)) {
                 rc = abi::kErrBadFd;
             } else if (msg.shm_id == 0 || msg.len == 0 || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
                 rc = abi::kErrInval;
@@ -414,7 +394,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 char* dst = map_client_shm(ring, msg.shm_id);
                 if (!dst) {
                     rc = abi::kErrInval;
-                } else if (g_fids[fid].is_ctl) {
+                } else if (g_fids[fid - 1].is_ctl) {
                     char info[96]{};
                     size_t p = usr::append_str(info, 0, "hfs+ bsz=");
                     p = usr::append_uint(info, p, g_hfs.block_size);
@@ -425,16 +405,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (n > msg.len) n = msg.len;
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = info[msg.file_offset + i];
                     rc = static_cast<int32_t>(n);
-                } else if (g_fids[fid].node.is_dir) {
+                } else if (g_fids[fid - 1].node.is_dir) {
                     static char dbuf[2048];
-                    const size_t dlen = list_dir(ring, g_fids[fid].node.cnid, dbuf, sizeof(dbuf));
+                    const size_t dlen = list_dir(ring, g_fids[fid - 1].node.cnid, dbuf, sizeof(dbuf));
                     size_t n = (msg.file_offset < dlen) ? (dlen - msg.file_offset) : 0u;
                     if (n > msg.len) n = msg.len;
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = dbuf[msg.file_offset + i];
                     rc = static_cast<int32_t>(n);
                 } else {
                     size_t got = 0;
-                    if (read_fork_bytes(ring, g_fids[fid].node.extents, g_fids[fid].node.size,
+                    if (read_fork_bytes(ring, g_fids[fid - 1].node.extents, g_fids[fid - 1].node.size,
                                         msg.file_offset, reinterpret_cast<uint8_t*>(dst + msg.shm_offset),
                                         msg.len, &got)) {
                         rc = static_cast<int32_t>(got);
@@ -444,13 +424,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            if (fid == 0 || fid >= kMaxOpenFids || !g_fids[fid].used) {
+            if (!g_fids.open(fid)) {
                 rc = abi::kErrBadFd;
             } else {
-                rc = static_cast<int32_t>(g_fids[fid].node.size);
+                rc = static_cast<int32_t>(g_fids[fid - 1].node.size);
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-            if (fid > 0 && fid < kMaxOpenFids) g_fids[fid].used = false;
+            g_fids.close(fid);
             if (!is_link) { ch.fid = 0; ch.err = 0; }
             rc = abi::kErrOk;
         } else {

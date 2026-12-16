@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/open_files.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
 #include "abi/pci.h"
@@ -489,39 +490,15 @@ struct OpenFid {
     uint32_t p9_fid;
 };
 
-struct ClientChain {
-    bool active;
-    uint32_t client_id;
-    uint32_t fid;
-    int32_t err;
-};
-
-constexpr size_t kMaxFids = 16;
-constexpr size_t kMaxChains = 16;
-OpenFid g_fids[kMaxFids];
-ClientChain g_chains[kMaxChains];
-
-ClientChain* get_client_chain(uint32_t client_id, bool create) {
-    ClientChain* free_slot = nullptr;
-    for (size_t i = 0; i < kMaxChains; ++i) {
-        if (g_chains[i].active && g_chains[i].client_id == client_id) return &g_chains[i];
-        if (!g_chains[i].active && !free_slot) free_slot = &g_chains[i];
-    }
-    if (create && free_slot) {
-        free_slot->active = true;
-        free_slot->client_id = client_id;
-        free_slot->fid = 0;
-        free_slot->err = 0;
-        return free_slot;
-    }
-    return nullptr;
-}
+usr::OpenFiles<OpenFid> g_fids;
+usr::ClientChains g_chains;
 
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
     static VirtioP9Dev dev{};
     dev.probe_and_init(ring);
@@ -543,16 +520,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const uint32_t op = msg.op;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
-        ClientChain* ch = (is_linked || use_last_fid) ? get_client_chain(msg.client_id, true) : nullptr;
+        usr::ClientChain* ch = (is_linked || use_last_fid) ? g_chains.get(msg.client_id) : nullptr;
         if (use_last_fid) msg.fid = ch ? ch->fid : 0u;
 
         if (!dev.ready) {
             reply_status = abi::kErrNoEnt;
         } else if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
-                ch->fid > 0 && ch->fid <= kMaxFids) {
+                g_fids.open(ch->fid)) {
                 dev.p9_clunk(g_fids[ch->fid - 1].p9_fid);
-                g_fids[ch->fid - 1].used = false;
+                g_fids.close(ch->fid);
                 ch->fid = 0;
             }
             reply_status = ch->err;
@@ -564,10 +541,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             const char* pdata = pv.data();
             const size_t rlen = pv.len();
-            int32_t slot = -1;
-            for (size_t i = 0; i < kMaxFids; ++i) {
-                if (!g_fids[i].used) { slot = static_cast<int32_t>(i); break; }
-            }
+            const int32_t slot = g_fids.free_slot();
             if (slot < 0) {
                 reply_status = abi::kErrNoMem;
             } else {
@@ -611,7 +585,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
-            if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
+            if (!g_fids.open(fid)) {
                 reply_status = abi::kErrBadFd;
             } else {
                 char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
@@ -641,7 +615,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             const uint32_t fid = msg.fid;
-            if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
+            if (!g_fids.open(fid)) {
                 reply_status = abi::kErrBadFd;
             } else {
                 const char* src = msg.data;
@@ -658,9 +632,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
-            if (fid > 0 && fid <= kMaxFids && g_fids[fid - 1].used) {
+            if (g_fids.open(fid)) {
                 dev.p9_clunk(g_fids[fid - 1].p9_fid);
-                g_fids[fid - 1].used = false;
+                g_fids.close(fid);
             }
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
@@ -756,7 +730,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
         if (ch && !is_linked) {
-            ch->active = false;
             ch->fid = 0;
             ch->err = 0;
         }
