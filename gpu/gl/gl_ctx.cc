@@ -4050,7 +4050,7 @@ void glFogfv(GLenum pname, const GLfloat* params) {
 
 void glActiveTexture(GLenum texture) {
     if (gl_compile([=] { glActiveTexture(texture); })) return;
-    if (texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + kMaxTexUnits) { set_err(GL_INVALID_ENUM); return; }
+    if (texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + tex_unit_limit()) { set_err(GL_INVALID_ENUM); return; }
     flush_tris();
     ctx().active_tex_unit = texture - GL_TEXTURE0;
 }
@@ -4230,7 +4230,7 @@ void glTexEnvi(GLenum target, GLenum pname, GLint param) {
     } else if ((pname >= GL_SOURCE0_RGB && pname <= GL_SOURCE2_RGB) ||
                (pname >= GL_SOURCE0_ALPHA && pname <= GL_SOURCE2_ALPHA)) {
         dst = pname <= GL_SOURCE2_RGB ? &tu.src_rgb[pname - GL_SOURCE0_RGB] : &tu.src_alpha[pname - GL_SOURCE0_ALPHA];
-        ok = e == GL_TEXTURE || (e >= GL_TEXTURE0 && e < GL_TEXTURE0 + kMaxTexUnits) || e == GL_CONSTANT ||
+        ok = e == GL_TEXTURE || (e >= GL_TEXTURE0 && e < GL_TEXTURE0 + tex_unit_limit()) || e == GL_CONSTANT ||
              e == GL_PRIMARY_COLOR || e == GL_PREVIOUS;
     } else if (pname >= GL_OPERAND0_RGB && pname <= GL_OPERAND2_RGB) {
         dst = &tu.op_rgb[pname - GL_OPERAND0_RGB], ok = alpha_op || e == GL_SRC_COLOR || e == GL_ONE_MINUS_SRC_COLOR;

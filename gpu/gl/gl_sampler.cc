@@ -23,12 +23,6 @@ GlSampler* find_sampler(GLuint name) {
     return name && name <= g.samplers.count && g.samplers[name - 1u].allocated ? &g.samplers[name - 1u] : nullptr;
 }
 
-uint32_t sampler_units() {
-    GLint n = 0;
-    glsl_get_integer(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &n);
-    return static_cast<uint32_t>(n) < kMaxTexUnits ? static_cast<uint32_t>(n) : kMaxTexUnits;
-}
-
 // Number of values of a sampler parameter, 0 for other names
 uint32_t sampler_values(GLenum pname) {
     float v[4];
@@ -243,7 +237,7 @@ GLboolean glIsSampler(GLuint sampler) {
 void glBindSampler(GLuint unit, GLuint sampler) {
     if (gl_compile([=] { glBindSampler(unit, sampler); })) return;
     if (begin_reject()) return;
-    if (unit >= sampler_units()) return set_err(GL_INVALID_VALUE);
+    if (unit >= image_units()) return set_err(GL_INVALID_VALUE);
     if (sampler && !find_sampler(sampler)) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     state_changed(kSgTexObj);

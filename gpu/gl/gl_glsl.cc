@@ -1430,7 +1430,7 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, GLenum 
     const auto* iv = static_cast<const int32_t*>(vals);
     if (samp) {
         for (uint32_t k = 0; k < cnt; ++k)
-            if (iv[k] < 0 || static_cast<uint32_t>(iv[k]) >= kMaxTexUnits) return set_err(GL_INVALID_VALUE);
+            if (iv[k] < 0 || static_cast<uint32_t>(iv[k]) >= image_units()) return set_err(GL_INVALID_VALUE);
         for (uint32_t k = 0; k < cnt; ++k)
             if (u->sampler + elem + k < p->units.size()) p->units[u->sampler + elem + k] = static_cast<uint8_t>(iv[k]);
         state_changed(kSgTex);
@@ -5412,6 +5412,8 @@ bool glsl_clear(GLbitfield mask, bool force) {
     }
     return true;
 }
+
+uint32_t image_units() { return S() ? S()->opt.max_combined_texture_units : 0u; }
 
 bool glsl_get_integer(GLenum pname, GLint* params) {
     GlContext& g = ctx();

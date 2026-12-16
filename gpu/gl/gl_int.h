@@ -84,7 +84,7 @@ using gpu::core::util::ScreenTri;
 constexpr size_t kMatrixStackDepth = 32;
 // ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
 constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
-constexpr size_t kMaxTexUnits      = 48; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
+constexpr size_t kMaxTexUnits      = 48; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
@@ -1601,6 +1601,9 @@ uint8_t tex_copy_base(GLenum base);
 void glsl_vertex_attrib(GLuint index);
 void read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels);
 bool glsl_get_integer(GLenum pname, GLint* params);
+uint32_t image_units(); // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS of the device
+// Units glActiveTexture selects: images or coordinate sets (GL 2.1 section 2.7)
+inline uint32_t tex_unit_limit() { return image_units() > kMaxTexCoords ? image_units() : static_cast<uint32_t>(kMaxTexCoords); }
 // Pixel unpacking (gl_pixels.cc)
 bool px_valid(GLenum format, GLenum type);
 GLenum px_error(GLenum format, GLenum type);
