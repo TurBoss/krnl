@@ -185,9 +185,9 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         if (table == kNativeGpuDrivers && vend == abi::kPciVendAti && abi::pci_is_amd_gcn(did)) {
             if (FbDev* d = map_and_probe(ring, ln, probe_amd_gcn_pci)) return d;
         }
-        if (table == kNativeGpuDrivers && vend == abi::kPciVendNvidia && ll >= 24 && ln[18] == 'c' && ln[21] == '=' &&
-            parse_hex_n(ln + 22, 2) == abi::kPciClassDisplay) {
-            if (FbDev* d = map_and_probe(ring, ln, probe_nv_pci)) return d;
+        const bool display = ll >= 24 && ln[18] == 'c' && ln[21] == '=' && parse_hex_n(ln + 22, 2) == abi::kPciClassDisplay;
+        if (table == kNativeGpuDrivers && display && (vend == abi::kPciVendNvidia || vend == abi::kPciVendIntel)) {
+            if (FbDev* d = map_and_probe(ring, ln, vend == abi::kPciVendNvidia ? probe_nv_pci : probe_intel_gen6_pci)) return d;
         }
     }
     return nullptr;

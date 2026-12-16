@@ -1,0 +1,55 @@
+// Intel Gen6 to Gen7.5 registers and commands (Linux i915: gt/intel_engine_regs.h, gt/intel_gt_regs.h, display/)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stdint.h>
+
+namespace fb::gen6::reg {
+
+// PCI configuration space
+inline constexpr uint32_t kCfgGmch = 0x50, kCfgBdsm = 0x5c;
+
+// Forcewake, GT reset, clocks
+inline constexpr uint32_t kEcobus = 0xa180, kForcewakeMt = 0xa188, kForcewake = 0xa18c;
+inline constexpr uint32_t kForcewakeAckMt = 0x130040, kForcewakeAckHsw = 0x130044, kForcewakeAck = 0x130090;
+inline constexpr uint32_t kGtThreadStatus = 0x13805c, kGtFifoCtl = 0x120008;
+inline constexpr uint32_t kGdrst = 0x941c, kGfxFlushCntl = 0x101008, kStolenReserved = 0x1082c0;
+inline constexpr uint32_t kRpnSwReq = 0xa008, kRpDownTimeout = 0xa010, kRpIntLimits = 0xa014, kRpControl = 0xa024;
+inline constexpr uint32_t kRpIdleHyst = 0xa070, kRcControl = 0xa090, kRpStat = 0xa01c, kRpStateCap = 0x145998;
+
+// Engines, relative to the ring base
+inline constexpr uint32_t kRcsBase = 0x2000, kBcsBase = 0x22000;
+inline constexpr uint32_t kRingTail = 0x30, kRingHead = 0x34, kRingStart = 0x38, kRingCtl = 0x3c;
+inline constexpr uint32_t kIpeir = 0x64, kIpehr = 0x68, kInstdone = 0x6c, kActhd = 0x74, kHwstam = 0x98, kMiMode = 0x9c;
+inline constexpr uint32_t kImr = 0xa8, kEir = 0xb0, kInstpm = 0xc0;
+inline constexpr uint32_t kHwsPgaGen6 = 0x2080, kRcsHwsPgaGen7 = 0x4080, kBcsHwsPgaGen7 = 0x4280;
+inline constexpr uint32_t kRingValid = 1, kHeadAddr = 0x1ffffc, kStopRing = 1u << 8, kModeIdle = 1u << 9;
+inline constexpr uint32_t kSyncFlush = 1u << 5, kTlbInvalidate = 1u << 9;
+
+// Command streamer and blitter commands
+inline constexpr uint32_t kMiNoop = 0, kMiStoreDwordIndex = 0x21u << 23 | 1, kMiFlushDw = 0x26u << 23 | 1;
+inline constexpr uint32_t kFlushInvalidateTlb = 1u << 18, kFlushStoreDw = 1u << 14, kFlushStoreIndex = 1u << 21, kFlushUseGtt = 1u << 2;
+inline constexpr uint32_t kBltRgba = 3u << 20;
+inline constexpr uint32_t kXyColorBlt = 2u << 29 | 0x50u << 22 | 4, kXySrcCopyBlt = 2u << 29 | 0x53u << 22 | 6;
+inline constexpr uint32_t kXyMonoSrcCopyImm = 2u << 29 | 0x71u << 22 | 5;
+inline constexpr uint32_t kRopSrcCopy = 0xccu << 16, kRopColorCopy = 0xf0u << 16;
+
+// Display pipes, 0x1000 apart
+inline constexpr uint32_t kPipeStride = 0x1000;
+inline constexpr uint32_t kPipeSrc = 0x6001c, kDdiFuncCtl = 0x60400, kDdiFuncCtlEdp = 0x6f400;
+inline constexpr uint32_t kHtotal = 0x60000, kVtotal = 0x6000c, kTransEdp = 0xf000;
+inline constexpr uint32_t kLinkM1 = 0x60040, kLinkN1 = 0x60044, kPortClkSelA = 0x46100;
+inline constexpr uint32_t kDspCntr = 0x70180, kDspStride = 0x70188, kDspSurf = 0x7019c, kDspOffset = 0x701a4, kDspSurfLive = 0x701ac;
+inline constexpr uint32_t kFrameCount = 0x70040;
+inline constexpr uint32_t kDspEnable = 1u << 31, kDspGamma = 1u << 30, kDspCsc = 1u << 24, kDspTiled = 1u << 10;
+inline constexpr uint32_t kCurCntr = 0x70080, kCurBase = 0x70084, kCurPos = 0x70088, kCurFbc = 0x700a0;
+inline constexpr uint32_t kCurMode64Argb = 0x27, kCurGamma = 1u << 26, kCurCsc = 1u << 24;
+inline constexpr uint32_t kWm0A = 0x45100, kWm0B = 0x45104, kWm0C = 0x45200, kWmLp1 = 0x45108, kWmLpEnable = 1u << 31;
+inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfStride = 0x800;
+inline constexpr uint32_t kPfEnable = 1u << 31, kPfMedium = 1u << 23;
+inline constexpr uint32_t kIpsCtl = 0x43408, kIpsEnable = 1u << 31;
+inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404;
+
+} // namespace fb::gen6::reg

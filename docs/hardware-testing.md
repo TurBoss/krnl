@@ -127,6 +127,17 @@ make ARCH=x86_64 INTERACTIVE=1 deploy-nfs
 The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs every register it changes
 (`DESIGN.md`). An `INTERACTIVE=1` build starts neither `gpu-srv` nor `nfs-srv`: use `svc start`.
 
+### The Surface Pro 3
+
+| | |
+|---|---|
+| CPU | Core i7-4650U, 2 cores with 4 threads |
+| Devices | HD 5000 (`8086:0a26`) with a 2160x1440 panel, xHCI `8086:9c31`, AHCI |
+| Network | USB Ethernet adapter, served by `net-srv` |
+| Access | `rshd` on TCP port 2323. There is no serial port: a locked up machine needs its power button |
+
+`docs/intel-gen6.md` shows how to replace `gpu-srv` without a reboot.
+
 ## 4. Console limitations
 
 - The serial console takes pasted input at the full 115200 baud (tested with 15 lines of 100
