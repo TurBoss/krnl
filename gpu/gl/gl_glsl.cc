@@ -4524,6 +4524,46 @@ bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
     return true;
 }
 
+// Levels of the complete mip chain
+uint32_t chain_levels(const GlTexture& t) {
+    if (t.storage_levels) return t.storage_levels;
+    uint32_t n = 1;
+    while (!t.samples && t.target != GL_TEXTURE_RECTANGLE &&
+           ((t.pipe_w >> n) || (t.pipe_h >> n) || (t.target == GL_TEXTURE_3D && (t.pipe_d >> n)))) ++n;
+    return n;
+}
+
+// Storage of level 0 alone is enough while nothing asks for mipmaps, like Mesa's guess in st_AllocTextureImageBuffer
+bool one_level_enough(const GlTexture& t, abi::PipeFmt fmt) {
+    if ((t.min_filter != GL_NEAREST && t.min_filter != GL_LINEAR) || t.auto_mips || t.storage_levels || gpu::bc::block_bytes(fmt)) return false;
+    for (const TexImage& ti : S()->tex_images)
+        if (ti.serial == t.serial && ti.level) return false;
+    const DynArray<GlCompImage>& c = ctx().comp_images;
+    for (size_t i = 0; i < c.count; ++i)
+        if (c[i].serial == t.serial) return false;
+    return true;
+}
+
+// Replaces single-level storage by the whole chain once another level is needed
+void tex_pipe_grow(GlTexture& t) {
+    const uint32_t levels = chain_levels(t);
+    if (!t.pipe_handle || t.pipe_levels >= levels) return;
+    state_changed(kSgTexObj);
+    flush_tris();
+    abi::DrmReq r{};
+    r.flags = abi::kGemFlagTexture;
+    r.width = t.pipe_w, r.height = t.pipe_h, r.depth = t.pipe_d, r.levels = levels;
+    r.fmt = static_cast<uint32_t>(t.pipe_fmt), r.target = static_cast<uint32_t>(pipe_target(t.target));
+    const uint32_t h = gem_create(r);
+    if (!h) return set_err(GL_OUT_OF_MEMORY);
+    const int32_t rc[4] = {0, 0, static_cast<int32_t>(t.pipe_w), static_cast<int32_t>(t.pipe_h)};
+    const uint32_t clip[4] = {0u, 0u, t.pipe_w, t.pipe_h};
+    const uint32_t mask = fmt_is_ds(t.pipe_fmt) ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
+    for (uint32_t z = 0; z < t.pipe_d; ++z) glsl_blit(h, 0u, t.pipe_handle, 0u, rc, rc, clip, mask, false, z, z);
+    gem_close(t.pipe_handle);
+    t.pipe_handle = h, t.pipe_levels = levels;
+}
+
 // Moves the defined levels of the pipe texture into separate images and frees it
 void tex_pipe_evict(GlTexture& t) {
     state_changed(kSgTexObj);
@@ -4578,7 +4618,7 @@ bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     if (t.max_level < static_cast<int32_t>(base)) return false;
     // q: the smaller of the chain's last level and GL_TEXTURE_MAX_LEVEL; defined levels match the base size
-    const uint32_t top = t.pipe_levels ? t.pipe_levels - 1u : 0u;
+    const uint32_t top = chain_levels(t) - 1u;
     const uint32_t q = static_cast<int32_t>(top) < t.max_level ? top : static_cast<uint32_t>(t.max_level);
     for (uint32_t l = base; l <= q; ++l)
         if (l >= 32u || !(t.pipe_defined >> l & 1u)) return false;
@@ -4615,6 +4655,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         const bool mips = t.target != GL_TEXTURE_RECTANGLE;
         while (mips && ((w >> levels) || (h >> levels) || (is3d && (dd >> levels)))) ++levels;
         if (t.storage_levels) levels = t.storage_levels;
+        else if (one_level_enough(t, fmt)) levels = 1;
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
         if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
         if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
@@ -4644,8 +4685,9 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     if (level > 0) {
         const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
         const uint32_t ld = tex_slices(t, t.depth, level);
-        const bool fits = t.pipe_handle && level < t.pipe_levels && w == lw && h == lh && (!sliced || d == ld) &&
-                          !gpu::bc::block_bytes(t.pipe_fmt);
+        const bool same = w == lw && h == lh && (!sliced || d == ld);
+        if (define && same && level < chain_levels(t)) tex_pipe_grow(t), dst = t.pipe_handle;
+        const bool fits = t.pipe_handle && level < t.pipe_levels && same && !gpu::bc::block_bytes(t.pipe_fmt);
         if (define && fits) {
             tex_image_drop(t.serial, level, face);
             tex_mark_defined(t, face, level);
@@ -5168,6 +5210,7 @@ void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uin
 // Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).
 void glsl_tex_gen_mips(GlTexture& t) {
     state_changed(kSgTexObj);
+    if (t.max_level != 0) tex_pipe_grow(t);
     // The colour blit reduces 1D and 2D colour images, each cube map face and array layer
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
