@@ -1997,6 +1997,71 @@ extern "C" int main(int argc, char** argv) {
             check("multisample_textures", ok);
             glDeleteFramebuffers(1, &fb), glDeleteTextures(2, tex), glDeleteShader(fs), glDeleteProgram(p);
         }
+        if (ext && strstr(ext, "GL_ARB_texture_float")) { // more texels than the GL reads at once
+            constexpr int w = 1500, h = 800;
+            auto* in = static_cast<float*>(malloc(w * h * 16));
+            auto* out = static_cast<float*>(calloc(w * h, 16));
+            bool ok = in && out;
+            for (int i = 0; ok && i < w * h * 4; ++i) in[i] = static_cast<float>((i * 7) % 65521);
+            GLuint tex = 0;
+            glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+            if (ok) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, w, h, 0, GL_RGBA, GL_FLOAT, in);
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, out);
+                ok = !memcmp(in, out, w * h * 16) && glGetError() == GL_NO_ERROR;
+            }
+            check("tex_image_bands", ok);
+            glDeleteTextures(1, &tex), free(in), free(out);
+        }
+        if (ext && strstr(ext, "GL_ARB_framebuffer_object")) { // scaled blits: the part inside the scissor and the window is that of the whole blit
+            uint32_t px[16 * 16];
+            for (int i = 0; i < 256; ++i) px[i] = 0xff000000u | (i * 0x35a7c1u & 0xffffffu);
+            GLuint tex = 0, fb = 0;
+            glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            glGenFramebuffers(1, &fb), glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            bool ok = glGetError() == GL_NO_ERROR;
+            for (int k = 0; k < 4; ++k) {
+                const GLenum filter = k & 1 ? GL_LINEAR : GL_NEAREST;
+                const int sx0 = k & 2 ? 16 : 0, sx1 = 16 - sx0; // mirrored
+                static uint8_t whole[90 * 90 * 4], part[90 * 90 * 4];
+                glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT);
+                glBlitFramebuffer(sx0, 0, sx1, 16, 40, 40, 130, 130, GL_COLOR_BUFFER_BIT, filter);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                glReadPixels(40, 40, 90, 90, GL_RGBA, GL_UNSIGNED_BYTE, whole);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+                glEnable(GL_SCISSOR_TEST), glScissor(53, 61, 47, 38);
+                glBlitFramebuffer(sx0, 0, sx1, 16, 40, 40, 130, 130, GL_COLOR_BUFFER_BIT, filter);
+                glDisable(GL_SCISSOR_TEST);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                glReadPixels(40, 40, 90, 90, GL_RGBA, GL_UNSIGNED_BYTE, part);
+                int bad = 0;
+                for (int y = 0; y < 90; ++y)
+                    for (int x = 0; x < 90; ++x)
+                        for (int c = 0; c < 3; ++c) {
+                            const bool in = x >= 13 && x < 60 && y >= 21 && y < 59;
+                            const int i = (y * 90 + x) * 4 + c;
+                            bad += iabs_val(part[i] - (in ? whole[i] : 0)) > (filter == GL_LINEAR ? 4 : 0);
+                        }
+                // off the window to the left and below: pixel (0, 0) is pixel (40, 40) of the whole
+                glClear(GL_COLOR_BUFFER_BIT);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+                glBlitFramebuffer(sx0, 0, sx1, 16, -40, -40, 50, 50, GL_COLOR_BUFFER_BIT, filter);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                glReadPixels(0, 0, 50, 50, GL_RGBA, GL_UNSIGNED_BYTE, part);
+                for (int y = 0; y < 50; ++y)
+                    for (int x = 0; x < 50; ++x)
+                        for (int c = 0; c < 3; ++c)
+                            bad += iabs_val(part[(y * 50 + x) * 4 + c] - whole[((y + 40) * 90 + x + 40) * 4 + c]) > (filter == GL_LINEAR ? 4 : 0);
+                if (bad) printf("  clipped blit %s%s: %d channels differ\n", k & 1 ? "linear" : "nearest", k & 2 ? " mirrored" : "", bad);
+                ok = ok && !bad;
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+            }
+            check("blit_scaled_clipped", ok && glGetError() == GL_NO_ERROR);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0), glDeleteFramebuffers(1, &fb), glDeleteTextures(1, &tex);
+        }
     }
 
     glSwapBuffers(false);
