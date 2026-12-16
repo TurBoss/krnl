@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "SDL/SDL.h"
 #include "common/drm2d.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
@@ -669,6 +670,82 @@ void scanout(usr::Drm2d& d) {
     free(save), free(got);
 }
 
+// The SDL renderer of libSDL on the same commands; the screen is kept in a surface and restored.
+void sdl(usr::Drm2d& d) {
+    group("SDL renderer");
+    const uint32_t keep = d.create(Fmt2d::kXrgb8888, d.width, d.height);
+    SDL_Renderer* r = SDL_CreateRenderer(nullptr, -1, 0);
+    if (!keep || !r) {
+        printf("  FAIL renderer setup\n"), d.destroy(keep), SDL_DestroyRenderer(r);
+        return void(result(false));
+    }
+    auto pixel = [&](const char* what, int x, int y, uint32_t want, int tol) {
+        uint32_t got = 0;
+        const SDL_Rect at{x, y, 1, 1};
+        bool ok = SDL_RenderReadPixels(r, &at, SDL_PIXELFORMAT_ARGB8888, &got, 4) == 0;
+        for (int k = 0; k < 24; k += 8) {
+            const int diff = static_cast<int>(got >> k & 0xff) - static_cast<int>(want >> k & 0xff);
+            ok &= diff <= tol && -diff <= tol;
+        }
+        if (!ok) printf("  FAIL SDL %s: pixel %d,%d is %06x, expected %06x\n", what, x, y, got & 0xffffffu, want);
+        result(ok);
+    };
+    SDL_SetRenderDrawColor(r, 0x10, 0x20, 0x30, 0xff), SDL_RenderClear(r);
+    pixel("clear", 5, 5, 0x102030, 0);
+    const uint8_t rgb[2][6] = {{255, 0, 0, 0, 255, 0}, {0, 0, 255, 255, 255, 255}}; // red, green / blue, white
+    SDL_Texture* t24 = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STATIC, 2, 2);
+    result(t24 && SDL_UpdateTexture(t24, nullptr, rgb, 6) == 0);
+    const SDL_Rect big{10, 10, 8, 8}, right{1, 0, 1, 2}, wide{30, 10, 8, 8}, off{-4, -4, 8, 8};
+    result(SDL_RenderCopy(r, t24, nullptr, &big) == 0 && SDL_RenderCopy(r, t24, &right, &wide) == 0 && SDL_RenderCopy(r, t24, nullptr, &off) == 0);
+    pixel("scaled copy", 10, 10, 0xff0000, 0), pixel("scaled copy", 17, 13, 0x00ff00, 0);
+    pixel("scaled copy", 13, 14, 0x0000ff, 0), pixel("scaled copy", 14, 17, 0xffffff, 0), pixel("scaled copy", 18, 10, 0x102030, 0);
+    pixel("source rectangle", 30, 10, 0x00ff00, 0), pixel("source rectangle", 37, 17, 0xffffff, 0);
+    pixel("copy over the corner", 0, 0, 0xffffff, 0), pixel("copy over the corner", 4, 0, 0x102030, 0);
+    SDL_Texture* t = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 4, 4);
+    void* px = nullptr;
+    int pitch = 0;
+    const SDL_Rect part{1, 2, 2, 1}, at{50, 10, 4, 4};
+    if (result(t && SDL_LockTexture(t, nullptr, &px, &pitch) == 0 && pitch >= 16)) {
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) static_cast<uint32_t*>(px)[y * pitch / 4 + x] = 0x80ff8040u;
+        SDL_UnlockTexture(t);
+    }
+    if (result(t && SDL_LockTexture(t, &part, &px, &pitch) == 0)) {
+        static_cast<uint32_t*>(px)[0] = 0xff112233u, static_cast<uint32_t*>(px)[1] = 0xff445566u;
+        SDL_UnlockTexture(t);
+    }
+    SDL_RenderCopy(r, t, nullptr, &at);
+    pixel("copy without blending", 50, 10, 0xff8040, 0);
+    pixel("locked part", 51, 12, 0x112233, 0), pixel("locked part", 52, 12, 0x445566, 0), pixel("locked part", 53, 12, 0xff8040, 0);
+    const SDL_Rect at2{60, 10, 4, 4}, at3{70, 10, 4, 4}, at4{80, 10, 4, 4};
+    result(SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND) == 0), SDL_RenderCopy(r, t, nullptr, &at2);
+    pixel("blend", 60, 10, 0x885038, 2);
+    result(SDL_SetTextureAlphaMod(t, 128) == 0 && SDL_SetTextureColorMod(t, 255, 0, 255) == 0), SDL_RenderCopy(r, t, nullptr, &at3);
+    pixel("alpha and colour modulation", 70, 10, 0x4c1834, 2);
+    SDL_SetTextureAlphaMod(t, 255), SDL_SetTextureColorMod(t, 255, 255, 255);
+    result(SDL_SetTextureBlendMode(t, SDL_BLENDMODE_ADD) == 0), SDL_RenderCopy(r, t, nullptr, &at4);
+    pixel("add", 80, 10, 0x906050, 2);
+    const SDL_Rect box{90, 10, 6, 6}, box2{100, 10, 6, 6};
+    SDL_SetRenderDrawColor(r, 0xff, 0x80, 0x40, 0x80), SDL_RenderFillRect(r, &box);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND), SDL_RenderFillRect(r, &box2);
+    pixel("fill", 95, 15, 0xff8040, 0), pixel("fill outside", 96, 15, 0x102030, 0), pixel("blended fill", 100, 10, 0x885038, 2);
+    result(SDL_SetTextureBlendMode(t, static_cast<SDL_BlendMode>(4)) != 0); // unsupported modes are refused
+    result(!SDL_CreateTexture(r, 0x12345678u, SDL_TEXTUREACCESS_STATIC, 4, 4));
+    // present replaces the whole screen
+    d.begin(GpuCmdOp::kBlit2d), d.put(keep, 0u, 0u, 0u, 0u, 0u, d.width, d.height), d.end();
+    const bool kept = d.submit() == 0;
+    SDL_RenderPresent(r);
+    uint8_t shown[2][4];
+    result(kept && d.read(0, Fmt2d::kXrgb8888, 5, 5, 1, 1, shown[0], 4) && d.read(0, Fmt2d::kXrgb8888, 10, 10, 1, 1, shown[1], 4) &&
+           (abi::rd_le32(shown[0]) & 0xffffffu) == 0x102030u && (abi::rd_le32(shown[1]) & 0xffffffu) == 0xff0000u);
+    d.begin(GpuCmdOp::kBlit2d), d.put(0u, keep, 0u, 0u, 0u, 0u, d.width, d.height), d.end();
+    d.begin(GpuCmdOp::kPresent), d.put(0u, 0u, 0u, d.width, d.height), d.end();
+    (void)d.submit();
+    SDL_DestroyTexture(t24);
+    SDL_DestroyRenderer(r); // with the remaining texture
+    d.destroy(keep);
+}
+
 // Commands that must fail without drawing anything.
 void invalid(usr::Drm2d& d) {
     group("invalid commands");
@@ -789,6 +866,7 @@ extern "C" int main(int argc, char** argv) {
     scaling(d);
     text(d);
     scanout(d);
+    sdl(d);
     invalid(d);
     group(nullptr);
     counters("after");
