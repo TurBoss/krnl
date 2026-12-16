@@ -295,11 +295,12 @@ EXT2_DRV_ELFS := \
 	$(USER_DIR)/bochs-vbe-drv.elf \
 	$(USER_DIR)/virtio-gpu-drv.elf
 
-# x86 CPU temperature providers (spawned by devmgr into /ext2/drv)
+# x86 CPU temperature providers (spawned by devmgr from /ext2/drv or the boot image)
 HWMON_CPU_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 HWMON_CPU_DRVS := intel-temp-drv amd-temp-drv
 EXT2_DRV_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf)
+USER_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf) # in the boot image too, for boots without a disk
 endif
 
 RIVR_TOOLS := \
@@ -800,7 +801,7 @@ $(USER_DIR)/wc.elf: user/wc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(LIBC_LIB)
 
-$(USER_DIR)/init.elf: user/init/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/init.elf: user/init/main.cc user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)

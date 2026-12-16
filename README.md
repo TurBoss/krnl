@@ -30,7 +30,7 @@ Responsibilities kept in the HAL are strictly minimal:
 ### 2. Microkernel (`kern`)
 A minimal, ISA-specific microkernel built on top of the HAL contract. It provides:
 - Address space and memory protection primitives
-- Thread/execution contexts and scheduling
+- Thread/execution contexts and scheduling (see [docs/scheduling.md](docs/scheduling.md))
 - Capability-based, fast-path IPC
 - IRQ and MMIO delegation to user-space servers
 

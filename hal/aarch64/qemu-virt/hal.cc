@@ -825,12 +825,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
         if (irq == kTimerIrq) {
             // Finish the level-triggered IRQ before the scheduler can go idle.
             asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
-        } else if (irq != kIpiSgi && irq < 1020 && g_callbacks && g_callbacks->on_irq) {
+        } else if (irq != kIpiSgi && irq < 1020) {
             // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
             g_gic.mask(irq, me.gic);
-            g_callbacks->on_irq(irq);
         }
+        // The callbacks may switch to another task, so the interrupt ends here.
         if (irq < hal::arm::Gic::kSpurious) g_gic.eoi(iar);
+        if (irq != kTimerIrq && irq != kIpiSgi && irq < 1020 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
             g_callbacks->on_ipi(me.id);
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
