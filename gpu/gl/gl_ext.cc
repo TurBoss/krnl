@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView };
 
 struct Ext {
     const char* name;
@@ -99,6 +99,9 @@ constexpr Ext kExts[] = {
     {"GL_ARB_multi_bind", kGlsl},
     {"GL_ARB_program_interface_query", kGlsl},
     {"GL_ARB_query_buffer_object", kGlsl},
+    {"GL_AMD_vertex_shader_layer", kVertexLayer},
+    {"GL_AMD_vertex_shader_viewport_index", kVertexView},
+    {"GL_ARB_fragment_layer_viewport", kViewports},
     {"GL_ARB_sample_shading", kSampleShading},
     {"GL_ARB_sampler_objects", kGlsl},
     {"GL_ARB_shader_draw_parameters", kDrawParams},
@@ -112,6 +115,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_seamless_cube_map", kCubeFaces},
     {"GL_ARB_shadow", kShadow, true},
     {"GL_ARB_sync", kNone},
+    {"GL_ARB_viewport_array", kViewports},
     {"GL_ARB_texture_buffer_object", kTexBuffer},
     {"GL_ARB_texture_buffer_range", kTexBuffer},
     {"GL_ARB_texture_cube_map", kCube, true},
@@ -201,6 +205,9 @@ bool has(Need n) {
     case kTexView: return view_ok();
     case kDrawParams: return (f & abi::kPipeFeatInstancing) && tex_buffer_ok();
     case kSampleShading: return sample_shading_ok();
+    case kViewports: return viewports_ok();
+    case kVertexLayer: return vertex_layer_ok();
+    case kVertexView: return vertex_layer_ok() && viewports_ok();
     case kEnhanced: return enhanced_ok();
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();

@@ -3022,6 +3022,23 @@ void glGetVertexArrayIndexed64iv(GLuint vaobj, GLuint index, GLenum pname, GLint
 void glCreateSamplers(GLsizei n, GLuint *samplers);
 void glCreateProgramPipelines(GLsizei n, GLuint *pipelines);
 void glCreateQueries(GLenum target, GLsizei n, GLuint *ids);
+// GL_ARB_viewport_array
+#define GL_MAX_VIEWPORTS                  0x825B
+#define GL_VIEWPORT_SUBPIXEL_BITS         0x825C
+#define GL_VIEWPORT_BOUNDS_RANGE          0x825D
+#define GL_LAYER_PROVOKING_VERTEX         0x825E
+#define GL_VIEWPORT_INDEX_PROVOKING_VERTEX 0x825F
+#define GL_UNDEFINED_VERTEX               0x8260
+void glViewportArrayv(GLuint first, GLsizei count, const GLfloat *v);
+void glViewportIndexedf(GLuint index, GLfloat x, GLfloat y, GLfloat w, GLfloat h);
+void glViewportIndexedfv(GLuint index, const GLfloat *v);
+void glScissorArrayv(GLuint first, GLsizei count, const GLint *v);
+void glScissorIndexed(GLuint index, GLint left, GLint bottom, GLsizei width, GLsizei height);
+void glScissorIndexedv(GLuint index, const GLint *v);
+void glDepthRangeArrayv(GLuint first, GLsizei count, const GLclampd *v);
+void glDepthRangeIndexed(GLuint index, GLclampd n, GLclampd f);
+void glGetFloati_v(GLenum target, GLuint index, GLfloat *data);
+void glGetDoublei_v(GLenum target, GLuint index, GLdouble *data);
 void glGetQueryBufferObjecti64v(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
 void glGetQueryBufferObjectiv(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
 void glGetQueryBufferObjectui64v(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);

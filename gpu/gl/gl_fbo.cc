@@ -635,6 +635,19 @@ void fb_color_write() {
     g.state_dirty = true;
 }
 
+void scissor_storage(const int32_t gl[4], uint32_t out[4]) {
+    const GlContext& g = ctx();
+    const int32_t fb_w = static_cast<int32_t>(active_fb_width(g)), fb_h = static_cast<int32_t>(active_fb_height(g));
+    const bool up = draw_up(g);
+    int64_t x0 = gl[0], x1 = int64_t{gl[0]} + gl[2];
+    const int64_t lo = gl[1], hi = lo + gl[3];
+    int64_t y0 = up ? lo : fb_h - hi, y1 = up ? hi : fb_h - lo;
+    x0 = x0 < 0 ? 0 : (x0 > fb_w ? fb_w : x0), x1 = x1 < x0 ? x0 : (x1 > fb_w ? fb_w : x1);
+    y0 = y0 < 0 ? 0 : (y0 > fb_h ? fb_h : y0), y1 = y1 < y0 ? y0 : (y1 > fb_h ? fb_h : y1);
+    out[0] = static_cast<uint32_t>(x0), out[1] = static_cast<uint32_t>(y0);
+    out[2] = static_cast<uint32_t>(x1 - x0), out[3] = static_cast<uint32_t>(y1 - y0);
+}
+
 // Viewport in top-down coordinates of the current draw framebuffer, scissor rectangle in rows of its storage.
 void fb_apply_coords() {
     state_changed(kSgRaster | kSgFrag | kSgBuiltin);
@@ -643,13 +656,9 @@ void fb_apply_coords() {
     const bool up = draw_up(g);
     g.coord_w = static_cast<uint32_t>(fb_w), g.coord_h = static_cast<uint32_t>(fb_h), g.coord_up = up;
     g.vp.y = static_cast<float>(fb_h) - (g.vp_gl_y + g.vp.height);
-    int64_t x0 = g.sc_gl[0], x1 = int64_t{g.sc_gl[0]} + g.sc_gl[2];
-    const int64_t lo = g.sc_gl[1], hi = lo + g.sc_gl[3];
-    int64_t y0 = up ? lo : fb_h - hi, y1 = up ? hi : fb_h - lo;
-    x0 = x0 < 0 ? 0 : (x0 > fb_w ? fb_w : x0), x1 = x1 < x0 ? x0 : (x1 > fb_w ? fb_w : x1);
-    y0 = y0 < 0 ? 0 : (y0 > fb_h ? fb_h : y0), y1 = y1 < y0 ? y0 : (y1 > fb_h ? fb_h : y1);
-    g.sc_x = static_cast<uint32_t>(x0), g.sc_y = static_cast<uint32_t>(y0);
-    g.sc_w = static_cast<uint32_t>(x1 - x0), g.sc_h = static_cast<uint32_t>(y1 - y0);
+    uint32_t sc[4];
+    scissor_storage(g.sc_gl, sc);
+    g.sc_x = sc[0], g.sc_y = sc[1], g.sc_w = sc[2], g.sc_h = sc[3];
     g.scissor_dirty = true;
 }
 

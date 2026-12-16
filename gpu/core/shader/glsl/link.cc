@@ -913,7 +913,7 @@ bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
                                              s.bi == Bi::kClipDistance || s.bi == Bi::kFrontColor || s.bi == Bi::kBackColor ||
                                              s.bi == Bi::kFrontSecondaryColor || s.bi == Bi::kBackSecondaryColor ||
                                              s.bi == Bi::kTexCoord || s.bi == Bi::kFogFragCoord || s.bi == Bi::kPrimitiveId ||
-                                             s.bi == Bi::kLayer;
+                                             s.bi == Bi::kLayer || s.bi == Bi::kViewport;
         if (!out) continue;
         // Members of a block without an instance name are captured by their own name
         const IoBlock* b = s.io_block != kNone ? &sh.io_blocks[s.io_block] : nullptr;
@@ -1103,6 +1103,7 @@ void Linker::capture_decls(const Capture& c) {
         const Sem sem = s.bi == Bi::kNone || s.bi == Bi::kClipVertex ? Sem::kGeneric
                         : s.bi == Bi::kClipDistance ? Sem::kClipDist
                         : s.bi == Bi::kLayer ? Sem::kLayer
+                        : s.bi == Bi::kViewport ? Sem::kViewport
                         : s.bi == Bi::kPrimitiveId ? Sem::kPrimitiveId : out_sem(s.bi, sidx);
         const uint32_t base = sem == Sem::kGeneric ? l.slot : sidx;
         for (uint32_t v = 0; v < n * e.cols; ++v)

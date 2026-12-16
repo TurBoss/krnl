@@ -64,6 +64,7 @@ struct ProgObj {
     Vec<char> log;
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0;
     int8_t fs_ddy = -1; // the fragment shader has y derivatives, -1 before the first draw
+    int8_t views = -1;   // the last vertex stage selects a viewport
     int8_t fs_mask = -1; // the same for gl_SampleMask
     Vec<uint32_t> cb[sl::kLinkStages]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
@@ -125,7 +126,7 @@ enum class CapPass : uint8_t { kBoth, kRecord, kDraw, kProbe };
 // Command cache keys: global commands by opcode, per-slot ones in their own ranges
 constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + kMaxAttribs,
                    kKeySamp = kKeyTex + sl::kLinkStages * kMaxUnits, kKeyBlend1 = kKeySamp + sl::kLinkStages * kMaxUnits,
-                   kKeyUbo = kKeyBlend1 + kMaxDrawBuffers - 1, kKeyCount = kKeyUbo + sl::kLinkStages * gpu::pipe::kMaxCbufs;
+                   kKeyUbo = kKeyBlend1 + kMaxDrawBuffers - 1, kKeyViews = kKeyUbo + sl::kLinkStages * gpu::pipe::kMaxCbufs, kKeyCount = kKeyViews + 1;
 
 // Stage number of link stage s in pipe commands
 constexpr uint32_t pipe_stage(uint32_t s) { return s == 2u ? gpu::pipe::kStageGs : s; }
@@ -326,6 +327,8 @@ void push_words(const uint32_t* w, uint32_t n) {
 }
 #endif
 
+uint32_t key_of(GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
+
 // Emits w unless it equals the last command sent under key.
 void emit(uint32_t key, const uint32_t* w, uint32_t n) {
     GlslState* st = S();
@@ -338,6 +341,7 @@ void emit(uint32_t key, const uint32_t* w, uint32_t n) {
     c.clear();
     if (!c.append(w, n)) c.clear();
     push_words(w, n);
+    if (key == key_of(GpuCmdOp::kPipeSetViewport) || key == key_of(GpuCmdOp::kPipeSetScissor)) st->cache[kKeyViews].clear(); // replaced
     if (const uint8_t gr = st->key_grp[key]) ++st->sg_push[gr - 1u];
 }
 
@@ -347,8 +351,6 @@ void drop_key(uint32_t key) {
     st->cache[key].clear();
     if (const uint8_t gr = st->key_grp[key]) ++st->sg_push[gr - 1u];
 }
-
-uint32_t key_of(GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
 
 // Group index of a kSg* bit
 constexpr uint32_t sg_index(uint32_t bit) { return static_cast<uint32_t>(__builtin_ctz(bit)); }
@@ -580,7 +582,7 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.gs_id);
     pipe_shader_destroy(p.vs_raw_id);
     for (uint32_t& id : p.vs_clip_id) pipe_shader_destroy(id), id = 0;
-    p.vs_id = p.fs_id = p.gs_id = p.vs_raw_id = 0, p.fs_ddy = p.fs_mask = -1;
+    p.vs_id = p.fs_id = p.gs_id = p.vs_raw_id = 0, p.fs_ddy = p.fs_mask = p.views = -1;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
     gpu::shader::interp::destroy(p.vs_cpu);
@@ -1919,22 +1921,54 @@ void emit_samples(bool raw) {
     emit(key_of(GpuCmdOp::kPipeSetSamples), w, len);
 }
 
+// Enable and rectangle of kPipeSetScissor for a scissor rectangle in storage rows
+void scissor_words(bool on, const uint32_t sc[4], uint32_t w[5]) {
+    const GlContext& g = ctx();
+    uint32_t x0 = 0, y0 = 0, x1 = ~0u, y1 = ~0u;
+    const bool win = window_in_part(g); // pixels beside the window do not belong to it (GL 2.1 section 4.1.1)
+    if (win) y0 = g.height - g.win_h, x1 = g.win_w, y1 = g.height;
+    if (on) {
+        x0 = x0 > sc[0] ? x0 : sc[0], y0 = y0 > sc[1] ? y0 : sc[1];
+        x1 = x1 < sc[0] + sc[2] ? x1 : sc[0] + sc[2], y1 = y1 < sc[1] + sc[3] ? y1 : sc[1] + sc[3];
+        if (x1 <= x0 || y1 <= y0) x1 = x0, y1 = y0;
+    }
+    w[0] = on || win, w[1] = x0, w[2] = y0, w[3] = x1 - x0, w[4] = y1 - y0;
+    if (!w[0]) w[1] = w[2] = w[3] = w[4] = 0;
+}
+
+// All viewports, for a program that selects one by gl_ViewportIndex
+void emit_views(ProgObj& p) {
+    const GlContext& g = ctx();
+    if (p.views < 0) {
+        p.views = 0;
+        for (const gpu::shader::Io& o : (p.gs_id ? p.prg.gs : p.prg.vs).outputs) p.views |= o.sem == gpu::shader::Sem::kViewport;
+    }
+    if (!p.views) return;
+    const bool up = draw_up(g);
+    const float rows = static_cast<float>(active_fb_height(g));
+    uint32_t w[2 + kMaxViewports * abi::kPipeViewportWords];
+    hdr(w, GpuCmdOp::kPipeSetViewports, sizeof(w) / 4u);
+    w[1] = kMaxViewports;
+    for (uint32_t i = 0; i < kMaxViewports; ++i) {
+        const GlViewRect r = view_rect(g, i);
+        uint32_t* v = w + 2 + i * abi::kPipeViewportWords;
+        v[0] = fbits(r.x), v[1] = fbits(up ? r.y : rows - r.y), v[2] = fbits(r.w), v[3] = fbits(up ? r.h : -r.h);
+        v[4] = fbits(r.n), v[5] = fbits(r.f);
+        uint32_t sc[4];
+        scissor_storage(view_scissor(g, i), sc);
+        scissor_words(view_scissor_on(g, i), sc, v + 6);
+    }
+    emit(kKeyViews, w, sizeof(w) / 4u);
+}
+
 // raw: only the scissor and colour masks apply, as for glAccum(GL_RETURN) (GL 2.1 section 4.2.4)
 void emit_fragment_ops(bool raw = false) {
     GlContext& g = ctx();
     emit_targets();
     uint32_t w[18];
     hdr(w, GpuCmdOp::kPipeSetScissor, 6);
-    uint32_t x0 = 0, y0 = 0, x1 = ~0u, y1 = ~0u;
-    const bool win = window_in_part(g); // pixels beside the window do not belong to it (GL 2.1 section 4.1.1)
-    if (win) y0 = g.height - g.win_h, x1 = g.win_w, y1 = g.height;
-    if (g.scissor_en) {
-        x0 = x0 > g.sc_x ? x0 : g.sc_x, y0 = y0 > g.sc_y ? y0 : g.sc_y;
-        x1 = x1 < g.sc_x + g.sc_w ? x1 : g.sc_x + g.sc_w, y1 = y1 < g.sc_y + g.sc_h ? y1 : g.sc_y + g.sc_h;
-        if (x1 <= x0 || y1 <= y0) x1 = x0, y1 = y0;
-    }
-    w[1] = g.scissor_en || win, w[2] = x0, w[3] = y0, w[4] = x1 - x0, w[5] = y1 - y0;
-    if (!w[1]) w[2] = w[3] = w[4] = w[5] = 0;
+    const uint32_t sc[4] = {g.sc_x, g.sc_y, g.sc_w, g.sc_h};
+    scissor_words(g.scissor_en, sc, w + 1);
     emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
 
     // RGBA logic op replaces blending (GL 2.1 section 4.1.10)
@@ -2515,6 +2549,7 @@ void emit_program_state(ProgObj& p) {
     const uint32_t prim = st->points | (st->quads ? 4u : 0u) | (st->cap_pass == CapPass::kRecord || st->cap_pass == CapPass::kProbe ? 8u : 0u) | (coord_upper_left() ? 16u : 0u);
     sg_emit(st->sg_raster, kSgRaster, st->sg_prim == prim, [] { emit_raster(); });
     st->sg_prim = prim;
+    emit_views(p);
     emit_constants(p);
     for (uint32_t i = 0; ctx().persistent_maps && i < p.prg.samplers.size(); ++i) // emit_textures() may not run
         if (GlTexture* t = sampler_tgt(p.prg.samplers[i]) == kTgtBuffer ? sampler_tex(ctx(), p.units[i], kTgtBuffer) : nullptr) glsl_buffer_refresh(t->buffer);
@@ -3242,6 +3277,7 @@ bool glsl_init() {
     o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
     o.sample_shading = sample_shading_ok();
+    o.max_viewports = viewports_ok() ? kMaxViewports : 0u, o.vertex_layer = vertex_layer_ok();
     o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
     o.max_uniform_bindings = kMaxUboBindings, o.separate = true;
     o.draw_parameters = (caps.features & abi::kPipeFeatInstancing) && tex_buffer_ok();
@@ -3507,6 +3543,7 @@ bool glsl_active() {
     return st && st->cur && st->cur->exec && st->cur->vs_id && st->cur->fs_id;
 }
 
+bool vertex_layer_ok() { return gs_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2VertexLayer); }
 bool gs_ok() { return S() && S()->opt.max_version >= 150u; }
 bool units_invalid() {
     if (glsl_active()) return units_clash(*S()->cur);

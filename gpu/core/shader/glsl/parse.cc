@@ -264,6 +264,7 @@ struct Parser {
     int32_t gs_len = 0; // explicit size of an earlier input array
     int32_t gs_size(int32_t n, const Token& at);
     void io_block(const Quals& q);
+    const char* view_ext(const Symbol& s) const;
     void per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm);
     bool io_base_ok(const Type& t) const;
     bool block_members(const Quals& q, Vec<Member>& mem);
@@ -306,6 +307,15 @@ uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
         return n;
     }
     return node(NK::kVar, s.type, at, sid);
+}
+
+// Extension that gl_Layer and gl_ViewportIndex need in this stage and which is not enabled, null when none
+const char* Parser::view_ext(const Symbol& s) const {
+    if (s.bi != Bi::kLayer && s.bi != Bi::kViewport) return nullptr;
+    if (sh.stage == Stage::kFragment) return ext[kExtFragLayer] ? nullptr : "GL_ARB_fragment_layer_viewport";
+    if (sh.stage == Stage::kGeometry) return s.bi == Bi::kLayer || ext[kExtViewport] ? nullptr : "GL_ARB_viewport_array";
+    if (s.bi == Bi::kLayer) return ext[kExtVsLayer] ? nullptr : "GL_AMD_vertex_shader_layer";
+    return ext[kExtVsViewport] ? nullptr : "GL_AMD_vertex_shader_viewport_index";
 }
 
 // Validates an l-value and marks written symbols
@@ -1148,6 +1158,12 @@ uint32_t Parser::primary() {
             error(t, m.c_str());
             return err_node(t);
         }
+        if (const char* x = view_ext(sh.syms[e->id])) {
+            Str m;
+            m << sh.names.str(t.val) << " requires '#extension " << x << '\'';
+            error(t, m.c_str());
+            return err_node(t);
+        }
         return sym_ref(e->id, t);
     }
     default:
@@ -1743,6 +1759,9 @@ void Parser::per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm)
         for (uint32_t k : own)
             if ((in ? sh.syms[k].io_name : sh.syms[k].name) == m.io_name) o = &sh.syms[k];
         const bool arr = o && o->type.dims() > (in ? 1u : 0u);
+        // The vertex shader extensions put these into the block, too
+        for (uint32_t k = 0; !o && sh.stage == Stage::kVertex && k < sh.prelude_syms; ++k)
+            if (Symbol& s = sh.syms[k]; (s.bi == Bi::kLayer || s.bi == Bi::kViewport) && s.name == m.io_name && !view_ext(s)) o = &s;
         if (!o || o->type.base_elem() != m.type.base_elem() || arr != (m.type.array != 0) || m.type.dims() > 1) {
             error(nm, "gl_PerVertex redeclared with a member the built-in block does not have");
             continue;
@@ -1750,7 +1769,8 @@ void Parser::per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm)
         const uint32_t max = o->bi == Bi::kTexCoord ? sh.opt.max_texture_coords : sh.opt.max_clip_planes;
         if (m.type.array > 0 && static_cast<uint32_t>(m.type.array) > max) error(nm, "array in gl_PerVertex exceeds its maximum size");
         else if (m.type.array > 0 && (in ? o->type.dims() > 1 : true)) o->type.array = m.type.array;
-        o->hidden = false, mask |= 1u << static_cast<uint32_t>(o->bi);
+        o->hidden = false;
+        if (per_vertex_member(o->bi)) mask |= 1u << static_cast<uint32_t>(o->bi); // geometry shaders do not read the others
         if (m.xfb_offset != kNone) o->xfb_offset = m.xfb_offset, o->xfb_buffer = m.xfb_buffer;
     }
     pv_decl[in] = true;

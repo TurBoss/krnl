@@ -533,6 +533,9 @@ struct GlPixelMode {
     float   zoom_x, zoom_y;
 };
 
+constexpr uint32_t kMaxViewports = abi::kPipeMaxViewports;
+struct GlViewRect { float x, y, w, h, n, f; }; // window coordinates of GL and the depth range
+
 struct SavedAttrib {
     GLbitfield mask;
     // GL_ENABLE_BIT
@@ -570,6 +573,9 @@ struct SavedAttrib {
     uint32_t sc_x, sc_y, sc_w, sc_h;
     float vp_gl_y;
     int32_t sc_gl[4];
+    GlViewRect more_vp[kMaxViewports - 1];
+    int32_t more_sc[kMaxViewports - 1][4];
+    uint32_t more_sc_en; // also GL_ENABLE_BIT
     // GL_COLOR_BUFFER_BIT
     GlBlendState blending; // GL_ENABLE_BIT takes the enables
     GLenum alpha_func, draw_bufs[kMaxDrawBuffers], logic_op;
@@ -820,6 +826,9 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  coord_w, coord_h;  // draw framebuffer size the viewport and scissor were derived for
     bool      coord_up;          // draw_up() then
     int32_t   sc_gl[4];
+    GlViewRect more_vp[kMaxViewports - 1]; // viewports from 1 on, for programs with gl_ViewportIndex (gl_viewport.cc)
+    int32_t   more_sc[kMaxViewports - 1][4];
+    uint32_t  more_sc_en; // bit i: scissor test of viewport i
     GlTexUnit tex_units[kMaxTexUnits];
     GlTexture def_tex[kTgtCount]; // texture objects named 0 (GL 2.1 section 3.8.12), bound as kDefTex + target
     GlProxy   proxy[kTgtCount];
@@ -1050,6 +1059,21 @@ uint64_t xfb_verts(const GlXfbObject& o, uint32_t name); // vertices recorded, w
 bool xfb_uses_buffer(uint32_t id);     // by an object other than the bound one
 bool xfb_uses_program(GLuint prog);    // by an active object
 void xfb_release();
+// gl_viewport.cc
+bool viewports_ok(); // GL_ARB_viewport_array
+uint32_t max_viewports();
+bool vertex_layer_ok(); // gl_Layer and gl_ViewportIndex in vertex shaders
+GlViewRect view_rect(const GlContext& g, uint32_t i);
+const int32_t* view_scissor(const GlContext& g, uint32_t i);
+bool view_scissor_on(const GlContext& g, uint32_t i);
+void views_init(GlContext& g); // like viewport 0
+void viewport_set(uint32_t first, uint32_t end, float x, float y, float w, float h);
+void depth_range_set(uint32_t first, uint32_t end, double n, double f);
+void scissor_set(uint32_t first, uint32_t end, const int32_t box[4]);
+void scissor_enable(uint32_t first, uint32_t end, bool on);
+int view_state(GLenum pname, float v[2]);
+int view_indexed(GLenum target, GLuint index, double v[4]);
+void scissor_storage(const int32_t gl[4], uint32_t out[4]); // in rows of the draw framebuffer, x, y, w, h (gl_fbo.cc)
 bool gs_ok();     // geometry shaders, adjacency primitives and layered framebuffers
 bool gs_active(); // the program in use has a geometry shader
 constexpr GLenum kNoDrawClass = 0xffffffffu;

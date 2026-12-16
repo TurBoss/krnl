@@ -64,6 +64,8 @@ struct Options {
     bool separate = false;   // GL_ARB_separate_shader_objects
     bool draw_parameters = false; // GL_ARB_shader_draw_parameters
     bool sample_shading = false; // GL_ARB_sample_shading; gl_NumSamples is a built-in uniform
+    uint32_t max_viewports = 0; // GL_ARB_viewport_array, GL_ARB_fragment_layer_viewport
+    bool vertex_layer = false;  // GL_AMD_vertex_shader_layer, GL_AMD_vertex_shader_viewport_index
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
                                 // shaders, 330 the other OpenGL 3.3 features
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions

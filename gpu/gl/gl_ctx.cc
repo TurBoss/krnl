@@ -1238,6 +1238,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.vp = ViewportState{0.0f, static_cast<float>(g.height - g.win_h), static_cast<float>(g.win_w),
                          static_cast<float>(g.win_h), 0.0f, 1.0f};
     g.sc_gl[2] = static_cast<int32_t>(g.win_w), g.sc_gl[3] = static_cast<int32_t>(g.win_h);
+    views_init(g);
     fb_apply_coords();
     g.mv_stack[0]   = Mat4::identity();
     for (uint32_t i = 0; i < kMaxProgramMatrices; ++i) g.prog_stack[i][0] = Mat4::identity(), g.prog_top[i] = 0;
@@ -1390,36 +1391,26 @@ bool        glHasDoubleBuffer() { return ctx().double_buf; }
 bool        glHasDepthBuffer()  { return ctx().z_bo != 0u; }
 
 void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    state_changed(kSgRaster | kSgBuiltin);
     if (gl_compile([=] { glViewport(x, y, width, height); })) return;
     if (width < 0 || height < 0) { set_err(GL_INVALID_VALUE); return; }
     flush_tris();
-    GlContext& g = ctx();
-    g.vp.x = static_cast<float>(x);
-    g.vp_gl_y = static_cast<float>(y);
-    g.vp.y = static_cast<float>(active_fb_height(g)) - (g.vp_gl_y + static_cast<float>(height));
-    g.vp.width = static_cast<float>(width);
-    g.vp.height = static_cast<float>(height);
+    viewport_set(0, kMaxViewports, static_cast<float>(x), static_cast<float>(y), static_cast<float>(width), static_cast<float>(height));
 }
 
 void glDepthRange(GLclampd znear, GLclampd zfar) {
-    state_changed(kSgRaster | kSgBuiltin);
     if (gl_compile([=] { glDepthRange(znear, zfar); })) return;
     flush_tris();
-    ctx().vp.min_depth = clamp01(static_cast<float>(znear));
-    ctx().vp.max_depth = clamp01(static_cast<float>(zfar));
+    depth_range_set(0, kMaxViewports, znear, zfar);
 }
 
 void glDepthRangef(GLfloat n, GLfloat f) { glDepthRange(n, f); }
 
 void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
-    state_changed(kSgFrag);
     if (gl_compile([=] { glScissor(x, y, width, height); })) return;
     if (width < 0 || height < 0) { set_err(GL_INVALID_VALUE); return; }
     flush_tris();
-    GlContext& g = ctx();
-    g.sc_gl[0] = x, g.sc_gl[1] = y, g.sc_gl[2] = width, g.sc_gl[3] = height;
-    fb_apply_coords();
+    const int32_t box[4] = {x, y, width, height};
+    scissor_set(0, kMaxViewports, box);
 }
 
 void glSampleCoverage(GLclampf value, GLboolean invert) {
@@ -1705,7 +1696,7 @@ static void set_gl_cap(GLenum cap, bool en) {
     else if (tex_tgt(cap) < kTgtFixed)        apply(g.tex_units[g.active_tex_unit].tex_en[tex_tgt(cap)], true);
     else if (cap == GL_CULL_FACE)             apply(g.cull_en, false);
     else if (cap == GL_BLEND)                 blend_enable(0, kMaxDrawBuffers, en);
-    else if (cap == GL_SCISSOR_TEST)          apply(g.scissor_en, true);
+    else if (cap == GL_SCISSOR_TEST)          scissor_enable(0, kMaxViewports, en);
     else if (cap == GL_COLOR_SUM)             apply(g.color_sum_en, true);
     else if (cap == GL_ALPHA_TEST)            apply(g.alpha_test, true);
     else if (cap == GL_LIGHTING)              apply(g.lighting_en, false);
@@ -2057,6 +2048,8 @@ void glPushAttrib(GLbitfield mask) {
     s.sc_x = g.sc_x; s.sc_y = g.sc_y; s.sc_w = g.sc_w; s.sc_h = g.sc_h;
     s.vp_gl_y = g.vp_gl_y;
     for (int i = 0; i < 4; ++i) s.sc_gl[i] = g.sc_gl[i];
+    __builtin_memcpy(s.more_vp, g.more_vp, sizeof(s.more_vp)), __builtin_memcpy(s.more_sc, g.more_sc, sizeof(s.more_sc));
+    s.more_sc_en = g.more_sc_en;
     s.blending = g;
     s.alpha_func = g.alpha_func; s.alpha_ref = g.alpha_ref;
     for (int i = 0; i < 3; ++i) s.clamp_color[i] = g.clamp_color[i];
@@ -2110,7 +2103,7 @@ void glPopAttrib() {
         g.depth_test = s.depth_test; g.cull_en = s.cull_en;
         for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) g.blend[i].en = s.blending.blend[i].en;
         g.multisample_en = s.multisample_en; g.sample_cov_en = s.sample_cov_en; g.prog_point_size = s.prog_point_size;
-        g.scissor_en = s.scissor_en; g.alpha_test = s.alpha_test; g.color_sum_en = s.color_sum_en;
+        g.scissor_en = s.scissor_en; g.more_sc_en = s.more_sc_en; g.alpha_test = s.alpha_test; g.color_sum_en = s.color_sum_en;
         g.lighting_en = s.lighting_en; g.color_mat_en = s.color_mat_en;
         g.normalize_en = s.normalize_en; g.rescale_norm_en = s.rescale_norm_en;
         g.fog_en = s.fog_en; g.stencil_test = s.stencil_test;
@@ -2171,9 +2164,10 @@ void glPopAttrib() {
         g.raster_dist = s.raster_dist, g.raster_index = s.raster_index, g.raster_valid = s.raster_valid;
         g.edge_flag = s.edge_flag;
     }
-    if (m & GL_VIEWPORT_BIT) g.vp = s.vp, g.vp_gl_y = s.vp_gl_y;
+    if (m & GL_VIEWPORT_BIT) g.vp = s.vp, g.vp_gl_y = s.vp_gl_y, __builtin_memcpy(g.more_vp, s.more_vp, sizeof(g.more_vp));
     if (m & GL_SCISSOR_BIT) {
-        g.scissor_en = s.scissor_en;
+        g.scissor_en = s.scissor_en, g.more_sc_en = s.more_sc_en;
+        __builtin_memcpy(g.more_sc, s.more_sc, sizeof(g.more_sc));
         for (int i = 0; i < 4; ++i) g.sc_gl[i] = s.sc_gl[i];
     }
     if (m & (GL_VIEWPORT_BIT | GL_SCISSOR_BIT)) fb_apply_coords();
@@ -2372,6 +2366,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     };
     if (const int v = cap_state(pname); v >= 0) return p[0] = static_cast<float>(v), 1;
     if (const int n = arb_state(pname, p)) return n;
+    if (const int n = view_state(pname, p)) return n;
     if (blend_state_name(pname)) return p[0] = static_cast<float>(blend_state(g.blend[0], pname)), 1;
     switch (pname) {
     case GL_ALPHA_TEST_FUNC:               return p[0] = static_cast<float>(g.alpha_func), 1;
@@ -2634,10 +2629,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     }
     const GlContext& g = ctx();
     if (pname == GL_VIEWPORT) {
-        params[0] = static_cast<GLint>(g.vp.x);
-        params[1] = static_cast<GLint>(g.vp_gl_y);
-        params[2] = static_cast<GLint>(g.vp.width);
-        params[3] = static_cast<GLint>(g.vp.height);
+        const float v[4] = {g.vp.x, g.vp_gl_y, g.vp.width, g.vp.height};
+        for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(v[i] + (v[i] < 0.0f ? -0.5f : 0.5f));
     } else if (pname == GL_MAX_TEXTURE_SIZE) {
         params[0] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_MAX_TEXTURE_UNITS) {
@@ -6975,6 +6968,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glCreateSamplers),
         GL_PROC(glCreateProgramPipelines),
         GL_PROC(glCreateQueries),
+        GL_PROC(glDepthRangeArrayv), GL_PROC(glDepthRangeIndexed), GL_PROC(glGetDoublei_v), GL_PROC(glGetFloati_v),
+        GL_PROC(glScissorArrayv), GL_PROC(glScissorIndexed), GL_PROC(glScissorIndexedv),
+        GL_PROC(glViewportArrayv), GL_PROC(glViewportIndexedf), GL_PROC(glViewportIndexedfv),
         GL_PROC(glMinSampleShading),
         GL_PROC_ALIAS(glMinSampleShadingARB, glMinSampleShading),
         GL_PROC(glGetQueryBufferObjecti64v),

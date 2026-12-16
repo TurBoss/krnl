@@ -146,6 +146,7 @@ enum class Bi : uint8_t {
     kInstanceId,             // GL_ARB_draw_instanced
     kVertexId, kClipDistance, // GLSL 1.30
     kPrimitiveIdIn, kPrimitiveId, kLayer, // GLSL 1.50
+    kViewport,               // GL_ARB_viewport_array
     kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
 };
 
@@ -400,7 +401,8 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
                    kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17, kExtAoA = 18,
                    kExtSampleShading = 19, kExt420Pack = 20, kExtConsDepth = 21, kExtAmdConsDepth = 22, kExtSeparate = 23,
-                   kExtEnhanced = 24, kExtDrawParams = 25, kNumExt = 26;
+                   kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
+                   kExtVsViewport = 29, kNumExt = 30;
 
 // Built-in functions
 enum class In : uint8_t {
