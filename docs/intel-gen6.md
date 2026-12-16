@@ -127,7 +127,8 @@ What differs from Gen7.5:
   shader invocations.
 
 Known problem: arrays large enough for scratch memory (64 elements fail, 48 pass) return the data of the neighbouring
-four lanes in vertex and fragment shaders.
+four lanes in vertex and fragment shaders. Either the lane numbers (a `:uv` immediate) or the scattered dword message is at
+fault; Mesa uses that message for scratch memory from Gfx7 on only.
 
 Results on the MacBook Air (`8086:0116`), 1366×768, commit bf4d24b5:
 
@@ -137,7 +138,7 @@ Results on the MacBook Air (`8086:0116`), 1366×768, commit bf4d24b5:
 | `gltest` | 30 pass |
 | `glsuite` | 93 pass |
 | `vksuite` | 990 checks, 0 failures |
-| piglit, 1116 of 2050 tests, then the machine stopped answering (a reboot is likely, not confirmed) | 1029 pass, 84 skip, 2 warn, 1 fail |
+| piglit, 1116 of 2050 tests, then the machine was rebooted | 1029 pass, 84 skip, 2 warn, 1 fail |
 
 The failure is `arb_framebuffer_object-blit-scaled-linear`, off by 4/255 at some scales; Haswell passes it.
 Earlier subset runs also failed `arb_texture_multisample-large-float-texture` (4 variants) and `primitive-id-no-gs-quads` and
