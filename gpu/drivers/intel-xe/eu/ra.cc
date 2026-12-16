@@ -1,65 +1,216 @@
-// Intel Gen12 register allocation: block liveness, interference graph, Chaitin-Briggs colouring
+// Intel Gen12 register allocation: per GRF liveness, interference graph, Chaitin-Briggs colouring with sized registers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/intel-xe/eu/cg_int.h"
+#include "drivers/intel-xe/eu/live.h"
 
 namespace fb::xe::eu::cg {
 namespace {
 
-bool def_reads(const VInst& v) { return v.partial || (v.i.pred && v.i.op != Op::kSel); }
+constexpr const char kNoMem[] = "out of memory";
 
-template <class F> void for_uses(const VInst& v, F f) {
-    for (uint32_t s = 0; s < 3; ++s)
-        if (v.vs[s] != kNoV) f(v.vs[s]);
-    if (v.vd != kNoV && def_reads(v)) f(v.vd);
-}
-
-// Bit sets of nv bits stored as rows of `words` words.
-struct Sets {
-    Vec<uint32_t> w;
-    size_t words = 0;
-    bool init(size_t rows, size_t nbits) {
-        words = (nbits + 31) / 32;
-        if (!w.resize(rows * words)) return false;
-        for (uint32_t& x : w) x = 0;
-        return true;
+void heap_sort(uint64_t* a, size_t n) {
+    auto sift = [&](size_t i, size_t m) {
+        for (;;) {
+            size_t c = 2 * i + 1;
+            if (c >= m) return;
+            if (c + 1 < m && a[c] < a[c + 1]) ++c;
+            if (!(a[i] < a[c])) return;
+            const uint64_t t = a[i];
+            a[i] = a[c], a[c] = t, i = c;
+        }
+    };
+    for (size_t i = n / 2; i-- > 0;) sift(i, n);
+    for (size_t m = n; m > 1; --m) {
+        const uint64_t t = a[0];
+        a[0] = a[m - 1], a[m - 1] = t;
+        sift(0, m - 1);
     }
-    uint32_t* row(size_t r) { return w.data() + r * words; }
-    const uint32_t* row(size_t r) const { return w.data() + r * words; }
-};
-
-inline void bset(uint32_t* b, uint32_t i) { b[i / 32] |= 1u << (i % 32); }
-inline void bclr(uint32_t* b, uint32_t i) { b[i / 32] &= ~(1u << (i % 32)); }
-inline bool bget(const uint32_t* b, uint32_t i) { return (b[i / 32] >> (i % 32)) & 1; }
-
-template <class F> void for_bits(const uint32_t* b, size_t words, F f) {
-    for (size_t w = 0; w < words; ++w)
-        for (uint32_t x = b[w]; x; x &= x - 1) f(static_cast<uint32_t>(w * 32 + __builtin_ctz(x)));
 }
 
-struct Liveness {
-    Vec<CfgBlock> bl;
-    Vec<CfgEdge> edges;
-    Vec<uint32_t> block_of;
-    Sets in, out;
+// Node pairs, kept sorted and unique up to `done` so that repeated conflicts do not grow the list.
+struct Edges {
+    Vec<uint64_t> e;
+    size_t limit = 1u << 16;
+    void unique() {
+        heap_sort(e.data(), e.size());
+        size_t n = 0;
+        for (size_t k = 0; k < e.size(); ++k)
+            if (!n || e[n - 1] != e[k]) e[n++] = e[k];
+        e.resize(n);
+    }
+    void add(uint32_t a, uint32_t b) {
+        e.push(uint64_t{a} << 32 | b);
+        e.push(uint64_t{b} << 32 | a);
+        if (e.size() < limit) return;
+        unique();
+        if (e.size() > limit / 2) limit = e.size() * 2;
+    }
 };
 
-const char* liveness(const Vec<VInst>& code, uint32_t nv, Liveness& L) {
-    Vec<Inst> ops;
-    if (!ops.resize(code.size())) return "out of memory";
-    for (size_t k = 0; k < code.size(); ++k) ops[k].op = code[k].i.op, ops[k].pred = code[k].i.pred;
-    if (const char* e = build_cfg(ops, L.bl, L.edges, L.block_of)) return e;
-    const size_t nb = L.bl.size();
+// A wide instruction runs as two halves: the first half's result must not land on operands of the second.
+bool halves_overlap(const VInst& v, uint32_t s, const Nodes& N) {
+    if (is_send(v.i.op)) return true;
+    const Reg& r = v.i.src[s];
+    return v.vs[s] == kNoV || N.size_of(v.vs[s]) != 2 || N.size_of(v.vd) != 2 || r.vstride != 8 || r.width != 8 ||
+           r.hstride != 1 || type_size(r.type) != 4 || type_size(v.i.dst.type) != 4 || v.i.dst.hstride != 1;
+}
+
+// Blocks between the first and last one touching a node, whole loops included where it crosses their bounds. Channels
+// that wait at a join or left a loop keep their values there, which only writes without an execution mask reach.
+struct Spans {
+    Vec<uint32_t> lo, hi;
+    bool init(const Vec<VInst>& code, const Nodes& N, const Liveness& L) {
+        const size_t n = N.base.size();
+        if (!lo.resize(n) || !hi.resize(n)) return false;
+        for (uint32_t& x : lo) x = kNoV;
+        auto touch = [&](uint32_t v, uint32_t b) {
+            if (lo[v] == kNoV || b < lo[v]) lo[v] = b;
+            if (b > hi[v]) hi[v] = b;
+        };
+        Vec<uint32_t> loops;
+        Vec<uint64_t> done; // inner loops first
+        for (uint32_t b = 0; b < L.bl.size(); ++b) {
+            for_bits(L.in.row(b), L.in.words, [&](uint32_t u) { touch(N.node_of[u], b); });
+            for_bits(L.out.row(b), L.out.words, [&](uint32_t u) { touch(N.node_of[u], b); });
+            for (uint32_t ip = L.bl[b].start; ip <= L.bl[b].end; ++ip) {
+                auto at = [&](uint32_t u) { touch(N.node_of[u], b); };
+                N.uses(code[ip], at), N.defs(code[ip], at);
+                if (code[ip].i.op == Op::kDo) loops.push(b);
+                if (code[ip].i.op == Op::kWhile && !loops.empty()) done.push(uint64_t{loops.back()} << 32 | b), loops.pop();
+            }
+        }
+        for (const uint64_t l : done) {
+            const uint32_t s = static_cast<uint32_t>(l >> 32), e = static_cast<uint32_t>(l);
+            for (size_t v = 0; v < n; ++v) {
+                if (lo[v] == kNoV || hi[v] < s || lo[v] > e || (lo[v] >= s && hi[v] <= e)) continue;
+                lo[v] = lo[v] < s ? lo[v] : s, hi[v] = hi[v] > e ? hi[v] : e;
+            }
+        }
+        return !loops.failed() && !done.failed();
+    }
+    bool across(uint32_t v, uint32_t b) const { return lo[v] < hi[v] && lo[v] <= b && b <= hi[v]; }
+};
+
+// Adjacency in CSR form plus the colouring state.
+struct Graph {
+    const Nodes& N;
+    Vec<uint32_t> off, adj, cost, color;
+
+    static uint32_t align(uint32_t size) { return size == 2 ? 2 : 1; }
+    // Start positions of a register of size s that one of size t can block
+    static uint32_t blocks(uint32_t s, uint32_t t) {
+        const uint32_t a = align(s);
+        return s == t && a == s ? 1 : (s + t - 1 + a - 1) / a;
+    }
+
+    bool build(Edges& E) {
+        E.unique();
+        const size_t n = N.base.size();
+        if (!off.resize(n + 1) || !adj.reserve(E.e.size()) || !color.resize(n)) return false;
+        for (const uint64_t e : E.e) {
+            adj.push(static_cast<uint32_t>(e));
+            ++off[(e >> 32) + 1];
+        }
+        for (size_t v = 0; v < n; ++v) off[v + 1] += off[v];
+        E.e.reset();
+        return !adj.failed();
+    }
+
+    // Where messages go: anywhere that suits them, or (pin) at fixed registers that leave the rest to values
+    struct Places {
+        uint32_t hi; // values use [kFirstGrf, hi)
+        bool pin = false;
+        uint32_t payload = 0, response = 0;
+    };
+    static uint32_t first(RegKind k) { return k == RegKind::kLastPayload ? 112 : kFirstGrf; }
+    static uint32_t end(RegKind k, const Places& at) { // r127 is not allowed as a message destination
+        return k == RegKind::kValue ? at.hi : k == RegKind::kResponse ? kGrfs - 1 : kGrfs;
+    }
+
+    // Colours all virtual registers; those without a free place are listed in failed.
+    const char* run(const Places& at, Vec<uint32_t>& failed) {
+        const uint32_t nv = N.nv, none = kNoV;
+        auto fixed = [&](uint32_t v) { return v >= nv || (at.pin && N.regs[v].kind != RegKind::kValue); };
+        auto places = [&](uint32_t v) {
+            const uint32_t s = N.size_of(v), lo = first(N.regs[v].kind), hi = end(N.regs[v].kind, at);
+            return hi < lo + s ? 0 : (hi - lo - s) / align(s) + 1;
+        };
+        for (uint32_t v = 0; v < color.size(); ++v)
+            color[v] = v >= nv ? v - nv : !fixed(v) ? none : N.regs[v].kind == RegKind::kResponse ? at.response : at.payload;
+        Vec<uint32_t> load, stack, low;
+        Vec<uint8_t> state; // 0 waiting, 1 queued as colourable, 2 on the stack
+        if (!load.resize(nv) || !state.resize(nv) || !stack.reserve(nv) || !low.reserve(nv)) return kNoMem;
+        uint32_t left = nv;
+        for (uint32_t v = 0; v < nv; ++v) {
+            if (fixed(v)) {
+                for (uint32_t a = off[v]; a < off[v + 1]; ++a)
+                    if (fixed(adj[a]) && color[adj[a]] < color[v] + N.size_of(v) && color[v] < color[adj[a]] + N.size_of(adj[a]))
+                        return "message registers overlap";
+                state[v] = 2, --left;
+                continue;
+            }
+            for (uint32_t a = off[v]; a < off[v + 1]; ++a) load[v] += blocks(N.size_of(v), N.size_of(adj[a]));
+            state[v] = load[v] < places(v);
+        }
+        for (uint32_t v = nv; v-- > 0;)
+            if (state[v] == 1) low.push(v);
+        for (; left; --left) {
+            uint32_t pick = none;
+            if (!low.empty()) {
+                pick = low.back(), low.pop();
+            } else { // blocked: the register that is cheapest to spill for the room it frees, coloured if possible
+                uint64_t pc = 0, pl = 1;
+                for (uint32_t v = 0; v < nv; ++v)
+                    if (!state[v] && (pick == none || uint64_t{cost[v]} * pl < pc * load[v])) pick = v, pc = cost[v], pl = load[v];
+            }
+            state[pick] = 2;
+            stack.push(pick);
+            for (uint32_t a = off[pick]; a < off[pick + 1]; ++a) {
+                const uint32_t w = adj[a];
+                if (w >= nv || state[w] == 2) continue;
+                load[w] -= blocks(N.size_of(w), N.size_of(pick));
+                if (!state[w] && load[w] < places(w)) state[w] = 1, low.push(w);
+            }
+        }
+        Vec<uint32_t> used;
+        if (!used.resize((kGrfs + 31) / 32)) return kNoMem;
+        for (size_t s = stack.size(); s-- > 0;) {
+            const uint32_t v = stack[s], sz = N.size_of(v), hi = end(N.regs[v].kind, at);
+            for (uint32_t& w : used) w = 0;
+            for (uint32_t a = off[v]; a < off[v + 1]; ++a)
+                if (color[adj[a]] != none)
+                    for (uint32_t k = 0; k < N.size_of(adj[a]); ++k) bset(used.data(), color[adj[a]] + k);
+            uint32_t r = first(N.regs[v].kind);
+            for (; r + sz <= hi; r += align(sz)) {
+                bool free = true;
+                for (uint32_t k = 0; k < sz; ++k) free &= !bget(used.data(), r + k);
+                if (free) break;
+            }
+            if (r + sz <= hi) color[v] = r;
+            else failed.push(v);
+        }
+        return failed.failed() ? kNoMem : nullptr;
+    }
+};
+
+} // namespace
+
+// Channels a predicate leaves out of a message response are never used.
+bool def_reads(const VInst& v) { return v.partial || (v.i.pred && v.i.op != Op::kSel && !is_send(v.i.op)); }
+
+const char* liveness(const Vec<VInst>& code, const Nodes& N, Liveness& L) {
+    if (const char* e = blocks_of(code, L.bl, L.edges, L.block_of)) return e;
+    const size_t nb = L.bl.size(), nu = N.units;
     Sets use, def;
-    if (!use.init(nb, nv) || !def.init(nb, nv) || !L.in.init(nb, nv) || !L.out.init(nb, nv)) return "out of memory";
+    if (!use.init(nb, nu) || !def.init(nb, nu) || !L.in.init(nb, nu) || !L.out.init(nb, nu)) return "out of memory";
     for (size_t b = 0; b < nb; ++b) {
         uint32_t *u = use.row(b), *d = def.row(b);
         for (uint32_t ip = L.bl[b].start; ip <= L.bl[b].end; ++ip) {
-            for_uses(code[ip], [&](uint32_t v) {
-                if (!bget(d, v)) bset(u, v);
+            N.uses(code[ip], [&](uint32_t x) {
+                if (!bget(d, x)) bset(u, x);
             });
-            if (code[ip].vd != kNoV) bset(d, code[ip].vd);
+            N.defs(code[ip], [&](uint32_t x) { bset(d, x); });
         }
     }
     const size_t W = use.words;
@@ -84,126 +235,121 @@ const char* liveness(const Vec<VInst>& code, uint32_t nv, Liveness& L) {
     return nullptr;
 }
 
-void heap_sort(uint64_t* a, size_t n) {
-    auto sift = [&](size_t i, size_t m) {
-        for (;;) {
-            size_t c = 2 * i + 1;
-            if (c >= m) return;
-            if (c + 1 < m && a[c] < a[c + 1]) ++c;
-            if (!(a[i] < a[c])) return;
-            const uint64_t t = a[i];
-            a[i] = a[c], a[c] = t, i = c;
-        }
-    };
-    for (size_t i = n / 2; i-- > 0;) sift(i, n);
-    for (size_t m = n; m > 1; --m) {
-        const uint64_t t = a[0];
-        a[0] = a[m - 1], a[m - 1] = t;
-        sift(0, m - 1);
-    }
+const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges, Vec<uint32_t>& block_of) {
+    Vec<Inst> ops;
+    if (!ops.resize(code.size())) return "out of memory";
+    for (size_t k = 0; k < code.size(); ++k) ops[k].op = code[k].i.op, ops[k].pred = code[k].i.pred;
+    return build_cfg(ops, bl, edges, block_of);
 }
 
-} // namespace
-
-const char* allocate(Vec<VInst>& code, uint32_t nv, uint32_t lo, uint32_t hi, uint32_t& grfs) {
-    grfs = lo;
-    if (!nv) return nullptr;
-    if (code.empty() || hi <= lo) return "no registers";
+const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, bool spill, uint32_t& scratch,
+                     uint32_t& spilled) {
+    spilled = 0;
+    if (regs.empty()) return nullptr;
+    if (code.empty() || regs.failed()) return "out of memory";
+    Nodes N{regs, payload, {}, {}};
     Liveness L;
-    if (const char* e = liveness(code, nv, L)) return e;
+    if (!N.init()) return "out of memory";
+    if (const char* e = liveness(code, N, L)) return e;
 
     // Registers read before any write (IR temps start at 0) are zeroed at entry.
     uint32_t undef = 0;
-    for_bits(L.in.row(0), L.in.words, [&](uint32_t) { ++undef; });
+    for_bits(L.in.row(0), L.in.words, [&](uint32_t u) { undef += N.node_of[u] < N.nv; });
     if (undef) {
         Vec<VInst> c;
         if (!c.reserve(code.size() + undef)) return "out of memory";
-        for_bits(L.in.row(0), L.in.words, [&](uint32_t v) {
+        for_bits(L.in.row(0), L.in.words, [&](uint32_t u) {
+            const uint32_t v = N.node_of[u];
+            if (v >= N.nv) return;
             VInst z;
-            z.i.op = Op::kMov, z.i.dst = grf(0, Type::kUD), z.i.src[0] = imm_ud(0), z.vd = v;
+            z.i.op = Op::kMov, z.i.nomask = true, z.vd = v;
+            z.i.dst = grf(u - N.base[v], Type::kUD), z.i.src[0] = imm_ud(0);
             c.push(z);
         });
         for (const VInst& v : code) c.push(v);
         if (c.failed()) return "out of memory";
         code = static_cast<Vec<VInst>&&>(c);
         L = Liveness{};
-        if (const char* e = liveness(code, nv, L)) return e;
+        if (const char* e = liveness(code, N, L)) return e;
     }
 
-    // Interference: a def conflicts with everything live after it; edges are collected both ways.
-    Vec<uint64_t> edges;
+    // Interference: a def conflicts with everything live after it. Spill costs weigh loops.
+    Graph G{N, {}, {}, {}, {}};
+    Edges E;
     Vec<uint32_t> live;
-    if (!live.resize(L.out.words)) return "out of memory";
+    if (!live.resize(L.out.words) || !G.cost.resize(N.nv)) return "out of memory";
+    Spans span;
+    if (!span.init(code, N, L)) return kNoMem;
+    bool wide = false;
+    for (const VReg& r : regs) wide |= r.kind == RegKind::kValue && r.size > 1;
+    auto message = [&](uint32_t x) { return x < N.nv && regs[x].kind != RegKind::kValue; };
+    uint32_t weight = 1;
+    for (const VInst& v : code) {
+        if (v.i.op == Op::kDo && weight < 1u << 15) weight <<= 3;
+        if (v.i.op == Op::kWhile && weight > 1) weight >>= 3;
+        for (uint32_t s = 0; s < 3; ++s)
+            if (v.vs[s] != kNoV) G.cost[v.vs[s]] += weight;
+        if (v.vd != kNoV) G.cost[v.vd] += weight;
+    }
     for (size_t b = 0; b < L.bl.size(); ++b) {
         for (size_t w = 0; w < live.size(); ++w) live[w] = L.out.row(b)[w];
         for (uint32_t ip = L.bl[b].end + 1; ip-- > L.bl[b].start;) {
             const VInst& v = code[ip];
-            if (v.vd != kNoV) {
-                for_bits(live.data(), live.size(), [&](uint32_t x) {
-                    if (x == v.vd) return;
-                    edges.push(uint64_t{v.vd} << 32 | x);
-                    edges.push(uint64_t{x} << 32 | v.vd);
-                });
-                if (!def_reads(v)) bclr(live.data(), v.vd);
+            uint32_t first, n;
+            if (v.vd != kNoV && dst_grfs(v.i, first, n)) {
+                uint32_t last = kNoV;
+                auto conflict = [&](uint32_t u) {
+                    const uint32_t x = N.node_of[u];
+                    if (x != v.vd && x != last) E.add(v.vd, x);
+                    last = x;
+                };
+                for_bits(live.data(), live.size(), conflict);
+                // NoMask writes reach the disabled channels of values that span this block, and so do 16 channel messages:
+                // their channels are not where a value in the same registers has them.
+                for (uint32_t x = 0; x < N.base.size(); ++x)
+                    if (x != v.vd && (v.i.nomask || (wide && (message(v.vd) || message(x)))) &&
+                        span.across(x, static_cast<uint32_t>(b)))
+                        E.add(v.vd, x);
+                if (v.i.exec > 8 || is_send(v.i.op))
+                    for (uint32_t s = 0; s < 3; ++s)
+                        if (halves_overlap(v, s, N)) N.src(v, s, conflict);
+                if (!def_reads(v)) N.defs(v, [&](uint32_t u) { bclr(live.data(), u); });
             }
-            for_uses(v, [&](uint32_t u) { bset(live.data(), u); });
+            N.uses(v, [&](uint32_t u) { bset(live.data(), u); });
         }
     }
-    if (edges.failed()) return "out of memory";
-    heap_sort(edges.data(), edges.size());
-    // adjacency in CSR form
-    Vec<uint32_t> off, adj;
-    if (!off.resize(size_t{nv} + 1) || !adj.reserve(edges.size())) return "out of memory";
-    for (uint32_t& x : off) x = 0;
-    for (size_t k = 0; k < edges.size(); ++k) {
-        if (k && edges[k] == edges[k - 1]) continue;
-        adj.push(static_cast<uint32_t>(edges[k]));
-        ++off[(edges[k] >> 32) + 1];
-    }
-    for (uint32_t v = 0; v < nv; ++v) off[v + 1] += off[v];
-    edges.reset();
+    if (E.e.failed() || !G.build(E)) return "out of memory";
 
-    // Simplify (lowest degree first, optimistic when blocked), then select the lowest free register.
-    const uint32_t k = hi - lo;
-    Vec<uint32_t> deg, stack, color, used;
-    Vec<uint8_t> removed;
-    if (!deg.resize(nv) || !removed.resize(nv) || !color.resize(nv) || !stack.reserve(nv) ||
-        !used.resize((kGrfs + 31) / 32))
-        return "out of memory";
-    for (uint32_t v = 0; v < nv; ++v) deg[v] = off[v + 1] - off[v], removed[v] = 0;
-    for (uint32_t left = nv; left; --left) {
-        uint32_t pick = kNoV, maxv = kNoV;
-        for (uint32_t v = 0; v < nv; ++v) {
-            if (removed[v]) continue;
-            if (deg[v] < k) {
-                pick = v;
-                break;
-            }
-            if (maxv == kNoV || deg[v] > deg[maxv]) maxv = v;
-        }
-        if (pick == kNoV) pick = maxv;
-        removed[pick] = 1;
-        stack.push(pick);
-        for (uint32_t a = off[pick]; a < off[pick + 1]; ++a)
-            if (!removed[adj[a]]) --deg[adj[a]];
+    uint32_t unit = 1, pay = 0, resp = 0;
+    for (uint32_t v = 0; v < N.nv; ++v) {
+        uint32_t& m = regs[v].kind == RegKind::kValue ? unit : regs[v].kind == RegKind::kResponse ? resp : pay;
+        m = regs[v].size > m ? regs[v].size : m;
+        if (regs[v].kind != RegKind::kValue) G.cost[v] = 1u << 24; // coloured early
     }
-    for (uint32_t v = 0; v < nv; ++v) color[v] = kNoV;
-    for (size_t s = stack.size(); s-- > 0;) {
-        const uint32_t v = stack[s];
-        for (uint32_t& w : used) w = 0;
-        for (uint32_t a = off[v]; a < off[v + 1]; ++a)
-            if (color[adj[a]] != kNoV) bset(used.data(), color[adj[a]]);
-        uint32_t r = lo;
-        while (r < hi && bget(used.data(), r)) ++r;
-        if (r == hi) return "register pressure exceeds the available GRFs";
-        color[v] = r;
-        if (r + 1 > grfs) grfs = r + 1;
+    Vec<uint32_t> failed;
+    if (const char* e = G.run({hi}, failed)) return e;
+    if (!failed.empty() && !spill) return kPressure;
+    if (!failed.empty()) { // again, with fixed message registers and some for the values in scratch memory
+        Graph::Places at{0, true, kGrfs - 1 - pay, kGrfs - 1 - pay - resp};
+        Spill sp;
+        sp.unit = unit, sp.first = (at.response - Spill::regs(unit)) & ~1u;
+        sp.base = (scratch + kGrfBytes - 1) & ~(kGrfBytes - 1);
+        if (sp.first < payload) return kNoRoom;
+        at.hi = hi < sp.first ? hi : sp.first;
+        if (!sp.slot.resize(N.nv)) return kNoMem;
+        for (uint32_t& x : sp.slot) x = kNoV;
+        failed.clear();
+        if (const char* e = G.run(at, failed)) return e;
+        for (const uint32_t v : failed) sp.slot[v] = sp.bytes, sp.bytes += regs[v].size * kGrfBytes;
+        if (sp.base + sp.bytes > kMaxScratch) return "spilled registers exceed the scratch space";
+        spilled = static_cast<uint32_t>(failed.size());
+        scratch = sp.base + sp.bytes;
+        if (const char* e = insert_spills(code, regs, sp)) return e;
     }
-
     for (VInst& v : code) {
-        if (v.vd != kNoV) v.i.dst.nr = static_cast<uint8_t>(color[v.vd]);
+        if (v.vd != kNoV) v.i.dst.nr = static_cast<uint8_t>(v.i.dst.nr + G.color[v.vd]);
         for (uint32_t s = 0; s < 3; ++s)
-            if (v.vs[s] != kNoV) v.i.src[s].nr = static_cast<uint8_t>(color[v.vs[s]]);
+            if (v.vs[s] != kNoV) v.i.src[s].nr = static_cast<uint8_t>(v.i.src[s].nr + G.color[v.vs[s]]);
     }
     return nullptr;
 }

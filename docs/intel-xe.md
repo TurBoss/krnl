@@ -287,15 +287,45 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
   runs in software.
 
-### Gen12 EU encoder and SWSB (`eu/encode.cc`, `eu/swsb.cc`)
+### EU instruction set and SWSB (`eu/gen.cc`, `eu/encode.cc`, `eu/flow.cc`, `eu/swsb.cc`)
 
-- 128-bit Gen12 instructions in the Mesa `brw_inst.h` gfx12 layout: 1-, 2- and 3-source forms, SEND with
-  split descriptors, and structured flow (`IF/ELSE/ENDIF/DO/WHILE/BREAK/CONT`) with JIP/UIP patching as in
-  `brw_eu_emit.c`.
-- **SWSB:** a port of Mesa's `brw_fs_scoreboard.cpp` for the single in-order pipe of Gfx12.0:
-  - RegDist for in-order dependencies;
-  - round-robin SBIDs for SEND and MATH;
-  - propagation across the CFG and `SYNC.NOP` insertion.
+- **Generation table (`gen.cc`):** `struct Gen` describes one hardware generation as data: field positions,
+  opcode numbers and instruction forms, type codes, GRF size and count, branch units, scoreboard and flow
+  model. Rows exist for Gfx4 to Gfx12.5 and Xe2; a newer generation lists only what differs from its parent.
+- **Codec (`encode.cc`):** one description of each instruction form both encodes and decodes, so
+  `decode(encode(i))` checks every field in both directions. It covers all opcodes of the generation, the
+  B..UQ, HF, F, DF, V, UV and VF operand types, regions, align16, indirect addressing including `VxH`, flags and
+  predication, accumulator and channel group controls, SIMD1 to SIMD32, 3-source align1 and align16, DPAS,
+  BFN, SEND and SENDS with immediate or a0 descriptors, and SYNC.
+- **Flow control (`flow.cc`):** `assemble()` resolves structured blocks, HALT, and label branches (JMPI, BRD,
+  BRC, CALL, GOTO, JOIN) to the targets and units of the generation. CALLA takes an absolute address.
+- **Scoreboard CFG:** HALT and label branches get edges to every place control can arrive, which is
+  conservative.
+- **Verified against Mesa** (host, `tmp/eu-isa/isa_test`): 4000 random instructions for every opcode of Gfx9,
+  Gfx11, Gfx12, Gfx12.5 and Xe2 compared bit for bit with Mesa 27's `gen_encode`, plus the round trip
+  (1240000 checks). Deliberate exceptions, all masked in the test and commented there:
+  - CALL, CALLA and RET before Gfx12 follow the operand rules of Intel's IGA assembler, not Mesa, which
+    never emits them;
+  - the Gfx12.5 long pipe annotation uses 0x50 as in Mesa 21.3.9. Mesa 27 writes 0x20, which its own decoder
+    does not read back.
+- **Gfx4 to Gfx8** (`tmp/eu-isa/elk_test`): 4000 random instructions per opcode against elk's field setters, all
+  8510 instructions of `elk/tests/gen*/*.expected`, and 7000 random structured programs against elk's branch
+  patching (1499510 checks). elk has no encodings to compare for `JOIN`, nor for CALL, RET, BRD, BRC and GOTO
+  beyond the target fields. The Gfx4 and Gfx5 mask stack opcodes (MSAVE, MREST, PUSH, POP) and Gfx6 FORK and
+  CASE are not described: the references only give their numbers.
+- **HALT** (`tmp/eu-isa/flow_test`): 6000 structured programs on Gfx9, Gfx11 and Gfx12 equal Mesa 21.3.9, whose
+  rule that every channel must reach one final HALT applies to callers of `assemble()` too.
+- **SWSB (`swsb.cc`):** `lower_scoreboard()` after Mesa's `brw_fs_scoreboard.cpp` and `brw_lower_scoreboard.cpp`:
+  - RegDist for in-order dependencies: one pipe on Gfx12.0, float, integer and long pipes on Gfx12.5, and a math
+    pipe on Xe2;
+  - round-robin SBIDs for what is out of order: SEND, DPAS and, before Xe2, MATH;
+  - propagation across the CFG and `SYNC.NOP` for what an annotation cannot express;
+  - no second wait for a token within a block, except for NoMask instructions after a masked wait (Wa_1407528679).
+  - The references do not say in which pipe Gfx12.5 and later count branches. Branches wait for all pipes and are not
+    counted, which can only wait longer than needed.
+- **Scoreboard test** (`tmp/eu-isa/swsb_test`): random programs with flow control on Gfx12, Gfx12.5 and Xe2, followed
+  along random paths by a model that keeps every unfinished access until an annotation ends it (156000 checks).
+  Gfx12.5 and Xe2 annotations have not run on hardware.
 - Gen12 has no hardware interlock between in-order ALU instructions. Missing annotations give wrong results,
   not just slower code, so the hazard model below is part of the test set.
 - **Cross-check method** (host, `tmp/eu-test`):
@@ -306,23 +336,71 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - Mesa's 23 scoreboard test cases.
   - An independent hazard model checks 3000 random programs.
 
+### Messages (`eu/msg.cc`)
+
+- One builder per shared function message returns the SFID and both descriptors, or the reason a generation has
+  no such message: sampler (all message types, SIMD8/16, 16-bit payloads, header fields and the parameter
+  order), HDC untyped, typed, byte, dword and OWORD block, A64, integer and float atomics, fences, render
+  target read and write (dual source, replicated, per sample, coarse, slot groups), URB, pixel interpolator,
+  gateway and barrier, thread end, and LSC load, store, atomic, 2D block and fence.
+- SLM is the HDC with binding table index 254, scratch is index 253 with the per-thread offset in the header.
+- **Verified:** `msg_old_test` compares Gfx7.5 to Gfx12 with Mesa 21.3.9 (18834 checks), `msg_test` compares
+  Gfx9 to Xe2 with Mesa 27 (536688 checks).
+- Not built because the references leave them open: gather4 with per-pixel offsets on Xe2 (a packed parameter),
+  float add atomics through the HDC, URB messages before Gfx8 and sampler messages before Gfx7.
+- The descriptors are verified; only the SIMD8 messages of the shader compiler, without those for spilling, have run on hardware.
+
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
-- Compiles `gpu::shader::Module` (VS and FS) to SIMD8 Gen12 code. Hardware ABI details follow Mesa 21.3.9
+- Compiles `gpu::shader::Module` to Gen12 code: SIMD8 VS, SIMD8 and SIMD16 FS. Hardware ABI details follow Mesa 21.3.9
   (`brw_fs*`, `brw_vec4*`, genxml).
 - **Instruction selection:** all IR ALU, integer, conversion, derivative, texture and flow control ops.
   Integer division, float-to-int conversion and the min/max NaN cases follow the IR's definitions explicitly.
 - **VS:** SoA attribute payload, SGVS VertexID/InstanceID, SIMD8 URB writes with EOT.
 - **FS:** barycentrics, setup-data planes, FragCoord, FrontFace, kill through the f1.0 live mask, `SENDC`
   render-target writes.
-- **Samplers:** messages for every IR target.
+- **SIMD16 FS:** built beside SIMD8 when it needs no spilling. Both kernels share push constants, setup data and
+  bindings; the hardware picks one per thread. The SIMD16 kernel is KSP 2 in `3DSTATE_PS` with its own dispatch
+  start register. Integer division and gradient samples run as two SIMD8 halves. `CgOptions::simd16` turns it off.
+- **Samplers:** messages for every IR target. Gradients on cube maps become an explicit level of detail in the
+  shader, as Mesa does on every generation; other gradients use `sample_d` and `sample_d_c`. `resinfo` counts
+  whole cubes for cube arrays, as the surface's Depth field does.
+  Cube directions are scaled so that their largest component is 1 (`cube_coord`, `nir_normalize_cubemap_coords` in
+  Mesa on every generation); without it the DG1 picks a level of detail one too low where a quad reaches beyond the
+  edge of its face. Explicit gradients belong to the unscaled direction, so `cube_lod` comes first.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
-- **Register allocation:** liveness on Mesa's CFG (including physical edges) and Chaitin-Briggs colouring
-  over a dynamically sized interference graph. Pressure beyond the GRF file fails the compile, and gpu-srv
-  falls back to software for that shader.
+- **Optimizer** (`opt.cc`): works on virtual registers between selection and allocation. Values that stay in one block
+  get registers of their own; then copies and immediates are propagated (exchanging operands where only the second may
+  be immediate), compares of a mask the flag already holds are dropped, a test against zero and its only SEL become
+  CSEL, shift and mask pairs become BFE or BFI2, and dead code goes. Values sent or received by a message are computed
+  and used in its registers. Constants of instructions without immediates share registers written once at the start.
+  Over the programs of `cg_test` a third of the instructions disappear.
+- **Scheduling** (`sched.cc`): list scheduling per block before allocation, by latency (the rough values of Mesa's
+  scheduler) while fewer than three quarters of the registers are in use and by register pressure above that. Memory
+  writes keep their order with every other memory access.
+- **When registers run out** the program is compiled again without scheduling, then without in-place messages and with
+  spilling. `CgOptions::optimize` turns all of this off.
+- **Register allocation** (`ra.cc`): liveness per GRF on Mesa's CFG (including physical edges) and
+  Chaitin-Briggs colouring over a dynamically sized interference graph, for registers of one or more GRFs.
+  Thread payload registers are free after their last use. Message payloads and responses are registers of
+  several GRFs; a payload that ends the thread goes to g112 and up. A write without an execution mask inside
+  flow control conflicts with every value that waiting channels still hold. Messages of SIMD16 programs do the
+  same, because their registers hold other channels than a value in the same place does.
+- **Spilling** (`spill.cc`): when a register finds no place, colouring runs again with fixed message registers
+  and six value registers set aside. The values with the lowest use count per conflict (loops weigh 8 times)
+  live in scratch memory. Five of the registers cache spilled values within a basic block, the sixth is the
+  message header. Transfers are OWORD block messages on the stateless surface. Writes store enabled channels
+  only; a partial write reads the register first. Register pressure never rejects a shader; a thread payload that
+  fills the register file drops push constants.
 - **Test:** `tmp/xe-cg-test` runs compiled programs on a host EU simulator (`eusim.h`) and compares them
-  with the IR interpreter (9712 checks), with Mesa's validator and the hazard model on every program.
+  with the IR interpreter (213176 checks), with Mesa's validator on every program and the hazard model on those
+  without loops. Fragment programs run at both widths. All programs run again with 6, 8, 12 and 20 registers
+  for values, and once without the optimizer. The simulated sampler takes cube coordinates as sent and checks their scale.
+  `opt_test` runs random programs on virtual registers (flow control, predication, NoMask code, 8 channel halves,
+  sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
+- **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
+  the optimizer and the scheduler.
 
 ### 3D pipe (`render*.cc`, phase 4)
 
@@ -390,7 +468,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - render target formats that cannot be rendered;
   - texture units 16 and above.
 
-  Shaders the backend rejects (register pressure, more than 32 VUE slots) fall back per shader.
+  Shaders the backend rejects (more than 32 VUE slots) fall back per shader.
 - **Temp arrays:** up to 48 GRFs in total stay in registers, larger arrays live in scratch memory
   (`plan_scratch` in `eu/isel.cc`). Elements are dwords per lane, accessed with byte scattered messages on
   the stateless surface; g0.5 and g0.3 give the thread's base and size. `scratch_ready` grows one buffer per
@@ -404,8 +482,6 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   (required since gen10). The first counted draw of an interval stores the begin value and every counted draw the
   end value, in the draw's own batch, so begin and end need no submission. Only counted draws set
   `3DSTATE_WM` StatisticsEnable: clears, blits and shadow copies never count.
-- **Cube maps:** the compiler scales the direction so that its largest component is 1 (`Isel::cube_coord`), as Mesa
-  does for every generation.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array
@@ -413,7 +489,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     depth clamp, shadow samplers.
   - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 16 texture units per stage, 8 render
     targets, 16 varyings, 4096 constant vec4s.
-  - No instruction or temp limits: a shader beyond the register file runs in software.
+  - No instruction or temp limits: values beyond the register file live in scratch memory.
   - Point size up to 255.875, line width up to 7.9921875.
 
 ## Generic layers

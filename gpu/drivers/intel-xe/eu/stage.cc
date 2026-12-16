@@ -15,19 +15,7 @@ namespace S = gpu::shader;
 
 namespace {
 
-// Message types and descriptor fields (brw_eu_defines.h, brw_eu.h)
-constexpr uint32_t kSampleMsg = 0, kSampleB = 1, kSampleL = 2, kSampleC = 3, kSampleD = 4, kSampleBC = 5,
-                   kSampleLC = 6, kLd = 7, kResinfo = 10;
-constexpr uint32_t kSamplerSimd8 = 1;
-constexpr uint32_t kUrbSimd8Write = 7;
-constexpr uint32_t kRtWrite = 12, kRtSimd8SingleSource = 4;
-constexpr uint32_t kUntypedRead4 = 0x00006000; // msg_type 1 (untyped surface read), SIMD8, all 4 channels
-
 enum Bary : uint32_t { kPerspPixel, kPerspCentroid, kPerspSample, kNonPerspPixel, kNonPerspCentroid };
-
-uint32_t sampler_desc(uint32_t bti, uint32_t sampler, uint32_t msg) {
-    return bti | (sampler & 0xf) << 8 | msg << 12 | kSamplerSimd8 << 17;
-}
 
 struct TexShape {
     uint8_t coords, grads;
@@ -54,20 +42,34 @@ TexShape shape(S::TexTarget t) {
 
 // ------------------------------------------------------------------------------------------- messages
 
-void Isel::msg_mov(uint32_t k, Opnd v) {
-    if (k >= kMsgRegs) return fail("message payload too long");
-    emit(Op::kMov, phys(kMsgBase + k, v.r.type), v);
+Opnd Isel::payload(uint32_t grfs, bool last) {
+    if (grfs > 15) fail("message payload too long");
+    return vreg(new_v(grfs, last ? RegKind::kLastPayload : RegKind::kPayload), Type::kUD);
 }
 
-Opnd Isel::resp(uint32_t k, Type t) { return phys(kRespBase + k, t); }
+void Isel::msg_mov(Opnd msg, uint32_t k, Opnd v) {
+    msg.r = offset(retype(msg.r, v.r.type), k * kGrfBytes);
+    emit(Op::kMov, msg, v);
+}
 
-void Isel::send(uint8_t sfid, uint32_t desc, uint32_t ex_desc, bool eot, bool sendc) {
+void Isel::msg_header(Opnd msg, Opnd v) { width(emit(Op::kMov, typed(msg, v.r.type), v), 8).i.nomask = true; }
+
+Opnd Isel::send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header) {
     VInst v;
-    v.i.op = sendc ? Op::kSendc : Op::kSend;
-    v.i.sfid = sfid, v.i.desc = desc, v.i.ex_desc = ex_desc, v.i.eot = eot;
-    v.i.dst = (desc >> 20 & 0x1f) ? grf(kRespBase, Type::kUD) : null_reg();
-    v.i.src[0] = grf(kMsgBase, Type::kUD), v.i.src[1] = null_reg();
+    v.i.op = Op::kSend, v.i.exec = static_cast<uint8_t>(simd);
+    if (!set_msg(v.i, d, mlen, 0, rlen, header)) fail(d.err ? d.err : "message length");
+    Opnd r;
+    if (rlen) r = vreg(new_v(rlen, RegKind::kResponse), Type::kUD);
+    else r.r = null_reg();
+    v.i.dst = r.r, v.vd = r.v;
+    v.i.src[0] = msg.r, v.vs[0] = msg.v, v.i.src[1] = null_reg();
     push(v);
+    return r;
+}
+
+Opnd Isel::resp(Opnd r, uint32_t comp, Type t) const {
+    r.r = offset(retype(r.r, t), comp * wr * kGrfBytes);
+    return r;
 }
 
 // ------------------------------------------------------------------------------------------- constants
@@ -139,11 +141,12 @@ Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
     } else {
         emit(Op::kShl, off, idx, imm(4, Type::kUD));
     }
-    msg_mov(0, off);
-    send(kSfidDataCache1, msg_desc(1, 4, false) | kUntypedRead4 | (kBtCbuf + k), 0, false);
+    const Opnd msg = payload(wr);
+    msg_mov(msg, 0, off);
+    const Opnd r = send(hdc_untyped(false, static_cast<uint8_t>(kBtCbuf + k), 4, simd), msg, wr, 4 * wr);
     for (uint32_t c = 0; c < 4; ++c) {
         e.c[c] = vtmp(Type::kUD);
-        emit(Op::kMov, e.c[c], resp(c, Type::kUD));
+        emit(Op::kMov, e.c[c], resp(r, c, Type::kUD));
     }
     if (!idx.r.is_imm()) {
         cmp(kCmGe, idx, imm(decl, Type::kUD));
@@ -202,11 +205,11 @@ const char* Isel::prologue() {
                 for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = phys(base + 4 * sgvs + 3, Type::kUD);
             }
         }
-        ra_lo = base + 4 * slots;
+        payload_end = base + 4 * slots;
         return p.vs_attrs.failed() ? "out of memory" : nullptr;
     }
 
-    // FS: g0, g1, barycentrics (2 GRFs each in mode order), source depth / W, push constants, setup data
+    // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, push constants, setup data
     bool fragcoord = false;
     Vec<uint32_t> mode;
     if (!mode.resize(ni)) return "out of memory";
@@ -229,22 +232,21 @@ const char* Isel::prologue() {
     if (p.fs_inputs.size() > 16) return "more than 16 varyings";
     uint32_t next = 2;
     for (uint32_t b = 0; b < 6; ++b)
-        if (p.bary_mask >> b & 1) bary_reg[b] = next, next += 2;
+        if (p.bary_mask >> b & 1) bary_reg[b] = next, next += 2 * wr;
     if (fragcoord) {
         p.src_depth = p.src_w = true;
-        src_depth_reg = next++, src_w_reg = next++;
+        src_depth_reg = next, src_w_reg = next + wr, next += 2 * wr;
     }
     p.grf_start = next, push_base = next;
     setup_base = push_base + p.push_regs;
-    ra_lo = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
+    payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
 
     for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill;
     if (p.kills) {
         // f1.0 tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
         Opnd f;
         f.r = flag(2);
-        VInst& v = emit(Op::kMov, f, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV});
-        v.i.exec = 1, v.i.nomask = true;
+        once(emit(Op::kMov, f, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}));
     }
 
     // components read anywhere
@@ -263,10 +265,14 @@ const char* Isel::prologue() {
         const S::Io& io = m.inputs[i];
         if (io.sem == S::Sem::kFragCoord) {
             if (!used[i]) continue;
-            // pixel corners from the subspan origins in g1.2 / g1.3 (emit_interpolation_setup_gfx6)
+            // pixel corners from the subspan origins from g1.2 on (emit_interpolation_setup_gfx6)
             const Opnd xy = vtmp(Type::kUW);
-            VInst& a = emit(Op::kAdd, xy, Opnd{region(grf(1, Type::kUW, 8), 1, 4, 0), kNoV}, Opnd{imm_v(0x11001010), kNoV});
-            a.i.exec = 16, a.i.nomask = true;
+            for (uint32_t h = 0; h < wr; ++h) {
+                Opnd d = xy;
+                d.r = offset(xy.r, h * kGrfBytes);
+                const Opnd at{region(grf(1, Type::kUW, 8 + 8 * h), 1, 4, 0), kNoV};
+                width(emit(Op::kAdd, d, at, Opnd{imm_v(0x11001010), kNoV}), 16).i.nomask = true;
+            }
             Opnd px = xy, py = xy;
             px.r = region(xy.r, 8, 4, 1), py.r = region(offset(xy.r, 8), 8, 4, 1);
             const Opnd x = vtmp(Type::kF), y = vtmp(Type::kF), yc = vtmp(Type::kF), z = vtmp(Type::kF),
@@ -300,13 +306,15 @@ const char* Isel::prologue() {
             const Opnd a0 = Opnd{scalar(grf(g, Type::kF, b + 12)), kNoV};
             const Opnd r = vtmp(Type::kF);
             if (fi.flat) {
-                emit(Op::kMov, r, a0);
+                emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
             } else {
                 const uint32_t br = bary_reg[mode[i]];
                 const Opnd cx = Opnd{scalar(grf(g, Type::kF, b)), kNoV}, cy = Opnd{scalar(grf(g, Type::kF, b + 4)), kNoV};
                 const Opnd t = vtmp(Type::kF);
-                emit(Op::kMad, t, a0, phys(br + 1, Type::kF), cy);
-                emit(Op::kMad, r, t, phys(br, Type::kF), cx);
+                for (uint32_t h = 0; h < wr; ++h) {
+                    width(emit(Op::kMad, part(t, h), a0, phys(br + 2 * h + 1, Type::kF), cy), 8, 8 * h);
+                    width(emit(Op::kMad, part(r, h), part(t, h), phys(br + 2 * h, Type::kF), cx), 8, 8 * h);
+                }
             }
             in[i * 4 + c] = typed(r, Type::kUD);
         }
@@ -334,8 +342,83 @@ void Isel::kill(const S::Inst& x) {
     c->i.pred = kPredNormal, c->i.flag = 2;
 }
 
-// Scales a cube direction so that its largest component is 1 (Mesa nir_normalize_cubemap_coords): the sampler
-// derives a wrong level of detail from quads whose uncovered pixels lie beyond the edge of a face otherwise.
+// One sampler message for all channels, or one per 8 channels where SIMD16 has none (gradients) or it is too long.
+void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat) {
+    const uint32_t n = static_cast<uint32_t>(arg.size());
+    const bool split = simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || n * wr > kMaxMlen);
+    const uint32_t parts = split ? 2 : 1, g = wr / parts;
+    if (arg.failed() || n * g > kMaxMlen) return fail("sampler message too long");
+    for (uint32_t c = 0; c < 4; ++c)
+        if (mask >> c & 1) res[c] = vtmp(Type::kUD);
+    for (uint32_t h = 0; h < parts; ++h) {
+        auto narrow = [&](VInst& v) -> VInst& { return split ? width(v, 8, 8 * h) : v; };
+        const Opnd msg = payload(n * g);
+        for (uint32_t k = 0; k < n; ++k) msg_mov(msg, k * g, split ? part(arg[k], h) : arg[k]), narrow(code.back());
+        SamplerMsg d = s;
+        d.simd = static_cast<uint8_t>(8 * g);
+        const Opnd r = send(eu::sampler(d), msg, n * g, 4 * g);
+        narrow(code.back());
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(mask >> c & 1)) continue;
+            Opnd from = r, to = split ? part(res[c], h) : res[c];
+            from.r = offset(r.r, c * g * kGrfBytes);
+            if (sat) from = typed(from, Type::kF), to = typed(to, Type::kF);
+            narrow(emit(Op::kMov, to, from)).i.sat = sat;
+        }
+        if (err) return;
+    }
+}
+
+// Level of detail of explicit cube gradients: with m the major axis and s, t the others, a face coordinate s / m has the
+// derivative (ds - s / m * dm) / m, and a face is size texels wide over [-1, 1].
+Opnd Isel::cube_lod(const Opnd p[3], const Opnd g[2][3], Opnd size) {
+    auto f = [&](Op op, Opnd a, Opnd b = {}, Opnd c = {}) {
+        const Opnd r = vtmp(Type::kF);
+        emit(op, r, a, b, c);
+        return r;
+    };
+    auto max = [&](Opnd a, Opnd b) {
+        const Opnd r = f(Op::kSel, a, b);
+        code.back().i.cmod = kCmGe;
+        return r;
+    };
+    Opnd v[3][3], a[3]; // coordinates and both gradients in registers
+    for (uint32_t k = 0; k < 3; ++k)
+        for (uint32_t c = 0; c < 3; ++c) v[k][c] = f(Op::kMov, k ? g[k - 1][c] : p[c]);
+    for (uint32_t c = 0; c < 3; ++c) a[c] = v[0][c], a[c].r.abs = true;
+    auto choose = [&](Opnd t, Opnd e) {
+        const Opnd r = f(Op::kSel, t, e);
+        code.back().i.pred = kPredNormal;
+        return r;
+    };
+    // (s, t, m) is (x, y, z) for the z axis, (x, z, y) for y and (y, z, x) for x
+    const Opnd nz = max(a[0], a[1]), ny = max(a[0], a[2]);
+    Opnd q[3][3];
+    cmp(kCmGe, a[1], ny);
+    for (uint32_t k = 0; k < 3; ++k) q[k][0] = choose(v[k][0], v[k][1]), q[k][2] = choose(v[k][1], v[k][0]);
+    cmp(kCmGe, a[2], nz);
+    for (uint32_t k = 0; k < 3; ++k) {
+        q[k][0] = choose(v[k][0], q[k][0]), q[k][1] = choose(v[k][1], v[k][2]), q[k][2] = choose(v[k][2], q[k][2]);
+    }
+    const Opnd rm = vtmp(Type::kF);
+    math(kMathInv, rm, q[0][2]);
+    Opnd s[2] = {f(Op::kMul, q[0][0], rm), f(Op::kMul, q[0][1], rm)}, len[2];
+    for (uint32_t k = 0; k < 2; ++k) {
+        Opnd d[2];
+        for (uint32_t c = 0; c < 2; ++c) {
+            Opnd n = s[c];
+            n.r.neg = true;
+            d[c] = f(Op::kMul, f(Op::kMad, q[k + 1][c], n, q[k + 1][2]), rm);
+        }
+        len[k] = f(Op::kMad, f(Op::kMul, d[0], d[0]), d[1], d[1]);
+    }
+    const Opnd w = f(Op::kMov, typed(size, Type::kD)), l = vtmp(Type::kF);
+    math(kMathLog, l, f(Op::kMul, f(Op::kMul, w, w), max(len[0], len[1])));
+    return f(Op::kAdd, f(Op::kMul, l, imm(0x3f000000u, Type::kF)), imm(0xbf800000u, Type::kF));
+}
+
+// Scales a direction so that its largest component is 1 or -1 (nir_normalize_cubemap_coords.c), which the sampler's
+// level of detail needs where a quad reaches beyond the edge of its face.
 void Isel::cube_coord(Opnd c[3]) {
     Opnd major;
     for (uint32_t k = 0; k < 3; ++k) {
@@ -362,10 +445,11 @@ void Isel::tex(const S::Inst& x) {
     const TexShape sh = shape(x.target);
     const S::Op op = x.op;
     p.tex_mask |= 1u << x.unit;
-    const uint32_t bti = kBtTex + x.unit;
+    SamplerMsg sm;
+    sm.bti = static_cast<uint8_t>(kBtTex + x.unit), sm.sampler = x.unit;
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs;
-    if (txs && x.target == S::TexTarget::kCubeArray) return fail("TXS on cube arrays");
-    if (op == S::Op::kTxd && sh.shadow) return fail("TXD with depth compare");
+    const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray || x.target == S::TexTarget::kShadowCube;
+    const bool rect = (x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs;
 
     Opnd coord[4], ref;
     const Type ct = txf ? Type::kD : Type::kF;
@@ -387,73 +471,84 @@ void Isel::tex(const S::Inst& x) {
             ref = t;
         }
     }
-    if ((x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs) {
-        // unnormalized coordinates: divide by the level 0 size
-        msg_mov(0, imm(0, Type::kUD));
-        send(kSfidSampler, msg_desc(1, 4, false) | sampler_desc(bti, x.unit, kResinfo), 0, false);
+    Opnd size[4], texel[2]; // level 0 size and, for rectangles, its inverse
+    if (rect || (cube && op == S::Op::kTxd)) {
+        Vec<Opnd> lod;
+        lod.push(imm(0, Type::kUD));
+        sm.op = Sample::kResinfo;
+        sample(sm, lod, size, cube ? 1 : 3, false);
+    }
+    if (rect) { // unnormalized coordinates
         for (uint32_t c = 0; c < 2; ++c) {
             const Opnd sz = vtmp(Type::kF), r = vtmp(Type::kF), t = vtmp(Type::kF);
-            emit(Op::kMov, sz, resp(c, Type::kD));
+            emit(Op::kMov, sz, typed(size[c], Type::kD));
             math(kMathInv, r, sz);
             emit(Op::kMul, t, coord[c], r);
-            coord[c] = t;
+            coord[c] = t, texel[c] = r;
         }
     }
 
-    const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
-                      x.target == S::TexTarget::kShadowCube;
     if (cube && !txs && op != S::Op::kTxd) cube_coord(coord); // gradients belong to the given coordinate
 
-    uint32_t n = 0, msg = 0;
-    auto put = [&](Opnd v) { msg_mov(n++, v); };
+    // all operands first: fetching one may need a message of its own
+    Vec<Opnd> arg;
+    auto put = [&](Opnd v) { arg.push(v); };
     if (txs) {
-        msg = kResinfo;
+        sm.op = Sample::kResinfo;
         put(fetch(x.src[0], 0, Type::kUD, false));
     } else if (txf) {
-        msg = kLd;
+        sm.op = Sample::kLd;
         put(coord[0]);
         put(sh.coords >= 2 ? coord[1] : imm(0, Type::kD));
         put(fetch(x.src[1], 0, Type::kD, false));
         for (uint32_t c = 2; c < sh.coords; ++c) put(coord[c]);
+    } else if (op == S::Op::kTxd && cube) { // the sampler has no cube gradients (brw_nir.c lower_txd_cb)
+        sm.op = sh.shadow ? Sample::kLodCompare : Sample::kLod;
+        Opnd g[2][3];
+        for (uint32_t k = 0; k < 2; ++k)
+            for (uint32_t c = 0; c < 3; ++c) g[k][c] = fetch(x.src[1 + k], c, Type::kF, true);
+        if (sh.shadow) put(ref);
+        put(cube_lod(coord, g, size[0]));
+        cube_coord(coord);
+        for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (op == S::Op::kTxd) {
-        msg = kSampleD;
+        sm.op = sh.shadow ? Sample::kDerivCompare : Sample::kDerivs;
+        if (sh.shadow) put(ref);
         for (uint32_t c = 0; c < sh.coords; ++c) {
             put(coord[c]);
-            if (c < sh.grads) put(fetch(x.src[1], c, Type::kF, true)), put(fetch(x.src[2], c, Type::kF, true));
+            for (uint32_t k = 1; k <= 2 && c < sh.grads; ++k) {
+                Opnd g = fetch(x.src[k], c, Type::kF, true);
+                if (rect) {
+                    const Opnd t = vtmp(Type::kF);
+                    emit(Op::kMul, t, texel[c], g);
+                    g = t;
+                }
+                put(g);
+            }
         }
     } else {
         Opnd lod;
         bool has_lod = true;
         if (op == S::Op::kTxl || (!fs && op == S::Op::kTxb)) {
-            msg = sh.shadow ? kSampleLC : kSampleL;
+            sm.op = sh.shadow ? Sample::kLodCompare : Sample::kLod;
             lod = fetch(x.src[1], 0, Type::kF, true);
         } else if (op == S::Op::kTxb) {
-            msg = sh.shadow ? kSampleBC : kSampleB;
+            sm.op = sh.shadow ? Sample::kBiasCompare : Sample::kBias;
             lod = fetch(x.src[1], 0, Type::kF, true);
         } else if (!fs) {
-            msg = sh.shadow ? kSampleLC : kSampleL; // no derivatives outside the FS: level 0
+            sm.op = sh.shadow ? Sample::kLodCompare : Sample::kLod; // no derivatives outside the FS: level 0
             lod = imm(0, Type::kF);
         } else {
-            msg = sh.shadow ? kSampleC : kSampleMsg;
+            sm.op = sh.shadow ? Sample::kCompare : Sample::kSample;
             has_lod = false;
         }
         if (sh.shadow) put(ref);
         if (has_lod) put(lod);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     }
-    if (err) return;
-    send(kSfidSampler, msg_desc(n, 4, false) | sampler_desc(bti, x.unit, msg), 0, false);
-
-    // results
-    const bool float_ret = !txs;
     Opnd res[4];
-    for (uint32_t c = 0; c < 4; ++c) {
-        if (!(x.dst.mask >> c & 1)) continue;
-        res[c] = vtmp(Type::kUD);
-        VInst& v = emit(Op::kMov, x.dst.sat && float_ret ? typed(res[c], Type::kF) : res[c],
-                        resp(c, x.dst.sat && float_ret ? Type::kF : Type::kUD));
-        v.i.sat = x.dst.sat && float_ret;
-    }
+    sample(sm, arg, res, x.dst.mask & S::kMaskAll, x.dst.sat && !txs);
+    if (err) return;
     for (uint32_t c = 0; c < 4; ++c) {
         if (!(x.dst.mask >> c & 1)) continue;
         if (in_memory(x.dst)) array_write(x.dst, c, res[c]);
@@ -509,12 +604,13 @@ void Isel::urb_writes() {
     };
     for (uint32_t s = 0; s < slot.size(); s += 2) {
         const uint32_t ns = slot.size() - s >= 2 ? 2 : 1;
-        VInst& h = emit(Op::kMov, phys(kMsgBase, Type::kUD), phys(1, Type::kUD));
-        h.i.nomask = true;
-        for (uint32_t j = 0; j < ns; ++j)
-            for (uint32_t c = 0; c < 4; ++c) msg_mov(1 + 4 * j + c, comp(s + j, c));
         const bool last = s + ns >= slot.size();
-        send(kSfidUrb, msg_desc(1 + 4 * ns, 0, true) | (s & 0x7ff) << 4 | kUrbSimd8Write, 0, last);
+        const Opnd msg = payload(1 + 4 * ns, last);
+        msg_header(msg, phys(1, Type::kUD));
+        for (uint32_t j = 0; j < ns; ++j)
+            for (uint32_t c = 0; c < 4; ++c) msg_mov(msg, 1 + 4 * j + c, comp(s + j, c));
+        send(urb(Urb::kWrite, s, false, false), msg, 1 + 4 * ns, 0, true);
+        code.back().i.eot = last;
     }
 }
 
@@ -537,15 +633,17 @@ void Isel::rt_writes() {
     for (uint32_t r = 0; r < 8; ++r) {
         const bool null_rt = last == kNone;
         if (!null_rt && color[r] == kNone) continue;
-        for (uint32_t c = 0; c < 4; ++c)
-            msg_mov(c, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
-        uint32_t mlen = 4;
-        if (depth_out != kNone) msg_mov(mlen++, vreg(out_v(depth_out, 0), Type::kUD));
         const bool is_last = null_rt || r == last;
-        const uint32_t desc = msg_desc(mlen, 0, false) | r | kRtSimd8SingleSource << 8 | (is_last ? 1u << 12 : 0) |
-                              kRtWrite << 14;
-        const uint32_t ex = r << 12 | (null_rt ? 1u << 20 : 0);
-        send(kSfidRenderCache, desc, ex, is_last, true);
+        const uint32_t mlen = (depth_out != kNone ? 5 : 4) * wr;
+        const Opnd msg = payload(mlen, is_last);
+        for (uint32_t c = 0; c < 4; ++c)
+            msg_mov(msg, c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
+        if (depth_out != kNone) msg_mov(msg, 4 * wr, vreg(out_v(depth_out, 0), Type::kUD));
+        RtMsg rt;
+        rt.bti = rt.index = static_cast<uint8_t>(r), rt.simd = static_cast<uint8_t>(simd);
+        rt.last = is_last, rt.null_rt = null_rt;
+        send(rt_write(rt), msg, mlen, 0);
+        code.back().i.op = Op::kSendc, code.back().i.eot = is_last;
         if (p.kills) code.back().i.pred = kPredNormal, code.back().i.flag = 2;
         if (null_rt) break;
     }
