@@ -45,7 +45,8 @@ struct BuiltinRef {
 
 // Fragment shader with lowered state: alpha function code and replaced texture coordinate sets
 struct FsVariant {
-    uint32_t af, coords, faces, clamp, flat, id; // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours
+    // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours; up: dFdy for bottom-up targets
+    uint32_t af, coords, faces, clamp, flat, up, id;
 };
 
 struct ProgObj {
@@ -61,6 +62,7 @@ struct ProgObj {
     sl::Program prg;
     Vec<char> log;
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0;
+    int8_t fs_ddy = -1; // the fragment shader has y derivatives, -1 before the first draw
     Vec<uint32_t> cb[sl::kLinkStages]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
     Vec<uint32_t> block_bind;          // uniform buffer binding point per block
@@ -537,7 +539,7 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.gs_id);
     pipe_shader_destroy(p.vs_raw_id);
     for (uint32_t& id : p.vs_clip_id) pipe_shader_destroy(id), id = 0;
-    p.vs_id = p.fs_id = p.gs_id = p.vs_raw_id = 0;
+    p.vs_id = p.fs_id = p.gs_id = p.vs_raw_id = 0, p.fs_ddy = -1;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
     gpu::shader::interp::destroy(p.vs_cpu);
@@ -1753,27 +1755,31 @@ uint32_t wrap(GLenum w) {
     return static_cast<uint32_t>(r);
 }
 
-// Colour target of each draw buffer, 0 for none; GL_FRONT_AND_BACK and GL_LEFT write both window buffers.
+// Colour target of each draw buffer, handle 0 for none; GL_FRONT_AND_BACK and GL_LEFT write both window buffers.
 // Returns the count up to the last target.
-uint32_t draw_targets(uint32_t out[kMaxDrawBuffers]) {
+uint32_t draw_targets(GlImagePlace out[kMaxDrawBuffers]) {
     const GlContext& g = ctx();
-    if (!g.bound_fbo) return window_draw_bos(g, out);
-    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) out[i] = i < g.dfb.ncolors ? g.dfb.colors[i] : 0u;
-    return g.dfb.ncolors;
+    uint32_t win[kMaxDrawBuffers] = {};
+    const uint32_t n = g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, win);
+    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i)
+        out[i] = i >= n ? GlImagePlace{} : g.bound_fbo ? g.dfb.color_at[i] : GlImagePlace{win[i], 0u, 0u};
+    return n;
 }
 
 void emit_targets() {
-    uint32_t color[kMaxDrawBuffers] = {};
-    const uint32_t zs = active_zs_bo(ctx()), n = draw_targets(color);
-    // sRGB buffers take stored values unless GL_FRAMEBUFFER_SRGB encodes
+    GlImagePlace color[kMaxDrawBuffers];
     const GlContext& g = ctx();
+    const uint32_t n = draw_targets(color);
+    const GlImagePlace zs = g.bound_fbo ? g.dfb.zs_at : GlImagePlace{g.z_bo, 0u, 0u};
+    // sRGB buffers take stored values unless GL_FRAMEBUFFER_SRGB encodes
     const bool raw = g.bound_fbo && g.dfb.any_srgb && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
     const uint32_t len = 5 + (raw ? 4 : 3) * n;
     uint32_t w[5 + 4 * kMaxDrawBuffers];
     hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(len));
-    w[1] = n, w[2] = zs ? zs : abi::kPipeNone, w[3] = 0, w[4] = 0;
-    for (uint32_t i = 0; i < n; ++i) w[5 + 3 * i] = color[i] ? color[i] : abi::kPipeNone, w[6 + 3 * i] = 0, w[7 + 3 * i] = 0;
-    for (uint32_t i = 0; raw && i < n; ++i) w[5 + 3 * n + i] = color[i] ? static_cast<uint32_t>(raw_fmt(g.dfb.fmts[i])) : 0u;
+    w[1] = n, w[2] = zs.handle ? zs.handle : abi::kPipeNone, w[3] = zs.level, w[4] = zs.layer;
+    for (uint32_t i = 0; i < n; ++i)
+        w[5 + 3 * i] = color[i].handle ? color[i].handle : abi::kPipeNone, w[6 + 3 * i] = color[i].level, w[7 + 3 * i] = color[i].layer;
+    for (uint32_t i = 0; raw && i < n; ++i) w[5 + 3 * n + i] = color[i].handle ? static_cast<uint32_t>(raw_fmt(g.dfb.fmts[i])) : 0u;
     emit(key_of(GpuCmdOp::kPipeSetTargets), w, len);
 }
 
@@ -1823,7 +1829,7 @@ void emit_fragment_ops(bool raw = false) {
     w[1] = logic, w[2] = g.logic_op - GL_CLEAR;
     emit(key_of(GpuCmdOp::kPipeSetLogicOp), w, 3);
     // Attachments blend by their draw buffer, all colour buffers of the window by the first one
-    uint32_t color[kMaxDrawBuffers];
+    GlImagePlace color[kMaxDrawBuffers];
     const uint32_t nrt = draw_targets(color);
     for (uint32_t rt = 0; rt < (nrt > 1u ? nrt : 1u); ++rt) {
         // Formats without alpha keep it at 1: destination alpha factors read it as 1 (as Mesa st_atom_blend.c)
@@ -1894,19 +1900,22 @@ bool coord_upper_left() {
     return fp && fp->prg.ok && fp->prg.origin_upper_left;
 }
 
+// The pipe counts rows from the first one, which is GL row 0 in bottom-up targets only: what GL calls lower left is
+// the pipe's upper left there.
 void emit_raster() {
     GlContext& g = ctx();
-    const bool upper = coord_upper_left();
+    const bool upper = coord_upper_left(), up = draw_up(g);
     uint32_t w[12];
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
-    w[1] = fbits(g.vp.x), w[2] = fbits(g.vp.y + g.vp.height), w[3] = fbits(g.vp.width), w[4] = fbits(-g.vp.height);
+    w[1] = fbits(g.vp.x), w[2] = fbits(up ? g.vp_gl_y : g.vp.y + g.vp.height);
+    w[3] = fbits(g.vp.width), w[4] = fbits(up ? g.vp.height : -g.vp.height);
     w[5] = fbits(g.vp.min_depth), w[6] = fbits(g.vp.max_depth);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
 
     hdr(w, GpuCmdOp::kPipeSetRaster, 11);
     const bool prog_size = glsl_active() ? g.prog_point_size : S()->points && point_attenuated(g);
-    w[1] = (g.front_ccw ? abi::kPipeRsFrontCcw : 0u) | (prog_size ? abi::kPipeRsProgPointSize : 0u) |
-           (g.sprite_lower_left ? abi::kPipeRsPointSpriteLowerLeft : 0u) |
+    w[1] = (g.front_ccw != up ? abi::kPipeRsFrontCcw : 0u) | (prog_size ? abi::kPipeRsProgPointSize : 0u) |
+           (g.sprite_lower_left != up ? abi::kPipeRsPointSpriteLowerLeft : 0u) |
            (g.poly_offset_fill ? abi::kPipeRsOffsetFill : 0u) |
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
@@ -1921,7 +1930,7 @@ void emit_raster() {
            ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on<GL_VERTEX_PROGRAM_TWO_SIDE>() : g.lighting_en && g.light_two_side)
                 ? abi::kPipeRsTwoSide : 0u) |
            (g.provoking == GL_FIRST_VERTEX_CONVENTION && !S()->quads ? abi::kPipeRsFlatFirst : 0u) |
-           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | (upper ? 0u : abi::kPipeRsFragCoordLowerLeft);
+           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | (upper != up ? 0u : abi::kPipeRsFragCoordLowerLeft);
     abi::PipeCull cull = abi::PipeCull::kNone;
     if (g.cull_en)
         cull = g.cull_face == GL_FRONT ? abi::PipeCull::kFront
@@ -2273,8 +2282,17 @@ void refresh_textures(const ProgObj& p) {
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size(); ++i)
         if (GlTexture* t = p.units[i] == kPixImageUnit ? nullptr : sampler_tex(g, p.units[i], sampler_tgt(p.prg.samplers[i]));
-            t && t->pipe_stale)
-            tex_pipe_refresh(*t);
+            t) {
+            if (t->pipe_stale) tex_pipe_refresh(*t);
+            if (t->base_level > 0) (void)glsl_tex_base_ready(*t); // may replace the storage of a render target
+        }
+}
+
+// dFdy is written for top-down targets
+bool reads_ddy(const gpu::shader::Module& m) {
+    for (const gpu::shader::Inst& in : m.code)
+        if (in.op == gpu::shader::Op::kDdy) return true;
+    return false;
 }
 
 uint32_t ff_alpha_code(const GlContext& g);
@@ -2290,7 +2308,9 @@ uint32_t fs_variant_id(ProgObj& p) {
     const uint32_t clamp = fragment_clamp(g) && (af || draw_unclamped(g));
     // With one colour qualified the other one still follows glShadeModel
     const uint32_t flat = g.shade_model == GL_FLAT && colors_qualified();
-    if (!af && !coords && !clamp && !flat) return p.fs_id;
+    if (p.fs_ddy < 0) p.fs_ddy = reads_ddy(p.prg.fs);
+    const uint32_t up = p.fs_ddy && draw_up(g);
+    if (!af && !coords && !clamp && !flat && !up) return p.fs_id;
     // The reference value takes a component no uniform uses, else a vec4 after the fragment stage's uniforms
     const uint32_t at = p.prg.spare[1] != sl::kNoSlot ? p.prg.spare[1] : static_cast<uint32_t>(p.prg.defaults[1].size());
     if (af) {
@@ -2300,7 +2320,7 @@ uint32_t fs_variant_id(ProgObj& p) {
         if (cb[at] != ref) cb[at] = ref, ++p.cb_gen[1];
     }
     for (const FsVariant& v : p.fs_variants)
-        if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp && v.flat == flat) return v.id ? v.id : p.fs_id;
+        if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp && v.flat == flat && v.up == up) return v.id ? v.id : p.fs_id;
     gpu::shader::Module m;
     uint32_t id = 0;
     if (copy_module(p.prg.fs, m)) {
@@ -2309,9 +2329,11 @@ uint32_t fs_variant_id(ProgObj& p) {
         for (gpu::shader::Io& in : m.inputs)
             if (flat && in.sem == gpu::shader::Sem::kColor && in.index < 2 && !p.prg.color_qualified[in.index])
                 in.interp = gpu::shader::Interp::kFlat;
-        if (sprite || alpha || sat_out || flat) id = create_pipe_shader(m);
+        for (gpu::shader::Inst& in : m.code)
+            if (up && in.op == gpu::shader::Op::kDdy) in.src[0].neg = !in.src[0].neg;
+        if (sprite || alpha || sat_out || flat || up) id = create_pipe_shader(m);
     }
-    p.fs_variants.push(FsVariant{af, coords, faces, clamp, flat, id});
+    p.fs_variants.push(FsVariant{af, coords, faces, clamp, flat, up, id});
     return id ? id : p.fs_id;
 }
 
@@ -2873,10 +2895,11 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     w[1] = p.vs_id, w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
-    w[1] = fbits(0.0f), w[2] = fbits(fh), w[3] = fbits(fw), w[4] = fbits(-fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
+    const bool up = draw_up(g);
+    w[1] = fbits(0.0f), w[2] = fbits(up ? 0.0f : fh), w[3] = fbits(fw), w[4] = fbits(up ? fh : -fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
     hdr(w, GpuCmdOp::kPipeSetRaster, 11);
-    w[1] = coord_upper_left() ? 0u : abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
+    w[1] = coord_upper_left() != up ? 0u : abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
     w[3] = w[4] = static_cast<uint32_t>(abi::PipePolyMode::kFill);
     w[5] = w[6] = w[7] = fbits(0.0f), w[8] = w[9] = fbits(1.0f), w[10] = 0;
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
@@ -4564,6 +4587,7 @@ void tex_pipe_grow(GlTexture& t) {
     for (uint32_t z = 0; z < t.pipe_d; ++z) glsl_blit(h, 0u, t.pipe_handle, 0u, rc, rc, clip, mask, false, z, z);
     gem_close(t.pipe_handle);
     t.pipe_handle = h, t.pipe_levels = levels;
+    fb_tex_moved(t);
 }
 
 // Moves the defined levels of the pipe texture into separate images and frees it
@@ -4607,6 +4631,7 @@ bool glsl_tex_base_ready(GlTexture& t) {
     if (t.pipe_handle) tex_pipe_evict(t);
     if (!tex_pipe_alloc(t, w, h, d)) return false;
     tex_images_adopt(t);
+    fb_tex_moved(t);
     return (t.pipe_defined >> b & 1u) != 0u;
 }
 
@@ -5273,12 +5298,12 @@ void glsl_init_samples(uint32_t tex, bool zs) {
     push_words(w, 8);
 }
 
-void glsl_fill_components(uint32_t handle, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask) {
+void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask) {
     if (!ctx().glsl) return;
     flush_tris();
     uint32_t w[10];
     hdr(w, GpuCmdOp::kPipeSetTargets, 8);
-    w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = handle, w[6] = w[7] = 0u;
+    w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = at.handle, w[6] = at.level, w[7] = at.layer;
     emit(key_of(GpuCmdOp::kPipeSetTargets), w, 8);
     hdr(w, GpuCmdOp::kPipeSetScissor, 6);
     w[1] = 1u, w[2] = r[0], w[3] = r[1], w[4] = r[2], w[5] = r[3];
@@ -5295,16 +5320,16 @@ void glsl_fill_components(uint32_t handle, abi::PipeFmt fmt, const uint32_t r[4]
 // Clears draw buffer i alone, the window's buffers for 0: bound as the only target with its colour mask
 void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
     GlContext& g = ctx();
-    uint32_t color[kMaxDrawBuffers] = {};
+    GlImagePlace color[kMaxDrawBuffers];
     const uint32_t n = draw_targets(color);
     emit_fragment_ops();
-    if (g.bound_fbo && (i >= n || !color[i])) return;
+    if (g.bound_fbo && (i >= n || !color[i].handle)) return;
     const abi::PipeFmt fmt = g.bound_fbo ? g.dfb.fmts[i] : kColorFmt;
     uint32_t w[10];
     if (g.bound_fbo && n > 1u) {
         const bool raw = fmt == kSrgbFmt && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
         hdr(w, GpuCmdOp::kPipeSetTargets, raw ? 9 : 8);
-        w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = color[i], w[6] = w[7] = 0u, w[8] = static_cast<uint32_t>(raw_fmt(fmt));
+        w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = color[i].handle, w[6] = color[i].level, w[7] = color[i].layer, w[8] = static_cast<uint32_t>(raw_fmt(fmt));
         emit(key_of(GpuCmdOp::kPipeSetTargets), w, raw ? 9u : 8u);
         const GLenum base = g.dfb.bases[i];
         const bool alpha = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA;
@@ -5325,7 +5350,7 @@ void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
 
 bool glsl_clear(GLbitfield mask, bool force) {
     GlContext& g = ctx();
-    uint32_t color[kMaxDrawBuffers];
+    GlImagePlace color[kMaxDrawBuffers];
     if (!g.glsl || !(force || window_in_part(g) || glsl_active() || ff_pipe_active() || g.scissor_en || color_write_mask(g, true) != 0xf || !g.depth_write ||
                     g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
     emit_fragment_ops();

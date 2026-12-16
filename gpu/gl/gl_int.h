@@ -434,6 +434,11 @@ struct GlTexRt {
 
 // Framebuffer as rendering and reading resolve it (window or FBO). The attachments of an FBO share their storage height,
 // so that GL row 0 is the last row of all of them: height is that, width the smallest one.
+// Where the image of an attachment lies in its storage
+struct GlImagePlace {
+    uint32_t handle, level, layer;
+};
+
 struct GlFbView {
     GLenum   status;
     uint32_t color, target, zs, width, height; // color: first colour buffer; target: it or the fixed-function stand-in
@@ -447,6 +452,7 @@ struct GlFbView {
     bool     any_wide;                           // fmt_wide holds for a colour buffer
     bool     any_int;                            // a colour buffer has integer components
     uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
+    GlImagePlace color_at[kMaxDrawBuffers], zs_at;
     GLenum   bases[kMaxDrawBuffers];
     abi::PipeFmt fmts[kMaxDrawBuffers];
     uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
@@ -746,7 +752,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<GlTexRt>     tex_rts;
     GlFbView  dfb, rfb;          // bound draw and read FBOs (unused for the window)
     float     vp_gl_y;           // viewport and scissor in GL window coordinates (origin bottom-left)
-    uint32_t  coord_w, coord_h;  // draw framebuffer size the top-down viewport and scissor were derived for
+    uint32_t  coord_w, coord_h;  // draw framebuffer size the viewport and scissor were derived for
+    bool      coord_up;          // draw_up() then
     int32_t   sc_gl[4];
     GlTexUnit tex_units[kMaxTexUnits];
     GlTexture def_tex[kTgtCount]; // texture objects named 0 (GL 2.1 section 3.8.12), bound as kDefTex + target
@@ -1329,6 +1336,11 @@ bool tex_ms_ok();                   // GL_ARB_texture_multisample
 uint32_t sample_count(uint32_t n);  // smallest supported count of at least n samples, 0 for none
 GLenum fb_base_format(GLenum ifmt); // base format of a renderable internal format, GL_NONE for others
 bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples);
+// Pipe drivers render into the images of framebuffer objects themselves, with GL row 0 as the first one like textures.
+// Window buffers, and all render targets of fixed-function hardware, are top-down.
+inline bool fbo_direct(const GlContext& g) { return g.glsl && (g.caps & abi::kDrmCapPipeHw) != 0u; }
+inline bool draw_up(const GlContext& g) { return g.bound_fbo && fbo_direct(g); }
+inline bool read_up(const GlContext& g) { return g.read_fbo && fbo_direct(g); }
 inline uint32_t active_fb_width(const GlContext& g) { return g.bound_fbo ? g.dfb.width : g.width; }
 inline uint32_t active_fb_height(const GlContext& g) { return g.bound_fbo ? g.dfb.height : g.height; }
 inline uint32_t active_zs_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.zs : g.z_bo; }
@@ -1567,6 +1579,11 @@ uint32_t fb_read_color(const GlContext& g);
 uint32_t fb_read_width(const GlContext& g);
 uint32_t fb_read_height(const GlContext& g);
 uint32_t fb_read_zs(const GlContext& g);
+uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt, uint32_t samples = 0); // 2D surface or render target
+void gem_free(uint32_t& h);
+GlImagePlace fb_color_place(const GlContext& g); // of the read buffers
+GlImagePlace fb_zs_place(const GlContext& g);
+void fb_tex_moved(const GlTexture& t); // its pipe storage was replaced
 bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
 void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
@@ -1678,7 +1695,7 @@ bool sub_format_ok(const GlTexture& t, GLenum format, GLenum type); // sub-image
 GlTexture* param_tex(GLenum target); // bound texture of a glTexParameter target
 void glsl_init_samples(uint32_t tex, bool zs); // initial contents of a multisampled renderbuffer
 // Sets the components in mask of a colour target to those of (0, 0, 0, 1) within the rectangle r
-void glsl_fill_components(uint32_t handle, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
+void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
 // Rows of stored texels that reach the client without pixel transfer operations or conversion of each component
 enum class PxRow : uint8_t { kNone, kBytes, kFloats };
 PxRow px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum type);

@@ -4788,20 +4788,21 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     // Depth images copy the depth buffer, packed depth/stencil images the stencil too
     const bool depth = depth_base(t.base_fmt);
     if (!depth && !read_class_ok(fmt)) return;
-    const uint32_t src = depth ? (read_has_depth(g) ? fb_read_zs(g) : 0u) : fb_read_color(g);
-    if (!src) return set_err(GL_INVALID_OPERATION);
+    const GlImagePlace src = !depth ? fb_color_place(g) : read_has_depth(g) ? fb_zs_place(g) : GlImagePlace{};
+    if (!src.handle) return set_err(GL_INVALID_OPERATION);
     // Whole texels of one depth format copy fastest; the stencil of depth textures has no meaning
     const bool stencil = t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : read_zs_fmt(g) == fmt;
     const uint32_t mask = !depth ? abi::kPipeBlitColor : abi::kPipeBlitDepth | (stencil ? abi::kPipeBlitStencil : 0u);
     flush_tris();
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
     const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
-    const int32_t s[4] = {x, fb_h - y, x + width, fb_h - (y + height)};
+    const bool up = read_up(g);
+    const int32_t s[4] = {x, up ? y : fb_h - y, x + width, up ? y + height : fb_h - (y + height)};
     const uint32_t clip[4] = {0u, 0u, at.w, at.h};
     // Colour copies keep the stored values
     const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_fmt(fmt);
     const abi::PipeFmt sf = depth ? abi::PipeFmt::kNone : g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt;
-    glsl_blit(at.handle, at.level, src, 0u, d, s, clip, mask, false, cube && at.stored ? 0u : layer, 0u, df, sf);
+    glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : layer, src.layer, df, sf);
     g.state_dirty = true;
     tex_changed(t);
 }
@@ -6330,9 +6331,12 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
             if (tp->pipe_stale) tex_pipe_refresh(*tp);
             // Bottom-up GL rows of the read buffer to the texture's bottom-up rows
             const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
-            const int32_t s[4] = {x, static_cast<int32_t>(fb_h) - y, x + width, static_cast<int32_t>(fb_h) - (y + height)};
+            const int32_t top = static_cast<int32_t>(fb_h);
+            const bool up = read_up(g);
+            const int32_t s[4] = {x, up ? y : top - y, x + width, up ? y + height : top - (y + height)};
+            const GlImagePlace src = fb_color_place(g);
             const uint32_t clip[4] = {0u, 0u, tw, th};
-            glsl_blit(tp->pipe_handle, 0u, col_bo, 0u, d, s, clip, abi::kPipeBlitColor, false, 0u, 0u, raw_fmt(tp->pipe_fmt),
+            glsl_blit(tp->pipe_handle, 0u, src.handle, src.level, d, s, clip, abi::kPipeBlitColor, false, 0u, src.layer, raw_fmt(tp->pipe_fmt),
                       g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt);
             tp->pipe_defined |= 1u;
             tp->gem_stale = true;
@@ -6518,8 +6522,6 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     // OpenGL glReadPixels y=0 is bottom of framebuffer; VRAM y=0 is top.
     const uint32_t fb_w = fb_read_width(g);
     const uint32_t fb_h = fb_read_height(g);
-    const uint32_t col_bo = fb_read_color(g);
-    const uint32_t target = (depth || stencil) ? zs : (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = fb_read_alpha(g);
     const GLenum base = g.read_fbo ? g.rfb.color_base : window_base(g);
     const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
@@ -6536,16 +6538,30 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const GLsizei r_off_y = cy0 - y;
     const GLsizei clip_w = cx1 - cx0;
     const GLsizei clip_h = cy1 - cy0;
-    const auto vram_y = static_cast<uint32_t>(static_cast<int32_t>(fb_h) - cy1);
+    const bool up = read_up(g);
+    auto src_x = static_cast<uint32_t>(cx0), src_y = static_cast<uint32_t>(up ? cy0 : static_cast<int32_t>(fb_h) - cy1);
     const uint32_t words = fmt_words(zf);
+    // Reads address levels, but no layers: those go through a scratch image
+    GlImagePlace at = depth || stencil ? fb_zs_place(g) : fb_color_place(g);
+    uint32_t scratch = 0u;
+    if (at.layer) {
+        if (!(scratch = gem_new(static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h), zf))) return set_err(GL_OUT_OF_MEMORY);
+        const int32_t d[4] = {0, 0, clip_w, clip_h};
+        const int32_t s[4] = {cx0, static_cast<int32_t>(src_y), cx1, static_cast<int32_t>(src_y) + clip_h};
+        const uint32_t clip[4] = {0u, 0u, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h)};
+        const uint32_t mask = depth || stencil ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
+        glsl_blit(scratch, 0u, at.handle, at.level, d, s, clip, mask, false, 0u, at.layer);
+        flush_cs();
+        at = {scratch, 0u, 0u}, src_x = src_y = 0u;
+    }
     const bool clamp = read_clamp(g);
     PxRow direct = depth || stencil ? PxRow::kNone : px_row_kind(zf, base, format, type);
     if (clamp && direct == PxRow::kFloats) direct = PxRow::kNone;
-    RectReader rd(target, 0u, static_cast<uint32_t>(cx0), vram_y, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h),
-                  words);
+    RectReader rd(at.handle ? at.handle : abi::kDrmHandleScanout, at.level, src_x, src_y, static_cast<uint32_t>(clip_w),
+                  static_cast<uint32_t>(clip_h), words);
     for (ReadTile tile; rd.next(tile);) {
         for (uint32_t r = 0; r < tile.h; ++r) {
-            const size_t gl_row = static_cast<size_t>(r_off_y + clip_h) - 1u - (tile.y + r);
+            const size_t row = tile.y + r, gl_row = static_cast<size_t>(r_off_y) + (up ? row : static_cast<size_t>(clip_h) - 1u - row);
             uint8_t* drow = dst + (gl_row + g.pack_skip_rows) * pack_stride +
                             (static_cast<size_t>(r_off_x) + tile.x + g.pack_skip_px) * bpp;
             const uint32_t* srow = tile.row(r);
@@ -6585,6 +6601,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
             }
         }
     }
+    gem_free(scratch);
 }
 
 // The data store lives in client memory: a mapping is a pointer into it (GL 2.1 section 2.9.1, ARB_map_buffer_range)

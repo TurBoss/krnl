@@ -104,7 +104,7 @@ void glGetMultisamplefv(GLenum pname, GLuint index, GLfloat* val) {
     const uint32_t n = draw_samples(ctx());
     if (index >= n) return set_err(GL_INVALID_VALUE);
     const float* p = gpu::pipe::sample_positions(n)[index];
-    if (val) val[0] = p[0], val[1] = 1.0f - p[1];
+    if (val) val[0] = p[0], val[1] = draw_up(ctx()) ? p[1] : 1.0f - p[1];
 }
 
 void glSampleMaski(GLuint maskNumber, GLbitfield mask) {
