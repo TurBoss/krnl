@@ -1968,7 +1968,7 @@ bool hw_tex_copy(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t 
     return true;
 }
 
-// Half-size mip level: a bilinear blit with centre origin. Positions address texel centres (pipe.cc blit_axis):
+// Half-size mip level: a bilinear blit with centre origin. Positions address texel centres (g80_state.h blit_axis):
 // pixel i reads at step * i + step / 2 - 0.5, so 2:1 averages each 2x2 block; NPOT steps are 32.32 fixed point.
 bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h, uint8_t tex_fmt) {
     Device& d = dev(self);

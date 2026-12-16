@@ -1440,35 +1440,6 @@ bool blit_formats(PipeFmt df, PipeFmt sf, uint32_t& dfmt, uint32_t& sfmt) {
     return rgba8(df) && rgba8(sf) && !nv::g80::noconv_2d(dfmt) && !nv::g80::noconv_2d(sfmt);
 }
 
-// Destination pixels [d0, d0 + n) of a 2D engine blit axis: pixel d0 + i samples source o + step * i (32.32).
-struct BlitSpan {
-    uint32_t d0, n;
-    int64_t o, step;
-};
-
-// 2D engine positions address texel centres (BLIT_CONTROL centre origin): pixel i reads o + step * i rounded to the
-// nearest texel, or filters around it (G86: a 2:1 bilinear blit from origin 0 does not average). GL samples the
-// source at the destination pixel centre, s0 + (i + 0.5) * sn / dn, so the origin moves by half a step less half a
-// texel. Upscales from s0 = 0 begin below texel 0 ([-0.5, 0)); those pixels read texel 0 in a span of their own.
-uint32_t blit_axis(uint32_t d0, uint32_t dn, uint32_t s0, uint32_t sn, bool mirror, BlitSpan out[2]) {
-    const auto step = static_cast<int64_t>(nv::g80::step_32_32(sn, dn, mirror));
-    constexpr int64_t kHalf = int64_t{1} << 31;
-    const int64_t o = mirror ? (int64_t{s0 + sn - 1} << 32) + kHalf + step / 2 : (int64_t{s0} << 32) - kHalf + step / 2;
-    // pixels at negative positions, a prefix (a suffix when mirrored); only upscales (|step| < 1) start in [-0.5, 0)
-    const int64_t low = mirror ? o + step * int64_t{dn - 1} : o;
-    uint32_t k = 0;
-    if (low < 0) {
-        const auto neg = static_cast<uint32_t>(-low), st = static_cast<uint32_t>(mirror ? -step : step);
-        k = neg / st + (neg % st != 0);
-        if (k > dn) k = dn;
-    }
-    uint32_t n = 0;
-    if (!mirror && k) out[n++] = {d0, k, int64_t{s0} << 32, 0};
-    if (k < dn) out[n++] = {mirror ? d0 : d0 + k, dn - k, mirror ? o : o + step * k, step};
-    if (mirror && k) out[n++] = {d0 + dn - k, k, int64_t{s0} << 32, 0};
-    return n;
-}
-
 bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
@@ -1493,8 +1464,8 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (dvk == View::kStaged) dv = {stage_va + doff, dpitch, dr.w, dr.h, false, dfmt}, d2.x = d2.y = 0;
     // A pitch destination changes behind its clean copies and the padded and mip copies of textures
     if (!dcs && dst.pitch) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
-    BlitSpan xs[2], ys[2];
-    const uint32_t nx = blit_axis(d2.x, dr.w, s2.x, sr.w, mirror_x, xs), ny = blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
+    nv::g80::BlitSpan xs[2], ys[2];
+    const uint32_t nx = nv::g80::blit_axis(d2.x, dr.w, s2.x, sr.w, mirror_x, xs), ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
     Pb pb(d, 2 * kSurf2dWords + 6 * 2 + 2 + 4 * 13 + m2mf_words(sr.h) + m2mf_words(dr.h));
     if (!pb.ok()) return false;
@@ -1510,7 +1481,7 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     pb.mthd(k2d, 0x088c, scaled && filter == abi::PipeFilter::kLinear ? 0x10 : 0); // BLIT_CONTROL, centre origin
     for (uint32_t j = 0; j < ny; ++j)
         for (uint32_t i = 0; i < nx; ++i) {
-            const BlitSpan &x = xs[i], &y = ys[j];
+            const nv::g80::BlitSpan &x = xs[i], &y = ys[j];
             const auto lo = [](int64_t v) { return static_cast<uint32_t>(v); };
             const auto hi = [](int64_t v) { return static_cast<uint32_t>(static_cast<uint64_t>(v) >> 32); };
             pb.mthd(k2d, 0x08b0, x.d0, y.d0, x.n, y.n, lo(x.step), hi(x.step), lo(y.step), hi(y.step), lo(x.o), hi(x.o),
