@@ -129,6 +129,47 @@ bool color_blocks_blit(Device& d, const HwSurf& dst, const HwSurf& src, const Ax
     return rect_copy_zs(d, c);
 }
 
+// Depth of b into the depth buffer of another format or size, as a value
+bool depth_blit(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b, const P::Rect& dr) {
+    Aspect a;
+    HwSurf to, from;
+    const bool full = !(hw_caps(d).zs_combined && has_stencil(dst)) && dr.w == dst.width && dr.h == dst.height;
+    if (!target_aspect(d, src.fmt, ShadowKind::kDepth, a) || !zs_target(d, src, ShadowKind::kDepth, false, false, from) ||
+        !zs_target(d, dst, ShadowKind::kDepth, true, full, to))
+        return false;
+    from.format = fmt_tex(src.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !hw_caps(d).zs_combined ? P::PipeFmt::kZ32Float : src.fmt);
+    return rect_blit(d, to, dr, from, b, b.filter, false, true);
+}
+
+// Texels of one aspect as they are
+bool aspect_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, ShadowKind kind, const P::Blit& b, const P::Rect& dr) {
+    Aspect da, sa;
+    ZsCopy c;
+    if (!aspect(dst.fmt, kind, da) || !aspect(src.fmt, kind, sa)) return false;
+    const bool both = hw_caps(d).zs_combined && has_stencil(dst);
+    if (both) c.mask = da.mask;
+    if (hw_caps(d).zs_combined && da.channel != sa.channel) return false;
+    if (!target_aspect(d, dst.fmt, kind, da) || !target_aspect(d, src.fmt, kind, sa)) return false;
+    const bool full = !both && dr.w == dst.width && dr.h == dst.height;
+    if (!zs_target(d, src, kind, false, false, c.src) || !zs_target(d, dst, kind, true, full, c.dst)) return false;
+    c.r = dr, c.scaled = true;
+    c.steps[0] = P::blit_steps(b, 0, dr.x, dr.x + dr.w, src.width), c.steps[1] = P::blit_steps(b, 1, dr.y, dr.y + dr.h, src.height);
+    c.dst.format = da.view, c.src.format = sa.view, c.dst.integer = c.src.integer = true;
+    return rect_copy_zs(d, c);
+}
+
+// Depth or stencil between surfaces of other sizes or depth formats. The linear filter reduces depth alone.
+bool zs_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    const bool depth = b.mask & abi::kPipeBlitDepth, stencil = b.mask & abi::kPipeBlitStencil;
+    if ((stencil && (b.filter != abi::PipeFilter::kNearest || !has_stencil(src) || !has_stencil(dst))) || dst.mem.vram == src.mem.vram) return false;
+    const P::BlitSpan x = P::blit_span(b, 0, dst.width, src.width), y = P::blit_span(b, 1, dst.height, src.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    const bool texels = dst.fmt == src.fmt && b.filter == abi::PipeFilter::kNearest;
+    return (!depth || (texels ? aspect_blit_scaled(d, dst, src, ShadowKind::kDepth, b, dr) : depth_blit(d, dst, src, b, dr))) &&
+           (!stencil || aspect_blit_scaled(d, dst, src, ShadowKind::kStencil, b, dr));
+}
+
 } // namespace
 
 uint64_t ms_tex_size(const Device& d, const P::Texture& t) {
@@ -189,6 +230,7 @@ bool ms_clear_color(Device& d, const P::Surface& s, const P::Rect& r, const uint
 bool blit_region(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     const uint32_t zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
     const bool ms = dst.samples > 1 || src.samples > 1;
+    if (!ms && zs && (!P::unscaled(b) || dst.fmt != src.fmt)) return zs_blit_scaled(d, dst, src, b);
     if (!P::unscaled(b)) return false;
     if (!ms && (!zs || dst.mem.vram == src.mem.vram ||
                 zs == (abi::kPipeBlitDepth | (has_stencil(dst) ? abi::kPipeBlitStencil : 0u))))
