@@ -473,6 +473,7 @@ struct LowerIn {
     uint32_t sampler_lod = kNone; // Program::sampler_lod
     const Vec<Io>* need = nullptr; // outputs the next stage reads, written as zero if the shader leaves them out
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
+    Vec<uint32_t> const_data;   // out: read-only constant arrays placed after cbuf_vec4s, 4 lanes per vec4 slot
 };
 
 // Lowers main of a linked shader into m (unoptimized); false with log message on failure.

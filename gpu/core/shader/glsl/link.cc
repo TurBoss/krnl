@@ -998,8 +998,15 @@ bool Linker::lower(uint32_t s, Module& m) {
     Vec<uint8_t> targets;
     for (const SamplerUnit& u : p.samplers) targets.push(static_cast<uint8_t>(u.target));
     LowerIn in{&st(s), links[s].data(), p.uniform_vec4s[s], targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod[s],
-               !s && gs ? &p.gs.inputs : nullptr};
+               !s && gs ? &p.gs.inputs : nullptr, 0, {}};
     if (!lower_shader(in, m)) return false;
+    // Constant array data follows the stage's uniforms (and sampler LOD slots) in its constant buffer
+    if (!in.const_data.empty()) {
+        const size_t at = p.defaults[s].size();
+        if (!p.defaults[s].resize(at + in.const_data.size())) return false;
+        for (size_t k = 0; k < in.const_data.size(); ++k) p.defaults[s][at + k] = in.const_data[k];
+        p.uniform_vec4s[s] += static_cast<uint32_t>(in.const_data.size() / 4);
+    }
     for (uint32_t i = 0; i < p.samplers.size(); ++i) p.samplers[i].scalar |= in.scalar_shadow >> i & 1u;
     optimize(m);
     if (m.outputs.size() > kMaxIo || m.inputs.size() > kMaxIo) {
