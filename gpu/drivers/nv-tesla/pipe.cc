@@ -21,8 +21,8 @@ namespace {
 constexpr uint32_t kHwUnits = 16; // TEX_LIMITS 0x54: 16 samplers per stage
 constexpr uint32_t kTexelBufferMax = 1u << 27; // Mesa nv50_screen max_texel_buffer_elements (TIC 4 WIDTH: 30 bits)
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
-constexpr uint32_t kHwStage[P::kStages] = {kStageVp, kStageFp};
-constexpr uint32_t kHwProg[P::kStages] = {kProgVp, kProgFp};
+constexpr uint32_t kHwStage[P::kGfxStages] = {kStageVp, kStageFp};
+constexpr uint32_t kHwProg[P::kGfxStages] = {kProgVp, kProgFp};
 } // namespace
 
 struct QSlot {
@@ -41,12 +41,12 @@ struct PipeCtx {
         uint32_t seq;
         bool write;
     };
-    gpu::Vec<uint32_t> cb_shadow[P::kStages][kCbSlots]; // words last uploaded to c[slot] of the stage
+    gpu::Vec<uint32_t> cb_shadow[P::kGfxStages][kCbSlots]; // words last uploaded to c[slot] of the stage
     gpu::Vec<uint32_t> scratch;
-    bool cb_bound[P::kStages][kCbSlots]{};
-    uint64_t cb_obj[P::kStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
-    uint32_t cb_obj_bytes[P::kStages][kCbSlots]{};
-    TexCache tex[P::kStages][kHwUnits];
+    bool cb_bound[P::kGfxStages][kCbSlots]{};
+    uint64_t cb_obj[P::kGfxStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
+    uint32_t cb_obj_bytes[P::kGfxStages][kCbSlots]{};
+    TexCache tex[P::kGfxStages][kHwUnits];
     uint32_t tex_seq[kTexPipe]{};
     uint16_t tex_owner[kTexPipe]{};
     uint32_t tex_next = 0;
@@ -477,8 +477,8 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
         return no(d, "edge flags", ev(dr.prim));
     if (!linkage_fits(*vp, *fp, st.rs.flags & abi::kPipeRsTwoSide)) return no(d, "varying slots");
     if (!vertex_ok(d, st, *vp, dr)) return false;
-    const Prog* progs[P::kStages] = {vp, fp};
-    for (uint32_t s = 0; s < P::kStages; ++s) {
+    const Prog* progs[P::kGfxStages] = {vp, fp};
+    for (uint32_t s = 0; s < P::kGfxStages; ++s) {
         const G80Program& p = progs[s]->p;
         for (uint32_t u = 0; u < 32; ++u) {
             uint32_t level, levels;
@@ -837,7 +837,7 @@ void cb_define(Device& d, Pb& pb, uint32_t s, uint32_t slot, uint64_t va, uint32
 bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* const* progs) {
     PipeCtx& c = ctx(d);
     bool objects = false;
-    for (uint32_t s = 0; s < P::kStages; ++s) {
+    for (uint32_t s = 0; s < P::kGfxStages; ++s) {
         const G80Program& p = progs[s]->p;
         if (p.cbuf_mask & 1) {
             uint32_t aux[8];
@@ -1139,20 +1139,20 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     PipeCtx& c = ctx(d);
     if (!draw_ok(d, st, dr)) return false;
     batch_flush(d);
-    const Prog* progs[P::kStages] = {prog(st.vs), fp_for(d, st)};
+    const Prog* progs[P::kGfxStages] = {prog(st.vs), fp_for(d, st)};
     if (!a.pipe_state) c.valid = false, c.fetch_mask |= a.fetch_mask;
     if (!resident(d, progs[0]) || !resident(d, progs[1])) return no(d, "program larger than its code window");
 
     // Copies of sampled surfaces go back to their BOs; texture entries may wait on fences.
-    for (uint32_t s = 0; s < P::kStages; ++s)
+    for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u)
             if (progs[s]->p.tex_mask >> u & 1) {
                 const P::Texture& t = st.tex[s][src_unit(*progs[s], u)].tex;
                 resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
             }
-    uint32_t tic[P::kStages][kHwUnits]{}, tex_mask[P::kStages]{};
+    uint32_t tic[P::kGfxStages][kHwUnits]{}, tex_mask[P::kGfxStages]{};
     bool tex_written = false;
-    for (uint32_t s = 0; s < P::kStages; ++s)
+    for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u) {
             uint32_t level, levels;
             bool copy;
@@ -1211,7 +1211,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             }
             pb.mthd(k3d, mTexCacheCtl, 0x20); // texels may have been rendered or uploaded since the last draw
         }
-        for (uint32_t s = 0; s < P::kStages; ++s)
+        for (uint32_t s = 0; s < P::kGfxStages; ++s)
             for (uint32_t u = 0; u < kHwUnits; ++u)
                 if (tex_mask[s] >> u & 1) {
                     pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, tic[s][u] << 12 | u << 4 | 1);
@@ -1253,12 +1253,12 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
 
     const uint32_t seq = next_seq(d);
     const_cast<Prog*>(progs[0])->last_use = const_cast<Prog*>(progs[1])->last_use = seq;
-    for (uint32_t s = 0; s < P::kStages; ++s)
+    for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u)
             if (tex_mask[s] >> u & 1) c.tex_seq[tic[s][u] - kTexAccel] = seq;
     mark_used(d, t);
     busy_prune(d);
-    for (uint32_t s = 0; s < P::kStages; ++s)
+    for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u)
             if (tex_mask[s] >> u & 1) {
                 const P::Texture& t = st.tex[s][src_unit(*progs[s], u)].tex;
@@ -1274,7 +1274,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         vb_fetch_range(st, *progs[0], dr, slot, off, bytes);
         if (bytes) busy_add(d, d.scanout_vram + st.vb[slot].mem.vram + off, bytes, false);
     }
-    for (uint32_t s = 0; s < P::kStages; ++s)
+    for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t b = 1; b < kCbSlots; ++b)
             if ((progs[s]->p.cbuf_mask >> b & 1) && b != progs[s]->lodq_cb && st.cb[s][b - 1].mem.size)
                 busy_add(d, d.scanout_vram + st.cb[s][b - 1].mem.vram, st.cb[s][b - 1].mem.size, false);
@@ -2024,7 +2024,7 @@ void pipe_leave(Device& d, Pb& pb) {
     if (PipeCtx* c = a.pipe) {
         samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
         // fixed-function constants go to the driver buffers
-        for (uint32_t s = 0; s < P::kStages; ++s)
+        for (uint32_t s = 0; s < P::kGfxStages; ++s)
             for (uint32_t b = 0; b < kCbSlots; ++b)
                 if (c->cb_obj[s][b]) cb_define(d, pb, s, b, 0, 0);
     }

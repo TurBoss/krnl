@@ -57,7 +57,8 @@ bool compact_temps(Module& m, const Vec<uint8_t>& var_class, const char** err) {
         size_t o = 0;
         for (size_t i = 0; i < m.code.size(); ++i) {
             const Inst& in = m.code[i];
-            const bool dead = op_info(in.op).cls != OpClass::kCtl && in.dst.file == File::kTemp && in.dst.rel == kNoRel &&
+            const bool atom = in.op == Op::kAtomG || in.op == Op::kAtomS || in.op == Op::kAtomImg;
+            const bool dead = op_info(in.op).cls != OpClass::kCtl && !atom && in.dst.file == File::kTemp && in.dst.rel == kNoRel &&
                               in.dst.index < nt && arr_of[in.dst.index] == kNo && !read[in.dst.index];
             if (!dead) m.code[o++] = in;
         }

@@ -260,7 +260,7 @@ bool Front::pass_a() {
         case OpEntryPoint: {
             uint32_t words;
             if (in.wc < 4 || !str_ok(in, 3, words)) return fail("bad entry point");
-            const uint32_t model = opt_.stage == Stage::kVertex ? 0 : 4;
+            const uint32_t model = opt_.stage == Stage::kVertex ? 0 : opt_.stage == Stage::kFragment ? 4 : 5;
             if (entry_func_ == kNo && in[1] == model && (!opt_.entry || str_eq(in, 3, opt_.entry)))
                 entry_func_ = in[2], entry_ = off;
             break;
@@ -276,6 +276,14 @@ bool Front::pass_a() {
             case ModeEarlyFragmentTests: early_ = true; break;
             case ModeDepthReplacing: depth_repl_ = true; break;
             case ModeDepthGreater: case ModeDepthLess: case ModeDepthUnchanged: break;
+            case ModeLocalSize:
+            case ModeLocalSizeId:
+                if (in.wc < 6) return fail("short instruction", in.op);
+                for (uint32_t k = 0; k < 3; ++k) {
+                    if (in[2] == ModeLocalSize) local_size_[k] = in[3 + k];
+                    else local_id_[k] = in[3 + k];
+                }
+                break;
             default: return fail("unsupported execution mode", in[2]);
             }
             break;
@@ -900,9 +908,20 @@ bool Front::define_var(const In& in, bool local) {
         break;
     case ScPushConstant: v.backing = kBPush; break;
     case ScUniformConstant: v.backing = kBRes; break;
+    case ScWorkgroup: {
+        if (m_.stage != Stage::kCompute) return fail("workgroup variable outside a compute shader");
+        const uint32_t size = mem_size(vtype);
+        if (size == kNo || size > (1u << 16) - shared_) return fail("too much shared memory");
+        v.backing = kBShared, v.base = shared_;
+        shared_ += size;
+        break;
+    }
     default: return fail("unsupported storage class", sc);
     }
     vars_.push(v);
+    if (vars_.failed()) return fail("out of memory");
+    if (m_.stage == Stage::kCompute && v.backing == kBUbo && storage_var(static_cast<uint32_t>(vars_.size() - 1)))
+        vars_.back().backing = kBSsbo;
     Ptr p;
     p.var = static_cast<uint32_t>(vars_.size() - 1), p.type = vtype;
     ptrs_.push(p);
@@ -974,7 +993,10 @@ bool Front::map_input(Var& v) {
     for (const IoLeaf& l : leaves_) {
         Sem sem = Sem::kGeneric;
         uint32_t index = 0;
-        if (l.builtin != kNo) {
+        if (m_.stage == Stage::kCompute) {
+            if (l.builtin == kNo) return fail("compute shader input without built-in");
+            if (!compute_input(l.builtin, sem)) return false;
+        } else if (l.builtin != kNo) {
             switch (l.builtin) {
             case BiVertexIndex: case BiVertexId: if (fs) return fail("bad input built-in", l.builtin); sem = Sem::kVertexId; break;
             case BiInstanceIndex: case BiInstanceId: if (fs) return fail("bad input built-in", l.builtin); sem = Sem::kInstanceId; break;
@@ -989,7 +1011,8 @@ bool Front::map_input(Var& v) {
             index = l.loc;
         }
         Interp ip = Interp::kSmooth;
-        if (l.flags & kDFlat || (fs && l.scalar != kTFloat && l.builtin == kNo)) ip = Interp::kFlat;
+        if (m_.stage == Stage::kCompute) ip = Interp::kFlat;
+        else if (l.flags & kDFlat || (fs && l.scalar != kTFloat && l.builtin == kNo)) ip = Interp::kFlat;
         else if (l.flags & kDNoPersp) ip = Interp::kNoPerspective;
         const uint8_t mask = static_cast<uint8_t>(mask_n(l.n) << l.comp);
         const uint32_t r = m_.input(sem, static_cast<uint8_t>(index), ip, mask);
@@ -1210,6 +1233,7 @@ bool Front::assign_bindings() {
         m_.cbuf(0, push_vec4s_);
         if (refl_) refl_->push_constant_size = push_size_;
     }
+    if (m_.stage == Stage::kCompute && !assign_compute()) return false;
     return ok() && !m_.failed();
 }
 
@@ -1252,6 +1276,7 @@ bool Front::run() {
     upper_left_ = opt_.stage != Stage::kFragment;
     if (!pass_a() || !finish_decorations() || !pass_b()) return false;
     if (opt_.stage == Stage::kFragment && !upper_left_) return fail("fragment shader without OriginUpperLeft");
+    if (opt_.stage == Stage::kCompute && !compute_modes()) return false;
     work_max_ = uint64_t{n_} * 64 + (1u << 20);
 
     const Func& f = funcs_[ids_[entry_func_].a];
@@ -1276,7 +1301,8 @@ bool Front::run() {
         refl_->stage = m_.stage;
         refl_->origin_upper_left = upper_left_, refl_->pixel_center_integer = pixel_int_;
         refl_->early_fragment_tests = early_, refl_->depth_replacing = depth_repl_, refl_->uses_discard = discard_;
-        if (refl_->inputs.failed() || refl_->outputs.failed() || refl_->ubos.failed() || refl_->textures.failed())
+        if (refl_->inputs.failed() || refl_->outputs.failed() || refl_->ubos.failed() || refl_->textures.failed() ||
+            refl_->sbufs.failed() || refl_->images.failed())
             return fail("out of memory");
     }
     return true;

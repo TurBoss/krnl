@@ -30,7 +30,11 @@
 // - TexBinding::kind tells libvk what to bind on a unit (all read with Txf / Txs at lod 0):
 //   kInputAttachment: the attachment view as k2D, read at ivec2(FragCoord.xy) + offset;
 //   kStorageImage: the image view; cube and cube array views are bound as k2DArray of their faces;
-//   kTexelBuffer: a k1D texture holding the VkBufferView range (width = texel count, format of the view).
+//   kTexelBuffer: a kBuffer texture holding the VkBufferView range (width = texel count, format of the view).
+// - Compute shaders access storage buffers, storage images and storage texel buffers directly: storage buffers get
+//   IR storage buffer bindings and storage images / texel buffers IR image units, each ranked from 0 by (set,
+//   binding, element) of the ones used (SpirvReflection::sbufs / images). Size queries of storage images also
+//   use a texture unit (kStorageImage). Workgroup variables are packed into IR shared memory without padding.
 // - Numbering is per module and stage: libvk maps descriptors through the reflection of each stage.
 // - Location based varyings and vertex attributes map to Sem::kGeneric with index = Location (+ slot for
 //   matrices / arrays); fragment outputs map to Sem::kColor with index = Location.
@@ -69,6 +73,25 @@ struct UboBinding {
     uint32_t size_offset = kNoBinding;         // OpArrayLength: byte offset of the range size in sizes_cbuf
 };
 
+// Compute shader storage buffer (IR storage buffer `unit`).
+struct SbufBinding {
+    uint32_t set = 0, binding = 0, index = 0;
+    uint8_t unit = 0;
+    bool writes = false;               // stores or atomics
+    uint32_t size_offset = kNoBinding; // OpArrayLength: byte offset of the range size in sizes_cbuf
+};
+
+// Compute shader storage image or storage texel buffer (IR image `unit`).
+struct ImageBinding {
+    uint32_t set = 0, binding = 0, index = 0;
+    uint8_t unit = 0;
+    TexTarget target = TexTarget::k2D; // cube (array) views are bound as k2DArray of their faces
+    TexRet ret = TexRet::kFloat;
+    bool buffer = false;               // storage texel buffer: a k1D view of the buffer range
+    bool writes = false;
+    uint32_t format = 0;               // SPIR-V ImageFormat (0 = Unknown)
+};
+
 enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool };
 
 struct IoBinding {
@@ -84,6 +107,10 @@ struct SpirvReflection {
     Vec<IoBinding> inputs, outputs;
     Vec<UboBinding> ubos;
     Vec<TexBinding> textures;
+    Vec<SbufBinding> sbufs;
+    Vec<ImageBinding> images;
+    uint32_t local_size[3] = {1, 1, 1}; // compute workgroup size
+    uint32_t shared_bytes = 0;
     uint32_t push_constant_size = 0; // bytes used in cbuf 0
     uint16_t sizes_cbuf = 0;         // hidden cbuf of storage buffer range sizes, 0 when unused
     uint32_t clip_distances = 0;     // clip distance components written
@@ -96,6 +123,8 @@ struct SpirvResolver {
     void* ctx = nullptr;
     int (*ubo)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // -> cbuf 1..15, all buffers
     int (*texture)(void* ctx, const TexBinding& key) = nullptr;                      // -> unit 0..31
+    int (*sbuf)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // compute -> 0..31
+    int (*image)(void* ctx, const ImageBinding& key) = nullptr;                      // compute -> 0..31
 };
 
 struct SpirvOptions {

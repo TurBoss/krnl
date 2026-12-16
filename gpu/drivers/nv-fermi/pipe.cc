@@ -28,10 +28,10 @@ struct PipeCtx {
     };
     Mem aux, ucb;
     Ring staging;
-    uint32_t aux_shadow[P::kStages][8]{};
-    gpu::Vec<uint32_t> cb_shadow[P::kStages][P::kMaxCbufs];
-    Slot slot[P::kStages][16];
-    TexCache tex[P::kStages][P::kMaxUnits];
+    uint32_t aux_shadow[P::kGfxStages][8]{};
+    gpu::Vec<uint32_t> cb_shadow[P::kGfxStages][P::kMaxCbufs];
+    Slot slot[P::kGfxStages][16];
+    TexCache tex[P::kGfxStages][P::kMaxUnits];
     uint32_t tex_seq[kTexEntries - kTexAccel]{};
     uint16_t tex_owner[kTexEntries - kTexAccel]{};
     uint32_t tex_next = 0;
@@ -47,7 +47,7 @@ struct PipeCtx {
 
 namespace {
 
-constexpr uint32_t kHwStage[P::kStages] = {0, 4}; // VP, FP bind groups
+constexpr uint32_t kHwStage[P::kGfxStages] = {0, 4}; // VP, FP bind groups
 constexpr uint32_t kAuxBytes = 256, kCbMax = 65536, kCbUser = 15;
 constexpr uint32_t kHwUnits = 16; // TEX_LIMITS 0x54: 16 samplers, 32 textures per stage
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
@@ -441,7 +441,7 @@ void cb_bind(Pb& pb, PipeCtx& c, uint32_t s, uint32_t slot, uint64_t va, uint32_
 
 bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* const* progs) {
     PipeCtx& c = ctx(d);
-    for (uint32_t s = 0; s < P::kStages; ++s) {
+    for (uint32_t s = 0; s < P::kGfxStages; ++s) {
         const Program* p = progs[s];
         if (!p) continue;
         uint32_t aux[8];
@@ -583,7 +583,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         m.emit(gpu::shader::Op::kRet);
         if (m.failed() || !(c.null_fs = program_create(d, m))) return no(d, "null fragment program");
     }
-    const Program* progs[P::kStages] = {st.vs ? prog(st.vs) : nullptr, st.fs ? prog(st.fs) : c.null_fs};
+    const Program* progs[P::kGfxStages] = {st.vs ? prog(st.vs) : nullptr, st.fs ? prog(st.fs) : c.null_fs};
     if (!progs[0] || !progs[1] || progs[0]->stage != 0 || progs[1]->stage != 1) return no(d, "program pair");
     if (!dr.count) return no(d, "empty draw");
     if (dr.indexed && (!st.ib.index_bytes || st.ib.index_bytes > 4 || st.ib.index_bytes == 3))
@@ -591,10 +591,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!a.pipe_state) c.valid = false;
 
     // Texture entries and barriers first: allocation may wait on fences.
-    uint32_t tic[P::kStages][kHwUnits]{};
-    uint32_t tex_mask[P::kStages]{};
+    uint32_t tic[P::kGfxStages][kHwUnits]{};
+    uint32_t tex_mask[P::kGfxStages]{};
     bool tex_written = false, tex_barrier = c.tex_dirty;
-    for (uint32_t s = 0; s < P::kStages; ++s)
+    for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
             if (!(progs[s]->tex_mask & (1u << u))) continue;
             const P::TexBinding& tb = st.tex[s][u];
@@ -655,7 +655,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             pb.imm(k3d, 0x1334, 0);
             pb.imm(k3d, 0x1330, 0);
         }
-        for (uint32_t s = 0; s < P::kStages; ++s) {
+        for (uint32_t s = 0; s < P::kGfxStages; ++s) {
             if (!tex_mask[s]) continue;
             const uint32_t hs = kHwStage[s];
             uint32_t n = 0;
@@ -954,8 +954,8 @@ bool pipe_init(Device& d) {
     auto* c = gpu::make<PipeCtx>();
     if (!c) return d.fail("pipe: no memory");
     d.accel->pipe = c;
-    c->aux = d.alloc(d.gpu_heap, kAuxBytes * P::kStages, 0x100);
-    c->ucb = d.alloc(d.gpu_heap, uint64_t{kCbMax} * P::kStages * P::kMaxCbufs, 0x100);
+    c->aux = d.alloc(d.gpu_heap, kAuxBytes * P::kGfxStages, 0x100);
+    c->ucb = d.alloc(d.gpu_heap, uint64_t{kCbMax} * P::kGfxStages * P::kMaxCbufs, 0x100);
     if (!d.accel->code_heap.init(kCodeAccel, kCodeSize - kCodeAccel)) return d.fail("pipe: no memory");
     if (!c->aux || !c->ucb || !c->staging.init(d, d.cpu_heap, kStagingShift, kStagingSegs))
         return d.fail("pipe: no vram");

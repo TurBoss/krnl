@@ -35,11 +35,12 @@ bool has_result(uint16_t op) {
     case OpCompositeConstruct: case OpCompositeExtract: case OpCompositeInsert: case OpCopyObject: case OpTranspose:
     case OpSampledImage: case OpImageFetch: case OpImage: case OpImageQuerySizeLod: case OpImageQuerySize:
     case OpImageQueryLevels: case OpImageGather: case OpImageDrefGather: case OpImageQueryLod: case OpBitcast: case OpCopyLogical: case OpSelect: case OpIAddCarry: case OpISubBorrow:
-    case OpUMulExtended: case OpSMulExtended: case OpArrayLength: case OpImageRead:
+    case OpUMulExtended: case OpSMulExtended: case OpArrayLength: case OpImageRead: case OpImageTexelPointer:
         return true;
     default: break;
     }
     return (op >= OpImageSampleImplicitLod && op <= OpImageSampleProjDrefExplicitLod) ||
+           (op >= OpAtomicLoad && op <= OpAtomicXor && op != OpAtomicStore) ||
            (op >= OpConvertFToU && op <= OpQuantizeToF16) || (op >= OpSNegate && op <= OpDot) ||
            (op >= OpAny && op <= OpIsInf) || (op >= OpLogicalEqual && op <= OpFUnordGreaterThanEqual && op != OpSelect) ||
            (op >= OpShiftRightLogical && op <= OpBitCount) || (op >= OpDPdx && op <= OpFwidthCoarse);
@@ -280,6 +281,7 @@ bool Front::emit_inst(const In& in) {
         if (!ok() || !x.local || x.kind != kIdNone) return fail("bad result id", in[2]);
         if (op != OpVariable && op != OpUndef && !ty(in[1])) return false;
     }
+    if (m_.stage == Stage::kCompute && (op == OpImageRead || op == OpImageWrite)) return image_cs(in);
     switch (op) {
     case OpUndef: return define_const(in);
     case OpVariable: return define_var(in, true);
@@ -332,14 +334,12 @@ bool Front::emit_inst(const In& in) {
         return image_inst(in);
     case OpArrayLength: return array_length(in);
     case OpImageWrite: return fail("image stores unsupported in vertex and fragment shaders", op);
-    case OpImageTexelPointer: return fail("image atomics unsupported in vertex and fragment shaders", op);
+    case OpImageTexelPointer: return texel_ptr(in);
     case OpAtomicFlagTestAndSet: case OpAtomicFlagClear: return fail("atomics unsupported", op);
-    // Storage writes, image stores and atomics are rejected, so a memory barrier has nothing to order
-    case OpMemoryBarrier: return true;
-    case OpControlBarrier: return fail("control barriers need compute or tessellation shaders", op);
+    case OpMemoryBarrier: case OpControlBarrier: return barrier(in);
     default: break;
     }
-    if (op >= OpAtomicLoad && op <= OpAtomicXor) return fail("atomics unsupported in vertex and fragment shaders", op);
+    if (op >= OpAtomicLoad && op <= OpAtomicXor) return atomic(in);
     if (op >= OpImageSampleImplicitLod && op <= OpImageSampleProjDrefExplicitLod) return image_inst(in);
     if ((op >= OpIEqual && op <= OpFUnordGreaterThanEqual) || op == OpIsNan || op == OpIsInf) return compare(in);
     if ((op >= OpSNegate && op <= OpVectorTimesScalar) || op == OpDot || op == OpAny || op == OpAll ||
@@ -890,17 +890,19 @@ bool Front::array_length(const In& in) {
     const Type* st = ty(p.type);
     const Type* rt = ty(in[1]);
     const Type* vt = ty(v.type);
-    if (!st || !rt || !vt || v.backing != kBUbo || !storage_var(p.var) ||
+    if (!st || !rt || !vt || (v.backing != kBUbo && v.backing != kBSsbo) || !storage_var(p.var) ||
         (vt->kind == kTArr ? vt->elem : v.type) != p.type || st->kind != kTStruct || !st->count ||
         in[4] != st->count - 1 || rt->kind != kTInt || rt->sign)
         return fail("bad OpArrayLength");
     const Member mb = members_[st->first + in[4]];
     const Type* at = ty(mb.type);
     if (!at || at->kind != kTRtArr || !at->stride || mb.d.offset == kNo) return fail("bad OpArrayLength");
-    const uint32_t stride = at->stride, off = mb.d.offset, key = cbuf_key(p.var, p.elem);
+    const bool ss = v.backing == kBSsbo;
+    const uint32_t stride = at->stride, off = mb.d.offset, key = ss ? sbuf_key(p.var, p.elem, false) : cbuf_key(p.var, p.elem);
     if (key == kNo) return false;
-    if (cbufs_[key].size_off == kNo) cbufs_[key].size_off = nsizes_++ * 4;
-    const uint32_t so = cbufs_[key].size_off;
+    uint32_t& size_off = ss ? sbufs_[key].size_off : cbufs_[key].size_off;
+    if (size_off == kNo) size_off = nsizes_++ * 4;
+    const uint32_t so = size_off;
     const Src size = csrc(kSizesBuf, so / 16, swz_rep(static_cast<uint8_t>((so / 4) & 3)));
     Src n = op2(Op::kISub, 1, op2(Op::kUMax, 1, size, imm_s(off)), imm_s(off));
     n = is_pow2(stride) ? op2(Op::kUShr, 1, n, imm_s(log2u(stride))) : op2(Op::kUDiv, 1, n, imm_s(stride));
@@ -960,13 +962,23 @@ bool Front::access_chain(const In& in) {
         uint32_t k = 0;
         const bool cst = const_u32(xi, k);
         if (!cst && !is_value(xi)) return fail("bad access chain index", xi);
-        const bool buf = v.backing == kBUbo || v.backing == kBPush;
+        const bool sh = v.backing == kBShared;
+        const bool buf = v.backing == kBUbo || v.backing == kBPush || v.backing == kBSsbo || sh;
         const bool reg = v.backing == kBReg || v.backing == kBOut;
         switch (t->kind) {
         case kTStruct: {
             if (!cst || k >= t->count) return fail("bad struct index");
             const Member mb = members_[t->first + k];
-            if (buf) {
+            if (sh) {
+                // packed workgroup layout: members follow each other
+                uint32_t moff = 0;
+                for (uint32_t j = 0; j < k; ++j) {
+                    const uint32_t e = mem_size(members_[t->first + j].type);
+                    if (e == kNo) return fail("bad workgroup variable type");
+                    moff += e;
+                }
+                p.off += moff;
+            } else if (buf) {
                 if (mb.d.offset == kNo) return fail("block member without Offset");
                 if (p.dyn == kNo && uint64_t{p.off} + mb.d.offset > (1u << 28)) return fail("offset too large");
                 p.off += mb.d.offset, p.mstride = mb.d.matrix_stride, p.row_major = (mb.d.flags & kDRowMajor) != 0;
@@ -982,15 +994,15 @@ bool Front::access_chain(const In& in) {
         case kTRtArr: {
             const Type* e = ty(t->elem);
             if (!e) return false;
-            const uint32_t eslots = e->slots, eelems = e->elems, stride = t->stride, len = t->count, et = t->elem;
+            const uint32_t eslots = e->slots, eelems = e->elems, stride = sh ? mem_size(t->elem) : t->stride, len = t->count, et = t->elem;
             if (v.backing == kBRes && !cst) {
                 if (p.dyn != kNo || !dyn_index(p, xi, eelems, false)) return fail("unsupported dynamic descriptor indexing");
-            } else if (v.backing == kBRes || (v.backing == kBUbo && p.type == v.type)) {
+            } else if (v.backing == kBRes || ((v.backing == kBUbo || v.backing == kBSsbo) && p.type == v.type)) {
                 if (!cst) return fail("dynamic uniform block array indexing unsupported");
                 if (t->kind == kTArr && k >= len) return fail("descriptor index out of range");
                 p.elem += k * (v.backing == kBRes ? eelems : 1);
             } else if (buf) {
-                if (!stride) return fail("array without ArrayStride");
+                if (!stride || stride == kNo) return fail("array without ArrayStride");
                 if (cst) {
                     if (p.dyn == kNo && uint64_t{p.off} + uint64_t{k} * stride > (1u << 28)) return fail("offset too large");
                     p.off += k * stride;
@@ -1012,7 +1024,7 @@ bool Front::access_chain(const In& in) {
             break;
         }
         case kTMat: {
-            const uint32_t ms = p.mstride, cols = t->count, et = t->elem;
+            const uint32_t ms = sh ? t->comps * 4u : p.mstride, cols = t->count, et = t->elem;
             if (buf) {
                 if (!ms) return fail("matrix without MatrixStride");
                 const uint32_t step = p.row_major ? 4 : ms;
@@ -1094,6 +1106,15 @@ bool Front::load_ptr(const Ptr& p, uint32_t rid, uint32_t type) {
     if (!t) return false;
     switch (v.backing) {
     case kBRes: return load_res(p, rid, type);
+    case kBSsbo:
+    case kBShared:
+        if (!t->slots || t->slots == kNo || p.texel != kNo) return fail("bad memory load type");
+        {
+            const uint32_t base = srcs_alloc(t->slots);
+            if (!ok() || !mem_access(p, type, base, 0, false)) return false;
+            set_val(rid, type, base);
+        }
+        return ok();
     case kBUbo:
     case kBPush:
         if (!t->slots || t->slots == kNo) return fail("bad buffer load type");
@@ -1154,6 +1175,7 @@ void Front::mark_written(const Ptr& p, uint32_t type) {
 
 bool Front::store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0) {
     Var& v = vars_[p.var];
+    if ((v.backing == kBSsbo || v.backing == kBShared) && p.texel == kNo) return mem_access(p, id(vid).type, slot0, vid, true);
     if (v.backing == kBUbo && storage_var(p.var))
         return fail("storage buffer stores unsupported in vertex and fragment shaders");
     if (v.backing != kBReg && v.backing != kBOut) return fail("store to read-only storage", v.sc);

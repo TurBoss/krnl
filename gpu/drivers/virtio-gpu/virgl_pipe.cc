@@ -690,7 +690,7 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
 
     // 6. Constant buffers (inline VIRGL_CCMD_SET_CONSTANT_BUFFER)
     const uint8_t* vram_base = reinterpret_cast<const uint8_t*>(const_cast<const uint32_t*>(self->pixels));
-    for (uint32_t s = 0u; s < kStages; ++s) {
+    for (uint32_t s = 0u; s < kGfxStages; ++s) {
         const gpu::shader::Module* mod = (s == 0u) ? st.vs_ir : st.fs_ir;
         if (!mod) continue;
         for (const gpu::shader::ConstBuf& cdecl : mod->cbufs) {
@@ -717,7 +717,7 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
     }
 
     // 7. Textures & Samplers
-    for (uint32_t s = 0u; s < kStages; ++s) {
+    for (uint32_t s = 0u; s < kGfxStages; ++s) {
         const gpu::shader::Module* mod = (s == 0u) ? st.vs_ir : st.fs_ir;
         if (!mod || mod->samplers.empty()) continue;
         uint32_t max_u = 0u;

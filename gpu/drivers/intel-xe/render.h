@@ -108,9 +108,9 @@ struct DrawSetup {
     gpu::pipe::Rect scissor;
     uint32_t fb_width = 1, fb_height = 1, samples = 1;
     gpu::pipe::Multisample ms;
-    HwSurf tex[gpu::pipe::kStages][eu::kMaxTexUnits];
-    gpu::pipe::Sampler samp[gpu::pipe::kStages][eu::kMaxTexUnits];
-    HwCbuf cb[gpu::pipe::kStages][gpu::pipe::kMaxCbufs];
+    HwSurf tex[gpu::pipe::kGfxStages][eu::kMaxTexUnits];
+    gpu::pipe::Sampler samp[gpu::pipe::kGfxStages][eu::kMaxTexUnits];
+    HwCbuf cb[gpu::pipe::kGfxStages][gpu::pipe::kMaxCbufs];
     HwVb vb[gpu::pipe::kMaxVertexBuffers];
     HwElem elem[gpu::pipe::kMaxAttribs];  // by VS input location
     bool elem_valid[gpu::pipe::kMaxAttribs] = {};

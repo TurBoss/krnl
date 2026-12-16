@@ -24,7 +24,7 @@ struct TexShape {
 
 TexShape shape(S::TexTarget t) {
     switch (t) {
-    case S::TexTarget::k1D: return {1, 1, false, false};
+    case S::TexTarget::k1D: case S::TexTarget::kBuffer: return {1, 1, false, false};
     case S::TexTarget::k2D: case S::TexTarget::kRect: return {2, 2, false, false};
     case S::TexTarget::k3D: case S::TexTarget::kCube: return {3, 3, false, false};
     case S::TexTarget::k1DArray: return {2, 1, false, true};

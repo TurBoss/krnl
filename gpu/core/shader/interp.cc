@@ -30,6 +30,7 @@ struct DInst {
     uint8_t unit = 0;
     TexTarget target = TexTarget::k2D;
     TexRet ret = TexRet::kFloat;
+    AtomOp atom = AtomOp::kAdd;
     uint8_t fm[3] = {};   // components fetched per source (destination slots)
     uint32_t jump = 0;    // If: Else or EndIf; Else: EndIf; EndLoop: Loop
     uint32_t close = 0;   // terminator of the innermost enclosing construct, or code size
@@ -63,6 +64,7 @@ namespace {
 
 bool float_mods(Op op) {
     const OpClass c = op_info(op).cls;
+    if (c == OpClass::kMem) return false;
     if (c == OpClass::kTex) return op != Op::kTxf && op != Op::kTxs;
     return c == OpClass::kF || c == OpClass::kAny;
 }
@@ -70,6 +72,7 @@ bool float_mods(Op op) {
 bool float_result(Op op) {
     if (op >= Op::kSlt && op <= Op::kSgt) return false;
     const OpClass c = op_info(op).cls;
+    if (c == OpClass::kMem) return false;
     return c == OpClass::kF || c == OpClass::kAny || (c == OpClass::kTex && op != Op::kTxs);
 }
 
@@ -283,6 +286,8 @@ Program* create(const Module& m) {
     Info& inf = p->info;
     inf.stage = m.stage, inf.temps = m.temps, inf.early_depth = m.early_depth, inf.color0_all = m.color0_all;
     inf.inputs = static_cast<uint32_t>(m.inputs.size()), inf.outputs = static_cast<uint32_t>(m.outputs.size());
+    for (uint32_t k = 0; k < 3; ++k) inf.local_size[k] = m.local_size[k];
+    inf.shared_bytes = m.shared_bytes;
     p->ins.append(m.inputs.data(), m.inputs.size());
     p->outs.append(m.outputs.data(), m.outputs.size());
     p->imm.append(m.imm.data(), m.imm.size());
@@ -302,9 +307,15 @@ Program* create(const Module& m) {
             break;
         }
         const OpInfo& oi = op_info(in.op);
-        d.op = in.op, d.unit = in.unit, d.target = in.target;
-        for (const Sampler& s : m.samplers)
-            if (s.unit == in.unit) d.ret = s.ret;
+        d.op = in.op, d.unit = in.unit, d.target = in.target, d.atom = in.atom;
+        const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
+        if (img) {
+            for (const Image& im : m.images)
+                if (im.unit == in.unit) d.ret = im.ret;
+        } else {
+            for (const Sampler& s : m.samplers)
+                if (s.unit == in.unit) d.ret = s.ret;
+        }
         const bool mods = float_mods(in.op);
         uint8_t fm = in.dst.mask & kMaskAll;
         if (in.op == Op::kDp2) fm = 0x3;
@@ -314,8 +325,13 @@ Program* create(const Module& m) {
         for (uint8_t i = 0; i < 3; ++i) {
             ok = ok && decode_src(m, *p, i < oi.srcs ? in.src[i] : Src{}, mods, d.s[i]);
             d.fm[i] = d.s[i].kind == kSNone ? 0 : fm;
+            // memory ops: address or coordinates, then the stored data (destination mask) or atomic operands
+            if (oi.cls == OpClass::kMem && d.s[i].kind != kSNone)
+                d.fm[i] = i == 0 ? (img ? 0xf : 0x1) : (in.op == Op::kStG || in.op == Op::kStS) ? fm : img && in.op == Op::kStImg ? 0xf : 0x1;
         }
-        if (oi.cls != OpClass::kCtl) ok = ok && decode_dst(m, in.dst, float_result(in.op), d.d) && d.d.kind != kDNone;
+        const bool st_op = in.op == Op::kStG || in.op == Op::kStS || in.op == Op::kStImg;
+        if (oi.cls != OpClass::kCtl) ok = ok && decode_dst(m, in.dst, float_result(in.op), d.d) && (st_op || d.d.kind != kDNone);
+        inf.barrier |= in.op == Op::kBarrier;
         inf.kills |= in.op == Op::kKill;
         inf.derivs |= in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxp ||
                      in.op == Op::kLodq;
@@ -357,16 +373,46 @@ void Machine::set_cbuf(uint16_t binding, const uint8_t* bytes, uint64_t n) {
 }
 
 uint32_t Machine::run(uint32_t lanes, bool quad) {
+    start(lanes, quad, false);
+    resume();
+    return lanes & kAllLanes & ~s_.killed;
+}
+
+void Machine::start(uint32_t lanes, bool quad, bool barriers) {
+    for (uint32_t o = 0; o < p_->info.outputs; ++o) file_[out_base_ + o] = Reg{};
+    s_ = {};
+    s_.exec = lanes & kAllLanes, s_.done = ~s_.exec & kAllLanes, s_.quad = quad, s_.barriers = barriers;
+    if (!s_.exec) s_.pc = static_cast<uint32_t>(p_->code.size());
+    executed_ = 0;
+}
+
+bool Machine::fork(Context& c) const {
+    c.s = s_;
+    return c.file.copy_from(file_) && c.stack.copy_from(stack_);
+}
+
+void Machine::swap(Context& c) {
+    const State s = s_;
+    s_ = c.s, c.s = s;
+    Vec<Reg> f(static_cast<Vec<Reg>&&>(file_));
+    file_ = static_cast<Vec<Reg>&&>(c.file);
+    c.file = static_cast<Vec<Reg>&&>(f);
+    Vec<Frame> k(static_cast<Vec<Frame>&&>(stack_));
+    stack_ = static_cast<Vec<Frame>&&>(c.stack);
+    c.stack = static_cast<Vec<Frame>&&>(k);
+}
+
+bool Machine::resume() {
     const Program& P = *p_;
     Reg* const R = file_.data();
     const uint32_t* const U = uni_.data();
-    for (uint32_t o = 0; o < P.info.outputs; ++o) R[out_base_ + o] = Reg{};
-    uint32_t exec = lanes & kAllLanes, done = ~exec & kAllLanes, killed = 0;
+    uint32_t exec = s_.exec, done = s_.done, killed = s_.killed;
     Frame* const st = stack_.data();
-    uint32_t sp = 0, loop = 0, n = 0, pc = 0;
+    uint32_t sp = s_.sp, loop = s_.loop, n = s_.n, pc = s_.pc;
+    const bool quad = s_.quad;
     const DInst* const code = P.code.data();
     const uint32_t len = static_cast<uint32_t>(P.code.size());
-    if (!exec) pc = len;
+    bool waiting = false;
     V a, b, c, r;
 
 #define F1 fetch(in.s[0], in.fm[0], R, U, a)
@@ -578,11 +624,40 @@ uint32_t Machine::run(uint32_t lanes, bool quad) {
             exec = 0;
             pc = in.close;
             continue;
+        case Op::kBarrier:
+            ++pc;
+            if (s_.barriers) {
+                waiting = true;
+                goto out;
+            }
+            continue;
+        case Op::kLdG:
+        case Op::kLdS:
+        case Op::kLdImg:
+        case Op::kAtomG:
+        case Op::kAtomS:
+        case Op::kAtomImg:
+        case Op::kStG:
+        case Op::kStS:
+        case Op::kStImg: {
+            F3;
+            r.r = Reg{};
+            if (mem_) {
+                const MemReq q{in.op, in.unit, in.target, in.ret, in.atom, static_cast<uint8_t>(dm), exec, {&a.r, &b.r, &c.r}, &r.r};
+                mem_(mem_user_, q);
+            }
+            if (in.d.kind == kDNone) {
+                ++pc;
+                continue;
+            }
+            break;
+        }
         default: ++pc; continue;
         }
         store(in.d, r, exec, R);
         ++pc;
     }
+out:
 #undef F1
 #undef F2
 #undef F3
@@ -596,8 +671,9 @@ uint32_t Machine::run(uint32_t lanes, bool quad) {
 #undef AU
 #undef BU
 #undef B
+    s_.exec = exec, s_.done = done, s_.killed = killed, s_.sp = sp, s_.loop = loop, s_.n = n, s_.pc = pc;
     executed_ = n;
-    return lanes & kAllLanes & ~killed;
+    return !waiting;
 }
 
 } // namespace gpu::shader::interp

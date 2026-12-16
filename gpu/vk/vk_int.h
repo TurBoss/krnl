@@ -191,7 +191,7 @@ struct StageProgram {
 struct Pipeline {
     VkPipelineBindPoint bind = VK_PIPELINE_BIND_POINT_GRAPHICS;
     PipelineLayout* layout = nullptr;
-    StageProgram vs, fs;
+    StageProgram vs, fs, cs;
     // fixed state; dynamic state bits select the command buffer values instead
     uint32_t dynamic = 0; // 1 << VkDynamicState
     abi::PipePrim prim = abi::PipePrim::kTriangles;
@@ -208,7 +208,7 @@ struct Pipeline {
 
 // Translated shader stages by SPIR-V, entry, stage and specialization; records are
 // {u64 key[2], u32 bytes, blob padded to 4 bytes}, the blob is the reflection and the IR wire format.
-constexpr uint8_t kCacheFormat = 1; // pipelineCacheUUID[15]: bumped when the record blob layout changes
+constexpr uint8_t kCacheFormat = 2; // pipelineCacheUUID[11]: bumped when the record blob layout changes
 struct PipelineCache {
     uint8_t uuid[VK_UUID_SIZE]{};
     Vec<uint8_t> data;

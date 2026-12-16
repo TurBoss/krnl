@@ -61,7 +61,7 @@ struct TexInfo {
 
 TexInfo tex_info(TexTarget t) {
     switch (t) {
-    case TexTarget::k1D: return {1, false, false, false};
+    case TexTarget::k1D: case TexTarget::kBuffer: return {1, false, false, false};
     case TexTarget::k2D: case TexTarget::k2DMS:
     case TexTarget::kRect: return {2, false, false, false};
     case TexTarget::k3D: return {3, false, false, false};

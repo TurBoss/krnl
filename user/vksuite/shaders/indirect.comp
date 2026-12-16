@@ -1,0 +1,14 @@
+#version 450
+// Writes indirect dispatch arguments, or counts the workgroups of an indirect dispatch
+layout(local_size_x = 2, local_size_y = 1, local_size_z = 2) in;
+layout(std430, binding = 0) buffer A { uvec4 args; uint groups; uint invocations; uvec4 num; } a;
+layout(push_constant) uniform P { uint pass; } pc;
+void main() {
+    if (pc.pass == 0u) {
+        if (gl_GlobalInvocationID == uvec3(0)) a.args = uvec4(3, 2, 2, 0);
+    } else {
+        if (gl_LocalInvocationIndex == 0u) atomicAdd(a.groups, 1u);
+        atomicAdd(a.invocations, 1u);
+        a.num = uvec4(gl_NumWorkGroups, 0);
+    }
+}
