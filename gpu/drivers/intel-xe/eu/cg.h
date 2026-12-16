@@ -176,7 +176,7 @@ struct Program {
 // the backend supports (the caller then runs it in software).
 bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err);
 
-// Geometry program that passes points, lines or triangles of a vertex shader on
-bool stream_pass(const gpu::shader::Module& vs, gpu::shader::GsPrim prim, gpu::shader::Module& out);
+// Geometry program that passes points, lines or triangles of a vertex shader on, with their primitive ids if asked for
+bool stream_pass(const gpu::shader::Module& vs, gpu::shader::GsPrim prim, bool prim_id, gpu::shader::Module& out);
 
 } // namespace fb::xe::eu

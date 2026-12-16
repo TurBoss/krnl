@@ -21,13 +21,14 @@ struct VarKey {
     uint16_t swizzle[eu::kMaxTexUnits] = {}; // channel selects the surfaces do not have (CgOptions::tex_swizzle)
     // Geometry programs with HwCaps::gs_streams
     uint8_t pass = 0;               // 1 + GsPrim: eu::stream_pass() of a vertex shader
+    bool pass_id = false;           // with the primitive ids
     bool polygon = false, pv_first = false, strip = false; // CgOptions::gs_*
     uint8_t id_shift = 0;           // CgOptions::prim_id_shift
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
-               polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift;
+               pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
@@ -152,7 +153,7 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(key.clamp >> (u * 3) & 7);
         ok = S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m);
     }
-    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), m);
+    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m);
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.src0_alpha = key.a0;
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
@@ -422,6 +423,7 @@ HwShader* stream_program(Device& d, const P::State& st, const P::Draw& dr, DrawS
     const bool lines = dr.prim == abi::PipePrim::kLines || dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop;
     s.gs_in = s.gs_out = points ? S::GsPrim::kPoints : lines ? S::GsPrim::kLines : S::GsPrim::kTriangles;
     key.pass = static_cast<uint8_t>(1 + static_cast<uint32_t>(s.gs_in));
+    key.pass_id = st.fs && any_program(ps(st.fs)).prim_id;
     key.polygon = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip || dr.prim == abi::PipePrim::kPolygon;
     return st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, key, s.vs->prog.vue, nullptr, &out) : nullptr;
 }

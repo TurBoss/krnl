@@ -407,14 +407,15 @@ void Isel::gs6(const S::Inst& x) {
 
 namespace fb::xe::eu {
 
-bool stream_pass(const gpu::shader::Module& vs, gpu::shader::GsPrim prim, gpu::shader::Module& out) {
+bool stream_pass(const gpu::shader::Module& vs, gpu::shader::GsPrim prim, bool prim_id, gpu::shader::Module& out) {
     namespace S = gpu::shader;
     out.stage = S::Stage::kGeometry, out.gs_in = out.gs_out = prim;
     const uint32_t n = S::gs_prim_vertices(prim);
     out.gs_max_vertices = static_cast<uint16_t>(n);
     for (const S::Io& io : vs.outputs) out.input(io.sem, io.index), out.output(io.sem, io.index, io.mask);
+    if (prim_id) out.input(S::Sem::kPrimitiveId), out.output(S::Sem::kPrimitiveId, 0, 1);
     for (uint32_t v = 0; v < n; ++v) {
-        for (uint32_t i = 0; i < out.outputs.size(); ++i) out.emit(S::Op::kMov, S::odst(i), S::gsrc(v, i));
+        for (uint32_t i = 0; i < out.outputs.size(); ++i) out.emit(S::Op::kMov, S::odst(i, out.outputs[i].mask), S::gsrc(gs_prim_input(out.inputs[i].sem) ? 0 : v, i));
         out.emit(S::Op::kEmit);
     }
     return !out.failed();
