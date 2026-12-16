@@ -237,6 +237,15 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* const px[4]
     using P = Px<F>;
     for (uint32_t l = 0; l < 4; ++l) {
         if (!(mask >> l & 1)) continue;
+        if constexpr (px_int<F>()) {
+            // integer outputs are stored as written, without blending
+            const uint32_t v[4] = {col.v[0][l], col.v[1][l], col.v[2][l], col.v[3][l]};
+            uint8_t t[16];
+            P::pack_i(v, t);
+            for (uint32_t i = 0; i < P::kBytes; ++i)
+                px[l][i] = static_cast<uint8_t>((px[l][i] & ~rt.wmask[i]) | (t[i] & rt.wmask[i]));
+            continue;
+        }
         if constexpr (!Blend && (F == PipeFmt::kR32G32B32A32Float || F == PipeFmt::kR32Float)) {
             // Raw bits: no float register round trip (x87 would quiet signalling NaN payloads)
             uint8_t t[16];
@@ -313,9 +322,7 @@ bool select_rt(PipeFmt fmt, bool blend, RtFn& fn, bool& unorm) {
     switch (fmt) {
 #define SW_RT_FMT(x)                                                                                                   \
     case PipeFmt::x: fn = blend ? rt_quad<PipeFmt::x, true> : rt_quad<PipeFmt::x, false>, unorm = Px<PipeFmt::x>::kUnorm; return true;
-        SW_RT_FMT(kB8G8R8A8Unorm) SW_RT_FMT(kR8G8B8A8Unorm) SW_RT_FMT(kB5G6R5Unorm) SW_RT_FMT(kB4G4R4A4Unorm)
-        SW_RT_FMT(kB5G5R5A1Unorm) SW_RT_FMT(kR8Unorm) SW_RT_FMT(kR8G8Unorm) SW_RT_FMT(kR16G16B16A16Float)
-        SW_RT_FMT(kR32G32B32A32Float) SW_RT_FMT(kR32Float) SW_RT_FMT(kR16Float) SW_RT_FMT(kR10G10B10A2Unorm)
+        SW_COLOR_FORMATS(SW_RT_FMT)
 #undef SW_RT_FMT
     default: return false;
     }
@@ -535,7 +542,7 @@ bool Ctx::setup_targets() {
         for (int k = 0; k < 16; ++k) used |= r.wmask[k] != 0, full &= r.wmask[k] == all[k];
         bool unorm = false;
         if (out == kNone || !used || !select_rt(sf.fmt, b.enable, r.quad, unorm)) continue;
-        if (b.logic && unorm) {
+        if (b.logic && (unorm || pipe::fmt_is_integer(sf.fmt))) {
             select_rt(sf.fmt, false, r.store, unorm);
             r.quad = rt_logic;
         }
@@ -1495,10 +1502,24 @@ bool pack_any(PipeFmt fmt, const float c[4], uint8_t* out) {
     switch (fmt) {
 #define SW_PACK_FMT(x)                                                                                                 \
     case PipeFmt::x: pack_color<PipeFmt::x>(c, out); return true;
-        SW_PACK_FMT(kB8G8R8A8Unorm) SW_PACK_FMT(kR8G8B8A8Unorm) SW_PACK_FMT(kB5G6R5Unorm) SW_PACK_FMT(kB4G4R4A4Unorm)
-        SW_PACK_FMT(kB5G5R5A1Unorm) SW_PACK_FMT(kR8Unorm) SW_PACK_FMT(kR8G8Unorm) SW_PACK_FMT(kR16G16B16A16Float)
-        SW_PACK_FMT(kR32G32B32A32Float) SW_PACK_FMT(kR32Float) SW_PACK_FMT(kR16Float) SW_PACK_FMT(kR10G10B10A2Unorm)
+        SW_COLOR_FORMATS(SW_PACK_FMT)
 #undef SW_PACK_FMT
+    default: return false;
+    }
+}
+
+template <PipeFmt F> bool pack_int_fmt(const uint32_t c[4], uint8_t* out) {
+    if constexpr (px_int<F>()) return Px<F>::pack_i(c, out), true;
+    else return false;
+}
+
+// Integer formats: raw components, low bits kept.
+bool pack_int(PipeFmt fmt, const uint32_t c[4], uint8_t* out) {
+    switch (fmt) {
+#define SW_PACK_INT(x)                                                                                                 \
+    case PipeFmt::x: return pack_int_fmt<PipeFmt::x>(c, out);
+        SW_COLOR_FORMATS(SW_PACK_INT)
+#undef SW_PACK_INT
     default: return false;
     }
 }
@@ -1508,10 +1529,7 @@ UnpackFn unpack_fn(PipeFmt fmt) {
     switch (fmt) {
 #define SW_UNPACK_FMT(x)                                                                                               \
     case PipeFmt::x: return Px<PipeFmt::x>::unpack;
-        SW_UNPACK_FMT(kB8G8R8A8Unorm) SW_UNPACK_FMT(kR8G8B8A8Unorm) SW_UNPACK_FMT(kB5G6R5Unorm)
-        SW_UNPACK_FMT(kB4G4R4A4Unorm) SW_UNPACK_FMT(kB5G5R5A1Unorm) SW_UNPACK_FMT(kR8Unorm) SW_UNPACK_FMT(kR8G8Unorm)
-        SW_UNPACK_FMT(kR16G16B16A16Float) SW_UNPACK_FMT(kR32G32B32A32Float) SW_UNPACK_FMT(kR32Float)
-        SW_UNPACK_FMT(kR16Float) SW_UNPACK_FMT(kR10G10B10A2Unorm)
+        SW_COLOR_FORMATS(SW_UNPACK_FMT)
 #undef SW_UNPACK_FMT
     default: return nullptr;
     }
@@ -1775,7 +1793,8 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
             chan_mask(cl, 0xf, all);
             bool full = true, any = false;
             for (int k = 0; k < 16; ++k) full &= wm[k] == all[k], any |= wm[k] != 0;
-            if (!any || !pack_any(s.fmt, clear.color, px)) continue;
+            if (!any || !(pipe::fmt_is_integer(s.fmt) ? pack_int(s.fmt, clear.color_bits, px) : pack_any(s.fmt, clear.color, px)))
+                continue;
             fill_rows(mem_at(vram, s.mem.vram), s.pitch, clear_rect(st, w, h), bpp, px, wm, full);
         }
     }

@@ -36,7 +36,7 @@ struct Type {
     uint8_t sign = 0;
     uint8_t comps = 1;  // vector size; rows of a matrix
     uint8_t depth = 0;  // nesting depth
-    uint8_t dim = 0, shadow = 0, arrayed = 0, ms = 0, sampled = 0;
+    uint8_t dim = 0, shadow = 0, arrayed = 0, ms = 0, sampled = 0, format = 0;
     uint32_t elem = 0;   // component / column / element / pointee / image / return type id
     uint32_t count = 0;  // matrix columns, array length, struct members, function parameters
     uint32_t slots = 0;  // vec4 registers in register form, kNo when too large
@@ -54,7 +54,7 @@ enum DecoFlag : uint16_t {
 
 struct Deco {
     uint32_t location = kNo, component = 0, builtin = kNo, set = 0, binding = 0, offset = kNo;
-    uint32_t array_stride = 0, matrix_stride = 0, spec_id = kNo, index = 0;
+    uint32_t array_stride = 0, matrix_stride = 0, spec_id = kNo, index = 0, input_index = kNo;
     uint16_t flags = 0;
 };
 
@@ -119,7 +119,10 @@ struct UnitKey {
 
 struct CbufKey {
     uint32_t var, elem, vec4s;
+    uint32_t size_off; // byte offset of the bound range size in the sizes cbuf, kNo when not queried
 };
+
+constexpr uint16_t kSizesBuf = 0xffff; // placeholder cbuf of the storage buffer sizes until assign_bindings
 
 struct OutSlot {
     uint32_t temp;
@@ -166,6 +169,8 @@ public:
     bool assemble();
     uint32_t push_block_size(uint32_t tid);
     uint8_t res_kind(uint32_t var);
+    bool storage_var(uint32_t var);
+    uint32_t cbuf_key(uint32_t var, uint32_t elem);
 
     // id / type / value helpers (module.cc)
     Id& id(uint32_t x);
@@ -217,6 +222,7 @@ public:
     bool load_ptr(const Ptr& p, uint32_t rid, uint32_t type);
     bool store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0);
     bool buf_load(const Ptr& p, uint32_t type, uint32_t out_base, uint32_t depth);
+    bool array_length(const In& in);
     bool materialize_input(Var& v);
     bool declare_array(Var& v);
     bool dyn_index(Ptr& p, uint32_t idx_id, uint32_t scale, bool bytes);
@@ -311,7 +317,8 @@ public:
     uint32_t entry_ = kNo, entry_func_ = kNo, mem_model_ = 0;
     uint64_t work_ = 0, work_max_ = 0;
     uint32_t depth_ = 0;
-    uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo;
+    uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo, nsizes_ = 0;
+    uint32_t frag_coord_ = kNo; // FS position input for input attachment reads
     Inst sink_;
     bool upper_left_ = false, pixel_int_ = false, early_ = false, depth_repl_ = false, discard_ = false;
 };

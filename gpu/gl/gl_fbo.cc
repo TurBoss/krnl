@@ -88,7 +88,7 @@ uint32_t attach_slots(GLenum a) {
 
 bool color_base(GLenum b) {
     return b == GL_RGBA || b == GL_RGB || b == GL_ALPHA || b == GL_LUMINANCE || b == GL_LUMINANCE_ALPHA ||
-           b == GL_INTENSITY;
+           b == GL_INTENSITY || b == GL_RED || b == GL_RG;
 }
 
 // Base format of a renderbuffer internal format, GL_NONE when not renderable
@@ -107,6 +107,8 @@ GLenum rb_base(GLenum f) {
         return GL_LUMINANCE_ALPHA;
     case GL_INTENSITY: case GL_INTENSITY4: case GL_INTENSITY8: case GL_INTENSITY12: case GL_INTENSITY16:
         return GL_INTENSITY;
+    case GL_RED: case GL_R8: case GL_R16: return GL_RED;
+    case GL_RG: case GL_RG8: case GL_RG16: return GL_RG;
     case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
         return GL_DEPTH_COMPONENT;
     case GL_STENCIL_INDEX: case GL_STENCIL_INDEX1: case GL_STENCIL_INDEX4: case GL_STENCIL_INDEX8:
@@ -124,8 +126,9 @@ bool zs_packed(const GlContext& g) { return g.glsl || (g.caps & abi::kDrmCapDept
 void color_bits(GLenum base, GLint out[4]) {
     const bool rgb = base == GL_RGB || base == GL_RGBA;
     const bool lum = base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
-    out[0] = rgb || lum ? 8 : 0;
-    out[1] = out[2] = rgb ? 8 : 0;
+    out[0] = rgb || lum || base == GL_RED || base == GL_RG ? 8 : 0;
+    out[1] = rgb || base == GL_RG ? 8 : 0;
+    out[2] = rgb ? 8 : 0;
     out[3] = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ? 8 : 0;
 }
 
@@ -464,6 +467,8 @@ uint8_t tex_copy_base(GLenum base) {
     case GL_LUMINANCE_ALPHA: return abi::kTexCopyBaseLumAlpha;
     case GL_ALPHA: return abi::kTexCopyBaseAlpha;
     case GL_INTENSITY: return abi::kTexCopyBaseInt;
+    case GL_RED: return abi::kTexCopyBaseRed;
+    case GL_RG: return abi::kTexCopyBaseRg;
     default: return abi::kTexCopyBaseRgba;
     }
 }
@@ -820,7 +825,8 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
         } else {
             cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
             cs_push(r->handle);
-            cs_push(base == GL_RGB || base == GL_LUMINANCE || base == GL_INTENSITY ? 0xff000000u : 0u);
+            cs_push(base == GL_RGB || base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_RED || base == GL_RG
+                        ? 0xff000000u : 0u);
         }
     }
     for (size_t i = 0; i < g.fbos.count; ++i)
@@ -923,6 +929,8 @@ static void pack_tex_texel(GLenum base, uint32_t p, GLenum format, GLenum type, 
     else if (base == GL_LUMINANCE_ALPHA) v[1] = v[2] = 0.0f;
     else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
     else if (base == GL_RGB) v[3] = 1.0f;
+    else if (base == GL_RED) v[1] = v[2] = 0.0f, v[3] = 1.0f;
+    else if (base == GL_RG) v[2] = 0.0f, v[3] = 1.0f;
     px_pack(format, type, v, o, true);
 }
 

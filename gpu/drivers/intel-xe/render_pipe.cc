@@ -273,14 +273,13 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     if (c.mask & abi::kPipeClearColor)
         for (uint32_t i = 0; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
-            const P::FmtInfo& fi = P::fmt_info(s.fmt);
             const uint8_t m = nomask ? 0xf : st.blend[i].color_mask & 0xf;
-            // integer targets are not cleared, like the software pipe
-            if (!s.valid() || !m || fi.kind == P::kUint || fi.kind == P::kSint) continue;
+            if (!s.valid() || !m) continue;
             const P::Rect r = clear_rect(st, s.width, s.height);
             if (!r.w || !r.h) continue;
             uint32_t bits[4];
-            __builtin_memcpy(bits, c.color, sizeof(bits));
+            if (P::fmt_is_integer(s.fmt)) __builtin_memcpy(bits, c.color_bits, sizeof(bits));
+            else __builtin_memcpy(bits, c.color, sizeof(bits));
             if (!before_gpu_write(d, s.mem) || !rect_clear_color(d, rt_surf(d, s), r, bits, m)) return false;
             shadows_gpu_wrote(d, s.mem);
         }
@@ -397,7 +396,7 @@ void render_hook(Device& d) {
     b.pipe_write = write_hook, b.pipe_write_rows = write_rows_hook;
     b.pipe_copy = copy_hook;
     // linear surfaces take any multiple of the element size; every batch invalidates the read caches
-    b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
+    b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true, b.pipe_tex_views = true;
     b.hw_blit_mono1bpp = mono_hook;
     query_hook(d);
     b.hw_flush = flush_hook;

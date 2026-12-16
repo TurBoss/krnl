@@ -1,0 +1,4 @@
+Khronos Vulkan-Headers 1.4.369 (https://github.com/KhronosGroup/Vulkan-Headers), unmodified:
+include/vulkan/{vulkan.h,vulkan_core.h,vk_platform.h} and include/vk_video/*.h.
+SPDX-License-Identifier: Apache-2.0 OR MIT (see LICENSE-*.txt). libvk implements the Vulkan 1.0 core API
+plus VK_KHR_surface, VK_KHR_display and VK_KHR_swapchain.

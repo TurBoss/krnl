@@ -147,21 +147,22 @@ uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base +
 void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
     w[0] = nv::g80::tic_format(t);
     const Layout ly = tex_layout(t);
-    const uint64_t va = gpu_va(d, bl_base(t.fmt), t.mem);
     using T = abi::PipeTexTarget;
-    uint32_t type = 0x4000, depth_field = t.depth;
+    // views start at their first layer (layer-major storage)
+    const uint64_t va = gpu_va(d, bl_base(t.fmt), t.mem) + (ly.l3d ? 0 : uint64_t{t.first_layer} * ly.layer_stride);
+    uint32_t type = 0x4000, depth_field = P::view_layers(t);
     switch (t.target) {
     case T::k1D: type = 0x0000; break;
     case T::k2D: case T::kRect: type = 0x4000; break;
     case T::k3D: type = 0x8000; break;
-    case T::kCube: type = 0xc000, depth_field = t.depth / 6; break;
+    case T::kCube: type = 0xc000, depth_field /= 6; break;
     case T::k1DArray: type = 0x10000; break;
     case T::k2DArray: type = 0x14000; break;
-    case T::kCubeArray: type = 0x20000, depth_field = t.depth / 6; break;
+    case T::kCubeArray: type = 0x20000, depth_field /= 6; break;
     }
     w[1] = lo(va);
     w[2] = 0x00001000 | 0x40000000 | (t.target == T::kRect ? 0u : 0x80000000u) | hi(va) | type |
-           (ly.tile0 & 0x0f0) << 18 | (ly.tile0 & 0xf00) << 17;
+           (ly.tile0 & 0x0f0) << 18 | (ly.tile0 & 0xf00) << 17 | nv::g80::tic2_srgb(t.fmt);
     w[3] = 0x00300000;
     w[4] = 0x80000000 | t.width;
     w[5] = (t.height & 0xffff) | (depth_field & 0xfff) << 16 | (t.levels - 1) << 28;
@@ -177,6 +178,7 @@ bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb
     Accel& a = *d.accel;
     uint32_t w[16];
     make_tic(d, tb.tex, w);
+    if (tb.samp.unnormalized) w[2] &= ~0x80000000u; // NORMALIZED_COORDS
     make_tsc(tb.samp, w + 8);
     PipeCtx::TexCache& tc = c.tex[stage][unit];
     const uint16_t owner = static_cast<uint16_t>(stage * P::kMaxUnits + unit + 1);
@@ -780,7 +782,7 @@ bool pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 }
 
 uint64_t pipe_tex_size(FbDev*, const P::Texture& t) {
-    if (!P::fmt_is_texture(t.fmt) || !t.levels || t.levels > 15) return 0;
+    if (!P::fmt_is_texture(t.fmt) || !tex_fmt(t.fmt).size || !t.levels || t.levels > 15) return 0;
     return align_up(tex_layout(t).size, 4096);
 }
 
@@ -827,6 +829,54 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
         done += lines;
     }
     c.tex_dirty = true;
+    return true;
+}
+
+// M2MF from the block-linear level into the CPU pool, then CPU reads once the fence passed.
+bool pipe_tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+                   uint32_t w, uint32_t h, void* data) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    Level lv;
+    const Layout ly = tex_layout(t, level, &lv);
+    if (level >= t.levels || ly.size > t.mem.size || !w || !h) return false;
+    const P::FmtInfo& fi = P::fmt_info(t.fmt);
+    const uint32_t bx = fi.compressed ? x / 4 : x, by = fi.compressed ? y / 4 : y;
+    const uint32_t nbx = fi.compressed ? (w + 3) / 4 : w, nby = fi.compressed ? (h + 3) / 4 : h;
+    const uint32_t slices = ly.l3d ? lv.depth : ly.layers;
+    if (layer >= slices || uint64_t{bx} + nbx > lv.nbx || uint64_t{by} + nby > lv.nby) return false;
+    const uint32_t row = nbx * ly.cpp;
+    const uint32_t rows_per = static_cast<uint32_t>(c.staging.seg_bytes()) / row;
+    if (!rows_per) return false;
+    serialize_if_busy(d);
+    const uint64_t base = gpu_va(d, bl_base(t.fmt), t.mem) + lv.off + (ly.l3d ? 0 : uint64_t{layer} * ly.layer_stride);
+    auto* dst = static_cast<uint8_t*>(data);
+    for (uint32_t done = 0; done < nby;) {
+        const uint32_t n = nby - done < rows_per ? nby - done : rows_per;
+        const uint32_t lines = n < 2047 ? n : 2047;
+        const uint64_t bytes = uint64_t{row} * lines;
+        uint64_t stage;
+        if (!c.staging.alloc(d, bytes, 256, stage)) return false;
+        const uint64_t dva = kVmBase + stage;
+        {
+            Pb pb(d, 24);
+            if (!pb.ok()) return false;
+            pb.sq(kM2mf, 0x0204, lv.tile, lv.nbx * ly.cpp, lv.nby, lv.depth, ly.l3d ? layer : 0);
+            pb.sq(kM2mf, 0x0318, row);
+            pb.sq(kM2mf, 0x030c, hi(base), lo(base));
+            pb.sq(kM2mf, 0x0238, hi(dva), lo(dva));
+            pb.sq(kM2mf, 0x0344, bx * ly.cpp, by + done);
+            pb.sq(kM2mf, 0x031c, row, lines);
+            pb.sq(kM2mf, 0x0300, 0x100100);
+        }
+        if (!fence_wait(d, fence_emit(d))) return false;
+        for (uint64_t i = 0; i < bytes; i += 4) {
+            const uint32_t v = abi::cpu_to_le32(d.vrd32(stage + i));
+            __builtin_memcpy(dst + i, &v, i + 4 <= bytes ? 4 : bytes - i);
+        }
+        dst += bytes;
+        done += lines;
+    }
     return true;
 }
 
@@ -948,6 +998,8 @@ void pipe_hook(Device& d) {
     b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_write = pipe_tex_write;
     b.pipe_2d_pitch = 128;
+    b.pipe_tex_views = true;
+    b.pipe_tex_read = pipe_tex_read;
 }
 
 } // namespace fb::nvf

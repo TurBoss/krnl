@@ -128,7 +128,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
         r.MIPCountLOD = h.lod, r.MinimumArrayElement = h.layer;
         r.Depth = r.RenderTargetViewExtent = 0;
     } else {
-        r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod;
+        r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod, r.MinimumArrayElement = h.layer;
         r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
     }
     r.ShaderChannelSelectRed = h.swizzle[0], r.ShaderChannelSelectGreen = h.swizzle[1];
@@ -217,6 +217,7 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
         x.TCYAddressControlMode = wrap_mode(s.wrap[1], linear);
         x.TCZAddressControlMode = wrap_mode(s.wrap[2], linear);
     }
+    x.NonnormalizedCoordinateEnable = s.unnormalized;
     x.BorderColorPointer = border_off;
     x.pack(p);
 }

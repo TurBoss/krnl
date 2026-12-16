@@ -45,7 +45,7 @@ constexpr uint32_t kCaps[] = {
     CapMatrix, CapShader, CapClipDistance, CapCullDistance, CapImageCubeArray, CapSampled1D, CapImage1D,
     CapSampledCubeArray, CapImageQuery, CapDerivativeControl, CapUniformBufferArrayDynamicIndexing,
     CapSampledImageArrayDynamicIndexing, CapStorageImageExtendedFormats, CapStorageImageReadWithoutFormat,
-    CapStorageImageWriteWithoutFormat,
+    CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer,
 };
 
 void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
@@ -70,6 +70,7 @@ void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
     case DecBinding: d.binding = v; break;
     case DecDescriptorSet: d.set = v; break;
     case DecOffset: d.offset = v; break;
+    case DecInputAttachmentIndex: d.input_index = v; break;
     default: break;
     }
 }
@@ -85,6 +86,7 @@ void merge_deco(Deco& d, const Deco& g) {
     if (g.matrix_stride) d.matrix_stride = g.matrix_stride;
     if (g.spec_id != kNo) d.spec_id = g.spec_id;
     if (g.index) d.index = g.index;
+    if (g.input_index != kNo) d.input_index = g.input_index;
     d.flags |= g.flags;
 }
 
@@ -561,7 +563,7 @@ bool Front::define_type(const In& in) {
         if (!s || (s->kind != kTFloat && s->kind != kTInt && s->kind != kTVoid)) return fail("bad image type");
         t.kind = kTImage, t.elem = in[2], t.dim = static_cast<uint8_t>(in[3] > 7 ? 7 : in[3]);
         t.shadow = in[4] == 1, t.arrayed = in[5] != 0, t.ms = in[6] != 0, t.sampled = static_cast<uint8_t>(in[7] > 2 ? 2 : in[7]);
-        t.scalar = s->kind, t.sign = s->sign;
+        t.scalar = s->kind, t.sign = s->sign, t.format = static_cast<uint8_t>(in[8] > 255 ? 255 : in[8]);
         break;
     }
     case OpTypeSampler: t.kind = kTSampler; break;
@@ -890,7 +892,10 @@ bool Front::define_var(const In& in, bool local) {
             if (!written_.resize(written_.size() + t->slots)) return fail("out of memory");
         }
         break;
-    case ScUniform: case ScStorageBuffer: v.backing = kBUbo; break;
+    case ScUniform: case ScStorageBuffer:
+        if (t->kind == kTRtArr) return fail("runtime descriptor arrays unsupported");
+        v.backing = kBUbo;
+        break;
     case ScPushConstant: v.backing = kBPush; break;
     case ScUniformConstant: v.backing = kBRes; break;
     default: return fail("unsupported storage class", sc);
@@ -1109,6 +1114,18 @@ bool Front::assign_bindings() {
         if (b < 1 || b > 15) return fail("uniform buffer binding out of range", static_cast<uint32_t>(b));
         final_buf[idx[i]] = static_cast<uint16_t>(b);
     }
+    // Storage buffer range sizes for OpArrayLength: lowest binding no buffer uses.
+    uint16_t sizes = 0;
+    if (nsizes_) {
+        for (uint16_t b = 1; b <= 15 && !sizes; ++b) {
+            bool used = false;
+            for (uint16_t f : final_buf) used |= f == b;
+            if (!used) sizes = b;
+        }
+        if (!sizes) return fail("no constant buffer left for storage buffer sizes");
+        m_.cbuf(sizes, (nsizes_ * 4 + 15) / 16);
+        if (refl_) refl_->sizes_cbuf = sizes;
+    }
     // Textures: combined image samplers ranked first, then the rest in order of first use.
     idx.clear();
     for (uint32_t i = 0; i < units_.size(); ++i) idx.push(i);
@@ -1133,7 +1150,7 @@ bool Front::assign_bindings() {
         TexBinding tb = unit_info_[idx[i]];
         const Deco& di = deco(vars_[u.ivar].id);
         tb.image_set = di.set, tb.image_binding = di.binding, tb.image_index = u.ielem;
-        tb.combined = u.svar == kNo && res_kind(u.ivar) == kTSampled;
+        tb.combined = u.svar == kNo && res_kind(u.ivar) == kTSampled && tb.kind == TexKind::kSampled;
         if (u.svar != kNo) {
             const Deco& ds = deco(vars_[u.svar].id);
             tb.sampler_set = ds.set, tb.sampler_binding = ds.binding, tb.sampler_index = u.selem;
@@ -1156,7 +1173,9 @@ bool Front::assign_bindings() {
             in.unit = final_unit[in.unit];
         }
         for (Src& s : in.src)
-            if (s.file == File::kConst && s.buf) {
+            if (s.file == File::kConst && s.buf == kSizesBuf) {
+                s.buf = sizes;
+            } else if (s.file == File::kConst && s.buf) {
                 if (s.buf > final_buf.size()) return fail("internal: bad cbuf");
                 s.buf = final_buf[s.buf - 1];
             }
@@ -1168,12 +1187,20 @@ bool Front::assign_bindings() {
         if (!t) return false;
         const uint32_t st = t->kind == kTArr ? t->elem : v.type;
         const uint32_t size = buf_size(*this, st, 0, false, 0);
-        const uint32_t vec4s = (size + 15) / 16 > c.vec4s ? (size + 15) / 16 : c.vec4s;
+        const Type* bt = ty(st);
+        if (!bt) return false;
+        const bool rt = bt->kind == kTStruct && bt->count && ty(members_[bt->first + bt->count - 1].type) &&
+                        ty(members_[bt->first + bt->count - 1].type)->kind == kTRtArr;
+        uint32_t vec4s = (size + 15) / 16 > c.vec4s ? (size + 15) / 16 : c.vec4s;
+        if (rt) vec4s = kMaxStorageBufferBytes / 16;
+        if (vec4s > kMaxStorageBufferBytes / 16) return fail("buffer larger than a constant buffer", size);
         m_.cbuf(final_buf[i], vec4s ? vec4s : 1);
         if (refl_) {
             const Deco& d = deco(v.id);
             UboBinding u;
             u.set = d.set, u.binding = d.binding, u.index = c.elem, u.cbuf = final_buf[i], u.size = size;
+            u.storage = storage_var(c.var), u.runtime_array = rt;
+            u.size_offset = c.size_off == kNo ? kNoBinding : c.size_off;
             refl_->ubos.push(u);
         }
     }

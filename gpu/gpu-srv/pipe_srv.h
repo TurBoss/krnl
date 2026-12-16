@@ -48,7 +48,7 @@ PipeClient* pipe_client_create();
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
 
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
-    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeQueryDestroy;
+    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeCopyTexBuffer;
 }
 
 // Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*.

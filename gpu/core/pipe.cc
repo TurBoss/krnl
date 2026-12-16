@@ -24,6 +24,11 @@ constexpr FmtInfo kFmt[] = {
     {16, 4, kUint, false, false}, {4, 1, kSint, false, false},  {8, 2, kSint, false, false},   // RGBA32u, R32i, RG32i
     {12, 3, kSint, false, false}, {16, 4, kSint, false, false}, {4, 4, kUscaled, false, false}, // RGB32i, RGBA32i, RGBA8us
     {4, 2, kSscaled, false, false}, {8, 4, kSscaled, false, false},                              // RG16ss, RGBA16ss
+    {1, 1, kSnorm, false, false}, {2, 2, kSnorm, false, false}, {1, 1, kUint, false, false},   // R8 snorm, RG8 snorm, R8u
+    {1, 1, kSint, false, false},  {2, 2, kUint, false, false},  {2, 2, kSint, false, false},   // R8i, RG8u, RG8i
+    {2, 1, kUint, false, false},  {2, 1, kSint, false, false},  {4, 2, kUint, false, false},   // R16u, R16i, RG16u
+    {8, 4, kUint, false, false},  {4, 4, kUnorm, false, false, true},                         // RGBA16u, RGBA8 sRGB
+    {4, 4, kUnorm, false, true, true},                                                         // BGRA8 sRGB
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -33,7 +38,15 @@ uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? (v >> l) : 1; }
 
 const FmtInfo& fmt_info(PipeFmt f) { return kFmt[f < PipeFmt::kCount ? static_cast<uint32_t>(f) : 0]; }
 
-bool fmt_is_texture(PipeFmt f) { return f > PipeFmt::kNone && f <= PipeFmt::kBc3Unorm; }
+bool fmt_is_texture(PipeFmt f) {
+    if (f > PipeFmt::kNone && f <= PipeFmt::kBc3Unorm) return true;
+    if (f >= PipeFmt::kCount) return false;
+    // vertex-only: three-component and scaled formats
+    const FmtInfo& i = fmt_info(f);
+    return i.comps != 3 && i.kind != kUscaled && i.kind != kSscaled;
+}
+
+bool fmt_is_integer(PipeFmt f) { return fmt_info(f).kind == kUint || fmt_info(f).kind == kSint; }
 
 bool fmt_is_vertex(PipeFmt f) {
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return false;

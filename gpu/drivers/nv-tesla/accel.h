@@ -251,6 +251,10 @@ struct Surf2d {
 // accel3d.cc
 void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s);
 inline constexpr uint32_t kSurf2dWords = 11;
+// Unscaled rectangle of src at (sx, sy) to (dx, dy) of dst, ordered after earlier and before later 3D work.
+void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
+               uint32_t w, uint32_t h);
+inline constexpr uint32_t kCopyWords = 44;
 void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 void code_free(Device& d, Prog& pr);
@@ -277,6 +281,11 @@ void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range
 // Block-linear copy of the mip chain whose levels start at lvl[0 .. levels): made current, used by the next draw.
 // Depth formats (zeta) live in zeta-kind pages: the texture unit traps STORAGE_TYPE_MISMATCH on colour-kind ones.
 // layers > 1: source level l holds the layers' images back to back from lvl[l] (cube map faces).
+uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l);
+// Raw 2D format of a texel size for unconverted copies (Mesa nv50_2d_format), 0 if none
+inline uint32_t raw_2d_fmt(uint32_t bpp) {
+    return bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
+}
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
                   uint64_t span, bool zeta = false, uint32_t layers = 1);
 inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }

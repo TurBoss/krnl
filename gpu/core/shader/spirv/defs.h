@@ -20,13 +20,15 @@ enum SpvOp : uint16_t {
     OpConstantComposite = 44, OpConstantNull = 46, OpSpecConstantTrue = 48, OpSpecConstantFalse = 49,
     OpSpecConstant = 50, OpSpecConstantComposite = 51, OpSpecConstantOp = 52, OpFunction = 54,
     OpFunctionParameter = 55, OpFunctionEnd = 56, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62,
-    OpCopyMemory = 63, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate = 71, OpMemberDecorate = 72,
+    OpImageTexelPointer = 60, OpCopyMemory = 63, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpArrayLength = 68,
+    OpDecorate = 71, OpMemberDecorate = 72,
     OpDecorationGroup = 73, OpGroupDecorate = 74, OpGroupMemberDecorate = 75, OpVectorExtractDynamic = 77,
     OpVectorInsertDynamic = 78, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpCompositeInsert = 82, OpCopyObject = 83, OpTranspose = 84, OpSampledImage = 86,
     OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpImageSampleDrefImplicitLod = 89,
     OpImageSampleDrefExplicitLod = 90, OpImageSampleProjImplicitLod = 91, OpImageSampleProjExplicitLod = 92,
-    OpImageSampleProjDrefImplicitLod = 93, OpImageSampleProjDrefExplicitLod = 94, OpImageFetch = 95, OpImage = 100,
+    OpImageSampleProjDrefImplicitLod = 93, OpImageSampleProjDrefExplicitLod = 94, OpImageFetch = 95,
+    OpImageRead = 98, OpImageWrite = 99, OpImage = 100,
     OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106, OpConvertFToU = 109,
     OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpUConvert = 113, OpSConvert = 114,
     OpFConvert = 115, OpQuantizeToF16 = 116, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127, OpIAdd = 128,
@@ -46,16 +48,19 @@ enum SpvOp : uint16_t {
     OpBitwiseAnd = 199, OpNot = 200, OpBitFieldInsert = 201, OpBitFieldSExtract = 202, OpBitFieldUExtract = 203,
     OpBitReverse = 204, OpBitCount = 205, OpDPdx = 207, OpDPdy = 208, OpFwidth = 209, OpDPdxFine = 210,
     OpDPdyFine = 211, OpFwidthFine = 212, OpDPdxCoarse = 213, OpDPdyCoarse = 214, OpFwidthCoarse = 215,
+    OpAtomicLoad = 227, OpAtomicXor = 242,
     OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249,
     OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpReturnValue = 254,
-    OpUnreachable = 255, OpNoLine = 317, OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332,
+    OpUnreachable = 255, OpNoLine = 317, OpAtomicFlagTestAndSet = 318, OpAtomicFlagClear = 319,
+    OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332,
     OpCopyLogical = 400, OpTerminateInvocation = 4416, OpDecorateString = 5632, OpMemberDecorateString = 5633,
 };
 
 enum Capability : uint32_t {
     CapMatrix = 0, CapShader = 1, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34,
     CapUniformBufferArrayDynamicIndexing = 28, CapSampledImageArrayDynamicIndexing = 29, CapSampled1D = 43,
-    CapImage1D = 44, CapSampledCubeArray = 45, CapStorageImageExtendedFormats = 49, CapImageQuery = 50,
+    CapInputAttachment = 40, CapImage1D = 44, CapSampledCubeArray = 45, CapSampledBuffer = 46, CapImageBuffer = 47,
+    CapStorageImageExtendedFormats = 49, CapImageQuery = 50,
     CapDerivativeControl = 51, CapStorageImageReadWithoutFormat = 55, CapStorageImageWriteWithoutFormat = 56,
 };
 
@@ -77,6 +82,8 @@ enum ExecMode : uint32_t {
     ModePixelCenterInteger = 6, ModeOriginUpperLeft = 7, ModeOriginLowerLeft = 8, ModeEarlyFragmentTests = 9,
     ModeDepthReplacing = 12, ModeDepthGreater = 14, ModeDepthLess = 15, ModeDepthUnchanged = 16,
 };
+
+enum Dim : uint8_t { Dim1D = 0, Dim2D = 1, Dim3D = 2, DimCube = 3, DimRect = 4, DimBuffer = 5, DimSubpassData = 6 };
 
 enum StorageClass : uint32_t {
     ScUniformConstant = 0, ScInput = 1, ScUniform = 2, ScOutput = 3, ScWorkgroup = 4, ScPrivate = 6,

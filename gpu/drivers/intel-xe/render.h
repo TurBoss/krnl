@@ -55,7 +55,7 @@ struct HwSurf {
     uint32_t width = 1, height = 1, depth = 1; // depth: array layers, cube faces (6 per cube) or 3D depth
     uint32_t pitch = 0, qpitch = 0;      // bytes, element rows between layers
     uint32_t levels = 1, min_lod = 0;    // sampled: MIP count and base level
-    uint32_t lod = 0, layer = 0;         // render target: level and first array layer
+    uint32_t lod = 0, layer = 0;         // render target level, first array layer
     bool tiled_y = false, integer = false, local = false;
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
 };
@@ -134,7 +134,7 @@ enum class ShadowKind : uint8_t { kTexture, kDepth, kStencil };
 struct Shadow {
     gpu::pipe::Mem src;       // linear source range in the pool
     gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
-    uint32_t width = 0, height = 0, depth = 1, levels = 1, target = 0, serial = 0;
+    uint32_t width = 0, height = 0, depth = 1, levels = 1, dim = 2, serial = 0;
     uint32_t src_pitch = 0;   // linear row pitch (depth and stencil)
     Mem mem;                  // shadow storage (GPU only)
     uint32_t pitch = 0;

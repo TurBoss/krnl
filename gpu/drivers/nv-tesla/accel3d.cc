@@ -477,7 +477,6 @@ void copy2d(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t w, uint32_t h
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k3d, mSerialize, 0);
 }
-constexpr uint32_t kCopyWords = 44;
 
 // One row from x = src_x of src to x = 0 of dst, ordered like copy2d.
 void copy_row(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t src_x, uint32_t w) {
@@ -492,6 +491,8 @@ void copy_row(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t src_x, uint
 }
 
 // w x h pixels from (sx, sy) of src to (dx, dy) of dst, ordered like copy2d.
+} // namespace
+
 void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
                uint32_t w, uint32_t h) {
     pb.mthd(k3d, mSerialize, 0);
@@ -503,6 +504,8 @@ void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k3d, mSerialize, 0);
 }
+
+namespace {
 
 Surf2d pitch_of(const CSurf& c) { return {kVmBase + c.key, c.pitch_px * 4, c.w, c.h, false}; }
 Surf2d block_of(const CSurf& c) { return {kVmColorBase + c.mem.vram, 0, c.w, c.h, true}; }
@@ -1544,7 +1547,7 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
                   uint64_t span, bool zeta, uint32_t layers) {
     Accel& a = *d.accel;
-    const uint32_t fmt = bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
+    const uint32_t fmt = raw_2d_fmt(bpp);
     if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth || !layers) return nullptr;
     for (uint32_t l = 0; l < levels; ++l)
         if (lvl[l] & (bpp - 1)) return nullptr; // bpp is a power of two (fmt)
@@ -1916,6 +1919,8 @@ void accel3d_lost(Device& d) {
     b.pipe_blit = nullptr;
     b.pipe_tex_size = nullptr;
     b.pipe_tex_write = nullptr;
+    b.pipe_tex_read = nullptr;
+    b.pipe_tex_views = false;
     b.pipe_query_create = nullptr; // pipe_query_destroy stays: gpu-srv still frees its objects
     b.pipe_query_begin = nullptr;
     b.pipe_query_end = nullptr;

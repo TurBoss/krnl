@@ -1,0 +1,622 @@
+// libvk resources: buffers, images, views, samplers, descriptors, render passes, framebuffers and pipelines
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "vk/vk_int.h"
+
+using namespace vki;
+
+namespace vki {
+
+uint64_t linear_level_offset(const Image& img, uint32_t level, uint32_t layer, VkDeviceSize& row_pitch,
+                             VkDeviceSize& layer_pitch) {
+    const FormatInfo& fi = format_info(img.format);
+    uint64_t off = 0;
+    auto dims = [&](uint32_t l, uint64_t& rp, uint64_t& lp) {
+        const uint32_t w = img.extent.width >> l ? img.extent.width >> l : 1;
+        const uint32_t h = img.extent.height >> l ? img.extent.height >> l : 1;
+        const uint32_t d = img.extent.depth >> l ? img.extent.depth >> l : 1;
+        rp = uint64_t{(w + fi.block - 1u) / fi.block} * fi.bytes;
+        lp = rp * ((h + fi.block - 1u) / fi.block) * d;
+    };
+    uint64_t rp = 0, lp = 0;
+    for (uint32_t l = 0; l < level; ++l) {
+        dims(l, rp, lp);
+        off += lp * img.layers;
+    }
+    dims(level, rp, lp);
+    row_pitch = rp, layer_pitch = lp;
+    return off + lp * layer;
+}
+
+uint64_t image_size(const Image& img) {
+    VkDeviceSize rp, lp;
+    return linear_level_offset(img, img.levels, 0, rp, lp);
+}
+
+bool image_alloc(VkDevice_T& d, Image& img) {
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+    r.flags = abi::kGemFlagTexture;
+    r.width = img.extent.width, r.height = img.extent.height;
+    r.fmt = static_cast<uint32_t>(format_info(img.format).pipe);
+    r.levels = img.levels;
+    r.depth = img.type == VK_IMAGE_TYPE_3D ? img.extent.depth : img.layers;
+    r.target = static_cast<uint32_t>(img.target);
+    cs_flush(d);
+    img.gem = gem_create(r);
+    return img.gem != 0;
+}
+
+} // namespace vki
+
+namespace {
+
+abi::PipeTexTarget storage_target(const VkImageCreateInfo& ci) {
+    using abi::PipeTexTarget;
+    if (ci.imageType == VK_IMAGE_TYPE_1D) return ci.arrayLayers > 1 ? PipeTexTarget::k1DArray : PipeTexTarget::k1D;
+    if (ci.imageType == VK_IMAGE_TYPE_3D) return PipeTexTarget::k3D;
+    if ((ci.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && ci.arrayLayers % 6 == 0)
+        return ci.arrayLayers == 6 ? PipeTexTarget::kCube : PipeTexTarget::kCubeArray;
+    return ci.arrayLayers > 1 ? PipeTexTarget::k2DArray : PipeTexTarget::k2D;
+}
+
+uint8_t swz_sel(VkComponentSwizzle s, VkComponentSwizzle ident, const uint8_t* fmt) {
+    if (s == VK_COMPONENT_SWIZZLE_IDENTITY) s = ident;
+    switch (s) {
+    case VK_COMPONENT_SWIZZLE_ZERO: return abi::kPipeSwz0;
+    case VK_COMPONENT_SWIZZLE_ONE: return abi::kPipeSwz1;
+    case VK_COMPONENT_SWIZZLE_R: return fmt[0];
+    case VK_COMPONENT_SWIZZLE_G: return fmt[1];
+    case VK_COMPONENT_SWIZZLE_B: return fmt[2];
+    default: return fmt[3];
+    }
+}
+
+template <class T> bool copy_array(Vec<T>& dst, const T* src, uint32_t n) {
+    dst.clear();
+    return !n || dst.append(src, n);
+}
+
+} // namespace
+
+// --- Buffers ---
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* ci, const VkAllocationCallbacks* pAllocator,
+                                              VkBuffer* pBuffer) {
+    auto* b = make<Buffer>(pick(device, pAllocator));
+    if (!b) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    b->size = ci->size, b->usage = ci->usage;
+    *pBuffer = handle<VkBuffer>(b);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* pAllocator) {
+    destroy(pick(device, pAllocator), VKO(Buffer, buffer));
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice, VkBuffer buffer, VkMemoryRequirements* r) {
+    const Buffer* b = VKO(Buffer, buffer);
+    const bool aligned = b->usage & (VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
+    r->alignment = aligned ? 256u : 16u;
+    r->size = (b->size + 15u) & ~VkDeviceSize{15};
+    r->memoryTypeBits = 3u;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(VkDevice, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
+    Buffer* b = VKO(Buffer, buffer);
+    b->mem = VKO(Memory, memory), b->offset = offset;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(VkDevice device, const VkBufferViewCreateInfo* ci,
+                                                  const VkAllocationCallbacks* pAllocator, VkBufferView* pView) {
+    auto* v = make<BufferView>(pick(device, pAllocator));
+    if (!v) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    v->buffer = VKO(Buffer, ci->buffer), v->format = ci->format, v->offset = ci->offset;
+    v->range = ci->range == VK_WHOLE_SIZE ? v->buffer->size - ci->offset : ci->range;
+    *pView = handle<VkBufferView>(v);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyBufferView(VkDevice device, VkBufferView view, const VkAllocationCallbacks* pAllocator) {
+    destroy(pick(device, pAllocator), VKO(BufferView, view));
+}
+
+// --- Images ---
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice device, const VkImageCreateInfo* ci, const VkAllocationCallbacks* pAllocator,
+                                             VkImage* pImage) {
+    if (format_info(ci->format).pipe == abi::PipeFmt::kNone || ci->samples != VK_SAMPLE_COUNT_1_BIT)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    auto* img = make<Image>(pick(device, pAllocator));
+    if (!img) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    img->type = ci->imageType, img->format = ci->format, img->extent = ci->extent;
+    img->levels = ci->mipLevels, img->layers = ci->arrayLayers;
+    img->tiling = ci->tiling, img->usage = ci->usage, img->flags = ci->flags;
+    img->target = storage_target(*ci);
+    *pImage = handle<VkImage>(img);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator) {
+    Image* img = VKO(Image, image);
+    if (!img) return;
+    if (img->gem && !img->swapchain) cs_flush(*device), gem_close(*device, img->gem);
+    destroy(pick(device, pAllocator), img);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(VkDevice, VkImage image, VkMemoryRequirements* r) {
+    const Image* img = VKO(Image, image);
+    r->size = (image_size(*img) + 255u) & ~VkDeviceSize{255};
+    r->alignment = 256;
+    // optimal images are GEM textures of their own; linear ones are addressed in the bound memory
+    r->memoryTypeBits = img->tiling == VK_IMAGE_TILING_LINEAR ? 3u : 1u;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {
+    Image* img = VKO(Image, image);
+    img->mem = VKO(Memory, memory), img->offset = offset;
+    if (img->tiling == VK_IMAGE_TILING_LINEAR) return VK_SUCCESS;
+    if (!img->gem && !image_alloc(*device, *img)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements(VkDevice, VkImage, uint32_t* pCount,
+                                                              VkSparseImageMemoryRequirements*) {
+    *pCount = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(VkDevice, VkImage image, const VkImageSubresource* s,
+                                                       VkSubresourceLayout* layout) {
+    const Image* img = VKO(Image, image);
+    VkDeviceSize rp, lp;
+    layout->offset = linear_level_offset(*img, s->mipLevel, s->arrayLayer, rp, lp);
+    layout->rowPitch = rp;
+    const FormatInfo& fi = format_info(img->format);
+    const uint32_t h = img->extent.height >> s->mipLevel ? img->extent.height >> s->mipLevel : 1;
+    layout->depthPitch = img->type == VK_IMAGE_TYPE_3D ? rp * ((h + fi.block - 1u) / fi.block) : lp;
+    layout->arrayPitch = lp;
+    layout->size = lp;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* ci,
+                                                 const VkAllocationCallbacks* pAllocator, VkImageView* pView) {
+    auto* v = make<ImageView>(pick(device, pAllocator));
+    if (!v) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    v->image = VKO(Image, ci->image), v->type = ci->viewType, v->format = ci->format, v->range = ci->subresourceRange;
+    if (v->range.levelCount == VK_REMAINING_MIP_LEVELS) v->range.levelCount = v->image->levels - v->range.baseMipLevel;
+    if (v->range.layerCount == VK_REMAINING_ARRAY_LAYERS) v->range.layerCount = v->image->layers - v->range.baseArrayLayer;
+    // the storage format's channel order, then the view's component mapping
+    const uint8_t* fs = format_info(v->format).swz;
+    v->swz[0] = swz_sel(ci->components.r, VK_COMPONENT_SWIZZLE_R, fs);
+    v->swz[1] = swz_sel(ci->components.g, VK_COMPONENT_SWIZZLE_G, fs);
+    v->swz[2] = swz_sel(ci->components.b, VK_COMPONENT_SWIZZLE_B, fs);
+    v->swz[3] = swz_sel(ci->components.a, VK_COMPONENT_SWIZZLE_A, fs);
+    *pView = handle<VkImageView>(v);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* pAllocator) {
+    destroy(pick(device, pAllocator), VKO(ImageView, view));
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* ci, const VkAllocationCallbacks* pAllocator,
+                                               VkSampler* pSampler) {
+    auto* s = make<Sampler>(pick(device, pAllocator));
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    s->ci = *ci;
+    s->ci.pNext = nullptr;
+    *pSampler = handle<VkSampler>(s);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbacks* pAllocator) {
+    destroy(pick(device, pAllocator), VKO(Sampler, sampler));
+}
+
+// --- Shader modules ---
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* ci,
+                                                    const VkAllocationCallbacks* pAllocator, VkShaderModule* pModule) {
+    auto* m = make<ShaderModule>(pick(device, pAllocator));
+    if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!m->words.append(ci->pCode, ci->codeSize / 4u)) return destroy(pick(device, pAllocator), m), VK_ERROR_OUT_OF_HOST_MEMORY;
+    *pModule = handle<VkShaderModule>(m);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyShaderModule(VkDevice device, VkShaderModule module, const VkAllocationCallbacks* pAllocator) {
+    destroy(pick(device, pAllocator), VKO(ShaderModule, module));
+}
+
+// --- Descriptors ---
+
+const DescriptorSetLayoutBinding* DescriptorSetLayout::find(uint32_t binding) const {
+    for (const DescriptorSetLayoutBinding& b : bindings)
+        if (b.binding == binding) return &b;
+    return nullptr;
+}
+
+namespace {
+
+void layout_unref(VkDevice d, DescriptorSetLayout* l) {
+    if (l && --l->refs == 0) destroy(d->a(), l);
+}
+
+bool is_dynamic(VkDescriptorType t) {
+    return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+}
+
+void free_set(VkDevice d, DescriptorSet* s) {
+    layout_unref(d, s->layout);
+    destroy(d->a(), s);
+}
+
+} // namespace
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo* ci,
+                                                           const VkAllocationCallbacks*, VkDescriptorSetLayout* pLayout) {
+    // layouts are reference counted by their sets and pipeline layouts: always the device allocator
+    auto* l = make<DescriptorSetLayout>(device->a());
+    if (!l) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+        const VkDescriptorSetLayoutBinding& s = ci->pBindings[i];
+        DescriptorSetLayoutBinding b;
+        b.binding = s.binding, b.count = s.descriptorCount, b.type = s.descriptorType, b.stages = s.stageFlags;
+        if (s.pImmutableSamplers && (s.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                                     s.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+            b.immutable = static_cast<uint32_t>(l->samplers.size());
+            for (uint32_t k = 0; k < s.descriptorCount; ++k) l->samplers.push(VKO(Sampler, s.pImmutableSamplers[k]));
+        }
+        size_t pos = l->bindings.size();
+        while (pos > 0 && l->bindings[pos - 1].binding > b.binding) --pos;
+        if (!l->bindings.push(b)) return destroy(device->a(), l), VK_ERROR_OUT_OF_HOST_MEMORY;
+        for (size_t k = l->bindings.size() - 1; k > pos; --k) l->bindings[k] = l->bindings[k - 1];
+        l->bindings[pos] = b;
+    }
+    for (DescriptorSetLayoutBinding& b : l->bindings) {
+        b.first = l->descriptors, l->descriptors += b.count;
+        if (is_dynamic(b.type)) b.dynamic = l->dynamic_count, l->dynamic_count += b.count;
+    }
+    if (l->samplers.failed()) return destroy(device->a(), l), VK_ERROR_OUT_OF_HOST_MEMORY;
+    *pLayout = handle<VkDescriptorSetLayout>(l);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout, const VkAllocationCallbacks*) {
+    layout_unref(device, VKO(DescriptorSetLayout, layout));
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo* ci,
+                                                      const VkAllocationCallbacks* pAllocator, VkDescriptorPool* pPool) {
+    auto* p = make<DescriptorPool>(pick(device, pAllocator));
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    p->flags = ci->flags, p->max_sets = ci->maxSets;
+    *pPool = handle<VkDescriptorPool>(p);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags) {
+    DescriptorPool* p = VKO(DescriptorPool, pool);
+    for (DescriptorSet* s : p->sets) free_set(device, s);
+    p->sets.reset();
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks* pAllocator) {
+    if (!VKO(DescriptorPool, pool)) return;
+    vkResetDescriptorPool(device, pool, 0);
+    destroy(pick(device, pAllocator), VKO(DescriptorPool, pool));
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo* ai,
+                                                        VkDescriptorSet* pSets) {
+    DescriptorPool* p = VKO(DescriptorPool, ai->descriptorPool);
+    for (uint32_t i = 0; i < ai->descriptorSetCount; ++i) {
+        DescriptorSetLayout* l = VKO(DescriptorSetLayout, ai->pSetLayouts[i]);
+        auto* s = make<DescriptorSet>(device->a());
+        if (!s || !s->desc.resize(l->descriptors) || !p->sets.push(s)) {
+            if (s) destroy(device->a(), s);
+            for (uint32_t k = 0; k < i; ++k) vkFreeDescriptorSets(device, ai->descriptorPool, 1, &pSets[k]);
+            for (uint32_t k = 0; k < ai->descriptorSetCount; ++k) pSets[k] = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        s->pool = p, s->layout = l, ++l->refs;
+        for (const DescriptorSetLayoutBinding& b : l->bindings)
+            for (uint32_t k = 0; k < b.count; ++k) {
+                Descriptor& d = s->desc[b.first + k];
+                d = Descriptor{};
+                d.type = b.type;
+                if (b.immutable != 0xffffffffu) d.sampler = l->samplers[b.immutable + k];
+            }
+        pSets[i] = handle<VkDescriptorSet>(s);
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t n, const VkDescriptorSet* sets) {
+    DescriptorPool* p = VKO(DescriptorPool, pool);
+    for (uint32_t i = 0; i < n; ++i) {
+        DescriptorSet* s = VKO(DescriptorSet, sets[i]);
+        if (!s) continue;
+        for (size_t k = 0; k < p->sets.size(); ++k)
+            if (p->sets[k] == s) {
+                p->sets[k] = p->sets.back();
+                p->sets.pop();
+                break;
+            }
+        free_set(device, s);
+    }
+    return VK_SUCCESS;
+}
+
+namespace {
+
+// Descriptor `elem` of `binding`, continuing into the following bindings as vkUpdateDescriptorSets does.
+Descriptor* desc_at(DescriptorSet* s, uint32_t binding, uint32_t elem, const DescriptorSetLayoutBinding** lb) {
+    const Vec<DescriptorSetLayoutBinding>& bs = s->layout->bindings;
+    size_t i = 0;
+    while (i < bs.size() && bs[i].binding < binding) ++i;
+    for (; i < bs.size(); ++i) {
+        if (elem < bs[i].count) {
+            *lb = &bs[i];
+            return &s->desc[bs[i].first + elem];
+        }
+        elem -= bs[i].count;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(VkDevice, uint32_t writeCount, const VkWriteDescriptorSet* w,
+                                                  uint32_t copyCount, const VkCopyDescriptorSet* c) {
+    for (uint32_t i = 0; i < writeCount; ++i) {
+        DescriptorSet* s = VKO(DescriptorSet, w[i].dstSet);
+        for (uint32_t k = 0; k < w[i].descriptorCount; ++k) {
+            const DescriptorSetLayoutBinding* lb = nullptr;
+            Descriptor* d = desc_at(s, w[i].dstBinding, w[i].dstArrayElement + k, &lb);
+            if (!d) break;
+            d->type = w[i].descriptorType;
+            switch (w[i].descriptorType) {
+            case VK_DESCRIPTOR_TYPE_SAMPLER:
+                if (lb->immutable == 0xffffffffu) d->sampler = VKO(Sampler, w[i].pImageInfo[k].sampler);
+                break;
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                if (lb->immutable == 0xffffffffu) d->sampler = VKO(Sampler, w[i].pImageInfo[k].sampler);
+                d->view = VKO(ImageView, w[i].pImageInfo[k].imageView);
+                break;
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: d->view = VKO(ImageView, w[i].pImageInfo[k].imageView); break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: d->texel = VKO(BufferView, w[i].pTexelBufferView[k]); break;
+            default:
+                d->buffer = VKO(Buffer, w[i].pBufferInfo[k].buffer);
+                d->offset = w[i].pBufferInfo[k].offset;
+                d->range = w[i].pBufferInfo[k].range == VK_WHOLE_SIZE ? d->buffer->size - d->offset : w[i].pBufferInfo[k].range;
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < copyCount; ++i) {
+        DescriptorSet* src = VKO(DescriptorSet, c[i].srcSet);
+        DescriptorSet* dst = VKO(DescriptorSet, c[i].dstSet);
+        for (uint32_t k = 0; k < c[i].descriptorCount; ++k) {
+            const DescriptorSetLayoutBinding *sb = nullptr, *db = nullptr;
+            Descriptor* s = desc_at(src, c[i].srcBinding, c[i].srcArrayElement + k, &sb);
+            Descriptor* d = desc_at(dst, c[i].dstBinding, c[i].dstArrayElement + k, &db);
+            if (!s || !d) break;
+            Sampler* keep = d->sampler;
+            *d = *s;
+            if (db->immutable != 0xffffffffu) d->sampler = keep;
+        }
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* ci,
+                                                      const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pLayout) {
+    auto* pl = make<PipelineLayout>(pick(device, pAllocator));
+    if (!pl) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < ci->setLayoutCount; ++i) {
+        DescriptorSetLayout* l = VKO(DescriptorSetLayout, ci->pSetLayouts[i]);
+        if (l) ++l->refs;
+        pl->sets.push(l);
+        pl->dyn_base.push(pl->dynamic_count);
+        pl->dynamic_count += l ? l->dynamic_count : 0u;
+    }
+    copy_array(pl->push, ci->pPushConstantRanges, ci->pushConstantRangeCount);
+    if (pl->sets.failed() || pl->dyn_base.failed() || pl->push.failed()) {
+        for (DescriptorSetLayout* l : pl->sets) layout_unref(device, l);
+        destroy(pick(device, pAllocator), pl);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    *pLayout = handle<VkPipelineLayout>(pl);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout layout, const VkAllocationCallbacks* pAllocator) {
+    PipelineLayout* pl = VKO(PipelineLayout, layout);
+    if (!pl) return;
+    for (DescriptorSetLayout* l : pl->sets) layout_unref(device, l);
+    destroy(pick(device, pAllocator), pl);
+}
+
+// --- Render passes and framebuffers ---
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo* ci,
+                                                  const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {
+    auto* rp = make<RenderPass>(pick(device, pAllocator));
+    if (!rp) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    bool ok = copy_array(rp->att, ci->pAttachments, ci->attachmentCount) && rp->first_use.resize(ci->attachmentCount) &&
+              rp->subpasses.resize(ci->subpassCount);
+    for (uint32_t i = 0; ok && i < ci->attachmentCount; ++i) rp->first_use[i] = ~0u;
+    for (uint32_t s = 0; ok && s < ci->subpassCount; ++s) {
+        const VkSubpassDescription& sd = ci->pSubpasses[s];
+        Subpass& sp = rp->subpasses[s];
+        sp = Subpass{};
+        auto refs = [&](uint32_t& off, const VkAttachmentReference* r, uint32_t n) {
+            off = static_cast<uint32_t>(rp->refs.size());
+            for (uint32_t i = 0; i < n && r; ++i) {
+                ok = ok && rp->refs.push(r[i].attachment);
+                if (r[i].attachment != VK_ATTACHMENT_UNUSED && rp->first_use[r[i].attachment] == ~0u)
+                    rp->first_use[r[i].attachment] = s;
+            }
+        };
+        refs(sp.color, sd.pColorAttachments, sd.colorAttachmentCount);
+        sp.ncolor = sd.colorAttachmentCount;
+        refs(sp.input, sd.pInputAttachments, sd.inputAttachmentCount);
+        sp.ninput = sd.inputAttachmentCount;
+        if (sd.pResolveAttachments) refs(sp.resolve, sd.pResolveAttachments, sd.colorAttachmentCount);
+        if (sd.pDepthStencilAttachment) {
+            sp.ds = sd.pDepthStencilAttachment->attachment;
+            if (sp.ds != VK_ATTACHMENT_UNUSED && rp->first_use[sp.ds] == ~0u) rp->first_use[sp.ds] = s;
+        }
+    }
+    if (!ok) return destroy(pick(device, pAllocator), rp), VK_ERROR_OUT_OF_HOST_MEMORY;
+    *pRenderPass = handle<VkRenderPass>(rp);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(VkDevice device, VkRenderPass rp, const VkAllocationCallbacks* pAllocator) {
+    destroy(pick(device, pAllocator), VKO(RenderPass, rp));
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice, VkRenderPass, VkExtent2D* g) { *g = {1, 1}; }
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* ci,
+                                                   const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFb) {
+    auto* fb = make<Framebuffer>(pick(device, pAllocator));
+    if (!fb) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    fb->width = ci->width, fb->height = ci->height, fb->layers = ci->layers;
+    for (uint32_t i = 0; i < ci->attachmentCount; ++i) fb->att.push(VKO(ImageView, ci->pAttachments[i]));
+    if (fb->att.failed()) return destroy(pick(device, pAllocator), fb), VK_ERROR_OUT_OF_HOST_MEMORY;
+    *pFb = handle<VkFramebuffer>(fb);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(VkDevice device, VkFramebuffer fb, const VkAllocationCallbacks* pAllocator) {
+    destroy(pick(device, pAllocator), VKO(Framebuffer, fb));
+}
+
+// --- Pipelines ---
+
+namespace {
+
+VkResult compile_stage(VkDevice device, const VkPipelineShaderStageCreateInfo& st, gpu::shader::Stage stage, StageProgram& out) {
+    const ShaderModule* m = VKO(ShaderModule, st.module);
+    gpu::shader::SpirvOptions opt{};
+    opt.stage = stage;
+    opt.entry = st.pName;
+    Vec<gpu::shader::SpecEntry> spec;
+    if (const VkSpecializationInfo* si = st.pSpecializationInfo) {
+        for (uint32_t i = 0; i < si->mapEntryCount; ++i)
+            spec.push({si->pMapEntries[i].constantID, si->pMapEntries[i].offset, static_cast<uint32_t>(si->pMapEntries[i].size)});
+        if (spec.failed()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        opt.spec = spec.data(), opt.spec_count = static_cast<uint32_t>(spec.size());
+        opt.spec_data = si->pData, opt.spec_size = si->dataSize;
+    }
+    gpu::shader::Module mod{};
+    gpu::shader::SpirvError err{};
+    // shaders the frontend cannot translate are reported like an allocation failure of the driver
+    if (!gpu::shader::spirv_to_ir(m->words.data(), m->words.size(), opt, mod, &out.refl, &err))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (const gpu::shader::IoBinding& o : out.refl.outputs)
+        if (o.builtin == 1 /* PointSize */) out.point_size = true;
+    out.id = upload_shader(*device, mod);
+    return out.id ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+abi::PipePrim map_prim(VkPrimitiveTopology t, bool& ok) {
+    ok = true;
+    switch (t) {
+    case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return abi::PipePrim::kPoints;
+    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return abi::PipePrim::kLines;
+    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return abi::PipePrim::kLineStrip;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return abi::PipePrim::kTriangles;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return abi::PipePrim::kTriangleStrip;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return abi::PipePrim::kTriangleFan;
+    default: ok = false; return abi::PipePrim::kTriangles; // adjacency and patches need geometry/tessellation
+    }
+}
+
+void pipeline_free(VkDevice device, Pipeline* p, const VkAllocationCallbacks* a) {
+    if (!p) return;
+    shader_destroy(*device, p->vs.id);
+    shader_destroy(*device, p->fs.id);
+    destroy(a, p);
+}
+
+VkResult create_graphics(VkDevice device, const VkGraphicsPipelineCreateInfo& ci, const VkAllocationCallbacks* a, Pipeline*& out) {
+    auto* p = make<Pipeline>(a);
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    p->layout = VKO(PipelineLayout, ci.layout);
+    VkResult r = VK_SUCCESS;
+    for (uint32_t i = 0; i < ci.stageCount && r == VK_SUCCESS; ++i) {
+        const VkPipelineShaderStageCreateInfo& st = ci.pStages[i];
+        if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) r = compile_stage(device, st, gpu::shader::Stage::kVertex, p->vs);
+        else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) r = compile_stage(device, st, gpu::shader::Stage::kFragment, p->fs);
+        else r = VK_ERROR_INITIALIZATION_FAILED; // geometry and tessellation features are not supported
+    }
+    if (r != VK_SUCCESS) return pipeline_free(device, p, a), r;
+    if (const auto* vi = ci.pVertexInputState) {
+        copy_array(p->bindings, vi->pVertexBindingDescriptions, vi->vertexBindingDescriptionCount);
+        copy_array(p->attribs, vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount);
+    }
+    p->prim = map_prim(ci.pInputAssemblyState->topology, p->prim_ok);
+    p->restart = ci.pInputAssemblyState->primitiveRestartEnable;
+    if (ci.pDynamicState)
+        for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount; ++i)
+            if (ci.pDynamicState->pDynamicStates[i] <= VK_DYNAMIC_STATE_STENCIL_REFERENCE)
+                p->dynamic |= 1u << ci.pDynamicState->pDynamicStates[i];
+    p->rs = *ci.pRasterizationState;
+    p->rs.pNext = nullptr;
+    p->discard = p->rs.rasterizerDiscardEnable;
+    if (!p->discard) {
+        if (ci.pViewportState) {
+            if (ci.pViewportState->pViewports) p->viewport = ci.pViewportState->pViewports[0];
+            if (ci.pViewportState->pScissors) p->scissor = ci.pViewportState->pScissors[0];
+        }
+        // one sample: a cleared sample mask bit drops every fragment
+        if (ci.pMultisampleState && ci.pMultisampleState->pSampleMask && !(ci.pMultisampleState->pSampleMask[0] & 1u))
+            p->discard = true;
+        if (ci.pDepthStencilState) p->ds = *ci.pDepthStencilState;
+        if (ci.pColorBlendState) {
+            p->cb = *ci.pColorBlendState;
+            copy_array(p->blend, ci.pColorBlendState->pAttachments, ci.pColorBlendState->attachmentCount);
+            p->cb.pAttachments = nullptr;
+        }
+    }
+    p->ds.pNext = p->cb.pNext = nullptr;
+    if (p->bindings.failed() || p->attribs.failed() || p->blend.failed()) return pipeline_free(device, p, a), VK_ERROR_OUT_OF_HOST_MEMORY;
+    out = p;
+    return VK_SUCCESS;
+}
+
+} // namespace
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache, uint32_t n,
+                                                         const VkGraphicsPipelineCreateInfo* ci,
+                                                         const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    VkResult res = VK_SUCCESS;
+    for (uint32_t i = 0; i < n; ++i) {
+        Pipeline* p = nullptr;
+        const VkResult r = create_graphics(device, ci[i], pick(device, pAllocator), p);
+        pPipelines[i] = handle<VkPipeline>(p);
+        if (r != VK_SUCCESS) res = r;
+    }
+    return res;
+}
+
+// No queue family supports compute: compute pipelines cannot be created.
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice, VkPipelineCache, uint32_t n, const VkComputePipelineCreateInfo*,
+                                                        const VkAllocationCallbacks*, VkPipeline* pPipelines) {
+    for (uint32_t i = 0; i < n; ++i) pPipelines[i] = VK_NULL_HANDLE;
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
+    pipeline_free(device, VKO(Pipeline, pipeline), pick(device, pAllocator));
+}

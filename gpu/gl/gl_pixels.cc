@@ -287,7 +287,7 @@ bool generic_compressed(GLenum f) {
     case GL_COMPRESSED_ALPHA: case GL_COMPRESSED_LUMINANCE: case GL_COMPRESSED_LUMINANCE_ALPHA:
     case GL_COMPRESSED_INTENSITY: case GL_COMPRESSED_RGB: case GL_COMPRESSED_RGBA:
     case GL_COMPRESSED_SRGB: case GL_COMPRESSED_SRGB_ALPHA: case GL_COMPRESSED_SLUMINANCE:
-    case GL_COMPRESSED_SLUMINANCE_ALPHA:
+    case GL_COMPRESSED_SLUMINANCE_ALPHA: case GL_COMPRESSED_RED: case GL_COMPRESSED_RG:
         return true;
     default: return false;
     }
@@ -318,6 +318,10 @@ GLenum base_internal_format(GLint f) {
     case GL_INTENSITY: case GL_INTENSITY4: case GL_INTENSITY8: case GL_INTENSITY12: case GL_INTENSITY16:
     case GL_COMPRESSED_INTENSITY:
         return GL_INTENSITY;
+    case GL_RED: case GL_R8: case GL_R16: case GL_COMPRESSED_RED: // GL_ARB_texture_rg
+        return GL_RED;
+    case GL_RG: case GL_RG8: case GL_RG16: case GL_COMPRESSED_RG:
+        return GL_RG;
     case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
         return GL_DEPTH_COMPONENT;
     // Packed depth/stencil textures are pipe textures (EXT_packed_depth_stencil comes with the pipeline)
@@ -338,6 +342,8 @@ uint32_t texel_base(uint32_t r, uint32_t g, uint32_t b, uint32_t a, GLenum base,
     case GL_LUMINANCE: case GL_DEPTH_COMPONENT: g = b = r, a = 255u; break;
     case GL_LUMINANCE_ALPHA: g = b = r; break;
     case GL_INTENSITY: g = b = a = r; break;
+    case GL_RED: g = b = 0u, a = 255u; break;
+    case GL_RG: b = 0u, a = 255u; break;
     case GL_ALPHA: r = g = b = ff ? 255u : 0u; break;
     case GL_RGB: a = 255u; break;
     default: break;
