@@ -1008,6 +1008,22 @@ void   glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, c
 void   glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type);
 void   glAccum(GLenum op, GLfloat value);
 GLint  glRenderMode(GLenum mode);
+// EXT_vertex_array
+#define GL_VERTEX_ARRAY_COUNT_EXT        0x807Du
+#define GL_NORMAL_ARRAY_COUNT_EXT        0x8080u
+#define GL_COLOR_ARRAY_COUNT_EXT         0x8084u
+#define GL_INDEX_ARRAY_COUNT_EXT         0x8087u
+#define GL_TEXTURE_COORD_ARRAY_COUNT_EXT 0x808Bu
+#define GL_EDGE_FLAG_ARRAY_COUNT_EXT     0x808Du
+void   glArrayElementEXT(GLint i);
+void   glDrawArraysEXT(GLenum mode, GLint first, GLsizei count);
+void   glGetPointervEXT(GLenum pname, GLvoid** params);
+void   glVertexPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glNormalPointerEXT(GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glColorPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glIndexPointerEXT(GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glTexCoordPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
+void   glEdgeFlagPointerEXT(GLsizei stride, GLsizei count, const GLboolean* ptr);
 void   glSelectBuffer(GLsizei size, GLuint* buffer);
 void   glInitNames(void);
 void   glPushName(GLuint name);

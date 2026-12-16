@@ -2153,7 +2153,7 @@ const GLubyte* glGetString(GLenum name) {
     "GL_ARB_multitexture GL_ARB_texture_env_combine GL_ARB_texture_env_crossbar "              \
     "GL_ARB_texture_mirrored_repeat GL_EXT_blend_func_separate GL_EXT_secondary_color "        \
     "GL_ARB_vertex_buffer_object GL_EXT_framebuffer_object "                                   \
-    "GL_ARB_pixel_buffer_object GL_EXT_pixel_buffer_object GL_ARB_map_buffer_range"
+    "GL_ARB_pixel_buffer_object GL_EXT_pixel_buffer_object GL_ARB_map_buffer_range GL_EXT_vertex_array"
 #define KRNL_GL_EXT_GLSL                                                                       \
     KRNL_GL_EXT_BASE " GL_ARB_shader_objects GL_ARB_vertex_shader GL_ARB_fragment_shader"     \
                      " GL_ARB_shading_language_100 GL_ARB_framebuffer_object"                 \
@@ -2248,6 +2248,13 @@ int get_float_state(GLenum pname, GLfloat* p) {
     }
     case GL_MAX_PIXEL_MAP_TABLE: p[0] = static_cast<float>(kMaxPixelMapTable); return 1;
     case GL_MAX_TEXTURE_LOD_BIAS: p[0] = kMaxTexLodBias; return 1;
+    case GL_VERTEX_ARRAY_COUNT_EXT: return p[0] = static_cast<float>(g.va_count[0]), 1;
+    case GL_NORMAL_ARRAY_COUNT_EXT: return p[0] = static_cast<float>(g.va_count[1]), 1;
+    case GL_COLOR_ARRAY_COUNT_EXT: return p[0] = static_cast<float>(g.va_count[2]), 1;
+    case GL_INDEX_ARRAY_COUNT_EXT: return p[0] = static_cast<float>(g.va_count[3]), 1;
+    case GL_EDGE_FLAG_ARRAY_COUNT_EXT: return p[0] = static_cast<float>(g.va_count[4]), 1;
+    case GL_TEXTURE_COORD_ARRAY_COUNT_EXT:
+        return p[0] = static_cast<float>(g.tex_units[g.client_tex_unit].va_uv_count), 1;
     case GL_RENDER_MODE: case GL_MAX_NAME_STACK_DEPTH: case GL_NAME_STACK_DEPTH: case GL_SELECTION_BUFFER_SIZE:
     case GL_FEEDBACK_BUFFER_SIZE: case GL_FEEDBACK_BUFFER_TYPE: return select_state(pname, p);
     case GL_MAX_EVAL_ORDER: case GL_MAP1_GRID_DOMAIN: case GL_MAP1_GRID_SEGMENTS:
@@ -4747,6 +4754,43 @@ void glIndexPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
     g.va_idx_type = type, g.va_idx_stride = stride, g.va_idx_ptr = ptr, g.va_idx_vbo = g.bound_vbo;
 }
 
+// EXT_vertex_array: the core commands plus the count of static elements, kept for its query
+namespace {
+template <class F> void ext_pointer(GLsizei count, GLsizei& slot, const F& core) {
+    if (begin_reject()) return;
+    if (count < 0) return set_err(GL_INVALID_VALUE);
+    GlContext& g = ctx();
+    const GLenum prev = g.last_error;
+    g.last_error = GL_NO_ERROR;
+    core();
+    if (g.last_error == GL_NO_ERROR) slot = count;
+    if (prev != GL_NO_ERROR) g.last_error = prev;
+}
+} // namespace
+
+void glArrayElementEXT(GLint i) { glArrayElement(i); }
+void glDrawArraysEXT(GLenum mode, GLint first, GLsizei count) { glDrawArrays(mode, first, count); }
+void glGetPointervEXT(GLenum pname, GLvoid** params) { glGetPointerv(pname, params); }
+void glVertexPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr) {
+    ext_pointer(count, ctx().va_count[0], [&] { glVertexPointer(size, type, stride, ptr); });
+}
+void glNormalPointerEXT(GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr) {
+    ext_pointer(count, ctx().va_count[1], [&] { glNormalPointer(type, stride, ptr); });
+}
+void glColorPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr) {
+    ext_pointer(count, ctx().va_count[2], [&] { glColorPointer(size, type, stride, ptr); });
+}
+void glIndexPointerEXT(GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr) {
+    ext_pointer(count, ctx().va_count[3], [&] { glIndexPointer(type, stride, ptr); });
+}
+void glTexCoordPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr) {
+    ext_pointer(count, ctx().tex_units[ctx().client_tex_unit].va_uv_count,
+                [&] { glTexCoordPointer(size, type, stride, ptr); });
+}
+void glEdgeFlagPointerEXT(GLsizei stride, GLsizei count, const GLboolean* ptr) {
+    ext_pointer(count, ctx().va_count[4], [&] { glEdgeFlagPointer(stride, ptr); });
+}
+
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     GlContext& g = ctx();
     if (g.rec_list_id && count > 0 && dl_compile_draw(mode, count, &first, 0u, nullptr)) return;
@@ -5951,6 +5995,15 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDrawPixels),
         GL_PROC(glCopyPixels),
         GL_PROC(glAccum),
+        GL_PROC(glArrayElementEXT),
+        GL_PROC(glDrawArraysEXT),
+        GL_PROC(glGetPointervEXT),
+        GL_PROC(glVertexPointerEXT),
+        GL_PROC(glNormalPointerEXT),
+        GL_PROC(glColorPointerEXT),
+        GL_PROC(glIndexPointerEXT),
+        GL_PROC(glTexCoordPointerEXT),
+        GL_PROC(glEdgeFlagPointerEXT),
         GL_PROC(glRenderMode),
         GL_PROC(glSelectBuffer),
         GL_PROC(glInitNames),

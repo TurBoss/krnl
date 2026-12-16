@@ -208,6 +208,7 @@ struct GlTexCoordArray {
     GLint       va_uv_sz;
     GLenum      va_uv_type;
     GLsizei     va_uv_stride;
+    GLsizei     va_uv_count; // EXT_vertex_array: static elements given to glTexCoordPointerEXT
 };
 
 struct GlTexUnit : GlTexCoordArray {
@@ -491,6 +492,7 @@ struct GlContext : GlClientArrays {
     uint32_t  grid1_n, grid2_n[2]; // glMapGrid segments
     float     grid1_u[2], grid2_u[2], grid2_v[2];
     DynArray<float> accum;
+    GLsizei   va_count[5]; // EXT_vertex_array counts: vertex, normal, colour, index, edge flag
     // Selection and feedback: render mode, client buffers, name stack and the vertices of the open primitive
     GLenum    render_mode; // 0 is GL_RENDER
     GLuint*   sel_buf;
