@@ -2411,7 +2411,9 @@ void glsl_imm_end() {
 
 void glsl_vertex_attrib(GLuint index) {
     GlContext& g = ctx();
-    if (index == 0 && g.in_begin && glsl_active())
+    if (index == 0 && g.in_begin && fb_mode())
+        fb_vertex(g.attr_cur[0][0], g.attr_cur[0][1], g.attr_cur[0][2], g.attr_cur[0][3]);
+    else if (index == 0 && g.in_begin && glsl_active())
         glsl_imm_vertex(g.attr_cur[0][0], g.attr_cur[0][1], g.attr_cur[0][2], g.attr_cur[0][3]);
 }
 

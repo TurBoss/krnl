@@ -1286,6 +1286,7 @@ void glDestroyContext() {
     for (auto& m : g.pixel_maps) m.release();
     for (uint32_t i = 0; i < kEvalMaps; ++i) g.eval1[i].pts.release(), g.eval2[i].pts.release();
     g.accum.release();
+    g.names.release(), g.fb_verts.release();
     close_bo(g.z_bo);
     if (g.double_buf) close_bo(g.bo[1]);
     close_bo(g.bo[0]);
@@ -2247,6 +2248,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
     }
     case GL_MAX_PIXEL_MAP_TABLE: p[0] = static_cast<float>(kMaxPixelMapTable); return 1;
     case GL_MAX_TEXTURE_LOD_BIAS: p[0] = kMaxTexLodBias; return 1;
+    case GL_RENDER_MODE: case GL_MAX_NAME_STACK_DEPTH: case GL_NAME_STACK_DEPTH: case GL_SELECTION_BUFFER_SIZE:
+    case GL_FEEDBACK_BUFFER_SIZE: case GL_FEEDBACK_BUFFER_TYPE: return select_state(pname, p);
     case GL_MAX_EVAL_ORDER: case GL_MAP1_GRID_DOMAIN: case GL_MAP1_GRID_SEGMENTS:
     case GL_MAP2_GRID_DOMAIN: case GL_MAP2_GRID_SEGMENTS: return eval_state(pname, p);
     // The window has a 16-bit signed accumulation buffer, framebuffer objects none
@@ -2566,6 +2569,8 @@ void glGetDoublev(GLenum pname, GLdouble* params) {
 
 void glVertex2fv(const GLfloat* v) { if (v) glVertex2f(v[0], v[1]); }
 void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    // Selection and feedback keep the clip w; compiled lists store the projected vertex
+    if (!ctx().rec_list_id && ctx().in_begin && fb_mode()) return fb_vertex(x, y, z, w);
     if (w != 0.0f && w != 1.0f) glVertex3f(x / w, y / w, z / w);
     else glVertex3f(x, y, z);
 }
@@ -2603,7 +2608,6 @@ void glClearAccum(GLfloat r, GLfloat g_c, GLfloat b, GLfloat a) {
     const float v[4] = {r, g_c, b, a};
     for (int i = 0; i < 4; ++i) ctx().clear_accum[i] = v[i] < -1.0f ? -1.0f : v[i] > 1.0f ? 1.0f : v[i];
 }
-void glFeedbackBuffer(GLsizei /*size*/, GLenum /*type*/, GLfloat* /*buffer*/) {}
 void glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer) {
     if (begin_reject()) return;
     if (stride < 0) return set_err(GL_INVALID_VALUE);
@@ -4143,14 +4147,16 @@ void glBegin(GLenum mode) {
     g.mat_begin[0] = g.mat, g.mat_begin[1] = g.mat_back;
     g.imm_cnt = 0u;
     g.strip_idx = 0u;
-    if (glsl_active() || ff_pipe_active()) glsl_imm_begin(mode);
+    if (fb_mode()) fb_begin();
+    else if (glsl_active() || ff_pipe_active()) glsl_imm_begin(mode);
 }
 
 void glEnd() {
     if (dl_record(DlOp{DlOpKind::kEnd, 0u, {}})) return;
     GlContext& g = ctx();
     if (!g.in_begin) return set_err(GL_INVALID_OPERATION);
-    if (g.in_begin && (glsl_active() || ff_pipe_active())) glsl_imm_end();
+    if (fb_mode()) fb_end(g.begin_mode);
+    else if (glsl_active() || ff_pipe_active()) glsl_imm_end();
     else if (g.in_begin && g.begin_mode == GL_LINE_LOOP && g.imm_cnt >= 2u) {
         submit_model_line(g.imm_verts[0], g.first_vert);
     }
@@ -4208,6 +4214,7 @@ void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
     if (dl_record(DlOp{DlOpKind::kVertex3f, 0u, {x, y, z, 0.0f}})) return;
     GlContext& g = ctx();
     if (!g.in_begin) return;
+    if (fb_mode()) return fb_vertex(x, y, z, 1.0f);
     if (glsl_active() || ff_pipe_active()) return glsl_imm_vertex(x, y, z, 1.0f);
     const GlImmVert v = shade_vertex(x, y, z, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
                                      g.cur_nx, g.cur_ny, g.cur_nz,
@@ -4618,6 +4625,8 @@ void glGetPointerv(GLenum pname, GLvoid** params) {
     case GL_FOG_COORD_ARRAY_POINTER:       *params = const_cast<void*>(g.va_fog_ptr); break;
     case GL_INDEX_ARRAY_POINTER:           *params = const_cast<void*>(g.va_idx_ptr); break;
     case GL_EDGE_FLAG_ARRAY_POINTER:       *params = const_cast<void*>(g.va_edge_ptr); break;
+    case GL_SELECTION_BUFFER_POINTER:      *params = g.sel_buf; break;
+    case GL_FEEDBACK_BUFFER_POINTER:       *params = g.fb_buf; break;
     case GL_TEXTURE_COORD_ARRAY_POINTER:   *params = const_cast<void*>(g.tex_units[g.client_tex_unit].va_uv_ptr); break;
     default: set_err(GL_INVALID_ENUM); break;
     }
@@ -4745,6 +4754,7 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     if (!fb_draw_ok()) return;
+    if (fb_mode()) return fb_draw(mode, count, first, 0u, nullptr);
     if (glsl_active() || ff_pipe_active()) return glsl_draw_arrays(mode, first, count);
     if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count <= 0) return;
     if (mode == GL_POINTS) {
@@ -4809,6 +4819,12 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     if (!fb_draw_ok()) return;
+    if (fb_mode()) {
+        const size_t sz = type == GL_UNSIGNED_BYTE ? 1u : type == GL_UNSIGNED_SHORT ? 2u : 4u;
+        const uint8_t* ib = resolve_vbo_elem(indices, g.bound_ibo, 0u, sz, static_cast<size_t>(count) * sz);
+        if (ib) fb_draw(mode, count, 0, type, ib);
+        return;
+    }
     if (glsl_active() || ff_pipe_active()) return glsl_draw_elements(mode, count, type, indices);
     if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count <= 0) return;
     const size_t idx_bytes = (type == GL_UNSIGNED_BYTE) ? 1u : ((type == GL_UNSIGNED_INT) ? 4u : 2u);
@@ -5426,7 +5442,7 @@ void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
         set_err(GL_INVALID_OPERATION);
         return;
     }
-    if (!fb_draw_ok() || !fb_read_ok() || !g.raster_valid || !w || !h) return;
+    if (!fb_draw_ok() || !fb_read_ok() || !g.raster_valid || fb_raster(GL_COPY_PIXEL_TOKEN) || !w || !h) return;
     const GLenum dtype = type == GL_STENCIL ? GL_UNSIGNED_INT : GL_FLOAT;
     gpu::Vec<uint8_t> buf;
     if (!buf.resize(size_t{static_cast<uint32_t>(w)} * static_cast<uint32_t>(h) * (type == GL_COLOR ? 16u : 4u))) {
@@ -5935,6 +5951,13 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDrawPixels),
         GL_PROC(glCopyPixels),
         GL_PROC(glAccum),
+        GL_PROC(glRenderMode),
+        GL_PROC(glSelectBuffer),
+        GL_PROC(glInitNames),
+        GL_PROC(glPushName),
+        GL_PROC(glPopName),
+        GL_PROC(glLoadName),
+        GL_PROC(glPassThrough),
         GL_PROC(glMap1f),
         GL_PROC(glMap1d),
         GL_PROC(glMap2f),

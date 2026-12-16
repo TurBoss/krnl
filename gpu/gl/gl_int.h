@@ -411,6 +411,13 @@ struct GlClientArrays {
 
 constexpr uint32_t kMaxEvalOrder = 30u;       // GL_MAX_EVAL_ORDER
 constexpr uint32_t kEvalMaps = 9u;            // GL_MAPn_COLOR_4 .. GL_MAPn_VERTEX_4
+// Vertex of a primitive in selection or feedback mode (GL 2.1 sections 5.2, 5.3)
+struct FbVert {
+    float clip[4], eye[4], col[4], tc[4];
+    bool  edge;
+};
+constexpr uint32_t kMaxNameStack = 64u; // GL_MAX_NAME_STACK_DEPTH
+
 // One evaluator map (GL 2.1 section 5.1); uorder 0 is the initial order-1 map over [0, 1]
 struct EvalMap {
     float           u1, u2, v1, v2;
@@ -483,7 +490,17 @@ struct GlContext : GlClientArrays {
     EvalMap   eval1[kEvalMaps], eval2[kEvalMaps];
     uint32_t  grid1_n, grid2_n[2]; // glMapGrid segments
     float     grid1_u[2], grid2_u[2], grid2_v[2];
-    DynArray<float> accum;                  // window accumulation buffer, RGBA floats bottom-up, allocated on use
+    DynArray<float> accum;
+    // Selection and feedback: render mode, client buffers, name stack and the vertices of the open primitive
+    GLenum    render_mode; // 0 is GL_RENDER
+    GLuint*   sel_buf;
+    GLfloat*  fb_buf;
+    uint32_t  sel_size, sel_count, sel_hits, fb_size, fb_count;
+    GLenum    fb_type;
+    bool      sel_hit;
+    float     sel_zmin, sel_zmax;
+    DynArray<GLuint> names;
+    DynArray<FbVert> fb_verts;                  // window accumulation buffer, RGBA floats bottom-up, allocated on use
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
     uint8_t   clip_plane_mask;
@@ -909,6 +926,16 @@ bool glsl_active();
 bool misc_cap_on(GLenum cap); // state of an enable kept in misc_caps
 uint64_t eval_cap_mask();     // misc_caps bits of GL_EVAL_BIT: the maps and GL_AUTO_NORMAL
 int eval_state(GLenum pname, GLfloat* p); // grid and order limit queries, 0 if pname is none of them
+// Selection and feedback (gl_select.cc): primitives between fb_begin and fb_end are reported, not drawn
+bool fb_mode();
+void fb_begin();
+void fb_vertex(float x, float y, float z, float w);
+void fb_end(GLenum mode);
+bool fb_raster(GLenum token); // pixel token at the raster position; true in selection or feedback mode
+void fb_draw(GLenum mode, GLsizei count, GLint first, GLenum type, const uint8_t* indices);
+int select_state(GLenum pname, GLfloat* p);
+GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, float a,
+                       float nx, float ny, float nz, float u0, float v0, float u1, float v1);
 bool ff_pipe_active();
 void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count);
 void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices);

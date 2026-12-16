@@ -1007,6 +1007,13 @@ void   glBitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
 void   glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels);
 void   glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type);
 void   glAccum(GLenum op, GLfloat value);
+GLint  glRenderMode(GLenum mode);
+void   glSelectBuffer(GLsizei size, GLuint* buffer);
+void   glInitNames(void);
+void   glPushName(GLuint name);
+void   glPopName(void);
+void   glLoadName(GLuint name);
+void   glPassThrough(GLfloat token);
 void   glMap1f(GLenum target, GLfloat u1, GLfloat u2, GLint stride, GLint order, const GLfloat* points);
 void   glMap1d(GLenum target, GLdouble u1, GLdouble u2, GLint stride, GLint order, const GLdouble* points);
 void   glMap2f(GLenum target, GLfloat u1, GLfloat u2, GLint ustride, GLint uorder, GLfloat v1, GLfloat v2,
