@@ -550,8 +550,9 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
     }
     if (hw_mode(dev)) {
         reason_clear(dev);
-        obj.hw = dev->pipe_shader_create && (obj.ir->stage != shader::Stage::kCompute || hw_compute(dev))
-                     ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
+        const bool offer = obj.ir->stage != shader::Stage::kCompute || hw_compute(dev);
+        if (!offer) dev->pipe_reason = "compute stage"; // the driver has no compute dispatch
+        obj.hw = dev->pipe_shader_create && offer ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
         if (!obj.hw && sw_fallback(dev) && (obj.sw = g_sw_backend.shader_create(*obj.ir)))
             dev->pipe_shader_create ? sw_used_driver(dev, kOpShader) : sw_used(dev, kOpShader, "no driver shaders");
         if (!obj.hw && !obj.sw) return shader_free(dev, obj), abi::kErrNotImpl;
