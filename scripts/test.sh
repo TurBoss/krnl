@@ -751,7 +751,7 @@ if [ -r /dev/dri/renderD128 ]; then
     make -s ARCH=x86_64 INTERACTIVE=1 GUI=0 -j8
     virgl_out="$(LIBGL_DRIVERS_PATH=/usr/lib64/dri LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
         python3 - <<'PYEOF'
-import os, socket, struct, subprocess, sys, time
+import os, socket, struct, subprocess, sys, threading, time
 vnc_sock = "build/test-virgl-vnc.sock"
 mon_sock = "build/test-virgl-mon.sock"
 for p in (vnc_sock, mon_sock):
@@ -774,17 +774,23 @@ ver = vnc.recv(12); vnc.sendall(ver); vnc.recv(16); vnc.sendall(b"\x01"); vnc.re
 sinit = vnc.recv(64)
 vw, vh = struct.unpack(">HH", sinit[:4])
 vnc.sendall(struct.pack(">BBHii", 2, 0, 2, 0, -223))
-time.sleep(4.5)
-proc.stdin.write(b"echo start gpu-srv > /proc/svc\n"); proc.stdin.flush()
-time.sleep(1.0)
-proc.stdin.write(b"gldemo 2\n"); proc.stdin.flush()
-time.sleep(2.0)
-proc.stdin.write(b"glgears --verify\n"); proc.stdin.flush()
-time.sleep(2.0)
-proc.stdin.write(b"glgears 2 --stress 4\n"); proc.stdin.flush()
-time.sleep(2.0)
-proc.stdin.write(b"vkdemo 2\n"); proc.stdin.flush()
-time.sleep(2.0)
+out = bytearray()
+def collect():
+    while chunk := os.read(proc.stdout.fileno(), 8192):
+        out.extend(chunk)
+reader = threading.Thread(target=collect)
+reader.start()
+def command(line, done=b"krnl$ ", limit=60):
+    # The prompt and the echoed command follow each other; the next prompt ends the command.
+    deadline, seen = time.monotonic() + limit, out.count(done)
+    if line:
+        proc.stdin.write(line + b"\n"); proc.stdin.flush()
+    while out.count(done) <= seen and time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+command(b"")
+command(b"echo start gpu-srv > /proc/svc", b"[gpu-srv] serving")
+for line in (b"gldemo 2", b"glgears --verify", b"glgears 2 --stress 4", b"vkdemo 2"):
+    command(line)
 vnc.settimeout(1.5)
 vnc.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, vw, vh))
 raw = b""
@@ -826,7 +832,8 @@ for kind, rw, rh, px in rects:
             uniq.add((px[o + 2], px[o + 1], px[o]))
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(mon_sock); time.sleep(0.1); s.sendall(b"quit\n"); s.close(); vnc.close()
-out, _ = proc.communicate(timeout=5)
+proc.wait(timeout=15)
+reader.join()
 print(out.decode(errors="replace"))
 print(f"VIRGL_UNIQUE_COLORS={len(uniq)}")
 PYEOF

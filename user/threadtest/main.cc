@@ -204,12 +204,13 @@ void test_waits() {
             until.tv_nsec -= 1000000000;
             ++until.tv_sec;
         }
-        const long t0 = ms_now();
         pthread_mutex_lock(&g_mutex);
         check(pthread_cond_timedwait(&c, &g_mutex, &until) == ETIMEDOUT, "timed wait");
         pthread_mutex_unlock(&g_mutex);
-        const long took = ms_now() - t0;
-        check(took >= 145 && took < 2000, "length of the timed wait", took);
+        timespec now{};
+        clock_gettime(clock, &now);
+        const long late = static_cast<long>(now.tv_sec - until.tv_sec) * 1000000 + (now.tv_nsec - until.tv_nsec) / 1000;
+        check(late >= 0 && late < 2000000, "end of the timed wait, us late:", late);
         pthread_cond_destroy(&c);
         if (clock == CLOCK_REALTIME) check(sem_timedwait(&g_sem, &until) == -1 && errno == ETIMEDOUT, "timed semaphore", errno);
     }
