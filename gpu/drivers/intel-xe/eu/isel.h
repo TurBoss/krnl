@@ -214,10 +214,12 @@ private:
     void mem_atomic(const gpu::shader::Inst& in);
     void atomic_result(const gpu::shader::Inst& in, Opnd old);
     void image(const gpu::shader::Inst& in);
+    void raw_image(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv,
+                   uint32_t back, Opnd raw[4]);
     Opnd calc(Op op, Type t, Opnd a, Opnd b = {}, Opnd c = {});
     Opnd power(Opnd x, float e);
-    Opnd unpack_channel(const ImageAccess& ia, Opnd raw, uint32_t k);
-    Opnd pack_texel(const ImageAccess& ia, const Opnd v[4]);
+    Opnd unpack_channel(const ImageAccess& ia, const Opnd raw[4], uint32_t k);
+    Opnd pack_texel(const ImageAccess& ia, const Opnd v[4], uint32_t dword = 0);
     Opnd pack_ufloat(Opnd x, uint32_t man);
 };
 

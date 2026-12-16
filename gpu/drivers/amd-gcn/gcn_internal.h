@@ -559,7 +559,7 @@ constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnPipeShader;
-constexpr uint32_t  kGcnMetaShaders             = 13u; // internal clear, blit and compute shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 10u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
@@ -971,9 +971,16 @@ struct GcnShaderProg {
 };
 
 // --- Compiled gpu::pipe GCN Shader ---
+// SPI_SHADER_COL_FORMAT of a colour export (4 bits per MRT)
+constexpr uint32_t kGcnSpiZero = 0u, kGcnSpi32R = 1u, kGcnSpi32Gr = 2u, kGcnSpi32Ar = 3u, kGcnSpiFp16Abgr = 4u,
+                   kGcnSpiUnorm16Abgr = 5u, kGcnSpiSnorm16Abgr = 6u, kGcnSpiUint16Abgr = 7u, kGcnSpiSint16Abgr = 8u,
+                   kGcnSpi32Abgr = 9u;
+constexpr uint32_t kGcnColFmtAuto = 0xFFFFFFFFu; // every written MRT in FP16_ABGR (32_ABGR with exp_f32)
+
 struct GcnCgOpts {
     uint8_t rt_count = 1u;   // for color0_all (gl_FragColor broadcast to MRT0..rt_count-1)
     bool    exp_f32 = false; // export 32-bit float ABGR instead of packed FP16_ABGR
+    uint32_t col_fmt = kGcnColFmtAuto; // SPI_SHADER_COL_FORMAT the exports follow
     bool    sgpr_init_bug = false; // Tonga / Iceland: every wave allocates 96 SGPRs (Mesa SGPRInitBug)
 };
 
@@ -1023,6 +1030,10 @@ struct GcnPipeShader {
     bool     writes_depth = false;
     bool     color0_all = false;
     bool     exp_f32 = false;
+    // FS: export formats and broadcast count compiled for, the module to compile variants from, those variants
+    uint32_t col_fmt = kGcnColFmtAuto;
+    uint8_t  rt_count = 1u;
+    struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs
     uint32_t sbuf_mask = 0u;
@@ -1041,6 +1052,12 @@ struct GcnPipeShader {
         gpu::shader::Interp interp = gpu::shader::Interp::kSmooth;
     };
     VaryingInfo varyings[kMaxParams]{};
+};
+
+// Fragment shader variants for other SPI_SHADER_COL_FORMAT / broadcast counts (radeonsi's colour format key)
+struct GcnPsVariants {
+    gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module
+    gpu::Vec<GcnPipeShader*> list;
 };
 
 // Implemented in gcn_cg.cc

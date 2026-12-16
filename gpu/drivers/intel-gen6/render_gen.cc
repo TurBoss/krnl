@@ -13,13 +13,14 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 } // namespace
 
 const HwCaps& hw_caps(const Device& d) {
-    static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true};
+    static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .raw_images = true};
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {
         .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10,
         .max_units = 16, .max_tiled_bytes = 8, .samples = 1 | 4,
         .cube_arrays = false, .surface_swizzle = false, .copy_consts = false, .system_copies = true,
-        .any_restart = false, .zs_combined = true, .logic_int = false, .gather = false, .ms_blocks = true, .gs_streams = true,
+        .any_restart = false, .zs_combined = true, .logic_int = false, .gather = false, .ms_blocks = true,
+        .compute = false, .gs_streams = true,
     };
     return d.snb() ? kGen60 : kGen75;
 }
@@ -47,26 +48,29 @@ bool emit_store(Device& d, Batch& b, uint64_t va, uint64_t pitch, const void* da
     return !b.oom;
 }
 
-// Grows the stages' scratch memory to what the bound programs need, before the batch is built
-bool scratch_ready(Device& d, const DrawSetup& s) {
+// Grows a stage's scratch memory to what a program needs, before its batch is built. Compute threads find theirs by subslice,
+// 16 units in it and 8 threads in a unit, whether they exist or not (WaCSScratchSize), and have 2 KiB at least.
+bool scratch_grow(Device& d, ScratchStage k, uint32_t need) {
     Render& r = *d.r3d;
-    uint32_t threads[3];
+    if (need <= r.scratch_thread[k]) return true;
+    uint32_t threads[kScratchStages] = {}, bytes = k == kScratchCs ? 2048 : 1024;
     gen(d).threads(d, threads);
-    const uint32_t need[3] = {s.vs->prog.scratch, s.fs->prog.scratch, s.gs ? s.gs->prog.scratch : 0};
-    for (uint32_t k = 0; k < 3; ++k) {
-        if (need[k] <= r.scratch_thread[k]) continue;
-        uint32_t bytes = 1024;
-        while (bytes < need[k]) bytes *= 2;
-        if (r.scratch[k]) {
-            if (!gpu_idle(d)) return false;
-            mem_free(d, r.scratch[k]);
-            r.scratch_thread[k] = 0;
-        }
-        r.scratch[k] = driver_alloc(d, uint64_t{bytes} * threads[k]);
-        if (!r.scratch[k]) return false;
-        r.scratch_thread[k] = bytes;
+    threads[kScratchCs] = 128u * subslices(d);
+    while (bytes < need) bytes *= 2;
+    if (r.scratch[k]) {
+        if (!gpu_idle(d)) return false;
+        mem_free(d, r.scratch[k]);
+        r.scratch_thread[k] = 0;
     }
+    r.scratch[k] = driver_alloc(d, uint64_t{bytes} * threads[k]);
+    if (!r.scratch[k]) return false;
+    r.scratch_thread[k] = bytes;
     return true;
+}
+
+bool scratch_ready(Device& d, const DrawSetup& s) {
+    return scratch_grow(d, kScratchVs, s.vs->prog.scratch) && scratch_grow(d, kScratchFs, s.fs->prog.scratch) &&
+           scratch_grow(d, kScratchGs, s.gs ? s.gs->prog.scratch : 0);
 }
 
 } // namespace fb::gen6

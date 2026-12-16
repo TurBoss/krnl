@@ -29,6 +29,8 @@ struct HwCaps {
     bool logic_int = true;       // logic operations also on targets that are not UNORM
     bool gather = true;          // gather4 of any channel and format
     bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
+    bool compute = true;
+    bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
@@ -184,7 +186,7 @@ struct ComputeSetup {
     HwCbuf buf[eu::kMaxBufs];      // 0 bytes: unbound
     struct ImageSurf {
         uint32_t bti = 0;
-        HwSurf surf;
+        HwSurf surf; // format 0 with pitch 1: RAW buffer
     };
     gpu::Vec<ImageSurf> images;
     uint32_t image_end = 0;        // binding table entries up to the last image
@@ -328,7 +330,7 @@ uint32_t fmt_vtx(gpu::pipe::PipeFmt f);
 bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
-bool fmt_image(gpu::pipe::PipeFmt f, eu::ImageAccess& a, uint32_t& surface);
+bool fmt_image(gpu::pipe::PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface);
 
 // One level of a linear image as compute shaders address it: texel (x, y, z) at (z * height + y) * row + x from offset on
 struct ImageLevel {

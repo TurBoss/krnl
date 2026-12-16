@@ -56,8 +56,11 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Texel buffers (kBuffer):** the unit's T# slot holds a V#: stride = element bytes, NUM_RECORDS =
   elements, BUF formats, view swizzle. TXF is BUFFER_LOAD_FORMAT_XYZW with IDXEN, so indices past
   NUM_RECORDS read 0. TXS returns NUM_RECORDS. max_texel_buffer is 2^27.
-- **Blits:** integer, sRGB and block-compressed sources blit on the CPU, because the blit shaders
-  return normalized texels.
+- **Blits:** all sampled formats draw.
+  - Integer words pass through raw into integer targets. Integer and non-integer formats do not mix
+    ("blit between integer and other formats").
+  - sRGB decodes in the T# and encodes in the CB. Unscaled copies within one sRGB format use UNORM
+    views on both sides, so the words are kept.
 - **Integer gathers:** GFX6-8 gather integer texels from a footprint half a texel up and to the right.
   The coordinates move back by -0.5 / size of the base level (from the T#), or by -0.5 for rectangles
   and unnormalized samplers (FORCE_UNNORMALIZED, read from the S# in the shader).
@@ -66,9 +69,30 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - This follows ACO's tg4_integer_workarounds. With it, max_gather_comps is 4.
 - **LOD queries:** IMAGE_GET_LOD in fragment shaders, on the coordinates sampling uses.
 - **Compute shaders:** their textures are checked as draws check theirs (target, format, layout).
-- **Render targets:** still limited to the CB formats of map_cb_fmt. kPipeFeatSrgb and
-  kPipeFeatFmtWide, which GL and VK need to offer sRGB, SNORM, 16-bit and integer formats, stay off
-  until the CB renders those formats.
+
+## Render targets and colour exports
+
+- **CB formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
+  components (no 8-bit float). Also RGBA8 / BGRA8 sRGB (NUMBER_SRGB), the packed 16-bit formats,
+  R10G10B10A2 UNORM / UINT, and R11G11B10F (COLOR_10_11_11). 96-bit formats are refused as
+  "colour target format".
+- **CB_COLOR_INFO:**
+  - BLEND_CLAMP for normalized formats; BLEND_BYPASS (and no blending) for integer formats.
+  - ROUND_MODE truncates everything except normalized formats.
+- **Export formats:** each target's SPI_SHADER_COL_FORMAT is chosen to carry all the components the
+  CB stores and blends, including alpha (the blend-with-alpha choice of ac_choose_spi_color_formats):
+  - FP16_ABGR, or UINT16 / SINT16_ABGR, for components of up to 16 bits;
+  - 32_AR for one 16-bit normalized or 32-bit component;
+  - 32_ABGR for RG / RGBA 16-bit normalized and 32-bit formats.
+  - CB_SHADER_MASK follows the export. Targets without an export are left out of CB_TARGET_MASK.
+- **Fragment shader variants:** the code for other export formats, and for the gl_FragColor broadcast
+  to several targets (color0_all), is compiled on first use. The source is the serialized module kept
+  with the shader, and the variants are cached with it (radeonsi's spi_shader_col_format key).
+  Written MRTs with no bound target get no export. The internal clear and blit shaders use the same
+  variants.
+- **Integer clears:** use the colour words as sent.
+- **Caps:** kPipeFeatSrgb and kPipeFeatFmtWide are set, so GL and VK offer sRGB, SNORM, 16-bit,
+  packed float and integer formats.
 
 ## Open items for big-endian hosts
 

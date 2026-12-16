@@ -13,6 +13,7 @@
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
 #include "gpu-srv/draw2d.h"
+#include "gpu-srv/vram_zero.h"
 
 namespace {
 
@@ -163,6 +164,12 @@ struct GemBo {
 constexpr uint64_t kPoolMinBytes = 256u * 1024u; // first mapping of system memory for BOs without VRAM
 constexpr uint64_t kMaxBoBytes = 0xfffff000u; // sizes and offsets of the ABI are 32-bit, the heaps refuse what does not fit
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
+// Freed VRAM BO ranges the GPU may still access: back to g_vram_heap once their fence token passed
+struct Retiring {
+    uint64_t alloc, alloc_sz, token;
+    uint32_t vram_off;
+};
+gpu::Vec<Retiring> g_retiring;
 constinit gpu::RangeHeap g_slab_heap;
 bool g_vram_heap_ready = false;
 uint32_t g_tex_serial = 0;
@@ -1320,6 +1327,24 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 
 } // namespace
 
+// Returns retired ranges to the heap: those whose token passed, all of them when `all` (waiting for the GPU).
+// Without the fence hooks (a lost channel withdraws them) the GPU no longer runs.
+static void vram_reap(fb::FbDev* dev, bool all) {
+    if (all && g_retiring.size() && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    for (size_t i = 0; i < g_retiring.size();) {
+        const Retiring r = g_retiring[i];
+        if (!all && dev->hw_fence_passed && !dev->hw_fence_passed(dev, r.token)) {
+            ++i;
+            continue;
+        }
+        if (dev->hw_vram_free) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
+        g_vram_heap.release(r.alloc, r.alloc_sz);
+        g_retiring[i] = g_retiring.back();
+        g_retiring.pop();
+    }
+}
+
+// Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
 static bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
     if (!g_vram_heap_ready) {
@@ -1336,6 +1361,9 @@ static void vram_give(fb::FbDev*, uint64_t off, uint64_t bytes) { g_vram_heap.re
 
 // Offscreen VRAM for BOs and the 2D engine; returns false when the device has none (or it is exhausted).
 bool gpusrv::vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint64_t align) {
+    vram_reap(dev, false);
+    if (vram_take(dev, bytes, align, off)) return true;
+    if (g_retiring.size()) vram_reap(dev, true);
     while (!vram_take(dev, bytes, align, off))
         if (!dev->hw_vram_reclaim || !dev->hw_vram_reclaim(dev)) return false;
     return true;
@@ -1503,8 +1531,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = static_cast<uint32_t>(off);
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
-            volatile uint64_t* z = reinterpret_cast<volatile uint64_t*>(dev->pixels + off / 4u);
-            for (uint64_t i = 0; i < aligned / 8; ++i) z[i] = 0;
+            gpusrv::vram_zero(dev, off, aligned);
         } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && dev->pipe_tex_vram) &&
                    slab_alloc(ring, aligned, va)) {
             static bool warned = false;
@@ -1550,12 +1577,20 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
             if (bo.in_vram && dev->hw_set_scanout) dev->hw_set_scanout(dev, 0u, false);
         }
         // The GPU may still read or write the range; it is reused only once idle.
-        if (bo.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-        if (bo.in_vram && dev->hw_vram_free) dev->hw_vram_free(dev, bo.vram_off, bo.alloc_sz ? bo.alloc_sz : bo.size);
+        const uint64_t vbytes = bo.alloc_sz ? bo.alloc_sz : bo.size;
+        bool deferred = false;
+        if (bo.in_vram && bo.alloc_sz && dev->hw_fence && dev->hw_fence_passed)
+            if (const uint64_t token = dev->hw_fence(dev)) deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off});
+        if (!deferred && bo.in_vram && dev->hw_vram_retire) {
+            dev->hw_vram_retire(dev, bo.vram_off, vbytes);
+        } else if (!deferred && bo.in_vram) {
+            if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+            if (dev->hw_vram_free) dev->hw_vram_free(dev, bo.vram_off, vbytes);
+        }
         if (bo.is_kmap && bo.pixels)
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(bo.pixels),
                                                (bo.size + 4095u) & ~4095u, 0, 203));
-        if (bo.alloc_sz) (bo.in_vram ? g_vram_heap : g_slab_heap).release(bo.alloc, bo.alloc_sz);
+        if (bo.alloc_sz && !deferred) (bo.in_vram ? g_vram_heap : g_slab_heap).release(bo.alloc, bo.alloc_sz);
         bo = GemBo{};
         return 0;
     }
