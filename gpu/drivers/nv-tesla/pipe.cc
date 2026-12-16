@@ -2594,7 +2594,8 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
 // Occlusion interval: COUNTER_RESET at begin, a SAMPLECNT report (QUERY_GET 0x0100f002) at end, which the CPU
 // sees complete once the slot's first word holds the sequence. gpu-srv keeps one interval open at a time.
 // Timer interval: a long report {sequence, 0, 64-bit PTIMER nanoseconds} (QUERY_GET 0x00005002) at begin and at
-// end, the result is their difference (PIPE_QUERY_TIME_ELAPSED).
+// end, the result is their difference (PIPE_QUERY_TIME_ELAPSED). Timestamp: one such report at end, its time
+// (PIPE_QUERY_TIMESTAMP); pipe_timestamp reads the same PTIMER clock (Mesa nouveau_screen get_timestamp).
 
 // Primitive intervals: every draw while one is open gets a pair of long reports {u64 count, u64 time} around it
 // (QUERY_GET 0x06805002 generated, 0x05805002 written into stream buffers, Mesa nv50_hw_query_begin), which have
@@ -2603,7 +2604,7 @@ struct HwQuery {
     gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding; timer, primitives: begin and end pairs
     QSlot open{};         // occlusion: the end report's slot; timer: the begin report's slot
     bool active = false;
-    bool timer = false;
+    bool timer = false, stamp = false;
     int8_t prims = -1;    // kPrimsGenerated 0, kPrimsWritten 1
     uint64_t total = 0;
 };
@@ -2684,9 +2685,11 @@ bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[2][2], 
 
 P::Query* query_create(FbDev*, abi::PipeQueryType type) {
     const bool prims = type == abi::PipeQueryType::kPrimsGenerated || type == abi::PipeQueryType::kPrimsWritten;
-    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kTimeElapsed && !prims) return nullptr;
+    const bool stamp = type == abi::PipeQueryType::kTimestamp;
+    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kTimeElapsed && !prims && !stamp)
+        return nullptr;
     HwQuery* h = gpu::make<HwQuery>();
-    if (h) h->timer = type == abi::PipeQueryType::kTimeElapsed;
+    if (h) h->timer = type == abi::PipeQueryType::kTimeElapsed, h->stamp = stamp;
     if (h && prims) h->prims = type == abi::PipeQueryType::kPrimsWritten ? 1 : 0;
     return reinterpret_cast<P::Query*>(h);
 }
@@ -2701,7 +2704,7 @@ void query_destroy(FbDev* self, P::Query* q) {
         if (h->prims >= 0 && c.prims[h->prims] == h) c.prims[h->prims] = nullptr;
         if (h->prims >= 0) h->active = false;
         if (h->active && h->timer) (void)c.qorphans.push(h->open);
-        else if (h->active) (void)c.qfree.push(h->open.vram); // no report was requested
+        else if (h->active && !h->stamp) (void)c.qfree.push(h->open.vram); // no report was requested
     }
     gpu::destroy(h);
 }
@@ -2713,6 +2716,11 @@ bool query_begin(FbDev* self, P::Query* q) {
     if (h->prims >= 0) {
         if (h->active || c.prims[h->prims]) return no(d, "primitive query open");
         c.prims[h->prims] = h, h->active = true;
+        return true;
+    }
+    if (h->stamp) {
+        if (h->active || !h->pend.reserve(h->pend.size() + 1)) return no(d, "query report slot");
+        h->active = true;
         return true;
     }
     if (h->active || !h->pend.reserve(h->pend.size() + 2) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
@@ -2739,6 +2747,15 @@ bool query_end(FbDev* self, P::Query* q) {
         return true;
     }
     batch_flush(d);
+    if (h->stamp) {
+        QSlot at{};
+        if (!slot_alloc(d, c, at)) return false;
+        if (!query_get(d, at, kQueryGetTime)) return (void)c.qfree.push(at.vram), false;
+        h->active = false;
+        for (const QSlot& o : h->pend) (void)c.qorphans.push(o); // only the last timestamp counts
+        h->pend.clear(), (void)h->pend.push(at);                   // reserved at begin
+        return true;
+    }
     if (h->timer) {
         QSlot end{};
         if (!slot_alloc(d, c, end)) return false;
@@ -2782,7 +2799,8 @@ bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
                 ++i;
                 continue;
             }
-            h->total += n;
+            if (h->stamp) h->total = report_time(d, h->pend[i]);
+            else h->total += n;
             (void)c.qfree.push(h->pend[i].vram);
             h->pend[i] = h->pend.back();
             h->pend.pop();
@@ -3000,6 +3018,7 @@ void pipe_hook(Device& d) {
     b.pipe_query_begin = query_begin;
     b.pipe_query_end = query_end;
     b.pipe_query_result = query_result;
+    b.pipe_timestamp = [](FbDev* self) { return dev(self).mmio.ns(); };
     b.pipe_tex_views = true;
 }
 
