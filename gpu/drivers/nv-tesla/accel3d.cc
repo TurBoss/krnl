@@ -1684,9 +1684,11 @@ bool self_test(Device& d) {
 
 } // namespace
 
-// Block-linear level l of a TexMip copy: rows of 64-byte GOB width, 4-row GOB height (Mesa tile mode 0).
-uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
-    return uint64_t{align_up(mip(w, l) * bpp, 64)} * align_up(mip(h, l), 4);
+// Block-linear level l of a TexMip copy: rows of 64-byte GOB width, 4-row GOB height (Mesa tile mode 0). BC
+// levels count rows and columns of 4x4 blocks (Mesa nv50_miptree_init_layout_tiled, util_format_get_nblocks).
+uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l, uint32_t blk) {
+    const uint32_t bx = (mip(w, l) + blk - 1) / blk, by = (mip(h, l) + blk - 1) / blk;
+    return uint64_t{align_up(bx * bpp, 64)} * align_up(by, 4);
 }
 
 // The block-linear copy of a mip chain, made by the 2D engine with the raw format of the texel size
@@ -1696,23 +1698,24 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
 // Layers (cube map faces) each hold their own chain, layer_stride apart: the chain size aligned to the
 // tile size of level 0 (Mesa nv50_miptree_init_layout_tiled, 64x4 bytes for tile mode 0).
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta, uint32_t layers) {
+                  uint64_t span, bool zeta, uint32_t layers, uint32_t blk) {
     Accel& a = *d.accel;
-    const uint32_t fmt = raw_2d_fmt(bpp);
-    if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth || !layers) return nullptr;
+    // BC blocks are copied as the 4-byte texels of their bytes: the layout counts bytes, and the copy stays exact
+    const uint32_t cb = blk > 1 ? 4u : bpp, fmt = raw_2d_fmt(cb);
+    if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth || !layers || (blk > 1 && bpp % 4)) return nullptr;
     for (uint32_t l = 0; l < levels; ++l)
-        if (lvl[l] & (bpp - 1)) return nullptr; // bpp is a power of two (fmt)
+        if (lvl[l] & (cb - 1)) return nullptr; // cb is a power of two (fmt)
     TexMip* m = nullptr;
     for (TexMip& o : a.mips)
         if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels &&
-            o.zeta == zeta && o.layers == layers)
+            o.zeta == zeta && o.layers == layers && o.blk == blk)
             m = &o;
     if (!m) {
         TexMip n;
         n.key = lvl[0], n.w = w, n.h = h, n.d = depth, n.bpp = bpp, n.levels = levels, n.span = span, n.zeta = zeta;
-        n.layers = layers;
+        n.layers = layers, n.blk = blk;
         uint64_t bytes = 0;
-        for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l) * mip(depth, l);
+        for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l, blk) * mip(depth, l);
         n.layer_stride = (bytes + 255) & ~uint64_t{255};
         bytes = n.layer_stride * layers;
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
@@ -1726,8 +1729,9 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
     for (uint32_t f = 0; f < layers && !m->valid; ++f) {
         uint64_t off = f * m->layer_stride;
         for (uint32_t l = 0; l < levels; ++l) {
-            const uint32_t lw = mip(w, l), lh = mip(h, l), pitch = lw * bpp;
-            for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l)) {
+            // lw copy texels of cb bytes per row, lh rows
+            const uint32_t lw = (mip(w, l) + blk - 1) / blk * bpp / cb, lh = (mip(h, l) + blk - 1) / blk, pitch = lw * cb;
+            for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l, blk)) {
                 const uint64_t base = lvl[l] + (uint64_t{f} * mip(depth, l) + z) * pitch * lh;
                 const Surf2d dst{tex_mip_va(*m) + off, 0, lw, lh, true, fmt};
                 if (!(pitch & 63) && !(base & 0xff)) {
@@ -1740,8 +1744,8 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
                     const uint64_t src = base + uint64_t{y} * pitch, sb = src & ~uint64_t{0xff};
                     Pb pb(d, kCopyWords);
                     if (!pb.ok()) return nullptr;
-                    copy_rect(pb, dst, {kVmBase + sb, 262144, bpp > 4 ? 262144 / bpp : 65536u, 1, false, fmt}, 0, y,
-                              static_cast<uint32_t>(src - sb) / bpp, 0, lw, 1);
+                    copy_rect(pb, dst, {kVmBase + sb, 262144, cb > 4 ? 262144 / cb : 65536u, 1, false, fmt}, 0, y,
+                              static_cast<uint32_t>(src - sb) / cb, 0, lw, 1);
                 }
             }
         }

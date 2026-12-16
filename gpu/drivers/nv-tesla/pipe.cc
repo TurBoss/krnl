@@ -334,7 +334,6 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const bool depth = fi.kind == P::kDepth;
     if (!tex_fmt(t.fmt).size) return no(d, "texture format", ev(t.fmt));
-    if (fi.compressed) return no(d, "compressed texture format", ev(t.fmt));
     if (tb.samp.compare != abi::kPipeNone && !depth) return no(d, "depth compare on a colour texture", ev(t.fmt));
     if (t.target == abi::PipeTexTarget::kBuffer) { // ONE_D_BUFFER TIC in place (Mesa nv50_create_texture_view)
         level = 0, levels = 1, copy = false;
@@ -362,12 +361,11 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const uint64_t off = tex_off(t, level);
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level), pitch = t.pitch ? t.pitch : lw * fi.bytes;
     const uint32_t ll = level + levels - 1;
-    const uint64_t end = tex_off(t, ll) + uint64_t{mip(t.width, ll)} * mip(t.height, ll) * fi.bytes *
-                                                         tex_slices(t, ll) * tex_layers(t);
+    const uint64_t end = tex_off(t, ll) + P::level_bytes(t.fmt, t.width, t.height, ll) * tex_slices(t, ll) * tex_layers(t);
     // TIC 5 holds 16-bit height and depth
     if (end > t.mem.size || lw > 8192 || lh > 8192 || tex_slices(t, level) > 2048) return no(d, "texture size");
-    // Mesa nv50_miptree_init_layout_linear aligns sampled pitch to 64 bytes
-    copy = levels > 1 || d1 || d3 || cube || array || depth || (pitch & 63) ||
+    // Mesa nv50_miptree_init_layout_linear aligns sampled pitch to 64 bytes; BC formats sample block-linear only
+    copy = levels > 1 || d1 || d3 || cube || array || depth || fi.compressed || (pitch & 63) ||
            ((d.scanout_vram + t.mem.vram + off) & 0xff);
     return !copy || !(fi.bytes & (fi.bytes - 1) || fi.bytes > 16) || no(d, "texel size of a block-linear copy", fi.bytes);
 }
@@ -845,11 +843,11 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         if (levels > abi::kMaxTexLevels) return false;
         for (uint32_t l = 0; l < levels; ++l) lvl[l] = d.scanout_vram + t.mem.vram + tex_off(t, level + l);
         const uint32_t last = level + levels - 1;
-        const uint64_t span = lvl[levels - 1] - lvl[0] + uint64_t{mip(t.width, last)} * mip(t.height, last) * bytes *
+        const uint64_t span = lvl[levels - 1] - lvl[0] + P::level_bytes(t.fmt, t.width, t.height, last) *
                                                              tex_slices(t, last) * tex_layers(t);
         const TexMip* m =
             mip_chain(d, lvl, levels, mip(t.width, level), mip(t.height, level), tex_slices(t, level), bytes, span,
-                      t.fmt == PipeFmt::kZ24UnormS8Uint, tex_layers(t));
+                      t.fmt == PipeFmt::kZ24UnormS8Uint, tex_layers(t), P::fmt_info(t.fmt).compressed ? 4u : 1u);
         if (!m) return false;
         make_tic_chain(d, t, *m, w);
     } else {
