@@ -20,6 +20,7 @@ inline constexpr uint32_t kTlsThreadMin = 256;          // initial l[] per threa
 inline constexpr uint32_t kCbDriver = 0;                // c[0]: driver constants, IR binding b is c[b + 1]
 inline constexpr uint32_t kCbSlots = 16;                // constant buffers per stage
 inline constexpr uint32_t kCbBytes = 0x4000;            // per buffer in the constant segment (1024 vec4)
+inline constexpr uint32_t kCbUniformBytes = 0x10000;    // c[1], the uniforms: 4096 vec4 (Mesa max_const_buffer0_size)
 inline constexpr uint32_t kCbObjectMax = 0x10000;       // buffer objects bound in place (CB_DEF SIZE, Mesa nv50)
 inline constexpr uint32_t kCbStages = 3;                // VP, GP, FP
 inline constexpr uint32_t kFlushesInFlight = 2;      // gpu-srv command buffers queued on the GPU
@@ -203,6 +204,12 @@ inline constexpr uint32_t kStageVp = 0, kStageFp = 2; // Mesa NV50_SHADER_STAGE_
 inline constexpr uint32_t kProgVp = 0x00, kProgFp = 0x30;  // SET_PROGRAM_CB program field
 
 inline constexpr uint32_t cb_index(uint32_t stage, uint32_t slot) { return stage * kCbSlots + slot; }
+// Driver buffers in the constant segment: per stage c[0], c[1] (kCbUniformBytes), then c[2..15]
+inline constexpr uint32_t cb_bytes(uint32_t slot) { return slot == 1 ? kCbUniformBytes : kCbBytes; }
+inline constexpr uint64_t kCbStageBytes = kCbUniformBytes + (kCbSlots - 1) * uint64_t{kCbBytes};
+inline constexpr uint64_t cb_offset(uint32_t stage, uint32_t slot) {
+    return stage * kCbStageBytes + (slot == 0 ? 0 : slot == 1 ? kCbBytes : kCbBytes + kCbUniformBytes + (slot - 2) * uint64_t{kCbBytes});
+}
 
 struct PipeCtx;
 

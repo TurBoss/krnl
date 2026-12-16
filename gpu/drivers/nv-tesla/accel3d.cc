@@ -1635,8 +1635,8 @@ bool init_classes(Device& d) {
         // Constant buffers b = stage * 16 + slot over the constant segment; slots 0 and 1 bound for VP and FP.
         for (uint32_t s = 0; s < kCbStages; ++s)
             for (uint32_t i = 0; i < kCbSlots; ++i) {
-                const uint64_t va = a.cb.va() + uint64_t{cb_index(s, i)} * kCbBytes;
-                pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), cb_index(s, i) << 16 | kCbBytes);
+                const uint64_t va = a.cb.va() + cb_offset(s, i);
+                pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), cb_index(s, i) << 16 | (cb_bytes(i) & 0xffff));
             }
         pb.hdr(k3d, mSetProgramCb, 4, true);
         pb.word(cb_index(kStageVp, 0) << 12 | 0 << 8 | kProgVp | 1);
@@ -1926,7 +1926,7 @@ bool accel3d_init(Device& d) {
     const uint64_t stack = uint64_t{tp2} * a->mps * 32 * 64 * 8;            // STACK_WARPS_ALLOC x 64 x 8
     a->code = d.alloc(d.cpu_heap, 2 * kCodeStage, 0x10000);
     a->txc = d.alloc(d.cpu_heap, 0x20000, 0x1000);
-    a->cb = d.alloc(d.cpu_heap, uint64_t{kCbStages} * kCbSlots * kCbBytes, 0x10000);
+    a->cb = d.alloc(d.cpu_heap, kCbStages * kCbStageBytes, 0x10000);
     a->tp2 = tp2;
     a->tls = d.alloc(d.gpu_heap, tls_bytes(*a, a->tls_thread), 0x10000);
     a->stack = d.alloc(d.gpu_heap, stack, 0x10000);

@@ -514,7 +514,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
                 if (!cb.bytes || cb.bytes > kCbObjectMax || cb.bytes > cb.mem.size || !in_fb(d, cb.mem.vram, cb.mem.size) ||
                     ((d.scanout_vram + cb.mem.vram) & 0xff))
                     return no(d, "constant buffer object size or alignment", cb.bytes);
-            } else if (!cb.cpu || !cb.bytes || cb.bytes > kCbBytes) {
+            } else if (!cb.cpu || !cb.bytes || cb.bytes > cb_bytes(b)) {
                 return no(d, "constant buffer source or size", cb.bytes);
             }
         }
@@ -852,7 +852,7 @@ void cb_define(Device& d, Pb& pb, uint32_t s, uint32_t slot, uint64_t va, uint32
     PipeCtx& c = ctx(d);
     const uint32_t idx = cb_index(kHwStage[s], slot);
     c.cb_obj[s][slot] = va, c.cb_obj_bytes[s][slot] = bytes;
-    if (!va) va = d.accel->cb.va() + uint64_t{idx} * kCbBytes, bytes = kCbBytes;
+    if (!va) va = d.accel->cb.va() + cb_offset(kHwStage[s], slot), bytes = cb_bytes(slot);
     else bytes = (bytes + 0xff) & ~0xffu; // the size is in 256-byte units, else a DATA_ERROR (Mesa nv50_set_constant_buffer)
     pb.mthd(k3d, mCbDefAddress, hi(va), lo(va), idx << 16 | (bytes & 0xffff));
 }
@@ -1829,7 +1829,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatSrgb;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
-    c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbBytes / 16;
+    c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
     c.point_size_gran = c.line_width_gran = fu(0.1f);
