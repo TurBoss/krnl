@@ -2865,6 +2865,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_tex_bindings = kG80UnitBinds;
+    c.features2 = abi::kPipeFeat2EmptySamples; // MULTISAMPLE_MODE from target_samples without surfaces (UNVERIFIED)
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
     c.sample_counts = 1 | 2 | 4;
     // Fixed G80 sample locations (Mesa nv50_context_get_sample_position); 4 samples match the standard ones
@@ -3312,6 +3313,7 @@ void pipe_after_cp(Device& d, Pb& pb) {
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t size, type, c = 0;
     bool bgra;
+    if (f == PipeFmt::kS8Uint) return abi::kFmtCapTexture; // the stencil TIC (Mesa X24S8_UINT / X32_S8X24_UINT)
     if (nv::g80::vtx_code(f, size, type, bgra)) c |= abi::kFmtCapVertex;
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return c;
     const P::FmtInfo& fi = P::fmt_info(f);

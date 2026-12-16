@@ -105,6 +105,7 @@ constexpr FmtMap kMap[] = {
     {kBc5Snorm, kNoFmt, false, true},                       // kBc5Snorm
     {kR16Unorm, kR16Unorm, true, true},                     // kR16Unorm
     {kR16Snorm, kR16Snorm, true, true},                     // kR16Snorm
+    {kNoFmt, kNoFmt, false, false},                         // kS8Uint (stencil views not sampled)
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 
