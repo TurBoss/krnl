@@ -938,8 +938,8 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - Configuration: `rshd.password=` and `rshd.port=` (default 2323) from `/proc/cmdline`; `--password`,
   `--port`, `--once` from its arguments take precedence. Without a password it logs
   `rshd: remote login disabled (no rshd.password= on kernel command line)` and exits 0.
-- One task, non-blocking event loop over a growable `gpu::Vec<Session*>`; it sleeps 5 ms (20 ms without
-  sessions) when nothing moved. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is
+- One task, non-blocking event loop over a growable `gpu::Vec<Session*>`; when nothing moved it waits with
+  `kPoll` (§39) for the listener and the descriptors of its sessions. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is
   exact. Per-direction backlogs (64 KiB) stop reading a source whose sink is slow.
 - Telnet (RFC 854): offers `WILL ECHO` and `WILL SGA`, refuses other options, skips subnegotiation,
   handles `IAC IAC`, maps `IP`/`EC`/`EL` to `Ctrl-C`/DEL/`Ctrl-U`. Input CR LF, CR NUL and bare LF become CR;

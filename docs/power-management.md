@@ -73,5 +73,16 @@ CPPC through `_CPC` on CPUs without the registers.
 
 ## Measurements
 
-x86_64 in QEMU, 4 CPUs, booted to the shell: about 60 wakeups per second in total, 340 before
-`rshd` and the network server waited for a connection instead of asking for one.
+x86_64 in QEMU, 4 CPUs, graphical terminal, USB keyboard and USB network adapter, idle: about 20 wakeups per
+second in total. There were 1870 while services and programs looked for input at fixed intervals.
+
+What still wakes an idle machine:
+
+| Source | Interval |
+|--------|----------|
+| `net-srv`: link state and timers (`net/net-srv/iface.cc`) | 500 ms |
+| `usb-srv`: root ports of UHCI, OHCI and EHCI controllers; xHCI reports changes itself | 250 ms |
+| `cons-srv`: UART, until its first interrupts have arrived | 1 s |
+
+`/proc/cpuidle` counts the wakeups of each CPU (`wake=`), `/proc/perf` the switches to each task. A remote shell that
+reads them adds wakeups of its own.
