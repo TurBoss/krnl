@@ -231,8 +231,10 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = "krnl ";
     str_copy(name + 5, sizeof(name) - 5, cn.driver);
     str_copy(p->deviceName, sizeof(p->deviceName), name);
-    // pipeline cache identity: driver name and pipe level
-    for (uint32_t i = 0; i < VK_UUID_SIZE; ++i) p->pipelineCacheUUID[i] = static_cast<uint8_t>(i < 15 ? cn.driver[i] : c.level);
+    // pipeline cache identity: driver name, pipe level and the record format version
+    for (uint32_t i = 0; i < 13; ++i) p->pipelineCacheUUID[i] = static_cast<uint8_t>(cn.driver[i]);
+    p->pipelineCacheUUID[13] = static_cast<uint8_t>(c.level);
+    p->pipelineCacheUUID[14] = 'v', p->pipelineCacheUUID[15] = kCacheFormat;
 
     const uint32_t tex = c.max_tex_size ? c.max_tex_size : 4096u;
     VkPhysicalDeviceLimits& l = p->limits;
@@ -303,7 +305,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.discreteQueuePriorities = 2;
     l.pointSizeRange[0] = 1.0f, l.pointSizeRange[1] = cap_f32(c.max_point_size, 1.0f);
     l.lineWidthRange[0] = 1.0f, l.lineWidthRange[1] = cap_f32(c.max_line_width, 1.0f);
-    l.pointSizeGranularity = l.lineWidthGranularity = 0.125f;
+    // the backend's size steps; integral sizes only without them
+    l.pointSizeGranularity = cap_f32(c.point_size_gran, 1.0f), l.lineWidthGranularity = cap_f32(c.line_width_gran, 1.0f);
     l.strictLines = VK_FALSE;
     l.standardSampleLocations = VK_TRUE;
     l.optimalBufferCopyOffsetAlignment = 1;
@@ -578,15 +581,102 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice, VkQueryPool pool,
     return res;
 }
 
-// --- Pipeline cache: no compiled state is cached; the data is the standard header ---
+// --- Pipeline cache: the standard header, then the records of PipelineCache::data ---
 
-VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo*,
+namespace vki {
+
+namespace {
+
+constexpr size_t kCacheHdr = 16 + VK_UUID_SIZE, kRecHdr = 20;
+
+uint32_t rd32(const uint8_t* p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+
+// Bytes of the well-formed records at the start of p[0, n).
+size_t cache_records(const uint8_t* p, size_t n) {
+    size_t pos = 0;
+    while (n - pos >= kRecHdr) {
+        const size_t len = (size_t{rd32(p + pos + 16)} + 3u) & ~size_t{3};
+        if (len > n - pos - kRecHdr) break;
+        pos += kRecHdr + len;
+    }
+    return pos;
+}
+
+} // namespace
+
+const uint8_t* cache_find(const PipelineCache& c, const CacheKey& key, uint32_t& bytes) {
+    const uint8_t* p = c.data.data();
+    for (size_t pos = 0; pos + kRecHdr <= c.data.size();) {
+        const uint32_t len = rd32(p + pos + 16);
+        if (!__builtin_memcmp(p + pos, key.k, 16)) {
+            bytes = len;
+            return p + pos + kRecHdr;
+        }
+        pos += kRecHdr + ((size_t{len} + 3u) & ~size_t{3});
+    }
+    return nullptr;
+}
+
+bool cache_add(PipelineCache& c, const CacheKey& key, const uint8_t* blob, uint32_t bytes) {
+    uint32_t n;
+    if (cache_find(c, key, n)) return true;
+    const size_t at = c.data.size(), len = (size_t{bytes} + 3u) & ~size_t{3};
+    if (!c.data.resize(at + kRecHdr + len)) return false;
+    uint8_t* p = c.data.data() + at;
+    __builtin_memcpy(p, key.k, 16);
+    __builtin_memcpy(p + 16, &bytes, 4);
+    __builtin_memcpy(p + kRecHdr, blob, bytes);
+    __builtin_memset(p + kRecHdr + bytes, 0, len - bytes);
+    return true;
+}
+
+} // namespace vki
+
+namespace {
+
+void cache_header(VkPhysicalDevice phys, uint8_t* h) {
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(phys, &p);
+    const uint32_t w[4] = {static_cast<uint32_t>(kCacheHdr), VK_PIPELINE_CACHE_HEADER_VERSION_ONE, p.vendorID, p.deviceID};
+    __builtin_memcpy(h, w, 16);
+    __builtin_memcpy(h + 16, p.pipelineCacheUUID, VK_UUID_SIZE);
+}
+
+// Records of another cache; returns false only when memory runs out.
+bool cache_merge(PipelineCache& dst, const uint8_t* p, size_t n) {
+    for (size_t pos = 0; pos < n;) {
+        const uint32_t len = rd32(p + pos + 16);
+        CacheKey k;
+        __builtin_memcpy(k.k, p + pos, 16);
+        if (!cache_add(dst, k, p + pos + kRecHdr, len)) return false;
+        pos += kRecHdr + ((size_t{len} + 3u) & ~size_t{3});
+    }
+    return true;
+}
+
+} // namespace
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo* ci,
                                                      const VkAllocationCallbacks* pAllocator, VkPipelineCache* pCache) {
     auto* c = make<PipelineCache>(pick(device, pAllocator));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkPhysicalDeviceProperties p;
-    vkGetPhysicalDeviceProperties(device->phys, &p);
-    __builtin_memcpy(c->uuid, p.pipelineCacheUUID, VK_UUID_SIZE);
+    uint8_t h[kCacheHdr];
+    cache_header(device->phys, h);
+    __builtin_memcpy(c->uuid, h + 16, VK_UUID_SIZE);
+    // data of another driver, device or version leaves the cache empty
+    const auto* in = static_cast<const uint8_t*>(ci->pInitialData);
+    if (in && ci->initialDataSize >= kCacheHdr && rd32(in) >= kCacheHdr && rd32(in) <= ci->initialDataSize &&
+        !__builtin_memcmp(in + 4, h + 4, kCacheHdr - 4)) {
+        const uint8_t* recs = in + rd32(in);
+        if (!cache_merge(*c, recs, cache_records(recs, ci->initialDataSize - rd32(in)))) {
+            destroy(pick(device, pAllocator), c);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
     *pCache = handle<VkPipelineCache>(c);
     return VK_SUCCESS;
 }
@@ -595,23 +685,36 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineCache(VkDevice device, VkPipelineCac
     destroy(pick(device, pAllocator), VKO(PipelineCache, cache));
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice, VkPipelineCache cache, size_t* pSize, void* pData) {
-    constexpr size_t kHdr = 16 + VK_UUID_SIZE;
+// Whole records only: a short buffer gets the header and the records that fit.
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t* pSize, void* pData) {
+    const PipelineCache& c = *VKO(PipelineCache, cache);
     if (!pData) {
-        *pSize = kHdr;
+        *pSize = kCacheHdr + c.data.size();
         return VK_SUCCESS;
     }
-    if (*pSize < kHdr) {
+    if (*pSize < kCacheHdr) {
         *pSize = 0;
         return VK_INCOMPLETE;
     }
-    const uint32_t h[4] = {static_cast<uint32_t>(kHdr), VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 0, 0};
-    __builtin_memcpy(pData, h, 16);
-    __builtin_memcpy(static_cast<uint8_t*>(pData) + 16, VKO(PipelineCache, cache)->uuid, VK_UUID_SIZE);
-    *pSize = kHdr;
-    return VK_SUCCESS;
+    auto* out = static_cast<uint8_t*>(pData);
+    cache_header(device->phys, out);
+    size_t n = 0;
+    const uint8_t* p = c.data.data();
+    while (n + kRecHdr <= c.data.size()) {
+        const size_t rec = kRecHdr + ((size_t{rd32(p + n + 16)} + 3u) & ~size_t{3});
+        if (kCacheHdr + n + rec > *pSize) break;
+        n += rec;
+    }
+    __builtin_memcpy(out + kCacheHdr, p, n);
+    const bool all = n == c.data.size();
+    *pSize = kCacheHdr + n;
+    return all ? VK_SUCCESS : VK_INCOMPLETE;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(VkDevice, VkPipelineCache, uint32_t, const VkPipelineCache*) {
+VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(VkDevice, VkPipelineCache dst, uint32_t n, const VkPipelineCache* src) {
+    for (uint32_t i = 0; i < n; ++i) {
+        const PipelineCache& s = *VKO(PipelineCache, src[i]);
+        if (!cache_merge(*VKO(PipelineCache, dst), s.data.data(), s.data.size())) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     return VK_SUCCESS;
 }

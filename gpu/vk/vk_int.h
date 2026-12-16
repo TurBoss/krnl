@@ -205,8 +205,12 @@ struct Pipeline {
     Vec<VkPipelineColorBlendAttachmentState> blend;
 };
 
+// Translated shader stages by SPIR-V, entry, stage and specialization; records are
+// {u64 key[2], u32 bytes, blob padded to 4 bytes}, the blob is the reflection and the IR wire format.
+constexpr uint8_t kCacheFormat = 1; // pipelineCacheUUID[15]: bumped when the record blob layout changes
 struct PipelineCache {
     uint8_t uuid[VK_UUID_SIZE]{};
+    Vec<uint8_t> data;
 };
 
 struct Fence {
@@ -348,6 +352,12 @@ bool buf_read(VkDevice_T& d, uint32_t gem, uint64_t off, void* dst, uint64_t byt
 bool mem_gem(VkDevice_T& d, Memory& m);    // ensures the GEM buffer exists and holds the host's data
 void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes);
 uint32_t upload_shader(VkDevice_T& d, const gpu::shader::Module& mod);
+uint32_t upload_wire(VkDevice_T& d, const uint8_t* wire, size_t bytes);
+struct CacheKey {
+    uint64_t k[2];
+};
+const uint8_t* cache_find(const PipelineCache& c, const CacheKey& key, uint32_t& bytes);
+bool cache_add(PipelineCache& c, const CacheKey& key, const uint8_t* blob, uint32_t bytes);
 void shader_destroy(VkDevice_T& d, uint32_t id);
 bool image_alloc(VkDevice_T& d, Image& img);
 uint64_t image_size(const Image& img);

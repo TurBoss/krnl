@@ -123,26 +123,31 @@ void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes) {
 }
 
 uint32_t upload_shader(VkDevice_T& d, const gpu::shader::Module& mod) {
-    static uint32_t next_id = 1; // shader ids are per process (one gpu-srv client)
     Vec<uint8_t> wire;
     if (!gpu::shader::serialize(mod, wire) || wire.empty()) return 0;
+    return upload_wire(d, wire.data(), wire.size());
+}
+
+uint32_t upload_wire(VkDevice_T& d, const uint8_t* wire, size_t bytes) {
+    static uint32_t next_id = 1; // shader ids are per process (one gpu-srv client)
+    if (!bytes || bytes > 0xffffffffu) return 0;
     const uint32_t id = next_id++;
-    if (wire.size() <= kChunk) {
-        const uint32_t a[2] = {id, static_cast<uint32_t>(wire.size())};
-        cs_data(d, GpuCmdOp::kPipeShaderCreate, a, 2, wire.data(), wire.size());
+    if (bytes <= kChunk) {
+        const uint32_t a[2] = {id, static_cast<uint32_t>(bytes)};
+        cs_data(d, GpuCmdOp::kPipeShaderCreate, a, 2, wire, bytes);
         return id;
     }
     abi::DrmReq r{};
     r.flags = abi::kGemFlagBuffer;
-    r.width = static_cast<uint32_t>(wire.size());
+    r.width = static_cast<uint32_t>(bytes);
     const uint32_t bo = gem_create(r);
     if (!bo) return 0;
-    for (size_t off = 0; off < wire.size(); off += kChunk) {
-        const size_t n = wire.size() - off < kChunk ? wire.size() - off : kChunk;
+    for (size_t off = 0; off < bytes; off += kChunk) {
+        const size_t n = bytes - off < kChunk ? bytes - off : kChunk;
         const uint32_t a[3] = {bo, static_cast<uint32_t>(off), static_cast<uint32_t>(n)};
-        cs_data(d, GpuCmdOp::kBufWrite, a, 3, wire.data() + off, n);
+        cs_data(d, GpuCmdOp::kBufWrite, a, 3, wire + off, n);
     }
-    const uint32_t w[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeShaderCreateBo, 5), id, bo, 0, static_cast<uint32_t>(wire.size())};
+    const uint32_t w[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeShaderCreateBo, 5), id, bo, 0, static_cast<uint32_t>(bytes)};
     cs_words(d, w, 5);
     gem_close(d, bo);
     return id;
@@ -410,10 +415,56 @@ struct Exec {
         vp_dirty = sc_dirty = true;
     }
 
+    // A one-level 2D texture valid for this submission.
+    uint32_t temp_texture(abi::PipeFmt f, uint32_t w, uint32_t h) {
+        abi::DrmReq r{};
+        r.flags = abi::kGemFlagTexture;
+        r.width = w, r.height = h, r.levels = 1, r.depth = 1;
+        r.fmt = static_cast<uint32_t>(f), r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
+        cs_flush(d);
+        const uint32_t tex = gem_create(r);
+        if (!tex || !d.tex_temp.push(tex)) return tex ? (gem_close(d, tex), 0u) : 0u;
+        return tex;
+    }
+
+    // Linear colour images live in buffer memory: each slice is cleared as a texture and copied into its rows.
+    void clear_linear(Image& img, const VkClearValue& v, const VkImageSubresourceRange* r, uint32_t n) {
+        const FormatInfo& fi = format_info(img.format);
+        if (!img.mem || !mem_gem(d, *img.mem) || fi.block != 1 || !(fi.aspects & kAspColor)) return;
+        const bool is3d = img.type == VK_IMAGE_TYPE_3D;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t nl = r[i].levelCount == VK_REMAINING_MIP_LEVELS ? img.levels - r[i].baseMipLevel : r[i].levelCount;
+            for (uint32_t lv = r[i].baseMipLevel; lv < r[i].baseMipLevel + nl; ++lv) {
+                const uint32_t w = mip(img.extent.width, lv), h = mip(img.extent.height, lv);
+                const uint32_t first = is3d ? 0 : r[i].baseArrayLayer;
+                const uint32_t cnt = is3d ? mip(img.extent.depth, lv)
+                                          : r[i].layerCount == VK_REMAINING_ARRAY_LAYERS ? img.layers - first : r[i].layerCount;
+                const uint32_t tex = temp_texture(fi.pipe, w, h);
+                if (!tex) return;
+                raw_targets(tex, 0, 0, 0);
+                scissor_rect(0, 0, w, h);
+                clear(abi::kPipeClearColor, v);
+                VkDeviceSize rp, lp;
+                for (uint32_t l = first; l < first + cnt; ++l) {
+                    uint64_t off = img.offset + linear_level_offset(img, lv, is3d ? 0 : l, rp, lp);
+                    if (is3d) off += rp * h * l;
+                    const uint32_t w14[14] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeCopyTexBuffer, 14), abi::kPipeCopyToBuffer, tex, 0, 0, 0, 0,
+                                              w, h, 1, img.mem->gem, static_cast<uint32_t>(off), static_cast<uint32_t>(rp),
+                                              static_cast<uint32_t>(rp * h)};
+                    emit(w14);
+                }
+            }
+        }
+        mem_written(d, *img.mem, img.offset, image_size(img));
+    }
+
     void clear_image(const CClearImage& c, bool color) {
         const auto* r = static_cast<const VkImageSubresourceRange*>(trailing(&c, sizeof(c)));
         Image& img = *c.img;
-        if (!img.gem) return; // linear images: clears unsupported (no format packing on the client)
+        if (!img.gem) {
+            if (color && img.tiling == VK_IMAGE_TILING_LINEAR) clear_linear(img, c.value, r, c.n);
+            return;
+        }
         for (uint32_t i = 0; i < c.n; ++i) {
             const uint32_t nl = r[i].levelCount == VK_REMAINING_MIP_LEVELS ? img.levels - r[i].baseMipLevel : r[i].levelCount;
             for (uint32_t lv = r[i].baseMipLevel; lv < r[i].baseMipLevel + nl; ++lv) {
