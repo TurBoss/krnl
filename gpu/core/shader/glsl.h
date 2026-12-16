@@ -66,6 +66,7 @@ struct Options {
     uint32_t max_geometry_texture_units = 16, max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
     uint32_t max_geometry_vertices = 256, max_geometry_components = 1024; // gl_MaxGeometryOutputVertices, total components
     int32_t min_texel_offset = -8, max_texel_offset = 7;
+    bool tex_offsets = false; // the driver takes constant texel offsets in ir::Inst::offset (else coordinate shifts)
 };
 
 // Per-stage uniform components (gl_MaxVertexUniformComponents): the stage's whole buffer

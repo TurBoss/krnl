@@ -31,6 +31,7 @@ struct DInst {
     TexTarget target = TexTarget::k2D;
     TexRet ret = TexRet::kFloat;
     AtomOp atom = AtomOp::kAdd;
+    int8_t offset[3] = {};
     uint8_t fm[3] = {};   // components fetched per source (destination slots)
     uint32_t jump = 0;    // If: Else or EndIf; Else: EndIf; EndLoop: Loop
     uint32_t close = 0;   // terminator of the innermost enclosing construct, or code size
@@ -315,6 +316,7 @@ Program* create(const Module& m) {
         }
         const OpInfo& oi = op_info(in.op);
         d.op = in.op, d.unit = in.unit, d.target = in.target, d.atom = in.atom;
+        for (int k = 0; k < 3; ++k) d.offset[k] = in.offset[k];
         const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
         if (img) {
             for (const Image& im : m.images)
@@ -550,7 +552,7 @@ bool Machine::resume() {
         case Op::kLodq: {
             F3;
             if (tex_) {
-                const TexReq q{in.op, in.unit, in.target, in.ret, exec, quad, {&a.r, &b.r, &c.r}, &r.r};
+                const TexReq q{in.op, in.unit, in.target, in.ret, exec, quad, {&a.r, &b.r, &c.r}, &r.r, in.offset};
                 tex_(tex_user_, q);
             } else {
                 r.r = Reg{};

@@ -359,6 +359,13 @@ enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3
            f(gcomp, 5);
 }
 
+// One set of constant texel offsets in the s1 tuple after the lod / derivatives, before the reference (emitTEX
+// useOffsets == 1, packed by NVC0LoweringPass::handleTEX)
+[[nodiscard]] constexpr Insn tex_offsets(Insn i) { return i | Insn{1} << 54; }
+[[nodiscard]] constexpr uint32_t tex_offset_word(const int8_t* o) {
+    return (o[0] & 0xfu) | (o[1] & 0xfu) << 4 | (o[2] & 0xfu) << 8;
+}
+
 // emitTXQ (:1402) TXQ_DIMS: (width, height, depth/layers, levels) for lod s0
 [[nodiscard]] constexpr Insn txq(Reg d, Reg s0, uint8_t tic, uint8_t tsc, uint8_t mask) {
     using namespace sm20;

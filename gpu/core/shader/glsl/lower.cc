@@ -632,6 +632,7 @@ struct Lower {
     Val intrin(const Node& n);
     Val sample(In in, const Type& rt, const Val* a);
     Val sample_unit(In in, const Type& rt, const Val* a);
+    bool native_offset(const Val& off, TexTarget tt, int8_t out[3]) const;
     Val offset_coord(const Val& sv, Val coord, uint8_t mode, const Val* extra, const Val& off);
     Val txs(const Val& sv, const Val& lod);
     Val atan01(const Val& t);
@@ -992,6 +993,17 @@ Val Lower::offset_coord(const Val& sv, Val coord, uint8_t mode, const Val* extra
     return r;
 }
 
+// Constant offsets within the IR range go into the instruction when the driver takes them
+bool Lower::native_offset(const Val& off, TexTarget tt, int8_t out[3]) const {
+    if (!sh.opt.tex_offsets || off.file != File::kImm || off.cv == kNone || off.t.rows > offset_axes(tt)) return false;
+    for (uint8_t c = 0; c < off.t.rows; ++c) {
+        const int32_t v = static_cast<int32_t>(sh.consts[off.cv + swz_comp(off.swz, c)]);
+        if (v < kMinTexelOffset || v > kMaxTexelOffset) return false;
+        out[c] = static_cast<int8_t>(v);
+    }
+    return true;
+}
+
 Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     const Val& sv = a[0];
     const Samp sk = sv.t.samp;
@@ -1005,7 +1017,8 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     Val r = tmp(mk(sv.t.ret, 4));
     if (in == In::kTexelFetch || in == In::kTexelFetchOffset) {
         Val c = a[1];
-        if (in == In::kTexelFetchOffset) {
+        int8_t fo[3] = {0, 0, 0};
+        if (in == In::kTexelFetchOffset && !native_offset(a[one ? 2 : 3], tt, fo)) {
             c = materialize(c);
             Val t = c;
             t.t = mk(Base::kInt, ss.dims);
@@ -1013,6 +1026,7 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
         }
         Inst& i = emit(Op::kTxf, dst(r, 0, kMaskAll), src(c), src(bcast(one ? iimm(0) : a[2], 4)));
         i.unit = unit, i.target = tt;
+        for (int k = 0; k < 3; ++k) i.offset[k] = fo[k];
         return with_type(r, rt);
     }
     const uint32_t form = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
@@ -1029,6 +1043,8 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
         for (uint8_t c = 0; c < off.t.rows && zero; ++c) zero = !sh.consts[off.cv + swz_comp(off.swz, c)];
         if (zero) off.file = File::kNone;
     }
+    int8_t no[3] = {0, 0, 0};
+    const bool native = off.file != File::kNone && native_offset(off, tt, no);
     const Val c = plain(a[1]);
     const uint8_t n = c.t.rows;
     Op op = Op::kTex;
@@ -1045,7 +1061,7 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
         // The shadow reference follows the coordinates in the IR; 1D shadow coordinates skip .y in GLSL
         if (sk == Samp::k1DShadow)
             coord.swz = swz(swz_comp(coord.swz, 0), swz_comp(coord.swz, 2), swz_comp(coord.swz, 2), swz_comp(coord.swz, 3));
-        if (off.file != File::kNone) {
+        if (off.file != File::kNone && !native) {
             if (one) {
                 coord = materialize(coord);
                 Val t = coord;
@@ -1063,6 +1079,7 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     else if (vs) op = Op::kTxl, s1 = src(fimm(0.0f));
     Inst& ins = emit(op, dst(r, 0, kMaskAll), src(coord), s1, s2);
     ins.unit = unit, ins.target = tt;
+    for (int k = 0; k < 3; ++k) ins.offset[k] = no[k];
     return rt.rows == 1 ? comp(r, 0) : r;
 }
 

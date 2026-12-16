@@ -3018,6 +3018,7 @@ bool glsl_init() {
     if (caps.features & abi::kPipeFeatInteger) o.max_version = 130, o.texture_lod = true;
     o.compat = !g.core;
     o.instancing = caps.features & abi::kPipeFeatInstancing;
+    o.tex_offsets = caps.features & abi::kPipeFeatTexOffset;
     g.glsl = st;
     if (tex_buffer_ok()) o.max_version = 140;
     if (o.max_version == 140 && (caps.features & abi::kPipeFeatGeometry)) {

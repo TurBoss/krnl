@@ -120,6 +120,16 @@ enum class TexTarget : uint8_t { GPU_SHADER_TEX_TARGETS };
 inline constexpr bool is_ms(TexTarget t) { return t == TexTarget::k2DMS || t == TexTarget::k2DMSArray; }
 // Targets addressed by one coordinate
 inline constexpr bool is_1d(TexTarget t) { return t == TexTarget::k1D || t == TexTarget::kBuffer; }
+// Texel coordinate axes that take offsets: 1D 1, 2D / rect 2, 3D 3, none for cube maps, buffers and multisampling
+inline constexpr uint8_t offset_axes(TexTarget t) {
+    switch (t) {
+    case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: case TexTarget::kShadow1DArray: return 1;
+    case TexTarget::k2D: case TexTarget::k2DArray: case TexTarget::kRect: case TexTarget::kShadow2D: case TexTarget::kShadow2DArray:
+    case TexTarget::kShadowRect: return 2;
+    case TexTarget::k3D: return 3;
+    default: return 0;
+    }
+}
 #define GPU_SHADER_TEX_RETS kFloat, kInt, kUint
 enum class TexRet : uint8_t { GPU_SHADER_TEX_RETS };
 
@@ -127,14 +137,19 @@ enum class TexRet : uint8_t { GPU_SHADER_TEX_RETS };
 #define GPU_SHADER_ATOMS kAdd, kIMin, kIMax, kUMin, kUMax, kAnd, kOr, kXor, kXchg, kCmpXchg
 enum class AtomOp : uint8_t { GPU_SHADER_ATOMS };
 
+// Texel offsets are added to the integer texel coordinates of every level sampled (GLSL textureOffset)
+constexpr int8_t kMinTexelOffset = -8, kMaxTexelOffset = 7;
+
 struct Inst {
     Op op = Op::kNop;
     uint8_t unit = 0;                      // sampler unit for texture ops
     TexTarget target = TexTarget::k2D;     // texture and image ops
     AtomOp atom = AtomOp::kAdd;            // atomic ops
+    int8_t offset[3] = {};                 // constant texel offsets of Tex/Txb/Txl/Txd/Txf, kMinTexelOffset..kMaxTexelOffset
     Dst dst;                               // stores: kNone with the components to store in mask
     Src src[3];
 };
+bool has_tex_offset(const Inst& i);
 
 #define GPU_SHADER_SEMS                                                                                                \
     kGeneric,    /* VS input: attribute location; VS output / FS input: user varying index */                          \
