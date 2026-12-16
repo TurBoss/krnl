@@ -15,6 +15,7 @@
 #include "libc/time.h"
 #include "libc/unistd.h"
 #include "libdbg/dbg.h"
+#include "libdbg/insn.h"
 
 namespace {
 
@@ -265,7 +266,7 @@ void registers() {
     const int32_t pc = dbg::find_reg(regs, abi::kDebugRegPc);
     check(p.set_reg(p.pid(), static_cast<uint32_t>(pc), 64) == abi::kErrInval, "pc outside of user space");
     check(p.set_reg(p.pid(), static_cast<uint32_t>(regs.size()), 0) == abi::kErrInval, "register index");
-    check(p.set_pc(p.pid(), reinterpret_cast<uintptr_t>(landing)) == 0, "set pc");
+    check(p.enter(p.pid(), reinterpret_cast<uintptr_t>(landing)) == 0, "set pc");
     p.cont();
     if (expect(p, abi::kDebugExit, ev, "exit after the jump")) check(ev.code == 77 && g_shared->value == 77, "jump", ev.code);
     exit_code(pid);
@@ -296,7 +297,7 @@ void faults() {
         if (!expect(p, abi::kDebugFault, ev, "fault event")) return;
         check(ev.addr == (kPageFaults ? 0 : 64) && ev.tid == ev.pid, "fault address", static_cast<long>(ev.addr));
         if (round == 0) {
-            check(p.set_pc(p.pid(), reinterpret_cast<uintptr_t>(landing)) == 0 && p.cont() == 0, "continue elsewhere");
+            check(p.enter(p.pid(), reinterpret_cast<uintptr_t>(landing)) == 0 && p.cont() == 0, "continue elsewhere");
             if (expect(p, abi::kDebugExit, ev, "exit after the fault")) check(ev.code == 77, "exit code", ev.code);
             exit_code(pid);
         } else {
@@ -512,6 +513,219 @@ void signals() {
     check(st != 41 && st > 0, "status of the killed process", st);
 }
 
+// Counts the calls of a thread
+[[gnu::noinline, gnu::aligned(64)]] uint32_t work(uint32_t i) {
+    g_shared->count[i] = g_shared->count[i] + 1;
+    return g_shared->count[i];
+}
+uint32_t (*volatile g_work)(uint32_t) = work;
+
+void* work_thread(void* arg) {
+    while (g_shared->go == 0) g_work(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)));
+    return nullptr;
+}
+uintptr_t work_address() { return reinterpret_cast<uintptr_t>(work); }
+
+void breakpoints() {
+    const pid_t pid = start([] {
+        work_thread(nullptr);
+        _exit(21);
+    });
+    const pid_t sibling = fork();
+    if (sibling == 0) {
+        work_thread(reinterpret_cast<void*>(uintptr_t{1}));
+        _exit(22);
+    }
+    dbg::Session s(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    check(moves(g_shared->count[0]), "process works");
+    if (!attach(s, ev)) return;
+    uint8_t before[8], after[8];
+    s.memory(work_address(), before, sizeof(before));
+    check(s.set_break(work_address()) == 0 && s.set_break(work_address()) == abi::kErrExists, "set a breakpoint");
+    check(s.set_break(64) == abi::kErrPerm, "breakpoint in unmapped memory");
+    check(s.memory(work_address(), after, sizeof(after)) == sizeof(after) && memcmp(before, after, sizeof(after)) == 0, "breakpoint is hidden");
+    check(s.read(work_address(), after, sizeof(after)) == sizeof(after) && memcmp(dbg::kBreak, after, sizeof(dbg::kBreak)) == 0, "breakpoint is there");
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < 6; ++i) {
+        const int32_t rc = s.resume();
+        if (!check(rc == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak, "hit", rc ? rc : static_cast<long>(ev.kind))) return;
+        check(ev.pc == work_address(), "address of the hit", static_cast<long>(ev.pc));
+        if (i > 0) check(g_shared->count[0] == count + 1, "one call for a hit", static_cast<long>(g_shared->count[0] - count));
+        count = g_shared->count[0];
+    }
+    check(moves(g_shared->count[1]), "sibling without breakpoints works");
+    check(s.clear_break(work_address()) == 0 && s.clear_break(work_address()) == abi::kErrNoEnt, "clear the breakpoint");
+    s.read(work_address(), after, sizeof(after));
+    check(memcmp(before, after, sizeof(after)) == 0, "old instruction is back");
+    check(s.resume() == 0 && moves(g_shared->count[0]), "no more hits");
+    check(s.stop() == 0 && s.next(ev, 3000) == 0 && s.set_break(work_address()) == 0 && s.resume() == 0 && s.next(ev, 3000) == 0, "set it again");
+    check(s.release() == 0 && moves(g_shared->count[0]), "runs on without its debugger");
+    g_shared->go = 1;
+    check(exit_code(pid) == 21 && exit_code(sibling) == 22, "both end");
+}
+
+// Loop, branches, calls, an atomic sequence and system calls
+[[gnu::noinline, gnu::aligned(64)]] uint32_t mixed(uint32_t n) {
+    uint32_t sum = 0;
+    for (uint32_t i = 1; i <= n; ++i) sum += (i & 1u) != 0 ? i * 3u : g_answer();
+    __atomic_fetch_add(const_cast<uint32_t*>(&g_shared->count[2]), sum, __ATOMIC_SEQ_CST);
+#if defined(__riscv)
+    uint32_t old = 0, failed = 0; // the compiler uses AMOs, which are single instructions
+    asm volatile("1: lr.w %0, (%2)\n bltz %0, 2f\n addw %0, %0, %3\n sc.w %1, %0, (%2)\n bnez %1, 1b\n2:"
+                 : "=&r"(old), "=&r"(failed) : "r"(&g_shared->count[3]), "r"(sum) : "memory");
+#else
+    __atomic_fetch_add(const_cast<uint32_t*>(&g_shared->count[3]), sum, __ATOMIC_SEQ_CST);
+#endif
+    abi::Sqe yield = usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 0);
+    return sum + (usr::ring_call(g_ring, yield) == getpid() ? 1000u : 0u);
+}
+#if defined(__x86_64__) || defined(__i386__)
+constexpr bool kRepeats = true; // REP is stepped round by round
+#else
+constexpr bool kRepeats = false;
+#endif
+uint32_t (*volatile g_mixed)(uint32_t) = mixed;
+
+void steps() {
+    const pid_t pid = start([] {
+        usr::ring_init(g_ring);
+        while (g_shared->go == 0) sleep_ms(1);
+        g_shared->value = g_mixed(7);
+        _exit(static_cast<int>(g_answer()));
+    });
+    dbg::Session s(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    if (!attach(s, ev)) return;
+    check(s.set_break(reinterpret_cast<uintptr_t>(mixed)) == 0 && s.set_break(code(answer)) == 0 && s.resume() == 0, "start");
+    g_shared->go = 1;
+    if (!check(s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == reinterpret_cast<uintptr_t>(mixed), "hit", ev.kind)) return;
+    abi::DebugInfo info{};
+    s.info(info);
+    check(s.cont_thread(s.pid() + 100000u, true) == abi::kErrNoEnt, "step nobody");
+    const uint32_t want = (1 + 3 + 5 + 7) * 3u + 3 * 41u + 1000u, t0 = now_us();
+    uint32_t n = 0, calls = 0;
+    uint64_t pc = ev.pc;
+    for (; n < 5000 && g_shared->value == 0; ++n) {
+        const int32_t rc = s.step(s.pid(), ev);
+        if (!check(rc == 0 && ev.kind == abi::kDebugStepped, "step", rc ? rc : static_cast<long>(ev.kind))) return;
+        if (!check((ev.pc != pc || kRepeats) && ev.pc >= info.code_lo && ev.pc < info.code_hi, "pc after a step", static_cast<long>(ev.pc - info.code_lo))) return;
+        pc = ev.pc;
+        calls += pc == code(answer);
+    }
+    check(g_shared->value == want && g_shared->count[2] == want - 1000u && g_shared->count[3] == want - 1000u, "result of stepped code", static_cast<long>(g_shared->value));
+    check(calls == 3 && n > 60, "steps into a function", calls);
+    printf("[debugtest] %u steps, %u us each\n", n, n ? (now_us() - t0) / n : 0);
+    check(s.resume() == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == code(answer), "hit after steps", ev.kind);
+    for (n = 0; n < 5000 && ev.kind != abi::kDebugExit; ++n) // up to and over the exit
+        if (!check(s.step(s.pid(), ev, 100) == 0, "step to the end")) return;
+    check(ev.kind == abi::kDebugExit && ev.code == 41 && s.break_count() == 0, "stepped to the exit", ev.code);
+    exit_code(pid);
+}
+
+void breaks_in_threads() {
+    const pid_t pid = start([] {
+        pthread_t t[2];
+        for (uintptr_t i = 0; i < 2; ++i) pthread_create(&t[i], nullptr, work_thread, reinterpret_cast<void*>(i + 1u));
+        work_thread(nullptr);
+        for (pthread_t& th : t) pthread_join(th, nullptr);
+        _exit(33);
+    });
+    check(soon([] { return g_shared->count[0] && g_shared->count[1] && g_shared->count[2]; }), "threads work");
+    dbg::Session s(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    if (!attach(s, ev) || !check(s.set_break(work_address()) == 0, "set a breakpoint")) return;
+    auto sum = [] { return g_shared->count[0] + g_shared->count[1] + g_shared->count[2]; };
+    const uint32_t first = sum();
+    uint32_t tids[3]{}, seen = 0;
+    for (uint32_t i = 0; i < 60; ++i) {
+        if (!check(s.resume() == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == work_address(), "hit by a thread", ev.kind)) return;
+        uint32_t k = 0;
+        while (k < seen && tids[k] != ev.tid) ++k;
+        if (k == seen && seen < 3) tids[seen++] = ev.tid;
+        // One call for each hit so far; every thread can have been in one at the start, and be in one now.
+        const uint32_t calls = sum() - first;
+        check(calls <= i + 3 && calls + 3 >= i, "calls of all threads", static_cast<long>(calls) - static_cast<long>(i));
+    }
+    check(seen == 3, "all threads hit", seen);
+    g_shared->go = 1;
+    check(s.clear_break(work_address()) == 0 && s.resume() == 0, "continue without");
+    if (check(s.next(ev, 3000) == 0 && ev.kind == abi::kDebugExit, "exit of the threads", ev.kind)) check(ev.code == 33, "exit code", ev.code);
+    exit_code(pid);
+}
+
+void breaks_and_fork() {
+    const pid_t pid = start([] {
+        while (g_shared->go == 0) sleep_ms(1);
+        const pid_t child = fork();
+        if (child == 0) _exit(g_work(3) == 1 ? 6 : 7);
+        const int st = exit_code(child);
+        asm volatile(
+#if defined(__x86_64__) || defined(__i386__)
+            "int3"
+#elif defined(__aarch64__)
+            "brk #7"
+#elif defined(__riscv)
+            "ebreak"
+#elif defined(__powerpc__)
+            "trap"
+#elif defined(__mips__)
+            "break"
+#else
+            "ta 1"
+#endif
+        );
+        _exit(st + static_cast<int>(g_work(4)));
+    });
+    dbg::Session s(g_ring, static_cast<uint32_t>(pid));
+    abi::DebugEvent ev{};
+    if (!attach(s, ev)) return;
+    check(s.set_break(work_address()) == 0 && s.resume() == 0, "set a breakpoint");
+    g_shared->go = 1;
+    if (!check(s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc != work_address(), "breakpoint of the program", ev.kind)) return;
+    check(g_shared->count[3] == 1, "child without breakpoints", g_shared->count[3]);
+    check(s.resume() == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == work_address(), "continue after it", ev.kind);
+    check(s.resume() == 0 && s.next(ev, 3000) == 0 && ev.kind == abi::kDebugExit && ev.code == 7, "exit", ev.code);
+    exit_code(pid);
+}
+
+#if defined(__x86_64__)
+#define SET_TRAP_FLAG "pushfq; orl $0x100, (%%rsp); popfq"
+#else
+#define SET_TRAP_FLAG "pushfl; orl $0x100, (%%esp); popfl"
+#endif
+
+// Without a debugger a breakpoint ends the program, as does a trap flag it sets itself.
+void traps_alone() {
+    pid_t pid = start([] {
+        *reinterpret_cast<uint32_t volatile*>(g_shared) = 1;
+        __builtin_trap();
+    });
+    int st = exit_code(pid);
+    check(st > 99, "trap instruction", st);
+#if defined(__sparc__)
+    for (int kind = 0; kind < 3; ++kind) {
+        pid = start([kind] {
+            if (kind == 0) asm volatile("ta 127");
+            if (kind == 1) asm volatile("sdivx %%g0, %%g0, %%g0" ::: "memory");
+            if (kind == 2) asm volatile("taddcctv %0, 1, %%g0" :: "r"(1l) : "cc");
+            _exit(1);
+        });
+        st = exit_code(pid);
+        check(st > 99, "trap of the CPU", kind);
+    }
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+    pid = start([] {
+        asm volatile(SET_TRAP_FLAG ::: "memory", "cc");
+        getpid();
+        _exit(1);
+    });
+    st = exit_code(pid);
+    check(st > 99, "trap flag", st);
+#endif
+}
+
 } // namespace
 
 // debugtest [super]: the argument tells that it has kCapSuper, and "attach" that it runs under another debugtest
@@ -537,6 +751,11 @@ extern "C" int main(int argc, char** argv) {
         threads();
         fork_and_exec();
         signals();
+        breakpoints();
+        steps();
+        breaks_in_threads();
+        breaks_and_fork();
+        traps_alone();
     }
     printf("[debugtest] %s: checks=%d failed=%d\n", super ? "super" : "parent", g_checks, g_bad);
     return g_bad == 0 ? 0 : 1;

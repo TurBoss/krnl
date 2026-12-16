@@ -2148,7 +2148,7 @@ void emit_textures(const ProgObj& p) {
             else if (mf == GL_NEAREST_MIPMAP_LINEAR || mf == GL_LINEAR_MIPMAP_LINEAR) mp = abi::PipeMipFilter::kLinear;
             w[8] = static_cast<uint32_t>(mp);
             w[9] = fbits(sampling_lod_bias(g, unit, *sm));
-            w[10] = fbits(sm->min_lod), w[11] = fbits(sm->max_lod), w[12] = 1;
+            w[10] = fbits(sm->min_lod), w[11] = fbits(sm->max_lod), w[12] = static_cast<uint32_t>(sm->max_aniso);
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
             w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE ? sm->compare_func - GL_NEVER : abi::kPipeNone;
             const bool border_float = fmt_is_float(t->pipe_fmt) || fmt_is_snorm(t->pipe_fmt);

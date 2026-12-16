@@ -2610,8 +2610,15 @@ bool debug_report(Task& t, abi::DebugEventKind kind, uint32_t code, hal::VirtAdd
     return true;
 }
 
+void set_step(Task& t, bool on) {
+    if (!g_hal->ctx_set_step) return;
+    if (t.ctx.step != on) g_hal->ctx_set_step(&t.ctx, on);
+    if (t.in_signal && t.saved_sig_ctx.step) g_hal->ctx_set_step(&t.saved_sig_ctx, false);
+}
+
 // Signals that came during the stop are delivered now.
-void debug_resume(Task& t) {
+void debug_resume(Task& t, bool step) {
+    set_step(t, step);
     t.set_stop(kStopDebug, false);
     if (t.pending_sig_mask != 0 && !t.in_signal && !t.ending) {
         const auto sig = static_cast<uint32_t>(__builtin_ctz(t.pending_sig_mask));
@@ -2637,7 +2644,7 @@ void debug_drop(DebugTarget& d) {
     p->debug = 0;
     auto resume = [](Task& th) {
         th.debug_event.kind = 0;
-        debug_resume(th);
+        debug_resume(th, false);
     };
     resume(*p);
     for_threads(*p, resume);
@@ -7547,7 +7554,7 @@ int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         Task* from = p && off_all_cpus(*p) ? debug_pending(*p) : nullptr;
         if (!from && !d.exited) continue;
         abi::DebugEvent ev{d.pid, d.pid, abi::kDebugExit, d.exit_code, 0, 0};
-        if (from && from->debug_event.kind != 0) ev = from->debug_event;
+        if (from && from->debug_event.kind != 0) ev = from->debug_event, ev.pc = task_pc(*from);
         else if (from) ev = {d.pid, d.pid, abi::kDebugStopped, 0, task_pc(*p), 0};
         t->sleep_until = 0;
         if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ev, sizeof(ev))) return abi::kErrPerm;
@@ -7606,6 +7613,25 @@ int32_t debug_set_reg(Task& th, uint32_t idx, uint64_t value) {
     return g_hal->ctx_set_reg(&th.ctx, idx, word) ? abi::kErrOk : abi::kErrPerm;
 }
 
+// The thread behind t gets a head start: so all get their turn, also when each one runs into a breakpoint at once.
+void debug_resume_others(Task& p, const Task& t) {
+    Task* turn = nullptr;
+    bool behind = false, found = false;
+    auto resume = [&](Task& o) {
+        if (&o == &t) {
+            behind = true;
+            return;
+        }
+        debug_resume(o, false);
+        if (!o.runnable() || found || (turn && !behind)) return;
+        turn = &o;
+        found = behind;
+    };
+    resume(p);
+    for_threads(p, resume);
+    if (turn && turn->running_on_cpu == -1) g_woken.set(turn->slot);
+}
+
 int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const auto op = static_cast<abi::DebugOp>(sqe.op_flags);
     if (op == abi::DebugOp::kWait) return debug_wait(t, sqe, should_resched);
@@ -7625,10 +7651,9 @@ int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrOk;
         case abi::DebugOp::kCont:
             if (debug_pending(p)) return abi::kErrBusy;
-            debug_resume(*th);
-            if ((sqe.len & abi::kDebugAll) == 0) return abi::kErrOk;
-            debug_resume(p);
-            for_threads(p, debug_resume);
+            if ((sqe.len & abi::kDebugStep) != 0 && !g_hal->ctx_set_step) return abi::kErrNotImpl;
+            debug_resume(*th, (sqe.len & abi::kDebugStep) != 0);
+            if ((sqe.len & abi::kDebugAll) != 0) debug_resume_others(p, *th);
             return abi::kErrOk;
         case abi::DebugOp::kInfo:
             return debug_info(p, sqe);
@@ -8639,6 +8664,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.switches = 0;
     child.nice = caller->nice;
     child.time_slice = slice_for_nice(child.nice);
+    child.code_lo = parent->code_lo, child.code_hi = parent->code_hi;
     inherit_affinity(child, parent);
     child.running_on_cpu = -1;
     child.last_cpu = current_cpu();
@@ -10066,6 +10092,10 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
             schedule_next();
             return resume_result(0);
         }
+        if (caller->ctx.step) { // the call is the stepped instruction: the task stops once it is done or waits
+            set_step(*caller, false);
+            (void)debug_report(*caller, abi::kDebugStepped, 0, 0);
+        }
         const bool in_signal = caller->in_signal;
         const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
         if (g_per_cpu[cpu].switches == switches && g_per_cpu[cpu].current_idx == caller_idx) {
@@ -10315,6 +10345,24 @@ struct FaultDetail {
 };
 // Per CPU: a fault report is too large for the trap stack and outlives the lock release while logging.
 FaultDetail* g_fault_detail = nullptr;
+
+bool on_debug_trap(hal::DebugTrap kind) {
+    KernLockGuard guard;
+    Task* t = current_task();
+    if (!t) return false;
+    if (t->stopped && kind == hal::DebugTrap::kBreakpoint) { // stopped meanwhile: it comes back here later
+        schedule_next();
+        return true;
+    }
+    const bool step = kind == hal::DebugTrap::kStep;
+    if (step) {
+        if (!t->ctx.step) return false;
+        set_step(*t, false);
+    }
+    if (!debug_report(*t, step ? abi::kDebugStepped : abi::kDebugBreak, 0, 0) && !step && !t->ending) return false;
+    if (!t->runnable()) schedule_next();
+    return true;
+}
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     KernLockGuard guard;
@@ -10665,6 +10713,7 @@ const hal::KernelCallbacks g_callbacks{
     .on_timer_tick = on_timer_tick,
     .on_syscall = on_syscall,
     .on_user_fault = on_user_fault,
+    .on_debug_trap = on_debug_trap,
     .on_ipi = on_ipi,
     .on_irq = on_irq,
     .alloc_pt_page = pmm_alloc_pt_page,

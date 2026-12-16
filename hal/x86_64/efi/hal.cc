@@ -32,6 +32,8 @@ void hal_spurious_entry();
 void hal_int80_entry();
 void hal_syscall_entry();
 void hal_exc_gp_entry();
+void hal_exc_db_entry();
+void hal_exc_bp_entry();
 void hal_exc_pf_entry();
 void hal_exc_err_entry();
 void hal_exc_default_entry();
@@ -842,6 +844,8 @@ void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
 
 void init_idt_and_pic() {
     for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
+    set_idt_gate(1,  hal_exc_db_entry, 0x8E);
+    set_idt_gate(3,  hal_exc_bp_entry, 0xEE);
     set_idt_gate(8,  hal_exc_err_entry, 0x8E);
     set_idt_gate(10, hal_exc_err_entry, 0x8E);
     set_idt_gate(11, hal_exc_err_entry, 0x8E);
@@ -907,8 +911,8 @@ void init_syscall_msrs() {
     wrmsr(0xC0000081u, (0x0013ULL << 48) | (0x0008ULL << 32));
     // IA32_LSTAR: 64-bit syscall entry point.
     wrmsr(0xC0000082u, reinterpret_cast<uint64_t>(&hal_syscall_entry));
-    // IA32_FMASK: clear IF (bit 9) on syscall entry so trap stack switch is interrupt-safe.
-    wrmsr(0xC0000084u, 0x00000200ULL);
+    // IA32_FMASK: no interrupt or single-step trap before the stack is switched, and no other flags of the program.
+    wrmsr(0xC0000084u, 0x00047700ULL); // TF IF DF IOPL NT AC
 }
 
 // CPUs a machine without MADT reports through CPUID.
@@ -1135,6 +1139,8 @@ alignas(16) uint8_t g_zero_fxsave[512]{};
 bool g_zero_fxsave_ready = false;
 
 // Saved user registers in report order for kernel fault logs.
+constexpr uint32_t kFlagTf = 1u << 8;
+
 constexpr hal::RegDesc kCtxRegs[] = {
     {"rip", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rip)), 8, hal::RegRole::kPc},
     {"rsp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rsp)), 8, hal::RegRole::kSp},
@@ -1164,12 +1170,20 @@ bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
     return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
+void ctx_set_step(hal::TaskContext* ctx, bool on) {
+    auto* f = reinterpret_cast<TrapFrame64*>(ctx);
+    f->rflags = on ? f->rflags | kFlagTf : f->rflags & ~static_cast<uint64_t>(kFlagTf);
+    f->vector = 0; // SYSRET would lose RCX and R11
+    ctx->step = on;
+}
+
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame64); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
     ctx->tls = 0;
+    ctx->step = false;
     f->rip = static_cast<uint64_t>(entry);
     f->cs = 0x23;
     f->rflags = 0x00000202;
@@ -1965,6 +1979,16 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         return same_task ? 1ULL : 0ULL;
     }
 
+    if (from_user && me.task && (frame->vector == 1 || frame->vector == 3)) {
+        const bool step = frame->vector == 1;
+        if (!step) --caller->rip; // the address of INT3
+        if (g_callbacks && g_callbacks->on_debug_trap(step ? hal::DebugTrap::kStep : hal::DebugTrap::kBreakpoint)) {
+            *frame = *me.task;
+            return 0;
+        }
+        if (!step) ++caller->rip;
+    }
+
     if (!from_user) {
         uintptr_t ip = static_cast<uintptr_t>(frame->rip);
         if (hal::x86::rdmsr_fixup(&ip)) {
@@ -2059,6 +2083,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .ctx_set_reg = ctx_set_reg,
+        .ctx_set_step = ctx_set_step,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
