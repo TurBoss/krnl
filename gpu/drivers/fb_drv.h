@@ -51,6 +51,8 @@ struct FbDev {
     bool hw_cursor = false;
     uint32_t hw_warp_info = 0;
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl
+    // Optional: appends " key=value" pairs of the current state (clocks, limits) to that line.
+    void (*hw_status)(FbDev* self, gpu::Vec<char>& out) = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t pitch = 0; // bytes per scanline

@@ -592,8 +592,10 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
 
 } // namespace
 
-// UNVERIFIED (not applied, unclear for DG1 from i915 / Mesa): pixel pipe hashing, the binding table pool in a fresh
-// context, Wa_16011448509 and the gen12 A0 buffer workaround.
+// No pixel hashing table: with all six dual subslices active (mask 0x3f) the three pixel pipes are balanced.
+// UNVERIFIED (not applied, unclear for DG1 from i915 / Mesa): the binding table pool in a fresh context,
+// Wa_16011448509 and the gen12 A0 buffer workaround.
+
 // Grows the stages' scratch memory to what the bound programs need; runs before the draw batch is built.
 // The hardware indexes it by thread ID: max_vs_threads, and 128 per PSD for 8 subslices (intel_device_info.c).
 bool scratch_ready(Device& d, const DrawSetup& s) {

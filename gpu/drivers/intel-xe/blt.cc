@@ -108,7 +108,7 @@ bool fill(Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uin
     if (!rect_ok(d, cpp, off, pitch, x, y, w, h)) return false;
     if (!ring_begin(d, cpp == 4 ? 7 : 11)) return false;
     emit_invalidate(d);
-    if (cpp == 4) emit_color_blt(d, d.scanout.gtt + off, pitch, x, y, w, h, c);
+    if (cpp == 4 && !d.blt_fast32) emit_color_blt(d, d.scanout.gtt + off, pitch, x, y, w, h, c);
     else emit_fast_color(d, cpp, d.scanout.gtt + off, pitch, x, y, w, h, c);
     return emit_fini(d);
 }
@@ -261,10 +261,10 @@ bool self_test(Device& d) {
     return true;
 }
 
-// 8 and 16 bpp: a fill, and a copy to another pitch at odd positions; untouched bytes must keep their value.
-bool narrow_test(Device& d, uint32_t cpp) {
-    constexpr uint32_t kPitch = 128, kPitch2 = 192, kH = 12, kGap = kPitch * kH;
-    const uint64_t off = (d.scanout.size - kPage) & ~uint64_t{kPage - 1};
+// Fast colour fill, and a copy to another pitch at odd positions; untouched bytes must keep their value.
+bool fast_test(Device& d, uint32_t cpp) {
+    constexpr uint32_t kPitch = 192, kPitch2 = 256, kH = 12, kGap = kPitch * kH;
+    const uint64_t off = (d.scanout.size - 2 * kPage) & ~uint64_t{kPage - 1};
     volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + off);
     for (uint32_t i = 0; i < kGap + kPitch2 * kH; ++i) p[i] = 0x11;
     wmb();
@@ -272,7 +272,7 @@ bool narrow_test(Device& d, uint32_t cpp) {
         !copy(d, cpp, off + kGap, kPitch2, 5, 3, off, kPitch, 1, 1, 41, 9) || !wait_idle(d))
         return false;
     auto want = [&](uint32_t x, uint32_t y, uint32_t b) -> uint8_t {
-        return x >= 3 && x < 40 && y >= 2 && y < 9 ? static_cast<uint8_t>(0xa5c3 >> 8 * b) : 0x11;
+        return x >= 3 && x < 40 && y >= 2 && y < 9 ? static_cast<uint8_t>(0xa5c3 >> 8 * b) : 0x11; // 32 bpp: upper bytes 0
     };
     for (uint32_t y = 0; y < kH; ++y)
         for (uint32_t i = 0; i < kPitch2; ++i) {
@@ -280,7 +280,7 @@ bool narrow_test(Device& d, uint32_t cpp) {
             const bool copied = x >= 5 && x < 46 && y >= 3 && y < 12;
             if ((i < kPitch && p[y * kPitch + i] != want(x, y, b)) ||
                 p[kGap + y * kPitch2 + i] != (copied ? want(x - 4, y - 2, b) : 0x11)) {
-                d.log("blt: 8/16 bpp self-test mismatch, bytes per pixel ", cpp);
+                d.log("blt: fast colour self-test mismatch, bytes per pixel ", cpp);
                 return false;
             }
         }
@@ -301,8 +301,9 @@ bool blt_init(Device& d) {
         e->ok = false;
         return d.fail("blt: self-test failed");
     }
-    d.blt_narrow = narrow_test(d, 1) && narrow_test(d, 2);
-    if (!e->ok) return d.fail("blt: 8/16 bpp commands did not complete");
+    d.blt_narrow = fast_test(d, 1) && fast_test(d, 2);
+    d.blt_fast32 = true, d.blt_fast32 = fast_test(d, 4);
+    if (!e->ok) return d.fail("blt: fast colour commands did not complete");
     d.log("blt: BCS0 up, self-test ok, seqno ", e->seqno);
     return true;
 }

@@ -1935,6 +1935,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         app_s(" info=");
                         for (const char* c = dev->hw_info; *c; ++c) (void)out.push(*c == ' ' ? '_' : *c);
                     }
+                    if (dev->hw_status) dev->hw_status(dev, out);
                     uint64_t nbo = 0, vram = 0, sys = 0;
                     for (const GemBo& bo : g_gem_bos) {
                         if (!bo.used) continue;

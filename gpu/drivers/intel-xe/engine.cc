@@ -427,6 +427,19 @@ bool request_batch(Engine& e, uint64_t va) {
 
 uint32_t request_overhead(const Engine& e) { return e.kind == EngineKind::kRender ? 6 + 6 + 4 + 12 + 4 : 6 + 4 + 8 + 4; }
 
+// Current clock in MHz (GEN12_RPSTAT1) and what holds it below the request (GT0_PERF_LIMIT_REASONS: 0-1 thermal,
+// 5 average thermal limit, 6-7 voltage regulator, 8, 10, 11 power limits).
+void gt_status(FbDev* self, gpu::Vec<char>& out) {
+    constexpr uint32_t kRpStat1 = 0x1381b4, kPerfLimitReasons = 0x1381a8, kReasonMask = 0xde3;
+    Device& d = dev(self);
+    char m[64];
+    size_t n = usr::append_str(m, 0, " gt_mhz=");
+    n = usr::append_uint(m, n, (d.rd(kRpStat1) >> 11 & 0x1ff) * 50 / 3);
+    n = usr::append_str(m, n, " gt_limits=");
+    n = usr::append_uint(m, n, d.rd(kPerfLimitReasons) & kReasonMask);
+    (void)out.append(m, n);
+}
+
 // Without a request the GT stays at the firmware's boot clock. The limits are in units of 50 MHz, requests and the
 // current clock in thirds of it (__gen6_rps_get_freq_caps(), gen6_rps_set(), intel_rps_get_cagf()).
 void gt_set_max_clock(Device& d) {
@@ -458,6 +471,7 @@ bool gt_init(Device& d) {
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
     gt_set_max_clock(d);
+    d.base.hw_status = gt_status;
     d.on_map = on_map;
     d.on_unmap = on_unmap;
     return true;

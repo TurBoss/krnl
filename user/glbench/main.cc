@@ -52,6 +52,31 @@ void quad(float x, float y, float s) {
     glEnd();
 }
 
+void area_quad(float w, float h) {
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0), glVertex2f(0, 0);
+    glTexCoord2f(1, 0), glVertex2f(w, 0);
+    glTexCoord2f(1, 1), glVertex2f(w, h);
+    glTexCoord2f(0, 1), glVertex2f(0, h);
+    glEnd();
+}
+
+// Clock and limits of the GPU as the driver reports them, read while the last work is recent
+void gpu_status(const char* when) {
+    char buf[1024];
+    const int fd = open("/dev/fb0/ctl", O_RDONLY);
+    const int n = fd < 0 ? 0 : static_cast<int>(read(fd, buf, sizeof(buf) - 1));
+    if (fd >= 0) close(fd);
+    for (int i = 0; i + 3 < n; ++i) {
+        if (buf[i] != ' ' || buf[i + 1] != 'g' || buf[i + 2] != 't' || buf[i + 3] != '_') continue;
+        int e = i + 1;
+        for (int spaces = 0; e < n && buf[e] != '\n' && (buf[e] != ' ' || ++spaces < 2); ++e) {}
+        buf[e] = 0;
+        printf("%-28s %s\n", when, buf + i + 1);
+        return;
+    }
+}
+
 } // namespace
 
 extern "C" int main(int, char**) {
@@ -73,6 +98,23 @@ extern "C" int main(int, char**) {
     bench("clock", 1, [] { (void)now_us(); });
     bench("flush, nothing queued", 1, [] { glFinish(); });
     bench("clear + finish", 1, [] { glClear(GL_COLOR_BUFFER_BIT), glFinish(); });
+    gpu_status("after clears");
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 256, 256);
+    bench("clear 256x256 + finish", 1, [] { glClear(GL_COLOR_BUFFER_BIT), glFinish(); });
+    glScissor(0, 0, 1024, 768);
+    bench("clear 1024x768 + finish", 1, [] { glClear(GL_COLOR_BUFFER_BIT), glFinish(); });
+    bench("clear depth 1024x768", 1, [] { glClear(GL_DEPTH_BUFFER_BIT), glFinish(); });
+    bench("clear colour+depth 1024x768", 1, [] { glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT), glFinish(); });
+    glDisable(GL_SCISSOR_TEST);
+    bench("quad 1024x768, 16 layers", 16, [] { for (int i = 0; i < 16; ++i) area_quad(1024, 768); glFinish(); });
+    glEnable(GL_BLEND), glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    bench("blended 1024x768, 16 layers", 16, [] { for (int i = 0; i < 16; ++i) area_quad(1024, 768); glFinish(); });
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    bench("depth 1024x768, 16 layers", 16, [] { for (int i = 0; i < 16; ++i) area_quad(1024, 768); glFinish(); });
+    glDisable(GL_DEPTH_TEST);
+    gpu_status("after fills");
     uint32_t c = 0;
     auto color = [&] { ++c, glColor3ub(static_cast<GLubyte>(c), static_cast<GLubyte>(c >> 8), 128); };
     bench("quad, state unchanged", 100, [&] { for (int i = 0; i < 100; ++i) quad(static_cast<float>(i), 10, 8); });

@@ -61,6 +61,7 @@ struct Device {
     Ppgtt* ppgtt = nullptr; // shared by every context
     Engine* bcs = nullptr;
     bool blt_narrow = false; // 8 and 16 bpp blitter commands passed their self-test
+    bool blt_fast32 = false; // ... and the fast colour fill at 32 bpp
     Engine* rcs = nullptr;
     Render* r3d = nullptr;  // RCS 3D pipeline state (pipe hooks)
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
