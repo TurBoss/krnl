@@ -109,7 +109,8 @@ struct GlBuffer {
     GLenum   usage;
     bool     bound = false; // object exists once its name was bound (GL 2.1 section 2.9)
     bool     mapped = false;
-    bool     deleted = false; // only vertex array objects still use it
+    bool     deleted = false; // only vertex array objects and textures still use it
+    bool     texels = false;  // was attached to a buffer texture
     GLbitfield map_access = 0; // GL_MAP_*_BIT of the current mapping
     size_t   map_off = 0, map_len = 0;
 };
@@ -151,18 +152,20 @@ struct GlUbo {
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
-enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgt1DArray, kTgt2DArray, kTgt2DMS, kTgt2DMSArray, kTgtCount };
+enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgt1DArray, kTgt2DArray, kTgt2DMS, kTgt2DMSArray, kTgtBuffer, kTgtCount };
 constexpr uint32_t kTgtFixed = kTgt1DArray; // the targets before it texture without shaders
 inline uint32_t tex_tgt(GLenum target) {
     return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D
          : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect
          : target == GL_TEXTURE_1D_ARRAY ? kTgt1DArray : target == GL_TEXTURE_2D_ARRAY ? kTgt2DArray
-         : target == GL_TEXTURE_2D_MULTISAMPLE ? kTgt2DMS : target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? kTgt2DMSArray : kTgtCount;
+         : target == GL_TEXTURE_2D_MULTISAMPLE ? kTgt2DMS : target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? kTgt2DMSArray
+         : target == GL_TEXTURE_BUFFER ? kTgtBuffer : kTgtCount;
 }
+constexpr bool tgt_ms(uint32_t k) { return k == kTgt2DMS || k == kTgt2DMSArray; }
 inline GLenum tgt_enum(uint32_t k) {
     constexpr GLenum e[kTgtCount] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
                                      GL_TEXTURE_RECTANGLE, GL_TEXTURE_1D_ARRAY, GL_TEXTURE_2D_ARRAY,
-                                     GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_2D_MULTISAMPLE_ARRAY};
+                                     GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_TEXTURE_BUFFER};
     return e[k];
 }
 
@@ -173,7 +176,7 @@ inline uint32_t proxy_tgt(GLenum target) {
          : target == GL_PROXY_TEXTURE_2D_ARRAY ? kTgt2DArray : target == GL_PROXY_TEXTURE_2D_MULTISAMPLE ? kTgt2DMS
          : target == GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY ? kTgt2DMSArray : kTgtCount;
 }
-// Target index for image data, levels and mipmaps, which multisampled textures do not have
+// Target index for image data, levels and mipmaps, which multisampled and buffer textures do not have
 inline uint32_t tex_img_tgt(GLenum target) {
     const uint32_t k = tex_tgt(target);
     return k < kTgt2DMS ? k : kTgtCount;
@@ -249,6 +252,8 @@ struct GlTexture : GlTexParams {
     bool     fixed_samples; // as given to glTexImage*Multisample
     uint32_t face_defined[6]; // cube maps: bit per level defined on the face
     GLenum   face_ifmt[6];    // cube maps: internal format of each face's level 0
+    uint32_t buffer;          // buffer textures: the attached object, its texel format is ifmt
+    size_t   buf_off, buf_size; // range of it, size 0 for all
 };
 // Block data of a compressed image (gl_compress.cc)
 struct GlCompImage {
@@ -712,6 +717,9 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bound_vbo, bound_ibo, active_prog, bound_fbo, read_fbo, bound_rbo;
     uint32_t  bound_pack_buf, bound_unpack_buf; // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
     uint32_t  bound_copy_read, bound_copy_write; // ARB_copy_buffer
+    uint32_t  bound_tex_buf;
+    uint32_t  restart_index; // GL_PRIMITIVE_RESTART
+    bool      core;          // core profile: fixed function and the other removed features do not exist
     DynArray<GlFbo>       fbos;
     DynArray<GlRbo>       rbos;
     DynArray<GlTexRt>     tex_rts;
@@ -905,6 +913,18 @@ inline GlBuffer* ensure_buf(GlContext& g, uint32_t id) {
     return &b;
 }
 bool xfb_ok();
+inline bool restart_ok() { return ctx().glsl != nullptr; } // GL_PRIMITIVE_RESTART
+// Buffer textures (gl_texbuf.cc)
+constexpr GLintptr kTexBufferAlign = 16;
+struct TexBufferView {
+    abi::PipeFmt fmt;
+    uint32_t swizzle, offset, elements;
+};
+bool tex_buffer_ok();
+bool tex_buffer_view(const GlTexture& t, TexBufferView& v);
+bool tex_buffer_level(const GlTexture& t, GLenum pname, GLint* v); // glGetTexLevelParameter
+void tex_buffer_deleted(uint32_t id);
+bool buffer_in_texture(uint32_t id);
 bool xfb_mode_ok(GLenum mode);   // GL_INVALID_OPERATION for primitives that the active recording does not take
 void xfb_buffer_deleted(uint32_t id);
 bool xfb_indexed(GLenum target, GLuint index, GLint& v);
@@ -935,6 +955,7 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_COPY_WRITE_BUFFER:    return &g.bound_copy_write;
     case GL_TRANSFORM_FEEDBACK_BUFFER: return xfb_ok() ? &g.xfb.bound : nullptr;
     case GL_UNIFORM_BUFFER:       return ubo_ok() ? &g.ubo.bound : nullptr;
+    case GL_TEXTURE_BUFFER:       return tex_buffer_ok() ? &g.bound_tex_buf : nullptr;
     default:                      return nullptr;
     }
 }
@@ -1299,6 +1320,7 @@ constexpr GLenum kMiscCaps[] = {
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
     GL_FRAMEBUFFER_SRGB, GL_RASTERIZER_DISCARD, GL_SAMPLE_MASK, GL_TEXTURE_CUBE_MAP_SEAMLESS,
+    GL_PRIMITIVE_RESTART,
 };
 constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
@@ -1355,6 +1377,7 @@ uint32_t max_cube_size(); // 0 without cube maps
 uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB
 bool vao_restore(uint32_t id, bool apple); // binds an object again, false if it was deleted
+void sweep_buffers();                   // frees deleted buffers without remaining users
 bool buffer_in_vao(uint32_t id);        // an array object that is not bound uses the buffer
 // Argument checks of the array pointer commands: types are 1 << (type - GL_BYTE), bgra allows GL_BGRA as size
 constexpr uint32_t arr_type(GLenum t) { return 1u << (t - GL_BYTE); }

@@ -91,7 +91,8 @@ void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
 }
 
 void glBindBufferOffsetEXT(GLenum target, GLuint index, GLuint buffer, GLintptr offset) {
-    if (!begin_reject() && buffer && !words(offset)) return set_err(GL_INVALID_VALUE);
+    if (begin_reject()) return;
+    if (target == GL_TRANSFORM_FEEDBACK_BUFFER && buffer && !words(offset)) return set_err(GL_INVALID_VALUE);
     GlXfbBinding* b;
     if (bind_point(target, index, buffer, b)) *b = {buffer, static_cast<size_t>(offset), 0u}; // to its current end
 }
@@ -101,7 +102,8 @@ void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offs
         if (buffer && (offset < 0 || size <= 0 || offset % static_cast<GLintptr>(kUboAlign))) return set_err(GL_INVALID_VALUE);
         return ubo_bind(index, buffer, offset, size);
     }
-    if (!begin_reject() && buffer && (!words(offset) || !words(size) || !size)) return set_err(GL_INVALID_VALUE);
+    if (begin_reject()) return;
+    if (target == GL_TRANSFORM_FEEDBACK_BUFFER && buffer && (!words(offset) || !words(size) || !size)) return set_err(GL_INVALID_VALUE);
     GlXfbBinding* b;
     if (bind_point(target, index, buffer, b)) *b = {buffer, static_cast<size_t>(offset), static_cast<size_t>(size)};
 }

@@ -455,6 +455,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
                     return abi::kErrInval;
                 tb.tex.fmt = fmt, tb.tex.target = abi::PipeTexTarget::kBuffer;
                 tb.tex.width = b.elements, tb.tex.height = tb.tex.depth = tb.tex.levels = tb.tex.layers = 1;
+                for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];
                 continue;
             }
             if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone ||
@@ -1188,6 +1189,10 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         b = {};
         b.handle = arg(3), b.target = static_cast<uint32_t>(abi::PipeTexTarget::kBuffer);
         b.fmt = static_cast<PipeFmt>(fmt), b.offset = arg(5), b.elements = arg(6);
+        for (uint32_t k = 0; need(8) && k < 4; ++k) {
+            const uint8_t s = static_cast<uint8_t>(arg(7) >> (8 * k));
+            b.swizzle[k] = s <= abi::kPipeSwz1 ? s : abi::kPipeSwz0;
+        }
         st.dirty |= pipe::kDirtyTextures;
         return 0;
     }

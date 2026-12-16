@@ -111,6 +111,17 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
         return;
     }
     r.SurfaceFormat = h.format;
+    if (h.type == kSurftypeBuffer) { // elements of pitch bytes (isl_buffer_fill_state)
+        const uint32_t n = h.width - 1;
+        r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4, r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
+        r.Width = n & 0x7f, r.Height = (n >> 7) & 0x3fff, r.Depth = n >> 21;
+        r.SurfacePitch = h.pitch - 1, r.MOCS = kMocs;
+        r.ShaderChannelSelectRed = h.swizzle[0], r.ShaderChannelSelectGreen = h.swizzle[1];
+        r.ShaderChannelSelectBlue = h.swizzle[2], r.ShaderChannelSelectAlpha = h.swizzle[3];
+        r.SurfaceBaseAddress = h.addr;
+        r.pack(p);
+        return;
+    }
     r.TileMode = h.tiled_y ? RENDER_SURFACE_STATE::YMAJOR : RENDER_SURFACE_STATE::LINEAR;
     r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
     r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4;

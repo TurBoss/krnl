@@ -483,7 +483,7 @@ void tex_attach(GLenum target, GLenum attachment, GLenum textarget, GLuint textu
     if (!t || !t->allocated) return set_err(GL_INVALID_OPERATION);
     // dims 4: a layer (glFramebufferTextureLayer). A 3D attachment renders one slice, a cube map attachment one face (its layer); rectangles have level 0 only
     const uint32_t face = cube_face(textarget);
-    const bool cube = face < kCubeFaces, ms = tex_tgt(t->target) >= kTgt2DMS;
+    const bool cube = face < kCubeFaces, ms = tgt_ms(tex_tgt(t->target));
     const bool rect = textarget == GL_TEXTURE_RECTANGLE || ms; // level 0 only
     const bool arr = dims == 4u && tex_layered(*t);
     const bool ok = arr ? true

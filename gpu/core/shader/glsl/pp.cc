@@ -71,7 +71,8 @@ constexpr const char* kReserved130[] = {
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
                                      "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod",
                                      "GL_ARB_explicit_attrib_location", "GL_ARB_texture_multisample",
-                                     "GL_ARB_uniform_buffer_object", "GL_ARB_fragment_coord_conventions"};
+                                     "GL_ARB_uniform_buffer_object", "GL_ARB_fragment_coord_conventions", "GL_ARB_compatibility"};
+static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
     Shader& sh;
@@ -355,6 +356,7 @@ struct Pp {
     void do_if(const Token* t, size_t n);
     void do_version(const Token* t, size_t n);
     void do_extension(const Token* t, size_t n);
+    bool in_version(uint32_t id) const;
     void do_line(const Token* t, size_t n);
     bool eval_expr(const Token* t, size_t n, int32_t& v);
     void expand(const Token* t, size_t n, Vec<Token>& out);
@@ -589,7 +591,7 @@ void Pp::init_keywords() {
         if (id >= kw_of.size()) kw_of.resize(id + 1);
         if (id < kw_of.size()) kw_of[id] = v;
     };
-    const bool es = sh.es, v120 = !es && sh.version >= 120, v13 = v130();
+    const bool es = sh.es, v120 = !es && sh.version >= 120, v13 = v130(), v14 = sh.v140();
     for (const char* r : kReservedWords) set(r, static_cast<uint16_t>(T::kReserved));
     if (v13)
         for (const char* r : kReserved130) set(r, static_cast<uint16_t>(T::kReserved));
@@ -606,9 +608,9 @@ void Pp::init_keywords() {
     layout_id = sh.es ? kNoSlot : name("layout");
     for (uint32_t k = 0; k < kNumTypeKws; ++k) {
         const uint8_t av = kTypeKws[k].avail;
-        const bool ok_ = es ? (av & kAvEs) : ((av & kAvDesktop) && (!(av & kAv120) || v120) && (!(av & kAv130) || v13));
+        const bool ok_ = es ? (av & kAvEs) : ((av & kAvDesktop) && (!(av & kAv120) || v120) && (!(av & kAv130) || v13) && (!(av & kAv140) || v14));
         if (ok_) set(kTypeKws[k].name, static_cast<uint16_t>(static_cast<uint16_t>(T::kTypeName) | k << 8));
-        else if (es && !(av & kAv130)) set(kTypeKws[k].name, static_cast<uint16_t>(T::kReserved));
+        else if (es && !(av & (kAv130 | kAv140))) set(kTypeKws[k].name, static_cast<uint16_t>(T::kReserved));
     }
 }
 
@@ -620,8 +622,8 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
         const T kind = static_cast<T>(k & 0xff);
         const Type ty = kind == T::kTypeName ? kTypeKws[k >> 8].type : Type{};
         const bool rect = ty.base == Base::kSampler && (ty.samp == Samp::k2DRect || ty.samp == Samp::k2DRectShadow);
-        const bool ms = ty.base == Base::kSampler && ty.samp >= Samp::k2DMS;
-        const bool arr = ty.base == Base::kSampler && ty.samp >= Samp::k1DArray && !ms;
+        const bool ms = ty.base == Base::kSampler && (ty.samp == Samp::k2DMS || ty.samp == Samp::k2DMSArray);
+        const bool arr = ty.base == Base::kSampler && ty.samp >= Samp::k1DArray && ty.samp <= Samp::k2DArrayShadow;
         if ((!rect || ext[kExtTexRect]) && (!ms || ext[kExtTexMs]) && (!arr || ext[kExtTexArray] || v130())) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
@@ -917,7 +919,7 @@ void Pp::do_version(const Token* t, size_t n) {
     const uint32_t v = t[0].val;
     if (v == 100) {
         sh.es = true;
-    } else if ((v == 110 || v == 120 || v == 130) && v <= sh.opt.max_version && !sh.opt.es) {
+    } else if ((v == 110 || v == 120 || v == 130 || v == 140) && v <= sh.opt.max_version && !sh.opt.es) {
         sh.es = false;
     } else {
         Str s;
@@ -928,6 +930,9 @@ void Pp::do_version(const Token* t, size_t n) {
     sh.version = static_cast<uint16_t>(v);
     version_set = true;
 }
+
+// Extensions whose features are part of the shader's version
+bool Pp::in_version(uint32_t id) const { return sh.v140() && (id == kExtUbo || id == kExtTexRect || id == kExtInstanced); }
 
 void Pp::do_extension(const Token* t, size_t n) {
     if (n != 3 || t[0].kind != T::kIdent || t[1].kind != T::kColon || t[2].kind != T::kIdent) {
@@ -944,7 +949,7 @@ void Pp::do_extension(const Token* t, size_t n) {
     if (str_eq(nm, "all")) {
         if (req || en) error(t[2], "extension 'all' only accepts 'warn' or 'disable'");
         else
-            for (uint32_t& e : ext) e = warn_;
+            for (uint32_t i = 0; i < kNumExt; ++i) ext[i] = warn_ || in_version(i);
         return;
     }
     const uint32_t id = ext_id(nm);
@@ -952,14 +957,14 @@ void Pp::do_extension(const Token* t, size_t n) {
         ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc || id == kExtFragCoord) && sh.es) ||
         (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
         (id == kExtTexLod && (sh.es || !sh.opt.texture_lod)) || (id == kExtTexMs && (sh.es || !sh.opt.texture_ms)) ||
-        (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks))) {
+        (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks)) || (id == kExtCompat && (sh.es || !sh.opt.compat || sh.opt.max_version < 140))) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
         else if (!dis) warn(t[0], s.c_str());
         return;
     }
-    ext[id] = !dis;
+    if (!dis || !in_version(id)) ext[id] = !dis;
 }
 
 void Pp::do_line(const Token* t, size_t n) {
@@ -1113,6 +1118,7 @@ bool Pp::run(Vec<Token>& out) {
         }
         break;
     }
+    for (uint32_t i = 0; i < kNumExt; ++i) ext[i] |= in_version(i);
     init_keywords();
     predefine("__LINE__", 0, 1);
     predefine("__FILE__", 0, 2);
@@ -1123,6 +1129,7 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_OES_standard_derivatives", 1);
     } else {
         predefine("GL_ARB_texture_rectangle", 1);
+        if (sh.opt.compat && sh.opt.max_version >= 140) predefine("GL_ARB_compatibility", 1);
         predefine("GL_ARB_draw_buffers", 1);
         if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1);
         if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);

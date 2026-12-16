@@ -292,8 +292,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeCopyTexBuffer  = 0x0221, // [hdr, flags (kPipeCopy*), tex_handle, level, layer, x, y, w, h, layers, buf_handle,
                                   //  buf_offset, row_bytes, layer_bytes] raw texels (4x4 blocks when compressed) between
                                   //  a texture region and a buffer; layer = first array layer, cube face or 3D slice
-    kPipeSetTexBuffer   = 0x0222, // [hdr, stage, unit, buf_handle (kPipeNone), fmt (PipeFmt), offset, elements]: a
-                                  //  kBuffer texture over a buffer range, elements <= PipeCaps::max_texel_buffer
+    kPipeSetTexBuffer   = 0x0222, // [hdr, stage, unit, buf_handle (kPipeNone), fmt (PipeFmt), offset, elements, swizzle
+                                  //  (optional, as kPipeSetTexture)]: a kBuffer texture over a buffer range,
+                                  //  elements <= PipeCaps::max_texel_buffer
     kPipeSetStreamOut   = 0x0223, // [hdr, nbuffers (0..4, 0 = off), ndecls, PipeStreamBuffer * nbuffers,
                                   //  PipeStreamDecl * ndecls (ascending offsets per buffer)]: draws write the vertices
                                   //  of their points, lines and triangles from the start of every buffer range, as
@@ -455,6 +456,7 @@ enum class PipeFmt : uint32_t {
     kR11G11B10Float, kR9G9B9E5Float, // red in the low bits; the shared exponent format only samples
     kR10G10B10A2Uint, // packed 10/10/10/2-bit integer, after the formats above to keep their numbers
     kBc4Unorm, kBc4Snorm, kBc5Unorm, kBc5Snorm, // RGTC: red, red and green
+    kR16Unorm, kR16Snorm,
     kCount
 };
 

@@ -55,7 +55,8 @@ struct Options {
     bool uniform_blocks = false; // GL_ARB_uniform_buffer_object
     uint32_t max_stage_blocks = 12, max_combined_blocks = 24, max_block_size = 65536;
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
-    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support
+    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures
+    bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
@@ -84,6 +85,7 @@ enum class GlType : uint32_t {
     kISampler1DArray = 0x8DCE, kISampler2DArray = 0x8DCF,
     kUSampler1D = 0x8DD1, kUSampler2D = 0x8DD2, kUSampler3D = 0x8DD3, kUSamplerCube = 0x8DD4,
     kUSampler1DArray = 0x8DD6, kUSampler2DArray = 0x8DD7,
+    kSamplerBuffer = 0x8DC2, kISampler2DRect = 0x8DCD, kISamplerBuffer = 0x8DD0, kUSampler2DRect = 0x8DD5, kUSamplerBuffer = 0x8DD8,
     kSampler2DMS = 0x9108, kISampler2DMS = 0x9109, kUSampler2DMS = 0x910A,
     kSampler2DMSArray = 0x910B, kISampler2DMSArray = 0x910C, kUSampler2DMSArray = 0x910D,
 };
@@ -141,6 +143,9 @@ struct Shader {
     Vec<uint32_t> inits;   // global declarations with initializers, run at the start of main
     uint32_t main = kNoSlot;
     uint32_t prelude_syms = 0; // symbols [0, prelude_syms) are built-in
+
+    bool v140() const { return !es && version >= 140; }
+    bool compat() const { return !es && (version < 140 || opt.compat); } // has the fixed-function built-ins
 };
 
 // Compiles one shader; returns out.ok. The source need not be NUL-terminated.
@@ -225,6 +230,7 @@ struct SamplerUnit {
     TexTarget target = TexTarget::k2D;
     uint8_t stages = 0;
     TexRet ret = TexRet::kFloat; // isampler* / usampler* read integer textures
+    bool buffer = false; // samplerBuffer types, whose target is k1D
     bool scalar = false; // shadow lookups return the comparison result itself instead of a vec4 (GLSL 1.30)
 };
 
@@ -240,6 +246,7 @@ struct Program {
     Module vs, fs;               // validated IR
     Vec<char> strings;           // NUL-terminated names referenced by offset
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
+    uint32_t active_uniforms = 0; // those before it; the rest belong to fixed-function stand-ins only
     Vec<UniformBlock> blocks;
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<Attribute> attribs;

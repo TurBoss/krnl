@@ -69,6 +69,7 @@ struct Program {
     gpu::Vec<PushRef> push;       // 2 * push_regs entries (padding repeats the last)
     gpu::Vec<uint16_t> pull;      // constant buffer bindings read through the data port
     uint32_t tex_mask = 0;        // texture units sampled
+    uint32_t rect_mask = 0;       // and of these, with coordinates in texels
     uint32_t grfs = 0;            // registers used
     uint32_t insts = 0;
     // VS

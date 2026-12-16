@@ -35,15 +35,6 @@ bool uses(const GlArrayState& s, uint32_t buf) {
     return used;
 }
 
-// Frees deleted buffers that no array state uses any more
-void sweep_buffers(GlContext& g) {
-    for (size_t i = 0; i < g.buffers.count && g.deleted_bufs; ++i)
-        if (g.buffers[i].deleted && !buffer_in_vao(static_cast<uint32_t>(i + 1u))) {
-            buffer_free(static_cast<uint32_t>(i + 1u));
-            --g.deleted_bufs;
-        }
-}
-
 // The first bind of an object selects the ARB or APPLE rules
 bool bind_vao(GlContext& g, uint32_t id, bool arb = true) {
     if (id == g.bound_vao) return true;
@@ -102,6 +93,15 @@ void vao_release() {
     g.vaos.release();
     usr::free(g.vao_default);
     g.vao_default = nullptr, g.bound_vao = 0u;
+}
+
+// Frees deleted buffers that no array state and no texture uses any more
+void sweep_buffers() {
+    GlContext& g = ctx();
+    for (size_t i = 0; i < g.buffers.count && g.deleted_bufs; ++i) {
+        const uint32_t id = static_cast<uint32_t>(i + 1u);
+        if (g.buffers[i].deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
+    }
 }
 
 // Array objects other than the bound one keep a deleted buffer alive (GL 3.0 appendix D.1.2)
@@ -171,7 +171,7 @@ void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
         usr::free(v);
         g.vaos[arrays[i] - 1u] = nullptr;
     }
-    sweep_buffers(g);
+    sweep_buffers();
 }
 
 GLboolean glIsVertexArray(GLuint array) {

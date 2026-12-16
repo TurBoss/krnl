@@ -679,6 +679,9 @@ GLuint    glGetUniformBlockIndex(GLuint program, const GLchar* name);
 void      glGetActiveUniformBlockiv(GLuint program, GLuint index, GLenum pname, GLint* params);
 void      glGetActiveUniformBlockName(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLchar* name);
 void      glUniformBlockBinding(GLuint program, GLuint index, GLuint binding);
+void      glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer);
+void      glTexBufferRange(GLenum target, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size);
+void      glPrimitiveRestartIndex(GLuint index);
 void      glEndTransformFeedback(void);
 void      glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar* const* varyings, GLenum mode);
 void      glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLsizei* size,
@@ -1084,6 +1087,27 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_TEXTURE_2D_MULTISAMPLE             0x9100
 #define GL_PROXY_TEXTURE_2D_MULTISAMPLE       0x9101
 #define GL_TEXTURE_2D_MULTISAMPLE_ARRAY       0x9102
+// GL 3.1: buffer textures and primitive restart
+#define GL_TEXTURE_BUFFER                     0x8C2A
+#define GL_TEXTURE_BUFFER_ARB                 GL_TEXTURE_BUFFER
+#define GL_TEXTURE_BUFFER_BINDING             GL_TEXTURE_BUFFER
+#define GL_MAX_TEXTURE_BUFFER_SIZE            0x8C2B
+#define GL_MAX_TEXTURE_BUFFER_SIZE_ARB        GL_MAX_TEXTURE_BUFFER_SIZE
+#define GL_TEXTURE_BINDING_BUFFER             0x8C2C
+#define GL_TEXTURE_BINDING_BUFFER_ARB         GL_TEXTURE_BINDING_BUFFER
+#define GL_TEXTURE_BUFFER_DATA_STORE_BINDING  0x8C2D
+#define GL_TEXTURE_BUFFER_DATA_STORE_BINDING_ARB GL_TEXTURE_BUFFER_DATA_STORE_BINDING
+#define GL_TEXTURE_BUFFER_FORMAT_ARB          0x8C2E
+#define GL_TEXTURE_BUFFER_OFFSET              0x919D
+#define GL_TEXTURE_BUFFER_SIZE                0x919E
+#define GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT    0x919F
+#define GL_SAMPLER_BUFFER                     0x8DC2
+#define GL_INT_SAMPLER_2D_RECT                0x8DCD
+#define GL_INT_SAMPLER_BUFFER                 0x8DD0
+#define GL_UNSIGNED_INT_SAMPLER_2D_RECT       0x8DD5
+#define GL_UNSIGNED_INT_SAMPLER_BUFFER        0x8DD8
+#define GL_PRIMITIVE_RESTART                  0x8F9D
+#define GL_PRIMITIVE_RESTART_INDEX            0x8F9E
 #define GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY 0x9103
 #define GL_TEXTURE_BINDING_2D_MULTISAMPLE     0x9104
 #define GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY 0x9105

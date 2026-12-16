@@ -25,7 +25,7 @@ constexpr Type ts(Samp s, Base ret = Base::kFloat) {
     t.base = Base::kSampler, t.samp = s, t.ret = ret;
     return t;
 }
-constexpr uint8_t kAvDesk130 = kAvDesktop | kAv130;
+constexpr uint8_t kAvDesk130 = kAvDesktop | kAv130, kAvDesk140 = kAvDesktop | kAv140;
 
 } // namespace
 
@@ -62,6 +62,9 @@ const TypeKw kTypeKws[] = {
     {"sampler2DMS", ts(Samp::k2DMS), kAvDesktop}, {"sampler2DMSArray", ts(Samp::k2DMSArray), kAvDesktop},
     {"isampler2DMS", ts(Samp::k2DMS, Base::kInt), kAvDesktop}, {"isampler2DMSArray", ts(Samp::k2DMSArray, Base::kInt), kAvDesktop},
     {"usampler2DMS", ts(Samp::k2DMS, Base::kUint), kAvDesk130}, {"usampler2DMSArray", ts(Samp::k2DMSArray, Base::kUint), kAvDesk130},
+    {"samplerBuffer", ts(Samp::kBuffer), kAvDesk140}, {"isamplerBuffer", ts(Samp::kBuffer, Base::kInt), kAvDesk140},
+    {"usamplerBuffer", ts(Samp::kBuffer, Base::kUint), kAvDesk140},
+    {"isampler2DRect", ts(Samp::k2DRect, Base::kInt), kAvDesk140}, {"usampler2DRect", ts(Samp::k2DRect, Base::kUint), kAvDesk140},
 };
 const uint32_t kNumTypeKws = sizeof(kTypeKws) / sizeof(kTypeKws[0]);
 
@@ -262,7 +265,7 @@ void slot_list(const Shader& sh, const Type& t, Vec<SlotDesc>& out) {
 
 TexTarget samp_target(Samp s) {
     switch (s) {
-    case Samp::k1D: return TexTarget::k1D;
+    case Samp::k1D: case Samp::kBuffer: return TexTarget::k1D; // fetched like a 1D texture without levels
     case Samp::k3D: return TexTarget::k3D;
     case Samp::kCube: return TexTarget::kCube;
     case Samp::kCubeShadow: return TexTarget::kShadowCube;
@@ -284,7 +287,7 @@ TexRet samp_ret(Base b) { return b == Base::kInt ? TexRet::kInt : b == Base::kUi
 
 SampShape samp_shape(Samp s) {
     switch (s) {
-    case Samp::k1D: return {1, false, false};
+    case Samp::k1D: case Samp::kBuffer: return {1, false, false};
     case Samp::k3D: case Samp::kCube: return {3, false, false};
     case Samp::k1DShadow: return {1, false, true};
     case Samp::k2DShadow: case Samp::k2DRectShadow: return {2, false, true};
@@ -299,15 +302,17 @@ SampShape samp_shape(Samp s) {
 
 GlType gl_type(const Type& t) {
     if (t.base == Base::kSampler && t.ret != Base::kFloat) {
-        // Rectangle and shadow samplers have no integer variants
+        // Shadow samplers have no integer variants
         constexpr GlType i[] = {GlType::kISampler1D, GlType::kISampler2D, GlType::kISampler3D, GlType::kISamplerCube,
-                                GlType::kISampler1DArray, GlType::kISampler2DArray, GlType::kISampler2DMS, GlType::kISampler2DMSArray};
+                                GlType::kISampler1DArray, GlType::kISampler2DArray, GlType::kISampler2DMS, GlType::kISampler2DMSArray,
+                                GlType::kISamplerBuffer, GlType::kISampler2DRect};
         constexpr GlType u[] = {GlType::kUSampler1D, GlType::kUSampler2D, GlType::kUSampler3D, GlType::kUSamplerCube,
-                                GlType::kUSampler1DArray, GlType::kUSampler2DArray, GlType::kUSampler2DMS, GlType::kUSampler2DMSArray};
+                                GlType::kUSampler1DArray, GlType::kUSampler2DArray, GlType::kUSampler2DMS, GlType::kUSampler2DMSArray,
+                                GlType::kUSamplerBuffer, GlType::kUSampler2DRect};
         const uint32_t s = static_cast<uint32_t>(t.samp);
         const uint32_t k = t.samp == Samp::k1DArray ? 4 : t.samp == Samp::k2DArray ? 5 : t.samp == Samp::k2DMS ? 6
-                           : t.samp == Samp::k2DMSArray ? 7 : s < 4 ? s : 8;
-        return k > 7 ? GlType::kNone : t.ret == Base::kInt ? i[k] : u[k];
+                           : t.samp == Samp::k2DMSArray ? 7 : t.samp == Samp::kBuffer ? 8 : t.samp == Samp::k2DRect ? 9 : s < 4 ? s : 10;
+        return k > 9 ? GlType::kNone : t.ret == Base::kInt ? i[k] : u[k];
     }
     if (t.base == Base::kSampler) {
         constexpr GlType k[] = {GlType::kSampler1D,       GlType::kSampler2D,       GlType::kSampler3D,
@@ -316,7 +321,7 @@ GlType gl_type(const Type& t) {
                                 GlType::kSamplerCubeShadow,
                                 GlType::kSampler1DArray,  GlType::kSampler2DArray,
                                 GlType::kSampler1DArrayShadow, GlType::kSampler2DArrayShadow,
-                                GlType::kSampler2DMS,     GlType::kSampler2DMSArray};
+                                GlType::kSampler2DMS,     GlType::kSampler2DMSArray, GlType::kSamplerBuffer};
         return k[static_cast<uint8_t>(t.samp)];
     }
     if (t.cols > 1) {

@@ -1268,7 +1268,7 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
         }
         size_t k = 0;
         while (la(k).kind == T::kLowp || la(k).kind == T::kMediump || la(k).kind == T::kHighp) ++k;
-        if (la(k).kind == T::kStruct) error(la(k), "structures cannot be defined in a uniform block");
+        if (la(k).kind == T::kStruct) warn(la(k), "GLSL does not allow structure definitions in a uniform block");
         const Token mt = cur();
         bool prec = false;
         const Type base = parse_type(prec, true);

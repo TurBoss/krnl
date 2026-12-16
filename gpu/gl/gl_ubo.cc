@@ -144,7 +144,7 @@ void glGetUniformIndices(GLuint program, GLsizei count, const GLchar* const* nam
         size_t n = 0;
         while (names[i][n]) ++n;
         uint32_t u, e;
-        indices[i] = sl::find_uniform(*p, names[i], n, u, e) && !e ? u : GL_INVALID_INDEX;
+        indices[i] = sl::find_uniform(*p, names[i], n, u, e) && !e && u < p->active_uniforms ? u : GL_INVALID_INDEX;
     }
 }
 
@@ -155,7 +155,7 @@ void glGetActiveUniformsiv(GLuint program, GLsizei count, const GLuint* indices,
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (!indices || !params) return;
     for (GLsizei i = 0; i < count; ++i)
-        if (indices[i] >= p->uniforms.size()) return set_err(GL_INVALID_VALUE);
+        if (indices[i] >= p->active_uniforms) return set_err(GL_INVALID_VALUE);
     for (GLsizei i = 0; i < count; ++i) {
         const sl::Uniform& u = p->uniforms[indices[i]];
         const bool blk = u.block != sl::kNoSlot;
@@ -180,7 +180,7 @@ void glGetActiveUniformName(GLuint program, GLuint index, GLsizei bufsize, GLsiz
     if (begin_reject()) return;
     const sl::Program* p = linked(program);
     if (!p) return;
-    if (bufsize < 0 || index >= p->uniforms.size()) return set_err(GL_INVALID_VALUE);
+    if (bufsize < 0 || index >= p->active_uniforms) return set_err(GL_INVALID_VALUE);
     const sl::Uniform& u = p->uniforms[index];
     const char* nm;
     const uint32_t n = uniform_name(*p, u, nm);

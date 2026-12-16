@@ -51,6 +51,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
+    c.max_texel_buffer = kMaxTexelBuffer;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // beyond the register file the shader runs in software
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
@@ -196,6 +197,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
             }
             if (!tex_surface(d, tb.tex, s.tex[stg][u])) return no_else(d, "texture shadow");
             s.samp[stg][u] = tb.samp;
+            s.samp[stg][u].unnormalized |= sh->prog.rect_mask >> u & 1;
         }
         for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
             const P::CBuf& c = st.cb[stg][b];

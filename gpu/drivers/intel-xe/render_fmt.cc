@@ -21,7 +21,7 @@ enum : uint16_t {
     kR16G16Float = 208, kR32Sint = 214, kR32Uint = 215, kR11G11B10Float = 211, kR9G9B9E5Float = 237,
     kR32Float = 216, kR24UnormX8Typeless = 217, kR32FloatX8X24Typeless = 136,
     kR8G8B8A8Uscaled = 245, kR16G16Sscaled = 246, kB5G6R5Unorm = 256, kB5G5R5A1Unorm = 258, kB4G4R4A4Unorm = 260,
-    kR8G8Unorm = 262, kR8G8Snorm = 263, kR8G8Sint = 264, kR8G8Uint = 265, kR16Unorm = 266, kR16Sint = 268,
+    kR8G8Unorm = 262, kR8G8Snorm = 263, kR8G8Sint = 264, kR8G8Uint = 265, kR16Unorm = 266, kR16Snorm = 267, kR16Sint = 268,
     kR16Uint = 269, kR16Float = 270, kR8Unorm = 320, kR8Snorm = 321, kR8Sint = 322, kR8Uint = 323,
     kBc1Unorm = 390, kBc2Unorm = 391, kBc3Unorm = 392, kBc1Srgb = 395, kBc2Srgb = 396, kBc3Srgb = 397,
     kBc4Unorm = 393, kBc4Snorm = 409, kBc5Unorm = 394, kBc5Snorm = 410, kNoFmt = 0xffff,
@@ -100,6 +100,8 @@ constexpr FmtMap kMap[] = {
     {kBc4Snorm, kNoFmt, false, true},                       // kBc4Snorm
     {kBc5Unorm, kNoFmt, false, true},                       // kBc5Unorm
     {kBc5Snorm, kNoFmt, false, true},                       // kBc5Snorm
+    {kR16Unorm, kR16Unorm, true, true},                     // kR16Unorm
+    {kR16Snorm, kR16Snorm, true, true},                     // kR16Snorm
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 

@@ -58,7 +58,7 @@ struct HwSurf {
     uint32_t lod = 0, layer = 0;         // render target level, first array layer
     uint32_t samples = 1;
     bool interleaved = false; // MSFMT_DEPTH_STENCIL
-    uint64_t bytes = 0;                  // extent in memory of multisampled surfaces
+    uint64_t bytes = 0;                  // extent in memory of multisampled and buffer surfaces
     bool tiled_y = false, integer = false, local = false;
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
 };
@@ -216,6 +216,7 @@ bool scratch_ready(Device& d, const DrawSetup& s);
 // Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4
 // (first: the batch is empty).
 bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first = true);
+inline constexpr uint32_t kMaxTexelBuffer = 1u << 27; // elements, 10 + 14 + 7 bits of depth, height and width
 inline constexpr uint32_t kSurftype1D = 0, kSurftype2D = 1, kSurftype3D = 2, kSurftypeCube = 3, kSurftypeBuffer = 4,
                           kSurftypeNull = 7;
 inline constexpr float kMinPointSize = 1.0f, kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;

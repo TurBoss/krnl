@@ -28,7 +28,7 @@ namespace {
 void tex_image_ms(uint32_t k, bool proxy, GLsizei samples, GLenum ifmt, GLsizei w, GLsizei h, GLsizei d, GLboolean fixed,
                   bool storage) {
     GlContext& g = ctx();
-    if (k < kTgt2DMS || k >= kTgtCount || !tex_ms_ok()) return set_err(GL_INVALID_ENUM);
+    if (!tgt_ms(k) || !tex_ms_ok()) return set_err(GL_INVALID_ENUM);
     const GLenum base = fb_base_format(ifmt);
     if (base == GL_NONE || base == GL_STENCIL_INDEX || (storage && base == ifmt)) return set_err(GL_INVALID_ENUM);
     const GLsizei least = storage ? 1 : 0;

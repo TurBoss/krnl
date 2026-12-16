@@ -505,25 +505,14 @@ void Isel::tex(const S::Inst& x) {
             ref = t;
         }
     }
-    Opnd size[4], texel[2]; // level 0 size and, for rectangles, its inverse
-    if (rect || (cube && op == S::Op::kTxd)) {
+    if (rect) p.rect_mask |= 1u << x.unit;
+    Opnd size[4]; // of level 0
+    if (cube && op == S::Op::kTxd) {
         Vec<Opnd> lod;
         lod.push(imm(0, Type::kUD));
         sm.op = Sample::kResinfo;
-        sample(sm, lod, size, cube ? 1 : 3, false);
+        sample(sm, lod, size, 1, false);
     }
-    if (rect) { // unnormalized coordinates
-        for (uint32_t c = 0; c < 2; ++c) {
-            const Opnd sz = vtmp(Type::kF), r = vtmp(Type::kF), t = vtmp(Type::kF);
-            emit(Op::kMov, sz, typed(size[c], Type::kD));
-            math(kMathInv, r, sz);
-            // two steps up make good for the inverse and the product rounding down: an integer coordinate is the texel's edge
-            emit(Op::kAdd, typed(r, Type::kUD), typed(r, Type::kUD), imm(2, Type::kUD));
-            emit(Op::kMul, t, coord[c], r);
-            coord[c] = t, texel[c] = r;
-        }
-    }
-
     if (cube && !txs && op != S::Op::kTxd) cube_coord(coord); // gradients belong to the given coordinate
 
     // all operands first: fetching one may need a message of its own
@@ -567,15 +556,8 @@ void Isel::tex(const S::Inst& x) {
         if (sh.shadow) put(ref);
         for (uint32_t c = 0; c < sh.coords; ++c) {
             put(coord[c]);
-            for (uint32_t k = 1; k <= 2 && c < sh.grads; ++k) {
-                Opnd g = fetch(x.src[k], c, Type::kF, true);
-                if (rect) {
-                    const Opnd t = vtmp(Type::kF);
-                    emit(Op::kMul, t, texel[c], g);
-                    g = t;
-                }
-                put(g);
-            }
+            for (uint32_t k = 1; k <= 2 && c < sh.grads; ++k)
+                put(fetch(x.src[k], c, Type::kF, true));
         }
     } else {
         Opnd lod;

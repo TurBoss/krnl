@@ -75,6 +75,7 @@ struct Linker {
     void flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* slot, uint32_t samp, uint32_t n, bool top);
     void defaults(const UniSym& u);
     void uniform_blocks();
+    void list_active();
     void block_uniforms(const Shader& sh, const Type& t, Str& name, uint32_t off, bool rowm, uint32_t block, uint8_t stages);
     void varyings();
     uint32_t pack_varyings(uint32_t first);
@@ -295,7 +296,8 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
         un.rows = un.cols = 1;
         for (uint32_t i = 0; i < cnt; ++i)
             if (samp + i < p.samplers.size())
-                p.samplers[samp + i] = {static_cast<uint32_t>(p.uniforms.size()), i, samp_target(e.samp), u.stages, samp_ret(e.ret)};
+                p.samplers[samp + i] = {static_cast<uint32_t>(p.uniforms.size()), i, samp_target(e.samp), u.stages, samp_ret(e.ret),
+                                        e.samp == Samp::kBuffer};
     } else {
         for (int s = 0; s < 2; ++s)
             if (slot[s] != kNone) un.offset[s] = slot[s] * 4 + (top ? u.comp[s] : 0u);
@@ -402,6 +404,21 @@ void Linker::uniform_blocks() {
         if (next[s] - 1 > sh.opt.max_stage_blocks) error("too many uniform blocks in the ", s ? "fragment" : "vertex", " shader");
     }
     if (total > vs.opt.max_combined_blocks) error("too many uniform blocks in the program");
+}
+
+// Uniforms read only by the stand-ins for fixed-function stages follow the ones applications see
+void Linker::list_active() {
+    const uint32_t own = (vs.flags & kShFixedFunction ? 0u : 1u) | (fs.flags & kShFixedFunction ? 0u : 2u);
+    Vec<Uniform> all;
+    Vec<uint32_t> at;
+    if (!all.copy_from(p.uniforms) || !at.resize(all.size())) return error("out of memory");
+    uint32_t n = 0;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (uint32_t i = 0; i < all.size(); ++i)
+            if ((all[i].stages & own) ? !pass : pass) p.uniforms[at[i] = n++] = all[i];
+        if (!pass) p.active_uniforms = n;
+    }
+    for (SamplerUnit& s : p.samplers) s.uniform = at[s.uniform];
 }
 
 // Packs the components of all varyings with the same interpolation side by side; returns the slots after them
@@ -757,6 +774,7 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     uniform_blocks();
     if (!ok) return false;
     layout_uniforms();
+    list_active();
     io_sizes(0), io_sizes(1);
     varyings();
     capture_decls(cap);
@@ -784,11 +802,11 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
         m->inputs.reset(), m->outputs.reset(), m->cbufs.reset(), m->samplers.reset(), m->arrays.reset();
         m->imm.reset(), m->code.reset();
     }
-    out.ok = false, out.varying_vec4s = out.color_outputs = out.flags = 0;
+    out.ok = false, out.active_uniforms = out.varying_vec4s = out.color_outputs = out.flags = 0;
     out.int_outputs = out.clip_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
     out.frag_outputs.reset(), out.captured.reset(), out.capture_decls.reset(), out.capture_separate = false;
     for (uint16_t& s : out.capture_stride) s = 0;
-    out.strings.reset(), out.uniforms.reset(), out.samplers.reset(), out.attribs.reset();
+    out.strings.reset(), out.uniforms.reset(), out.blocks.reset(), out.samplers.reset(), out.attribs.reset();
     for (int s = 0; s < 2; ++s) {
         out.uniform_vec4s[s] = 0, out.spare[s] = out.sampler_lod[s] = kNoSlot;
         out.defaults[s].reset();

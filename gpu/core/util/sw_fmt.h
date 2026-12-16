@@ -384,6 +384,8 @@ template <PipeFmt F> constexpr bool px_int() { return requires { Px<F>::kInt; };
 template <> struct Px<PipeFmt::kR8Snorm> : PxNorm<1, 1, true> {};
 template <> struct Px<PipeFmt::kR8G8Snorm> : PxNorm<2, 1, true> {};
 template <> struct Px<PipeFmt::kR8G8B8A8Snorm> : PxNorm<4, 1, true> {};
+template <> struct Px<PipeFmt::kR16Unorm> : PxNorm<1, 2, false> {};
+template <> struct Px<PipeFmt::kR16Snorm> : PxNorm<1, 2, true> {};
 template <> struct Px<PipeFmt::kR16G16Unorm> : PxNorm<2, 2, false> {};
 template <> struct Px<PipeFmt::kR16G16B16A16Unorm> : PxNorm<4, 2, false> {};
 template <> struct Px<PipeFmt::kR16G16Snorm> : PxNorm<2, 2, true> {};
@@ -460,7 +462,7 @@ template <> struct Px<PipeFmt::kR10G10B10A2Uint> {
     X(kR16G16Snorm) X(kR16G16B16A16Snorm) X(kR8Uint) X(kR8Sint) X(kR8G8Uint) X(kR8G8Sint) X(kR8G8B8A8Uint)           \
     X(kR8G8B8A8Sint) X(kR16Uint) X(kR16Sint) X(kR16G16Uint) X(kR16G16Sint) X(kR16G16B16A16Uint) X(kR16G16B16A16Sint) \
     X(kR32Uint) X(kR32Sint) X(kR32G32Uint) X(kR32G32Sint) X(kR32G32B32A32Uint) X(kR32G32B32A32Sint) X(kR8G8B8A8Srgb)  \
-    X(kB8G8R8A8Srgb) X(kR11G11B10Float) X(kR9G9B9E5Float) X(kR10G10B10A2Uint)
+    X(kB8G8R8A8Srgb) X(kR11G11B10Float) X(kR9G9B9E5Float) X(kR10G10B10A2Uint) X(kR16Unorm) X(kR16Snorm)
 
 // Bit ranges of the R, G, B, A channels inside a pixel (width 0 = absent).
 struct ChanLayout {

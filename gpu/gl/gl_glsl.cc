@@ -101,6 +101,8 @@ struct Mirror {
 struct IdxRange {
     uint32_t buf, off, count, gen, lo, hi;
     uint8_t ib;
+    bool restart; // without the indices equal to restart_index
+    uint32_t restart_index;
 };
 
 // Recorded quads and polygons with outlined or point faces need two passes: triangles to record, then the outlines
@@ -1360,7 +1362,7 @@ bool is_bool_type(sl::GlType t) {
 bool is_sampler_type(sl::GlType t) {
     return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRectShadow) ||
            (t >= sl::GlType::kSampler1DArray && t <= sl::GlType::kSamplerCubeShadow) ||
-           (t >= sl::GlType::kISampler1D && t <= sl::GlType::kUSampler2DArray) ||
+           (t >= sl::GlType::kISampler1D && t <= sl::GlType::kUSamplerBuffer) ||
            (t >= sl::GlType::kSampler2DMS && t <= sl::GlType::kUSampler2DMSArray);
 }
 bool is_mat_type(sl::GlType t) {
@@ -1969,8 +1971,9 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     }
 }
 
-GlTexture* sampler_tex(GlContext& g, uint32_t unit, gpu::shader::TexTarget target) {
-    const uint32_t k = sampler_tgt(target);
+uint32_t sampler_tgt(const sl::SamplerUnit& su) { return su.buffer ? uint32_t{kTgtBuffer} : sampler_tgt(su.target); }
+
+GlTexture* sampler_tex(GlContext& g, uint32_t unit, uint32_t k) {
     return k < kTgtCount && unit < kMaxTexUnits ? find_tex(g, g.tex_units[unit].bound[k]) : nullptr;
 }
 
@@ -1988,7 +1991,7 @@ uint32_t absent_tex(uint32_t k, bool shadow, gpu::shader::TexRet ret) {
     r.fmt = static_cast<uint32_t>(kFmts[kind]);
     r.width = r.height = r.levels = 1u, r.depth = k == kTgtCube ? kCubeFaces : 1u;
     r.target = static_cast<uint32_t>(pipe_target(tgt_enum(k)));
-    if (k >= kTgt2DMS) r.pitch = sample_count(1u);
+    if (tgt_ms(k)) r.pitch = sample_count(1u);
     h = gem_create(r);
     return h ? h : abi::kPipeNone;
 }
@@ -2004,9 +2007,23 @@ void emit_textures(const ProgObj& p) {
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i) {
         const sl::SamplerUnit& su = p.prg.samplers[i];
-        const uint32_t unit = p.units[i], k = sampler_tgt(su.target);
+        const uint32_t unit = p.units[i];
+        uint32_t k = sampler_tgt(su);
         if (unit == kPixImageUnit) continue;
-        GlTexture* t = sampler_tex(g, unit, su.target);
+        GlTexture* t = sampler_tex(g, unit, k);
+        if (k == kTgtBuffer) {
+            TexBufferView v;
+            const uint32_t h = t && tex_buffer_view(*t, v) ? mirror(t->buffer) : 0u;
+            for (uint32_t s = 0; h && s < 2; ++s) {
+                if (!(su.stages & (1u << s))) continue;
+                uint32_t w[8];
+                hdr(w, GpuCmdOp::kPipeSetTexBuffer, 8);
+                w[1] = s, w[2] = i, w[3] = h, w[4] = static_cast<uint32_t>(v.fmt), w[5] = v.offset, w[6] = v.elements, w[7] = v.swizzle;
+                emit(kKeyTex + s * kMaxUnits + i, w, 8);
+            }
+            if (h) continue;
+            k = kTgt1D, t = nullptr;
+        }
         if (t && !glsl_tex_complete(*t, unit_sampling(g, unit, *t))) t = nullptr;
         const GlSampling* sm = t ? &unit_sampling(g, unit, *t) : nullptr;
         const bool mip = t && sm->min_filter != GL_NEAREST && sm->min_filter != GL_LINEAR;
@@ -2071,8 +2088,8 @@ void update_sampler_lod(ProgObj& p) {
     if (p.prg.sampler_lod[0] == sl::kNoSlot && p.prg.sampler_lod[1] == sl::kNoSlot) return;
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size(); ++i) {
-        GlTexture* t = sampler_tex(g, p.units[i], p.prg.samplers[i].target);
-        if (!t) continue;
+        GlTexture* t = sampler_tex(g, p.units[i], sampler_tgt(p.prg.samplers[i]));
+        if (!t || t->target == GL_TEXTURE_BUFFER) continue;
         const GlSampling& sm = unit_sampling(g, p.units[i], *t);
         const float v[3] = {sampling_lod_bias(g, p.units[i], sm), sm.min_lod, sm.max_lod};
         for (uint32_t s = 0; s < 2; ++s)
@@ -2216,7 +2233,7 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
 void refresh_textures(const ProgObj& p) {
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i)
-        if (GlTexture* t = p.units[i] == kPixImageUnit ? nullptr : sampler_tex(g, p.units[i], p.prg.samplers[i].target);
+        if (GlTexture* t = p.units[i] == kPixImageUnit ? nullptr : sampler_tex(g, p.units[i], sampler_tgt(p.prg.samplers[i]));
             t && t->pipe_stale)
             tex_pipe_refresh(*t);
 }
@@ -2570,12 +2587,12 @@ void draw_indexed(abi::PipePrim prim, uint32_t count, int32_t base_vertex, uint3
 }
 
 void draw_indexed_stream(abi::PipePrim prim, const void* idx, uint32_t count, uint32_t bytes, int32_t base_vertex,
-                         uint32_t lo, uint32_t hi) {
+                         uint32_t lo, uint32_t hi, bool restart = false) {
     GlslState* st = S();
     const uint32_t off = stream_put(idx, count * bytes); // reserved by the caller
     uint32_t w[6];
     hdr(w, GpuCmdOp::kPipeSetIndexBuffer, 6);
-    w[1] = st->stream_h, w[2] = off, w[3] = bytes, w[4] = 0, w[5] = 0;
+    w[1] = st->stream_h, w[2] = off, w[3] = bytes, w[4] = restart, w[5] = restart ? ctx().restart_index : 0u;
     emit(key_of(GpuCmdOp::kPipeSetIndexBuffer), w, 6);
     draw_indexed(prim, count, base_vertex, lo, hi);
 }
@@ -2822,8 +2839,10 @@ bool glsl_init() {
     // Every combined unit is a context texture unit (glActiveTexture, sampler uniforms)
     o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxTexUnits);
     if (caps.features & abi::kPipeFeatInteger) o.max_version = 130, o.texture_lod = true;
+    o.compat = !g.core;
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     g.glsl = st;
+    if (tex_buffer_ok()) o.max_version = 140;
     o.texture_array = max_tex_layers() != 0u;
     o.texture_ms = tex_ms_ok();
     o.max_draw_buffers = max_draw_buffers(g);
@@ -3479,7 +3498,7 @@ uint32_t arb_plain_units(const ArbProg& fp) {
     uint32_t r = 0;
     for (const gpu::shader::Sampler& sm : fp.prg.m.samplers) {
         if (sm.target != T::kShadow1D && sm.target != T::kShadow2D && sm.target != T::kShadowRect) continue;
-        const GlTexture* t = sampler_tex(ctx(), sm.unit, sm.target);
+        const GlTexture* t = sampler_tex(ctx(), sm.unit, sampler_tgt(sm.target));
         if (t && t->allocated && !depth_base(t->base_fmt)) r |= 1u << sm.unit;
     }
     return r;
@@ -3831,7 +3850,9 @@ bool idx_range_find(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, uin
     const uint32_t gen = buf_gen(buf);
     if (!gen || st->idx_ranges.empty()) return false;
     const IdxRange& r = st->idx_ranges[idx_slot(st->idx_ranges, buf, off, count, ib)];
-    if (!r.buf || r.gen != gen) return false;
+    if (!r.buf || r.gen != gen || r.restart != misc_cap_on<GL_PRIMITIVE_RESTART>() ||
+        (r.restart && r.restart_index != ctx().restart_index))
+        return false;
     lo = r.lo, hi = r.hi;
     return true;
 }
@@ -3855,7 +3876,7 @@ void idx_range_store(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, ui
     }
     IdxRange& r = t[idx_slot(t, buf, off, count, ib)];
     if (!r.buf) ++st->idx_used;
-    r = IdxRange{buf, off, count, gen, lo, hi, static_cast<uint8_t>(ib)};
+    r = IdxRange{buf, off, count, gen, lo, hi, static_cast<uint8_t>(ib), misc_cap_on<GL_PRIMITIVE_RESTART>(), ctx().restart_index};
 }
 } // namespace
 
@@ -3888,6 +3909,8 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     uint32_t cached_lo = 0, cached_hi = 0;
     const bool cached = g.bound_ibo && idx_range_find(g.bound_ibo, ibo_off, n, ib, cached_lo, cached_hi);
     // One loop per index type, without a size switch per index
+    const bool restart = misc_cap_on<GL_PRIMITIVE_RESTART>();
+    const uint32_t cut = g.restart_index;
     auto range = [&](const auto* q) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = q[i];
@@ -3899,9 +3922,10 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         lo = cached_lo, hi = cached_hi;
     } else
 #endif
-    if (ib == 1 || (reinterpret_cast<uintptr_t>(src) & (ib - 1u))) {
+    if (restart || ib == 1 || (reinterpret_cast<uintptr_t>(src) & (ib - 1u))) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = at(i);
+            if (restart && v == cut) continue;
             lo = v < lo ? v : lo, hi = v > hi ? v : hi;
         }
     } else if (ib == 2) {
@@ -3913,24 +3937,38 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     if (cached && (lo != cached_lo || hi != cached_hi)) sg_verify_failed("index range", g.bound_ibo);
 #endif
     if (g.bound_ibo && !cached) idx_range_store(g.bound_ibo, ibo_off, n, ib, lo, hi);
+    if (lo > hi) return; // only restart indices
     abi::PipePrim prim;
     if (!native_prim(mode, prim)) {
-        Vec<uint32_t> seq;
+        Vec<uint32_t> seq, all;
         if (!seq.resize(n)) return set_err(GL_OUT_OF_MEMORY);
-        for (uint32_t i = 0; i < n; ++i) seq[i] = at(i) - lo;
-        if (!build_tris(mode, seq.data(), n)) return set_err(GL_OUT_OF_MEMORY);
+        bool ok = true;
+        uint32_t k = 0;
+        for (uint32_t i = 0; i <= n; ++i) {
+            const uint32_t v = i < n ? at(i) : 0u;
+            if (i < n && !(restart && v == cut)) {
+                seq[k++] = v - lo;
+                continue;
+            }
+            if (!restart) break;
+            ok = ok && build_tris(mode, seq.data(), k) && all.append(S()->idx.data(), S()->idx.size());
+            k = 0;
+        }
+        if (restart) ok = ok && S()->idx.copy_from(all);
+        else ok = build_tris(mode, seq.data(), n);
+        if (!ok) return set_err(GL_OUT_OF_MEMORY);
         if (prepare(mode, lo, hi, idx_bytes())) draw_range(mode, n);
         return;
     }
     const bool stream_ib = !g.bound_ibo || ib == 1;
     if (!prepare(mode, lo, hi, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
-    if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi);
+    if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi, restart);
     const uint32_t h = mirror(g.bound_ibo);
     if (!h) return set_err(GL_OUT_OF_MEMORY);
     uint32_t w[7];
     hdr(w, GpuCmdOp::kPipeSetIndexBuffer, 6);
-    w[1] = h, w[2] = ibo_off, w[3] = ib, w[4] = 0, w[5] = 0;
+    w[1] = h, w[2] = ibo_off, w[3] = ib, w[4] = restart, w[5] = restart ? cut : 0u;
     emit(key_of(GpuCmdOp::kPipeSetIndexBuffer), w, 6);
     draw_indexed(prim, n, base, lo, hi);
 }
@@ -4182,6 +4220,12 @@ void glsl_vertex_attrib(GLuint index) {
         fb_vertex(v[0], v[1], v[2], v[3]);
     else if (index == 0 && g.in_begin && (glsl_active() || arb_active()))
         glsl_imm_vertex(v[0], v[1], v[2], v[3]);
+    else if (index == 0 && g.in_begin) { // the same as glVertex, which a list being compiled already has
+        const uint32_t rec = g.rec_list_id;
+        g.rec_list_id = 0u;
+        glVertex4f(v[0], v[1], v[2], v[3]);
+        g.rec_list_id = rec;
+    }
 }
 
 namespace {
@@ -4743,7 +4787,10 @@ void glsl_buffer_changed(uint32_t id) {
     GlslState* st = S();
     if (!st || !id || (st->mirrors.size() < id && !st->mirrors.resize(id))) return;
     Mirror& m = st->mirrors[id - 1u];
-    if (ctx().imm_pending && ubo_is_bound(id)) glsl_imm_flush(); // collected vertices read the old contents
+    const GlBuffer* b = find_buf(ctx(), id);
+    const bool texels = b && b->texels;
+    if (ctx().imm_pending && (texels || ubo_is_bound(id))) glsl_imm_flush(); // collected vertices read the old contents
+    if (texels) state_changed(kSgTex); // the copy may move
     m.dirty = true, m.gpu = false, m.gen = ++st->buf_seq;
 }
 
@@ -5253,10 +5300,11 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
     case GL_VALIDATE_STATUS: *params = p->validated; break;
     case GL_INFO_LOG_LENGTH: *params = log_len(p->log); break;
     case GL_ATTACHED_SHADERS: *params = static_cast<GLint>(p->attached.size()); break;
-    case GL_ACTIVE_UNIFORMS: *params = p->linked ? static_cast<GLint>(g.uniforms.size()) : 0; break;
+    case GL_ACTIVE_UNIFORMS: *params = p->linked ? static_cast<GLint>(g.active_uniforms) : 0; break;
     case GL_ACTIVE_ATTRIBUTES: *params = p->linked ? static_cast<GLint>(g.attribs.size()) : 0; break;
     case GL_ACTIVE_UNIFORM_MAX_LENGTH:
-        for (const sl::Uniform& u : g.uniforms) {
+        for (uint32_t i = 0; i < g.active_uniforms; ++i) {
+            const sl::Uniform& u = g.uniforms[i];
             const GLint n = static_cast<GLint>(cstr_len(g.str(u.name)) + (u.is_array ? 4u : 1u));
             maxlen = n > maxlen ? n : maxlen;
         }
@@ -5413,7 +5461,7 @@ void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* len
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
-    if (!p->linked || index >= p->prg.uniforms.size() || bufsize < 0) return set_err(GL_INVALID_VALUE);
+    if (!p->linked || index >= p->prg.active_uniforms || bufsize < 0) return set_err(GL_INVALID_VALUE);
     const sl::Uniform& u = p->prg.uniforms[index];
     const char* nm = p->prg.str(u.name);
     Vec<char> full;

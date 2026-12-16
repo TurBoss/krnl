@@ -153,7 +153,8 @@ constexpr uint16_t sb(Samp s) { return static_cast<uint16_t>(1u << static_cast<u
 constexpr uint16_t s1 = sb(Samp::k1D), s2 = sb(Samp::k2D), s3 = sb(Samp::k3D), sC = sb(Samp::kCube), s1S = sb(Samp::k1DShadow),
                    s2S = sb(Samp::k2DShadow), sR = sb(Samp::k2DRect), sRS = sb(Samp::k2DRectShadow), sCS = sb(Samp::kCubeShadow),
                    s1A = sb(Samp::k1DArray), s2A = sb(Samp::k2DArray), sRect = sR | sRS, s1AS = sb(Samp::k1DArrayShadow),
-                   s2AS = sb(Samp::k2DArrayShadow), sMs = sb(Samp::k2DMS) | sb(Samp::k2DMSArray);
+                   s2AS = sb(Samp::k2DArrayShadow), sMs = sb(Samp::k2DMS) | sb(Samp::k2DMSArray),
+                   sBuf = sb(Samp::kBuffer);
 constexpr uint16_t sPlain = s1 | s2 | s3, sArr = s1A | s2A, sProj = sPlain | s1S | s2S,
                    sProjR = sProj | sRect;
 constexpr TexFn kTexFns[] = {
@@ -226,9 +227,9 @@ struct TexelFn {
     uint16_t samps;
 };
 constexpr TexelFn kTexelFns[] = {
-    {"texelFetch", In::kTexelFetch, sPlain | sArr | sMs | sR},
+    {"texelFetch", In::kTexelFetch, sPlain | sArr | sMs | sR | sBuf},
     {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr | sR},
-    {"textureSize", In::kTexSize, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect},
+    {"textureSize", In::kTexSize, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect | sBuf},
 };
 
 bool uses_n(P p) { return p == pG || p == pGO || p == pGB || p == pGI || p == pGU || p == pVN || p == pIN || p == pUN || p == pBN; }
@@ -314,7 +315,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         uint32_t np = 0;
         out.params[np++] = args[0];
         if (f.in != In::kTexSize) out.params[np++] = mk(Base::kInt, nc);
-        const bool levels = !ms && !(sRect & sb(sk));
+        const bool levels = !ms && !((sRect | sBuf) & sb(sk));
         if (levels || (ms && f.in != In::kTexSize)) out.params[np++] = mk(Base::kInt); // level of detail or sample
         if (f.in == In::kTexelFetchOffset) out.params[np++] = mk(Base::kInt, ss.dims);
         if (finish(f.in, f.in == In::kTexSize ? mk(Base::kInt, nc) : mk(args[0].ret, 4), np)) return 1;
@@ -430,7 +431,8 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
                             else ok = false;
                         }
                         if (!ok) continue;
-                        if (const char* u = unavailable(sh, f.flags, exts)) {
+                        const bool fixed = f.in == In::kFtransform && !sh.es && !sh.compat();
+                        if (const char* u = fixed ? "requires a compatibility context in GLSL 1.40" : unavailable(sh, f.flags, exts)) {
                             why = u;
                             continue;
                         }
@@ -487,6 +489,10 @@ Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly
     return Bi::kState;
 }
 
+namespace {
+void prelude_fixed(Str& s);
+}
+
 void prelude_text(const Shader& sh, Str& s) {
     const Options& o = sh.opt;
     const bool vs = sh.stage == Stage::kVertex;
@@ -507,10 +513,12 @@ void prelude_text(const Shader& sh, Str& s) {
                  "mediump vec4 gl_FragData[gl_MaxDrawBuffers];\nmediump vec2 gl_PointCoord;\n";
         return;
     }
-    line(s, "const int gl_MaxLights = ", o.max_lights);
-    line(s, "const int gl_MaxClipPlanes = ", o.max_clip_planes);
-    line(s, "const int gl_MaxTextureUnits = ", o.max_texture_units);
-    line(s, "const int gl_MaxTextureCoords = ", o.max_texture_coords);
+    if (sh.compat()) {
+        line(s, "const int gl_MaxLights = ", o.max_lights);
+        line(s, "const int gl_MaxClipPlanes = ", o.max_clip_planes);
+        line(s, "const int gl_MaxTextureUnits = ", o.max_texture_units);
+        line(s, "const int gl_MaxTextureCoords = ", o.max_texture_coords);
+    }
     line(s, "const int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
     line(s, "const int gl_MaxVertexUniformComponents = ", stage_uniform_components(o));
     line(s, "const int gl_MaxVaryingFloats = ", o.max_varying_vec4s * 4);
@@ -519,13 +527,37 @@ void prelude_text(const Shader& sh, Str& s) {
     line(s, "const int gl_MaxTextureImageUnits = ", o.max_texture_image_units);
     line(s, "const int gl_MaxFragmentUniformComponents = ", stage_uniform_components(o));
     line(s, "const int gl_MaxDrawBuffers = ", o.max_draw_buffers);
-    const bool v13 = sh.version >= 130;
+    const bool v13 = sh.version >= 130, compat = sh.compat();
     if (v13) {
         line(s, "const int gl_MaxVaryingComponents = ", o.max_varying_vec4s * 4);
         line(s, "const int gl_MaxClipDistances = ", o.max_clip_planes);
         s << "const int gl_MinProgramTexelOffset = " << o.min_texel_offset << ";\n"
           << "const int gl_MaxProgramTexelOffset = " << o.max_texel_offset << ";\n";
     }
+    s << "struct gl_DepthRangeParameters { float near; float far; float diff; };\nuniform gl_DepthRangeParameters gl_DepthRange;\n";
+    if (compat) prelude_fixed(s);
+    if (vs) {
+        if (compat) {
+            s << "attribute vec4 gl_Vertex;\nattribute vec3 gl_Normal;\nattribute vec4 gl_Color;\n"
+                 "attribute vec4 gl_SecondaryColor;\nattribute float gl_FogCoord;\n";
+            for (uint32_t i = 0; i < 8; ++i) s << "attribute vec4 gl_MultiTexCoord" << i << ";\n";
+            s << "vec4 gl_ClipVertex;\nvarying vec4 gl_FrontColor;\nvarying vec4 gl_BackColor;\nvarying vec4 gl_FrontSecondaryColor;\n"
+                 "varying vec4 gl_BackSecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
+        }
+        s << "int gl_InstanceIDARB;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
+        if (v13) s << "int gl_VertexID;\nvarying float gl_ClipDistance[];\n";
+    } else {
+        s << "vec4 gl_FragCoord;\nbool gl_FrontFacing;\nvec4 gl_FragColor;\nvec4 gl_FragData[gl_MaxDrawBuffers];\n"
+             "float gl_FragDepth;\nvec2 gl_PointCoord;\n";
+        if (compat)
+            s << "varying vec4 gl_Color;\nvarying vec4 gl_SecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
+        if (v13) s << "varying float gl_ClipDistance[];\n";
+    }
+}
+
+namespace {
+// State of the fixed-function pipeline
+void prelude_fixed(Str& s) {
     constexpr const char* kMats[] = {"ModelView", "Projection", "ModelViewProjection"};
     constexpr const char* kVariants[] = {"", "Inverse", "Transpose", "InverseTranspose"};
     for (const char* v : kVariants) {
@@ -533,8 +565,6 @@ void prelude_text(const Shader& sh, Str& s) {
         s << "uniform mat4 gl_TextureMatrix" << v << "[gl_MaxTextureCoords];\n";
     }
     s << "uniform mat3 gl_NormalMatrix;\nuniform float gl_NormalScale;\n"
-         "struct gl_DepthRangeParameters { float near; float far; float diff; };\n"
-         "uniform gl_DepthRangeParameters gl_DepthRange;\n"
          "uniform vec4 gl_ClipPlane[gl_MaxClipPlanes];\n"
          "struct gl_PointParameters { float size; float sizeMin; float sizeMax; float fadeThresholdSize;\n"
          "  float distanceConstantAttenuation; float distanceLinearAttenuation; float distanceQuadraticAttenuation; };\n"
@@ -560,20 +590,7 @@ void prelude_text(const Shader& sh, Str& s) {
         for (const char* c : kCoords) s << "uniform vec4 gl_" << pl << "Plane" << c << "[gl_MaxTextureCoords];\n";
     s << "struct gl_FogParameters { vec4 color; float density; float start; float end; float scale; };\n"
          "uniform gl_FogParameters gl_Fog;\n";
-    if (vs) {
-        s << "attribute vec4 gl_Vertex;\nattribute vec3 gl_Normal;\nattribute vec4 gl_Color;\n"
-             "attribute vec4 gl_SecondaryColor;\nattribute float gl_FogCoord;\n";
-        for (uint32_t i = 0; i < 8; ++i) s << "attribute vec4 gl_MultiTexCoord" << i << ";\n";
-        s << "int gl_InstanceIDARB;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\nvec4 gl_ClipVertex;\n"
-             "varying vec4 gl_FrontColor;\nvarying vec4 gl_BackColor;\nvarying vec4 gl_FrontSecondaryColor;\n"
-             "varying vec4 gl_BackSecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
-        if (v13) s << "int gl_VertexID;\nvarying float gl_ClipDistance[];\n";
-    } else {
-        s << "vec4 gl_FragCoord;\nbool gl_FrontFacing;\nvec4 gl_FragColor;\nvec4 gl_FragData[gl_MaxDrawBuffers];\n"
-             "float gl_FragDepth;\nvec2 gl_PointCoord;\nvarying vec4 gl_Color;\nvarying vec4 gl_SecondaryColor;\n"
-             "varying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
-        if (v13) s << "varying float gl_ClipDistance[];\n";
-    }
 }
+} // namespace
 
 } // namespace gpu::shader::glsl

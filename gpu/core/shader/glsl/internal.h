@@ -13,7 +13,7 @@ constexpr uint32_t kNone = 0xffffffffu;
 enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kStruct };
 enum class Samp : uint8_t {
     k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow, kCubeShadow,
-    k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray,
+    k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray, kBuffer,
 };
 
 struct Type {
@@ -287,7 +287,7 @@ struct TypeKw {
     Type type;
     uint8_t avail; // kAv* below
 };
-constexpr uint8_t kAvDesktop = 1, kAvEs = 2, kAv120 = 4, kAv130 = 8;
+constexpr uint8_t kAvDesktop = 1, kAvEs = 2, kAv120 = 4, kAv130 = 8, kAv140 = 16;
 extern const TypeKw kTypeKws[];
 extern const uint32_t kNumTypeKws;
 
@@ -297,7 +297,7 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
-                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kNumExt = 10;
+                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kNumExt = 11;
 
 // Built-in functions
 enum class In : uint8_t {
