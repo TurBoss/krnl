@@ -147,7 +147,7 @@ struct Program {
     uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, 0 without
     uint32_t gs_vertices = 0;     // vertices written when gs_fixed, the most otherwise
     bool gs_fixed = false;        // the vertex count is known: not in the URB entry, where it never is on Gfx7.5
-    bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch, SINGLE otherwise
+    bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch; otherwise DUAL_INSTANCE with invocations, SINGLE without
     bool gs_prim_id = false, layer = false; // reads the primitive id; writes the layer
     // FS
     gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
