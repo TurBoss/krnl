@@ -207,7 +207,7 @@ private:
     }
 
     bool announce() {
-        for (int attempt = 0; attempt < 100; ++attempt) {
+        for (int attempt = 0; attempt < 400; ++attempt) {
             clone_fd_ = open("/net/tcp/clone", abi::kOpenRead);
             if (clone_fd_ >= 0) break;
             sleep_ms(50u);
@@ -243,8 +243,8 @@ private:
         if (!s || !sessions_.push(s)) {
             log("[rshd] out of resources, connection refused\n");
             gpu::destroy(s);
-            if (fd >= 0) usr::close(ring_, fd);
             (void)ctl(cid, "close", 5);
+            if (fd >= 0) usr::close(ring_, fd);
             return true;
         }
         s->conn = cid;
@@ -575,10 +575,10 @@ private:
 
     void close_conn(Session& s) {
         if (s.data_fd < 0) return;
-        // Drop the data fd before "close" so a reused conn slot never sees a stale kClose.
+        // The open data file keeps the conn slot from being reused before "close" reaches it.
+        (void)ctl(s.conn, "close", 5);
         usr::close(ring_, s.data_fd);
         s.data_fd = -1;
-        (void)ctl(s.conn, "close", 5);
     }
 
     void pty_ctl(const Session& s, const char* cmd) {
