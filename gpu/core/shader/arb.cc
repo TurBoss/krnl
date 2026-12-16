@@ -1054,6 +1054,8 @@ struct Parser {
             m.emit(Op::kMax, rdst(f, 8), a[0], msrc(m.imm_f(-128.0f, -128.0f, -128.0f, -128.0f)));
             m.emit(Op::kMin, rdst(f, 8), rsrc(f), msrc(m.imm_f(128.0f, 128.0f, 128.0f, 128.0f)));
             m.emit(Op::kPow, rdst(f, 4), rsrc(f, swz_rep(1)), rsrc(f, swz_rep(3)));
+            m.emit(Op::kSeq, rdst(scratch[0], 2), rsrc(f, swz_rep(3)), zero); // 0^0 is 1
+            m.emit(Op::kSel, rdst(f, 4), rsrc(scratch[0], swz_rep(1)), one, rsrc(f, swz_rep(2)));
             m.emit(Op::kSgt, rdst(scratch[0], 1), a[0], zero);
             m.emit(Op::kMov, rdst(t, 9), one);
             m.emit(Op::kMov, rdst(t, 2), rsrc(f, kSwzX));
