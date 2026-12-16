@@ -59,6 +59,7 @@ struct FormatInfo {
     uint8_t aspects = 0;
     uint8_t swz[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA}; // view of the storage channels
     bool texture = false, render = false, vertex = false, filter = false, blend = false;
+    bool soft = false; // beyond the common hardware formats: needs a software pipe or software fallback
 };
 const FormatInfo& format_info(VkFormat f);
 VkFormatProperties format_props(const Conn& c, VkFormat f);

@@ -287,11 +287,12 @@ VkPipeline make_pipeline(const PipeDesc& d) {
 }
 
 // Render pass with `ncolor` color attachments (cleared, then TRANSFER_SRC) and an optional depth attachment.
-VkRenderPass make_pass(uint32_t ncolor, VkFormat depth, VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_CLEAR) {
+VkRenderPass make_pass(uint32_t ncolor, VkFormat depth, VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VkFormat cfmt = kColorFmt) {
     VkAttachmentDescription att[3]{};
     VkAttachmentReference cref[2]{}, zref{};
     for (uint32_t i = 0; i < ncolor; ++i) {
-        att[i].format = kColorFmt, att[i].samples = VK_SAMPLE_COUNT_1_BIT, att[i].loadOp = load;
+        att[i].format = cfmt, att[i].samples = VK_SAMPLE_COUNT_1_BIT, att[i].loadOp = load;
         att[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE, att[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         att[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         att[i].initialLayout = load == VK_ATTACHMENT_LOAD_OP_LOAD ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -358,7 +359,7 @@ void quad(Vtx* v, float x0, float y0, float x1, float y1, float r, float g, floa
 
 // Shared objects of the drawing tests
 struct Common {
-    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs;
+    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs, uint_fs;
     VkPipelineLayout push_layout;
     Buf vb; // up to 64 quads
 };
@@ -1055,6 +1056,142 @@ void test_image_views() {
     free_image(arr);
 }
 
+// 1x1 texture of `fmt` holding `bytes`, ready for sampling.
+Img make_texel(VkFormat fmt, const void* bytes, uint32_t n) {
+    Img t = make_image(fmt, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    Buf st = make_buffer(16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    memcpy(st.map, bytes, n);
+    begin();
+    barrier(t, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {1, 1, 1};
+    vkCmdCopyBufferToImage(C.cmd, st.buf, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    barrier(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    submit();
+    free_buffer(st);
+    return t;
+}
+
+bool format_has(VkFormat f, VkFormatFeatureFlags want) {
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(C.phys, f, &fp);
+    return (fp.optimalTilingFeatures & want) == want;
+}
+
+// Integer, snorm and sRGB formats: sampling, rendering and clears.
+void test_formats() {
+    g_test = "formats";
+    const VkFormatFeatureFlags kSample = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, kRender = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    const VkFormat need[4] = {VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UINT};
+    for (VkFormat f : need)
+        if (!check(format_has(f, kSample | kRender | VK_FORMAT_FEATURE_TRANSFER_DST_BIT), "mandatory format features")) return;
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST, sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler smp = VK_NULL_HANDLE;
+    vkCreateSampler(C.dev, &sci, nullptr, &smp);
+    const VkDescriptorSetLayoutBinding lb{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &smp};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 1, lci.pBindings = &lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 4, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+
+    const uint32_t u32 = 0xfffffff0u;
+    const uint8_t sn[4] = {0x7f, 0x81, 0x40, 0x80}, sr[4] = {188, 188, 188, 255};
+    Img tex[3] = {make_texel(VK_FORMAT_R32_UINT, &u32, 4), make_texel(VK_FORMAT_R8G8B8A8_SNORM, sn, 4),
+                  make_texel(VK_FORMAT_R8G8B8A8_SRGB, sr, 4)};
+    // pass: texture, fragment shader, target format, clear value
+    struct Pass {
+        int tex;
+        VkShaderModule fs;
+        VkFormat rt;
+        VkClearValue clear;
+        const char* what;
+    };
+    Pass passes[4]{};
+    passes[0] = {0, G.uint_fs, VK_FORMAT_R32_UINT, {}, "R32_UINT sample, render and clear"};
+    passes[0].clear.color.uint32[0] = 0x7f800001u; // a signalling NaN pattern stays exact
+    passes[1] = {1, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "R8G8B8A8_SNORM sampling"};
+    passes[2] = {2, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "R8G8B8A8_SRGB sampling"};
+    passes[3] = {2, G.tex_fs, VK_FORMAT_R8G8B8A8_SRGB, clear_color(0, 0, 0, 0), "R8G8B8A8_SRGB render target"};
+    // left half covered by the draw, right half keeps the clear
+    const float pos[12] = {-1, -1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 1};
+    for (const Pass& p : passes) {
+        g_test = p.what;
+        VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        vkAllocateDescriptorSets(C.dev, &sai, &set);
+        const VkDescriptorImageInfo ii{VK_NULL_HANDLE, tex[p.tex].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set, w.dstBinding = 1, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+        Img rt = make_image(p.rt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR, p.rt);
+        VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+        PipeDesc pd;
+        pd.vs = G.tex_vs, pd.fs = p.fs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
+        VkPipeline pipe = make_pipeline(pd);
+        memcpy(G.vb.map, pos, sizeof(pos));
+        begin();
+        begin_pass(rp, fb, &p.clear, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        bind_vb();
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        if (p.rt == VK_FORMAT_R32_UINT) {
+            uint32_t a, b;
+            memcpy(&a, &px[4 * W + 4], 4), memcpy(&b, &px[4 * W + 28], 4);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "drawn %08x expected fffffff1, cleared %08x expected 7f800001", a, b);
+            check(a == 0xfffffff1u && b == 0x7f800001u, msg);
+        } else if (p.tex == 1) {
+            expect_px(px, W, 4, 4, {255, 0, 128, 0});
+        } else if (p.rt == kColorFmt) {
+            expect_px(px, W, 4, 4, {128, 128, 128, 255}, 1); // sRGB 188 decodes to 0.503
+        } else {
+            expect_px(px, W, 4, 4, {188, 188, 188, 255}, 1); // and encodes back
+        }
+        vkDestroyPipeline(C.dev, pipe, nullptr);
+        vkDestroyFramebuffer(C.dev, fb, nullptr);
+        vkDestroyRenderPass(C.dev, rp, nullptr);
+        free_image(rt);
+    }
+    // integer image clears keep their values
+    g_test = "R8G8B8A8_UINT image clear";
+    Img ui = make_image(VK_FORMAT_R8G8B8A8_UINT, W, H, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkClearColorValue cv{};
+    cv.uint32[0] = 1, cv.uint32[1] = 2, cv.uint32[2] = 3, cv.uint32[3] = 250;
+    const VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    begin();
+    barrier(ui, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdClearColorImage(C.cmd, ui.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &r);
+    submit();
+    Rgba px[W * H];
+    readback(ui, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, px);
+    expect_px(px, W, 9, 7, {1, 2, 3, 250}, 0);
+    free_image(ui);
+    for (Img& t : tex) free_image(t);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    vkDestroySampler(C.dev, smp, nullptr);
+}
+
 void test_blit() {
     g_test = "blit";
     Img tex = make_checker();
@@ -1540,7 +1677,7 @@ bool init() {
     G.color_vs = MODULE(kSpv_color_vert), G.color_fs = MODULE(kSpv_color_frag), G.ubo_fs = MODULE(kSpv_ubo_frag);
     G.tex_vs = MODULE(kSpv_tex_vert), G.tex_fs = MODULE(kSpv_tex_frag), G.sep_fs = MODULE(kSpv_separate_frag);
     G.mrt_fs = MODULE(kSpv_mrt_frag), G.spec_fs = MODULE(kSpv_spec_frag);
-    G.arr_fs = MODULE(kSpv_arr_frag), G.unorm_fs = MODULE(kSpv_unorm_frag);
+    G.arr_fs = MODULE(kSpv_arr_frag), G.unorm_fs = MODULE(kSpv_unorm_frag), G.uint_fs = MODULE(kSpv_uint_frag);
     const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushBlock)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
@@ -1552,8 +1689,8 @@ bool init() {
 void shutdown() {
     free_buffer(G.vb);
     vkDestroyPipelineLayout(C.dev, G.push_layout, nullptr);
-    const VkShaderModule mods[10] = {G.color_vs, G.color_fs, G.ubo_fs,  G.tex_vs, G.tex_fs,
-                                     G.sep_fs,   G.mrt_fs,   G.spec_fs, G.arr_fs, G.unorm_fs};
+    const VkShaderModule mods[11] = {G.color_vs, G.color_fs, G.ubo_fs, G.tex_vs,   G.tex_fs,  G.sep_fs,
+                                     G.mrt_fs,   G.spec_fs,  G.arr_fs, G.unorm_fs, G.uint_fs};
     for (VkShaderModule m : mods)
         vkDestroyShaderModule(C.dev, m, nullptr);
     vkDestroyFence(C.dev, C.fence, nullptr);
@@ -1584,6 +1721,7 @@ extern "C" int main() { // krnl libc entry
         test_ubo_dynamic();
         test_texture();
         test_image_views();
+        test_formats();
         test_blit();
         test_clear_attachments();
         test_indirect_indexed();

@@ -296,8 +296,8 @@ struct Exec {
 
     void clear(uint32_t mask, const VkClearValue& v) {
         const uint32_t c[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeClear, 8), mask | abi::kPipeClearNoMasks,
-                               f32_bits(v.color.float32[0]), f32_bits(v.color.float32[1]), f32_bits(v.color.float32[2]),
-                               f32_bits(v.color.float32[3]), f32_bits(v.depthStencil.depth), v.depthStencil.stencil & 0xffu};
+                               v.color.uint32[0], v.color.uint32[1], v.color.uint32[2],
+                               v.color.uint32[3], f32_bits(v.depthStencil.depth), v.depthStencil.stencil & 0xffu};
         emit(c);
     }
 
