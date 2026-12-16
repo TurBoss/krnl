@@ -11,7 +11,8 @@
 
 namespace fb::nvt {
 
-inline constexpr uint32_t k3d = 3, k2d = 4, kM2mf = 5; // Mesa SUBC_3D, SUBC_2D, SUBC_M2MF
+inline constexpr uint32_t k3d = 3, k2d = 4, kM2mf = 5, kCp = 6; // Mesa SUBC_3D, SUBC_2D, SUBC_M2MF, SUBC_CP
+inline constexpr uint32_t kCpGlobals = 16;              // COMPUTE g[] slots
 inline constexpr uint32_t kTexEntries = 2048;           // NV50_TIC/TSC_MAX_ENTRIES
 inline constexpr uint32_t kTexAccel = 1024;             // TIC/TSC [0, kTexAccel) for accel3d.cc, the rest for pipe.cc
 inline constexpr uint64_t kCodeStage = 512 * 1024;      // initial per stage code window (VP, FP), as Mesa nv50
@@ -290,6 +291,9 @@ void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 // Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
 bool tls_reserve(Device& d, uint32_t bytes);
+// compute.cc
+bool cp_init(Device& d);
+void cp_local(Pb& pb, const Accel& a);
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
 // Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).
