@@ -391,7 +391,8 @@ struct PipeCaps {
     uint32_t max_vs_insts, max_fs_insts, max_temps;
     uint32_t max_point_size, max_line_width; // f32 bits
     uint32_t samples_bits; // counter bits of PipeQueryType::kSamplesPassed, 0 when samples are not counted
-    uint32_t reserved[12];
+    uint32_t point_size_gran, line_width_gran; // antialiased size steps, f32 bits; 0 = integral sizes only
+    uint32_t reserved[10];
 };
 static_assert(sizeof(PipeCaps) == 128);
 

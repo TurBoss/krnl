@@ -1238,6 +1238,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_varyings = 15, c.max_cbuf_vec4s = kCbBytes / 16; // 64 interpolant slots less HPOS
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
+    c.point_size_gran = c.line_width_gran = fu(0.1f);
     c.samples_bits = 32; // per report; intervals sum in 64 bits
 }
 

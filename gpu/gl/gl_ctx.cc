@@ -2204,6 +2204,11 @@ int get_float_state(GLenum pname, GLfloat* p) {
                                                                         : 16.0f};
         return put(r, 2);
     }
+    case GL_POINT_SIZE_GRANULARITY: case GL_LINE_WIDTH_GRANULARITY: {
+        const uint32_t v = pname == GL_LINE_WIDTH_GRANULARITY ? g.pipe_caps.line_width_gran : g.pipe_caps.point_size_gran;
+        const float r = g.glsl && v ? __builtin_bit_cast(float, v) : 1.0f;
+        return put(&r, 1);
+    }
     case GL_POINT_SIZE_RANGE: case GL_ALIASED_POINT_SIZE_RANGE: {
         const float r[2] = {1.0f, g.glsl && g.pipe_caps.max_point_size ? __builtin_bit_cast(float, g.pipe_caps.max_point_size)
                                                                        : 64.0f};
