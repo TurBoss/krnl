@@ -182,7 +182,12 @@ bool short_sleeps() {
     return ok;
 }
 
-abi::IoRing g_ring, g_handler_ring;
+abi::IoRing g_ring;
+// Across two pages, for the path of the kernel that copies rings.
+constexpr size_t kMaxPage = 8192, kRingAt = kMaxPage - 8 * alignof(abi::IoRing);
+alignas(kMaxPage) unsigned char g_ring_pages[2 * kMaxPage];
+static_assert(sizeof(abi::IoRing) > 8 * alignof(abi::IoRing));
+abi::IoRing& handler_ring() { return *reinterpret_cast<abi::IoRing*>(g_ring_pages + kRingAt); }
 abi::OpCode g_wait_op; // kSleep or kPoll without files
 volatile unsigned g_handler_us = 0;
 
@@ -195,14 +200,14 @@ unsigned timed_sleep(abi::IoRing& ring, uint32_t ms) {
 }
 
 [[noreturn]] void sleep_in_handler(uintptr_t) {
-    g_handler_us = timed_sleep(g_handler_ring, 120);
-    for (;;) (void)usr::ring_call(g_handler_ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 1));
+    g_handler_us = timed_sleep(handler_ring(), 120);
+    for (;;) (void)usr::ring_call(handler_ring(), usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 1));
 }
 
 // Each wait has its own timeout, also after one that was given up and around a signal handler that waits.
 bool own_timeouts() {
     usr::ring_init(g_ring);
-    usr::ring_init(g_handler_ring);
+    usr::ring_init(handler_ring());
     bool ok = true;
     const auto check = [&](bool good, const char* what, unsigned us) {
         if (!good) printf("[tasktest] timeouts: %s, %s took %u us FAILED\n", g_wait_op == abi::OpCode::kPoll ? "poll" : "sleep", what, us);
@@ -228,6 +233,7 @@ bool own_timeouts() {
             kill(self, abi::kSigUsr1);
             _exit(0);
         }
+        g_handler_us = 0;
         from = now_us();
         int32_t r;
         while ((r = sleep_for(g_ring, 600)) == abi::kErrAgain) {}

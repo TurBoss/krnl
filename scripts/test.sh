@@ -572,6 +572,11 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=a
 build/test-cpu-power
 rm -f build/test-cpu-power
 
+echo "=== x86 system clock from the cycle counters (host) ==="
+g++ -std=c++20 -g -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude -pthread -o build/test-clock scripts/test-clock.cc
+build/test-clock
+rm -f build/test-clock
+
 echo "=== ACPI interpreter, events, idle states and speed control (host) ==="
 if ! command -v iasl > /dev/null; then
     echo "SKIP: iasl not installed"
