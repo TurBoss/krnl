@@ -62,6 +62,8 @@ struct Engine {
     bool   (*setup)(Device&) = nullptr; // first commands after a start and after the GT may have slept
     bool     setup_due = false;
     intel::HangWatch watch;
+    intel::ResetLog reset_log;
+    uint32_t work = 0;            // GpuWork::count
 };
 
 struct Power {
@@ -81,6 +83,8 @@ struct Display {
     uint32_t cursor = 0;                  // pool offset of the cursor image
     uint32_t hot_x = 0, hot_y = 0;
     bool     cursor_on = false;
+    bool     self_refresh = false;        // the LP watermarks are on
+    bool     underrun = false;            // the FIFO ran empty since then
 };
 
 struct Device : FbDev, intel::Io {
@@ -139,6 +143,9 @@ bool forcewake_init(Device& d);
 void gt_stop(Device& d); // after the engines: the GT sleeps until the next access
 void clocks_init(Device& d);
 void rc6_enable(Device& d, bool on);
+void clock_floor(Device& d, bool on);
+void watermarks(Device& d, bool on);
+bool underrun_seen(Device& d);
 void clock_request(Device& d, uint32_t steps);
 void power_hook(Device& d);
 
@@ -188,6 +195,7 @@ void ring_emit(Engine& e, uint32_t v);
 void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
 bool engine_wait(Engine& e, uint32_t seqno);
+uint32_t seqno_done(const Engine& e); // newest fence reached
 bool seqno_passed(const Engine& e, uint32_t seqno);
 bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: whether the fence is reached or lost
 bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it

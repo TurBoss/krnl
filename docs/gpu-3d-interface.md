@@ -92,7 +92,25 @@ amd-r300, amd-r600 and intel-i965 have programmable hardware and can get shaders
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
 
+## GPU resets
+
+A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
+
+- `DrmOp::kResetStatus` writes a `DrmResetStatus`. Its counts only grow, so a context or device keeps those of its
+  creation and compares. `DrmResp::size` of `kCsSubmit` is their sum, which needs no request of its own.
+- guilty: only this client had work in the request that hung. innocent: its work was queued behind it. unknown: several
+  clients shared the request, or the driver cannot tell. `kResetGpuDown`: the reset failed, nothing runs any more.
+- A query or fence whose work was lost has `available` = `kPipeQueryLost`, and no value.
+- libvk returns `VK_ERROR_DEVICE_LOST` from then on, until the application makes a new device. libGL goes on drawing;
+  a sync object counts as signaled, a query result is 0. There is no GL_KHR_robustness yet.
+
+Drivers take part with `FbDev::hw_work`, the request numbers of their engines, and call `FbDev::gpu_reset` after a reset
+(intel-gen6, intel-xe). `WorkLog` in `gpu/gpu-srv/work_log.h` keeps which client has work in which request. A driver
+without them returns `QueryState::kLost` for a query; its clients then see "unknown".
+
 ## Tests
+
+- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
 
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.

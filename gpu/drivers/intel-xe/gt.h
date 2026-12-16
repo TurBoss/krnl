@@ -48,6 +48,8 @@ struct Engine {
     uint32_t resets = 0;
     bool (*setup)(Device&) = nullptr; // first request of a new context
     intel::HangWatch watch{kHangUs};
+    intel::ResetLog reset_log;
+    uint32_t work = 0; // GpuWork::count
     bool pending = false, active = false, first = true, ok = false, resetting = false;
 };
 
@@ -65,6 +67,7 @@ bool request_batch(Engine& e, uint64_t va);
 bool request_flush(Engine& e);
 inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.open ? 1u : 0u); } // of the newest batch
 bool seqno_passed(Engine& e, uint32_t s);
+uint32_t seqno_done(Engine& e); // newest one seen, rarely with a read over the bus
 bool engine_wait(Engine& e, uint32_t s);
 bool engine_poll(Engine& e, uint32_t s); // engine_wait() without waiting: whether the request completed or is lost
 bool engine_idle(Engine& e);

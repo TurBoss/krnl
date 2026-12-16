@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "drivers/fb_drv.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -62,6 +64,24 @@ private:
     uint32_t at_[kPlaces] = {}, units_ = 0, still_ = 0;
     uint32_t skip_ = 0, fast_ = 0; // polls without a look at the clock, more of them while polls follow quickly
     bool armed_ = false;
+};
+
+// The request every reset of an engine found unfinished. They only grow, so the first reset after some work began
+// tells whether it was lost.
+class ResetLog {
+public:
+    uint32_t count() const { return count_; }
+    void add(uint32_t hung) {
+        if (hung_.size() == count_++) (void)hung_.push(hung);
+    }
+    // Of work that began after `since` resets and ends with request seqno; without memory for the log all counts as lost
+    bool lost(uint32_t since, uint32_t seqno) const {
+        return since < count_ && (since >= hung_.size() || static_cast<int32_t>(seqno - hung_[since]) >= 0);
+    }
+
+private:
+    gpu::Vec<uint32_t> hung_;
+    uint32_t count_ = 0;
 };
 
 } // namespace fb::intel

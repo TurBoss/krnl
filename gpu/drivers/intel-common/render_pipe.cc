@@ -715,7 +715,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
     for (HwQuery* x : q)
-        if (ok && x) x->counted = true, x->open.seqno = request_seqno(*d.rcs);
+        if (ok && x) x->counted = true;
     for (size_t k = d.r3d->stream_pos.size(); !ok && s->so_count && k-- > 0;) // nothing to append to
         if (d.r3d->stream_pos[k].pos.gtt == s->so_count) stream_forget(*d.r3d, k);
     if (ok)

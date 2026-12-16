@@ -105,12 +105,14 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     clocks_init(d);
     d.power.clock_saving = d.snb(); // not tested on Haswell yet
     rc6_enable(d, d.snb());
+    if (d.snb()) clock_floor(d, true);
     add(d, chip->name);
     add(d, " pool ");
     add(d, d.vram_bytes >> 20);
     add(d, blt_init(d) ? " MiB blt ok" : " MiB blt failed: ");
     if (!d.bcs || !d.bcs->ok) add(d, d.status);
     render_start(d);
+    work_hook(d);
     d.hw_info = d.info;
     power_hook(d);
     return dp;

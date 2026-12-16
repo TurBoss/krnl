@@ -5,6 +5,7 @@
 #pragma once
 
 #include "drivers/fb_drv.h"
+#include "gpu-srv/work_log.h"
 
 namespace gpusrv {
 
@@ -51,7 +52,7 @@ uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t 
 bool bo_driver_zs(const fb::FbDev* dev, const BoView& v);
 
 struct PipeClient;
-PipeClient* pipe_client_create();
+PipeClient* pipe_client_create(Losses* losses = nullptr); // losses: the client's, they outlive it
 // From now on the client gets PipeLevel::kFixed if that is what the hardware has (abi::kPipeCapsFixed); whether it does
 bool pipe_set_fixed(const fb::FbDev* dev, PipeClient& pc);
 bool pipe_is_fixed(const PipeClient* pc);

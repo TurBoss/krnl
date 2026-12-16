@@ -816,6 +816,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint8_t   cs[kGlCsBytes];
     size_t    cs_pos;
     uint32_t  submissions;
+    bool      gpu_idle; // the GPU completed all submissions
 
     // Batched screen-space triangles (pass 0 + multitexture pass 1 + float-native WARP)
     ScreenTri         tri_batch[kMaxBatchTris];
@@ -1058,7 +1059,7 @@ inline uint32_t query_bits(GLenum target) {
     if (target == GL_ANY_SAMPLES_PASSED) return 1u;
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
-// Result of an ended server query; kPending only without wait
+// Result of an ended server query; with wait it polls until there is one, kPending only without
 enum class QueryPoll : uint8_t { kPending, kReady, kLost };
 QueryPoll query_poll(uint32_t id, bool wait, uint64_t& v);
 void sleep_ms(uint32_t ms); // gl_drm.cc

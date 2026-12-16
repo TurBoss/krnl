@@ -33,6 +33,7 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
     GlContext& g = ctx();
     if (cs_bytes == 0u || sizeof(abi::DrmReq) + cs_bytes > g.shm_bytes) return false;
+    g.gpu_idle = false;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
     req.cs_bytes = static_cast<uint32_t>(cs_bytes);
@@ -69,7 +70,7 @@ bool shm_reserve(size_t bytes) {
 
 RectReader::RectReader(uint32_t handle, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t words)
     : handle_(handle), level_(level), x_(x), y_(y), w_(w), h_(h), words_(words) {
-    flush_cs();
+    sync_finish(); // the server would block on the GPU
     const size_t bytes = size_t{words} * 4u, want = kOff + size_t{w} * h * bytes;
     (void)shm_reserve(want < kMaxReadBytes ? want : kMaxReadBytes); // smaller tiles otherwise
     const auto cap = static_cast<uint32_t>((ctx().shm_bytes - kOff) / bytes);
@@ -80,6 +81,7 @@ bool RectReader::next(ReadTile& t) {
     GlContext& g = ctx();
     while (tile_w_ && tile_h_ && at_y_ < h_) {
         const uint32_t x = at_x_, y = at_y_;
+        sync_finish(); // commands between the tiles
         if ((at_x_ += tile_w_) >= w_) at_x_ = 0u, at_y_ += tile_h_;
         abi::DrmReq rp{};
         rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
@@ -88,7 +90,9 @@ bool RectReader::next(ReadTile& t) {
         rp.width = w_ - x < tile_w_ ? w_ - x : tile_w_, rp.height = h_ - y < tile_h_ ? h_ - y : tile_h_;
         rp.cs_shm_id = static_cast<uint32_t>(g.shm_id), rp.cs_shm_off = kOff, rp.cs_bytes = rp.width * rp.height * words_ * 4u;
         abi::DrmResp resp{};
-        if (!drm_call(rp, &resp) || !resp.width || resp.width > rp.width || resp.height > rp.height) continue;
+        const bool ok = drm_call(rp, &resp);
+        if (!ok && !resp.status) set_err(GL_OUT_OF_MEMORY); // no reply
+        if (!ok || !resp.width || resp.width > rp.width || resp.height > rp.height) continue;
         t = {x, y, resp.width, resp.height, reinterpret_cast<const uint32_t*>(g.shm_buf + kOff), words_};
         return true;
     }
@@ -127,6 +131,7 @@ uint8_t* upload_cs(size_t want, size_t& avail) {
 bool upload_submit(size_t cs_bytes) {
     GlContext& g = ctx();
     if (!cs_bytes) return true;
+    g.gpu_idle = false;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
     req.cs_bytes = static_cast<uint32_t>(cs_bytes);

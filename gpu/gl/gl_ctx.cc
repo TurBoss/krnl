@@ -5944,20 +5944,29 @@ bool glint::query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type, uint32_t fla
     return true;
 }
 
-QueryPoll glint::query_poll(uint32_t id, bool wait, uint64_t& v) {
+static QueryPoll query_read(uint32_t id, uint64_t& v) {
     constexpr uint32_t kResOff = 128u;
     GlContext& g = ctx();
     flush_cs();
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery);
-    r.handle = id, r.flags = wait ? abi::kPipeQueryWait : 0u;
+    r.handle = id;
     r.cs_shm_id = static_cast<uint32_t>(g.shm_id), r.cs_shm_off = kResOff;
     abi::DrmResp resp{};
     if (!drm_call(r, &resp)) return QueryPoll::kLost;
     const auto* p = reinterpret_cast<const uint8_t*>(g.shm_buf) + kResOff;
-    if (!abi::rd_le32(p + 4)) return QueryPoll::kPending;
+    const uint32_t state = abi::rd_le32(p + 4);
+    if (state != abi::kPipeQueryReady) return state ? QueryPoll::kLost : QueryPoll::kPending;
     v = abi::rd_le32(p + 8) | uint64_t{abi::rd_le32(p + 12)} << 32;
     return QueryPoll::kReady;
+}
+
+// Waits here and not in the server: the kernel ends a server call after 5 s, which a legal draw may exceed
+QueryPoll glint::query_poll(uint32_t id, bool wait, uint64_t& v) {
+    QueryPoll p = query_read(id, v);
+    if (!wait || p != QueryPoll::kPending) return p;
+    for (PollWait w; p == QueryPoll::kPending; p = query_read(id, v)) w.pause();
+    return p;
 }
 
 void glint::query_pause(bool pause) {
