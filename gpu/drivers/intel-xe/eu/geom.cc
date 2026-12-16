@@ -25,7 +25,7 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 // g0 header, g1 URB handles, the primitive id, a GRF of URB handles per input vertex, push constants
 const char* Isel::gs_prologue() {
-    if (!o.gs_inputs) return "geometry shader without a vertex layout";
+    if (!o.prev_vue) return "geometry shader without a vertex layout";
     const uint32_t nv = S::gs_prim_vertices(m.gs_in);
     uint32_t next = 2;
     for (size_t i = 0; i < m.inputs.size(); ++i) {
@@ -65,7 +65,7 @@ void Isel::gs_read(Opnd handle, GsVertexIn& e) {
     if (io.sem == S::Sem::kPosition) {
         slot = 1;
     } else if (io.sem != S::Sem::kPointSize) {
-        const Vec<VueSlot>& vue = *o.gs_inputs;
+        const Vec<VueSlot>& vue = *o.prev_vue;
         while (slot < vue.size() && (vue[slot].sem != io.sem || vue[slot].index != io.index)) ++slot;
         if (slot == vue.size()) return; // not written by the vertex shader
         slot += 2;

@@ -54,7 +54,7 @@ struct UrbSplit {
 };
 
 // Each stage gets its minimum and a share of the rest by what it could use (intel_get_urb_config).
-UrbSplit urb_split(uint32_t gs_rows) {
+UrbSplit urb_split(const UrbRows& rows) {
     struct Stage {
         uint32_t rows, min, max;
         uint32_t chunks(uint32_t n) const { return (n * rows * 64 + 8191) / 8192; }
@@ -64,7 +64,8 @@ UrbSplit urb_split(uint32_t gs_rows) {
             return rows < 9 ? n & ~7u : n;
         }
     };
-    const Stage vs{kUrbRows, kVsUrbMin, kVsUrbMax}, gs{gs_rows, kGsUrbMin, kGsUrbMax};
+    const uint32_t gs_rows = rows.gs;
+    const Stage vs{rows.vs, kVsUrbMin, kVsUrbMax}, gs{gs_rows, kGsUrbMin, kGsUrbMax};
     uint32_t nv = vs.chunks(vs.min), ng = gs_rows ? gs.chunks(gs.min) : 0;
     const uint32_t wv = vs.chunks(vs.max) - nv, wg = gs_rows ? gs.chunks(gs.max) - ng : 0;
     uint32_t room = (kUrbKb - 4 * kL3Banks - kPushKb) / 8 - nv - ng;
@@ -589,7 +590,7 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     return !b.oom;
 }
 
-void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Program& fs) {
+bool emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Program& fs) {
     T3DSTATE_SBE sbe;
     T3DSTATE_SBE_SWIZ sw;
     uint32_t nattr = static_cast<uint32_t>(fs.fs_inputs.size());
@@ -600,10 +601,19 @@ void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Pro
         sw.Attribute[0].ComponentOverrideZ = sw.Attribute[0].ComponentOverrideW = true;
         sw.Attribute[0].ConstantSource = SF_OUTPUT_ATTRIBUTE_DETAIL::CONST_0000;
     }
-    int32_t last = 2;
-    for (uint32_t k = 0; k < fs.fs_inputs.size() && k < 16; ++k) {
+    // The attributes are read from 32 slots at most
+    int32_t first = static_cast<int32_t>(fs.fs_first_slot);
+    if (!first) {
+        for (const eu::FsInput& in : fs.fs_inputs)
+            if (const int32_t slot = vue_slot(vs, in); slot >= 0 && (!first || slot < first)) first = slot;
+        first = first ? first & ~1 : 2;
+    }
+    int32_t last = first;
+    for (uint32_t k = 0; k < fs.fs_inputs.size(); ++k) {
         const eu::FsInput& in = fs.fs_inputs[k];
-        SF_OUTPUT_ATTRIBUTE_DETAIL& a = sw.Attribute[k];
+        if (in.hole) continue;
+        SF_OUTPUT_ATTRIBUTE_DETAIL none; // attributes without swizzle are placed where they are read
+        SF_OUTPUT_ATTRIBUTE_DETAIL& a = k < eu::kSwizAttrs ? sw.Attribute[k] : none;
         if (in.flat) sbe.ConstantInterpolationEnable |= 1u << k;
         if (in.sem == S::Sem::kPointCoord) {
             sbe.PointSpriteTextureCoordinateEnable |= 1u << k;
@@ -621,7 +631,8 @@ void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Pro
             a.ConstantSource = SF_OUTPUT_ATTRIBUTE_DETAIL::CONST_0001_FLOAT;
             continue;
         }
-        a.SourceAttribute = static_cast<uint32_t>(slot - 2);
+        a.SourceAttribute = static_cast<uint32_t>(slot - first);
+        if (k >= eu::kSwizAttrs && slot != first + static_cast<int32_t>(k)) return false;
         const bool facing = (s.rs.flags & abi::kPipeRsTwoSide) && in.sem == S::Sem::kColor &&
                             vue_slot(vs, {S::Sem::kBackColor, in.index}) == slot + 1;
         if (facing) a.SwizzleSelect = SF_OUTPUT_ATTRIBUTE_DETAIL::INPUTATTR_FACING;
@@ -630,13 +641,15 @@ void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Pro
     sbe.AttributeSwizzleEnable = true;
     sbe.NumberofSFOutputAttributes = nattr;
     sbe.ForceVertexURBEntryReadOffset = sbe.ForceVertexURBEntryReadLength = true;
-    sbe.VertexURBEntryReadOffset = 1;
-    sbe.VertexURBEntryReadLength = static_cast<uint32_t>(last - 2) / 2 + 1;
+    if (last - first >= 32) return false;
+    sbe.VertexURBEntryReadOffset = static_cast<uint32_t>(first) / 2;
+    sbe.VertexURBEntryReadLength = static_cast<uint32_t>(last - first) / 2 + 1;
     sbe.PointSpriteTextureCoordinateOrigin =
         s.rs.flags & abi::kPipeRsPointSpriteLowerLeft ? T3DSTATE_SBE::LOWERLEFT : T3DSTATE_SBE::UPPERLEFT;
     for (uint32_t& f : sbe.AttributeActiveComponentFormat) f = T3DSTATE_SBE::ACTIVE_COMPONENT_XYZW;
     put_cmd(b, sbe);
     put_cmd(b, sw);
+    return true;
 }
 
 void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
@@ -766,14 +779,16 @@ bool scratch_ready(Device& d, const DrawSetup& s) {
     return true;
 }
 
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, uint32_t gs_rows) {
+bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
     Render& r = *d.r3d;
-    if (!s.vs || !s.fs || (s.gs && (!s.gs_stage || s.gs->prog.gs_entry_rows > gs_rows))) return false;
+    if (!s.vs || !s.fs || (s.gs && (!s.gs_stage || s.gs->prog.gs_entry_rows > rows.gs)) ||
+        s.vs->prog.vue_slots > 4 * rows.vs)
+        return false;
     const eu::Program& vs = s.vs->prog;
     const eu::Program& fs = s.fs->prog;
     const eu::Program* gs = s.gs ? &s.gs->prog : nullptr;
     const eu::Program& last = gs ? *gs : vs; // feeds stream output, the clipper and the fragment shader
-    const UrbSplit urb = urb_split(gs_rows);
+    const UrbSplit urb = urb_split(rows);
     StageState st[3]; // VS, PS, GS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
@@ -888,7 +903,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, uint32_t gs_r
 
     if (!next) {
         T3DSTATE_URB_VS u;
-        u.VSNumberofURBEntries = urb.vs, u.VSURBEntryAllocationSize = kUrbRows - 1;
+        u.VSNumberofURBEntries = urb.vs, u.VSURBEntryAllocationSize = rows.vs - 1;
         u.VSURBStartingAddress = urb.vs_start;
         put_cmd(b, u);
         T3DSTATE_URB_HS h; // disabled stages start in the valid range too
@@ -898,7 +913,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, uint32_t gs_r
         ds.DSURBStartingAddress = urb.vs_start;
         put_cmd(b, ds);
         T3DSTATE_URB_GS g;
-        g.GSNumberofURBEntries = urb.gs, g.GSURBEntryAllocationSize = gs_rows ? gs_rows - 1 : 0;
+        g.GSNumberofURBEntries = urb.gs, g.GSURBEntryAllocationSize = rows.gs ? rows.gs - 1 : 0;
         g.GSURBStartingAddress = urb.gs_start;
         put_cmd(b, g);
     }
@@ -1133,7 +1148,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, uint32_t gs_r
             put_cmd(b, pc);
         }
     }
-    emit_sbe(b, s, last, fs);
+    if (!emit_sbe(b, s, last, fs)) return false;
     {
         T3DSTATE_PS x;
         x.KernelStartPointer0 = s.fs->ksp;

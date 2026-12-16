@@ -20,13 +20,14 @@ namespace fb::xe::eu {
 //  - VS: inputs are vertex elements in Program::vs_attrs order, 4 dwords each, then one element whose
 //    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
-//  - GS: compiled for the vertex shader's VUE (CgOptions::gs_inputs), which it reads through the vertex handles; writes the
+//  - GS: compiled for the vertex shader's VUE (CgOptions::prev_vue), which it reads through the vertex handles; writes the
 //    same kind of VUE per vertex, with the layer in dword 1 of the header.
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
-//    with no attributes and no push constants SBE must still declare one attribute (Mesa
+//    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
 inline constexpr uint16_t kDriverCb = 0xffff;
 inline constexpr uint32_t kSamplerStateBytes = 16;
+inline constexpr uint32_t kMaxAttrs = 32, kSwizAttrs = 16; // of a fragment shader, and those 3DSTATE_SBE_SWIZ covers
 inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
 
 struct VueSlot {
@@ -42,7 +43,7 @@ struct CgOptions {
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
     bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
-    const gpu::Vec<VueSlot>* gs_inputs = nullptr; // GS: Program::vue of the vertex shader
+    const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
 };
 
@@ -60,6 +61,7 @@ struct FsInput {
     gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
     uint8_t index = 0;
     bool flat = false;
+    bool hole = false; // attribute nothing reads
 };
 
 struct Program {
@@ -90,6 +92,7 @@ struct Program {
     bool gs_prim_id = false, layer = false; // reads the primitive id; writes the layer
     // FS
     gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
+    uint32_t fs_first_slot = 0;   // VUE slot of the first attribute read in order, 0: the swizzles reach all
     uint32_t bary_mask = 0;       // FS: barycentric modes delivered in the payload (kBary* bits)
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;

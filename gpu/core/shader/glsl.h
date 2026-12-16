@@ -45,9 +45,10 @@ namespace gpu::shader::glsl {
 constexpr uint32_t kNoSlot = 0xffffffffu;
 // Stage index of per-stage arrays and bit of stage masks: 0 vertex, 1 fragment, 2 geometry
 constexpr uint32_t kLinkStages = 3;
-// Varying vec4s that always fit the 32 IR I/O slots next to the vertex outputs not counted as varyings
+// Varying vec4s, which always fit the IR I/O slots next to the vertex outputs not counted as varyings
 // (position, point size, two clip distance vectors, front and back colours, fog coordinate)
-constexpr uint32_t kMaxVaryingVec4s = 32 - 9;
+constexpr uint32_t kMaxVaryingVec4s = 32;
+static_assert(kMaxVaryingVec4s + 9 <= kMaxIo);
 
 struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected

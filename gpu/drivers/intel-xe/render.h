@@ -179,6 +179,13 @@ struct Shadow {
     uint32_t small_reads = 0; // since the last write (colour)
 };
 
+// Entry sizes the URB is divided by, in rows of 512 bits or 4 VUE slots, the same for all draws of a batch
+struct UrbRows {
+    uint32_t vs = 8, gs = 0; // gs 0: without a geometry shader
+    bool holds(const UrbRows& r) const { return vs >= r.vs && gs >= r.gs; }
+};
+inline constexpr uint32_t kMaxVsRows = 16, kMaxGsRows = 512;
+
 // Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.
 // Small writes to memory the open draws do not touch run before them, from a batch of their own.
 struct OpenDraws {
@@ -188,7 +195,7 @@ struct OpenDraws {
     Batch writes, draws;
     bool open = false;
     uint32_t nrt = 0, samples = 1;
-    uint32_t gs_rows = 0;    // URB entry size of geometry shaders, 0: without one
+    UrbRows urb;
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;
     gpu::Vec<Range> reads;   // textures and buffers
@@ -227,10 +234,6 @@ struct Render {
     bool ok = false;
 };
 
-// URB partition: every VS entry is kUrbRows 512-bit rows (4 VUE slots each), GS entries are sized per batch.
-inline constexpr uint32_t kUrbRows = 8, kMaxVueSlots = 4 * kUrbRows;
-inline constexpr uint32_t kMaxGsRows = 512;
-
 // render.cc
 bool render_init(Device& d);
 void render_hook(Device& d);
@@ -246,8 +249,7 @@ void shader_destroy(Device& d, XeShader* s);
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept
-// gs_rows: URB entry size for this and the following draws' geometry shaders
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next = false, uint32_t gs_rows = 0);
+bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next = false, const UrbRows& rows = {});
 void emit_finish(Batch& b); // ends a batch of draws
 bool scratch_ready(Device& d, const DrawSetup& s);
 // Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4

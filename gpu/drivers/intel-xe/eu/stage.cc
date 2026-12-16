@@ -218,8 +218,9 @@ const char* Isel::prologue() {
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, push constants, setup data
     bool fragcoord = false;
     Vec<uint32_t> mode;
-    if (!mode.resize(ni)) return "out of memory";
+    if (!mode.resize(ni) || !attr_at.resize(ni)) return "out of memory";
     for (uint32_t i = 0; i < ni; ++i) {
+        attr_at[i] = kNoV;
         const S::Io& io = m.inputs[i];
         mode[i] = ~0u;
         if (io.sem == S::Sem::kFragCoord) {
@@ -228,6 +229,7 @@ const char* Isel::prologue() {
         }
         if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer) continue;
         const bool flat = io.interp == S::Interp::kFlat || io.sem == S::Sem::kPrimitiveId || (o.flatshade && io.sem == S::Sem::kColor);
+        attr_at[i] = static_cast<uint32_t>(p.fs_inputs.size());
         p.fs_inputs.push({io.sem, io.index, flat});
         if (!flat)
             mode[i] = io.interp == S::Interp::kNoPerspective ? (io.centroid ? kNonPerspCentroid : kNonPerspPixel)
@@ -235,7 +237,8 @@ const char* Isel::prologue() {
         if (!flat) p.bary_mask |= 1u << mode[i];
     }
     if (p.fs_inputs.failed()) return "out of memory";
-    if (p.fs_inputs.size() > 16) return "more than 16 varyings";
+    if (p.fs_inputs.size() > kSwizAttrs)
+        if (const char* err = place_attrs()) return err;
     uint32_t next = 2;
     for (uint32_t b = 0; b < 6; ++b)
         if (p.bary_mask >> b & 1) bary_reg[b] = next, next += 2 * wr;
@@ -268,7 +271,6 @@ const char* Isel::prologue() {
                 for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(x.src[k].swizzle, c);
     }
 
-    uint32_t n = 0;
     for (uint32_t i = 0; i < ni; ++i) {
         const S::Io& io = m.inputs[i];
         if (io.sem == S::Sem::kFragCoord) {
@@ -313,8 +315,8 @@ const char* Isel::prologue() {
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
             continue;
         }
-        const FsInput& fi = p.fs_inputs[n];
-        const uint32_t setup = setup_base + 2 * n++;
+        const FsInput& fi = p.fs_inputs[attr_at[i]];
+        const uint32_t setup = setup_base + 2 * attr_at[i];
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(used[i] >> c & 1)) continue;
             // component c: dwords 4 * (c % 2) .. +3 of GRF setup + c / 2 hold (dx, dy, -, a0)
@@ -616,6 +618,42 @@ void Isel::tex(const S::Inst& x) {
 // ------------------------------------------------------------------------------------------- outputs
 
 // VUE: header, position, clip distances in slots 2 / 3 when written, varyings
+// Attributes without a swizzle follow the slots of the stage before; inputs from elsewhere fill the holes
+const char* Isel::place_attrs() {
+    if (!o.prev_vue) return "more than 16 varyings without a vertex layout";
+    const Vec<VueSlot>& vue = *o.prev_vue;
+    Vec<FsInput> list;
+    Vec<uint32_t> slot;
+    uint32_t first = ~0u, n = 0;
+    for (const FsInput& in : p.fs_inputs) {
+        uint32_t s = 0;
+        for (uint32_t k = 0; k < vue.size() && !s; ++k)
+            if (vue[k].sem == in.sem && vue[k].index == in.index) s = k + 2;
+        if (!slot.push(s)) return "out of memory";
+        if (s && s < first) first = s;
+    }
+    p.fs_first_slot = first == ~0u ? 2 : first & ~1u;
+    for (uint32_t k = 0; k < kMaxAttrs; ++k)
+        if (!list.push({S::Sem::kGeneric, 0, false, true})) return "out of memory";
+    for (uint32_t pass = 0; pass < 2; ++pass)
+        for (uint32_t k = 0; k < slot.size(); ++k) {
+            if (!slot[k] != (pass == 1)) continue;
+            uint32_t at = slot[k] - p.fs_first_slot;
+            if (pass)
+                for (at = 0; at < kMaxAttrs && !list[at].hole;) ++at;
+            if (at >= kMaxAttrs) return "more varyings than attributes";
+            list[at] = p.fs_inputs[k], n = n > at + 1 ? n : at + 1;
+            for (uint32_t& a : attr_at)
+                if (a == k) a = S::kMaxIo + at; // marked as final
+        }
+    for (uint32_t& a : attr_at)
+        if (a != kNoV) a -= S::kMaxIo;
+    p.fs_inputs.clear();
+    for (uint32_t k = 0; k < n; ++k)
+        if (!p.fs_inputs.push(list[k])) return "out of memory";
+    return nullptr;
+}
+
 void Isel::plan_vue() {
     const uint32_t no = static_cast<uint32_t>(m.outputs.size());
     Vec<uint32_t>& slot = vue_out;
@@ -638,7 +676,13 @@ void Isel::plan_vue() {
             if (m.outputs[i].sem == sem && m.outputs[i].index == index) return i;
         return kNoV;
     };
-    for (uint32_t i = 0; i < no; ++i) {
+    // Colours first: the facing selects between them only in the first attributes of a fragment shader
+    Vec<uint32_t> order;
+    for (uint32_t pass = 0; pass < 2; ++pass)
+        for (uint32_t i = 0; i < no; ++i)
+            if ((m.outputs[i].sem == S::Sem::kColor || m.outputs[i].sem == S::Sem::kBackColor) == !pass) order.push(i);
+    if (order.failed()) return fail("out of memory");
+    for (uint32_t i : order) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kClipDist && io.index >= 2) return fail("clip distance index beyond 7");
         if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist || io.sem == S::Sem::kLayer)

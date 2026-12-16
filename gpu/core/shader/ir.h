@@ -36,6 +36,7 @@ constexpr uint8_t kSwzId = swz(0, 1, 2, 3);
 constexpr uint8_t kMaskAll = 0xf;
 constexpr uint32_t kNoRel = 0xffffffffu;
 constexpr uint32_t kMaxCode = 1u << 20; // instructions per module
+constexpr uint32_t kMaxIo = 48;         // inputs, and outputs, of a module
 
 // Source operand. neg/abs apply to float ops only (abs first). rel adds the i32 in
 // r[rel].rel_comp to index (kTemp inside a declared array, or kConst), or to the vertex number of a geometry

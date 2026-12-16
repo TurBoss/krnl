@@ -147,6 +147,8 @@ private:
     Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
     void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2 = 0);
     void plan_vue();
+    const char* place_attrs(); // at: attribute of each input
+    Vec<uint32_t> attr_at;
     Opnd vue_comp(uint32_t slot, uint32_t comp);
     void vue_write(Opnd handle, uint32_t at, const Opnd* off, bool eot);
     void rt_writes();

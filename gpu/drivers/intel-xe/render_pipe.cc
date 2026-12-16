@@ -12,28 +12,26 @@ namespace {
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
 
-// Program of a GL_CLAMP coordinate mask (3 bits per unit), render target count, shade model and source 0 alpha.
-struct ClampVar {
-    uint64_t clamp;
-    uint32_t n;
-    bool flat, a0;
-    XeShader* sh;
+// What a program depends on besides its module
+struct VarKey {
+    uint64_t clamp = 0;             // coordinates of GL_CLAMP samplers, 3 bits per unit
+    uint32_t targets = 1;           // a broadcast colour goes to
+    bool flat = false, a0 = false;  // shade model, source 0 alpha
+    bool operator==(const VarKey& k) const { return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0; }
 };
 
-// Geometry shader program for the outputs of a vertex shader
-struct GsVar {
-    gpu::Vec<eu::VueSlot> in;
-    uint64_t clamp = 0;
+struct Variant {
+    VarKey key;
+    gpu::Vec<eu::VueSlot> prev; // outputs of the stage before
     XeShader* sh = nullptr;
 };
 
 // pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour, and
-// variants that clamp the coordinates of GL_CLAMP samplers with linear filtering.
+// variants, also by the outputs of the stage before where the program depends on them (linked).
 struct PipeShader {
     XeShader* var[2][P::kMaxTargets] = {};
-    gpu::Vec<ClampVar> clamp_var;
-    gpu::Vec<GsVar*> gs_var;
-    bool color0_all = false, color_in = false;
+    gpu::Vec<Variant*> variants;
+    bool color0_all = false, color_in = false, linked = false;
 };
 
 PipeShader* ps(P::Shader* s) { return reinterpret_cast<PipeShader*>(s); }
@@ -56,10 +54,10 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry;
-    c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = 16;
+    c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
-    c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
+    c.max_attribs = P::kMaxAttribs, c.max_varyings = eu::kMaxAttrs, c.max_cbuf_vec4s = 4096;
     c.max_texel_buffer = kMaxTexelBuffer;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
@@ -67,45 +65,42 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.samples_bits = c.timer_bits = 64, c.sample_counts = 1 | 2 | 4 | 8 | 16;
 }
 
-void gs_var_free(Device& d, GsVar* v) {
-    shader_destroy(d, v->sh);
-    gpu::destroy(v);
-}
-
-bool clamp_module(const S::Module& ir, uint64_t clamp, S::Module& out) {
-    uint8_t units[eu::kMaxTexUnits];
-    for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(clamp >> (u * 3) & 7);
-    return S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, out);
-}
-
-// Compiled on first use with vertex shader outputs in this order
-const XeShader* gs_variant(Device& d, PipeShader* p, const S::Module& ir, const gpu::Vec<eu::VueSlot>& in, uint64_t clamp) {
-    for (const GsVar* v : p->gs_var) {
-        bool same = v->clamp == clamp && v->in.size() == in.size();
-        for (size_t i = 0; same && i < in.size(); ++i) same = v->in[i].sem == in[i].sem && v->in[i].index == in[i].index;
+// Program for a key and, when linked, outputs of the stage before in this order; compiled on first use
+XeShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& key, const gpu::Vec<eu::VueSlot>& prev) {
+    for (const Variant* v : p->variants) {
+        bool same = v->key == key && (!p->linked || v->prev.size() == prev.size());
+        for (size_t i = 0; same && p->linked && i < prev.size(); ++i)
+            same = v->prev[i].sem == prev[i].sem && v->prev[i].index == prev[i].index;
         if (same) return v->sh;
     }
-    auto* v = gpu::make<GsVar>();
+    auto* v = gpu::make<Variant>();
     if (!v) return nullptr;
-    bool ok = p->gs_var.reserve(p->gs_var.size() + 1);
-    for (const eu::VueSlot& s : in) ok = ok && v->in.push(s);
+    v->key = key;
+    bool ok = p->variants.reserve(p->variants.size() + 1);
+    for (const eu::VueSlot& s : prev) ok = ok && (!p->linked || v->prev.push(s));
     S::Module m;
-    ok = ok && (!clamp || clamp_module(ir, clamp, m));
+    if (ok && key.clamp) {
+        uint8_t units[eu::kMaxTexUnits];
+        for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(key.clamp >> (u * 3) & 7);
+        ok = S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m);
+    }
     eu::CgOptions o;
-    o.gs_inputs = &v->in, v->clamp = clamp;
-    if (!ok || !(v->sh = shader_create(d, clamp ? m : ir, o))) return gpu::destroy(v), nullptr;
-    (void)p->gs_var.push(v);
+    o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.src0_alpha = key.a0;
+    if (p->linked) o.prev_vue = &v->prev;
+    if (!ok || !(v->sh = shader_create(d, key.clamp ? m : ir, o))) return gpu::destroy(v), nullptr;
+    (void)p->variants.push(v);
     return v->sh;
 }
 
-// A vertex shader with exactly the inputs of ir shows whether it can run at all
-bool gs_create(Device& d, PipeShader* p, const S::Module& ir) {
-    gpu::Vec<eu::VueSlot> in;
-    for (const S::Io& io : ir.inputs)
-        if (io.sem != S::Sem::kPosition && io.sem != S::Sem::kPointSize && io.sem != S::Sem::kPrimitiveId &&
-            !in.push({io.sem, io.index}))
-            return false;
-    return gs_variant(d, p, ir, in, 0) != nullptr;
+// Inputs the stage before writes
+bool linked_inputs(const S::Module& ir, gpu::Vec<eu::VueSlot>& out) {
+    for (const S::Io& io : ir.inputs) {
+        const bool own = io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kPrimitiveId ||
+                         io.sem == S::Sem::kFragCoord || io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kPointCoord ||
+                         io.sem == S::Sem::kLayer;
+        if (!own && !out.push({io.sem, io.index})) return false;
+    }
+    return true;
 }
 
 P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
@@ -114,9 +109,13 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     if (!p) return no(d, "out of memory"), nullptr;
     p->color0_all = ir.stage == S::Stage::kFragment && ir.color0_all;
     for (const S::Io& io : ir.inputs) p->color_in |= ir.stage == S::Stage::kFragment && io.sem == S::Sem::kColor;
-    const bool gs = ir.stage == S::Stage::kGeometry;
-    if (!gs) p->var[0][0] = shader_create(d, ir, eu::CgOptions{});
-    if (gs ? !gs_create(d, p, ir) : !p->var[0][0]) {
+    gpu::Vec<eu::VueSlot> in;
+    bool ok = true;
+    p->linked = ir.stage == S::Stage::kGeometry || (ir.stage == S::Stage::kFragment && ir.inputs.size() > eu::kSwizAttrs);
+    // Outputs that are exactly the inputs show whether it can run at all
+    if (p->linked) ok = linked_inputs(ir, in) && variant(d, p, ir, {}, in);
+    else ok = (p->var[0][0] = shader_create(d, ir, eu::CgOptions{})) != nullptr;
+    if (!ok) {
         gpu::destroy(p);
         return nullptr;
     }
@@ -127,8 +126,7 @@ void shader_destroy_hook(FbDev* self, P::Shader* s) {
     if (!s) return;
     for (auto& group : ps(s)->var)
         for (XeShader* v : group) shader_destroy(dev(self), v);
-    for (ClampVar& v : ps(s)->clamp_var) shader_destroy(dev(self), v.sh);
-    for (GsVar* v : ps(s)->gs_var) gs_var_free(dev(self), v);
+    for (Variant* v : ps(s)->variants) shader_destroy(dev(self), v->sh), gpu::destroy(v);
     gpu::destroy(ps(s));
 }
 
@@ -144,29 +142,13 @@ uint64_t clamp_mask(const P::State& st, uint32_t stage) {
     return m;
 }
 
-// Program with clamped GL_CLAMP coordinates or source 0 alpha (a0), compiled on first use.
-XeShader* clamp_variant(Device& d, PipeShader* p, const S::Module& ir, uint64_t clamp, uint32_t n, bool flat, bool a0) {
-    for (const ClampVar& v : p->clamp_var)
-        if (v.clamp == clamp && v.n == n && v.flat == flat && v.a0 == a0) return v.sh;
-    S::Module m;
-    if (!clamp_module(ir, clamp, m)) return nullptr;
-    eu::CgOptions o;
-    o.rt_count = static_cast<uint8_t>(n), o.flatshade = flat, o.src0_alpha = a0;
-    XeShader* sh = shader_create(d, m, o);
-    if (sh && !p->clamp_var.push({clamp, n, flat, a0, sh})) {
-        shader_destroy(d, sh);
-        return nullptr;
-    }
-    return sh;
-}
-
 // Program for the bound render target count, shade model and GL_CLAMP samplers, compiled on first use.
 const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor, bool flat, uint64_t clamp,
-                           bool a0) {
+                           bool a0, const gpu::Vec<eu::VueSlot>& prev) {
     PipeShader* p = ps(s);
     const uint32_t n = p->color0_all && ncolor > 1 ? ncolor : 1;
     a0 = a0 && !p->color0_all && ncolor > 1;
-    if (clamp || a0) return ir ? clamp_variant(d, p, *ir, clamp, n, flat, a0) : nullptr;
+    if (clamp || a0 || p->linked) return ir ? variant(d, p, *ir, {clamp, n, flat && p->color_in, a0}, prev) : nullptr;
     XeShader*& v = p->var[flat && p->color_in][n - 1];
     if (!v && ir) {
         eu::CgOptions o;
@@ -247,17 +229,18 @@ bool setup_stream_pos(Device& d, DrawSetup& s) {
 
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage) {
     const uint64_t vclamp = clamp_mask(st, 0);
-    s.vs = vclamp ? (st.vs_ir ? clamp_variant(d, ps(st.vs), *st.vs_ir, vclamp, 1, false, false) : nullptr) : ps(st.vs)->var[0][0];
-    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade, clamp_mask(st, 1),
-                              st.ms.alpha_to_coverage && P::target_samples(st) > 1)
-                 : d.r3d->empty_fs;
-    if (!s.vs || !s.fs) return no(d, "program variant");
+    s.vs = vclamp ? (st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, {.clamp = vclamp}, {}) : nullptr) : ps(st.vs)->var[0][0];
+    if (!s.vs) return no(d, "vertex program variant");
     if (st.gs) {
-        s.gs = st.gs_ir ? gs_variant(d, ps(st.gs), *st.gs_ir, s.vs->prog.vue, clamp_mask(st, P::kStageGs)) : nullptr;
+        s.gs = st.gs_ir ? variant(d, ps(st.gs), *st.gs_ir, {.clamp = clamp_mask(st, P::kStageGs)}, s.vs->prog.vue) : nullptr;
         if (!s.gs) return no(d, "geometry program variant");
         s.gs_in = st.gs_ir->gs_in, s.gs_out = st.gs_ir->gs_out, s.gs_stage = gs_stage;
         if (!setup_stage(d, st, P::kStageGs, s.gs->prog, *gs_stage)) return false;
     }
+    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade, clamp_mask(st, 1),
+                              st.ms.alpha_to_coverage && P::target_samples(st) > 1, (s.gs ? s.gs : s.vs)->prog.vue)
+                 : d.r3d->empty_fs;
+    if (!s.fs) return no(d, "fragment program variant");
     s.nrt = st.ncolor;
     bool sized = false;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
@@ -441,12 +424,14 @@ bool append_draw(Device& d, const DrawSetup& s) {
         const Range r{s.so_addr[i], s.so_addr[i] + s.so.buf[i].mem.size};
         next = next && !draws_write(o, r) && !draws_read(o, r);
     }
-    const uint32_t rows = s.gs ? s.gs->prog.gs_entry_rows : 0;
-    next = next && rows <= o.gs_rows; // the URB is divided once per batch
+    UrbRows rows;
+    if (const uint32_t n = (s.vs->prog.vue_slots + 3) / 4; n > rows.vs) rows.vs = n;
+    if (s.gs) rows.gs = s.gs->prog.gs_entry_rows;
+    next = next && o.urb.holds(rows);
     if (o.open && !next && !draws_submit(d)) return false;
-    if (!next) o.gs_rows = rows;
+    if (!next) o.urb = rows;
     const BatchMark at(o.draws);
-    if (!emit_draw(d, o.draws, s, next, o.gs_rows)) { // the draws before it stay complete
+    if (!emit_draw(d, o.draws, s, next, o.urb)) { // the draws before it stay complete
         at.rewind(o.draws);
         if (!next) d.r3d->d16 = -1;
         return false;

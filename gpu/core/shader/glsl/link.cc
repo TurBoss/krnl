@@ -7,7 +7,7 @@
 namespace gpu::shader::glsl {
 namespace {
 
-constexpr uint32_t kMaxAttribLocs = 16, kMaxIoSlots = 32;
+constexpr uint32_t kMaxAttribLocs = 16;
 
 struct UniSym {
     const Shader* sh[kLinkStages] = {};
@@ -818,8 +818,8 @@ bool Linker::lower(uint32_t s, Module& m) {
     if (!lower_shader(in, m)) return false;
     for (uint32_t i = 0; i < p.samplers.size(); ++i) p.samplers[i].scalar |= in.scalar_shadow >> i & 1u;
     optimize(m);
-    if (m.outputs.size() > kMaxIoSlots || m.inputs.size() > kMaxIoSlots) {
-        error(kStageName[s], " shader exceeds the 32 input/output slot limit");
+    if (m.outputs.size() > kMaxIo || m.inputs.size() > kMaxIo) {
+        error(kStageName[s], " shader exceeds the limit of 48 input or output slots");
         return false;
     }
     const char* err = nullptr;
