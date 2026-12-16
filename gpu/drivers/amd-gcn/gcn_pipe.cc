@@ -473,10 +473,53 @@ uint64_t pipe_zs_size_hook(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t he
     return gcn_zs_layout(fmt, width, height, pitch, l) ? l.total : 0u;
 }
 
-// Depth textures (1D, 2D, their arrays, cube maps, any levels) take the DB layout of every level and layer, as
-// Mesa tiles every depth surface
+// Colour textures with mip chains: the LINEAR_ALIGNED chain the texture unit addresses from level 0 (POW2_PAD)
+bool col_chain(const P::Texture& t) {
+    const ImgFmtDesc f = map_tex_fmt(t.fmt);
+    return t.levels > 1u && t.samples <= 1u && f.valid && !f.internal && P::fmt_info(t.fmt).kind != P::kDepth &&
+           img_type(t);
+}
+bool col_chain_level(const P::Texture& t, uint32_t level, uint32_t layer, GcnTexLevel& l) {
+    return gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth, t.target == abi::PipeTexTarget::k3D,
+                         t.levels, level, layer, l) && l.total <= t.mem.size;
+}
+// Colour surface of a level and layer of such a chain (pitch 0)
+bool col_layout(const P::Surface& s) {
+    return s.valid() && !s.pitch && s.tex_width && !s.driver_zs && P::fmt_info(s.fmt).kind != P::kDepth;
+}
+// The level and layer as the linear rows they are; unchanged when not a chain or out of its range
+P::Surface col_linear(const P::Surface& s) {
+    GcnTexLevel l;
+    const uint32_t bpe = P::fmt_info(s.fmt).bytes;
+    if (!col_layout(s) || !gcn_tex_level(bpe, s.tex_width, s.tex_height, s.depth, s.target == abi::PipeTexTarget::k3D,
+                                         s.levels, s.level, s.layer, l) || l.total > s.mem.size)
+        return s;
+    P::Surface o = s;
+    o.mem = {s.mem.vram + l.off, l.slice_bytes}, o.pitch = l.pitch_px * bpe;
+    o.tex_width = o.tex_height = 0u, o.depth = o.levels = 1u, o.level = o.layer = 0u;
+    return o;
+}
+// Colour targets of a draw or clear as linear rows while it runs
+struct ColorViews {
+    P::State& st;
+    P::Surface saved[P::kMaxTargets];
+    explicit ColorViews(P::State& s) : st(s) {
+        for (uint32_t i = 0u; i < P::kMaxTargets; ++i) saved[i] = st.color[i], st.color[i] = col_linear(st.color[i]);
+    }
+    ~ColorViews() {
+        for (uint32_t i = 0u; i < P::kMaxTargets; ++i) st.color[i] = saved[i];
+    }
+};
+
+// Colour mip chains in the LINEAR_ALIGNED chain; depth textures (1D, 2D, their arrays, cube maps, any levels) take
+// the DB layout of every level and layer, as Mesa tiles every depth surface
 uint64_t pipe_tex_size_hook(FbDev*, const P::Texture& t) {
     GcnZsLayout l;
+    if (col_chain(t)) {
+        GcnTexLevel cl;
+        return gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth,
+                             t.target == abi::PipeTexTarget::k3D, t.levels, 0u, 0u, cl) ? cl.total : 0u;
+    }
     if (P::fmt_info(t.fmt).kind != P::kDepth || t.samples > 1u || t.target == abi::PipeTexTarget::k3D ||
         !(img_type(t) || t.target == abi::PipeTexTarget::kRect))
         return 0u;
@@ -503,11 +546,13 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     if (too_big(vs) || too_big(fs)) return no(d, "scratch space", too_big(vs) ? vs->scratch_lane_bytes : fs->scratch_lane_bytes);
     if ((st.rs.clip_mask & ~uint32_t(vs->clip_dist_mask)) != 0u) return no(d, "clip planes", st.rs.clip_mask);
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
-        if (!st.color[i].valid()) continue;
-        const CbFmtDesc cf = map_cb_fmt(st.color[i].fmt);
-        if (!cf.valid || cf.internal) return no(d, "colour target format", pipe_ev(st.color[i].fmt));
+        const P::Surface cs = col_linear(st.color[i]);
+        if (!cs.valid()) continue;
+        const CbFmtDesc cf = map_cb_fmt(cs.fmt);
+        if (!cf.valid || cf.internal) return no(d, "colour target format", pipe_ev(cs.fmt));
         if (cf.col_fmt == 9u && !fs->exp_f32) return no(d, "32-bit float target without f32 export");
-        if ((st.color[i].mem.vram & 255u) != 0u) return no(d, "colour target alignment");
+        if (col_layout(cs)) return no(d, "colour target layout", i);
+        if ((cs.mem.vram & 255u) != 0u) return no(d, "colour target alignment");
     }
 
     if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil)) {
@@ -535,6 +580,10 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
             if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
             if (!map_tex_fmt(tb.tex.fmt).valid || map_tex_fmt(tb.tex.fmt).internal)
                 return no(d, "texture format", pipe_ev(tb.tex.fmt));
+            GcnTexLevel cl;
+            if (tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind != P::kDepth &&
+                (!col_chain(tb.tex) || !col_chain_level(tb.tex, 0u, 0u, cl)))
+                return no(d, "texture layout", u);
             // The linear layout gives the T# level 0 only: other base levels and mip filtering stay unsampled
             const uint32_t top = tb.tex.levels ? tb.tex.levels - 1u : 0u;
             const uint32_t last = tb.tex.max_level < top ? tb.tex.max_level : top;
@@ -559,6 +608,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
     GcnPipeShader* vs = gcn_sh(st.vs);
     GcnPipeShader* fs = gcn_sh(st.fs);
+    const ColorViews views(st);
     ++d->draw_serial;
     if (vs->uses_scratch || fs->uses_scratch) {
         const uint32_t lane = vs->scratch_lane_bytes > fs->scratch_lane_bytes ? vs->scratch_lane_bytes : fs->scratch_lane_bytes;
@@ -578,8 +628,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
                     if (!((mask >> u) & 1u)) continue;
                     const P::TexBinding& tb = st.tex[stg][u];
-                    if (tb.bound() &&
-                        (tb.tex.mem.vram == d->last_pipe_cb_vram || tb.tex.mem.vram == d->last_pipe_zs_vram)) {
+                    // the target may be a level or layer inside the texture
+                    const uint64_t b = tb.tex.mem.vram;
+                    auto in = [&](uint64_t v) { return v == b || (v > b && v - b < tb.tex.mem.size); };
+                    if (tb.bound() && (in(d->last_pipe_cb_vram) || in(d->last_pipe_zs_vram))) {
                         need_rt_flush = true;
                         return;
                     }
@@ -681,21 +733,26 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             // sample (pitch 0) take level 0 of their layout and the mip chain the texture unit pow2-pads
             const bool zs_chain = tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind == P::kDepth;
             const bool db_tiled = tb.tex.driver_zs || zs_chain;
+            // Colour chains: level 0 and its pitch, the texture unit finds the other levels (POW2_PAD)
+            GcnTexLevel cl;
+            const bool col_drv = tb.tex.driver_layout && !zs_chain && col_chain_level(tb.tex, 0u, 0u, cl);
+            const bool chain = zs_chain || col_drv;
             uint32_t base_lvl = 0u, last_lvl = 0u;
+            if (col_drv) pitch_px = cl.base_pitch_px;
+            if (chain) {
+                last_lvl = tb.tex.max_level < tb.tex.levels - 1u ? tb.tex.max_level : tb.tex.levels - 1u;
+                base_lvl = tb.tex.base_level < last_lvl ? tb.tex.base_level : last_lvl;
+            }
             GcnZsLayout zl;
             if (db_tiled && !tb.tex.pitch &&
                 (zs_chain ? gcn_zs_level(tb.tex.fmt, tb.tex.width, tb.tex.height, tb.tex.levels, 0u, zl)
                           : gcn_zs_layout(tb.tex.fmt, tb.tex.width, tb.tex.height, 0u, zl))) {
                 pitch_px = zl.pitch_px;
-                if (zs_chain) {
-                    last_lvl = tb.tex.max_level < tb.tex.levels - 1u ? tb.tex.max_level : tb.tex.levels - 1u;
-                    base_lvl = tb.tex.base_level < last_lvl ? tb.tex.base_level : last_lvl;
-                }
             }
             if (db_tiled) pitch_px = (pitch_px + 7u) & ~7u;
             // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
             const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
-            if (!db_tiled && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
+            if (!db_tiled && !col_drv && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
                 const uint32_t apitch = (tb.tex.width + align_px - 1u) & ~(align_px - 1u);
                 const uint32_t total_rows = tb.tex.height * depth;
                 const uint32_t need = apitch * total_rows * tf.bpp;
@@ -742,8 +799,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                     (static_cast<uint32_t>(s1) << 3) |
                                     (static_cast<uint32_t>(s2) << 6) |
                                     (static_cast<uint32_t>(s3) << 9) | (base_lvl << 12) | (last_lvl << 16) |
-                                    ((db_tiled ? 0u : 9u) << 20) | // TILING_INDEX: 0 DB, 9 LINEAR_GENERAL
-                                    ((zs_chain && tb.tex.levels > 1u ? 1u : 0u) << 25) | // POW2_PAD: stored mip chains
+                                    // TILING_INDEX: 0 DB, 8 LINEAR_ALIGNED chain, 9 LINEAR_GENERAL
+                                    ((db_tiled ? 0u : col_drv ? kGcnTileLinearAligned : 9u) << 20) |
+                                    ((chain && tb.tex.levels > 1u ? 1u : 0u) << 25) | // POW2_PAD: stored mip chains
                                     (hw_type << 28));  // TYPE: SQ_RSRC_IMG_*
             t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px - 1u) & 0x3FFFu) << 13));
             t[5] = abi::cpu_to_le32((first & 0x1FFFu) | ((last & 0x1FFFu) << 13)); // BASE_ARRAY, LAST_ARRAY
@@ -1289,6 +1347,7 @@ uint8_t float_to_unorm8(float v) {
 bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
+    const ColorViews views(st);
     const bool nomask = (c.mask & abi::kPipeClearNoMasks) != 0u;
     const char* need_sw = nullptr; // why the clear runs on the CPU: targets the 3D engine cannot render to
     uint32_t sw_val = FbDev::kPipeNoReasonVal;
@@ -1297,6 +1356,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
         for (uint32_t i = 0u; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
             if (!s.valid() || !(nomask ? 0xFu : (st.blend[i].color_mask & 0xFu))) continue;
+            if (col_layout(s)) return no(d, "colour target layout", i);
             if (!map_cb_fmt(s.fmt).valid || map_cb_fmt(s.fmt).internal) {
                 need_sw = "colour clear format", sw_val = pipe_ev(s.fmt);
                 break;
@@ -1724,9 +1784,36 @@ bool hw_read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint3
     return false;
 }
 
+// Region of a colour chain level and layer as CPU rows: nullptr outside the level or the CPU view of VRAM
+volatile uint8_t* col_rows(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+                           uint32_t w, uint32_t h, uint32_t& pitch) {
+    GcnTexLevel l;
+    const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
+    if (!d->base.pixels || !t.driver_layout || !col_chain(t) || !col_chain_level(t, level, layer, l) ||
+        x > lw || w > lw - x || y > lh || h > lh - y || t.mem.vram + t.mem.size > d->base.vram_bytes)
+        return nullptr;
+    const uint32_t bpe = P::fmt_info(t.fmt).bytes;
+    pitch = l.pitch_px * bpe;
+    return reinterpret_cast<volatile uint8_t*>(reinterpret_cast<uintptr_t>(d->base.pixels) +
+                                               static_cast<size_t>(t.mem.vram + l.off) + size_t{y} * pitch + x * bpe);
+}
+
 bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, const void* data) {
     GcnDev* d = gcn_dev(self);
+    uint32_t pitch = 0u;
+    if (tex.driver_layout && P::fmt_info(tex.fmt).kind != P::kDepth) {
+        volatile uint8_t* dst = col_rows(d, tex, level, layer, x, y, w, h, pitch);
+        if (!dst) return no(d, "texture region");
+        if (d->ring_ready) gcn_wait_idle(self); // draws may still sample it
+        const auto* src = static_cast<const uint8_t*>(data);
+        const size_t row = size_t{w} * P::fmt_info(tex.fmt).bytes;
+        for (uint32_t r = 0u; r < h; ++r)
+            for (size_t b = 0u; b < row; ++b) dst[size_t{r} * pitch + b] = src[r * row + b];
+        gcn_hdp_flush(d);
+        d->tc_dirty = true;
+        return true;
+    }
     if (!zs_tex(tex, level, layer)) return no(d, "driver layout texture");
     if (!d->ring_ready) return no(d, "no command ring");
     return zs_write(d, zs_tex_surface(tex, level, layer), x, y, w, h, static_cast<const uint8_t*>(data),
@@ -1736,6 +1823,18 @@ bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uin
 bool pipe_tex_read_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                         uint32_t w, uint32_t h, void* data) {
     GcnDev* d = gcn_dev(self);
+    uint32_t pitch = 0u;
+    if (tex.driver_layout && P::fmt_info(tex.fmt).kind != P::kDepth) {
+        const volatile uint8_t* src = col_rows(d, tex, level, layer, x, y, w, h, pitch);
+        if (!src) return no(d, "texture region");
+        gcn_wait_idle(self); // after the draws that rendered to it
+        gcn_hdp_flush(d);
+        auto* dst = static_cast<uint8_t*>(data);
+        const size_t row = size_t{w} * P::fmt_info(tex.fmt).bytes;
+        for (uint32_t r = 0u; r < h; ++r)
+            for (size_t b = 0u; b < row; ++b) dst[r * row + b] = src[size_t{r} * pitch + b];
+        return true;
+    }
     if (!zs_tex(tex, level, layer)) return no(d, "driver layout texture");
     if (!d->ring_ready) return no(d, "no command ring");
     return zs_read(d, zs_tex_surface(tex, level, layer), x, y, w, h, static_cast<uint8_t*>(data),
@@ -1786,10 +1885,13 @@ bool zs_blit(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surfac
 
 } // namespace
 
-bool pipe_blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr,
-                    const P::Surface& ss, const P::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
+                    const P::Surface& ssurf, const P::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     GcnDev* d = gcn_dev(self);
     if (!d->base.pixels) return no(d, "no CPU view of VRAM");
+    // Levels and layers of colour chains are linear rows
+    const P::Surface ds = col_linear(dsurf), ss = col_linear(ssurf);
+    if (col_layout(ds) || col_layout(ss)) return no(d, "blit surface layout");
 
     // DB layout depth/stencil: DMA copies only whole surfaces of one layout
     const P::FmtInfo& zfi = P::fmt_info(ds.fmt);

@@ -423,6 +423,42 @@ inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t heigh
     return gcn_zs_level(fmt, pitch / bpp > width ? pitch / bpp : width, height, 1u, 0u, o);
 }
 
+constexpr uint32_t  kGcnTileLinearAligned       = 8u; // GB_TILE_MODE8: ARRAY_LINEAR_ALIGNED
+
+// Colour mip chain in addrlib's GFX6-8 LINEAR_ALIGNED layout with pow2Pad (the T# POW2_PAD addressing): level 0
+// pow2-padded, later levels from the level 0 pitch; pitch in max(8, 64 / bpe) texel steps until a slice is a
+// multiple of max(64, 256 / bpe) texels; slices pow2-padded in number; levels 256-byte aligned. slices: stored
+// layers (6 per cube), or the 3D depth halved per level. Offsets from the texture start, at the slice of layer.
+struct GcnTexLevel {
+    uint32_t pitch_px = 0, height = 0, base_pitch_px = 0;
+    uint64_t off = 0, slice_bytes = 0, total = 0;
+};
+inline bool gcn_tex_level(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
+                          uint32_t level, uint32_t layer, GcnTexLevel& o) {
+    o = {};
+    if (!bpe || bpe > 16u || (bpe & (bpe - 1u)) || !width || !height || !slices || !levels || levels > 16u ||
+        level >= levels || width > 16384u || height > 16384u || slices > 16384u)
+        return false;
+    const uint32_t pitch_align = 64u / bpe > 8u ? 64u / bpe : 8u, slice_align = 256u / bpe > 64u ? 256u / bpe : 64u;
+    uint64_t size = 0;
+    uint32_t base = 0;
+    for (uint32_t l = 0; l < levels; ++l) {
+        uint32_t w = l ? (base >> l ? base >> l : 1u) : width, h = height >> l ? height >> l : 1u;
+        uint32_t n = is3d ? (slices >> l ? slices >> l : 1u) : slices;
+        if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h), n = gcn_next_pow2(n);
+        uint32_t p = (w + pitch_align - 1u) & ~(pitch_align - 1u);
+        while ((uint64_t{p} * h) % slice_align) p += pitch_align;
+        if (!l) base = p;
+        const uint64_t off = (size + 255u) & ~uint64_t{255}, bytes = uint64_t{p} * h * bpe;
+        size = off + bytes * n;
+        if (l != level) continue;
+        if (layer >= n) return false;
+        o.pitch_px = p, o.height = h, o.off = off + bytes * layer, o.slice_bytes = bytes;
+    }
+    o.base_pitch_px = base, o.total = size;
+    return true;
+}
+
 // Compare / Blend / Stencil enums (matching GCN hardware encodings)
 constexpr uint32_t  kGcnCmpNever                = 0u;
 constexpr uint32_t  kGcnCmpLess                 = 1u;
