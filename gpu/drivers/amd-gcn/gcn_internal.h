@@ -1017,7 +1017,10 @@ struct GcnCgOpts {
     bool    exp_f32 = false; // export 32-bit float ABGR instead of packed FP16_ABGR
     uint32_t col_fmt = kGcnColFmtAuto; // SPI_SHADER_COL_FORMAT the exports follow
     bool    sgpr_init_bug = false; // Tonga / Iceland: every wave allocates 96 SGPRs (Mesa SGPRInitBug)
+    uint8_t raster = 0u;     // FS: kGcnFs* raster state the code implements
+    uint8_t clamp_mask = 0u; // FS: colour targets whose outputs clamp to [0, 1] (float and normalized ones)
 };
+constexpr uint8_t kGcnFsTwoSide = 1u << 0; // colour inputs take the back colours on back faces
 
 // Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring)
 constexpr uint32_t kGcnTexUnits = 8u;
@@ -1068,6 +1071,7 @@ struct GcnPipeShader {
     // FS: export formats and broadcast count compiled for, the module to compile variants from, those variants
     uint32_t col_fmt = kGcnColFmtAuto;
     uint8_t  rt_count = 1u;
+    uint8_t  raster = 0u, clamp_mask = 0u; // FS: GcnCgOpts::raster and clamp_mask compiled for
     struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs

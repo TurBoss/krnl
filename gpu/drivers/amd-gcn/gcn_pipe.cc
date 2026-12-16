@@ -544,7 +544,10 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
         for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
             if (sh->mrt_mask >> i & 1u) sh->col_fmt |= (opts.exp_f32 ? kGcnSpi32Abgr : kGcnSpiFp16Abgr) << (i * 4u);
     }
-    if (opts.col_fmt == kGcnColFmtAuto && sh->mrt_mask &&
+    bool colors = false; // FS colour inputs: two-sided variants
+    for (uint32_t k = 0u; ir.stage == S::Stage::kFragment && k < sh->num_params; ++k)
+        colors |= sh->varyings[k].sem == S::Sem::kColor;
+    if (opts.col_fmt == kGcnColFmtAuto && (sh->mrt_mask || colors) &&
         (!(sh->variants = gpu::make<GcnPsVariants>()) || !S::serialize(ir, sh->variants->wire))) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
         return no(d, "out of memory"), nullptr;
@@ -564,20 +567,36 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st) 
         const P::Surface& s = st.color[i];
         if (s.valid()) key |= map_cb_fmt(s.fmt).col_fmt << (i * 4u);
     }
-    if (!fs->mrt_mask) return fs; // no colour exports to adjust
     const uint8_t rt = fs->color0_all && st.ncolor > 1u ? static_cast<uint8_t>(st.ncolor) : 1u;
     // only the targets the shader writes have exports (SPI_SHADER_COL_FORMAT ZERO for the others)
     const uint32_t written = rt > 1u ? (1u << rt) - 1u : fs->mrt_mask;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
         if (!(written >> i & 1u)) key &= ~(0xFu << (i * 4u));
-    if (fs->col_fmt == key && fs->rt_count == rt) return fs;
+    if (!fs->mrt_mask) key = fs->col_fmt; // no colour exports to adjust
+    // raster state in the code: two-sided colour inputs, the colour clamp of float and normalized targets
+    // but UNORM ones, which the CB clamps
+    bool colors = false;
+    for (uint32_t k = 0u; k < fs->num_params; ++k) colors |= fs->varyings[k].sem == S::Sem::kColor;
+    const uint8_t raster = (st.rs.flags & abi::kPipeRsTwoSide) && colors ? kGcnFsTwoSide : 0u;
+    uint8_t clamp = 0u;
+    if (st.rs.flags & abi::kPipeRsClampFragColor)
+        for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i) {
+            const P::Surface& s = st.color[i];
+            if (s.valid() && (written >> i & 1u) && !P::fmt_is_integer(s.fmt) && P::fmt_info(s.fmt).kind != P::kUnorm)
+                clamp |= static_cast<uint8_t>(1u << i);
+        }
+    auto same = [&](const GcnPipeShader* v) {
+        return v->col_fmt == key && v->rt_count == (fs->mrt_mask ? rt : fs->rt_count) && v->raster == raster &&
+               v->clamp_mask == clamp;
+    };
+    if (same(fs)) return fs;
     if (!fs->variants) return no(d, "fragment shader variant"), nullptr;
     for (GcnPipeShader* v : fs->variants->list)
-        if (v->col_fmt == key && v->rt_count == rt) return v;
+        if (same(v)) return v;
     S::Module m;
     if (!S::deserialize(fs->variants->wire.data(), fs->variants->wire.size(), m)) return no(d, "fragment shader variant"), nullptr;
     GcnCgOpts o;
-    o.col_fmt = key, o.rt_count = rt;
+    o.col_fmt = key, o.rt_count = fs->mrt_mask ? rt : fs->rt_count, o.raster = raster, o.clamp_mask = clamp;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (v && !fs->variants->list.push(v)) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
@@ -787,17 +806,10 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
 // Raster state the draw would not follow
 const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeShader* fs) {
     const uint32_t f = st.rs.flags;
-    bool colors = false;
-    for (uint32_t k = 0u; k < fs->num_params; ++k) colors |= fs->varyings[k].sem == S::Sem::kColor;
-    if ((f & abi::kPipeRsTwoSide) && colors) return "two-sided colours";
+    (void)fs;
     if ((f & abi::kPipeRsPolyStipple) && fill_raster(st, p)) return "polygon stipple";
     if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p)) return "smooth points";
     if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p)) return "smooth lines";
-    if (f & abi::kPipeRsClampFragColor)
-        for (uint32_t i = 0u; i < st.ncolor; ++i) {
-            const P::FmtInfo& fi = P::fmt_info(st.color[i].fmt);
-            if (st.color[i].valid() && fi.kind != P::kUnorm) return "fragment colour clamp";
-        }
     return nullptr;
 }
 
@@ -1389,11 +1401,16 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const auto& fi = fs->varyings[k];
         uint32_t cntl = (3u << 8) | (1u << 5); // default (0,0,0,1) if unmatched
         // unqualified colour inputs follow the flat shading state
-        const bool flat = fi.interp == S::Interp::kFlat || (fi.sem == S::Sem::kColor && (st.rs.flags & abi::kPipeRsFlatShade));
-        for (uint32_t m = 0u; m < vs->num_params; ++m) {
-            if (vs->varyings[m].sem == fi.sem && vs->varyings[m].index == fi.index) {
-                cntl = (m & 0x1Fu) | (flat ? (1u << 10) : 0u);
-                break;
+        const bool col = fi.sem == S::Sem::kColor || fi.sem == S::Sem::kBackColor;
+        const bool flat = fi.interp == S::Interp::kFlat || (col && (st.rs.flags & abi::kPipeRsFlatShade));
+        // back colours the VS does not write take the front ones
+        for (uint32_t pass = 0u; pass < 2u && (cntl & (1u << 5)); ++pass) {
+            const S::Sem want = pass && fi.sem == S::Sem::kBackColor ? S::Sem::kColor : fi.sem;
+            for (uint32_t m = 0u; m < vs->num_params; ++m) {
+                if (vs->varyings[m].sem == want && vs->varyings[m].index == fi.index) {
+                    cntl = (m & 0x1Fu) | (flat ? (1u << 10) : 0u);
+                    break;
+                }
             }
         }
         if (fi.sem == S::Sem::kPointCoord) cntl = 1u << 17; // PT_SPRITE_TEX

@@ -2932,6 +2932,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     out_meta.exp_f32 = opts.exp_f32;
     out_meta.rt_count = opts.rt_count;
     out_meta.col_fmt = opts.col_fmt;
+    out_meta.raster = opts.raster, out_meta.clamp_mask = opts.clamp_mask;
 
     Cg g(gen, ir, out_meta, opts);
     const uint32_t n_in = static_cast<uint32_t>(ir.inputs.size()), n_out = static_cast<uint32_t>(ir.outputs.size());
@@ -3021,6 +3022,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         for (uint32_t i = 0; i < n_in; ++i) {
             if (ir.inputs[i].sem == S::Sem::kFragCoord) out_meta.uses_frag_coord = true;
             if (ir.inputs[i].sem == S::Sem::kFrontFace) out_meta.uses_front_face = true;
+            if (ir.inputs[i].sem == S::Sem::kColor && (opts.raster & kGcnFsTwoSide)) out_meta.uses_front_face = true;
         }
         // PERSP_CENTER in v0, v1, POS_X/Y/Z/W_FLOAT in v2..v5, FRONT_FACE after them
         const uint32_t vi_ = g.fixed(Rc::kV, 0), vj = g.fixed(Rc::kV, 1);
@@ -3062,6 +3064,31 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                     g.put(m);
                 }
                 ++param;
+                // two-sided: the back colour in the next parameter replaces the front one on back faces
+                if (in.sem == S::Sem::kColor && (opts.raster & kGcnFsTwoSide)) {
+                    if (param >= GcnPipeShader::kMaxParams) return false;
+                    out_meta.varyings[param] = {S::Sem::kBackColor, in.index, in.interp};
+                    const uint32_t ff = g.fixed(Rc::kV, out_meta.uses_frag_coord ? 6u : 2u);
+                    const Opd face = R(g.vreg(Rc::kS, 2, 2));
+                    g.valu(VOp::kCmpNeU, face, H(kInl0), R(ff));
+                    for (uint8_t c = 0; c < 4; ++c) {
+                        const Opd b = g.tv();
+                        MInst m;
+                        m.k = Mk::kIntrp, m.d = b, m.a = param, m.b = c;
+                        if (in.interp == S::Interp::kFlat) {
+                            m.op = 2, m.fl = kFEarly;
+                            g.put(m);
+                        } else {
+                            m.op = 0, m.s[0] = R(vi_), m.fl = kFEarly;
+                            g.put(m);
+                            m.op = 1, m.s[0] = R(vj), m.fl = kFDefReads | kFEarly;
+                            g.put(m);
+                        }
+                        const Opd f = R(g.io_reg(g.in_vr, i, c));
+                        g.valu(VOp::kCndmask, f, b, f, face);
+                    }
+                    ++param;
+                }
                 continue;
             }
             return false; // unsupported FS input semantic
@@ -3099,7 +3126,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 clip_idx[o.index] = static_cast<int32_t>(i);
                 out_meta.clip_dist_mask |= static_cast<uint8_t>(0xFu << (o.index * 4u));
             } else if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
-                       o.sem == S::Sem::kFog) {
+                       o.sem == S::Sem::kFog || o.sem == S::Sem::kBackColor) {
                 if (params >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[params] = {o.sem, o.index, o.interp};
                 const Opd v[4] = {outv(i, 0), outv(i, 1), outv(i, 2), outv(i, 3)};
@@ -3154,6 +3181,13 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         auto emit_mrt = [&](const Mrt& e, bool done) {
             Opd v[4];
             for (uint8_t c = 0; c < 4; ++c) v[c] = R(g.io_reg(g.out_vr, e.o, c));
+            if (opts.clamp_mask >> e.target & 1u) // to [0, 1] (NaN to 0, as v_max_f32 picks the number)
+                for (uint8_t c = 0; c < 4; ++c) {
+                    const Opd lo = g.tv(), hi = g.tv();
+                    g.valu(VOp::kMaxF, lo, H(kInl0), v[c]);
+                    g.valu(VOp::kMinF, hi, H(kInlF1), lo);
+                    v[c] = hi;
+                }
             const uint16_t fl = static_cast<uint16_t>(kFVm | (done ? kFDone : 0));
             uint8_t en = 0xF;
             VOp pk = VOp::kPkrtz;

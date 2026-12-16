@@ -166,12 +166,15 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   replaces them by (s, t, 0, 1), with PNT_SPRITE_TOP_1 for kPipeRsPointSpriteLowerLeft.
 - **Flat shading:** kPipeRsFlatShade sets FLAT_SHADE on the unqualified colour inputs, as
   radeonsi does (FLAT_SHADE_ENA is always on).
+- **Two-sided colours:** an FS variant (kGcnFsTwoSide) interpolates the back colour as the
+  parameter after each colour input and selects it where FRONT_FACE is 0. The VS exports
+  kBackColor outputs. Without one, SPI_PS_INPUT_CNTL routes the front colour.
+- **Colour clamp:** an FS variant clamps the outputs of float and normalized targets other than
+  UNORM to [0, 1] (v_max / v_min, NaN to 0). The CB clamps UNORM targets itself.
 - **Refused, named:**
-  - "two-sided colours";
   - "polygon stipple";
   - "smooth points";
-  - "smooth lines";
-  - "fragment colour clamp" on targets that are not UNORM.
+  - "smooth lines".
 
 ## Render targets and colour exports
 
