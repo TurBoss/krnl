@@ -39,8 +39,8 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   (`intel-common/hang.h`) is a new fence, a change of `ACTHD`, a unit in `INSTDONE` that gets done for the first time, or
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
   all draws, except in those outside of an open samples query.
-- It is checked when somebody waits for a fence or polls one, never by a timer. A lost fence counts as reached: OpenGL
-  has no robustness status here that would tell the client.
+- It is checked when somebody waits for a fence or polls one, and by `rest_hook` while work is unfinished. `recover()` names
+  the request that hung and the last one that was lost; see "GPU resets" in `gpu-3d-interface.md`.
 - The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers
   or query results, so longer draws are fine. Deleting a shader behind one still waits in the server.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).

@@ -21,10 +21,6 @@ constexpr uint32_t kInvalidateDwords = 3 * kPipeControlDwords;
 uint32_t rd(const Engine& e, uint32_t r) { return e.d->rd(e.base + r); }
 void wr(const Engine& e, uint32_t r, uint32_t v) { e.d->wr(e.base + r, v); }
 
-uint32_t hws_seqno(const Engine& e) {
-    return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsSeqno));
-}
-
 void dump(const Engine& e) {
     Device& d = *e.d;
     d.log(e.name, ~0ull, ": locked up");
@@ -32,7 +28,7 @@ void dump(const Engine& e) {
     d.log("  ctl ", rd(e, reg::kRingCtl), " acthd ", rd(e, reg::kActhd));
     d.log("  ipehr ", rd(e, reg::kIpehr), " ipeir ", rd(e, reg::kIpeir));
     d.log("  instdone ", rd(e, reg::kInstdone), " eir ", rd(e, reg::kEir));
-    d.log("  fence ", hws_seqno(e), " of ", e.seqno);
+    d.log("  fence ", seqno_done(e), " of ", e.seqno);
 }
 
 // xcs_resume(): an empty, disabled ring first, then the status page, then the ring.
@@ -75,12 +71,19 @@ bool recover(Engine& e) {
     dump(e);
     e.ok = false;
     e.watch.restart();
+    if (e.dirty) ++e.seqno, e.dirty = false; // commands that had no fence yet
+    const uint32_t hung = seqno_done(e) + 1, last = e.seqno, work = e.work;
     d.wr(reg::kGdrst, e.reset);
-    if (!d.wait(reg::kGdrst, e.reset, 0, 5000)) return d.fail("ring: engine reset timed out");
-    *reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsSeqno) = abi::cpu_to_le32(e.seqno);
-    e.ok = ring_start(e); // the setup needs a running ring
-    e.ok = e.ok && (!e.setup || e.setup(d));
+    if (!d.wait(reg::kGdrst, e.reset, 0, 5000)) {
+        (void)d.fail("ring: engine reset timed out");
+    } else {
+        *reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsSeqno) = abi::cpu_to_le32(e.seqno);
+        e.ok = ring_start(e); // the setup needs a running ring
+        e.ok = e.ok && (!e.setup || e.setup(d));
+    }
+    e.work = work, e.reset_log.add(hung);
     d.log(e.name, ~0ull, e.ok ? ": restarted" : ": disabled");
+    if (d.gpu_reset) d.gpu_reset(&d, {e.ok, true, e.render ? 0u : 1u, hung, last});
     return false;
 }
 
@@ -131,7 +134,7 @@ bool make_space(Engine& e, uint32_t bytes) {
     };
     if (e.space >= bytes || free()) return true;
     while (!e.d->wait_for(free, kHangLookUs))
-        if (e.watch.look(*e.d, e.base, e.render, hws_seqno(e))) return recover(e);
+        if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
     return true;
 }
 
@@ -168,6 +171,7 @@ bool ring_begin(Engine& e, uint32_t dwords) {
     const uint32_t bytes = (dwords + (e.empty_batch ? 2u : 0u) + (e.stale_tlb ? kInvalidateDwords : 0u) + kFenceDwords + 2u) * 4u;
     const uint32_t size = static_cast<uint32_t>(e.ring.size), left = size - e.tail;
     if (bytes >= size / 2 || !make_space(e, left < bytes ? left + bytes : bytes)) return false;
+    e.work += dwords != 0;
     // SNB PRM vol. 1 part 5, 2.1.5: the first instruction after every
     // tail update must start a batch, even when padding to wrap the ring.
     if (e.empty_batch) {
@@ -206,7 +210,11 @@ void ring_submit(Engine& e) {
     e.dirty = true;
 }
 
-bool seqno_passed(const Engine& e, uint32_t seqno) { return static_cast<int32_t>(hws_seqno(e) - seqno) >= 0; }
+uint32_t seqno_done(const Engine& e) {
+    return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsSeqno));
+}
+
+bool seqno_passed(const Engine& e, uint32_t seqno) { return static_cast<int32_t>(seqno_done(e) - seqno) >= 0; }
 
 namespace {
 // Commands behind the last fence get one when somebody asks for it.
@@ -223,13 +231,13 @@ bool close_fence(Engine& e, uint32_t seqno) {
 bool engine_wait(Engine& e, uint32_t seqno) {
     if (!e.ok || !close_fence(e, seqno)) return false;
     while (!e.d->wait_for([&] { return seqno_passed(e, seqno); }, kHangLookUs))
-        if (e.watch.look(*e.d, e.base, e.render, hws_seqno(e))) return recover(e);
+        if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
     return true;
 }
 
 bool engine_poll(Engine& e, uint32_t seqno) {
     if (!e.ok || seqno_passed(e, seqno) || !close_fence(e, seqno)) return true;
-    if (!e.watch.poll(*e.d, e.base, e.render, hws_seqno(e))) return false;
+    if (!e.watch.poll(*e.d, e.base, e.render, seqno_done(e))) return false;
     (void)recover(e);
     return true;
 }

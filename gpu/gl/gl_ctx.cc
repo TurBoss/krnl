@@ -5954,7 +5954,8 @@ static QueryPoll query_read(uint32_t id, uint64_t& v) {
     abi::DrmResp resp{};
     if (!drm_call(r, &resp)) return QueryPoll::kLost;
     const auto* p = reinterpret_cast<const uint8_t*>(g.shm_buf) + kResOff;
-    if (!abi::rd_le32(p + 4)) return QueryPoll::kPending;
+    const uint32_t state = abi::rd_le32(p + 4);
+    if (state != abi::kPipeQueryReady) return state ? QueryPoll::kLost : QueryPoll::kPending;
     v = abi::rd_le32(p + 8) | uint64_t{abi::rd_le32(p + 12)} << 32;
     return QueryPoll::kReady;
 }

@@ -62,6 +62,8 @@ struct Engine {
     bool   (*setup)(Device&) = nullptr; // first commands after a start and after the GT may have slept
     bool     setup_due = false;
     intel::HangWatch watch;
+    intel::ResetLog reset_log;
+    uint32_t work = 0;            // GpuWork::count
 };
 
 struct Power {
@@ -193,6 +195,7 @@ void ring_emit(Engine& e, uint32_t v);
 void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
 bool engine_wait(Engine& e, uint32_t seqno);
+uint32_t seqno_done(const Engine& e); // newest fence reached
 bool seqno_passed(const Engine& e, uint32_t seqno);
 bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: whether the fence is reached or lost
 bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it
