@@ -374,8 +374,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 HfsNode node{};
                 if (resolve_path(ring, sub, slen, &node)) {
-                    g_fids[slot] = OpenFid{true, false, node};
-                    rc = slot + 1;
+                    if (abi::must_create(msg.file_offset)) rc = abi::kErrExists;
+                    else g_fids[slot] = OpenFid{true, false, node}, rc = slot + 1;
                 } else {
                     rc = abi::kErrNoEnt;
                 }

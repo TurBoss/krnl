@@ -348,6 +348,7 @@ int execvp(const char* file, char* const argv[]) {
         memcpy(cand + pos, file, flen + 1u);
         execv(cand, argv);
         free(cand);
+        if (errno != ENOENT && errno != EACCES) return -1;
         if (*colon == '\0') break;
         p = colon + 1;
     }
@@ -549,7 +550,7 @@ int mkstemp(char* tmpl) {
             tmpl[len - 6 + static_cast<size_t>(i)] = kAlpha[static_cast<size_t>(random()) % 36u];
         }
         const int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (fd >= 0) return fd;
+        if (fd >= 0 || errno != EEXIST) return fd;
     }
     errno = EEXIST;
     return -1;

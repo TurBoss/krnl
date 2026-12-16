@@ -444,31 +444,36 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
     return rc;
 }
 
-// CPU temperature providers, spawned once with read-only register access (kCapHwmon).
+// CPU temperature and power counter providers, spawned once with read-only register access (kCapHwmon).
 void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, Report& report) {
     struct Provider {
         const char* mod;
         const char* bdf;
+        const char* kind;
         bool        want;
     };
-    static int32_t pids[2] = {-1, -1};
+    static int32_t pids[3] = {-1, -1, -1};
     bool intel = false;
 #ifdef KRNL_X86_HWMON
     uint32_t a = 0, b = 0, c = 0, d = 0;
     __cpuid(0, a, b, c, d);
     intel = b == 0x756E6547u && d == 0x49656E69u && c == 0x6C65746Eu; // GenuineIntel
 #endif
-    const Provider provs[2] = {
-        {"intel-temp-drv", "00:00.0", intel},
-        {"amd-temp-drv", k10_bdf, k10_bdf && k10_bdf[0]},
+    const Provider provs[] = {
+        {"intel-temp-drv", "00:00.0", "cpu cpu-temperature", intel},
+        {"amd-temp-drv", k10_bdf, nullptr, k10_bdf && k10_bdf[0]},
+        {"intel-power-drv", "00:00.0", "cpu cpu-power-counters", intel},
     };
-    for (size_t i = 0; i < 2; ++i) {
+    static_assert(sizeof(pids) / sizeof(pids[0]) == sizeof(provs) / sizeof(provs[0]));
+    for (size_t i = 0; i < sizeof(provs) / sizeof(provs[0]); ++i) {
         if (!provs[i].want) continue;
         if (pids[i] <= 0) {
             pids[i] = spawn_driver_proc(ring, provs[i].bdf, provs[i].mod, true, 0, abi::kCapServer | abi::kCapHwmon);
             if (pids[i] > 0) (void)resume_driver(ring, pids[i]);
         }
-        report << (i == 0 ? "cpu" : provs[i].bdf) << " cpu-temperature drv=" << provs[i].mod;
+        if (provs[i].kind) report << provs[i].kind;
+        else report << provs[i].bdf << " cpu-temperature";
+        report << " drv=" << provs[i].mod;
         if (pids[i] > 0) report << " pid=" << static_cast<uint32_t>(pids[i]);
         report << (pids[i] > 0 ? " role=hwmon state=bound\n" : " role=hwmon state=avail\n");
     }

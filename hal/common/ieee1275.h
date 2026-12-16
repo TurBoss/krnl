@@ -134,6 +134,27 @@ inline int32_t of_package_to_path(OfEntry entry, OfPhandle node,
     return static_cast<int32_t>(a.args[3]);
 }
 
+using PciRead32  = uint32_t (*)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
+using PciWrite32 = void (*)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
+
+// Finds the first virtio disk and network card with a legacy I/O BAR on a bus; io_base is the window onto PCI I/O space.
+inline void probe_legacy_virtio(PciRead32 rd, PciWrite32 wr, uint8_t bus, hal::PhysAddr io_base,
+                                hal::PhysAddr* blk_phys, hal::PhysAddr* net_phys) {
+    constexpr uint32_t kNet = 0x10001AF4u, kBlk = 0x10011AF4u;
+    for (uint8_t slot = 0; slot < 32; ++slot) {
+        const uint32_t id = rd(bus, slot, 0, 0x00);
+        hal::PhysAddr* const out = id == kBlk ? blk_phys : id == kNet ? net_phys : nullptr;
+        if (!out || *out != 0) continue;
+        uint32_t bar0 = rd(bus, slot, 0, 0x10);
+        if ((bar0 & ~0x3u) == 0u) {
+            wr(bus, slot, 0, 0x10, id == kBlk ? 0x1001u : 0x1081u);
+            bar0 = rd(bus, slot, 0, 0x10);
+        }
+        wr(bus, slot, 0, 0x04, (rd(bus, slot, 0, 0x04) & 0xFFFFu) | 0x05u); // I/O space, bus master
+        if ((bar0 & 1u) != 0u && (bar0 & ~0x3u) != 0u) *out = io_base + (bar0 & ~0x3u);
+    }
+}
+
 #if defined(__powerpc__) || defined(__powerpc64__)
 // PowerMac mac99 KeyLargo ESCC Z8530 serial (Channel A) & CUDA VIA1 bases.
 inline constexpr uintptr_t kEsccPage = 0x80013000u;
@@ -141,10 +162,15 @@ inline constexpr uintptr_t kEsccCtrl = kEsccPage + 0x20u;
 inline constexpr uintptr_t kEsccData = kEsccPage + 0x30u;
 inline constexpr uintptr_t kCudaBase = 0x80016000u;
 
-// PowerMac mac99 UniNorth PCI host bridge config & I/O windows.
+// PCI host bridge config & I/O windows: UniNorth of the G4, the AGP bridge of the U3 of the G5.
 inline constexpr uintptr_t kUniNorthPciIo   = 0xF2000000u;
+#if defined(__powerpc64__)
+inline constexpr uintptr_t kUniNorthCfgAddr = 0xF0800000u;
+inline constexpr uintptr_t kUniNorthCfgData = 0xF0C00000u;
+#else
 inline constexpr uintptr_t kUniNorthCfgAddr = 0xF2800000u;
 inline constexpr uintptr_t kUniNorthCfgData = 0xF2C00000u;
+#endif
 
 inline uint8_t mmio_r8(uintptr_t addr) {
     uint8_t v = *reinterpret_cast<volatile uint8_t*>(addr);
@@ -195,36 +221,7 @@ inline void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset
 }
 
 inline void probe_uninorth_virtio(hal::PhysAddr* blk_mmio_phys, hal::PhysAddr* net_mmio_phys) {
-    *blk_mmio_phys = 0;
-    *net_mmio_phys = 0;
-    for (uint8_t slot = 1; slot < 32; ++slot) {
-        const uint32_t id = pci_read32(0, slot, 0, 0x00);
-        if ((id & 0xFFFFu) != 0x1AF4u) continue;
-        const uint16_t dev = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
-        if (dev == 0x1001u && *blk_mmio_phys == 0) {
-            uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
-            if ((bar0 & ~0x3u) == 0u) {
-                pci_write32(0, slot, 0, 0x10, 0x00001001u);
-                bar0 = pci_read32(0, slot, 0, 0x10);
-            }
-            const uint32_t cmd = pci_read32(0, slot, 0, 0x04) & 0xFFFFu;
-            pci_write32(0, slot, 0, 0x04, cmd | 0x05u);
-            if ((bar0 & 1u) != 0u && (bar0 & ~0x3u) != 0u) {
-                *blk_mmio_phys = static_cast<hal::PhysAddr>(kUniNorthPciIo + (bar0 & ~0x3u));
-            }
-        } else if (dev == 0x1000u && *net_mmio_phys == 0) {
-            uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
-            if ((bar0 & ~0x3u) == 0u) {
-                pci_write32(0, slot, 0, 0x10, 0x00001081u);
-                bar0 = pci_read32(0, slot, 0, 0x10);
-            }
-            const uint32_t cmd = pci_read32(0, slot, 0, 0x04) & 0xFFFFu;
-            pci_write32(0, slot, 0, 0x04, cmd | 0x05u);
-            if ((bar0 & 1u) != 0u && (bar0 & ~0x3u) != 0u) {
-                *net_mmio_phys = static_cast<hal::PhysAddr>(kUniNorthPciIo + (bar0 & ~0x3u));
-            }
-        }
-    }
+    probe_legacy_virtio(pci_read32, pci_write32, 0, kUniNorthPciIo, blk_mmio_phys, net_mmio_phys);
 }
 
 // Send a 2-byte CUDA VIA1 command packet (0x0A = CUDA_POWERDOWN, 0x11 = CUDA_RESET_SYSTEM).

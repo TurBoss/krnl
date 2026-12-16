@@ -175,7 +175,7 @@ void Hardware::sleep_us(uint64_t us) {
         }
     }
     const uint32_t ms = static_cast<uint32_t>(us / 1000);
-    (void)usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms ? ms : 1, 13));
+    usr::sleep_ms(ring_, ms ? ms : 1);
 }
 
 void Hardware::global_lock(bool take) {

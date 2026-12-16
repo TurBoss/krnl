@@ -40,7 +40,7 @@ class Sys {
 public:
     void init(abi::IoRing* ring) { ring_ = ring; }
     void sleep_ms(uint32_t ms) const {
-        if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms ? ms : 1, 0));
+        if (ring_) usr::sleep_ms(*ring_, ms ? ms : 1);
     }
     void yield() const {
         if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
