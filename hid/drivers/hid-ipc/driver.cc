@@ -77,6 +77,7 @@ HidDev* probe_hid_ipc(abi::IoRing& ring) {
     d.ps2_fallback = probe_ps2(ring);
     d.base.name = "virtio-input";
     d.base.hw_present = true;
+    d.base.poll_ms = 10;
     d.base.poll_hw = hid_ipc_poll_hw;
     d.base.feed_scancode = hid_ipc_feed_scancode;
     d.base.feed_mouse_byte = hid_ipc_feed_mouse_byte;

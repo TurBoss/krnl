@@ -1,0 +1,64 @@
+// Intel GPU drivers: an engine that makes no progress counts as locked up
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace fb::intel {
+
+inline constexpr uint32_t kHangUs = 2000000;         // without any progress
+inline constexpr uint32_t kHangLookUs = kHangUs / 8; // a blocking wait looks this often
+
+// Looks at an engine with unfinished work, only when somebody asks for a fence: nothing wakes an idle machine for it.
+// Device: rd() and sys. base: registers of the engine. fence: the newest one reached.
+class HangWatch {
+public:
+    // While the caller blocks, every kHangLookUs; true when nothing moved for kHangUs. Sleeps end early, so the clock counts.
+    template <class Device> bool look(const Device& d, uint32_t base, bool render, uint32_t fence) {
+        const uint64_t now = d.sys.now_us(), gone = now ? now - last_ : kHangLookUs;
+        last_ = now;
+        return step(d, base, render, fence, gone);
+    }
+
+    // The same for a client that polls at its own pace; reading the clock takes longer than a poll
+    template <class Device> bool poll(const Device& d, uint32_t base, bool render, uint32_t fence) {
+        if (skip_) return --skip_, false;
+        const uint64_t now = d.sys.now_us(), gone = now - last_;
+        if (armed_ && gone < kHangUs / 64) return skip_ = fast_ = fast_ < 15 ? fast_ * 2 + 1 : 15, false;
+        last_ = now, fast_ = 0;
+        return step(d, base, render, fence, gone);
+    }
+
+    void restart() { armed_ = false; }
+
+private:
+    template <class Device> bool step(const Device& d, uint32_t base, bool render, uint32_t fence, uint64_t gone) {
+        uint32_t at[kPlaces] = {fence, d.rd(base + kActhd)};
+        for (size_t i = 2; render && i < kPlaces; ++i) at[i] = d.rd(kCounter[i - 2]);
+        const uint32_t units = d.rd(base + kInstdone);
+        if (!armed_ || __builtin_memcmp(at, at_, sizeof(at))) {
+            __builtin_memcpy(at_, at, sizeof(at));
+            units_ = units, still_ = 0;
+            return armed_ = true, false;
+        }
+        // Units that go back and forth are no progress, one that gets done for the first time is.
+        // A long pause of the caller says little about the engine.
+        still_ = units & ~units_ ? 0 : still_ + (gone < kHangLookUs ? static_cast<uint32_t>(gone) : kHangLookUs);
+        units_ |= units;
+        return still_ >= kHangUs;
+    }
+
+    static constexpr uint32_t kInstdone = 0x6c, kActhd = 0x74;
+    // They move while one long draw or dispatch runs: primitives, invocations of VS, GS, clipper and PS, GPGPU threads
+    static constexpr uint32_t kCounter[] = {0x2318, 0x2320, 0x2328, 0x2338, 0x2348, 0x2290};
+    static constexpr size_t kPlaces = 2 + sizeof(kCounter) / sizeof(*kCounter);
+    uint64_t last_ = 0;
+    uint32_t at_[kPlaces] = {}, units_ = 0, still_ = 0;
+    uint32_t skip_ = 0, fast_ = 0; // polls without a look at the clock, more of them while polls follow quickly
+    bool armed_ = false;
+};
+
+} // namespace fb::intel

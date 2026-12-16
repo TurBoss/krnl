@@ -185,6 +185,7 @@ struct DrawSetup {
     struct {
         uint64_t begin = 0, end = 0; // GPU addresses of the value before and after the draw, 0: not stored, not counted
     } count[kCountKinds];
+    bool statistics = false;              // StatisticsEnable of the windower: PS invocations show that a long draw goes on
 };
 
 // A dispatch: program, resources and workgroup counts
@@ -284,8 +285,9 @@ struct Render {
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
-             *rect_mono = nullptr, *rect_zs = nullptr, *rect_nearest = nullptr;
-    HwShader* rect_zs_w = nullptr;   // the same between W tiles, created on first use
+             *rect_mono = nullptr, *rect_nearest = nullptr;
+    HwShader* rect_zs[4] = {};       // + 1: between W tiles, + 2: scaled; all but the first created on first use
+    HwShader* rect_depth[2] = {};    // depth from a fetched or filtered texel, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[kScratchStages];  // shader scratch memory, grown on demand
@@ -444,9 +446,9 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
-// The pixels dr of the blit b, which read inside the source
+// The pixels dr of the blit b, which read inside the source. depth: into a depth buffer, from a float or UNORM view
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Blit& b,
-               abi::PipeFilter f, bool integer);
+               abi::PipeFilter f, bool integer, bool depth = false);
 // Average of the samples of src (filterable format): planes of a single-level array, or HwCaps::ms_blocks. A mirrored axis runs
 // from sr's far edge
 bool rect_resolve(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, uint32_t samples,
@@ -458,6 +460,8 @@ struct ZsCopy {
     gpu::pipe::Rect r;            // destination pixels
     uint32_t dl[2] = {}, sl[2] = {};
     int32_t scale[2] = {1, 1}, offset[2] = {}; // source pixel = scale * destination pixel + offset, scale 1 or -1
+    bool scaled = false;
+    gpu::pipe::BlitSteps steps[2]; // and this when scaled
     uint8_t mask = 0xf;
 };
 bool rect_copy_zs(Device& d, const ZsCopy& c);

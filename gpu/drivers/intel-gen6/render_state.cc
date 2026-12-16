@@ -578,7 +578,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     bool writable = false;
     for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
     T3DSTATE_WM wm;
-    wm.StatisticsEnable = s.count[kCountSamples].end != 0;
+    wm.StatisticsEnable = s.statistics;
     wm.BarycentricInterpolationMode = fs.bary_mask;
     wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;
     wm.LineAntialiasingRegionWidth = T3DSTATE_WM::_10pixels, wm.LineEndCapAntialiasingRegionWidth = T3DSTATE_WM::_05pixels;

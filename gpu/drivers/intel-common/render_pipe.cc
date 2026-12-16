@@ -710,6 +710,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!q[k]) continue;
         s->count[k] = {q[k]->counted ? 0 : q[k]->open.gtt, q[k]->open.gtt + 8}, counts = true;
     }
+    s->statistics = s->count[kCountSamples].end || !d.r3d->query[kCountSamples]; // no draw counts in somebody else's query
     if (ok) keep_zs(d.r3d->od, *s, hw_caps(d).zs_combined);
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));

@@ -35,7 +35,7 @@ constexpr uint32_t kStopRing = 1u << 8, kDisableLegacyMode = 1u << 3, kElCtrlLoa
 constexpr uint32_t kGdrst = 0x941c, kMsgIdleRcs = 0x8000, kMsgIdleBcs = 0x800c, kPwrgtDomainStatus = 0xa2a0;
 constexpr uint32_t kPatIndex = 0x4800, kLncfMocs = 0xb020, kOaTlbInv = 0xceec;
 constexpr uint32_t kCsbIdle = 0x7ff;
-constexpr uint32_t kHangUs = 2000000; // a request running longer has locked up the engine
+using intel::kHangLookUs;
 // Engine class in the context descriptor (L/gt/intel_engine_types.h).
 constexpr uint32_t kRenderClass = 0, kCopyClass = 3;
 
@@ -162,6 +162,9 @@ void csb_process(Engine& e) {
 
 bool engine_reset(Engine& e);
 
+// After a wait of kHangLookUs without result
+bool hung(Engine& e) { return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno)); }
+
 // Requests stay below half the ring; entering a half waits for the last request of its previous lap.
 bool ring_enter(Engine& e, uint32_t half) {
     if (half != e.half && e.half_seqno[half] && !engine_wait(e, e.half_seqno[half])) return false;
@@ -173,10 +176,11 @@ bool ring_enter(Engine& e, uint32_t half) {
 // execlists_submit_ports(): port 1 empty, port 0 our context, then load (L/gt/intel_execlists_submission.c:905-939).
 bool submit(Engine& e) {
     Device& d = *e.d;
-    if (!d.wait_for([&] {
-            csb_process(e);
-            return !e.pending;
-        }, kHangUs)) {
+    while (!d.wait_for([&] {
+        csb_process(e);
+        return !e.pending;
+    }, kHangLookUs)) {
+        if (!hung(e)) continue;
         d.log(e.name, ~0ull, ": ELSQ load not promoted");
         engine_dump(e);
         return engine_reset(e); // this request is lost with the others
@@ -288,6 +292,7 @@ bool engine_reset(Engine& e) {
     Device& d = *e.d;
     if (e.resetting) return e.ok = false;
     e.resetting = true;
+    e.watch.restart();
     const uint32_t last = e.seqno + (e.open ? 1u : 0u), lost = last - ld(hws(e) + kHwsSeqno);
     wr(e, kMiMode, reg::masked_en(kStopRing));
     wr(e, kRingMode, reg::masked_en(kPrefetchDisable)); // Wa_22011802037, with the wait for pending force wakes
@@ -439,18 +444,27 @@ void engine_dump(Engine& e) {
     d.log(e.name, ~0ull, ": seqno ", ld(hws(e) + kHwsSeqno));
 }
 
-bool engine_wait(Engine& e, uint32_t s) {
-    if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return false;
-    // the limit applies to a single request: it starts again whenever one completes
-    for (uint32_t last;;) {
-        if (seqno_passed(e, s)) return true;
-        last = e.done;
-        if (e.d->wait_for([&] { return seqno_passed(e, s); }, kHangUs)) return true;
-        if (e.done == last) break;
-    }
+namespace {
+bool lost(Engine& e, uint32_t s) {
     e.d->log(e.name, ~0ull, ": timeout waiting for seqno ", s);
     engine_dump(e);
     return engine_reset(e);
+}
+} // namespace
+
+bool engine_wait(Engine& e, uint32_t s) {
+    if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return false;
+    while (!e.d->wait_for([&] { return seqno_passed(e, s); }, kHangLookUs))
+        if (hung(e)) return lost(e, s);
+    return true;
+}
+
+bool engine_poll(Engine& e, uint32_t s) {
+    if (!e.ok || seqno_passed(e, s)) return true;
+    if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return true;
+    if (!e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done)) return false;
+    (void)lost(e, s);
+    return true;
 }
 
 bool engine_idle(Engine& e) { return request_flush(e) && (!e.seqno || engine_wait(e, e.seqno)); }
