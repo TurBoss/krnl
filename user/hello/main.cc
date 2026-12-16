@@ -349,6 +349,46 @@ uint32_t vm_stress_cycles(abi::IoRing& ring, uint32_t n, VmStressStats& st) {
     return 0;
 }
 
+// Free pages within 64 of want before timeout_ms, polled every 10 ms
+bool vm_free_back(abi::IoRing& ring, uint32_t want, uint32_t timeout_ms) {
+    for (uint32_t ms = 0;; ms += 10) {
+        if (parse_meminfo_field(ring, "free_pages=") + 64u >= want) return true;
+        if (ms >= timeout_ms) return false;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10u, 314));
+    }
+}
+
+// Killed and faulting children give back their pages before anyone reaps them; the reap still reports the code.
+uint32_t vm_stress_unreaped(abi::IoRing& ring) {
+    constexpr size_t kBytes = 2u * 1024u * 1024u;
+    constexpr uint32_t kPages = static_cast<uint32_t>(kBytes / kVmPage);
+    int32_t pids[2] = {-1, -1};
+    for (uint32_t k = 0; k < 2; ++k) {
+        const uint32_t free0 = parse_meminfo_field(ring, "free_pages=");
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 315));
+        if (pid == 0) {
+            uintptr_t va = 0;
+            if (vm_map(ring, kBytes, kVmRw, &va))
+                for (size_t o = 0; o < kBytes; o += kVmPage) reinterpret_cast<volatile uint8_t*>(va)[o] = 1;
+            if (k == 1) *reinterpret_cast<volatile uint32_t*>(kVmPage / 2) = 1; // user fault: killed
+            for (;;) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500u, 316));
+        }
+        if (pid < 0) return 80;
+        pids[k] = pid;
+        if (k == 0) {
+            uint32_t ms = 0;
+            while (parse_meminfo_field(ring, "free_pages=") + kPages > free0 && ms < 2000)
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10u, 317)), ms += 10;
+            if (ms >= 2000) return 81;
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 318)) != 0)
+                return 82;
+        }
+        if (!vm_free_back(ring, free0, 2000)) return 83 + k;
+    }
+    if (vm_wait(ring, pids[0]) != 137 || vm_wait(ring, pids[1]) < 128) return 85;
+    return 0;
+}
+
 uint32_t vm_stress_round(abi::IoRing& ring, size_t chunk, uint64_t churn_total, uint32_t cycles, VmStressStats& st) {
     uint32_t rc = vm_stress_churn(ring, chunk, churn_total, kVmRw | abi::kMapLazy, st);
     const size_t eager = (chunk / 2 < 2u * 1024u * 1024u) ? chunk / 2 : 2u * 1024u * 1024u;
@@ -357,6 +397,7 @@ uint32_t vm_stress_round(abi::IoRing& ring, size_t chunk, uint64_t churn_total, 
     if (rc == 0) rc = vm_stress_shm(ring, st);
     if (rc == 0) rc = vm_stress_shm_auto(ring, st);
     if (rc == 0) rc = vm_stress_cycles(ring, cycles, st);
+    if (rc == 0) rc = vm_stress_unreaped(ring);
     return rc;
 }
 
