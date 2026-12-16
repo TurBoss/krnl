@@ -633,8 +633,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         ino = resolve_symlink(ino);
                     }
                     const bool existed = ino >= 0;
-                    if (ino < 0 && !(msg.file_offset & abi::kOpenExisting) &&
-                        ((msg.file_offset & (abi::kOpenCreate | abi::kOpenWrite)) != 0)) {
+                    if (ino < 0 && (msg.file_offset & abi::kOpenCreate) != 0) {
                         if (pv.len() < sizeof(inodes[0].name) && parent_dir_ok(pdata)) {
                             for (size_t i = 0; i < kMaxInodes; ++i) {
                                 if (!inodes[i].used) {
