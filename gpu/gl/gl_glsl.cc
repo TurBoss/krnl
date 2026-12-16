@@ -2016,6 +2016,7 @@ uint32_t swizzle(const GlTexture& t, bool scalar) {
 abi::PipeTexTarget pipe_target(GLenum target) {
     return target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D : target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
          : target == GL_TEXTURE_CUBE_MAP ? abi::PipeTexTarget::kCube
+         : target == GL_TEXTURE_CUBE_MAP_ARRAY ? abi::PipeTexTarget::kCubeArray
          : target == GL_TEXTURE_1D_ARRAY ? abi::PipeTexTarget::k1DArray
          : target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? abi::PipeTexTarget::k2DArray
          : target == GL_TEXTURE_RECTANGLE ? abi::PipeTexTarget::kRect : abi::PipeTexTarget::k2D;
@@ -2032,6 +2033,7 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     case T::kRect: case T::kShadowRect: return kTgtRect;
     case T::k1DArray: case T::kShadow1DArray: return kTgt1DArray;
     case T::k2DArray: case T::kShadow2DArray: return kTgt2DArray;
+    case T::kCubeArray: case T::kShadowCubeArray: return kTgtCubeArray;
     case T::k2DMS: return kTgt2DMS;
     case T::k2DMSArray: return kTgt2DMSArray;
     default: return kTgtCount;
@@ -2056,7 +2058,7 @@ uint32_t absent_tex(uint32_t k, bool shadow, gpu::shader::TexRet ret) {
     constexpr abi::PipeFmt kFmts[4] = {abi::PipeFmt::kB8G8R8A8Unorm, abi::PipeFmt::kZ24UnormS8Uint, abi::PipeFmt::kR8G8B8A8Sint,
                                        abi::PipeFmt::kR8G8B8A8Uint};
     r.fmt = static_cast<uint32_t>(kFmts[kind]);
-    r.width = r.height = r.levels = 1u, r.depth = k == kTgtCube ? kCubeFaces : 1u;
+    r.width = r.height = r.levels = 1u, r.depth = k == kTgtCube || k == kTgtCubeArray ? kCubeFaces : 1u;
     r.target = static_cast<uint32_t>(pipe_target(tgt_enum(k)));
     if (tgt_ms(k)) r.pitch = sample_count(1u);
     h = gem_create(r);
@@ -2145,7 +2147,7 @@ void emit_textures(const ProgObj& p) {
             for (int c = 0; c < 4; ++c)
                 w[14 + c] = fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
             // Faces of cube maps filter by themselves without GL_TEXTURE_CUBE_MAP_SEAMLESS
-            const bool faces = k == kTgtCube && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
+            const bool faces = (k == kTgtCube || k == kTgtCubeArray) && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
             if (faces) hdr(w, GpuCmdOp::kPipeSetSampler, 19), w[18] = abi::kPipeSamplerCubeFaces;
             emit(kKeySamp + s * kMaxUnits + at, w, faces ? 19u : 18u);
         }
@@ -3056,7 +3058,7 @@ bool glsl_init() {
         o.max_geometry_texture_units = o.max_vertex_texture_units;
         o.max_combined_texture_units = lim(o.max_combined_texture_units + o.max_geometry_texture_units, kMaxTexUnits);
     }
-    o.texture_array = max_tex_layers() != 0u;
+    o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
     o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;

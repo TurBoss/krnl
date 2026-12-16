@@ -59,7 +59,7 @@ bool unpack(GLenum ifmt, uint32_t k, uint32_t w, uint32_t h, uint32_t z, GLenum 
     if (!out.resize(size_t{w} * h)) return set_err(GL_OUT_OF_MEMORY), false;
     const size_t bpp = px_bytes(format, type), row_px = g.unpack_row_len ? g.unpack_row_len : w;
     const size_t align = g.unpack_align ? g.unpack_align : 1u, stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-    const size_t img = k != kTgt2DArray ? 0u : (g.unpack_img_height ? g.unpack_img_height : h) * (size_t{g.unpack_skip_imgs} + z);
+    const size_t img = !tgt_depth_layers(k) ? 0u : (g.unpack_img_height ? g.unpack_img_height : h) * (size_t{g.unpack_skip_imgs} + z);
     const auto* src = static_cast<const uint8_t*>(pixels) + (img + g.unpack_skip_rows) * stride + g.unpack_skip_px * bpp;
     const GLenum base = base_internal_format(static_cast<GLint>(ifmt));
     if (gpu::bc::is_signed(comp_fmt(static_cast<GLint>(ifmt)))) {
@@ -141,7 +141,7 @@ GlTexture* bound(uint32_t k) {
 // 2D, cube map face and 2D array targets hold compressed images; kTgtCount for others
 uint32_t comp_target(GLenum target, bool sliced, uint32_t& face) {
     face = cube_face(target);
-    if (sliced) return target == GL_TEXTURE_2D_ARRAY && max_tex_layers() ? kTgt2DArray : kTgtCount;
+    if (const uint32_t k = tex_tgt(target); sliced) return tgt_depth_layers(k) && tgt_ok(k) ? k : kTgtCount;
     return face < kCubeFaces ? kTgtCube : target == GL_TEXTURE_2D ? kTgt2D : kTgtCount;
 }
 
@@ -281,7 +281,7 @@ void comp_copy_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level
 // Each level a 2x2 box reduction of the decoded one above, compressed again
 void comp_gen_mips(GlTexture& t) {
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
-    const uint32_t k = cube ? kTgtCube : tex_layered(t) ? kTgt2DArray : kTgt2D;
+    const uint32_t k = cube ? kTgtCube : tex_layered(t) ? tex_tgt(t.target) : kTgt2D;
     for (uint32_t f = cube ? 0u : kCubeFaces; f < (cube ? kCubeFaces : kCubeFaces + 1u); ++f) {
         const GlCompImage* base = comp_find(t, 0u, f);
         if (!base) continue;
@@ -333,7 +333,7 @@ namespace {
 
 void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei width, GLsizei height, GLsizei depth,
                 GLint border, GLsizei size, const void* data) {
-    const bool proxy = sliced ? target == GL_PROXY_TEXTURE_2D_ARRAY && max_tex_layers()
+    const bool proxy = sliced ? tgt_depth_layers(proxy_tgt(target)) && tgt_ok(proxy_tgt(target))
                               : target == GL_PROXY_TEXTURE_2D || target == GL_PROXY_TEXTURE_CUBE_MAP;
     if (size < 0) return set_err(GL_INVALID_VALUE);
     if (proxy) {

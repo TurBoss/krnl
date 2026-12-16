@@ -59,6 +59,7 @@ struct Options {
     uint32_t max_stage_blocks = 12, max_block_size = 65536;
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
     bool texture_gather = false; // GL_ARB_texture_gather, GL_ARB_texture_query_lod
+    bool cube_array = false; // GL_ARB_texture_cube_map_array
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
                                 // shaders, 330 the other OpenGL 3.3 features
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
@@ -97,6 +98,7 @@ enum class GlType : uint32_t {
     kUSampler1D = 0x8DD1, kUSampler2D = 0x8DD2, kUSampler3D = 0x8DD3, kUSamplerCube = 0x8DD4,
     kUSampler1DArray = 0x8DD6, kUSampler2DArray = 0x8DD7,
     kSamplerBuffer = 0x8DC2, kISampler2DRect = 0x8DCD, kISamplerBuffer = 0x8DD0, kUSampler2DRect = 0x8DD5, kUSamplerBuffer = 0x8DD8,
+    kSamplerCubeArray = 0x900C, kSamplerCubeArrayShadow = 0x900D, kISamplerCubeArray = 0x900E, kUSamplerCubeArray = 0x900F,
     kSampler2DMS = 0x9108, kISampler2DMS = 0x9109, kUSampler2DMS = 0x910A,
     kSampler2DMSArray = 0x910B, kISampler2DMSArray = 0x910C, kUSampler2DMSArray = 0x910D,
 };

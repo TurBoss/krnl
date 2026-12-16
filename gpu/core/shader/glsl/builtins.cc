@@ -154,16 +154,16 @@ struct TexFn {
     const char* name;
     uint8_t form; // TexMode | tProj | tOff
     uint8_t flags;
-    uint16_t samps; // bit per Samp
+    uint32_t samps; // bit per Samp
     bool old;       // names before GLSL 1.30: shadow lookups return vec4, float samplers only
 };
-constexpr uint16_t sb(Samp s) { return static_cast<uint16_t>(1u << static_cast<uint8_t>(s)); }
-constexpr uint16_t s1 = sb(Samp::k1D), s2 = sb(Samp::k2D), s3 = sb(Samp::k3D), sC = sb(Samp::kCube), s1S = sb(Samp::k1DShadow),
+constexpr uint32_t sb(Samp s) { return 1u << static_cast<uint8_t>(s); }
+constexpr uint32_t s1 = sb(Samp::k1D), s2 = sb(Samp::k2D), s3 = sb(Samp::k3D), sC = sb(Samp::kCube), s1S = sb(Samp::k1DShadow),
                    s2S = sb(Samp::k2DShadow), sR = sb(Samp::k2DRect), sRS = sb(Samp::k2DRectShadow), sCS = sb(Samp::kCubeShadow),
                    s1A = sb(Samp::k1DArray), s2A = sb(Samp::k2DArray), sRect = sR | sRS, s1AS = sb(Samp::k1DArrayShadow),
                    s2AS = sb(Samp::k2DArrayShadow), sMs = sb(Samp::k2DMS) | sb(Samp::k2DMSArray),
-                   sBuf = sb(Samp::kBuffer);
-constexpr uint16_t sPlain = s1 | s2 | s3, sArr = s1A | s2A, sProj = sPlain | s1S | s2S,
+                   sBuf = sb(Samp::kBuffer), sCA = sb(Samp::kCubeArray), sCAS = sb(Samp::kCubeArrayShadow);
+constexpr uint32_t sPlain = s1 | s2 | s3, sArr = s1A | s2A, sProj = sPlain | s1S | s2S,
                    sProjR = sProj | sRect;
 constexpr TexFn kTexFns[] = {
     {"texture1D", kTexImplicit, fDesk, s1, true},
@@ -214,15 +214,15 @@ constexpr TexFn kTexFns[] = {
     {"texture2DRectProjGradARB", kTexGrad | tProj, fDesk | fLod, sR, true},
     {"shadow2DRectGradARB", kTexGrad, fDesk | fLod, sRS, true},
     {"shadow2DRectProjGradARB", kTexGrad | tProj, fDesk | fLod, sRS, true},
-    {"texture", kTexImplicit, f130, sRect | sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
+    {"texture", kTexImplicit, f130, sRect | sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
     {"textureProj", kTexImplicit | tProj, f130, sProjR, false},
-    {"textureLod", kTexLod, f130, sPlain | sC | sArr | s1S | s2S | s1AS, false},
+    {"textureLod", kTexLod, f130, sPlain | sC | sCA | sArr | s1S | s2S | s1AS, false},
     {"textureOffset", kTexImplicit | tOff, f130, sRect | sPlain | sArr | s1S | s2S | s1AS, false},
     {"textureProjOffset", kTexImplicit | tProj | tOff, f130, sProjR, false},
     {"textureLodOffset", kTexLod | tOff, f130, sPlain | sArr | s1S | s2S | s1AS, false},
     {"textureProjLod", kTexLod | tProj, f130, sProj, false},
     {"textureProjLodOffset", kTexLod | tProj | tOff, f130, sProj, false},
-    {"textureGrad", kTexGrad, f130, sRect | sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
+    {"textureGrad", kTexGrad, f130, sRect | sPlain | sC | sCA | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
     {"textureGradOffset", kTexGrad | tOff, f130, sRect | sPlain | sArr | s1S | s2S | s1AS | s2AS, false},
     {"textureProjGrad", kTexGrad | tProj, f130, sProjR, false},
     {"textureProjGradOffset", kTexGrad | tProj | tOff, f130, sProjR, false},
@@ -232,15 +232,16 @@ constexpr TexFn kTexFns[] = {
 struct TexelFn {
     const char* name;
     In in;
-    uint16_t samps, flags;
+    uint32_t samps;
+    uint16_t flags;
 };
 constexpr TexelFn kTexelFns[] = {
     {"texelFetch", In::kTexelFetch, sPlain | sArr | sMs | sR | sBuf, f130},
     {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr | sR, f130},
-    {"textureSize", In::kTexSize, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect | sBuf, f130},
-    {"textureQueryLevels", In::kTexLevels, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fLevels},
-    {"textureQueryLOD", In::kTexLodq, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq},
-    {"textureGather", In::kTexGather, s2 | s2A | sC, fDesk | fGather},
+    {"textureSize", In::kTexSize, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect | sBuf, f130},
+    {"textureQueryLevels", In::kTexLevels, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fLevels},
+    {"textureQueryLOD", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq},
+    {"textureGather", In::kTexGather, s2 | s2A | sC | sCA, fDesk | fGather},
     {"textureGatherOffset", In::kTexGatherOffset, s2 | s2A, fDesk | fGather},
 };
 
@@ -310,7 +311,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     const bool samp = n && args[0].base == Base::kSampler && !args[0].arr();
     const Samp sk = samp ? args[0].samp : Samp::k2D;
     const SampShape ss = samp_shape(sk);
-    const bool cube = sk == Samp::kCube || sk == Samp::kCubeShadow;
+    const bool cube = ss.dims == 3 && sk != Samp::k3D, ref_arg = sk == Samp::kCubeArrayShadow; // the reference is an argument of its own
     auto finish = [&](In in, const Type& ret, uint32_t np) {
         for (int pass = 0; pass < (allow_conv ? 2 : 1); ++pass)
             if (np == n && match_args(out.params, args, n, pass, out.conv_mask)) {
@@ -356,18 +357,18 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         const bool proj = f.form & tProj, off = f.form & tOff;
         const uint8_t mode = f.form & 3;
         // 1D shadow coordinates leave .y unused; projective 1D and 2D lookups also take a vec4 with q in .w
-        const uint8_t nc = static_cast<uint8_t>((sk == Samp::k1DShadow ? 2 : ss.dims) + ss.array + ss.shadow);
+        const uint8_t nc = static_cast<uint8_t>((sk == Samp::k1DShadow ? 2 : ss.dims) + ss.array + (ss.shadow && !ref_arg));
         for (uint8_t q = proj ? static_cast<uint8_t>(nc + 1) : nc; q <= (proj ? 4 : nc); q = proj && q < 4 ? 4 : 5) {
             uint32_t np = 0;
             out.params[np++] = args[0], out.params[np++] = mk(Base::kFloat, q);
-            if (mode == kTexLod) out.params[np++] = mk(Base::kFloat);
+            if (mode == kTexLod || ref_arg) out.params[np++] = mk(Base::kFloat);
             if (mode == kTexGrad) out.params[np] = out.params[np + 1] = mk(Base::kFloat, ss.dims), np += 2;
             if (off) out.params[np++] = mk(Base::kInt, ss.dims);
             const Type ret = ss.shadow && !f.old ? mk(Base::kFloat) : mk(args[0].ret, 4);
             const uint32_t in = static_cast<uint32_t>(In::kTex) + f.form;
             if (finish(static_cast<In>(in), ret, np)) return 1;
             // The optional bias argument; rectangles have no mipmaps, 2D array shadow lookups no room for it
-            if (mode != kTexImplicit || sk == Samp::k2DRect || sk == Samp::k2DRectShadow || sk == Samp::k2DArrayShadow) continue;
+            if (mode != kTexImplicit || sk == Samp::k2DRect || sk == Samp::k2DRectShadow || sk == Samp::k2DArrayShadow || ref_arg) continue;
             out.params[np++] = mk(Base::kFloat);
             if (!finish(static_cast<In>(in + kTexBias), ret, np)) continue;
             if (sh.stage == Stage::kFragment) return 1;

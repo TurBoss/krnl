@@ -1094,6 +1094,12 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     else if (mode == kTexLod) op = Op::kTxl, s1 = src(bcast(extra[0], 4));
     else if (mode == kTexGrad) op = Op::kTxd, s1 = src(bcast(extra[0], 4)), s2 = src(bcast(extra[1], 4));
     else if (vs) op = Op::kTxl, s1 = src(fimm(0.0f));
+    if (sk == Samp::kCubeArrayShadow) { // TXB or TXL of level 0, the reference in .y
+        const Val lr = tmp(mk(Base::kFloat, 2));
+        emit(Op::kMov, dst(lr, 0, 1), src(fimm(0.0f)));
+        emit(Op::kMov, dst(lr, 0, 2), src(bcast(plain(a[2]), 4)));
+        op = vs ? Op::kTxl : Op::kTxb, s1 = src(lr);
+    }
     Inst& ins = emit(op, dst(r, 0, kMaskAll), src(coord), s1, s2);
     ins.unit = unit, ins.target = tt;
     for (int k = 0; k < 3; ++k) ins.offset[k] = no[k];

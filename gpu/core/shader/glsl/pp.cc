@@ -73,7 +73,7 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_explicit_attrib_location", "GL_ARB_texture_multisample",
                                      "GL_ARB_uniform_buffer_object", "GL_ARB_fragment_coord_conventions", "GL_ARB_compatibility",
                                      "GL_ARB_shader_bit_encoding", "GL_ARB_texture_gather", "GL_ARB_texture_query_lod",
-                                     "GL_ARB_texture_query_levels"};
+                                     "GL_ARB_texture_query_levels", "GL_ARB_texture_cube_map_array"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -628,7 +628,8 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
         const bool rect = ty.base == Base::kSampler && (ty.samp == Samp::k2DRect || ty.samp == Samp::k2DRectShadow);
         const bool ms = ty.base == Base::kSampler && (ty.samp == Samp::k2DMS || ty.samp == Samp::k2DMSArray);
         const bool arr = ty.base == Base::kSampler && ty.samp >= Samp::k1DArray && ty.samp <= Samp::k2DArrayShadow;
-        if ((!rect || ext[kExtTexRect]) && (!ms || ext[kExtTexMs]) && (!arr || ext[kExtTexArray] || v130())) {
+        const bool cube_arr = ty.base == Base::kSampler && (ty.samp == Samp::kCubeArray || ty.samp == Samp::kCubeArrayShadow);
+        if ((!cube_arr || ext[kExtCubeArray]) && (!rect || ext[kExtTexRect]) && (!ms || ext[kExtTexMs]) && (!arr || ext[kExtTexArray] || v130())) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
@@ -972,6 +973,7 @@ void Pp::do_extension(const Token* t, size_t n) {
         (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
         (id == kExtTexLod && (sh.es || !sh.opt.texture_lod)) || (id == kExtTexMs && (sh.es || !sh.opt.texture_ms)) ||
         ((id == kExtBitEnc || id == kExtTexLevels) && (sh.es || sh.opt.max_version < 130)) ||
+        (id == kExtCubeArray && (sh.es || !sh.opt.cube_array)) ||
         ((id == kExtTexGather || id == kExtTexLodq) && (sh.es || !sh.opt.texture_gather)) ||
         (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks)) || (id == kExtCompat && (sh.es || !ctx_compat || sh.opt.max_version < 140))) {
         Str s;
@@ -1158,6 +1160,7 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_ARB_explicit_attrib_location", 1);
         predefine("GL_ARB_fragment_coord_conventions", 1);
         if (sh.opt.max_version >= 130) predefine("GL_ARB_shader_bit_encoding", 1), predefine("GL_ARB_texture_query_levels", 1);
+        if (sh.opt.cube_array) predefine("GL_ARB_texture_cube_map_array", 1);
         if (sh.opt.texture_gather) predefine("GL_ARB_texture_gather", 1), predefine("GL_ARB_texture_query_lod", 1);
     }
     while (pos < raw.size()) {

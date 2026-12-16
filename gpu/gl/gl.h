@@ -1994,6 +1994,14 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_PROXY_TEXTURE_2D_ARRAY               0x8C1Bu
 #define GL_TEXTURE_BINDING_1D_ARRAY             0x8C1Cu
 #define GL_TEXTURE_BINDING_2D_ARRAY             0x8C1Du
+// GL_ARB_texture_cube_map_array
+#define GL_TEXTURE_CUBE_MAP_ARRAY               0x9009u
+#define GL_TEXTURE_BINDING_CUBE_MAP_ARRAY       0x900Au
+#define GL_PROXY_TEXTURE_CUBE_MAP_ARRAY         0x900Bu
+#define GL_SAMPLER_CUBE_MAP_ARRAY               0x900Cu
+#define GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW        0x900Du
+#define GL_INT_SAMPLER_CUBE_MAP_ARRAY           0x900Eu
+#define GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY  0x900Fu
 #define GL_MAX_ARRAY_TEXTURE_LAYERS             0x88FFu
 #define GL_TEXTURE_DEPTH                        0x8071u
 #define GL_TEXTURE_WRAP_R                       0x8072u
