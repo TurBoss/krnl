@@ -508,6 +508,7 @@ int32_t text_pipe(fb::FbDev* dev, const Surf& d, const Surf& atlas, bool backgro
     v.src = Source::kText, v.cover = atlas.info().bpp == 1 ? Cover::kBits : Cover::kTex;
     Pass ps(dev, c, d, v, Layout::kText, opaque ? CompOp::kSrc : CompOp::kOver);
     c.st.blend[0].color_mask = writes;
+    if (!(writes & 8) && d.info().bpp == 8) ps.v.out = Out::kRgba; // the colour's red instead of its alpha
     ps.cb[8] = f_le(1.0 / as.tex.width), ps.cb[9] = f_le(1.0 / as.tex.height);
     bind(c, 1, as, false);
     if (!ps.ready()) return kCpuPath;
@@ -841,15 +842,18 @@ void mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w
     Glyph g;
     g.x = x, g.y = y, g.w = w, g.h = h, g.fg = fg | 0xff000000u, g.bg = bg | 0xff000000u;
     if (!d.info().a.bits) return void(run_text(dev, to, a, true, &g, 1));
+    const Region dr{x, y, x + w, y + h};
+    bool ok = true;
     if (d.info().bpp > 8) { // the background clears alpha, the glyph draw keeps it
         Quad q;
         q.x = x, q.y = y, q.w = w, q.h = h;
         Paint p;
         p.color = bg & 0xffffffu;
-        const Region dr{x, y, x + w, y + h};
-        if (composite_pipe(dev, d, p, {}, {}, &q, 1, dr) == 0 && text_pipe(dev, d, a, true, &g, 1, dr, 0x7) == 0)
-            return void(++g_2d_hw);
+        ok = composite_pipe(dev, d, p, {}, {}, &q, 1, dr) == 0;
+    } else { // kA8 takes the low byte
+        g.fg = 0xff000000u | (fg & 0xff) << 16, g.bg = 0xff000000u | (bg & 0xff) << 16;
     }
+    if (ok && text_pipe(dev, d, a, true, &g, 1, dr, 0x7) == 0) return void(++g_2d_hw);
     ++g_2d_sw;
     CpuTarget t(dev, d);
     if (!t.begin()) return;

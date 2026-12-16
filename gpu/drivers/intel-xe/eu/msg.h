@@ -41,7 +41,8 @@ enum class Param : uint8_t {
     kU, kV, kR, kAi, kRef, kBias, kLod, kMinLod, kDudx, kDudy, kDvdx, kDvdy, kDrdx, kDrdy, kSi, kMcsLow, kMcsHigh,
     kOffU, kOffV, kPad,
 };
-// coords: 1..4 texture coordinates including the array index. Returns false when the message has no such form.
+// coords: 1..4 texture coordinates including the array index. Returns false when the message has no such form. Before Gfx7
+// all coordinates come first, in fixed places when other parameters follow.
 bool sampler_params(Sample op, uint32_t coords, bool array, bool min_lod, gpu::Vec<Param>& out, const Gen& g = gfx12());
 
 // Header dword 2: texel offsets -8..7, gathered component and the response channels to leave out.
@@ -50,7 +51,7 @@ constexpr uint32_t sampler_header(int32_t off_u, int32_t off_v, int32_t off_r, u
            (static_cast<uint32_t>(off_r) & 0xf) | skip_channels << 12 | gather << 16;
 }
 
-// --- legacy data port (Gfx7.5 to Gfx12.5) ---
+// --- legacy data port (Gfx7.5 to Gfx12.5; on Gfx6 scratch memory is reached through the render cache) ---
 
 // Before Gfx8 kBtiCoherent is the only stateless surface (Gen::stateless_bti)
 inline constexpr uint8_t kBtiCoherent = 255, kBtiSlm = 254, kBtiStateless = 253, kBtiBindless = 252;
@@ -123,8 +124,9 @@ Msg rt_read(const RtMsg& m, const Gen& g = gfx12());
 enum class Urb : uint8_t { kAtomicMov = 4, kAtomicInc = 5, kAtomicAdd = 6, kWrite = 7, kRead = 8, kFence = 9 };
 Msg urb(Urb op, uint32_t offset, bool per_slot, bool channel_mask, const Gen& g = gfx12()); // offset in OWORDs
 
-// Gfx7 URB access of two vertices or primitives with vec4s interleaved in registers: header dword 0 / 1 handles, 3 / 4 offsets
-// with per_slot, 5 channel mask in bits 15:8. Offsets in 32 byte units, 16 byte ones for a single OWORD.
+// Gfx6 and 7 URB access of two vertices or primitives with vec4s interleaved in registers: header dword 0 / 1 handles, 3 / 4 offsets
+// with per_slot, 5 channel mask in bits 15:8. Offsets in 32 byte units, 16 byte ones for a single OWORD. Gfx6 has writes
+// only, of whole units, without per_slot and channel masks.
 struct UrbVec4Msg {
     bool read = false, oword = false, per_slot = false;
     bool complete = false; // last write of a vertex shader

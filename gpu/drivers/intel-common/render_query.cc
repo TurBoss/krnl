@@ -84,7 +84,7 @@ uint64_t timestamp_hook(FbDev* self) {
 
 bool store_time(Device& d, uint64_t addr) {
     Batch b;
-    timestamp(b, addr);
+    timestamp(d, b, addr);
     return render_submit(d, b);
 }
 

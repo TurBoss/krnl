@@ -932,7 +932,7 @@ void emit_finish(Batch& b) {
 }
 
 // The flush and invalidation at the start of every draw batch make the stores visible to it.
-bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first) {
+bool emit_store(Device&, Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first) {
     constexpr uint32_t kHeader = 3, kMaxQwords = 510; // per command, the limit xe_migrate.c uses
     uint32_t* q = nullptr;
     if (first) end_of_pipe(b, b.alloc(16, 16, &q), true);
@@ -959,7 +959,7 @@ bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_
 }
 
 // Written once the commands before it have finished and their targets are flushed
-void timestamp(Batch& b, uint64_t addr) {
+void timestamp(Device&, Batch& b, uint64_t addr) {
     PIPE_CONTROL pc;
     pc.RenderTargetCacheFlushEnable = pc.DepthCacheFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
     pc.DepthStallEnable = true; // Wa_1409600907

@@ -1933,7 +1933,10 @@ extern "C" int main(int argc, char** argv) {
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex[zs]);
                     glUseProgram(p);
-                    glUniform1i(glGetUniformLocation(p, "n"), n);
+                    GLint got = 0; // may be more than requested
+                    glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_SAMPLES, &got);
+                    ok = got >= n && ok;
+                    glUniform1i(glGetUniformLocation(p, "n"), got);
                     glRecti(0, 0, 64, 64);
                     glUseProgram(0);
                     static uint8_t a[64 * 64 * 4], b[64 * 64 * 4];
