@@ -119,7 +119,7 @@ struct Query {
             while (*a && *a == *b) ++a, ++b;
             if (!*a && (!*b || (array && b[0] == '[' && b[1] == '0' && b[2] == ']' && !b[3]))) return i;
             // a captured element or block named without its "[0]"
-            if (!*b && a[0] == '[' && a[1] == '0' && a[2] == ']' && !a[3]) return i;
+            if (!array && !*b && a[0] == '[' && a[1] == '0' && a[2] == ']' && !a[3]) return i;
         }
         return GL_INVALID_INDEX;
     }
