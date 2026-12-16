@@ -2283,13 +2283,17 @@ void test_compute_shared() {
     cs_memory_barrier();
     submit();
     const auto* res = reinterpret_cast<const uint32_t*>(r.map);
+    char msg[160] = "workgroup sums and shared atomic counts";
     bool good = true;
     for (uint32_t g = 0; g < kGroups; ++g) {
         uint32_t sum = 0, odd = 0;
         for (uint32_t i = 0; i < 64; ++i) sum += v[g * 64 + i], odd += v[g * 64 + i] & 1;
+        if (good && (res[2 * g] != sum || res[2 * g + 1] != odd))
+            snprintf(msg, sizeof(msg), "workgroup sums and shared atomic counts: group %u got %u %u, want %u %u (counts %u %u %u %u %u)",
+                     g, res[2 * g], res[2 * g + 1], sum, odd, res[1], res[3], res[5], res[7], res[9]);
         good &= res[2 * g] == sum && res[2 * g + 1] == odd;
     }
-    check(good, "workgroup sums and shared atomic counts");
+    check(good, msg);
     free_buffer(b);
     free_buffer(r);
     free_cs(c);
