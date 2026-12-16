@@ -308,6 +308,7 @@ constexpr uint32_t  kGcnImgFmt16                = 2u;
 constexpr uint32_t  kGcnImgFmt8_8               = 3u;
 constexpr uint32_t  kGcnImgFmt32                = 4u;
 constexpr uint32_t  kGcnImgFmt16_16             = 5u;
+constexpr uint32_t  kGcnImgFmt2_10_10_10        = 9u;
 constexpr uint32_t  kGcnImgFmt8_8_8_8           = 10u;
 constexpr uint32_t  kGcnImgFmt32_32             = 11u;
 constexpr uint32_t  kGcnImgFmt16_16_16_16       = 12u;
@@ -421,6 +422,9 @@ constexpr uint32_t  kWbRptrIdx                  = 0u;
 constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
+struct GcnPipeShader;
+constexpr uint32_t  kGcnMetaShaders             = 10u; // internal clear and blit shaders (gcn_pipe.cc)
+
 struct GcnDev {
     FbDev        base{};
     uintptr_t    mmio = 0;
@@ -471,6 +475,8 @@ struct GcnDev {
     bool         sh_ic_dirty = true;
     uint64_t     last_pipe_cb_vram = ~0ULL;
     uint64_t     last_pipe_zs_vram = ~0ULL;
+    GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
+    gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
 
     int32_t      cur_x = 0;
     int32_t      cur_y = 0;
@@ -541,6 +547,7 @@ void     gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl,
 void     gcn_emit_prim_type(GcnDev* d, uint32_t prim);
 bool     gcn_emit_dma_fill(GcnDev* d, uint64_t dst_mc, uint32_t val, uint32_t bytes);
 bool     gcn_emit_dma_copy(GcnDev* d, uint64_t dst_mc, uint64_t src_mc, uint32_t bytes);
+void gcn_reserve_vb(GcnDev* d, uint32_t bytes);
 uint64_t gcn_alloc_vb(GcnDev* d, uint32_t bytes, volatile uint32_t** out_cpu);
 void     gcn_emit_static_init(GcnDev* d);
 
