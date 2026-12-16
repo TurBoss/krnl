@@ -3578,7 +3578,7 @@ bool glsl_tex_base_ready(GlTexture& t) {
     TexImage comp{};
     if (const GlCompImage* im = comp_find(t, b, kCubeFaces)) {
         t.ifmt = im->ifmt, t.base_fmt = base_internal_format(static_cast<GLint>(im->ifmt));
-        comp = TexImage{t.serial, b, 0u, im->w, im->h, 1u, tex_pipe_fmt(t), kCubeFaces}, ti = &comp;
+        comp = TexImage{t.serial, b, 0u, im->w, im->h, im->d, tex_pipe_fmt(t), kCubeFaces}, ti = &comp;
     }
     if (!ti || ti->fmt != tex_pipe_fmt(t)) return false;
     const bool is3d = t.target == GL_TEXTURE_3D;
@@ -3988,16 +3988,16 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
 void glsl_comp_load(GlTexture& t, const GlCompImage& im) {
     const uint32_t l = im.level;
     if (!t.pipe_handle || l >= t.pipe_levels || im.ifmt != t.ifmt || im.w != (t.pipe_w >> l ? t.pipe_w >> l : 1u) ||
-        im.h != (t.pipe_h >> l ? t.pipe_h >> l : 1u))
+        im.h != (t.pipe_h >> l ? t.pipe_h >> l : 1u) || im.d != tex_slices(t, t.pipe_d, l))
         return;
     tex_image_drop(t.serial, l, im.face);
     tex_mark_defined(t, im.face, l);
-    glsl_comp_upload(t, im, 0u, 0u, im.w, im.h);
+    for (uint32_t z = 0; z < im.d; ++z) glsl_comp_upload(t, comp_layer(im, z), 0u, 0u, im.w, im.h);
 }
 
 // Block rows in kTexWrite chunks, split where a row exceeds one command
 void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    const uint32_t layer = im.face < kCubeFaces ? im.face : 0u;
+    const uint32_t layer = im.face < kCubeFaces ? im.face : im.z;
     if (!t.pipe_handle || !(tex_levels(t, im.face) >> im.level & 1u)) return;
     if (t.pipe_fmt != im.fmt) {
         DynArray<uint32_t> px{};

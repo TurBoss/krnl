@@ -986,12 +986,14 @@ static void pack_ds_texel(const DsTexel& t, GLenum format, GLenum type, uint8_t*
 static void read_comp_image(const GlCompImage& im, GLenum format, GLenum type, void* pixels) {
     const GlContext& g = ctx();
     const void* p = pixels;
-    if (!px_buffer_ptr(true, format, type, static_cast<GLsizei>(im.w), static_cast<GLsizei>(im.h), 1, p) || !p) return;
+    if (!px_buffer_ptr(true, format, type, static_cast<GLsizei>(im.w), static_cast<GLsizei>(im.h),
+                       static_cast<GLsizei>(im.d), p) || !p) return;
     DynArray<uint32_t> px{};
-    if (comp_decode(im, 0u, 0u, im.w, im.h, px)) {
+    for (uint32_t z = 0; z < im.d && comp_decode(comp_layer(im, z), 0u, 0u, im.w, im.h, px); ++z) {
         const size_t bpp = px_bytes(format, type), row_px = g.pack_row_len ? g.pack_row_len : im.w;
         const size_t align = g.pack_align ? g.pack_align : 1u, stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-        auto* dst = static_cast<uint8_t*>(const_cast<void*>(p)) + g.pack_skip_rows * stride + g.pack_skip_px * bpp;
+        const size_t img = im.d > 1u ? (g.pack_img_height ? g.pack_img_height : im.h) * (size_t{g.pack_skip_imgs} + z) : 0u;
+        auto* dst = static_cast<uint8_t*>(const_cast<void*>(p)) + (img + g.pack_skip_rows) * stride + g.pack_skip_px * bpp;
         const GLenum base = base_internal_format(static_cast<GLint>(im.ifmt));
         for (uint32_t y = 0; y < im.h; ++y)
             for (uint32_t x = 0; x < im.w; ++x)

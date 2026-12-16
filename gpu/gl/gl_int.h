@@ -201,10 +201,11 @@ struct GlTexture : GlSampling {
 };
 // Block data of a compressed image (gl_compress.cc)
 struct GlCompImage {
-    uint32_t serial, level, face, w, h; // texture serial; cube map face or kCubeFaces
+    uint32_t serial, level, face, w, h, d; // texture serial; cube map face or kCubeFaces; array layers
     GLenum   ifmt;
     abi::PipeFmt fmt;
-    uint8_t* blocks;
+    uint8_t* blocks; // of the layers in turn
+    uint32_t z;      // of a single layer from comp_layer()
 };
 constexpr uint8_t kPipeStaleBase = 1u << 0;
 constexpr uint8_t kPipeStaleMips = 1u << 1;
@@ -1233,19 +1234,20 @@ abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC format
 uint32_t comp_query_formats(GLint* out);      // GL_COMPRESSED_TEXTURE_FORMATS, returns their count
 const GlCompImage* comp_find(const GlTexture& t, uint32_t level, uint32_t face);
 uint32_t comp_size(const GlCompImage& im);    // bytes of its blocks
+GlCompImage comp_layer(const GlCompImage& im, uint32_t z);
 void comp_drop(uint32_t serial, uint32_t level, uint32_t face);
 void comp_drop_all(uint32_t serial);
 void comp_release();
 // Texels of a rectangle as tight A8R8G8B8
 bool comp_decode(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out);
 void comp_tex_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLenum ifmt, uint32_t w, uint32_t h,
-                    GLenum format, GLenum type, const void* pixels);
-void comp_tex_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLint x, GLint y, GLsizei w, GLsizei h,
-                        GLenum format, GLenum type, const void* pixels);
-void comp_copy_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLint xoff, GLint yoff, GLint x, GLint y,
-                         GLsizei w, GLsizei h);
+                    uint32_t d, GLenum format, GLenum type, const void* pixels);
+void comp_tex_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
+                        GLsizei d, GLenum format, GLenum type, const void* pixels);
+void comp_copy_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLint xoff, GLint yoff, GLint zoff,
+                         GLint x, GLint y, GLsizei w, GLsizei h);
 void comp_gen_mips(GlTexture& t);
-// Compressed image into the pipe texture: the whole image if it fits the mip chain, or a rectangle of a loaded one
+// Compressed image into the pipe texture: the whole image if it fits the mip chain, or a rectangle of one loaded layer
 void glsl_comp_load(GlTexture& t, const GlCompImage& im);
 void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 // Fixed-function BO of a texture: level 0 storage, and texels of one of its levels
