@@ -88,7 +88,7 @@ void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei
 
 // Most work ends within a few polls; longer waits sleep between them, so other clients are served
 void glint::sync_finish() {
-    if (!ctx().glsl) return; // drivers without the pipe run synchronously
+    if (!has_glsl(ctx())) return; // drivers without queries run synchronously
     query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kFinishQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence));
     query_cmd(abi::GpuCmdOp::kPipeQueryEnd, kFinishQuery);
     uint64_t v;
@@ -117,10 +117,10 @@ GLsync glFenceSync(GLenum condition, GLbitfield flags) {
     size_t i = 0;
     while (i < g.syncs.count && g.syncs[i].allocated) ++i;
     if (i == g.syncs.count && !g.syncs.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), nullptr;
-    g.syncs[i] = GlSync{true, g.glsl == nullptr}; // drivers without the pipe run synchronously
+    g.syncs[i] = GlSync{true, !has_glsl(g)}; // drivers without queries run synchronously
     flush_tris();
     const GLsync s = reinterpret_cast<GLsync>(i + 1u);
-    if (g.glsl) {
+    if (has_glsl(g)) {
         query_cmd(abi::GpuCmdOp::kPipeQueryBegin, sync_query(s), static_cast<uint32_t>(abi::PipeQueryType::kFence));
         query_cmd(abi::GpuCmdOp::kPipeQueryEnd, sync_query(s));
     }
@@ -136,7 +136,7 @@ void glDeleteSync(GLsync sync) {
     if (begin_reject() || !sync) return;
     GlSync* o = find_sync(sync);
     if (!o) return set_err(GL_INVALID_VALUE);
-    if (ctx().glsl) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, sync_query(sync));
+    if (has_glsl(ctx())) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, sync_query(sync));
     *o = GlSync{};
 }
 

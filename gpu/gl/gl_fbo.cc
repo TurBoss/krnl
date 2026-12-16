@@ -16,6 +16,7 @@ namespace glint {
 // Zeroed render target; float and sRGB formats are stored as single-level pipe textures
 uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt, uint32_t samples) {
     abi::DrmReq r{};
+    if (const uint32_t a = ctx().pipe_caps.target_align; a > 1u) w = (w + a - 1u) / a * a; // columns beside the image
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     r.width = w, r.height = h;
     if (samples || fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_wide(fmt) || fmt_is_int(fmt)) {
@@ -112,7 +113,9 @@ GLenum rb_base(GLenum f) {
 }
 
 // Depth and stencil renderbuffers are packed, Z16 on fixed-function hardware without 24-bit depth
-bool zs_packed(const GlContext& g) { return g.glsl || (g.caps & abi::kDrmCapDepth24); }
+bool zs_packed(const GlContext& g) {
+    return has_glsl(g) || (hw_fixed(g) ? g.z_is_24s8 : (g.caps & abi::kDrmCapDepth24) != 0u);
+}
 
 } // namespace
 
@@ -230,7 +233,7 @@ GLenum fbo_status(GlContext& g, const GlFbo& f) {
         const uint32_t i = color_att(buf);
         return buf == GL_NONE || (i < kMaxDrawBuffers && f.att[kAttColor + i].type != GL_NONE);
     };
-    if (!g.glsl) {
+    if (!has_glsl(g)) {
         for (GLenum b : f.draw_bufs)
             if (!has(b)) return GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER;
         if (!has(f.read_buf)) return GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER;
@@ -247,9 +250,9 @@ GLenum fbo_status(GlContext& g, const GlFbo& f) {
         (d.type != s.type || d.name != s.name || d.level != s.level || d.layer != s.layer || d.layered != s.layered))
         return GL_FRAMEBUFFER_UNSUPPORTED;
     if (s.type != GL_NONE && !zs_packed(g)) return GL_FRAMEBUFFER_UNSUPPORTED;
-    // Attachments of one size: the fixed-function path addresses depth with the colour pitch
+    // Attachments of one size: fixed-function hardware addresses depth with the colour pitch
     uint32_t w = 0, h = 0;
-    for (uint32_t i = 0; i < kAttCount && !g.glsl; ++i) {
+    for (uint32_t i = 0; i < kAttCount && !has_glsl(g); ++i) {
         if (f.att[i].type == GL_NONE) continue;
         if (w && (im[i].w != w || im[i].h != h)) return GL_FRAMEBUFFER_UNSUPPORTED;
         w = im[i].w, h = im[i].h;
@@ -419,7 +422,12 @@ bool fb_place(GlContext& g, const GlAttach& a, const Image& im, uint32_t rows, b
     GlTexture* t = find_tex(g, a.name);
     TexPlace at;
     const bool cube = t && t->target == GL_TEXTURE_CUBE_MAP;
-    if (t && fbo_direct(g) && tex_place(*t, a.level, cube ? a.layer : kCubeFaces, at) && at.fmt == store_fmt(t->base_fmt, im.fmt)) {
+    auto direct = [&] {
+        if (!hw_fixed(g)) return at.fmt == store_fmt(t->base_fmt, im.fmt);
+        const uint32_t align = g.pipe_caps.target_align;
+        return (glsl_fmt_caps(at.fmt, 0u) & abi::kFmtCapRender) && (!align || im.w % align == 0u);
+    };
+    if (t && fbo_direct(g) && tex_place(*t, a.level, cube ? a.layer : kCubeFaces, at) && direct()) {
         if (t->pipe_stale) tex_pipe_refresh(*t);
         if (draw) t->gem_stale = true;
         // Reads take layer 0
@@ -878,9 +886,9 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
             attachment == GL_BACK_LEFT) {
             type = GL_FRAMEBUFFER_DEFAULT, base = window_base(g);
         } else if (attachment == GL_DEPTH || attachment == GL_STENCIL) {
-            const bool has = attachment == GL_DEPTH ? g.z_bo != 0u : g.z_bo && (g.z_is_24s8 || g.glsl);
+            const bool has = attachment == GL_DEPTH ? g.z_bo != 0u : g.z_bo && (g.z_is_24s8 || has_glsl(g));
             type = has ? GL_FRAMEBUFFER_DEFAULT : GL_NONE;
-            depth = attachment == GL_DEPTH && has ? (g.z_is_24s8 || g.glsl ? 24 : 16) : 0;
+            depth = attachment == GL_DEPTH && has ? (g.z_is_24s8 || has_glsl(g) ? 24 : 16) : 0;
             stencil = attachment == GL_STENCIL && has ? 8 : 0;
         } else {
             return set_err(GL_INVALID_ENUM);
@@ -1006,8 +1014,9 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
         r->width = w, r->height = r->rows = h;
         // Defined initial contents: depth 1 (float depth 0), stencil 0, colour black (alpha 1 where the format has none)
         cs_reserve(16u);
-        if (r->samples) {
-            glsl_init_samples(r->handle, zs);
+        const bool no_alpha = base == GL_RGB || base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_RED || base == GL_RG;
+        if (r->samples || !old_3d(g)) {
+            glsl_init_image(r->handle, zs, !no_alpha ? 0u : fmt_is_int(r->fmt) ? 1u : __builtin_bit_cast(uint32_t, 1.0f));
         } else if (r->fmt == abi::PipeFmt::kZ24UnormS8Uint) {
             cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClearDepthStencil, 4u));
             cs_push(r->handle);
@@ -1020,8 +1029,7 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
         } else if (r->fmt == kColorFmt) {
             cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
             cs_push(r->handle);
-            cs_push(base == GL_RGB || base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_RED || base == GL_RG
-                        ? 0xff000000u : 0u);
+            cs_push(no_alpha ? 0xff000000u : 0u);
         }
     }
     for (size_t i = 0; i < g.fbos.count; ++i)
@@ -1230,9 +1238,8 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
         return read_comp_image(*ci, format, type, pixels);
     }
     // Images kept apart from the mip chain read from their own texture
-    if (!tex_image(g, *tp, static_cast<uint32_t>(level), w, h, face) &&
-        !(g.glsl && (stored = glsl_tex_stored(*tp, static_cast<uint32_t>(level), face, w, h, d))))
-        return;
+    if (TexPlace at; g.glsl && tex_place(*tp, static_cast<uint32_t>(level), face, at)) w = at.w, h = at.h, d = at.d, stored = at.stored ? at.handle : 0u;
+    else if (!tex_image(g, *tp, static_cast<uint32_t>(level), w, h, face)) return;
     GlTexture& t = *tp;
     // GL_DEPTH_STENCIL reads need stencil in the image (EXT_packed_depth_stencil)
     if (depth_base(format) != depth_base(t.base_fmt) || (format == GL_DEPTH_STENCIL && t.base_fmt != format) ||

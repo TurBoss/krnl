@@ -10,6 +10,7 @@ namespace {
 
 // GL 2.1 table 4.2
 bool valid_factor(GLenum f, bool dst) {
+    if (!fixed_factor_ok(f, dst)) return false;
     switch (f) {
     case GL_ZERO: case GL_ONE: case GL_SRC_COLOR: case GL_ONE_MINUS_SRC_COLOR: case GL_DST_COLOR:
     case GL_ONE_MINUS_DST_COLOR: case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA: case GL_DST_ALPHA:
@@ -23,7 +24,8 @@ bool valid_factor(GLenum f, bool dst) {
 }
 
 bool valid_equation(GLenum e) {
-    return e == GL_FUNC_ADD || e == GL_FUNC_SUBTRACT || e == GL_FUNC_REVERSE_SUBTRACT || e == GL_MIN || e == GL_MAX;
+    return (e == GL_FUNC_ADD || e == GL_FUNC_SUBTRACT || e == GL_FUNC_REVERSE_SUBTRACT || e == GL_MIN || e == GL_MAX) &&
+           fixed_equation_ok(e);
 }
 
 // Draw buffers [first, end) of a command: all of them, or the one at buf
