@@ -626,7 +626,9 @@ bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot,
         if (af == 1u) {
             out.emit(S::Op::kKill);
         } else {
-            out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3)), S::csrc(0, slot, S::swz_rep(0)));
+            // the colour is clamped to [0, 1] before the test (GL 2.1 section 3.11.2)
+            out.emit(S::Op::kMov, S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3))).dst.sat = true;
+            out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::csrc(0, slot, S::swz_rep(0)));
             out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
         }
         out.emit(S::Op::kMov, S::odst(o, out.outputs[o].mask), S::rsrc(col));
@@ -634,6 +636,8 @@ bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot,
     for (S::Inst in : code) {
         if (in.op == S::Op::kRet) epilogue();
         if (in.dst.file == S::File::kOutput && in.dst.index == o) in.dst.file = S::File::kTemp, in.dst.index = col;
+        for (S::Src& src : in.src)
+            if (src.file == S::File::kOutput && src.index == o) src.file = S::File::kTemp, src.index = col;
         out.code.push(in);
     }
     epilogue();
