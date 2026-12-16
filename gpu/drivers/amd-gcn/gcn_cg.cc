@@ -3604,6 +3604,12 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         } else {
             for (uint32_t k = 0; k < mrt.size(); ++k) add(ir.outputs[mrt[k]].index, mrt[k]);
         }
+        // one colour unwritten: the other stands in for it (gpu::sw blends colour 0 as the second one)
+        int32_t color0 = -1;
+        for (uint32_t k = 0; k < mrt.size() && color0 < 0; ++k)
+            if (ir.outputs[mrt[k]].index == 0u) color0 = static_cast<int32_t>(mrt[k]);
+        if (opts.dual_src && color0 < 0 && color1 >= 0) out_meta.mrt_mask |= 1u, add(0u, static_cast<uint32_t>(color1));
+        if (opts.dual_src && color1 < 0) color1 = color0;
         if (opts.dual_src && color1 >= 0) out_meta.mrt_mask |= 2u, add(1u, static_cast<uint32_t>(color1));
         auto emit_mrt = [&](const Mrt& e, bool done) {
             Opd v[4];

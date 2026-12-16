@@ -89,6 +89,11 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   elements, BUF formats, view swizzle. TXF is BUFFER_LOAD_FORMAT_XYZW with IDXEN, so indices past
   NUM_RECORDS read 0. TXS returns NUM_RECORDS. max_texel_buffer is 2^27.
 - **Blits:** all sampled formats draw.
+  - pipe_blit_region takes the single-sampled blits that pipe_blit's rectangles cannot express:
+    - Scaled colour blits cut by the clip or the surface edges draw once over the clipped pixels,
+      with the source coordinates of blit_span at their ends.
+    - Depth/stencil between depth formats, or of one aspect, into the DB layout (GL's copies into
+      depth textures) take the depth pass and the stencil bit passes of the multisampled copies.
   - Integer words pass through raw into integer targets. Integer and non-integer formats do not mix
     ("blit between integer and other formats").
   - sRGB decodes in the T# and encodes in the CB. Unscaled copies within one sRGB format use UNORM
@@ -388,8 +393,10 @@ verified.
     colour.
   - CB_TARGET_MASK is 0 when the FS exports neither colour, which radeonsi does to avoid a hang.
   - Stoney (RB+) also sets DISABLE_DUAL_QUAD and SX_MRT0/1_BLEND_OPT 0.
-  - Refused by name: "dual-source blending without a second colour", "... with several targets"
-    and "... on target" n.
+  - With one of the two colours unwritten, the shader exports the other to both MRT0 and MRT1
+    (gpu::sw also blends colour 0 as the second colour); GL and Vulkan leave the value undefined.
+    A shader that writes neither colour draws nothing (CB_TARGET_MASK 0).
+  - Refused by name: "dual-source blending with several targets" and "... on target" n.
 - **Integer clears:** use the colour words as sent.
 - **Caps:** kPipeFeatSrgb and kPipeFeatFmtWide are set, so GL and VK offer sRGB, SNORM, 16-bit,
   packed float and integer formats.
