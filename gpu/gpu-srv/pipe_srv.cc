@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gpu-srv/pipe_srv.h"
+#include "gpu-srv/draw2d.h"
 #include "core/mem.h"
 #include "core/util/sw_2d.h"
 
@@ -372,6 +373,8 @@ int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint3
         return abi::kErrInval;
     const auto row = static_cast<uint32_t>(f.row_bytes(w)), first = static_cast<uint32_t>(uint64_t{x} * f.bpp / 8);
     if (uint64_t{row} * h > uint64_t{words - 8u} * 4u) return abi::kErrInval;
+    int32_t rc;
+    if (host_write_2d(dev, v, x, y, w, h, cmd + 32, row, rc)) return rc;
     if (hw_mode(dev) && v.in_vram && dev->pipe_write) {
         for (uint32_t r = 0; r < h; ++r)
             if (!bo_write(dev, v, uint64_t{y + r} * v.pitch + first, cmd + 32 + size_t{r} * row, row)) return abi::kErrInval;

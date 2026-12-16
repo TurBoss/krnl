@@ -307,10 +307,12 @@ enum class Fmt2d : uint32_t {
 //   mask alpha m (alpha of any format, 1 for X formats): s *= m
 //   dst = s * Fs + dst * Fd, factors by CompOp, saturated and rounded to nearest
 // Without a source, s is the colour c, premultiplied unless kCompStraight is set. Destinations without alpha read
-// alpha 1. Pixels outside the rectangles never change. Same-format kSrc without scaling is exact, everything else
-// within 1 step of the destination format (2 with kCompLinear). Rectangles draw in order; source and mask are
-// read as they were before the command, also when they overlap the destination. Rectangles with a zero or negative
-// destination size or without source pixels draw nothing. Invalid commands fail before anything is drawn.
+// alpha 1. Pixels outside the rectangles never change. Same-format kSrc without scaling is exact. Otherwise
+// one rectangle is within 1 step of the destination format for kClear, kSrc, kDst and kAdd, and within 2 for the
+// operators with other factors: a GPU may round the colour and the factors to the precision of the destination
+// before it blends. kCompLinear adds 1 step. Rectangles draw in order; source and mask are read as they were before
+// the command, also when they overlap the destination. Rectangles with a zero or negative destination size or
+// without source pixels draw nothing. Invalid commands fail before anything is drawn.
 enum class CompOp : uint32_t { //   Fs       Fd
     kClear,       //   0        0
     kSrc,         //   1        0
@@ -340,7 +342,7 @@ constexpr uint32_t comp_rect_words(bool src, bool mask) { return 4u + (src ? 4u 
 //   16-bit cell numbers, two per word (low half first): glyph i covers the cell at x + i * cell width and shows
 //   atlas cell n, counted in rows of atlas width / cell width cells; a number past the atlas is a blank glyph.
 // A pixel with coverage m becomes fg * m Over dst; with kTextBackground bg Over dst first. Atlas rectangles must lie
-// inside the atlas. The atlas must not overlap the destination. Rounding as for kComposite.
+// inside the atlas. The atlas must not overlap the destination. Rounding as for kOver.
 constexpr uint32_t kTextBackground = 1u << 0;
 constexpr uint32_t kTextCells      = 1u << 1;
 constexpr uint32_t kTextWords = 10, kTextRunWords = 4; // words before the runs, words of a run header

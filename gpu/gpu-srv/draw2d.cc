@@ -556,6 +556,21 @@ Fmt2d with_alpha(Fmt2d f) {
     }
 }
 
+// Draws pixels of a CPU surface with the layout of d, padding bits included, at (x, y); src holds w x h pixels from (sx, sy).
+int32_t send_pixels(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const Surf& src,
+                    uint32_t sx, uint32_t sy) {
+    Surf to = d, from = src;
+    to.fmt = from.fmt = with_alpha(d.v.fmt);
+    Quad q;
+    q.x = x, q.y = y, q.w = w, q.h = h;
+    q.s[0] = {sx + 0.5, 1.0, static_cast<int32_t>(sx), static_cast<int32_t>(sx + w)};
+    q.s[1] = {sy + 0.5, 1.0, static_cast<int32_t>(sy), static_cast<int32_t>(sy + h)};
+    Paint p;
+    p.has_src = true;
+    const int32_t rc = composite_pipe(dev, to, p, from, {}, &q, 1, {x, y, x + w, y + h});
+    return rc == kCpuPath ? abi::kErrNotImpl : rc;
+}
+
 // Destination of a CPU path. Surfaces only the GPU can write are drawn in a heap copy that is sent back as a whole.
 class CpuTarget {
     fb::FbDev* dev_;
@@ -578,16 +593,7 @@ public:
             if (d_.v.in_vram && dev_->pipe_cpu_wrote) dev_->pipe_cpu_wrote(dev_, d_.v.vram, d_.v.size);
             return 0;
         }
-        Surf to = d_, from = view;
-        to.fmt = from.fmt = with_alpha(d_.v.fmt);
-        Quad q;
-        q.x = r.x0, q.y = r.y0, q.w = r.x1 - r.x0, q.h = r.y1 - r.y0;
-        q.s[0] = {r.x0 + 0.5, 1.0, static_cast<int32_t>(r.x0), static_cast<int32_t>(r.x1)};
-        q.s[1] = {r.y0 + 0.5, 1.0, static_cast<int32_t>(r.y0), static_cast<int32_t>(r.y1)};
-        Paint p;
-        p.has_src = true;
-        const int32_t rc = composite_pipe(dev_, to, p, from, {}, &q, 1, r);
-        return rc == kCpuPath ? abi::kErrNotImpl : rc;
+        return send_pixels(dev_, d_, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, view, r.x0, r.y0);
     }
 };
 
@@ -970,6 +976,16 @@ void fill_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint32_t w
 void blit_2d(fb::FbDev* dev, const BoView& d, const BoView& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
              uint32_t w, uint32_t h) {
     if (d.fmt != Fmt2d::kNative && s.fmt != Fmt2d::kNative) blit_fmt(dev, native(d), native(s), dx, dy, sx, sy, w, h);
+}
+
+bool host_write_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rows,
+                   uint32_t pitch, int32_t& rc) {
+    if (!host_only(dev, d)) return false;
+    Surf src = native(d);
+    src.v.in_vram = false, src.v.cpu = const_cast<uint8_t*>(rows), src.v.size = uint64_t{pitch} * h;
+    src.v.width = w, src.v.height = h, src.v.pitch = pitch;
+    rc = send_pixels(dev, native(d), x, y, w, h, src, 0, 0);
+    return true;
 }
 
 int32_t exec_2d(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t words) {

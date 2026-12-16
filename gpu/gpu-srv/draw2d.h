@@ -22,6 +22,10 @@ void fill_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint32_t w
 void blit_2d(fb::FbDev* dev, const BoView& d, const BoView& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
              uint32_t w, uint32_t h);
 
+// Uploads rows in the format of d when only the GPU can write that surface; false: the caller writes memory itself.
+bool host_write_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rows,
+                   uint32_t pitch, int32_t& rc);
+
 // Offscreen VRAM of the server core; freed ranges must be idle.
 bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off);
 void vram_free(uint64_t off, uint64_t bytes);
