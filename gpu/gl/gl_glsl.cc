@@ -95,15 +95,15 @@ struct FfUnitKey {
 // Vertex outputs of a fixed-function vertex stage feeding a fragment program: texture coordinate sets (bits
 // 0-7), the secondary colour and the fog coordinate (the positive eye distance or GL_FOG_COORD)
 constexpr uint32_t kFfIoSecondary = 1u << 8, kFfIoFog = 1u << 9;
-// Fixed-function program key: state bits, texgen mode codes of units 0 and 1 (3 bits per coordinate)
+// Fixed-function program key: state bits, texgen mode codes per coordinate set (3 bits per coordinate)
 struct FfKey {
     uint64_t  state = 0;
-    uint32_t  gen = 0;
+    uint16_t  gen[kMaxTexCoords]{};
     uint32_t  pvm = 0; // per-vertex material slots (kPvmSlots) read from attributes
     uint32_t  io = 0;  // vertex outputs a fragment program reads: kFfIo*
     FfUnitKey unit[kFfPipeUnits]{};
     bool operator==(const FfKey& o) const {
-        return state == o.state && gen == o.gen && pvm == o.pvm && io == o.io &&
+        return state == o.state && pvm == o.pvm && io == o.io && __builtin_memcmp(gen, o.gen, sizeof(gen)) == 0 &&
                __builtin_memcmp(unit, o.unit, sizeof(unit)) == 0;
     }
 };
@@ -2074,6 +2074,14 @@ uint32_t ff_tex_target(GlContext& g, uint32_t unit) {
 }
 
 // 0 off, 1 object linear, 2 eye linear, 3 sphere map, 4 normal map, 5 reflection map
+uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c);
+// Mode codes of the four coordinates of a unit, 3 bits each
+uint16_t ff_gen_codes(const GlTexUnit& tu) {
+    uint32_t v = 0;
+    for (uint32_t c = 0; c < 4u; ++c) v |= ff_gen_code(tu, c) << (c * 3u);
+    return static_cast<uint16_t>(v);
+}
+
 uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c) {
     if (!(tu.gen_en >> c & 1u)) return 0u;
     const GLenum m = tu.gen_mode[c];
@@ -2134,8 +2142,7 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
     }
     const uint32_t sum = g.color_sum_en ? 1u : 0u;
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
-        if (k.unit[u].mode)
-            for (uint32_t c = 0; c < 4u; ++c) k.gen |= ff_gen_code(g.tex_units[u], c) << (u * 12u + c * 3u);
+        if (k.unit[u].mode) k.gen[u] = ff_gen_codes(g.tex_units[u]);
     k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
               uint64_t{sum} << 31 | lmodel << 32 | uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46;
     return k;
@@ -2236,8 +2243,6 @@ void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u) {
 
 void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const uint64_t key = fk.state;
-    const bool t0 = fk.unit[0].mode != 0u || (fk.io & 1u);
-    const bool t1 = fk.unit[1].mode != 0u || (fk.io & 2u);
     const uint32_t af = (key >> 8) & 7u;
     const uint32_t fm = (key >> 11) & 3u;
     const bool lit = ((key >> 13) & 1u) != 0u;
@@ -2272,7 +2277,8 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         sb_add(vs, "void main() {\n");
         sb_add(vs, "  gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n");
         uint32_t gen_all = 0; // bit per mode code in use
-        for (uint32_t i = 0; i < 8u; ++i) gen_all |= 1u << (fk.gen >> (i * 3u) & 7u);
+        for (uint32_t u = 0; u < kMaxTexCoords; ++u)
+            for (uint32_t c = 0; c < 4u; ++c) gen_all |= 1u << (fk.gen[u] >> (c * 3u) & 7u);
         const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu);
         if (need_ep) sb_add(vs, "  vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n");
         // Texture coordinate generation (GL 2.1 section 2.11.4)
@@ -2285,12 +2291,13 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
                 sb_add(vs, "  vec2 tsph = tm != 0.0 ? tr.xy / tm + 0.5 : vec2(0.5);\n");
             }
         }
-        for (uint32_t u = 0; u < 2u; ++u) {
-            if (!(u ? t1 : t0)) continue;
+        // Coordinate sets the fixed-function texture units or a fragment program read
+        for (uint32_t u = 0; u < kMaxTexCoords; ++u) {
+            if (!((u < kFfPipeUnits && fk.unit[u].mode) || (fk.io >> u & 1u))) continue;
             const char unit[2] = {static_cast<char>('0' + u), 0};
             sb_add(vs, "  {\n    vec4 tc = gl_MultiTexCoord"); sb_add(vs, unit); sb_add(vs, ";\n");
             for (uint32_t c = 0; c < 4u; ++c) {
-                const uint32_t m = fk.gen >> (u * 12u + c * 3u) & 7u;
+                const uint32_t m = fk.gen[u] >> (c * 3u) & 7u;
                 if (!m) continue;
                 const char comp[2] = {"stpq"[c], 0}, plane[2] = {"STRQ"[c], 0}, xyz[2] = {"xyz"[c < 3 ? c : 0], 0};
                 sb_add(vs, "    tc."); sb_add(vs, comp); sb_add(vs, " = ");
@@ -2306,13 +2313,6 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
             }
             sb_add(vs, "    gl_TexCoord["); sb_add(vs, unit); sb_add(vs, "] = gl_TextureMatrix["); sb_add(vs, unit);
             sb_add(vs, "] * tc;\n  }\n");
-        }
-        // Further coordinate sets a fragment program reads
-        for (uint32_t u = 2; u < 8u; ++u) {
-            if (!(fk.io >> u & 1u)) continue;
-            const char unit[2] = {static_cast<char>('0' + u), 0};
-            sb_add(vs, "  gl_TexCoord["); sb_add(vs, unit); sb_add(vs, "] = gl_TextureMatrix["); sb_add(vs, unit);
-            sb_add(vs, "] * gl_MultiTexCoord"); sb_add(vs, unit); sb_add(vs, ";\n");
         }
         // Signed eye z, abs() per fragment: a primitive crossing the eye plane must not interpolate |z| (GL 2.1 3.10)
         if ((fk.io & kFfIoFog) || fm != 0u)
@@ -2563,10 +2563,7 @@ FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp) {
     }
     const GlContext& g = ctx();
     for (FfUnitKey& u : k.unit) u = FfUnitKey{};
-    k.gen = 0;
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u)
-        if (io >> u & 1u)
-            for (uint32_t c = 0; c < 4u; ++c) k.gen |= ff_gen_code(g.tex_units[u], c) << (u * 12u + c * 3u);
+    for (uint32_t u = 0; u < kMaxTexCoords; ++u) k.gen[u] = io >> u & 1u ? ff_gen_codes(g.tex_units[u]) : 0u;
     k.state &= ~(uint64_t{7} << 8 | uint64_t{3} << 11); // alpha test and fog belong to the fragment program
     if (io & kFfIoFog) k.state |= uint64_t{1} << 11;
     if ((io & kFfIoSecondary) && !(k.state >> 13 & 1u)) k.state |= uint64_t{1} << 24;
