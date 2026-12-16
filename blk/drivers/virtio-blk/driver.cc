@@ -154,8 +154,9 @@ struct VirtioBlkDev {
         }
         // A spin count is not a disk timeout. Give slow writes up to
         // another two seconds without monopolizing the CPU.
-        const auto sleep = usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10u, 111);
-        for (uint32_t ticks = 0; ticks < 200u && *used_idx_ptr != avail_idx; ++ticks) {
+        const auto sleep = usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 111);
+        const uint64_t until = usr::clock_us(ring) + 2000000u;
+        while (*used_idx_ptr != avail_idx && usr::clock_us(ring) < until) {
             while (usr::ring_call(ring, sleep) == abi::kErrAgain) {}
             blk_mb();
         }

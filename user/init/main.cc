@@ -84,19 +84,22 @@ int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint
     return usr::ring_call(ring, sq);
 }
 
-// The task of that name in /proc/ps ("#<id> <name> <state> ...") which has not exited, otherwise -1
-int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t fallback) {
+// The known task in /proc/ps ("#<id> <name> <state> ..."), or one of that name, which has not exited; otherwise -1.
+// A program from a file has another name there.
+int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t known) {
     usr::Vec<char> ps;
-    if (!usr::read_all(ring, "/proc/ps", ps)) return fallback;
+    if (!usr::read_all(ring, "/proc/ps", ps)) return known;
     int32_t found = -1;
     for (const char* p = ps.data(); *p;) {
         if (*p++ != '#') continue;
         int32_t id = 0;
         while (*p >= '0' && *p <= '9') id = id * 10 + (*p++ - '0');
         while (*p == ' ') ++p;
-        if (!starts_with(p, name)) continue;
-        p += usr::cstr_len(name);
-        if (p[0] == ' ' && p[1] != '\0' && p[1] != 'Z') found = id;
+        const char* const word = p;
+        while (*p && *p != ' ') ++p;
+        if (p[0] != ' ' || p[1] == '\0' || p[1] == 'Z') continue;
+        if (id == known) return id;
+        if (starts_with(word, name) && word + usr::cstr_len(name) == p) found = id;
     }
     return found;
 }
@@ -245,6 +248,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls", svcs[2].pid);
 #endif
 
+    // 3. Serve /proc/svc for live service inspection and supervised restarts. Early requests wait for the loop below.
+    static constexpr char kSvcPath[] = "/proc/svc";
+    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                          reinterpret_cast<uintptr_t>(kSvcPath),
+                                                          sizeof(kSvcPath) - 1, 0, 12));
+    if (ep < 0) {
+        usr::queue_exit(ring, 1);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
 #ifdef KRNL_GUI
     // Graphical desktop/terminal boot: start the devices, then term (-> sh over PTY).
     daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
@@ -253,7 +267,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (daemons[6].pid >= 0) wait_for_service(ring, "/dev/dri/card0", daemons[6].pid);
     (void)spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0);
 #else
-    // 3. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
+    // 4. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
     // so hello (#6) cannot preempt init and claim PID #7 before sh is spawned on slower targets.
     {
         static constexpr char kHello[] = "hello";
@@ -276,17 +290,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (daemons[4].pid >= 0) wait_for_service(ring, "/dev/drivers", daemons[4].pid);
     (void)file_contains(ring, "/dev/drivers", "\n");
 #endif
-
-    // 4. Serve /proc/svc for live service inspection and supervised restarts.
-    static constexpr char kSvcPath[] = "/proc/svc";
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                          reinterpret_cast<uintptr_t>(kSvcPath),
-                                                          sizeof(kSvcPath) - 1, 0, 12));
-    if (ep < 0) {
-        usr::queue_exit(ring, 1);
-        abi::sys_ring_enter(&ring, 0);
-        for (;;) {}
-    }
 
     uint32_t restarts = 0;
     uint32_t read_count = 0;

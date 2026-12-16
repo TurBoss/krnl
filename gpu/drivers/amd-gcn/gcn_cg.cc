@@ -93,7 +93,7 @@ enum class VOp : uint8_t {
     kMov, kCvtF32I32, kCvtF32U32, kCvtU32F32, kCvtI32F32, kFract, kTrunc, kCeil, kRndne, kFloor, kExp, kLog, kRcp,
     kRsq, kSqrt, kSin, kCos, kNot,
     kCndmask, kAddF, kSubF, kSubrevF, kMulF, kMinF, kMaxF, kMinI, kMaxI, kMinU, kMaxU, kLshrrev, kAshrrev, kLshlrev,
-    kAnd, kOr, kXor, kMadmk, kMadak, kAddI, kSubI, kSubrevI, kPkrtz,
+    kAnd, kOr, kXor, kMadmk, kMadak, kAddI, kSubI, kSubrevI, kPkrtz, kPknormI16, kPknormU16, kPkU16U32, kPkI16I32,
     kCmpLtF, kCmpEqF, kCmpLeF, kCmpGtF, kCmpNeqF, kCmpGeF,
     kCmpLtI, kCmpEqI, kCmpLeI, kCmpGtI, kCmpNeI, kCmpGeI,
     kCmpLtU, kCmpEqU, kCmpLeU, kCmpGtU, kCmpNeU, kCmpGeU,
@@ -110,6 +110,7 @@ constexpr VDesc kVOps[] = {
     {0x18, 0x11, kV2, 0}, {0x1A, 0x12, kV2, 0}, {0x1B, 0x13, kV2, kComm}, {0x1C, 0x14, kV2, kComm},
     {0x1D, 0x15, kV2, kComm}, {0x20, 0x17, kV2, kLitK}, {0x21, 0x18, kV2, kLitK}, {0x25, 0x19, kV2, kComm | kCarry},
     {0x26, 0x1A, kV2, kCarry}, {0x27, 0x1B, kV2, kCarry}, {0x2F, 0x296, kV2, kViV3},
+    {0x2D, 0x294, kV2, kViV3}, {0x2E, 0x295, kV2, kViV3}, {0x30, 0x297, kV2, kViV3}, {0x31, 0x298, kV2, kViV3},
     {0x01, 0x41, kVC, 0}, {0x02, 0x42, kVC, kComm}, {0x03, 0x43, kVC, 0}, {0x04, 0x44, kVC, 0},
     {0x0D, 0x4D, kVC, kComm}, {0x06, 0x46, kVC, 0},
     {0x81, 0xC1, kVC, 0}, {0x82, 0xC2, kVC, kComm}, {0x83, 0xC3, kVC, 0}, {0x84, 0xC4, kVC, 0},
@@ -639,47 +640,81 @@ struct Cg {
     struct DstPlan {
         Opd target[4]; // where the result of component c is written
         uint32_t ir[4]; // IR component vreg (kNone: scratch array)
-        bool deferred = false;
+        bool def[4] = {}; // component c through a temp, copied (or stored to the scratch array) by commit_dst
+        uint8_t order[4] = {0, 1, 2, 3}; // evaluation order of the components (kLater)
         Opd arr_off, arr_cond;
         uint32_t arr_imm = 0;
     };
     DstPlan dp;
 
-    // Hazard of writing the destination in place: kAll any source, kLater sources of later components (comp_first),
-    // kNone (all sources read before the first write)
+    // Hazard of writing a destination component in place: kAll any source, kLater sources of components evaluated
+    // later (comp_first ranges, dp.order), kNone (all sources read before the first write); only hazards defer
     enum class Haz : uint8_t { kAll, kLater, kNone };
     uint32_t comp_first[5] = {};
+    bool reads(uint8_t j, uint32_t r) const {
+        for (uint32_t i = comp_first[j]; i < comp_first[j + 1]; ++i)
+            if (src_regs[i] == r) return true;
+        return false;
+    }
+    // kLater: a component is evaluated after the other components reading its register, cycles defer the lowest
+    void order_dst(uint8_t mask) {
+        uint8_t left = mask, n = 0;
+        while (left) {
+            uint8_t pick = 4;
+            for (uint8_t c = 0; c < 4 && pick == 4; ++c) {
+                if (!((left >> c) & 1u)) continue;
+                bool read = false;
+                for (uint8_t j = 0; j < 4; ++j)
+                    read |= j != c && ((left >> j) & 1u) && reads(j, dp.ir[c]);
+                if (!read) pick = c;
+            }
+            if (pick == 4) pick = static_cast<uint8_t>(__builtin_ctz(left));
+            dp.order[n++] = pick;
+            left &= static_cast<uint8_t>(~(1u << pick));
+        }
+        for (uint8_t c = 0; c < 4; ++c)
+            if (!((mask >> c) & 1u)) dp.order[n++] = c;
+    }
     bool plan_dst(const S::Dst& d, Haz hz = Haz::kAll) {
         dp = DstPlan{};
         const ScrArray* a = d.file == S::File::kTemp ? arr_of(d.index) : nullptr;
         if (d.file != S::File::kTemp && d.file != S::File::kOutput) return false;
         if (d.rel != S::kNoRel && !a) return false;
         if (a) {
-            dp.deferred = true;
             dp.arr_off = array_offset(*a, d.index, d.rel, d.rel_comp, dp.arr_cond, dp.arr_imm);
         }
-        bool hazard = false;
         for (uint8_t c = 0; c < 4; ++c) {
             dp.ir[c] = kNone;
-            if (!((d.mask >> c) & 1u) || a) continue;
+            if (!((d.mask >> c) & 1u)) continue;
+            dp.def[c] = a != nullptr;
+            if (a) continue;
             dp.ir[c] = d.file == S::File::kTemp ? temp_reg(d.index, c) : io_reg(out_vr, d.index, c);
-            if (hz == Haz::kNone) continue;
-            for (uint32_t i = hz == Haz::kLater ? comp_first[c + 1] : 0; i < src_regs.size(); ++i)
-                hazard |= src_regs[i] == dp.ir[c];
         }
-        dp.deferred |= hazard;
+        if (hz == Haz::kLater && !a) order_dst(d.mask & 0xFu);
+        for (uint8_t k = 0; k < 4 && hz != Haz::kNone && !a; ++k) {
+            const uint8_t c = dp.order[k];
+            if (!((d.mask >> c) & 1u)) continue;
+            if (hz == Haz::kAll) {
+                for (uint32_t i = 0; i < src_regs.size(); ++i)
+                    dp.def[c] |= src_regs[i] == dp.ir[c];
+                continue;
+            }
+            for (uint8_t l = k + 1; l < 4; ++l)
+                dp.def[c] |= reads(dp.order[l], dp.ir[c]);
+            for (uint32_t i = comp_first[4]; i < src_regs.size(); ++i)
+                dp.def[c] |= src_regs[i] == dp.ir[c];
+        }
         for (uint8_t c = 0; c < 4; ++c) {
             if (!((d.mask >> c) & 1u)) continue;
-            if (!dp.deferred) dp.target[c] = R(dp.ir[c]);
+            if (!dp.def[c]) dp.target[c] = R(dp.ir[c]);
             else dp.target[c] = (dp.ir[c] != kNone && regs[dp.ir[c]].rc == Rc::kS) ? ts() : tv();
         }
         return true;
     }
     // Writes the deferred results: copies, or stores to the scratch array (out-of-range lanes hit the dummy slot)
     void commit_dst(const S::Dst& d) {
-        if (!dp.deferred) return;
         for (uint8_t c = 0; c < 4; ++c) {
-            if (!((d.mask >> c) & 1u)) continue;
+            if (!((d.mask >> c) & 1u) || !dp.def[c]) continue;
             if (dp.ir[c] != kNone) copy(R(dp.ir[c]), dp.target[c]);
             else scratch_access(true, vgpr(dp.target[c]), dp.arr_off, dp.arr_imm + c * 4u);
         }
@@ -1151,7 +1186,8 @@ bool Cg::emit_alu(const S::Inst& ins) {
         commit_dst(d);
         return ok;
     }
-    for (uint8_t c = 0; c < 4; ++c) {
+    for (uint8_t k = 0; k < 4; ++k) {
+        const uint8_t c = dp.order[k];
         if (!((d.mask >> c) & 1u)) continue;
         const Opd D = dp.target[c];
         const Opd a = op[c][0], b = op[c][1], e = op[c][2];
@@ -2887,6 +2923,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     out_meta.stage = ir.stage;
     out_meta.color0_all = (ir.stage == S::Stage::kFragment && ir.color0_all);
     out_meta.exp_f32 = opts.exp_f32;
+    out_meta.rt_count = opts.rt_count;
+    out_meta.col_fmt = opts.col_fmt;
 
     Cg g(gen, ir, out_meta, opts);
     const uint32_t n_in = static_cast<uint32_t>(ir.inputs.size()), n_out = static_cast<uint32_t>(ir.outputs.size());
@@ -2982,14 +3020,15 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 for (uint8_t c = 1; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), H(kInl0));
                 continue;
             }
+            // point coordinates: a parameter the SPI fills with the sprite's (s, t, 0, 1) (PT_SPRITE_TEX)
             if (in.sem == S::Sem::kGeneric || in.sem == S::Sem::kColor || in.sem == S::Sem::kTexCoord ||
-                in.sem == S::Sem::kFog) {
+                in.sem == S::Sem::kFog || in.sem == S::Sem::kPointCoord) {
                 if (param >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[param] = {in.sem, in.index, in.interp};
                 for (uint8_t c = 0; c < 4; ++c) {
                     MInst m;
                     m.k = Mk::kIntrp, m.d = R(g.io_reg(g.in_vr, i, c)), m.a = param, m.b = c;
-                    if (in.interp == S::Interp::kFlat) {
+                    if (in.interp == S::Interp::kFlat && in.sem != S::Sem::kPointCoord) {
                         m.op = 2, m.fl = kFEarly; // v_interp_mov_f32 P0
                         g.put(m);
                         continue;
@@ -3073,34 +3112,57 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 out_meta.writes_depth = true;
             }
         }
-        auto emit_mrt = [&](uint8_t target, uint32_t o, bool done) {
+        // MRT exports in the SPI_SHADER_COL_FORMAT of their target (ZERO: none)
+        struct Mrt {
+            uint8_t target;
+            uint32_t o, fmt;
+        };
+        Vec<Mrt> exps;
+        auto add = [&](uint8_t target, uint32_t o) {
+            const uint32_t f = opts.col_fmt == kGcnColFmtAuto ? (opts.exp_f32 ? kGcnSpi32Abgr : kGcnSpiFp16Abgr)
+                                                              : (opts.col_fmt >> (target * 4u)) & 0xFu;
+            if (f != kGcnSpiZero && !exps.push({target, o, f})) g.ok = false;
+        };
+        if (!mrt.empty() && out_meta.color0_all && opts.rt_count > 1u) {
+            for (uint8_t rt = 0; rt < opts.rt_count; ++rt) add(rt, mrt[0]);
+        } else {
+            for (uint32_t k = 0; k < mrt.size(); ++k) add(ir.outputs[mrt[k]].index, mrt[k]);
+        }
+        auto emit_mrt = [&](const Mrt& e, bool done) {
             Opd v[4];
-            for (uint8_t c = 0; c < 4; ++c) v[c] = R(g.io_reg(g.out_vr, o, c));
-            if (opts.exp_f32) {
-                g.exp(target, v, 0xF, static_cast<uint16_t>(kFVm | (done ? kFDone : 0)));
+            for (uint8_t c = 0; c < 4; ++c) v[c] = R(g.io_reg(g.out_vr, e.o, c));
+            const uint16_t fl = static_cast<uint16_t>(kFVm | (done ? kFDone : 0));
+            uint8_t en = 0xF;
+            VOp pk = VOp::kPkrtz;
+            switch (e.fmt) {
+                case kGcnSpi32R: en = 0x1; break;
+                case kGcnSpi32Gr: en = 0x3; break;
+                case kGcnSpi32Ar: en = 0x9; break;
+                case kGcnSpi32Abgr: break;
+                case kGcnSpiUnorm16Abgr: pk = VOp::kPknormU16; break;
+                case kGcnSpiSnorm16Abgr: pk = VOp::kPknormI16; break;
+                case kGcnSpiUint16Abgr: pk = VOp::kPkU16U32; break;
+                case kGcnSpiSint16Abgr: pk = VOp::kPkI16I32; break;
+                default: break; // FP16_ABGR
+            }
+            if (e.fmt <= kGcnSpi32Ar || e.fmt == kGcnSpi32Abgr) {
+                g.exp(e.target, v, en, fl);
                 return;
             }
             const Opd lo = g.tv(), hi = g.tv();
-            g.valu(VOp::kPkrtz, lo, v[0], v[1]);
-            g.valu(VOp::kPkrtz, hi, v[2], v[3]);
+            g.valu(pk, lo, v[0], v[1]);
+            g.valu(pk, hi, v[2], v[3]);
             const Opd pv[4] = {lo, hi, {}, {}};
-            g.exp(target, pv, 0xF, static_cast<uint16_t>(kFVm | kFCompr | (done ? kFDone : 0)));
+            g.exp(e.target, pv, 0xF, static_cast<uint16_t>(fl | kFCompr));
         };
         if (depth_idx >= 0) {
             const Opd v[4] = {R(g.io_reg(g.out_vr, static_cast<uint32_t>(depth_idx), 0)), {}, {}, {}};
-            g.exp(8u, v, 0x1, static_cast<uint16_t>(kFVm | (mrt.empty() ? kFDone : 0))); // MRTZ
+            g.exp(8u, v, 0x1, static_cast<uint16_t>(kFVm | (exps.empty() ? kFDone : 0))); // MRTZ
+        } else if (exps.empty()) {
+            const Opd v[4] = {};
+            g.exp(9u, v, 0x0, kFVm | kFDone); // NULL target
         }
-        if (mrt.empty()) {
-            if (depth_idx < 0) {
-                const Opd v[4] = {};
-                g.exp(9u, v, 0x0, kFVm | kFDone); // NULL target
-            }
-        } else if (out_meta.color0_all && opts.rt_count > 1u) {
-            for (uint8_t rt = 0; rt < opts.rt_count; ++rt) emit_mrt(rt, mrt[0], rt + 1u == opts.rt_count);
-        } else {
-            for (uint32_t k = 0; k < mrt.size(); ++k)
-                emit_mrt(ir.outputs[mrt[k]].index, mrt[k], k + 1u == mrt.size());
-        }
+        for (uint32_t k = 0; k < exps.size(); ++k) emit_mrt(exps[k], k + 1u == exps.size());
     }
     g.sopp(kPEnd);
     if (!g.ok) return false;

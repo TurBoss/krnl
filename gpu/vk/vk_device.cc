@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "core/pipe.h"
 #include "vk/vk_int.h"
 
 using namespace vki;
@@ -348,7 +349,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     // the backend's size steps; integral sizes only without them
     l.pointSizeGranularity = cap_f32(c.point_size_gran, 1.0f), l.lineWidthGranularity = cap_f32(c.line_width_gran, 1.0f);
     l.strictLines = VK_FALSE;
-    l.standardSampleLocations = VK_TRUE;
+    l.standardSampleLocations = gpu::pipe::standard_sample_positions(c) ? VK_TRUE : VK_FALSE;
     l.optimalBufferCopyOffsetAlignment = 1;
     l.optimalBufferCopyRowPitchAlignment = 1;
     l.nonCoherentAtomSize = 64;

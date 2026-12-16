@@ -103,7 +103,8 @@ void glGetMultisamplefv(GLenum pname, GLuint index, GLfloat* val) {
     if (pname != GL_SAMPLE_POSITION) return set_err(GL_INVALID_ENUM);
     const uint32_t n = draw_samples(ctx());
     if (index >= n) return set_err(GL_INVALID_VALUE);
-    const float* p = gpu::pipe::sample_positions(n)[index];
+    float p[2];
+    gpu::pipe::sample_position(ctx().pipe_caps, n, index, p);
     if (val) val[0] = p[0], val[1] = draw_up(ctx()) ? p[1] : 1.0f - p[1];
 }
 
