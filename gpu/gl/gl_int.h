@@ -931,6 +931,10 @@ inline GlBuffer* ensure_buf(GlContext& g, uint32_t id) {
     b->allocated = true;
     return b;
 }
+// The bound framebuffer is a window smaller than its buffers
+inline bool window_in_part(const GlContext& g) {
+    return !g.bound_fbo && g.win_w && (g.win_w < g.width || g.win_h < g.height);
+}
 // Names not from glGenBuffers are errors in the core profile
 inline bool buf_name_ok(const GlContext& g, uint32_t id) {
     const GlBuffer* b = find_buf(g, id);

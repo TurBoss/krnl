@@ -1305,6 +1305,16 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     // The pipe keeps alpha out of draws and blending; the fixed-function paths always have it
     g.win_rgb = !g_win_alpha && g.glsl;
     g.point_size_max = max_point_size();
+    if (g.glsl && window_in_part(g)) { // nothing draws beside the window later on
+        const uint32_t w = g.win_w, h = g.win_h;
+        const GLenum buf = g.draw_bufs[0];
+        g.win_w = g.width, g.win_h = g.height;
+        if (g.double_buf) g.draw_bufs[0] = GL_FRONT_AND_BACK;
+        glClear(GL_COLOR_BUFFER_BIT);
+        g.win_w = w, g.win_h = h, g.draw_bufs[0] = buf;
+        state_changed(kSgAll);
+        g.state_dirty = true;
+    }
     return true;
 }
 

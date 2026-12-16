@@ -1784,7 +1784,16 @@ void emit_fragment_ops(bool raw = false) {
     emit_targets();
     uint32_t w[18];
     hdr(w, GpuCmdOp::kPipeSetScissor, 6);
-    w[1] = g.scissor_en, w[2] = g.sc_x, w[3] = g.sc_y, w[4] = g.sc_w, w[5] = g.sc_h;
+    uint32_t x0 = 0, y0 = 0, x1 = ~0u, y1 = ~0u;
+    const bool win = window_in_part(g); // pixels beside the window do not belong to it (GL 2.1 section 4.1.1)
+    if (win) y0 = g.height - g.win_h, x1 = g.win_w, y1 = g.height;
+    if (g.scissor_en) {
+        x0 = x0 > g.sc_x ? x0 : g.sc_x, y0 = y0 > g.sc_y ? y0 : g.sc_y;
+        x1 = x1 < g.sc_x + g.sc_w ? x1 : g.sc_x + g.sc_w, y1 = y1 < g.sc_y + g.sc_h ? y1 : g.sc_y + g.sc_h;
+        if (x1 <= x0 || y1 <= y0) x1 = x0, y1 = y0;
+    }
+    w[1] = g.scissor_en || win, w[2] = x0, w[3] = y0, w[4] = x1 - x0, w[5] = y1 - y0;
+    if (!w[1]) w[2] = w[3] = w[4] = w[5] = 0;
     emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
 
     // RGBA logic op replaces blending (GL 2.1 section 4.1.10)
@@ -5163,7 +5172,7 @@ void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
 bool glsl_clear(GLbitfield mask, bool force) {
     GlContext& g = ctx();
     uint32_t color[kMaxDrawBuffers];
-    if (!g.glsl || !(force || glsl_active() || ff_pipe_active() || g.scissor_en || color_write_mask(g, true) != 0xf || !g.depth_write ||
+    if (!g.glsl || !(force || window_in_part(g) || glsl_active() || ff_pipe_active() || g.scissor_en || color_write_mask(g, true) != 0xf || !g.depth_write ||
                     g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
