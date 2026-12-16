@@ -312,6 +312,8 @@ void pipe_busy(Device& d, uint64_t vram, uint64_t bytes);
 void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes);
 void pipe_order(Device& d, Pb& pb);
 void pipe_after_cp(Device& d, Pb& pb);
+// Compute sampler units: TIC/TSC index of unit u in tic[u] for the bits of mask (kHwUnits entries)
+bool pipe_cp_textures(Device& d, const gpu::pipe::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written);
 inline constexpr uint32_t kPipeAfterCpWords = 8;
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);

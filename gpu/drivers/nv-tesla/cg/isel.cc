@@ -667,11 +667,11 @@ bool Isel::prepass() {
             if (hw_unit(in.unit) >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
             if (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
-            if ((in.op == Op::kTxb || in.op == Op::kTxl) && t.nc + t.array + t.shadow + 1 > 4)
+            if ((in.op == Op::kTxb || in.op == Op::kTxl || (cs_ && in.op == Op::kTex)) && t.nc + t.array + t.shadow + 1 > 4)
                 return fail("texture lookup needs more than 4 arguments (shadow cube / shadow 2D array with lod or bias)");
-            if (!fp_ && in.op == Op::kTxb) return fail("vertex stage texture bias is not supported on G80");
+            if (!fp_ && in.op == Op::kTxb) return fail("texture bias outside the fragment stage is not supported on G80");
             if (!fp_ && in.op == Op::kTxd && t.nc + t.array + t.shadow + 1 > 4)
-                return fail("vertex stage gradient lookup needs more than 4 arguments (shadow 2D array)");
+                return fail("gradient lookup outside the fragment stage needs more than 4 arguments (shadow 2D array)");
             p_.tex_mask |= 1u << hw_unit(in.unit);
         }
     }
@@ -1462,9 +1462,10 @@ void Isel::tex(const Inst& in) {
     if (t.shadow) a[n++] = fmods(dc);
     TexKind kind = kTexAuto;
     Val lb = kZ;
-    if (in.op == Op::kTxb || in.op == Op::kTxl || vs_lod.k == kVReg) {
+    const bool cs_lod0 = cs_ && in.op == Op::kTex; // no implicit derivatives in compute (nir lower_invalid_implicit_lod)
+    if (in.op == Op::kTxb || in.op == Op::kTxl || vs_lod.k == kVReg || cs_lod0) {
         kind = in.op == Op::kTxb ? kTexBias : kTexLod;
-        lb = vs_lod.k == kVReg ? vs_lod : fmods(src(in, 1, 0));
+        lb = vs_lod.k == kVReg ? vs_lod : cs_lod0 ? imm(0) : fmods(src(in, 1, 0));
         a[n++] = lb;
     }
     const Insn ti = g80::tex(0, kind, unit, n, hwmask, t.cube);

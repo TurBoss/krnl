@@ -5,10 +5,12 @@
 // Reference: Mesa nv50_compute.c (nv50_screen_compute_setup, nv50_launch_grid) and nv50_compute.xml.h.
 
 #include "accel.h"
+#include "../nv-common/units.h"
 
 namespace fb::nvt {
 
 namespace P = gpu::pipe;
+using nv::kHwUnits;
 
 namespace {
 
@@ -25,7 +27,8 @@ enum : uint32_t {
     cStackWarpsLog = 0x0304, cStackWarpsNoClamp = 0x0308, cLaunch = 0x0368, cUserParamCount = 0x0374,
     cLinkedTsc = 0x0378, cCodeCbFlush = 0x0380, cUnk0384 = 0x0384, cGridId = 0x0388, cGridDim = 0x03a4,
     cSharedSize = 0x03a8, cBlockdimXy = 0x03ac, cBlockdimZ = 0x03b0, cStartId = 0x03b4, cRegMode = 0x03b8,
-    cTexLimits = 0x03bc, cBindTsc = 0x03c0, cBindTic = 0x03c4, cSetProgramCb = 0x03c8, cGlobal = 0x0400,
+    cTexLimits = 0x03bc, cBindTsc = 0x03c0, cBindTic = 0x03c4, cSetProgramCb = 0x03c8, cTexCacheCtl = 0x03d0,
+    cGlobal = 0x0400,
 };
 
 } // namespace
@@ -211,12 +214,25 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         }
     }
 
+    uint32_t tic[kHwUnits], tex_mask;
+    bool tex_written;
+    if (!pipe_cp_textures(d, st, *pr, tic, tex_mask, tex_written)) return false;
+
     const uint32_t* ls = st.cs_ir->local_size;
     {
-        Pb pb(d, 64 + 6 * kCpGlobals + 6 * kCbSlots + 4 + sizeof(words) / 4);
+        Pb pb(d, 64 + 6 * kCpGlobals + 6 * kCbSlots + 4 + sizeof(words) / 4 + 4 * kHwUnits);
         if (!pb.ok()) return false;
         pipe_order(d, pb);
         pb.mthd(kCp, cCodeCbFlush, 0);
+        if (tex_mask) { // nv50_compute_validate_textures / samplers
+            if (tex_written) pb.mthd(kCp, cTicFlush, 0), pb.mthd(kCp, cTscFlush, 0);
+            pb.mthd(kCp, cTexCacheCtl, 0x20); // texels may have been rendered or uploaded since
+            for (uint32_t u = 0; u < kHwUnits; ++u)
+                if (tex_mask >> u & 1) {
+                    pb.mthd(kCp, cBindTsc, tic[u] << 12 | u << 4 | 1);
+                    pb.mthd(kCp, cBindTic, tic[u] << 9 | u << 1 | 1);
+                }
+        }
         for (uint32_t b = 0; b < kG80CsBufs; ++b)
             if (p.gmem_mask >> b & 1) pb.mthd(kCp, cGlobal + b * 0x20, hi(gva[b]), lo(gva[b]), 0, glim[b], 1);
         if (p.vram_shared) {

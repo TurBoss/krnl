@@ -47,7 +47,7 @@ struct PipeCtx {
     bool cb_bound[P::kGfxStages][kCbSlots]{};
     uint64_t cb_obj[P::kGfxStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
     uint32_t cb_obj_bytes[P::kGfxStages][kCbSlots]{};
-    TexCache tex[P::kGfxStages][kHwUnits];
+    TexCache tex[P::kGfxStages + 1][kHwUnits]; // vertex, fragment, compute
     uint32_t tex_seq[kTexPipe]{};
     uint16_t tex_owner[kTexPipe]{};
     uint32_t tex_next = 0;
@@ -139,7 +139,6 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
 Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     const bool cs = in.stage == S::Stage::kCompute;
     if (cs && !d.accel->cp_ok) return no(d, "compute init"), nullptr;
-    if (cs && !in.samplers.empty()) return no(d, "compute shader textures"), nullptr;
     if (cs && !in.images.empty()) return no(d, "compute shader images"), nullptr;
     Prog* pr = gpu::make<Prog>();
     if (!pr) return no(d, "out of memory"), nullptr;
@@ -2269,6 +2268,30 @@ void pipe_order(Device& d, Pb& pb) {
     if (c.busy3d) pb.mthd(k3d, mSerialize, 0);
     pb.mthd(kCp, mSerialize, 0);
     c.busy2d = c.busy3d = false;
+}
+
+// Compute sampler units (pipe stage 2): sampled copies back to their BOs, then the TIC/TSC pairs. May wait.
+bool pipe_cp_textures(Device& d, const P::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written) {
+    constexpr uint32_t s = 2;
+    mask = 0, written = false;
+    for (uint32_t u = 0; u < 32; ++u) {
+        if (!(pr.p.tex_mask >> u & 1)) continue;
+        if (u >= kHwUnits) return no(d, "texture unit", u);
+        const P::Texture& t = st.tex[s][src_unit(pr, u)].tex;
+        resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
+    }
+    for (uint32_t u = 0; u < kHwUnits; ++u) {
+        if (!(pr.p.tex_mask >> u & 1)) continue;
+        uint32_t level, levels;
+        bool copy;
+        P::TexBinding g;
+        const P::TexBinding& tb = unit_binding(st, pr, s, u, g);
+        if (!tb.bound()) return no(d, "unbound texture unit", u);
+        if (!tex_ok(d, tb, level, levels, copy) || !tex_entry(d, s, u, tb, level, copy ? levels : 0, written, tic[u]))
+            return false;
+        mask |= 1u << u;
+    }
+    return true;
 }
 
 // Compute program constant buffer bindings alias the 3D ones and its program the FP state (Mesa
