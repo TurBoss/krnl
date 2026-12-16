@@ -11,6 +11,7 @@
 #include "libc/sys/wait.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
+#include "common/ring_client.h"
 
 namespace {
 
@@ -181,6 +182,32 @@ bool short_sleeps() {
     return ok;
 }
 
+// A lazy timeout ends a wait while some CPU has work.
+bool lazy_wait_ends() {
+    const pid_t waiter = fork();
+    if (waiter == 0) {
+        static abi::IoRing ring;
+        static abi::IpcMsg msg;
+        usr::ring_init(ring);
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                     abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 1);
+        sqe.aux[1] = 50;
+        const unsigned t0 = now_us();
+        const int32_t got = usr::ring_call(ring, sqe);
+        _exit(got != abi::kErrAgain ? 1 : now_us() - t0 < 40000u ? 2 : 0);
+    }
+    int st = -1;
+    pid_t done = 0;
+    for (const unsigned t0 = now_us(); done == 0 && now_us() - t0 < 2000000u;) done = waitpid(waiter, &st, WNOHANG);
+    if (waiter > 0 && done != waiter) {
+        kill(waiter, SIGKILL);
+        waitpid(waiter, nullptr, 0);
+    }
+    const bool ok = waiter > 0 && done == waiter && st == 0;
+    printf("[tasktest] lazy timeout %s (status %d)\n", ok ? "ok" : "FAILED", st);
+    return ok;
+}
+
 } // namespace
 
 // tasktest [tasks]
@@ -234,6 +261,7 @@ extern "C" int main(int argc, char** argv) {
     printf("[tasktest] tasks=%u started=%u good=%u fork_errno=%d file_ns=%u with_all_waiting=%u\n",
            made, up, good, fork_errno, cost_few, cost_many);
     unlink(kFile);
-    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep(), exact = short_sleeps();
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact ? 0 : 1;
+    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
+    const bool exact = short_sleeps(), lazy = lazy_wait_ends();
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy ? 0 : 1;
 }

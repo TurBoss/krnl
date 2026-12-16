@@ -560,13 +560,14 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-r
 build/test-hid-report | grep -v '^ok'
 rm -f build/test-hid-report
 
-echo "=== ACPI interpreter, events and idle states (host) ==="
+echo "=== ACPI interpreter, events, idle states and speed control (host) ==="
 if ! command -v iasl > /dev/null; then
     echo "SKIP: iasl not installed"
 else
     iasl -oa -p build/test-acpi scripts/test-acpi.asl > build/test-acpi.log || { cat build/test-acpi.log; exit 1; }
     g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
-        -fno-sanitize-recover=undefined -Iinclude -Iuser -I. -o build/test-acpi scripts/test-acpi.cc acpi/core/*.cc
+        -fno-sanitize-recover=undefined -Iinclude -Iuser -I. -o build/test-acpi scripts/test-acpi.cc scripts/test-cpu-speed.cc \
+        acpi/core/*.cc power/cpu/{registers,cpc,pstate,governor,firmware}.cc
     build/test-acpi build/test-acpi.aml
     rm -f build/test-acpi build/test-acpi.aml build/test-acpi.log
 fi

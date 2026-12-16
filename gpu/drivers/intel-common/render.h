@@ -17,8 +17,8 @@ struct HwCaps {
     uint32_t max_dim = 16384, max_layers = 2048; // of surfaces, and the layers of a render target
     uint32_t max_pitch = 1u << 18;               // bytes
     uint32_t max_vs_rows = 16;                   // vertex URB entry, see UrbRows
-    uint32_t max_gather_comps = 4;
     uint32_t max_units = 32;                     // textures of a shader stage
+    uint32_t max_tiled_bytes = 16;               // pixel size of colour targets in Y tiles
     uint32_t samples = 1;                        // bit mask of the counts
     bool geometry = true, stream_out = true, cube_arrays = true;
     bool surface_swizzle = true; // surfaces select the channels, otherwise the shaders do (CgOptions::tex_swizzle)
@@ -27,6 +27,8 @@ struct HwCaps {
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
     bool logic_int = true;       // logic operations also on targets that are not UNORM
+    bool gather = true;          // gather4 of any channel and format
+    bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
     bool compute = true;
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
     bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
@@ -74,6 +76,10 @@ struct HwShader {
     uint64_t ksp = 0;   // offset from the instruction base
     uint64_t size = 0;  // heap bytes
     KernelChunk* chunk = nullptr;
+    // Without HwCaps::gather: units in the mask sample the texels of unit gather_src
+    uint32_t gather_mask = 0;
+    uint8_t gather_src[eu::kMaxTexUnits] = {};
+    uint32_t source(uint32_t u) const { return gather_mask >> u & 1 ? gather_src[u] : u; }
 };
 
 // Surface as the 3D pipeline addresses it: render target, texture, RAW buffer or depth buffer.
@@ -221,6 +227,7 @@ struct Shadow {
     uint32_t pitch = 0;
     ShadowKind kind = ShadowKind::kTexture;
     bool w_tiled = false;
+    bool linear = false; // layers of pixels above HwCaps::max_tiled_bytes
     bool src_valid = true;    // the linear source holds the current data
     bool shadow_valid = false;
     uint32_t last_use = 0;    // draw serial, for eviction
@@ -427,7 +434,8 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
-// Average of the samples planes of src (single-level array, filterable format); a mirrored axis runs from sr's far edge
+// Average of the samples of src (filterable format): planes of a single-level array, or HwCaps::ms_blocks. A mirrored axis runs
+// from sr's far edge
 bool rect_resolve(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, uint32_t samples,
                   const gpu::pipe::Rect& sr, bool mirror_x, bool mirror_y);
 // Copy of one depth or stencil aspect between UINT views whose texels hold 2^dl x 2^dl2 (source: sl) samples a pixel,

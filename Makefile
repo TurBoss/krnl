@@ -1015,6 +1015,7 @@ $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf): $(USER_DIR)/%-drv.elf: hwmon/drivers/%/ma
 # ACPI: interpreter and event core, service, client library and drivers. Objects are named by their directory.
 ACPI_HDRS := $(wildcard acpi/*/*.h power/cpu/*.h) user/common/vec.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 ACPI_CORE_OBJS := $(patsubst acpi/core/%.cc,$(USER_DIR)/acpi_core_%.o,$(wildcard acpi/core/*.cc))
+POWER_CPU_OBJS := $(patsubst power/cpu/%.cc,$(USER_DIR)/power_cpu_%.o,$(wildcard power/cpu/*.cc))
 ACPI_CLIENT_OBJS := $(USER_DIR)/acpi_client_client.o $(USER_DIR)/acpi_core_device.o $(USER_DIR)/acpi_core_aml.o $(USER_DIR)/acpi_core_aml_data.o
 
 $(USER_DIR)/acpi_core_%.o: acpi/core/%.cc $(ACPI_HDRS)
@@ -1047,7 +1048,7 @@ $(USER_DIR)/acpi-srv.elf: $(USER_DIR)/acpi_srv_main.o $(USER_DIR)/acpi_srv_hardw
 $(USER_DIR)/acpi-button-drv.elf: $(USER_DIR)/acpi_button.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
 
-$(USER_DIR)/cpu-power-drv.elf: $(USER_DIR)/cpu_power.o $(USER_DIR)/power_cpu_idle.o $(USER_DIR)/power_cpu_perf.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/cpu-power-drv.elf: $(USER_DIR)/cpu_power.o $(POWER_CPU_OBJS) $(USER_DIR)/acpi_srv_hardware.o $(USER_DIR)/acpi_core_ec.o $(USER_DIR)/acpi_core_fadt.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
 
 $(USER_DIR)/ext2_acpi.elf: user/ext2bin/acpi.cc $(ACPI_HDRS) $(ACPI_CLIENT_OBJS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
