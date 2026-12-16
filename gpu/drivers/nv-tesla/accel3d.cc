@@ -1942,7 +1942,7 @@ bool init_classes(Device& d) {
         // Out-of-bounds vertex fetches read zeros from the last 16 bytes of the constant segment.
         const uint64_t runout = a.cb.va() + a.cb.size - 16;
         pb.mthd(k3d, mRunout, hi(runout), lo(runout));
-        for (uint32_t s = 0; s < 3; ++s) pb.mthd(k3d, mTexLimits + s * 4, 0x54);
+        for (uint32_t s = 0; s < 3; ++s) pb.mthd(k3d, mTexLimits + s * 4, 0x64); // 16 samplers, 64 TICs (fetch bindings 32..47)
         pb.mthd(k3d, mTicAddress, hi(tic), lo(tic), kTexEntries - 1);
         pb.mthd(k3d, mTscAddress, hi(tsc), lo(tsc), kTexEntries - 1);
         pb.mthd(k3d, mLinkedTsc, 0);

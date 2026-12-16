@@ -22,7 +22,7 @@ namespace {
 using nv::kHwUnits;
 constexpr uint32_t kTexelBufferMax = 1u << 27; // Mesa nv50_screen max_texel_buffer_elements (TIC 4 WIDTH: 30 bits)
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
-constexpr uint32_t kTicUnits = kHwUnits + kG80GfxSbufs; // TIC cache entries per stage
+constexpr uint32_t kTicUnits = kG80FetchTic + kG80FetchUnits; // TIC cache entries per stage, by TIC slot
 // Program stages of a draw: vertex, fragment and geometry (pipe stage kStageGs)
 constexpr uint32_t kDrvStages = 3;
 constexpr uint32_t kDrvCp = kDrvStages; // compute sampler units, pipe stage 2
@@ -56,7 +56,7 @@ struct PipeCtx {
     bool cb_bound[kDrvStages][kCbSlots]{};
     uint64_t cb_obj[kDrvStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
     uint32_t cb_obj_bytes[kDrvStages][kCbSlots]{};
-    TexCache tex[kDrvStages + 1][kTicUnits]; // the draw stages, then compute (kDrvCp); storage buffers after units
+    TexCache tex[kDrvStages + 1][kTicUnits]; // the draw stages, then compute (kDrvCp); by TIC slot
     uint32_t tex_seq[kTexPipe]{};
     uint16_t tex_owner[kTexPipe]{};
     uint32_t tex_next = 0;
@@ -220,7 +220,7 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1, const G8
     }
     uint8_t map[32];
     bool remap = false;
-    if (ok && !nv::map_units(m, map, pr->unit_src, remap)) ok = false, err = "more than 16 sampler units in a stage";
+    if (ok && !nv::map_units(m, map, pr->unit_src, remap)) ok = false, err = "more than 16 sampler units or 32 texture units in a stage";
     o.unit_map = remap ? map : nullptr;
     o.image_fmt = img;
     ok = ok && g80_compile(m, o, pr->p, &err);
@@ -882,7 +882,6 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
             uint32_t level, levels;
             bool copy;
             if (!(p.tex_mask >> u & 1)) continue;
-            if (u >= kHwUnits) return no(d, "texture unit", u);
             P::TexBinding g;
             const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
             if (!tb.bound()) return no(d, "unbound texture unit", u);
@@ -1353,10 +1352,10 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
         const G80Program& p = progs[s]->p;
         if (p.cbuf_mask & 1) {
             // then the sample shape of multisampled units at 0x20 + 16 * u (g80_cg.h)
-            uint32_t aux[8 + 4 * kHwUnits] = {};
+            uint32_t aux[8 + 4 * kG80UnitBinds] = {};
             nv::g80::aux_words(st.rs.flags, st.rs.coord_row, t.w, t.h, aux);
             uint32_t words = 8;
-            for (uint32_t u = 0; u < kHwUnits; ++u) {
+            for (uint32_t u = 0; u < kG80UnitBinds; ++u) {
                 MsShape ms{0, 0, 0};
                 if (!(p.ms_units >> u & 1)) continue;
                 (void)ms_shape(st.tex[kPipeStage[s]][src_unit(*progs[s], u)].tex.samples, ms);
@@ -1849,21 +1848,21 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
 
     // Copies of sampled surfaces go back to their BOs; texture entries may wait on fences.
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t u = 0; u < kHwUnits && progs[s]; ++u)
+        for (uint32_t u = 0; u < kG80UnitBinds && progs[s]; ++u)
             if (progs[s]->p.tex_mask >> u & 1) {
                 const P::Texture& t = st.tex[kPipeStage[s]][src_unit(*progs[s], u)].tex;
                 resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
             }
-    uint32_t tic[kDrvStages][kHwUnits]{}, tex_mask[kDrvStages]{};
+    uint32_t tic[kDrvStages][kG80UnitBinds]{}, tex_mask[kDrvStages]{};
     bool tex_written = false;
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t u = 0; u < kHwUnits && progs[s]; ++u) {
+        for (uint32_t u = 0; u < kG80UnitBinds && progs[s]; ++u) {
             uint32_t level, levels;
             bool copy;
             P::TexBinding g;
             const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
             if (!(progs[s]->p.tex_mask >> u & 1) || !tex_ok(d, tb, level, levels, copy, progs[s]->p.level_mask >> u & 1)) continue;
-            if (!tex_entry(d, s, u, tb, level, copy ? levels : 0, tex_written, tic[s][u])) return false;
+            if (!tex_entry(d, s, g80_unit_tic(u), tb, level, copy ? levels : 0, tex_written, tic[s][u])) return false;
             tex_mask[s] |= 1u << u;
         }
     uint32_t sbtic[kDrvStages][kG80GfxSbufs]{}, sb_mask[kDrvStages]{};
@@ -1871,7 +1870,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         for (uint32_t b = 0; b < kG80GfxSbufs && progs[s]; ++b) {
             P::TexBinding tb;
             if (!(progs[s]->p.gmem_mask >> b & 1) || !sbuf_tex(st, s, b, tb)) continue;
-            if (!tex_entry(d, s, kHwUnits + b, tb, 0, 0, tex_written, sbtic[s][b])) return false;
+            if (!tex_entry(d, s, kG80SbufTic + b, tb, 0, 0, tex_written, sbtic[s][b])) return false;
             sb_mask[s] |= 1u << b;
         }
     if (dr.indexed) writes_wait(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size);
@@ -1932,7 +1931,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     a.pipe_state = true;
     if (!emit_cbufs(d, st, t, progs)) return false;
     {
-        Pb pb(d, 6 + kDrvStages * (4 * kHwUnits + 2 * kG80GfxSbufs + 2) + kVertexWords + 12);
+        Pb pb(d, 6 + kDrvStages * (4 * kHwUnits + 2 * kG80FetchUnits + 2 * kG80GfxSbufs + 2) + kVertexWords + 12);
         if (!pb.ok()) return false;
         if (tex_mask[0] | tex_mask[1] | tex_mask[2] | sb_mask[0] | sb_mask[1] | sb_mask[2]) {
             if (tex_written) {
@@ -1942,16 +1941,17 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             pb.mthd(k3d, mTexCacheCtl, 0x20); // texels may have been rendered or uploaded since the last draw
         }
         for (uint32_t s = 0; s < kDrvStages; ++s)
-            for (uint32_t u = 0; u < kHwUnits; ++u)
+            for (uint32_t u = 0; u < kG80UnitBinds; ++u)
                 if (tex_mask[s] >> u & 1) {
-                    pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, tic[s][u] << 12 | u << 4 | 1);
-                    pb.mthd(k3d, mBindTic + kHwStage[s] * 8, tic[s][u] << 9 | u << 1 | 1);
+                    if (u < kHwUnits) pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, tic[s][u] << 12 | u << 4 | 1);
+                    pb.mthd(k3d, mBindTic + kHwStage[s] * 8, tic[s][u] << 9 | g80_unit_tic(u) << 1 | 1);
                 }
         for (uint32_t s = 0; s < kDrvStages; ++s) {
-            if (!sb_mask[s]) continue;
-            // the fetches name TSC 0: bound to a storage buffer entry when no texture uses unit 0
-            if (!(tex_mask[s] & 1))
-                pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, sbtic[s][__builtin_ctz(sb_mask[s])] << 12 | 1);
+            const uint32_t fetch = tex_mask[s] >> kHwUnits;
+            // fetch bindings and storage buffers name TSC 0: bound to one of their entries when unit 0 is unused
+            if ((fetch || sb_mask[s]) && !(tex_mask[s] & 1))
+                pb.mthd(k3d, mBindTsc + kHwStage[s] * 8,
+                        (fetch ? tic[s][kHwUnits + __builtin_ctz(fetch)] : sbtic[s][__builtin_ctz(sb_mask[s])]) << 12 | 1);
             for (uint32_t b = 0; b < kG80GfxSbufs; ++b)
                 if (sb_mask[s] >> b & 1) pb.mthd(k3d, mBindTic + kHwStage[s] * 8, sbtic[s][b] << 9 | (kG80SbufTic + b) << 1 | 1);
         }
@@ -2007,12 +2007,12 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     for (const Prog* pr : progs)
         if (pr) const_cast<Prog*>(pr)->last_use = seq;
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t u = 0; u < kHwUnits; ++u)
+        for (uint32_t u = 0; u < kG80UnitBinds; ++u)
             if (tex_mask[s] >> u & 1) c.tex_seq[tic[s][u] - kTexAccel] = seq;
     mark_used(d, t);
     busy_prune(d);
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t u = 0; u < kHwUnits; ++u)
+        for (uint32_t u = 0; u < kG80UnitBinds; ++u)
             if (tex_mask[s] >> u & 1) {
                 const P::Texture& t = st.tex[kPipeStage[s]][src_unit(*progs[s], u)].tex;
                 busy_add(d, d.scanout_vram + t.mem.vram, t.mem.size, false);
@@ -2864,6 +2864,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatDualSrc;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
+    c.max_tex_bindings = kG80UnitBinds;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
     c.sample_counts = 1 | 2 | 4;
     // Fixed G80 sample locations (Mesa nv50_context_get_sample_position); 4 samples match the standard ones
@@ -3271,13 +3272,12 @@ void pipe_order(Device& d, Pb& pb) {
 bool pipe_cp_textures(Device& d, const P::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written) {
     constexpr uint32_t s = kDrvCp;
     mask = 0, written = false;
-    for (uint32_t u = 0; u < 32; ++u) {
+    for (uint32_t u = 0; u < kG80UnitBinds; ++u) {
         if (!(pr.p.tex_mask >> u & 1)) continue;
-        if (u >= kHwUnits) return no(d, "texture unit", u);
         const P::Texture& t = st.tex[kPipeStage[s]][src_unit(pr, u)].tex;
         resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
     }
-    for (uint32_t u = 0; u < kHwUnits; ++u) {
+    for (uint32_t u = 0; u < kG80UnitBinds; ++u) {
         if (!(pr.p.tex_mask >> u & 1)) continue;
         uint32_t level, levels;
         bool copy;
@@ -3285,7 +3285,7 @@ bool pipe_cp_textures(Device& d, const P::State& st, const Prog& pr, uint32_t* t
         const P::TexBinding& tb = unit_binding(st, pr, s, u, g);
         if (!tb.bound()) return no(d, "unbound texture unit", u);
         if (!tex_ok(d, tb, level, levels, copy, pr.p.level_mask >> u & 1) ||
-            !tex_entry(d, s, u, tb, level, copy ? levels : 0, written, tic[u]))
+            !tex_entry(d, s, g80_unit_tic(u), tb, level, copy ? levels : 0, written, tic[u]))
             return false;
         mask |= 1u << u;
     }

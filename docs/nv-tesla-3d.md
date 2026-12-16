@@ -59,7 +59,7 @@ The driver binds every DMA slot to the single 40-bit VM ctxdma, so every address
 | Stack | STACK_ADDRESS (hi, lo, log2 size) | S:517-521 |
 | Constant buffers | CB_DEF_ADDRESS (hi, lo, `b<<16 \| size&0xffff`) per buffer | S:522-547 |
 | Runout | VERTEX_RUNOUT_ADDRESS at the end of the CB segment | S:555-558 |
-| Textures | TEX_LIMITS(s) 0x54, TIC/TSC_ADDRESS (hi, lo, entries-1), LINKED_TSC 0 | S:567-585 |
+| Textures | TEX_LIMITS(s) 0x64 (Mesa 0x54, see 12), TIC/TSC_ADDRESS (hi, lo, entries-1), LINKED_TSC 0 | S:567-585 |
 | Clip | CLIP_RECTS_EN 0, CLIPID_ENABLE 0 | S:586-595 |
 | Viewport | VIEWPORT_TRANSFORM_EN 1, DEPTH_RANGE 0..1, VIEW_VOLUME_CLIP_CTRL | S:596-612 |
 | Clear | CLEAR_FLAGS = CLEAR_RECT_VIEWPORT (0x10) | S:614-615 |
@@ -363,8 +363,14 @@ Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
   buffer view returning 0 were verified on the G86 (cs-ticprobe). TSC 0 is bound to a storage buffer entry when
   no texture uses unit 0.
 - The first draw after a dispatch serializes the compute and 3D engines and flushes the constant and vertex caches.
-- Open: sampled images, storage images, texel buffers and input attachments still share the 16 units, so the
-  per-stage descriptor minimums cannot all hold at once; fetch-only units can move to TIC slots above 16 too.
+- Texture units: Vulkan's per-stage minimums (16 sampled images, 4 storage images, 4 input attachments, and
+  maxPerStageResources at least their sum with the other types, up to 128) cannot hold together in a shared pool of
+  16 units. Units only fetched or size-queried (storage image reads, texel buffers, input attachments, `texelFetch`)
+  take bindings 16..31 = TIC slots 32..47 with TSC 0 (`nv::map_units`, `g80_unit_tic`); TEX_LIMITS is 0x64
+  (16 samplers, 64 TICs; rnndb allows TEXTURES_LOG2 up to 7, Mesa uses 0x54). A fetch-only unit below 16 moves up
+  when a sampling unit from 16 up needs its binding. Caps max_tex_bindings 32 (the IR unit space), so libvk reports
+  16 sampled images, 8 storage images and 8 input attachments. UNVERIFIED on hardware: TIC slots from 32 up (the
+  fallback is 8 graphics storage buffers at TIC 16..23 and fetch units at 24..31, all in the verified range).
 
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 

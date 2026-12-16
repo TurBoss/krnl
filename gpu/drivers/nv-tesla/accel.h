@@ -100,8 +100,8 @@ struct Prog {
     // the nearest texels of seam_src[u]'s texture (pipe::seam_sampler, seam_shadow: compared in the shader).
     uint32_t gather_mask = 0, seam_mask = 0, seam_shadow = 0;
     uint8_t gather_src[16] = {}, seam_src[16] = {};
-    // Pipe sampler unit bound to hardware unit u (units from 16 up take free bindings)
-    uint8_t unit_src[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    // Pipe sampler unit bound to unit binding u (units from 16 up take free bindings; 16 up: fetch bindings)
+    uint8_t unit_src[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint32_t lodq_cb = 0, lodq_units = 0;
     Prog* bcast[8] = {};   // gl_FragColor broadcast to n render targets (index n - 1, n >= 2), built on first use
     // Compute shaders with images: compiled per bound image formats (variants of a shell without code); a

@@ -20,7 +20,8 @@ namespace fb::nvt {
 //    FP kFragCoord.y and kPointCoord.y (t) are transformed with these.
 //      0x20 + 16 * u, for each unit u in ms_units: (sx, sy, (1 << sx) - 1, (1 << sy) - 1) of its multisampled
 //    texture, whose samples form an image of (w << sx) x (h << sy) texels (TIC TWO_D_NO_MIPMAP / TWO_D_ARRAY).
-//  - IR sampler unit u uses TIC and TSC unit unit_map[u] (u without a map) of the stage (BIND_TIC / BIND_TSC), < 16.
+//  - IR sampler unit u uses binding h = unit_map[u] (u without a map) of the stage: h < 16 is TIC and TSC slot h
+//    (BIND_TIC / BIND_TSC), h in 16..31 (texel fetches and size queries only) is TIC slot kG80FetchTic + h - 16, TSC 0.
 //  - VP inputs: attribute location L (Sem::kGeneric) with components m enables VP_ATTR_EN[L / 8] nibble
 //    (L % 8) = m; the enabled components of all locations are numbered consecutively in location order.
 //    kVertexId / kInstanceId follow (in that order) with their VP_GP_BUILTIN_ATTR_EN bits.
@@ -52,6 +53,10 @@ inline constexpr uint32_t kG80FlushBytes = 0x800;
 inline constexpr uint32_t kG80MaxImages = 8, kG80ImgInfo = 0x60, kG80ImgInfoStride = 0x20;
 // Graphics stages read storage buffer b (read only) through an R32UI buffer TIC bound at slot kG80SbufTic + b, TSC 0
 inline constexpr uint32_t kG80GfxSbufs = 16, kG80SbufTic = 16;
+// Unit bindings 16..31 without a sampler: TIC slots 32..47 (TEX_LIMITS 3D textures 64 per stage), TSC 0
+inline constexpr uint32_t kG80FetchUnits = 16, kG80FetchTic = 32;
+inline constexpr uint32_t kG80UnitBinds = 16 + kG80FetchUnits;
+inline constexpr uint32_t g80_unit_tic(uint32_t h) { return h < 16 ? h : kG80FetchTic + h - 16; }
 
 // Storage image texel layout of the bound format: components from bit 0 in memory order
 enum G80ImgKind : uint8_t { kImgUnorm, kImgSnorm, kImgUint, kImgSint, kImgFloat };
@@ -90,7 +95,7 @@ struct G80Program {
     uint32_t alloc_temp = 0;   // VP/FP_REG_ALLOC_TEMP
     uint32_t local_bytes = 0;  // temp arrays + spills per thread, 16 byte aligned
     uint32_t cbuf_mask = 0;    // program c[] slots read (bit 0 = driver c[0])
-    uint32_t tex_mask = 0;     // TIC / TSC units used
+    uint32_t tex_mask = 0;     // unit bindings used
     uint32_t level_mask = 0;   // units of texel fetches and size queries: levels by number, whatever the sampler
     uint32_t ms_units = 0;     // units fetched by sample (k2DMS / k2DMSArray): their shape words in c[0]
     uint32_t insns = 0, spills = 0;

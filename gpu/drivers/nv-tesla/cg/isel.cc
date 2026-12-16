@@ -726,7 +726,8 @@ bool Isel::prepass() {
         if (op_info(in.op).cls == OpClass::kTex) {
             const TexInfo t = tex_info(in.target);
             if (is_ms(in.target) && in.op != Op::kTxf && in.op != Op::kTxs) return fail("multisampled texture lookup other than TXF / TXS");
-            if (hw_unit(in.unit) >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
+            if (hw_unit(in.unit) >= 16 + kG80FetchUnits) return fail("unit binding >= 32");
+            if (hw_unit(in.unit) >= 16 && in.op != Op::kTxf && in.op != Op::kTxs) return fail("sampling through a binding without a sampler");
             if (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
             if ((in.op == Op::kTxb || in.op == Op::kTxl || (cs_ && in.op == Op::kTex)) && t.nc + t.array + t.shadow + 1 > 4)
@@ -1387,6 +1388,7 @@ void Isel::tex(const Inst& in) {
     cnext_ = 0;
     const TexInfo t = tex_info(in.target);
     const uint8_t unit = hw_unit(in.unit);
+    const uint8_t tsc = unit < 16 ? unit : 0; // bindings 16 up: fetch TIC, TSC 0
     const bool sat = in.dst.sat && in.op != Op::kTxs; // as the IR interpreter: float_result()
     const uint8_t mask = in.dst.mask;
     const bool alias = aliases(in);
@@ -1417,6 +1419,7 @@ void Isel::tex(const Inst& in) {
         return tv;
     };
     auto texinst = [&](Insn bits, uint32_t tv, Pred p = Pred{}, bool offs = true) -> LInst& {
+        if (unit >= 16) bits = g80::with_tic(bits, static_cast<uint8_t>(kG80FetchTic + unit - 16));
         LInst& i = emit(with_pred(offs ? g80::tex_offsets(bits, in.offset) : bits, p), vr(tv), kZ, kZ, kZ, 1);
         i.partial = true; // arguments in, results out of the same tuple
         return i;
@@ -1435,7 +1438,7 @@ void Isel::tex(const Inst& in) {
         lod.neg = lod.abs = false;
         const uint8_t n = popcount4(mask);
         const uint32_t tv = tuple(&lod, 1, n);
-        texinst(g80::tex(0, kTexSize, unit, 1, mask, false), tv);
+        texinst(g80::tex(0, kTexSize, tsc, 1, mask, false), tv);
         if (!is_ms(in.target)) {
             finish([&](uint8_t k) { return vr(tv, k); }, mask);
             return;
@@ -1484,7 +1487,7 @@ void Isel::tex(const Inst& in) {
         if (t.array) a[n] = layer, a[n].neg = a[n].abs = false, ++n;
         a[n] = is_ms(in.target) ? kZ : src(in, 1, 0), a[n].neg = a[n].abs = false, ++n;
         const uint32_t tv = tuple(a, n, nres);
-        texinst(g80::tex(0, kTexFetch, unit, n, hwmask, false), tv);
+        texinst(g80::tex(0, kTexFetch, tsc, n, hwmask, false), tv);
         finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
         return;
     }
@@ -1546,7 +1549,7 @@ void Isel::tex(const Inst& in) {
             const uint8_t dims = t.cube ? 2 : t.nc, m = static_cast<uint8_t>((1u << dims) - 1);
             const Val z = kZ;
             const uint32_t tv = tuple(&z, 1, dims);
-            texinst(g80::tex(0, kTexSize, unit, 1, m, false), tv, Pred{}, false);
+            texinst(g80::tex(0, kTexSize, tsc, 1, m, false), tv, Pred{}, false);
             for (uint8_t k = 0; k < t.nc; ++k) {
                 const uint32_t f = vnew();
                 emit(cvt(0, 0, kF32S32, kRn), vr(f), vr(tv, k < dims ? k : 0));
@@ -1621,7 +1624,7 @@ void Isel::tex(const Inst& in) {
                 a[n++] = rv;
             }
             const uint32_t tv = tuple(a, n, nres);
-            texinst(g80::tex(0, kTexAuto, unit, n, hwmask, t.cube, true), tv);
+            texinst(g80::tex(0, kTexAuto, tsc, n, hwmask, t.cube, true), tv);
             L_.put(g80::flow(kQuadPop, false));
             for (uint8_t k = 0; k < nres; ++k) {
                 LInst& mv = emit(mov(0, 0, static_cast<uint8_t>(1u << l)), vr(out[k]), vr(tv, k));
@@ -1646,7 +1649,7 @@ void Isel::tex(const Inst& in) {
         lb = vs_lod.k == kVReg ? vs_lod : cs_lod0 ? imm(0) : fmods(src(in, 1, 0));
         a[n++] = lb;
     }
-    const Insn ti = g80::tex(0, kind, unit, n, hwmask, t.cube);
+    const Insn ti = g80::tex(0, kind, tsc, n, hwmask, t.cube);
     if (kind == kTexAuto || lb.k != kVReg) { // uniform bias / lod
         const uint32_t tv = tuple(a, n, nres);
         texinst(ti, tv);
