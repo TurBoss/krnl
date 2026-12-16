@@ -62,6 +62,9 @@ struct ProgObj {
     Vec<gpu::shader::arb::State> arb_extra; // state the colour-material lowering reads, from slot arb_extra_base
     uint32_t arb_extra_base = 0;
     gpu::shader::interp::Program* vs_cpu = nullptr; // vertex stage on the CPU (raster position)
+    bool own_vs = false, own_fs = false;             // GLSL: shaders of the stage attached at link
+    const ProgObj* mix_src = nullptr;                // GLSL program whose missing stage an ARB program fills
+    uint32_t mix_gen = 0;                            // mix_src constants copied as of this cb_gen
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -132,6 +135,14 @@ struct TexImage {
     uint32_t face; // cube map face the image belongs to
 };
 
+// GLSL program lacking a stage combined with the ARB program for it
+struct MixEntry {
+    const ProgObj* glsl;
+    const ArbProg* arb;
+    uint32_t stage, serial;
+    ProgObj* prog;
+};
+
 // glDrawPixels / glBitmap version of a program with an application fragment stage
 struct PixVariant {
     const ProgObj* src;
@@ -177,6 +188,7 @@ struct GlslState {
     ProgObj* pix[4] = {}; // window-space image programs, by PixDraw
     Vec<ArbEntry> arb_cache;
     Vec<PixVariant> pix_var;
+    Vec<MixEntry> mix_cache;
 };
 
 namespace {
@@ -324,6 +336,19 @@ void release_link(ProgObj& p) {
             st->pix_var.pop();
             release_link(*vp);
             gpu::destroy(vp);
+        }
+        for (size_t i = 0; i < st->mix_cache.size();) {
+            MixEntry& e = st->mix_cache[i];
+            if (e.glsl != &p) {
+                ++i;
+                continue;
+            }
+            ProgObj* mp = e.prog;
+            e = st->mix_cache.back();
+            st->mix_cache.pop();
+            if (st->ff_cur == mp) st->ff_cur = nullptr;
+            release_link(*mp);
+            gpu::destroy(mp);
         }
     }
     pipe_shader_destroy(p.vs_id);
@@ -908,6 +933,7 @@ void link_program(ProgObj& p) {
         return set_log(p.log, "error: out of memory creating pipeline shaders");
     }
     p.linked = p.exec = p.user_fs = true;
+    p.own_vs = nvs != 0, p.own_fs = nfs != 0;
     ++p.cb_gen;
     if (st->cur == &p) st->cb_owner = nullptr;
 }
@@ -1588,10 +1614,12 @@ void emit_program_state(ProgObj& p) {
 ProgObj* ff_resolve_program(uint32_t pix = 0, uint32_t pvm = 0);
 ProgObj* arb_resolve_program();
 
+ProgObj* mix_resolve_program(ProgObj& glsl);
+
 ProgObj* active_prog() {
     GlslState* st = S();
     if (!st) return nullptr;
-    if (glsl_active()) return st->cur;
+    if (glsl_active()) return mix_resolve_program(*st->cur);
     if (arb_active()) return arb_resolve_program();
     if (ff_pipe_active()) return ff_resolve_program();
     return nullptr;
@@ -1605,8 +1633,8 @@ bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
     using gpu::shader::Sem;
     GlslState* st = S();
     if (!st) return false;
-    out.programmable = glsl_active() || arb_stage(0);
-    ProgObj* p = glsl_active() ? st->cur : arb_active() ? arb_resolve_program() : ff_resolve_program();
+    out.programmable = glsl_stage_owned(0) || arb_stage(0);
+    ProgObj* p = glsl_active() || arb_active() ? active_prog() : ff_resolve_program();
     if (!p || !p->exec || p->prg.vs.code.empty()) return false;
     if (!p->vs_cpu && !(p->vs_cpu = ip::create(p->prg.vs))) return false;
     ip::Machine m;
@@ -1795,6 +1823,7 @@ void draw_range(GLenum mode, uint32_t n) {
 bool imm_builtin(uint32_t loc) {
     const GlslState* st = S();
     const ProgObj* p = (st && glsl_active()) ? st->cur : (st ? st->ff_cur : nullptr);
+    if (st && glsl_active() && st->ff_cur && st->ff_cur->mix_src == st->cur) p = st->ff_cur;
     if (!p) return false;
     for (const sl::Attribute& a : p->prg.attribs)
         if (loc >= a.location && loc < a.location + a.locs) return a.builtin;
@@ -2043,6 +2072,24 @@ void glsl_arb_forget(const ArbProg& ap) {
         e = st->arb_cache.back();
         st->arb_cache.pop();
     }
+    for (size_t i = 0; i < st->mix_cache.size();) {
+        MixEntry& e = st->mix_cache[i];
+        if (e.arb != &ap) {
+            ++i;
+            continue;
+        }
+        ProgObj* mp = e.prog;
+        e = st->mix_cache.back();
+        st->mix_cache.pop();
+        if (st->ff_cur == mp) st->ff_cur = nullptr;
+        release_link(*mp);
+        gpu::destroy(mp);
+    }
+}
+
+bool glsl_stage_owned(uint32_t stage) {
+    const GlslState* st = S();
+    return glsl_active() && (stage ? st->cur->own_fs : st->cur->own_vs);
 }
 
 bool glsl_active() {
@@ -2749,6 +2796,94 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
     return finish_program(p);
 }
 
+template <typename T> bool vec_copy(Vec<T>& d, const Vec<T>& s) {
+    d.clear();
+    return d.append(s.data(), s.size());
+}
+
+// The GLSL program's executables with the ARB program in place of its missing stage; the GLSL constants
+// stay in their slots, the ARB parameters follow
+ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) {
+    namespace SH = gpu::shader;
+    ProgObj* p = gpu::make<ProgObj>();
+    if (!p) return nullptr;
+    sl::Program& prg = p->prg;
+    const sl::Program& gp = g.prg;
+    const uint32_t base = gp.uniform_vec4s;
+    bool ok = copy_module(stage ? gp.vs : gp.fs, stage ? prg.vs : prg.fs) && vec_copy(prg.strings, gp.strings) &&
+              vec_copy(prg.uniforms, gp.uniforms) && vec_copy(prg.samplers, gp.samplers) &&
+              vec_copy(p->units, g.units) && vec_copy(p->builtins, g.builtins) && vec_copy(p->cb, g.cb);
+    p->arb[stage] = &ap, p->arb_base[stage] = base, p->mix_src = &g, p->user_fs = true;
+    SH::Module m;
+    ok = ok && arb_module(ap, base, m);
+    if (stage == 0) {
+        if (prg.strings.empty()) ok = ok && prg.strings.push('\0');
+        for (const SH::Io& in : m.inputs) {
+            sl::Attribute a;
+            a.type = sl::GlType::kVec4, a.location = in.index;
+            a.builtin = (ap.prg.attr_conv >> in.index & 1u) != 0u;
+            ok = ok && prg.attribs.push(a);
+        }
+        prg.vs = static_cast<SH::Module&&>(m);
+    } else {
+        ok = ok && vec_copy(prg.attribs, gp.attribs);
+        // Fragment program samplers after the vertex shader's, mapped to their GL texture units
+        uint8_t index_of[256] = {};
+        for (SH::Sampler& sm : m.samplers) {
+            const uint8_t idx = static_cast<uint8_t>(prg.samplers.size());
+            sl::SamplerUnit su;
+            su.target = sm.target, su.stages = 2;
+            ok = ok && idx < kMaxUnits && prg.samplers.push(su) && p->units.push(sm.unit);
+            index_of[sm.unit] = idx;
+            sm.unit = idx;
+        }
+        for (SH::Inst& in : m.code)
+            if (SH::op_info(in.op).cls == SH::OpClass::kTex) in.unit = index_of[in.unit];
+        prg.fs = static_cast<SH::Module&&>(m);
+    }
+    const uint32_t slots = base + static_cast<uint32_t>(ap.prg.params.size());
+    ok = ok && prg.defaults.resize(size_t{slots} * 4u) && p->cb.resize(size_t{slots} * 4u);
+    if (!ok) {
+        gpu::destroy(p);
+        return nullptr;
+    }
+    prg.uniform_vec4s = slots, prg.uniform_bytes = slots * 16u;
+    p->cb_stages = 3;
+    return finish_program(p);
+}
+
+// Program for the GLSL program in use: itself, or combined with the ARB program of a stage it lacks
+ProgObj* mix_resolve_program(ProgObj& glsl) {
+    GlslState* st = S();
+    uint32_t stage = 2;
+    const ArbProg* ap = nullptr;
+    for (uint32_t s = 0; s < 2 && !ap; ++s)
+        if (const ArbProg* a = arb_stage(s); a && a->prg.ok) ap = a, stage = s;
+    if (!ap) {
+        if (st->ff_cur && st->ff_cur->mix_src) st->ff_cur = nullptr;
+        return &glsl;
+    }
+    ProgObj* p = nullptr;
+    for (const MixEntry& e : st->mix_cache)
+        if (e.glsl == &glsl && e.arb == ap && e.stage == stage && e.serial == ap->serial) p = e.prog;
+    if (!p) {
+        if (!(p = mix_build_program(glsl, *ap, stage))) return nullptr;
+        if (!st->mix_cache.push(MixEntry{&glsl, ap, stage, ap->serial, p})) {
+            release_link(*p);
+            gpu::destroy(p);
+            return nullptr;
+        }
+    }
+    // Uniform values and sampler units of the GLSL program
+    if (p->mix_gen != glsl.cb_gen) {
+        const size_t n = size_t{glsl.prg.uniform_vec4s} * 4u;
+        for (size_t i = 0; i < n && i < glsl.cb.size(); ++i) p->cb[i] = glsl.cb[i];
+        p->mix_gen = glsl.cb_gen, ++p->cb_gen;
+    }
+    for (uint32_t i = 0; i < glsl.units.size() && i < p->units.size(); ++i) p->units[i] = glsl.units[i];
+    return st->ff_cur = p;
+}
+
 ProgObj* arb_resolve_program() {
     GlslState* st = S();
     if (!st) return nullptr;
@@ -2943,7 +3078,8 @@ ProgObj* imm_material_program(ProgObj* p, uint32_t n) {
 void glsl_imm_end() {
     GlContext& g = ctx();
     GlslState* st = S();
-    ProgObj* p = glsl_active() ? st->cur : st->ff_cur;
+    // The program resolved at glBegin (a combined GLSL and ARB program is kept in ff_cur)
+    ProgObj* p = glsl_active() && !(st->ff_cur && st->ff_cur->mix_src == st->cur) ? st->cur : st->ff_cur;
     if (!p) { st->imm.clear(); return; }
     const uint32_t n = st->imm_nlocs ? static_cast<uint32_t>(st->imm.size() / (st->imm_nlocs * 4u)) : 0u;
     p = imm_material_program(p, n);

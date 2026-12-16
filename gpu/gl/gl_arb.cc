@@ -101,14 +101,15 @@ void glint::arb_shutdown() {
     g.arb = nullptr;
 }
 
+// A stage of the GLSL program in use takes precedence over the ARB program (GL 2.0 section 2.15)
 const ArbProg* glint::arb_stage(uint32_t stage) {
     const ArbState* st = A();
-    if (!st || !misc_cap_on(stage ? GL_FRAGMENT_PROGRAM_ARB : GL_VERTEX_PROGRAM_ARB)) return nullptr;
+    if (!st || !misc_cap_on(stage ? GL_FRAGMENT_PROGRAM_ARB : GL_VERTEX_PROGRAM_ARB) || glsl_stage_owned(stage))
+        return nullptr;
     return st->cur[stage];
 }
 
 bool glint::arb_invalid() {
-    if (glsl_active()) return false;
     for (uint32_t s = 0; s < 2; ++s)
         if (const ArbProg* p = arb_stage(s); p && !p->prg.ok) return true;
     return false;
