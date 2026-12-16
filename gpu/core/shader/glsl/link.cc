@@ -26,10 +26,12 @@ struct UniSym {
 
 constexpr const char* kStageName[kLinkStages] = {"vertex", "fragment", "geometry"};
 
-// Captured variable, or one element of it
+// Captured part of an output: its type, its place behind the start of the output in slots and, packed, in components
 struct CapSym {
-    uint32_t sym, elem;
-    bool sub;
+    uint32_t sym = kNone;
+    Type type;
+    uint32_t slot = 0, comp = 0;
+    uint32_t elem = kNone; // element of the output itself
 };
 
 bool subscript(const char* name, size_t len, size_t& base, uint32_t& idx);
@@ -106,6 +108,7 @@ struct Linker {
     uint32_t pack_varyings(uint32_t a, uint32_t b, uint32_t first);
     void attributes(const AttribBinding* binds, size_t nb);
     void clip_distances(uint32_t a, uint32_t b, uint32_t& next);
+    bool capture_path(const char* nm, CapSym& cs, bool& whole);
     void capture_symbols(const Capture& c);
     void capture_decls(const Capture& c);
     void color_qualifiers();
@@ -611,49 +614,100 @@ void Linker::clip_distances(uint32_t a, uint32_t b, uint32_t& next) {
     p.clip_distances = n;
 }
 
+// Finds the output an API name selects, like Block[1].member, array[2] or array[2].field.element[3]
+bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
+    const Shader& sh = ls();
+    auto number = [](const char*& c, uint32_t& n) { // [n]
+        if (c[0] != '[' || c[1] < '0' || c[1] > '9') return false;
+        for (n = 0, ++c; *c >= '0' && *c <= '9' && n < 100000000u; ++c) n = n * 10 + static_cast<uint32_t>(*c - '0');
+        return *c == ']' ? ++c, true : false;
+    };
+    auto word = [](const char*& c, const char* w) {
+        size_t n = 0;
+        while (w[n] && c[n] == w[n]) ++n;
+        if (w[n] || (c[n] && c[n] != '[' && c[n] != '.')) return false;
+        return c += n, true;
+    };
+    for (uint32_t i = 0; i < sh.syms.size(); ++i) {
+        const Symbol& s = sh.syms[i];
+        if (s.qual == Qual::kGeomIn || !(s.flags & (kSymGlobal | kSymBuiltin))) continue;
+        const bool out = s.bi == Bi::kNone ? s.qual == Qual::kVarying
+                                           : s.bi == Bi::kPosition || s.bi == Bi::kPointSize || s.bi == Bi::kClipVertex ||
+                                             s.bi == Bi::kClipDistance || s.bi == Bi::kFrontColor || s.bi == Bi::kBackColor ||
+                                             s.bi == Bi::kFrontSecondaryColor || s.bi == Bi::kBackSecondaryColor ||
+                                             s.bi == Bi::kTexCoord || s.bi == Bi::kFogFragCoord || s.bi == Bi::kPrimitiveId ||
+                                             s.bi == Bi::kLayer;
+        if (!out) continue;
+        // Members of a block without an instance name are captured by their own name
+        const IoBlock* b = s.io_block != kNone ? &sh.io_blocks[s.io_block] : nullptr;
+        const char* c = nm;
+        Type t = s.type;
+        uint32_t slot = 0, comp = 0, n;
+        cs = {i, {}, 0, 0, kNone};
+        auto index = [&](uint32_t limit) {
+            if (!t.arr() || !number(c, n) || n >= limit) return false;
+            if (cs.elem == kNone && t == s.type) cs.elem = n;
+            t = t.elem(), slot += n * slots(sh, t), comp += n * comps(sh, t);
+            return true;
+        };
+        if (b && b->instance && b->array) {
+            if (!word(c, sh.names.str(b->name))) continue;
+            const char* m = c;
+            if (*c == '[' && !number(m, n)) return false;
+            if (*m != '.' || !word(++m, sh.names.str(s.io_name))) continue;
+            if (!index(t.length() > 0 ? static_cast<uint32_t>(t.length()) : 8u)) return false;
+            c = m;
+        } else if (!word(c, sh.names.str(b && !b->instance ? s.io_name : s.name))) {
+            continue;
+        }
+        while (*c) {
+            if (*c == '[') {
+                const uint32_t limit = t.length() > 0 ? static_cast<uint32_t>(t.length())
+                                       : s.bi == Bi::kTexCoord ? vs.opt.max_texture_coords : 8u;
+                if (!index(limit)) return false;
+                continue;
+            }
+            if (*c++ != '.' || t.arr() || t.base != Base::kStruct) return false;
+            const Struct& sd = sh.structs[t.strct];
+            uint32_t k = 0;
+            for (; k < sd.count && !word(c, sh.names.str(sh.members[sd.first + k].name)); ++k)
+                slot += slots(sh, sh.members[sd.first + k].type), comp += comps(sh, sh.members[sd.first + k].type);
+            if (k == sd.count) return false;
+            t = sh.members[sd.first + k].type;
+        }
+        cs.type = t, cs.slot = slot, cs.comp = comp;
+        whole = t.outer || t.base == Base::kStruct;
+        return true;
+    }
+    cs.sym = kNone;
+    return false;
+}
+
 // Captured varyings are outputs of the vertex shader whether the fragment shader reads them or not
 void Linker::capture_symbols(const Capture& c) {
     const Shader& sh = ls();
     if (c.count && (vs.flags & kShFixedFunction)) return error("transform feedback varyings need a vertex shader");
     for (uint32_t k = 0; k < c.count; ++k) {
         const char* nm = c.names[k];
-        size_t len = 0, base;
-        while (nm[len]) ++len;
-        CapSym cs{kNone, 0, false};
-        cs.sub = subscript(nm, len, base, cs.elem);
-        if (cs.sub) len = base;
-        for (uint32_t i = 0; i < sh.syms.size() && cs.sym == kNone; ++i) {
-            const Symbol& s = sh.syms[i];
-            if (s.qual == Qual::kGeomIn) continue;
-            // Members of a block without an instance name are captured by their own name
-            const uint32_t name = s.io_block != kNone && !sh.io_blocks[s.io_block].instance ? s.io_name : s.name;
-            const bool out = s.bi == Bi::kNone ? s.qual == Qual::kVarying
-                                               : s.bi == Bi::kPosition || s.bi == Bi::kPointSize || s.bi == Bi::kClipVertex ||
-                                                 s.bi == Bi::kClipDistance || s.bi == Bi::kFrontColor || s.bi == Bi::kBackColor ||
-                                                 s.bi == Bi::kFrontSecondaryColor || s.bi == Bi::kBackSecondaryColor ||
-                                                 s.bi == Bi::kTexCoord || s.bi == Bi::kFogFragCoord;
-            if (out && (s.flags & (kSymGlobal | kSymBuiltin)) && str_eqn(nm, len, sh.names.str(name))) cs.sym = i;
-        }
-        if (cs.sym == kNone) {
-            error("transform feedback varying '", nm, "' is not an output of the last vertex processing stage");
+        CapSym cs;
+        bool whole = false;
+        if (!capture_path(nm, cs, whole)) {
+            error("transform feedback varying '", nm, cs.sym == kNone ? "' is not an output of the last vertex processing stage"
+                                                                      : "' is not an element of an output array or structure");
             continue;
         }
-        const Type& t = sh.syms[cs.sym].type;
-        if (t.outer || t.base == Base::kStruct) {
+        if (whole) {
             error("transform feedback varying '", nm, "' is a structure or an array of blocks");
             continue;
         }
-        const uint32_t limit = t.array > 0 ? static_cast<uint32_t>(t.array)
-                               : sh.syms[cs.sym].bi == Bi::kTexCoord ? vs.opt.max_texture_coords : 8u;
-        if (cs.sub && (!t.arr() || cs.elem >= limit)) {
-            error("transform feedback varying '", nm, "' is not an element of an output array");
-            continue;
+        const uint32_t n = cs.type.array < 0 ? ~0u - cs.comp : comps(sh, cs.type); // an unsized array is captured to its end
+        for (const CapSym& o : caps) {
+            const uint32_t m = o.type.array < 0 ? ~0u - o.comp : comps(sh, o.type);
+            if (o.sym == cs.sym && o.comp < cs.comp + n && cs.comp < o.comp + m) error("transform feedback varying '", nm, "' is captured twice");
         }
-        for (const CapSym& o : caps)
-            if (o.sym == cs.sym && (!o.sub || !cs.sub || o.elem == cs.elem)) error("transform feedback varying '", nm, "' is captured twice");
         Use& u = use[last()][cs.sym];
         u.flags |= kSymUsed | (sh.syms[cs.sym].bi == Bi::kClipDistance ? kSymWritten : 0);
-        if (cs.sub && static_cast<int32_t>(cs.elem) > u.max_index) u.max_index = static_cast<int32_t>(cs.elem);
+        if (cs.elem != kNone && static_cast<int32_t>(cs.elem) > u.max_index) u.max_index = static_cast<int32_t>(cs.elem);
         caps.push(cs);
     }
 }
@@ -667,20 +721,23 @@ void Linker::capture_decls(const Capture& c) {
         const CapSym& cs = caps[k];
         const Symbol& s = ls().syms[cs.sym];
         const SymLink& l = links[last()][cs.sym];
-        const Type e = s.type.elem();
-        const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances
-                              : !s.type.arr() ? 1u : l.size ? l.size : static_cast<uint32_t>(s.type.array);
-        const uint32_t n = cs.sub ? 1u : size, b = c.separate ? k : 0u, comps = n * e.cols * e.rows;
+        const Type e = cs.type.elem();
+        const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances : l.size ? l.size : cs.type.count();
+        const uint32_t n = !cs.type.arr() ? 1u : cs.type == s.type ? size : cs.type.count();
+        const uint32_t b = c.separate ? k : 0u, comps = n * e.cols * e.rows;
         if (at[b] / 4u + comps > c.max_comps) return error("too many transform feedback components in '", c.names[k], "'");
         p.captured.push({add_str(c.names[k]), gl_type(e), n});
         uint8_t sidx = 0;
         const Sem sem = s.bi == Bi::kNone || s.bi == Bi::kClipVertex ? Sem::kGeneric
-                        : s.bi == Bi::kClipDistance ? Sem::kClipDist : out_sem(s.bi, sidx);
+                        : s.bi == Bi::kClipDistance ? Sem::kClipDist
+                        : s.bi == Bi::kLayer ? Sem::kLayer
+                        : s.bi == Bi::kPrimitiveId ? Sem::kPrimitiveId : out_sem(s.bi, sidx);
         const uint32_t base = sem == Sem::kGeneric ? l.slot : sidx;
-        for (uint32_t v = cs.elem * e.cols; v < (cs.elem + n) * e.cols; ++v)
+        for (uint32_t v = 0; v < n * e.cols; ++v)
             for (uint32_t r = 0; r < e.rows; ++r, at[b] += 4u) {
                 // Packed varyings and clip distances are laid out by component
-                const uint32_t comp = l.packed || sem == Sem::kClipDist ? (l.packed ? base : 0u) + v * e.rows + r : (base + v) * 4u + r;
+                const uint32_t comp = l.packed || sem == Sem::kClipDist ? (l.packed ? base : 0u) + cs.comp + v * e.rows + r
+                                                                        : (base + cs.slot + v) * 4u + r;
                 const uint8_t slot = static_cast<uint8_t>(comp / 4u), lane = static_cast<uint8_t>(comp & 3u);
                 CaptureDecl* last = p.capture_decls.empty() ? nullptr : &p.capture_decls[p.capture_decls.size() - 1u];
                 if (last && last->sem == sem && last->index == slot && last->buffer == b && last->first + last->count == lane) {
@@ -774,12 +831,17 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
         Attribute a;
         a.name = add_str(nm), a.type = gl_type(vs.syms[sym].type.base_elem()), a.array = static_cast<uint8_t>(vs.syms[sym].type.count()), a.location = static_cast<uint8_t>(loc);
         a.locs = static_cast<uint8_t>(locs), a.builtin = vs.syms[sym].bi == Bi::kAttrib;
+        a.is_array = vs.syms[sym].type.arr();
         p.attribs.push(a);
     };
     for (uint32_t i = 0; i < vs.syms.size(); ++i) {
         const Symbol& s = vs.syms[i];
         if (!(use[0][i].flags & kSymUsed)) continue;
         if (s.bi == Bi::kAttrib) take(i, s.loc, 1);
+        if (s.bi != Bi::kVertexId && s.bi != Bi::kInstanceId) continue;
+        Attribute a; // active without a location (GL 3.2 section 2.11.3)
+        a.name = add_str(vs.names.str(s.name)), a.type = gl_type(s.type), a.locs = 0, a.builtin = true;
+        p.attribs.push(a);
     }
     // layout(location) takes precedence over glBindAttribLocation (ARB_explicit_attrib_location, section 2.11.3)
     for (uint32_t i = 0; i < vs.syms.size(); ++i) {
@@ -874,6 +936,8 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     if (ps != kNone && (use[last()][ps].flags & kSymWritten)) p.flags |= kPrgPointSize;
     const uint32_t vid = find_sym(vs, "gl_VertexID");
     if (vid != kNone && (use[0][vid].flags & kSymUsed)) p.flags |= kPrgVertexId;
+    const uint32_t pid = find_sym(fs, "gl_PrimitiveID");
+    if (pid != kNone && (use[1][pid].flags & kSymUsed)) p.flags |= kPrgPrimitiveId;
     if (fs.flags & kShDiscard) p.flags |= kPrgDiscard;
     if (fs.flags & kShFragDepth) p.flags |= kPrgFragDepth;
     if (fs.flags & kShUpperLeft) p.flags |= kPrgUpperLeft;
@@ -972,8 +1036,12 @@ bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& unif
 }
 
 int32_t find_attrib(const Program& p, const char* name, size_t len) {
+    size_t lb = len;
+    uint32_t idx = 0;
+    const bool sub = subscript(name, len, lb, idx);
     for (const Attribute& a : p.attribs)
-        if (str_eqn(name, len, p.str(a.name))) return a.location;
+        if (str_eqn(name, lb, p.str(a.name)) && (!sub || (a.is_array && idx < a.array)))
+            return static_cast<int32_t>(a.location + idx * (a.locs / a.array));
     return -1;
 }
 

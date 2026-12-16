@@ -2524,6 +2524,9 @@ bool prepare(GLenum mode, uint32_t lo, uint32_t hi, uint32_t extra) {
     return emit_vertices(*p, lo, hi, extra + eb) && emit_array_edge_flags(mode, lo - S()->first_vertex, hi);
 }
 
+// gl_PrimitiveID of the fragment shader counts polygons rather than their triangles
+bool numbers_prims() { return glsl_active() && (S()->cur->prg.flags & sl::kPrgPrimitiveId); }
+
 bool native_prim(GLenum mode, abi::PipePrim& prim) {
     switch (mode) {
     case GL_POINTS: prim = abi::PipePrim::kPoints; return true;
@@ -2542,7 +2545,7 @@ bool native_prim(GLenum mode, abi::PipePrim& prim) {
     if (S()->cap_pass == CapPass::kRecord) return prim = abi::PipePrim::kTriangles, false;
     // Outlines in line and point polygon modes need the whole polygon (GL 2.1 section 3.5.4)
     const GlContext& g = ctx();
-    if (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL) {
+    if (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL || numbers_prims()) {
         prim = mode == GL_QUADS ? abi::PipePrim::kQuads : mode == GL_QUAD_STRIP ? abi::PipePrim::kQuadStrip
                                                                                 : abi::PipePrim::kPolygon;
         return true;
@@ -2670,11 +2673,11 @@ void record_end(bool recorded) {
     push_words(w, 3);
 }
 
-// Outlined or point faces of recorded quads and polygons
+// Recorded quads and polygons that are outlined, drawn as points or numbered
 bool record_split(GLenum mode) {
     const GlContext& g = ctx();
     return g.xfb.active && mode >= GL_QUADS && S()->cap_pass == CapPass::kBoth &&
-           (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL);
+           (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL || numbers_prims());
 }
 
 template <typename F> void record_passes(F draw) {
@@ -2687,6 +2690,7 @@ template <typename F> void record_passes(F draw) {
 }
 
 void draw_vertices(abi::PipePrim prim, uint32_t first, uint32_t n) {
+    if (!prim_count(prim, n)) return;
     const bool rec = record_begin(prim, n);
     uint32_t w[6];
     hdr(w, GpuCmdOp::kPipeDraw, 6);
@@ -2697,6 +2701,7 @@ void draw_vertices(abi::PipePrim prim, uint32_t first, uint32_t n) {
 
 // Indexed draw of count indices with values in [lo, hi], so the driver knows which vertices are read.
 void draw_indexed(abi::PipePrim prim, uint32_t count, int32_t base_vertex, uint32_t lo, uint32_t hi) {
+    if (!S()->prims && !prim_count(prim, count)) return;
     const bool rec = record_begin(prim, count);
     uint32_t w[9];
     hdr(w, GpuCmdOp::kPipeDrawIndexed, 9);
@@ -4153,8 +4158,11 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     GlslState* st = S();
     abi::PipePrim prim;
     const bool native = native_prim(mode, prim);
-    // Captured primitives are counted and placed one by one, so restart indices are resolved here
-    if (const bool lists = restart && g.xfb.active && !gs_active() && st->cap_pass != CapPass::kDraw; lists || !native) {
+    // Captured primitives are counted and placed one by one, so restart indices are resolved here, also next to
+    // line loops of a single vertex, which are no primitive
+    bool lists = restart && g.xfb.active && !gs_active() && st->cap_pass != CapPass::kDraw;
+    if (restart && mode == GL_LINE_LOOP) segments([&](uint32_t, uint32_t k) { lists |= k == 1; });
+    if (lists || !native) {
         Vec<uint32_t> seq, all;
         if (!seq.resize(n)) return set_err(GL_OUT_OF_MEMORY);
         bool ok = true;
@@ -4171,7 +4179,10 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     struct Prims { // of this draw only
         ~Prims() { S()->prims = 0; }
     } const prims_scope;
-    if (restart) segments([&](uint32_t, uint32_t k) { st->prims += prim_count(prim, k); });
+    if (restart) {
+        segments([&](uint32_t, uint32_t k) { st->prims += prim_count(prim, k); });
+        if (!st->prims) return;
+    }
     const bool stream_ib = !g.bound_ibo || ib == 1;
     if (!prepare(mode, lo + bv, hi + bv, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
