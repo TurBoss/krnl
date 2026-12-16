@@ -397,19 +397,55 @@ bool blends(const P::State& st, uint32_t i) {
     return st.color[i].valid() && st.blend[i].enable && !P::fmt_is_integer(st.color[i].fmt);
 }
 
-// G80 blends with one function (BLEND_INDEPENDENT is NVA3+, Mesa nv50_state.c) but enables per target: bound
-// targets that blend must agree on the function. Returns the blending target's state, else target 0's.
-const P::Blend* common_blend(const P::State& st) {
-    const P::Blend* f = nullptr;
-    for (uint32_t i = 0; i < st.ncolor; ++i) {
-        const P::Blend& b = st.blend[i];
-        if (!blends(st, i)) continue;
-        if (!f) f = &b;
-        else if (b.eq_rgb != f->eq_rgb || b.src_rgb != f->src_rgb || b.dst_rgb != f->dst_rgb || b.eq_a != f->eq_a ||
-                 b.src_a != f->src_a || b.dst_a != f->dst_a)
-            return nullptr;
+// Colour target format without alpha over the same texels (G80_SURFACE_FORMAT_*X*, Mesa nv50_formats.c): blending
+// reads destination alpha as 1. 0 without one.
+uint32_t x_fmt(uint32_t rt) {
+    switch (rt) {
+    case 0xcf: return 0xe6; // BGRX8_UNORM
+    case 0xd5: return 0xf9; // RGBX8_UNORM
+    case 0xd0: return 0xe7; // BGRX8_SRGB
+    case 0xd6: return 0xfa; // RGBX8_SRGB
+    case 0xca: return 0xce; // RGBX16_FLOAT
+    case 0xc0: return 0xc3; // RGBX32_FLOAT
+    default: return 0;
     }
-    return f ? f : &st.blend[0];
+}
+
+// Destination alpha factors as a target without alpha reads them (as the GL layer folds them for such formats)
+abi::PipeBlendFactor fold_dst_alpha(abi::PipeBlendFactor f) {
+    using F = abi::PipeBlendFactor;
+    return f == F::kDstAlpha ? F::kOne : f == F::kOneMinusDstAlpha || f == F::kSrcAlphaSaturate ? F::kZero : f;
+}
+
+bool same_fn(const P::Blend& a, const P::Blend& b, bool fold) {
+    auto f = [fold](abi::PipeBlendFactor v) { return fold ? fold_dst_alpha(v) : v; };
+    return a.eq_rgb == b.eq_rgb && a.eq_a == b.eq_a && b.src_rgb == f(a.src_rgb) && b.dst_rgb == f(a.dst_rgb) &&
+           b.src_a == f(a.src_a) && b.dst_a == f(a.dst_a);
+}
+
+// G80 blends with one function (BLEND_INDEPENDENT is NVA3+, Mesa nv50_state.c) but enables per target: bound
+// targets that blend must agree on the function. Targets whose alpha writes are masked may instead carry it with
+// destination alpha folded to 1 (alpha-less formats): xmask marks them for their X format. Returns the function,
+// else nullptr; target 0's state without blending targets.
+const P::Blend* common_blend(const P::State& st, uint32_t* xmask = nullptr) {
+    for (uint32_t j = 0; j < st.ncolor; ++j) {
+        if (!blends(st, j)) continue;
+        const P::Blend& f = st.blend[j];
+        uint32_t xm = 0;
+        bool ok = true;
+        for (uint32_t i = 0; ok && i < st.ncolor; ++i) {
+            if (!blends(st, i) || same_fn(f, st.blend[i], false)) continue;
+            ok = !(st.blend[i].color_mask & 8) && x_fmt(nv::g80::rt_fmt(st.color[i].fmt)) && same_fn(f, st.blend[i], true);
+            xm |= 1u << i;
+        }
+        if (!ok) continue;
+        if (xmask) *xmask = xm;
+        return &f;
+    }
+    if (xmask) *xmask = 0;
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (blends(st, i)) return nullptr;
+    return &st.blend[0];
 }
 
 uint32_t tex_slices(const P::Texture& t, uint32_t l) { return t.target == abi::PipeTexTarget::k3D ? mip(t.depth, l) : 1; }
@@ -1278,6 +1314,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (dr.indexed) writes_wait(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size);
     Targets t;
     if (!acquire(d, st, t, 0, false, st.count_samples)) return false;
+    uint32_t xmask = 0;
+    (void)common_blend(st, &xmask);
+    for (uint32_t i = 0; i < t.n; ++i)
+        if (xmask >> i & 1) t.rt[i].rt_fmt = x_fmt(t.rt[i].rt_fmt);
 
     {
         Pb pb(d, 4 + kOrderWords + target_words(t.n) + kViewportWords + kRasterWords + blend_words(st.ncolor) + kDsWords +
