@@ -177,12 +177,14 @@ bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& sr
     if (!rb.ok) return false;
     const uint32_t x0 = sr.x + (mirror_x ? sr.w : 0), x1 = sr.x + (mirror_x ? 0 : sr.w);
     const uint32_t y0 = sr.y + (mirror_y ? sr.h : 0), y1 = sr.y + (mirror_y ? 0 : sr.h);
+    // Normalized coordinates round to the wrong texel when a nearest sample falls on a texel boundary
+    const bool fetch = integer || f == abi::PipeFilter::kNearest;
     float tc[4] = {static_cast<float>(x0), static_cast<float>(y0), static_cast<float>(x1), static_cast<float>(y1)};
-    if (!integer) {
+    if (!fetch) {
         tc[0] /= static_cast<float>(src.width), tc[2] /= static_cast<float>(src.width);
         tc[1] /= static_cast<float>(src.height), tc[3] /= static_cast<float>(src.height);
     }
-    DrawSetup& s = rb.begin(dst, dr, tc, integer ? d.r3d->rect_fetch : d.r3d->rect_sample);
+    DrawSetup& s = rb.begin(dst, dr, tc, fetch ? d.r3d->rect_fetch : d.r3d->rect_sample);
     s.tex[1][0] = src;
     P::Sampler& sm = s.samp[1][0];
     sm.wrap[0] = sm.wrap[1] = sm.wrap[2] = abi::PipeWrap::kClampToEdge;

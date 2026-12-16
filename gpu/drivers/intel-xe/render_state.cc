@@ -854,7 +854,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         c.ClipEnable = c.EarlyCullEnable = c.GuardbandClipTestEnable = c.StatisticsEnable = true;
         c.APIMode = halfz ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
         c.ViewportXYClipTestEnable = !points_or_lines(s);
-        c.MinimumPointWidth = 0.125f, c.MaximumPointWidth = 255.875f;
+        c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = 255.875f;
         c.UserClipDistanceClipTestEnableBitmask = clip_mask, c.ForceUserClipDistanceClipTestEnableBitmask = true;
         c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
         c.ForceZeroRTAIndexEnable = true;
@@ -886,7 +886,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         sf.LineWidth = width < 1.5f ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide (iris get_line_width)
         const bool prog_ps = (s.rs.flags & abi::kPipeRsProgPointSize) && vs.point_size;
         sf.PointWidthSource = prog_ps ? T3DSTATE_SF::Vertex : T3DSTATE_SF::State;
-        sf.PointWidth = clampf(s.rs.point_size, 0.125f, kMaxPointSize);
+        sf.PointWidth = clampf(s.rs.point_size, kMinPointSize, kMaxPointSize);
         sf.DerefBlockSize = vs_urb_entries() < 192 ? T3DSTATE_SF::PerPolyDerefMode : T3DSTATE_SF::BlockDerefSize32;
         sf.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0;
         sf.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;

@@ -181,7 +181,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s);
 bool scratch_ready(Device& d, const DrawSetup& s);
 inline constexpr uint32_t kSurftype1D = 0, kSurftype2D = 1, kSurftype3D = 2, kSurftypeCube = 3, kSurftypeBuffer = 4,
                           kSurftypeNull = 7;
-inline constexpr float kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
+inline constexpr float kMinPointSize = 1.0f, kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
 
 // render_fmt.cc
 inline constexpr uint32_t kNoSurfaceFormat = 0xffff;
