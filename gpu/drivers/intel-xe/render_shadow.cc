@@ -352,6 +352,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     if (!needs_shadow(t)) {
         out.addr = pool_va(d, t.mem.vram);
         out.pitch = (t.width + (fi.compressed ? 3 : 0)) / (fi.compressed ? 4 : 1) * fi.bytes;
+        if (t.pitch) out.pitch = t.pitch;
         out.levels = 1, out.min_lod = 0;
         return true;
     }

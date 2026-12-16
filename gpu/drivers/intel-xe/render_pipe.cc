@@ -298,6 +298,8 @@ void render_hook(Device& d) {
     b.pipe_blit = blit_hook;
     b.pipe_write = write_hook;
     b.pipe_copy = copy_hook;
+    // linear surfaces take any multiple of the element size; every batch invalidates the read caches
+    b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
 }

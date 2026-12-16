@@ -935,6 +935,11 @@ bool vgpu_pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
     return true;
 }
 
+void vgpu_pipe_cpu_wrote(FbDev* self, uint64_t off, uint64_t bytes) {
+    drop_legacy_texture(self, static_cast<uint32_t>(off));
+    invalidate_tex_range(off, bytes);
+}
+
 bool vgpu_pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     if (!self->pixels || dst + bytes > self->vram_bytes || src + bytes > self->vram_bytes) return false;
     if (self->hw_wait_idle) self->hw_wait_idle(self);
@@ -1047,6 +1052,9 @@ void attach_pipe_hooks(FbDev* dev) {
     dev->pipe_write          = vgpu_pipe_write;
     dev->pipe_copy           = vgpu_pipe_copy;
     dev->pipe_blit           = vgpu_pipe_blit;
+    dev->pipe_2d_pitch       = 4u;
+    dev->pipe_2d_host        = true;
+    dev->pipe_cpu_wrote      = vgpu_pipe_cpu_wrote;
 }
 
 } // namespace fb::virgl

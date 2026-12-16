@@ -65,7 +65,7 @@ void pool_free(GcnDev* d, uint32_t start, uint32_t blocks) {
 struct CbFmtDesc {
     uint32_t data_fmt = 0u;
     uint32_t num_type = 0u;  // 0=UNORM, 7=FLOAT
-    uint32_t comp_swap = 0u; // 0=STD(RGBA), 1=ALT(BGRA)
+    uint32_t comp_swap = 0u; // 0=STD(RGBA), 1=ALT(BGRA), 2=STD_REV(ABGR, BGR)
     uint32_t col_fmt = 4u;   // SPI_SHADER_COL_FORMAT: 4=FP16_ABGR, 9=32_ABGR
     uint32_t bpp = 4u;
     bool     is_float = false;
@@ -78,6 +78,9 @@ CbFmtDesc map_cb_fmt(P::PipeFmt f) {
         case P::PipeFmt::kB8G8R8A8Unorm:     return {kGcnCbFmt8_8_8_8,     0u, 1u, 4u, 4u,  false, true};
         case P::PipeFmt::kR8Unorm:           return {kGcnCbFmt8,           0u, 0u, 4u, 1u,  false, true};
         case P::PipeFmt::kR8G8Unorm:         return {kGcnCbFmt8_8,         0u, 0u, 4u, 2u,  false, true};
+        case P::PipeFmt::kB5G6R5Unorm:       return {kGcnCbFmt5_6_5,       0u, 2u, 4u, 2u,  false, true};
+        case P::PipeFmt::kB5G5R5A1Unorm:     return {kGcnCbFmt1_5_5_5,     0u, 1u, 4u, 2u,  false, true};
+        case P::PipeFmt::kB4G4R4A4Unorm:     return {kGcnCbFmt4_4_4_4,     0u, 1u, 4u, 2u,  false, true};
         case P::PipeFmt::kR10G10B10A2Unorm:  return {kGcnCbFmt2_10_10_10,  0u, 0u, 4u, 4u,  false, true};
         case P::PipeFmt::kR16G16B16A16Float: return {kGcnCbFmt16_16_16_16, 7u, 0u, 4u, 8u,  true,  true};
         case P::PipeFmt::kR32Float:          return {kGcnCbFmt32,          7u, 0u, 9u, 4u,  true,  true};
@@ -509,7 +512,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             if (!tf.valid) continue;
 
             const uint32_t depth = (tb.tex.target == abi::PipeTexTarget::k3D && tb.tex.depth > 0u) ? tb.tex.depth : 1u;
-            uint32_t pitch_px = tb.tex.width;
+            const uint32_t src_stride = tb.tex.pitch ? tb.tex.pitch : tb.tex.width * tf.bpp;
+            uint32_t pitch_px = src_stride / tf.bpp;
             uint64_t tex_mc = d->vram_mc_base + tb.tex.mem.vram;
             // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
             const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
@@ -528,7 +532,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                     const uint32_t dst_stride = apitch * tf.bpp;
                     for (uint32_t y = 0u; y < total_rows; ++y) {
                         for (uint32_t x = 0u; x < row_bytes; ++x) {
-                            dst8[y * dst_stride + x] = src8[y * row_bytes + x];
+                            dst8[y * dst_stride + x] = src8[size_t{y} * src_stride + x];
                         }
                     }
                     pitch_px = apitch;
@@ -1195,6 +1199,8 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_blit           = pipe_blit_hook;
     b.pipe_write          = pipe_write_hook;
     b.pipe_copy           = pipe_copy_hook;
+    // LINEAR_ALIGNED targets and LINEAR_GENERAL textures; each draw flushes HDP and syncs the texture cache
+    b.pipe_2d_pitch = 256u, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
 }
 
 } // namespace fb::gcn
