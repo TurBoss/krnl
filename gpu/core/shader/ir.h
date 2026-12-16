@@ -15,13 +15,13 @@
 namespace gpu::shader {
 
 // Enums carried by serialize() are defined through macros whose text feeds kWireVersion (see below).
-#define GPU_SHADER_STAGES kVertex, kFragment, kCompute
+#define GPU_SHADER_STAGES kVertex, kFragment, kCompute, kGeometry
 enum class Stage : uint8_t { GPU_SHADER_STAGES };
 
 #define GPU_SHADER_FILES                                                                                               \
     kNone,   /* unused operand */                                                                                      \
     kTemp,   /* r[index] */                                                                                            \
-    kInput,  /* in[index] = Module::inputs[index] */                                                                   \
+    kInput,  /* in[index] = Module::inputs[index]; geometry shaders: of vertex Src::buf of the primitive */            \
     kOutput, /* out[index] = Module::outputs[index] */                                                                 \
     kConst,  /* c[buf][index]: vec4 slot of a bound constant buffer */                                                 \
     kImm     /* immediate vec4 Module::imm[index] */
@@ -38,7 +38,8 @@ constexpr uint32_t kNoRel = 0xffffffffu;
 constexpr uint32_t kMaxCode = 1u << 20; // instructions per module
 
 // Source operand. neg/abs apply to float ops only (abs first). rel adds the i32 in
-// r[rel].rel_comp to index (kTemp inside a declared array, or kConst).
+// r[rel].rel_comp to index (kTemp inside a declared array, or kConst), or to the vertex number of a geometry
+// shader input.
 struct Src {
     File file = File::kNone;
     uint8_t swizzle = kSwzId;
@@ -76,7 +77,9 @@ struct Dst {
     X(If, 1, kCtl) X(Else, 0, kCtl) X(EndIf, 0, kCtl) X(Loop, 0, kCtl) X(EndLoop, 0, kCtl) X(Break, 0, kCtl)           \
     X(Cont, 0, kCtl) X(Kill, 1, kCtl) /* discard if s0.x != 0, or always when s0 is kNone */ X(Ret, 0, kCtl)           \
     /* opcodes are the serialize() wire numbers: new ops are appended */                                               \
-    X(Tg4, 2, kTex) X(Lodq, 1, kTex)
+    X(Tg4, 2, kTex) X(Lodq, 1, kTex)                                                                                   \
+    /* geometry shaders: output a vertex of all outputs, which are undefined afterwards; end the strip */              \
+    X(Emit, 0, kCtl) X(EndPrim, 0, kCtl)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
@@ -134,7 +137,9 @@ struct Inst {
     kPointCoord, /* FS input: point sprite coordinate in .xy */                                                        \
     kDepth,      /* FS output: depth in .x */                                                                          \
     kVertexId,   /* VS input: i32 in .x */                                                                             \
-    kInstanceId  /* VS input: i32 in .x */
+    kInstanceId, /* VS input: i32 in .x */                                                                             \
+    kPrimitiveId, /* GS / FS input, GS output: i32 in .x; a GS input of the primitive, not per vertex */               \
+    kLayer       /* GS output / FS input: i32 in .x, layer of the render targets */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
@@ -164,8 +169,18 @@ struct TempArray {
     uint32_t first = 0, len = 0;
 };
 
+// Primitives a geometry shader takes and outputs (points, line strips or triangle strips)
+#define GPU_SHADER_GS_PRIMS kPoints, kLines, kLinesAdj, kTriangles, kTrianglesAdj
+enum class GsPrim : uint8_t { GPU_SHADER_GS_PRIMS };
+constexpr uint32_t gs_prim_vertices(GsPrim p) {
+    constexpr uint8_t kN[] = {1, 2, 4, 3, 6};
+    return kN[static_cast<uint8_t>(p)];
+}
+
 struct Module {
     Stage stage = Stage::kVertex;
+    GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
+    uint16_t gs_max_vertices = 0; // later ones are dropped
     bool early_depth = false; // FS without discard / depth write may run depth test first
     bool color0_all = false;  // FS kColor 0 is written to every bound render target (gl_FragColor)
     uint32_t temps = 0;
@@ -191,11 +206,13 @@ struct Module {
     void array(uint32_t first, uint32_t len) { arrays.push({first, len}); }
     Inst& emit(Op op, const Dst& d = {}, const Src& a = {}, const Src& b = {}, const Src& c = {});
     bool failed() const;
+    bool copy_header(const Module& m); // everything but the code
 };
 
 // Operand helpers
 inline Src rsrc(uint32_t r, uint8_t s = kSwzId) { return {File::kTemp, s, false, false, 0, 0, r, kNoRel}; }
 inline Src isrc(uint32_t i, uint8_t s = kSwzId) { return {File::kInput, s, false, false, 0, 0, i, kNoRel}; }
+inline Src gsrc(uint32_t vertex, uint32_t i, uint8_t s = kSwzId) { return {File::kInput, s, false, false, static_cast<uint16_t>(vertex), 0, i, kNoRel}; }
 inline Src csrc(uint16_t buf, uint32_t i, uint8_t s = kSwzId) { return {File::kConst, s, false, false, buf, 0, i, kNoRel}; }
 inline Src msrc(uint32_t i, uint8_t s = kSwzId) { return {File::kImm, s, false, false, 0, 0, i, kNoRel}; }
 inline Src neg(Src s) { s.neg = !s.neg; return s; }
@@ -234,7 +251,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 1;
+constexpr uint32_t kWireLayout = 2;
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;
@@ -250,7 +267,8 @@ constexpr uint32_t kWireVersion =
                                             wire_hash(GPU_SHADER_XSTR(GPU_SHADER_INTERPS),
                                                       wire_hash(GPU_SHADER_XSTR(GPU_SHADER_TEX_RETS),
                                                                 wire_hash(GPU_SHADER_XSTR(GPU_SHADER_STAGES),
-                                                                          2166136261u ^ kWireLayout)))))));
+                                                                          wire_hash(GPU_SHADER_XSTR(GPU_SHADER_GS_PRIMS),
+                                                                                    2166136261u ^ kWireLayout))))))));
 #undef GPU_SHADER_OP_TEXT
 
 // Human-readable listing for debugging; returns bytes written excluding NUL (truncates).
