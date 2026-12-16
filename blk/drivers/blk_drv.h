@@ -27,6 +27,7 @@ struct BlkDev {
     const char* name = nullptr;
     uint32_t irq_id = 0;
     uint32_t irq_wakeups = 0;
+    uint32_t pci_bdf = 0; // set when bound in /dev/pci
     uint32_t max_dma_bytes = 4096u;
 
     bool (*read_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) = nullptr;
