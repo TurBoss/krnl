@@ -305,6 +305,7 @@ struct GlRbo {
     bool     allocated, created; // created: bound once (glIsRenderbuffer)
     GLenum   ifmt, base;         // requested format; colour base format, GL_DEPTH_COMPONENT, GL_STENCIL_INDEX or GL_DEPTH_STENCIL
     uint32_t handle, width, height;
+    uint32_t rows;               // of the storage, the image is at the bottom
 };
 
 // Colour attachment i is att[kAttColor + i]
@@ -327,11 +328,13 @@ struct GlFbo {
 // bottom-up storage (gem_handle, pipe_handle) by flipped copies.
 struct GlTexRt {
     uint32_t tex, level, layer, handle, width, height, gen;
+    uint32_t rows;  // of the storage, the image is at the bottom
     bool     dirty; // rendered since the last copy to the texture
     bool     depth; // Z24S8 target of a depth texture
 };
 
-// Framebuffer as rendering and reading resolve it (window or FBO)
+// Framebuffer as rendering and reading resolve it (window or FBO). The attachments of an FBO share their storage height,
+// so that GL row 0 is the last row of all of them: height is that, width the smallest one.
 struct GlFbView {
     GLenum   status;
     uint32_t color, target, zs, width, height; // color: first colour buffer; target: it or the fixed-function stand-in

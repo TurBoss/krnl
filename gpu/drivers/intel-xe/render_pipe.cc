@@ -171,7 +171,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, ds.front.writemask || ds.back.writemask,
                                         false, s.stencil))
             return false;
-        if (!sized) s.fb_width = st.zs.width, s.fb_height = st.zs.height;
+        s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
+        s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
     }
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
     for (uint32_t stg = 0; stg < P::kStages; ++stg) {

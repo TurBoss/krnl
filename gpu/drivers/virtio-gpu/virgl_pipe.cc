@@ -360,23 +360,23 @@ void invalidate_tex_range(uint64_t dst, uint64_t bytes) {
 void emit_pipe_fb(FbDev* dev, const State& st, uint32_t& out_w, uint32_t& out_h) {
     uint32_t csurfs[kMaxTargets]{};
     uint32_t ncb = 0u;
-    out_w = dev->width;
-    out_h = dev->height;
+    out_w = out_h = 0u;
+    auto clip = [&](const Surface& s) { // the render area is what all targets have
+        out_w = out_w && out_w < s.width ? out_w : s.width;
+        out_h = out_h && out_h < s.height ? out_h : s.height;
+    };
     for (uint32_t i = 0u; i < st.ncolor && i < kMaxTargets; ++i) {
         csurfs[i] = resolve_surface(dev, st.color[i], false);
         if (csurfs[i] != 0u) {
-            out_w = st.color[i].width;
-            out_h = st.color[i].height;
+            clip(st.color[i]);
             ncb = i + 1u;
             if (csurfs[i] == kSurfFront) mark_front_back_dirty(dev, 0u);
             else if (csurfs[i] == kSurfBack) mark_front_back_dirty(dev, 1u);
         }
     }
     const uint32_t zsurf = st.zs.valid() ? resolve_surface(dev, st.zs, true) : 0u;
-    if (ncb == 0u && zsurf != 0u) {
-        out_w = st.zs.width;
-        out_h = st.zs.height;
-    }
+    if (zsurf != 0u) clip(st.zs);
+    if (!out_w || !out_h) out_w = dev->width, out_h = dev->height;
     cb_reserve(dev, 3u + ncb);
     cb_push(dev, cmd0(kCcmdSetFramebufferState, 0u, 2u + ncb));
     cb_push(dev, ncb);
