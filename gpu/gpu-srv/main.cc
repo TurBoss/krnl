@@ -13,6 +13,7 @@
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
 #include "gpu-srv/draw2d.h"
+#include "gpu-srv/vram_zero.h"
 
 namespace {
 
@@ -1503,8 +1504,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = static_cast<uint32_t>(off);
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
-            volatile uint64_t* z = reinterpret_cast<volatile uint64_t*>(dev->pixels + off / 4u);
-            for (uint64_t i = 0; i < aligned / 8; ++i) z[i] = 0;
+            gpusrv::vram_zero(dev, off, aligned);
         } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && dev->pipe_tex_vram) &&
                    slab_alloc(ring, aligned, va)) {
             static bool warned = false;

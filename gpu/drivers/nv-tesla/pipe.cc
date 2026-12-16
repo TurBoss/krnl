@@ -1936,6 +1936,31 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     return true;
 }
 
+// New BO ranges clear with 2D fills of 4 KiB rows; the range stays busy for BAR1 writes until they pass, a 2D
+// SERIALIZE orders later M2MF copies and draws order after 2D work (busy2d)
+bool hw_vram_clear(FbDev* self, uint64_t off, uint64_t bytes) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    constexpr uint32_t kRow = 4096, kRows = 8192;
+    const uint64_t vram = d.scanout_vram + off;
+    if (!bytes || bytes % kRow || vram & 0xff || !in_fb(d, off, bytes)) return false;
+    batch_flush(d);
+    csurf_dirty(d, vram, bytes);
+    for (uint64_t done = 0; done < bytes;) {
+        const auto rows = static_cast<uint32_t>((bytes - done) / kRow < kRows ? (bytes - done) / kRow : kRows);
+        Pb pb(d, 24);
+        if (!pb.ok()) return false;
+        surf2d(pb, k2dDstFormat, {kVmBase + vram + done, kRow, kRow / 4, rows, false});
+        pb.mthd(k2d, 0x0580, 4, kFmtBgra8, 0);         // DRAW_SHAPE rects, DRAW_COLOR_FORMAT, DRAW_COLOR
+        pb.mthd(k2d, 0x0600, 0, 0, kRow / 4, rows);     // DRAW_POINT32_X/Y(0), (1)
+        pb.mthd(k2d, mSerialize, 0);
+        done += uint64_t{rows} * kRow;
+    }
+    busy_add(d, vram, bytes, true);
+    c.mem_dirty = c.busy2d = true;
+    return true;
+}
+
 // ---- blits: the 2D engine (Mesa nv50_blit_eng2d), on current colour copies in place ----
 
 constexpr uint32_t kMaxDim = 8192; // 2D surface and blit size limit
@@ -2637,6 +2662,7 @@ void pipe_hook(Device& d) {
     b.pipe_draw_supported = pipe_draw_supported;
     b.pipe_clear = pipe_clear;
     b.pipe_write = pipe_write;
+    b.hw_vram_clear = hw_vram_clear;
     b.pipe_blit = pipe_blit;
     b.pipe_blit_region = pipe_blit_region;
     b.pipe_2d_pitch = 64, b.pipe_tex_linear = true;

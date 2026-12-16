@@ -192,6 +192,9 @@ struct FbDev {
     // Optional: rows of packed bytes whose destinations are pitch bytes apart (nullptr: one pipe_write per row).
     bool (*pipe_write_rows)(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) = nullptr;
     bool (*pipe_copy)(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) = nullptr;
+    // Optional: zeroes a new BO range [vram_off, vram_off + bytes) with the GPU, ordered before later GPU work and
+    // pipe writes like them (gpu-srv CPU access waits with hw_wait_idle); false leaves it to the CPU.
+    bool (*hw_vram_clear)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
     // Scaled, format-converting color blit; rects are validated against the surfaces. A mirrored axis reads
     // the source rect from its far edge; drivers return false for what they cannot do. Blits within one depth
     // format copy texels, stencil included.

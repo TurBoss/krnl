@@ -2355,6 +2355,7 @@ void accel3d_lost(Device& d) {
     b.pipe_draw_supported = nullptr;
     b.pipe_clear = nullptr;
     b.pipe_write = nullptr;
+    b.hw_vram_clear = nullptr;
     b.pipe_copy = nullptr;
     b.pipe_blit = nullptr;
     b.pipe_tex_size = nullptr;
