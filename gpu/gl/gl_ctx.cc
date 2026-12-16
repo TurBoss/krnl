@@ -1102,6 +1102,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
 
     GlContext& g = ctx();
     g.drm_fd = -1; g.shm_id = -1;
+    g.up_id = 0, g.up_buf = nullptr, g.up_bytes = 0;
     g.bo[0] = g.bo[1] = abi::kDrmHandleScanout;
     g.clear_z16 = 0xFFFFu;
     g.clear_depth = 1.0f;

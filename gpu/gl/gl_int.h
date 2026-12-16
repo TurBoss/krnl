@@ -466,6 +466,9 @@ struct GlContext : GlClientArrays {
     abi::IoRing ring;
     int32_t   drm_fd, shm_id;
     char*     shm_buf;
+    int32_t   up_id;    // upload SHM of bulk submissions (0 = none yet), grown up to abi::kDrmShmMaxBytes
+    char*     up_buf;
+    size_t    up_bytes;
     char      driver[16];
     uint32_t  width, height, caps;  // colour and depth BOs: screen pitch, at least the window's height
     uint32_t  win_w, win_h;         // window (default framebuffer), at the bottom left of the BOs
@@ -918,6 +921,10 @@ template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei 
 }
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out);
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes);
+// Bulk submission: command stream space of at least want bytes (avail on return, nullptr without an upload
+// SHM) after flushing the queued commands; upload_submit sends its first cs_bytes in one round trip.
+uint8_t* upload_cs(size_t want, size_t& avail);
+bool upload_submit(size_t cs_bytes);
 void flush_cs();
 void cs_reserve(size_t bytes);
 void cs_push(uint32_t v);

@@ -27,7 +27,11 @@ enum class DrmOp : uint32_t {
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
     kPipeQuery    = 11, // Write PipeQueryResult of pipe query handle to client SHM (cs_shm_id, cs_shm_off); flags kPipeQueryWait
     kBufRead      = 12, // Copy width bytes at offset x of BO handle to client SHM (cs_shm_id, cs_shm_off) after prior work
+    kShmRelease   = 13, // The client drops SHM cs_shm_id it presented before: the server unmaps it
 };
+
+// Largest SHM message (request, command stream and payload) the server maps: bulk uploads in one round trip
+constexpr uint32_t kDrmShmMaxBytes = 16u << 20;
 
 // Capability bits reported in DrmResp::caps
 constexpr uint32_t kDrmCapDumbBuffer = 1u << 0; // CPU-accessible SHM GEM buffers

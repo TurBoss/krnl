@@ -238,15 +238,65 @@ void push_data(GpuCmdOp op, const uint32_t* args, uint32_t nargs, const void* da
     __builtin_memcpy(push_payload(op, args, nargs, nbytes), data, nbytes);
 }
 
+// Largest payload of one command (16-bit word count, up to 8 argument words)
+constexpr uint32_t kMaxCmdPayload = (0xffffu - 9u) * 4u;
+
+// Payload commands of an upload larger than the command stream, collected in the upload SHM and sent in one
+// round trip per abi::kDrmShmMaxBytes; push returns nullptr when the caller must use push_payload instead.
+class Bulk {
+public:
+    explicit Bulk(uint64_t payload) : left_(payload) {}
+    Bulk(const Bulk&) = delete;
+    Bulk& operator=(const Bulk&) = delete;
+    ~Bulk() { flush(); }
+    // Upload SHM space for what is left, with headers, within the cap
+    bool ready() {
+        if (cs_) return true;
+        const uint64_t want = left_ + (left_ / kMaxCmdPayload + 1u) * 64u;
+        constexpr uint64_t kCap = abi::kDrmShmMaxBytes - sizeof(abi::DrmReq);
+        cs_ = upload_cs(static_cast<size_t>(want < kCap ? want : kCap), avail_);
+        return cs_ != nullptr;
+    }
+    uint8_t* push(GpuCmdOp op, const uint32_t* args, uint32_t nargs, uint32_t nbytes) {
+        const uint32_t pad = (nbytes + 3u) & ~3u, words = 1u + nargs + pad / 4u;
+        if (nbytes > kMaxCmdPayload) return nullptr;
+        if (cs_ && pos_ + words * 4u > avail_) flush();
+        if (!ready() || words * 4u > avail_) return nullptr;
+        uint8_t* p = cs_ + pos_;
+        abi::wr_le32(p, abi::gpu_cmd_hdr(op, static_cast<uint16_t>(words)));
+        for (uint32_t i = 0; i < nargs; ++i) abi::wr_le32(p + 4u + i * 4u, args[i]);
+        uint8_t* d = p + 4u + nargs * 4u;
+        for (uint32_t i = nbytes; i < pad; ++i) d[i] = 0;
+        pos_ += words * 4u;
+        left_ -= nbytes < left_ ? nbytes : left_;
+        return d;
+    }
+    void flush() {
+        if (cs_ && pos_) (void)upload_submit(pos_);
+        cs_ = nullptr, pos_ = 0;
+    }
+
+private:
+    uint8_t* cs_ = nullptr;
+    size_t pos_ = 0, avail_ = 0;
+    uint64_t left_;
+};
+
 void buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
     const auto* p = static_cast<const uint8_t*>(data);
+    Bulk bk(n);
+    const bool bulk = n > kMaxPayload && bk.ready();
+    const uint32_t chunk = bulk ? kMaxCmdPayload : kMaxPayload;
     for (uint32_t o = 0; o < n;) {
-        const uint32_t len = n - o < kMaxPayload ? n - o : kMaxPayload;
+        const uint32_t len = n - o < chunk ? n - o : chunk;
         const uint32_t a[3] = {handle, off + o, len};
-        push_data(GpuCmdOp::kBufWrite, a, 3, p + o, len);
+        uint8_t* d = bulk ? bk.push(GpuCmdOp::kBufWrite, a, 3, len) : push_payload(GpuCmdOp::kBufWrite, a, 3, len);
+        if (!d) return set_err(GL_OUT_OF_MEMORY);
+        __builtin_memcpy(d, p + o, len);
         o += len;
     }
 }
+
 
 uint32_t gem_create(abi::DrmReq& r) {
     flush_cs();
@@ -3413,10 +3463,14 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     // Images of a 3D upload follow each other at GL_UNPACK_IMAGE_HEIGHT rows (GL 2.1 section 3.8.1)
     const size_t img_rows = use_pixel_store && is3d && g.unpack_img_height ? g.unpack_img_height : h;
     const size_t skip_img = use_pixel_store && is3d ? g.unpack_skip_imgs : 0u;
-    // Rows (or row pieces) per kTexWrite chunk
+    // Rows (or row pieces) per kTexWrite chunk; uploads beyond one command stream go out in bulk
     const uint32_t row_bytes = w * 4u;
-    const uint32_t rows = row_bytes <= kMaxPayload ? kMaxPayload / row_bytes : 0u;
-    const uint32_t span = rows ? w : kMaxPayload / 4u;
+    const uint64_t total = uint64_t{row_bytes} * h * d;
+    Bulk bk(total);
+    const bool bulk = total > kMaxPayload && row_bytes <= kMaxCmdPayload && bk.ready();
+    const uint32_t cap = bulk ? kMaxCmdPayload : kMaxPayload;
+    const uint32_t rows = row_bytes <= cap ? cap / row_bytes : 0u;
+    const uint32_t span = rows ? w : cap / 4u;
     for (uint32_t i = 0; i < d; ++i) {
         const uint8_t* img = src8 + (skip_img + i) * img_rows * row_stride;
         for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
@@ -3425,7 +3479,9 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 const uint32_t nc = w - c0 < span ? w - c0 : span;
                 // Texels convert straight into the command stream
                 const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
-                auto* buf = reinterpret_cast<uint32_t*>(push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * 4u));
+                auto* buf = reinterpret_cast<uint32_t*>(bulk ? bk.push(GpuCmdOp::kTexWrite, a, 7, nr * nc * 4u)
+                                                             : push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * 4u));
+                if (!buf) return set_err(GL_OUT_OF_MEMORY);
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {

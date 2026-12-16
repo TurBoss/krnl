@@ -37,13 +37,14 @@ void release_client_shms(abi::IoRing& ring, uint32_t pid) {
     }
 }
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t client_pid = 0u) {
+// len 0 maps the whole object (bulk messages up to abi::kDrmShmMaxBytes)
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t client_pid = 0u, uint32_t len = kFbShmMaxBytes) {
     const usr::ShmVaMap::Mapping* e = g_shm.entry(shm_id);
     if (e && client_pid != 0u && e->owner != 0u && e->owner != client_pid && !shm_used_by_gem_bo(shm_id)) {
         // Stale mapping from an exited client whose shm_id was recycled by the kernel.
         unmap_client_shm_id(ring, shm_id);
     }
-    char* va = g_shm.map(ring, shm_id, kFbShmMaxBytes);
+    char* va = g_shm.map(ring, shm_id, len);
     if (!va) return nullptr;
     usr::ShmVaMap::Mapping* m = g_shm.entry(shm_id);
     if (m->owner == 0u) m->owner = client_pid;
@@ -1738,6 +1739,17 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             abi::wr_le32(out + 8, static_cast<uint32_t>(r.value)), abi::wr_le32(out + 12, static_cast<uint32_t>(r.value >> 32));
             resp.size = sizeof(r);
         }
+    } else if (op == abi::DrmOp::kShmRelease) {
+        // A bulk upload SHM the client replaced: unmapped here, no longer usable by this client
+        const size_t i = shm_lower(cctx.allowed_shms, req.cs_shm_id);
+        if (!client_can_use_shm(cctx, req.cs_shm_id)) {
+            resp.status = abi::kErrPerm;
+        } else {
+            unmap_client_shm_id(ring, req.cs_shm_id);
+            for (size_t k = i + 1; k < cctx.allowed_shms.size(); ++k) cctx.allowed_shms[k - 1] = cctx.allowed_shms[k];
+            cctx.allowed_shms.pop();
+            resp.status = 0;
+        }
     } else if (op == abi::DrmOp::kBufRead) {
         gpusrv::BoView v;
         char* cshm = nullptr;
@@ -1975,12 +1987,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         int32_t reply_code = 0;
         char* shm = nullptr;
         if (msg.shm_id != 0) {
-            if (msg.shm_offset > kFbShmMaxBytes || msg.len > kFbShmMaxBytes - msg.shm_offset) {
+            const uint64_t extent = uint64_t{msg.shm_offset} + msg.len; // the kernel checked it against the object
+            if (extent > abi::kDrmShmMaxBytes) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
                 continue;
             }
-            shm = map_client_shm(ring, msg.shm_id, msg.client_id);
+            shm = map_client_shm(ring, msg.shm_id, msg.client_id, extent > kFbShmMaxBytes ? 0u : kFbShmMaxBytes);
             if (!shm) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
