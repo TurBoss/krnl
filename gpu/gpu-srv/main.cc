@@ -1369,21 +1369,21 @@ static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys) 
     if (dev->hw_sys_give) dev->hw_sys_give(dev, off);
 }
 
-// Returns retired ranges to the heap: those whose token passed, all of them when `all` (waiting for the GPU).
+// Returns retired ranges, in the order of their tokens, to the heap: those whose token passed, all of them when `all`
+// (waiting for the GPU).
 // Without the fence hooks (a lost channel withdraws them) the GPU no longer runs.
 static void vram_reap(fb::FbDev* dev, bool all) {
     if (all && g_retiring.size() && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    for (size_t i = 0; i < g_retiring.size();) {
-        const Retiring r = g_retiring[i];
-        if (!all && dev->hw_fence_passed && !dev->hw_fence_passed(dev, r.token)) {
-            ++i;
-            continue;
-        }
+    size_t n = 0;
+    for (; n < g_retiring.size(); ++n) {
+        const Retiring r = g_retiring[n];
+        if (!all && dev->hw_fence_passed && !dev->hw_fence_passed(dev, r.token)) break;
         if (dev->hw_vram_free) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
         gpu_release(dev, r.alloc, r.alloc_sz, r.sys);
-        g_retiring[i] = g_retiring.back();
-        g_retiring.pop();
     }
+    if (!n) return;
+    for (size_t i = n; i < g_retiring.size(); ++i) g_retiring[i - n] = g_retiring[i];
+    while (n--) g_retiring.pop();
 }
 
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
@@ -2147,7 +2147,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
         else if (awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = kRestMs;
         const int32_t r = usr::ipc_recv(ring, recv);
-        if (!busy && awake && r == abi::kErrAgain) awake = !dev->hw_rest(dev); // wakes an idle CPU once after the last request
+        if (!busy && awake && r == abi::kErrAgain) { // wakes an idle CPU once after the last request
+            awake = !dev->hw_rest(dev);
+            vram_reap(dev, false), gpusrv::pipe_reap(dev, false);
+        }
         if (r <= 0) continue;
         awake = true;
 

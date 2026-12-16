@@ -114,7 +114,8 @@ struct FbDev {
     // accesses [vram_off, vram_off + bytes), with driver copies of it dropped and other surfaces left as they are.
     void (*hw_vram_retire)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
     // Optional pair: a token (0: none now) that passes once the GPU finished the work queued so far, and its test.
-    // With them a freed BO range returns to the heap (after hw_vram_free) once its token passed, without waiting.
+    // With them a freed BO range returns to the heap (after hw_vram_free) once its token passed, without waiting, and
+    // shaders are destroyed then. Tokens pass in the order in which they were taken.
     uint64_t (*hw_fence)(FbDev* self) = nullptr;
     bool (*hw_fence_passed)(FbDev* self, uint64_t token) = nullptr;
     // Optional: the requests of engine n (GpuReset::engine), false past the last engine. Only reads the driver's counters.
@@ -220,6 +221,7 @@ struct FbDev {
     // abi::kFmtCap* of one format (DrmOp::kFormatCaps); nullptr: formats keep the capabilities GL implies
     uint32_t (*pipe_fmt_caps)(FbDev* self, abi::PipeFmt fmt) = nullptr;
     gpu::pipe::Shader* (*pipe_shader_create)(FbDev* self, const gpu::shader::Module& ir) = nullptr;
+    // Queued GPU work no longer uses the shader (hw_fence or hw_wait_idle)
     void (*pipe_shader_destroy)(FbDev* self, gpu::pipe::Shader* sh) = nullptr;
     bool (*pipe_draw)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
     // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img

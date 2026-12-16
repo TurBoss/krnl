@@ -236,6 +236,26 @@ void shader_free(fb::FbDev* dev, ShaderObj& s) {
     s = {};
 }
 
+// Shaders that queued GPU work may still execute, in the order of their tokens
+struct Retired {
+    uint64_t token;
+    ShaderObj shader;
+};
+Vec<Retired> g_retired;
+
+// Passes with the work queued so far; 0: it was waited for
+uint64_t release_token(fb::FbDev* dev) {
+    if (const uint64_t token = dev->hw_fence && dev->hw_fence_passed ? dev->hw_fence(dev) : 0) return token;
+    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    return 0;
+}
+
+void shader_retire(fb::FbDev* dev, ShaderObj& s, uint64_t token) {
+    if (token && g_retired.push({token, s})) return void(s = {});
+    if (token && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    shader_free(dev, s);
+}
+
 ShaderObj* find_shader(PipeClient& pc, uint32_t id) {
     for (ShaderObj& s : pc.shaders)
         if (s.id == id) return &s;
@@ -673,7 +693,13 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         reason_clear(dev);
         const bool offer = obj.ir->stage != shader::Stage::kCompute || hw_compute(dev);
         if (!offer) dev->pipe_reason = "compute stage"; // the driver has no compute dispatch
+        pipe_reap(dev, false);
         obj.hw = dev->pipe_shader_create && offer ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
+        if (!obj.hw && offer && !g_retired.empty()) { // they may hold the memory it needs
+            pipe_reap(dev, true);
+            reason_clear(dev);
+            obj.hw = dev->pipe_shader_create ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
+        }
         if (!obj.hw && sw_fallback(dev) && (obj.sw = g_sw_backend.shader_create(*obj.ir)))
             dev->pipe_shader_create ? sw_used_driver(dev, kOpShader) : sw_used(dev, kOpShader, "no driver shaders");
         if (!obj.hw && !obj.sw) return shader_free(dev, obj), abi::kErrNotImpl;
@@ -682,8 +708,7 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         if (!obj.sw) return shader_free(dev, obj), abi::kErrNoMem;
     }
     if (ShaderObj* old = find_shader(pc, id)) {
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // the old code may still execute
-        shader_free(dev, *old);
+        shader_retire(dev, *old, release_token(dev));
         *old = obj;
         return 0;
     }
@@ -694,8 +719,7 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
 int32_t shader_destroy(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     for (size_t i = 0; i < pc.shaders.size(); ++i) {
         if (pc.shaders[i].id != id) continue;
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-        shader_free(dev, pc.shaders[i]);
+        shader_retire(dev, pc.shaders[i], release_token(dev));
         pc.shaders[i] = pc.shaders.back();
         pc.shaders.pop();
         if (pc.vs_id == id) pc.vs_id = 0;
@@ -1358,10 +1382,21 @@ pipe::Stencil stencil(const uint8_t* p) {
 
 } // namespace
 
+// Without the fence hooks (a lost channel withdraws them) the GPU no longer runs.
+void pipe_reap(fb::FbDev* dev, bool all) {
+    if (all && !g_retired.empty() && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    size_t n = 0;
+    while (n < g_retired.size() && (all || !dev->hw_fence_passed || dev->hw_fence_passed(dev, g_retired[n].token)))
+        shader_free(dev, g_retired[n++].shader);
+    if (!n) return;
+    for (size_t i = n; i < g_retired.size(); ++i) g_retired[i - n] = g_retired[i];
+    while (n--) g_retired.pop();
+}
+
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc) {
     if (!pc) return;
-    if (!pc->shaders.empty() && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    for (ShaderObj& s : pc->shaders) shader_free(dev, s);
+    const uint64_t token = pc->shaders.empty() ? 0 : release_token(dev);
+    for (ShaderObj& s : pc->shaders) shader_retire(dev, s, token);
     for (QueryObj* q : pc->queries) query_free(dev, *pc, q);
     destroy(pc);
 }
