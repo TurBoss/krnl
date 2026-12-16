@@ -56,7 +56,7 @@ enum class OpCode : uint8_t {
     kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code; handle 0: any -> task_id, aux[0] = uint32_t* exit code;
                      // aux[1] = uint32_t* that receives the signal that ended it, 0 = it exited itself. 0 = not wanted
     kMap       = 18, // maps anonymous zeroed heap pages (addr=va or 0, len=bytes, aux[0]=uint64_t* va_out) -> 0
-    kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr -> 0
+    kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr, op_flags = 0 or kOpenCloseOnExec -> 0
     kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
     kUnmap     = 21, // unmaps & frees anonymous heap pages previously mapped via kMap (addr=va, len=bytes) -> 0
     kIrqWait   = 22, // blocks until claimed hardware IRQ (handle = irq) fires -> pending count
@@ -83,16 +83,16 @@ enum class OpCode : uint8_t {
     kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid
     kAlarm       = 40, // schedules SIGALRM after op_flags ms (0 cancels) -> 0
     kFork        = 41, // clones current task (aspace, pages, fds, creds): parent gets child tid, child gets 0
-    kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds)
+    kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds without kOpenCloseOnExec)
     kSigAction   = 43, // registers signal handler: handle=sig, addr=handler_va (0=dfl,1=ign), aux[0]=sig_stack_top
     kSigReturn   = 44, // restores interrupted user context after a user-space signal handler
-    kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr) with SHM passing
+    kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr, op_flags as kPipe) with SHM passing
     kSetPrio     = 46, // gets/sets task nice value [-20..19] (handle=tid or 0=self, op_flags=nice or 0x7FFFFFFF=query)
     kSetAffinity = 47, // gets/sets task CPU affinity (handle=tid or 0=self). addr = 0: op_flags = mask of CPUs 0..31, 0 = query
                        // (kErrTooBig when it has CPUs above 30). Else addr/len = uint32_t[] mask, op_flags = kAffinityGet/Set;
                        // get returns the full mask size in bytes
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
-    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free from aux[0] on) -> newfd
+    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free from aux[0] on), aux[1] = 0 or kOpenCloseOnExec -> newfd
     kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
     kAdvise      = 51, // madvise/msync: addr=va, len=bytes, op_flags=AdviseOp -> 0
     kFtruncate   = 52, // handle = writable fd, offset = new byte length
@@ -104,7 +104,7 @@ enum class OpCode : uint8_t {
     kDebug       = 57, // op_flags = DebugOp: controls another process, see docs/debugging.md
     kReady       = 58, // kServePoll servers: handle = endpoint, addr = file_offset and len = fid of the kPoll message,
                        // op_flags = the PollEvents that are true now -> 0, kErrNoEnt once nobody has the file open
-    kFileStatus  = 59, // handle = fd, op_flags = kStatusGet, or kStatusSet with the StatusFlags the open file shall have
+    kFileStatus  = 59, // handle = fd, op_flags = kStatusGet, or kStatusSet with the StatusFlags the open file shall have, or kStatusSetFd
                        // -> its OpenFlags and StatusFlags
 };
 
@@ -152,15 +152,19 @@ enum OpenFlags : uint32_t {
     kOpenTrunc  = 1u << 4,
     kOpenExisting = 1u << 7, // suppress implicit creation by legacy write opens
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
+    kOpenCloseOnExec = 1u << 17, // kExec closes the descriptor; copies do not have the flag, except those of kFork
 };
 
 // kFileStatus result above the OpenFlags. Descriptors made by kDup2, kFork and kSpawn share the status.
 enum StatusFlags : uint32_t {
     kStatusNonBlock = 1u << 24,
     kStatusPipe     = 1u << 25, // a pipe or socket pair
+    kStatusServer   = 1u << 26, // a file of a service: reads and longer writes need kSqeFlagShm
+    kStatusTerminal = 1u << 27, // and its service has kServeTerminal
 };
 inline constexpr uint32_t kStatusGet = 0u;
 inline constexpr uint32_t kStatusSet = 1u << 31;
+inline constexpr uint32_t kStatusSetFd = 1u << 30; // for this descriptor alone, with kOpenCloseOnExec or without
 
 // Optional creation permissions for kOpen and kMkdir. Older clients use server defaults.
 inline constexpr uint32_t kCreateMode = 1u << 6;
