@@ -42,6 +42,25 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     order (BGRA, sRGB, 565 and similar) are refused as "storage image format". Texels not aligned
     to their component size are refused as "storage image alignment".
 
+## Textures
+
+- **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
+  the S#.
+- **Integer formats:** R, RG and RGBA with 8-, 16- and 32-bit components, plus R10G10B10A2 UINT,
+  sample with IMG_NUM_FORMAT UINT / SINT. The R32 / R16 / R8 UINT entries also serve the raw plane
+  views of internal depth copies.
+- **Integer gathers:** GFX6-8 gather integer texels from a footprint half a texel up and to the right.
+  The coordinates move back by -0.5 / size of the base level (from the T#), or by -0.5 for rectangles
+  and unnormalized samplers (FORCE_UNNORMALIZED, read from the S# in the shader).
+  - Cube maps of 8_8_8_8 texels gather as USCALED / SSCALED instead. The T# is patched in the shader
+    and the floats are converted back.
+  - This follows ACO's tg4_integer_workarounds. With it, max_gather_comps is 4.
+- **LOD queries:** IMAGE_GET_LOD in fragment shaders, on the coordinates sampling uses.
+- **Compute shaders:** their textures are checked as draws check theirs (target, format, layout).
+- **Not sampled yet:** SNORM, 16-bit UNORM, R16 / RG16 float, sRGB, BC, R11G11B10, RGB9E5 and texel
+  buffers (kBuffer). Draws and dispatches using them are refused as "texture format" or
+  "texture target".
+
 ## Open items for big-endian hosts
 
 - `driver.cc`: the SMU TOC struct is copied to VRAM as raw native-order words.

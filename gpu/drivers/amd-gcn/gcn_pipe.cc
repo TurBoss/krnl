@@ -199,12 +199,22 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
         case P::PipeFmt::kZ32Float:      return {kGcnImgFmt32,      kGcnImgNumFloat, {4u, 0u, 0u, 1u}, 4u, true};
         // Z_24 words and packed Z24S8 texels: depth from bits 0-23 (IMG_DATA_FORMAT_8_24, as Mesa samples Z_24)
         case P::PipeFmt::kZ24UnormS8Uint: return {kGcnImgFmt8_24,   kGcnImgNumUnorm, {4u, 0u, 0u, 1u}, 4u, true};
-        // Raw plane words: Z_24 / Z_32_FLOAT / packed Z24S8, Z_16, STENCIL_8
-        case P::PipeFmt::kR32Uint:       return {kGcnImgFmt32,      kGcnImgNumUint,  {4u, 0u, 0u, 1u}, 4u, true, true};
-        case P::PipeFmt::kR16Uint:       return {kGcnImgFmt16,      kGcnImgNumUint,  {4u, 0u, 0u, 1u}, 2u, true, true};
-        case P::PipeFmt::kR8Uint:        return {kGcnImgFmt8,       kGcnImgNumUint,  {4u, 0u, 0u, 1u}, 1u, true, true};
-        default: return {};
+        case P::PipeFmt::kR10G10B10A2Uint:
+            return {kGcnImgFmt2_10_10_10, kGcnImgNumUint, {4u, 5u, 6u, 7u}, 4u, true};
+        default: break;
     }
+    // Integer texels in R, G, B, A order (also the raw plane words of internal depth copies: R32 / R16 / R8 UINT)
+    const P::FmtInfo& fi = P::fmt_info(f);
+    if ((fi.kind != P::kUint && fi.kind != P::kSint) || fi.compressed || !fi.comps || fi.bytes % fi.comps) return {};
+    const uint32_t cb = fi.bytes / fi.comps;
+    static constexpr uint32_t k8[5] = {0u, kGcnImgFmt8, kGcnImgFmt8_8, 0u, kGcnImgFmt8_8_8_8};
+    static constexpr uint32_t k16[5] = {0u, kGcnImgFmt16, kGcnImgFmt16_16, 0u, kGcnImgFmt16_16_16_16};
+    static constexpr uint32_t k32[5] = {0u, kGcnImgFmt32, kGcnImgFmt32_32, 0u, kGcnImgFmt32_32_32_32};
+    const uint32_t df = cb == 1u ? k8[fi.comps] : cb == 2u ? k16[fi.comps] : cb == 4u ? k32[fi.comps] : 0u;
+    if (!df) return {};
+    ImgFmtDesc d{df, fi.kind == P::kUint ? kGcnImgNumUint : kGcnImgNumSint, {4u, 0u, 0u, 1u}, fi.bytes, true};
+    for (uint32_t c = 1u; c < fi.comps; ++c) d.swz[c] = static_cast<uint8_t>(4u + c);
+    return d;
 }
 
 struct VtxFmtDesc {
@@ -331,6 +341,7 @@ uint32_t img_type(const P::Texture& t) {
     switch (t.target) {
         case abi::PipeTexTarget::k1D:        return layered ? kGcnImgType1DArray : kGcnImgType1D;
         case abi::PipeTexTarget::k2D:        return layered ? kGcnImgType2DArray : kGcnImgType2D;
+        case abi::PipeTexTarget::kRect:      return kGcnImgType2D;
         case abi::PipeTexTarget::k3D:        return kGcnImgType3D;
         case abi::PipeTexTarget::k1DArray:   return kGcnImgType1DArray;
         case abi::PipeTexTarget::k2DArray:   return kGcnImgType2DArray;
@@ -377,6 +388,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     // workgroups of up to 16 waves on one CU; shared memory within the GFX6 LDS of 32 KiB per workgroup
     c.max_cs_threads = 1024u, c.max_cs_size_x = c.max_cs_size_y = 1024u, c.max_cs_size_z = 64u;
     c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = kGcnMaxImages;
+    c.max_gather_comps = 4u; // TG4 with offsets on every target and format, LODQ
     c.max_point_size = f32_bits(1.0f);
     c.max_line_width = f32_bits(1.0f);
 }
@@ -529,6 +541,31 @@ uint64_t pipe_tex_size_hook(FbDev*, const P::Texture& t) {
     return gcn_zs_level(t.fmt, t.width, t.height, t.levels, 0u, l, t.depth) ? l.total : 0u;
 }
 
+// Textures a stage samples: targets, formats and layouts the T# describes
+bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShader* sh) {
+    const uint32_t mask = sh->tex_mask;
+    for (uint32_t u = 0u; u < P::kMaxUnits; ++u) {
+        if (!((mask >> u) & 1u)) continue;
+        if (u >= kPipeMaxUnits) return no(d, "texture unit", u);
+        const P::TexBinding& tb = st.tex[stg][u];
+        if (!tb.bound()) continue;
+        if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
+        const ImgFmtDesc tf = map_tex_fmt(tb.tex.fmt);
+        if (!tf.valid || tf.internal) return no(d, "texture format", pipe_ev(tb.tex.fmt));
+        GcnTexLevel cl;
+        if (tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind != P::kDepth &&
+            (!col_chain(tb.tex) || !col_chain_level(tb.tex, 0u, 0u, cl)))
+            return no(d, "texture layout", u);
+        // The linear layout gives the T# level 0 only: other base levels and mip filtering stay unsampled
+        const uint32_t top = tb.tex.levels ? tb.tex.levels - 1u : 0u;
+        const uint32_t last = tb.tex.max_level < top ? tb.tex.max_level : top;
+        if (!tb.tex.driver_layout && (tb.tex.base_level ||
+                                      (tb.samp.mip != abi::PipeMipFilter::kNone && last > tb.tex.base_level)))
+            return no(d, "mipmapped linear texture", u);
+    }
+    return true;
+}
+
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
@@ -574,31 +611,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     }
 
     if (fs->color0_all && st.ncolor > 1u) return no(d, "colour broadcast to several targets", st.ncolor);
-    auto check_tex_stage = [&](uint32_t stg, uint32_t mask) -> bool {
-        for (uint32_t u = 0u; u < P::kMaxUnits; ++u) {
-            if (!((mask >> u) & 1u)) continue;
-            if (u >= kPipeMaxUnits) return no(d, "texture unit", u);
-            const P::TexBinding& tb = st.tex[stg][u];
-            if (!tb.bound()) continue;
-            if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
-            if (!map_tex_fmt(tb.tex.fmt).valid || map_tex_fmt(tb.tex.fmt).internal)
-                return no(d, "texture format", pipe_ev(tb.tex.fmt));
-            GcnTexLevel cl;
-            if (tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind != P::kDepth &&
-                (!col_chain(tb.tex) || !col_chain_level(tb.tex, 0u, 0u, cl)))
-                return no(d, "texture layout", u);
-            // The linear layout gives the T# level 0 only: other base levels and mip filtering stay unsampled
-            const uint32_t top = tb.tex.levels ? tb.tex.levels - 1u : 0u;
-            const uint32_t last = tb.tex.max_level < top ? tb.tex.max_level : top;
-            if (!tb.tex.driver_layout && (tb.tex.base_level ||
-                                          (tb.samp.mip != abi::PipeMipFilter::kNone && last > tb.tex.base_level)))
-                return no(d, "mipmapped linear texture", u);
-        }
-        return true;
-    };
-    if (!check_tex_stage(0u, vs->tex_mask)) return false;
-    if (!check_tex_stage(1u, fs->tex_mask)) return false;
-    return true;
+    return tex_stage_ok(d, st, 0u, vs) && tex_stage_ok(d, st, 1u, fs);
 }
 
 // Constant buffer V# table of a stage (kPipeMaxCbufs x 4 dwords)
@@ -747,6 +760,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         const uint32_t cmp_f = (tb.samp.compare != abi::kPipeNone)
                                    ? map_cmp(static_cast<abi::PipeCompare>(tb.samp.compare)) : 0u;
         sm[0] = abi::cpu_to_le32(cl_x | (cl_y << 3) | (cl_z << 6) | (cmp_f << 12) | // DEPTH_COMPARE_FUNC
+                                 (tb.samp.unnormalized ? (1u << 15) : 0u) |        // FORCE_UNNORMALIZED
                                  (tb.samp.cube_faces ? (1u << 28) : 0u));          // DISABLE_CUBE_WRAP
         // LOD clamp (u4.8) and MIP_FILTER (NONE / POINT / LINEAR) for mip chains; others sample level 0
         auto lod8 = [](float v) { return v > 0.0f ? (v < 15.0f ? static_cast<uint32_t>(v * 256.0f) : 15u << 8) : 0u; };
@@ -2205,6 +2219,7 @@ bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
     for (uint32_t b = 0u; b < P::kMaxStorageBufs; ++b)
         if ((cs->sbuf_mask >> b & 1u) && st.sbuf[b].size && (st.sbuf[b].vram & 3u))
             return no(d, "storage buffer alignment", b);
+    if (!tex_stage_ok(d, st, 2u, cs)) return false;
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
     ++d->draw_serial;

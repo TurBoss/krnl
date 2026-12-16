@@ -56,6 +56,7 @@ struct TexGeom {
     uint8_t dims = 0; // coordinates; cube maps take a direction
     int8_t layer = kNoComp, ref = kNoComp;
     bool cube = false, ok = false;
+    bool rect = false; // unnormalized coordinates (MIMG UNRM)
     bool da() const { return layer != kNoComp || cube; } // MIMG DA: array and cube addresses
 };
 TexGeom tex_geom(S::TexTarget t) {
@@ -74,6 +75,8 @@ TexGeom tex_geom(S::TexTarget t) {
         case S::TexTarget::kShadow2DArray:   return {2u, 2, 3, false, true};
         case S::TexTarget::kShadow1DArray:   return {1u, 1, 2, false, true};
         case S::TexTarget::kShadowCubeArray: return {3u, 3, kRefS1, true, true};
+        case S::TexTarget::kRect:            return {2u, kNoComp, kNoComp, false, true, true};
+        case S::TexTarget::kShadowRect:      return {2u, kNoComp, 2, false, true, true};
         default:                             return {};
     }
 }
@@ -186,6 +189,7 @@ enum : uint16_t {
     kFClamp = 1, kFDefReads = 2, kFEarly = 4, kFIdxen = 8, kFOffen = 16, kFDa = 32, kFUnorm = 64, kFDone = 128,
     kFVm = 256, kFCompr = 512, kFStore = 1024, kFAtom = 2048, // kFAtom: MUBUF atomic returning the old value (GLC)
 };
+inline uint16_t mimg_fl(const TexGeom& g) { return static_cast<uint16_t>((g.da() ? kFDa : 0) | (g.rect ? kFUnorm : 0)); }
 struct MInst {
     Mk k = Mk::kValu;
     uint16_t op = 0;
@@ -1473,7 +1477,7 @@ bool Cg::emit_sample(const S::Inst& ins) {
     const Opd addr = collect(slot, n);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, g.da() ? kFDa : 0);
+    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, mimg_fl(g));
     for (uint8_t k = 0; k < 4; ++k)
         if ((ins.dst.mask >> k) & 1u) write(k, R(res.v, k), ins.dst.sat);
     commit_dst(ins.dst);
@@ -1560,15 +1564,18 @@ bool Cg::emit_size(const S::Inst& ins) {
 }
 
 // IMAGE_GATHER4_LZ / _C_LZ{,_O} (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py) with
-// the coordinates of emit_sample; gathers take 2D and cube targets, LOD queries ignore the layer and the reference
+// the coordinates of emit_sample; gathers take 2D and cube targets, LOD queries ignore the layer and the reference.
+// GFX6-8 gather integer texels from the footprint half a texel up and right: the coordinates move back; cube
+// maps of 8_8_8_8 texels gather them as USCALED / SSCALED, converted back (ACO tg4_integer_workarounds)
 bool Cg::emit_gather_lod(const S::Inst& ins) {
     const bool gather = ins.op == S::Op::kTg4;
     const TexGeom g = tex_geom(ins.target);
     if (!g.ok || ins.target == S::TexTarget::kBuffer || ins.unit >= kGcnTexUnits) return false;
+    bool integer = false, sint = false;
     if (gather) {
         if (g.dims != 2u && !g.cube) return false;
         for (const S::Sampler& sp : ir.samplers)
-            if (sp.unit == ins.unit && sp.ret != S::TexRet::kFloat) return false; // GFX6-8 integer gather needs a workaround
+            if (sp.unit == ins.unit) integer = sp.ret != S::TexRet::kFloat, sint = sp.ret == S::TexRet::kInt;
     } else if (!fs) {
         return false;
     }
@@ -1583,6 +1590,49 @@ bool Cg::emit_gather_lod(const S::Inst& ins) {
     }
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
     tex_coords(g, c, gather);
+    Opd t, s;
+    tex_desc(ins.unit, true, t, s);
+    auto ic = [](uint32_t v) { return H(128u + v); };
+    Opd scaled; // integer cube gather of 8_8_8_8 texels
+    if (integer && g.cube) {
+        const Opd df = tv(), a = tv(), o = tv(), w1 = tv();
+        scaled = R(vreg(Rc::kS, 2, 2));
+        valu(VOp::kBfeU, df, R(t.v, 1), ic(20), ic(6)); // DATA_FORMAT
+        valu(VOp::kCmpEqU, scaled, ic(kGcnImgFmt8_8_8_8), df);
+        valu(VOp::kAnd, a, L(~(0xFu << 26)), R(t.v, 1));
+        valu(VOp::kOr, o, L((sint ? 3u : 2u) << 26), a); // NUM_FORMAT SSCALED / USCALED
+        valu(VOp::kCndmask, w1, R(t.v, 1), o, scaled);
+        const Opd t2 = R(vreg(Rc::kS, 8, 4));
+        for (uint8_t k = 0; k < 8; ++k) copy(R(t2.v, k), k == 1 ? w1 : R(t.v, k));
+        t = t2;
+    }
+    if (integer) {
+        Opd half[2] = {H(241u), H(241u)}; // -0.5 texels of rectangles and unnormalized samplers
+        if (!g.rect) {
+            // -0.5 / size of the base level (T# WIDTH, HEIGHT minified by BASE_LEVEL)
+            const Opd base = tv(), unrm = tv(), un = R(vreg(Rc::kS, 2, 2));
+            valu(VOp::kBfeU, base, R(t.v, 3), ic(12), ic(4));
+            valu(VOp::kBfeU, unrm, R(s.v, 0), ic(15), ic(1)); // FORCE_UNNORMALIZED
+            valu(VOp::kCmpNeU, un, H(kInl0), unrm);
+            for (uint8_t k = 0; k < 2; ++k) {
+                const Opd a = tv(), b = tv(), sh = tv(), sz = tv(), f = tv(), r = tv(), h = tv(), sel = tv();
+                valu(VOp::kBfeU, a, R(t.v, 2), ic(14u * k), ic(14));
+                valu(VOp::kAddI, b, ic(1), a);
+                valu(VOp::kLshrrev, sh, base, b);
+                valu(VOp::kMaxU, sz, ic(1), sh);
+                valu(VOp::kCvtF32U32, f, sz);
+                valu(VOp::kRcp, r, f);
+                valu(VOp::kMulF, h, H(241u), r);
+                valu(VOp::kCndmask, sel, h, H(241u), un);
+                half[k] = sel;
+            }
+        }
+        for (uint8_t k = 0; k < 2; ++k) {
+            const Opd m = tv();
+            valu(VOp::kAddF, m, c[k], half[k]);
+            c[k] = m;
+        }
+    }
     Opd slot[6];
     uint8_t n = 0;
     const bool offs = S::has_tex_offset(ins);
@@ -1590,13 +1640,18 @@ bool Cg::emit_gather_lod(const S::Inst& ins) {
     if (sh) slot[n++] = ref;
     n = tex_addr(g, c, slot, n);
     const Opd addr = collect(slot, n);
-    Opd t, s;
-    tex_desc(ins.unit, true, t, s);
     const uint16_t op = static_cast<uint16_t>((!gather ? 0x60u : sh ? 0x4Fu : 0x47u) + (offs ? kMimgO : 0u));
-    const Opd res = mimg(op, addr, t, s, gather ? dmask : 0x3, g.da() ? kFDa : 0, gather);
+    const Opd res = mimg(op, addr, t, s, gather ? dmask : 0x3, mimg_fl(g), gather);
     for (uint8_t k = 0; k < 4; ++k) {
         if (!((ins.dst.mask >> k) & 1u)) continue;
-        write(k, (!gather && k >= 2) ? H(kInl0) : R(res.v, k), ins.dst.sat);
+        Opd r = (!gather && k >= 2) ? H(kInl0) : R(res.v, k);
+        if (scaled.k != Opd::kNo) {
+            const Opd cv = tv(), sel = tv();
+            valu(sint ? VOp::kCvtI32F32 : VOp::kCvtU32F32, cv, r);
+            valu(VOp::kCndmask, sel, r, cv, scaled);
+            r = sel;
+        }
+        write(k, r, ins.dst.sat);
     }
     commit_dst(ins.dst);
     return ok;
@@ -1629,7 +1684,7 @@ bool Cg::emit_txd(const S::Inst& ins) {
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
     const uint16_t op = g.ref != kNoComp ? 0x2Au : 0x22u;
-    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, g.da() ? kFDa : 0);
+    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, mimg_fl(g));
     for (uint8_t k = 0; k < 4; ++k)
         if ((ins.dst.mask >> k) & 1u) write(k, R(res.v, k), ins.dst.sat);
     commit_dst(ins.dst);
