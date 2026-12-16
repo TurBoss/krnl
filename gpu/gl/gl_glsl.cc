@@ -846,9 +846,9 @@ uint32_t create_pipe_shader(const gpu::shader::Module& m) {
 }
 
 // Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on
-// colour output 0 against c[0][slot].x, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
+// colour output 0 against word ref of constant buffer 0, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
 // that is tested and stored before every return and at the end. False when the program writes no testable colour.
-bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot, gpu::shader::Module& out) {
+bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t ref, gpu::shader::Module& out) {
     namespace S = gpu::shader;
     Vec<uint8_t> wire;
     if (!S::serialize(fs, wire) || !S::deserialize(wire.data(), wire.size(), out)) return false;
@@ -857,6 +857,7 @@ bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot,
     if (o == out.outputs.size()) return false;
     for (const S::Inst& in : out.code)
         if (in.dst.file == S::File::kOutput && in.dst.index == o && in.dst.rel != S::kNoRel) return false;
+    const uint32_t slot = ref / 4u;
     out.cbuf(0, slot + 1);
     const uint32_t col = out.temp(), cmp = out.temp();
     // Fragments are discarded when the test fails: NEVER always, else the negated comparison
@@ -868,7 +869,7 @@ bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot,
         if (af == 1u) {
             out.emit(S::Op::kKill);
         } else {
-            out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3)), S::csrc(0, slot, S::swz_rep(0)));
+            out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3)), S::csrc(0, slot, S::swz_rep(static_cast<uint8_t>(ref % 4u))));
             out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
         }
         out.emit(S::Op::kMov, S::odst(o, out.outputs[o].mask), S::rsrc(col));
@@ -1649,16 +1650,16 @@ uint32_t alpha_fs_id(ProgObj& p) {
     const GlContext& g = ctx();
     const uint32_t af = p.user_fs ? ff_alpha_code(g) : 0u;
     if (!af) return p.fs_id;
-    // The reference value lives in a vec4 after the fragment stage's uniforms
-    const uint32_t slot = static_cast<uint32_t>(p.prg.defaults[1].size() / 4u);
+    // The reference value takes a component no uniform uses, else a vec4 after the fragment stage's uniforms
+    const uint32_t at = p.prg.spare[1] != sl::kNoSlot ? p.prg.spare[1] : static_cast<uint32_t>(p.prg.defaults[1].size());
     Vec<uint32_t>& cb = p.cb[1];
-    if (cb.size() < slot * 4u + 4u && !cb.resize(slot * 4u + 4u)) return p.fs_id;
+    if (cb.size() <= at && !cb.resize((at / 4u + 1u) * 4u)) return p.fs_id;
     const uint32_t ref = fbits(g.alpha_ref);
-    if (cb[slot * 4u] != ref) cb[slot * 4u] = ref, ++p.cb_gen[1];
+    if (cb[at] != ref) cb[at] = ref, ++p.cb_gen[1];
     for (const AlphaFs& v : p.alpha_fs)
         if (v.af == af) return v.id ? v.id : p.fs_id;
     gpu::shader::Module m;
-    const uint32_t id = lower_alpha_test(p.prg.fs, af, slot, m) ? create_pipe_shader(m) : 0u;
+    const uint32_t id = lower_alpha_test(p.prg.fs, af, at, m) ? create_pipe_shader(m) : 0u;
     p.alpha_fs.push(AlphaFs{af, id});
     return id ? id : p.fs_id;
 }

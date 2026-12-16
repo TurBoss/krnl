@@ -179,6 +179,8 @@ uint32_t Linker::pack_uniforms(int s) {
             u.comp[s] = static_cast<uint8_t>(4 - f);
             if (f > n) open[f - n - 1].push(u.slot[s]);
         }
+    for (uint32_t f = 1; f <= 3; ++f)
+        if (!open[f - 1].empty()) p.spare[s] = open[f - 1].back() * 4 + 4 - f;
     return next;
 }
 
@@ -459,7 +461,7 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
     }
     out.ok = false, out.varying_vec4s = out.color_outputs = out.flags = 0;
     out.strings.reset(), out.uniforms.reset(), out.samplers.reset(), out.attribs.reset();
-    for (int s = 0; s < 2; ++s) out.uniform_vec4s[s] = 0, out.defaults[s].reset();
+    for (int s = 0; s < 2; ++s) out.uniform_vec4s[s] = 0, out.spare[s] = kNoSlot, out.defaults[s].reset();
     out.log.reset();
     Linker l(vs, fs, out);
     out.ok = l.run(binds, nbinds);

@@ -51,9 +51,8 @@ struct Options {
     uint32_t max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
 };
 
-// Per-stage uniform components (gl_MaxVertexUniformComponents): half of a stage's buffer, the rest holds
-// built-in state, ARB program parameters and the alpha test reference; the linker checks the buffer itself
-inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 2; }
+// Per-stage uniform components (gl_MaxVertexUniformComponents): the stage's whole buffer
+inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 4; }
 
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
 enum class GlType : uint32_t {
@@ -171,6 +170,7 @@ struct Program {
     Vec<Attribute> attribs;
     Vec<uint32_t> defaults[2];   // initial constant buffer image per stage, 4 lanes per vec4 slot
     uint32_t uniform_vec4s[2] = {0, 0}; // constant buffer size per stage in vec4 slots
+    uint32_t spare[2] = {kNoSlot, kNoSlot}; // word of a component no uniform uses, per stage (kNoSlot: none)
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
     uint32_t flags = 0;
