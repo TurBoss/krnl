@@ -124,6 +124,8 @@ struct CSurf {
     uint32_t last_use = 0;
     bool active = false;
     bool clean = false; // the copy equals the pitch surface and is reused without a load
+    // 16-byte texels: BLOCKLINEAR_128 storage through kVmColor128Base, copied as RGBA32_FLOAT (w a multiple of 4)
+    bool b128 = false;
 };
 
 // Raw 2D copy of a fixed-function texture whose row pitch is not a multiple of the 64 bytes linear TICs
@@ -319,7 +321,10 @@ void zeta_bind(Pb& pb, const ZSurf* z);
 inline constexpr uint32_t kZetaWords = 12;
 // Colour copy of a pitch target / zeta copy of a Z24S8 BO, made current (`fill`: overwritten completely by the caller).
 CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px);
-CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill);
+CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128 = false);
+inline uint64_t csurf_va(const CSurf& c) { return (c.b128 ? kVmColor128Base : kVmColorBase) + c.mem.vram; }
+// The copy written back and its pitch surface used instead: 2D and fixed-function users of 4-byte texels.
+bool csurf_unwide(Device& d, CSurf*& c);
 ZSurf* zeta_find(Accel& a, uint64_t key);
 ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, bool z32 = false);
 // Zeta for counting samples of draws without depth: the G86 counts none while zeta is disabled.
