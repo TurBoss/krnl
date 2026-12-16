@@ -9,6 +9,9 @@
 // completes a vertex returns the next, and the thread ends by releasing the one left over. lower_gs6() turns EMIT and
 // ENDPRIM into these steps (Gs6): right there when the number of vertices is known at compile time, or from temp arrays that
 // collect the vertices, at the end. All lanes hold the same values, whatever the dispatch mask is.
+//
+// Invocations run in a loop of one thread. kMaxGsVertices limits them together: FF_SYNC counts up to 1024 primitives, or a
+// strip of 1024 vertices, per thread (Sandy Bridge PRM, volume 4 part 2, 2.4.4.1).
 
 #include "drivers/intel-xe/eu/isel.h"
 
@@ -286,7 +289,6 @@ const char* lower_gs6(const S::Module& in, const CgOptions& o, S::Module& out) {
 // g0 header with the primitive id and topology, g1 stream output indices and their maxima, push constants, then the slots of
 // every input vertex, two to a register
 const char* Isel::gs6_prologue() {
-    if (m.gs_invocations > 1) return "geometry shader invocations";
     uint32_t last = 0;
     for (size_t i = 0; i < m.inputs.size(); ++i) {
         if (m.inputs[i].sem != S::Sem::kPrimitiveId) {
