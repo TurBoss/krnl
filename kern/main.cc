@@ -44,6 +44,7 @@ volatile uint64_t g_timer_ticks = 0;
 kern::SpinLock g_clock_lock;  // innermost
 uint64_t g_clock_due = 0;     // timer_now() at the next tick
 uint64_t g_next_deadline = 0; // timer_now() at the earliest deadline, 0 without any
+uint64_t g_next_lazy = 0;     // of the waits that only a CPU with work ends
 uint32_t g_alarm_cpu = kern::CpuSet::kNone;
 uint64_t g_alarm_at = 0;
 uint32_t g_load_due = 500;    // tick of the next load sample
@@ -1305,6 +1306,7 @@ struct Task {
     bool id_linked;
     uint64_t sleep_until;
     uint8_t sleep_op; // opcode that armed sleep_until
+    bool sleep_lazy;  // sleep_until waits for a CPU that has work
     uint64_t alarm_at;
     hal::VirtAddr sig_handlers[32];
     hal::VirtAddr sig_stack_top;
@@ -1615,8 +1617,8 @@ struct alignas(64) PerCpu {
     uint64_t tick_deadline = 0;
     uint64_t timer_at = 0;         // what the timer is set for
     bool ticking = false;          // the timer is set for the next tick
-    uint64_t idle_since = 0;       // g_timer_ticks
-    uint32_t idle_ticks = 0;       // spent in finished idle periods
+    uint64_t idle_since = 0;       // timer_now(), while idle
+    uint64_t idle_time = 0;        // of the finished idle periods
     uint32_t wakeups = 0;          // from idle, also without work
     uint32_t smt_next = 0;         // ring of the online threads of this core
     InterCoreRing to_cpu{};
@@ -2030,20 +2032,20 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     return affinity(t).test(cpu);
 }
 
-uint64_t next_deadline() {
-    if constexpr (sizeof(uintptr_t) == 8) return __atomic_load_n(&g_next_deadline, __ATOMIC_ACQUIRE);
+uint64_t load_deadline(const uint64_t& from) {
+    if constexpr (sizeof(uintptr_t) == 8) return __atomic_load_n(&from, __ATOMIC_ACQUIRE);
     kern::SpinLockGuard guard(g_clock_lock);
-    return g_next_deadline;
+    return from;
 }
 
 // With g_clock_lock held.
-void set_next_deadline(uint64_t at) {
-    if constexpr (sizeof(uintptr_t) == 8) __atomic_store_n(&g_next_deadline, at, __ATOMIC_RELEASE);
-    else g_next_deadline = at;
+void store_deadline(uint64_t& to, uint64_t at) {
+    if constexpr (sizeof(uintptr_t) == 8) __atomic_store_n(&to, at, __ATOMIC_RELEASE);
+    else to = at;
 }
 
 bool has_passed(uint64_t at) { return at != 0 && g_hal->timer_now() >= at; }
-bool deadline_due() { return has_passed(next_deadline()); }
+bool deadline_due(const uint64_t& next = g_next_deadline) { return has_passed(load_deadline(next)); }
 uint64_t reply_deadline() { return g_hal->timer_now() + static_cast<uint64_t>(kIpcReplyTimeoutTicks) * g_tick_interval; }
 
 // A ready task that no CPU runs.
@@ -2313,6 +2315,19 @@ uint64_t time_of_tick(uint64_t tick) {
     return g_clock_due + (tick - g_timer_ticks - 1u) * g_tick_interval;
 }
 
+uint64_t timer_to_us(uint64_t t) {
+    const uint32_t khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u));
+    if (khz == 0) return g_timer_ticks * 10000u;
+    uint32_t rest = 0;
+    const uint64_t ms = abi::divmod_u64_u32(t, khz, &rest);
+    return ms * 1000u + abi::divmod_u64_u32(static_cast<uint64_t>(rest) * 1000u, khz);
+}
+
+// Time a CPU had no work until `now`, with the sleep it is in (kern lock held).
+uint64_t idle_time(const PerCpu& pc, uint64_t now) {
+    return pc.idle_time + (pc.idle && now > pc.idle_since ? now - pc.idle_since : 0);
+}
+
 void set_timer(PerCpu& pc, uint64_t at) {
     pc.timer_at = at;
     g_hal->timer_set_next(at);
@@ -2349,10 +2364,24 @@ void note_timer_deadline(uint64_t at) {
     {
         kern::SpinLockGuard guard(g_clock_lock);
         if (g_next_deadline != 0 && g_next_deadline <= at) return;
-        set_next_deadline(at);
+        store_deadline(g_next_deadline, at);
         if (!take_alarm(cpu)) return;
     }
     if (at < pc.timer_at) set_timer(pc, at);
+}
+
+void arm_sleep(Task& t, uint8_t opcode, uint64_t ms, bool lazy = false) {
+    t.sleep_until = time_after_ms(ms);
+    t.sleep_op = opcode;
+    t.sleep_lazy = lazy;
+}
+
+// Each time the task blocks for the sleep.
+void note_sleep(Task& t) {
+    if (!t.sleep_lazy || t.sleep_until == 0) return note_task_deadline(t, t.sleep_until);
+    g_timed.set(t.slot);
+    kern::SpinLockGuard guard(g_clock_lock);
+    if (g_next_lazy == 0 || t.sleep_until < g_next_lazy) store_deadline(g_next_lazy, t.sleep_until);
 }
 
 // Sets the timer of this CPU for the next tick and returns how many have passed since the last one.
@@ -2792,7 +2821,7 @@ size_t pick_ready(hal::CpuId cpu, size_t old_idx, bool expired, bool leave) {
 
 // Unified symmetric SMP scheduler: called with g_kern_lock held, returns with g_kern_lock held.
 // Drops g_kern_lock while halted in idle so other CPUs run freely.
-void clock_work();
+void clock_work(bool busy = false);
 
 void schedule_next() {
     const hal::CpuId cpu = current_cpu();
@@ -2898,14 +2927,14 @@ void schedule_next() {
         // Whoever made other tasks ready may have left them to CPUs that sleep now.
         for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) kick_idle_cpu_for(i);
         __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
+        g_per_cpu[cpu].idle_since = g_hal->timer_now();
         __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
-        g_per_cpu[cpu].idle_since = g_timer_ticks;
         if (g_online_cpus.test(cpu)) g_idle_cpus.set(cpu);
         kern_lock_release();
         wait_for_work(cpu);
         kern_lock_acquire();
         g_idle_cpus.clear(cpu);
-        g_per_cpu[cpu].idle_ticks += static_cast<uint32_t>(g_timer_ticks - g_per_cpu[cpu].idle_since);
+        g_per_cpu[cpu].idle_time = idle_time(g_per_cpu[cpu], g_hal->timer_now());
         __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
         kcons_kick_locked();
         clock_work();
@@ -4260,7 +4289,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(__atomic_load_n(&g_kern_lock_spins, __ATOMIC_RELAXED)));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const bool idle = __atomic_load_n(&g_per_cpu[c].idle, __ATOMIC_RELAXED) != 0u;
-            const uint32_t idle_ticks = g_per_cpu[c].idle_ticks + (idle ? static_cast<uint32_t>(g_timer_ticks - g_per_cpu[c].idle_since) : 0u);
+            const uint32_t idle_ticks = static_cast<uint32_t>(abi::divmod_u64_u32(idle_time(g_per_cpu[c], g_hal->timer_now()), static_cast<uint32_t>(g_tick_interval)));
             out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u it=%u wake=%u\n",
                     c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
                     g_per_cpu[c].ipi_count, idle ? 1u : 0u, idle_ticks, g_per_cpu[c].wakeups);
@@ -4492,7 +4521,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         const uint32_t khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            out.fmt("cpu%u wake=%u", c, g_per_cpu[c].wakeups);
+            const uint64_t now = g_hal->timer_now(), idle = idle_time(g_per_cpu[c], now);
+            out.fmt("cpu%u busy_us=%llu idle_us=%llu wake=%u", c, static_cast<unsigned long long>(timer_to_us(now - idle)),
+                    static_cast<unsigned long long>(timer_to_us(idle)), g_per_cpu[c].wakeups);
             for (uint32_t i = 0; i < g_idle_count; ++i) {
                 const IdleUse& u = g_idle_use[static_cast<size_t>(c) * g_idle_limit + i];
                 out.fmt(" %s=%u/%llums", g_idle_choices[i].info.name, u.entries,
@@ -4897,9 +4928,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevTime) {
-        const uint64_t ticks = g_timer_ticks, now = g_hal->timer_now();
-        const uint32_t hz_khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u, nullptr));
-        const uint64_t us = (hz_khz > 0) ? abi::divmod_u64_u32(now * 1000ULL, hz_khz, nullptr) : (ticks * 10000ULL);
+        const uint64_t ticks = g_timer_ticks, us = timer_to_us(g_hal->timer_now());
         kern::String out;
         out.fmt("uptime_ms=%llu ticks=%llu us=%llu",
                 static_cast<unsigned long long>(ticks * 10ULL),
@@ -5470,10 +5499,9 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         if (!timed) {
             t->sleep_until = 0;
         } else if (t->sleep_until == 0 || t->sleep_op != sqe.opcode) {
-            t->sleep_until = time_after_ms(sqe.aux[1]);
-            t->sleep_op = sqe.opcode;
+            arm_sleep(*t, sqe.opcode, sqe.aux[1], (sqe.op_flags & abi::kIpcRecvLazy) != 0);
         }
-        note_task_deadline(*t, t->sleep_until); // also when it blocks again: the last wakeup may have dropped it
+        note_sleep(*t); // also when it blocks again: the last wakeup may have dropped it
         if (wake_irq != -1) {
             const bool any = wake_irq == kBlockedAnyIrq;
             if (any) irq_unmask_owned(t->slot);
@@ -7582,7 +7610,7 @@ int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->sleep_until = sqe.aux[0] != 0 ? time_after_ms(static_cast<uint32_t>(sqe.aux[0])) : 0;
         t->sleep_op = sqe.opcode;
     }
-    if (t->sleep_until != 0) note_task_deadline(*t, t->sleep_until);
+    if (t->sleep_until != 0) note_sleep(*t);
     t->wait_on(WaitOn::kDebug, t->pid);
     *should_resched = true;
     return abi::kErrAgain;
@@ -7801,14 +7829,13 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->sleep_until == 0) {
-        t->sleep_until = time_after_ms(sqe.op_flags);
-        t->sleep_op = sqe.opcode;
+        arm_sleep(*t, sqe.opcode, sqe.op_flags);
     }
     if (has_passed(t->sleep_until)) {
         t->sleep_until = 0;
         return abi::kErrOk;
     }
-    note_task_deadline(*t, t->sleep_until);
+    note_sleep(*t);
     t->set_state(TaskState::kBlocked);
     *should_resched = true;
     return abi::kErrAgain;
@@ -8579,10 +8606,9 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrOk;
     }
     if (ms != 0 && t->sleep_until == 0) {
-        t->sleep_until = time_after_ms(ms);
-        t->sleep_op = sqe.opcode;
+        arm_sleep(*t, sqe.opcode, ms);
     }
-    note_task_deadline(*t, t->sleep_until);
+    note_sleep(*t);
     t->wait_on(WaitOn::kFutex, futex_id(*t, key));
     t->blocked_futex_va = key.va;
     t->blocked_futex_shm = key.shm;
@@ -9057,10 +9083,9 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return 0;
         }
         if (t->sleep_until == 0) {
-            t->sleep_until = time_after_ms(sqe.op_flags);
-            t->sleep_op = sqe.opcode;
+            arm_sleep(*t, sqe.opcode, sqe.op_flags);
         }
-        note_task_deadline(*t, t->sleep_until);
+        note_sleep(*t);
     }
     t->set_state(TaskState::kBlocked);
     t->blocked_irq = any ? kBlockedAnyIrq : static_cast<int32_t>(irq);
@@ -9868,16 +9893,16 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     return static_cast<intptr_t>(processed);
 }
 
-// Wakes the tasks whose deadline has passed and finds the next one.
-void expire_deadlines() {
+// Wakes the tasks whose deadline has passed and finds the next one. Lazy waits end only on a CPU with work.
+void expire_deadlines(bool busy) {
     const uint64_t now = g_hal->timer_now();
     const auto over = [now](uint64_t at) { return at != 0 && at <= now; };
-    uint64_t next_earliest = 0;
-    auto track_wake = [&](uint64_t at) { if (next_earliest == 0 || at < next_earliest) next_earliest = at; };
-    if (const uint64_t tick = irq_release_held()) track_wake(time_of_tick(tick));
+    uint64_t next_earliest = 0, next_lazy = 0;
+    const auto track = [](uint64_t& next, uint64_t at) { if (next == 0 || at < next) next = at; };
+    if (const uint64_t tick = irq_release_held()) track(next_earliest, time_of_tick(tick));
     for (uint32_t i : g_timed) {
         bool woke = false;
-        if (g_tasks[i].state == TaskState::kBlocked &&
+        if (g_tasks[i].state == TaskState::kBlocked && (busy || !g_tasks[i].sleep_lazy) &&
             over(g_tasks[i].sleep_until)) {
             g_tasks[i].blocked_irq = -1;
             g_tasks[i].set_state(TaskState::kRunnable);
@@ -9922,17 +9947,22 @@ void expire_deadlines() {
             kick_idle_cpu_for(i);
         }
         bool pending = false;
-        const uint64_t times[] = {t.sleep_until, t.blocked_deadline, t.alarm_at};
+        if (t.state == TaskState::kBlocked && t.sleep_lazy && t.sleep_until != 0) {
+            track(next_lazy, t.sleep_until);
+            pending = true;
+        }
+        const uint64_t times[] = {t.sleep_lazy ? 0 : t.sleep_until, t.blocked_deadline, t.alarm_at};
         for (const uint64_t at : times) {
             if (!live || at == 0 || over(at)) continue;
-            track_wake(at);
+            track(next_earliest, at);
             pending = true;
         }
         if (!pending) g_timed.clear(i);
     }
     {
         kern::SpinLockGuard guard(g_clock_lock);
-        set_next_deadline(next_earliest);
+        store_deadline(g_next_deadline, next_earliest);
+        store_deadline(g_next_lazy, next_lazy);
     }
     const uint32_t cpu = current_cpu();
     if (g_per_cpu[cpu].ticking) arm_timer(cpu, g_per_cpu[cpu].tick_deadline);
@@ -9958,8 +9988,8 @@ void sample_load() {
 bool load_sample_due() { return static_cast<int32_t>(static_cast<uint32_t>(g_timer_ticks) - __atomic_load_n(&g_load_due, __ATOMIC_RELAXED)) >= 0; }
 
 // What the time brings, on any CPU that is awake (kern lock held).
-void clock_work() {
-    if (deadline_due()) expire_deadlines();
+void clock_work(bool busy) {
+    if (deadline_due() || (busy && deadline_due(g_next_lazy))) expire_deadlines(busy);
     if (load_sample_due()) sample_load();
 }
 
@@ -9988,7 +10018,8 @@ void on_timer_tick() {
     constexpr bool ready_mask_lock_free = __atomic_always_lock_free(sizeof(g_ready_services), nullptr);
     const bool kcons_due = __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u &&
                            __atomic_load_n(&g_kcons_waiting, __ATOMIC_ACQUIRE);
-    bool fast_ok = ready_mask_lock_free && !deadline_due() && !load_sample_due() && !kcons_due;
+    bool fast_ok = ready_mask_lock_free && !deadline_due() && (idle || !deadline_due(g_next_lazy)) &&
+                   !load_sample_due() && !kcons_due;
     if (g_idle_cpus.next(0) != kern::CpuSet::kNone) {
         for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) fast_ok = false;
     }
@@ -10036,7 +10067,7 @@ void on_timer_tick() {
 
     KernLockGuard guard;
     kcons_kick_locked();
-    clock_work();
+    clock_work(!idle);
     for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) kick_idle_cpu_for(i);
     if (idle) return; // the idle loop looks at the run queue
     const size_t locked_cur = g_per_cpu[cpu].current_idx;

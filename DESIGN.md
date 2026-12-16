@@ -1154,7 +1154,7 @@ Not scaled yet:
 - **No tick on idle CPUs**: the timer of an idle CPU is set for the next deadline. Time follows the hardware counter instead of counted interrupts. Idle states: `MWAIT` and I/O port reads on x86, PSCI on aarch64. See [docs/power-management.md](docs/power-management.md).
 - **ppc64** naps while idle (`MSR.POW`), and the timer ticks in the kernel too. sparc64 polls for the timer interrupt, because UltraSPARC II has no instruction to wait.
 - **Boot test on ppc64 and sparc64** now runs to its end. ppc64 lost the segments of the running task when another address space was destroyed. On sparc64 a page fault while the kernel stored user register windows left the others on the CPU, and the kernel spilled them into its own address space; they go through `hal_user_windows` now.
-- **CPU speed**: Intel HWP and AMD CPPC, set by `cpu-power-drv` and `cpupower`.
+- **CPU speed**: Intel HWP and AMD CPPC, or `_CPC` and `_PSS` of the firmware with a governor that does not wake idle CPUs, set by `cpu-power-drv` and `cpupower`.
 - **ACPI service** (`acpi/`): AML interpreter, resources, embedded controller, events and a client library for drivers. See [docs/acpi.md](docs/acpi.md).
 - **SCI polarity**: the x86 HALs set interrupts 9 to 11 to active-low whatever the MADT said. They use the polarity and trigger mode of the interrupt source overrides now.
 - **Services**: `kServeStreaming` marks one whose replies take as long as it takes. `usr::read_all()` reads services too; `usr::SharedPage` is the page it uses.
