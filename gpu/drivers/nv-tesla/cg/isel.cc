@@ -728,6 +728,10 @@ bool Isel::assign_fp_outputs() {
             out_slot_[o] = 4u * io.index;
             if (4u * io.index + 4 > count) count = 4u * io.index + 4;
             if (out_wr_[o]) p_.color_mask |= static_cast<uint8_t>(1u << io.index), ++ncol;
+        } else if (io.sem == Sem::kColor1) {
+            out_slot_[o] = 4u;
+            if (count < 8) count = 8;
+            if (out_wr_[o]) p_.dual_source = true, ++ncol;
         } else if (io.sem != Sem::kDepth) {
             return fail("unsupported fragment output semantic");
         }
@@ -927,7 +931,7 @@ void Isel::exit_seq() {
             if (out_wr_[o] & 1) out_reg(out_slot_[o], vr(outv_[o * 4]));
             continue;
         }
-        const bool bcast = o_.color0_broadcast && io.index == 0;
+        const bool bcast = o_.color0_broadcast && io.sem == Sem::kColor && io.index == 0;
         const uint32_t ntarg = bcast && o_.targets > 1 ? o_.targets : 1;
         for (uint32_t t = 0; t < ntarg; ++t)
             for (uint8_t c = 0; c < 4; ++c)

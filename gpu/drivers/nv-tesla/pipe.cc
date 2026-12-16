@@ -519,9 +519,13 @@ uint32_t blend_targets(const P::State& st) {
     return m;
 }
 
+// Factors of a second colour the program does not deliver are undefined in the APIs: no blending
+bool dual_missing(const P::State& st, uint32_t i) {
+    return st.blend[i].dual_source() && (i || !st.fs || !prog(st.fs)->p.dual_source);
+}
 // Integer targets do not blend (GL 4.6 section 17.3.6)
 bool blends(const P::State& st, uint32_t i) {
-    return st.color[i].valid() && st.blend[i].enable && !P::fmt_is_integer(st.color[i].fmt);
+    return st.color[i].valid() && st.blend[i].enable && !P::fmt_is_integer(st.color[i].fmt) && !dual_missing(st, i);
 }
 
 // Colour target format without alpha over the same texels (G80_SURFACE_FORMAT_*X*, Mesa nv50_formats.c): blending
@@ -1623,7 +1627,8 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             emit_raster(pb, st.rs, progs[0]->p.clip_mask, t.h);
         if (!c.valid || l.ncolor != st.ncolor || blend_targets(l) != blend_targets(st) ||
             __builtin_memcmp(l.blend, st.blend, st.ncolor ? st.ncolor * sizeof(P::Blend) : sizeof(P::Blend)) ||
-            __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)))
+            __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)) ||
+            (st.blend[0].dual_source() && c.last_fp != progs[1]))
             emit_blend(d, pb, st);
         if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
@@ -2456,7 +2461,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb |
-                 abi::kPipeFeatStreamOut | abi::kPipeFeatTexOffset;
+                 abi::kPipeFeatStreamOut | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
