@@ -240,8 +240,12 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         const uint32_t n = (cb.bytes + 3) / 4;
         for (uint32_t first = 0; first < n;) {
             const uint32_t k = n - first < 2000 ? n - first : 2000;
-            Pb pb(d, 3 + k);
+            Pb pb(d, 7 + k);
             if (!pb.ok()) return false;
+            if (!first) { // the index may still point at a buffer object of an earlier dispatch
+                const uint64_t va = a.cp_cb.va() + cb_offset(0, b);
+                pb.mthd(kCp, cCbDefAddress, hi(va), lo(va), cb_index(kStageCp, b) << 16 | (cb_bytes(b) & 0xffff));
+            }
             pb.mthd(kCp, cCbAddr, first << 8 | cb_index(kStageCp, b));
             pb.hdr(kCp, cCbData, k, true);
             for (uint32_t i = 0; i < k; ++i) {
