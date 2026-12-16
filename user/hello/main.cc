@@ -354,7 +354,7 @@ bool vm_free_back(abi::IoRing& ring, uint32_t want, uint32_t timeout_ms) {
     for (uint32_t ms = 0;; ms += 10) {
         if (parse_meminfo_field(ring, "free_pages=") + 64u >= want) return true;
         if (ms >= timeout_ms) return false;
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10u, 314));
+        usr::sleep_ms(ring, 10u);
     }
 }
 
@@ -370,14 +370,14 @@ uint32_t vm_stress_unreaped(abi::IoRing& ring, size_t bytes) {
             if (vm_map(ring, bytes, kVmRw, &va))
                 for (size_t o = 0; o < bytes; o += kVmPage) reinterpret_cast<volatile uint8_t*>(va)[o] = 1;
             if (k == 1) *reinterpret_cast<volatile uint32_t*>(kVmPage / 2) = 1; // user fault: killed
-            for (;;) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500u, 316));
+            for (;;) usr::sleep_ms(ring, 500u);
         }
         if (pid < 0) return 80;
         pids[k] = pid;
         if (k == 0) {
             uint32_t ms = 0;
             while (parse_meminfo_field(ring, "free_pages=") + pages > free0 && ms < 2000)
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10u, 317)), ms += 10;
+                usr::sleep_ms(ring, 10u), ms += 10;
             if (ms >= 2000) return 81;
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 318)) != 0)
                 return 82;

@@ -36,7 +36,7 @@ int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = k
         r = usr::ring_call(ring, sq);
         if (r != abi::kErrAgain) return r;
         // A yield returns at once on an idle CPU: after a few, wait for real time to pass.
-        if (i >= kYieldRetries) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 0));
+        if (i >= kYieldRetries) usr::sleep_ms(ring, 10);
         else if (i >= 1) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
     return abi::kErrAgain;
@@ -2116,7 +2116,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
                 char st[48]{};
                 shm_rd(cctl, st, sizeof(st));
                 if (starts_with(st, "state=ESTABLISHED")) break;
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5, 219));
+                usr::sleep_ms(ring, 5);
             }
             // Send 3 separate TCP segments to verify multi-segment stream reassembly.
             wr_str(cdat, "part1-");
@@ -2124,7 +2124,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
             wr_str(cdat, "END");
             for (uint32_t tries = 0; tries < 200 && rx[0] == '\0'; ++tries) {
                 shm_rd(cdat, rx, sizeof(rx));
-                if (rx[0] == '\0') usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5, 220));
+                if (rx[0] == '\0') usr::sleep_ms(ring, 5);
             }
             wr_str(cctl, "close");
             usr::close(ring, cdat);
