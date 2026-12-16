@@ -536,7 +536,7 @@ void zeta_bind(Pb& pb, const ZSurf* z) {
     }
     constexpr uint64_t kView[] = {kVmZetaBase, kVmZ32Base, kVmZ32S8Base};
     constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
-    const uint64_t va = kView[z->fmt] + z->vram;
+    const uint64_t va = z->va ? z->va : kView[z->fmt] + z->vram;
     pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, 0); // tile mode 0: one GOB per block
     pb.mthd(k3d, mZetaEnable, 1);
     pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, 1u << 16 | 1);

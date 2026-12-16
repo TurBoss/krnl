@@ -107,6 +107,7 @@ struct ZSurf {
     uint32_t last_use = 0;
     bool active = false;
     uint8_t fmt = 0; // ZetaFmt
+    uint64_t va = 0; // set: bound in place at this address (multisampled depth), no copy
 };
 enum ZetaFmt : uint8_t { kZetaFmtZ24S8, kZetaFmtZ32, kZetaFmtZ32S8 };
 inline uint32_t zeta_bpp(const ZSurf& z) { return z.fmt == kZetaFmtZ32S8 ? 8 : 4; }
@@ -142,6 +143,7 @@ struct TexMip {
     uint32_t layers = 1;  // cube map faces, each with its own mip chain every layer_stride bytes
     uint64_t layer_stride = 0;
     bool zeta = false;    // depth format: written and sampled through the zeta-kind window
+    uint64_t va = 0;      // set: sampled at this address (a multisampled image in its storage type's view)
     uint32_t blk = 1;     // texels per block side: 4 for BC formats, whose rows are rows of blocks of bpp bytes
     Mem mem;
     uint32_t last_use = 0;
@@ -184,7 +186,7 @@ enum : uint32_t {
     mPointSpriteCtrl = 0x1660, mPointCoordReplaceMap = 0x13c0,
     mLineStipple = 0x166c, mLineStippleData = 0x1680, mPolyStipplePattern = 0x1700, mProvokingLast = 0x1684, mTwoSide = 0x1688, mPolyStipple = 0x168c,
     mSetProgramCb = 0x1694, mVpResultMapSize = 0x16ac, mVpRegAllocTemp = 0x16b0, mVpRegAllocResult = 0x16b8,
-    mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
+    mMsaaMask = 0x0fbc, mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
     mStrmoutParamsLatch = 0x0da4, mStrmoutPrimLimit = 0x0da8, mStrmoutBuffersCtrl = 0x1294, mStrmoutMap = 0x1480,
     mStrmoutAddress = 0x1a80,
     mGpViewportIdEnable = 0x1900, mSemanticPrimId = 0x1914, mCullEnable = 0x1918, mPixelCenterInteger = 0x1924,
@@ -333,12 +335,12 @@ inline uint32_t raw_2d_fmt(uint32_t bpp) {
 }
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
                   uint64_t span, bool zeta = false, uint32_t layers = 1, uint32_t blk = 1);
-inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }
+inline uint64_t tex_mip_va(const TexMip& m) { return m.va ? m.va : (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }
 
 // pipe.cc
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 6 + 2 * kCbSlots * 4; // + constant buffer object restores
+inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 6 + 4 + 2 * kCbSlots * 4; // + constant buffer object restores
 
 } // namespace fb::nvt
