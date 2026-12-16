@@ -271,6 +271,22 @@ inline bool unscaled(const Blit& b) {
     const int64_t sw = int64_t{b.src[2]} - b.src[0], sh = int64_t{b.src[3]} - b.src[1];
     return (w == sw || w == -sw) && (h == sh || h == -sh);
 }
+// One axis of a blit (0: x, 1: y): the pixels [p0, p1) inside the clip whose centres lie in the source, and the source
+// coordinates at both ends of them
+struct BlitSpan {
+    uint32_t p0 = 0, p1 = 0;
+    float s0 = 0, s1 = 0;
+    bool empty() const { return p0 >= p1; }
+};
+BlitSpan blit_span(const Blit& b, uint32_t axis, uint32_t dst_size, uint32_t src_size);
+
+// Unfiltered samples of one axis in integers, so that no clip changes a texel: pixel p of a span that blit_span() gives
+// reads texel first + (|p - origin| * step + rest) / div, in 32 bits; exact for destinations up to 64K pixels
+struct BlitSteps {
+    int32_t origin = 0, first = 0;
+    uint32_t step = 0, rest = 0, div = 1;
+};
+BlitSteps blit_steps(const Blit& b, uint32_t axis, uint32_t p0, uint32_t p1, uint32_t src_size);
 
 struct VertexBuffer {
     Mem mem; // starts at the bound offset

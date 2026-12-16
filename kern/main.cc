@@ -1707,7 +1707,8 @@ struct alignas(64) PerCpu {
     uint64_t tick_deadline = 0;
     uint64_t timer_at = 0;         // what the timer is set for
     bool ticking = false;          // the timer is set for the next tick
-    uint64_t idle_since = 0;       // timer_now(), while idle
+    uint64_t idle_since = 0;       // timer_now() at the first sleep of this idle period, 0 before it
+    uint64_t idle_until = 0;       // and at the end of the last one
     uint64_t idle_time = 0;        // of the finished idle periods
     uint32_t wakeups = 0;          // from idle, also without work
     uint32_t smt_next = 0;         // ring of the online threads of this core
@@ -1856,6 +1857,12 @@ inline void klog_emit_unlocked_kern(const KlogBuf& buf) {
         kwrite_buf(buf.data, buf.len);
     }
     kcons_kick_locked();
+}
+
+// Maps a page whose content is new. No CPU fetches what the frame held before, or what is still in a data cache.
+bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((flags & hal::kMapExec) && g_hal->icache_sync) g_hal->icache_sync(pa, g_boot->page_size);
+    return g_hal->aspace_map_page(aspace, va, pa, flags);
 }
 
 // Makes the CPUs running aspace drop its stale translations and waits for them (kern lock held). The others
@@ -2443,7 +2450,14 @@ uint64_t timer_to_us(uint64_t t) {
 
 // Time a CPU had no work until `now`, with the sleep it is in (kern lock held).
 uint64_t idle_time(const PerCpu& pc, uint64_t now) {
-    return pc.idle_time + (pc.idle && now > pc.idle_since ? now - pc.idle_since : 0);
+    const uint64_t since = load_deadline(pc.idle_since);
+    return pc.idle_time + (since != 0 && now > since ? now - since : 0);
+}
+
+void note_idle_since(PerCpu& pc, uint64_t at) {
+    if constexpr (sizeof(uintptr_t) == 8) return store_deadline(pc.idle_since, at);
+    kern::SpinLockGuard guard(g_clock_lock);
+    store_deadline(pc.idle_since, at);
 }
 
 void set_timer(PerCpu& pc, uint64_t at) {
@@ -2598,12 +2612,14 @@ void count_idle(IdleUse* use, uint32_t states, uint32_t state, uint64_t slept) {
 void sleep_once(hal::CpuId cpu) {
     PerCpu& pc = g_per_cpu[cpu];
     const uint32_t states = __atomic_load_n(&g_idle_count, __ATOMIC_ACQUIRE);
+    const uint64_t from = g_hal->timer_now();
+    if (pc.idle_since == 0) note_idle_since(pc, from);
     if (states == 0) {
         g_hal->wait_for_interrupt();
+        pc.idle_until = g_hal->timer_now();
         return;
     }
     IdleUse* use = g_idle_use + static_cast<size_t>(cpu) * g_idle_limit;
-    const uint64_t from = g_hal->timer_now();
     uint32_t deepest = 0;
     const uint32_t state = choose_idle_state(use, states, pc.timer_at > from ? pc.timer_at - from : 0, &deepest);
     // Without a tick, a sleep that turns out long would stay in the shallow state: look again once it is.
@@ -2613,7 +2629,8 @@ void sleep_once(hal::CpuId cpu) {
     if (g_idle_choices[state].info.watches) __atomic_store_n(&pc.watching, 1u, __ATOMIC_SEQ_CST);
     if (!idle_cpu_has_work(cpu)) g_hal->idle_enter(state, &pc.need_resched);
     __atomic_store_n(&pc.watching, 0u, __ATOMIC_SEQ_CST);
-    count_idle(use, states, state, g_hal->timer_now() - from);
+    pc.idle_until = g_hal->timer_now();
+    count_idle(use, states, state, pc.idle_until - from);
 }
 
 // Sleeps until there may be work. Enters and returns without the kern lock and with interrupts masked.
@@ -3058,14 +3075,16 @@ void schedule_next() {
         // Whoever made other tasks ready may have left them to CPUs that sleep now.
         for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) kick_idle_cpu_for(i);
         __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
-        g_per_cpu[cpu].idle_since = g_hal->timer_now();
         __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
         if (g_online_cpus.test(cpu)) g_idle_cpus.set(cpu);
         kern_lock_release();
         wait_for_work(cpu);
         kern_lock_acquire();
         g_idle_cpus.clear(cpu);
-        g_per_cpu[cpu].idle_time = idle_time(g_per_cpu[cpu], g_hal->timer_now());
+        if (PerCpu& pc = g_per_cpu[cpu]; pc.idle_since != 0) {
+            pc.idle_time += pc.idle_until - pc.idle_since;
+            note_idle_since(pc, 0);
+        }
         __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
         kcons_kick_locked();
         clock_work();
@@ -7862,8 +7881,8 @@ int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return any ? abi::kErrTimedOut : abi::kErrNoEnt;
     }
     if (!waiting) {
-        t->sleep_until = sqe.aux[0] != 0 ? time_after_ms(static_cast<uint32_t>(sqe.aux[0])) : 0;
-        t->sleep_op = sqe.opcode;
+        t->sleep_until = 0;
+        if (sqe.aux[0] != 0) arm_sleep(*t, sqe.opcode, static_cast<uint32_t>(sqe.aux[0]));
     }
     if (t->sleep_until != 0) note_sleep(*t);
     t->wait_on(WaitOn::kDebug, t->pid);
@@ -8296,7 +8315,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
                         g_hal->phys_write(pa, file_mod->data + off, copy_n);
                     }
                 }
-                if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
+                if (!map_filled_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
                     g_pmm.free_page(pa);
                     for (size_t j = 0; j < i; ++j) {
                         hal::PhysAddr rpa = 0;
@@ -8347,7 +8366,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
                     g_hal->phys_write(pa, file_mod->data + off, copy_n);
                 }
             }
-            if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
+            if (!map_filled_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
                 g_pmm.free_page(pa);
                 rollback_owned(i);
                 return abi::kErrInval;
@@ -8524,7 +8543,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
                     const bool pg_cow = is_cow || (!is_shared && g_pmm.ref_count(pa) > 1);
                     if (pg_cow) any_pg_cow = true;
                     const uint32_t pflags = pg_cow ? (map_flags & ~hal::kMapWrite) : hw_flags;
-                    if (!g_hal->aspace_map_page(t->aspace, va, pa, pflags)) return abi::kErrInval;
+                    if (!map_filled_page(t->aspace, va, pa, pflags)) return abi::kErrInval;
                 }
                 ++updated;
             }
@@ -8544,7 +8563,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
             const bool is_cow = !is_shared && (((cur_flags & kPageFlagCow) != 0) ||
                                                (g_pmm.ref_count(owned[i].pa) > 1));
             const uint32_t hw_flags = is_cow ? (map_flags & ~hal::kMapWrite) : map_flags;
-            if (!g_hal->aspace_map_page(t->aspace, owned[i].va, owned[i].pa, hw_flags)) {
+            if (!map_filled_page(t->aspace, owned[i].va, owned[i].pa, hw_flags)) {
                 return abi::kErrInval;
             }
             uint8_t new_flags = static_cast<uint8_t>(map_flags);
@@ -8735,7 +8754,7 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
                             g_hal->phys_write(pa, m.data + off, cn);
                         }
                     }
-                    if (!g_hal->aspace_map_page(t->aspace, va, pa, mflags)) {
+                    if (!map_filled_page(t->aspace, va, pa, mflags)) {
                         g_pmm.free_page(pa);
                         return abi::kErrNoMem;
                     }
@@ -10490,7 +10509,7 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                     g_hal->phys_write(new_pa, m.data + off, cn);
                 }
             }
-            if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
+            if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
                 ++g_demand_faults;
                 if (page_va >= user_stack_low()) ++g_stack_grows;
                 return true;
@@ -10534,7 +10553,7 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
             const hal::PhysAddr new_pa = g_pmm.alloc_page();
             if (new_pa != 0) {
                 g_hal->phys_zero(new_pa, page_sz);
-                if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
+                if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
                     vt.owned[i].pa = new_pa;
                     vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                     ++g_demand_faults;

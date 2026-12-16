@@ -1275,37 +1275,47 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
     tex_resolve(t);
     const bool depth = depth_base(t.base_fmt);
     const abi::PipeFmt fmt = image_fmt(t.base_fmt, z < kCubeFaces && t.target == GL_TEXTURE_CUBE_MAP ? t.face_ifmt[z] : t.ifmt);
-    // Level source bottom-up: a scratch copy of the pipe level in its storage format, else the fixed-function BO
-    uint32_t src = t.gem_handle, src_level = level, tmp = 0u;
+    const GLenum base = t.base_fmt;
+    const uint32_t words = fmt_words(fmt);
+    // Level source bottom-up: scratch copies of bands of the pipe level in its storage format, else the fixed-function BO
+    uint32_t src = t.gem_handle, src_level = level, tmp = 0u, rows = h;
     if (g.glsl && t.pipe_handle) {
         if (t.pipe_stale) tex_pipe_refresh(t);
-        if (!(tmp = gem_new(w, h, fmt))) return set_err(GL_OUT_OF_MEMORY);
-        const int32_t sx = static_cast<int32_t>(x), sy = static_cast<int32_t>(y), iw = static_cast<int32_t>(w), ih = static_cast<int32_t>(h);
-        const int32_t r[4] = {0, 0, iw, ih}, from[4] = {sx, sy, sx + iw, sy + ih};
-        const uint32_t clip[4] = {0, 0, w, h};
-        glsl_blit(tmp, 0, stored ? stored : t.pipe_handle, stored ? 0u : t.view_level + src_level, r, from, clip,
-                  rt_mask(fmt), false, 0, stored ? z : t.view_layer + z, abi::PipeFmt::kNone, stored ? abi::PipeFmt::kNone : tex_view_fmt(t));
-        src = tmp, src_level = 0u, x = y = 0u;
+        const size_t fit = kMaxReadBytes / (size_t{w} * words * 4u);
+        if (fit < rows) rows = fit ? static_cast<uint32_t>(fit) : 1u;
+        if (!(tmp = gem_new(w, rows, fmt))) return set_err(GL_OUT_OF_MEMORY);
+        src = tmp, src_level = 0u;
     } else if (depth || z) {
         return;
     }
-    const GLenum base = t.base_fmt;
-    const uint32_t words = fmt_words(fmt);
     const PxRow direct = depth ? PxRow::kNone : px_row_kind(fmt, base, format, type);
-    RectReader rd(src, src_level, x, y, w, h, words);
-    for (ReadTile tile; rd.next(tile);)
-        for (uint32_t r = 0; r < tile.h; ++r) {
-            const uint32_t* row = tile.row(r);
-            uint8_t* o = dst + (g.pack_skip_rows + tile.y + r) * stride + (g.pack_skip_px + tile.x) * bpp;
-            if (direct != PxRow::kNone) {
-                px_row(direct, o, row, tile.w, format, base == GL_RGBA);
-                continue;
+    auto read = [&](uint32_t y0, uint32_t n) {
+        RectReader rd(src, src_level, tmp ? 0u : x, tmp ? 0u : y + y0, w, n, words);
+        for (ReadTile tile; rd.next(tile);)
+            for (uint32_t r = 0; r < tile.h; ++r) {
+                const uint32_t* row = tile.row(r);
+                uint8_t* o = dst + (g.pack_skip_rows + y0 + tile.y + r) * stride + (g.pack_skip_px + tile.x) * bpp;
+                if (direct != PxRow::kNone) {
+                    px_row(direct, o, row, tile.w, format, base == GL_RGBA);
+                    continue;
+                }
+                for (uint32_t c = 0; c < tile.w; ++c, o += bpp) {
+                    if (depth) pack_ds_texel(ds_load(fmt, row + size_t{c} * words), format, type, o);
+                    else pack_tex_texel(base, fmt, row + size_t{c} * words, format, type, o);
+                }
             }
-            for (uint32_t c = 0; c < tile.w; ++c, o += bpp) {
-                if (depth) pack_ds_texel(ds_load(fmt, row + size_t{c} * words), format, type, o);
-                else pack_tex_texel(base, fmt, row + size_t{c} * words, format, type, o);
-            }
+    };
+    for (uint32_t y0 = 0; y0 < h; y0 += rows) {
+        const uint32_t n = h - y0 < rows ? h - y0 : rows;
+        if (tmp) {
+            const int32_t d[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(n)};
+            const int32_t s[4] = {static_cast<int32_t>(x), static_cast<int32_t>(y + y0), static_cast<int32_t>(x + w), static_cast<int32_t>(y + y0 + n)};
+            const uint32_t clip[4] = {0, 0, w, n};
+            glsl_blit(tmp, 0, stored ? stored : t.pipe_handle, stored ? 0u : t.view_level + level, d, s, clip, rt_mask(fmt), false, 0,
+                      stored ? z : t.view_layer + z, abi::PipeFmt::kNone, stored ? abi::PipeFmt::kNone : tex_view_fmt(t));
         }
+        read(y0, n);
+    }
     if (tmp) gem_free(tmp);
 }
 

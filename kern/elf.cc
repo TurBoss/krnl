@@ -181,6 +181,21 @@ void cleanup_loaded_pages(const hal::HalOps& ops, Pmm& pmm, hal::AspaceId aspace
     res.pages.clear(pmm);
 }
 
+// Makes the CPUs fetch the code just written, one call for each run of adjacent frames.
+void sync_code(const hal::HalOps& ops, const ElfLoadResult& res) {
+    if (!ops.icache_sync) return;
+    hal::PhysAddr start = 0, end = 0;
+    for (size_t i = 0; i < res.pages.size(); ++i) {
+        if (!(res.pages[i].flags & hal::kMapExec)) continue;
+        if (res.pages[i].pa != end) {
+            if (end != start) ops.icache_sync(start, static_cast<size_t>(end - start));
+            start = res.pages[i].pa;
+        }
+        end = res.pages[i].pa + Pmm::kPageSize;
+    }
+    if (end != start) ops.icache_sync(start, static_cast<size_t>(end - start));
+}
+
 bool load_segment(const hal::HalOps& ops,
                   Pmm& pmm,
                   hal::AspaceId aspace,
@@ -538,6 +553,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 return res;
             }
         }
+        sync_code(ops, res);
         res.is_pie = is_pie;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
         res.entry = static_cast<hal::VirtAddr>(entry64);
@@ -590,6 +606,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 return res;
             }
         }
+        sync_code(ops, res);
         res.is_pie = is_pie;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
         res.entry = static_cast<hal::VirtAddr>(entry64);
