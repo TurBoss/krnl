@@ -1,0 +1,13 @@
+#version 450
+// Storage texel buffers: format conversion on load and store, atomics
+layout(local_size_x = 16) in;
+layout(rgba8, binding = 0) uniform readonly imageBuffer src;
+layout(rgba8, binding = 1) uniform writeonly imageBuffer dst;
+layout(r32ui, binding = 2) uniform uimageBuffer cnt;
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    vec4 c = imageLoad(src, i);
+    imageStore(dst, i, c.bgra);
+    imageAtomicAdd(cnt, i & 3, 1u);
+    if (i == 0) imageAtomicMax(cnt, 4, uint(imageSize(src)));
+}

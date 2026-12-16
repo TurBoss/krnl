@@ -140,6 +140,7 @@ struct SbufBind {
 struct ImgBind {
     uint32_t handle = kPipeNone, level = 0, first_layer = 0, layers = 0;
     PipeFmt fmt = PipeFmt::kNone; // access format, kNone: the image's
+    bool buffer = false;          // buffer range: first_layer = byte offset, layers = texels
 };
 
 struct TexBind {
@@ -960,6 +961,15 @@ int32_t resolve_compute(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool force
         if (b.handle == kPipeNone) continue;
         BoView v;
         pipe::Image& im = st.img[si.unit];
+        if (b.buffer != (si.target == shader::TexTarget::kBuffer)) return abi::kErrInval;
+        if (b.buffer) {
+            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt != PipeFmt::kNone ||
+                !bo_mem(dev, v, b.first_layer, uint64_t{b.layers} * pipe::fmt_info(b.fmt).bytes, im.tex.mem))
+                return abi::kErrInval;
+            im.tex.fmt = b.fmt, im.tex.target = abi::PipeTexTarget::kBuffer;
+            im.tex.width = b.layers, im.tex.height = im.tex.depth = im.tex.levels = im.tex.layers = 1;
+            continue;
+        }
         if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone || v.tex.samples > 1 || b.level >= v.tex.levels ||
             !bo_mem(dev, v, 0, v.size, im.tex.mem))
             return abi::kErrInval;
@@ -1421,9 +1431,27 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
             return abi::kErrInval;
         if (stage != 2) return abi::kErrNotImpl;
         ImgBind& b = pc.img[slot];
+        b = {};
         b.handle = arg(3), b.fmt = fmt == kPipeNone ? PipeFmt::kNone : static_cast<PipeFmt>(fmt);
         b.level = arg(5), b.first_layer = arg(6), b.layers = arg(7);
         st.dirty |= pipe::kDirtyCompute;
+        return 0;
+    }
+    case GpuCmdOp::kPipeSetStorageTexelBuffer: {
+        const uint32_t stage = arg(1), slot = arg(2), h = arg(3), fmt = arg(4);
+        if (!need(7) || stage >= pipe::kStages || slot >= pipe::kMaxImages) return abi::kErrInval;
+        if (stage != 2) return abi::kErrNotImpl;
+        ImgBind& b = pc.img[slot];
+        b = {};
+        st.dirty |= pipe::kDirtyCompute;
+        if (h == kPipeNone) return 0;
+        if (fmt >= static_cast<uint32_t>(PipeFmt::kCount) || !pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) ||
+            pipe::fmt_info(static_cast<PipeFmt>(fmt)).compressed || pipe::fmt_info(static_cast<PipeFmt>(fmt)).kind == pipe::kDepth)
+            return abi::kErrInval;
+        abi::PipeCaps caps;
+        pipe_caps(dev, caps);
+        if (!arg(6) || arg(6) > caps.max_texel_buffer) return abi::kErrInval;
+        b.handle = h, b.fmt = static_cast<PipeFmt>(fmt), b.buffer = true, b.first_layer = arg(5), b.layers = arg(6);
         return 0;
     }
     case GpuCmdOp::kPipeDispatch: {
