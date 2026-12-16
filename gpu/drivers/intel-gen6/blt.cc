@@ -63,6 +63,8 @@ bool copy(Device& d, const Surf& to, const Surf& from, uint32_t w, uint32_t h, u
     if (!rect_ok(d, to, w, h, bytes) || !rect_ok(d, from, w, h, bytes)) return false;
     const bool overlap = first_byte(to, bytes) < end_byte(from, w, h, bytes) && first_byte(from, bytes) < end_byte(to, w, h, bytes);
     // The engine picks the direction from the coordinates, which only tell within one surface.
+    // SNB PRM vol. 1 part 5, 1.7.1: overlapping rows must not share a cache line.
+    if (overlap && d.snb() && (to.pitch & 63)) return false;
     if (overlap && !(d.overlap && to.off == from.off && to.pitch == from.pitch)) return false;
     return emit_copy(d, d.pool + static_cast<uint32_t>(to.off), to, from, w, h, bytes);
 }
@@ -90,12 +92,14 @@ bool copy_area_hook(FbDev* self, const Area& to, const Area& from, uint32_t w, u
 // The bitmap travels in the command, its rows padded to 16 bits. The length field has 8 bits: tall ones take several.
 bool mono_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg,
                const uint8_t* bits, size_t len) {
-    constexpr uint32_t kMaxDwords = 248;
     Device& d = dev(self);
+    // Longer immediate payloads corrupt terminal glyphs on Sandy Bridge GT2.
+    // Split at whole rows and fall back if a single row exceeds the limit.
+    const uint32_t maxDwords = d.snb() ? 16 : 248;
     const Surf s{off, pitch_px * 4, x, y};
     const uint32_t row = (w + 7) / 8, padded = (row + 1) & ~1u;
-    if (!bits || !rect_ok(d, s, w, h, 4) || uint64_t{row} * h > len || padded > kMaxDwords * 4) return false;
-    const uint32_t rows = kMaxDwords * 4 / padded;
+    if (!bits || !rect_ok(d, s, w, h, 4) || uint64_t{row} * h > len || padded > maxDwords * 4) return false;
+    const uint32_t rows = maxDwords * 4 / padded;
     for (uint32_t at = 0, n; at < h; at += n, bits += size_t{n} * row) {
         n = h - at < rows ? h - at : rows;
         const uint32_t bytes = n * padded, dwords = (bytes + 7) / 8 * 2;
@@ -186,10 +190,10 @@ bool fill_test(Device& d, uint64_t off, uint32_t bytes) {
 }
 
 bool mono_test(Device& d, uint32_t off) {
-    constexpr uint32_t kH = 9, kFg = 0x123456, kBg = 0xabcdef;
-    static constexpr uint8_t kWidths[] = {5, 13, 24};
+    constexpr uint32_t kH = 16, kFg = 0x123456, kBg = 0xabcdef;
+    static constexpr uint8_t kWidths[] = {5, 13, 24, 56};
     for (const uint32_t w : kWidths) {
-        uint8_t bits[3 * kH];
+        uint8_t bits[7 * kH];
         const uint32_t row = (w + 7) / 8;
         for (uint32_t i = 0; i < sizeof(bits); ++i) bits[i] = static_cast<uint8_t>(i * 37 + 0x81);
         if (!mono_hook(&d, off, kTestPitch / 4, 5, 3, w, kH, kFg, kBg, bits, row * kH) || !engine_idle(d.bcs)) return false;
@@ -221,6 +225,7 @@ bool overlap_test(Device& d, uint64_t off) {
 bool blt_init(Device& d) {
     d.bcs.name = "bcs", d.bcs.base = reg::kBcsBase, d.bcs.reset = 1u << 3;
     d.bcs.hws_pga = d.gen7() ? reg::kBcsHwsPgaGen7 : reg::kBcsBase + reg::kHwsPgaGen6;
+    if (d.vram_bytes < d.fb_bytes + 4 * kTestBytes + kPage) return d.fail("blt: no self-test space");
     if (!engine_start(d, d.bcs)) return false;
     const uint64_t off = (d.vram_bytes - 4 * kTestBytes) & ~uint64_t{kPage - 1};
     for (uint32_t bytes = 1; bytes <= 4; bytes *= 2) {

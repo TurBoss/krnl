@@ -1,4 +1,4 @@
-// Intel Haswell display: the pipe the firmware has set up, page flips and the cursor
+// Intel Sandy Bridge and Haswell display: the pipe the firmware has set up, page flips and the cursor
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -147,7 +147,46 @@ bool find_pipe(Device& d) {
     return d.fail("display: no active pipe");
 }
 
+void snb_status(FbDev* self, gpu::Vec<char>& out) {
+    const Device& d = dev(self);
+    char buf[96];
+    size_t n = usr::append_str(buf, 0, d.disp.pipe ? " pipe=B" : " pipe=A");
+    n = usr::append_str(buf, n, " scanline=");
+    n = usr::append_uint(buf, n, rd(d, reg::kScanline) & 0x1fff);
+    n = usr::append_str(buf, n, " bcs_seqno=");
+    n = usr::append_uint(buf, n, d.bcs.seqno);
+    n = usr::append_str(buf, n, d.bcs.ok ? " bcs=up" : " bcs=down");
+    (void)out.append(buf, n);
+}
+
 } // namespace
+
+// Sandy Bridge has two fixed plane/pipe pairs and a separate linear offset.
+// Keep firmware timings and expose only the verified linear XRGB8888 scanout.
+bool snb_display_init(Device& d, uint32_t fb) {
+    constexpr uint32_t kFormat = 0xfu << 26, kXrgb = 6u << 26, kRotate = 1u << 15;
+    constexpr uint32_t kCursorMode = 0x27;
+    if (!d.width || !d.height || d.width > d.pitch / 4 || d.height > 4096 || d.width > 8192 ||
+        d.pitch > 32767 || d.pte_base < 0x200000) return d.fail("display: invalid Sandy Bridge layout");
+    if (((d.rd(reg::kCurCntr) | d.rd(reg::kSnbCurBCntr)) & kCursorMode) ||
+        ((d.rd(reg::kDvsCntr) | d.rd(reg::kDvsCntr + reg::kPipeStride)) & reg::kDspEnable))
+        return d.fail("display: active cursor or sprite");
+    for (uint32_t i = 0; i < 2; ++i) {
+        d.disp.pipe = i * reg::kPipeStride;
+        if (!(rd(d, reg::kPipeConf) & (1u << 31))) continue;
+        const uint32_t ctl = rd(d, reg::kDspCntr);
+        if ((ctl & (reg::kDspEnable | kFormat | kRotate | reg::kDspTiled)) != (reg::kDspEnable | kXrgb)) continue;
+        if (d.rd(reg::kDspCntr + (1 - i) * reg::kPipeStride) & reg::kDspEnable) continue;
+        const uint32_t src = rd(d, reg::kPipeSrc);
+        if (((src >> 16) & 0x1fff) + 1 != d.width || (src & 0xfff) + 1 != d.height ||
+            (rd(d, reg::kDspStride) & ~63u) != d.pitch) continue;
+        const uint64_t surface = rd(d, reg::kDspSurf) & ~(kPage - 1);
+        if (surface + rd(d, reg::kDspLinOff) != fb) continue;
+        d.hw_status = snb_status;
+        return true;
+    }
+    return d.fail("display: no matching Sandy Bridge plane");
+}
 
 bool display_init(Device& d) {
     if (!d.hsw()) return d.fail("display: needs a Haswell display engine");
