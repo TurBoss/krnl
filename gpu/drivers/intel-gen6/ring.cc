@@ -141,8 +141,9 @@ bool make_space(Engine& e, uint32_t bytes) {
 void engines_stop(Device& d) {
     static constexpr uint32_t kEngines[][2] = {{reg::kRcsBase, reg::kResetRender}, {reg::kBcsBase, reg::kResetBlt}};
     for (const auto& [base, reset] : kEngines) {
-        if (!(d.rd(base + reg::kRingCtl) & reg::kRingValid)) continue;
-        if ((d.rd(base + reg::kRingHead) ^ d.rd(base + reg::kRingTail)) & reg::kHeadAddr) {
+        // Shaders may still run when the ring is empty or disabled.
+        d.wr(base + reg::kMiMode, intel::masked_en(reg::kStopRing));
+        if (!d.wait(base + reg::kMiMode, reg::kModeIdle, reg::kModeIdle, 5000)) {
             d.wr(reg::kGdrst, reset);
             d.log("ring: reset of a busy engine ", base, " done ", d.wait(reg::kGdrst, reset, 0, 5000));
         }
