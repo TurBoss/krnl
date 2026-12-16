@@ -158,6 +158,22 @@ private:
     Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
     Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
     Vec<uint32_t> inv_, outv_;
+    // VP attributes and FP varyings load where used, once per block (Mesa nv50 interpolates at the use as well)
+    struct InLoad {
+        Insn bits = 0;     // ld a[] or interp
+        bool persp = false; // interp times w_
+        uint8_t flip = 0;   // y origin transform with c0[flip] / c0[flip + 4]
+    };
+    Vec<InLoad> inld_;
+    Vec<uint32_t> incache_list_; // input components with a vreg in inv_ for the current block
+    Vec<uint8_t> in_nested_;      // per input: read inside control flow, loaded at the entry (quad lanes outside a
+                                  // branch still need texture coordinates there)
+    // Inputs read inside control flow load once at the entry for the whole program
+    void pin_inputs() {
+        for (uint32_t k = 0; k < inld_.size(); ++k)
+            if (inld_[k].bits && in_nested_[k / 4]) input_vreg(k), inld_[k].bits = 0;
+        incache_list_.clear();
+    }
     Vec<uint8_t> in_read_, out_wr_, out_init_;
     Vec<uint8_t> out_direct_; // VP outputs never read back: stored to o[] where written
     Vec<uint8_t> join_;      // per IF instruction: reconvergence with joinat / join
@@ -259,12 +275,37 @@ private:
     }
     // Immediate in a register: the block's earlier copy if any (CSE). Labels, branches, joins and quadon / quadpop
     // end the block: lanes reaching code from elsewhere did not run the copy
-    Val imm_reg(uint32_t bits) {
+    void block_scan() {
         for (; imm_scan_ < L_.code.size(); ++imm_scan_) {
             const LInst& in = L_.code[imm_scan_];
             const uint32_t l = lo(in.bits), h = hi(in.bits);
-            if (in.kind != Kind::kNormal || (l & 3) == 3 || ((l & 3) == 1 && (h & 3) == 2)) imm_cache_.clear();
+            if (in.kind != Kind::kNormal || (l & 3) == 3 || ((l & 3) == 1 && (h & 3) == 2)) {
+                imm_cache_.clear();
+                for (const uint32_t k : incache_list_) inv_[k] = kNoV;
+                incache_list_.clear();
+            }
         }
+    }
+    // Input component k (input * 4 + c): its load of this block
+    uint32_t input_vreg(uint32_t k) {
+        block_scan();
+        if (inv_[k] != kNoV) return inv_[k];
+        const InLoad& d = inld_[k];
+        uint32_t v = vnew();
+        emit(d.bits, vr(v), d.persp ? vr(w_) : kZ);
+        if (d.flip) {
+            const uint32_t kk = vnew(), y = vnew();
+            emit(ld_c(0, 0, (d.flip + 4u) >> 2), vr(kk));
+            emit(fmad(0, 0, C(0, static_cast<uint8_t>(d.flip >> 2)), R(0), false, false), vr(y), vr(v), kZ, vr(kk));
+            v = y;
+        }
+        inv_[k] = v;
+        incache_list_.push(k);
+        imm_scan_ = L_.code.size();
+        return v;
+    }
+    Val imm_reg(uint32_t bits) {
+        block_scan();
         for (const ImmReg& e : imm_cache_)
             if (e.bits == bits) return vr(e.v);
         const uint32_t t = vnew();
@@ -424,6 +465,7 @@ private:
             break;
         case File::kInput:
             if (gp_ && m_.inputs[x.index].sem != Sem::kPrimitiveId) v = gp_input(x, c);
+            else if (inld_[x.index * 4 + c].bits) v = vr(input_vreg(x.index * 4 + c));
             else if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
             break;
         case File::kOutput: v = vr(outv_[x.index * 4 + c]); break;
@@ -709,13 +751,24 @@ private:
 bool Isel::prepass() {
     if (!tv_.resize(m_.temps * 4ull) || !tcanon_.resize(m_.temps * 4ull) || !tarr_.resize(m_.temps) ||
         !abase_.resize(m_.arrays.size()) || !acomp_.resize(m_.arrays.size()) || !ashift_.resize(m_.arrays.size()) ||
-        !inv_.resize(m_.inputs.size() * 4) || !outv_.resize(m_.outputs.size() * 4) ||
+        !inv_.resize(m_.inputs.size() * 4) || !inld_.resize(m_.inputs.size() * 4) || !in_nested_.resize(m_.inputs.size()) || !outv_.resize(m_.outputs.size() * 4) ||
         !in_read_.resize(m_.inputs.size()) || !out_wr_.resize(m_.outputs.size()) || !out_init_.resize(m_.outputs.size()) ||
         !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()) ||
         !in_slot_.resize(m_.inputs.size()))
         return fail("out of memory");
     for (uint32_t& v : tv_) v = kNoV;
     for (uint32_t& v : tcanon_) v = kNoV;
+    {
+        for (uint8_t& x : in_nested_) x = 0;
+        int depth = 0;
+        for (const Inst& in : m_.code) {
+            if (in.op == Op::kEndIf || in.op == Op::kEndLoop) --depth;
+            const uint32_t ns = op_info(in.op).srcs;
+            for (uint32_t k = 0; k < ns && k < 3 && depth > 0; ++k)
+                if (in.src[k].file == File::kInput) in_nested_[in.src[k].index] = 1;
+            if (in.op == Op::kIf || in.op == Op::kLoop) ++depth;
+        }
+    }
     for (int32_t& a : tarr_) a = -1;
     for (uint32_t& v : inv_) v = kNoV;
     for (uint32_t& v : outv_) v = vnew();
@@ -986,10 +1039,7 @@ void Isel::entry() {
             if (!loc_mask[l]) continue;
             const uint32_t i = loc_input[l];
             for (uint8_t c = 0; c < 4; ++c)
-                if (loc_mask[l] & (1u << c)) {
-                    const uint32_t v = inv_[i * 4 + c] = vnew();
-                    emit(ld_a(0, slot++), vr(v));
-                }
+                if (loc_mask[l] & (1u << c)) inld_[i * 4 + c].bits = ld_a(0, slot++);
         }
         const Sem sys[2] = {Sem::kVertexId, Sem::kInstanceId};
         for (const Sem sem : sys)
@@ -1001,6 +1051,7 @@ void Isel::entry() {
                     else p_.instance_id = true, p_.builtin_en |= 0x10;
                     break;
                 }
+        pin_inputs();
         if (!p_.attr_en[0] && !p_.attr_en[1] && !p_.builtin_en) p_.attr_en[0] = 0xf; // hw needs one enabled input
         if (slot > 0x80) fail("vertex inputs exceed the a[] space");
         return;
@@ -1094,19 +1145,13 @@ void Isel::entry() {
             g80::Interp mode = kPerspective;
             if (pos || io.interp == Interp::kNoPerspective || io.sem == Sem::kPointCoord) mode = kLinear;
             if (!pos && is_flat(io)) mode = kFlat;
-            const uint32_t v = inv_[i * 4 + c] = vnew();
-            emit(interp(0, s * 4, mode, io.centroid), vr(v), mode == kPerspective ? vr(w_) : kZ);
+            InLoad& d = inld_[i * 4 + c];
+            d.bits = interp(0, s * 4, mode, io.centroid), d.persp = mode == kPerspective;
             // y origin transform from the driver constants c0[0x10] / c0[0x18]
-            if (c == 1 && (pos || io.sem == Sem::kPointCoord)) {
-                const uint32_t off = pos ? 0x10 : 0x18;
-                const uint32_t kk = vnew(), y = vnew();
-                emit(ld_c(0, 0, (off + 4) >> 2), vr(kk));
-                emit(fmad(0, 0, C(0, static_cast<uint8_t>(off >> 2)), R(0), false, false), vr(y), vr(v), kZ, vr(kk));
-                inv_[i * 4 + c] = y;
-                p_.cbuf_mask |= 1;
-            }
+            if (c == 1 && (pos || io.sem == Sem::kPointCoord)) d.flip = pos ? 0x10 : 0x18, p_.cbuf_mask |= 1;
         }
     }
+    pin_inputs();
 }
 
 // VP / GP results to o[]
