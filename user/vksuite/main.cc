@@ -3493,6 +3493,67 @@ void test_compute_packed_formats() {
     free_cs(c);
 }
 
+void test_compute_gather() {
+    g_test = "compute-gather";
+    if (!g_compute || !C.features.shaderStorageImageExtendedFormats) return;
+    constexpr uint32_t kOut = 10;
+    const VkDescriptorType t[5] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    CsPipe c = make_cs(kSpv_gather_comp, sizeof(kSpv_gather_comp), t, 5, 4);
+    Buf b = make_buffer(W * H * kOut * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    memset(b.map, 0xee, b.size);
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler samp = VK_NULL_HANDLE;
+    vkCreateSampler(C.dev, &sci, nullptr, &samp);
+    Img img[2];
+    begin();
+    for (uint32_t k = 0; k < 2; ++k) {
+        img[k] = make_image(k ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R32G32_UINT, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        barrier(img[k], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        const VkDescriptorImageInfo ii{samp, img[k].view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = c.set, w.dstBinding = k, w.descriptorCount = 1, w.descriptorType = t[0], w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+        cs_image(c, 3 + k, img[k].view);
+    }
+    cs_buffer(c, 2, t[2], b, 0, VK_WHOLE_SIZE);
+    bind_cs(c);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pass);
+        vkCmdDispatch(C.cmd, W / 4, H / 4, 1);
+        cs_memory_barrier();
+    }
+    submit();
+    const char* const what[kOut] = {"uint r", "uint g", "uint b", "uint a", "uint fetch", "float r", "float g", "float b", "float a", "float fetch"};
+    for (uint32_t k = 0; k < kOut; ++k) {
+        uint32_t bad = W * H;
+        for (uint32_t i = W * H; i-- > 0;) {
+            const auto texel = [&](uint32_t dx, uint32_t dy, uint32_t ch) {
+                const uint32_t x = i % W + dx < W ? i % W + dx : W - 1, y = i / W + dy < H ? i / W + dy : H - 1;
+                if (k < 5) return ch == 0 ? x + 16 * y : ch == 1 ? 0x80000000u + x * y : ch - 2;
+                const float f = ch == 0 ? static_cast<float>(x + 16 * y) : ch == 1 ? -static_cast<float>(x * y) : static_cast<float>(ch - 2);
+                uint32_t u;
+                memcpy(&u, &f, 4);
+                return ch == 1 && !(x * y) ? 0u : u; // -int(0) converts to +0
+            };
+            const uint32_t ch = k % 5;
+            const uint32_t gathered[4] = {texel(0, 1, ch), texel(1, 1, ch), texel(1, 0, ch), texel(0, 0, ch)};
+            const uint32_t fetched[4] = {texel(0, 0, 0), texel(0, 0, 1), texel(0, 0, 2), texel(0, 0, 3)};
+            if (memcmp(b.map + (i * kOut + k) * 16, ch == 4 ? fetched : gathered, 16)) bad = i;
+        }
+        uint32_t got[4] = {};
+        if (bad < W * H) memcpy(got, b.map + (bad * kOut + k) * 16, 16);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: first wrong invocation %u, %08x %08x %08x %08x", what[k], bad, got[0], got[1], got[2], got[3]);
+        check(bad == W * H, msg);
+    }
+    vkDestroySampler(C.dev, samp, nullptr);
+    for (Img& i : img) free_image(i);
+    free_buffer(b);
+    free_cs(c);
+}
+
 void test_compute_scratch() {
     g_test = "compute-scratch";
     if (!g_compute) return;
@@ -3807,6 +3868,7 @@ extern "C" int main() { // krnl libc entry
         test_compute_exchange();
         test_compute_formats();
         test_compute_packed_formats();
+        test_compute_gather();
         test_compute_scratch();
         test_compute_graphics();
         shutdown();

@@ -355,12 +355,15 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"r30", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r[30])), 8, hal::RegRole::kGp},
     {"r31", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r[31])), 8, hal::RegRole::kGp},
     {"ctr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, ctr)), 8, hal::RegRole::kGp},
-    {"cr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, cr)), 8, hal::RegRole::kStatus},
-    {"xer", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, xer)), 8, hal::RegRole::kStatus},
-    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, srr1)), 8, hal::RegRole::kStatus},
+    {"cr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, cr)), 8, hal::RegRole::kStatus, 0xFFFFFFFF},
+    {"xer", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, xer)), 8, hal::RegRole::kStatus, 0xFFFFFFFF},
+    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, srr1)), 8, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -505,6 +508,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .ctx_set_tls = ctx_set_tls,
         .ctx_get_tls = ctx_get_tls,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

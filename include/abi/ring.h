@@ -96,6 +96,7 @@ enum class OpCode : uint8_t {
     kThreadExit  = 55, // ends the calling thread, not for the first one; *(uint32_t*)addr = 0 and kFutexWake there (0 = none).
                        // kExit, faults and fatal signals end the whole process
     kGetId       = 56, // op_flags = 0: id of the process, 1: of the calling thread -> id
+    kDebug       = 57, // op_flags = DebugOp: controls another process, see docs/debugging.md
 };
 
 // kServe op_flags.
@@ -259,6 +260,58 @@ enum Signal : uint32_t {
     kSigTerm = 15,
     kSigCont = 18,
     kSigTstp = 20,
+};
+
+// kDebug op_flags. handle = id of the process, or of one of its threads; attaching needs kCapSuper, or the process
+// is a child with no rights beyond those of the caller. All else needs the attachment. docs/debugging.md
+enum class DebugOp : uint32_t {
+    kAttach = 1, // becomes the debugger and stops the process -> 0
+    kDetach = 2, // resumes it without a debugger, an event is dropped -> 0
+    kStop   = 3, // stops all threads -> 0; kWait tells when they are
+    kCont   = 4, // resumes the thread `handle`, all with len = kDebugAll -> 0; kErrBusy: kWait has an event to report
+    kWait   = 5, // addr = DebugEvent*, aux[0] = ms (0 = no limit), len = kDebugNoWait; handle 0 = any debugged process
+                 // -> 0 with the process stopped, kErrAgain: call again, kErrTimedOut, kErrNoEnt: no such process
+    kInfo   = 6, // addr = DebugInfo*, aux[0] = DebugThread*, aux[1] = entries there -> threads of the process
+    kRegs   = 7, // addr = DebugReg*, len = entries there -> registers of the stopped thread `handle`
+    kSetReg = 8, // len = index of the register, offset = value; bits with effect on privileges stay -> 0
+    kRead   = 9, // offset = address in the process, addr = buffer, len = bytes -> bytes copied, up to the first hole
+    kWrite  = 10, // the reverse, also to read-only pages; not to shared memory -> bytes copied
+};
+
+inline constexpr uint32_t kDebugAll    = 1u; // kCont
+inline constexpr uint32_t kDebugNoWait = 1u; // kWait
+
+enum DebugEventKind : uint32_t {
+    kDebugStopped = 1, // after kAttach or kStop
+    kDebugFault   = 2, // the thread did something it would be ended for; code = cause, of the architecture
+    kDebugExit    = 3, // the process has ended and is no longer debugged; code = exit code
+    kDebugFork    = 4, // a new child of a debugged process, also debugged, before its first instruction; code = parent
+    kDebugExec    = 5, // the process runs another program, before its first instruction
+};
+
+struct DebugEvent {
+    uint32_t pid, tid, kind, code;
+    uint64_t pc, addr; // addr: of the access that failed
+};
+
+struct DebugInfo {
+    uint32_t pid, parent, caps, threads;
+    uint64_t code_lo, code_hi; // executable part of the program
+    char name[16];
+};
+
+struct DebugThread {
+    uint32_t tid;
+    char state; // as in /proc/<pid>/status; B: also while stopped, in a system call that waits
+    uint8_t pad[3];
+};
+
+enum DebugRegRole : uint32_t { kDebugRegGeneral, kDebugRegPc, kDebugRegSp, kDebugRegFp, kDebugRegRa, kDebugRegStatus };
+
+struct DebugReg {
+    char name[8];
+    uint32_t role, pad;
+    uint64_t value;
 };
 
 inline constexpr uint64_t kSigDfl = 0;

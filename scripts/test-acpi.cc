@@ -199,6 +199,21 @@ static void test_idle() {
     with(vm, Use::kAuto, [&](x86::IdleStates& s) { CHECK(states(s) == "HLT "); });
 }
 
+static bool answers_osi(Aml& a, const char* system) {
+    Ptr name = a.make(Type::kStr);
+    name->bytes.append(reinterpret_cast<const uint8_t*>(system), strlen(system));
+    const Ptr r = a.eval(a.find("\\_OSI"), &name, 1);
+    return a.to_int(r) != 0;
+}
+
+static void test_osi() {
+    for (const bool mac : {false, true}) {
+        Aml a(m);
+        CHECK(a.init(mac));
+        CHECK(answers_osi(a, "Darwin") == mac && answers_osi(a, "Windows 2009") != mac && !answers_osi(a, "Darwi") && !answers_osi(a, "Linux"));
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::ifstream f(argv[1], std::ios::binary);
@@ -209,6 +224,7 @@ int main(int argc, char** argv) {
         test_events(a);
         test_devices(a);
     }
+    test_osi();
     test_idle();
     printf("%s test-acpi: %d failed\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;

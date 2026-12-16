@@ -10,6 +10,7 @@
 #include "../../common/ieee1275.h"
 
 extern "C" {
+extern uint8_t _kernel_end[];
 extern char _trap_stack_top[];
 
 void hal_vec_dsi();
@@ -423,10 +424,13 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"ctr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, ctr)), 4, hal::RegRole::kGp},
     {"cr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, cr)), 4, hal::RegRole::kStatus},
     {"xer", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, xer)), 4, hal::RegRole::kStatus},
-    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, srr1)), 4, hal::RegRole::kStatus},
+    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, srr1)), 4, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -609,8 +613,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
 
     // Below are the vectors and the kernel, above is the page table.
     g_mem_regions[0] = hal::MemRegion{
-        .base = 0x01800000ULL,
-        .size = reinterpret_cast<uint32_t>(g_htab) - 0x01800000u,
+        .base = reinterpret_cast<uintptr_t>(_kernel_end),
+        .size = reinterpret_cast<uintptr_t>(g_htab) - reinterpret_cast<uintptr_t>(_kernel_end),
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
@@ -642,6 +646,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

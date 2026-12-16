@@ -250,6 +250,7 @@ const char* Isel::prologue() {
         const bool flat = io.interp == S::Interp::kFlat || io.sem == S::Sem::kPrimitiveId || (o.flatshade && io.sem == S::Sem::kColor);
         attr_at[i] = static_cast<uint32_t>(p.fs_inputs.size());
         p.fs_inputs.push({io.sem, io.index, flat});
+        p.prim_id |= io.sem == S::Sem::kPrimitiveId;
         if (!flat)
             mode[i] = io.interp == S::Interp::kNoPerspective ? (io.centroid ? kNonPerspCentroid : kNonPerspPixel)
                                                              : (io.centroid ? kPerspCentroid : kPerspPixel);
@@ -342,7 +343,9 @@ const char* Isel::prologue() {
             const Opnd a0 = Opnd{scalar(grf(at, Type::kF, b + 12)), kNoV};
             const Opnd r = vtmp(Type::kF);
             if (fi.flat) {
-                emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
+                const uint32_t shift = io.sem == S::Sem::kPrimitiveId ? o.prim_id_shift : 0;
+                if (shift) emit(Op::kShr, typed(r, Type::kUD), typed(a0, Type::kUD), imm(shift, Type::kUD));
+                else emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
             } else if (g.has(Op::kPln)) {
                 emit(Op::kPln, r, Opnd{scalar(grf(at, Type::kF, b)), kNoV}, phys(bary_reg[mode[i]], Type::kF));
             } else {
@@ -594,7 +597,10 @@ void Isel::tex(const S::Inst& x) {
         if (from >= 4 && g.verx10 < 70 && (gather || int_texture(x.unit))) return fail("gather of other than the first channel of float textures");
     }
     SamplerMsg sm;
-    sm.bti = static_cast<uint8_t>(kBtTex + x.unit), sm.sampler = x.unit;
+    const bool gather_bt = tg4 && g.verx10 == 75;
+    if (gather_bt) p.gather_mask |= 1u << x.unit;
+    if (gather_bt && !sh.shadow && (o.tex_swizzle[x.unit] >> (12 + gather) & 1)) swz = kOnes;
+    sm.bti = static_cast<uint8_t>((gather_bt ? kBtGather : kBtTex) + x.unit), sm.sampler = x.unit;
     const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
                       x.target == S::TexTarget::kShadowCube || x.target == S::TexTarget::kShadowCubeArray;
     const bool rect = (x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs;
