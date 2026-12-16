@@ -104,12 +104,12 @@ void vao_release() {
     g.vao_default = nullptr, g.bound_vao = 0u;
 }
 
-// Frees deleted buffers that no array state and no texture uses any more
+// Frees deleted buffers that no array state, texture or feedback object uses any more
 void sweep_buffers() {
     GlContext& g = ctx();
     if (!g.deleted_bufs) return;
     g.buffers.each([&](uint32_t id, const GlBuffer& b) {
-        if (b.deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
+        if (b.deleted && !buffer_in_vao(id) && !buffer_in_texture(id) && !xfb_uses_buffer(id)) buffer_free(id), --g.deleted_bufs;
     });
 }
 

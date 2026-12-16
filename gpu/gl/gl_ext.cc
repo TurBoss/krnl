@@ -114,6 +114,8 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_storage", kGlsl},
     {"GL_ARB_texture_swizzle", kGlsl},
     {"GL_ARB_texture_view", kTexView},
+    {"GL_ARB_transform_feedback2", kXfb},
+    {"GL_ARB_transform_feedback_instanced", kXfb},
     {"GL_ARB_uniform_buffer_object", kGlsl},
     {"GL_ARB_vertex_attrib_binding", kGlsl},
     {"GL_ARB_vertex_program", kGlsl, true},

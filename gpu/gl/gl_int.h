@@ -153,14 +153,33 @@ struct GlXfbBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
 };
-struct GlXfb {
-    bool     active;
+// Transform feedback object (GL_ARB_transform_feedback2), the bound one's state lives in GlXfb
+struct GlXfbObject {
+    bool     allocated, created;
+    bool     active, paused, ended; // ended: after a glEndTransformFeedback
+    bool     started; // a draw with a geometry shader recorded since glBeginTransformFeedback
     GLenum   mode;
-    uint32_t bound; // GL_TRANSFORM_FEEDBACK_BUFFER
+    GLuint   prog[3]; // programs it records with, referenced while active
     GlXfbBinding bind[abi::kPipeMaxStreamBuffers];
-    uint64_t verts; // recorded since glBeginTransformFeedback; nonzero after any draw with a geometry shader
-    uint64_t generated, written; // primitives so far
+    uint64_t verts;   // recorded since glBeginTransformFeedback without a geometry shader
+    uint64_t range_at; // vertices ahead of the ranges that draws with one append to
+    bool recording() const { return active && !paused; }
+};
+// Primitives that draws with a geometry shader recorded: counted by server query kCountQuery + index on behalf of a
+// feedback object and the query active meanwhile
+struct GlXfbCount {
+    bool     allocated, ready, used; // used: the server has its query
+    uint32_t object, query;          // object: name + 1; 0 for none or gone
+    uint64_t value;
+};
+constexpr uint32_t kCountQuery = 0x40000000u; // above the query names
+struct GlXfb : GlXfbObject {
+    uint32_t object; // its name
+    uint32_t bound;  // GL_TRANSFORM_FEEDBACK_BUFFER
+    uint64_t generated, written; // primitives so far, without those of GlXfbCount
     uint32_t query[2];           // active queries of these counts
+    uint32_t count;              // index + 1 of the open GlXfbCount
+    uint32_t appends;            // name + 1 of the object the pipe can append to
 };
 
 // Uniform buffer binding points (gl_ubo.cc)
@@ -785,6 +804,9 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
     uint32_t  draw_param[3]; // DrawParam of it, as vertex shaders read them (ARB_shader_draw_parameters)
     DynArray<GlPipeline> pipelines;
+    DynArray<GlXfbObject> xfb_objects;
+    GlXfbObject          xfb_default; // object 0 while another one is bound
+    DynArray<GlXfbCount> xfb_counts;
     uint32_t          bound_pipeline;
     DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
@@ -1016,8 +1038,16 @@ bool buffer_in_texture(uint32_t id);
 // GL_INVALID_OPERATION for primitives that the geometry shader or the active recording does not take
 bool xfb_mode_ok(GLenum mode);
 size_t xfb_room(const GlXfbBinding& b); // bytes of the buffer range
-// Around a draw with a geometry shader: gpu-srv counts its primitives for the active queries
+// Around a draw with a geometry shader: gpu-srv counts its primitives for the active queries and feedback objects
 void prim_queries(bool on);
+bool xfb_query_result(uint32_t id, bool wait, uint64_t& v); // adds the counts of query id, false while one is pending
+void xfb_query_drop(uint32_t id);
+inline void xfb_count_close() { ctx().xfb.count = 0u; } // the next draw with a geometry shader starts another
+GlXfbObject* xfb_object(GLuint name); // object of a name, 0 for the default one; nullptr with an error for others
+uint64_t xfb_verts(const GlXfbObject& o, uint32_t name); // vertices recorded, waits for those of geometry shaders
+bool xfb_uses_buffer(uint32_t id);     // by an object other than the bound one
+bool xfb_uses_program(GLuint prog);    // by an active object
+void xfb_release();
 bool gs_ok();     // geometry shaders, adjacency primitives and layered framebuffers
 bool gs_active(); // the program in use has a geometry shader
 constexpr GLenum kNoDrawClass = 0xffffffffu;
@@ -1026,7 +1056,8 @@ void xfb_buffer_deleted(uint32_t id);
 bool xfb_indexed(GLenum target, GLuint index, GLint64& v);
 uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
 uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
-uint32_t glsl_capture_buffers(); // bit per buffer the program in use records to, 0 without captured varyings
+uint32_t glsl_capture_buffers();
+void glsl_programs_used(GLuint (&prog)[3]); // names in use: the program, or those of the pipeline's stages // bit per buffer the program in use records to, 0 without captured varyings
 void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
 
 bool ubo_ok();

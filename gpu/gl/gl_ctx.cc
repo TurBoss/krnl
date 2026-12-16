@@ -1347,7 +1347,7 @@ void glDestroyContext() {
     g.buffers.release();
     g.buf_names.release();
     g.queries.release();
-    g.syncs.release(), g.pipelines.release();
+    g.syncs.release(), g.pipelines.release(), xfb_release();
     for (size_t i = 0; i < g.attrib_stack.count; ++i)
         for (DynArray<float>& pm : g.attrib_stack[i].pixel_maps) pm.release();
     g.attrib_stack.release();
@@ -2716,6 +2716,10 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.bound_pack_buf);
     } else if (pname == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING && xfb_ok()) {
         params[0] = static_cast<GLint>(g.xfb.bound);
+    } else if (pname == GL_TRANSFORM_FEEDBACK_BINDING && xfb_ok()) {
+        params[0] = static_cast<GLint>(g.xfb.object);
+    } else if ((pname == GL_TRANSFORM_FEEDBACK_BUFFER_ACTIVE || pname == GL_TRANSFORM_FEEDBACK_BUFFER_PAUSED) && xfb_ok()) {
+        params[0] = pname == GL_TRANSFORM_FEEDBACK_BUFFER_ACTIVE ? g.xfb.active : g.xfb.paused;
     } else if (pname == GL_PIXEL_UNPACK_BUFFER_BINDING) {
         params[0] = static_cast<GLint>(g.bound_unpack_buf);
     } else if (pname == GL_COPY_READ_BUFFER || pname == GL_COPY_WRITE_BUFFER) {
@@ -5278,7 +5282,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             for (GlVertexAttrib& a : g.attribs)
                 if (a.bind.buf == id) a.bind.buf = 0u, a.bind.off = 0u, a.ptr = nullptr;
             if (bp->mapped) buffer_unmap(id, *bp);
-            if (buffer_in_vao(id) || buffer_in_texture(id)) bp->deleted = true, ++g.deleted_bufs;
+            if (buffer_in_vao(id) || buffer_in_texture(id) || xfb_uses_buffer(id)) bp->deleted = true, ++g.deleted_bufs;
             else buffer_free(id);
         }
     }
@@ -6029,7 +6033,7 @@ static void end_query(GlQuery& q) {
     flush_tris();
     uint32_t& id = *query_slot(q.target);
     q.active = false;
-    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result, q.pending = q.gpu_part;
+    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result, q.pending = q.gpu_part, xfb_count_close();
     else q.pending = q.on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
     id = 0u;
 }
@@ -6060,6 +6064,7 @@ void glDeleteQueries(GLsizei n, const GLuint* ids) {
         if (!q || !q->allocated) continue;
         if (q->active) end_query(*q); // the name becomes unused at once
         if (q->on_server) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, ids[i]);
+        xfb_query_drop(ids[i]);
         *q = GlQuery{};
     }
 }
@@ -6088,6 +6093,7 @@ void glBeginQuery(GLenum target, GLuint id) {
     q.pending = q.gpu_part = false, q.result = 0u, q.target = target;
     *cur = id;
     const uint32_t t = query_target(target);
+    xfb_query_drop(id);
     if (t == kNoQueryTarget) q.result = xfb_count(target); // counted on the CPU, the difference is the result
     else if (query_bits(target)) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, t);
 }
@@ -6125,9 +6131,14 @@ bool query_value(GLuint id, GLenum pname, uint64_t& v) {
     if (pname != GL_QUERY_RESULT && pname != GL_QUERY_RESULT_AVAILABLE) return set_err(GL_INVALID_ENUM), false;
     if (q->pending) {
         uint64_t r = 0u;
-        const QueryPoll p = query_poll(id, pname == GL_QUERY_RESULT, r);
-        if (p == QueryPoll::kReady) q->result = r + (q->gpu_part ? q->result : 0u);
-        q->pending = p == QueryPoll::kPending;
+        const bool wait = pname == GL_QUERY_RESULT;
+        if (q->target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
+            q->pending = !xfb_query_result(id, wait, q->result);
+        } else {
+            const QueryPoll p = query_poll(id, wait, r);
+            if (p == QueryPoll::kReady) q->result = r + (q->gpu_part ? q->result : 0u);
+            q->pending = p == QueryPoll::kPending;
+        }
     }
     const uint64_t n = q->target == GL_ANY_SAMPLES_PASSED ? q->result != 0u : q->result;
     v = pname == GL_QUERY_RESULT ? n : (q->pending ? GL_FALSE : GL_TRUE);
@@ -6863,6 +6874,14 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glValidateProgramPipeline),
         GL_PROC(glGetProgramPipelineInfoLog),
         GL_PROC(glBufferStorage),
+        GL_PROC(glGenTransformFeedbacks),
+        GL_PROC(glDeleteTransformFeedbacks),
+        GL_PROC(glIsTransformFeedback),
+        GL_PROC(glBindTransformFeedback),
+        GL_PROC(glPauseTransformFeedback),
+        GL_PROC(glResumeTransformFeedback),
+        GL_PROC(glDrawTransformFeedback),
+        GL_PROC(glDrawTransformFeedbackInstanced),
         GL_PROC(glBindVertexBuffer),
         GL_PROC(glVertexAttribFormat),
         GL_PROC(glVertexAttribIFormat),

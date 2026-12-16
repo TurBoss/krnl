@@ -2895,6 +2895,22 @@ void glBindSamplers(GLuint first, GLsizei count, const GLuint *samplers);
 void glBindImageTextures(GLuint first, GLsizei count, const GLuint *textures);
 void glBindVertexBuffers(GLuint first, GLsizei count, const GLuint *buffers, const GLintptr *offsets, const GLsizei *strides);
 
+// GL_ARB_transform_feedback2, GL_ARB_transform_feedback_instanced
+#define GL_TRANSFORM_FEEDBACK                  0x8E22
+#define GL_TRANSFORM_FEEDBACK_BUFFER_PAUSED    0x8E23
+#define GL_TRANSFORM_FEEDBACK_PAUSED           0x8E23
+#define GL_TRANSFORM_FEEDBACK_BUFFER_ACTIVE    0x8E24
+#define GL_TRANSFORM_FEEDBACK_ACTIVE           0x8E24
+#define GL_TRANSFORM_FEEDBACK_BINDING          0x8E25
+void glGenTransformFeedbacks(GLsizei n, GLuint *ids);
+void glDeleteTransformFeedbacks(GLsizei n, const GLuint *ids);
+GLboolean glIsTransformFeedback(GLuint id);
+void glBindTransformFeedback(GLenum target, GLuint id);
+void glPauseTransformFeedback(void);
+void glResumeTransformFeedback(void);
+void glDrawTransformFeedback(GLenum mode, GLuint id);
+void glDrawTransformFeedbackInstanced(GLenum mode, GLuint id, GLsizei instances);
+
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 

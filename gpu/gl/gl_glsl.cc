@@ -2762,20 +2762,27 @@ void push_stream_out(const sl::Program& prg, const uint32_t* bufs, uint32_t nb, 
 // recording after the last vertex
 bool record_begin_gs() {
     GlXfb& x = ctx().xfb;
-    prim_queries(true);
-    if (!x.active) return false;
     const sl::Program& prg = S()->cur->prg;
     const uint32_t used = glsl_capture_buffers();
+    const bool append = x.started && x.appends == x.object + 1u;
+    // Appends within the ranges of the first draw; after recording for another object in new ones behind what it has
+    if (x.recording() && !append) x.range_at = x.started ? xfb_verts(x, x.object) : 0u;
+    const uint64_t done = x.range_at;
+    prim_queries(true);
+    if (!x.recording()) return false;
+    for (uint32_t i = 0; i < sl::kMaxCaptureBuffers; ++i)
+        if ((used >> i & 1u) && done && (done + 1u) * prg.capture_stride[i] > xfb_room(x.bind[i])) return false;
     uint32_t bufs[abi::kPipeMaxStreamBuffers * 4], nb = 0;
     for (uint32_t i = 0; i < sl::kMaxCaptureBuffers; ++i) {
         if (!(used >> i & 1u)) continue;
         const uint32_t h = mirror(x.bind[i].buf, x.bind[i].off, xfb_room(x.bind[i]));
         if (!h) return set_err(GL_OUT_OF_MEMORY), false;
-        const uint32_t b[4] = {h, static_cast<uint32_t>(x.bind[i].off), static_cast<uint32_t>(xfb_room(x.bind[i])), prg.capture_stride[i]};
+        const uint32_t skip = static_cast<uint32_t>(done * prg.capture_stride[i]);
+        const uint32_t b[4] = {h, static_cast<uint32_t>(x.bind[i].off) + skip, static_cast<uint32_t>(xfb_room(x.bind[i])) - skip, prg.capture_stride[i]};
         __builtin_memcpy(bufs + nb++ * 4u, b, sizeof(b));
     }
-    push_stream_out(prg, bufs, nb, x.verts != 0u);
-    x.verts = 1u; // started
+    push_stream_out(prg, bufs, nb, append);
+    x.started = true, x.appends = x.object + 1u;
     return true;
 }
 
@@ -2789,7 +2796,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
     if (gs_active()) return record_begin_gs();
     const uint64_t np = uint64_t{st->prims ? st->prims : prim_count(prim, n)} * st->instances;
     x.generated += np;
-    if (!x.active || !np) return false;
+    if (!x.recording() || !np) return false;
     const sl::Program& prg = st->cur->prg;
     const uint32_t vpp = x.mode == GL_POINTS ? 1u : x.mode == GL_LINES ? 2u : 3u, used = glsl_capture_buffers();
     uint64_t room = ~uint64_t{0}; // vertices every buffer holds
@@ -2810,7 +2817,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
         *d++ = static_cast<uint32_t>(wr * vpp * stride), *d++ = stride;
     }
     push_stream_out(prg, bufs, static_cast<uint32_t>(d - bufs) / 4u, false);
-    x.verts += wr * vpp, x.written += wr;
+    x.verts += wr * vpp, x.written += wr, x.appends = 0u;
     return true;
 }
 
@@ -2826,7 +2833,7 @@ void record_end(bool recorded) {
 // Recorded quads and polygons that are outlined, drawn as points or numbered
 bool record_split(GLenum mode) {
     const GlContext& g = ctx();
-    return g.xfb.active && mode >= GL_QUADS && S()->cap_pass == CapPass::kBoth &&
+    return g.xfb.recording() && mode >= GL_QUADS && S()->cap_pass == CapPass::kBoth &&
            (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL || numbers_prims());
 }
 
@@ -4494,7 +4501,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     const bool native = native_prim(mode, prim);
     // Captured primitives are counted and placed one by one, so restart indices are resolved here, also next to
     // line loops of a single vertex, which are no primitive
-    bool lists = restart && g.xfb.active && !gs_active() && st->cap_pass != CapPass::kDraw;
+    bool lists = restart && g.xfb.recording() && !gs_active() && st->cap_pass != CapPass::kDraw;
     if (restart && mode == GL_LINE_LOOP) segments([&](uint32_t, uint32_t k) { lists |= k == 1; });
     if (lists || !native) {
         Vec<uint32_t> seq, all;
@@ -4748,7 +4755,7 @@ void glsl_imm_end() {
     emit_program_state(*p); // draws the joined primitives first when the state differs
     auto& jn = st->joined;
     constexpr uint32_t kMaxJoinedBytes = 256u << 10;
-    const bool join = g.imm_pending && !g.xfb.active && list && !edges && jn.prog == p && jn.prim == prim && jn.native == native &&
+    const bool join = g.imm_pending && !g.xfb.recording() && list && !edges && jn.prog == p && jn.prim == prim && jn.native == native &&
                       jn.nlocs == st->imm_nlocs && !__builtin_memcmp(jn.locs, st->imm_locs, jn.nlocs) &&
                       (jn.n + used) * stride <= kMaxJoinedBytes;
     if (!join) glsl_imm_flush();
@@ -5640,6 +5647,12 @@ const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind, bool* l
     return p ? &p->prg : nullptr;
 }
 
+void glsl_programs_used(GLuint (&prog)[3]) {
+    prog[0] = prog[1] = prog[2] = 0u;
+    if (S()->cur_name) prog[0] = S()->cur_name;
+    else pipeline_stages(prog);
+}
+
 uint32_t glsl_capture_buffers() {
     if (!glsl_active()) return 0u;
     uint32_t mask = 0;
@@ -6109,11 +6122,6 @@ void glDetachShader(GLuint prog, GLuint shader_name) {
 
 namespace {
 
-// Active transform feedback records with the program
-bool feedback_uses(const ProgObj* p) {
-    const ProgObj* c = ctx().xfb.active ? S()->cur : nullptr;
-    return c && (c == p || c->join_src[0] == p || c->join_src[1] == p || c->join_src[2] == p);
-}
 
 // First byte of a program binary: the stages that are the application's own; 0 alone for a program without shaders
 constexpr uint8_t kBinVs = 1, kBinFs = 2, kBinExec = 4;
@@ -6139,7 +6147,7 @@ void glLinkProgram(GLuint prog) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
-    if (feedback_uses(p)) return set_err(GL_INVALID_OPERATION);
+    if (xfb_uses_program(prog)) return set_err(GL_INVALID_OPERATION);
     link_program(*p);
 }
 
@@ -6153,7 +6161,7 @@ void glUseProgram(GLuint prog) {
         if (!p) return;
         if (!p->linked) return set_err(GL_INVALID_OPERATION);
     }
-    if (ctx().in_begin || ctx().xfb.active) return set_err(GL_INVALID_OPERATION);
+    if (ctx().in_begin || ctx().xfb.recording()) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     flush_cs();
     state_changed(kSgAll);
@@ -6515,7 +6523,7 @@ void glProgramBinary(GLuint prog, GLenum binaryFormat, const GLvoid* binary, GLs
     if (!p) return;
     if (binaryFormat != GL_PROGRAM_BINARY_FORMAT_KRNL) return set_err(GL_INVALID_ENUM);
     if (length < 0) return set_err(GL_INVALID_VALUE);
-    if (feedback_uses(p)) return set_err(GL_INVALID_OPERATION);
+    if (xfb_uses_program(prog)) return set_err(GL_INVALID_OPERATION);
     const bool keep = begin_link(*p);
     const auto* b = static_cast<const uint8_t*>(binary);
     if (b && length == 1 && !b[0] && !ctx().core) return install_empty(*p, keep);

@@ -81,7 +81,7 @@ GLboolean glIsProgramPipeline(GLuint pipeline) {
 void glBindProgramPipeline(GLuint pipeline) {
     if (begin_reject()) return;
     GlContext& g = ctx();
-    if (g.xfb.active || (pipeline && !use(pipeline))) return set_err(GL_INVALID_OPERATION);
+    if (g.xfb.recording() || (pipeline && !use(pipeline))) return set_err(GL_INVALID_OPERATION);
     if (g.bound_pipeline == pipeline) return;
     g.bound_pipeline = pipeline;
     glsl_pipeline_changed();
@@ -95,7 +95,7 @@ void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program) {
     GlPipeline* p = use(pipeline);
     if (!p || (program && !glsl_separable(program))) return;
     const bool bound = g.bound_pipeline == pipeline;
-    if (bound && g.xfb.active) return set_err(GL_INVALID_OPERATION);
+    if (bound && g.xfb.recording()) return set_err(GL_INVALID_OPERATION);
     if (bound) glsl_pipeline_changed();
     const uint32_t has = program ? glsl_stages(program) : 0u;
     for (uint32_t s = 0; s < 3; ++s)
