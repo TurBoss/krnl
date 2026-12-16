@@ -13,7 +13,7 @@ constexpr uint32_t kNone = 0xffffffffu;
 enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kStruct };
 enum class Samp : uint8_t {
     k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow, kCubeShadow,
-    k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow,
+    k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray,
 };
 
 struct Type {
@@ -276,7 +276,7 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
-                   kExtExplicitAttribLoc = 6, kNumExt = 7;
+                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kNumExt = 8;
 
 // Built-in functions
 enum class In : uint8_t {

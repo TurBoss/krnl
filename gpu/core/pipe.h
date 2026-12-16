@@ -92,6 +92,7 @@ struct Sampler {
     uint32_t compare = abi::kPipeNone; // PipeCompare for shadow samplers
     float border[4] = {};
     bool unnormalized = false; // abi::kPipeSamplerUnnormalized
+    bool cube_faces = false;   // abi::kPipeSamplerCubeFaces
 };
 
 struct TexBinding {

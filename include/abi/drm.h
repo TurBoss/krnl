@@ -412,6 +412,8 @@ constexpr uint32_t kPipeFeatDepthFloat   = 1u << 24; // kZ32Float and kZ32FloatS
 constexpr uint32_t kPipeFeatSrgb         = 1u << 25; // sRGB formats filter, blend and render in linear space
 constexpr uint32_t kPipeFeatStreamOut    = 1u << 27; // kPipeSetStreamOut, kPipeRsDiscard
 constexpr uint32_t kPipeFeatTexRgtc      = 1u << 28; // BC4 and BC5, unsigned and signed
+constexpr uint32_t kPipeFeatCubeFaces   = 1u << 18; // kPipeSamplerCubeFaces is followed
+constexpr uint32_t kPipeFeatTexMs       = 1u << 29; // multisampled textures are fetched by sample (k2DMS, k2DMSArray)
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
@@ -479,7 +481,8 @@ enum class PipeLogicOp : uint32_t {
 enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge, kClamp };
 enum class PipeFilter : uint32_t { kNearest, kLinear };
 enum class PipeMipFilter : uint32_t { kNone, kNearest, kLinear };
-enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kBuffer };
+enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kBuffer,
+                                      k2DMS, k2DMSArray }; // multisampled textures, created as k2D and k2DArray
 
 // PipeTexture swizzle selectors
 constexpr uint8_t kPipeSwzR = 0, kPipeSwzG = 1, kPipeSwzB = 2, kPipeSwzA = 3, kPipeSwz0 = 4, kPipeSwz1 = 5;
@@ -543,6 +546,7 @@ constexpr uint32_t kPipeCopyDepth    = 1u << 1;
 constexpr uint32_t kPipeCopyStencil  = 1u << 2;
 // kPipeSetSampler flags: texel-space coordinates, sampling the view's base level
 constexpr uint32_t kPipeSamplerUnnormalized = 1u << 0;
+constexpr uint32_t kPipeSamplerCubeFaces    = 1u << 1; // cube map faces filter by themselves, not across their edges
 
 struct PipeStencil {
     uint32_t func, fail, zfail, zpass, ref, mask, writemask;

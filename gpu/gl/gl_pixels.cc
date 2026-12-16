@@ -18,7 +18,7 @@ uint32_t format_comps(GLenum format) {
         return 1;
     case GL_LUMINANCE_ALPHA: case GL_RG: return 2;
     case GL_RGB: case GL_BGR: return 3;
-    case GL_RGBA: case GL_BGRA: return 4;
+    case GL_RGBA: case GL_BGRA: case GL_ABGR_EXT: return 4;
     default: return 0;
     }
 }
@@ -253,6 +253,7 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     case GL_BGR:  rgba[0] = c[2], rgba[1] = c[1], rgba[2] = c[0]; break;
     case GL_RGBA: for (int i = 0; i < 4; ++i) rgba[i] = c[i]; break;
     case GL_BGRA: rgba[0] = c[2], rgba[1] = c[1], rgba[2] = c[0], rgba[3] = c[3]; break;
+    case GL_ABGR_EXT: for (int i = 0; i < 4; ++i) rgba[i] = c[3 - i]; break;
     default: break;
     }
     const GlContext& g = ctx();
@@ -360,6 +361,9 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
         case GL_RGB:  c[0] = x[0], c[1] = x[1], c[2] = x[2], n = 3; break;
         case GL_BGR:  c[0] = x[2], c[1] = x[1], c[2] = x[0], n = 3; break;
         case GL_BGRA: c[0] = x[2], c[1] = x[1], c[2] = x[0], c[3] = x[3], n = 4; break;
+        case GL_ABGR_EXT: for (int i = 0; i < 4; ++i) c[i] = x[3 - i];
+                      n = 4;
+                      break;
         default:      for (int i = 0; i < 4; ++i) c[i] = x[i];
                       n = 4;
                       break;

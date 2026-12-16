@@ -68,7 +68,8 @@ TexInfo tex_info(TexTarget t) {
     case TexTarget::k3D: return {3, false, false, false, TexHwDim::k3d};
     case TexTarget::kCube: return {3, false, true, false, TexHwDim::kCube};
     case TexTarget::k1DArray: return {1, true, false, false, TexHwDim::k1dArray};
-    case TexTarget::k2DArray: return {2, true, false, false, TexHwDim::k2dArray};
+    case TexTarget::k2DMS: return {2, false, false, false, TexHwDim::k2d};
+    case TexTarget::k2DArray: case TexTarget::k2DMSArray: return {2, true, false, false, TexHwDim::k2dArray};
     case TexTarget::kCubeArray: return {3, true, true, false, TexHwDim::kCubeArray};
     case TexTarget::kShadow1D: return {1, false, false, true, TexHwDim::k1d};
     case TexTarget::kShadow2D: return {2, false, false, true, TexHwDim::k2d};
@@ -966,6 +967,7 @@ void Isel::alu(const Inst& in) {
 // Texture sampling: s0 = [layer] + coordinates, s1 = [lod / bias] + [depth reference] (NVC0LoweringPass::handleTEX)
 void Isel::tex(const Inst& in) {
     pnext_ = 0;
+    if (is_ms(in.target)) return void(fail("multisampled textures are not implemented"));
     const TexInfo t = tex_info(in.target);
     const uint8_t unit = in.unit;
     const bool sat = in.dst.sat && in.op != Op::kTxs; // as the IR interpreter: float_result()

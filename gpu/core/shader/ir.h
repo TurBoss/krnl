@@ -103,10 +103,12 @@ const OpInfo& op_info(Op op);
 // LODQ (fragment only) s0 as TEX: result.x = mip level accessed by the sampler, .y = computed LOD (with bias).
 // kShadowCubeArray has no room for the reference in s0 (direction, layer): it is s1.y, so only TXB, TXL and TG4
 // (besides TXS and LODQ) sample it; TG4 then has no component immediate.
+// The multisampled k2DMS and k2DMSArray only take TXF, whose s1.x is the sample index, and TXS with lod 0.
 #define GPU_SHADER_TEX_TARGETS                                                                                         \
     k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kShadow1D, kShadow2D, kShadowCube, kShadow2DArray,    \
-        kShadowRect, kShadow1DArray, kShadowCubeArray
+        kShadowRect, kShadow1DArray, kShadowCubeArray, k2DMS, k2DMSArray
 enum class TexTarget : uint8_t { GPU_SHADER_TEX_TARGETS };
+inline constexpr bool is_ms(TexTarget t) { return t == TexTarget::k2DMS || t == TexTarget::k2DMSArray; }
 #define GPU_SHADER_TEX_RETS kFloat, kInt, kUint
 enum class TexRet : uint8_t { GPU_SHADER_TEX_RETS };
 

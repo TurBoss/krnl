@@ -135,16 +135,18 @@ struct GlXfb {
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
-enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgt1DArray, kTgt2DArray, kTgtCount };
+enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgt1DArray, kTgt2DArray, kTgt2DMS, kTgt2DMSArray, kTgtCount };
 constexpr uint32_t kTgtFixed = kTgt1DArray; // the targets before it texture without shaders
 inline uint32_t tex_tgt(GLenum target) {
     return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D
          : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect
-         : target == GL_TEXTURE_1D_ARRAY ? kTgt1DArray : target == GL_TEXTURE_2D_ARRAY ? kTgt2DArray : kTgtCount;
+         : target == GL_TEXTURE_1D_ARRAY ? kTgt1DArray : target == GL_TEXTURE_2D_ARRAY ? kTgt2DArray
+         : target == GL_TEXTURE_2D_MULTISAMPLE ? kTgt2DMS : target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? kTgt2DMSArray : kTgtCount;
 }
 inline GLenum tgt_enum(uint32_t k) {
     constexpr GLenum e[kTgtCount] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
-                                     GL_TEXTURE_RECTANGLE, GL_TEXTURE_1D_ARRAY, GL_TEXTURE_2D_ARRAY};
+                                     GL_TEXTURE_RECTANGLE, GL_TEXTURE_1D_ARRAY, GL_TEXTURE_2D_ARRAY,
+                                     GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_2D_MULTISAMPLE_ARRAY};
     return e[k];
 }
 
@@ -152,7 +154,13 @@ inline uint32_t proxy_tgt(GLenum target) {
     return target == GL_PROXY_TEXTURE_1D ? kTgt1D : target == GL_PROXY_TEXTURE_2D ? kTgt2D
          : target == GL_PROXY_TEXTURE_3D ? kTgt3D : target == GL_PROXY_TEXTURE_CUBE_MAP ? kTgtCube
          : target == GL_PROXY_TEXTURE_RECTANGLE ? kTgtRect : target == GL_PROXY_TEXTURE_1D_ARRAY ? kTgt1DArray
-         : target == GL_PROXY_TEXTURE_2D_ARRAY ? kTgt2DArray : kTgtCount;
+         : target == GL_PROXY_TEXTURE_2D_ARRAY ? kTgt2DArray : target == GL_PROXY_TEXTURE_2D_MULTISAMPLE ? kTgt2DMS
+         : target == GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY ? kTgt2DMSArray : kTgtCount;
+}
+// Target index for image data, levels and mipmaps, which multisampled textures do not have
+inline uint32_t tex_img_tgt(GLenum target) {
+    const uint32_t k = tex_tgt(target);
+    return k < kTgt2DMS ? k : kTgtCount;
 }
 
 // Cube map face 0..5 of a GL_TEXTURE_CUBE_MAP_POSITIVE_X.. image target, 6 for other enums
@@ -173,6 +181,8 @@ inline bool pipe2d_target(GLenum target, uint32_t& k, uint32_t& face) {
 struct GlProxy {
     uint32_t level, width, height, depth;
     GLenum   ifmt, base;
+    uint32_t samples;       // multisampled targets
+    bool     fixed_samples;
 };
 
 // Sampling state of a texture or sampler object (GL 2.1 table 3.19)
@@ -219,6 +229,8 @@ struct GlTexture : GlTexParams {
     bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
     uint32_t gen;        // content generation, render targets reload when it changes
     uint32_t serial;     // unique per texture object, keys its separately stored mip images
+    uint32_t samples;    // per texel of multisampled targets, else 0
+    bool     fixed_samples; // as given to glTexImage*Multisample
     uint32_t face_defined[6]; // cube maps: bit per level defined on the face
     GLenum   face_ifmt[6];    // cube maps: internal format of each face's level 0
 };
@@ -379,6 +391,7 @@ struct GlTexRt {
     uint32_t rows;  // of the storage, the image is at the bottom
     bool     dirty; // rendered since the last copy to the texture
     abi::PipeFmt fmt;
+    uint32_t samples;
 };
 
 // Framebuffer as rendering and reading resolve it (window or FBO). The attachments of an FBO share their storage height,
@@ -446,6 +459,7 @@ struct SavedAttrib {
     float clip_planes[kMaxClipPlanes][4];
     uint32_t list_base;
     float sample_cov_val;
+    uint32_t sample_mask;
     bool sample_cov_inv;
     GlPixelMode pixel; // GL_PIXEL_MODE_BIT; the pixel maps are copies owned by the entry
     GLenum read_buffer;
@@ -631,6 +645,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  clear_z24;
     GLenum    fog_coord_src;
     float     alpha_ref, line_width, sample_cov_val;
+    uint32_t  sample_mask; // GL_SAMPLE_MASK_VALUE
     float     poly_offset_factor, poly_offset_units;
     float     blend_color[4];
     GLenum    logic_op; // glLogicOp
@@ -807,9 +822,12 @@ inline void init_tex(GlTexture& t) {
     for (uint32_t i = 0; i < 4; ++i) t.swizzle[i] = GL_RED + i;
     t.priority = 1.0f;
     t.max_level = 1000;
+    t.fixed_samples = true;
 }
 // Array textures keep their layers in the depth, 1D arrays with a height of 1
-inline bool tex_layered(const GlTexture& t) { return t.target == GL_TEXTURE_1D_ARRAY || t.target == GL_TEXTURE_2D_ARRAY; }
+inline bool tex_layered(const GlTexture& t) {
+    return t.target == GL_TEXTURE_1D_ARRAY || t.target == GL_TEXTURE_2D_ARRAY || t.target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+}
 // Slices of a level of 3D depth or of as many layers
 inline uint32_t tex_slices(const GlTexture& t, uint32_t depth, uint32_t level) {
     return tex_layered(t) ? depth : t.target == GL_TEXTURE_3D && depth >> level ? depth >> level : 1u;
@@ -1165,6 +1183,10 @@ inline uint32_t max_samples(const GlContext& g) {
     const uint32_t c = g.glsl ? g.pipe_caps.sample_counts & ~1u : 0u;
     return c ? 1u << (31 - __builtin_clz(c)) : 0u;
 }
+bool tex_ms_ok();                   // GL_ARB_texture_multisample
+uint32_t sample_count(uint32_t n);  // smallest supported count of at least n samples, 0 for none
+GLenum fb_base_format(GLenum ifmt); // base format of a renderable internal format, GL_NONE for others
+bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples);
 inline uint32_t active_fb_width(const GlContext& g) { return g.bound_fbo ? g.dfb.width : g.width; }
 inline uint32_t active_fb_height(const GlContext& g) { return g.bound_fbo ? g.dfb.height : g.height; }
 inline uint32_t active_zs_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.zs : g.z_bo; }
@@ -1221,6 +1243,7 @@ void arb_shutdown();
 // Enabled stage program, nullptr when disabled; draws fail while an enabled program is not loaded
 const ArbProg* arb_stage(uint32_t stage);
 bool arb_active();  // an ARB program replaces a stage and no GLSL program is in use
+bool draw_invalid(); // arb_invalid(), or fixed-function fragments for integer colour buffers
 bool arb_invalid(); // an enabled stage has no valid program (GL_INVALID_OPERATION on draws)
 bool glsl_stage_owned(uint32_t stage); // the GLSL program in use has its own vertex (0) or fragment (1) shader
 // Raster position vertex from the vertex stage drawing would use, run on the CPU (GL 2.1 section 2.13)
@@ -1243,7 +1266,7 @@ constexpr GLenum kMiscCaps[] = {
     GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
-    GL_FRAMEBUFFER_SRGB, GL_RASTERIZER_DISCARD,
+    GL_FRAMEBUFFER_SRGB, GL_RASTERIZER_DISCARD, GL_SAMPLE_MASK, GL_TEXTURE_CUBE_MAP_SEAMLESS,
 };
 constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
@@ -1402,6 +1425,7 @@ bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
 void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
                     GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored = 0);
+void tex_discard(GlTexture& t); // before images are specified anew
 void tex_changed(GlTexture& t);
 void tex_detach(uint32_t name);
 void fb_release_all();

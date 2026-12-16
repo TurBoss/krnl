@@ -57,6 +57,7 @@ struct HwSurf {
     uint32_t levels = 1, min_lod = 0;    // sampled: MIP count and base level
     uint32_t lod = 0, layer = 0;         // render target level, first array layer
     uint32_t samples = 1;
+    bool interleaved = false; // MSFMT_DEPTH_STENCIL
     uint64_t bytes = 0;                  // extent in memory of multisampled surfaces
     bool tiled_y = false, integer = false, local = false;
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
@@ -261,6 +262,7 @@ bool shadows_to_linear(Device& d);                                    // every l
 
 // render_ms.cc: multisampled surfaces, which only exist in the driver's layout
 uint64_t ms_tex_size(const gpu::pipe::Texture& t); // 0: not multisampled or unsupported
+bool ms_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
 bool ms_target(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
 bool ms_clear_color(Device& d, const gpu::pipe::Surface& s, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
 bool blit_region(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b);

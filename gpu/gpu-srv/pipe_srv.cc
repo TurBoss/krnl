@@ -250,6 +250,7 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
 // View target vt over n layers of a texture stored as st: same dimensionality, cubes of 6 layers.
 bool view_ok(abi::PipeTexTarget st, abi::PipeTexTarget vt, uint32_t n) {
     using T = abi::PipeTexTarget;
+    if (vt == T::k2DMS || vt == T::k2DMSArray) vt = vt == T::k2DMS ? T::k2D : T::k2DArray;
     if (st == T::k3D || st == T::kRect || vt == T::k3D || vt == T::kRect) return vt == st;
     if ((st == T::k1D || st == T::k1DArray) != (vt == T::k1D || vt == T::k1DArray)) return false;
     if (vt == T::k1D || vt == T::k2D) return n == 1;
@@ -370,10 +371,12 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
                 tb.tex.width = b.elements, tb.tex.height = tb.tex.depth = tb.tex.levels = tb.tex.layers = 1;
                 continue;
             }
-            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone || v.tex.samples > 1 ||
+            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone ||
                 !bo_mem(dev, v, 0, v.size, tb.tex.mem))
                 return abi::kErrInval;
             const auto vt = static_cast<abi::PipeTexTarget>(b.target);
+            const bool ms = vt == abi::PipeTexTarget::k2DMS || vt == abi::PipeTexTarget::k2DMSArray;
+            if (ms != (v.tex.samples > 1)) return abi::kErrInval;
             const uint32_t depth = v.tex.depth, first = b.first_layer;
             const bool is3d = v.tex.target == abi::PipeTexTarget::k3D;
             const uint32_t n = is3d ? depth : (b.layers ? b.layers : (first < depth ? depth - first : 0));
@@ -381,7 +384,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
                 !view_ok(v.tex.target, vt, n))
                 return abi::kErrInval;
             const pipe::Mem m = tb.tex.mem;
-            pc.tex_views |= vt != v.tex.target || first || n != depth || st.tex[s][u].samp.unnormalized;
+            pc.tex_views |= (!ms && vt != v.tex.target) || first || n != depth || st.tex[s][u].samp.unnormalized;
             if (b.fmt != PipeFmt::kNone && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
             tb.tex = v.tex;
             tb.tex.mem = m;
@@ -1051,7 +1054,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetTexture: {
         const uint32_t stage = arg(1), unit = arg(2);
         if (!need(8) || stage >= pipe::kStages || unit >= pipe::kMaxUnits ||
-            arg(4) > static_cast<uint32_t>(abi::PipeTexTarget::kRect))
+            arg(4) > static_cast<uint32_t>(abi::PipeTexTarget::k2DMSArray) || arg(4) == static_cast<uint32_t>(abi::PipeTexTarget::kBuffer))
             return abi::kErrInval;
         TexBind& b = pc.tex[stage][unit];
         b = {};
@@ -1097,7 +1100,8 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         s.max_aniso = arg(12) < 1 ? 1 : (arg(12) > 16 ? 16 : arg(12));
         s.compare = arg(13);
         for (uint32_t k = 0; k < 4; ++k) s.border[k] = finite(argf(14 + k)) ? argf(14 + k) : 0.0f;
-        if (need(19) && (arg(18) & ~abi::kPipeSamplerUnnormalized)) return abi::kErrInval;
+        if (need(19) && (arg(18) & ~(abi::kPipeSamplerUnnormalized | abi::kPipeSamplerCubeFaces))) return abi::kErrInval;
+        s.cube_faces = need(19) && (arg(18) & abi::kPipeSamplerCubeFaces);
         s.unnormalized = need(19) && (arg(18) & abi::kPipeSamplerUnnormalized);
         st.dirty |= pipe::kDirtyTextures;
         return 0;

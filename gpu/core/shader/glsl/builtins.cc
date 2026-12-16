@@ -152,9 +152,10 @@ struct TexFn {
 constexpr uint16_t sb(Samp s) { return static_cast<uint16_t>(1u << static_cast<uint8_t>(s)); }
 constexpr uint16_t s1 = sb(Samp::k1D), s2 = sb(Samp::k2D), s3 = sb(Samp::k3D), sC = sb(Samp::kCube), s1S = sb(Samp::k1DShadow),
                    s2S = sb(Samp::k2DShadow), sR = sb(Samp::k2DRect), sRS = sb(Samp::k2DRectShadow), sCS = sb(Samp::kCubeShadow),
-                   s1A = sb(Samp::k1DArray), s2A = sb(Samp::k2DArray), s1AS = sb(Samp::k1DArrayShadow),
-                   s2AS = sb(Samp::k2DArrayShadow);
-constexpr uint16_t sPlain = s1 | s2 | s3, sArr = s1A | s2A, sProj = sPlain | s1S | s2S;
+                   s1A = sb(Samp::k1DArray), s2A = sb(Samp::k2DArray), sRect = sR | sRS, s1AS = sb(Samp::k1DArrayShadow),
+                   s2AS = sb(Samp::k2DArrayShadow), sMs = sb(Samp::k2DMS) | sb(Samp::k2DMSArray);
+constexpr uint16_t sPlain = s1 | s2 | s3, sArr = s1A | s2A, sProj = sPlain | s1S | s2S,
+                   sProjR = sProj | sRect;
 constexpr TexFn kTexFns[] = {
     {"texture1D", kTexImplicit, fDesk, s1, true},
     {"texture1DProj", kTexImplicit | tProj, fDesk, s1, true},
@@ -204,18 +205,18 @@ constexpr TexFn kTexFns[] = {
     {"texture2DRectProjGradARB", kTexGrad | tProj, fDesk | fLod, sR, true},
     {"shadow2DRectGradARB", kTexGrad, fDesk | fLod, sRS, true},
     {"shadow2DRectProjGradARB", kTexGrad | tProj, fDesk | fLod, sRS, true},
-    {"texture", kTexImplicit, f130, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
-    {"textureProj", kTexImplicit | tProj, f130, sProj, false},
+    {"texture", kTexImplicit, f130, sRect | sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
+    {"textureProj", kTexImplicit | tProj, f130, sProjR, false},
     {"textureLod", kTexLod, f130, sPlain | sC | sArr | s1S | s2S | s1AS, false},
-    {"textureOffset", kTexImplicit | tOff, f130, sPlain | sArr | s1S | s2S | s1AS, false},
-    {"textureProjOffset", kTexImplicit | tProj | tOff, f130, sProj, false},
+    {"textureOffset", kTexImplicit | tOff, f130, sRect | sPlain | sArr | s1S | s2S | s1AS, false},
+    {"textureProjOffset", kTexImplicit | tProj | tOff, f130, sProjR, false},
     {"textureLodOffset", kTexLod | tOff, f130, sPlain | sArr | s1S | s2S | s1AS, false},
     {"textureProjLod", kTexLod | tProj, f130, sProj, false},
     {"textureProjLodOffset", kTexLod | tProj | tOff, f130, sProj, false},
-    {"textureGrad", kTexGrad, f130, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
-    {"textureGradOffset", kTexGrad | tOff, f130, sPlain | sArr | s1S | s2S | s1AS | s2AS, false},
-    {"textureProjGrad", kTexGrad | tProj, f130, sProj, false},
-    {"textureProjGradOffset", kTexGrad | tProj | tOff, f130, sProj, false},
+    {"textureGrad", kTexGrad, f130, sRect | sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
+    {"textureGradOffset", kTexGrad | tOff, f130, sRect | sPlain | sArr | s1S | s2S | s1AS | s2AS, false},
+    {"textureProjGrad", kTexGrad | tProj, f130, sProjR, false},
+    {"textureProjGradOffset", kTexGrad | tProj | tOff, f130, sProjR, false},
 };
 
 // texelFetch, texelFetchOffset and textureSize
@@ -225,9 +226,9 @@ struct TexelFn {
     uint16_t samps;
 };
 constexpr TexelFn kTexelFns[] = {
-    {"texelFetch", In::kTexelFetch, sPlain | sArr},
-    {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr},
-    {"textureSize", In::kTexSize, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS},
+    {"texelFetch", In::kTexelFetch, sPlain | sArr | sMs | sR},
+    {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr | sR},
+    {"textureSize", In::kTexSize, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect},
 };
 
 bool uses_n(P p) { return p == pG || p == pGO || p == pGB || p == pGI || p == pGU || p == pVN || p == pIN || p == pUN || p == pBN; }
@@ -303,7 +304,8 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     for (const TexelFn& f : kTexelFns) {
         if (!str_eq(f.name, name)) continue;
         named = true;
-        if (const char* u = unavailable(sh, f130, exts)) {
+        const bool ms = samp && (sMs & sb(sk)); // these types come with their extension
+        if (const char* u = unavailable(sh, ms ? fDesk : f130, exts)) {
             *msg = u;
             return -3;
         }
@@ -312,7 +314,8 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         uint32_t np = 0;
         out.params[np++] = args[0];
         if (f.in != In::kTexSize) out.params[np++] = mk(Base::kInt, nc);
-        out.params[np++] = mk(Base::kInt);
+        const bool levels = !ms && !(sRect & sb(sk));
+        if (levels || (ms && f.in != In::kTexSize)) out.params[np++] = mk(Base::kInt); // level of detail or sample
         if (f.in == In::kTexelFetchOffset) out.params[np++] = mk(Base::kInt, ss.dims);
         if (finish(f.in, f.in == In::kTexSize ? mk(Base::kInt, nc) : mk(args[0].ret, 4), np)) return 1;
     }
@@ -381,6 +384,7 @@ constexpr BiVar kBiVars[] = {
     {"gl_MultiTexCoord6", Bi::kAttrib, 1, 14, true},
     {"gl_MultiTexCoord7", Bi::kAttrib, 1, 15, true},
     {"gl_InstanceIDARB", Bi::kInstanceId, 1, 0, true},
+    {"gl_InstanceID", Bi::kInstanceId, 1, 0, true}, // ARB_draw_instanced allows both names
     {"gl_VertexID", Bi::kVertexId, 1, 0, true},
     {"gl_ClipDistance", Bi::kClipDistance, 1, 0, false},
     {"gl_ClipDistance", Bi::kClipDistance, 2, 0, true},
@@ -560,7 +564,7 @@ void prelude_text(const Shader& sh, Str& s) {
         s << "attribute vec4 gl_Vertex;\nattribute vec3 gl_Normal;\nattribute vec4 gl_Color;\n"
              "attribute vec4 gl_SecondaryColor;\nattribute float gl_FogCoord;\n";
         for (uint32_t i = 0; i < 8; ++i) s << "attribute vec4 gl_MultiTexCoord" << i << ";\n";
-        s << "int gl_InstanceIDARB;\nvec4 gl_Position;\nfloat gl_PointSize;\nvec4 gl_ClipVertex;\n"
+        s << "int gl_InstanceIDARB;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\nvec4 gl_ClipVertex;\n"
              "varying vec4 gl_FrontColor;\nvarying vec4 gl_BackColor;\nvarying vec4 gl_FrontSecondaryColor;\n"
              "varying vec4 gl_BackSecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         if (v13) s << "int gl_VertexID;\nvarying float gl_ClipDistance[];\n";

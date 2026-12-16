@@ -70,7 +70,7 @@ constexpr const char* kReserved130[] = {
 };
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
                                      "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod",
-                                     "GL_ARB_explicit_attrib_location"};
+                                     "GL_ARB_explicit_attrib_location", "GL_ARB_texture_multisample"};
 
 struct Lexer {
     Shader& sh;
@@ -619,8 +619,9 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
         const T kind = static_cast<T>(k & 0xff);
         const Type ty = kind == T::kTypeName ? kTypeKws[k >> 8].type : Type{};
         const bool rect = ty.base == Base::kSampler && (ty.samp == Samp::k2DRect || ty.samp == Samp::k2DRectShadow);
-        const bool arr = ty.base == Base::kSampler && ty.samp >= Samp::k1DArray;
-        if ((!rect || ext[kExtTexRect]) && (!arr || ext[kExtTexArray] || v130())) {
+        const bool ms = ty.base == Base::kSampler && ty.samp >= Samp::k2DMS;
+        const bool arr = ty.base == Base::kSampler && ty.samp >= Samp::k1DArray && !ms;
+        if ((!rect || ext[kExtTexRect]) && (!ms || ext[kExtTexMs]) && (!arr || ext[kExtTexArray] || v130())) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
@@ -949,7 +950,7 @@ void Pp::do_extension(const Token* t, size_t n) {
     if (id == kNone || (id == kExtDerivatives && !sh.es) ||
         ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc) && sh.es) ||
         (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
-        (id == kExtTexLod && (sh.es || !sh.opt.texture_lod))) {
+        (id == kExtTexLod && (sh.es || !sh.opt.texture_lod)) || (id == kExtTexMs && (sh.es || !sh.opt.texture_ms))) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
@@ -1123,6 +1124,7 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_ARB_draw_buffers", 1);
         if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1);
         if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);
+        if (sh.opt.texture_ms) predefine("GL_ARB_texture_multisample", 1);
         if (sh.opt.texture_lod) predefine("GL_ARB_shader_texture_lod", 1);
         if (v130()) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
         predefine("GL_ARB_explicit_attrib_location", 1);

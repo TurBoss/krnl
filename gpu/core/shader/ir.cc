@@ -447,7 +447,7 @@ bool validate(const Module& m, const char** err) {
     if (m.samplers.size() > kMaxUnits) return fail("too many samplers");
     for (size_t i = 0; i < m.samplers.size(); ++i) {
         const Sampler& s = m.samplers[i];
-        if (s.unit >= kMaxUnits || s.target > TexTarget::kShadowCubeArray || s.ret > TexRet::kUint)
+        if (s.unit >= kMaxUnits || s.target > TexTarget::k2DMSArray || s.ret > TexRet::kUint)
             return fail("bad sampler");
         for (size_t j = 0; j < i; ++j)
             if (m.samplers[j].unit == s.unit) return fail("duplicate sampler unit");
@@ -483,6 +483,8 @@ bool validate(const Module& m, const char** err) {
             return fail("gather component is not an immediate");
         if (scube_arr && (in.op == Op::kTex || in.op == Op::kTxp || in.op == Op::kTxd || in.op == Op::kTxf))
             return fail("shadow cube array sampled without its reference operand");
+        if (oi.cls == OpClass::kTex && is_ms(in.target) && in.op != Op::kTxf && in.op != Op::kTxs)
+            return fail("multisampled texture sampled with a filter");
         switch (in.op) {
         case Op::kIf: cf.push(1); break;
         case Op::kElse:

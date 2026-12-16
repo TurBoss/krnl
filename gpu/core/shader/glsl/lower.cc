@@ -885,7 +885,8 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     const uint8_t unit = static_cast<uint8_t>(sv.samp);
     m.sampler(unit, tt, samp_ret(sv.t.ret));
     if (ss.shadow && rt.rows == 1) scalar_shadow |= 1u << unit;
-    if (in == In::kTexSize) return with_type(txs(sv, a[1]), rt);
+    const bool rect = sk == Samp::k2DRect || sk == Samp::k2DRectShadow;
+    if (in == In::kTexSize) return with_type(txs(sv, is_ms(tt) || rect ? iimm(0) : a[1]), rt);
     Val r = tmp(mk(sv.t.ret, 4));
     if (in == In::kTexelFetch || in == In::kTexelFetchOffset) {
         Val c = a[1];
@@ -893,9 +894,9 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
             c = materialize(c);
             Val t = c;
             t.t = mk(Base::kInt, ss.dims);
-            emit(Op::kIAdd, dst(c, 0, mask_n(ss.dims)), src(t), src(a[3]));
+            emit(Op::kIAdd, dst(c, 0, mask_n(ss.dims)), src(t), src(a[rect ? 2 : 3]));
         }
-        Inst& i = emit(Op::kTxf, dst(r, 0, kMaskAll), src(c), src(bcast(a[2], 4)));
+        Inst& i = emit(Op::kTxf, dst(r, 0, kMaskAll), src(c), src(bcast(rect ? iimm(0) : a[2], 4)));
         i.unit = unit, i.target = tt;
         return with_type(r, rt);
     }
@@ -930,7 +931,7 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
         if (sk == Samp::k1DShadow)
             coord.swz = swz(swz_comp(coord.swz, 0), swz_comp(coord.swz, 2), swz_comp(coord.swz, 2), swz_comp(coord.swz, 3));
         if (off.file != File::kNone) {
-            if (sk == Samp::k2DRect || sk == Samp::k2DRectShadow) {
+            if (rect) {
                 coord = materialize(coord);
                 Val t = coord;
                 t.t = mk(Base::kFloat, 2);
