@@ -172,6 +172,7 @@ test_arch() {
         '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
+        '\[filetest\] POSIX tty OK' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
         '^\[sh\] \$ env' '^PATH=/ext2/bin:/fs/bin:/boot' '^TMPDIR=/ext2/tmp' '^USER=krnl' \
         '\[sh\] pipeline_out=hello-grep-ok' \

@@ -494,6 +494,22 @@ int32_t set_env(const char* text, size_t len) {
 
 namespace krnl_libc {
 
+int32_t tty_control(int fd, abi::TtyControl cmd, void* data, uint32_t len, bool write) {
+    if (fd < 0) return abi::kErrBadFd;
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kTtyControl, static_cast<uint32_t>(fd), 0, len,
+                               static_cast<uint32_t>(cmd), 2);
+    sq.flags = abi::kSqeFlagWaitReply;
+    if (len != 0) {
+        if (!ensure_libc_shm()) return abi::kErrNoMem;
+        if (write) memcpy(t_shm_buf, data, len);
+        sq.flags |= abi::kSqeFlagShm;
+        sq.aux[0] = t_shm_id;
+    }
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r == 0 && len != 0 && !write) memcpy(data, t_shm_buf, len);
+    return r;
+}
+
 __thread Thread* t_self;
 bool g_threaded = false;
 Thread* g_first = nullptr;

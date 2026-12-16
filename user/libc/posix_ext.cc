@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "common/ring_client.h"
 #include "abi/syscall.h"
 #include "libc/arpa/inet.h"
 #include "libc/assert.h"
@@ -185,6 +186,7 @@ char* strerror(int errnum) {
     case ENOTDIR:      return const_cast<char*>("Not a directory");
     case EISDIR:       return const_cast<char*>("Is a directory");
     case EINVAL:       return const_cast<char*>("Invalid argument");
+    case ENOTTY:       return const_cast<char*>("Inappropriate ioctl for device");
     case ENOSPC:       return const_cast<char*>("No space left on device");
     case EPIPE:        return const_cast<char*>("Broken pipe");
     case ECONNREFUSED: return const_cast<char*>("Connection refused");
@@ -396,6 +398,22 @@ int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struc
     return ready;
 }
 
+static int terminal_error(int32_t status) {
+    if (status >= 0) return status;
+    switch (status) {
+        case abi::kErrBadFd: errno = EBADF; break;
+        case abi::kErrNotTty: errno = ENOTTY; break;
+        case abi::kErrInval: errno = EINVAL; break;
+        case abi::kErrNotImpl: errno = ENOTSUP; break;
+        case abi::kErrNoMem: errno = ENOMEM; break;
+        case abi::kErrIntr:
+        case abi::kErrReset: errno = EINTR; break;
+        case abi::kErrTimedOut: errno = ETIMEDOUT; break;
+        default: errno = EIO; break;
+    }
+    return -1;
+}
+
 int fcntl(int fd, int cmd, ...) {
     static_assert(O_RDWR == (abi::kOpenRead | abi::kOpenWrite) && O_APPEND == abi::kOpenAppend);
     const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
@@ -427,8 +445,40 @@ int fcntl(int fd, int cmd, ...) {
     return -1;
 }
 
-int ioctl(int /*fd*/, unsigned long /*request*/, ...) { return 0; }
-int isatty(int fd) { return (fd >= 0 && fd <= 2) ? 1 : 0; }
+int ioctl(int fd, unsigned long request, ...) {
+    if (request != TIOCGWINSZ && request != TIOCSWINSZ && request != FIONBIO) {
+        const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
+        return terminal_error(status < 0 ? status : abi::kErrNotTty);
+    }
+    va_list ap;
+    va_start(ap, request);
+    if (request == FIONBIO) {
+        const int* enabled = va_arg(ap, int*);
+        va_end(ap);
+        if (!enabled) { errno = EFAULT; return -1; }
+        const int flags = fcntl(fd, F_GETFL);
+        return flags < 0 ? -1 : fcntl(fd, F_SETFL, (flags & ~O_NONBLOCK) | (*enabled ? O_NONBLOCK : 0));
+    }
+    auto* size = va_arg(ap, struct winsize*);
+    va_end(ap);
+    if (!size) { errno = EFAULT; return -1; }
+    const bool set = request == TIOCSWINSZ;
+    abi::TtyWindow window{};
+    if (set) window = {size->ws_row, size->ws_col, size->ws_xpixel, size->ws_ypixel};
+    const auto cmd = set ? abi::TtyControl::kSetWindow : abi::TtyControl::kGetWindow;
+    const int32_t status = krnl_libc::tty_control(fd, cmd, &window, sizeof(window), set);
+    if (status == 0 && !set) *size = {window.rows, window.cols, window.xpixel, window.ypixel};
+    return terminal_error(status);
+}
+
+int isatty(int fd) {
+    auto sq = usr::make_sqe(abi::OpCode::kIsatty, static_cast<uint32_t>(fd), 0, 0, abi::kIsattyPosix, 2);
+    sq.flags = abi::kSqeFlagWaitReply;
+    const int32_t status = usr::ring_call(krnl_libc::ring(), sq);
+    if (status == 1) return 1;
+    (void)terminal_error(status < 0 ? status : abi::kErrNotTty);
+    return 0;
+}
 int rmdir(const char* path) { return unlink(path); }
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }
@@ -533,9 +583,68 @@ struct hostent* gethostbyname(const char* name) {
 struct hostent* gethostbyaddr(const void* /*addr*/, socklen_t /*len*/, int /*type*/) { return nullptr; }
 
 // Signals & termios
-sighandler_t signal(int /*signum*/, sighandler_t /*handler*/) { return SIG_DFL; }
-int tcgetattr(int /*fd*/, struct termios* t) { if (t) memset(t, 0, sizeof(*t)); return 0; }
-int tcsetattr(int /*fd*/, int /*opt*/, const struct termios* /*t*/) { return 0; }
+static sighandler_t signal_callbacks[32];
+
+[[noreturn]] static void dispatch_signal(int signum) {
+    const int saved_errno = errno;
+    const auto callback = __atomic_load_n(&signal_callbacks[signum], __ATOMIC_ACQUIRE);
+    if (callback != SIG_DFL && callback != SIG_IGN) callback(signum);
+    errno = saved_errno;
+    // The interrupted libc operation may have left work in the thread's ring.
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    usr::ring_push(ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 0));
+    abi::sys_ring_enter(&ring, 0);
+    for (;;) {}
+}
+
+sighandler_t signal(int signum, sighandler_t handler) {
+    if (signum <= 0 || signum >= 32 || signum == SIGKILL || handler == SIG_ERR) {
+        errno = EINVAL;
+        return SIG_ERR;
+    }
+    sighandler_t previous = SIG_DFL;
+    const auto entry = handler == SIG_DFL || handler == SIG_IGN ? handler : dispatch_signal;
+    auto sq = usr::make_sqe(abi::OpCode::kSigAction, static_cast<uint32_t>(signum),
+                            reinterpret_cast<uintptr_t>(entry), 0, 0, 0);
+    sq.aux[1] = reinterpret_cast<uintptr_t>(&signal_callbacks[signum]);
+    sq.aux[2] = reinterpret_cast<uintptr_t>(&previous);
+    sq.offset = reinterpret_cast<uintptr_t>(handler);
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    return terminal_error(usr::ring_call(ring, sq)) < 0 ? SIG_ERR : previous;
+}
+
+static_assert(ISIG == abi::kTtySignals && ICANON == abi::kTtyCanonical && ECHO == abi::kTtyEcho);
+
+void cfmakeraw(struct termios* t) {
+    t->c_iflag = t->c_oflag = t->c_cflag = t->c_lflag = 0;
+    t->c_cc[VMIN] = 1;
+    t->c_cc[VTIME] = 0;
+}
+
+int tcgetattr(int fd, struct termios* t) {
+    if (!t) { errno = EFAULT; return -1; }
+    abi::TtyAttributes attrs{};
+    const int32_t status = krnl_libc::tty_control(fd, abi::TtyControl::kGetAttributes, &attrs, sizeof(attrs));
+    if (status == 0) {
+        *t = {};
+        t->c_lflag = attrs.local_flags;
+        t->c_cc[VMIN] = static_cast<cc_t>(attrs.min_bytes);
+    }
+    return terminal_error(status);
+}
+
+int tcsetattr(int fd, int opt, const struct termios* t) {
+    if (!t) { errno = EFAULT; return -1; }
+    if (opt != TCSANOW && opt != TCSADRAIN && opt != TCSAFLUSH) { errno = EINVAL; return -1; }
+    if (t->c_iflag || t->c_oflag || t->c_cflag || (t->c_lflag & ~(ISIG | ICANON | ECHO)) ||
+        t->c_cc[VTIME] || t->c_cc[VMIN] > 1) { errno = ENOTSUP; return -1; }
+    // cons-srv has already passed earlier output to the UART or master queue.
+    const auto cmd = opt == TCSAFLUSH ? abi::TtyControl::kSetAttributesFlush : abi::TtyControl::kSetAttributes;
+    abi::TtyAttributes attrs{t->c_lflag, t->c_cc[VMIN]};
+    return terminal_error(krnl_libc::tty_control(fd, cmd, &attrs, sizeof(attrs), true));
+}
 
 // Non-local jump (setjmp / longjmp)
 #if defined(__x86_64__)

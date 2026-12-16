@@ -4,9 +4,18 @@
 
 #pragma once
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define TIOCGWINSZ    0x5413u
+#define TIOCSWINSZ    0x5414u
+
+struct winsize {
+    uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel;
+};
 
 #define FIONBIO       0x5421u
 #define FIONREAD      0x541Bu
