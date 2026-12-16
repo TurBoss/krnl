@@ -110,4 +110,12 @@ bool ggtt_map(Device& d, Mem& m, uint64_t align) {
 // The GSM is mapped uncached, no GFX_FLSH_CNTL write on DG1 (intel_ggtt.c:217-230); a read posts the PTE writes.
 void ggtt_flush(Device& d) { (void)d.mmio.rd(kGsmOffset); }
 
+// The driver's share of the CPU-visible window is small and serves the objects that stay.
+Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible) {
+    if (!cpu_visible && bytes >= kBigPage && d.lmem_end <= d.lmem_bar) return Mem{};
+    Mem m = lmem_alloc(d, bytes, kPage, cpu_visible);
+    if (m && !ggtt_map(d, m)) lmem_free(d, m), m = Mem{};
+    return m;
+}
+
 } // namespace fb::xe

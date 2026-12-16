@@ -325,7 +325,9 @@ Msg rt_write(const RtMsg& m, const Gen& g) {
                     (m.stencil ? 1u << 14 : 0) | (m.depth ? 1u << 13 : 0) | (m.omask ? 1u << 12 : 0);
     } else if (g.verx10 >= 110) {
         r.ex_desc = static_cast<uint32_t>(m.index) << 12 | (m.null_rt ? 1u << 20 : 0) | (m.src0_alpha ? 1u << 15 : 0);
-    } else if (m.index || m.null_rt || m.src0_alpha) {
+    } else if (m.null_rt) {
+        return fail("null render targets are surfaces before Gfx11");
+    } else if ((m.index || m.src0_alpha) && !m.header) {
         return fail("index and source 0 alpha travel in the header before Gfx11");
     }
     return r;
@@ -347,6 +349,15 @@ Msg urb(Urb op, uint32_t offset, bool per_slot, bool channel_mask, const Gen& g)
     Msg m;
     m.sfid = kSfidUrb;
     m.desc = static_cast<uint32_t>(op) | offset << 4 | (channel_mask ? 1u << 15 : 0) | (per_slot ? 1u << 17 : 0);
+    return m;
+}
+
+Msg urb_vec4(const UrbVec4Msg& u, const Gen& g) {
+    if (g.verx10 < 70 || g.verx10 > 75) return fail(kNoMsg);
+    if (u.offset > 0x7ff) return fail("URB offset out of range");
+    Msg m;
+    m.sfid = kSfidUrb;
+    m.desc = (u.read ? 2u : 0) | (u.oword ? 1u : 0) | u.offset << 3 | 1u << 14 | (u.complete ? 1u << 15 : 0) | (u.per_slot ? 1u << 16 : 0);
     return m;
 }
 

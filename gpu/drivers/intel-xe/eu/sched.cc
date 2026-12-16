@@ -64,10 +64,12 @@ struct Scheduler {
                 read_head[u] = static_cast<uint32_t>(readers.size());
             });
             const uint32_t f = i.flag / 2;
-            const bool flag_dst = i.dst.file == File::kArf && (i.dst.nr & 0xf0) == kArfFlag;
-            if (i.pred) {
-                if (flag_w[f]) depend(flag_w[f] - 1, k, 10);
-                flag_r[f].push(k);
+            auto is_flag = [](const Reg& r) { return r.file == File::kArf && (r.nr & 0xf0) == kArfFlag; };
+            const bool flag_dst = is_flag(i.dst), flag_src = is_flag(i.src[0]);
+            if (i.pred || flag_src) {
+                const uint32_t x = flag_src ? i.src[0].nr & 1u : f;
+                if (flag_w[x]) depend(flag_w[x] - 1, k, 10);
+                flag_r[x].push(k);
             }
             if (i.op == Op::kCmp || flag_dst) {
                 const uint32_t w = flag_dst ? i.dst.nr & 1u : f;

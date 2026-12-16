@@ -52,6 +52,7 @@ constexpr uint32_t sampler_header(int32_t off_u, int32_t off_v, int32_t off_r, u
 
 // --- legacy data port (Gfx7.5 to Gfx12.5) ---
 
+// Before Gfx8 kBtiCoherent is the only stateless surface (Gen::stateless_bti)
 inline constexpr uint8_t kBtiCoherent = 255, kBtiSlm = 254, kBtiStateless = 253, kBtiBindless = 252;
 
 enum class Atomic : uint8_t { // integer operations
@@ -111,7 +112,9 @@ struct RtMsg {
     bool dual_source = false, replicated = false, last = false, null_rt = false;
     bool src0_alpha = false, omask = false, depth = false, stencil = false; // optional payload parts
     bool coarse = false, per_sample = false;
+    bool header = false;            // before Gfx11 index and src0_alpha travel in g0 and g1 sent along
 };
+inline constexpr uint32_t kRtSrc0Alpha = 1u << 11; // header dword 0; the index is dword 2, the pixel mask dword 15
 Msg rt_write(const RtMsg& m, const Gen& g = gfx12());
 Msg rt_read(const RtMsg& m, const Gen& g = gfx12());
 
@@ -119,6 +122,16 @@ Msg rt_read(const RtMsg& m, const Gen& g = gfx12());
 
 enum class Urb : uint8_t { kAtomicMov = 4, kAtomicInc = 5, kAtomicAdd = 6, kWrite = 7, kRead = 8, kFence = 9 };
 Msg urb(Urb op, uint32_t offset, bool per_slot, bool channel_mask, const Gen& g = gfx12()); // offset in OWORDs
+
+// Gfx7 URB access of two vertices or primitives with vec4s interleaved in registers: header dword 0 / 1 handles, 3 / 4 offsets
+// with per_slot, 5 channel mask in bits 15:8. Offsets in 32 byte units, 16 byte ones for a single OWORD.
+struct UrbVec4Msg {
+    bool read = false, oword = false, per_slot = false;
+    bool complete = false; // last write of a vertex shader
+    uint32_t offset = 0;
+};
+inline constexpr uint32_t kUrbAllChannels = 0xff00;
+Msg urb_vec4(const UrbVec4Msg& m, const Gen& g);
 
 enum class Interp : uint8_t { kSharedOffset = 0, kSample = 1, kCentroid = 2, kPerSlotOffset = 3 };
 // data: shared offset as two signed 4-bit sixteenths of a pixel (y << 4 | x), or sample index << 4.
