@@ -369,8 +369,31 @@ Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
   take bindings 16..31 = TIC slots 32..47 with TSC 0 (`nv::map_units`, `g80_unit_tic`); TEX_LIMITS is 0x64
   (16 samplers, 64 TICs; rnndb allows TEXTURES_LOG2 up to 7, Mesa uses 0x54). A fetch-only unit below 16 moves up
   when a sampling unit from 16 up needs its binding. Caps max_tex_bindings 32 (the IR unit space), so libvk reports
-  16 sampled images, 8 storage images and 8 input attachments. UNVERIFIED on hardware: TIC slots from 32 up (the
-  fallback is 8 graphics storage buffers at TIC 16..23 and fetch units at 24..31, all in the verified range).
+  16 sampled images, 7 storage images (limited by the compute images) and 8 input attachments. TIC slots 32..35
+  were verified on the G86 (vksuite texture-units, 16 sampled and 4 storage images in one fragment shader).
+- Stencil views (`kS8Uint`): TIC G8R24 / R32_B24G8 UINT reading G, as Mesa X24S8_UINT / X32_S8X24_UINT; with the
+  multisampled views this gives sampledImageStencilSampleCounts 1 | 4. UNVERIFIED on hardware.
+- Draws without targets: RT_CONTROL 0, no zeta, the 8192 window (Mesa nv50_validate_fb with no attachments).
+  MULTISAMPLE_MODE follows the kPipeSetTargets sample count (framebufferNoAttachmentsSampleCounts); Mesa keeps MS1
+  there, so whether the G86 rasterizes several samples without a target is UNVERIFIED.
+- Viewport arrays (multiViewport): 16 VIEWPORT_SCALE / TRANSLATE, DEPTH_RANGE, VIEWPORT_HORIZ and SCISSOR entries;
+  the GP's viewport index through GP_VIEWPORT_ID_ENABLE and SEMANTIC_VIEWPORT, also for the FP (Mesa
+  nv50_fp_linkage_validate). The VP cannot write it (no kPipeFeat2VertexLayer, as Mesa nv50).
+- Cull distances: after the enabled clip distances in the 8 hardware distances, CULL in CLIP_DISTANCE_MODE 0x1940
+  and enabled in CLIP_DISTANCE_ENABLE (Mesa nv50_program.c); more than 8 together are declined.
+
+Vulkan 1.0 features and limits the G86 cannot report (the class 0x8297 lacks them; Mesa nv50_screen.c gates them
+on NVA0 / NVA3 or never enables them):
+- 60 interpolant components: maxVertexOutputComponents, maxGeometryInputComponents and maxFragmentInputComponents
+  are 60 against the minimum 64: VP_REG_ALLOC_RESULT above 64 (with HPOS) is a DATA_ERROR on the G86, as Mesa
+  nv50 limits the FP to 15 inputs (`kVaryingSlots`).
+- imageCubeArray, independentBlend (per-target blend functions, BLEND_INDEPENDENT traps), sampleRateShading,
+  shaderImageGatherExtended (no TEX gather): NVA3 and later.
+- shaderFloat64 (NVA0, GT200), shaderInt64, shaderInt16.
+- fragmentStoresAndAtomics, vertexPipelineStoresAndAtomics: graphics storage buffers are read-only texel fetches;
+  Mesa nv50 exposes shader buffers and images only to compute. Global stores from graphics programs are UNVERIFIED.
+- Possible later work, present in the hardware: depthBounds (DEPTH_BOUNDS, Mesa depth_bounds_test) and
+  pipelineStatisticsQuery (Mesa query_pipeline_statistics), both need new ABI state or query types.
 
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 
