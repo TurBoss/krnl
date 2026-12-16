@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "drivers/nic.h"
 
 namespace net {
@@ -22,6 +23,7 @@ constexpr uint32_t kTxPktBytes  = kTxDescCount * kTxBufStride;
 constexpr uintptr_t kCtrl = 0x0000, kStatus = 0x0008, kCtrlExt = 0x0018, kMdic = 0x0020;
 constexpr uintptr_t kIntrMask = 0x00D0, kIntrClear = 0x00D8, kExtCnfCtrl = 0x0F00;
 constexpr uintptr_t kRxCtrl = 0x0100, kTxCtrl = 0x0400, kRxFilterCtrl = 0x5008;
+constexpr uintptr_t kFextNvm4 = 0x0024;
 constexpr uintptr_t kRal = 0x5400, kRah = 0x5404;
 constexpr uint32_t kMasterDisable = 1u << 2, kLinkReset = 1u << 3, kSetLinkUp = 1u << 6;
 constexpr uint32_t kForceSpeedDuplex = (1u << 11) | (1u << 12), kMacReset = 1u << 26;
@@ -61,6 +63,10 @@ struct E1000Dev {
     uint32_t  rx_ring_size = 16u;
     uint32_t  tx_tail = 0;
     uint32_t  rx_cur = 0;
+    abi::IoRing* ipc = nullptr;
+    bool      pch = false;
+    bool      k1_set = false;    // the workaround is in place for this link
+    bool      k1_logged = false;
 };
 
 inline uint32_t e_r32(uintptr_t mmio, uintptr_t off) {
@@ -76,39 +82,44 @@ void e1000_sleep(abi::IoRing& ring, uint32_t ms) {
     (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 116));
 }
 
-bool pch_quiesce(uintptr_t mmio, abi::IoRing& ring) {
+void pch_quiesce(uintptr_t mmio, abi::IoRing& ring) {
     e_w32(mmio, kIntrClear, 0xFFFFFFFFu);
     e_w32(mmio, kRxCtrl, 0);
     e_w32(mmio, kTxCtrl, 0);
     e_w32(mmio, kCtrl, e_r32(mmio, kCtrl) | kMasterDisable);
     for (unsigned tries = 0; tries < 20; ++tries) {
-        if (!(e_r32(mmio, kStatus) & kMasterPending)) return true;
+        if (!(e_r32(mmio, kStatus) & kMasterPending)) return;
         e1000_sleep(ring, 1);
     }
-    return false;
+    usr::KlogLine(ring).s("82579v: DMA still pending, status ").x(e_r32(mmio, kStatus));
 }
 
-bool pch_claim_phy(uintptr_t mmio, abi::IoRing& ring) {
-    for (unsigned tries = 0; tries < 20; ++tries) {
+// The flag shared with the management firmware guards the PHY and the reset.
+bool pch_claim_phy(uintptr_t mmio, abi::IoRing& ring, uint32_t timeout_ms) {
+    bool asked = false;
+    for (uint32_t ms = 0; ms < timeout_ms; ++ms) {
         const uint32_t control = e_r32(mmio, kExtCnfCtrl);
-        if (!(control & kSwFlag)) {
+        if (asked && (control & kSwFlag)) return true;
+        if (!asked && !(control & kSwFlag)) {
             e_w32(mmio, kExtCnfCtrl, control | kSwFlag);
+            asked = true;
             if (e_r32(mmio, kExtCnfCtrl) & kSwFlag) return true;
         }
         e1000_sleep(ring, 1);
     }
+    if (asked) e_w32(mmio, kExtCnfCtrl, e_r32(mmio, kExtCnfCtrl) & ~kSwFlag);
     return false;
 }
 
-bool pch_phy_control(uintptr_t mmio, abi::IoRing& ring, bool write, uint16_t& data) {
-    // Standard MII control is register 0 at PHY address 2 on the 82579V.
-    constexpr uint32_t kPhyAddress = 2u << 21, kRead = 1u << 27, kWrite = 1u << 26;
-    constexpr uint32_t kReady = 1u << 28, kError = 1u << 30;
-    e_w32(mmio, kMdic, kPhyAddress | (write ? kWrite | data : kRead));
+void pch_release_phy(uintptr_t mmio) { e_w32(mmio, kExtCnfCtrl, e_r32(mmio, kExtCnfCtrl) & ~kSwFlag); }
+
+bool pch_mdic(uintptr_t mmio, abi::IoRing& ring, uint32_t phy, uint32_t reg, bool write, uint16_t& data) {
+    constexpr uint32_t kRead = 1u << 27, kWrite = 1u << 26, kReady = 1u << 28, kError = 1u << 30;
+    e_w32(mmio, kMdic, phy << 21 | reg << 16 | (write ? kWrite | data : kRead));
     for (unsigned tries = 0; tries < 10; ++tries) {
         const uint32_t result = e_r32(mmio, kMdic);
         if (result & kReady) {
-            if (result & kError) return false;
+            if ((result & kError) || (result >> 16 & 0x1Fu) != reg) return false;
             data = static_cast<uint16_t>(result);
             return true;
         }
@@ -117,23 +128,57 @@ bool pch_phy_control(uintptr_t mmio, abi::IoRing& ring, bool write, uint16_t& da
     return false;
 }
 
+// Clears and sets bits of a register on one of the pages from 768 on, which PHY address 1 serves.
+bool pch_phy_update(uintptr_t mmio, abi::IoRing& ring, uint32_t page, uint32_t reg, uint16_t clear, uint16_t set) {
+    constexpr uint32_t kPageSelect = 0x1F;
+    uint16_t v = static_cast<uint16_t>(page << 5);
+    if (!pch_mdic(mmio, ring, 1, kPageSelect, true, v) || !pch_mdic(mmio, ring, 1, reg, false, v)) return false;
+    v = static_cast<uint16_t>((v & ~clear) | set);
+    return pch_mdic(mmio, ring, 1, reg, true, v);
+}
+
+// Comes before all other PHY accesses.
+bool pch_slow_mdio(uintptr_t mmio, abi::IoRing& ring) { return pch_phy_update(mmio, ring, 769, 16, 0, 1u << 10); }
+
 void pch_start_link(uintptr_t mmio, abi::IoRing& ring) {
-    if ((e_r32(mmio, kStatus) & kLinkUp) || !pch_claim_phy(mmio, ring)) return;
-    uint16_t control = 0;
-    if (pch_phy_control(mmio, ring, false, control)) {
-        constexpr uint16_t kAutoNegotiate = 1u << 12, kRestartNegotiation = 1u << 9;
-        constexpr uint16_t kPowerDown = 1u << 11, kIsolate = 1u << 10;
-        control = static_cast<uint16_t>((control & ~(kPowerDown | kIsolate)) | kAutoNegotiate | kRestartNegotiation);
-        (void)pch_phy_control(mmio, ring, true, control);
+    if (e_r32(mmio, kStatus) & kLinkUp) return;
+    if (!pch_claim_phy(mmio, ring, 1000)) {
+        usr::KlogLine(ring).s("82579v: the firmware keeps the PHY, control ").x(e_r32(mmio, kExtCnfCtrl));
+        return;
     }
-    e_w32(mmio, kExtCnfCtrl, e_r32(mmio, kExtCnfCtrl) & ~kSwFlag);
+    constexpr uint16_t kAutoNegotiate = 1u << 12, kRestartNegotiation = 1u << 9;
+    constexpr uint16_t kPowerDown = 1u << 11, kIsolate = 1u << 10;
+    uint16_t control = 0;
+    // The MII control register is at PHY address 2.
+    bool ok = pch_slow_mdio(mmio, ring) && pch_mdic(mmio, ring, 2, 0, false, control);
+    if (ok) {
+        control = static_cast<uint16_t>((control & ~(kPowerDown | kIsolate)) | kAutoNegotiate | kRestartNegotiation);
+        ok = pch_mdic(mmio, ring, 2, 0, true, control);
+    }
+    if (!ok) usr::KlogLine(ring).s("82579v: the PHY does not answer, mdic ").x(e_r32(mmio, kMdic));
+    pch_release_phy(mmio);
+}
+
+// K1 power saving drops packets at 100 and 1000 MBit/s; 10 MBit/s needs longer beacons instead.
+bool pch_k1_workaround(uintptr_t mmio, abi::IoRing& ring) {
+    constexpr uint32_t kSpeedMask = 3u << 6, kBeaconMask = 7, kBeacon16us = 3;
+    constexpr uint16_t kK1Enable = 1u << 14;
+    if (!(e_r32(mmio, kStatus) & kSpeedMask)) {
+        e_w32(mmio, kFextNvm4, (e_r32(mmio, kFextNvm4) & ~kBeaconMask) | kBeacon16us);
+        return true;
+    }
+    if (!pch_claim_phy(mmio, ring, 10)) return false;
+    const bool ok = pch_slow_mdio(mmio, ring) && pch_phy_update(mmio, ring, 770, 17, kK1Enable, 0);
+    pch_release_phy(mmio);
+    return ok;
 }
 
 bool pch_reset(uintptr_t mmio, abi::IoRing& ring) {
-    if (!pch_quiesce(mmio, ring)) return false;
+    pch_quiesce(mmio, ring);
     const uint32_t ral = e_r32(mmio, kRal);
     const uint32_t rah = e_r32(mmio, kRah);
-    // Leave the PHY and its firmware-loaded settings intact across the MAC reset.
+    // Leave the PHY and its firmware-loaded settings intact across the MAC reset, which also drops the flag.
+    if (!pch_claim_phy(mmio, ring, 1000)) usr::KlogLine(ring).s("82579v: the firmware keeps the PHY, resetting anyway");
     e_w32(mmio, kCtrl, e_r32(mmio, kCtrl) | kMacReset);
     e1000_sleep(ring, 20);
     const uint32_t ctrl = e_r32(mmio, kCtrl);
@@ -153,7 +198,7 @@ bool pch_reset(uintptr_t mmio, abi::IoRing& ring) {
 }
 
 void e1000_pch_stop(NicDev* self, abi::IoRing& ring) {
-    (void)pch_quiesce(reinterpret_cast<E1000Dev*>(self)->mmio, ring);
+    pch_quiesce(reinterpret_cast<E1000Dev*>(self)->mmio, ring);
 }
 
 void e1000_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t frame_len) {
@@ -247,7 +292,18 @@ void e1000_ack_irq(NicDev* self) {
 }
 
 bool e1000_link_up(NicDev* self) {
-    return (e_r32(reinterpret_cast<E1000Dev*>(self)->mmio, kStatus) & kLinkUp) != 0u;
+    auto* d = reinterpret_cast<E1000Dev*>(self);
+    const bool up = (e_r32(d->mmio, kStatus) & kLinkUp) != 0u;
+    if (!up) {
+        d->k1_set = false;
+    } else if (d->pch && !d->k1_set) { // tried again at the next poll
+        d->k1_set = pch_k1_workaround(d->mmio, *d->ipc);
+        if (!d->k1_set && !d->k1_logged) {
+            d->k1_logged = true;
+            usr::KlogLine(*d->ipc).s("82579v: K1 stays on, packets may get lost");
+        }
+    }
+    return up;
 }
 
 } // namespace
@@ -260,6 +316,8 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.mmio = abi::pci_bar_va(pinfo, 0);
 
     const bool pch = pinfo.device == abi::kPciDevIntel82579V;
+    d.pch = pch;
+    d.ipc = &ring;
     if (pch) {
         if (!pch_reset(d.mmio, ring)) return nullptr;
     } else {

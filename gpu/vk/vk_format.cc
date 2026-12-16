@@ -114,6 +114,13 @@ const FormatInfo& format_info(VkFormat f) {
     return i < sizeof(t) / sizeof(t[0]) ? t[i] : none;
 }
 
+VkSampleCountFlags sample_counts(const Conn& c, bool sampled) {
+    constexpr uint32_t kAll = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT |
+                              VK_SAMPLE_COUNT_16_BIT; // counts with standard sample locations in the pipe
+    if (sampled && !(c.pipe.features & abi::kPipeFeatTexMs)) return VK_SAMPLE_COUNT_1_BIT;
+    return (c.pipe.sample_counts & kAll) | VK_SAMPLE_COUNT_1_BIT;
+}
+
 VkFormatProperties format_props(const Conn& c, VkFormat f) {
     VkFormatProperties p{};
     const FormatInfo& fi = format_info(f);

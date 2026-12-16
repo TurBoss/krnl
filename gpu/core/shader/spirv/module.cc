@@ -45,7 +45,7 @@ constexpr uint32_t kCaps[] = {
     CapMatrix, CapShader, CapClipDistance, CapCullDistance, CapImageCubeArray, CapSampled1D, CapImage1D,
     CapSampledCubeArray, CapImageQuery, CapDerivativeControl, CapUniformBufferArrayDynamicIndexing,
     CapSampledImageArrayDynamicIndexing, CapStorageImageExtendedFormats, CapStorageImageReadWithoutFormat,
-    CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer,
+    CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer, CapGeometry, CapGeometryPointSize,
 };
 
 void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
@@ -260,7 +260,7 @@ bool Front::pass_a() {
         case OpEntryPoint: {
             uint32_t words;
             if (in.wc < 4 || !str_ok(in, 3, words)) return fail("bad entry point");
-            const uint32_t model = opt_.stage == Stage::kVertex ? 0 : opt_.stage == Stage::kFragment ? 4 : 5;
+            const uint32_t model = opt_.stage == Stage::kVertex ? 0 : opt_.stage == Stage::kGeometry ? 3 : opt_.stage == Stage::kFragment ? 4 : 5;
             if (entry_func_ == kNo && in[1] == model && (!opt_.entry || str_eq(in, 3, opt_.entry)))
                 entry_func_ = in[2], entry_ = off;
             break;
@@ -276,6 +276,22 @@ bool Front::pass_a() {
             case ModeEarlyFragmentTests: early_ = true; break;
             case ModeDepthReplacing: depth_repl_ = true; break;
             case ModeDepthGreater: case ModeDepthLess: case ModeDepthUnchanged: break;
+            case ModeInputPoints: m_.gs_in = GsPrim::kPoints, gs_modes_ |= 1; break;
+            case ModeInputLines: m_.gs_in = GsPrim::kLines, gs_modes_ |= 1; break;
+            case ModeInputLinesAdjacency: m_.gs_in = GsPrim::kLinesAdj, gs_modes_ |= 1; break;
+            case ModeTriangles: m_.gs_in = GsPrim::kTriangles, gs_modes_ |= 1; break;
+            case ModeInputTrianglesAdjacency: m_.gs_in = GsPrim::kTrianglesAdj, gs_modes_ |= 1; break;
+            case ModeOutputPoints: m_.gs_out = GsPrim::kPoints, gs_modes_ |= 2; break;
+            case ModeOutputLineStrip: m_.gs_out = GsPrim::kLines, gs_modes_ |= 2; break;
+            case ModeOutputTriangleStrip: m_.gs_out = GsPrim::kTriangles, gs_modes_ |= 2; break;
+            case ModeOutputVertices:
+                if (in.wc < 4 || in[3] > kMaxGsVertices) return fail("bad output vertex count", in[3]);
+                m_.gs_max_vertices = static_cast<uint16_t>(in[3]), gs_modes_ |= 4;
+                break;
+            case ModeInvocations:
+                if (in.wc < 4 || !in[3] || in[3] > kMaxGsInvocations) return fail("bad invocation count", in[3]);
+                m_.gs_invocations = static_cast<uint8_t>(in[3]);
+                break;
             case ModeLocalSize:
             case ModeLocalSizeId:
                 if (in.wc < 6) return fail("short instruction", in.op);
@@ -890,7 +906,15 @@ bool Front::define_var(const In& in, bool local) {
     v.id = in[2], v.sc = sc, v.type = vtype;
     const uint32_t init = in.wc >= 5 ? in[4] : kNo;
     switch (sc) {
-    case ScInput: v.backing = kBIn; break;
+    case ScInput: {
+        v.backing = kBIn;
+        const uint32_t bi = deco(in[2]).builtin;
+        if (m_.stage != Stage::kGeometry || bi == BiPrimitiveId || bi == BiInvocationId) break;
+        const Type* e = t->kind == kTArr ? ty(t->elem) : nullptr;
+        if (!e || !e->slots || e->slots == kNo || t->count != gs_prim_vertices(m_.gs_in)) return fail("bad geometry shader input");
+        v.vslots = e->slots;
+        break;
+    }
     case ScOutput:
     case ScPrivate:
     case ScFunction:
@@ -986,16 +1010,32 @@ bool Front::map_input(Var& v) {
     leaves_.clear();
     const Deco d = deco(v.id);
     uint32_t loc = d.location;
-    if (!collect_io(v.type, d, loc, 0, d.flags, d.builtin, 0)) return false;
+    const uint32_t nv = v.vslots ? t->count : 1;
+    if (!collect_io(v.vslots ? t->elem : v.type, d, loc, 0, d.flags, d.builtin, 0)) return false;
     const uint32_t base = srcs_alloc(t->slots);
     if (!ok()) return false;
     const bool fs = m_.stage == Stage::kFragment;
-    for (const IoLeaf& l : leaves_) {
+    for (IoLeaf& l : leaves_) {
         Sem sem = Sem::kGeneric;
         uint32_t index = 0;
         if (m_.stage == Stage::kCompute) {
             if (l.builtin == kNo) return fail("compute shader input without built-in");
             if (!compute_input(l.builtin, sem)) return false;
+        } else if (m_.stage == Stage::kGeometry && l.builtin != kNo) {
+            switch (l.builtin) {
+            case BiPrimitiveId: sem = Sem::kPrimitiveId; break;
+            case BiInvocationId: sem = Sem::kInvocationId; break;
+            case BiPosition: sem = Sem::kPosition; break;
+            case BiPointSize: sem = Sem::kPointSize; break;
+            case BiClipDistance:
+                if (l.belem >= 8) return fail("bad clip distance");
+                sem = Sem::kClipDist, index = l.belem / 4, l.comp = static_cast<uint8_t>(l.belem % 4);
+                break;
+            case BiCullDistance: // no cull distance support: reads are undefined
+                for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = imm_s(0);
+                continue;
+            default: return fail("unsupported input built-in", l.builtin);
+            }
         } else if (l.builtin != kNo) {
             switch (l.builtin) {
             case BiVertexIndex: case BiVertexId: if (fs) return fail("bad input built-in", l.builtin); sem = Sem::kVertexId; break;
@@ -1003,6 +1043,8 @@ bool Front::map_input(Var& v) {
             case BiFragCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kFragCoord; break;
             case BiFrontFacing: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kFrontFace; break;
             case BiPointCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPointCoord; break;
+            case BiPrimitiveId: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPrimitiveId; break;
+            case BiLayer: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kLayer; break;
             default: return fail("unsupported input built-in", l.builtin);
             }
         } else {
@@ -1011,7 +1053,7 @@ bool Front::map_input(Var& v) {
             index = l.loc;
         }
         Interp ip = Interp::kSmooth;
-        if (m_.stage == Stage::kCompute) ip = Interp::kFlat;
+        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer) ip = Interp::kFlat;
         else if (l.flags & kDFlat || (fs && l.scalar != kTFloat && l.builtin == kNo)) ip = Interp::kFlat;
         else if (l.flags & kDNoPersp) ip = Interp::kNoPerspective;
         const uint8_t mask = static_cast<uint8_t>(mask_n(l.n) << l.comp);
@@ -1020,7 +1062,8 @@ bool Front::map_input(Var& v) {
         m_.inputs[r].mask |= mask;
         if (l.flags & kDCentroid) m_.inputs[r].centroid = true;
         const uint8_t c = l.comp;
-        srcs_[base + l.slot] = isrc(r, swz(c, static_cast<uint8_t>(c + 1 > 3 ? 3 : c + 1), static_cast<uint8_t>(c + 2 > 3 ? 3 : c + 2), 3));
+        const uint8_t sw = swz(c, static_cast<uint8_t>(c + 1 > 3 ? 3 : c + 1), static_cast<uint8_t>(c + 2 > 3 ? 3 : c + 2), 3);
+        for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = gsrc(k, r, sw);
         if (refl_) {
             IoBinding b;
             b.location = l.builtin == kNo ? l.loc : kNo, b.builtin = l.builtin, b.component = l.comp, b.comps = l.n;
@@ -1056,6 +1099,10 @@ bool Front::map_outputs() {
                     if (l.belem + 1 > clip) clip = l.belem + 1;
                     break;
                 case BiCullDistance: continue; // ignored: no cull distance support
+                case BiLayer: case BiPrimitiveId:
+                    if (m_.stage != Stage::kGeometry) return fail("bad output built-in", l.builtin);
+                    sem = l.builtin == BiLayer ? Sem::kLayer : Sem::kPrimitiveId, n = 1;
+                    break;
                 case BiFragDepth: if (!fs) return fail("bad output built-in", l.builtin); sem = Sem::kDepth, n = 1; break;
                 default: return fail("unsupported output built-in", l.builtin);
                 }
@@ -1277,6 +1324,7 @@ bool Front::run() {
     if (!pass_a() || !finish_decorations() || !pass_b()) return false;
     if (opt_.stage == Stage::kFragment && !upper_left_) return fail("fragment shader without OriginUpperLeft");
     if (opt_.stage == Stage::kCompute && !compute_modes()) return false;
+    if (opt_.stage == Stage::kGeometry && gs_modes_ != 7) return fail("geometry shader without primitive types or vertex count");
     work_max_ = uint64_t{n_} * 64 + (1u << 20);
 
     const Func& f = funcs_[ids_[entry_func_].a];
@@ -1289,7 +1337,9 @@ bool Front::run() {
     (void)pend;
     if (!ok()) return false;
     // A trailing return of main is at nesting depth 0: its output copy marker ends the shader.
-    if (!code_.empty() && code_.back().op == Op::kRet && code_.size() >= 2 && code_[code_.size() - 2].op == Op::kNop)
+    if (m_.stage == Stage::kGeometry) { // OpEmitVertex copied the outputs
+        if (!code_.empty() && code_.back().op == Op::kRet) code_.pop();
+    } else if (!code_.empty() && code_.back().op == Op::kRet && code_.size() >= 2 && code_[code_.size() - 2].op == Op::kNop)
         code_.pop();
     else
         emit(Op::kNop).unit = 1; // final output copies

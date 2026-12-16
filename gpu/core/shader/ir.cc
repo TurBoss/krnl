@@ -38,7 +38,7 @@ uint32_t f2u(float f) {
 bool sem_ok(Stage st, bool out, Sem s) {
     if (st == Stage::kCompute) return !out && s >= Sem::kLocalId && s <= Sem::kLocalIndex;
     if (st == Stage::kVertex && !out) return s == Sem::kGeneric || s == Sem::kVertexId || s == Sem::kInstanceId;
-    if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || (out && s == Sem::kLayer))) return true;
+    if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || s == (out ? Sem::kLayer : Sem::kInvocationId))) return true;
     if (st == Stage::kVertex || st == Stage::kGeometry)
         return s == Sem::kGeneric || s == Sem::kPosition || s == Sem::kColor || s == Sem::kBackColor ||
                s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPointSize || s == Sem::kClipDist;
@@ -52,7 +52,7 @@ bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
     if (v.size() > kMaxIo) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kColor1 || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kInvocationId || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)
@@ -75,7 +75,7 @@ bool src_ok(const Module& m, const Src& s) {
     case File::kTemp: return s.index < m.temps && (s.rel == kNoRel || in_array(m, s.index));
     case File::kInput:
         if (s.index >= m.inputs.size()) return false;
-        if (m.stage != Stage::kGeometry || m.inputs[s.index].sem == Sem::kPrimitiveId) return s.rel == kNoRel && !s.buf;
+        if (m.stage != Stage::kGeometry || gs_prim_input(m.inputs[s.index].sem)) return s.rel == kNoRel && !s.buf;
         return s.buf < gs_prim_vertices(m.gs_in);
     case File::kOutput: return s.rel == kNoRel && s.index < m.outputs.size();
     case File::kImm: return s.rel == kNoRel && s.index < m.imm.size() / 4;
@@ -290,6 +290,23 @@ bool has_gather_lodq(const Module& m) {
     return false;
 }
 
+static bool float_ret(const Module& m, uint8_t unit) {
+    for (const Sampler& sp : m.samplers)
+        if (sp.unit == unit) return sp.ret == TexRet::kFloat;
+    return true;
+}
+
+static bool cube_filtered(const Module& m, const Inst& i) {
+    return (i.op == Op::kTex || i.op == Op::kTxb || i.op == Op::kTxl || i.op == Op::kTxd) &&
+           (i.target == TexTarget::kCube || i.target == TexTarget::kShadowCube) && float_ret(m, i.unit);
+}
+
+bool has_cube_filtering(const Module& m) {
+    for (const Inst& i : m.code)
+        if (cube_filtered(m, i)) return true;
+    return false;
+}
+
 namespace {
 
 struct Lower {
@@ -304,16 +321,19 @@ struct Lower {
         m.emit(o, rdst(t, mask), a, b, c);
         return t;
     }
-    // Float size of level 0 of the instruction's texture
-    uint32_t size(const Inst& i) {
+    // Float size of level 0 (or the i32 level lod) of the instruction's texture
+    uint32_t size(const Inst& i, const Src* lod = nullptr) {
         const uint32_t sz = m.temp();
-        Inst& q = m.emit(Op::kTxs, rdst(sz), msrc(zero_i));
+        Inst& q = m.emit(Op::kTxs, rdst(sz), lod ? *lod : msrc(zero_i));
         q.unit = i.unit, q.target = i.target;
         m.emit(Op::kI2F, rdst(sz), rsrc(sz));
         return sz;
     }
-    // Cube direction d: face coordinates (s, t) in .xy of the result, |ma| in .z; axes of s and t in sa / ta
-    uint32_t cube_face(const Src& d, uint32_t& sa, uint32_t& ta) {
+    // Cube direction d: face coordinates (s, t) in .xy of the result, |ma| in .z; axes of s and t in sa / ta,
+    // optionally the signed major axis (ma along it) in mv, whether it is X in isx.x and the face (0..5 = +X -X
+    // +Y -Y +Z -Z) in face.x
+    uint32_t cube_face(const Src& d, uint32_t& sa, uint32_t& ta, uint32_t* mv = nullptr, uint32_t* isx_out = nullptr,
+                       uint32_t* face = nullptr) {
         const Src x = swizzled(d, swz_rep(0)), y = swizzled(d, swz_rep(1)), z = swizzled(d, swz_rep(2));
         const uint32_t isx = op2(Op::kAnd, 1, rsrc(op2(Op::kSge, 1, abs(x), abs(y))), rsrc(op2(Op::kSge, 1, abs(x), abs(z))));
         const uint32_t isy = op2(Op::kAnd, 1, rsrc(op1(Op::kNot, 1, rsrc(isx, swz_rep(0)))), rsrc(op2(Op::kSge, 1, abs(y), abs(z))));
@@ -338,6 +358,19 @@ struct Lower {
         m.emit(Op::kMov, rdst(ta), cf(0));
         m.emit(Op::kSel, rdst(ta, 2), by, cf(0), cg(1));
         m.emit(Op::kSel, rdst(ta, 4), by, rsrc(sg, swz_rep(1)), cf(0));
+        if (mv) {
+            *mv = m.temp();
+            m.emit(Op::kMov, rdst(*mv), cf(0));
+            m.emit(Op::kSel, rdst(*mv, 1), bx, rsrc(sg, swz_rep(0)), cf(0));
+            m.emit(Op::kSel, rdst(*mv, 2), by, rsrc(sg, swz_rep(1)), cf(0));
+            m.emit(Op::kSel, rdst(*mv, 4), bx, cf(0), rsrc(op3(Op::kSel, 1, by, cf(0), rsrc(sg, swz_rep(2))), swz_rep(0)));
+        }
+        if (isx_out) *isx_out = isx;
+        if (face) {
+            const uint32_t nf = op3(Op::kSel, 7, rsrc(op2(Op::kSlt, 7, rsrc(sg), cf(0))), cf(2), cf(0));
+            const uint32_t fy = op2(Op::kAdd, 1, rsrc(nf, swz_rep(1)), cg(0)), fz = op3(Op::kMad, 1, cg(0), cg(0), rsrc(nf, swz_rep(2)));
+            *face = op3(Op::kSel, 1, bx, rsrc(nf, swz_rep(0)), rsrc(op3(Op::kSel, 1, by, rsrc(fy, swz_rep(0)), rsrc(fz, swz_rep(0))), swz_rep(0)));
+        }
         return r;
     }
     static bool rect(TexTarget t) { return t == TexTarget::kRect || t == TexTarget::kShadowRect; }
@@ -395,6 +428,162 @@ struct Lower {
         m.emit(Op::kMov, i.dst, rsrc(res));
     }
 
+    static Src x(const Src& s) { return swizzled(s, swz_rep(0)); }
+    static Src rx(uint32_t t, uint8_t c = 0) { return rsrc(t, swz_rep(c)); }
+    // a + (b - a) w
+    uint32_t lerp(uint8_t mask, const Src& a, const Src& b, const Src& w) { return op3(Op::kMad, mask, rsrc(op2(Op::kAdd, mask, b, neg(a))), w, a); }
+
+    // Seamless cube filtering when vec4 1 .y of the unit's parameters is set, else the instruction itself: the
+    // footprint texels are fetched on unit su (the faces as 2D array layers) where the direction through their
+    // centre points, so those past a face edge come from the adjacent face (Vulkan "Cube Map Edge Handling")
+    void seamless(const Inst& i, uint16_t binding, uint8_t su) {
+        const bool sh = i.target == TexTarget::kShadowCube;
+        const uint32_t pu = i.unit * kLodqVec4sPerUnit;
+        const Src p0 = csrc(binding, pu), p1 = csrc(binding, pu + 1), p2 = csrc(binding, pu + 2);
+        auto pc = [](const Src& p, uint8_t c) { return swizzled(p, swz_rep(c)); };
+        const uint32_t res = m.temp(), c = op1(Op::kMov, kMaskAll, i.src[0]);
+        m.emit(Op::kIf, {}, pc(p1, 1));
+        uint32_t sa, ta, mv, isx;
+        const uint32_t st = cube_face(rsrc(c), sa, ta, &mv, &isx);
+        // LOD from texel space derivatives of (s, t) on the face: implicit ones by the quotient rule,
+        // ds = (dsc - (sc / ma) dma) / (2 ma), explicit ones as differences s(d + dx) - s(d) (as sw_tex)
+        uint32_t lam;
+        if (i.op == Op::kTxl) {
+            lam = op1(Op::kMov, 1, x(i.src[1]));
+        } else if (i.op != Op::kTxd && m.stage != Stage::kFragment) {
+            lam = op1(Op::kMov, 1, cf(0));
+        } else {
+            const uint32_t uv = op3(Op::kMad, 3, rsrc(st), cg(0), cg(1)), n0 = size(i);
+            const uint32_t k = op2(Op::kMul, 1, rx(n0), rx(op1(Op::kRcp, 1, rx(st, 2))));
+            m.emit(Op::kMul, rdst(k, 1), rx(k), cf(1));
+            uint32_t r[2];
+            for (uint32_t a = 0; a < 2; ++a) {
+                const uint32_t dst = m.temp();
+                if (i.op == Op::kTxd) {
+                    const uint32_t q = op2(Op::kAdd, 7, rsrc(c), i.src[1 + a]), qm = op2(Op::kDp3, 1, rsrc(q), rsrc(mv));
+                    const uint32_t qi = op3(Op::kSel, 1, rx(op2(Op::kSgt, 1, rx(qm), cf(0))), rx(op1(Op::kRcp, 1, rx(qm))), cf(0));
+                    m.emit(Op::kDp3, rdst(dst, 1), rsrc(q), rsrc(sa));
+                    m.emit(Op::kDp3, rdst(dst, 2), rsrc(q), rsrc(ta));
+                    m.emit(Op::kMul, rdst(dst, 3), rsrc(dst), rx(qi));
+                    m.emit(Op::kAdd, rdst(dst, 3), rsrc(dst), neg(rsrc(uv)));
+                    m.emit(Op::kMul, rdst(dst, 3), rsrc(dst), rx(n0));
+                    m.emit(Op::kMul, rdst(dst, 3), rsrc(dst), cf(1));
+                } else {
+                    const Src d = rsrc(op1(a ? Op::kDdy : Op::kDdx, 7, rsrc(c)));
+                    const uint32_t dma = op2(Op::kDp3, 1, d, rsrc(mv));
+                    m.emit(Op::kDp3, rdst(dst, 1), d, rsrc(sa));
+                    m.emit(Op::kDp3, rdst(dst, 2), d, rsrc(ta));
+                    m.emit(Op::kMad, rdst(dst, 3), neg(rsrc(uv)), rx(dma), rsrc(dst));
+                    m.emit(Op::kMul, rdst(dst, 3), rsrc(dst), rx(k));
+                }
+                r[a] = op2(Op::kDp2, 1, rsrc(dst), rsrc(dst));
+            }
+            lam = op1(Op::kLog2, 1, rx(op2(Op::kMax, 1, rx(r[0]), rx(r[1]))));
+            m.emit(Op::kMul, rdst(lam, 1), rx(lam), cf(1));
+            if (i.op == Op::kTxb) m.emit(Op::kAdd, rdst(lam, 1), rx(lam), x(i.src[1]));
+        }
+        const uint32_t lm = op2(Op::kMin, 1, rx(op2(Op::kMax, 1, rx(op2(Op::kAdd, 1, rx(lam), pc(p0, 1))), pc(p0, 2))), pc(p0, 3));
+        // Minification past 0.5 for a linear magnification with nearest minification and mipmaps, else past 0
+        const Src mode = pc(p0, 0), last = pc(p1, 0), magl = pc(p1, 2), minl = pc(p1, 3);
+        const uint32_t ml = op3(Op::kMad, 1, neg(magl), minl, magl);
+        const uint32_t cthr = op3(Op::kSel, 1, rx(op2(Op::kSgt, 1, mode, cf(0))), rx(op2(Op::kMul, 1, rx(ml), cf(1))), cf(0));
+        const uint32_t minify = op2(Op::kSgt, 1, rx(lm), rx(cthr));
+        const uint32_t lin = op3(Op::kSel, 1, rx(minify), minl, magl);
+        // Levels as sw_tex sample_lane: nearest ceil(lm + 0.5) - 1, linear floor(lm) and the next with the fraction
+        const uint32_t dn = op3(Op::kSel, 1, rx(op2(Op::kSle, 1, rx(lm), cf(1))), cf(0),
+                                rsrc(op2(Op::kAdd, 1, rx(op1(Op::kCeil, 1, rx(op2(Op::kAdd, 1, rx(lm), cf(1))))), cg(1)), swz_rep(0)));
+        const uint32_t lp = op2(Op::kMax, 1, rx(lm), cf(0)), fl = op1(Op::kFloor, 1, rx(lp));
+        const uint32_t fr = op3(Op::kSel, 1, rx(op2(Op::kSge, 1, rx(fl), last)), cf(0), rx(op2(Op::kAdd, 1, rx(lp), neg(rx(fl)))));
+        const uint32_t isn = op2(Op::kSeq, 1, mode, cf(2)), isl = op2(Op::kSeq, 1, mode, cg(0));
+        const uint32_t l0 = op3(Op::kSel, 1, rx(isn), rx(op2(Op::kMin, 1, rx(dn), last)),
+                                rx(op3(Op::kSel, 1, rx(isl), rx(op2(Op::kMin, 1, rx(fl), last)), cf(0))));
+        m.emit(Op::kSel, rdst(l0, 1), rx(minify), rx(l0), cf(0));
+        const uint32_t frac = op3(Op::kSel, 1, rx(isl), rx(fr), cf(0));
+        m.emit(Op::kSel, rdst(frac, 1), rx(minify), rx(frac), cf(0));
+        const uint32_t l1 = op2(Op::kMin, 1, rx(op2(Op::kAdd, 1, rx(l0), cf(2))), last);
+        uint32_t ref = 0;
+        if (sh) {
+            // the reference clamps to [0, 1] for fixed point depth formats (vec4 2 .w)
+            ref = op1(Op::kMov, 1, rx(c, 3));
+            const uint32_t rs = m.temp();
+            Dst d = rdst(rs, 1);
+            d.sat = true;
+            m.emit(Op::kMov, d, rx(c, 3));
+            m.emit(Op::kSel, rdst(ref, 1), pc(p2, 3), rx(rs), rx(ref));
+        }
+        const uint8_t vm = sh ? 1 : kMaskAll;
+        // one level: the nearest texel, with linear filtering the other three of the 2x2 footprint
+        auto level = [&](uint32_t lsel) {
+            const Src lf = rx(lsel);
+            const uint32_t li = op1(Op::kF2I, 1, lf);
+            const Src lis = rx(li);
+            const uint32_t n = op1(Op::kMov, 1, rx(size(i, &lis))), inv = op1(Op::kRcp, 1, rx(n));
+            const uint32_t nm1 = op2(Op::kAdd, 1, rx(n), cg(1));
+            // footprint origin floor(st n - 0.5) and weights for linear filtering, the texel floor(st n) for nearest
+            const uint32_t f = op3(Op::kMad, 3, rsrc(st), rx(n), neg(rx(op2(Op::kMul, 1, rx(lin), cf(1)))));
+            const uint32_t o = op1(Op::kFloor, 3, rsrc(f)), w = op2(Op::kMul, 3, rsrc(op2(Op::kAdd, 3, rsrc(f), neg(rsrc(o)))), rx(lin));
+            // corner texels: the shorter of the two outside axes as sw_tex's cube_face ties (X before Y before Z)
+            const uint32_t shrink = op2(Op::kMul, 1, rx(op2(Op::kAdd, 1, rx(n), cg(1))), rx(op1(Op::kRcp, 1, rx(op2(Op::kAdd, 1, rx(n), cf(2))))));
+            auto tap = [&](uint32_t t) {
+                // face coordinates 2 (i + 0.5) / n - 1 of the texel centre
+                const uint32_t cc = op2(Op::kAdd, 3, rsrc(o), cf(t & 1 ? 3 : 1));
+                m.emit(Op::kAdd, rdst(cc, 2), rx(o, 1), cf(t & 2 ? 3 : 1));
+                m.emit(Op::kMul, rdst(cc, 3), rsrc(cc), rx(inv));
+                m.emit(Op::kMad, rdst(cc, 3), rsrc(cc), cg(0), cg(1));
+                const uint32_t out = op2(Op::kSgt, 3, abs(rsrc(cc)), cf(2));
+                const uint32_t corner = op2(Op::kAnd, 1, rx(out), rx(out, 1));
+                const uint32_t sc = op2(Op::kMul, 3, rsrc(cc), rx(shrink));
+                m.emit(Op::kSel, rdst(sc, 1), rx(isx), rx(sc), rx(cc));
+                m.emit(Op::kSel, rdst(sc, 2), rx(isx), rx(cc, 1), rx(sc, 1));
+                m.emit(Op::kSel, rdst(cc, 3), rx(corner), rsrc(sc), rsrc(cc));
+                // the face and texel the direction through the centre selects, fetched from the faces as layers
+                const uint32_t dir = op3(Op::kMad, 7, rx(cc), rsrc(sa), rsrc(mv));
+                m.emit(Op::kMad, rdst(dir, 7), rx(cc, 1), rsrc(ta), rsrc(dir));
+                uint32_t sa2, ta2, fc;
+                const uint32_t st2 = cube_face(rsrc(dir), sa2, ta2, nullptr, nullptr, &fc);
+                const uint32_t ij = op2(Op::kMul, 3, rsrc(st2), rx(n));
+                m.emit(Op::kFloor, rdst(ij, 3), rsrc(ij));
+                m.emit(Op::kMax, rdst(ij, 3), rsrc(ij), cf(0));
+                m.emit(Op::kMin, rdst(ij, 3), rsrc(ij), rx(nm1));
+                m.emit(Op::kMov, rdst(ij, 4), rx(fc));
+                m.emit(Op::kF2I, rdst(ij, 7), rsrc(ij));
+                const uint32_t r = m.temp();
+                Inst& q = m.emit(Op::kTxf, rdst(r), rsrc(ij), lis);
+                q.unit = su, q.target = TexTarget::k2DArray;
+                if (sh) { // compare result for ref < texel, ref == texel, ref > texel
+                    const Src dv = rx(r);
+                    const uint32_t gt = op3(Op::kSel, 1, rx(op2(Op::kSeq, 1, rx(ref), dv)), pc(p2, 1), pc(p2, 2));
+                    m.emit(Op::kSel, rdst(r, 1), rx(op2(Op::kSlt, 1, rx(ref), dv)), pc(p2, 0), rx(gt));
+                }
+                return r;
+            };
+            const uint32_t t0 = tap(0), lv = op1(Op::kMov, vm, rsrc(t0));
+            m.emit(Op::kIf, {}, rx(lin));
+            const uint32_t t1 = tap(1), r0 = lerp(vm, rsrc(t0), rsrc(t1), rx(w));
+            const uint32_t t2 = tap(2), t3 = tap(3), r1 = lerp(vm, rsrc(t2), rsrc(t3), rx(w));
+            m.emit(Op::kMov, rdst(lv, vm), rsrc(lerp(vm, rsrc(r0), rsrc(r1), rx(w, 1))));
+            m.emit(Op::kEndIf);
+            return lv;
+        };
+        // the second level only with a blend weight
+        const uint32_t v = level(l0);
+        m.emit(Op::kIf, {}, rx(op2(Op::kSne, 1, rx(frac), cf(0))));
+        const uint32_t v1 = level(l1);
+        m.emit(Op::kMov, rdst(v, vm), rsrc(lerp(vm, rsrc(v), rsrc(v1), rx(frac))));
+        m.emit(Op::kEndIf);
+        if (sh) // the compare result (r, 0, 0, 1) through the texture swizzle: r A + B
+            m.emit(Op::kMad, rdst(res), rx(v), csrc(binding, pu + 3), csrc(binding, pu + 4));
+        else
+            m.emit(Op::kMov, rdst(res), rsrc(v));
+        m.emit(Op::kElse);
+        Inst o = i;
+        o.dst = rdst(res);
+        o.src[0] = rsrc(c);
+        m.code.push(o);
+        m.emit(Op::kEndIf);
+        m.emit(Op::kMov, i.dst, rsrc(res));
+    }
+
     void lodq(const Inst& i, uint16_t binding) {
         const uint32_t c = op1(Op::kMov, kMaskAll, i.src[0]), sz = size(i);
         uint8_t n = 2;
@@ -433,12 +622,19 @@ struct Lower {
 
 } // namespace
 
-bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out) {
+bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out, const uint8_t* seam_unit) {
     if (!out.copy_header(in)) return false;
     out.code.clear();
     Lower l{out, out.imm_u(0, 0, 0, 0), out.imm_f(0.0f, 0.5f, 1.0f, 1.5f), out.imm_f(2.0f, -1.0f, 0.5f, 0.0f), gather_unit};
-    uint32_t units = 0;
+    uint32_t units = 0, seam = 0;
     for (const Inst& i : in.code) {
+        if (seam_unit && cube_filtered(in, i)) {
+            if (!(seam >> seam_unit[i.unit] & 1)) out.sampler(seam_unit[i.unit], TexTarget::k2DArray, TexRet::kFloat);
+            seam |= 1u << seam_unit[i.unit];
+            l.seamless(i, lod_binding, seam_unit[i.unit]);
+            units = i.unit + 1u > units ? i.unit + 1u : units;
+            continue;
+        }
         if (i.op == Op::kTg4) {
             const TexRet ret = [&] {
                 for (const Sampler& sp : in.samplers)
@@ -457,9 +653,61 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
 
 bool Module::copy_header(const Module& m) {
     stage = m.stage, early_depth = m.early_depth, color0_all = m.color0_all, temps = m.temps;
-    gs_in = m.gs_in, gs_out = m.gs_out, gs_max_vertices = m.gs_max_vertices;
+    gs_in = m.gs_in, gs_out = m.gs_out, gs_max_vertices = m.gs_max_vertices, gs_invocations = m.gs_invocations;
     return inputs.copy_from(m.inputs) && outputs.copy_from(m.outputs) && cbufs.copy_from(m.cbufs) &&
            samplers.copy_from(m.samplers) && arrays.copy_from(m.arrays) && imm.copy_from(m.imm) && copy_compute(m, *this);
+}
+
+const char* lower_gs_invocations(const Module& in, Module& out) {
+    const uint32_t n = in.gs_invocations;
+    if (in.stage != Stage::kGeometry || n < 2) return "not a geometry shader with several invocations";
+    if (uint32_t{in.gs_max_vertices} * n > kMaxGsVertices) return "geometry shader invocations times max_vertices exceed 1024";
+    if (!out.copy_header(in)) return "out of memory";
+    out.code.clear();
+    out.gs_invocations = 1, out.gs_max_vertices = static_cast<uint16_t>(in.gs_max_vertices * n);
+    uint32_t inv = kNoRel;
+    for (uint32_t i = 0; i < in.inputs.size(); ++i)
+        if (in.inputs[i].sem == Sem::kInvocationId) inv = i;
+    // RET inside a loop of the body leaves through a flag tested after each loop
+    bool nested_ret = false;
+    for (uint32_t i = 0, depth = 0; i < in.code.size(); ++i) {
+        const Op op = in.code[i].op;
+        depth += op == Op::kLoop, depth -= op == Op::kEndLoop;
+        nested_ret = nested_ret || (op == Op::kRet && depth);
+    }
+    const uint32_t cnt = out.temp(), cond = out.temp(), done = nested_ret ? out.temp() : 0;
+    const uint32_t c = out.imm_u(~0u, 1, n, 0);
+    out.emit(Op::kMov, rdst(cnt, 1), msrc(c, swz_rep(0)));
+    out.emit(Op::kLoop);
+    out.emit(Op::kEndPrim);
+    out.emit(Op::kIAdd, rdst(cnt, 1), rsrc(cnt, swz_rep(0)), msrc(c, swz_rep(1)));
+    out.emit(Op::kIGe, rdst(cond, 1), rsrc(cnt, swz_rep(0)), msrc(c, swz_rep(2)));
+    out.emit(Op::kIf, {}, rsrc(cond, swz_rep(0)));
+    out.emit(Op::kBreak);
+    out.emit(Op::kEndIf);
+    if (nested_ret) out.emit(Op::kMov, rdst(done, 1), msrc(c, swz_rep(3)));
+    uint32_t depth = 0;
+    for (const Inst& i : in.code) {
+        if (i.op == Op::kRet) {
+            if (depth) out.emit(Op::kMov, rdst(done, 1), msrc(c, swz_rep(0))), out.emit(Op::kBreak);
+            else out.emit(Op::kCont);
+            continue;
+        }
+        Inst t = i;
+        for (Src& sr : t.src)
+            if (sr.file == File::kInput && sr.index == inv && sr.rel == kNoRel) sr.file = File::kTemp, sr.index = cnt, sr.buf = 0;
+        out.code.push(t);
+        depth += i.op == Op::kLoop;
+        if (i.op != Op::kEndLoop) continue;
+        if (nested_ret) {
+            out.emit(Op::kIf, {}, rsrc(done, swz_rep(0)));
+            out.emit(depth == 1 ? Op::kCont : Op::kBreak);
+            out.emit(Op::kEndIf);
+        }
+        --depth;
+    }
+    out.emit(Op::kEndLoop);
+    return out.failed() ? "out of memory" : nullptr;
 }
 
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out) {
@@ -790,7 +1038,7 @@ bool validate(const Module& m, const char** err) {
             if (m.images[j].unit == im.unit) return fail("duplicate image unit");
     }
     if (m.gs_in > GsPrim::kTrianglesAdj || (m.gs_out != GsPrim::kPoints && m.gs_out != GsPrim::kLines && m.gs_out != GsPrim::kTriangles) ||
-        m.gs_max_vertices > kMaxGsVertices)
+        m.gs_max_vertices > kMaxGsVertices || !m.gs_invocations || m.gs_invocations > kMaxGsInvocations)
         return fail("bad geometry layout");
     uint64_t array_temps = 0;
     for (const TempArray& a : m.arrays) array_temps += a.len;
@@ -907,7 +1155,7 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     w.u32(static_cast<uint32_t>(m.code.size()));
     w.u32(static_cast<uint32_t>(m.sbufs.size())), w.u32(static_cast<uint32_t>(m.images.size()));
     w.u32(m.local_size[0]), w.u32(m.local_size[1]), w.u32(m.local_size[2]), w.u32(m.shared_bytes);
-    w.u32(m.gs_max_vertices);
+    w.u16(m.gs_max_vertices), w.u8(m.gs_invocations), w.u8(0);
     const Vec<Io>* io[] = {&m.inputs, &m.outputs};
     for (const Vec<Io>* v : io)
         for (const Io& a : *v)
@@ -948,8 +1196,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
     const uint32_t nb = r.u32(), ng = r.u32();
     for (uint32_t& l : m.local_size) l = r.u32();
     m.shared_bytes = r.u32();
-    const uint32_t gv = r.u32();
-    m.gs_max_vertices = static_cast<uint16_t>(gv < 0xffffu ? gv : 0xffffu);
+    m.gs_max_vertices = r.u16(), m.gs_invocations = r.u8(), (void)r.u8();
     // Reject counts the payload cannot hold before allocating anything
     const uint64_t need = (uint64_t{ni} + no) * 8 + uint64_t{nc} * 8 + uint64_t{ns} * 4 + uint64_t{na} * 8 + uint64_t{nb} * 4 + uint64_t{ng} * 4 +
                           uint64_t{nm} * 4 + uint64_t{nk} * 64;
@@ -1016,7 +1263,7 @@ size_t dump(const Module& m, char* out, size_t cap) {
     constexpr const char* kStage[] = {"VERT", "FRAG", "COMP", "GEOM"};
     o.s(kStage[static_cast<uint8_t>(m.stage) & 3]);
     if (m.stage == Stage::kGeometry)
-        o.s(" in="), o.u(static_cast<uint8_t>(m.gs_in)), o.s(" out="), o.u(static_cast<uint8_t>(m.gs_out)), o.s(" max="), o.u(m.gs_max_vertices);
+        o.s(" in="), o.u(static_cast<uint8_t>(m.gs_in)), o.s(" out="), o.u(static_cast<uint8_t>(m.gs_out)), o.s(" max="), o.u(m.gs_max_vertices), o.s(" runs="), o.u(m.gs_invocations);
     o.s(" temps="), o.u(m.temps), o.c('\n');
     for (uint32_t i = 0; i < m.inputs.size(); ++i)
         o.s("DCL in["), o.u(i), o.s("] sem="), o.u(static_cast<uint8_t>(m.inputs[i].sem)), o.c('.'), o.u(m.inputs[i].index), o.c('\n');

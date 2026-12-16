@@ -139,6 +139,8 @@ public:
             if (__atomic_and_fetch(&level_[l][id / kWordBits], ~(Word{1} << (id % kWordBits)), __ATOMIC_ACQ_REL) != 0) return;
     }
 
+    bool test(uint32_t id) const { return ((__atomic_load_n(&level_[0][id / kWordBits], __ATOMIC_ACQUIRE) >> (id % kWordBits)) & 1u) != 0; }
+
     // Lowest member >= from, kNone past the last one.
     uint32_t next(uint32_t from) const {
         size_t at = from;

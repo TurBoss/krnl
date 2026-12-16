@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/cpuidle.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -18,7 +19,7 @@ using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
 inline constexpr uint32_t kAbiVersion = 13;
-inline constexpr size_t kMaxBootModules = 48;
+inline constexpr size_t kMaxBootModules = 64;
 inline constexpr AspaceId kInvalidAspace = 0;
 
 enum MemRegionKind : uint32_t {
@@ -99,6 +100,7 @@ struct BootInfo {
     const BootModule* modules;
     uint32_t module_count;
     uint32_t cpu_count;        // CPU ids are 0..cpu_count - 1
+    bool idle_ticks = false;   // the boot CPU needs its tick when idle, for polled devices or to keep the time
     uint32_t console_kind;     // abi::ConsoleDevKind
     uint32_t console_io_port;
     uint32_t console_irq;
@@ -134,6 +136,7 @@ struct BootInfo {
     bool     acpi_s5_valid = false;// True if DSDT _S5_ package was parsed by AML interpreter
     uint32_t acpi_aml_nodes = 0;   // Number of AML namespace objects parsed in DSDT
     uint32_t acpi_prt_count = 0;   // Number of PCI _PRT routing entries parsed in DSDT
+    uint64_t acpi_rsdp = 0;        // 0 without ACPI tables
     const char* cmdline = nullptr; // Bootloader kernel command line (or nullptr)
     uint32_t acpi_bsp_apic_id = 0; // BSP hardware Local APIC ID for MSI/IOAPIC routing
 };
@@ -191,6 +194,16 @@ struct MsiRoute {
     uint32_t data;
     IrqId irq;
 };
+
+// A way for a CPU to sleep. latency_us is the time to wake up, residency_us the shortest sleep that saves power.
+struct IdleState {
+    char name[8];
+    uint32_t latency_us;
+    uint32_t residency_us;
+    bool watches; // a write to the wake word ends it, not only an interrupt
+};
+
+using abi::IdleStateSpec;
 
 // Direct-call operations table exported by the same-privilege HAL.
 struct HalOps {
@@ -256,7 +269,12 @@ struct HalOps {
     // Kernel pointer to device registers, uncached; nullptr when they are out of reach. Before any address space exists.
     void* (*map_mmio)(PhysAddr pa, size_t len) = nullptr;
     // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
-    void (*wait_for_interrupt)() = nullptr;
+    void (*wait_for_interrupt)();
+    // Idle states, shallow ones first; false past the last one. Without them only wait_for_interrupt is used.
+    bool (*idle_state)(uint32_t idx, IdleState* out) = nullptr;
+    // Like wait_for_interrupt; returns at once when *wake is not 0.
+    void (*idle_enter)(uint32_t idx, const volatile uint32_t* wake) = nullptr;
+    bool (*idle_state_add)(const IdleStateSpec& spec) = nullptr;
 
     // Read-only hardware monitoring access; the arch HAL owns the allow-lists.
     // Decodes the topology of the calling CPU.
@@ -265,6 +283,8 @@ struct HalOps {
     void (*boot_report)(void (*put)(const char* s, size_t len)) = nullptr;
     // Reads a CPU register (x86: MSR) on the calling CPU; faults return kHwRegFault.
     int32_t (*cpu_reg_read)(uint32_t reg, uint64_t* out) = nullptr;
+    // Writes one of the few registers that set the speed of the calling CPU.
+    int32_t (*cpu_reg_write)(uint32_t reg, uint64_t value) = nullptr;
     // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).
     int32_t (*sideband_read)(uint32_t space, uint32_t node, uint32_t addr, uint32_t* out) = nullptr;
     // Host bridge address routing; pci_host_window returns false past the last slot.

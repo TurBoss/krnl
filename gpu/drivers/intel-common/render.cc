@@ -188,9 +188,9 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     eu::CgOptions o = options;
     o.gen = eu::gen_for(verx10(d));
     bool ok = eu::compile(ir, o, s->prog, &err);
-    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * kMaxVsRows)
+    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * hw_caps(d).max_vs_rows)
         ok = false, err = "VUE larger than the URB entry";
-    if (ok && s->prog.gs_entry_rows > kMaxGsRows) ok = false, err = "geometry shader output larger than a URB entry";
+    if (ok && s->prog.gs_entry_rows > (hw_caps(d).gs_streams ? hw_caps(d).max_vs_rows : kMaxGsRows)) ok = false, err = "geometry shader output larger than a URB entry";
     if (!ok) {
         d.log("render: shader runs in software:", ~0ull, err ? err : "?");
         (void)no(d, err ? err : "EU compile");

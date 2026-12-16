@@ -21,6 +21,8 @@
 .global hal_rdmsr_safe
 .global hal_rdmsr_insn
 .global hal_rdmsr_fault
+.global hal_wrmsr_safe
+.global hal_wrmsr_insn
 
 /* void hal_gdt_flush(uint32_t gdt_ptr_addr) */
 hal_gdt_flush:
@@ -182,6 +184,16 @@ hal_rdmsr_insn:
     ret
 hal_rdmsr_fault:
     mov $1, %eax
+    ret
+
+/* int hal_wrmsr_safe(uint32_t msr, uint64_t value), cdecl; faults as above. */
+hal_wrmsr_safe:
+    mov 4(%esp), %ecx
+    mov 8(%esp), %eax
+    mov 12(%esp), %edx
+hal_wrmsr_insn:
+    wrmsr
+    xor %eax, %eax
     ret
 
 /*

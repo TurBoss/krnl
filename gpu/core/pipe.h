@@ -34,11 +34,19 @@ bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
 constexpr uint32_t kStages = 4, kGfxStages = 2; // vertex, fragment, compute, geometry
-constexpr uint32_t kStageGs = 3;
+constexpr uint32_t kStageCs = 2, kStageGs = 3;
 constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
 constexpr uint32_t kMaxSamples = 16;
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
 const float (*sample_positions(uint32_t samples))[2];
+// Location of sample i of a samples-count pattern on the device (PipeCaps::sample_pos, else the standard one)
+void sample_position(const abi::PipeCaps& c, uint32_t samples, uint32_t i, float xy[2]);
+inline bool standard_sample_positions(const abi::PipeCaps& c) { // every count uses the standard locations
+    for (const auto& n : c.sample_pos)
+        for (uint8_t p : n)
+            if (p) return false;
+    return true;
+}
 
 // Memory range a driver may access; size is the validated extent from vram.
 struct Mem {
@@ -114,15 +122,58 @@ inline Sampler gather_sampler(const Sampler& s) {
     return g;
 }
 
-// LODQ parameters of a binding for shader::lower_gather_lodq(): (mipmap mode, bias, min lod, max lod),
-// (last level relative to the base, 0, 0, 0); rectangles and unnormalized samplers have no mipmaps.
-inline void lodq_params(const TexBinding& b, float* v) {
+// Seamless cube unit of shader::lower_gather_lodq(): the faces of the cube map as 2D array layers, fetched by
+// texel; shadow cube maps give the depth without the swizzle, which lodq_params() carries
+inline Texture seam_texture(const Texture& t, bool shadow) {
+    Texture g = t;
+    g.target = abi::PipeTexTarget::k2DArray, g.layers = 6;
+    for (uint8_t k = 0; shadow && k < 4; ++k) g.swizzle[k] = k;
+    return g;
+}
+inline Sampler seam_sampler(const Sampler& s) {
+    Sampler g = s;
+    g.min = g.mag = abi::PipeFilter::kNearest, g.mip = abi::PipeMipFilter::kNearest, g.max_aniso = 1;
+    g.compare = abi::kPipeNone, g.cube_faces = true;
+    return g;
+}
+
+inline bool compare_fn(uint32_t func, int ord) { // ord: ref < texel -1, == 0, > 1
+    switch (static_cast<abi::PipeCompare>(func)) {
+    case abi::PipeCompare::kNever: return false;
+    case abi::PipeCompare::kLess: return ord < 0;
+    case abi::PipeCompare::kEqual: return ord == 0;
+    case abi::PipeCompare::kLessEqual: return ord <= 0;
+    case abi::PipeCompare::kGreater: return ord > 0;
+    case abi::PipeCompare::kNotEqual: return ord != 0;
+    case abi::PipeCompare::kGreaterEqual: return ord >= 0;
+    default: return true;
+    }
+}
+
+// Parameters of a binding for shader::lower_gather_lodq() (20 floats, shader::kLodqVec4sPerUnit vec4s):
+// (mipmap mode, bias, min lod, max lod), (last level relative to the base, seamless, magnification linear,
+// minification linear), the shadow compare (ref < texel, ref == texel, ref > texel, ref clamp) and the swizzle
+// of (r, 0, 0, 1) as r A + B. Rectangles and unnormalized samplers have no mipmaps. emulate_seamless: the
+// shader filters cube maps seamlessly unless the sampler keeps faces apart (backends without the filtering).
+inline void lodq_params(const TexBinding& b, float* v, bool emulate_seamless = false) {
     const Texture& t = b.tex;
     const bool flat = t.target == abi::PipeTexTarget::kRect || b.samp.unnormalized;
     const uint32_t top = t.levels ? t.levels - 1 : 0, last = t.max_level < top ? t.max_level : top;
+    const FmtInfo& fi = fmt_info(t.fmt);
+    const bool lmag = b.samp.mag == abi::PipeFilter::kLinear, lmin = b.samp.min == abi::PipeFilter::kLinear;
     v[0] = flat ? 0.0f : static_cast<float>(static_cast<uint32_t>(b.samp.mip));
     v[1] = b.samp.lod_bias, v[2] = b.samp.min_lod, v[3] = b.samp.max_lod;
-    v[4] = last > t.base_level ? static_cast<float>(last - t.base_level) : 0.0f, v[5] = v[6] = v[7] = 0.0f;
+    v[4] = last > t.base_level ? static_cast<float>(last - t.base_level) : 0.0f;
+    v[5] = emulate_seamless && t.target == abi::PipeTexTarget::kCube && !b.samp.cube_faces && (lmag || lmin) &&
+                   fi.kind != kUint && fi.kind != kSint ? 1.0f : 0.0f;
+    v[6] = lmag ? 1.0f : 0.0f, v[7] = lmin ? 1.0f : 0.0f;
+    for (int k = 0; k < 3; ++k) v[8 + k] = compare_fn(b.samp.compare, k - 1) ? 1.0f : 0.0f;
+    v[11] = fi.kind == kDepth && t.fmt != PipeFmt::kZ32Float && t.fmt != PipeFmt::kZ32FloatS8X24Uint ? 1.0f : 0.0f;
+    for (int k = 0; k < 4; ++k) {
+        const uint8_t sel = t.swizzle[k];
+        v[12 + k] = sel == abi::kPipeSwzR ? 1.0f : 0.0f;
+        v[16 + k] = sel == abi::kPipeSwzA || sel == abi::kPipeSwz1 ? 1.0f : 0.0f;
+    }
 }
 
 // Storage image (kPipeSetImage): tex.fmt is the access format, layers [first_layer, first_layer + layers) of level

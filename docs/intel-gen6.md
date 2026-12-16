@@ -5,9 +5,9 @@ share the GTT format, ring buffer submission, the blitter and vec4 vertex shader
 
 | Chip | verx10 | State |
 |---|---|---|
-| Haswell GT1 to GT3, ULT, ULX | 75 | 2D and display, tested on `8086:0a26` (HD 5000) |
+| Haswell GT1 to GT3, ULT, ULX | 75 | 2D, 3D and display, tested on `8086:0a26` (HD 5000) |
 | Ivy Bridge, Bay Trail | 70 | no PCI IDs yet: the display differs |
-| Sandy Bridge GT2, desktop and mobile | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 and `8086:0116` (MacBook Air 2011) at 1366×768 |
+| Sandy Bridge GT2, desktop and mobile | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 and `8086:0116` (MacBook Air 2011) at 1366×768; 3D tested on `8086:0116` with `glsuite` and `gltest` |
 
 Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`).
 
@@ -29,7 +29,9 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - Each hook writes its commands and moves the tail. A fence (`MI_FLUSH_DW` with a status page write) is only emitted
   when somebody waits. Gen7 repeats the write 32 times, as i915 does, because the flush can be announced too early.
 - A fence that does not arrive within 2 s dumps the engine registers and resets that engine alone.
+- After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
 - The driver holds forcewake while it runs and requests the highest clock (RP0).
+- Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)
 
@@ -37,6 +39,8 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - The engine orders overlapping copies within one surface itself, in all 8 directions.
 - Rows of `XY_MONO_SRC_COPY_IMMEDIATE` are padded to 16 bits, the command to 8 bytes.
 - The self-test at the start checks all of this with the CPU. What fails stays on the CPU.
+- Y tiles are copied by the render engine. The blitter can do it after a switch (`BCS_SWCTRL`, 1 to 16 bytes per texel
+  were correct), but the two engines wait for each other: glgears at 2160x1440 fell from 126 to 55 frames per second.
 
 ## Display (`display.cc`)
 
@@ -56,12 +60,67 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Page flips write `DSPSURF`; with vsync they wait for `DSPSURFLIVE`.
 - Open: link training and mode setting from cold, HDMI and DisplayPort hotplug, backlight, EDID of the panel.
 
-## Next: 3D
+## 3D on Haswell (`rcs.cc`, `render_state.cc`, `layout.cc`)
 
-1. Render ring with `PIPE_CONTROL` fences and workarounds.
-2. State packets from `gen75.xml`.
-3. Shader compiler: `intel-xe/eu` compiles vertex, geometry and fragment shaders for Gfx7.5 (tested on the host).
-   [intel-xe.md](intel-xe.md), "Gfx7.5 programs", lists the state they need.
+`drivers/intel-common` holds the pipe hooks, batches, surface copies and internal draws, shared with `intel-xe`.
+`intel-xe/eu` compiles the shaders; [intel-xe.md](intel-xe.md), "Gfx7.5 programs", lists the state they need.
+
+- Batches run from the global GTT. Vertex and geometry shaders are SIMD4x2, fragment shaders SIMD8 and SIMD16.
+- A vertex shader without inputs still needs a URB read length of 1. With 0 the engine locks up at the next
+  `PIPE_CONTROL` (`ipehr 0x7a000003`).
+- The pool may start at GPU address 0, where the framebuffer is. `HwSurf::bound()` tells from the pitch whether a surface
+  is there, not from the address.
+- Array slices: the hardware derives the rows between them (`ARYSPC_LOD0` or `ARYSPC_FULL`, depth and stencil always the
+  latter), so `layer_of()` selects a layer by number and not by address.
+- Stencil buffers are W tiles. Draws read and write them as Y tiles twice as wide and half as high, with the swizzle in
+  the shader (`tile_swizzle()` in `render_rect.cc`). That view is limited to 16384 bytes, which is a pixel width of
+  8192 with one sample, 4096 with 4 and 2048 with 8, for copies only.
+- Multisampling has 4 and 8 samples. Colour samples are array slices, depth and stencil samples are interleaved. There is
+  no compression (MCS, HiZ). The PRM forbids signed integer targets with several samples when a channel is masked. The
+  driver does not handle that case, and it was not tested.
+- There is no viewport extents test before Gen8. The scissor rectangle is always on and cut at the viewport, as drawing
+  inside the guardband would reach the pixels around it.
+- Tiled copies of textures and targets come from the pool. When it is full and no copy can go, they use system memory
+  (`HwCaps::system_copies`).
+- Stream output keeps its write offsets in registers, saved to memory after each draw.
+
+Compute shaders are missing in both Intel drivers; `gpu-srv` runs them on the CPU (8 dispatches in `vksuite`).
+
+### Results on the HD 5000 (Surface Pro 3)
+
+| Test | Result |
+|---|---|
+| 2dsuite | 2195 passed, nothing on the CPU (`draw_sw=0`) |
+| glsuite, gltest | 94 and 30 passed |
+| vksuite | 615 checks, 0 failures |
+| piglit, multisample list (453) | 276 pass, 173 skip (2 and 16 samples), 4 fail: 128 MB textures, the pool has 255 MiB |
+| piglit, every fourth test of the rest (1104) | 1073 pass, 25 skip, 2 warn, 2 fail, 2 timeouts after 30 s; these 4 pass since the viewport and memory fixes, with a limit of 90 s |
+| piglit, viewport, scissor, clip, line and 3D texture tests (297) | 251 pass, 38 skip, 2 warn, 6 fail |
+
+Of the 6, DG1 fails 4 too: smooth line coverage (2) and shaders over the instruction limit after inlining (2). Only Haswell
+fails `gl-3.2-adj-prims line cull-back/cull-front pv-first`: the geometry shader gets the vertices of odd triangles in
+`GL_TRIANGLE_STRIP_ADJACENCY` in another order when the first vertex is the provoking one.
+
+## Next: Sandy Bridge 3D
+
+The render engine starts and passes its self-test. The pipeline state for Gen6 is separate work.
+
+## 3D on Sandy Bridge (`render_state60.cc`)
+
+`render_gen.cc` holds the limits of each generation (`HwCaps`) and calls the state packets through a `StateGen` table.
+What differs from Gen7.5:
+
+- Depth and stencil share one Y-tiled buffer, `D24_UNORM_S8_UINT` or `D32_FLOAT_S8X24_UINT`, with the same texels as the
+  linear surface. A separate stencil buffer forces the hierarchical depth buffer on, which would need its own memory
+  and resolves, and neither has a layout for array layers. The price is no hierarchical depth test.
+- Surfaces have no channel selects and the command streamer cannot copy constants from memory. Both go into the
+  shader variant: `CgOptions::tex_swizzle` and `pull_bufs`.
+- Primitive restart works with an index of all ones and with points, lines, triangles and strips. Logic operations
+  need UNORM targets. Other draws are declined with the reason.
+- Textures use `VALIGN_2`, compressed ones, depth and layered targets `VALIGN_4`. Array layers are always `h0 + h1 + 11 *
+  valign` rows apart.
+- Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
+- No geometry shaders, stream output or multisampling yet.
 
 ## Testing without a reboot
 

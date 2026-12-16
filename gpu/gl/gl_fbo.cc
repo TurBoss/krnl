@@ -419,12 +419,12 @@ bool fb_place(GlContext& g, const GlAttach& a, const Image& im, uint32_t rows, b
     GlTexture* t = find_tex(g, a.name);
     TexPlace at;
     const bool cube = t && t->target == GL_TEXTURE_CUBE_MAP;
-    if (t && fbo_direct(g) && tex_place(*t, a.level, cube ? a.layer : kCubeFaces, at) && at.fmt == im.fmt) {
+    if (t && fbo_direct(g) && tex_place(*t, a.level, cube ? a.layer : kCubeFaces, at) && at.fmt == store_fmt(t->base_fmt, im.fmt)) {
         if (t->pipe_stale) tex_pipe_refresh(*t);
         if (draw) t->gem_stale = true;
         // Reads take layer 0
         out = {at.handle, at.level, cube && at.stored ? 0u : a.layered ? (draw ? abi::kPipeAllLayers : 0u) : a.layer,
-               at.d > 1u || cube || (!at.stored && t->pipe_levels > 1u)};
+               at.d > 1u || cube || (!at.stored && t->pipe_levels > 1u) || at.fmt != im.fmt};
         return true;
     }
     if (a.layered) return false;
@@ -1123,7 +1123,7 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     // Colour goes to every draw buffer (GL 3.0 section 4.3.3)
     // sRGB buffers decode and encode while GL_FRAMEBUFFER_SRGB is on, else their stored values are blitted
     const bool conv = misc_cap_on<GL_FRAMEBUFFER_SRGB>();
-    auto view = [&](abi::PipeFmt f) { return conv ? f : raw_fmt(f); };
+    auto view = [&](abi::PipeFmt f) { return conv ? abi::PipeFmt::kNone : raw_view(f); };
     const abi::PipeFmt sf = view(rf);
     const GlImagePlace rc = fb_color_place(g);
     uint32_t dcs[kMaxDrawBuffers] = {};

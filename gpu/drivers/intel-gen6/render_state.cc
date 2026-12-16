@@ -5,6 +5,7 @@
 // Field values follow Mesa crocus (crocus_state.c) and isl unless noted. All addresses are in the global GTT.
 
 #include "drivers/intel-common/render_state.h"
+#include "render_gen.h"
 #include "regs.h"
 #include "gen75_genxml.h"
 
@@ -311,13 +312,13 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
     sp.SFClipViewportPointer = b.state_of(sf_viewport<SF_CLIP_VIEWPORT>(s), 64);
     put_cmd(b, sp);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
-    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s), 64);
+    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s, true), 64);
     put_cmd(b, scp);
 }
 
 bool emit_blend(Batch& b, const DrawSetup& s) {
     constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage, to_one = s.samples > 1 && s.ms.alpha_to_one;
+    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     const uint32_t n = s.nrt ? s.nrt : 1;
     uint32_t* q = nullptr;
     T3DSTATE_BLEND_STATE_POINTERS bp;
@@ -496,12 +497,15 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     const eu::Program& gs = s.gs->prog;
     g.KernelStartPointer = s.gs->ksp, g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
     g.Enable = true, g.IncludePrimitiveID = gs.gs_prim_id, g.MaximumNumberofThreads = l.gs_threads - 1;
-    g.DispatchMode = gs.gs_dual ? T3DSTATE_GS::DISPATCH_MODE_DUAL_OBJECT : T3DSTATE_GS::DISPATCH_MODE_SINGLE;
+    g.DispatchMode = gs.gs_dual ? T3DSTATE_GS::DISPATCH_MODE_DUAL_OBJECT
+                   : gs.gs_invocations > 1 ? T3DSTATE_GS::DISPATCH_MODE_DUAL_INSTANCE : T3DSTATE_GS::DISPATCH_MODE_SINGLE;
+    g.InstanceControl = gs.gs_invocations - 1;
     g.DispatchGRFStartRegisterForURBData = gs.grf_start, g.VertexURBEntryReadLength = gs.urb_read_regs;
     g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
     g.OutputVertexSize = (gs.vue_slots + 1) / 2 * 2 - 1;
     g.ControlDataFormat = T3DSTATE_GS::GSCTL_CUT, g.ControlDataHeaderSize = gs.gs_ctl_hwords;
-    g.ReorderMode = T3DSTATE_GS::TRAILING;
+    // the provoking vertex of the odd triangles of a strip keeps its place
+    g.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_GS::LEADING : T3DSTATE_GS::TRAILING;
     if (gs.scratch) g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]), g.ScratchSpaceBasePointer = r.scratch[2].gtt;
     put_cmd(b, g);
 }
@@ -527,7 +531,7 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
 
     T3DSTATE_SF f;
     f.ViewportTransformEnable = f.StatisticsEnable = true;
-    f.FrontWinding = front, f.CullMode = cull, f.ScissorRectangleEnable = s.scissor_en;
+    f.FrontWinding = front, f.CullMode = cull, f.ScissorRectangleEnable = true;
     f.FrontFaceFillMode = fill_mode(s.rs.poly_front), f.BackFaceFillMode = fill_mode(s.rs.poly_back);
     f.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
     f.GlobalDepthOffsetEnableWireframe = s.rs.flags & abi::kPipeRsOffsetLine;
@@ -575,7 +579,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     if (!sbe_attributes(s, last, fs, sbe, sbe.Attribute, prim_id)) return false;
     put_cmd(b, sbe);
 
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
+    const bool a2c = s.ms.alpha_to_coverage;
     bool writable = false;
     for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
     T3DSTATE_WM wm;
@@ -672,31 +676,7 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     }
 }
 
-} // namespace
-
-// Grows the stages' scratch memory to what the bound programs need, before the batch is built
-bool scratch_ready(Device& d, const DrawSetup& s) {
-    const Limits& l = limits(d);
-    const uint32_t threads[3] = {l.vs_threads, l.wm_threads, l.gs_threads};
-    Render& r = *d.r3d;
-    const uint32_t need[3] = {s.vs->prog.scratch, s.fs->prog.scratch, s.gs ? s.gs->prog.scratch : 0};
-    for (uint32_t k = 0; k < 3; ++k) {
-        if (need[k] <= r.scratch_thread[k]) continue;
-        uint32_t bytes = 1024;
-        while (bytes < need[k]) bytes *= 2;
-        if (r.scratch[k]) {
-            if (!gpu_idle(d)) return false;
-            mem_free(d, r.scratch[k]);
-            r.scratch_thread[k] = 0;
-        }
-        r.scratch[k] = driver_alloc(d, uint64_t{bytes} * threads[k]);
-        if (!r.scratch[k]) return false;
-        r.scratch_thread[k] = bytes;
-    }
-    return true;
-}
-
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
+bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
     if (!s.vs || !s.fs || (s.gs && (!s.gs_stage || s.gs->prog.gs_entry_rows > rows.gs)) || s.vs->prog.vue_slots > 4 * rows.vs)
         return false;
     const eu::Program& last = (s.gs ? s.gs : s.vs)->prog; // feeds stream output, the clipper and the fragment shader
@@ -754,25 +734,6 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     return !b.oom;
 }
 
-void emit_finish(Batch&) {} // the fence behind every batch flushes
-
-bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first) {
-    constexpr uint32_t kStore = 0x20u << 23 | 1u << 22; // MI_STORE_DATA_IMM to the global GTT
-    if (first) end_of_pipe(b);
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t r = 0; r < rows; ++r, va += pitch) {
-        uint64_t at = va;
-        for (uint32_t bytes = row, n; bytes; at += n * 4, bytes -= n * 4) {
-            n = !(at & 7) && bytes >= 8 ? 2 : 1;
-            uint32_t* p = b.dw(3 + n);
-            if (!p) return false;
-            p[0] = kStore | (1 + n), p[2] = static_cast<uint32_t>(at);
-            for (uint32_t i = 0; i < n; ++i, s += 4) p[3 + i] = abi::rd_le32(s);
-        }
-    }
-    return !b.oom;
-}
-
 // Written once the commands before it have finished and their targets are flushed
 void timestamp(Batch& b, uint64_t addr) {
     PIPE_CONTROL pc;
@@ -780,5 +741,14 @@ void timestamp(Batch& b, uint64_t addr) {
     pc.PostSyncOperation = PIPE_CONTROL::WriteTimestamp;
     flush(b, pc, addr);
 }
+
+void threads(const Device& d, uint32_t n[3]) {
+    const Limits& l = limits(d);
+    n[0] = l.vs_threads, n[1] = l.wm_threads, n[2] = l.gs_threads;
+}
+
+} // namespace
+
+constexpr StateGen kState75 = {draw, end_of_pipe, timestamp, threads};
 
 } // namespace fb::gen6

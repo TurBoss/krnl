@@ -101,6 +101,35 @@ struct Node {
     const char*    device_type       = nullptr;
     const char*    status            = nullptr;
 
+    // Start of the properties in the blob, for prop().
+    const uint8_t* props             = nullptr;
+    const uint8_t* props_end         = nullptr;
+    const char*    strings           = nullptr;
+
+    // Any other property; null without it. walk() has checked their bounds before it delivers the node.
+    const uint8_t* prop(const char* want, uint32_t* len = nullptr) const {
+        for (const uint8_t* p = props; p + 12 <= props_end;) {
+            const uint32_t tok = abi::rd_be32(p);
+            if (tok == kTokNop) {
+                p += 4;
+                continue;
+            }
+            if (tok != kTokProp) break;
+            const uint32_t n = abi::rd_be32(p + 4);
+            if (detail::str_eq(strings + abi::rd_be32(p + 8), want)) {
+                if (len) *len = n;
+                return p + 12;
+            }
+            p += 12u + ((n + 3u) & ~3u);
+        }
+        return nullptr;
+    }
+    uint32_t prop_u32(const char* want, uint32_t fallback = 0) const {
+        uint32_t len = 0;
+        const uint8_t* p = prop(want, &len);
+        return p && len >= 4u ? abi::rd_be32(p) : fallback;
+    }
+
     // Status helper: per spec, absent status means "okay".
     bool is_okay() const {
         if (!status || status[0] == '\0') return true;
@@ -349,6 +378,9 @@ public:
                 f.node.addr_cells        = 2u;
                 f.node.size_cells        = 1u;
                 f.node.interrupt_parent  = parent_ip;
+                f.node.props             = struct_base + off;
+                f.node.props_end         = struct_base + struct_size;
+                f.node.strings           = str_base;
                 continue;
             }
             if (tok == kTokEndNode) {
