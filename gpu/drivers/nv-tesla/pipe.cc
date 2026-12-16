@@ -1657,6 +1657,53 @@ bool draw_edges(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t pri
     return true;
 }
 
+// A triangle strip with adjacency ignores the last vertex of an odd count (GL 4.6 section 10.1.13); the G80
+// takes it as the last adjacent vertex instead. With restarts, each strip's indices go inline without it.
+bool draw_strip_adj(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t prim) {
+    Device& d = dev(self);
+    const volatile uint8_t* vram = reinterpret_cast<const volatile uint8_t*>(self->pixels);
+    const uint32_t ib = st.ib.index_bytes;
+    writes_wait(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size);
+    gpu::Vec<uint32_t>& out = ctx(d).scratch;
+    out.clear();
+    uint32_t run = 0;
+    for (uint32_t i = 0; i <= dr.count; ++i) {
+        uint32_t v = st.ib.restart_index;
+        if (i < dr.count) {
+            const volatile uint8_t* q = vram + st.ib.mem.vram + uint64_t{dr.first + i} * ib;
+            v = 0;
+            for (uint32_t k = ib; k--;) v = v << 8 | q[k];
+        }
+        if (v != st.ib.restart_index) {
+            if (!out.push(v)) return no(d, "out of memory");
+            ++run;
+            continue;
+        }
+        if (run & 1) out.pop();
+        run = 0;
+        if (i < dr.count && !out.push(v)) return no(d, "out of memory");
+    }
+    if (out.empty()) return true;
+    {
+        Pb pb(d, 2);
+        if (!pb.ok()) return false;
+        pb.mthd(k3d, mVertexBegin, prim);
+    }
+    constexpr uint32_t kChunk = 2047; // short header count
+    for (uint32_t done = 0; done < out.size();) {
+        const uint32_t k = static_cast<uint32_t>(out.size() - done < kChunk ? out.size() - done : kChunk);
+        Pb pb(d, k + 1);
+        if (!pb.ok()) return false;
+        pb.hdr(k3d, mVbElementU32, k, true);
+        for (uint32_t j = 0; j < k; ++j) pb.word(out[done + j]);
+        done += k;
+    }
+    Pb pb(d, 2);
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mVertexEnd, 0);
+    return true;
+}
+
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[2][2], uint32_t e);
 
 bool pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return draw_ok(dev(self), st, dr); }
@@ -1782,20 +1829,27 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     QSlot pq[2][2]{};
     if (!prims_report(d, c, st, pq, 0)) return false;
     const uint32_t prim = static_cast<uint32_t>(dr.prim);
+    const bool strip_adj = dr.prim == abi::PipePrim::kTriangleStripAdj;
+    const uint32_t count = strip_adj ? dr.count & ~1u : dr.count;
     for (uint32_t i = 0; i < dr.instances; ++i) {
         const uint32_t p = prim | (i ? 0x10000000u : 0u); // VERTEX_BEGIN_GL_INSTANCE_NEXT
         if (edges(st, dr)) {
             if (!draw_edges(self, st, dr, p)) return false;
             continue;
         }
+        if (strip_adj && dr.indexed && st.ib.restart) {
+            if (!draw_strip_adj(self, st, dr, p)) return false;
+            continue;
+        }
+        if (!count) continue;
         if (dr.indexed) {
-            if (!draw_indexed(d, st, p, dr.first, dr.count)) return false;
+            if (!draw_indexed(d, st, p, dr.first, count)) return false;
             continue;
         }
         Pb pb(d, 7);
         if (!pb.ok()) return false;
         pb.mthd(k3d, mVertexBegin, p);
-        pb.mthd(k3d, mVbFirst, dr.first, dr.count);
+        pb.mthd(k3d, mVbFirst, dr.first, count);
         pb.mthd(k3d, mVertexEnd, 0);
     }
 
