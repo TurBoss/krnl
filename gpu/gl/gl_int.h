@@ -80,6 +80,7 @@ constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coo
 constexpr size_t kHints            = 8;   // hint targets of glHint
 constexpr size_t kPixelMaps        = 10;  // GL_PIXEL_MAP_I_TO_I .. GL_PIXEL_MAP_A_TO_A
 constexpr size_t kMaxPixelMapTable = 256; // GL_MAX_PIXEL_MAP_TABLE
+constexpr size_t kMaxAttribStack   = 16;  // GL_MAX_ATTRIB_STACK_DEPTH
 constexpr size_t kMaxGlLights      = 8;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
 constexpr size_t kGlShmBytes       = 65536u;
@@ -153,21 +154,26 @@ struct GlProxy {
     GLenum   ifmt, base;
 };
 
-struct GlTexture {
+// Texture object parameters (GL 2.1 table 6.16), GL_TEXTURE_BIT state of the bound objects
+struct GlTexParams {
+    GLenum   wrap_s, wrap_t, wrap_r, min_filter, mag_filter;
+    GLenum   compare_mode, compare_func, depth_mode;
+    float    border[4], min_lod, max_lod, lod_bias, priority;
+    int32_t  base_level, max_level;
+    bool     auto_mips;  // GL_GENERATE_MIPMAP
+};
+
+struct GlTexture : GlTexParams {
     bool     allocated;
     GLenum   target; // set by the first bind
     uint32_t gem_handle, width, height, depth;
-    GLenum   wrap_s, wrap_t, wrap_r, min_filter, mag_filter;
-    GLenum   compare_mode, compare_func, depth_mode, base_fmt, ifmt;
-    float    border[4], min_lod, max_lod, lod_bias, priority;
-    int32_t  base_level, max_level;
+    GLenum   base_fmt, ifmt;
     uint8_t  tex_fmt; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
     bool     has_mips;
     // Typed copy for the programmable pipeline (B8G8R8A8, full mip chain)
     uint32_t pipe_handle, pipe_levels, pipe_defined; // pipe_defined: bit per uploaded level
     uint32_t pipe_w, pipe_h, pipe_d;                  // level 0 extent of the pipe copy
     abi::PipeFmt pipe_fmt;
-    bool     auto_mips;  // GL_GENERATE_MIPMAP
     uint8_t  pipe_stale; // kPipeStale*: GPU-side changes not yet in the pipe copy
     bool     gem_mips;   // gem_handle holds a mip chain
     bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
@@ -215,7 +221,8 @@ struct GlTexCoordArray {
     GLsizei     va_uv_count; // EXT_vertex_array: static elements given to glTexCoordPointerEXT
 };
 
-struct GlTexUnit : GlTexCoordArray {
+// GL_TEXTURE_BIT state of a texture unit (GL 2.1 tables 6.20, 6.21)
+struct GlTexEnv {
     bool        tex_en[kTgtCount];
     uint8_t     gen_en; // bits: GL_TEXTURE_GEN_S, T, R, Q, GL_TEXTURE_CUBE_MAP
     GLenum      gen_mode[4];               // GL_TEXTURE_GEN_MODE of S, T, R, Q
@@ -226,6 +233,9 @@ struct GlTexUnit : GlTexCoordArray {
     float       rgb_scale, alpha_scale;
     float       env_color[4];
     float       lod_bias; // GL_TEXTURE_FILTER_CONTROL bias added to the object's (GL 2.1 section 3.8.8)
+};
+
+struct GlTexUnit : GlTexCoordArray, GlTexEnv {
     Mat4        tex_stack[kMatrixStackDepth];
     size_t      tex_top;
     bool        tex_non_ident;
@@ -335,22 +345,21 @@ struct SavedAttrib {
     bool depth_test, cull_en, blend_en, scissor_en, alpha_test, color_sum_en;
     bool lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en, stencil_test;
     bool poly_offset_fill, poly_offset_line, poly_offset_point;
+    bool multisample_en, sample_cov_en, prog_point_size;
     uint8_t clip_plane_mask;
     bool light_en[kMaxGlLights];
-    bool tex_en[kMaxTexUnits][kTgtCount];
-    uint8_t gen_en[kMaxTexUnits];
     uint64_t misc_caps;
     // GL_EVAL_BIT
-    uint64_t eval_caps;
     uint32_t grid1_n, grid2_n[2];
     float grid1_u[2], grid2_u[2], grid2_v[2];
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
-    bool edge_flag;
+    float cur_index, cur_tex[kMaxTexCoords][4], attr_cur[gpu::pipe::kMaxAttribs][4];
+    float raster_pos[4], raster_color[4], raster_color2[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
+    bool raster_valid, edge_flag;
     // GL_VIEWPORT_BIT
     ViewportState vp;
     // GL_SCISSOR_BIT
-    uint32_t sc_x, sc_y, sc_w, sc_h;
     float vp_gl_y;
     int32_t sc_gl[4];
     // GL_COLOR_BUFFER_BIT
@@ -358,8 +367,8 @@ struct SavedAttrib {
     uint8_t color_mask;
     GLenum blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a, blend_eq, blend_eq_alpha;
     GLenum alpha_func, draw_bufs[kMaxDrawBuffers], logic_op;
-    float alpha_ref, blend_color[4], clear_color[4];
-    uint32_t clear_rgb;
+    float alpha_ref, blend_color[4], clear_color[4], clear_index;
+    uint32_t clear_rgb, index_mask;
     float clear_accum[4]; // GL_ACCUM_BUFFER_BIT
     // GL_DEPTH_BUFFER_BIT
     bool depth_write;
@@ -377,22 +386,37 @@ struct SavedAttrib {
     CullMode cull_mode;
     GLenum cull_face, poly_mode, poly_mode_front, poly_mode_back;
     float poly_offset_factor, poly_offset_units;
-    // GL_LINE_BIT, GL_POLYGON_STIPPLE_BIT
+    // GL_LINE_BIT, GL_POINT_BIT, GL_POLYGON_STIPPLE_BIT, GL_MULTISAMPLE_BIT
     uint16_t line_stipple_pattern, line_stipple_factor;
+    float line_width, point_size, point_size_min, point_size_max, point_fade_thresh, point_atten[3];
     uint32_t poly_stipple[32];
+    float sample_cov_val;
+    bool sample_cov_inv;
     // GL_LIGHTING_BIT
     GLenum shade_model, color_mat_mode, color_mat_face, color_ctrl;
     GlMaterial mat, mat_back;
+    GlLight lights[kMaxGlLights];
     float light_model_amb[4];
     bool light_two_side, light_local_viewer;
     // GL_FOG_BIT
     GLenum fog_mode, fog_coord_src;
-    float fog_start, fog_end, fog_density, fog_color[4];
-    // GL_TEXTURE_BIT
+    float fog_start, fog_end, fog_density, fog_index, fog_color[4];
+    // GL_HINT_BIT, GL_LIST_BIT
+    GLenum hints[kHints];
+    uint32_t list_base;
+    // GL_PIXEL_MODE_BIT; the pixel maps are copies owned by the entry
+    GLenum read_buffer;
+    float px_scale[4], px_bias[4], depth_scale, depth_bias, zoom_x, zoom_y;
+    int32_t index_shift, index_offset;
+    bool map_color, map_stencil;
+    DynArray<float> pixel_maps[kPixelMaps];
+    // GL_TRANSFORM_BIT
+    GLenum mat_mode;
+    float clip_planes[kMaxClipPlanes][4];
+    // GL_TEXTURE_BIT: unit state and the parameters of the objects bound to each unit
     uint32_t active_tex_unit;
-    uint32_t bound_tex[kMaxTexUnits][kTgtCount];
-    GLenum gen_mode[kMaxTexUnits][4];
-    float gen_obj[kMaxTexUnits][4][4], gen_eye[kMaxTexUnits][4][4];
+    GlTexEnv tex[kMaxTexUnits];
+    GlTexParams params[kMaxTexUnits][kTgtCount];
 };
 
 // Client vertex array state of GlContext (GL_CLIENT_VERTEX_ARRAY_BIT, GL 2.1 table 6.8)

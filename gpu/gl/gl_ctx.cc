@@ -1303,6 +1303,8 @@ void glDestroyContext() {
     g.textures.release();
     g.buffers.release();
     g.queries.release();
+    for (size_t i = 0; i < g.attrib_stack.count; ++i)
+        for (DynArray<float>& pm : g.attrib_stack[i].pixel_maps) pm.release();
     g.attrib_stack.release();
     g.client_attrib_stack.release();
     for (auto& m : g.pixel_maps) m.release();
@@ -1928,11 +1930,24 @@ void glGetClipPlane(GLenum plane, GLdouble* equation) {
     for (int i = 0; i < 4; ++i) equation[i] = ctx().clip_planes[plane - GL_CLIP_PLANE0][i];
 }
 
+namespace {
+// misc_caps bits of enables
+template <typename... C> uint64_t cap_bits(C... caps) {
+    bool unit;
+    return ((uint64_t{1} << misc_cap_bit(caps, unit)) | ...);
+}
+// Owned copy of a pixel map; an empty map stays unallocated
+void copy_map(DynArray<float>& d, const DynArray<float>& m) {
+    d = DynArray<float>{};
+    if (m.count && d.resize(m.count)) __builtin_memcpy(d.data, m.data, m.count * sizeof(float));
+}
+} // namespace
+
 void glPushAttrib(GLbitfield mask) {
     if (gl_compile([=] { glPushAttrib(mask); })) return;
     GlContext& g = ctx();
     const size_t n = g.attrib_stack.count;
-    if (!g.attrib_stack.resize(n + 1u)) { set_err(GL_STACK_OVERFLOW); return; }
+    if (n >= kMaxAttribStack || !g.attrib_stack.resize(n + 1u)) { set_err(GL_STACK_OVERFLOW); return; }
     SavedAttrib& s = g.attrib_stack[n];
     s.mask = mask;
     s.depth_test = g.depth_test; s.cull_en = g.cull_en; s.blend_en = g.blend_en;
@@ -1942,30 +1957,36 @@ void glPushAttrib(GLbitfield mask) {
     s.fog_en = g.fog_en; s.stencil_test = g.stencil_test;
     s.poly_offset_fill = g.poly_offset_fill; s.poly_offset_line = g.poly_offset_line;
     s.poly_offset_point = g.poly_offset_point; s.clip_plane_mask = g.clip_plane_mask;
-    for (size_t i = 0; i < kMaxGlLights; ++i) s.light_en[i] = g.lights[i].enabled;
+    s.multisample_en = g.multisample_en, s.sample_cov_en = g.sample_cov_en, s.prog_point_size = g.prog_point_size;
+    for (size_t i = 0; i < kMaxGlLights; ++i) s.light_en[i] = g.lights[i].enabled, s.lights[i] = g.lights[i];
     s.misc_caps = g.misc_caps;
-    s.eval_caps = g.misc_caps, s.grid1_n = g.grid1_n;
+    s.grid1_n = g.grid1_n;
     for (int i = 0; i < 2; ++i) {
         s.grid2_n[i] = g.grid2_n[i], s.grid1_u[i] = g.grid1_u[i];
         s.grid2_u[i] = g.grid2_u[i], s.grid2_v[i] = g.grid2_v[i];
     }
-    for (size_t u = 0; u < kMaxTexUnits; ++u) {
-        for (uint32_t k = 0; k < kTgtCount; ++k)
-            s.tex_en[u][k] = g.tex_units[u].tex_en[k], s.bound_tex[u][k] = g.tex_units[u].bound[k];
-        s.gen_en[u] = g.tex_units[u].gen_en;
-        for (uint32_t c = 0; c < 4; ++c) {
-            s.gen_mode[u][c] = g.tex_units[u].gen_mode[c];
-            for (int i = 0; i < 4; ++i)
-                s.gen_obj[u][c][i] = g.tex_units[u].gen_obj[c][i], s.gen_eye[u][c][i] = g.tex_units[u].gen_eye[c][i];
-        }
-    }
+    for (size_t u = 0; u < kMaxTexUnits; ++u) s.tex[u] = g.tex_units[u];
+    // Parameters of the bound texture objects only when they are restored
+    if (mask & GL_TEXTURE_BIT)
+        for (size_t u = 0; u < kMaxTexUnits; ++u)
+            for (uint32_t k = 0; k < kTgtCount; ++k)
+                if (const GlTexture* t = find_tex(g, g.tex_units[u].bound[k])) s.params[u][k] = *t;
     s.cur_r = g.cur_r; s.cur_g = g.cur_g; s.cur_b = g.cur_b; s.cur_a = g.cur_a;
     s.cur_nx = g.cur_nx; s.cur_ny = g.cur_ny; s.cur_nz = g.cur_nz;
     s.cur_sec_r = g.cur_sec_r; s.cur_sec_g = g.cur_sec_g; s.cur_sec_b = g.cur_sec_b;
-    s.cur_fog_coord = g.cur_fog_coord;
+    s.cur_fog_coord = g.cur_fog_coord, s.cur_index = g.cur_index;
+    for (size_t u = 0; u < kMaxTexCoords; ++u) {
+        const GlTexUnit& tu = g.tex_units[u];
+        s.cur_tex[u][0] = tu.cur_u, s.cur_tex[u][1] = tu.cur_v, s.cur_tex[u][2] = tu.cur_r, s.cur_tex[u][3] = tu.cur_q;
+    }
+    __builtin_memcpy(s.attr_cur, g.attr_cur, sizeof(s.attr_cur));
+    __builtin_memcpy(s.raster_pos, g.raster_pos, sizeof(s.raster_pos));
+    __builtin_memcpy(s.raster_color, g.raster_color, sizeof(s.raster_color));
+    __builtin_memcpy(s.raster_color2, g.raster_color2, sizeof(s.raster_color2));
+    __builtin_memcpy(s.raster_tex, g.raster_tex, sizeof(s.raster_tex));
+    s.raster_dist = g.raster_dist, s.raster_index = g.raster_index, s.raster_valid = g.raster_valid;
     s.edge_flag = g.edge_flag;
     s.vp = g.vp;
-    s.sc_x = g.sc_x; s.sc_y = g.sc_y; s.sc_w = g.sc_w; s.sc_h = g.sc_h;
     s.vp_gl_y = g.vp_gl_y;
     for (int i = 0; i < 4; ++i) s.sc_gl[i] = g.sc_gl[i];
     s.blend_add = g.blend_add; s.blend_mul = g.blend_mul; s.blend_mul2x = g.blend_mul2x;
@@ -1978,7 +1999,7 @@ void glPushAttrib(GLbitfield mask) {
     for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) s.draw_bufs[i] = g.draw_bufs[i];
     for (int i = 0; i < 4; ++i) { s.blend_color[i] = g.blend_color[i]; s.clear_color[i] = g.clear_color[i]; }
     s.logic_op = g.logic_op;
-    s.clear_rgb = g.clear_rgb;
+    s.clear_rgb = g.clear_rgb, s.clear_index = g.clear_index, s.index_mask = g.index_mask;
     for (int i = 0; i < 4; ++i) s.clear_accum[i] = g.clear_accum[i];
     s.depth_write = g.depth_write; s.depth_func = g.depth_func; s.clear_depth = g.clear_depth;
     s.clear_z16 = g.clear_z16; s.clear_z24 = g.clear_z24;
@@ -1994,13 +2015,28 @@ void glPushAttrib(GLbitfield mask) {
     s.poly_mode = g.poly_mode; s.poly_mode_front = g.poly_mode_front; s.poly_mode_back = g.poly_mode_back;
     s.poly_offset_factor = g.poly_offset_factor; s.poly_offset_units = g.poly_offset_units;
     s.line_stipple_pattern = g.line_stipple_pattern, s.line_stipple_factor = g.line_stipple_factor;
+    s.line_width = g.line_width, s.point_size = g.point_size, s.point_size_min = g.point_size_min;
+    s.point_size_max = g.point_size_max, s.point_fade_thresh = g.point_fade_thresh;
+    for (int i = 0; i < 3; ++i) s.point_atten[i] = g.point_atten[i];
     for (int i = 0; i < 32; ++i) s.poly_stipple[i] = g.poly_stipple[i];
+    s.sample_cov_val = g.sample_cov_val, s.sample_cov_inv = g.sample_cov_inv;
     s.shade_model = g.shade_model; s.color_mat_mode = g.color_mat_mode; s.mat = g.mat;
     s.mat_back = g.mat_back, s.color_mat_face = g.color_mat_face, s.color_ctrl = g.color_ctrl;
     s.light_two_side = g.light_two_side, s.light_local_viewer = g.light_local_viewer;
     for (int i = 0; i < 4; ++i) s.light_model_amb[i] = g.light_model_amb[i];
     s.fog_mode = g.fog_mode, s.fog_coord_src = g.fog_coord_src; s.fog_start = g.fog_start; s.fog_end = g.fog_end; s.fog_density = g.fog_density;
+    s.fog_index = g.fog_index;
     for (int i = 0; i < 4; ++i) s.fog_color[i] = g.fog_color[i];
+    for (size_t i = 0; i < kHints; ++i) s.hints[i] = g.hints[i];
+    s.list_base = g.list_base;
+    s.read_buffer = g.read_buffer;
+    for (int i = 0; i < 4; ++i) s.px_scale[i] = g.px_scale[i], s.px_bias[i] = g.px_bias[i];
+    s.depth_scale = g.depth_scale, s.depth_bias = g.depth_bias, s.zoom_x = g.zoom_x, s.zoom_y = g.zoom_y;
+    s.index_shift = g.index_shift, s.index_offset = g.index_offset, s.map_color = g.map_color, s.map_stencil = g.map_stencil;
+    if (mask & GL_PIXEL_MODE_BIT)
+        for (size_t i = 0; i < kPixelMaps; ++i) copy_map(s.pixel_maps[i], g.pixel_maps[i]);
+    s.mat_mode = g.mat_mode;
+    __builtin_memcpy(s.clip_planes, g.clip_planes, sizeof(s.clip_planes));
     s.active_tex_unit = g.active_tex_unit;
 }
 
@@ -2009,8 +2045,10 @@ void glPopAttrib() {
     GlContext& g = ctx();
     if (g.attrib_stack.count == 0u) { set_err(GL_STACK_UNDERFLOW); return; }
     flush_tris();
-    const SavedAttrib& s = g.attrib_stack[--g.attrib_stack.count];
+    SavedAttrib& s = g.attrib_stack[--g.attrib_stack.count];
     const GLbitfield m = s.mask;
+    // Enables restored by a group bit besides GL_ENABLE_BIT
+    auto caps = [&](uint64_t bits) { g.misc_caps = (g.misc_caps & ~bits) | (s.misc_caps & bits); };
     if (m & GL_ENABLE_BIT) {
         g.depth_test = s.depth_test; g.cull_en = s.cull_en; g.blend_en = s.blend_en;
         g.scissor_en = s.scissor_en; g.alpha_test = s.alpha_test; g.color_sum_en = s.color_sum_en;
@@ -2019,15 +2057,16 @@ void glPopAttrib() {
         g.fog_en = s.fog_en; g.stencil_test = s.stencil_test;
         g.poly_offset_fill = s.poly_offset_fill; g.poly_offset_line = s.poly_offset_line;
         g.poly_offset_point = s.poly_offset_point; g.clip_plane_mask = s.clip_plane_mask;
+        g.multisample_en = s.multisample_en, g.sample_cov_en = s.sample_cov_en, g.prog_point_size = s.prog_point_size;
         for (size_t i = 0; i < kMaxGlLights; ++i) g.lights[i].enabled = s.light_en[i];
-        for (size_t u = 0; u < kMaxTexUnits; ++u)
-            for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].tex_en[k] = s.tex_en[u][k];
-        for (size_t u = 0; u < kMaxTexUnits; ++u) g.tex_units[u].gen_en = s.gen_en[u];
+        for (size_t u = 0; u < kMaxTexUnits; ++u) {
+            for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].tex_en[k] = s.tex[u].tex_en[k];
+            g.tex_units[u].gen_en = s.tex[u].gen_en;
+        }
         g.misc_caps = s.misc_caps;
     }
     if (m & GL_EVAL_BIT) {
-        const uint64_t em = eval_cap_mask();
-        g.misc_caps = (g.misc_caps & ~em) | (s.eval_caps & em), g.grid1_n = s.grid1_n;
+        caps(eval_cap_mask()), g.grid1_n = s.grid1_n;
         for (int i = 0; i < 2; ++i) {
             g.grid2_n[i] = s.grid2_n[i], g.grid1_u[i] = s.grid1_u[i];
             g.grid2_u[i] = s.grid2_u[i], g.grid2_v[i] = s.grid2_v[i];
@@ -2037,15 +2076,28 @@ void glPopAttrib() {
         g.cur_r = s.cur_r; g.cur_g = s.cur_g; g.cur_b = s.cur_b; g.cur_a = s.cur_a;
         g.cur_nx = s.cur_nx; g.cur_ny = s.cur_ny; g.cur_nz = s.cur_nz;
         g.cur_sec_r = s.cur_sec_r; g.cur_sec_g = s.cur_sec_g; g.cur_sec_b = s.cur_sec_b;
-        g.cur_fog_coord = s.cur_fog_coord;
+        g.cur_fog_coord = s.cur_fog_coord, g.cur_index = s.cur_index;
+        for (size_t u = 0; u < kMaxTexCoords; ++u) {
+            GlTexUnit& tu = g.tex_units[u];
+            tu.cur_u = s.cur_tex[u][0], tu.cur_v = s.cur_tex[u][1], tu.cur_r = s.cur_tex[u][2], tu.cur_q = s.cur_tex[u][3];
+        }
+        __builtin_memcpy(g.attr_cur, s.attr_cur, sizeof(s.attr_cur));
+        __builtin_memcpy(g.raster_pos, s.raster_pos, sizeof(s.raster_pos));
+        __builtin_memcpy(g.raster_color, s.raster_color, sizeof(s.raster_color));
+        __builtin_memcpy(g.raster_color2, s.raster_color2, sizeof(s.raster_color2));
+        __builtin_memcpy(g.raster_tex, s.raster_tex, sizeof(s.raster_tex));
+        g.raster_dist = s.raster_dist, g.raster_index = s.raster_index, g.raster_valid = s.raster_valid;
         g.edge_flag = s.edge_flag;
     }
     if (m & GL_VIEWPORT_BIT) g.vp = s.vp, g.vp_gl_y = s.vp_gl_y;
-    if (m & GL_SCISSOR_BIT)
+    if (m & GL_SCISSOR_BIT) {
+        g.scissor_en = s.scissor_en;
         for (int i = 0; i < 4; ++i) g.sc_gl[i] = s.sc_gl[i];
+    }
     if (m & (GL_VIEWPORT_BIT | GL_SCISSOR_BIT)) fb_apply_coords();
     if (m & GL_COLOR_BUFFER_BIT) {
         g.blend_en = s.blend_en; g.alpha_test = s.alpha_test;
+        caps(cap_bits(GL_DITHER, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP));
         g.blend_add = s.blend_add; g.blend_mul = s.blend_mul; g.blend_mul2x = s.blend_mul2x;
         g.blend_srccol = s.blend_srccol; g.blend_dsta = s.blend_dsta;
         g.color_mask_all = s.color_mask_all; g.color_mask = s.color_mask;
@@ -2057,7 +2109,7 @@ void glPopAttrib() {
         fb_color_write();
         for (int i = 0; i < 4; ++i) { g.blend_color[i] = s.blend_color[i]; g.clear_color[i] = s.clear_color[i]; }
         g.logic_op = s.logic_op;
-        g.clear_rgb = s.clear_rgb;
+        g.clear_rgb = s.clear_rgb, g.clear_index = s.clear_index, g.index_mask = s.index_mask;
         g.alpha_dirty = true;
     }
     if (m & GL_ACCUM_BUFFER_BIT)
@@ -2083,35 +2135,69 @@ void glPopAttrib() {
         g.poly_offset_fill = s.poly_offset_fill; g.poly_offset_line = s.poly_offset_line;
         g.poly_offset_point = s.poly_offset_point;
         g.poly_offset_factor = s.poly_offset_factor; g.poly_offset_units = s.poly_offset_units;
+        caps(cap_bits(GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE));
     }
-    if (m & GL_LINE_BIT) g.line_stipple_pattern = s.line_stipple_pattern, g.line_stipple_factor = s.line_stipple_factor;
+    if (m & GL_LINE_BIT) {
+        g.line_stipple_pattern = s.line_stipple_pattern, g.line_stipple_factor = s.line_stipple_factor;
+        g.line_width = s.line_width;
+        caps(cap_bits(GL_LINE_SMOOTH, GL_LINE_STIPPLE));
+    }
+    if (m & GL_POINT_BIT) {
+        g.point_size = s.point_size, g.point_size_min = s.point_size_min, g.point_size_max = s.point_size_max;
+        g.point_fade_thresh = s.point_fade_thresh;
+        for (int i = 0; i < 3; ++i) g.point_atten[i] = s.point_atten[i];
+        caps(cap_bits(GL_POINT_SMOOTH, GL_POINT_SPRITE));
+    }
     if (m & GL_POLYGON_STIPPLE_BIT)
         for (int i = 0; i < 32; ++i) g.poly_stipple[i] = s.poly_stipple[i];
+    if (m & GL_MULTISAMPLE_BIT) {
+        g.multisample_en = s.multisample_en, g.sample_cov_en = s.sample_cov_en;
+        g.sample_cov_val = s.sample_cov_val, g.sample_cov_inv = s.sample_cov_inv;
+        caps(cap_bits(GL_SAMPLE_ALPHA_TO_ONE, GL_SAMPLE_COVERAGE));
+    }
     if (m & GL_LIGHTING_BIT) {
         g.lighting_en = s.lighting_en; g.color_mat_en = s.color_mat_en;
         g.shade_model = s.shade_model; g.color_mat_mode = s.color_mat_mode; g.mat = s.mat;
         g.mat_back = s.mat_back, g.color_mat_face = s.color_mat_face, g.color_ctrl = s.color_ctrl;
         g.light_two_side = s.light_two_side, g.light_local_viewer = s.light_local_viewer;
         for (int i = 0; i < 4; ++i) g.light_model_amb[i] = s.light_model_amb[i];
-        for (size_t i = 0; i < kMaxGlLights; ++i) g.lights[i].enabled = s.light_en[i];
+        for (size_t i = 0; i < kMaxGlLights; ++i) g.lights[i] = s.lights[i];
     }
     if (m & GL_FOG_BIT) {
         g.fog_en = s.fog_en; g.fog_mode = s.fog_mode, g.fog_coord_src = s.fog_coord_src;
-        g.fog_start = s.fog_start; g.fog_end = s.fog_end; g.fog_density = s.fog_density;
+        g.fog_start = s.fog_start; g.fog_end = s.fog_end; g.fog_density = s.fog_density, g.fog_index = s.fog_index;
         for (int i = 0; i < 4; ++i) g.fog_color[i] = s.fog_color[i];
+        g.color_sum_en = s.color_sum_en;
         g.fog_dirty = true;
+    }
+    if (m & GL_HINT_BIT)
+        for (size_t i = 0; i < kHints; ++i) g.hints[i] = s.hints[i];
+    if (m & GL_LIST_BIT) g.list_base = s.list_base;
+    if (m & GL_PIXEL_MODE_BIT) {
+        g.read_buffer = s.read_buffer;
+        for (int i = 0; i < 4; ++i) g.px_scale[i] = s.px_scale[i], g.px_bias[i] = s.px_bias[i];
+        g.depth_scale = s.depth_scale, g.depth_bias = s.depth_bias, g.zoom_x = s.zoom_x, g.zoom_y = s.zoom_y;
+        g.index_shift = s.index_shift, g.index_offset = s.index_offset;
+        g.map_color = s.map_color, g.map_stencil = s.map_stencil;
+        for (size_t i = 0; i < kPixelMaps; ++i) g.pixel_maps[i].release(), g.pixel_maps[i] = s.pixel_maps[i];
+    }
+    if (m & GL_TRANSFORM_BIT) {
+        g.mat_mode = s.mat_mode;
+        __builtin_memcpy(g.clip_planes, s.clip_planes, sizeof(s.clip_planes));
+        g.clip_plane_mask = s.clip_plane_mask, g.normalize_en = s.normalize_en, g.rescale_norm_en = s.rescale_norm_en;
     }
     if (m & GL_TEXTURE_BIT) {
         g.active_tex_unit = s.active_tex_unit;
-        for (size_t u = 0; u < kMaxTexUnits; ++u)
-            for (uint32_t k = 0; k < kTgtCount; ++k)
-                g.tex_units[u].tex_en[k] = s.tex_en[u][k], g.tex_units[u].bound[k] = s.bound_tex[u][k];
-        for (size_t u = 0; u < kMaxTexUnits; ++u)
-            for (uint32_t c = 0; c < 4; ++c) {
-                g.tex_units[u].gen_mode[c] = s.gen_mode[u][c];
-                for (int i = 0; i < 4; ++i)
-                    g.tex_units[u].gen_obj[c][i] = s.gen_obj[u][c][i], g.tex_units[u].gen_eye[c][i] = s.gen_eye[u][c][i];
+        for (size_t u = 0; u < kMaxTexUnits; ++u) {
+            static_cast<GlTexEnv&>(g.tex_units[u]) = s.tex[u];
+            // Objects deleted since the push keep the default object bound
+            for (uint32_t k = 0; k < kTgtCount; ++k) {
+                uint32_t& b = g.tex_units[u].bound[k];
+                GlTexture* t = find_tex(g, b);
+                if (b && b < kDefTex && !(t && t->allocated)) t = find_tex(g, b = kDefTex + k);
+                if (t && s.params[u][k].min_filter) static_cast<GlTexParams&>(*t) = s.params[u][k];
             }
+        }
     }
     g.state_dirty = true;
 }
@@ -2553,7 +2639,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_MAX_PROJECTION_STACK_DEPTH || pname == GL_MAX_TEXTURE_STACK_DEPTH) {
         params[0] = static_cast<GLint>(kMatrixStackDepth);
     } else if (pname == GL_MAX_ATTRIB_STACK_DEPTH) {
-        params[0] = 16;
+        params[0] = static_cast<GLint>(kMaxAttribStack);
     } else if (pname == GL_MAX_CLIENT_ATTRIB_STACK_DEPTH) {
         params[0] = static_cast<GLint>(kMaxClientAttribStack);
     } else if (pname == GL_CLIENT_ATTRIB_STACK_DEPTH) {
