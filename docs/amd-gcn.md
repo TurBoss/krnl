@@ -57,6 +57,15 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   float (10_11_11), RGB9E5 (5_9_9_9), RGBA8 / BGRA8 sRGB, and BC1-3 (also sRGB) and BC4-5 (UNORM /
   SNORM). The R32 / R16 / R8 UINT entries also serve the raw plane views of internal depth copies.
   96-bit texels are not sampled; draws using them are refused as "texture format".
+- **Views:** view targets and layer ranges go into the T# (BASE_ARRAY / LAST_ARRAY), so the driver
+  sets pipe_tex_views. Without it gpu-srv would run such draws, and those with unnormalized
+  samplers, in software.
+- **Depth/stencil formats:** Z16, Z24S8 (Z_24 and STENCIL_8 planes), Z32F, and Z32FS8 (Z_32_FLOAT
+  and STENCIL_8 planes, kPipeFeatDepthFloat).
+  - Depth textures sample the depth plane. Linear packed Z32FS8 texels sample as the depth word
+    of 32_32.
+  - Readback and uploads go through detile and blit draws. Z32FS8 detiles one plane per draw into
+    the packed 8-byte texel.
 - **Block-compressed layout:** elements are 4x4 blocks. Linear rows and chains count blocks, and the
   T# PITCH is in texels. Chains pow2-pad level sizes in texels first, as addrlib does.
 - **Texel buffers (kBuffer):** the unit's T# slot holds a V#: stride = element bytes, NUM_RECORDS =
