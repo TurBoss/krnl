@@ -2082,14 +2082,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
+    constexpr uint32_t kRestMs = 50; // longer than a frame
     abi::IpcMsg msg{};
-    for (;;) {
+    for (bool awake = true;;) {
         // unfinished command streams and new requests take turns
-        const uint32_t wait = continue_any_cs(ring, dev) ? abi::kIpcRecvNoWait : 0u;
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), wait, 104));
+        const bool busy = continue_any_cs(ring, dev);
+        awake = (awake || busy) && dev && dev->hw_rest;
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
+        if (busy) recv.op_flags = abi::kIpcRecvNoWait;
+        else if (awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = kRestMs;
+        const int32_t r = usr::ipc_recv(ring, recv);
+        if (!busy && awake && r == abi::kErrAgain) awake = !dev->hw_rest(dev); // wakes an idle CPU once after the last request
         if (r <= 0) continue;
+        awake = true;
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
@@ -2309,6 +2314,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
                     g_hw3d_enabled = (v != 0u);
                     reply_code = static_cast<int32_t>(msg.len);
+                } else if (starts_with(buf, msg.len, "set ")) {
+                    size_t end = 4;
+                    while (end < msg.len && buf[end] > ' ') ++end;
+                    size_t pos = end;
+                    const uint32_t v = parse_dec(buf, msg.len, &pos);
+                    const bool ok = dev->hw_set && dev->hw_set(dev, buf + 4, end - 4, v);
+                    reply_code = ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;
                 } else if (starts_with(buf, msg.len, "clear ")) {
                     size_t pos = 6;
                     const uint32_t rgb = parse_hex32(buf, msg.len, &pos);
