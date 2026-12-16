@@ -3064,7 +3064,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_cursor_set           = gcn_hw_cursor_set;
     d.base.hw_cursor_move          = gcn_hw_cursor_move;
 
-    if (pinfo.irq != 0u && pinfo.irq != 0xFFu) {
+    if (pinfo.irq != 0u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 152)) == 0) {
             d.irq_claimed = true;
         }

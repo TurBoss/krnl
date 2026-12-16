@@ -12,6 +12,7 @@
 #include "../../common/percpu.h"
 #include "../../common/rtc.h"
 #include "../../common/x86_lapic.h"
+#include "../../common/x86_msi.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -19,63 +20,8 @@ extern char _kernel_end[];
 void hal_gdt_flush(uint32_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp);
 [[noreturn]] void hal_resume_user_frame_asm(const void* tf, uint32_t kstack_top);
-void hal_irq0_entry();
-void hal_irq1_entry();
-void hal_irq2_entry();
-void hal_irq3_entry();
-void hal_irq4_entry();
-void hal_irq5_entry();
-void hal_irq6_entry();
-void hal_irq7_entry();
-void hal_irq8_entry();
-void hal_irq9_entry();
-void hal_irq10_entry();
-void hal_irq11_entry();
-void hal_irq12_entry();
-void hal_irq13_entry();
-void hal_irq14_entry();
-void hal_irq15_entry();
-void hal_irq16_entry();
-void hal_irq17_entry();
-void hal_irq18_entry();
-void hal_irq19_entry();
-void hal_irq20_entry();
-void hal_irq21_entry();
-void hal_irq22_entry();
-void hal_irq23_entry();
-void hal_irq32_entry();
-void hal_irq33_entry();
-void hal_irq34_entry();
-void hal_irq35_entry();
-void hal_irq36_entry();
-void hal_irq37_entry();
-void hal_irq38_entry();
-void hal_irq39_entry();
-void hal_irq40_entry();
-void hal_irq41_entry();
-void hal_irq42_entry();
-void hal_irq43_entry();
-void hal_irq44_entry();
-void hal_irq45_entry();
-void hal_irq46_entry();
-void hal_irq47_entry();
-void hal_irq48_entry();
-void hal_irq49_entry();
-void hal_irq50_entry();
-void hal_irq51_entry();
-void hal_irq52_entry();
-void hal_irq53_entry();
-void hal_irq54_entry();
-void hal_irq55_entry();
-void hal_irq56_entry();
-void hal_irq57_entry();
-void hal_irq58_entry();
-void hal_irq59_entry();
-void hal_irq60_entry();
-void hal_irq61_entry();
-void hal_irq62_entry();
-void hal_irq63_entry();
 void hal_syscall_entry();
+extern const uint8_t hal_vector_entries[];
 void hal_ipi_entry();
 void hal_lapic_timer_entry();
 void hal_spurious_entry();
@@ -235,6 +181,7 @@ struct alignas(64) Cpu {
     hal::AspaceId aspace;        // address space of the current task
     hal::AspaceId loaded_aspace; // address space in CR3
     bool tss_io_open;
+    hal::x86::MsiVectors msi;
     GdtEntry gdt[kGdtSlots];
     IoTss32 tss;
     // Double faults switch to their own task and stack so a broken kernel stack is reported instead of resetting.
@@ -449,12 +396,11 @@ struct AspaceRec {
 };
 hal::AspaceRegistry<AspaceRec> g_aspaces; // no TLB tags: IDs are bounded only by memory
 
-hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
-uint32_t g_mem_region_count = 0;
+hal::MemMap g_mem{kUserVirtBase};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
-    if (irq >= 32u && irq < 64u) {
+    if (irq >= hal::x86::kMsiFirstIrq) {
         return g_lapic.active(); // Edge-triggered MSI/MSI-X delivered directly to LAPIC
     }
     if (g_use_ioapic) {
@@ -521,14 +467,14 @@ struct [[gnu::packed]] MultibootMmapEntry {
 uint64_t g_mem_beyond_window = 0;
 
 void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
-    g_mem_region_count = 0;
+    g_mem.clear();
     const uint64_t resv_end = reserved_end();
 
     if (magic == 0x2BADB002U && mb_addr != 0) {
         const auto* mb = reinterpret_cast<const MultibootInfo*>(mb_addr);
         if ((mb->flags & (1u << 6)) != 0 && mb->mmap_addr != 0 && mb->mmap_length > 0) {
             uint32_t off = 0;
-            while (off < mb->mmap_length && g_mem_region_count < hal::kMaxMemRegions) {
+            while (off < mb->mmap_length) {
                 const auto* e = reinterpret_cast<const MultibootMmapEntry*>(mb->mmap_addr + off);
                 if (e->type == 1 && e->len > 0) {
                     uint64_t end = e->addr + e->len;
@@ -538,12 +484,7 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                     }
                     if (end > resv_end) {
                         uint64_t base = e->addr < resv_end ? resv_end : e->addr;
-                        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-                            .base = base,
-                            .size = end - base,
-                            .kind = hal::kMemUsable,
-                            .reserved = 0,
-                        };
+                        g_mem.add(base, end - base);
                     }
                 }
                 off += e->size + sizeof(e->size);
@@ -581,13 +522,8 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
         }
     }
 
-    if (g_mem_region_count == 0) {
-        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-            .base = resv_end,
-            .size = 64 * 1024 * 1024,
-            .kind = hal::kMemUsable,
-            .reserved = 0,
-        };
+    if (g_mem.count() == 0) {
+        g_mem.add(resv_end, 64 * 1024 * 1024);
     }
 }
 
@@ -838,26 +774,10 @@ void init_idt_and_pic() {
     set_idt_gate(14, hal_exc_pf_entry, 0x8E);
     set_idt_gate(17, hal_exc_err_entry, 0x8E);
     set_idt_gate(21, hal_exc_err_entry, 0x8E);
-    void (*const irq_entries[24])() = {
-        hal_irq0_entry, hal_irq1_entry, hal_irq2_entry, hal_irq3_entry,
-        hal_irq4_entry, hal_irq5_entry, hal_irq6_entry, hal_irq7_entry,
-        hal_irq8_entry, hal_irq9_entry, hal_irq10_entry, hal_irq11_entry,
-        hal_irq12_entry, hal_irq13_entry, hal_irq14_entry, hal_irq15_entry,
-        hal_irq16_entry, hal_irq17_entry, hal_irq18_entry, hal_irq19_entry,
-        hal_irq20_entry, hal_irq21_entry, hal_irq22_entry, hal_irq23_entry,
-    };
-    for (uint8_t i = 0; i < 24; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
-    void (*const msi_entries[32])() = {
-        hal_irq32_entry, hal_irq33_entry, hal_irq34_entry, hal_irq35_entry,
-        hal_irq36_entry, hal_irq37_entry, hal_irq38_entry, hal_irq39_entry,
-        hal_irq40_entry, hal_irq41_entry, hal_irq42_entry, hal_irq43_entry,
-        hal_irq44_entry, hal_irq45_entry, hal_irq46_entry, hal_irq47_entry,
-        hal_irq48_entry, hal_irq49_entry, hal_irq50_entry, hal_irq51_entry,
-        hal_irq52_entry, hal_irq53_entry, hal_irq54_entry, hal_irq55_entry,
-        hal_irq56_entry, hal_irq57_entry, hal_irq58_entry, hal_irq59_entry,
-        hal_irq60_entry, hal_irq61_entry, hal_irq62_entry, hal_irq63_entry,
-    };
-    for (uint8_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(0x40 + i), msi_entries[i], 0x8E);
+    for (uint32_t v = 0x20; v <= hal::x86::kMsiLastVector; ++v) {
+        if (v < 0x38 || v >= hal::x86::kMsiFirstVector)
+            set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_vector_entries + (v - 0x20) * 16u)), 0x8E);
+    }
     set_idt_gate(0x80, hal_syscall_entry, 0xEE);
     set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
     set_idt_gate(0xF1, hal_lapic_timer_entry, 0x8E);
@@ -1119,11 +1039,11 @@ void init_cpu_records() {
     g_cpu[0].hw_id = g_lapic.id();
     if (g_acpi.cpu_count == 0) return;
     const size_t bytes = (g_acpi.cpu_count + 1u) * sizeof(uint32_t);
-    auto* ids = static_cast<uint32_t*>(hal::boot_alloc(g_mem_regions, g_mem_region_count, bytes, kUserVirtBase));
+    auto* ids = static_cast<uint32_t*>(g_mem.alloc(bytes, kUserVirtBase));
     if (!ids) return;
     const uint32_t n = hal::acpi_list_cpus(g_acpi, g_cpu[0].hw_id, g_lapic.x2apic() ? 0xFFFFFFFEu : hal::x86::Lapic::kMaxXapicId,
                                            ids, g_unreachable_cpus);
-    (void)g_cpu.grow(n, g_mem_regions, g_mem_region_count, kUserVirtBase,
+    (void)g_cpu.grow(n, g_mem, kUserVirtBase,
                      [&](uint32_t c, Cpu& rec) { init_cpu_record(rec, c, ids[c]); });
 }
 
@@ -1143,6 +1063,12 @@ void init_secondary_cpus() {
     }
     delay_us(10000);
 }
+
+bool msi_alloc(hal::CpuId cpu, hal::MsiRoute* out) {
+    return g_lapic.active() && g_cpu.has(cpu) && g_cpu[cpu].msi.alloc(cpu, g_cpu[cpu].hw_id, out);
+}
+
+void msi_free(hal::IrqId irq) { g_cpu[(irq - hal::x86::kMsiFirstIrq) / hal::x86::kMsiPerCpu].msi.release(irq); }
 
 const char* cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
     if (!g_lapic.active()) return "no local APIC";
@@ -1433,8 +1359,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    if (frame->vector >= 0x40 && frame->vector <= 0x5F) {
-        const uint32_t irq = frame->vector - 0x40u + 32u;
+    if (hal::x86::is_msi_vector(frame->vector)) {
+        const hal::IrqId irq = hal::x86::msi_irq(me.id, static_cast<uint32_t>(frame->vector));
         g_lapic.eoi();
         if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && me.task) *frame = *me.task;
@@ -1565,6 +1491,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
             return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); });
         },
         .pci_route_irq = pci_route_irq,
+        .msi_alloc = msi_alloc,
+        .msi_free = msi_free,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = hal::x86::cpu_topology_op,
         .boot_report = boot_report,
@@ -1583,8 +1511,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .timer_freq_hz = g_hpet.active ? g_hpet.freq_hz : kPitBaseHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
-        .mem_regions = g_mem_regions,
-        .mem_region_count = g_mem_region_count,
+        .mem_regions = g_mem.begin(),
+        .mem_region_count = g_mem.count(),
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
