@@ -350,14 +350,24 @@ constexpr uint32_t  kGcnDepthFmt24              = 2u; // Z_24
 constexpr uint32_t  kGcnDepthFmt32F             = 3u; // Z_32_FLOAT
 constexpr uint32_t  kGcnDbTileModeIndex         = 0u; // DB_Z_INFO / DB_STENCIL_INFO TILE_MODE_INDEX: GB_TILE_MODE0
 
-// Depth/stencil layout of a BO (FbDev::pipe_zs_size): the Z plane (Z_16, Z_24 in 32-bit words, Z_32_FLOAT), then
-// for Z24S8 the separate STENCIL_8 plane as Mesa places it (zs.stencil_offset); rows and height in 8x8 tiles.
+// Depth/stencil level in Mesa's GFX6-8 1D tiled layout (ac_surface gfx6_compute_level on addrlib's micro tiled
+// rules): every Z level (Z_16, Z_24 in 32-bit words, Z_32_FLOAT), then every STENCIL_8 level (zs.stencil_offset).
+// Pitch and height in 8x8 tiles, the pitch grown until a slice is 256-byte aligned; single-level Z24S8 also aligns
+// the stencil slice so both planes share the pitch the DB uses; mip chains are pow2-padded from the level 0 pitch
+// as the texture unit addresses them (POW2_PAD). Offsets from the BO start.
 struct GcnZsLayout {
     uint32_t pitch_px = 0, height_px = 0, z_bpp = 0, db_fmt = 0;
-    uint64_t z_bytes = 0, s_off = 0, s_bytes = 0, total = 0;
+    uint32_t base_pitch_px = 0; // level 0 pitch: the T# PITCH of the mip chain
+    uint64_t z_off = 0, z_bytes = 0, s_off = 0, s_bytes = 0, total = 0;
     bool stencil = false;
 };
-inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch, GcnZsLayout& o) {
+inline uint32_t gcn_next_pow2(uint32_t v) {
+    uint32_t p = 1u;
+    while (p < v) p <<= 1;
+    return p;
+}
+inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t levels, uint32_t level,
+                         GcnZsLayout& o) {
     o = {};
     switch (fmt) {
     case gpu::pipe::PipeFmt::kZ16Unorm:       o.z_bpp = 2, o.db_fmt = kGcnDepthFmt16; break;
@@ -365,14 +375,39 @@ inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t heigh
     case gpu::pipe::PipeFmt::kZ24UnormS8Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
     default: return false;
     }
-    if (!width || !height) return false;
-    const uint32_t row_px = pitch / o.z_bpp > width ? pitch / o.z_bpp : width; // packed texels as wide as Z words
-    o.pitch_px = (row_px + 7u) & ~7u, o.height_px = (height + 7u) & ~7u;
-    const uint64_t px = uint64_t{o.pitch_px} * o.height_px;
-    o.z_bytes = (px * o.z_bpp + 255u) & ~uint64_t{255};
-    o.s_off = o.z_bytes, o.s_bytes = o.stencil ? (px + 255u) & ~uint64_t{255} : 0u;
-    o.total = o.s_off + o.s_bytes;
+    if (!width || !height || !levels || level >= levels || width > 16384u || height > 16384u) return false;
+    uint64_t size = 0;
+    for (uint32_t plane = 0; plane < (o.stencil ? 2u : 1u); ++plane) {
+        const uint32_t bpp = plane ? 1u : o.z_bpp;
+        uint32_t base = 0;
+        for (uint32_t l = 0; l < levels; ++l) {
+            uint32_t w = width >> l ? width >> l : 1u, h = height >> l ? height >> l : 1u;
+            if (l) w = base >> l ? base >> l : 1u;
+            if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h);
+            uint32_t p = (w + 7u) & ~7u;
+            const uint32_t hh = (h + 7u) & ~7u;
+            while ((uint64_t{p} * hh * bpp) & 255u) p += 8u;
+            if (!plane && o.stencil && levels == 1u)
+                while ((uint64_t{p} * hh) & 255u) p += 8u;
+            if (!l) base = p;
+            const uint64_t off = (size + 255u) & ~uint64_t{255}, bytes = uint64_t{p} * hh * bpp;
+            size = off + bytes;
+            if (l != level) continue;
+            if (!plane) {
+                o.pitch_px = p, o.height_px = hh, o.base_pitch_px = base, o.z_off = off, o.z_bytes = bytes;
+            } else {
+                if (p < o.pitch_px) return false; // the DB addresses stencil with the depth pitch
+                o.s_off = off, o.s_bytes = bytes;
+            }
+        }
+    }
+    o.total = size;
     return true;
+}
+// Single-level BO (FbDev::pipe_zs_size) whose packed rows are pitch bytes
+inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch, GcnZsLayout& o) {
+    const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : 4u;
+    return gcn_zs_level(fmt, pitch / bpp > width ? pitch / bpp : width, height, 1u, 0u, o);
 }
 
 // Compare / Blend / Stencil enums (matching GCN hardware encodings)
