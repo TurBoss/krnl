@@ -232,6 +232,7 @@ constexpr BiVar kBiVars[] = {
     {"gl_MultiTexCoord5", Bi::kAttrib, 1, 13, true},
     {"gl_MultiTexCoord6", Bi::kAttrib, 1, 14, true},
     {"gl_MultiTexCoord7", Bi::kAttrib, 1, 15, true},
+    {"gl_InstanceIDARB", Bi::kInstanceId, 1, 0, true},
     {"gl_FragCoord", Bi::kFragCoord, 2, 0, true},
     {"gl_FrontFacing", Bi::kFrontFacing, 2, 0, true},
     {"gl_PointCoord", Bi::kPointCoord, 2, 0, true},
@@ -396,7 +397,7 @@ void prelude_text(const Shader& sh, Str& s) {
         s << "attribute vec4 gl_Vertex;\nattribute vec3 gl_Normal;\nattribute vec4 gl_Color;\n"
              "attribute vec4 gl_SecondaryColor;\nattribute float gl_FogCoord;\n";
         for (uint32_t i = 0; i < 8; ++i) s << "attribute vec4 gl_MultiTexCoord" << i << ";\n";
-        s << "vec4 gl_Position;\nfloat gl_PointSize;\nvec4 gl_ClipVertex;\n"
+        s << "int gl_InstanceIDARB;\nvec4 gl_Position;\nfloat gl_PointSize;\nvec4 gl_ClipVertex;\n"
              "varying vec4 gl_FrontColor;\nvarying vec4 gl_BackColor;\nvarying vec4 gl_FrontSecondaryColor;\n"
              "varying vec4 gl_BackSecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
     } else {

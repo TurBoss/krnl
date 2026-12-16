@@ -98,6 +98,7 @@ struct GlBuffer {
     GLenum   usage;
     bool     bound = false; // object exists once its name was bound (GL 2.1 section 2.9)
     bool     mapped = false;
+    bool     deleted = false; // only vertex array objects still use it
     GLbitfield map_access = 0; // GL_MAP_*_BIT of the current mapping
     size_t   map_off = 0, map_len = 0;
 };
@@ -417,6 +418,28 @@ struct GlClientArrays {
     GLsizei     va_pos_stride, va_col_stride, va_norm_stride, va_sec_stride, va_fog_stride;
 };
 
+// Generic vertex attribute array
+struct GlVertexAttrib {
+    bool        enabled, normalized;
+    GLint       size;
+    GLenum      type;
+    GLsizei     stride;
+    const void* ptr;
+    uint32_t    vbo, divisor; // divisor: instances per element, 0 advances per vertex
+};
+
+// Contents of a vertex array object (gl_vao.cc)
+struct GlArrayState {
+    GlClientArrays  arrays;
+    GlTexCoordArray tex[kMaxTexUnits];
+    GlVertexAttrib  attribs[gpu::pipe::kMaxAttribs];
+    uint32_t        ibo;
+};
+struct GlVao {
+    bool         created, arb; // arb: from ARB_vertex_array_object, takes arrays from buffers only
+    GlArrayState state;        // valid while another object is bound
+};
+
 constexpr uint32_t kMaxEvalOrder = 30u;       // GL_MAX_EVAL_ORDER
 constexpr uint32_t kEvalMaps = 9u;            // GL_MAPn_COLOR_4 .. GL_MAPn_VERTEX_4
 // Vertex of a primitive in selection or feedback mode (GL 2.1 sections 5.2, 5.3)
@@ -536,6 +559,10 @@ struct GlContext : GlClientArrays {
     GlProxy   proxy[kTgtCount];
     DynArray<SavedAttrib> attrib_stack;
     DynArray<SavedClientAttrib> client_attrib_stack;
+    DynArray<char> extensions;    // GL_EXTENSIONS, built on first use
+    DynArray<GlVao*> vaos;        // by name - 1
+    GlArrayState*    vao_default; // arrays of object 0 while another one is bound
+    uint32_t         bound_vao, deleted_bufs;
 
     // Lighting, material & fog
     GlLight    lights[kMaxGlLights];
@@ -564,14 +591,7 @@ struct GlContext : GlClientArrays {
     abi::PipeCaps pipe_caps;
 
     // Generic vertex attributes (GL 2.0)
-    struct GlAttrib {
-        bool        enabled, normalized;
-        GLint       size;
-        GLenum      type;
-        GLsizei     stride;
-        const void* ptr;
-        uint32_t    vbo;
-    };
+    using GlAttrib = GlVertexAttrib;
     GlAttrib  attribs[gpu::pipe::kMaxAttribs];
     float     attr_cur[gpu::pipe::kMaxAttribs][4];
     uint8_t   color_mask;     // RGBA write mask bits
@@ -836,7 +856,7 @@ struct SavedClientAttrib {
     GlClientArrays  arrays;
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
-    uint32_t        client_tex_unit, bound_vbo, bound_ibo;
+    uint32_t        client_tex_unit, bound_vbo, bound_ibo, bound_vao;
     uint32_t        bound_pack_buf, bound_unpack_buf; // pixel-store attributes (ARB_pixel_buffer_object)
 };
 constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
@@ -951,8 +971,22 @@ int select_state(GLenum pname, GLfloat* p);
 GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, float a,
                        float nx, float ny, float nz, float u0, float v0, float u1, float v1);
 bool ff_pipe_active();
-void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count);
-void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices);
+void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count, uint32_t instances = 1);
+void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices, uint32_t instances = 1);
+// Vertex array objects (gl_vao.cc)
+void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attribs); // initial values
+void vao_release();
+const char* extension_string(); // gl_ext.cc
+uint32_t max_cube_size(); // 0 without cube maps
+bool vao_restore(uint32_t id);          // binds an object again, false if it was deleted
+bool buffer_in_vao(uint32_t id);        // an array object that is not bound uses the buffer
+// Argument checks of the array pointer commands: types are 1 << (type - GL_BYTE), bgra allows GL_BGRA as size
+constexpr uint32_t arr_type(GLenum t) { return 1u << (t - GL_BYTE); }
+constexpr uint32_t kArrFloats = arr_type(GL_FLOAT) | arr_type(GL_DOUBLE) | arr_type(GL_HALF_FLOAT);
+constexpr uint32_t kArrCoord = kArrFloats | arr_type(GL_SHORT) | arr_type(GL_INT), kArrNormal = kArrCoord | arr_type(GL_BYTE);
+constexpr uint32_t kArrAll = kArrNormal | arr_type(GL_UNSIGNED_BYTE) | arr_type(GL_UNSIGNED_SHORT) | arr_type(GL_UNSIGNED_INT);
+bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
+void buffer_free(uint32_t id);
 void glsl_imm_begin(GLenum mode);
 void glsl_imm_vertex(float x, float y, float z, float w);
 void glsl_imm_end();

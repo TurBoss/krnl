@@ -198,6 +198,7 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_3_BYTES                     0x1408u
 #define GL_4_BYTES                     0x1409u
 #define GL_DOUBLE                      0x140Au
+#define GL_HALF_FLOAT                  0x140Bu
 #define GL_UNSIGNED_SHORT_4_4_4_4      0x8033u
 #define GL_UNSIGNED_SHORT_5_5_5_1      0x8034u
 #define GL_UNSIGNED_INT_8_8_8_8        0x8035u
@@ -638,6 +639,15 @@ void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr);
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr);
 void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr);
 void glDrawArrays(GLenum mode, GLint first, GLsizei count);
+void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances);
+void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances);
+void glVertexAttribDivisor(GLuint index, GLuint divisor);
+void glGenVertexArrays(GLsizei n, GLuint* arrays);
+void glBindVertexArray(GLuint array);
+void glDeleteVertexArrays(GLsizei n, const GLuint* arrays);
+GLboolean glIsVertexArray(GLuint array);
+void glGenVertexArraysAPPLE(GLsizei n, GLuint* arrays);
+void glBindVertexArrayAPPLE(GLuint array);
 void glArrayElement(GLint i);
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices);
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices);
@@ -680,6 +690,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_VERTEX_ATTRIB_ARRAY_NORMALIZED     0x886A
 #define GL_VERTEX_ATTRIB_ARRAY_POINTER        0x8645
 #define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
+#define GL_VERTEX_ATTRIB_ARRAY_DIVISOR 0x88FEu
+#define GL_VERTEX_ARRAY_BINDING 0x85B5u
 #define GL_FLOAT_VEC2                         0x8B50
 #define GL_FLOAT_VEC3                         0x8B51
 #define GL_FLOAT_VEC4                         0x8B52

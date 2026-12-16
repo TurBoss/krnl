@@ -1372,6 +1372,7 @@ Sem out_sem(Bi bi, uint8_t& idx) {
     case Bi::kFogFragCoord: return Sem::kFog;
     case Bi::kFragCoord: return Sem::kFragCoord;
     case Bi::kFrontFacing: return Sem::kFrontFace;
+    case Bi::kInstanceId: return Sem::kInstanceId;
     case Bi::kPointCoord: return Sem::kPointCoord;
     case Bi::kFragColor: case Bi::kFragData: return Sem::kColor;
     case Bi::kFragDepth: return Sem::kDepth;
@@ -1420,7 +1421,7 @@ void Lower::prologue() {
         uint8_t sidx = 0;
         const Sem sem = user_var ? Sem::kGeneric : out_sem(s.bi, sidx);
         const uint32_t base = user_var ? links[i].slot : sidx;
-        const bool output = vs || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth;
+        const bool output = (vs && s.bi != Bi::kInstanceId) || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth;
         uint32_t first = 0;
         for (uint32_t k = 0; k < nslots; ++k) {
             uint32_t idx;

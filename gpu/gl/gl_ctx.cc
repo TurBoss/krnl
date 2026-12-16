@@ -1287,6 +1287,8 @@ void glDestroyContext() {
     g.queries.release();
     g.attrib_stack.release();
     g.client_attrib_stack.release();
+    vao_release();
+    g.extensions.release();
     for (auto& m : g.pixel_maps) m.release();
     comp_release();
     for (uint32_t i = 0; i < kEvalMaps; ++i) g.eval1[i].pts.release(), g.eval2[i].pts.release();
@@ -2137,7 +2139,7 @@ uint32_t max_tex_3d_size() {
 }
 
 // Cube maps as well, where the pipe samples them
-uint32_t max_cube_size() {
+uint32_t glint::max_cube_size() {
     const GlContext& g = ctx();
     if (!g.glsl || !(g.pipe_caps.features & abi::kPipeFeatTexCube)) return 0u;
     const uint32_t c = g.pipe_caps.max_cube_size;
@@ -2154,32 +2156,7 @@ const GLubyte* glGetString(GLenum name) {
     if (name == GL_VERSION)
         return reinterpret_cast<const GLubyte*>(ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
     if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl) return reinterpret_cast<const GLubyte*>("1.20");
-    if (name == GL_EXTENSIONS) {
-#define KRNL_GL_EXT_BASE                                                                       \
-    "GL_ARB_multitexture GL_ARB_texture_env_combine GL_ARB_texture_env_crossbar "              \
-    "GL_ARB_texture_mirrored_repeat GL_EXT_blend_func_separate GL_EXT_secondary_color "        \
-    "GL_ARB_vertex_buffer_object GL_EXT_framebuffer_object "                                   \
-    "GL_ARB_pixel_buffer_object GL_EXT_pixel_buffer_object GL_ARB_map_buffer_range GL_EXT_vertex_array"
-#define KRNL_GL_EXT_GLSL                                                                       \
-    KRNL_GL_EXT_BASE " GL_ARB_shader_objects GL_ARB_vertex_shader GL_ARB_fragment_shader"     \
-                     " GL_ARB_shading_language_100 GL_ARB_framebuffer_object"                 \
-                     " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil GL_EXT_stencil_wrap"            \
-                     " GL_ARB_texture_rectangle GL_EXT_texture_rectangle GL_NV_texture_rectangle"    \
-                     " GL_ARB_texture_compression GL_EXT_texture_compression_s3tc"
-#define KRNL_GL_EXT_CUBE " GL_ARB_texture_cube_map GL_EXT_texture_cube_map"
-#define KRNL_GL_EXT_OQ " GL_ARB_occlusion_query"
-        // Blits, packed depth/stencil, the ARB framebuffer object rules, cube maps and rectangles need the
-        // programmable pipeline; occlusion queries a pipe that counts samples (GL 1.5 allows zero counter bits)
-        if (!ctx().glsl) return reinterpret_cast<const GLubyte*>(KRNL_GL_EXT_BASE);
-        const bool cube = max_cube_size() != 0u, oq = query_counter_bits() != 0u;
-        return reinterpret_cast<const GLubyte*>(
-            cube ? (oq ? KRNL_GL_EXT_GLSL KRNL_GL_EXT_CUBE KRNL_GL_EXT_OQ : KRNL_GL_EXT_GLSL KRNL_GL_EXT_CUBE)
-                 : (oq ? KRNL_GL_EXT_GLSL KRNL_GL_EXT_OQ : KRNL_GL_EXT_GLSL));
-#undef KRNL_GL_EXT_OQ
-#undef KRNL_GL_EXT_CUBE
-#undef KRNL_GL_EXT_GLSL
-#undef KRNL_GL_EXT_BASE
-    }
+    if (name == GL_EXTENSIONS) return reinterpret_cast<const GLubyte*>(extension_string());
     set_err(GL_INVALID_ENUM);
     return nullptr;
 }
@@ -2423,6 +2400,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(fb_read_buffer(g));
     } else if (pname == GL_ARRAY_BUFFER_BINDING) {
         params[0] = static_cast<GLint>(g.bound_vbo);
+    } else if (pname == GL_VERTEX_ARRAY_BINDING) {
+        params[0] = static_cast<GLint>(g.bound_vao);
     } else if (pname == GL_ELEMENT_ARRAY_BUFFER_BINDING) {
         params[0] = static_cast<GLint>(g.bound_ibo);
     } else if (pname == GL_PIXEL_PACK_BUFFER_BINDING) {
@@ -2626,7 +2605,7 @@ void glClearAccum(GLfloat r, GLfloat g_c, GLfloat b, GLfloat a) {
 }
 void glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer) {
     if (begin_reject()) return;
-    if (stride < 0) return set_err(GL_INVALID_VALUE);
+    if (!array_args(kArrAll, 1, 1, false, 1, GL_UNSIGNED_BYTE, stride, pointer)) return;
     GlContext& g = ctx();
     g.va_edge_stride = stride, g.va_edge_ptr = pointer, g.va_edge_vbo = g.bound_vbo;
 }
@@ -4565,10 +4544,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     for (GLsizei i = 0; i < n; ++i) {
         const GLuint id = buffers[i];
         GlBuffer* bp = find_buf(g, id);
-        if (bp) {
-            glsl_buffer_deleted(id);
-            if (bp->ptr) usr::free(bp->ptr);
-            *bp = GlBuffer{};
+        if (bp && bp->allocated && !bp->deleted) {
             if (g.bound_vbo == id) g.bound_vbo = 0u;
             if (g.bound_ibo == id) g.bound_ibo = 0u;
             if (g.bound_pack_buf == id) g.bound_pack_buf = 0u;
@@ -4586,6 +4562,10 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
                     g.tex_units[u].va_uv_ptr = nullptr;
                 }
             }
+            for (GlVertexAttrib& a : g.attribs)
+                if (a.vbo == id) a.vbo = 0u, a.ptr = nullptr;
+            if (buffer_in_vao(id)) bp->deleted = true, ++g.deleted_bufs;
+            else buffer_free(id);
         }
     }
 }
@@ -4597,6 +4577,8 @@ void glBindBuffer(GLenum target, GLuint buffer) {
     if (!bind) return set_err(GL_INVALID_ENUM);
     GlBuffer* bp = buffer ? ensure_buf(g, buffer) : nullptr;
     if (buffer != 0u && !bp) { set_err(GL_OUT_OF_MEMORY); return; }
+    // The name of a deleted buffer starts a new object
+    if (bp && bp->deleted) buffer_free(buffer), --g.deleted_bufs, bp->allocated = true;
     if (bp) bp->bound = true;
     *bind = buffer;
 }
@@ -4674,6 +4656,7 @@ void glPushClientAttrib(GLbitfield mask) {
     for (size_t i = 0; i < kMaxTexUnits; ++i) s.tex[i] = g.tex_units[i];
     for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) s.attribs[i] = g.attribs[i];
     s.client_tex_unit = g.client_tex_unit, s.bound_vbo = g.bound_vbo, s.bound_ibo = g.bound_ibo;
+    s.bound_vao = g.bound_vao;
     s.bound_pack_buf = g.bound_pack_buf, s.bound_unpack_buf = g.bound_unpack_buf;
 }
 
@@ -4688,7 +4671,7 @@ void glPopClientAttrib() {
         g.pack_skip_rows = s.pack_skip_rows, g.pack_swap = s.pack_swap;
         g.bound_pack_buf = s.bound_pack_buf, g.bound_unpack_buf = s.bound_unpack_buf;
     }
-    if (s.mask & GL_CLIENT_VERTEX_ARRAY_BIT) {
+    if ((s.mask & GL_CLIENT_VERTEX_ARRAY_BIT) && vao_restore(s.bound_vao)) {
         static_cast<GlClientArrays&>(g) = s.arrays;
         for (size_t i = 0; i < kMaxTexUnits; ++i) static_cast<GlTexCoordArray&>(g.tex_units[i]) = s.tex[i];
         for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) g.attribs[i] = s.attribs[i];
@@ -4795,36 +4778,34 @@ void glDisableClientState(GLenum array) {
 }
 
 void glVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
-    if (begin_reject()) return;
+    if (begin_reject() || !array_args(kArrCoord, 2, 4, false, size, type, stride, ptr)) return;
     ctx().va_pos_sz = size; ctx().va_pos_type = type; ctx().va_pos_stride = stride;
     ctx().va_pos_ptr = ptr; ctx().va_pos_vbo = ctx().bound_vbo;
 }
 
 void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
-    if (begin_reject()) return;
+    if (begin_reject() || !array_args(kArrAll, 3, 4, true, size, type, stride, ptr)) return;
     ctx().va_col_sz = size; ctx().va_col_type = type; ctx().va_col_stride = stride;
     ctx().va_col_ptr = ptr; ctx().va_col_vbo = ctx().bound_vbo;
 }
 
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
-    if (begin_reject()) return;
+    if (begin_reject() || !array_args(kArrNormal, 3, 3, false, 3, type, stride, ptr)) return;
     ctx().va_norm_type = type; ctx().va_norm_stride = stride;
     ctx().va_norm_ptr = ptr; ctx().va_norm_vbo = ctx().bound_vbo;
 }
 
 void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (begin_reject()) return;
-    if (size < 1 || size > 4 || stride < 0) return set_err(GL_INVALID_VALUE);
-    if (type != GL_SHORT && type != GL_INT && type != GL_FLOAT && type != GL_DOUBLE) return set_err(GL_INVALID_ENUM);
+    if (!array_args(kArrCoord, 1, 4, false, size, type, stride, ptr)) return;
     GlTexUnit& tu = ctx().tex_units[ctx().client_tex_unit];
     tu.va_uv_sz = size, tu.va_uv_type = type, tu.va_uv_stride = stride, tu.va_uv_ptr = ptr, tu.va_uv_vbo = ctx().bound_vbo;
 }
 
 void glIndexPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (begin_reject()) return;
-    if (stride < 0) return set_err(GL_INVALID_VALUE);
-    if (type != GL_UNSIGNED_BYTE && type != GL_SHORT && type != GL_INT && type != GL_FLOAT && type != GL_DOUBLE)
-        return set_err(GL_INVALID_ENUM);
+    constexpr uint32_t kTypes = (kArrCoord & ~arr_type(GL_HALF_FLOAT)) | arr_type(GL_UNSIGNED_BYTE);
+    if (!array_args(kTypes, 1, 1, false, 1, type, stride, ptr)) return;
     GlContext& g = ctx();
     g.va_idx_type = type, g.va_idx_stride = stride, g.va_idx_ptr = ptr, g.va_idx_vbo = g.bound_vbo;
 }
@@ -5024,7 +5005,7 @@ void glSecondaryColor3fv(const GLfloat* v) {
 
 void glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const void* ptr) {
     if (begin_reject()) return;
-    if (size != 3 || stride < 0) { set_err(GL_INVALID_VALUE); return; }
+    if (!array_args(kArrAll, 3, 3, true, size, type, stride, ptr)) return;
     GlContext& g = ctx();
     g.va_sec_sz = size;
     g.va_sec_type = type;
@@ -5041,7 +5022,7 @@ void glFogCoordfv(const GLfloat* coord) {
 }
 void glFogCoordPointer(GLenum type, GLsizei stride, const void* ptr) {
     if (begin_reject()) return;
-    if (stride < 0) { set_err(GL_INVALID_VALUE); return; }
+    if (!array_args(kArrFloats, 1, 1, false, 1, type, stride, ptr)) return;
     GlContext& g = ctx();
     g.va_fog_type = type;
     g.va_fog_stride = stride;
@@ -5091,7 +5072,7 @@ void glPointParameterfv(GLenum pname, const GLfloat* params) {
 GLboolean glIsBuffer(GLuint buffer) {
     if (begin_reject()) return GL_FALSE;
     const GlBuffer* bp = find_buf(ctx(), buffer);
-    return (bp && bp->allocated && bp->bound) ? GL_TRUE : GL_FALSE;
+    return (bp && bp->allocated && bp->bound && !bp->deleted) ? GL_TRUE : GL_FALSE;
 }
 
 void glGetBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, void* data) {
@@ -5331,6 +5312,14 @@ void glReadBuffer(GLenum mode) {
 bool glint::tex_pipe_primary(const GlTexture& t) {
     const GlContext& g = ctx();
     return g.glsl && (g.caps & abi::kDrmCapPipeHw) && t.pipe_handle && t.pipe_levels;
+}
+
+void glint::buffer_free(uint32_t id) {
+    GlBuffer* b = find_buf(ctx(), id);
+    if (!b) return;
+    glsl_buffer_deleted(id);
+    usr::free(b->ptr);
+    *b = GlBuffer{};
 }
 
 void glint::tex_gen_mips(GlTexture& t) {
@@ -5964,6 +5953,22 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glAreTexturesResident),
         GL_PROC(glIsTexture),
         GL_PROC(glPrioritizeTextures),
+        GL_PROC(glGenVertexArrays),
+        GL_PROC(glGenVertexArraysAPPLE),
+        GL_PROC(glBindVertexArray),
+        GL_PROC(glBindVertexArrayAPPLE),
+        GL_PROC(glDeleteVertexArrays),
+        GL_PROC_ALIAS(glDeleteVertexArraysAPPLE, glDeleteVertexArrays),
+        GL_PROC(glIsVertexArray),
+        GL_PROC_ALIAS(glIsVertexArrayAPPLE, glIsVertexArray),
+        GL_PROC(glVertexAttribDivisor),
+        GL_PROC_ALIAS(glVertexAttribDivisorARB, glVertexAttribDivisor),
+        GL_PROC(glDrawArraysInstanced),
+        GL_PROC_ALIAS(glDrawArraysInstancedARB, glDrawArraysInstanced),
+        GL_PROC_ALIAS(glDrawArraysInstancedEXT, glDrawArraysInstanced),
+        GL_PROC(glDrawElementsInstanced),
+        GL_PROC_ALIAS(glDrawElementsInstancedARB, glDrawElementsInstanced),
+        GL_PROC_ALIAS(glDrawElementsInstancedEXT, glDrawElementsInstanced),
         GL_PROC(glIsBuffer),
         GL_PROC_ALIAS(glIsBufferARB, glIsBuffer),
         GL_PROC(glIsEnabled),
@@ -6050,8 +6055,11 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glRasterPos3f),
         GL_PROC(glRasterPos3fv),
         GL_PROC(glWindowPos2i),
+        GL_PROC_ALIAS(glWindowPos2iARB, glWindowPos2i),
         GL_PROC(glWindowPos2f),
+        GL_PROC_ALIAS(glWindowPos2fARB, glWindowPos2f),
         GL_PROC(glWindowPos3f),
+        GL_PROC_ALIAS(glWindowPos3fARB, glWindowPos3f),
         GL_PROC(glLogicOp),
         GL_PROC(glClearAccum),
         GL_PROC(glPixelTransferi),
@@ -6608,18 +6616,31 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glVertexAttrib4usv),
         GL_PROC_ALIAS(glVertexAttrib4usvARB, glVertexAttrib4usv),
         GL_PROC(glWindowPos2d),
+        GL_PROC_ALIAS(glWindowPos2dARB, glWindowPos2d),
         GL_PROC(glWindowPos2dv),
+        GL_PROC_ALIAS(glWindowPos2dvARB, glWindowPos2dv),
         GL_PROC(glWindowPos2fv),
+        GL_PROC_ALIAS(glWindowPos2fvARB, glWindowPos2fv),
         GL_PROC(glWindowPos2iv),
+        GL_PROC_ALIAS(glWindowPos2ivARB, glWindowPos2iv),
         GL_PROC(glWindowPos2s),
+        GL_PROC_ALIAS(glWindowPos2sARB, glWindowPos2s),
         GL_PROC(glWindowPos2sv),
+        GL_PROC_ALIAS(glWindowPos2svARB, glWindowPos2sv),
         GL_PROC(glWindowPos3d),
+        GL_PROC_ALIAS(glWindowPos3dARB, glWindowPos3d),
         GL_PROC(glWindowPos3dv),
+        GL_PROC_ALIAS(glWindowPos3dvARB, glWindowPos3dv),
         GL_PROC(glWindowPos3fv),
+        GL_PROC_ALIAS(glWindowPos3fvARB, glWindowPos3fv),
         GL_PROC(glWindowPos3i),
+        GL_PROC_ALIAS(glWindowPos3iARB, glWindowPos3i),
         GL_PROC(glWindowPos3iv),
+        GL_PROC_ALIAS(glWindowPos3ivARB, glWindowPos3iv),
         GL_PROC(glWindowPos3s),
+        GL_PROC_ALIAS(glWindowPos3sARB, glWindowPos3s),
         GL_PROC(glWindowPos3sv),
+        GL_PROC_ALIAS(glWindowPos3svARB, glWindowPos3sv),
     };
 #undef GL_PROC
 #undef GL_PROC_ALIAS

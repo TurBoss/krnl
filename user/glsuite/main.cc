@@ -1274,6 +1274,95 @@ extern "C" int main(int argc, char** argv) {
         }
     }
 
+    {
+        auto check = [](const char* name, bool ok) {
+            ok ? ++g_pass : ++g_fail;
+            printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
+        };
+        const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+        // Two array objects with a colour each; the buffer of one is deleted while the other is bound
+        GLuint vao[2] = {}, vbo[4] = {};
+        const GLfloat quad[8] = {0, 0, 32, 0, 32, 32, 0, 32};
+        const GLubyte bgra[2][4] = {{0, 0, 255, 255}, {255, 0, 0, 255}};
+        glGenVertexArrays(2, vao);
+        glGenBuffers(4, vbo);
+        set_ortho_2d();
+        reset_state();
+        glClear(GL_COLOR_BUFFER_BIT);
+        bool ok = !glIsVertexArray(vao[0]);
+        for (int i = 0; i < 2; ++i) {
+            GLubyte col[16];
+            for (int k = 0; k < 16; ++k) col[k] = bgra[i][(k % 4 == 0 ? 2 : k % 4 == 2 ? 0 : k % 4)];
+            glBindVertexArray(vao[i]);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo[2 * i]);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+            glVertexPointer(2, GL_FLOAT, 0, nullptr);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo[2 * i + 1]);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(col), col, GL_STATIC_DRAW);
+            glColorPointer(4, GL_UNSIGNED_BYTE, 0, nullptr);
+            glEnableClientState(GL_COLOR_ARRAY);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glDeleteBuffers(1, &vbo[1]); // of vao[0], which stays drawable
+        ok = ok && glIsVertexArray(vao[0]) && !glIsBuffer(vbo[1]);
+        for (int i = 0; i < 2; ++i) {
+            glBindVertexArray(vao[i]);
+            glPushMatrix();
+            glTranslatef(100.0f + 50.0f * static_cast<float>(i), 100, 0);
+            glDrawArrays(GL_QUADS, 0, 4);
+            glPopMatrix();
+        }
+        glBindVertexArray(0);
+        ok = ok && !glIsEnabled(GL_VERTEX_ARRAY) && glGetError() == GL_NO_ERROR;
+        uint8_t px[2][4] = {};
+        glReadPixels(116, 116, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[0]);
+        glReadPixels(166, 116, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[1]);
+        check("vertex_array_objects", ok && near_rgb(px[0], 255, 0, 0, 2) && near_rgb(px[1], 0, 0, 255, 2));
+        glDeleteVertexArrays(2, vao);
+        glDeleteBuffers(4, vbo);
+        glBindVertexArray(vao[0]);
+        check("vertex_array_deleted", glGetError() == GL_INVALID_OPERATION);
+
+        if (ext && strstr(ext, "GL_ARB_instanced_arrays") && strstr(ext, "GL_ARB_draw_instanced")) {
+            // Six instances side by side: the colour array advances every second one, gl_InstanceIDARB places them
+            const char* vs_s = "#version 120\n#extension GL_ARB_draw_instanced : enable\n"
+                               "attribute vec2 p; attribute vec4 c; varying vec4 v;\n"
+                               "void main() { v = c; gl_Position = gl_ModelViewProjectionMatrix *"
+                               " vec4(p.x + float(gl_InstanceIDARB) * 40.0 + 100.0, p.y + 200.0, 0.0, 1.0); }\n";
+            const char* fs_s = "varying vec4 v;\nvoid main() { gl_FragColor = v; }\n";
+            const GLuint vs = glCreateShader(GL_VERTEX_SHADER), fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(vs, 1, &vs_s, nullptr), glCompileShader(vs);
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, vs), glAttachShader(p, fs);
+            glBindAttribLocation(p, 0, "p"), glBindAttribLocation(p, 1, "c");
+            glLinkProgram(p);
+            glUseProgram(p);
+            const GLubyte col[3][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}}; // BGRA: blue, green, red
+            const GLubyte idx[4] = {0, 1, 2, 3};
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+            glVertexAttribPointer(1, GL_BGRA, GL_UNSIGNED_BYTE, GL_TRUE, 0, col);
+            glEnableVertexAttribArray(0), glEnableVertexAttribArray(1);
+            glVertexAttribDivisor(1, 2);
+            for (int pass = 0; pass < 2; ++pass) {
+                glClear(GL_COLOR_BUFFER_BIT);
+                if (pass) glDrawElementsInstanced(GL_QUADS, 4, GL_UNSIGNED_BYTE, idx, 6);
+                else glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, 6);
+                ok = glGetError() == GL_NO_ERROR;
+                for (int i = 0; i < 6; ++i) {
+                    uint8_t q[4] = {};
+                    glReadPixels(116 + 40 * i, 216, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, q);
+                    ok = ok && near_rgb(q, i / 2 == 2 ? 255 : 0, i / 2 == 1 ? 255 : 0, i / 2 == 0 ? 255 : 0, 2);
+                }
+                check(pass ? "instanced_elements" : "instanced_arrays", ok);
+            }
+            glVertexAttribDivisor(1, 0);
+            glDisableVertexAttribArray(0), glDisableVertexAttribArray(1);
+            glUseProgram(0);
+            glDeleteShader(vs), glDeleteShader(fs), glDeleteProgram(p);
+        }
+    }
+
     glSwapBuffers(false);
     printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
