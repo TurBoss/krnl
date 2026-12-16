@@ -1,0 +1,16 @@
+#version 450
+// Storage images: stores, loads of a previous dispatch's stores and integer image atomics
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba8, binding = 0) uniform image2D img;
+layout(r32ui, binding = 1) uniform uimage2D hist;
+layout(push_constant) uniform P { uint pass; } pc;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.pass == 0u) {
+        imageStore(img, p, vec4(float(p.x) / 255.0, float(p.y) / 255.0, 0.5, 1.0));
+    } else {
+        vec4 c = imageLoad(img, p);
+        imageStore(img, p, vec4(c.g, c.r, 1.0 - c.b, c.a));
+        imageAtomicAdd(hist, ivec2(p.x & 3, 0), 1u);
+    }
+}

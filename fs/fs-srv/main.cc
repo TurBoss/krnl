@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/lru_cache.h"
+#include "common/open_files.h"
 #include "common/ring_client.h"
 #include "../../gpu/core/mem.h"
 #include "../../gpu/core/vec.h"
@@ -276,7 +277,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr size_t kDirectBlocks = 4;    // 2 KiB direct
     constexpr size_t kIndirectEntries = 256; // 128 KiB single-indirect (256 x uint16_t)
     constexpr size_t kMaxFileBlocks = kDirectBlocks + kIndirectEntries;
-    constexpr size_t kMaxOpenFids = 16;
 
     struct KpfsInode {
         char     name[32];
@@ -317,8 +317,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static KpfsSuper sb{};
     static KpfsInode inodes[kMaxInodes]{};
     static InodeLock locks[kMaxInodes]{};
-    static OpenFid fids[kMaxOpenFids]{};
-    for (size_t i = 0; i < kMaxOpenFids; ++i) fids[i].used = false;
+    static usr::OpenFiles<OpenFid> fids;
 
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     constexpr size_t kFsCacheMinBytes = 128u * 1024u;
@@ -625,15 +624,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = abi::kErrExists;
                     } else if (root) {
                         reply_code = abi::kErrNoMem;
-                        for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
-                            if (!fids[fi].used) {
-                                fids[fi].used = true;
-                                fids[fi].append = false;
-                                fids[fi].writable = false;
-                                fids[fi].inode_idx = 0xFFFFFFFFu; // /fs root directory listing
-                                reply_code = static_cast<int32_t>(fi);
-                                break;
-                            }
+                        if (const int32_t fi = fids.free_slot(); fi >= 0) {
+                            fids[fi] = OpenFid{true, false, false, 0xFFFFFFFFu}; // /fs root directory listing
+                            reply_code = fi + 1;
                         }
                     } else {
                     int32_t ino = find_inode(pdata);
@@ -686,23 +679,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_code = abi::kErrPerm;
                         } else {
                             reply_code = abi::kErrNoMem;
-                            for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
-                                if (!fids[fi].used) {
-                                    // Truncate only after permission and free-fid checks succeed.
-                                    constexpr uint32_t trunc = abi::kOpenWrite | abi::kOpenTrunc;
-                                    if (existed && inodes[ino].kind == 1 && (msg.file_offset & trunc) == trunc) {
-                                        truncate_inode(inodes[ino]);
-                                        inodes[ino].mtime = now_ticks();
-                                        flush_inode(ino);
-                                        flush_super();
-                                    }
-                                    fids[fi].used = true;
-                                    fids[fi].append = (msg.file_offset & abi::kOpenAppend) != 0;
-                                    fids[fi].writable = (msg.file_offset & (abi::kOpenWrite | abi::kOpenCreate | abi::kOpenAppend)) != 0;
-                                    fids[fi].inode_idx = static_cast<uint32_t>(ino);
-                                    reply_code = static_cast<int32_t>(fi);
-                                    break;
+                            if (const int32_t fi = fids.free_slot(); fi >= 0) {
+                                // Truncate only after permission and free-fid checks succeed.
+                                constexpr uint32_t trunc = abi::kOpenWrite | abi::kOpenTrunc;
+                                if (existed && inodes[ino].kind == 1 && (msg.file_offset & trunc) == trunc) {
+                                    truncate_inode(inodes[ino]);
+                                    inodes[ino].mtime = now_ticks();
+                                    flush_inode(ino);
+                                    flush_super();
                                 }
+                                fids[fi].used = true;
+                                fids[fi].append = (msg.file_offset & abi::kOpenAppend) != 0;
+                                fids[fi].writable = (msg.file_offset & (abi::kOpenWrite | abi::kOpenCreate | abi::kOpenAppend)) != 0;
+                                fids[fi].inode_idx = static_cast<uint32_t>(ino);
+                                reply_code = fi + 1;
                             }
                         }
                     }
@@ -814,17 +804,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
-                    reply_code = !(msg.fid && msg.fid < kMaxOpenFids && fids[msg.fid].used) ? abi::kErrBadFd
-                               : !fids[msg.fid].writable ? abi::kErrPerm
-                               : resize_file(fids[msg.fid].inode_idx, msg.file_offset);
+                    reply_code = !fids.open(msg.fid) ? abi::kErrBadFd
+                               : !fids[msg.fid - 1].writable ? abi::kErrPerm
+                               : resize_file(fids[msg.fid - 1].inode_idx, msg.file_offset);
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-                    if (msg.fid > 0 && msg.fid < kMaxOpenFids) {
-                        fids[msg.fid].used = false;
-                    }
+                    fids.close(msg.fid);
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                    if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
-                        const uint32_t ino = fids[msg.fid].inode_idx;
-                        if (!fids[msg.fid].writable) {
+                    if (fids.open(msg.fid)) {
+                        const uint32_t ino = fids[msg.fid - 1].inode_idx;
+                        if (!fids[msg.fid - 1].writable) {
                             reply_code = abi::kErrPerm;
                         } else if (ino >= kMaxInodes || inodes[ino].kind != 1) {
                             reply_code = abi::kErrInval;
@@ -836,7 +824,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         if (true) {
                         constexpr size_t kMaxFileBytes = kMaxFileBlocks * 512;
-                        const size_t base_off = (fids[msg.fid].append && msg.file_offset == 0)
+                        const size_t base_off = (fids[msg.fid - 1].append && msg.file_offset == 0)
                                                     ? inodes[ino].size
                                                     : msg.file_offset;
                         if (base_off < kMaxFileBytes) {
@@ -881,8 +869,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                     if (msg.shm_id == 0 || !client_page) {
                         reply_code = abi::kErrInval;
-                    } else if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
-                        const uint32_t ino = fids[msg.fid].inode_idx;
+                    } else if (fids.open(msg.fid)) {
+                        const uint32_t ino = fids[msg.fid - 1].inode_idx;
                         char* dst = client_page;
                         if (dst && (ino == 0xFFFFFFFFu || inodes[ino].kind == 2)) {
                             // Directory listing for /fs/. (root) or /fs/<dir>

@@ -2564,6 +2564,16 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
              rc == 0 ? "[sh] smt_place OK\n" : rc == 3 ? "[sh] smt_place n/a\n" : "[sh] smt_place FAIL\n");
 }
 
+[[gnu::noinline]] void run_tasktest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "tasktest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 268));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] many_tasks OK\n" : "[sh] many_tasks FAIL\n");
+}
+
 [[gnu::noinline]] void run_cxxtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "cxxtest";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -5481,6 +5491,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_libctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "smttest")) {
         run_smttest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "tasktest")) {
+        run_tasktest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cxxtest")) {
         run_cxxtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "ext2test")) {
@@ -7129,6 +7141,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "demandtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "schedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smttest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "tasktest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");

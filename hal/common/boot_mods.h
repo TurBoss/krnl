@@ -50,7 +50,9 @@ extern const uint8_t g_mod_libctest_end[];
 extern const uint8_t g_mod_cxxtest_start[];
 extern const uint8_t g_mod_cxxtest_end[];
 extern const uint8_t g_mod_smttest_start[];
+extern const uint8_t g_mod_tasktest_start[];
 extern const uint8_t g_mod_smttest_end[];
+extern const uint8_t g_mod_tasktest_end[];
 extern const uint8_t g_mod_ext2_srv_start[];
 extern const uint8_t g_mod_ext2_srv_end[];
 extern const uint8_t g_mod_fat_srv_start[];
@@ -124,6 +126,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("libctest",  g_mod_libctest_start,  g_mod_libctest_end);
     add("cxxtest",   g_mod_cxxtest_start,   g_mod_cxxtest_end);
     add("smttest",   g_mod_smttest_start,   g_mod_smttest_end);
+    add("tasktest",  g_mod_tasktest_start,  g_mod_tasktest_end);
     add("ext2-srv",  g_mod_ext2_srv_start,  g_mod_ext2_srv_end);
     add("fat-srv",   g_mod_fat_srv_start,   g_mod_fat_srv_end);
     add("iso9660-srv", g_mod_iso9660_srv_start, g_mod_iso9660_srv_end);

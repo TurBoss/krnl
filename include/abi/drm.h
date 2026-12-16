@@ -300,6 +300,15 @@ enum class GpuCmdOp : uint16_t {
                                   //  of their points, lines and triangles from the start of every buffer range, as
                                   //  long as whole primitives fit in all of them
     kPipeSetSamples     = 0x0224, // [hdr, mask (bit s enables sample s), flags (kPipeMs*)]
+    // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
+    // kPipeSetSampler addresses the compute shader. Commands run in order: a dispatch's writes are visible to
+    // every later command.
+    kPipeSetStorageBuffer = 0x0230, // [hdr, stage, slot, buf_handle (kPipeNone), offset, size]: read/write range
+    kPipeSetImage       = 0x0231, // [hdr, stage, slot, tex_handle (kPipeNone), fmt (PipeFmt), level, first_layer,
+                                  //  layers (0 = to the end)]: texel load, store and atomics on one level
+    kPipeDispatch       = 0x0232, // [hdr, groups_x, groups_y, groups_z] runs the bound compute shader
+    kPipeDispatchIndirect = 0x0233, // [hdr, buf_handle, offset]: three u32 group counts from the buffer
+    kPipeBindCompute    = 0x0234, // [hdr, cs_id (kPipeNone)]: independent of kPipeBindShaders
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -416,6 +425,7 @@ constexpr uint32_t kPipeFeatStreamOut    = 1u << 27; // kPipeSetStreamOut, kPipe
 constexpr uint32_t kPipeFeatTexRgtc      = 1u << 28; // BC4 and BC5, unsigned and signed
 constexpr uint32_t kPipeFeatCubeFaces   = 1u << 18; // kPipeSamplerCubeFaces is followed
 constexpr uint32_t kPipeFeatTexMs       = 1u << 29; // multisampled textures are fetched by sample (k2DMS, k2DMSArray)
+constexpr uint32_t kPipeFeatCompute      = 1u << 20; // compute shaders, storage buffers and images (PipeCaps max_cs_*)
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
@@ -433,9 +443,13 @@ struct PipeCaps {
     uint32_t max_texel_buffer; // elements of a kPipeSetTexBuffer texture; 0 = no buffer textures
     uint32_t sample_counts; // supported samples per texel of 2D render targets: bit n (a power of two) for n samples
     uint32_t timer_bits; // bits of PipeQueryType::kTimeElapsed results, 0 when time is not measured
-    uint32_t reserved[7];
+    uint32_t max_cs_threads; // invocations per workgroup, 0 = no compute
+    uint32_t max_cs_size_x, max_cs_size_y, max_cs_size_z; // workgroup size limits
+    uint32_t max_cs_shared; // shared memory bytes per workgroup
+    uint32_t max_cs_storage_bufs, max_cs_images; // kPipeSetStorageBuffer / kPipeSetImage slots of the compute stage
+    uint32_t reserved[8]; // reserved[0]: features2
 };
-static_assert(sizeof(PipeCaps) == 128);
+static_assert(sizeof(PipeCaps) == 160);
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
 enum class PipeFmt : uint32_t {

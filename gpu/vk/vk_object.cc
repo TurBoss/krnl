@@ -554,16 +554,17 @@ template <class T> bool get_vec(const uint8_t*& p, const uint8_t* end, Vec<T>& v
 }
 
 struct ReflScalars {
-    uint32_t stage, push_constant_size, sizes_cbuf, clip_distances, flags;
+    uint32_t stage, push_constant_size, sizes_cbuf, clip_distances, flags, local_size[3], shared_bytes;
 };
 
 // Reflection, then the IR wire format.
 bool stage_blob(const gpu::shader::SpirvReflection& r, const Vec<uint8_t>& wire, Vec<uint8_t>& o) {
     const ReflScalars s{static_cast<uint32_t>(r.stage), r.push_constant_size, r.sizes_cbuf, r.clip_distances,
                         (r.origin_upper_left ? 1u : 0u) | (r.pixel_center_integer ? 2u : 0u) | (r.early_fragment_tests ? 4u : 0u) |
-                            (r.depth_replacing ? 8u : 0u) | (r.uses_discard ? 16u : 0u)};
+                            (r.depth_replacing ? 8u : 0u) | (r.uses_discard ? 16u : 0u),
+                        {r.local_size[0], r.local_size[1], r.local_size[2]}, r.shared_bytes};
     return o.append(reinterpret_cast<const uint8_t*>(&s), sizeof(s)) && put_vec(o, r.inputs) && put_vec(o, r.outputs) &&
-           put_vec(o, r.ubos) && put_vec(o, r.textures) && put_vec(o, wire);
+           put_vec(o, r.ubos) && put_vec(o, r.textures) && put_vec(o, r.sbufs) && put_vec(o, r.images) && put_vec(o, wire);
 }
 
 // Cache data comes from the application: enumerations are range checked, the IR is validated by gpu-srv.
@@ -577,9 +578,15 @@ bool stage_unblob(const uint8_t* p, uint32_t n, gpu::shader::Stage stage, gpu::s
     r.clip_distances = s.clip_distances;
     r.origin_upper_left = s.flags & 1, r.pixel_center_integer = s.flags & 2, r.early_fragment_tests = s.flags & 4;
     r.depth_replacing = s.flags & 8, r.uses_discard = s.flags & 16;
+    for (uint32_t k = 0; k < 3; ++k) r.local_size[k] = s.local_size[k];
+    r.shared_bytes = s.shared_bytes;
     if (!get_vec(p, end, r.inputs) || !get_vec(p, end, r.outputs) || !get_vec(p, end, r.ubos) || !get_vec(p, end, r.textures) ||
-        !get_vec(p, end, wire) || p != end)
+        !get_vec(p, end, r.sbufs) || !get_vec(p, end, r.images) || !get_vec(p, end, wire) || p != end)
         return false;
+    for (const gpu::shader::ImageBinding& im : r.images)
+        if (static_cast<uint32_t>(im.target) > static_cast<uint32_t>(gpu::shader::TexTarget::kBuffer) ||
+            static_cast<uint32_t>(im.ret) > static_cast<uint32_t>(gpu::shader::TexRet::kUint))
+            return false;
     for (const gpu::shader::IoBinding& b : r.inputs)
         if (static_cast<uint32_t>(b.type) > static_cast<uint32_t>(gpu::shader::BaseType::kBool)) return false;
     for (const gpu::shader::IoBinding& b : r.outputs)
@@ -650,6 +657,7 @@ void pipeline_free(VkDevice device, Pipeline* p, const VkAllocationCallbacks* a)
     if (!p) return;
     shader_destroy(*device, p->vs.id);
     shader_destroy(*device, p->fs.id);
+    shader_destroy(*device, p->cs.id);
     destroy(a, p);
 }
 
@@ -715,11 +723,41 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
     return res;
 }
 
-// No queue family supports compute: compute pipelines cannot be created.
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice, VkPipelineCache, uint32_t n, const VkComputePipelineCreateInfo*,
-                                                        const VkAllocationCallbacks*, VkPipeline* pPipelines) {
-    for (uint32_t i = 0; i < n; ++i) pPipelines[i] = VK_NULL_HANDLE;
-    return VK_ERROR_INITIALIZATION_FAILED;
+namespace {
+
+VkResult create_compute(VkDevice device, PipelineCache* cache, const VkComputePipelineCreateInfo& ci, const VkAllocationCallbacks* a,
+                        Pipeline*& out) {
+    const abi::PipeCaps& c = device->phys->inst->conn.pipe;
+    if (!c.max_cs_threads || ci.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT) return VK_ERROR_INITIALIZATION_FAILED;
+    auto* p = make<Pipeline>(a);
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    p->bind = VK_PIPELINE_BIND_POINT_COMPUTE;
+    p->layout = VKO(PipelineLayout, ci.layout);
+    VkResult r = compile_stage(device, cache, ci.stage, gpu::shader::Stage::kCompute, p->cs);
+    const uint32_t* ls = p->cs.refl.local_size;
+    // workgroups beyond the device limits cannot run
+    if (r == VK_SUCCESS && (ls[0] > c.max_cs_size_x || ls[1] > c.max_cs_size_y || ls[2] > c.max_cs_size_z ||
+                            uint64_t{ls[0]} * ls[1] * ls[2] > c.max_cs_threads || p->cs.refl.shared_bytes > c.max_cs_shared ||
+                            p->cs.refl.sbufs.size() > c.max_cs_storage_bufs || p->cs.refl.images.size() > c.max_cs_images))
+        r = VK_ERROR_INITIALIZATION_FAILED;
+    if (r != VK_SUCCESS) return pipeline_free(device, p, a), r;
+    out = p;
+    return VK_SUCCESS;
+}
+
+} // namespace
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
+                                                        const VkComputePipelineCreateInfo* ci,
+                                                        const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    VkResult res = VK_SUCCESS;
+    for (uint32_t i = 0; i < n; ++i) {
+        Pipeline* p = nullptr;
+        const VkResult r = create_compute(device, VKO(PipelineCache, cache), ci[i], pick(device, pAllocator), p);
+        pPipelines[i] = handle<VkPipeline>(p);
+        if (r != VK_SUCCESS) res = r;
+    }
+    return res;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {

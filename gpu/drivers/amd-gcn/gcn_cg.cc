@@ -58,7 +58,8 @@ struct TexGeom {
 };
 TexGeom tex_geom(S::TexTarget t) {
     switch (t) {
-        case S::TexTarget::k1D:              return {1u, kNoComp, kNoComp, false, true};
+        case S::TexTarget::k1D:
+        case S::TexTarget::kBuffer:          return {1u, kNoComp, kNoComp, false, true}; // texel buffers as 1D
         case S::TexTarget::k2D:              return {2u, kNoComp, kNoComp, false, true};
         case S::TexTarget::k3D:              return {3u, kNoComp, kNoComp, false, true};
         case S::TexTarget::kCube:            return {3u, kNoComp, kNoComp, true, true};
@@ -1255,14 +1256,14 @@ bool Cg::emit_gather_lod(const S::Inst& ins) {
     const bool gather = ins.op == S::Op::kTg4;
     const bool sh2d = ins.target == S::TexTarget::kShadow2D;
     const bool ok_t = gather ? ins.target == S::TexTarget::k2D || sh2d
-                             : ins.target == S::TexTarget::k1D || ins.target == S::TexTarget::k2D ||
+                             : S::is_1d(ins.target) || ins.target == S::TexTarget::k2D ||
                                    ins.target == S::TexTarget::k3D;
     if (!ok_t || ins.unit >= kGcnTexUnits) return false;
     for (const S::Sampler& sp : ir.samplers)
         if (sp.unit == ins.unit && sp.ret != S::TexRet::kFloat) return false; // GFX6-8 integer gather needs a workaround
     if (!gather && vs) return false;
     Opd c[3];
-    const uint8_t dims = gather ? 2 : ins.target == S::TexTarget::k1D ? 1 : ins.target == S::TexTarget::k2D ? 2 : 3;
+    const uint8_t dims = gather ? 2 : S::is_1d(ins.target) ? 1 : ins.target == S::TexTarget::k2D ? 2 : 3;
     for (uint8_t k = 0; k < dims + (sh2d ? 1 : 0); ++k) c[k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
     uint8_t dmask = 0x1;
     if (gather && !sh2d) {

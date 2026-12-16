@@ -36,7 +36,8 @@ fn isize main(isize argc, **u8 argv) {
         write(1, &buf[0], n);
         if (buf[(n - 1) as isize] != '\n')
             write(1, "\n", 1);
-        return 0;
+        // Only an answered request ends in "ok"; otherwise the text names the reason.
+        return if (n > 3 && buf[n as isize - 3] == ' ' && buf[n as isize - 2] == 'o' && buf[n as isize - 1] == 'k') 0 else 1;
     }
     1
 }

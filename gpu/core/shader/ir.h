@@ -15,7 +15,7 @@
 namespace gpu::shader {
 
 // Enums carried by serialize() are defined through macros whose text feeds kWireVersion (see below).
-#define GPU_SHADER_STAGES kVertex, kFragment
+#define GPU_SHADER_STAGES kVertex, kFragment, kCompute
 enum class Stage : uint8_t { GPU_SHADER_STAGES };
 
 #define GPU_SHADER_FILES                                                                                               \
@@ -76,7 +76,12 @@ struct Dst {
     X(If, 1, kCtl) X(Else, 0, kCtl) X(EndIf, 0, kCtl) X(Loop, 0, kCtl) X(EndLoop, 0, kCtl) X(Break, 0, kCtl)           \
     X(Cont, 0, kCtl) X(Kill, 1, kCtl) /* discard if s0.x != 0, or always when s0 is kNone */ X(Ret, 0, kCtl)           \
     /* opcodes are the serialize() wire numbers: new ops are appended */                                               \
-    X(Tg4, 2, kTex) X(Lodq, 1, kTex)
+    X(Tg4, 2, kTex) X(Lodq, 1, kTex)                                                                                   \
+    /* memory: s0.x byte address (G: storage buffer `unit`, S: shared memory), dword c at s0.x + 4c */                 \
+    X(LdG, 1, kMem) X(StG, 2, kMem) X(LdS, 1, kMem) X(StS, 2, kMem) X(AtomG, 3, kMem) X(AtomS, 3, kMem)               \
+    /* images: s0 = i32 coordinates and layer, s1 = texel / atomic operand, s2.x = comparand */                      \
+    X(LdImg, 1, kMem) X(StImg, 2, kMem) X(AtomImg, 3, kMem)                                                            \
+    X(Barrier, 0, kCtl) /* workgroup execution and memory barrier */ X(MemBar, 0, kCtl) /* memory ordering */
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
@@ -85,7 +90,7 @@ enum class Op : uint8_t {
         kCount
 };
 
-enum class OpClass : uint8_t { kAny, kF, kI, kTex, kCtl };
+enum class OpClass : uint8_t { kAny, kF, kI, kTex, kCtl, kMem };
 
 struct OpInfo {
     const char* name;
@@ -104,19 +109,27 @@ const OpInfo& op_info(Op op);
 // kShadowCubeArray has no room for the reference in s0 (direction, layer): it is s1.y, so only TXB, TXL and TG4
 // (besides TXS and LODQ) sample it; TG4 then has no component immediate.
 // The multisampled k2DMS and k2DMSArray only take TXF, whose s1.x is the sample index, and TXS with lod 0.
+// kBuffer (texel buffers) only takes TXF with s0.x the texel index and lod 0, and TXS with lod 0.
 #define GPU_SHADER_TEX_TARGETS                                                                                         \
     k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kShadow1D, kShadow2D, kShadowCube, kShadow2DArray,    \
-        kShadowRect, kShadow1DArray, kShadowCubeArray, k2DMS, k2DMSArray
+        kShadowRect, kShadow1DArray, kShadowCubeArray, k2DMS, k2DMSArray, kBuffer
 enum class TexTarget : uint8_t { GPU_SHADER_TEX_TARGETS };
 inline constexpr bool is_ms(TexTarget t) { return t == TexTarget::k2DMS || t == TexTarget::k2DMSArray; }
+// Targets addressed by one coordinate
+inline constexpr bool is_1d(TexTarget t) { return t == TexTarget::k1D || t == TexTarget::kBuffer; }
 #define GPU_SHADER_TEX_RETS kFloat, kInt, kUint
 enum class TexRet : uint8_t { GPU_SHADER_TEX_RETS };
+
+// Atomics return the old value in dst.x; s1.x is the operand, s2.x the comparand of kCmpXchg.
+#define GPU_SHADER_ATOMS kAdd, kIMin, kIMax, kUMin, kUMax, kAnd, kOr, kXor, kXchg, kCmpXchg
+enum class AtomOp : uint8_t { GPU_SHADER_ATOMS };
 
 struct Inst {
     Op op = Op::kNop;
     uint8_t unit = 0;                      // sampler unit for texture ops
-    TexTarget target = TexTarget::k2D;     // texture ops
-    Dst dst;
+    TexTarget target = TexTarget::k2D;     // texture and image ops
+    AtomOp atom = AtomOp::kAdd;            // atomic ops
+    Dst dst;                               // stores: kNone with the components to store in mask
     Src src[3];
 };
 
@@ -134,7 +147,12 @@ struct Inst {
     kPointCoord, /* FS input: point sprite coordinate in .xy */                                                        \
     kDepth,      /* FS output: depth in .x */                                                                          \
     kVertexId,   /* VS input: i32 in .x */                                                                             \
-    kInstanceId  /* VS input: i32 in .x */
+    kInstanceId, /* VS input: i32 in .x */                                                                             \
+    kLocalId,    /* CS input: u32 invocation in the workgroup in .xyz */                                               \
+    kGroupId,    /* CS input: u32 workgroup in .xyz */                                                                 \
+    kNumGroups,  /* CS input: u32 workgroup counts in .xyz */                                                          \
+    kGlobalId,   /* CS input: u32 group * size + local in .xyz */                                                      \
+    kLocalIndex  /* CS input: u32 flattened local invocation in .x */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
@@ -159,6 +177,20 @@ struct Sampler {
     TexRet ret = TexRet::kFloat;
 };
 
+// Storage buffer `binding`, addressed by LdG / StG / AtomG with unit = binding.
+struct StorageBuf {
+    uint8_t binding = 0;
+    bool writes = false;
+};
+
+// Image `unit` of LdImg / StImg / AtomImg: one level of a texture, texels converted per its bound format.
+struct Image {
+    uint8_t unit = 0;
+    TexTarget target = TexTarget::k2D; // non-shadow targets
+    TexRet ret = TexRet::kFloat;
+    bool writes = false;
+};
+
 // Temps [first, first + len) addressed with a relative index; out-of-range access reads 0 / is dropped.
 struct TempArray {
     uint32_t first = 0, len = 0;
@@ -175,6 +207,10 @@ struct Module {
     Vec<TempArray> arrays;
     Vec<uint32_t> imm; // 4 lanes per immediate vec4
     Vec<Inst> code;
+    Vec<StorageBuf> sbufs;
+    Vec<Image> images;
+    uint32_t local_size[3] = {1, 1, 1}; // CS workgroup size
+    uint32_t shared_bytes = 0;          // CS shared memory, LdS / StS / AtomS addresses below it
 
     // Builder helpers; on allocation failure Module::failed() is set.
     uint32_t temp(uint32_t n = 1) {
@@ -189,6 +225,8 @@ struct Module {
     void cbuf(uint16_t binding, uint32_t vec4s);
     void sampler(uint8_t unit, TexTarget target, TexRet ret = TexRet::kFloat);
     void array(uint32_t first, uint32_t len) { arrays.push({first, len}); }
+    void sbuf(uint8_t binding, bool writes);
+    void image(uint8_t unit, TexTarget target, TexRet ret, bool writes);
     Inst& emit(Op op, const Dst& d = {}, const Src& a = {}, const Src& b = {}, const Src& c = {});
     bool failed() const;
 };
@@ -234,7 +272,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 1;
+constexpr uint32_t kWireLayout = 2;
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;
@@ -250,7 +288,8 @@ constexpr uint32_t kWireVersion =
                                             wire_hash(GPU_SHADER_XSTR(GPU_SHADER_INTERPS),
                                                       wire_hash(GPU_SHADER_XSTR(GPU_SHADER_TEX_RETS),
                                                                 wire_hash(GPU_SHADER_XSTR(GPU_SHADER_STAGES),
-                                                                          2166136261u ^ kWireLayout)))))));
+                                                                          wire_hash(GPU_SHADER_XSTR(GPU_SHADER_ATOMS),
+                                                                                    2166136261u ^ kWireLayout))))))));
 #undef GPU_SHADER_OP_TEXT
 
 // Human-readable listing for debugging; returns bytes written excluding NUL (truncates).

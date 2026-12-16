@@ -1,4 +1,4 @@
-// Set of CPUs, sized at boot by the number of CPUs found
+// Sets of small ids (CPUs, task slots), sized at boot
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,7 +11,7 @@ namespace kern {
 
 // The words are provided by the owner, so a set can live in any boot-time array. Single-bit operations are
 // atomic; whole-set ones need the owner's lock.
-class CpuSet {
+class IdSet {
 public:
     using Word = uintptr_t;
     static constexpr uint32_t kWordBits = sizeof(Word) * 8u;
@@ -35,7 +35,7 @@ public:
     void reset() {
         for (size_t i = 0; i < n_; ++i) __atomic_store_n(&w_[i], Word{0}, __ATOMIC_RELEASE);
     }
-    void assign(const CpuSet& o) {
+    void assign(const IdSet& o) {
         for (size_t i = 0; i < n_; ++i) __atomic_store_n(&w_[i], o.word(i), __ATOMIC_RELEASE);
     }
     uint32_t count() const {
@@ -54,6 +54,20 @@ public:
         return kNone;
     }
 
+    // Members in ascending order. The loop may remove the one it is at.
+    struct Iterator {
+        const IdSet* set;
+        uint32_t at;
+        uint32_t operator*() const { return at; }
+        Iterator& operator++() {
+            at = set->next(at + 1u);
+            return *this;
+        }
+        bool operator!=(const Iterator& o) const { return at != o.at; }
+    };
+    Iterator begin() const { return {this, next(0)}; }
+    Iterator end() const { return {this, kNone}; }
+
     template <typename F>
     void for_each(F f) const {
         for (uint32_t c = next(0); c != kNone; c = next(c + 1u)) f(c);
@@ -61,7 +75,7 @@ public:
 
     // Visits the members of both sets until f returns true.
     template <typename F>
-    static void for_each_common(const CpuSet& a, const CpuSet& b, F f) {
+    static void for_each_common(const IdSet& a, const IdSet& b, F f) {
         for (size_t i = 0; i < a.n_ && i < b.n_; ++i) {
             for (Word w = a.word(i) & b.word(i); w != 0; w &= w - 1u) {
                 if (f(static_cast<uint32_t>(i * kWordBits) + lowest(w))) return;
@@ -85,5 +99,8 @@ private:
     Word* w_ = nullptr;
     size_t n_ = 0;
 };
+
+using CpuSet = IdSet;
+using TaskSet = IdSet;
 
 } // namespace kern

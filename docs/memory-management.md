@@ -150,8 +150,7 @@ of memory surfaces at the first touch (the task is killed), not as
 
 | Limit | Where | Effect |
 |---|---|---|
-| `kMaxTasks = 32` task slots | `kern/main.cc` | process and thread count; `ShmObject::allowed_mask` is a 64-bit slot mask |
-| `kMaxAspaces` 16 (x86_64: 24, x86: 64) with static top-level tables | each `hal.cc` | concurrent processes per HAL |
+| task slots: usable RAM / 128 KiB, 64 to 32768 | `kern/main.cc` `init_tasks()` | process and thread count |
 | user window 4 MiB on ppc, mips64, sparc64 | each `hal.cc` | `user_vsize` |
 | page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |
@@ -200,7 +199,7 @@ of memory surfaces at the first touch (the task is killed), not as
   (sparc64: 208) SHM objects at kernel-chosen VAs (every 8th guarded) with
   ids above 200, verified through tmpfs-srv's client window and a forked
   child's own kernel-chosen mappings, and 16 spawn/exit plus
-  fork/exit cycles. A killed child and a faulting child, each holding 2 MiB,
+  fork/exit cycles. A killed child and a faulting child, each holding up to 2 MiB,
   must give their pages back before they are reaped. Free pages are compared after a warm-up round (at most
   64 pages of drift allowed).
 - libctest: 64 rounds of a 512 KiB demand-zero private `mmap` (same VA every
