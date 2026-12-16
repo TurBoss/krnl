@@ -234,6 +234,8 @@ struct HalOps {
     // console server owns the UART. Null when the console is serial only.
     void (*console_write_screen)(const char* str, size_t len);
     uint64_t (*timer_now)();
+    // What timer_now reads, and why not something better; can change while running, the time does not jump then.
+    const char* (*clock_source)() = nullptr;
     void (*timer_set_next)(uint64_t deadline_ticks);
     uint64_t (*rtc_read_epoch)();
     void (*register_callbacks)(const KernelCallbacks* callbacks);
