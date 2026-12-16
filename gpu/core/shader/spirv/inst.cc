@@ -334,6 +334,9 @@ bool Front::emit_inst(const In& in) {
     case OpImageWrite: return fail("image stores unsupported in vertex and fragment shaders", op);
     case OpImageTexelPointer: return fail("image atomics unsupported in vertex and fragment shaders", op);
     case OpAtomicFlagTestAndSet: case OpAtomicFlagClear: return fail("atomics unsupported", op);
+    // Storage writes, image stores and atomics are rejected, so a memory barrier has nothing to order
+    case OpMemoryBarrier: return true;
+    case OpControlBarrier: return fail("control barriers need compute or tessellation shaders", op);
     default: break;
     }
     if (op >= OpAtomicLoad && op <= OpAtomicXor) return fail("atomics unsupported in vertex and fragment shaders", op);
