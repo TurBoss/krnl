@@ -111,6 +111,9 @@ Details and limits:
 `pid=` in `/dev/fb0/ctl` is the server. A program that polls `/proc/<pid>/status` learns when the server ends. Its successor
 knows no surfaces: `term` opens `/dev/dri/card0` again, creates its surface and font and draws its cells.
 
+Reads of handle 0 return the surface on the screen, whoever owns it, if the program may use the screen. When a program ends
+that showed a surface, the screen goes back to what the program before it showed.
+
 ## libSDL
 
 `SDL_Renderer` (`user/libsdl/sdl_render.cc`) draws into an offscreen surface with these commands and copies it to the

@@ -200,6 +200,8 @@ struct DrmClientCtx {
     gpu::Vec<uint8_t> cs_rest;
     size_t       cs_off = 0; // into cs_rest
     uint32_t     cs_req = 0u, cs_len = 0u;
+    uint32_t     shown = 0u;      // surface it showed last
+    uint64_t     shown_turn = 0u; // g_shown_turn then, 0: never
 };
 
 constinit gpu::Vec<GemBo> g_gem_bos; // grows with the live BO count; freed slots are reused
@@ -251,6 +253,13 @@ bool can_access_scanout(uint32_t pid, uint16_t uid, bool claim_if_none = false) 
     if (claim_if_none && g_drm_master_pid == 0u && pid != 0u) g_drm_master_pid = pid;
     if (uid == 0u) return true;
     return g_drm_master_pid != 0u && pid == g_drm_master_pid;
+}
+
+uint64_t g_shown_turn = 0u; // counts surfaces that came onto the screen
+
+void note_shown(DrmClientCtx& c, uint32_t handle) {
+    g_active_crtc_handle = c.shown = handle;
+    c.shown_turn = ++g_shown_turn;
 }
 
 bool bo_accessible(const GemBo& bo, uint32_t pid) {
@@ -815,7 +824,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
                 if (src.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
-                    g_active_crtc_handle = arg(1);
+                    note_shown(cctx, arg(1));
                 } else if (src.pixels != dst.pixels) {
                     const uint32_t w = arg(4) ? arg(4) : src.width;
                     const uint32_t h = arg(5) ? arg(5) : src.height;
@@ -1617,6 +1626,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
         if (!bo_accessible(bo, pid)) return abi::kErrPerm;
         if (g_active_crtc_handle == handle) {
             g_active_crtc_handle = abi::kDrmHandleScanout;
+            if (DrmClientCtx* c = find_drm_client(pid)) c->shown = abi::kDrmHandleScanout;
             if (bo.in_vram && dev->hw_set_scanout) dev->hw_set_scanout(dev, 0u, false);
         }
         // The GPU may still read or write the range; it is reused only once idle.
@@ -1643,8 +1653,20 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
     return abi::kErrNoEnt;
 }
 
+// The client that showed a surface last has gone: back to what the one before it showed.
+void show_previous(fb::FbDev* dev) {
+    const DrmClientCtx* last = nullptr;
+    for (const DrmClientCtx& c : g_drm_clients)
+        if (c.used && c.shown_turn != 0u && (!last || c.shown_turn > last->shown_turn)) last = &c;
+    SurfaceView s{};
+    if (!last || !resolve_surface(dev, last->shown, &s, last->client_pid, last->client_uid)) return;
+    g_shown_turn = last->shown_turn;
+    if (s.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, s.vram_off, false)) g_active_crtc_handle = last->shown;
+}
+
 void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
     if (pid == 0u) return;
+    bool shows = false;
     for (size_t i = 0; i < g_gem_bos.size(); ++i) {
         if (g_gem_bos[i].used && g_gem_bos[i].owner_pid == pid) {
             gem_close(ring, dev, pid, g_gem_bos[i].handle);
@@ -1656,8 +1678,10 @@ void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
             dev->hw_bind_shader(dev, 0u, 0u);
             dev->hw_bind_shader(dev, 1u, 0u);
         }
+        shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
         *c = DrmClientCtx{};
     }
+    if (shows) show_previous(dev);
     if (g_drm_master_pid == pid) g_drm_master_pid = 0u;
     if (g_last_3d_pid == pid) g_last_3d_pid = 0u;
     release_client_shms(ring, pid);
@@ -1724,7 +1748,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         SurfaceView s{};
         bool perm_denied = false;
         if (resolve_surface(dev, req.handle, &s, cctx.client_pid, cctx.client_uid, &perm_denied)) {
-            g_active_crtc_handle = req.handle;
+            note_shown(cctx, req.handle);
             if (s.is_vram && dev->hw_set_scanout) {
                 dev->hw_set_scanout(dev, s.vram_off, false);
             }
@@ -1742,7 +1766,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resolve_surface(dev, req.handle, &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
             const bool vsync = (req.flags & abi::kPageFlipFlagVsync) != 0u;
             if (src.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
-                g_active_crtc_handle = req.handle;
+                note_shown(cctx, req.handle);
             } else if (src.pixels != dst.pixels) {
                 const uint32_t w = req.width ? req.width : src.width;
                 const uint32_t h = req.height ? req.height : src.height;
@@ -1842,17 +1866,22 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         }
     } else if (op == abi::DrmOp::kReadPixels) {
         const uint32_t target_h = (req.handle != 0u) ? req.handle : g_active_crtc_handle;
+        // Who may use the screen reads what it shows, also the surface of another client.
+        uint32_t reader = cctx.client_pid;
+        if (req.handle == 0u && can_access_scanout(cctx.client_pid, cctx.client_uid))
+            for (const GemBo& bo : g_gem_bos) if (bo.used && bo.handle == target_h) reader = bo.owner_pid;
         SurfaceView s{};
         bool perm_denied = false;
         uint64_t avail = 0;
         uint8_t* data = client_data(ring, cctx, req, 0, resp.status, &avail);
-        if (data && !resolve_surface(dev, target_h, &s, cctx.client_pid, cctx.client_uid, &perm_denied)) {
+        if (data && !resolve_surface(dev, target_h, &s, reader, cctx.client_uid, &perm_denied)) {
             resp.status = perm_denied ? abi::kErrPerm : abi::kErrInval;
         } else if (data) {
             uint32_t loff = 0, lw = s.width, lh = s.height, lp = s.stride;
             const bool raw = (req.flags & abi::kReadPixelsRaw) != 0u;
             gpusrv::BoView v;
-            const bool viewed = gpusrv::bo_view(dev, target_h, cctx.client_pid, v);
+            const bool viewed = gpusrv::bo_view(dev, target_h, reader, v);
+            if (req.handle == 0u && v.fmt == abi::Fmt2d::kNative && v.bpp == 32u) v.fmt = abi::Fmt2d::kXrgb8888;
             const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative && (raw || (v.flags & abi::kGemFlag2d) != 0u);
             const bool driver_zs = viewed && gpusrv::bo_driver_zs(dev, v); // only hw_read_rect can read it
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
