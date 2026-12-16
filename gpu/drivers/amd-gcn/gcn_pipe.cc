@@ -460,6 +460,12 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
             if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
             if (!map_tex_fmt(tb.tex.fmt).valid || map_tex_fmt(tb.tex.fmt).internal)
                 return no(d, "texture format", pipe_ev(tb.tex.fmt));
+            // The linear layout gives the T# level 0 only: other base levels and mip filtering stay unsampled
+            const uint32_t top = tb.tex.levels ? tb.tex.levels - 1u : 0u;
+            const uint32_t last = tb.tex.max_level < top ? tb.tex.max_level : top;
+            if (!tb.tex.driver_layout && (tb.tex.base_level ||
+                                          (tb.samp.mip != abi::PipeMipFilter::kNone && last > tb.tex.base_level)))
+                return no(d, "mipmapped linear texture", u);
         }
         return true;
     };
