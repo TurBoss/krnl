@@ -738,7 +738,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - The arch HAL owns the allow-lists; the generic kernel only checks capabilities. Non-x86 HALs leave the ops null.
 - **x86 implementation** (`hal/common/x86_cpu.h` pure and host-testable, `hal/common/x86_hwreg.h` HAL glue):
   - Topology is a port of Linux `topology_common.c`/`topology_ext.c`/`topology_amd.c`: CPUID 0x1F, 0x80000026, 0x0B, legacy leaf 1/4, AMD 0x80000008/0x8000001E and the Fam10h NodeId MSR (0xC001100C). Package = APIC id >> die-group shift, die = APIC id >> tile shift, core = package-relative APIC id >> SMT shift.
-  - MSR allow-list: 0x17 platform id, 0xEE EXT_CONFIG, 0x19C IA32_THERM_STATUS, 0x1A2 MSR_TEMPERATURE_TARGET, 0x1B1 IA32_PACKAGE_THERM_STATUS. Everything else returns denied without executing `rdmsr`.
+  - MSR allow-list: 0x17 platform id, 0xEE EXT_CONFIG, 0x19C IA32_THERM_STATUS, 0x1A2 MSR_TEMPERATURE_TARGET, 0x1B1 IA32_PACKAGE_THERM_STATUS, the counters of intel-power (`msr_counts_power()`) and the registers of the speed control. Everything else returns denied without executing `rdmsr`.
   - `rdmsr` is #GP-safe by **exception fixup**: `hal_rdmsr_safe()` in `trap.S` and the trap handler resumes a kernel #GP at `hal_rdmsr_insn` at `hal_rdmsr_fault` (returns 1). CPUID.1:EDX.MSR gates the instruction. A boot self-test reads x2APIC MSR 0x802 in xAPIC mode, or the missing DFR (0x80E) in x2APIC mode, and logs `[hal] rdmsr #GP fixup self-test OK`.
   - SMN: AMD/Hygon root complexes (class 06:00 at bb:00.0) and node devices (00:18+n.3) are counted; one root per node is mapped like `amd_smn_init()`. The 0x60/0x64 index/data pair is serialized by a spinlock; an all-ones read is reported as a fault. Allowed SMN addresses: 0x59800 (Tctl) and the CCD banks 0x59800 + 0x154/0x300/0x308, 12 dwords each. Fam15h M60h/M70h: D0F0xB8/xBC offsets 0xD8200C64 and 0xD8200CA4 only.
 - **Kernel ABI** (`include/abi/hwreg.h`):
@@ -755,6 +755,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - One device per die, ranked like `topology_logical_die_id()`: `intel-temp-isa-NN`, `temp1` = "Package id N", `temp<core id + 2>` = "Core N". Each core is read on its lowest-numbered online CPU. A core whose status MSR is unreadable is skipped, as in Linux.
   - TjMax: MSR 0x1A2 bits 23:16 (re-read on every access), else `intel-temp.tjmax`, else `adjust_tjmax()`: host bridge table, model-name table, model/stepping table (Atom), then the Core 2 mobile/EE heuristics with MSRs 0x17 and 0xEE.
   - Temperature = TjMax − IA32_THERM_STATUS[22:16]. Like Linux, the valid bit is ignored; it is only reported in the start-up log, together with the target temperature.
+- **intel-power** (`hwmon/drivers/intel-power`, tables in `hwmon/cpu/intel_power.cc`): energy and idle state counters as `/dev/intel-power`, superuser only, for the `powerstat` command. See [docs/power-management.md](docs/power-management.md).
 - **amd-temp** (port of Linux `k10temp.c`, `amd_nb.c`):
   - One device per node: `amd-temp-pci-XX`. Fam10h–16h read F3xA4 through config space; Fam15h M60h/M70h use D0F0xBC; Zen (family ≥ 17h, Hygon 18h) uses SMN 0x59800.
   - `temp1` Tctl, `temp2` Tdie when the Tctl offset table matches, `temp3+` Tccd1..12 for CCDs whose valid bit is set. The CCD bank and count come from the family/model table.
