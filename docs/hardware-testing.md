@@ -49,7 +49,8 @@ Verify there, merge to `main`, then `git worktree remove ../krnl-<topic>`.
 | `make ARCH=x86_64 run-gui` | Graphical boot, serial on stdio |
 | `make ARCH=x86_64 run-kvm` | KVM with `-cpu host` |
 | `make ARCH=<a> gdb` | Paused QEMU with a GDB stub on tcp::1234 |
-| `make test` | All QEMU and GXemul targets through `scripts/test.sh` |
+| `make test` | All architectures and emulated devices through `scripts/test.sh` |
+| `scripts/test.sh <arch>...` | Only these architectures; `--smp` adds the runs with 4 to 128 CPUs, for scheduler and boot changes |
 | `make ARCH=<a> test-rivr` | rivr tool tests on a snapshot disk |
 | `make ARCH=x86_64 run-pxe` | UEFI PXE boot from `build/pxe` |
 

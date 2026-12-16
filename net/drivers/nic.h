@@ -35,12 +35,12 @@ struct WifiOps {
     int32_t (*leave)(NicDev* self, abi::IoRing& ring);
 };
 
-enum class NicBus : uint8_t { kPlatform, kPci, kIsolated };
+enum class NicBus : uint8_t { kPlatform, kPci, kIsolated, kUsb };
 
 struct NicDev {
     const char* name = nullptr;
     NicBus bus = NicBus::kPlatform;
-    uint32_t unit = 0; // PCI address (pci_encode_bdf) or number of the isolated /dev/etherN
+    uint32_t unit = 0; // PCI address (pci_encode_bdf), number of the isolated /dev/etherN or id of the USB device
     uint8_t mac[6]{};
     uint16_t mtu = 1500;
     NicDma* dma = nullptr;         // memory released with the device
@@ -60,6 +60,10 @@ struct NicDev {
     bool (*rx_pop)(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out) = nullptr;
     void (*rx_repost)(NicDev* self, uint32_t token) = nullptr;
     void (*ack_irq)(NicDev* self) = nullptr;
+    // Optional, instead of an interrupt: *event differs from the value of arm() once there is work (kIpcRecvWakeFutex).
+    const uint32_t* event = nullptr;
+    uint32_t (*arm)(NicDev* self) = nullptr;
+    bool (*removed)(NicDev* self) = nullptr; // optional: unplugged
     // Optional: services TX completions while the stack waits (e.g. re-rings a lost doorbell).
     void (*tx_poll)(NicDev* self) = nullptr;
     // Optional: carrier, or association of a wireless NIC; a NIC that cannot tell counts as connected.
@@ -175,9 +179,11 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
-// Appends every NIC that no process serves yet, bound to process `pid`. USB host controllers are searched with
-// `usb`, or if there is no other NIC, or first if the kernel command line has "net=usb" or "net=<USB driver>".
-void probe_nics(abi::IoRing& ring, uint32_t pid, bool usb, usr::Vec<NicDev*>& nics);
+// Appends every NIC that no process serves yet, bound to process `pid`. USB adapters come last, or first if the kernel
+// command line has "net=usb" or "net=<USB driver>"; the USB service is waited for if there is no other NIC.
+void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics);
+// Appends USB adapters that were plugged in since the last call; cheap if there was no change.
+void probe_usb_nics(abi::IoRing& ring, usr::Vec<NicDev*>& nics);
 
 // Stops the NIC, returns its PCI function to /dev/pci and frees it.
 void release_nic(abi::IoRing& ring, NicDev* nic);

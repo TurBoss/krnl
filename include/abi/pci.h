@@ -10,6 +10,7 @@
 namespace abi {
 
 // PCI Capability IDs
+constexpr uint8_t kPciCapIdPm            = 0x01u;
 constexpr uint8_t kPciCapIdMsi           = 0x05u;
 constexpr uint8_t kPciCapIdVendor        = 0x09u;
 constexpr uint8_t kPciCapIdExp           = 0x10u; // PCI Express

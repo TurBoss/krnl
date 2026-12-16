@@ -14,6 +14,7 @@
 #include "../../common/rtc.h"
 #include "../../common/x86_lapic.h"
 #include "../../common/x86_msi.h"
+#include "../../common/x86_vtd.h"
 #include "../../common/amd_df.h"
 #include "uga.h"
 
@@ -537,6 +538,10 @@ void init_paging() {
             g_kern_pdpt[g_acpi.hpet_base >> 30] |= kPcd;
         }
     }
+    if (reinterpret_cast<uint64_t>(g_acpi.dmar) + g_acpi.dmar_len > g_kernel_identity_limit) g_acpi.dmar = nullptr;
+    hal::x86::vtd_units(g_acpi.dmar, g_acpi.dmar_len, [](uint64_t base) {
+        if (base < 0x100000000ULL) g_kern_pd[base >> 30][(base >> 21) & 511u] |= kPcd;
+    });
     // ECAM: 1 MiB per bus over the MCFG bus range; disable it if it is not fully identity-mapped.
     if (g_pcie_ecam_base != 0) {
         const uint64_t lo = g_pcie_ecam_base + (static_cast<uint64_t>(g_pcie_ecam_start_bus) << 20);
@@ -1324,6 +1329,7 @@ void ipi_send(hal::CpuId target_cpu) {
 }
 
 bool g_rdmsr_fixup_ok = false;
+uint32_t g_vtd_units = 0, g_vtd_stopped = 0;
 
 void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
@@ -1338,6 +1344,7 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         if (g_unreachable_cpus != 0) r.s(" unreachable_cpus=").u(g_unreachable_cpus);
         r.s("\n");
     }
+    if (g_vtd_units != 0) r.s("[acpi] vt-d units=").u(g_vtd_units).s(" left on by the firmware=").u(g_vtd_stopped).s("\n");
     r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
@@ -1962,6 +1969,10 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         s = g_has_com1 ? ", com1=on)\n" : ", com1=off)\n";
         while (*s) console_putc(*s++);
     }
+    hal::x86::vtd_units(g_acpi.dmar, g_acpi.dmar_len, [](uint64_t base) {
+        ++g_vtd_units;
+        if (base < 0x100000000ULL && hal::x86::vtd_disable(base)) ++g_vtd_stopped;
+    });
     init_hpet();
     if (!g_hpet.active) calibrate_tsc();
     init_idt_and_pic();
