@@ -137,6 +137,7 @@ struct TexMip {
     uint32_t layers = 1;  // cube map faces, each with its own mip chain every layer_stride bytes
     uint64_t layer_stride = 0;
     bool zeta = false;    // depth format: written and sampled through the zeta-kind window
+    uint32_t blk = 1;     // texels per block side: 4 for BC formats, whose rows are rows of blocks of bpp bytes
     Mem mem;
     uint32_t last_use = 0;
     bool valid = false;
@@ -307,13 +308,13 @@ void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range
 // Block-linear copy of the mip chain whose levels start at lvl[0 .. levels): made current, used by the next draw.
 // Depth formats (zeta) live in zeta-kind pages: the texture unit traps STORAGE_TYPE_MISMATCH on colour-kind ones.
 // layers > 1: source level l holds the layers' images back to back from lvl[l] (cube map faces).
-uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l);
+uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l, uint32_t blk = 1);
 // Raw 2D format of a texel size for unconverted copies (Mesa nv50_2d_format), 0 if none
 inline uint32_t raw_2d_fmt(uint32_t bpp) {
     return bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
 }
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta = false, uint32_t layers = 1);
+                  uint64_t span, bool zeta = false, uint32_t layers = 1, uint32_t blk = 1);
 inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }
 
 // pipe.cc

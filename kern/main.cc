@@ -1800,10 +1800,28 @@ void shutdown_if_finished() {
     }
 }
 
+void release_task_resources(Task& child);
+
+// Exited processes that no CPU runs give back their memory and devices before the parent reaps them, also when
+// it never does. Processes with threads left wait for the reap, which stops the threads first.
+void reclaim_exited_tasks() {
+    for (size_t i = 0; i < g_task_count; ++i) {
+        Task& t = g_tasks[i];
+        if (t.state != TaskState::kExited || t.is_thread || t.aspace == hal::kInvalidAspace ||
+            __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) != -1)
+            continue;
+        bool threads = false;
+        for (size_t j = 0; j < g_task_count && !threads; ++j)
+            threads = j != i && g_tasks[j].state != TaskState::kUnused && g_tasks[j].is_thread && g_tasks[j].aspace == t.aspace;
+        if (!threads) release_task_resources(t);
+    }
+}
+
 // Unified symmetric SMP scheduler: called with g_kern_lock held, returns with g_kern_lock held.
 // Drops g_kern_lock while halted in idle so other CPUs run freely.
 void schedule_next() {
     const hal::CpuId cpu = current_cpu();
+    reclaim_exited_tasks();
     // IPC handoffs donate the remaining slice, so a client/server pair cannot outrun round robin.
     auto switch_to = [&](size_t next_idx, bool donate = false) {
         const size_t old_idx = g_per_cpu[cpu].current_idx;
@@ -5814,7 +5832,9 @@ void release_pci_bindings(uint32_t pid) {
     }
 }
 
-void reap_task(Task& child) {
+// Device, IRQ and memory resources of an exited task: released at exit (reclaim_exited_tasks) or when
+// reaped, whichever comes first; the task record with its exit code waits for the parent.
+void release_task_resources(Task& child) {
     const uint32_t slot = static_cast<uint32_t>(&child - g_tasks);
     if (slot < 32) {
         const uint32_t bit = 1u << slot;
@@ -5851,6 +5871,11 @@ void reap_task(Task& child) {
         child.is_thread = false;
         child.owned.clear(g_pmm);
     }
+}
+
+void reap_task(Task& child) {
+    const uint32_t slot = static_cast<uint32_t>(&child - g_tasks);
+    release_task_resources(child);
     child.blocked_futex_va = 0;
     child.chain_fd_plus1 = 0;
     child.chain_err = 0;

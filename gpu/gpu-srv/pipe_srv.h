@@ -57,10 +57,15 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
 // DrmOp::kPipeQuery: result of an ended query; with wait, blocks until it is available.
 int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait, abi::PipeQueryResult& out);
 
-// One-time console notice (e.g. a client with a mismatched IR wire version); returns it once, then null
+// Pending console notices (a client with a mismatched IR wire version, the first software stand-in of each
+// reason); each is returned once and stays valid until the next call, then null
 const char* pipe_take_notice();
 
 // Pipe draws the GPU executed and those run in software (no driver tier, or state it refused)
 extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws;
+
+// Appends " pipe_sw[<op>:<reason>[:<value>]]=<count>" per software stand-in reason of a hardware driver and
+// " pipe_fail[...]=<count>" per reason of driver draws that failed
+void pipe_sw_stats(gpu::Vec<char>& out);
 
 } // namespace gpusrv

@@ -157,5 +157,11 @@ bool blt_wait_idle(Device& d);
 bool rcs_init(Device& d);
 
 inline Device& dev(FbDev* self) { return *reinterpret_cast<Device*>(self); }
+// Declines a pipe operation with its reason (FbDev::pipe_reason)
+inline bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) {
+    return pipe_decline(d.base, why, val);
+}
+// Declines with why unless a deeper check named its reason
+inline bool no_else(const Device& d, const char* why) { return d.base.pipe_reason ? false : no(d, why); }
 
 } // namespace fb::xe

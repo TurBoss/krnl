@@ -24,6 +24,11 @@ uint32_t f32_bits(float f) {
 }
 
 GcnDev* gcn_dev(FbDev* self) { return reinterpret_cast<GcnDev*>(self); }
+
+// Declines a pipe operation with the reason gpu-srv reports (FbDev::pipe_reason)
+bool no(const GcnDev* d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) {
+    return pipe_decline(d->base, why, val);
+}
 GcnPipeShader* gcn_sh(P::Shader* s) { return reinterpret_cast<GcnPipeShader*>(s); }
 
 // --- 256-byte-aligned block allocator in the 64 KiB gpu::pipe shader pool ---
@@ -269,21 +274,21 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
 
 P::Shader* pipe_shader_create_hook(FbDev* self, const S::Module& ir) {
     GcnDev* d = gcn_dev(self);
-    if (!d->ring_ready || d->shader_va == 0) return nullptr;
+    if (!d->ring_ready || d->shader_va == 0) return no(d, "no command ring"), nullptr;
 
     GcnShaderProg prog{};
     GcnPipeShader meta{};
-    if (!gcn_compile_pipe_shader(d->gen, ir, prog, meta)) return nullptr;
+    if (!gcn_compile_pipe_shader(d->gen, ir, prog, meta)) return no(d, "GCN shader compile"), nullptr;
 
     const uint32_t bytes = prog.count * 4u;
     const uint32_t blocks = (bytes + 255u) >> 8;
     uint32_t start_blk = 0u;
-    if (!pool_alloc(d, blocks, &start_blk)) return nullptr;
+    if (!pool_alloc(d, blocks, &start_blk)) return no(d, "shader pool full"), nullptr;
 
     auto* sh = gpu::make<GcnPipeShader>();
     if (!sh) {
         pool_free(d, start_blk, blocks);
-        return nullptr;
+        return no(d, "out of memory"), nullptr;
     }
     meta.pool_block = start_blk;
     meta.block_count = blocks;
@@ -349,55 +354,58 @@ uint64_t z24s8_s8_plane_bytes(uint32_t pitch_px, uint32_t height) {
 
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
-    if (!d->ring_ready || !st.vs || !st.fs) return false;
-    if (dr.instances == 0u) return false;
+    if (!d->ring_ready) return no(d, "no command ring");
+    if (!st.vs || !st.fs) return no(d, "program pair");
+    if (dr.instances == 0u) return no(d, "no instances");
     bool prim_ok = false;
     (void)map_prim(dr.prim, &prim_ok);
-    if (!prim_ok) return false;
-    if (dr.indexed && (st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)) return false;
-    if (st.ncolor > kPipeMaxTargets) return false;
+    if (!prim_ok) return no(d, "primitive", pipe_ev(dr.prim));
+    if (dr.indexed && (st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)) return no(d, "index size", st.ib.index_bytes);
+    if (st.ncolor > kPipeMaxTargets) return no(d, "colour targets", st.ncolor);
 
     const GcnPipeShader* vs = gcn_sh(st.vs);
     const GcnPipeShader* fs = gcn_sh(st.fs);
-    if ((st.rs.clip_mask & ~uint32_t(vs->clip_dist_mask)) != 0u) return false;
+    if ((st.rs.clip_mask & ~uint32_t(vs->clip_dist_mask)) != 0u) return no(d, "clip planes", st.rs.clip_mask);
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         if (!st.color[i].valid()) continue;
         const CbFmtDesc cf = map_cb_fmt(st.color[i].fmt);
-        if (!cf.valid) return false;
-        if (cf.col_fmt == 9u && !fs->exp_f32) return false; // 32f RT needs f32 export
-        if ((st.color[i].mem.vram & 255u) != 0u) return false;
+        if (!cf.valid) return no(d, "colour target format", pipe_ev(st.color[i].fmt));
+        if (cf.col_fmt == 9u && !fs->exp_f32) return no(d, "32-bit float target without f32 export");
+        if ((st.color[i].mem.vram & 255u) != 0u) return no(d, "colour target alignment");
     }
 
     if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil)) {
         const bool is_z24s8 = (st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint);
-        if (st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float && !is_z24s8) return false;
-        if (st.ds.stencil && !is_z24s8) return false;
-        if ((st.zs.mem.vram & 255u) != 0u) return false;
+        if (st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float && !is_z24s8)
+            return no(d, "depth target format", pipe_ev(st.zs.fmt));
+        if (st.ds.stencil && !is_z24s8) return no(d, "stencil without Z24S8", pipe_ev(st.zs.fmt));
+        if ((st.zs.mem.vram & 255u) != 0u) return no(d, "depth target alignment");
         if (is_z24s8) {
             const uint32_t zp = (st.zs.pitch >= 4u) ? (st.zs.pitch / 4u) : st.zs.width;
             const uint64_t need = z24s8_z16_plane_bytes(zp, st.zs.height) + z24s8_s8_plane_bytes(zp, st.zs.height);
-            if (need > st.zs.mem.size) return false;
+            if (need > st.zs.mem.size) return no(d, "depth target too small for the Z and stencil planes");
         }
     }
 
     for (uint32_t i = 0u; i < st.nattrib; ++i) {
-        if (st.attrib[i].location >= 16u) return false;
-        if (!map_vtx_fmt(st.attrib[i].fmt).valid) return false;
+        if (st.attrib[i].location >= 16u) return no(d, "vertex attribute location", st.attrib[i].location);
+        if (!map_vtx_fmt(st.attrib[i].fmt).valid) return no(d, "vertex attribute format", pipe_ev(st.attrib[i].fmt));
         const uint32_t slot = st.attrib[i].slot;
-        if (slot >= P::kMaxVertexBuffers || st.vb[slot].divisor != 0u) return false;
+        if (slot >= P::kMaxVertexBuffers) return no(d, "vertex buffer slot", slot);
+        if (st.vb[slot].divisor != 0u) return no(d, "instanced vertex attributes");
     }
 
-    if (fs->color0_all && st.ncolor > 1u) return false;
+    if (fs->color0_all && st.ncolor > 1u) return no(d, "colour broadcast to several targets", st.ncolor);
     auto check_tex_stage = [&](uint32_t stg, uint32_t mask) -> bool {
         for (uint32_t u = 0u; u < P::kMaxUnits; ++u) {
             if (!((mask >> u) & 1u)) continue;
-            if (u >= kPipeMaxUnits) return false;
+            if (u >= kPipeMaxUnits) return no(d, "texture unit", u);
             const P::TexBinding& tb = st.tex[stg][u];
             if (!tb.bound()) continue;
             if (tb.tex.target != abi::PipeTexTarget::k1D &&
                 tb.tex.target != abi::PipeTexTarget::k2D &&
-                tb.tex.target != abi::PipeTexTarget::k3D) return false;
-            if (!map_tex_fmt(tb.tex.fmt).valid) return false;
+                tb.tex.target != abi::PipeTexTarget::k3D) return no(d, "texture target", pipe_ev(tb.tex.target));
+            if (!map_tex_fmt(tb.tex.fmt).valid) return no(d, "texture format", pipe_ev(tb.tex.fmt));
         }
         return true;
     };
@@ -408,7 +416,8 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
 
 bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
-    if (!d->ring_ready || !st.vs || !st.fs) return false;
+    if (!d->ring_ready) return no(d, "no command ring");
+    if (!st.vs || !st.fs) return no(d, "program pair");
     if (dr.count == 0u) return true;
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
@@ -919,9 +928,10 @@ uint8_t float_to_unorm8(float v) {
 
 bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     GcnDev* d = gcn_dev(self);
-    if (!d->ring_ready) return false;
+    if (!d->ring_ready) return no(d, "no command ring");
     const bool nomask = (c.mask & abi::kPipeClearNoMasks) != 0u;
-    bool need_sw = false;
+    const char* need_sw = nullptr; // why the clear runs on the CPU
+    uint32_t sw_val = FbDev::kPipeNoReasonVal;
 
     if (c.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0u; i < st.ncolor; ++i) {
@@ -929,8 +939,12 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
             if (!s.valid()) continue;
             const uint8_t m = nomask ? 0xFu : (st.blend[i].color_mask & 0xFu);
             if (m == 0u) continue;
-            if ((s.fmt != P::PipeFmt::kR8G8B8A8Unorm && s.fmt != P::PipeFmt::kB8G8R8A8Unorm) || m != 0xFu) {
-                need_sw = true;
+            if (s.fmt != P::PipeFmt::kR8G8B8A8Unorm && s.fmt != P::PipeFmt::kB8G8R8A8Unorm) {
+                need_sw = "colour clear format", sw_val = pipe_ev(s.fmt);
+                break;
+            }
+            if (m != 0xFu) {
+                need_sw = "colour clear write mask", sw_val = m;
                 break;
             }
         }
@@ -939,22 +953,21 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
         const bool cd = (c.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
         const bool cs = (c.mask & abi::kPipeClearStencil) && st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint;
         const bool is_z24s8 = (st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint);
-        if (cd && st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float && !is_z24s8) {
-            need_sw = true;
-        }
-        if (cs && !nomask && st.ds.front.writemask != 0xFFu) {
-            need_sw = true;
-        }
+        if (cd && st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float && !is_z24s8)
+            need_sw = "depth clear format", sw_val = pipe_ev(st.zs.fmt);
+        if (cs && !nomask && st.ds.front.writemask != 0xFFu) need_sw = "stencil clear write mask", sw_val = st.ds.front.writemask;
         if (!need_sw && is_z24s8) {
             const uint32_t zp = (st.zs.pitch >= 4u) ? (st.zs.pitch / 4u) : st.zs.width;
             const uint64_t need = z24s8_z16_plane_bytes(zp, st.zs.height) + z24s8_s8_plane_bytes(zp, st.zs.height);
             const bool partial_sc = st.scissor_en &&
                 !(st.scissor.x == 0u && st.scissor.y == 0u &&
                   st.scissor.w >= st.zs.width && st.scissor.h >= st.zs.height);
-            if (need > st.zs.mem.size || partial_sc) need_sw = true;
+            if (need > st.zs.mem.size) need_sw = "depth target too small for the Z and stencil planes";
+            else if (partial_sc) need_sw = "scissored Z24S8 clear";
         }
     }
     if (need_sw) {
+        pipe_cpu_done(d->base, need_sw, sw_val);
         gcn_wait_idle(self);
         auto* base = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(d->base.pixels));
         const bool ok = gpu::sw::sw_pipe_clear(base, d->base.vram_bytes, st, c);
@@ -1124,7 +1137,8 @@ bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 bool pipe_blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr,
                     const P::Surface& ss, const P::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     GcnDev* d = gcn_dev(self);
-    if (!d->base.pixels || mirror_x || mirror_y) return false;
+    if (!d->base.pixels) return no(d, "no CPU view of VRAM");
+    if (mirror_x || mirror_y) return no(d, "mirrored blit");
 
     // Fast path: 1:1 same-format linear blit via hardware DMA
     if (d->ring_ready && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h) {
@@ -1167,6 +1181,8 @@ bool pipe_blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr,
     }
 
     // General path: scaled / format-converting blit on linear VRAM
+    pipe_cpu_done(d->base, !d->ring_ready ? "no command ring" : ds.fmt != ss.fmt ? "format-converting blit"
+                         : dr.w != sr.w || dr.h != sr.h ? "scaled blit" : "blit alignment or DMA");
     if (d->ring_ready) gcn_wait_idle(self);
     auto* base = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(d->base.pixels));
     const bool ok = gpu::sw::sw_pipe_blit(base, d->base.vram_bytes, ds, dr, ss, sr, filter);

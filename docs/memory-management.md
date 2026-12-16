@@ -40,7 +40,11 @@ when the thread exited.
 - `mmap_base`: lowest VA for automatic placement (above the ELF image).
 
 Storage grows on demand from the PMM and is returned by `VmMap::release()`
-when the process is reaped. `exec` keeps the storage, so the new image's two
+when the process exits or is killed: the scheduler releases the address space,
+pages, SHM references, PCI bindings and IRQs of an exited process that no CPU
+runs (`reclaim_exited_tasks`), whether or not its parent ever waits. Only the
+task record with the exit code stays until the reap. A process with threads
+still alive is released by the reap, which stops the threads first. `exec` keeps the storage, so the new image's two
 VMAs (BSS, stack) cannot fail to insert after the old address space is gone.
 
 ### Free-range search
@@ -196,7 +200,8 @@ of memory surfaces at the first touch (the task is killed), not as
   (sparc64: 208) SHM objects at kernel-chosen VAs (every 8th guarded) with
   ids above 200, verified through tmpfs-srv's client window and a forked
   child's own kernel-chosen mappings, and 16 spawn/exit plus
-  fork/exit cycles. Free pages are compared after a warm-up round (at most
+  fork/exit cycles. A killed child and a faulting child, each holding 2 MiB,
+  must give their pages back before they are reaped. Free pages are compared after a warm-up round (at most
   64 pages of drift allowed).
 - libctest: 64 rounds of a 512 KiB demand-zero private `mmap` (same VA every
   round) and `MAP_SHARED` anonymous memory across `fork`.

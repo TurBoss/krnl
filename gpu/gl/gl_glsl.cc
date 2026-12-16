@@ -1878,6 +1878,7 @@ void emit_raster() {
            (misc_cap_on<GL_LINE_STIPPLE>() ? abi::kPipeRsLineStipple : 0u) |
            (misc_cap_on<GL_LINE_SMOOTH>() ? abi::kPipeRsLineSmooth : 0u) |
            (g.multisample_en ? abi::kPipeRsMultisample : 0u) |
+           (misc_cap_on<GL_POINT_SMOOTH>() && !misc_cap_on<GL_POINT_SPRITE>() ? abi::kPipeRsPointSmooth : 0u) |
            (misc_cap_on<GL_POLYGON_STIPPLE>() ? abi::kPipeRsPolyStipple : 0u) |
            // Back colours: two-sided lighting for fixed function, GL_VERTEX_PROGRAM_TWO_SIDE for programs
            ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on<GL_VERTEX_PROGRAM_TWO_SIDE>() : g.lighting_en && g.light_two_side)
@@ -4403,6 +4404,10 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         tex_images_adopt(t);
     }
     uint32_t dst = t.pipe_handle, dst_level = level;
+    // A cube face kept apart from the chain at level 0 (another size or format) is updated in its own image
+    if (!define && level == 0 && face < kCubeFaces && !(tex_levels(t, face) & 1u)) {
+        if (const TexImage* ti = tex_image_find(t.serial, 0u, face)) dst = ti->handle;
+    }
     if (level > 0) {
         const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
         const uint32_t ld = tex_slices(t, t.depth, level);

@@ -13,13 +13,93 @@ uint64_t g_pipe_hw_draws = 0, g_pipe_sw_draws = 0;
 
 namespace {
 bool g_wire_noticed = false;
-const char* g_pipe_notice = nullptr;
+
+// Software stand-ins of a hardware driver, and operations it failed, one entry per kind, operation, reason and value
+struct SwReason {
+    bool failed;
+    const char* op;
+    const char* why;
+    uint32_t val;
+    uint64_t count;
+};
+gpu::Vec<SwReason> g_sw_reasons;
+constexpr char kOpShader[] = "shader", kOpDraw[] = "draw", kOpClear[] = "clear", kOpBlit[] = "blit",
+               kOpQuery[] = "query";
+
+// Pending notices, each NUL-terminated; taken from g_notice_at on
+gpu::Vec<char> g_notices;
+size_t g_notice_at = 0;
+
+bool str_eq(const char* a, const char* b) {
+    while (*a && *a == *b) ++a, ++b;
+    return *a == *b;
+}
+
+void app(gpu::Vec<char>& v, const char* t, bool underscores = false) {
+    for (; t && *t; ++t) (void)v.push(underscores && *t == ' ' ? '_' : *t);
+}
+
+void app_u(gpu::Vec<char>& v, uint64_t n) {
+    char d[20];
+    uint32_t k = 0;
+    do d[k++] = static_cast<char>('0' + n % 10), n /= 10;
+    while (n);
+    while (k) (void)v.push(d[--k]);
+}
+
+// Starts a pending notice; end_notice() terminates it.
+gpu::Vec<char>& begin_notice() {
+    if (g_notice_at == g_notices.size()) g_notices.clear(), g_notice_at = 0;
+    return g_notices;
+}
+void end_notice() { (void)g_notices.push('\0'); }
+
+// Counts a software stand-in (or a failed driver operation); the first of each reason goes to the console.
+void note(const fb::FbDev* dev, bool failed, const char* op, const char* why, uint32_t val) {
+    for (SwReason& r : g_sw_reasons)
+        if (r.failed == failed && r.op == op && r.val == val && str_eq(r.why, why)) return (void)++r.count;
+    if (!g_sw_reasons.push({failed, op, why, val, 1})) return;
+    gpu::Vec<char>& n = begin_notice();
+    app(n, failed ? "pipe: failed " : "pipe: software "), app(n, op), app(n, " on "), app(n, dev->name ? dev->name : "driver");
+    app(n, ": "), app(n, why);
+    if (val != fb::FbDev::kPipeNoReasonVal) (void)n.push(' '), app_u(n, val);
+    end_notice();
+}
+
+void sw_used(const fb::FbDev* dev, const char* op, const char* why, uint32_t val = fb::FbDev::kPipeNoReasonVal) {
+    note(dev, false, op, why, val);
+}
+
+// The reason the driver gave for its last refusal (FbDev::pipe_reason)
+const char* driver_why(const fb::FbDev* dev) { return dev->pipe_reason ? dev->pipe_reason : "declined, no reason given"; }
+void sw_used_driver(const fb::FbDev* dev, const char* op) { note(dev, false, op, driver_why(dev), dev->pipe_reason_val); }
+void hw_failed(const fb::FbDev* dev, const char* op) { note(dev, true, op, driver_why(dev), dev->pipe_reason_val); }
+
+void reason_clear(const fb::FbDev* dev) {
+    dev->pipe_reason = nullptr, dev->pipe_reason_val = fb::FbDev::kPipeNoReasonVal, dev->pipe_reason_sw = false;
+}
+
+// A driver operation that succeeded on the CPU inside the driver counts as a software stand-in as well
+bool driver_ok(const fb::FbDev* dev, const char* op) {
+    if (dev->pipe_reason_sw) sw_used_driver(dev, op);
+    return true;
+}
 } // namespace
 
 const char* pipe_take_notice() {
-    const char* n = g_pipe_notice;
-    g_pipe_notice = nullptr;
+    if (g_notice_at >= g_notices.size()) return nullptr;
+    const char* n = &g_notices[g_notice_at];
+    while (g_notices[g_notice_at]) ++g_notice_at;
+    ++g_notice_at;
     return n;
+}
+
+void pipe_sw_stats(gpu::Vec<char>& out) {
+    for (const SwReason& r : g_sw_reasons) {
+        app(out, r.failed ? " pipe_fail[" : " pipe_sw["), app(out, r.op), (void)out.push(':'), app(out, r.why, true);
+        if (r.val != fb::FbDev::kPipeNoReasonVal) (void)out.push(':'), app_u(out, r.val);
+        app(out, "]="), app_u(out, r.count);
+    }
 }
 
 using namespace gpu;
@@ -88,6 +168,7 @@ float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : (v > hi ? h
 struct PipeClient {
     pipe::State st;
     bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
+    const char* sw_why = nullptr; // why, for a hardware driver
     bool tex_views = false; // resolved textures use views or unnormalized samplers
     Vec<ShaderObj> shaders;
     uint32_t vs_id = 0, fs_id = 0;
@@ -177,9 +258,11 @@ QueryObj* find_query(PipeClient& pc, uint32_t id) {
 void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
     QueryObj* q = pc.samples_q;
     if (g_open && g_open != q) query_close(dev);
-    if (q && !pc.sw_draw && g_open != q && hw_queries(dev) && (q->hw || (q->hw = dev->pipe_query_create(dev, q->type))) &&
-        dev->pipe_query_begin(dev, q->hw))
-        g_open = q;
+    if (q && !pc.sw_draw && g_open != q && hw_queries(dev)) {
+        reason_clear(dev);
+        if ((q->hw || (q->hw = dev->pipe_query_create(dev, q->type))) && dev->pipe_query_begin(dev, q->hw)) g_open = q;
+        else sw_used_driver(dev, kOpQuery); // samples of this draw are not counted
+    }
     pc.st.count_samples = q && g_open == q;
 }
 
@@ -281,9 +364,12 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     ShaderObj* fs = pc.fs_id ? find_shader(pc, pc.fs_id) : nullptr;
     if (!vs || (pc.fs_id && !fs)) return abi::kErrInval;
     // Without driver queries, draws of an active samples query are counted in software.
-    force_sw |= pc.samples_q && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev);
+    const bool sw_query = pc.samples_q && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev);
     // Driver programs when every bound shader has one, otherwise the software programs.
-    pc.sw_draw = force_sw || !hw_mode(dev) || !vs->hw || (fs && !fs->hw);
+    pc.sw_draw = force_sw || sw_query || !hw_mode(dev) || !vs->hw || (fs && !fs->hw);
+    if (!force_sw)
+        pc.sw_why = sw_query ? "samples query without driver queries" : !vs->hw ? "vertex shader in software"
+                                                                          : "fragment shader in software";
     // software programs of shaders the driver compiled are created when a draw first needs them
     ShaderObj* const objs[2] = {vs, fs};
     for (ShaderObj* s : objs)
@@ -408,13 +494,18 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         // a client built against other IR definitions: report it once, never interpret its modules
         uint32_t ver = shader::kWireVersion;
         if (nbytes >= 8) __builtin_memcpy(&ver, wire + 4, 4); // native-endian header (magic, version)
-        if (ver != shader::kWireVersion && !g_wire_noticed) g_wire_noticed = true, g_pipe_notice = err;
+        if (ver != shader::kWireVersion && !g_wire_noticed) {
+            g_wire_noticed = true;
+            if (err) app(begin_notice(), err), end_notice();
+        }
         shader_free(dev, obj);
         return abi::kErrInval;
     }
     if (hw_mode(dev)) {
+        reason_clear(dev);
         obj.hw = dev->pipe_shader_create ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
-        if (!obj.hw && sw_fallback(dev)) obj.sw = g_sw_backend.shader_create(*obj.ir);
+        if (!obj.hw && sw_fallback(dev) && (obj.sw = g_sw_backend.shader_create(*obj.ir)))
+            dev->pipe_shader_create ? sw_used_driver(dev, kOpShader) : sw_used(dev, kOpShader, "no driver shaders");
         if (!obj.hw && !obj.sw) return shader_free(dev, obj), abi::kErrNotImpl;
     } else if (g_sw_backend.shader_create) {
         obj.sw = g_sw_backend.shader_create(*obj.ir);
@@ -646,11 +737,13 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         ds.samples > 1 || ss.samples > 1 || !rect_in(dr, ds) || !rect_in(sr, ss) || filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
         return abi::kErrInval;
     const SwMem sm(dev);
+    reason_clear(dev);
     if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter), false, false))
-        return 0;
+        return driver_ok(dev, kOpBlit), 0;
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
         return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
+    if (hw_mode(dev)) dev->pipe_blit ? sw_used_driver(dev, kOpBlit) : sw_used(dev, kOpBlit, "no driver blits");
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
     return g_sw_backend.blit(sm.base, sm.extent, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter))
                ? 0
@@ -734,14 +827,21 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     if ((ds.samples > 1 || ss.samples > 1) && (!pipe::unscaled(b) || (ds.samples > 1 && ss.samples > 1 && ds.samples != ss.samples)))
         return abi::kErrInval;
     const SwMem sm(dev);
-    if (hw_mode(dev) && dev->pipe_blit_region && dev->pipe_blit_region(dev, ds, ss, b)) return 0;
+    reason_clear(dev);
+    if (hw_mode(dev) && dev->pipe_blit_region && dev->pipe_blit_region(dev, ds, ss, b)) return driver_ok(dev, kOpBlit), 0;
     // Drivers copy the texels of one depth format as a whole
     const uint32_t aspects = abi::kPipeBlitDepth | (pipe::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
     const bool texels = ds.samples == 1 && ss.samples == 1 && (!zs || (ds.fmt == ss.fmt && (b.mask & aspects) == aspects));
-    if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return 0;
+    if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return driver_ok(dev, kOpBlit), 0;
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
         return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit_region) return abi::kErrNotImpl;
+    if (hw_mode(dev)) {
+        if (!dev->pipe_blit) sw_used(dev, kOpBlit, "no driver blits");
+        else if (!texels) sw_used(dev, kOpBlit, "depth/stencil aspects of a blit");
+        else if (dev->pipe_reason) sw_used_driver(dev, kOpBlit);
+        else sw_used(dev, kOpBlit, "blit region clip or mirror"); // driver_region_blit itself declined
+    }
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
     return g_sw_backend.blit_region(sm.base, sm.extent, ds, ss, b) ? 0 : abi::kErrInval;
 }
@@ -753,14 +853,21 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
     const SwMem sm(dev);
     // state the driver cannot execute runs in software for this draw only
-    if (!pc.sw_draw && ((pc.tex_views && !dev->pipe_tex_views) ||
-                        (dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)))) {
+    reason_clear(dev);
+    const bool views = pc.tex_views && !dev->pipe_tex_views;
+    if (!pc.sw_draw && (views || (dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)))) {
         if (!sw_fallback(dev) || !sw_linear(pc.st)) return abi::kErrNotImpl;
         if (const int32_t r = resolve(dev, pc, pid, true, d.indexed, true)) return r;
+        views ? sw_used(dev, kOpDraw, "texture views without driver support") : sw_used_driver(dev, kOpDraw);
+    } else if (pc.sw_draw && hw_mode(dev)) {
+        sw_used(dev, kOpDraw, pc.sw_why ? pc.sw_why : "shader in software");
     }
     query_for_draw(dev, pc);
     if (!pc.sw_draw) {
-        return dev->pipe_draw && dev->pipe_draw(dev, pc.st, d) ? (++g_pipe_hw_draws, pc.st.dirty = 0, 0) : abi::kErrInval;
+        reason_clear(dev);
+        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, d))
+            return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
+        return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
     if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(pc.st))) return abi::kErrNotImpl;
     ++g_pipe_sw_draws;
@@ -1135,9 +1242,11 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (const int32_t r = resolve(dev, pc, pid, false)) return r;
         const SwMem sm(dev);
         // targets the driver cannot clear are cleared in software when its layouts are linear
-        if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return 0;
+        reason_clear(dev);
+        if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
         if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
             return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
+        if (hw_mode(dev)) dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");
         if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
         if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() &&
             st.color[0].width == dev->width && st.color[0].height == dev->height) {

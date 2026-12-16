@@ -162,7 +162,6 @@ struct GemBo {
 
 constexpr uint64_t kPoolMinBytes = 256u * 1024u; // first mapping of system memory for BOs without VRAM
 constexpr uint64_t kMaxBoBytes = 256u * 1024u * 1024u;
-uint64_t g_slab_bytes = 0; // mapped so far
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
 constinit gpu::RangeHeap g_slab_heap;
 bool g_vram_heap_ready = false;
@@ -1337,25 +1336,19 @@ void gpusrv::vram_free(uint64_t off, uint64_t bytes) { g_vram_heap.release(off, 
 
 namespace {
 
-// The pool doubles when it is full; a small address space gets smaller steps.
+// The pool grows by committed mappings: a BO the free memory cannot back fails here (GL_OUT_OF_MEMORY) instead of
+// a demand fault killing gpu-srv later. Steps stay small so free memory is not tied up ahead of use.
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
     va = g_slab_heap.alloc(bytes);
     if (va) return true;
-    uint64_t step = g_slab_bytes < kPoolMinBytes ? kPoolMinBytes : g_slab_bytes < kMaxBoBytes ? g_slab_bytes : kMaxBoBytes;
-    for (;; step /= 2) {
-        if (step < bytes) step = bytes;
-        uint64_t sva = 0;
-        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(step),
-                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 202);
-        mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
-        if (usr::ring_call(ring, mp) == 0 && sva) {
-            g_slab_heap.release(sva, step);
-            g_slab_bytes += step;
-            va = g_slab_heap.alloc(bytes);
-            return va != 0;
-        }
-        if (step == bytes) return false;
-    }
+    const uint64_t step = bytes < kPoolMinBytes ? kPoolMinBytes : bytes;
+    uint64_t sva = 0;
+    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(step), abi::kProtRead | abi::kProtWrite, 202);
+    mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
+    if (usr::ring_call(ring, mp) != 0 || !sva) return false;
+    g_slab_heap.release(sva, step);
+    va = g_slab_heap.alloc(bytes);
+    return va != 0;
 }
 
 // Typed pipe texture: validates dimensions and computes the size in the driver's layout.
@@ -1674,7 +1667,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
         }
         resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len);
-        if (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
+        while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
         if (resp.status == 0) {
             ++g_drm_fence_seq;
             resp.fence_seq = g_drm_fence_seq;
@@ -1992,6 +1985,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
                     app_s(" bo_sys_kib="), app_u(sys >> 10);
                     app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
+                    gpusrv::pipe_sw_stats(out);
                     app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
                 } else {
                     app_s("NO-FB");

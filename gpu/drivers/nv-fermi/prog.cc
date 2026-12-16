@@ -10,19 +10,20 @@ namespace fb::nvf {
 
 Program* program_create(Device& d, const gpu::shader::Module& ir) {
     Accel& a = *d.accel;
-    if (ir.stage != gpu::shader::Stage::kVertex && ir.stage != gpu::shader::Stage::kFragment) return nullptr;
+    if (ir.stage != gpu::shader::Stage::kVertex && ir.stage != gpu::shader::Stage::kFragment)
+        return nv::no(d, "shader stage", nv::ev(ir.stage)), nullptr;
     Sm20Options o;
     o.max_local_bytes = kTlsThreadBytes;
     o.color0_broadcast = ir.color0_all;
     Sm20Program sp;
     const char* err = nullptr;
-    if (!sm20_compile(ir, o, sp, &err)) return nullptr;
+    if (!sm20_compile(ir, o, sp, &err)) return nv::no(d, err ? err : "SM20 compile"), nullptr;
     const uint64_t bytes = sp.code.size() * 4ull;
     // SP_START_ID must be 0x40 aligned; RangeHeap rounds sizes to 256 bytes.
     const uint64_t off = a.code_heap.alloc(bytes, 0x100);
-    if (!off) return nullptr;
+    if (!off) return nv::no(d, "code heap full"), nullptr;
     Program* p = gpu::make<Program>();
-    if (!p) return a.code_heap.release(off, bytes), nullptr;
+    if (!p) return nv::no(d, "out of memory"), a.code_heap.release(off, bytes), nullptr;
     p->stage = ir.stage == gpu::shader::Stage::kVertex ? 0 : 1;
     p->off = off, p->bytes = bytes, p->gprs = static_cast<uint8_t>(sp.gprs), p->local_bytes = sp.local_bytes;
     p->cbuf_mask = sp.cbuf_mask >> 1, p->tex_mask = sp.tex_mask, p->input_mask = sp.attr_mask;
@@ -31,7 +32,7 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     // in stream order; pipe_draw issues the code MEM_BARRIER.
     {
         Pb pb(d, 2);
-        if (!pb.ok()) return program_destroy(d, p), nullptr;
+        if (!pb.ok()) return nv::no(d, "push buffer"), program_destroy(d, p), nullptr;
         pb.imm(k3d, 0x0110, 0);
     }
     m2mf_push(d, a.code.vram + off, sp.code.data(), static_cast<uint32_t>(bytes));
