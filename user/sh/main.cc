@@ -3719,6 +3719,35 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
     usr::free(ctl_info);
 }
 
+// Prints what USB devices have sent so far, one line per read of the event queue.
+[[gnu::noinline]] void print_hid_events(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
+    static constexpr const char* kTypes[] = {" sync", " key", " rel", " btn", " abs"};
+    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+    for (uint32_t reads = 0; fd >= 0 && reads < 64u; ++reads) {
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 6u * sizeof(abi::InputEvent), 0, 88);
+        rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        const int32_t n = ring_call_retry(ring, rd);
+        if (n < static_cast<int32_t>(sizeof(abi::InputEvent))) break;
+        char out[256];
+        size_t pos = usr::append_str(out, 0, "[sh] hid_events ");
+        pos = usr::append_str(out, pos, path);
+        const auto* ev = reinterpret_cast<const abi::InputEvent*>(shm_buf + 2560);
+        for (size_t i = 0; i < static_cast<size_t>(n) / sizeof(*ev); ++i) {
+            pos = usr::append_str(out, pos, ev[i].type < 5u ? kTypes[ev[i].type] : " ?");
+            pos = usr::append_uint(out, pos, ev[i].code);
+            pos = usr::append_str(out, pos, ev[i].value < 0 ? "=-" : "=");
+            pos = usr::append_uint(out, pos, static_cast<uint32_t>(ev[i].value < 0 ? -ev[i].value : ev[i].value));
+            if (ev[i].ascii > ' ' && ev[i].ascii < 127) out[pos++] = '\'', out[pos++] = static_cast<char>(ev[i].ascii);
+        }
+        out[pos++] = '\n';
+        out[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, out);
+    }
+    if (fd >= 0) usr::close(ring, fd);
+}
+
 [[gnu::noinline]] void run_hidtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
     if (sfd >= 0) {
@@ -3754,6 +3783,12 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
                 }
                 drv_name[di] = '\0';
             }
+        }
+        const size_t nl = usr::cstr_len(drv_name);
+        if (nl > 4 && starts_with(drv_name + nl - 4, "-usb")) {
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500, 87));
+            print_hid_events(ring, cons_fd, shm_id, shm_buf, "/dev/kbd");
+            print_hid_events(ring, cons_fd, shm_id, shm_buf, "/dev/mouse");
         }
 
         // Inject Shift+A (Set-1: 0x2A make LShift, 0x1E make 'a', 0x9E break 'a', 0xAA break LShift).

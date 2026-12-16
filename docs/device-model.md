@@ -41,10 +41,21 @@ There is no USB service. A service that wants a USB device opens a PCI host cont
 
 | Device | Service | Controllers |
 |--------|---------|-------------|
-| HID keyboard, mouse | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
+| HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
 | Mass storage | `blk-srv` | UHCI, OHCI, EHCI, xHCI |
 | Audio | `snd-srv` | UHCI, OHCI |
 | Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | EHCI, xHCI |
+
+`hid-srv` serves every HID interface of every device on its controller. `hid/core/hid_report.cc` parses the report descriptor and `hid/core/hid_input.cc` turns reports into events; neither depends on USB. A device without a usable descriptor runs in the boot protocol, described by a built-in descriptor.
+
+| Reports | Events |
+|---------|--------|
+| Keyboard, keypad, consumer and system control keys | `/dev/kbd`: Set-1 scancodes, Linux key codes for keys without one |
+| Mouse: buttons, motion, wheel, tilt | `/dev/mouse`: `kBtn`, `kRel` |
+| Tablet, touch screen, pen | `/dev/mouse`: `kAbs` on a scale of 0..65535; the first finger or the tip is the left button, the barrel switch the right one |
+| Touchpad | works as a mouse, the mode it starts in; gestures are not implemented |
+
+`scripts/test-hid-report.cc` tests the parser on the host and takes a file with further descriptors. `scripts/usb-hid-device.cc` emulates a composite input device for QEMU.
 
 For Ethernet, enumeration reads every configuration of a device and selects the best network function: NCM before ECM before RNDIS. A function that fails to start leaves the choice to the next kind. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM.
 

@@ -39,22 +39,19 @@ struct alignas(16) UhciQh {
 };
 static_assert(sizeof(UhciQh) == 16);
 
-constexpr size_t kUhciMaxTds = 40;
+constexpr size_t kUhciMaxCtrl = 4096;
+constexpr size_t kUhciMaxTds = kUhciMaxCtrl / 8 + 2; // one per packet, setup and status
 
-// 2 contiguous 4 KiB pages (8 KiB total): Page 0 = 1024-entry Frame List, Page 1 = QH + TDs + buffers
 struct UhciDmaMem {
-    uint32_t frame_list[1024];     // Page 0: 0x0000..0x0FFF (4 KiB aligned)
-    UhciQh   qh;                   // Page 1: 0x1000..0x100F
-    UhciTd   tds[kUhciMaxTds];     // 0x1010..0x128F (40 * 16 = 640 B)
-    UhciTd   intr_td;              // 0x1290..0x129F
-    uint8_t  pad[96];              // 0x12A0..0x12FF
-    uint8_t  setup_buf[8];         // 0x1300..0x1307
-    uint8_t  pad2[56];             // 0x1308..0x133F
-    uint8_t  data_buf[512];        // 0x1340..0x153F
-    uint8_t  intr_buf[64];         // 0x1540..0x157F
-    uint8_t  isoc_buf[512];        // 0x1580..0x177F
+    uint32_t frame_list[1024];     // 4 KiB aligned
+    UhciQh   qh;
+    UhciTd   intr_td;
+    uint8_t  setup_buf[8];
+    uint8_t  intr_buf[64];
+    uint8_t  isoc_buf[512];
+    UhciTd   tds[kUhciMaxTds];
+    uint8_t  data_buf[kUhciMaxCtrl];
 };
-static_assert(sizeof(UhciDmaMem) <= 8192);
 
 struct UhciDev {
     UsbHcd      base;
@@ -189,24 +186,35 @@ int32_t uhci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     d->dma->qh.elem = dma_off(d, &d->dma->tds[0]);
     usb_mb();
 
+    auto status = [&](size_t i) { return *reinterpret_cast<volatile uint32_t*>(&d->dma->tds[i].ctrl_sts); };
     bool ok = false;
     uint16_t prev_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
-    uint32_t frames = 0;
+    uint32_t frames = 0, got = 0;
+    const uint32_t max_frames = 50u + len / max_pkt;
+    size_t i = 0;
     for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        const uint32_t qel = *reinterpret_cast<volatile uint32_t*>(&d->dma->qh.elem);
-        const uint32_t lcs = *reinterpret_cast<volatile uint32_t*>(&d->dma->tds[last_idx].ctrl_sts);
-        if ((lcs & (1u << 23)) == 0u) {
-            ok = ((lcs & 0x00760000u) == 0u);
-            break;
-        }
-        if ((qel & 1u) != 0u) {
-            ok = ((lcs & (1u << 23)) == 0u && (lcs & 0x00760000u) == 0u);
-            break;
+        const uint32_t cs = status(i);
+        if ((cs & (1u << 23)) == 0u) {
+            if ((cs & 0x00760000u) != 0u) break;
+            if (i == last_idx) {
+                ok = true;
+                break;
+            }
+            const uint32_t bytes = (cs + 1u) & 0x7FFu, asked = ((d->dma->tds[i].token >> 21) + 1u) & 0x7FFu;
+            if (i) got += bytes;
+            if (bytes < asked) { // the queue stops at a short packet: go on with the status stage
+                i = last_idx;
+                d->dma->qh.elem = dma_off(d, &d->dma->tds[i]);
+                usb_mb();
+            } else {
+                ++i;
+            }
+            continue;
         }
         const uint16_t cur_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
         if (cur_fr != prev_fr) {
             prev_fr = cur_fr;
-            if (++frames >= 50u) break;
+            if (++frames >= max_frames) break;
         }
     }
 
@@ -214,11 +222,8 @@ int32_t uhci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     usb_mb();
 
     if (!ok) return -1;
-    if (dir_in && data && len > 0u) {
-        auto* dst = static_cast<uint8_t*>(data);
-        for (uint16_t i = 0; i < len; ++i) dst[i] = d->dma->data_buf[i];
-    }
-    return static_cast<int32_t>(len);
+    if (dir_in && data) __builtin_memcpy(data, d->dma->data_buf, got);
+    return static_cast<int32_t>(got);
 }
 
 int32_t uhci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
@@ -374,9 +379,9 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.ring = &ring;
     d.io_base = static_cast<uint16_t>(abi::pci_bar_port(pinfo, 4) & 0xFFFEu);
 
-    // Allocate 8 KiB contiguous <4 GiB DMA memory (Page 0 = Frame List, Page 1 = QH/TDs/buffers)
+    // Contiguous DMA memory below 4 GiB for the frame list, QH, TDs and buffers
     uint64_t pa = 0;
-    const uintptr_t va = usb_dma_alloc(ring, 8192u, &pa, d.base.dma_limit);
+    const uintptr_t va = usb_dma_alloc(ring, sizeof(UhciDmaMem), &pa, d.base.dma_limit);
     if (!va) {
         usr::free(&d);
         return nullptr;
@@ -409,6 +414,7 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     outw(static_cast<uint16_t>(d.io_base + kUhciCmd),    0x00C1u); // MAXP=64 | CF | RS
 
     d.base.name         = "uhci-usb";
+    d.base.max_ctrl     = kUhciMaxCtrl;
     d.base.num_ports    = 2u;
     d.base.port_connected = uhci_port_connected;
     d.base.port_reset   = uhci_port_reset;
