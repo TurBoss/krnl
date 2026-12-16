@@ -40,12 +40,12 @@ inline constexpr InstLayout kInstG84 = {0x5400, 0x0000, 0x0020, 0x0200, 0x4400};
 inline constexpr uint32_t kInstSize = 0x10000;
 inline constexpr uint32_t kRamhtOff = 0x6000, kRamhtSize = 0x1000, kRamhtBits = 9;
 inline constexpr uint32_t kObjPush = 0x7000, kObjVm = 0x7020, kObj2d = 0x7040; // 16-byte aligned objects
-inline constexpr uint32_t kObjM2mf = 0x7060, kObj3d = 0x7080, kObjNotify = 0x70a0;
+inline constexpr uint32_t kObjM2mf = 0x7060, kObj3d = 0x7080, kObjNotify = 0x70a0, kObjCp = 0x70c0;
 
 // Object handles in the channel RAMHT.
 inline constexpr uint32_t kHandleVm = 0xbeef0000; // NV_DMA_IN_MEMORY over the whole channel VM
 inline constexpr uint32_t kHandle2d = 0xbeef502d;
-inline constexpr uint32_t kHandleM2mf = 0xbeef5039, kHandle3d = 0xbeef5097;
+inline constexpr uint32_t kHandleM2mf = 0xbeef5039, kHandle3d = 0xbeef5097, kHandleCp = 0xbeef50c0;
 inline constexpr uint32_t kHandleNotify = 0xbeef0301; // NV_DMA_IN_MEMORY over the channel's notifier page
 
 // Further channel VM views of all VRAM with block-linear storage types (g80_vm.xml), not bank swizzled so they
@@ -200,6 +200,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 bool gr_init(Device& d);
 void gr_tlb_flush(Device& d);
 void gr_poll_errors(Device& d);
+uint32_t gr_take_error(Device& d, bool fail);
 [[nodiscard]] bool gr_idle(Device& d);
 // nv50_grctx_init/fill (grctx.cc, port of nouveau ctxnv50.c): context program and default context values.
 bool grctx_generate(Device& d, uint32_t* prog, uint32_t prog_max, uint32_t& prog_len, uint32_t& ctx_bytes);
@@ -212,6 +213,8 @@ void accel_lost(Device& d);
 
 // accel3d.cc: 3D (class cls_3d) and M2MF (0x5039); false leaves the device 2D only.
 bool accel3d_init(Device& d);
+// compute.cc: COMPUTE class of a chipset and its channel state
+uint16_t cp_class(uint32_t chipset);
 void accel3d_hook(Device& d);
 void accel3d_lost(Device& d);
 void accel3d_hook_scanout(Device& d); // after nv::disp_hook: flips wait for resolved, finished rendering

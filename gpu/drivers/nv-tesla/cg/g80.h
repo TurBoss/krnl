@@ -165,6 +165,29 @@ constexpr Insn shl_a(uint8_t areg, uint8_t a, uint32_t cnt) { // $a(areg) = $r(a
 }
 constexpr Insn nop() { return W(0xf0000001, 0xe0000000); }
 
+// --- compute (G84+, Mesa emitLOAD / emitSTORE / emitATOM / emitBAR, checked with envydis -O cp) ---
+constexpr Insn ld_s(uint8_t d, uint32_t off, uint8_t areg) { // b32 at s[$a + off], off bytes, 4 aligned
+    return field(normal(0x10000000 | (off >> 2 & 0x3fffu) << 9 | (areg & 3u) << 26, 0x4400c000u | (areg & 4u)), kPosD, d);
+}
+constexpr Insn ld_s_u16(uint8_t d, uint32_t off) { // u16 at s[off] zero extended, off 2 aligned
+    return field(normal(0x10000000 | (off >> 1 & 0x3fffu) << 9, 0x44004000u), kPosD, d);
+}
+constexpr Insn st_s(uint32_t off, uint8_t src, uint8_t areg) {
+    return field(normal(0x00000000 | (off >> 2 & 0x3fffu) << 9 | (areg & 3u) << 26, 0xe4200000u | (areg & 4u)), kPosC, src);
+}
+constexpr Insn ld_g(uint8_t d, uint8_t slot, uint8_t a) { // b32 at g[slot][$r(a)] bytes
+    return regs(normal(0xd0000000 | (slot & 0xfu) << 16, 0x80000000u | 6u << 21), d, a);
+}
+constexpr Insn st_g(uint8_t slot, uint8_t a, uint8_t src) { // the value is in the D field
+    return regs(normal(0xd0000000 | (slot & 0xfu) << 16, 0xa0000000u | 6u << 21), src, a);
+}
+enum AtomSub : uint8_t { kAtomAdd = 0, kAtomExch = 1, kAtomCas = 2, kAtomMax = 6, kAtomMin = 7, kAtomAnd = 0xa, kAtomOr = 0xb, kAtomXor = 0xc };
+// d = old g[slot][$r(a)]; operand in B; cas compares with B and stores C
+constexpr Insn atom_g(uint8_t d, uint8_t slot, uint8_t a, uint8_t b, AtomSub op, bool sgn, uint8_t c = 0) {
+    return field(field(regs(normal(0xd0000000 | (slot & 0xfu) << 23, 0xe0c00000u | uint32_t{op} << 2 | (sgn ? 1u << 21 : 0)), d, a), kPosB, b), kPosC, c);
+}
+constexpr Insn bar_sync() { return W(0x86000003, 0x00004000); } // barrier 0, all threads of the block
+
 // --- fragment ---
 enum Interp : uint32_t { kLinear = 0, kPerspective = 2, kFlat = 4 };
 constexpr Insn interp(uint8_t d, uint32_t addr, Interp m, bool centroid, uint8_t w = 0) { // addr <= 0x1fc or 0x3fc
