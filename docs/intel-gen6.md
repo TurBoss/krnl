@@ -22,6 +22,17 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   so GPU accesses outside of all allocations do no harm. Before entries change, the engines are stopped and reset
   (`engines_stop()`), as an earlier instance of the driver may have left them running. Equal ring pointers do not mean
   idle: shaders may still run. An idle engine keeps state, too.
+- The bus master bit does not stop the engines of Sandy Bridge (the Ivy Bridge PRM, volume 1 part 6, says that it only
+  enables MSI there). Measured on the MacBook Air: a batch writes a counter to system memory, the CPU reads it every
+  millisecond, and the kernel clears the bit for 100 ms by an unbind, `PCICMD` 0x407 to 0x403.
+
+  | Engine | Samples with the bit clear | Memory changed | `ACTHD` moved | Steps per ms, bit set and clear | Whole run, bit left set and cleared |
+  |---|---|---|---|---|---|
+  | blitter, fills of 1024x256 | 101 | 100 of 100 | 100 of 100 | 14.6, 14.6 | 275 ms, 275 ms |
+  | render, `PIPE_CONTROL` writes | 101 | 100 of 100 | 100 of 100 | 4820, 4820 | 333 ms, 333 ms |
+
+  The render engine also finished two requests in that time and started the next ones, so it goes on fetching commands.
+  Memory of a driver that was killed is therefore safe only after the next one has reset the engines.
 - What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
   before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
   to the firmware framebuffer, as it may show a surface of an earlier instance.
