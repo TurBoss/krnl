@@ -320,7 +320,7 @@ for pat in \
     '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
     'state=ESTABLISHED wire_tcp=1 tx=14( |\))' \
     '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
-    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${e1k_out}"; then
@@ -410,7 +410,7 @@ for pat in \
     '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
     '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
     '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
-    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
     '\[sh\] blk_drv OK \(drv=ahci-drv pid=[0-9]+ caps=0x2 mbr=0x55aa\)' \
     '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
     '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
@@ -585,7 +585,7 @@ for pat in \
     'inet 10\.0\.3\.15/24 dhcp' \
     'inet 10\.0\.4\.15/24 dhcp' \
     '\[sh\] ext2_rw OK' \
-    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${multi_out}"; then

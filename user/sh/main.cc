@@ -3838,30 +3838,38 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
-// The network server gives up its second interface if that is an e1000, for the isolated driver.
-// Takes the second interface or disk out of its service, if `status` shows that `driver` runs it.
-bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* status, const char* driver,
-                   const char* ctl, const char* cmd) {
-    const int32_t fd = usr::p9_open(ring, status, abi::kOpenRead);
+// True if the first KiB of a service's file contains `text`.
+bool file_has(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text) {
+    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
     if (fd < 0) return false;
-    char* text = shm_buf + 2560;
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 256, 0, 88);
+    char* got = shm_buf + 2560;
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 1024, 0, 88);
     rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
     rd.aux[0] = shm_id;
     rd.offset = 2560;
     const int32_t n = ring_call_retry(ring, rd);
     usr::close(ring, fd);
-    const int32_t len = static_cast<int32_t>(usr::cstr_len(driver));
-    bool found = false;
-    for (int32_t i = 0; i + len <= n && !found; ++i) found = starts_with(text + i, driver);
-    const int32_t cfd = found ? usr::p9_open(ring, ctl, abi::kOpenWrite) : -1;
-    if (cfd < 0) return false;
-    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), reinterpret_cast<uintptr_t>(cmd),
+    const int32_t len = static_cast<int32_t>(usr::cstr_len(text));
+    for (int32_t i = 0; i + len <= n; ++i) if (starts_with(got + i, text)) return true;
+    return false;
+}
+
+bool write_ctl(abi::IoRing& ring, const char* ctl, const char* cmd) {
+    const int32_t fd = usr::p9_open(ring, ctl, abi::kOpenWrite);
+    if (fd < 0) return false;
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(cmd),
                                 static_cast<uint32_t>(usr::cstr_len(cmd)), 0, 88);
     wr.flags = abi::kSqeFlagWaitReply;
     const int32_t w = ring_call_retry(ring, wr);
-    usr::close(ring, cfd);
+    usr::close(ring, fd);
     return w > 0;
+}
+
+// The network server gives up its second interface if that is an e1000, for the isolated driver.
+// Takes the second interface or disk out of its service, if `status` shows that `driver` runs it.
+bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* status, const char* driver,
+                   const char* ctl, const char* cmd) {
+    return file_has(ring, shm_id, shm_buf, status, driver) && write_ctl(ring, ctl, cmd);
 }
 
 [[gnu::noinline]] void run_pcitest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
@@ -4190,15 +4198,23 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
             tx_ok = (wn == 60);
         }
 
+        // net-srv uses the isolated driver like any other card.
+        bool net_ok = write_ctl(ring, "/net/ctl", "scan") && file_has(ring, shm_id, shm_buf, "/net/eth1/status", "driver ether-ipc ");
+        for (uint32_t t = 0; net_ok && !file_has(ring, shm_id, shm_buf, "/net/eth1/status", "dhcp bound "); ++t) {
+            if (t == 60) net_ok = false;
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 50, 87));
+        }
+
         char eout[128];
         size_t ep = 0;
-        ep = usr::append_str(eout, ep, (epid > 0 && mac_ok && caps_ok && tx_ok)
+        ep = usr::append_str(eout, ep, (epid > 0 && mac_ok && caps_ok && tx_ok && net_ok)
                                            ? "[sh] ether_drv OK (drv=e1000-drv pid="
                                            : "[sh] ether_drv FAIL (drv=e1000-drv pid=");
         ep = usr::append_uint(eout, ep, epid > 0 ? static_cast<uint32_t>(epid) : 0u);
         ep = usr::append_str(eout, ep, caps_ok ? " caps=0x2 mac=" : " caps=ERR mac=");
         ep = usr::append_str(eout, ep, mac_ok ? mac_str : "none");
-        ep = usr::append_str(eout, ep, tx_ok ? " tx=OK)\n" : " tx=FAIL)\n");
+        ep = usr::append_str(eout, ep, tx_ok ? " tx=OK" : " tx=FAIL");
+        ep = usr::append_str(eout, ep, net_ok ? " net=OK)\n" : " net=FAIL)\n");
         eout[ep] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, eout);
     }
