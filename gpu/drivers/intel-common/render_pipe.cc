@@ -94,6 +94,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
+    if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
@@ -492,7 +493,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
         s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
     }
-    s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
+    s.ds = st.ds, s.rs = st.rs, s.views = st.views;
+    for (uint32_t i = 0; i < s.views; ++i) s.view[i] = P::view(st, i);
     if (!setup_stage(d, st, 0, *s.vs, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {
         const P::VertexBuffer& v = st.vb[i];

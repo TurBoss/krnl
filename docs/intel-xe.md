@@ -558,6 +558,14 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
     from a table in immediates, the same that `3DSTATE_SAMPLE_PATTERN` programs.
   - A written `Sem::kSampleMask` is a GRF of words between source 0 alpha and the colours of every render target write
     (`oMaskPresenttoRenderTarget`).
+- **Viewport arrays** (`kPipeFeat2MultiViewport`, Vulkan `multiViewport`; Gfx12 only so far): `kPipeSetViewports` sets up to
+  16 viewports and scissors, `DrawSetup::view`. SF_CLIP_VIEWPORT, CC_VIEWPORT (depth range) and SCISSOR_RECT are arrays of
+  `views` elements; a view without scissor gets the whole range while another one has one.
+  - `Sem::kViewport` is dword 2 of the VUE header, beside the layer in dword 1; vertex shaders may write both without a
+    geometry shader (`kPipeFeat2VertexLayer`, `VK_EXT_shader_viewport_index_layer`). Fragment shaders read it from bits 30:27
+    of g1.1.
+  - `MaximumVPIndex` is the last view, the hardware takes index 0 for anything above it. It is 0 without a shader that writes
+    the index.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array

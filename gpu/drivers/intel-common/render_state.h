@@ -398,6 +398,7 @@ bool stream_decls(const P::StreamOut& so, const eu::Program& vs, gpu::Vec<SO_DEC
         int32_t slot = vue_slot(vs, {d.sem, d.index});
         if (d.sem == S::Sem::kPosition) slot = 1;
         if (d.sem == S::Sem::kLayer) slot = vs.layer ? 0 : -1, first = 1; // header dword
+        if (d.sem == S::Sem::kViewport) slot = vs.viewport ? 0 : -1, first = 2;
         if (d.sem == S::Sem::kPointSize) slot = vs.point_size ? 0 : -1, first = 3;
         e.HoleFlag = slot < 0, e.RegisterIndex = slot < 0 ? 0 : static_cast<uint32_t>(slot);
         e.ComponentMask = ((1u << d.count) - 1) << (slot < 0 ? 0 : first);
@@ -455,8 +456,7 @@ bool sbe_attributes(const DrawSetup& s, const eu::Program& vs, const eu::Program
 }
 
 // Viewport transform and guardband of SF_CLIP_VIEWPORT, half: pixels from its centre to the edges
-template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& s, float half = 16384.0f) {
-    const P::Viewport& v = s.vp;
+template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& s, const P::Viewport& v, float half = 16384.0f) {
     const bool halfz = s.rs.flags & abi::kPipeRsClipHalfZ;
     SF_CLIP_VIEWPORT vp;
     vp.ViewportMatrixElementm00 = v.w * 0.5f, vp.ViewportMatrixElementm11 = v.h * 0.5f;
@@ -480,8 +480,8 @@ template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& 
 }
 
 // viewport: also cut at the viewport, as the guardband is larger and the extents test only exists since Gen8
-template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const DrawSetup& s, bool viewport = false) {
-    uint64_t x0 = 0, y0 = 0, x1 = 0x10000, y1 = 0x10000; // x1, y1 exclusive
+template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const P::View& s, bool viewport = false) {
+    uint64_t x0 = 0, y0 = 0, x1 = 0x10000, y1 = 0x10000; // x1, y1 exclusive; the whole range without both
     if (s.scissor_en) {
         x0 = s.scissor.x, y0 = s.scissor.y;
         x1 = minu(x1, x0 + s.scissor.w), y1 = minu(y1, y0 + s.scissor.h);
@@ -499,7 +499,7 @@ template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const DrawSetup& s, bool
     SCISSOR_RECT sc;
     if (x0 >= x1 || y0 >= y1) {
         sc.ScissorRectangleXMin = sc.ScissorRectangleYMin = 1; // empty (iris)
-    } else if (s.scissor_en || viewport) {
+    } else {
         sc.ScissorRectangleXMin = static_cast<uint32_t>(x0), sc.ScissorRectangleXMax = static_cast<uint32_t>(x1 - 1);
         sc.ScissorRectangleYMin = static_cast<uint32_t>(y0), sc.ScissorRectangleYMax = static_cast<uint32_t>(y1 - 1);
     }

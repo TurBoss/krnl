@@ -38,14 +38,15 @@ uint32_t f2u(float f) {
 bool sem_ok(Stage st, bool out, Sem s) {
     if (st == Stage::kCompute) return !out && s >= Sem::kLocalId && s <= Sem::kLocalIndex;
     if (st == Stage::kVertex && !out) return s == Sem::kGeneric || s == Sem::kVertexId || s == Sem::kInstanceId;
-    if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || s == (out ? Sem::kLayer : Sem::kInvocationId))) return true;
+    if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || (!out && s == Sem::kInvocationId))) return true;
+    if (out && st != Stage::kFragment && (s == Sem::kLayer || s == Sem::kViewport)) return true;
     if (st == Stage::kVertex || st == Stage::kGeometry)
         return s == Sem::kGeneric || s == Sem::kPosition || s == Sem::kColor || s == Sem::kBackColor ||
                s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPointSize || s == Sem::kClipDist;
     if (!out)
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
                s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer ||
-               s == Sem::kSampleId || s == Sem::kSamplePos || s == Sem::kSampleMask;
+               s == Sem::kSampleId || s == Sem::kSamplePos || s == Sem::kSampleMask || s == Sem::kViewport;
     return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1 || s == Sem::kSampleMask;
 }
 
@@ -53,7 +54,7 @@ bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
     if (v.size() > kMaxIo) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kSampleMask || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kViewport || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)

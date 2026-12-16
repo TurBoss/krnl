@@ -280,8 +280,8 @@ struct Exec {
     Pipeline* pipe = nullptr;
     bool pipe_dirty = true, vp_dirty = true, sc_dirty = true, rs_dirty = true, ds_dirty = true, bc_dirty = true;
     bool vb_dirty = true, ib_dirty = true, push_dirty = true, desc_dirty = true;
-    VkViewport vp{};
-    VkRect2D sc{};
+    VkViewport vp[abi::kPipeMaxViewports]{};
+    VkRect2D sc[abi::kPipeMaxViewports]{};
     float line_width = 1.0f, bias[3] = {}, blend_const[4] = {};
     uint32_t stencil[3][2] = {{0xff, 0xff}, {0xff, 0xff}, {0, 0}};
     CVb vb[16]{};
@@ -557,8 +557,10 @@ struct Exec {
         const uint32_t sm[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSamples, 4), p.sample_mask, p.sample_flags,
                                 __builtin_bit_cast(uint32_t, p.min_shading)};
         emit(sm);
-        if (!is_dyn(VK_DYNAMIC_STATE_VIEWPORT)) vp = p.viewport;
-        if (!is_dyn(VK_DYNAMIC_STATE_SCISSOR)) sc = p.scissor;
+        for (uint32_t i = 0; i < p.viewports; ++i) {
+            if (!is_dyn(VK_DYNAMIC_STATE_VIEWPORT)) vp[i] = p.viewport[i];
+            if (!is_dyn(VK_DYNAMIC_STATE_SCISSOR)) sc[i] = p.scissor[i];
+        }
         if (!is_dyn(VK_DYNAMIC_STATE_LINE_WIDTH)) line_width = p.rs.lineWidth;
         if (!is_dyn(VK_DYNAMIC_STATE_DEPTH_BIAS))
             bias[0] = p.rs.depthBiasConstantFactor, bias[1] = p.rs.depthBiasClamp, bias[2] = p.rs.depthBiasSlopeFactor;
@@ -608,14 +610,30 @@ struct Exec {
     }
 
     void emit_viewport_scissor() {
+        if (pipe->viewports > 1) {
+            if (!vp_dirty && !sc_dirty) return;
+            uint32_t w[2 + abi::kPipeMaxViewports * abi::kPipeViewportWords], *o = w + 2;
+            const uint32_t n = pipe->viewports;
+            w[0] = abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetViewports, static_cast<uint16_t>(2 + n * abi::kPipeViewportWords)), w[1] = n;
+            for (uint32_t i = 0; i < n; ++i) {
+                const float f[6] = {vp[i].x, vp[i].y, vp[i].width, vp[i].height, vp[i].minDepth, vp[i].maxDepth};
+                for (float x : f) *o++ = f32_bits(x);
+                const VkOffset2D at = sc[i].offset;
+                *o++ = 1, *o++ = static_cast<uint32_t>(at.x < 0 ? 0 : at.x), *o++ = static_cast<uint32_t>(at.y < 0 ? 0 : at.y);
+                *o++ = sc[i].extent.width, *o++ = sc[i].extent.height;
+            }
+            cs_words(d, w, static_cast<size_t>(o - w));
+            vp_dirty = sc_dirty = false;
+            return;
+        }
         if (vp_dirty) {
-            const uint32_t v[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetViewport, 7), f32_bits(vp.x), f32_bits(vp.y),
-                                   f32_bits(vp.width), f32_bits(vp.height), f32_bits(vp.minDepth), f32_bits(vp.maxDepth)};
+            const uint32_t v[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetViewport, 7), f32_bits(vp[0].x), f32_bits(vp[0].y),
+                                   f32_bits(vp[0].width), f32_bits(vp[0].height), f32_bits(vp[0].minDepth), f32_bits(vp[0].maxDepth)};
             emit(v);
             vp_dirty = false;
         }
         if (sc_dirty) {
-            scissor_rect(sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height);
+            scissor_rect(sc[0].offset.x, sc[0].offset.y, sc[0].extent.width, sc[0].extent.height);
             sc_dirty = false;
         }
     }
@@ -1264,8 +1282,16 @@ void Exec::op(const Hdr& h, const void* a) {
             }
             break;
         }
-        case Op::kViewport: vp = static_cast<const CViewport*>(a)->vp, vp_dirty = true; break;
-        case Op::kScissor: sc = static_cast<const CScissor*>(a)->sc, sc_dirty = true; break;
+        case Op::kViewport: {
+            const auto& c = *static_cast<const CViewport*>(a);
+            if (c.index < abi::kPipeMaxViewports) vp[c.index] = c.vp, vp_dirty = true;
+            break;
+        }
+        case Op::kScissor: {
+            const auto& c = *static_cast<const CScissor*>(a);
+            if (c.index < abi::kPipeMaxViewports) sc[c.index] = c.sc, sc_dirty = true;
+            break;
+        }
         case Op::kLineWidth: line_width = static_cast<const CFloat*>(a)->v[0], rs_dirty = true; break;
         case Op::kDepthBias:
             for (int i = 0; i < 3; ++i) bias[i] = static_cast<const CFloat*>(a)->v[i];

@@ -296,7 +296,7 @@ void emit_depth(Batch& b, const DrawSetup& s) {
 }
 
 void emit_viewports(Batch& b, const DrawSetup& s) {
-    const P::Viewport& v = s.vp;
+    const P::Viewport& v = s.view[0].vp;
     const bool clamp = s.rs.flags & abi::kPipeRsDepthClamp;
     CC_VIEWPORT cc;
     cc.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f, cc.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
@@ -304,10 +304,10 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
     cp.CCViewportPointer = b.state_of(cc, 32);
     put_cmd(b, cp);
     T3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP sp;
-    sp.SFClipViewportPointer = b.state_of(sf_viewport<SF_CLIP_VIEWPORT>(s), 64);
+    sp.SFClipViewportPointer = b.state_of(sf_viewport<SF_CLIP_VIEWPORT>(s, v), 64);
     put_cmd(b, sp);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
-    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s, true), 64);
+    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s.view[0], true), 64);
     put_cmd(b, scp);
 }
 

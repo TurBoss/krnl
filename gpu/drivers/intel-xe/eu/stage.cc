@@ -363,7 +363,7 @@ const char* Isel::prologue() {
             fragcoord = true;
             continue;
         }
-        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer) continue;
+        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) continue;
         if (io.sem == S::Sem::kSampleId || io.sem == S::Sem::kSamplePos || io.sem == S::Sem::kSampleMask) {
             sample_input = true;
             p.pos_offset |= io.sem == S::Sem::kSamplePos, p.sample_mask_in |= io.sem == S::Sem::kSampleMask;
@@ -459,11 +459,12 @@ const char* Isel::prologue() {
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = f;
             continue;
         }
-        if (io.sem == S::Sem::kLayer) { // render target array index in bits 26:16
+        if (io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) { // array index in bits 26:16, viewport index in 30:27
             if (!used[i]) continue;
+            const bool layer = io.sem == S::Sem::kLayer;
             const Opnd l = vtmp(Type::kUD);
-            emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(16, Type::kUD));
-            emit(Op::kAnd, l, l, imm(0x7ff, Type::kUD));
+            emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(layer ? 16 : 27, Type::kUD));
+            emit(Op::kAnd, l, l, imm(layer ? 0x7ff : 0xf, Type::kUD));
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
             continue;
         }
@@ -970,6 +971,7 @@ void Isel::plan_vue() {
         if (io.sem == S::Sem::kPosition) pos = i;
         else if (io.sem == S::Sem::kPointSize) point_out = i;
         else if (io.sem == S::Sem::kLayer) layer_out = i;
+        else if (io.sem == S::Sem::kViewport) view_out = i;
         else if (io.sem == S::Sem::kClipDist && io.index < 2) clip[io.index] = i;
     }
     slot.push(kNoV), slot.push(pos);
@@ -992,7 +994,8 @@ void Isel::plan_vue() {
     for (uint32_t i : order) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kClipDist && io.index >= 2) return fail("clip distance index beyond 7");
-        if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist || io.sem == S::Sem::kLayer)
+        if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist || io.sem == S::Sem::kLayer ||
+            io.sem == S::Sem::kViewport)
             continue;
         if (io.sem == S::Sem::kBackColor && find(S::Sem::kColor, io.index) != kNoV) continue;
         slot.push(i);
@@ -1001,13 +1004,13 @@ void Isel::plan_vue() {
         const uint32_t back = io.sem == S::Sem::kColor ? find(S::Sem::kBackColor, io.index) : kNoV;
         if (back != kNoV) slot.push(back), p.vue.push({S::Sem::kBackColor, io.index});
     }
-    p.point_size = point_out != kNoV, p.layer = layer_out != kNoV;
+    p.point_size = point_out != kNoV, p.layer = layer_out != kNoV, p.viewport = view_out != kNoV;
     p.vue_slots = static_cast<uint32_t>(slot.size());
     if (slot.failed() || p.vue.failed()) fail("out of memory");
 }
 
 Opnd Isel::vue_comp(uint32_t slot, uint32_t comp) {
-    const uint32_t from = slot ? vue_out[slot] : comp == 3 ? point_out : comp == 1 ? layer_out : kNoV;
+    const uint32_t from = slot ? vue_out[slot] : comp == 3 ? point_out : comp == 2 ? view_out : comp == 1 ? layer_out : kNoV;
     return from == kNoV ? imm(0, Type::kUD) : vreg(out_v(from, slot ? comp : 0), Type::kUD);
 }
 

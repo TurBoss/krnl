@@ -146,6 +146,8 @@ struct SpirvOptions {
     bool tex_offsets = false; // the driver takes constant texel offsets in Inst::offset (else coordinate shifts)
     bool dual_source = false; // outputs with Index 1 at Location 0 (Vulkan dualSrcBlend)
     bool sample_shading = false; // SampleId, SamplePosition, SampleMask, Sample inputs and interpolateAt*()
+    bool multi_viewport = false; // ViewportIndex of geometry and fragment shaders
+    bool vertex_layer = false;   // Layer and ViewportIndex of vertex shaders (SPV_EXT_shader_viewport_index_layer)
     bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
     // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);
     // 0: through constant buffers

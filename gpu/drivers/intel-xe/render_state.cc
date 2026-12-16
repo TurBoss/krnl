@@ -498,24 +498,28 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         }
     }
 
-    // viewport, depth range, scissor
-    const P::Viewport& v = s.vp;
+    // viewports and depth ranges
     const bool halfz = s.rs.flags & abi::kPipeRsClipHalfZ, clamp = s.rs.flags & abi::kPipeRsDepthClamp;
-    auto vp = sf_viewport<SF_CLIP_VIEWPORT>(s);
-    {
+    auto sf_clip = [&](uint32_t i) {
+        const P::Viewport& v = s.view[i].vp;
+        auto vp = sf_viewport<SF_CLIP_VIEWPORT>(s, v);
         const float fw = static_cast<float>(s.fb_width), fh = static_cast<float>(s.fb_height);
         const float vx0 = minf(v.x, v.x + v.w), vx1 = maxf(v.x, v.x + v.w);
         const float vy0 = minf(v.y, v.y + v.h), vy1 = maxf(v.y, v.y + v.h);
         vp.XMinViewPort = clampf(vx0, 0, fw - 1), vp.XMaxViewPort = clampf(vx1, 0, fw) - 1;
         vp.YMinViewPort = clampf(vy0, 0, fh - 1), vp.YMaxViewPort = clampf(vy1, 0, fh) - 1;
-    }
+        return vp;
+    };
     T3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP vpp;
-    vpp.SFClipViewportPointer = b.state_of(vp, 64);
-    CC_VIEWPORT ccv;
-    ccv.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f;
-    ccv.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
+    vpp.SFClipViewportPointer = b.states_of(s.views, 64, sf_clip);
     T3DSTATE_VIEWPORT_STATE_POINTERS_CC ccp;
-    ccp.CCViewportPointer = b.state_of(ccv, 32);
+    ccp.CCViewportPointer = b.states_of(s.views, 32, [&](uint32_t i) {
+        const P::Viewport& v = s.view[i].vp;
+        CC_VIEWPORT ccv;
+        ccv.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f;
+        ccv.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
+        return ccv;
+    });
     put_cmd(b, ccp);
     put_cmd(b, vpp);
 
@@ -704,6 +708,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         c.UserClipDistanceClipTestEnableBitmask = clip_mask, c.ForceUserClipDistanceClipTestEnableBitmask = true;
         c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
         c.ForceZeroRTAIndexEnable = s.layers == 1 || !last.layer;
+        c.MaximumVPIndex = last.viewport ? s.views - 1 : 0; // indices above it read as 0
         if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
         c.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0;
         c.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
@@ -720,7 +725,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         rr.GlobalDepthOffsetEnablePoint = s.rs.flags & abi::kPipeRsOffsetPoint;
         rr.GlobalDepthOffsetConstant = s.rs.offset_units * 2.0f, rr.GlobalDepthOffsetScale = s.rs.offset_factor;
         rr.GlobalDepthOffsetClamp = s.rs.offset_clamp;
-        rr.ScissorRectangleEnable = s.scissor_en;
+        for (uint32_t i = 0; i < s.views; ++i) rr.ScissorRectangleEnable |= s.view[i].scissor_en;
         rr.ViewportZNearClipTestEnable = rr.ViewportZFarClipTestEnable = !clamp;
         const bool smooth = (s.rs.flags & abi::kPipeRsLineSmooth) && !multisample;
         rr.AntialiasingEnable = smooth, rr.DXMultisampleRasterizationEnable = multisample;
@@ -840,7 +845,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     }
     {
         T3DSTATE_SCISSOR_STATE_POINTERS scp;
-        scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s), 64); // Wa_1409725701
+        scp.ScissorRectPointer = b.states_of(s.views, 64, [&](uint32_t i) { return scissor_rect<SCISSOR_RECT>(s.view[i]); }); // Wa_1409725701
         put_cmd(b, scp);
     }
 

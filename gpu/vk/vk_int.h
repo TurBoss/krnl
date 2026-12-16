@@ -213,8 +213,9 @@ struct Pipeline {
     float min_shading = 0;
     Vec<VkVertexInputBindingDescription> bindings;
     Vec<VkVertexInputAttributeDescription> attribs;
-    VkViewport viewport{};
-    VkRect2D scissor{};
+    VkViewport viewport[abi::kPipeMaxViewports]{};
+    VkRect2D scissor[abi::kPipeMaxViewports]{};
+    uint32_t viewports = 1;
     VkPipelineRasterizationStateCreateInfo rs{};
     VkPipelineDepthStencilStateCreateInfo ds{};
     VkPipelineColorBlendStateCreateInfo cb{};

@@ -259,6 +259,13 @@ struct Rect {
     uint32_t x = 0, y = 0, w = 0, h = 0;
 };
 
+// Viewport and scissor of one viewport index
+struct View {
+    Viewport vp;
+    bool scissor_en = false;
+    Rect scissor;
+};
+
 // glBlitFramebuffer in surface coordinates: [x0, x1) x [y0, y1) edges, a reversed pair mirrors that axis.
 // Destination pixels inside clip (within the destination surface) whose nearest source texel lies outside
 // the source surface are not written. Depth and stencil copy the selected aspects with nearest filtering.
@@ -331,9 +338,11 @@ struct State {
     Surface color[kMaxTargets];
     uint32_t ncolor = 0;
     Surface zs;
-    Viewport vp;
+    Viewport vp; // viewport index 0
     bool scissor_en = false;
     Rect scissor;
+    uint32_t views = 1; // viewport indices in use, those from 1 on in more_views
+    View more_views[abi::kPipeMaxViewports - 1];
     Blend blend[kMaxTargets];
     float blend_color[4] = {};
     DepthStencil ds;
@@ -373,6 +382,8 @@ struct Dispatch {
     uint32_t groups[3] = {1, 1, 1};
     Mem indirect;
 };
+
+inline View view(const State& st, uint32_t i) { return i ? st.more_views[i - 1] : View{st.vp, st.scissor_en, st.scissor}; }
 
 // Samples per pixel of the bound targets
 inline uint32_t target_samples(const State& st) {

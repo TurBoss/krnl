@@ -618,6 +618,8 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.tex_offsets = device->phys->inst->conn.pipe.features & abi::kPipeFeatTexOffset;
     opt.dual_source = device->phys->inst->conn.pipe.features & abi::kPipeFeatDualSrc;
     opt.sample_shading = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2SampleShading;
+    opt.multi_viewport = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2MultiViewport;
+    opt.vertex_layer = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2VertexLayer;
     opt.layered_inputs = device->phys->inst->conn.pipe.features & abi::kPipeFeatGeometry;
     const uint32_t gsb = device->phys->inst->conn.pipe.max_gfx_storage_bufs;
     opt.gfx_storage_buffers = static_cast<uint8_t>(gsb < 32 ? gsb : 32);
@@ -703,9 +705,14 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
     p->rs.pNext = nullptr;
     p->discard = p->rs.rasterizerDiscardEnable;
     if (!p->discard) {
-        if (ci.pViewportState) {
-            if (ci.pViewportState->pViewports) p->viewport = ci.pViewportState->pViewports[0];
-            if (ci.pViewportState->pScissors) p->scissor = ci.pViewportState->pScissors[0];
+        if (const VkPipelineViewportStateCreateInfo* v = ci.pViewportState) {
+            p->viewports = v->viewportCount ? v->viewportCount : 1;
+            if (p->viewports > (device->features.multiViewport ? abi::kPipeMaxViewports : 1u))
+                return pipeline_free(device, p, a), VK_ERROR_INITIALIZATION_FAILED;
+            for (uint32_t i = 0; i < v->viewportCount; ++i) {
+                if (v->pViewports) p->viewport[i] = v->pViewports[i];
+                if (v->pScissors) p->scissor[i] = v->pScissors[i];
+            }
         }
         if (const VkPipelineMultisampleStateCreateInfo* ms = ci.pMultisampleState) {
             p->samples = static_cast<uint32_t>(ms->rasterizationSamples);

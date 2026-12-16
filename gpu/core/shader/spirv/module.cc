@@ -39,6 +39,7 @@ bool str_prefix(const In& in, uint32_t at, const char* s) {
 constexpr const char* kExtensions[] = {
     "SPV_KHR_storage_buffer_storage_class", "SPV_GOOGLE_decorate_string", "SPV_GOOGLE_hlsl_functionality1",
     "SPV_GOOGLE_user_type", "SPV_KHR_non_semantic_info", "SPV_KHR_terminate_invocation",
+    "SPV_EXT_shader_viewport_index_layer",
 };
 
 constexpr uint32_t kCaps[] = {
@@ -46,7 +47,7 @@ constexpr uint32_t kCaps[] = {
     CapSampledCubeArray, CapImageQuery, CapDerivativeControl, CapUniformBufferArrayDynamicIndexing,
     CapSampledImageArrayDynamicIndexing, CapStorageImageExtendedFormats, CapStorageImageReadWithoutFormat,
     CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer, CapGeometry, CapGeometryPointSize,
-    CapSampleRateShading, CapInterpolationFunction,
+    CapSampleRateShading, CapInterpolationFunction, CapMultiViewport, CapShaderViewportIndexLayerEXT,
 };
 
 void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
@@ -239,6 +240,8 @@ bool Front::pass_a() {
                 return fail("cube map arrays not supported by the device", in[1]);
             if (!opt_.sample_shading && (in[1] == CapSampleRateShading || in[1] == CapInterpolationFunction))
                 return fail("sample shading not supported by the device", in[1]);
+            if ((!opt_.multi_viewport && in[1] == CapMultiViewport) || (!opt_.vertex_layer && in[1] == CapShaderViewportIndexLayerEXT))
+                return fail("viewport indices not supported by the device", in[1]);
             break;
         }
         case OpExtension: {
@@ -1049,6 +1052,10 @@ bool Front::map_input(Var& v) {
             case BiPointCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPointCoord; break;
             case BiPrimitiveId: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPrimitiveId; break;
             case BiLayer: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kLayer; break;
+            case BiViewportIndex:
+                if (!fs || !opt_.multi_viewport) return fail("bad input built-in", l.builtin);
+                sem = Sem::kViewport;
+                break;
             case BiSampleId: case BiSamplePosition: case BiSampleMask:
                 if (!fs || !opt_.sample_shading) return fail("unsupported input built-in", l.builtin);
                 if (l.builtin == BiSampleMask && l.belem) { // at most 32 samples
@@ -1112,9 +1119,11 @@ bool Front::map_outputs() {
                     if (l.belem + 1 > clip) clip = l.belem + 1;
                     break;
                 case BiCullDistance: continue; // ignored: no cull distance support
-                case BiLayer: case BiPrimitiveId:
-                    if (m_.stage != Stage::kGeometry) return fail("bad output built-in", l.builtin);
-                    sem = l.builtin == BiLayer ? Sem::kLayer : Sem::kPrimitiveId, n = 1;
+                case BiLayer: case BiPrimitiveId: case BiViewportIndex:
+                    if (m_.stage != Stage::kGeometry && (fs || !opt_.vertex_layer || l.builtin == BiPrimitiveId))
+                        return fail("bad output built-in", l.builtin);
+                    if (l.builtin == BiViewportIndex && !opt_.multi_viewport) return fail("unsupported output built-in", l.builtin);
+                    sem = l.builtin == BiLayer ? Sem::kLayer : l.builtin == BiViewportIndex ? Sem::kViewport : Sem::kPrimitiveId, n = 1;
                     break;
                 case BiSampleMask:
                     if (!fs || !opt_.sample_shading) return fail("unsupported output built-in", l.builtin);

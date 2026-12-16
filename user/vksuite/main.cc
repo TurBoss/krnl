@@ -57,6 +57,7 @@ struct Ctx {
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceFeatures features{};
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, ds_fmt = VK_FORMAT_UNDEFINED;
+    bool viewport_layer = false; // VK_EXT_shader_viewport_index_layer
 };
 Ctx C;
 
@@ -241,6 +242,10 @@ struct PipeDesc {
     uint32_t samples = 1, sample_mask = ~0u;
     bool alpha_to_coverage = false, alpha_to_one = false;
     bool sample_shading = false;
+    const VkViewport* viewports = nullptr; // with a scissor for each, else one over the target
+    const VkRect2D* scissors = nullptr;
+    uint32_t nviewports = 1;
+    bool dynamic_viewports = false;
     VkFormat color_fmt = VK_FORMAT_R32G32B32A32_SFLOAT; // vertex format of the colour attribute (location 1)
 };
 
@@ -264,7 +269,8 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     const VkViewport vp{0, 0, W, H, 0, 1};
     const VkRect2D sc{{0, 0}, {W, H}};
     VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    vps.viewportCount = 1, vps.pViewports = &vp, vps.scissorCount = 1, vps.pScissors = &sc;
+    vps.viewportCount = vps.scissorCount = d.nviewports;
+    vps.pViewports = d.viewports ? d.viewports : &vp, vps.pScissors = d.scissors ? d.scissors : &sc;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
@@ -286,7 +292,8 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     cb.attachmentCount = d.targets, cb.pAttachments = cba;
     VkDynamicState dyn[8];
     uint32_t ndyn = 0;
-    dyn[ndyn++] = VK_DYNAMIC_STATE_SCISSOR;
+    if (!d.scissors || d.dynamic_viewports) dyn[ndyn++] = VK_DYNAMIC_STATE_SCISSOR;
+    if (d.dynamic_viewports) dyn[ndyn++] = VK_DYNAMIC_STATE_VIEWPORT;
     if (d.dynamic_stencil_ref) {
         dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
         dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK;
@@ -3251,9 +3258,112 @@ void test_gs_layers() {
     for (Img& i : rt) free_image(i);
 }
 
+// Sixteen viewports of 8 x 8 pixels; the odd ones have a scissor of half the width
+struct Views {
+    VkViewport vp[16];
+    VkRect2D sc[16];
+};
+
+void make_views(Views& v, bool mirrored) {
+    for (uint32_t i = 0; i < 16; ++i) {
+        const uint32_t at = mirrored ? 15 - i : i, x = at % 4 * 8, y = at / 4 * 8;
+        v.vp[i] = {static_cast<float>(x), static_cast<float>(y), 8, 8, static_cast<float>(i) / 16.0f, static_cast<float>(i + 1) / 16.0f};
+        v.sc[i] = {{0, 0}, {W, H}};
+        if (i & 1) v.sc[i] = {{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {4, 8}};
+    }
+}
+
+void check_views(const Rgba* px, bool mirrored, uint32_t layer) {
+    for (uint32_t i = 0; i < 16; ++i) {
+        const uint32_t at = mirrored ? 15 - i : i, x = at % 4 * 8, y = at / 4 * 8;
+        const uint8_t l = static_cast<uint8_t>(layer * 50), id = static_cast<uint8_t>(i * 10);
+        const uint8_t z = static_cast<uint8_t>((static_cast<float>(i) + 0.5f) / 16.0f * 255.0f + 0.5f);
+        const uint32_t col[4] = {0, 3, 4, 7};
+        for (uint32_t c : col) {
+            const uint8_t a = static_cast<uint8_t>((static_cast<float>(c) + 0.5f) / 8.0f * 255.0f + 0.5f);
+            const bool cut = (i & 1) && c >= 4;
+            expect_px(px, W, x + c, y + (c & 1 ? 7 : 0), cut ? Rgba{0, 0, 0, 255} : Rgba{id, z, l, a});
+        }
+    }
+}
+
+// A triangle larger than all viewports, which clip it, in the viewport of each geometry shader invocation
+void test_viewports() {
+    g_test = "multi-viewport";
+    check(C.props.limits.maxViewports >= 16, "maxViewports >= 16");
+    GsDraw g = make_gs_draw();
+    VkShaderModule m[3] = {MODULE(kSpv_viewport_vert), MODULE(kSpv_viewport_geom), MODULE(kSpv_viewport_frag)};
+    VkPipelineLayout layout = empty_layout();
+    const float pos[6] = {-3, -3, 5, -3, -3, 5};
+    memcpy(G.vb.map, pos, sizeof(pos));
+    for (uint32_t dynamic = 0; dynamic < 2; ++dynamic) {
+        Views v;
+        make_views(v, dynamic);
+        PipeDesc pd;
+        pd.vs = m[0], pd.gs = m[1], pd.fs = m[2], pd.layout = layout, pd.rp = g.rp, pd.color_input = false;
+        pd.viewports = v.vp, pd.scissors = v.sc, pd.nviewports = 16, pd.dynamic_viewports = dynamic;
+        VkPipeline p = make_pipeline(pd);
+        gs_begin(g, p);
+        if (dynamic) { // in pieces, out of order
+            vkCmdSetViewport(C.cmd, 7, 9, v.vp + 7), vkCmdSetViewport(C.cmd, 0, 7, v.vp);
+            vkCmdSetScissor(C.cmd, 3, 13, v.sc + 3), vkCmdSetScissor(C.cmd, 0, 3, v.sc);
+        }
+        vkCmdDraw(C.cmd, 3, 1, 0, 0);
+        Rgba px[W * H];
+        gs_end(g, px);
+        check_views(px, dynamic, 0);
+        vkDestroyPipeline(C.dev, p, nullptr);
+    }
+    for (VkShaderModule x : m) vkDestroyShaderModule(C.dev, x, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    free_gs_draw(g);
+}
+
+// VK_EXT_shader_viewport_index_layer: the vertex shader selects the viewport and the layer
+void test_viewport_layer() {
+    g_test = "viewport-index-layer";
+    constexpr uint32_t kLayers = 3;
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_TILING_OPTIMAL,
+                        0, 1, kLayers);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1, kLayers);
+    VkShaderModule m[2] = {MODULE(kSpv_viewport_layer_vert), MODULE(kSpv_viewport_frag)};
+    VkPipelineLayout layout = empty_layout();
+    Views v;
+    make_views(v, true);
+    PipeDesc pd;
+    pd.vs = m[0], pd.fs = m[1], pd.layout = layout, pd.rp = rp, pd.color_input = false;
+    pd.viewports = v.vp, pd.scissors = v.sc, pd.nviewports = 16;
+    VkPipeline p = make_pipeline(pd);
+    const float pos[6] = {-3, -3, 5, -3, -3, 5};
+    memcpy(G.vb.map, pos, sizeof(pos));
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    vkCmdDraw(C.cmd, 3, 16 * kLayers, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    for (uint32_t l = 0; l < kLayers; ++l) {
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px, l);
+        check_views(px, true, l);
+    }
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    for (VkShaderModule x : m) vkDestroyShaderModule(C.dev, x, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
 void test_geometry() {
     test_gs_limits();
+    if (!C.features.multiViewport) printf("[vksuite] no multiple viewports\n");
+    else if (C.viewport_layer) test_viewport_layer();
     if (!C.features.geometryShader) return;
+    if (C.features.multiViewport) test_viewports();
     test_gs_quads();
     test_gs_prims();
     test_gs_rows();
@@ -4235,6 +4345,7 @@ bool init() {
     want.alphaToOne = C.features.alphaToOne;
     want.sampleRateShading = C.features.sampleRateShading;
     want.dualSrcBlend = C.features.dualSrcBlend;
+    want.multiViewport = C.features.multiViewport;
     want.geometryShader = C.features.geometryShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
     want.shaderClipDistance = C.features.shaderClipDistance;
@@ -4242,6 +4353,15 @@ bool init() {
     want.shaderStorageImageExtendedFormats = C.features.shaderStorageImageExtendedFormats;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci, dci.pEnabledFeatures = &want;
+    uint32_t next = 0;
+    vkEnumerateDeviceExtensionProperties(C.phys, nullptr, &next, nullptr);
+    auto* exts = static_cast<VkExtensionProperties*>(calloc(next, sizeof(VkExtensionProperties)));
+    vkEnumerateDeviceExtensionProperties(C.phys, nullptr, &next, exts);
+    for (uint32_t i = 0; i < next; ++i)
+        C.viewport_layer |= !strcmp(exts[i].extensionName, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+    free(exts);
+    const char* const ext_names[] = {VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME};
+    dci.enabledExtensionCount = C.viewport_layer ? 1 : 0, dci.ppEnabledExtensionNames = ext_names;
     if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &C.dev), "vkCreateDevice")) return false;
     vkGetDeviceQueue(C.dev, 0, 0, &C.queue);
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};

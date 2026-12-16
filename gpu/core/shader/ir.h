@@ -176,12 +176,13 @@ bool has_tex_offset(const Inst& i);
     kGlobalId,   /* CS input: u32 group * size + local in .xyz */                                                      \
     kLocalIndex, /* CS input: u32 flattened local invocation in .x */                                                 \
     kPrimitiveId, /* GS / FS input, GS output: i32 in .x; a GS input of the primitive, not per vertex */               \
-    kLayer,      /* GS output / FS input: i32 in .x, layer of the render targets */                                    \
+    kLayer,      /* GS, VS output / FS input: i32 in .x, layer of the render targets */                                  \
     kColor1,     /* FS output: second source colour blended into render target 0 */                                    \
     kInvocationId, /* GS input: i32 in .x, 0 to gs_invocations - 1 */                                                  \
     kSampleId,   /* FS input: i32 in .x, sample this invocation shades */                                              \
     kSamplePos,  /* FS input: its position in the pixel in .xy, 0 to 1 along the axes of kFragCoord */                 \
-    kSampleMask  /* FS input: u32 in .x, covered samples this invocation shades; FS output: samples to keep */
+    kSampleMask, /* FS input: u32 in .x, covered samples this invocation shades; FS output: samples to keep */ \
+    kViewport    /* GS, VS output / FS input: i32 in .x, viewport index of the primitive */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective

@@ -79,7 +79,7 @@ private:
     Vec<Pulled> pulled;
     // VUE written: output index per slot, header fields
     Vec<uint32_t> vue_out;
-    uint32_t point_out = kNoV, layer_out = kNoV;
+    uint32_t point_out = kNoV, layer_out = kNoV, view_out = kNoV;
     // geometry shaders
     struct GsVertexIn { // an input vec4 of a vertex
         uint32_t input, vertex, rel;

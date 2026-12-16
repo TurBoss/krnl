@@ -568,6 +568,20 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     return st.gs_ir ? resolve_stage(dev, pc, pid, pipe::kStageGs, st.gs_ir) : 0;
 }
 
+// Built-in values that take a feature of the driver
+bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
+    bool view = false, vertex = false;
+    for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport;
+    for (const shader::Io& i : m.outputs) {
+        view |= i.sem == shader::Sem::kViewport;
+        vertex |= m.stage == shader::Stage::kVertex && (i.sem == shader::Sem::kViewport || i.sem == shader::Sem::kLayer);
+    }
+    if (!view && !vertex) return true;
+    abi::PipeCaps c;
+    pipe_caps(dev, c);
+    return (!view || c.features2 & abi::kPipeFeat2MultiViewport) && (!vertex || c.features2 & abi::kPipeFeat2VertexLayer);
+}
+
 int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t* wire, uint32_t nbytes) {
     if (!id) return abi::kErrInval;
     ShaderObj obj;
@@ -586,6 +600,7 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         shader_free(dev, obj);
         return abi::kErrInval;
     }
+    if (!sems_ok(dev, *obj.ir)) return shader_free(dev, obj), abi::kErrNotImpl;
     if (obj.ir->stage != shader::Stage::kCompute && !obj.ir->sbufs.empty()) {
         // graphics storage buffers: read only, below the slots of the caps
         abi::PipeCaps caps;
@@ -1250,6 +1265,18 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     auto arg = [&](uint32_t i) { return i < words ? abi::rd_le32(cmd + i * 4) : 0u; };
     auto argf = [&](uint32_t i) { return f32(arg(i)); };
     auto need = [&](uint32_t n) { return words >= n; };
+    auto viewport_at = [&](uint32_t i, pipe::Viewport& v) {
+        for (uint32_t k = 0; k < 6; ++k)
+            if (!finite(argf(i + k))) return false;
+        constexpr float kLim = 32768.0f;
+        v = {clampf(argf(i), -kLim, kLim), clampf(argf(i + 1), -kLim, kLim), clampf(argf(i + 2), -kLim, kLim),
+             clampf(argf(i + 3), -kLim, kLim), clampf(argf(i + 4), 0.0f, 1.0f), clampf(argf(i + 5), 0.0f, 1.0f)};
+        return true;
+    };
+    auto scissor_at = [&](uint32_t i, bool& on, pipe::Rect& r) {
+        auto lim = [&](uint32_t k) { return arg(k) < 16384 ? arg(k) : 16384u; };
+        on = arg(i) != 0, r = {lim(i + 1), lim(i + 2), lim(i + 3), lim(i + 4)};
+    };
     pipe::State& st = pc.st;
     const auto op = abi::gpu_cmd_op(abi::rd_le32(cmd));
     switch (op) {
@@ -1287,23 +1314,31 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         st.dirty |= pipe::kDirtyTargets;
         return resolve(dev, pc, pid, false);
     }
-    case GpuCmdOp::kPipeSetViewport: {
-        if (!need(7)) return abi::kErrInval;
-        for (uint32_t i = 1; i <= 6; ++i)
-            if (!finite(argf(i))) return abi::kErrInval;
-        constexpr float kLim = 32768.0f;
-        st.vp = {clampf(argf(1), -kLim, kLim), clampf(argf(2), -kLim, kLim), clampf(argf(3), -kLim, kLim),
-                 clampf(argf(4), -kLim, kLim), clampf(argf(5), 0.0f, 1.0f), clampf(argf(6), 0.0f, 1.0f)};
-        st.dirty |= pipe::kDirtyViewport;
+    case GpuCmdOp::kPipeSetViewport:
+        if (!need(7) || !viewport_at(1, st.vp)) return abi::kErrInval;
+        st.views = 1, st.dirty |= pipe::kDirtyViewport;
         return 0;
-    }
-    case GpuCmdOp::kPipeSetScissor: {
+    case GpuCmdOp::kPipeSetScissor:
         if (!need(6)) return abi::kErrInval;
-        constexpr uint32_t kLim = 16384;
-        st.scissor_en = arg(1) != 0;
-        st.scissor = {arg(2) < kLim ? arg(2) : kLim, arg(3) < kLim ? arg(3) : kLim, arg(4) < kLim ? arg(4) : kLim,
-                      arg(5) < kLim ? arg(5) : kLim};
-        st.dirty |= pipe::kDirtyViewport;
+        scissor_at(1, st.scissor_en, st.scissor);
+        st.views = 1, st.dirty |= pipe::kDirtyViewport;
+        return 0;
+    case GpuCmdOp::kPipeSetViewports: {
+        const uint32_t n = arg(1);
+        if (!n || n > abi::kPipeMaxViewports || !need(2 + n * abi::kPipeViewportWords)) return abi::kErrInval;
+        pipe::View v[abi::kPipeMaxViewports];
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!viewport_at(2 + i * abi::kPipeViewportWords, v[i].vp)) return abi::kErrInval;
+            scissor_at(8 + i * abi::kPipeViewportWords, v[i].scissor_en, v[i].scissor);
+        }
+        if (n > 1) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if (!(caps.features2 & abi::kPipeFeat2MultiViewport)) return abi::kErrNotImpl;
+        }
+        st.vp = v[0].vp, st.scissor_en = v[0].scissor_en, st.scissor = v[0].scissor;
+        for (uint32_t i = 1; i < n; ++i) st.more_views[i - 1] = v[i];
+        st.views = n, st.dirty |= pipe::kDirtyViewport;
         return 0;
     }
     case GpuCmdOp::kPipeSetBlend: {

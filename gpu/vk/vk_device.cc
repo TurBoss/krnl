@@ -76,6 +76,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.independentBlend = (f & abi::kPipeFeatIndepBlend) ? VK_TRUE : VK_FALSE;
     s.dualSrcBlend = (f & abi::kPipeFeatDualSrc) ? VK_TRUE : VK_FALSE;
     s.sampleRateShading = (p->inst->conn.pipe.features2 & abi::kPipeFeat2SampleShading) ? VK_TRUE : VK_FALSE;
+    s.multiViewport = (p->inst->conn.pipe.features2 & abi::kPipeFeat2MultiViewport) ? VK_TRUE : VK_FALSE;
     s.logicOp = VK_TRUE;
     s.multiDrawIndirect = VK_TRUE;
     s.drawIndirectFirstInstance = VK_TRUE;
@@ -94,6 +95,9 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     return s;
 }
+
+// VK_EXT_shader_viewport_index_layer
+bool vertex_layer(VkPhysicalDevice p) { return caps(p).features2 & abi::kPipeFeat2VertexLayer; }
 
 bool features_ok(const VkPhysicalDeviceFeatures& have, const VkPhysicalDeviceFeatures& want) {
     const auto* h = reinterpret_cast<const VkBool32*>(&have);
@@ -318,7 +322,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxDrawIndirectCount = 0xffffffffu;
     l.maxSamplerLodBias = 16.0f;
     l.maxSamplerAnisotropy = c.max_aniso >= 2 ? static_cast<float>(c.max_aniso) : 1.0f;
-    l.maxViewports = 1;
+    l.maxViewports = (c.features2 & abi::kPipeFeat2MultiViewport) ? abi::kPipeMaxViewports : 1;
     l.maxViewportDimensions[0] = l.maxViewportDimensions[1] = tex;
     l.viewportBoundsRange[0] = -32768.0f, l.viewportBoundsRange[1] = 32767.0f;
     l.minMemoryMapAlignment = 64;
@@ -393,11 +397,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(VkPhys
     *pCount = 0;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice, const char* pLayerName,
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char* pLayerName,
                                                                     uint32_t* pCount, VkExtensionProperties* pProps) {
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
-    const VkExtensionProperties e = ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION);
-    return fill_array(&e, 1, pCount, pProps);
+    const VkExtensionProperties e[2] = {
+        ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION),
+        ext(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_SPEC_VERSION)};
+    return fill_array(e, vertex_layer(physicalDevice) ? 2 : 1, pCount, pProps);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(VkPhysicalDevice, uint32_t* pCount, VkLayerProperties*) {
@@ -412,8 +418,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
     if (ci->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
     bool sc = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
-        if (str_eq(ci->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME)) sc = true;
-        else return VK_ERROR_EXTENSION_NOT_PRESENT;
+        const char* n = ci->ppEnabledExtensionNames[i];
+        if (str_eq(n, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) sc = true;
+        else if (!str_eq(n, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME) || !vertex_layer(physicalDevice))
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkPhysicalDeviceFeatures have = supported_features(physicalDevice);
     if (ci->pEnabledFeatures && !features_ok(have, *ci->pEnabledFeatures)) return VK_ERROR_FEATURE_NOT_PRESENT;

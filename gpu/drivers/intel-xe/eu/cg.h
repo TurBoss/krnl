@@ -25,7 +25,7 @@ struct Gen; // gen.h
 //    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
 //  - GS: compiled for the vertex shader's VUE (CgOptions::prev_vue), which it reads through the vertex handles; writes the
-//    same kind of VUE per vertex, with the layer in dword 1 of the header.
+//    same kind of VUE per vertex, with the layer and the viewport index in dwords 1 and 2 of the header.
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
@@ -159,6 +159,7 @@ struct Program {
     bool gs_fixed = false;        // the vertex count is known: not in the URB entry, where it never is on Gfx7.5
     bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch; otherwise DUAL_INSTANCE with invocations, SINGLE without
     bool gs_prim_id = false, layer = false; // reads the primitive id; writes the layer
+    bool viewport = false;                  // and the viewport index
     // FS
     gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
     uint32_t fs_first_slot = 0;   // VUE slot of the first attribute read in order, 0: the swizzles reach all
