@@ -1197,7 +1197,7 @@ void emit_textures(const ProgObj& p) {
         const uint32_t unit = p.units[i], k = sampler_tgt(su.target);
         if (unit == kPixImageUnit) continue;
         GlTexture* t = sampler_tex(g, unit, su.target);
-        if (t && !glsl_tex_base_ready(*t)) t = nullptr;
+        if (t && !glsl_tex_complete(*t)) t = nullptr;
         const bool mip = t && t->min_filter != GL_NEAREST && t->min_filter != GL_LINEAR;
         // Sampled level range: [base_level, max_level] within the defined chain (GL 2.1 section 3.8.10)
         const uint32_t base = t && t->base_level > 0 ? static_cast<uint32_t>(t->base_level) : 0u;
@@ -1776,7 +1776,7 @@ uint32_t ff_tex_target(GlContext& g, uint32_t unit) {
     const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt3D] ? kTgt3D
                      : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
     GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
-    return t && glsl_tex_base_ready(*t) ? k : kTgtCount;
+    return t && glsl_tex_complete(*t) ? k : kTgtCount;
 }
 
 // 0 off, 1 object linear, 2 eye linear, 3 sphere map, 4 normal map, 5 reflection map
@@ -2553,6 +2553,19 @@ bool glsl_tex_base_ready(GlTexture& t) {
     if (!tex_pipe_alloc(t, w, h, d)) return false;
     tex_images_adopt(t);
     return (t.pipe_defined >> b & 1u) != 0u;
+}
+
+bool glsl_tex_complete(GlTexture& t) {
+    if (!glsl_tex_base_ready(t)) return false;
+    if (t.min_filter == GL_NEAREST || t.min_filter == GL_LINEAR) return true;
+    const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
+    if (t.max_level < static_cast<int32_t>(base)) return false;
+    // q: the smaller of the chain's last level and GL_TEXTURE_MAX_LEVEL; defined levels match the base size
+    const uint32_t top = t.pipe_levels ? t.pipe_levels - 1u : 0u;
+    const uint32_t q = static_cast<int32_t>(top) < t.max_level ? top : static_cast<uint32_t>(t.max_level);
+    for (uint32_t l = base; l <= q; ++l)
+        if (l >= 32u || !(t.pipe_defined >> l & 1u)) return false;
+    return true;
 }
 
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,

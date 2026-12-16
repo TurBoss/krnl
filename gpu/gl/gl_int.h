@@ -635,7 +635,7 @@ inline void init_tex(GlTexture& t) {
     t.allocated = true;
     t.serial = ++ctx().tex_serial;
     t.wrap_s = t.wrap_t = t.wrap_r = GL_REPEAT;
-    t.min_filter = GL_NEAREST;
+    t.min_filter = GL_NEAREST_MIPMAP_LINEAR;
     t.mag_filter = GL_LINEAR;
     t.compare_mode = GL_NONE, t.compare_func = GL_LEQUAL, t.depth_mode = GL_LUMINANCE, t.base_fmt = GL_RGBA;
     t.min_lod = -1000.0f, t.max_lod = 1000.0f, t.priority = 1.0f;
@@ -990,6 +990,8 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
                const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer = 0, uint32_t src_layer = 0);
 void glsl_tex_gen_mips(GlTexture& t);
 bool glsl_tex_base_ready(GlTexture& t);
+// Texture completeness for sampling (GL 2.1 section 3.8.10): mipmap filters need levels base..q defined
+bool glsl_tex_complete(GlTexture& t);
 // Framebuffer objects (gl_fbo.cc)
 void fb_update();
 bool fb_draw_ok();
