@@ -320,6 +320,7 @@ struct Exec {
     Vec<VkClearValue> clears;
 
     Pipeline* pipe = nullptr;
+    bool empty_targets = false; // the subpass has no attachments: the pipeline's samples are sent with the targets
     bool pipe_dirty = true, vp_dirty = true, sc_dirty = true, rs_dirty = true, ds_dirty = true, bc_dirty = true;
     bool vb_dirty = true, ib_dirty = true, push_dirty = true, desc_dirty = true;
     VkViewport vp[abi::kPipeMaxViewports]{};
@@ -338,9 +339,11 @@ struct Exec {
 
     // --- render targets and clears ---
     // n layers of each view from layer_add on
-    void targets(uint32_t ncolor, const ImageView* const* color, const ImageView* zs, uint32_t layer_add = 0, uint32_t n = 1) {
+    // empty: samples of draws without attachments (0 = 1)
+    void targets(uint32_t ncolor, const ImageView* const* color, const ImageView* zs, uint32_t layer_add = 0, uint32_t n = 1,
+                 uint32_t empty = 0) {
         Vec<uint32_t> t;
-        t.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(5 + 4 * ncolor)));
+        t.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(5 + 4 * ncolor + (empty ? 1 : 0))));
         t.push(ncolor);
         t.push(zs ? zs->image->gem : abi::kPipeNone);
         t.push(zs ? zs->range.baseMipLevel : 0);
@@ -351,6 +354,7 @@ struct Exec {
             t.push(abi::pipe_layers(color[i]->range.baseArrayLayer + layer_add, n));
         }
         for (uint32_t i = 0; i < ncolor; ++i) t.push(view_fmt(*color[i]));
+        if (empty) t.push(empty);
         cs_words(d, t.data(), t.size());
     }
 
@@ -397,7 +401,9 @@ struct Exec {
             if (!v) break; // targets are dense: an unused location ends the list
             col.push(v);
         }
-        targets(static_cast<uint32_t>(col.size()), col.data(), att(sp.ds), 0, layer_step());
+        const ImageView* zs = att(sp.ds);
+        empty_targets = col.size() == 0 && !zs;
+        targets(static_cast<uint32_t>(col.size()), col.data(), zs, 0, layer_step(), empty_targets && pipe ? pipe->samples : 0);
     }
 
     // Framebuffer layers one kPipeSetTargets reaches: all with geometry shaders, which select them
@@ -599,6 +605,7 @@ struct Exec {
         const uint32_t sm[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSamples, 4), p.sample_mask, p.sample_flags,
                                 __builtin_bit_cast(uint32_t, p.min_shading)};
         emit(sm);
+        if (empty_targets && rp) targets(0, nullptr, nullptr, 0, layer_step(), p.samples); // rasterizationSamples rule
         for (uint32_t i = 0; i < p.viewports; ++i) {
             if (!is_dyn(VK_DYNAMIC_STATE_VIEWPORT)) vp[i] = p.viewport[i];
             if (!is_dyn(VK_DYNAMIC_STATE_SCISSOR)) sc[i] = p.scissor[i];
@@ -892,6 +899,7 @@ struct Exec {
                                ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
                 const abi::PipeTexTarget vt = view_target(type, v->image->samples);
                 h = v->image->gem, target = static_cast<uint32_t>(vt), fmt = view_fmt(*v);
+                if (v->range.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) fmt = static_cast<uint32_t>(abi::PipeFmt::kS8Uint);
                 swz = v->swz[0] | v->swz[1] << 8 | v->swz[2] << 16 | uint32_t{v->swz[3]} << 24;
                 base = v->range.baseMipLevel, maxl = base + v->range.levelCount - 1u;
                 if (vt != abi::PipeTexTarget::k3D) first = v->range.baseArrayLayer, layers = v->range.layerCount;
@@ -1493,7 +1501,7 @@ void Exec::op(const Hdr& h, const void* a) {
             break;
         case Op::kEndRenderPass:
             if (rp) end_subpass();
-            rp = nullptr, fb = nullptr;
+            rp = nullptr, fb = nullptr, empty_targets = false;
             break;
         case Op::kExecute:
         case Op::kWaitEvents: break; // handled by resume()

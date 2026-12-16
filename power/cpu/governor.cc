@@ -15,8 +15,10 @@ void LoadMeter::judge(uint32_t speed, uint32_t highest, uint8_t preference) {
     constexpr uint32_t kSaturated = 95;
     if (!total_) return;
     const uint64_t need = load() >= kSaturated ? highest : busy_ * speed * 100 / (total_ * target_load(preference));
-    before_ = need_;
-    need_ = need < highest ? static_cast<uint32_t>(need) : highest;
+    const uint64_t drop = highest * total_ / fall_us(preference);
+    const uint64_t held = need_ > drop ? need_ - drop : 0;
+    const uint64_t now = need > held ? need : held;
+    need_ = now < highest ? static_cast<uint32_t>(now) : highest;
 }
 
 } // namespace power

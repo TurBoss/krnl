@@ -262,7 +262,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Prefix-mounted Plan 9 block-allocated filesystem at /fs (op_flags = 1 -> prefix mount).
     const int32_t ep_fsroot = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kFsRoot),
-                                                                 sizeof(kFsRoot) - 1, 1, 107));
+                                                                 sizeof(kFsRoot) - 1, abi::kServePrefix | abi::kServeFiles, 107));
 
     // KPFS v6: Superblock at sector 64, 128-entry Inode Table at sectors 65..80 (8 inodes/sector),
     // 1920 Data/Indirect Sectors at sectors 81..2000 (1 MiB disk, direct + single-indirect up to 130 KiB/file).
@@ -303,7 +303,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     struct OpenFid {
         bool     used;
-        bool     append;
         bool     writable;
         uint32_t inode_idx;
     };
@@ -624,7 +623,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else if (root) {
                         reply_code = abi::kErrNoMem;
                         if (const int32_t fi = fids.free_slot(); fi >= 0) {
-                            fids[fi] = OpenFid{true, false, false, 0xFFFFFFFFu}; // /fs root directory listing
+                            fids[fi] = OpenFid{true, false, 0xFFFFFFFFu}; // /fs root directory listing
                             reply_code = fi + 1;
                         }
                     } else {
@@ -687,7 +686,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     flush_super();
                                 }
                                 fids[fi].used = true;
-                                fids[fi].append = (msg.file_offset & abi::kOpenAppend) != 0;
                                 fids[fi].writable = (msg.file_offset & (abi::kOpenWrite | abi::kOpenCreate | abi::kOpenAppend)) != 0;
                                 fids[fi].inode_idx = static_cast<uint32_t>(ino);
                                 reply_code = fi + 1;
@@ -731,9 +729,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
                     usr::IpcPathView pv(ring, msg);
-                    int32_t ino = pv.ok() ? find_inode(pv.data()) : -1;
-                    if (ino >= 0 && !(msg.file_offset & abi::kStatNoFollow)) ino = resolve_symlink(ino);
-                    if (ino < 0) {
+                    const bool by_path = msg.fid == 0;
+                    int32_t ino = by_path ? (pv.ok() ? find_inode(pv.data()) : -1)
+                                : fids.open(msg.fid) ? static_cast<int32_t>(fids[msg.fid - 1].inode_idx) : -1;
+                    if (by_path && ino >= 0 && !(msg.file_offset & abi::kStatNoFollow)) ino = resolve_symlink(ino);
+                    const bool is_root = by_path ? pv.ok() && (pv.len() == 0 || (pv.len() == 1 && pv.data()[0] == '.'))
+                                                 : fids.open(msg.fid) && ino < 0;
+                    if (is_root) {
+                        reply_code = 2 << 28;
+                    } else if (ino < 0) {
                         reply_code = abi::kErrNoEnt;
                     } else {
                         const uint32_t packed = (static_cast<uint32_t>(inodes[ino].kind & 0xFu) << 28) |
@@ -822,9 +826,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         if (true) {
                         constexpr size_t kMaxFileBytes = kMaxFileBlocks * 512;
-                        const size_t base_off = (fids[msg.fid - 1].append && msg.file_offset == 0)
-                                                    ? inodes[ino].size
-                                                    : msg.file_offset;
+                        const size_t base_off = (msg.reserved & abi::kIpcFlagAppend) ? inodes[ino].size : msg.file_offset;
                         if (base_off < kMaxFileBytes) {
                             if (base_off + wlen > kMaxFileBytes) wlen = kMaxFileBytes - base_off;
                             size_t written = 0;

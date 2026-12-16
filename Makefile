@@ -528,7 +528,7 @@ $(USER_DIR)/libdbg_symbols.o: user/libdbg/symbols.cc user/libdbg/symbols.h user/
 $(DBG_LIB): $(USER_DIR)/libdbg.o $(USER_DIR)/libdbg_symbols.o
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libc.o: user/libc/libc.cc user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -751,12 +751,12 @@ $(USER_DIR)/net-srv.elf: $(NET_SRV_OBJS) $(NET_DRV_OBJS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(NET_SRV_OBJS) $(NET_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/usr/usr.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hello.elf: user/hello/main.cc user/common/file_position.h user/common/ring_client.h include/usr/usr.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cc -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o $(USER_LIB)
 
-$(USER_DIR)/sh.elf: user/sh/main.cc user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h include/usr/usr.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/sh.elf: user/sh/main.cc user/common/pci_client.h user/common/file_position.h user/common/ring_client.h user/common/shm_map.h include/usr/usr.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cc -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o $(USER_LIB)
@@ -884,7 +884,7 @@ $(USER_DIR)/tasktest.elf: user/tasktest/main.cc user/common/stop.h user/common/r
 	$(CXX) $(USER_CXXFLAGS) -c user/tasktest/main.cc -o $(USER_DIR)/tasktest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)
 
-$(USER_DIR)/filetest.elf: user/filetest/main.cc $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)
@@ -914,7 +914,7 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nc.o $(LIBC_LIB)
 
-$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld $(USER_LD)
+$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld $(USER_LD)
 	@mkdir -p $(dir $@)
 ifeq ($(ARCH),sparc64)
 	$(CXX) $(USER_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o

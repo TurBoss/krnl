@@ -121,6 +121,7 @@ struct SpirvReflection {
     uint32_t push_constant_size = 0; // bytes used in cbuf 0
     uint16_t sizes_cbuf = 0;         // hidden cbuf of storage buffer range sizes, 0 when unused
     uint32_t clip_distances = 0;     // clip distance components written
+    uint32_t cull_distances = 0;     // cull distance components written
     bool origin_upper_left = true, pixel_center_integer = false;
     bool early_fragment_tests = false, depth_replacing = false, uses_discard = false;
 };
@@ -147,6 +148,7 @@ struct SpirvOptions {
     bool dual_source = false; // outputs with Index 1 at Location 0 (Vulkan dualSrcBlend)
     bool sample_shading = false; // SampleId, SamplePosition, SampleMask, Sample inputs and interpolateAt*()
     bool multi_viewport = false; // ViewportIndex of geometry and fragment shaders
+    bool cull_distance = false;  // CullDistance (Sem::kCullDist)
     bool vertex_layer = false;   // Layer and ViewportIndex of vertex shaders (SPV_EXT_shader_viewport_index_layer)
     bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
     // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);

@@ -100,8 +100,8 @@ struct Prog {
     // the nearest texels of seam_src[u]'s texture (pipe::seam_sampler, seam_shadow: compared in the shader).
     uint32_t gather_mask = 0, seam_mask = 0, seam_shadow = 0;
     uint8_t gather_src[16] = {}, seam_src[16] = {};
-    // Pipe sampler unit bound to hardware unit u (units from 16 up take free bindings)
-    uint8_t unit_src[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    // Pipe sampler unit bound to unit binding u (units from 16 up take free bindings; 16 up: fetch bindings)
+    uint8_t unit_src[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint32_t lodq_cb = 0, lodq_units = 0;
     Prog* bcast[8] = {};   // gl_FragColor broadcast to n render targets (index n - 1, n >= 2), built on first use
     // Compute shaders with images: compiled per bound image formats (variants of a shell without code); a
@@ -214,7 +214,7 @@ enum : uint32_t {
     mStencilEnable = 0x1380, mStencilFrontRef = 0x1394, mFragColorClamp = 0x13a8, mScreenYControl = 0x13ac,
     mLineWidth = 0x13b0, mTexLimits = 0x13b4, mLanes = 0x1400, mVpStartId = 0x140c, mFpStartId = 0x1414,
     mVtxArrayFlush = 0x142c, mVbElementBase = 0x1434, mClearFlags = 0x143c, mCodeCbFlush = 0x1440,
-    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mSampleCntEnable = 0x1514, mCounterReset = 0x1530,
+    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mClipDistanceMode = 0x1940, mSampleCntEnable = 0x1514, mCounterReset = 0x1530,
     mPointSize = 0x1518, mPointSprite = 0x1520, mCsaa = 0x15b4, mMsEnable = 0x1534, mZetaEnable = 0x1538, mMsCtrl = 0x153c,
     mNoPerspective = 0x1540, mCondMode = 0x1558, mTscAddress = 0x155c, mLineSmooth = 0x1570,
     mTicAddress = 0x1574, mZcullRegion = 0x1590, mStencilTwoSide = 0x1594, mMsMode = 0x15d0,

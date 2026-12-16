@@ -101,6 +101,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.textureCompressionBC = bc_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
+    s.shaderCullDistance = (p->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance) ? VK_TRUE : VK_FALSE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     return s;
@@ -302,10 +303,19 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     uint32_t sbufs = c.max_gfx_storage_bufs ? (c.max_gfx_storage_bufs < 32 ? c.max_gfx_storage_bufs : 32) : 14;
     if (c.max_cs_threads && c.max_cs_storage_bufs < sbufs) sbufs = c.max_cs_storage_bufs;
     l.maxPerStageDescriptorStorageBuffers = sbufs;
+    // Sampled images, storage images (graphics reads), texel buffers and input attachments share the stage's
+    // texture units; units beyond the sampling ones go to storage images and input attachments half each.
+    // Without max_tex_bindings each type is reported as the whole shared pool.
+    const uint32_t tex_units = c.max_tex_bindings > units ? (c.max_tex_bindings < 32 ? c.max_tex_bindings : 32u) : units;
+    const uint32_t fetch = tex_units - units;
+    uint32_t simg = fetch ? fetch - fetch / 2 : units;
+    if (c.max_cs_threads && c.max_cs_images < simg) simg = c.max_cs_images;
     l.maxPerStageDescriptorSampledImages = units;
-    l.maxPerStageDescriptorStorageImages = c.max_cs_threads && c.max_cs_images < units ? c.max_cs_images : units;
-    l.maxPerStageDescriptorInputAttachments = units;
-    l.maxPerStageResources = units + 15 + (c.max_gfx_storage_bufs ? sbufs : 0) + (c.max_targets ? c.max_targets : 1u);
+    l.maxPerStageDescriptorStorageImages = simg;
+    l.maxPerStageDescriptorInputAttachments = fetch ? fetch / 2 : units;
+    // the required minimum: the per-type limits and colour attachments, at most 128 (types may share units)
+    const uint32_t res = units + 15 + sbufs + simg + l.maxPerStageDescriptorInputAttachments + (c.max_targets ? c.max_targets : 1u);
+    l.maxPerStageResources = res < 128 ? res : 128u;
     l.maxDescriptorSetSamplers = l.maxDescriptorSetSampledImages = 4096;
     l.maxDescriptorSetUniformBuffers = 4096;
     l.maxDescriptorSetUniformBuffersDynamic = 4096;
@@ -346,11 +356,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxFramebufferLayers = l.maxImageArrayLayers;
     l.framebufferColorSampleCounts = l.framebufferDepthSampleCounts = sample_counts(cn, false);
     l.framebufferStencilSampleCounts = l.framebufferColorSampleCounts;
-    l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT; // the pipe takes the sample count from the targets
+    l.framebufferNoAttachmentsSampleCounts =
+        (cn.pipe.features2 & abi::kPipeFeat2EmptySamples) ? l.framebufferColorSampleCounts : VK_SAMPLE_COUNT_1_BIT;
     l.maxColorAttachments = l.maxFragmentOutputAttachments;
     l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = sample_counts(cn, true);
     l.sampledImageDepthSampleCounts = l.sampledImageColorSampleCounts;
-    l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT; // no texture views of the stencil aspect
+    l.sampledImageStencilSampleCounts = cn.fmt_caps[static_cast<uint32_t>(abi::PipeFmt::kS8Uint)] & abi::kFmtCapTexture
+                                            ? sample_counts(cn, true) : VK_SAMPLE_COUNT_1_BIT;
     l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1;
     l.timestampComputeAndGraphics = timestamp_bits(c) ? VK_TRUE : VK_FALSE;
@@ -363,6 +375,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     }
     l.timestampPeriod = 1.0f; // the pipe reports nanoseconds
     l.maxClipDistances = 8;
+    l.maxCullDistances = (c.features2 & abi::kPipeFeat2CullDistance) ? 8u : 0u;
     l.maxCombinedClipAndCullDistances = 8;
     l.discreteQueuePriorities = 2;
     l.pointSizeRange[0] = 1.0f, l.pointSizeRange[1] = cap_f32(c.max_point_size, 1.0f);

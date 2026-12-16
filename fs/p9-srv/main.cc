@@ -506,7 +506,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kHostRoot[] = "/host";
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kHostRoot),
-                                                               sizeof(kHostRoot) - 1, 3, 103));
+                                                               sizeof(kHostRoot) - 1,
+                                                               abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 103));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -631,8 +632,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (wlen > sizeof(msg.data)) {
                     wlen = sizeof(msg.data);
                 }
-                reply_status = dev.p9_write(g_fids[fid - 1].p9_fid, msg.file_offset,
-                                            static_cast<uint32_t>(wlen), src);
+                const uint32_t p9_fid = g_fids[fid - 1].p9_fid;
+                uint64_t at = msg.file_offset;
+                if ((msg.reserved & abi::kIpcFlagAppend) && !dev.p9_getattr(p9_fid, nullptr, &at, nullptr)) reply_status = abi::kErrIo;
+                else reply_status = dev.p9_write(p9_fid, at, static_cast<uint32_t>(wlen), src);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
@@ -695,11 +698,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             usr::IpcPathView pv(ring, msg);
-            if (!pv.ok() || !dev.p9_walk(kP9RootFid, kP9TmpFid, pv.data(), pv.len())) {
+            const bool by_fid = g_fids.open(msg.fid);
+            if (!by_fid && (msg.fid != 0 || !pv.ok() || !dev.p9_walk(kP9RootFid, kP9TmpFid, pv.data(), pv.len()))) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 uint32_t mode = 0; uint64_t size = 0, blocks = 0;
-                if (!dev.p9_getattr(kP9TmpFid, &mode, &size, &blocks)) {
+                if (!dev.p9_getattr(by_fid ? g_fids[msg.fid - 1].p9_fid : kP9TmpFid, &mode, &size, &blocks)) {
                     reply_status = abi::kErrNoEnt;
                 } else {
                     const uint32_t kind = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
@@ -718,7 +722,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     reply_status = static_cast<int32_t>((kind << 28) | (sz32 & 0x0FFFFFFFu));
                 }
-                dev.p9_clunk(kP9TmpFid);
+                if (!by_fid) dev.p9_clunk(kP9TmpFid);
             }
         } else {
             reply_status = abi::kErrNotImpl;

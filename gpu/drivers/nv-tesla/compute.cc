@@ -68,7 +68,7 @@ bool cp_init(Device& d) {
     pb.mthd(kCp, cStackWarpsNoClamp, 1);
     pb.mthd(kCp, cUserParamCount, 0);
     pb.mthd(kCp, cDmaTexture, kHandleVm);
-    pb.mthd(kCp, cTexLimits, 0x54);
+    pb.mthd(kCp, cTexLimits, 0x64); // 16 samplers, 64 TICs (fetch bindings at 32..47)
     pb.mthd(kCp, cLinkedTsc, 0);
     pb.mthd(kCp, cDmaTic, kHandleVm);
     pb.mthd(kCp, cTicAddress, hi(tic), lo(tic), kTexEntries - 1);
@@ -257,13 +257,13 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         }
     }
 
-    uint32_t tic[kHwUnits], tex_mask;
+    uint32_t tic[kG80UnitBinds], tex_mask;
     bool tex_written;
     if (!pipe_cp_textures(d, st, *pr, tic, tex_mask, tex_written)) return false;
 
     const uint32_t* ls = st.cs_ir->local_size;
     {
-        Pb pb(d, 80 + 6 * kCpGlobals + 6 * kCbSlots + 4 + sizeof(words) / 4 + 4 * kHwUnits);
+        Pb pb(d, 80 + 6 * kCpGlobals + 6 * kCbSlots + 4 + sizeof(words) / 4 + 4 * kG80UnitBinds + 2);
         if (!pb.ok()) return false;
         pipe_order(d, pb);
         pb.mthd(kCp, cCodeCbFlush, 0);
@@ -273,11 +273,13 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
             pb.mthd(kCp, cTscAddress, hi(tsc_va), lo(tsc_va), kTexEntries - 1);
             if (tex_written) pb.mthd(kCp, cTicFlush, 0), pb.mthd(kCp, cTscFlush, 0);
             pb.mthd(kCp, cTexCacheCtl, 0x20); // texels may have been rendered or uploaded since
-            for (uint32_t u = 0; u < kHwUnits; ++u)
+            for (uint32_t u = 0; u < kG80UnitBinds; ++u)
                 if (tex_mask >> u & 1) {
-                    pb.mthd(kCp, cBindTsc, tic[u] << 12 | u << 4 | 1);
-                    pb.mthd(kCp, cBindTic, tic[u] << 9 | u << 1 | 1);
+                    if (u < kHwUnits) pb.mthd(kCp, cBindTsc, tic[u] << 12 | u << 4 | 1);
+                    pb.mthd(kCp, cBindTic, tic[u] << 9 | g80_unit_tic(u) << 1 | 1);
                 }
+            if ((tex_mask >> kHwUnits) && !(tex_mask & 1)) // fetch bindings name TSC 0
+                pb.mthd(kCp, cBindTsc, tic[kHwUnits + __builtin_ctz(tex_mask >> kHwUnits)] << 12 | 1);
         }
         // all state per dispatch as Mesa: GLOBAL(15) programmed once at init read a stale base after 3D work (G86)
         cp_local(pb, a);

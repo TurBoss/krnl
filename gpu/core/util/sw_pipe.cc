@@ -460,6 +460,7 @@ struct Ctx {
     Vec<VsOut> vouts;
     Vec<FsIn> fins;
     uint32_t nattr = 0, n_lin = 0, n_np = 0, n_flat = 0, cd_off = 0, ncd = 0, vstride = 0, nplanes_fs = 0;
+    uint32_t cull_mask = 0, ncull = 0; // written cull distances of the last stage, attributes after the clip distances
     uint32_t depth_out = kNone;
     bool fs_derivs = false;
 
@@ -540,6 +541,7 @@ struct Ctx {
     void strip_adj(uint32_t i, bool last);
     bool to_layer(uint32_t l);
     bool select(const Vtx* prov, Vtx** v, uint32_t n);
+    bool culled(Vtx* const* v, uint32_t n) const;
 
     void put(int32_t s, bool last);
     uint8_t edge_bits(int32_t a, int32_t b, int32_t c, uint32_t m) {
@@ -665,7 +667,11 @@ bool Ctx::setup_targets() {
         }
     }
     if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float && s.zs.fmt != PipeFmt::kZ32FloatS8X24Uint) zres = zres ? zres : 2.0f / 16777216.0f;
-    return any && (nrt || ds_on || samples);
+    // without targets the area is the viewport cut by the scissor (kMaxDim), all layers
+    bool bound = s.zs.valid();
+    for (uint32_t i = 0; i < s.ncolor && i < pipe::kMaxTargets; ++i) bound |= s.color[i].valid();
+    any |= !bound;
+    return any && (nrt || ds_on || samples || (fi && fi->stores));
 }
 
 bool Ctx::setup_link() {
@@ -704,7 +710,12 @@ bool Ctx::setup_link() {
             if (pass == 1 && !fins.push(in)) return false;
         }
     }
-    n_lin = cnt[0], n_np = cnt[0] + cnt[1], n_flat = n_np + cnt[2], cd_off = n_flat, nattr = cd_off + ncd;
+    cull_mask = 0;
+    for (uint32_t o = 0; o < vi.outputs; ++o)
+        if (ip::output(lastp, o).sem == Sem::kCullDist && ip::output(lastp, o).index < 2)
+            cull_mask |= uint32_t{ip::output(lastp, o).mask} << (4 * ip::output(lastp, o).index);
+    ncull = static_cast<uint32_t>(__builtin_popcount(cull_mask));
+    n_lin = cnt[0], n_np = cnt[0] + cnt[1], n_flat = n_np + cnt[2], cd_off = n_flat, nattr = cd_off + ncd + ncull;
     caps.clear(), cap_off = nattr;
     uint32_t words = 0;
     for (uint32_t i = 0; s.so.nbuf && i < s.so.ndecl; ++i) {
@@ -745,6 +756,21 @@ bool Ctx::setup_link() {
             vo.kind = kOutLayer;
         } else if (io.sem == Sem::kViewport) {
             vo.kind = kOutView;
+        } else if (io.sem == Sem::kCullDist && io.index < 2) {
+            VsOut vc{o, kOutAttr, {kNone, kNone, kNone, kNone}};
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t g = 4u * io.index + c;
+                if (cull_mask >> g & 1) vc.dst[c] = cd_off + ncd + static_cast<uint32_t>(__builtin_popcount(cull_mask & ((1u << g) - 1)));
+            }
+            if (!vouts.push(vc)) return false;
+            // also read by the FS (linked like other varyings)
+            for (const FsIn& in : fins) {
+                if (in.kind != kFsVary && in.kind != kFsFlat) continue;
+                const shader::Io& fio = ip::input(fsp, in.reg);
+                if (fio.sem == io.sem && fio.index == io.index)
+                    for (uint32_t c = 0; c < 4; ++c) vo.dst[c] = in.off + c;
+            }
+            if (vo.dst[0] == kNone) continue;
         } else if (io.sem == Sem::kClipDist) {
             for (uint32_t c = 0; c < 4; ++c) {
                 const uint32_t g = 4u * io.index + c;
@@ -1001,7 +1027,7 @@ void Ctx::shade(const int32_t* slots, const uint32_t* vids, uint32_t n) {
 // The outputs of lane l as a vertex for clipping, rasterization and capture
 void Ctx::store_vertex(ip::Machine& m, uint32_t l, Vtx* v, bool alive) {
     float* at = attr(v);
-    for (uint32_t k = 0; k < ncd; ++k) at[cd_off + k] = 0.0f;
+    for (uint32_t k = 0; k < ncd + ncull; ++k) at[cd_off + k] = 0.0f;
     v->clip[0] = v->clip[1] = v->clip[2] = v->clip[3] = 0.0f;
     v->psize = point_size, v->layer = v->view = 0;
     for (const VsOut& o : vouts) {
@@ -1330,13 +1356,23 @@ bool Ctx::capture(const int32_t* slots, uint32_t n) {
     return raster_on;
 }
 
+// Dropped by a cull distance negative or NaN at all its vertices
+bool Ctx::culled(Vtx* const* v, uint32_t n) const {
+    for (uint32_t k = 0; k < ncull; ++k) {
+        bool all = true;
+        for (uint32_t i = 0; i < n && all; ++i) all = !(attr(v[i])[cd_off + ncd + k] >= 0.0f);
+        if (all) return true;
+    }
+    return false;
+}
+
 void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov) {
     const int32_t so_slots[3] = {i0, i1, i2};
     if (gsp && !in_gs) return geometry(so_slots, 3);
     if (!capture(so_slots, 3)) return;
     Vtx* v[3] = {vtx(i0), vtx(i1), vtx(i2)};
     if (!prov) prov = flat_first ? v[0] : v[2];
-    if (!select(prov, v, 3)) return;
+    if (!select(prov, v, 3) || culled(v, 3)) return;
     const uint64_t co = v[0]->code | v[1]->code | v[2]->code, ca = v[0]->code & v[1]->code & v[2]->code;
     if ((co & kCodeKilled) || ca) return;
     // bit 0: edge to the next vertex is a boundary edge, bit 1: original vertex
@@ -1380,7 +1416,7 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
     if (gsp && !in_gs) return geometry(so_slots, 2);
     if (!capture(so_slots, 2)) return;
     Vtx* v[2] = {vtx(i0), vtx(i1)};
-    const bool drawn = select(v[flat_first ? 0 : 1], v, 2);
+    const bool drawn = select(v[flat_first ? 0 : 1], v, 2) && !culled(v, 2);
     Vtx *a = v[0], *b = v[1];
     const uint64_t co = a->code | b->code;
     if ((co & kCodeKilled) || (a->code & b->code)) return;
@@ -1408,7 +1444,7 @@ void Ctx::point_prim(int32_t i0) {
     if (gsp && !in_gs) return geometry(&i0, 1);
     if (!capture(&i0, 1)) return;
     Vtx* v = vtx(i0);
-    if (!select(v, &v, 1)) return;
+    if (!select(v, &v, 1) || culled(&v, 1)) return;
     const float x = v->clip[0], y = v->clip[1], w = v->clip[3];
     if (v->code & (kCodeKilled | 0x70 | ~0xffull)) return; // near, far, w and user planes
     if (!(x >= -w && x <= w && y >= -w && y <= w)) return;  // points are clipped by their center
@@ -1928,7 +1964,8 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute | abi::kPipeFeatGeometry | abi::kPipeFeatTexOffset |
                  abi::kPipeFeatDualSrc;
     c.features2 = abi::kPipeFeat2SampleShading | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer |
-                  abi::kPipeFeat2TexBptc;
+                  abi::kPipeFeat2TexBptc | abi::kPipeFeat2EmptySamples |
+                  abi::kPipeFeat2CullDistance;
     c.max_gather_comps = 4;
     c.max_gs_vertices = shader::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = c.max_gs_outputs = 32;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
@@ -1948,6 +1985,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
 // Every texture format samples with filtering; uncompressed ones render, blend unless integer, and serve as texel
 // buffers; the shared exponent format only samples
 uint32_t sw_pipe_fmt_caps(abi::PipeFmt f) {
+    if (f == abi::PipeFmt::kS8Uint) return abi::kFmtCapTexture; // sw_tex fetch_stencil
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
     if (!pipe::fmt_is_texture(f)) return c;
     const pipe::FmtInfo& i = pipe::fmt_info(f);

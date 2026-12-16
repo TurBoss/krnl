@@ -240,6 +240,7 @@ bool Front::pass_a() {
                 return fail("cube map arrays not supported by the device", in[1]);
             if (!opt_.sample_shading && (in[1] == CapSampleRateShading || in[1] == CapInterpolationFunction))
                 return fail("sample shading not supported by the device", in[1]);
+            if (!opt_.cull_distance && in[1] == CapCullDistance) return fail("cull distances not supported by the device");
             if ((!opt_.multi_viewport && in[1] == CapMultiViewport) || (!opt_.vertex_layer && in[1] == CapShaderViewportIndexLayerEXT))
                 return fail("viewport indices not supported by the device", in[1]);
             break;
@@ -1038,9 +1039,14 @@ bool Front::map_input(Var& v) {
                 if (l.belem >= 8) return fail("bad clip distance");
                 sem = Sem::kClipDist, index = l.belem / 4, l.comp = static_cast<uint8_t>(l.belem % 4);
                 break;
-            case BiCullDistance: // no cull distance support: reads are undefined
-                for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = imm_s(0);
-                continue;
+            case BiCullDistance:
+                if (!opt_.cull_distance) { // reads are undefined
+                    for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = imm_s(0);
+                    continue;
+                }
+                if (l.belem >= 8) return fail("bad cull distance");
+                sem = Sem::kCullDist, index = l.belem / 4, l.comp = static_cast<uint8_t>(l.belem % 4);
+                break;
             default: return fail("unsupported input built-in", l.builtin);
             }
         } else if (l.builtin != kNo) {
@@ -1052,6 +1058,10 @@ bool Front::map_input(Var& v) {
             case BiPointCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPointCoord; break;
             case BiPrimitiveId: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPrimitiveId; break;
             case BiLayer: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kLayer; break;
+            case BiCullDistance:
+                if (!fs || l.belem >= 8) return fail("bad cull distance");
+                sem = Sem::kCullDist, index = l.belem / 4, l.comp = static_cast<uint8_t>(l.belem % 4);
+                break;
             case BiViewportIndex:
                 if (!fs || !opt_.multi_viewport) return fail("bad input built-in", l.builtin);
                 sem = Sem::kViewport;
@@ -1098,7 +1108,7 @@ bool Front::map_input(Var& v) {
 
 bool Front::map_outputs() {
     const bool fs = m_.stage == Stage::kFragment;
-    uint32_t clip = 0;
+    uint32_t clip = 0, cull = 0;
     for (const Var& v : vars_) {
         if (v.backing != kBOut) continue;
         leaves_.clear();
@@ -1118,7 +1128,11 @@ bool Front::map_outputs() {
                     sem = Sem::kClipDist, index = l.belem / 4, comp = l.belem % 4, n = 1;
                     if (l.belem + 1 > clip) clip = l.belem + 1;
                     break;
-                case BiCullDistance: continue; // ignored: no cull distance support
+                case BiCullDistance:
+                    if (fs || l.belem >= 8) return fail("bad cull distance");
+                    sem = Sem::kCullDist, index = l.belem / 4, comp = l.belem % 4, n = 1;
+                    if (l.belem + 1 > cull) cull = l.belem + 1;
+                    break;
                 case BiLayer: case BiPrimitiveId: case BiViewportIndex:
                     if (m_.stage != Stage::kGeometry && (fs || !opt_.vertex_layer || l.builtin == BiPrimitiveId))
                         return fail("bad output built-in", l.builtin);
@@ -1154,7 +1168,8 @@ bool Front::map_outputs() {
             }
         }
     }
-    if (refl_) refl_->clip_distances = clip;
+    if (clip + cull > 8) return fail("more than 8 clip and cull distances");
+    if (refl_) refl_->clip_distances = clip, refl_->cull_distances = cull;
     return !outslots_.failed() || fail("out of memory");
 }
 

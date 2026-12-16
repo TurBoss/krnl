@@ -157,6 +157,15 @@ inline uint32_t tic_format(const P::Texture& t) {
     if (t.swizzle[0] == kSwzStencil)
         return (t.fmt == PipeFmt::kZ32FloatS8X24Uint ? 0x05u : 0x0du) | uint32_t{kUi} * (1u << 6 | 1u << 9 | 1u << 12 | 1u << 15) |
                3u * (1u << 18 | 1u << 21 | 1u << 24 | 1u << 27);
+    if (t.stencil) { // kS8Uint view: G (the stencil) in R, through the view swizzle
+        constexpr uint8_t src[4] = {3, 0, 0, kOneInt};
+        uint32_t w = (t.fmt == PipeFmt::kZ32FloatS8X24Uint ? 0x05u : 0x0du) | uint32_t{kUi} * (1u << 6 | 1u << 9 | 1u << 12 | 1u << 15);
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint8_t s = t.swizzle[k];
+            w |= uint32_t{s <= abi::kPipeSwzA ? src[s] : s == abi::kPipeSwz0 ? 0u : kOneInt} << (18 + 3 * k);
+        }
+        return w;
+    }
     const TexFmt& f = tex_fmt(t.fmt);
     const uint32_t tg = f.zeta ? 4u : f.type;
     uint32_t w = f.size | uint32_t{f.type} << 6 | tg << 9 | tg << 12 | tg << 15;

@@ -60,7 +60,8 @@ enum class OpCode : uint8_t {
     kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
     kUnmap     = 21, // unmaps & frees anonymous heap pages previously mapped via kMap (addr=va, len=bytes) -> 0
     kIrqWait   = 22, // blocks until claimed hardware IRQ (handle = irq) fires -> pending count
-    kStat      = 23, // queries metadata via prefix-mounted server (addr=path, len=path_len, aux[0]=StatInfo*) -> 0
+    kStat      = 23, // queries metadata via prefix-mounted server (addr=path, len=path_len, aux[0]=StatInfo*) -> 0;
+                     // addr = 0: of the open file handle
     kMkdir     = 24, // creates directory via prefix-mounted server (addr=path, len=path_len) -> 0
     kKill      = 25, // kCapSuper, or kCapSpawn for own children: terminates task (handle = task_id), cleans up its services -> 0
     kSleep     = 26, // blocks task for op_flags milliseconds (woken by timer tick) -> 0
@@ -106,6 +107,9 @@ enum class OpCode : uint8_t {
                        // op_flags = the PollEvents that are true now -> 0, kErrNoEnt once nobody has the file open
     kFileStatus  = 59, // handle = fd, op_flags = kStatusGet, or kStatusSet with the StatusFlags the open file shall have, or kStatusSetFd
                        // -> its OpenFlags and StatusFlags
+    kFilePosition = 60, // handle = fd, addr = uint64_t*: gets the position of the open file there. op_flags = kPositionHold: others wait
+                       // until the thread sets it, for files of kServeFiles servers and of /boot; kPositionSet: sets it from there -> 0,
+                       // kErrInval for pipes and terminals
 };
 
 // kServe op_flags.
@@ -118,6 +122,8 @@ enum ServeFlags : uint32_t {
     kServePoll = 32u, // tells when its files are ready: gets one kPoll message without reply for a file that is polled
                       // (fid, file_offset) and calls kReady at once and on every change, before a reply that causes
                       // one; requests may have kIpcFlagNonBlock
+    kServeFiles = 64u, // a file system: its files have a size and a position. kStat with a fid asks for the open file,
+                       // writes with kIpcFlagAppend go to its end
 };
 
 enum ProtFlags : uint32_t {
@@ -164,6 +170,9 @@ enum StatusFlags : uint32_t {
 inline constexpr uint32_t kStatusGet = 0u;
 inline constexpr uint32_t kStatusSet = 1u << 31;
 inline constexpr uint32_t kStatusSetFd = 1u << 30; // for this descriptor alone, with kOpenCloseOnExec or without
+
+// kFilePosition op_flags. A thread holds one position at most and gets its signals once it has set it.
+enum PositionOp : uint32_t { kPositionGet = 0, kPositionHold = 1, kPositionSet = 2 };
 
 // Optional creation permissions for kOpen and kMkdir. Older clients use server defaults.
 inline constexpr uint32_t kCreateMode = 1u << 6;
@@ -380,6 +389,7 @@ enum IpcMsgFlags : uint32_t {
     kIpcFlagLastFid = 1u << 17, // substitute fid opened by preceding linked kOpen
     kIpcFlagPathShm = 1u << 18, // path payload is in SHM (msg.shm_id, msg.shm_offset)
     kIpcFlagNonBlock = 1u << 19, // kServePoll servers: reply kErrWouldBlock instead of waiting
+    kIpcFlagAppend  = 1u << 20, // kServeFiles servers: write at the end of the file, file_offset does not count
 };
 
 struct IpcMsg {

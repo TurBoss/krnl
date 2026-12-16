@@ -287,6 +287,14 @@ size_t list_dir(abi::IoRing& ring, uint32_t dir_cnid, char* dst, size_t cap) {
     return pos;
 }
 
+void skip_mount(const char*& sub, size_t& len) {
+    if (len >= 4 && sub[0] == '/' && sub[1] == 'h' && sub[2] == 'f' && sub[3] == 's') {
+        sub += 4;
+        len -= 4;
+    }
+    while (len > 0 && sub[0] == '/') { ++sub; --len; }
+}
+
 struct OpenFid {
     bool    used = false;
     bool    is_ctl = false;
@@ -328,7 +336,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kMount[] = "/hfs";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kMount),
-                                                          sizeof(kMount) - 1, 3, 20));
+                                                          sizeof(kMount) - 1, abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 20));
     (void)ep;
 
     abi::IpcMsg msg{};
@@ -358,11 +366,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
             const char* sub = pv.data();
             size_t slen = pv.len();
-            if (slen >= 4 && sub[0] == '/' && sub[1] == 'h' && sub[2] == 'f' && sub[3] == 's') {
-                sub += 4;
-                slen -= 4;
-            }
-            while (slen > 0 && sub[0] == '/') { ++sub; --slen; }
+            skip_mount(sub, slen);
             const int32_t slot = g_fids.free_slot();
             if (slot < 0) {
                 rc = abi::kErrNoMem;
@@ -424,11 +428,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            if (!g_fids.open(fid)) {
-                rc = abi::kErrBadFd;
-            } else {
-                rc = static_cast<int32_t>(g_fids[fid - 1].node.size);
+            usr::IpcPathView pv(ring, msg);
+            HfsNode node{};
+            bool found = g_fids.open(msg.fid), is_ctl = false;
+            if (found) {
+                node = g_fids[msg.fid - 1].node;
+                is_ctl = g_fids[msg.fid - 1].is_ctl;
+            } else if (msg.fid == 0 && pv.ok() && g_hfs.mounted) {
+                const char* sub = pv.data();
+                size_t slen = pv.len();
+                skip_mount(sub, slen);
+                found = resolve_path(ring, sub, slen, &node);
             }
+            const uint32_t size = node.is_dir ? 0u : static_cast<uint32_t>(node.size) & 0x0FFFFFFFu;
+            rc = found ? static_cast<int32_t>((is_ctl ? 4u : node.is_dir ? 2u : 1u) << 28 | size) : abi::kErrNoEnt;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             g_fids.close(fid);
             if (!is_link) { ch.fid = 0; ch.err = 0; }
