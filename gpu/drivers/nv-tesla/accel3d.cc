@@ -739,6 +739,7 @@ bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
 bool zeta_resolve_one(Device& d, ZSurf& z) {
     if (!z.active) return true;
     if (!zeta_copy(d, z, true)) return false;
+    pad_dirty(d, z.key, uint64_t{z.pitch_px} * 4 * z.height);
     z.active = false;
     z.last_use = next_seq(d);
     return true;

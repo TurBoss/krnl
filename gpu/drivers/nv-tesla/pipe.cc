@@ -1627,34 +1627,118 @@ bool blit_formats(PipeFmt df, PipeFmt sf, uint32_t& dfmt, uint32_t& sfmt) {
     return rgba8(df) && rgba8(sf) && !nv::g80::noconv_2d(dfmt) && !nv::g80::noconv_2d(sfmt);
 }
 
-// Format conversions the 2D engine lacks draw the source as a texture into the destination (Mesa nv50_blit_3d):
-// unnormalized coordinates map destination pixel centres to the source rectangle, mirrored by negative scales.
-bool blit_3d(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
-             abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+// Colour view of the texels of a depth format, for copies within that format (as Mesa
+// nv50_blit_zeta_to_colour_format); bytes copy exactly through UNORM8 channels. kNone without one.
+PipeFmt zs_view(PipeFmt f) {
+    if (f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ32Float) return PipeFmt::kR8G8B8A8Unorm;
+    return f == PipeFmt::kZ16Unorm ? PipeFmt::kR8G8Unorm : PipeFmt::kNone;
+}
+
+// Draws the source as a texture into area of the destination (Mesa nv50_blit_3d): unnormalized coordinates
+// c0.xy * pixel centre + c0.zw, mirrored by negative scales; depth texels as their colour view, cmask per channel.
+bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
+               abi::PipeFilter filter, uint8_t cmask) {
     Device& d = dev(self);
-    const P::FmtInfo &df = P::fmt_info(dst.fmt), &sf = P::fmt_info(src.fmt);
+    P::Surface dv = dst, sv = src;
+    const bool zs = P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_info(src.fmt).kind == P::kDepth;
+    if (zs) {
+        if (dst.fmt != src.fmt || (dv.fmt = sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone || filter != abi::PipeFilter::kNearest)
+            return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
+        // the newest texels may be in zeta or colour copies; the result lands in the pitch surfaces
+        resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
+        resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    }
+    const P::FmtInfo &df = P::fmt_info(dv.fmt), &sf = P::fmt_info(sv.fmt);
     if (!src.pitch || df.kind == P::kDepth || sf.kind == P::kDepth || df.srgb || sf.srgb ||
-        P::fmt_is_integer(dst.fmt) != P::fmt_is_integer(src.fmt))
+        P::fmt_is_integer(dv.fmt) != P::fmt_is_integer(sv.fmt))
         return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = blit_fp(d);
     if (!vp || !fp) return no(d, "blit programs");
     P::State st;
-    st.ncolor = 1, st.color[0] = dst;
-    st.vp = {static_cast<float>(dr.x), static_cast<float>(dr.y), static_cast<float>(dr.w), static_cast<float>(dr.h), 0, 1};
-    st.scissor_en = true, st.scissor = dr;
+    st.ncolor = 1, st.color[0] = dv;
+    st.blend[0].color_mask = cmask;
+    st.vp = {static_cast<float>(area.x), static_cast<float>(area.y), static_cast<float>(area.w), static_cast<float>(area.h), 0, 1};
+    st.scissor_en = true, st.scissor = area;
     st.vs = reinterpret_cast<P::Shader*>(vp), st.fs = reinterpret_cast<P::Shader*>(fp);
     P::TexBinding& tb = st.tex[1][0];
-    tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.width = src.width, tb.tex.height = src.height, tb.tex.pitch = src.pitch;
+    tb.tex.mem = sv.mem, tb.tex.fmt = sv.fmt, tb.tex.width = sv.width, tb.tex.height = sv.height, tb.tex.pitch = sv.pitch;
     tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
     tb.samp.min = tb.samp.mag = filter, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
+    st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = 16;
+    P::Draw draw;
+    draw.count = 3;
+    if (!pipe_draw(self, st, draw)) return false;
+    if (zs) resolve_colour(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    return true;
+}
+
+// Format conversions the 2D engine lacks, and copies within a depth format, draw (blit_draw).
+bool blit_3d(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+             abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     const float kx = static_cast<float>(sr.w) / static_cast<float>(dr.w), ky = static_cast<float>(sr.h) / static_cast<float>(dr.h);
     const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
                          mirror_x ? static_cast<float>(sr.x + sr.w) + static_cast<float>(dr.x) * kx : static_cast<float>(sr.x) - static_cast<float>(dr.x) * kx,
                          mirror_y ? static_cast<float>(sr.y + sr.h) + static_cast<float>(dr.y) * ky : static_cast<float>(sr.y) - static_cast<float>(dr.y) * ky};
-    st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = sizeof(c0);
-    P::Draw draw;
-    draw.count = 3;
-    return pipe_draw(self, st, draw);
+    return blit_draw(self, dst, dr, src, c0, filter, 0xf);
+}
+
+// Destination span of one axis of a region blit: the edge pair clipped to [lo, lo + n) and the surface, then to the
+// pixels whose source position (centre mapped as sw_pipe_blit_region does) falls inside the source.
+bool region_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, uint32_t lo, uint32_t n, uint32_t dim, uint32_t sdim,
+                 uint32_t& p0, uint32_t& p1, float& scale, float& off) {
+    int64_t x0 = d0 < d1 ? d0 : d1, x1 = d0 < d1 ? d1 : d0;
+    if (x0 < lo) x0 = lo;
+    if (x1 > int64_t{lo} + n) x1 = int64_t{lo} + n;
+    if (x1 > dim) x1 = dim;
+    if (x0 < 0) x0 = 0;
+    const double k = double(int64_t{s1} - s0) / double(int64_t{d1} - d0);
+    auto in = [&](int64_t p) {
+        const double s = s0 + (double(p) + 0.5 - d0) * k;
+        return s >= 0.0 && s < double(sdim);
+    };
+    while (x0 < x1 && !in(x0)) ++x0;
+    while (x1 > x0 && !in(x1 - 1)) --x1;
+    p0 = static_cast<uint32_t>(x0), p1 = static_cast<uint32_t>(x1);
+    scale = static_cast<float>(k), off = static_cast<float>(s0 - d0 * k);
+    return x0 < x1;
+}
+
+// Region blits the 2D engine path cannot do (gpu-srv driver_region_blit): single depth/stencil aspects and depth
+// copies through colour views with channel masks, and clipped scaled colour blits, drawn with a scissor.
+bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    if (dst.samples > 1 || src.samples > 1 || !src.pitch || !dst.pitch) return false;
+    uint8_t cmask = 0xf;
+    if (zs) {
+        // scaled linear depth blits filter depth values (sw_pipe_blit_region)
+        if (dst.fmt != src.fmt || zs_view(dst.fmt) == PipeFmt::kNone ||
+            (b.filter == abi::PipeFilter::kLinear && !P::unscaled(b)))
+            return false;
+        if (dst.fmt == PipeFmt::kZ24UnormS8Uint) // depth in bytes 0-2, stencil in byte 3
+            cmask = (b.mask & abi::kPipeBlitDepth ? 7 : 0) | (b.mask & abi::kPipeBlitStencil ? 8 : 0);
+        else if (!(b.mask & abi::kPipeBlitDepth))
+            return true;
+    } else {
+        // unscaled or unclipped blits go through pipe_blit and the 2D engine
+        auto inside = [](int32_t a, int32_t z, uint32_t lo, uint32_t n, uint32_t dim) {
+            const int32_t l = a < z ? a : z, h = a < z ? z : a;
+            return l >= 0 && int64_t{l} >= lo && int64_t{h} <= int64_t{lo} + n && uint32_t(h) <= dim;
+        };
+        if (P::unscaled(b) || (inside(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dst.width) &&
+                               inside(b.dst[1], b.dst[3], b.clip.y, b.clip.h, dst.height) &&
+                               inside(b.src[0], b.src[2], 0, src.width, src.width) &&
+                               inside(b.src[1], b.src[3], 0, src.height, src.height)))
+            return false;
+    }
+    if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return true;
+    uint32_t x0, x1, y0, y1;
+    float c0[4];
+    if (!region_span(b.dst[0], b.dst[2], b.src[0], b.src[2], b.clip.x, b.clip.w, dst.width, src.width, x0, x1, c0[0], c0[2]) ||
+        !region_span(b.dst[1], b.dst[3], b.src[1], b.src[3], b.clip.y, b.clip.h, dst.height, src.height, y0, y1, c0[1], c0[3]))
+        return true;
+    if (x1 - x0 > kMaxDim || y1 - y0 > kMaxDim) return false;
+    const bool scaled = !P::unscaled(b);
+    return blit_draw(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, zs || !scaled ? abi::PipeFilter::kNearest : b.filter, cmask);
 }
 
 bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
@@ -2021,6 +2105,7 @@ void pipe_hook(Device& d) {
     b.pipe_clear = pipe_clear;
     b.pipe_write = pipe_write;
     b.pipe_blit = pipe_blit;
+    b.pipe_blit_region = pipe_blit_region;
     b.pipe_2d_pitch = 64, b.pipe_tex_linear = true;
     b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_write = pipe_tex_write;
