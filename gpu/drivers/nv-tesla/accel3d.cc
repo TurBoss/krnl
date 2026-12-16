@@ -1784,16 +1784,15 @@ bool stage_grow(Device& d) {
         (void)d.sys.dma_free(va, Staging::kChunkBytes);
         return !(st.grow_off = true);
     }
-    const size_t n = Staging::kChunkBytes / Staging::kSlotBytes, at = st.next_slot;
+    const size_t n = Staging::kChunkBytes / Staging::kSlotBytes, at = st.slots.size();
     if (!st.slots.resize(st.slots.size() + n)) {
         vm_unmap_sys(d, st.sys_end, Staging::kChunkBytes);
         (void)d.sys.dma_free(va, Staging::kChunkBytes);
         return !(st.grow_off = true);
     }
-    for (size_t i = st.slots.size() - 1; i >= at + n; --i) st.slots[i] = st.slots[i - n];
     for (size_t i = 0; i < n; ++i)
         st.slots[at + i] = {reinterpret_cast<volatile uint8_t*>(va) + i * Staging::kSlotBytes,
-                            static_cast<uint32_t>(st.sys_end + i * Staging::kSlotBytes), 0};
+                            static_cast<uint32_t>(st.sys_end + i * Staging::kSlotBytes), 0, 0};
     (void)st.chunks.push(va);
     st.sys_end += Staging::kChunkBytes;
     ++st.stats.grown;
@@ -1828,11 +1827,21 @@ bool stage_slot(Device& d, uint32_t& off, uint8_t*& cpu) {
     } else if (st.chunks.size()) {
         st.lag_ns = d.mmio.ns();
     }
-    Staging::Slot* s = &st.slots[st.next_slot];
-    if (s->seq && !report_done(d, s->seq) && st.burst >= st.slots.size() * uint64_t{Staging::kSlotBytes} && stage_grow(d)) {
-        s = &st.slots[st.next_slot];
-        st.lag_ns = d.mmio.ns();
+    // the free slot used last, else the one used longest ago, which the GPU finishes first
+    size_t pick = st.slots.size(), oldest = 0;
+    for (size_t i = 0; i < st.slots.size(); ++i) {
+        const Staging::Slot& o = st.slots[i];
+        if ((!o.seq || report_done(d, o.seq)) && (pick == st.slots.size() || o.used > st.slots[pick].used)) pick = i;
+        if (o.used < st.slots[oldest].used) oldest = i;
     }
+    if (pick == st.slots.size()) {
+        const size_t had = st.slots.size();
+        pick = st.burst >= had * uint64_t{Staging::kSlotBytes} && stage_grow(d) ? had : oldest;
+        if (pick == had) st.lag_ns = d.mmio.ns();
+    }
+    st.next_slot = static_cast<uint32_t>(pick);
+    Staging::Slot* s = &st.slots[pick];
+    s->used = ++st.uses;
     off = s->off, cpu = const_cast<uint8_t*>(s->cpu);
     return slot_wait(d, s->seq);
 }
@@ -1842,7 +1851,6 @@ bool stage_used(Device& d, uint32_t bytes) {
     if (!(st.slots[st.next_slot].seq = stage_fence(d))) return false;
     push_kick(d);
     st.burst += bytes;
-    st.next_slot = static_cast<uint32_t>((st.next_slot + 1) % st.slots.size());
     return true;
 }
 
