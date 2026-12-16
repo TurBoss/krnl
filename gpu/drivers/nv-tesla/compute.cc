@@ -220,11 +220,14 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
 
     const uint32_t* ls = st.cs_ir->local_size;
     {
-        Pb pb(d, 64 + 6 * kCpGlobals + 6 * kCbSlots + 4 + sizeof(words) / 4 + 4 * kHwUnits);
+        Pb pb(d, 80 + 6 * kCpGlobals + 6 * kCbSlots + 4 + sizeof(words) / 4 + 4 * kHwUnits);
         if (!pb.ok()) return false;
         pipe_order(d, pb);
         pb.mthd(kCp, cCodeCbFlush, 0);
         if (tex_mask) { // nv50_compute_validate_textures / samplers
+            const uint64_t tic_va = a.txc.va(), tsc_va = tic_va + 0x10000;
+            pb.mthd(kCp, cTicAddress, hi(tic_va), lo(tic_va), kTexEntries - 1);
+            pb.mthd(kCp, cTscAddress, hi(tsc_va), lo(tsc_va), kTexEntries - 1);
             if (tex_written) pb.mthd(kCp, cTicFlush, 0), pb.mthd(kCp, cTscFlush, 0);
             pb.mthd(kCp, cTexCacheCtl, 0x20); // texels may have been rendered or uploaded since
             for (uint32_t u = 0; u < kHwUnits; ++u)
@@ -232,6 +235,13 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
                     pb.mthd(kCp, cBindTsc, tic[u] << 12 | u << 4 | 1);
                     pb.mthd(kCp, cBindTic, tic[u] << 9 | u << 1 | 1);
                 }
+        }
+        // all state per dispatch as Mesa: GLOBAL(15) programmed once at init read a stale base after 3D work (G86)
+        cp_local(pb, a);
+        pb.mthd(kCp, cStackAddress, hi(a.stack.va()), lo(a.stack.va()));
+        if (p.flush_slot) {
+            const uint64_t f = a.cp_flush.va();
+            pb.mthd(kCp, cGlobal + kG80FlushSlot * 0x20, hi(f), lo(f), 0, kG80FlushBytes - 1, 1);
         }
         for (uint32_t b = 0; b < kG80CsBufs; ++b)
             if (p.gmem_mask >> b & 1) pb.mthd(kCp, cGlobal + b * 0x20, hi(gva[b]), lo(gva[b]), 0, glim[b], 1);
@@ -246,11 +256,9 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
                 const P::CBuf& cb = st.cb[2][b - 1];
                 const uint64_t va = va_of(d, cb.mem.vram);
                 pb.mthd(kCp, cCbDefAddress, hi(va), lo(va), idx << 16 | (((cb.bytes + 0xff) & ~0xffu) & 0xffff));
-                a.cp_obj[b] = va;
-            } else if (a.cp_obj[b]) {
+            } else {
                 const uint64_t va = a.cp_cb.va() + cb_offset(0, b);
                 pb.mthd(kCp, cCbDefAddress, hi(va), lo(va), idx << 16 | (cb_bytes(b) & 0xffff));
-                a.cp_obj[b] = 0;
             }
             pb.mthd(kCp, cSetProgramCb, idx << 12 | b << 8 | 1);
         }

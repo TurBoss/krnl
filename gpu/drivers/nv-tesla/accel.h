@@ -278,7 +278,6 @@ struct Accel {
     Mem cp_cb, cp_flush, cp_shared;
     uint32_t cp_groups = 0, cp_group_bytes = 0;
     bool cp_ok = false; // COMPUTE initialised without PGRAPH errors
-    uint64_t cp_obj[kCbSlots]{}; // buffer object VA bound in place of the driver buffer, 0: none
 };
 
 // 2D surface: pitch, or block-linear tile mode 0 through the BLOCKLINEAR view (Mesa nv50_2d_transfer_rect).
