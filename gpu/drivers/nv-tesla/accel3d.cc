@@ -1415,9 +1415,11 @@ uint32_t stage_fence(Device& d, bool drain = false) {
 bool report_wait(Device& d, uint32_t seq) {
     auto done = [&] { return static_cast<int32_t>(abi::le32_to_cpu(*stage_report(d)) - seq) >= 0; };
     if (done()) return true;
+    ++d.stage.stats.waits;
     push_kick(d);
     if (d.mmio.wait(2000 * kMsec, done)) return true;
     // A fence timeout reports a lost channel; PGRAPH idle without the report is a driver error
+    ++d.stage.stats.idle_waits;
     return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); }) && done();
 }
 
@@ -1994,8 +1996,23 @@ bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t
     return true;
 }
 
+// Upload counters per kStatFlips scanout flips (writes of the interval, not averaged)
+void stage_stats(Device& d) {
+    constexpr uint32_t kStatFlips = 256;
+    Staging::Stats& s = d.stage.stats;
+    if (++s.flips < kStatFlips) return;
+    if (s.writes || s.tex || s.waits) {
+        d.log("stage: flips ", s.flips, " pipe writes ", s.writes);
+        d.log("stage:  bar1 ", s.bar1, " staged ", s.staged);
+        d.log("stage:  staged bytes ", s.staged_bytes, " tex ", s.tex);
+        d.log("stage:  slot waits ", s.waits, " pgraph idle waits ", s.idle_waits);
+    }
+    s = {};
+}
+
 bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
+    stage_stats(d);
     batch_flush(d);
     uint64_t sv;
     if (!to_vram(d, off, d.base.fb_bytes, sv)) return false;

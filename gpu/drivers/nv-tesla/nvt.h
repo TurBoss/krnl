@@ -93,6 +93,11 @@ struct Staging {
     uint32_t slot_seq[kSlots]{}; // report sequence after the last copy out of each upload slot, 0 = free
     uint32_t next_slot = 0;
     uint32_t report_seq = 0; // last report sequence emitted
+    // Per interval of scanout flips: pipe writes, BAR1 stores, staged writes and bytes, slot waits, PGRAPH idle waits
+    struct Stats {
+        uint32_t flips, writes, bar1, staged, tex, waits, idle_waits;
+        uint64_t staged_bytes;
+    } stats{};
 };
 
 struct Accel;
