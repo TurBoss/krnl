@@ -1834,6 +1834,12 @@ void Lower::prologue() {
             else if (idx != first + k) fail("internal error: varying slots not contiguous");
         }
         v.file = output ? File::kOutput : File::kInput, v.index = first;
+        if (s.bi == Bi::kFragCoord && (sh.flags & kShPixelInteger)) {
+            const Val c = tmp(t);
+            emit(Op::kAdd, dst(c, 0, 0xf), src(v), msrc(m.imm_f(-0.5f, -0.5f, 0.0f, 0.0f)));
+            bind(i, c);
+            continue;
+        }
         if (unwritten)
             for (uint32_t k = 0; k < nslots; ++k) emit(Op::kMov, odst(first + k, rmask), src(fimm(0.0f)));
         if (dyn) {

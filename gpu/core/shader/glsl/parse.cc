@@ -23,6 +23,7 @@ struct Quals {
     uint32_t loc = kNone, index = kNone; // layout(location = N, index = M)
     Packing packing = Packing::kNone;    // layout(std140 / shared / packed)
     uint8_t major = 0;                   // layout(column_major: 1, row_major: 2)
+    uint8_t coord = 0;                   // layout(origin_upper_left: 1, pixel_center_integer: 2)
 };
 
 struct Parser {
@@ -34,6 +35,8 @@ struct Parser {
     uint32_t unit_syms = 0, unit_structs = 0, unit_blocks = 0; // those of earlier compilation units lie below
     Packing def_packing = Packing::kShared; // layout(...) uniform;
     uint8_t def_major = 1;
+    bool coord_used = false, coord_decl = false; // gl_FragCoord used, and redeclared with the layout qualifiers
+    uint8_t coord = 0;
     bool builtin = false, dead = false, failed = false;
     uint32_t cur_fn = kNone;
     bool saw_return = false; // the function body being parsed has a return statement
@@ -267,6 +270,7 @@ struct Parser {
 uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
     Symbol& s = sh.syms[sid];
     s.flags |= kSymUsed;
+    coord_used |= s.bi == Bi::kFragCoord;
     if (s.qual == Qual::kConst && s.value != kNone) {
         const uint32_t n = node(NK::kConst, s.type, at, s.value);
         return n;
@@ -1124,6 +1128,11 @@ bool Parser::parse_layout(Quals& q, bool member) {
                 if (layout_name(nm, kMajor[k])) q.major = static_cast<uint8_t>(k + 1), known = true;
             if (known) continue;
         }
+        if (ext[kExtFragCoord] && !member) {
+            const uint8_t c = str_eq(nm, "origin_upper_left") ? 1 : str_eq(nm, "pixel_center_integer") ? 2 : 0;
+            q.coord |= c;
+            if (c) continue;
+        }
         const bool is_loc = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "location");
         const bool is_idx = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "index");
         if (!is_loc && !is_idx) {
@@ -1143,6 +1152,14 @@ bool Parser::parse_layout(Quals& q, bool member) {
     } while (accept(T::kComma));
     if (!expect(T::kRParen, "expected ')' after layout qualifiers")) return false;
     const bool blk = q.packing != Packing::kNone || q.major;
+    if (q.coord) {
+        const bool in = is(T::kVarying) || is(T::kIn);
+        if (!in || blk || q.loc != kNone || q.index != kNone) {
+            error(at, "fragment coordinate layout qualifiers only apply to 'in vec4 gl_FragCoord'");
+            return false;
+        }
+        return true;
+    }
     if (blk) {
         if (!member && (!is(T::kUniform) || q.loc != kNone || q.index != kNone)) {
             error(at, "uniform block layout qualifiers must be followed by 'uniform'");
@@ -1518,6 +1535,13 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
         else s->type.array = t.array;
         return;
     }
+    // GL_ARB_fragment_coord_conventions: before any use, and always with the same qualifiers
+    if (s && s->bi == Bi::kFragCoord && ext[kExtFragCoord] && t == s->type && !q.interp && !q.centroid && !q.invariant) {
+        if (coord_used) error(nm, "gl_FragCoord redeclared after its first use");
+        else if (coord_decl && coord != q.coord) error(nm, "gl_FragCoord redeclared with different layout qualifiers");
+        coord_decl = true, coord = q.coord;
+        return;
+    }
     const bool color = s && (s->bi == Bi::kFrontColor || s->bi == Bi::kBackColor || s->bi == Bi::kFrontSecondaryColor ||
                              s->bi == Bi::kBackSecondaryColor || s->bi == Bi::kColor || s->bi == Bi::kSecondaryColor);
     if (color && q.io && t == s->type) {
@@ -1562,6 +1586,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         redeclare_builtin(q, t, nm, init);
         return kNone;
     }
+    if (q.coord) error(nm, "fragment coordinate layout qualifiers only apply to gl_FragCoord");
     if (const Ent* prev = lookup_local(nm.val)) {
         // An implicitly sized array may be redeclared with a size (GLSL 1.20 section 4.1.9)
         Symbol* ps = prev->kind == kEntVar ? &sh.syms[prev->id] : nullptr;
@@ -2318,7 +2343,8 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         s.flags |= kSymBuiltin;
         if (ro) s.flags |= kSymReadOnly;
     }
-    bool failed = false;
+    bool failed = false, coord_use = false, coord_decl = false, coord_ok = true;
+    uint8_t coord = 0;
     for (uint32_t u = 0; u < n; ++u) {
         for (Function& f : out.fns) f.flags &= static_cast<uint8_t>(~kFnVisible);
         Parser up(out, toks, ext);
@@ -2333,7 +2359,18 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         up.run(false);
         if (u + 1 == n) up.finish();
         failed |= up.failed;
+        if (up.coord_decl) {
+            coord_ok &= !coord_decl || coord == up.coord;
+            coord_decl = true, coord = up.coord;
+        } else {
+            coord_use |= up.coord_used;
+        }
     }
+    if (!coord_ok || (coord_decl && coord_use)) {
+        log_str(out.log, "error: gl_FragCoord must be redeclared alike in all fragment shaders using it\n");
+        failed = true;
+    }
+    out.flags |= (coord & 1 ? kShUpperLeft : 0u) | (coord & 2 ? kShPixelInteger : 0u);
     ok = !failed && !out.nodes.failed() && !out.syms.failed() && !out.consts.failed() && !out.lists.failed() &&
          !out.fns.failed() && !out.names.pool.failed();
     if (!ok && !failed) log_str(out.log, "error: out of memory\n");

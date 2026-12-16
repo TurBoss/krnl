@@ -113,7 +113,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShInvariantAll = 1u << 4, // #pragma STDGL invariant(all)
                    kShFixedFunction = 1u << 5, // stand-in for a fixed-function stage, set by the caller
                    kShFragOut = 1u << 6,       // writes a user-defined fragment output
-                   kShTexOffset = 1u << 7;     // texture lookups with texel offsets
+                   kShTexOffset = 1u << 7,     // texture lookups with texel offsets
+                   kShUpperLeft = 1u << 8, kShPixelInteger = 1u << 9; // layout qualifiers of gl_FragCoord
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -231,7 +232,8 @@ struct SamplerUnit {
 constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscard = 1u << 2,
                    kPrgFragDepth = 1u << 3, kPrgFragData = 1u << 4,
                    kPrgVertexId = 1u << 5,     // reads gl_VertexID, which counts from the first array element
-                   kPrgClipDistance = 1u << 6; // writes gl_ClipDistance[0..clip_distances-1]
+                   kPrgClipDistance = 1u << 6, // writes gl_ClipDistance[0..clip_distances-1]
+                   kPrgUpperLeft = 1u << 7;    // gl_FragCoord.y counts from the top (layout(origin_upper_left))
 
 struct Program {
     bool ok = false;

@@ -870,7 +870,10 @@ inline void tex_mark_defined(GlTexture& t, uint32_t face, uint32_t level) {
 // First binding fixes the target; rectangle textures start clamped and unfiltered by mipmaps (ARB_texture_rectangle)
 inline void tex_set_target(GlTexture& t, GLenum target) {
     t.target = target;
-    if (target == GL_TEXTURE_RECTANGLE) t.wrap_s = t.wrap_t = t.wrap_r = GL_CLAMP_TO_EDGE, t.min_filter = GL_LINEAR;
+    const bool ms = target == GL_TEXTURE_2D_MULTISAMPLE || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+    if (target != GL_TEXTURE_RECTANGLE && !ms) return;
+    t.wrap_s = t.wrap_t = t.wrap_r = GL_CLAMP_TO_EDGE, t.min_filter = ms ? GL_NEAREST : GL_LINEAR;
+    if (ms) t.mag_filter = GL_NEAREST;
 }
 inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
     if (id == 0u) return nullptr;
@@ -1560,6 +1563,8 @@ bool fmt_class_ok(abi::PipeFmt a, abi::PipeFmt b); // both signed, both unsigned
 bool sub_format_ok(const GlTexture& t, GLenum format, GLenum type); // sub-image pixels fit the texture, sets the error
 GlTexture* param_tex(GLenum target); // bound texture of a glTexParameter target
 void glsl_init_samples(uint32_t tex, bool zs); // initial contents of a multisampled renderbuffer
+// Sets the components in mask of a colour target to those of (0, 0, 0, 1) within the rectangle r
+void glsl_fill_components(uint32_t handle, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
 void glsl_clear_color(uint32_t i, const uint32_t v[4]); // draw buffer i to values of its type, float unless integer
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store);
 

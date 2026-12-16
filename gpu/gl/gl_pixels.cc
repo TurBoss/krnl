@@ -729,6 +729,7 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
     if (!ci && !bitmap)
         if (const GLenum e = px_error(format, type)) return set_err(e);
     if (begin_reject()) return;
+    if (draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if ((depth && !active_has_depth(g)) || ((stencil || both) && !active_has_stencil(g))) return set_err(GL_INVALID_OPERATION);
     if (!fb_raster_ok()) return;
     if (!g.raster_valid || fb_raster(GL_DRAW_PIXEL_TOKEN) || !w || !h || !pixels || !g.glsl) return;
@@ -819,7 +820,7 @@ void glint::unpack_bitmap(uint32_t w, uint32_t h, const uint8_t* src, uint8_t* o
 // Draws an unpacked bitmap (one byte per pixel) at the raster position and advances it
 void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* bits) {
     GlContext& g = ctx();
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if (!fb_draw_ok() || !g.raster_valid) return;
     if (!fb_raster(GL_BITMAP_TOKEN) && fb_raster_ok() && w && h && bits && g.glsl) {
         gpu::Vec<uint32_t> img;

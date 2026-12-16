@@ -4709,7 +4709,7 @@ void glBegin(GLenum mode) {
     if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     // An enabled program that failed to load rejects rendering (ARB_vertex_program section 2.14.1.9)
-    if (arb_invalid()) return set_err(GL_INVALID_OPERATION);
+    if (draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if (!xfb_mode_ok(mode)) return;
     fb_draw_ok();
     g.in_begin = true;

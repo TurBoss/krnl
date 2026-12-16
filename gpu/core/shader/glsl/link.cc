@@ -750,6 +750,7 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     if (vid != kNone && (use[0][vid].flags & kSymUsed)) p.flags |= kPrgVertexId;
     if (fs.flags & kShDiscard) p.flags |= kPrgDiscard;
     if (fs.flags & kShFragDepth) p.flags |= kPrgFragDepth;
+    if (fs.flags & kShUpperLeft) p.flags |= kPrgUpperLeft;
     if (fs.flags & kShFragData) p.flags |= kPrgFragData;
     check_globals();
     gather_uniforms();

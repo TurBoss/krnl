@@ -166,7 +166,7 @@ struct TexImage {
 struct MixEntry {
     const ProgObj* glsl;
     const ArbProg* arb;
-    uint32_t stage, serial;
+    uint32_t stage, serial, plain;
     ProgObj* prog;
 };
 
@@ -183,6 +183,7 @@ struct ArbEntry {
     uint32_t vs_serial;
     const ArbProg* fp;
     uint32_t fs_serial;
+    uint32_t plain; // arb_plain_units of the fragment program
     FfKey key;
     uint32_t cm; // colour material lowering of the vertex program (arb_cm_key)
     ProgObj* prog;
@@ -1849,8 +1850,16 @@ bool colors_qualified() {
     return q[0] || q[1];
 }
 
+// Window coordinates of the current fragment shader or program count from the top (ARB_fragment_coord_conventions)
+bool coord_upper_left() {
+    if (glsl_stage_owned(1)) return S()->cur->prg.flags & sl::kPrgUpperLeft;
+    const ArbProg* fp = arb_stage(1);
+    return fp && fp->prg.ok && fp->prg.origin_upper_left;
+}
+
 void emit_raster() {
     GlContext& g = ctx();
+    const bool upper = coord_upper_left();
     uint32_t w[12];
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
     w[1] = fbits(g.vp.x), w[2] = fbits(g.vp.y + g.vp.height), w[3] = fbits(g.vp.width), w[4] = fbits(-g.vp.height);
@@ -1874,7 +1883,7 @@ void emit_raster() {
            ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on<GL_VERTEX_PROGRAM_TWO_SIDE>() : g.lighting_en && g.light_two_side)
                 ? abi::kPipeRsTwoSide : 0u) |
            (g.provoking == GL_FIRST_VERTEX_CONVENTION && !S()->quads ? abi::kPipeRsFlatFirst : 0u) |
-           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | abi::kPipeRsFragCoordLowerLeft;
+           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | (upper ? 0u : abi::kPipeRsFragCoordLowerLeft);
     abi::PipeCull cull = abi::PipeCull::kNone;
     if (g.cull_en)
         cull = g.cull_face == GL_FRONT ? abi::PipeCull::kFront
@@ -1893,7 +1902,8 @@ void emit_raster() {
     uint32_t sw[35];
     hdr(sw, GpuCmdOp::kPipeSetStipple, 35);
     sw[1] = g.line_stipple_factor, sw[2] = g.line_stipple_pattern;
-    for (uint32_t i = 0; i < 32; ++i) sw[3 + i] = g.poly_stipple[i];
+    // The pattern's rows follow the fragment coordinates
+    for (uint32_t i = 0; i < 32; ++i) sw[3 + i] = g.poly_stipple[(upper ? active_fb_height(g) - 1u - i : i) & 31u];
     emit(key_of(GpuCmdOp::kPipeSetStipple), sw, 35);
 }
 
@@ -2258,7 +2268,7 @@ void emit_program_state(ProgObj& p) {
     w[1] = vs_variant_id(p), w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     sg_emit(st->sg_frag, kSgFrag, true, [] { emit_fragment_ops(); });
-    const uint32_t prim = st->points | (st->quads ? 4u : 0u) | (st->cap_pass == CapPass::kRecord ? 8u : 0u);
+    const uint32_t prim = st->points | (st->quads ? 4u : 0u) | (st->cap_pass == CapPass::kRecord ? 8u : 0u) | (coord_upper_left() ? 16u : 0u);
     sg_emit(st->sg_raster, kSgRaster, st->sg_prim == prim, [] { emit_raster(); });
     st->sg_prim = prim;
     emit_constants(p);
@@ -2694,7 +2704,7 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     w[1] = fbits(0.0f), w[2] = fbits(fh), w[3] = fbits(fw), w[4] = fbits(-fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
     hdr(w, GpuCmdOp::kPipeSetRaster, 11);
-    w[1] = abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
+    w[1] = coord_upper_left() ? 0u : abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
     w[3] = w[4] = static_cast<uint32_t>(abi::PipePolyMode::kFill);
     w[5] = w[6] = w[7] = fbits(0.0f), w[8] = w[9] = fbits(1.0f), w[10] = 0;
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
@@ -3461,6 +3471,28 @@ struct Instances {
 // --- ARB programs ---------------------------------------------------------------------------------
 
 // Stage module of an ARB program with its parameters moved to constant slot base
+// Units a fragment program samples with a shadow target while their texture has no depth: undefined by
+// ARB_fragment_program_shadow, applications expect the plain lookup
+uint32_t arb_plain_units(const ArbProg& fp) {
+    using T = gpu::shader::TexTarget;
+    uint32_t r = 0;
+    for (const gpu::shader::Sampler& sm : fp.prg.m.samplers) {
+        if (sm.target != T::kShadow1D && sm.target != T::kShadow2D && sm.target != T::kShadowRect) continue;
+        const GlTexture* t = sampler_tex(ctx(), sm.unit, sm.target);
+        if (t && t->allocated && !depth_base(t->base_fmt)) r |= 1u << sm.unit;
+    }
+    return r;
+}
+
+void plain_targets(gpu::shader::Module& m, uint32_t units) {
+    using T = gpu::shader::TexTarget;
+    auto plain = [](T t) { return t == T::kShadow1D ? T::k1D : t == T::kShadow2D ? T::k2D : t == T::kShadowRect ? T::kRect : t; };
+    for (gpu::shader::Sampler& sm : m.samplers)
+        if (units >> sm.unit & 1u) sm.target = plain(sm.target);
+    for (gpu::shader::Inst& in : m.code)
+        if (gpu::shader::op_info(in.op).cls == gpu::shader::OpClass::kTex && (units >> in.unit & 1u)) in.target = plain(in.target);
+}
+
 bool arb_module(const ArbProg& ap, uint32_t base, gpu::shader::Module& m) {
     namespace S = gpu::shader;
     if (!copy_module(ap.prg.m, m)) return false;
@@ -3576,7 +3608,7 @@ bool arb_lower_color_material(ProgObj& p, const ArbProg& vp, uint32_t cm, uint32
     return !m.failed();
 }
 
-ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t& alpha_off) {
+ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t plain, uint32_t& alpha_off) {
     namespace S = gpu::shader;
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
@@ -3611,6 +3643,7 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
         p->arb[1] = fp, p->arb_base[1] = slots[1], p->user_fs = true;
         S::Module m;
         ok = ok && arb_module(*fp, slots[1], m);
+        plain_targets(m, plain);
         slots[1] += static_cast<uint32_t>(fp->prg.params.size());
         // IR sampler units become program sampler indices mapped to the GL texture units
         prg.samplers.clear();
@@ -3647,7 +3680,7 @@ template <typename T> bool vec_copy(Vec<T>& d, const Vec<T>& s) {
 
 // The GLSL program's executables with the ARB program in place of its missing stage; the GLSL stage keeps
 // its constant buffer, the ARB parameters fill the other stage's
-ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) {
+ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage, uint32_t plain) {
     namespace SH = gpu::shader;
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
@@ -3662,6 +3695,7 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) 
     p->arb[stage] = &ap, p->arb_base[stage] = base, p->mix_src = p->blk_src = &g, p->user_fs = true;
     SH::Module m;
     ok = ok && arb_module(ap, base, m);
+    plain_targets(m, plain);
     if (stage == 0) {
         if (prg.strings.empty()) ok = ok && prg.strings.push('\0');
         for (const SH::Io& in : m.inputs) {
@@ -3711,11 +3745,12 @@ ProgObj* mix_resolve_program(ProgObj& glsl) {
         return &glsl;
     }
     ProgObj* p = nullptr;
+    const uint32_t plain = stage ? arb_plain_units(*ap) : 0u;
     for (const MixEntry& e : st->mix_cache)
-        if (e.glsl == &glsl && e.arb == ap && e.stage == stage && e.serial == ap->serial) p = e.prog;
+        if (e.glsl == &glsl && e.arb == ap && e.stage == stage && e.serial == ap->serial && e.plain == plain) p = e.prog;
     if (!p) {
-        if (!(p = mix_build_program(glsl, *ap, stage))) return nullptr;
-        if (!st->mix_cache.push(MixEntry{&glsl, ap, stage, ap->serial, p})) {
+        if (!(p = mix_build_program(glsl, *ap, stage, plain))) return nullptr;
+        if (!st->mix_cache.push(MixEntry{&glsl, ap, stage, ap->serial, plain, p})) {
             release_link(*p);
             gpu::destroy(p);
             return nullptr;
@@ -3740,18 +3775,18 @@ ProgObj* arb_resolve_program() {
     if (vp && !vp->prg.ok) vp = nullptr;
     if (fp && !fp->prg.ok) fp = nullptr;
     const FfKey key = vp && fp ? FfKey{} : arb_ff_key(vp, fp);
-    const uint32_t cm = arb_cm_key(vp);
+    const uint32_t cm = arb_cm_key(vp), plain = fp ? arb_plain_units(*fp) : 0u;
     for (const ArbEntry& e : st->arb_cache) {
         if (e.vp != vp || e.fp != fp || (vp && e.vs_serial != vp->serial) || (fp && e.fs_serial != fp->serial) ||
-            !(e.key == key) || e.cm != cm)
+            !(e.key == key) || e.cm != cm || e.plain != plain)
             continue;
         set_alpha_ref(*e.prog, e.alpha_off);
         return st->ff_cur = e.prog;
     }
     uint32_t alpha_off;
-    ProgObj* p = arb_build_program(vp, fp, key, cm, alpha_off);
+    ProgObj* p = arb_build_program(vp, fp, key, cm, plain, alpha_off);
     if (!p) return nullptr;
-    if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, key, cm, p, alpha_off})) {
+    if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, plain, key, cm, p, alpha_off})) {
         release_link(*p);
         gpu::destroy(p);
         return nullptr;
@@ -4870,6 +4905,25 @@ void glsl_init_samples(uint32_t tex, bool zs) {
     hdr(w, GpuCmdOp::kPipeClear, 8);
     w[1] = abi::kPipeClearNoMasks | (zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : abi::kPipeClearColor);
     w[2] = w[3] = w[4] = w[5] = w[7] = 0u, w[6] = fbits(1.0f);
+    push_words(w, 8);
+}
+
+void glsl_fill_components(uint32_t handle, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask) {
+    if (!ctx().glsl) return;
+    flush_tris();
+    uint32_t w[10];
+    hdr(w, GpuCmdOp::kPipeSetTargets, 8);
+    w[1] = 1u, w[2] = abi::kPipeNone, w[3] = w[4] = 0u, w[5] = handle, w[6] = w[7] = 0u;
+    emit(key_of(GpuCmdOp::kPipeSetTargets), w, 8);
+    hdr(w, GpuCmdOp::kPipeSetScissor, 6);
+    w[1] = 1u, w[2] = r[0], w[3] = r[1], w[4] = r[2], w[5] = r[3];
+    emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
+    hdr(w, GpuCmdOp::kPipeSetBlend, 10);
+    w[1] = w[2] = 0u, w[3] = w[4] = w[6] = w[7] = static_cast<uint32_t>(abi::PipeBlendFactor::kOne);
+    w[5] = w[8] = static_cast<uint32_t>(abi::PipeBlendEq::kAdd), w[9] = mask;
+    emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
+    hdr(w, GpuCmdOp::kPipeClear, 8);
+    w[1] = abi::kPipeClearColor, w[2] = w[3] = w[4] = w[6] = w[7] = 0u, w[5] = fmt_is_int(fmt) ? 1u : fbits(1.0f);
     push_words(w, 8);
 }
 

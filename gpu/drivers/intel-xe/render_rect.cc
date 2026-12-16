@@ -138,7 +138,11 @@ S::Module zs_fs() {
     m.emit(S::Op::kShl, S::rdst(p, 3), S::rsrc(p), S::msrc(one));
     m.emit(S::Op::kAnd, S::rdst(s, 3), S::rsrc(t), S::msrc(one));
     m.emit(S::Op::kOr, S::rdst(p, 3), S::rsrc(p), S::rsrc(s));
+    // without samples of its own the destination takes sample 0 everywhere
     m.emit(S::Op::kIShr, S::rdst(s, 3), S::rsrc(t), S::msrc(one));
+    m.emit(S::Op::kShl, S::rdst(n, 3), S::msrc(one), S::csrc(0, 0, XY));
+    m.emit(S::Op::kISub, S::rdst(n, 3), S::rsrc(n), S::msrc(one));
+    m.emit(S::Op::kAnd, S::rdst(s, 3), S::rsrc(s), S::rsrc(n));
     m.emit(S::Op::kILt, S::rdst(q, 3), S::rsrc(p), S::csrc(0, 2, XY));
     m.emit(S::Op::kIGe, S::rdst(q, 12), S::rsrc(p, XY), S::csrc(0, 2));
     m.emit(S::Op::kOr, S::rdst(q, 3), S::rsrc(q), S::rsrc(q, ZW));

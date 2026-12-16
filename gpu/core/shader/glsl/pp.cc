@@ -71,7 +71,7 @@ constexpr const char* kReserved130[] = {
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
                                      "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod",
                                      "GL_ARB_explicit_attrib_location", "GL_ARB_texture_multisample",
-                                     "GL_ARB_uniform_buffer_object"};
+                                     "GL_ARB_uniform_buffer_object", "GL_ARB_fragment_coord_conventions"};
 
 struct Lexer {
     Shader& sh;
@@ -628,8 +628,8 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
         }
     }
     // GL_ARB_explicit_attrib_location: 'layout' and global 'in' / 'out' from the #extension on
-    if ((ext[kExtExplicitAttribLoc] || ext[kExtUbo]) && t.kind == T::kIdent && t.val == layout_id) t.kind = T::kLayout;
-    if (ext[kExtExplicitAttribLoc]) {
+    if ((ext[kExtExplicitAttribLoc] || ext[kExtUbo] || ext[kExtFragCoord]) && t.kind == T::kIdent && t.val == layout_id) t.kind = T::kLayout;
+    if (ext[kExtExplicitAttribLoc] || ext[kExtFragCoord]) {
         if (t.kind == T::kIn || t.kind == T::kOut) t.flags |= kTokIo;
     }
     if (t.flags & kTokUint) {
@@ -949,7 +949,7 @@ void Pp::do_extension(const Token* t, size_t n) {
     }
     const uint32_t id = ext_id(nm);
     if (id == kNone || (id == kExtDerivatives && !sh.es) ||
-        ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc) && sh.es) ||
+        ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc || id == kExtFragCoord) && sh.es) ||
         (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
         (id == kExtTexLod && (sh.es || !sh.opt.texture_lod)) || (id == kExtTexMs && (sh.es || !sh.opt.texture_ms)) ||
         (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks))) {
@@ -1131,6 +1131,7 @@ bool Pp::run(Vec<Token>& out) {
         if (sh.opt.texture_lod) predefine("GL_ARB_shader_texture_lod", 1);
         if (v130()) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
         predefine("GL_ARB_explicit_attrib_location", 1);
+        predefine("GL_ARB_fragment_coord_conventions", 1);
     }
     while (pos < raw.size()) {
         const Token& t = raw[pos];
