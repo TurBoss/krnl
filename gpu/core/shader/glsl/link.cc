@@ -15,6 +15,7 @@ struct UniSym {
     Type type;     // declared type (from the first stage)
     uint32_t size = 0; // active array size
     uint32_t slot[kLinkStages] = {kNone, kNone, kNone}, samp = kNone; // first vec4 slot per stage
+    uint32_t unit[kLinkStages] = {kNone, kNone, kNone};                // first sampler per stage
     uint8_t comp[kLinkStages] = {};                    // first component of a packed scalar or vector
     uint8_t stages = 0;
     const Shader* init_sh = nullptr; // stage whose declaration has the initializer
@@ -282,13 +283,13 @@ void Linker::layout_uniforms() {
         if (nsm) {
             u.samp = nsamp, nsamp += nsm;
             for (uint32_t s = 0; s < stages(); ++s)
-                if (u.stages & (1u << s)) ssamp[s] += nsm;
+                if (u.unit[s] = ssamp[s]; u.stages & (1u << s)) ssamp[s] += nsm;
         }
     }
     const Options& opt = vs.opt;
     for (uint32_t s = 0; s < stages(); ++s) {
         uint32_t n = pack_uniforms(s);
-        if ((st(s).flags & kShTexOffset) && nsamp) p.sampler_lod[s] = n, n += nsamp;
+        if ((st(s).flags & kShTexOffset) && ssamp[s]) p.sampler_lod[s] = n, n += ssamp[s];
         p.uniform_vec4s[s] = n;
         if (n > opt.max_uniform_vec4s) {
             Str m;
@@ -300,8 +301,8 @@ void Linker::layout_uniforms() {
     }
     for (UniSym& u : unis)
         for (uint32_t s = 0; s < stages(); ++s)
-            if (u.sym[s] != kNone) links[s][u.sym[s]] = {u.slot[s], u.samp, u.size, false, u.comp[s]};
-    if (ssamp[0] > opt.max_vertex_texture_units || ssamp[1] > opt.max_texture_image_units || ssamp[2] > opt.max_geometry_texture_units || nsamp > 32)
+            if (u.sym[s] != kNone) links[s][u.sym[s]] = {u.slot[s], u.unit[s], u.size, false, u.comp[s]};
+    if (ssamp[0] > opt.max_vertex_texture_units || ssamp[1] > opt.max_texture_image_units || ssamp[2] > opt.max_geometry_texture_units || nsamp > opt.max_combined_texture_units)
         error("too many samplers");
     p.samplers.resize(nsamp);
     for (const UniSym& u : unis) {
@@ -351,9 +352,12 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
         un.sampler = samp;
         un.rows = un.cols = 1;
         for (uint32_t i = 0; i < cnt; ++i)
-            if (samp + i < p.samplers.size())
-                p.samplers[samp + i] = {static_cast<uint32_t>(p.uniforms.size()), i, samp_target(e.samp), u.stages, samp_ret(e.ret),
-                                        e.samp == Samp::kBuffer};
+            if (samp + i < p.samplers.size()) {
+                SamplerUnit& su = p.samplers[samp + i];
+                su = {static_cast<uint32_t>(p.uniforms.size()), i, samp_target(e.samp), u.stages, samp_ret(e.ret), e.samp == Samp::kBuffer};
+                for (uint32_t s = 0; s < stages(); ++s)
+                    if (u.stages & (1u << s)) su.unit[s] = static_cast<uint8_t>(u.unit[s] + samp + i - u.samp);
+            }
     } else {
         for (uint32_t s = 0; s < stages(); ++s)
             if (slot[s] != kNone) un.offset[s] = slot[s] * 4 + (top ? u.comp[s] : 0u);

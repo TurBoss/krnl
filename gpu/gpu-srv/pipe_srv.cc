@@ -1375,7 +1375,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
                               static_cast<uint8_t>(n), static_cast<uint8_t>(buf), static_cast<uint16_t>(off)};
         }
         pc.nso = nb, pc.so_append = arg(1) & abi::kPipeStreamAppend, st.dirty |= pipe::kDirtyVertex;
-        if (!pc.so_append) pc.so_vertices = 0;
+        if (nb && !pc.so_append) pc.so_vertices = 0;
         return 0;
     }
     case GpuCmdOp::kPipeSetConstants: {

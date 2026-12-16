@@ -301,7 +301,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetStreamOut   = 0x0223, // [hdr, nbuffers (0..4, 0 = off) | kPipeStreamAppend, ndecls, PipeStreamBuffer * nbuffers,
                                   //  PipeStreamDecl * ndecls (ascending offsets per buffer)]: draws write the vertices
                                   //  of their points, lines and triangles from the start of every buffer range, as
-                                  //  long as whole primitives fit in all of them
+                                  //  long as whole primitives fit in all of them. With kPipeStreamAppend they continue
+                                  //  after the last vertex written, also across switching recording off in between
     kPipeSetSamples     = 0x0224, // [hdr, mask (bit s enables sample s), flags (kPipeMs*)]
     // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
     // kPipeSetSampler addresses the compute shader. Commands run in order: a dispatch's writes are visible to

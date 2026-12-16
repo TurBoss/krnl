@@ -29,7 +29,7 @@ bool xfb_mode_ok(GLenum mode) {
     const GlXfb& x = g.xfb;
     if (!x.active && !gs_active()) return true;
     const GLenum out = glsl_draw_class(mode);
-    bool ok = out && (!x.active || x.mode == out);
+    bool ok = out != kNoDrawClass && (!x.active || x.mode == out);
     const uint32_t n = x.active ? glsl_capture_buffers() : 0u;
     for (uint32_t i = 0; ok && i < n; ++i) {
         const GlBuffer* b = find_buf(g, x.bind[i].buf);

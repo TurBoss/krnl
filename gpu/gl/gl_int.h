@@ -84,7 +84,7 @@ using gpu::core::util::ScreenTri;
 constexpr size_t kMatrixStackDepth = 32;
 // ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
 constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
-constexpr size_t kMaxTexUnits      = 32; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
+constexpr size_t kMaxTexUnits      = 48; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
@@ -963,6 +963,7 @@ size_t xfb_room(const GlXfbBinding& b); // bytes of the buffer range
 void prim_queries(bool on);
 bool gs_ok();     // geometry shaders, adjacency primitives and layered framebuffers
 bool gs_active(); // the program in use has a geometry shader
+constexpr GLenum kNoDrawClass = 0xffffffffu;
 GLenum glsl_draw_class(GLenum mode);
 void xfb_buffer_deleted(uint32_t id);
 bool xfb_indexed(GLenum target, GLuint index, GLint& v);

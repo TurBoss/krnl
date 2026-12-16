@@ -246,6 +246,7 @@ struct SamplerUnit {
     TexRet ret = TexRet::kFloat; // isampler* / usampler* read integer textures
     bool buffer = false; // samplerBuffer types, whose target is k1D
     bool scalar = false; // shadow lookups return the comparison result itself instead of a vec4 (GLSL 1.30)
+    uint8_t unit[kLinkStages] = {}; // sampler of each stage's IR
 };
 
 // Program flags
@@ -273,7 +274,7 @@ struct Program {
     Vec<uint32_t> defaults[kLinkStages];   // initial constant buffer image per stage, 4 lanes per vec4 slot
     uint32_t uniform_vec4s[kLinkStages] = {}; // constant buffer size per stage in vec4 slots
     uint32_t spare[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot}; // word of a component no uniform uses, per stage (kNoSlot: none)
-    // First of the vec4 slots libGL fills with (LOD bias, min, max, 0), one per sampler index, per stage
+    // First of the vec4 slots libGL fills with (LOD bias, min, max, 0), one per sampler of the stage's IR
     uint32_t sampler_lod[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot};
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n

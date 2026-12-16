@@ -2040,7 +2040,7 @@ float sampling_lod_bias(const GlContext& g, uint32_t unit, const GlSampling& sm)
 // Typed texture view and sampler of every sampler index the program uses.
 void emit_textures(const ProgObj& p) {
     GlContext& g = ctx();
-    for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i) {
+    for (uint32_t i = 0; i < p.prg.samplers.size(); ++i) {
         const sl::SamplerUnit& su = p.prg.samplers[i];
         const uint32_t unit = p.units[i];
         uint32_t k = sampler_tgt(su);
@@ -2051,10 +2051,11 @@ void emit_textures(const ProgObj& p) {
             const uint32_t h = t && tex_buffer_view(*t, v) ? mirror(t->buffer) : 0u;
             for (uint32_t s = 0; h && s < sl::kLinkStages; ++s) {
                 if (!(su.stages & (1u << s))) continue;
+            const uint32_t at = su.unit[s];
                 uint32_t w[8];
                 hdr(w, GpuCmdOp::kPipeSetTexBuffer, 8);
-                w[1] = pipe_stage(s), w[2] = i, w[3] = h, w[4] = static_cast<uint32_t>(v.fmt), w[5] = v.offset, w[6] = v.elements, w[7] = v.swizzle;
-                emit(kKeyTex + s * kMaxUnits + i, w, 8);
+                w[1] = pipe_stage(s), w[2] = at, w[3] = h, w[4] = static_cast<uint32_t>(v.fmt), w[5] = v.offset, w[6] = v.elements, w[7] = v.swizzle;
+                emit(kKeyTex + s * kMaxUnits + at, w, 8);
             }
             if (h) continue;
             k = kTgt1D, t = nullptr;
@@ -2074,27 +2075,28 @@ void emit_textures(const ProgObj& p) {
         const uint32_t handle = t ? t->pipe_handle : absent_tex(k, shadow, su.ret);
         for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
             if (!(su.stages & (1u << s))) continue;
+            const uint32_t at = su.unit[s];
             uint32_t w[20];
             hdr(w, GpuCmdOp::kPipeSetTexture, 8);
-            w[1] = pipe_stage(s), w[2] = i, w[3] = handle;
+            w[1] = pipe_stage(s), w[2] = at, w[3] = handle;
             w[4] = static_cast<uint32_t>(k == kTgt2DMS ? abi::PipeTexTarget::k2DMS : k == kTgt2DMSArray ? abi::PipeTexTarget::k2DMSArray : k < kTgtCount ? pipe_target(tgt_enum(k)) : abi::PipeTexTarget::k2D);
             w[5] = t ? swizzle(*t, su.scalar) : abi::kPipeSwz0 | abi::kPipeSwz0 << 8 | abi::kPipeSwz0 << 16 | abi::kPipeSwz1 << 24;
             w[6] = base, w[7] = last;
             // Stored values of sRGB images without decoding (EXT_texture_sRGB_decode)
             const bool raw = t && sm->srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t->pipe_fmt) != t->pipe_fmt;
             if (raw) hdr(w, GpuCmdOp::kPipeSetTexture, 11), w[8] = w[9] = 0u, w[10] = static_cast<uint32_t>(raw_fmt(t->pipe_fmt));
-            emit(kKeyTex + s * kMaxUnits + i, w, raw ? 11u : 8u);
+            emit(kKeyTex + s * kMaxUnits + at, w, raw ? 11u : 8u);
             hdr(w, GpuCmdOp::kPipeSetSampler, 18);
             if (!t) {
                 const uint32_t edge = wrap(GL_CLAMP_TO_EDGE), nearest = static_cast<uint32_t>(abi::PipeFilter::kNearest);
-                const uint32_t def[17] = {pipe_stage(s), i, edge, edge, edge, nearest, nearest,
+                const uint32_t def[17] = {pipe_stage(s), at, edge, edge, edge, nearest, nearest,
                                           static_cast<uint32_t>(abi::PipeMipFilter::kNone), 0u, 0u, 0u, 1u,
                                           shadow ? 0u : abi::kPipeNone}; // GL_NEVER
                 __builtin_memcpy(w + 1, def, sizeof(def));
-                emit(kKeySamp + s * kMaxUnits + i, w, 18);
+                emit(kKeySamp + s * kMaxUnits + at, w, 18);
                 continue;
             }
-            w[1] = pipe_stage(s), w[2] = i, w[3] = wrap(sm->wrap_s), w[4] = wrap(sm->wrap_t), w[5] = wrap(sm->wrap_r);
+            w[1] = pipe_stage(s), w[2] = at, w[3] = wrap(sm->wrap_s), w[4] = wrap(sm->wrap_t), w[5] = wrap(sm->wrap_r);
             const GLenum mf = sm->min_filter;
             const bool min_lin = mf == GL_LINEAR || mf == GL_LINEAR_MIPMAP_NEAREST || mf == GL_LINEAR_MIPMAP_LINEAR;
             w[6] = static_cast<uint32_t>(min_lin ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest);
@@ -2113,7 +2115,7 @@ void emit_textures(const ProgObj& p) {
             // Faces of cube maps filter by themselves without GL_TEXTURE_CUBE_MAP_SEAMLESS
             const bool faces = k == kTgtCube && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
             if (faces) hdr(w, GpuCmdOp::kPipeSetSampler, 19), w[18] = abi::kPipeSamplerCubeFaces;
-            emit(kKeySamp + s * kMaxUnits + i, w, faces ? 19u : 18u);
+            emit(kKeySamp + s * kMaxUnits + at, w, faces ? 19u : 18u);
         }
     }
 }
@@ -2130,8 +2132,8 @@ void update_sampler_lod(ProgObj& p) {
         const GlSampling& sm = unit_sampling(g, p.units[i], *t);
         const float v[3] = {sampling_lod_bias(g, p.units[i], sm), sm.min_lod, sm.max_lod};
         for (uint32_t s = 0; s < sl::kLinkStages; ++s)
-            for (uint32_t c = 0; c < 3 && p.prg.sampler_lod[s] != sl::kNoSlot; ++c) {
-                uint32_t& w = p.cb[s][(p.prg.sampler_lod[s] + i) * 4u + c];
+            for (uint32_t c = 0; c < 3 && p.prg.sampler_lod[s] != sl::kNoSlot && (p.prg.samplers[i].stages >> s & 1u); ++c) {
+                uint32_t& w = p.cb[s][(p.prg.sampler_lod[s] + p.prg.samplers[i].unit[s]) * 4u + c];
                 if (w != fbits(v[c])) w = fbits(v[c]), ++p.cb_gen[s];
             }
     }
@@ -2269,7 +2271,7 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
 
 void refresh_textures(const ProgObj& p) {
     GlContext& g = ctx();
-    for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i)
+    for (uint32_t i = 0; i < p.prg.samplers.size(); ++i)
         if (GlTexture* t = p.units[i] == kPixImageUnit ? nullptr : sampler_tex(g, p.units[i], sampler_tgt(p.prg.samplers[i]));
             t && t->pipe_stale)
             tex_pipe_refresh(*t);
@@ -3095,8 +3097,8 @@ bool glsl_stage_owned(uint32_t stage) {
 }
 
 uint32_t glsl_max_version() { return S() ? S()->opt.max_version : 0u; }
-// GL primitive class the last vertex stage of a draw of mode outputs: GL_POINTS, GL_LINES or GL_TRIANGLES; 0 when the
-// geometry shader takes other primitives
+// GL primitive class the last vertex stage of a draw of mode outputs: GL_POINTS, GL_LINES or GL_TRIANGLES;
+// kNoDrawClass when the geometry shader takes other primitives
 GLenum glsl_draw_class(GLenum mode) {
     using P = gpu::shader::GsPrim;
     const GLenum in = mode == GL_POINTS ? GL_POINTS
@@ -3105,7 +3107,7 @@ GLenum glsl_draw_class(GLenum mode) {
     const gpu::shader::Module& gs = S()->cur->prg.gs;
     const bool adj = mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY;
     const P want = in == GL_POINTS ? P::kPoints : in == GL_LINES ? (adj ? P::kLinesAdj : P::kLines) : adj ? P::kTrianglesAdj : P::kTriangles;
-    if (gs.gs_in != want || (mode >= GL_QUADS && mode <= GL_POLYGON)) return 0u;
+    if (gs.gs_in != want || (mode >= GL_QUADS && mode <= GL_POLYGON)) return kNoDrawClass;
     return gs.gs_out == P::kPoints ? GL_POINTS : gs.gs_out == P::kLines ? GL_LINES : GL_TRIANGLES;
 }
 
@@ -3848,7 +3850,7 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
         for (S::Sampler& sm : m.samplers) {
             const uint8_t idx = static_cast<uint8_t>(prg.samplers.size());
             sl::SamplerUnit su;
-            su.target = sm.target, su.stages = 2;
+            su.target = sm.target, su.stages = 2, su.unit[1] = idx;
             prg.samplers.push(su);
             p->units.push(sm.unit);
             index_of[sm.unit] = idx;
@@ -3910,7 +3912,7 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage, 
         for (SH::Sampler& sm : m.samplers) {
             const uint8_t idx = static_cast<uint8_t>(prg.samplers.size());
             sl::SamplerUnit su;
-            su.target = sm.target, su.stages = 2;
+            su.target = sm.target, su.stages = 2, su.unit[1] = idx;
             ok = ok && idx < kMaxUnits && prg.samplers.push(su) && p->units.push(sm.unit);
             index_of[sm.unit] = idx;
             sm.unit = idx;
@@ -4828,7 +4830,7 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
     for (uint8_t u : src.units) ok = ok && p->units.push(u);
     const uint8_t img = static_cast<uint8_t>(prg.samplers.size());
     sl::SamplerUnit isu;
-    isu.target = SH::TexTarget::k2D, isu.stages = 2;
+    isu.target = SH::TexTarget::k2D, isu.stages = 2, isu.unit[1] = img;
     ok = ok && img < kMaxUnits && prg.samplers.push(isu) && p->units.push(kPixImageUnit);
     // Image coordinates in the varying after the fragment stage's own
     uint8_t vary = 0;
