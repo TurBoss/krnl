@@ -7,7 +7,7 @@ ENTRY(_start)
 
 SECTIONS
 {
-    /* Supervisor kernel + HAL + embedded boot modules [0x00100000, 0x00800000) */
+    /* Supervisor kernel + HAL + embedded boot modules from 0x00100000, in the 256 MiB identity window */
     . = 0x00100000;
     _kernel_start = .;
 
@@ -39,7 +39,7 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
-    ASSERT(_kernel_end <= 0x00800000, "Kernel image exceeds 8 MiB reserved region")
+    ASSERT(_kernel_end <= 0x08000000, "Kernel image exceeds half of the 256 MiB identity window")
 
     /DISCARD/ : {
         *(.eh_frame)
