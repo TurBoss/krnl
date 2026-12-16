@@ -352,6 +352,7 @@ bool tls_reserve(Device& d, uint32_t bytes) {
     if (!grown) m = d.alloc(d.gpu_heap, old, 0x10000);
     if (!m) return d.fail("accel3d: TLS area lost");
     a.tls = m;
+    d.log("accel3d: TLS ", m.va(), " bytes ", m.size);
     if (grown) a.tls_thread = t;
     Pb pb(d, 8);
     if (!pb.ok()) return false;

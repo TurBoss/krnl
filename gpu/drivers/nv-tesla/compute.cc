@@ -100,6 +100,7 @@ void cp_start(Device& d) {
     if (!fence_wait(d, seq)) return; // the channel is lost: no 2D/3D either
     a.cp_ok = !err;
     if (err) d.log("accel3d: compute init failed, compute off");
+    else d.log("accel3d: compute up, stack ", a.stack.va(), " bytes ", a.stack.size);
 }
 
 namespace {
@@ -128,6 +129,7 @@ uint32_t shared_reserve(Device& d, uint32_t group_bytes, uint32_t want) {
     if (!a.cp_shared && old) a.cp_shared = d.alloc(d.gpu_heap, old, 0x100);
     const uint64_t n = a.cp_shared.size / group_bytes;
     a.cp_group_bytes = group_bytes, a.cp_groups = static_cast<uint32_t>(n > want ? want : n);
+    d.log("compute: shared area ", a.cp_shared.va(), " bytes ", a.cp_shared.size);
     return a.cp_groups;
 }
 
