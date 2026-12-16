@@ -257,6 +257,7 @@ struct Cg {
 
     // Fixed and whole-program registers
     uint32_t r_tab = kNone, r_cb = kNone, r_vtab = kNone, r_base_inst = kNone, r_prim = kNone, r_wave_off = kNone;
+    uint32_t r_vsprim = kNone;
     uint32_t r_scr = kNone; // scratch V#
     uint32_t r_sbuf = kNone, r_ngrp = kNone, r_img = kNone; // CS storage buffer table, workgroup counts, images
     uint32_t r_live = kNone, r_run = kNone;
@@ -3047,7 +3048,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     uint32_t hw_vgprs = v_inputs;
     // VS stream output: the system SGPRs streamout config, write index and a buffer offset each follow the user ones;
     // ES: es2gs offset; GS: gs2vs offset and wave id
-    const bool es = g.vs && opts.es, copy = g.vs && opts.gs_copy_max;
+    const bool es = g.vs && opts.es, copy = g.vs && opts.gs_copy_max, vs_primid = g.vs && !es && !copy && opts.vs_primid;
+    out_meta.vs_primid = vs_primid;
     const gpu::pipe::StreamOut* so = g.vs && !es && opts.so && opts.so->nbuf ? opts.so : nullptr;
     const uint32_t hw_sgprs = g.cs   ? kGcnCsSgprs
                               : so   ? kGcnVsUserSgprs + 2u + so->nbuf + 1u
@@ -3079,6 +3081,10 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         uint32_t iid = kNone;
         g.sop1(kSMovB64, R(g.r_live), H(kExec));
         g.sop1(kSMovB64, R(g.r_run), H(kExec));
+        if (vs_primid) { // VSPrimID in v2 (VGT_PRIMITIVEID_EN), exported for the FS
+            g.r_vsprim = g.vreg(Rc::kV);
+            g.copy(R(g.r_vsprim), R(g.fixed(Rc::kV, 2)));
+        }
         // copy shader: input i (GS output i) component c at GSVS dword (i * 4 + c) * max * 16 + VGPR0 (radeonsi)
         Opd ring, vo;
         if (copy) {
@@ -3139,6 +3145,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             g.wait_vm();
             for (uint8_t c = 0; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), R(v.v, c));
         }
+        if (vs_primid && hw_vgprs < 3u) hw_vgprs = 3u;
     } else if (g.gs) {
         // v0, v1 vertex offsets 0, 1, v2 primitive id, v3..v6 offsets 2..5, v7 invocation id (SI-VI)
         g.r_vtab = g.fixed(Rc::kS, 0, 2);
@@ -3379,6 +3386,12 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             }
         }
         if (pos_idx < 0) return false;
+        if (vs_primid) {
+            if (params >= GcnPipeShader::kMaxParams) return false;
+            out_meta.varyings[params] = {S::Sem::kPrimitiveId, 0, S::Interp::kFlat};
+            const Opd v[4] = {R(g.r_vsprim), {}, {}, {}};
+            g.exp(static_cast<uint8_t>(32u + params++), v, 0x1, 0); // .x, an integer
+        }
         out_meta.num_params = params;
         // position vectors after POS0 come packed in the order the PA takes them: misc (point size x, layer z),
         // then clip distances 0..3 and 4..7 (radeonsi's VS_OUT_MISC_VEC_ENA, VS_OUT_CCDIST0/1_VEC_ENA)

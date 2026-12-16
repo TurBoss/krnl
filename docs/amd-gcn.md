@@ -180,9 +180,12 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   layers, 3D slices) store their layers at that stride; linear surfaces must have it as layer stride
   ("layered colour target layout" n); depth needs the stencil plane at the depth pitch ("layered depth
   target layout"). Clears of layered targets draw one rectangle per layer.
+- **Primitive id without a GS** (radeonsi vs_export_prim_id): an FS reading it gets a VS variant that
+  copies VSPrimID (v2) into a flat parameter after the others, with VGT_PRIMITIVEID_EN, VGT_GS_MODE
+  SCENARIO_A and VGPR_COMP_CNT 2 (3 with the instance id). How the VGT numbers quads, quad strips and
+  polygons is not checked on hardware yet.
 - **Refused by name:** "geometry output size" (a GS lane's vertices reach 16 KiB), "geometry input
-  primitive", "geometry rings", and "primitive id without a geometry shader" (the VS does not export
-  the VGT primitive id yet).
+  primitive", "geometry rings".
 
 ## Multisampling (planned)
 
