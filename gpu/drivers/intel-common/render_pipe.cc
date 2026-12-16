@@ -102,7 +102,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
-    c.max_gather_comps = hw.max_gather_comps;
+    c.max_gather_comps = hw.max_gather_comps, c.max_aniso = 16;
     c.samples_bits = c.timer_bits = 64, c.sample_counts = hw.samples;
 }
 
