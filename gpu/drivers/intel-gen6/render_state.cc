@@ -504,7 +504,8 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
     g.OutputVertexSize = (gs.vue_slots + 1) / 2 * 2 - 1;
     g.ControlDataFormat = T3DSTATE_GS::GSCTL_CUT, g.ControlDataHeaderSize = gs.gs_ctl_hwords;
-    g.ReorderMode = T3DSTATE_GS::TRAILING;
+    // the provoking vertex of the odd triangles of a strip keeps its place
+    g.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_GS::LEADING : T3DSTATE_GS::TRAILING;
     if (gs.scratch) g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]), g.ScratchSpaceBasePointer = r.scratch[2].gtt;
     put_cmd(b, g);
 }
