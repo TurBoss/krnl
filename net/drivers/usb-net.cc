@@ -1,0 +1,323 @@
+// USB network functions: probing, transfer queues and link state
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/usb-net.h"
+
+namespace net {
+namespace {
+
+constexpr uint8_t  kReqSetPacketFilter = 0x43u;
+constexpr uint16_t kFilterAllMulticast = 1u << 1, kFilterDirected = 1u << 2, kFilterBroadcast = 1u << 3;
+constexpr uint8_t  kNotifyConnection = 0x00u;
+
+constexpr uint32_t kRxBytes = 128u * 1024u, kTxBytes = 64u * 1024u; // queued in each direction
+constexpr uint32_t kTxDirect = 2; // with fewer transfers under way a frame is sent at once instead of collected
+
+inline UsbNet* self(NicDev* n) { return reinterpret_cast<UsbNet*>(n); }
+
+void rx_fill(UsbNet* d) {
+    for (uint32_t i = 0; i < d->rx.bufs; ++i) {
+        if (!d->held[i]) (void)usb::usb_pipe_submit(d->hcd, &d->rx, i, d->rx_size);
+    }
+}
+
+void rx_release(UsbNet* d, uint32_t buf) {
+    if (--d->held[buf] == 0u && !d->gone) (void)usb::usb_pipe_submit(d->hcd, &d->rx, buf, d->rx_size);
+}
+
+void recover(UsbNet* d, usb::UsbPipe* p) {
+    if (!usb::usb_pipe_recover(d->hcd, p)) d->gone = true;
+}
+
+bool tx_full(const UsbNet* d) {
+    // A buffer takes up to two transfers.
+    return d->tx_busy == d->tx.bufs || d->tx.tail - d->tx.head + 2u > d->tx.slots;
+}
+
+void tx_flush(UsbNet* d) {
+    const uint32_t buf = d->tx_open;
+    if (d->ops->tx_end) d->ops->tx_end(d, d->tx.data(buf));
+    d->tx_open = usb::kNoBuf;
+    if (!usb::usb_pipe_submit(d->hcd, &d->tx, buf, d->tx_len)) return;
+    d->tx_next = buf + 1u == d->tx.bufs ? 0u : buf + 1u;
+    ++d->tx_busy;
+    if (d->ops->send_zlp && d->tx_len % d->tx.max_pkt == 0u) (void)usb::usb_pipe_submit(d->hcd, &d->tx, usb::kNoBuf, 0u);
+}
+
+void tx_reap(UsbNet* d) {
+    usb::UsbXfer x{};
+    while (!d->gone && usb::usb_pipe_next(d->hcd, &d->tx, &x)) {
+        if (x.state != usb::XferState::kDone) {
+            recover(d, &d->tx);
+            d->tx_busy = 0;
+            break;
+        }
+        if (x.buf != usb::kNoBuf) --d->tx_busy;
+    }
+    if (!d->gone && d->tx_open != usb::kNoBuf && d->tx_busy < kTxDirect) tx_flush(d);
+}
+
+void net_tx_poll(NicDev* n) {
+    tx_reap(self(n));
+    usb_net_poll_notify(self(n));
+}
+
+void net_tx_frame(NicDev* n, abi::IoRing& ring, const uint8_t* frame, size_t size) {
+    auto* d = self(n);
+    if (!size || size > d->max_frame) return;
+    const uint32_t len = static_cast<uint32_t>(size);
+    tx_reap(d);
+    if (d->gone) return;
+    if (d->tx_open != usb::kNoBuf && !d->ops->tx_add(d, d->tx.data(d->tx_open), frame, len)) tx_flush(d);
+    else if (d->tx_open != usb::kNoBuf) ++d->tx_frames;
+
+    if (d->tx_open == usb::kNoBuf) {
+        for (uint32_t t = 0; tx_full(d) && t < 4096u && !d->gone; ++t) {
+            usb::usb_delay(ring, 1u);
+            tx_reap(d);
+        }
+        if (d->gone || tx_full(d)) return;
+        d->tx_len = d->tx_frames = 0;
+        if (!d->ops->tx_add(d, d->tx.data(d->tx_next), frame, len)) return;
+        d->tx_open = d->tx_next;
+        d->tx_frames = 1;
+    }
+    if (d->tx_busy < kTxDirect || d->tx_frames >= d->tx_max_frames) tx_flush(d);
+}
+
+bool net_tx_frame_direct(NicDev* /*self*/, abi::IoRing& /*ring*/, uint32_t /*shm_id*/, uint32_t /*shm_off*/, size_t /*len*/) {
+    return false;
+}
+
+bool net_rx_has_pending(const NicDev* n) {
+    auto* d = self(const_cast<NicDev*>(n));
+    if (d->gone) return false;
+    if (d->cur.buf != usb::kNoBuf) return true;
+    if (d->rx.head == d->rx.done) d->hcd->pipe_poll(d->hcd, &d->rx);
+    return d->rx.head != d->rx.done;
+}
+
+bool net_rx_pop(NicDev* n, const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out) {
+    auto* d = self(n);
+    if (d->tx_open != usb::kNoBuf) tx_reap(d); // an isolated driver is only asked for frames
+    for (;;) {
+        if (d->cur.buf != usb::kNoBuf) {
+            const uint32_t buf = d->cur.buf;
+            const uint8_t* frame = nullptr;
+            uint32_t len = 0;
+            while (d->ops->rx_next(d, d->rx.data(buf), &d->cur, &frame, &len)) {
+                if (len < kEthHeader || len > d->max_frame) continue;
+                ++d->held[buf];
+                *frame_out = frame;
+                *len_out   = len;
+                *token_out = buf;
+                return true;
+            }
+            d->cur.buf = usb::kNoBuf;
+            rx_release(d, buf);
+        }
+        usb::UsbXfer x{};
+        if (d->gone || !usb::usb_pipe_next(d->hcd, &d->rx, &x)) return false;
+        if (x.state != usb::XferState::kDone) {
+            ++d->base.rx_overflows;
+            recover(d, &d->rx);
+            if (!d->gone) rx_fill(d);
+            return false;
+        }
+        d->held[x.buf] = 1;
+        d->cur = UsbNetRx{x.buf, x.len, 0, 0, 0};
+    }
+}
+
+void net_rx_repost(NicDev* n, uint32_t token) {
+    auto* d = self(n);
+    if (token >= d->held.size() || !d->held[token]) return;
+    ++d->base.rx_reposted;
+    rx_release(d, token);
+}
+
+void net_ack_irq(NicDev* n) { self(n)->hcd->irq_ack(self(n)->hcd); }
+
+bool net_link_up(NicDev* n) {
+    auto* d = self(n);
+    usb_net_poll_notify(d);
+    return !d->gone && d->link;
+}
+
+void close(UsbNet* d) {
+    if (d->ops && d->ops->stop && !d->gone) d->ops->stop(d);
+    usb::close_controller(d->hcd);
+    d->held.reset();
+    d->rndis.msg.reset();
+}
+
+void net_stop(NicDev* n, abi::IoRing& /*ring*/) { close(self(n)); }
+
+void set_endpoint(usb::UsbPipe& p, const usb::UsbNetFunction& f, uint8_t ep, bool is_in, uint16_t max_pkt, uint8_t burst) {
+    p = usb::UsbPipe{};
+    p.dev_addr    = f.dev_addr;
+    p.ep0_max_pkt = f.ep0_max_pkt;
+    p.speed       = f.speed;
+    p.ep_num      = ep;
+    p.is_in       = is_in;
+    p.max_pkt     = max_pkt;
+    p.max_burst   = burst;
+}
+
+void open_notify(UsbNet* d) {
+    const usb::UsbNetFunction& f = d->fn;
+    if (!f.ep_notify || !f.max_pkt_notify) return;
+    set_endpoint(d->notify, f, f.ep_notify, true, f.max_pkt_notify, 0u);
+    d->notify.is_intr  = true;
+    d->notify.interval = f.notify_interval;
+    d->notify.slots    = 2;
+    d->notify.bufs     = 1;
+    d->notify.buf_size = 1024;
+    if (usb::usb_pipe_open(d->hcd, &d->notify)) (void)usb::usb_pipe_submit(d->hcd, &d->notify, 0, d->notify.max_pkt);
+    else d->notify = usb::UsbPipe{};
+}
+
+bool open_data(UsbNet* d) {
+    const usb::UsbNetFunction& f = d->fn;
+    auto buf_size = [](uint32_t need) {
+        uint32_t n = 2048;
+        while (n < need) n *= 2u;
+        return n;
+    };
+    set_endpoint(d->rx, f, f.ep_in, true, f.max_pkt_in, f.burst_in);
+    d->rx.buf_size = buf_size(d->rx_size);
+    d->rx.slots = d->rx.bufs = kRxBytes / d->rx.buf_size;
+    set_endpoint(d->tx, f, f.ep_out, false, f.max_pkt_out, f.burst_out);
+    d->tx.buf_size = buf_size(d->tx_size);
+    d->tx.bufs = kTxBytes / d->tx.buf_size;
+    d->tx.slots = 2u * d->tx.bufs;
+    return d->held.resize(d->rx.bufs) && usb::usb_pipe_open(d->hcd, &d->rx) && usb::usb_pipe_open(d->hcd, &d->tx);
+}
+
+bool start(UsbNet* d) {
+    const usb::UsbNetFunction& f = d->fn;
+    auto set_alt = [&](uint8_t alt) { return usb_net_request(d, 0x01u, usb::kReqSetInterface, alt, f.data_iface) >= 0; };
+    open_notify(d);
+    // Alternate setting 0 has no endpoints and resets the function, the other one starts it.
+    if (f.data_alt != 0u && !set_alt(0u)) return false;
+    if (!d->ops->setup(d) || d->max_frame < kEthMin) return false;
+    if (f.data_alt != 0u && !set_alt(f.data_alt)) return false;
+    if (!open_data(d)) return false;
+    rx_fill(d);
+    return d->ops->start(d);
+}
+
+} // namespace
+
+int32_t usb_net_request(UsbNet* d, uint8_t type, uint8_t req, uint16_t value, uint8_t iface, void* data, uint16_t len) {
+    const usb::UsbNetFunction& f = d->fn;
+    return d->hcd->control_xfer(d->hcd, f.dev_addr, f.speed, f.ep0_max_pkt, usb::make_setup(type, req, value, iface, len), data, len);
+}
+
+// iMACAddress names a string of twelve hexadecimal digits in UTF-16.
+bool usb_net_cdc_mac(UsbNet* d) {
+    const usb::UsbNetFunction& f = d->fn;
+    auto get_string = [&](uint8_t index, uint16_t lang, uint8_t* buf) {
+        const usb::SetupPacket s = usb::make_setup(0x80u, usb::kReqGetDescriptor,
+                                                   static_cast<uint16_t>((usb::kDescString << 8) | index), lang, 255u);
+        const int32_t n = d->hcd->control_xfer(d->hcd, f.dev_addr, f.speed, f.ep0_max_pkt, s, buf, 255u);
+        return n >= 4 && buf[1] == usb::kDescString ? (buf[0] < n ? static_cast<int32_t>(buf[0]) : n) : 0;
+    };
+    uint8_t* mac = d->base.mac;
+    uint8_t buf[255]{};
+    if (!f.mac_string || get_string(0, 0, buf) < 4) return false;
+    const uint16_t lang = abi::rd_le16(buf + 2);
+    if (get_string(f.mac_string, lang, buf) < 2 + 12 * 2) return false;
+    for (uint32_t i = 0; i < 12u; ++i) {
+        const uint16_t c = abi::rd_le16(buf + 2u + i * 2u);
+        uint32_t v = 0;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10u;
+        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10u;
+        else return false;
+        mac[i / 2u] = static_cast<uint8_t>((mac[i / 2u] << 4) | v);
+    }
+    if (f.max_segment >= kEthMin && f.max_segment < d->max_frame) d->max_frame = f.max_segment;
+    return (mac[0] & 1u) == 0u;
+}
+
+bool usb_net_cdc_filter(UsbNet* d) {
+    return usb_net_request(d, 0x21u, kReqSetPacketFilter, kFilterDirected | kFilterBroadcast | kFilterAllMulticast, d->fn.ctrl_iface) >= 0;
+}
+
+void usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len) {
+    if (len >= 8u && msg[0] == 0xA1u && msg[1] == kNotifyConnection) d->link = abi::rd_le16(msg + 2) != 0u;
+}
+
+void usb_net_poll_notify(UsbNet* d) {
+    usb::UsbXfer x{};
+    while (d->notify.slots && !d->gone && usb::usb_pipe_next(d->hcd, &d->notify, &x)) {
+        uint8_t msg[16]{};
+        uint32_t len = 0;
+        if (x.state == usb::XferState::kDone) {
+            len = x.len < sizeof(msg) ? x.len : static_cast<uint32_t>(sizeof(msg));
+            __builtin_memcpy(msg, d->notify.data(0), len);
+        } else {
+            recover(d, &d->notify);
+            if (d->gone) return;
+        }
+        (void)usb::usb_pipe_submit(d->hcd, &d->notify, 0, d->notify.max_pkt);
+        if (!len) return;
+        d->ops->notify(d, msg, len);
+    }
+}
+
+uint32_t usb_net_put_frame(uint8_t* dst, const uint8_t* frame, uint32_t len) {
+    __builtin_memcpy(dst, frame, len);
+    while (len < kEthMin) dst[len++] = 0u;
+    return len;
+}
+
+NicDev* probe_usb_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid, const UsbNetFraming* const* framings, size_t count) {
+    if (pinfo.prog_if != usb::kProgIfXhci && pinfo.prog_if != usb::kProgIfEhci) return nullptr; // queued transfers
+    uint8_t kinds = 0;
+    for (size_t i = 0; i < count; ++i) kinds |= usb::net_kind_bit(framings[i]->kind);
+    NicProbe<UsbNet> probe(ring);
+    UsbNet* d = probe.dev;
+    // A function that fails to start leaves the choice to the remaining kinds.
+    while (d && kinds) {
+        *d = UsbNet{};
+        d->ring = &ring;
+        d->hcd = usb::open_controller(ring, pinfo, pid);
+        if (!d->hcd) return nullptr;
+        usb::UsbBus bus{};
+        if (!usb::enumerate_bus(d->hcd, ring, &bus, kinds) || !bus.net.present) {
+            close(d);
+            return nullptr;
+        }
+        d->fn = bus.net;
+        for (size_t i = 0; i < count; ++i) if (framings[i]->kind == d->fn.kind) d->ops = framings[i];
+        if (start(d)) break;
+        kinds &= static_cast<uint8_t>(~usb::net_kind_bit(d->fn.kind));
+        close(d);
+    }
+    if (!d || !kinds) return nullptr;
+    usb::keep_controller(d->hcd, "net-srv");
+
+    NicDev& b = d->base;
+    if (d->hcd->irq_enable && d->hcd->irq_enable(d->hcd, pinfo.irq)) {
+        b.irq_id  = pinfo.irq;
+        b.ack_irq = net_ack_irq;
+    }
+    b.name                = d->ops->name;
+    b.mtu                 = static_cast<uint16_t>(d->max_frame - kEthHeader);
+    b.rx_ring_size        = kRxBytes / 2048u;
+    b.needs_rx_poll_sleep = true;
+    b.tx_frame            = net_tx_frame;
+    b.tx_frame_direct     = net_tx_frame_direct;
+    b.rx_has_pending      = net_rx_has_pending;
+    b.rx_pop              = net_rx_pop;
+    b.rx_repost           = net_rx_repost;
+    b.tx_poll             = net_tx_poll;
+    b.link_up             = net_link_up;
+    b.stop                = net_stop;
+    return probe.done();
+}
+
+} // namespace net

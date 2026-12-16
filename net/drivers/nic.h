@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 #include "abi/pci.h"
+#include "common/mem.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
 #include "usr/usr.h"
@@ -80,7 +81,7 @@ template <class T> struct NicProbe {
     explicit NicProbe(abi::IoRing& ring) {
         usr::init_heap(&ring);
         dev = static_cast<T*>(usr::malloc(sizeof(T)));
-        if (dev) *dev = T{};
+        if (dev) new (dev) T{};
     }
     ~NicProbe() { if (dev) nic_free(&dev->base); }
     NicProbe(const NicProbe&) = delete;
@@ -172,11 +173,9 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-// `pinfo` is a USB host controller, claimed for process `pid` (0 = already owned).
-NicDev* probe_usb_ecm_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid);
 
 // Appends every NIC that no process serves yet, bound to process `pid`. USB host controllers are searched with
-// `usb`, or if there is no other NIC, or first if the kernel command line has "net=usb".
+// `usb`, or if there is no other NIC, or first if the kernel command line has "net=usb" or "net=<USB driver>".
 void probe_nics(abi::IoRing& ring, uint32_t pid, bool usb, usr::Vec<NicDev*>& nics);
 
 // Stops the NIC, returns its PCI function to /dev/pci and frees it.
