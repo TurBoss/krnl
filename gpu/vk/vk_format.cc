@@ -150,7 +150,8 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
             p.optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
             p.bufferFeatures |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
             if (c.pipe.max_cs_threads && (fi.pipe == abi::PipeFmt::kR32Uint || fi.pipe == abi::PipeFmt::kR32Sint))
-                p.optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+                p.optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT,
+                p.bufferFeatures |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
         }
     }
     // linear images live in buffer memory: transfers only, colour clears through a texture of the slice

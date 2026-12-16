@@ -87,9 +87,11 @@ struct ImageBinding {
     uint8_t unit = 0;
     TexTarget target = TexTarget::k2D; // cube (array) views are bound as k2DArray of their faces
     TexRet ret = TexRet::kFloat;
-    bool buffer = false;               // storage texel buffer: a k1D view of the buffer range
+    bool buffer = false;               // storage texel buffer: a kBuffer view of the buffer range
     bool writes = false;
     uint32_t format = 0;               // SPIR-V ImageFormat (0 = Unknown)
+    // OpImageQuerySize: byte offset of the view size (width, height, depth / layers / cubes, 0) in sizes_cbuf
+    uint32_t size_offset = kNoBinding;
 };
 
 enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool };

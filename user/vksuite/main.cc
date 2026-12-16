@@ -2124,6 +2124,7 @@ CsPipe make_cs(const uint32_t* code, size_t bytes, const VkDescriptorType* types
     c.mod = module(code, bytes);
     VkDescriptorSetLayoutBinding lb[4]{};
     VkDescriptorPoolSize ps[4]{};
+    if (n > 4) n = 4;
     for (uint32_t i = 0; i < n; ++i) {
         lb[i] = {i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         ps[i] = {types[i], 1};
@@ -2162,6 +2163,21 @@ void cs_image(const CsPipe& c, uint32_t binding, VkImageView view) {
     w.dstSet = c.set, w.dstBinding = binding, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     w.pImageInfo = &ii;
     vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+}
+
+void cs_texel(const CsPipe& c, uint32_t binding, VkBufferView view) {
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = c.set, w.dstBinding = binding, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+    w.pTexelBufferView = &view;
+    vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+}
+
+VkBufferView buffer_view(const Buf& b, VkFormat fmt, VkDeviceSize off, VkDeviceSize range) {
+    VkBufferViewCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    ci.buffer = b.buf, ci.format = fmt, ci.offset = off, ci.range = range;
+    VkBufferView v = VK_NULL_HANDLE;
+    check_vk(vkCreateBufferView(C.dev, &ci, nullptr, &v), "vkCreateBufferView");
+    return v;
 }
 
 void free_cs(CsPipe& c) {
@@ -2347,6 +2363,53 @@ void test_compute_image() {
     free_cs(c);
 }
 
+void test_compute_texel_buffer() {
+    g_test = "compute-texel-buffer";
+    if (!g_compute) return;
+    VkFormatProperties fp, fu;
+    vkGetPhysicalDeviceFormatProperties(C.phys, kColorFmt, &fp);
+    vkGetPhysicalDeviceFormatProperties(C.phys, VK_FORMAT_R32_UINT, &fu);
+    if (!check((fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) &&
+                   (fu.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT),
+               "RGBA8 storage texel buffers, R32_UINT texel buffer atomics"))
+        return;
+    const VkDescriptorType t[3] = {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                                   VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
+    CsPipe c = make_cs(kSpv_texbuf_comp, sizeof(kSpv_texbuf_comp), t, 3, 0);
+    constexpr uint32_t kN = 64, kOff = 256;
+    Buf src = make_buffer(kOff + kN * 4, VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
+    Buf dst = make_buffer(kN * 4 + 4, VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
+    Buf cnt = make_buffer(5 * 4, VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
+    Rgba* sp = reinterpret_cast<Rgba*>(src.map + kOff);
+    for (uint32_t i = 0; i < kN; ++i) sp[i] = {static_cast<uint8_t>(i), static_cast<uint8_t>(2 * i), static_cast<uint8_t>(255 - i), 7};
+    memset(dst.map, 0xcd, dst.size);
+    memset(cnt.map, 0, cnt.size);
+    VkBufferView vs = buffer_view(src, kColorFmt, kOff, kN * 4), vd = buffer_view(dst, kColorFmt, 0, kN * 4);
+    VkBufferView vc = buffer_view(cnt, VK_FORMAT_R32_UINT, 0, VK_WHOLE_SIZE);
+    cs_texel(c, 0, vs), cs_texel(c, 1, vd), cs_texel(c, 2, vc);
+    begin();
+    bind_cs(c);
+    vkCmdDispatch(C.cmd, kN / 16, 1, 1);
+    cs_memory_barrier();
+    submit();
+    const Rgba* dp = reinterpret_cast<const Rgba*>(dst.map);
+    bool good = true;
+    for (uint32_t i = 0; i < kN; ++i)
+        good &= dp[i].r == 255 - i && dp[i].g == 2 * i && dp[i].b == i && dp[i].a == 7;
+    check(good, "texels loaded at the view offset and stored swizzled");
+    check(dst.map[kN * 4] == 0xcd, "bytes past the view untouched");
+    const auto* n = reinterpret_cast<const uint32_t*>(cnt.map);
+    check(n[0] == kN / 4 && n[1] == kN / 4 && n[2] == kN / 4 && n[3] == kN / 4, "imageAtomicAdd on texel buffer counters");
+    check(n[4] == kN, "imageSize of a texel buffer");
+    vkDestroyBufferView(C.dev, vs, nullptr);
+    vkDestroyBufferView(C.dev, vd, nullptr);
+    vkDestroyBufferView(C.dev, vc, nullptr);
+    free_buffer(src);
+    free_buffer(dst);
+    free_buffer(cnt);
+    free_cs(c);
+}
+
 void test_compute_indirect() {
     g_test = "compute-indirect";
     if (!g_compute) return;
@@ -2527,6 +2590,7 @@ extern "C" int main() { // krnl libc entry
         test_compute_atomics();
         test_compute_image();
         test_compute_indirect();
+        test_compute_texel_buffer();
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);
