@@ -1207,6 +1207,11 @@ NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS)) $(patsubst %,$(USER
 NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard gpu/drivers/nv-tesla/cg/*.h) \
 	gpu/core/mem.h user/common/mem.h gpu/core/shader/ir.h gpu/core/pipe.h $(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
+GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt display) $(USER_DIR)/fb_intel_io.o
+GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
+	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) include/abi/endian.h \
+	include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
+
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt rcs render render_state render_rect \
 	render_shadow render_ms render_pipe render_query render_fmt
 XE_EU_SRCS := gen encode flow msg swsb isel stage opt sched ra spill cg
@@ -1232,6 +1237,7 @@ FB_DRV_OBJS := \
 	$(NVF_OBJS) \
 	$(NVT_OBJS) \
 	$(XE_OBJS) \
+	$(GEN6_OBJS) \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_i965.o \
 	$(USER_DIR)/fb_virgl.o \
@@ -1334,6 +1340,14 @@ $(USER_DIR)/fb_nvf_cg_%.o: gpu/drivers/nv-fermi/cg/%.cc $(NVF_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_nvt_cg_%.o: gpu/drivers/nv-tesla/cg/%.cc $(NVT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_gen6_%.o: gpu/drivers/intel-gen6/%.cc $(GEN6_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_intel_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

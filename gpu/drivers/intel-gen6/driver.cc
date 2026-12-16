@@ -1,0 +1,92 @@
+// Intel Gen6 to Gen7.5 GPU driver (Haswell so far): probe
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "gen6.h"
+#include "regs.h"
+#include "common/lru_cache.h"
+#include "core/mem.h"
+
+namespace fb {
+
+namespace gen6 {
+namespace {
+
+// include/drm/intel/pciids.h: INTEL_HSW_IDS without pre-production parts
+constexpr Chip kChips[] = {
+    {0x0402, 75, 1, "hsw gt1"}, {0x0406, 75, 1, "hsw gt1"}, {0x040a, 75, 1, "hsw gt1"},
+    {0x0412, 75, 2, "hsw gt2"}, {0x0416, 75, 2, "hsw gt2"}, {0x041a, 75, 2, "hsw gt2"}, {0x041e, 75, 2, "hsw gt2"},
+    {0x0422, 75, 3, "hsw gt3"}, {0x0426, 75, 3, "hsw gt3"}, {0x042a, 75, 3, "hsw gt3"},
+    {0x0a02, 75, 1, "hsw ult gt1"}, {0x0a06, 75, 1, "hsw ult gt1"}, {0x0a0e, 75, 1, "hsw ulx gt1"},
+    {0x0a12, 75, 2, "hsw ult gt2"}, {0x0a16, 75, 2, "hsw ult gt2"}, {0x0a1a, 75, 2, "hsw ult gt2"}, {0x0a1e, 75, 2, "hsw ulx gt2"},
+    {0x0a22, 75, 3, "hsw ult gt3"}, {0x0a26, 75, 3, "hsw ult gt3"}, {0x0a2a, 75, 3, "hsw ult gt3"}, {0x0a2e, 75, 3, "hsw ult gt3"},
+};
+
+const Chip* chip_for(uint16_t device) {
+    for (const Chip& c : kChips) if (c.device == device) return &c;
+    return nullptr;
+}
+
+uint32_t cfg_read(abi::IoRing& ring, const abi::PciDevInfo& p, uint32_t reg) {
+    uint32_t v = 0;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&v), sizeof(v), 4, 0);
+    q.aux[0] = abi::pci_encode_bdf(p.bus, p.slot, p.func);
+    q.aux[1] = reg;
+    return usr::ring_call(ring, q) == 0 ? v : 0;
+}
+
+void add(Device& d, const char* s) {
+    if (d.info_len + usr::cstr_len(s) < sizeof(d.info)) d.info_len = usr::append_str(d.info, d.info_len, s);
+    d.info[d.info_len] = '\0';
+}
+void add(Device& d, uint64_t v) {
+    if (d.info_len + 20 < sizeof(d.info)) d.info_len = usr::append_uint(d.info, d.info_len, v);
+    d.info[d.info_len] = '\0';
+}
+
+bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
+    const abi::PciBar &regs = p.bar[0], &ap = p.bar[2];
+    if (!abi::pci_bar_va(p, 0) || regs.map_size < regs.size || !abi::pci_bar_va(p, 2)) return d.fail("probe: register or aperture BAR not mapped");
+    d.mmio = xe::Mmio(reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 0)));
+    d.pte_base = static_cast<uint32_t>(regs.size / 2);
+    const uint32_t bytes = p.fb_boot_pitch * p.fb_boot_height;
+    d.log("probe: device ", p.device, " aperture mapped ", ap.map_size);
+    d.log("probe: firmware framebuffer offset ", p.fb_boot_off, " pitch ", p.fb_boot_pitch);
+    if (p.fb_boot_off == ~0ull || p.fb_boot_bar != 2 || p.fb_boot_bpp != 32 || !bytes || p.fb_boot_off & (kPage - 1) ||
+        p.fb_boot_off + bytes > ap.map_size) return d.fail("probe: no firmware framebuffer in the aperture");
+    d.width = p.fb_boot_width, d.height = p.fb_boot_height, d.pitch = p.fb_boot_pitch, d.bpp = 32;
+    d.fb_bytes = bytes;
+    const auto fb = static_cast<uint32_t>(p.fb_boot_off);
+    if (!forcewake_get(d) || !gtt_init(d, cfg_read(ring, p, reg::kCfgGmch), cfg_read(ring, p, reg::kCfgBdsm)) ||
+        !pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
+    d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
+    d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
+    return display_init(d);
+}
+
+} // namespace
+} // namespace gen6
+
+FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    using namespace gen6;
+    const Chip* chip = pinfo.vendor == abi::kPciVendIntel ? chip_for(pinfo.device) : nullptr;
+    Device* dp = chip ? gpu::make<Device>() : nullptr;
+    if (!dp) return nullptr;
+    Device& d = *dp;
+    d.sys.init(&ring);
+    d.tag = "[intel-gen6] ";
+    d.chip = chip;
+    if (!start(ring, d, pinfo)) return nullptr; // its memory may be in the GTT already
+    d.name = "intel-gen6";
+    d.hw_present = true;
+    clocks_init(d);
+    add(d, chip->name);
+    add(d, " pool ");
+    add(d, d.vram_bytes >> 20);
+    add(d, blt_init(d) ? " MiB blt ok" : " MiB blt failed: ");
+    if (!d.bcs.ok) add(d, d.status);
+    d.hw_info = d.info;
+    return dp;
+}
+
+} // namespace fb
