@@ -1620,9 +1620,10 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     int32_t dw, dh, sw, sh;
     if (color == zs || !surface_extent(dst, vram_size, dbpp, dw, dh) || !surface_extent(src, vram_size, sbpp, sw, sh))
         return false;
-    // Depth converts between depth formats when copied alone; stencil needs the same packed format
-    const bool zconv = zs && dst.fmt != src.fmt;
-    if (zs && (b.filter != abi::PipeFilter::kNearest || (zconv && b.mask != abi::kPipeBlitDepth))) return false;
+    // Depth alone converts between depth formats and filters linearly (mipmap reduction like Mesa's
+    // util_gen_mipmap); stencil copies whole packed texels
+    const bool zconv = zs && (dst.fmt != src.fmt || b.filter == abi::PipeFilter::kLinear);
+    if (zconv && b.mask != abi::kPipeBlitDepth) return false;
     if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return true;
     int32_t x0, x1, y0, y1;
     if (!blit_span(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dw, x0, x1) ||
@@ -1664,7 +1665,18 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
             if (sx < 0 || sx >= sw) continue;
             uint8_t* d = row + uint64_t(x) * dbpp;
             const uint8_t* s = sb + uint64_t(sy) * src.pitch + uint64_t(sx) * sbpp;
-            if (zconv) {
+            if (zconv && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y)) {
+                const double ux = fx - 0.5, uy = fy - 0.5;
+                const int64_t lx = floor_i64(ux), ly = floor_i64(uy);
+                const double fax = ux - static_cast<double>(lx), fay = uy - static_cast<double>(ly);
+                auto z = [&](int64_t tx, int64_t ty) {
+                    tx = tx < 0 ? 0 : (tx >= sw ? sw - 1 : tx), ty = ty < 0 ? 0 : (ty >= sh ? sh - 1 : ty);
+                    return depth_load(src.fmt, sb + uint64_t(ty) * src.pitch + uint64_t(tx) * sbpp);
+                };
+                const double top = z(lx, ly) + (z(lx + 1, ly) - z(lx, ly)) * fax;
+                const double bot = z(lx, ly + 1) + (z(lx + 1, ly + 1) - z(lx, ly + 1)) * fax;
+                depth_store(dst.fmt, d, top + (bot - top) * fay);
+            } else if (zconv) {
                 depth_store(dst.fmt, d, depth_load(src.fmt, s));
             } else if (keep) {
                 st32(d, (ld32(d) & keep) | (ld32(s) & ~keep));

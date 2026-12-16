@@ -2796,13 +2796,24 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
 void glsl_tex_gen_mips(GlTexture& t) {
     // The colour blit reduces 1D and 2D colour images and each cube map face
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
-    if (t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm || (t.pipe_d > 1u && !cube)) return;
+    // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
+    const bool zs = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint;
+    if ((t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm && !zs) || (t.pipe_d > 1u && !cube)) return;
     flush_tris();
     for (uint32_t f = 0; f < (cube ? kCubeFaces : 1u); ++f)
         for (uint32_t l = 1; l < t.pipe_levels; ++l) {
             const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u;
             const uint32_t sh = t.height >> (l - 1) ? t.height >> (l - 1) : 1u;
             const uint32_t dw = sw > 1u ? sw / 2u : 1u, dh = sh > 1u ? sh / 2u : 1u;
+            if (zs) {
+                const int32_t d[4] = {0, 0, static_cast<int32_t>(dw), static_cast<int32_t>(dh)};
+                const int32_t s[4] = {0, 0, static_cast<int32_t>(sw), static_cast<int32_t>(sh)};
+                const uint32_t clip[4] = {0u, 0u, dw, dh};
+                glsl_blit(t.pipe_handle, l, t.pipe_handle, l - 1, d, s, clip, abi::kPipeBlitDepth, dw != sw || dh != sh,
+                          f, f);
+                tex_mark_defined(t, f, l);
+                continue;
+            }
             uint32_t w[16];
             hdr(w, GpuCmdOp::kPipeBlit, 16);
             w[1] = t.pipe_handle, w[2] = l, w[3] = f, w[4] = 0, w[5] = 0, w[6] = dw, w[7] = dh;
