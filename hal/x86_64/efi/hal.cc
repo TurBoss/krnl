@@ -1712,6 +1712,15 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
     outl(0xCFC, val);
 }
 
+// The 8259A only has the ISA interrupts, and the firmware has set their modes.
+hal::IrqId irq_of_line(uint32_t line) {
+    return g_ioapic.active() ? g_ioapic.irq_of(line) : line < 16u ? line : 0u;
+}
+
+void irq_set_mode(hal::IrqId irq, bool level, bool active_low) {
+    if (g_ioapic.active()) g_ioapic.set_mode(irq, level, active_low);
+}
+
 uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin, uint8_t legacy_irq) {
     uint8_t cur_bus = bus;
     uint8_t cur_slot = slot;
@@ -2076,6 +2085,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
             return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); });
         },
         .pci_route_irq = pci_route_irq,
+        .irq_of_line = irq_of_line,
+        .irq_set_mode = irq_set_mode,
         .msi_alloc = msi_alloc,
         .msi_free = msi_free,
         .map_mmio = map_mmio,

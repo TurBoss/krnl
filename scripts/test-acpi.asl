@@ -19,6 +19,64 @@ DefinitionBlock ("", "DSDT", 2, "KRNL", "ECTEST", 1)
     Method (_Q1A) { LOG = LOG * 16 + 0xA BIT3 = 1 }
     Method (RD) { Return (TMP0) }
   }
+  Name (PICM, 0)
+  Method (_PIC, 1) { PICM = Arg0 }
+  Name (PRTA, 0x80) // disabled
+  Name (PRTB, 11)
+  Name (PRTC, 3)    // not offered
+  Device (\_SB.LNKA) {
+    Name (_HID, EisaId ("PNP0C0F"))
+    Name (_UID, 1)
+    Name (_PRS, ResourceTemplate () { IRQ (Level, ActiveLow, Shared) {3, 10, 11} })
+    Method (_STA) { If (PRTA & 0x80) { Return (9) } Return (0xB) }
+    Method (_CRS) { Name (BUF, ResourceTemplate () { IRQ (Level, ActiveLow, Shared) {} }) Return (BUF) }
+    Method (_SRS, 1) { CreateWordField (Arg0, 1, IRQ0) FindSetRightBit (IRQ0, Local0) PRTA = Local0 - 1 }
+  }
+  Device (\_SB.LNKB) {
+    Name (_HID, EisaId ("PNP0C0F"))
+    Name (_UID, 2)
+    Name (_PRS, ResourceTemplate () { Interrupt (ResourceConsumer, Level, ActiveHigh, Shared) {10, 11} })
+    Method (_CRS) {
+      Name (BUF, ResourceTemplate () { Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, , , INTB) {0} })
+      CreateDWordField (BUF, INTB._INT, IRQ0)
+      IRQ0 = PRTB
+      Return (BUF)
+    }
+    Method (_SRS, 1) { PRTB = 0xFF }
+  }
+  Device (\_SB.LNKC) {
+    Name (_HID, EisaId ("PNP0C0F"))
+    Name (_UID, 3)
+    Name (_PRS, ResourceTemplate () { Interrupt (ResourceConsumer, Edge, ActiveLow, Exclusive) {11, 17, 18} })
+    Method (_CRS) {
+      Name (BUF, ResourceTemplate () { Interrupt (ResourceConsumer, Edge, ActiveLow, Exclusive, , , INTC) {0} })
+      CreateDWordField (BUF, INTC._INT, IRQ0)
+      IRQ0 = PRTC
+      Return (BUF)
+    }
+    Method (_SRS, 1) { CreateDWordField (Arg0, 5, IRQ0) PRTC = IRQ0 }
+  }
+  Device (\_SB.PCI0) {
+    Name (_HID, EisaId ("PNP0A08"))
+    Name (_CID, EisaId ("PNP0A03"))
+    Name (_BBN, 0)
+    Method (_PRT) {
+      If (PICM) { Return (Package () { Package () { 0x1DFFFF, 0, Zero, 23 }, Package () { 0x1AFFFF, 1, Zero, 0x15 } }) }
+      Return (Package () {
+        Package () { 0x1DFFFF, 0, \_SB.LNKA, 0 }, Package () { 0x1AFFFF, 1, \_SB.LNKB, 0 }, Package () { 0x1AFFFF, 2, \_SB.LNKC, 0 },
+        Package () { 0x1AFFFF, 3, \_SB.LNKA, 0 }, Package () { 0x1AFFFF, 4, \_SB.LNKA, 0 } })
+    }
+    Device (RP01) { // leads to bus 2
+      Name (_ADR, 0x1C0000)
+      Method (_PRT) { Return (Package () { Package () { 0xFFFF, 0, Zero, 16 } }) }
+      Device (SUB0) { Name (_ADR, 0) } // a device without a table
+    }
+    Device (RP02) { // an empty slot
+      Name (_ADR, 0x1C0001)
+      Method (_PRT) { Return (Package () { Package () { 0xFFFF, 0, Zero, 17 } }) }
+    }
+    Device (SATA) { Name (_ADR, 0x1F0002) }
+  }
   Device (\_SB.DEV0) {
     Name (_HID, "KRNL0001")
     Name (_CID, Package () { EisaId ("PNP0C02"), "KRNL0002" })

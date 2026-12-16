@@ -290,6 +290,9 @@ struct HalOps {
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
     uint64_t (*rtc_unix_secs)() = nullptr;
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
+    // Interrupt number of an input of the interrupt controller, 0 when it has none; and how the input works.
+    IrqId (*irq_of_line)(uint32_t line) = nullptr;
+    void (*irq_set_mode)(IrqId irq, bool level, bool active_low) = nullptr;
     // Message signalled interrupts of a started CPU; false when it has none left.
     bool (*msi_alloc)(CpuId cpu, MsiRoute* out) = nullptr;
     void (*msi_free)(IrqId irq) = nullptr;

@@ -41,7 +41,7 @@ template <class F> void each_device(Aml& a, Node* from, const F& fn) {
 struct Resource {
     enum class Kind : uint8_t { kIrq, kDma, kIo, kMemory, kBus, kRegister, kGpio, kSerial } kind;
     bool producer = false;           // passed on to children, not used by the device
-    bool level = false, low = false, shared = false; // interrupts
+    bool level = false, low = false, shared = false, large = false; // interrupts, large: by the 32-bit descriptor
     uint8_t space = 0, width = 0, offset = 0, access = 0; // register
     uint64_t base = 0, len = 0;      // irq and dma: the line
     uint64_t translate = 0;          // add for the address on the CPU side
