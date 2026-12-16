@@ -255,7 +255,7 @@ bool blt_init(Device& d) {
     auto* e = gpu::make<Engine>();
     if (!e) return d.fail("blt: out of memory");
     d.bcs = e;
-    e->name = "bcs", e->base = reg::kBcsBase, e->reset = 1u << 3;
+    e->name = "bcs", e->base = reg::kBcsBase, e->reset = reg::kResetBlt;
     e->hws_pga = d.gen7() ? reg::kBcsHwsPgaGen7 : reg::kBcsBase + reg::kHwsPgaGen6;
     if (!engine_start(d, *e)) return false;
     const uint64_t off = (d.vram_bytes - 4 * kTestBytes) & ~uint64_t{kPage - 1};

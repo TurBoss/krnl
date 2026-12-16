@@ -18,6 +18,12 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   stolen memory and then system memory, at most an eighth of it.
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
+- All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
+  so GPU accesses outside of all allocations do no harm. Before entries change, engines that an earlier instance of
+  the driver left running are stopped, with a reset if they are busy.
+- What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
+  before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
+  to the firmware framebuffer, as it may show a surface of an earlier instance.
 - Rings, status pages and the readback buffer live behind the aperture. Sandy Bridge uses uncached GTT entries
   for the blitter ring and its empty batch. The CPU flushes new commands before each tail update. The status
   page and readback buffer use the shared last level cache.
@@ -28,7 +34,14 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   follows the final flush (Sandy Bridge PRM, vol. 1 part 5, sections 2.1.5 and 2.2.5).
 - Each hook writes its commands and moves the tail. A fence (`MI_FLUSH_DW` with a status page write) is only emitted
   when somebody waits. Gen7 repeats the write 32 times, as i915 does, because the flush can be announced too early.
-- A fence that does not arrive within 2 s dumps the engine registers and resets that engine alone.
+- An engine without progress for 2 s is locked up: its registers are dumped and that engine alone is reset. Progress
+  (`intel-common/hang.h`) is a new fence, a change of `ACTHD`, a unit in `INSTDONE` that gets done for the first time, or
+  a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
+  all draws, except in those outside of an open samples query.
+- It is checked when somebody waits for a fence or polls one, never by a timer. A lost fence counts as reached: OpenGL
+  has no robustness status here that would tell the client.
+- The kernel ends a call to the server after 5 s. `glReadPixels` behind a longer draw returns without pixels; `glFinish`
+  and `glClientWaitSync` poll and are not limited.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
 - The driver holds forcewake while it runs and requests the highest clock (RP0).
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.

@@ -64,7 +64,7 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
         if (!snb_display_init(d, fb)) return false;
     }
     if (!forcewake_get(d) || !gtt_init(d, cfg_read(ring, p, reg::kCfgGmch), cfg_read(ring, p, reg::kCfgBdsm)) ||
-        !pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
+        (!d.snb() && !display_take(d, fb)) || !pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
     d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
     d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
     return d.snb() ? display_make_linear(d, fb) : display_init(d);
