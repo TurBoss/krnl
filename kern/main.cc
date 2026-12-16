@@ -7909,6 +7909,13 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
     log_process("signal ", sig, p);
 }
 
+void deliver_pending_signal(Task& t) {
+    if (t.pending_sig_mask == 0 || t.in_signal) return;
+    const auto sig = static_cast<uint32_t>(__builtin_ctz(t.pending_sig_mask));
+    t.pending_sig_mask &= ~(1u << sig);
+    deliver_signal(t.slot, sig);
+}
+
 // The interrupted program goes on, with the rest of its timeout if it was in a wait.
 void leave_signal(Task& t) {
     t.ctx = t.saved_sig_ctx;
@@ -10264,6 +10271,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (g_hal->ctx_set_retval) {
                 g_hal->ctx_set_retval(&t->ctx, static_cast<hal::Word>(processed));
             }
+            deliver_pending_signal(*t); // one that came while the call was entered ends its wait
             schedule_next();
         }
         return static_cast<intptr_t>(processed);
@@ -10359,6 +10367,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         if (g_hal->ctx_set_retval) {
             g_hal->ctx_set_retval(&t->ctx, static_cast<hal::Word>(processed));
         }
+        deliver_pending_signal(*t);
         schedule_next();
     }
     return static_cast<intptr_t>(processed);
@@ -10629,7 +10638,13 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
         if (g_per_cpu[cpu].switches == switches && g_per_cpu[cpu].current_idx == caller_idx) {
             if (!caller->runnable()) {
                 if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&caller->ctx, result);
-                schedule_next();
+                // A signal that came while the call was entered ends the wait like a later one.
+                deliver_pending_signal(*caller);
+                if (!caller->runnable()) {
+                    schedule_next();
+                    return resume_result(result);
+                }
+                if (caller->in_signal && g_hal->ctx_get_retval) return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
                 return resume_result(result);
             }
             if (!in_signal && caller->in_signal && g_hal->ctx_set_retval) {
@@ -10640,13 +10655,7 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
                 if (g_hal->ctx_set_retval) {
                     g_hal->ctx_set_retval(&caller->ctx, static_cast<hal::Word>(result));
                 }
-                for (uint32_t s = 1; s < 32; ++s) {
-                    if ((caller->pending_sig_mask & (1u << s)) != 0) {
-                        caller->pending_sig_mask &= ~(1u << s);
-                        deliver_signal(caller_idx, s);
-                        break;
-                    }
-                }
+                deliver_pending_signal(*caller);
                 // SIGTSTP only sets the stopped flag, so test runnable() rather than the state.
                 if (!caller->runnable()) {
                     schedule_next();

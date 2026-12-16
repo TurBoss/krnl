@@ -267,6 +267,7 @@ struct GlTexture : GlTexParams {
     uint8_t  pipe_stale; // kPipeStale*: GPU-side changes not yet in the pipe copy
     bool     gem_mips;   // gem_handle holds a mip chain
     bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
+    bool     gem_defer;  // level 0 is defined, the fixed-function BO is created on first use (tex_gem_bo)
     uint32_t gen;        // content generation, render targets reload when it changes
     uint32_t serial;     // unique per texture object, keys its separately stored mip images
     uint32_t samples;    // per texel of multisampled targets, else 0
@@ -1565,6 +1566,8 @@ void glsl_comp_load(GlTexture& t, const GlCompImage& im);
 void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 // Fixed-function BO of a texture: level 0 storage, and texels of one of its levels
 bool tex_gem_alloc(GlTexture& t, uint32_t w, uint32_t h, uint8_t fmt);
+uint32_t tex_gem_bo(GlTexture& t);
+inline bool tex_gem_defined(const GlTexture& t) { return t.gem_handle || t.gem_defer; }
 void tex_gem_write(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, GLenum format,
                    GLenum type, const void* pixels);
 void tex_gen_mips(GlTexture& t);

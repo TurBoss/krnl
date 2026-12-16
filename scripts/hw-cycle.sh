@@ -1,14 +1,27 @@
 #!/bin/bash
-# Reset the test machine, wait for the krnl shell on its serial console, then run commands
+# Reset the test machine, wait for the krnl shell on its serial console or rshd, then run commands
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # usage: hw-cycle.sh <tag> [command...]   logs: $HW_LOG/boot-<tag>.log and run-<tag>.log (default tmp/hw)
 # HW_RESET is the reset command (default "$HOME/nanokvm.sh reset"), WAIT the maximum seconds per command (30);
 # each command returns as soon as the shell prompt is back (hw-serial.sh).
+# With HW_HOST (see hw-serial.sh) it waits for the rshd login instead; the boot log is then /dev/klog.
 set -u
 d=$(dirname "$0"); tty=${HW_TTY:-/dev/ttyUSB0}; logs=${HW_LOG:-tmp/hw}; tag=$1; shift
 mkdir -p "$logs"
+if [ -n "${HW_HOST:-}" ]; then
+    ${HW_RESET:-$HOME/nanokvm.sh reset} > /dev/null
+    start=$SECONDS
+    sleep 10 # the old system may still answer right after the reset
+    until HW_LOG=$logs HW_RETRY=0 "$d/hw-serial.sh" 10 "cat /dev/klog" > "$logs/boot-$tag.log" 2> /dev/null; do
+        [ $((SECONDS - start)) -lt 225 ] || { echo "no rshd after $((SECONDS - start)) s"; exit 1; }
+        sleep 3
+    done
+    echo "shell after $((SECONDS - start)) s"
+    for c in "$@"; do HW_LOG=$logs "$d/hw-serial.sh" "${WAIT:-30}" "$c"; done | tee "$logs/run-$tag.log"
+    exit 0
+fi
 stty -F "$tty" 115200 cs8 -cstopb -parenb raw -echo -crtscts clocal
 timeout 240 cat "$tty" > "$logs/boot-$tag.log" & cp=$!
 sleep 0.5

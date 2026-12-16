@@ -647,9 +647,10 @@ struct Cg {
         meta.cbuf_mask |= 1u << buf;
         return table_desc(cb_desc[buf], r_cb, buf);
     }
+    // CS: the storage buffer table; graphics stages: their V#s in the texture table
     Opd sbuf_desc(uint32_t unit) {
         meta.sbuf_mask |= 1u << unit;
-        return table_desc(sb_desc[unit], r_sbuf, unit);
+        return table_desc(sb_desc[unit], r_sbuf, unit, cs ? 0u : kGcnGfxSbufDescDw * 4u);
     }
     // Storage image table entry e (GcnImgEntry): the V#, then w, h, d, pitch, slice, shift, atomics
     Opd img_desc(uint32_t e) { return table_desc(im_desc[e], r_img, 0, e * kGcnImgEntryBytes); }
@@ -898,10 +899,11 @@ struct Cg {
 
 // Dword c at s0.x + 4c of storage buffer `unit` or shared memory; unaligned or out-of-range dwords read 0 and are not
 // written (gpu::sw compute). Buffers: unaligned lanes move past the V# range (num_records = size & ~3), which drops
-// the access; atomics also mask their result. Shared memory: EXEC holds the lanes inside for each dword
+// the access; atomics also mask their result. Shared memory: EXEC holds the lanes inside for each dword.
+// Graphics stages: loads from their kGcnGfxSbufs V#s in the texture table
 bool Cg::emit_mem(const S::Inst& ins) {
     const S::Op op = ins.op;
-    if (!cs) return false;
+    if (!cs && op != S::Op::kLdG) return false; // graphics stages load from read-only storage buffers
     if (op == S::Op::kLdImg || op == S::Op::kStImg || op == S::Op::kAtomImg) return emit_img(ins);
     if (op == S::Op::kBarrier || op == S::Op::kMemBar) {
         sopp(kPWait, 0x0070u); // vmcnt(0) lgkmcnt(0)
@@ -918,6 +920,7 @@ bool Cg::emit_mem(const S::Inst& ins) {
     const bool atom = op == S::Op::kAtomG || op == S::Op::kAtomS, store = op == S::Op::kStG || op == S::Op::kStS;
     const bool cx = atom && ins.atom == S::AtomOp::kCmpXchg;
     if ((glob && ins.unit >= gpu::pipe::kMaxStorageBufs) || static_cast<uint8_t>(ins.atom) > 9u) return false;
+    if (!cs && ins.unit >= kGcnGfxSbufs) return false;
     const uint8_t mask = atom ? 1u : ins.dst.mask & 0xFu;
     const bool result = !store && ins.dst.file != S::File::kNone;
     if (atom && result && (ins.dst.mask & ~1u)) return false;
@@ -3063,6 +3066,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     g.regs[g.r_wave_off].flags = kRegWhole;
     g.regs[g.r_cb].flags = kRegWhole; // descriptor reloads may come after the last use seen now
     g.regs[g.r_tab].flags = kRegWhole;
+    g.r_sbuf = g.r_tab;
     g.r_live = g.vreg(Rc::kS, 2, 2, kRegSpill);
     g.r_run = g.vreg(Rc::kS, 2, 2, kRegSpill);
     if (!g.arrays.empty()) {

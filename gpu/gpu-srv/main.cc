@@ -6,6 +6,7 @@
 #include "abi/drm.h"
 #include "common/lru_cache.h"
 #include "common/ring_client.h"
+#include "common/stop.h"
 #include "core/i2c.h"
 #include "core/util/range_heap.h"
 #include "core/util/sw_2d.h"
@@ -249,6 +250,14 @@ bool shm_used_by_gem_bo(uint32_t shm_id) {
 }
 uint32_t     g_next_gem_handle = 1u, g_active_crtc_handle = abi::kDrmHandleScanout,
              g_drm_fence_seq = 0u, g_last_3d_pid = 0u, g_drm_master_pid = 0u;
+// Heap bytes of open BOs (VRAM, system memory) and their highest values since the start, for /dev/fb0/ctl
+uint64_t g_bo_bytes[2], g_bo_peak[2];
+
+void bo_account(const GemBo& bo, bool add) {
+    const size_t k = bo.in_vram && !bo.sys ? 0u : 1u;
+    if (!add) return void(g_bo_bytes[k] -= bo.alloc_sz);
+    if ((g_bo_bytes[k] += bo.alloc_sz) > g_bo_peak[k]) g_bo_peak[k] = g_bo_bytes[k];
+}
 
 bool can_access_scanout(uint32_t pid, uint16_t uid, bool claim_if_none = false) {
     if (claim_if_none && g_drm_master_pid == 0u && pid != 0u) g_drm_master_pid = pid;
@@ -1624,6 +1633,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     }
     bo.handle = g_next_gem_handle++;
     g_gem_bos[slot] = bo;
+    bo_account(bo, true);
     resp.status = 0;
     resp.handle = bo.handle, resp.width = bo.width, resp.height = bo.height, resp.pitch = bo.pitch, resp.bpp = bo.bpp;
     resp.size = bo.size, resp.shm_id = bo.shm_id, resp.vram_off = bo.in_vram && !bo.sys ? static_cast<uint32_t>(bo.vram_off) : 0u;
@@ -1657,6 +1667,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
             if (bo.in_vram) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys);
             else g_slab_heap.release(bo.alloc, bo.alloc_sz);
         }
+        bo_account(bo, false);
         bo = GemBo{};
         return 0;
     }
@@ -1715,6 +1726,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     resp.pitch = dev->pitch;
     resp.bpp = dev->bpp;
     resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel |
+                (dev->hw_set_scanout ? abi::kDrmCapHwScanout : 0u) |
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
                 (dev->hw_dual_tex ? abi::kDrmCapDualTex : 0u) |
                 (dev->hw_warp1    ? abi::kDrmCapWarp1   : 0u) |
@@ -2138,6 +2150,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
     constexpr uint32_t kRestMs = 50; // longer than a frame
+    if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
     abi::IpcMsg msg{};
     for (bool awake = true;;) {
         // unfinished command streams and new requests take turns
@@ -2146,7 +2159,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
         else if (awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = kRestMs;
+        usr::stop_ends_wait(recv);
         const int32_t r = usr::ipc_recv(ring, recv);
+        if (usr::stop_requested()) {
+            dev->hw_stop(dev);
+            cons_log(ring, "stopped", nullptr, nullptr, 0, "");
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
+        }
         if (!busy && awake && r == abi::kErrAgain) awake = !dev->hw_rest(dev); // wakes an idle CPU once after the last request
         if (r <= 0) continue;
         awake = true;
@@ -2217,6 +2236,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
                     app_s(" bo_sys_kib="), app_u(sys >> 10);
+                    app_s(" bo_vram_peak_kib="), app_u(g_bo_peak[0] >> 10), app_s(" bo_sys_peak_kib="), app_u(g_bo_peak[1] >> 10);
                     app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
                     app_s(" cs_hw="), app_u(gpusrv::g_pipe_hw_dispatches), app_s(" cs_sw="), app_u(gpusrv::g_pipe_sw_dispatches);
                     gpusrv::pipe_sw_stats(out);

@@ -923,8 +923,9 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (dr.w > 16384 || dr.h > 16384) return no(d, "blit size");
     serialize_if_busy(d);
     nv::g80::BlitSpan xs[2], ys[2];
-    const uint32_t nx = nv::g80::blit_axis(dr.x, dr.w, sr.x, sr.w, false, xs);
-    const uint32_t ny = nv::g80::blit_axis(dr.y, dr.h, sr.y, sr.h, false, ys);
+    const bool near = filter == abi::PipeFilter::kNearest;
+    const uint32_t nx = nv::g80::blit_axis(dr.x, dr.w, sr.x, sr.w, false, near, xs);
+    const uint32_t ny = nv::g80::blit_axis(dr.y, dr.h, sr.y, sr.h, false, near, ys);
     Pb pb(d, 32 + 4 * 13);
     if (!pb.ok()) return no(d, "push buffer");
     if (!surf_2d(d, pb, 0x0200, dst, df) || !surf_2d(d, pb, 0x0230, src, sf)) return false;
