@@ -116,7 +116,7 @@ GLenum rb_base(GLenum f) {
         return GL_LUMINANCE_ALPHA;
     case GL_INTENSITY: case GL_INTENSITY4: case GL_INTENSITY8: case GL_INTENSITY12: case GL_INTENSITY16:
         return GL_INTENSITY;
-    case GL_R11F_G11F_B10F: return base_internal_format(static_cast<GLint>(f));
+    case GL_R11F_G11F_B10F: case GL_RGB9_E5: return base_internal_format(static_cast<GLint>(f));
     case GL_RED: case GL_R8: case GL_R16: return GL_RED;
     case GL_RG: case GL_RG8: case GL_RG16: return GL_RG;
     case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
@@ -175,7 +175,7 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     if (a.type == GL_RENDERBUFFER) {
         const GlRbo* r = find_rbo(g, a.name);
         if (!r || !r->created || !r->handle || !r->width || !r->height) return false;
-        im = {r->width, r->height, r->handle, r->base, r->rows, r->fmt};
+        im = {r->width, r->height, r->handle, fmt_renderable(r->fmt) ? r->base : GL_NONE, r->rows, r->fmt};
         return true;
     }
     const GlTexture* t = find_tex(g, a.name);
