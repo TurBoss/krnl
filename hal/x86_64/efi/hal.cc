@@ -8,8 +8,9 @@
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
-#include "../../common/x86_ioapic.h"
+#include "../../common/x86_clock.h"
 #include "../../common/x86_idle.h"
+#include "../../common/x86_ioapic.h"
 #include "../../common/x86_stopwatch.h"
 #include "../../common/x86_timer.h"
 #include "../../common/direct_map.h"
@@ -330,6 +331,7 @@ struct alignas(64) Cpu {
     hal::AspaceId loaded_aspace; // address space in CR3
     hal::TlbGenerations tlb;
     bool tss_io_open;
+    uint64_t clock_checked; // of CycleClock::check()
     hal::x86::MsiVectors msi;
     uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
     Tss64 tss;
@@ -932,6 +934,8 @@ uint64_t g_tsc_base = 0;
 uint64_t g_pit_per_tsc_fp32 = 0;
 bool g_clock_from_pit = false; // no HPET and no usable cycle counter: only the ticks of the boot CPU tell the time
 hal::x86::LapicTimer g_lapic_timer;
+constinit const hal::x86::TscAndHpet g_clock_hw{g_hpet};
+constinit hal::x86::TscClock g_clock{g_clock_hw};
 // g_callbacks declared above for dynamic page-table allocation.
 
 inline uint64_t rdtsc64() {
@@ -985,9 +989,7 @@ void init_hpet() {
 }
 
 uint64_t timer_now() {
-    if (g_hpet.active) {
-        return hal::hpet_read_counter(g_hpet);
-    }
+    if (g_hpet.active) return g_clock.now();
     if (g_pit_per_tsc_fp32 != 0) {
         const uint64_t dt = rdtsc64() - g_tsc_base;
         return static_cast<uint64_t>((static_cast<unsigned __int128>(dt) * g_pit_per_tsc_fp32) >> 32);
@@ -1324,13 +1326,14 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     *reinterpret_cast<volatile uint64_t*>(0x8F50) = reinterpret_cast<uint64_t>(&c);
     auto* taken = reinterpret_cast<volatile uint32_t*>(0x8F58); // set by the trampoline after its last mailbox read
     *taken = 0;
+    g_clock.expect_cpu();
 
     init_secondary_cpus();
     for (uint32_t attempt = 0; attempt < 2; ++attempt) {
         g_lapic.startup(c.hw_id, 0x08);
         hal::x86::Stopwatch watch(g_hpet);
         while (watch.us() < (attempt ? 1000000u : 1000u)) {
-            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return nullptr;
+            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return g_clock.compare(true), nullptr;
             asm volatile("pause");
         }
     }
@@ -1887,6 +1890,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     init_syscall_msrs();
     init_pat();
+    g_clock.compare(false);
     entry(cpu->id);
     cpu_idle();
 }
@@ -1906,6 +1910,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 
     if (frame->vector == 0xF1) {
         g_lapic.eoi();
+        g_clock.check(me.clock_checked);
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
         return 0;
@@ -2026,8 +2031,11 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     init_idt_and_pic();
     const uint64_t apic_base = rdmsr(0x1Bu) & 0x000FFFFFFFFFF000ULL; // IA32_APIC_BASE
     g_lapic.init_boot(apic_base, !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
+    const bool tsc = g_hpet.active && hal::x86::use_cycles(g_clock, hal::x86::native_source(), g_cmdline);
+    if (tsc) g_clock.begin();
     g_lapic_timer.calibrate(g_lapic, g_hpet, g_hpet.active ? g_hpet.freq_hz : kPitBaseHz);
     if (!g_clock_from_pit && g_lapic_timer.active()) pit_stop();
+    if (tsc && g_lapic_timer.active()) g_clock.start(g_hpet.freq_hz);
     g_idle.init(hal::x86::native_source(), idle_use());
     init_cpu_gs(g_cpu[0]);
     init_syscall_msrs();
@@ -2046,6 +2054,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .console_write = console_write,
         .console_write_screen = console_write_screen,
         .timer_now = timer_now,
+        .clock_source = []() -> const char* { return g_hpet.active ? g_clock.source() : g_clock_from_pit ? "pit" : "tsc, no hpet"; },
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,

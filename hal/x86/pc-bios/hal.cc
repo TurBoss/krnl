@@ -8,8 +8,9 @@
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
-#include "../../common/x86_ioapic.h"
+#include "../../common/x86_clock.h"
 #include "../../common/x86_idle.h"
+#include "../../common/x86_ioapic.h"
 #include "../../common/x86_stopwatch.h"
 #include "../../common/x86_timer.h"
 #include "../../common/percpu.h"
@@ -186,6 +187,7 @@ struct alignas(64) Cpu {
     hal::AspaceId aspace;        // address space of the current task
     hal::AspaceId loaded_aspace; // address space in CR3
     bool tss_io_open;
+    uint64_t clock_checked; // of CycleClock::check()
     hal::x86::MsiVectors msi;
     GdtEntry gdt[kGdtSlots];
     IoTss32 tss;
@@ -784,6 +786,8 @@ uint64_t g_pit_ticks = 0;
 uint16_t g_pit_last = 0; // channel 0 count when g_pit_ticks was last updated
 bool g_pit_armed = false;
 hal::x86::LapicTimer g_lapic_timer;
+constinit const hal::x86::TscAndHpet g_clock_hw{g_hpet};
+constinit hal::x86::TscClock g_clock{g_clock_hw};
 
 void init_hpet() {
     if (g_acpi.hpet_base >= 0xFEC00000ULL && g_acpi.hpet_base <= 0xFEFFF000ULL) {
@@ -802,7 +806,7 @@ void pit_update() {
 }
 
 uint64_t timer_now() {
-    if (g_hpet.active) return hal::hpet_read_counter(g_hpet);
+    if (g_hpet.active) return g_clock.now();
     if (current_cpu_id() == 0) pit_update();
     return g_pit_ticks;
 }
@@ -1102,13 +1106,14 @@ const char* cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
     *reinterpret_cast<volatile uint32_t*>(0x8F14u) = reinterpret_cast<uint32_t>(&c);
     auto* taken = reinterpret_cast<volatile uint32_t*>(0x8F18u); // set by the trampoline after its last mailbox read
     *taken = 0;
+    g_clock.expect_cpu();
 
     init_secondary_cpus();
     for (uint32_t attempt = 0; attempt < 2; ++attempt) {
         g_lapic.startup(c.hw_id, 0x08);
         hal::x86::Stopwatch watch(g_hpet);
         while (watch.us() < (attempt ? 1000000u : 1000u)) {
-            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return nullptr;
+            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return g_clock.compare(true), nullptr;
             asm volatile("pause");
         }
     }
@@ -1339,6 +1344,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     cpu->loaded_aspace = 0;
     init_pat();
+    g_clock.compare(false);
     entry(cpu->id);
     cpu_idle();
 }
@@ -1359,6 +1365,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (frame->vector == 0xF1) {
         g_lapic.eoi();
+        g_clock.check(me.clock_checked);
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
         return;
@@ -1483,8 +1490,11 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     if (g_acpi.lapic_base >= 0xFEC00000ULL && g_acpi.lapic_base <= 0xFEFFF000ULL) {
         g_lapic.init_boot(static_cast<uint32_t>(g_acpi.lapic_base), !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
         init_cpu_records();
+        const bool tsc = g_hpet.active && hal::x86::use_cycles(g_clock, hal::x86::native_source(), g_cmdline);
+        if (tsc) g_clock.begin();
         g_lapic_timer.calibrate(g_lapic, g_hpet, g_hpet.active ? g_hpet.freq_hz : kPitBaseHz);
         if (g_hpet.active && g_lapic_timer.active()) pit_stop();
+        if (tsc && g_lapic_timer.active()) g_clock.start(g_hpet.freq_hz);
         if (g_acpi.ioapic_base >= 0xFEC00000ULL && g_acpi.ioapic_base <= 0xFEFFF000ULL) {
             g_ioapic_base = static_cast<uint32_t>(g_acpi.ioapic_base);
             init_ioapic();
@@ -1503,6 +1513,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_write = console_write,
         .console_write_screen = console_write_screen,
         .timer_now = timer_now,
+        .clock_source = []() -> const char* { return g_hpet.active ? g_clock.source() : "pit"; },
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,

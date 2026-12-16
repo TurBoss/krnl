@@ -162,18 +162,6 @@ bool fenced(const Device& d, uint32_t fb) {
     return false;
 }
 
-void snb_status(FbDev* self, gpu::Vec<char>& out) {
-    const Device& d = dev(self);
-    char buf[96];
-    size_t n = usr::append_str(buf, 0, d.disp.pipe ? " pipe=B" : " pipe=A");
-    n = usr::append_str(buf, n, " scanline=");
-    n = usr::append_uint(buf, n, rd(d, reg::kScanline) & 0x1fff);
-    n = usr::append_str(buf, n, " bcs_seqno=");
-    n = usr::append_uint(buf, n, d.bcs->seqno);
-    n = usr::append_str(buf, n, d.bcs->ok ? " bcs=up" : " bcs=down");
-    (void)out.append(buf, n);
-}
-
 } // namespace
 
 // Sandy Bridge has two fixed plane/pipe pairs and a separate linear offset.
@@ -200,7 +188,6 @@ bool snb_display_init(Device& d, uint32_t fb) {
         const bool tiled = ctl & reg::kDspTiled;
         if (surface + (tiled ? 0 : rd(d, reg::kDspLinOff)) != fb) continue;
         if (tiled && (rd(d, reg::kDspOffset) || !fenced(d, fb))) return d.fail("display: tiled surface without a matching fence");
-        d.hw_status = snb_status;
         return true;
     }
     return d.fail("display: no matching Sandy Bridge plane");

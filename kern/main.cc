@@ -416,7 +416,7 @@ enum class FdKind : uint8_t {
     kProcMeminfo = 15,// Virtual /proc/meminfo (PMM, SHM, Core 1 cache, active task counts)
     kProcFds     = 16,// Virtual /proc/<pid>/fds (open file descriptor table)
     kProcTop     = 17,// Virtual /proc/top (per-task CPU ticks, switches, pages, fds)
-    kProcEnv     = 18,// Virtual /proc/env (per-task inherited environment KEY=VAL)
+    kProcEnv     = 18,// Virtual /proc/env (inherited environment, NUL-terminated NAME=value strings)
     kDevKlog     = 19,// Virtual /dev/klog (kernel ring buffer log)
     kDevRtc      = 20,// Virtual /dev/rtc (platform wall-clock RTC)
     kSocket      = 21,// Bidirectional local stream socket (service_idx=in_pipe, server_fid=out_pipe)
@@ -4186,11 +4186,10 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const size_t n = sqe.len;
         if (n > arg_max_bytes()) return abi::kErrTooBig;
         if (!process_of(t).env.reserve(n)) return abi::kErrNoMem;
-        if (n > 0 && !copy_from_user(process_of(t).env.data(), static_cast<hal::VirtAddr>(sqe.addr), n)) {
-            process_of(t).env.clear();
-            return abi::kErrPerm;
-        }
-        process_of(t).env.set_size(n);
+        const bool copied = n == 0 || copy_from_user(process_of(t).env.data(), static_cast<hal::VirtAddr>(sqe.addr), n);
+        const bool whole = copied && (n == 0 || process_of(t).env.data()[n - 1] == '\0');
+        process_of(t).env.set_size(whole ? n : 0);
+        if (!whole) return copied ? abi::kErrInval : abi::kErrPerm;
         return static_cast<int32_t>(n);
     }
     if (fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
@@ -7244,8 +7243,8 @@ void reap_task(Task& child) {
     child.set_state(TaskState::kUnused);
 }
 
-// A run of argv or envp strings as kept per task: packed NUL-terminated strings
-// (the block ends in NUL), or whitespace-separated text split like a command line.
+// A run of argv or envp strings as kept per task: packed NUL-terminated strings (the block
+// ends in NUL), or, for argv alone, whitespace-separated text split like a command line.
 struct StrBlock {
     const char* s;
     size_t len;
@@ -7327,7 +7326,7 @@ int32_t copy_spawn_args(const abi::Sqe& sqe, bool packed, const kern::ByteBuf* e
     }
     out.set_size(len);
     const StrBlock argv{out.data(), len, packed};
-    const StrBlock envp{env ? env->data() : "", env ? env->size() : 0u, false};
+    const StrBlock envp{env ? env->data() : "", env ? env->size() : 0u, true};
     return startup_frame_bytes(argv, envp) > budget ? abi::kErrTooBig : abi::kErrOk;
 }
 
@@ -7520,7 +7519,7 @@ struct DynamicElfStage {
     if (release_lock) kern_lock_acquire();
     // Build the startup stack under the kernel lock: it reads the parent's environment.
     hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
-    const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, false};
+    const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, true};
     if (build_user_stack(aspace, elf.pages, args, name, envp, &init_sp, &stack_lazy_end) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
         elf.pages.free_all_and_clear(g_pmm);
@@ -9403,7 +9402,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     }
     kern_lock_acquire();
     hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
-    const StrBlock envp{process_of(t).env.data(), process_of(t).env.size(), false};
+    const StrBlock envp{process_of(t).env.data(), process_of(t).env.size(), true};
     const int32_t stack_rc = build_user_stack(new_aspace, elf.pages, args_blk, name, envp,
                                               &init_sp, &stack_lazy_end);
     if (stack_rc != abi::kErrOk) {
@@ -10435,6 +10434,19 @@ void expire_deadlines(bool busy) {
 }
 
 // Adds the load samples that are due. Without any CPU awake to take them, nothing was running.
+// Says what the clock is, at boot and when the HAL had to change it.
+void log_clock_source() {
+    static const char* logged = nullptr;
+    const char* const source = g_hal->clock_source ? g_hal->clock_source() : nullptr;
+    if (!source || source == logged) return;
+    logged = source;
+    KlogBuf log;
+    log.puts("[kern] clock: ");
+    log.puts(source);
+    log.puts("\n");
+    klog_emit_unlocked_kern(log);
+}
+
 void sample_load() {
     constexpr uint32_t kPeriod = 500;
     const uint32_t samples = (static_cast<uint32_t>(g_timer_ticks) - g_load_due) / kPeriod + 1u;
@@ -10449,6 +10461,7 @@ void sample_load() {
         for (uint32_t n = 1; n < samples && g_load_avg[i] >= 2048u / (2048u - decay[i]); ++n) g_load_avg[i] = g_load_avg[i] * decay[i] / 2048;
         g_load_avg[i] = (g_load_avg[i] * decay[i] + 1024) / 2048 + active * (2048 - decay[i]);
     }
+    log_clock_source(); // last: it lets go of the kernel lock
 }
 
 bool load_sample_due() { return static_cast<int32_t>(static_cast<uint32_t>(g_timer_ticks) - __atomic_load_n(&g_load_due, __ATOMIC_RELAXED)) >= 0; }
@@ -11314,7 +11327,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
 
     const StrBlock empty_args{"", 0, false};
     const StrBlock& args_blk = args ? *args : empty_args;
-    const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, false};
+    const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, true};
     hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
     if (build_user_stack(aspace, loaded.pages, args_blk, mod_name, envp, &init_sp, &stack_lazy_end) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
@@ -11508,6 +11521,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
+    log_clock_source();
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
     // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.

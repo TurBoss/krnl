@@ -173,7 +173,7 @@ test_arch() {
         '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
-        '\[sh\] PATH=/ext2/bin:/fs/bin:/boot TMPDIR=/ext2/tmp USER=krnl' \
+        '^\[sh\] \$ env' '^PATH=/ext2/bin:/fs/bin:/boot' '^TMPDIR=/ext2/tmp' '^USER=krnl' \
         '\[sh\] pipeline_out=hello-grep-ok' \
         '\[sh\] pipeline_out=first-line' \
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
@@ -571,6 +571,11 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=a
     -fno-sanitize-recover=undefined -Iinclude -Iuser -Ihwmon -I. -o build/test-cpu-power scripts/test-cpu-power.cc hwmon/cpu/intel_power.cc
 build/test-cpu-power
 rm -f build/test-cpu-power
+
+echo "=== x86 system clock from the cycle counters (host) ==="
+g++ -std=c++20 -g -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude -pthread -o build/test-clock scripts/test-clock.cc
+build/test-clock
+rm -f build/test-clock
 
 echo "=== ACPI interpreter, events, idle states and speed control (host) ==="
 if ! command -v iasl > /dev/null; then

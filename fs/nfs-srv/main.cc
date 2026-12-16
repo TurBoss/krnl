@@ -370,7 +370,7 @@ struct NfsClient {
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 214));
                     } else {
                         ++tx_sleeps;
-                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 214));
+                        usr::sleep_ms(ring, 1u);
                     }
                 }
             }
@@ -398,7 +398,7 @@ struct NfsClient {
                 if (++empty_tries > 600) { last_status = static_cast<uint32_t>(-r); return false; }
                 if (empty_tries > 64) {
                     ++rx_sleeps;
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 2u, 216));
+                    usr::sleep_ms(ring, 2u);
                 } else {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 216));
                 }
@@ -425,7 +425,7 @@ struct NfsClient {
                 if (tries < 64) {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 220));
                 } else {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 220));
+                    usr::sleep_ms(ring, 1u);
                 }
             }
         }
@@ -452,7 +452,7 @@ struct NfsClient {
                 if (tries < 64) {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 222));
                 } else {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 222));
+                    usr::sleep_ms(ring, 1u);
                 }
             }
         }
@@ -520,7 +520,7 @@ struct NfsClient {
                 if (tries < 64) {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 218));
                 } else {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 218));
+                    usr::sleep_ms(ring, 1u);
                 }
             }
         }
@@ -696,7 +696,7 @@ struct NfsClient {
             // Server busy (e.g. expiring this client's state from before a reboot): resend after 0.1 s .. 3.2 s.
             const uint32_t ms = 100u << (delay_tries < 5 ? delay_tries : 5u);
             ++delay_tries, ++delays;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 225));
+            usr::sleep_ms(ring, ms);
             restamp(enc, had_seq ? call_seq : kNoSeq);
             seq_pending = had_seq, seq_off = call_seq;
             return call_compound(ring, enc, out_dec, out_status, out_res_ops);

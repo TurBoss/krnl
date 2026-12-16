@@ -74,6 +74,7 @@ struct Var {
     uint8_t backing = kBReg, arr = 0, mapped = 0;
     uint32_t base = kNo;  // reg/out: temps; in: srcs_; ubo: first cbuf key; res: descriptor key; shared: bytes
     uint32_t wbase = kNo; // out: written_ flags
+    uint32_t ibase = kNo; // in: srcs_ of the inputs themselves, also when copied to temps
     uint32_t vslots = 0;  // in: slots of one vertex of a geometry shader input array, 0 for all other inputs
 };
 
@@ -237,6 +238,7 @@ public:
     bool access_chain(const In& in);
     bool load(uint32_t rid, uint32_t type, uint32_t pid);
     bool store(uint32_t pid, uint32_t vid);
+    bool interpolate(uint32_t rid, uint32_t type, uint32_t pid, Op op, const Src& at);
     bool load_ptr(const Ptr& p0, uint32_t rid, uint32_t type);
     bool store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0);
     bool buf_load(const Ptr& p, uint32_t type, uint32_t out_base, uint32_t depth);

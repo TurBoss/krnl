@@ -518,7 +518,7 @@ void Service::serve() {
     int32_t drivers = -1;
     for (uint32_t i = 0; i < 200 && drivers < 0; ++i) {
         drivers = usr::p9_open(ring, "/dev/drivers", abi::kOpenWrite);
-        if (drivers < 0) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 24));
+        if (drivers < 0) usr::sleep_ms(ring, 20);
     }
     if (started && drivers >= 0) (void)usr::write(ring, drivers, "acpi", 4);
     // Data goes through the client's shared memory, the message holds only the status.

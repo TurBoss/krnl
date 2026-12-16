@@ -44,7 +44,13 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - The kernel ends a call to the server after 5 s. `glReadPixels` behind a longer draw returns without pixels; `glFinish`
   and `glClientWaitSync` poll and are not limited.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
-- The driver holds forcewake while it runs and requests the highest clock (RP0).
+- The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
+- Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
+  it. There is no logical context, so the next command is preceded by the setup of the engine again.
+- GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
+  timestamp runs on in RC6 on Sandy Bridge.
+- `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
+  and `set rc6 0` turn both off. They start off on Haswell until they have been tested there.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)
@@ -190,7 +196,7 @@ array variants need more memory than the pool has, and so does `--fp16`: the tes
 
 `echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. The new one stops the engines first.
 
-Stop all drawing before. The kernel turns off bus mastering only for the process that a device is bound to, and init
-does not bind a loaded driver (`/dev/pci`: `drv=none bm=1`). When it is killed, its memory is free while the GPU still writes:
-after a kill under a stream of fills the next `gpu-srv` took a page fault at an instruction that cannot cause it, most likely
-because its code had been overwritten.
+Stop all drawing before. After a kill the engines go on and write into memory that has other owners by then. Measured with
+bus mastering still on: 0xffff80ff, the colour of a long draw, was in pages handed out after the kill, and a page table entry had
+reserved bits set. The kernel now clears the bus master bit when a loaded driver ends. Whether that stops the engines on
+Haswell is not tested. The Ivy Bridge PRM (vol. 1 part 6, 1.1.18) says that the bit only enables the interrupt messages there.

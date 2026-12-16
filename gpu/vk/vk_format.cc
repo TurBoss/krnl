@@ -63,6 +63,10 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R8G8_SNORM] = mk(PipeFmt::kR8G8Snorm, 2, kVtxExt | kSoftNorm);
         t[VK_FORMAT_R8G8B8A8_SNORM] = mk(PipeFmt::kR8G8B8A8Snorm, 4, kVtx | kSoftNorm);
         t[VK_FORMAT_R16_UNORM] = mk(PipeFmt::kR16Unorm, 2, kVtxExt | kSoftNorm);
+        t[VK_FORMAT_BC6H_UFLOAT_BLOCK] = mk(PipeFmt::kBc6hUfloat, 16, kTex | kFlt, kAspColor, 4);
+        t[VK_FORMAT_BC6H_SFLOAT_BLOCK] = mk(PipeFmt::kBc6hSfloat, 16, kTex | kFlt, kAspColor, 4);
+        t[VK_FORMAT_BC7_UNORM_BLOCK] = mk(PipeFmt::kBc7Unorm, 16, kTex | kFlt, kAspColor, 4);
+        t[VK_FORMAT_BC7_SRGB_BLOCK] = mk(PipeFmt::kBc7Srgb, 16, kTex | kFlt | kSrgb, kAspColor, 4);
         t[VK_FORMAT_R16_SNORM] = mk(PipeFmt::kR16Snorm, 2, kVtxExt | kSoftNorm);
         t[VK_FORMAT_R16G16_UNORM] = mk(PipeFmt::kR16G16Unorm, 4, kVtx | kSoftNorm);
         t[VK_FORMAT_R16G16_SNORM] = mk(PipeFmt::kR16G16Snorm, 4, kVtx | kSoftNorm);
@@ -132,8 +136,10 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
     const bool hw = feat & abi::kPipeFeatHw;
     const bool fl = static_cast<uint32_t>(fi.pipe) >= static_cast<uint32_t>(abi::PipeFmt::kR16G16B16A16Float) &&
                     static_cast<uint32_t>(fi.pipe) <= static_cast<uint32_t>(abi::PipeFmt::kR16Float);
+    const bool bptc = fi.pipe >= abi::PipeFmt::kBc6hUfloat && fi.pipe <= abi::PipeFmt::kBc7Srgb;
     const uint32_t comp = fi.block <= 1 ? 0u : fi.pipe >= abi::PipeFmt::kBc4Unorm ? abi::kPipeFeatTexRgtc : abi::kPipeFeatTexCompressed;
-    bool tex = fi.texture && (!fl || (feat & abi::kPipeFeatTexFloat)) && (feat & comp) == comp;
+    bool tex = fi.texture && (!fl || (feat & abi::kPipeFeatTexFloat)) && (feat & comp) == comp &&
+               (!bptc || (c.pipe.features2 & abi::kPipeFeat2TexBptc));
     bool rt = fi.render && (!fl || (feat & abi::kPipeFeatRtFloat));
     // a software pipe implements every listed format; hardware tiers report float and compressed support, and the
     // remaining formats need draws to fall back to software
