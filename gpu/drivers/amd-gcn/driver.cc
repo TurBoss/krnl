@@ -430,17 +430,12 @@ const char* gcn_chip_fw_prefix(uint16_t dev_id) {
     return nullptr;
 }
 
-// kSleep returns kErrAgain when it has to be repeated to sleep at all
-void gcn_sleep_ms(abi::IoRing& ring, uint32_t ms) {
-    while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 155)) == abi::kErrAgain) {}
-}
-
 int32_t gcn_open_retry(abi::IoRing& ring, const char* path, uint32_t flags) {
     int32_t fd = abi::kErrAgain;
     for (uint32_t retry = 0; retry < 500u && fd == abi::kErrAgain; ++retry) {
         fd = usr::p9_open(ring, path, flags);
         if (fd == abi::kErrAgain) {
-            gcn_sleep_ms(ring, 1u);
+            usr::sleep_ms(ring, 1u);
         }
     }
     return fd;
@@ -469,7 +464,7 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
         ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
         sr = usr::ring_call(ring, ssq);
         if (sr == abi::kErrAgain) {
-            gcn_sleep_ms(ring, 1u);
+            usr::sleep_ms(ring, 1u);
         }
     }
     if (sr != 0 || st.kind != 1u || st.size < 64u || st.size > 1024u * 1024u) return false;
@@ -504,7 +499,7 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
         for (uint32_t retry = 0; retry < 2000u && r == abi::kErrAgain; ++retry) {
             r = usr::ring_call(ring, sq);
             if (r == abi::kErrAgain) {
-                gcn_sleep_ms(ring, 1u);
+                usr::sleep_ms(ring, 1u);
             }
         }
         if (r <= 0) { ok = false; break; }
@@ -755,7 +750,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
     auto smc_send = [&](uint16_t msg, uint32_t arg, bool has_arg) -> uint32_t {
         for (uint32_t i = 0; i < 1000u; ++i) {
             if (r32(d, kRegSmcResp0) != 0u) break;
-            gcn_sleep_ms(ring, 1u);
+            usr::sleep_ms(ring, 1u);
         }
         if (has_arg) w32(d, kRegSmcMsgArg0, arg);
         w32(d, kRegSmcResp0, 0u);
@@ -763,7 +758,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
         for (uint32_t i = 0; i < 2000u; ++i) {
             const uint32_t resp = r32(d, kRegSmcResp0);
             if (resp != 0u) return resp;
-            gcn_sleep_ms(ring, 1u);
+            usr::sleep_ms(ring, 1u);
         }
         return 0u;
     };
@@ -922,7 +917,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
         bool loaded = false;
         for (uint32_t i = 0; i < 2000u; ++i) {
             if ((smc_r32(soft_regs + 0x6Cu) & fw_mask) == fw_mask) { loaded = true; break; }
-            gcn_sleep_ms(ring, 1u);
+            usr::sleep_ms(ring, 1u);
         }
         if (!loaded) { d->base.hw_warp_info = 16u; return false; }
     }
