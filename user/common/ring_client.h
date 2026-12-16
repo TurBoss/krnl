@@ -90,10 +90,13 @@ inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
 }
 
 // Maps SHM object id at a kernel-chosen VA (len 0 = whole object); returns the VA or 0.
-inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint32_t flags = 0) {
+// bytes_out receives the mapped length: len capped to the object size.
+inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint32_t flags = 0,
+                         uint64_t* bytes_out = nullptr) {
     uint64_t va = 0;
     abi::Sqe sqe = make_sqe(abi::OpCode::kShmMap, id, 0, len, flags, 200);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    sqe.aux[1] = reinterpret_cast<uintptr_t>(bytes_out);
     return ring_call(ring, sqe) == 0 ? static_cast<uintptr_t>(va) : 0;
 }
 

@@ -40,6 +40,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // beyond the register file the shader runs in software
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
+    c.samples_bits = 64;
 }
 
 P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
@@ -191,7 +192,10 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     ++d.r3d->serial;
     bool ok = setup_draw(d, st, dr, *s) && scratch_ready(d, *s);
     Batch b;
+    XeQuery* q = st.count_samples ? d.r3d->query : nullptr;
+    if (q) s->count = true, s->count_begin = q->counted ? 0 : q->open.gtt, s->count_end = q->open.gtt + 8;
     ok = ok && emit_draw(d, b, *s) && render_submit(d, b);
+    if (ok && q) q->counted = true, q->open.seqno = d.rcs->seqno;
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i) shadows_gpu_wrote(d, st.color[i].mem);
     gpu::destroy(s);
@@ -298,6 +302,7 @@ void render_hook(Device& d) {
     b.pipe_blit = blit_hook;
     b.pipe_write = write_hook;
     b.pipe_copy = copy_hook;
+    query_hook(d);
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
 }

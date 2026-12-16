@@ -5272,17 +5272,21 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     const bool guard = (sqe.op_flags & abi::kMapGuard) != 0;
     hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
     kern::VmMap& vm = vm_task(t).vm;
-    // Reports the VA like kMap: uint64_t at aux[0], so 64-bit VAs are never truncated.
-    auto report_va = [&](hal::VirtAddr mapped) -> int32_t {
+    // Reports the VA like kMap: uint64_t at aux[0], so 64-bit VAs are never truncated; mapped bytes at aux[1].
+    auto report_va = [&](hal::VirtAddr mapped, size_t pages) -> int32_t {
         const uint64_t va64 = static_cast<uint64_t>(mapped);
+        const uint64_t bytes = static_cast<uint64_t>(pages) * page_sz;
         if (sqe.aux[0] != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &va64, sizeof(va64))) {
+            return abi::kErrPerm;
+        }
+        if (sqe.aux[1] != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &bytes, sizeof(bytes))) {
             return abi::kErrPerm;
         }
         return abi::kErrOk;
     };
     if (const kern::ShmRef* cur = vm.shm(sid); cur && cur->va != 0) {
         if ((va == 0 || cur->va == va) && map_pages <= cur->pages) {
-            return report_va(cur->va); // Idempotent re-map returns the existing VA
+            return report_va(cur->va, cur->pages); // Idempotent re-map returns the existing VA
         }
         return abi::kErrInval; // One mapping per object and address space
     }
@@ -5324,7 +5328,7 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
         kern::SpinLockGuard sg(g_shm_lock);
         if (ShmObject* o = shm_obj_locked(sid)) ++o->refs;
     }
-    return report_va(va);
+    return report_va(va, map_pages);
 }
 
 int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {

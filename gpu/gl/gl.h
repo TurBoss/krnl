@@ -1004,6 +1004,7 @@ void   glBitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
                 GLfloat xmove, GLfloat ymove, const GLubyte* bitmap);
 void   glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels);
 void   glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type);
+void   glAccum(GLenum op, GLfloat value);
 void   glPixelZoom(GLfloat xfactor, GLfloat yfactor);
 void   glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                         GLint x, GLint y, GLsizei width, GLsizei height, GLint border);

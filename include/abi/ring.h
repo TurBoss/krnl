@@ -37,7 +37,8 @@ enum class OpCode : uint8_t {
     kDevMap    = 9,  // capability-gated: op_flags=0 console, op_flags=1 virtio-blk
     kShmCreate = 10, // allocates a shared memory object of len bytes (min one page) -> shm_id
     kShmMap    = 11, // handle = shm_id, addr = VA or 0 (kernel first fit), len = bytes (0 = all), op_flags = kMapGuard,
-                     // aux[0] = uint64_t* va_out -> 0; re-mapping a mapped id returns its VA
+                     // aux[0] = uint64_t* va_out, aux[1] = uint64_t* bytes_out (mapped length) -> 0;
+                     // re-mapping a mapped id returns its VA
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
     kDmaAlloc  = 13, // capability-gated: maps 4 KiB DMA page at addr, writes uint64_t phys to aux[0]
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id

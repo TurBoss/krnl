@@ -81,6 +81,15 @@ void end_of_pipe(Batch& b, uint32_t scratch, bool depth) {
     pipe_control(b, pc, scratch);
 }
 
+// Stores PS_DEPTH_COUNT; gen10+ needs a depth stall of its own first (iris_query.c write_value).
+void depth_count(Batch& b, uint64_t addr) {
+    PIPE_CONTROL pc;
+    pc.DepthStallEnable = true;
+    put_cmd(b, pc);
+    pc.PostSyncOperation = PIPE_CONTROL::WritePSDepthCount, pc.Address = addr;
+    put_cmd(b, pc);
+}
+
 void lri(Batch& b, uint32_t reg, uint32_t v) {
     MI_LOAD_REGISTER_IMM l;
     l.RegisterOffset = reg, l.DataDWord = v;
@@ -886,7 +895,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
     }
     {
         T3DSTATE_WM wm;
-        wm.StatisticsEnable = true;
+        wm.StatisticsEnable = s.count;
         wm.BarycentricInterpolationMode = fs.bary_mask;
         wm.ForceThreadDispatchEnable = fs.kills ? T3DSTATE_WM::ForceON : 0;
         wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;
@@ -1050,6 +1059,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         ib.BufferStartingAddress = s.ib_addr, ib.BufferSize = s.ib_size;
         put_cmd(b, ib);
     }
+    if (s.count_begin) depth_count(b, s.count_begin);
     {
         T3DPRIMITIVE p;
         p.PrimitiveTopologyType = topology(s.draw.prim);
@@ -1059,6 +1069,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         p.BaseVertexLocation = s.draw.indexed ? s.draw.base_vertex : 0;
         put_cmd(b, p);
     }
+    if (s.count_end) depth_count(b, s.count_end);
     // gen12: the constant state pointers must not be reused by the next batch (iris_batch.c)
     PIPE_CONTROL fin;
     fin.IndirectStatePointersDisable = true, fin.StallAtPixelScoreboard = true, fin.CommandStreamerStallEnable = true;
