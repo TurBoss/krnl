@@ -266,7 +266,7 @@ Opnd Isel::fetch_raw(const S::Src& s, uint32_t comp) {
         if (s.rel != S::kNoRel) return array_read(s, c);
         return vreg(temp_v(s.index, c), Type::kUD);
     case S::File::kOutput: return vreg(out_v(s.index, c), Type::kUD);
-    case S::File::kInput: return input(s.index, c);
+    case S::File::kInput: return m.stage == S::Stage::kGeometry ? gs_input(s, c) : input(s.index, c);
     case S::File::kImm: return imm(m.imm[s.index * 4 + c], Type::kUD);
     case S::File::kConst: {
         const int32_t slot = s.rel == S::kNoRel ? push_slot(s.buf, s.index) : -1;
@@ -686,7 +686,7 @@ void Isel::flow_end(bool loop) {
 
 void Isel::inst(const S::Inst& in) {
     const S::OpInfo& oi = S::op_info(in.op);
-    pulled.clear();
+    pulled.clear(), gs.used.clear();
     switch (in.op) {
     case S::Op::kNop: return;
     case S::Op::kIf: {
@@ -712,6 +712,8 @@ void Isel::inst(const S::Inst& in) {
     case S::Op::kBreak: emit(Op::kBreak, Opnd{null_reg(Type::kD), kNoV}); return;
     case S::Op::kCont: emit(Op::kCont, Opnd{null_reg(Type::kD), kNoV}); return;
     case S::Op::kKill: kill(in); return;
+    case S::Op::kEmit: gs_emit(); return;
+    case S::Op::kEndPrim: gs_end_prim(); return;
     case S::Op::kRet:
         if (flow.empty()) {
             returned = true;

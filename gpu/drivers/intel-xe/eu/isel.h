@@ -1,4 +1,4 @@
-// Intel Gen12 shader compiler: instruction selection state shared by isel.cc and stage.cc
+// Intel Gen12 shader compiler: instruction selection state shared by isel.cc, stage.cc and geom.cc
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -63,6 +63,24 @@ private:
         Opnd c[4];
     };
     Vec<Pulled> pulled;
+    // VUE written: output index per slot, header fields
+    Vec<uint32_t> vue_out;
+    uint32_t point_out = kNoV, layer_out = kNoV;
+    // geometry shaders
+    struct GsVertexIn { // an input vec4 of a vertex
+        uint32_t input, vertex, rel;
+        uint8_t rel_comp;
+        Opnd c[4];
+    };
+    struct {
+        uint32_t vertices = 0;                            // first GRF of the input vertex handles
+        uint32_t max = 0, total = 0, stride = 0, base = 0; // vertices; OWORDs of a vertex and before the first
+        uint32_t n = 0;                                   // fixed: vertices written
+        bool fixed = false, cuts = false, guard = false, ended = false;
+        Opnd handle, count, off, bits;                    // URB handle; vertices so far, their OWORDs, strip ends of the last 32
+        Vec<uint32_t> words;                              // fixed: strip ends
+        Vec<GsVertexIn> in, used;                         // read at the start / by the current IR instruction
+    } gs;
 
     uint32_t new_v(uint32_t grfs, RegKind kind = RegKind::kValue);
     Opnd vtmp(Type t);
@@ -128,8 +146,20 @@ private:
     Opnd send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header = false);
     Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
     void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2 = 0);
-    void urb_writes();
+    void plan_vue();
+    Opnd vue_comp(uint32_t slot, uint32_t comp);
+    void vue_write(Opnd handle, uint32_t at, const Opnd* off, bool eot);
     void rt_writes();
+
+    // geom.cc
+    const char* gs_prologue();
+    const char* gs_plan();
+    void gs_read(Opnd handle, GsVertexIn& e);
+    Opnd gs_input(const gpu::shader::Src& s, uint32_t comp);
+    void gs_emit();
+    void gs_end_prim();
+    void gs_write_cuts();
+    void gs_end();
 };
 
 } // namespace fb::xe::eu::cg
