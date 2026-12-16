@@ -57,12 +57,15 @@ inline constexpr TexFmt kTexFmt[] = {
 // Further formats: R8 and R8G8 snorm, then integer formats (software), then the sRGB variants of RGBA8 / BGRA8
 inline constexpr TexFmt kTexFmtSnorm[] = {{0x1d, kS, {2, 0, 0, 7}, 0, 0}, {0x18, kS, {2, 3, 0, 7}, 0, 0}};
 inline constexpr TexFmt kTexFmtSrgb[] = {{0x08, kU, {2, 3, 4, 5}, 0, 0}, {0x08, kU, {4, 3, 2, 5}, 0, 0}};
+// Packed floats (Mesa nv50_formats.c): R11G11B10F renders (R11G11B10_FLOAT), the shared exponent format only samples
+inline constexpr TexFmt kTexFmtPackedFloat[] = {{0x21, kF, {2, 3, 4, 7}, 0xe0, 0}, {0x20, kF, {2, 3, 4, 7}, 0, 0}};
 
 inline const TexFmt& tex_fmt(PipeFmt f) {
     const uint32_t i = static_cast<uint32_t>(f);
     if (i < sizeof(kTexFmt) / sizeof(kTexFmt[0])) return kTexFmt[P::fmt_is_texture(f) ? i : 0];
     if (f == PipeFmt::kR8Snorm || f == PipeFmt::kR8G8Snorm) return kTexFmtSnorm[f == PipeFmt::kR8G8Snorm];
     if (f == PipeFmt::kR8G8B8A8Srgb || f == PipeFmt::kB8G8R8A8Srgb) return kTexFmtSrgb[f == PipeFmt::kB8G8R8A8Srgb];
+    if (f == PipeFmt::kR11G11B10Float || f == PipeFmt::kR9G9B9E5Float) return kTexFmtPackedFloat[f == PipeFmt::kR9G9B9E5Float];
     return kTexFmt[0];
 }
 
