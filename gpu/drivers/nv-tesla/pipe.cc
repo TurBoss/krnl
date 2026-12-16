@@ -91,12 +91,8 @@ uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
 uint64_t va_of(const Device& d, uint64_t vram) { return kVmBase + d.scanout_vram + vram; }
 bool overlaps(uint64_t a, uint64_t an, uint64_t b, uint64_t bn) { return a < b + bn && b < a + an; }
 
-// Declines with the reason gpu-srv reports for its software stand-in (FbDev::pipe_reason)
-bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) {
-    d.base.pipe_reason = why, d.base.pipe_reason_val = val;
-    return false;
-}
-template <typename E> uint32_t ev(E e) { return static_cast<uint32_t>(e); }
+using nv::ev;
+using nv::no;
 // gpu-srv offsets are relative to the scanout base; the driver pools above them are off limits.
 bool in_fb(const Device& d, uint64_t off, uint64_t bytes) {
     return bytes && off <= d.base.vram_bytes && bytes <= d.base.vram_bytes - off;

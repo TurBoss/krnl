@@ -120,6 +120,13 @@ struct Gpu {
     }
 };
 
+// Declines a pipe operation with the reason gpu-srv reports for its software stand-in (FbDev::pipe_reason)
+inline bool no(const Gpu& g, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) {
+    g.base.pipe_reason = why, g.base.pipe_reason_val = val;
+    return false;
+}
+template <typename E> constexpr uint32_t ev(E e) { return static_cast<uint32_t>(e); }
+
 // Strap crystal frequency in kHz (nvkm_device_ctor).
 [[nodiscard]] inline uint32_t crystal_khz(const Mmio& m) {
     switch (m.rd(0x101000) & 0x00400040) {

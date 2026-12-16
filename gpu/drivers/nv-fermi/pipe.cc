@@ -62,6 +62,8 @@ uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
 
 // ---- formats ----
 
+using nv::ev;
+using nv::no;
 using nv::g80::tex_fmt;
 using nv::g80::TexFmt;
 
@@ -230,7 +232,8 @@ bool emit_color(Device& d, Pb& pb, uint32_t i, const P::Surface& s, Fb& fb) {
     const TexFmt& f = tex_fmt(s.fmt);
     Level lv;
     Layout ly;
-    if (!f.rt || !surf_level(s, lv, ly)) return false;
+    if (!f.rt) return no(d, "colour target format", ev(s.fmt));
+    if (!surf_level(s, lv, ly)) return no(d, "colour target level or size");
     if (s.pitch) {
         const uint64_t va = gpu_va(d, kVmBase, s.mem);
         pb.sq(k3d, 0x0800 + i * 0x40, hi(va), lo(va), s.pitch, s.height, f.rt, 0x1000, 1, 0, 0);
@@ -253,7 +256,9 @@ bool emit_fb(Device& d, Pb& pb, const P::State& st, Fb& fb) {
         const P::Surface& z = st.zs;
         Level lv;
         Layout ly;
-        if (fb.any_linear || z.pitch || !tex_fmt(z.fmt).zeta || !surf_level(z, lv, ly)) return false;
+        if (fb.any_linear || z.pitch) return no(d, "linear colour or depth target with a depth target");
+        if (!tex_fmt(z.fmt).zeta) return no(d, "depth target format", ev(z.fmt));
+        if (!surf_level(z, lv, ly)) return no(d, "depth target level or size");
         const uint64_t va = gpu_va(d, bl_base(z.fmt), z.mem) + lv.off;
         const bool two_d = z.target == abi::PipeTexTarget::k2D || z.target == abi::PipeTexTarget::kRect;
         pb.sq(k3d, 0x0fe0, hi(va), lo(va), tex_fmt(z.fmt).zeta, lv.tile, static_cast<uint32_t>(ly.layer_stride >> 2));
@@ -448,17 +453,17 @@ bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* cons
         }
         {
             Pb pb(d, 8);
-            if (!pb.ok()) return false;
+            if (!pb.ok()) return no(d, "push buffer");
             cb_bind(pb, c, s, 0, aux_va, kAuxBytes);
         }
         for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
             if (!(p->cbuf_mask & (1u << b))) continue;
-            if (b >= kCbUser) return false;
+            if (b >= kCbUser) return no(d, "constant buffer slot", b + 1);
             const P::CBuf& cb = st.cb[s][b];
             uint64_t va;
             uint32_t size;
             if (cb.mem.size) { // buffer object: 256-byte aligned start keeps the rounded size inside the 4 KiB BO
-                if ((cb.mem.vram & 0xff) || !cb.bytes) return false;
+                if ((cb.mem.vram & 0xff) || !cb.bytes) return no(d, "constant buffer alignment or size");
                 va = gpu_va(d, kVmBase, cb.mem);
                 size = static_cast<uint32_t>(align_up(cb.bytes < kCbMax ? cb.bytes : kCbMax, 256));
             } else if (cb.cpu && cb.bytes) {
@@ -467,7 +472,7 @@ bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* cons
                 size = static_cast<uint32_t>(align_up(words * 4ull, 256));
                 gpu::Vec<uint32_t>& sh = c.cb_shadow[s][b];
                 const bool fresh = sh.size() != words || !c.valid;
-                if (fresh && !sh.resize(words)) return false;
+                if (fresh && !sh.resize(words)) return no(d, "out of memory");
                 uint32_t first = words, last = 0;
                 for (uint32_t i = 0; i < words; ++i) {
                     uint32_t v;
@@ -481,10 +486,10 @@ bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* cons
                 }
                 if (first < words) cb_data(d, va, size, first * 4, sh.data() + first, last - first + 1);
             } else {
-                return false;
+                return no(d, "constant buffer source");
             }
             Pb pb(d, 8);
-            if (!pb.ok()) return false;
+            if (!pb.ok()) return no(d, "push buffer");
             cb_bind(pb, c, s, b + 1, va, size);
         }
     }
@@ -509,7 +514,8 @@ bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Program& vs) {
             continue;
         }
         const uint32_t vf = vtx_fmt(at->fmt);
-        if (!vf || st.vb[at->slot].stride > kMaxStride) return false;
+        if (!vf) return no(d, "vertex attribute format", ev(at->fmt));
+        if (st.vb[at->slot].stride > kMaxStride) return no(d, "vertex buffer stride", st.vb[at->slot].stride);
         if (at->offset < kMaxOffset) {
             fmt[loc] = vf | at->offset << 7 | at->slot;
             used_vb |= 1u << at->slot;
@@ -575,11 +581,13 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         gpu::shader::Module m;
         m.stage = gpu::shader::Stage::kFragment;
         m.emit(gpu::shader::Op::kRet);
-        if (m.failed() || !(c.null_fs = program_create(d, m))) return false;
+        if (m.failed() || !(c.null_fs = program_create(d, m))) return no(d, "null fragment program");
     }
     const Program* progs[P::kStages] = {st.vs ? prog(st.vs) : nullptr, st.fs ? prog(st.fs) : c.null_fs};
-    if (!progs[0] || !progs[1] || progs[0]->stage != 0 || progs[1]->stage != 1 || !dr.count) return false;
-    if (dr.indexed && (!st.ib.index_bytes || st.ib.index_bytes > 4 || st.ib.index_bytes == 3)) return false;
+    if (!progs[0] || !progs[1] || progs[0]->stage != 0 || progs[1]->stage != 1) return no(d, "program pair");
+    if (!dr.count) return no(d, "empty draw");
+    if (dr.indexed && (!st.ib.index_bytes || st.ib.index_bytes > 4 || st.ib.index_bytes == 3))
+        return no(d, "index size", st.ib.index_bytes);
     if (!a.pipe_state) c.valid = false;
 
     // Texture entries and barriers first: allocation may wait on fences.
@@ -590,7 +598,9 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
             if (!(progs[s]->tex_mask & (1u << u))) continue;
             const P::TexBinding& tb = st.tex[s][u];
-            if (u >= kHwUnits || !tb.bound() || !tex_entry(d, s, u, tb, tic[s][u], tex_written)) return false;
+            if (u >= kHwUnits) return no(d, "texture unit", u);
+            if (!tb.bound()) return no(d, "unbound texture unit", u);
+            if (!tex_entry(d, s, u, tb, tic[s][u], tex_written)) return false;
             tex_mask[s] |= 1u << u;
             for (const P::Mem& m : c.rt_written)
                 if (overlaps(m, tb.tex.mem)) tex_barrier = true;
@@ -599,7 +609,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     Fb fb;
     {
         Pb pb(d, 160 + kPipeLeaveWords);
-        if (!pb.ok()) return false;
+        if (!pb.ok()) return no(d, "push buffer");
         if (a.code_dirty || c.mem_dirty) pb.sq(k3d, 0x021c, 0x1011);
         a.code_dirty = false;
         if (tex_barrier) {
@@ -613,7 +623,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     a.pipe_state = true;
     {
         Pb pb(d, 200);
-        if (!pb.ok()) return false;
+        if (!pb.ok()) return no(d, "push buffer");
         const P::State& l = c.last;
         if (!c.valid || !same(&l.vp, &st.vp, sizeof(st.vp)) || l.scissor_en != st.scissor_en ||
             !same(&l.scissor, &st.scissor, sizeof(st.scissor)) || (l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ)
@@ -640,7 +650,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!emit_cbufs(d, st, fb, progs)) return false;
     {
         Pb pb(d, 8 + 2 * (2 + 2 * kHwUnits));
-        if (!pb.ok()) return false;
+        if (!pb.ok()) return no(d, "push buffer");
         if (tex_written) {
             pb.imm(k3d, 0x1334, 0);
             pb.imm(k3d, 0x1330, 0);
@@ -660,7 +670,8 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     {
         Pb pb(d, 16 * 6 + 20 + 32 * 9 + 24);
-        if (!pb.ok() || !emit_vertex(d, pb, st, *progs[0])) return false;
+        if (!pb.ok()) return no(d, "push buffer");
+        if (!emit_vertex(d, pb, st, *progs[0])) return false;
         if (c.mem_dirty) pb.imm(k3d, 0x142c, 0);
         const uint32_t bias = dr.indexed ? static_cast<uint32_t>(dr.base_vertex) : 0;
         if (!c.valid || bias != c.index_bias) {
@@ -706,7 +717,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     if (!a.pipe_state) c.valid = false;
     const bool masks = !(cl.mask & abi::kPipeClearNoMasks);
     Pb pb(d, 140 + 12 * P::kMaxTargets + kPipeLeaveWords);
-    if (!pb.ok()) return false;
+    if (!pb.ok()) return no(d, "push buffer");
     Fb fb;
     if (!emit_fb(d, pb, st, fb)) return false;
     a.pipe_state = true;
@@ -885,7 +896,7 @@ bool pipe_tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t la
 bool surf_2d(Device& d, Pb& pb, uint32_t mthd, const P::Surface& s, uint32_t fmt) {
     Level lv;
     Layout ly;
-    if (!surf_level(s, lv, ly)) return false;
+    if (!surf_level(s, lv, ly)) return no(d, "blit surface level or size");
     if (s.pitch) {
         const uint64_t va = gpu_va(d, kVmBase, s.mem);
         pb.sq(k2d, mthd, fmt, 1);
@@ -905,15 +916,17 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     PipeCtx& c = ctx(d);
     const uint32_t df = tex_fmt(dst.fmt).rt, sf = tex_fmt(src.fmt).rt;
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
-    if (mirror_x || mirror_y || !df || !sf || (df != sf && (nv::g80::noconv_2d(df) || nv::g80::noconv_2d(sf))) ||
-        dr.w > 16384 || dr.h > 16384)
-        return false;
+    if (mirror_x || mirror_y) return no(d, "mirrored blit");
+    if (!df || !sf || (df != sf && (nv::g80::noconv_2d(df) || nv::g80::noconv_2d(sf))))
+        return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
+    if (dr.w > 16384 || dr.h > 16384) return no(d, "blit size");
     serialize_if_busy(d);
     nv::g80::BlitSpan xs[2], ys[2];
     const uint32_t nx = nv::g80::blit_axis(dr.x, dr.w, sr.x, sr.w, false, xs);
     const uint32_t ny = nv::g80::blit_axis(dr.y, dr.h, sr.y, sr.h, false, ys);
     Pb pb(d, 32 + 4 * 13);
-    if (!pb.ok() || !surf_2d(d, pb, 0x0200, dst, df) || !surf_2d(d, pb, 0x0230, src, sf)) return false;
+    if (!pb.ok()) return no(d, "push buffer");
+    if (!surf_2d(d, pb, 0x0200, dst, df) || !surf_2d(d, pb, 0x0230, src, sf)) return false;
     pb.imm(k2d, 0x02b8, 0);
     const bool single = src.fmt == PipeFmt::kR8Unorm || src.fmt == PipeFmt::kR16Float || src.fmt == PipeFmt::kR32Float;
     const bool premult = df != sf && single; // missing channels read as 0 (and alpha 1) like Mesa's eng2d path
