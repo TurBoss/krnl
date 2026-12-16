@@ -336,11 +336,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxFramebufferLayers = l.maxImageArrayLayers;
     l.framebufferColorSampleCounts = l.framebufferDepthSampleCounts = sample_counts(cn, false);
     l.framebufferStencilSampleCounts = l.framebufferColorSampleCounts;
-    l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT; // the pipe takes the sample count from the targets
+    l.framebufferNoAttachmentsSampleCounts =
+        (cn.pipe.features2 & abi::kPipeFeat2EmptySamples) ? l.framebufferColorSampleCounts : VK_SAMPLE_COUNT_1_BIT;
     l.maxColorAttachments = l.maxFragmentOutputAttachments;
     l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = sample_counts(cn, true);
     l.sampledImageDepthSampleCounts = l.sampledImageColorSampleCounts;
-    l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT; // no texture views of the stencil aspect
+    l.sampledImageStencilSampleCounts = cn.fmt_caps[static_cast<uint32_t>(abi::PipeFmt::kS8Uint)] & abi::kFmtCapTexture
+                                            ? sample_counts(cn, true) : VK_SAMPLE_COUNT_1_BIT;
     l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1;
     l.timestampComputeAndGraphics = VK_FALSE;
