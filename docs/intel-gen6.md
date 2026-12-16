@@ -189,9 +189,20 @@ What differs from Gen7.5:
   - Shared memory in a buffer, a part for each barrier id: writes, an atomic counter and reads of all other threads' values
     between barriers, up to 200 groups of 8 in 6 parts and 40 groups of 48 in one. No value was wrong.
   - Between the draws of a 3D program, 120 times: its picture stayed the same to the pixel.
-  - A workgroup of 60 threads, all the hardware has, did not end twice, each time the first such group after a load of the
-    driver. After the engine reset 11 of 11 ended, and in an earlier probe all did. The cause is not known. It would fit a
-    thread slot that stays taken until a reset: groups of 48 do not notice it, and the driver did not reset at its start then.
+  - A workgroup of 60 threads, all a GT2 has (12 units of 5, a GT1 has 6 of 4: PRM volume 1 part 1, 3.2.1), did not end twice,
+    each time the first such group after a load of the driver. Since the driver resets the engine at its start, 36 of 36
+    ended in three loads. The cause before is not known.
+  - Threads start with 16 lanes on, dispatch mask `0xffff`. Instructions for lanes 16 to 31 were executed, too, although
+    the mask has no bits for them. Programs of 32 lanes were not tried.
+  - Constants of `MEDIA_CURBE_LOAD` come behind `g0`, the inline data behind them.
+  - A read of one OWORD block from a null surface never returns, the engine locks up, with the formats `R8G8B8A8_UNORM` and
+    `R32_UINT`. The PRM says that it returns zeros.
+  - The scratch space of `MEDIA_VFE_STATE` counts in KB, 4, 8 and 12 for the codes 3, 7 and 11. Its slots are numbered up to 71
+    with 48 threads allowed, and they are not free again after a thread has ended: after the first 72, nearly all threads of
+    a workgroup got slot 71, also in later batches. The end message was the one of the PRM. So this space cannot be used.
+  - Writes of 64 dwords, a fence, a barrier, reads of another thread's: no old data with a read of the same or another surface
+    as the fence nor with the commit bit, 4 runs of 20 workgroups of 48 each. But the runs without any fence had none either,
+    so this does not show that a fence is needed or which one works.
   - 3D to media and back takes 1.9 µs, 2.3 µs with a thread, the same flushes alone 1.2 µs, without setting 3D state again.
   - Data port messages have to have a header, as the PRM says: without it writes are lost and replies never come. It is
     `g0` with dword 2 cleared. A media thread has its barrier id (bits 27:24) and interface descriptor (8:4) there, the
@@ -206,7 +217,7 @@ What differs from Gen7.5:
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
 
-  Open: indirect dispatch, the group of 60 after a reset at the start, push constants by `MEDIA_CURBE_LOAD`.
+  Open: indirect dispatch, images.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
