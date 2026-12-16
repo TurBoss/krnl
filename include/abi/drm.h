@@ -417,7 +417,9 @@ struct PipeCaps {
     uint32_t samples_bits; // counter bits of PipeQueryType::kSamplesPassed, 0 when samples are not counted
     uint32_t point_size_gran, line_width_gran; // antialiased size steps, f32 bits; 0 = integral sizes only
     uint32_t max_texel_buffer; // elements of a kPipeSetTexBuffer texture; 0 = no buffer textures
-    uint32_t reserved[9];
+    uint32_t reserved0;
+    uint32_t timer_bits; // bits of PipeQueryType::kTimeElapsed results, 0 when time is not measured
+    uint32_t reserved[7];
 };
 static_assert(sizeof(PipeCaps) == 128);
 
@@ -506,8 +508,11 @@ constexpr uint32_t kPipeClearStencil = 1u << 2;
 constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); scissor still applies
 
 // Query types: kSamplesPassed counts the samples of draws that pass the depth/stencil tests and are not
-// discarded (GL 2.1 section 4.1.7); clears, blits and copies do not count.
-enum class PipeQueryType : uint32_t { kSamplesPassed };
+// discarded (GL 2.1 section 4.1.7); clears, blits and copies do not count. kTimeElapsed: nanoseconds from the
+// completion of the commands before kPipeQueryBegin to the completion of those before kPipeQueryEnd
+// (EXT_timer_query). One query per type is active at a time.
+enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed };
+constexpr uint32_t kPipeQueryTypes = 2;
 constexpr uint32_t kPipeQueryResume = 1u << 0; // kPipeQueryBegin: add to the previous result instead of restarting
 constexpr uint32_t kPipeQueryWait   = 1u << 0; // DrmOp::kPipeQuery: block until the result is available
 

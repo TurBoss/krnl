@@ -115,6 +115,7 @@ struct GlQuery {
     bool     active;
     bool     on_server; // gpu-srv holds the query object (counted queries)
     bool     pending;   // ended, result not yet received
+    uint8_t  type;      // abi::PipeQueryType of the target it was begun with
     uint64_t result;
 };
 
@@ -645,7 +646,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint8_t   clip_plane_mask;
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
-    uint32_t  active_query;
+    uint32_t  active_query[abi::kPipeQueryTypes]; // per target: GL_SAMPLES_PASSED, GL_TIME_ELAPSED_EXT
     uint32_t  sc_x, sc_y, sc_w, sc_h;
     bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty, stencil_dirty;
     CullMode  cull_mode;
@@ -866,8 +867,22 @@ inline uint32_t query_counter_bits() {
     const uint32_t b = g.glsl ? g.pipe_caps.samples_bits : 0u;
     return b < 32u ? b : 32u; // results are read as 32-bit values
 }
-// Queues a pipe query command for query name id (kPipeQueryBegin: GL_SAMPLES_PASSED, flags)
-bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t flags = 0u);
+// GL_QUERY_COUNTER_BITS of GL_TIME_ELAPSED_EXT: 0 without EXT_timer_query
+inline uint32_t query_timer_bits() {
+    const GlContext& g = ctx();
+    const uint32_t b = g.glsl ? g.pipe_caps.timer_bits : 0u;
+    return b < 64u ? b : 64u;
+}
+constexpr uint32_t kQuerySamples = static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed);
+constexpr uint32_t kQueryTime    = static_cast<uint32_t>(abi::PipeQueryType::kTimeElapsed);
+constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
+// Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
+inline uint32_t query_target(GLenum target) {
+    if (target == GL_SAMPLES_PASSED) return kQuerySamples;
+    return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : kNoQueryTarget;
+}
+// Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
+bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
 // Internal passes (stencil image bit planes) are excluded from the active query
 void query_pause(bool pause);
 

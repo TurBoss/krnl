@@ -49,6 +49,8 @@ typedef void      GLvoid;
 typedef char      GLchar;
 typedef ptrdiff_t GLintptr;
 typedef ptrdiff_t GLsizeiptr;
+typedef int64_t   GLint64EXT;
+typedef uint64_t  GLuint64EXT;
 
 #define GL_FALSE 0u
 #define GL_TRUE  1u
@@ -400,6 +402,7 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_LOGIC_OP_MODE              0x0BF0u
 #define GL_QUERY_RESULT               0x8866u
 #define GL_QUERY_RESULT_AVAILABLE     0x8867u
+#define GL_TIME_ELAPSED_EXT           0x88BFu
 #define GL_SRC0_RGB                   0x8580u
 #define GL_SRC1_RGB                   0x8581u
 #define GL_SRC2_RGB                   0x8582u
@@ -649,6 +652,8 @@ void      glBeginQuery(GLenum target, GLuint id);
 void      glEndQuery(GLenum target);
 void      glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params);
 void      glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params);
+void      glGetQueryObjecti64vEXT(GLuint id, GLenum pname, GLint64EXT* params);
+void      glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params);
 
 // Vertex arrays & indexed draws (standard GL 1.1 signatures)
 void glEnableClientState(GLenum array);

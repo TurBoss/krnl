@@ -2607,7 +2607,7 @@ bool ff_pipe_tex_bound(const GlContext& g) {
 bool ff_pipe_active() {
     const GlContext& g = ctx();
     const GlslState* st = S();
-    const bool counting = g.active_query && query_counter_bits();
+    const bool counting = g.active_query[kQuerySamples] && query_counter_bits();
     return g.ready && st != nullptr &&
            ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || (g.bound_fbo && g.dfb.any_srgb) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
