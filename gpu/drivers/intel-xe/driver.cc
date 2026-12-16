@@ -115,6 +115,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     display_hook(d);
     set_info(d, " display ", b.width, "x");
     set_info(d, "", b.height);
+    if (!display_connected(d)) set_info(d, " no monitor");
     if (!gt_init(d)) {
         set_info(d, " gt failed: ");
         set_info(d, d.status);

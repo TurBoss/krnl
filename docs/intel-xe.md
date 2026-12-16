@@ -112,6 +112,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   3. HPD live state (`SDEISR`) is only logged, because the HPD inversion for DG1 (`SOUTH_CHICKEN1`) is
      normally set from the VBT and the driver forces it on (`D/intel_hotplug_irq.c:882-903`).
   4. The first port with a sink is driven, preferring one with a valid EDID.
+  5. Without a sink the GPU still works, on a framebuffer of 1920x1080 that nobody sees. Setting a mode looks for a
+     monitor again: `echo mode 1920 1080 > /dev/fb0/ctl`.
 - **Cold init sequence** (`disp_core.cc`), following `icl_display_core_init`
   (`D/intel_display_power.c:1654-1733`):
   1. Check the fuses: `GU_CNTL_PROTECTED` bit 9 (display present) and `SKL_DFSM` bit 30 (pipe A fused off).
