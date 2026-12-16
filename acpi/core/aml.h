@@ -15,7 +15,7 @@ enum class Type : uint8_t {
     kBufField, kRef, kName, kScope,
 };
 
-enum Space : uint8_t { kSystemMemory = 0, kSystemIo = 1, kPciConfig = 2, kEmbeddedControl = 3, kFixedHardware = 0x7F };
+enum Space : uint8_t { kSystemMemory = 0, kSystemIo = 1, kPciConfig = 2, kEmbeddedControl = 3, kPcc = 0x0A, kFixedHardware = 0x7F };
 
 struct Node;
 struct Obj;

@@ -10,6 +10,10 @@
 #define PATH_MAX 4096
 #endif
 
+#ifndef PIPE_BUF
+#define PIPE_BUF 4096
+#endif
+
 #ifndef NAME_MAX
 #define NAME_MAX 255
 #endif

@@ -915,7 +915,7 @@ bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uin
     if (x > pitch_px || w > pitch_px - x || y > max || h > max - y || (uint64_t{w} + 7) / 8 * h > len) return false;
     const uint32_t pitch = pitch_px * 4;
     const uint64_t first = dst_off + uint64_t{y} * pitch, bytes = uint64_t{h} * pitch;
-    if (first > pool_size(d) || bytes > pool_size(d) - first) return false;
+    if (!pool_has(d, first, bytes)) return false;
     const P::Mem m{first, bytes};
     HwSurf s;
     s.addr = pool_gtt(d) + first, s.format = fmt_uint_alias(4), s.integer = true;
@@ -933,12 +933,12 @@ bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data
     if (!row || !rows) return true;
     if (pitch < row && rows > 1) return false;
     const uint64_t span = pitch * (rows - 1) + row;
-    if (dst > pool_size(d) || span > pool_size(d) - dst) return false;
+    if (!pool_has(d, dst, span)) return false;
     const P::Mem m{dst, span};
     const auto* s = static_cast<const uint8_t*>(data);
     if (!d.r3d || !d.r3d->ok || !d.rcs->ok) {
         if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
-        for (uint32_t r = 0; r < rows; ++r) cpu_write(pool_cpu(d) + dst + r * pitch, s + size_t{r} * row, row);
+        for (uint32_t r = 0; r < rows; ++r) cpu_write(pool_cpu(d, dst) + r * pitch, s + size_t{r} * row, row);
         return true;
     }
     if (!before_gpu_write(d, m)) return false;
@@ -969,7 +969,7 @@ bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     return true;
 }
 
-bool sync_read_hook(FbDev* self, uint32_t vram_off, uint32_t, uint32_t, uint32_t, uint32_t) {
+bool sync_read_hook(FbDev* self, uint64_t vram_off, uint32_t, uint32_t, uint32_t, uint32_t) {
     Device& d = dev(self);
     return before_cpu_access(d, P::Mem{vram_off, 1}, false) && gpu_idle(d);
 }
@@ -987,7 +987,7 @@ void wait_idle_hook(FbDev* self) {
 
 bool vram_reclaim_hook(FbDev* self) { return vram_reclaim(dev(self)); }
 
-void vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
+void vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
 
 } // namespace
 

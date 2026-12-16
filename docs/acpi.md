@@ -79,6 +79,8 @@ Events:
 
 - x86 and x86_64 only. ACPI on ARM needs a HAL that starts from UEFI.
 - The kernel still looks up `_S5` and `_PRT` on its own when it boots, before any service runs.
+- Of the platform communication channels (PCCT), types 0 to 2 are supported, for `_CPC` only. AML cannot access them.
+- Speed control of the CPUs: see [power-management.md](power-management.md) for what `_CPC` and `_PSS` support.
 - `_PTS` is not called before power-off. There are no drivers for batteries, AC adapters and thermal zones yet.
 
 ## Tests
