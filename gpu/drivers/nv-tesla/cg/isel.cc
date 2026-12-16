@@ -146,7 +146,7 @@ private:
     Lir& L_;
     G80Program& p_;
     const char* err_ = nullptr;
-    bool fp_ = false;
+    bool fp_ = false, gp_ = false;
 
     Vec<uint32_t> tv_;       // IR temp component -> vreg holding its current value
     Vec<uint32_t> tcanon_;   // IR temp component -> vreg it is in at control flow (tv_ renamed in between)
@@ -159,6 +159,9 @@ private:
     Vec<uint8_t> join_;      // per IF instruction: reconvergence with joinat / join
     Vec<uint32_t> out_slot_; // VP: first result slot per output; FP: colour register base or depth register
     Vec<uint8_t> out_mask_;  // VP: components with result slots
+    Vec<uint32_t> in_slot_;  // GP: first input slot per per-vertex input
+    uint32_t a1_vtx_ = kNoV; // GP: vertex whose address $a1 holds from LIR index a1_at_ on
+    size_t a1_at_ = 0;
     uint32_t w_ = kNoV;      // FP perspective multiplier w = 1 / interpolated (1 / w)
     uint8_t cnext_ = 0;
 
@@ -293,6 +296,37 @@ private:
         }
         return vr(temp_vreg(t, c));
     }
+    // Component c of a per-vertex geometry input: the vertex address from a[vertex] into $a1, then the input
+    // slot at it; a relative vertex outside the primitive reads 0 (Mesa NV50LoweringPreSSA::handlePFETCH)
+    Val gp_input(const gpu::shader::Src& x, uint8_t c) {
+        const uint32_t slot = in_slot_[x.index] + popcount4(static_cast<uint8_t>(in_read_[x.index] & ((1u << c) - 1)));
+        const uint32_t d = vnew();
+        if (x.rel == kNoRel) {
+            if (!a1_holds(x.buf)) emit(pfetch_a(kA1, x.buf), kZ);
+            emit(ld_a_vtx(0, slot, kA1), vr(d));
+            a1_vtx_ = x.buf, a1_at_ = L_.code.size();
+            return vr(d);
+        }
+        uint8_t cc;
+        rel_index(read_temp(x.rel, x.rel_comp), x.buf, gpu::shader::gs_prim_vertices(m_.gs_in), 2, cc);
+        const uint32_t t = vnew();
+        emit(mov(0, kRZ), vr(t));
+        emitp(ld_a_rel(0, 0, kA1), kSetTrue(cc), vr(t));
+        emit(shl_a(kA1, 0, 0), kZ, vr(t), kZ, kZ, 0);
+        emit(mov(0, kRZ), vr(d));
+        emitp(ld_a_vtx(0, slot, kA1), kSetTrue(cc), vr(d));
+        return vr(d);
+    }
+    // $a1 still holds vertex v's address: no label, branch or address register write since
+    bool a1_holds(uint32_t v) const {
+        if (a1_vtx_ != v || a1_at_ > L_.code.size()) return false;
+        for (size_t i = a1_at_; i < L_.code.size(); ++i) {
+            const LInst& in = L_.code[i];
+            if (in.kind != Kind::kNormal || ((lo(in.bits) & 3) == 1 && (hi(in.bits) & 3) == 2)) return false; // join
+            if ((lo(in.bits) & 0xf0000003u) == 1 && (hi(in.bits) >> 29) == 6) return false;
+        }
+        return true;
+    }
     uint32_t local_off(uint32_t index, uint8_t c, bool rel) const {
         const int32_t ai = tarr_[index];
         const TempArray& a = m_.arrays[static_cast<uint32_t>(ai)];
@@ -330,7 +364,8 @@ private:
             }
             break;
         case File::kInput:
-            if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
+            if (gp_ && m_.inputs[x.index].sem != Sem::kPrimitiveId) v = gp_input(x, c);
+            else if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
             break;
         case File::kOutput: v = vr(outv_[x.index * 4 + c]); break;
         case File::kImm: v = imm(m_.imm[x.index * 4 + c]); break;
@@ -590,6 +625,7 @@ private:
     void tex(const Inst& in);
     void entry();
     void exit_seq();
+    void store_outputs();
     bool prepass();
     bool assign_fp_outputs();
     void flow(const Inst& in, size_t idx);
@@ -600,7 +636,8 @@ bool Isel::prepass() {
         !abase_.resize(m_.arrays.size()) || !acomp_.resize(m_.arrays.size()) || !ashift_.resize(m_.arrays.size()) ||
         !inv_.resize(m_.inputs.size() * 4) || !outv_.resize(m_.outputs.size() * 4) ||
         !in_read_.resize(m_.inputs.size()) || !out_wr_.resize(m_.outputs.size()) || !out_init_.resize(m_.outputs.size()) ||
-        !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()))
+        !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()) ||
+        !in_slot_.resize(m_.inputs.size()))
         return fail("out of memory");
     for (uint32_t& v : tv_) v = kNoV;
     for (uint32_t& v : tcanon_) v = kNoV;
@@ -674,7 +711,9 @@ bool Isel::prepass() {
             const OpClass cls = op_info(in.op).cls;
             for (const auto& s : in.src)
                 if (s.file == File::kOutput) out_init_[s.index] |= static_cast<uint8_t>(0xf & ~seen[s.index]);
-            if (cls == OpClass::kCtl && in.op != Op::kNop) straight = false;
+            if (in.op == Op::kEmit) // stores every output
+                for (uint32_t o = 0; o < m_.outputs.size(); ++o) out_init_[o] |= static_cast<uint8_t>(0xf & ~seen[o]);
+            if (cls == OpClass::kCtl && in.op != Op::kNop && in.op != Op::kEmit && in.op != Op::kEndPrim) straight = false;
             if (in.dst.file == File::kOutput) {
                 if (!straight || in.dst.rel != kNoRel) out_init_[in.dst.index] |= static_cast<uint8_t>(in.dst.mask & ~seen[in.dst.index]);
                 seen[in.dst.index] |= in.dst.mask;
@@ -753,6 +792,23 @@ bool Isel::assign_fp_outputs() {
 }
 
 void Isel::entry() {
+    if (gp_) { // per-vertex input components read, consecutive in module order (nv50_vertprog_assign_slots)
+        uint32_t slot = 0;
+        for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+            if (m_.inputs[i].sem == Sem::kPrimitiveId) {
+                if (in_read_[i] & 1) emit(ld_a(0, kGpPrimIdWord), vr(inv_[i * 4] = vnew())), p_.builtin_en |= 0x100;
+                continue;
+            }
+            if (!in_read_[i]) continue;
+            G80Io g;
+            g.slot = static_cast<uint8_t>(slot), g.mask = in_read_[i], g.ir_index = i;
+            p_.inputs.push(g);
+            in_slot_[i] = slot;
+            slot += popcount4(in_read_[i]);
+        }
+        if (slot > 0x80) fail("geometry inputs exceed the a[] space");
+        return;
+    }
     if (!fp_) {
         // Attribute components numbered consecutively in location order, then vertex id, instance id
         uint8_t loc_mask[16] = {}; // VP_ATTR_EN(0..1): 16 locations
@@ -899,18 +955,23 @@ void Isel::entry() {
     }
 }
 
+// VP / GP results to o[]
+void Isel::store_outputs() {
+    for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+        const uint32_t base = out_slot_[o];
+        for (uint8_t c = 0; c < 4; ++c)
+            if (out_mask_[o] & (1u << c)) {
+                uint32_t s = base;
+                for (uint8_t j = 0; j < c; ++j) s += (out_mask_[o] >> j) & 1;
+                if (out_wr_[o] & (1u << c)) emit(st_o(s, 0), kZ, kZ, kZ, vr(outv_[o * 4 + c]), 0);
+                else emit(st_o(s, kRZ), kZ);
+            }
+    }
+}
+
 void Isel::exit_seq() {
     if (!fp_) {
-        for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
-            const uint32_t base = out_slot_[o];
-            for (uint8_t c = 0; c < 4; ++c)
-                if (out_mask_[o] & (1u << c)) {
-                    uint32_t s = base;
-                    for (uint8_t j = 0; j < c; ++j) s += (out_mask_[o] >> j) & 1;
-                    if (out_wr_[o] & (1u << c)) emit(st_o(s, 0), kZ, kZ, kZ, vr(outv_[o * 4 + c]), 0);
-                    else emit(st_o(s, kRZ), kZ);
-                }
-        }
+        if (!gp_) store_outputs(); // geometry results leave with each emit
         L_.put(set_exit(nop()), Kind::kExit);
         return;
     }
@@ -1567,12 +1628,18 @@ void Isel::flow(const Inst& in, size_t idx) {
         break;
     }
     case Op::kRet: exit_seq(); break;
+    case Op::kEmit: // GP_VERTEX_OUTPUT_COUNT 1 at the least: max_vertices 0 drops every vertex here
+        if (!m_.gs_max_vertices) break;
+        store_outputs();
+        L_.put(gp_emit());
+        break;
+    case Op::kEndPrim: L_.put(gp_restart()); break;
     default: break;
     }
 }
 
 const char* Isel::run() {
-    fp_ = m_.stage == Stage::kFragment;
+    fp_ = m_.stage == Stage::kFragment, gp_ = m_.stage == Stage::kGeometry;
     if (!prepass()) return err_;
     if (!fp_) { // result slots: position 0..3, then the written components of the other outputs
         uint32_t slot = 0;
@@ -1582,7 +1649,8 @@ const char* Isel::run() {
                 if ((io.sem == Sem::kPosition) != (pass == 0)) continue;
                 if (io.sem == Sem::kPosition && (io.index || slot)) return fail("more than one position output"), err_;
                 uint8_t wr = out_wr_[o];
-                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog) wr &= 1;
+                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer)
+                    wr &= 1;
                 switch (io.sem) {
                 case Sem::kPosition: wr = 0xf; break;
                 case Sem::kPointSize: p_.point_size = wr != 0; break;
@@ -1594,7 +1662,9 @@ const char* Isel::run() {
                 case Sem::kColor:
                 case Sem::kBackColor:
                 case Sem::kTexCoord:
-                case Sem::kFog: break;
+                case Sem::kFog:
+                case Sem::kPrimitiveId:
+                case Sem::kLayer: break;
                 default: return fail("unsupported vertex output semantic"), err_;
                 }
                 out_wr_[o] &= wr;
@@ -1608,6 +1678,10 @@ const char* Isel::run() {
             p_.outputs.push(g);
         }
         p_.result_count = slot ? slot : 1;
+        if (gp_) {
+            p_.gp_prim = m_.gs_out == gpu::shader::GsPrim::kPoints ? 1 : m_.gs_out == gpu::shader::GsPrim::kLines ? 2 : 3;
+            p_.gp_vertices = m_.gs_max_vertices ? m_.gs_max_vertices : 1;
+        }
     }
     entry();
     for (uint32_t o = 0; o < m_.outputs.size() && !err_; ++o) // zero start for outputs not written up front
