@@ -265,6 +265,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeCopyTexBuffer  = 0x0221, // [hdr, flags (kPipeCopy*), tex_handle, level, layer, x, y, w, h, layers, buf_handle,
                                   //  buf_offset, row_bytes, layer_bytes] raw texels (4x4 blocks when compressed) between
                                   //  a texture region and a buffer; layer = first array layer, cube face or 3D slice
+    kPipeSetTexBuffer   = 0x0222, // [hdr, stage, unit, buf_handle (kPipeNone), fmt (PipeFmt), offset, elements]: a
+                                  //  kBuffer texture over a buffer range, elements <= PipeCaps::max_texel_buffer
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -309,7 +311,8 @@ struct PipeCaps {
     uint32_t max_point_size, max_line_width; // f32 bits
     uint32_t samples_bits; // counter bits of PipeQueryType::kSamplesPassed, 0 when samples are not counted
     uint32_t point_size_gran, line_width_gran; // antialiased size steps, f32 bits; 0 = integral sizes only
-    uint32_t reserved[10];
+    uint32_t max_texel_buffer; // elements of a kPipeSetTexBuffer texture; 0 = no buffer textures
+    uint32_t reserved[9];
 };
 static_assert(sizeof(PipeCaps) == 128);
 
@@ -357,7 +360,7 @@ enum class PipeLogicOp : uint32_t {
 enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge, kClamp };
 enum class PipeFilter : uint32_t { kNearest, kLinear };
 enum class PipeMipFilter : uint32_t { kNone, kNearest, kLinear };
-enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect };
+enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kBuffer };
 
 // PipeTexture swizzle selectors
 constexpr uint8_t kPipeSwzR = 0, kPipeSwzG = 1, kPipeSwzB = 2, kPipeSwzA = 3, kPipeSwz0 = 4, kPipeSwz1 = 5;

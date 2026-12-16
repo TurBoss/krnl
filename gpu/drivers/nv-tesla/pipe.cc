@@ -19,6 +19,7 @@ using abi::PipeFmt;
 
 namespace {
 constexpr uint32_t kHwUnits = 16; // TEX_LIMITS 0x54: 16 samplers per stage
+constexpr uint32_t kTexelBufferMax = 1u << 27; // Mesa nv50_screen max_texel_buffer_elements (TIC 4 WIDTH: 30 bits)
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
 constexpr uint32_t kHwStage[P::kStages] = {kStageVp, kStageFp};
 constexpr uint32_t kHwProg[P::kStages] = {kProgVp, kProgFp};
@@ -276,6 +277,11 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const bool depth = fi.kind == P::kDepth;
     if (!tex_fmt(t.fmt).size || fi.compressed || (tb.samp.compare != abi::kPipeNone && !depth)) return false;
+    if (t.target == abi::PipeTexTarget::kBuffer) { // ONE_D_BUFFER TIC in place (Mesa nv50_create_texture_view)
+        level = 0, levels = 1, copy = false;
+        return !depth && t.width && t.width <= kTexelBufferMax && in_fb(d, t.mem.vram, t.mem.size) &&
+               uint64_t{t.width} * fi.bytes <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 15);
+    }
     const bool d1 = t.target == abi::PipeTexTarget::k1D, d3 = t.target == abi::PipeTexTarget::k3D;
     const bool cube = t.target == abi::PipeTexTarget::kCube;
     if (!d1 && !d3 && !cube && t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect)
@@ -685,6 +691,16 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
 // ---- textures: pitch TICs (Mesa nv50_create_texture_view linear branch) and the shared TSC layout ----
 
 void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w) {
+    if (t.target == abi::PipeTexTarget::kBuffer) {
+        const uint64_t va = va_of(d, t.mem.vram);
+        w[0] = nv::g80::tic_format(t);
+        w[1] = lo(va);
+        // 0x1000 | BORDER_SOURCE_COLOR | LAYOUT_PITCH | ONE_D_BUFFER, unnormalized; TIC 4 holds the texel count
+        w[2] = 0x40059000u | hi(va) | nv::g80::tic2_srgb(t.fmt);
+        w[3] = 0, w[4] = t.width;
+        w[5] = w[6] = w[7] = 0;
+        return;
+    }
     const uint64_t va = va_of(d, t.mem.vram + tex_off(t, level));
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
     w[0] = nv::g80::tic_format(t);
@@ -1467,6 +1483,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
     c.point_size_gran = c.line_width_gran = fu(0.1f);
     c.samples_bits = 32; // per report; intervals sum in 64 bits
+    c.max_texel_buffer = kTexelBufferMax;
 }
 
 // ---- occlusion queries (Mesa nv50_query_hw.c) ----

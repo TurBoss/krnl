@@ -609,6 +609,21 @@ struct Exec {
         return tex;
     }
 
+    // The view's range sampled in place as a buffer texture.
+    bool texel_bind(uint32_t stage, uint32_t unit, const BufferView& bv) {
+        const FormatInfo& fi = format_info(bv.format);
+        Buffer* b = bv.buffer;
+        if (!b || !b->mem || fi.pipe == abi::PipeFmt::kNone || !fi.texture || fi.block != 1 || !mem_gem(d, *b->mem)) return false;
+        const uint64_t off = b->offset + bv.offset;
+        if (bv.range > 0xffffffffu || off > 0xffffffffu) return false;
+        const uint32_t n = static_cast<uint32_t>(bv.range) / fi.bytes;
+        if (!n || n > d.phys->inst->conn.pipe.max_texel_buffer) return false;
+        const uint32_t tw[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexBuffer, 7), stage, unit, b->mem->gem,
+                                static_cast<uint32_t>(fi.pipe), static_cast<uint32_t>(off), n};
+        emit(tw);
+        return true;
+    }
+
     void bind_stage(uint32_t stage, const StageProgram& prog) {
         const gpu::shader::SpirvReflection& r = prog.refl;
         if (!prog.id) return;
@@ -651,8 +666,14 @@ struct Exec {
             uint32_t h = abi::kPipeNone, target = static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz = 0, base = 0, maxl = 0;
             uint32_t first = 0, layers = 0;
             swz = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | uint32_t{abi::kPipeSwzA} << 24;
-            if (t.kind == gpu::shader::TexKind::kTexelBuffer) {
-                // texel buffers are read as a 1D texture copy of the view's range
+            const bool in_place = t.kind == gpu::shader::TexKind::kTexelBuffer && d.phys->inst->conn.pipe.max_texel_buffer;
+            if (in_place) {
+                if (!(ds && ds->texel && texel_bind(stage, t.unit, *ds->texel))) {
+                    const uint32_t tw[10] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 10), stage, t.unit, abi::kPipeNone};
+                    emit(tw);
+                }
+            } else if (t.kind == gpu::shader::TexKind::kTexelBuffer) {
+                // without buffer textures, texel buffers are read as a 1D texture copy of the view's range
                 target = static_cast<uint32_t>(abi::PipeTexTarget::k1D);
                 if (ds && ds->texel) h = texel_texture(*ds->texel);
                 if (!h) h = abi::kPipeNone;
@@ -672,9 +693,11 @@ struct Exec {
                         target = static_cast<uint32_t>(abi::PipeTexTarget::k2DArray);
                 }
             }
-            const uint32_t tw[10] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 10), stage, t.unit, h, target, swz, base, maxl,
-                                     first, layers};
-            emit(tw);
+            if (!in_place) {
+                const uint32_t tw[10] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 10), stage, t.unit, h, target, swz, base, maxl,
+                                         first, layers};
+                emit(tw);
+            }
             VkSamplerCreateInfo sc{};
             if (s) sc = s->ci;
             else sc.maxLod = 1000.0f;

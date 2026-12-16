@@ -370,7 +370,7 @@ void quad(Vtx* v, float x0, float y0, float x1, float y1, float r, float g, floa
 
 // Shared objects of the drawing tests
 struct Common {
-    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs, uint_fs, inst_vs;
+    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs, uint_fs, inst_vs, texbuf_fs;
     VkPipelineLayout push_layout;
     Buf vb; // up to 64 quads
 };
@@ -1528,6 +1528,73 @@ void test_blend_constants_spec() {
     free_image(rt);
 }
 
+// A uniform texel buffer of 65536 elements (the 1.0 minimum) sampled beyond a 1D texture's width
+void test_texel_buffer() {
+    g_test = "uniform-texel-buffer";
+    constexpr uint32_t kElems = 65536;
+    check(C.props.limits.maxTexelBufferElements >= kElems, "maxTexelBufferElements >= 65536");
+    if (C.props.limits.maxTexelBufferElements < kElems) return;
+    Buf b = make_buffer(kElems * 4, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    Rgba* tx = reinterpret_cast<Rgba*>(b.map);
+    for (uint32_t i = 0; i < kElems; ++i) tx[i] = {static_cast<uint8_t>(i), static_cast<uint8_t>(i >> 8), 7, 255};
+    VkBufferViewCreateInfo vci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    vci.buffer = b.buf, vci.format = kColorFmt, vci.range = VK_WHOLE_SIZE;
+    VkBufferView view = VK_NULL_HANDLE;
+    check_vk(vkCreateBufferView(C.dev, &vci, nullptr, &view), "vkCreateBufferView");
+    const VkDescriptorSetLayoutBinding lb{0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 1, lci.pBindings = &lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    vkAllocateDescriptorSets(C.dev, &sai, &set);
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set, w.dstBinding = 0, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    w.pTexelBufferView = &view;
+    vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.tex_vs, pd.fs = G.texbuf_fs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
+    VkPipeline pipe = make_pipeline(pd);
+    const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+    memcpy(G.vb.map, pos, sizeof(pos));
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 0);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+    bind_vb();
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 4, 16, {2, 0, 7, 255}, 0);
+    expect_px(px, W, 28, 16, {65000 & 255, 65000 >> 8, 7, 255}, 0);
+    vkDestroyPipeline(C.dev, pipe, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    vkDestroyBufferView(C.dev, view, nullptr);
+    free_buffer(b);
+}
+
 void test_linear_image() {
     g_test = "linear-image";
     VkImageFormatProperties ifp;
@@ -2044,7 +2111,7 @@ bool init() {
     G.tex_vs = MODULE(kSpv_tex_vert), G.tex_fs = MODULE(kSpv_tex_frag), G.sep_fs = MODULE(kSpv_separate_frag);
     G.mrt_fs = MODULE(kSpv_mrt_frag), G.spec_fs = MODULE(kSpv_spec_frag);
     G.arr_fs = MODULE(kSpv_arr_frag), G.unorm_fs = MODULE(kSpv_unorm_frag), G.uint_fs = MODULE(kSpv_uint_frag);
-    G.inst_vs = MODULE(kSpv_inst_vert);
+    G.inst_vs = MODULE(kSpv_inst_vert), G.texbuf_fs = MODULE(kSpv_texbuf_frag);
     const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushBlock)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
@@ -2056,8 +2123,8 @@ bool init() {
 void shutdown() {
     free_buffer(G.vb);
     vkDestroyPipelineLayout(C.dev, G.push_layout, nullptr);
-    const VkShaderModule mods[12] = {G.color_vs, G.color_fs, G.ubo_fs, G.tex_vs,    G.tex_fs,  G.sep_fs,
-                                     G.mrt_fs,   G.spec_fs,  G.arr_fs, G.unorm_fs, G.uint_fs, G.inst_vs};
+    const VkShaderModule mods[13] = {G.color_vs, G.color_fs, G.ubo_fs,   G.tex_vs,  G.tex_fs,  G.sep_fs,   G.mrt_fs,
+                                     G.spec_fs,  G.arr_fs,   G.unorm_fs, G.uint_fs, G.inst_vs, G.texbuf_fs};
     for (VkShaderModule m : mods)
         vkDestroyShaderModule(C.dev, m, nullptr);
     vkDestroyFence(C.dev, C.fence, nullptr);
@@ -2089,6 +2156,7 @@ extern "C" int main() { // krnl libc entry
         test_texture();
         test_image_views();
         test_formats();
+        test_texel_buffer();
         test_blit();
         test_clear_attachments();
         test_indirect_indexed();

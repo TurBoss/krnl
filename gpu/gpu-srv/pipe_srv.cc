@@ -40,6 +40,7 @@ struct CbBind {
 };
 struct TexBind {
     uint32_t handle = kPipeNone, target = 0, base = 0, max = 1000, first_layer = 0, layers = 0;
+    uint32_t fmt = 0, offset = 0, elements = 0; // kBuffer: texels of the buffer range
     uint8_t swizzle[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
 };
 
@@ -321,6 +322,15 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
             tb.tex = {};
             if (b.handle == kPipeNone || !(tex_used[s] >> u & 1u)) continue;
             BoView v;
+            if (b.target == static_cast<uint32_t>(abi::PipeTexTarget::kBuffer)) {
+                const auto fmt = static_cast<PipeFmt>(b.fmt);
+                if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt != PipeFmt::kNone ||
+                    !bo_mem(dev, v, b.offset, uint64_t{b.elements} * pipe::fmt_info(fmt).bytes, tb.tex.mem))
+                    return abi::kErrInval;
+                tb.tex.fmt = fmt, tb.tex.target = abi::PipeTexTarget::kBuffer;
+                tb.tex.width = b.elements, tb.tex.height = tb.tex.depth = tb.tex.levels = tb.tex.layers = 1;
+                continue;
+            }
             if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone || !bo_mem(dev, v, 0, v.size, tb.tex.mem))
                 return abi::kErrInval;
             const auto vt = static_cast<abi::PipeTexTarget>(b.target);
@@ -927,12 +937,29 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
             arg(4) > static_cast<uint32_t>(abi::PipeTexTarget::kRect))
             return abi::kErrInval;
         TexBind& b = pc.tex[stage][unit];
+        b = {};
         b.handle = arg(3), b.target = arg(4), b.base = arg(6), b.max = arg(7);
         b.first_layer = need(10) ? arg(8) : 0, b.layers = need(10) ? arg(9) : 0;
         for (uint32_t k = 0; k < 4; ++k) {
             const uint8_t s = static_cast<uint8_t>(arg(5) >> (8 * k));
             b.swizzle[k] = s <= abi::kPipeSwz1 ? s : abi::kPipeSwz0;
         }
+        st.dirty |= pipe::kDirtyTextures;
+        return 0;
+    }
+    case GpuCmdOp::kPipeSetTexBuffer: {
+        const uint32_t stage = arg(1), unit = arg(2), fmt = arg(4);
+        if (!need(7) || stage >= pipe::kStages || unit >= pipe::kMaxUnits || fmt >= static_cast<uint32_t>(PipeFmt::kCount) ||
+            !pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) || pipe::fmt_info(static_cast<PipeFmt>(fmt)).compressed)
+            return abi::kErrInval;
+        abi::PipeCaps caps;
+        pipe_caps(dev, caps);
+        if (!caps.max_texel_buffer) return abi::kErrNotImpl;
+        if (!arg(6) || arg(6) > caps.max_texel_buffer) return abi::kErrInval;
+        TexBind& b = pc.tex[stage][unit];
+        b = {};
+        b.handle = arg(3), b.target = static_cast<uint32_t>(abi::PipeTexTarget::kBuffer);
+        b.fmt = fmt, b.offset = arg(5), b.elements = arg(6);
         st.dirty |= pipe::kDirtyTextures;
         return 0;
     }

@@ -242,7 +242,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxImageDimension3D = (c.features & abi::kPipeFeatTex3d) ? (c.max_tex3d_size ? c.max_tex3d_size : 256u) : 0u;
     l.maxImageDimensionCube = (c.features & abi::kPipeFeatTexCube) ? (c.max_cube_size ? c.max_cube_size : tex) : 0u;
     l.maxImageArrayLayers = (c.features & abi::kPipeFeatTexArray) ? (c.max_layers ? c.max_layers : 256u) : 1u;
-    l.maxTexelBufferElements = tex; // texel buffers are bound as 1D textures
+    l.maxTexelBufferElements = c.max_texel_buffer ? c.max_texel_buffer : tex; // else bound as 1D texture copies
     l.maxUniformBufferRange = 65536;
     l.maxStorageBufferRange = gpu::shader::kMaxStorageBufferBytes; // read through constant buffers
     l.maxPushConstantsSize = 128;
