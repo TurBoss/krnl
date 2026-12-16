@@ -5,6 +5,7 @@
 #include "common/ring_client.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/poll.h"
 #include "libc/pthread.h"
 #include "libc/signal.h"
 #include "libc/stdio.h"
@@ -260,6 +261,44 @@ void blocked_process() {
 }
 
 // Registers: any address of the program can be continued at, but no privilege gained.
+// A process that waits in poll is stopped and goes on: for an event during the stop, for a later one and until its time.
+void polling_process() {
+    constexpr int kMs = 300;
+    for (int round = 0; round < 3; ++round) {
+        int data[2];
+        if (!check(pipe(data) == 0, "pipe")) return;
+        const pid_t pid = start([&] {
+            pollfd p{data[0], POLLIN, 0};
+            g_shared->count[0] = 1;
+            const unsigned t0 = now_us();
+            const int n = poll(&p, 1, round == 2 ? kMs : 10000);
+            const unsigned ms = (now_us() - t0) / 1000u;
+            char c = 0;
+            if (round == 2) _exit(n == 0 && ms >= kMs ? 60 : 97);
+            _exit(n == 1 && p.revents == POLLIN && ms < 8000 && read(data[0], &c, 1) == 1 ? c : 98);
+        });
+        dbg::Process p(g_ring, static_cast<uint32_t>(pid));
+        abi::DebugInfo info{};
+        usr::Vec<abi::DebugThread> threads;
+        abi::DebugEvent ev{};
+        soon([] { return g_shared->count[0] != 0; });
+        sleep_ms(20);
+        if (!attach(p, ev)) return;
+        check(p.info(info, &threads) == 1 && threads[0].state == 'B', "state in poll", threads.empty() ? 0 : threads[0].state);
+        for (int i = 0; i < 3; ++i) check(p.cont() == 0 && p.stop() == 0 && expect(p, abi::kDebugStopped, ev, "stop in poll"), "stop and go on", i);
+        const char c = 60;
+        if (round == 0) check(write(data[1], &c, 1) == 1, "write during the stop");
+        sleep_ms(round == 2 ? 2 * kMs : 30);
+        check(waitpid(pid, nullptr, WNOHANG) == 0, "stopped poller stays", round);
+        check(round == 1 ? p.cont() == 0 : p.detach() == 0, "go on", round);
+        sleep_ms(20);
+        if (round == 1) check(p.wait(ev, 10) == abi::kErrTimedOut && write(data[1], &c, 1) == 1 && expect(p, abi::kDebugExit, ev, "exit after poll"), "write after the stop");
+        const int st = exit_code(pid);
+        check(st == 60, "poll after a stop", st);
+        close(data[0]), close(data[1]);
+    }
+}
+
 void registers() {
     const pid_t pid = start([] { busy(0); });
     dbg::Process p(g_ring, static_cast<uint32_t>(pid));
@@ -841,6 +880,7 @@ extern "C" int main(int argc, char** argv) {
     } else {
         running_process();
         blocked_process();
+        polling_process();
         registers();
         faults();
         threads();
