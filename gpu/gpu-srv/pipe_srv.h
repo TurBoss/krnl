@@ -50,21 +50,31 @@ uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t 
 // The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.
 bool bo_driver_zs(const fb::FbDev* dev, const BoView& v);
 
-// Capabilities of the backend executing the pipe commands on this device.
-void pipe_caps(fb::FbDev* dev, abi::PipeCaps& caps);
-// abi::kFmtCap* of one format on that backend; false: the hardware driver does not report them
-bool pipe_fmt_caps(fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t& caps);
-
 struct PipeClient;
 PipeClient* pipe_client_create();
+// From now on the client gets PipeLevel::kFixed if that is what the hardware has (abi::kPipeCapsFixed); whether it does
+bool pipe_set_fixed(const fb::FbDev* dev, PipeClient& pc);
+bool pipe_is_fixed(const PipeClient* pc);
+
+// Capabilities of the backend executing the pipe commands of a client on this device.
+void pipe_caps(fb::FbDev* dev, abi::PipeCaps& caps, const PipeClient* pc = nullptr);
+// abi::kFmtCap* of one format on that backend; false: the hardware driver does not report them
+bool pipe_fmt_caps(fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t& caps, const PipeClient* pc = nullptr);
+
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
 
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
     return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeSetStorageTexelBuffer;
 }
 
-// Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*.
-int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words);
+// Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*. Vertex work of the
+// server is taken off *slice; when that runs out in a draw it returns kPipeMore and pipe_resume() goes on with it.
+constexpr int32_t kPipeMore = 1;
+int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& slice);
+int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr);
+
+// FbDev::mode_missing
+void mode_missing(const fb::FbDev* dev, const char* mode);
 
 // DrmOp::kPipeQuery: result of an ended query; with wait, blocks until it is available.
 int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait, abi::PipeQueryResult& out);

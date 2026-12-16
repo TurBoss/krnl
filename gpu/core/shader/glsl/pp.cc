@@ -77,9 +77,9 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_uniform_buffer_object", "GL_ARB_fragment_coord_conventions", "GL_ARB_compatibility",
                                      "GL_ARB_shader_bit_encoding", "GL_ARB_texture_gather", "GL_ARB_texture_query_lod",
                                      "GL_ARB_texture_query_levels", "GL_ARB_texture_cube_map_array", "GL_ARB_explicit_uniform_location",
-                                     "GL_ARB_shading_language_packing", "GL_ARB_arrays_of_arrays", "GL_ARB_shading_language_420pack",
-                                     "GL_ARB_conservative_depth", "GL_AMD_conservative_depth", "GL_ARB_separate_shader_objects",
-                                     "GL_ARB_enhanced_layouts", "GL_ARB_shader_draw_parameters"};
+                                     "GL_ARB_shading_language_packing", "GL_ARB_arrays_of_arrays", "GL_ARB_sample_shading",
+                                     "GL_ARB_shading_language_420pack", "GL_ARB_conservative_depth", "GL_AMD_conservative_depth",
+                                     "GL_ARB_separate_shader_objects", "GL_ARB_enhanced_layouts", "GL_ARB_shader_draw_parameters"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -969,6 +969,7 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtTexMs: return !o.texture_ms;
     case kExtBitEnc: case kExtTexLevels: case kExtPacking: case kExt420Pack: case kExtConsDepth: case kExtAmdConsDepth: return o.max_version < 130;
     case kExtAoA: return o.max_version < 120;
+    case kExtSampleShading: return !o.sample_shading;
     case kExtEnhanced: return o.max_version < 140 || !o.separate || !o.max_xfb_buffers;
     case kExtCubeArray: return !o.cube_array;
     case kExtTexGather: case kExtTexLodq: return !o.texture_gather;

@@ -505,4 +505,41 @@ inline void chan_mask(const ChanLayout& l, uint8_t cmask, uint8_t out[16]) {
             for (uint32_t b = l.off[c]; b < uint32_t{l.off[c]} + l.bits[c]; ++b) out[b >> 3] |= static_cast<uint8_t>(1u << (b & 7));
 }
 
+// Vertex attribute at p as 32-bit floats or integers, (0, 0, 0, 1) filling up and for a null p
+inline void fetch_attr(PipeFmt fmt, const uint8_t* p, uint32_t o[4]) {
+    const pipe::FmtInfo& fi = pipe::fmt_info(fmt);
+    const bool ints = fi.kind == pipe::kUint || fi.kind == pipe::kSint;
+    o[0] = o[1] = o[2] = 0, o[3] = ints ? 1u : fmath::bits(1.0f);
+    if (!p) return;
+    if (fmt == PipeFmt::kR10G10B10A2Unorm) {
+        const uint32_t v = ld32(p);
+        o[0] = fmath::bits(unorm_f(v & 1023, 1023)), o[1] = fmath::bits(unorm_f((v >> 10) & 1023, 1023));
+        o[2] = fmath::bits(unorm_f((v >> 20) & 1023, 1023)), o[3] = fmath::bits(unorm_f(v >> 30, 3));
+        return;
+    }
+    const uint32_t sz = fi.bytes / fi.comps;
+    for (uint32_t c = 0; c < fi.comps; ++c) {
+        const uint8_t* q = p + c * sz;
+        uint32_t raw = sz == 1 ? q[0] : sz == 2 ? ld16(q) : ld32(q);
+        int32_t sraw = sz == 1 ? static_cast<int8_t>(raw) : sz == 2 ? static_cast<int16_t>(raw) : static_cast<int32_t>(raw);
+        const float smax = sz == 1 ? 127.0f : sz == 2 ? 32767.0f : 2147483647.0f;
+        uint32_t v;
+        switch (fi.kind) {
+        case pipe::kUnorm: v = fmath::bits(sz == 1 ? un8(raw) : sz == 2 ? unorm_f(raw, 65535) : static_cast<float>(raw / 4294967295.0)); break;
+        case pipe::kSnorm: v = fmath::bits(fmath::max(static_cast<float>(sraw) / smax, -1.0f)); break;
+        case pipe::kUint: v = raw; break;
+        case pipe::kSint: v = static_cast<uint32_t>(sraw); break;
+        case pipe::kFloat: v = sz == 2 ? fmath::bits(h2f(static_cast<uint16_t>(raw))) : raw; break;
+        case pipe::kUscaled: v = fmath::bits(static_cast<float>(raw)); break;
+        case pipe::kSscaled: v = fmath::bits(static_cast<float>(sraw)); break;
+        default: v = 0; break;
+        }
+        o[c] = v;
+    }
+    if (fi.bgra) {
+        const uint32_t t = o[0];
+        o[0] = o[2], o[2] = t;
+    }
+}
+
 } // namespace gpu::sw

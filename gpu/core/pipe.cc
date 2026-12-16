@@ -35,6 +35,8 @@ constexpr FmtInfo kFmt[] = {
     {8, 1, kUnorm, true, false},  {8, 1, kSnorm, true, false},                                 // BC4
     {16, 2, kUnorm, true, false}, {16, 2, kSnorm, true, false},                                // BC5
     {2, 1, kUnorm, false, false}, {2, 1, kSnorm, false, false},                                // R16 unorm/snorm
+    {16, 3, kFloat, true, false}, {16, 3, kFloat, true, false},                                // BC6H
+    {16, 4, kUnorm, true, false}, {16, 4, kUnorm, true, false, true},                          // BC7, BC7 sRGB
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -53,7 +55,7 @@ bool fmt_is_texture(PipeFmt f) {
     if (packed32(f)) return true;
     // vertex-only: three whole components and scaled formats
     const FmtInfo& i = fmt_info(f);
-    return (i.comps != 3 || i.bytes == 4) && i.kind != kUscaled && i.kind != kSscaled;
+    return (i.comps != 3 || i.bytes == 4 || i.compressed) && i.kind != kUscaled && i.kind != kSscaled;
 }
 
 bool fmt_view_ok(PipeFmt image, PipeFmt view) {

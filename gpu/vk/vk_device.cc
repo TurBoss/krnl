@@ -67,6 +67,15 @@ bool extended_storage_formats(const Conn& c) {
     return true;
 }
 
+// textureCompressionBC
+bool bc_formats(const Conn& c) {
+    constexpr VkFormatFeatureFlags kNeed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                           VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    for (uint32_t f = VK_FORMAT_BC1_RGB_UNORM_BLOCK; f <= VK_FORMAT_BC7_SRGB_BLOCK; ++f)
+        if ((format_props(c, static_cast<VkFormat>(f)).optimalTilingFeatures & kNeed) != kNeed) return false;
+    return true;
+}
+
 VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     const uint32_t f = caps(p).features;
     VkPhysicalDeviceFeatures s{};
@@ -74,6 +83,9 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.fullDrawIndexUint32 = VK_TRUE;
     s.imageCubeArray = (f & abi::kPipeFeatTexCubeArray) ? VK_TRUE : VK_FALSE;
     s.independentBlend = (f & abi::kPipeFeatIndepBlend) ? VK_TRUE : VK_FALSE;
+    s.dualSrcBlend = (f & abi::kPipeFeatDualSrc) ? VK_TRUE : VK_FALSE;
+    s.sampleRateShading = (p->inst->conn.pipe.features2 & abi::kPipeFeat2SampleShading) ? VK_TRUE : VK_FALSE;
+    s.multiViewport = (p->inst->conn.pipe.features2 & abi::kPipeFeat2MultiViewport) ? VK_TRUE : VK_FALSE;
     s.logicOp = VK_TRUE;
     s.multiDrawIndirect = VK_TRUE;
     s.drawIndirectFirstInstance = VK_TRUE;
@@ -86,12 +98,16 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.wideLines = cap_f32(caps(p).max_line_width, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.largePoints = cap_f32(caps(p).max_point_size, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.samplerAnisotropy = caps(p).max_aniso >= 2 ? VK_TRUE : VK_FALSE;
+    s.textureCompressionBC = bc_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     return s;
 }
+
+// VK_EXT_shader_viewport_index_layer
+bool vertex_layer(VkPhysicalDevice p) { return caps(p).features2 & abi::kPipeFeat2VertexLayer; }
 
 bool features_ok(const VkPhysicalDeviceFeatures& have, const VkPhysicalDeviceFeatures& want) {
     const auto* h = reinterpret_cast<const VkBool32*>(&have);
@@ -307,6 +323,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
         l.maxGeometryOutputVertices = c.max_gs_vertices, l.maxGeometryTotalOutputComponents = c.max_gs_vec4s * 4;
     }
     l.maxFragmentOutputAttachments = c.max_targets ? c.max_targets : 1u;
+    l.maxFragmentDualSrcAttachments = (c.features & abi::kPipeFeatDualSrc) ? 1 : 0;
     l.maxFragmentCombinedOutputResources = l.maxFragmentOutputAttachments;
     l.subPixelPrecisionBits = 4;
     l.subTexelPrecisionBits = 4;
@@ -315,7 +332,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxDrawIndirectCount = 0xffffffffu;
     l.maxSamplerLodBias = 16.0f;
     l.maxSamplerAnisotropy = c.max_aniso >= 2 ? static_cast<float>(c.max_aniso) : 1.0f;
-    l.maxViewports = 1;
+    l.maxViewports = (c.features2 & abi::kPipeFeat2MultiViewport) ? abi::kPipeMaxViewports : 1;
     l.maxViewportDimensions[0] = l.maxViewportDimensions[1] = tex;
     l.viewportBoundsRange[0] = -32768.0f, l.viewportBoundsRange[1] = 32767.0f;
     l.minMemoryMapAlignment = 64;
@@ -336,7 +353,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT; // no texture views of the stencil aspect
     l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1;
-    l.timestampComputeAndGraphics = VK_FALSE;
+    l.timestampComputeAndGraphics = timestamp_bits(c) ? VK_TRUE : VK_FALSE;
     if (c.max_cs_threads) {
         l.maxComputeSharedMemorySize = c.max_cs_shared;
         l.maxComputeWorkGroupCount[0] = l.maxComputeWorkGroupCount[1] = l.maxComputeWorkGroupCount[2] = 65535;
@@ -344,7 +361,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
         l.maxComputeWorkGroupSize[0] = c.max_cs_size_x, l.maxComputeWorkGroupSize[1] = c.max_cs_size_y;
         l.maxComputeWorkGroupSize[2] = c.max_cs_size_z;
     }
-    l.timestampPeriod = 1.0f;
+    l.timestampPeriod = 1.0f; // the pipe reports nanoseconds
     l.maxClipDistances = 8;
     l.maxCombinedClipAndCullDistances = 8;
     l.discreteQueuePriorities = 2;
@@ -365,7 +382,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDe
     q.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT;
     if (physicalDevice->inst->conn.pipe.max_cs_threads) q.queueFlags |= VK_QUEUE_COMPUTE_BIT;
     q.queueCount = 1;
-    q.timestampValidBits = 0;
+    q.timestampValidBits = timestamp_bits(physicalDevice->inst->conn.pipe);
     q.minImageTransferGranularity = {1, 1, 1};
     fill_array(&q, 1, pCount, pProps);
 }
@@ -390,11 +407,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(VkPhys
     *pCount = 0;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice, const char* pLayerName,
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char* pLayerName,
                                                                     uint32_t* pCount, VkExtensionProperties* pProps) {
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
-    const VkExtensionProperties e = ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION);
-    return fill_array(&e, 1, pCount, pProps);
+    const VkExtensionProperties e[2] = {
+        ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION),
+        ext(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_SPEC_VERSION)};
+    return fill_array(e, vertex_layer(physicalDevice) ? 2 : 1, pCount, pProps);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(VkPhysicalDevice, uint32_t* pCount, VkLayerProperties*) {
@@ -409,8 +428,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
     if (ci->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
     bool sc = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
-        if (str_eq(ci->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME)) sc = true;
-        else return VK_ERROR_EXTENSION_NOT_PRESENT;
+        const char* n = ci->ppEnabledExtensionNames[i];
+        if (str_eq(n, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) sc = true;
+        else if (!str_eq(n, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME) || !vertex_layer(physicalDevice))
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkPhysicalDeviceFeatures have = supported_features(physicalDevice);
     if (ci->pEnabledFeatures && !features_ok(have, *ci->pEnabledFeatures)) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -629,7 +650,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryP
     if (!q) return VK_ERROR_OUT_OF_HOST_MEMORY;
     q->type = ci->queryType, q->count = ci->queryCount;
     if (!q->value.resize(q->count) || !q->avail.resize(q->count) ||
-        (q->type == VK_QUERY_TYPE_OCCLUSION && !q->ids.resize(q->count)))
+        !q->ids.resize(q->count))
         return destroy(pick(device, pAllocator), q), VK_ERROR_OUT_OF_HOST_MEMORY;
     for (uint32_t i = 0; i < q->count; ++i) q->value[i] = 0, q->avail[i] = 0;
     for (uint32_t& id : q->ids) id = 0;
