@@ -10213,6 +10213,10 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 ring.cq[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
                 continue;
             }
+            // It gets no completion, but leaves the queue: the next handler with this ring must not find it.
+            const uint32_t sq_head = ring.sq_head + processed + 1u;
+            if (!write_ring_batch(ring_user_addr, ring, processed) ||
+                !copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head))) return abi::kErrPerm;
             leave_signal(*t);
             if (t->pending_sig_mask != 0) {
                 for (uint32_t s = 1; s < 32; ++s) {
