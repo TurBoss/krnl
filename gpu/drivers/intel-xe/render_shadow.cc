@@ -300,15 +300,19 @@ bool has_stencil(const P::Surface& zs) { return P::fmt_has_stencil(zs.fmt); }
 
 bool depth_supported(Device& d, const P::Surface& zs) {
     Aspect a;
-    return d.r3d && aspect(zs.fmt, ShadowKind::kDepth, a) && zs.pitch && zs.width && zs.height && zs.width <= 16384 &&
-           zs.height <= 16384;
+    if (!d.r3d) return no(d, "no render engine");
+    if (!aspect(zs.fmt, ShadowKind::kDepth, a)) return no(d, "depth target format", pipe_ev(zs.fmt));
+    return (zs.pitch && zs.width && zs.height && zs.width <= 16384 && zs.height <= 16384) ||
+           no(d, "depth target pitch or size");
 }
 
-bool tex_supported(Device&, const P::Texture& t) {
-    if (fmt_tex(t.fmt) == kNoSurfaceFormat || !t.width || !t.height || t.width > 16384 || t.height > 16384) return false;
-    if (is_1d(t) && (P::fmt_info(t.fmt).compressed || t.height != 1)) return false;
-    if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && P::view_layers(t) % 6) return false;
-    return t.levels <= 15;
+bool tex_supported(Device& d, const P::Texture& t) {
+    if (fmt_tex(t.fmt) == kNoSurfaceFormat) return no(d, "texture format", pipe_ev(t.fmt));
+    if (!t.width || !t.height || t.width > 16384 || t.height > 16384) return no(d, "texture size");
+    if (is_1d(t) && (P::fmt_info(t.fmt).compressed || t.height != 1)) return no(d, "compressed or tall 1D texture", pipe_ev(t.fmt));
+    if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && P::view_layers(t) % 6)
+        return no(d, "cube map view layers", P::view_layers(t));
+    return t.levels <= 15 || no(d, "texture levels", t.levels);
 }
 
 bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out) {

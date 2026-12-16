@@ -167,13 +167,14 @@ bool submit(Device& d, Batch& b) {
 XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o) {
     Render& r = *d.r3d;
     auto* s = gpu::make<XeShader>();
-    if (!s) return nullptr;
+    if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
     bool ok = eu::compile(ir, o, s->prog, &err);
     if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > kMaxVueSlots)
         ok = false, err = "VUE larger than the URB entry";
     if (!ok) {
         d.log("render: shader runs in software:", ~0ull, err ? err : "?");
+        (void)no(d, err ? err : "EU compile");
         gpu::destroy(s);
         return nullptr;
     }
@@ -181,6 +182,7 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     s->ksp = r.kheap.alloc(s->size, 64);
     if (!s->ksp) {
         d.log("render: no kernel memory for shader bytes ", s->size);
+        (void)no(d, "kernel heap full");
         gpu::destroy(s);
         return nullptr;
     }

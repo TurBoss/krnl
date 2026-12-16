@@ -59,7 +59,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
 P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     Device& d = dev(self);
     auto* p = gpu::make<PipeShader>();
-    if (!p) return nullptr;
+    if (!p) return no(d, "out of memory"), nullptr;
     p->color0_all = ir.stage == S::Stage::kFragment && ir.color0_all;
     for (const S::Io& io : ir.inputs) p->color_in |= ir.stage == S::Stage::kFragment && io.sem == S::Sem::kColor;
     p->var[0][0] = shader_create(d, ir, eu::CgOptions{});
@@ -122,18 +122,18 @@ const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_
     return v;
 }
 
-bool attrib_ok(const P::State& st) {
+bool attrib_ok(const Device& d, const P::State& st) {
     for (uint32_t i = 0; i < st.nattrib; ++i)
-        if (fmt_vtx(st.attrib[i].fmt) == kNoSurfaceFormat) return false;
+        if (fmt_vtx(st.attrib[i].fmt) == kNoSurfaceFormat) return no(d, "vertex attribute format", pipe_ev(st.attrib[i].fmt));
     return true;
 }
 
 bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     (void)dr;
-    if (!attrib_ok(st)) return false;
+    if (!attrib_ok(d, st)) return false;
     for (uint32_t i = 0; i < st.ncolor; ++i)
-        if (st.color[i].valid() && !fmt_render(st.color[i].fmt)) return false;
+        if (st.color[i].valid() && !fmt_render(st.color[i].fmt)) return no(d, "colour target format", pipe_ev(st.color[i].fmt));
     if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil) && !depth_supported(d, st.zs))
         return false;
     for (uint32_t s = 0; s < P::kStages; ++s)
@@ -147,7 +147,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
     s.vs = vclamp ? (st.vs_ir ? clamp_variant(d, ps(st.vs), *st.vs_ir, vclamp, 1, false) : nullptr) : ps(st.vs)->var[0][0];
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade, clamp_mask(st, 1))
                  : d.r3d->empty_fs;
-    if (!s.vs || !s.fs) return false;
+    if (!s.vs || !s.fs) return no(d, "program variant");
     s.nrt = st.ncolor;
     bool sized = false;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
@@ -157,7 +157,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
             s.rt[i] = HwSurf{}, s.blend[i].color_mask = 0, s.blend[i].enable = s.blend[i].logic = false;
             continue;
         }
-        if (!color_target(d, st.color[i], false, s.rt[i])) return false;
+        if (!color_target(d, st.color[i], false, s.rt[i])) return no(d, "colour target shadow");
         s.rt_alpha_one[i] = P::fmt_info(st.color[i].fmt).comps < 4;
         s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
         s.fb_width = sized && s.fb_width < st.color[i].width ? s.fb_width : st.color[i].width;
@@ -169,10 +169,11 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         const P::DepthStencil& ds = st.ds;
         s.has_depth = ds.depth_test || ds.depth_write;
         s.has_stencil = ds.stencil && has_stencil(st.zs);
-        if (s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write, false, s.depth)) return false;
+        if (s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write, false, s.depth))
+            return no(d, "depth target shadow");
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, ds.front.writemask || ds.back.writemask,
                                         false, s.stencil))
-            return false;
+            return no(d, "stencil target shadow");
         s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
     }
@@ -188,7 +189,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
                 s.tex[stg][u].type = kSurftypeNull;
                 continue;
             }
-            if (!tex_surface(d, tb.tex, s.tex[stg][u])) return false;
+            if (!tex_surface(d, tb.tex, s.tex[stg][u])) return no_else(d, "texture shadow");
             s.samp[stg][u] = tb.samp;
         }
         for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
@@ -352,16 +353,18 @@ bool append_draw(Device& d, const DrawSetup& s) {
 
 bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
-    if (!d.r3d || !d.r3d->ok || !st.vs) return false;
+    if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
+    if (!st.vs) return no(d, "no vertex shader");
     // shadows are refreshed by their own submissions before the draw batch is built
     DrawSetup* s = gpu::make<DrawSetup>();
-    if (!s) return false;
+    if (!s) return no(d, "out of memory");
     ++d.r3d->serial;
-    bool ok = setup_draw(d, st, dr, *s) && scratch_ready(d, *s);
+    bool ok = setup_draw(d, st, dr, *s);
     XeQuery* q = st.count_samples ? d.r3d->query : nullptr;
     if (q) s->count = true, s->count_begin = q->counted ? 0 : q->open.gtt, s->count_end = q->open.gtt + 8;
     if (ok) keep_zs(d.r3d->od, *s);
-    ok = ok && append_draw(d, *s) && (!q || draws_submit(d));
+    if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
+    ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!q || draws_submit(d) || no(d, "query submission"));
     if (ok && q) q->counted = true, q->open.seqno = request_seqno(*d.rcs);
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
@@ -383,7 +386,7 @@ P::Rect clear_rect(const P::State& st, uint32_t w, uint32_t h) {
 // Clears honour the scissor and, without kPipeClearNoMasks, the colour / depth / stencil write masks.
 bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     Device& d = dev(self);
-    if (!d.r3d || !d.r3d->ok) return false;
+    if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     const bool nomask = c.mask & abi::kPipeClearNoMasks;
     if (c.mask & abi::kPipeClearColor)
         for (uint32_t i = 0; i < st.ncolor; ++i) {
@@ -398,7 +401,8 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
             const bool full = m == 0xf && !r.x && !r.y && r.w == s.width && r.h == s.height;
             HwSurf t;
             ++d.r3d->serial;
-            if (!color_target(d, s, full, t) || !rect_clear_color(d, t, r, bits, m)) return false;
+            if (!color_target(d, s, full, t)) return no(d, "colour target shadow");
+            if (!rect_clear_color(d, t, r, bits, m)) return no(d, "colour clear", pipe_ev(s.fmt));
             shadows_gpu_wrote(d, s.mem);
         }
     const P::Surface& z = st.zs;
@@ -409,7 +413,7 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
                            : 0;
     const P::Rect r = clear_rect(st, z.width, z.height);
     if (!r.w || !r.h || (!cd && !sm)) return true;
-    return depth_clear(d, z, r, cd, c.depth, sm, c.stencil);
+    return depth_clear(d, z, r, cd, c.depth, sm, c.stencil) || no_else(d, "depth clear");
 }
 
 // May the copy read what it writes? Different views of the same memory count as overlapping.
@@ -430,23 +434,26 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
                abi::PipeFilter f, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
     P::Surface ds = dst, ss = src;
-    if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt)) return false;
+    if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt))
+        return no(d, "depth blit between formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
     // Unfiltered blits copy texels of a colour format without render support as integers
     if (ds.fmt == ss.fmt && !fmt_render(ds.fmt) && !P::fmt_info(ds.fmt).compressed && P::fmt_info(ds.fmt).bytes == 4 &&
         (f == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
         ds.fmt = ss.fmt = abi::PipeFmt::kR32Uint;
-    if (!d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
+    if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
+    if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat)
+        return no(d, "blit formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;
-    if (dint != sint) return false; // float <-> integer conversions are not defined for blits
+    if (dint != sint) return no(d, "blit between integer and float formats"); // not defined for blits
     HwSurf from, to;
     ++d.r3d->serial;
     if (rects_overlap(ds, dr, ss, sr)) { // the linear paths copy in bands
-        if (!before_gpu_write(d, ds.mem) || !before_gpu_read(d, ss.mem)) return false;
+        if (!before_gpu_write(d, ds.mem) || !before_gpu_read(d, ss.mem)) return no(d, "blit surface sync");
         to = rt_surf(d, ds), from = rt_surf(d, ss);
     } else if (!color_target(d, ds, false, to) || !color_source(d, ss, from)) {
-        return false;
+        return no(d, "blit surface shadow");
     }
     const bool copy = !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
     const bool done = !copy ? false
@@ -456,7 +463,7 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
                           : blt_blit(d, ds, dr, ss, sr);
     if (!done &&
         !rect_blit(d, to, dr, from, sr, sint ? abi::PipeFilter::kNearest : f, sint, mirror_x, mirror_y))
-        return false;
+        return no(d, "blit draw");
     shadows_gpu_wrote(d, ds.mem);
     return true;
 }
