@@ -332,8 +332,8 @@ struct SoLayout {
     uint32_t ctrl, size, num[abi::kPipeMaxStreamBuffers], base[abi::kPipeMaxStreamBuffers];
 };
 bool so_layout(const gpu::pipe::StreamOut& so, SoLayout& l);
-// Interpolant components besides HPOS. Mesa nv50 links 64 slots (60); VP_RESULT_MAP holds 17 words (68 slots),
-// so 64 waits for the vksuite varying probe to pass on a G86.
+// Interpolant components besides HPOS: VP_REG_ALLOC_RESULT above 64 is a DATA_ERROR on a G86 (as Mesa nv50's 15
+// FP inputs), though VP_RESULT_MAP holds 17 words.
 inline constexpr uint32_t kVaryingSlots = 60;
 inline constexpr uint32_t kLinkSlots = 4 + kVaryingSlots;
 static_assert(kLinkSlots <= 17 * 4, "VP_RESULT_MAP words in kLinkageWords");
