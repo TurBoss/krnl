@@ -17,13 +17,19 @@ BIN_DIR="$OUT_DIR/bin"
 
 mkdir -p "$OBJ_DIR/util" "$OBJ_DIR/tests" "$BIN_DIR" "$OUT_DIR/gen"
 
+# Writes stdin to a generated file, which keeps its date when nothing changed
+update() {
+    cat > "$1.new"
+    if cmp -s "$1.new" "$1"; then rm "$1.new"; else mv "$1.new" "$1"; fi
+}
+
 # Reference images of the raytrace tests (tests/shaders/CMakeLists.gl.txt)
 for t in glsl-fs-raytrace-bug27060 glsl-vs-raytrace-bug26691; do
-    python3 -I "$PIGLIT_SRC/tests/shaders/bin2h.py" "$PIGLIT_SRC/tests/shaders/$t.bin" pixel_data > "$OUT_DIR/gen/$t.h"
+    python3 -I "$PIGLIT_SRC/tests/shaders/bin2h.py" "$PIGLIT_SRC/tests/shaders/$t.bin" pixel_data | update "$OUT_DIR/gen/$t.h"
 done
 
 # Generate config.h matching krnl libc capabilities
-cat > "$OUT_DIR/gen/config.h" <<'EOF'
+update "$OUT_DIR/gen/config.h" <<'EOF'
 #define HAVE_ASPRINTF 1
 #define HAVE_FFS 1
 #define HAVE_STRCHRNUL 1
@@ -87,9 +93,8 @@ COMMON_INCS=(
 )
 
 CFLAGS=(
-    -D__thread= # the tests run one thread and user space has no thread-local storage
     --target="$TRIPLE" $ARCH_FLAGS
-    -ffreestanding -fno-pic -fno-pie -nostdinc
+    -ffreestanding -fno-pic -fno-pie -nostdinc -MD
     -std=gnu99 -O2 -ffunction-sections -fdata-sections
     -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
     -Wno-missing-field-initializers -Wno-deprecated-declarations
@@ -98,7 +103,7 @@ CFLAGS=(
 
 CXXFLAGS=(
     --target="$TRIPLE" $ARCH_FLAGS
-    -ffreestanding -fno-pic -fno-pie -nostdinc -nostdinc++
+    -ffreestanding -fno-pic -fno-pie -nostdinc -nostdinc++ -MD
     -std=gnu++17 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics
     -ffunction-sections -fdata-sections
     -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
@@ -111,7 +116,19 @@ LIBC="$KRNL_ROOT/build/$ARCH/libc.a"
 LIBUSR="$KRNL_ROOT/build/$ARCH/libusr.a"
 LIBCXX="$KRNL_ROOT/build/$ARCH/libcxx.a"
 
-# Objects only track their source's timestamp: changed flags or defines rebuild everything
+# True if the object is missing or older than one of the files it was made from (the compiler's .d file)
+stale() {
+    local f files deps="${1%.o}.d"
+    [[ -f "$1" && -f "$deps" ]] || return 0
+    while read -r -a files; do
+        for f in "${files[@]}"; do
+            [[ "$f" == *: || "$f" == \\ ]] || [[ -e "$f" && ! "$f" -nt "$1" ]] || return 0
+        done
+    done < <(sed 's/\\$//' "$deps")
+    return 1
+}
+
+# Changed flags or defines rebuild everything
 FLAGS_SUM="$(printf '%s\n' "${CFLAGS[@]}" "${CXXFLAGS[@]}" | sha1sum | cut -d' ' -f1)"
 if [[ "$(cat "$OBJ_DIR/flags.sum" 2>/dev/null)" != "$FLAGS_SUM" ]]; then
     find "$OBJ_DIR" -name '*.o' -delete
@@ -125,7 +142,7 @@ make -C "$KRNL_ROOT" -j"$(nproc)" ARCH="$ARCH" "build/$ARCH/libGL.a" "build/$ARC
 compile_c() {
     local src="$1"
     local obj="$2"
-    if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
+    if stale "$obj"; then
         echo "CC  $(basename "$src")"
         clang "${CFLAGS[@]}" -c "$src" -o "$obj"
     fi
@@ -134,7 +151,7 @@ compile_c() {
 compile_cxx() {
     local src="$1"
     local obj="$2"
-    if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
+    if stale "$obj"; then
         echo "CXX $(basename "$src")"
         clang++ "${CXXFLAGS[@]}" -c "$src" -o "$obj"
     fi
@@ -142,8 +159,7 @@ compile_cxx() {
 
 # GLUT framework with the context fallback
 GLUT_FW="$OUT_DIR/gen/piglit_glut_framework.c"
-patch -s -p1 -o "$GLUT_FW.new" "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_glut_framework.c" < "$SCRIPT_DIR/piglit-glut-context.patch"
-if cmp -s "$GLUT_FW.new" "$GLUT_FW"; then rm "$GLUT_FW.new"; else mv "$GLUT_FW.new" "$GLUT_FW"; fi
+patch -s -p1 -o - "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_glut_framework.c" < "$SCRIPT_DIR/piglit-glut-context.patch" | update "$GLUT_FW"
 
 UTIL_C_SRCS=(
     "$PIGLIT_SRC/tests/util/piglit-log.c"
@@ -223,7 +239,7 @@ build_one_c_test() {
     local src="$2"
     local obj="$OBJ_DIR/tests/${name}.o"
     local log="$OBJ_DIR/tests/${name}.log"
-    if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
+    if stale "$obj"; then
         if ! test_obj "$src" "$obj" >"$log" 2>&1; then
             rm -f "$obj"
             echo "SKIP $name (compile)"
@@ -238,7 +254,8 @@ build_one_c_test() {
                   grep -F " $base " | head -1 | tr ' ' '\n' | grep -E '\.(c|cpp)$' | grep -vxF "$base"); do
         local mobj="$(basename "${more%.*}")"
         mobj="$OBJ_DIR/tests/${name}+$mobj.o"
-        if ! test_obj "$dir/$more" "$mobj" >>"$log" 2>&1; then
+        if stale "$mobj" && ! test_obj "$dir/$more" "$mobj" >>"$log" 2>&1; then
+            rm -f "$mobj"
             echo "SKIP $name (compile $more)"
             return 0
         fi
