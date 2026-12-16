@@ -185,7 +185,12 @@ struct DrmClientCtx {
     uint8_t      stencil_ref = 0u, stencil_mask = 0xFFu, stencil_writemask = 0xFFu;
     bool         z_is_24s8 = false;
     abi::DrmResp last_resp{};
-    gpusrv::PipeClient* pipe = nullptr; // programmable pipeline state, created on first use
+    gpusrv::PipeClient* pipe = nullptr; // pipe command state, created on first use
+    // Command stream that used up its turn: what followed the unfinished draw and the request to answer
+    bool         cs_busy = false;
+    gpu::Vec<uint8_t> cs_rest;
+    size_t       cs_off = 0; // into cs_rest
+    uint32_t     cs_req = 0u, cs_len = 0u;
 };
 
 constinit gpu::Vec<GemBo> g_gem_bos; // grows with the live BO count; freed slots are reused
@@ -736,13 +741,20 @@ bool tex_downsample(fb::FbDev* dev, const SurfaceView& t, uint32_t lvl, bool& sy
         }
     return true;
 }
-int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes) {
-    if (!dev || !cs || cs_bytes < 4u) return abi::kErrInval;
+
+constexpr uint32_t kCsVerts = 4096u; // vertices the server transforms before other clients get their turn
+
+// Runs the commands from off on, resume: after finishing the draw the last call left with kPipeMore
+int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume) {
+    if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
+    uint32_t slice = kCsVerts;
     struct HwFlushGuard {
         fb::FbDev* d;
         ~HwFlushGuard() { if (d && d->hw_flush) d->hw_flush(d); }
     } flush_guard{dev};
-    if (cctx.client_pid != g_last_3d_pid) {
+    if (gpusrv::pipe_is_fixed(cctx.pipe)) {
+        g_last_3d_pid = 0u; // the registers are no client's of the old commands
+    } else if (cctx.client_pid != g_last_3d_pid) {
         push_hw_3d_state_screen(dev, cctx);
         if (dev->hw_set_alpha_func) {
             dev->hw_set_alpha_func(dev, cctx.alpha_func, cctx.alpha_ref);
@@ -764,7 +776,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         }
         g_last_3d_pid = cctx.client_pid;
     }
-    size_t off = 0;
+    if (resume)
+        if (const int32_t r = gpusrv::pipe_resume(dev, *cctx.pipe, cctx.client_pid, slice)) return r;
     while (off + 4u <= cs_bytes) {
         const uint32_t hdr = abi::rd_le32(cs + off);
         const abi::GpuCmdOp op = abi::gpu_cmd_op(hdr);
@@ -779,7 +792,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             // No-op
         } else if (gpusrv::is_pipe_op(op)) {
             if (!cctx.pipe && !(cctx.pipe = gpusrv::pipe_client_create())) return abi::kErrNoMem;
-            if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.client_pid, cs + off, words)) return r;
+            if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.client_pid, cs + off, words, &slice)) {
+                off += size_t{words} * 4u;
+                return r;
+            }
         } else if (gpusrv::is_2d_op(op)) {
             if (const int32_t r = gpusrv::exec_2d(dev, cctx.client_pid, cs + off, words)) return r;
         } else if (op == abi::GpuCmdOp::kPresent && words >= 6u) {
@@ -1361,7 +1377,7 @@ bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
 }
 
 // Typed pipe texture: validates dimensions and computes the size in the driver's layout.
-bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Texture& t, uint64_t& bytes) {
+bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::PipeClient* pc, gpu::pipe::Texture& t, uint64_t& bytes) {
     using abi::PipeTexTarget;
     t = {};
     t.fmt = static_cast<abi::PipeFmt>(req.fmt);
@@ -1383,15 +1399,16 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
         return false;
     if (t.samples > 1) {
         abi::PipeCaps caps;
-        gpusrv::pipe_caps(const_cast<fb::FbDev*>(dev), caps);
+        gpusrv::pipe_caps(const_cast<fb::FbDev*>(dev), caps, pc);
         if (t.samples > gpu::pipe::kMaxSamples || (t.samples & (t.samples - 1)) || !(caps.sample_counts & t.samples) ||
             t.levels != 1 || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k2DArray) ||
             gpu::pipe::fmt_info(t.fmt).compressed)
             return false;
     }
-    bytes = dev->pipe_draw && dev->pipe_tex_size ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
+    const bool fixed = gpusrv::pipe_is_fixed(pc);
+    bytes = (dev->pipe_draw || fixed) && dev->pipe_tex_size ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
     t.driver_layout = bytes != 0;
-    if (t.samples > 1 && dev->pipe_draw && !bytes) return false;
+    if (!bytes && (fixed || (t.samples > 1 && dev->pipe_draw))) return false;
     if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples);
     // Single-level single-sample 2D depth in the driver's depth/stencil layout
     if (!t.driver_layout && t.levels == 1 && t.depth == 1 && t.samples == 1 &&
@@ -1424,7 +1441,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         bytes = req.width, w = req.width, h = 1, bpp = 8, pitch = req.width;
         if (!bytes || bytes > kMaxBoBytes) return;
     } else if (req.flags & abi::kGemFlagTexture) {
-        if (!texture_desc(dev, req, tex, bytes)) return;
+        if (!texture_desc(dev, req, cctx.pipe, tex, bytes)) return;
         w = tex.width, h = tex.height;
         bpp = gpu::pipe::fmt_info(tex.fmt).bytes * 8u;
         pitch = gpu::pipe::fmt_info(tex.fmt).compressed ? 0u : tex.width * gpu::pipe::fmt_info(tex.fmt).bytes;
@@ -1488,10 +1505,12 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
     // Pipe BOs live in VRAM only for a driver that executes pipe draws; the software tier reads system memory.
     const bool surface_2d = is_2d && !(req.flags & abi::kGemFlagShm);
-    const bool want_vram = ((pipe_bo || (surface_2d && !host_2d)) && dev->pipe_draw) ||
-                           (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
-                                         abi::kGemFlagDepth24S8)) != 0u;
-    if (want_vram || surface_2d) {
+    // Fixed-function cards sample their own VRAM, the server reads vertices and indices.
+    const bool fixed = pipe_bo && gpusrv::pipe_is_fixed(cctx.pipe), fixed_buf = fixed && (req.flags & abi::kGemFlagBuffer);
+    const bool want_vram = !fixed_buf && (((pipe_bo || (surface_2d && !host_2d)) && (dev->pipe_draw || fixed)) ||
+                                          (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
+                                                        abi::kGemFlagDepth24S8)) != 0u);
+    if (want_vram || surface_2d || (pipe_bo && !(req.flags & abi::kGemFlagShm))) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
@@ -1505,7 +1524,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             volatile uint64_t* z = reinterpret_cast<volatile uint64_t*>(dev->pixels + off / 4u);
             for (uint64_t i = 0; i < aligned / 8; ++i) z[i] = 0;
-        } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && dev->pipe_tex_vram) &&
+        } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && (dev->pipe_tex_vram || fixed)) &&
                    slab_alloc(ring, aligned, va)) {
             static bool warned = false;
             if (!warned && want_vram) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
@@ -1689,15 +1708,23 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         } else if (len >= sizeof(abi::DrmReq) && cs_len <= len - sizeof(abi::DrmReq)) {
             cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
         }
-        resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len);
+        size_t off = 0;
+        resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len, off, false);
         while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
+        if (resp.status == gpusrv::kPipeMore) { // the client may change or release its memory before the next turn
+            cctx.cs_rest.clear(), cctx.cs_off = 0;
+            cctx.cs_busy = cctx.cs_rest.append(cs_ptr + off, cs_len - off);
+            if (!cctx.cs_busy) resp.status = abi::kErrNoMem;
+        }
         if (resp.status == 0) {
             ++g_drm_fence_seq;
             resp.fence_seq = g_drm_fence_seq;
         }
     } else if (op == abi::DrmOp::kPipeCaps) {
         abi::PipeCaps caps;
-        gpusrv::pipe_caps(dev, caps);
+        if ((req.flags & abi::kPipeCapsFixed) && (cctx.pipe || (cctx.pipe = gpusrv::pipe_client_create())))
+            (void)gpusrv::pipe_set_fixed(dev, *cctx.pipe);
+        gpusrv::pipe_caps(dev, caps, cctx.pipe);
         if (uint8_t* out = client_data(ring, cctx, req, sizeof(caps), resp.status)) {
             const auto* src = reinterpret_cast<const uint32_t*>(&caps);
             for (size_t i = 0; i < sizeof(caps) / 4; ++i) abi::wr_le32(out + i * 4, src[i]);
@@ -1707,7 +1734,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         constexpr uint32_t n = static_cast<uint32_t>(abi::PipeFmt::kCount);
         uint32_t c;
         uint64_t avail = 0;
-        if (!gpusrv::pipe_fmt_caps(dev, abi::PipeFmt::kNone, c)) {
+        if (!gpusrv::pipe_fmt_caps(dev, abi::PipeFmt::kNone, c, cctx.pipe)) {
             resp.status = abi::kErrNotImpl;
         } else if (uint8_t* out = client_data(ring, cctx, req, 4, resp.status, &avail)) {
             const uint64_t room = req.cs_bytes && req.cs_bytes < avail ? req.cs_bytes : avail;
@@ -1715,7 +1742,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const uint32_t k = slots < n ? static_cast<uint32_t>(slots) : n;
             abi::wr_le32(out, n);
             for (uint32_t i = 0; i < k; ++i) {
-                (void)gpusrv::pipe_fmt_caps(dev, static_cast<abi::PipeFmt>(i), c);
+                (void)gpusrv::pipe_fmt_caps(dev, static_cast<abi::PipeFmt>(i), c, cctx.pipe);
                 abi::wr_le32(out + 4 + i * 4, c);
             }
             resp.size = 4 + k * 4;
@@ -1928,6 +1955,34 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     cctx.last_resp = resp;
 }
 
+void reply(abi::IoRing& ring, uint32_t req_id, int32_t code) {
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, req_id, 0, 0, static_cast<uint32_t>(code), 105));
+}
+
+// One more turn of a command stream that did not finish; its request is answered after the last one
+void continue_drm_cs(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx) {
+    const int32_t r = exec_drm_cs(dev, cctx, cctx.cs_rest.data(), cctx.cs_rest.size(), cctx.cs_off, true);
+    while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
+    if (r == gpusrv::kPipeMore) return;
+    cctx.cs_busy = false, cctx.cs_rest.reset();
+    cctx.last_resp.status = r;
+    if (!r) cctx.last_resp.fence_seq = ++g_drm_fence_seq;
+    reply(ring, cctx.cs_req, r ? r : static_cast<int32_t>(cctx.cs_len));
+}
+
+// Gives the next client with an unfinished command stream its turn; false: there is none
+bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev) {
+    static size_t last = 0;
+    for (size_t i = 1; i <= kMaxDrmClients; ++i) {
+        DrmClientCtx& c = g_drm_clients[(last + i) % kMaxDrmClients];
+        if (!c.used || !c.cs_busy) continue;
+        last = (last + i) % kMaxDrmClients;
+        continue_drm_cs(ring, dev, c);
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 uint64_t gpusrv::host_now_ns() { return g_ring ? usr::clock_us(*g_ring) * 1000u : 0u; }
@@ -1941,7 +1996,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     fb::FbDev* dev = fb::probe_fb(ring);
     g_dev = dev;
-    if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give;
+    if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
 
     static constexpr char kCtlPath[]   = "/dev/fb0/ctl";
     static constexpr char kDataPath[]  = "/dev/fb0/data";
@@ -1966,20 +2021,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     abi::IpcMsg msg{};
     for (;;) {
+        // unfinished command streams and new requests take turns
+        const uint32_t wait = continue_any_cs(ring, dev) ? abi::kIpcRecvNoWait : 0u;
         const int32_t r = usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104));
+            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), wait, 104));
         if (r <= 0) continue;
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
+        if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_client(msg.client_id)
+                                                                                                   : nullptr)
+            while (c->cs_busy) continue_drm_cs(ring, dev, *c); // requests of one client keep their order
         char* shm = nullptr;
         if (msg.shm_id != 0) {
             shm = map_client_shm(ring, msg.shm_id, msg.client_id);
             const uint64_t size = shm ? g_shm.entry(msg.shm_id)->size : 0u;
             if (!shm || msg.shm_offset > size || msg.len > size - msg.shm_offset) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                                   0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
+                reply(ring, msg.req_id, abi::kErrInval);
                 continue;
             }
         } else if (msg.len > sizeof(msg.data)) {
@@ -2284,6 +2343,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     allow_client_shm(*cctx, msg.shm_id);
                     handle_drm_req(ring, dev, *cctx, buf, msg.len);
+                    if (cctx->cs_busy) {
+                        cctx->cs_req = msg.req_id, cctx->cs_len = msg.len;
+                        continue;
+                    }
                     reply_code = (cctx->last_resp.status == 0) ? static_cast<int32_t>(msg.len) : cctx->last_resp.status;
                 }
             } else if (ep == ep_data && buf && dev && dev->pixels) {
@@ -2314,7 +2377,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
-        usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_code), 105));
+        reply(ring, msg.req_id, reply_code);
     }
 }

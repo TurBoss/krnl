@@ -1,0 +1,61 @@
+// Transform, lighting, clipping and triangle setup for fixed-function 3D hardware
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/pipe.h"
+
+namespace fb {
+struct FbDev;
+}
+
+namespace fb::tnl {
+
+// Framebuffer coordinates with y down, z in [0, 1]. Colours are 0xAARRGGBB. `spec` has the secondary colour, 0 unless it
+// is to be added after texturing, and in the top byte the fog factor, 255 for no fog.
+struct Vertex {
+    float x, y, z, rhw;
+    uint32_t argb, spec;
+};
+
+// Primary plus secondary colour, for hardware that cannot add them per pixel
+inline uint32_t color_with_spec(const Vertex& v) {
+    uint32_t r = v.argb & 0xff000000u;
+    for (uint32_t k = 0; k < 24; k += 8) {
+        const uint32_t c = (v.argb >> k & 255u) + (v.spec >> k & 255u);
+        r |= (c < 255u ? c : 255u) << k;
+    }
+    return r;
+}
+
+// Three vertices per triangle, in order. After each Vertex follow s, t, r, q of every unit below `units`; q is not
+// divided out. Coordinates interpolate with perspective (rhw), colours and fog linearly on the screen.
+struct Batch {
+    const float* data = nullptr;
+    uint32_t stride = 0; // floats per vertex
+    uint32_t verts = 0, units = 0;
+    const Vertex& vertex(uint32_t i) const { return *reinterpret_cast<const Vertex*>(data + size_t{i} * stride); }
+    const float* tex(uint32_t i, uint32_t unit) const {
+        return data + size_t{i} * stride + sizeof(Vertex) / sizeof(float) + unit * 4u;
+    }
+};
+
+// Position of a draw that is executed in parts
+struct Cursor {
+    uint32_t instance = 0, pos = 0; // next index
+    uint32_t n = 0;                 // vertices since the last restart
+    uint32_t first = 0, a = 0, b = 0; // vertex ids the primitive assembly still needs
+    uint32_t stipple = 0;             // pixels into the line stipple pattern
+};
+
+enum class Result { kDone, kMore, kFailed };
+
+// Runs a draw whose Mem ranges for vertices, indices and edge flags are CPU addresses through FbDev::draw_tris, from
+// `at` on. Takes the vertices it processed off `budget` and returns kMore when that is used up before the end.
+Result draw(FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, Cursor& at, uint32_t& budget);
+
+// Units with a texture to sample, as a mask
+uint32_t tex_units(const gpu::pipe::State& st);
+
+} // namespace fb::tnl
