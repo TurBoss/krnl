@@ -105,4 +105,81 @@ uint32_t gcn_db_depth_info(const GcnDev* d) {
     return (t >> 2 & 0xFu) << 4 | (t >> 6 & 0x1Fu) << 8; // ARRAY_MODE, PIPE_CONFIG (1D: no bank fields)
 }
 
+namespace {
+
+uint32_t log2u(uint32_t v) {
+    uint32_t n = 0u;
+    while (v > 1u) v >>= 1, ++n;
+    return n;
+}
+
+// GB_MACROTILE_MODE of the tile mode index for bpe bytes and samples (addrlib HwlComputeMacroModeIndex): the tile
+// split of depth entries is in bytes, colour entries split by SAMPLE_SPLIT samples; both at most a DRAM row
+uint32_t macro_index(const GcnDev* d, uint32_t tile_index, uint32_t bpe, uint32_t samples, uint32_t& split) {
+    const uint32_t t = gcn_tile_mode(d, tile_index), row = 1024u << (d->gb_addr_config >> 28 & 3u);
+    const uint32_t tile1x = 64u * bpe;
+    if ((t >> 22 & 7u) == 2u) split = 64u << (t >> 11 & 7u);
+    else split = tile1x << (t >> 25 & 3u) > 256u ? tile1x << (t >> 25 & 3u) : 256u;
+    if (split > row) split = row;
+    uint32_t bytes = samples * tile1x < split ? samples * tile1x : split;
+    return log2u(bytes < 64u ? 1u : bytes / 64u);
+}
+
+} // namespace
+
+bool gcn_macro_layout(const GcnDev* d, GcnSurfKind kind, uint32_t bpe, uint32_t samples, uint32_t width,
+                      uint32_t height, GcnMacroLayout& o, const GcnMacroLayout* depth) {
+    o = {};
+    if (d->gen == GcnGen::kSi || !bpe || bpe > 16u || (bpe & (bpe - 1u)) || !samples || samples > 8u ||
+        (samples & (samples - 1u)) || !width || !height || width > 16384u || height > 16384u ||
+        (kind == GcnSurfKind::kStencil && (!depth || bpe != 1u)))
+        return false;
+    // addrlib's choice for radeonsi's 2D surfaces: non-displayable colour, depth by sample count
+    uint32_t split = 0u;
+    if (kind == GcnSurfKind::kColor) {
+        o.tile_index = 14u;
+        o.macro_index = macro_index(d, o.tile_index, bpe, samples, split);
+    } else if (kind == GcnSurfKind::kDepth) {
+        o.tile_index = samples >= 8u ? 2u : samples >= 2u ? 1u : 0u;
+        o.macro_index = macro_index(d, o.tile_index, bpe, samples, split);
+    } else {
+        // the first 2D depth entry whose macro tile mode has the depth's bank parameters (DepthStencilTileCfgMatch)
+        const uint32_t want = gcn_macrotile_mode(d, depth->macro_index);
+        for (o.tile_index = 0u; o.tile_index <= 4u; ++o.tile_index) {
+            o.macro_index = macro_index(d, o.tile_index, 1u, samples, split);
+            if (gcn_macrotile_mode(d, o.macro_index) == want) break;
+        }
+        if (o.tile_index > 4u) return false;
+    }
+    const uint32_t m = gcn_macrotile_mode(d, o.macro_index);
+    const uint32_t pc = gcn_pipe_config(d), pipes = pc >= 16u ? 16u : pc >= 8u ? 8u : pc >= 4u ? 4u : 2u; // P2..P16
+    const uint32_t interleave = 256u << (d->gb_addr_config >> 4 & 7u);
+    o.tile_split = split;
+    o.bank_w = 1u << (m & 3u), o.bank_h = 1u << (m >> 2 & 3u), o.aspect = 1u << (m >> 4 & 3u);
+    o.banks = 2u << (m >> 6 & 3u);
+    // EgBasedLib ComputeSurfaceAlignmentsMacroTiled: the bank height covers a pipe interleave (SI..VI do not shrink
+    // banks to a DRAM row, SiLib::HwlReduceBankWidthHeight)
+    const uint32_t tile = split < 64u * bpe * samples ? split : 64u * bpe * samples;
+    auto align_of = [&](uint32_t div) { return interleave / div > 1u ? interleave / div : 1u; };
+    uint32_t bh_align = align_of(tile * o.bank_w);
+    if (o.bank_h < bh_align) o.bank_h = bh_align;
+    if (samples == 1u) {
+        const uint32_t a = align_of(tile * pipes * o.bank_w);
+        if (o.aspect < a) o.aspect = a;
+    }
+    o.pitch_align = 8u * o.bank_w * pipes * o.aspect;
+    o.height_align = 8u * o.bank_h * o.banks / o.aspect;
+    o.base_align = pipes * o.bank_w * o.banks * o.bank_h * tile;
+    o.pitch = (width + o.pitch_align - 1u) & ~(o.pitch_align - 1u);
+    o.height = (height + o.height_align - 1u) & ~(o.height_align - 1u);
+    o.slice_bytes = uint64_t{o.pitch} * o.height * bpe * samples;
+    return true;
+}
+
+uint32_t gcn_db_depth_info_2d(const GcnDev* d, const GcnMacroLayout& z) {
+    const uint32_t t = gcn_tile_mode(d, z.tile_index), m = gcn_macrotile_mode(d, z.macro_index);
+    return (t >> 2 & 0xFu) << 4 | (t >> 6 & 0x1Fu) << 8 | (m & 3u) << 13 | (m >> 2 & 3u) << 15 | (m >> 4 & 3u) << 17 |
+           (m >> 6 & 3u) << 19;
+}
+
 } // namespace fb::gcn

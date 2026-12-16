@@ -836,6 +836,21 @@ bool     gcn_tile_programmed(const GcnDev* d, uint32_t index);
 // DB_DEPTH_INFO of DB surfaces (CIK / VI; 0 on SI, which takes the tile mode index)
 uint32_t gcn_db_depth_info(const GcnDev* d);
 
+// One 2D_TILED_THIN1 surface level of CIK / VI (multisampled targets): the GB_TILE_MODE index and its macro tile
+// mode, pitch and height in pixels padded to whole macro tiles, the base alignment and bytes per slice
+// (all samples). Stencil follows the depth layout: the DB addresses both with the depth's bank parameters.
+enum class GcnSurfKind : uint8_t { kColor, kDepth, kStencil };
+struct GcnMacroLayout {
+    uint32_t tile_index = 0, macro_index = 0, pitch = 0, height = 0, pitch_align = 0, height_align = 0;
+    uint32_t base_align = 0, tile_split = 0, banks = 0, bank_w = 0, bank_h = 0, aspect = 0;
+    uint64_t slice_bytes = 0;
+};
+// depth: the depth layout a stencil plane goes with (kStencil only)
+bool gcn_macro_layout(const GcnDev* d, GcnSurfKind kind, uint32_t bpe, uint32_t samples, uint32_t width,
+                      uint32_t height, GcnMacroLayout& o, const GcnMacroLayout* depth = nullptr);
+// DB_DEPTH_INFO of a 2D depth layout: ARRAY_MODE, PIPE_CONFIG and the GB_MACROTILE_MODE bank fields
+uint32_t gcn_db_depth_info_2d(const GcnDev* d, const GcnMacroLayout& z);
+
 // --- GART (gcn_gart.cc) ---
 // Places the GART after the FB in MC space with up to `want` bytes and sets hw_sys_take/give; nullptr or the refusal
 const char* gcn_gart_init(GcnDev* d, uint64_t want);
