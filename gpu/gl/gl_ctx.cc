@@ -4092,7 +4092,7 @@ void glMultiTexCoord4f(GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q
     if (core_rejects()) return;
     if (target < GL_TEXTURE0 || target >= GL_TEXTURE0 + kMaxTexUnits) return;
     const uint32_t u = target - GL_TEXTURE0;
-    if (u == 0u && dl_record(DlOp{DlOpKind::kTexCoord2f, 0u, {s, t, r, q}})) return;
+    if (dl_record(DlOp{DlOpKind::kTexCoord2f, u, {s, t, r, q}})) return;
     GlTexUnit& tu = ctx().tex_units[u];
     tu.cur_u = s, tu.cur_v = t, tu.cur_r = r, tu.cur_q = q;
 }
@@ -5139,7 +5139,7 @@ static void exec_list(const DisplayList& dl) {
             case DlOpKind::kEdgeFlag:   glEdgeFlag(op.e0 ? GL_TRUE : GL_FALSE); break;
             case DlOpKind::kColor4f:    glColor4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kNormal3f:   glNormal3f(op.f[0], op.f[1], op.f[2]); break;
-            case DlOpKind::kTexCoord2f: glTexCoord4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
+            case DlOpKind::kTexCoord2f: glMultiTexCoord4f(GL_TEXTURE0 + op.e0, op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kEnable:     glEnable(op.e0); break;
             case DlOpKind::kDisable:    glDisable(op.e0); break;
             case DlOpKind::kTranslate:  glTranslatef(op.f[0], op.f[1], op.f[2]); break;
