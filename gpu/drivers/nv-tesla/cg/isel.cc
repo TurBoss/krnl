@@ -602,6 +602,7 @@ private:
     void image(const Inst& in);
     Val img_unpack(const G80ImgFmt& f, const Val* raw, uint8_t m);
     Val img_pack(const G80ImgFmt& f, Val v, uint8_t m);
+    Val srgb_conv(Val v, bool encode);
     void gflush();
     void entry();
     void cs_entry();
@@ -1765,6 +1766,34 @@ Val Isel::img_unpack(const G80ImgFmt& f, const Val* raw, uint8_t m) {
     }
 }
 
+// sRGB transfer function (decode: encoded unorm to linear, encode: linear clamped to [0, 1] to encoded), pow via lg2 / ex2
+Val Isel::srgb_conv(Val v, bool encode) {
+    const Val x = vr(vnew()), lo = vr(vnew()), l = vr(vnew()), mm = vr(vnew()), e = vr(vnew()), gt = vr(vnew()), r = vr(vnew());
+    if (encode) sat_to(x.v, reg(v, false));
+    else mov_to(x, reg(v, false));
+    op_fmul(lo.v, x, imm(f2u(encode ? 12.92f : 1.0f / 12.92f)), false);
+    if (encode) {
+        op_sfu(l.v, kLg2, x, false);
+        op_fmul(mm.v, l, imm(f2u(1.0f / 2.4f)), false);
+    } else {
+        const Val t = vr(vnew());
+        op_fmad(t.v, x, imm(f2u(1.0f / 1.055f)), imm(f2u(0.055f / 1.055f)), false);
+        op_sfu(l.v, kLg2, t, false);
+        op_fmul(mm.v, l, imm(f2u(2.4f)), false);
+    }
+    op_pre_sfu(e.v, kEx2, mm, false);
+    Val hi = e;
+    if (encode) {
+        hi = vr(vnew());
+        op_fmad(hi.v, e, imm(f2u(1.055f)), imm(f2u(-0.055f)), false);
+    }
+    op_fset(gt.v, kGt, x, imm(f2u(encode ? 0.0031308f : 0.04045f)));
+    mov_to(r, lo);
+    const uint8_t cc = cond_ne0(gt);
+    emitp(mov(0, 0), kSetTrue(cc), r, hi);
+    return r;
+}
+
 // Value v converted to memory component m of a texel, in the low bits of a register
 Val Isel::img_pack(const G80ImgFmt& f, Val v, uint8_t m) {
     const uint32_t b = f.bits[m], mask = b < 32 ? (1u << b) - 1 : ~0u;
@@ -1870,7 +1899,8 @@ void Isel::image(const Inst& in) {
     if (st) { // pack into words, then the predicated stores
         Val pw[4] = {kZ, kZ, kZ, kZ};
         for (uint8_t m = 0, o = 0; m < nc; o += f.bits[m++]) {
-            const Val fld = img_pack(f, v[mem_comp(m)], m);
+            const uint8_t c = mem_comp(m);
+            const Val fld = img_pack(f, f.srgb && c != 3 ? srgb_conv(v[c], true) : v[c], m);
             Val& w = pw[o / 32];
             Val t = fld;
             if (o % 32) {
@@ -1938,7 +1968,8 @@ void Isel::image(const Inst& in) {
         const uint8_t m = mem_comp(c);
         const Val d = vr(res[c] = res_vreg(in, c, alias));
         if (m < nc) {
-            emit(mov(0, 0), d, img_unpack(f, raw, m));
+            const Val u = img_unpack(f, raw, m);
+            emit(mov(0, 0), d, f.srgb && c != 3 ? srgb_conv(u, false) : u);
         } else if (c != 3) {
             emit(mov_imm(0, 0), d);
         } else {

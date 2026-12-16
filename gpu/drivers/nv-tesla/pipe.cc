@@ -151,6 +151,8 @@ G80ImgFmt img_fmt(PipeFmt f) {
     case PipeFmt::kB5G5R5A1Unorm: r.bits[0] = r.bits[1] = r.bits[2] = 5, r.bits[3] = 1, r.bgra = true; return r;
     case PipeFmt::kB4G4R4A4Unorm: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 4, r.bgra = true; return r;
     case PipeFmt::kB8G8R8A8Unorm: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.bgra = true; return r;
+    case PipeFmt::kB8G8R8A8Srgb: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.bgra = r.srgb = true; return r;
+    case PipeFmt::kR8G8B8A8Srgb: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.srgb = true; return r;
     case PipeFmt::kNone: case PipeFmt::kCount: case PipeFmt::kR9G9B9E5Float: return r;
     default: break;
     }

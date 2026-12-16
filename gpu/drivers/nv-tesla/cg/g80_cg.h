@@ -50,6 +50,7 @@ struct G80ImgFmt {
     uint8_t bits[4] = {}; // per component; 16 float: half, 11 / 10 float: unsigned small floats; 0 ends
     uint8_t kind = kImgUnorm;
     bool bgra = false; // memory order B, G, R, A
+    bool srgb = false; // unorm R, G, B sRGB encoded
     bool operator==(const G80ImgFmt&) const = default;
 };
 
