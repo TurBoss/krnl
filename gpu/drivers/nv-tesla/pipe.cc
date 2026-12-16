@@ -2540,6 +2540,9 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
     c.sample_counts = 1 | 2 | 4;
+    // Fixed G80 sample locations (Mesa nv50_context_get_sample_position); 4 samples match the standard ones
+    static constexpr uint8_t kMs2[] = {0x44, 0xcc}, kMs4[] = {0x26, 0x6e, 0xa2, 0xea};
+    __builtin_memcpy(c.sample_pos[0], kMs2, sizeof kMs2), __builtin_memcpy(c.sample_pos[1], kMs4, sizeof kMs4);
     // Mesa nv50: 1024 output vertices and components in all, 15 input and 16 output vec4s per vertex
     c.max_gs_vertices = S::kMaxGsVertices, c.max_gs_vec4s = kGpOutputComponents / 4;
     c.max_gs_inputs = 15, c.max_gs_outputs = 16;
