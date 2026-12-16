@@ -21,13 +21,16 @@ for d in $(cut -f2 "$out/tests.tsv" | xargs -n1 dirname | sort -u); do
     done
 done | awk -F'\t' -v bin="$bin" -v cmds="$cmds" -v fbo="${FBO:-0}" '
     FILENAME == "-" { exe_src[$1] = $2; next }
-    FILENAME != cmds { name_of[$2] = $1; order[++n] = $1; next }
+    FILENAME != cmds { name_of[$2] = $1; is_name[$1] = 1; order[++n] = $1; next }
     {
         i = index($0, " ::: "); label = substr($0, 1, i - 1); cmd = substr($0, i + 5)
         if (cmd !~ /^bin\// || cmd ~ /-samples=/) next
         split(substr(cmd, 5), w, " "); exe = w[1]
-        if (!(exe in exe_src) || !(exe_src[exe] in name_of)) next
-        k = name_of[exe_src[exe]]; args = substr(cmd, 5 + length(exe))
+        # executables of several sources are listed under their own name
+        if (exe in is_name) k = exe
+        else if ((exe in exe_src) && (exe_src[exe] in name_of)) k = name_of[exe_src[exe]]
+        else next
+        args = substr(cmd, 5 + length(exe))
         if (fbo != 1) sub(/ -fbo$/, "", args)
         gsub(/  +/, " ", args)
         if ((k SUBSEP args) in seen) next
