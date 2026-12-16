@@ -207,16 +207,8 @@ void probe_acpi_madt(EfiSystemTable* st) {
     init_acpi_from_rsdp(rsdp_pa);
 }
 
-void init_ioapic() {
-    if (g_ioapic_base == 0) return;
-    // Mask legacy 8259A PIC completely and route hardware IRQs via ACPI IOAPIC.
-    outb(kPic1Data, 0xFF);
-    outb(kPic2Data, 0xFF);
-    g_ioapic.init(g_ioapic_base, g_acpi, boot_apic_id());
-}
-
 bool irq_enable(hal::IrqId irq) {
-    if (irq >= hal::x86::kMsiFirstIrq) {
+    if (irq >= hal::x86::g_msi_first_irq) {
         return g_lapic.active(); // Edge-triggered MSI/MSI-X delivered directly to LAPIC
     }
     if (g_ioapic.active()) return g_ioapic.open(irq);
@@ -503,9 +495,9 @@ void init_paging() {
             g_kernel_identity_limit = (g + 1u) << 30;
         }
     }
-    // Mark Local APIC (0xFEE00000), IOAPIC (0xFEC00000), HPET, and PCIe ECAM (<4 GiB) uncacheable (PCD).
+    // Mark Local APIC (0xFEE00000), I/O APICs, HPET, and PCIe ECAM (<4 GiB) uncacheable (PCD).
     g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
-    g_kern_pd[3][(0xFEC00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
+    hal::acpi_each_ioapic(g_acpi, [](uint32_t pa, uint32_t) { g_kern_pd[pa >> 30][(pa >> 21) & 511u] |= kPcd; });
     if (g_acpi.hpet_base != 0) {
         if (g_acpi.hpet_base < 0x100000000ULL) {
             g_kern_pd[g_acpi.hpet_base >> 30][(g_acpi.hpet_base >> 21) & 511u] |= kPcd;
@@ -514,6 +506,7 @@ void init_paging() {
         }
     }
     if (reinterpret_cast<uint64_t>(g_acpi.dmar) + g_acpi.dmar_len > g_kernel_identity_limit) g_acpi.dmar = nullptr;
+    if (reinterpret_cast<uint64_t>(g_acpi.madt) + g_acpi.madt_len > g_kernel_identity_limit) g_acpi.madt = nullptr;
     hal::x86::vtd_units(g_acpi.dmar, g_acpi.dmar_len, [](uint64_t base) {
         if (base < 0x100000000ULL) g_kern_pd[base >> 30][(base >> 21) & 511u] |= kPcd;
     });
@@ -832,8 +825,7 @@ void init_idt_and_pic() {
         set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_exception_entries + v * 16u)), v == 3 ? 0xEE : 0x8E);
     for (const uint32_t* v = kFaultStackVectors; v != kFaultStackVectors + 3; ++v) g_idt[*v].ist = 1;
     for (uint32_t v = 0x20; v <= hal::x86::kMsiLastVector; ++v) {
-        if (v < 0x38 || v >= hal::x86::kMsiFirstVector)
-            set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_vector_entries + (v - 0x20) * 16u)), 0x8E);
+        set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_vector_entries + (v - 0x20) * 16u)), 0x8E);
     }
     set_idt_gate(0x80, hal_int80_entry, 0xEE);
     set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
@@ -905,7 +897,7 @@ uint32_t g_unreachable_cpus = 0; // APIC ids that need x2APIC on a machine witho
 void init_cpu_records() {
     const uint32_t boot_id = g_lapic.id();
     g_cpu[0].hw_id = boot_id;
-    const bool madt = g_acpi.cpu_count > 0 && reinterpret_cast<uint64_t>(g_acpi.madt) + g_acpi.madt_len <= g_kernel_identity_limit;
+    const bool madt = g_acpi.cpu_count > 0 && g_acpi.madt;
     const uint32_t cap = madt ? g_acpi.cpu_count + 1u : cpuid_logical_cpus();
     if (cap <= 1u) return;
     auto* ids = static_cast<uint32_t*>(g_mem.alloc(cap * sizeof(uint32_t), g_kernel_identity_limit));
@@ -925,6 +917,19 @@ void init_cpu_records() {
     }
     (void)g_cpu.grow(n, g_mem, g_kernel_identity_limit,
                      [&](uint32_t c, Cpu& rec) { init_cpu_record(rec, c, ids[c]); });
+}
+
+void init_ioapic() {
+    if (g_ioapic_base == 0) return;
+    // Mask legacy 8259A PIC completely and route hardware IRQs via ACPI IOAPIC.
+    const uint8_t pic1 = inb(kPic1Data), pic2 = inb(kPic2Data);
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
+    if (g_ioapic.init(g_acpi, g_cpu[0].hw_id, g_cpu[0].msi,
+                      [](uint32_t pa) { return reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pa)); },
+                      [](size_t bytes) { return g_mem.alloc(bytes, g_kernel_identity_limit); })) return;
+    outb(kPic1Data, pic1);
+    outb(kPic2Data, pic2);
 }
 
 uint64_t g_pit_ticks = 0;
@@ -1291,7 +1296,7 @@ bool msi_alloc(hal::CpuId cpu, hal::MsiRoute* out) {
     return g_lapic.active() && g_cpu.has(cpu) && g_cpu[cpu].msi.alloc(cpu, g_cpu[cpu].hw_id, out);
 }
 
-void msi_free(hal::IrqId irq) { g_cpu[(irq - hal::x86::kMsiFirstIrq) / hal::x86::kMsiPerCpu].msi.release(irq); }
+void msi_free(hal::IrqId irq) { g_cpu[(irq - hal::x86::g_msi_first_irq) / hal::x86::kMsiPerCpu].msi.release(irq); }
 
 const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     if (target_cpu == 0 || !g_cpu.has(target_cpu) || !entry) return "unknown CPU";
@@ -1352,7 +1357,7 @@ uint32_t g_vtd_units = 0, g_vtd_stopped = 0;
 void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
     if (g_acpi_lapic_addr != 0) {
-        r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi_lapic_addr).s(" ioapic=").x(g_ioapic_base);
+        r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi_lapic_addr).s(" ioapic=").x(g_ioapic_base).s(" ioapics=").u(g_ioapic.count()).s(" lines=").u(g_ioapic.lines());
         r.s(" iso0=").u(g_acpi.iso_gsi[0]);
         if (g_pcie_ecam_base != 0) {
             r.s(" ecam=").x(g_pcie_ecam_base).s(" buses=").u(g_pcie_ecam_start_bus).s("..").u(g_pcie_ecam_end_bus);
@@ -1758,9 +1763,7 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
     if (cur_bus == 0u) {
         uint32_t gsi = 0;
         if (hal::acpi_lookup_pci_gsi(g_acpi, cur_slot, cur_pin, &gsi)) {
-            if (gsi < (g_ioapic.active() ? hal::x86::IoApic::kLines : 16u)) {
-                return gsi;
-            }
+            if (const hal::IrqId irq = irq_of_line(gsi)) return irq;
         }
     }
     return legacy_irq;
@@ -1954,8 +1957,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         return 0;
     }
 
-    if (frame->vector >= 0x21 && frame->vector <= 0x37) {
-        const uint32_t irq = static_cast<uint32_t>(frame->vector - 0x20);
+    const bool isa = frame->vector >= hal::x86::kIsaFirstVector && frame->vector < hal::x86::kMsiFirstVector;
+    if (const uint32_t irq = isa ? static_cast<uint32_t>(frame->vector - hal::x86::kIsaFirstVector) : me.id == 0 ? g_ioapic.irq_at(frame->vector) : 0u) {
         if (g_ioapic.active()) {
             g_ioapic.mask(irq);
             g_lapic.eoi();

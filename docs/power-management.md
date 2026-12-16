@@ -181,6 +181,11 @@ What still wakes an idle machine:
 keyboard nobody used or a controller without devices had it look every 10 ms: 87 wakeups per second, now 4 (QEMU q35,
 EHCI with two UHCI companions).
 
+A USB host controller with a running schedule reads memory every frame, which can keep the package out of its deeper idle states (the effect is not measured yet). EHCI
+runs its periodic and its asynchronous schedule only while something is linked there: an open interrupt pipe or a control transfer and
+open bulk pipes. A UHCI controller without a device is stopped and put into global suspend. A connection raises its resume interrupt,
+and where that does not work the look at the ports finds it. A connected keyboard, mouse or hub still keeps a schedule running.
+
 `/proc/cpuidle` counts the wakeups of each CPU (`wake=`), `/proc/perf` the switches to each task. A remote shell that
 reads them adds wakeups of its own.
 
