@@ -52,6 +52,24 @@ uint64_t quad_bits_to_double_bits(uint64_t hi, uint64_t lo) {
     return sign | (s > 113u ? 0u : shr_rne(sig_hi, lo, s));
 }
 
+// The upper and lower 64 bits of the binary128 value equal to a double: every double has one.
+void double_bits_to_quad_bits(uint64_t d, uint64_t* hi, uint64_t* lo) {
+    const uint64_t sign = d & (uint64_t{1} << 63);
+    uint64_t exp = (d >> 52) & 0x7ffu, mant = d & ((uint64_t{1} << 52) - 1u);
+    if (exp == 0x7ff) {
+        exp = 0x7fff;
+        if (mant) mant |= uint64_t{1} << 51; // quiet NaN
+    } else if (exp) {
+        exp += 16383 - 1023;
+    } else if (mant) {
+        const unsigned up = static_cast<unsigned>(__builtin_clzll(mant)) - 11u; // subnormal doubles are normal quads
+        mant = (mant << up) & ((uint64_t{1} << 52) - 1u);
+        exp = 16383 - 1023 + 1 - up;
+    }
+    *hi = sign | (exp << 48) | (mant >> 4);
+    *lo = mant << 60;
+}
+
 } // namespace
 
 #endif
@@ -73,15 +91,30 @@ double quad_to_double(long double x) {
     return d;
 }
 
+long double double_to_quad(double d) {
+    uint64_t bits, w[2];
+    __builtin_memcpy(&bits, &d, sizeof(bits));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    double_bits_to_quad_bits(bits, &w[0], &w[1]);
+#else
+    double_bits_to_quad_bits(bits, &w[1], &w[0]);
+#endif
+    long double x;
+    __builtin_memcpy(&x, w, sizeof(x));
+    return x;
+}
+
 } // namespace
 
 extern "C" {
 
 double __trunctfdf2(long double x) { return quad_to_double(x); }
+long double __extenddftf2(double x) { return double_to_quad(x); }
 
 #if defined(__sparc__)
 // The SPARC V9 ABI passes quad operands of its _Qp_* helpers by reference.
 double _Qp_qtod(const long double* x) { return quad_to_double(*x); }
+void _Qp_dtoq(long double* to, double x) { *to = double_to_quad(x); }
 #endif
 
 }
