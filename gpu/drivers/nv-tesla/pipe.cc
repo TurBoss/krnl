@@ -78,7 +78,7 @@ struct PipeCtx {
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
     Prog* blit_vp = nullptr;  // conversion blits (blit_3d)
     Prog* blit_fp = nullptr;
-    Prog* zs_fp[3] = {};   // depth resolves: Z24S8 and Z32F packed into RGBA8, Z32F_S8X24 into RG32UI
+    Prog* zs_fp[8] = {};   // depth blits per destination (zs_fp) without and with stencil
     // Occlusion reports: 16-byte slots {sequence, count, timestamp} in CPU-visible VRAM pages
     gpu::Vec<Mem> qpages;
     gpu::Vec<uint64_t> qfree;
@@ -297,49 +297,55 @@ Prog* blit_fp(Device& d) {
     return c.blit_fp;
 }
 
-// Depth resolves (Mesa nv50_blitter_make_fp Z24S8 / ZS modes): depth from unit 0 in its zeta format, stencil from
-// unit 1 through a kSwzStencil view, packed into the colour view of the destination (zs_view)
-Prog* zs_fp(Device& d, PipeFmt f) {
-    const uint32_t k = f == PipeFmt::kZ24UnormS8Uint ? 0u : f == PipeFmt::kZ32Float ? 1u : 2u;
+// Depth blits (Mesa nv50_blitter_make_fp Z24S8 / ZS modes): depth from unit 0 in the source's zeta format, stencil
+// from unit 1 through a kSwzStencil view, packed into the colour view of the destination format f (zs_view)
+Prog* zs_fp(Device& d, PipeFmt f, bool stencil) {
+    const uint32_t k = f == PipeFmt::kZ24UnormS8Uint ? 0u : f == PipeFmt::kZ32Float ? 1u : f == PipeFmt::kZ16Unorm ? 3u : 2u;
+    const bool st = stencil && (k == 0 || k == 2);
     PipeCtx& c = ctx(d);
-    if (!c.zs_fp[k]) {
+    Prog*& p = c.zs_fp[k * 2 + st];
+    if (!p) {
         S::Module m;
         m.stage = S::Stage::kFragment;
         const uint32_t pos = m.input(S::Sem::kFragCoord, 0, S::Interp::kNoPerspective, 0x3);
         const uint32_t out = m.output(S::Sem::kColor, 0);
         m.cbuf(0, 1);
         m.sampler(0, S::TexTarget::k2D);
-        if (k != 1) m.sampler(1, S::TexTarget::k2D);
+        if (st) m.sampler(1, S::TexTarget::k2D);
         const uint32_t r = m.temp(), t = m.temp(), w = m.temp();
         m.emit(S::Op::kMad, S::rdst(r, 0x3), S::isrc(pos), S::csrc(0, 0), S::csrc(0, 0, S::swz(2, 3, 2, 3)));
         S::Inst& tz = m.emit(S::Op::kTex, S::rdst(t, 0x1), S::rsrc(r, S::swz(0, 1, 1, 1)));
         tz.unit = 0, tz.target = S::TexTarget::k2D;
-        if (k != 1) {
+        if (st) {
             S::Inst& ts = m.emit(S::Op::kTex, S::rdst(t, 0x2), S::rsrc(r, S::swz(0, 1, 1, 1)));
             ts.unit = 1, ts.target = S::TexTarget::k2D;
+        } else {
+            m.emit(S::Op::kMov, S::rdst(t, 0x2), S::msrc(m.imm_u(0, 0, 0, 0)));
         }
         if (k == 2) {
             m.emit(S::Op::kMov, S::odst(out, 0x3), S::rsrc(t));
         } else {
             const uint32_t sh = m.imm_u(0, 8, 16, 24), ff = m.imm_u(0xff, 0, 0, 0);
-            const uint32_t kf = m.imm_f(16777215.0f, 0.0f, 1.0f / 255.0f, 0.0f);
-            if (k == 0) { // unorm24 depth rounded (z * (2^24 - 1) + 0.5 rounds 1.0 up to 2^24), stencil in the top byte
-                m.emit(S::Op::kMul, S::rdst(w, 0x1), S::rsrc(t, S::swz_rep(0)), S::msrc(kf, S::swz_rep(0)));
+            const uint32_t kf = m.imm_f(16777215.0f, 65535.0f, 1.0f / 255.0f, 0.0f);
+            if (k != 1) { // unorm24 / unorm16 depth rounded to nearest (z * max + 0.5 would round 1.0 up past max)
+                m.emit(S::Op::kMul, S::rdst(w, 0x1), S::rsrc(t, S::swz_rep(0)), S::msrc(kf, S::swz_rep(k == 3 ? 1 : 0)));
                 m.emit(S::Op::kRound, S::rdst(w, 0x1), S::rsrc(w, S::swz_rep(0)));
                 m.emit(S::Op::kF2U, S::rdst(w, 0x1), S::rsrc(w, S::swz_rep(0)));
-                m.emit(S::Op::kShl, S::rdst(t, 0x2), S::rsrc(t, S::swz_rep(1)), S::msrc(sh, S::swz_rep(3)));
-                m.emit(S::Op::kOr, S::rdst(w, 0x1), S::rsrc(w, S::swz_rep(0)), S::rsrc(t, S::swz_rep(1)));
             } else {
                 m.emit(S::Op::kMov, S::rdst(w, 0x1), S::rsrc(t, S::swz_rep(0)));
+            }
+            if (k == 0) { // stencil in the top byte
+                m.emit(S::Op::kShl, S::rdst(t, 0x2), S::rsrc(t, S::swz_rep(1)), S::msrc(sh, S::swz_rep(3)));
+                m.emit(S::Op::kOr, S::rdst(w, 0x1), S::rsrc(w, S::swz_rep(0)), S::rsrc(t, S::swz_rep(1)));
             }
             m.emit(S::Op::kUShr, S::rdst(w), S::rsrc(w, S::swz_rep(0)), S::msrc(sh));
             m.emit(S::Op::kAnd, S::rdst(w), S::rsrc(w), S::msrc(ff, S::swz_rep(0)));
             m.emit(S::Op::kU2F, S::rdst(w), S::rsrc(w));
             m.emit(S::Op::kMul, S::odst(out), S::rsrc(w), S::msrc(kf, S::swz_rep(2)));
         }
-        if (!m.failed()) c.zs_fp[k] = prog_create(d, m);
+        if (!m.failed()) p = prog_create(d, m);
     }
-    return c.zs_fp[k];
+    return p;
 }
 
 uint32_t src_unit(const Prog& p, uint32_t u) {
@@ -2402,6 +2408,43 @@ bool region_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, uint32_t lo, ui
 
 bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b);
 
+// Depth blits between depth formats (Mesa nv50_blit_3d ZS modes): the source sampled as depth (and stencil through a
+// kSwzStencil view), packed by zs_fp into the colour view of the destination; nearest c0 mapping as blit_draw
+bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
+                uint8_t cmask) {
+    Device& d = dev(self);
+    P::Surface dv = dst;
+    const bool stencil = P::fmt_has_stencil(dst.fmt) && P::fmt_has_stencil(src.fmt);
+    if ((dv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone || !src.pitch || src.samples > 1 || dst.samples > 1)
+        return no(d, "depth conversion formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
+    Prog *vp = blit_vp(d), *fp = zs_fp(d, dst.fmt, stencil);
+    if (!vp || !fp) return no(d, "blit programs");
+    resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
+    resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    P::State st;
+    st.ncolor = 1, st.color[0] = dv;
+    st.blend[0].color_mask = cmask;
+    st.vp = {static_cast<float>(area.x), static_cast<float>(area.y), static_cast<float>(area.w), static_cast<float>(area.h), 0, 1};
+    st.scissor_en = true, st.scissor = area;
+    st.vs = reinterpret_cast<P::Shader*>(vp), st.fs = reinterpret_cast<P::Shader*>(fp);
+    for (uint32_t u = 0; u < (stencil ? 2u : 1u); ++u) {
+        P::TexBinding& tb = st.tex[1][u];
+        tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.width = src.width, tb.tex.height = src.height;
+        tb.tex.pitch = src.pitch;
+        if (u) tb.tex.swizzle[0] = nv::g80::kSwzStencil;
+        tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
+        tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest;
+        tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
+    }
+    st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = 16;
+    P::Draw draw;
+    draw.count = 3;
+    if (!pipe_draw(self, st, draw)) return false;
+    resolve_colour(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    return true;
+}
+
+
 // Region blits the 2D engine path cannot do (gpu-srv driver_region_blit): single depth/stencil aspects and depth
 // copies through colour views with channel masks, and clipped scaled colour blits, drawn with a scissor.
 bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
@@ -2411,7 +2454,10 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
     uint8_t cmask = 0xf;
     if (zs) {
         // scaled linear depth blits filter depth values (sw_pipe_blit_region)
-        if (dst.fmt != src.fmt || zs_view(dst.fmt) == PipeFmt::kNone ||
+        // between depth formats the depth converts and the stencil copies (both formats need stencil for it)
+        if (zs_view(dst.fmt) == PipeFmt::kNone || zs_view(src.fmt) == PipeFmt::kNone ||
+            (dst.fmt != src.fmt && (b.mask & abi::kPipeBlitStencil) &&
+             (!P::fmt_has_stencil(dst.fmt) || !P::fmt_has_stencil(src.fmt))) ||
             (b.filter == abi::PipeFilter::kLinear && !P::unscaled(b)))
             return false;
         if (dst.fmt == PipeFmt::kZ24UnormS8Uint) // depth in bytes 0-2, stencil in byte 3
@@ -2440,6 +2486,7 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
         return true;
     if (x1 - x0 > kMaxDim || y1 - y0 > kMaxDim) return false;
     const bool scaled = !P::unscaled(b);
+    if (zs && dst.fmt != src.fmt) return zs_convert(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, cmask);
     return blit_draw(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, zs || !scaled ? abi::PipeFilter::kNearest : b.filter, cmask);
 }
 
@@ -2495,7 +2542,7 @@ bool zs_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
         zs_view(dst.fmt) == PipeFmt::kNone || !ms_shape(src.samples, ms) || ms.sx > 1 || ms.sy > 1 ||
         ms_vram(d, src) == ~0ull)
         return no(d, "depth resolve formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-    Prog *vp = blit_vp(d), *fp = zs_fp(d, src.fmt);
+    Prog *vp = blit_vp(d), *fp = zs_fp(d, src.fmt, P::fmt_has_stencil(src.fmt));
     if (!vp || !fp) return no(d, "blit programs");
     if (!zms) dv.fmt = zs_view(dst.fmt), resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
     else if (!zs_serialize(d)) return false;
@@ -2506,7 +2553,7 @@ bool zs_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
     st.scissor_en = true, st.scissor = dr;
     st.vs = reinterpret_cast<P::Shader*>(vp), st.fs = reinterpret_cast<P::Shader*>(fp);
     if (zms) st.rs.flags |= abi::kPipeRsMultisample;
-    for (uint32_t u = 0; u < 2; ++u) {
+    for (uint32_t u = 0; u < (P::fmt_has_stencil(src.fmt) ? 2u : 1u); ++u) {
         P::TexBinding& tb = st.tex[1][u];
         tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.target = abi::PipeTexTarget::kRect;
         tb.tex.width = src.width, tb.tex.height = src.height, tb.tex.depth = src.depth, tb.tex.samples = src.samples;
