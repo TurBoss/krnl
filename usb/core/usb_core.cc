@@ -7,15 +7,25 @@
 namespace usb {
 namespace {
 
-inline SetupPacket make_setup(uint8_t bm, uint8_t req, uint16_t val, uint16_t idx, uint16_t len) {
-    SetupPacket s{};
-    s.bmRequestType = bm;
-    s.bRequest      = req;
-    s.wValue        = abi::cpu_to_le16(val);
-    s.wIndex        = abi::cpu_to_le16(idx);
-    s.wLength       = abi::cpu_to_le16(len);
-    return s;
-}
+struct DmaBlock {
+    uintptr_t va;
+    uint64_t  pa;
+    uint32_t  len;
+    bool      used;
+    DmaBlock* next;
+};
+DmaBlock* g_dma = nullptr;
+
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__riscv) || defined(__powerpc64__)
+constexpr uintptr_t kDmaWindow = static_cast<uintptr_t>(0x0000001008000000ULL);
+#elif defined(__mips64)
+constexpr uintptr_t kDmaWindow = static_cast<uintptr_t>(0x00000010002A0000ULL);
+#elif defined(__i386__)
+constexpr uintptr_t kDmaWindow = 0x18000000u;
+#else
+constexpr uintptr_t kDmaWindow = 0x102A0000u; // 4 MiB user window
+#endif
+constexpr uintptr_t kDmaStep = 0x2000u; // multiple of every page size
 
 void parse_config_descriptors(UsbBus* bus, const UsbDevice& dev, const uint8_t* cfg, uint16_t total_len) {
     uint16_t off = 0;
@@ -112,112 +122,500 @@ void init_hid_boot_ep(UsbHcd* hcd, const UsbDevice& dev, const UsbHidEndpoint& e
     (void)hcd->control_xfer(hcd, dev.addr, dev.speed, dev.ep0_max_pkt, set_idle, nullptr, 0u);
 }
 
-void enumerate_device(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus,
-                      uint8_t port, UsbSpeed speed, uint8_t* next_addr, uint8_t depth) {
-    if (out_bus->dev_count >= kMaxUsbDevices || *next_addr >= 127u) return;
+bool has_interface(const uint8_t* cfg, uint16_t len, uint8_t cls, uint8_t sub) {
+    for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+        if (cfg[off + 1u] == kDescInterface && cfg[off] >= 9u && cfg[off + 5u] == cls && cfg[off + 6u] == sub) return true;
+    }
+    return false;
+}
 
-    uint8_t cfg_buf[512]{};
-    uint8_t dev_desc[18]{};
-    const uint16_t init_mps = (speed == UsbSpeed::kHigh) ? 64u : 8u;
+// Finds the ECM communications interface and, through its union descriptor, the data setting with both bulk pipes.
+bool parse_ecm(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbEcmFunction* out) {
+    UsbEcmFunction f{};
+    bool in_comm = false, have_union = false, have_eth = false;
+    auto walk = [&](auto&& visit) {
+        for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+            if (!visit(cfg + off, cfg[off])) return;
+        }
+    };
+    walk([&](const uint8_t* d, uint8_t n) {
+        if (d[1] == kDescInterface && n >= 9u) {
+            if (have_union && have_eth) return false;
+            in_comm = d[5] == kClassComm && d[6] == kSubClassEcm;
+            if (in_comm) {
+                f = UsbEcmFunction{};
+                f.ctrl_iface = d[2];
+                have_union = have_eth = false;
+            }
+        } else if (in_comm && d[1] == kDescCsInterface && n >= 5u && d[2] == kCdcUnion) {
+            f.data_iface = d[4];
+            have_union = true;
+        } else if (in_comm && d[1] == kDescCsInterface && n >= 13u && d[2] == kCdcEthernet) {
+            f.mac_string = d[3];
+            f.max_segment = abi::rd_le16(d + 8);
+            have_eth = true;
+        } else if (in_comm && d[1] == kDescEndpoint && n >= 7u && (d[2] & 0x80u) && (d[3] & 3u) == 3u) {
+            f.ep_notify = d[2] & 0x0Fu;
+            f.max_pkt_notify = abi::rd_le16(d + 4) & 0x7FFu;
+            f.notify_interval = d[6];
+        }
+        return true;
+    });
+    if (!have_union || !have_eth) return false;
 
-    // 1. Read first 8 bytes of Device Descriptor at address 0 to discover bMaxPacketSize0.
-    const SetupPacket get_dev8 = make_setup(0x80u, kReqGetDescriptor, (kDescDevice << 8) | 0u, 0u, 8u);
-    if (hcd->control_xfer(hcd, 0u, speed, init_mps, get_dev8, dev_desc, 8u) < 8) return;
-    uint16_t mps0 = dev_desc[7];
-    if (mps0 != 8u && mps0 != 16u && mps0 != 32u && mps0 != 64u) mps0 = init_mps;
+    bool in_data = false;
+    uint8_t* burst = nullptr;
+    walk([&](const uint8_t* d, uint8_t n) {
+        if (d[1] == kDescInterface && n >= 9u) {
+            if (f.ep_in && f.ep_out) return false;
+            in_data = d[2] == f.data_iface && d[5] == kClassCdcData;
+            if (in_data) {
+                f.data_alt = d[3];
+                f.ep_in = f.ep_out = 0;
+            }
+            burst = nullptr;
+        } else if (in_data && d[1] == kDescEndpoint && n >= 7u) {
+            burst = nullptr;
+            if ((d[3] & 3u) != 2u) return true;
+            const bool is_in = (d[2] & 0x80u) != 0u;
+            (is_in ? f.ep_in : f.ep_out) = d[2] & 0x0Fu;
+            (is_in ? f.max_pkt_in : f.max_pkt_out) = abi::rd_le16(d + 4) & 0x7FFu;
+            burst = is_in ? &f.burst_in : &f.burst_out;
+        } else if (burst && d[1] == kDescSsCompanion && n >= 6u) {
+            *burst = d[2];
+        }
+        return true;
+    });
+    if (!f.ep_in || !f.ep_out || !f.max_pkt_in || !f.max_pkt_out) return false;
+    f.present     = true;
+    f.dev_addr    = dev.addr;
+    f.speed       = dev.speed;
+    f.ep0_max_pkt = dev.ep0_max_pkt;
+    *out = f;
+    return true;
+}
 
-    // 2. Assign unique USB address via SET_ADDRESS.
-    const uint8_t addr = (*next_addr)++;
-    const SetupPacket set_addr = make_setup(0x00u, kReqSetAddress, addr, 0u, 0u);
-    if (hcd->control_xfer(hcd, 0u, speed, mps0, set_addr, nullptr, 0u) < 0) return;
-    usb_delay(ring, 2u);
+struct Enumerator {
+    UsbHcd*      hcd;
+    abi::IoRing& ring;
+    UsbBus*      bus;
+    uint8_t      want_cls, want_sub;
+    uint8_t      next_addr = 1;
 
-    // 3. Read full 18-byte Device Descriptor at new address.
-    const SetupPacket get_dev18 = make_setup(0x80u, kReqGetDescriptor, (kDescDevice << 8) | 0u, 0u, 18u);
-    if (hcd->control_xfer(hcd, addr, speed, mps0, get_dev18, dev_desc, 18u) < 18) return;
+    int32_t ctrl(const UsbDevice& d, const SetupPacket& s, void* data, uint16_t len) {
+        return hcd->control_xfer(hcd, d.addr, d.speed, d.ep0_max_pkt, s, data, len);
+    }
+    UsbDevice* add_device(const UsbDevice& d);
+    uint8_t*   read_config(const UsbDevice& d, uint8_t index, uint16_t* len);
+    bool       device(uint8_t port, UsbSpeed speed, uint8_t depth);
+    void       hub(const UsbDevice& d, uint8_t depth);
+};
 
-    UsbDevice& d = out_bus->devs[out_bus->dev_count++];
+UsbDevice* Enumerator::add_device(const UsbDevice& d) {
+    auto* n = static_cast<UsbDevice*>(usr::realloc(hcd->devs, (bus->dev_count + 1u) * sizeof(UsbDevice)));
+    if (!n) return nullptr;
+    hcd->devs = bus->devs = n;
+    hcd->dev_count = static_cast<uint8_t>(bus->dev_count + 1u);
+    n[bus->dev_count] = d;
+    return &n[bus->dev_count++];
+}
+
+// Whole configuration descriptor `index`; the caller frees it.
+uint8_t* Enumerator::read_config(const UsbDevice& d, uint8_t index, uint16_t* len) {
+    uint8_t hdr[9]{};
+    const uint16_t value = static_cast<uint16_t>((kDescConfig << 8) | index);
+    if (ctrl(d, make_setup(0x80u, kReqGetDescriptor, value, 0u, 9u), hdr, 9u) < 9) return nullptr;
+    uint16_t total = abi::rd_le16(hdr + 2);
+    if (total > hcd->max_ctrl) total = hcd->max_ctrl;
+    if (total < 9u) return nullptr;
+    auto* cfg = static_cast<uint8_t*>(usr::malloc(total));
+    if (!cfg) return nullptr;
+    const int32_t n = ctrl(d, make_setup(0x80u, kReqGetDescriptor, value, 0u, total), cfg, total);
+    if (n < 9) {
+        usr::free(cfg);
+        return nullptr;
+    }
+    *len = static_cast<uint16_t>(n);
+    return cfg;
+}
+
+// Powers, resets and enumerates the ports of a USB 2.0 or 3.x hub.
+void Enumerator::hub(const UsbDevice& d, uint8_t depth) {
+    const bool ss = d.speed == UsbSpeed::kSuper;
+    uint8_t desc[16]{};
+    const uint16_t want = ss ? 12u : 8u;
+    if (ctrl(d, make_setup(0xA0u, kReqGetDescriptor, static_cast<uint16_t>((ss ? kDescHubSuper : kDescHub) << 8), 0u, want),
+             desc, want) < 6) return;
+    if (ss) (void)ctrl(d, make_setup(0x20u, 0x0Cu, depth, 0u, 0u), nullptr, 0u); // SET_HUB_DEPTH
+    const uint8_t ports = desc[2];
+    for (uint32_t p = 1; p <= ports; ++p) {
+        (void)ctrl(d, make_setup(0x23u, 0x03u, 8u, static_cast<uint16_t>(p), 0u), nullptr, 0u); // PORT_POWER
+    }
+    usb_sleep_ms(ring, desc[5] * 2u + 100u); // power good, then connection debounce
+    for (uint32_t p = 1; p <= ports; ++p) {
+        const uint16_t port = static_cast<uint16_t>(p);
+        uint8_t st[4]{};
+        const SetupPacket get = make_setup(0xA3u, 0x00u, 0u, port, 4u);
+        if (ctrl(d, get, st, 4u) < 4 || !(st[0] & 1u)) continue;
+        if (ctrl(d, make_setup(0x23u, 0x03u, 4u, port, 0u), nullptr, 0u) < 0) continue; // PORT_RESET
+        bool ready = false;
+        for (uint32_t t = 0; t < 50u && !ready; ++t) {
+            usb_sleep_ms(ring, 10u);
+            if (ctrl(d, get, st, 4u) < 4) break;
+            ready = (st[0] & 0x13u) == 0x03u; // connected, enabled, reset finished
+        }
+        (void)ctrl(d, make_setup(0x23u, 0x01u, 20u, port, 0u), nullptr, 0u); // C_PORT_RESET
+        (void)ctrl(d, make_setup(0x23u, 0x01u, 16u, port, 0u), nullptr, 0u); // C_PORT_CONNECTION
+        if (!ready) continue;
+        const uint16_t bits = abi::rd_le16(st);
+        const UsbSpeed speed = ss ? UsbSpeed::kSuper
+                             : (bits & 0x0200u) ? UsbSpeed::kLow : (bits & 0x0400u) ? UsbSpeed::kHigh : UsbSpeed::kFull;
+        usb_sleep_ms(ring, 10u);
+        if (hcd->hub_child_attach && !hcd->hub_child_attach(hcd, d.addr, static_cast<uint8_t>(p), ports, speed)) continue;
+        (void)device(static_cast<uint8_t>(p), speed, static_cast<uint8_t>(depth + 1u));
+    }
+}
+
+bool Enumerator::device(uint8_t port, UsbSpeed speed, uint8_t depth) {
+    if (next_addr >= 127u) return false;
+    uint8_t desc[18]{};
+    UsbDevice d{};
     d.active      = true;
     d.port        = port;
-    d.addr        = addr;
     d.speed       = speed;
-    d.ep0_max_pkt = mps0;
-    d.dev_class   = dev_desc[4];
-    d.vendor      = abi::rd_le16(dev_desc + 8);
-    d.product     = abi::rd_le16(dev_desc + 10);
+    d.ep0_max_pkt = speed == UsbSpeed::kSuper ? 512u : speed == UsbSpeed::kHigh ? 64u : 8u;
 
-    // 4. Read 9-byte Configuration Descriptor header, then full configuration descriptor.
-    const SetupPacket get_cfg9 = make_setup(0x80u, kReqGetDescriptor, (kDescConfig << 8) | 0u, 0u, 9u);
-    if (hcd->control_xfer(hcd, addr, speed, mps0, get_cfg9, cfg_buf, 9u) < 9) return;
-    uint16_t total_len = abi::rd_le16(cfg_buf + 2);
-    if (total_len > sizeof(cfg_buf)) total_len = sizeof(cfg_buf);
-    const uint8_t cfg_val = cfg_buf[5] ? cfg_buf[5] : 1u;
-    d.config_val = cfg_val;
+    // 1. The first 8 bytes of the device descriptor at address 0 hold bMaxPacketSize0.
+    const uint16_t dev_value = kDescDevice << 8;
+    if (ctrl(d, make_setup(0x80u, kReqGetDescriptor, dev_value, 0u, 8u), desc, 8u) < 8) return false;
+    const uint8_t mps0 = desc[7];
+    if (speed != UsbSpeed::kSuper && (mps0 == 8u || mps0 == 16u || mps0 == 32u || mps0 == 64u)) d.ep0_max_pkt = mps0;
 
-    const SetupPacket get_cfg_full = make_setup(0x80u, kReqGetDescriptor, (kDescConfig << 8) | 0u, 0u, total_len);
-    if (hcd->control_xfer(hcd, addr, speed, mps0, get_cfg_full, cfg_buf, total_len) < 9) return;
+    // 2. Unique address, then the full descriptor.
+    const uint8_t addr = next_addr++;
+    if (ctrl(d, make_setup(0x00u, kReqSetAddress, addr, 0u, 0u), nullptr, 0u) < 0) return false;
+    d.addr = addr;
+    usb_sleep_ms(ring, 2u);
+    if (ctrl(d, make_setup(0x80u, kReqGetDescriptor, dev_value, 0u, 18u), desc, 18u) < 18) return false;
+    d.dev_class = desc[4];
+    d.vendor    = abi::rd_le16(desc + 8);
+    d.product   = abi::rd_le16(desc + 10);
 
-    // 5. Select configuration via SET_CONFIGURATION.
-    const SetupPacket set_cfg = make_setup(0x00u, kReqSetConfig, cfg_val, 0u, 0u);
-    if (hcd->control_xfer(hcd, addr, speed, mps0, set_cfg, nullptr, 0u) < 0) return;
-
-    const bool had_kbd = out_bus->kbd.present, had_mouse = out_bus->mouse.present;
-    parse_config_descriptors(out_bus, d, cfg_buf, total_len);
-    if (!had_kbd && out_bus->kbd.present) init_hid_boot_ep(hcd, d, out_bus->kbd);
-    if (!had_mouse && out_bus->mouse.present) init_hid_boot_ep(hcd, d, out_bus->mouse);
-
-    // 6. USB Hub (class 0x09): power & enumerate downstream ports (depth-limited to 2).
-    if (d.dev_class == 0x09u && depth < 2u) {
-        uint8_t hub_desc[8]{};
-        const SetupPacket get_hub = make_setup(0xA0u, kReqGetDescriptor, 0x2900u, 0u, 8u);
-        if (hcd->control_xfer(hcd, addr, speed, mps0, get_hub, hub_desc, 8u) >= 3) {
-            const uint8_t n_ports = (hub_desc[2] <= 8u) ? hub_desc[2] : 8u;
-            for (uint8_t hp = 1u; hp <= n_ports; ++hp) {
-                const SetupPacket pwr = make_setup(0x23u, 0x03u, 8u, hp, 0u); // SET_FEATURE(PORT_POWER)
-                (void)hcd->control_xfer(hcd, addr, speed, mps0, pwr, nullptr, 0u);
-            }
-            usb_delay(ring, 4u);
-            for (uint8_t hp = 1u; hp <= n_ports && out_bus->dev_count < kMaxUsbDevices; ++hp) {
-                uint8_t pst[4]{};
-                const SetupPacket get_st = make_setup(0xA3u, 0x00u, 0u, hp, 4u); // GET_PORT_STATUS
-                if (hcd->control_xfer(hcd, addr, speed, mps0, get_st, pst, 4u) < 4) continue;
-                if ((abi::rd_le16(pst) & 1u) == 0u) continue; // Not connected
-
-                const SetupPacket rst = make_setup(0x23u, 0x03u, 4u, hp, 0u); // SET_FEATURE(PORT_RESET)
-                if (hcd->control_xfer(hcd, addr, speed, mps0, rst, nullptr, 0u) < 0) continue;
-                usb_delay(ring, 4u);
-
-                const SetupPacket clr_rst = make_setup(0x23u, 0x01u, 20u, hp, 0u); // CLEAR_FEATURE(C_PORT_RESET)
-                (void)hcd->control_xfer(hcd, addr, speed, mps0, clr_rst, nullptr, 0u);
-                if (hcd->control_xfer(hcd, addr, speed, mps0, get_st, pst, 4u) < 4) continue;
-                const uint16_t st16 = abi::rd_le16(pst);
-                if ((st16 & 3u) != 3u) continue; // Connected + Enabled
-                const UsbSpeed child_spd = ((st16 & 0x0200u) != 0u) ? UsbSpeed::kLow
-                                         : (((st16 & 0x0400u) != 0u) ? UsbSpeed::kHigh : UsbSpeed::kFull);
-                if (hcd->hub_child_attach && !hcd->hub_child_attach(hcd, addr, hp, n_ports, child_spd)) {
-                    continue;
-                }
-                enumerate_device(hcd, ring, out_bus, hp, child_spd, next_addr, static_cast<uint8_t>(depth + 1u));
-            }
+    // 3. Configuration with the wanted interface, else the first one.
+    uint16_t len = 0;
+    uint8_t* cfg = nullptr;
+    const uint8_t configs = desc[17];
+    for (uint8_t i = 0; want_cls && i < configs; ++i) {
+        uint8_t* c = read_config(d, i, &len);
+        if (c && has_interface(c, len, want_cls, want_sub)) {
+            cfg = c;
+            break;
         }
+        usr::free(c);
     }
+    if (!cfg) cfg = read_config(d, 0u, &len);
+    if (!cfg) return false;
+    d.config_val = cfg[5];
+    const bool ok = ctrl(d, make_setup(0x00u, kReqSetConfig, d.config_val, 0u, 0u), nullptr, 0u) >= 0 && add_device(d);
+    if (ok) {
+        const bool had_kbd = bus->kbd.present, had_mouse = bus->mouse.present;
+        parse_config_descriptors(bus, d, cfg, len);
+        if (!bus->ecm.present) (void)parse_ecm(d, cfg, len, &bus->ecm);
+        if (!had_kbd && bus->kbd.present) init_hid_boot_ep(hcd, d, bus->kbd);
+        if (!had_mouse && bus->mouse.present) init_hid_boot_ep(hcd, d, bus->mouse);
+    }
+    usr::free(cfg);
+    if (ok && d.dev_class == kClassHub && depth < 5u) hub(d, depth);
+    return ok;
+}
+
+// Waits until no root port has changed its connection state for 100 ms.
+void settle_ports(UsbHcd* hcd, abi::IoRing& ring) {
+    if (!hcd->port_connected) return;
+    uint32_t stable = 0;
+    uint64_t last = 0;
+    for (uint32_t t = 0; t < 50u && stable < 5u; ++t) {
+        usb_sleep_ms(ring, 20u);
+        const uint64_t now = usb_connected_ports(hcd);
+        stable = now == last ? stable + 1u : 0u;
+        last = now;
+    }
+}
+
+void write_row(char row[8], const abi::PciDevInfo& p) {
+    constexpr char kHex[] = "0123456789abcdef";
+    row[0] = kHex[p.bus >> 4];
+    row[1] = kHex[p.bus & 15u];
+    row[2] = ':';
+    row[3] = kHex[p.slot >> 4];
+    row[4] = kHex[p.slot & 15u];
+    row[5] = '.';
+    row[6] = static_cast<char>('0' + p.func);
+    row[7] = '\0';
+}
+
+constexpr char kProbing[] = "usb-probe";
+
+// True while another USB service has the controller claimed only for probing.
+bool being_probed(abi::IoRing& ring, const char row[8]) {
+    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
+    if (fd < 0) return false;
+    constexpr size_t kCap = 16384u;
+    auto* buf = static_cast<char*>(usr::malloc(kCap));
+    const int32_t n = buf ? usr::p9_read(ring, fd, buf, kCap - 1u) : 0;
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 202));
+    bool found = false;
+    for (int32_t i = 0; i < n && !found;) {
+        int32_t e = i;
+        while (e < n && buf[e] != '\n') ++e;
+        bool match = e - i > 7;
+        for (int32_t k = 0; match && k < 7; ++k) match = buf[i + k] == row[k];
+        if (match) found = usr::pci_driver_is(buf + i, static_cast<size_t>(e - i), kProbing);
+        i = e + 1;
+    }
+    usr::free(buf);
+    return found;
+}
+
+UsbPipe* find_pipe(UsbHcd* hcd, uint8_t addr, uint8_t ep, bool is_in) {
+    for (UsbPipe* p = hcd->pipes; p; p = p->next) {
+        if (p->dev_addr == addr && p->ep_num == ep && p->is_in == is_in) return p;
+    }
+    return nullptr;
+}
+
+// Single-buffer pipe behind the synchronous calls, opened on first use.
+UsbPipe* sync_pipe(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep, bool is_in, bool is_intr, uint16_t max_pkt,
+                   uint32_t buf_size) {
+    if (UsbPipe* p = find_pipe(hcd, addr, ep, is_in)) return p;
+    auto* p = static_cast<UsbPipe*>(usr::malloc(sizeof(UsbPipe)));
+    if (!p) return nullptr;
+    *p = UsbPipe{};
+    p->on_heap  = true;
+    p->dev_addr = addr;
+    p->ep_num   = ep;
+    p->speed    = speed;
+    p->is_in    = is_in;
+    p->is_intr  = is_intr;
+    p->max_pkt  = max_pkt;
+    for (const UsbDevice* d = hcd->devs; d && d < hcd->devs + hcd->dev_count; ++d) {
+        if (d->addr == addr) p->ep0_max_pkt = d->ep0_max_pkt;
+    }
+    p->slots = 2;
+    p->bufs = 1;
+    p->buf_size = buf_size;
+    if (usb_pipe_open(hcd, p)) return p;
+    usr::free(p);
+    return nullptr;
 }
 
 } // namespace
 
-bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus) {
+uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit) {
+    usr::init_heap(&ring);
+    len = (len + static_cast<uint32_t>(kDmaStep) - 1u) & ~(static_cast<uint32_t>(kDmaStep) - 1u);
+    for (DmaBlock* b = g_dma; b; b = b->next) {
+        if (b->used || b->len < len || b->pa + b->len > limit) continue;
+        __builtin_memset(reinterpret_cast<void*>(b->va), 0, b->len);
+        b->used = true;
+        *pa = b->pa;
+        return b->va;
+    }
+    auto* b = static_cast<DmaBlock*>(usr::malloc(sizeof(DmaBlock)));
+    if (!b) return 0;
+    static uintptr_t next_va = kDmaWindow;
+    uint64_t got = 0;
+    for (;;) {
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, next_va, len, 0, 203);
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&got);
+        const int32_t rc = usr::ring_call(ring, sqe);
+        if (rc == abi::kErrOk) break;
+        if (rc != abi::kErrExists) {
+            usr::free(b);
+            return 0;
+        }
+        next_va += kDmaStep;
+    }
+    *b = DmaBlock{next_va, got, len, got + len <= limit, g_dma};
+    g_dma = b;
+    next_va += len;
+    if (!b->used) return 0; // out of the controller's reach; kept for one without the limit
+    *pa = got;
+    return b->va;
+}
+
+void usb_dma_free(uintptr_t va) {
+    for (DmaBlock* b = g_dma; b; b = b->next) {
+        if (va && b->va == va) b->used = false;
+    }
+}
+
+bool usb_pipe_open(UsbHcd* hcd, UsbPipe* p) {
+    if (!hcd->pipe_open || !p->slots || (p->slots & (p->slots - 1u)) || !p->bufs || !p->buf_size) return false;
+    p->tail = p->done = p->head = 0;
+    p->xfer = static_cast<UsbXfer*>(usr::malloc(p->slots * sizeof(UsbXfer)));
+    p->buf_va = usb_dma_alloc(*hcd->ring, p->bufs * p->buf_size, &p->buf_pa, hcd->dma_limit);
+    if (!p->xfer || !p->buf_va || !hcd->pipe_open(hcd, p)) {
+        usr::free(p->xfer);
+        usb_dma_free(p->buf_va);
+        p->xfer = nullptr;
+        p->buf_va = 0;
+        return false;
+    }
+    p->next = hcd->pipes;
+    hcd->pipes = p;
+    return true;
+}
+
+bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len) {
+    if (p->tail - p->head >= p->slots || (buf != kNoBuf && (buf >= p->bufs || len > p->buf_size))) return false;
+    p->slot(p->tail) = UsbXfer{buf, buf == kNoBuf ? 0u : len, 0u, XferState::kPending};
+    hcd->pipe_queue(hcd, p, p->tail++);
+    return true;
+}
+
+bool usb_pipe_next(UsbHcd* hcd, UsbPipe* p, UsbXfer* out) {
+    if (p->head == p->done) hcd->pipe_poll(hcd, p);
+    if (p->head == p->done) return false;
+    *out = p->slot(p->head++);
+    return true;
+}
+
+bool usb_pipe_recover(UsbHcd* hcd, UsbPipe* p) {
+    if (!hcd->pipe_reset(hcd, p)) return false;
+    p->tail = p->done = p->head = 0;
+    const uint16_t ep = static_cast<uint16_t>(p->ep_num | (p->is_in ? 0x80u : 0u));
+    return hcd->control_xfer(hcd, p->dev_addr, p->speed, p->ep0_max_pkt,
+                             make_setup(0x02u, kReqClearFeature, 0u, ep, 0u), nullptr, 0u) >= 0;
+}
+
+int32_t usb_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
+                      uint16_t max_pkt, uint8_t* /*toggle*/, void* buf, uint32_t len) {
+    if (len && !buf) return -1;
+    UsbPipe* p = sync_pipe(hcd, addr, speed, ep_num, is_in, false, max_pkt, 4096u);
+    if (!p) return -1;
+    auto* bytes = static_cast<uint8_t*>(buf);
+    uint32_t done = 0;
+    while (done < len) {
+        const uint32_t chunk = len - done < p->buf_size ? len - done : p->buf_size;
+        if (!is_in) __builtin_memcpy(p->data(0), bytes + done, chunk);
+        UsbXfer x{};
+        bool got = usb_pipe_submit(hcd, p, 0, chunk) && usb_pipe_next(hcd, p, &x);
+        // Yield while a fast device answers, then sleep; a drive may take seconds to spin up.
+        for (uint32_t t = 0; !got && t < 4096u + 500u; ++t) {
+            if (t < 4096u) usb_delay(*hcd->ring, 1u); else usb_sleep_ms(*hcd->ring, 10u);
+            got = usb_pipe_next(hcd, p, &x);
+        }
+        if (!got || x.state != XferState::kDone) {
+            (void)usb_pipe_recover(hcd, p);
+            return -1;
+        }
+        if (is_in) __builtin_memcpy(bytes + done, p->data(0), x.len);
+        done += x.len;
+        if (x.len < chunk) break;
+    }
+    return static_cast<int32_t>(done);
+}
+
+int32_t usb_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
+                    uint16_t max_pkt, uint8_t* /*toggle*/, void* buf, uint16_t len) {
+    if (!buf || !max_pkt || max_pkt > 1024u) return -1;
+    UsbPipe* p = sync_pipe(hcd, addr, speed, ep_num, true, true, max_pkt, 1024u);
+    if (!p) return -1;
+    if (p->tail == p->head) (void)usb_pipe_submit(hcd, p, 0, max_pkt);
+    UsbXfer x{};
+    if (!usb_pipe_next(hcd, p, &x)) return 0;
+    if (x.state != XferState::kDone) {
+        (void)usb_pipe_recover(hcd, p);
+        return -1;
+    }
+    const uint32_t n = x.len < len ? x.len : len;
+    __builtin_memcpy(buf, p->data(0), n);
+    (void)usb_pipe_submit(hcd, p, 0, max_pkt);
+    return static_cast<int32_t>(n);
+}
+
+bool claim_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid, char row[8]) {
+    usr::init_heap(&ring);
+    write_row(row, pinfo);
+    if (!pid) return true;
+    for (uint32_t t = 0; t < 500u; ++t) {
+        if (usr::pci_bind(ring, row, kProbing, pid) >= 0) return true;
+        if (!being_probed(ring, row)) break;
+        usb_sleep_ms(ring, 20u);
+    }
+    // The last holder may have let go between the two checks.
+    return usr::pci_bind(ring, row, kProbing, pid) >= 0;
+}
+
+void unclaim_controller(abi::IoRing& ring, const char row[8]) {
+    char cmd[16] = "unbind ";
+    for (size_t i = 0; i < 7u; ++i) cmd[7 + i] = row[i];
+    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenWrite);
+    if (fd < 0) return;
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(cmd), 14u, 0, 204));
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 205));
+}
+
+UsbHcd* open_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid) {
+    char row[8];
+    if (!claim_controller(ring, pinfo, pid, row)) return nullptr;
+    UsbHcd* hcd = pinfo.prog_if == kProgIfXhci ? probe_xhci_pci(ring, pinfo)
+                : pinfo.prog_if == kProgIfEhci ? probe_ehci_pci(ring, pinfo)
+                : pinfo.prog_if == kProgIfOhci ? probe_ohci_pci(ring, pinfo)
+                : pinfo.prog_if == kProgIfUhci ? probe_uhci_pci(ring, pinfo) : nullptr;
+    if (!hcd) {
+        if (pid) unclaim_controller(ring, row);
+        return nullptr;
+    }
+    for (size_t i = 0; i < sizeof(row); ++i) hcd->row[i] = row[i];
+    hcd->claim_pid = pid;
+    return hcd;
+}
+
+void keep_controller(UsbHcd* hcd, const char* owner) {
+    if (hcd->claim_pid) (void)usr::pci_bind(*hcd->ring, hcd->row, owner, hcd->claim_pid);
+}
+
+void close_controller(UsbHcd* hcd) {
+    if (!hcd) return;
+    abi::IoRing& ring = *hcd->ring;
+    UsbPipe* pipes = hcd->pipes;
+    UsbDevice* devs = hcd->devs;
+    const uint32_t pid = hcd->claim_pid;
+    char row[8];
+    for (size_t i = 0; i < sizeof(row); ++i) row[i] = hcd->row[i];
+    hcd->stop(hcd);
+    for (UsbPipe* p = pipes; p;) {
+        UsbPipe* next = p->next;
+        usb_dma_free(p->buf_va);
+        usb_dma_free(p->hc_va);
+        usr::free(p->xfer);
+        if (p->on_heap) usr::free(p); else *p = UsbPipe{};
+        p = next;
+    }
+    usr::free(devs);
+    if (pid) unclaim_controller(ring, row);
+}
+
+bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus, uint8_t want_cls, uint8_t want_sub) {
     if (!hcd || !out_bus || !hcd->port_reset || !hcd->control_xfer) return false;
     *out_bus = UsbBus{};
     out_bus->hcd = hcd;
 
-    uint8_t next_addr = 1u;
-    for (uint8_t p = 0; p < hcd->num_ports && out_bus->dev_count < kMaxUsbDevices; ++p) {
-        UsbSpeed speed = UsbSpeed::kFull;
-        if (!hcd->port_reset(hcd, p, &speed)) continue;
-        usb_delay(ring, 4u);
-        enumerate_device(hcd, ring, out_bus, p, speed, &next_addr, 0u);
+    settle_ports(hcd, ring);
+    Enumerator e{hcd, ring, out_bus, want_cls, want_sub};
+    for (uint32_t p = 0; p < hcd->num_ports; ++p) {
+        for (uint32_t tries = 0; tries < 3u; ++tries) {
+            UsbSpeed speed = UsbSpeed::kFull;
+            if (!hcd->port_reset(hcd, static_cast<uint8_t>(p), &speed)) {
+                if (hcd->port_connected && hcd->port_connected(hcd, static_cast<uint8_t>(p))) continue;
+                break;
+            }
+            usb_sleep_ms(ring, 10u); // reset recovery
+            if (e.device(static_cast<uint8_t>(p), speed, 0u)) break;
+        }
     }
-
     return out_bus->dev_count > 0u;
 }
 

@@ -33,7 +33,7 @@ bool match_cls(const char* ln, size_t ll, const char* tag) {
 
 } // namespace
 
-size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
+size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards, uint32_t pid) {
     if (!out || max_cards == 0) return 0;
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (pfd < 0) return 0;
@@ -66,7 +66,7 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
             q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
             if (usr::ring_call(ring, q) == 0 && pinfo.present) {
                 SndDev* d = (pass == 0) ? probe_hda_pci(ring, pinfo)
-                          : ((pass == 1) ? probe_ac97_pci(ring, pinfo) : probe_usb_audio_pci(ring, pinfo));
+                          : ((pass == 1) ? probe_ac97_pci(ring, pinfo) : probe_usb_audio_pci(ring, pinfo, pid));
                 if (d) {
                     bool dup = false;
                     for (size_t i = 0; i < found; ++i) {

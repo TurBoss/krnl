@@ -129,6 +129,8 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+// `pinfo` is a USB host controller, claimed for process `pid` (0 = already owned).
+NicDev* probe_usb_ecm_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid);
 
 // Bus-agnostic NIC discovery (BootInfo MMIO + /dev/pci driver table).
 NicDev* probe_nic(abi::IoRing& ring, uint32_t pid = 0);

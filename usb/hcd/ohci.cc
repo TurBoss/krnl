@@ -101,16 +101,6 @@ struct OhciDev {
     uint32_t     dma_pa = 0;
 };
 
-OhciDev g_ohci{};
-
-inline uintptr_t ohci_dma_va() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x00000010001D0000ULL;
-#else
-    return 0x101D0000U;
-#endif
-}
-
 inline uint32_t r32(uintptr_t base, uintptr_t off) {
     return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(base + off));
 }
@@ -122,6 +112,11 @@ inline void w32(uintptr_t base, uintptr_t off, uint32_t v) {
 inline uint32_t dma_off(const OhciDev* d, const void* ptr) {
     return d->dma_pa + static_cast<uint32_t>(
         reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(d->dma));
+}
+
+bool ohci_port_connected(UsbHcd* hcd, uint8_t port) {
+    const auto* d = reinterpret_cast<const OhciDev*>(hcd);
+    return port < hcd->num_ports && (r32(d->mmio, kOhciRhPortStatus + static_cast<uintptr_t>(port) * 4u) & 1u) != 0u;
 }
 
 bool ohci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
@@ -436,30 +431,45 @@ int32_t ohci_isoc_out(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
     return static_cast<int32_t>(len);
 }
 
+void ohci_stop(UsbHcd* hcd) {
+    auto* d = reinterpret_cast<OhciDev*>(hcd);
+    w32(d->mmio, kOhciControl, 0u); // UsbReset: no list processing
+    w32(d->mmio, kOhciCmdStatus, kOhciCmdHcr);
+    usb_sleep_ms(*hcd->ring, 10u);
+    usb_dma_free(reinterpret_cast<uintptr_t>(d->dma));
+    usr::free(d);
+}
+
 } // namespace
 
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.prog_if != kProgIfOhci) return nullptr;
 
-    OhciDev& d = g_ohci;
+    usr::init_heap(&ring);
+    auto* dev = static_cast<OhciDev*>(usr::malloc(sizeof(OhciDev)));
+    if (!dev) return nullptr;
+    OhciDev& d = *dev;
     d = OhciDev{};
+    d.base.ring = &ring;
     d.mmio = abi::pci_bar_va(pinfo, 0);
 
     // Check OHCI revision (low byte should be 0x10)
     const uint32_t rev = r32(d.mmio, kOhciRevision);
-    if ((rev & 0xFFu) != 0x10u) return nullptr;
+    if ((rev & 0xFFu) != 0x10u) {
+        usr::free(&d);
+        return nullptr;
+    }
 
     // Allocate 4 KiB contiguous <4 GiB DMA page for HCCA + EDs + TDs + buffers
     uint64_t pa = 0;
-    const uintptr_t va = ohci_dma_va();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096u, 0, 210);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0 || pa + 4096u > 0xFFFFFFFFULL) return nullptr;
+    const uintptr_t va = usb_dma_alloc(ring, 4096u, &pa, d.base.dma_limit);
+    if (!va) {
+        usr::free(&d);
+        return nullptr;
+    }
 
     d.dma    = reinterpret_cast<OhciDmaPage*>(va);
     d.dma_pa = static_cast<uint32_t>(pa);
-    auto* raw = reinterpret_cast<uint8_t*>(va);
-    for (size_t i = 0; i < 4096u; ++i) raw[i] = 0u;
 
     // Request ownership from SMM if IR bit is set
     if ((r32(d.mmio, kOhciControl) & kOhciCtrlIr) != 0u) {
@@ -499,10 +509,12 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     d.base.name         = "ohci-usb";
     d.base.num_ports    = (ndp > 0u && ndp <= 15u) ? ndp : 2u;
+    d.base.port_connected = ohci_port_connected;
     d.base.port_reset   = ohci_port_reset;
     d.base.control_xfer = ohci_control_xfer;
     d.base.intr_in      = ohci_intr_in;
     d.base.isoc_out     = ohci_isoc_out;
+    d.base.stop         = ohci_stop;
     d.base.bulk_xfer    = ohci_bulk_xfer;
     return &d.base;
 }

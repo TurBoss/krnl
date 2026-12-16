@@ -63,15 +63,71 @@ uint16_t parse_hex_n(const char* s, int digs) {
     return v;
 }
 
+// "net=usb" on the kernel command line selects a USB adapter over the PCI NICs.
+bool prefer_usb(abi::IoRing& ring) {
+    const int32_t fd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
+    if (fd < 0) return false;
+    char buf[256]{};
+    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 110));
+    constexpr char kOpt[] = "net=usb";
+    for (int32_t i = 0; i < n; ++i) {
+        if (i && buf[i - 1] != ' ') continue;
+        size_t k = 0;
+        while (k < sizeof(kOpt) - 1 && buf[i + static_cast<int32_t>(k)] == kOpt[k]) ++k;
+        const char end = buf[i + static_cast<int32_t>(k)];
+        if (k == sizeof(kOpt) - 1 && (end == '\0' || end == ' ' || end == '\n')) return true;
+    }
+    return false;
+}
+
+bool has_class(const char* ln, size_t ll, const char* cls) {
+    for (size_t k = 17; k + 9 <= ll; ++k) {
+        size_t j = 0;
+        while (j < 9 && ln[k + j] == cls[j]) ++j;
+        if (j == 9) return true;
+    }
+    return false;
+}
+
+bool map_row(abi::IoRing& ring, const char* ln, abi::PciDevInfo* pinfo) {
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(pinfo), sizeof(*pinfo), 3, 109);
+    q.aux[0] = abi::pci_encode_bdf(static_cast<uint8_t>(parse_hex_n(ln, 2)), static_cast<uint8_t>(parse_hex_n(ln + 3, 2)),
+                                   static_cast<uint8_t>(ln[6] - '0'));
+    return usr::ring_call(ring, q) == 0 && pinfo->present;
+}
+
+NicDev* probe_row(abi::IoRing& ring, const char* ln, size_t ll, bool usb, uint32_t pid) {
+    if (usb) {
+        abi::PciDevInfo pinfo{};
+        return has_class(ln, ll, "cls=0c:03") && map_row(ring, ln, &pinfo) ? probe_usb_ecm_pci(ring, pinfo, pid) : nullptr;
+    }
+    const uint16_t vend = parse_hex_n(ln + 8, 4);
+    const uint16_t did  = parse_hex_n(ln + 13, 4);
+    for (const auto& drv : kPciNicDrivers) {
+        if (drv.vendor != vend || drv.device != did) continue;
+        abi::PciDevInfo pinfo{};
+        if (!map_row(ring, ln, &pinfo) || (pinfo.owner_pid && pinfo.owner_pid != pid)) continue;
+        NicDev* d = drv.probe(ring, pinfo);
+        if (!d) continue;
+        if (pid && drv.probe == probe_e1000_pci && usr::pci_bind(ring, ln, "net-srv", pid) < 0) continue;
+        return d;
+    }
+    return nullptr;
+}
+
 } // namespace
 
 NicDev* probe_nic(abi::IoRing& ring, uint32_t pid) {
     // 0. Prefer a standalone isolated Ethernet driver server (/dev/ether0/{addr,data}) if present.
     if (NicDev* d = probe_ether_ipc(ring)) return d;
 
+    const bool usb_first = prefer_usb(ring);
+
     // 1. Check platform-mapped MMIO/BootInfo NIC (riscv64/aarch64 virtio-mmio, ppc PCI-MMIO).
     abi::BlkDevInfo net{};
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
+    if (!usb_first &&
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
                                            reinterpret_cast<uintptr_t>(&net),
                                            sizeof(net), 2, 100)) == 0 &&
         net.present != 0) {
@@ -100,34 +156,15 @@ NicDev* probe_nic(abi::IoRing& ring, uint32_t pid) {
     if (pn <= 0) return nullptr;
     pbuf[pn] = '\0';
 
-    const char* p = pbuf;
-    while (*p != '\0') {
-        const char* ln = p;
-        while (*p != '\0' && *p != '\n') ++p;
-        const size_t ll = static_cast<size_t>(p - ln);
-        if (*p == '\n') ++p;
-        if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
-        const uint16_t vend = parse_hex_n(ln + 8, 4);
-        const uint16_t did  = parse_hex_n(ln + 13, 4);
-        for (const auto& drv : kPciNicDrivers) {
-            if (drv.vendor == vend && drv.device == did) {
-                const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
-                const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
-                const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
-                abi::PciDevInfo pinfo{};
-                abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                           reinterpret_cast<uintptr_t>(&pinfo),
-                                           sizeof(pinfo), 3, 109);
-                q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
-                if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                    if (pinfo.owner_pid && pinfo.owner_pid != pid) continue;
-                    if (NicDev* d = drv.probe(ring, pinfo)) {
-                        if (pid && drv.probe == probe_e1000_pci &&
-                            usr::pci_bind(ring, ln, "net-srv", pid) < 0) continue;
-                        return d;
-                    }
-                }
-            }
+    // 3. USB adapters, behind any host controller that no other service uses.
+    for (uint32_t pass = 0; pass < 2u; ++pass) {
+        for (const char* p = pbuf; *p != '\0';) {
+            const char* ln = p;
+            while (*p != '\0' && *p != '\n') ++p;
+            const size_t ll = static_cast<size_t>(p - ln);
+            if (*p == '\n') ++p;
+            if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
+            if (NicDev* d = probe_row(ring, ln, ll, (pass == 0u) == usb_first, pid)) return d;
         }
     }
     return nullptr;

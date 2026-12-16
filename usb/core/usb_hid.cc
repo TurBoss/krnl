@@ -14,6 +14,10 @@ struct UsbHidDev {
     uint8_t     prev_mods = 0;
     uint8_t     prev_btns = 0;
     hid::HidDev* ps2_fb = nullptr;
+    abi::PciDevInfo pci{};
+    uint32_t    pid = 0;
+    uint64_t    ports = 0;  // root ports connected when the bus was enumerated
+    uint32_t    errors = 0; // consecutive polls with a failed report transfer
 };
 
 UsbHidDev g_usb_hid{};
@@ -89,14 +93,44 @@ uint8_t usb_hid_to_ascii(uint8_t usage, bool shift) {
     }
 }
 
+bool start(UsbHidDev* d, abi::IoRing& ring) {
+    d->bus = UsbBus{};
+    d->errors = 0;
+    UsbHcd* hcd = open_controller(ring, d->pci, d->pid);
+    if (!hcd) return false;
+    (void)enumerate_bus(hcd, ring, &d->bus);
+    d->bus.hcd = hcd;
+    d->ports = usb_connected_ports(hcd);
+    return d->bus.kbd.present || d->bus.mouse.present;
+}
+
+// Starts over when a device was plugged in, or when one stopped answering because it was removed or its port was
+// handed to another controller.
+void check_bus(UsbHidDev* d, abi::IoRing& ring) {
+    UsbHcd* hcd = d->bus.hcd;
+    if (!hcd) {
+        if (++d->errors >= 500u) (void)start(d, ring);
+    } else {
+        const uint64_t now = usb_connected_ports(hcd);
+        const bool added = (now & ~d->ports) != 0u;
+        d->ports &= now;
+        if (!added && d->errors < 4u) return;
+        close_controller(hcd);
+        (void)start(d, ring);
+    }
+    if (d->bus.hcd) keep_controller(d->bus.hcd, "hid-srv");
+}
+
 void usb_hid_poll_hw(hid::HidDev* self, abi::IoRing& ring, const hid::EventSink& sink) {
     auto* d = reinterpret_cast<UsbHidDev*>(self);
     // Always poll PS/2 i8042 alongside USB HID so both PS/2 and USB keyboards/mice work.
     if (d->ps2_fb && d->ps2_fb->poll_hw) {
         d->ps2_fb->poll_hw(d->ps2_fb, ring, sink);
     }
+    check_bus(d, ring);
     UsbHcd* hcd = d->bus.hcd;
     if (!hcd || !hcd->intr_in) return;
+    bool failed = false;
 
     // 1. Poll USB Boot Keyboard (8-byte report: [mods, reserved, key0..key5])
     if (d->bus.kbd.present) {
@@ -104,6 +138,7 @@ void usb_hid_poll_hw(hid::HidDev* self, abi::IoRing& ring, const hid::EventSink&
         const int32_t n = hcd->intr_in(hcd, d->bus.kbd.dev_addr, d->bus.kbd.speed,
                                        d->bus.kbd.ep_num, d->bus.kbd.max_pkt,
                                        &d->bus.kbd.toggle, rep, 8u);
+        failed |= n < 0;
         if (n >= 8) {
             const uint8_t mods = rep[0];
             const bool shift = (mods & 0x22u) != 0u;
@@ -175,6 +210,7 @@ void usb_hid_poll_hw(hid::HidDev* self, abi::IoRing& ring, const hid::EventSink&
         const int32_t n = hcd->intr_in(hcd, d->bus.mouse.dev_addr, d->bus.mouse.speed,
                                        d->bus.mouse.ep_num, d->bus.mouse.max_pkt,
                                        &d->bus.mouse.toggle, rep, rlen);
+        failed |= n < 0;
         if (n >= 3) {
             const uint8_t btns = rep[0] & 0x07u;
             const int8_t dx = static_cast<int8_t>(rep[1]);
@@ -208,6 +244,7 @@ void usb_hid_poll_hw(hid::HidDev* self, abi::IoRing& ring, const hid::EventSink&
             d->prev_btns = btns;
         }
     }
+    d->errors = failed ? d->errors + 1u : 0u;
 }
 
 void usb_hid_feed_scancode(hid::HidDev* self, uint8_t sc, const hid::EventSink& sink) {
@@ -226,24 +263,20 @@ void usb_hid_feed_mouse_byte(hid::HidDev* self, uint8_t b, const hid::EventSink&
 
 } // namespace
 
-hid::HidDev* probe_usb_hid_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    UsbHcd* hcd = nullptr;
-    if (pinfo.prog_if == kProgIfOhci)      hcd = probe_ohci_pci(ring, pinfo);
-    else if (pinfo.prog_if == kProgIfUhci) hcd = probe_uhci_pci(ring, pinfo);
-    else if (pinfo.prog_if == kProgIfEhci) hcd = probe_ehci_pci(ring, pinfo);
-    else if (pinfo.prog_if == kProgIfXhci) hcd = probe_xhci_pci(ring, pinfo);
-    else return nullptr;
-    if (!hcd) return nullptr;
-
-    UsbBus bus{};
-    if (!enumerate_bus(hcd, ring, &bus)) return nullptr;
-    if (!bus.kbd.present && !bus.mouse.present) return nullptr;
-
+hid::HidDev* probe_usb_hid_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid) {
     UsbHidDev& d = g_usb_hid;
     d = UsbHidDev{};
-    d.bus                  = bus;
+    d.pci = pinfo;
+    d.pid = pid;
+    if (!start(&d, ring)) {
+        close_controller(d.bus.hcd);
+        d.bus = UsbBus{};
+        return nullptr;
+    }
+    keep_controller(d.bus.hcd, "hid-srv");
+
     d.ps2_fb               = hid::probe_ps2(ring);
-    d.base.name            = hcd->name;
+    d.base.name            = d.bus.hcd->name;
     d.base.hw_present      = true;
     d.base.poll_hw         = usb_hid_poll_hw;
     d.base.feed_scancode   = usb_hid_feed_scancode;
