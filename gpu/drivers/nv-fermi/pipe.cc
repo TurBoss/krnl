@@ -597,8 +597,8 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
             if (!(progs[s]->tex_mask & (1u << u))) continue;
-            const P::TexBinding& tb = st.tex[s][u];
             if (u >= kHwUnits) return no(d, "texture unit", u);
+            const P::TexBinding& tb = st.tex[s][progs[s]->unit_src[u]];
             if (!tb.bound()) return no(d, "unbound texture unit", u);
             if (!tex_entry(d, s, u, tb, tic[s][u], tex_written)) return false;
             tex_mask[s] |= 1u << u;

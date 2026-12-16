@@ -4,6 +4,7 @@
 
 #include "prog.h"
 #include "cg/sm20_cg.h"
+#include "../nv-common/units.h"
 #include "core/mem.h"
 
 namespace fb::nvf {
@@ -15,6 +16,10 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     Sm20Options o;
     o.max_local_bytes = kSm20LocalMax;
     o.color0_broadcast = ir.color0_all;
+    uint8_t map[32], src[nv::kHwUnits];
+    bool remap = false;
+    if (!nv::map_units(ir, map, src, remap)) return nv::no(d, "more than 16 sampler units in a stage"), nullptr;
+    o.unit_map = remap ? map : nullptr;
     Sm20Program sp;
     const char* err = nullptr;
     if (!sm20_compile(ir, o, sp, &err)) return nv::no(d, err ? err : "SM20 compile"), nullptr;
@@ -28,6 +33,7 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     p->stage = ir.stage == gpu::shader::Stage::kVertex ? 0 : 1;
     p->off = off, p->bytes = bytes, p->gprs = static_cast<uint8_t>(sp.gprs), p->local_bytes = sp.local_bytes;
     p->cbuf_mask = sp.cbuf_mask >> 1, p->tex_mask = sp.tex_mask, p->input_mask = sp.attr_mask;
+    __builtin_memcpy(p->unit_src, src, sizeof src);
     p->clip_mask = sp.clip_mask, p->writes_depth = sp.writes_depth, p->kills = sp.kills, p->early_z = sp.early_depth;
     // The range may have held code of a destroyed program that earlier draws still run: drain, then upload
     // in stream order; pipe_draw issues the code MEM_BARRIER.

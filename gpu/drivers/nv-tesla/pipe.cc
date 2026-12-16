@@ -9,6 +9,7 @@
 
 #include "accel.h"
 #include "../nv-common/g80_state.h"
+#include "../nv-common/units.h"
 #include "core/mem.h"
 
 namespace fb::nvt {
@@ -18,7 +19,7 @@ namespace S = gpu::shader;
 using abi::PipeFmt;
 
 namespace {
-constexpr uint32_t kHwUnits = 16; // TEX_LIMITS 0x54: 16 samplers per stage
+using nv::kHwUnits;
 constexpr uint32_t kTexelBufferMax = 1u << 27; // Mesa nv50_screen max_texel_buffer_elements (TIC 4 WIDTH: 30 bits)
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
 constexpr uint32_t kHwStage[P::kGfxStages] = {kStageVp, kStageFp};
@@ -135,26 +136,6 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
     return true;
 }
 
-// Pipe sampler units go up to 31, the G80 binds 16 TIC / TSC per stage: units from 16 up take free bindings
-// (GL reports 16 units per stage, so they fit). map: IR unit -> binding; false if more than 16 are used.
-bool map_units(const S::Module& m, Prog& pr, uint8_t (&map)[32], bool& remap) {
-    uint32_t used = 0;
-    for (const S::Sampler& sp : m.samplers) used |= sp.unit < 32 ? 1u << sp.unit : 0u;
-    for (const S::Inst& i : m.code)
-        if (S::op_info(i.op).cls == S::OpClass::kTex && i.unit < 32) used |= 1u << i.unit;
-    remap = (used >> kHwUnits) != 0;
-    uint32_t taken = used & ((1u << kHwUnits) - 1);
-    for (uint32_t u = 0; u < 32; ++u) map[u] = static_cast<uint8_t>(u < kHwUnits ? u : 0);
-    for (uint32_t u = kHwUnits; u < 32; ++u) {
-        if (!(used >> u & 1)) continue;
-        uint32_t f = 0;
-        while (f < kHwUnits && (taken >> f & 1)) ++f;
-        if (f == kHwUnits) return false;
-        taken |= 1u << f, map[u] = static_cast<uint8_t>(f), pr.unit_src[f] = static_cast<uint8_t>(u);
-    }
-    return true;
-}
-
 Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     if (in.stage != S::Stage::kVertex && in.stage != S::Stage::kFragment) return no(d, "shader stage", ev(in.stage)), nullptr;
     Prog* pr = gpu::make<Prog>();
@@ -170,7 +151,7 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     o.targets = targets;
     uint8_t map[32];
     bool remap = false;
-    if (ok && !map_units(m, *pr, map, remap)) ok = false, err = "more than 16 sampler units in a stage";
+    if (ok && !nv::map_units(m, map, pr->unit_src, remap)) ok = false, err = "more than 16 sampler units in a stage";
     o.unit_map = remap ? map : nullptr;
     ok = ok && g80_compile(m, o, pr->p, &err);
     pr->stage = m.stage;

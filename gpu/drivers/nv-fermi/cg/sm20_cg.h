@@ -17,7 +17,7 @@ namespace fb::nvf {
 //      0x00 vec4 (rt_width, rt_height, 1 / rt_width, 1 / rt_height)
 //      0x10 vec4 (fragcoord_y_scale, fragcoord_y_offset, pointcoord_t_scale, pointcoord_t_offset)
 //    FP kFragCoord.y and kPointCoord.y (t) are transformed with these.
-//  - IR sampler unit u uses TIC index u and TSC index u.
+//  - IR sampler unit u uses TIC index and TSC index unit_map[u] (u without a map).
 //  - Varyings by semantic: sm20_attr_addr(). FP colour output n goes to render target n.
 // l[] per thread: Mesa nvc0_screen_resize_tls_area refuses (l[] * 32 + call stack) per warp of 1 MiB or more
 inline constexpr uint32_t kSm20LocalMax = (0x100000 - 0x200) / 32 & ~0xfu;
@@ -27,6 +27,7 @@ struct Sm20Options {
     uint32_t max_local_bytes = 2048; // l[] per thread available in the driver's TLS
     bool flatshade = false;          // smooth FP kColor inputs use flat interpolation (glShadeModel)
     bool color0_broadcast = false;   // SPH writes colour 0 to all render targets (gl_FragColor)
+    const uint8_t* unit_map = nullptr; // IR sampler unit -> TIC / TSC index (32 entries), nullptr: the same
 };
 
 struct Sm20Program {
