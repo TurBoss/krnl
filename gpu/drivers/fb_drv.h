@@ -214,6 +214,9 @@ struct FbDev {
     // Reads the region back as packed rows (the pipe_tex_write data layout), ordered after submitted GPU work.
     bool (*pipe_tex_read)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) = nullptr;
+    // Driver depth/stencil layout of single-level 2D depth BOs (pitch: their linear row bytes): bytes, 0 (or nullptr)
+    // keeps linear rows. Such surfaces and textures carry driver_zs; only the driver (pipe_tex_write/read) touches them.
+    uint64_t (*pipe_zs_size)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
     // Draws honour Texture::first_layer/layers, view targets and Sampler::unnormalized; otherwise gpu-srv treats
     // textures using them as unsupported by the driver.
     bool pipe_tex_views = false;

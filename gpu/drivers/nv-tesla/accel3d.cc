@@ -280,19 +280,51 @@ bool sifc_rect16(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uin
 } // namespace
 
 
-// Programs live in per-stage windows written by the CPU; CODE_CB_FLUSH precedes the next draw.
+namespace {
+
+// Evicts the evictable programs of a window once the GPU is done with them; false when there are none.
+bool code_evict(Device& d, uint32_t s) {
+    Accel& a = *d.accel;
+    if (a.code_resident[s].empty()) return false;
+    for (Prog* p : a.code_resident[s]) {
+        wait_seq(d, p->last_use);
+        a.code_heap[s].release(a.code.vram + s * kCodeStage + p->off, p->bytes);
+        p->bytes = 0;
+    }
+    a.code_resident[s].clear();
+    ++a.code_epoch;
+    d.log("accel3d: code window full, evicted its programs, stage ", s);
+    return true;
+}
+
+} // namespace
+
+// Programs live in per-stage windows written by the CPU; CODE_CB_FLUSH precedes the next draw. A full window
+// evicts all evictable programs, which their next draw uploads again (Mesa nv50_program_upload_code).
 bool code_upload(Device& d, Prog& pr) {
     Accel& a = *d.accel;
     const uint32_t s = pr.stage == S::Stage::kVertex ? 0 : 1;
     const uint64_t base = a.code.vram + s * kCodeStage;
-    pr.bytes = static_cast<uint32_t>((pr.p.code.size() * 4 + kCodeAlign - 1) & ~uint64_t{kCodeAlign - 1});
-    if (!pr.bytes) return false;
-    const uint64_t at = a.code_heap[s].alloc(pr.bytes, kCodeAlign);
+    const uint32_t bytes = static_cast<uint32_t>((pr.p.code.size() * 4 + kCodeAlign - 1) & ~uint64_t{kCodeAlign - 1});
+    if (!bytes || (pr.evictable && !a.code_resident[s].reserve(a.code_resident[s].size() + 1))) return false;
+    uint64_t at = a.code_heap[s].alloc(bytes, kCodeAlign);
+    if (!at && code_evict(d, s)) at = a.code_heap[s].alloc(bytes, kCodeAlign);
     if (!at) return false;
-    pr.off = static_cast<uint32_t>(at - base);
-    g80_relocate(pr.p.code.data(), pr.p.relocs.data(), static_cast<uint32_t>(pr.p.relocs.size()), pr.off);
-    for (size_t i = 0; i < pr.p.code.size(); ++i) d.vwr32(at + i * 4, pr.p.code[i]);
-    pr.p.code.clear();
+    pr.bytes = bytes, pr.off = static_cast<uint32_t>(at - base);
+    const auto* relocs = pr.p.relocs.data();
+    const auto nrel = static_cast<uint32_t>(pr.p.relocs.size());
+    if (pr.evictable) {
+        gpu::Vec<uint32_t> w;
+        if (!w.resize(pr.p.code.size())) return a.code_heap[s].release(at, bytes), pr.bytes = 0, false;
+        __builtin_memcpy(w.data(), pr.p.code.data(), w.size() * 4);
+        g80_relocate(w.data(), relocs, nrel, pr.off);
+        for (size_t i = 0; i < w.size(); ++i) d.vwr32(at + i * 4, w[i]);
+        (void)a.code_resident[s].push(&pr);
+    } else {
+        g80_relocate(pr.p.code.data(), relocs, nrel, pr.off);
+        for (size_t i = 0; i < pr.p.code.size(); ++i) d.vwr32(at + i * 4, pr.p.code[i]);
+        pr.p.code.clear();
+    }
     a.code_dirty = true;
     return true;
 }
@@ -304,6 +336,12 @@ void code_free(Device& d, Prog& pr) {
     const uint32_t s = pr.stage == S::Stage::kVertex ? 0 : 1;
     a.code_heap[s].release(a.code.vram + s * kCodeStage + pr.off, pr.bytes);
     pr.bytes = 0;
+    gpu::Vec<Prog*>& r = a.code_resident[s];
+    for (size_t i = 0; i < r.size(); ++i)
+        if (r[i] == &pr) {
+            r[i] = r.back(), r.pop();
+            break;
+        }
 }
 
 // nv50_vertprog_validate / nv50_fragprog_validate
@@ -436,8 +474,8 @@ void zeta_bind(Pb& pb, const ZSurf* z) {
         pb.mthd(k3d, mZetaEnable, 0);
         return;
     }
-    const uint64_t va = kVmZetaBase + z->vram;
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kZetaZ24S8, 0, 0); // tile mode 0: one GOB per block
+    const uint64_t va = (z->z32 ? kVmZ32Base : kVmZetaBase) + z->vram;
+    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), z->z32 ? kZetaZ32 : kZetaZ24S8, 0, 0); // tile mode 0: one GOB per block
     pb.mthd(k3d, mZetaEnable, 1);
     pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, 1u << 16 | 1);
 }
@@ -524,11 +562,31 @@ namespace {
 Surf2d pitch_of(const CSurf& c) { return {kVmBase + c.key, c.pitch_px * 4, c.w, c.h, false}; }
 Surf2d block_of(const CSurf& c) { return {kVmColorBase + c.mem.vram, 0, c.w, c.h, true}; }
 
+// 2D pitch surfaces need 64-byte pitches and 256-byte bases: other targets copy row by row (as zeta_copy)
+bool pitch_aligned(const CSurf& c) { return !((c.pitch_px * 4) & 63) && !(c.key & 0xff); }
+
+bool csurf_copy(Device& d, const CSurf& c, bool to_pitch) {
+    if (pitch_aligned(c)) {
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        to_pitch ? copy2d(pb, pitch_of(c), block_of(c), c.w, c.h) : copy2d(pb, block_of(c), pitch_of(c), c.w, c.h);
+        return true;
+    }
+    const Surf2d blk = block_of(c);
+    for (uint32_t y = 0; y < c.h; ++y) {
+        const uint64_t row = c.key + uint64_t{y} * c.pitch_px * 4, base = row & ~uint64_t{0xff};
+        const uint32_t x = static_cast<uint32_t>(row - base) / 4, w = x + c.w;
+        const Surf2d line{kVmBase + base, (w * 4 + 63) & ~63u, w, 1, false};
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        to_pitch ? copy_rect(pb, line, blk, x, 0, 0, y, c.w, 1) : copy_rect(pb, blk, line, 0, y, x, 0, c.w, 1);
+    }
+    return true;
+}
+
 bool resolve_one(Device& d, CSurf& c) {
     if (!c.active) return true;
-    Pb pb(d, kCopyWords);
-    if (!pb.ok()) return false;
-    copy2d(pb, pitch_of(c), block_of(c), c.w, c.h);
+    if (!csurf_copy(d, c, true)) return false;
     pad_dirty(d, c.key, uint64_t{c.pitch_px} * 4 * c.h);
     c.active = false;
     c.clean = true;
@@ -638,11 +696,7 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
         }
         c = &a.cs[a.cs.size() - 1];
     }
-    if (!c->active && !c->clean && !fill) {
-        Pb pb(d, kCopyWords);
-        if (!pb.ok()) return nullptr;
-        copy2d(pb, block_of(*c), pitch_of(*c), w, h);
-    }
+    if (!c->active && !c->clean && !fill && !csurf_copy(d, *c, false)) return nullptr;
     c->active = true;
     c->clean = false;
     c->last_use = next_seq(d);
@@ -658,7 +712,7 @@ uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 // Raw 32-bit 2D copies between the pitch BO and the zeta copy (Mesa nv50_2d_format: 4-byte formats copy as
 // colour); the storage type of the zeta view keeps the layout the 3D engine expects.
 Surf2d bo_of(const ZSurf& z) { return {kVmBase + z.key, z.pitch_px * 4, z.pitch_px, z.height, false}; }
-Surf2d zeta_of(const ZSurf& z) { return {kVmZetaBase + z.vram, 0, z.width_al, z.height_al, true}; }
+Surf2d zeta_of(const ZSurf& z) { return {(z.z32 ? kVmZ32Base : kVmZetaBase) + z.vram, 0, z.width_al, z.height_al, true}; }
 
 // Copies between the depth BO and its zeta copy. 2D pitch surfaces need 64-byte pitches and 256-byte bases
 // (DATA_ERROR otherwise, Mesa nv50 aligns linear pitches to 64): other BOs copy row by row, each row as a
@@ -726,11 +780,12 @@ bool evict_oldest(Device& d) {
 
 } // namespace
 
-// The zeta copy of a Z24S8 BO of pitch_px x height, made current (`fill`: the caller overwrites it completely).
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill) {
+// The zeta copy of a Z24S8 or Z32F BO of pitch_px x height, made current (`fill`: the caller overwrites it
+// completely).
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, bool z32) {
     Accel& a = *d.accel;
     ZSurf* z = zeta_find(a, key);
-    if (z && (z->pitch_px != pitch_px || z->height != height)) {
+    if (z && (z->pitch_px != pitch_px || z->height != height || z->z32 != z32)) {
         zeta_release(d, *z);
         *z = a.zs[a.zs.size() - 1];
         a.zs.pop();
@@ -738,7 +793,7 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
     }
     if (!z) {
         ZSurf n;
-        n.key = key, n.pitch_px = pitch_px, n.height = height;
+        n.key = key, n.pitch_px = pitch_px, n.height = height, n.z32 = z32;
         n.width_al = align_up(pitch_px, 16); // GOB: 64 bytes x 4 rows
         n.height_al = align_up(height, 4);
         const uint64_t bytes = uint64_t{n.width_al} * n.height_al * 4;
@@ -979,6 +1034,7 @@ void emit_blend_zsa(Device& d, Pb& pb, bool has_z, bool z_write) {
         pb.mthd(k3d, mBlendEquationRgb, 0x8006, src, dst, 0x8006, src);
         pb.mthd(k3d, mBlendFuncDstAlpha, dst);
     }
+    pb.mthd(k3d, mBlendEnableCommon, 1);
     pb.mthd(k3d, mBlendEnable, blend ? 1 : 0);
     pb.mthd(k3d, mColorMaskCommon, 1);
     pb.mthd(k3d, mColorMask, (st & abi::k3dStateNoColorWrite) ? 0 : 0x1111);
@@ -1012,7 +1068,7 @@ void emit_blend_zsa(Device& d, Pb& pb, bool has_z, bool z_write) {
     pb.mthd(k3d, mAlphaTest, at ? 1 : 0);
     if (at) pb.mthd(k3d, mAlphaRef, fu(static_cast<float>(a.alpha_ref) / 255.0f), nv_cmp(a.alpha_func));
 }
-constexpr uint32_t kBlendWords = 48;
+constexpr uint32_t kBlendWords = 50;
 
 struct Attr {
     uint32_t loc, fmt, offset;
@@ -1050,7 +1106,7 @@ bool draw_hw(Device& d, const Draw& dr) {
     uint64_t zkey = 0;
     if (has_z) {
         // A depth BO the GPU never cleared has no known size: such draws stay in software.
-        if (!a.z24s8 || !to_vram(d, dr.z_off, 1, zkey) || !(z = zeta_find(a, zkey))) return false;
+        if (!a.z24s8 || !to_vram(d, dr.z_off, 1, zkey) || !(z = zeta_find(a, zkey)) || z->z32) return false;
         if (W > z->pitch_px) W = z->pitch_px;
         if (H > z->height) H = z->height;
         if (!(z = zeta_acquire(d, zkey, z->pitch_px, z->height, false))) return false;
@@ -1278,7 +1334,8 @@ bool gouraud_tri(Device& d, uint32_t dst, uint32_t pitch_px, uint32_t z_off, boo
     if (a.batch.size() && (a.b_dst != dst || a.b_pitch != pitch_px || a.b_z != z_off || a.b_zw != z_write))
         batch_flush(d);
     uint64_t key;
-    if (z_off != 0xffffffffu && (!a.z24s8 || !to_vram(d, z_off, 1, key) || !zeta_find(a, key))) return false;
+    const ZSurf* zsurf = z_off != 0xffffffffu && a.z24s8 && to_vram(d, z_off, 1, key) ? zeta_find(a, key) : nullptr;
+    if (z_off != 0xffffffffu && (!zsurf || zsurf->z32)) return false;
     a.b_dst = dst, a.b_pitch = pitch_px, a.b_z = z_off, a.b_zw = z_write;
     Prog *vp, *fp;
     if (!a.batch.size() && !ff_progs(d, gouraud_draw(a), vp, fp)) return false; // batch only what can be drawn
@@ -1363,7 +1420,7 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
         if (!c.active || c.key != key) continue;
         if (x >= c.w || y >= c.h) break;
         const uint32_t rw = w < c.w - x ? w : c.w - x, rh = h < c.h - y ? h : c.h - y;
-        if (rw == c.w && rh == c.h) {
+        if ((rw == c.w && rh == c.h) || !pitch_aligned(c)) { // unaligned pitch surfaces copy row by row
             if (!resolve_one(d, c)) return false;
             break;
         }

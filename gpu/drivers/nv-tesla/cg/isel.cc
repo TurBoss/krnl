@@ -148,7 +148,9 @@ private:
     const char* err_ = nullptr;
     bool fp_ = false;
 
-    Vec<uint32_t> tv_;       // IR temp component -> vreg
+    Vec<uint32_t> tv_;       // IR temp component -> vreg holding its current value
+    Vec<uint32_t> tcanon_;   // IR temp component -> vreg it is in at control flow (tv_ renamed in between)
+    Vec<uint32_t> renamed_;  // temp components with tv_ != tcanon_
     Vec<int32_t> tarr_;      // IR temp -> local array index or -1
     Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
     Vec<uint32_t> inv_, outv_;
@@ -200,8 +202,16 @@ private:
     // --- operands ---
     uint32_t temp_vreg(uint32_t t, uint8_t c) {
         uint32_t& v = tv_[t * 4 + c];
-        if (v == kNoV) v = vnew();
+        if (v == kNoV) v = tcanon_[t * 4 + c] = vnew();
         return v;
+    }
+    // Control flow joins expect every temp in its canonical vreg
+    void unrename() {
+        for (const uint32_t i : renamed_) {
+            emit(mov(0, 0), vr(tcanon_[i]), vr(tv_[i]));
+            tv_[i] = tcanon_[i];
+        }
+        renamed_.clear();
     }
     // Plain move of any operand kind into d (no float modifiers)
     void mov_to(const Val& d, const Val& s, uint8_t lanes = 0xf) {
@@ -363,7 +373,10 @@ private:
     uint32_t res_vreg(const Inst& in, uint8_t c, bool alias) {
         const auto& d = in.dst;
         if (!alias && d.rel == kNoRel) {
-            if (d.file == File::kTemp && !in_local(d.index)) return temp_vreg(d.index, c);
+            if (d.file == File::kTemp && !in_local(d.index)) { // a renamed component may share its vreg
+                const uint32_t v = temp_vreg(d.index, c);
+                return v == tcanon_[d.index * 4 + c] ? v : vnew();
+            }
             if (d.file == File::kOutput) return outv_[d.index * 4 + c];
         }
         return vnew();
@@ -375,8 +388,14 @@ private:
             return;
         }
         if (!in_local(d.index)) {
-            const uint32_t t = temp_vreg(d.index, c);
-            if (t != r) emit(mov(0, 0), vr(t), vr(r));
+            // an aliasing result renames the temp instead of a copy (SSA renaming within the block)
+            const uint32_t i = d.index * 4 + c;
+            if (temp_vreg(d.index, c) == r) return;
+            if (tv_[i] == tcanon_[i] && !renamed_.push(i)) {
+                fail("out of memory");
+                return;
+            }
+            tv_[i] = r;
             return;
         }
         if (d.rel != kNoRel) {
@@ -575,12 +594,14 @@ private:
 };
 
 bool Isel::prepass() {
-    if (!tv_.resize(m_.temps * 4ull) || !tarr_.resize(m_.temps) || !abase_.resize(m_.arrays.size()) ||
+    if (!tv_.resize(m_.temps * 4ull) || !tcanon_.resize(m_.temps * 4ull) || !tarr_.resize(m_.temps) ||
+        !abase_.resize(m_.arrays.size()) ||
         !inv_.resize(m_.inputs.size() * 4) || !outv_.resize(m_.outputs.size() * 4) ||
         !in_read_.resize(m_.inputs.size()) || !out_wr_.resize(m_.outputs.size()) || !out_init_.resize(m_.outputs.size()) ||
         !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()))
         return fail("out of memory");
     for (uint32_t& v : tv_) v = kNoV;
+    for (uint32_t& v : tcanon_) v = kNoV;
     for (int32_t& a : tarr_) a = -1;
     for (uint32_t& v : inv_) v = kNoV;
     for (uint32_t& v : outv_) v = vnew();
@@ -1419,6 +1440,7 @@ void Isel::tex(const Inst& in) {
 
 void Isel::flow(const Inst& in, size_t idx) {
     cnext_ = 0;
+    if (in.op != Op::kKill && in.op != Op::kRet) unrename();
     switch (in.op) {
     case Op::kIf: { // [joinat end]; bra (x == 0) else
         Cf c{Op::kIf, join_[idx] != 0, false, L_.label(), L_.label(), 0};

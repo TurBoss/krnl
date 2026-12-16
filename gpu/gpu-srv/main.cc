@@ -1385,6 +1385,14 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
     t.driver_layout = bytes != 0;
     if (t.samples > 1 && dev->pipe_draw && !bytes) return false;
     if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples);
+    // Single-level single-sample 2D depth in the driver's depth/stencil layout
+    if (!t.driver_layout && t.levels == 1 && t.depth == 1 && t.samples == 1 &&
+        (t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::kRect)) {
+        const uint64_t zb = gpusrv::zs_layout_bytes(dev, t.fmt, t.width, t.height,
+                                                    t.width * gpu::pipe::fmt_info(t.fmt).bytes);
+        t.driver_zs = zb != 0;
+        if (zb > bytes) bytes = zb;
+    }
     t.serial = ++g_tex_serial;
     return bytes && bytes <= kMaxBoBytes;
 }
@@ -1448,6 +1456,11 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             }
         }
         pitch = static_cast<uint32_t>(pitch64);
+        if (is_depth_bo && !(req.flags & abi::kGemFlagMipmap)) {
+            const uint64_t zb = gpusrv::zs_layout_bytes(dev, is_z24s8 ? gpu::pipe::PipeFmt::kZ24UnormS8Uint
+                                                                       : gpu::pipe::PipeFmt::kZ16Unorm, w, h, pitch);
+            if (zb > bytes) bytes = zb;
+        }
         if (bytes > kMaxBoBytes) return;
         if (!is_depth_bo)
             fmt = bpp == 32u ? ((req.flags & abi::kGemFlagScanout) ? abi::Fmt2d::kXrgb8888 : abi::Fmt2d::kArgb8888)
@@ -1724,8 +1737,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             uint32_t loff = 0, lw = s.width, lh = s.height, lp = s.stride;
             const bool raw = (req.flags & abi::kReadPixelsRaw) != 0u;
             gpusrv::BoView v;
-            const bool as_2d = gpusrv::bo_view(dev, target_h, cctx.client_pid, v) && v.fmt != abi::Fmt2d::kNative &&
-                               (raw || (v.flags & abi::kGemFlag2d) != 0u);
+            const bool viewed = gpusrv::bo_view(dev, target_h, cctx.client_pid, v);
+            const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative && (raw || (v.flags & abi::kGemFlag2d) != 0u);
+            const bool driver_zs = viewed && gpusrv::bo_driver_zs(dev, v); // only hw_read_rect can read it
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
                                       : !raw && (s.bpp == 128u || s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
             const uint32_t words = !as_2d && s.bpp > 32u ? s.bpp / 32u : 1u; // of a texel in the client's buffer
@@ -1743,6 +1757,11 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                                     dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
                                                       rw * words, rh, out);
                 // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
+                if (driver_zs && !copied) {
+                    resp.status = abi::kErrNotImpl;
+                    cctx.last_resp = resp;
+                    return;
+                }
                 const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read &&
                                     dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
                 if (!copied && !region && dev->hw_wait_idle) dev->hw_wait_idle(dev);

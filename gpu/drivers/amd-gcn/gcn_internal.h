@@ -294,7 +294,7 @@ constexpr uint32_t  kGcnCbFmt8_8                = 3u;
 constexpr uint32_t  kGcnCbFmt32                 = 4u;
 constexpr uint32_t  kGcnCbFmt16_16              = 5u;
 constexpr uint32_t  kGcnCbFmt10_11_11           = 6u;
-constexpr uint32_t  kGcnCbFmt2_10_10_10         = 8u;
+constexpr uint32_t  kGcnCbFmt2_10_10_10         = 9u; // 8 is COLOR_10_10_10_2
 constexpr uint32_t  kGcnCbFmt8_8_8_8            = 10u;
 constexpr uint32_t  kGcnCbFmt32_32              = 11u;
 constexpr uint32_t  kGcnCbFmt16_16_16_16        = 12u;
@@ -308,6 +308,7 @@ constexpr uint32_t  kGcnImgFmt16                = 2u;
 constexpr uint32_t  kGcnImgFmt8_8               = 3u;
 constexpr uint32_t  kGcnImgFmt32                = 4u;
 constexpr uint32_t  kGcnImgFmt16_16             = 5u;
+constexpr uint32_t  kGcnImgFmt2_10_10_10        = 9u;
 constexpr uint32_t  kGcnImgFmt8_8_8_8           = 10u;
 constexpr uint32_t  kGcnImgFmt32_32             = 11u;
 constexpr uint32_t  kGcnImgFmt16_16_16_16       = 12u;
@@ -345,6 +346,32 @@ constexpr uint32_t  kGcnBufNumFloat             = 7u;
 constexpr uint32_t  kGcnDepthFmt16              = 1u; // Z_16
 constexpr uint32_t  kGcnDepthFmt24              = 2u; // Z_24
 constexpr uint32_t  kGcnDepthFmt32F             = 3u; // Z_32_FLOAT
+constexpr uint32_t  kGcnDbTileModeIndex         = 0u; // DB_Z_INFO / DB_STENCIL_INFO TILE_MODE_INDEX: GB_TILE_MODE0
+
+// Depth/stencil layout of a BO (FbDev::pipe_zs_size): the Z plane (Z_16, Z_24 in 32-bit words, Z_32_FLOAT), then
+// for Z24S8 the separate STENCIL_8 plane as Mesa places it (zs.stencil_offset); rows and height in 8x8 tiles.
+struct GcnZsLayout {
+    uint32_t pitch_px = 0, height_px = 0, z_bpp = 0, db_fmt = 0;
+    uint64_t z_bytes = 0, s_off = 0, s_bytes = 0, total = 0;
+    bool stencil = false;
+};
+inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch, GcnZsLayout& o) {
+    o = {};
+    switch (fmt) {
+    case gpu::pipe::PipeFmt::kZ16Unorm:       o.z_bpp = 2, o.db_fmt = kGcnDepthFmt16; break;
+    case gpu::pipe::PipeFmt::kZ32Float:       o.z_bpp = 4, o.db_fmt = kGcnDepthFmt32F; break;
+    case gpu::pipe::PipeFmt::kZ24UnormS8Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
+    default: return false;
+    }
+    if (!width || !height) return false;
+    const uint32_t row_px = pitch / o.z_bpp > width ? pitch / o.z_bpp : width; // packed texels as wide as Z words
+    o.pitch_px = (row_px + 7u) & ~7u, o.height_px = (height + 7u) & ~7u;
+    const uint64_t px = uint64_t{o.pitch_px} * o.height_px;
+    o.z_bytes = (px * o.z_bpp + 255u) & ~uint64_t{255};
+    o.s_off = o.z_bytes, o.s_bytes = o.stencil ? (px + 255u) & ~uint64_t{255} : 0u;
+    o.total = o.s_off + o.s_bytes;
+    return true;
+}
 
 // Compare / Blend / Stencil enums (matching GCN hardware encodings)
 constexpr uint32_t  kGcnCmpNever                = 0u;
@@ -421,6 +448,9 @@ constexpr uint32_t  kWbRptrIdx                  = 0u;
 constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
+struct GcnPipeShader;
+constexpr uint32_t  kGcnMetaShaders             = 10u; // internal clear and blit shaders (gcn_pipe.cc)
+
 struct GcnDev {
     FbDev        base{};
     uintptr_t    mmio = 0;
@@ -471,6 +501,8 @@ struct GcnDev {
     bool         sh_ic_dirty = true;
     uint64_t     last_pipe_cb_vram = ~0ULL;
     uint64_t     last_pipe_zs_vram = ~0ULL;
+    GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
+    gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
 
     int32_t      cur_x = 0;
     int32_t      cur_y = 0;
@@ -541,6 +573,7 @@ void     gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl,
 void     gcn_emit_prim_type(GcnDev* d, uint32_t prim);
 bool     gcn_emit_dma_fill(GcnDev* d, uint64_t dst_mc, uint32_t val, uint32_t bytes);
 bool     gcn_emit_dma_copy(GcnDev* d, uint64_t dst_mc, uint64_t src_mc, uint32_t bytes);
+void gcn_reserve_vb(GcnDev* d, uint32_t bytes);
 uint64_t gcn_alloc_vb(GcnDev* d, uint32_t bytes, volatile uint32_t** out_cpu);
 void     gcn_emit_static_init(GcnDev* d);
 
