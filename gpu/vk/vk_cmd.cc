@@ -121,8 +121,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(VkCommandBuffer cb, VkComman
 // --- State ---
 
 VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipeline) {
-    if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) return; // no compute pipelines exist
-    if (CBindPipeline* c = rec<CBindPipeline>(cb, Op::kBindPipeline)) c->p = VKO(Pipeline, pipeline);
+    if (CBindPipeline* c = rec<CBindPipeline>(cb, Op::kBindPipeline))
+        c->p = VKO(Pipeline, pipeline), c->compute = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* vp) {
@@ -160,11 +160,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilReference(VkCommandBuffer cb, VkStenci
 VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
                                                    uint32_t first, uint32_t count, const VkDescriptorSet* sets,
                                                    uint32_t ndyn, const uint32_t* dyn) {
-    if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
     uint8_t* t;
     const size_t ps = (sizeof(DescriptorSet*) * count + 7u) & ~size_t{7};
     if (CBindSets* c = rec<CBindSets>(cb, Op::kBindSets, ps + 4u * ndyn, &t)) {
         c->layout = VKO(PipelineLayout, layout), c->first = first, c->count = count, c->ndyn = ndyn;
+        c->compute = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
         auto* s = reinterpret_cast<DescriptorSet**>(t);
         for (uint32_t i = 0; i < count; ++i) s[i] = VKO(DescriptorSet, sets[i]);
         if (ndyn) __builtin_memcpy(t + ps, dyn, 4u * ndyn);
@@ -220,9 +220,13 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer
     indirect(cb, buf, off, n, stride, true);
 }
 
-// No queue family supports compute; dispatches are never valid on this device.
-VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t) {}
-VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(VkCommandBuffer, VkBuffer, VkDeviceSize) {}
+VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    if (CDispatch* c = rec<CDispatch>(cb, Op::kDispatch)) c->x = x, c->y = y, c->z = z;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset) {
+    if (CDispatchIndirect* c = rec<CDispatchIndirect>(cb, Op::kDispatchIndirect)) c->buf = VKO(Buffer, buffer), c->off = offset;
+}
 
 // --- Transfers ---
 
