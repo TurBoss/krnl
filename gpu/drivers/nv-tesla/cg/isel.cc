@@ -180,6 +180,7 @@ private:
     size_t a1_at_ = 0;
     uint32_t w_ = kNoV;      // FP perspective multiplier w = 1 / interpolated (1 / w)
     uint8_t cnext_ = 0;
+    size_t skip_ = 0;        // IR instructions flow() handled beyond its own
 
     struct Cf {
         Op op;
@@ -2217,6 +2218,21 @@ void Isel::flow(const Inst& in, size_t idx) {
     if (in.op != Op::kKill && in.op != Op::kRet) unrename(idx);
     switch (in.op) {
     case Op::kIf: { // [joinat end]; bra (x == 0) else
+        // "if (x) break / continue" and its else form: one predicated brk / bra (Mesa nv50: (lg $c0) break)
+        const auto op_at = [&](size_t k) { return idx + k < m_.code.size() ? m_.code[idx + k].op : Op::kNop; };
+        const bool inv = op_at(1) == Op::kElse;
+        const Op jump = op_at(inv ? 2 : 1);
+        if ((jump == Op::kBreak || jump == Op::kCont) && op_at(inv ? 3 : 2) == Op::kEndIf) {
+            for (size_t k = cf_.size(); k-- > 0;)
+                if (cf_[k].op == Op::kLoop) {
+                    const uint8_t cc = cond_ne0(src(in, 0, 0));
+                    const Pred p = inv ? kSetFalse(cc) : kSetTrue(cc);
+                    if (jump == Op::kBreak) L_.put(with_pred(g80::flow(kBrk, true), p), Kind::kBrk, cf_[k].l_end);
+                    else L_.put(with_pred(g80::flow(kBra, true), p), Kind::kBra, cf_[k].l_head);
+                    skip_ = inv ? 3 : 2;
+                    return;
+                }
+        }
         Cf c{Op::kIf, join_[idx] != 0, false, L_.label(), L_.label(), 0};
         const uint8_t cc = cond_ne0(src(in, 0, 0));
         if (c.join) L_.put(g80::flow(kJoinAt, false), Kind::kJoinAt, c.l_end);
@@ -2351,7 +2367,7 @@ const char* Isel::run() {
     for (size_t i = 0; i < m_.code.size() && !err_; ++i) {
         const Inst& in = m_.code[i];
         const OpClass cls = op_info(in.op).cls;
-        if (cls == OpClass::kCtl) flow(in, i);
+        if (cls == OpClass::kCtl) flow(in, i), i += skip_, skip_ = 0;
         else if (cls == OpClass::kTex) tex(in);
         else if (cls == OpClass::kMem) mem(in);
         else alu(in);
