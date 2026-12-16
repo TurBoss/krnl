@@ -260,6 +260,7 @@ struct StatInfo {
     uint32_t blocks; // 512-byte sectors allocated
 };
 
+// kPollHup of an open /proc/<pid>/status: the process has ended and kWait can collect it, or has done so.
 enum PollEvents : uint16_t {
     kPollIn   = 1u << 0,
     kPollOut  = 1u << 1,

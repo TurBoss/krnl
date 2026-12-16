@@ -1300,6 +1300,8 @@ struct Task {
     uint16_t gid;
     uint32_t exit_code;
     uint32_t exit_signal; // that ended the process, 0 = kExit
+    uint32_t id_round;    // g_id_round when it got its id
+    uint32_t pollers;     // as in Readiness, for its end
     int32_t blocked_svc_idx;
     uint32_t blocked_req_id;
     uint32_t blocked_req_owner;
@@ -1972,6 +1974,7 @@ bool g_seen_client_task = false;
 // Ids fit the 24 bits a program gets at its start; they are used again after the last one.
 constexpr uint32_t kTaskIdMax = 0xFFFFFFu, kTaskIdRestart = 256u;
 uint32_t g_next_task_id = 0;
+uint32_t g_id_round = 0; // how often the ids have started over
 uint32_t* g_id_heads = nullptr; // slot + 1 of the first task by id, chained by Task::id_next
 uint32_t g_id_mask = 0;
 Task* find_task_by_id(uint32_t id);
@@ -1983,6 +1986,7 @@ void set_task_id(Task& t, uint32_t id) {
         *at = t.id_next;
     }
     t.id = t.pid = id;
+    t.id_round = g_id_round;
     t.exiting = t.ending = false;
     t.id_next = g_id_heads[id & g_id_mask];
     g_id_heads[id & g_id_mask] = t.slot + 1u;
@@ -1991,7 +1995,7 @@ void set_task_id(Task& t, uint32_t id) {
 
 uint32_t new_task_id() {
     for (;;) {
-        if (g_next_task_id > kTaskIdMax) g_next_task_id = kTaskIdRestart;
+        if (g_next_task_id > kTaskIdMax) g_next_task_id = kTaskIdRestart, ++g_id_round;
         const uint32_t id = g_next_task_id++;
         if (!find_task_by_id(id)) return id;
     }
@@ -2380,7 +2384,7 @@ void close_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kSocket) close_pipe_end(fd.server_fid, true);
 }
 
-void wake_task_waiters(const Task& exited) {
+void wake_task_waiters(Task& exited) {
     auto wake = [](Task& t) {
         t.set_state(TaskState::kRunnable);
         t.blocked_wait_tid = -1;
@@ -2390,7 +2394,17 @@ void wake_task_waiters(const Task& exited) {
     for_waiters(WaitOn::kTask, exited.id, wake);
     for_waiters(WaitOn::kTask, 0, wake); // any task
     for_waiters(WaitOn::kChild, exited.parent_tid, wake);
+    wake_pollers(exited.pollers, abi::kPollHup);
 }
+
+// The task whose status file this is, not a later one with the same id.
+Task* status_task(const FdEntry& fd) {
+    Task* t = find_task_by_id(fd.server_fid);
+    return t && t->id_round == fd.service_idx ? t : nullptr;
+}
+
+// Has exited and left its CPU, so that kWait can collect it.
+bool is_over(const Task& t) { return t.state == TaskState::kExited && t.running_on_cpu == -1; }
 
 // Tells the tasks that poll a pipe what its state allows now.
 void wake_pipe_pollers(Pipe& p) {
@@ -3636,7 +3650,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
                 return abi::kErrPerm;
             }
-            return alloc_fd(t, FdKind::kProcStatus, 0, sqe.op_flags, pid);
+            return alloc_fd(t, FdKind::kProcStatus, target->id_round, sqe.op_flags, pid);
         }
         if (any && str_eq(resolved + p, dir_len - p, "/fds")) {
             Task* target = find_task_by_id(pid);
@@ -5105,7 +5119,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcStatus) {
-        Task* target = find_task_by_id(fd.server_fid);
+        Task* target = status_task(fd);
         if (!target) return abi::kErrNoEnt;
         const char st = target->status_char();
         kern::String out;
@@ -5494,6 +5508,9 @@ int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by) {
                 if (Pipe* in = active_pipe(fd.service_idx)) list = &in->pollers;
                 Pipe* out = fd.kind == FdKind::kSocket ? active_pipe(fd.server_fid) : nullptr;
                 if (out) out_list = &out->pollers;
+            } else if (fd.kind == FdKind::kProcStatus) {
+                if (Task* of = status_task(fd); of && !is_over(*of)) list = &of->pollers;
+                else rev |= abi::kPollHup;
             } else {
                 bool no_memory = false;
                 if (Readiness* r = file_readiness(t, fd, &no_memory)) {
@@ -7091,6 +7108,7 @@ void reap_task(Task& child) {
         if (g_services[s].last_client_slot == slot) g_services[s].last_client_slot = kNoTask;
     }
     release_task_strings(child);
+    wake_pollers(child.pollers, kPollAny);
     child.set_state(TaskState::kUnused);
 }
 

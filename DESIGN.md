@@ -939,7 +939,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   `--port`, `--once` from its arguments take precedence. Without a password it logs
   `rshd: remote login disabled (no rshd.password= on kernel command line)` and exits 0.
 - One task, non-blocking event loop over a growable `gpu::Vec<Session*>`; when nothing moved it waits with
-  `kPoll` (§39) for the listener and the descriptors of its sessions. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is
+  `kPoll` ([docs/poll.md](docs/poll.md)) for the listener and the descriptors of its sessions. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is
   exact. Per-direction backlogs (64 KiB) stop reading a source whose sink is slow.
 - Telnet (RFC 854): offers `WILL ECHO` and `WILL SGA`, refuses other options, skips subnegotiation,
   handles `IAC IAC`, maps `IP`/`EC`/`EL` to `Ctrl-C`/DEL/`Ctrl-U`. Input CR LF, CR NUL and bare LF become CR;
@@ -1161,6 +1161,7 @@ Not scaled yet:
 - **SCI polarity**: the x86 HALs set interrupts 9 to 11 to active-low whatever the MADT said. They use the polarity and trigger mode of the interrupt source overrides now.
 - **Services**: `kServeStreaming` marks one whose replies take as long as it takes. `usr::read_all()` reads services too; `usr::SharedPage` is the page it uses.
 - **Timeouts of repeated waits**: a timed wait that returned `kErrAgain` goes on with the rest of its timeout if the next system call of the thread is the same one; any other call ends it. A signal handler starts without the timeout of the call it interrupted, which gets it back afterwards. `kFutexWait` is not repeated: each call has its own timeout.
+- **Waiting for files**: `kPoll` waits for pipes, files of services and the end of a process, which is the hang-up of its open `/proc/<pid>/status`. See [docs/poll.md](docs/poll.md).
 - **Listen conversations** of net-srv wait up to 1 s for a connection, so `rshd` no longer asks every 20 ms.
 
 ## 40. Debugging User Processes
