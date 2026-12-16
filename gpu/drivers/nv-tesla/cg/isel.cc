@@ -153,6 +153,7 @@ private:
     Vec<uint32_t> renamed_;  // temp components with tv_ != tcanon_
     Vec<int32_t> tarr_;      // IR temp -> local array index or -1
     Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
+    Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
     Vec<uint32_t> inv_, outv_;
     Vec<uint8_t> in_read_, out_wr_, out_init_;
     Vec<uint8_t> join_;      // per IF instruction: reconvergence with joinat / join
@@ -270,8 +271,8 @@ private:
     }
 
     bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
-    // Loads $a1 with (rel + index - first) * 16 and sets $c to the bounds check against len
-    void rel_index(const Val& rv, uint32_t delta, uint32_t len, uint8_t& c) {
+    // Loads $a1 with (rel + index - first) << shift and sets $c to the bounds check against len
+    void rel_index(const Val& rv, uint32_t delta, uint32_t len, uint8_t shift, uint8_t& c) {
         Val idx = rv;
         if (delta) {
             idx = vr(vnew());
@@ -282,7 +283,7 @@ private:
         emit(mov_imm(0, len), lim);
         c = cnew();
         emit(discard_dst(cwrite(iset(0, kLt, rf(idx), R(0), false), c)), kZ, idx, lim, kZ, 0);
-        emit(shl_a(kA1, 0, 4), kZ, idx, kZ, kZ, 0);
+        emit(shl_a(kA1, 0, shift), kZ, idx, kZ, kZ, 0);
     }
     Val read_temp(uint32_t t, uint8_t c) {
         if (in_local(t)) {
@@ -295,11 +296,11 @@ private:
     uint32_t local_off(uint32_t index, uint8_t c, bool rel) const {
         const int32_t ai = tarr_[index];
         const TempArray& a = m_.arrays[static_cast<uint32_t>(ai)];
-        return abase_[static_cast<uint32_t>(ai)] + (rel ? 0 : (index - a.first) * 16) + c * 4u;
+        return abase_[static_cast<uint32_t>(ai)] + (rel ? 0 : (index - a.first) << ashift_[static_cast<uint32_t>(ai)]) + c * 4u;
     }
     void rel_local(uint32_t index, uint32_t rel, uint8_t rel_comp, uint8_t& c) {
         const TempArray& a = m_.arrays[static_cast<uint32_t>(tarr_[index])];
-        rel_index(read_temp(rel, rel_comp), index - a.first, a.len, c);
+        rel_index(read_temp(rel, rel_comp), index - a.first, a.len, ashift_[static_cast<uint32_t>(tarr_[index])], c);
     }
     uint32_t cbuf_vec4s(uint16_t binding) const {
         for (const auto& cb : m_.cbufs)
@@ -341,7 +342,7 @@ private:
             } else {
                 uint8_t cc;
                 const uint32_t d = vnew();
-                rel_index(read_temp(x.rel, x.rel_comp), x.index, cbuf_vec4s(x.buf), cc);
+                rel_index(read_temp(x.rel, x.rel_comp), x.index, cbuf_vec4s(x.buf), 4, cc);
                 emit(mov(0, kRZ), vr(d));
                 emitp(ld_c(0, bank, c, kA1), kSetTrue(cc), vr(d));
                 v = vr(d);
@@ -596,7 +597,7 @@ private:
 
 bool Isel::prepass() {
     if (!tv_.resize(m_.temps * 4ull) || !tcanon_.resize(m_.temps * 4ull) || !tarr_.resize(m_.temps) ||
-        !abase_.resize(m_.arrays.size()) ||
+        !abase_.resize(m_.arrays.size()) || !acomp_.resize(m_.arrays.size()) || !ashift_.resize(m_.arrays.size()) ||
         !inv_.resize(m_.inputs.size() * 4) || !outv_.resize(m_.outputs.size() * 4) ||
         !in_read_.resize(m_.inputs.size()) || !out_wr_.resize(m_.outputs.size()) || !out_init_.resize(m_.outputs.size()) ||
         !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()))
@@ -607,13 +608,25 @@ bool Isel::prepass() {
     for (uint32_t& v : inv_) v = kNoV;
     for (uint32_t& v : outv_) v = vnew();
     for (uint32_t& b : abase_) b = kNoV;
+    for (uint8_t& c : acomp_) c = 0;
 
     // Arrays accessed with a relative index live in l[]
+    // Elements take the components the program uses: 4, 8 or 16 bytes, as Mesa packs arrays
+    auto touch = [&](uint32_t index, uint8_t comps) {
+        for (uint32_t a = 0; a < m_.arrays.size(); ++a)
+            if (index >= m_.arrays[a].first && index - m_.arrays[a].first < m_.arrays[a].len) acomp_[a] |= comps;
+    };
+    for (const Inst& in : m_.code) {
+        if (in.dst.file == File::kTemp) touch(in.dst.index, in.dst.mask);
+        for (int s = 0; s < 3; ++s)
+            if (in.src[s].file == File::kTemp) touch(in.src[s].index, phys_read(in, s));
+    }
     auto mark = [&](uint32_t index) {
         for (uint32_t a = 0; a < m_.arrays.size(); ++a)
             if (index >= m_.arrays[a].first && index - m_.arrays[a].first < m_.arrays[a].len && abase_[a] == kNoV) {
+                ashift_[a] = static_cast<uint8_t>(acomp_[a] < 2 ? 2 : acomp_[a] < 4 ? 3 : 4);
                 abase_[a] = L_.local_bytes;
-                L_.local_bytes += m_.arrays[a].len * 16;
+                L_.local_bytes += m_.arrays[a].len << ashift_[a];
             }
     };
     for (const Inst& in : m_.code) {
