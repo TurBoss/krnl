@@ -758,7 +758,7 @@ namespace {
 constexpr uint32_t kFmtRgba32f = 0xc0; // G80_SURFACE_FORMAT_RGBA32_FLOAT
 uint32_t units(const CSurf& c) { return c.b128 ? 4 : 1; } // 4-byte texels per copy texel
 Surf2d pitch_of(const CSurf& c, uint32_t l = 0) {
-    return {kVmBase + c.key + l * c.src_stride, c.pitch_px * 4, c.w / units(c), c.h, false, c.b128 ? kFmtRgba32f : kFmtBgra8};
+    return {kVmBase + c.key + l * c.src_stride, c.pitch, c.w / units(c), c.h, false, c.b128 ? kFmtRgba32f : kFmtBgra8};
 }
 Surf2d block_of(const CSurf& c, uint32_t l = 0) {
     return {csurf_va(c) + l * c.layer_bytes, 0, c.w / units(c), c.h, true, c.b128 ? kFmtRgba32f : kFmtBgra8};
@@ -766,10 +766,26 @@ Surf2d block_of(const CSurf& c, uint32_t l = 0) {
 
 // 2D pitch surfaces need 64-byte pitches and 256-byte bases: other targets copy row by row (as zeta_copy)
 bool pitch_aligned(const CSurf& c) {
-    return !((c.pitch_px * 4) & 63) && !(c.key & 0xff) && (c.layers == 1 || !(c.src_stride & 0xff));
+    return !(c.pitch & 63) && !(c.key & 0xff) && (c.layers == 1 || !(c.src_stride & 0xff));
+}
+
+// Rows the 2D engine cannot address in copy texels (pitches of 1- and 2-byte texels, 16-byte texels off their
+// size) copy on M2MF, which takes byte offsets and pitches and rounds the tiled width up to GOBs
+// (Mesa nv50_m2mf_transfer_rect)
+bool csurf_m2mf(const CSurf& c) {
+    const uint32_t tb = 4 * units(c) - 1;
+    return (c.pitch & tb) || (c.key & tb) || (c.layers > 1 && (c.src_stride & tb));
 }
 
 bool csurf_copy_layer(Device& d, const CSurf& c, bool to_pitch, uint32_t l) {
+    if (csurf_m2mf(c)) {
+        Pb pb(d, m2mf_tiled_words(c.h));
+        if (!pb.ok()) return false;
+        const uint32_t row = c.w * 4 < c.pitch ? c.w * 4 : c.pitch;
+        m2mf_tiled(pb, csurf_va(c) + l * c.layer_bytes, c.w * 4, c.h, 0, 0, kVmBase + c.key + l * c.src_stride,
+                   c.pitch, row, c.h, to_pitch);
+        return true;
+    }
     if (pitch_aligned(c)) {
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
@@ -780,7 +796,7 @@ bool csurf_copy_layer(Device& d, const CSurf& c, bool to_pitch, uint32_t l) {
     const Surf2d blk = block_of(c, l);
     const uint32_t tb = 4 * units(c), cw = c.w / units(c);
     for (uint32_t y = 0; y < c.h; ++y) {
-        const uint64_t row = c.key + l * c.src_stride + uint64_t{y} * c.pitch_px * 4, base = row & ~uint64_t{0xff};
+        const uint64_t row = c.key + l * c.src_stride + uint64_t{y} * c.pitch, base = row & ~uint64_t{0xff};
         const uint32_t x = static_cast<uint32_t>(row - base) / tb, w = x + cw;
         const Surf2d line{kVmBase + base, (w * tb + 63) & ~63u, w, 1, false, blk.fmt};
         Pb pb(d, kCopyWords);
@@ -864,19 +880,19 @@ void csurf_dirty(Device& d, uint64_t vram, uint64_t bytes) {
     }
 }
 
-CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px) {
+CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch) {
     for (size_t i = 0; i < a.cs.size(); ++i)
-        if (a.cs[i].key == key && a.cs[i].pitch_px == pitch_px) return &a.cs[i];
+        if (a.cs[i].key == key && a.cs[i].pitch == pitch) return &a.cs[i];
     return nullptr;
 }
 
 // The colour copy of a pitch target, made current (`fill`: the caller overwrites it completely).
 // A layered copy serves single-layer use of its layer 0, which lies at its base.
-CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128,
+CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch, uint32_t w, uint32_t h, bool fill, bool b128,
                      uint32_t layers, uint64_t src_stride) {
     Accel& a = *d.accel;
-    CSurf* c = csurf_find(a, key, pitch_px);
-    if (b128 && ((w & 3) || (key & 15) || (layers > 1 && (src_stride & 15)))) return nullptr; // whole RGBA32_FLOAT texels
+    CSurf* c = csurf_find(a, key, pitch);
+    if (b128 && (w & 3)) return nullptr; // whole RGBA32_FLOAT texels
     if (c && (c->w != w || c->h != h || c->b128 != b128 || c->layers < layers ||
               (layers > 1 && c->src_stride != src_stride))) {
         csurf_release(d, *c);
@@ -888,7 +904,7 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
         // Targets overlapping the new one are resolved and dropped first.
         for (size_t i = 0; i < a.cs.size();) {
             CSurf& o = a.cs[i];
-            if (o.key < key + src_stride * (layers - 1) + uint64_t{pitch_px} * 4 * h && key < o.key + csurf_span(o)) {
+            if (o.key < key + src_stride * (layers - 1) + uint64_t{pitch} * h && key < o.key + csurf_span(o)) {
                 csurf_release(d, o);
                 a.cs[i] = a.cs[a.cs.size() - 1];
                 a.cs.pop();
@@ -897,7 +913,7 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
             }
         }
         CSurf n;
-        n.key = key, n.pitch_px = pitch_px, n.w = w, n.h = h, n.b128 = b128;
+        n.key = key, n.pitch = pitch, n.w = w, n.h = h, n.b128 = b128;
         n.layers = layers, n.src_stride = layers > 1 ? src_stride : 0;
         n.layer_bytes = uint64_t{(w + 15) & ~15u} * ((h + 3) & ~3u) * 4; // whole GOBs (NV50_TILE_SIZE(0))
         const uint64_t bytes = n.layer_bytes * layers;
@@ -1377,12 +1393,12 @@ bool draw_hw(Device& d, const Draw& dr) {
         if (tb[t].levels > 1 ? !tex_mip(d, tb[t]) : !tex_pad(d, tb[t])) return false;
     }
     // Zeta needs a block-linear colour target; without depth a current copy stays the target (order, no load).
-    CSurf* cs = csurf_find(a, dst, dr.pitch_px);
+    CSurf* cs = csurf_find(a, dst, pitch);
     if (cs && !cs->active && !cs->clean) cs = nullptr;
     if (!csurf_unwide(d, cs)) return false;
     if (has_z || cs) {
         if (cs && (cs->w != W || cs->h != H) && !has_z) W = cs->w, H = cs->h;
-        if (!(cs = csurf_acquire(d, dst, dr.pitch_px, W, H, false))) return false;
+        if (!(cs = csurf_acquire(d, dst, pitch, W, H, false))) return false;
     }
     Prog *vp, *fp;
     if (!ff_progs(d, dr, vp, fp)) return false;
@@ -1686,7 +1702,7 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
         copy_rect(pb, pitch_of(c), block_of(c), x, y, x, y, rw, rh);
-        pad_dirty(d, key + uint64_t{y} * c.pitch_px * 4, uint64_t{rh} * c.pitch_px * 4);
+        pad_dirty(d, key + uint64_t{y} * c.pitch, uint64_t{rh} * c.pitch);
         c.last_use = next_seq(d); // still active: the rest of the copy stays newer than the pitch surface
         break;
     }
@@ -1856,7 +1872,7 @@ bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t p
     Surf2d src{kVmBase + key, pitch, pitch / 4, y + h, false};
     for (size_t i = 0; i < a.cs.size(); ++i)
         if (a.cs[i].active && a.cs[i].key == key) {
-            if (x + w > a.cs[i].w || y + h > a.cs[i].h) return false;
+            if (a.cs[i].pitch != pitch || a.cs[i].b128 || x + w > a.cs[i].w || y + h > a.cs[i].h) return false;
             src = block_of(a.cs[i]);
         }
     for (size_t i = 0; i < a.zs.size(); ++i)
@@ -2027,14 +2043,14 @@ bool self_test(Device& d) {
     gpu_idle(d);
     px[0] = d.vrd32(last);
     ok = zs_is(d, depth, kW * kH, 0x3c, zs[0]) && ok && rgb_is(px[0], 0xff8000);
-    CSurf* c = ok ? csurf_acquire(d, color, kW, kW, kH, false) : nullptr;
+    CSurf* c = ok ? csurf_acquire(d, color, kW * 4, kW, kH, false) : nullptr;
     if (c) {
         gpu_idle(d);
         for (uint32_t i = 0; i < kW * kH; ++i) d.vwr32(color + i * 4, 0x5a5a5a5a);
         resolve(d, color, 4);
         gpu_idle(d);
         px[1] = d.vrd32(last);
-        c = rgb_is(px[1], 0xff8000) ? csurf_acquire(d, color, kW, kW, kH, true) : nullptr;
+        c = rgb_is(px[1], 0xff8000) ? csurf_acquire(d, color, kW * 4, kW, kH, true) : nullptr;
     }
     if (c) {
         {
@@ -2307,12 +2323,12 @@ bool fill_2d(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t 
     batch_flush(d);
     // A current colour copy, or one the fill overwrites completely, takes the fill and skips a copy each way.
     uint64_t vram;
-    CSurf* fc = to_vram(d, dst, 4, vram) ? csurf_find(*d.accel, vram, pitch_px) : nullptr;
+    CSurf* fc = to_vram(d, dst, 4, vram) ? csurf_find(*d.accel, vram, pitch_px * 4) : nullptr;
     if (!csurf_unwide(d, fc)) return false;
     if (CSurf* c = fc) {
         const bool full = !x && !y && w == c->w && h == c->h;
         if (uint64_t{x} + w <= c->w && uint64_t{y} + h <= c->h && (c->active || full)) {
-            if ((c = csurf_acquire(d, vram, pitch_px, c->w, c->h, full)) && fill_block(d, *c, x, y, w, h, rgb))
+            if ((c = csurf_acquire(d, vram, pitch_px * 4, c->w, c->h, full)) && fill_block(d, *c, x, y, w, h, rgb))
                 return true;
         }
     }
@@ -2359,7 +2375,7 @@ bool hw_tex_copy(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t 
     batch_flush(d);
     csurf_dirty(d, dv, uint64_t{dst_pitch_px} * dst_h * bpp);
     // A current block-linear colour copy is the up to date source; the pitch surface otherwise.
-    CSurf* c = csurf_find(*d.accel, sv, src_pitch_px);
+    CSurf* c = csurf_find(*d.accel, sv, src_pitch_px * 4);
     if (!csurf_unwide(d, c)) return false;
     const Surf2d src = c && c->active ? block_of(*c) : Surf2d{kVmBase + sv, src_pitch_px * 4, src_pitch_px, src_h, false};
     const Surf2d dst{kVmBase + dv, dst_pitch_px * bpp, dst_pitch_px, dst_h, false, fmt};
@@ -2440,7 +2456,7 @@ bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     uint64_t sv;
     if (!to_vram(d, off, d.base.fb_bytes, sv)) return false;
     // A current colour copy is scanned out as it is once its rendering is done, sparing the resolve.
-    CSurf* c = csurf_find(*d.accel, sv, d.base.pitch / 4);
+    CSurf* c = csurf_find(*d.accel, sv, d.base.pitch);
     if (c && c->b128) c = nullptr; // written back by resolve_colour below
     if (c && (c->active || c->clean) && c->w >= d.base.width && c->h >= d.base.height) {
         wait_seq(d, c->last_use);
