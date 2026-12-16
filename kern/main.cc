@@ -121,6 +121,7 @@ constexpr int32_t kBlockedAnyIrq = -2; // Task::blocked_irq: every line the task
 struct IrqClaim {
     uint32_t slot;
     bool pending; // fired since this task last looked
+    bool woken;   // and the task, which waited for it, is about to
 };
 // An interrupt some task has claimed (kern lock held).
 struct IrqLine {
@@ -4917,19 +4918,22 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     return static_cast<int32_t>(sizeof(msg));
 }
 
-// Shared lines unmask once every owner serviced its device since the last interrupt. An owner that does not
-// wait may have nothing to service, so they also open early, but seldom enough to bound an interrupt storm.
+// Shared lines unmask once every owner serviced its device since the last interrupt, at least those it woke. One
+// that did not wait may have nothing to service: lines open without it, but seldom enough to bound an interrupt storm.
 void irq_unmask_if_serviced(uint32_t irq) {
-    bool outstanding = false;
+    bool outstanding = false, woken = false;
     IrqLine& line = g_irq_lines[irq];
-    for (const IrqClaim& c : line.claims) outstanding |= c.pending;
+    for (const IrqClaim& c : line.claims) {
+        outstanding |= c.pending;
+        woken |= c.pending && c.woken;
+    }
     const uint64_t grace_end = line.fire_tick + kIrqShareGraceTicks;
     if (outstanding && g_timer_ticks < grace_end) {
         if (line.early_tick != g_timer_ticks) {
             line.early_tick = g_timer_ticks;
             line.early = 0;
         }
-        if (line.early >= kIrqEarlyPerTick && (line.held || g_held_irqs.push_back(irq))) {
+        if ((woken || line.early >= kIrqEarlyPerTick) && (line.held || g_held_irqs.push_back(irq))) {
             line.held = true;
             note_timer_deadline(grace_end);
             return;
@@ -4961,7 +4965,7 @@ uint64_t irq_release_held() {
 bool irq_consume(uint32_t irq, uint32_t slot) {
     IrqClaim* c = irq_claim(irq, slot);
     if (!c || !c->pending) return false;
-    c->pending = false;
+    c->pending = c->woken = false;
     irq_unmask_if_serviced(irq);
     return true;
 }
@@ -8366,7 +8370,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         c->pending = false;
     } else {
         if (!g_irq_lines.reserve(irq + 1u) || !t->irqs.reserve(t->irqs.size() + 1u) ||
-            !g_irq_lines[irq].claims.push_back(IrqClaim{t->slot, false})) return abi::kErrNoMem;
+            !g_irq_lines[irq].claims.push_back(IrqClaim{t->slot, false, false})) return abi::kErrNoMem;
         t->irqs.push_back(irq);
     }
     return g_hal->irq_enable(irq) ? abi::kErrOk : abi::kErrInval;
@@ -10006,6 +10010,7 @@ void on_irq(hal::IrqId irq) {
         Task& t = g_tasks[c.slot];
         if (t.state != TaskState::kBlocked || (t.blocked_irq != static_cast<int32_t>(irq) && t.blocked_irq != kBlockedAnyIrq)) continue;
         t.set_state(TaskState::kRunnable);
+        c.woken = true;
         t.blocked_irq = -1;
         t.blocked_svc_idx = -1;
         t.sleep_until_tick = 0;
