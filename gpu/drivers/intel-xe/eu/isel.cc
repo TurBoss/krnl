@@ -829,6 +829,7 @@ const char* Isel::run() {
         if (n > uint64_t{simd} * kMaxCsThreads) return "workgroup needs too many threads";
         p.simd = simd, p.many_threads = n > simd;
     }
+    for (const S::StorageBuf& b : m.sbufs) p.sbuf_mask |= 1u << b.binding;
     if (const char* e = plan_constants()) return e;
     if (const char* e = prologue()) return e;
     plan_scratch();

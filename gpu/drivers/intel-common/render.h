@@ -31,6 +31,7 @@ struct HwCaps {
     bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
     bool compute = true;
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
+    uint32_t storage_range = 0;  // bytes of a storage buffer when graphics stages read them, too
     bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
@@ -138,6 +139,7 @@ struct StageBind {
     HwSurf tex[eu::kMaxTexUnits];
     gpu::pipe::Sampler samp[eu::kMaxTexUnits];
     HwCbuf cb[gpu::pipe::kMaxCbufs];
+    HwCbuf buf[eu::kMaxBufs]; // storage buffers, 0 bytes: unbound
 };
 
 // Draws counting what passes them: samples, primitives after the last vertex stage, primitives streamed out
@@ -193,8 +195,6 @@ struct ComputeSetup {
     uint64_t indirect = 0;         // GPU address of the counts when set
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
     uint32_t driver[1 + eu::kMaxImageUnits][4] = {}; // eu::kDriverCb
-    uint32_t buf_mask = 0;         // storage buffers the program declares
-    HwCbuf buf[eu::kMaxBufs];      // 0 bytes: unbound
     struct ImageSurf {
         uint32_t bti = 0;
         HwSurf surf; // format 0 with pitch 1: RAW buffer

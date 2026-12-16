@@ -97,6 +97,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
+    if (hw.storage_range) c.max_gfx_storage_bufs = P::kMaxGfxStorageBufs, c.max_storage_range = hw.storage_range;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
     if (kCompute && hw.compute) {
@@ -332,7 +333,15 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     return true;
 }
 
-// Textures and constants of a pipe stage that its program reads
+// Storage buffer of whole dwords, below the 4 GiB of the address space
+bool storage_buffer(Device& d, const P::Mem& m, bool writes, HwCbuf& out) {
+    if (!m.size) return true;
+    if (!(writes ? before_gpu_write(d, m) : before_gpu_read(d, m))) return no(d, "storage buffer sync");
+    out.addr = pool_va(d, m), out.bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
+    return true;
+}
+
+// Textures, constants and, for graphics stages, the storage buffers of a pipe stage that its program reads
 bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& sh, StageBind& out) {
     const eu::Program& prog = sh.prog;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
@@ -352,6 +361,8 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
         out.cb[b].cpu = c.cpu, out.cb[b].bytes = c.cpu || c.mem.size ? c.bytes : 0;
         out.cb[b].addr = c.cpu || !c.mem.size ? 0 : pool_va(d, c.mem);
     }
+    for (uint32_t b = 0; stage != P::kStageCs && b < P::kMaxGfxStorageBufs; ++b)
+        if (prog.sbuf_mask >> b & 1 && !storage_buffer(d, st.gfx_sbuf[stage][b], false, out.buf[b])) return false;
     return true;
 }
 
@@ -638,6 +649,8 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
     auto stage = [&](const StageBind& x) {
         for (const HwCbuf& c : x.cb)
             if (!c.cpu && c.bytes) add({c.addr, c.addr + c.bytes});
+        for (const HwCbuf& c : x.buf)
+            if (c.bytes) add({c.addr, c.addr + c.bytes});
         for (const HwSurf& t : x.tex)
             if (t.bound() && !t.local) add(range_of(t));
     };
@@ -768,14 +781,8 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     const S::Module& ir = *st.cs_ir;
     Images images;
     if (!setup_images(d, st, s, images)) return false;
-    for (const S::StorageBuf& sb : ir.sbufs) {
-        const P::Mem& m = st.sbuf[sb.binding];
-        s.buf_mask |= 1u << sb.binding;
-        if (!m.size) continue;
-        if (!(sb.writes ? before_gpu_write(d, m) : before_gpu_read(d, m))) return no(d, "storage buffer sync");
-        // whole dwords, below the 4 GiB of the address space
-        s.buf[sb.binding].addr = pool_va(d, m), s.buf[sb.binding].bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
-    }
+    for (const S::StorageBuf& sb : ir.sbufs)
+        if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, s.stage.buf[sb.binding])) return false;
     if (x.indirect.size) {
         if (!before_gpu_read(d, x.indirect)) return no(d, "indirect buffer sync");
         s.indirect = pool_va(d, x.indirect);

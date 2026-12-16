@@ -15,7 +15,8 @@ struct Gen; // gen.h
 
 // Driver contract:
 //  - Binding table: FS render target n at n; texture unit u at kBtTex + u (sampler state u);
-//    pulled constant buffer Program::pull[k] at kBtCbuf + k (RAW buffer surface, 16 byte granular).
+//    pulled constant buffer Program::pull[k] at kBtCbuf + k (RAW buffer surface, 16 byte granular);
+//    storage buffer b of Program::sbuf_mask at kBtBuf + b (RAW buffer surface of whole dwords).
 //  - Push constants: Program::push lists the vec4s of the push buffer in order (two per GRF); the
 //    driver gathers them from the bound constant buffers into one 3DSTATE_CONSTANT_XS buffer. Entries
 //    with binding kDriverCb hold driver values: VS (vertex id base u32 = indexed ? base_vertex : first,
@@ -29,11 +30,10 @@ struct Gen; // gen.h
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
-//  - CS: storage buffer b at kBtBuf + b (RAW buffer surface of whole dwords), image unit u at ImageAccess::bti (buffer
-//    surfaces of kImageTexels texels each from the start of the level). The push constants are cross-thread constants, followed
-//    per thread by a GRF of 16-bit local ids for each dimension in local_ids; invocation n runs on channel n % simd of
-//    thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface instead, what generations before Gfx9 take, whose
-//    typed messages read too few formats.
+//  - CS: image unit u at ImageAccess::bti (buffer surfaces of kImageTexels texels each from the start of the level). The push
+//    constants are cross-thread constants, followed per thread by a GRF of 16-bit local ids for each dimension in local_ids;
+//    invocation n runs on channel n % simd of thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface
+//    instead, what generations before Gfx9 take, whose typed messages read too few formats.
 // Gfx7.5 differs in (docs/intel-xe.md, Gfx7.5 programs):
 //  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
 //  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
@@ -139,6 +139,7 @@ struct Program {
     uint32_t push_regs = 0;       // constant URB read length in GRFs
     gpu::Vec<PushRef> push;       // 2 * push_regs entries (padding repeats the last)
     gpu::Vec<uint16_t> pull;      // constant buffer bindings read through the data port
+    uint32_t sbuf_mask = 0;       // storage buffers declared
     uint32_t tex_mask = 0;        // texture units sampled
     uint32_t gather_mask = 0;     // Gfx7.5: and of these, gathered from at kBtGather + unit
     uint32_t rect_mask = 0;       // and of these, with coordinates in texels

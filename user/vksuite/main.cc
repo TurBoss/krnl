@@ -4264,20 +4264,38 @@ void test_compute_graphics() {
 
 // Storage buffers read in the vertex, geometry and fragment stage: the last element of a range up to 80 KiB, one
 // past it (0 with robustBufferAccess), then the fragment one after a compute shader wrote it
-void test_storage_graphics() {
-    g_test = "storage-graphics";
+// big: all stages read one range of more than 128 MiB, filled by transfers
+void test_storage_graphics(bool big) {
+    constexpr uint32_t kBig = (160u << 20) + 48;
+    g_test = big ? "storage-range" : "storage-graphics";
+    if (big && C.props.limits.maxStorageBufferRange < kBig) return;
+    for (uint32_t i = 0; i < C.mem.memoryHeapCount; ++i)
+        if (big && (C.mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && C.mem.memoryHeaps[i].size < 4 * VkDeviceSize{kBig}) return;
     const bool gs = C.features.geometryShader, cs = g_compute;
-    const uint32_t range = (C.props.limits.maxStorageBufferRange < 80 * 1024 ? C.props.limits.maxStorageBufferRange : 80 * 1024) & ~15u;
+    const uint32_t range = big ? kBig : (C.props.limits.maxStorageBufferRange < 80 * 1024 ? C.props.limits.maxStorageBufferRange : 80 * 1024) & ~15u;
     const float last[3][4] = {{0.25f, 0, 0, 1}, {0, 0.25f, 0, 0}, {0, 0, 0.25f, 0}};
     Buf b[3];
     VkDescriptorSetLayoutBinding lb[3];
     const VkShaderStageFlags stages[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+    if (big) {
+        b[0] = make_buffer(range + 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+        b[1] = b[2] = b[0];
+        begin();
+        vkCmdFillBuffer(C.cmd, b[0].buf, 0, range - 16, 0x3f800000u);
+        vkCmdUpdateBuffer(C.cmd, b[0].buf, range - 16, 16, last[0]);
+        vkCmdFillBuffer(C.cmd, b[0].buf, range, VK_WHOLE_SIZE, 0x3f800000u);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        submit();
+    }
     for (uint32_t i = 0; i < 3; ++i) {
+        lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages[i], nullptr};
+        if (big) continue;
         b[i] = make_buffer(range + 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         auto* f = reinterpret_cast<float*>(b[i].map);
         for (uint32_t k = 0; k < (range + 256) / 4; ++k) f[k] = k < range / 4 ? 0.0f : 1.0f; // past the range: 1
         memcpy(b[i].map + range - 16, last[i], 16);
-        lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages[i], nullptr};
     }
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     lci.bindingCount = 3, lci.pBindings = lb;
@@ -4339,10 +4357,10 @@ void test_storage_graphics() {
     Rgba px[W * H];
     const uint8_t g = gs ? 64 : 0;
     readback(rt[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
-    expect_px(px, W, W / 2, H / 2, {64, g, 64, 255});
+    expect_px(px, W, W / 2, H / 2, big ? Rgba{static_cast<uint8_t>(gs ? 191 : 128), 0, 0, 255} : Rgba{64, g, 64, 255});
     if (cs) {
         readback(rt[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
-        expect_px(px, W, 3, H - 2, {64, g, 128, 255});
+        expect_px(px, W, 3, H - 2, big ? Rgba{0, 0, 255, 0} : Rgba{64, g, 128, 255});
         free_cs(c);
     }
     vkDestroyPipeline(C.dev, p, nullptr);
@@ -4354,7 +4372,7 @@ void test_storage_graphics() {
     vkDestroyDescriptorPool(C.dev, pool, nullptr);
     vkDestroyPipelineLayout(C.dev, layout, nullptr);
     vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
-    for (Buf& x : b) free_buffer(x);
+    for (uint32_t i = big ? 2 : 0; i < 3; ++i) free_buffer(b[i]);
 }
 
 // Each group of a 3D grid and of a grid beyond one launch of VRAM shared memory runs exactly once
@@ -4583,7 +4601,8 @@ extern "C" int main() { // krnl libc entry
         test_compute_gather();
         test_compute_scratch();
         test_compute_graphics();
-        test_storage_graphics();
+        test_storage_graphics(false);
+        test_storage_graphics(true);
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);
