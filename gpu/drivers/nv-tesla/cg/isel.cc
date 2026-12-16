@@ -736,8 +736,8 @@ bool Isel::prepass() {
     if (st.failed()) return fail("out of memory");
     if (cs_) {
         // shared memory beyond s[], or with atomics (s[] has no atomics before GT200), lives in VRAM
-        if (m_.shared_bytes > kG80SharedMax - 0x10) p_.vram_shared = m_.shared_bytes;
-        p_.shared_bytes = (0x10 + (p_.vram_shared ? 0 : m_.shared_bytes) + 0x3f) & ~0x3fu;
+        if (m_.shared_bytes > kG80SharedMax - kG80SharedBase) p_.vram_shared = m_.shared_bytes;
+        p_.shared_bytes = (kG80SharedBase + (p_.vram_shared ? 0 : m_.shared_bytes) + 0x3f) & ~0x3fu;
         p_.cbuf_mask |= 1;
     }
     return fp_ ? assign_fp_outputs() : true;
@@ -1554,11 +1554,12 @@ void Isel::cs_entry() {
         if (grp[c] != kNoV) return vr(grp[c]);
         const Val t = vr(grp[c] = vnew());
         if (c == 2) {
-            emit(ld_c(0, 0, 2), t);
+            emit(ld_s(0, 0x18, 0), t);
         } else {
-            const Val id = vr(vnew());
+            const Val id = vr(vnew()), base = vr(vnew());
             emit(ld_s_u16(0, 0xc + 2u * c), id);
-            emit(iadd(0, 0, C(0, c)), t, id);
+            emit(ld_s(0, 0x10 + 4u * c, 0), base);
+            emit(iadd(0, 0, R(0)), t, id, kZ, base);
         }
         return t;
     };
@@ -1664,14 +1665,14 @@ void Isel::mem(const Inst& in) {
         const Pred p = kSetTrue(cc);
         if (st) {
             if (g || vram) emit(with_pred(st_g(slot, 0, rf(v[c])), p), v[c], addr, kZ, kZ, 0);
-            else emit(with_pred(st_s(0x10 + 4u * c, rf(v[c]), kA1), p), kZ, kZ, kZ, v[c], 0);
+            else emit(with_pred(st_s(kG80SharedBase + 4u * c, rf(v[c]), kA1), p), kZ, kZ, kZ, v[c], 0);
             continue;
         }
         const Val d = vr(res[c] = res_vreg(in, c, alias));
         emit(mov(0, kRZ), d);
         if (!atom) {
             if (g || vram) emitp(ld_g(0, slot, 0), p, d, addr);
-            else emitp(ld_s(0, 0x10 + 4u * c, kA1), p, d);
+            else emitp(ld_s(0, kG80SharedBase + 4u * c, kA1), p, d);
             continue;
         }
         AtomSub op = kAtomAdd;

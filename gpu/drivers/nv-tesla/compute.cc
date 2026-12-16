@@ -28,7 +28,7 @@ enum : uint32_t {
     cLinkedTsc = 0x0378, cCodeCbFlush = 0x0380, cUnk0384 = 0x0384, cGridId = 0x0388, cGridDim = 0x03a4,
     cSharedSize = 0x03a8, cBlockdimXy = 0x03ac, cBlockdimZ = 0x03b0, cStartId = 0x03b4, cRegMode = 0x03b8,
     cTexLimits = 0x03bc, cBindTsc = 0x03c0, cBindTic = 0x03c4, cSetProgramCb = 0x03c8, cTexCacheCtl = 0x03d0,
-    cGlobal = 0x0400,
+    cGlobal = 0x0400, cUserParam = 0x0600,
 };
 
 } // namespace
@@ -266,6 +266,7 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         pb.mthd(kCp, cCbAddr, 0 << 8 | cb_index(kStageCp, 0));
         pb.hdr(kCp, cCbData, sizeof(words) / 4, true);
         for (uint32_t w : words) pb.word(w);
+        pb.mthd(kCp, cUserParamCount, 3u << 8); // s[0x10] launch base group, latched per LAUNCH (Mesa grid z)
         pb.mthd(kCp, cStartId, pr->off);
         pb.mthd(kCp, cSharedSize, p.shared_bytes);
         pb.mthd(kCp, cRegAllocTemp, p.alloc_temp);
@@ -278,11 +279,11 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         for (uint32_t y = 0; y < g[1]; y += ny)
             for (uint32_t x = 0; x < g[0]; x += nx) {
                 const uint32_t w = g[0] - x < nx ? g[0] - x : nx, h = g[1] - y < ny ? g[1] - y : ny;
-                Pb pb(d, 14);
+                // VRAM shared slots are per launch: the previous launch must be done with them
+                if (p.vram_shared && (x || y || z)) gpu_wait_idle(d);
+                Pb pb(d, 10);
                 if (!pb.ok()) return false;
-                pb.mthd(kCp, cCbAddr, 0 << 8 | cb_index(kStageCp, 0));
-                pb.hdr(kCp, cCbData, 3, true);
-                pb.word(x), pb.word(y), pb.word(z);
+                pb.mthd(kCp, cUserParam, x, y, z);
                 pb.mthd(kCp, cGridDim, h << 16 | w);
                 pb.mthd(kCp, cLaunch, 0);
                 pb.mthd(kCp, mSerialize, 0);

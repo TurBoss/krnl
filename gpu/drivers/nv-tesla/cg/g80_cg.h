@@ -28,14 +28,15 @@ namespace fb::nvt {
 //    G80Program::inputs order (non-flat before flat). FP_INTERPOLANT_CTRL = interp_ctrl | map_start << 8.
 //  - FP outputs: colour n component c in $r(4n + c) at exit; depth in $r(result_count - 1).
 //  - CS (COMPUTE class, STRIPED registers, $r0 = thread id at entry): one launch covers a 2D grid of groups,
-//    c[0] holds per launch / dispatch values:
-//      0x00 uvec3 group id of launch group (0, 0) (z: the launch's slice), 0x10 uvec3 group counts,
+//    s[0x10] uvec3 group id of launch group (0, 0) (z: the launch's slice), USER_PARAM latched per LAUNCH.
+//    c[0] holds per dispatch values: 0x10 uvec3 group counts,
 //      0x20 + 4b storage buffer binding b: bound bytes / 4 (accesses beyond read 0 and are dropped).
-//    Storage buffer binding b is g[b], b < kG80CsBufs. shared_bytes is SHARED_SIZE (s[] user data at 0x10).
+//    Storage buffer binding b is g[b], b < kG80CsBufs. shared_bytes is SHARED_SIZE (user data at kG80SharedBase).
 //    With vram_shared, all shared memory is g[kG80SharedSlot] at (ctaid.y * nctaid.x + ctaid.x) * vram_shared.
 //    flush_slot: g[kG80FlushSlot] maps kG80FlushBytes of scratch read by memory barriers.
 inline constexpr uint32_t kG80LocalMax = 0x10000; // l[] per thread the hardware addresses (Mesa nv50 max_tls_space)
 inline constexpr uint32_t kG80SharedMax = 0x4000;  // SHARED_SIZE limit, the first 0x10 bytes the hardware writes
+inline constexpr uint32_t kG80SharedBase = 0x20;   // after the hardware words and the launch base user params
 inline constexpr uint32_t kG80CsBufs = 14, kG80SharedSlot = 14, kG80FlushSlot = 15;
 inline constexpr uint32_t kG80FlushBytes = 0x800;
 
