@@ -616,6 +616,7 @@ struct GlContext : GlClientArrays {
     uint8_t   cs[kGlCsBytes];
     size_t    cs_pos;
     uint32_t  submissions;
+    bool      imm_pending; // a Begin/End draw waits to be merged with the next one (glsl_flush_pending)
 
     // Batched screen-space triangles (pass 0 + multitexture pass 1 + float-native WARP)
     ScreenTri         tri_batch[kMaxBatchTris];
@@ -927,6 +928,8 @@ uint8_t* upload_cs(size_t want, size_t& avail);
 bool upload_submit(size_t cs_bytes);
 void flush_cs();
 void cs_reserve(size_t bytes);
+// Emits the pending Begin/End draw; anything written to the command stream after it goes behind it
+void glsl_flush_pending();
 void cs_push(uint32_t v);
 void flush_tris();
 const Mat4& get_mvp();

@@ -99,13 +99,16 @@ bool upload_submit(size_t cs_bytes) {
 
 void flush_cs() {
     GlContext& g = ctx();
+    if (g.imm_pending) glsl_flush_pending();
     if (g.cs_pos == 0u) return;
     if (!drm_submit_cs(cs_buf(), g.cs_pos)) set_err(GL_INVALID_OPERATION);
     g.cs_pos = 0u;
 }
 
 void cs_reserve(size_t bytes) {
-    if (ctx().cs_pos + bytes > kGlCsBytes) flush_cs();
+    GlContext& g = ctx();
+    if (g.imm_pending) glsl_flush_pending();
+    if (g.cs_pos + bytes > kGlCsBytes) flush_cs();
 }
 
 void cs_push(uint32_t v) {

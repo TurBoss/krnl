@@ -180,6 +180,16 @@ struct GlslState {
     uint8_t imm_locs[kMaxAttribs];
     uint32_t imm_nlocs = 0;
     GLenum imm_mode = 0;
+    // Begin/End draw not yet emitted: a following one with the same pipe state and layout is appended to it
+    struct Pending {
+        Vec<float> data;
+        Vec<uint32_t> idx;
+        Vec<uint16_t> idx16;
+        GLenum mode = 0;
+        uint32_t n = 0, nlocs = 0;
+        uint8_t locs[kMaxAttribs];
+        const ProgObj* prog = nullptr;
+    } pend;
     bool draw_points = false; // the draw being prepared renders GL_POINTS
     Vec<uint32_t> cache[kKeyCount];
     const ProgObj* cb_owner[2] = {}; // program whose constants are bound per stage
@@ -210,6 +220,8 @@ void emit(uint32_t key, const uint32_t* w, uint32_t n) {
     bool same = c.size() == n;
     for (uint32_t i = 0; same && i < n; ++i) same = c[i] == w[i];
     if (same) return;
+    // The pending draw goes first and may set the same keys
+    if (ctx().imm_pending) glsl_flush_pending();
     c.clear();
     if (!c.append(w, n)) c.clear();
     push_words(w, n);
@@ -1233,6 +1245,7 @@ uint32_t mirror(uint32_t id) {
 // data of the draw being assembled.
 bool stream_reserve(uint32_t bytes) {
     GlslState* st = S();
+    if (ctx().imm_pending) glsl_flush_pending();
     if (2u * bytes > st->stream_bytes) {
         uint32_t sz = st->stream_bytes ? st->stream_bytes : 1u << 20;
         while (sz < 2u * bytes) sz *= 2u;
@@ -3190,36 +3203,33 @@ ProgObj* imm_material_program(ProgObj* p, uint32_t n) {
 }
 } // namespace
 
-void glsl_imm_end() {
-    GlContext& g = ctx();
+namespace {
+// Draws n Begin/End vertices of nlocs interleaved float4 attributes (locations locs) with the bound state;
+// edges: per-vertex edge flags or null, idx / idx16: index scratch of non-native modes
+void imm_emit(GLenum mode, const float* data, uint32_t n, uint32_t nlocs, const uint8_t* locs, const uint8_t* edges,
+              Vec<uint32_t>& idx, Vec<uint16_t>& idx16) {
     GlslState* st = S();
-    // The program resolved at glBegin (a combined GLSL and ARB program is kept in ff_cur)
-    ProgObj* p = glsl_active() && !(st->ff_cur && st->ff_cur->mix_src == st->cur) ? st->cur : st->ff_cur;
-    if (!p) { st->imm.clear(); return; }
-    const uint32_t n = st->imm_nlocs ? static_cast<uint32_t>(st->imm.size() / (st->imm_nlocs * 4u)) : 0u;
-    p = imm_material_program(p, n);
-    st->imm_mat.clear();
-    st->imm_mat_on = false;
-    const uint32_t stride = st->imm_nlocs * 16u;
     abi::PipePrim prim;
-    const bool native = native_prim(st->imm_mode, prim);
-    const bool fb_ok = !g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE;
-    if (!n || !g.ready || !fb_ok || (!native && !build_tris(st->imm_mode, nullptr, n))) { st->imm.clear(); return; }
-    emit_program_state(*p);
-    // Interleaved float4 per active location, one vertex buffer slot per location
-    const uint32_t bytes = n * stride;
-    const bool edges = edge_flags_used(st->imm_mode) && st->imm_edge.size() == n;
-    if (!stream_reserve(bytes + 16u + (native ? 0u : idx_bytes()) + (edges ? edge_bytes(n) : 0u))) {
-        st->imm.clear();
-        return;
+    const bool native = native_prim(mode, prim);
+    if (!native) {
+        Vec<uint32_t> seq;
+        if (!seq.resize(n)) return;
+        for (uint32_t i = 0; i < n; ++i) seq[i] = i;
+        if (!to_triangles(mode, seq.data(), n, idx)) return;
+        // 16-bit indices when every vertex fits
+        if (n <= 0x10000u) {
+            if (!idx16.resize(idx.size())) return;
+            for (size_t i = 0; i < idx.size(); ++i) idx16[i] = static_cast<uint16_t>(idx[i]);
+        }
     }
-    const uint32_t off = stream_put(st->imm.data(), bytes);
-    emit_edge_flags(edges ? st->imm_edge.data() : nullptr, n);
-    st->imm.clear();
-    st->imm_edge.clear();
+    const uint32_t ib = n <= 0x10000u ? 2u : 4u, stride = nlocs * 16u, bytes = n * stride;
+    const uint32_t nidx = native ? 0u : static_cast<uint32_t>(idx.size());
+    if (!stream_reserve(bytes + 16u + nidx * ib + 16u + (edges ? edge_bytes(n) : 0u))) return;
+    const uint32_t off = stream_put(data, bytes);
+    emit_edge_flags(edges, n);
     uint32_t w[2 + 4 * kMaxAttribs];
-    for (uint32_t i = 0; i < st->imm_nlocs; ++i) {
-        const uint32_t loc = st->imm_locs[i];
+    for (uint32_t i = 0; i < nlocs; ++i) {
+        const uint32_t loc = locs[i];
         uint32_t v[6];
         hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
         v[1] = loc, v[2] = st->stream_h, v[3] = off + i * 16u, v[4] = stride, v[5] = 0;
@@ -3227,10 +3237,73 @@ void glsl_imm_end() {
         w[2 + i * 4] = loc, w[3 + i * 4] = loc, w[4 + i * 4] = static_cast<uint32_t>(abi::PipeFmt::kR32G32B32A32Float);
         w[5 + i * 4] = 0;
     }
-    hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + st->imm_nlocs * 4);
-    w[1] = st->imm_nlocs;
-    emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + st->imm_nlocs * 4);
-    draw_range(st->imm_mode, n);
+    hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + nlocs * 4);
+    w[1] = nlocs;
+    emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + nlocs * 4);
+    if (native) {
+        uint32_t d[6];
+        hdr(d, GpuCmdOp::kPipeDraw, 6);
+        d[1] = static_cast<uint32_t>(prim), d[2] = 0, d[3] = n, d[4] = 1, d[5] = 0;
+        push_words(d, 6);
+    } else if (nidx) {
+        draw_indexed_stream(abi::PipePrim::kTriangles, ib == 2u ? static_cast<const void*>(idx16.data()) : idx.data(),
+                            nidx, ib, 0, 0, n - 1u);
+    }
+}
+
+// Independent primitives of one mode concatenate without changing what is drawn (GL 2.1 section 2.6.1)
+bool imm_mergeable(GLenum mode) { return mode == GL_POINTS || mode == GL_LINES || mode == GL_TRIANGLES || mode == GL_QUADS; }
+constexpr uint32_t kPendMaxVerts = 0x10000u;
+} // namespace
+
+void glsl_flush_pending() {
+    GlContext& g = ctx();
+    if (!g.imm_pending) return;
+    g.imm_pending = false;
+    GlslState::Pending& pd = S()->pend;
+    imm_emit(pd.mode, pd.data.data(), pd.n, pd.nlocs, pd.locs, nullptr, pd.idx, pd.idx16);
+    pd.data.clear();
+}
+
+void glsl_imm_end() {
+    GlContext& g = ctx();
+    GlslState* st = S();
+    // The program resolved at glBegin (a combined GLSL and ARB program is kept in ff_cur)
+    ProgObj* p = glsl_active() && !(st->ff_cur && st->ff_cur->mix_src == st->cur) ? st->cur : st->ff_cur;
+    if (!p) { st->imm.clear(); return; }
+    const uint32_t n = st->imm_nlocs ? static_cast<uint32_t>(st->imm.size() / (st->imm_nlocs * 4u)) : 0u;
+    ProgObj* const p0 = p;
+    p = imm_material_program(p, n);
+    st->imm_mat.clear();
+    st->imm_mat_on = false;
+    const GLenum mode = st->imm_mode;
+    const bool fb_ok = !g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE;
+    if (!n || !g.ready || !fb_ok) { st->imm.clear(); return; }
+    emit_program_state(*p);
+    const bool edges = edge_flags_used(mode) && st->imm_edge.size() == n;
+    // Merged while nothing was written to the command stream since the pending draw, which is what the
+    // state emission above leaves untouched when the pipe state equals that of the pending draw
+    const bool batch = !edges && p == p0 && imm_mergeable(mode) && n <= kPendMaxVerts;
+    GlslState::Pending& pd = st->pend;
+    if (batch && g.imm_pending && pd.prog == p && pd.mode == mode && pd.nlocs == st->imm_nlocs &&
+        pd.n + n <= kPendMaxVerts && !__builtin_memcmp(pd.locs, st->imm_locs, st->imm_nlocs)) {
+        if (!pd.data.append(st->imm.data(), size_t{n} * st->imm_nlocs * 4u)) set_err(GL_OUT_OF_MEMORY);
+        pd.n += n;
+    } else {
+        glsl_flush_pending();
+        if (batch) {
+            pd.data.clear();
+            if (!pd.data.append(st->imm.data(), size_t{n} * st->imm_nlocs * 4u)) set_err(GL_OUT_OF_MEMORY);
+            pd.mode = mode, pd.n = n, pd.nlocs = st->imm_nlocs, pd.prog = p;
+            __builtin_memcpy(pd.locs, st->imm_locs, st->imm_nlocs);
+            g.imm_pending = true;
+        } else {
+            imm_emit(mode, st->imm.data(), n, st->imm_nlocs, st->imm_locs, edges ? st->imm_edge.data() : nullptr, st->idx,
+                     pd.idx16);
+        }
+    }
+    st->imm.clear();
+    st->imm_edge.clear();
 }
 
 void glsl_vertex_attrib(GLuint index) {
