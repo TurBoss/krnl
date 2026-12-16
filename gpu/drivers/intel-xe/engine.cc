@@ -413,6 +413,21 @@ bool request_batch(Engine& e, uint64_t va) {
 
 uint32_t request_overhead(const Engine& e) { return e.kind == EngineKind::kRender ? 6 + 6 + 4 + 12 + 4 : 6 + 4 + 8 + 4; }
 
+// Without a request the GT stays at the firmware's boot clock. The limits are in units of 50 MHz, requests and the
+// current clock in thirds of it (__gen6_rps_get_freq_caps(), gen6_rps_set(), intel_rps_get_cagf()).
+void gt_set_max_clock(Device& d) {
+    constexpr uint32_t kRpnSwReq = 0xa008, kRpStat1 = 0x1381b4, kRpStateCap = 0x145998, kUnitsPerCap = 3;
+    const uint32_t cap = d.rd(kRpStateCap), max = cap & 0xff, min = cap >> 16 & 0xff;
+    auto mhz = [](uint32_t units) { return units * 50 / kUnitsPerCap; };
+    auto current = [&] { return d.rd(kRpStat1) >> 11 & 0x1ff; };
+    const uint32_t before = current();
+    if (!max) return d.log("gt: no clock limits reported, keeping MHz ", mhz(before));
+    d.wr(kRpnSwReq, max * kUnitsPerCap << 23);
+    (void)d.wait_for([&] { return current() >= max * kUnitsPerCap; }, 10000);
+    d.log("gt: clock range MHz ", min * 50, " to ", max * 50);
+    d.log("gt: clock MHz ", mhz(before), " raised to ", mhz(current()));
+}
+
 // GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS (intel_mocs.c:615-684) and the PPGTT.
 bool gt_init(Device& d) {
     if (!fw_get(d, kFwGt | kFwRender)) return d.fail("gt: forcewake failed"); // held while the engines are in use
@@ -428,6 +443,7 @@ bool gt_init(Device& d) {
     if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->pml4 = table_page(d))) return d.fail("gt: PPGTT allocation failed");
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
+    gt_set_max_clock(d);
     d.on_map = on_map;
     d.on_unmap = on_unmap;
     return true;
