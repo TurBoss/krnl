@@ -218,6 +218,7 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     if (s.compare != abi::kPipeNone) x.ShadowFunction = cmp_func(static_cast<abi::PipeCompare>(s.compare), kShadowCmp);
     x.LODPreClampMode = SAMPLER_STATE::CLAMP_MODE_OGL;
     x.MinLOD = clampf(s.min_lod, 0.0f, kHwMaxLod), x.MaxLOD = clampf(s.max_lod, 0.0f, kHwMaxLod);
+    if (s.mip == abi::PipeMipFilter::kNone && x.MinLOD > 0.0f) x.MinLOD = 0.0f, x.MagModeFilter = x.MinModeFilter; // always the base level
     x.TextureLODBias = clampf(s.lod_bias, -16.0f, 15.0f);
     if (t.type == kSurftypeCube && !s.cube_faces) {
         // seamless cube filtering, all coordinates in CUBE mode (i965 genX_state_upload.c)

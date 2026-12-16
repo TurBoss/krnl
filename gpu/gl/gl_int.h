@@ -952,6 +952,8 @@ inline bool buf_name_ok(const GlContext& g, uint32_t id) {
     return !g.core || !id || (g.buf_names.has(id) && !(b && b->deleted));
 }
 bool xfb_ok();
+// Enum passed as a float parameter; 0 for values that are none
+inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u; }
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return ctx().glsl != nullptr; } // GL_PRIMITIVE_RESTART
 // Buffer textures (gl_texbuf.cc)

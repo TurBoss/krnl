@@ -3409,7 +3409,7 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     GlTexture* tp = param_tex(target);
     if (!tp) return;
     GlTexture& t = *tp;
-    const GLenum e = static_cast<GLenum>(v[0]);
+    const GLenum e = float_enum(v[0]);
     const bool rect = t.target == GL_TEXTURE_RECTANGLE;
     bool ok = true;
     const bool ms = tgt_ms(tex_tgt(t.target));
@@ -3439,8 +3439,8 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
         break;
     case GL_TEXTURE_SWIZZLE_RGBA:
         ok = ctx().glsl;
-        for (int i = 0; i < 4; ++i) ok = ok && swizzle_ok(static_cast<GLenum>(v[i]));
-        for (int i = 0; ok && i < 4; ++i) t.swizzle[i] = static_cast<GLenum>(v[i]);
+        for (int i = 0; i < 4; ++i) ok = ok && swizzle_ok(float_enum(v[i]));
+        for (int i = 0; ok && i < 4; ++i) t.swizzle[i] = float_enum(v[i]);
         break;
     default:                      ok = false; break;
     }
@@ -3916,7 +3916,7 @@ void glLightModelfv(GLenum pname, const GLfloat* params) {
     if (pname == GL_LIGHT_MODEL_AMBIENT) for (int i = 0; i < 4; ++i) g.light_model_amb[i] = params[i];
     else if (pname == GL_LIGHT_MODEL_LOCAL_VIEWER) g.light_local_viewer = params[0] != 0.0f;
     else if (pname == GL_LIGHT_MODEL_TWO_SIDE) g.light_two_side = params[0] != 0.0f;
-    else g.color_ctrl = static_cast<GLenum>(params[0]);
+    else g.color_ctrl = float_enum(params[0]);
 }
 
 void glLightModeli(GLenum pname, GLint param) {
@@ -4003,7 +4003,7 @@ namespace {
 void fog_set(GLenum pname, GLfloat v) {
     state_changed(kSgFf | kSgBuiltin);
     GlContext& g = ctx();
-    const GLenum e = v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u;
+    const GLenum e = float_enum(v);
     switch (pname) {
     case GL_FOG_MODE:
         if (e != GL_LINEAR && e != GL_EXP && e != GL_EXP2) return set_err(GL_INVALID_ENUM);

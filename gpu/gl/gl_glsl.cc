@@ -2071,11 +2071,11 @@ void emit_textures(const ProgObj& p) {
         }
         if (t && !glsl_tex_complete(*t, unit_sampling(g, unit, *t))) t = nullptr;
         const GlSampling* sm = t ? &unit_sampling(g, unit, *t) : nullptr;
-        const bool mip = t && sm->min_filter != GL_NEAREST && sm->min_filter != GL_LINEAR;
-        // Sampled level range: [base_level, max_level] within the defined chain (GL 2.1 section 3.8.10)
+        // Level range [base_level, max_level] within the defined chain (GL 2.1 section 3.8.10); texel fetches
+        // reach all of them with any filter
         const uint32_t base = t && t->base_level > 0 ? static_cast<uint32_t>(t->base_level) : 0u;
         uint32_t last = base;
-        while (mip && last + 1u < t->pipe_levels && static_cast<int32_t>(last) < t->max_level &&
+        while (t && last + 1u < t->pipe_levels && static_cast<int32_t>(last) < t->max_level &&
                (t->pipe_defined >> (last + 1u) & 1u))
             ++last;
         using T = gpu::shader::TexTarget;
