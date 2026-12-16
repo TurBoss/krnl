@@ -83,12 +83,15 @@ struct Vm {
 
 // Cached system memory the GPU reaches through kVmSysBase: readback without uncached BAR reads, and uploads the
 // CPU fills with wide stores for M2MF or 2D copies into VRAM (slots, so filling overlaps copying)
-// The report page after the data holds the sequence the 3D engine writes once earlier PGRAPH work is done.
+// A separate report page, mapped after the data, holds the sequence the 3D engine writes once earlier PGRAPH work
+// is done.
 struct Staging {
     static constexpr uint32_t kSlots = 4, kReportBytes = 4096;
-    volatile uint8_t* cpu = nullptr; // bytes of data, then kReportBytes of report
+    volatile uint8_t* cpu = nullptr;
     uint64_t phys = 0;
     uint32_t bytes = 0;
+    volatile uint32_t* report = nullptr;
+    uint64_t report_phys = 0;
     bool mapped = false; // in the channel VM
     uint32_t slot_seq[kSlots]{}; // report sequence after the last copy out of each upload slot, 0 = free
     uint32_t next_slot = 0;
@@ -142,8 +145,8 @@ inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<
 bool vm_init(Device& d);
 void vm_join(Device& d, uint64_t inst);
 void vm_flush(Device& d, uint32_t engine);
-// Maps the physically contiguous system memory [phys, phys + bytes) at kVmSysBase in the channel VM
-bool vm_map_sys(Device& d, uint64_t phys, uint64_t bytes);
+// Maps the physically contiguous system memory [phys, phys + bytes) at kVmSysBase + off in the channel VM
+bool vm_map_sys(Device& d, uint64_t off, uint64_t phys, uint64_t bytes);
 // True when a PRAMIN write to VRAM `vram` reads back at the CPU address `cpu`.
 bool cpu_shows_vram(Device& d, volatile uint8_t* cpu, uint64_t vram);
 bool bar1_linear(Device& d, uint64_t at);

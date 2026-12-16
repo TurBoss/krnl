@@ -127,7 +127,8 @@ const Chip* chip_find(uint32_t chipset) {
     return nullptr;
 }
 
-// Readback staging: 256 KiB of contiguous DMA memory (the kDmaAlloc limit) at a fixed driver window
+// Readback staging: 256 KiB of contiguous DMA memory (the kDmaAlloc limit) at a fixed driver window, its report
+// page in an allocation of its own after it
 void stage_alloc(Device& d) {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     const uintptr_t va = driver_fixed_va(0x0000001000300000ULL);
@@ -137,10 +138,12 @@ void stage_alloc(Device& d) {
     const uintptr_t va = driver_fixed_va(0x10300000U);
 #endif
     constexpr uint32_t kBytes = 256u * 1024u;
-    uint64_t pa;
-    if (!d.sys.dma_alloc(va, kBytes + Staging::kReportBytes, pa))
+    static_assert(kBytes <= abi::kDmaAllocMaxPages * 4096u);
+    uint64_t pa, rpa;
+    if (!d.sys.dma_alloc(va, kBytes, pa) || !d.sys.dma_alloc(va + kBytes, Staging::kReportBytes, rpa))
         return d.log("probe: no DMA staging memory, readback through BAR1");
     d.stage.cpu = reinterpret_cast<volatile uint8_t*>(va), d.stage.phys = pa, d.stage.bytes = kBytes;
+    d.stage.report = reinterpret_cast<volatile uint32_t*>(va + kBytes), d.stage.report_phys = rpa;
 }
 
 } // namespace nvt

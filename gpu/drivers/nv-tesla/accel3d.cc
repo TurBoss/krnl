@@ -1383,11 +1383,12 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
 bool stage_map(Device& d) {
     Staging& st = d.stage;
     if (!st.bytes || st.mapped) return st.bytes != 0;
-    if (!(st.mapped = vm_map_sys(d, st.phys, uint64_t{st.bytes} + Staging::kReportBytes))) {
+    if (!(st.mapped = vm_map_sys(d, 0, st.phys, st.bytes) &&
+                      vm_map_sys(d, st.bytes, st.report_phys, Staging::kReportBytes))) {
         d.log("stage: system memory window not mapped, staging off at phys ", st.phys);
         return (st.bytes = 0), false;
     }
-    *reinterpret_cast<volatile uint32_t*>(st.cpu + st.bytes) = 0;
+    *st.report = 0;
     st.report_seq = 0;
     d.log("stage: DMA staging bytes ", st.bytes, " at phys ", st.phys);
     return true;
@@ -1395,9 +1396,7 @@ bool stage_map(Device& d) {
 
 namespace {
 
-volatile uint32_t* stage_report(Device& d) {
-    return reinterpret_cast<volatile uint32_t*>(d.stage.cpu + d.stage.bytes);
-}
+volatile uint32_t* stage_report(Device& d) { return d.stage.report; }
 
 // 3D QUERY_GET of the next sequence into the report page (Mesa nv50_screen_fence_emit), unlike a fence, which
 // passes once PFIFO handed the methods on; `drain` serializes 2D and 3D first for data the CPU reads next.
