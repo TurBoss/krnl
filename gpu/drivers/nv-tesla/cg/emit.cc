@@ -120,7 +120,8 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
     gpu::shader::Module looped;
     const bool loop = m.stage == gpu::shader::Stage::kGeometry && m.gs_invocations > 1;
     const char* e = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr;
-    // FP results merged into their precolored registers cannot spill: without the merge again if allocation fails
+    // FP results merged into their precolored registers and texture tuples read in place of their copies cannot
+    // spill: without both again if allocation fails
     for (int pass = 0; pass < 2 && !e; ++pass) {
         p = G80Program{};
         cg::Lir L;
@@ -129,7 +130,7 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
         if (!e) e = cg::drop_dead(L);
         if (!e) e = cg::vector_stores(L);
         if (!e) e = cg::vector_loads(L);
-        if (!e) e = cg::tuple_moves(L);
+        if (!e) e = cg::tuple_moves(L, pass == 0);
         if (!e) e = cg::if_convert(L);
         if (!e) e = cg::fuse_conditions(L);
         if (!e) e = cg::coalesce(L, pass == 0);

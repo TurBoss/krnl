@@ -536,7 +536,7 @@ const char* if_convert(Lir& L) {
 // "op $r ..; mov tuple.k $r" with $r dead after the copy becomes "op tuple.k ..", and "mov $d tuple.k" with the
 // uses of $d in the block before $d dies renamed to tuple.k disappears. Only within a block and only for values
 // that die there, so no live range grows beyond what the copies already held.
-const char* tuple_moves(Lir& L) {
+const char* tuple_moves(Lir& L, bool results) {
     Live lv;
     if (const char* e = liveness(L, lv)) return e;
     const size_t nv = L.vregs.size(), n = L.code.size();
@@ -595,15 +595,29 @@ const char* tuple_moves(Lir& L) {
                 if (other) continue;
                 x.slot[0] = Ref{d.v, d.sub, 0};
                 drop[i] = 1, touched[d.v] = 1, any = true;
-            } else if (L.vregs[s.v].size > 1 && scalar(d) && !mv.partial) { // result: uses of d read the component
-                if (!dead_after(b, i, d.v, stop)) continue;
-                bool ok = stop == lv.bstart[b + 1] || !reads(L.code[stop], d.v);
-                for (uint32_t k = i + 1; k < stop && ok; ++k) ok = drop[k] || !writes(L.code[k], s.v);
-                if (stop < lv.bstart[b + 1]) ok = ok && !writes(L.code[stop], s.v);
+            } else if (results && L.vregs[s.v].size > 1 && scalar(d) && !mv.partial) { // result: uses of d read the component
+                // reads of d up to its next full write (renamed there too) or the block end, where d must be dead;
+                // the tuple unwritten meanwhile
+                const uint32_t end = lv.bstart[b + 1];
+                bool ok = true;
+                stop = end;
+                for (uint32_t k = i + 1; k < end && ok; ++k) {
+                    if (drop[k]) continue;
+                    const LInst& x = L.code[k];
+                    if (writes(x, d.v)) {
+                        stop = k;
+                        ok = !x.partial && !x.predicated() && !writes(x, s.v);
+                        break;
+                    }
+                    ok = !writes(x, s.v);
+                }
+                if (ok && stop == end) ok = !((lv.lout[b * lv.words + d.v / 32] >> (d.v % 32)) & 1);
                 if (!ok) continue;
-                for (uint32_t k = i + 1; k < stop; ++k)
-                    for (Ref& r : L.code[k].slot)
-                        if (r.v == d.v) r = Ref{s.v, static_cast<uint8_t>(s.sub + r.sub), r.half};
+                for (uint32_t k = i + 1; k <= stop && k < end; ++k)
+                    for (unsigned sl = 0; sl < kSlots; ++sl) {
+                        Ref& r = L.code[k].slot[sl];
+                        if (r.v == d.v && !((L.code[k].defs >> sl) & 1)) r = Ref{s.v, static_cast<uint8_t>(s.sub + r.sub), r.half};
+                    }
                 drop[i] = 1, any = true;
             }
         }

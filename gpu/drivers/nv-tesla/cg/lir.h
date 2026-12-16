@@ -140,7 +140,7 @@ const char* drop_dead(Lir& L);
 const char* vector_stores(Lir& L);
 const char* vector_loads(Lir& L);
 // peep.cc: copies into and out of texture tuples fold into the defs and uses of their values
-const char* tuple_moves(Lir& L);
+const char* tuple_moves(Lir& L, bool results);
 // peep.cc: small IF / ELSE arms become predicated instructions
 const char* if_convert(Lir& L);
 // peep.cc: compares feeding only a $c test write the $c register themselves
