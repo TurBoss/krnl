@@ -499,7 +499,7 @@ ecm_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -device qemu-xhci,id=xhci ${hub} -device usb-net,bus=xhci.0,port=${hub:+1.}1,netdev=net0,mac=52:54:00:12:34:56 \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
-    'cls=0c:03 .* drv=net-srv ' \
+    '\[sh\] 52:54:00:12:34:56 ' \
     '\[sh\] dhcp=OK\(lease\) ip=10\.0\.2\.15/24' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
     '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
