@@ -361,10 +361,20 @@ uint32_t map_poly_mode(abi::PipePolyMode m) {
     }
 }
 
+// Depth in the DB layout: a single-level BO (pipe_zs_size) or a level of a depth texture (pipe_tex_size)
+bool db_layout(const P::Surface& s) {
+    return s.driver_zs || (!s.pitch && s.tex_width && P::fmt_info(s.fmt).kind == P::kDepth);
+}
+bool zs_surf_layout(const P::Surface& s, GcnZsLayout& l) {
+    if (s.driver_zs) return gcn_zs_layout(s.fmt, s.width, s.height, s.pitch, l);
+    if (db_layout(s)) return !s.layer && gcn_zs_level(s.fmt, s.tex_width, s.tex_height, s.levels, s.level, l);
+    return gcn_zs_layout(s.fmt, s.width, s.height, s.pitch, l);
+}
+
 // Why the DB cannot render zs (layout l); nullptr when it can. Linear depth surfaces stay with the CPU.
 const char* zs_refusal(const P::Surface& zs, GcnZsLayout& l, uint32_t& val) {
-    if (!gcn_zs_layout(zs.fmt, zs.width, zs.height, zs.pitch, l)) return val = pipe_ev(zs.fmt), "depth target format";
-    if (!zs.driver_zs) return "depth target layout";
+    if (!zs_surf_layout(zs, l)) return val = pipe_ev(zs.fmt), "depth target format";
+    if (!db_layout(zs)) return "depth target layout";
     if (zs.mem.vram & 255u) return "depth target alignment";
     if (l.total > zs.mem.size) return "depth target size";
     return nullptr;
@@ -373,6 +383,15 @@ const char* zs_refusal(const P::Surface& zs, GcnZsLayout& l, uint32_t& val) {
 uint64_t pipe_zs_size_hook(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) {
     GcnZsLayout l;
     return gcn_zs_layout(fmt, width, height, pitch, l) ? l.total : 0u;
+}
+
+// Depth textures the shaders sample (2D, any levels) take the DB layout of every level
+uint64_t pipe_tex_size_hook(FbDev*, const P::Texture& t) {
+    GcnZsLayout l;
+    if (P::fmt_info(t.fmt).kind != P::kDepth || t.depth != 1u || t.samples > 1u ||
+        (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect))
+        return 0u;
+    return gcn_zs_level(t.fmt, t.width, t.height, t.levels, 0u, l) ? l.total : 0u;
 }
 
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
@@ -422,8 +441,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
             if (tb.tex.target != abi::PipeTexTarget::k1D &&
                 tb.tex.target != abi::PipeTexTarget::k2D &&
                 tb.tex.target != abi::PipeTexTarget::k3D) return no(d, "texture target", pipe_ev(tb.tex.target));
-            if (!map_tex_fmt(tb.tex.fmt).valid || map_tex_fmt(tb.tex.fmt).internal ||
-                P::fmt_info(tb.tex.fmt).kind == P::kDepth)
+            if (!map_tex_fmt(tb.tex.fmt).valid || map_tex_fmt(tb.tex.fmt).internal)
                 return no(d, "texture format", pipe_ev(tb.tex.fmt));
         }
         return true;
@@ -544,8 +562,21 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint32_t src_stride = tb.tex.pitch ? tb.tex.pitch : tb.tex.width * tf.bpp;
             uint32_t pitch_px = src_stride / tf.bpp;
             uint64_t tex_mc = d->vram_mc_base + tb.tex.mem.vram;
-            // DB layout (internal blits): tile index 0, pitch in 8x8 tiles (Mesa ac_tile_mode_index)
-            const bool db_tiled = tb.tex.driver_zs;
+            // DB layout: tile index 0, pitch in 8x8 tiles (Mesa ac_tile_mode_index). Depth textures the shaders
+            // sample (pitch 0) take level 0 of their layout and the mip chain the texture unit pow2-pads
+            const bool zs_chain = tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind == P::kDepth;
+            const bool db_tiled = tb.tex.driver_zs || zs_chain;
+            uint32_t base_lvl = 0u, last_lvl = 0u;
+            GcnZsLayout zl;
+            if (db_tiled && !tb.tex.pitch &&
+                (zs_chain ? gcn_zs_level(tb.tex.fmt, tb.tex.width, tb.tex.height, tb.tex.levels, 0u, zl)
+                          : gcn_zs_layout(tb.tex.fmt, tb.tex.width, tb.tex.height, 0u, zl))) {
+                pitch_px = zl.pitch_px;
+                if (zs_chain) {
+                    last_lvl = tb.tex.max_level < tb.tex.levels - 1u ? tb.tex.max_level : tb.tex.levels - 1u;
+                    base_lvl = tb.tex.base_level < last_lvl ? tb.tex.base_level : last_lvl;
+                }
+            }
             if (db_tiled) pitch_px = (pitch_px + 7u) & ~7u;
             // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
             const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
@@ -589,8 +620,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             t[3] = abi::cpu_to_le32(static_cast<uint32_t>(s0) |
                                     (static_cast<uint32_t>(s1) << 3) |
                                     (static_cast<uint32_t>(s2) << 6) |
-                                    (static_cast<uint32_t>(s3) << 9) |
+                                    (static_cast<uint32_t>(s3) << 9) | (base_lvl << 12) | (last_lvl << 16) |
                                     ((db_tiled ? 0u : 9u) << 20) | // TILING_INDEX: 0 DB, 9 LINEAR_GENERAL
+                                    ((last_lvl ? 1u : 0u) << 25) | // POW2_PAD of mip chains, as Mesa sets it
                                     (hw_type << 28));  // TYPE: 8=1D, 9=2D, 10=3D
             t[4] = abi::cpu_to_le32(((depth - 1u) & 0x1FFFu) | (((pitch_px - 1u) & 0x3FFFu) << 13));
             t[5] = 0u;
@@ -607,8 +639,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint32_t cmp_f = (tb.samp.compare != abi::kPipeNone)
                                        ? map_cmp(static_cast<abi::PipeCompare>(tb.samp.compare)) : 0u;
             sm[0] = abi::cpu_to_le32(cl_x | (cl_y << 3) | (cl_z << 6) | (cmp_f << 9));
-            sm[1] = 0u; // base level 0 (LINEAR_GENERAL)
-            sm[2] = abi::cpu_to_le32((mag_f << 20) | (min_f << 22));
+            // LOD clamp (u4.8) and MIP_FILTER (NONE / POINT / LINEAR) for mip chains; others sample level 0
+            auto lod8 = [](float v) { return v > 0.0f ? (v < 15.0f ? static_cast<uint32_t>(v * 256.0f) : 15u << 8) : 0u; };
+            const uint32_t mip_f = !last_lvl || tb.samp.mip == abi::PipeMipFilter::kNone ? 0u
+                                   : tb.samp.mip == abi::PipeMipFilter::kNearest       ? 1u : 2u;
+            sm[1] = abi::cpu_to_le32(last_lvl ? lod8(tb.samp.min_lod) | (lod8(tb.samp.max_lod) << 12) : 0u);
+            sm[2] = abi::cpu_to_le32((mag_f << 20) | (min_f << 22) | (mip_f << 26));
             sm[3] = 0u;
         }
         return ttab_mc;
@@ -693,7 +729,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil);
     if (has_zs) {
         GcnZsLayout l;
-        gcn_zs_layout(st.zs.fmt, st.zs.width, st.zs.height, st.zs.pitch, l); // checked by pipe_draw_supported
+        zs_surf_layout(st.zs, l); // checked by pipe_draw_supported
         if (st.zs.driver_zs) gcn_zs_seen(d, st.zs.mem.vram, st.zs.fmt, st.zs.width, st.zs.height, st.zs.pitch);
         const bool is_z24s8 = l.stencil;
         const uint32_t pitch_tile = l.pitch_px >> 3, height_tile = l.height_px >> 3;
@@ -701,7 +737,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const uint32_t zh8 = (height_tile > 0u) ? (height_tile - 1u) : 0u;
         const uint32_t zslice = (pitch_tile * height_tile > 0u) ? (pitch_tile * height_tile - 1u) : 0u;
         const uint64_t db_mc = d->vram_mc_base + st.zs.mem.vram;
-        const uint32_t zbase = static_cast<uint32_t>(db_mc >> 8);
+        const uint32_t zbase = static_cast<uint32_t>((db_mc + l.z_off) >> 8);
         pm4_set_context_reg(emit, 0x2803Cu, 0u); // DB_DEPTH_INFO
         pm4_set_context_reg(emit, kCtxDbZInfo, l.db_fmt | (kGcnDbTileModeIndex << 20));
         if (is_z24s8) {
@@ -1152,7 +1188,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     uint32_t zs_val = FbDev::kPipeNoReasonVal;
     const char* zs_why = (cd || cs) ? zs_refusal(st.zs, l, zs_val) : nullptr;
     // Only linear depth may be cleared by the CPU; the DB layout is the GPU's alone
-    if (zs_why && st.zs.driver_zs) return no(d, zs_why, zs_val);
+    if (zs_why && db_layout(st.zs)) return no(d, zs_why, zs_val);
     if (need_sw || zs_why) {
         P::Clear sc = c;
         if (!need_sw) sc.mask &= ~abi::kPipeClearColor;
@@ -1211,7 +1247,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
 
     // Whole planes fill by CP DMA (a constant does not depend on the tiling); scissored or stencil-masked clears draw
     if (gpu_zs) {
-        gcn_zs_seen(d, st.zs.mem.vram, st.zs.fmt, st.zs.width, st.zs.height, st.zs.pitch);
+        if (st.zs.driver_zs) gcn_zs_seen(d, st.zs.mem.vram, st.zs.fmt, st.zs.width, st.zs.height, st.zs.pitch);
         const P::Rect r = clear_rect(st, st.zs.width, st.zs.height);
         const bool whole = r.x == 0u && r.y == 0u && r.w == st.zs.width && r.h == st.zs.height;
         if (r.w == 0u || r.h == 0u) {
@@ -1228,7 +1264,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
                 // Z_24 words hold the depth in bits 0-23 (Mesa samples them as IMG_DATA_FORMAT_8_24)
                 zval = static_cast<uint32_t>(static_cast<double>(cl) * 16777215.0 + 0.5);
             }
-            if (cd && !gcn_emit_dma_fill(d, db_mc, zval, static_cast<uint32_t>(l.z_bytes))) return false;
+            if (cd && !gcn_emit_dma_fill(d, db_mc + l.z_off, zval, static_cast<uint32_t>(l.z_bytes))) return false;
             const uint32_t sb = c.stencil;
             if (cs && !gcn_emit_dma_fill(d, db_mc + l.s_off, sb * 0x01010101u, static_cast<uint32_t>(l.s_bytes)))
                 return false;
@@ -1291,7 +1327,7 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
         if (ss.fmt != ds.fmt) return val = pipe_ev(ss.fmt), "depth blit between formats";
         if (!is_draw_depth(ds.fmt)) return val = pipe_ev(ds.fmt), "depth blit format";
         if (const char* why = zs_refusal(ds, l, val)) return why;
-        if (ss.driver_zs && zs_refusal(ss, l, val)) return "depth blit source layout";
+        if (db_layout(ss) && zs_refusal(ss, l, val)) return "depth blit source layout";
     } else if (!map_cb_fmt(ds.fmt).valid || map_cb_fmt(ds.fmt).internal) {
         return val = pipe_ev(ds.fmt), "blit destination format";
     }
@@ -1323,8 +1359,10 @@ bool blit_draw(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surf
     tb.tex.mem = ss.mem, tb.tex.fmt = ss.fmt, tb.tex.target = abi::PipeTexTarget::k2D;
     tb.tex.width = ss.width, tb.tex.height = ss.height, tb.tex.pitch = ss.pitch;
     GcnZsLayout sl;
-    if (ss.driver_zs && gcn_zs_layout(ss.fmt, ss.width, ss.height, ss.pitch, sl))
+    if (db_layout(ss) && zs_surf_layout(ss, sl)) {
+        tb.tex.mem = {ss.mem.vram + sl.z_off, sl.z_bytes};
         tb.tex.driver_zs = true, tb.tex.pitch = sl.pitch_px * sl.z_bpp;
+    }
     tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
     // Depth and unscaled blits sample the nearest texel; linear filtering only for scaled colour
     tb.samp.min = tb.samp.mag = depth || !scaled ? abi::PipeFilter::kNearest : filter;
@@ -1353,8 +1391,9 @@ void tex_view(P::TexBinding& tb, uint64_t vram, uint64_t size, P::PipeFmt f, uin
 // packed texels as 8_24 and their words (stencil in bits 24-31); returns the stencil shift
 uint32_t z24s8_views(const P::Surface& ss, P::TexBinding& zv, P::TexBinding& sv) {
     GcnZsLayout l;
-    if (ss.driver_zs && gcn_zs_layout(ss.fmt, ss.width, ss.height, ss.pitch, l)) {
-        tex_view(zv, ss.mem.vram, l.z_bytes, P::PipeFmt::kZ24UnormS8Uint, ss.width, ss.height, l.pitch_px * 4u, true);
+    if (db_layout(ss) && zs_surf_layout(ss, l)) {
+        tex_view(zv, ss.mem.vram + l.z_off, l.z_bytes, P::PipeFmt::kZ24UnormS8Uint, ss.width, ss.height,
+                 l.pitch_px * 4u, true);
         tex_view(sv, ss.mem.vram + l.s_off, l.s_bytes, P::PipeFmt::kR8Uint, ss.width, ss.height, l.pitch_px, true);
         return 0u;
     }
@@ -1410,7 +1449,7 @@ bool zs_detile_draw(GcnDev* d, const P::Surface& ss, const GcnZsLayout& l, const
     c.fmt = P::PipeFmt::kR32Uint, c.width = pitch_px, c.height = sr.h, c.pitch = pitch_px * 4u;
     c.mem = {dst_vram, uint64_t{pitch_px} * 4u * sr.h};
     st->ncolor = 1u;
-    tex_view(st->tex[1][0], ss.mem.vram, l.z_bytes, l.z_bpp == 2u ? P::PipeFmt::kR16Uint : P::PipeFmt::kR32Uint,
+    tex_view(st->tex[1][0], ss.mem.vram + l.z_off, l.z_bytes, l.z_bpp == 2u ? P::PipeFmt::kR16Uint : P::PipeFmt::kR32Uint,
              ss.width, ss.height, l.pitch_px * l.z_bpp, true);
     if (l.stencil)
         tex_view(st->tex[1][1], ss.mem.vram + l.s_off, l.s_bytes, P::PipeFmt::kR8Uint, ss.width, ss.height, l.pitch_px,
@@ -1493,17 +1532,26 @@ bool zs_write(GcnDev* d, const P::Surface& ds, uint32_t x, uint32_t y, uint32_t 
         const bool ok = l.stencil ? blit_z24s8(d, ds, dr, ls, tc)
                                   : blit_draw(d, ds, dr, ls, {0u, 0u, w, n}, abi::PipeFilter::kNearest, false, false);
         if (!ok) return false;
-        gcn_zs_seen(d, ds.mem.vram, ds.fmt, ds.width, ds.height, ds.pitch);
+        if (ds.driver_zs) gcn_zs_seen(d, ds.mem.vram, ds.fmt, ds.width, ds.height, ds.pitch);
     }
     return true;
 }
 
-// Depth texture as the surface of its only level
-P::Surface zs_tex_surface(const P::Texture& t) {
+// Level of a depth texture as gpu-srv makes its surface: a driver_zs BO or a level of the driver layout
+P::Surface zs_tex_surface(const P::Texture& t, uint32_t level) {
     P::Surface s;
-    s.mem = t.mem, s.fmt = t.fmt, s.width = t.width, s.height = t.height;
-    s.pitch = t.width * P::fmt_info(t.fmt).bytes, s.driver_zs = t.driver_zs;
+    s.mem = t.mem, s.fmt = t.fmt, s.level = level, s.target = t.target;
+    s.width = t.width >> level ? t.width >> level : 1u, s.height = t.height >> level ? t.height >> level : 1u;
+    if (t.driver_layout) {
+        s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels;
+    } else {
+        s.pitch = s.width * P::fmt_info(t.fmt).bytes, s.driver_zs = t.driver_zs;
+    }
     return s;
+}
+bool zs_tex(const P::Texture& t, uint32_t level, uint32_t layer) {
+    return P::fmt_info(t.fmt).kind == P::kDepth && !layer && level < t.levels &&
+           (t.driver_zs || t.driver_layout);
 }
 
 } // namespace
@@ -1552,18 +1600,18 @@ bool hw_read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint3
 bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, const void* data) {
     GcnDev* d = gcn_dev(self);
-    if (!tex.driver_zs || level || layer) return no(d, "driver layout texture");
+    if (!zs_tex(tex, level, layer)) return no(d, "driver layout texture");
     if (!d->ring_ready) return no(d, "no command ring");
-    return zs_write(d, zs_tex_surface(tex), x, y, w, h, static_cast<const uint8_t*>(data),
+    return zs_write(d, zs_tex_surface(tex, level), x, y, w, h, static_cast<const uint8_t*>(data),
                     size_t{w} * P::fmt_info(tex.fmt).bytes);
 }
 
 bool pipe_tex_read_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                         uint32_t w, uint32_t h, void* data) {
     GcnDev* d = gcn_dev(self);
-    if (!tex.driver_zs || level || layer) return no(d, "driver layout texture");
+    if (!zs_tex(tex, level, layer)) return no(d, "driver layout texture");
     if (!d->ring_ready) return no(d, "no command ring");
-    return zs_read(d, zs_tex_surface(tex), x, y, w, h, static_cast<uint8_t*>(data),
+    return zs_read(d, zs_tex_surface(tex, level), x, y, w, h, static_cast<uint8_t*>(data),
                    size_t{w} * P::fmt_info(tex.fmt).bytes);
 }
 
@@ -1573,11 +1621,11 @@ bool zs_blit(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surfac
              bool mirror_x, bool mirror_y, bool& handled) {
     handled = false;
     if (ds.fmt != ss.fmt) return false;
-    if (ds.driver_zs && ds.fmt == P::PipeFmt::kZ24UnormS8Uint) {
+    if (db_layout(ds) && ds.fmt == P::PipeFmt::kZ24UnormS8Uint) {
         GcnZsLayout l;
         uint32_t val = FbDev::kPipeNoReasonVal;
         if (const char* why = zs_refusal(ds, l, val)) return handled = true, no(d, why, val);
-        if (!ss.driver_zs && ((ss.mem.vram & 255u) || (ss.pitch & 255u))) return false;
+        if (!db_layout(ss) && ((ss.mem.vram & 255u) || (ss.pitch & 255u))) return false;
         handled = true;
         const float tc[4] = {static_cast<float>(sr.x + (mirror_x ? sr.w : 0u)),
                              static_cast<float>(sr.y + (mirror_y ? sr.h : 0u)),
@@ -1586,7 +1634,7 @@ bool zs_blit(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surfac
         gcn_pipe_flush_rt(d);
         return blit_z24s8(d, ds, dr, ss, tc);
     }
-    if (!ss.driver_zs || ds.driver_zs || dr.w != sr.w || dr.h != sr.h) return false;
+    if (!db_layout(ss) || db_layout(ds) || dr.w != sr.w || dr.h != sr.h) return false;
     // Unscaled DB layout to linear (GL's flipped copies into depth textures): rows mirrored on the way out
     handled = true;
     const uint32_t bpp = P::fmt_info(ds.fmt).bytes;
@@ -1618,7 +1666,7 @@ bool pipe_blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr,
 
     // DB layout depth/stencil: DMA copies only whole surfaces of one layout
     const P::FmtInfo& zfi = P::fmt_info(ds.fmt);
-    const bool db_zs = ds.driver_zs || ss.driver_zs;
+    const bool db_zs = db_layout(ds) || db_layout(ss);
     GcnZsLayout dl;
     if (d->ring_ready && ds.driver_zs && ss.driver_zs && ds.fmt == ss.fmt && !mirror_x && !mirror_y &&
         ds.width == ss.width && ds.height == ss.height && ds.pitch == ss.pitch &&
@@ -1727,6 +1775,7 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_clear          = pipe_clear_hook;
     b.pipe_blit           = pipe_blit_hook;
     b.pipe_zs_size        = pipe_zs_size_hook;
+    b.pipe_tex_size       = pipe_tex_size_hook;
     b.pipe_tex_write      = pipe_tex_write_hook;
     b.pipe_tex_read       = pipe_tex_read_hook;
     b.hw_vram_free        = hw_vram_free_hook;
