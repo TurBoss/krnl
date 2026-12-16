@@ -52,6 +52,7 @@ inline constexpr uint32_t kSamplerStateBytes = 16;
 inline constexpr uint32_t kMaxAttrs = 32, kSwizAttrs = 16; // of a fragment shader, and those 3DSTATE_SBE_SWIZ covers
 inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
 inline constexpr uint32_t kBtBuf = kBtCbuf + kMaxPullBufs, kMaxBufs = 32, kBtImage = kBtBuf + kMaxBufs, kMaxImageUnits = 32;
+inline constexpr uint32_t kBtGather = kBtImage + kMaxImageUnits; // surfaces for gather4 of Program::gather_mask units
 inline constexpr uint32_t kBtEnd = 240;         // binding table indices from here on are reserved
 inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
 inline constexpr uint32_t kMaxCsThreads = 64;   // of a workgroup
@@ -87,6 +88,7 @@ struct CgOptions {
     uint32_t pull_bufs = 0;       // constant buffer bindings that are only pulled, a bit each
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool src0_alpha = false;      // FS: targets after the first get the alpha of output 0 for alpha to coverage
+    uint8_t prim_id_shift = 0;    // FS: the hardware's primitive ids are shifted right by this
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
     bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
@@ -94,7 +96,7 @@ struct CgOptions {
     const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
     // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel; 0 for the
-    // entry is r g b a. Used where surfaces have none, before Gfx7.5.
+    // entry is r g b a. Used where surfaces have none, before Gfx7.5. On Gfx7.5 bits 12..15: gathers of r g b a give integer 1.
     uint16_t tex_swizzle[kMaxTexUnits] = {};
     // GS on Gfx6
     const gpu::Vec<StreamOut>* streams = nullptr; // stream output
@@ -132,6 +134,7 @@ struct Program {
     gpu::Vec<PushRef> push;       // 2 * push_regs entries (padding repeats the last)
     gpu::Vec<uint16_t> pull;      // constant buffer bindings read through the data port
     uint32_t tex_mask = 0;        // texture units sampled
+    uint32_t gather_mask = 0;     // Gfx7.5: and of these, gathered from at kBtGather + unit
     uint32_t rect_mask = 0;       // and of these, with coordinates in texels
     uint32_t grfs = 0;            // registers used
     uint32_t insts = 0;
@@ -154,6 +157,7 @@ struct Program {
     gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
     uint32_t fs_first_slot = 0;   // VUE slot of the first attribute read in order, 0: the swizzles reach all
     uint32_t bary_mask = 0;       // FS: barycentric modes delivered in the payload (kBary* bits)
+    bool prim_id = false;         // FS: reads the primitive id
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
