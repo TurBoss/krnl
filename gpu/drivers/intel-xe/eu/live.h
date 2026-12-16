@@ -36,6 +36,7 @@ template <class F> void for_bits(const uint32_t* b, size_t words, F f) {
 struct Nodes {
     const Vec<VReg>& regs;
     uint32_t payload; // payload GRFs g2 .. payload - 1 take part, g0 and g1 stay reserved
+    uint32_t mrfs;    // message payloads are in message registers when the generation has them
     Vec<uint32_t> base, node_of;
     uint32_t nv = 0, units = 0;
 
@@ -49,6 +50,9 @@ struct Nodes {
         return true;
     }
     uint32_t size_of(uint32_t n) const { return n < nv ? regs[n].size : 1u; }
+    bool in_mrf(uint32_t n) const {
+        return mrfs && n < nv && (regs[n].kind == RegKind::kPayload || regs[n].kind == RegKind::kLastPayload);
+    }
 
     template <class F> void src(const VInst& v, uint32_t s, F f) const {
         uint32_t first, n;

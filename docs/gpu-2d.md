@@ -83,7 +83,8 @@ Messages carry up to `kDrmShmMaxBytes` (64 KiB; 4 KiB on sparc, mips and 32-bit 
 
 | Driver | Fill, copy | Composite | Text |
 |---|---|---|---|
-| intel-gen6 | blitter, 1, 2 and 4 bytes per pixel | CPU | blitter, opaque 1 bpp |
+| intel-gen6, Haswell | blitter, 1, 2 and 4 bytes per pixel, else 3D engine | 3D engine | 3D engine, `kBlitMono1bpp` on the blitter |
+| intel-gen6, Sandy Bridge | blitter, 1, 2 and 4 bytes per pixel | CPU | blitter, opaque 1 bpp |
 | intel-xe | blitter, 1, 2, 3 and 4 bytes per pixel | 3D engine | 3D engine, also `kBlitMono1bpp` |
 | amd-gcn | hooks for 32 bpp, else 3D engine | 3D engine | 3D engine |
 | nv-fermi | hooks for 32 bpp, else 3D engine | 3D engine | 3D engine |
@@ -96,11 +97,11 @@ Details and limits:
 
 - **Packed 24-bit** surfaces are rendered as an `R8` target of three times the width, one colour per byte column.
   Above a third of the largest texture size (5461 pixels on most GPUs) they are drawn by the CPU.
-- **Pitch:** a target needs a pitch that is a multiple of `FbDev::pipe_2d_pitch` (intel-xe 1, nv-tesla 64, nv-fermi 128,
+- **Pitch:** a target needs a pitch that is a multiple of `FbDev::pipe_2d_pitch` (Intel 1, nv-tesla 64, nv-fermi 128,
   amd-gcn 256). The server's own choice always fits; a surface with another client pitch is drawn by the CPU.
 - **Sources** that overlap the target, lie in system memory or cannot be sampled in place are copied to VRAM first.
 - **nv-fermi** cannot render `B4G4R4A4`, so `kArgb4444` destinations use the CPU.
-- **`kBlitMono1bpp`** into `kA8` is drawn by the CPU.
+- **`kBlitMono1bpp`** into `kA8` takes the low byte of both colours; the pipe draws it like the other formats.
 - **virgl** renders only to the front and back buffer. Offscreen 2D surfaces are in system memory.
 
 `/dev/fb0/ctl` counts the commands executed by GPU and CPU in `draw_hw` and `draw_sw`.

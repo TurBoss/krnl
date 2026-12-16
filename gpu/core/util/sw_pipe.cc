@@ -78,7 +78,7 @@ struct VsOut {
     uint32_t dst[4]; // attribute offsets per component (kNone = unused)
 };
 
-enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsConst };
+enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsConst };
 struct FsIn {
     uint32_t reg;
     uint8_t kind;
@@ -425,7 +425,7 @@ struct Ctx {
 
     // Geometry shader: the VS output of every input (vertices hold the inputs), the open output primitive
     Vec<uint32_t> gins;
-    uint32_t gprim_in = kNone, gcount = 0, gn = 0, gnext = 0;
+    uint32_t gprim_in = kNone, ginv_in = kNone, gcount = 0, gn = 0, gnext = 0;
     int32_t ga = -1, gb = -1;
     bool in_gs = false;
     uint32_t prim_id = 0, layers = 1, cur_layer = 0;
@@ -644,6 +644,7 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kFrontFace) in.kind = kFsFrontFace;
             else if (io.sem == Sem::kPointCoord) in.kind = kFsPointCoord;
             else if (io.sem == Sem::kPrimitiveId && !gsp) in.kind = kFsPrimId;
+            else if (io.sem == Sem::kLayer) in.kind = kFsLayer;
             else if (vs_find(io.sem, io.index) != kNone) {
                 const bool flat = io.interp == Interp::kFlat || io.sem == Sem::kPrimitiveId || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
                 const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
@@ -674,8 +675,9 @@ bool Ctx::setup_link() {
         if (!gins.resize(n)) return false;
         for (uint32_t i = 0; i < n; ++i) {
             const shader::Io& io = ip::input(gsp, i);
-            gins[i] = io.sem == Sem::kPrimitiveId ? kNone : ip::find_output(vsp, io.sem, io.index);
+            gins[i] = shader::gs_prim_input(io.sem) ? kNone : ip::find_output(vsp, io.sem, io.index);
             if (io.sem == Sem::kPrimitiveId) gprim_in = i;
+            if (io.sem == Sem::kInvocationId) ginv_in = i;
         }
         if (4 * n > words) words = 4 * n;
     }
@@ -970,8 +972,12 @@ void Ctx::geometry(const int32_t* slots, uint32_t n) {
         for (uint32_t i = 0; i < nin; ++i)
             for (uint32_t c = 0; c < 4; ++c) gm.in(i, k)->v[c][0] = i == gprim_in ? prim_id : at[4 * i + c];
     }
-    in_gs = true, gcount = gn = 0;
-    gm.run(1, false);
+    in_gs = true;
+    for (uint32_t i = 0; i < ip::info(gsp).gs_invocations; ++i) {
+        if (ginv_in != kNone) gm.in(ginv_in, 0)->v[0][0] = i;
+        gcount = gn = 0;
+        gm.run(1, false);
+    }
     in_gs = false;
 }
 
@@ -1488,8 +1494,8 @@ void Ctx::prim_setup(const Tri& t) {
                 __builtin_memcpy(&v, t.flat + off + c, 4);
                 r.v[c][0] = r.v[c][1] = r.v[c][2] = r.v[c][3] = v;
             }
-        } else if (in.kind == kFsFrontFace || in.kind == kFsPrimId) {
-            const uint32_t v = in.kind == kFsPrimId ? prim_id : t.front ? ~0u : 0u;
+        } else if (in.kind == kFsFrontFace || in.kind == kFsPrimId || in.kind == kFsLayer) {
+            const uint32_t v = in.kind == kFsPrimId ? prim_id : in.kind == kFsLayer ? cur_layer : t.front ? ~0u : 0u;
             for (uint32_t c = 0; c < 4; ++c) r.v[c][0] = r.v[c][1] = r.v[c][2] = r.v[c][3] = v;
         }
     }

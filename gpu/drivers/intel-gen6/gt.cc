@@ -19,6 +19,18 @@ bool wake(Device& d, uint32_t set, uint32_t ack, bool masked) {
 
 } // namespace
 
+void Device::fifo_wait() const {
+    constexpr uint32_t kFree = 0x7f, kReserved = 20, kTimeoutUs = 10000;
+    if (!fifo_free && !wait_for([&] {
+            const uint32_t n = rd(reg::kGtFifoCtl) & kFree;
+            return n > kReserved ? (fifo_free = n - kReserved) != 0 : false;
+        }, kTimeoutUs)) {
+        log("gt: register write queue full");
+        return;
+    }
+    --fifo_free;
+}
+
 // Keeps the GT awake for as long as the driver runs: register writes to a sleeping GT are lost.
 bool forcewake_get(Device& d) {
     bool ok;
