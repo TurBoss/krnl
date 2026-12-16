@@ -171,6 +171,16 @@ constexpr uint32_t  kShSpiPgmRsrc3Vs            = 0x0B118u;
 constexpr uint32_t  kShSpiPgmLoVs               = 0x0B120u;
 constexpr uint32_t  kShSpiUserDataVs0           = 0x0B130u;
 
+// Compute SH registers (gfx6.json / gfx8.json)
+constexpr uint32_t  kShComputeNumThreadX        = 0x0B81Cu; // X, Y, Z consecutive
+constexpr uint32_t  kShComputePgmLo             = 0x0B830u; // LO, HI
+constexpr uint32_t  kShComputePgmRsrc1          = 0x0B848u; // RSRC1, RSRC2
+constexpr uint32_t  kShComputeResourceLimits    = 0x0B854u;
+constexpr uint32_t  kShComputeStaticThreadMgmtSe0 = 0x0B858u; // SE0, SE1
+constexpr uint32_t  kShComputeTmpringSize       = 0x0B860u;
+constexpr uint32_t  kShComputeStaticThreadMgmtSe2 = 0x0B864u; // SE2, SE3 (CIK / VI)
+constexpr uint32_t  kShComputeUserData0         = 0x0B900u;
+
 // Context Registers (SET_CONTEXT_REG base 0x28000)
 constexpr uint32_t  kCtxDbRenderControl         = 0x28000u;
 constexpr uint32_t  kCtxDbCountControl          = 0x28004u;
@@ -271,6 +281,7 @@ constexpr uint32_t  kCoherShKcActionEna         = 1u << 27;
 constexpr uint32_t  kCoherShIcActionEna         = 1u << 29;
 constexpr uint32_t  kCoherCb0DestBaseEna        = 1u << 6;
 constexpr uint32_t  kCoherDbDestBaseEna         = 1u << 14;
+constexpr uint32_t  kCoherTcWbActionEna         = 1u << 18; // VI: L2 write back (TC_ACTION_ENA alone invalidates)
 constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1ActionEna |
                                                   kCoherCbActionEna | kCoherDbActionEna |
                                                   kCoherShKcActionEna | kCoherShIcActionEna |
@@ -281,6 +292,11 @@ constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
 constexpr uint32_t  kEventIdxEop                = 5u;
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 constexpr uint32_t  kPm4WriteData               = 0x37u;
+constexpr uint32_t  kPm4DispatchDirect          = 0x15u;
+constexpr uint32_t  kPm4DispatchIndirect        = 0x16u;
+constexpr uint32_t  kPm4PfpSyncMe               = 0x42u;
+constexpr uint32_t  kPm4ShaderTypeCompute       = 1u << 1; // type 3 header SHADER_TYPE of compute packets
+constexpr uint32_t  kEventCsPartialFlush        = 7u;
 
 // VGT Primitive Types
 constexpr uint32_t  kVgtPrimPointList           = 1u;
@@ -320,6 +336,11 @@ constexpr uint32_t  kGcnImgFmt32_32_32_32       = 14u;
 constexpr uint32_t  kGcnImgFmt5_6_5             = 16u;
 constexpr uint32_t  kGcnImgFmt1_5_5_5           = 17u;
 constexpr uint32_t  kGcnImgFmt4_4_4_4           = 19u;
+constexpr uint32_t  kGcnImgFmt10_11_11          = 6u;
+constexpr uint32_t  kGcnImgFmt5_9_9_9           = 34u;
+constexpr uint32_t  kGcnImgFmtBc1               = 35u; // BC2 .. BC5 follow
+// Texel buffer elements: index * stride of 16-byte texels stays within the 32-bit MUBUF address
+constexpr uint32_t  kGcnMaxTexelBuffer          = 1u << 27;
 
 constexpr uint32_t  kGcnImgType1D               = 8u;  // SQ_RSRC_IMG_TYPE (gfx6.json)
 constexpr uint32_t  kGcnImgType2D               = 9u;
@@ -429,23 +450,26 @@ constexpr uint32_t  kGcnTileLinearAligned       = 8u; // GB_TILE_MODE8: ARRAY_LI
 // pow2-padded, later levels from the level 0 pitch; pitch in max(8, 64 / bpe) texel steps until a slice is a
 // multiple of max(64, 256 / bpe) texels; slices pow2-padded in number; levels 256-byte aligned. slices: stored
 // layers (6 per cube), or the 3D depth halved per level. Offsets from the texture start, at the slice of layer.
+// Compressed formats (blk 4): sizes pow2-padded in texels, then whole blocks; pitches and rows in blocks (elements).
 struct GcnTexLevel {
     uint32_t pitch_px = 0, height = 0, base_pitch_px = 0;
     uint64_t off = 0, slice_bytes = 0, total = 0;
 };
 inline bool gcn_tex_level(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
-                          uint32_t level, uint32_t layer, GcnTexLevel& o) {
+                          uint32_t level, uint32_t layer, GcnTexLevel& o, uint32_t blk = 1u) {
     o = {};
     if (!bpe || bpe > 16u || (bpe & (bpe - 1u)) || !width || !height || !slices || !levels || levels > 16u ||
-        level >= levels || width > 16384u || height > 16384u || slices > 16384u)
+        level >= levels || width > 16384u || height > 16384u || slices > 16384u || (blk != 1u && blk != 4u))
         return false;
     const uint32_t pitch_align = 64u / bpe > 8u ? 64u / bpe : 8u, slice_align = 256u / bpe > 64u ? 256u / bpe : 64u;
     uint64_t size = 0;
     uint32_t base = 0;
     for (uint32_t l = 0; l < levels; ++l) {
-        uint32_t w = l ? (base >> l ? base >> l : 1u) : width, h = height >> l ? height >> l : 1u;
+        const uint32_t base_px = base * blk;
+        uint32_t w = l ? (base_px >> l ? base_px >> l : 1u) : width, h = height >> l ? height >> l : 1u;
         uint32_t n = is3d ? (slices >> l ? slices >> l : 1u) : slices;
         if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h), n = gcn_next_pow2(n);
+        w = (w + blk - 1u) / blk, h = (h + blk - 1u) / blk;
         uint32_t p = (w + pitch_align - 1u) & ~(pitch_align - 1u);
         while ((uint64_t{p} * h) % slice_align) p += pitch_align;
         if (!l) base = p;
@@ -535,7 +559,7 @@ constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnPipeShader;
-constexpr uint32_t  kGcnMetaShaders             = 12u; // internal clear and blit shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 13u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
@@ -957,6 +981,22 @@ struct GcnCgOpts {
 constexpr uint32_t kGcnTexUnits = 8u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
+// CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
+// counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
+constexpr uint32_t kGcnCsUserSgprs = 10u;
+constexpr uint32_t kGcnCsSgprs = kGcnCsUserSgprs + 4u;
+// Storage image table entry: a format V# of the level (OFFEN) and its geometry; 16 entries keep the
+// SI / CIK SMRD dword offsets of all of them below 256
+constexpr uint32_t kGcnMaxImages = 16u, kGcnImgEntryBytes = 48u;
+struct GcnImgEntry {
+    uint32_t vsharp[4];
+    uint32_t w, h, d;     // texels, rows, layers or slices; 0 when unbound
+    uint32_t pitch, slice; // bytes between rows and between layers / slices
+    uint32_t shift;       // log2 of the texel bytes
+    uint32_t atomics;     // 1: 32-bit integer texels take atomics
+    uint32_t pad;
+};
+static_assert(sizeof(GcnImgEntry) == kGcnImgEntryBytes);
 
 struct GcnPipeShader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
@@ -984,14 +1024,23 @@ struct GcnPipeShader {
     bool     color0_all = false;
     bool     exp_f32 = false;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
+    // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs
+    uint32_t sbuf_mask = 0u;
+    uint32_t local_size[3] = {1u, 1u, 1u};
+    uint32_t lds_bytes = 0u;
+    uint8_t  tid_comps = 1u;
+    // CS storage images: unit of each image table entry (GcnImgEntry)
+    uint8_t  img_units[kGcnMaxImages] = {};
+    uint32_t img_count = 0u;
 
-    // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching
+    // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching: PARAM0..31, SPI_PS_INPUT_CNTL_0..31
+    static constexpr uint32_t kMaxParams = 32u;
     struct VaryingInfo {
         gpu::shader::Sem    sem = gpu::shader::Sem::kGeneric;
         uint8_t             index = 0u;
         gpu::shader::Interp interp = gpu::shader::Interp::kSmooth;
     };
-    VaryingInfo varyings[16]{};
+    VaryingInfo varyings[kMaxParams]{};
 };
 
 // Implemented in gcn_cg.cc

@@ -1,20 +1,11 @@
 #version 450
-// Workgroups of any size exchange values through shared memory, adding to what the dispatch before left
-layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
-layout(std430, binding = 0) buffer V { uint v[]; } b;
-layout(push_constant) uniform P { uint round; } pc;
-shared uint s[1024];
+// Records every workgroup once: 3D dispatches launch per z slice, 16 KiB shared memory splits big grids
+layout(local_size_x = 4) in;
+layout(std430, binding = 0) buffer R { uint n; uint rec[]; } r;
+shared uint big[4096];
 void main() {
-    uint n = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z, l = gl_LocalInvocationIndex;
-    uvec3 w = gl_WorkGroupID, g = gl_GlobalInvocationID;
-    uint at = ((w.z * gl_NumWorkGroups.y + w.y) * gl_NumWorkGroups.x + w.x) * n + l;
-    uint t[16];
-    for (uint i = 0u; i < 16u; ++i) t[i] = i * i + l;
-    s[l] = b.v[at] * 3u + g.x + 7u * g.y + 11u * g.z + pc.round;
+    uint l = gl_LocalInvocationIndex;
+    if (l == 0u) big[4095] = gl_WorkGroupID.x | gl_WorkGroupID.y << 12 | gl_WorkGroupID.z << 24;
     barrier();
-    uint x = s[(l + 1u) % n];
-    barrier();
-    s[l] = x;
-    barrier();
-    b.v[at] = s[(l + n - 1u) % n] ^ (x + t[(l + pc.round) & 15u]);
+    if (l == 3u) r.rec[atomicAdd(r.n, 1u)] = big[4095];
 }

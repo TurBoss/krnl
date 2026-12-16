@@ -2973,14 +2973,43 @@ void test_compute_shared() {
     cs_memory_barrier();
     submit();
     const auto* res = reinterpret_cast<const uint32_t*>(r.map);
+    char msg[160] = "workgroup sums and shared atomic counts";
     bool good = true;
     for (uint32_t g = 0; g < kGroups; ++g) {
         uint32_t sum = 0, odd = 0;
         for (uint32_t i = 0; i < 64; ++i) sum += v[g * 64 + i], odd += v[g * 64 + i] & 1;
+        if (good && (res[2 * g] != sum || res[2 * g + 1] != odd))
+            snprintf(msg, sizeof(msg), "workgroup sums and shared atomic counts: group %u got %u %u, want %u %u (counts %u %u %u %u %u)",
+                     g, res[2 * g], res[2 * g + 1], sum, odd, res[1], res[3], res[5], res[7], res[9]);
         good &= res[2 * g] == sum && res[2 * g + 1] == odd;
     }
-    check(good, "workgroup sums and shared atomic counts");
+    check(good, msg);
     free_buffer(b);
+    free_buffer(r);
+    free_cs(c);
+}
+
+void test_compute_shared_atomics() {
+    g_test = "compute-shared-atomics";
+    if (!g_compute) return;
+    const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    CsPipe c = make_cs(kSpv_satomic_comp, sizeof(kSpv_satomic_comp), &t, 1, 0);
+    constexpr uint32_t kGroups = 5;
+    Buf r = make_buffer(kGroups * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    memset(r.map, 0xee, r.size);
+    cs_buffer(c, 0, t, r, 0, VK_WHOLE_SIZE);
+    begin();
+    bind_cs(c);
+    vkCmdDispatch(C.cmd, kGroups, 1, 1);
+    cs_memory_barrier();
+    submit();
+    const auto* v = reinterpret_cast<const uint32_t*>(r.map);
+    bool good = true;
+    for (uint32_t g = 0; g < kGroups; ++g) good &= v[2 * g] == 64 && v[2 * g + 1] == 32;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "64 and 32 per group, got %u %u, %u %u, %u %u, %u %u, %u %u", v[0], v[1], v[2], v[3], v[4], v[5],
+             v[6], v[7], v[8], v[9]);
+    check(good, msg);
     free_buffer(r);
     free_cs(c);
 }
@@ -3127,8 +3156,8 @@ void test_compute_indirect() {
     free_cs(c);
 }
 
-// Every invocation of groups.comp over a (3, 2, 2) dispatch
-void groups_reference(uint32_t* v, const uint32_t* size, uint32_t round) {
+// Every invocation of exchange.comp over a (3, 2, 2) dispatch
+void exchange_reference(uint32_t* v, const uint32_t* size, uint32_t round) {
     const uint32_t n = size[0] * size[1] * size[2];
     uint32_t s[1024];
     for (uint32_t g = 0; g < 12; ++g) {
@@ -3143,8 +3172,8 @@ void groups_reference(uint32_t* v, const uint32_t* size, uint32_t round) {
     }
 }
 
-void test_compute_groups() {
-    g_test = "compute-groups";
+void test_compute_exchange() {
+    g_test = "compute-exchange";
     if (!g_compute) return;
     const VkPhysicalDeviceLimits& lim = C.props.limits;
     const uint32_t most = lim.maxComputeWorkGroupInvocations < 1024 ? lim.maxComputeWorkGroupInvocations : 1024;
@@ -3157,7 +3186,7 @@ void test_compute_groups() {
         const VkSpecializationMapEntry map[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
         const VkSpecializationInfo spec{3, map, 12, size};
         const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        CsPipe c = make_cs(kSpv_groups_comp, sizeof(kSpv_groups_comp), &t, 1, 4, &spec);
+        CsPipe c = make_cs(kSpv_exchange_comp, sizeof(kSpv_exchange_comp), &t, 1, 4, &spec);
         Buf b = make_buffer(n * 12 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         auto* v = reinterpret_cast<uint32_t*>(b.map);
         auto* want = static_cast<uint32_t*>(malloc(n * 12 * 4));
@@ -3169,7 +3198,7 @@ void test_compute_groups() {
             vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &round);
             vkCmdDispatch(C.cmd, 3, 2, 2);
             cs_memory_barrier();
-            groups_reference(want, size, round);
+            exchange_reference(want, size, round);
         }
         submit();
         uint32_t bad = 0;
@@ -3309,6 +3338,44 @@ void test_compute_graphics() {
     free_image(a);
     free_image(rt);
     free_cs(c);
+}
+
+// Each group of a 3D grid and of a grid beyond one launch of VRAM shared memory runs exactly once
+void test_compute_groups() {
+    g_test = "compute-groups";
+    if (!g_compute) return;
+    const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    CsPipe cs[2] = {make_cs(kSpv_groupid_comp, sizeof(kSpv_groupid_comp), &t, 1, 0),
+                    make_cs(kSpv_groups_comp, sizeof(kSpv_groups_comp), &t, 1, 0)};
+    const uint32_t grids[3][4] = {{3, 2, 4, 0}, {3, 2, 4, 1}, {1500, 1, 1, 1}}; // x, y, z, with 16 KiB shared memory
+    for (const auto& g : grids) {
+        CsPipe& c = cs[g[3]];
+        const uint32_t n = g[0] * g[1] * g[2];
+        Buf b = make_buffer(4 + n * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        memset(b.map, 0, b.size);
+        cs_buffer(c, 0, t, b, 0, VK_WHOLE_SIZE);
+        begin();
+        bind_cs(c);
+        vkCmdDispatch(C.cmd, g[0], g[1], g[2]);
+        cs_memory_barrier();
+        submit();
+        const auto* v = reinterpret_cast<const uint32_t*>(b.map);
+        auto* seen = static_cast<uint8_t*>(calloc(n, 1));
+        uint32_t bad = 0, first = 0;
+        for (uint32_t i = 0; i < n && i < v[0] && seen; ++i) {
+            const uint32_t x = v[1 + i] & 0xfff, y = v[1 + i] >> 12 & 0xfff, z = v[1 + i] >> 24;
+            const uint32_t k = (z * g[1] + y) * g[0] + x;
+            if ((x >= g[0] || y >= g[1] || z >= g[2] || seen[k]++) && !bad++) first = v[1 + i];
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "%ux%ux%u groups%s each once: %u recorded, %u wrong, first (%u %u %u)", g[0], g[1], g[2],
+                 g[3] ? " with shared memory" : "", v[0], bad, first & 0xfff, first >> 12 & 0xfff, first >> 24);
+        check(seen && v[0] == n && !bad, msg);
+        free(seen);
+        free_buffer(b);
+    }
+    free_cs(cs[0]);
+    free_cs(cs[1]);
 }
 
 void test_views_pools() {
@@ -3467,11 +3534,13 @@ extern "C" int main() { // krnl libc entry
         test_compute_limits();
         test_compute_ssbo();
         test_compute_shared();
+        test_compute_shared_atomics();
         test_compute_atomics();
         test_compute_image();
         test_compute_indirect();
-        test_compute_texel_buffer();
         test_compute_groups();
+        test_compute_texel_buffer();
+        test_compute_exchange();
         test_compute_formats();
         test_compute_graphics();
         shutdown();
