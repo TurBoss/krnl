@@ -2517,7 +2517,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
         const uint64_t v = size / prg.capture_stride[i];
         room = v < room ? v : room;
     }
-    uint64_t wr = room > x.verts ? (room - x.verts) / vpp : 0u;
+    uint64_t wr = room > x.verts ? abi::divmod_u64_u32(room - x.verts, vpp) : 0u;
     wr = wr < np ? wr : np;
     if (!wr) return false;
     const uint32_t nd = static_cast<uint32_t>(prg.capture_decls.size());
