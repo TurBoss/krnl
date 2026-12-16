@@ -257,7 +257,7 @@ bool emit_fb(Device& d, Pb& pb, const P::State& st, Fb& fb) {
         Level lv;
         Layout ly;
         if (fb.any_linear || z.pitch) return no(d, "linear colour or depth target with a depth target");
-        if (!tex_fmt(z.fmt).zeta) return no(d, "depth target format", ev(z.fmt));
+        if (!tex_fmt(z.fmt).zeta || z.fmt == PipeFmt::kZ32FloatS8X24Uint) return no(d, "depth target format", ev(z.fmt));
         if (!surf_level(z, lv, ly)) return no(d, "depth target level or size");
         const uint64_t va = gpu_va(d, bl_base(z.fmt), z.mem) + lv.off;
         const bool two_d = z.target == abi::PipeTexTarget::k2D || z.target == abi::PipeTexTarget::kRect;
@@ -794,7 +794,8 @@ bool pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 }
 
 uint64_t pipe_tex_size(FbDev*, const P::Texture& t) {
-    if (!P::fmt_is_texture(t.fmt) || !tex_fmt(t.fmt).size || !t.levels || t.levels > 15) return 0;
+    // Z32_S8_X24 has no VM view of its storage kind here
+    if (!P::fmt_is_texture(t.fmt) || !tex_fmt(t.fmt).size || t.fmt == PipeFmt::kZ32FloatS8X24Uint || !t.levels || t.levels > 15) return 0;
     return align_up(tex_layout(t).size, 4096);
 }
 
