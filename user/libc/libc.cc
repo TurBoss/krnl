@@ -51,39 +51,46 @@ uint32_t g_shm_id = 0;
 char* g_shm_buf = nullptr;
 
 int g_cons_fd = -1;
-constexpr int kMaxTrackedFds = 32;
-char g_fd_paths_short[kMaxTrackedFds][128]{};
-char* g_fd_paths_long[kMaxTrackedFds]{};
-uint32_t g_fd_offsets[kMaxTrackedFds]{};
+
+// What libc knows about an open file; descriptors made by dup share it, and with it the offset.
+struct OpenFile {
+    uint32_t refs;
+    uint32_t offset;
+    int sock; // number of the socket + 1, 0 for files
+    char path[];
+};
+OpenFile** g_files = nullptr; // by descriptor
+int g_file_slots = 0;
+
+OpenFile* file_of(int fd) { return fd >= 0 && fd < g_file_slots ? g_files[fd] : nullptr; }
 
 const char* get_fd_path(int fd) {
-    if (fd < 0 || fd >= kMaxTrackedFds) return "";
-    return g_fd_paths_long[fd] ? g_fd_paths_long[fd] : g_fd_paths_short[fd];
+    const OpenFile* f = file_of(fd);
+    return f ? f->path : "";
 }
 
-void clear_fd_path(int fd) {
-    if (fd < 0 || fd >= kMaxTrackedFds) return;
-    if (g_fd_paths_long[fd]) {
-        free(g_fd_paths_long[fd]);
-        g_fd_paths_long[fd] = nullptr;
+void set_file(int fd, OpenFile* f) {
+    if (fd < 0) return;
+    if (fd >= g_file_slots) {
+        if (!f) return;
+        const int n = fd + 1 > 2 * g_file_slots ? fd + 16 : 2 * g_file_slots;
+        auto** bigger = static_cast<OpenFile**>(realloc(g_files, static_cast<size_t>(n) * sizeof(OpenFile*)));
+        if (!bigger) return;
+        memset(bigger + g_file_slots, 0, static_cast<size_t>(n - g_file_slots) * sizeof(OpenFile*));
+        g_files = bigger;
+        g_file_slots = n;
     }
-    g_fd_paths_short[fd][0] = '\0';
+    if (f) ++f->refs;
+    if (OpenFile* old = g_files[fd]; old && --old->refs == 0) free(old);
+    g_files[fd] = f;
 }
 
 void track_fd_path(int fd, const char* path) {
-    if (fd < 0 || fd >= kMaxTrackedFds || !path) return;
-    g_fd_offsets[fd] = 0;
-    clear_fd_path(fd);
     const size_t len = strlen(path);
-    if (len < sizeof(g_fd_paths_short[fd])) {
-        memcpy(g_fd_paths_short[fd], path, len + 1);
-    } else if (len < abi::kPathMax) {
-        char* dup = static_cast<char*>(malloc(len + 1));
-        if (dup) {
-            memcpy(dup, path, len + 1);
-            g_fd_paths_long[fd] = dup;
-        }
-    }
+    auto* f = static_cast<OpenFile*>(calloc(1, sizeof(OpenFile) + len + 1));
+    if (f) memcpy(f->path, path, len + 1);
+    set_file(fd, f);
+    if (f && f->refs == 0) free(f);
 }
 
 struct JoinedPath {
@@ -159,6 +166,27 @@ abi::IoRing& libc_ring() {
     }
     return g_ring;
 }
+
+int32_t sys_close(int fd) {
+    return usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3));
+}
+
+int32_t sys_dup(int oldfd, uint32_t newfd) {
+    const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kDup2, static_cast<uint32_t>(oldfd), 0, 0, newfd, 2));
+    if (r >= 0 && r != oldfd) set_file(r, file_of(oldfd));
+    return r;
+}
+
+// The record of an open descriptor, made now for an inherited one; nullptr if it is not open.
+OpenFile* need_file(int fd) {
+    if (OpenFile* f = file_of(fd)) return f;
+    abi::PollFd p{fd, 0, 0};
+    if (fd < 0 || usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&p), 1, 0, 2)) < 0 ||
+        (p.revents & abi::kPollNval)) return nullptr;
+    track_fd_path(fd, "");
+    return file_of(fd);
+}
+
 
 bool ensure_libc_shm() {
     if (g_shm_id != 0 && g_shm_buf != nullptr) return true;
@@ -324,6 +352,29 @@ char* read_proc_all(const char* path, size_t* out_len) {
 
 abi::IoRing& krnl_libc::ring() { return libc_ring(); }
 
+int krnl_libc::sock_index(int fd) {
+    const OpenFile* f = file_of(fd);
+    return f ? f->sock - 1 : -1;
+}
+
+bool krnl_libc::set_sock(int fd, int index) {
+    track_fd_path(fd, "");
+    OpenFile* f = file_of(fd);
+    if (f) f->sock = index + 1;
+    return f != nullptr;
+}
+
+bool krnl_libc::last_ref(int fd) {
+    const OpenFile* f = file_of(fd);
+    return f && f->refs == 1;
+}
+
+bool krnl_libc::replace_fd(int fd, int by) {
+    const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kDup2, static_cast<uint32_t>(by), 0, 0, static_cast<uint32_t>(fd), 2));
+    close(by);
+    return r >= 0;
+}
+
 extern "C" {
 
 FILE* stdin  = &g_stdin_obj;
@@ -331,7 +382,7 @@ FILE* stdout = &g_stdout_obj;
 FILE* stderr = &g_stderr_obj;
 
 [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
-    g_pid = static_cast<pid_t>(task_id & 0xFFFFu);
+    g_pid = static_cast<pid_t>(task_id & 0xFFFFFFu);
     usr::ring_init(g_ring);
     g_ring_ready = true;
     // Ensure POSIX stdin(0)/stdout(1)/stderr(2) are bound so user open() starts at fd >= 3.
@@ -342,8 +393,8 @@ FILE* stderr = &g_stderr_obj;
             const int32_t cfd = usr::p9_open(g_ring, "/dev/cons",
                                              sfd == 0 ? abi::kOpenRead : abi::kOpenWrite);
             if (cfd >= 0 && cfd != sfd) {
-                dup2(cfd, sfd);
-                close(cfd);
+                (void)sys_dup(cfd, static_cast<uint32_t>(sfd));
+                (void)sys_close(cfd);
             }
         }
     }
@@ -443,7 +494,7 @@ int open(const char* path, int flags, ...) {
         track_fd_path(static_cast<int>(r), path);
         return static_cast<int>(r);
     }
-    errno = (r == abi::kErrAgain) ? ETIMEDOUT : ENOENT;
+    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE : ENOENT;
     return -1;
 }
 
@@ -568,13 +619,13 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
 
 ssize_t read(int fd, void* buf, size_t count) {
     if (krnl_libc::is_sock(fd)) return recv(fd, buf, count, 0);
-    if (get_fd_path(fd)[0] != '\0') {
+    if (OpenFile* f = file_of(fd); f && f->path[0] != '\0') {
         auto* dst = static_cast<uint8_t*>(buf);
         size_t total = 0;
         while (total < count) {
-            const ssize_t r = read_at(fd, dst + total, count - total, g_fd_offsets[fd]);
+            const ssize_t r = read_at(fd, dst + total, count - total, f->offset);
             if (r <= 0) break;
-            g_fd_offsets[fd] += static_cast<uint32_t>(r);
+            f->offset += static_cast<uint32_t>(r);
             total += static_cast<size_t>(r);
             if (static_cast<size_t>(r) < 2047u && total < count) {
                 // Might be a short server chunk or EOF; loop once more only if needed for large reads.
@@ -587,19 +638,21 @@ ssize_t read(int fd, void* buf, size_t count) {
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
-    if (fd < 0 || fd >= kMaxTrackedFds) { errno = EBADF; return -1; }
+    OpenFile* f = need_file(fd);
+    if (!f) { errno = EBADF; return -1; }
+    if (f->sock) { errno = ESPIPE; return -1; }
     int64_t base = 0;
     if (whence == SEEK_SET) {
         base = 0;
     } else if (whence == SEEK_CUR) {
-        base = static_cast<int64_t>(g_fd_offsets[fd]);
+        base = static_cast<int64_t>(f->offset);
     } else if (whence == SEEK_END) {
         struct stat st{};
         const char* fp = get_fd_path(fd);
         if (fp[0] != '\0' && stat(fp, &st) == 0) {
             base = static_cast<int64_t>(st.st_size);
         } else {
-            base = static_cast<int64_t>(g_fd_offsets[fd]);
+            base = static_cast<int64_t>(f->offset);
         }
     } else {
         errno = EINVAL;
@@ -607,7 +660,7 @@ off_t lseek(int fd, off_t offset, int whence) {
     }
     const int64_t np = base + offset;
     if (np < 0) { errno = EINVAL; return -1; }
-    g_fd_offsets[fd] = static_cast<uint32_t>(np);
+    f->offset = static_cast<uint32_t>(np);
     return static_cast<off_t>(np);
 }
 
@@ -645,20 +698,21 @@ ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
 static ssize_t write_once(int fd, const void* buf, size_t count) {
     int target_fd = fd;
     if (count == 0) return 0;
+    OpenFile* f = need_file(fd);
     int32_t r = 0;
     if (count > sizeof(abi::IpcMsg::data) && ensure_libc_shm()) {
         const auto* p = static_cast<const uint8_t*>(buf);
         size_t done = 0;
         while (done < count) {
             const size_t ch = (count - done > 1024u) ? 1024u : (count - done);
-            const size_t off = (fd >= 0 && fd < kMaxTrackedFds) ? g_fd_offsets[fd] : 0u;
+            const size_t off = f ? f->offset : 0u;
             const ssize_t w = pwrite(target_fd, p + done, ch, off);
             if (w <= 0) {
                 if (done > 0) return static_cast<ssize_t>(done);
                 r = static_cast<int32_t>(w);
                 break;
             }
-            if (fd >= 0 && fd < kMaxTrackedFds) g_fd_offsets[fd] += static_cast<uint32_t>(w);
+            if (f) f->offset += static_cast<uint32_t>(w);
             done += static_cast<size_t>(w);
             if (static_cast<size_t>(w) < ch) return static_cast<ssize_t>(done);
         }
@@ -667,15 +721,11 @@ static ssize_t write_once(int fd, const void* buf, size_t count) {
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(target_fd),
                                     reinterpret_cast<uintptr_t>(buf),
                                     static_cast<uint32_t>(count), 0, 2);
-        if (fd >= 0 && fd < kMaxTrackedFds) {
-            sq.flags = abi::kSqeFlagWaitReply;
-            sq.aux[1] = g_fd_offsets[fd];
-        }
+        sq.flags = abi::kSqeFlagWaitReply;
+        sq.aux[1] = f ? f->offset : 0u;
         r = ring_call_retry(libc_ring(), sq);
         if (r == abi::kErrAgain) { errno = EAGAIN; return -1; }
-        if (r > 0 && fd >= 0 && fd < kMaxTrackedFds) {
-            g_fd_offsets[fd] += static_cast<uint32_t>(r);
-        }
+        if (r > 0 && f) f->offset += static_cast<uint32_t>(r);
     }
     if (r == abi::kErrBadFd && (fd == 1 || fd == 2)) {
         if (g_cons_fd < 0) {
@@ -717,17 +767,27 @@ ssize_t write(int fd, const void* buf, size_t count) {
 }
 
 int close(int fd) {
-    if (krnl_libc::is_sock(fd)) return krnl_libc::sock_close(fd);
-    clear_fd_path(fd);
-    return static_cast<int>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3)));
+    if (krnl_libc::is_sock(fd) && krnl_libc::last_ref(fd)) krnl_libc::sock_closed(fd);
+    set_file(fd, nullptr);
+    if (sys_close(fd) >= 0) return 0;
+    errno = EBADF;
+    return -1;
 }
 
 int dup2(int oldfd, int newfd) {
-    if (oldfd < 0 || newfd < 0) return -1;
-    const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kDup2,
-                                                                static_cast<uint32_t>(oldfd),
-                                                                0, 0, static_cast<uint32_t>(newfd), 2));
-    return (r < 0) ? -1 : static_cast<int>(r);
+    if (oldfd < 0 || newfd < 0) { errno = EBADF; return -1; }
+    if (oldfd != newfd && krnl_libc::is_sock(newfd) && krnl_libc::last_ref(newfd)) krnl_libc::sock_closed(newfd);
+    const int32_t r = sys_dup(oldfd, static_cast<uint32_t>(newfd));
+    if (r >= 0) return static_cast<int>(r);
+    errno = r == abi::kErrNoMem ? EMFILE : EBADF;
+    return -1;
+}
+
+int dup(int oldfd) {
+    const int32_t r = oldfd < 0 ? abi::kErrBadFd : sys_dup(oldfd, abi::kDupLowest);
+    if (r >= 0) return static_cast<int>(r);
+    errno = r == abi::kErrNoMem ? EMFILE : EBADF;
+    return -1;
 }
 
 int chdir(const char* path) {
@@ -821,17 +881,15 @@ int execv(const char* path, char* const argv[]) {
 int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
     if (!fds && nfds) { errno = EFAULT; return -1; }
     for (int elapsed = 0;;) {
+        static_assert(sizeof(struct pollfd) == sizeof(abi::PollFd));
+        if (nfds && usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(fds), nfds, 0, 2)) < 0) {
+            errno = EINVAL;
+            return -1;
+        }
         int ready = 0;
         for (nfds_t i = 0; i < nfds; ++i) {
-            fds[i].revents = 0;
-            if (fds[i].fd < 0) continue;
-            if (krnl_libc::is_sock(fds[i].fd)) {
-                fds[i].revents = static_cast<short>(krnl_libc::sock_poll(fds[i].fd, fds[i].events));
-            } else {
-                abi::PollFd k{fds[i].fd, static_cast<uint16_t>(fds[i].events), 0};
-                if (usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&k), 1, 0, 2)) < 0) return -1;
-                fds[i].revents = static_cast<short>(k.revents);
-            }
+            // The kernel sees only the connection to the network server.
+            if (krnl_libc::is_sock(fds[i].fd)) fds[i].revents = static_cast<short>(krnl_libc::sock_poll(fds[i].fd, fds[i].events));
             ready += fds[i].revents != 0;
         }
         if (ready || (timeout_ms >= 0 && elapsed >= timeout_ms)) return ready;
@@ -944,11 +1002,13 @@ int pipe(int fds[2]) {
     const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPipe, 0,
                                                                 reinterpret_cast<uintptr_t>(p),
                                                                 sizeof(p), 0, 4));
-    if (r == 0) {
-        fds[0] = p[0];
-        fds[1] = p[1];
+    if (r != 0) {
+        errno = r == abi::kErrNoMem ? EMFILE : EFAULT;
+        return -1;
     }
-    return static_cast<int>(r);
+    fds[0] = p[0];
+    fds[1] = p[1];
+    return 0;
 }
 
 pid_t fork(void) {
@@ -957,6 +1017,9 @@ pid_t fork(void) {
         g_shm_id = 0;
         g_shm_buf = nullptr;
         krnl_libc::sock_forked();
+    } else if (r < 0) {
+        errno = r == abi::kErrNoMem ? EAGAIN : ENOSYS;
+        return -1;
     }
     return r;
 }
@@ -966,6 +1029,20 @@ pid_t getpid(void) {
 }
 
 pid_t waitpid(pid_t pid, int* status, int options) {
+    if (pid == -1) {
+        uint32_t code = 0;
+        const bool nohang = (options & WNOHANG) != 0;
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, abi::kWaitChildren | (nohang ? abi::kWaitNoHang : 0u), 6);
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&code);
+        const int32_t rc = nohang ? usr::ring_call(libc_ring(), sqe) : ring_call_retry(libc_ring(), sqe);
+        if (rc == abi::kErrAgain && nohang) return 0;
+        if (rc < 0) {
+            errno = rc == abi::kErrAgain ? EAGAIN : ECHILD;
+            return -1;
+        }
+        if (status) *status = static_cast<int>(code);
+        return rc;
+    }
     if ((options & WNOHANG) != 0) {
         const int32_t rc = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid),
                                                                      0, 0, 1u, 6));

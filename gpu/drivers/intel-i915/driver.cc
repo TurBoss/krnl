@@ -308,7 +308,7 @@ struct I915Dev {
     abi::IoRing* ring = nullptr;
     uint16_t     device_id = 0;
     I915Gen      gen = I915Gen::kI915;
-    uint8_t      irq = 0;
+    uint32_t     irq = 0;
     bool         irq_claimed = false;
 
     // Primary Ring Buffer (PRB0 in GTT/GMADR) + HWS page + DMA cursor
@@ -2122,7 +2122,7 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_cursor_move          = i915_hw_cursor_move;
 
     // Claim PCI IRQ line for MI_USER_INTERRUPT fence wakeups (safe poll fallback if unavailable).
-    if (pinfo.irq != 0u && pinfo.irq != 0xFFu) {
+    if (pinfo.irq != 0u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 133)) == 0) {
             d.irq_claimed = true;
         }

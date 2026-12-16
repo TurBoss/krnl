@@ -10,45 +10,114 @@
 
 namespace hal {
 
-// Takes zeroed pages from the end of the largest usable region below limit; nullptr when none fits.
-inline void* boot_alloc(MemRegion* regions, uint32_t count, size_t bytes, uint64_t limit, size_t page = 4096) {
-    const uint64_t size = (static_cast<uint64_t>(bytes) + page - 1u) & ~static_cast<uint64_t>(page - 1u);
-    MemRegion* best = nullptr;
-    for (uint32_t i = 0; i < count; ++i) {
-        MemRegion& r = regions[i];
-        if (r.kind != kMemUsable || r.base + r.size > limit || r.size < size + 2u * page) continue;
-        if (!best || r.size > best->size) best = &r;
-    }
-    if (!best || size == 0) return nullptr;
-    const uint64_t end = (best->base + best->size) & ~static_cast<uint64_t>(page - 1u);
-    const uint64_t pa = end - size;
-    best->size = pa - best->base;
-    auto* p = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
-    for (uint64_t i = 0; i < size; ++i) p[i] = 0;
-    return p;
-}
+// Memory map found at boot. Neighbouring ranges are joined; when the list is full it moves to a larger place
+// taken from the memory it describes.
+class MemMap {
+public:
+    // reach: end of the memory the CPU can access while the map is built, through pointers at direct + address.
+    explicit constexpr MemMap(uint64_t reach, uintptr_t direct = 0) : reach_(reach), direct_(direct) {}
 
-// Removes [base, base + size) from the usable regions, splitting the one around it if there is a free slot.
-inline void boot_reserve(MemRegion* regions, uint32_t& count, uint64_t base, uint64_t size, size_t page = 4096) {
-    const uint64_t lo = base & ~static_cast<uint64_t>(page - 1u);
-    const uint64_t hi = (base + size + page - 1u) & ~static_cast<uint64_t>(page - 1u);
-    for (uint32_t i = 0, n = count; i < n; ++i) {
-        MemRegion& r = regions[i];
-        const uint64_t end = r.base + r.size;
-        if (r.kind != kMemUsable || lo >= end || hi <= r.base) continue;
-        if (hi < end && lo <= r.base) {
-            r.base = hi;
-            r.size = end - hi;
-            continue;
+    MemRegion* begin() { return regions_; }
+    MemRegion* end() { return regions_ + count_; }
+    uint32_t count() const { return count_; }
+    void clear() { count_ = 0; }
+    uint64_t lost() const { return lost_; } // bytes that could not be recorded
+
+    void add(uint64_t base, uint64_t size) {
+        if (size == 0) return;
+        for (MemRegion& r : *this) {
+            if (base + size == r.base) r.base = base;
+            else if (base != r.base + r.size) continue;
+            r.size += size;
+            return;
         }
-        r.size = lo > r.base ? lo - r.base : 0;
-        if (hi < end && count < kMaxMemRegions) {
-            regions[count++] = MemRegion{.base = hi, .size = end - hi, .kind = kMemUsable, .reserved = 0};
+        if (count_ == cap_ && !grow()) {
+            lost_ += size;
+            return;
+        }
+        regions_[count_++] = MemRegion{.base = base, .size = size, .kind = kMemUsable, .reserved = 0};
+    }
+
+    // Takes zeroed pages below limit from the region with the most room there; nullptr when none fits.
+    void* alloc(size_t bytes, uint64_t limit, size_t page = 4096) {
+        const uint64_t mask = page - 1u, size = (static_cast<uint64_t>(bytes) + mask) & ~mask;
+        MemRegion* best = nullptr;
+        uint64_t most = size + 2u * page;
+        for (MemRegion& r : *this) {
+            const uint64_t end = r.base + r.size < limit ? r.base + r.size : limit;
+            if (r.base >= end || end - r.base < most) continue;
+            best = &r;
+            most = end - r.base + 1u;
+        }
+        if (!best || size == 0) return nullptr;
+        const uint64_t end = best->base + best->size;
+        if (end <= limit) {
+            const uint64_t pa = (end & ~mask) - size;
+            best->size = pa - best->base;
+            return zeroed(pa, size);
+        }
+        const uint64_t pa = (best->base + mask) & ~mask; // from the front of a region that crosses the limit
+        best->base = pa + size;
+        best->size = end - best->base;
+        return zeroed(pa, size);
+    }
+
+    // Removes [base, base + size), splitting the region around it.
+    void reserve(uint64_t base, uint64_t size, size_t page = 4096) {
+        const uint64_t lo = base & ~static_cast<uint64_t>(page - 1u);
+        const uint64_t hi = (base + size + page - 1u) & ~static_cast<uint64_t>(page - 1u);
+        for (uint32_t i = 0, n = count_; i < n; ++i) {
+            const uint64_t start = regions_[i].base, end = start + regions_[i].size;
+            if (lo >= end || hi <= start) continue;
+            regions_[i].size = lo > start ? lo - start : 0;
+            if (hi >= end) continue;
+            if (lo <= start) regions_[i] = MemRegion{.base = hi, .size = end - hi, .kind = kMemUsable, .reserved = 0};
+            else add(hi, end - hi);
         }
     }
-}
 
-// One T per CPU: the boot CPU's is static, the rest is one block from boot_alloc.
+    // Drops everything from limit on.
+    void clip(uint64_t limit) {
+        for (MemRegion& r : *this) {
+            const uint64_t end = r.base + r.size;
+            if (end <= limit) continue;
+            lost_ += end - (r.base > limit ? r.base : limit);
+            r.size = r.base < limit ? limit - r.base : 0;
+        }
+    }
+
+private:
+    void* zeroed(uint64_t pa, uint64_t size) {
+        auto* p = reinterpret_cast<uint8_t*>(direct_ + static_cast<uintptr_t>(pa));
+        for (uint64_t i = 0; i < size; ++i) p[i] = 0;
+        return p;
+    }
+
+    bool grow() {
+        constexpr uint64_t kPage = 8192; // the largest page size in use
+        const uint64_t size = (2u * cap_ * sizeof(MemRegion) + kPage - 1u) & ~(kPage - 1u);
+        for (MemRegion& r : *this) {
+            const uint64_t pa = (r.base + kPage - 1u) & ~(kPage - 1u);
+            if (pa + size > reach_ || pa + size >= r.base + r.size) continue;
+            auto* to = static_cast<MemRegion*>(zeroed(pa, size));
+            r.size -= pa + size - r.base;
+            r.base = pa + size;
+            for (uint32_t i = 0; i < count_; ++i) to[i] = regions_[i];
+            regions_ = to;
+            cap_ = static_cast<uint32_t>(size / sizeof(MemRegion));
+            return true;
+        }
+        return false;
+    }
+
+    MemRegion first_[16]{};
+    MemRegion* regions_ = first_;
+    uint32_t count_ = 0, cap_ = 16;
+    uint64_t reach_, lost_ = 0;
+    uintptr_t direct_;
+};
+
+// One T per CPU: the boot CPU's is static, the rest is one block from the memory map.
 template <typename T>
 class PerCpu {
 public:
@@ -58,9 +127,9 @@ public:
 
     // Grows to n CPUs; init(cpu, record) runs for each new, zeroed record.
     template <typename Init>
-    bool grow(uint32_t n, MemRegion* regions, uint32_t region_count, uint64_t limit, Init init) {
+    bool grow(uint32_t n, MemMap& map, uint64_t limit, Init init) {
         if (n <= 1u || count_ != 1u) return n <= count_;
-        void* p = boot_alloc(regions, region_count, sizeof(T) * static_cast<size_t>(n - 1u), limit);
+        void* p = map.alloc(sizeof(T) * static_cast<size_t>(n - 1u), limit);
         if (!p) return false;
         more_ = static_cast<T*>(p);
         for (uint32_t c = 1; c < n; ++c) init(c, more_[c - 1u]);

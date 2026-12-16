@@ -259,12 +259,22 @@ bool ifaces_init() {
            iface_add_addr(lo, one, 128, Origin::kKernel, kForever);
 }
 
-void scan_nics(bool usb) {
+void scan_nics() {
     Vec<NicDev*> nics;
     for (const Iface* i : g_ifaces) if (i->nic && !nics.push(i->nic)) return;
     const size_t known = nics.size();
-    probe_nics(g_ring, g_pid, usb, nics);
+    probe_nics(g_ring, g_pid, nics);
     for (size_t i = known; i < nics.size(); ++i) new_iface(nics[i]);
+}
+
+void check_hotplug() {
+    for (size_t i = g_ifaces.size(); i-- > 0;) {
+        NicDev* nic = g_ifaces[i]->nic;
+        if (nic && nic->removed && nic->removed(nic)) (void)iface_remove(g_ifaces[i]);
+    }
+    Vec<NicDev*> nics;
+    probe_usb_nics(g_ring, nics);
+    for (NicDev* n : nics) new_iface(n);
 }
 
 bool iface_remove(Iface* ifc) {
@@ -380,6 +390,7 @@ bool iface_configuring() {
 }
 
 void ifaces_timers() {
+    check_hotplug();
     for (Iface* i : g_ifaces) {
         if (!i->nic) continue;
         check_link(i);
@@ -406,13 +417,18 @@ bool poll_all() {
 
 bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
     bool irq = false, hot = false, pending = g_loop_head != nullptr;
+    const uint32_t* event = nullptr; // all adapters of the USB service share it
+    uint32_t seen = 0;
     for (const Iface* i : g_ifaces) {
         NicDev* nic = i->nic;
         if (!nic) continue;
         if (nic->tx_poll) nic->tx_poll(nic);
         // Acknowledge before looking, so a frame that lands afterwards raises a new interrupt.
         if (nic->irq_id && nic->ack_irq) nic->ack_irq(nic);
-        if (nic->irq_id && !nic->irq_wait_broken) {
+        if (nic->arm) {
+            if (!event) seen = nic->arm(nic);
+            event = nic->event;
+        } else if (nic->irq_id && !nic->irq_wait_broken) {
             irq = true;
         } else {
             if (timeout > 10) timeout = 10;
@@ -426,8 +442,10 @@ bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
         if (hot && !pending) usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
         return false;
     }
-    recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u);
+    recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u) | (event ? abi::kIpcRecvWakeFutex : 0u);
     recv.aux[0] = abi::kIrqAny;
+    recv.aux[2] = reinterpret_cast<uintptr_t>(event);
+    recv.offset = seen;
     recv.aux[1] = timeout ? timeout : 1;
     return true;
 }

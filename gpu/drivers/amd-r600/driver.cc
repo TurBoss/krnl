@@ -288,7 +288,7 @@ struct R600Dev {
     abi::IoRing* ring = nullptr;
     R600Gen      gen = R600Gen::kR600;
     uint16_t     device_id = 0;
-    uint8_t      irq = 0;
+    uint32_t     irq = 0;
     bool         irq_claimed = false;
     bool         cp_ucode_loaded = false;
 
@@ -2256,7 +2256,7 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_cursor_set           = r600_hw_cursor_set;
     d.base.hw_cursor_move          = r600_hw_cursor_move;
 
-    if (pinfo.irq != 0u && pinfo.irq != 0xFFu) {
+    if (pinfo.irq != 0u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 152)) == 0) {
             d.irq_claimed = true;
         }

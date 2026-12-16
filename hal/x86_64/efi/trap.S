@@ -8,62 +8,6 @@
 .global hal_gdt_flush
 .global hal_enter_user_mode_asm
 .global hal_resume_user_frame_asm
-.global hal_irq0_entry
-.global hal_irq1_entry
-.global hal_irq2_entry
-.global hal_irq3_entry
-.global hal_irq4_entry
-.global hal_irq5_entry
-.global hal_irq6_entry
-.global hal_irq7_entry
-.global hal_irq8_entry
-.global hal_irq9_entry
-.global hal_irq10_entry
-.global hal_irq11_entry
-.global hal_irq12_entry
-.global hal_irq13_entry
-.global hal_irq14_entry
-.global hal_irq15_entry
-.global hal_irq16_entry
-.global hal_irq17_entry
-.global hal_irq18_entry
-.global hal_irq19_entry
-.global hal_irq20_entry
-.global hal_irq21_entry
-.global hal_irq22_entry
-.global hal_irq23_entry
-.global hal_irq32_entry
-.global hal_irq33_entry
-.global hal_irq34_entry
-.global hal_irq35_entry
-.global hal_irq36_entry
-.global hal_irq37_entry
-.global hal_irq38_entry
-.global hal_irq39_entry
-.global hal_irq40_entry
-.global hal_irq41_entry
-.global hal_irq42_entry
-.global hal_irq43_entry
-.global hal_irq44_entry
-.global hal_irq45_entry
-.global hal_irq46_entry
-.global hal_irq47_entry
-.global hal_irq48_entry
-.global hal_irq49_entry
-.global hal_irq50_entry
-.global hal_irq51_entry
-.global hal_irq52_entry
-.global hal_irq53_entry
-.global hal_irq54_entry
-.global hal_irq55_entry
-.global hal_irq56_entry
-.global hal_irq57_entry
-.global hal_irq58_entry
-.global hal_irq59_entry
-.global hal_irq60_entry
-.global hal_irq61_entry
-.global hal_irq62_entry
-.global hal_irq63_entry
 .global hal_ipi_entry
 .global hal_lapic_timer_entry
 .global hal_spurious_entry
@@ -157,71 +101,18 @@ hal_resume_user_frame_asm:
     rep movsq
     jmp .Ltrap_iret
 
-.macro IRQ_STUB num vec
-hal_irq\num\()_entry:
+/* Entries of the interrupt vectors 0x20..0xEF, 16 bytes each */
+.balign 16
+.global hal_vector_entries
+hal_vector_entries:
+.set vec, 0x20
+.rept 0xF0 - 0x20
+    .balign 16
     pushq $0
-    pushq $\vec
+    pushq $vec
     jmp hal_trap_common
-.endm
-
-IRQ_STUB 0, 0x20
-IRQ_STUB 1, 0x21
-IRQ_STUB 2, 0x22
-IRQ_STUB 3, 0x23
-IRQ_STUB 4, 0x24
-IRQ_STUB 5, 0x25
-IRQ_STUB 6, 0x26
-IRQ_STUB 7, 0x27
-IRQ_STUB 8, 0x28
-IRQ_STUB 9, 0x29
-IRQ_STUB 10, 0x2A
-IRQ_STUB 11, 0x2B
-IRQ_STUB 12, 0x2C
-IRQ_STUB 13, 0x2D
-IRQ_STUB 14, 0x2E
-IRQ_STUB 15, 0x2F
-IRQ_STUB 16, 0x30
-IRQ_STUB 17, 0x31
-IRQ_STUB 18, 0x32
-IRQ_STUB 19, 0x33
-IRQ_STUB 20, 0x34
-IRQ_STUB 21, 0x35
-IRQ_STUB 22, 0x36
-IRQ_STUB 23, 0x37
-
-/* Dedicated PCIe MSI/MSI-X vectors 0x40..0x5F -> IrqId 32..63 */
-IRQ_STUB 32, 0x40
-IRQ_STUB 33, 0x41
-IRQ_STUB 34, 0x42
-IRQ_STUB 35, 0x43
-IRQ_STUB 36, 0x44
-IRQ_STUB 37, 0x45
-IRQ_STUB 38, 0x46
-IRQ_STUB 39, 0x47
-IRQ_STUB 40, 0x48
-IRQ_STUB 41, 0x49
-IRQ_STUB 42, 0x4A
-IRQ_STUB 43, 0x4B
-IRQ_STUB 44, 0x4C
-IRQ_STUB 45, 0x4D
-IRQ_STUB 46, 0x4E
-IRQ_STUB 47, 0x4F
-IRQ_STUB 48, 0x50
-IRQ_STUB 49, 0x51
-IRQ_STUB 50, 0x52
-IRQ_STUB 51, 0x53
-IRQ_STUB 52, 0x54
-IRQ_STUB 53, 0x55
-IRQ_STUB 54, 0x56
-IRQ_STUB 55, 0x57
-IRQ_STUB 56, 0x58
-IRQ_STUB 57, 0x59
-IRQ_STUB 58, 0x5A
-IRQ_STUB 59, 0x5B
-IRQ_STUB 60, 0x5C
-IRQ_STUB 61, 0x5D
-IRQ_STUB 62, 0x5E
-IRQ_STUB 63, 0x5F
+    .set vec, vec + 1
+.endr
 
 hal_ipi_entry:
     pushq $0

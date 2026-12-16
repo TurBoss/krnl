@@ -62,7 +62,7 @@ bool ring_start(Engine& e) {
     wr(e, reg::kRingCtl, (static_cast<uint32_t>(e.ring.size) - kPage) | reg::kRingValid);
     if (!d.wait(e.base + reg::kRingCtl, reg::kRingValid, reg::kRingValid, 5000)) return d.fail("ring: does not start");
     wr(e, reg::kMiMode, intel::masked_dis(reg::kStopRing));
-    e.tail = 0;
+    e.tail = e.submitted = 0;
     e.space = static_cast<uint32_t>(e.ring.size) - kGap;
     e.dirty = false;
     return true;
@@ -91,7 +91,6 @@ void emit_invalidate(Engine& e) {
 }
 
 void emit_fence(Engine& e) {
-    const bool gen7 = e.d->gen7();
     ++e.seqno;
     if (e.render) {
         pipe_control(e, reg::kPcCsStall | reg::kPcFlush | reg::kPcWrite | reg::kPcGtt, static_cast<uint32_t>(e.hws.gtt) + kHwsSeqno, e.seqno);
@@ -100,10 +99,15 @@ void emit_fence(Engine& e) {
     ring_emit(e, reg::kMiFlushDw | reg::kFlushInvalidateTlb | reg::kFlushStoreDw | reg::kFlushStoreIndex);
     ring_emit(e, kHwsSeqno | reg::kFlushUseGtt);
     ring_emit(e, e.seqno);
+    if (e.d->snb()) {
+        // SNB PRM 2.2.5: write NOP_ID after the last MI_FLUSH_DW before the ring empties.
+        ring_emit(e, reg::kNoopWriteId);
+        return;
+    }
     for (uint32_t i = 0; i < kFenceRepeats; ++i) {
-        ring_emit(e, gen7 ? reg::kMiStoreDwordIndex : reg::kMiNoop);
-        ring_emit(e, gen7 ? kHwsSeqno : reg::kMiNoop);
-        ring_emit(e, gen7 ? e.seqno : reg::kMiNoop);
+        ring_emit(e, reg::kMiStoreDwordIndex);
+        ring_emit(e, kHwsSeqno);
+        ring_emit(e, e.seqno);
     }
     ring_emit(e, reg::kMiFlushDw);
     ring_emit(e, 0);
@@ -131,17 +135,23 @@ void ring_emit(Engine& e, uint32_t v) {
 bool ring_begin(Engine& e, uint32_t dwords) {
     if (!e.ok) return false;
     // Commands do not cross the end; room for the fence remains, and for the padding to 8 bytes.
-    const uint32_t bytes = (dwords + kInvalidateDwords + kFenceDwords + 2u) * 4u;
+    const uint32_t bytes = (dwords + (e.empty_batch ? 2u : 0u) + (e.stale_tlb ? kInvalidateDwords : 0u) + kFenceDwords + 2u) * 4u;
     const uint32_t size = static_cast<uint32_t>(e.ring.size), left = size - e.tail;
     if (bytes >= size / 2 || !make_space(e, left < bytes ? left + bytes : bytes)) return false;
-    if (e.tail && left < bytes) while (e.tail) ring_emit(e, reg::kMiNoop);
+    // SNB PRM vol. 1 part 5, 2.1.5: the first instruction after every
+    // tail update must start a batch, even when padding to wrap the ring.
+    if (e.empty_batch) {
+        ring_emit(e, reg::kBatchStart);
+        ring_emit(e, static_cast<uint32_t>(e.empty_batch.gtt));
+    }
+    if (left < bytes) while (e.tail) ring_emit(e, reg::kMiNoop);
     if (e.stale_tlb && e.render) {
         emit_invalidate(e);
     } else if (e.stale_tlb) {
         ring_emit(e, reg::kMiFlushDw | reg::kFlushInvalidateTlb | reg::kFlushStoreDw | reg::kFlushStoreIndex);
         ring_emit(e, kHwsScratch | reg::kFlushUseGtt);
         ring_emit(e, 0);
-        ring_emit(e, reg::kMiNoop);
+        ring_emit(e, e.d->snb() ? reg::kNoopWriteId : reg::kMiNoop);
         e.stale_tlb = false;
     }
     return true;
@@ -149,7 +159,18 @@ bool ring_begin(Engine& e, uint32_t dwords) {
 
 void ring_submit(Engine& e) {
     if (e.tail & 4) ring_emit(e, reg::kMiNoop);
-    wmb();
+    if (e.empty_batch) {
+        // The Gen6 ring is uncached to the GPU. Include partial cache lines.
+        uint32_t first = e.submitted & ~63u;
+        if (e.tail < e.submitted) {
+            cache_flush(e.ring.cpu + first, static_cast<size_t>(e.ring.size) - first);
+            first = 0;
+        }
+        cache_flush(e.ring.cpu + first, e.tail - first);
+        e.submitted = e.tail;
+    } else {
+        wmb();
+    }
     wr(e, reg::kRingTail, e.tail);
     e.dirty = true;
 }
@@ -175,7 +196,7 @@ bool engine_wait(Engine& e, uint32_t seqno) {
 bool engine_idle(Engine& e) { return engine_wait(e, request_seqno(e)); }
 
 bool request_batch(Engine& e, uint64_t gtt) {
-    if (!ring_begin(e, 2)) return false;
+    if (!ring_begin(e, 2 + kInvalidateDwords)) return false;
     emit_invalidate(e);
     ring_emit(e, reg::kMiBatchBufferStart);
     ring_emit(e, static_cast<uint32_t>(gtt));
@@ -187,7 +208,15 @@ bool request_batch(Engine& e, uint64_t gtt) {
 
 bool engine_start(Device& d, Engine& e) {
     e.d = &d;
-    if (!sysmem_alloc(d, e.ring, kRingBytes) || !sysmem_alloc(d, e.hws, kPage)) return d.fail("ring: out of memory");
+    const bool snb_blt = d.snb() && !e.render;
+    if (!sysmem_alloc(d, e.ring, kRingBytes, snb_blt ? Cache::kNone : Cache::kLlc) ||
+        !sysmem_alloc(d, e.hws, kPage)) return d.fail("ring: out of memory");
+    if (snb_blt) {
+        if (e.ring.gtt >= (1u << 29)) return d.fail("ring: Gen6 ring above 512 MiB");
+        if (!sysmem_alloc(d, e.empty_batch, kPage, Cache::kNone)) return d.fail("ring: no empty batch");
+        abi::wr_le32(e.empty_batch.cpu, reg::kBatchEnd);
+        cache_flush(e.empty_batch.cpu, 4);
+    }
     e.ok = ring_start(e);
     return e.ok && (!e.setup || e.setup(d)) && engine_idle(e);
 }

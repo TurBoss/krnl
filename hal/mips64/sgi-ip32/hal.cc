@@ -6,6 +6,7 @@
 #include "hal/hal.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/percpu.h"
 #include "../../common/rtc.h"
 
 extern "C" {
@@ -114,8 +115,7 @@ uint32_t g_last_count = 0;
 uint64_t g_count_hi = 0;
 uint32_t g_compare_target = 0;
 
-hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
-uint32_t g_mem_region_count = 0;
+hal::MemMap g_mem{512ULL << 20, kKseg0Base};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
@@ -616,32 +616,22 @@ void discover_arcs_memory() {
         auto get_mem_desc = reinterpret_cast<GetMemFn>(get_mem_addr);
 
         const ArcsMemDesc* desc = nullptr;
-        while ((desc = get_mem_desc(desc)) != nullptr && g_mem_region_count < hal::kMaxMemRegions) {
+        while ((desc = get_mem_desc(desc)) != nullptr) {
             if (desc->type == 2 && desc->page_count > 0) { // FreeMemory
                 uint64_t base = static_cast<uint64_t>(desc->base_page) * 4096ULL;
                 uint64_t end  = base + static_cast<uint64_t>(desc->page_count) * 4096ULL;
                 if (end <= kern_end_pa) continue;
                 if (base < kern_end_pa) base = kern_end_pa;
                 if (end > base) {
-                    g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-                        .base = base,
-                        .size = end - base,
-                        .kind = hal::kMemUsable,
-                        .reserved = 0,
-                    };
+                    g_mem.add(base, end - base);
                 }
             }
         }
     }
 
-    if (g_mem_region_count == 0) {
+    if (g_mem.count() == 0) {
         // Fallback: 52 MiB usable RAM [12 MiB .. 64 MiB).
-        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-            .base = 0x00C00000ULL,
-            .size = 52ULL * 1024 * 1024,
-            .kind = hal::kMemUsable,
-            .reserved = 0,
-        };
+        g_mem.add(0x00C00000ULL, 52ULL * 1024 * 1024);
     }
 }
 
@@ -758,12 +748,12 @@ extern "C" [[noreturn]] void hal_main() {
         .word_bits        = 64,
         .boot_cpu_id      = 0,
         .page_size        = 4096,
-        .platform_blob    = kArcsSpbAddr,
+        .platform_blob    = kArcsSpbAddr - kKseg0Base,
         .timer_freq_hz    = kMipsTimerFreqHz,
         .user_vbase       = kUserVirtBase,
         .user_vsize       = kUserVirtSize,
-        .mem_regions      = g_mem_regions,
-        .mem_region_count = g_mem_region_count,
+        .mem_regions      = g_mem.begin(),
+        .mem_region_count = g_mem.count(),
         .modules          = g_boot_modules,
         .module_count     = mod_count,
         .cpu_count        = 1,

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/snd_drv.h"
+#include "common/read_all.h"
 
 namespace snd {
 namespace {
@@ -33,21 +34,16 @@ bool match_cls(const char* ln, size_t ll, const char* tag) {
 
 } // namespace
 
-size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards, uint32_t pid) {
+size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
     if (!out || max_cards == 0) return 0;
-    const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (pfd < 0) return 0;
-    char pbuf[2048]{};
-    const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 230));
-    if (pn <= 0) return 0;
-    pbuf[pn] = '\0';
+    usr::Vec<char> pbuf;
+    if (!usr::read_all(ring, "/dev/pci", pbuf)) return 0;
 
     size_t found = 0;
-    // Pass 0: Intel HDA (cls=04:03), Pass 1: Intel AC'97 (cls=04:01), Pass 2: USB Audio (cls=0c:03)
-    for (int pass = 0; pass < 3 && found < max_cards; ++pass) {
-        const char* want_cls = (pass == 0) ? "cls=04:03" : ((pass == 1) ? "cls=04:01" : "cls=0c:03");
-        const char* p = pbuf;
+    // Pass 0: Intel HDA (cls=04:03), Pass 1: Intel AC'97 (cls=04:01), then USB
+    for (int pass = 0; pass < 2 && found < max_cards; ++pass) {
+        const char* want_cls = pass == 0 ? "cls=04:03" : "cls=04:01";
+        const char* p = pbuf.data();
         while (*p != '\0' && found < max_cards) {
             const char* ln = p;
             while (*p != '\0' && *p != '\n') ++p;
@@ -65,8 +61,7 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards, uint32_t
                                        sizeof(pinfo), 3, 231);
             q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
             if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                SndDev* d = (pass == 0) ? probe_hda_pci(ring, pinfo)
-                          : ((pass == 1) ? probe_ac97_pci(ring, pinfo) : probe_usb_audio_pci(ring, pinfo, pid));
+                SndDev* d = pass == 0 ? probe_hda_pci(ring, pinfo) : probe_ac97_pci(ring, pinfo);
                 if (d) {
                     bool dup = false;
                     for (size_t i = 0; i < found; ++i) {
@@ -77,6 +72,7 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards, uint32_t
             }
         }
     }
+    found += probe_usb_audio(ring, out + found, max_cards - found);
     if (found < max_cards) {
         if (SndDev* sb = probe_sb16_isa(ring)) {
             out[found++] = sb;

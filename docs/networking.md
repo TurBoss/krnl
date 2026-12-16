@@ -21,10 +21,10 @@ Wired cards are named `eth0`, `eth1`, ... and wireless ones `wlan0`, ...; `lo` i
 also takes the PCI address of a card instead of its name.
 
 At boot net-srv takes every supported card that no process serves: the platform device, PCI functions and
-isolated drivers (`/dev/ether0`, `/dev/ether1`, ...). USB host controllers are searched only if there is no
-other card, or first with `net=usb` (or `net=usb-ncm`, `net=usb-ecm`, `net=usb-rndis` for one driver only) on
-the kernel command line, because a controller serves one service
-(`docs/device-model.md`). `echo scan > /net/ctl` looks again, including USB.
+isolated drivers (`/dev/ether0`, `/dev/ether1`, ...). USB adapters (`docs/device-model.md`) follow, or come first
+with `net=usb` (or `net=usb-ncm`, `net=usb-ecm`, `net=usb-rndis` for one driver only) on the kernel command
+line. Adapters plugged in later get an interface within a second, and it goes away when they are unplugged.
+`echo scan > /net/ctl` looks for all kinds again, also for cards that were detached.
 
 Every interface starts with DHCP and SLAAC. `cat /net/interfaces` or `ifconfig` shows them all.
 
@@ -96,7 +96,7 @@ handshake, unless the card does them in its firmware.
 
 ## 6. Tests
 
-`scripts/test.sh` covers one interface per architecture, USB ECM and RNDIS on xHCI, emulated NCM, ECM
+`scripts/test.sh` covers one interface per architecture, USB ECM on all four USB controllers, RNDIS on xHCI, emulated NCM, ECM
 and RNDIS adapters on xHCI and EHCI, TFTP boot,
 and three cards on three networks. Routing was tested by hand with three guests (a - router - b): IPv4 and
 IPv6, a smaller MTU on the far link, and TCP transfers with up to 5 % lost, 2 % duplicated and 5 % reordered

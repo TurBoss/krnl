@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "core/usb.h"
+#include "core/usb_client.h"
 #include "drivers/nic.h"
 
 namespace net {
@@ -84,8 +84,10 @@ uint32_t usb_net_put_frame(uint8_t* dst, const uint8_t* frame, uint32_t len);
 
 extern const UsbNetFraming kUsbNcm, kUsbEcm, kUsbRndis;
 
-// `pinfo` is a USB host controller, claimed for process `pid` (0 = already owned). Serves the first device with one of
-// the `count` framings.
-NicDev* probe_usb_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid, const UsbNetFraming* const* framings, size_t count);
+// Program of an isolated driver: serves the first unused device with this framing as /dev/etherN.
+[[noreturn]] void run_usb_nic_server(abi::IoRing& ring, const UsbNetFraming* framing);
+
+// Device of the USB service with one of the `count` framings, or null.
+NicDev* probe_usb_net(abi::IoRing& ring, const abi::UsbDevInfo& info, const UsbNetFraming* const* framings, size_t count);
 
 } // namespace net

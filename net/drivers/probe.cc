@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/pci_client.h"
+#include "common/read_all.h"
 #include "drivers/nic.h"
 #include "drivers/usb-net.h"
-#include "core/usb.h"
 
 namespace net {
 namespace {
@@ -50,6 +50,16 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendApple,   abi::kPciDevAppleSungem,     probe_sungem_pci},
     {abi::kPciVendApple,   abi::kPciDevAppleSungem2,    probe_sungem_pci},
     {abi::kPciVendApple,   abi::kPciDevAppleK2Gmac,     probe_sungem_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57761,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57762,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57765,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57766,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57781,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57782,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57785,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57786,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57791,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57795,         probe_tg3_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {
@@ -97,15 +107,6 @@ UsbChoice usb_choice(abi::IoRing& ring) {
     return choice;
 }
 
-bool has_class(const char* ln, size_t ll, const char* cls) {
-    for (size_t k = 17; k + 9 <= ll; ++k) {
-        size_t j = 0;
-        while (j < 9 && ln[k + j] == cls[j]) ++j;
-        if (j == 9) return true;
-    }
-    return false;
-}
-
 bool map_row(abi::IoRing& ring, const char* ln, abi::PciDevInfo* pinfo) {
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(pinfo), sizeof(*pinfo), 3, 109);
     q.aux[0] = abi::pci_encode_bdf(static_cast<uint8_t>(parse_hex_n(ln, 2)), static_cast<uint8_t>(parse_hex_n(ln + 3, 2)),
@@ -117,7 +118,6 @@ struct Scan {
     abi::IoRing& ring;
     uint32_t pid;
     usr::Vec<NicDev*>& nics;
-    UsbChoice usb_drivers;
     uint32_t platform_bdf = 0; // the platform NIC may be listed as a PCI function, too
 
     bool known(NicBus bus, uint32_t unit) const {
@@ -170,35 +170,25 @@ struct Scan {
         const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
         if (platform_bdf == bdf + 1u) return;
         if (usr::pci_bind(ring, ln, "net-srv", pid) < 0) return;
+        pinfo.owner_pid = pid;
         if (NicDev* n = drv->probe(ring, pinfo)) add(n, NicBus::kPci, bdf);
         else usr::pci_unbind(ring, ln);
     }
-
-    // One controller belongs to one service: take it only for an adapter.
-    void usb(const char* ln, size_t ll) {
-        abi::PciDevInfo pinfo{};
-        if (!has_class(ln, ll, "cls=0c:03") || !map_row(ring, ln, &pinfo)) return;
-        if (!usr::pci_driver_is(ln, ll, "none") && !usr::pci_driver_is(ln, ll, usb::kProbing)) return;
-        NicDev* n = probe_usb_net_pci(ring, pinfo, pid, usb_drivers.drivers, usb_drivers.count);
-        if (n) add(n, NicBus::kPci, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
-    }
 };
 
-// Reads all of /dev/pci, however many functions there are.
-bool read_pci_list(abi::IoRing& ring, usr::Vec<char>& out) {
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (fd < 0) return false;
-    int32_t n = 0;
-    do {
-        const size_t have = out.size();
-        if (!out.resize(have + 4096u)) break;
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(out.data() + have), 4096u, 0, 2);
-        q.aux[1] = have; // the kernel keeps no position
-        n = usr::ring_call(ring, q);
-        (void)out.resize(have + (n > 0 ? static_cast<size_t>(n) : 0u));
-    } while (n > 0);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 108));
-    return !out.empty() && out.push('\0');
+UsbChoice g_usb;
+uint32_t g_usb_seen = 0, g_usb_generation = 0; // last device looked at, device list it was in
+
+void usb_nics(Scan& scan, uint32_t wait_ms) {
+    if (!usb::client_attach(scan.ring, wait_ms)) return;
+    const uint32_t now = usb::client_generation();
+    if (now == g_usb_generation) return;
+    g_usb_generation = now;
+    for (abi::UsbDevInfo info; usb::client_next(g_usb_seen, &info);) {
+        g_usb_seen = info.id;
+        if (scan.known(NicBus::kUsb, info.id)) continue;
+        if (NicDev* n = probe_usb_net(scan.ring, info, g_usb.drivers, g_usb.count)) scan.add(n, NicBus::kUsb, info.id);
+    }
 }
 
 } // namespace
@@ -214,11 +204,19 @@ void release_nic(abi::IoRing& ring, NicDev* nic) {
     nic_free(nic);
 }
 
-void probe_nics(abi::IoRing& ring, uint32_t pid, bool usb, usr::Vec<NicDev*>& nics) {
+void probe_usb_nics(abi::IoRing& ring, usr::Vec<NicDev*>& nics) {
+    Scan scan{ring, 0u, nics};
+    usb_nics(scan, 0u);
+}
+
+void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics) {
+    constexpr uint32_t kServiceMs = 10000;
     usr::init_heap(&ring);
-    Scan scan{ring, pid, nics, usb_choice(ring)};
+    Scan scan{ring, pid, nics};
+    g_usb = usb_choice(ring);
+    g_usb_seen = g_usb_generation = 0; // also those given up meanwhile
     usr::Vec<char> list;
-    const bool have_list = read_pci_list(ring, list);
+    const bool have_list = usr::read_all(ring, "/dev/pci", list);
     auto for_rows = [&](auto&& fn) {
         if (!have_list) return;
         for (const char* p = list.data(); *p != '\0';) {
@@ -229,12 +227,11 @@ void probe_nics(abi::IoRing& ring, uint32_t pid, bool usb, usr::Vec<NicDev*>& ni
             if (ll >= 17 && ln[2] == ':' && ln[5] == '.' && ln[12] == ':') fn(ln, ll);
         }
     };
-    const bool usb_first = scan.usb_drivers.first;
-    if (usb_first) for_rows([&](const char* ln, size_t ll) { scan.usb(ln, ll); });
+    if (g_usb.first) usb_nics(scan, kServiceMs);
     scan.platform();
     for_rows([&](const char* ln, size_t ll) { scan.pci(ln, ll); });
     scan.isolated();
-    if (!usb_first && (usb || nics.empty())) for_rows([&](const char* ln, size_t ll) { scan.usb(ln, ll); });
+    usb_nics(scan, nics.empty() ? kServiceMs : 0u);
 }
 
 } // namespace net

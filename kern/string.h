@@ -235,7 +235,7 @@ public:
 
     // Minimal printf-style formatter: %s, %c, %u, %d, %x, %lu/%llu, %ld/%lld, %lx/%llx, %p, %%,
     // with optional width and '0' zero-padding (e.g. %02u, %04x, %08x).
-    void fmt(const char* pattern, ...) {
+    [[gnu::format(printf, 2, 3)]] void fmt(const char* pattern, ...) {
         if (!pattern) return;
         va_list ap;
         va_start(ap, pattern);
