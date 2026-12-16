@@ -17,6 +17,7 @@ static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<size_t>(Op::kCount))
 // Resource limits for untrusted modules
 constexpr uint32_t kMaxIo = 32, kMaxTemps = 4096, kMaxImm = 65536;
 constexpr uint32_t kMaxCbufVec4 = 4096, kMaxCbufs = 16, kMaxUnits = 32, kMaxArrays = 64;
+constexpr uint32_t kMaxSbufs = 32, kMaxImages = 32, kMaxShared = 1u << 16, kMaxLocal = 1024;
 constexpr uint32_t kMagic = 0x31524947; // "GIR1"
 
 uint32_t f2u(float f) {
@@ -26,6 +27,7 @@ uint32_t f2u(float f) {
 }
 
 bool sem_ok(Stage st, bool out, Sem s) {
+    if (st == Stage::kCompute) return !out && s >= Sem::kLocalId && s <= Sem::kLocalIndex;
     if (st == Stage::kVertex && !out) return s == Sem::kGeneric || s == Sem::kVertexId || s == Sem::kInstanceId;
     if (st == Stage::kVertex)
         return s == Sem::kGeneric || s == Sem::kPosition || s == Sem::kColor || s == Sem::kBackColor ||
@@ -40,7 +42,7 @@ bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
     if (v.size() > kMaxIo) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kInstanceId || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kLocalIndex || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)
@@ -79,6 +81,25 @@ bool dst_ok(const Module& m, const Dst& d) {
     if (d.file == File::kTemp) return d.index < m.temps;
     return d.file == File::kOutput && d.index < m.outputs.size();
 }
+
+bool image_ok(const Module& m, const Inst& in) {
+    for (const Image& i : m.images)
+        if (i.unit == in.unit) return i.target == in.target && (in.op == Op::kLdImg || i.writes);
+    return false;
+}
+
+bool sbuf_ok(const Module& m, const Inst& in) {
+    for (const StorageBuf& b : m.sbufs)
+        if (b.binding == in.unit) return in.op == Op::kLdG || b.writes;
+    return false;
+}
+
+bool image_target(TexTarget t) {
+    return t == TexTarget::k1D || t == TexTarget::k2D || t == TexTarget::k3D || t == TexTarget::k1DArray ||
+           t == TexTarget::k2DArray || t == TexTarget::kBuffer;
+}
+
+bool store_op(Op op) { return op == Op::kStG || op == Op::kStS || op == Op::kStImg; }
 
 bool sampler_ok(const Module& m, const Inst& in) {
     for (const Sampler& s : m.samplers)
@@ -196,6 +217,24 @@ void Module::sampler(uint8_t unit, TexTarget target, TexRet ret) {
     samplers.push({unit, target, ret});
 }
 
+void Module::sbuf(uint8_t binding, bool writes) {
+    for (StorageBuf& b : sbufs)
+        if (b.binding == binding) {
+            b.writes |= writes;
+            return;
+        }
+    sbufs.push({binding, writes});
+}
+
+void Module::image(uint8_t unit, TexTarget target, TexRet ret, bool writes) {
+    for (Image& i : images)
+        if (i.unit == unit) {
+            i.writes |= writes;
+            return;
+        }
+    images.push({unit, target, ret, writes});
+}
+
 Inst& Module::emit(Op op, const Dst& d, const Src& a, const Src& b, const Src& c) {
     static Inst sink; // target for writes after allocation failure
     Inst in;
@@ -206,7 +245,13 @@ Inst& Module::emit(Op op, const Dst& d, const Src& a, const Src& b, const Src& c
 
 bool Module::failed() const {
     return inputs.failed() || outputs.failed() || cbufs.failed() || samplers.failed() || arrays.failed() ||
-           imm.failed() || code.failed();
+           imm.failed() || code.failed() || sbufs.failed() || images.failed();
+}
+
+static bool copy_compute(const Module& in, Module& out) {
+    for (uint32_t k = 0; k < 3; ++k) out.local_size[k] = in.local_size[k];
+    out.shared_bytes = in.shared_bytes;
+    return out.sbufs.copy_from(in.sbufs) && out.images.copy_from(in.images);
 }
 
 bool has_gather_lodq(const Module& m) {
@@ -320,7 +365,8 @@ struct Lower {
         uint8_t n = 2;
         uint32_t st = c, sa, ta;
         switch (i.target) {
-        case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: case TexTarget::kShadow1DArray: n = 1; break;
+        case TexTarget::k1D: case TexTarget::kBuffer: case TexTarget::k1DArray: case TexTarget::kShadow1D:
+        case TexTarget::kShadow1DArray: n = 1; break;
         case TexTarget::k3D: n = 3; break;
         default: break;
         }
@@ -355,7 +401,8 @@ struct Lower {
 bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out) {
     out.stage = in.stage, out.early_depth = in.early_depth, out.color0_all = in.color0_all, out.temps = in.temps;
     if (!out.inputs.copy_from(in.inputs) || !out.outputs.copy_from(in.outputs) || !out.cbufs.copy_from(in.cbufs) ||
-        !out.samplers.copy_from(in.samplers) || !out.arrays.copy_from(in.arrays) || !out.imm.copy_from(in.imm))
+        !out.samplers.copy_from(in.samplers) || !out.arrays.copy_from(in.arrays) || !out.imm.copy_from(in.imm) ||
+        !copy_compute(in, out))
         return false;
     out.code.clear();
     Lower l{out, out.imm_u(0, 0, 0, 0), out.imm_f(0.0f, 0.5f, 1.0f, 1.5f), out.imm_f(2.0f, -1.0f, 0.5f, 0.0f), gather_unit};
@@ -380,7 +427,8 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out) {
     out.stage = in.stage, out.early_depth = in.early_depth, out.color0_all = in.color0_all, out.temps = in.temps;
     if (!out.inputs.copy_from(in.inputs) || !out.outputs.copy_from(in.outputs) || !out.cbufs.copy_from(in.cbufs) ||
-        !out.samplers.copy_from(in.samplers) || !out.arrays.copy_from(in.arrays) || !out.imm.copy_from(in.imm))
+        !out.samplers.copy_from(in.samplers) || !out.arrays.copy_from(in.arrays) || !out.imm.copy_from(in.imm) ||
+        !copy_compute(in, out))
         return false;
     out.code.clear();
     const uint32_t zero_f = out.imm_f(0.0f, 0.0f, 0.0f, 0.0f), zero_i = out.imm_u(0, 0, 0, 0);
@@ -390,7 +438,8 @@ bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Mo
         // Coordinate components: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; cube maps never clamp
         uint8_t dims = 0;
         switch (i.target) {
-        case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: case TexTarget::kShadow1DArray: dims = 0x1; break;
+        case TexTarget::k1D: case TexTarget::kBuffer: case TexTarget::k1DArray: case TexTarget::kShadow1D:
+        case TexTarget::kShadow1DArray: dims = 0x1; break;
         case TexTarget::k3D: dims = 0x7; break;
         case TexTarget::kCube: case TexTarget::kCubeArray: case TexTarget::kShadowCube: case TexTarget::kShadowCubeArray: break;
         default: dims = 0x3; break;
@@ -434,7 +483,24 @@ bool validate(const Module& m, const char** err) {
         return false;
     };
     if (m.failed()) return fail("out of memory");
-    if (m.stage > Stage::kFragment) return fail("bad stage");
+    if (m.stage > Stage::kCompute) return fail("bad stage");
+    const bool cs = m.stage == Stage::kCompute;
+    const uint64_t threads = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
+    if (cs ? (!threads || threads > kMaxLocal || m.shared_bytes > kMaxShared || m.shared_bytes % 4 || !m.outputs.empty())
+           : (threads != 1 || m.shared_bytes || !m.sbufs.empty() || !m.images.empty()))
+        return fail("bad compute declaration");
+    if (m.sbufs.size() > kMaxSbufs || m.images.size() > kMaxImages) return fail("too many storage resources");
+    for (size_t i = 0; i < m.sbufs.size(); ++i) {
+        if (m.sbufs[i].binding >= kMaxSbufs) return fail("bad storage buffer");
+        for (size_t j = 0; j < i; ++j)
+            if (m.sbufs[j].binding == m.sbufs[i].binding) return fail("duplicate storage buffer");
+    }
+    for (size_t i = 0; i < m.images.size(); ++i) {
+        const Image& im = m.images[i];
+        if (im.unit >= kMaxImages || !image_target(im.target) || im.ret > TexRet::kUint) return fail("bad image");
+        for (size_t j = 0; j < i; ++j)
+            if (m.images[j].unit == im.unit) return fail("duplicate image unit");
+    }
     if (m.temps > kMaxTemps || m.code.size() > kMaxCode || m.imm.size() > kMaxImm || m.imm.size() % 4)
         return fail("size limit");
     if (!io_ok(m, m.inputs, false) || !io_ok(m, m.outputs, true)) return fail("bad io declaration");
@@ -447,7 +513,7 @@ bool validate(const Module& m, const char** err) {
     if (m.samplers.size() > kMaxUnits) return fail("too many samplers");
     for (size_t i = 0; i < m.samplers.size(); ++i) {
         const Sampler& s = m.samplers[i];
-        if (s.unit >= kMaxUnits || s.target > TexTarget::k2DMSArray || s.ret > TexRet::kUint)
+        if (s.unit >= kMaxUnits || s.target > TexTarget::kBuffer || s.ret > TexRet::kUint)
             return fail("bad sampler");
         for (size_t j = 0; j < i; ++j)
             if (m.samplers[j].unit == s.unit) return fail("duplicate sampler unit");
@@ -472,10 +538,21 @@ bool validate(const Module& m, const char** err) {
         }
         if (oi.cls == OpClass::kCtl) {
             if (in.dst.file != File::kNone) return fail("control op with destination");
+        } else if (store_op(in.op)) {
+            if (in.dst.file != File::kNone || !in.dst.mask || in.dst.mask > kMaskAll) return fail("bad store mask");
         } else if (!dst_ok(m, in.dst)) {
             return fail("bad destination operand");
         }
         if (oi.cls == OpClass::kTex && !sampler_ok(m, in)) return fail("undeclared sampler or target mismatch");
+        if (oi.cls == OpClass::kMem) {
+            const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
+            const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
+            if (!cs) return fail("compute-only op");
+            if ((g && !sbuf_ok(m, in)) || (img && !image_ok(m, in))) return fail("undeclared or read-only resource");
+            if (!g && !img && !m.shared_bytes) return fail("shared memory access without shared memory");
+            if (in.atom > AtomOp::kCmpXchg) return fail("bad atomic op");
+        }
+        if ((in.op == Op::kBarrier || in.op == Op::kMemBar) && !cs) return fail("compute-only op");
         if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq) && m.stage != Stage::kFragment)
             return fail("fragment-only op");
         const bool scube_arr = oi.cls == OpClass::kTex && in.target == TexTarget::kShadowCubeArray;
@@ -485,6 +562,8 @@ bool validate(const Module& m, const char** err) {
             return fail("shadow cube array sampled without its reference operand");
         if (oi.cls == OpClass::kTex && is_ms(in.target) && in.op != Op::kTxf && in.op != Op::kTxs)
             return fail("multisampled texture sampled with a filter");
+        if (oi.cls == OpClass::kTex && in.target == TexTarget::kBuffer && in.op != Op::kTxf && in.op != Op::kTxs)
+            return fail("texel buffer sampled with a filter");
         switch (in.op) {
         case Op::kIf: cf.push(1); break;
         case Op::kElse:
@@ -521,6 +600,8 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     w.u32(static_cast<uint32_t>(m.cbufs.size())), w.u32(static_cast<uint32_t>(m.samplers.size()));
     w.u32(static_cast<uint32_t>(m.arrays.size())), w.u32(static_cast<uint32_t>(m.imm.size()));
     w.u32(static_cast<uint32_t>(m.code.size()));
+    w.u32(static_cast<uint32_t>(m.sbufs.size())), w.u32(static_cast<uint32_t>(m.images.size()));
+    w.u32(m.local_size[0]), w.u32(m.local_size[1]), w.u32(m.local_size[2]), w.u32(m.shared_bytes);
     const Vec<Io>* io[] = {&m.inputs, &m.outputs};
     for (const Vec<Io>* v : io)
         for (const Io& a : *v)
@@ -529,9 +610,11 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     for (const ConstBuf& c : m.cbufs) w.u16(c.binding), w.u16(0), w.u32(c.vec4s);
     for (const Sampler& s : m.samplers) w.u8(s.unit), w.u8(static_cast<uint8_t>(s.target)), w.u8(static_cast<uint8_t>(s.ret)), w.u8(0);
     for (const TempArray& a : m.arrays) w.u32(a.first), w.u32(a.len);
+    for (const StorageBuf& b : m.sbufs) w.u8(b.binding), w.u8(b.writes), w.u16(0);
+    for (const Image& i : m.images) w.u8(i.unit), w.u8(static_cast<uint8_t>(i.target)), w.u8(static_cast<uint8_t>(i.ret)), w.u8(i.writes);
     for (uint32_t v : m.imm) w.u32(v);
     for (const Inst& in : m.code) {
-        w.u8(static_cast<uint8_t>(in.op)), w.u8(in.unit), w.u8(static_cast<uint8_t>(in.target)), w.u8(0);
+        w.u8(static_cast<uint8_t>(in.op)), w.u8(in.unit), w.u8(static_cast<uint8_t>(in.target)), w.u8(static_cast<uint8_t>(in.atom));
         w.u8(static_cast<uint8_t>(in.dst.file)), w.u8(in.dst.mask), w.u8(in.dst.sat), w.u8(in.dst.rel_comp);
         w.u32(in.dst.index), w.u32(in.dst.rel);
         for (const Src& s : in.src) put_src(w, s);
@@ -552,11 +635,14 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
     m = Module{};
     m.stage = static_cast<Stage>(r.u8()), m.early_depth = r.u8() != 0, m.color0_all = r.u8() != 0, (void)r.u8(), m.temps = r.u32();
     const uint32_t ni = r.u32(), no = r.u32(), nc = r.u32(), ns = r.u32(), na = r.u32(), nm = r.u32(), nk = r.u32();
+    const uint32_t nb = r.u32(), ng = r.u32();
+    for (uint32_t& l : m.local_size) l = r.u32();
+    m.shared_bytes = r.u32();
     // Reject counts the payload cannot hold before allocating anything
-    const uint64_t need = (uint64_t{ni} + no) * 8 + uint64_t{nc} * 8 + uint64_t{ns} * 4 + uint64_t{na} * 8 +
+    const uint64_t need = (uint64_t{ni} + no) * 8 + uint64_t{nc} * 8 + uint64_t{ns} * 4 + uint64_t{na} * 8 + uint64_t{nb} * 4 + uint64_t{ng} * 4 +
                           uint64_t{nm} * 4 + uint64_t{nk} * 64;
     if (!r.ok || need != n - r.pos || m.temps > kMaxTemps || ni > kMaxIo || no > kMaxIo || nc > kMaxCbufs ||
-        ns > kMaxUnits || na > kMaxArrays || nm > kMaxImm || nk > kMaxCode) {
+        ns > kMaxUnits || na > kMaxArrays || nm > kMaxImm || nk > kMaxCode || nb > kMaxSbufs || ng > kMaxImages) {
         if (err) *err = "bad size";
         return false;
     }
@@ -581,12 +667,23 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         a.first = r.u32(), a.len = r.u32();
         m.arrays.push(a);
     }
+    for (uint32_t k = 0; k < nb; ++k) {
+        StorageBuf b;
+        b.binding = r.u8(), b.writes = r.u8() != 0, (void)r.u16();
+        m.sbufs.push(b);
+    }
+    for (uint32_t k = 0; k < ng; ++k) {
+        Image i;
+        i.unit = r.u8(), i.target = static_cast<TexTarget>(r.u8()), i.ret = static_cast<TexRet>(r.u8()), i.writes = r.u8() != 0;
+        m.images.push(i);
+    }
     m.imm.reserve(nm);
     for (uint32_t k = 0; k < nm; ++k) m.imm.push(r.u32());
     m.code.reserve(nk);
     for (uint32_t k = 0; k < nk; ++k) {
         Inst in;
-        in.op = static_cast<Op>(r.u8()), in.unit = r.u8(), in.target = static_cast<TexTarget>(r.u8()), (void)r.u8();
+        in.op = static_cast<Op>(r.u8()), in.unit = r.u8(), in.target = static_cast<TexTarget>(r.u8());
+        in.atom = static_cast<AtomOp>(r.u8());
         in.dst.file = static_cast<File>(r.u8()), in.dst.mask = r.u8(), in.dst.sat = r.u8() != 0;
         in.dst.rel_comp = r.u8(), in.dst.index = r.u32(), in.dst.rel = r.u32();
         for (Src& s : in.src) s = get_src(r);
@@ -601,7 +698,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
 
 size_t dump(const Module& m, char* out, size_t cap) {
     Out o{out, cap};
-    o.s(m.stage == Stage::kVertex ? "VERT" : "FRAG");
+    o.s(m.stage == Stage::kVertex ? "VERT" : m.stage == Stage::kFragment ? "FRAG" : "COMP");
     o.s(" temps="), o.u(m.temps), o.c('\n');
     for (uint32_t i = 0; i < m.inputs.size(); ++i)
         o.s("DCL in["), o.u(i), o.s("] sem="), o.u(static_cast<uint8_t>(m.inputs[i].sem)), o.c('.'), o.u(m.inputs[i].index), o.c('\n');
@@ -613,7 +710,8 @@ size_t dump(const Module& m, char* out, size_t cap) {
         for (int k = 0; k < depth; ++k) o.s("  ");
         o.s(op_info(in.op).name);
         if (in.dst.sat) o.s("_SAT");
-        if (op_info(in.op).cls == OpClass::kTex) o.s(" u"), o.u(in.unit);
+        if (op_info(in.op).cls == OpClass::kTex || op_info(in.op).cls == OpClass::kMem) o.s(" u"), o.u(in.unit);
+        if (in.op == Op::kAtomG || in.op == Op::kAtomS || in.op == Op::kAtomImg) o.s(" a"), o.u(static_cast<uint8_t>(in.atom));
         if (in.dst.file != File::kNone) {
             o.c(' ');
             put_reg(o, in.dst.file, 0, in.dst.index, in.dst.rel, in.dst.rel_comp);

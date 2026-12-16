@@ -265,7 +265,8 @@ void slot_list(const Shader& sh, const Type& t, Vec<SlotDesc>& out) {
 
 TexTarget samp_target(Samp s) {
     switch (s) {
-    case Samp::k1D: case Samp::kBuffer: return TexTarget::k1D; // fetched like a 1D texture without levels
+    case Samp::k1D: return TexTarget::k1D;
+    case Samp::kBuffer: return TexTarget::kBuffer;
     case Samp::k3D: return TexTarget::k3D;
     case Samp::kCube: return TexTarget::kCube;
     case Samp::kCubeShadow: return TexTarget::kShadowCube;

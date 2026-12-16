@@ -49,7 +49,7 @@ struct LInst {
 struct VReg {
     uint8_t size = 1;      // consecutive registers
     int8_t fixed = -1;     // precolored register
-    bool nospill = false;  // spill temporaries and tuples
+    bool nospill = false;  // spill temporaries and precolored registers
 };
 
 struct Lir {
@@ -61,7 +61,7 @@ struct Lir {
 
     uint32_t vreg(uint8_t size = 1) {
         VReg r;
-        r.size = size, r.nospill = size > 1;
+        r.size = size;
         vregs.push(r);
         return static_cast<uint32_t>(vregs.size() - 1);
     }

@@ -34,7 +34,7 @@ struct Target {
 
 Target target_info(TexTarget t) {
     switch (t) {
-    case TexTarget::k1D: return {1, kNo, kNo, false, false};
+    case TexTarget::k1D: case TexTarget::kBuffer: return {1, kNo, kNo, false, false};
     case TexTarget::k2D: return {2, kNo, kNo, false, false};
     case TexTarget::k3D: return {3, kNo, kNo, false, false};
     case TexTarget::kCube: return {3, kNo, kNo, true, false};

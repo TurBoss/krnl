@@ -1615,7 +1615,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
-                 abi::kPipeFeatCubeFaces;
+                 abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = pipe::kMaxUnits, c.max_targets = pipe::kMaxTargets;
     c.max_attribs = pipe::kMaxAttribs, c.max_varyings = 32, c.max_cbuf_vec4s = 4096;
@@ -1624,6 +1624,8 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.point_size_gran = c.line_width_gran = fm::bits(0.125f); // continuous coverage; a conservative step
     c.sample_counts = 1 | 2 | 4 | 8 | 16;
     c.max_texel_buffer = 1u << 27; // byte offsets of 16-byte texels stay below 2^31
+    c.max_cs_threads = 1024, c.max_cs_size_x = c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
+    c.max_cs_shared = 32768, c.max_cs_storage_bufs = pipe::kMaxStorageBufs, c.max_cs_images = pipe::kMaxImages;
 }
 
 pipe::Shader* sw_shader_create(const shader::Module& ir) {
@@ -1635,6 +1637,10 @@ pipe::Shader* sw_shader_create(const shader::Module& ir) {
         return nullptr;
     }
     return reinterpret_cast<pipe::Shader*>(s);
+}
+
+const shader::interp::Program* sw_shader_program(const pipe::Shader* sh) {
+    return sh ? reinterpret_cast<const Shader*>(sh)->prog : nullptr;
 }
 
 void sw_shader_destroy(pipe::Shader* sh) {

@@ -134,7 +134,7 @@ Img make_image(VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage, Vk
     vkAllocateMemory(C.dev, &ai, nullptr, &r.mem);
     vkBindImageMemory(C.dev, r.img, r.mem, 0);
     if (usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
+                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) {
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = r.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = fmt;
         vi.subresourceRange = {aspects_of(fmt), 0, 1, 0, 1};
@@ -2105,6 +2105,275 @@ void test_queries_cache() {
     test_cache_pipelines();
 }
 
+// --- Compute ---
+
+bool g_compute = false; // queue family 0 supports compute
+
+// Compute pipeline over one descriptor set, binding i of type types[i], and push constants of `push` bytes
+struct CsPipe {
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+};
+
+CsPipe make_cs(const uint32_t* code, size_t bytes, const VkDescriptorType* types, uint32_t n, uint32_t push) {
+    CsPipe c;
+    c.mod = module(code, bytes);
+    VkDescriptorSetLayoutBinding lb[4]{};
+    VkDescriptorPoolSize ps[4]{};
+    for (uint32_t i = 0; i < n; ++i) {
+        lb[i] = {i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        ps[i] = {types[i], 1};
+    }
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = n, lci.pBindings = lb;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &c.dsl);
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &c.dsl, plci.pushConstantRangeCount = push ? 1 : 0, plci.pPushConstantRanges = &pcr;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &c.layout);
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = n, pci.pPoolSizes = ps;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &c.pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = c.pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &c.dsl;
+    vkAllocateDescriptorSets(C.dev, &sai, &c.set);
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT, ci.stage.module = c.mod, ci.stage.pName = "main";
+    ci.layout = c.layout;
+    check_vk(vkCreateComputePipelines(C.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &c.pipe), "vkCreateComputePipelines");
+    return c;
+}
+
+void cs_buffer(const CsPipe& c, uint32_t binding, VkDescriptorType type, const Buf& b, VkDeviceSize off, VkDeviceSize range) {
+    const VkDescriptorBufferInfo bi{b.buf, off, range};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = c.set, w.dstBinding = binding, w.descriptorCount = 1, w.descriptorType = type, w.pBufferInfo = &bi;
+    vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+}
+
+void cs_image(const CsPipe& c, uint32_t binding, VkImageView view) {
+    const VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = c.set, w.dstBinding = binding, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+}
+
+void free_cs(CsPipe& c) {
+    vkDestroyPipeline(C.dev, c.pipe, nullptr);
+    vkDestroyDescriptorPool(C.dev, c.pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, c.layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, c.dsl, nullptr);
+    vkDestroyShaderModule(C.dev, c.mod, nullptr);
+    c = CsPipe{};
+}
+
+void bind_cs(const CsPipe& c, const uint32_t* dyn = nullptr, uint32_t ndyn = 0) {
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.pipe);
+    vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.layout, 0, 1, &c.set, ndyn, dyn);
+}
+
+// Shader writes visible to later shader, indirect, transfer and host reads
+void cs_memory_barrier() {
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &b, 0, nullptr, 0, nullptr);
+}
+
+void test_compute_limits() {
+    g_test = "compute-limits";
+    uint32_t n = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(C.phys, &n, nullptr);
+    VkQueueFamilyProperties qf{};
+    n = 1;
+    vkGetPhysicalDeviceQueueFamilyProperties(C.phys, &n, &qf);
+    g_compute = qf.queueFlags & VK_QUEUE_COMPUTE_BIT;
+    // Vulkan 1.0: a graphics queue family of some device must also support compute
+    check(g_compute, "queue family 0 supports compute");
+    if (!g_compute) return;
+    const VkPhysicalDeviceLimits& l = C.props.limits;
+    check(l.maxComputeSharedMemorySize >= 16384, "maxComputeSharedMemorySize >= 16384");
+    check(l.maxComputeWorkGroupInvocations >= 128, "maxComputeWorkGroupInvocations >= 128");
+    check(l.maxComputeWorkGroupCount[0] >= 65535 && l.maxComputeWorkGroupCount[1] >= 65535 && l.maxComputeWorkGroupCount[2] >= 65535,
+          "maxComputeWorkGroupCount >= 65535");
+    check(l.maxComputeWorkGroupSize[0] >= 128 && l.maxComputeWorkGroupSize[1] >= 128 && l.maxComputeWorkGroupSize[2] >= 64,
+          "maxComputeWorkGroupSize >= (128, 128, 64)");
+    check(l.maxPerStageDescriptorStorageBuffers >= 4 && l.maxPerStageDescriptorStorageImages >= 4, "storage descriptors >= 4");
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(C.phys, VK_FORMAT_R32_UINT, &fp);
+    check(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT, "R32_UINT storage image atomics");
+}
+
+void test_compute_ssbo() {
+    g_test = "compute-ssbo";
+    if (!g_compute) return;
+    const VkDescriptorType t[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC};
+    CsPipe c = make_cs(kSpv_ssbo_comp, sizeof(kSpv_ssbo_comp), t, 2, 8);
+    constexpr uint32_t kN = 100, kOff = 256;
+    Buf src = make_buffer(kN * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buf dst = make_buffer(kOff + 16 + 128 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto* s = reinterpret_cast<uint32_t*>(src.map);
+    for (uint32_t i = 0; i < kN; ++i) s[i] = i * 7 + 1;
+    memset(dst.map, 0xab, dst.size);
+    cs_buffer(c, 0, t[0], src, 0, VK_WHOLE_SIZE);
+    cs_buffer(c, 1, t[1], dst, 0, 16 + 128 * 16);
+    const uint32_t push[2] = {3, 5}, dyn = kOff;
+    begin();
+    bind_cs(c, &dyn, 1);
+    vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+    vkCmdDispatch(C.cmd, 4, 1, 1);
+    cs_memory_barrier();
+    submit();
+    const auto* d = reinterpret_cast<const uint32_t*>(dst.map + kOff);
+    check(d[0] == kN, "runtime array length of the bound range");
+    bool good = true;
+    for (uint32_t i = 0; i < 128; ++i) {
+        const uint32_t* v = d + 4 + i * 4;
+        if (i < kN) good &= v[0] == (i * 7 + 1) * 3 + 5 && v[1] == i && v[2] == i / 32 && v[3] == i % 32;
+        else good &= v[0] == 0xababababu;
+    }
+    check(good, "storage buffer results and ids");
+    check(dst.map[0] == 0xab && dst.map[kOff - 1] == 0xab, "bytes before the dynamic offset untouched");
+    free_buffer(src);
+    free_buffer(dst);
+    free_cs(c);
+}
+
+void test_compute_shared() {
+    g_test = "compute-shared";
+    if (!g_compute) return;
+    const VkDescriptorType t[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    CsPipe c = make_cs(kSpv_shared_comp, sizeof(kSpv_shared_comp), t, 2, 0);
+    constexpr uint32_t kGroups = 5;
+    Buf b = make_buffer(kGroups * 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buf r = make_buffer(kGroups * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto* v = reinterpret_cast<uint32_t*>(b.map);
+    for (uint32_t i = 0; i < kGroups * 64; ++i) v[i] = (i * 37) % 101;
+    cs_buffer(c, 0, t[0], b, 0, VK_WHOLE_SIZE);
+    cs_buffer(c, 1, t[1], r, 0, VK_WHOLE_SIZE);
+    begin();
+    bind_cs(c);
+    vkCmdDispatch(C.cmd, kGroups, 1, 1);
+    cs_memory_barrier();
+    submit();
+    const auto* res = reinterpret_cast<const uint32_t*>(r.map);
+    bool good = true;
+    for (uint32_t g = 0; g < kGroups; ++g) {
+        uint32_t sum = 0, odd = 0;
+        for (uint32_t i = 0; i < 64; ++i) sum += v[g * 64 + i], odd += v[g * 64 + i] & 1;
+        good &= res[2 * g] == sum && res[2 * g + 1] == odd;
+    }
+    check(good, "workgroup sums and shared atomic counts");
+    free_buffer(b);
+    free_buffer(r);
+    free_cs(c);
+}
+
+void test_compute_atomics() {
+    g_test = "compute-atomics";
+    if (!g_compute) return;
+    const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    CsPipe c = make_cs(kSpv_atomic_comp, sizeof(kSpv_atomic_comp), &t, 1, 0);
+    Buf b = make_buffer(14 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto* v = reinterpret_cast<uint32_t*>(b.map);
+    memset(v, 0, b.size);
+    v[1] = 1000, v[2] = static_cast<uint32_t>(-1000), v[5] = 0xffffffffu;
+    cs_buffer(c, 0, t, b, 0, VK_WHOLE_SIZE);
+    begin();
+    bind_cs(c);
+    vkCmdDispatch(C.cmd, 4, 2, 1);
+    cs_memory_barrier();
+    submit();
+    uint32_t xr = 0, bits = 0, mod[7] = {};
+    for (uint32_t id = 0; id < 128; ++id) xr ^= id * 2654435761u, bits |= 1u << (id & 31), ++mod[id % 7];
+    check(v[0] == 128, "atomicAdd count");
+    check(static_cast<int32_t>(v[1]) == 50 - 127 && static_cast<int32_t>(v[2]) == 127 - 3, "atomicMin / atomicMax (signed)");
+    check(v[3] == bits && v[4] == xr, "atomicOr / atomicXor");
+    check(v[5] < 128 && v[6] == 1, "atomicCompSwap has one winner");
+    bool good = true;
+    for (uint32_t k = 0; k < 7; ++k) good &= v[7 + k] == mod[k];
+    check(good, "atomicAdd on indexed counters");
+    free_buffer(b);
+    free_cs(c);
+}
+
+void test_compute_image() {
+    g_test = "compute-image";
+    if (!g_compute) return;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(C.phys, kColorFmt, &fp);
+    if (!check(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, "RGBA8 storage images")) return;
+    const VkDescriptorType t[2] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    CsPipe c = make_cs(kSpv_image_comp, sizeof(kSpv_image_comp), t, 2, 4);
+    Img img = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    Img hist = make_image(VK_FORMAT_R32_UINT, 4, 1,
+                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    cs_image(c, 0, img.view);
+    cs_image(c, 1, hist.view);
+    begin();
+    barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(hist, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    VkClearColorValue zero{};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(C.cmd, hist.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+    barrier(hist, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    bind_cs(c);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pass);
+        vkCmdDispatch(C.cmd, W / 8, H / 8, 1);
+        cs_memory_barrier();
+    }
+    submit();
+    Rgba px[W * H];
+    readback(img, VK_IMAGE_LAYOUT_GENERAL, px);
+    expect_px(px, W, 0, 0, {0, 0, 127, 255}, 1);
+    expect_px(px, W, 5, 17, {17, 5, 127, 255}, 1);
+    expect_px(px, W, 31, 30, {30, 31, 127, 255}, 1);
+    uint32_t h[4];
+    readback(hist, VK_IMAGE_LAYOUT_GENERAL, reinterpret_cast<Rgba*>(h));
+    check(h[0] == W * H / 4 && h[1] == W * H / 4 && h[2] == W * H / 4 && h[3] == W * H / 4, "imageAtomicAdd counts");
+    free_image(img);
+    free_image(hist);
+    free_cs(c);
+}
+
+void test_compute_indirect() {
+    g_test = "compute-indirect";
+    if (!g_compute) return;
+    const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    CsPipe c = make_cs(kSpv_indirect_comp, sizeof(kSpv_indirect_comp), &t, 1, 4);
+    Buf b = make_buffer(48, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    memset(b.map, 0, b.size);
+    cs_buffer(c, 0, t, b, 0, VK_WHOLE_SIZE);
+    begin();
+    bind_cs(c);
+    uint32_t pass = 0;
+    vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pass);
+    vkCmdDispatch(C.cmd, 1, 1, 1);
+    cs_memory_barrier();
+    pass = 1;
+    vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pass);
+    vkCmdDispatchIndirect(C.cmd, b.buf, 0);
+    cs_memory_barrier();
+    submit();
+    const auto* v = reinterpret_cast<const uint32_t*>(b.map);
+    check(v[0] == 3 && v[1] == 2 && v[2] == 2, "arguments written by the first dispatch");
+    check(v[4] == 12 && v[5] == 48, "indirect workgroups and invocations");
+    check(v[8] == 3 && v[9] == 2 && v[10] == 2, "gl_NumWorkGroups of the indirect dispatch");
+    free_buffer(b);
+    free_cs(c);
+}
+
 void test_views_pools() {
     g_test = "views-pools";
     VkFormatProperties fp;
@@ -2252,6 +2521,12 @@ extern "C" int main() { // krnl libc entry
         test_host_events();
         test_queries_cache();
         test_views_pools();
+        test_compute_limits();
+        test_compute_ssbo();
+        test_compute_shared();
+        test_compute_atomics();
+        test_compute_image();
+        test_compute_indirect();
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);

@@ -225,14 +225,14 @@ const char* Ra::rewrite(const Vec<uint32_t>& spill) {
     for (uint32_t& s : slot) s = kNone;
     for (uint32_t v : spill) {
         slot[v] = L_.local_bytes;
-        L_.local_bytes += 4;
+        L_.local_bytes += 4u * L_.vregs[v].size;
     }
     Vec<LInst> out;
     if (!out.reserve(L_.code.size() + spill.size() * 4)) return "out of memory";
     for (size_t i = 0; i < L_.code.size(); ++i) {
         LInst in = L_.code[i];
         uint32_t tmp[kSlots] = {kNone, kNone, kNone, kNone};
-        LInst store[kSlots];
+        uint32_t store[kSlots], store_v[kSlots]; // temporaries stored after the instruction, their spilled vreg
         unsigned nstore = 0;
         for (unsigned s = 0; s < kSlots; ++s) {
             const uint32_t v = in.slot[s].v;
@@ -242,15 +242,16 @@ const char* Ra::rewrite(const Vec<uint32_t>& spill) {
                 if (in.slot[k].v == v) t = tmp[k];
             const bool def = (in.defs >> s) & 1;
             if (t == kNone) {
-                t = L_.vreg();
+                const uint8_t sz = L_.vregs[v].size;
+                t = L_.vreg(sz);
                 L_.vregs[t].nospill = true;
-                bool used = false;
+                bool used = sz > 1; // an instruction may write only some tuple components: keep the others
                 for (unsigned k = s; k < kSlots; ++k)
                     if (in.slot[k].v == v && (!((in.defs >> k) & 1) || in.partial || in.predicated())) used = true;
-                if (used) {
+                for (uint8_t k = 0; used && k < sz; ++k) {
                     LInst ld;
-                    ld.bits = ldl(Reg{0}, RZ, slot[v]);
-                    ld.slot[0] = Ref{t, 0};
+                    ld.bits = ldl(Reg{0}, RZ, slot[v] + 4u * k);
+                    ld.slot[0] = Ref{t, k};
                     ld.defs = 1;
                     out.push(ld);
                 }
@@ -258,18 +259,21 @@ const char* Ra::rewrite(const Vec<uint32_t>& spill) {
             tmp[s] = t;
             if (def) {
                 bool dup = false;
-                for (unsigned k = 0; k < nstore; ++k) dup |= store[k].slot[0].v == t;
-                if (!dup) {
-                    LInst st;
-                    st.bits = stl(RZ, slot[v], Reg{0});
-                    st.slot[0] = Ref{t, 0};
-                    store[nstore++] = st;
-                }
+                for (unsigned k = 0; k < nstore; ++k) dup |= store[k] == t;
+                if (!dup) store[nstore] = t, store_v[nstore++] = v;
             }
             in.slot[s].v = t;
         }
         out.push(in);
-        for (unsigned k = 0; k < nstore; ++k) out.push(store[k]);
+        for (unsigned j = 0; j < nstore; ++j) {
+            const uint32_t sv = store_v[j];
+            for (uint8_t k = 0; k < L_.vregs[sv].size; ++k) {
+                LInst st;
+                st.bits = stl(RZ, slot[sv] + 4u * k, Reg{0});
+                st.slot[0] = Ref{store[j], k};
+                out.push(st);
+            }
+        }
     }
     if (out.failed() || L_.vregs.failed()) return "out of memory";
     L_.code = static_cast<Vec<LInst>&&>(out);
@@ -281,7 +285,8 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
     for (const VReg& r : L_.vregs) // the FP output map needs its registers whatever the limit
         if (r.fixed >= 0 && uint32_t(r.fixed) + 1 > max_) max_ = uint32_t(r.fixed) + 1;
     spills = 0;
-    constexpr uint32_t kMaxSpillIters = 128;
+    // Every round spills at least one spillable vreg for good (its temporaries are not spillable)
+    const size_t max_rounds = L_.vregs.size() + 1;
     for (uint32_t iter = 0;; ++iter) {
         if (const char* e = intervals()) return e;
         if (!phys_.resize(L_.vregs.size())) return "out of memory";
@@ -293,7 +298,7 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
             gprs = top < 4 ? 4 : top;
             return nullptr;
         }
-        if (iter >= kMaxSpillIters) return "register allocation failed: spill iteration limit exceeded";
+        if (iter >= max_rounds) return "internal: register allocation does not converge";
         spills += static_cast<uint32_t>(spill.size());
         if (const char* e = rewrite(spill)) return e;
     }

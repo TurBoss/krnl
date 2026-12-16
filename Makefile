@@ -277,10 +277,13 @@ USER_ELFS := \
 	$(USER_DIR)/glgears.elf \
 	$(USER_DIR)/vkdemo.elf
 
+# USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
+USB_NET_DRVS := usb-ncm usb-ecm usb-rndis
+
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
 	$(USER_DIR)/virtio-net-drv.elf \
-	$(USER_DIR)/usb-ecm-drv.elf \
+	$(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf) \
 	$(USER_DIR)/virtio-blk-drv.elf \
 	$(USER_DIR)/ahci-drv.elf \
 	$(USER_DIR)/nvme-drv.elf \
@@ -430,7 +433,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 	done
 	@cp $(USER_DIR)/e1000-drv.elf $(IMAGE_DIR)/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-net-drv
-	@cp $(USER_DIR)/usb-ecm-drv.elf $(IMAGE_DIR)/ext2root/drv/usb-ecm-drv
+	@set -e; for d in $(USB_NET_DRVS); do cp $(USER_DIR)/$$d-drv.elf $(IMAGE_DIR)/ext2root/drv/$$d-drv; done
 	@cp $(USER_DIR)/virtio-blk-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-blk-drv
 	@cp $(USER_DIR)/ahci-drv.elf $(IMAGE_DIR)/ext2root/drv/ahci-drv
 	@cp $(USER_DIR)/nvme-drv.elf $(IMAGE_DIR)/ext2root/drv/nvme-drv
@@ -677,9 +680,9 @@ USB_HCD_OBJS := \
 	$(USER_DIR)/usb_xhci.o
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem usb-ecm
-NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_HCD_OBJS)
-NET_HDRS := net/drivers/nic.h usb/core/usb.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h \
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem $(USB_NET_DRVS)
+NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_HCD_OBJS)
+NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h usb/core/usb.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h include/abi/endian.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h
 
 $(NET_DRVS:%=$(USER_DIR)/net_%.o): $(USER_DIR)/net_%.o: net/drivers/%/driver.cc $(NET_HDRS)
@@ -691,12 +694,12 @@ $(USER_DIR)/net_%.o: net/drivers/%.cc net/drivers/nic_server.h $(NET_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Inet -Iusb -c $< -o $@
 
 # NIC drivers that also run in a process of their own: net/drivers/<name>/main.cc
-$(USER_DIR)/usb-ecm-drv.elf: $(USB_HCD_OBJS)
-$(USER_DIR)/e1000-drv.elf $(USER_DIR)/virtio-net-drv.elf $(USER_DIR)/usb-ecm-drv.elf: $(USER_DIR)/%-drv.elf: \
+$(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf): $(USER_DIR)/net_usb-net.o $(USB_HCD_OBJS)
+$(USER_DIR)/e1000-drv.elf $(USER_DIR)/virtio-net-drv.elf $(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf): $(USER_DIR)/%-drv.elf: \
 		net/drivers/%/main.cc $(USER_DIR)/net_%.o $(USER_DIR)/net_nic.o $(USER_DIR)/net_nic_server.o \
 		net/drivers/nic_server.h $(NET_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $(USER_DIR)/$*-drv.o
+	$(CXX) $(USER_CXXFLAGS) -Inet -Iusb -c $< -o $(USER_DIR)/$*-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*-drv.o $(filter %.o,$^) $(USER_LIB)
 
 NET_SRV_OBJS := $(patsubst net/net-srv/%.cc,$(USER_DIR)/net-srv/%.o,$(wildcard net/net-srv/*.cc))
@@ -1133,7 +1136,7 @@ $(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/drivers/snd_drv.h $(SND_DRV_OBJ
 GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) include/abi/drm.h include/abi/endian.h user/common/vec.h user/common/mem.h
 FB_DRV_H := gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
 GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
-	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o
+	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o
 
 $(USER_DIR)/gpu_shader_spirv.o: $(wildcard gpu/core/shader/spirv/*)
@@ -1148,7 +1151,7 @@ $(USER_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/interna
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o: $(USER_DIR)/gpu_sw_%.o: gpu/core/util/sw_%.cc $(GPU_CORE_HDRS)
+$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o: $(USER_DIR)/gpu_sw_%.o: gpu/core/util/sw_%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

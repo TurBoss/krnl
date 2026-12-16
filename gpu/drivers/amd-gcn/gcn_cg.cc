@@ -16,7 +16,7 @@ constexpr uint8_t kVScr2  = 16u; // src2 vec4 (v16..v19)
 constexpr uint8_t kVTmp   = 20u; // tmp vec4  (v20..v23)
 constexpr uint8_t kVFiles = 24u; // start of input/output/temp vec4 files
 
-constexpr uint32_t kMaxPipeCbufs = 4u;
+constexpr uint32_t kMaxPipeCbufs = gpu::pipe::kMaxCbufs; // V#s in the stage's table (si_set_constant_buffer slots)
 constexpr uint32_t kMaxPipeUnits = 8u;
 constexpr uint32_t kMaxCfDepth   = 8u;
 constexpr uint32_t kMaxLoopDepth = 4u;
@@ -634,8 +634,7 @@ struct CgCtx {
                 const bool gather = ins.op == S::Op::kTg4;
                 const bool is_sh2d = ins.target == S::TexTarget::kShadow2D;
                 const bool ok_t = gather ? ins.target == S::TexTarget::k2D || is_sh2d
-                                         : ins.target == S::TexTarget::k1D || ins.target == S::TexTarget::k2D ||
-                                               ins.target == S::TexTarget::k3D;
+                                         : S::is_1d(ins.target) || ins.target == S::TexTarget::k2D || ins.target == S::TexTarget::k3D;
                 if (!ok_t || ins.unit >= kMaxPipeUnits) return false;
                 for (const S::Sampler& sp : ir.samplers)
                     if (sp.unit == ins.unit && sp.ret != S::TexRet::kFloat) return false; // GFX6-8 integer gather needs a workaround
@@ -669,7 +668,7 @@ struct CgCtx {
             }
 
             case S::Op::kTxf: {
-                const bool is_1d = (ins.target == S::TexTarget::k1D);
+                const bool is_1d = S::is_1d(ins.target);
                 const bool is_2d = (ins.target == S::TexTarget::k2D);
                 const bool is_3d = (ins.target == S::TexTarget::k3D);
                 if ((!is_1d && !is_2d && !is_3d) || ins.unit >= kMaxPipeUnits) return false;

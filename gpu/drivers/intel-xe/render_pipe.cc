@@ -140,7 +140,7 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
         if (st.color[i].valid() && !fmt_render(st.color[i].fmt)) return no(d, "colour target format", pipe_ev(st.color[i].fmt));
     if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil) && !depth_supported(d, st.zs))
         return false;
-    for (uint32_t s = 0; s < P::kStages; ++s)
+    for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u)
             if (st.tex[s][u].bound() && !tex_supported(d, st.tex[s][u].tex)) return false;
     return true;
@@ -184,7 +184,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
     }
     s.samples = P::target_samples(st), s.ms = st.ms;
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
-    for (uint32_t stg = 0; stg < P::kStages; ++stg) {
+    for (uint32_t stg = 0; stg < P::kGfxStages; ++stg) {
         const XeShader* sh = stg ? s.fs : s.vs;
         if (!sh) continue;
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
@@ -331,7 +331,7 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
         const uint64_t b = a + uint64_t{s.draw.count} * s.ib_bytes;
         add({a < e ? a : e, b < e ? b : e});
     }
-    for (uint32_t stg = 0; stg < P::kStages; ++stg) {
+    for (uint32_t stg = 0; stg < P::kGfxStages; ++stg) {
         for (uint32_t b = 0; b < P::kMaxCbufs; ++b)
             if (s.cb[stg][b].addr) add({s.cb[stg][b].addr, s.cb[stg][b].addr + s.cb[stg][b].bytes});
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)

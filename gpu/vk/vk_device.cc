@@ -231,10 +231,11 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = "krnl ";
     str_copy(name + 5, sizeof(name) - 5, cn.driver);
     str_copy(p->deviceName, sizeof(p->deviceName), name);
-    // pipeline cache identity: driver name, pipe level and the record format version
-    for (uint32_t i = 0; i < 13; ++i) p->pipelineCacheUUID[i] = static_cast<uint8_t>(cn.driver[i]);
-    p->pipelineCacheUUID[13] = static_cast<uint8_t>(c.level);
-    p->pipelineCacheUUID[14] = 'v', p->pipelineCacheUUID[15] = kCacheFormat;
+    // pipeline cache identity: driver name, pipe level, record format and the IR wire version
+    for (uint32_t i = 0; i < 9; ++i) p->pipelineCacheUUID[i] = static_cast<uint8_t>(cn.driver[i]);
+    p->pipelineCacheUUID[9] = static_cast<uint8_t>(c.level);
+    p->pipelineCacheUUID[10] = 'v', p->pipelineCacheUUID[11] = kCacheFormat;
+    for (uint32_t i = 0; i < 4; ++i) p->pipelineCacheUUID[12 + i] = static_cast<uint8_t>(gpu::shader::kWireVersion >> (8 * i));
 
     const uint32_t tex = c.max_tex_size ? c.max_tex_size : 4096u;
     VkPhysicalDeviceLimits& l = p->limits;
@@ -254,9 +255,10 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     const uint32_t units = c.max_fs_units ? c.max_fs_units : 16u;
     l.maxPerStageDescriptorSamplers = units;
     l.maxPerStageDescriptorUniformBuffers = 15; // IR constant buffers 1..15
-    l.maxPerStageDescriptorStorageBuffers = 14; // cbufs 1..15 shared with uniform buffers and range sizes
+    // graphics stages read storage buffers as cbufs 1..15, shared with uniform buffers and range sizes
+    l.maxPerStageDescriptorStorageBuffers = c.max_cs_threads && c.max_cs_storage_bufs < 14 ? c.max_cs_storage_bufs : 14;
     l.maxPerStageDescriptorSampledImages = units;
-    l.maxPerStageDescriptorStorageImages = units;
+    l.maxPerStageDescriptorStorageImages = c.max_cs_threads && c.max_cs_images < units ? c.max_cs_images : units;
     l.maxPerStageDescriptorInputAttachments = units;
     l.maxPerStageResources = units + 15 + (c.max_targets ? c.max_targets : 1u);
     l.maxDescriptorSetSamplers = l.maxDescriptorSetSampledImages = 4096;
@@ -299,6 +301,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1;
     l.timestampComputeAndGraphics = VK_FALSE;
+    if (c.max_cs_threads) {
+        l.maxComputeSharedMemorySize = c.max_cs_shared;
+        l.maxComputeWorkGroupCount[0] = l.maxComputeWorkGroupCount[1] = l.maxComputeWorkGroupCount[2] = 65535;
+        l.maxComputeWorkGroupInvocations = c.max_cs_threads;
+        l.maxComputeWorkGroupSize[0] = c.max_cs_size_x, l.maxComputeWorkGroupSize[1] = c.max_cs_size_y;
+        l.maxComputeWorkGroupSize[2] = c.max_cs_size_z;
+    }
     l.timestampPeriod = 1.0f;
     l.maxClipDistances = 8;
     l.maxCombinedClipAndCullDistances = 8;
@@ -314,11 +323,11 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.nonCoherentAtomSize = 64;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice, uint32_t* pCount,
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physicalDevice, uint32_t* pCount,
                                                                     VkQueueFamilyProperties* pProps) {
     VkQueueFamilyProperties q{};
-    // no compute: the shader IR has no compute stage
     q.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT;
+    if (physicalDevice->inst->conn.pipe.max_cs_threads) q.queueFlags |= VK_QUEUE_COMPUTE_BIT;
     q.queueCount = 1;
     q.timestampValidBits = 0;
     q.minImageTransferGranularity = {1, 1, 1};
