@@ -85,6 +85,7 @@ constexpr uint8_t kPixImageUnit = 0xffu;
 struct FfUnitKey {
     GLenum mode, base, target, comb_rgb, comb_a, src_rgb[3], src_a[3], op_rgb[3], op_a[3];
     float  rgb_scale, a_scale;
+    uint32_t shadow; // depth texture with GL_COMPARE_R_TO_TEXTURE: samples by comparison (ARB_shadow)
 };
 // Fixed-function program key: state bits, texgen mode codes of units 0 and 1 (3 bits per coordinate)
 struct FfKey {
@@ -1812,12 +1813,26 @@ bool glsl_active() {
 }
 
 // Without a GPU pipe, fixed function runs on the software pipe while a query counts samples.
+namespace {
+// A fixed-function unit textures from a depth texture by comparison (ARB_shadow): only the pipe compares
+bool ff_shadow_bound(const GlContext& g) {
+    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+        const GlTexUnit& tu = g.tex_units[u];
+        if (tu.tex_en[kTgtCube] || tu.tex_en[kTgt3D]) continue;
+        const uint32_t k = tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
+        const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
+        if (t && depth_base(t->base_fmt) && t->compare_mode == GL_COMPARE_R_TO_TEXTURE) return true;
+    }
+    return false;
+}
+} // namespace
+
 bool ff_pipe_active() {
     const GlContext& g = ctx();
     const GlslState* st = S();
     const bool counting = g.active_query && query_counter_bits();
-    return g.ready && st != nullptr && ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g)) &&
-           !glsl_active();
+    return g.ready && st != nullptr &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || ff_shadow_bound(g)) && !glsl_active();
 }
 
 namespace {
@@ -1879,6 +1894,8 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
         const GlTexUnit& tu = g.tex_units[u];
         FfUnitKey& f = k.unit[u];
         f.mode = tu.env_mode, f.base = ff_tex_base(g, u, tgt), f.target = tgt;
+        const GlTexture* t = find_tex(g, tu.bound[tgt]);
+        f.shadow = tgt != kTgt3D && tgt != kTgtCube && depth_base(t->base_fmt) && t->compare_mode == GL_COMPARE_R_TO_TEXTURE;
         if (tu.env_mode != GL_COMBINE) continue;
         f.comb_rgb = tu.combine_rgb, f.comb_a = tu.combine_alpha, f.rgb_scale = tu.rgb_scale, f.a_scale = tu.alpha_scale;
         for (int i = 0; i < 3; ++i)
@@ -2158,7 +2175,8 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     static const char* const kDim[] = {"1D", "2D", "3D", "Cube", "2DRect"};
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         if (!fk.unit[u].mode) continue;
-        sb_add(fs, "uniform sampler"), sb_add(fs, kDim[fk.unit[u].target]), sb_add(fs, " ff_tex");
+        sb_add(fs, "uniform sampler"), sb_add(fs, kDim[fk.unit[u].target]);
+        sb_add(fs, fk.unit[u].shadow ? "Shadow ff_tex" : " ff_tex");
         fs.push(static_cast<char>('0' + u)), sb_add(fs, ";\n");
     }
     if (af != 0u) sb_add(fs, "uniform float ff_alpha_ref;\n");
@@ -2173,7 +2191,8 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         if (!fk.unit[u].mode) continue;
         const char n = static_cast<char>('0' + u);
         // s, t and r divide by q (GL 2.1 section 3.8.7); cube maps select by direction (s, t, r)
-        sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, " = texture"), sb_add(fs, kDim[fk.unit[u].target]);
+        sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, fk.unit[u].shadow ? " = shadow" : " = texture");
+        sb_add(fs, kDim[fk.unit[u].target]);
         const bool cube = fk.unit[u].target == kTgtCube;
         sb_add(fs, cube ? "(ff_tex" : "Proj(ff_tex"), fs.push(n), sb_add(fs, ", gl_TexCoord["), fs.push(n);
         sb_add(fs, cube ? "].stp);\n" : "]);\n");
