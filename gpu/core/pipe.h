@@ -58,6 +58,7 @@ struct Texture {
     uint8_t swizzle[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
     uint32_t base_level = 0, max_level = 1000;
     uint32_t serial = 0; // changes when the texture object is re-created
+    bool driver_layout = false; // placed by the driver (FbDev::pipe_tex_size), not in the linear layout
 };
 
 struct Sampler {

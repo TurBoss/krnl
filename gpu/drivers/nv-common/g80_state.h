@@ -84,8 +84,9 @@ inline uint32_t lod_fixed(float f, float lo_, float hi_, uint32_t mask) {
 }
 
 inline void make_tsc(const P::Sampler& s, uint32_t* w) {
-    constexpr uint32_t kWrap[] = {0, 1, 2, 3, 5}; // repeat, mirrored repeat, clamp to edge, border, mirror clamp to edge
-    auto wrap = [&](abi::PipeWrap m) { return kWrap[static_cast<uint32_t>(m) < 5 ? static_cast<uint32_t>(m) : 0]; };
+    // repeat, mirrored repeat, clamp to edge, border, mirror once clamp to edge, CLAMP_OGL (G80_TSC_WRAP_*)
+    constexpr uint32_t kWrap[] = {0, 1, 2, 3, 5, 4};
+    auto wrap = [&](abi::PipeWrap m) { return kWrap[static_cast<uint32_t>(m) < 6 ? static_cast<uint32_t>(m) : 0]; };
     w[0] = 0x00026000 | wrap(s.wrap[0]) | wrap(s.wrap[1]) << 3 | wrap(s.wrap[2]) << 6;
     w[1] = (s.mag == abi::PipeFilter::kLinear ? 2u : 1u) | (s.min == abi::PipeFilter::kLinear ? 0x20u : 0x10u) |
            (s.mip == abi::PipeMipFilter::kLinear ? 0xc0u : s.mip == abi::PipeMipFilter::kNearest ? 0x80u : 0x40u);
@@ -152,11 +153,6 @@ inline uint64_t step_32_32(uint32_t src, uint32_t dst, bool mirror) {
     const uint32_t r = src % dst, h = (r << 16) / dst, r2 = (r << 16) % dst;
     const uint64_t v = uint64_t{src / dst} << 32 | (h << 16 | (r2 << 16) / dst);
     return mirror ? 0 - v : v;
-}
-
-// Source origin of a blit axis in 32.32: the first texel read, the far edge's texel when mirrored.
-inline uint64_t origin_32_32(uint32_t s, uint32_t n, bool mirror) {
-    return uint64_t{mirror ? s + n - 1 : s} << 32;
 }
 
 // Formats the 2D engine copies only unconverted (NV50_ENG2D_NOCONVERT_FORMATS).

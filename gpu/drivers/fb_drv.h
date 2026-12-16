@@ -178,7 +178,7 @@ struct FbDev {
     bool (*pipe_query_end)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     // False while the result is not available; with wait, false only when the GPU is lost.
     bool (*pipe_query_result)(FbDev* self, gpu::pipe::Query* q, bool wait, uint64_t& value) = nullptr;
-    // Driver texture layout; nullptr = gpu::pipe linear layout written by gpu-srv.
+    // Driver texture layout, chosen per texture: 0 (or nullptr) keeps the gpu::pipe linear layout written by gpu-srv.
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) = nullptr;

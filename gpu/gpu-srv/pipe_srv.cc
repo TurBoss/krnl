@@ -103,9 +103,21 @@ ShaderObj* find_shader(PipeClient& pc, uint32_t id) {
 
 bool hw_mode(const fb::FbDev* dev) { return dev->pipe_draw != nullptr; }
 
-// Software can stand in for the GPU per draw only when the driver keeps textures in linear layouts.
+// Software can stand in for the GPU per operation; sw_linear() tells whether it can address the operation's memory.
 bool sw_fallback(const fb::FbDev* dev) {
-    return hw_mode(dev) && !dev->pipe_tex_size && dev->pixels && g_sw_backend.shader_create && g_sw_backend.draw;
+    return hw_mode(dev) && dev->pixels && g_sw_backend.shader_create && g_sw_backend.draw;
+}
+
+// Surfaces of textures in a driver layout (pitch 0) are only for the driver.
+bool sw_linear(const pipe::Surface& s) { return !s.valid() || s.pitch; }
+bool sw_linear(const pipe::State& st) {
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (!sw_linear(st.color[i])) return false;
+    if (!sw_linear(st.zs)) return false;
+    for (uint32_t s = 0; s < pipe::kStages; ++s)
+        for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
+            if (st.tex[s][u].tex.driver_layout) return false;
+    return true;
 }
 
 // Memory base and extent of Mem ranges as the software backend addresses them.
@@ -189,7 +201,7 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
         const uint32_t slices = is3d ? (t.depth >> level ? t.depth >> level : 1) : t.depth;
         if (fi.compressed || level >= t.levels || layer >= slices) return false;
         s.fmt = t.fmt, s.width = w, s.height = h, s.target = t.target, s.level = level, s.layer = layer;
-        if (hw_mode(dev) && dev->pipe_tex_size) {
+        if (hw_mode(dev) && t.driver_layout) {
             s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels;
             if (!bo_mem(dev, v, 0, v.size, s.mem)) return false;
         } else {
@@ -378,7 +390,7 @@ int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t wor
     const uint64_t row = uint64_t{(w + bw - 1) / bw} * fi.bytes, rows = (h + bw - 1) / bw;
     if (row * rows > uint64_t{words - 8u} * 4u) return abi::kErrInval;
     const uint8_t* src = cmd + 32;
-    if (hw_mode(dev) && dev->pipe_tex_size) { // driver layout: only the driver can place texels
+    if (hw_mode(dev) && t.driver_layout) { // only the driver can place texels
         if (!dev->pipe_tex_write) return abi::kErrNotImpl;
         if (!v.in_vram) return abi::kErrInval;
         pipe::Texture tt = t;
@@ -434,7 +446,8 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     const SwMem sm(dev);
     if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter), false, false))
         return 0;
-    if (hw_mode(dev) && !sw_fallback(dev)) return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
+    if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
+        return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
     return g_sw_backend.blit(sm.base, sm.extent, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter))
@@ -516,7 +529,8 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         return abi::kErrInval;
     const SwMem sm(dev);
     if (!zs && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return 0;
-    if (hw_mode(dev) && !sw_fallback(dev)) return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
+    if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
+        return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit_region) return abi::kErrNotImpl;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
     return g_sw_backend.blit_region(sm.base, sm.extent, ds, ss, b) ? 0 : abi::kErrInval;
@@ -530,14 +544,14 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     const SwMem sm(dev);
     // state the driver cannot execute runs in software for this draw only
     if (!pc.sw_draw && dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)) {
-        if (!sw_fallback(dev)) return abi::kErrNotImpl;
+        if (!sw_fallback(dev) || !sw_linear(pc.st)) return abi::kErrNotImpl;
         if (const int32_t r = resolve(dev, pc, pid, true, d.indexed, true)) return r;
     }
     query_for_draw(dev, pc);
     if (!pc.sw_draw) {
         return dev->pipe_draw && dev->pipe_draw(dev, pc.st, d) ? (++g_pipe_hw_draws, pc.st.dirty = 0, 0) : abi::kErrInval;
     }
-    if (!g_sw_backend.draw) return abi::kErrNotImpl;
+    if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(pc.st))) return abi::kErrNotImpl;
     ++g_pipe_sw_draws;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by the GPU
     if (dev->hw_sync_front && pc.st.ncolor > 0) {
@@ -809,7 +823,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetSampler: {
         const uint32_t stage = arg(1), unit = arg(2);
         if (!need(18) || stage >= pipe::kStages || unit >= pipe::kMaxUnits) return abi::kErrInval;
-        constexpr uint32_t kWrap = static_cast<uint32_t>(abi::PipeWrap::kMirrorClampToEdge);
+        constexpr uint32_t kWrap = static_cast<uint32_t>(abi::PipeWrap::kClamp);
         if (arg(3) > kWrap || arg(4) > kWrap || arg(5) > kWrap || arg(6) > 1 || arg(7) > 1 || arg(8) > 2 ||
             (arg(13) != kPipeNone && arg(13) > 7))
             return abi::kErrInval;
@@ -850,7 +864,8 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         const SwMem sm(dev);
         // targets the driver cannot clear are cleared in software when its layouts are linear
         if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return 0;
-        if ((hw_mode(dev) && !sw_fallback(dev)) || !g_sw_backend.clear) return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
+        if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
+            return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
         if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
         if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() &&
             st.color[0].width == dev->width && st.color[0].height == dev->height) {

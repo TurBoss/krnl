@@ -7,6 +7,7 @@
 // vendor-neutral IR modules compiled by cg/ (docs/nv-tesla-3d.md).
 
 #include "accel.h"
+#include "../nv-common/g80_state.h"
 #include "core/mem.h"
 
 namespace fb::nvt {
@@ -1813,13 +1814,14 @@ bool hw_tex_copy(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t 
     return true;
 }
 
-// Half-size mip level: an exact 2:1 bilinear blit with centre origin averages each 2x2 block.
+// Half-size mip level: a bilinear blit with centre origin. Positions address texel centres (pipe.cc blit_axis):
+// pixel i reads at step * i + step / 2 - 0.5, so 2:1 averages each 2x2 block; NPOT steps are 32.32 fixed point.
 bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h, uint8_t tex_fmt) {
     Device& d = dev(self);
     uint32_t fmt, bpp;
     uint64_t dv, sv;
     const uint32_t dw = w > 1 ? w / 2 : 1, dh = h > 1 ? h / 2 : 1;
-    if (w < 2 || h < 2 || w > kMaxDim || h > kMaxDim || !tex_fmt2d(tex_fmt, fmt, bpp) ||
+    if ((w < 2 && h < 2) || w > kMaxDim || h > kMaxDim || !tex_fmt2d(tex_fmt, fmt, bpp) ||
         !to_vram(d, dst_off, uint64_t{dw} * dh * bpp, dv) || !to_vram(d, src_off, uint64_t{w} * h * bpp, sv))
         return false;
     // 2D pitch surfaces need 64-byte pitches and 256-byte aligned bases (as tex_pad); small levels stay on the CPU
@@ -1833,7 +1835,11 @@ bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t
     surf2d(pb, k2dDstFormat + 0x30, {kVmBase + sv, w * bpp, w, h, false, fmt});
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k2d, 0x088c, 0x10); // BLIT_CONTROL: bilinear, centre origin
-    pb.mthd(k2d, 0x08b0, 0, 0, dw, dh, 0, w / dw, 0, h / dh, 0, 0, 0, 0);
+    const uint64_t du = nv::g80::step_32_32(w, dw, false), dv_dy = nv::g80::step_32_32(h, dh, false);
+    const uint64_t ox = (du >> 1) - (1ull << 31), oy = (dv_dy >> 1) - (1ull << 31);
+    pb.mthd(k2d, 0x08b0, 0, 0, dw, dh, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32),
+            static_cast<uint32_t>(dv_dy), static_cast<uint32_t>(dv_dy >> 32), static_cast<uint32_t>(ox),
+            static_cast<uint32_t>(ox >> 32), static_cast<uint32_t>(oy), static_cast<uint32_t>(oy >> 32));
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k3d, mSerialize, 0);
     return true;

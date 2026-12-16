@@ -1433,8 +1433,9 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
         (cube && (t.width != t.height || t.depth % 6)) || (t.target == PipeTexTarget::kRect && t.levels != 1) ||
         (gpu::pipe::fmt_info(t.fmt).kind == gpu::pipe::kDepth && t.target == PipeTexTarget::k3D))
         return false;
-    bytes = dev->pipe_draw && dev->pipe_tex_size ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t)
-                               : gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels);
+    bytes = dev->pipe_draw && dev->pipe_tex_size ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
+    t.driver_layout = bytes != 0;
+    if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels);
     t.serial = ++g_tex_serial;
     return bytes && bytes <= kMaxBoBytes;
 }

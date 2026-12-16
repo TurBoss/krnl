@@ -154,8 +154,11 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     r.pack(p);
 }
 
-uint32_t wrap_mode(abi::PipeWrap w) {
+// GL_CLAMP has no TCM mode: nearest filtering clamps to the edge texel, linear filtering clamps to the border
+// with the shader clamping the coordinates to [0, 1] (clamp_variant, like i965's gl_clamp_mask).
+uint32_t wrap_mode(abi::PipeWrap w, bool linear) {
     switch (w) {
+    case abi::PipeWrap::kClamp: return linear ? 4 : 2;
     case abi::PipeWrap::kRepeat: return 0;            // TCM_WRAP
     case abi::PipeWrap::kMirroredRepeat: return 1;    // TCM_MIRROR
     case abi::PipeWrap::kClampToEdge: return 2;       // TCM_CLAMP
@@ -209,9 +212,10 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
         x.CubeSurfaceControlMode = SAMPLER_STATE::OVERRIDE;
         x.TCXAddressControlMode = x.TCYAddressControlMode = x.TCZAddressControlMode = 3;
     } else {
-        x.TCXAddressControlMode = wrap_mode(s.wrap[0]);
-        x.TCYAddressControlMode = wrap_mode(s.wrap[1]);
-        x.TCZAddressControlMode = wrap_mode(s.wrap[2]);
+        const bool linear = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
+        x.TCXAddressControlMode = wrap_mode(s.wrap[0], linear);
+        x.TCYAddressControlMode = wrap_mode(s.wrap[1], linear);
+        x.TCZAddressControlMode = wrap_mode(s.wrap[2], linear);
     }
     x.BorderColorPointer = border_off;
     x.pack(p);

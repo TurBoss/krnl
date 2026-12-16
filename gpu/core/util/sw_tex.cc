@@ -164,11 +164,15 @@ void sample_level(const TexUnit& u, uint32_t level, const float c[3], uint32_t l
     float w[3] = {0.0f, 0.0f, 0.0f};
     for (uint32_t k = 0; k < dims; ++k) {
         float x = fm::isnan(c[k]) ? 0.0f : fm::clamp(c[k], -16777216.0f, 16777216.0f);
+        // GL_CLAMP: the coordinate clamps to [0, n]; linear taps beyond the edge read the border
+        const bool gl_clamp = u.wrap[k] == PipeWrap::kClamp;
+        if (gl_clamp) x = fm::clamp(x, 0.0f, static_cast<float>(n[k]));
         if (linear) x -= 0.5f;
         const float fl = fm::floor(x);
         const int32_t i = static_cast<int32_t>(fl);
-        i0[k] = wrap(i, n[k], u.wrap[k]);
-        if (linear) w[k] = x - fl, i1[k] = wrap(i + 1, n[k], u.wrap[k]);
+        const PipeWrap m = gl_clamp ? (linear ? PipeWrap::kClampToBorder : PipeWrap::kClampToEdge) : u.wrap[k];
+        i0[k] = wrap(i, n[k], m);
+        if (linear) w[k] = x - fl, i1[k] = wrap(i + 1, n[k], m);
     }
     auto tap = [&](int32_t x, int32_t y, int32_t z, float o[4]) {
         if (x < 0 || y < 0 || z < 0) {

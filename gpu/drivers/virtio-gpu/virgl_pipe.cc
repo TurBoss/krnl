@@ -146,6 +146,7 @@ uint32_t map_wrap(abi::PipeWrap w) {
         case W::kClampToBorder:     return 3u;
         case W::kMirroredRepeat:    return 4u;
         case W::kMirrorClampToEdge: return 6u;
+        case W::kClamp:             return 1u; // PIPE_TEX_WRAP_CLAMP
         default:                    return 0u;
     }
 }

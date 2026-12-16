@@ -38,6 +38,10 @@ struct BuiltinRef {
     uint16_t kind, index;
 };
 
+struct AlphaFs {
+    uint32_t af, id;
+};
+
 struct ProgObj {
     bool del = false, linked = false, validated = false;
     bool exec = false; // executables of the last successful link (kept in use across a failed relink)
@@ -52,6 +56,7 @@ struct ProgObj {
     Vec<BuiltinRef> builtins;
     uint32_t cb_gen = 1, cb_h = 0, cb_h_bytes = 0;
     uint8_t cb_stages = 0;
+    Vec<AlphaFs> alpha_fs; // fragment shaders with the alpha test of a function code (GL_ALPHA_TEST on)
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -279,6 +284,8 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.vs_id);
     pipe_shader_destroy(p.fs_id);
     p.vs_id = p.fs_id = 0;
+    for (const AlphaFs& v : p.alpha_fs) pipe_shader_destroy(v.id);
+    p.alpha_fs.clear();
     gem_close(p.cb_h);
     p.cb_h = p.cb_h_bytes = 0;
     if (S()->cb_owner == &p) S()->cb_owner = nullptr;
@@ -594,6 +601,44 @@ uint32_t create_pipe_shader(const gpu::shader::Module& m) {
     push_words(w, 5);
     gem_close(h);
     return id;
+}
+
+// Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on
+// colour output 0 against c[0][slot].x, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
+// that is tested and stored before every return and at the end. False when the program writes no testable colour.
+bool lower_alpha_test(const gpu::shader::Module& fs, uint32_t af, uint32_t slot, gpu::shader::Module& out) {
+    namespace S = gpu::shader;
+    Vec<uint8_t> wire;
+    if (!S::serialize(fs, wire) || !S::deserialize(wire.data(), wire.size(), out)) return false;
+    uint32_t o = 0;
+    while (o < out.outputs.size() && !(out.outputs[o].sem == S::Sem::kColor && out.outputs[o].index == 0)) ++o;
+    if (o == out.outputs.size()) return false;
+    for (const S::Inst& in : out.code)
+        if (in.dst.file == S::File::kOutput && in.dst.index == o && in.dst.rel != S::kNoRel) return false;
+    out.cbuf(0, slot + 1);
+    const uint32_t col = out.temp(), cmp = out.temp();
+    // Fragments are discarded when the test fails: NEVER always, else the negated comparison
+    constexpr S::Op kFail[8] = {S::Op::kNop, S::Op::kNop, S::Op::kSge, S::Op::kSne,
+                                S::Op::kSgt, S::Op::kSle, S::Op::kSeq, S::Op::kSlt};
+    Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(out.code);
+    out.code = Vec<S::Inst>{};
+    auto epilogue = [&] {
+        if (af == 1u) {
+            out.emit(S::Op::kKill);
+        } else {
+            out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3)), S::csrc(0, slot, S::swz_rep(0)));
+            out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
+        }
+        out.emit(S::Op::kMov, S::odst(o, out.outputs[o].mask), S::rsrc(col));
+    };
+    for (S::Inst in : code) {
+        if (in.op == S::Op::kRet) epilogue();
+        if (in.dst.file == S::File::kOutput && in.dst.index == o) in.dst.file = S::File::kTemp, in.dst.index = col;
+        out.code.push(in);
+    }
+    epilogue();
+    out.early_depth = false;
+    return !out.failed() && S::validate(out);
 }
 
 // Stand-ins for a missing stage (GL 2.0 allows one stage to stay fixed function).
@@ -1037,7 +1082,8 @@ uint32_t poly_mode(GLenum m) {
 uint32_t wrap(GLenum w) {
     using W = abi::PipeWrap;
     W r = W::kRepeat;
-    if (w == GL_CLAMP || w == GL_CLAMP_TO_EDGE) r = W::kClampToEdge;
+    if (w == GL_CLAMP) r = W::kClamp;
+    else if (w == GL_CLAMP_TO_EDGE) r = W::kClampToEdge;
     else if (w == kGlClampToBorder) r = W::kClampToBorder;
     else if (w == GL_MIRRORED_REPEAT) r = W::kMirroredRepeat;
     return static_cast<uint32_t>(r);
@@ -1143,6 +1189,7 @@ void emit_raster() {
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
            (g.shade_model == GL_FLAT ? abi::kPipeRsFlatShade : 0u) | abi::kPipeRsPointSprite |
            (misc_cap_on(GL_LINE_STIPPLE) ? abi::kPipeRsLineStipple : 0u) |
+           (misc_cap_on(GL_LINE_SMOOTH) ? abi::kPipeRsLineSmooth : 0u) |
            (misc_cap_on(GL_POLYGON_STIPPLE) ? abi::kPipeRsPolyStipple : 0u) |
            // Back colours: two-sided lighting for fixed function, GL_VERTEX_PROGRAM_TWO_SIDE for programs
            ((glsl_active() ? misc_cap_on(GL_VERTEX_PROGRAM_TWO_SIDE) : g.lighting_en && g.light_two_side)
@@ -1218,7 +1265,7 @@ void emit_textures(const ProgObj& p) {
         const uint32_t unit = p.units[i], k = sampler_tgt(su.target);
         if (unit == kPixImageUnit) continue;
         GlTexture* t = sampler_tex(g, unit, su.target);
-        if (t && !glsl_tex_base_ready(*t)) t = nullptr;
+        if (t && !glsl_tex_complete(*t)) t = nullptr;
         const bool mip = t && t->min_filter != GL_NEAREST && t->min_filter != GL_LINEAR;
         // Sampled level range: [base_level, max_level] within the defined chain (GL 2.1 section 3.8.10)
         const uint32_t base = t && t->base_level > 0 ? static_cast<uint32_t>(t->base_level) : 0u;
@@ -1356,12 +1403,33 @@ void refresh_textures(const ProgObj& p) {
             tex_pipe_refresh(*t);
 }
 
+uint32_t ff_alpha_code(const GlContext& g);
+
+// Fragment shader of program p: GLSL programs in use get the alpha test lowered into a variant per function
+uint32_t alpha_fs_id(ProgObj& p) {
+    const GlContext& g = ctx();
+    const uint32_t af = glsl_active() && S()->cur == &p ? ff_alpha_code(g) : 0u;
+    if (!af) return p.fs_id;
+    // The reference value lives in a vec4 after the program's uniforms
+    const uint32_t slot = static_cast<uint32_t>(p.prg.defaults.size() / 4u);
+    if (p.cb.size() < slot * 4u + 4u && !p.cb.resize(slot * 4u + 4u)) return p.fs_id;
+    p.cb_stages |= 2u;
+    const uint32_t ref = fbits(g.alpha_ref);
+    if (p.cb[slot * 4u] != ref) p.cb[slot * 4u] = ref, ++p.cb_gen;
+    for (const AlphaFs& v : p.alpha_fs)
+        if (v.af == af) return v.id ? v.id : p.fs_id;
+    gpu::shader::Module m;
+    const uint32_t id = lower_alpha_test(p.prg.fs, af, slot, m) ? create_pipe_shader(m) : 0u;
+    p.alpha_fs.push(AlphaFs{af, id});
+    return id ? id : p.fs_id;
+}
+
 void emit_program_state(ProgObj& p) {
     flush_tris();
     refresh_textures(p);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
-    w[1] = p.vs_id, w[2] = p.fs_id;
+    w[1] = p.vs_id, w[2] = alpha_fs_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     emit_fragment_ops();
     emit_raster();
@@ -1795,7 +1863,7 @@ uint32_t ff_tex_target(GlContext& g, uint32_t unit) {
     const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt3D] ? kTgt3D
                      : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
     GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
-    return t && glsl_tex_base_ready(*t) ? k : kTgtCount;
+    return t && glsl_tex_complete(*t) ? k : kTgtCount;
 }
 
 // 0 off, 1 object linear, 2 eye linear, 3 sphere map, 4 normal map, 5 reflection map
@@ -2601,6 +2669,19 @@ bool glsl_tex_base_ready(GlTexture& t) {
     return (t.pipe_defined >> b & 1u) != 0u;
 }
 
+bool glsl_tex_complete(GlTexture& t) {
+    if (!glsl_tex_base_ready(t)) return false;
+    if (t.min_filter == GL_NEAREST || t.min_filter == GL_LINEAR) return true;
+    const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
+    if (t.max_level < static_cast<int32_t>(base)) return false;
+    // q: the smaller of the chain's last level and GL_TEXTURE_MAX_LEVEL; defined levels match the base size
+    const uint32_t top = t.pipe_levels ? t.pipe_levels - 1u : 0u;
+    const uint32_t q = static_cast<int32_t>(top) < t.max_level ? top : static_cast<uint32_t>(t.max_level);
+    for (uint32_t l = base; l <= q; ++l)
+        if (l >= 32u || !(t.pipe_defined >> l & 1u)) return false;
+    return true;
+}
+
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store, uint32_t z,
                     uint32_t d) {
@@ -2892,10 +2973,15 @@ void glsl_tex_gen_mips(GlTexture& t) {
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint;
-    if ((t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm && !zs) || (t.pipe_d > 1u && !cube)) return;
+    // 3D textures and other storage reduce on the CPU through float images
+    if ((t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm && !zs) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
     flush_tris();
+    // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
+    const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
+    const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) + 1u < t.pipe_levels
+                     ? static_cast<uint32_t>(t.max_level) + 1u : t.pipe_levels;
     for (uint32_t f = 0; f < (cube ? kCubeFaces : 1u); ++f)
-        for (uint32_t l = 1; l < t.pipe_levels; ++l) {
+        for (uint32_t l = base + 1u; l < q; ++l) {
             const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u;
             const uint32_t sh = t.height >> (l - 1) ? t.height >> (l - 1) : 1u;
             const uint32_t dw = sw > 1u ? sw / 2u : 1u, dh = sh > 1u ? sh / 2u : 1u;

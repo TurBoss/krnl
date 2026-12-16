@@ -198,6 +198,7 @@ uint32_t map_wrap(abi::PipeWrap w) {
         case abi::PipeWrap::kMirroredRepeat: return 1u; // SQ_TEX_MIRROR
         case abi::PipeWrap::kClampToEdge:    return 2u; // SQ_TEX_CLAMP_LAST_TEXEL
         case abi::PipeWrap::kClampToBorder:  return 6u; // SQ_TEX_CLAMP_BORDER
+        case abi::PipeWrap::kClamp:          return 4u; // SQ_TEX_CLAMP_HALF_BORDER (radeonsi si_tex_wrap)
         default:                             return 0u;
     }
 }

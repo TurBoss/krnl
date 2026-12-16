@@ -199,6 +199,10 @@ inline Dst odst(uint32_t o, uint8_t m = kMaskAll) { return {File::kOutput, m, fa
 // Required for any module received from an untrusted client before compiling or running it.
 bool validate(const Module& m, const char** err = nullptr);
 
+// Copy of in with the coordinates of texture ops on units whose clamp[unit] bits are set (bit 0 s, 1 t, 2 r)
+// clamped to [0, 1], or [0, size] for rectangles: GL_CLAMP for hardware that only clamps to the border.
+bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out);
+
 // Native-endian wire format for the same-host client/server IPC; deserialize() validates.
 bool serialize(const Module& m, Vec<uint8_t>& out);
 bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullptr);

@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/vec.h"
 
 uint32_t max_tex_size();
 uint32_t max_tex_3d_size();
@@ -1027,6 +1028,48 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
         }
     }
     if (tmp) gem_free(tmp);
+}
+
+// glGenerateMipmap on the CPU (GL 2.1 section 3.8.8, ARB_framebuffer_object): each level is the box filter of
+// the one above over every dimension longer than 1, from the base level up to q. Images pass through the
+// float pixel transfer code, so every base format the GL stores reduces the same way.
+void tex_gen_mips_cpu(GlTexture& t) {
+    GlContext& g = ctx();
+    const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
+    const bool is3d = t.target == GL_TEXTURE_3D;
+    uint32_t w = level_dim(t.width, base), h = level_dim(t.height, base), d = is3d ? level_dim(t.depth, base) : 1u;
+    const uint32_t top = t.pipe_levels ? t.pipe_levels - 1u : 0u;
+    const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) < top ? static_cast<uint32_t>(t.max_level) : top;
+    if (base >= q) return;
+    const PlainTransfer plain;
+    gpu::Vec<float> src, dst;
+    if (!src.resize(size_t{w} * h * d * 4u)) return set_err(GL_OUT_OF_MEMORY);
+    const size_t row = size_t{w} * 16u;
+    for (uint32_t z = 0; z < d; ++z)
+        read_tex_slice(g, t, base, z, w, h, GL_RGBA, GL_FLOAT, reinterpret_cast<uint8_t*>(src.data() + size_t{z} * w * h * 4u),
+                       row, 16u, 0u);
+    for (uint32_t l = base + 1u; l <= q; ++l) {
+        const uint32_t dw = w > 1u ? w / 2u : 1u, dh = h > 1u ? h / 2u : 1u, dd = d > 1u ? d / 2u : 1u;
+        if (!dst.resize(size_t{dw} * dh * dd * 4u)) return set_err(GL_OUT_OF_MEMORY);
+        const uint32_t fx = w > 1u ? 2u : 1u, fy = h > 1u ? 2u : 1u, fz = d > 1u ? 2u : 1u;
+        const float inv = 1.0f / static_cast<float>(fx * fy * fz);
+        for (uint32_t z = 0; z < dd; ++z)
+            for (uint32_t y = 0; y < dh; ++y)
+                for (uint32_t x = 0; x < dw; ++x) {
+                    float acc[4] = {};
+                    for (uint32_t k = 0; k < fz; ++k)
+                        for (uint32_t j = 0; j < fy; ++j)
+                            for (uint32_t i = 0; i < fx; ++i) {
+                                const float* p = src.data() + ((size_t{z * fz + k} * h + y * fy + j) * w + x * fx + i) * 4u;
+                                for (int c = 0; c < 4; ++c) acc[c] += p[c];
+                            }
+                    float* o = dst.data() + ((size_t{z} * dh + y) * dw + x) * 4u;
+                    for (int c = 0; c < 4; ++c) o[c] = acc[c] * inv;
+                }
+        glsl_tex_image(t, l, 0, 0, dw, dh, dw, GL_RGBA, GL_FLOAT, dst.data(), true, false, 0, dd);
+        if (!src.copy_from(dst)) return set_err(GL_OUT_OF_MEMORY);
+        w = dw, h = dh, d = dd;
+    }
 }
 
 } // namespace glint
