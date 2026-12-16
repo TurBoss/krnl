@@ -35,6 +35,8 @@ uint16_t cp_class(uint32_t chipset) {
     return chipset == 0xa3 || chipset == 0xa5 || chipset == 0xa8 ? 0x85c0 : 0x50c0;
 }
 
+namespace {
+
 // Channel state of the COMPUTE engine. TLS and stack are the 3D engine's areas, sized for 32 warps per MP
 // (tls_bytes) as Mesa's LOCAL/STACK_WARPS_ALLOC; G86 rejects WARPS_LOG 5 (DATA_ERROR 5), so Mesa's 7 / NO_CLAMP.
 bool cp_init(Device& d) {
@@ -81,6 +83,23 @@ bool cp_init(Device& d) {
     const uint64_t f = a.cp_flush.va();
     pb.mthd(kCp, cGlobal + kG80FlushSlot * 0x20, hi(f), lo(f), 0, kG80FlushBytes - 1, 1);
     return true;
+}
+
+} // namespace
+
+// A rejected COMPUTE method raises a PGRAPH error: acknowledged here, PGRAPH continues and 2D/3D stay up
+void cp_start(Device& d) {
+    Accel& a = *d.accel;
+    a.cp_ok = false;
+    if (!cp_init(d)) return (void)d.log("accel3d: compute init: no memory");
+    const uint32_t seq = fence_emit(d);
+    push_kick(d);
+    uint32_t err = 0;
+    for (uint32_t i = 0; i < 200 && !fence_poll(d, seq, 10 * kMsec); ++i) err |= gr_take_error(d, false);
+    err |= gr_take_error(d, false);
+    if (!fence_wait(d, seq)) return; // the channel is lost: no 2D/3D either
+    a.cp_ok = !err;
+    if (err) d.log("accel3d: compute init failed, compute off");
 }
 
 namespace {

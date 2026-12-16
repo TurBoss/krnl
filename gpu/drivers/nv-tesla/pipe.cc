@@ -138,6 +138,7 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
 
 Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     const bool cs = in.stage == S::Stage::kCompute;
+    if (cs && !d.accel->cp_ok) return no(d, "compute init"), nullptr;
     if (cs && !in.samplers.empty()) return no(d, "compute shader textures"), nullptr;
     if (cs && !in.images.empty()) return no(d, "compute shader images"), nullptr;
     Prog* pr = gpu::make<Prog>();
@@ -1969,7 +1970,8 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
 
 // G80 limits as Mesa's nv50_screen reports them. State beyond what draw_ok accepts runs in
 // software per draw, so the software feature set stays available.
-void pipe_caps(FbDev*, abi::PipeCaps& c) {
+void pipe_caps(FbDev* self, abi::PipeCaps& c) {
+    const Device& d = dev(self);
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
@@ -1986,7 +1988,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_texel_buffer = kTexelBufferMax;
     c.timer_bits = 64;
     // shared memory beyond s[] lives in VRAM (cg isel), so the conformant 16 KiB minimum holds
-    c.features |= abi::kPipeFeatCompute;
+    if (d.accel->cp_ok) c.features |= abi::kPipeFeatCompute;
     c.max_cs_threads = 512, c.max_cs_size_x = 512, c.max_cs_size_y = 512, c.max_cs_size_z = 64;
     c.max_cs_shared = 16384, c.max_cs_storage_bufs = kG80CsBufs;
     c.max_cs_images = P::kMaxImages; // shaders with images run in software for now

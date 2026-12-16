@@ -277,6 +277,7 @@ struct Accel {
     // memory of a launch (cp_groups groups of cp_group_bytes)
     Mem cp_cb, cp_flush, cp_shared;
     uint32_t cp_groups = 0, cp_group_bytes = 0;
+    bool cp_ok = false; // COMPUTE initialised without PGRAPH errors
     uint64_t cp_obj[kCbSlots]{}; // buffer object VA bound in place of the driver buffer, 0: none
 };
 
@@ -300,7 +301,8 @@ bool code_upload(Device& d, Prog& pr);
 // Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
 bool tls_reserve(Device& d, uint32_t bytes);
 // compute.cc
-bool cp_init(Device& d);
+// COMPUTE channel state, own submission after the 3D self-test; sets Accel::cp_ok
+void cp_start(Device& d);
 void cp_local(Pb& pb, const Accel& a);
 bool cp_dispatch(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& dp);
 void gpu_wait_idle(Device& d); // accel3d.cc

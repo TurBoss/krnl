@@ -356,7 +356,7 @@ bool tls_reserve(Device& d, uint32_t bytes) {
     Pb pb(d, 8);
     if (!pb.ok()) return false;
     pb.mthd(k3d, mLocalAddress, hi(m.va()), lo(m.va()), static_cast<uint32_t>(__builtin_ctz(a.tls_thread / 8)));
-    cp_local(pb, a);
+    if (a.cp_ok) cp_local(pb, a);
     if (grown) d.log("accel3d: TLS area grown to ", t, " bytes per thread");
     return grown;
 }
@@ -1985,13 +1985,14 @@ bool accel3d_init(Device& d) {
     d.vfill(a->cb);
     const char* before = d.status;
     if (!init_classes(d)) return d.fail("accel3d: 3d init failed");
-    if (!cp_init(d)) return d.fail("accel3d: compute init failed");
     if (!pipe_init(d)) return false;
     gr_poll_errors(d);
     fifo_poll_errors(d);
     if (d.status != before) return false;
     d.log("accel3d: 3D class ", d.chip->cls_3d, " TPs/MPs ", uint64_t{a->tps} << 8 | a->mps);
-    return self_test(d);
+    if (!self_test(d)) return false;
+    cp_start(d);
+    return true;
 }
 
 namespace {
