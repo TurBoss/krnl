@@ -89,7 +89,8 @@ The boot log has one line with the method, and in brackets the reason when an ob
 
 Every 30 ms it takes the busy share of each CPU from `/proc/cpuidle` and asks for the lowest speed at which the work
 would fill 75 % of the time (60 to 90 % by preference). A CPU that was busy for 95 % gets the highest speed, because nothing tells
-how much it could use. The higher need of the last two intervals counts, so one quiet interval does not slow a CPU down.
+how much it could use. The speed rises at once and falls gradually: from the highest speed to 0 it would take 200 ms, or
+60 ms with a preference above 128. So work that comes in bursts finds the CPU fast.
 A domain follows its busiest CPU. APERF and MPERF correct the load of a CPU above its nominal speed. They are only
 read on CPUs that were busy for a quarter of the interval: a read is an IPI, which would wake an idle one.
 
@@ -97,11 +98,11 @@ Two CPUs that wait for each other in turns, such as a program and a service, are
 higher speed would shorten the whole exchange. So idle periods under 200 us (`brief_us`) count as busy, unless the
 preference is above 128.
 
-The decision comes up to 30 ms late, or 40 ms from complete idleness. Work that is over before runs at the old speed, and so do
+The decision comes up to 30 ms late, or 35 ms if the CPUs have just become idle. Work that is over before runs at the old speed, and so do
 short benchmarks: compare them at preference 0.
 
 An idle machine is not woken for it. Once all CPUs are at the lowest speed, only new load can change anything, so the
-driver waits with a lazy timeout. The load until then is of an unknown length, so a short interval of 10 ms follows before
+driver waits with a lazy timeout. The load until then is of an unknown length, so a short interval of 5 ms follows before
 the next decision. At preference 0 the speed is fixed and the driver has no timeout at all.
 
 The interval grows when the PCC command rate or the latency in `_PSS` ask for it. A change that fails is tried again;
