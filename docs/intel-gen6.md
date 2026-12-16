@@ -125,24 +125,23 @@ What differs from Gen7.5:
 - Geometry shaders get the odd triangles of a strip as vertices i, i+1, i+2 and reorder them themselves. With adjacency
   the parity comes from the primitive id, so primitive restart inside such strips is declined, as are geometry
   shader invocations.
+- `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
+  of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
+  uses them from Gfx7 on only.
 
-Known problem: arrays large enough for scratch memory (64 elements fail, 48 pass) return the data of the neighbouring
-four lanes in vertex and fragment shaders. Either the lane numbers (a `:uv` immediate) or the scattered dword message is at
-fault; Mesa uses that message for scratch memory from Gfx7 on only.
-
-Results on the MacBook Air (`8086:0116`), 1366×768, commit bf4d24b5:
+Results on the MacBook Air (`8086:0116`), 1366×768, commit 607cb8b6, piglit bf4d24b5:
 
 | Test | Result |
 |---|---|
 | `2dsuite` | 2195 pass |
 | `gltest` | 30 pass |
 | `glsuite` | 93 pass |
-| `vksuite` | 990 checks, 0 failures |
+| `vksuite` | 1023 checks, 0 failures |
 | piglit, 1116 of 2050 tests, then the machine was rebooted | 1029 pass, 84 skip, 2 warn, 1 fail |
 
 The failure is `arb_framebuffer_object-blit-scaled-linear`, off by 4/255 at some scales; Haswell passes it.
 Earlier subset runs also failed `arb_texture_multisample-large-float-texture` (4 variants) and `primitive-id-no-gs-quads` and
-`-quad-strip`, as Haswell does, and `glsl-1.50 max-input-components`, probably through the scratch memory problem.
+`-quad-strip`, as Haswell does. `glsl-1.50 max-input-components` failed through the `:uv` problem and passes with 607cb8b6.
 
 ## Testing without a reboot
 
