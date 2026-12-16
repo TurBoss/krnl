@@ -116,7 +116,7 @@ void wait_hook(abi::IoRing& ring, uint32_t ms) {
         const uint32_t left = ms - (now_ms() - start);
         if (left > ms) return;
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, abi::kIrqAny, 0, 0, left ? left : 1u, 4));
-        if (r < 0) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, left ? left : 1u, 5));
+        if (r < 0 && r != abi::kErrAgain) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, left ? left : 1u, 5));
     } while (now_ms() - start < ms);
 }
 
@@ -527,7 +527,8 @@ int32_t receive(const abi::Sqe& recv) {
         }
         if (has_reply) usr::ring_push(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_id, 0, 0, static_cast<uint32_t>(status), 8));
         has_reply = false;
-        const int32_t r = receive(recv);
+        int32_t r = receive(recv);
+        if (blocking && r == abi::kErrAgain) r = receive(recv); // tells what ended the wait, see usr::ipc_recv()
         set_idle(0u);
         if (r > 0) {
             status = handle(msg);

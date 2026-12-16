@@ -839,9 +839,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             });
     };
 
-    // How long a parked read waits before the UART is looked at without an interrupt. Input found that way before
-    // any interrupt came shows that there is none.
-    constexpr uint32_t kRxPollMs = 10, kRxCheckMs = 1000;
+    // How long a parked read waits before the UART is looked at without an interrupt. Input found that way shows that
+    // there is none, input beside a few interrupts that there is.
+    constexpr uint32_t kRxPollMs = 10, kRxCheckMs = 1000, kRxProof = 3;
+    uint32_t rx_irqs = 0;
     uint32_t rx_wait_ms = !hw_present(uarts[0].dev) ? 0 : irq_ok == 0 ? kRxCheckMs : kRxPollMs;
     abi::IpcMsg msg;
     int32_t r = 1;
@@ -852,7 +853,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         bool parked = false;
         for (size_t i = 0; i < kMaxUarts; ++i) {
             if (!uarts[i].present) continue;
-            if (drain_uart_rx(uarts[i]) && i == 0 && rx_wait_ms == kRxCheckMs && r <= 0) rx_wait_ms = r == 0 ? 0 : kRxPollMs;
+            if (drain_uart_rx(uarts[i]) && i == 0 && rx_wait_ms == kRxCheckMs && r <= 0) {
+                if (r != 0) rx_wait_ms = kRxPollMs;
+                else if (++rx_irqs == kRxProof) rx_wait_ms = 0;
+            }
             reply_parked(uarts[i]);
             parked = parked || !uarts[i].parked.empty();
         }
@@ -868,7 +872,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = rx_wait_ms;
         }
-        r = usr::ring_call(ring, recv);
+        r = usr::ipc_recv(ring, recv);
         // Kernel lines logged before this request was sent print before its text.
         drain_klog();
         if (r > 0) {

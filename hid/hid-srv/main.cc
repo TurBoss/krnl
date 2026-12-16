@@ -129,7 +129,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             drv->poll_hw(drv, ring, sink);
         }
         report();
-        const int32_t r = usr::ring_call(ring, recv);
+        const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) continue;
         if (hw_poll) drv->poll_hw(drv, ring, sink);
 

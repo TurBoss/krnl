@@ -89,6 +89,13 @@ inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
     return abi::kErrInval;
 }
 
+// A kIpcRecv that blocked returns kErrAgain whatever ended the wait; the second call tells. The result is the size of
+// a message, 0 for an interrupt, log text or a changed word, and kErrAgain after the timeout.
+inline int32_t ipc_recv(abi::IoRing& ring, const abi::Sqe& recv) {
+    const int32_t r = ring_call(ring, recv);
+    return r == abi::kErrAgain && (recv.op_flags & abi::kIpcRecvNoWait) == 0 ? ring_call(ring, recv) : r;
+}
+
 // Waits until one of n descriptors is ready, at most ms (0 = any time). Returns their number, 0 after the timeout.
 inline int32_t poll_wait(abi::IoRing& ring, abi::PollFd* fds, uint32_t n, uint32_t ms) {
     abi::Sqe q = make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(fds), n, abi::kPollWait, 208);
