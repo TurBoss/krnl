@@ -85,6 +85,7 @@ struct Prog {
     gpu::Vec<gpu::shader::Io> io; // module inputs (FP) or outputs (VP) for linkage
     uint32_t off = 0, bytes = 0;
     uint32_t last_use = 0; // fence sequence of the last draw using the code
+    bool evictable = false; // keeps its code (unrelocated) to upload again after an eviction; bytes 0 while evicted
     bool color0_all = false;
     // In-driver TG4 / LODQ (shader::lower_gather_lodq): hardware unit u with gather_mask bit u samples unit
     // gather_src[u]'s texture with its nearest filtering copy; program c[lodq_cb] (0 = none) holds the LODQ
@@ -205,6 +206,8 @@ struct Accel {
     Mem code, txc, cb, tls, stack;
     Ring vtx;
     gpu::RangeHeap code_heap[2]; // VP, FP windows (absolute VRAM addresses)
+    gpu::Vec<Prog*> code_resident[2]; // evictable programs in each window
+    uint32_t code_epoch = 0;          // counts evictions: programs move
     bool code_dirty = false;
     gpu::Vec<Prog*> ff;          // fixed-function programs, keyed by ff_key
     gpu::Vec<uint32_t> ff_key;

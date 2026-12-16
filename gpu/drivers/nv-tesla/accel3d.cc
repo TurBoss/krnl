@@ -280,19 +280,51 @@ bool sifc_rect16(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uin
 } // namespace
 
 
-// Programs live in per-stage windows written by the CPU; CODE_CB_FLUSH precedes the next draw.
+namespace {
+
+// Evicts the evictable programs of a window once the GPU is done with them; false when there are none.
+bool code_evict(Device& d, uint32_t s) {
+    Accel& a = *d.accel;
+    if (a.code_resident[s].empty()) return false;
+    for (Prog* p : a.code_resident[s]) {
+        wait_seq(d, p->last_use);
+        a.code_heap[s].release(a.code.vram + s * kCodeStage + p->off, p->bytes);
+        p->bytes = 0;
+    }
+    a.code_resident[s].clear();
+    ++a.code_epoch;
+    d.log("accel3d: code window full, evicted its programs, stage ", s);
+    return true;
+}
+
+} // namespace
+
+// Programs live in per-stage windows written by the CPU; CODE_CB_FLUSH precedes the next draw. A full window
+// evicts all evictable programs, which their next draw uploads again (Mesa nv50_program_upload_code).
 bool code_upload(Device& d, Prog& pr) {
     Accel& a = *d.accel;
     const uint32_t s = pr.stage == S::Stage::kVertex ? 0 : 1;
     const uint64_t base = a.code.vram + s * kCodeStage;
-    pr.bytes = static_cast<uint32_t>((pr.p.code.size() * 4 + kCodeAlign - 1) & ~uint64_t{kCodeAlign - 1});
-    if (!pr.bytes) return false;
-    const uint64_t at = a.code_heap[s].alloc(pr.bytes, kCodeAlign);
+    const uint32_t bytes = static_cast<uint32_t>((pr.p.code.size() * 4 + kCodeAlign - 1) & ~uint64_t{kCodeAlign - 1});
+    if (!bytes || (pr.evictable && !a.code_resident[s].reserve(a.code_resident[s].size() + 1))) return false;
+    uint64_t at = a.code_heap[s].alloc(bytes, kCodeAlign);
+    if (!at && code_evict(d, s)) at = a.code_heap[s].alloc(bytes, kCodeAlign);
     if (!at) return false;
-    pr.off = static_cast<uint32_t>(at - base);
-    g80_relocate(pr.p.code.data(), pr.p.relocs.data(), static_cast<uint32_t>(pr.p.relocs.size()), pr.off);
-    for (size_t i = 0; i < pr.p.code.size(); ++i) d.vwr32(at + i * 4, pr.p.code[i]);
-    pr.p.code.clear();
+    pr.bytes = bytes, pr.off = static_cast<uint32_t>(at - base);
+    const auto* relocs = pr.p.relocs.data();
+    const auto nrel = static_cast<uint32_t>(pr.p.relocs.size());
+    if (pr.evictable) {
+        gpu::Vec<uint32_t> w;
+        if (!w.resize(pr.p.code.size())) return a.code_heap[s].release(at, bytes), pr.bytes = 0, false;
+        __builtin_memcpy(w.data(), pr.p.code.data(), w.size() * 4);
+        g80_relocate(w.data(), relocs, nrel, pr.off);
+        for (size_t i = 0; i < w.size(); ++i) d.vwr32(at + i * 4, w[i]);
+        (void)a.code_resident[s].push(&pr);
+    } else {
+        g80_relocate(pr.p.code.data(), relocs, nrel, pr.off);
+        for (size_t i = 0; i < pr.p.code.size(); ++i) d.vwr32(at + i * 4, pr.p.code[i]);
+        pr.p.code.clear();
+    }
     a.code_dirty = true;
     return true;
 }
@@ -304,6 +336,12 @@ void code_free(Device& d, Prog& pr) {
     const uint32_t s = pr.stage == S::Stage::kVertex ? 0 : 1;
     a.code_heap[s].release(a.code.vram + s * kCodeStage + pr.off, pr.bytes);
     pr.bytes = 0;
+    gpu::Vec<Prog*>& r = a.code_resident[s];
+    for (size_t i = 0; i < r.size(); ++i)
+        if (r[i] == &pr) {
+            r[i] = r.back(), r.pop();
+            break;
+        }
 }
 
 // nv50_vertprog_validate / nv50_fragprog_validate

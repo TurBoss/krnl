@@ -54,6 +54,7 @@ struct PipeCtx {
     P::State last;
     const Prog* last_vp = nullptr;
     const Prog* last_fp = nullptr;
+    uint32_t code_epoch = 0; // Accel::code_epoch last_vp/last_fp were emitted at
     bool valid = false;     // `last` and the shadows match the hardware
     bool mem_dirty = true;  // buffer contents changed since the last draw
     bool busy3d = false;    // 3D work since the last 3D SERIALIZE
@@ -146,11 +147,16 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     ok = ok && g80_compile(m, o, pr->p, &err);
     pr->stage = m.stage;
     for (const S::Io& io : m.stage == S::Stage::kVertex ? m.outputs : m.inputs)
-        ok = ok && pr->io.push(io);
-    if (ok) ok = code_upload(d, *pr);
+        if (ok && !pr->io.push(io)) ok = false, err = "out of memory";
+    pr->evictable = true;
+    if (ok && !code_upload(d, *pr)) {
+        (void)no(d, "program larger than its code window", static_cast<uint32_t>(pr->p.code.size() * 4));
+        gpu::destroy(pr);
+        return nullptr;
+    }
     if (!ok) {
         if (err) d.log(err);
-        (void)no(d, err ? err : "program code upload");
+        (void)no(d, err ? err : "code generator");
         gpu::destroy(pr);
         return nullptr;
     }
@@ -210,6 +216,16 @@ const P::TexBinding& unit_binding(const P::State& st, const Prog& p, uint32_t s,
 }
 
 // The fragment program of a draw: gl_FragColor programs are compiled per render target count.
+// Uploads a program evicted from its code window again; START_ID is emitted anew after any eviction.
+bool resident(Device& d, const Prog* p) {
+    if (!p) return false;
+    Prog& pr = *const_cast<Prog*>(p);
+    if (!pr.bytes && !code_upload(d, pr)) return false;
+    PipeCtx& c = ctx(d);
+    if (c.code_epoch != d.accel->code_epoch) c.code_epoch = d.accel->code_epoch, c.last_vp = c.last_fp = nullptr;
+    return true;
+}
+
 const Prog* fp_for(Device& d, const P::State& st) {
     if (!st.fs) return null_fs(d);
     Prog* fp = prog(st.fs);
@@ -1020,6 +1036,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     batch_flush(d);
     const Prog* progs[P::kStages] = {prog(st.vs), fp_for(d, st)};
     if (!a.pipe_state) c.valid = false, c.fetch_mask |= a.fetch_mask;
+    if (!resident(d, progs[0]) || !resident(d, progs[1])) return no(d, "program larger than its code window");
 
     // Copies of sampled surfaces go back to their BOs; texture entries may wait on fences.
     for (uint32_t s = 0; s < P::kStages; ++s)
@@ -1205,7 +1222,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     const Prog* qfp = quad ? null_fs(d) : nullptr;
     uint64_t vb = 0;
     if (quad) {
-        if (!qvp || !qfp || !a.vtx.alloc(d, 6 * 4, 256, vb)) return no(d, "stencil clear quad");
+        if (!resident(d, qvp) || !resident(d, qfp) || !a.vtx.alloc(d, 6 * 4, 256, vb)) return no(d, "stencil clear quad");
         const float v[6] = {-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f};
         volatile uint32_t* out = d.cpu32(vb);
         for (uint32_t i = 0; i < 6; ++i) out[i] = abi::cpu_to_le32(fu(v[i]));
