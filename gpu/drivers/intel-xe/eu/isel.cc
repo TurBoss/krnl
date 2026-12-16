@@ -782,6 +782,7 @@ void Isel::inst(const S::Inst& in) {
     default: break;
     }
     if (oi.cls == S::OpClass::kTex) return tex(in);
+    if (S::is_interp(in.op)) return interpolate(in);
 
     uint8_t mask = in.dst.mask & S::kMaskAll;
     const bool dp = in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4;
@@ -828,6 +829,7 @@ const char* Isel::run() {
         if (n > uint64_t{simd} * kMaxCsThreads) return "workgroup needs too many threads";
         p.simd = simd, p.many_threads = n > simd;
     }
+    for (const S::StorageBuf& b : m.sbufs) p.sbuf_mask |= 1u << b.binding;
     if (const char* e = plan_constants()) return e;
     if (const char* e = prologue()) return e;
     plan_scratch();

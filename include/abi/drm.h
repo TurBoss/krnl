@@ -23,7 +23,7 @@ enum class DrmOp : uint32_t {
     kReadPixels   = 7, // Read rectangle of XRGB8888 pixels from GEM BO / scanout into client SHM
                        // (levels = texture mip level; 16-bit textures are expanded to ARGB8888, 64- and 128-bit
                        // texels are two and four words)
-    kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set
+    kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set; flags kPipeCapsFixed
     kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
     kPipeQuery    = 11, // Write PipeQueryResult of pipe query handle to client SHM (cs_shm_id, cs_shm_off); flags kPipeQueryWait
@@ -257,7 +257,7 @@ enum class GpuCmdOp : uint16_t {
                                   //  layer kPipeAllLayers or pipe_layers(first, n): clears reach every such layer of the
                                   //  level, draws the one the geometry shader selects from the first on (that without)
     kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
-    kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]
+    kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]; both set number 0 and leave the only one
     kPipeSetBlend       = 0x0206, // [hdr, rt, enable, src_rgb, dst_rgb, eq_rgb, src_a, dst_a, eq_a, color_mask]
     kPipeSetBlendColor  = 0x0207, // [hdr, r, g, b, a (f32)]
     kPipeSetDepthStencil= 0x0208, // [hdr, flags (kPipeDs*), zfunc, front PipeStencil (7), back PipeStencil (7)]
@@ -316,7 +316,23 @@ enum class GpuCmdOp : uint16_t {
                                   //  of their points, lines and triangles from the start of every buffer range, as
                                   //  long as whole primitives fit in all of them. With kPipeStreamAppend they continue
                                   //  after the last vertex written, also across switching recording off in between
-    kPipeSetSamples     = 0x0224, // [hdr, mask (bit s enables sample s), flags (kPipeMs*)]
+    kPipeSetSamples     = 0x0224, // [hdr, mask (bit s enables sample s), flags (kPipeMs*), min_shading (f32, optional)]
+                                  //  min_shading (kPipeFeat2SampleShading): fraction of the samples of a pixel shaded apart
+    kPipeSetMatrix      = 0x0225, // [hdr, which (PipeMatrix), 16 elements in column order]; normals go through the inverse
+                                  //  transpose of the modelview matrix, which the server derives
+    kPipeSetClipPlane   = 0x0226, // [hdr, index (0..7), a, b, c, d in eye space]; enabled by clip_mask of kPipeSetRaster
+    kPipeSetLighting    = 0x0227, // [hdr, flags (kPipeLt*), track (kPipeMat*, << 4 for the back; kPipeMatVertex), model
+                                  //  ambient (4), PipeMaterial front, PipeMaterial back]
+    kPipeSetLight       = 0x0228, // [hdr, index (0..7), enable, PipeLight]
+    kPipeSetTexEnv      = 0x0229, // [hdr, unit, flags (kPipeEnv*), PipeTexEnv]
+    kPipeSetTexGen      = 0x022A, // [hdr, unit, modes (PipeTexGen of s, t, r, q, one byte each, s lowest), 4 planes of 4:
+                                  //  object space for kObjectLinear, eye space for kEyeLinear]
+    kPipeSetFragment    = 0x022B, // [hdr, flags (kPipeFrag*), fog mode (PipeFog), fog r, g, b, density, start, end,
+                                  //  alpha func (PipeCompare), alpha ref]
+    kPipeSetPoint       = 0x022C, // [hdr, size min, size max (wins when smaller), attenuation constant, linear, quadratic]
+    kPipeSetViewports   = 0x022D, // [hdr, n (1..kPipeMaxViewports), (words of kPipeSetViewport and kPipeSetScissor) * n]:
+                                  //  kPipeFeat2MultiViewport; shaders select one per primitive with Sem::kViewport,
+                                  //  without it or beyond n they get number 0
     // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
     // kPipeSetSampler addresses the compute shader. Commands run in order: a dispatch's writes are visible to
     // every later command.
@@ -335,6 +351,7 @@ enum class GpuCmdOp : uint16_t {
 constexpr uint32_t kPipeNone = 0xffffffffu;
 constexpr uint32_t kPipeAllLayers = 0xffffffffu;    // kPipeSetTargets, kPipeFeatGeometry
 constexpr uint32_t pipe_layers(uint32_t first, uint32_t n) { return n > 1 ? n << 16 | first : first; } // both below 2^16
+constexpr uint32_t kPipeMaxViewports = 16, kPipeViewportWords = 11; // kPipeSetViewports
 constexpr uint32_t kPipeStreamAppend = 1u << 8;      // kPipeSetStreamOut: continue after the last vertex written
 
 // 2D pixel formats, named from the most to the least significant bit of a little-endian pixel word (DRM fourcc
@@ -416,9 +433,15 @@ inline constexpr uint32_t fmts_2d(Fmt2d dst, Fmt2d src = Fmt2d::kNative, Fmt2d m
 
 // GPU generations by what the hardware accelerates (cumulative). The pipe commands always run at the
 // level PipeCaps reports for the executing backend; hw_level tells clients what is fast.
+//
+// kFixed: there are no shader commands; draws take the fixed-function state (kPipeSetMatrix to kPipeSetPoint), vertex
+// attributes at the PipeFixedAttrib locations and the textures of stage 1. Texture swizzles, views, layered
+// targets and sample queries do not exist. A mode that PipeCaps does not list draws with the closest one
+// of the hardware. Textures are only created in the formats and sizes the card can sample, buffers are read by the CPU.
+// Only a client that asks with kPipeCapsFixed gets this level, others see the software pipe on such a card.
 enum class PipeLevel : uint32_t {
     kNone  = 0, // no 3D acceleration
-    kFixed = 1, // fixed function only: legacy 3D commands (0x0100+) are accelerated, pipe runs in software
+    kFixed = 1, // fixed function only: state commands in place of shaders
     kSm2   = 2, // programmable fragments with static limits, vertex stage may be software (i915, R300)
     kSm3   = 3, // vertex + fragment programs with flow control and vertex texturing (R500, NV40)
     kSm4   = 4, // integer ops, unbounded programs, texture arrays, 8 render targets, instancing (Fermi, GCN)
@@ -454,6 +477,12 @@ constexpr uint32_t kPipeFeatTexOffset    = 1u << 21; // constant texel offsets o
 constexpr uint32_t kPipeFeatGeometry    = 1u << 22; // geometry shaders, adjacency, layered targets, primitive queries
 constexpr uint32_t kPipeFeatDualSrc     = 1u << 23; // second fragment colour for target 0 (PipeBlendFactor::kSrc1Color ...)
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
+// PipeCaps::features2
+constexpr uint32_t kPipeFeat2SampleShading = 1u << 0; // min_shading of kPipeSetSamples, sample inputs, kSampleId, kSamplePos,
+                                                      // kSampleMask and the Interp ops of shaders
+constexpr uint32_t kPipeFeat2MultiViewport = 1u << 1; // kPipeSetViewports, Sem::kViewport in geometry and fragment shaders
+constexpr uint32_t kPipeFeat2VertexLayer   = 1u << 2; // vertex shaders write Sem::kLayer, and kViewport with the bit above
+constexpr uint32_t kPipeFeat2TexBptc       = 1u << 3; // BC6H and BC7 textures
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -474,7 +503,7 @@ struct PipeCaps {
     uint32_t max_cs_size_x, max_cs_size_y, max_cs_size_z; // workgroup size limits
     uint32_t max_cs_shared; // shared memory bytes per workgroup
     uint32_t max_cs_storage_bufs, max_cs_images; // kPipeSetStorageBuffer / kPipeSetImage slots of the compute stage
-    uint32_t features2;
+    uint32_t features2; // kPipeFeat2*
     uint32_t max_gs_vertices, max_gs_vec4s; // a geometry shader's output vertices, and vec4s over all of them
     uint32_t max_gs_inputs, max_gs_outputs; // vec4s per vertex
     uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
@@ -487,8 +516,25 @@ struct PipeCaps {
     // through constant buffers (gpu::shader::kMaxStorageBufferBytes)
     uint32_t max_gfx_storage_bufs;
     uint32_t max_storage_range; // bytes of one storage buffer binding in every stage; 0 = kMaxStorageBufferBytes
+    // What PipeLevel::kFixed hardware does, one bit per enumerator; all 0 on the other levels
+    uint32_t env_ops;              // PipeEnvOp
+    uint32_t blend_src, blend_dst; // PipeBlendFactor
+    uint32_t blend_eqs;            // PipeBlendEq
+    uint32_t stencil_ops;          // PipeStencilOp; 0 = no stencil
+    uint32_t tex_wraps;            // PipeWrap
+    uint32_t fixed_flags;          // kPipeFixed*
+    uint32_t target_align;         // rendered images are a multiple of this many pixels wide and of one size; 0 = any
 };
-static_assert(sizeof(PipeCaps) == 232);
+static_assert(sizeof(PipeCaps) == 264);
+
+constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
+
+constexpr uint32_t kPipeFixedCrossbar    = 1u << 0; // PipeEnvSrc::kTexture0 + unit
+constexpr uint32_t kPipeFixedSepAlpha    = 1u << 1; // blend factors and equations for alpha of their own
+constexpr uint32_t kPipeFixedLogicOp     = 1u << 2;
+constexpr uint32_t kPipeFixedPolyStipple = 1u << 3; // any pattern
+constexpr uint32_t kPipeFixedColorMask   = 1u << 4;
+constexpr uint32_t kPipeFixedTwoStencil  = 1u << 5; // stencil state for back faces of its own
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
 enum class PipeFmt : uint32_t {
@@ -512,6 +558,7 @@ enum class PipeFmt : uint32_t {
     kR10G10B10A2Uint, // packed 10/10/10/2-bit integer, after the formats above to keep their numbers
     kBc4Unorm, kBc4Snorm, kBc5Unorm, kBc5Snorm, // RGTC: red, red and green
     kR16Unorm, kR16Snorm,
+    kBc6hUfloat, kBc6hSfloat, kBc7Unorm, kBc7Srgb, // BPTC, kPipeFeat2TexBptc
     kCount
 };
 
@@ -618,6 +665,72 @@ constexpr uint32_t kPipeCopyStencil  = 1u << 2;
 // kPipeSetSampler flags: texel-space coordinates, sampling the view's base level
 constexpr uint32_t kPipeSamplerUnnormalized = 1u << 0;
 constexpr uint32_t kPipeSamplerCubeFaces    = 1u << 1; // cube map faces filter by themselves, not across their edges
+
+// --- Fixed-function state ---
+// Vertex attribute locations, those of the GLSL built-ins; the texture coordinates of unit n are at kFixedTexCoord + n
+constexpr uint32_t kFixedPosition = 0, kFixedNormal = 2, kFixedColor = 3, kFixedSecondary = 4, kFixedFogCoord = 5,
+                   kFixedTexCoord = 8;
+constexpr uint32_t kPipeFixedUnits = 8, kPipeFixedLights = 8, kPipeFixedClipPlanes = 8; // the most commands can address
+
+// kPipeSetMatrix: kTexture0 + unit
+enum class PipeMatrix : uint32_t { kModelview, kProjection, kTexture0 };
+
+// kPipeSetLighting. Without kPipeLtEnable the colour attributes are the vertex colours. kPipeRsTwoSide lights back faces
+// with the back material, kPipeRsFlatShade takes the colours of the provoking vertex.
+constexpr uint32_t kPipeLtEnable        = 1u << 0;
+constexpr uint32_t kPipeLtLocalViewer   = 1u << 1;
+constexpr uint32_t kPipeLtSepSpecular   = 1u << 2; // specular light goes to the secondary colour
+constexpr uint32_t kPipeLtNormalize     = 1u << 3; // both also for texture coordinate generation
+constexpr uint32_t kPipeLtRescaleNormal = 1u << 4;
+// Material members that follow the colour attribute (glColorMaterial)
+constexpr uint32_t kPipeMatAmbient = 1u << 0, kPipeMatDiffuse = 1u << 1, kPipeMatSpecular = 1u << 2,
+                   kPipeMatEmission = 1u << 3;
+// Material values that are vertex attributes of their own (glMaterial between vertices), in place of the members and the
+// colour: kPipeMatVertex << slot, slots 0 to 3 the front and 4 to 7 the back members in the order above, 8 both
+// shininesses (x front, y back). Slot i is read from location kFixedMaterial[i], some also those of texture units.
+constexpr uint32_t kPipeMatVertex = 1u << 8, kPipeMatSlots = 9;
+constexpr uint8_t kFixedMaterial[kPipeMatSlots] = {1, 6, 7, 10, 11, 12, 13, 14, 15};
+
+struct PipeMaterial {
+    float ambient[4], diffuse[4], specular[4], emission[4];
+    float shininess; // 0..128
+};
+static_assert(sizeof(PipeMaterial) == 68);
+
+struct PipeLight {
+    float ambient[4], diffuse[4], specular[4];
+    float position[4];  // eye space, w = 0: directional
+    float spot_dir[3];  // eye space
+    float spot_exponent;
+    float spot_cos;     // cosine of the cutoff angle, -1: not a spotlight
+    float attenuation[3]; // constant, linear, quadratic
+};
+static_assert(sizeof(PipeLight) == 96);
+
+// Texture combiner (GL 1.3). The other environment modes of GL are written as these: REPLACE, MODULATE and ADD directly
+// with the sources the base format calls for, DECAL as kInterpolate by the texture's alpha, BLEND as kInterpolate by its
+// colour between the constant and the previous colour.
+enum class PipeEnvOp : uint32_t { kReplace, kModulate, kAdd, kAddSigned, kInterpolate, kSubtract, kDot3Rgb, kDot3Rgba };
+enum class PipeEnvSrc : uint32_t { kTexture, kConstant, kPrimary, kPrevious, kTexture0 = 8 }; // kTexture0 + unit
+enum class PipeEnvOperand : uint32_t { kColor, kOneMinusColor, kAlpha, kOneMinusAlpha };      // alpha takes the last two
+
+constexpr uint32_t kPipeEnvEnable       = 1u << 0; // the unit samples its texture
+constexpr uint32_t kPipeEnvCoordReplace = 1u << 1; // coordinates across point sprites (kPipeRsPointSprite)
+
+struct PipeTexEnv {
+    uint32_t op_rgb, op_a;             // PipeEnvOp, alpha without kDot3*
+    uint32_t src_rgb[3], operand_rgb[3]; // PipeEnvSrc, PipeEnvOperand
+    uint32_t src_a[3], operand_a[3];
+    uint32_t shift_rgb, shift_a;       // result times 1 << shift, 0..2
+    float constant[4];
+};
+static_assert(sizeof(PipeTexEnv) == 80);
+
+enum class PipeTexGen : uint32_t { kOff, kEyeLinear, kObjectLinear, kSphere, kReflection, kNormal };
+
+enum class PipeFog : uint32_t { kOff, kLinear, kExp, kExp2 };
+constexpr uint32_t kPipeFragFogCoord = 1u << 0; // fog distance from the attribute instead of the eye distance
+constexpr uint32_t kPipeFragColorSum = 1u << 1; // adds the secondary colour after texturing, always on with kPipeLtSepSpecular
 
 struct PipeStencil {
     uint32_t func, fail, zfail, zpass, ref, mask, writemask;

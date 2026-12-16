@@ -1,0 +1,138 @@
+// Runs gpu/gpu-srv/main.cc in a thread of a host test, with the kernel calls it needs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "abi/ring.h"
+#include "abi/syscall.h"
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace mock {
+
+struct Request {
+    abi::IpcMsg msg{};
+    int32_t result = 0;
+    bool done = false;
+};
+
+struct Kernel {
+    std::mutex m;
+    std::condition_variable wake, answered;
+    std::deque<Request*> queue;
+    std::map<uint32_t, Request*> open; // received, not answered
+    std::map<uint32_t, std::vector<uint8_t>> shm;
+    std::map<std::string, uint32_t> endpoints;
+    uint32_t next_req = 1;
+    std::string log;            // /dev/cons
+    uint32_t polls = 0;         // receives that did not wait
+    std::vector<uint32_t> order; // clients in the order their requests were answered
+
+    int32_t call(const abi::Sqe& s) {
+        const auto op = static_cast<abi::OpCode>(s.opcode);
+        const auto* addr = reinterpret_cast<const char*>(static_cast<uintptr_t>(s.addr));
+        std::unique_lock<std::mutex> lock(m);
+        switch (op) {
+        case abi::OpCode::kServe: {
+            const auto n = static_cast<uint32_t>(endpoints.size());
+            endpoints[std::string(addr, s.len)] = n;
+            wake.notify_all();
+            return static_cast<int32_t>(n);
+        }
+        case abi::OpCode::kIpcRecv: {
+            if (s.op_flags & abi::kIpcRecvNoWait) {
+                ++polls;
+                if (queue.empty()) return abi::kErrAgain;
+            }
+            wake.wait(lock, [&] { return !queue.empty(); });
+            Request* r = queue.front();
+            queue.pop_front();
+            r->msg.req_id = next_req++, open[r->msg.req_id] = r;
+            memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(s.addr)), &r->msg, sizeof(r->msg));
+            return static_cast<int32_t>(r->msg.req_id);
+        }
+        case abi::OpCode::kIpcReply: {
+            const auto it = open.find(s.handle);
+            if (it == open.end()) printf("reply to unknown request %u\n", s.handle), abort();
+            it->second->result = static_cast<int32_t>(s.op_flags), it->second->done = true;
+            order.push_back(it->second->msg.client_id);
+            open.erase(it);
+            answered.notify_all();
+            return 0;
+        }
+        case abi::OpCode::kShmMap: {
+            const auto it = shm.find(s.handle);
+            if (it == shm.end()) return abi::kErrNoEnt;
+            *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(s.aux[0])) = reinterpret_cast<uintptr_t>(it->second.data());
+            if (s.aux[1]) *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(s.aux[1])) = it->second.size();
+            return 0;
+        }
+        case abi::OpCode::kMap: {
+            const size_t n = (size_t{s.len} + 4095) & ~size_t{4095};
+            void* p = aligned_alloc(4096, n);
+            if (p) memset(p, 0, n);
+            *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(s.aux[0])) = reinterpret_cast<uintptr_t>(p);
+            return p ? 0 : abi::kErrNoMem;
+        }
+        case abi::OpCode::kUnmap: free(reinterpret_cast<void*>(static_cast<uintptr_t>(s.addr))); return 0;
+        case abi::OpCode::kOpen: return 3;
+        case abi::OpCode::kWrite: log.append(addr, s.len); return static_cast<int32_t>(s.len);
+        default: return 0;
+        }
+    }
+
+    // A client's blocking request on /dev/dri/card0 with the payload at the start of its object
+    void post(Request& r, uint32_t pid, abi::OpCode op, uint32_t shm_id, uint32_t len) {
+        std::unique_lock<std::mutex> lock(m);
+        wake.wait(lock, [&] { return endpoints.count("/dev/dri/card0"); });
+        r = {};
+        r.msg.client_id = pid, r.msg.op = static_cast<uint32_t>(op), r.msg.len = len, r.msg.shm_id = shm_id;
+        r.msg.reserved = endpoints["/dev/dri/card0"];
+        queue.push_back(&r);
+        wake.notify_all();
+    }
+    int32_t wait(Request& r) {
+        std::unique_lock<std::mutex> lock(m);
+        answered.wait(lock, [&] { return r.done; });
+        return r.result;
+    }
+};
+inline Kernel g_kernel;
+
+} // namespace mock
+
+namespace abi {
+inline intptr_t mock_ring_enter(IoRing* ring, uintptr_t) {
+    while (ring->sq_head != ring->sq_tail) {
+        const Sqe s = ring->sq[ring->sq_head & ring->mask];
+        Cqe c{};
+        c.user_data = s.user_data, c.result = mock::g_kernel.call(s);
+        ring->cq[ring->cq_tail & ring->mask] = c;
+        ++ring->cq_tail, ++ring->sq_head;
+    }
+    return 0;
+}
+} // namespace abi
+
+namespace usr {
+void init_heap(abi::IoRing*) {}
+void* malloc(size_t n) { return std::malloc(n); }
+void free(void* p) { std::free(p); }
+} // namespace usr
+namespace i2c {
+void clock_init(abi::IoRing&) {}
+} // namespace i2c
+
+#define sys_ring_enter mock_ring_enter
+#define _start server_main
+#include "gpu-srv/main.cc"
+#undef _start
