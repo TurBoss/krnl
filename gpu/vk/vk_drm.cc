@@ -138,4 +138,8 @@ void drm_close() {
     if (g_tp.refs && --g_tp.refs == 0) teardown();
 }
 
+void host_sleep_ms(uint32_t ms) {
+    if (g_tp.ring_ready) (void)ring_retry(usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 0));
+}
+
 } // namespace vki

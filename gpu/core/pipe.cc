@@ -31,12 +31,16 @@ constexpr FmtInfo kFmt[] = {
     {4, 4, kUnorm, false, true, true},  {8, 2, kDepth, false, false},                          // BGRA8 sRGB, Z32F S8X24
     {8, 4, kUnorm, true, false, true}, {16, 4, kUnorm, true, false, true}, {16, 4, kUnorm, true, false, true}, // BC1-3 sRGB
     {4, 3, kFloat, false, false}, {4, 3, kFloat, false, false},                                // R11G11B10F, R9G9B9E5
+    {4, 4, kUint, false, false},                                                               // RGB10A2u
     {8, 1, kUnorm, true, false},  {8, 1, kSnorm, true, false},                                 // BC4
     {16, 2, kUnorm, true, false}, {16, 2, kSnorm, true, false},                                // BC5
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
 uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? (v >> l) : 1; }
+
+// Texture formats packing components below byte granularity, not vertex formats
+bool packed32(PipeFmt f) { return f == PipeFmt::kR10G10B10A2Uint || f == PipeFmt::kR11G11B10Float || f == PipeFmt::kR9G9B9E5Float; }
 
 } // namespace
 
@@ -45,6 +49,7 @@ const FmtInfo& fmt_info(PipeFmt f) { return kFmt[f < PipeFmt::kCount ? static_ca
 bool fmt_is_texture(PipeFmt f) {
     if (f > PipeFmt::kNone && f <= PipeFmt::kBc3Unorm) return true;
     if (f >= PipeFmt::kCount) return false;
+    if (packed32(f)) return true;
     // vertex-only: three whole components and scaled formats
     const FmtInfo& i = fmt_info(f);
     return (i.comps != 3 || i.bytes == 4) && i.kind != kUscaled && i.kind != kSscaled;
@@ -64,7 +69,7 @@ bool fmt_is_vertex(PipeFmt f) {
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return false;
     const FmtInfo& i = fmt_info(f);
     return !i.compressed && i.kind != kDepth && f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB4G4R4A4Unorm &&
-           f != PipeFmt::kB5G5R5A1Unorm && f != PipeFmt::kR11G11B10Float && f != PipeFmt::kR9G9B9E5Float;
+           f != PipeFmt::kB5G5R5A1Unorm && !packed32(f);
 }
 
 uint64_t level_bytes(PipeFmt f, uint32_t width, uint32_t height, uint32_t l) {

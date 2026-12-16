@@ -124,26 +124,31 @@ void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes) {
 }
 
 uint32_t upload_shader(VkDevice_T& d, const gpu::shader::Module& mod) {
-    static uint32_t next_id = 1; // shader ids are per process (one gpu-srv client)
     Vec<uint8_t> wire;
     if (!gpu::shader::serialize(mod, wire) || wire.empty()) return 0;
+    return upload_wire(d, wire.data(), wire.size());
+}
+
+uint32_t upload_wire(VkDevice_T& d, const uint8_t* wire, size_t bytes) {
+    static uint32_t next_id = 1; // shader ids are per process (one gpu-srv client)
+    if (!bytes || bytes > 0xffffffffu) return 0;
     const uint32_t id = next_id++;
-    if (wire.size() <= kChunk) {
-        const uint32_t a[2] = {id, static_cast<uint32_t>(wire.size())};
-        cs_data(d, GpuCmdOp::kPipeShaderCreate, a, 2, wire.data(), wire.size());
+    if (bytes <= kChunk) {
+        const uint32_t a[2] = {id, static_cast<uint32_t>(bytes)};
+        cs_data(d, GpuCmdOp::kPipeShaderCreate, a, 2, wire, bytes);
         return id;
     }
     abi::DrmReq r{};
     r.flags = abi::kGemFlagBuffer;
-    r.width = static_cast<uint32_t>(wire.size());
+    r.width = static_cast<uint32_t>(bytes);
     const uint32_t bo = gem_create(r);
     if (!bo) return 0;
-    for (size_t off = 0; off < wire.size(); off += kChunk) {
-        const size_t n = wire.size() - off < kChunk ? wire.size() - off : kChunk;
+    for (size_t off = 0; off < bytes; off += kChunk) {
+        const size_t n = bytes - off < kChunk ? bytes - off : kChunk;
         const uint32_t a[3] = {bo, static_cast<uint32_t>(off), static_cast<uint32_t>(n)};
-        cs_data(d, GpuCmdOp::kBufWrite, a, 3, wire.data() + off, n);
+        cs_data(d, GpuCmdOp::kBufWrite, a, 3, wire + off, n);
     }
-    const uint32_t w[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeShaderCreateBo, 5), id, bo, 0, static_cast<uint32_t>(wire.size())};
+    const uint32_t w[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeShaderCreateBo, 5), id, bo, 0, static_cast<uint32_t>(bytes)};
     cs_words(d, w, 5);
     gem_close(d, bo);
     return id;
@@ -420,15 +425,61 @@ struct Exec {
         vp_dirty = sc_dirty = true;
     }
 
+    // A one-level 2D texture valid for this submission.
+    uint32_t temp_texture(abi::PipeFmt f, uint32_t w, uint32_t h) {
+        abi::DrmReq r{};
+        r.flags = abi::kGemFlagTexture;
+        r.width = w, r.height = h, r.levels = 1, r.depth = 1;
+        r.fmt = static_cast<uint32_t>(f), r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
+        cs_flush(d);
+        const uint32_t tex = gem_create(r);
+        if (!tex || !d.tex_temp.push(tex)) return tex ? (gem_close(d, tex), 0u) : 0u;
+        return tex;
+    }
+
+    // Linear colour images live in buffer memory: each slice is cleared as a texture and copied into its rows.
+    void clear_linear(Image& img, const VkClearValue& v, abi::PipeFmt view, const VkImageSubresourceRange* r, uint32_t n) {
+        const FormatInfo& fi = format_info(img.format);
+        if (!img.mem || !mem_gem(d, *img.mem) || fi.block != 1 || !(fi.aspects & kAspColor)) return;
+        const bool is3d = img.type == VK_IMAGE_TYPE_3D;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t nl = r[i].levelCount == VK_REMAINING_MIP_LEVELS ? img.levels - r[i].baseMipLevel : r[i].levelCount;
+            for (uint32_t lv = r[i].baseMipLevel; lv < r[i].baseMipLevel + nl; ++lv) {
+                const uint32_t w = mip(img.extent.width, lv), h = mip(img.extent.height, lv);
+                const uint32_t first = is3d ? 0 : r[i].baseArrayLayer;
+                const uint32_t cnt = is3d ? mip(img.extent.depth, lv)
+                                          : r[i].layerCount == VK_REMAINING_ARRAY_LAYERS ? img.layers - first : r[i].layerCount;
+                const uint32_t tex = temp_texture(fi.pipe, w, h);
+                if (!tex) return;
+                raw_targets(tex, 0, 0, 0, view);
+                scissor_rect(0, 0, w, h);
+                clear(abi::kPipeClearColor, v);
+                VkDeviceSize rp, lp;
+                for (uint32_t l = first; l < first + cnt; ++l) {
+                    uint64_t off = img.offset + linear_level_offset(img, lv, is3d ? 0 : l, rp, lp);
+                    if (is3d) off += rp * h * l;
+                    const uint32_t w14[14] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeCopyTexBuffer, 14), abi::kPipeCopyToBuffer, tex, 0, 0, 0, 0,
+                                              w, h, 1, img.mem->gem, static_cast<uint32_t>(off), static_cast<uint32_t>(rp),
+                                              static_cast<uint32_t>(rp * h)};
+                    emit(w14);
+                }
+            }
+        }
+        mem_written(d, *img.mem, img.offset, image_size(img));
+    }
+
     void clear_image(const CClearImage& c, bool color) {
         const auto* r = static_cast<const VkImageSubresourceRange*>(trailing(&c, sizeof(c)));
         Image& img = *c.img;
-        if (!img.gem) return; // linear images: clears unsupported (no format packing on the client)
         // Formats without render support clear as packed integer texels
         VkClearValue value = c.value;
         abi::PipeFmt view = abi::PipeFmt::kNone;
         if (color && format_info(img.format).pipe == abi::PipeFmt::kR9G9B9E5Float)
             view = abi::PipeFmt::kR32Uint, value.color.uint32[0] = gpu::sw::pack_rgb9e5(c.value.color.float32);
+        if (!img.gem) {
+            if (color && img.tiling == VK_IMAGE_TILING_LINEAR) clear_linear(img, value, view, r, c.n);
+            return;
+        }
         for (uint32_t i = 0; i < c.n; ++i) {
             const uint32_t nl = r[i].levelCount == VK_REMAINING_MIP_LEVELS ? img.levels - r[i].baseMipLevel : r[i].levelCount;
             for (uint32_t lv = r[i].baseMipLevel; lv < r[i].baseMipLevel + nl; ++lv) {
@@ -573,6 +624,21 @@ struct Exec {
         return tex;
     }
 
+    // The view's range sampled in place as a buffer texture.
+    bool texel_bind(uint32_t stage, uint32_t unit, const BufferView& bv) {
+        const FormatInfo& fi = format_info(bv.format);
+        Buffer* b = bv.buffer;
+        if (!b || !b->mem || fi.pipe == abi::PipeFmt::kNone || !fi.texture || fi.block != 1 || !mem_gem(d, *b->mem)) return false;
+        const uint64_t off = b->offset + bv.offset;
+        if (bv.range > 0xffffffffu || off > 0xffffffffu) return false;
+        const uint32_t n = static_cast<uint32_t>(bv.range) / fi.bytes;
+        if (!n || n > d.phys->inst->conn.pipe.max_texel_buffer) return false;
+        const uint32_t tw[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexBuffer, 7), stage, unit, b->mem->gem,
+                                static_cast<uint32_t>(fi.pipe), static_cast<uint32_t>(off), n};
+        emit(tw);
+        return true;
+    }
+
     void bind_stage(uint32_t stage, const StageProgram& prog) {
         const gpu::shader::SpirvReflection& r = prog.refl;
         if (!prog.id) return;
@@ -615,8 +681,14 @@ struct Exec {
             uint32_t h = abi::kPipeNone, target = static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz = 0, base = 0, maxl = 0;
             uint32_t first = 0, layers = 0, fmt = 0;
             swz = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | uint32_t{abi::kPipeSwzA} << 24;
-            if (t.kind == gpu::shader::TexKind::kTexelBuffer) {
-                // texel buffers are read as a 1D texture copy of the view's range
+            const bool in_place = t.kind == gpu::shader::TexKind::kTexelBuffer && d.phys->inst->conn.pipe.max_texel_buffer;
+            if (in_place) {
+                if (!(ds && ds->texel && texel_bind(stage, t.unit, *ds->texel))) {
+                    const uint32_t tw[10] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 10), stage, t.unit, abi::kPipeNone};
+                    emit(tw);
+                }
+            } else if (t.kind == gpu::shader::TexKind::kTexelBuffer) {
+                // without buffer textures, texel buffers are read as a 1D texture copy of the view's range
                 target = static_cast<uint32_t>(abi::PipeTexTarget::k1D);
                 if (ds && ds->texel) h = texel_texture(*ds->texel);
                 if (!h) h = abi::kPipeNone;
@@ -636,9 +708,11 @@ struct Exec {
                         target = static_cast<uint32_t>(abi::PipeTexTarget::k2DArray);
                 }
             }
-            const uint32_t tw[11] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 11), stage, t.unit, h, target, swz, base, maxl,
-                                     first, layers, fmt};
-            emit(tw);
+            if (!in_place) {
+                const uint32_t tw[11] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 11), stage, t.unit, h, target, swz, base, maxl,
+                                         first, layers, fmt};
+                emit(tw);
+            }
             VkSamplerCreateInfo sc{};
             if (s) sc = s->ci;
             else sc.maxLod = 1000.0f;
@@ -921,16 +995,58 @@ struct Exec {
     }
 
     // --- dispatch ---
-    void run(const VkCommandBuffer_T& cb);
+    // Position in a command buffer; a kExecute record stays current while its secondaries run.
+    struct Frame {
+        const VkCommandBuffer_T* cb;
+        size_t pos;
+        uint32_t exec_next; // secondaries of the current kExecute started so far
+    };
+    Vec<Frame> frames;
+
+    void start(const VkCommandBuffer_T& cb) { frames.push({&cb, 0, 0}); }
+    bool resume(); // true: finished, false: waiting for an event
+    void op(const Hdr& h, const void* a);
 };
 
-void Exec::run(const VkCommandBuffer_T& cb) {
-    const uint8_t* p = cb.cmds.data();
-    const uint8_t* end = p + cb.cmds.size();
-    while (p < end) {
-        const Hdr& h = *reinterpret_cast<const Hdr*>(p);
-        const void* a = p + sizeof(Hdr);
-        p += h.size;
+bool events_set(const CWaitEvents& c) {
+    const auto* e = static_cast<const uint8_t*>(trailing(&c, sizeof(c)));
+    for (uint32_t i = 0; i < c.n; ++i) {
+        Event* ev;
+        __builtin_memcpy(&ev, e + i * sizeof(Event*), sizeof(ev));
+        if (!ev->set) return false;
+    }
+    return true;
+}
+
+bool Exec::resume() {
+    while (!frames.empty()) {
+        Frame& f = frames.back();
+        if (f.pos >= f.cb->cmds.size()) {
+            frames.pop();
+            continue;
+        }
+        const Hdr& h = *reinterpret_cast<const Hdr*>(f.cb->cmds.data() + f.pos);
+        const void* a = f.cb->cmds.data() + f.pos + sizeof(Hdr);
+        if (h.op == Op::kExecute) {
+            const CExecute& c = *static_cast<const CExecute*>(a);
+            if (f.exec_next < c.n) {
+                const VkCommandBuffer_T* sec = static_cast<const VkCommandBuffer*>(trailing(a, sizeof(c)))[f.exec_next++];
+                if (!frames.push({sec, 0, 0})) return true; // out of memory: the remaining commands are dropped
+                continue;
+            }
+            f.exec_next = 0;
+        } else if (h.op == Op::kWaitEvents && !events_set(*static_cast<const CWaitEvents*>(a))) {
+            return false;
+        } else {
+            op(h, a);
+        }
+        frames.back().pos += h.size;
+    }
+    return true;
+}
+
+void Exec::op(const Hdr& h, const void* a) {
+    {
         switch (h.op) {
         case Op::kBindPipeline:
             if (static_cast<const CBindPipeline*>(a)->p != pipe) pipe = static_cast<const CBindPipeline*>(a)->p, pipe_dirty = true;
@@ -1078,12 +1194,8 @@ void Exec::run(const VkCommandBuffer_T& cb) {
             if (rp) end_subpass();
             rp = nullptr, fb = nullptr;
             break;
-        case Op::kExecute: {
-            const CExecute& c = *static_cast<const CExecute*>(a);
-            const auto* bufs = static_cast<const VkCommandBuffer*>(trailing(a, sizeof(c)));
-            for (uint32_t i = 0; i < c.n; ++i) run(*bufs[i]);
-            break;
-        }
+        case Op::kExecute:
+        case Op::kWaitEvents: break; // handled by resume()
         }
     }
 }
@@ -1092,25 +1204,104 @@ void Exec::run(const VkCommandBuffer_T& cb) {
 
 namespace vki {
 
-VkResult execute(VkDevice_T& d, const VkSubmitInfo& sub) {
-    for (uint32_t i = 0; i < sub.waitSemaphoreCount; ++i) VKO(Semaphore, sub.pWaitSemaphores[i])->signaled = false;
-    for (uint32_t i = 0; i < sub.commandBufferCount; ++i) {
-        Exec e(d);
-        e.run(*sub.pCommandBuffers[i]);
+struct QueueRun {
+    Exec e;
+    explicit QueueRun(VkDevice_T& d) : e(d) {}
+};
+
+bool queue_pump(VkQueue_T& q) {
+    VkDevice_T& d = *q.dev;
+    while (q.head < q.pending.size()) {
+        Submission& s = *q.pending[q.head];
+        if (!q.run && !s.next)
+            for (Semaphore* w : s.wait) w->signaled = false;
+        for (;;) {
+            if (!q.run) {
+                if (s.next == s.cbs.size()) break;
+                if (void* m = host_alloc(d.a(), sizeof(QueueRun), VK_SYSTEM_ALLOCATION_SCOPE_COMMAND)) q.run = new (m) QueueRun(d);
+                if (!q.run) {
+                    ++d.cs.errors; // the command buffer cannot run
+                    ++s.next;
+                    continue;
+                }
+                q.run->e.start(*s.cbs[s.next++]);
+            }
+            if (!q.run->e.resume()) {
+                // results so far reach host memory and queries, later host writes are uploaded on resume
+                submit_done(d);
+                return false;
+            }
+            destroy(d.a(), q.run);
+            q.run = nullptr;
+        }
+        if (!s.present.empty()) (void)present_items(d, s.present.data(), s.present.size());
+        if (!s.cbs.empty()) submit_done(d);
+        for (Semaphore* g : s.signal) g->signaled = true;
+        if (s.fence) s.fence->signaled = true;
+        destroy(d.a(), &s);
+        q.pending[q.head++] = nullptr;
     }
-    for (uint32_t i = 0; i < sub.signalSemaphoreCount; ++i) VKO(Semaphore, sub.pSignalSemaphores[i])->signaled = true;
-    return VK_SUCCESS;
+    q.pending.clear(), q.head = 0;
+    return true;
+}
+
+void queue_drop(VkQueue_T& q) {
+    const VkAllocationCallbacks* a = q.dev->a();
+    if (q.run) destroy(a, q.run), q.run = nullptr;
+    for (size_t i = q.head; i < q.pending.size(); ++i) destroy(a, q.pending[i]);
+    q.pending.reset(), q.head = 0;
 }
 
 } // namespace vki
 
+namespace {
+
+// Copies a batch; false when memory runs out.
+bool queue_add(VkQueue_T& q, Submission* s) {
+    if (!s) return false;
+    if (s->cbs.failed() || s->wait.failed() || s->signal.failed() || s->present.failed() || !q.pending.push(s)) {
+        destroy(q.dev->a(), s);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// The batches are queued and run at once until a command buffer waits for an event the host sets later.
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t n, const VkSubmitInfo* subs, VkFence fence) {
     VkDevice_T& d = *queue->dev;
     const uint32_t errors = d.cs.errors;
-    for (uint32_t i = 0; i < n; ++i) execute(d, subs[i]);
-    submit_done(d);
-    if (fence) VKO(Fence, fence)->signaled = true;
+    for (uint32_t i = 0; i < n || (!n && fence); ++i) {
+        Submission* s = make<Submission>(d.a());
+        if (s && n) {
+            const VkSubmitInfo& si = subs[i];
+            for (uint32_t k = 0; k < si.commandBufferCount; ++k) s->cbs.push(si.pCommandBuffers[k]);
+            for (uint32_t k = 0; k < si.waitSemaphoreCount; ++k) s->wait.push(VKO(Semaphore, si.pWaitSemaphores[k]));
+            for (uint32_t k = 0; k < si.signalSemaphoreCount; ++k) s->signal.push(VKO(Semaphore, si.pSignalSemaphores[k]));
+        }
+        if (s && (i + 1 >= n)) s->fence = VKO(Fence, fence);
+        if (!queue_add(*queue, s)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (!n) break;
+    }
+    queue_pump(*queue);
     return d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pi) {
+    Submission* s = make<Submission>(queue->dev->a());
+    if (s) {
+        for (uint32_t i = 0; i < pi->waitSemaphoreCount; ++i) s->wait.push(VKO(Semaphore, pi->pWaitSemaphores[i]));
+        for (uint32_t i = 0; i < pi->swapchainCount; ++i) s->present.push({VKO(Swapchain, pi->pSwapchains[i]), pi->pImageIndices[i]});
+    }
+    if (!queue_add(*queue, s)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkDevice_T& d = *queue->dev;
+    const uint32_t errors = d.cs.errors;
+    const bool ran = queue_pump(*queue);
+    const VkResult r = d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    if (pi->pResults)
+        for (uint32_t i = 0; i < pi->swapchainCount; ++i) pi->pResults[i] = ran ? r : VK_SUCCESS;
+    return r;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue, uint32_t n, const VkBindSparseInfo* info, VkFence fence) {

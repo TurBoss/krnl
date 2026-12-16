@@ -17,12 +17,12 @@ namespace glint {
 namespace {
 
 // Zeroed render target; float and sRGB formats are stored as single-level pipe textures
-uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt) {
+uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt, uint32_t samples = 0) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     r.width = w, r.height = h;
-    if (fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_is_float(fmt) || fmt_is_int(fmt)) {
-        r.flags = abi::kGemFlagTexture, r.fmt = static_cast<uint32_t>(fmt), r.levels = r.depth = 1u;
+    if (samples || fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_is_float(fmt) || fmt_is_int(fmt)) {
+        r.flags = abi::kGemFlagTexture, r.fmt = static_cast<uint32_t>(fmt), r.levels = r.depth = 1u, r.pitch = samples;
         r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     } else {
         const bool z16 = fmt == abi::PipeFmt::kZ16Unorm;
@@ -145,6 +145,7 @@ struct Image {
     GLenum base;
     uint32_t rows; // storage height
     abi::PipeFmt fmt;
+    uint32_t samples;
 };
 GlTexRt* find_rt(GlContext& g, uint32_t tex, uint32_t level, uint32_t layer);
 bool att_image(GlContext& g, const GlAttach& a, Image& im) {
@@ -152,7 +153,7 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     if (a.type == GL_RENDERBUFFER) {
         const GlRbo* r = find_rbo(g, a.name);
         if (!r || !r->created || !r->handle || !r->width || !r->height) return false;
-        im = {r->width, r->height, r->handle, fmt_renderable(r->fmt) ? r->base : GL_NONE, r->rows, r->fmt};
+        im = {r->width, r->height, r->handle, fmt_renderable(r->fmt) ? r->base : GL_NONE, r->rows, r->fmt, r->samples};
         return true;
     }
     const GlTexture* t = find_tex(g, a.name);
@@ -170,12 +171,14 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
 
 GLenum fbo_status(GlContext& g, const GlFbo& f) {
     Image im[kAttCount];
-    uint32_t n = 0;
+    uint32_t n = 0, samples = 0;
+    bool mixed = false;
     for (uint32_t i = 0; i < kAttCount; ++i) {
         const GlAttach& a = f.att[i];
         if (a.type == GL_NONE) continue;
         ++n;
         if (!att_image(g, a, im[i])) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+        mixed |= n > 1u && im[i].samples != samples, samples = im[i].samples;
         const GLenum b = im[i].base;
         const bool ok = i < kAttDepth ? color_base(b)
                       : i == kAttDepth ? b == GL_DEPTH_COMPONENT || b == GL_DEPTH_STENCIL
@@ -194,6 +197,7 @@ GLenum fbo_status(GlContext& g, const GlFbo& f) {
             if (!has(b)) return GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER;
         if (!has(f.read_buf)) return GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER;
     }
+    if (mixed) return GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
     // Depth textures render through pipe copies; depth and stencil share one packed buffer (image)
     for (uint32_t i = kAttDepth; i < kAttCount; ++i)
         if (f.att[i].type == GL_TEXTURE && !g.glsl) return GL_FRAMEBUFFER_UNSUPPORTED;
@@ -336,7 +340,7 @@ void rt_resolve_all(GlContext& g) {
 
 // Renderbuffer storage with more rows, which the image moves to the bottom of.
 void rbo_grow(GlRbo& r, uint32_t rows) {
-    uint32_t hnd = gem_new(r.width, rows, r.fmt);
+    uint32_t hnd = gem_new(r.width, rows, r.fmt, r.samples);
     if (!hnd) return set_err(GL_OUT_OF_MEMORY);
     const int32_t w = static_cast<int32_t>(r.width), h = static_cast<int32_t>(r.rows), n = static_cast<int32_t>(rows);
     const int32_t d[4] = {0, n - h, w, n}, s[4] = {0, 0, w, h};
@@ -365,6 +369,7 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
         if (f.att[i].type != GL_NONE && att_image(g, f.att[i], im)) {
             v.width = v.width && v.width < im.w ? v.width : im.w;
             v.height = v.height > im.rows ? v.height : im.rows;
+            v.samples = im.samples;
         }
     for (const GlAttach& a : f.att)
         if (GlRbo* r = a.type == GL_RENDERBUFFER ? find_rbo(g, a.name) : nullptr; r && r->rows < v.height)
@@ -396,9 +401,9 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
     v.zs_24s8 = v.zs && zs_packed(g);
     v.target = v.color;
     if (draw && !v.target) {
-        if (f.dummy_color && (f.dummy_w != v.width || f.dummy_h != v.height)) gem_free(f.dummy_color);
-        if (!f.dummy_color && (f.dummy_color = gem_new(v.width, v.height, kColorFmt)))
-            f.dummy_w = v.width, f.dummy_h = v.height;
+        if (f.dummy_color && (f.dummy_samples != v.samples || f.dummy_w != v.width || f.dummy_h != v.height)) gem_free(f.dummy_color);
+        if (!f.dummy_color && (f.dummy_color = gem_new(v.width, v.height, kColorFmt, v.samples)))
+            f.dummy_w = v.width, f.dummy_h = v.height, f.dummy_samples = v.samples;
         v.target = f.dummy_color;
     }
 }
@@ -588,6 +593,13 @@ bool fb_read_ok() {
     if (!g.read_fbo || g.rfb.status == GL_FRAMEBUFFER_COMPLETE) return true;
     set_err(GL_INVALID_FRAMEBUFFER_OPERATION);
     return false;
+}
+
+// Reads other than glBlitFramebuffer need a single-sampled framebuffer (GL 3.0 sections 3.9.2, 4.3.2 and 4.3.3)
+bool fb_read_pixels_ok() {
+    if (!fb_read_ok()) return false;
+    if (read_samples(ctx())) return set_err(GL_INVALID_OPERATION), false;
+    return true;
 }
 
 // Rendering since the last copy reaches the texture before it is read or changed.
@@ -840,21 +852,28 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
     const GLenum base = rb_base(internalformat);
     if (base == GL_NONE) return set_err(GL_INVALID_ENUM);
     const GLsizei lim = static_cast<GLsizei>(max_tex_size());
-    if (width < 0 || height < 0 || width > lim || height > lim || samples != 0) return set_err(GL_INVALID_VALUE);
+    if (width < 0 || height < 0 || width > lim || height > lim || samples < 0 ||
+        static_cast<uint32_t>(samples) > max_samples(g))
+        return set_err(GL_INVALID_VALUE);
     if ((base == GL_STENCIL_INDEX || base == GL_DEPTH_STENCIL) && !zs_packed(g)) return set_err(GL_INVALID_ENUM);
     flush_tris();
     gem_free(r->handle);
-    r->ifmt = internalformat, r->base = base, r->width = r->height = r->rows = 0u;
+    r->ifmt = internalformat, r->base = base, r->samples = 0u, r->width = r->height = r->rows = 0u;
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
     if (w && h) {
         const bool zs = !color_base(base);
         r->fmt = !zs ? color_fmt(internalformat) : zs_packed(g) ? ds_fmt(internalformat) : abi::PipeFmt::kZ16Unorm;
-        r->handle = gem_new(w, h, r->fmt);
+        // The smallest supported count that is not below the requested one
+        for (uint32_t n = 2; samples && !r->samples; n *= 2u)
+            if ((g.pipe_caps.sample_counts & n) && n >= static_cast<uint32_t>(samples)) r->samples = n;
+        r->handle = gem_new(w, h, r->fmt, r->samples);
         if (!r->handle) return set_err(GL_OUT_OF_MEMORY);
         r->width = w, r->height = r->rows = h;
         // Defined initial contents: depth 1 (float depth 0), stencil 0, colour black (alpha 1 where the format has none)
         cs_reserve(16u);
-        if (r->fmt == abi::PipeFmt::kZ24UnormS8Uint) {
+        if (r->samples) {
+            glsl_init_samples(r->handle, zs);
+        } else if (r->fmt == abi::PipeFmt::kZ24UnormS8Uint) {
             cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClearDepthStencil, 4u));
             cs_push(r->handle);
             cs_push(0x00ffffffu);
@@ -898,7 +917,7 @@ void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params) {
     case GL_RENDERBUFFER_ALPHA_SIZE: *params = bits[3]; break;
     case GL_RENDERBUFFER_DEPTH_SIZE: *params = depth ? ds_depth_bits(r->fmt) : 0; break;
     case GL_RENDERBUFFER_STENCIL_SIZE: *params = stencil ? 8 : 0; break;
-    case GL_RENDERBUFFER_SAMPLES: *params = 0; break;
+    case GL_RENDERBUFFER_SAMPLES: *params = static_cast<GLint>(r->samples); break;
     default: set_err(GL_INVALID_ENUM); break;
     }
 }
@@ -933,6 +952,12 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     if (!g.glsl) {
         if (mask) set_err(GL_INVALID_OPERATION);
         return;
+    }
+    // Multisampled images copy and resolve unscaled, between equal sample counts (GL 3.0 section 4.3.3)
+    if (const uint32_t ds = draw_samples(g), ss = read_samples(g); ds || ss) {
+        auto len = [](GLint a, GLint b) { return a < b ? int64_t{b} - a : int64_t{a} - b; };
+        if ((ds && ss && ds != ss) || len(sx0, sx1) != len(dx0, dx1) || len(sy0, sy1) != len(dy0, dy1))
+            return set_err(GL_INVALID_OPERATION);
     }
     flush_tris();
     // GL window coordinates to top-down surface rows; huge rectangles are clipped to stay in 32 bits
@@ -1053,7 +1078,8 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
         return set_err(GL_INVALID_OPERATION);
     const uint32_t slices = stored ? d : tex_slices(t, t.depth, static_cast<uint32_t>(level));
     const void* p = pixels;
-    const GLsizei sw = static_cast<GLsizei>(w), sh = static_cast<GLsizei>(h), sd = static_cast<GLsizei>(slices);
+    const GLsizei sw = static_cast<GLsizei>(w), sh = static_cast<GLsizei>(h);
+    const GLsizei sd = tex_stacked(t) || slices > 1u ? static_cast<GLsizei>(slices) : 0; // 0: no image pack state
     if (!px_buffer_ptr(true, format, type, sw, sh, sd, p)) return;
     if (!(pixels = const_cast<void*>(p))) return;
     struct Written { ~Written() { px_buffer_written(); } } written;
@@ -1061,7 +1087,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     const size_t row_px = g.pack_row_len ? g.pack_row_len : w;
     const size_t align = g.pack_align ? g.pack_align : 1u;
     const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-    const bool is3d = tex_stacked(t); // images of 3D and 2D array textures follow each other at GL_PACK_IMAGE_HEIGHT rows
+    const bool is3d = sd > 0; // images of 3D and array textures follow each other at GL_PACK_IMAGE_HEIGHT rows
     const size_t img_rows = is3d && g.pack_img_height ? g.pack_img_height : h, skip = is3d ? g.pack_skip_imgs : 0u;
     for (uint32_t z = 0; z < slices; ++z)
         read_tex_slice(g, t, static_cast<uint32_t>(level), face < kCubeFaces && !stored ? face : z, w, h, format, type,

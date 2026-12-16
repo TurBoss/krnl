@@ -914,8 +914,9 @@ uint64_t glint::image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum f
     const uint64_t row_len = pack ? g.pack_row_len : g.unpack_row_len;
     const uint64_t skip_px = pack ? g.pack_skip_px : g.unpack_skip_px, skip_rows = pack ? g.pack_skip_rows : g.unpack_skip_rows;
     const uint64_t row_px = row_len ? row_len : static_cast<uint64_t>(w);
-    const uint64_t img_rows = is3d && !pack && g.unpack_img_height ? g.unpack_img_height : static_cast<uint64_t>(h);
-    const uint64_t imgs = is3d ? (pack ? 0u : g.unpack_skip_imgs) + static_cast<uint64_t>(d) - 1u : 0u;
+    const uint64_t ih = pack ? g.pack_img_height : g.unpack_img_height;
+    const uint64_t img_rows = is3d && ih ? ih : static_cast<uint64_t>(h);
+    const uint64_t imgs = is3d ? (pack ? g.pack_skip_imgs : g.unpack_skip_imgs) + static_cast<uint64_t>(d) - 1u : 0u;
     uint64_t stride, last;
     // Alignments are powers of two (glPixelStore), so masks replace 64-bit divisions
     if (type == GL_BITMAP) {

@@ -159,6 +159,7 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
     case T::k1DArray: type = 0x10000; break;
     case T::k2DArray: type = 0x14000; break;
     case T::kCubeArray: type = 0x20000, depth_field /= 6; break;
+    case T::kBuffer: break; // not offered: pipe_caps reports no buffer textures
     }
     w[1] = lo(va);
     w[2] = 0x00001000 | 0x40000000 | (t.target == T::kRect ? 0u : 0x80000000u) | hi(va) | type |

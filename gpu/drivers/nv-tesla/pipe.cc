@@ -19,6 +19,7 @@ using abi::PipeFmt;
 
 namespace {
 constexpr uint32_t kHwUnits = 16; // TEX_LIMITS 0x54: 16 samplers per stage
+constexpr uint32_t kTexelBufferMax = 1u << 27; // Mesa nv50_screen max_texel_buffer_elements (TIC 4 WIDTH: 30 bits)
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
 constexpr uint32_t kHwStage[P::kStages] = {kStageVp, kStageFp};
 constexpr uint32_t kHwProg[P::kStages] = {kProgVp, kProgFp};
@@ -119,6 +120,8 @@ Prog* prog_create(Device& d, const S::Module& m, uint32_t targets = 1) {
     return pr;
 }
 
+constexpr uint32_t kLinkageFlags = abi::kPipeRsTwoSide | abi::kPipeRsProgPointSize | abi::kPipeRsPointSprite;
+
 // Interpolant slots the linkage needs: HPOS, clip distances, back colours, FP input components and the point size.
 bool linkage_fits(const Prog& vp, const Prog& fp, bool two_side) {
     uint32_t n = 4 + (vp.p.clip_mask ? 8 : 0) + (vp.p.point_size ? 1 : 0);
@@ -129,7 +132,7 @@ bool linkage_fits(const Prog& vp, const Prog& fp, bool two_side) {
         colors = colors && in.ir_index < fp.io.size() && fp.io[in.ir_index].sem == S::Sem::kColor;
         n += colors ? 2 * k : k;
     }
-    return n <= 64;
+    return n <= kLinkSlots;
 }
 
 Prog* null_fs(Device& d) {
@@ -274,6 +277,11 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const bool depth = fi.kind == P::kDepth;
     if (!tex_fmt(t.fmt).size || fi.compressed || (tb.samp.compare != abi::kPipeNone && !depth)) return false;
+    if (t.target == abi::PipeTexTarget::kBuffer) { // ONE_D_BUFFER TIC in place (Mesa nv50_create_texture_view)
+        level = 0, levels = 1, copy = false;
+        return !depth && t.width && t.width <= kTexelBufferMax && in_fb(d, t.mem.vram, t.mem.size) &&
+               uint64_t{t.width} * fi.bytes <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 15);
+    }
     const bool d1 = t.target == abi::PipeTexTarget::k1D, d3 = t.target == abi::PipeTexTarget::k3D;
     const bool cube = t.target == abi::PipeTexTarget::kCube;
     if (!d1 && !d3 && !cube && t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect)
@@ -321,7 +329,6 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     const Prog* fp = fp_for(d, st);
     if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment || !dr.count) return false;
     if (!targets_ok(d, st) || (!valid_targets(st) && !st.zs.valid()) || !common_blend(st)) return false;
-    if (dr.prim == abi::PipePrim::kPoints && (st.rs.flags & abi::kPipeRsPointSprite)) return false;
     // Per-vertex edge flags need the EDGEFLAG method between pushed vertices (nv50_push.c); not implemented
     if (st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
                        dr.prim == abi::PipePrim::kPolygon))
@@ -513,7 +520,7 @@ void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
 }
 constexpr uint32_t kViewportWords = 7 + 3 + 4;
 
-// nv50_rasterizer_state_create; point sprites stay in software (draw_ok).
+// nv50_rasterizer_state_create
 void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     const uint32_t f = rs.flags;
     pb.mthd(k3d, mShadeModel, (f & abi::kPipeRsFlatShade) ? 0x1d00 : 0x1d01); // GL_FLAT / GL_SMOOTH
@@ -526,7 +533,9 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     pb.mthd(k3d, mLineStipple, (f & abi::kPipeRsLineStipple) ? 1 : 0);
     pb.mthd(k3d, mLineStippleData, uint32_t{rs.line_pattern} << 8 | (rs.line_factor - 1u));
     pb.mthd(k3d, mPointSize, fu(rs.point_size));
-    pb.mthd(k3d, mPointSprite, 0);
+    // Sprite coordinates from the upper left; the FP flips t for kPipeRsPointSpriteLowerLeft (aux_words)
+    pb.mthd(k3d, mPointSprite, (f & abi::kPipeRsPointSprite) ? 1 : 0);
+    pb.mthd(k3d, mPointSpriteCtrl, 0x10);
     pb.mthd(k3d, mPointSmooth, 0);
     auto poly = [](abi::PipePolyMode m) {
         return m == abi::PipePolyMode::kPoint ? 0x1b00u : m == abi::PipePolyMode::kLine ? 0x1b01u : 0x1b02u;
@@ -552,7 +561,7 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     pb.mthd(k3d, mPixelCenterInteger, 0);
     pb.mthd(k3d, mClipDistanceEnable, rs.clip_mask & vp_clip);
 }
-constexpr uint32_t kRasterWords = 2 * 11 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
+constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
 
 // One blend state (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
 // per-target colour masks (COLOR_MASK_COMMON 0, Mesa nv50_blend_state_create). 0x135c, Mesa's BLEND_ENABLE_COMMON,
@@ -682,6 +691,16 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
 // ---- textures: pitch TICs (Mesa nv50_create_texture_view linear branch) and the shared TSC layout ----
 
 void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w) {
+    if (t.target == abi::PipeTexTarget::kBuffer) {
+        const uint64_t va = va_of(d, t.mem.vram);
+        w[0] = nv::g80::tic_format(t);
+        w[1] = lo(va);
+        // 0x1000 | BORDER_SOURCE_COLOR | LAYOUT_PITCH | ONE_D_BUFFER, unnormalized; TIC 4 holds the texel count
+        w[2] = 0x40059000u | hi(va) | nv::g80::tic2_srgb(t.fmt);
+        w[3] = 0, w[4] = t.width;
+        w[5] = w[6] = w[7] = 0;
+        return;
+    }
     const uint64_t va = va_of(d, t.mem.vram + tex_off(t, level));
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
     w[0] = nv::g80::tic_format(t);
@@ -958,10 +977,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
         if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1] ||
-            ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsTwoSide)) {
+            ((l.rs.flags ^ st.rs.flags) & kLinkageFlags) || l.rs.clip_mask != st.rs.clip_mask) {
             emit_program(pb, *progs[0]);
             emit_program(pb, *progs[1]);
-            emit_linkage(pb, *progs[0], *progs[1], st.rs.flags & abi::kPipeRsTwoSide);
+            emit_linkage(pb, *progs[0], *progs[1], st.rs.flags & kLinkageFlags, st.rs.clip_mask);
         }
     }
     a.pipe_state = true;
@@ -1178,8 +1197,37 @@ bool copy_active(const Device& d, uint64_t vram, uint64_t bytes) {
     return false;
 }
 
-// Bytes nothing on the GPU still accesses go through BAR1; others follow the queued work through SIFC R8 into
-// a pitch view, 32 KiB per transfer (Mesa nv50_sifc_linear_u8).
+constexpr uint32_t kM2mfLines = 2047;
+constexpr uint32_t m2mf_words(uint32_t lines) { return 8 + 11 * ((lines + kM2mfLines - 1) / kM2mfLines); }
+void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spitch, uint32_t line_bytes, uint32_t lines);
+
+// Writes the GPU may still access go through the DMA staging and M2MF from this size instead of SIFC data; idle
+// ranges take CPU stores into BAR1 below kBar1Max, which need no copy, fence or ordering against 3D
+constexpr uint32_t kStageMin = 4096, kBar1Max = 64u << 10;
+
+// Byte runs of the staging slots copied by M2MF behind the queued work (one line each, at most 128 KiB as Mesa
+// nv50_m2mf_copy_linear); 3D waits for them as for blits (order_after_2d).
+bool staged_write(Device& d, uint64_t vram, const uint8_t* src, uint32_t bytes) {
+    const uint32_t slot = d.stage.bytes / Staging::kSlots, run = slot < 0x20000 ? slot : 0x20000;
+    for (uint32_t done = 0; done < bytes;) {
+        const uint32_t n = bytes - done < run ? bytes - done : run;
+        uint32_t off;
+        if (!stage_slot(d, off)) return false;
+        __builtin_memcpy(stage_cpu(d, off), src + done, n);
+        {
+            Pb pb(d, m2mf_words(1));
+            if (!pb.ok()) return false;
+            m2mf_rect(pb, kVmBase + vram + done, n, kVmSysBase + off, n, n, 1);
+        }
+        if (!stage_used(d)) return false;
+        done += n;
+    }
+    return true;
+}
+
+// Writes of bytes nothing on the GPU still accesses go through BAR1 up to kBar1Max, others through the DMA
+// staging; without staging or below kStageMin they follow the queued work through SIFC R8 into a pitch view,
+// 32 KiB per transfer (Mesa nv50_sifc_linear_u8).
 bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
@@ -1188,7 +1236,12 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     const uint64_t vram = d.scanout_vram + dst;
     const auto* src = static_cast<const uint8_t*>(data);
     busy_prune(d);
-    if (d.cpu_visible(vram, bytes) && !copy_active(d, vram, bytes) && !busy_hit(d, vram, bytes, false)) {
+    Staging::Stats& stats = d.stage.stats;
+    ++stats.writes;
+    const bool idle = d.cpu_visible(vram, bytes) && !copy_active(d, vram, bytes) && !busy_hit(d, vram, bytes, false);
+    const bool staged = bytes >= kStageMin && (!idle || bytes >= kBar1Max) && stage_map(d);
+    if (!staged && idle) {
+        ++stats.bar1;
         csurf_dirty(d, vram, bytes);
         volatile uint8_t* p = d.bar1 + vram;
         uint32_t i = 0;
@@ -1210,6 +1263,14 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
         if (!pb.ok()) return false;
         pb.mthd(k3d, mSerialize, 0); // draws reading the old bytes finish first
         c.busy3d = false;
+    }
+    if (staged) {
+        if (!staged_write(d, vram, src, bytes)) return false;
+        ++stats.staged, stats.staged_bytes += bytes;
+        busy_add(d, vram, bytes, true);
+        c.mem_dirty = true;
+        c.busy2d = true; // draws after the M2MF copies
+        return true;
     }
     constexpr uint32_t kChunk = 0x8000, kFmtR8 = 0xf3;
     for (uint32_t done = 0; done < bytes;) {
@@ -1288,8 +1349,6 @@ bool stage_reserve(Device& d, PipeCtx& c, uint64_t bytes) {
 }
 
 // Linear byte rectangle copy on M2MF (Mesa nv50_m2mf_transfer_rect, linear in and out), 2047 lines per pass.
-constexpr uint32_t kM2mfLines = 2047;
-constexpr uint32_t m2mf_words(uint32_t lines) { return 8 + 11 * ((lines + kM2mfLines - 1) / kM2mfLines); }
 void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spitch, uint32_t line_bytes, uint32_t lines) {
     pb.mthd(kM2mf, 0x0200, 1);       // LINEAR_IN
     pb.mthd(kM2mf, 0x0314, spitch);  // PITCH_IN
@@ -1419,11 +1478,12 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
-    c.max_varyings = 15, c.max_cbuf_vec4s = kCbBytes / 16; // 64 interpolant slots less HPOS
+    c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbBytes / 16;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
     c.point_size_gran = c.line_width_gran = fu(0.1f);
     c.samples_bits = 32; // per report; intervals sum in 64 bits
+    c.max_texel_buffer = kTexelBufferMax;
 }
 
 // ---- occlusion queries (Mesa nv50_query_hw.c) ----
@@ -1588,10 +1648,30 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const Surf2d dst{kVmColorBase + d.scanout_vram + t.mem.vram + native_offset(t.width, t.height, t.depth, bpp, level, layer),
                      0, lw, lh, true, fmt};
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
+    const auto* src = static_cast<const uint8_t*>(data);
+    // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
+    if (stage_map(d) && pitch <= d.stage.bytes / Staging::kSlots) {
+        batch_flush(d);
+        const uint32_t per = d.stage.bytes / Staging::kSlots / pitch;
+        for (uint32_t done = 0; done < h;) {
+            const uint32_t n = h - done < per ? h - done : per;
+            uint32_t off;
+            if (!stage_slot(d, off)) return false;
+            for (uint32_t r = 0; r < n; ++r) __builtin_memcpy(stage_cpu(d, off + r * pitch), src + uint64_t{done + r} * row, row);
+            {
+                Pb pb(d, kCopyWords);
+                if (!pb.ok()) return false;
+                copy_rect(pb, dst, {kVmSysBase + off, pitch, w, n, false, fmt}, x, y + done, 0, 0, w, n);
+            }
+            if (!stage_used(d)) return false;
+            done += n;
+        }
+        ++d.stage.stats.tex;
+        return true;
+    }
     const uint32_t per = static_cast<uint32_t>(a.vtx.seg_bytes()) / pitch;
     if (!per) return false;
     batch_flush(d);
-    const auto* src = static_cast<const uint8_t*>(data);
     for (uint32_t done = 0; done < h;) {
         const uint32_t n = h - done < per ? h - done : per;
         uint64_t stage;

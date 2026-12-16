@@ -1614,6 +1614,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.max_point_size = c.max_line_width = fm::bits(kMaxWide);
     c.point_size_gran = c.line_width_gran = fm::bits(0.125f); // continuous coverage; a conservative step
     c.sample_counts = 1 | 2 | 4 | 8 | 16;
+    c.max_texel_buffer = 1u << 27; // byte offsets of 16-byte texels stay below 2^31
 }
 
 pipe::Shader* sw_shader_create(const shader::Module& ir) {

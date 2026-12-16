@@ -57,23 +57,22 @@ struct ProgObj {
     sl::Program prg;
     Vec<char> log;
     uint32_t vs_id = 0, fs_id = 0;
-    Vec<uint32_t> cb;    // uniform storage, 4 words per vec4 slot
+    Vec<uint32_t> cb[2]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
     Vec<BuiltinRef> builtins;
-    uint32_t cb_gen = 1, cb_h = 0, cb_h_bytes = 0;
-    uint8_t cb_stages = 0;
+    uint32_t cb_gen[2] = {1, 1}, cb_h[2] = {}, cb_h_bytes[2] = {};
     Vec<FsVariant> fs_variants;
     uint32_t vs_clip_id[2] = {}; // vertex stage clipping gl_Position against user planes, raw and colour clamped
     uint32_t vs_raw_id = 0; // vertex stage without the colour clamp of vs_id, created on demand
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
-    const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at constant slot arb_base[stage]
+    const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at slot arb_base[stage] of their buffer
     uint32_t arb_base[2] = {};
     Vec<gpu::shader::arb::State> arb_extra; // state the colour-material lowering reads, from slot arb_extra_base
     uint32_t arb_extra_base = 0;
     gpu::shader::interp::Program* vs_cpu = nullptr; // vertex stage on the CPU (raster position)
     bool own_vs = false, own_fs = false;             // GLSL: shaders of the stage attached at link
     const ProgObj* mix_src = nullptr;                // GLSL program whose missing stage an ARB program fills
-    uint32_t mix_gen = 0;                            // mix_src constants copied as of this cb_gen
+    uint32_t mix_gen[2] = {};                        // mix_src constants copied as of its cb_gen per stage
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -201,8 +200,9 @@ struct GlslState {
     GLenum imm_mode = 0;
     // Begin/End primitives of one state and type joined into one draw
     struct {
-        Vec<float> v;
+        Vec<float> v, packed; // float4 per location, packed: the varying components sent
         Vec<uint32_t> idx; // triangles of quads and polygons
+        Vec<uint16_t> idx16;
         const ProgObj* prog = nullptr;
         uint32_t n = 0, nlocs = 0;
         uint8_t locs[kMaxAttribs];
@@ -210,8 +210,8 @@ struct GlslState {
         bool native = false;
     } joined;
     Vec<uint32_t> cache[kKeyCount];
-    const ProgObj* cb_owner = nullptr;
-    uint32_t cb_owner_gen = 0;
+    const ProgObj* cb_owner[2] = {}; // program whose constants are bound per stage
+    uint32_t cb_owner_gen[2] = {};
     sl::Options opt;
     ProgObj* pix[5] = {}; // window-space image programs, by kPixFs index
     uint32_t absent[kTgtCount][4] = {}; // 1x1 textures read for incomplete ones: colour, depth, signed, unsigned
@@ -238,15 +238,16 @@ uint32_t payload_room(uint64_t want) {
 
 void push_words(const uint32_t* w, uint32_t n) {
     cs_reserve(n * 4u);
-    for (uint32_t i = 0; i < n; ++i) cs_push(w[i]);
+    GlContext& g = ctx();
+    uint8_t* d = cs_buf() + g.cs_pos;
+    for (uint32_t i = 0; i < n; ++i) abi::wr_le32(d + i * 4u, w[i]);
+    g.cs_pos += n * 4u;
 }
 
 // Emits w unless it equals the last command sent under key.
 void emit(uint32_t key, const uint32_t* w, uint32_t n) {
     Vec<uint32_t>& c = S()->cache[key];
-    bool same = c.size() == n;
-    for (uint32_t i = 0; same && i < n; ++i) same = c[i] == w[i];
-    if (same) return;
+    if (c.size() == n && !__builtin_memcmp(c.data(), w, n * 4u)) return;
     if (ctx().imm_pending) glsl_imm_flush(); // drawn with the previous state
     c.clear();
     if (!c.append(w, n)) c.clear();
@@ -274,13 +275,62 @@ void push_data(GpuCmdOp op, const uint32_t* args, uint32_t nargs, const void* da
     __builtin_memcpy(push_payload(op, args, nargs, nbytes), data, nbytes);
 }
 
+// Largest payload of one command (16-bit word count, up to 8 argument words); uploads above one command stream's
+// payload go out in bulk
+constexpr uint32_t kMaxCmdPayload = (0xffffu - 9u) * 4u, kCsPayload = (static_cast<uint32_t>(kGlCsBytes) - 64u) & ~15u;
+
+// Payload commands of an upload larger than the command stream, collected in the upload SHM and sent in one
+// round trip per abi::kDrmShmBulkBytes; push returns nullptr when the caller must use push_payload instead.
+class Bulk {
+public:
+    explicit Bulk(uint64_t payload) : left_(payload) {}
+    Bulk(const Bulk&) = delete;
+    Bulk& operator=(const Bulk&) = delete;
+    ~Bulk() { flush(); }
+    // Upload SHM space for what is left, with headers, within the cap
+    bool ready() {
+        if (cs_) return true;
+        const uint64_t want = left_ + (left_ / kMaxCmdPayload + 1u) * 64u;
+        constexpr uint64_t kCap = abi::kDrmShmBulkBytes - sizeof(abi::DrmReq);
+        cs_ = upload_cs(static_cast<size_t>(want < kCap ? want : kCap), avail_);
+        return cs_ != nullptr;
+    }
+    uint8_t* push(GpuCmdOp op, const uint32_t* args, uint32_t nargs, uint32_t nbytes) {
+        const uint32_t pad = (nbytes + 3u) & ~3u, words = 1u + nargs + pad / 4u;
+        if (nbytes > kMaxCmdPayload) return nullptr;
+        if (cs_ && pos_ + words * 4u > avail_) flush();
+        if (!ready() || words * 4u > avail_) return nullptr;
+        uint8_t* p = cs_ + pos_;
+        abi::wr_le32(p, abi::gpu_cmd_hdr(op, static_cast<uint16_t>(words)));
+        for (uint32_t i = 0; i < nargs; ++i) abi::wr_le32(p + 4u + i * 4u, args[i]);
+        uint8_t* d = p + 4u + nargs * 4u;
+        for (uint32_t i = nbytes; i < pad; ++i) d[i] = 0;
+        pos_ += words * 4u;
+        left_ -= nbytes < left_ ? nbytes : left_;
+        return d;
+    }
+    void flush() {
+        if (cs_ && pos_) (void)upload_submit(pos_);
+        cs_ = nullptr, pos_ = 0;
+    }
+
+private:
+    uint8_t* cs_ = nullptr;
+    size_t pos_ = 0, avail_ = 0;
+    uint64_t left_;
+};
+
 void buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
     const auto* p = static_cast<const uint8_t*>(data);
-    const uint32_t room = payload_room(n);
+    Bulk bk(n);
+    const bool bulk = n > kCsPayload && bk.ready();
+    const uint32_t room = bulk ? kMaxCmdPayload : payload_room(n);
     for (uint32_t o = 0; o < n;) {
         const uint32_t len = n - o < room ? n - o : room;
         const uint32_t a[3] = {handle, off + o, len};
-        push_data(GpuCmdOp::kBufWrite, a, 3, p + o, len);
+        uint8_t* d = bulk ? bk.push(GpuCmdOp::kBufWrite, a, 3, len) : push_payload(GpuCmdOp::kBufWrite, a, 3, len);
+        if (!d) return set_err(GL_OUT_OF_MEMORY);
+        __builtin_memcpy(d, p + o, len);
         o += len;
     }
 }
@@ -398,9 +448,11 @@ void release_link(ProgObj& p) {
     p.fs_variants.clear();
     gpu::shader::interp::destroy(p.vs_cpu);
     p.vs_cpu = nullptr;
-    gem_close(p.cb_h);
-    p.cb_h = p.cb_h_bytes = 0;
-    if (S()->cb_owner == &p) S()->cb_owner = nullptr;
+    for (uint32_t s = 0; s < 2; ++s) {
+        gem_close(p.cb_h[s]);
+        p.cb_h[s] = p.cb_h_bytes[s] = 0;
+        if (S()->cb_owner[s] == &p) S()->cb_owner[s] = nullptr;
+    }
 }
 
 void free_program(GLuint name) {
@@ -747,7 +799,7 @@ void arb_state_value(const gpu::shader::arb::State& st, float* out) {
 }
 
 // Parameter slots of the ARB programs of p: constants, program.env / program.local and state
-bool update_arb_params(ProgObj& p) {
+void update_arb_params(ProgObj& p) {
     namespace A = gpu::shader::arb;
     const ArbState* as = ctx().arb;
     bool changed = false;
@@ -765,44 +817,53 @@ bool update_arb_params(ProgObj& p) {
             else if (q.kind == A::ParamKind::kEnv) src = at < as->env[s].size() ? as->env[s].data() + at : v;
             else if (q.kind == A::ParamKind::kLocal) src = at < ap->local.size() ? ap->local.data() + at : v;
             else arb_state_value(q.state, v);
-            uint32_t* w = p.cb.data() + size_t{p.arb_base[s] + k} * 4u;
+            uint32_t* w = p.cb[s].data() + size_t{p.arb_base[s] + k} * 4u;
             for (uint32_t c = 0; c < 4; ++c) {
                 const uint32_t nv = fbits(src[c]);
                 changed |= w[c] != nv;
                 w[c] = nv;
             }
         }
+        if (changed) ++p.cb_gen[s], changed = false;
     }
+    // Colour-material state of the vertex program, after its parameters in the vertex stage buffer
     for (uint32_t k = 0; k < p.arb_extra.size(); ++k) {
         arb_state_value(p.arb_extra[k], v);
-        uint32_t* w = p.cb.data() + size_t{p.arb_extra_base + k} * 4u;
+        uint32_t* w = p.cb[0].data() + size_t{p.arb_extra_base + k} * 4u;
         for (uint32_t c = 0; c < 4; ++c) {
             const uint32_t nv = fbits(v[c]);
             changed |= w[c] != nv;
             w[c] = nv;
         }
     }
-    return changed;
+    if (changed) ++p.cb_gen[0];
+}
+
+// Word i of uniform u in every stage buffer holding it
+void store_uniform(ProgObj& p, const sl::Uniform& u, uint32_t i, uint32_t w) {
+    for (uint32_t s = 0; s < 2; ++s) {
+        if (u.offset[s] == sl::kNoSlot) continue;
+        uint32_t& d = p.cb[s][u.offset[s] + i];
+        if (d != w) d = w, ++p.cb_gen[s];
+    }
+}
+
+uint32_t load_uniform(const ProgObj& p, const sl::Uniform& u, uint32_t i) {
+    const uint32_t s = u.offset[0] != sl::kNoSlot ? 0u : 1u;
+    return u.offset[s] == sl::kNoSlot ? 0u : p.cb[s][u.offset[s] + i];
 }
 
 void update_builtins(ProgObj& p) {
-    bool changed = (p.arb[0] || p.arb[1]) && update_arb_params(p);
+    if (p.arb[0] || p.arb[1]) update_arb_params(p);
     float v[16];
     for (const BuiltinRef& b : p.builtins) {
         const sl::Uniform& u = p.prg.uniforms[b.uniform];
-        if (u.offset == sl::kNoSlot) continue;
         for (uint32_t e = 0; e < u.array; ++e) {
             const uint32_t cols = builtin_value(b.kind, b.index + e, v);
             for (uint32_t c = 0; c < cols && c < u.cols; ++c)
-                for (uint32_t r = 0; r < u.rows; ++r) {
-                    uint32_t& w = p.cb[(u.offset + e * u.cols + c) * 4u + r];
-                    const uint32_t nv = fbits(v[c * 4u + r]);
-                    changed |= w != nv;
-                    w = nv;
-                }
+                for (uint32_t r = 0; r < u.rows; ++r) store_uniform(p, u, (e * u.cols + c) * 4u + r, fbits(v[c * 4u + r]));
         }
     }
-    if (changed) ++p.cb_gen;
 }
 
 // --- Shader transport ---------------------------------------------------------------------------
@@ -918,19 +979,18 @@ uint32_t vs_variant_id(ProgObj& p) {
     // Integer capable devices have the constants to spare; before GLSL 1.30 this clipping is undefined
     if (g.clip_plane_mask && p.own_vs && S()->opt.max_version >= 130 &&
         !(p.prg.flags & (sl::kPrgClipVertex | sl::kPrgClipDistance))) {
-        // After the program's uniforms and the alpha test reference
-        const uint32_t slot = static_cast<uint32_t>(p.prg.defaults.size() / 4u) + 1u;
+        const uint32_t slot = static_cast<uint32_t>(p.prg.defaults[0].size() / 4u); // after the stage's uniforms
         uint32_t& id = p.vs_clip_id[clamp];
         gpu::shader::Module m;
         if (!id) id = copy_module(p.prg.vs, m) && lower_position_clip(m, slot) ? create_vertex_shader(m, clamp) : p.vs_id;
         if (id != p.vs_id) {
             const size_t words = (slot + kMaxClipPlanes) * 4u;
-            if (p.cb.size() < words && !p.cb.resize(words)) return p.vs_id;
-            p.cb_stages |= 1u;
+            Vec<uint32_t>& cb = p.cb[0];
+            if (cb.size() < words && !cb.resize(words)) return p.vs_id;
             for (uint32_t i = 0; i < kMaxClipPlanes * 4u; ++i) {
-                uint32_t& w = p.cb[slot * 4u + i];
+                uint32_t& w = cb[slot * 4u + i];
                 const uint32_t v = fbits(g.clip_planes[i / 4u][i % 4u]);
-                if (w != v) w = v, ++p.cb_gen;
+                if (w != v) w = v, ++p.cb_gen[0];
             }
             return id;
         }
@@ -941,15 +1001,16 @@ uint32_t vs_variant_id(ProgObj& p) {
 }
 
 // Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on
-// colour output 0 against c[0][slot].x, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
+// colour output 0 against word ref of constant buffer 0, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
 // that is tested and stored before every return and at the end. False when the program writes no testable colour.
-bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t slot, bool clamp) {
+bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp) {
     namespace S = gpu::shader;
     uint32_t o = 0;
     while (o < out.outputs.size() && !(out.outputs[o].sem == S::Sem::kColor && out.outputs[o].index == 0)) ++o;
     if (o == out.outputs.size()) return false;
     for (const S::Inst& in : out.code)
         if (in.dst.file == S::File::kOutput && in.dst.index == o && in.dst.rel != S::kNoRel) return false;
+    const uint32_t slot = ref / 4u;
     out.cbuf(0, slot + 1);
     const uint32_t col = out.temp(), cmp = out.temp();
     // Fragments are discarded when the test fails: NEVER always, else the negated comparison
@@ -961,7 +1022,7 @@ bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t slot, bool
         } else {
             // With fragment clamping the test sees the clamped colour (GL 3.0 section 3.8)
             out.emit(S::Op::kMov, S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3))).dst.sat = clamp;
-            out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::csrc(0, slot, S::swz_rep(0)));
+            out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::csrc(0, slot, S::swz_rep(static_cast<uint8_t>(ref % 4u))));
             out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
         }
         out.emit(S::Op::kMov, S::odst(o, out.outputs[o].mask), S::rsrc(col));
@@ -1112,30 +1173,33 @@ void link_program(ProgObj& p) {
     p.prg = static_cast<sl::Program&&>(np);
     p.log.clear();
     p.log.append(p.prg.log.data(), p.prg.log.size());
-    p.cb.clear();
-    p.cb.append(p.prg.defaults.data(), p.prg.defaults.size());
+    bool cb_ok = true;
+    for (uint32_t s = 0; s < 2; ++s) {
+        p.cb[s].clear();
+        p.cb[s].append(p.prg.defaults[s].data(), p.prg.defaults[s].size());
+        cb_ok &= !p.cb[s].failed();
+    }
     p.units.clear();
     p.units.resize(p.prg.samplers.size());
     p.builtins.clear();
-    p.cb_stages = 0;
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
-        if (u.offset != sl::kNoSlot) p.cb_stages |= u.stages;
-        if (p.prg.sampler_lod != sl::kNoSlot) p.cb_stages |= 3u;
         BuiltinRef b{i, 0, 0};
         if (u.builtin && parse_builtin(p.prg.str(u.name), b.kind, b.index)) p.builtins.push(b);
     }
     flush_tris();
     p.vs_id = create_vertex_shader(p.prg.vs, true);
     p.fs_id = create_pipe_shader(p.prg.fs);
-    if (!p.vs_id || !p.fs_id || p.cb.failed() || p.units.failed()) {
+    if (!p.vs_id || !p.fs_id || !cb_ok || p.units.failed()) {
         release_link(p);
         return set_log(p.log, "error: out of memory creating pipeline shaders");
     }
     p.linked = p.exec = p.user_fs = true;
     p.own_vs = nvs != 0, p.own_fs = nfs != 0;
-    ++p.cb_gen;
-    if (st->cur == &p) st->cb_owner = nullptr;
+    for (uint32_t s = 0; s < 2; ++s) {
+        ++p.cb_gen[s];
+        if (st->cur == &p) st->cb_owner[s] = nullptr;
+    }
 }
 
 // --- Uniform access -----------------------------------------------------------------------------
@@ -1203,9 +1267,8 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, GLenum 
             const uint32_t i = k * n + c;
             uint32_t w = is_float ? fbits(f[i]) : static_cast<uint32_t>(iv[i]);
             if (bl) w = (is_float ? f[i] != 0.0f : iv[i] != 0) ? 1u : 0u;
-            p->cb[(u->offset + elem + k) * 4u + c] = w;
+            store_uniform(*p, *u, (elem + k) * 4u + c, w);
         }
-    ++p->cb_gen;
 }
 
 void set_uniform_matrix(GLint loc, uint32_t cols, uint32_t rows, GLsizei count, GLboolean transpose, const GLfloat* v) {
@@ -1225,9 +1288,8 @@ void set_uniform_matrix(GLint loc, uint32_t cols, uint32_t rows, GLsizei count, 
         for (uint32_t c = 0; c < cols; ++c)
             for (uint32_t r = 0; r < rows; ++r) {
                 const float x = transpose ? v[k * cols * rows + r * cols + c] : v[k * cols * rows + c * rows + r];
-                p->cb[(u->offset + (elem + k) * cols + c) * 4u + r] = fbits(x);
+                store_uniform(*p, *u, ((elem + k) * cols + c) * 4u + r, fbits(x));
             }
-    ++p->cb_gen;
 }
 
 // --- Vertex data --------------------------------------------------------------------------------
@@ -1544,6 +1606,25 @@ void emit_targets() {
 
 void emit_depth_stencil(bool clear);
 
+// Multisample fragment operations (GL 2.1 section 4.1.3), off without GL_MULTISAMPLE or samples
+void emit_samples(bool raw) {
+    const GlContext& g = ctx();
+    const uint32_t n = draw_samples(g), all = (1u << n) - 1u;
+    const bool on = n && g.multisample_en && !raw;
+    uint32_t w[3], mask = ~0u;
+    if (on && misc_cap_on<GL_SAMPLE_COVERAGE>()) {
+        mask = (1u << static_cast<uint32_t>(g.sample_cov_val * static_cast<float>(n) + 0.5f)) - 1u;
+        if (g.sample_cov_inv) mask = ~mask & all;
+    }
+    // Integer colours have no alpha value to derive coverage from
+    const bool ints = fmt_is_int(g.dfb.fmts[0]);
+    hdr(w, GpuCmdOp::kPipeSetSamples, 3);
+    w[1] = mask;
+    w[2] = (on && !ints && g.sample_cov_en ? abi::kPipeMsAlphaToCoverage : 0u) |
+           (on && !ints && misc_cap_on<GL_SAMPLE_ALPHA_TO_ONE>() ? abi::kPipeMsAlphaToOne : 0u);
+    emit(key_of(GpuCmdOp::kPipeSetSamples), w, 3);
+}
+
 // raw: only the scissor and colour masks apply, as for glAccum(GL_RETURN) (GL 2.1 section 4.2.4)
 void emit_fragment_ops(bool raw = false) {
     GlContext& g = ctx();
@@ -1579,6 +1660,7 @@ void emit_fragment_ops(bool raw = false) {
         emit(rt ? kKeyBlend1 + rt - 1u : key_of(GpuCmdOp::kPipeSetBlend), w, 10);
     }
 
+    if (max_samples(g)) emit_samples(raw);
     hdr(w, GpuCmdOp::kPipeSetBlendColor, 5);
     for (int i = 0; i < 4; ++i) w[1 + i] = fbits(draw_float(g) ? g.blend_color[i] : sat(g.blend_color[i]));
     emit(key_of(GpuCmdOp::kPipeSetBlendColor), w, 5);
@@ -1641,6 +1723,7 @@ void emit_raster() {
            (misc_cap_on<GL_RASTERIZER_DISCARD>() || S()->cap_pass == CapPass::kRecord ? abi::kPipeRsDiscard : 0u) |
            (misc_cap_on<GL_LINE_STIPPLE>() ? abi::kPipeRsLineStipple : 0u) |
            (misc_cap_on<GL_LINE_SMOOTH>() ? abi::kPipeRsLineSmooth : 0u) |
+           (g.multisample_en ? abi::kPipeRsMultisample : 0u) |
            (misc_cap_on<GL_POLYGON_STIPPLE>() ? abi::kPipeRsPolyStipple : 0u) |
            // Back colours: two-sided lighting for fixed function, GL_VERTEX_PROGRAM_TWO_SIDE for programs
            ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on<GL_VERTEX_PROGRAM_TWO_SIDE>() : g.lighting_en && g.light_two_side)
@@ -1822,17 +1905,18 @@ void emit_textures(const ProgObj& p) {
 
 // LOD bias and range of every sampler for shaders applying texel offsets themselves
 void update_sampler_lod(ProgObj& p) {
-    if (p.prg.sampler_lod == sl::kNoSlot) return;
+    if (p.prg.sampler_lod[0] == sl::kNoSlot && p.prg.sampler_lod[1] == sl::kNoSlot) return;
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size(); ++i) {
         GlTexture* t = sampler_tex(g, p.units[i], p.prg.samplers[i].target);
         if (!t) continue;
         const GlSampling& sm = unit_sampling(g, p.units[i], *t);
         const float v[3] = {sampling_lod_bias(g, p.units[i], sm), sm.min_lod, sm.max_lod};
-        for (uint32_t c = 0; c < 3; ++c) {
-            uint32_t& w = p.cb[(p.prg.sampler_lod + i) * 4u + c];
-            if (w != fbits(v[c])) w = fbits(v[c]), ++p.cb_gen;
-        }
+        for (uint32_t s = 0; s < 2; ++s)
+            for (uint32_t c = 0; c < 3 && p.prg.sampler_lod[s] != sl::kNoSlot; ++c) {
+                uint32_t& w = p.cb[s][(p.prg.sampler_lod[s] + i) * 4u + c];
+                if (w != fbits(v[c])) w = fbits(v[c]), ++p.cb_gen[s];
+            }
     }
 }
 
@@ -1840,29 +1924,26 @@ void emit_constants(ProgObj& p) {
     GlslState* st = S();
     update_builtins(p);
     update_sampler_lod(p);
-    if (!p.cb_stages || (st->cb_owner == &p && st->cb_owner_gen == p.cb_gen)) return;
-    const uint32_t bytes = static_cast<uint32_t>(p.cb.size() * 4u);
     for (uint32_t s = 0; s < 2; ++s) {
-        if (!(p.cb_stages & (1u << s))) continue;
+        if (p.cb[s].empty() || (st->cb_owner[s] == &p && st->cb_owner_gen[s] == p.cb_gen[s])) continue;
+        const uint32_t bytes = static_cast<uint32_t>(p.cb[s].size() * 4u);
         if (bytes <= payload_room(bytes)) {
             const uint32_t a[3] = {s, 0, bytes};
-            push_data(GpuCmdOp::kPipeSetConstants, a, 3, p.cb.data(), bytes);
-            continue;
-        }
-        if (s == 0 || !(p.cb_stages & 1u)) {
-            if (p.cb_h_bytes < bytes) {
-                gem_close(p.cb_h);
-                p.cb_h = gem_buffer(bytes), p.cb_h_bytes = p.cb_h ? bytes : 0u;
+            push_data(GpuCmdOp::kPipeSetConstants, a, 3, p.cb[s].data(), bytes);
+        } else {
+            if (p.cb_h_bytes[s] < bytes) {
+                gem_close(p.cb_h[s]);
+                p.cb_h[s] = gem_buffer(bytes), p.cb_h_bytes[s] = p.cb_h[s] ? bytes : 0u;
             }
-            if (!p.cb_h) return;
-            buf_write(p.cb_h, 0, p.cb.data(), bytes);
+            if (!p.cb_h[s]) continue;
+            buf_write(p.cb_h[s], 0, p.cb[s].data(), bytes);
+            uint32_t w[7];
+            hdr(w, GpuCmdOp::kPipeBindConstBuffer, 6);
+            w[1] = s, w[2] = 0, w[3] = p.cb_h[s], w[4] = 0, w[5] = bytes;
+            push_words(w, 6);
         }
-        uint32_t w[7];
-        hdr(w, GpuCmdOp::kPipeBindConstBuffer, 6);
-        w[1] = s, w[2] = 0, w[3] = p.cb_h, w[4] = 0, w[5] = bytes;
-        push_words(w, 6);
+        st->cb_owner[s] = &p, st->cb_owner_gen[s] = p.cb_gen[s];
     }
-    st->cb_owner = &p, st->cb_owner_gen = p.cb_gen;
 }
 
 // Binds every active attribute location rebased so vertex lo is element 0; false if unusable.
@@ -1889,7 +1970,10 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             if (b.s.size < 1 || b.s.size > 4 || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return false;
             b.fmt = direct_fmt(b.s);
             b.direct = b.s.vbo && b.fmt != abi::PipeFmt::kNone && !(b.s.off & 3u) && !(b.s.stride & 3u);
-            if (!b.direct) stream_bytes += (((b.n + (b.s.divisor ? 0u : first)) * static_cast<uint32_t>(b.s.size) * 4u) + 15u) & ~15u;
+            // Streamed in the source format when the pipe fetches it, else converted to floats
+            const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type)
+                                                               : static_cast<uint32_t>(b.s.size) * 4u;
+            if (!b.direct) stream_bytes += ((b.n + (b.s.divisor ? 0u : first)) * elem + 15u) & ~15u;
         }
     if ((stream_bytes || extra) && !stream_reserve(stream_bytes + extra)) return false;
     uint32_t w[2 + 4 * kMaxAttribs];
@@ -1910,6 +1994,18 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
         if (b.direct) {
             handle = mirror(b.s.vbo), off = b.s.off + (b.lo - pad) * b.s.stride, stride = b.s.stride;
             if (!handle) return false;
+        } else if (fmt != abi::PipeFmt::kNone) {
+            const uint32_t elem = static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type);
+            glsl_buffer_sync(b.s.vbo);
+            const uint8_t* src = b.s.cpu + size_t{b.lo} * b.s.stride;
+            if (b.s.stride != elem || pad) {
+                if (!st->scratch.resize(size_t{b.n + pad} * elem)) return false;
+                __builtin_memset(st->scratch.data(), 0, size_t{pad} * elem);
+                for (uint32_t vi = 0; vi < b.n; ++vi)
+                    __builtin_memcpy(st->scratch.data() + size_t{vi + pad} * elem, src + size_t{vi} * b.s.stride, elem);
+                src = st->scratch.data();
+            }
+            handle = st->stream_h, off = stream_put(src, (b.n + pad) * elem), stride = elem;
         } else {
             const uint32_t n = static_cast<uint32_t>(b.s.size);
             if (!st->scratch.resize(size_t{b.n + pad} * n * 4u)) return false;
@@ -1955,20 +2051,20 @@ uint32_t fs_variant_id(ProgObj& p) {
     // With one colour qualified the other one still follows glShadeModel
     const uint32_t flat = g.shade_model == GL_FLAT && colors_qualified();
     if (!af && !coords && !clamp && !flat) return p.fs_id;
-    // The reference value lives in a vec4 after the program's uniforms
-    const uint32_t slot = static_cast<uint32_t>(p.prg.defaults.size() / 4u);
+    // The reference value takes a component no uniform uses, else a vec4 after the fragment stage's uniforms
+    const uint32_t at = p.prg.spare[1] != sl::kNoSlot ? p.prg.spare[1] : static_cast<uint32_t>(p.prg.defaults[1].size());
     if (af) {
-        if (p.cb.size() < slot * 4u + 4u && !p.cb.resize(slot * 4u + 4u)) return p.fs_id;
-        p.cb_stages |= 2u;
+        Vec<uint32_t>& cb = p.cb[1];
+        if (cb.size() <= at && !cb.resize((at / 4u + 1u) * 4u)) return p.fs_id;
         const uint32_t ref = fbits(clamp ? sat(g.alpha_ref) : g.alpha_ref);
-        if (p.cb[slot * 4u] != ref) p.cb[slot * 4u] = ref, ++p.cb_gen;
+        if (cb[at] != ref) cb[at] = ref, ++p.cb_gen[1];
     }
     for (const FsVariant& v : p.fs_variants)
         if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp && v.flat == flat) return v.id ? v.id : p.fs_id;
     gpu::shader::Module m;
     uint32_t id = 0;
     if (copy_module(p.prg.fs, m)) {
-        const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, slot, clamp);
+        const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, at, clamp);
         const bool sat_out = clamp && draw_float(g) && lower_color_clamp(m, p.prg.int_outputs);
         for (gpu::shader::Io& in : m.inputs)
             if (flat && in.sem == gpu::shader::Sem::kColor && in.index < 2 && !p.prg.color_qualified[in.index])
@@ -2022,7 +2118,7 @@ bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
     ip::Machine m;
     if (!m.bind(p->vs_cpu)) return false;
     update_builtins(*p);
-    m.set_cbuf(0, reinterpret_cast<const uint8_t*>(p->cb.data()), p->cb.size() * 4u);
+    m.set_cbuf(0, reinterpret_cast<const uint8_t*>(p->cb[0].data()), p->cb[0].size() * 4u);
     const ip::Info& info = ip::info(p->vs_cpu);
     for (uint32_t i = 0; i < info.inputs; ++i) {
         const Io& io = ip::input(p->vs_cpu, i);
@@ -2369,14 +2465,12 @@ ProgObj* pix_program(uint32_t k) {
         !sl::compile(gpu::shader::Stage::kFragment, kPixFs[k], cstr_len(kPixFs[k]), st->opt, fs) ||
         !sl::link(vs, fs, binds, 2, p->prg))
         return nullptr;
-    p->cb.append(p->prg.defaults.data(), p->prg.defaults.size());
+    for (uint32_t s = 0; s < 2; ++s) p->cb[s].append(p->prg.defaults[s].data(), p->prg.defaults[s].size());
     p->units.resize(p->prg.samplers.size());
-    for (const sl::Uniform& u : p->prg.uniforms)
-        if (u.offset != sl::kNoSlot) p->cb_stages |= u.stages;
     flush_tris();
     p->vs_id = create_vertex_shader(p->prg.vs, true);
     p->fs_id = create_pipe_shader(p->prg.fs);
-    if (!p->vs_id || !p->fs_id || p->cb.failed() || p->units.failed()) {
+    if (!p->vs_id || !p->fs_id || p->cb[0].failed() || p->cb[1].failed() || p->units.failed()) {
         release_link(*p);
         return nullptr;
     }
@@ -2389,9 +2483,8 @@ void pix_uniform(ProgObj& p, const char* name, const float* v, uint32_t n) {
         const char* un = p.prg.str(u.name);
         size_t i = 0;
         while (un[i] && un[i] == name[i]) ++i;
-        if (un[i] || name[i] || u.offset == sl::kNoSlot) continue;
-        for (uint32_t c = 0; c < n; ++c) p.cb[u.offset * 4u + c] = fbits(v[c]);
-        ++p.cb_gen;
+        if (un[i] || name[i]) continue;
+        for (uint32_t c = 0; c < n; ++c) store_uniform(p, u, c, fbits(v[c]));
         return;
     }
 }
@@ -2646,7 +2739,7 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || ff_pipe_tex_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g) || draw_float(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
@@ -3073,13 +3166,12 @@ bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t&
     for (uint32_t s = 0; s < kPvmSlots; ++s)
         if (pvm >> s & 1u) binds[nb++] = sl::AttribBinding{kPvmNames[s], kPvmLocs[s]};
     if (!sl::link(vs, fs, nb ? binds : nullptr, nb, p.prg)) return false;
-    p.cb.append(p.prg.defaults.data(), p.prg.defaults.size());
+    for (uint32_t s = 0; s < 2; ++s) p.cb[s].append(p.prg.defaults[s].data(), p.prg.defaults[s].size());
     p.units.resize(p.prg.samplers.size());
     alpha_off = sl::kNoSlot;
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
         const char* un = p.prg.str(u.name);
-        if (u.offset != sl::kNoSlot) p.cb_stages |= u.stages;
         if (u.builtin) {
             BuiltinRef b{i, 0, 0};
             if (parse_builtin(un, b.kind, b.index)) p.builtins.push(b);
@@ -3089,8 +3181,8 @@ bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t&
                    u.sampler < p.units.size()) {
             p.units[u.sampler] = un[0] == 'p' ? kPixImageUnit
                                : un[0] == 'f' && un[6] >= '0' && un[6] <= '9' ? static_cast<uint32_t>(un[6] - '0') : 0u;
-        } else if (u.offset != sl::kNoSlot && str_eq(un, cstr_len(un), "ff_alpha_ref")) {
-            alpha_off = u.offset * 4u;
+        } else if (u.offset[1] != sl::kNoSlot && str_eq(un, cstr_len(un), "ff_alpha_ref")) {
+            alpha_off = u.offset[1];
         }
     }
     return true;
@@ -3101,20 +3193,21 @@ ProgObj* finish_program(ProgObj* p) {
     flush_tris();
     p->vs_id = create_vertex_shader(p->prg.vs, true);
     p->fs_id = create_pipe_shader(p->prg.fs);
-    if (!p->vs_id || !p->fs_id || p->cb.failed() || p->units.failed()) {
+    if (!p->vs_id || !p->fs_id || p->cb[0].failed() || p->cb[1].failed() || p->units.failed()) {
         release_link(*p);
         gpu::destroy(p);
         return nullptr;
     }
     p->linked = p->exec = true;
-    ++p->cb_gen;
+    ++p->cb_gen[0], ++p->cb_gen[1];
     return p;
 }
 
 void set_alpha_ref(ProgObj& p, uint32_t alpha_off) {
-    if (alpha_off == sl::kNoSlot || alpha_off >= p.cb.size()) return;
+    Vec<uint32_t>& cb = p.cb[1];
+    if (alpha_off == sl::kNoSlot || alpha_off >= cb.size()) return;
     const uint32_t nv = fbits(fragment_clamp(ctx()) ? sat(ctx().alpha_ref) : ctx().alpha_ref);
-    if (p.cb[alpha_off] != nv) p.cb[alpha_off] = nv, ++p.cb_gen;
+    if (cb[alpha_off] != nv) cb[alpha_off] = nv, ++p.cb_gen[1];
 }
 
 ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
@@ -3283,15 +3376,16 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
     }
     if (fp) alpha_off = sl::kNoSlot;
     sl::Program& prg = p->prg;
-    uint32_t slots = static_cast<uint32_t>(prg.defaults.size() / 4u);
+    uint32_t slots[2];
+    for (uint32_t s = 0; s < 2; ++s) slots[s] = static_cast<uint32_t>(prg.defaults[s].size() / 4u);
     bool ok = true;
     if (vp) {
-        p->arb[0] = vp, p->arb_base[0] = slots;
+        p->arb[0] = vp, p->arb_base[0] = slots[0];
         S::Module m;
-        ok = arb_module(*vp, slots, m);
+        ok = arb_module(*vp, slots[0], m);
         prg.vs = static_cast<S::Module&&>(m);
-        slots += static_cast<uint32_t>(vp->prg.params.size());
-        ok = ok && (!cm || arb_lower_color_material(*p, *vp, cm, slots));
+        slots[0] += static_cast<uint32_t>(vp->prg.params.size());
+        ok = ok && (!cm || arb_lower_color_material(*p, *vp, cm, slots[0]));
         // Conventional bindings read the built-in attribute state, vertex.attrib[n] the generic one
         prg.attribs.clear();
         if (prg.strings.empty()) prg.strings.push('\0');
@@ -3303,10 +3397,10 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
         }
     }
     if (fp) {
-        p->arb[1] = fp, p->arb_base[1] = slots, p->user_fs = true;
+        p->arb[1] = fp, p->arb_base[1] = slots[1], p->user_fs = true;
         S::Module m;
-        ok = ok && arb_module(*fp, slots, m);
-        slots += static_cast<uint32_t>(fp->prg.params.size());
+        ok = ok && arb_module(*fp, slots[1], m);
+        slots[1] += static_cast<uint32_t>(fp->prg.params.size());
         // IR sampler units become program sampler indices mapped to the GL texture units
         prg.samplers.clear();
         p->units.clear();
@@ -3324,13 +3418,14 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
             if (S::op_info(in.op).cls == S::OpClass::kTex) in.unit = index_of[in.unit];
         prg.fs = static_cast<S::Module&&>(m);
     }
-    ok = ok && prg.defaults.resize(size_t{slots} * 4u) && p->cb.resize(size_t{slots} * 4u);
+    for (uint32_t s = 0; s < 2; ++s) {
+        ok = ok && prg.defaults[s].resize(size_t{slots[s]} * 4u) && p->cb[s].resize(size_t{slots[s]} * 4u);
+        prg.uniform_vec4s[s] = slots[s];
+    }
     if (!ok) {
         gpu::destroy(p);
         return nullptr;
     }
-    prg.uniform_vec4s = slots, prg.uniform_bytes = slots * 16u;
-    if (slots) p->cb_stages = 3;
     return finish_program(p);
 }
 
@@ -3339,18 +3434,20 @@ template <typename T> bool vec_copy(Vec<T>& d, const Vec<T>& s) {
     return d.append(s.data(), s.size());
 }
 
-// The GLSL program's executables with the ARB program in place of its missing stage; the GLSL constants
-// stay in their slots, the ARB parameters follow
+// The GLSL program's executables with the ARB program in place of its missing stage; the GLSL stage keeps
+// its constant buffer, the ARB parameters fill the other stage's
 ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) {
     namespace SH = gpu::shader;
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
     sl::Program& prg = p->prg;
     const sl::Program& gp = g.prg;
-    const uint32_t base = gp.uniform_vec4s;
+    const uint32_t gs = stage ^ 1u, base = gp.uniform_vec4s[stage];
     bool ok = copy_module(stage ? gp.vs : gp.fs, stage ? prg.vs : prg.fs) && vec_copy(prg.strings, gp.strings) &&
               vec_copy(prg.uniforms, gp.uniforms) && vec_copy(prg.samplers, gp.samplers) &&
-              vec_copy(p->units, g.units) && vec_copy(p->builtins, g.builtins) && vec_copy(p->cb, g.cb);
+              vec_copy(p->units, g.units) && vec_copy(p->builtins, g.builtins) && vec_copy(p->cb[gs], g.cb[gs]) &&
+              vec_copy(prg.defaults[gs], gp.defaults[gs]) && vec_copy(p->cb[stage], g.cb[stage]);
+    prg.uniform_vec4s[gs] = gp.uniform_vec4s[gs];
     p->arb[stage] = &ap, p->arb_base[stage] = base, p->mix_src = &g, p->user_fs = true;
     SH::Module m;
     ok = ok && arb_module(ap, base, m);
@@ -3363,9 +3460,9 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) 
             ok = ok && prg.attribs.push(a);
         }
         prg.vs = static_cast<SH::Module&&>(m);
-        prg.int_outputs = gp.int_outputs, prg.sampler_lod = gp.sampler_lod;
+        prg.int_outputs = gp.int_outputs, prg.sampler_lod[1] = gp.sampler_lod[1];
     } else {
-        prg.flags = gp.flags & sl::kPrgVertexId, prg.sampler_lod = gp.sampler_lod;
+        prg.flags = gp.flags & sl::kPrgVertexId, prg.sampler_lod[0] = gp.sampler_lod[0];
         ok = ok && vec_copy(prg.attribs, gp.attribs);
         // Fragment program samplers after the vertex shader's, mapped to their GL texture units
         uint8_t index_of[256] = {};
@@ -3382,13 +3479,12 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) 
         prg.fs = static_cast<SH::Module&&>(m);
     }
     const uint32_t slots = base + static_cast<uint32_t>(ap.prg.params.size());
-    ok = ok && prg.defaults.resize(size_t{slots} * 4u) && p->cb.resize(size_t{slots} * 4u);
+    ok = ok && prg.defaults[stage].resize(size_t{slots} * 4u) && p->cb[stage].resize(size_t{slots} * 4u);
     if (!ok) {
         gpu::destroy(p);
         return nullptr;
     }
-    prg.uniform_vec4s = slots, prg.uniform_bytes = slots * 16u;
-    p->cb_stages = 3;
+    prg.uniform_vec4s[stage] = slots;
     return finish_program(p);
 }
 
@@ -3415,10 +3511,11 @@ ProgObj* mix_resolve_program(ProgObj& glsl) {
         }
     }
     // Uniform values and sampler units of the GLSL program
-    if (p->mix_gen != glsl.cb_gen) {
-        const size_t n = size_t{glsl.prg.uniform_vec4s} * 4u;
-        for (size_t i = 0; i < n && i < glsl.cb.size(); ++i) p->cb[i] = glsl.cb[i];
-        p->mix_gen = glsl.cb_gen, ++p->cb_gen;
+    for (uint32_t s = 0; s < 2; ++s) {
+        if (p->mix_gen[s] == glsl.cb_gen[s]) continue;
+        const size_t n = size_t{glsl.prg.uniform_vec4s[s]} * 4u;
+        for (size_t i = 0; i < n && i < glsl.cb[s].size() && i < p->cb[s].size(); ++i) p->cb[s][i] = glsl.cb[s][i];
+        p->mix_gen[s] = glsl.cb_gen[s], ++p->cb_gen[s];
     }
     for (uint32_t i = 0; i < glsl.units.size() && i < p->units.size(); ++i) p->units[i] = glsl.units[i];
     return st->ff_cur = p;
@@ -3493,9 +3590,22 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         uint32_t v; __builtin_memcpy(&v, src + i * 4u, 4); return v;
     };
     uint32_t lo = 0xffffffffu, hi = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t v = at(i);
-        lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+    // One loop per index type so the range scan vectorizes
+    auto range = [&](const auto* q) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t v = q[i];
+            lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+        }
+    };
+    if (ib == 1 || (reinterpret_cast<uintptr_t>(src) & (ib - 1u))) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t v = at(i);
+            lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+        }
+    } else if (ib == 2) {
+        range(reinterpret_cast<const uint16_t*>(src));
+    } else {
+        range(reinterpret_cast<const uint32_t*>(src));
     }
     abi::PipePrim prim;
     if (!native_prim(mode, prim)) {
@@ -3629,29 +3739,73 @@ void imm_draw(const uint8_t* edges) {
     GlslState* st = S();
     auto& jn = st->joined;
     g.imm_pending = false; // the commands below must not come back here
-    const uint32_t n = jn.n, stride = jn.nlocs * 16u, nidx = static_cast<uint32_t>(jn.idx.size());
-    if (n && (jn.native || nidx) && stream_reserve(n * stride + 16u + nidx * 4u + 16u + (edges ? edge_bytes(n) : 0u))) {
-        const uint32_t off = stream_put(jn.v.data(), n * stride);
+    const uint32_t n = jn.n, nlocs = jn.nlocs, nidx = static_cast<uint32_t>(jn.idx.size());
+    if (!n || !(jn.native || nidx)) return jn.v.clear(), jn.idx.clear(), void(jn.n = 0);
+    // Attributes equal for every vertex become current values; the others keep only the components that
+    // differ from the fetch defaults (0, 0, 0, 1) somewhere
+    constexpr uint32_t kDef[4] = {0u, 0u, 0u, 0x3f800000u};
+    const float* data = jn.v.data();
+    uint32_t comps[kMaxAttribs], sz = 0;
+    bool same[kMaxAttribs], any = false;
+    for (uint32_t i = 0; i < nlocs; ++i) {
+        uint32_t v0[4], diff = 0, set = jn.prog && attr_int(*jn.prog, jn.locs[i]) ? 8u : 0u; // integers stay whole
+        __builtin_memcpy(v0, data + i * 4u, 16);
+        for (uint32_t v = 0; v < n; ++v) {
+            uint32_t q[4];
+            __builtin_memcpy(q, data + (size_t{v} * nlocs + i) * 4u, 16);
+            for (uint32_t c = 0; c < 4; ++c) diff |= (q[c] != v0[c]) << c, set |= (q[c] != kDef[c]) << c;
+        }
+        same[i] = !diff, comps[i] = set ? 32u - static_cast<uint32_t>(__builtin_clz(set)) : 0u;
+        any |= !same[i];
+    }
+    if (!any) same[0] = false; // one array carries the vertex count
+    for (uint32_t i = 0; i < nlocs; ++i) {
+        if (!same[i] && !comps[i]) comps[i] = 1u;
+        if (!same[i]) sz += comps[i];
+    }
+    // 16-bit indices when every vertex fits
+    const uint32_t ib = n <= 0x10000u ? 2u : 4u, stride = sz * 4u;
+    bool ok = jn.packed.resize(size_t{n} * sz) && (jn.native || ib == 4u || jn.idx16.resize(nidx));
+    if (ok) {
+        for (uint32_t v = 0, k = 0; v < n; ++v)
+            for (uint32_t i = 0; i < nlocs; ++i)
+                for (uint32_t c = 0; !same[i] && c < comps[i]; ++c) jn.packed[k++] = data[(size_t{v} * nlocs + i) * 4u + c];
+        if (!jn.native && ib == 2u)
+            for (uint32_t i = 0; i < nidx; ++i) jn.idx16[i] = static_cast<uint16_t>(jn.idx[i]);
+    } else {
+        set_err(GL_OUT_OF_MEMORY);
+    }
+    if (ok && stream_reserve(n * stride + 16u + nidx * ib + 16u + (edges ? edge_bytes(n) : 0u))) {
+        const uint32_t off = stream_put(jn.packed.data(), n * stride);
         emit_edge_flags(edges, n);
-        uint32_t w[2 + 4 * kMaxAttribs];
-        for (uint32_t i = 0; i < jn.nlocs; ++i) {
+        uint32_t w[2 + 4 * kMaxAttribs], na = 0, at = 0;
+        for (uint32_t i = 0; i < nlocs; ++i) {
             const uint32_t loc = jn.locs[i];
             uint32_t v[6];
+            if (same[i]) {
+                hdr(v, GpuCmdOp::kPipeSetAttribValue, 6);
+                v[1] = loc;
+                for (int c = 0; c < 4; ++c) v[2 + c] = fbits(data[i * 4u + c]);
+                emit(kKeyAttr + loc, v, 6);
+                continue;
+            }
             hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
-            v[1] = loc, v[2] = st->stream_h, v[3] = off + i * 16u, v[4] = stride, v[5] = 0;
+            v[1] = loc, v[2] = st->stream_h, v[3] = off + at * 4u, v[4] = stride, v[5] = 0;
             emit(kKeyVb + loc, v, 6);
-            w[2 + i * 4] = loc, w[3 + i * 4] = loc, w[4 + i * 4] = static_cast<uint32_t>(jn.prog && attr_int(*jn.prog, loc) ? uint_fmt(4) : float_fmt(4));
-            w[5 + i * 4] = 0;
+            const uint32_t fmt = static_cast<uint32_t>(jn.prog && attr_int(*jn.prog, loc) ? uint_fmt(comps[i]) : float_fmt(comps[i]));
+            w[2 + na * 4] = loc, w[3 + na * 4] = loc, w[4 + na * 4] = fmt, w[5 + na * 4] = 0;
+            ++na, at += comps[i];
         }
-        hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + jn.nlocs * 4);
-        w[1] = jn.nlocs;
-        emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + jn.nlocs * 4);
+        hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + na * 4);
+        w[1] = na;
+        emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + na * 4);
         const uint32_t instances = st->instances;
         st->instances = 1, st->first_vertex = 0;
         if (jn.native) {
             draw_vertices(jn.prim, 0, n);
         } else {
-            draw_indexed_stream(abi::PipePrim::kTriangles, jn.idx.data(), nidx, 4, 0, 0, n - 1u);
+            draw_indexed_stream(abi::PipePrim::kTriangles, ib == 2u ? static_cast<const void*>(jn.idx16.data()) : jn.idx.data(),
+                                nidx, ib, 0, 0, n - 1u);
         }
         st->instances = instances;
     }
@@ -3995,9 +4149,13 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     // Images of a 3D upload follow each other at GL_UNPACK_IMAGE_HEIGHT rows (GL 2.1 section 3.8.1)
     const size_t img_rows = use_pixel_store && is3d && g.unpack_img_height ? g.unpack_img_height : h;
     const size_t skip_img = use_pixel_store && is3d ? g.unpack_skip_imgs : 0u;
-    // Rows (or row pieces) per kTexWrite chunk
+    // Rows (or row pieces) per kTexWrite chunk; uploads beyond one command stream go out in bulk
     const abi::PipeFmt zf = image_fmt(t.base_fmt, t.ifmt);
-    const uint32_t words = fmt_words(zf), row_bytes = w * words * 4u, room = payload_room(uint64_t{row_bytes} * h);
+    const uint32_t words = fmt_words(zf), row_bytes = w * words * 4u;
+    const uint64_t total = uint64_t{row_bytes} * h * d;
+    Bulk bk(total);
+    const bool bulk = total > kCsPayload && row_bytes <= kMaxCmdPayload && bk.ready();
+    const uint32_t room = bulk ? kMaxCmdPayload : payload_room(uint64_t{row_bytes} * h);
     const uint32_t rows = row_bytes <= room ? room / row_bytes : 0u;
     const uint32_t span = rows ? w : room / (words * 4u);
     for (uint32_t i = 0; i < d; ++i) {
@@ -4008,7 +4166,9 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 const uint32_t nc = w - c0 < span ? w - c0 : span;
                 // Texels convert straight into the command stream
                 const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
-                auto* buf = reinterpret_cast<uint32_t*>(push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * words * 4u));
+                auto* buf = reinterpret_cast<uint32_t*>(bulk ? bk.push(GpuCmdOp::kTexWrite, a, 7, nr * nc * words * 4u)
+                                                             : push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * words * 4u));
+                if (!buf) return set_err(GL_OUT_OF_MEMORY);
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
@@ -4051,7 +4211,7 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
     sl::Program& prg = p->prg;
-    const uint32_t base = src.prg.uniform_vec4s, slots = base + kPixRasterSlots;
+    const uint32_t fslots = src.prg.uniform_vec4s[1];
     bool ok = copy_module(src.prg.fs, prg.fs);
     for (const sl::SamplerUnit& su : src.prg.samplers) ok = ok && prg.samplers.push(su);
     for (uint8_t u : src.units) ok = ok && p->units.push(u);
@@ -4075,9 +4235,9 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
         else if (in.sem == SH::Sem::kTexCoord && in.index < kMaxTexCoords) slot = 3u + in.index;
         else if (in.sem != SH::Sem::kGeneric) continue;
         const uint32_t o = vs.output(in.sem, in.index);
-        vs.emit(SH::Op::kMov, SH::odst(o), slot == ~0u ? SH::msrc(vs.imm_f(0, 0, 0, 0)) : SH::csrc(0, base + slot));
+        vs.emit(SH::Op::kMov, SH::odst(o), slot == ~0u ? SH::msrc(vs.imm_f(0, 0, 0, 0)) : SH::csrc(0, slot));
     }
-    vs.cbuf(0, slots);
+    vs.cbuf(0, kPixRasterSlots);
     // Image sample first; the primary colour reads it, or a bitmap kills unset pixels
     SH::Module& fs = prg.fs;
     const size_t head = fs.code.size();
@@ -4103,9 +4263,6 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
         ok = ok && code.push(in);
     }
     fs.code = static_cast<Vec<SH::Inst>&&>(code);
-    for (SH::ConstBuf& cb : fs.cbufs)
-        if (cb.binding == 0 && cb.vec4s < slots) cb.vec4s = slots;
-    if (fs.cbufs.empty()) fs.cbuf(0, slots);
     // Window quad attributes as pix_rect binds them
     ok = ok && prg.strings.append("pos\0tc\0", 7);
     sl::Attribute a;
@@ -4113,10 +4270,11 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
     ok = ok && prg.attribs.push(a);
     a.type = sl::GlType::kVec2, a.name = 4, a.location = 1;
     ok = ok && prg.attribs.push(a);
-    prg.uniform_vec4s = slots, prg.uniform_bytes = slots * 16u;
+    prg.uniform_vec4s[0] = kPixRasterSlots, prg.uniform_vec4s[1] = fslots;
     ok = ok && !vs.failed() && !fs.failed() && SH::validate(vs) && SH::validate(fs) &&
-         prg.defaults.resize(size_t{slots} * 4u) && p->cb.resize(size_t{slots} * 4u);
-    p->user_fs = true, p->cb_stages = 3;
+         prg.defaults[0].resize(size_t{kPixRasterSlots} * 4u) && vec_copy(prg.defaults[1], src.prg.defaults[1]) &&
+         p->cb[0].resize(size_t{kPixRasterSlots} * 4u) && vec_copy(p->cb[1], src.cb[1]);
+    p->user_fs = true;
     if (!ok || !(p = finish_program(p))) {
         if (ok) return nullptr;
         gpu::destroy(p);
@@ -4134,13 +4292,13 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
 void pix_variant_constants(ProgObj& src, ProgObj& p) {
     const GlContext& g = ctx();
     update_builtins(src);
-    const uint32_t base = src.prg.uniform_vec4s;
-    for (uint32_t i = 0; i < base * 4u && i < src.cb.size(); ++i) p.cb[i] = src.cb[i];
+    for (uint32_t i = 0; i < src.cb[1].size() && i < p.cb[1].size(); ++i) p.cb[1][i] = src.cb[1][i];
+    ++p.cb_gen[1];
     float v[kPixRasterSlots * 4] = {};
     cpy4(v, g.raster_color), cpy4(v + 4, g.raster_color2), v[8] = g.raster_dist;
     for (uint32_t u = 0; u < kMaxTexCoords; ++u) cpy4(v + 12 + u * 4, g.raster_tex[u]);
-    for (uint32_t i = 0; i < kPixRasterSlots * 4; ++i) p.cb[base * 4u + i] = fbits(v[i]);
-    ++p.cb_gen;
+    for (uint32_t i = 0; i < kPixRasterSlots * 4; ++i) p.cb[0][i] = fbits(v[i]);
+    ++p.cb_gen[0];
 }
 } // namespace
 
@@ -4389,6 +4547,22 @@ void glsl_tex_gen_mips(GlTexture& t) {
             push_words(w, 16);
             tex_mark_defined(t, f, l);
         }
+}
+
+void glsl_init_samples(uint32_t tex, bool zs) {
+    if (!tex || !ctx().glsl) return;
+    flush_tris();
+    uint32_t w[10];
+    hdr(w, GpuCmdOp::kPipeSetTargets, zs ? 5 : 8);
+    w[1] = zs ? 0u : 1u, w[2] = zs ? tex : abi::kPipeNone, w[3] = w[4] = 0u, w[5] = tex, w[6] = w[7] = 0u;
+    emit(key_of(GpuCmdOp::kPipeSetTargets), w, zs ? 5u : 8u);
+    hdr(w, GpuCmdOp::kPipeSetScissor, 6);
+    for (uint32_t i = 1; i < 6; ++i) w[i] = 0u;
+    emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
+    hdr(w, GpuCmdOp::kPipeClear, 8);
+    w[1] = abi::kPipeClearNoMasks | (zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : abi::kPipeClearColor);
+    w[2] = w[3] = w[4] = w[5] = w[7] = 0u, w[6] = fbits(1.0f);
+    push_words(w, 8);
 }
 
 // Clears draw buffer i alone, the window's buffers for 0: bound as the only target with its colour mask
@@ -4895,7 +5069,7 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
     const bool fl = is_float_type(u.type) || is_mat_type(u.type);
     for (uint32_t c = 0; c < u.cols; ++c)
         for (uint32_t r = 0; r < u.rows; ++r) {
-            const uint32_t w = p->cb[(u.offset + e * u.cols + c) * 4u + r];
+            const uint32_t w = load_uniform(*p, u, (e * u.cols + c) * 4u + r);
             // Floats round to the nearest integer for glGetUniformiv (GL 2.1 section 6.1.2)
             const float f = __builtin_bit_cast(float, w);
             if (!fl) params[c * u.rows + r] = is_uint_type(u.type) ? static_cast<T>(w) : static_cast<T>(static_cast<int32_t>(w));

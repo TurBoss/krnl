@@ -76,13 +76,15 @@ void vm_flush(Device& d, uint32_t engine) {
 
 // nv50_vmm_pde() 4 KiB page table of 64 KiB (0x3 | 0x60, VRAM target) spanning 32 MiB; PTEs with aperture 2
 // (snooped host memory, nv50_vmm_valid). The channel instance block takes the PDE directly.
-bool vm_map_sys(Device& d, uint64_t phys, uint64_t bytes) {
-    constexpr uint64_t kSysPage = 4096, kSysPgt = 0x10000;
-    if (!bytes || (phys & (kSysPage - 1)) || bytes > kSysPgt / 8 * kSysPage || !d.chan.inst) return false;
+bool vm_map_sys(Device& d, uint64_t off, uint64_t phys, uint64_t bytes) {
+    constexpr uint64_t kSysPage = 4096, kSysPgt = 0x10000, kSpan = kSysPgt / 8 * kSysPage;
+    if (!bytes || ((phys | off) & (kSysPage - 1)) || off > kSpan || bytes > kSpan - off || !d.chan.inst) return false;
     Mem& t = d.vm->sys;
-    if (!t && !(t = d.alloc(d.gpu_heap, kSysPgt, 0x1000))) return false;
-    d.vfill(t);
-    for (uint64_t off = 0; off < bytes; off += kSysPage) wr64(d, t.vram + off / kSysPage * 8, (phys + off) | 2u << 4 | 1);
+    if (!t) {
+        if (!(t = d.alloc(d.gpu_heap, kSysPgt, 0x1000))) return false;
+        d.vfill(t);
+    }
+    for (uint64_t o = 0; o < bytes; o += kSysPage) wr64(d, t.vram + (off + o) / kSysPage * 8, (phys + o) | 2u << 4 | 1);
     wr64(d, d.chan.inst.vram + d.chip->pd_offset + kVmSysBase / kPdeSpan * 8, t.vram | 0x60 | 0x3);
     vm_flush(d, 0x00);
     return true;

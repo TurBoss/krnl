@@ -340,7 +340,7 @@ int vp_output(const Prog& vp, S::Sem sem, uint8_t index) {
 uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bool linear, uint8_t vmask, uint32_t oid) {
     for (uint32_t c = 0; c < 4; ++c) {
         if (fmask & 1) {
-            if (mid >= 64) return mid;
+            if (mid >= kLinkSlots) return mid;
             if (linear) lin[mid / 32] |= 1u << (mid % 32);
             if (vmask & 1) map[mid] = static_cast<uint8_t>(oid);
             else if (c == 3) map[mid] |= 1;
@@ -355,17 +355,21 @@ uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bo
 
 } // namespace
 
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
-    uint8_t map[64];
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags, uint32_t clip_enable) {
+    const bool two_side = rs_flags & abi::kPipeRsTwoSide;
+    uint8_t map[kLinkSlots];
+    uint32_t pntc[8] = {};
     uint32_t lin[4] = {};
     for (uint8_t& b : map) b = 0x40;
     const int hpos = vp_output(vp, S::Sem::kPosition, 0);
     uint32_t m = vec4_map(map, 0, lin, 0xf, false, hpos >= 0 ? vp.p.outputs[hpos].mask : 0,
                           hpos >= 0 ? vp.p.outputs[hpos].slot : 0);
+    // Only enabled clip distances (Mesa links gl_ClipVertex planes per enable): with the eight distances of
+    // a clip vertex linked and none enabled, the G86 MP stalls once the fragment program samples a texture
     uint32_t clip_nr = 0;
     for (uint32_t c = 0; c < 8; ++c)
-        if (vp.p.clip_mask & (1u << c)) clip_nr = c + 1;
-    for (uint32_t c = 0; c < clip_nr && m < 64; ++c) {
+        if (vp.p.clip_mask & clip_enable & (1u << c)) clip_nr = c + 1;
+    for (uint32_t c = 0; c < clip_nr && m < kLinkSlots; ++c) {
         const int o = vp_output(vp, S::Sem::kClipDist, static_cast<uint8_t>(c / 4));
         map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : 0x40);
     }
@@ -389,14 +393,22 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
         const S::Io& io = fp.io[in.ir_index];
         if (io.sem == S::Sem::kColor && colors_first) colr_nr += __builtin_popcount(in.mask);
         else colors_first = false;
+        // Point sprites replace PointCoord s and t by the rasterizer's coordinates (nv50_sprite_coords_validate)
+        if (io.sem == S::Sem::kPointCoord && (rs_flags & abi::kPipeRsPointSprite)) {
+            uint32_t k = m;
+            for (uint32_t c = 0; c < 4; ++c)
+                if ((in.mask >> c & 1) && k < 64) pntc[k / 8] |= (c + 1) << (k % 8 * 4), ++k;
+        }
         const int o = vp_output(vp, io.sem, io.index);
         m = vec4_map(map, m, lin, in.mask, in.linear, o >= 0 ? vp.p.outputs[o].mask : 0,
                      o >= 0 ? vp.p.outputs[o].slot : 0);
     }
     uint32_t psiz = 0;
-    if (vp.p.point_size && m < 64) {
+    if (vp.p.point_size && m < kLinkSlots) {
         const int o = vp_output(vp, S::Sem::kPointSize, 0);
-        if (o >= 0) psiz = m << 4 | 1, map[m++] = static_cast<uint8_t>(vp.p.outputs[o].slot);
+        // PTSZ_EN only for kPipeRsProgPointSize; otherwise POINT_SIZE applies (nv50_validate_derived_rs)
+        if (o >= 0)
+            psiz = m << 4 | ((rs_flags & abi::kPipeRsProgPointSize) ? 1u : 0u), map[m++] = static_cast<uint8_t>(vp.p.outputs[o].slot);
     }
     if (!m) map[m++] = 0x40;
     const uint32_t n = (m + 3) / 4;
@@ -414,6 +426,8 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
     pb.mthd(k3d, mFpInterpolant, fp.p.interp_ctrl | start << 8);
     pb.mthd(k3d, mNoPerspective, lin[0], lin[1], lin[2], lin[3]);
     pb.mthd(k3d, mGpEnable, 0);
+    pb.hdr(k3d, mPointCoordReplaceMap, 8);
+    for (uint32_t w : pntc) pb.word(w);
     return m;
 }
 
@@ -1366,6 +1380,81 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
     return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
 }
 
+} // namespace
+
+bool stage_map(Device& d) {
+    Staging& st = d.stage;
+    if (!st.bytes || st.mapped) return st.bytes != 0;
+    if (!(st.mapped = vm_map_sys(d, 0, st.phys, st.bytes) &&
+                      vm_map_sys(d, st.bytes, st.report_phys, Staging::kReportBytes))) {
+        d.log("stage: system memory window not mapped, staging off at phys ", st.phys);
+        return (st.bytes = 0), false;
+    }
+    *st.report = 0;
+    st.report_seq = 0;
+    d.log("stage: DMA staging bytes ", st.bytes, " at phys ", st.phys);
+    return true;
+}
+
+namespace {
+
+volatile uint32_t* stage_report(Device& d) { return d.stage.report; }
+
+// 3D QUERY_GET of the next sequence into the report page (Mesa nv50_screen_fence_emit), unlike a fence, which
+// passes once PFIFO handed the methods on; `drain` serializes 2D and 3D first for data the CPU reads next.
+uint32_t stage_fence(Device& d, bool drain = false) {
+    Staging& st = d.stage;
+    Pb pb(d, 9);
+    if (!pb.ok()) return 0;
+    const uint64_t va = kVmSysBase + st.bytes;
+    if (!++st.report_seq) st.report_seq = 1;
+    if (drain) pb.mthd(k2d, mSerialize, 0), pb.mthd(k3d, mSerialize, 0);
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), st.report_seq, 0x1000f010u); // SHORT | UNIT_CROP | UNK4
+    return st.report_seq;
+}
+
+bool report_wait(Device& d, uint32_t seq) {
+    auto done = [&] { return static_cast<int32_t>(abi::le32_to_cpu(*stage_report(d)) - seq) >= 0; };
+    if (done()) return true;
+    ++d.stage.stats.waits;
+    push_kick(d);
+    if (d.mmio.wait(2000 * kMsec, done)) return true;
+    // A fence timeout reports a lost channel; PGRAPH idle without the report is a driver error
+    ++d.stage.stats.idle_waits;
+    d.log("stage: no report after 2 s, waiting for ", seq, " report holds ", abi::le32_to_cpu(*stage_report(d)));
+    return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); }) && done();
+}
+
+bool slot_wait(Device& d, uint32_t& seq) {
+    if (seq && !report_wait(d, seq)) return false;
+    seq = 0;
+    return true;
+}
+
+} // namespace
+
+bool stage_slot(Device& d, uint32_t& off) {
+    Staging& st = d.stage;
+    off = st.next_slot * (st.bytes / Staging::kSlots);
+    return slot_wait(d, st.slot_seq[st.next_slot]);
+}
+
+bool stage_used(Device& d) {
+    Staging& st = d.stage;
+    if (!(st.slot_seq[st.next_slot] = stage_fence(d))) return false;
+    push_kick(d);
+    st.next_slot = (st.next_slot + 1) % Staging::kSlots;
+    return true;
+}
+
+bool stage_drain(Device& d) {
+    for (uint32_t& s : d.stage.slot_seq)
+        if (!slot_wait(d, s)) return false;
+    return true;
+}
+
+namespace {
+
 // Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
 // pitch surface in chunks of rows, the CPU reads cached memory instead of single uncached BAR1 words.
 bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
@@ -1379,10 +1468,7 @@ bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t p
     // Small reads cost fewer BAR reads than a GPU copy round trip
     if (!st.bytes || uint64_t{w} * h < 256 || w > 8192 || sp > st.bytes || !to_vram(d, vram_off, uint64_t{pitch} * (y + h), key))
         return false;
-    if (!st.mapped && !(st.mapped = vm_map_sys(d, st.phys, st.bytes))) {
-        st.bytes = 0;
-        return false;
-    }
+    if (!stage_map(d) || !stage_drain(d)) return false;
     batch_flush(d);
     Surf2d src{kVmBase + key, pitch, pitch / 4, y + h, false};
     for (size_t i = 0; i < a.cs.size(); ++i)
@@ -1401,7 +1487,9 @@ bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t p
             if (!pb.ok()) return false;
             copy_rect(pb, {kVmSysBase, sp, w, n, false}, src, 0, 0, x, y + r, w, n);
         }
-        if (!fence_wait(d, fence_emit(d)) || !d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return false;
+        // The fence after the report passes with it and retires the copy's sequence for later waits
+        const uint32_t seq = stage_fence(d, true);
+        if (!seq || !report_wait(d, seq) || !fence_wait(d, fence_emit(d))) return false;
         for (uint32_t i = 0; i < n; ++i) {
             const auto* row = reinterpret_cast<const uint32_t*>(const_cast<const uint8_t*>(st.cpu) + size_t{i} * sp);
             uint32_t* out = dst + size_t{r + i} * w;
@@ -1911,8 +1999,23 @@ bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t
     return true;
 }
 
+// Upload counters per kStatFlips scanout flips (writes of the interval, not averaged)
+void stage_stats(Device& d) {
+    constexpr uint32_t kStatFlips = 256;
+    Staging::Stats& s = d.stage.stats;
+    if (++s.flips < kStatFlips) return;
+    if (s.writes || s.tex || s.waits) {
+        d.log("stage: flips ", s.flips, " pipe writes ", s.writes);
+        d.log("stage:  bar1 ", s.bar1, " staged ", s.staged);
+        d.log("stage:  staged bytes ", s.staged_bytes, " tex ", s.tex);
+        d.log("stage:  slot waits ", s.waits, " pgraph idle waits ", s.idle_waits);
+    }
+    s = {};
+}
+
 bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
+    stage_stats(d);
     batch_flush(d);
     uint64_t sv;
     if (!to_vram(d, off, d.base.fb_bytes, sv)) return false;

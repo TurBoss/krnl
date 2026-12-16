@@ -505,8 +505,104 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(VkDevice device, VkFramebuffer f
 
 namespace {
 
-VkResult compile_stage(VkDevice device, const VkPipelineShaderStageCreateInfo& st, gpu::shader::Stage stage, StageProgram& out) {
+// Two independent 64-bit hashes (FNV-1a and a multiply-xorshift mix) over the translation inputs.
+struct KeyHash {
+    uint64_t a = 0xcbf29ce484222325ull, b = 0x9e3779b97f4a7c15ull;
+    void add(const void* p, size_t n) {
+        const auto* c = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            a = (a ^ c[i]) * 0x100000001b3ull;
+            b = (b ^ c[i]) * 0xff51afd7ed558ccdull, b ^= b >> 29;
+        }
+    }
+    void add32(uint32_t v) { add(&v, 4); }
+};
+
+CacheKey stage_key(const ShaderModule& m, const VkPipelineShaderStageCreateInfo& st, gpu::shader::Stage stage) {
+    KeyHash h;
+    h.add32(static_cast<uint32_t>(stage));
+    size_t n = 0;
+    while (st.pName[n]) ++n;
+    h.add32(static_cast<uint32_t>(n));
+    h.add(st.pName, n);
+    h.add32(static_cast<uint32_t>(m.words.size()));
+    h.add(m.words.data(), m.words.size() * 4);
+    if (const VkSpecializationInfo* si = st.pSpecializationInfo) {
+        h.add32(si->mapEntryCount);
+        for (uint32_t i = 0; i < si->mapEntryCount; ++i) {
+            const VkSpecializationMapEntry& e = si->pMapEntries[i];
+            h.add32(e.constantID), h.add32(e.offset), h.add32(static_cast<uint32_t>(e.size));
+            if (e.offset <= si->dataSize && e.size <= si->dataSize - e.offset)
+                h.add(static_cast<const uint8_t*>(si->pData) + e.offset, e.size);
+        }
+    }
+    return {{h.a, h.b}};
+}
+
+template <class T> bool put_vec(Vec<uint8_t>& o, const Vec<T>& v) {
+    const uint32_t n = static_cast<uint32_t>(v.size());
+    return o.append(reinterpret_cast<const uint8_t*>(&n), 4) && o.append(reinterpret_cast<const uint8_t*>(v.data()), n * sizeof(T));
+}
+
+template <class T> bool get_vec(const uint8_t*& p, const uint8_t* end, Vec<T>& v) {
+    uint32_t n;
+    if (end - p < 4) return false;
+    __builtin_memcpy(&n, p, 4), p += 4;
+    if (n > static_cast<size_t>(end - p) / sizeof(T) || !v.resize(n)) return false;
+    __builtin_memcpy(v.data(), p, n * sizeof(T)), p += n * sizeof(T);
+    return true;
+}
+
+struct ReflScalars {
+    uint32_t stage, push_constant_size, sizes_cbuf, clip_distances, flags;
+};
+
+// Reflection, then the IR wire format.
+bool stage_blob(const gpu::shader::SpirvReflection& r, const Vec<uint8_t>& wire, Vec<uint8_t>& o) {
+    const ReflScalars s{static_cast<uint32_t>(r.stage), r.push_constant_size, r.sizes_cbuf, r.clip_distances,
+                        (r.origin_upper_left ? 1u : 0u) | (r.pixel_center_integer ? 2u : 0u) | (r.early_fragment_tests ? 4u : 0u) |
+                            (r.depth_replacing ? 8u : 0u) | (r.uses_discard ? 16u : 0u)};
+    return o.append(reinterpret_cast<const uint8_t*>(&s), sizeof(s)) && put_vec(o, r.inputs) && put_vec(o, r.outputs) &&
+           put_vec(o, r.ubos) && put_vec(o, r.textures) && put_vec(o, wire);
+}
+
+// Cache data comes from the application: enumerations are range checked, the IR is validated by gpu-srv.
+bool stage_unblob(const uint8_t* p, uint32_t n, gpu::shader::Stage stage, gpu::shader::SpirvReflection& r, Vec<uint8_t>& wire) {
+    const uint8_t* end = p + n;
+    ReflScalars s;
+    if (n < sizeof(s)) return false;
+    __builtin_memcpy(&s, p, sizeof(s)), p += sizeof(s);
+    if (s.stage != static_cast<uint32_t>(stage) || s.sizes_cbuf > 0xffffu) return false;
+    r.stage = stage, r.push_constant_size = s.push_constant_size, r.sizes_cbuf = static_cast<uint16_t>(s.sizes_cbuf);
+    r.clip_distances = s.clip_distances;
+    r.origin_upper_left = s.flags & 1, r.pixel_center_integer = s.flags & 2, r.early_fragment_tests = s.flags & 4;
+    r.depth_replacing = s.flags & 8, r.uses_discard = s.flags & 16;
+    if (!get_vec(p, end, r.inputs) || !get_vec(p, end, r.outputs) || !get_vec(p, end, r.ubos) || !get_vec(p, end, r.textures) ||
+        !get_vec(p, end, wire) || p != end)
+        return false;
+    for (const gpu::shader::IoBinding& b : r.inputs)
+        if (static_cast<uint32_t>(b.type) > static_cast<uint32_t>(gpu::shader::BaseType::kBool)) return false;
+    for (const gpu::shader::IoBinding& b : r.outputs)
+        if (static_cast<uint32_t>(b.type) > static_cast<uint32_t>(gpu::shader::BaseType::kBool)) return false;
+    for (const gpu::shader::TexBinding& t : r.textures)
+        if (static_cast<uint32_t>(t.kind) > static_cast<uint32_t>(gpu::shader::TexKind::kTexelBuffer)) return false;
+    return !wire.empty();
+}
+
+VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineShaderStageCreateInfo& st, gpu::shader::Stage stage,
+                       StageProgram& out) {
     const ShaderModule* m = VKO(ShaderModule, st.module);
+    const CacheKey key = stage_key(*m, st, stage);
+    uint32_t cached_bytes = 0;
+    const uint8_t* cached = cache ? cache_find(*cache, key, cached_bytes) : nullptr;
+    Vec<uint8_t> wire;
+    if (cached && stage_unblob(cached, cached_bytes, stage, out.refl, wire)) {
+        for (const gpu::shader::IoBinding& o : out.refl.outputs)
+            if (o.builtin == 1 /* PointSize */) out.point_size = true;
+        out.id = upload_wire(*device, wire.data(), wire.size());
+        return out.id ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    out.refl = {}, wire.clear();
     gpu::shader::SpirvOptions opt{};
     opt.stage = stage;
     opt.entry = st.pName;
@@ -525,7 +621,14 @@ VkResult compile_stage(VkDevice device, const VkPipelineShaderStageCreateInfo& s
         return VK_ERROR_INITIALIZATION_FAILED;
     for (const gpu::shader::IoBinding& o : out.refl.outputs)
         if (o.builtin == 1 /* PointSize */) out.point_size = true;
-    out.id = upload_shader(*device, mod);
+    if (!gpu::shader::serialize(mod, wire) || wire.empty()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (cache) {
+        Vec<uint8_t> blob;
+        if (!stage_blob(out.refl, wire, blob) || blob.size() > 0xffffffffu ||
+            !cache_add(*cache, key, blob.data(), static_cast<uint32_t>(blob.size())))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    out.id = upload_wire(*device, wire.data(), wire.size());
     return out.id ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
@@ -549,15 +652,16 @@ void pipeline_free(VkDevice device, Pipeline* p, const VkAllocationCallbacks* a)
     destroy(a, p);
 }
 
-VkResult create_graphics(VkDevice device, const VkGraphicsPipelineCreateInfo& ci, const VkAllocationCallbacks* a, Pipeline*& out) {
+VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphicsPipelineCreateInfo& ci, const VkAllocationCallbacks* a,
+                         Pipeline*& out) {
     auto* p = make<Pipeline>(a);
     if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
     p->layout = VKO(PipelineLayout, ci.layout);
     VkResult r = VK_SUCCESS;
     for (uint32_t i = 0; i < ci.stageCount && r == VK_SUCCESS; ++i) {
         const VkPipelineShaderStageCreateInfo& st = ci.pStages[i];
-        if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) r = compile_stage(device, st, gpu::shader::Stage::kVertex, p->vs);
-        else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) r = compile_stage(device, st, gpu::shader::Stage::kFragment, p->fs);
+        if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) r = compile_stage(device, cache, st, gpu::shader::Stage::kVertex, p->vs);
+        else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) r = compile_stage(device, cache, st, gpu::shader::Stage::kFragment, p->fs);
         else r = VK_ERROR_INITIALIZATION_FAILED; // geometry and tessellation features are not supported
     }
     if (r != VK_SUCCESS) return pipeline_free(device, p, a), r;
@@ -597,13 +701,13 @@ VkResult create_graphics(VkDevice device, const VkGraphicsPipelineCreateInfo& ci
 
 } // namespace
 
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache, uint32_t n,
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                          const VkGraphicsPipelineCreateInfo* ci,
                                                          const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
     VkResult res = VK_SUCCESS;
     for (uint32_t i = 0; i < n; ++i) {
         Pipeline* p = nullptr;
-        const VkResult r = create_graphics(device, ci[i], pick(device, pAllocator), p);
+        const VkResult r = create_graphics(device, VKO(PipelineCache, cache), ci[i], pick(device, pAllocator), p);
         pPipelines[i] = handle<VkPipeline>(p);
         if (r != VK_SUCCESS) res = r;
     }

@@ -11,6 +11,7 @@ namespace abi {
 
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
+inline constexpr uint32_t kDmaAllocMaxPages = 64; // largest kDmaAlloc, in pages of at least 4 KiB
 inline constexpr size_t   kPathMax = 4096;    // POSIX PATH_MAX (including NUL)
 inline constexpr size_t   kNameMax = 255;     // POSIX NAME_MAX
 inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint

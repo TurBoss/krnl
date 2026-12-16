@@ -13,11 +13,35 @@ namespace {
 
 int g_pass = 0;
 int g_fail = 0;
+int g_w = 0, g_h = 0;
 
 bool near_u8(uint8_t a, uint8_t b, int tol) {
     int d = static_cast<int>(a) - static_cast<int>(b);
     if (d < 0) d = -d;
     return d <= tol;
+}
+
+// After a failed probe: a 64x64 read around it and one at the clear-colour corner (the driver's rectangle
+// readback, not the 1x1 sync path), then a 1x1 re-read after glFinish. Separates a black frame from a black read.
+void probe_diag(const char* name, int x, int y) {
+    static uint8_t blk[64 * 64 * 4];
+    auto clampi = [](int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; };
+    const int x0 = clampi(x - 32, 0, g_w - 64), y0 = clampi(y - 32, 0, g_h - 64);
+    glReadPixels(x0, y0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, blk);
+    int black = 0;
+    for (int i = 0; i < 64 * 64; ++i) black += !blk[i * 4] && !blk[i * 4 + 1] && !blk[i * 4 + 2];
+    const uint8_t* c = blk + ((y - y0) * 64 + (x - x0)) * 4;
+    printf("[DIAG] %-20s 64x64@(%d,%d): probe=(%u,%u,%u) corner=(%u,%u,%u) black=%d/4096\n", name, x0, y0, c[0], c[1],
+           c[2], blk[0], blk[1], blk[2], black);
+    glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, blk);
+    const uint8_t* k = blk + (10 * 64 + 10) * 4;
+    printf("[DIAG] %-20s 64x64@(0,0): clear_color(10,10)=(%u,%u,%u)\n", name, k[0], k[1], k[2]);
+    uint8_t px[4]{}, cl[4]{};
+    glFinish();
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, cl);
+    printf("[DIAG] %-20s after glFinish 1x1: probe=(%u,%u,%u) clear_color(10,10)=(%u,%u,%u)\n", name, px[0], px[1],
+           px[2], cl[0], cl[1], cl[2]);
 }
 
 void probe_pixel(const char* name, int x, int y, uint8_t er, uint8_t eg, uint8_t eb, int tol = 18) {
@@ -35,6 +59,7 @@ void probe_pixel(const char* name, int x, int y, uint8_t er, uint8_t eg, uint8_t
         ++g_fail;
         printf("[FAIL] %-20s @(%d,%d) got=(%u,%u,%u) retry=(%u,%u,%u) exp=(%u,%u,%u)\n",
                name, x, y, px[0], px[1], px[2], px2[0], px2[1], px2[2], er, eg, eb);
+        probe_diag(name, x, y);
     }
 }
 
@@ -93,6 +118,7 @@ extern "C" int main(int argc, char** argv) {
     }
     const int W = static_cast<int>(glGetWidth());
     const int H = static_cast<int>(glGetHeight());
+    g_w = W, g_h = H;
     printf("[gltest] renderer=%s %dx%d\n",
            reinterpret_cast<const char*>(glGetString(GL_RENDERER)), W, H);
 

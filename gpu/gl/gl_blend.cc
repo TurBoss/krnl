@@ -57,8 +57,10 @@ void blend_func(Bufs b, GLenum src, GLenum dst, GLenum src_a, GLenum dst_a) {
 
 void blend_equation(Bufs b, GLenum rgb, GLenum alpha) {
     if (!valid_equation(rgb) || !valid_equation(alpha)) return set_err(GL_INVALID_ENUM);
+    flush_tris();
     GlContext& g = ctx();
     for (uint32_t i = b.first; i < b.end; ++i) g.blend[i].eq = rgb, g.blend[i].eq_alpha = alpha;
+    g.state_dirty = true;
 }
 
 void write_mask(Bufs b, GLboolean r, GLboolean gr, GLboolean bl, GLboolean a) {

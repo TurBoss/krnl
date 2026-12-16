@@ -92,6 +92,15 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R32_SINT] = mk(PipeFmt::kR32Sint, 4, kVtx | kSoftInt);
         t[VK_FORMAT_R32G32_SINT] = mk(PipeFmt::kR32G32Sint, 8, kVtx | kSoftInt);
         t[VK_FORMAT_R32G32B32A32_SINT] = mk(PipeFmt::kR32G32B32A32Sint, 16, kVtx | kSoftInt);
+        t[VK_FORMAT_A2B10G10R10_UINT_PACK32] = mk(PipeFmt::kR10G10B10A2Uint, 4, kSoftInt);
+        t[VK_FORMAT_B10G11R11_UFLOAT_PACK32] = mk(PipeFmt::kR11G11B10Float, 4, kSoftNorm);
+        t[VK_FORMAT_E5B9G9R9_UFLOAT_PACK32] = mk(PipeFmt::kR9G9B9E5Float, 4, kTex | kFlt | kSoft);
+        // packed 32-bit ABGR formats: the same bytes as the R8G8B8A8 formats on little-endian
+        t[VK_FORMAT_A8B8G8R8_UNORM_PACK32] = t[VK_FORMAT_R8G8B8A8_UNORM];
+        t[VK_FORMAT_A8B8G8R8_SNORM_PACK32] = t[VK_FORMAT_R8G8B8A8_SNORM];
+        t[VK_FORMAT_A8B8G8R8_UINT_PACK32] = t[VK_FORMAT_R8G8B8A8_UINT];
+        t[VK_FORMAT_A8B8G8R8_SINT_PACK32] = t[VK_FORMAT_R8G8B8A8_SINT];
+        t[VK_FORMAT_A8B8G8R8_SRGB_PACK32] = t[VK_FORMAT_R8G8B8A8_SRGB];
         // vertex attribute formats only
         t[VK_FORMAT_R32G32B32_SFLOAT] = mk(PipeFmt::kR32G32B32Float, 12, kVtx);
         t[VK_FORMAT_R8G8B8A8_USCALED] = mk(PipeFmt::kR8G8B8A8Uscaled, 4, kVtx);
@@ -99,6 +108,7 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R16G16B16A16_SSCALED] = mk(PipeFmt::kR16G16B16A16Sscaled, 8, kVtx);
         t[VK_FORMAT_R32G32B32_UINT] = mk(PipeFmt::kR32G32B32Uint, 12, kVtx);
         t[VK_FORMAT_R32G32B32_SINT] = mk(PipeFmt::kR32G32B32Sint, 12, kVtx);
+        t[VK_FORMAT_A8B8G8R8_USCALED_PACK32] = t[VK_FORMAT_R8G8B8A8_USCALED];
     }
     const uint32_t i = static_cast<uint32_t>(f);
     return i < sizeof(t) / sizeof(t[0]) ? t[i] : none;
@@ -134,11 +144,16 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
     }
     // read-only storage images and texel buffers are texel fetches from (1D) textures
     if (tex && !comp && (fi.aspects & kAspColor)) {
-        p.optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-        p.bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+        p.bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+        // storage access needs a SPIR-V image format; shared-exponent RGB has none
+        if (fi.pipe != abi::PipeFmt::kR9G9B9E5Float) {
+            p.optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+            p.bufferFeatures |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+        }
     }
-    // linear images live in buffer memory: transfers only
-    if (tex && !comp) p.linearTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    // linear images live in buffer memory: transfers only, colour clears through a texture of the slice
+    if (tex && rt && !comp && (fi.aspects & kAspColor))
+        p.linearTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if (fi.vertex) p.bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     return p;
 }

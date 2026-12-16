@@ -432,6 +432,26 @@ template <> struct Px<PipeFmt::kR9G9B9E5Float> {
     static void pack(const float c[4], uint8_t* p) { st32(p, pack_rgb9e5(c)); }
 };
 
+template <> struct Px<PipeFmt::kR10G10B10A2Uint> {
+    static constexpr uint32_t kBytes = 4;
+    static constexpr bool kUnorm = false, kInt = true;
+    static void unpack_i(const uint8_t* p, uint32_t o[4]) {
+        const uint32_t v = ld32(p);
+        o[0] = v & 1023, o[1] = (v >> 10) & 1023, o[2] = (v >> 20) & 1023, o[3] = v >> 30;
+    }
+    static void pack_i(const uint32_t c[4], uint8_t* p) { st32(p, (c[0] & 1023) | (c[1] & 1023) << 10 | (c[2] & 1023) << 20 | c[3] << 30); }
+    static void unpack(const uint8_t* p, float o[4]) {
+        uint32_t v[4];
+        unpack_i(p, v);
+        for (int i = 0; i < 4; ++i) o[i] = static_cast<float>(v[i]);
+    }
+    static void pack(const float c[4], uint8_t* p) {
+        uint32_t v[4];
+        for (int i = 0; i < 4; ++i) v[i] = fmath::isnan(c[i]) ? 0u : static_cast<uint32_t>(fmath::clamp(c[i], 0.0f, 1023.0f));
+        pack_i(v, p);
+    }
+};
+
 // Applies X(name) to every colour format with a Px specialization.
 #define SW_COLOR_FORMATS(X)                                                                                            \
     X(kB8G8R8A8Unorm) X(kR8G8B8A8Unorm) X(kB5G6R5Unorm) X(kB4G4R4A4Unorm) X(kB5G5R5A1Unorm) X(kR8Unorm) X(kR8G8Unorm) \
@@ -440,7 +460,7 @@ template <> struct Px<PipeFmt::kR9G9B9E5Float> {
     X(kR16G16Snorm) X(kR16G16B16A16Snorm) X(kR8Uint) X(kR8Sint) X(kR8G8Uint) X(kR8G8Sint) X(kR8G8B8A8Uint)           \
     X(kR8G8B8A8Sint) X(kR16Uint) X(kR16Sint) X(kR16G16Uint) X(kR16G16Sint) X(kR16G16B16A16Uint) X(kR16G16B16A16Sint) \
     X(kR32Uint) X(kR32Sint) X(kR32G32Uint) X(kR32G32Sint) X(kR32G32B32A32Uint) X(kR32G32B32A32Sint) X(kR8G8B8A8Srgb)  \
-    X(kB8G8R8A8Srgb) X(kR11G11B10Float) X(kR9G9B9E5Float)
+    X(kB8G8R8A8Srgb) X(kR11G11B10Float) X(kR9G9B9E5Float) X(kR10G10B10A2Uint)
 
 // Bit ranges of the R, G, B, A channels inside a pixel (width 0 = absent).
 struct ChanLayout {
@@ -462,6 +482,8 @@ inline bool chan_layout(PipeFmt f, ChanLayout& l) {
     case PipeFmt::kR10G10B10A2Unorm: l = {{0, 10, 20, 30}, {10, 10, 10, 2}}; return true;
     case PipeFmt::kR11G11B10Float: l = {{0, 11, 22, 0}, {11, 11, 10, 0}}; return true;
     case PipeFmt::kB8G8R8A8Srgb: l = {{16, 8, 0, 24}, {8, 8, 8, 8}}; return true;
+    case PipeFmt::kR10G10B10A2Uint: l = {{0, 10, 20, 30}, {10, 10, 10, 2}}; return true;
+    case PipeFmt::kR9G9B9E5Float: return false; // channels share the exponent
     default: break;
     }
     // byte-aligned components in R, G, B, A order

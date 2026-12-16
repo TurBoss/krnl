@@ -1675,6 +1675,17 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             abi::wr_le32(out + 8, static_cast<uint32_t>(r.value)), abi::wr_le32(out + 12, static_cast<uint32_t>(r.value >> 32));
             resp.size = sizeof(r);
         }
+    } else if (op == abi::DrmOp::kShmRelease) {
+        // A bulk upload SHM the client replaced: unmapped here, no longer usable by this client
+        const size_t i = shm_lower(cctx.allowed_shms, req.cs_shm_id);
+        if (!client_can_use_shm(cctx, req.cs_shm_id)) {
+            resp.status = abi::kErrPerm;
+        } else {
+            unmap_client_shm_id(ring, req.cs_shm_id);
+            for (size_t k = i + 1; k < cctx.allowed_shms.size(); ++k) cctx.allowed_shms[k - 1] = cctx.allowed_shms[k];
+            cctx.allowed_shms.pop();
+            resp.status = 0;
+        }
     } else if (op == abi::DrmOp::kBufRead) {
         gpusrv::BoView v;
         uint8_t* out = client_data(ring, cctx, req, req.width, resp.status);

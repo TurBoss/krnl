@@ -266,7 +266,7 @@ void init_unit(TexStage& ts, uint32_t un) {
     const pipe::Texture& t = b.tex;
     FmtFns fn;
     if (!b.bound() || !pipe::fmt_is_texture(t.fmt) || !select_fns(t.fmt, fn) || !t.width || !t.height ||
-        t.width > kMaxExtent || t.height > kMaxExtent || t.depth > kMaxExtent || t.mem.vram > ts.vram_size)
+        (t.width > kMaxExtent && t.target != abi::PipeTexTarget::kBuffer) || t.height > kMaxExtent || t.depth > kMaxExtent || t.mem.vram > ts.vram_size)
         return;
     const uint64_t size = t.mem.size < ts.vram_size - t.mem.vram ? t.mem.size : ts.vram_size - t.mem.vram;
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
@@ -291,7 +291,8 @@ void init_unit(TexStage& ts, uint32_t un) {
     u.last_level = t.max_level < u.base_level ? u.base_level : (t.max_level < u.levels ? t.max_level : u.levels - 1);
     switch (t.target) {
     case abi::PipeTexTarget::k1D:
-    case abi::PipeTexTarget::k1DArray: u.dims = 1; break;
+    case abi::PipeTexTarget::k1DArray:
+    case abi::PipeTexTarget::kBuffer: u.dims = 1; break;
     case abi::PipeTexTarget::k3D: u.dims = 3; break;
     default: u.dims = 2; break;
     }

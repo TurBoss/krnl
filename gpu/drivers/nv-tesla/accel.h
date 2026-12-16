@@ -167,6 +167,7 @@ enum : uint32_t {
     mTicAddress = 0x1574, mZcullRegion = 0x1590, mStencilTwoSide = 0x1594, mMsMode = 0x15d0,
     mVertexBegin = 0x15dc, mVertexEnd = 0x15e0, mEdgeFlag = 0x15e4, mPrimRestart = 0x1644,
     mBuiltinAttrEn = 0x164c, mVpAttrEn = 0x1650, mPointSmooth = 0x1658, mPointRasterRules = 0x165c,
+    mPointSpriteCtrl = 0x1660, mPointCoordReplaceMap = 0x13c0,
     mLineStipple = 0x166c, mLineStippleData = 0x1680, mPolyStipplePattern = 0x1700, mProvokingLast = 0x1684, mTwoSide = 0x1688, mPolyStipple = 0x168c,
     mSetProgramCb = 0x1694, mVpResultMapSize = 0x16ac, mVpRegAllocTemp = 0x16b0, mVpRegAllocResult = 0x16b8,
     mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
@@ -264,11 +265,25 @@ void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
 // Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).
 void resolve(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
+// Upload staging (d.stage): mapped into the channel VM on first use, false without DMA memory.
+bool stage_map(Device& d);
+// Offset of the next upload slot (d.stage.bytes / kSlots) once the GPU finished reading it; stage_used after
+// queueing the copy out of it, stage_drain before the GPU writes the staging.
+bool stage_slot(Device& d, uint32_t& off);
+bool stage_used(Device& d);
+bool stage_drain(Device& d);
+inline uint8_t* stage_cpu(Device& d, uint32_t off) { return const_cast<uint8_t*>(d.stage.cpu) + off; }
 // Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().
 void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side = false);
-inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2;
+// rs_flags: kPipeRsTwoSide, kPipeRsProgPointSize and kPipeRsPointSprite of the draw
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0, uint32_t clip_enable = 0);
+inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9;
+// Interpolant components besides HPOS. Mesa nv50 links 64 slots (60); VP_RESULT_MAP holds 17 words (68 slots),
+// so 64 waits for the vksuite varying probe to pass on a G86.
+inline constexpr uint32_t kVaryingSlots = 60;
+inline constexpr uint32_t kLinkSlots = 4 + kVaryingSlots;
+static_assert(kLinkSlots <= 17 * 4, "VP_RESULT_MAP words in kLinkageWords");
 void emit_program(Pb& pb, const Prog& pr);
 inline constexpr uint32_t kProgramWords = 16;
 void zeta_bind(Pb& pb, const ZSurf* z);

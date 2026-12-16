@@ -267,7 +267,7 @@ void comp_tex_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level,
 void comp_copy_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLint xoff, GLint yoff, GLint zoff,
                          GLint x, GLint y, GLsizei w, GLsizei h) {
     const GlCompImage* im = find(t.serial, level, face);
-    if (!im || !fb_read_ok() || !block_rect(*im, xoff, yoff, w, h) || !w || !h) return;
+    if (!im || !fb_read_pixels_ok() || !block_rect(*im, xoff, yoff, w, h) || !w || !h) return;
     DynArray<uint32_t> px{};
     if (!px.resize(static_cast<size_t>(w) * static_cast<size_t>(h))) return set_err(GL_OUT_OF_MEMORY);
     raw_read(x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, px.data);

@@ -14,7 +14,8 @@ struct UniSym {
     uint32_t sym[2] = {kNone, kNone};
     Type type;     // declared type (from the first stage)
     uint32_t size = 0; // active array size
-    uint32_t slot = kNone, samp = kNone;
+    uint32_t slot[2] = {kNone, kNone}, samp = kNone; // first vec4 slot per stage
+    uint8_t comp[2] = {0, 0};                         // first component of a packed scalar or vector
     uint8_t stages = 0;
     const Shader* init_sh = nullptr; // stage whose declaration has the initializer
     uint32_t init_sym = kNone;
@@ -69,7 +70,8 @@ struct Linker {
     void check_globals();
     void gather_uniforms();
     void layout_uniforms();
-    void flatten(const UniSym& u, const Type& t, Str& name, uint32_t slot, uint32_t samp, uint32_t n, bool top);
+    uint32_t pack_uniforms(int s);
+    void flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* slot, uint32_t samp, uint32_t n, bool top);
     void defaults(const UniSym& u);
     void varyings();
     uint32_t pack_varyings(uint32_t first);
@@ -155,8 +157,50 @@ void Linker::gather_uniforms() {
     }
 }
 
+// Active type of u: arrays trimmed to the active size
+static Type active_type(const UniSym& u) {
+    Type t = u.type;
+    if (t.arr()) t.array = static_cast<int32_t>(u.size);
+    return t;
+}
+
+// Slots of stage s: arrays, matrices, structs and vec4s take whole slots in uniform order, then the
+// other scalars and vectors share slots, largest first, each in the fullest slot it fits (best fit).
+// Returns the slot count.
+uint32_t Linker::pack_uniforms(int s) {
+    uint32_t next = 0;
+    auto packed = [&](const UniSym& u) {
+        const Type& t = u.type;
+        return !t.arr() && t.base != Base::kStruct && t.base != Base::kSampler && t.cols == 1 && t.rows < 4;
+    };
+    for (UniSym& u : unis) {
+        if (u.sym[s] == kNone || packed(u)) continue;
+        const int o = u.sh[0] ? 0 : 1;
+        const uint32_t ns = slots(*u.sh[o], active_type(u));
+        if (ns) u.slot[s] = next, next += ns;
+    }
+    Vec<uint32_t> open[3]; // slots with 1, 2 or 3 free trailing components
+    for (uint8_t n = 3; n >= 1; --n)
+        for (UniSym& u : unis) {
+            if (u.sym[s] == kNone || !packed(u) || u.type.rows != n) continue;
+            uint8_t f = n;
+            while (f <= 3 && open[f - 1].empty()) ++f;
+            if (f <= 3) {
+                u.slot[s] = open[f - 1].back();
+                open[f - 1].pop();
+            } else {
+                u.slot[s] = next++, f = 4;
+            }
+            u.comp[s] = static_cast<uint8_t>(4 - f);
+            if (f > n) open[f - n - 1].push(u.slot[s]);
+        }
+    for (uint32_t f = 1; f <= 3; ++f)
+        if (!open[f - 1].empty()) p.spare[s] = open[f - 1].back() * 4 + 4 - f;
+    return next;
+}
+
 void Linker::layout_uniforms() {
-    uint32_t next = 0, nsamp = 0, ssamp[2] = {0, 0};
+    uint32_t nsamp = 0, ssamp[2] = {0, 0};
     for (UniSym& u : unis) {
         uint32_t size = 0;
         for (int s = 0; s < 2; ++s) {
@@ -166,43 +210,43 @@ void Linker::layout_uniforms() {
             if (a > size) size = a;
         }
         u.size = size;
-        Type t = u.type;
-        if (t.arr()) t.array = static_cast<int32_t>(size);
         const int o = u.sh[0] ? 0 : 1;
-        const uint32_t ns = slots(*u.sh[o], t), nsm = samplers(*u.sh[o], t);
-        if (ns) u.slot = next, next += ns;
+        const uint32_t nsm = samplers(*u.sh[o], active_type(u));
         if (nsm) {
             u.samp = nsamp, nsamp += nsm;
             for (int s = 0; s < 2; ++s)
                 if (u.stages & (1u << s)) ssamp[s] += nsm;
         }
-        for (int s = 0; s < 2; ++s)
-            if (u.sym[s] != kNone) links[s][u.sym[s]] = {u.slot, u.samp, size};
     }
-    if (((vs.flags | fs.flags) & kShTexOffset) && nsamp) p.sampler_lod = next, next += nsamp;
-    p.uniform_vec4s = next, p.uniform_bytes = next * 16;
     const Options& opt = vs.opt;
-    if (next > opt.max_uniform_vec4s) {
-        Str s;
-        s << next << " uniform vec4 slots used, limit is " << opt.max_uniform_vec4s;
-        error("too many uniforms: ", s.c_str());
+    for (int s = 0; s < 2; ++s) {
+        uint32_t n = pack_uniforms(s);
+        if ((st(s).flags & kShTexOffset) && nsamp) p.sampler_lod[s] = n, n += nsamp;
+        p.uniform_vec4s[s] = n;
+        if (n > opt.max_uniform_vec4s) {
+            Str m;
+            m << n << " uniform vec4 slots used in the " << (s ? "fragment" : "vertex") << " shader, limit is "
+              << opt.max_uniform_vec4s;
+            error("too many uniforms: ", m.c_str());
+        }
+        p.defaults[s].resize(static_cast<size_t>(n) * 4);
     }
+    for (UniSym& u : unis)
+        for (int s = 0; s < 2; ++s)
+            if (u.sym[s] != kNone) links[s][u.sym[s]] = {u.slot[s], u.samp, u.size, false, u.comp[s]};
     if (ssamp[0] > opt.max_vertex_texture_units || ssamp[1] > opt.max_texture_image_units || nsamp > 32)
         error("too many samplers");
-    p.defaults.resize(static_cast<size_t>(next) * 4);
     p.samplers.resize(nsamp);
     for (const UniSym& u : unis) {
         const int o = u.sh[0] ? 0 : 1;
         Str name;
         name << u.sh[o]->names.str(u.sh[o]->syms[u.sym[o]].name);
-        Type t = u.type;
-        if (t.arr()) t.array = static_cast<int32_t>(u.size);
-        flatten(u, t, name, u.slot, u.samp, u.size, true);
+        flatten(u, active_type(u), name, u.slot, u.samp, u.size, true);
         defaults(u);
     }
 }
 
-void Linker::flatten(const UniSym& u, const Type& t, Str& name, uint32_t slot, uint32_t samp, uint32_t n, bool top) {
+void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* slot, uint32_t samp, uint32_t n, bool top) {
     const int o = u.sh[0] ? 0 : 1;
     const Shader& sh = *u.sh[o];
     const Type e = t.elem();
@@ -212,13 +256,16 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, uint32_t slot, u
         for (uint32_t i = 0; i < cnt; ++i) {
             if (t.arr()) name << '[' << i << ']';
             const size_t m2 = name.v.size();
-            uint32_t ms = slot + i * slots(sh, e), mp = samp + i * samplers(sh, e);
-            const Struct& s = sh.structs[e.strct];
-            for (uint32_t k = 0; k < s.count; ++k) {
-                const Member& mb = sh.members[s.first + k];
+            uint32_t ms[2], mp = samp + i * samplers(sh, e);
+            for (int s = 0; s < 2; ++s) ms[s] = slot[s] == kNone ? kNone : slot[s] + i * slots(sh, e);
+            const Struct& sd = sh.structs[e.strct];
+            for (uint32_t k = 0; k < sd.count; ++k) {
+                const Member& mb = sh.members[sd.first + k];
                 name << '.' << sh.names.str(mb.name);
                 flatten(u, mb.type, name, ms, mp, 0, false);
-                ms += slots(sh, mb.type), mp += samplers(sh, mb.type);
+                for (int s = 0; s < 2; ++s)
+                    if (ms[s] != kNone) ms[s] += slots(sh, mb.type);
+                mp += samplers(sh, mb.type);
                 name.v.resize(m2);
             }
             name.v.resize(mark);
@@ -240,22 +287,25 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, uint32_t slot, u
             if (samp + i < p.samplers.size())
                 p.samplers[samp + i] = {static_cast<uint32_t>(p.uniforms.size()), i, samp_target(e.samp), u.stages, samp_ret(e.ret)};
     } else {
-        un.offset = slot;
+        for (int s = 0; s < 2; ++s)
+            if (slot[s] != kNone) un.offset[s] = slot[s] * 4 + (top ? u.comp[s] : 0u);
     }
     p.uniforms.push(un);
 }
 
 void Linker::defaults(const UniSym& u) {
-    if (!u.init_sh || u.slot == kNone) return;
+    if (!u.init_sh) return;
     const Shader& sh = *u.init_sh;
     const Symbol& sy = sh.syms[u.init_sym];
     Vec<SlotDesc> sl;
     slot_list(sh, sy.type, sl);
-    Type t = u.type;
-    if (t.arr()) t.array = static_cast<int32_t>(u.size);
-    const uint32_t ns = slots(sh, t);
-    for (uint32_t k = 0; k < sl.size() && k < ns; ++k)
-        for (uint8_t c = 0; c < sl[k].n; ++c) p.defaults[(u.slot + k) * 4 + c] = sh.consts[sy.value + sl[k].comp + c];
+    const uint32_t ns = slots(sh, active_type(u));
+    for (int s = 0; s < 2; ++s) {
+        if (u.slot[s] == kNone) continue;
+        const uint32_t base = u.slot[s] * 4 + u.comp[s];
+        for (uint32_t k = 0; k < sl.size() && k < ns; ++k)
+            for (uint8_t c = 0; c < sl[k].n; ++c) p.defaults[s][base + k * 4 + c] = sh.consts[sy.value + sl[k].comp + c];
+    }
 }
 
 // Packs the components of all varyings with the same interpolation side by side; returns the slots after them
@@ -537,7 +587,7 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
 bool Linker::lower(int s, Module& m) {
     Vec<uint8_t> targets;
     for (const SamplerUnit& u : p.samplers) targets.push(static_cast<uint8_t>(u.target));
-    LowerIn in{&st(s), links[s].data(), p.uniform_vec4s, targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod};
+    LowerIn in{&st(s), links[s].data(), p.uniform_vec4s[s], targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod[s]};
     if (!lower_shader(in, m)) return false;
     for (uint32_t i = 0; i < p.samplers.size(); ++i) p.samplers[i].scalar |= in.scalar_shadow >> i & 1u;
     optimize(m);
@@ -625,12 +675,15 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
         m->inputs.reset(), m->outputs.reset(), m->cbufs.reset(), m->samplers.reset(), m->arrays.reset();
         m->imm.reset(), m->code.reset();
     }
-    out.ok = false, out.uniform_vec4s = out.uniform_bytes = out.varying_vec4s = out.color_outputs = out.flags = 0;
+    out.ok = false, out.varying_vec4s = out.color_outputs = out.flags = 0;
     out.int_outputs = out.clip_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
     out.frag_outputs.reset(), out.captured.reset(), out.capture_decls.reset(), out.capture_separate = false;
     for (uint16_t& s : out.capture_stride) s = 0;
-    out.sampler_lod = kNoSlot;
-    out.strings.reset(), out.uniforms.reset(), out.samplers.reset(), out.attribs.reset(), out.defaults.reset();
+    out.strings.reset(), out.uniforms.reset(), out.samplers.reset(), out.attribs.reset();
+    for (int s = 0; s < 2; ++s) {
+        out.uniform_vec4s[s] = 0, out.spare[s] = out.sampler_lod[s] = kNoSlot;
+        out.defaults[s].reset();
+    }
     out.log.reset();
     Linker l(vs, fs, out);
     out.ok = l.run(binds, nbinds, frag, nfrag, capture);

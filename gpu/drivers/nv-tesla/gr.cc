@@ -117,6 +117,7 @@ void gr_poll_errors(Device& d) {
     // nv50_gr_intr: 0x400704 = subchannel 18:16 | method, 0x400708 data, 0x400814 class
     d.log("gr: status ", stat, " subc/method ", m.rd(0x400704));
     d.log("gr: data ", m.rd(0x400708), " class ", m.rd(0x400814) & 0xffff);
+    if (stat & 0x00100000) d.log("gr: data error code ", m.rd(0x400110)); // nv50_data_error_names
     // nv50_gr_trap_handler: 0x400108 trapped units; M2MF (bit 1) status 0x406800 = NOTIFY/IN/OUT, details follow
     if (stat & 0x00200000) {
         const uint32_t units = m.rd(0x400108);

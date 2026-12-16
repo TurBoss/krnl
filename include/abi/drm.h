@@ -28,6 +28,7 @@ enum class DrmOp : uint32_t {
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
     kPipeQuery    = 11, // Write PipeQueryResult of pipe query handle to client SHM (cs_shm_id, cs_shm_off); flags kPipeQueryWait
     kBufRead      = 12, // Copy width bytes at offset x of BO handle to client SHM (cs_shm_id, cs_shm_off) after prior work
+    kShmRelease   = 13, // The client drops SHM cs_shm_id it presented before: the server unmaps it
 };
 
 // Capability bits reported in DrmResp::caps
@@ -49,6 +50,8 @@ constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;
+// Largest bulk SHM message (request, command stream and payload): uploads in one round trip
+constexpr uint32_t kDrmShmBulkBytes = 16u << 20;
 // Usual size of a client's SHM object: command streams and small transfers. Larger ones save round trips.
 #if (__SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)) || defined(__i386__)
 constexpr uint32_t kDrmShmMaxBytes = 65536u;
@@ -289,11 +292,13 @@ enum class GpuCmdOp : uint16_t {
     kPipeCopyTexBuffer  = 0x0221, // [hdr, flags (kPipeCopy*), tex_handle, level, layer, x, y, w, h, layers, buf_handle,
                                   //  buf_offset, row_bytes, layer_bytes] raw texels (4x4 blocks when compressed) between
                                   //  a texture region and a buffer; layer = first array layer, cube face or 3D slice
-    kPipeSetStreamOut   = 0x0222, // [hdr, nbuffers (0..4, 0 = off), ndecls, PipeStreamBuffer * nbuffers,
+    kPipeSetTexBuffer   = 0x0222, // [hdr, stage, unit, buf_handle (kPipeNone), fmt (PipeFmt), offset, elements]: a
+                                  //  kBuffer texture over a buffer range, elements <= PipeCaps::max_texel_buffer
+    kPipeSetStreamOut   = 0x0223, // [hdr, nbuffers (0..4, 0 = off), ndecls, PipeStreamBuffer * nbuffers,
                                   //  PipeStreamDecl * ndecls (ascending offsets per buffer)]: draws write the vertices
                                   //  of their points, lines and triangles from the start of every buffer range, as
                                   //  long as whole primitives fit in all of them
-    kPipeSetSamples     = 0x0223, // [hdr, mask (bit s enables sample s), flags (kPipeMs*)]
+    kPipeSetSamples     = 0x0224, // [hdr, mask (bit s enables sample s), flags (kPipeMs*)]
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -421,7 +426,8 @@ struct PipeCaps {
     uint32_t samples_bits; // counter bits of PipeQueryType::kSamplesPassed, 0 when samples are not counted
     uint32_t point_size_gran, line_width_gran; // antialiased size steps, f32 bits; 0 = integral sizes only
     uint32_t sample_counts; // supported samples per texel of 2D render targets: bit n (a power of two) for n samples
-    uint32_t reserved[9];
+    uint32_t max_texel_buffer; // elements of a kPipeSetTexBuffer texture; 0 = no buffer textures
+    uint32_t reserved[8];
 };
 static_assert(sizeof(PipeCaps) == 128);
 
@@ -444,6 +450,7 @@ enum class PipeFmt : uint32_t {
     kZ32FloatS8X24Uint, // 8 bytes: the depth, then the stencil in the low byte of the second word
     kBc1Srgb, kBc2Srgb, kBc3Srgb,
     kR11G11B10Float, kR9G9B9E5Float, // red in the low bits; the shared exponent format only samples
+    kR10G10B10A2Uint, // packed 10/10/10/2-bit integer, after the formats above to keep their numbers
     kBc4Unorm, kBc4Snorm, kBc5Unorm, kBc5Snorm, // RGTC: red, red and green
     kCount
 };
@@ -471,7 +478,7 @@ enum class PipeLogicOp : uint32_t {
 enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge, kClamp };
 enum class PipeFilter : uint32_t { kNearest, kLinear };
 enum class PipeMipFilter : uint32_t { kNone, kNearest, kLinear };
-enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect };
+enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kBuffer };
 
 // PipeTexture swizzle selectors
 constexpr uint8_t kPipeSwzR = 0, kPipeSwzG = 1, kPipeSwzB = 2, kPipeSwzA = 3, kPipeSwz0 = 4, kPipeSwz1 = 5;

@@ -78,6 +78,7 @@ constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(V
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
 constexpr size_t kHints            = 8;   // hint targets of glHint
+constexpr size_t kMaxAttribStack   = 16;  // GL_MAX_ATTRIB_STACK_DEPTH
 constexpr size_t kPixelMaps        = 10;  // GL_PIXEL_MAP_I_TO_I .. GL_PIXEL_MAP_A_TO_A
 constexpr size_t kMaxPixelMapTable = 256; // GL_MAX_PIXEL_MAP_TABLE
 constexpr size_t kMaxGlLights      = 8;
@@ -191,23 +192,28 @@ struct GlSampler : GlSampling {
     bool allocated;
 };
 
-struct GlTexture : GlSampling {
+// Texture object parameters (GL 2.1 table 6.16), GL_TEXTURE_BIT state of the bound objects
+struct GlTexParams : GlSampling {
+    GLenum   depth_mode;
+    GLenum   swizzle[4]; // GL_RED .. GL_ALPHA, GL_ZERO, GL_ONE
+    float    priority;
+    int32_t  base_level, max_level;
+    bool     auto_mips;  // GL_GENERATE_MIPMAP
+};
+
+struct GlTexture : GlTexParams {
     bool     allocated;
     bool     immutable;      // glTexStorage*: the images stay as they were specified
     uint32_t storage_levels; // of an immutable texture, 0 for a full mipmap chain
     GLenum   target; // set by the first bind
     uint32_t gem_handle, width, height, depth;
-    GLenum   depth_mode, base_fmt, ifmt;
-    GLenum   swizzle[4]; // GL_RED .. GL_ALPHA, GL_ZERO, GL_ONE
-    float    priority;
-    int32_t  base_level, max_level;
+    GLenum   base_fmt, ifmt;
     uint8_t  tex_fmt; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
     bool     has_mips;
     // Typed copy for the programmable pipeline (B8G8R8A8, full mip chain)
     uint32_t pipe_handle, pipe_levels, pipe_defined; // pipe_defined: bit per uploaded level
     uint32_t pipe_w, pipe_h, pipe_d;                  // level 0 extent of the pipe copy
     abi::PipeFmt pipe_fmt;
-    bool     auto_mips;  // GL_GENERATE_MIPMAP
     uint8_t  pipe_stale; // kPipeStale*: GPU-side changes not yet in the pipe copy
     bool     gem_mips;   // gem_handle holds a mip chain
     bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
@@ -347,6 +353,7 @@ struct GlRbo {
     uint32_t handle, width, height;
     uint32_t rows;               // of the storage, the image is at the bottom
     abi::PipeFmt fmt;
+    uint32_t samples;            // 0 for a single-sampled image
 };
 
 // Colour attachment i is att[kAttColor + i]
@@ -362,7 +369,7 @@ struct GlFbo {
     bool     allocated, created;
     GlAttach att[kAttCount];
     GLenum   draw_bufs[kMaxDrawBuffers], read_buf;
-    uint32_t dummy_color, dummy_w, dummy_h; // fixed-function colour target without colour attachment
+    uint32_t dummy_color, dummy_w, dummy_h, dummy_samples; // fixed-function colour target without colour attachment
 };
 
 // Render target of an attached texture level: top-down like window surfaces, synced to the texture's
@@ -390,6 +397,7 @@ struct GlFbView {
     GLenum   bases[kMaxDrawBuffers];
     abi::PipeFmt fmts[kMaxDrawBuffers];
     uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
+    uint32_t samples;                            // of every attachment, 0 when single-sampled
 };
 
 // Point size, distance attenuation and point sprites (GL 2.1 table 6.7)
@@ -422,7 +430,7 @@ struct GlPixelMode {
 struct SavedAttrib {
     GLbitfield mask;
     // GL_ENABLE_BIT
-    bool depth_test, cull_en, scissor_en, alpha_test, color_sum_en, multisample_en, sample_cov_en;
+    bool depth_test, cull_en, scissor_en, alpha_test, color_sum_en, multisample_en, sample_cov_en, prog_point_size;
     bool lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en, stencil_test;
     bool poly_offset_fill, poly_offset_line, poly_offset_point;
     uint8_t clip_plane_mask;
@@ -437,15 +445,18 @@ struct SavedAttrib {
     uint32_t list_base;
     float sample_cov_val;
     bool sample_cov_inv;
-    GlPixelMode pixel; // GL_PIXEL_MODE_BIT
+    GlPixelMode pixel; // GL_PIXEL_MODE_BIT; the pixel maps are copies owned by the entry
     GLenum read_buffer;
+    DynArray<float> pixel_maps[kPixelMaps];
     // GL_EVAL_BIT
     uint64_t eval_caps;
     uint32_t grid1_n, grid2_n[2];
     float grid1_u[2], grid2_u[2], grid2_v[2];
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
-    bool edge_flag;
+    float cur_index, cur_tex[kMaxTexCoords][4], attr_cur[gpu::pipe::kMaxAttribs][4];
+    float raster_pos[4], raster_color[4], raster_color2[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
+    bool raster_valid, edge_flag;
     // GL_VIEWPORT_BIT
     ViewportState vp;
     // GL_SCISSOR_BIT
@@ -456,9 +467,9 @@ struct SavedAttrib {
     GlBlendState blending; // GL_ENABLE_BIT takes the enables
     GLenum alpha_func, draw_bufs[kMaxDrawBuffers], logic_op;
     GLenum clamp_color[3]; // the vertex mode belongs to GL_LIGHTING_BIT
-    float alpha_ref, blend_color[4], clear_color[4];
+    float alpha_ref, blend_color[4], clear_color[4], clear_index;
     uint32_t clear_int[4];
-    uint32_t clear_rgb;
+    uint32_t clear_rgb, index_mask;
     float clear_accum[4]; // GL_ACCUM_BUFFER_BIT
     // GL_DEPTH_BUFFER_BIT
     bool depth_write;
@@ -487,14 +498,15 @@ struct SavedAttrib {
     bool light_two_side, light_local_viewer;
     // GL_FOG_BIT
     GLenum fog_mode, fog_coord_src;
-    float fog_start, fog_end, fog_density, fog_color[4];
-    // GL_TEXTURE_BIT
+    float fog_start, fog_end, fog_density, fog_index, fog_color[4];
+    // GL_TEXTURE_BIT: unit state and the parameters of the objects bound to each unit
     uint32_t active_tex_unit;
     uint32_t bound_tex[kMaxTexUnits][kTgtCount];
     uint32_t sampler[kMaxTexUnits];
     GlTexEnv env[kMaxTexUnits];
     GLenum gen_mode[kMaxTexUnits][4];
     float gen_obj[kMaxTexUnits][4][4], gen_eye[kMaxTexUnits][4][4];
+    GlTexParams params[kMaxTexUnits][kTgtCount];
 };
 
 // Client vertex array state of GlContext (GL_CLIENT_VERTEX_ARRAY_BIT, GL 2.1 table 6.8)
@@ -565,6 +577,9 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     int32_t   drm_fd, shm_id;
     char*     shm_buf;
     size_t    shm_bytes;
+    int32_t   up_id;    // upload SHM of bulk submissions (0 = none yet), grown up to abi::kDrmShmBulkBytes
+    char*     up_buf;
+    size_t    up_bytes;
     char      driver[16];
     uint32_t  width, height, caps;  // colour and depth BOs: screen pitch, at least the window's height
     uint32_t  win_w, win_h;         // window (default framebuffer), at the bottom left of the BOs
@@ -1066,6 +1081,10 @@ private:
     uint32_t handle_, level_, x_, y_, w_, h_, words_, tile_w_ = 0, tile_h_ = 0, at_x_ = 0, at_y_ = 0;
 };
 
+// Bulk submission: command stream space of at least want bytes (avail on return, nullptr without an upload
+// SHM) after flushing the queued commands; upload_submit sends its first cs_bytes in one round trip.
+uint8_t* upload_cs(size_t want, size_t& avail);
+bool upload_submit(size_t cs_bytes);
 void flush_cs();
 void cs_reserve(size_t bytes);
 void cs_push(uint32_t v);
@@ -1117,6 +1136,13 @@ inline uint32_t max_draw_buffers(const GlContext& g) {
 inline bool multi_target(const GlContext& g) {
     uint32_t b[kMaxDrawBuffers];
     return (g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, b)) > 1u;
+}
+inline uint32_t draw_samples(const GlContext& g) { return g.bound_fbo ? g.dfb.samples : 0u; }
+inline uint32_t read_samples(const GlContext& g) { return g.read_fbo ? g.rfb.samples : 0u; }
+// GL_MAX_SAMPLES, 0 without multisampled render targets
+inline uint32_t max_samples(const GlContext& g) {
+    const uint32_t c = g.glsl ? g.pipe_caps.sample_counts & ~1u : 0u;
+    return c ? 1u << (31 - __builtin_clz(c)) : 0u;
 }
 inline uint32_t active_fb_width(const GlContext& g) { return g.bound_fbo ? g.dfb.width : g.width; }
 inline uint32_t active_fb_height(const GlContext& g) { return g.bound_fbo ? g.dfb.height : g.height; }
@@ -1323,6 +1349,7 @@ void fb_update();
 bool fb_draw_ok();
 bool fb_raster_ok(); // fb_draw_ok() for commands that GL_RASTERIZER_DISCARD discards altogether
 bool fb_read_ok();
+bool fb_read_pixels_ok();
 void fb_apply_coords();
 void fb_color_write();
 // gl_blend.cc
@@ -1445,6 +1472,7 @@ void copy_transfer(abi::PipeFmt fmt, GLenum& format, GLenum& type);
 bool fmt_class_ok(abi::PipeFmt a, abi::PipeFmt b); // both signed, both unsigned integers or neither
 bool sub_format_ok(const GlTexture& t, GLenum format, GLenum type); // sub-image pixels fit the texture, sets the error
 GlTexture* param_tex(GLenum target); // bound texture of a glTexParameter target
+void glsl_init_samples(uint32_t tex, bool zs); // initial contents of a multisampled renderbuffer
 void glsl_clear_color(uint32_t i, const uint32_t v[4]); // draw buffer i to values of its type, float unless integer
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store);
 

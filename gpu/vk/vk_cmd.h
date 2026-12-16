@@ -14,7 +14,7 @@ enum class Op : uint16_t {
     kCopyBuffer, kCopyImage, kBlitImage, kBufferToImage, kImageToBuffer, kUpdateBuffer, kFillBuffer,
     kClearColorImage, kClearDsImage, kClearAttachments, kResolveImage, kEvent,
     kBeginQuery, kEndQuery, kResetQuery, kTimestamp, kCopyQueryResults, kPushConstants,
-    kBeginRenderPass, kNextSubpass, kEndRenderPass, kExecute,
+    kBeginRenderPass, kNextSubpass, kEndRenderPass, kExecute, kWaitEvents,
 };
 
 struct Hdr {
@@ -44,6 +44,7 @@ struct CCopyQuery { QueryPool* pool; uint32_t first, count; Buffer* dst; VkDevic
 struct CPush { uint32_t offset, size; };                                   // + bytes
 struct CBeginRp { RenderPass* rp; Framebuffer* fb; VkRect2D area; uint32_t nclear; }; // + VkClearValue[nclear]
 struct CExecute { uint32_t n; };                                           // + VkCommandBuffer[n]
+struct CWaitEvents { uint32_t n; };                                        // + Event*[n]
 
 inline const void* trailing(const void* payload, size_t payload_size) {
     return static_cast<const uint8_t*>(payload) + ((payload_size + 7u) & ~size_t{7});
