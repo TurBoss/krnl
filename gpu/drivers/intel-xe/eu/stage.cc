@@ -380,6 +380,7 @@ const char* Isel::vs_vec4_prologue() {
         for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = typed(v, Type::kUD);
     }
     if (slots > 30) return "vertex inputs exceed the URB read length";
+    if (!slots) slots = 1; // a read length of 0 locks up the hardware
     p.urb_read_regs = (slots + 1) / 2;
     payload_end = base + slots < kFirstGrf ? kFirstGrf : base + slots;
     return p.vs_attrs.failed() ? "out of memory" : nullptr;

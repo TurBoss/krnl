@@ -77,7 +77,8 @@ bool recover(Engine& e) {
     d.wr(reg::kGdrst, e.reset);
     if (!d.wait(reg::kGdrst, e.reset, 0, 5000)) return d.fail("ring: engine reset timed out");
     *reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsSeqno) = abi::cpu_to_le32(e.seqno);
-    e.ok = ring_start(e) && (!e.setup || e.setup(d));
+    e.ok = ring_start(e); // the setup needs a running ring
+    e.ok = e.ok && (!e.setup || e.setup(d));
     d.log(e.name, ~0ull, e.ok ? ": restarted" : ": disabled");
     return false;
 }
