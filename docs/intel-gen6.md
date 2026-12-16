@@ -198,6 +198,13 @@ What differs from Gen7.5:
     such writes are dropped, with absolute addresses they hit other memory; the machine stopped in a run that did that.
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
+  The shader compiler builds such threads (`eu/compute60.cc`, payload in `eu/cg.h`), the driver does not start them yet. So far
+  they ran on the simulator of the host test only. What they rely on beyond the probe:
+  - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
+    read whose answer is waited for, before each barrier and at the end of the thread.
+  - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
+  - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
+
   Open: indirect dispatch, the group of 60 after a reset at the start, push constants by `MEDIA_CURBE_LOAD`.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
