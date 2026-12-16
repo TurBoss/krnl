@@ -41,7 +41,11 @@ struct LInst {
     bool partial = false;    // writes only some lanes or components: the def also reads the old value
     uint32_t target = 0;     // label id
     uint32_t imp_off = 0, imp_n = 0; // implicit uses in Lir::imp (exit keeps FP outputs alive)
-    [[nodiscard]] bool predicated() const { return kind != Kind::kLabel && g80::predicated(bits) && ((bits >> 39) & 0x1f) != 0; }
+    // in the long immediate form (word 0 & 3 == 1, word 1 & 3 == 3) these bits belong to the immediate
+    [[nodiscard]] bool predicated() const {
+        return kind != Kind::kLabel && !((bits & 3) == 1 && ((bits >> 32) & 3) == 3) && g80::predicated(bits) &&
+               ((bits >> 39) & 0x1f) != 0;
+    }
 };
 
 struct VReg {
