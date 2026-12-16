@@ -1744,8 +1744,8 @@ abi::PipeFmt float_fmt(uint32_t n) {
     return f[n - 1];
 }
 
-// GPU copy of a GL buffer object, refreshed when the CPU copy changed.
-uint32_t mirror(uint32_t id) {
+// GPU copy of a GL buffer object, refreshed when the CPU copy changed. The next command reads bytes [at, at + n).
+uint32_t mirror(uint32_t id, size_t at = 0, size_t n = ~size_t{0}) {
     GlContext& g = ctx();
     GlslState* st = S();
     const GlBuffer* gb = find_buf(g, id);
@@ -1753,6 +1753,7 @@ uint32_t mirror(uint32_t id) {
     Mirror* mp = st->mirrors.ensure(id);
     if (!mp) return 0;
     Mirror& m = *mp;
+    if (gb->seen) glsl_buffer_refresh(id, at, n);
     if (m.gpu) return m.handle;
     const uint32_t bytes = static_cast<uint32_t>(gb->size);
     if (!m.handle || m.bytes < bytes) {
@@ -1760,7 +1761,8 @@ uint32_t mirror(uint32_t id) {
         m.handle = gem_buffer(bytes), m.bytes = bytes, m.dirty = true;
         if (!m.handle) return 0;
     }
-    if (m.dirty) buf_write(m.handle, 0, gb->ptr, bytes);
+    if (m.dirty && gb->seen) __builtin_memcpy(gb->seen, gb->ptr, bytes);
+    if (m.dirty) buf_write(m.handle, 0, gb->seen ? gb->seen : gb->ptr, bytes);
     m.dirty = m.gpu = false;
     return m.handle;
 }
@@ -2298,7 +2300,7 @@ void emit_block_buffers(const ProgObj& p) {
         const sl::UniformBlock& b = src.prg.blocks[i];
         const GlUboBinding& u = g.ubo.bind[src.block_bind[i]];
         const size_t room = ubo_range(u);
-        const uint32_t h = room ? mirror(u.buf) : 0u;
+        const uint32_t h = room ? mirror(u.buf, u.off, room < b.size ? room : b.size) : 0u;
         for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
             if (!b.cbuf[s]) continue;
             uint32_t w[6];
@@ -2382,7 +2384,8 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
         abi::PipeFmt fmt = b.fmt;
         const uint32_t pad = b.s.divisor ? 0u : first;
         if (b.direct) {
-            handle = mirror(b.s.vbo), off = b.s.off + (b.lo - pad) * b.s.stride, stride = b.s.stride;
+            handle = mirror(b.s.vbo, b.s.off + size_t{b.lo} * b.s.stride, size_t{b.n - 1u} * b.s.stride + elem_bytes(b.s.size, b.s.type));
+            off = b.s.off + (b.lo - pad) * b.s.stride, stride = b.s.stride;
             if (!handle) return false;
         } else if (fmt != abi::PipeFmt::kNone) {
             const uint32_t elem = elem_bytes(b.s.size, b.s.type);
@@ -2494,6 +2497,8 @@ void emit_program_state(ProgObj& p) {
     sg_emit(st->sg_raster, kSgRaster, st->sg_prim == prim, [] { emit_raster(); });
     st->sg_prim = prim;
     emit_constants(p);
+    for (uint32_t i = 0; ctx().persistent_maps && i < p.prg.samplers.size(); ++i) // emit_textures() may not run
+        if (GlTexture* t = sampler_tgt(p.prg.samplers[i]) == kTgtBuffer ? sampler_tex(ctx(), p.units[i], kTgtBuffer) : nullptr) glsl_buffer_refresh(t->buffer);
     sg_emit(st->sg_tex, kSgTex, tex_prog, [&p] { emit_textures(p); });
     st->sg_tex_prog = &p;
 }
@@ -2766,7 +2771,7 @@ bool record_begin_gs() {
     uint32_t bufs[abi::kPipeMaxStreamBuffers * 4], nb = 0;
     for (uint32_t i = 0; i < sl::kMaxCaptureBuffers; ++i) {
         if (!(used >> i & 1u)) continue;
-        const uint32_t h = mirror(x.bind[i].buf);
+        const uint32_t h = mirror(x.bind[i].buf, x.bind[i].off, xfb_room(x.bind[i]));
         if (!h) return set_err(GL_OUT_OF_MEMORY), false;
         const uint32_t b[4] = {h, static_cast<uint32_t>(x.bind[i].off), static_cast<uint32_t>(xfb_room(x.bind[i])), prg.capture_stride[i]};
         __builtin_memcpy(bufs + nb++ * 4u, b, sizeof(b));
@@ -2801,7 +2806,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
     uint32_t bufs[abi::kPipeMaxStreamBuffers * 4], *d = bufs;
     for (uint32_t i = 0; i < sl::kMaxCaptureBuffers; ++i) {
         if (!(used >> i & 1u)) continue;
-        const uint32_t stride = prg.capture_stride[i], h = mirror(x.bind[i].buf);
+        const uint32_t stride = prg.capture_stride[i], h = mirror(x.bind[i].buf, x.bind[i].off, xfb_room(x.bind[i]));
         if (!h) return set_err(GL_OUT_OF_MEMORY), false;
         *d++ = h, *d++ = static_cast<uint32_t>(x.bind[i].off + x.verts * stride);
         *d++ = static_cast<uint32_t>(wr * vpp * stride), *d++ = stride;
@@ -4435,6 +4440,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         ibo_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(indices));
         if (!b || !b->ptr || ibo_off > b->size || uint64_t{n} * ib > b->size - ibo_off) return set_err(GL_INVALID_OPERATION);
         glsl_buffer_sync(g.bound_ibo);
+        if (b->seen) glsl_buffer_refresh(g.bound_ibo, ibo_off, size_t{n} * ib);
         src = b->ptr + ibo_off;
     }
     if (!src) return;
@@ -4517,7 +4523,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     if (!prepare(mode, lo + bv, hi + bv, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
     if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi, restart);
-    const uint32_t h = mirror(g.bound_ibo);
+    const uint32_t h = mirror(g.bound_ibo, 0, 0);
     if (!h) return set_err(GL_OUT_OF_MEMORY);
     uint32_t w[7];
     hdr(w, GpuCmdOp::kPipeSetIndexBuffer, 6);
@@ -5494,6 +5500,36 @@ bool glsl_buffer_reserve(uint32_t id) {
     return m.handle != 0u;
 }
 
+void glsl_buffer_refresh(uint32_t id, size_t at, size_t n) {
+    GlslState* st = S();
+    const GlBuffer* b = find_buf(ctx(), id);
+    Mirror* m = st && b && b->seen ? st->mirrors.find(id) : nullptr;
+    if (!m) return; // the first use uploads all of it
+    if (m->dirty || !m->handle) return void(m->gen = ++st->buf_seq);
+    size_t end = n < b->size - (at < b->size ? at : b->size) ? at + n : b->size;
+    const size_t map_end = b->map_off + b->map_len;
+    end = end < map_end ? end : map_end;
+    constexpr size_t kBlock = 64;
+    auto same = [&](size_t p) {
+        const size_t k = end - p < kBlock ? end - p : kBlock;
+        return !__builtin_memcmp(b->ptr + p, b->seen + p, k);
+    };
+    for (size_t p = (at > b->map_off ? at : b->map_off) & ~(kBlock - 1u); p < end; p += kBlock) {
+        if (same(p)) continue;
+        const size_t from = p;
+        while (p < end && !same(p)) p += kBlock;
+        const size_t k = (p < end ? p : end) - from;
+        __builtin_memcpy(b->seen + from, b->ptr + from, k); // the client may go on writing
+        buf_write(m->handle, static_cast<uint32_t>(from), b->seen + from, static_cast<uint32_t>(k));
+        m->gen = ++st->buf_seq;
+    }
+}
+
+void glsl_maps_sync() {
+    if (ctx().persistent_maps)
+        ctx().buffers.each([](uint32_t id, GlBuffer& b) { if (b.mapped && !b.locked()) glsl_buffer_sync(id); });
+}
+
 void glsl_buffer_changed(uint32_t id) {
     GlslState* st = S();
     Mirror* mp = st ? st->mirrors.ensure(id) : nullptr;
@@ -5592,7 +5628,11 @@ void glsl_buffer_sync(uint32_t id) {
     GlBuffer* b = find_buf(g, id);
     m->gpu = false;
     if (!b || !b->ptr) return;
-    if (!buf_read(h, b->ptr, b->size)) set_err(GL_OUT_OF_MEMORY);
+    Vec<uint8_t> now;
+    if (!(b->seen ? now.resize(b->size) && buf_read(h, now.data(), b->size) : buf_read(h, b->ptr, b->size))) return set_err(GL_OUT_OF_MEMORY);
+    // Around what the GPU wrote the client may have written through its mapping
+    for (size_t i = 0; i < now.size(); ++i)
+        if (now[i] != b->seen[i]) b->ptr[i] = b->seen[i] = now[i];
 }
 
 const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind, bool* linked) {

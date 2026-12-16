@@ -437,7 +437,7 @@ void invalidate_buffer(GLuint buffer, const GLintptr* offset, GLsizeiptr length)
     if (!b || !b->allocated) return set_err(GL_INVALID_VALUE);
     const size_t at = offset ? static_cast<size_t>(*offset) : 0u, n = offset ? static_cast<size_t>(length) : b->size;
     if (offset && (*offset < 0 || length < 0 || at > b->size || n > b->size - at)) return set_err(GL_INVALID_VALUE);
-    if (b->mapped && at < b->map_off + b->map_len && b->map_off < at + n) return set_err(GL_INVALID_OPERATION);
+    if (b->locked() && at < b->map_off + b->map_len && b->map_off < at + n) return set_err(GL_INVALID_OPERATION);
 }
 
 void invalidate_texture(GLuint texture, GLint level, const TexRegion* sub) {

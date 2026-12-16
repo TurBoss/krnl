@@ -33,7 +33,7 @@ bool xfb_mode_ok(GLenum mode) {
     const uint32_t used = x.active ? glsl_capture_buffers() : 0u;
     for (uint32_t i = 0; ok && used >> i; ++i) {
         const GlBuffer* b = !(used >> i & 1u) ? nullptr : find_buf(g, x.bind[i].buf);
-        ok = !b || !b->mapped;
+        ok = !b || !b->locked();
     }
     if (!ok) set_err(GL_INVALID_OPERATION);
     return ok;

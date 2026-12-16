@@ -1342,7 +1342,7 @@ void glDestroyContext() {
     fb_release_all();
     for (size_t i = 0; i < g.textures.count; ++i) close_bo(g.textures[i].gem_handle);
     for (GlTexture& t : g.def_tex) close_bo(t.gem_handle), t = {};
-    g.buffers.each([](uint32_t, GlBuffer& b) { usr::free(b.ptr); });
+    g.buffers.each([](uint32_t, GlBuffer& b) { usr::free(b.ptr), usr::free(b.seen); });
     g.textures.release();
     g.buffers.release();
     g.buf_names.release();
@@ -5277,6 +5277,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             }
             for (GlVertexAttrib& a : g.attribs)
                 if (a.vbo == id) a.vbo = 0u, a.ptr = nullptr;
+            if (bp->mapped) buffer_unmap(id, *bp);
             if (buffer_in_vao(id) || buffer_in_texture(id)) bp->deleted = true, ++g.deleted_bufs;
             else buffer_free(id);
         }
@@ -5310,13 +5311,22 @@ GlBuffer* target_buf(GLenum target, uint32_t* id = nullptr) {
 }
 } // namespace
 
+namespace {
+void buffer_data(uint32_t bid, GlBuffer& bo, ptrdiff_t size, const void* data, GLenum usage);
+}
+
 void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage) {
     if (begin_reject()) return;
     if (size < 0) { set_err(GL_INVALID_VALUE); return; }
     uint32_t bid = 0;
     GlBuffer* bp = target_buf(target, &bid);
     if (!bp) return;
-    GlBuffer& bo = *bp;
+    if (bp->immutable) return set_err(GL_INVALID_OPERATION);
+    buffer_data(bid, *bp, size, data, usage);
+}
+
+namespace {
+void buffer_data(uint32_t bid, GlBuffer& bo, ptrdiff_t size, const void* data, GLenum usage) {
     bo.usage = usage;
     bo.mapped = false, bo.map_access = 0, bo.map_off = bo.map_len = 0;
     const size_t sz = (static_cast<size_t>(size) + 15u) & ~size_t{15u};
@@ -5347,6 +5357,23 @@ void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage)
         set_err(GL_OUT_OF_MEMORY);
     }
 }
+} // namespace
+
+// GL_ARB_buffer_storage
+void glBufferStorage(GLenum target, GLsizeiptr size, const GLvoid* data, GLbitfield flags) {
+    if (begin_reject()) return;
+    uint32_t id = 0;
+    GlBuffer* bp = target_buf(target, &id);
+    if (!bp) return;
+    const GLbitfield rw = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT;
+    if (size <= 0 || (flags & ~(rw | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | GL_DYNAMIC_STORAGE_BIT | GL_CLIENT_STORAGE_BIT)) ||
+        ((flags & GL_MAP_PERSISTENT_BIT) && !(flags & rw)) || ((flags & GL_MAP_COHERENT_BIT) && !(flags & GL_MAP_PERSISTENT_BIT)))
+        return set_err(GL_INVALID_VALUE);
+    if (bp->immutable) return set_err(GL_INVALID_OPERATION);
+    const ErrScope err;
+    buffer_data(id, *bp, size, data, GL_DYNAMIC_DRAW);
+    if (err.ok()) bp->immutable = true, bp->storage = flags;
+}
 
 void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void* data) {
     if (begin_reject()) return;
@@ -5357,7 +5384,7 @@ void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void
     if (offset < 0 || size < 0 || static_cast<size_t>(offset) > bo.size ||
         static_cast<size_t>(size) > bo.size - static_cast<size_t>(offset))
         return set_err(GL_INVALID_VALUE);
-    if (bo.mapped) return set_err(GL_INVALID_OPERATION);
+    if (bo.locked() || (bo.immutable && !(bo.storage & GL_DYNAMIC_STORAGE_BIT))) return set_err(GL_INVALID_OPERATION);
     if (!size || !data || !bo.ptr) return;
     glsl_buffer_sync(bid);
     __builtin_memcpy(bo.ptr + static_cast<size_t>(offset), data, static_cast<size_t>(size));
@@ -5371,7 +5398,7 @@ void glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_
     GlBuffer* src = target_buf(read_target, &src_id);
     GlBuffer* dst = src ? target_buf(write_target, &dst_id) : nullptr;
     if (!dst) return;
-    if (src->mapped || dst->mapped) return set_err(GL_INVALID_OPERATION);
+    if (src->locked() || dst->locked()) return set_err(GL_INVALID_OPERATION);
     const size_t r = static_cast<size_t>(read_offset), w = static_cast<size_t>(write_offset), n = static_cast<size_t>(size);
     if (read_offset < 0 || write_offset < 0 || size < 0 || r > src->size || n > src->size - r || w > dst->size ||
         n > dst->size - w || (src_id == dst_id && r < w + n && w < r + n))
@@ -5397,7 +5424,7 @@ static void clear_buffer(GLenum target, bool all, GLenum ifmt, GLintptr offset, 
     if (all) offset = 0, size = static_cast<GLsizeiptr>(b->size);
     const size_t at = static_cast<size_t>(offset), bytes = static_cast<size_t>(size);
     if (offset < 0 || size < 0 || at > b->size || bytes > b->size - at || at % n || bytes % n) return set_err(GL_INVALID_VALUE);
-    if (b->mapped && at < b->map_off + b->map_len && b->map_off < at + bytes) return set_err(GL_INVALID_OPERATION);
+    if (b->locked() && at < b->map_off + b->map_len && b->map_off < at + bytes) return set_err(GL_INVALID_OPERATION);
     if (!bytes || !b->ptr) return;
     glsl_buffer_sync(id);
     uint8_t* p = b->ptr + at;
@@ -5920,7 +5947,7 @@ void glGetBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, void* d
     if (offset < 0 || size < 0 || static_cast<size_t>(offset) > bp->size ||
         static_cast<size_t>(size) > bp->size - static_cast<size_t>(offset))
         return set_err(GL_INVALID_VALUE);
-    if (bp->mapped) return set_err(GL_INVALID_OPERATION);
+    if (bp->locked()) return set_err(GL_INVALID_OPERATION);
     if (!data || !size || !bp->ptr) return;
     glsl_buffer_sync(bid);
     __builtin_memcpy(data, bp->ptr + static_cast<size_t>(offset), static_cast<size_t>(size));
@@ -5949,6 +5976,8 @@ void glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64* params) {
     case GL_BUFFER_ACCESS_FLAGS: *params = static_cast<GLint>(bp->map_access); break;
     case GL_BUFFER_MAP_OFFSET:   *params = static_cast<GLint64>(bp->map_off); break;
     case GL_BUFFER_MAP_LENGTH:   *params = static_cast<GLint64>(bp->map_len); break;
+    case GL_BUFFER_IMMUTABLE_STORAGE: *params = bp->immutable; break;
+    case GL_BUFFER_STORAGE_FLAGS: *params = bp->storage; break;
     default:                     set_err(GL_INVALID_ENUM); break;
     }
 }
@@ -6253,7 +6282,7 @@ void glint::buffer_free(uint32_t id) {
     GlBuffer* b = find_buf(ctx(), id);
     if (!b) return;
     glsl_buffer_deleted(id);
-    usr::free(b->ptr);
+    usr::free(b->ptr), usr::free(b->seen);
     *b = GlBuffer{};
     ctx().buf_names.remove(id);
 }
@@ -6705,16 +6734,25 @@ GLvoid* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbi
     if (!bp) return nullptr;
     GlBuffer& bo = *bp;
     if (offset < 0 || length <= 0 || static_cast<size_t>(offset) > bo.size ||
-        static_cast<size_t>(length) > bo.size - static_cast<size_t>(offset) || (access & ~0x3fu))
+        static_cast<size_t>(length) > bo.size - static_cast<size_t>(offset) || (access & ~0xffu))
         return set_err(GL_INVALID_VALUE), nullptr;
     const bool rd = access & GL_MAP_READ_BIT, wr = access & GL_MAP_WRITE_BIT;
     if (bo.mapped || (!rd && !wr) ||
         (rd && (access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT))) ||
-        ((access & GL_MAP_FLUSH_EXPLICIT_BIT) && !wr))
+        ((access & GL_MAP_FLUSH_EXPLICIT_BIT) && !wr) ||
+        (access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT) &
+         ~(bo.immutable ? bo.storage : GLbitfield{GL_MAP_READ_BIT | GL_MAP_WRITE_BIT})))
         return set_err(GL_INVALID_OPERATION), nullptr;
     if (!bo.ptr) return set_err(GL_OUT_OF_MEMORY), nullptr;
     flush_tris();
     glsl_buffer_sync(bid);
+    // Every persistent mapping is coherent: commands compare what they read with the contents earlier ones were given
+    if (wr && (access & GL_MAP_PERSISTENT_BIT)) {
+        bo.seen = static_cast<uint8_t*>(usr::malloc(bo.size));
+        if (!bo.seen) return set_err(GL_OUT_OF_MEMORY), nullptr;
+        __builtin_memcpy(bo.seen, bo.ptr, bo.size);
+    }
+    if (access & GL_MAP_PERSISTENT_BIT) ++ctx().persistent_maps;
     bo.mapped = true, bo.map_access = access;
     bo.map_off = static_cast<size_t>(offset), bo.map_len = static_cast<size_t>(length);
     return bo.ptr + bo.map_off;
@@ -6749,10 +6787,16 @@ GLboolean glUnmapBuffer(GLenum target) {
     GlBuffer* bp = target_buf(target, &bid);
     if (!bp) return GL_FALSE;
     if (!bp->mapped) return set_err(GL_INVALID_OPERATION), GL_FALSE;
-    const bool wrote = bp->map_access & GL_MAP_WRITE_BIT;
-    bp->mapped = false, bp->map_access = 0, bp->map_off = bp->map_len = 0;
-    if (wrote) glsl_buffer_changed(bid);
+    buffer_unmap(bid, *bp);
     return GL_TRUE;
+}
+
+void glint::buffer_unmap(uint32_t id, GlBuffer& b) {
+    const bool wrote = (b.map_access & GL_MAP_WRITE_BIT) && !b.seen;
+    if (!b.locked()) --ctx().persistent_maps;
+    if (b.seen) glsl_buffer_sync(id), glsl_buffer_refresh(id), usr::free(b.seen), b.seen = nullptr;
+    b.mapped = false, b.map_access = 0, b.map_off = b.map_len = 0;
+    if (wrote) glsl_buffer_changed(id);
 }
 
 // Pixel operations with a pixel buffer bound take their pointer as an offset into it (GL 2.1 sections 3.6.1, 4.3.5);
@@ -6770,7 +6814,7 @@ bool glint::px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void
     if (!id) return true;
     const GlBuffer* bp = find_buf(g, id);
     const uint64_t off = reinterpret_cast<uintptr_t>(p);
-    if (!bp || bp->mapped || (off & (elem - 1u)) || off > bp->size || bytes > bp->size - off)
+    if (!bp || bp->locked() || (off & (elem - 1u)) || off > bp->size || bytes > bp->size - off)
         return set_err(GL_INVALID_OPERATION), false;
     glsl_buffer_sync(id);
     p = bp->ptr ? bp->ptr + off : nullptr;
@@ -6818,6 +6862,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetProgramPipelineiv),
         GL_PROC(glValidateProgramPipeline),
         GL_PROC(glGetProgramPipelineInfoLog),
+        GL_PROC(glBufferStorage),
         GL_PROC(glGetProgramBinary),
         GL_PROC(glProgramBinary),
         GL_PROC(glGetProgramInterfaceiv),

@@ -19,6 +19,7 @@ uint32_t sync_query(GLsync s) { return kSyncQuery + static_cast<uint32_t>(reinte
 bool poll(GLsync s, GlSync& o) {
     uint64_t v;
     if (!o.signaled) o.signaled = query_poll(sync_query(s), false, v) != QueryPoll::kPending;
+    if (o.signaled) glsl_maps_sync();
     return o.signaled;
 }
 
@@ -48,7 +49,7 @@ const uint8_t* indirect_cmds(const GLvoid* indirect, uint32_t words, GLsizei dra
     if (!g.bound_indirect) return static_cast<const uint8_t*>(indirect); // client memory in compatibility contexts
     const GlBuffer* b = find_buf(g, g.bound_indirect);
     const uint64_t last = uint64_t{static_cast<uint32_t>(draws) - 1u} * stride;
-    if (!b || !b->ptr || b->mapped || at > b->size || bytes > b->size - at || last > b->size - at - bytes)
+    if (!b || !b->ptr || b->locked() || at > b->size || bytes > b->size - at || last > b->size - at - bytes)
         return set_err(GL_INVALID_OPERATION), nullptr;
     glsl_buffer_sync(g.bound_indirect);
     return b->ptr + at;
@@ -98,6 +99,7 @@ void glint::sync_finish() {
     uint64_t v;
     PollWait w;
     while (query_poll(kFinishQuery, false, v) == QueryPoll::kPending) w.pause();
+    glsl_maps_sync();
 }
 
 // Earlier commands reach the server first but need not have completed

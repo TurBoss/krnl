@@ -119,6 +119,12 @@ struct GlBuffer {
     bool     texels = false;  // was attached to a buffer texture
     GLbitfield map_access = 0; // GL_MAP_*_BIT of the current mapping
     size_t   map_off = 0, map_len = 0;
+    bool     immutable = false; // made by glBufferStorage with the flags of storage
+    GLbitfield storage = 0;
+    uint8_t* seen = nullptr;  // while mapped persistently for writing: the contents commands issued so far were given
+
+    // A mapping that keeps the buffer from being used otherwise
+    bool locked() const { return mapped && !(map_access & GL_MAP_PERSISTENT_BIT); }
 };
 
 // Fence sync object (ARB_sync): server query kSyncQuery + index
@@ -792,6 +798,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<GlVao*> vaos;        // by name - 1
     GlArrayState*    vao_default; // arrays of object 0 while another one is bound
     uint32_t         bound_vao, deleted_bufs;
+    uint32_t         persistent_maps; // buffers with a persistent mapping
 
     // Lighting, material & fog
     GlLight    lights[kMaxGlLights];
@@ -1557,6 +1564,7 @@ inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
+void buffer_unmap(uint32_t id, GlBuffer& b);
 void glsl_imm_begin(GLenum mode);
 void glsl_imm_vertex(float x, float y, float z, float w);
 void glsl_imm_end();
@@ -1654,6 +1662,10 @@ void copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
                      GLsizei height);
 bool tex_pipe_primary(const GlTexture& t);
 void glsl_buffer_changed(uint32_t id);
+// What the client wrote to bytes [at, at + n) through a persistent mapping since the last command that read them
+void glsl_buffer_refresh(uint32_t id, size_t at = 0, size_t n = ~size_t{0});
+// Persistently mapped buffers the GPU wrote become current for the client
+void glsl_maps_sync();
 void glsl_buffer_deleted(uint32_t id);
 bool glsl_clear(GLbitfield mask, bool force);
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],

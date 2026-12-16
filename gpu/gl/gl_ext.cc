@@ -51,6 +51,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_ES2_compatibility", kGlsl},
     {"GL_ARB_base_instance", kInstancing},
     {"GL_ARB_blend_func_extended", kDualSrc},
+    {"GL_ARB_buffer_storage", kGlsl},
     {"GL_ARB_clear_buffer_object", kGlsl},
     {"GL_ARB_clear_texture", kImgRaw},
     {"GL_ARB_color_buffer_float", kColorFloat},

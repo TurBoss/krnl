@@ -2861,6 +2861,16 @@ GLint glGetProgramResourceLocationIndex(GLuint program, GLenum programInterface,
 void glGetProgramBinary(GLuint program, GLsizei bufSize, GLsizei *length, GLenum *binaryFormat, GLvoid *binary);
 void glProgramBinary(GLuint program, GLenum binaryFormat, const GLvoid *binary, GLsizei length);
 
+// GL_ARB_buffer_storage
+#define GL_MAP_PERSISTENT_BIT                  0x0040u
+#define GL_MAP_COHERENT_BIT                    0x0080u
+#define GL_DYNAMIC_STORAGE_BIT                 0x0100u
+#define GL_CLIENT_STORAGE_BIT                  0x0200u
+#define GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT    0x00004000u
+#define GL_BUFFER_IMMUTABLE_STORAGE            0x821F
+#define GL_BUFFER_STORAGE_FLAGS                0x8220
+void glBufferStorage(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfield flags);
+
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 
