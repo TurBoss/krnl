@@ -539,6 +539,45 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   the order of the queries, with or without draws. The first counted draw of an interval stores the begin value and every counted draw the
   end value, in the draw's own batch, so begin and end need no submission. Only counted draws set
   `3DSTATE_WM` StatisticsEnable: clears, blits and shadow copies never count.
+- **Dual source blending** (`Sem::kColor1`, Vulkan `dualSrcBlend`): the render target message carries both colours, which
+  only SIMD8 messages can, so such programs have no SIMD16 kernel. Target 0 only. The `SRC1` factors are switched off for
+  programs without a second colour, where the hardware does not allow them.
+- **Timestamps** (`PipeQueryType::kTimestamp`): `PIPE_CONTROL` stores the time stamp counter after all commands before it,
+  scaled to nanoseconds. libvk uses the query for `vkCmdWriteTimestamp` and reports `timestampValidBits` from
+  `PipeCaps::timer_bits`, with 0 and no time where a pipe has no timer.
+- **Sample shading** (`kPipeFeat2SampleShading`, Vulkan `sampleRateShading`; Gfx12 only so far): a program runs once per
+  sample when the shader reads `Sem::kSampleId` or `kSamplePos` or has `Io::sample` inputs (`shader::per_sample`), or when
+  `min_shading` of `kPipeSetSamples` asks for more than one invocation per pixel, which then is one per sample. Programs that
+  depend on the sample count are variants (`VarKey::samples`).
+  - The hardware allows one dispatch width per sample: the SIMD16 kernel alone as KSP 0, or SIMD8 without one.
+  - Payload: sample ids in g1.0 (four bits per subspan), then behind depth and W the sample positions
+    (`POSOFFSET_SAMPLE`, a byte per coordinate in 1/16 pixel) and the coverage mask (`ICMS_NORMAL`). The mask is that of the
+    pixel, per sample the shader keeps the bit of its own. FragCoord.xy is the pixel corner plus the sample position;
+    FragCoord.z comes with the payload, with the interpolation mode left at its default as in Mesa.
+  - Barycentrics at the sample instead of the pixel centre; centroid inputs stay.
+  - `InterpC` uses the centroid barycentrics of the payload. `InterpS` and `InterpO` ask the pixel interpolator: a shared
+    offset for a constant sample, offsets per pixel otherwise, in 1/16 pixel from the centre (-8 to 7). Sample positions come
+    from a table in immediates, the same that `3DSTATE_SAMPLE_PATTERN` programs.
+  - A written `Sem::kSampleMask` is a GRF of words between source 0 alpha and the colours of every render target write
+    (`oMaskPresenttoRenderTarget`).
+- **Viewport arrays** (`kPipeFeat2MultiViewport`, Vulkan `multiViewport`; Gfx12 only so far): `kPipeSetViewports` sets up to
+  16 viewports and scissors, `DrawSetup::view`. SF_CLIP_VIEWPORT, CC_VIEWPORT (depth range) and SCISSOR_RECT are arrays of
+  `views` elements; a view without scissor gets the whole range while another one has one.
+  - `Sem::kViewport` is dword 2 of the VUE header, beside the layer in dword 1; vertex shaders may write both without a
+    geometry shader (`kPipeFeat2VertexLayer`, `VK_EXT_shader_viewport_index_layer`). Fragment shaders read it from bits 30:27
+    of g1.1.
+  - `MaximumVPIndex` is the last view, the hardware takes index 0 for anything above it. It is 0 without a shader that writes
+    the index.
+- **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
+  blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
+  them with `gpu/core/util/bptc.h`.
+- **Storage buffers of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, read only): vertex, geometry and fragment programs
+  read them like compute programs, with untyped messages to RAW surfaces at `kBtBuf` + binding. The hardware checks the bounds;
+  unbound ones are null surfaces and read 0. Draws, transfers and dispatches that write what the open draws read start a new
+  batch, every batch ends with a data cache flush and begins with the invalidation.
+- **Range of a storage buffer** in every stage: `RENDER_SURFACE_STATE` holds 32 bits of bytes for RAW buffers (Width 7, Height
+  14, Depth 11 bits), so `max_storage_range` is 4 GiB - 4, the last dword a 32-bit byte address reaches. Haswell announces
+  neither of the two.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array
@@ -562,7 +601,7 @@ Gfx12.0 still runs compute shaders on the media pipeline (`GPGPU_WALKER`, not th
   always take 16. 64 threads at most, so 1024 invocations.
 - **Payload:** g0 (workgroup id in dwords 1, 6 and 7, barrier id in 2), push constants as cross-thread constants, then one GRF of
   16-bit local ids per thread and dimension that is used. The driver writes the ids, x fastest.
-- **Storage buffers:** RAW surfaces, bounds checked by the hardware. Unbound ones are null surfaces.
+- **Storage buffers:** RAW surfaces, bounds checked by the hardware. Unbound ones are null surfaces. Ranges as for graphics stages.
 - **Images:** the linear texels of the level as typed buffer surfaces of up to 2^27 texels each. The shader checks the
   coordinates against (width, height, layers, row length) in a driver constant. Formats without typed messages (BGRA8, 565,
   4444, 5551, 10:10:10:2, sRGB, R11G11B10) are packed and unpacked by the shader from R16_UINT or R32_UINT, so programs with

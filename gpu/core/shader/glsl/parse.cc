@@ -1111,6 +1111,12 @@ uint32_t Parser::primary() {
             error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced'");
             return err_node(t);
         }
+        if (const Bi b = sh.syms[e->id].bi; b >= Bi::kSampleId && b <= Bi::kSampleMask && !ext[kExtSampleShading]) {
+            Str m;
+            m << sh.names.str(t.val) << " requires '#extension GL_ARB_sample_shading'";
+            error(t, m.c_str());
+            return err_node(t);
+        }
         return sym_ref(e->id, t);
     }
     default:

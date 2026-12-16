@@ -1600,9 +1600,9 @@ $(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc $(VK_HDRS) $(USER_VK_LIB) user/commo
 # Vulkan conformance suite: built with the system, deployed over NFS (not in the initrd)
 all: $(USER_DIR)/vksuite.elf
 
-$(USER_DIR)/vksuite.elf: user/vksuite/main.cc user/vksuite/shaders.h $(VK_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/vksuite.elf: user/vksuite/main.cc user/vksuite/shaders.h gpu/core/util/bptc.h $(VK_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Iuser/vksuite -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vksuite -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vksuite.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing

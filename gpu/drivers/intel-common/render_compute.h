@@ -30,8 +30,6 @@ struct ComputeThreads {
 template <class Hw> bool compute_surfaces(Batch& b, const ComputeSetup& s, StageState& st, uint32_t& scratch) {
     const eu::Program& p = s.cs->prog;
     st.nbt = bt_entries(p, false, 0);
-    for (uint32_t k = 0; k < eu::kMaxBufs; ++k)
-        if (s.buf_mask >> k & 1 && eu::kBtBuf + k >= st.nbt) st.nbt = eu::kBtBuf + k + 1;
     if (s.image_end > st.nbt) st.nbt = s.image_end;
     uint32_t* q = nullptr;
     st.bt = b.alloc((st.nbt ? st.nbt : 1) * 4, 32, &q);
@@ -47,11 +45,6 @@ template <class Hw> bool compute_surfaces(Batch& b, const ComputeSetup& s, Stage
         if (q) b.state[st.bt / 4 + bti] = off;
         return q != nullptr;
     };
-    for (uint32_t k = 0; k < eu::kMaxBufs; ++k) {
-        if (!s.buf[k].bytes) continue;
-        if (!surface(eu::kBtBuf + k)) return false;
-        Hw::raw(q, s.buf[k].addr, s.buf[k].bytes);
-    }
     for (const ComputeSetup::ImageSurf& i : s.images) {
         if (!surface(i.bti)) return false;
         if (i.surf.pitch == 1 && !i.surf.format) Hw::raw(q, i.surf.addr, i.surf.width);

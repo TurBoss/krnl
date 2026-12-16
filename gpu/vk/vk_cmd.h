@@ -24,8 +24,8 @@ struct Hdr {
 };
 
 struct CBindPipeline { Pipeline* p; uint32_t compute; };
-struct CViewport { VkViewport vp; };
-struct CScissor { VkRect2D sc; };
+struct CViewport { VkViewport vp; uint32_t index; };
+struct CScissor { VkRect2D sc; uint32_t index; };
 struct CFloat { float v[4]; };
 struct CStencil { uint32_t which, faces, value; }; // which: 0 compare mask, 1 write mask, 2 reference
 struct CBindSets { PipelineLayout* layout; uint32_t first, count, ndyn, compute; }; // + DescriptorSet*[count] + uint32_t[ndyn]
