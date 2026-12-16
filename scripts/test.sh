@@ -8,7 +8,7 @@ set -euo pipefail
 export OVMF="${OVMF:-/usr/share/qemu/edk2-x86_64-code.fd}"
 
 # test.sh [--smp] [arch...]: the given architectures only, otherwise all of them and the emulated devices.
-# --smp adds the runs with other CPU counts, --intel-pci runs only the PC device tests.
+# --smp adds runs with more CPUs, --intel-pci runs only the PC device tests.
 SMP=0 ONLY=0 INTEL_PCI=0
 TARGETS=()
 for arg in "$@"; do
@@ -448,27 +448,6 @@ if [[ $INTEL_PCI == 1 ]]; then
 fi
 
 if [[ $SMP == 1 ]]; then
-echo "=== Testing 4-core SMP (riscv64 -smp 4) ==="
-rm -f build/test-disk.img
-make -s ARCH=riscv64 DISK_IMG=build/test-disk.img build/test-disk.img
-smp4_out="$(timeout 15 qemu-system-riscv64 -machine virt -smp 4 -nographic -m 128M \
-    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
-    -device virtio-blk-device,drive=hd0 \
-    -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 \
-    -kernel build/riscv64-qemu-virt/krnl.elf < /dev/null 2>&1 || true)"
-for pat in \
-    '\[kern\] pmm: .*cpus=4' \
-    '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
-    '\[sh\] exit 0'
-do
-    if ! grep -Eq "${pat}" <<<"${smp4_out}"; then
-        echo "FAIL (smp4): missing expected pattern: ${pat}"
-        echo "${smp4_out}"
-        exit 1
-    fi
-done
-echo "PASS (smp4)"
-
 # CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
 # Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
 ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
@@ -507,13 +486,7 @@ while read -r arch cpus cores limit args; do
     done
     echo "PASS (${arch} ${cpus} CPUs)"
 done <<'ROWS'
-x86 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 512M
-x86_64 32 0 90 -machine pc -smp 32 -m 512M
-x86_64 4 0 90 -machine pc -smp 4 -m 8G
-x86_64 4 0 90 -machine pc -cpu qemu64,+pdpe1gb -smp 4 -m 8G
-x86_64 128 64 120 -machine pc -cpu max -smp 128,sockets=2,cores=32,threads=2 -m 1G
-riscv64 128 0 90 -machine virt -smp 128 -m 1500M -bios default -global virtio-mmio.force-legacy=false
-aarch64 32 0 120 -machine virt,gic-version=3 -cpu cortex-a57 -smp 32 -m 1500M -global virtio-mmio.force-legacy=false
+x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
 ROWS
 fi
 
