@@ -21,7 +21,7 @@
 
 namespace soft {
 
-constexpr uint32_t kUnits = 3; // texture units at most
+constexpr uint32_t kUnits = 4; // texture units at most
 
 namespace P = gpu::pipe;
 namespace G = gpu::shader::glsl;
@@ -171,16 +171,16 @@ inline std::string fragment_glsl(const P::Fixed& f, uint32_t units, const abi::P
 struct Prog {
     G::Program p;
     std::vector<uint8_t> wire[2];
-    int unit[kUnits] = {-1, -1, -1}; // IR sampler of t0, t1, t2
+    int unit[kUnits] = {-1, -1, -1, -1}; // IR sampler of t0 to t3
 };
 inline std::unique_ptr<Prog> build(const std::string& vs, const std::string& fs) {
     G::Shader a, b;
     G::Options o;
     o.max_version = 130;
     auto r = std::make_unique<Prog>();
-    static const G::AttribBinding kBind[] = {{"a_pos", 0}, {"a_nrm", 2}, {"a_col", 3}, {"a_sec", 4}, {"a_fog", 5}, {"a_tc0", 8}, {"a_tc1", 9}, {"a_tc2", 10}};
+    static const G::AttribBinding kBind[] = {{"a_pos", 0}, {"a_nrm", 2}, {"a_col", 3}, {"a_sec", 4}, {"a_fog", 5}, {"a_tc0", 8}, {"a_tc1", 9}, {"a_tc2", 10}, {"a_tc3", 11}};
     if (!G::compile(gpu::shader::Stage::kVertex, vs.c_str(), vs.size(), o, a) || !G::compile(gpu::shader::Stage::kFragment, fs.c_str(), fs.size(), o, b) ||
-        !G::link(a, b, kBind, 8, r->p)) {
+        !G::link(a, b, kBind, 9, r->p)) {
         printf("%s\n%s\n%s\n%s\n%s\n", vs.c_str(), fs.c_str(), a.log.data() ? a.log.data() : "", b.log.data() ? b.log.data() : "", r->p.log.data() ? r->p.log.data() : "");
         abort();
     }
@@ -201,7 +201,7 @@ inline bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
     if (g_batch_hook && !g_batch_hook(st, b)) return true;
     const uint32_t used = fb::tnl::tex_units(st);
     static std::map<std::string, std::pair<std::unique_ptr<Prog>, std::array<void*, 2>>> cache;
-    const abi::PipeTexTarget targets[kUnits] = {st.tex[1][0].tex.target, st.tex[1][1].tex.target, st.tex[1][2].tex.target};
+    const abi::PipeTexTarget targets[kUnits] = {st.tex[1][0].tex.target, st.tex[1][1].tex.target, st.tex[1][2].tex.target, st.tex[1][3].tex.target};
     const std::string fs = fragment_glsl(*st.ff, used, targets);
     auto& e = cache[fs];
     if (!e.first) {
@@ -211,8 +211,8 @@ inline bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
             cache.clear();
             return card_draw(nullptr, st, b);
         }
-        e.first = build("#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1, a_tc2; attribute vec3 a_sec; attribute float a_fog;\nvoid main() {\n gl_Position = a_pos;\n"
-                        " gl_FrontColor = a_col; gl_FrontSecondaryColor = vec4(a_sec, 0.0); gl_FogFragCoord = a_fog; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1; gl_TexCoord[2] = a_tc2;\n}\n", fs);
+        e.first = build("#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1, a_tc2, a_tc3; attribute vec3 a_sec; attribute float a_fog;\nvoid main() {\n gl_Position = a_pos;\n"
+                        " gl_FrontColor = a_col; gl_FrontSecondaryColor = vec4(a_sec, 0.0); gl_FogFragCoord = a_fog; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1; gl_TexCoord[2] = a_tc2; gl_TexCoord[3] = a_tc3;\n}\n", fs);
         e.second = {gpusrv::g_sw_backend.shader_create(e.first->p.vs), gpusrv::g_sw_backend.shader_create(e.first->p.fs)};
     }
     constexpr uint32_t kF = 12 + 4 * kUnits;
@@ -234,10 +234,11 @@ inline bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
     s->color[0] = tight(st.color[0]), s->zs = tight(st.zs);
     s->color[0].mem.vram += base, s->zs.mem.vram += base;
     s->vp = {-kView, -kView, 2 * kView, 2 * kView, 0.0f, 1.0f};
-    s->rs = {}, s->rs.flags = abi::kPipeRsClipHalfZ;
+    s->rs = {}, s->rs.flags = abi::kPipeRsClipHalfZ | (st.rs.flags & abi::kPipeRsFrontCcw);
+    if (!b.fill) s->ds.back = s->ds.front; // points and lines have no back
     s->vs = static_cast<P::Shader*>(e.second[0]), s->fs = static_cast<P::Shader*>(e.second[1]), s->vs_ir = &e.first->p.vs, s->fs_ir = &e.first->p.fs;
     s->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
-    static const uint8_t kLoc[][2] = {{0, 0}, {3, 4}, {4, 8}, {5, 11}, {8, 12}, {9, 16}, {10, 20}};
+    static const uint8_t kLoc[][2] = {{0, 0}, {3, 4}, {4, 8}, {5, 11}, {8, 12}, {9, 16}, {10, 20}, {11, 24}};
     s->nattrib = 0;
     for (const auto& l : kLoc)
         s->attrib[s->nattrib++] = {l[0], 0, l[0] == 5 ? PipeFmt::kR32Float : l[0] == 4 ? PipeFmt::kR32G32B32Float : PipeFmt::kR32G32B32A32Float, l[1] * 4u};

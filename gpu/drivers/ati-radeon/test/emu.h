@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "drivers/common/test/model.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -17,14 +18,6 @@
 #include <vector>
 
 namespace emu {
-
-struct Color {
-    double c[4]; // r, g, b, a
-};
-inline double sat(double v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
-inline Color unpack(uint32_t argb) {
-    return {{(argb >> 16 & 255) / 255.0, (argb >> 8 & 255) / 255.0, (argb & 255) / 255.0, (argb >> 24) / 255.0}};
-}
 
 // One texture stage, PP_TXCBLEND and PP_TXABLEND. src: zero, current, diffuse, specular, constant, textures 0 to 2
 inline Color combine(uint32_t cb, uint32_t ab, const Color* src) {
@@ -394,7 +387,7 @@ struct Card {
         double alpha = 1;
         Color c;
         if (block) {
-            c = block_texel(at + int64_t{y / 4} * pitch(level) + int64_t{x / 4} * n, fmt, (y & 3) * 4 + (x & 3)), alpha = c.c[3];
+            c = dxt_texel(&vram[place(at + int64_t{y / 4} * pitch(level) + int64_t{x / 4} * n, n)], fmt == 12 ? 1 : fmt == 14 ? 3 : 5, (y & 3) * 4 + (x & 3)), alpha = c.c[3];
         } else {
             const uint32_t v = load(at + int64_t{y} * pitch(level) + int64_t{x} * n, n);
             auto f = [v](int shift, int bits) { return (v >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
@@ -408,25 +401,6 @@ struct Card {
             alpha = c.c[3];
         }
         c.c[3] = t.format & 64 ? alpha : 1;
-        return c;
-    }
-    Color block_texel(int64_t at, uint32_t fmt, int i) { // DXT1, 3 and 5
-        const int64_t color = fmt == 12 ? at : at + 8;
-        const uint32_t ends = load(color, 4), a = ends & 0xffff, b = ends >> 16, pick = load(color + 4, 4) >> (2 * i) & 3;
-        auto f = [](uint32_t v) { return Color{{(v >> 11) / 31.0, (v >> 5 & 63) / 63.0, (v & 31) / 31.0, 1}}; };
-        const Color p = f(a), q = f(b);
-        const bool three = fmt == 12 && a <= b;
-        Color c = pick == 0 ? p : q;
-        if (pick > 1)
-            for (int k = 0; k < 3; ++k) c.c[k] = !three ? (pick == 2 ? 2 * p.c[k] + q.c[k] : p.c[k] + 2 * q.c[k]) / 3 : pick == 2 ? (p.c[k] + q.c[k]) / 2 : 0;
-        if (three && pick == 3) c.c[3] = 0;
-        if (fmt == 14) c.c[3] = (load(at + i / 4 * 2, 2) >> (4 * (i & 3)) & 15) / 15.0;
-        if (fmt == 15) {
-            const uint64_t v = load(at, 4) | uint64_t{load(at + 4, 4)} << 32;
-            const int e0 = static_cast<int>(v & 255), e1 = static_cast<int>(v >> 8 & 255), s = static_cast<int>(v >> (16 + 3 * i) & 7);
-            const double r = s == 0 ? e0 : s == 1 ? e1 : e0 > e1 ? ((8 - s) * e0 + (s - 1) * e1) / 7.0 : s == 6 ? 0 : s == 7 ? 255 : ((6 - s) * e0 + (s - 1) * e1) / 5.0;
-            c.c[3] = r / 255;
-        }
         return c;
     }
     Color plane(uint32_t u, int64_t at, uint32_t level, double s, double v, bool lin) {
