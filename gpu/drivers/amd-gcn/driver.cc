@@ -1857,6 +1857,8 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, kCtxPaScAaConfig, 0u);
     pm4_set_context_reg(emit, kCtxPaScAaMaskX0Y0X1Y0, 0xFFFFFFFFu);
     pm4_set_context_reg(emit, kCtxPaScAaMaskX0Y1X1Y1, 0xFFFFFFFFu);
+    pm4_set_context_reg(emit, 0x28B70u, 0u); // DB_ALPHA_TO_MASK
+    d->msaa = GcnMsaaRegs{};
 
     // SPI VS -> PS wiring (4 params: COLOR=0, SPEC=1, UV0=2, UV1=3)
     pm4_set_context_reg(emit, kCtxSpiVsOutConfig, (3u << 1)); // VS_EXPORT_COUNT = 3 (4 params)

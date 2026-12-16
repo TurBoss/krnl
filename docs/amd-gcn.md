@@ -119,7 +119,7 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - Filter: sampled formats but integer ones.
   - TexBuffer: texel buffer formats.
   - Vertex: the vertex formats above.
-  - No Multisample yet.
+  - Multisample: render formats the texture unit also fetches, CIK / VI only.
 
 ## Stream output
 
@@ -241,25 +241,44 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
 - These three changed together in one commit, so a regression in 1x rendering on hardware can be
   reverted alone.
 
-## Multisampling (planned)
+## Multisampling (CIK / VI)
 
-- **Shader side:** done. TXF on k2DMS / k2DMSArray is IMAGE_LOAD with the sample index after x,
-  y (and the layer), which addresses the samples directly without FMASK (radeonsi's no-FMASK
-  path). Other sampling ops on these targets are refused.
-- **Surfaces:** must be 2D (macro) tiled on GFX6-8 (radeonsi si_choose_tiling, addrlib: no
-  linear or 1D MSAA on real hardware).
-- **Plan, waiting for a GCN board to test on:**
-  - Per-ASIC GB_TILE_MODE (SI) and GB_MACROTILE_MODE (CIK+) entries: PIPE_CONFIG, TILE_SPLIT,
-    bank width / height, number of banks, macro tile aspect. Values from amdgpu's golden tiling
-    tables (gfx_v6/v7/v8 tiling_mode_table_init, Linux sources via t2 dl linux), selected by
-    device ID as gcn_raster_config does.
-  - Pitch, height and base aligned to the macro tile.
-  - CB: NUM_SAMPLES / NUM_FRAGMENTS, COMPRESSION off (no FMASK). DB_Z_INFO NUM_SAMPLES.
-  - PA_SC_AA_CONFIG, DB_EQAA, sample locations (PipeCaps::sample_pos), PA_SC_AA_MASK and
-    DB_ALPHA_TO_MASK.
-  - 2D_MSAA T#s with LAST_LEVEL = log2(samples).
-  - Resolves and copies through pipe_blit_region with TXF draws.
-  - Caps: sample_counts and kPipeFeatTexMs.
+Untested on GCN hardware. SI stays at 1 sample ("multisampling on SI") until the CIK path is
+verified.
+
+- **Caps:** sample_counts 1, 2, 4, 8 and kPipeFeatTexMs. The sample locations are the standard
+  ones of gpu::pipe (sample_pos stays zero), programmed in 1/16 pixel for all four pixels of
+  the quad. Centroid priority goes by distance from the pixel centre.
+- **Layout (gcn_ms_layout):** 2D_TILED_THIN1 as addrlib picks it for radeonsi. Colour uses
+  tile index 14; depth uses 1 for 2/4 samples and 2 for 8. Stencil takes the first depth entry
+  whose macro tile mode has the depth's banks, at the depth's pitch and height (one
+  DB_DEPTH_INFO and one DB_DEPTH_SIZE for both planes). Memory order: all layers' colour or
+  depth slices, then the stencil slices. The BO gets the largest base alignment minus 256
+  bytes as slack, and the slices start at the first aligned GPU address in it.
+  tmp/gcn-tiling compares gcn_macro_layout with addrlib over every chip table and row size.
+- **CB:** TILE_MODE_INDEX and FMASK_TILE_MODE_INDEX 14, NUM_SAMPLES and NUM_FRAGMENTS log2,
+  COMPRESSION off. CMASK and FMASK point at the base, with the FMASK tile and slice maxima of
+  the surface, as radeonsi programs surfaces without FMASK.
+- **DB:** DB_DEPTH_INFO with the macro tile mode's bank fields, DB_Z_INFO NUM_SAMPLES and the
+  TILE_SPLIT of each plane's tile mode.
+- **Rasterizer:** with kPipeRsMultisample: PA_SC_MODE_CNTL_0 MSAA_ENABLE, PA_SC_AA_CONFIG
+  (MSAA_NUM_SAMPLES, MAX_SAMPLE_DIST 4/6/7, MSAA_EXPOSED_SAMPLES), PA_SC_LINE_CNTL
+  EXPAND_LINE_WIDTH, PA_SC_AA_MASK from the sample mask, and DB_ALPHA_TO_MASK with radeonsi's
+  dithered offsets. Without the flag, every sample takes the pixel centre's coverage. DB_EQAA
+  carries the targets' sample count either way. These registers are written only when they
+  change (GcnDev::msaa; gcn_emit_static_init resets them). DB_COUNT_CONTROL SAMPLE_RATE is set
+  for samples queries.
+- **Refused:** targets with different sample counts, alpha to one, alpha to coverage with a
+  depth output.
+- **Textures:** 2D_MSAA / 2D_MSAA_ARRAY T#s with the 2D tile index, LAST_LEVEL log2(samples).
+  TXF is IMAGE_LOAD with the sample index last, without FMASK. Internal views of a depth
+  texture's stencil slices use kR8Uint with driver_zs.
+- **Blits (pipe_blit_region):** unscaled only.
+  - Resolves: colour is the average of the samples (kMetaResolve2/4/8); integer colour,
+    depth and stencil take sample 0. Depth only resolves into the DB layout.
+  - One sample into all samples: the usual blit draws, at the pixel centre.
+  - Equal sample counts: one pass per sample through PA_SC_AA_MASK.
+  - Stencil: a zero pass, then the eight bit passes.
 
 ## Queries
 

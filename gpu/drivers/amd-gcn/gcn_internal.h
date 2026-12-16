@@ -410,6 +410,8 @@ constexpr uint32_t  kGcnImgType3D               = 10u;
 constexpr uint32_t  kGcnImgTypeCube             = 11u;
 constexpr uint32_t  kGcnImgType1DArray          = 12u;
 constexpr uint32_t  kGcnImgType2DArray          = 13u;
+constexpr uint32_t  kGcnImgType2DMsaa           = 14u;
+constexpr uint32_t  kGcnImgType2DMsaaArray      = 15u;
 
 constexpr uint32_t  kGcnImgNumUnorm             = 0u;
 constexpr uint32_t  kGcnImgNumSnorm             = 1u;
@@ -650,7 +652,7 @@ struct GcnQSlot {
     uint64_t off = 0;
     uint32_t seq = 0;
 };
-constexpr uint32_t  kGcnMetaShaders             = 10u; // internal clear, blit and compute shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 16u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
@@ -664,6 +666,12 @@ struct GcnSysMap {
     uint64_t off = 0u, size = 0u;
     uint8_t* cpu = nullptr;
     uint32_t handle = 0u;
+};
+
+// PA_SC_AA_CONFIG, PA_SC_LINE_CNTL, DB_EQAA, PA_SC_AA_MASK, DB_ALPHA_TO_MASK and the sample locations of locs_n
+// samples, as gcn_emit_static_init leaves them
+struct GcnMsaaRegs {
+    uint32_t aa_config = 0, line_cntl = 0, eqaa = 0, aa_mask = 0xFFFFFFFFu, a2m = 0, locs_n = 1;
 };
 
 struct GcnDev {
@@ -717,6 +725,7 @@ struct GcnDev {
     bool         sh_ic_dirty = true;
     uint64_t     last_pipe_cb_vram = ~0ULL;
     uint64_t     last_pipe_zs_vram = ~0ULL;
+    GcnMsaaRegs  msaa; // multisampling registers as last written
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
     gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
@@ -850,6 +859,20 @@ bool gcn_macro_layout(const GcnDev* d, GcnSurfKind kind, uint32_t bpe, uint32_t 
                       uint32_t height, GcnMacroLayout& o, const GcnMacroLayout* depth = nullptr);
 // DB_DEPTH_INFO of a 2D depth layout: ARRAY_MODE, PIPE_CONFIG and the GB_MACROTILE_MODE bank fields
 uint32_t gcn_db_depth_info_2d(const GcnDev* d, const GcnMacroLayout& z);
+
+// Multisampled 2D (array) texture of CIK / VI: the slices of every layer (colour or depth), then for depth with stencil
+// the stencil slices at the depth's pitch and height, which the DB addresses both with. The slices start at the
+// first boundary of the largest base alignment in the BO; bytes includes the slack for that.
+struct GcnMsLayout {
+    GcnMacroLayout c, s;
+    uint64_t s_off = 0, bytes = 0; // stencil from the first slice; BO size
+    uint32_t align = 0, db_fmt = 0;
+    bool depth = false, stencil = false;
+    // offset of the first slice in a BO at GPU address mc
+    uint64_t start(uint64_t mc) const { return ((mc + align - 1u) & ~uint64_t{align - 1u}) - mc; }
+};
+bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, uint32_t width, uint32_t height,
+                   uint32_t layers, GcnMsLayout& o);
 
 // --- GART (gcn_gart.cc) ---
 // Places the GART after the FB in MC space with up to `want` bytes and sets hw_sys_take/give; nullptr or the refusal

@@ -176,10 +176,41 @@ bool gcn_macro_layout(const GcnDev* d, GcnSurfKind kind, uint32_t bpe, uint32_t 
     return true;
 }
 
+bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, uint32_t width, uint32_t height,
+                   uint32_t layers, GcnMsLayout& o) {
+    using gpu::pipe::PipeFmt;
+    o = {};
+    const gpu::pipe::FmtInfo& fi = gpu::pipe::fmt_info(fmt);
+    if (samples < 2u || !layers || layers > 2048u || fi.compressed) return false;
+    uint32_t bpe = fi.bytes;
+    if (fi.kind == gpu::pipe::kDepth) {
+        o.depth = true;
+        switch (fmt) {
+        case PipeFmt::kZ16Unorm:          bpe = 2u, o.db_fmt = kGcnDepthFmt16; break;
+        case PipeFmt::kZ32Float:          bpe = 4u, o.db_fmt = kGcnDepthFmt32F; break;
+        case PipeFmt::kZ24UnormS8Uint:    bpe = 4u, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
+        case PipeFmt::kZ32FloatS8X24Uint: bpe = 4u, o.db_fmt = kGcnDepthFmt32F, o.stencil = true; break;
+        default: return false;
+        }
+    }
+    if (!gcn_macro_layout(d, o.depth ? GcnSurfKind::kDepth : GcnSurfKind::kColor, bpe, samples, width, height, o.c))
+        return false;
+    o.align = o.c.base_align;
+    uint64_t size = o.c.slice_bytes * layers;
+    if (o.stencil) {
+        if (!gcn_macro_layout(d, GcnSurfKind::kStencil, 1u, samples, width, height, o.s, &o.c)) return false;
+        o.s.pitch = o.c.pitch, o.s.height = o.c.height, o.s.slice_bytes = uint64_t{o.c.pitch} * o.c.height * samples;
+        if (o.s.base_align > o.align) o.align = o.s.base_align;
+        o.s_off = (size + o.s.base_align - 1u) & ~uint64_t{o.s.base_align - 1u};
+        size = o.s_off + o.s.slice_bytes * layers;
+    }
+    o.bytes = size + o.align - 256u; // BOs start 256-byte aligned
+    return true;
+}
+
 uint32_t gcn_db_depth_info_2d(const GcnDev* d, const GcnMacroLayout& z) {
     const uint32_t t = gcn_tile_mode(d, z.tile_index), m = gcn_macrotile_mode(d, z.macro_index);
-    return (t >> 2 & 0xFu) << 4 | (t >> 6 & 0x1Fu) << 8 | (m & 3u) << 13 | (m >> 2 & 3u) << 15 | (m >> 4 & 3u) << 17 |
-           (m >> 6 & 3u) << 19;
+    return (t >> 2 & 0xFu) << 4 | (t >> 6 & 0x1Fu) << 8 | (m & 0xFFu) << 13; // BANK_WIDTH .. NUM_BANKS
 }
 
 } // namespace fb::gcn
