@@ -141,6 +141,8 @@ const char* vector_stores(Lir& L);
 const char* vector_loads(Lir& L);
 // peep.cc: copies into and out of texture tuples fold into the defs and uses of their values
 const char* tuple_moves(Lir& L);
+// peep.cc: small IF / ELSE arms become predicated instructions
+const char* if_convert(Lir& L);
 // peep.cc: compares feeding only a $c test write the $c register themselves
 const char* fuse_conditions(Lir& L);
 // peep.cc: VP results computed right before their o[] store are written to o[] by the computing instruction

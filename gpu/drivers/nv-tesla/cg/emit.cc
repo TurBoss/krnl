@@ -128,6 +128,7 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
     if (!e) e = cg::vector_stores(L);
     if (!e) e = cg::vector_loads(L);
     if (!e) e = cg::tuple_moves(L);
+    if (!e) e = cg::if_convert(L);
     if (!e) e = cg::fuse_conditions(L);
     if (!e) e = cg::coalesce(L);
     if (!e && m.stage == gpu::shader::Stage::kVertex) e = cg::fuse_outputs(L);
