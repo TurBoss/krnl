@@ -1684,7 +1684,7 @@ void hw_wait_idle(FbDev* self) {
 }
 
 // A CPU read needs only the read rectangle of a colour copy written back; the copy keeps rendering.
-bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+bool hw_sync_read(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     batch_flush(d);
@@ -1856,7 +1856,7 @@ namespace {
 
 // Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
 // pitch surface in chunks of rows, the CPU reads cached memory instead of single uncached BAR1 words.
-bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
+bool hw_read_rect(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
                   uint32_t h, uint32_t* dst) {
     if (level_off) return false; // colour and depth copies are tracked by surface
     Device& d = dev(self);
@@ -2487,7 +2487,7 @@ template <class T, class Span> void drop_range(Device& d, gpu::Vec<T>& v, Mem T:
 }
 
 // A freed BO takes its colour, depth and texture copies along: a new BO at its address starts without them.
-void hw_vram_free(FbDev* self, uint32_t vram_off, uint64_t bytes) {
+void hw_vram_free(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     uint64_t vram;
@@ -2517,7 +2517,7 @@ bool hw_fence_passed(FbDev* self, uint64_t token) { return report_done(dev(self)
 
 // Waits for the queued work without hw_wait_idle's write-back of every active copy: only copies of the freed
 // range go, unresolved, and the rest keep rendering
-void hw_vram_retire(FbDev* self, uint32_t vram_off, uint64_t bytes) {
+void hw_vram_retire(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     Device& d = dev(self);
     batch_flush(d);
     if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });

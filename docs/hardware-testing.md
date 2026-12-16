@@ -117,13 +117,16 @@ the access path until that entry is changed.
 |---|---|
 | Board | AMD Zen 2 (family 0x17 model 0x71), 32 GB RAM |
 | Devices | Intel DG1 (`8086:4905`) at `07:00.0` with HDMI, RTL8168 at `03:00.0` |
-| Firmware | UEFI; PXE boots `x86_64/BOOTX64.EFI` from the export root, without the `TWO` prefix |
+| Firmware | UEFI; PXE boots `INT/x86_64/BOOTX64.EFI`; the programs come from `x86_64/` in the export root |
 | Access | `rshd` on TCP port 2323 (`docs/remote-login.md`); `reboot` works from the shell |
 
 ```
 make -j16 ARCH=x86_64 INTERACTIVE=1 all
 make ARCH=x86_64 INTERACTIVE=1 deploy-nfs
 ```
+
+`deploy-nfs` does not write to `INT/`: copy `BOOTX64.EFI` there and keep the previous one. The firmware does not initialize
+the DG1 as a display, so nothing is on the screen before `gpu-srv` runs, and only someone at the machine can reset it.
 
 The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs every register it changes
 (`DESIGN.md`). An `INTERACTIVE=1` build starts neither `gpu-srv` nor `nfs-srv`: use `svc start`.
