@@ -1021,11 +1021,19 @@ struct GcnCgOpts {
     uint8_t clamp_mask = 0u; // FS: colour targets whose outputs clamp to [0, 1] (float and normalized ones)
 };
 constexpr uint8_t kGcnFsTwoSide = 1u << 0; // colour inputs take the back colours on back faces
+// polygon stipple on front / back faces: pixels whose bit is 0 in the stipple rows are not written
+constexpr uint8_t kGcnFsStippleFront = 1u << 1, kGcnFsStippleBack = 1u << 2;
+constexpr uint8_t kGcnFsStipple = kGcnFsStippleFront | kGcnFsStippleBack;
 
 // Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring)
 constexpr uint32_t kGcnTexUnits = 8u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
+// Stage texture table after the scratch V#: the stipple V# and its 32 rows, row r for pixel rows y % 32 == r with
+// bit i for x % 32 == i (gcn_pipe.cc orients them)
+constexpr uint32_t kGcnStippleDescDw = kGcnScratchDescDw + 4u;
+constexpr uint32_t kGcnStippleRowsDw = kGcnStippleDescDw + 4u;
+constexpr uint32_t kGcnTexTableDw = kGcnStippleRowsDw + 32u;
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
 constexpr uint32_t kGcnCsUserSgprs = 10u;

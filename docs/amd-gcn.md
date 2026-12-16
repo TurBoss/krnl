@@ -171,8 +171,12 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   kBackColor outputs. Without one, SPI_PS_INPUT_CNTL routes the front colour.
 - **Colour clamp:** an FS variant clamps the outputs of float and normalized targets other than
   UNORM to [0, 1] (v_max / v_min, NaN to 0). The CB clamps UNORM targets itself.
+- **Polygon stipple:** an FS variant, one per filled face (kGcnFsStippleFront / Back), reads
+  bit x % 32 of row y % 32 from a stipple V# after the scratch V# in the FS texture table.
+  The rows are stored bit-reversed and in target row order; with kPipeRsFragCoordLowerLeft
+  they count from the bottom of the target. Stippled pixels leave only the live mask, so
+  they stay helper lanes for derivatives until export.
 - **Refused, named:**
-  - "polygon stipple";
   - "smooth points";
   - "smooth lines".
 

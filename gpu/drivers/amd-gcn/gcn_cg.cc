@@ -3024,6 +3024,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             if (ir.inputs[i].sem == S::Sem::kFrontFace) out_meta.uses_front_face = true;
             if (ir.inputs[i].sem == S::Sem::kColor && (opts.raster & kGcnFsTwoSide)) out_meta.uses_front_face = true;
         }
+        const uint8_t stip = opts.raster & kGcnFsStipple;
+        if (stip) out_meta.uses_frag_coord = true, out_meta.uses_kill = true;
+        if (stip && stip != kGcnFsStipple) out_meta.uses_front_face = true;
         // PERSP_CENTER in v0, v1, POS_X/Y/Z/W_FLOAT in v2..v5, FRONT_FACE after them
         const uint32_t vi_ = g.fixed(Rc::kV, 0), vj = g.fixed(Rc::kV, 1);
         hw_vgprs = 2u + (out_meta.uses_frag_coord ? 4u : 0u) + (out_meta.uses_front_face ? 1u : 0u);
@@ -3032,6 +3035,30 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.sop1(kSMovB64, R(g.r_live), H(kExec));
         g.sop1(kSMovB64, R(g.r_run), H(kExec));
         uint32_t param = 0;
+        // stipple: bit x % 32 of the row at (y % 32) * 4 in the stipple V#; the pixel stays a helper lane (only
+        // r_live drops it) so derivatives of its quad hold
+        if (stip) {
+            const Opd xi = g.tv(), yi = g.tv(), off = g.tv(), off4 = g.tv(), row = g.tv(), bit = g.tv(), b1 = g.tv();
+            const Opd desc = g.smrd(kSmLoad4, R(g.r_tab), kGcnStippleDescDw * 4u, 4);
+            g.valu(VOp::kCvtU32F32, xi, R(g.fixed(Rc::kV, 2)));
+            g.valu(VOp::kCvtU32F32, yi, R(g.fixed(Rc::kV, 3)));
+            g.valu(VOp::kAnd, off, H(128u + 31u), yi);
+            g.valu(VOp::kLshlrev, off4, H(128u + 2u), off);
+            g.wait_lgkm();
+            g.mubuf(kBufLoad1, row, off4, desc, H(kInl0), 0, kFOffen);
+            g.wait_vm();
+            g.valu(VOp::kLshrrev, bit, xi, row);
+            g.valu(VOp::kAnd, b1, H(128u + 1u), bit);
+            const Opd gap = R(g.vreg(Rc::kS, 2, 2));
+            g.valu(VOp::kCmpEqU, gap, H(kInl0), b1);
+            if (stip != kGcnFsStipple) { // one face fills: front where FRONT_FACE is not 0
+                const Opd face = R(g.vreg(Rc::kS, 2, 2));
+                g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, 6)));
+                g.sop2(stip == kGcnFsStippleFront ? kSAndB64 : kSAndn2B64, gap, gap, face);
+            }
+            g.has_kill_or_ret = true;
+            g.sop2(kSAndn2B64, R(g.r_live), R(g.r_live), gap);
+        }
         for (uint32_t i = 0; i < n_in; ++i) {
             const S::Io& in = ir.inputs[i];
             if (in.sem == S::Sem::kFragCoord) {

@@ -544,10 +544,7 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
         for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
             if (sh->mrt_mask >> i & 1u) sh->col_fmt |= (opts.exp_f32 ? kGcnSpi32Abgr : kGcnSpiFp16Abgr) << (i * 4u);
     }
-    bool colors = false; // FS colour inputs: two-sided variants
-    for (uint32_t k = 0u; ir.stage == S::Stage::kFragment && k < sh->num_params; ++k)
-        colors |= sh->varyings[k].sem == S::Sem::kColor;
-    if (opts.col_fmt == kGcnColFmtAuto && (sh->mrt_mask || colors) &&
+    if (opts.col_fmt == kGcnColFmtAuto && ir.stage == S::Stage::kFragment &&
         (!(sh->variants = gpu::make<GcnPsVariants>()) || !S::serialize(ir, sh->variants->wire))) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
         return no(d, "out of memory"), nullptr;
@@ -561,7 +558,9 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
 
 // The fragment shader compiled for the export formats of the bound targets and the broadcast of colour 0 to
 // them (radeonsi's spi_shader_col_format key): fs itself or a variant compiled on first use
-GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st) {
+bool tri_prim(abi::PipePrim p);
+
+GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, abi::PipePrim prim) {
     uint32_t key = 0u;
     for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i) {
         const P::Surface& s = st.color[i];
@@ -577,7 +576,11 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st) 
     // but UNORM ones, which the CB clamps
     bool colors = false;
     for (uint32_t k = 0u; k < fs->num_params; ++k) colors |= fs->varyings[k].sem == S::Sem::kColor;
-    const uint8_t raster = (st.rs.flags & abi::kPipeRsTwoSide) && colors ? kGcnFsTwoSide : 0u;
+    uint8_t raster = (st.rs.flags & abi::kPipeRsTwoSide) && colors ? kGcnFsTwoSide : 0u;
+    if ((st.rs.flags & abi::kPipeRsPolyStipple) && tri_prim(prim)) {
+        if (st.rs.poly_front == abi::PipePolyMode::kFill) raster |= kGcnFsStippleFront;
+        if (st.rs.poly_back == abi::PipePolyMode::kFill) raster |= kGcnFsStippleBack;
+    }
     uint8_t clamp = 0u;
     if (st.rs.flags & abi::kPipeRsClampFragColor)
         for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i) {
@@ -658,9 +661,6 @@ bool line_raster(const P::State& st, abi::PipePrim p) {
 bool point_raster(const P::State& st, abi::PipePrim p) {
     return p == abi::PipePrim::kPoints ||
            (tri_prim(p) && (st.rs.poly_front == abi::PipePolyMode::kPoint || st.rs.poly_back == abi::PipePolyMode::kPoint));
-}
-bool fill_raster(const P::State& st, abi::PipePrim p) {
-    return tri_prim(p) && (st.rs.poly_front == abi::PipePolyMode::kFill || st.rs.poly_back == abi::PipePolyMode::kFill);
 }
 
 uint32_t map_poly_mode(abi::PipePolyMode m) {
@@ -807,7 +807,6 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
 const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeShader* fs) {
     const uint32_t f = st.rs.flags;
     (void)fs;
-    if ((f & abi::kPipeRsPolyStipple) && fill_raster(st, p)) return "polygon stipple";
     if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p)) return "smooth points";
     if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p)) return "smooth lines";
     return nullptr;
@@ -830,7 +829,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if (cs.valid() && (!map_cb_fmt(cs.fmt).valid || map_cb_fmt(cs.fmt).internal))
             return no(d, "colour target format", pipe_ev(cs.fmt));
     }
-    const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st);
+    const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     if (const char* why = raster_refusal(st, dr.prim, fs)) return no(d, why);
     // SPI_TMPRING_SIZE WAVESIZE: 13 bits of 1 KiB per wave
@@ -892,14 +891,35 @@ uint64_t build_cbuf_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t 
     return ctab_mc;
 }
 
+// Rows of the draw's target: the first colour target, else the depth target
+uint32_t target_rows(const P::State& st) {
+    for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i)
+        if (st.color[i].valid()) return st.color[i].height;
+    return st.zs.valid() ? st.zs.height : 0u;
+}
+
 // Texture T# + sampler S# table of a stage (8 x 12 dwords)
 // The scratch V# follows the units (swizzled, 4-byte elements, INDEX_STRIDE 64, ADD_TID as radeonsi/ACO;
 // DATA_FORMAT is part of the stride with ADD_TID on GFX8 and stays 0)
-uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch) {
-    if (mask == 0u && !scratch) return 0u;
+// The FS stipple V# and rows follow: row r for target rows y % 32 == r, bit i for x % 32 == i
+uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch, bool stipple = false) {
+    if (mask == 0u && !scratch && !stipple) return 0u;
     volatile uint32_t* ttab = nullptr;
-    const uint64_t ttab_mc = gcn_alloc_vb(d, (kPipeMaxUnits * 12u + 4u) * 4u, &ttab);
-    for (uint32_t i = 0u; i < kPipeMaxUnits * 12u + 4u; ++i) ttab[i] = 0u;
+    const uint64_t ttab_mc = gcn_alloc_vb(d, kGcnTexTableDw * 4u, &ttab);
+    for (uint32_t i = 0u; i < kGcnTexTableDw; ++i) ttab[i] = 0u;
+    if (stipple) { // ABI rows count from the bottom with kPipeRsFragCoordLowerLeft, bit 31 first
+        const bool ll = st.rs.flags & abi::kPipeRsFragCoordLowerLeft;
+        const uint32_t h = target_rows(st);
+        for (uint32_t r = 0u; r < 32u; ++r) {
+            const uint32_t w = st.rs.poly_stipple[(ll ? h - 1u - r : r) & 31u];
+            uint32_t rev = 0u;
+            for (uint32_t b = 0u; b < 32u; ++b) rev |= (w >> (31u - b) & 1u) << b;
+            ttab[kGcnStippleRowsDw + r] = abi::cpu_to_le32(rev);
+        }
+        const uint8_t swz[4] = {4u, 0u, 0u, 0u};
+        write_vsharp(ttab + kGcnStippleDescDw, ttab_mc + kGcnStippleRowsDw * 4u, 0u, 32u * 4u, kGcnBufFmt32,
+                     kGcnBufNumUint, swz);
+    }
     if (scratch) {
         const uint64_t va = d->vram_mc_base + d->scratch_off;
         volatile uint32_t* v = ttab + kPipeMaxUnits * 12u;
@@ -1057,7 +1077,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
     GcnPipeShader* vs = gcn_sh(st.vs);
     const ColorViews views(st);
-    GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st);
+    GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     ++d->draw_serial;
     if (vs->uses_scratch || fs->uses_scratch) {
@@ -1134,7 +1154,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const uint64_t vs_cb_mc = build_cbuf_table(d, st, 0u, vs->cbuf_mask);
     const uint64_t fs_cb_mc = build_cbuf_table(d, st, 1u, fs->cbuf_mask);
     const uint64_t vs_tex_mc = build_tex_table(d, st, 0u, vs->tex_mask, vs->uses_scratch);
-    const uint64_t fs_tex_mc = build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch);
+    const uint64_t fs_tex_mc = build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch, fs->raster & kGcnFsStipple);
 
     if (!gcn_ring_wait_space(d, 384u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
