@@ -2053,6 +2053,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
     g_ring = &ring;
+    const int32_t own_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108));
     usr::init_heap(&ring); // drivers allocate dynamic state during probe
     i2c::clock_init(ring);  // calibrated delays for DDC bit-banging
 
@@ -2143,6 +2144,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" fmt=xrgb8888 drv="), app_s(dev->name ? dev->name : "none");
                     app_s(" hw="), app_u(dev->hw_present ? 1u : 0u);
                     app_s(" hw_cursor="), app_u(dev->hw_cursor ? 1u : 0u);
+                    app_s(" pid="), app_u(static_cast<uint32_t>(own_pid));
                     if (dev->hw_warp1 || dev->hw_dual_tex) {
                         app_s(" warp=1");
                     } else if (dev->hw_warp_info != 0u) {

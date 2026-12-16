@@ -156,6 +156,21 @@ bool grid_alloc(uint32_t cols, uint32_t rows) {
     return true;
 }
 
+// Keeps the cells that fit, with the cursor in view.
+bool grid_resize(uint32_t cols, uint32_t rows) {
+    if (cols == g_grid_cols && rows == g_grid_rows) return true;
+    TermCell* const old = g_cells;
+    const uint32_t had_cols = g_grid_cols, had_rows = g_grid_rows;
+    const uint32_t first = g_cur_row < rows ? 0u : g_cur_row + 1u - rows;
+    g_cells = nullptr;
+    const bool ok = grid_alloc(cols, rows);
+    for (uint32_t r = 0; ok && r < rows && first + r < had_rows; ++r)
+        for (uint32_t c = 0; c < cols && c < had_cols; ++c) cell(r, c) = old[(first + r) * had_cols + c];
+    usr::free(old);
+    g_cur_row -= first;
+    return ok;
+}
+
 bool drm_call(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
               const abi::DrmReq& req, abi::DrmResp* resp_out) {
     if (g_drm_fd < 0) return false;
@@ -212,6 +227,29 @@ bool drm_submit_cs(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const uint
     if (sizeof(abi::DrmReq) + cs_bytes > abi::kDrmShmMaxBytes) return false;
     __builtin_memcpy(shm_buf + sizeof(abi::DrmReq), cs, cs_bytes);
     return drm_submit(ring, shm_id, shm_buf, cs_bytes);
+}
+
+// Opens the status of the display server, which tells when it ends.
+int32_t watch_display_server(abi::IoRing& ring, uint32_t shm_id, const char* text) {
+    const int32_t fd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead);
+    if (fd < 0) return -1;
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 1024u, 0, 38);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = shm_id;
+    int32_t n = abi::kErrAgain;
+    while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 29));
+    constexpr char kKey[] = " pid=";
+    constexpr int32_t kLen = sizeof(kKey) - 1;
+    for (int32_t i = 0; i + kLen < n; ++i) {
+        if (__builtin_memcmp(text + i, kKey, kLen) != 0) continue;
+        char path[32];
+        size_t len = usr::append_str(path, 0, "/proc/");
+        for (i += kLen; i < n && text[i] >= '0' && text[i] <= '9' && len < 20u; ++i) path[len++] = text[i];
+        path[usr::append_str(path, len, "/status")] = '\0';
+        return usr::p9_open(ring, path, abi::kOpenRead);
+    }
+    return -1;
 }
 
 // Creates the glyph atlas of the loaded font.
@@ -339,8 +377,7 @@ void draw_char(abi::IoRing& ring, int32_t /*dfd*/, uint32_t shm_id, char* shm_bu
     }
 }
 
-void fb_clear_screen(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* shm_buf) {
-    grid_clear_all();
+void fb_fill_screen(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
     uint8_t cs[7u * 4u];
     abi::wr_le32(cs + 0,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kFillRect, 7u));
     abi::wr_le32(cs + 4,  g_scanout_handle);
@@ -350,6 +387,11 @@ void fb_clear_screen(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* 
     abi::wr_le32(cs + 20, g_grid_rows * g_font_h);
     abi::wr_le32(cs + 24, kDefaultBg);
     drm_submit_cs(ring, shm_id, shm_buf, cs, sizeof(cs));
+}
+
+void fb_clear_screen(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* shm_buf) {
+    grid_clear_all();
+    fb_fill_screen(ring, shm_id, shm_buf);
 }
 
 // Scrolls the grid only: several lines of output are drawn by one flush.
@@ -572,7 +614,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Query display resources & bind primary scanout GEM BO via /dev/dri/card0.
     uint32_t width = 320, height = 200, pitch = 1280;
     bool drm_ok = false;
-    {
+    auto show_surface = [&] {
+        g_scanout_handle = abi::kDrmHandleScanout;
         abi::DrmReq q{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
         abi::DrmResp r{};
@@ -599,7 +642,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 drm_ok = drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, ms, &mr);
             }
         }
-    }
+    };
+    show_surface();
     const bool font_loaded = load_psf1_font(ring);
     usr::init_heap(&ring);
     if (!grid_alloc(width / kFontW, height / g_font_h)) {
@@ -999,6 +1043,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
+    int32_t gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf);
+    bool gpu_gone = false;
+    // The successor of a display server knows neither surface nor font: creates both and draws the cells again.
+    auto reconnect = [&] {
+        close_fd(ring, g_drm_fd);
+        g_drm_fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+        if (g_drm_fd < 0) return;
+        gpu_gone = false;
+        gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf);
+        show_surface();
+        if (!grid_resize(width / kFontW, height / g_font_h)) running = false;
+        ts.cy = g_cur_row * g_font_h;
+        if (ts.cx + kFontW > width) ts.cx = 0;
+        (void)font_upload(ring, static_cast<uint32_t>(shm_id), shm_buf);
+        fb_fill_screen(ring, static_cast<uint32_t>(shm_id), shm_buf);
+        for (uint32_t r = 0; r < g_grid_rows; ++r) g_row_drawn[r] = 0, g_row_dirty[r] = 1;
+        term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
+    };
     const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
     int32_t sh_status = -1;
     if (sh_pid > 0) {
@@ -1010,6 +1072,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
     while (running) {
         poll_input_once();
+        if (gpu_gone) reconnect();
         if (sh_pid > 0) {
             const int32_t wr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(sh_pid), 0, 0, 1u, 24));
             if (wr != abi::kErrAgain) {
@@ -1017,7 +1080,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 break;
             }
         }
-        uint32_t wait_ms = kfd < 0 || mfd < 0 || (sh_pid > 0 && sh_status < 0) ? 500 : abi::kPollForever;
+        uint32_t wait_ms = gpu_gone || kfd < 0 || mfd < 0 || (sh_pid > 0 && sh_status < 0) ? 500 : abi::kPollForever;
         if (g_cur_enabled && g_cur_blinks < kBlinks) {
             uint64_t now = 0;
             (void)usr::p9_read(ring, ticks_fd, &now, sizeof(now));
@@ -1029,12 +1092,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             wait_ms = static_cast<uint32_t>(g_cur_blink_at - now) * 10u;
         }
-        abi::PollFd fds[] = {{kfd, abi::kPollIn, 0}, {mfd, abi::kPollIn, 0}, {pty_m, abi::kPollIn, 0}, {sh_status, 0, 0}};
+        abi::PollFd fds[] = {{kfd, abi::kPollIn, 0}, {mfd, abi::kPollIn, 0}, {pty_m, abi::kPollIn, 0}, {sh_status, 0, 0},
+                              {gpu_status, 0, 0}};
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(fds),
                                                  sizeof(fds) / sizeof(fds[0]), wait_ms, 23));
+        if (fds[4].revents & abi::kPollHup) close_fd(ring, gpu_status), gpu_status = -1, gpu_gone = true;
     }
     close_fd(ring, ticks_fd);
     close_fd(ring, sh_status);
+    close_fd(ring, gpu_status);
     close_fd(ring, pty_s);
     close_fd(ring, pty_m);
     close_fd(ring, pty_ctl);
