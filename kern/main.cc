@@ -459,6 +459,7 @@ struct PciDevice {
     int32_t  parent;   // g_pci_devs index of the upstream bridge (-1 = root bus)
     kern::pci::Bar bars[abi::kPciNumBars];
     uint32_t owner_pid;
+    uint32_t dma_pid; // process that mapped the function first and may have given it memory, bound or not
     abi::VirtioPciCaps virtio;
     char     driver[24];
 };
@@ -631,6 +632,7 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
             hal::PciHostWindow hw{};
             if (!g_hal->pci_host_window || !g_hal->pci_host_window(0, &hw)) pci_assign_unset_bar0(d);
             d.owner_pid     = 0;
+            d.dma_pid       = 0;
             d.msi_cap       = 0;
             d.msix_cap      = 0;
             d.msi_enabled   = 0;
@@ -4122,7 +4124,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (is_unbind) {
                     pci_stop_dma(d);
                     d.driver[0] = '\0';
-                    d.owner_pid = 0;
+                    d.owner_pid = d.dma_pid = 0;
                     return static_cast<int32_t>(n);
                 }
                 const char* drv = p + 7;
@@ -6267,6 +6269,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     if (next_cs != (cs & 0xFFFFu)) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
                     }
+                    g_pci_devs[i].cmd = static_cast<uint16_t>(next_cs);
+                    if (d.dma_pid == 0) g_pci_devs[i].dma_pid = t->pid;
                     if (is_uhci) {
                         // Disable UHCI legacy keyboard/mouse SMI emulation (PCI reg 0xC0 = LEGSUP).
                         g_hal->pci_write32(d.bus, d.slot, d.func, 0xC0u, 0x8F00u);
@@ -7047,10 +7051,14 @@ hal::VirtAddr default_mmap_base() {
 void release_pci_bindings(uint32_t pid) {
     if (pid == 0) return;
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {
-        if (g_pci_devs[i].owner_pid != pid) continue;
-        pci_stop_dma(g_pci_devs[i]);
-        g_pci_devs[i].owner_pid = 0;
-        g_pci_devs[i].driver[0] = '\0';
+        PciDevice& d = g_pci_devs[i];
+        const bool bound = d.owner_pid == pid;
+        if (!bound && d.dma_pid != pid) continue;
+        if (bound || d.owner_pid == 0) pci_stop_dma(d);
+        if (d.dma_pid == pid) d.dma_pid = 0;
+        if (!bound) continue;
+        d.owner_pid = 0;
+        d.driver[0] = '\0';
     }
 }
 
