@@ -3884,15 +3884,15 @@ void test_storage_graphics() {
     for (Buf& x : b) free_buffer(x);
 }
 
-// 16 sampled and 8 storage images in one fragment shader: 24 texture units, within the per-type limits
+// 16 sampled and 4 storage images in one fragment shader: 20 texture units, within the per-type minimums
 void test_texture_units() {
     g_test = "texture-units";
     const VkPhysicalDeviceLimits& l = C.props.limits;
     if (l.maxPerStageDescriptorSampledImages < 16 || l.maxPerStageDescriptorSamplers < 16 ||
-        l.maxPerStageDescriptorStorageImages < 8 || !format_has(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+        l.maxPerStageDescriptorStorageImages < 4 || !format_has(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
         return;
-    Img t[24];
-    for (uint32_t i = 0; i < 24; ++i) { // sampled: red i + 1, storage: green i - 15
+    Img t[20];
+    for (uint32_t i = 0; i < 20; ++i) { // sampled: red i + 1, storage: green i - 15
         const uint8_t v[4] = {uint8_t(i < 16 ? i + 1 : 0), uint8_t(i < 16 ? 0 : i - 15), 0, 0};
         t[i] = make_texel(VK_FORMAT_R8G8B8A8_UNORM, v, 4, 0, i >= 16);
     }
@@ -3900,7 +3900,7 @@ void test_texture_units() {
     VkSampler smp = VK_NULL_HANDLE;
     vkCreateSampler(C.dev, &sci, nullptr, &smp);
     const VkDescriptorSetLayoutBinding lb[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+                                                {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     lci.bindingCount = 2, lci.pBindings = lb;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -3909,7 +3909,7 @@ void test_texture_units() {
     plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
-    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pci.maxSets = 1, pci.poolSizeCount = 2, pci.pPoolSizes = ps;
     VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -3918,8 +3918,8 @@ void test_texture_units() {
     sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
     VkDescriptorSet set = VK_NULL_HANDLE;
     check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
-    VkDescriptorImageInfo ii[24];
-    for (uint32_t i = 0; i < 24; ++i)
+    VkDescriptorImageInfo ii[20];
+    for (uint32_t i = 0; i < 20; ++i)
         ii[i] = {smp, t[i].view, i < 16 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
     for (uint32_t k = 0; k < 2; ++k)
@@ -3933,7 +3933,7 @@ void test_texture_units() {
     PipeDesc pd;
     pd.vs = G.tex_vs, pd.fs = fs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
     VkPipeline p = make_pipeline(pd);
-    if (check(p != VK_NULL_HANDLE, "pipeline with 24 texture units")) {
+    if (check(p != VK_NULL_HANDLE, "pipeline with 20 texture units")) {
         const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
         memcpy(G.vb.map, pos, sizeof(pos));
         const VkClearValue cc = clear_color(0, 0, 0, 1);
@@ -3947,7 +3947,7 @@ void test_texture_units() {
         submit();
         Rgba px[W * H];
         readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
-        expect_px(px, W, W / 2, H / 2, {136, 36, 0, 0}); // red 1 + .. + 16, green 1 + .. + 8
+        expect_px(px, W, W / 2, H / 2, {136, 10, 0, 0}); // red 1 + .. + 16, green 1 + .. + 4
         vkDestroyPipeline(C.dev, p, nullptr);
     }
     vkDestroyFramebuffer(C.dev, fb, nullptr);
