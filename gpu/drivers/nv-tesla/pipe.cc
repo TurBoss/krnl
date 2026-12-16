@@ -122,28 +122,41 @@ uint32_t attr_used(const Prog& vp, uint32_t loc) { return vp.p.attr_en[loc / 8] 
 
 // G80 has no gather or LOD query instruction: TG4 samples its footprint texels on a free unit bound to the
 // same texture with a nearest filtering sampler, LODQ evaluates the LOD with the sampler state in c[].
+// Pre-NVA0 has no seamless cube filtering (Mesa nv50_state.c: TEX_MISC_SEAMLESS_CUBE_MAP is NVA0+): the
+// program filters cube maps from the nearest texels of the footprint on a free unit while c[] says seamless.
 bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
-    uint32_t used = 0, gather = 0;
+    uint32_t used = 0, gather = 0, cube = 0, shadow = 0;
     bool lodq = false;
     for (const S::Sampler& sp : m.samplers) used |= sp.unit < 32 ? 1u << sp.unit : 0u;
     for (const S::Inst& i : m.code) {
         if (i.op == S::Op::kTg4) gather |= i.unit < 32 ? 1u << i.unit : 0u;
         lodq = lodq || i.op == S::Op::kLodq;
+        if (i.target == S::TexTarget::kCube || i.target == S::TexTarget::kShadowCube)
+            cube |= i.unit < 32 ? 1u << i.unit : 0u, shadow |= i.target == S::TexTarget::kShadowCube && i.unit < 32 ? 1u << i.unit : 0u;
     }
-    uint8_t gunit[32] = {};
-    for (uint32_t u = 0; u < 32; ++u) {
-        if (!(gather >> u & 1)) continue;
-        uint32_t f = 0;
+    const bool seam = S::has_cube_filtering(m);
+    auto take = [&](uint32_t& f) {
+        f = 0;
         while (f < kHwUnits && (used >> f & 1)) ++f;
-        if (f == kHwUnits) return err = "texture gather needs a free sampler unit", false;
-        used |= 1u << f, gunit[u] = static_cast<uint8_t>(f);
-        pr.gather_mask |= 1u << f, pr.gather_src[f] = static_cast<uint8_t>(u);
+        return f < kHwUnits ? (used |= 1u << f, true) : false;
+    };
+    uint8_t gunit[32] = {}, sunit[32] = {};
+    for (uint32_t u = 0, f; u < 32; ++u) {
+        if (gather >> u & 1) {
+            if (!take(f)) return err = "texture gather needs a free sampler unit", false;
+            gunit[u] = static_cast<uint8_t>(f), pr.gather_mask |= 1u << f, pr.gather_src[f] = static_cast<uint8_t>(u);
+        }
+        if (seam && (cube >> u & 1)) {
+            if (!take(f)) return err = "seamless cube map filtering needs a free sampler unit", false;
+            sunit[u] = static_cast<uint8_t>(f), pr.seam_mask |= 1u << f, pr.seam_src[f] = static_cast<uint8_t>(u);
+            pr.seam_shadow |= (shadow >> u & 1) << f;
+        }
     }
     uint32_t b = 0;
     for (const S::ConstBuf& cb : m.cbufs)
         if (cb.binding >= b) b = cb.binding + 1u;
-    if (lodq && b + 1 >= kCbSlots) return err = "texture LOD query needs a free constant buffer", false;
-    if (!S::lower_gather_lodq(m, gunit, static_cast<uint16_t>(b), out)) return err = "out of memory", false;
+    if ((lodq || seam) && b + 1 >= kCbSlots) return err = "texture LOD query or cube filtering needs a free constant buffer", false;
+    if (!S::lower_gather_lodq(m, gunit, static_cast<uint16_t>(b), out, seam ? sunit : nullptr)) return err = "out of memory", false;
     for (const S::ConstBuf& cb : out.cbufs)
         if (cb.binding == b) pr.lodq_cb = b + 1, pr.lodq_units = cb.vec4s / S::kLodqVec4sPerUnit;
     return true;
@@ -155,7 +168,7 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     if (!pr) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
     S::Module low;
-    const bool lower = S::has_gather_lodq(in);
+    const bool lower = S::has_gather_lodq(in) || S::has_cube_filtering(in);
     bool ok = !lower || lower_tex(in, *pr, low, err);
     const S::Module& m = lower ? low : in;
     G80Options o;
@@ -273,11 +286,19 @@ Prog* blit_fp(Device& d) {
     return c.blit_fp;
 }
 
-uint32_t src_unit(const Prog& p, uint32_t u) { return p.gather_mask >> u & 1 ? p.gather_src[u] : p.unit_src[u]; }
+uint32_t src_unit(const Prog& p, uint32_t u) {
+    return p.gather_mask >> u & 1 ? p.gather_src[u] : p.seam_mask >> u & 1 ? p.seam_src[u] : p.unit_src[u];
+}
 
 // Binding hardware unit u of stage s samples: a gather unit has its source unit's texture with the nearest
 // filtering sampler.
 const P::TexBinding& unit_binding(const P::State& st, const Prog& p, uint32_t s, uint32_t u, P::TexBinding& tmp) {
+    if (p.seam_mask >> u & 1) {
+        const P::TexBinding& src = st.tex[kPipeStage[s]][p.seam_src[u]];
+        const bool sh = p.seam_shadow >> u & 1;
+        tmp.tex = P::seam_texture(src.tex, sh), tmp.samp = P::seam_sampler(src.samp);
+        return tmp;
+    }
     if (!(p.gather_mask >> u & 1)) return st.tex[kPipeStage[s]][p.unit_src[u]];
     const P::TexBinding& src = st.tex[kPipeStage[s]][p.gather_src[u]];
     tmp.tex = src.tex, tmp.samp = P::gather_sampler(src.samp);
@@ -1213,7 +1234,7 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
             if (!c.scratch.resize(words)) return false;
             for (uint32_t u = 0; u < progs[s]->lodq_units; ++u) {
                 float v[S::kLodqVec4sPerUnit * 4];
-                P::lodq_params(st.tex[kPipeStage[s]][u], v);
+                P::lodq_params(st.tex[kPipeStage[s]][u], v, true);
                 __builtin_memcpy(c.scratch.data() + u * S::kLodqVec4sPerUnit * 4, v, sizeof v);
             }
             if (!cb_update(d, s, progs[s]->lodq_cb, c.scratch.data(), words)) return false;

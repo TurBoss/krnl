@@ -95,9 +95,10 @@ struct Prog {
     bool color0_all = false;
     // In-driver TG4 / LODQ (shader::lower_gather_lodq): hardware unit u with gather_mask bit u samples unit
     // gather_src[u]'s texture with its nearest filtering copy; program c[lodq_cb] (0 = none) holds the LODQ
-    // parameters of units [0, lodq_units).
-    uint32_t gather_mask = 0;
-    uint8_t gather_src[16] = {};
+    // parameters of units [0, lodq_units). Seamless cube filtering: hardware unit u with seam_mask bit u reads
+    // the nearest texels of seam_src[u]'s texture (pipe::seam_sampler, seam_shadow: compared in the shader).
+    uint32_t gather_mask = 0, seam_mask = 0, seam_shadow = 0;
+    uint8_t gather_src[16] = {}, seam_src[16] = {};
     // Pipe sampler unit bound to hardware unit u (units from 16 up take free bindings)
     uint8_t unit_src[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint32_t lodq_cb = 0, lodq_units = 0;
