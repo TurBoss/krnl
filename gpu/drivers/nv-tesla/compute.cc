@@ -36,7 +36,7 @@ uint16_t cp_class(uint32_t chipset) {
 }
 
 // Channel state of the COMPUTE engine. TLS and stack are the 3D engine's areas, sized for 32 warps per MP
-// (tls_bytes), so both engines allocate 32 warps (Mesa's 128 with NO_CLAMP would outgrow them).
+// (tls_bytes) as Mesa's LOCAL/STACK_WARPS_ALLOC; G86 rejects WARPS_LOG 5 (DATA_ERROR 5), so Mesa's 7 / NO_CLAMP.
 bool cp_init(Device& d) {
     Accel& a = *d.accel;
     const uint64_t tls = a.tls.va(), stack = a.stack.va(), tic = a.txc.va(), tsc = tic + 0x10000;
@@ -57,10 +57,10 @@ bool cp_init(Device& d) {
     pb.mthd(kCp, cUnk0384, 0x100);
     pb.mthd(kCp, cDmaGlobal, kHandleVm);
     for (uint32_t i = 0; i < kCpGlobals; ++i) pb.mthd(kCp, cGlobal + i * 0x20, 0, 0, 0, 0, 1); // LINEAR, unbound
-    pb.mthd(kCp, cLocalWarpsLog, 5);
-    pb.mthd(kCp, cLocalWarpsNoClamp, 0);
-    pb.mthd(kCp, cStackWarpsLog, 5);
-    pb.mthd(kCp, cStackWarpsNoClamp, 0);
+    pb.mthd(kCp, cLocalWarpsLog, 7);
+    pb.mthd(kCp, cLocalWarpsNoClamp, 1);
+    pb.mthd(kCp, cStackWarpsLog, 7);
+    pb.mthd(kCp, cStackWarpsNoClamp, 1);
     pb.mthd(kCp, cUserParamCount, 0);
     pb.mthd(kCp, cDmaTexture, kHandleVm);
     pb.mthd(kCp, cTexLimits, 0x54);
