@@ -20,7 +20,7 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   first, as dirty lines would overwrite them later.
 - All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
   so GPU accesses outside of all allocations do no harm. Before entries change, engines that an earlier instance of
-  the driver left running are stopped, with a reset if they do not report idle. Equal ring pointers do not mean idle: shaders
+  the driver left running are stopped, with a reset if they do not report idle, on Haswell always. Equal ring pointers do not mean idle: shaders
   may still run.
 - What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
   before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
@@ -44,7 +44,17 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - The kernel ends a call to the server after 5 s. `glReadPixels` behind a longer draw returns without pixels; `glFinish`
   and `glClientWaitSync` poll and are not limited.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
-- The driver holds forcewake while it runs and requests the highest clock (RP0).
+- The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
+- Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
+  it. There is no logical context, so the next command is preceded by the setup of the engine again.
+- GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
+  timestamp runs on in RC6 on Sandy Bridge.
+- `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
+  and `set rc6 0` turn both off.
+- RC6 starts off on Haswell. Idle it works (package 2.6 W instead of 4.4 W on a Surface Pro 3), but after every wake the render
+  engine is stuck before the driver sends anything, with `IPEHR` at a `3DSTATE_VF` that comes from the state which the
+  hardware restores. A logical context set with `MI_SET_CONTEXT` alone does not change it. i915 also fills its context with
+  a full default state first, which is not tried yet.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "drivers/nic.h"
 
 // Realtek RTL8111 / RTL8168 / RTL8169 / RTL8101E PCIe Gigabit/Fast Ethernet driver.
@@ -46,6 +47,9 @@ constexpr uintptr_t kRegRdsarHi   = 0xE8; // RX Descriptor Start Address Hi
 constexpr uintptr_t kRegMtps      = 0xEC; // Max Transmit Packet Size (8-bit, *128B)
 constexpr uintptr_t kRegMisc      = 0xF0; // MISC register (32-bit, RTL8168g/h+)
 constexpr uintptr_t kRegMisc1     = 0xF2; // MISC_1 register (8-bit, RTL8168g/h+)
+constexpr uintptr_t kRegIbcr0     = 0xF8; // management controller, RTL8168ep/fp
+constexpr uintptr_t kRegIbcr2     = 0xF9;
+constexpr uintptr_t kRegIbisr0    = 0xFB;
 constexpr uint32_t  kMiscRxdvGate = 1u << 19; // RXDV_GATED_EN (must clear on 8168g/h/ep/fp)
 
 // Command register bits
@@ -190,13 +194,17 @@ void rtl_wait_ll_share_fifo_ready(uintptr_t mmio) {
     }
 }
 
-uint16_t rtl_ephy_read(uintptr_t mmio, uint32_t reg) {
+bool rtl_ephy_read(uintptr_t mmio, uint32_t reg, uint16_t* out) {
     w32(mmio, kRegEphyAr, (reg & 0x1Fu) << 16);
     for (uint32_t i = 0; i < 10000u; ++i) {
         const uint32_t v = r32(mmio, kRegEphyAr);
-        if ((v & 0x80000000u) != 0u) return static_cast<uint16_t>(v & 0xFFFFu);
+        if (v == ~0u) return false; // the device left the bus
+        if ((v & 0x80000000u) != 0u) {
+            *out = static_cast<uint16_t>(v & 0xFFFFu);
+            return true;
+        }
     }
-    return 0xFFFFu;
+    return false;
 }
 
 void rtl_ephy_write(uintptr_t mmio, uint32_t reg, uint16_t val) {
@@ -206,12 +214,17 @@ void rtl_ephy_write(uintptr_t mmio, uint32_t reg, uint16_t val) {
     }
 }
 
-uint32_t rtl_csi_read(uintptr_t mmio, uint32_t addr, uint32_t func) {
+bool rtl_csi_read(uintptr_t mmio, uint32_t addr, uint32_t func, uint32_t* out) {
     w32(mmio, kRegCsiAr, (addr & 0xFFFu) | 0x0000F000u | ((func & 0x7u) << 16));
     for (uint32_t i = 0; i < 10000u; ++i) {
-        if ((r32(mmio, kRegCsiAr) & 0x80000000u) != 0u) return r32(mmio, kRegCsiDr);
+        const uint32_t v = r32(mmio, kRegCsiAr);
+        if (v == ~0u) return false;
+        if ((v & 0x80000000u) != 0u) {
+            *out = r32(mmio, kRegCsiDr);
+            return true;
+        }
     }
-    return ~0u;
+    return false;
 }
 
 void rtl_csi_write(uintptr_t mmio, uint32_t addr, uint32_t val, uint32_t func) {
@@ -223,8 +236,8 @@ void rtl_csi_write(uintptr_t mmio, uint32_t addr, uint32_t val, uint32_t func) {
 }
 
 void rtl_csi_mod(uintptr_t mmio, uint32_t addr, uint32_t mask, uint32_t set, uint32_t func) {
-    const uint32_t v = rtl_csi_read(mmio, addr, func);
-    rtl_csi_write(mmio, addr, (v & ~mask) | set, func);
+    uint32_t v;
+    if (rtl_csi_read(mmio, addr, func, &v)) rtl_csi_write(mmio, addr, (v & ~mask) | set, func);
 }
 
 void rtl_sleep_ms(abi::IoRing& ring, uint32_t ms) {
@@ -248,49 +261,153 @@ void rtl_enable_rxdvgate(abi::IoRing& ring, uintptr_t mmio) {
     }
 }
 
-// Linux r8169_main.c:rtl_hw_aspm_clkreq_enable(tp, false) for RTL8168h
-void rtl_hw_aspm_clkreq_disable(uintptr_t mmio) {
-    rtl_mac_ocp_modify(mmio, 0xE092u, 0x00FFu, 0u);
-    w8(mmio, kRegConfig2, static_cast<uint8_t>(r8(mmio, kRegConfig2) & ~(1u << 7))); // ~ClkReqEn
-    w8(mmio, kRegConfig5, static_cast<uint8_t>(r8(mmio, kRegConfig5) & ~(1u << 0))); // ~ASPM_en
+// The setup differs by chip version. The PCIe PHY values are only valid for the version they are listed for:
+// others can take down the PCI Express link, and the machine with it.
+enum class Setup : uint8_t { kBasic, kG, kH, kEp, kFp };
+
+struct EphyFix {
+    uint8_t  reg;
+    uint16_t mask, bits;
+};
+
+struct Chip {
+    uint16_t xid;
+    Setup setup;
+    const char* name;
+    const EphyFix* ephy;
+    uint8_t ephy_count;
+};
+
+constexpr EphyFix kEphyG[] = {{0x00, 0x0008, 0x0000}, {0x0C, 0x3FF0, 0x0820}, {0x1E, 0x0000, 0x0001}, {0x19, 0x8000, 0x0000}};
+constexpr EphyFix kEphyGu[] = {{0x00, 0x0008, 0x0000}, {0x0C, 0x3FF0, 0x0820}, {0x19, 0xFFFF, 0x7C00}, {0x1E, 0xFFFF, 0x20EB},
+                               {0x0D, 0xFFFF, 0x1666}, {0x00, 0xFFFF, 0x10A3}, {0x06, 0xFFFF, 0xF050}, {0x04, 0x0000, 0x0010},
+                               {0x1D, 0x4000, 0x0000}};
+constexpr EphyFix kEphyH[] = {{0x1E, 0x0800, 0x0001}, {0x1D, 0x0000, 0x0800}, {0x05, 0xFFFF, 0x2089}, {0x06, 0xFFFF, 0x5881},
+                              {0x04, 0xFFFF, 0x854A}, {0x01, 0xFFFF, 0x068B}};
+constexpr EphyFix kEphyEp[] = {{0x00, 0x0000, 0x0080}, {0x0D, 0x0100, 0x0200}, {0x19, 0x8021, 0x0000}, {0x1E, 0x0000, 0x2000}};
+
+template <size_t N>
+constexpr Chip chip(uint16_t xid, Setup setup, const char* name, const EphyFix (&ephy)[N]) {
+    return {xid, setup, name, ephy, static_cast<uint8_t>(N)};
 }
 
-// Linux r8169_main.c:rtl_hw_start_8168h_1 — exact RTL8168h (VER_46, xid=0x541) MAC/ERI/OCP/EPHY init.
-void rtl_hw_start_8168h_1(uintptr_t mmio, uint32_t pci_func) {
-    static constexpr struct { uint8_t reg; uint16_t mask; uint16_t bits; } kEphy[] = {
-        { 0x1Eu, 0x0800u, 0x0001u },
-        { 0x1Du, 0x0000u, 0x0800u },
-        { 0x05u, 0xFFFFu, 0x2089u },
-        { 0x06u, 0xFFFFu, 0x5881u },
-        { 0x04u, 0xFFFFu, 0x854Au },
-        { 0x01u, 0xFFFFu, 0x068Bu },
-    };
-    for (const auto& e : kEphy) {
-        const uint16_t w = static_cast<uint16_t>((rtl_ephy_read(mmio, e.reg) & ~e.mask) | e.bits);
-        rtl_ephy_write(mmio, e.reg, w);
+constexpr Chip kChips[] = {
+    chip(0x4C0, Setup::kG, "RTL8168G", kEphyG),
+    chip(0x509, Setup::kG, "RTL8168GU", kEphyGu),
+    {0x5C8, Setup::kG, "RTL8411B", nullptr, 0},
+    chip(0x541, Setup::kH, "RTL8168H", kEphyH),
+    chip(0x6C0, Setup::kH, "RTL8168M", kEphyH),
+    chip(0x502, Setup::kEp, "RTL8168EP", kEphyEp),
+    {0x54A, Setup::kFp, "RTL8168FP", nullptr, 0},
+    {0x54B, Setup::kFp, "RTL8168FP", nullptr, 0},
+};
+
+Chip rtl_identify(uint32_t xid) {
+    for (const Chip& c : kChips)
+        if (c.xid == xid) return c;
+    const uint16_t id = static_cast<uint16_t>(xid);
+    return (xid & 0x7C0u) >= 0x4C0u ? Chip{id, Setup::kG, "unknown, PCIe PHY left as it is", nullptr, 0}
+                                    : Chip{id, Setup::kBasic, "before RTL8168G", nullptr, 0};
+}
+
+void rtl_ephy_init(uintptr_t mmio, const Chip& c) {
+    for (uint32_t i = 0; i < c.ephy_count; ++i) {
+        const EphyFix& e = c.ephy[i];
+        uint16_t v;
+        if (!rtl_ephy_read(mmio, e.reg, &v)) return;
+        rtl_ephy_write(mmio, e.reg, static_cast<uint16_t>((v & ~e.mask) | e.bits));
     }
+}
+
+void rtl_clear8(uintptr_t mmio, uintptr_t reg, uint8_t bits) {
+    w8(mmio, reg, static_cast<uint8_t>(r8(mmio, reg) & ~bits));
+}
+
+void rtl_aspm_clkreq_disable(uintptr_t mmio, Setup setup) {
+    if (setup == Setup::kH) rtl_mac_ocp_modify(mmio, 0xE092u, 0x00FFu, 0u);
+    rtl_clear8(mmio, kRegConfig2, 1u << 7); // ClkReqEn
+    rtl_clear8(mmio, kRegConfig5, 1u << 0); // ASPM_en
+}
+
+// The management controller shares the MAC of the EP and FP chips.
+void rtl_stop_cmac(abi::IoRing& ring, uintptr_t mmio) {
+    rtl_clear8(mmio, kRegIbcr2, 0x01u);
+    for (uint32_t i = 0; i < 100u && (r8(mmio, kRegIbisr0) & 0x20u) == 0u; ++i) rtl_sleep_ms(ring, 1u);
+    w8(mmio, kRegIbisr0, static_cast<uint8_t>(r8(mmio, kRegIbisr0) | 0x20u));
+    rtl_clear8(mmio, kRegIbcr0, 0x01u);
+}
+
+// Register values as in Linux r8169: rtl_hw_start_8168g, _8168h_1, _8168ep_3 and _8117.
+void rtl_chip_setup(abi::IoRing& ring, uintptr_t mmio, const Chip& c, uint32_t pci_func) {
+    const bool g = c.setup == Setup::kG, h = c.setup == Setup::kH, ep = c.setup == Setup::kEp, fp = c.setup == Setup::kFp;
+    if (!g) rtl_ephy_init(mmio, c);
+    if (ep || fp) rtl_stop_cmac(ring, mmio);
     rtl_set_fifo_size(mmio, 0x08u, 0x10u, 0x02u, 0x06u);
-    rtl_eri_write_mask(mmio, 0xCCu, 0x1u, 0x38u);
-    rtl_eri_write_mask(mmio, 0xD0u, 0x1u, 0x48u);
-    rtl_csi_mod(mmio, 0x070Cu, 0xFF000000u, 0x27u << 24, pci_func); // rtl_set_def_aspm_entry_latency
+    rtl_eri_write_mask(mmio, 0xCCu, 0x1u, ep || fp ? 0x2Fu : 0x38u); // pause thresholds
+    rtl_eri_write_mask(mmio, 0xD0u, 0x1u, ep || fp ? 0x5Fu : 0x48u);
+    rtl_csi_mod(mmio, 0x070Cu, 0xFF000000u, 0x27u << 24, pci_func); // ASPM entry latency: L0s 7 us, L1 16 us
     rtl_reset_packet_filter(mmio);
-    rtl_eri_set_bits(mmio, 0xDCu, 0x001Cu);
-    rtl_eri_write_mask(mmio, 0x5F0u, 0x3u, 0x4F87u);
+    if (h) rtl_eri_set_bits(mmio, 0xDCu, 0x001Cu);
+    if (fp) rtl_eri_set_bits(mmio, 0xD4u, 0x0010u);
+    if (g) rtl_eri_write_mask(mmio, 0x2F8u, 0x3u, 0x1D8Fu);
+    else rtl_eri_write_mask(mmio, 0x5F0u, 0x3u, 0x4F87u);
     w32(mmio, kRegMisc, r32(mmio, kRegMisc) & ~kMiscRxdvGate);
     rtl_eri_write_mask(mmio, 0xC0u, 0x3u, 0x0000u);
     rtl_eri_write_mask(mmio, 0xB8u, 0x3u, 0x0000u);
-    w8(mmio, kRegDllpr, static_cast<uint8_t>(r8(mmio, kRegDllpr) & ~((1u << 6) | (1u << 7))));
-    w8(mmio, kRegMisc1, static_cast<uint8_t>(r8(mmio, kRegMisc1) & ~(1u << 6)));
-    rtl_eri_clear_bits(mmio, 0x1B0u, 1u << 12);
-    w8(mmio, kRegConfig3, static_cast<uint8_t>(r8(mmio, kRegConfig3) & ~(1u << 1))); // Rdy_to_L23
-    rtl_mac_ocp_modify(mmio, 0xE056u, 0x00F0u, 0x0000u);
-    rtl_mac_ocp_modify(mmio, 0xE052u, 0x6000u, 0x8008u);
-    rtl_mac_ocp_modify(mmio, 0xE0D6u, 0x01FFu, 0x017Fu);
-    rtl_mac_ocp_modify(mmio, 0xD420u, 0x0FFFu, 0x047Fu);
-    rtl_mac_ocp_write(mmio, 0xE63Eu, 0x0001u);
-    rtl_mac_ocp_write(mmio, 0xE63Eu, 0x0000u);
-    rtl_mac_ocp_write(mmio, 0xC094u, 0x0000u);
-    rtl_mac_ocp_write(mmio, 0xC09Eu, 0x0000u);
+    if (g || ep) rtl_eri_write(mmio, 0x2FCu, (rtl_eri_read(mmio, 0x2FCu) & ~0x06u) | 0x01u);
+    if (!g) {
+        rtl_clear8(mmio, kRegDllpr, (1u << 6) | (1u << 7)); // PFM_EN, TX_10M_PS_EN
+        rtl_clear8(mmio, kRegMisc1, 1u << 6);               // PFM_D3COLD_EN
+    }
+    if (!ep) rtl_eri_clear_bits(mmio, 0x1B0u, 1u << 12);
+    rtl_clear8(mmio, kRegConfig3, 1u << 1); // Rdy_to_L23
+    if (g) rtl_ephy_init(mmio, c);
+    if (ep) {
+        rtl_mac_ocp_modify(mmio, 0xD3E2u, 0x0FFFu, 0x0271u);
+        rtl_mac_ocp_modify(mmio, 0xD3E4u, 0x00FFu, 0x0000u);
+        rtl_mac_ocp_modify(mmio, 0xE860u, 0x0000u, 0x0080u);
+    }
+    if (h || fp) {
+        rtl_mac_ocp_modify(mmio, 0xE056u, 0x00F0u, 0x0000u);
+        if (h) {
+            rtl_mac_ocp_modify(mmio, 0xE052u, 0x6000u, 0x8008u);
+            rtl_mac_ocp_modify(mmio, 0xE0D6u, 0x01FFu, 0x017Fu);
+        } else {
+            rtl_mac_ocp_write(mmio, 0xEA80u, 0x0003u);
+            rtl_mac_ocp_modify(mmio, 0xE052u, 0x0000u, 0x0009u);
+        }
+        rtl_mac_ocp_modify(mmio, 0xD420u, 0x0FFFu, 0x047Fu);
+        rtl_mac_ocp_write(mmio, 0xE63Eu, 0x0001u);
+        rtl_mac_ocp_write(mmio, 0xE63Eu, 0x0000u);
+        rtl_mac_ocp_write(mmio, 0xC094u, 0x0000u);
+        rtl_mac_ocp_write(mmio, 0xC09Eu, 0x0000u);
+    }
+}
+
+bool rtl_mac_valid(uint32_t lo, uint16_t hi) {
+    return (lo & 1u) == 0u && (lo != 0u || hi != 0u);
+}
+
+// The factory address is in a backup register from the RTL8168G on; the chip may have lost the working copy.
+bool rtl_read_mac(uintptr_t mmio, bool has_backup, uint8_t* mac) {
+    uint32_t lo = r32(mmio, kRegMac0);
+    uint16_t hi = r16(mmio, kRegMac4);
+    if (has_backup) {
+        const uint32_t blo = rtl_eri_read(mmio, 0xE0u);
+        const uint16_t bhi = static_cast<uint16_t>(rtl_eri_read(mmio, 0xE4u));
+        if (rtl_mac_valid(blo, bhi) && (blo != lo || bhi != hi)) {
+            lo = blo, hi = bhi;
+            w8(mmio, kRegCr9346, kCr9346Unlock);
+            w32(mmio, kRegMac4, hi);
+            (void)r32(mmio, kRegMac4);
+            w32(mmio, kRegMac0, lo);
+            (void)r32(mmio, kRegMac0);
+            w8(mmio, kRegCr9346, kCr9346Normal);
+        }
+    }
+    for (uint32_t i = 0; i < 4u; ++i) mac[i] = static_cast<uint8_t>(lo >> (i * 8u));
+    for (uint32_t i = 0; i < 2u; ++i) mac[4u + i] = static_cast<uint8_t>(hi >> (i * 8u));
+    return rtl_mac_valid(lo, hi);
 }
 
 // Linux r8169_main.c:rtl_hw_init_8168g — exits OOB mode and initializes the link-list shared FIFO.
@@ -483,7 +600,10 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.mmio = mmio;
 
     const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0x7CFu;
-    const bool is_8168g_up = (xid & 0x7C0u) >= 0x4C0u;
+    const Chip chip = rtl_identify(xid);
+    const bool is_8168g_up = chip.setup != Setup::kBasic;
+    // Before the setup, so that it is known when the machine does not survive it.
+    usr::KlogLine(ring).s("rtl8111: chip ").x(xid).s(" ").s(chip.name);
     const uint32_t rcr_base = is_8168g_up
                             ? ((1u << 15) | (1u << 14) | (7u << 8) | (1u << 11)) // RX128_INT_EN|RX_MULTI_EN|RX_DMA_BURST|RX_EARLY_OFF
                             : ((7u << 13) | (7u << 8));
@@ -492,6 +612,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(d.mmio, kRegRcr, rcr_base);
     w16(d.mmio, kRegImr, 0x0000u);
     w16(d.mmio, kRegIsr, 0xFFFFu);
+    if (chip.setup == Setup::kEp || chip.setup == Setup::kFp) rtl_stop_cmac(ring, d.mmio);
     if (is_8168g_up) rtl_hw_init_8168g(ring, d.mmio);
     w8(d.mmio, kRegCmd, kCmdRst);
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
@@ -499,15 +620,8 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         nic_mb();
     }
 
-    // 2. Read factory 6-byte MAC address from MAC0..MAC5.
-    const uint32_t mlo = r32(d.mmio, kRegMac0);
-    const uint16_t mhi = r16(d.mmio, kRegMac4);
-    d.base.mac[0] = static_cast<uint8_t>(mlo & 0xFFu);
-    d.base.mac[1] = static_cast<uint8_t>((mlo >> 8) & 0xFFu);
-    d.base.mac[2] = static_cast<uint8_t>((mlo >> 16) & 0xFFu);
-    d.base.mac[3] = static_cast<uint8_t>((mlo >> 24) & 0xFFu);
-    d.base.mac[4] = static_cast<uint8_t>(mhi & 0xFFu);
-    d.base.mac[5] = static_cast<uint8_t>((mhi >> 8) & 0xFFu);
+    // 2. Read the factory MAC address.
+    if (!rtl_read_mac(d.mmio, is_8168g_up, d.base.mac)) usr::KlogLine(ring).s("rtl8111: no valid MAC address");
 
     // 3. Allocate 256-byte-aligned RX/TX rings and packet pools. One DMA allocation holds 128 RX buffers;
     //    a second one doubles the ring where the address space allows.
@@ -546,17 +660,17 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     nic_mb();
 
-    // 5. Match Linux r8169_main.c:rtl_hw_start() + rtl_hw_start_8168() + rtl_hw_start_8168h_1().
+    // 5. Match Linux r8169_main.c:rtl_hw_start() + rtl_hw_start_8168().
     w8(d.mmio, kRegCr9346, kCr9346Unlock);
-    if (is_8168g_up) rtl_hw_aspm_clkreq_disable(d.mmio);
+    if (is_8168g_up) rtl_aspm_clkreq_disable(d.mmio, chip.setup);
     w16(d.mmio, kRegCPlusCmd, static_cast<uint16_t>((r16(d.mmio, kRegCPlusCmd) & ((1u << 13) | 0x3u)) | (1u << 5)));
-    if (is_8168g_up) {
+    if (chip.setup == Setup::kH) {
         rtl_mac_ocp_write(d.mmio, 0xE048u, 1500u + 14u + 0x20u); // rtl_set_eee_txidle_timer
     }
     w8(d.mmio, kRegMtps, is_8168g_up ? 0x27u : 0x3Bu); // EarlySize (0x27) on 8168evl/g/h+, 0x3B older
 
     if (is_8168g_up) {
-        rtl_hw_start_8168h_1(d.mmio, pinfo.func);
+        rtl_chip_setup(ring, d.mmio, chip, pinfo.func);
     }
 
     w16(d.mmio, kRegIntrMit, 0x0000u);

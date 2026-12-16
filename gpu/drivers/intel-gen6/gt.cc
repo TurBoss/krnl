@@ -10,11 +10,90 @@ namespace fb::gen6 {
 namespace {
 
 constexpr uint32_t kAckUs = 50000;
+constexpr uint32_t kStepMhz = 50;
 
-bool wake(Device& d, uint32_t set, uint32_t ack, bool masked) {
-    if (!d.wait(ack, 1, 0, kAckUs)) d.log("gt: forcewake still acknowledged from before"); // the firmware may hold it
-    d.wr(set, masked ? intel::masked_en(1) : 1);
-    return d.wait(ack, 1, 1, kAckUs);
+template <class... T> void add(gpu::Vec<char>& out, const char* key, T... value) {
+    char buf[48];
+    size_t n = usr::append_str(buf, 0, key);
+    ((n = usr::append_uint(buf, n, value)), ...);
+    (void)out.append(buf, n);
+}
+
+void status_hook(FbDev* self, gpu::Vec<char>& out) {
+    const Device& d = dev(self);
+    (void)out.append(" pipe=", 6);
+    (void)out.push(static_cast<char>('A' + d.disp.pipe / reg::kPipeStride));
+    add(out, " scanline=", d.rd(reg::kScanline + d.disp.pipe) & 0x1fff);
+    const Engine* const engines[] = {d.rcs, d.bcs};
+    for (const Engine* e : engines) {
+        if (!e) continue;
+        (void)out.push(' '), (void)out.append(e->name, 3);
+        (void)out.append(e->ok ? "=up" : "=down", e->ok ? 3 : 5);
+        (void)out.push(' '), (void)out.append(e->name, 3);
+        add(out, "_seqno=", e->seqno);
+    }
+    // Looking at its clock would wake the GT.
+    if (d.power.awake) add(out, " gt_mhz=", (d.rd(reg::kRpStat) >> (d.hsw() ? 7 : 8) & 0x7f) * kStepMhz);
+    add(out, " gt_request_mhz=", d.power.clock * kStepMhz);
+    add(out, " rc6=", d.power.rc6 ? 1u : 0u);
+    add(out, " rc6_ms=", uint64_t{d.rd(reg::kRc6Time)} * 128 / 100000);
+}
+
+bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
+    Device& d = dev(self);
+    const auto is = [&](const char* name) { return usr::cstr_len(name) == len && __builtin_memcmp(key, name, len) == 0; };
+    if (is("clock_saving")) {
+        d.power.clock_saving = value != 0;
+        if (!value) clock_request(d, d.power.rp0);
+        return true;
+    }
+    if (is("rc6")) return rc6_enable(d, value != 0), true;
+    return false;
+}
+
+void sleep(Device& d) {
+    // Sent again before the next command: no logical context keeps the state of the pipeline while the GT sleeps.
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines) if (e) e->setup_due = e->setup != nullptr;
+    const intel::Io& io = d;
+    (void)io.rd(reg::kRpnSwReq); // the queued writes are done
+    io.wr(d.power.wake_reg, d.power.wake_reg == reg::kForcewakeMt ? intel::masked_dis(1) : 0);
+    (void)io.rd(d.power.ack_reg);
+    d.power.awake = false;
+}
+
+bool rest_hook(FbDev* self) {
+    Device& d = dev(self);
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines)
+        if (e && !engine_poll(*e, request_seqno(*e))) return false;
+    if (d.power.clock_saving) clock_request(d, d.power.rpn);
+    if (d.power.rc6 && d.power.awake) sleep(d);
+    return true;
+}
+
+// Mailbox of the power controller
+bool pcode(Device& d, uint32_t command, uint32_t& data) {
+    constexpr uint32_t kError = 0xff, kPcodeUs = 20500;
+    if (d.rd(reg::kPcode) & reg::kPcodeReady) return false;
+    d.wr(reg::kPcodeData, data);
+    d.wr(reg::kPcodeData1, 0);
+    d.wr(reg::kPcode, reg::kPcodeReady | command);
+    if (!d.wait(reg::kPcode, reg::kPcodeReady, 0, kPcodeUs) || d.rd(reg::kPcode) & kError) return false;
+    data = d.rd(reg::kPcodeData);
+    return true;
+}
+
+// Some firmware of Sandy Bridge sets a voltage for RC6 that is too low.
+void rc6_voltage(Device& d) {
+    constexpr uint32_t kBaseMv = 245, kStepMv = 5, kLeastMv = 450;
+    uint32_t vids = 0;
+    if (!pcode(d, reg::kPcodeReadRc6Vids, vids)) return d.log("gt: no RC6 voltage from the power controller");
+    const uint32_t mv = (vids & 0xff) * kStepMv + kBaseMv;
+    d.log("gt: RC6 voltage setting ", vids);
+    if (mv >= kLeastMv) return;
+    vids = (vids & 0xffff00) | (kLeastMv - kBaseMv) / kStepMv;
+    d.log("gt: RC6 voltage raised ", pcode(d, reg::kPcodeWriteRc6Vids, vids));
 }
 
 } // namespace
@@ -31,28 +110,71 @@ void Device::fifo_wait() const {
     --fifo_free;
 }
 
-// Keeps the GT awake for as long as the driver runs: register writes to a sleeping GT are lost.
-bool forcewake_get(Device& d) {
-    bool ok;
-    if (d.hsw()) {
-        ok = wake(d, reg::kForcewakeMt, reg::kForcewakeAckHsw, true);
-    } else {
-        ok = d.gen7() && wake(d, reg::kForcewakeMt, reg::kForcewakeAckMt, true) && (d.rd(reg::kEcobus) & 1u << 5);
-        if (!ok) ok = wake(d, reg::kForcewake, reg::kForcewakeAck, false);
-    }
+bool Device::wake() const {
+    const intel::Io& io = *this;
+    power.awake = true;
+    fifo_free = 0;
+    if (!io.wait(power.ack_reg, 1, 0, kAckUs)) log("gt: forcewake still acknowledged from before"); // the firmware may hold it
+    io.wr(power.wake_reg, power.wake_reg == reg::kForcewakeMt ? intel::masked_en(1) : 1);
     // The threads need a moment longer than the acknowledge (WaRsForcewakeWaitTC0).
-    if (!ok || !d.wait(reg::kGtThreadStatus, 7, 0, kAckUs)) return d.fail("gt: no forcewake acknowledge");
-    return true;
+    if (io.wait(power.ack_reg, 1, 1, kAckUs) && io.wait(reg::kGtThreadStatus, 7, 0, kAckUs)) return true;
+    log("gt: no forcewake acknowledge");
+    return false;
 }
 
-// Without a request the GT stays at the slowest clock. An idle GT gates its clocks at any frequency.
+bool forcewake_init(Device& d) {
+    Power& p = d.power;
+    p.wake_reg = reg::kForcewakeMt, p.ack_reg = d.hsw() ? reg::kForcewakeAckHsw : reg::kForcewakeAckMt;
+    if (d.snb() || (!d.hsw() && !(d.wake() && d.rd(reg::kEcobus) & 1u << 5)))
+        p.wake_reg = reg::kForcewake, p.ack_reg = reg::kForcewakeAck;
+    return d.wake() || d.fail("gt: no forcewake acknowledge");
+}
+
+void clock_request(Device& d, uint32_t steps) {
+    if (!steps || steps == d.power.clock) return;
+    d.wr(reg::kRpnSwReq, d.hsw() ? steps << 24 : steps << 25);
+    d.power.clock = steps;
+}
+
+// Without a request the GT stays at the slowest clock.
 void clocks_init(Device& d) {
-    const uint32_t cap = d.rd(reg::kRpStateCap), rp0 = cap & 0xff;
-    if (!rp0) return;
+    const uint32_t cap = d.rd(reg::kRpStateCap);
+    d.power.rp0 = cap & 0xff, d.power.rpn = cap >> 16 & 0xff;
+    if (!d.power.rp0) return;
     d.wr(reg::kRpDownTimeout, 50000);
     d.wr(reg::kRpIdleHyst, 10);
-    d.wr(reg::kRpnSwReq, d.hsw() ? rp0 << 24 : rp0 << 25);
-    d.log("gt: RP0 in 50 MHz steps ", rp0, " RPn ", cap >> 16 & 0xff);
+    clock_request(d, d.power.rp0);
+    d.log("gt: RP0 in 50 MHz steps ", d.power.rp0, " RPn ", d.power.rpn);
+}
+
+// gen6_rc6_enable() of i915; RC6p does not work well on Sandy Bridge and is gone on Haswell.
+void rc6_enable(Device& d, bool on) {
+    d.power.rc6 = false;
+    d.wr(reg::kRcControl, 0);
+    d.wr(reg::kRcState, 0);
+    if (!on) return;
+    static constexpr uint32_t kSettings[][2] = {
+        {reg::kRc1WakeRate, 1000 << 16}, {reg::kRc6WakeRate, 40 << 16 | 30}, {reg::kRc6ppWakeRate, 30},
+        {reg::kRcInterval, 125000}, {reg::kRcIdleHyst, 25}, {reg::kRcSleep, 0},
+        {reg::kRcsBase + reg::kMaxIdle, 10}, {reg::kVcsBase + reg::kMaxIdle, 10}, {reg::kBcsBase + reg::kMaxIdle, 10},
+        {reg::kRc1eThreshold, 1000}, {reg::kRc6Threshold, 50000}, {reg::kRc6pThreshold, 150000}, {reg::kRc6ppThreshold, 64000},
+    };
+    for (const auto& [at, value] : kSettings) d.wr(at, value);
+    if (d.hsw()) d.wr(reg::kVecsBase + reg::kMaxIdle, 10);
+    if (d.snb()) rc6_voltage(d);
+    d.wr(reg::kRcControl, reg::kRcHwEnable | reg::kRcEventMode | reg::kRcRc6);
+    d.power.rc6 = true;
+}
+
+void gt_stop(Device& d) {
+    clock_request(d, d.power.rpn);
+    if (d.power.awake) sleep(d);
+}
+
+void power_hook(Device& d) {
+    d.hw_status = status_hook;
+    d.hw_set = set_hook;
+    d.hw_rest = rest_hook;
 }
 
 } // namespace fb::gen6

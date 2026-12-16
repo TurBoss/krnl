@@ -143,9 +143,12 @@ void engines_stop(Device& d) {
     for (const auto& [base, reset] : kEngines) {
         // Shaders may still run when the ring is empty or disabled.
         d.wr(base + reg::kMiMode, intel::masked_en(reg::kStopRing));
-        if (!d.wait(base + reg::kMiMode, reg::kModeIdle, reg::kModeIdle, 5000)) {
+        const bool idle = d.wait(base + reg::kMiMode, reg::kModeIdle, reg::kModeIdle, 5000);
+        // An idle engine keeps state, too, that the next commands would meet.
+        if (!idle || d.hsw()) {
             d.wr(reg::kGdrst, reset);
-            d.log("ring: reset of a busy engine ", base, " done ", d.wait(reg::kGdrst, reset, 0, 5000));
+            const bool done = d.wait(reg::kGdrst, reset, 0, 5000);
+            if (!idle || !done) d.log(idle ? "ring: reset of engine " : "ring: reset of a busy engine ", base, " done ", done);
         }
         d.wr(base + reg::kRingCtl, 0);
         (void)d.rd(base + reg::kRingCtl);
@@ -160,6 +163,10 @@ void ring_emit(Engine& e, uint32_t v) {
 
 bool ring_begin(Engine& e, uint32_t dwords) {
     if (!e.ok) return false;
+    if (e.setup_due) {
+        e.setup_due = false;
+        if (!e.setup(*e.d)) return false;
+    }
     // Commands do not cross the end; room for the fence remains, and for the padding to 8 bytes.
     const uint32_t bytes = (dwords + (e.empty_batch ? 2u : 0u) + (e.stale_tlb ? kInvalidateDwords : 0u) + kFenceDwords + 2u) * 4u;
     const uint32_t size = static_cast<uint32_t>(e.ring.size), left = size - e.tail;
@@ -184,6 +191,7 @@ bool ring_begin(Engine& e, uint32_t dwords) {
 }
 
 void ring_submit(Engine& e) {
+    clock_request(*e.d, e.d->power.rp0);
     if (e.tail & 4) ring_emit(e, reg::kMiNoop);
     if (e.empty_batch) {
         // The Gen6 ring is uncached to the GPU. Include partial cache lines.
