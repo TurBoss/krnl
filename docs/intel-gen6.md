@@ -78,6 +78,10 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Multisampling has 4 and 8 samples. Colour samples are array slices, depth and stencil samples are interleaved. There is
   no compression (MCS, HiZ). The PRM forbids signed integer targets with several samples when a channel is masked. The
   driver does not handle that case, and it was not tested.
+- There is no viewport extents test before Gen8. The scissor rectangle is always on and cut at the viewport, as drawing
+  inside the guardband would reach the pixels around it.
+- Tiled copies of textures and targets come from the pool. When it is full and no copy can go, they use system memory
+  (`HwCaps::system_copies`).
 - Stream output keeps its write offsets in registers, saved to memory after each draw.
 
 Compute shaders are missing in both Intel drivers; `gpu-srv` runs them on the CPU (8 dispatches in `vksuite`).
@@ -90,7 +94,12 @@ Compute shaders are missing in both Intel drivers; `gpu-srv` runs them on the CP
 | glsuite, gltest | 94 and 30 passed |
 | vksuite | 615 checks, 0 failures |
 | piglit, multisample list (453) | 276 pass, 173 skip (2 and 16 samples), 4 fail: 128 MB textures, the pool has 255 MiB |
-@@PIGLIT@@
+| piglit, every fourth test of the rest (1104) | 1073 pass, 25 skip, 2 warn, 2 fail, 2 timeouts after 30 s; these 4 pass since the viewport and memory fixes, with a limit of 90 s |
+| piglit, viewport, scissor, clip, line and 3D texture tests (297) | 251 pass, 38 skip, 2 warn, 6 fail |
+
+Of the 6, DG1 fails 4 too: smooth line coverage (2) and shaders over the instruction limit after inlining (2). Only Haswell
+fails `gl-3.2-adj-prims line cull-back/cull-front pv-first`: the geometry shader gets the vertices of odd triangles in
+`GL_TRIANGLE_STRIP_ADJACENCY` in another order when the first vertex is the provoking one.
 
 ## Next: Sandy Bridge 3D
 
