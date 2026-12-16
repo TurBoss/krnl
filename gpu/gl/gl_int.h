@@ -1429,6 +1429,7 @@ inline uint32_t int_bits(float f) {
 }
 // Integer images (gl_integer.cc), stored as RGBA of 8, 16 or 32 bits
 uint32_t glsl_max_version(); // highest #version accepted
+GLint glsl_texel_offset_limit(GLenum pname);
 bool integer_ok();                // GL_EXT_texture_integer
 abi::PipeFmt int_fmt(GLenum ifmt); // storage, kNone unless an integer internal format
 GLenum int_base(GLenum ifmt);      // base format, GL_NONE unless an integer internal format

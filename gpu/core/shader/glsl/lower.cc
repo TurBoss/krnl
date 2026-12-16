@@ -536,7 +536,7 @@ struct Lower {
     void epilogue();
     void clip_in(uint32_t sym, const Type& t);
     void packed_io(uint32_t sym, const Val& v, bool out);
-    uint32_t scalar_shadow = 0;
+    uint32_t scalar_shadow = 0, sampler_lod = kNone;
 };
 
 uint32_t list_at(const Shader& sh, const Node& n, uint32_t i) { return sh.lists[n.b + i]; }
@@ -855,6 +855,9 @@ Val Lower::offset_coord(const Val& sv, Val coord, uint8_t mode, const Val* extra
             lod = f2(Op::kMul, f1(Op::kLog2, rho2), fimm(0.5f));
             if (mode == kTexBias) lod = f2(Op::kAdd, lod, extra[0]);
         }
+        // The sampler's LOD bias and range (GL 2.1 equations 3.17 and 3.18)
+        const Val st{.t = mk(Base::kFloat, 4), .file = File::kConst, .index = sampler_lod + sv.samp};
+        lod = f2(Op::kMin, f2(Op::kMax, f2(Op::kAdd, lod, comp(st, 0)), comp(st, 1)), comp(st, 2));
         Val level = alu(Op::kF2I, mk(Base::kInt), f1(Op::kRound, lod));
         const Val last = alu(Op::kIAdd, mk(Base::kInt), comp(size, 3), iimm(-1));
         level = alu(Op::kIMax, level.t, alu(Op::kIMin, level.t, level, last), iimm(0));
@@ -1803,6 +1806,7 @@ bool Lower::run(const LowerIn& in) {
     links = in.links;
     log = in.log;
     cbuf_vec4s = in.cbuf_vec4s;
+    sampler_lod = in.sampler_lod;
     m.stage = sh.stage;
     vars.resize(sh.syms.size());
     bound.resize(sh.syms.size());

@@ -1121,6 +1121,7 @@ void link_program(ProgObj& p) {
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
         if (u.offset != sl::kNoSlot) p.cb_stages |= u.stages;
+        if (p.prg.sampler_lod != sl::kNoSlot) p.cb_stages |= 3u;
         BuiltinRef b{i, 0, 0};
         if (u.builtin && parse_builtin(p.prg.str(u.name), b.kind, b.index)) p.builtins.push(b);
     }
@@ -1749,6 +1750,12 @@ uint32_t absent_tex(uint32_t k, bool shadow, gpu::shader::TexRet ret) {
     return h ? h : abi::kPipeNone;
 }
 
+// Object plus unit bias, clamped to GL_MAX_TEXTURE_LOD_BIAS (GL 2.1 equation 3.17)
+float sampling_lod_bias(const GlContext& g, uint32_t unit, const GlSampling& sm) {
+    const float bias = sm.lod_bias + (unit < kMaxTexUnits ? g.tex_units[unit].lod_bias : 0.0f);
+    return bias < -kMaxTexLodBias ? -kMaxTexLodBias : bias > kMaxTexLodBias ? kMaxTexLodBias : bias;
+}
+
 // Typed texture view and sampler of every sampler index the program uses.
 void emit_textures(const ProgObj& p) {
     GlContext& g = ctx();
@@ -1801,9 +1808,7 @@ void emit_textures(const ProgObj& p) {
             if (mf == GL_NEAREST_MIPMAP_NEAREST || mf == GL_LINEAR_MIPMAP_NEAREST) mp = abi::PipeMipFilter::kNearest;
             else if (mf == GL_NEAREST_MIPMAP_LINEAR || mf == GL_LINEAR_MIPMAP_LINEAR) mp = abi::PipeMipFilter::kLinear;
             w[8] = static_cast<uint32_t>(mp);
-            // Object plus unit bias, clamped to GL_MAX_TEXTURE_LOD_BIAS (GL 2.1 equation 3.17)
-            const float bias = sm->lod_bias + (unit < kMaxTexUnits ? g.tex_units[unit].lod_bias : 0.0f);
-            w[9] = fbits(bias < -kMaxTexLodBias ? -kMaxTexLodBias : bias > kMaxTexLodBias ? kMaxTexLodBias : bias);
+            w[9] = fbits(sampling_lod_bias(g, unit, *sm));
             w[10] = fbits(sm->min_lod), w[11] = fbits(sm->max_lod), w[12] = 1;
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
             w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE ? sm->compare_func - GL_NEVER : abi::kPipeNone;
@@ -1815,9 +1820,26 @@ void emit_textures(const ProgObj& p) {
     }
 }
 
+// LOD bias and range of every sampler for shaders applying texel offsets themselves
+void update_sampler_lod(ProgObj& p) {
+    if (p.prg.sampler_lod == sl::kNoSlot) return;
+    GlContext& g = ctx();
+    for (uint32_t i = 0; i < p.prg.samplers.size(); ++i) {
+        GlTexture* t = sampler_tex(g, p.units[i], p.prg.samplers[i].target);
+        if (!t) continue;
+        const GlSampling& sm = unit_sampling(g, p.units[i], *t);
+        const float v[3] = {sampling_lod_bias(g, p.units[i], sm), sm.min_lod, sm.max_lod};
+        for (uint32_t c = 0; c < 3; ++c) {
+            uint32_t& w = p.cb[(p.prg.sampler_lod + i) * 4u + c];
+            if (w != fbits(v[c])) w = fbits(v[c]), ++p.cb_gen;
+        }
+    }
+}
+
 void emit_constants(ProgObj& p) {
     GlslState* st = S();
     update_builtins(p);
+    update_sampler_lod(p);
     if (!p.cb_stages || (st->cb_owner == &p && st->cb_owner_gen == p.cb_gen)) return;
     const uint32_t bytes = static_cast<uint32_t>(p.cb.size() * 4u);
     for (uint32_t s = 0; s < 2; ++s) {
@@ -2509,7 +2531,7 @@ bool glsl_init() {
     o.max_vertex_texture_units = caps.features & abi::kPipeFeatVsTexture ? lim(caps.max_vs_units, kMaxStageTexUnits) : 0u;
     // Every combined unit is a context texture unit (glActiveTexture, sampler uniforms)
     o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxTexUnits);
-    if (caps.features & abi::kPipeFeatInteger) o.max_version = 130;
+    if (caps.features & abi::kPipeFeatInteger) o.max_version = 130, o.texture_lod = true;
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     g.glsl = st;
     o.texture_array = max_tex_layers() != 0u;
@@ -2591,6 +2613,9 @@ bool glsl_stage_owned(uint32_t stage) {
 }
 
 uint32_t glsl_max_version() { return S() ? S()->opt.max_version : 0u; }
+GLint glsl_texel_offset_limit(GLenum pname) {
+    return pname == GL_MIN_PROGRAM_TEXEL_OFFSET ? S()->opt.min_texel_offset : S()->opt.max_texel_offset;
+}
 
 bool glsl_active() {
     const GlslState* st = S();
@@ -3338,9 +3363,9 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage) 
             ok = ok && prg.attribs.push(a);
         }
         prg.vs = static_cast<SH::Module&&>(m);
-        prg.int_outputs = gp.int_outputs;
+        prg.int_outputs = gp.int_outputs, prg.sampler_lod = gp.sampler_lod;
     } else {
-        prg.flags = gp.flags & sl::kPrgVertexId;
+        prg.flags = gp.flags & sl::kPrgVertexId, prg.sampler_lod = gp.sampler_lod;
         ok = ok && vec_copy(prg.attribs, gp.attribs);
         // Fragment program samplers after the vertex shader's, mapped to their GL texture units
         uint8_t index_of[256] = {};

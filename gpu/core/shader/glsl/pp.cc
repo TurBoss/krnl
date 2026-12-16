@@ -69,7 +69,7 @@ constexpr const char* kReserved130[] = {
     "imageBuffer", "iimageBuffer", "uimageBuffer",
 };
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
-                                     "GL_ARB_draw_instanced", "GL_EXT_texture_array"};
+                                     "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod"};
 
 struct Lexer {
     Shader& sh;
@@ -939,7 +939,8 @@ void Pp::do_extension(const Token* t, size_t n) {
     }
     const uint32_t id = ext_id(nm);
     if (id == kNone || (id == kExtDerivatives && !sh.es) || ((id == kExtTexRect || id == kExtDrawBuffers) && sh.es) ||
-        (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array))) {
+        (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
+        (id == kExtTexLod && (sh.es || !sh.opt.texture_lod))) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
@@ -1113,6 +1114,7 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_ARB_draw_buffers", 1);
         if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1);
         if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);
+        if (sh.opt.texture_lod) predefine("GL_ARB_shader_texture_lod", 1);
         if (v130()) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
     }
     while (pos < raw.size()) {

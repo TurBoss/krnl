@@ -726,6 +726,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_MAX_VERTEX_UNIFORM_COMPONENTS      0x8B4A
 #define GL_MAX_FRAGMENT_UNIFORM_COMPONENTS    0x8B49
 #define GL_MAX_VARYING_FLOATS                 0x8B4B
+#define GL_MIN_PROGRAM_TEXEL_OFFSET           0x8904
+#define GL_MAX_PROGRAM_TEXEL_OFFSET           0x8905
 #define GL_MAX_DRAW_BUFFERS                   0x8824
 #define GL_MAX_TEXTURE_COORDS                 0x8871
 #define GL_VERTEX_PROGRAM_POINT_SIZE          0x8642

@@ -20,7 +20,8 @@ enum P : uint8_t {
     pMR, pMC,        // vecR / vecC (outerProduct)
 };
 
-constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64;
+constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
+                  fLod = 128; // GL_ARB_shader_texture_lod
 
 struct Fn {
     const char* name;
@@ -188,6 +189,21 @@ constexpr TexFn kTexFns[] = {
     {"shadow1DArray", kTexImplicit, fDesk | fArr, s1AS, true},
     {"shadow1DArrayLod", kTexLod, fDesk | fArr | fVert, s1AS, true},
     {"shadow2DArray", kTexImplicit, fDesk | fArr, s2AS, true},
+    {"texture1DGradARB", kTexGrad, fDesk | fLod, s1, true},
+    {"texture1DProjGradARB", kTexGrad | tProj, fDesk | fLod, s1, true},
+    {"texture2DGradARB", kTexGrad, fDesk | fLod, s2, true},
+    {"texture2DProjGradARB", kTexGrad | tProj, fDesk | fLod, s2, true},
+    {"texture3DGradARB", kTexGrad, fDesk | fLod, s3, true},
+    {"texture3DProjGradARB", kTexGrad | tProj, fDesk | fLod, s3, true},
+    {"textureCubeGradARB", kTexGrad, fDesk | fLod, sC, true},
+    {"shadow1DGradARB", kTexGrad, fDesk | fLod, s1S, true},
+    {"shadow1DProjGradARB", kTexGrad | tProj, fDesk | fLod, s1S, true},
+    {"shadow2DGradARB", kTexGrad, fDesk | fLod, s2S, true},
+    {"shadow2DProjGradARB", kTexGrad | tProj, fDesk | fLod, s2S, true},
+    {"texture2DRectGradARB", kTexGrad, fDesk | fLod, sR, true},
+    {"texture2DRectProjGradARB", kTexGrad | tProj, fDesk | fLod, sR, true},
+    {"shadow2DRectGradARB", kTexGrad, fDesk | fLod, sRS, true},
+    {"shadow2DRectProjGradARB", kTexGrad | tProj, fDesk | fLod, sRS, true},
     {"texture", kTexImplicit, f130, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
     {"textureProj", kTexImplicit | tProj, f130, sProj, false},
     {"textureLod", kTexLod, f130, sPlain | sC | sArr | s1S | s2S | s1AS, false},
@@ -246,7 +262,8 @@ const char* unavailable(const Shader& sh, uint8_t flags, const uint32_t* exts) {
     if ((flags & fArr) && !v13 && !exts[kExtTexArray]) return "requires '#extension GL_EXT_texture_array'";
     if ((flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
     if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
-    if ((flags & fVert) && sh.stage != Stage::kVertex) return "is only available in vertex shaders";
+    if ((flags & fLod) && !exts[kExtTexLod]) return "requires '#extension GL_ARB_shader_texture_lod'";
+    if ((flags & fVert) && sh.stage != Stage::kVertex && !v13 && !exts[kExtTexLod]) return "is only available in vertex shaders";
     if ((flags & fDeriv) && sh.es && !exts[kExtDerivatives]) return "requires GL_OES_standard_derivatives";
     return nullptr;
 }

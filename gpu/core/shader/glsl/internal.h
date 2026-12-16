@@ -271,7 +271,8 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 // Tokenizes builtin prelude text without directives.
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
-constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kNumExt = 5;
+constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
+                   kNumExt = 6;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -347,6 +348,7 @@ struct LowerIn {
     const uint8_t* samp_targets; // per sampler index: TexTarget
     uint32_t nsamplers;
     Vec<char>* log;
+    uint32_t sampler_lod = kNone; // Program::sampler_lod
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
 };
 

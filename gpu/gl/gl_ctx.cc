@@ -2541,6 +2541,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(tex_user_name(g.tex_units[g.active_tex_unit].bound[k]));
     } else if (pname == GL_SAMPLER_BINDING) {
         params[0] = static_cast<GLint>(g.tex_units[g.active_tex_unit].sampler);
+    } else if ((pname == GL_MIN_PROGRAM_TEXEL_OFFSET || pname == GL_MAX_PROGRAM_TEXEL_OFFSET) && glsl_max_version() >= 130u) {
+        params[0] = glsl_texel_offset_limit(pname);
     } else if (pname == GL_MAX_ARRAY_TEXTURE_LAYERS) {
         params[0] = static_cast<GLint>(max_tex_layers());
     } else if (pname == GL_MAX_3D_TEXTURE_SIZE) {
@@ -5759,7 +5761,8 @@ void glGenerateMipmap(GLenum target) {
     GlContext& g = ctx();
     if (!g.ready) return;
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[tex_tgt(target)]);
-    if (tp && fmt_is_int(color_fmt(tp->ifmt))) return set_err(GL_INVALID_OPERATION); // does not filter, as in Mesa
+    if (tp && (fmt_is_int(color_fmt(tp->ifmt)) || tp->base_fmt == GL_DEPTH_STENCIL)) // do not filter, as in Mesa
+        return set_err(GL_INVALID_OPERATION);
     // Cube maps: per face, from a cube complete base level (ARB_framebuffer_object)
     if (target == GL_TEXTURE_CUBE_MAP) {
         if (!tp || !(tp->pipe_defined & 1u)) return set_err(GL_INVALID_OPERATION);
