@@ -487,14 +487,7 @@ int32_t spawn_acpi(abi::IoRing& ring, const char* drv) {
     return pid;
 }
 
-// The service parses the tables on its own and asks for its drivers with "acpi" once it answers.
-void spawn_acpi_service(abi::IoRing& ring) {
-    static int32_t pid = -1;
-    usr::Vec<char> text;
-    if (pid > 0 || !usr::read_all(ring, "/dev/acpi", text) || !contains(text, "acpi=ok")) return;
-    pid = spawn_acpi(ring, "acpi-srv");
-}
-
+// acpi-srv asks for them with "acpi" once it answers.
 void spawn_acpi_drivers(abi::IoRing& ring, Report& acpi) {
     usr::Vec<char> devices;
     if (!acpi.empty() || !usr::read_all(ring, "/acpi/devices", devices)) return;
@@ -547,7 +540,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     Report report, acpi;
     bool scanned = false; // devices are bound when somebody first asks
-    spawn_acpi_service(ring);
 
     static constexpr char kPath[] = "/dev/drivers";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,

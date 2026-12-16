@@ -465,6 +465,11 @@ struct PciDevice {
 // Sized from the discovered functions (PMM-backed, grows on demand).
 kern::Vec<PciDevice> g_pci_devs;
 
+// False once the firmware has switched the function off or it was unplugged.
+bool pci_responds(const PciDevice& d) {
+    return !g_hal->pci_read32 || (g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegVendorId) & 0xFFFFu) != 0xFFFFu;
+}
+
 kern::CpuSet g_online_cpus; // CPUs the scheduler uses
 
 // Takes a vector of the boot CPU, or of another running one once those are used up.
@@ -4631,6 +4636,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else {
             for (size_t i = 0; i < g_pci_devs.size(); ++i) {
                 const PciDevice& d = g_pci_devs[i];
+                if (!pci_responds(d)) continue;
                 const kern::pci::Bar& b0 = d.bars[0];
                 out.fmt("%02x:%02x.%u %04x:%04x cls=%02x:%02x bar0=0x",
                         d.bus, d.slot, d.func, d.vendor, d.device, d.cls, d.sub);
@@ -5754,6 +5760,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 if (sqe.len < sizeof(abi::PciDevInfo)) {
                     return abi::kErrInval;
                 }
+                if (!pci_responds(d)) return abi::kErrNoEnt;
                 abi::PciDevInfo info{};
                 info.vendor     = d.vendor;
                 info.device     = d.device;
