@@ -103,7 +103,6 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
     if (!page) return d.fail("pool: no scratch page");
     cache_flush(page, kPage);
     d.scratch_pte = pte(d, scratch, Cache::kNone);
-    engines_stop(d);
     const uint64_t from_stolen = stolen_end - next;
 
     // System memory for the rest of the aperture, at most an eighth of it all.
