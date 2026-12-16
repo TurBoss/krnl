@@ -2299,6 +2299,31 @@ void test_compute_shared() {
     free_cs(c);
 }
 
+void test_compute_shared_atomics() {
+    g_test = "compute-shared-atomics";
+    if (!g_compute) return;
+    const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    CsPipe c = make_cs(kSpv_satomic_comp, sizeof(kSpv_satomic_comp), &t, 1, 0);
+    constexpr uint32_t kGroups = 5;
+    Buf r = make_buffer(kGroups * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    memset(r.map, 0xee, r.size);
+    cs_buffer(c, 0, t, r, 0, VK_WHOLE_SIZE);
+    begin();
+    bind_cs(c);
+    vkCmdDispatch(C.cmd, kGroups, 1, 1);
+    cs_memory_barrier();
+    submit();
+    const auto* v = reinterpret_cast<const uint32_t*>(r.map);
+    bool good = true;
+    for (uint32_t g = 0; g < kGroups; ++g) good &= v[2 * g] == 64 && v[2 * g + 1] == 32;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "64 and 32 per group, got %u %u, %u %u, %u %u, %u %u, %u %u", v[0], v[1], v[2], v[3], v[4], v[5],
+             v[6], v[7], v[8], v[9]);
+    check(good, msg);
+    free_buffer(r);
+    free_cs(c);
+}
+
 void test_compute_atomics() {
     g_test = "compute-atomics";
     if (!g_compute) return;
@@ -2438,6 +2463,40 @@ void test_compute_indirect() {
     check(v[4] == 12 && v[5] == 48, "indirect workgroups and invocations");
     check(v[8] == 3 && v[9] == 2 && v[10] == 2, "gl_NumWorkGroups of the indirect dispatch");
     free_buffer(b);
+    free_cs(c);
+}
+
+// Each group of a 3D grid and of a grid beyond one launch of VRAM shared memory runs exactly once
+void test_compute_groups() {
+    g_test = "compute-groups";
+    if (!g_compute) return;
+    const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    CsPipe c = make_cs(kSpv_groups_comp, sizeof(kSpv_groups_comp), &t, 1, 0);
+    const uint32_t grids[2][3] = {{3, 2, 4}, {1500, 1, 1}};
+    for (const auto& g : grids) {
+        const uint32_t n = g[0] * g[1] * g[2];
+        Buf b = make_buffer(4 + n * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        memset(b.map, 0, b.size);
+        cs_buffer(c, 0, t, b, 0, VK_WHOLE_SIZE);
+        begin();
+        bind_cs(c);
+        vkCmdDispatch(C.cmd, g[0], g[1], g[2]);
+        cs_memory_barrier();
+        submit();
+        const auto* v = reinterpret_cast<const uint32_t*>(b.map);
+        auto* seen = static_cast<uint8_t*>(calloc(n, 1));
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < n && i < v[0] && seen; ++i) {
+            const uint32_t x = v[1 + i] & 0xfff, y = v[1 + i] >> 12 & 0xfff, z = v[1 + i] >> 24;
+            const uint32_t k = (z * g[1] + y) * g[0] + x;
+            if (x >= g[0] || y >= g[1] || z >= g[2] || seen[k]++) ++bad;
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%ux%ux%u groups each once: %u recorded, %u wrong", g[0], g[1], g[2], v[0], bad);
+        check(seen && v[0] == n && !bad, msg);
+        free(seen);
+        free_buffer(b);
+    }
     free_cs(c);
 }
 
@@ -2591,9 +2650,11 @@ extern "C" int main() { // krnl libc entry
         test_compute_limits();
         test_compute_ssbo();
         test_compute_shared();
+        test_compute_shared_atomics();
         test_compute_atomics();
         test_compute_image();
         test_compute_indirect();
+        test_compute_groups();
         test_compute_texel_buffer();
         shutdown();
     }
