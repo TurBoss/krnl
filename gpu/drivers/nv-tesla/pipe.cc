@@ -1480,8 +1480,13 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
     if (dr.w > kMaxDim || dr.h > kMaxDim) return no(d, "blit size");
     if (!blit_formats(dst.fmt, src.fmt, dfmt, sfmt)) return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-    batch_flush(d);
     const uint32_t sb = P::fmt_info(src.fmt).bytes, db = P::fmt_info(dst.fmt).bytes;
+    // 16-byte texels copy as four 4-byte texels each (mip_chain); scaled or mirrored blits of them are refused
+    const uint32_t k = sb == 16 ? 4u : 1u;
+    if (k > 1 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim))
+        return no(d, "scaled or mirrored 16-byte blit");
+    if (k > 1) dfmt = sfmt = kFmtBgra8;
+    batch_flush(d);
     const uint32_t spitch = (sr.w * sb + 63) & ~63u, dpitch = (dr.w * db + 63) & ~63u;
     const uint64_t soff = 0, doff = (uint64_t{spitch} * sr.h + 0xff) & ~uint64_t{0xff};
     Surf2d dv, sv;
@@ -1490,15 +1495,17 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (svk == View::kFail || dvk == View::kFail) return no(d, "blit surface view");
     if ((svk == View::kStaged || dvk == View::kStaged) && !stage_reserve(d, c, doff + uint64_t{dpitch} * dr.h))
         return no(d, "blit staging memory");
+    if (k > 1 && ((sv.w *= k) > kMaxDim || (dv.w *= k) > kMaxDim)) return no(d, "blit size");
     const uint64_t dkey = d.scanout_vram + dst.mem.vram, skey = d.scanout_vram + src.mem.vram;
     const uint64_t stage_va = kVmBase + c.stage.vram;
     P::Rect s2 = sr, d2 = dr;
-    if (svk == View::kStaged) sv = {stage_va + soff, spitch, sr.w, sr.h, false, sfmt}, s2.x = s2.y = 0;
-    if (dvk == View::kStaged) dv = {stage_va + doff, dpitch, dr.w, dr.h, false, dfmt}, d2.x = d2.y = 0;
+    if (svk == View::kStaged) sv = {stage_va + soff, spitch, sr.w * k, sr.h, false, sfmt}, s2.x = s2.y = 0;
+    if (dvk == View::kStaged) dv = {stage_va + doff, dpitch, dr.w * k, dr.h, false, dfmt}, d2.x = d2.y = 0;
+    s2.x *= k, s2.w *= k, d2.x *= k, d2.w *= k;
     // A pitch destination changes behind its clean copies and the padded and mip copies of textures
     if (!dcs && dst.pitch) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
     nv::g80::BlitSpan xs[2], ys[2];
-    const uint32_t nx = nv::g80::blit_axis(d2.x, dr.w, s2.x, sr.w, mirror_x, xs), ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
+    const uint32_t nx = nv::g80::blit_axis(d2.x, d2.w, s2.x, s2.w, mirror_x, xs), ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
     Pb pb(d, 2 * kSurf2dWords + 6 * 2 + 2 + 4 * 13 + m2mf_words(sr.h) + m2mf_words(dr.h));
     if (!pb.ok()) return no(d, "push buffer");
@@ -1755,14 +1762,15 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
                     uint32_t w, uint32_t h, const void* data) {
     Device& d = dev(self);
     Accel& a = *d.accel;
-    const uint32_t bpp = P::fmt_info(t.fmt).bytes, fmt = raw_2d_fmt(bpp);
+    // Wide texels as 4-byte texels of their bytes (mip_chain)
+    const uint32_t bpp = P::fmt_info(t.fmt).bytes, cb = bpp > 4 ? 4u : bpp, k = bpp / cb, fmt = raw_2d_fmt(cb);
     if (!native_3d(t) || level >= t.levels || layer >= mip(t.depth, level) || !w || !h ||
         native_size(t) > t.mem.size || !in_fb(d, t.mem.vram, t.mem.size) || ((d.scanout_vram + t.mem.vram) & 0xff))
         return false;
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
     if (uint64_t{x} + w > lw || uint64_t{y} + h > lh) return false;
     const Surf2d dst{kVmColorBase + d.scanout_vram + t.mem.vram + native_offset(t.width, t.height, t.depth, bpp, level, layer),
-                     0, lw, lh, true, fmt};
+                     0, lw * k, lh, true, fmt};
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
     const auto* src = static_cast<const uint8_t*>(data);
     // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
@@ -1777,7 +1785,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
             {
                 Pb pb(d, kCopyWords);
                 if (!pb.ok()) return false;
-                copy_rect(pb, dst, {kVmSysBase + off, pitch, w, n, false, fmt}, x, y + done, 0, 0, w, n);
+                copy_rect(pb, dst, {kVmSysBase + off, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
             }
             if (!stage_used(d)) return false;
             done += n;
@@ -1806,7 +1814,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
         {
             Pb pb(d, kCopyWords);
             if (!pb.ok()) return false;
-            copy_rect(pb, dst, {kVmBase + stage, pitch, w, n, false, fmt}, x, y + done, 0, 0, w, n);
+            copy_rect(pb, dst, {kVmBase + stage, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
         }
         a.vtx.used(d, stage, uint64_t{pitch} * n);
         done += n;

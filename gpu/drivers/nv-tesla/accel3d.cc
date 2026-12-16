@@ -1700,8 +1700,9 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l, uint3
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
                   uint64_t span, bool zeta, uint32_t layers, uint32_t blk) {
     Accel& a = *d.accel;
-    // BC blocks are copied as the 4-byte texels of their bytes: the layout counts bytes, and the copy stays exact
-    const uint32_t cb = blk > 1 ? 4u : bpp, fmt = raw_2d_fmt(cb);
+    // BC blocks and wide texels are copied as the 4-byte texels of their bytes: the layout counts bytes, the copy
+    // stays exact and needs no 2D float format (16-byte RGBA32_FLOAT copies trap DATA_ERROR on the G86)
+    const uint32_t cb = blk > 1 || bpp > 4 ? 4u : bpp, fmt = raw_2d_fmt(cb);
     if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth || !layers || (blk > 1 && bpp % 4)) return nullptr;
     for (uint32_t l = 0; l < levels; ++l)
         if (lvl[l] & (cb - 1)) return nullptr; // cb is a power of two (fmt)
