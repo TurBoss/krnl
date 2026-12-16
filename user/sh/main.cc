@@ -743,6 +743,23 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
+// hello mode 21 writes 64 console lines in a burst; its exit code counts the writes the kernel refused.
+[[gnu::noinline]] void run_constest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "hello";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 21u, 194));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    char out[64];
+    size_t pos = usr::append_str(out, 0, rc == 0 ? "[sh] cons_burst OK (refused=0)\n" : "[sh] cons_burst FAIL (refused=");
+    if (rc != 0) {
+        pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 999));
+        pos = usr::append_str(out, pos, ")\n");
+    }
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 [[gnu::noinline]] void run_forktest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "hello";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -1427,6 +1444,8 @@ static const char* g_ctl_path = "/dev/consctl";
                                         const char* path, const char* args,
                                         char* out_buf, size_t out_cap, const char* input = nullptr);
 
+bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
+
 [[gnu::noinline]] void eval_cmd_capture(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                         const char* subcmd, char* out, size_t out_cap) {
     if (out_cap == 0) return;
@@ -1465,47 +1484,11 @@ static const char* g_ctl_path = "/dev/consctl";
             }
         }
     } else {
-        char prog[64]{};
         size_t pl = 0;
-        while (subcmd[pl] != '\0' && subcmd[pl] != ' ' && subcmd[pl] != '\t' && pl + 1 < sizeof(prog)) {
-            prog[pl] = subcmd[pl];
-            ++pl;
-        }
-        prog[pl] = '\0';
-        int32_t rc = -1;
-        if (prog[0] == '/') {
-            rc = exec_file_elf(ring, shm_id, shm_buf, prog, subcmd, out, out_cap);
-        } else {
-            static constexpr const char* kDirs[] = {
-                "/ext2/bin/", "/fs/bin/", "/boot/",
-#if defined(__i386__)
-                "/nfs/x86/bin/",
-#elif defined(__x86_64__)
-                "/nfs/x86_64/bin/",
-#elif defined(__riscv)
-                "/nfs/riscv64/bin/",
-#elif defined(__aarch64__)
-                "/nfs/aarch64/bin/",
-#elif defined(__powerpc64__)
-                "/nfs/ppc64/bin/",
-#elif defined(__powerpc__)
-                "/nfs/ppc/bin/",
-#elif defined(__mips__)
-                "/nfs/mips64/bin/",
-#elif defined(__sparc__)
-                "/nfs/sparc64/bin/",
-#endif
-                "/nfs/bin/"
-            };
-            for (size_t d = 0; d < sizeof(kDirs) / sizeof(kDirs[0]) && rc < 0; ++d) {
-                char full[96]{};
-                size_t fp = usr::append_str(full, 0, kDirs[d]);
-                fp = usr::append_str(full, fp, prog);
-                full[fp] = '\0';
-                rc = exec_file_elf(ring, shm_id, shm_buf, full, subcmd, out, out_cap);
-            }
-        }
-        (void)rc;
+        while (subcmd[pl] != '\0' && subcmd[pl] != ' ' && subcmd[pl] != '\t') ++pl;
+        ShText prog, path;
+        if (prog.assign(subcmd, pl) && sh_exec_path(ring, prog.p, path))
+            (void)exec_file_elf(ring, shm_id, shm_buf, path.p, subcmd, out, out_cap);
     }
     size_t len = usr::cstr_len(out);
     while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) out[--len] = '\0';
@@ -4511,9 +4494,10 @@ int32_t sh_stat_path(abi::IoRing& ring, const char* path, abi::StatInfo& info) {
     return usr::close(ring, dfd) == 0 && copied == source.size;
 }
 
-bool sh_exec_path(abi::IoRing& ring, const char* name, char (&path)[65]) {
+bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path) {
+    const size_t nlen = usr::cstr_len(name);
     for (const char* p = name; *p != '\0'; ++p) {
-        if (*p == '/') return sh_copy(path, sizeof(path), name);
+        if (*p == '/') return path.assign(name, nlen);
     }
     static constexpr const char* kDirs[] = {
         "/ext2/bin/", "/fs/bin/", "/boot/",
@@ -4537,10 +4521,12 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, char (&path)[65]) {
         "/nfs/bin/"
     };
     for (const char* dir : kDirs) {
-        size_t len = usr::append_str(path, 0, dir);
-        if (!sh_copy(path + len, sizeof(path) - len, name)) continue;
+        const size_t dlen = usr::cstr_len(dir);
+        if (!path.reserve(dlen + nlen + 1)) return false;
+        sh_copy(path.p, dlen + 1, dir);
+        sh_copy(path.p + dlen, nlen + 1, name);
         abi::StatInfo info{};
-        if (sh_stat_path(ring, path, info) == 0 && info.kind == 1) return true;
+        if (sh_stat_path(ring, path.p, info) == 0 && info.kind == 1) return true;
     }
     return false;
 }
@@ -4681,9 +4667,9 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
                   int32_t infile, int32_t outfile, bool pipeline, int32_t errfile = -1) {
     const char* name = words.words[0];
     if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile, errfile);
-    char path[65];
+    ShText path;
     if (!sh_exec_path(ring, name, path)) return abi::kErrNoEnt;
-    if (pipeline && starts_with(path, "/boot/")) {
+    if (pipeline && starts_with(path.p, "/boot/")) {
         ShText tail;
         size_t need = 1;
         for (size_t i = 1; i < words.count; ++i) need += usr::cstr_len(words.words[i]) + 1;
@@ -4695,9 +4681,9 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
             for (size_t k = 0; w[k] != '\0'; ++k) tail.p[len++] = w[k];
         }
         tail.p[len] = '\0';
-        return sh_spawn_module(ring, path + 6, tail.p, 0, infile, outfile, errfile);
+        return sh_spawn_module(ring, path.p + 6, tail.p, 0, infile, outfile, errfile);
     }
-    const int32_t pid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, words.text.p, infile, outfile, words.bytes, errfile);
+    const int32_t pid = spawn_file_elf_bg(ring, shm_id, shm_buf, path.p, words.text.p, infile, outfile, words.bytes, errfile);
     return pid < 0 ? abi::kErrNoEnt : pid;
 }
 
@@ -4717,7 +4703,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         return true;
     }
     if (!cmd_eq(words.words[0], "cat") || words.count != 2) return false;
-    char path[65];
+    ShText path;
     if (sh_exec_path(ring, "cat", path)) return false;
     const int32_t fd = sh_open_retry(ring, words.words[1], abi::kOpenRead);
     if (fd < 0) return false;
@@ -5341,6 +5327,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/rtc");
     } else if (cmd_eq(cmd, "forktest")) {
         run_forktest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "constest")) {
+        run_constest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cowtest")) {
         run_cowtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sigtest")) {

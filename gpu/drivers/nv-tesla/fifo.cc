@@ -243,10 +243,12 @@ bool push_data(Device& d, uint64_t va, uint32_t words) {
     return true;
 }
 
+namespace {
+
 // A fence landing in the reserved tail drains the ring and restarts it at the beginning.
-uint32_t fence_emit(Device& d) {
+uint32_t fence_write(Device& d) {
     Chan& c = d.chan;
-    if (c.lost || !c.work) return c.seq; // nothing after the last fence: waiting for it covers all work
+    if (c.lost) return c.seq;
     if (c.push_put + 2 * kFenceWords > c.push_words) {
         if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
         if (!fence_poll(d, c.seq, 2000 * kMsec)) {
@@ -259,6 +261,12 @@ uint32_t fence_emit(Device& d) {
     write_fence(d);
     return c.seq;
 }
+
+} // namespace
+
+// Nothing pushed after the last fence: that fence covers all work (its passing means PFIFO handed the work to
+// the engines, not that they finished it).
+uint32_t fence_emit(Device& d) { return d.chan.work ? fence_write(d) : d.chan.seq; }
 
 // Uncached MMIO reads are slow: only a sequence beyond the cached completion re-reads the reference counter.
 // Spins briefly for short GPU work, then gives the CPU to other threads between polls
@@ -323,7 +331,7 @@ void log_stuck_entry(Device& d) {
 
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     if (d.chan.lost) return false;
-    if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_emit(d);
+    if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_write(d); // a sequence number handed out ahead
     if (static_cast<int32_t>(seq - d.chan.seq_kicked) > 0) push_kick(d);
     if (fence_poll(d, seq, timeout_ns)) return true;
     const char* before = d.status;

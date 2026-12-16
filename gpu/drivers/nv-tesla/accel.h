@@ -85,6 +85,8 @@ struct Prog {
     gpu::Vec<gpu::shader::Io> io; // module inputs (FP) or outputs (VP) for linkage
     uint32_t off = 0, bytes = 0;
     uint32_t last_use = 0; // fence sequence of the last draw using the code
+    bool color0_all = false;
+    Prog* bcast[8] = {};   // gl_FragColor broadcast to n render targets (index n - 1, n >= 2), built on first use
 };
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the
@@ -201,6 +203,7 @@ struct Accel {
     gpu::Vec<uint32_t> tex_seq;
     uint32_t tex_next = 0;
     gpu::Vec<ZSurf> zs;          // depth surfaces in use, most recent last
+    ZSurf zcount;                // zeta of sample-counting draws without depth (no BO, never resolved)
     gpu::Vec<CSurf> cs;          // colour copies, most recent last
     gpu::Vec<TexPad> pads;       // padded texture copies, most recent last
     gpu::Vec<TexMip> mips;       // block-linear mip chains, most recent last
@@ -275,6 +278,8 @@ CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px);
 CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill);
 ZSurf* zeta_find(Accel& a, uint64_t key);
 ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill);
+// Zeta for counting samples of draws without depth: the G86 counts none while zeta is disabled.
+ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height);
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
 void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: padded copies stale

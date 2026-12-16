@@ -743,6 +743,24 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
     return z;
 }
 
+// Contents are never tested or written: depth and stencil stay disabled without a depth surface (emit_ds).
+ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height) {
+    ZSurf& z = d.accel->zcount;
+    if (z.shadow.size && z.pitch_px == pitch_px && z.height == height) return &z;
+    if (z.shadow.size) {
+        wait_seq(d, z.last_use);
+        d.gpu_heap.release(z.shadow.vram, z.shadow.size);
+        z.shadow = {};
+    }
+    z.pitch_px = pitch_px, z.height = height;
+    z.width_al = align_up(pitch_px, 16), z.height_al = align_up(height, 4);
+    const uint64_t bytes = uint64_t{z.width_al} * z.height_al * 4;
+    while (!(z.shadow = d.alloc(d.gpu_heap, bytes, 0x10000)))
+        if (!evict_oldest(d)) return nullptr;
+    z.vram = z.shadow.vram;
+    return &z;
+}
+
 namespace {
 
 // Depth-only clear; RT 0 must not be pitch or zeta stays disabled.
@@ -1344,8 +1362,8 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
     }
     for (size_t i = 0; i < a.zs.size(); ++i)
         if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
-    // Also covers engines still writing the pitch surface directly
-    return fence_wait(d, fence_emit(d));
+    // Also covers engines still writing the pitch surface directly: the fence passes before PGRAPH finishes
+    return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
 }
 
 // Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
@@ -1909,6 +1927,42 @@ bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
 
 } // namespace
 
+namespace {
+
+// Removes the entries of v overlapping [vram, vram + bytes) once the GPU is done with them, without resolving.
+template <class T, class Span> void drop_range(Device& d, gpu::Vec<T>& v, Mem T::*mem, uint64_t vram, uint64_t bytes,
+                                               Span span) {
+    for (size_t i = 0; i < v.size();) {
+        T& e = v[i];
+        if (e.key >= vram + bytes || vram >= e.key + span(e)) {
+            ++i;
+            continue;
+        }
+        wait_seq(d, e.last_use);
+        d.gpu_heap.release((e.*mem).vram, (e.*mem).size);
+        for (size_t k = i + 1; k < v.size(); ++k) v[k - 1] = v[k];
+        v.pop();
+    }
+}
+
+// A freed BO takes its colour, depth and texture copies along: a new BO at its address starts without them.
+void hw_vram_free(FbDev* self, uint32_t vram_off, uint64_t bytes) {
+    Device& d = dev(self);
+    Accel& a = *d.accel;
+    uint64_t vram;
+    if (!to_vram(d, vram_off, bytes, vram)) return;
+    batch_flush(d);
+    for (CSurf& c : a.cs)
+        if (c.key < vram + bytes && vram < c.key + uint64_t{c.pitch_px} * 4 * c.h && scanned(d, c))
+            (void)nv::disp_flip(d, d.scanout_vram, 0, false);
+    drop_range(d, a.cs, &CSurf::mem, vram, bytes, [](const CSurf& c) { return uint64_t{c.pitch_px} * 4 * c.h; });
+    drop_range(d, a.zs, &ZSurf::shadow, vram, bytes, [](const ZSurf& z) { return uint64_t{z.pitch_px} * 4 * z.height; });
+    drop_range(d, a.pads, &TexPad::mem, vram, bytes, [](const TexPad& p) { return uint64_t{p.w} * p.bpp * p.h; });
+    drop_range(d, a.mips, &TexMip::mem, vram, bytes, [](const TexMip& m) { return m.span; });
+}
+
+} // namespace
+
 void accel3d_hook_scanout(Device& d) {
     FbDev& b = d.base;
     if (!b.hw_3d_accel || !b.hw_set_scanout || b.hw_set_scanout == set_scanout) return;
@@ -1936,6 +1990,7 @@ void accel3d_lost(Device& d) {
     if (!b.hw_3d_accel) return;
     b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
     b.hw_flush = nullptr;
+    b.hw_vram_free = nullptr;
     b.hw_sync_read = nullptr;
     b.hw_read_rect = nullptr;
     b.hw_upload_tex = nullptr;
@@ -1984,6 +2039,7 @@ void accel3d_hook(Device& d) {
     b.hw_depth24 = true;
     b.hw_flush = hw_flush;
     b.hw_wait_idle = hw_wait_idle;
+    b.hw_vram_free = hw_vram_free;
     b.hw_sync_read = hw_sync_read;
     b.hw_read_rect = hw_read_rect;
     b.hw_upload_tex = hw_upload_tex;

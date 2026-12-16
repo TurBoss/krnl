@@ -60,6 +60,7 @@ struct Param {
 struct Limits {
     uint32_t instructions = 16384, alu = 16384, tex = 16384, tex_indirections = 16384;
     uint32_t temps = 256, params = 1024, attribs = 16, address = 1;
+    uint32_t param_slots = 1041; // constant slots including the state position invariance, clipping and fog add
     uint32_t env = 256, local = 256;
     uint32_t tex_coords = 8, tex_units = 16, lights = 8, clip_planes = 6, draw_buffers = 8;
     uint32_t program_matrices = 8;
