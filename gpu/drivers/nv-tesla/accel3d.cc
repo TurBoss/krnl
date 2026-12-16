@@ -1595,6 +1595,10 @@ bool stage_map(Device& d) {
     }
     *st.report = 0;
     st.report_seq = 0;
+    st.slots.clear();
+    for (uint32_t o = 0; o + Staging::kSlotBytes <= st.bytes; o += Staging::kSlotBytes)
+        if (!st.slots.push({st.cpu + o, o, 0})) return (st.bytes = 0), (st.mapped = false);
+    st.next_slot = 0, st.sys_end = st.bytes + Staging::kReportBytes;
     d.log("stage: DMA staging bytes ", st.bytes, " at phys ", st.phys);
     return true;
 }
@@ -1609,15 +1613,17 @@ uint32_t stage_fence(Device& d, bool drain = false) {
     Staging& st = d.stage;
     Pb pb(d, 9);
     if (!pb.ok()) return 0;
-    const uint64_t va = kVmSysBase + st.bytes;
+    const uint64_t va = kVmSysBase + st.bytes; // the report page
     if (!++st.report_seq) st.report_seq = 1;
     if (drain) pb.mthd(k2d, mSerialize, 0), pb.mthd(k3d, mSerialize, 0);
     pb.mthd(k3d, mQueryAddress, hi(va), lo(va), st.report_seq, 0x1000f010u); // SHORT | UNIT_CROP | UNK4
     return st.report_seq;
 }
 
+bool report_done(Device& d, uint32_t seq) { return static_cast<int32_t>(abi::le32_to_cpu(*stage_report(d)) - seq) >= 0; }
+
 bool report_wait(Device& d, uint32_t seq) {
-    auto done = [&] { return static_cast<int32_t>(abi::le32_to_cpu(*stage_report(d)) - seq) >= 0; };
+    auto done = [&] { return report_done(d, seq); };
     if (done()) return true;
     ++d.stage.stats.waits;
     push_kick(d);
@@ -1636,23 +1642,52 @@ bool slot_wait(Device& d, uint32_t& seq) {
 
 } // namespace
 
-bool stage_slot(Device& d, uint32_t& off) {
+namespace {
+
+// Another DMA allocation of free slots, used next in the ring
+bool stage_grow(Device& d) {
     Staging& st = d.stage;
-    off = st.next_slot * (st.bytes / Staging::kSlots);
-    return slot_wait(d, st.slot_seq[st.next_slot]);
+    uint64_t pa;
+    uintptr_t va;
+    if (st.grow_off || !d.sys.dma_alloc_any(Staging::kChunkBytes, pa, va) || !vm_map_sys(d, st.sys_end, pa, Staging::kChunkBytes))
+        return !(st.grow_off = true);
+    const size_t n = Staging::kChunkBytes / Staging::kSlotBytes, at = st.next_slot;
+    if (!st.slots.resize(st.slots.size() + n)) return !(st.grow_off = true);
+    for (size_t i = st.slots.size() - 1; i >= at + n; --i) st.slots[i] = st.slots[i - n];
+    for (size_t i = 0; i < n; ++i)
+        st.slots[at + i] = {reinterpret_cast<volatile uint8_t*>(va) + i * Staging::kSlotBytes,
+                            static_cast<uint32_t>(st.sys_end + i * Staging::kSlotBytes), 0};
+    st.sys_end += Staging::kChunkBytes;
+    ++st.stats.grown;
+    return true;
 }
 
-bool stage_used(Device& d) {
+} // namespace
+
+bool stage_slot(Device& d, uint32_t& off, uint8_t*& cpu) {
     Staging& st = d.stage;
-    if (!(st.slot_seq[st.next_slot] = stage_fence(d))) return false;
+    Staging::Slot* s = &st.slots[st.next_slot];
+    // The burst restarts once the GPU caught up with every staged copy; a slot still in use while the burst exceeds
+    // the staging means the GPU lags, more slots let the CPU go on
+    if (report_done(d, st.report_seq)) st.burst = 0;
+    else if (s->seq && !report_done(d, s->seq) && st.burst >= st.slots.size() * uint64_t{Staging::kSlotBytes} && stage_grow(d))
+        s = &st.slots[st.next_slot];
+    off = s->off, cpu = const_cast<uint8_t*>(s->cpu);
+    return slot_wait(d, s->seq);
+}
+
+bool stage_used(Device& d, uint32_t bytes) {
+    Staging& st = d.stage;
+    if (!(st.slots[st.next_slot].seq = stage_fence(d))) return false;
     push_kick(d);
-    st.next_slot = (st.next_slot + 1) % Staging::kSlots;
+    st.burst += bytes;
+    st.next_slot = static_cast<uint32_t>((st.next_slot + 1) % st.slots.size());
     return true;
 }
 
 bool stage_drain(Device& d) {
-    for (uint32_t& s : d.stage.slot_seq)
-        if (!slot_wait(d, s)) return false;
+    for (Staging::Slot& s : d.stage.slots)
+        if (!slot_wait(d, s.seq)) return false;
     return true;
 }
 
@@ -2244,6 +2279,7 @@ void stage_stats(Device& d) {
         d.log("stage:  bar1 ", s.bar1, " staged ", s.staged);
         d.log("stage:  staged bytes ", s.staged_bytes, " tex ", s.tex);
         d.log("stage:  slot waits ", s.waits, " pgraph idle waits ", s.idle_waits);
+        if (s.grown) d.log("stage:  grown by ", s.grown, " allocations, slots ", d.stage.slots.size());
     }
     s = {};
 }

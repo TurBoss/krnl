@@ -1839,18 +1839,19 @@ constexpr uint32_t kStageMin = 4096, kBar1Max = 64u << 10;
 // Byte runs of the staging slots copied by M2MF behind the queued work (one line each, at most 128 KiB as Mesa
 // nv50_m2mf_copy_linear); 3D waits for them as for blits (order_after_2d).
 bool staged_write(Device& d, uint64_t vram, const uint8_t* src, uint32_t bytes) {
-    const uint32_t slot = d.stage.bytes / Staging::kSlots, run = slot < 0x20000 ? slot : 0x20000;
+    constexpr uint32_t run = Staging::kSlotBytes;
     for (uint32_t done = 0; done < bytes;) {
         const uint32_t n = bytes - done < run ? bytes - done : run;
         uint32_t off;
-        if (!stage_slot(d, off)) return false;
-        __builtin_memcpy(stage_cpu(d, off), src + done, n);
+        uint8_t* cpu;
+        if (!stage_slot(d, off, cpu)) return false;
+        __builtin_memcpy(cpu, src + done, n);
         {
             Pb pb(d, m2mf_words(1));
             if (!pb.ok()) return false;
             m2mf_rect(pb, kVmBase + vram + done, n, kVmSysBase + off, n, n, 1);
         }
-        if (!stage_used(d)) return false;
+        if (!stage_used(d, n)) return false;
         done += n;
     }
     return true;
@@ -2583,20 +2584,21 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
     const auto* src = static_cast<const uint8_t*>(data);
     // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
-    if (stage_map(d) && pitch <= d.stage.bytes / Staging::kSlots) {
+    if (stage_map(d) && pitch <= Staging::kSlotBytes) {
         batch_flush(d);
-        const uint32_t per = d.stage.bytes / Staging::kSlots / pitch;
+        const uint32_t per = Staging::kSlotBytes / pitch;
         for (uint32_t done = 0; done < h;) {
             const uint32_t n = h - done < per ? h - done : per;
             uint32_t off;
-            if (!stage_slot(d, off)) return false;
-            for (uint32_t r = 0; r < n; ++r) __builtin_memcpy(stage_cpu(d, off + r * pitch), src + uint64_t{done + r} * row, row);
+            uint8_t* cpu;
+            if (!stage_slot(d, off, cpu)) return false;
+            for (uint32_t r = 0; r < n; ++r) __builtin_memcpy(cpu + r * pitch, src + uint64_t{done + r} * row, row);
             {
                 Pb pb(d, kCopyWords);
                 if (!pb.ok()) return false;
                 copy_rect(pb, dst, {kVmSysBase + off, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
             }
-            if (!stage_used(d)) return false;
+            if (!stage_used(d, n * pitch)) return false;
             done += n;
         }
         ++d.stage.stats.tex;
