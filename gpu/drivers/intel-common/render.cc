@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "render.h"
+#include "drivers/intel-xe/eu/gen.h"
 #include "core/mem.h"
 
 namespace fb::INTEL_NS {
@@ -180,10 +181,12 @@ static bool kernel_alloc(Device& d, HwShader& s) {
     return true;
 }
 
-HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o) {
+HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& options) {
     auto* s = gpu::make<HwShader>();
     if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
+    eu::CgOptions o = options;
+    o.gen = eu::gen_for(verx10(d));
     bool ok = eu::compile(ir, o, s->prog, &err);
     if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * kMaxVsRows)
         ok = false, err = "VUE larger than the URB entry";

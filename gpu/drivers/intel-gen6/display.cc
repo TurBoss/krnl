@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gen6.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 
 namespace fb::gen6 {
@@ -20,6 +20,7 @@ bool set_scanout_hook(FbDev* self, uint32_t off, bool vsync) {
     if (d.r3d && !before_gpu_read(d, {off, uint64_t{d.pitch} * d.height})) return false;
     (void)gpu_idle(d); // the image is complete
     const uint32_t at = d.pool + off;
+    d.shown = off;
     wr(d, reg::kDspSurf, at); // taken up at the next vertical blank
     if (vsync) (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == at; }, kFrameUs);
     return true;

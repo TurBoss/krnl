@@ -2,9 +2,10 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gen6.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "core/mem.h"
+#include "core/pipe.h"
 
 namespace fb::gen6 {
 
@@ -36,8 +37,20 @@ void emit_rect(Engine& e, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     ring_emit(e, (y + h) << 16 | (x + w));
 }
 
+// Space in the ring once the render engine has finished
+bool begin(Device& d, uint32_t dwords) { return engine_order(d, *d.bcs) && ring_begin(*d.bcs, dwords); }
+
+// The render engine's copies of surfaces follow 2D access
+gpu::pipe::Mem rows(const Surf& s, uint32_t h) { return {s.off + uint64_t{s.y} * s.pitch, uint64_t{h} * s.pitch}; }
+bool before_write(Device& d, const gpu::pipe::Mem& m) { return !d.r3d || before_gpu_write(d, m); }
+bool before_read(Device& d, const gpu::pipe::Mem& m) { return !d.r3d || before_gpu_read(d, m); }
+bool wrote(Device& d, const gpu::pipe::Mem& m) {
+    if (d.r3d) shadows_gpu_wrote(d, m);
+    return true;
+}
+
 bool fill(Device& d, const Surf& s, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
-    if (!rect_ok(d, s, w, h, bytes) || !ring_begin(*d.bcs, 6)) return false;
+    if (!rect_ok(d, s, w, h, bytes) || !begin(d, 6)) return false;
     ring_emit(*d.bcs, reg::kXyColorBlt | rgba(bytes));
     ring_emit(*d.bcs, depth(bytes) | reg::kRopColorCopy | s.pitch);
     emit_rect(*d.bcs, s.x, s.y, w, h);
@@ -48,7 +61,7 @@ bool fill(Device& d, const Surf& s, uint32_t w, uint32_t h, uint32_t bytes, uint
 }
 
 bool emit_copy(Device& d, uint32_t dst, const Surf& to, const Surf& from, uint32_t w, uint32_t h, uint32_t bytes) {
-    if (!ring_begin(*d.bcs, 8)) return false;
+    if (!begin(d, 8)) return false;
     ring_emit(*d.bcs, reg::kXySrcCopyBlt | rgba(bytes));
     ring_emit(*d.bcs, depth(bytes) | reg::kRopSrcCopy | to.pitch);
     emit_rect(*d.bcs, to.x, to.y, w, h);
@@ -70,24 +83,35 @@ bool copy(Device& d, const Surf& to, const Surf& from, uint32_t w, uint32_t h, u
     return emit_copy(d, d.pool + static_cast<uint32_t>(to.off), to, from, w, h, bytes);
 }
 
+bool fill_area(Device& d, const Surf& s, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
+    const gpu::pipe::Mem m = rows(s, h);
+    return rect_ok(d, s, w, h, bytes) && before_write(d, m) && fill(d, s, w, h, bytes, pixel) && wrote(d, m);
+}
+
+bool copy_area(Device& d, const Surf& to, const Surf& from, uint32_t w, uint32_t h, uint32_t bytes) {
+    if (!rect_ok(d, to, w, h, bytes) || !rect_ok(d, from, w, h, bytes)) return false;
+    const gpu::pipe::Mem m = rows(to, h);
+    return before_write(d, m) && before_read(d, rows(from, h)) && copy(d, to, from, w, h, bytes) && wrote(d, m);
+}
+
 bool fill_rect_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
-    return fill(dev(self), {off, pitch_px * 4, x, y}, w, h, 4, rgb & 0xffffffu);
+    return fill_area(dev(self), {off, pitch_px * 4, x, y}, w, h, 4, rgb & 0xffffffu);
 }
 
 bool blit_2d_hook(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
                   uint32_t w, uint32_t h) {
     Device& d = dev(self);
-    if (copy(d, {dst, pitch_px * 4, dx, dy}, {src, pitch_px * 4, sx, sy}, w, h, 4)) return true;
-    (void)engine_idle(*d.bcs); // the CPU does it instead
+    if (copy_area(d, {dst, pitch_px * 4, dx, dy}, {src, pitch_px * 4, sx, sy}, w, h, 4)) return true;
+    (void)gpu_idle(d); // the CPU does it instead
     return false;
 }
 
 bool fill_area_hook(FbDev* self, const Area& a, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
-    return fill(dev(self), {a.off, a.pitch, a.x, a.y}, w, h, bytes, pixel);
+    return fill_area(dev(self), {a.off, a.pitch, a.x, a.y}, w, h, bytes, pixel);
 }
 
 bool copy_area_hook(FbDev* self, const Area& to, const Area& from, uint32_t w, uint32_t h, uint32_t bytes) {
-    return copy(dev(self), {to.off, to.pitch, to.x, to.y}, {from.off, from.pitch, from.x, from.y}, w, h, bytes);
+    return copy_area(dev(self), {to.off, to.pitch, to.x, to.y}, {from.off, from.pitch, from.x, from.y}, w, h, bytes);
 }
 
 // The bitmap travels in the command, its rows padded to 16 bits. The length field has 8 bits: tall ones take several.
@@ -99,12 +123,14 @@ bool mono_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_
     const uint32_t maxDwords = d.snb() ? 16 : 248;
     const Surf s{off, pitch_px * 4, x, y};
     const uint32_t row = (w + 7) / 8, padded = (row + 1) & ~1u;
-    if (!bits || !rect_ok(d, s, w, h, 4) || uint64_t{row} * h > len || padded > maxDwords * 4) return false;
-    const uint32_t rows = maxDwords * 4 / padded;
+    if (!bits || !rect_ok(d, s, w, h, 4) || uint64_t{row} * h > len || padded > maxDwords * 4 ||
+        !before_write(d, rows(s, h))) return false;
+    (void)wrote(d, rows(s, h));
+    const uint32_t most = maxDwords * 4 / padded;
     for (uint32_t at = 0, n; at < h; at += n, bits += size_t{n} * row) {
-        n = h - at < rows ? h - at : rows;
+        n = h - at < most ? h - at : most;
         const uint32_t bytes = n * padded, dwords = (bytes + 7) / 8 * 2;
-        if (!ring_begin(*d.bcs, 7 + dwords)) return false;
+        if (!begin(d, 7 + dwords)) return false;
         ring_emit(*d.bcs, (reg::kXyMonoSrcCopyImm + dwords) | reg::kBltRgba);
         ring_emit(*d.bcs, depth(4) | reg::kRopSrcCopy | s.pitch);
         emit_rect(*d.bcs, x, y + at, w, n);
@@ -131,11 +157,12 @@ bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t
     Device& d = dev(self);
     const Surf s{uint64_t{vram_off} + level_off, pitch, x, y};
     const uint32_t row = (w * 4 + 63) & ~63u;
-    if (!rect_ok(d, s, w, h, 4) || row > kMaxPitch || uint64_t{w} * h < kMinTexels) return false;
+    if (!rect_ok(d, s, w, h, 4) || row > kMaxPitch || uint64_t{w} * h < kMinTexels ||
+        (d.r3d && !before_cpu_access(d, rows(s, h), false))) return false;
     if (!d.readback && !sysmem_alloc(d, d.readback, kReadbackBytes)) return false;
-    const auto rows = static_cast<uint32_t>(d.readback.size) / row;
+    const auto most = static_cast<uint32_t>(d.readback.size) / row;
     for (uint32_t at = 0, n; at < h; at += n) {
-        n = h - at < rows ? h - at : rows;
+        n = h - at < most ? h - at : most;
         Surf from = s;
         from.y += at;
         if (!emit_copy(d, static_cast<uint32_t>(d.readback.gtt), {0, row, 0, 0}, from, w, n, 4) || !engine_idle(*d.bcs)) return false;
@@ -251,6 +278,42 @@ bool blt_init(Device& d) {
     if (mono_test(d, static_cast<uint32_t>(off))) d.hw_blit_mono1bpp = mono_hook;
     else d.log("blt: text needs the CPU");
     return d.bcs->ok;
+}
+
+bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
+    if (dst > d.vram_bytes || bytes > d.vram_bytes - dst || src > d.vram_bytes || bytes > d.vram_bytes - src) return false;
+    constexpr uint32_t kRow = 16384, kRowsPerCopy = 16384;
+    if (d.bcs && d.bcs->ok && (dst >= src + bytes || src >= dst + bytes) && !((dst | src | bytes) & 3)) {
+        uint64_t at = 0;
+        for (bool ok = true; ok && at < bytes;) {
+            const uint64_t whole = (bytes - at) / kRow;
+            const uint32_t n = whole > kRowsPerCopy ? kRowsPerCopy : whole ? static_cast<uint32_t>(whole) : 1;
+            const uint32_t w = whole ? kRow : static_cast<uint32_t>(bytes - at);
+            if ((ok = copy(d, {dst + at, kRow, 0, 0}, {src + at, kRow, 0, 0}, w / 4, n, 4))) at += uint64_t{n} * w;
+        }
+        if (at == bytes) return true;
+    }
+    if (!gpu_idle(d)) return false;
+    volatile uint8_t* p = d.aperture;
+    if (dst < src)
+        for (uint64_t i = 0; i < bytes; ++i) p[dst + i] = p[src + i];
+    else
+        for (uint64_t i = bytes; i--;) p[dst + i] = p[src + i];
+    return true;
+}
+
+// No copies from or to Y tiles yet, the render engine does them
+bool blt_copy(Device&, uint32_t, const BltSurf&, uint32_t, uint32_t, const BltSurf&, uint32_t, uint32_t, uint32_t, uint32_t) {
+    return false;
+}
+
+bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& ss,
+              const gpu::pipe::Rect& sr) {
+    const auto& f = gpu::pipe::fmt_info(ds.fmt);
+    const uint32_t n = f.bytes > 4 ? f.bytes / 4 : 1;
+    if (!d.bcs || !d.bcs->ok || ds.fmt != ss.fmt || f.compressed || !ds.pitch || !ss.pitch || dr.w != sr.w || dr.h != sr.h)
+        return false;
+    return copy(d, {ds.mem.vram, ds.pitch, dr.x * n, dr.y}, {ss.mem.vram, ss.pitch, sr.x * n, sr.y}, dr.w * n, dr.h, f.bytes / n);
 }
 
 } // namespace fb::gen6

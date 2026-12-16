@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gen6.h"
+#include "drivers/intel-common/render.h"
 #include "gen75_genxml.h"
 #include "regs.h"
 #include "core/mem.h"
@@ -105,6 +105,17 @@ void pipe_control(Engine& e, uint32_t flags, uint32_t gtt, uint32_t value) {
     ring_emit(e, flags);
     ring_emit(e, gtt);
     ring_emit(e, value);
+}
+
+// The register counts in steps of 80 ns
+uint32_t clock_hz(Device&) { return 12500000; }
+
+bool clock_read(Device& d, uint64_t& ticks) {
+    uint32_t hi, lo;
+    do hi = d.rd(reg::kRcsTimestamp + 4), lo = d.rd(reg::kRcsTimestamp);
+    while (hi != d.rd(reg::kRcsTimestamp + 4));
+    ticks = uint64_t{hi} << 32 | lo;
+    return true;
 }
 
 bool rcs_init(Device& d) {

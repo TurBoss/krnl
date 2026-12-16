@@ -9,7 +9,11 @@
 #include "drivers/fb_drv.h"
 #include "drivers/intel-common/io.h"
 
+namespace fb::xe::eu {}
+
 namespace fb::gen6 {
+
+namespace eu = xe::eu; // the shader compiler serves both drivers
 
 inline constexpr uint32_t kPage = 4096;
 
@@ -33,6 +37,7 @@ struct Mem {
 };
 
 struct Device;
+struct Render;
 
 // Ring buffer engine. Commands take effect at the next ring_submit(). The blitter writes a fence when somebody waits,
 // the render engine behind every batch.
@@ -70,9 +75,12 @@ struct Device : FbDev, intel::Io {
     gpu::RangeHeap gtt_heap;              // addresses behind the aperture
     Engine* bcs = nullptr;
     Engine* rcs = nullptr;
+    Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
     Display disp;
+    uint64_t shown = 0;                   // pool offset of the surface on the screen
     Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
+    bool blt_tiled = false;               // its copies from and to Y tiles passed their self-test
     char info[256]{};
     size_t info_len = 0;
 
@@ -95,6 +103,38 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
 void cache_flush(const uint8_t* p, size_t n);
 bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes, Cache cache = Cache::kLlc);
 void sysmem_free(Device& d, Mem& m);
+
+// What drivers/intel-common asks for, see its device.h
+inline constexpr bool kWideAddr = false;
+inline constexpr bool kStencilW = true;
+inline constexpr bool kGeometry = true;
+inline constexpr bool kDualSource = true;
+inline constexpr uint32_t kSampleCounts = 1;
+inline constexpr uint32_t kBigPage = kPage; // the GTT has one page size
+inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
+inline uint32_t verx10(const Device& d) { return d.chip->verx10; }
+inline FbDev& fbdev(Device& d) { return d; }
+inline const FbDev& fbdev(const Device& d) { return d; }
+inline uint64_t pool_gtt(const Device& d) { return d.pool; }
+inline uint64_t pool_size(const Device& d) { return d.vram_bytes; }
+inline volatile uint8_t* pool_cpu(const Device& d) { return d.aperture; }
+inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {nullptr, d.pool + off, bytes, 0, true}; }
+inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return m.pooled ? d.aperture + (m.gtt - d.pool) : m.cpu; }
+// The driver's own memory is for data the CPU writes; what only the engines use comes from the pool.
+inline Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible) {
+    Mem m;
+    if (cpu_visible) (void)sysmem_alloc(d, m, bytes);
+    return m;
+}
+inline void mem_free(Device& d, Mem& m) {
+    if (!m.pooled) return sysmem_free(d, m);
+    d.vram_give(&d, m.gtt - d.pool, m.size);
+    m = Mem{};
+}
+// Declines a pipe operation with its reason (FbDev::pipe_reason)
+inline bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) { return pipe_decline(d, why, val); }
+// Declines with why unless a deeper check named its reason
+inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? false : no(d, why); }
 
 // ring.cc
 bool engine_start(Device& d, Engine& e);
