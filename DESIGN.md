@@ -1161,6 +1161,7 @@ Not scaled yet:
 - **SCI polarity**: the x86 HALs set interrupts 9 to 11 to active-low whatever the MADT said. They use the polarity and trigger mode of the interrupt source overrides now.
 - **Services**: `kServeStreaming` marks one whose replies take as long as it takes. `usr::read_all()` reads services too; `usr::SharedPage` is the page it uses.
 - **Waiting for several services** (`kPoll`, `kReady`): a server reports with `kReady` what can be done with an open file (`PollEvents`), one call per change, and the kernel keeps that beside the endpoint. `kPoll` with `kPollWait` looks at all descriptors and blocks under the same lock, so no change is missed. One wait covers files of several servers, pipes and, through `/proc/<pid>/status`, the end of a process (`kPollHup`). Servers use `usr::ReadyState`, clients `usr::poll_wait()`; `poll()` and `select()` of libc are built on it. hid-srv, cons-srv (PTYs) and net-srv (TCP, UDP) report; files of other servers count as readable. The state of a file ends when its server receives the `kClose`. `tasktest` checks it.
+- **Timeouts of repeated waits**: a timed wait that returned `kErrAgain` goes on with the rest of its timeout if the next system call of the thread is the same one; any other call ends it. A signal handler starts without the timeout of the call it interrupted, which gets it back afterwards. `kFutexWait` is not repeated: each call has its own timeout.
 - **Listen conversations** of net-srv wait up to 1 s for a connection, so `rshd` no longer asks every 20 ms.
 
 ## 40. Debugging User Processes

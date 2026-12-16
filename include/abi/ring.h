@@ -74,7 +74,8 @@ enum class OpCode : uint8_t {
                        // no flags: no access, for demand-zero pages that were not touched yet
     kThreadSpawn = 34, // new thread of the process (addr = entry, aux[0] = stack_top, aux[1] = arg0, aux[2] = thread pointer;
                        // offset = uint32_t* that receives the id before the thread runs, 0 = none) -> tid
-    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake or for aux[0] ms (0 = no limit) -> 0 or kErrAgain
+    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake or for aux[0] ms (0 = no limit) -> 0 if
+                       // it differs, kErrAgain after a wait of any end. Each call has its own timeout
     kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace, or on the same word of shared memory -> woken count
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt

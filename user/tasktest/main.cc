@@ -292,6 +292,67 @@ bool poll_waits() {
     return ok;
 }
 
+abi::IoRing g_ring, g_handler_ring;
+volatile unsigned g_handler_us = 0;
+
+int32_t poll_for(abi::IoRing& ring, uint32_t ms) {
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kPoll, 0, 0, 0, abi::kPollWait, 1);
+    q.aux[0] = ms;
+    return usr::ring_call(ring, q);
+}
+
+unsigned timed_poll(abi::IoRing& ring, uint32_t ms) {
+    const unsigned t0 = now_us();
+    while (poll_for(ring, ms) == abi::kErrAgain) {}
+    return now_us() - t0;
+}
+
+[[noreturn]] void poll_in_handler(uintptr_t) {
+    g_handler_us = timed_poll(g_handler_ring, 120);
+    for (;;) (void)usr::ring_call(g_handler_ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 1));
+}
+
+// Each wait has its own timeout, also after one that was given up and around a signal handler that waits.
+bool own_timeouts() {
+    usr::ring_init(g_ring);
+    usr::ring_init(g_handler_ring);
+    bool ok = true;
+    const auto check = [&](bool good, const char* what, unsigned us) {
+        if (!good) printf("[tasktest] timeouts: %s took %u us FAILED\n", what, us);
+        ok = ok && good;
+    };
+    // No other system call between the waits, it would end the first one.
+    unsigned from = now_us();
+    (void)poll_for(g_ring, 40);
+    while (poll_for(g_ring, 100) == abi::kErrAgain) {}
+    unsigned us = now_us() - from;
+    check(us >= 135000u, "a poll given up after 40 ms and one of 100 ms", us);
+
+    static volatile uint32_t word = 0;
+    from = now_us();
+    for (unsigned i = 0; i < 4; ++i) (void)usr::futex_wait(g_ring, &word, 0, 50);
+    us = now_us() - from;
+    check(us >= 195000u, "four futex waits of 50 ms", us);
+
+    const auto handle = [](uintptr_t handler) {
+        return usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, handler, 0, 0, 1));
+    };
+    if (handle(reinterpret_cast<uintptr_t>(poll_in_handler)) != abi::kErrOk) return check(false, "setting a signal handler", 0), false;
+    const pid_t self = getpid(), pid = fork();
+    if (pid == 0) {
+        usleep(400000);
+        kill(self, abi::kSigUsr1);
+        _exit(0);
+    }
+    us = timed_poll(g_ring, 600);
+    waitpid(pid, nullptr, 0);
+    (void)handle(abi::kSigDfl);
+    check(g_handler_us >= 115000u && g_handler_us < 400000u, "poll in a signal handler", g_handler_us);
+    check(us >= 595000u && us < 900000u, "poll interrupted by the handler", us);
+    printf("[tasktest] timeouts %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // A lazy timeout ends a wait while some CPU has work.
 bool lazy_wait_ends() {
     const pid_t waiter = fork();
@@ -373,5 +434,6 @@ extern "C" int main(int argc, char** argv) {
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
     const bool exact = short_sleeps(), lazy = lazy_wait_ends(), polled = poll_waits();
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && polled ? 0 : 1;
+    const bool own = own_timeouts();
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && polled && own ? 0 : 1;
 }
