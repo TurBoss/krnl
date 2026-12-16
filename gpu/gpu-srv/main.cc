@@ -1692,7 +1692,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const bool as_2d = gpusrv::bo_view(dev, target_h, cctx.client_pid, v) && v.fmt != abi::Fmt2d::kNative &&
                                (raw || (v.flags & abi::kGemFlag2d) != 0u);
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
-                                      : !raw && (s.bpp == 32u || s.bpp == 16u);
+                                      : !raw && (s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
+            const uint32_t words = !as_2d && s.bpp == 64u ? 2u : 1u; // of a texel in the client's buffer
             if (!fmt_ok || req.width == 0 || req.height == 0 ||
                 !tex_level(s, req.levels, loff, lw, lh, lp) || req.x >= lw || req.y >= lh) {
                 resp.status = abi::kErrInval;
@@ -1700,11 +1701,12 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 const uint32_t rw = (req.width <= lw - req.x) ? req.width : (lw - req.x);
                 const uint32_t rh = (req.height <= lh - req.y) ? req.height : (lh - req.y);
                 const uint64_t raw_row = as_2d ? gpu::fmt2d(v.fmt).row_bytes(rw) : 0u;
-                const uint64_t need64 = raw ? ((raw_row + 3u) & ~uint64_t{3}) * rh : uint64_t{rw} * rh * 4u;
+                const uint64_t need64 = raw ? ((raw_row + 3u) & ~uint64_t{3}) * rh : uint64_t{rw} * rh * words * 4u;
                 const bool fits = need64 <= avail;
                 auto* out = reinterpret_cast<uint32_t*>(data);
-                const bool copied = fits && !as_2d && s.is_vram && s.bpp == 32u && dev->hw_read_rect &&
-                                    dev->hw_read_rect(dev, s.vram_off, loff, lp * 4u, req.x, req.y, rw, rh, out);
+                const bool copied = fits && !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect &&
+                                    dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
+                                                      rw * words, rh, out);
                 // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
                 const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read &&
                                     dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
@@ -1732,9 +1734,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     }
                     for (; copied && k < need / 4u; ++k) out[k] = abi::le32_to_cpu(out[k]);
                     for (uint32_t row = 0; !raw && !copied && row < rh; ++row)
-                        for (uint32_t col = 0; col < rw; ++col)
+                        for (uint32_t col = 0; col < rw * words; ++col)
                             out[k++] = as_2d ? gpu::sw2d::read_argb(from, req.x + col, req.y + row)
-                                             : tex_read(s, loff, (req.y + row) * lp + req.x + col);
+                                             : tex_read(s, loff, ((req.y + row) * lp + req.x) * words + col);
                     resp.status = 0;
                     resp.width = rw;
                     resp.height = rh;

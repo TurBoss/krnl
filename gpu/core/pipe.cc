@@ -28,7 +28,7 @@ constexpr FmtInfo kFmt[] = {
     {1, 1, kSint, false, false},  {2, 2, kUint, false, false},  {2, 2, kSint, false, false},   // R8i, RG8u, RG8i
     {2, 1, kUint, false, false},  {2, 1, kSint, false, false},  {4, 2, kUint, false, false},   // R16u, R16i, RG16u
     {8, 4, kUint, false, false},  {4, 4, kUnorm, false, false, true},                         // RGBA16u, RGBA8 sRGB
-    {4, 4, kUnorm, false, true, true},                                                         // BGRA8 sRGB
+    {4, 4, kUnorm, false, true, true},  {8, 2, kDepth, false, false},                          // BGRA8 sRGB, Z32F S8X24
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -45,6 +45,8 @@ bool fmt_is_texture(PipeFmt f) {
     const FmtInfo& i = fmt_info(f);
     return i.comps != 3 && i.kind != kUscaled && i.kind != kSscaled;
 }
+
+bool fmt_has_stencil(PipeFmt f) { return f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ32FloatS8X24Uint; }
 
 bool fmt_is_integer(PipeFmt f) { return fmt_info(f).kind == kUint || fmt_info(f).kind == kSint; }
 

@@ -224,6 +224,9 @@ template <> struct Px<PipeFmt::kZ32Float> {
     static constexpr bool kUnorm = false;
     static void unpack(const uint8_t* p, float o[4]) { o[0] = ldf(p), o[1] = o[2] = 0.0f, o[3] = 1.0f; }
 };
+template <> struct Px<PipeFmt::kZ32FloatS8X24Uint> : Px<PipeFmt::kZ32Float> {
+    static constexpr uint32_t kBytes = 8;
+};
 
 // sRGB transfer functions (IEC 61966-2-1); decoding of 8-bit values through a table filled on first use.
 inline float srgb_decode(float c) {

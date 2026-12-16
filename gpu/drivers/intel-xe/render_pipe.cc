@@ -44,7 +44,8 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
-                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
+                 abi::kPipeFeatDepthFloat;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
@@ -402,7 +403,7 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     const P::Surface& z = st.zs;
     if (!z.valid() || !(c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil))) return true;
     const bool cd = (c.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
-    const uint8_t sm = (c.mask & abi::kPipeClearStencil) && z.fmt == P::PipeFmt::kZ24UnormS8Uint
+    const uint8_t sm = (c.mask & abi::kPipeClearStencil) && has_stencil(z)
                            ? (nomask ? 0xff : st.ds.front.writemask)
                            : 0;
     const P::Rect r = clear_rect(st, z.width, z.height);
@@ -417,9 +418,19 @@ bool rects_overlap(const P::Surface& a, const P::Rect& ar, const P::Surface& b, 
     return ar.x < br.x + br.w && br.x < ar.x + ar.w && ar.y < br.y + br.h && br.y < ar.y + ar.h;
 }
 
-bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr,
+// Format whose blits copy the texels of a depth format unchanged, other formats as they are
+abi::PipeFmt blit_fmt(abi::PipeFmt f) {
+    if (P::fmt_info(f).kind != P::kDepth) return f;
+    const uint32_t n = P::fmt_info(f).bytes;
+    return n == 2 ? abi::PipeFmt::kR16Uint : n == 4 ? abi::PipeFmt::kR32Uint : abi::PipeFmt::kR32G32Uint;
+}
+
+bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                abi::PipeFilter f, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
+    P::Surface ds = dst, ss = src;
+    if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt)) return false;
+    ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
     if (!d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;

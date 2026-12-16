@@ -201,7 +201,7 @@ struct GlslState {
     const ProgObj* cb_owner = nullptr;
     uint32_t cb_owner_gen = 0;
     sl::Options opt;
-    ProgObj* pix[4] = {}; // window-space image programs, by PixDraw
+    ProgObj* pix[5] = {}; // window-space image programs, by kPixFs index
     uint32_t absent[kTgtCount][2] = {}; // 1x1 textures read for incomplete ones: colour, depth
     Vec<ArbEntry> arb_cache;
     Vec<PixVariant> pix_var;
@@ -1991,7 +1991,9 @@ bool imm_builtin(uint32_t loc) {
 constexpr char kPixVs[] = "attribute vec4 pos;\nattribute vec2 tc;\n"
                           "void main() { gl_Position = pos; gl_TexCoord[0] = vec4(tc, 0.0, 1.0); }\n";
 // Texel channels: colour as is; depth as 24 bits in r:g:b; stencil index in r; bitmap bit in a.
-constexpr const char* kPixFs[4] = {
+// Programs by PixDraw, then depth from a float image
+enum : uint32_t { kPixDepthFloat = 4, kPixPrograms };
+constexpr const char* kPixFs[kPixPrograms] = {
     "uniform sampler2D img;\nvoid main() { gl_FragColor = texture2D(img, gl_TexCoord[0].xy); }\n",
     "uniform sampler2D img;\nuniform vec4 col;\n"
     "void main() {\n"
@@ -2010,11 +2012,15 @@ constexpr const char* kPixFs[4] = {
     "  if (texture2D(img, gl_TexCoord[0].xy).a < 0.5) discard;\n"
     "  gl_FragColor = col;\n"
     "}\n",
+    "uniform sampler2D img;\nuniform vec4 col;\n"
+    "void main() {\n"
+    "  gl_FragDepth = texture2D(img, gl_TexCoord[0].xy).r;\n"
+    "  gl_FragColor = col;\n"
+    "}\n",
 };
 
-ProgObj* pix_program(PixDraw kind) {
+ProgObj* pix_program(uint32_t k) {
     GlslState* st = S();
-    const uint32_t k = static_cast<uint32_t>(kind);
     if (st->pix[k]) return st->pix[k]->linked ? st->pix[k] : nullptr;
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
@@ -3384,8 +3390,7 @@ void tex_image_drop(uint32_t serial, uint32_t level, uint32_t face) {
 // One-level pipe texture holding mip `level` of t (of one cube face) on its own
 uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_t h, uint32_t d, uint32_t face) {
     tex_image_drop(t.serial, level, face);
-    const abi::PipeFmt fmt = depth_base(t.base_fmt) ? abi::PipeFmt::kZ24UnormS8Uint
-                                                                : abi::PipeFmt::kB8G8R8A8Unorm;
+    const abi::PipeFmt fmt = depth_base(t.base_fmt) ? ds_fmt(t.ifmt) : abi::PipeFmt::kB8G8R8A8Unorm;
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture;
     r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt), r.levels = 1, r.depth = d;
@@ -3415,7 +3420,7 @@ void tex_images_adopt(GlTexture& t) {
         }
         const int32_t r[4] = {0, 0, static_cast<int32_t>(lw), static_cast<int32_t>(lh)};
         const uint32_t clip[4] = {0u, 0u, lw, lh};
-        const uint32_t mask = ti.fmt == abi::PipeFmt::kZ24UnormS8Uint ? abi::kPipeBlitDepth : abi::kPipeBlitColor;
+        const uint32_t mask = fmt_is_ds(ti.fmt) ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
         for (uint32_t z = 0; z < ld; ++z)
             glsl_blit(t.pipe_handle, l, ti.handle, 0u, r, r, clip, mask, false, ti.face < kCubeFaces ? ti.face : z, z);
         tex_mark_defined(t, ti.face, l);
@@ -3435,7 +3440,7 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
     if (const abi::PipeFmt f = comp_fmt(static_cast<GLint>(t.ifmt));
         f != abi::PipeFmt::kNone && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed))
         return f;
-    return depth_base(t.base_fmt) ? abi::PipeFmt::kZ24UnormS8Uint : abi::PipeFmt::kB8G8R8A8Unorm;
+    return depth_base(t.base_fmt) ? ds_fmt(t.ifmt) : abi::PipeFmt::kB8G8R8A8Unorm;
 }
 
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
@@ -3467,7 +3472,7 @@ void tex_pipe_evict(GlTexture& t) {
         if (!h) continue;
         const int32_t r[4] = {0, 0, static_cast<int32_t>(lw), static_cast<int32_t>(lh)};
         const uint32_t clip[4] = {0u, 0u, lw, lh};
-        const uint32_t mask = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint ? abi::kPipeBlitDepth : abi::kPipeBlitColor;
+        const uint32_t mask = fmt_is_ds(t.pipe_fmt) ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
         for (uint32_t z = 0; z < ld; ++z) glsl_blit(h, 0u, t.pipe_handle, l, r, r, clip, mask, false, z, z);
     }
     tex_pipe_free(t);
@@ -3523,7 +3528,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     const uint32_t face = t.target == GL_TEXTURE_CUBE_MAP ? z : kCubeFaces;
     if (define) comp_drop(t.serial, level, face);
     if (define && level == 0) {
-        // Depth textures keep 24-bit depth for comparisons; colour images are stored as B8G8R8A8 or their blocks
+        // Depth textures keep their depth for comparisons; colour images are stored as B8G8R8A8 or their blocks
         const abi::PipeFmt fmt = tex_pipe_fmt(t);
         const uint32_t dd = is3d ? d : face < kCubeFaces ? kCubeFaces : 1u;
         // A cube face of another size than the faces already in the chain is kept apart (cube incomplete)
@@ -3613,9 +3618,10 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     const size_t img_rows = use_pixel_store && is3d && g.unpack_img_height ? g.unpack_img_height : h;
     const size_t skip_img = use_pixel_store && is3d ? g.unpack_skip_imgs : 0u;
     // Rows (or row pieces) per kTexWrite chunk
-    const uint32_t row_bytes = w * 4u, room = payload_room(uint64_t{row_bytes} * h);
+    const abi::PipeFmt zf = ds_fmt(t.ifmt);
+    const uint32_t words = zfmt ? fmt_words(zf) : 1u, row_bytes = w * words * 4u, room = payload_room(uint64_t{row_bytes} * h);
     const uint32_t rows = row_bytes <= room ? room / row_bytes : 0u;
-    const uint32_t span = rows ? w : room / 4u;
+    const uint32_t span = rows ? w : room / (words * 4u);
     for (uint32_t i = 0; i < d; ++i) {
         const uint8_t* img = src8 + (skip_img + i) * img_rows * row_stride;
         for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
@@ -3624,7 +3630,7 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 const uint32_t nc = w - c0 < span ? w - c0 : span;
                 // Texels convert straight into the command stream
                 const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
-                auto* buf = reinterpret_cast<uint32_t*>(push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * 4u));
+                auto* buf = reinterpret_cast<uint32_t*>(push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * words * 4u));
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
@@ -3632,16 +3638,16 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                         continue;
                     }
                     for (uint32_t c = 0; c < nc; ++c) {
-                        if (format == GL_DEPTH_STENCIL) { // Z24S8: stencil above the 24-bit depth
-                            uint32_t d24, st;
-                            px_unpack_ds(row + c * src_bpp, d24, st);
-                            buf[r * nc + c] = d24 | (t.base_fmt == GL_DEPTH_STENCIL ? st << 24 : 0u);
-                            continue;
+                        DsTexel px{};
+                        if (format == GL_DEPTH_STENCIL) {
+                            px = px_unpack_ds(type, row + c * src_bpp);
+                            if (t.base_fmt != GL_DEPTH_STENCIL) px.s = 0u;
+                        } else {
+                            float v[4];
+                            px_unpack(format, type, row + c * src_bpp, v);
+                            px.z = v[0] > 0.0f ? (v[0] < 1.0f ? v[0] : 1.0f) : 0.0f;
                         }
-                        float v[4];
-                        px_unpack(format, type, row + c * src_bpp, v);
-                        const float zc = v[0] < 0.0f ? 0.0f : (v[0] > 1.0f ? 1.0f : v[0]);
-                        buf[r * nc + c] = static_cast<uint32_t>(static_cast<double>(zc) * 16777215.0 + 0.5);
+                        ds_store(zf, buf + size_t{r * nc + c} * words, px);
                     }
                 }
             }
@@ -3766,6 +3772,8 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     S()->points = 0;
     // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
     const bool colour = kind == PixDraw::kColor || kind == PixDraw::kBitmap;
+    const bool zdraw = kind == PixDraw::kDepth || kind == PixDraw::kDepthDirect;
+    const bool zfloat = zdraw && active_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
     ProgObj* user = colour && (glsl_active() || arb_active()) ? active_prog() : nullptr;
     if (user && !user->user_fs) user = nullptr;
     bool ff = colour && !user;
@@ -3785,13 +3793,15 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
         pix_uniform(*p, "ff_pix_col", g.raster_color, 4);
     } else {
         ff = false;
-        p = pix_program(kind == PixDraw::kRaw ? PixDraw::kColor : kind == PixDraw::kDepthDirect ? PixDraw::kDepth : kind);
+        p = pix_program(zfloat ? kPixDepthFloat : static_cast<uint32_t>(kind == PixDraw::kRaw ? PixDraw::kColor
+                                                                         : zdraw             ? PixDraw::kDepth : kind));
     }
     if (!p) return false;
     flush_tris();
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture;
-    r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(abi::PipeFmt::kB8G8R8A8Unorm);
+    r.width = w, r.height = h;
+    r.fmt = static_cast<uint32_t>(zfloat ? abi::PipeFmt::kR32Float : abi::PipeFmt::kB8G8R8A8Unorm);
     r.levels = 1, r.depth = 1, r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     const uint32_t tex = gem_create(r);
     if (!tex) return false;
@@ -3924,7 +3934,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
     // The colour blit reduces 1D and 2D colour images and each cube map face
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
-    const bool zs = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint;
+    const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
     if ((t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm && !zs) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
     flush_tris();

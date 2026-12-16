@@ -2906,7 +2906,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         break;
     case GL_TEXTURE_LUMINANCE_SIZE: *params = base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA ? 8 : 0; break;
     case GL_TEXTURE_INTENSITY_SIZE: *params = base == GL_INTENSITY ? 8 : 0; break;
-    case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? 24 : 0; break;
+    case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
     case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL ? 8 : 0; break;
     default: set_err(GL_INVALID_ENUM); break;
     }
@@ -3900,7 +3900,8 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     const int64_t lim = max ? int64_t{max >> level} + 2 * border : 0;
     // Images above the texture memory budget are too large, like Mesa's max_texture_mb (gallium default 1024)
     const uint64_t faces = k == kTgtCube ? kCubeFaces : 1u;
-    const uint64_t bytes = uint64_t(width) * uint64_t(height) * uint64_t(depth) * 4u * faces; // pipe copies are 32-bit
+    const uint32_t texel = fmt_words(ds_fmt(static_cast<GLenum>(internalformat))) * 4u;
+    const uint64_t bytes = uint64_t(width) * uint64_t(height) * uint64_t(depth) * texel * faces;
     const bool sized = bytes <= uint64_t{kMaxTextureMbytes} << 20;
     const bool fits = width <= lim && height <= lim && depth <= lim && (k != kTgtCube || width == height);
     if (proxy) {
@@ -4288,9 +4289,9 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const bool depth = depth_base(t.base_fmt);
     const uint32_t src = depth ? (read_has_depth(g) ? fb_read_zs(g) : 0u) : fb_read_color(g);
     if (!src) return set_err(GL_INVALID_OPERATION);
-    const uint32_t mask = !depth ? abi::kPipeBlitColor
-                        : abi::kPipeBlitDepth | (t.base_fmt == GL_DEPTH_STENCIL && read_has_stencil(g)
-                                                     ? abi::kPipeBlitStencil : 0u);
+    // Whole texels of one depth format copy fastest; the stencil of depth textures has no meaning
+    const bool stencil = t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : read_zs_fmt(g) == t.pipe_fmt;
+    const uint32_t mask = !depth ? abi::kPipeBlitColor : abi::kPipeBlitDepth | (stencil ? abi::kPipeBlitStencil : 0u);
     flush_tris();
     const uint32_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
@@ -4316,9 +4317,11 @@ static void copy_depth_12(GlTexture& t, uint32_t l, GLint xoffset, GLint yoffset
         return;
     }
     const bool ds = t.base_fmt == GL_DEPTH_STENCIL && read_has_stencil(g);
-    const GLenum format = ds ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT, type = ds ? GL_UNSIGNED_INT_24_8 : GL_FLOAT;
+    const GLenum format = ds ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT;
+    const bool f32 = read_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
+    const GLenum type = !ds ? GL_FLOAT : f32 ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : GL_UNSIGNED_INT_24_8;
     gpu::Vec<uint8_t> buf;
-    if (!buf.resize(size_t(width) * size_t(height) * 4u)) return set_err(GL_OUT_OF_MEMORY);
+    if (!buf.resize(size_t(width) * size_t(height) * px_bytes(format, type))) return set_err(GL_OUT_OF_MEMORY);
     const uint32_t pa = g.pack_align, pr = g.pack_row_len, px = g.pack_skip_px, py = g.pack_skip_rows;
     g.pack_align = 1u, g.pack_row_len = 0u, g.pack_skip_px = 0u, g.pack_skip_rows = 0u;
     read_pixels(x, y, width, height, format, type, buf.data());
@@ -5815,13 +5818,12 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     // Argument errors of GL 2.1 section 4.3.2
     if (width < 0 || height < 0) return set_err(GL_INVALID_VALUE);
     const bool packed_ds = format == GL_DEPTH_STENCIL;
-    if (packed_ds ? type != GL_UNSIGNED_INT_24_8 : format == GL_INTENSITY) return set_err(GL_INVALID_ENUM);
+    if (format == GL_INTENSITY) return set_err(GL_INVALID_ENUM);
     // RGBA mode: no colour index reads (GL 2.1 section 4.3.2)
     if (format == GL_COLOR_INDEX) return set_err(GL_INVALID_OPERATION);
-    if (const GLenum e = packed_ds ? GL_NO_ERROR : px_error(format, type)) return set_err(e);
+    if (const GLenum e = px_error(format, type)) return set_err(e);
     if (!fb_read_ok()) return;
     const bool depth = format == GL_DEPTH_COMPONENT || packed_ds, stencil = format == GL_STENCIL_INDEX || packed_ds;
-    // Depth and stencil of the read framebuffer: Z24S8 (stencil in the high byte)
     const uint32_t zs = fb_read_zs(g);
     const bool has_d = g.read_fbo ? g.rfb.depth : zs != 0u;
     const bool has_s = g.read_fbo ? g.rfb.stencil && g.rfb.zs_24s8 : zs != 0u && g.z_is_24s8;
@@ -5832,7 +5834,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     flush_tris();
     flush_cs();
 
-    const size_t bpp = packed_ds ? 4u : px_bytes(format, type);
+    const size_t bpp = px_bytes(format, type);
     const size_t pack_row_px = (g.pack_row_len > 0u) ? g.pack_row_len : static_cast<size_t>(width);
     const size_t pack_align = (g.pack_align > 0u) ? g.pack_align : 1u;
     const size_t pack_stride = ((pack_row_px * bpp) + pack_align - 1u) & ~(pack_align - 1u);
@@ -5864,7 +5866,10 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const GLsizei clip_w = cx1 - cx0;
     const GLsizei clip_h = cy1 - cy0;
     const auto vram_y = static_cast<uint32_t>(static_cast<int32_t>(fb_h) - cy1);
-    RectReader rd(target, 0u, static_cast<uint32_t>(cx0), vram_y, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h));
+    const abi::PipeFmt zf = read_zs_fmt(g);
+    const uint32_t words = depth || stencil ? fmt_words(zf) : 1u;
+    RectReader rd(target, 0u, static_cast<uint32_t>(cx0), vram_y, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h),
+                  words);
     for (ReadTile tile; rd.next(tile);) {
         for (uint32_t r = 0; r < tile.h; ++r) {
             const size_t gl_row = static_cast<size_t>(r_off_y + clip_h) - 1u - (tile.y + r);
@@ -5876,17 +5881,16 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
                 continue;
             }
             for (uint32_t c = 0; c < tile.w; ++c) {
-                const uint32_t px = srow[c];
                 float v[4];
-                if (packed_ds) {
-                    px_pack_ds(px & 0xFFFFFFu, px >> 24, drow + c * bpp);
-                    continue;
-                }
-                if (depth) {
-                    v[0] = static_cast<float>(px & 0xFFFFFFu) / 16777215.0f; // Z24S8: depth in the low 24 bits
-                } else if (stencil) {
-                    v[0] = static_cast<float>(px >> 24);
+                if (depth || stencil) {
+                    const DsTexel t = ds_load(zf, srow + size_t{c} * words);
+                    if (packed_ds) {
+                        px_pack_ds(type, t, drow + c * bpp);
+                        continue;
+                    }
+                    v[0] = depth ? static_cast<float>(t.z) : static_cast<float>(t.s);
                 } else {
+                    const uint32_t px = srow[c];
                     constexpr float kInv255 = 1.0f / 255.0f;
                     v[0] = static_cast<float>((px >> 16) & 0xFFu) * kInv255;
                     v[1] = static_cast<float>((px >> 8) & 0xFFu) * kInv255;

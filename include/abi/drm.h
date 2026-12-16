@@ -21,7 +21,8 @@ enum class DrmOp : uint32_t {
     kPageFlip     = 5, // Flip / damage-present GEM handle to hardware scanout
     kCsSubmit     = 6, // Submit packed 2D/3D GPU command stream buffer
     kReadPixels   = 7, // Read rectangle of XRGB8888 pixels from GEM BO / scanout into client SHM
-                       // (levels = texture mip level; 16-bit textures are expanded to ARGB8888)
+                       // (levels = texture mip level; 16-bit textures are expanded to ARGB8888, 64-bit texels are
+                       // two words)
     kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set
     kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
@@ -390,6 +391,7 @@ constexpr uint32_t kPipeFeatInstancing   = 1u << 13;
 constexpr uint32_t kPipeFeatIndepBlend   = 1u << 14; // per render target blend state
 constexpr uint32_t kPipeFeatDepthClamp   = 1u << 15;
 constexpr uint32_t kPipeFeatShadow       = 1u << 16; // depth compare sampling
+constexpr uint32_t kPipeFeatDepthFloat   = 1u << 24; // kZ32Float and kZ32FloatS8X24Uint
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -423,6 +425,7 @@ enum class PipeFmt : uint32_t {
     // Further texture formats
     kR8Snorm, kR8G8Snorm, kR8Uint, kR8Sint, kR8G8Uint, kR8G8Sint, kR16Uint, kR16Sint, kR16G16Uint, kR16G16B16A16Uint,
     kR8G8B8A8Srgb, kB8G8R8A8Srgb,
+    kZ32FloatS8X24Uint, // 8 bytes: the depth, then the stencil in the low byte of the second word
     kCount
 };
 
