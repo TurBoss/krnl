@@ -359,17 +359,16 @@ bool vm_free_back(abi::IoRing& ring, uint32_t want, uint32_t timeout_ms) {
 }
 
 // Killed and faulting children give back their pages before anyone reaps them; the reap still reports the code.
-uint32_t vm_stress_unreaped(abi::IoRing& ring) {
-    constexpr size_t kBytes = 2u * 1024u * 1024u;
-    constexpr uint32_t kPages = static_cast<uint32_t>(kBytes / kVmPage);
+uint32_t vm_stress_unreaped(abi::IoRing& ring, size_t bytes) {
+    const uint32_t pages = static_cast<uint32_t>(bytes / kVmPage);
     int32_t pids[2] = {-1, -1};
     for (uint32_t k = 0; k < 2; ++k) {
         const uint32_t free0 = parse_meminfo_field(ring, "free_pages=");
         const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 315));
         if (pid == 0) {
             uintptr_t va = 0;
-            if (vm_map(ring, kBytes, kVmRw, &va))
-                for (size_t o = 0; o < kBytes; o += kVmPage) reinterpret_cast<volatile uint8_t*>(va)[o] = 1;
+            if (vm_map(ring, bytes, kVmRw, &va))
+                for (size_t o = 0; o < bytes; o += kVmPage) reinterpret_cast<volatile uint8_t*>(va)[o] = 1;
             if (k == 1) *reinterpret_cast<volatile uint32_t*>(kVmPage / 2) = 1; // user fault: killed
             for (;;) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500u, 316));
         }
@@ -377,7 +376,7 @@ uint32_t vm_stress_unreaped(abi::IoRing& ring) {
         pids[k] = pid;
         if (k == 0) {
             uint32_t ms = 0;
-            while (parse_meminfo_field(ring, "free_pages=") + kPages > free0 && ms < 2000)
+            while (parse_meminfo_field(ring, "free_pages=") + pages > free0 && ms < 2000)
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10u, 317)), ms += 10;
             if (ms >= 2000) return 81;
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 318)) != 0)
@@ -397,7 +396,7 @@ uint32_t vm_stress_round(abi::IoRing& ring, size_t chunk, uint64_t churn_total, 
     if (rc == 0) rc = vm_stress_shm(ring, st);
     if (rc == 0) rc = vm_stress_shm_auto(ring, st);
     if (rc == 0) rc = vm_stress_cycles(ring, cycles, st);
-    if (rc == 0) rc = vm_stress_unreaped(ring);
+    if (rc == 0) rc = vm_stress_unreaped(ring, chunk < 2u * 1024u * 1024u ? chunk : 2u * 1024u * 1024u);
     return rc;
 }
 

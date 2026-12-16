@@ -200,7 +200,7 @@ of memory surfaces at the first touch (the task is killed), not as
   (sparc64: 208) SHM objects at kernel-chosen VAs (every 8th guarded) with
   ids above 200, verified through tmpfs-srv's client window and a forked
   child's own kernel-chosen mappings, and 16 spawn/exit plus
-  fork/exit cycles. A killed child and a faulting child, each holding 2 MiB,
+  fork/exit cycles. A killed child and a faulting child, each holding up to 2 MiB,
   must give their pages back before they are reaped. Free pages are compared after a warm-up round (at most
   64 pages of drift allowed).
 - libctest: 64 rounds of a 512 KiB demand-zero private `mmap` (same VA every
