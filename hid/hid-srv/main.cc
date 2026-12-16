@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/input.h"
+#include "common/ready_files.h"
 #include "common/ring_client.h"
 #include "drivers/hid_drv.h"
 
@@ -101,27 +102,42 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100));
     const int32_t ep_kbd = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, 0, 101));
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll, 101));
     const int32_t ep_mouse = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, 0, 102));
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll, 102));
 
+    usr::ReadyFiles polled;
+    const auto events_of = [&](uint32_t endpoint, uint32_t) {
+        return (static_cast<int32_t>(endpoint) == ep_kbd ? state.kbd : state.mouse).count() ? uint32_t{abi::kPollIn} : 0u;
+    };
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), hw_poll ? 1u : 0u, 104));
-        if (r <= 0) {
-            if (hw_poll) {
-                drv->poll_hw(drv, ring, sink);
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 2u, 106));
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
+        if (hw_poll) {
+            recv.op_flags = abi::kIpcRecvWakeIrq;
+            recv.aux[0] = abi::kIrqAny;
+            if (drv->event) {
+                recv.op_flags |= abi::kIpcRecvWakeFutex;
+                recv.aux[2] = reinterpret_cast<uintptr_t>(drv->event);
+                recv.offset = drv->arm(drv);
             }
+            if (drv->poll_ms) {
+                recv.op_flags |= abi::kIpcRecvTimeout;
+                recv.aux[1] = drv->poll_ms;
+            }
+            drv->poll_hw(drv, ring, sink);
+        }
+        polled.update(ring, events_of);
+        const int32_t r = usr::ipc_recv(ring, recv);
+        if (r <= 0) continue;
+        if (hw_poll) drv->poll_hw(drv, ring, sink);
+
+        const int32_t ep = static_cast<int32_t>(usr::msg_endpoint(msg));
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kPoll)) {
+            polled.add(ring, msg, events_of(usr::msg_endpoint(msg), msg.fid));
             continue;
         }
-
-        if (drv && drv->poll_hw) drv->poll_hw(drv, ring, sink);
-
-        const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
         char* shm = nullptr;
         char* buf = nullptr;
@@ -195,6 +211,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
+        polled.update(ring, events_of);
         usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_code), 105));
     }

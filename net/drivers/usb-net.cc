@@ -145,6 +145,7 @@ bool net_removed(NicDev* n) { return self(n)->gone; }
 bool net_link_up(NicDev* n) {
     auto* d = self(n);
     usb_net_poll_notify(d);
+    if (d->notify_later && !d->gone) d->notify_later = !usb::usb_pipe_submit(d->hcd, &d->notify, 0, d->notify.max_pkt);
     return !d->gone && d->link;
 }
 
@@ -266,8 +267,10 @@ bool usb_net_cdc_filter(UsbNet* d) {
     return usb_net_request(d, 0x21u, kReqSetPacketFilter, kFilterDirected | kFilterBroadcast | kFilterAllMulticast, d->fn.ctrl_iface) >= 0;
 }
 
-void usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len) {
+bool usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len) {
+    const bool before = d->link;
     if (len >= 8u && msg[0] == 0xA1u && msg[1] == kNotifyConnection) d->link = abi::rd_le16(msg + 2) != 0u;
+    return d->link != before;
 }
 
 void usb_net_poll_notify(UsbNet* d) {
@@ -282,9 +285,11 @@ void usb_net_poll_notify(UsbNet* d) {
             recover(d, &d->notify);
             if (d->gone) return;
         }
-        (void)usb::usb_pipe_submit(d->hcd, &d->notify, 0, d->notify.max_pkt);
+        // CDC has the device send a notification when something changed. Some repeat the same one at every interval
+        // instead of a NAK: those are read again with the next look at the link.
+        d->notify_later = len && !d->ops->notify(d, msg, len);
+        if (!d->notify_later) (void)usb::usb_pipe_submit(d->hcd, &d->notify, 0, d->notify.max_pkt);
         if (!len) return;
-        d->ops->notify(d, msg, len);
     }
 }
 

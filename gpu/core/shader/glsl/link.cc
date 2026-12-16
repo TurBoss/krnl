@@ -90,9 +90,10 @@ struct Linker {
         return kNone;
     }
 
-    uint32_t active_size(const Type& t, const Use& u, uint32_t dflt) const {
-        if (!t.arr()) return 0;
-        if ((u.flags & kSymDynIndex) || u.max_index < 0) return t.array > 0 ? static_cast<uint32_t>(t.array) : dflt;
+    // Size of dimension sd (see sized_dim) from the highest constant index
+    uint32_t active_size(const Type& t, const Use& u, uint32_t dflt, uint32_t sd = 0) const {
+        if (t.dims() <= sd) return 0;
+        if ((u.flags & kSymDynIndex) || u.max_index < 0) return t.dim(sd) > 0 ? static_cast<uint32_t>(t.dim(sd)) : dflt;
         return static_cast<uint32_t>(u.max_index + 1);
     }
 
@@ -116,6 +117,16 @@ struct Linker {
     static Qual in_qual(const Shader& sh) { return sh.stage == Stage::kGeometry ? Qual::kGeomIn : Qual::kVarying; }
     // Type of one vertex of an input
     static Type in_type(const Symbol& s) { return s.qual == Qual::kGeomIn ? s.type.elem() : s.type; }
+    // Type of a block member inside of the instance array
+    static Type member_type(const IoBlock& b, Type t) {
+        for (uint32_t k = b.arr.dims(); k--;) t = t.elem();
+        return t;
+    }
+    // Name of instance k of a block array
+    static void block_name(const Shader& sh, const IoBlock& b, uint32_t k, Str& name) {
+        name << sh.names.str(b.name);
+        for (Type d = b.arr; d.arr(); d = d.elem()) name << '[' << k / d.elem().count() << ']', k %= d.elem().count();
+    }
     // User-defined output of a stage
     static uint32_t find_out(const Shader& sh, const char* name) {
         for (uint32_t i = sh.prelude_syms; i < sh.syms.size(); ++i)
@@ -208,7 +219,7 @@ void Linker::match_stages(uint32_t a, uint32_t b) {
         if (x.qual != in_qual(co) || x.first < co.prelude_syms) continue;
         for (const IoBlock& y : pr.io_blocks) {
             if (y.qual != Qual::kVarying || !str_eq(co.names.str(x.name), pr.names.str(y.name))) continue;
-            bool same = x.count == y.count && (x.qual == Qual::kGeomIn ? !y.array : x.array == y.array);
+            bool same = x.count == y.count && (x.qual == Qual::kGeomIn ? y.arr == x.arr.elem() : x.arr == y.arr);
             for (uint32_t k = 0; same && k < x.count; ++k)
                 same = str_eq(co.names.str(co.syms[x.first + k].name), pr.names.str(pr.syms[y.first + k].name));
             if (!same) error_pair("interface block '", co.names.str(x.name), "' declared differently in the ", a, b);
@@ -224,7 +235,7 @@ uint32_t Linker::leaves(const Shader& sh, const Type& t) const {
         n = 0;
         for (uint32_t k = 0; k < sd.count; ++k) n += leaves(sh, sh.members[sd.first + k].type);
     }
-    const uint64_t all = uint64_t{n} * (t.array > 0 ? static_cast<uint32_t>(t.array) : 1u);
+    const uint64_t all = uint64_t{n} * t.count();
     return all < kNone ? static_cast<uint32_t>(all) : kNone - 1u;
 }
 
@@ -257,7 +268,7 @@ void Linker::reserve_locations() {
             if (!(sy.flags & kSymGlobal) || sy.qual != Qual::kUniform || sy.block != kNone || sy.loc == kNone) continue;
             const char* nm = sh.names.str(sy.name);
             Type t = sy.type;
-            if (t.arr() && t.array < 0) t.array = static_cast<int32_t>(active_size(t, use[s][i], 1));
+            if (t.arr() && t.unsized()) t = t.with_length(static_cast<int32_t>(active_size(t, use[s][i], 1)));
             const LocDecl d{nm, sy.loc, leaves(sh, t)};
             const uint32_t same = explicit_loc(nm);
             if (same != kNone && same != d.loc) error("uniform '", nm, "' has different explicit locations");
@@ -364,7 +375,7 @@ void Linker::gather_uniforms() {
 // Active type of u: arrays trimmed to the active size
 static Type active_type(const UniSym& u) {
     Type t = u.type;
-    if (t.arr()) t.array = static_cast<int32_t>(u.size);
+    if (t.arr()) t = t.with_length(static_cast<int32_t>(u.size));
     return t;
 }
 
@@ -455,6 +466,18 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
     const uint32_t o = u.first();
     const Shader& sh = *u.sh[o];
     const Type e = t.elem();
+    if (t.dims() > 1) { // arrays of arrays: one uniform per innermost array, named by the outer indices
+        const size_t m0 = name.v.size();
+        const uint32_t ns = slots(sh, e), np = samplers(sh, e), len = top ? n : static_cast<uint32_t>(t.length());
+        for (uint32_t i = 0; i < len; ++i) {
+            uint32_t ms[kLinkStages] = {kNone, kNone, kNone};
+            for (uint32_t s = 0; s < stages(); ++s) ms[s] = slot[s] == kNone ? kNone : slot[s] + i * ns;
+            name << '[' << i << ']';
+            flatten(u, e, name, ms, samp + i * np, 0, false);
+            name.v.resize(m0);
+        }
+        return;
+    }
     const uint32_t cnt = t.arr() ? (top ? n : static_cast<uint32_t>(t.array)) : 1;
     const size_t mark = name.v.size();
     if (e.base == Base::kStruct) {
@@ -486,7 +509,10 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
     un.builtin = (sh.syms[u.sym[o]].flags & kSymBuiltin) != 0, un.draw_param = sh.syms[u.sym[o]].bi == Bi::kDrawParam;
     un.has_init = u.init_sh != nullptr;
     if (next_loc != kNone) un.location = next_loc, next_loc += cnt;
-    if (top && e.base == Base::kSampler) un.binding = explicit_binding(name.c_str());
+    if (e.base == Base::kSampler) {
+        un.binding = explicit_binding(sh.names.str(sh.syms[u.sym[o]].name));
+        if (un.binding != kNone) un.binding += samp - u.samp;
+    }
     if (e.base == Base::kSampler) {
         un.sampler = samp;
         un.rows = un.cols = 1;
@@ -523,6 +549,15 @@ void Linker::block_uniforms(const Shader& sh, const Type& t, Str& name, uint32_t
     const Type e = t.elem();
     const Std140 l = std140(sh, t, rowm);
     const size_t mark = name.v.size();
+    if (t.dims() > 1) { // arrays of arrays: the outer stride is the size of the inner array
+        const uint32_t stride = std140_stride(sh, t, rowm);
+        for (uint32_t i = 0; i < static_cast<uint32_t>(t.length()); ++i) {
+            name << '[' << i << ']';
+            block_uniforms(sh, e, name, off + i * stride, rowm, block, stages);
+            name.v.resize(mark);
+        }
+        return;
+    }
     if (e.base == Base::kStruct) {
         const Struct& sd = sh.structs[e.strct];
         for (uint32_t i = 0; i < (t.arr() ? static_cast<uint32_t>(t.array) : 1); ++i) {
@@ -557,14 +592,14 @@ void Linker::uniform_blocks() {
         for (uint32_t i = 0; i < sh.blocks.size(); ++i) {
             const Block& b = sh.blocks[i];
             const char* nm = sh.names.str(b.name);
-            const uint32_t n = b.array ? static_cast<uint32_t>(b.array) : 1;
+            const uint32_t n = b.arr.count();
             uint32_t at = kNone;
             for (uint32_t e = 0; e < s; ++e) {
                 const Shader& os = st(e);
                 for (uint32_t k = 0; k < os.blocks.size(); ++k) {
                     const Block& o = os.blocks[k];
                     if (!str_eq(os.names.str(o.name), nm)) continue;
-                    if (o.packing != b.packing || o.array != b.array || o.instance != b.instance ||
+                    if (o.packing != b.packing || o.arr != b.arr || o.instance != b.instance ||
                         !same_struct_types(os, mk_struct(o.strct), sh, mk_struct(b.strct)))
                         return error_pair("uniform block '", nm, "' declared differently in the ", e, s);
                     at = block_at[e][k];
@@ -585,7 +620,11 @@ void Linker::uniform_blocks() {
                 for (uint32_t k = 0; k < n; ++k) {
                     Str name;
                     name << nm;
-                    if (b.array) name << '[' << k << ']';
+                    for (uint32_t i = 0, r = k, w = n; i < b.arr.dims(); ++i) { // k by dimensions, outermost first
+                        w /= static_cast<uint32_t>(b.arr.dim(i));
+                        name << '[' << r / w << ']';
+                        r %= w;
+                    }
                     UniformBlock u;
                     u.name = add_str(name.c_str()), u.size = size, u.stages = in;
                     p.blocks.push(u);
@@ -668,7 +707,7 @@ void Linker::aliasing(uint32_t s, bool out) {
     for (uint32_t i = sh.prelude_syms; i < sh.syms.size() && ok; ++i) {
         const Symbol& y = sh.syms[i];
         const IoBlock* b = y.io_block != kNone ? &sh.io_blocks[y.io_block] : nullptr;
-        if (y.loc == kNone || y.qual != q || (b && b->array && q != Qual::kGeomIn)) continue;
+        if (y.loc == kNone || y.qual != q || (b && b->arr.arr() && q != Qual::kGeomIn)) continue;
         const Type t = in_type(y), e = t.base_elem();
         const uint32_t n = t.arr() && t.array < 0 ? 1u : slots(sh, t);
         if (locs.size() < y.loc + n && !locs.resize(y.loc + n)) return error("out of memory");
@@ -726,7 +765,7 @@ void Linker::connect(uint32_t a, uint32_t b) {
     // Explicit locations, whose components variables may share, take the first slots in ascending order
     Vec<uint32_t> loc_slot;
     auto located = [](const Shader& sh, const Symbol& s) {
-        return s.loc != kNone && (s.io_block == kNone || !sh.io_blocks[s.io_block].array || s.qual == Qual::kGeomIn);
+        return s.loc != kNone && (s.io_block == kNone || !sh.io_blocks[s.io_block].arr.arr() || s.qual == Qual::kGeomIn);
     };
     auto reserve = [&](const Shader& sh, uint32_t i) {
         const Symbol& s = sh.syms[i];
@@ -747,6 +786,10 @@ void Linker::connect(uint32_t a, uint32_t b) {
     if (!ok) return;
     for (uint32_t& l : loc_slot)
         if (l != kNone) l = next++;
+    auto sized = [](const Shader& sh, const Symbol& s) {
+        const int32_t n = s.type.dim(sized_dim(sh, s));
+        return n > 0 ? static_cast<uint32_t>(n) : 0u;
+    };
     // Slots of variable i of sh
     auto place = [&](const Shader& sh, uint32_t i, SymLink& l, const Type& t) {
         const Symbol& s = sh.syms[i];
@@ -761,7 +804,7 @@ void Linker::connect(uint32_t a, uint32_t b) {
         if (open_b) {
             const Type t = in_type(f);
             place(co, i, links[b][i], t);
-            links[b][i].size = t.arr() ? static_cast<uint32_t>(t.array) : 0;
+            links[b][i].size = sized(co, f);
             expose(p.io_in, co, i, links[b][i], slots(co, t));
             continue;
         }
@@ -779,14 +822,17 @@ void Linker::connect(uint32_t a, uint32_t b) {
         }
         const Type t = in_type(f);
         if (!same_struct_types(pr, pr.syms[v].type, co, t, f.loc != kNone)) continue; // reported by match_stages()
-        // GLSL 1.10 section 4.3.6: varyings the next stage reads must be written
-        if (!(pr.syms[v].flags & kSymWritten)) complain("' is not written by the ");
+        // GLSL 1.20 section 4.3.6: varyings the fragment shader reads must be written; GLSL 1.30 drops the rule (as Mesa)
+        if (b == 1 && !pr.es && pr.version <= 120 && co.version <= 120 && !(pr.syms[v].flags & kSymWritten))
+            complain("' is not written by the ");
         const bool inv = (pr.syms[v].flags & kSymInvariant) || (pr.flags & kShInvariantAll);
-        if (b == 1 && !pr.es && pr.version >= 120 && !pr.v150() && inv != ((f.flags & kSymInvariant) != 0))
+        // Invariance has to match until GLSL 4.20 and GLSL ES 3.00 (as Mesa)
+        const uint32_t ver = pr.version > co.version ? pr.version : co.version;
+        if ((pr.es ? ver < 300 : ver >= 120 && ver < 420) && inv != ((f.flags & kSymInvariant) != 0))
             error("varying '", nm, "' has mismatched invariant qualifiers");
         if ((pr.syms[v].flags ^ f.flags) & kSymInterp) error("varying '", nm, "' has mismatched interpolation qualifiers");
         place(co, i, links[b][i], t);
-        links[b][i].size = t.arr() ? static_cast<uint32_t>(t.array) : 0;
+        links[b][i].size = sized(co, f);
         links[a][v] = links[b][i];
     }
     // Outputs transform feedback records or another program may read
@@ -794,7 +840,8 @@ void Linker::connect(uint32_t a, uint32_t b) {
         if (!is_out(i)) continue;
         SymLink& v = links[a][i];
         Type t = pr.syms[i].type;
-        if (t.arr() && t.array < 0 && v.size) t.array = static_cast<int32_t>(v.size);
+        const uint32_t sd = sized_dim(pr, pr.syms[i]);
+        if (t.dim(sd) < 0 && v.size) t = t.with_dim(sd, static_cast<int32_t>(v.size));
         if (v.slot == kNone) place(pr, i, v, t);
         if (open) expose(p.io_out, pr, i, v, slots(pr, t));
     }
@@ -880,12 +927,14 @@ bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
             t = t.elem(), slot += n * slots(sh, t), comp += n * comps(sh, t);
             return true;
         };
-        if (b && b->instance && b->array) {
+        if (b && b->instance && b->arr.arr()) {
             if (!word(c, sh.names.str(b->name))) continue;
             const char* m = c;
-            if (*c == '[' && !number(m, n)) return false;
+            for (uint32_t k = 0; k < b->arr.dims(); ++k)
+                if (*m == '[' && !number(m, n)) return false;
             if (*m != '.' || !word(++m, sh.names.str(s.io_name))) continue;
-            if (!index(t.length() > 0 ? static_cast<uint32_t>(t.length()) : 8u)) return false;
+            for (uint32_t k = 0; k < b->arr.dims(); ++k)
+                if (!index(t.length() > 0 ? static_cast<uint32_t>(t.length()) : 8u)) return false;
             c = m;
         } else if (!word(c, sh.names.str(b && !b->instance ? s.io_name : s.name))) {
             continue;
@@ -906,7 +955,7 @@ bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
             t = sh.members[sd.first + k].type;
         }
         cs.type = t, cs.slot = slot, cs.comp = comp;
-        whole = t.outer || t.base == Base::kStruct;
+        whole = t.base == Base::kStruct;
         return true;
     }
     cs.sym = kNone;
@@ -917,7 +966,7 @@ bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
 void Linker::capture_leaves(const CapSym& cs, Str& name, uint32_t& off) {
     const Shader& sh = ls();
     const Type e = cs.type.elem();
-    if (e.base != Base::kStruct) {
+    if (e.base != Base::kStruct && !e.arr()) {
         CapSym l = cs;
         l.name = add_str(name.c_str()), l.offset = off, off += comps(sh, cs.type) * 4;
         size_t at = caps.size(); // in the order of the buffers
@@ -927,15 +976,16 @@ void Linker::capture_leaves(const CapSym& cs, Str& name, uint32_t& off) {
         caps[at] = l;
         return;
     }
-    const Struct& sd = sh.structs[e.strct];
+    const Struct sd = e.arr() ? Struct{} : sh.structs[e.strct];
     const size_t mark = name.v.size();
-    for (uint32_t i = 0; i < cs.type.count(); ++i) {
+    for (uint32_t i = 0; i < (cs.type.arr() ? static_cast<uint32_t>(cs.type.length()) : 1u); ++i) {
         if (cs.type.arr()) name << '[' << i << ']';
         const size_t m2 = name.v.size();
         CapSym m = cs;
         m.slot += i * slots(sh, e), m.comp += i * comps(sh, e);
         if (cs.type.arr() && cs.elem == kNone) m.elem = i;
-        for (uint32_t k = 0; k < sd.count; ++k) {
+        if (e.arr()) m.type = e, capture_leaves(m, name, off);
+        for (uint32_t k = 0; k < (e.arr() ? 0u : sd.count); ++k) {
             m.type = sh.members[sd.first + k].type;
             name << '.' << sh.names.str(sh.members[sd.first + k].name);
             capture_leaves(m, name, off);
@@ -956,29 +1006,29 @@ void Linker::capture_layouts() {
         uint32_t span = 0, n = 1; // bytes of one block of an array
         CapSym cs;
         cs.sym = i, cs.type = s.type, cs.buffer = s.xfb_buffer;
-        if (b && b->array) {
+        if (b && b->arr.arr()) {
             uint32_t lo = kNone, hi = 0;
-            cs.type = s.type.elem(), n = static_cast<uint32_t>(b->array);
+            cs.type = member_type(*b, s.type), n = b->arr.count();
             for (uint32_t k = b->first; k < b->first + b->count; ++k) {
                 const uint32_t at = sh.syms[k].xfb_offset;
                 if (at == kNone) continue;
-                const uint32_t end = at + comps(sh, sh.syms[k].type.elem()) * 4;
+                const uint32_t end = at + comps(sh, member_type(*b, sh.syms[k].type)) * 4;
                 lo = at < lo ? at : lo, hi = end > hi ? end : hi;
             }
             span = hi - lo;
         }
         for (uint32_t k = 0; k < n; ++k) {
             Str name;
-            if (b && b->array) name << sh.names.str(b->name) << '[' << k << "]." << sh.names.str(s.io_name);
+            if (b && b->arr.arr()) block_name(sh, *b, k, name), name << '.' << sh.names.str(s.io_name), cs.elem = k;
             else name << sh.names.str(b && !b->instance ? s.io_name : s.name);
-            if (b && b->array) cs.elem = k;
             uint32_t off = s.xfb_offset + k * span;
             capture_leaves(cs, name, off);
             cs.slot += slots(sh, cs.type), cs.comp += comps(sh, cs.type);
         }
         Use& u = use[last()][i];
         u.flags |= kSymUsed | (s.bi == Bi::kClipDistance ? kSymWritten : 0);
-        if (s.type.array > 0 && u.max_index < s.type.array - 1) u.max_index = s.type.array - 1;
+        const int32_t len = s.type.dim(sized_dim(sh, s));
+        if (len > 0 && u.max_index < len - 1) u.max_index = len - 1;
     }
 }
 
@@ -1001,9 +1051,9 @@ void Linker::capture_symbols(const Capture& c) {
             error("transform feedback varying '", nm, "' is a structure or an array of blocks");
             continue;
         }
-        const uint32_t n = cs.type.array < 0 ? ~0u - cs.comp : comps(sh, cs.type); // an unsized array is captured to its end
+        const uint32_t n = cs.type.unsized() ? ~0u - cs.comp : comps(sh, cs.type); // an unsized array is captured to its end
         for (const CapSym& o : caps) {
-            const uint32_t m = o.type.array < 0 ? ~0u - o.comp : comps(sh, o.type);
+            const uint32_t m = o.type.unsized() ? ~0u - o.comp : comps(sh, o.type);
             if (o.sym == cs.sym && o.comp < cs.comp + n && cs.comp < o.comp + m) error("transform feedback varying '", nm, "' is captured twice");
         }
         Use& u = use[last()][cs.sym];
@@ -1158,7 +1208,8 @@ void Linker::io_resources(uint32_t s, bool out) {
         if (builtin ? out == ((y.flags & kSymReadOnly) != 0) : y.qual != q || !(y.flags & kSymGlobal)) continue;
         if (!(use[s][i].flags & (out && (s != 1 || builtin) ? kSymWritten : kSymUsed))) continue;
         Type t = y.type;
-        if (links[s][i].size && t.arr() && (t.array < 0 || y.bi == Bi::kFragData)) t.array = static_cast<int32_t>(links[s][i].size);
+        const uint32_t sd = sized_dim(sh, y);
+        if (links[s][i].size && (t.dim(sd) < 0 || y.bi == Bi::kFragData)) t = t.with_dim(sd, static_cast<int32_t>(links[s][i].size));
         Resource r;
         r.stages = static_cast<uint8_t>(1u << s), r.builtin = builtin, r.step = y.qual == Qual::kGeomIn ? 0 : 1;
         if (!builtin) {
@@ -1168,10 +1219,12 @@ void Linker::io_resources(uint32_t s, bool out) {
         Str name;
         const IoBlock* b = y.io_block != kNone ? &sh.io_blocks[y.io_block] : nullptr;
         if (b && y.qual == Qual::kGeomIn) t = t.elem(), r.step = 1; // the block name stands for every vertex
-        if (b && b->instance && b->array && y.qual != Qual::kGeomIn) {
-            for (uint32_t k = 0; k < static_cast<uint32_t>(b->array); ++k, name.v.resize(0)) {
-                name << sh.names.str(b->name) << '[' << k << "]." << sh.names.str(y.io_name);
-                io_leaves(out ? p.outputs : p.inputs, sh, t.elem(), name, r);
+        if (b && b->instance && b->arr.arr() && y.qual != Qual::kGeomIn) {
+            t = member_type(*b, t);
+            for (uint32_t k = 0; k < b->arr.count(); ++k, name.v.resize(0)) {
+                block_name(sh, *b, k, name);
+                name << '.' << sh.names.str(y.io_name);
+                io_leaves(out ? p.outputs : p.inputs, sh, t, name, r);
             }
             continue;
         }
@@ -1185,9 +1238,10 @@ void Linker::io_sizes(uint32_t s) {
     for (uint32_t i = 0; i < sh.syms.size(); ++i) {
         const Symbol& sy = sh.syms[i];
         if (!sy.type.arr() || !(use[s][i].flags & kSymUsed)) continue;
-        if (sy.bi == Bi::kTexCoord) links[s][i].size = active_size(sy.type, use[s][i], sh.opt.max_texture_coords);
-        else if (sy.bi == Bi::kFragData) links[s][i].size = active_size(sy.type, use[s][i], sh.opt.max_draw_buffers);
-        else if (sy.type.array < 0 && sy.qual != Qual::kUniform) links[s][i].size = active_size(sy.type, use[s][i], 1);
+        const uint32_t sd = sized_dim(sh, sy);
+        if (sy.bi == Bi::kTexCoord) links[s][i].size = active_size(sy.type, use[s][i], sh.opt.max_texture_coords, sd);
+        else if (sy.bi == Bi::kFragData) links[s][i].size = active_size(sy.type, use[s][i], sh.opt.max_draw_buffers, sd);
+        else if (sy.type.dim(sd) < 0 && sy.qual != Qual::kUniform) links[s][i].size = active_size(sy.type, use[s][i], 1, sd);
     }
 }
 

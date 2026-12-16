@@ -15,8 +15,8 @@ for arg in "$@"; do
     case $arg in
     --smp) SMP=1 ;;
     --intel-pci) INTEL_PCI=1 ;;
-    riscv64|aarch64|x86|x86_64|ppc|mips64) TARGETS+=("$arg") ONLY=1 ;;
-    *) echo "usage: $0 [--intel-pci] [--smp] [riscv64|aarch64|x86|x86_64|ppc|mips64]..." >&2; exit 2 ;;
+    riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64) TARGETS+=("$arg") ONLY=1 ;;
+    *) echo "usage: $0 [--intel-pci] [--smp] [riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64]..." >&2; exit 2 ;;
     esac
 done
 if [[ $INTEL_PCI == 1 ]]; then
@@ -25,7 +25,7 @@ if [[ $INTEL_PCI == 1 ]]; then
         make --no-print-directory ARCH="$arch" DISK_IMG=build/test-disk.img all > /dev/null
     done
 elif [[ $ONLY == 0 ]]; then
-    TARGETS=(riscv64 aarch64 x86 x86_64 ppc mips64)
+    TARGETS=(riscv64 aarch64 x86 x86_64 ppc ppc64 sparc64 mips64)
 fi
 
 test_arch() {
@@ -37,6 +37,9 @@ test_arch() {
     local route_pattern='10\.0\.2\.0/24 dev eth0 metric 100 origin dhcp'
     # No network device in the O2 emulation
     [[ $arch == mips64 ]] && route_pattern='127\.0\.0\.0/8 dev lo metric 0 origin kernel'
+    local pie_pattern='\[sh\] pie OK \(reloc=OK dynamic_base=OK exit=0\)'
+    # ld.lld creates no relocatable programs for it
+    [[ $arch == sparc64 ]] && pie_pattern='\[sh\] pie SKIP'
     rm -f build/test-disk.img
     echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
@@ -117,7 +120,7 @@ test_arch() {
         '\[sh\] pthreads OK' \
         '\[sh\] debug OK' \
         '\[sh\] poll_waits OK' \
-        'thread [0-9]+: breakpoint at 0x[0-9a-f]+ main\+0x0' \
+        'thread [0-9]+: breakpoint at 0x[0-9a-f]+ main\+0x[08]' \
         'process [0-9]+ ended, code 0' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
@@ -135,7 +138,7 @@ test_arch() {
         '\[sh\] nc_stream OK \(rx=NC-OK:part1-part2-END exit=0\)' \
         '\[sh\] mmap_shared OK \(shared_fork=OK boot_elf=OK fs_mmap=OK\)' \
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
-        '\[sh\] pie OK \(reloc=OK dynamic_base=OK exit=0\)' \
+        "$pie_pattern" \
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
         '\[sh\] dyn_args OK \(argc=24 exit=0\)' \
         '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
@@ -269,7 +272,7 @@ test_arch() {
             exit 1
         fi
     fi
-    if [[ "${arch}" == "ppc" ]]; then
+    if [[ "${arch}" == "ppc" || "${arch}" == "ppc64" || "${arch}" == "sparc64" ]]; then
         for netpat in \
             "\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)" \
             "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02" \
@@ -279,7 +282,7 @@ test_arch() {
             "virtio-blk\(.*virtio-net\("
         do
             if ! grep -Eq "${netpat}" <<<"${out}" && ! grep -Eq "${netpat}" <<<"${sh_out}"; then
-                echo "FAIL (ppc): missing real VirtIO-net-pci pattern: ${netpat}"
+                echo "FAIL (${arch}): missing real VirtIO-net-pci pattern: ${netpat}"
                 exit 1
             fi
         done
@@ -291,7 +294,7 @@ test_arch() {
             exit 1
         fi
     fi
-    if [[ "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" ]]; then
+    if [[ "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" || "${arch}" == "ppc64" || "${arch}" == "sparc64" ]]; then
         if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]* blk=1 net=1 spawn=OK\)' <<<"${out}"; then
             echo "FAIL (${arch}): expected PCI blk + net devices bound by devmgr"
             exit 1
@@ -299,7 +302,7 @@ test_arch() {
     fi
 
     # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" || "${arch}" == "ppc64" || "${arch}" == "sparc64" ]]; then
         dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 status=none
         if ! /sbin/e2fsck -fn build/test-ext2.img >/dev/null 2>&1; then
             echo "FAIL (${arch}): host e2fsck reported errors on modified ext2 partition!"

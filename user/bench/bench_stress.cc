@@ -20,7 +20,7 @@ int worker_fork_storm(uint32_t round) {
             _exit(static_cast<int>((i + 1u) & 0x3Fu));
         }
         int st = -1;
-        if (waitpid(pid, &st, 0) != pid || st != static_cast<int>((i + 1u) & 0x3Fu)) {
+        if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != static_cast<int>((i + 1u) & 0x3Fu)) {
             return 11;
         }
     }

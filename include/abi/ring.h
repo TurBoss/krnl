@@ -18,7 +18,8 @@ inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned s
 inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, kErrAgain when idle
 inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait; 0 if it was pending already
 inline constexpr uint32_t kIrqAny = 0xFFFFFFFFu; // kIrqWait handle, kIpcRecvWakeIrq aux[0]: every line the task claimed
-inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at most aux[1] ms -> kErrAgain
+inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at most aux[1] ms -> kErrAgain. A call that blocked
+                                                // returns that, too, see usr::ipc_recv()
 inline constexpr uint32_t kIpcRecvLazy = 32u; // with kIpcRecvTimeout: the timeout wakes no idle CPU, it waits for one that has work
 inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
 inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
@@ -38,7 +39,7 @@ enum class OpCode : uint8_t {
     kExit      = 5,  // op_flags = exit code
     kServe     = 6,  // addr = service path, len = path len -> endpoint handle
     kIpcRecv   = 7,  // handle = endpoint, addr = IpcMsg* buf, len = sizeof(IpcMsg) -> bytes or kErrAgain
-    kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0
+    kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0; aux[0] = kReplyQuery only asks -> 1 if a client waits for it
     kDevMap    = 9,  // capability-gated: op_flags=0 console, op_flags=1 virtio-blk
     kShmCreate = 10, // allocates a shared memory object of len bytes (min one page) -> shm_id
                      // op_flags = kShmDma, needs the rights of kDmaAlloc: for the caller and task `handle` alone,
@@ -52,9 +53,10 @@ enum class OpCode : uint8_t {
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
     kIrqClaim  = 15, // capability-gated: claims hardware IRQ (handle = irq) -> 0
     kIrqPoll   = 16, // returns pending IRQ count for claimed IRQ (handle = irq)
-    kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code; handle 0: any -> task_id, aux[0] = uint32_t* exit code
+    kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code; handle 0: any -> task_id, aux[0] = uint32_t* exit code;
+                     // aux[1] = uint32_t* that receives the signal that ended it, 0 = it exited itself. 0 = not wanted
     kMap       = 18, // maps anonymous zeroed heap pages (addr=va or 0, len=bytes, aux[0]=uint64_t* va_out) -> 0
-    kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr -> 0
+    kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr, op_flags = 0 or kOpenCloseOnExec -> 0
     kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
     kUnmap     = 21, // unmaps & frees anonymous heap pages previously mapped via kMap (addr=va, len=bytes) -> 0
     kIrqWait   = 22, // blocks until claimed hardware IRQ (handle = irq) fires -> pending count
@@ -68,28 +70,29 @@ enum class OpCode : uint8_t {
     kPoll      = 30, // waits for events of descriptors (addr = PollFd*, len = count) for op_flags ms, 0 = only looks,
                      // kPollForever = no limit -> ready count, kErrIntr: a signal was handled
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
-    kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
+    kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0; the caller may name itself
     kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0;
                        // no flags: no access, for demand-zero pages that were not touched yet
     kThreadSpawn = 34, // new thread of the process (addr = entry, aux[0] = stack_top, aux[1] = arg0, aux[2] = thread pointer;
                        // offset = uint32_t* that receives the id before the thread runs, 0 = none) -> tid
-    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake or for aux[0] ms (0 = no limit) -> 0 or kErrAgain
+    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake or for aux[0] ms (0 = no limit) -> 0 if
+                       // it differs, kErrAgain after a wait of any end. Each call has its own timeout
     kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace, or on the same word of shared memory -> woken count
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
     kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid
     kAlarm       = 40, // schedules SIGALRM after op_flags ms (0 cancels) -> 0
     kFork        = 41, // clones current task (aspace, pages, fds, creds): parent gets child tid, child gets 0
-    kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds)
+    kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds without kOpenCloseOnExec)
     kSigAction   = 43, // registers signal handler: handle=sig, addr=handler_va (0=dfl,1=ign), aux[0]=sig_stack_top
     kSigReturn   = 44, // restores interrupted user context after a user-space signal handler
-    kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr) with SHM passing
+    kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr, op_flags as kPipe) with SHM passing
     kSetPrio     = 46, // gets/sets task nice value [-20..19] (handle=tid or 0=self, op_flags=nice or 0x7FFFFFFF=query)
     kSetAffinity = 47, // gets/sets task CPU affinity (handle=tid or 0=self). addr = 0: op_flags = mask of CPUs 0..31, 0 = query
                        // (kErrTooBig when it has CPUs above 30). Else addr/len = uint32_t[] mask, op_flags = kAffinityGet/Set;
                        // get returns the full mask size in bytes
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
-    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free from aux[0] on) -> newfd
+    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free from aux[0] on), aux[1] = 0 or kOpenCloseOnExec -> newfd
     kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
     kAdvise      = 51, // madvise/msync: addr=va, len=bytes, op_flags=AdviseOp -> 0
     kFtruncate   = 52, // handle = writable fd, offset = new byte length
@@ -101,7 +104,7 @@ enum class OpCode : uint8_t {
     kDebug       = 57, // op_flags = DebugOp: controls another process, see docs/debugging.md
     kReady       = 58, // kServePoll servers: handle = endpoint, addr = file_offset and len = fid of the kPoll message,
                        // op_flags = the PollEvents that are true now -> 0, kErrNoEnt once nobody has the file open
-    kFileStatus  = 59, // handle = fd, op_flags = kStatusGet, or kStatusSet with the StatusFlags the open file shall have
+    kFileStatus  = 59, // handle = fd, op_flags = kStatusGet, or kStatusSet with the StatusFlags the open file shall have, or kStatusSetFd
                        // -> its OpenFlags and StatusFlags
 };
 
@@ -149,15 +152,19 @@ enum OpenFlags : uint32_t {
     kOpenTrunc  = 1u << 4,
     kOpenExisting = 1u << 7, // suppress implicit creation by legacy write opens
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
+    kOpenCloseOnExec = 1u << 17, // kExec closes the descriptor; copies do not have the flag, except those of kFork
 };
 
 // kFileStatus result above the OpenFlags. Descriptors made by kDup2, kFork and kSpawn share the status.
 enum StatusFlags : uint32_t {
     kStatusNonBlock = 1u << 24,
     kStatusPipe     = 1u << 25, // a pipe or socket pair
+    kStatusServer   = 1u << 26, // a file of a service: reads and longer writes need kSqeFlagShm
+    kStatusTerminal = 1u << 27, // and its service has kServeTerminal
 };
 inline constexpr uint32_t kStatusGet = 0u;
 inline constexpr uint32_t kStatusSet = 1u << 31;
+inline constexpr uint32_t kStatusSetFd = 1u << 30; // for this descriptor alone, with kOpenCloseOnExec or without
 
 // Optional creation permissions for kOpen and kMkdir. Older clients use server defaults.
 inline constexpr uint32_t kCreateMode = 1u << 6;
@@ -165,6 +172,9 @@ inline constexpr uint32_t kCreateModeShift = 8;
 inline constexpr uint32_t kCreateModeMask = 0777u;
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
 
+inline constexpr bool must_create(uint32_t flags) {
+    return (flags & (kOpenCreate | kOpenExclusive)) == (kOpenCreate | kOpenExclusive);
+}
 inline constexpr uint16_t creation_mode(uint32_t flags, uint16_t fallback) {
     return (flags & kCreateMode) ? static_cast<uint16_t>((flags >> kCreateModeShift) & kCreateModeMask)
                                  : fallback;
@@ -246,6 +256,8 @@ struct FbBootInfo {
 // kWait on a specific child can copy its CPU ticks, including its waited-for descendants, to addr.
 inline constexpr uint32_t kWaitNoHang = 1u;
 inline constexpr uint32_t kWaitCpuTicks = 2u;
+// A server that answers a read later maps the client's memory, asks whether the client still waits, then writes.
+inline constexpr uint64_t kReplyQuery = 1u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 struct StatInfo {
@@ -255,6 +267,7 @@ struct StatInfo {
     uint32_t blocks; // 512-byte sectors allocated
 };
 
+// kPollHup of an open /proc/<pid>/status: the process has ended and kWait can collect it, or has done so.
 enum PollEvents : uint16_t {
     kPollIn   = 1u << 0,
     kPollOut  = 1u << 1,
@@ -273,8 +286,10 @@ struct PollFd {
 enum Signal : uint32_t {
     kSigHup  = 1,
     kSigInt  = 2,
+    kSigAbrt = 6,
     kSigKill = 9,
     kSigUsr1 = 10,
+    kSigSegv = 11, // also stands for the other faults
     kSigPipe = 13,
     kSigAlrm = 14,
     kSigTerm = 15,

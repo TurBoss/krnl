@@ -16,16 +16,28 @@ enum class Samp : uint8_t {
     k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray, kBuffer, kCubeArray, kCubeArrayShadow,
 };
 
+// Interned list of n array dimensions; equal lists share storage (util.cc)
+const int32_t* intern_dims(const int32_t* d, uint32_t n);
+
 struct Type {
     Base base = Base::kVoid;
     uint8_t rows = 1, cols = 1; // vector size or matrix rows; matrix columns
     Samp samp = Samp::k2D;
     Base ret = Base::kFloat; // component type a sampler returns
+    uint32_t nmore = 0;      // dimensions in more
     uint32_t strct = 0;
-    int32_t array = 0; // 0 none, > 0 size, -1 unsized
-    int32_t outer = 0; // the same for a dimension around array: arrays in an array of interface blocks
+    int32_t array = 0; // 0 none, > 0 size, -1 unsized; the innermost dimension
+    int32_t outer = 0; // the same for the dimension around array (arrays of arrays, arrays of interface blocks)
+    const int32_t* more = nullptr; // further dimensions around outer, outermost first (interned)
 
-    bool operator==(const Type&) const = default;
+    bool operator==(const Type& o) const {
+        if (base != o.base || rows != o.rows || cols != o.cols || samp != o.samp || ret != o.ret || strct != o.strct ||
+            array != o.array || outer != o.outer || nmore != o.nmore)
+            return false;
+        for (uint32_t i = 0; i < nmore; ++i)
+            if (more[i] != o.more[i]) return false;
+        return true;
+    }
     bool err() const { return base == Base::kError; }
     bool arr() const { return array != 0; }
     bool integer() const { return base == Base::kInt || base == Base::kUint; }
@@ -34,17 +46,61 @@ struct Type {
     bool scalar() const { return !array && basic() && rows == 1 && cols == 1; }
     bool vector() const { return !array && basic() && rows > 1 && cols == 1; }
     bool matrix() const { return !array && cols > 1; }
+    bool same_dims(const Type& o) const {
+        if (array != o.array || outer != o.outer || nmore != o.nmore) return false;
+        for (uint32_t i = 0; i < nmore; ++i)
+            if (more[i] != o.more[i]) return false;
+        return true;
+    }
+    bool unsized() const { return length() < 0; } // only the outermost dimension may be unsized
+    uint32_t dims() const { return (array != 0) + (outer != 0) + nmore; }
     // The type an index selects from an array
     Type elem() const {
         Type t = *this;
-        (t.outer ? t.outer : t.array) = 0;
+        if (nmore) t.more = nmore > 1 ? more + 1 : nullptr, --t.nmore;
+        else (t.outer ? t.outer : t.array) = 0;
         return t;
     }
-    int32_t length() const { return outer ? outer : array; }
-    uint32_t count() const { return (array > 0 ? static_cast<uint32_t>(array) : 1u) * (outer > 0 ? static_cast<uint32_t>(outer) : 1u); }
+    int32_t length() const { return nmore ? more[0] : outer ? outer : array; }
+    uint32_t count() const {
+        uint32_t n = (array > 0 ? static_cast<uint32_t>(array) : 1u) * (outer > 0 ? static_cast<uint32_t>(outer) : 1u);
+        for (uint32_t i = 0; i < nmore; ++i) n *= more[i] > 0 ? static_cast<uint32_t>(more[i]) : 1u;
+        return n;
+    }
+    // An array of n of this type (n < 0: unsized)
+    Type array_of(int32_t n) const {
+        Type t = *this;
+        if (!array) {
+            t.array = n;
+        } else if (!outer) {
+            t.outer = n;
+        } else {
+            Vec<int32_t> d;
+            const int32_t* m = d.push(n) && d.append(more, nmore) ? intern_dims(d.data(), static_cast<uint32_t>(d.size())) : nullptr;
+            if (!m) t.base = Base::kError; // out of memory
+            else t.more = m, t.nmore = static_cast<uint32_t>(d.size());
+        }
+        return t;
+    }
+    // This type with its outermost dimension of size n
+    Type with_length(int32_t n) const { return elem().array_of(n); }
+    // Dimension i, counted from the outermost
+    int32_t dim(uint32_t i) const {
+        const uint32_t d = dims();
+        if (i >= d) return 0;
+        if (i < nmore) return more[i];
+        return i + 1 < d ? outer : array;
+    }
+    Type with_dim(uint32_t i, int32_t n) const { return i ? elem().with_dim(i - 1, n).array_of(length()) : with_length(n); }
+    // An array of this type with the dimensions of d around its own
+    Type wrap(const Type& d) const {
+        Type t = *this;
+        for (uint32_t i = d.dims(); i-- > 0;) t = t.array_of(d.dim(i));
+        return t;
+    }
     Type base_elem() const {
         Type t = *this;
-        t.array = t.outer = 0;
+        t.array = t.outer = 0, t.more = nullptr, t.nmore = 0;
         return t;
     }
     Type col() const {
@@ -111,7 +167,7 @@ enum class Packing : uint8_t { kNone, kShared, kPacked, kStd140 };
 struct Block {
     uint32_t name;
     uint32_t strct;         // members
-    int32_t array = 0;      // instances, 0 without an array
+    Type arr = mk(Base::kVoid); // dimensions of the instance array, none without an array
     bool instance = false;  // members are accessed through an instance name
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
@@ -122,7 +178,7 @@ struct Block {
 struct IoBlock {
     uint32_t name;
     Qual qual = Qual::kNone;
-    int32_t array = 0;
+    Type arr = mk(Base::kVoid); // dimensions of the instance array, none without an array
     bool instance = false;
     uint32_t first = 0, count = 0; // symbols of the members
 };
@@ -172,7 +228,8 @@ enum Bop : uint8_t {
 // kConst: a = const offset. kVar: a = symbol. kIndex: a base, b index. kSwizzle: a base, b packed swizzle, op count.
 // kField: a base, b member. kUnary: op, a. kBinary/kAssign: op, a, b. kCond: a ? b : c. kComma/kAnd/kOr: a, b.
 // kCall: a function, b list, c count. kIntrin: op intrinsic, b list, c count. kCtor: b list, c count.
-// kIoBlock: a interface block, b index of the instance, only until a member is selected.
+// kIoBlock: a interface block, b index of the instance, c the kIoBlock node of the outer indices; only until a member
+// is selected.
 // kBlock: b list, c count. kDecl: a symbol, b initializer. kExpr: a. kIf: a cond, b then, c else.
 // kFor: a init, b cond, c step, d body. kDo: a body, b cond. kReturn: a value.
 // kSwitch: a selector, b list of statements and kCase labels, c count. kCase: a constant, kNone for default.
@@ -255,6 +312,8 @@ struct Std140 {
     uint32_t align = 4, size = 0, stride = 0; // stride: distance of array elements
 };
 Std140 std140(const Shader& sh, const Type& t, bool rowm);
+// Distance between the elements of the outermost dimension of array t
+uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm);
 uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm);
 bool has_base(const Shader& sh, const Type& t, Base b);
 
@@ -338,9 +397,9 @@ bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
                    kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
-                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17,
-                   kExt420Pack = 18, kExtConsDepth = 19, kExtAmdConsDepth = 20, kExtSeparate = 21, kExtEnhanced = 22,
-                   kExtDrawParams = 23, kNumExt = 24;
+                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17, kExtAoA = 18,
+                   kExt420Pack = 19, kExtConsDepth = 20, kExtAmdConsDepth = 21, kExtSeparate = 22, kExtEnhanced = 23,
+                   kExtDrawParams = 24, kNumExt = 25;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -430,6 +489,19 @@ struct LowerIn {
 
 // Lowers main of a linked shader into m (unoptimized); false with log message on failure.
 bool lower_shader(LowerIn& in, Module& m);
+
+// The dimension of s that its highest constant index sizes: the one inside the vertex or block array, else the outermost
+inline uint32_t sized_dim(const Shader& sh, const Symbol& s) {
+    return s.io_block != kNone ? sh.io_blocks[s.io_block].arr.dims() : s.qual == Qual::kGeomIn ? 1 : 0;
+}
+
+// Dimension an index applied to node base selects in: the indices between base and the variable under it; kNone
+// through anything else
+inline uint32_t index_depth(const Shader& sh, uint32_t base) {
+    uint32_t d = 0, n = base;
+    for (; sh.nodes[n].kind == NK::kIndex; n = sh.nodes[n].a) ++d;
+    return sh.nodes[n].kind == NK::kVar ? d : kNone;
+}
 
 // Static use analysis from main: sets kSymUsed / kSymWritten / kSymDynIndex / max_index on a copy.
 struct Use {

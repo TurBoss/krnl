@@ -204,6 +204,9 @@ hid::HidDev* probe_usb_hid(abi::IoRing& ring) {
     d.ps2_fb               = hid::probe_ps2(ring);
     d.base.name            = "usb-hid";
     d.base.hw_present      = true;
+    d.base.poll_ms         = d.ps2_fb->poll_ms;
+    d.base.event           = client_event();
+    d.base.arm             = [](hid::HidDev*) { return client_arm(); };
     d.base.poll_hw         = usb_hid_poll_hw;
     d.base.feed_scancode   = usb_hid_feed_scancode;
     d.base.feed_mouse_byte = usb_hid_feed_mouse_byte;

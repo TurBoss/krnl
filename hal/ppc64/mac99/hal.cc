@@ -7,6 +7,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
+#include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
 
 extern "C" {
@@ -125,7 +126,10 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
     g_aspaces.init(cb, phys_ptr, kMaxAspaces);
 }
 bool irq_enable(hal::IrqId) { return true; }
-uint64_t rtc_read_epoch() { return 0; }
+hal::BootClock g_clock;
+uint64_t rtc_read_epoch() {
+    return g_clock.now(hal::ieee1275::cuda_get_time, timer_now(), static_cast<uint32_t>(kPpc64TimebaseHz));
+}
 
 hal::AspaceId aspace_create() {
     const hal::AspaceId id = g_aspaces.alloc();
@@ -317,7 +321,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* f = reinterpret_cast<TrapFrame64*>(ctx);
     *f = TrapFrame64{};
     ctx->step = false;
-    f->r[1]  = (user_sp - 32u) & ~15ULL; // ELFv2 caller save area (16(r1) LR slot inside stack page)
+    f->r[1]  = user_sp;                  // argc is at 0(r1), as on Linux
     f->r[3]  = arg0;
     f->r[12] = entry;                    // ELFv2 global entry point address for TOC (r2) setup
     f->srr0  = entry;
@@ -546,6 +550,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .shutdown = shutdown,
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
+        .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
     };
 
@@ -581,6 +586,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .arch_name = "ppc64",
         .platform_name = "mac99",
         .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
+        .call_frame = 32, // back chain, CR, link register and TOC
     };
 
     kern_main(ops, boot);

@@ -2,6 +2,8 @@
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+.set USER_VIRT_SHIFT, 30           /* kUserVirtSize in hal.cc */
+
 .section .text.traptable, "ax"
 .balign 32768
 .global hal_trap_table
@@ -300,21 +302,26 @@ hal_immu_miss:
     srlx    %g1, 13, %g3
     sllx    %g3, 13, %g3            /* %g3 = va_page (8 KiB aligned) */
     sub     %g1, %g3, %g2           /* %g2 = ctx (low 13 bits) */
-    /* If va in [0x10000000, 0x10400000) and ctx != 0, always resolve via the loaded TTE table */
+    /* A user address with ctx != 0 always resolves through the loaded page table */
     brz     %g2, .Limmu_kern
     sethi   %hi(0x10000000), %g4
     sub     %g3, %g4, %g5
     srlx    %g5, 13, %g5
-    cmp     %g5, 512
-    bgeu    %xcc, .Limmu_kern
+    srlx    %g5, USER_VIRT_SHIFT - 13, %g6
+    brnz    %g6, .Limmu_kern
     nop
-    /* Primary context == loaded address space: index its TTE table, physical address in g_cur_tte */
+    /* Primary context == loaded address space: two levels of 512 entries, the root is in g_cur_tte */
     sethi   %hi(g_cur_tte), %g7
     or      %g7, %lo(g_cur_tte), %g7
     ldxa    [%g7] 0x14, %g7
     brz     %g7, .Limmu_fault
-    sllx    %g5, 3, %g6
-    ldxa    [%g7 + %g6] 0x14, %g4   /* physical read of the page's TTE */
+    srlx    %g5, 9, %g6
+    sllx    %g6, 3, %g6
+    ldxa    [%g7 + %g6] 0x14, %g7   /* physical address of the second level */
+    brz     %g7, .Limmu_fault
+    and     %g5, 511, %g6
+    sllx    %g6, 3, %g6
+    ldxa    [%g7 + %g6] 0x14, %g4   /* the page's TTE */
     brz     %g4, .Limmu_fault
     nop
     stxa    %g4, [%g0] 0x54
@@ -348,20 +355,25 @@ hal_dmmu_miss:
     srlx    %g1, 13, %g3
     sllx    %g3, 13, %g3
     sub     %g1, %g3, %g2
-    /* If va in [0x10000000, 0x10400000) and ctx != 0, always resolve via the loaded TTE table (incl. SPILL/FILL!) */
+    /* A user address with ctx != 0 always resolves through the loaded page table (incl. SPILL/FILL!) */
     brz     %g2, .Ldmmu_kern
     sethi   %hi(0x10000000), %g4
     sub     %g3, %g4, %g5
     srlx    %g5, 13, %g5
-    cmp     %g5, 512
-    bgeu    %xcc, .Ldmmu_kern
+    srlx    %g5, USER_VIRT_SHIFT - 13, %g6
+    brnz    %g6, .Ldmmu_kern
     nop
     sethi   %hi(g_cur_tte), %g7
     or      %g7, %lo(g_cur_tte), %g7
     ldxa    [%g7] 0x14, %g7
     brz     %g7, .Ldmmu_fault
-    sllx    %g5, 3, %g6
-    ldxa    [%g7 + %g6] 0x14, %g4
+    srlx    %g5, 9, %g6
+    sllx    %g6, 3, %g6
+    ldxa    [%g7 + %g6] 0x14, %g7   /* physical address of the second level */
+    brz     %g7, .Ldmmu_fault
+    and     %g5, 511, %g6
+    sllx    %g6, 3, %g6
+    ldxa    [%g7 + %g6] 0x14, %g4   /* the page's TTE */
     brz     %g4, .Ldmmu_fault
     nop
     stxa    %g4, [%g0] 0x5C

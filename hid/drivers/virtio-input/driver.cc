@@ -249,6 +249,8 @@ HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     if (pinfo.irq != 0 &&
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 126)) == 0) {
         d.base.kbd_irq = pinfo.irq;
+    } else {
+        d.base.poll_ms = 10;
     }
     return &d.base;
 }

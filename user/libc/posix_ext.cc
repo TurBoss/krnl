@@ -44,11 +44,6 @@ void __krnl_assert_fail(const char* expr, const char* file, int line) {
     abort();
 }
 
-void abort(void) {
-    _exit(134);
-}
-
-
 // ctype
 int isspace(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
 int isdigit(int c) { return c >= '0' && c <= '9'; }
@@ -410,15 +405,16 @@ int fcntl(int fd, int cmd, ...) {
     }
     va_list ap;
     va_start(ap, cmd);
-    const int arg = cmd == F_SETFL || cmd == F_DUPFD || cmd == F_SETFD ? va_arg(ap, int) : 0;
+    const int arg = cmd == F_SETFL || cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_SETFD ? va_arg(ap, int) : 0;
     va_end(ap);
     const int access = krnl_libc::is_sock(fd) ? O_RDWR : status & (O_RDWR | O_APPEND);
     switch (cmd) {
     case F_DUPFD: return krnl_libc::dup_from(fd, arg);
-    case F_GETFD: return 0;
+    case F_DUPFD_CLOEXEC: return krnl_libc::dup_from(fd, arg, true);
+    case F_GETFD: return static_cast<uint32_t>(status) & abi::kOpenCloseOnExec ? FD_CLOEXEC : 0;
     case F_SETFD:
-        if (!(arg & FD_CLOEXEC)) return 0;
-        break; // kExec passes on every descriptor
+        (void)krnl_libc::file_status(fd, abi::kStatusSetFd | (arg & FD_CLOEXEC ? abi::kOpenCloseOnExec : 0u)); // is open
+        return 0;
     case F_GETFL: return access | (static_cast<uint32_t>(status) & abi::kStatusNonBlock ? O_NONBLOCK : 0);
     case F_SETFL:
         if ((arg ^ access) & O_APPEND) break;
@@ -538,7 +534,6 @@ struct hostent* gethostbyaddr(const void* /*addr*/, socklen_t /*len*/, int /*typ
 
 // Signals & termios
 sighandler_t signal(int /*signum*/, sighandler_t /*handler*/) { return SIG_DFL; }
-int raise(int /*sig*/) { return 0; }
 int tcgetattr(int /*fd*/, struct termios* t) { if (t) memset(t, 0, sizeof(*t)); return 0; }
 int tcsetattr(int /*fd*/, int /*opt*/, const struct termios* /*t*/) { return 0; }
 

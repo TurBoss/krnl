@@ -171,7 +171,7 @@ bool iface_configuring(); // an interface with a link waits for its first addres
 void ifaces_timers();
 bool poll_all(); // receives what has arrived; true if there may be more
 bool arm_wait(abi::Sqe& recv, uint32_t timeout); // false: poll again at once
-void note_wakeup(uint32_t waited, uint32_t timeout); // after a wait without a message, in ms
+void note_wakeup(bool expired, uint32_t timeout); // after a wait without a message
 
 // `pkt` is an IP packet with kEthHdr writable bytes before it and room for a minimum frame.
 bool link_broadcast(const Iface* ifc, const Ip& ip); // all hosts, or all of a subnet of the link
