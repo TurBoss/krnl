@@ -347,6 +347,10 @@ bool zs_ok(const Device& d, const P::Surface& s) {
     return pitch_surf_ok(d, s) || no(d, "depth target pitch or size");
 }
 
+// Texels of 1, 2 and 8 bytes take raw 4-byte block-linear copies (CSurf) like 4-byte ones: the BLOCKLINEAR storage
+// type holds them and the layout depends on bytes per row only. 16-byte texels would need BLOCKLINEAR_128.
+bool wide_copy(const P::Surface& s) { return P::fmt_info(s.fmt).bytes != 16 && !(s.pitch & 3); }
+
 // Unbound (kPipeNone) colour targets become null render targets; bound ones may not share memory.
 bool targets_ok(const Device& d, const P::State& st) {
     if (st.ncolor > P::kMaxTargets) return no(d, "colour targets", st.ncolor);
@@ -355,7 +359,7 @@ bool targets_ok(const Device& d, const P::State& st) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) continue;
         if (!colour_ok(d, s)) return false;
-        if (s.pitch && P::fmt_info(s.fmt).bytes != 4) {
+        if (s.pitch && P::fmt_info(s.fmt).bytes != 4 && !wide_copy(s)) {
             if (!pitch_aligned(d, s)) return no(d, "colour target pitch or alignment of wide texels");
             wide = true;
         }
@@ -369,8 +373,8 @@ bool targets_ok(const Device& d, const P::State& st) {
                 return no(d, "overlapping colour targets");
         }
     }
-    // wide pitch targets have no block-linear copies, which depth and native slices need
-    if (wide && block) return no(d, "wide pitch colour target with depth or block-linear targets");
+    // 16-byte pitch targets have no block-linear copies, which depth and native slices need
+    if (wide && block) return no(d, "16-byte pitch colour target with depth or block-linear targets");
     return !st.zs.valid() || zs_ok(d, st.zs);
 }
 
@@ -539,7 +543,8 @@ struct Rt {
     uint64_t blk = 0;   // block-linear colour target VA of a native 3D slice (pitch holds its width)
     uint32_t pitch = 0; // bytes
     uint32_t rt_fmt = 0, h = 0;
-    bool wide = false; // texels other than 4 bytes: drawn only in the pitch surface
+    bool wide = false;  // texels without block-linear copies (wide_copy): drawn only in the pitch surface
+    uint32_t bytes = 4; // per texel; copies count 4-byte units
 };
 
 struct Targets {
@@ -576,7 +581,8 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
             continue;
         }
         r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch, r.has_col = true;
-        r.wide = P::fmt_info(s.fmt).bytes != 4;
+        r.bytes = P::fmt_info(s.fmt).bytes;
+        r.wide = r.bytes != 4 && !wide_copy(s);
         if (r.wide) {
             if (!pitch_aligned(d, s)) return no(d, "colour target pitch or alignment of wide texels");
             continue;
@@ -595,7 +601,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     for (uint32_t i = 0; i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.has_col) continue;
-        if (r.wide) return no(d, "block-linear copy of a wide colour target");
+        if (r.wide) return no(d, "block-linear copy of a 16-byte colour target");
         const uint32_t px = r.pitch / 4;
         const CSurf* cs = csurf_find(a, r.col, px);
         if (cs && !cs->active && !cs->clean) cs = nullptr;
@@ -607,7 +613,8 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         Rt& r = t.rt[i];
         if (!r.has_col) continue;
         if (!(r.cs = csurf_find(a, r.col, r.pitch / 4)) || !r.cs->active) return false;
-        t.w = t.w < r.cs->w ? t.w : r.cs->w, t.h = t.h < r.cs->h ? t.h : r.cs->h;
+        const uint32_t w = r.cs->w * 4 / r.bytes;
+        t.w = t.w < w ? t.w : w, t.h = t.h < r.cs->h ? t.h : r.cs->h;
     }
     return true;
 }
@@ -631,7 +638,7 @@ void emit_targets(Pb& pb, const Targets& t) {
             } else if (r.cs) {
                 const uint64_t va = kVmColorBase + r.cs->mem.vram;
                 pb.mthd(k3d, m, hi(va), lo(va), r.rt_fmt, 0, 0);
-                pb.mthd(k3d, mh, r.cs->w, r.cs->h);
+                pb.mthd(k3d, mh, r.cs->w * 4 / r.bytes, r.cs->h);
             } else {
                 const uint64_t va = kVmBase + r.col;
                 pb.mthd(k3d, m, hi(va), lo(va), r.rt_fmt, 0, 0);
