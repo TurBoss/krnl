@@ -19,6 +19,7 @@ void hal_vec_islb();
 void hal_vec_prog();
 void hal_vec_dec();
 void hal_vec_sc();
+void hal_vec_trace();
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
 }
 
@@ -311,6 +312,7 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx);
     *f = TrapFrame64{};
+    ctx->step = false;
     f->r[1]  = (user_sp - 32u) & ~15ULL; // ELFv2 caller save area (16(r1) LR slot inside stack page)
     f->r[3]  = arg0;
     f->r[12] = entry;                    // ELFv2 global entry point address for TOC (r2) setup
@@ -319,6 +321,8 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
 }
 
 // Saved user registers in report order for kernel fault logs.
+constexpr uint32_t kMsrSe = 0x400; // trap after the next instruction
+
 constexpr hal::RegDesc kCtxRegs[] = {
     {"pc", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, srr0)), 8, hal::RegRole::kPc},
     {"sp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r[1])), 8, hal::RegRole::kSp},
@@ -355,12 +359,21 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"r30", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r[30])), 8, hal::RegRole::kGp},
     {"r31", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r[31])), 8, hal::RegRole::kGp},
     {"ctr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, ctr)), 8, hal::RegRole::kGp},
-    {"cr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, cr)), 8, hal::RegRole::kStatus},
-    {"xer", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, xer)), 8, hal::RegRole::kStatus},
-    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, srr1)), 8, hal::RegRole::kStatus},
+    {"cr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, cr)), 8, hal::RegRole::kStatus, 0xFFFFFFFF},
+    {"xer", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, xer)), 8, hal::RegRole::kStatus, 0xFFFFFFFF},
+    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, srr1)), 8, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
+}
+
+void ctx_set_step(hal::TaskContext* ctx, bool on) {
+    auto* f = reinterpret_cast<TrapFrame64*>(ctx);
+    f->srr1 = on ? f->srr1 | kMsrSe : f->srr1 & ~static_cast<uint64_t>(kMsrSe);
+    ctx->step = on;
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -435,6 +448,13 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 
     if (!from_user) halt();
 
+    const bool step = frame->vector == 0xD00, brk = frame->vector == 0x700 && (frame->srr1 & 0x20000u) != 0; // trap instruction
+    if ((step || brk) && caller && g_callbacks &&
+        g_callbacks->on_debug_trap(step ? hal::DebugTrap::kStep : hal::DebugTrap::kBreakpoint)) {
+        *frame = *g_current_task;
+        return;
+    }
+
     uint64_t dar = 0, status = 0;
     asm volatile("mfdar %0; mfdsisr %1" : "=r"(dar), "=r"(status));
     if (frame->vector == 0x400) dar = frame->srr0, status = frame->srr1;
@@ -463,6 +483,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
     install_vector(0x800, hal_vec_prog);
     install_vector(0x900, hal_vec_dec);
     install_vector(0xC00, hal_vec_sc);
+    install_vector(0xD00, hal_vec_trace);
 
     // Nap, not doze, when MSR.POW is set: the 970 keeps the decrementer running.
     uint64_t hid0;
@@ -505,6 +526,8 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .ctx_set_tls = ctx_set_tls,
         .ctx_get_tls = ctx_get_tls,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
+        .ctx_set_step = ctx_set_step,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

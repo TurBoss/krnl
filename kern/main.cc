@@ -1227,7 +1227,9 @@ bool service_is_streaming(const ServiceEndpoint& svc) {
 }
 
 // What a blocked task waits for, when others have to find it by that. Replies use g_req_senders.
-enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService };
+enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug };
+
+constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
 struct Task {
     hal::TaskContext ctx;
@@ -1326,9 +1328,12 @@ struct Task {
     WaitOn wait_kind;
     uint64_t wait_id;
     uint32_t wait_next, wait_prev; // slot + 1, in the wait list
-    // Job control is independent of the wait reason. A concurrent syscall
-    // or IPC reply can change state while the task remains stopped.
-    bool stopped;
+    // Job control and the debugger are independent of the wait reason. A concurrent
+    // syscall or IPC reply can change state while the task remains stopped.
+    uint8_t stopped; // kStop bits
+    void set_stop(uint8_t why, bool on);
+    uint32_t debug;               // of the leader: entry of g_debug_targets + 1, 0 = not debugged
+    abi::DebugEvent debug_event;  // the debugger has to hear of, kind 0 = none
     bool runnable() const { return state == TaskState::kRunnable && !stopped; }
     char status_char() const {
         if (state == TaskState::kExited) return 'Z';
@@ -1385,7 +1390,7 @@ void Task::set_state(TaskState s) {
     }
     if (s == state) return;
     // A wait that ended before the CPU was given up is no wakeup.
-    if (s == TaskState::kRunnable && state == TaskState::kBlocked && running_on_cpu == -1) g_woken.set(slot);
+    if (s == TaskState::kRunnable && state == TaskState::kBlocked && running_on_cpu == -1 && !stopped) g_woken.set(slot);
     else g_woken.clear(slot);
     g_in_state[static_cast<size_t>(state)].clear(slot);
     __atomic_store_n(reinterpret_cast<uint8_t*>(&state), static_cast<uint8_t>(s), __ATOMIC_RELEASE);
@@ -1394,6 +1399,11 @@ void Task::set_state(TaskState s) {
     if (ready_level != 0) g_ready[ready_level - 1u].clear(slot);
     ready_level = 0;
     if (s == TaskState::kRunnable) enqueue_ready();
+}
+
+void Task::set_stop(uint8_t why, bool on) {
+    __atomic_store_n(&stopped, static_cast<uint8_t>(on ? stopped | why : stopped & ~why), __ATOMIC_RELEASE);
+    if (stopped) g_woken.clear(slot);
 }
 
 void Task::enqueue_ready() {
@@ -2556,6 +2566,133 @@ void forget_waits(Task& t) {
     t.batch_ready = false;
 }
 
+void deliver_signal(size_t task_idx, uint32_t sig);
+
+// A process with a debugger. The entry stays until the debugger has heard of the exit.
+struct DebugTarget {
+    uint32_t debugger, pid; // process ids
+    uint32_t exit_code;
+    bool active, exited;
+    bool stopping; // the stop was asked for and has to be reported
+};
+kern::Table<DebugTarget> g_debug_targets;
+
+hal::VirtAddr task_pc(const Task& t) {
+    hal::CtxReg r{};
+    for (uint32_t i = 0; g_hal->ctx_reg(&t.ctx, i, r); ++i)
+        if (r.role == hal::RegRole::kPc) return r.value;
+    return 0;
+}
+
+bool off_all_cpus(Task& p) {
+    bool off = p.running_on_cpu == -1;
+    for_threads(p, [&](const Task& th) { off = off && th.running_on_cpu == -1; });
+    return off;
+}
+
+// The thread of a debugged process with something to report, the leader for a stop.
+Task* debug_pending(Task& p) {
+    Task* found = p.debug_event.kind != 0 ? &p : nullptr;
+    for_threads(p, [&](Task& th) { if (!found && th.debug_event.kind != 0) found = &th; });
+    return !found && g_debug_targets[p.debug - 1u].stopping ? &p : found;
+}
+
+void wake_debugger(uint32_t pid) {
+    for_waiters(WaitOn::kDebug, pid, [](Task& t) {
+        t.set_state(TaskState::kRunnable);
+        kick_idle_cpu_for(t.slot);
+        return true;
+    });
+}
+
+// Once the last thread has left its CPU the debugger gets to know, see task_left_cpu().
+void debug_stop(Task& p) {
+    auto stop = [](Task& th) {
+        th.set_stop(kStopDebug, true);
+        interrupt_task(th);
+    };
+    stop(p);
+    for_threads(p, stop);
+    if (off_all_cpus(p)) wake_debugger(g_debug_targets[p.debug - 1u].debugger);
+}
+
+// Stops the process of t and leaves the event for its debugger; false without one.
+bool debug_report(Task& t, abi::DebugEventKind kind, uint32_t code, hal::VirtAddr addr) {
+    Task& p = process_of(&t);
+    if (p.debug == 0 || p.exiting) return false;
+    t.debug_event = {p.pid, t.id, kind, code, task_pc(t), addr};
+    debug_stop(p);
+    return true;
+}
+
+void set_step(Task& t, bool on) {
+    if (!g_hal->ctx_set_step) return;
+    if (t.ctx.step != on) g_hal->ctx_set_step(&t.ctx, on);
+    if (t.in_signal && t.saved_sig_ctx.step) g_hal->ctx_set_step(&t.saved_sig_ctx, false);
+}
+
+// Signals that came during the stop are delivered now.
+void debug_resume(Task& t, bool step) {
+    set_step(t, step);
+    t.set_stop(kStopDebug, false);
+    if (t.pending_sig_mask != 0 && !t.in_signal && !t.ending) {
+        const auto sig = static_cast<uint32_t>(__builtin_ctz(t.pending_sig_mask));
+        t.pending_sig_mask &= ~(1u << sig);
+        deliver_signal(t.slot, sig);
+    }
+    kick_idle_cpu_for(t.slot);
+}
+
+bool debug_add(uint32_t debugger, Task& p) {
+    size_t i = 0;
+    while (i < g_debug_targets.size() && g_debug_targets[i].active) ++i;
+    if (!g_debug_targets.reserve(i + 1u)) return false;
+    g_debug_targets[i] = {debugger, p.pid, 0, true, false, false};
+    p.debug = static_cast<uint32_t>(i + 1u);
+    return true;
+}
+
+void debug_drop(DebugTarget& d) {
+    Task* p = d.exited ? nullptr : find_task_by_id(d.pid);
+    d = {};
+    if (!p) return;
+    p->debug = 0;
+    auto resume = [](Task& th) {
+        th.debug_event.kind = 0;
+        debug_resume(th, false);
+    };
+    resume(*p);
+    for_threads(*p, resume);
+}
+
+void debug_drop_all(uint32_t debugger) {
+    for (size_t i = 0; i < g_debug_targets.size(); ++i)
+        if (g_debug_targets[i].active && g_debug_targets[i].debugger == debugger) debug_drop(g_debug_targets[i]);
+}
+
+void debug_exited(Task& p) {
+    if (p.debug == 0) return;
+    DebugTarget& d = g_debug_targets[p.debug - 1u];
+    p.debug = 0;
+    d.exited = true;
+    d.exit_code = p.exit_code;
+    wake_debugger(d.debugger);
+}
+
+// The service that t waits for is stopped by a debugger, or waits for one that is.
+bool waits_for_debugged(const Task& t) {
+    const Task* at = &t;
+    for (size_t hops = 0; hops < g_task_count && at->state == TaskState::kBlocked; ++hops) {
+        uint32_t owner = kNoTask;
+        if (at->blocked_space_svc1 != 0) owner = g_services[at->blocked_space_svc1 - 1u].owner_task_idx;
+        else if (at->blocked_req_id != 0 || at->batch_count != 0) owner = at->blocked_req_owner;
+        if (owner >= g_task_count) return false;
+        at = &g_tasks[owner];
+        if ((at->stopped & kStopDebug) != 0) return true;
+    }
+    return false;
+}
+
 // Last step of an exit: frees the names and descriptors of the process and tells its parent.
 void finish_exit(Task& p) {
     if (!p.exiting || p.state != TaskState::kTransition || p.threads != 0) return;
@@ -2563,6 +2700,7 @@ void finish_exit(Task& p) {
     cleanup_task_services(p.slot, false);
     close_task_fds(p);
     p.set_state(TaskState::kExited);
+    debug_exited(p);
     wake_task_waiters(p);
 }
 
@@ -2587,6 +2725,7 @@ bool begin_exit(Task& p, uint32_t code) {
     if (p.exiting) return false;
     p.exiting = p.ending = true;
     p.exit_code = code;
+    debug_drop_all(p.pid);
     p.alarm_at = 0;
     forget_waits(p);
     p.set_state(TaskState::kTransition);
@@ -2596,12 +2735,14 @@ bool begin_exit(Task& p, uint32_t code) {
 }
 
 void task_left_cpu(Task& t) {
+    Task& p = process_of(&t);
     if (t.is_thread) {
         if (t.state == TaskState::kExited) end_thread(t);
     } else if (t.exiting) {
         finish_exit(t);
         wake_task_waiters(t);
     }
+    if (p.debug != 0 && off_all_cpus(p) && debug_pending(p)) wake_debugger(g_debug_targets[p.debug - 1u].debugger);
 }
 
 // Programs make way for woken services at once. Other services finish what they are doing, unless it takes long.
@@ -2758,9 +2899,9 @@ void schedule_next() {
         if (left) g_tasks[old_idx].running_on_cpu = -1;
         g_per_cpu[cpu].current_idx = kNoTask;
         g_hal->task_set_current(nullptr, hal::kInvalidAspace);
-        if (left && g_tasks[old_idx].ending) {
+        if (left && (g_tasks[old_idx].ending || g_tasks[old_idx].stopped)) {
             task_left_cpu(g_tasks[old_idx]);
-            if (pick_ready(cpu, kNoTask, false, false) != kNoTask) continue; // its end may have made another task ready
+            if (pick_ready(cpu, kNoTask, false, false) != kNoTask) continue; // its end or stop may have made another task ready
         }
         if (old_idx < g_task_count && g_tasks[old_idx].runnable()) kick_idle_cpu_for(old_idx);
         shutdown_if_finished();
@@ -6630,6 +6771,8 @@ void release_task_resources(Task& child) {
 void reap_task(Task& child) {
     const uint32_t slot = child.slot;
     release_task_resources(child);
+    child.debug = 0;
+    child.debug_event.kind = 0;
     child.blocked_futex_va = 0;
     child.chain_fd_plus1 = 0;
     child.chain_err = 0;
@@ -6945,7 +7088,7 @@ struct DynamicElfStage {
     t.uid = parent ? parent->uid : 0u;
     t.gid = parent ? parent->gid : 0u;
     t.exit_code = 0;
-    __atomic_store_n(&t.stopped, false, __ATOMIC_RELEASE);
+    t.stopped = 0;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
@@ -7112,7 +7255,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
             affinity(*child).set(g_sec_cpu_id);
             child->last_cpu = g_sec_cpu_id;
         }
-        if ((sqe.op_flags & abi::kSpawnStopped) != 0) __atomic_store_n(&child->stopped, true, __ATOMIC_RELEASE);
+        if ((sqe.op_flags & abi::kSpawnStopped) != 0) child->set_stop(kStopJob, true);
         kick_idle_cpu_for(child->slot);
     }
     return static_cast<int32_t>(new_id);
@@ -7224,8 +7367,8 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
     if (sig == abi::kSigTstp || sig == abi::kSigCont) {
         const bool stop = sig == abi::kSigTstp;
         auto apply = [&](Task& th) {
-            if (th.stopped == stop) return;
-            __atomic_store_n(&th.stopped, stop, __ATOMIC_RELEASE);
+            if (((th.stopped & kStopJob) != 0) == stop) return;
+            th.set_stop(kStopJob, stop);
             if (stop) interrupt_task(th);
             else kick_idle_cpu_for(th.slot);
         };
@@ -7237,7 +7380,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
     if (handler == abi::kSigIgn) return;
     const hal::VirtAddr stack = t.sig_stack_top ? t.sig_stack_top : own_signal_stack(t);
     if (handler != abi::kSigDfl && stack != 0) {
-        if (t.in_signal || (t.running_on_cpu >= 0 && t.running_on_cpu != static_cast<int32_t>(current_cpu()))) {
+        if (t.in_signal || (t.stopped & kStopDebug) != 0 || (t.running_on_cpu >= 0 && t.running_on_cpu != static_cast<int32_t>(current_cpu()))) {
             t.pending_sig_mask |= (1u << sig);
             interrupt_task(t);
             return;
@@ -7321,6 +7464,225 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
     if (t.state == TaskState::kExited) return abi::kErrOk;
     deliver_signal(t.slot, sig);
     return abi::kErrOk;
+}
+
+alignas(16) static uint8_t g_debug_buf[kern::Pmm::kPageSize];
+
+// Fills g_debug_buf from another address space.
+bool read_aspace(hal::AspaceId aspace, hal::VirtAddr va, size_t len) {
+    g_hal->aspace_switch(aspace);
+    const bool ok = g_hal->copy_from_user(g_debug_buf, va, len);
+    g_hal->aspace_switch(current_task()->aspace);
+    return ok;
+}
+
+// Resident page of a debugged process. A page to be written that others share after a fork is replaced by a copy,
+// whatever its protection. Shared memory can only be read; device mappings are not touched.
+bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
+    const uint32_t page_sz = g_boot->page_size;
+    kern::PageEntry* own = nullptr;
+    uint8_t flags = 0;
+    if (const Vma* v = p.vm.find(va)) {
+        flags = v->flags;
+    } else {
+        for (size_t i = 0; i < p.owned.size() && !own; ++i)
+            if (p.owned[i].va == va && (p.owned[i].pa != 0 || (p.owned[i].flags & kPageFlagLazy) != 0)) own = &p.owned[i];
+        if (own) flags = own->flags;
+        for (const kern::ShmRef& r : p.vm.shms)
+            if (!own && r.va != 0 && va >= r.va && (va - r.va) / page_sz < r.pages) flags = kPageFlagShared;
+        if (!own && flags == 0) return false;
+    }
+    if (write && (flags & kPageFlagShared) != 0) return false;
+    if (!g_hal->aspace_query_page(p.aspace, va, pa, nullptr) || *pa == 0) {
+        if (!fault_user_page(&p, va, false) || !g_hal->aspace_query_page(p.aspace, va, pa, nullptr)) return false;
+        ++p.page_changes;
+    }
+    if (!write || g_pmm.ref_count(*pa) <= 1) return true;
+    const hal::PhysAddr copy = g_pmm.alloc_page();
+    if (copy == 0) return false;
+    const auto prot = static_cast<uint8_t>(flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
+    if (!read_aspace(p.aspace, va, page_sz) || !g_hal->aspace_map_page(p.aspace, va, copy, prot)) {
+        g_pmm.free_page(copy);
+        return false;
+    }
+    g_hal->phys_write(copy, g_debug_buf, page_sz);
+    if (own) own->pa = copy, own->flags = prot;
+    invalidate_pinned_rings(p, va, va + page_sz);
+    ++p.page_changes;
+    tlb_shootdown_broadcast(p.aspace);
+    g_pmm.free_page(*pa);
+    *pa = copy;
+    return true;
+}
+
+int32_t debug_copy(Task& p, const abi::Sqe& sqe, bool write) {
+    constexpr uint32_t kMaxLen = 1u << 18; // the kernel lock is held
+    const uint32_t page_sz = g_boot->page_size, len = sqe.len < kMaxLen ? sqe.len : kMaxLen;
+    if (sqe.offset + len < sqe.offset || sqe.offset + len > ~hal::VirtAddr{0}) return abi::kErrInval;
+    uint32_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.offset) + done, buf = static_cast<hal::VirtAddr>(sqe.addr) + done;
+        const uint32_t off = static_cast<uint32_t>(va & (page_sz - 1u));
+        const uint32_t n = page_sz - off < len - done ? page_sz - off : len - done;
+        hal::PhysAddr pa = 0;
+        if (!debug_page(p, va - off, write, &pa)) break;
+        if (write) {
+            if (!copy_from_user(g_debug_buf, buf, n)) return abi::kErrPerm;
+            g_hal->phys_write(pa + off, g_debug_buf, n);
+            if (g_hal->icache_sync) g_hal->icache_sync(pa, page_sz);
+        } else if (!read_aspace(p.aspace, va, n)) {
+            break;
+        } else if (!copy_to_user(buf, g_debug_buf, n)) {
+            return abi::kErrPerm;
+        }
+        done += n;
+    }
+    return done != 0 || len == 0 ? static_cast<int32_t>(done) : abi::kErrPerm;
+}
+
+int32_t debug_attach(Task* t, Task& p) {
+    const Task& me = process_of(t);
+    if (p.pid == 0 || &p == &me) return abi::kErrInval;
+    const bool child = p.parent_tid == me.pid && (p.caps & ~t->caps) == 0;
+    if (!child && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    if (p.exiting || p.state == TaskState::kExited) return abi::kErrNoEnt;
+    if (p.debug != 0) return abi::kErrBusy;
+    for (const Task* at = &me; at && at->debug != 0;) {
+        const uint32_t debugger = g_debug_targets[at->debug - 1u].debugger;
+        if (debugger == p.pid) return abi::kErrInval; // neither would ever continue
+        at = find_task_by_id(debugger);
+    }
+    if (!debug_add(me.pid, p)) return abi::kErrNoMem;
+    g_debug_targets[p.debug - 1u].stopping = true;
+    debug_stop(p);
+    return abi::kErrOk;
+}
+
+int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const bool waiting = t->sleep_until != 0 && t->sleep_op == sqe.opcode;
+    const bool expired = waiting && has_passed(t->sleep_until);
+    bool any = false;
+    for (size_t i = 0; i < g_debug_targets.size(); ++i) {
+        DebugTarget& d = g_debug_targets[i];
+        if (!d.active || d.debugger != t->pid || (sqe.handle != 0 && sqe.handle != d.pid)) continue;
+        any = true;
+        Task* p = d.exited ? nullptr : find_task_by_id(d.pid);
+        Task* from = p && off_all_cpus(*p) ? debug_pending(*p) : nullptr;
+        if (!from && !d.exited) continue;
+        abi::DebugEvent ev{d.pid, d.pid, abi::kDebugExit, d.exit_code, 0, 0};
+        if (from && from->debug_event.kind != 0) ev = from->debug_event, ev.pc = task_pc(*from);
+        else if (from) ev = {d.pid, d.pid, abi::kDebugStopped, 0, task_pc(*p), 0};
+        t->sleep_until = 0;
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ev, sizeof(ev))) return abi::kErrPerm;
+        if (from) from->debug_event.kind = 0, d.stopping = false;
+        else d = {};
+        return abi::kErrOk;
+    }
+    if (!any || expired || (sqe.len & abi::kDebugNoWait) != 0) {
+        t->sleep_until = 0;
+        return any ? abi::kErrTimedOut : abi::kErrNoEnt;
+    }
+    if (!waiting) {
+        t->sleep_until = sqe.aux[0] != 0 ? time_after_ms(static_cast<uint32_t>(sqe.aux[0])) : 0;
+        t->sleep_op = sqe.opcode;
+    }
+    if (t->sleep_until != 0) note_task_deadline(*t, t->sleep_until);
+    t->wait_on(WaitOn::kDebug, t->pid);
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
+int32_t debug_info(Task& p, const abi::Sqe& sqe) {
+    abi::DebugInfo info{p.pid, p.parent_tid, p.caps, p.threads + 1u, p.code_lo, p.code_hi, {}};
+    for (size_t i = 0; i < sizeof(p.name); ++i) info.name[i] = p.name[i];
+    if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) return abi::kErrPerm;
+    uint64_t n = 0;
+    bool ok = true;
+    auto put = [&](const Task& th) {
+        const uint64_t i = n++;
+        if (!ok || i >= sqe.aux[1]) return;
+        const abi::DebugThread entry{th.id, th.state == TaskState::kBlocked ? 'B' : th.status_char(), {}};
+        ok = copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0] + i * sizeof(entry)), &entry, sizeof(entry));
+    };
+    put(p);
+    for_threads(p, put);
+    return ok ? static_cast<int32_t>(n) : abi::kErrPerm;
+}
+
+int32_t debug_regs(const Task& th, const abi::Sqe& sqe) {
+    hal::CtxReg r{};
+    uint32_t n = 0;
+    for (; g_hal->ctx_reg(&th.ctx, n, r); ++n) {
+        if (n >= sqe.len) continue;
+        abi::DebugReg out{{}, static_cast<uint32_t>(r.role), 0, r.value};
+        for (size_t i = 0; i + 1u < sizeof(out.name) && r.name[i] != '\0'; ++i) out.name[i] = r.name[i];
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr) + n * sizeof(out), &out, sizeof(out))) return abi::kErrPerm;
+    }
+    return static_cast<int32_t>(n);
+}
+
+int32_t debug_set_reg(Task& th, uint32_t idx, uint64_t value) {
+    const auto word = static_cast<hal::Word>(value);
+    hal::CtxReg r{};
+    if (word != value || !g_hal->ctx_reg(&th.ctx, idx, r)) return abi::kErrInval;
+    if (r.role == hal::RegRole::kPc && word - g_boot->user_vbase >= g_boot->user_vsize) return abi::kErrInval;
+    return g_hal->ctx_set_reg(&th.ctx, idx, word) ? abi::kErrOk : abi::kErrPerm;
+}
+
+// The thread behind t gets a head start: so all get their turn, also when each one runs into a breakpoint at once.
+void debug_resume_others(Task& p, const Task& t) {
+    Task* turn = nullptr;
+    bool behind = false, found = false;
+    auto resume = [&](Task& o) {
+        if (&o == &t) {
+            behind = true;
+            return;
+        }
+        debug_resume(o, false);
+        if (!o.runnable() || found || (turn && !behind)) return;
+        turn = &o;
+        found = behind;
+    };
+    resume(p);
+    for_threads(p, resume);
+    if (turn && turn->running_on_cpu == -1) g_woken.set(turn->slot);
+}
+
+int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const auto op = static_cast<abi::DebugOp>(sqe.op_flags);
+    if (op == abi::DebugOp::kWait) return debug_wait(t, sqe, should_resched);
+    Task* th = find_task_by_id(sqe.handle);
+    if (!th) return abi::kErrNoEnt;
+    Task& p = process_of(th);
+    if (op == abi::DebugOp::kAttach) return debug_attach(t, p);
+    if (p.debug == 0 || g_debug_targets[p.debug - 1u].debugger != t->pid) return abi::kErrPerm;
+    DebugTarget& d = g_debug_targets[p.debug - 1u];
+    switch (op) {
+        case abi::DebugOp::kDetach:
+            debug_drop(d);
+            return abi::kErrOk;
+        case abi::DebugOp::kStop:
+            d.stopping = true;
+            debug_stop(p);
+            return abi::kErrOk;
+        case abi::DebugOp::kCont:
+            if (debug_pending(p)) return abi::kErrBusy;
+            if ((sqe.len & abi::kDebugStep) != 0 && !g_hal->ctx_set_step) return abi::kErrNotImpl;
+            debug_resume(*th, (sqe.len & abi::kDebugStep) != 0);
+            if ((sqe.len & abi::kDebugAll) != 0) debug_resume_others(p, *th);
+            return abi::kErrOk;
+        case abi::DebugOp::kInfo:
+            return debug_info(p, sqe);
+        case abi::DebugOp::kRead:
+        case abi::DebugOp::kWrite:
+            return debug_copy(p, sqe, op == abi::DebugOp::kWrite);
+        case abi::DebugOp::kRegs:
+        case abi::DebugOp::kSetReg:
+            if ((th->stopped & kStopDebug) == 0 || th->running_on_cpu != -1) return abi::kErrBusy;
+            return op == abi::DebugOp::kRegs ? debug_regs(*th, sqe) : debug_set_reg(*th, sqe.len, sqe.offset);
+        default:
+            return abi::kErrNotImpl;
+    }
 }
 
 int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -8148,7 +8510,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.uid = parent->uid;
     t.gid = parent->gid;
     t.exit_code = 0;
-    __atomic_store_n(&t.stopped, false, __ATOMIC_RELEASE);
+    t.stopped = parent->stopped;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
@@ -8295,7 +8657,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.gid = parent->gid;
     child.fds.release();
     child.exit_code = 0;
-    child.stopped = false;
+    child.stopped = 0;
     child.blocked_svc_idx = -1;
     child.blocked_req_id = 0;
     child.blocked_wait_tid = -1;
@@ -8318,6 +8680,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.switches = 0;
     child.nice = caller->nice;
     child.time_slice = slice_for_nice(child.nice);
+    child.code_lo = parent->code_lo, child.code_hi = parent->code_hi;
     inherit_affinity(child, parent);
     child.running_on_cpu = -1;
     child.last_cpu = current_cpu();
@@ -8497,7 +8860,13 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         (void)child.fds.put(i, parent->fds[i]); // reserved above
         retain_pipe_fd(parent->fds[i]);
     }
+    // The debugger gets the child before it runs: its program text has the same changes.
+    if (parent->debug != 0 && !debug_add(g_debug_targets[parent->debug - 1u].debugger, child)) {
+        reap_task(child);
+        return abi::kErrNoMem;
+    }
     child.set_state(TaskState::kRunnable);
+    (void)debug_report(child, abi::kDebugFork, parent->pid, 0);
     *forked_child_out = &child;
     kick_idle_cpu_for(slot);
     return static_cast<int32_t>(child.id);
@@ -8609,6 +8978,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     if (&p == t) {
         g_hal->task_set_current(&p.ctx, p.aspace);
         if (g_hal->ctx_load) g_hal->ctx_load(&p.ctx);
+        (void)debug_report(p, abi::kDebugExec, 0, 0);
         return abi::kErrOk;
     }
     // The caller was another thread: the leader runs the program, the caller ends.
@@ -8618,6 +8988,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.ending = false;
     stop_thread(*t);
     p.set_state(TaskState::kRunnable);
+    (void)debug_report(p, abi::kDebugExec, 0, 0);
     kick_idle_cpu_for(p.slot);
     return abi::kErrOk;
 }
@@ -8886,6 +9257,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             process_of(t).sig_handlers[sig] = h;
             return abi::kErrOk;
         }
+        case abi::OpCode::kDebug:
+            return handle_debug(t, sqe, should_resched);
         case abi::OpCode::kFork:
         case abi::OpCode::kExec:
         case abi::OpCode::kSigReturn:
@@ -9516,7 +9889,9 @@ void expire_deadlines() {
         }
         if (g_tasks[i].state == TaskState::kBlocked &&
             over(g_tasks[i].blocked_deadline)) {
-            if (g_tasks[i].blocked_needs_reply) {
+            if (waits_for_debugged(g_tasks[i])) {
+                g_tasks[i].blocked_deadline = reply_deadline();
+            } else if (g_tasks[i].blocked_needs_reply) {
                 g_tasks[i].blocked_needs_reply = false;
                 g_tasks[i].blocked_deadline = 0;
                 g_tasks[i].blocked_req_id = 0;
@@ -9732,6 +10107,10 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
         if (caller->ending) {
             schedule_next();
             return resume_result(0);
+        }
+        if (caller->ctx.step) { // the call is the stepped instruction: the task stops once it is done or waits
+            set_step(*caller, false);
+            (void)debug_report(*caller, abi::kDebugStepped, 0, 0);
         }
         const bool in_signal = caller->in_signal;
         const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
@@ -9983,6 +10362,24 @@ struct FaultDetail {
 // Per CPU: a fault report is too large for the trap stack and outlives the lock release while logging.
 FaultDetail* g_fault_detail = nullptr;
 
+bool on_debug_trap(hal::DebugTrap kind) {
+    KernLockGuard guard;
+    Task* t = current_task();
+    if (!t) return false;
+    if (t->stopped && kind == hal::DebugTrap::kBreakpoint) { // stopped meanwhile: it comes back here later
+        schedule_next();
+        return true;
+    }
+    const bool step = kind == hal::DebugTrap::kStep;
+    if (step) {
+        if (!t->ctx.step) return false;
+        set_step(*t, false);
+    }
+    if (!debug_report(*t, step ? abi::kDebugStepped : abi::kDebugBreak, 0, 0) && !step && !t->ending) return false;
+    if (!t->runnable()) schedule_next();
+    return true;
+}
+
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     KernLockGuard guard;
     Task* t = current_task();
@@ -9997,6 +10394,10 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         return;
     }
     if (fault_was_raced(t, page_va)) return;
+    if (debug_report(*t, abi::kDebugFault, static_cast<uint32_t>(cause), fault_addr)) {
+        schedule_next();
+        return;
+    }
     {
         KlogBuf log;
         log.puts("[kern] user fault isolated! killing task #");
@@ -10328,6 +10729,7 @@ const hal::KernelCallbacks g_callbacks{
     .on_timer_tick = on_timer_tick,
     .on_syscall = on_syscall,
     .on_user_fault = on_user_fault,
+    .on_debug_trap = on_debug_trap,
     .on_ipi = on_ipi,
     .on_irq = on_irq,
     .alloc_pt_page = pmm_alloc_pt_page,
@@ -10398,7 +10800,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.uid = parent ? parent->uid : 0;
     t.gid = parent ? parent->gid : 0;
     t.exit_code = 0;
-    __atomic_store_n(&t.stopped, false, __ATOMIC_RELEASE);
+    t.stopped = 0;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;

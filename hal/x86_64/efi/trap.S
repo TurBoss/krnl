@@ -14,6 +14,8 @@
 .global hal_int80_entry
 .global hal_syscall_entry
 .global hal_exc_gp_entry
+.global hal_exc_db_entry
+.global hal_exc_bp_entry
 .global hal_exc_pf_entry
 .global hal_exc_err_entry
 .global hal_exc_default_entry
@@ -208,6 +210,16 @@ hal_syscall_entry:
     popq %rsp             /* user RSP */
     swapgs                /* restore user GS before returning to Ring 3 */
     sysretq
+
+hal_exc_db_entry:
+    pushq $0              /* dummy error code */
+    pushq $1              /* #DB */
+    jmp hal_trap_common
+
+hal_exc_bp_entry:
+    pushq $0              /* dummy error code */
+    pushq $3              /* #BP */
+    jmp hal_trap_common
 
 hal_exc_gp_entry:
     /* CPU pushed error code */

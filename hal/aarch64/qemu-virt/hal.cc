@@ -51,6 +51,7 @@ struct alignas(64) Cpu {
     hal::AspaceId loaded_aspace; // address space in TTBR0
     TrapFrame* task;
     hal::TaskContext* ctx;
+    bool stepping; // MDSCR_EL1.SS
     hal::arm::GicCpu gic;
     hal::CpuTopology topo;
     alignas(64) uint64_t suspend[24]; // registers over a power-down, see hal_psci_suspend
@@ -475,6 +476,14 @@ void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
 }
 
+void icache_sync(hal::PhysAddr pa, size_t len) {
+    uint64_t ctr = 0;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = 4u << (ctr >> 16 & 15u), end = phys_ptr(pa) + len;
+    for (uintptr_t a = phys_ptr(pa) & ~(line - 1u); a < end; a += line) asm volatile("dc cvau, %0" : : "r"(a) : "memory");
+    asm volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
+}
+
 void phys_zero(hal::PhysAddr pa, size_t len) {
     auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
     for (size_t i = 0; i < len; ++i) d[i] = 0;
@@ -657,6 +666,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
     ctx->tls = 0;
+    ctx->step = false;
     f->x[0] = arg0;
     f->sp_el0 = user_sp;
     f->elr_el1 = entry;
@@ -664,6 +674,8 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
 }
 
 // Saved user registers in report order for kernel fault logs.
+constexpr uint64_t kSpsrSs = 1ull << 21;
+
 constexpr hal::RegDesc kCtxRegs[] = {
     {"pc", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, elr_el1)), 8, hal::RegRole::kPc},
     {"sp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, sp_el0)), 8, hal::RegRole::kSp},
@@ -698,10 +710,19 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"x26", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[26])), 8, hal::RegRole::kGp},
     {"x27", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[27])), 8, hal::RegRole::kGp},
     {"x28", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[28])), 8, hal::RegRole::kGp},
-    {"spsr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, spsr_el1)), 8, hal::RegRole::kStatus},
+    {"spsr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, spsr_el1)), 8, hal::RegRole::kStatus, 0xF0000000},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
+}
+
+void ctx_set_step(hal::TaskContext* ctx, bool on) {
+    auto* f = reinterpret_cast<TrapFrame*>(ctx);
+    f->spsr_el1 = on ? f->spsr_el1 | kSpsrSs : f->spsr_el1 & ~kSpsrSs;
+    ctx->step = on;
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -753,8 +774,17 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     aspace_switch(aspace);
 }
 
+// Before user mode: the CPU steps only tasks that ask for it.
+void update_step(Cpu& me) {
+    const bool step = me.ctx && me.ctx->step;
+    if (step == me.stepping) return;
+    me.stepping = step;
+    asm volatile("msr oslar_el1, xzr; msr mdscr_el1, %0; isb" : : "r"(static_cast<uint64_t>(step)) : "memory");
+}
+
 [[noreturn]] void task_run_current() {
     Cpu& me = this_cpu();
+    update_step(me);
     aspace_switch(me.aspace);
     // This CPU's first task may be resuming after migration. Use the same
     // stack frame as an exception return, keeping SP_EL1 on the kernel stack.
@@ -843,7 +873,7 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
 
 } // namespace
 
-extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
+static void handle_trap(TrapFrame* frame, uint64_t kind) {
     Cpu& me = this_cpu();
     const bool from_user = (kind == 0 || kind == 1) && ((frame->spsr_el1 & 0xFu) == 0);
     if (from_user && me.task) *me.task = *frame;
@@ -887,6 +917,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
 
     if (!from_user || kind != 0) halt();
 
+    if ((ec == 0x3Cu || ec == 0x32u) && g_callbacks && caller) { // BRK, software step
+        if (g_callbacks->on_debug_trap(ec == 0x32u ? hal::DebugTrap::kStep : hal::DebugTrap::kBreakpoint)) {
+            *frame = *me.task;
+            return;
+        }
+    }
+
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(esr, frame->elr_el1, far);
         if (me.task) {
@@ -895,6 +932,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
         }
     }
     halt();
+}
+
+extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
+    handle_trap(frame, kind);
+    update_step(this_cpu());
 }
 
 extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
@@ -913,7 +955,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
 
-    asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
+    asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
     if (!g_gic.init_cpu(cpu->gic, kLocalIrqs)) halt(); // stays offline
     cpu->entry(cpu->id);
     cpu_idle();
@@ -934,7 +976,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
     g_gic.init_distributor(g_cpu[0].gic);
 
-    asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
+    asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -953,6 +995,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .icache_sync = icache_sync,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
@@ -963,6 +1006,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
+        .ctx_set_step = ctx_set_step,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

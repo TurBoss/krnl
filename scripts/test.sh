@@ -115,6 +115,7 @@ test_arch() {
         '\[sh\] many_tasks OK' \
         '\[sh\] many_files OK' \
         '\[sh\] pthreads OK' \
+        '\[sh\] debug OK' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \
