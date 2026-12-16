@@ -301,6 +301,14 @@ constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
 constexpr uint32_t  kEventIdxEop                = 5u;
 constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB writes its 64-bit sample count
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
+// Stream output (legacy, GFX6-8): VGT counts what fits, the VS stores
+constexpr uint32_t  kEventSoVgtStreamoutFlush   = 31u;
+constexpr uint32_t  kEventSampleStreamoutStats  = 32u; // EVENT_INDEX 3: stream 0 {storage needed, written}
+constexpr uint32_t  kPm4StrmoutBufferUpdate     = 0x34u;
+constexpr uint32_t  kCfgCpStrmoutCntlSi         = 0x084FCu; // SI config register, CIK / VI 0x300FC uconfig
+constexpr uint32_t  kUcCpStrmoutCntl            = 0x300FCu;
+constexpr uint32_t  kCtxVgtStrmoutBufferSize0   = 0x28AD0u; // then VTX_STRIDE_0, 16 bytes per buffer
+constexpr uint32_t  kCtxVgtStrmoutConfig        = 0x28B94u; // then VGT_STRMOUT_BUFFER_CONFIG
 constexpr uint32_t  kPm4WriteData               = 0x37u;
 constexpr uint32_t  kPm4DispatchDirect          = 0x15u;
 constexpr uint32_t  kPm4DispatchIndirect        = 0x16u;
@@ -580,7 +588,9 @@ constexpr uint32_t  kWbIhWptrIdx                = 32u;
 struct GcnPipeShader;
 // VS vertex table: 16 V#s, then per location the instance divisor {enabled, m, s1, s2} (gcn_vtx_divisor)
 constexpr uint32_t  kGcnVtxDivOff               = 16u * 16u;
-constexpr uint32_t  kGcnVtxTabBytes             = 2u * 16u * 16u;
+constexpr uint32_t  kGcnVtxSoOff                = 2u * 16u * 16u; // stream output buffer V#s
+constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxSoOff + abi::kPipeMaxStreamBuffers * 16u;
+constexpr uint32_t  kGcnVsUserSgprs             = 7u; // s[0:1] vtab, s[2:3] constants, s[4:5] textures, s6 base instance
 // n / d = (t + ((n - t) >> s1)) >> s2, t = mulhi(m, n), for every 32-bit n and d >= 1
 inline void gcn_vtx_divisor(uint32_t d, uint32_t out[4]) {
     uint32_t l = 0u;
@@ -721,6 +731,12 @@ struct GcnDev {
     gpu::Vec<uint64_t>  qpages; // VRAM pages of the slots
     gpu::Vec<GcnQSlot>  qorphans;
     uint32_t     qseq = 0u;
+    // Stream output write positions: a query slot per buffer range holds BUFFER_FILLED_SIZE for appending draws
+    struct SoPos {
+        uint64_t start, end;
+        GcnQSlot slot;
+    };
+    gpu::Vec<SoPos> so_pos;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
@@ -1025,6 +1041,7 @@ struct GcnCgOpts {
     uint8_t raster = 0u;     // FS: kGcnFs* raster state the code implements
     uint8_t clamp_mask = 0u; // FS: colour targets whose outputs clamp to [0, 1] (float and normalized ones)
     bool    dual_src = false; // FS: the second colour (Sem::kColor1) exports to MRT1 in target 1's format
+    const gpu::pipe::StreamOut* so = nullptr; // VS: buffers and captured outputs of stream output
 };
 constexpr uint8_t kGcnFsTwoSide = 1u << 0; // colour inputs take the back colours on back faces
 // polygon stipple on front / back faces: pixels whose bit is 0 in the stipple rows are not written
@@ -1087,6 +1104,8 @@ struct GcnPipeShader {
     uint8_t  rt_count = 1u;
     uint8_t  raster = 0u, clamp_mask = 0u; // FS: GcnCgOpts::raster and clamp_mask compiled for
     bool     dual_src = false, writes_color1 = false; // FS: GcnCgOpts::dual_src, a Sem::kColor1 output
+    uint8_t  so_nbuf = 0u;            // VS: stream output buffers (SO_EN, SO_BASE0..n-1_EN)
+    struct GcnSoKey* so = nullptr;    // VS: the stream output compiled for, owned
     struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs
@@ -1109,6 +1128,11 @@ struct GcnPipeShader {
 };
 
 // Fragment shader variants for other SPI_SHADER_COL_FORMAT / broadcast counts (radeonsi's colour format key)
+// Stream output a VS variant was compiled for
+struct GcnSoKey {
+    gpu::Vec<gpu::pipe::StreamDecl> decl;
+    uint32_t nbuf = 0u, stride[abi::kPipeMaxStreamBuffers] = {};
+};
 struct GcnPsVariants {
     gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module
     gpu::Vec<GcnPipeShader*> list;

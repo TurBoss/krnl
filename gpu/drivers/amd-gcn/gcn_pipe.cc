@@ -32,6 +32,9 @@ bool no(const GcnDev* d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal
 GcnPipeShader* gcn_sh(P::Shader* s) { return reinterpret_cast<GcnPipeShader*>(s); }
 
 void pipe_shader_destroy_hook(FbDev* self, P::Shader* s);
+bool so_position(GcnDev* d, uint64_t start, uint64_t end, bool append, uint64_t& off);
+bool so_appendable(const GcnDev* d, uint64_t start);
+void so_forget(GcnDev* d, uint64_t start, uint64_t end);
 
 // --- gpu::pipe shader code: the 64 KiB tail pool, then video memory from gpu-srv, least recently drawn evicted ---
 uintptr_t vram_cpu(const GcnDev* d, uint64_t off) { return d->shader_va - d->shader_vram_off + off; }
@@ -495,7 +498,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
                  abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatCompute |
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
-                 abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc;
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
     c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
@@ -516,6 +519,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_texel_buffer = kGcnMaxTexelBuffer;
     c.max_gather_comps = 4u; // TG4 with offsets on every target and format, LODQ
     c.max_aniso = 16u; // MAX_ANISO_RATIO 16:1
+    c.max_xfb_components = 64u; // the stores of the VS (radeonsi: 4 vec4 x 16 per buffer)
     c.max_point_size = f32_bits(kGcnMaxPointSize);
     c.max_line_width = f32_bits(kGcnMaxPointSize);
 }
@@ -549,7 +553,18 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
         for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
             if (sh->mrt_mask >> i & 1u) sh->col_fmt |= (opts.exp_f32 ? kGcnSpi32Abgr : kGcnSpiFp16Abgr) << (i * 4u);
     }
-    if (opts.col_fmt == kGcnColFmtAuto && ir.stage == S::Stage::kFragment &&
+    if (opts.so && opts.so->nbuf) { // the stream output a VS variant writes
+        sh->so = gpu::make<GcnSoKey>();
+        if (!sh->so || !sh->so->decl.resize(opts.so->ndecl)) {
+            pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
+            return no(d, "out of memory"), nullptr;
+        }
+        for (uint32_t i = 0; i < opts.so->ndecl; ++i) sh->so->decl[i] = opts.so->decl[i];
+        sh->so->nbuf = opts.so->nbuf;
+        for (uint32_t b = 0; b < opts.so->nbuf; ++b) sh->so->stride[b] = opts.so->buf[b].stride;
+    }
+    const bool base = opts.col_fmt == kGcnColFmtAuto && !opts.so;
+    if (base && (ir.stage == S::Stage::kFragment || ir.stage == S::Stage::kVertex) &&
         (!(sh->variants = gpu::make<GcnPsVariants>()) || !S::serialize(ir, sh->variants->wire))) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
         return no(d, "out of memory"), nullptr;
@@ -564,6 +579,38 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
 // The fragment shader compiled for the export formats of the bound targets and the broadcast of colour 0 to
 // them (radeonsi's spi_shader_col_format key): fs itself or a variant compiled on first use
 bool tri_prim(abi::PipePrim p);
+
+// The vertex shader writing the bound stream output (radeonsi's legacy streamout in the VS): vs itself without
+// stream output, else a variant compiled on first use for these captured outputs and strides
+bool so_same(const GcnSoKey* k, const P::StreamOut& so) {
+    if (!k || k->nbuf != so.nbuf || k->decl.size() != so.ndecl) return false;
+    for (uint32_t b = 0; b < so.nbuf; ++b)
+        if (k->stride[b] != so.buf[b].stride) return false;
+    for (uint32_t i = 0; i < so.ndecl; ++i) {
+        const P::StreamDecl &a = k->decl[i], &b = so.decl[i];
+        if (a.sem != b.sem || a.index != b.index || a.first != b.first || a.count != b.count || a.buffer != b.buffer ||
+            a.offset != b.offset)
+            return false;
+    }
+    return true;
+}
+GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st) {
+    if (!st.so.nbuf) return vs;
+    if (!vs->variants) return no(d, "stream output variant"), nullptr;
+    for (GcnPipeShader* v : vs->variants->list)
+        if (so_same(v->so, st.so)) return v;
+    S::Module m;
+    if (!S::deserialize(vs->variants->wire.data(), vs->variants->wire.size(), m)) return no(d, "stream output variant"), nullptr;
+    GcnCgOpts o;
+    o.so = &st.so;
+    GcnPipeShader* v = shader_upload(d, m, o);
+    if (!v) return no(d, "stream output variant"), nullptr;
+    if (!vs->variants->list.push(v)) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
+        return no(d, "out of memory"), nullptr;
+    }
+    return v;
+}
 
 // Blend state as the CB takes it: MIN and MAX ignore their factors, so second-colour factors there become ONE
 bool min_max(abi::PipeBlendEq e) { return e == abi::PipeBlendEq::kMin || e == abi::PipeBlendEq::kMax; }
@@ -650,6 +697,7 @@ void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
         for (GcnPipeShader* v : sh->variants->list) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(v));
         gpu::destroy(sh->variants);
     }
+    if (sh->so) gpu::destroy(sh->so);
     usr::free(sh->code);
     gpu::destroy(sh);
 }
@@ -845,7 +893,20 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     if (dr.indexed && (st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)) return no(d, "index size", st.ib.index_bytes);
     if (st.ncolor > kPipeMaxTargets) return no(d, "colour targets", st.ncolor);
 
-    const GcnPipeShader* vs = gcn_sh(st.vs);
+    if (st.so.nbuf) { // VGT writes points, lines and triangles; strips decompose, the others are not captured
+        if (dr.prim == abi::PipePrim::kLineLoop || dr.prim >= abi::PipePrim::kQuads)
+            return no(d, "stream output primitive", pipe_ev(dr.prim));
+        for (uint32_t b = 0u; b < st.so.nbuf; ++b) {
+            const P::StreamBuffer& sb = st.so.buf[b];
+            if ((sb.mem.vram & 3u) || (sb.stride & 3u) || sb.mem.size >= 0x80000000u) return no(d, "stream output buffer", b);
+            if (st.so.append && !so_appendable(d, sb.mem.vram)) return no(d, "stream output appended to nothing");
+            for (uint32_t k = 0u; k < b; ++k) // one position slot each
+                if (st.so.buf[k].mem.vram < sb.mem.vram + sb.mem.size && sb.mem.vram < st.so.buf[k].mem.vram + st.so.buf[k].mem.size)
+                    return no(d, "stream output buffers overlapping", b);
+        }
+    }
+    const GcnPipeShader* vs = vs_for_stream(d, gcn_sh(st.vs), st);
+    if (!vs) return false;
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         const P::Surface cs = col_linear(st.color[i]);
         if (cs.valid() && (!map_cb_fmt(cs.fmt).valid || map_cb_fmt(cs.fmt).internal))
@@ -1096,6 +1157,54 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
     return ttab_mc;
 }
 
+// Stream output around a draw (radeonsi si_emit_streamout_begin / _end for GFX6-8): the VGT's offsets start at
+// each range or, appending, after the last vertex written there, and are stored after the draw
+constexpr uint32_t kSoDwords = 2u * 12u + 2u * 4u + abi::kPipeMaxStreamBuffers * 19u; // 2 flushes, configs, buffers
+template <typename Emit>
+void so_flush(GcnDev* d, Emit&& emit) {
+    if (d->gen == GcnGen::kSi) pm4_set_config_reg(emit, kCfgCpStrmoutCntlSi, 0u);
+    else pm4_set_uconfig_reg(emit, kUcCpStrmoutCntl, 0u);
+    emit(pm4_type3(kPm4EventWrite, 1u));
+    emit(kEventSoVgtStreamoutFlush);
+    pm4_wait_reg_mem(emit, 3u /*EQUAL, register*/, (d->gen == GcnGen::kSi ? kCfgCpStrmoutCntlSi : kUcCpStrmoutCntl) >> 2,
+                     0u, 1u, 1u, 4u); // OFFSET_UPDATE_DONE
+}
+template <typename Emit>
+void so_begin(GcnDev* d, const P::State& st, const uint64_t* pos, Emit&& emit) {
+    so_flush(d, emit);
+    const uint32_t cfg[2] = {1u, (1u << st.so.nbuf) - 1u}; // STREAMOUT_0_EN, STREAM_0_BUFFER_EN
+    pm4_set_context_reg_seq(emit, kCtxVgtStrmoutConfig, cfg, 2u);
+    for (uint32_t b = 0u; b < st.so.nbuf; ++b) {
+        const P::StreamBuffer& sb = st.so.buf[b];
+        const uint32_t sz[2] = {static_cast<uint32_t>(sb.mem.size >> 2), sb.stride >> 2}; // dwords
+        pm4_set_context_reg_seq(emit, kCtxVgtStrmoutBufferSize0 + b * 16u, sz, 2u);
+        const uint64_t mc = d->vram_mc_base + pos[b];
+        emit(pm4_type3(kPm4StrmoutBufferUpdate, 5u));
+        if (st.so.append) {
+            emit(b << 8 | 1u << 7 | 2u << 1); // SELECT_BUFFER, DATA_TYPE bytes, OFFSET_FROM_MEM
+            emit(0u), emit(0u);
+            emit(static_cast<uint32_t>(mc)), emit(static_cast<uint32_t>(mc >> 32));
+        } else {
+            emit(b << 8 | 1u << 7); // OFFSET_FROM_PACKET: the start
+            emit(0u), emit(0u), emit(0u), emit(0u);
+        }
+    }
+}
+template <typename Emit>
+void so_end(GcnDev* d, const P::State& st, const uint64_t* pos, Emit&& emit) {
+    so_flush(d, emit);
+    for (uint32_t b = 0u; b < st.so.nbuf; ++b) {
+        const uint64_t mc = d->vram_mc_base + pos[b];
+        emit(pm4_type3(kPm4StrmoutBufferUpdate, 5u));
+        emit(b << 8 | 1u << 7 | 3u << 1 | 1u); // OFFSET_NONE, STORE_BUFFER_FILLED_SIZE
+        emit(static_cast<uint32_t>(mc)), emit(static_cast<uint32_t>(mc >> 32));
+        emit(0u), emit(0u);
+        pm4_set_context_reg(emit, kCtxVgtStrmoutBufferSize0 + b * 16u, 0u);
+    }
+    const uint32_t cfg[2] = {0u, 0u};
+    pm4_set_context_reg_seq(emit, kCtxVgtStrmoutConfig, cfg, 2u);
+}
+
 bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
@@ -1104,7 +1213,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
 
-    GcnPipeShader* vs = gcn_sh(st.vs);
+    GcnPipeShader* vs = vs_for_stream(d, gcn_sh(st.vs), st);
+    if (!vs) return false;
     const ColorViews views(st);
     GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
@@ -1178,6 +1288,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const uint8_t swz[4] = {4u, 5u, 6u, 7u};
         write_vsharp(vtab + loc * 4u, cmc, 0u, 16u, kGcnBufFmt32_32_32_32, kGcnBufNumFloat, swz);
     }
+    for (uint32_t b = 0u; b < st.so.nbuf; ++b) { // raw V#s of the stream buffers, stores bounded by their size
+        const uint8_t swz[4] = {4u, 5u, 6u, 7u};
+        const P::StreamBuffer& sb = st.so.buf[b];
+        write_vsharp(vtab + kGcnVtxSoOff / 4u + b * 4u, d->vram_mc_base + sb.mem.vram, 0u,
+                     static_cast<uint32_t>(sb.mem.size), kGcnBufFmt32, kGcnBufNumFloat, swz);
+    }
 
     // 2. and 3. Constant buffer and texture tables of both stages
     const uint64_t vs_cb_mc = build_cbuf_table(d, st, 0u, vs->cbuf_mask);
@@ -1185,7 +1301,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const uint64_t vs_tex_mc = build_tex_table(d, st, 0u, vs->tex_mask, vs->uses_scratch);
     const uint64_t fs_tex_mc = build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch, fs->raster & kGcnFsStipple);
 
-    if (!gcn_ring_wait_space(d, 384u)) return false;
+    uint64_t so_pos[abi::kPipeMaxStreamBuffers] = {};
+    for (uint32_t b = 0u; b < st.so.nbuf; ++b)
+        if (!so_position(d, st.so.buf[b].mem.vram, st.so.buf[b].mem.vram + st.so.buf[b].mem.size, st.so.append, so_pos[b]))
+            return false;
+    if (!gcn_ring_wait_space(d, 384u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u))) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
     gcn_hdp_flush(d);
@@ -1360,7 +1480,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxPaScVportZmax0, f32_bits(zmax));
     pm4_set_context_reg(emit, kCtxPaClVteCntl, 0x0000043Fu); // enable X/Y/Z viewport scale+offset, divide by W, VTX_W0_FMT=1 (1/W)
     uint32_t clip_cntl = (half_z ? (1u << 19) : 0u) |
-                         (depth_clamp ? ((1u << 26) | (1u << 27)) : 0u);
+                         (depth_clamp ? ((1u << 26) | (1u << 27)) : 0u) |
+                         ((st.rs.flags & abi::kPipeRsDiscard) ? (1u << 22) : 0u); // DX_RASTERIZATION_KILL
     pm4_set_context_reg(emit, kCtxPaClClipCntl, clip_cntl);
 
     uint32_t su_sc = 0u;
@@ -1487,8 +1608,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_mc >> 32),
         (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) | (1u << 21) /*DX10_CLAMP*/ |
             (vs->uses_instance_id ? (3u << 26) : 0u),
-        (7u << 1) | (vs->uses_scratch ? 1u : 0u), // USER_SGPR = 7 (s[0:1]=vtab, s[2:3]=vs_cb, s[4:5]=vs_tex,
-                                                   // s[6]=base_instance), SCRATCH_EN: wave offset in s7
+        // USER_SGPR (vtab, vs_cb, vs_tex, base_instance), SCRATCH_EN, SO_BASEn_EN and SO_EN: streamout config,
+        // write index and buffer offsets follow the user SGPRs, then the scratch wave offset
+        (kGcnVsUserSgprs << 1) | (vs->uses_scratch ? 1u : 0u) |
+            (vs->so_nbuf ? ((1u << vs->so_nbuf) - 1u) << 8 | 1u << 12 : 0u),
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoVs, vs_pgm, 4u);
     const uint32_t vs_ud[7] = {
@@ -1525,6 +1648,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     };
     pm4_set_sh_reg_seq(emit, kShSpiUserDataPs0, ps_ud, 6u);
 
+    if (st.so.nbuf) so_begin(d, st, so_pos, emit);
+    else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 1u); // primitives generated, no buffers
+
     // 9. Issue Draw (Indexed or Non-Indexed)
     bool prim_ok = false;
     const uint32_t prim_type = map_prim(dr.prim, &prim_ok);
@@ -1557,6 +1683,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         emit(dr.count);
         emit(0x2u); // DI_SRC_SEL_AUTO_INDEX
     }
+
+    if (st.so.nbuf) so_end(d, st, so_pos, emit);
+    else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 0u);
 
     // Defer CB+DB flush across back-to-back draws to the same render target, but kick the CP
     // ring every ~2048 dwords so the GPU overlaps execution with CPU command generation.
@@ -2193,6 +2322,7 @@ namespace {
 
 void hw_vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) {
     GcnDev* d = gcn_dev(self);
+    so_forget(d, vram_off, uint64_t{vram_off} + bytes);
     for (size_t i = 0u; i < d->zs_seen.size();) {
         if (d->zs_seen[i].vram >= vram_off && d->zs_seen[i].vram < uint64_t{vram_off} + bytes) {
             d->zs_seen[i] = d->zs_seen.back();
@@ -2642,11 +2772,14 @@ constexpr uint32_t kQueryFence = kQueryRbs * 16u;
 constexpr uint32_t kQuerySlot = 512u;
 constexpr uint32_t kQueryPage = 4096u;
 
+// Primitive queries (radeonsi): SAMPLE_STREAMOUTSTATS writes {storage needed, written} of stream 0, 64 bits
+// each with bit 63 set, at the start of the slot and 16 bytes further; generated needs STREAMOUT_0_EN in draws
 struct GcnQuery {
     gpu::Vec<GcnQSlot> pend; // ended intervals whose writes are outstanding
     GcnQSlot open{};
     bool active = false;
     bool fence = false;
+    int8_t prims = -1; // dword of the count in a SAMPLE_STREAMOUTSTATS record: 0 generated, 2 written
     uint64_t total = 0;
 };
 GcnQuery* gq(P::Query* q) { return reinterpret_cast<GcnQuery*>(q); }
@@ -2692,11 +2825,69 @@ bool query_pages_release(GcnDev* d) {
     return true;
 }
 
+bool emit_fence(GcnDev* d, const GcnQSlot& s);
+
+// The slot keeping the write position of a stream buffer range: the range's own when appending, else one
+// replacing those of overlapping ranges, which the draw starts over; the others return after an EOP fence
+bool so_position(GcnDev* d, uint64_t start, uint64_t end, bool append, uint64_t& off) {
+    int64_t keep = -1;
+    for (size_t i = 0; i < d->so_pos.size();) {
+        GcnDev::SoPos& p = d->so_pos[i];
+        if (append && p.start == start) return off = p.slot.off, true;
+        if (append || !(p.start < end && start < p.end)) {
+            ++i;
+            continue;
+        }
+        if (keep < 0) {
+            p.start = start, p.end = end, keep = static_cast<int64_t>(i++);
+            continue;
+        }
+        if (!d->qorphans.reserve(d->qorphans.size() + 1u) || !emit_fence(d, p.slot)) return no(d, "stream output position");
+        (void)d->qorphans.push(p.slot);
+        p = d->so_pos.back(), d->so_pos.pop();
+    }
+    if (keep >= 0) return off = d->so_pos[static_cast<size_t>(keep)].slot.off, true;
+    if (append) return no(d, "stream output appended to nothing");
+    GcnDev::SoPos p{start, end, {}};
+    if (!d->so_pos.reserve(d->so_pos.size() + 1u) || !slot_alloc(d, p.slot)) return no(d, "stream output position");
+    (void)d->so_pos.push(p);
+    off = p.slot.off;
+    return true;
+}
+bool so_appendable(const GcnDev* d, uint64_t start) {
+    for (const GcnDev::SoPos& p : d->so_pos)
+        if (p.start == start) return true;
+    return false;
+}
+// Positions in freed memory: the slots return once the GPU is done with them
+void so_forget(GcnDev* d, uint64_t start, uint64_t end) {
+    bool idle = false;
+    for (size_t i = 0; i < d->so_pos.size();) {
+        if (!(d->so_pos[i].start < end && start < d->so_pos[i].end)) {
+            ++i;
+            continue;
+        }
+        if (!idle && d->ring_ready) gcn_wait_idle(&d->base), idle = true;
+        (void)d->qfree.push(d->so_pos[i].slot.off); // reserved with the page
+        d->so_pos[i] = d->so_pos.back();
+        d->so_pos.pop();
+    }
+}
+
 bool emit_zpass(GcnDev* d, uint64_t off) {
     if (!gcn_ring_wait_space(d, 4u)) return false;
     const uint64_t mc = d->vram_mc_base + off;
     gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
     gcn_ring_emit(d, kEventZpassDone | 1u << 8);
+    gcn_ring_emit(d, static_cast<uint32_t>(mc));
+    gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
+    return true;
+}
+bool emit_streamstats(GcnDev* d, uint64_t off) {
+    if (!gcn_ring_wait_space(d, 4u)) return false;
+    const uint64_t mc = d->vram_mc_base + off;
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
+    gcn_ring_emit(d, kEventSampleStreamoutStats | 3u << 8);
     gcn_ring_emit(d, static_cast<uint32_t>(mc));
     gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
     return true;
@@ -2709,10 +2900,11 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s) {
 }
 
 P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type) {
-    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kFence)
+    using T = abi::PipeQueryType;
+    if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten)
         return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
     GcnQuery* q = gpu::make<GcnQuery>();
-    if (q) q->fence = type == abi::PipeQueryType::kFence;
+    if (q) q->fence = type == T::kFence, q->prims = type == T::kPrimsGenerated ? 0 : type == T::kPrimsWritten ? 2 : -1;
     return reinterpret_cast<P::Query*>(q);
 }
 
@@ -2733,7 +2925,8 @@ bool query_begin_hook(FbDev* self, P::Query* hq) {
     if (q->active || !q->pend.reserve(q->pend.size() + 1u)) return no(d, "query open");
     if (q->fence) return q->active = true;
     if (!slot_alloc(d, q->open)) return no(d, "query memory");
-    if (!emit_zpass(d, q->open.off)) return (void)d->qfree.push(q->open.off), no(d, "no command ring");
+    if (!(q->prims < 0 ? emit_zpass(d, q->open.off) : emit_streamstats(d, q->open.off)))
+        return (void)d->qfree.push(q->open.off), no(d, "no command ring");
     gcn_ring_commit(d);
     return q->active = true;
 }
@@ -2743,7 +2936,8 @@ bool query_end_hook(FbDev* self, P::Query* hq) {
     GcnQuery* q = gq(hq);
     if (!q->active || !d->ring_ready) return false;
     if (q->fence && !slot_alloc(d, q->open)) return no(d, "query memory");
-    if ((!q->fence && !emit_zpass(d, q->open.off + 8u)) || !emit_fence(d, q->open)) return no(d, "no command ring");
+    const bool sample = q->fence || (q->prims < 0 ? emit_zpass(d, q->open.off + 8u) : emit_streamstats(d, q->open.off + 16u));
+    if (!sample || !emit_fence(d, q->open)) return no(d, "no command ring");
     gcn_ring_commit(d);
     q->active = false;
     (void)q->pend.push(q->open); // reserved at begin
@@ -2762,9 +2956,13 @@ bool query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
                 continue;
             }
             volatile uint32_t* p = qmem(d, s.off);
-            for (uint32_t rb = 0; !q->fence && rb < kQueryRbs; ++rb) {
-                auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
+            auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
+            for (uint32_t rb = 0; !q->fence && q->prims < 0 && rb < kQueryRbs; ++rb) {
                 const uint64_t b = u64(rb * 4u), e = u64(rb * 4u + 2u);
+                if ((b >> 63) && (e >> 63)) q->total += e - b;
+            }
+            if (q->prims >= 0) {
+                const uint64_t b = u64(static_cast<uint32_t>(q->prims)), e = u64(static_cast<uint32_t>(q->prims) + 4u);
                 if ((b >> 63) && (e >> 63)) q->total += e - b;
             }
             (void)d->qfree.push(s.off);

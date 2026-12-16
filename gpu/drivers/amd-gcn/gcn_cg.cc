@@ -102,6 +102,7 @@ enum class VOp : uint8_t {
     kCmpLtI, kCmpEqI, kCmpLeI, kCmpGtI, kCmpNeI, kCmpGeI,
     kCmpLtU, kCmpEqU, kCmpLeU, kCmpGtU, kCmpNeU, kCmpGeU,
     kMadF, kMulLoU, kMulHiU, kBfeU, kCubeid, kCubesc, kCubetc, kCubema,
+    kMbcntLo, kMbcntHi,
 };
 constexpr VDesc kVOps[] = {
     {0x01, 0x01, kV1, 0}, {0x05, 0x05, kV1, 0}, {0x06, 0x06, kV1, 0}, {0x07, 0x07, kV1, 0}, {0x08, 0x08, kV1, 0},
@@ -123,6 +124,7 @@ constexpr VDesc kVOps[] = {
     {0xC5, 0xCD, kVC, kComm}, {0xC6, 0xCE, kVC, 0},
     {0x141, 0x1C1, kV3, 0}, {0x169, 0x285, kV3, 0}, {0x16A, 0x286, kV3, 0}, {0x148, 0x1C8, kV3, 0},
     {0x144, 0x1C4, kV3, 0}, {0x145, 0x1C5, kV3, 0}, {0x146, 0x1C6, kV3, 0}, {0x147, 0x1C7, kV3, 0},
+    {0x23, 0x28C, kV2, kViV3}, {0x24, 0x28D, kV2, kViV3},
 };
 const VDesc& vdesc(VOp op) { return kVOps[static_cast<uint8_t>(op)]; }
 
@@ -150,7 +152,7 @@ struct SOp {
     uint8_t si, vi;
 };
 constexpr SOp kSMovB32{3, 0}, kSMovB64{4, 1}, kSWqmB64{10, 7}, kSGetpc{0x1F, 0x1C}, kSSetpc{0x20, 0x1D};
-constexpr SOp kSAddU32{0, 0}, kSAddcU32{4, 4}, kSMulI32{0x26, 0x24};
+constexpr SOp kSAddU32{0, 0}, kSAddcU32{4, 4}, kSMulI32{0x26, 0x24}, kSLshlB32{0x1E, 0x1C};
 constexpr SOp kSAndB64{15, 13}, kSOrB64{17, 15}, kSXorB64{19, 17}, kSAndn2B64{21, 19};
 // SOPP
 constexpr uint16_t kPEnd = 1, kPBranch = 2, kPExecz = 8, kPExecnz = 9, kPBarrier = 10, kPWait = 12;
@@ -193,6 +195,7 @@ enum class Mk : uint8_t { kValu, kSop1, kSop2, kSopp, kSmrd, kMubuf, kMimg, kExp
 enum : uint16_t {
     kFClamp = 1, kFDefReads = 2, kFEarly = 4, kFIdxen = 8, kFOffen = 16, kFDa = 32, kFUnorm = 64, kFDone = 128,
     kFVm = 256, kFCompr = 512, kFStore = 1024, kFAtom = 2048, // kFAtom: MUBUF atomic returning the old value (GLC)
+    kFGlc = 4096, // MUBUF store through L2 (stream output, as radeonsi's non-temporal stores)
 };
 inline uint16_t mimg_fl(const TexGeom& g) { return static_cast<uint16_t>((g.da() ? kFDa : 0) | (g.rect ? kFUnorm : 0)); }
 struct MInst {
@@ -2683,7 +2686,7 @@ struct Enc {
                 bool hl = false;
                 const uint32_t soff = m.s[3].k == Opd::kNo ? kInl0 : src(m.s[3], &lit, &hl);
                 if (hl || m.a >= 4096u) return false;
-                words.push(0xE0000000u | (static_cast<uint32_t>(m.op) << 18) | ((m.fl & kFAtom) ? 1u << 14 : 0u) |
+                words.push(0xE0000000u | (static_cast<uint32_t>(m.op) << 18) | ((m.fl & (kFAtom | kFGlc)) ? 1u << 14 : 0u) |
                            ((m.fl & kFIdxen) ? 1u << 13 : 0u) | ((m.fl & kFOffen) ? 1u << 12 : 0u) | m.a);
                 words.push(vaddr | (vdata << 8) | ((reg(m.s[2]) >> 2) << 16) | (soff << 24));
                 return true;
@@ -2950,7 +2953,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     // CS: kGcnCsUserSgprs), then the scratch wave offset (SPI system SGPR after the user SGPRs and CS TGIDs)
     const uint32_t v_inputs = g.vs ? 1u : 2u;
     uint32_t hw_vgprs = v_inputs;
-    const uint32_t hw_sgprs = g.cs ? kGcnCsSgprs : 8u;
+    // VS stream output: the system SGPRs streamout config, write index and a buffer offset each follow the user ones
+    const gpu::pipe::StreamOut* so = g.vs && opts.so && opts.so->nbuf ? opts.so : nullptr;
+    const uint32_t hw_sgprs = g.cs ? kGcnCsSgprs : so ? kGcnVsUserSgprs + 2u + so->nbuf + 1u : 8u;
     g.r_cb = g.fixed(Rc::kS, 2, 2);
     g.r_tab = g.fixed(Rc::kS, g.vs ? 4u : 0u, 2);
     g.r_wave_off = g.fixed(Rc::kS, hw_sgprs - 1u);
@@ -3147,6 +3152,41 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         int32_t pos_idx = -1, psize_idx = -1, clip_idx[2] = {-1, -1};
         uint32_t params = 0;
         auto outv = [&](uint32_t o, uint8_t c) { return R(g.io_reg(g.out_vr, o, c)); };
+        // Stream output (radeonsi's legacy streamout): lanes below the VGT's vertex count store their captured
+        // components at (write index + lane) * stride + buffer offset * 4
+        if (so) {
+            out_meta.so_nbuf = static_cast<uint8_t>(so->nbuf);
+            const Opd lane = g.tv(), lo = g.tv(), cnt = g.tv(), idx = g.tv();
+            const uint32_t cfg = g.fixed(Rc::kS, kGcnVsUserSgprs), widx = g.fixed(Rc::kS, kGcnVsUserSgprs + 1u);
+            g.valu(VOp::kMbcntLo, lo, H(193u), H(kInl0));
+            g.valu(VOp::kMbcntHi, lane, H(193u), lo);
+            g.valu(VOp::kBfeU, cnt, R(cfg), H(128u + 16u), H(128u + 7u));
+            g.valu(VOp::kAddI, idx, R(widx), lane);
+            const Opd in = R(g.vreg(Rc::kS, 2, 2));
+            g.valu(VOp::kCmpGtU, in, cnt, lane);
+            Opd off[abi::kPipeMaxStreamBuffers], vb[abi::kPipeMaxStreamBuffers];
+            for (uint32_t b = 0; b < so->nbuf; ++b) { // lanes past the count store out of range (buffers < 2 GiB)
+                const Opd t = g.tv(), u = g.tv(), sb = g.ts();
+                off[b] = g.tv();
+                g.valu(VOp::kMulLoU, t, L(so->buf[b].stride), idx);
+                g.sop2(kSLshlB32, sb, R(g.fixed(Rc::kS, kGcnVsUserSgprs + 2u + b)), H(128u + 2u));
+                g.valu(VOp::kAddI, u, sb, t);
+                g.valu(VOp::kCndmask, off[b], L(0x80000000u), u, in);
+                vb[b] = g.smrd(kSmLoad4, R(g.r_vtab), kGcnVtxSoOff + b * 16u, 4);
+            }
+            g.wait_lgkm();
+            for (uint32_t k = 0; k < so->ndecl; ++k) {
+                const gpu::pipe::StreamDecl& sd = so->decl[k];
+                uint32_t o = n_out;
+                for (uint32_t i = 0; i < n_out; ++i)
+                    if (ir.outputs[i].sem == sd.sem && ir.outputs[i].index == sd.index) o = i;
+                if (o == n_out || sd.buffer >= so->nbuf || sd.first + sd.count > 4u || sd.offset + sd.count * 4u > 4096u)
+                    return false;
+                for (uint8_t c = 0; c < sd.count; ++c)
+                    g.mubuf(kBufStore1, outv(o, static_cast<uint8_t>(sd.first + c)), off[sd.buffer], vb[sd.buffer], H(kInl0),
+                            sd.offset + c * 4u, static_cast<uint16_t>(kFStore | kFOffen | kFGlc));
+            }
+        }
         for (uint32_t i = 0; i < n_out; ++i) {
             const S::Io& o = ir.outputs[i];
             if (o.sem == S::Sem::kPosition) {

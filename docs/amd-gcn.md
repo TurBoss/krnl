@@ -55,7 +55,9 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - PERF_MIP ratio + 6;
   - ANISO_POINT / ANISO_BILINEAR filters;
   - ANISO_OVERRIDE on GFX8.
-  PipeCaps::max_aniso (16) follows once the field is in the ABI.
+  PipeCaps::max_aniso is 16.
+- **Vertex textures (kPipeFeatVsTexture):** the VS texture table is at s[4:5]. The VS samples at
+  LOD 0 (IMAGE_SAMPLE_LZ); max_vs_units is kPipeMaxUnits.
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
@@ -110,6 +112,35 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - Vertex: the vertex formats above.
   - No Multisample yet.
 
+## Stream output
+
+Legacy streamout of GFX6-8 as radeonsi does it (si_state_streamout.c, ac_nir_emit_legacy_streamout).
+- **VS variant:** a vertex shader drawn with kPipeSetStreamOut gets a variant compiled for the captured
+  outputs and buffer strides (GcnSoKey), cached with it like the FS variants.
+  - SPI_SHADER_PGM_RSRC2_VS sets SO_EN and SO_BASEn_EN. The system SGPRs streamout config, write
+    index and one buffer offset per buffer follow the 7 user SGPRs, then the scratch wave offset.
+  - Lanes below the vertex count (config bits 16-22, from mbcnt) store each captured component with
+    BUFFER_STORE_DWORD GLC at (write index + lane) * stride + buffer offset * 4 + declared offset.
+    Other lanes get an offset past NUM_RECORDS, so their stores are dropped. Buffers stay below
+    2 GiB for that.
+  - The buffer V#s follow the divisor entries in the vertex table (kGcnVtxSoOff), NUM_RECORDS = size.
+- **Around each draw:**
+  - Before: flush (CP_STRMOUT_CNTL = 0, SO_VGTSTREAMOUT_FLUSH, WAIT_REG_MEM on OFFSET_UPDATE_DONE),
+    then VGT_STRMOUT_CONFIG STREAMOUT_0_EN, BUFFER_CONFIG, BUFFER_SIZE and VTX_STRIDE in dwords.
+  - STRMOUT_BUFFER_UPDATE starts each buffer at 0 from the packet or, when appending, from memory.
+  - After: flush, STRMOUT_BUFFER_UPDATE stores BUFFER_FILLED_SIZE, then BUFFER_SIZE and the config
+    go back to 0.
+- **Write positions:** one query slot per buffer range, keyed by its start.
+  - A non-appending draw reuses the slot of an overlapping range, and others overlapping it return
+    after an EOP fence. Freed memory forgets its ranges.
+  - Refused by name: "stream output appended to nothing" when no draw wrote the range on the GPU
+    (as intel does it), and "stream output buffers overlapping".
+- **Primitives:** the VGT writes points, lines and triangles (strips and fans decompose). Line loops,
+  quads, quad strips and polygons are refused as "stream output primitive". "stream output buffer"
+  n: unaligned or 2 GiB and more.
+- **kPipeRsDiscard:** DX_RASTERIZATION_KILL in PA_CL_CLIP_CNTL.
+- **Caps:** kPipeFeatStreamOut, max_xfb_components 64.
+
 ## Multisampling (planned)
 
 - **Shader side:** done. TXF on k2DMS / k2DMSArray is IMAGE_LOAD with the sample index after x,
@@ -142,13 +173,17 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     draws with State::count_samples. Other draws, and the static init, disable counting
     (ZPASS_INCREMENT_DISABLE on SI).
 - **Fences:** an EOP fence into a slot.
+- **Primitives generated / written:** SAMPLE_STREAMOUTSTATS (EVENT_INDEX 3) writes stream 0's
+  {storage needed, written} with bit 63 set at begin and 16 bytes further at end. Draws with
+  State::count_prims and no stream output enable STREAMOUT_0_EN without buffers, as radeonsi does
+  for generated queries.
 - **Slots:** come from 4 KiB pages of vram_take.
   - Slots of destroyed queries return once their fence passes.
   - hw_vram_reclaim gives back the pages once no slot is in use.
 - **Open:**
   - Time elapsed and timestamps stay on gpu-srv's CPU clock. EOP timestamps need the
     reference clock (xclk), which comes from the ATOM FirmwareInfo table, not parsed yet.
-  - Primitives generated / written wait for streamout (SAMPLE_STREAMOUTSTATS).
+
 
 ## Rasterization
 
