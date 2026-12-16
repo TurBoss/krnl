@@ -86,6 +86,13 @@ struct Obj {
 struct Mirror {
     uint32_t handle, bytes;
     bool dirty;
+    uint32_t gen; // data generation (GlslState::buf_seq at the last change), 0 before any data
+};
+
+// Index range [lo, hi] of count indices of ib bytes at byte off of buffer buf with data generation gen; buf 0: free slot
+struct IdxRange {
+    uint32_t buf, off, count, gen, lo, hi;
+    uint8_t ib;
 };
 
 // Command cache keys: global commands by opcode, per-slot ones in their own ranges
@@ -184,6 +191,9 @@ struct GlslState {
     uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
     bool quads = false;     // it draws quads, whose provoking vertex is always the last
     Vec<Mirror> mirrors; // per GL buffer id - 1
+    uint32_t buf_seq = 0;
+    Vec<IdxRange> idx_ranges; // open-addressed by buffer range, power-of-two size
+    uint32_t idx_used = 0;
     Vec<uint8_t> scratch;
     Vec<uint32_t> idx;
     Vec<float> imm;
@@ -258,7 +268,7 @@ void push_words(const uint32_t* w, uint32_t n) {
 #ifdef GL_STATE_VERIFY
 // A cached state group whose commands differ from those of the current GL state: a setter misses its state_changed
 [[noreturn]] void sg_verify_failed(const char* what, uint32_t key) {
-    std::fprintf(stderr, "gl: cached %s state is stale (key 0x%x): a setter does not call state_changed\n", what, key);
+    std::fprintf(stderr, "gl: cached %s state is stale (key 0x%x): a change was not tracked\n", what, key);
     std::abort();
 }
 #endif
@@ -3432,6 +3442,53 @@ void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count, uint32_t instance
     draw_range(mode, n);
 }
 
+namespace {
+uint32_t buf_gen(uint32_t id) {
+    const GlslState* st = S();
+    return id && id <= st->mirrors.size() ? st->mirrors[id - 1u].gen : 0u;
+}
+
+uint32_t idx_slot(const Vec<IdxRange>& t, uint32_t buf, uint32_t off, uint32_t count, uint32_t ib) {
+    const size_t mask = t.size() - 1u;
+    size_t i = (buf * 0x9e3779b1u ^ off * 0x85ebca77u ^ count * 0xc2b2ae3du ^ ib) & mask;
+    while (t[i].buf && !(t[i].buf == buf && t[i].off == off && t[i].count == count && t[i].ib == ib)) i = (i + 1u) & mask;
+    return static_cast<uint32_t>(i);
+}
+
+// Cached index range of a buffer range whose data did not change since it was scanned
+bool idx_range_find(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, uint32_t& lo, uint32_t& hi) {
+    const GlslState* st = S();
+    const uint32_t gen = buf_gen(buf);
+    if (!gen || st->idx_ranges.empty()) return false;
+    const IdxRange& r = st->idx_ranges[idx_slot(st->idx_ranges, buf, off, count, ib)];
+    if (!r.buf || r.gen != gen) return false;
+    lo = r.lo, hi = r.hi;
+    return true;
+}
+
+void idx_range_store(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, uint32_t lo, uint32_t hi) {
+    GlslState* st = S();
+    const uint32_t gen = buf_gen(buf);
+    if (!gen) return;
+    Vec<IdxRange>& t = st->idx_ranges;
+    if ((st->idx_used + 1u) * 2u > t.size()) {
+        // Rebuilt with the entries of unchanged buffers only, so stale ranges do not accumulate
+        Vec<IdxRange> old = static_cast<Vec<IdxRange>&&>(t);
+        size_t live = 0;
+        for (const IdxRange& r : old) live += r.buf && r.gen == buf_gen(r.buf);
+        size_t cap = 16;
+        while (cap < (live + 1u) * 4u) cap *= 2;
+        st->idx_used = 0;
+        if (!t.resize(cap)) return t.reset();
+        for (const IdxRange& r : old)
+            if (r.buf && r.gen == buf_gen(r.buf)) t[idx_slot(t, r.buf, r.off, r.count, r.ib)] = r, ++st->idx_used;
+    }
+    IdxRange& r = t[idx_slot(t, buf, off, count, ib)];
+    if (!r.buf) ++st->idx_used;
+    r = IdxRange{buf, off, count, gen, lo, hi, static_cast<uint8_t>(ib)};
+}
+} // namespace
+
 void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices, uint32_t instances) {
     GlContext& g = ctx();
     if (!valid_mode(mode)) return set_err(GL_INVALID_ENUM);
@@ -3455,13 +3512,21 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         uint32_t v; __builtin_memcpy(&v, src + i * 4u, 4); return v;
     };
     uint32_t lo = 0xffffffffu, hi = 0;
-    // One loop per index type so the range scan vectorizes
+    // Index buffers keep the range of a scanned range until their data changes; client indices are scanned each time
+    uint32_t cached_lo = 0, cached_hi = 0;
+    const bool cached = g.bound_ibo && idx_range_find(g.bound_ibo, ibo_off, n, ib, cached_lo, cached_hi);
+    // One loop per index type, without a size switch per index
     auto range = [&](const auto* q) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = q[i];
             lo = v < lo ? v : lo, hi = v > hi ? v : hi;
         }
     };
+#ifndef GL_STATE_VERIFY
+    if (cached) {
+        lo = cached_lo, hi = cached_hi;
+    } else
+#endif
     if (ib == 1 || (reinterpret_cast<uintptr_t>(src) & (ib - 1u))) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = at(i);
@@ -3472,6 +3537,10 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     } else {
         range(reinterpret_cast<const uint32_t*>(src));
     }
+#ifdef GL_STATE_VERIFY
+    if (cached && (lo != cached_lo || hi != cached_hi)) sg_verify_failed("index range", g.bound_ibo);
+#endif
+    if (g.bound_ibo && !cached) idx_range_store(g.bound_ibo, ibo_off, n, ib, lo, hi);
     abi::PipePrim prim;
     if (!native_prim(mode, prim)) {
         Vec<uint32_t> seq;
@@ -4254,7 +4323,9 @@ void glsl_tex_delete(GlTexture& t) {
 
 void glsl_buffer_changed(uint32_t id) {
     GlslState* st = S();
-    if (st && id && id <= st->mirrors.size()) st->mirrors[id - 1u].dirty = true;
+    if (!st || !id || (st->mirrors.size() < id && !st->mirrors.resize(id))) return;
+    Mirror& m = st->mirrors[id - 1u];
+    m.dirty = true, m.gen = ++st->buf_seq;
 }
 
 void glsl_buffer_deleted(uint32_t id) {
@@ -4262,6 +4333,7 @@ void glsl_buffer_deleted(uint32_t id) {
     if (!st || !id || id > st->mirrors.size()) return;
     gem_close(st->mirrors[id - 1u].handle);
     st->mirrors[id - 1u] = {};
+    st->mirrors[id - 1u].gen = ++st->buf_seq;
 }
 
 // kPipeBlitRegion in surface coordinates (pipe::Blit)
