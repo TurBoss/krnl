@@ -37,6 +37,7 @@ struct SwBackend {
                  const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter) = nullptr;
     bool (*blit_region)(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src,
                         const gpu::pipe::Blit& b) = nullptr;
+    bool (*dispatch)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
 };
 extern const SwBackend g_sw_backend;
 
@@ -51,7 +52,7 @@ PipeClient* pipe_client_create();
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
 
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
-    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeSetSamples;
+    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeBindCompute;
 }
 
 // Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*.
@@ -64,8 +65,8 @@ int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait
 // reason); each is returned once and stays valid until the next call, then null
 const char* pipe_take_notice();
 
-// Pipe draws the GPU executed and those run in software (no driver tier, or state it refused)
-extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws;
+// Pipe draws the GPU executed and those run in software (no driver tier, or state it refused); dispatches likewise
+extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws, g_pipe_hw_dispatches, g_pipe_sw_dispatches;
 
 // Appends " pipe_sw[<op>:<reason>[:<value>]]=<count>" per software stand-in reason of a hardware driver and
 // " pipe_fail[...]=<count>" per reason of driver draws that failed
