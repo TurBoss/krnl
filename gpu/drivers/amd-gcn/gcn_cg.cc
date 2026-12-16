@@ -16,6 +16,13 @@ constexpr uint8_t kVScr2  = 16u; // src2 vec4 (v16..v19)
 constexpr uint8_t kVTmp   = 20u; // tmp vec4  (v20..v23)
 constexpr uint8_t kVFiles = 24u; // start of input/output/temp vec4 files
 
+// IMAGE_SAMPLE*_O address dword: 6-bit texel offsets at bits 0, 8 and 16 (GCN3 ISA, MIMG address order)
+constexpr uint32_t mimg_offsets(const int8_t* o) {
+    return (o[0] & 0x3Fu) | (o[1] & 0x3Fu) << 8 | (o[2] & 0x3Fu) << 16;
+}
+// Inline integer constant operand for -16..64
+constexpr uint16_t inline_int(int32_t v) { return static_cast<uint16_t>(v >= 0 ? 128 + v : 192 - v); }
+
 constexpr uint32_t kMaxPipeCbufs = 4u;
 constexpr uint32_t kMaxPipeUnits = 8u;
 constexpr uint32_t kMaxCfDepth   = 8u;
@@ -580,6 +587,17 @@ struct CgCtx {
                     }
                 }
 
+                // Texel offsets: the _O form (op + 16) takes the packed offsets ahead of the other address dwords
+                const bool offs = S::has_tex_offset(ins);
+                auto sample = [&](uint32_t op, uint8_t naddr) {
+                    if (offs) {
+                        for (uint8_t k = naddr; k > 0u; --k)
+                            p.v_mov_b32(static_cast<uint8_t>(kVScr0 + k), static_cast<uint16_t>(256u + kVScr0 + k - 1u));
+                        p.v_mov_imm32(kVScr0, mimg_offsets(ins.offset));
+                    }
+                    p.mimg_sample_op(offs ? op + 16u : op, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                };
+                const uint8_t ncoord = is_1d ? 1u : (is_3d ? 3u : 2u);
                 meta.tex_mask |= (1u << ins.unit);
                 const uint8_t sbase = is_vs() ? 4u : 0u; // VS: s[4:5]=vs_tex, FS: s[0:1]=fs_tex
                 const uint8_t dw_off = static_cast<uint8_t>(ins.unit * 12u);
@@ -596,18 +614,17 @@ struct CgCtx {
                     if (ins.op == S::Op::kTxl) {
                         if (!load_src(ins.src[1], kVScr1, false)) return false;
                         p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 3u), static_cast<uint16_t>(256u + kVScr1));
-                        p.mimg_sample_op(44u /*IMAGE_SAMPLE_C_L*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                        sample(44u /*IMAGE_SAMPLE_C_L*/, 4u);
                     } else if (is_vs()) {
-                        p.mimg_sample_op(47u /*IMAGE_SAMPLE_C_LZ*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                        sample(47u /*IMAGE_SAMPLE_C_LZ*/, 3u);
                     } else {
-                        p.mimg_sample_op(40u /*IMAGE_SAMPLE_C*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                        sample(40u /*IMAGE_SAMPLE_C*/, 3u);
                     }
                 } else if (ins.op == S::Op::kTxl || ins.op == S::Op::kTxb) {
                     if (!load_src(ins.src[1], kVScr1, false)) return false;
-                    const uint8_t ncoord = is_1d ? 1u : (is_3d ? 3u : 2u);
                     if (ins.op == S::Op::kTxl) {
                         p.v_mov_b32(static_cast<uint8_t>(kVScr0 + ncoord), static_cast<uint16_t>(256u + kVScr1));
-                        p.mimg_sample_op(36u /*IMAGE_SAMPLE_L*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                        sample(36u /*IMAGE_SAMPLE_L*/, static_cast<uint8_t>(ncoord + 1u));
                     } else {
                         // IMAGE_SAMPLE_B: bias comes FIRST (bias, coords...)
                         for (uint8_t c = ncoord; c > 0u; --c) {
@@ -615,13 +632,13 @@ struct CgCtx {
                                         static_cast<uint16_t>(256u + kVScr0 + c - 1u));
                         }
                         p.v_mov_b32(kVScr0, static_cast<uint16_t>(256u + kVScr1));
-                        p.mimg_sample_op(37u /*IMAGE_SAMPLE_B*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                        sample(37u /*IMAGE_SAMPLE_B*/, static_cast<uint8_t>(ncoord + 1u));
                     }
                 } else if (is_vs()) {
                     // Vertex stage has no pixel-quad derivatives -> use IMAGE_SAMPLE_LZ (op 39)
-                    p.mimg_sample_op(39u /*IMAGE_SAMPLE_LZ*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                    sample(39u /*IMAGE_SAMPLE_LZ*/, ncoord);
                 } else {
-                    p.mimg_sample(kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                    sample(32u /*IMAGE_SAMPLE*/, ncoord);
                 }
                 p.s_waitcnt(0u, 7u, 15u);
                 store_dst(ins.dst, dst_v, kVTmp, true);
@@ -680,6 +697,8 @@ struct CgCtx {
                 const uint8_t dw_off = static_cast<uint8_t>(ins.unit * 12u);
                 p.s_load_dwords(3u, s_tdesc, sbase, dw_off);
                 p.s_waitcnt(15u, 7u, 0u);
+                for (uint8_t k = 0; k < 3u; ++k) // IMAGE_LOAD has no offset form (ac_nir_lower_tex: txf offsets added)
+                    if (ins.offset[k]) p.v_add_i32(static_cast<uint8_t>(kVScr0 + k), inline_int(ins.offset[k]), static_cast<uint8_t>(kVScr0 + k));
                 if (ins.src[1].file != S::File::kNone) {
                     if (!load_src(ins.src[1], kVScr1, false)) return false;
                     const uint8_t ncoord = is_1d ? 1u : (is_3d ? 3u : 2u);
@@ -715,7 +734,12 @@ struct CgCtx {
                 p.v_mov_b32(static_cast<uint8_t>(kVScr1 + 3u), static_cast<uint16_t>(256u + kVScr2 + 1u));
                 p.v_mov_b32(kVScr2, static_cast<uint16_t>(256u + kVTmp));
                 p.v_mov_b32(static_cast<uint8_t>(kVScr2 + 1u), static_cast<uint16_t>(256u + kVTmp + 1u));
-                p.mimg_sample_op(34u /*IMAGE_SAMPLE_D*/, kVTmp, kVScr1, s_tdesc, s_sdesc, 0xFu);
+                if (S::has_tex_offset(ins)) { // IMAGE_SAMPLE_D_O: offsets in v11 ahead of the derivatives
+                    p.v_mov_imm32(static_cast<uint8_t>(kVScr1 - 1u), mimg_offsets(ins.offset));
+                    p.mimg_sample_op(50u /*IMAGE_SAMPLE_D_O*/, kVTmp, static_cast<uint8_t>(kVScr1 - 1u), s_tdesc, s_sdesc, 0xFu);
+                } else {
+                    p.mimg_sample_op(34u /*IMAGE_SAMPLE_D*/, kVTmp, kVScr1, s_tdesc, s_sdesc, 0xFu);
+                }
                 p.s_waitcnt(0u, 7u, 15u);
                 store_dst(ins.dst, dst_v, kVTmp, true);
                 return true;
