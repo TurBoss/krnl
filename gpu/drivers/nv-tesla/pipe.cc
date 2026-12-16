@@ -1762,7 +1762,12 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     // 16-byte texels copy between pitch surfaces as four 4-byte texels each (mip_chain), to or from the
     // BLOCKLINEAR_128 window of a native 3D slice as RGBA32_FLOAT; scaled or mirrored ones draw (blit_3d)
     const uint32_t k = sb == 16 && src.pitch && dst.pitch ? 4u : 1u;
-    if (!blit_formats(dst.fmt, src.fmt, dfmt, sfmt) ||
+    // sRGB texels copy raw as their linear format unless they are filtered (decoded first, as sw_pipe_blit_region)
+    PipeFmt cf = dst.fmt;
+    if (dst.fmt == src.fmt && P::fmt_info(cf).srgb &&
+        (filter == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
+        cf = cf == PipeFmt::kB8G8R8A8Srgb ? PipeFmt::kB8G8R8A8Unorm : cf == PipeFmt::kR8G8B8A8Srgb ? PipeFmt::kR8G8B8A8Unorm : cf;
+    if (!blit_formats(cf, cf == dst.fmt ? src.fmt : cf, dfmt, sfmt) ||
         (sb == 16 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim)))
         return blit_3d(self, dst, dr, src, sr, filter, mirror_x, mirror_y);
     if (k > 1) dfmt = sfmt = kFmtBgra8;
