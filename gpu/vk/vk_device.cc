@@ -286,10 +286,17 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     uint32_t sbufs = c.max_gfx_storage_bufs ? (c.max_gfx_storage_bufs < 32 ? c.max_gfx_storage_bufs : 32) : 14;
     if (c.max_cs_threads && c.max_cs_storage_bufs < sbufs) sbufs = c.max_cs_storage_bufs;
     l.maxPerStageDescriptorStorageBuffers = sbufs;
+    // Sampled images, storage images (graphics reads), texel buffers and input attachments share the stage's
+    // texture units; units beyond the sampling ones go to storage images and input attachments half each.
+    // Without max_tex_bindings each type is reported as the whole shared pool.
+    const uint32_t tex_units = c.max_tex_bindings > units ? (c.max_tex_bindings < 32 ? c.max_tex_bindings : 32u) : units;
+    const uint32_t fetch = tex_units - units;
+    uint32_t simg = fetch ? fetch - fetch / 2 : units;
+    if (c.max_cs_threads && c.max_cs_images < simg) simg = c.max_cs_images;
     l.maxPerStageDescriptorSampledImages = units;
-    l.maxPerStageDescriptorStorageImages = c.max_cs_threads && c.max_cs_images < units ? c.max_cs_images : units;
-    l.maxPerStageDescriptorInputAttachments = units;
-    l.maxPerStageResources = units + 15 + (c.max_gfx_storage_bufs ? sbufs : 0) + (c.max_targets ? c.max_targets : 1u);
+    l.maxPerStageDescriptorStorageImages = simg;
+    l.maxPerStageDescriptorInputAttachments = fetch ? fetch / 2 : units;
+    l.maxPerStageResources = tex_units + 15 + (c.max_gfx_storage_bufs ? sbufs : 0) + (c.max_targets ? c.max_targets : 1u);
     l.maxDescriptorSetSamplers = l.maxDescriptorSetSampledImages = 4096;
     l.maxDescriptorSetUniformBuffers = 4096;
     l.maxDescriptorSetUniformBuffersDynamic = 4096;
