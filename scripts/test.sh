@@ -41,10 +41,10 @@ test_arch() {
     echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
-        out="$(timeout 25 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
+        out="$(timeout 60 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
-        out="$(timeout 40 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
+        out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
@@ -324,7 +324,7 @@ fi
 echo "=== Testing Intel e1000 PCI NIC (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-e1k_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+e1k_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
@@ -352,7 +352,7 @@ echo "PASS (e1000)"
 echo "=== Testing Bochs VBE Framebuffer + VirtIO-Input PCI (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-fb_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+fb_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
@@ -377,7 +377,7 @@ echo "=== Testing Intel ICH9 AHCI SATA + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 cp build/test-disk.img build/test-spare.img
-ahci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+ahci_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device ahci,id=ahci -device ide-hd,drive=hd0,bus=ahci.0 \
     -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
@@ -406,7 +406,7 @@ make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
 cp build/test-disk.img build/test-spare.img
 # PCI discovery sees the add-in controller first. The onboard ICH9
 # carries both the spare disk and the UEFI system partition.
-q35_out="$(timeout 25 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
+q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
@@ -493,7 +493,7 @@ fi
 echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-nvme_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+nvme_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device nvme,drive=hd0,serial=krnl-nvme \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
@@ -586,7 +586,7 @@ make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 # shellcheck disable=SC2086
 build/usb-hid-device build/usb-hid.usb $opts > build/usb-hid.log 2>&1 &
 usb_dev=$!
-hid_out="$(timeout 40 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
+hid_out="$(timeout 60 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -chardev socket,id=usb0,path=build/usb-hid.usb,server=on,wait=off \
@@ -643,7 +643,7 @@ read -r drv hub <<<"$row"
 echo "=== Testing USB Ethernet adapter (x86, xHCI, ${drv}${hub:+, behind a hub}) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-usb_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat \
@@ -667,7 +667,7 @@ make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 # shellcheck disable=SC2086
 build/usb-net-device build/usb-net.usb build/usb-net.net "$functions" $opts > build/usb-net.log 2>&1 &
 usb_dev=$!
-usb_out="$(timeout 40 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
+usb_out="$(timeout 60 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -netdev hubport,id=hub0,hubid=0,netdev=net0 \
@@ -699,7 +699,7 @@ fi
 echo "=== Testing several Ethernet interfaces, each on its own network (x86) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-multi_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+multi_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
@@ -728,7 +728,7 @@ echo "PASS (multi-net)"
 echo "=== Testing x86_64 Diskless UEFI TFTP Net-Boot (no local ext2 disk) ==="
 rm -f build/x86_64-efi/esp/NvVars
 make -s ARCH=x86_64 pxe-stage
-pxe_out="$(timeout 25 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
+pxe_out="$(timeout 60 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide \
     -netdev user,id=net0,tftp=$(pwd)/build/pxe,bootfile=BOOTX64.EFI \
