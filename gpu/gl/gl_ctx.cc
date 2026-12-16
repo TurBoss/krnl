@@ -2354,7 +2354,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
         return p[0] = draw_int(g) ? 1.0f : 0.0f, 1;
     case GL_RGBA_SIGNED_COMPONENTS_EXT: {
         if (!packed_float_ok()) return 0;
-        const bool sgn = g.bound_fbo && g.dfb.colors[0] && fmt_is_float(g.dfb.fmts[0]) && g.dfb.fmts[0] != abi::PipeFmt::kR11G11B10Float;
+        const abi::PipeFmt f = g.dfb.fmts[0];
+        const bool sgn = g.bound_fbo && g.dfb.colors[0] && ((fmt_is_float(f) && f != abi::PipeFmt::kR11G11B10Float) || fmt_is_sint(f));
         GLint bits[4] = {};
         if (sgn) color_bits(g.dfb.bases[0], g.dfb.fmts[0], bits);
         // Luminance counts as red, green and blue

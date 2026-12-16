@@ -995,6 +995,9 @@ template <class F> void index_tex_image(GLsizei w, GLsizei h, GLsizei d, GLenum 
 
 uint64_t image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
 uint32_t px_elem_bytes(GLenum type);
+// Components of a pixel of a packed integer type in format order; store clamps to their widths. False: not packed
+bool px_packed_load(GLenum type, const uint8_t* p, bool swap, int64_t c[4]);
+bool px_packed_store(GLenum type, uint8_t* p, bool swap, const int64_t c[4]);
 template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,
                                          const F& fn) {
     if (!ctx().rec_list_id) return begin_reject();

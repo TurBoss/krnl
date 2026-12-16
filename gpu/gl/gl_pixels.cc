@@ -160,12 +160,45 @@ GLenum px_error(GLenum format, GLenum type) {
     // Packed depth/stencil pixels have types of their own (EXT_packed_depth_stencil, ARB_depth_buffer_float)
     const bool ds_type = ds_bytes(type) == 4u || (ds_bytes(type) && depth_float());
     if (format == GL_DEPTH_STENCIL) return ds_type ? GL_NO_ERROR : GL_INVALID_ENUM;
-    // Integer components come from integer types alone (EXT_texture_integer, section 3.6.4)
-    if (int_pixels(format))
-        return integer_ok() && type >= GL_BYTE && type <= GL_UNSIGNED_INT ? GL_NO_ERROR : GL_INVALID_ENUM;
+    // Integer components come from integer types, packed ones included (GL 3.3 table 3.8)
+    if (int_pixels(format)) {
+        const Packed* pk = packed(type);
+        if (!integer_ok() || (pk ? !pk->bits[0] : type < GL_BYTE || type > GL_UNSIGNED_INT)) return GL_INVALID_ENUM;
+        return px_valid(plain_format(format), type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
+    }
     if (ds_type) return format_comps(format) ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
     if (!format_comps(format) || (!packed(type) && !type_bytes(type))) return GL_INVALID_ENUM;
     return px_valid(format, type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
+}
+
+bool px_packed_load(GLenum type, const uint8_t* p, bool swap, int64_t c[4]) {
+    const Packed* pk = packed(type);
+    if (!pk || !pk->bits[0]) return false;
+    uint32_t v = pk->bytes == 1 ? p[0] : pk->bytes == 2 ? load<uint16_t>(p) : load<uint32_t>(p);
+    if (swap && pk->bytes > 1) v = pk->bytes == 2 ? __builtin_bswap16(static_cast<uint16_t>(v)) : __builtin_bswap32(v);
+    uint32_t shift = pk->rev ? 0u : pk->bytes * 8u;
+    for (uint32_t i = 0; i < pk->n; ++i) {
+        if (!pk->rev) shift -= pk->bits[i];
+        c[i] = v >> shift & ((1u << pk->bits[i]) - 1u);
+        if (pk->rev) shift += pk->bits[i];
+    }
+    return true;
+}
+
+bool px_packed_store(GLenum type, uint8_t* p, bool swap, const int64_t c[4]) {
+    const Packed* pk = packed(type);
+    if (!pk || !pk->bits[0]) return false;
+    uint32_t w = 0, shift = pk->rev ? 0u : pk->bytes * 8u;
+    for (uint32_t i = 0; i < pk->n; ++i) {
+        const int64_t hi = (int64_t{1} << pk->bits[i]) - 1;
+        if (!pk->rev) shift -= pk->bits[i];
+        w |= static_cast<uint32_t>(c[i] < 0 ? 0 : c[i] > hi ? hi : c[i]) << shift;
+        if (pk->rev) shift += pk->bits[i];
+    }
+    if (pk->bytes == 1) p[0] = static_cast<uint8_t>(w);
+    else if (pk->bytes == 2) store(p, swap ? __builtin_bswap16(static_cast<uint16_t>(w)) : static_cast<uint16_t>(w));
+    else store(p, swap ? __builtin_bswap32(w) : w);
+    return true;
 }
 
 size_t px_bytes(GLenum format, GLenum type) {

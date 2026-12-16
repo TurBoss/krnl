@@ -155,11 +155,20 @@ void px_texels_int(GLenum format, GLenum type, const uint8_t* src, uint32_t n, G
     const uint32_t size = px_elem_bytes(type), words = fmt_words(fmt);
     const bool swap = ctx().unpack_swap;
     // Whole texels of the storage layout
-    if (plain_format(format) == GL_RGBA && base == GL_RGBA && size == words && !(swap && size > 1u) &&
+    if (plain_format(format) == GL_RGBA && type <= GL_UNSIGNED_INT && base == GL_RGBA && size == words && !(swap && size > 1u) &&
         type_signed(type) == fmt_is_sint(fmt) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
         return void(__builtin_memcpy(out, src, size_t{n} * words * 4u));
-    for (uint32_t x = 0; x < n; ++x, src += size_t{e.n} * size, out += words) {
+    int64_t pk[4];
+    const bool packed = n && px_packed_load(type, src, swap, pk);
+    for (uint32_t x = 0; x < n; ++x, src += packed ? size : size_t{e.n} * size, out += words) {
         int64_t v[4];
+        if (packed) {
+            px_packed_load(type, src, swap, pk);
+            for (uint32_t i = 0; i < 4u; ++i) v[i] = e.at[i] == kNoElem ? i == 3u : pk[e.at[i]];
+            expand_base(base, v);
+            texel_store(fmt, out, v);
+            continue;
+        }
         for (uint32_t i = 0; i < 4u; ++i) v[i] = e.at[i] == kNoElem ? i == 3u : load_elem(type, size, src, e.at[i], swap);
         expand_base(base, v);
         texel_store(fmt, out, v);
@@ -170,6 +179,10 @@ void px_texels_int(GLenum format, GLenum type, const uint8_t* src, uint32_t n, G
 void px_pack_int(GLenum format, GLenum type, const int64_t v[4], void* dst) {
     const Elems e = elems(format);
     const uint32_t size = px_elem_bytes(type);
+    int64_t c[4] = {};
+    for (uint32_t i = 4u; i-- > 0u;)
+        if (e.at[i] != kNoElem) c[e.at[i]] = v[i];
+    if (px_packed_store(type, static_cast<uint8_t*>(dst), ctx().pack_swap, c)) return;
     for (uint32_t i = 4u; i-- > 0u;) // red last, over the other components luminance stands for
         if (e.at[i] != kNoElem)
             store_elem(size, static_cast<uint8_t*>(dst), e.at[i], static_cast<uint32_t>(clamp_bits(v[i], size * 8u, type_signed(type))),
