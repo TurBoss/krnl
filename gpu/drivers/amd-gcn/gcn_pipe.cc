@@ -537,9 +537,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint32_t src_stride = tb.tex.pitch ? tb.tex.pitch : tb.tex.width * tf.bpp;
             uint32_t pitch_px = src_stride / tf.bpp;
             uint64_t tex_mc = d->vram_mc_base + tb.tex.mem.vram;
+            // Depth (internal blits) reads the DB layout: tile index 0, pitch in 8x8 tiles (Mesa ac_tile_mode_index)
+            const bool db_tiled = P::fmt_info(tb.tex.fmt).kind == P::kDepth;
+            if (db_tiled) pitch_px = (pitch_px + 7u) & ~7u;
             // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
             const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
-            if ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u) {
+            if (!db_tiled && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
                 const uint32_t apitch = (tb.tex.width + align_px - 1u) & ~(align_px - 1u);
                 const uint32_t total_rows = tb.tex.height * depth;
                 const uint32_t need = apitch * total_rows * tf.bpp;
@@ -580,7 +583,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                     (static_cast<uint32_t>(s1) << 3) |
                                     (static_cast<uint32_t>(s2) << 6) |
                                     (static_cast<uint32_t>(s3) << 9) |
-                                    (9u << 20) |       // TILE_MODE = 9 (LINEAR_GENERAL)
+                                    ((db_tiled ? 0u : 9u) << 20) | // TILING_INDEX: 0 DB, 9 LINEAR_GENERAL
                                     (hw_type << 28));  // TYPE: 8=1D, 9=2D, 10=3D
             t[4] = abi::cpu_to_le32(((depth - 1u) & 0x1FFFu) | (((pitch_px - 1u) & 0x3FFFu) << 13));
             t[5] = 0u;
@@ -1258,6 +1261,7 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     if (!depth && !map_cb_fmt(ds.fmt).valid) return val = pipe_ev(ds.fmt), "blit destination format";
     if (!map_tex_fmt(ss.fmt).valid) return val = pipe_ev(ss.fmt), "blit source format";
     if (ds.mem.vram & 255u) return "blit destination alignment";
+    if (depth && (ss.mem.vram & 255u)) return "blit source alignment";
     return nullptr;
 }
 
@@ -1302,10 +1306,27 @@ bool pipe_blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr,
     GcnDev* d = gcn_dev(self);
     if (!d->base.pixels) return no(d, "no CPU view of VRAM");
 
-    // Fast path: 1:1 same-format linear blit via hardware DMA
-    if (d->ring_ready && !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h) {
+    // Depth/stencil is DB-tiled: DMA copies only whole surfaces of one layout
+    const P::FmtInfo& zfi = P::fmt_info(ds.fmt);
+    if (d->ring_ready && zfi.kind == P::kDepth && ds.fmt == ss.fmt && !mirror_x && !mirror_y &&
+        ds.width == ss.width && ds.height == ss.height && ds.pitch == ss.pitch &&
+        dr.x == 0u && dr.y == 0u && sr.x == 0u && sr.y == 0u && dr.w == ds.width && dr.h == ds.height &&
+        sr.w == dr.w && sr.h == dr.h) {
         gcn_pipe_flush_rt(d);
-        const P::FmtInfo& fi = P::fmt_info(ds.fmt);
+        const uint64_t bytes = (ds.mem.size < ss.mem.size ? ds.mem.size : ss.mem.size) & ~uint64_t{3};
+        if (bytes <= 0xFFFFFFFFu && gcn_emit_dma_copy(d, d->vram_mc_base + ds.mem.vram, d->vram_mc_base + ss.mem.vram,
+                                                      static_cast<uint32_t>(bytes))) {
+            gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna | kCoherTcActionEna | kCoherTcl1ActionEna);
+            gcn_ring_commit(d);
+            d->tc_dirty = true;
+            return true;
+        }
+    }
+    // Fast path: 1:1 same-format linear blit via hardware DMA
+    if (d->ring_ready && zfi.kind != P::kDepth && !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w &&
+        dr.h == sr.h) {
+        gcn_pipe_flush_rt(d);
+        const P::FmtInfo& fi = zfi;
         if (!fi.compressed && fi.bytes > 0u) {
             const uint32_t row_bytes = dr.w * fi.bytes;
             const uint32_t dpitch = (ds.pitch >= ds.width * fi.bytes) ? ds.pitch : (ds.width * fi.bytes);
