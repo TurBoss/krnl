@@ -106,10 +106,6 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 The last two rows are the current driver; the other piglit rows are older and were not run again. DG1 fails the same 4:
 smooth line coverage (2) and shaders over the instruction limit after inlining (2).
 
-## Next: Sandy Bridge 3D
-
-The render engine starts and passes its self-test. The pipeline state for Gen6 is separate work.
-
 ## 3D on Sandy Bridge (`render_state60.cc`)
 
 `render_gen.cc` holds the limits of each generation (`HwCaps`) and calls the state packets through a `StateGen` table.
@@ -125,7 +121,32 @@ What differs from Gen7.5:
 - Textures use `VALIGN_2`, compressed ones, depth and layered targets `VALIGN_4`. Array layers are always `h0 + h1 + 11 *
   valign` rows apart.
 - Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
-- No geometry shaders, stream output or multisampling yet.
+- 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
+  Formats up to 64 bits a pixel and surfaces up to 4096×4094.
+- Render targets of 128 bits a pixel cannot be Y-tiled and stay linear, layered ones through a linear shadow.
+- `gather4` is only right for texels up to 32 bits. Texture gather becomes four samples in the shader.
+- Barycentrics at the centroid are invalid for unlit pixels; those take the values at the pixel centre, which
+  derivatives need.
+- Geometry shaders get the odd triangles of a strip as vertices i, i+1, i+2 and reorder them themselves. With adjacency
+  the parity comes from the primitive id, so primitive restart inside such strips is declined, as are geometry
+  shader invocations.
+- `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
+  of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
+  uses them from Gfx7 on only.
+
+Results on the MacBook Air (`8086:0116`), 1366×768, commit 607cb8b6, piglit bf4d24b5:
+
+| Test | Result |
+|---|---|
+| `2dsuite` | 2195 pass |
+| `gltest` | 30 pass |
+| `glsuite` | 93 pass |
+| `vksuite` | 1023 checks, 0 failures |
+| piglit, 1116 of 2050 tests, then the machine was rebooted | 1029 pass, 84 skip, 2 warn, 1 fail |
+
+The failure is `arb_framebuffer_object-blit-scaled-linear`, off by 4/255 at some scales; Haswell passes it.
+Earlier subset runs also failed `arb_texture_multisample-large-float-texture` (4 variants) and `primitive-id-no-gs-quads` and
+`-quad-strip`, as Haswell does. `glsl-1.50 max-input-components` failed through the `:uv` problem and passes with 607cb8b6.
 
 ## Testing without a reboot
 

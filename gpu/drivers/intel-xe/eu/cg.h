@@ -95,13 +95,15 @@ struct CgOptions {
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
-    // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel; 0 for the
-    // entry is r g b a. Used where surfaces have none, before Gfx7.5. On Gfx7.5 bits 12..15: gathers of r g b a give integer 1.
+    // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel, with
+    // kTexSwizzle set; 0 for the entry is r g b a. Only before Gfx7.5, which has: bits 12..15, gathers of r g b a give integer 1.
+    static constexpr uint16_t kTexSwizzle = 1u << 12;
     uint16_t tex_swizzle[kMaxTexUnits] = {};
     // GS on Gfx6
     const gpu::Vec<StreamOut>* streams = nullptr; // stream output
     bool pv_first = false;        // the first vertex of a primitive is the provoking one
     bool gs_pass = false;         // one primitive in and out, which keeps its topology: stream_pass() programs
+    bool gs_strip = false;        // a triangle strip, with or without adjacency, is drawn with this GS
     bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
     const ImageAccess* images = nullptr; // CS: per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it

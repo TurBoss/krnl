@@ -21,7 +21,7 @@ namespace {
 constexpr uint32_t kMinValues = 24;                       // registers left beside the payload
 constexpr uint32_t kMaxRows = 14;                         // of a URB write
 constexpr uint32_t kFirstEdge = 1u << 8, kLastEdge = 1u << 9; // g0.2: first and last triangle of a polygon
-constexpr uint32_t kPrimType = 0x1f, kStripReverse = 13;  // g0.2: topology, an odd triangle of a strip
+constexpr uint32_t kPrimType = 0x1f, kStrip = 5, kStripReverse = 13; // g0.2: topology, even and odd triangles of a strip
 
 uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
@@ -306,6 +306,15 @@ const char* Isel::gs6_prologue() {
     if (p.vue_slots > 62) return "geometry shader vertex too large";
     p.gs_entry_rows = align(p.vue_slots, 4) / 4, p.gs_vertices = m.gs_max_vertices;
     gs.handle = vreg(new_v(1), Type::kUD);
+    const bool adjacency = m.gs_in == S::GsPrim::kTrianglesAdj;
+    if (o.gs_strip && (adjacency ? !o.pv_first : m.gs_in == S::GsPrim::kTriangles)) {
+        // the topology tells odd triangles, with adjacency only their number does
+        const uint32_t bit = adjacency ? 1 : kStripReverse & ~kStrip;
+        gs.even = vtmp(Type::kUD);
+        emit(Op::kAnd, gs.even, Opnd{scalar(grf(0, Type::kUD, adjacency ? 4 : 8)), kNoV}, imm(bit, Type::kUD));
+        emit(Op::kXor, gs.even, gs.even, imm(bit, Type::kUD));
+        emit(Op::kShl, gs.even, gs.even, imm(static_cast<uint32_t>(__builtin_clz(bit)) - 1, Type::kUD));
+    }
     return err;
 }
 

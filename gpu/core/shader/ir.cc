@@ -644,7 +644,7 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
             out.sampler(gather_unit[i.unit], i.target, ret);
             l.gather(i);
         }
-        else if (i.op == Op::kLodq) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
+        else if (i.op == Op::kLodq && lod_binding != kKeepLodq) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
         else out.code.push(i);
     }
     if (units) out.cbuf(lod_binding, units * kLodqVec4sPerUnit);
