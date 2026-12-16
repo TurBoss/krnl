@@ -1643,7 +1643,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
         }
         resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len);
-        if (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
+        while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
         if (resp.status == 0) {
             ++g_drm_fence_seq;
             resp.fence_seq = g_drm_fence_seq;
@@ -1963,6 +1963,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
                     app_s(" bo_sys_kib="), app_u(sys >> 10);
                     app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
+                    gpusrv::pipe_sw_stats(out);
                     app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
                 } else {
                     app_s("NO-FB");

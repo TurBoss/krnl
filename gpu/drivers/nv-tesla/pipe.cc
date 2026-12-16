@@ -90,6 +90,13 @@ P::Shader* handle(Prog* p) { return reinterpret_cast<P::Shader*>(p); }
 uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
 uint64_t va_of(const Device& d, uint64_t vram) { return kVmBase + d.scanout_vram + vram; }
 bool overlaps(uint64_t a, uint64_t an, uint64_t b, uint64_t bn) { return a < b + bn && b < a + an; }
+
+// Declines with the reason gpu-srv reports for its software stand-in (FbDev::pipe_reason)
+bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) {
+    d.base.pipe_reason = why, d.base.pipe_reason_val = val;
+    return false;
+}
+template <typename E> uint32_t ev(E e) { return static_cast<uint32_t>(e); }
 // gpu-srv offsets are relative to the scanout base; the driver pools above them are off limits.
 bool in_fb(const Device& d, uint64_t off, uint64_t bytes) {
     return bytes && off <= d.base.vram_bytes && bytes <= d.base.vram_bytes - off;
@@ -128,9 +135,9 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
 }
 
 Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
-    if (in.stage != S::Stage::kVertex && in.stage != S::Stage::kFragment) return nullptr;
+    if (in.stage != S::Stage::kVertex && in.stage != S::Stage::kFragment) return no(d, "shader stage", ev(in.stage)), nullptr;
     Prog* pr = gpu::make<Prog>();
-    if (!pr) return nullptr;
+    if (!pr) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
     S::Module low;
     const bool lower = S::has_gather_lodq(in);
@@ -147,6 +154,7 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     if (ok) ok = code_upload(d, *pr);
     if (!ok) {
         if (err) d.log(err);
+        (void)no(d, err ? err : "program code upload");
         gpu::destroy(pr);
         return nullptr;
     }
@@ -226,9 +234,10 @@ bool pitch_surf_ok(const Device& d, const P::Surface& s) {
 uint64_t native_slice_va(const Device& d, const P::Surface& s);
 
 bool colour_ok(const Device& d, const P::Surface& s) {
-    if (s.fmt != PipeFmt::kB8G8R8A8Unorm && s.fmt != PipeFmt::kR8G8B8A8Unorm) return false;
-    if (!s.pitch) return native_slice_va(d, s) != 0; // slice of a native 3D texture, drawn in place
-    return pitch_surf_ok(d, s) && !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff);
+    if (s.fmt != PipeFmt::kB8G8R8A8Unorm && s.fmt != PipeFmt::kR8G8B8A8Unorm) return no(d, "colour target format", ev(s.fmt));
+    if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
+    return (pitch_surf_ok(d, s) && !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff)) ||
+           no(d, "colour target pitch or alignment");
 }
 
 // ---- native 3D layout (pipe_tex_size): the levels of a TexMip copy (mip_chain) in the texture's own storage, so
@@ -261,11 +270,14 @@ uint64_t native_slice_va(const Device& d, const P::Surface& s) {
     return kVmColorBase + d.scanout_vram + s.mem.vram + off;
 }
 
-bool zs_ok(const Device& d, const P::Surface& s) { return s.fmt == PipeFmt::kZ24UnormS8Uint && pitch_surf_ok(d, s); }
+bool zs_ok(const Device& d, const P::Surface& s) {
+    if (s.fmt != PipeFmt::kZ24UnormS8Uint) return no(d, "depth target format", ev(s.fmt));
+    return pitch_surf_ok(d, s) || no(d, "depth target pitch or size");
+}
 
 // Unbound (kPipeNone) colour targets become null render targets; bound ones may not share memory.
 bool targets_ok(const Device& d, const P::State& st) {
-    if (st.ncolor > P::kMaxTargets) return false;
+    if (st.ncolor > P::kMaxTargets) return no(d, "colour targets", st.ncolor);
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) continue;
@@ -276,7 +288,7 @@ bool targets_ok(const Device& d, const P::State& st) {
             // slices of one native 3D texture share its memory but not their texels
             if (!s.pitch && !o.pitch && s.mem.vram == o.mem.vram ? native_slice_va(d, s) == native_slice_va(d, o)
                                                                   : overlaps(s.mem.vram, s.mem.size, o.mem.vram, o.mem.size))
-                return false;
+                return no(d, "overlapping colour targets");
         }
     }
     return !st.zs.valid() || zs_ok(d, st.zs);
@@ -325,27 +337,31 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const P::Texture& t = tb.tex;
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const bool depth = fi.kind == P::kDepth;
-    if (!tex_fmt(t.fmt).size || fi.compressed || (tb.samp.compare != abi::kPipeNone && !depth)) return false;
+    if (!tex_fmt(t.fmt).size) return no(d, "texture format", ev(t.fmt));
+    if (fi.compressed) return no(d, "compressed texture format", ev(t.fmt));
+    if (tb.samp.compare != abi::kPipeNone && !depth) return no(d, "depth compare on a colour texture", ev(t.fmt));
     if (t.target == abi::PipeTexTarget::kBuffer) { // ONE_D_BUFFER TIC in place (Mesa nv50_create_texture_view)
         level = 0, levels = 1, copy = false;
-        return !depth && t.width && t.width <= kTexelBufferMax && in_fb(d, t.mem.vram, t.mem.size) &&
-               uint64_t{t.width} * fi.bytes <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 15);
+        return (!depth && t.width && t.width <= kTexelBufferMax && in_fb(d, t.mem.vram, t.mem.size) &&
+                uint64_t{t.width} * fi.bytes <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 15)) ||
+               no(d, "buffer texture size, format or alignment");
     }
     const bool d1 = t.target == abi::PipeTexTarget::k1D, d3 = t.target == abi::PipeTexTarget::k3D;
     const bool cube = t.target == abi::PipeTexTarget::kCube, array = tex_array(t);
     if (!d1 && !d3 && !cube && !array && t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect)
-        return false;
-    if (cube && P::view_layers(t) != 6) return false;
+        return no(d, "texture target", ev(t.target));
+    if (cube && P::view_layers(t) != 6) return no(d, "cube map view layers", P::view_layers(t));
     // layers in TIC 5 DEPTH; nv50_screen reports 512 and the shaders clamp the layer to 511
     if (array && (!P::view_layers(t) || P::view_layers(t) > 512 || t.first_layer + P::view_layers(t) > t.depth))
-        return false;
+        return no(d, "array texture view layers", P::view_layers(t));
     level = t.base_level, levels = 1;
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
-    if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return false;
+    if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return no(d, "texture base level or memory");
     if (tb.samp.mip != abi::PipeMipFilter::kNone && last > level) levels = last - level + 1;
     if (t.driver_layout) { // native 3D layout: sampled in place like a block-linear copy
         copy = true;
-        return native_3d(t) && native_size(t) <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 0xff);
+        return (native_3d(t) && native_size(t) <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 0xff)) ||
+               no(d, "texture in a driver layout");
     }
     const uint64_t off = tex_off(t, level);
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level), pitch = t.pitch ? t.pitch : lw * fi.bytes;
@@ -353,40 +369,47 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const uint64_t end = tex_off(t, ll) + uint64_t{mip(t.width, ll)} * mip(t.height, ll) * fi.bytes *
                                                          tex_slices(t, ll) * tex_layers(t);
     // TIC 5 holds 16-bit height and depth
-    if (end > t.mem.size || lw > 8192 || lh > 8192 || tex_slices(t, level) > 2048) return false;
+    if (end > t.mem.size || lw > 8192 || lh > 8192 || tex_slices(t, level) > 2048) return no(d, "texture size");
     // Mesa nv50_miptree_init_layout_linear aligns sampled pitch to 64 bytes
     copy = levels > 1 || d1 || d3 || cube || array || depth || (pitch & 63) ||
            ((d.scanout_vram + t.mem.vram + off) & 0xff);
-    return !copy || !(fi.bytes & (fi.bytes - 1) || fi.bytes > 16);
+    return !copy || !(fi.bytes & (fi.bytes - 1) || fi.bytes > 16) || no(d, "texel size of a block-linear copy", fi.bytes);
 }
 
 bool vertex_ok(const Device& d, const P::State& st, const Prog& vp, const P::Draw& dr) {
     for (uint32_t i = 0; i < st.nattrib; ++i) {
         const P::Attrib& at = st.attrib[i];
-        if (at.location >= P::kMaxAttribs || at.slot >= P::kMaxVertexBuffers) return false;
+        if (at.location >= P::kMaxAttribs || at.slot >= P::kMaxVertexBuffers) return no(d, "vertex attribute slot");
         if (!attr_used(vp, at.location) || !st.vb[at.slot].mem.size) continue;
         uint32_t size, type;
         bool bgra;
-        if (!nv::g80::vtx_code(at.fmt, size, type, bgra) || st.vb[at.slot].stride > 0xfff ||
-            at.offset >= st.vb[at.slot].mem.size || !in_fb(d, st.vb[at.slot].mem.vram, st.vb[at.slot].mem.size))
-            return false;
+        if (!nv::g80::vtx_code(at.fmt, size, type, bgra)) return no(d, "vertex attribute format", ev(at.fmt));
+        if (st.vb[at.slot].stride > 0xfff) return no(d, "vertex buffer stride", st.vb[at.slot].stride);
+        if (at.offset >= st.vb[at.slot].mem.size || !in_fb(d, st.vb[at.slot].mem.vram, st.vb[at.slot].mem.size))
+            return no(d, "vertex buffer range");
     }
     if (!dr.indexed) return true;
     const uint32_t ib = st.ib.index_bytes;
-    return (ib == 1 || ib == 2 || ib == 4) && in_fb(d, st.ib.mem.vram, st.ib.mem.size) && (uint64_t{dr.first} + dr.count) * ib <= st.ib.mem.size &&
-           uint64_t{dr.count} * ib / 4 + 2 < kIbMaxWords;
+    if (ib != 1 && ib != 2 && ib != 4) return no(d, "index size", ib);
+    return (in_fb(d, st.ib.mem.vram, st.ib.mem.size) && (uint64_t{dr.first} + dr.count) * ib <= st.ib.mem.size &&
+            uint64_t{dr.count} * ib / 4 + 2 < kIbMaxWords) ||
+           no(d, "index buffer range or count");
 }
 
 bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     const Prog* vp = st.vs ? prog(st.vs) : nullptr;
     const Prog* fp = fp_for(d, st);
-    if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment || !dr.count) return false;
-    if (!targets_ok(d, st) || (!valid_targets(st) && !st.zs.valid()) || !common_blend(st)) return false;
+    if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment) return no(d, "program pair");
+    if (!dr.count) return no(d, "empty draw");
+    if (!targets_ok(d, st)) return false;
+    if (!valid_targets(st) && !st.zs.valid()) return no(d, "no render target");
+    if (!common_blend(st)) return no(d, "per-target blend state");
     // Per-vertex edge flags need the EDGEFLAG method between pushed vertices (nv50_push.c); not implemented
     if (st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
                        dr.prim == abi::PipePrim::kPolygon))
-        return false;
-    if (!linkage_fits(*vp, *fp, st.rs.flags & abi::kPipeRsTwoSide) || !vertex_ok(d, st, *vp, dr)) return false;
+        return no(d, "edge flags", ev(dr.prim));
+    if (!linkage_fits(*vp, *fp, st.rs.flags & abi::kPipeRsTwoSide)) return no(d, "varying slots");
+    if (!vertex_ok(d, st, *vp, dr)) return false;
     const Prog* progs[P::kStages] = {vp, fp};
     for (uint32_t s = 0; s < P::kStages; ++s) {
         const G80Program& p = progs[s]->p;
@@ -394,16 +417,17 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
             uint32_t level, levels;
             bool copy;
             if (!(p.tex_mask >> u & 1)) continue;
-            if (u >= kHwUnits) return false;
+            if (u >= kHwUnits) return no(d, "texture unit", u);
             P::TexBinding g;
             const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
-            if (!tb.bound() || !tex_ok(d, tb, level, levels, copy)) return false;
+            if (!tb.bound()) return no(d, "unbound texture unit", u);
+            if (!tex_ok(d, tb, level, levels, copy)) return false;
         }
         for (uint32_t b = 1; b < 32; ++b) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
-            if (b >= kCbSlots || b - 1 >= P::kMaxCbufs) return false;
+            if (b >= kCbSlots || b - 1 >= P::kMaxCbufs) return no(d, "constant buffer slot", b);
             const P::CBuf& cb = st.cb[s][b - 1];
-            if (cb.mem.size || !cb.cpu || !cb.bytes || cb.bytes > kCbBytes) return false;
+            if (cb.mem.size || !cb.cpu || !cb.bytes || cb.bytes > kCbBytes) return no(d, "constant buffer source or size");
         }
     }
     return true;
@@ -1177,7 +1201,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!x0 && !y0 && x1 >= st.color[i].width && y1 >= st.color[i].height && cmask[i] == 0xf) fill_c |= 1u << i;
     const bool fill_z = st.zs.valid() && !x0 && !y0 && x1 >= st.zs.width && y1 >= st.zs.height && zs_mode == 3 && wm == 0xff;
-    if (!acquire(d, st, t, fill_c, fill_z)) return false;
+    if (!acquire(d, st, t, fill_c, fill_z)) return no(d, "render target copies");
     x1 = x1 < t.w ? x1 : t.w, y1 = y1 < t.h ? y1 : t.h;
     if (x1 <= x0 || y1 <= y0) return true;
     const bool quad = (zs_mode & 2) && wm != 0xff;
@@ -1185,14 +1209,14 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     const Prog* qfp = quad ? null_fs(d) : nullptr;
     uint64_t vb = 0;
     if (quad) {
-        if (!qvp || !qfp || !a.vtx.alloc(d, 6 * 4, 256, vb)) return false;
+        if (!qvp || !qfp || !a.vtx.alloc(d, 6 * 4, 256, vb)) return no(d, "stencil clear quad");
         const float v[6] = {-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f};
         volatile uint32_t* out = d.cpu32(vb);
         for (uint32_t i = 0; i < 6; ++i) out[i] = abi::cpu_to_le32(fu(v[i]));
         zs_mode &= ~2u;
     }
     Pb pb(d, 42 + 2 * (st.ncolor ? st.ncolor - 1 : 0) + kOrderWords + target_words(t.n) + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
-    if (!pb.ok()) return false;
+    if (!pb.ok()) return no(d, "push buffer");
     order_after_2d(pb, c);
     samplecnt(pb, c, false);
     emit_targets(pb, t);
@@ -1458,7 +1482,8 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     PipeCtx& c = ctx(d);
     uint32_t dfmt, sfmt;
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
-    if (dr.w > kMaxDim || dr.h > kMaxDim || !blit_formats(dst.fmt, src.fmt, dfmt, sfmt)) return false;
+    if (dr.w > kMaxDim || dr.h > kMaxDim) return no(d, "blit size");
+    if (!blit_formats(dst.fmt, src.fmt, dfmt, sfmt)) return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     batch_flush(d);
     const uint32_t sb = P::fmt_info(src.fmt).bytes, db = P::fmt_info(dst.fmt).bytes;
     const uint32_t spitch = (sr.w * sb + 63) & ~63u, dpitch = (dr.w * db + 63) & ~63u;
@@ -1466,9 +1491,9 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     Surf2d dv, sv;
     CSurf *dcs, *scs;
     const View svk = blit_view(d, src, sr, sfmt, sv, scs), dvk = blit_view(d, dst, dr, dfmt, dv, dcs);
-    if (svk == View::kFail || dvk == View::kFail) return false;
+    if (svk == View::kFail || dvk == View::kFail) return no(d, "blit surface view");
     if ((svk == View::kStaged || dvk == View::kStaged) && !stage_reserve(d, c, doff + uint64_t{dpitch} * dr.h))
-        return false;
+        return no(d, "blit staging memory");
     const uint64_t dkey = d.scanout_vram + dst.mem.vram, skey = d.scanout_vram + src.mem.vram;
     const uint64_t stage_va = kVmBase + c.stage.vram;
     P::Rect s2 = sr, d2 = dr;
@@ -1480,7 +1505,7 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     const uint32_t nx = nv::g80::blit_axis(d2.x, dr.w, s2.x, sr.w, mirror_x, xs), ny = nv::g80::blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
     Pb pb(d, 2 * kSurf2dWords + 6 * 2 + 2 + 4 * 13 + m2mf_words(sr.h) + m2mf_words(dr.h));
-    if (!pb.ok()) return false;
+    if (!pb.ok()) return no(d, "push buffer");
     pb.mthd(k3d, mSerialize, 0); // draws writing the source or reading the destination finish first
     if (svk == View::kStaged) {
         m2mf_rect(pb, stage_va + soff, spitch, kVmBase + skey + uint64_t{sr.y} * src.pitch + uint64_t{sr.x} * sb,
@@ -1601,10 +1626,10 @@ bool query_begin(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
-    if (h->active || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, c, h->open)) return false;
+    if (h->active || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
     batch_flush(d);
     Pb pb(d, 2);
-    if (!pb.ok()) return (void)c.qfree.push(h->open.vram), false;
+    if (!pb.ok()) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
     pb.mthd(k3d, mCounterReset, 1); // COUNTER_RESET_SAMPLECNT
     h->active = true;
     return true;

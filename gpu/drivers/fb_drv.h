@@ -213,6 +213,11 @@ struct FbDev {
     // Draws honour Texture::first_layer/layers, view targets and Sampler::unnormalized; otherwise gpu-srv treats
     // textures using them as unsupported by the driver.
     bool pipe_tex_views = false;
+    // Why the driver last declined a pipe operation (shader create, draw_supported, clear, blit, query create or
+    // begin): a static string and an optional value (kPipeNoReasonVal: none). gpu-srv clears both before each call.
+    static constexpr uint32_t kPipeNoReasonVal = 0xffffffffu;
+    mutable const char* pipe_reason = nullptr;
+    mutable uint32_t pipe_reason_val = kPipeNoReasonVal;
     // Optional hardware mouse cursor hooks (64x64 ARGB8888; nullptr = built-in arrow).
     bool (*hw_cursor_set)(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) = nullptr;
     bool (*hw_cursor_move)(FbDev* self, int32_t x, int32_t y, bool visible) = nullptr;
