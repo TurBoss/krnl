@@ -141,10 +141,9 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     ++restarts;
 }
 
-bool has_usb_controller(abi::IoRing& ring) {
-    constexpr char kTag[] = "cls=0c:03";
-    constexpr size_t kTagLen = sizeof(kTag) - 1;
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
+bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
+    const size_t tag_len = usr::cstr_len(tag);
+    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
     if (fd < 0) return false;
     char buf[1024];
     size_t keep = 0; // the tag may lie across two reads
@@ -157,8 +156,8 @@ bool has_usb_controller(abi::IoRing& ring) {
         if (n <= 0) break;
         at += static_cast<uint32_t>(n);
         const size_t have = keep + static_cast<size_t>(n);
-        for (size_t i = 0; i + kTagLen <= have && !found; ++i) found = __builtin_memcmp(buf + i, kTag, kTagLen) == 0;
-        keep = have < kTagLen ? have : kTagLen - 1;
+        for (size_t i = 0; i + tag_len <= have && !found; ++i) found = __builtin_memcmp(buf + i, tag, tag_len) == 0;
+        keep = have < tag_len ? have : tag_len - 1;
         for (size_t i = 0; i < keep; ++i) buf[i] = buf[have - keep + i];
     }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 37));
@@ -200,7 +199,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // Login shells inherit rshd's caps, which match the console sh (#7).
         {"rshd",     abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, -1},
         {"ext2-srv", abi::kCapServer, -1},
-        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon, -1},
+        // It passes kCapSuper on to the ACPI and CPU power drivers.
+        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon | abi::kCapSuper, -1},
         {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"gpu-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1},
@@ -232,12 +232,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // blk-srv and the other class drivers are waiting for it.
     ManagedSvc& usb = daemons[14];
-    if (has_usb_controller(ring)) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
+    if (file_contains(ring, "/dev/pci", "cls=0c:03")) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
 
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
     // ext2-srv serves /ext2 once mounted; a diskless boot gets an empty in-memory volume.
     if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
+    // Starts the ACPI service; PCI devices wait until /dev/drivers is used.
+    if (file_contains(ring, "/dev/acpi", "acpi=ok")) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
 #else
     // The headless shell reads /fs/ls immediately.
     if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls", svcs[2].pid);

@@ -16,6 +16,8 @@ namespace abi {
 // kErrIo (access faulted), kErrNotImpl (register space or node absent), kErrTimedOut (CPU did not answer).
 inline constexpr uint32_t kDevMapCpuReg   = 8;
 inline constexpr uint32_t kDevMapSideband = 9;
+// Writes a speed control register, requires kCapSuper: as kDevMapCpuReg, with addr/len = uint64_t value.
+inline constexpr uint32_t kDevMapCpuRegWrite = 14;
 
 // Sideband spaces, interpreted by the arch HAL.
 enum SidebandSpace : uint32_t {
