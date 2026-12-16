@@ -260,7 +260,7 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
 
 bool emit_blend(Batch& b, const DrawSetup& s, const HwSurf* zs) {
     constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage, to_one = s.samples > 1 && s.ms.alpha_to_one;
+    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     const uint32_t n = s.nrt ? s.nrt : 1;
     uint32_t* q = nullptr;
     T3DSTATE_CC_STATE_POINTERS p;
@@ -423,7 +423,7 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
 void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
     const eu::Program& fs = s.fs->prog;
     const Render& r = *d.r3d;
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
+    const bool a2c = s.ms.alpha_to_coverage;
     bool writable = false;
     for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
     T3DSTATE_SAMPLE_MASK sm;
