@@ -1470,28 +1470,29 @@ $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc include/hal/hal.h hal/common/boot_mods.h
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(wildcard $(HAL_DIR)/*.h hal/common/*.h include/hal/*.h include/abi/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # Platform-independent microkernel archive (built once per ISA).
-$(KERN_DIR)/mem.o: kern/mem.cc
+KERN_HDRS := $(wildcard kern/*.h include/hal/*.h include/abi/*.h)
+$(KERN_DIR)/mem.o: kern/mem.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/pmm.o: kern/pmm.cc kern/pmm.h include/hal/hal.h
+$(KERN_DIR)/pmm.o: kern/pmm.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/elf.o: kern/elf.cc kern/elf.h kern/page_array.h kern/pmm.h include/hal/hal.h
+$(KERN_DIR)/elf.o: kern/elf.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/pci.o: kern/pci.cc kern/pci.h include/hal/hal.h include/abi/pci.h
+$(KERN_DIR)/pci.o: kern/pci.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h kern/page_array.h kern/pci.h kern/vec.h kern/vm.h include/hal/hal.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h
+$(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
