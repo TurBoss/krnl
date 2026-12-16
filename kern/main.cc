@@ -42,6 +42,7 @@ volatile uint64_t g_timer_ticks = 0;
 // CPUs without work have no tick. Whoever is awake moves the clock, and g_alarm_cpu has its timer set for the next
 // deadline, between ticks if need be.
 kern::SpinLock g_clock_lock;  // innermost
+uint64_t g_clock_start = 0;   // timer_now() at the start of the kernel: the counter may run since power-on
 uint64_t g_clock_due = 0;     // timer_now() at the next tick
 uint64_t g_next_deadline = 0; // timer_now() at the earliest deadline, 0 without any
 uint64_t g_next_lazy = 0;     // of the waits that only a CPU with work ends
@@ -132,11 +133,18 @@ struct IrqLine {
     uint64_t early_tick;
     uint32_t early; // unmasked this often in that tick with an owner outstanding
     bool held;      // in g_held_irqs
+    bool routed;    // PCI functions are on it that tell whether they interrupt
+    bool limited;   // fires without end, only open once per grace period
+    uint32_t fires;
+    uint32_t stray; // looks in a row that found no source
+    uint64_t stray_tick; // of the first one
 };
 kern::Table<IrqLine, 0> g_irq_lines; // by interrupt number, up to the highest one claimed
 kern::Vec<uint32_t> g_held_irqs;     // lines the timer opens after the grace period
 constexpr uint64_t kIrqShareGraceTicks = 2;
 constexpr uint32_t kIrqEarlyPerTick = 32;
+constexpr uint32_t kIrqLookEvery = 64, kIrqStrayLooks = 16; // 1024 interrupts without a source
+constexpr uint64_t kIrqStrayTicks = 100;                    // in this time limit the line
 
 IrqClaim* irq_claim(uint64_t irq, uint32_t slot) {
     if (irq >= g_irq_lines.size()) return nullptr;
@@ -453,6 +461,7 @@ struct PciDevice {
     uint8_t  msi_cap;
     uint8_t  msix_cap;
     uint8_t  msi_enabled;
+    bool     intx_status; // PCI 2.3: tells whether it interrupts and can be told not to
     uint8_t  hdr_type;
     uint8_t  pcie_cap;
     uint16_t rebar_cap;
@@ -4723,7 +4732,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const uint64_t now = g_hal->timer_now(), idle = idle_time(g_per_cpu[c], now);
-            out.fmt("cpu%u busy_us=%llu idle_us=%llu wake=%u", c, static_cast<unsigned long long>(timer_to_us(now - idle)),
+            out.fmt("cpu%u busy_us=%llu idle_us=%llu wake=%u", c, static_cast<unsigned long long>(timer_to_us(now - g_clock_start - idle)),
                     static_cast<unsigned long long>(timer_to_us(idle)), g_per_cpu[c].wakeups);
             for (uint32_t i = 0; i < g_idle_count; ++i) {
                 const IdleUse& u = g_idle_use[static_cast<size_t>(c) * g_idle_limit + i];
@@ -5710,12 +5719,12 @@ void irq_unmask_if_serviced(uint32_t irq) {
         woken |= c.pending && c.woken;
     }
     const uint64_t grace_end = line.fire_tick + kIrqShareGraceTicks;
-    if (outstanding && g_timer_ticks < grace_end) {
+    if ((outstanding || line.limited) && g_timer_ticks < grace_end) {
         if (line.early_tick != g_timer_ticks) {
             line.early_tick = g_timer_ticks;
             line.early = 0;
         }
-        if ((woken || line.early >= kIrqEarlyPerTick) && (line.held || g_held_irqs.push_back(irq))) {
+        if ((woken || line.limited || line.early >= kIrqEarlyPerTick) && (line.held || g_held_irqs.push_back(irq))) {
             line.held = true;
             note_timer_deadline(time_of_tick(grace_end));
             return;
@@ -6158,6 +6167,76 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
     return abi::kErrOk;
 }
 
+kern::Vec<abi::PciIrqRoute> g_pci_routes; // of all buses, from a service that knows the platform
+
+const abi::PciIrqRoute* pci_irq_route(const PciDevice& dev) {
+    uint32_t pin = g_hal->pci_read32(dev.bus, dev.slot, dev.func, abi::kPciRegIrq) >> 8 & 0xFFu;
+    if (pin == 0 || pin > 4) return nullptr;
+    for (const PciDevice* d = &dev;; d = &g_pci_devs[static_cast<size_t>(d->parent)]) {
+        for (const abi::PciIrqRoute& r : g_pci_routes) if (r.bus == d->bus && r.slot == d->slot && r.pin == pin) return &r;
+        if (d->parent < 0) return nullptr;
+        pin = (pin - 1u + d->slot) % 4u + 1u; // the bridge rotates the pins by the slot
+    }
+}
+
+// Interrupt disable and interrupt status came together with PCI 2.3.
+bool pci_has_intx_status(const PciDevice& d) {
+    const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
+    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd ^ abi::kPciCmdIntxOff);
+    const uint32_t now = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
+    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd);
+    return ((now ^ cmd) & abi::kPciCmdIntxOff) != 0;
+}
+
+bool irq_claimed(uint32_t irq) { return irq < g_irq_lines.size() && !g_irq_lines[irq].claims.empty(); }
+
+bool pci_driven_by(const PciDevice& d, uint32_t slot) {
+    const uint32_t pid = g_tasks[slot].pid;
+    return pid != 0 && (pid == d.owner_pid || pid == d.dma_pid);
+}
+
+// Its driver claimed the interrupt. The first disk and network card may have one without being bound to it.
+bool pci_irq_claimed(const PciDevice& d) {
+    if (!irq_claimed(d.irq)) return false;
+    if (d.owner_pid == 0 && d.dma_pid == 0) return d.cls == abi::kPciClassStorage || d.cls == abi::kPciClassNetwork;
+    for (const IrqClaim& c : g_irq_lines[d.irq].claims) if (pci_driven_by(d, c.slot)) return true;
+    return false;
+}
+
+// A running driver keeps the interrupt it has, its function only gets the new one for kDevMapPciIntx.
+int32_t set_pci_routes(const abi::Sqe& sqe) {
+    const size_t count = sqe.len / sizeof(abi::PciIrqRoute);
+    if (!g_hal->irq_of_line || !g_hal->irq_set_mode || !g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
+    if (count == 0 || sqe.len % sizeof(abi::PciIrqRoute) != 0) return abi::kErrInval;
+    kern::Vec<abi::PciIrqRoute> routes;
+    for (size_t i = 0; i < count; ++i) {
+        abi::PciIrqRoute r{};
+        const bool read = copy_from_user(&r, static_cast<hal::VirtAddr>(sqe.addr + i * sizeof(r)), sizeof(r));
+        if (read && routes.push_back(r)) continue;
+        routes.release();
+        return read ? abi::kErrNoMem : abi::kErrPerm;
+    }
+    g_pci_routes.release();
+    g_pci_routes = routes;
+    int32_t routed = 0;
+    for (PciDevice& d : g_pci_devs) {
+        const abi::PciIrqRoute* const r = pci_irq_route(d);
+        const hal::IrqId irq = r ? g_hal->irq_of_line(r->line) : 0;
+        if (irq == 0) continue;
+        if (!g_irq_lines.reserve(irq + 1u)) return abi::kErrNoMem;
+        if (!irq_claimed(irq)) g_hal->irq_set_mode(irq, (r->flags & abi::kPciIrqLevel) != 0, (r->flags & abi::kPciIrqLow) != 0);
+        if (d.msi_enabled == 0) {
+            if (!pci_irq_claimed(d)) d.irq = irq;
+            g_irq_lines[d.irq].routed = true;
+        }
+        d.intx_irq = irq;
+        d.intx_status = pci_has_intx_status(d);
+        g_irq_lines[irq].routed = true;
+        ++routed;
+    }
+    return routed;
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kDevMapPciCfgWrite) {
         // Owner-only masked write32 to the device-specific config region (no header/BAR access).
@@ -6422,6 +6501,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             return static_cast<int32_t>(d.irq);
         }
         return abi::kErrNoEnt;
+    }
+
+    if (sqe.op_flags == abi::kDevMapPciRoutes) {
+        return (t->caps & abi::kCapSuper) != 0 ? set_pci_routes(sqe) : abi::kErrPerm;
     }
 
     if (sqe.op_flags == abi::kDevMapCpuRegWrite) {
@@ -9428,6 +9511,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         if (!g_irq_lines.reserve(irq + 1u) || !t->irqs.reserve(t->irqs.size() + 1u) ||
             !g_irq_lines[irq].claims.push_back(IrqClaim{t->slot, false, false})) return abi::kErrNoMem;
         t->irqs.push_back(irq);
+        g_irq_lines[irq].limited = false;
     }
     return g_hal->irq_enable(irq) ? abi::kErrOk : abi::kErrInval;
 }
@@ -11112,10 +11196,56 @@ void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
     link_smt_siblings();
 }
 
+// True when no function wants an interrupt whose driver listens to this line. One without a driver is switched off.
+bool irq_without_source(uint32_t irq) {
+    for (PciDevice& d : g_pci_devs) {
+        if (d.msi_enabled != 0 || (d.irq != irq && d.intx_irq != irq)) continue;
+        if (!d.intx_status) return false; // it cannot tell
+        const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
+        if ((cs & abi::kPciCmdIntxOff) != 0 || (cs >> 16 & abi::kPciStsInterrupt) == 0) continue;
+        if (!pci_irq_claimed(d)) {
+            const uint32_t cmd = (cs & 0xFFFFu) | abi::kPciCmdIntxOff;
+            g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd);
+            d.cmd = static_cast<uint16_t>(cmd);
+            kern::String out;
+            out.fmt("[kern] irq %u: switched off in %02x:%02x.%u, which has no driver for it\n", irq, d.bus, d.slot, d.func);
+            kwrite(out.c_str());
+        } else if (d.irq != irq) {
+            continue; // the driver has kept the line it got at the start
+        }
+        return false;
+    }
+    // Other sources than PCI functions cannot tell either.
+    for (const IrqClaim& c : g_irq_lines[irq].claims) {
+        bool pci = false;
+        for (const PciDevice& d : g_pci_devs) pci |= d.msi_enabled == 0 && (d.irq == irq || d.intx_irq == irq) && pci_driven_by(d, c.slot);
+        if (!pci) return false;
+    }
+    return true;
+}
+
+// Finds an interrupt that returns at once although every driver has seen it, as with a wrong route or polarity.
+void irq_look_for_stray(uint32_t irq, IrqLine& line) {
+    if (!line.routed || line.limited || ++line.fires % kIrqLookEvery != 0) return;
+    if (!irq_without_source(irq)) {
+        line.stray = 0;
+        return;
+    }
+    if (line.stray++ == 0) line.stray_tick = g_timer_ticks;
+    if (line.stray < kIrqStrayLooks) return;
+    line.stray = 0;
+    if (g_timer_ticks - line.stray_tick > kIrqStrayTicks) return;
+    line.limited = true;
+    kern::String out;
+    out.fmt("[kern] irq %u: never ends, now opened every %u ms only\n", irq, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
+    kwrite(out.c_str());
+}
+
 void on_irq(hal::IrqId irq) {
     KernLockGuard guard;
     if (irq >= g_irq_lines.size()) return;
     g_irq_lines[irq].fire_tick = g_timer_ticks;
+    irq_look_for_stray(irq, g_irq_lines[irq]);
     const hal::CpuId cpu = current_cpu();
     const size_t cur = g_per_cpu[cpu].current_idx;
     bool preempt = false;
@@ -11324,7 +11454,8 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_hal = &ops;
     g_boot = &boot;
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
-    g_clock_due = ops.timer_now() + g_tick_interval;
+    g_clock_start = ops.timer_now();
+    g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
 #ifndef KRNL_VERSION

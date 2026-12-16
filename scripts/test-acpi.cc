@@ -6,6 +6,7 @@
 // test-acpi TABLE: TABLE is test-acpi.asl compiled with iasl.
 
 #include "acpi/core/events.h"
+#include "acpi/core/pci_routes.h"
 #include "hal/common/x86_idle.h"
 #include <cstdio>
 #include <cstdlib>
@@ -67,6 +68,11 @@ static bool access(void*, Space s, uint64_t a, uint32_t n, bool w, uint64_t* v) 
         uint8_t b = static_cast<uint8_t>(*v);
         const bool ok = n == 1 && ec.access(m, a, w, &b);
         return *v = b, ok;
+    }
+    if (s == kPciConfig) { // 00:1c.0 is a bridge to bus 2, 00:1c.1 is absent
+        const uint64_t fn = a >> 16, reg = a & 0xFFFF;
+        *v = fn == 0xE1 ? 0xFF : reg == 0x0E ? (fn == 0xE0 ? 0x81 : 0) : reg == 0x19 && fn == 0xE0 ? 2 : 0;
+        return n == 1 && !w;
     }
     if (s != kSystemIo) return false;
     if (a >= 0x500 && a < 0x508) {
@@ -151,6 +157,34 @@ static void test_devices(Aml& a) {
     CHECK(a.eval(a.child(d, "FIB"), &n, 1) && !a.error()); // and works again after the error
 }
 
+static std::string routes(Aml& a, std::string* problems) {
+    usr::Vec<abi::PciIrqRoute> r;
+    Text log;
+    CHECK(pci_routes(a, m, r, log));
+    problems->assign(log.data() ? log.data() : "", log.size());
+    std::string s;
+    for (const abi::PciIrqRoute& x : r) {
+        char b[64];
+        snprintf(b, sizeof(b), "%02x:%02x%c %u%s%s;", x.bus, x.slot, 'A' + x.pin - 1, x.line, x.flags & abi::kPciIrqLevel ? "L" : "E",
+                 x.flags & abi::kPciIrqLow ? "-" : "+");
+        s += b;
+    }
+    return s;
+}
+
+static void test_pci_routes(Aml& a) {
+    std::string problems;
+    // A is off and gets the line nobody uses, B keeps its own, C has one it does not offer. Pin 4 does not exist.
+    const std::string links = routes(a, &problems);
+    CHECK(links == "00:1dA 10L-;00:1aB 11L+;00:1aC 17E-;00:1aD 10L-;02:00A 16L-;");
+    CHECK(problems == "\\_SB.PCI0._PRT: wrong entry\n");
+    uint64_t v = 0;
+    CHECK(a.eval_int(a.find("\\PRTA"), &v) && v == 10 && a.eval_int(a.find("\\PRTB"), &v) && v == 11 && a.eval_int(a.find("\\PRTC"), &v) && v == 17);
+    const Ptr apic = a.make_int(1);
+    (void)a.eval(a.find("\\_PIC"), &apic, 1);
+    CHECK(routes(a, &problems) == "00:1dA 23L-;00:1aB 21L-;02:00A 16L-;" && problems.empty());
+}
+
 // --- Idle states ---
 
 namespace x86 = hal::x86;
@@ -226,6 +260,7 @@ int main(int argc, char** argv) {
         CHECK(a.init() && a.load(reinterpret_cast<const uint8_t*>(t.data()), t.size()));
         test_events(a);
         test_devices(a);
+        test_pci_routes(a);
     }
     test_osi();
     test_idle();

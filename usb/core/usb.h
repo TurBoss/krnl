@@ -215,7 +215,8 @@ struct UsbHcd {
     void    (*detach)(UsbHcd* hcd, uint8_t addr) = nullptr; // optional: forgets a removed device
     // Claims the line and turns completion interrupts on.
     bool    (*irq_enable)(UsbHcd* hcd, uint32_t irq) = nullptr;
-    void    (*irq_ack)(UsbHcd* hcd) = nullptr;
+    // Clears the interrupt; false when it was not this controller that raised one.
+    bool    (*irq_ack)(UsbHcd* hcd) = nullptr;
     void    (*stop)(UsbHcd* hcd) = nullptr; // halts the controller and frees it
 };
 
