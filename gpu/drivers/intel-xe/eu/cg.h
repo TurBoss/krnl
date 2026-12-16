@@ -32,7 +32,8 @@ struct Gen; // gen.h
 //  - CS: storage buffer b at kBtBuf + b (RAW buffer surface of whole dwords), image unit u at ImageAccess::bti (buffer
 //    surfaces of kImageTexels texels each from the start of the level). The push constants are cross-thread constants, followed
 //    per thread by a GRF of 16-bit local ids for each dimension in local_ids; invocation n runs on channel n % simd of
-//    thread n / simd.
+//    thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface instead, what generations before Gfx9 take, whose
+//    typed messages read too few formats.
 // Gfx7.5 differs in (docs/intel-xe.md, Gfx7.5 programs):
 //  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
 //  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
@@ -67,15 +68,17 @@ struct StreamOut {
     uint8_t index = 0, first = 0;
 };
 
-// How a compute shader accesses the texels of an image unit. Formats without typed messages are packed from R16_UINT or R32_UINT.
+// How a compute shader accesses the texels of an image unit. Formats without typed messages are packed from R16_UINT or R32_UINT
+// texels or from the dwords of a raw buffer.
 struct ImageAccess {
-    enum class Pack : uint8_t { kNative, kUnorm, kUint, kUfloat };
+    enum class Pack : uint8_t { kNative, kUnorm, kUint, kUfloat, kSnorm, kSint, kFloat }; // the last three: raw buffers only
     Pack pack = Pack::kNative;
     uint8_t channels = 4;           // kNative: stored channels
     uint8_t off[4] = {}, bits[4] = {}; // otherwise the bits of R, G, B and A, width 0 when absent
     bool srgb = false, integer = false;
     bool atomic = true;             // a 32-bit integer format
     uint8_t bti = 0, surfaces = 1;  // binding table entries
+    uint8_t bytes = 0, skew = 0;    // raw buffers: texel size, 0 for typed ones, and the offset of the first texel
 };
 
 struct CgOptions {
@@ -99,7 +102,7 @@ struct CgOptions {
     bool gs_pass = false;         // one primitive in and out, which keeps its topology: stream_pass() programs
     bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
-    const ImageAccess* images = nullptr; // CS: per unit, native access at kBtImage + unit without it
+    const ImageAccess* images = nullptr; // CS: per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
 };
 
 struct PushRef {

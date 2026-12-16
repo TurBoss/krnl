@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Source: Mesa src/intel/genxml (git ce19b2e1875bd70e1f2c335d3806ca71200609c2), gen75.xml (HSW, gen 7.5) with imports:
+// Source: Mesa src/intel/genxml (git 9b0f1c453816e08fb59ef10a6896a60ac15be554), gen75.xml (HSW, gen 7.5) with imports:
 //   gen75.xml
 //   gen70.xml
 //   gen60.xml
@@ -364,6 +364,142 @@ struct MI_STORE_REGISTER_MEM {
         dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
         dw[1] |= uint32_t(detail::a(RegisterAddress, 2, 22));
         dw[2] |= uint32_t(detail::a(MemoryAddress, 2, 31));
+    }
+};
+
+// instruction MI_LOAD_REGISTER_MEM (gen70.xml)
+struct MI_LOAD_REGISTER_MEM {
+    static constexpr uint32_t kLength = 3;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 1;
+    bool AsyncModeEnable = false;
+    bool UseGlobalGTT = false;
+    uint32_t MICommandOpcode = 41;
+    uint32_t CommandType = 0;
+    uint64_t RegisterAddress = 0;
+    uint64_t MemoryAddress = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(AsyncModeEnable, 21, 21));
+        dw[0] |= uint32_t(detail::u(UseGlobalGTT, 22, 22));
+        dw[0] |= uint32_t(detail::u(MICommandOpcode, 23, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::a(RegisterAddress, 2, 22));
+        dw[2] |= uint32_t(detail::a(MemoryAddress, 2, 31));
+    }
+};
+
+// instruction MI_LOAD_REGISTER_REG (gen75.xml)
+struct MI_LOAD_REGISTER_REG {
+    static constexpr uint32_t kLength = 3;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 1;
+    uint32_t MICommandOpcode = 42;
+    uint32_t CommandType = 0;
+    uint64_t SourceRegisterAddress = 0;
+    uint64_t DestinationRegisterAddress = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(MICommandOpcode, 23, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::a(SourceRegisterAddress, 2, 22));
+        dw[2] |= uint32_t(detail::a(DestinationRegisterAddress, 2, 22));
+    }
+};
+
+// struct MI_MATH_ALU_INSTRUCTION (gen75.xml)
+struct MI_MATH_ALU_INSTRUCTION {
+    static constexpr uint32_t kLength = 1;
+    static constexpr uint32_t MI_ALU_REG0 = 0;
+    static constexpr uint32_t MI_ALU_REG1 = 1;
+    static constexpr uint32_t MI_ALU_REG2 = 2;
+    static constexpr uint32_t MI_ALU_REG3 = 3;
+    static constexpr uint32_t MI_ALU_REG4 = 4;
+    static constexpr uint32_t MI_ALU_REG5 = 5;
+    static constexpr uint32_t MI_ALU_REG6 = 6;
+    static constexpr uint32_t MI_ALU_REG7 = 7;
+    static constexpr uint32_t MI_ALU_REG8 = 8;
+    static constexpr uint32_t MI_ALU_REG9 = 9;
+    static constexpr uint32_t MI_ALU_REG10 = 10;
+    static constexpr uint32_t MI_ALU_REG11 = 11;
+    static constexpr uint32_t MI_ALU_REG12 = 12;
+    static constexpr uint32_t MI_ALU_REG13 = 13;
+    static constexpr uint32_t MI_ALU_REG14 = 14;
+    static constexpr uint32_t MI_ALU_REG15 = 15;
+    static constexpr uint32_t MI_ALU_SRCA = 32;
+    static constexpr uint32_t MI_ALU_SRCB = 33;
+    static constexpr uint32_t MI_ALU_ACCU = 49;
+    static constexpr uint32_t MI_ALU_ZF = 50;
+    static constexpr uint32_t MI_ALU_CF = 51;
+    static constexpr uint32_t MI_ALU_NOOP = 0;
+    static constexpr uint32_t MI_ALU_LOAD = 128;
+    static constexpr uint32_t MI_ALU_LOADINV = 1152;
+    static constexpr uint32_t MI_ALU_LOAD0 = 129;
+    static constexpr uint32_t MI_ALU_LOAD1 = 1153;
+    static constexpr uint32_t MI_ALU_ADD = 256;
+    static constexpr uint32_t MI_ALU_SUB = 257;
+    static constexpr uint32_t MI_ALU_AND = 258;
+    static constexpr uint32_t MI_ALU_OR = 259;
+    static constexpr uint32_t MI_ALU_XOR = 260;
+    static constexpr uint32_t MI_ALU_STORE = 384;
+    static constexpr uint32_t MI_ALU_STOREINV = 1408;
+    uint32_t Operand2 = 0;
+    uint32_t Operand1 = 0;
+    uint32_t ALUOpcode = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(Operand2, 0, 9));
+        dw[0] |= uint32_t(detail::u(Operand1, 10, 19));
+        dw[0] |= uint32_t(detail::u(ALUOpcode, 20, 31));
+    }
+};
+
+// instruction MI_MATH (gen75.xml)
+struct MI_MATH {
+    static constexpr uint32_t kLength = 1;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 0;
+    uint32_t MICommandOpcode = 26;
+    uint32_t CommandType = 0;
+    // variable length: 32-bit elements from dword 1 bit 0, appended by the caller:
+    //   Instruction (bits 0..31, MI_MATH_ALU_INSTRUCTION)
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 5));
+        dw[0] |= uint32_t(detail::u(MICommandOpcode, 23, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+    }
+};
+
+// instruction MI_PREDICATE (gen70.xml)
+struct MI_PREDICATE {
+    static constexpr uint32_t kLength = 1;
+    static constexpr uint32_t kBias = 1;
+    static constexpr uint32_t COMPARE_TRUE = 0;
+    static constexpr uint32_t COMPARE_FALSE = 1;
+    static constexpr uint32_t COMPARE_SRCS_EQUAL = 2;
+    static constexpr uint32_t COMPARE_DELTAS_EQUAL = 3;
+    static constexpr uint32_t COMBINE_SET = 0;
+    static constexpr uint32_t COMBINE_AND = 1;
+    static constexpr uint32_t COMBINE_OR = 2;
+    static constexpr uint32_t COMBINE_XOR = 3;
+    static constexpr uint32_t LOAD_KEEP = 0;
+    static constexpr uint32_t LOAD_LOAD = 2;
+    static constexpr uint32_t LOAD_LOADINV = 3;
+    uint32_t CompareOperation = 0;
+    uint32_t CombineOperation = 0;
+    uint32_t LoadOperation = 0;
+    uint32_t MICommandOpcode = 12;
+    uint32_t CommandType = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(CompareOperation, 0, 1));
+        dw[0] |= uint32_t(detail::u(CombineOperation, 3, 4));
+        dw[0] |= uint32_t(detail::u(LoadOperation, 6, 7));
+        dw[0] |= uint32_t(detail::u(MICommandOpcode, 23, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
     }
 };
 
@@ -2883,6 +3019,218 @@ struct T3DPRIMITIVE {
     }
 };
 
+// instruction MEDIA_VFE_STATE (gen75.xml)
+struct MEDIA_VFE_STATE {
+    static constexpr uint32_t kLength = 8;
+    static constexpr uint32_t kBias = 2;
+    static constexpr uint32_t MaintainingOpenGatewayForwardMsgCloseGatewayprotocollegacymode = 0;
+    static constexpr uint32_t BypassingOpenGatewayCloseGatewayprotocol = 1;
+    static constexpr uint32_t Maintainingtheexistingtimestampstate = 0;
+    static constexpr uint32_t Resettingrelativetimerandlatchingtheglobaltimestamp = 1;
+    static constexpr uint32_t StallingScoreboard = 0;
+    static constexpr uint32_t NonStallingScoreboard = 1;
+    static constexpr uint32_t Scoreboarddisabled = 0;
+    static constexpr uint32_t Scoreboardenabled = 1;
+    uint32_t DWordLength = 6;
+    uint32_t SubOpcode = 0;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t PerThreadScratchSpace = 0;
+    uint32_t StackSize = 0;
+    uint64_t ScratchSpaceBasePointer = 0;
+    bool GPGPUMode = false;
+    uint32_t BypassGatewayControl = 0;
+    uint32_t ResetGatewayTimer = 0;
+    uint32_t NumberofURBEntries = 0;
+    uint32_t MaximumNumberofThreads = 0;
+    uint32_t HalfSliceDisable = 0;
+    uint32_t CURBEAllocationSize = 0;
+    uint32_t URBEntryAllocationSize = 0;
+    uint32_t ScoreboardMask = 0;
+    uint32_t ScoreboardType = 0;
+    uint32_t ScoreboardEnable = 0;
+    int32_t Scoreboard0DeltaX = 0;
+    int32_t Scoreboard0DeltaY = 0;
+    int32_t Scoreboard1DeltaX = 0;
+    int32_t Scoreboard1DeltaY = 0;
+    int32_t Scoreboard2DeltaX = 0;
+    int32_t Scoreboard2DeltaY = 0;
+    int32_t Scoreboard3DeltaX = 0;
+    int32_t Scoreboard3DeltaY = 0;
+    int32_t Scoreboard4DeltaX = 0;
+    int32_t Scoreboard4DeltaY = 0;
+    int32_t Scoreboard5DeltaX = 0;
+    int32_t Scoreboard5DeltaY = 0;
+    int32_t Scoreboard6DeltaX = 0;
+    int32_t Scoreboard6DeltaY = 0;
+    int32_t Scoreboard7DeltaX = 0;
+    int32_t Scoreboard7DeltaY = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(PerThreadScratchSpace, 0, 3));
+        dw[1] |= uint32_t(detail::u(StackSize, 4, 7));
+        dw[1] |= uint32_t(detail::a(ScratchSpaceBasePointer, 10, 31));
+        dw[2] |= uint32_t(detail::u(GPGPUMode, 2, 2));
+        dw[2] |= uint32_t(detail::u(BypassGatewayControl, 6, 6));
+        dw[2] |= uint32_t(detail::u(ResetGatewayTimer, 7, 7));
+        dw[2] |= uint32_t(detail::u(NumberofURBEntries, 8, 15));
+        dw[2] |= uint32_t(detail::u(MaximumNumberofThreads, 16, 31));
+        dw[3] |= uint32_t(detail::u(HalfSliceDisable, 0, 1));
+        dw[4] |= uint32_t(detail::u(CURBEAllocationSize, 0, 15));
+        dw[4] |= uint32_t(detail::u(URBEntryAllocationSize, 16, 31));
+        dw[5] |= uint32_t(detail::u(ScoreboardMask, 0, 7));
+        dw[5] |= uint32_t(detail::u(ScoreboardType, 30, 30));
+        dw[5] |= uint32_t(detail::u(ScoreboardEnable, 31, 31));
+        dw[6] |= uint32_t(detail::i(Scoreboard0DeltaX, 0, 3));
+        dw[6] |= uint32_t(detail::i(Scoreboard0DeltaY, 4, 7));
+        dw[6] |= uint32_t(detail::i(Scoreboard1DeltaX, 8, 11));
+        dw[6] |= uint32_t(detail::i(Scoreboard1DeltaY, 12, 15));
+        dw[6] |= uint32_t(detail::i(Scoreboard2DeltaX, 16, 19));
+        dw[6] |= uint32_t(detail::i(Scoreboard2DeltaY, 20, 23));
+        dw[6] |= uint32_t(detail::i(Scoreboard3DeltaX, 24, 27));
+        dw[6] |= uint32_t(detail::i(Scoreboard3DeltaY, 28, 31));
+        dw[7] |= uint32_t(detail::i(Scoreboard4DeltaX, 0, 3));
+        dw[7] |= uint32_t(detail::i(Scoreboard4DeltaY, 4, 7));
+        dw[7] |= uint32_t(detail::i(Scoreboard5DeltaX, 8, 11));
+        dw[7] |= uint32_t(detail::i(Scoreboard5DeltaY, 12, 15));
+        dw[7] |= uint32_t(detail::i(Scoreboard6DeltaX, 16, 19));
+        dw[7] |= uint32_t(detail::i(Scoreboard6DeltaY, 20, 23));
+        dw[7] |= uint32_t(detail::i(Scoreboard7DeltaX, 24, 27));
+        dw[7] |= uint32_t(detail::i(Scoreboard7DeltaY, 28, 31));
+    }
+};
+
+// instruction MEDIA_CURBE_LOAD (gen60.xml)
+struct MEDIA_CURBE_LOAD {
+    static constexpr uint32_t kLength = 4;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 2;
+    uint32_t SubOpcode = 1;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t CURBETotalDataLength = 0;
+    uint32_t CURBEDataStartAddress = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[2] |= uint32_t(detail::u(CURBETotalDataLength, 0, 16));
+        dw[3] |= uint32_t(detail::u(CURBEDataStartAddress, 0, 31));
+    }
+};
+
+// instruction MEDIA_INTERFACE_DESCRIPTOR_LOAD (gen60.xml)
+struct MEDIA_INTERFACE_DESCRIPTOR_LOAD {
+    static constexpr uint32_t kLength = 4;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 2;
+    uint32_t SubOpcode = 2;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t InterfaceDescriptorTotalLength = 0;
+    uint64_t InterfaceDescriptorDataStartAddress = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[2] |= uint32_t(detail::u(InterfaceDescriptorTotalLength, 0, 16));
+        dw[3] |= uint32_t(detail::a(InterfaceDescriptorDataStartAddress, 0, 31));
+    }
+};
+
+// instruction MEDIA_STATE_FLUSH (gen75.xml)
+struct MEDIA_STATE_FLUSH {
+    static constexpr uint32_t kLength = 2;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 0;
+    uint32_t SubOpcode = 4;
+    uint32_t MediaCommandOpcode = 0;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t InterfaceDescriptorOffset = 0;
+    uint32_t WatermarkRequired = 0;
+    bool FlushtoGO = false;
+    bool DisablePreemption = false;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 15));
+        dw[0] |= uint32_t(detail::u(SubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(InterfaceDescriptorOffset, 0, 5));
+        dw[1] |= uint32_t(detail::u(WatermarkRequired, 6, 6));
+        dw[1] |= uint32_t(detail::u(FlushtoGO, 7, 7));
+        dw[1] |= uint32_t(detail::u(DisablePreemption, 8, 8));
+    }
+};
+
+// instruction GPGPU_WALKER (gen75.xml)
+struct GPGPU_WALKER {
+    static constexpr uint32_t kLength = 11;
+    static constexpr uint32_t kBias = 2;
+    static constexpr uint32_t SIMD8 = 0;
+    static constexpr uint32_t SIMD16 = 1;
+    static constexpr uint32_t SIMD32 = 2;
+    uint32_t DWordLength = 9;
+    bool PredicateEnable = false;
+    bool IndirectParameterEnable = false;
+    uint32_t SubOpcodeA = 5;
+    uint32_t MediaCommandOpcode = 1;
+    uint32_t Pipeline = 2;
+    uint32_t CommandType = 3;
+    uint32_t InterfaceDescriptorOffset = 0;
+    uint32_t ThreadWidthCounterMaximum = 0;
+    uint32_t ThreadHeightCounterMaximum = 0;
+    uint32_t ThreadDepthCounterMaximum = 0;
+    uint32_t SIMDSize = 0;
+    uint32_t ThreadGroupIDStartingX = 0;
+    uint32_t ThreadGroupIDXDimension = 0;
+    uint32_t ThreadGroupIDStartingY = 0;
+    uint32_t ThreadGroupIDYDimension = 0;
+    uint32_t ThreadGroupIDStartingZ = 0;
+    uint32_t ThreadGroupIDZDimension = 0;
+    uint32_t RightExecutionMask = 0;
+    uint32_t BottomExecutionMask = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(PredicateEnable, 8, 8));
+        dw[0] |= uint32_t(detail::u(IndirectParameterEnable, 10, 10));
+        dw[0] |= uint32_t(detail::u(SubOpcodeA, 16, 23));
+        dw[0] |= uint32_t(detail::u(MediaCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(Pipeline, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(InterfaceDescriptorOffset, 0, 5));
+        dw[2] |= uint32_t(detail::u(ThreadWidthCounterMaximum, 0, 5));
+        dw[2] |= uint32_t(detail::u(ThreadHeightCounterMaximum, 8, 13));
+        dw[2] |= uint32_t(detail::u(ThreadDepthCounterMaximum, 16, 21));
+        dw[2] |= uint32_t(detail::u(SIMDSize, 30, 31));
+        dw[3] |= uint32_t(detail::u(ThreadGroupIDStartingX, 0, 31));
+        dw[4] |= uint32_t(detail::u(ThreadGroupIDXDimension, 0, 31));
+        dw[5] |= uint32_t(detail::u(ThreadGroupIDStartingY, 0, 31));
+        dw[6] |= uint32_t(detail::u(ThreadGroupIDYDimension, 0, 31));
+        dw[7] |= uint32_t(detail::u(ThreadGroupIDStartingZ, 0, 31));
+        dw[8] |= uint32_t(detail::u(ThreadGroupIDZDimension, 0, 31));
+        dw[9] |= uint32_t(detail::u(RightExecutionMask, 0, 31));
+        dw[10] |= uint32_t(detail::u(BottomExecutionMask, 0, 31));
+    }
+};
+
 // struct RENDER_SURFACE_STATE (gen75.xml)
 struct RENDER_SURFACE_STATE {
     static constexpr uint32_t kLength = 8;
@@ -3330,6 +3678,61 @@ struct COLOR_CALC_STATE {
     }
 };
 
+// struct INTERFACE_DESCRIPTOR_DATA (gen75.xml)
+struct INTERFACE_DESCRIPTOR_DATA {
+    static constexpr uint32_t kLength = 8;
+    static constexpr uint32_t IEEE754 = 0;
+    static constexpr uint32_t Alternate = 1;
+    static constexpr uint32_t NormalPriority = 0;
+    static constexpr uint32_t HighPriority = 1;
+    static constexpr uint32_t Nosamplersused = 0;
+    static constexpr uint32_t Between1and4samplersused = 1;
+    static constexpr uint32_t Between5and8samplersused = 2;
+    static constexpr uint32_t Between9and12samplersused = 3;
+    static constexpr uint32_t Between13and16samplersused = 4;
+    static constexpr uint32_t RTNE = 0;
+    static constexpr uint32_t RU = 1;
+    static constexpr uint32_t RD = 2;
+    static constexpr uint32_t RTZ = 3;
+    uint64_t KernelStartPointer = 0;
+    bool SoftwareExceptionEnable = false;
+    bool MaskStackExceptionEnable = false;
+    bool IllegalOpcodeExceptionEnable = false;
+    uint32_t FloatingPointMode = 0;
+    uint32_t ThreadPriority = 0;
+    bool SingleProgramFlow = false;
+    uint32_t SamplerCount = 0;
+    uint64_t SamplerStatePointer = 0;
+    uint32_t BindingTableEntryCount = 0;
+    uint64_t BindingTablePointer = 0;
+    uint32_t ConstantURBEntryReadLength = 0;
+    uint32_t NumberofThreadsinGPGPUThreadGroup = 0;
+    uint32_t SharedLocalMemorySize = 0;
+    bool BarrierEnable = false;
+    uint32_t RoundingMode = 0;
+    uint32_t CrossThreadConstantDataReadLength = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::a(KernelStartPointer, 6, 31));
+        dw[1] |= uint32_t(detail::u(SoftwareExceptionEnable, 7, 7));
+        dw[1] |= uint32_t(detail::u(MaskStackExceptionEnable, 11, 11));
+        dw[1] |= uint32_t(detail::u(IllegalOpcodeExceptionEnable, 13, 13));
+        dw[1] |= uint32_t(detail::u(FloatingPointMode, 16, 16));
+        dw[1] |= uint32_t(detail::u(ThreadPriority, 17, 17));
+        dw[1] |= uint32_t(detail::u(SingleProgramFlow, 18, 18));
+        dw[2] |= uint32_t(detail::u(SamplerCount, 2, 4));
+        dw[2] |= uint32_t(detail::a(SamplerStatePointer, 5, 31));
+        dw[3] |= uint32_t(detail::u(BindingTableEntryCount, 0, 4));
+        dw[3] |= uint32_t(detail::a(BindingTablePointer, 5, 15));
+        dw[4] |= uint32_t(detail::u(ConstantURBEntryReadLength, 16, 31));
+        dw[5] |= uint32_t(detail::u(NumberofThreadsinGPGPUThreadGroup, 0, 7));
+        dw[5] |= uint32_t(detail::u(SharedLocalMemorySize, 16, 20));
+        dw[5] |= uint32_t(detail::u(BarrierEnable, 21, 21));
+        dw[5] |= uint32_t(detail::u(RoundingMode, 22, 23));
+        dw[6] |= uint32_t(detail::u(CrossThreadConstantDataReadLength, 0, 7));
+    }
+};
+
 // register L3CNTLREG2 (gen75.xml)
 struct L3CNTLREG2 {
     static constexpr uint32_t kLength = 1;
@@ -3465,29 +3868,6 @@ struct PS_INVOCATION_COUNT {
     void pack(uint32_t* dw) const {
         for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
         detail::put2(dw + 0, detail::u(PSInvocationCountReport, 0, 63));
-    }
-};
-
-// instruction MI_LOAD_REGISTER_MEM (gen70.xml)
-struct MI_LOAD_REGISTER_MEM {
-    static constexpr uint32_t kLength = 3;
-    static constexpr uint32_t kBias = 2;
-    uint32_t DWordLength = 1;
-    bool AsyncModeEnable = false;
-    bool UseGlobalGTT = false;
-    uint32_t MICommandOpcode = 41;
-    uint32_t CommandType = 0;
-    uint64_t RegisterAddress = 0;
-    uint64_t MemoryAddress = 0;
-    void pack(uint32_t* dw) const {
-        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
-        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
-        dw[0] |= uint32_t(detail::u(AsyncModeEnable, 21, 21));
-        dw[0] |= uint32_t(detail::u(UseGlobalGTT, 22, 22));
-        dw[0] |= uint32_t(detail::u(MICommandOpcode, 23, 28));
-        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
-        dw[1] |= uint32_t(detail::a(RegisterAddress, 2, 22));
-        dw[2] |= uint32_t(detail::a(MemoryAddress, 2, 31));
     }
 };
 

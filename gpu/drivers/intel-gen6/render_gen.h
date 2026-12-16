@@ -17,4 +17,6 @@ struct StateGen {
 };
 extern const StateGen kState60, kState75;
 
+inline uint32_t subslices(const Device& d) { return 1u << (d.chip->gt - 1); } // of Haswell
+
 } // namespace fb::gen6
