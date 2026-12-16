@@ -87,16 +87,19 @@ struct Ring {
 struct Prog {
     G80Program p;
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
-    gpu::Vec<gpu::shader::Io> io; // module inputs (FP) or outputs (VP) for linkage
+    gpu::Vec<gpu::shader::Io> io; // module inputs (FP) or outputs (VP, GP) for linkage
+    gpu::Vec<gpu::shader::Io> gp_in; // GP: module inputs
+    gpu::shader::GsPrim gs_in_prim = gpu::shader::GsPrim::kPoints; // GP: primitives it takes
     uint32_t off = 0, bytes = 0;
     uint32_t last_use = 0; // fence sequence of the last draw using the code
     bool evictable = false; // keeps its code (unrelocated) to upload again after an eviction; bytes 0 while evicted
     bool color0_all = false;
     // In-driver TG4 / LODQ (shader::lower_gather_lodq): hardware unit u with gather_mask bit u samples unit
     // gather_src[u]'s texture with its nearest filtering copy; program c[lodq_cb] (0 = none) holds the LODQ
-    // parameters of units [0, lodq_units).
-    uint32_t gather_mask = 0;
-    uint8_t gather_src[16] = {};
+    // parameters of units [0, lodq_units). Seamless cube filtering: hardware unit u with seam_mask bit u reads
+    // the nearest texels of seam_src[u]'s texture (pipe::seam_sampler, seam_shadow: compared in the shader).
+    uint32_t gather_mask = 0, seam_mask = 0, seam_shadow = 0;
+    uint8_t gather_src[16] = {}, seam_src[16] = {};
     // Pipe sampler unit bound to hardware unit u (units from 16 up take free bindings)
     uint8_t unit_src[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint32_t lodq_cb = 0, lodq_units = 0;
@@ -114,9 +117,13 @@ struct ZSurf {
     bool active = false;
     uint8_t fmt = 0; // ZetaFmt
     uint64_t va = 0; // set: bound in place at this address (multisampled depth), no copy
+    // layered target: layers images src_stride apart in the BO and layer_bytes apart in the copy
+    uint32_t layers = 1;
+    uint64_t src_stride = 0, layer_bytes = 0;
 };
 enum ZetaFmt : uint8_t { kZetaFmtZ24S8, kZetaFmtZ32, kZetaFmtZ32S8, kZetaFmtNone = 0xff };
 inline uint32_t zeta_bpp(const ZSurf& z) { return z.fmt == kZetaFmtZ32S8 ? 8 : 4; }
+inline uint64_t zeta_span(const ZSurf& z) { return z.src_stride * (z.layers - 1) + uint64_t{z.pitch_px} * zeta_bpp(z) * z.height; }
 // Window of the zeta storage type of a ZetaFmt (vm.cc)
 inline uint64_t zeta_view(uint8_t fmt) { return fmt == kZetaFmtZ32 ? kVmZ32Base : fmt == kZetaFmtZ32S8 ? kVmZ32S8Base : kVmZetaBase; }
 // Mesa copies depth formats on M2MF: the 2D engine traps (PROP) in ZF32_X24S8 pages on the G86, Z24S8 copies on 2D
@@ -140,7 +147,12 @@ struct CSurf {
     bool clean = false; // the copy equals the pitch surface and is reused without a load
     // 16-byte texels: BLOCKLINEAR_128 storage through kVmColor128Base, copied as RGBA32_FLOAT (w a multiple of 4)
     bool b128 = false;
+    // layered target: layers images src_stride apart in the BO and layer_bytes apart in the copy (layer 0 at its base)
+    uint32_t layers = 1;
+    uint64_t src_stride = 0, layer_bytes = 0;
 };
+// Pitch bytes the copy stands for
+inline uint64_t csurf_span(const CSurf& c) { return c.src_stride * (c.layers - 1) + uint64_t{c.pitch_px} * 4 * c.h; }
 
 // Raw 2D copy of a fixed-function texture whose row pitch is not a multiple of the 64 bytes linear TICs
 // need (Mesa nv50_miptree_init_layout_linear), or whose base is not 256-byte aligned.
@@ -216,6 +228,8 @@ enum : uint32_t {
     mFpCtrl196c = 0x196c, mSemanticViewport = 0x0fd4, mLayer = 0x15cc, mDepthClipNegZ = 0x0d7c,
     mVtxAttr4f = 0x0500, mStencilBackRef = 0x0f54, mBlendColor = 0x131c, mPolyOffsetFactor = 0x156c,
     mPolyOffsetUnits = 0x15bc, mPolyOffsetClamp = 0x187c, mVbElementU8Setup = 0x1300, mVbElementU8 = 0x1304,
+    mGpStartId = 0x1410, mGpVertexOutputCount = 0x1420, mGpRegAllocTemp = 0x17a0, mGpRegAllocResult = 0x17a8,
+    mGpResultMapSize = 0x17ac, mGpOutputPrimitiveType = 0x17b0, mGpResultMap = 0x17fc,
     mVbInstanceBase = 0x1438, mVbElementU32 = 0x15e8, mVbElementU16Setup = 0x15ec, mVbElementU16 = 0x15f0,
 };
 // 2D methods (nv50_2d.xml.h)
@@ -224,8 +238,8 @@ inline constexpr uint32_t kSifcChunk = 1792;
 // M2MF methods (nv_m2mf.xml.h)
 inline constexpr uint32_t kM2mfDmaNotify = 0x0180;
 
-inline constexpr uint32_t kStageVp = 0, kStageFp = 2, kStageCp = 3; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
-inline constexpr uint32_t kProgVp = 0x00, kProgFp = 0x30;  // SET_PROGRAM_CB program field
+inline constexpr uint32_t kStageVp = 0, kStageGp = 1, kStageFp = 2, kStageCp = 3; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
+inline constexpr uint32_t kProgVp = 0x00, kProgGp = 0x20, kProgFp = 0x30;  // SET_PROGRAM_CB program field
 
 inline constexpr uint32_t cb_index(uint32_t stage, uint32_t slot) { return stage * kCbSlots + slot; }
 // Driver buffers in the constant segment: per stage c[0], c[1] (kCbUniformBytes), then c[2..15]
@@ -348,9 +362,12 @@ void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
 // rs_flags: kPipeRsTwoSide, kPipeRsProgPointSize and kPipeRsPointSprite of the draw
 // so: captured outputs get STRMOUT_MAP entries. pb nullptr only counts the slots; 0: they do not fit.
+// With a GP, GP_RESULT_MAP links it to the FP and VP_RESULT_MAP the VP to its inputs (nv50_gp_linkage_validate).
 uint32_t emit_linkage(Pb* pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0, uint32_t clip_enable = 0,
-                      const gpu::pipe::StreamOut* so = nullptr);
-inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9 + 17;
+                      const gpu::pipe::StreamOut* so = nullptr, const Prog* gp = nullptr);
+inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9 + 17 + 2 + 18;
+// GP inputs fit VP_RESULT_MAP, from VP results below its constants 0x40 / 0x41
+bool gp_linkage_ok(const Prog& vp, const Prog& gp);
 // STRMOUT_BUFFERS_CTRL and the per buffer component counts and STRMOUT_MAP offsets
 struct SoLayout {
     uint32_t ctrl, size, num[abi::kPipeMaxStreamBuffers], base[abi::kPipeMaxStreamBuffers];
@@ -360,21 +377,24 @@ bool so_layout(const gpu::pipe::StreamOut& so, SoLayout& l);
 // FP inputs), though VP_RESULT_MAP holds 17 words.
 inline constexpr uint32_t kVaryingSlots = 60;
 inline constexpr uint32_t kLinkSlots = 4 + kVaryingSlots;
+inline constexpr uint32_t kGpOutputComponents = 1024; // PipeCaps max_gs_vec4s * 4 (Mesa nv50)
 static_assert(kLinkSlots <= 17 * 4, "VP_RESULT_MAP words in kLinkageWords");
 void emit_program(Pb& pb, const Prog& pr);
-inline constexpr uint32_t kProgramWords = 16;
+inline constexpr uint32_t kProgramWords = 16; // a GP takes 10
 void zeta_bind(Pb& pb, const ZSurf* z);
 inline constexpr uint32_t kZetaWords = 12;
 // Colour copy of a pitch target / zeta copy of a Z24S8 BO, made current (`fill`: overwritten completely by the caller).
 CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px);
-CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128 = false);
+CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill, bool b128 = false,
+                     uint32_t layers = 1, uint64_t src_stride = 0);
 inline uint64_t csurf_va(const CSurf& c) { return (c.b128 ? kVmColor128Base : kVmColorBase) + c.mem.vram; }
 // The copy written back and its pitch surface used instead: 2D and fixed-function users of 4-byte texels.
 bool csurf_unwide(Device& d, CSurf*& c);
 ZSurf* zeta_find(Accel& a, uint64_t key);
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt = kZetaFmtZ24S8);
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt = kZetaFmtZ24S8,
+                    uint32_t layers = 1, uint64_t src_stride = 0);
 // Zeta for counting samples of draws without depth: the G86 counts none while zeta is disabled.
-ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height);
+ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height, uint32_t layers = 1);
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
 void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: padded copies stale
@@ -398,6 +418,6 @@ inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base :
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 2 + 6 + 4 + 2 * kCbSlots * 4; // + constant buffer object restores
+inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 2 + 6 + 4 + 3 * kCbSlots * 4; // + constant buffer object restores (VP, FP, GP)
 
 } // namespace fb::nvt
