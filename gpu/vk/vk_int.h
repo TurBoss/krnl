@@ -201,6 +201,7 @@ struct Pipeline {
     abi::PipePrim prim = abi::PipePrim::kTriangles;
     bool prim_ok = true, restart = false, discard = false;
     uint32_t samples = 1, sample_mask = ~0u, sample_flags = 0; // flags: abi::kPipeMs*
+    float min_shading = 0;
     Vec<VkVertexInputBindingDescription> bindings;
     Vec<VkVertexInputAttributeDescription> attribs;
     VkViewport viewport{};

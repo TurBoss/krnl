@@ -142,6 +142,7 @@ struct SpirvOptions {
     bool cube_arrays = true; // the device has cube map arrays (Vulkan imageCubeArray)
     bool tex_offsets = false; // the driver takes constant texel offsets in Inst::offset (else coordinate shifts)
     bool dual_source = false; // outputs with Index 1 at Location 0 (Vulkan dualSrcBlend)
+    bool sample_shading = false; // SampleId, SamplePosition, SampleMask, Sample inputs and interpolateAt*()
     bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
 };
 

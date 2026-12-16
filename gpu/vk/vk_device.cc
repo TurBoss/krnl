@@ -75,6 +75,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.imageCubeArray = (f & abi::kPipeFeatTexCubeArray) ? VK_TRUE : VK_FALSE;
     s.independentBlend = (f & abi::kPipeFeatIndepBlend) ? VK_TRUE : VK_FALSE;
     s.dualSrcBlend = (f & abi::kPipeFeatDualSrc) ? VK_TRUE : VK_FALSE;
+    s.sampleRateShading = (p->inst->conn.pipe.features2 & abi::kPipeFeat2SampleShading) ? VK_TRUE : VK_FALSE;
     s.logicOp = VK_TRUE;
     s.multiDrawIndirect = VK_TRUE;
     s.drawIndirectFirstInstance = VK_TRUE;

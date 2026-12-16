@@ -554,7 +554,8 @@ struct Exec {
         const uint32_t lo[3] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetLogicOp, 3), p.cb.logicOpEnable ? 1u : 0u,
                                 p.cb.logicOpEnable ? static_cast<uint32_t>(p.cb.logicOp) : static_cast<uint32_t>(abi::PipeLogicOp::kCopy)};
         emit(lo);
-        const uint32_t sm[3] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSamples, 3), p.sample_mask, p.sample_flags};
+        const uint32_t sm[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSamples, 4), p.sample_mask, p.sample_flags,
+                                __builtin_bit_cast(uint32_t, p.min_shading)};
         emit(sm);
         if (!is_dyn(VK_DYNAMIC_STATE_VIEWPORT)) vp = p.viewport;
         if (!is_dyn(VK_DYNAMIC_STATE_SCISSOR)) sc = p.scissor;

@@ -240,6 +240,7 @@ struct PipeDesc {
     VkPipelineCache cache = VK_NULL_HANDLE;
     uint32_t samples = 1, sample_mask = ~0u;
     bool alpha_to_coverage = false, alpha_to_one = false;
+    bool sample_shading = false;
 };
 
 VkPipeline make_pipeline(const PipeDesc& d) {
@@ -270,6 +271,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(d.samples), ms.pSampleMask = &d.sample_mask;
     ms.alphaToCoverageEnable = d.alpha_to_coverage, ms.alphaToOneEnable = d.alpha_to_one;
+    ms.sampleShadingEnable = d.sample_shading, ms.minSampleShading = 1.0f;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.depthTestEnable = d.depth, ds.depthWriteEnable = d.depth && d.depth_write, ds.depthCompareOp = d.depth_op;
     ds.stencilTestEnable = d.stencil, ds.front = ds.back = d.st, ds.maxDepthBounds = 1.0f;
@@ -2762,6 +2764,116 @@ void test_alpha_coverage_1x() {
     free_image(rt);
 }
 
+// Standard sample locations in 1/16 pixel
+const uint8_t* sample_pos(uint32_t n) {
+    static constexpr uint8_t k2[] = {12, 12, 4, 4}, k4[] = {6, 2, 14, 6, 2, 10, 10, 14};
+    static constexpr uint8_t k8[] = {9, 5, 7, 11, 13, 9, 5, 3, 3, 13, 1, 7, 11, 15, 15, 1};
+    static constexpr uint8_t k16[] = {9, 9, 7, 5, 5, 10, 12, 7, 3, 6, 10, 13, 13, 11, 11, 3, 6, 14, 8, 1, 4, 2, 2, 12, 0, 8, 15, 4, 14, 15, 1, 0};
+    return n == 2 ? k2 : n == 4 ? k4 : n == 8 ? k8 : k16;
+}
+
+// SampleId, SamplePosition, SampleMask, sample inputs, interpolateAt*() and minSampleShading, read back sample by sample
+void test_sample_shading(uint32_t n) {
+    static char name[32];
+    snprintf(name, sizeof(name), "sample-shading-%ux", n);
+    g_test = name;
+    if (!C.features.sampleRateShading || !(C.props.limits.sampledImageColorSampleCounts & n)) {
+        printf("[vksuite] no sample rate shading\n");
+        return;
+    }
+    if (!C.props.limits.standardSampleLocations) return;
+    const VkImageUsageFlags u = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    Img ms = make_image(kColorFmt, W, H, u, VK_IMAGE_TILING_OPTIMAL, 0, n);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_ms_pass(n, VK_FORMAT_UNDEFINED, false), out = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &ms.view, 1), ofb = make_fb(out, &rt.view, 1);
+    VkShaderModule vs = MODULE(kSpv_sample_vert), fs[3] = {MODULE(kSpv_sample_frag), MODULE(kSpv_interp_frag), MODULE(kSpv_coord_frag)};
+    const VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    PipeDesc od;
+    od.rp = out;
+    ImagePass ip = make_image_pass(kSpv_ms_fetch_frag, sizeof(kSpv_ms_fetch_frag), type, od);
+    image_pass_view(ip, type, ms.view);
+    const VkSpecializationMapEntry me{0, 0, 4};
+    const VkSpecializationInfo si{1, &me, 4, &n};
+    const uint8_t* pos = sample_pos(n);
+    constexpr float kEdge = 31.4f; // the last row is covered partially
+    const float y1 = kEdge / 16.0f - 1.0f, v[12] = {-1, -1, 1, -1, 1, y1, -1, -1, 1, y1, -1, y1};
+    memcpy(G.vb.map, v, sizeof(v));
+    for (uint32_t k = 0; k < 4; ++k) { // coord.frag without and with minSampleShading
+        PipeDesc pd;
+        pd.vs = vs, pd.fs = fs[k < 2 ? k : 2], pd.layout = G.push_layout, pd.rp = rp, pd.samples = n, pd.color_input = false;
+        pd.sample_shading = k == 3, pd.fs_spec = k < 2 ? &si : nullptr;
+        VkPipeline p = make_pipeline(pd);
+        begin();
+        const VkClearValue cc = clear_color(0, 0, 1, 0);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        bind_vb();
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        barrier(ms, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        begin_pass(out, ofb, &cc, 1);
+        draw_image_pass(ip);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        auto at = [](int x, int y, int b) { // 1/16 pixel
+            auto c = [](int s) { return static_cast<uint8_t>((s * 255 + 8) / 16); };
+            return Rgba{c(x), c(y), static_cast<uint8_t>(b), 255};
+        };
+        const Rgba clear{0, 0, 255, 0}, white{255, 255, 255, 255};
+        uint32_t bad[8]{};
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                const uint32_t i = x * n / W, band = y / 4, o = x & (n - 1), m = x & 15; // i: sample shown here
+                const int sx = pos[2 * i], sy = pos[2 * i + 1];
+                const Rgba g = px[y * W + x];
+                Rgba want = clear;
+                if (y + 1 == H && static_cast<float>(sy) >= 16 * (kEdge - 31)) {
+                    // not covered
+                } else if (k >= 2) {
+                    want = k == 2 ? at(8, 8, 0) : at(sx, sy, 0);
+                } else if (band == 7) { // anywhere in the covered part of the pixel
+                    const int lim = y + 1 == H ? 104 : 256;
+                    bad[band] += !(g.b == 255 && g.a == 255 && g.g <= lim);
+                    continue;
+                } else if (k == 0) {
+                    const uint32_t j = n - 1 - i;
+                    want = band == 0 ? at(sx, sy, static_cast<int>(i * 255 / 16)) : band == 3 ? at(pos[2 * j], pos[2 * j + 1], 255)
+                         : band == 5 ? (0x5 >> i & 1 ? white : clear) : band == 6 ? Rgba{255, 255, 0, 255} : at(sx, sy, 255);
+                } else if (band == 6) { // at least the sample itself, none outside the pixel
+                    const uint32_t mask = g.r | static_cast<uint32_t>(g.g) << 8;
+                    bad[band] += !(mask >> i & 1) || mask >> n || g.a != 255;
+                    continue;
+                } else {
+                    want = band == 0 ? at(pos[2 * o], pos[2 * o + 1], 255) : band == 1 ? at(pos[2], pos[3], 255) : band == 2 ? at(12, 2, 255)
+                         : band == 3 ? at(static_cast<int>(m), static_cast<int>(15 - m), 255) : band == 4 ? at(8, 8, 255) : o == i ? white : clear;
+                }
+                const bool ok = near(g.r, want.r, 3) && near(g.g, want.g, 3) && near(g.b, want.b, 3) && near(g.a, want.a, 3);
+                if (!ok && !bad[band]++) expect_px(px, W, x, y, want, 3);
+            }
+        static constexpr const char* kWhat[4][8] = {
+            {"gl_SamplePosition, gl_SampleID", "gl_FragCoord, gl_SampleMaskIn", "sample in", "interpolateAtSample", "interpolateAtOffset",
+             "gl_SampleMask", "derivatives", "interpolateAtCentroid"},
+            {"interpolateAtSample", "interpolateAtSample of an array", "interpolateAtOffset", "interpolateAtOffset dynamic", "gl_FragCoord",
+             "gl_SampleMask", "gl_SampleMaskIn", "interpolateAtCentroid"},
+            {"pixel centres"}, {"minSampleShading"}};
+        for (uint32_t b = 1; k >= 2 && b < 8; ++b) bad[0] += bad[b];
+        for (uint32_t b = 0; b < (k < 2 ? 8u : 1u); ++b) check(!bad[b], k < 2 ? kWhat[k][b] : kWhat[k][0]);
+        vkDestroyPipeline(C.dev, p, nullptr);
+    }
+    free_image_pass(ip);
+    for (VkShaderModule m : fs) vkDestroyShaderModule(C.dev, m, nullptr);
+    vkDestroyShaderModule(C.dev, vs, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyFramebuffer(C.dev, ofb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    vkDestroyRenderPass(C.dev, out, nullptr);
+    free_image(rt);
+    free_image(ms);
+}
+
 void test_multisample() {
     test_ms_limits();
     test_alpha_coverage_1x();
@@ -2770,6 +2882,7 @@ void test_multisample() {
         test_ms_resolve(n);
         test_ms_fetch(n);
         test_ms_input(n);
+        test_sample_shading(n);
     }
 }
 
@@ -3899,6 +4012,7 @@ bool init() {
     want.wideLines = C.features.wideLines;
     want.samplerAnisotropy = C.features.samplerAnisotropy;
     want.alphaToOne = C.features.alphaToOne;
+    want.sampleRateShading = C.features.sampleRateShading;
     want.dualSrcBlend = C.features.dualSrcBlend;
     want.geometryShader = C.features.geometryShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;

@@ -244,6 +244,8 @@ inline CoordRows coord_rows(uint32_t flags, uint32_t coord_row, uint32_t h) {
 struct Multisample {
     uint32_t mask = ~0u;
     bool alpha_to_coverage = false, alpha_to_one = false;
+    float min_shading = 0; // samples of a pixel shaded by invocations of their own, a fraction
+    bool per_sample(uint32_t samples) const { return min_shading * static_cast<float>(samples) > 1.0f; }
 };
 
 // Framebuffer coordinates: origin top-left, y down. xw = x + (xn + 1) w / 2, yw = y + (yn + 1) h / 2

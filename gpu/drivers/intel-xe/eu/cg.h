@@ -104,6 +104,10 @@ struct CgOptions {
     bool gs_pass = false;         // one primitive in and out, which keeps its topology: stream_pass() programs
     bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
+    // FS on Gfx12: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
+    uint32_t samples = 1;
+    const float (*sample_pos)[2] = nullptr;
+    bool per_sample = false;
     const ImageAccess* images = nullptr; // CS: per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
 };
 
@@ -161,6 +165,11 @@ struct Program {
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
+    bool per_sample = false;      // FS: one invocation per sample, only one of the programs is dispatched
+    bool pos_offset = false, sample_mask_in = false; // FS: payload pieces requested
+    bool sample_mask = false;     // FS: writes the sample mask
+    bool pulls_bary = false;      // FS: sends messages to the pixel interpolator
+    bool sample_table = false;    // FS: depends on CgOptions::samples without per_sample
     bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry
     // CS
     uint32_t simd = 8;            // channels per thread

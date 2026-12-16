@@ -782,6 +782,7 @@ void Isel::inst(const S::Inst& in) {
     default: break;
     }
     if (oi.cls == S::OpClass::kTex) return tex(in);
+    if (S::is_interp(in.op)) return interpolate(in);
 
     uint8_t mask = in.dst.mask & S::kMaskAll;
     const bool dp = in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4;

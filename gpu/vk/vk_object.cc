@@ -617,6 +617,7 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.cube_arrays = device->features.imageCubeArray == VK_TRUE; // ImageCubeArray needs the feature enabled
     opt.tex_offsets = device->phys->inst->conn.pipe.features & abi::kPipeFeatTexOffset;
     opt.dual_source = device->phys->inst->conn.pipe.features & abi::kPipeFeatDualSrc;
+    opt.sample_shading = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2SampleShading;
     opt.layered_inputs = device->phys->inst->conn.pipe.features & abi::kPipeFeatGeometry;
     Vec<gpu::shader::SpecEntry> spec;
     if (const VkSpecializationInfo* si = st.pSpecializationInfo) {
@@ -709,6 +710,7 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
             if (ms->pSampleMask) p->sample_mask = ms->pSampleMask[0];
             p->sample_flags = (ms->alphaToCoverageEnable ? abi::kPipeMsAlphaToCoverage : 0u) |
                               (ms->alphaToOneEnable ? abi::kPipeMsAlphaToOne : 0u);
+            if (ms->sampleShadingEnable) p->min_shading = ms->minSampleShading;
             // no covered sample is left
             if (!(p->sample_mask & ((uint64_t{1} << p->samples) - 1u))) p->discard = true;
         }

@@ -30,6 +30,7 @@ struct HwCaps {
     bool compute = true;
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
     bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
+    bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
 const HwCaps& hw_caps(const Device& d); // of each driver

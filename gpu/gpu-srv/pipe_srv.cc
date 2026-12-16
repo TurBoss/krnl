@@ -1323,6 +1323,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetSamples:
         if (!need(3) || (arg(2) & ~(abi::kPipeMsAlphaToCoverage | abi::kPipeMsAlphaToOne))) return abi::kErrInval;
         st.ms.mask = arg(1);
+        st.ms.min_shading = need(4) && argf(3) > 0.0f ? (argf(3) < 1.0f ? argf(3) : 1.0f) : 0.0f;
         st.ms.alpha_to_coverage = arg(2) & abi::kPipeMsAlphaToCoverage, st.ms.alpha_to_one = arg(2) & abi::kPipeMsAlphaToOne;
         st.dirty |= pipe::kDirtyRaster;
         return 0;

@@ -46,6 +46,7 @@ constexpr uint32_t kCaps[] = {
     CapSampledCubeArray, CapImageQuery, CapDerivativeControl, CapUniformBufferArrayDynamicIndexing,
     CapSampledImageArrayDynamicIndexing, CapStorageImageExtendedFormats, CapStorageImageReadWithoutFormat,
     CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer, CapGeometry, CapGeometryPointSize,
+    CapSampleRateShading, CapInterpolationFunction,
 };
 
 void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
@@ -236,6 +237,8 @@ bool Front::pass_a() {
             if (!known) return fail("unsupported capability", in[1]);
             if (!opt_.cube_arrays && (in[1] == CapImageCubeArray || in[1] == CapSampledCubeArray))
                 return fail("cube map arrays not supported by the device", in[1]);
+            if (!opt_.sample_shading && (in[1] == CapSampleRateShading || in[1] == CapInterpolationFunction))
+                return fail("sample shading not supported by the device", in[1]);
             break;
         }
         case OpExtension: {
@@ -1045,15 +1048,23 @@ bool Front::map_input(Var& v) {
             case BiPointCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPointCoord; break;
             case BiPrimitiveId: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPrimitiveId; break;
             case BiLayer: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kLayer; break;
+            case BiSampleId: case BiSamplePosition: case BiSampleMask:
+                if (!fs || !opt_.sample_shading) return fail("unsupported input built-in", l.builtin);
+                if (l.builtin == BiSampleMask && l.belem) { // at most 32 samples
+                    srcs_[base + l.slot] = imm_s(0);
+                    continue;
+                }
+                sem = l.builtin == BiSampleId ? Sem::kSampleId : l.builtin == BiSampleMask ? Sem::kSampleMask : Sem::kSamplePos;
+                break;
             default: return fail("unsupported input built-in", l.builtin);
             }
         } else {
             if (l.loc == kNo || l.loc >= 64) return fail("input without valid Location");
-            if (l.flags & (kDSample | kDPatch)) return fail("unsupported input interpolation");
+            if (l.flags & kDPatch || (l.flags & kDSample && !opt_.sample_shading)) return fail("unsupported input interpolation");
             index = l.loc;
         }
         Interp ip = Interp::kSmooth;
-        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer) ip = Interp::kFlat;
+        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || sem >= Sem::kSampleId) ip = Interp::kFlat;
         else if (l.flags & kDFlat || (fs && l.scalar != kTFloat && l.builtin == kNo)) ip = Interp::kFlat;
         else if (l.flags & kDNoPersp) ip = Interp::kNoPerspective;
         const uint8_t mask = static_cast<uint8_t>(mask_n(l.n) << l.comp);
@@ -1061,6 +1072,7 @@ bool Front::map_input(Var& v) {
         if (m_.failed() || r >= m_.inputs.size()) return fail("out of memory");
         m_.inputs[r].mask |= mask;
         if (l.flags & kDCentroid) m_.inputs[r].centroid = true;
+        if (fs && l.flags & kDSample) m_.inputs[r].sample = true;
         const uint8_t c = l.comp;
         const uint8_t sw = swz(c, static_cast<uint8_t>(c + 1 > 3 ? 3 : c + 1), static_cast<uint8_t>(c + 2 > 3 ? 3 : c + 2), 3);
         for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = gsrc(k, r, sw);
@@ -1072,7 +1084,7 @@ bool Front::map_input(Var& v) {
             refl_->inputs.push(b);
         }
     }
-    v.base = base, v.mapped = 1;
+    v.base = v.ibase = base, v.mapped = 1;
     return ok();
 }
 
@@ -1102,6 +1114,11 @@ bool Front::map_outputs() {
                 case BiLayer: case BiPrimitiveId:
                     if (m_.stage != Stage::kGeometry) return fail("bad output built-in", l.builtin);
                     sem = l.builtin == BiLayer ? Sem::kLayer : Sem::kPrimitiveId, n = 1;
+                    break;
+                case BiSampleMask:
+                    if (!fs || !opt_.sample_shading) return fail("unsupported output built-in", l.builtin);
+                    if (l.belem) continue;
+                    sem = Sem::kSampleMask, n = 1;
                     break;
                 case BiFragDepth: if (!fs) return fail("bad output built-in", l.builtin); sem = Sem::kDepth, n = 1; break;
                 default: return fail("unsupported output built-in", l.builtin);

@@ -744,7 +744,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         T3DSTATE_WM wm;
         wm.StatisticsEnable = s.count[kCountSamples].end != 0;
         wm.BarycentricInterpolationMode = fs.bary_mask;
-        wm.ForceThreadDispatchEnable = fs.kills ? T3DSTATE_WM::ForceON : 0;
+        wm.ForceThreadDispatchEnable = fs.kills || fs.sample_mask ? T3DSTATE_WM::ForceON : 0;
         wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;
         wm.LineAntialiasingRegionWidth = T3DSTATE_WM::_10pixels;
         wm.LineStippleEnable = s.rs.flags & abi::kPipeRsLineStipple;
@@ -780,7 +780,12 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         x.PushConstantEnable = fs.push_regs > 0;
         x._8PixelDispatchEnable = true;
         x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
-        if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2 (brw_fs_simd_width_for_ksp)
+        if (fs.pos_offset) x.PositionXYOffsetSelect = T3DSTATE_PS::POSOFFSET_SAMPLE;
+        if (fs.per_sample && fs.simd16) { // only one width can be dispatched per sample
+            x._8PixelDispatchEnable = false, x._16PixelDispatchEnable = true;
+            x.KernelStartPointer0 = s.fs->ksp + fs.simd16;
+            x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start16;
+        } else if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2 (brw_fs_simd_width_for_ksp)
             x._16PixelDispatchEnable = true;
             x.KernelStartPointer2 = s.fs->ksp + fs.simd16;
             x.DispatchGRFStartRegisterForConstantSetupData2 = fs.grf_start16;
@@ -791,6 +796,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         e.PixelShaderComputedDepthMode = fs.writes_depth ? T3DSTATE_PS_EXTRA::PSCDEPTH_ON : T3DSTATE_PS_EXTRA::PSCDEPTH_OFF;
         e.PixelShaderKillsPixel = fs.kills;
         e.PixelShaderUsesSourceDepth = fs.src_depth, e.PixelShaderUsesSourceW = fs.src_w;
+        e.PixelShaderIsPerSample = fs.per_sample, e.PixelShaderPullsBary = fs.pulls_bary;
+        e.InputCoverageMaskState = fs.sample_mask_in ? T3DSTATE_PS_EXTRA::ICMS_NORMAL : T3DSTATE_PS_EXTRA::ICMS_NONE;
+        e.oMaskPresenttoRenderTarget = fs.sample_mask;
         e.AttributeEnable = fs.fs_inputs.size() || !fs.push_regs;
         put_cmd(b, e);
     }

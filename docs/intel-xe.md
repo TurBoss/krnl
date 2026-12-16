@@ -543,6 +543,21 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Timestamps** (`PipeQueryType::kTimestamp`): `PIPE_CONTROL` stores the time stamp counter after all commands before it,
   scaled to nanoseconds. libvk uses the query for `vkCmdWriteTimestamp` and reports `timestampValidBits` from
   `PipeCaps::timer_bits`, with 0 and no time where a pipe has no timer.
+- **Sample shading** (`kPipeFeat2SampleShading`, Vulkan `sampleRateShading`; Gfx12 only so far): a program runs once per
+  sample when the shader reads `Sem::kSampleId` or `kSamplePos` or has `Io::sample` inputs (`shader::per_sample`), or when
+  `min_shading` of `kPipeSetSamples` asks for more than one invocation per pixel, which then is one per sample. Programs that
+  depend on the sample count are variants (`VarKey::samples`).
+  - The hardware allows one dispatch width per sample: the SIMD16 kernel alone as KSP 0, or SIMD8 without one.
+  - Payload: sample ids in g1.0 (four bits per subspan), then behind depth and W the sample positions
+    (`POSOFFSET_SAMPLE`, a byte per coordinate in 1/16 pixel) and the coverage mask (`ICMS_NORMAL`). The mask is that of the
+    pixel, per sample the shader keeps the bit of its own. FragCoord.xy is the pixel corner plus the sample position;
+    FragCoord.z comes with the payload, with the interpolation mode left at its default as in Mesa.
+  - Barycentrics at the sample instead of the pixel centre; centroid inputs stay.
+  - `InterpC` uses the centroid barycentrics of the payload. `InterpS` and `InterpO` ask the pixel interpolator: a shared
+    offset for a constant sample, offsets per pixel otherwise, in 1/16 pixel from the centre (-8 to 7). Sample positions come
+    from a table in immediates, the same that `3DSTATE_SAMPLE_PATTERN` programs.
+  - A written `Sem::kSampleMask` is a GRF of words between source 0 alpha and the colours of every render target write
+    (`oMaskPresenttoRenderTarget`).
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array

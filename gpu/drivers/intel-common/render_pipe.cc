@@ -23,17 +23,20 @@ struct VarKey {
     uint8_t pass = 0;               // 1 + GsPrim: eu::stream_pass() of a vertex shader
     bool polygon = false, pv_first = false;
     uint8_t id_shift = 0;           // CgOptions::prim_id_shift
+    uint8_t samples = 0;            // CgOptions::samples of programs that depend on them
+    bool per_sample = false;
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
-               polygon == k.polygon && pv_first == k.pv_first && id_shift == k.id_shift;
+               polygon == k.polygon && pv_first == k.pv_first && id_shift == k.id_shift &&
+               samples == k.samples && per_sample == k.per_sample;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
         for (uint16_t s : swizzle)
             if (s) return false;
-        return !clamp && !a0 && !pull && !id_shift;
+        return !clamp && !a0 && !pull && !id_shift && !samples;
     }
 };
 
@@ -89,6 +92,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
+    if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
@@ -155,6 +159,7 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.src0_alpha = key.a0;
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
+    if (key.samples) o.samples = key.samples, o.sample_pos = P::sample_positions(key.samples), o.per_sample = key.per_sample;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) o.tex_swizzle[u] = key.swizzle[u];
     if (linked) o.prev_vue = &v->prev;
     if (ns) o.streams = &v->streams, o.pv_first = key.pv_first, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
@@ -169,7 +174,7 @@ bool linked_inputs(const S::Module& ir, gpu::Vec<eu::VueSlot>& out) {
     for (const S::Io& io : ir.inputs) {
         const bool own = io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kPrimitiveId ||
                          io.sem == S::Sem::kFragCoord || io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kPointCoord ||
-                         io.sem == S::Sem::kLayer || io.sem == S::Sem::kInvocationId;
+                         io.sem >= S::Sem::kInvocationId || io.sem == S::Sem::kLayer;
         if (!own && !out.push({io.sem, io.index})) return false;
     }
     return true;
@@ -424,6 +429,11 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         const bool quads = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip;
         fkey.id_shift = quads ? 1 : dr.prim == abi::PipePrim::kPolygon ? 31 : 0;
     }
+    s.samples = P::target_samples(st), s.ms = st.ms;
+    if (st.fs && st.fs_ir && hw_caps(d).sample_shading && s.samples > 1 && (st.rs.flags & abi::kPipeRsMultisample)) {
+        fkey.per_sample = st.ms.per_sample(s.samples) || S::per_sample(*st.fs_ir);
+        if (fkey.per_sample || any_program(ps(st.fs)).sample_table) fkey.samples = static_cast<uint8_t>(s.samples);
+    }
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, fkey, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade,
                               st.ms.alpha_to_coverage, (s.gs ? s.gs : s.vs)->prog.vue)
                  : d.r3d->empty_fs;
@@ -462,7 +472,6 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
         s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
     }
-    s.samples = P::target_samples(st), s.ms = st.ms;
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
     if (!setup_stage(d, st, 0, s.vs->prog, s.stage[0]) || !setup_stage(d, st, 1, s.fs->prog, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {

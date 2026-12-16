@@ -84,6 +84,7 @@ enum class Bi : uint8_t {
     kNone, kState, // kState: built-in uniform or constant without special handling
     kPosition, kPointSize, kClipVertex, kFrontColor, kBackColor, kFrontSecondaryColor, kBackSecondaryColor,
     kTexCoord, kFogFragCoord, kFragCoord, kFrontFacing, kPointCoord, kFragColor, kFragData, kFragDepth,
+    kSampleId, kSamplePos, kSampleMask,
     kColor, kSecondaryColor, // FS inputs
     kAttrib,                 // VS built-in attribute; location in Symbol::loc
     kInstanceId,             // GL_ARB_draw_instanced
@@ -327,7 +328,7 @@ bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
                    kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
-                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kNumExt = 17;
+                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtSampleShading = 17, kNumExt = 18;
 
 // Built-in functions
 enum class In : uint8_t {

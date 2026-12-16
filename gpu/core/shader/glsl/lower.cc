@@ -1885,8 +1885,9 @@ void Lower::prologue() {
         uint8_t sidx = 0;
         const Sem sem = user_var ? Sem::kGeneric : frag_out ? (links[i].index ? Sem::kColor1 : Sem::kColor) : out_sem(s.bi, sidx);
         const uint32_t base = user_var || frag_out ? links[i].slot : sidx;
-        const Interp ip = s.flags & kSymFlat || s.bi == Bi::kPrimitiveId ? Interp::kFlat : s.flags & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
-        const bool output = (vs && s.bi != Bi::kInstanceId && s.bi != Bi::kVertexId && s.bi != Bi::kPrimitiveIdIn) || frag_out || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth;
+        const Interp ip = s.flags & kSymFlat || s.bi == Bi::kPrimitiveId || s.bi == Bi::kSampleId || s.bi == Bi::kSamplePos ? Interp::kFlat : s.flags & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
+        const bool output = (vs && s.bi != Bi::kInstanceId && s.bi != Bi::kVertexId && s.bi != Bi::kPrimitiveIdIn) || frag_out || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth ||
+                            s.bi == Bi::kSampleMask;
         uint32_t first = 0;
         for (uint32_t k = 0; k < nslots; ++k) {
             uint32_t idx;
@@ -2186,6 +2187,9 @@ Sem out_sem(Bi bi, uint8_t& idx) {
     case Bi::kPointCoord: return Sem::kPointCoord;
     case Bi::kFragColor: case Bi::kFragData: return Sem::kColor;
     case Bi::kFragDepth: return Sem::kDepth;
+    case Bi::kSampleId: return Sem::kSampleId;
+    case Bi::kSamplePos: return Sem::kSamplePos;
+    case Bi::kSampleMask: return Sem::kSampleMask;
     case Bi::kPrimitiveIdIn: case Bi::kPrimitiveId: return Sem::kPrimitiveId;
     case Bi::kLayer: return Sem::kLayer;
     case Bi::kColor: return Sem::kColor;

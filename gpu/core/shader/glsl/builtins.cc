@@ -437,6 +437,9 @@ constexpr BiVar kBiVars[] = {
     {"gl_FragColor", Bi::kFragColor, 2, 0, false},
     {"gl_FragData", Bi::kFragData, 2, 0, false},
     {"gl_FragDepth", Bi::kFragDepth, 2, 0, false},
+    {"gl_SampleID", Bi::kSampleId, 2, 0, true},
+    {"gl_SamplePosition", Bi::kSamplePos, 2, 0, true},
+    {"gl_SampleMask", Bi::kSampleMask, 2, 0, false},
     {"gl_Color", Bi::kColor, 2, 0, true},
     {"gl_SecondaryColor", Bi::kSecondaryColor, 2, 0, true},
 };
@@ -619,6 +622,7 @@ void prelude_text(const Shader& sh, Str& s) {
             s << "varying vec4 gl_Color;\nvarying vec4 gl_SecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         if (v13) s << "varying float gl_ClipDistance[];\n";
         if (sh.v150()) s << "int gl_PrimitiveID;\n";
+        if (sh.opt.sample_shading) s << "int gl_SampleID;\nvec2 gl_SamplePosition;\nint gl_SampleMask[1];\n";
     }
 }
 

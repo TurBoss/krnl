@@ -316,7 +316,8 @@ enum class GpuCmdOp : uint16_t {
                                   //  of their points, lines and triangles from the start of every buffer range, as
                                   //  long as whole primitives fit in all of them. With kPipeStreamAppend they continue
                                   //  after the last vertex written, also across switching recording off in between
-    kPipeSetSamples     = 0x0224, // [hdr, mask (bit s enables sample s), flags (kPipeMs*)]
+    kPipeSetSamples     = 0x0224, // [hdr, mask (bit s enables sample s), flags (kPipeMs*), min_shading (f32, optional)]
+                                  //  min_shading (kPipeFeat2SampleShading): fraction of the samples of a pixel shaded apart
     // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
     // kPipeSetSampler addresses the compute shader. Commands run in order: a dispatch's writes are visible to
     // every later command.
@@ -453,6 +454,9 @@ constexpr uint32_t kPipeFeatTexOffset    = 1u << 21; // constant texel offsets o
 constexpr uint32_t kPipeFeatGeometry    = 1u << 22; // geometry shaders, adjacency, layered targets, primitive queries
 constexpr uint32_t kPipeFeatDualSrc     = 1u << 23; // second fragment colour for target 0 (PipeBlendFactor::kSrc1Color ...)
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
+// PipeCaps::features2
+constexpr uint32_t kPipeFeat2SampleShading = 1u << 0; // min_shading of kPipeSetSamples, sample inputs, kSampleId, kSamplePos,
+                                                      // kSampleMask and the Interp ops of shaders
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -473,7 +477,7 @@ struct PipeCaps {
     uint32_t max_cs_size_x, max_cs_size_y, max_cs_size_z; // workgroup size limits
     uint32_t max_cs_shared; // shared memory bytes per workgroup
     uint32_t max_cs_storage_bufs, max_cs_images; // kPipeSetStorageBuffer / kPipeSetImage slots of the compute stage
-    uint32_t features2;
+    uint32_t features2; // kPipeFeat2*
     uint32_t max_gs_vertices, max_gs_vec4s; // a geometry shader's output vertices, and vec4s over all of them
     uint32_t max_gs_inputs, max_gs_outputs; // vec4s per vertex
     uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no

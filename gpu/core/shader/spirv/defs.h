@@ -65,6 +65,7 @@ enum Capability : uint32_t {
     CapInputAttachment = 40, CapImage1D = 44, CapSampledCubeArray = 45, CapSampledBuffer = 46, CapImageBuffer = 47,
     CapStorageImageExtendedFormats = 49, CapImageQuery = 50,
     CapDerivativeControl = 51, CapStorageImageReadWithoutFormat = 55, CapStorageImageWriteWithoutFormat = 56,
+    CapSampleRateShading = 35, CapInterpolationFunction = 52,
 };
 
 enum Decoration : uint32_t {
@@ -78,7 +79,8 @@ enum Decoration : uint32_t {
 enum BuiltIn : uint32_t {
     BiPosition = 0, BiPointSize = 1, BiClipDistance = 3, BiCullDistance = 4, BiVertexId = 5, BiInstanceId = 6,
     BiPrimitiveId = 7, BiInvocationId = 8, BiLayer = 9,
-    BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiFragDepth = 22, BiVertexIndex = 42,
+    BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiSampleId = 18, BiSamplePosition = 19, BiSampleMask = 20,
+    BiFragDepth = 22, BiVertexIndex = 42,
     BiInstanceIndex = 43, BiNumWorkgroups = 24, BiWorkgroupSize = 25, BiWorkgroupId = 26, BiLocalInvocationId = 27,
     BiGlobalInvocationId = 28, BiLocalInvocationIndex = 29,
 };
