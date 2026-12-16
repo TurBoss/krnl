@@ -19,7 +19,7 @@ namespace {
 
 constexpr uint32_t kMaxPayload = 15; // GRFs of any message
 
-enum Bary : uint32_t { kPerspPixel, kPerspCentroid, kPerspSample, kNonPerspPixel, kNonPerspCentroid };
+enum Bary : uint32_t { kPerspPixel, kPerspCentroid, kPerspSample, kNonPerspPixel, kNonPerspCentroid, kNonPerspSample };
 
 struct TexShape {
     uint8_t coords, grads;
@@ -86,7 +86,8 @@ const char* Isel::plan_constants() {
     bool driver = false;
     for (const S::Io& io : m.inputs)
         driver |= (m.stage == S::Stage::kVertex && io.sem == S::Sem::kVertexId) ||
-                  (m.stage == S::Stage::kFragment && io.sem == S::Sem::kFragCoord) || io.sem == S::Sem::kNumGroups;
+                  (m.stage == S::Stage::kFragment && (io.sem == S::Sem::kFragCoord || io.sem == S::Sem::kSamplePos)) || io.sem == S::Sem::kNumGroups;
+    for (const S::Inst& in : m.code) driver |= in.op == S::Op::kInterpO;
     Vec<PushRef> cand;
     if (driver) cand.push({kDriverCb, 0});
     for (const S::Image& i : m.images) cand.push({kDriverCb, 1u + i.unit});
@@ -183,6 +184,121 @@ bool Isel::used_inputs(Vec<uint8_t>& used) const {
     return true;
 }
 
+uint32_t Isel::bary_mode(const S::Io& io) const {
+    const uint32_t at = p.per_sample && !io.centroid ? 2 : io.centroid; // kPerspPixel, kPerspCentroid, kPerspSample
+    return (io.interp == S::Interp::kNoPerspective ? kNonPerspPixel : kPerspPixel) + at;
+}
+
+Opnd Isel::interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y) {
+    const uint32_t at = setup_base + 2 * attr_at[input] + comp / 2, b = (comp % 2) * 16;
+    auto coef = [&](uint32_t k) { return Opnd{scalar(grf(at, Type::kF, b + 4 * k)), kNoV}; };
+    const Opnd t = vtmp(Type::kF), r = vtmp(Type::kF);
+    for (uint32_t h = 0; h < wr; ++h) {
+        width(emit(Op::kMad, part(t, h), coef(3), y[h], coef(1)), 8, 8 * h);
+        width(emit(Op::kMad, part(r, h), part(t, h), x[h], coef(0)), 8, 8 * h);
+    }
+    return typed(r, Type::kUD);
+}
+
+// Four bits for each subspan from g1.0 on
+Opnd Isel::sample_id() {
+    const Opnd w = vtmp(Type::kUW), id = vtmp(Type::kUD);
+    width(emit(Op::kShr, w, Opnd{region(grf(1, Type::kUB), 1, 8, 0), kNoV}, Opnd{imm_v(0x44440000), kNoV}), simd).i.nomask = true;
+    emit(Op::kAnd, id, w, imm(0xf, Type::kUD));
+    return id;
+}
+
+// Bytes x, y per channel in sixteenths
+void Isel::sample_offsets(Opnd xy[2]) {
+    for (uint32_t k = 0; k < 2; ++k) {
+        const Opnd i = vtmp(Type::kUD);
+        xy[k] = vtmp(Type::kF);
+        emit(Op::kMov, i, Opnd{region(grf(pos_reg, Type::kUB, k), 16, 8, 2), kNoV});
+        emit(Op::kMov, xy[k], i);
+        emit(Op::kMul, xy[k], xy[k], Opnd{imm_f(1.0f / 16.0f), kNoV});
+    }
+}
+
+// Attributes at the centroid, a sample or an offset, with barycentrics of the pixel interpolator
+void Isel::interpolate(const S::Inst& x) {
+    const S::Src& s = x.src[0];
+    const S::Io& io = m.inputs[s.index];
+    const bool flat = p.fs_inputs[attr_at[s.index]].flat, np = io.interp == S::Interp::kNoPerspective;
+    const bool by_sample = x.op == S::Op::kInterpS;
+    p.sample_table |= by_sample && !flat;
+    const bool own = flat || (by_sample && o.samples <= 1); // the value of the input register
+    Opnd bx[2], by[2];
+    if (own) {
+        // nothing to ask for
+    } else if (x.op == S::Op::kInterpC) {
+        const uint32_t r = bary_reg[np ? kNonPerspCentroid : kPerspCentroid];
+        for (uint32_t h = 0; h < wr; ++h) bx[h] = phys(r + 2 * h, Type::kF), by[h] = phys(r + 2 * h + 1, Type::kF);
+    } else {
+        p.pulls_bary = true;
+        auto nibble = [&](uint32_t n, uint32_t k) { return static_cast<uint32_t>(static_cast<int32_t>(o.sample_pos[n][k] * 16.0f)) & 15; };
+        const uint32_t last = o.samples - 1;
+        Opnd r;
+        const Opnd sel = by_sample ? fetch(x.src[1], 0, Type::kUD, true) : Opnd{};
+        if (by_sample && sel.r.is_imm()) {
+            const uint32_t n = sel.r.imm & last;
+            const Opnd msg = payload(1);
+            msg_header(msg, phys(0, Type::kUD));
+            r = send(pixel_interp(Interp::kSharedOffset, (nibble(n, 0) ^ 8) | (nibble(n, 1) ^ 8) << 4, np, false, simd, 0, g), msg, 1, 2 * wr);
+        } else {
+            Opnd at[2];
+            if (by_sample) { // sixteenths from the centre out of a table in immediates
+                const Opnd sh = vtmp(Type::kUD);
+                emit(Op::kAnd, sh, sel, imm(last & 7, Type::kUD));
+                emit(Op::kShl, sh, sh, imm(2, Type::kUD));
+                for (uint32_t k = 0; k < 2; ++k) {
+                    uint32_t tab[2] = {};
+                    for (uint32_t n = 0; n <= last; ++n) tab[n >> 3] |= nibble(n, k) << (n & 7) * 4;
+                    const Opnd t = vtmp(Type::kUD);
+                    emit(Op::kMov, t, imm(tab[0], Type::kUD));
+                    if (last > 7) {
+                        const Opnd high = vtmp(Type::kUD);
+                        emit(Op::kAnd, high, sel, imm(8, Type::kUD));
+                        cmp(kCmNz, high, imm(0, Type::kUD));
+                        pmov(t, imm(tab[1], Type::kUD));
+                    }
+                    emit(Op::kShr, t, t, sh);
+                    emit(Op::kAnd, t, t, imm(15, Type::kUD));
+                    at[k] = vtmp(Type::kD);
+                    emit(Op::kAdd, at[k], typed(t, Type::kD), imm(static_cast<uint32_t>(-8), Type::kD));
+                }
+            } else {
+                for (uint32_t k = 0; k < 2; ++k) {
+                    Opnd v = fetch(x.src[1], k, Type::kF, true);
+                    const Opnd f = vtmp(Type::kF);
+                    if (v.r.is_imm()) v = materialize(v);
+                    emit(Op::kMul, f, v, Opnd{imm_f(16.0f), kNoV});
+                    if (k) emit(Op::kMul, f, f, push_const(0, 0, Type::kF));
+                    emit(Op::kSel, f, f, Opnd{imm_f(7.0f), kNoV}).i.cmod = kCmL;
+                    emit(Op::kSel, f, f, Opnd{imm_f(-8.0f), kNoV}).i.cmod = kCmGe;
+                    at[k] = vtmp(Type::kD);
+                    emit(Op::kMov, at[k], f);
+                }
+            }
+            const Opnd msg = payload(2 * wr);
+            for (uint32_t k = 0; k < 2; ++k) msg_mov(msg, k * wr, at[k]);
+            r = send(pixel_interp(Interp::kPerSlotOffset, 0, np, false, simd, 0, g), msg, 2 * wr, 2 * wr);
+        }
+        // x and y per 8 channels, as in the payload
+        for (uint32_t h = 0; h < wr; ++h) bx[h] = part(typed(r, Type::kF), 2 * h), by[h] = part(typed(r, Type::kF), 2 * h + 1);
+    }
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (!(x.dst.mask >> c & 1)) continue;
+        const uint32_t from = S::swz_comp(s.swizzle, c);
+        Opnd v = own ? input(s.index, from) : interpolated(s.index, from, bx, by);
+        if (x.dst.sat) {
+            const Opnd t = vtmp(Type::kF);
+            emit(Op::kMov, t, typed(v, Type::kF)).i.sat = true;
+            v = t;
+        }
+        store(x.dst, c, v);
+    }
+}
+
 const char* Isel::prologue() {
     const uint32_t ni = static_cast<uint32_t>(m.inputs.size());
     if (!in.resize(size_t{ni} * 4)) return "out of memory";
@@ -234,8 +350,10 @@ const char* Isel::prologue() {
     if (m.stage == S::Stage::kGeometry) return gs_prologue();
     if (m.stage == S::Stage::kCompute) return cs_prologue();
 
-    // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, push constants, setup data
-    bool fragcoord = false, unlit = false;
+    // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, sample positions, coverage masks,
+    // push constants, setup data
+    bool fragcoord = false, sample_input = false, unlit = false;
+    p.per_sample = o.samples > 1 && (o.per_sample || S::per_sample(m));
     Vec<uint32_t> mode;
     if (!mode.resize(ni) || !attr_at.resize(ni)) return "out of memory";
     for (uint32_t i = 0; i < ni; ++i) {
@@ -246,18 +364,28 @@ const char* Isel::prologue() {
             fragcoord = true;
             continue;
         }
-        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer) continue;
+        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) continue;
+        if (io.sem == S::Sem::kSampleId || io.sem == S::Sem::kSamplePos || io.sem == S::Sem::kSampleMask) {
+            sample_input = true;
+            p.pos_offset |= io.sem == S::Sem::kSamplePos, p.sample_mask_in |= io.sem == S::Sem::kSampleMask;
+            continue;
+        }
         const bool flat = io.interp == S::Interp::kFlat || io.sem == S::Sem::kPrimitiveId || (o.flatshade && io.sem == S::Sem::kColor);
         attr_at[i] = static_cast<uint32_t>(p.fs_inputs.size());
         p.fs_inputs.push({io.sem, io.index, flat});
         p.prim_id |= io.sem == S::Sem::kPrimitiveId;
-        if (!flat)
-            mode[i] = io.interp == S::Interp::kNoPerspective ? (io.centroid ? kNonPerspCentroid : kNonPerspPixel)
-                                                             : (io.centroid ? kPerspCentroid : kPerspPixel);
-        if (!flat) p.bary_mask |= 1u << mode[i];
+        if (!flat) mode[i] = bary_mode(io), p.bary_mask |= 1u << mode[i];
         // Gfx6 has no centroid values for unlit pixels, which the derivatives of the others need (elk_private.h)
         if (!flat && io.centroid && g.verx10 < 70) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
     }
+    for (const S::Inst& x : m.code) {
+        if (!S::is_interp(x.op) || mode[x.src[0].index] == ~0u) continue;
+        sample_input = true;
+        if (x.op == S::Op::kInterpC)
+            p.bary_mask |= 1u << (m.inputs[x.src[0].index].interp == S::Interp::kNoPerspective ? kNonPerspCentroid : kPerspCentroid);
+    }
+    if ((sample_input || p.per_sample) && g.verx10 != 120) return "sample shading on this hardware generation";
+    p.pos_offset = p.per_sample && (p.pos_offset || fragcoord);
     if (p.fs_inputs.failed()) return "out of memory";
     if (p.fs_inputs.size() > kSwizAttrs)
         if (const char* err = place_attrs()) return err;
@@ -268,6 +396,8 @@ const char* Isel::prologue() {
         p.src_depth = p.src_w = true;
         src_depth_reg = next, src_w_reg = next + wr, next += 2 * wr;
     }
+    if (p.pos_offset) pos_reg = next++;
+    if (p.sample_mask_in) mask_reg = next, next += wr;
     p.grf_start = next, push_base = next;
     setup_base = push_base + p.push_regs;
     payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
@@ -308,10 +438,12 @@ const char* Isel::prologue() {
             else px.r = region(xy.r, 8, 4, 1), py.r = region(offset(xy.r, 8), 8, 4, 1);
             const Opnd x = vtmp(Type::kF), y = vtmp(Type::kF), yc = vtmp(Type::kF), z = vtmp(Type::kF),
                        w = vtmp(Type::kF);
+            Opnd at[2] = {Opnd{imm_f(0.5f), kNoV}, Opnd{imm_f(0.5f), kNoV}};
+            if (p.per_sample) sample_offsets(at);
             emit(Op::kMov, x, px);
-            emit(Op::kAdd, x, x, Opnd{imm_f(0.5f), kNoV});
+            emit(Op::kAdd, x, x, at[0]);
             emit(Op::kMov, y, py);
-            emit(Op::kAdd, y, y, Opnd{imm_f(0.5f), kNoV});
+            emit(Op::kAdd, y, y, at[1]);
             emit(Op::kMad, yc, push_const(0, 1, Type::kF), y, push_const(0, 0, Type::kF)); // y * scale + offset
             emit(Op::kMov, z, phys(src_depth_reg, Type::kF));
             math(kMathInv, w, phys(src_w_reg, Type::kF));
@@ -328,43 +460,70 @@ const char* Isel::prologue() {
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = f;
             continue;
         }
-        if (io.sem == S::Sem::kLayer) { // render target array index in bits 26:16
+        if (io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) { // array index in bits 26:16, viewport index in 30:27
             if (!used[i]) continue;
+            const bool layer = io.sem == S::Sem::kLayer;
             const Opnd l = vtmp(Type::kUD);
-            emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(16, Type::kUD));
-            emit(Op::kAnd, l, l, imm(0x7ff, Type::kUD));
+            emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(layer ? 16 : 27, Type::kUD));
+            emit(Op::kAnd, l, l, imm(layer ? 0x7ff : 0xf, Type::kUD));
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
             continue;
         }
-        const FsInput& fi = p.fs_inputs[attr_at[i]];
-        const uint32_t setup = setup_base + 2 * attr_at[i];
+        if (io.sem == S::Sem::kSampleId) {
+            if (!used[i] || !p.per_sample) continue; // 0
+            const Opnd id = sample_id();
+            for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = id;
+            continue;
+        }
+        if (io.sem == S::Sem::kSamplePos) {
+            Opnd at[2] = {imm(0x3f000000, Type::kF), imm(0x3f000000, Type::kF)};
+            if (used[i] && p.per_sample) {
+                sample_offsets(at);
+                const Opnd y = vtmp(Type::kF); // turned around the pixel centre with the rows
+                emit(Op::kAdd, y, at[1], Opnd{imm_f(-0.5f), kNoV});
+                emit(Op::kMul, y, y, push_const(0, 0, Type::kF));
+                emit(Op::kAdd, y, y, Opnd{imm_f(0.5f), kNoV});
+                at[1] = y;
+            }
+            for (uint32_t c = 0; c < 2; ++c) in[i * 4 + c] = typed(at[c], Type::kUD);
+            continue;
+        }
+        if (io.sem == S::Sem::kSampleMask) {
+            if (!used[i]) continue;
+            Opnd v = phys(mask_reg, Type::kUD);
+            if (p.per_sample) { // the mask is that of the pixel
+                const Opnd bit = vtmp(Type::kUD);
+                emit(Op::kShl, bit, materialize(imm(1, Type::kUD)), sample_id());
+                emit(Op::kAnd, bit, bit, v);
+                v = bit;
+            }
+            for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = v;
+            continue;
+        }
+        const bool flat = p.fs_inputs[attr_at[i]].flat;
+        Opnd x[2], y[2];
+        for (uint32_t h = 0; !flat && h < wr; ++h) x[h] = phys(bary_reg[mode[i]] + 2 * h, Type::kF), y[h] = phys(bary_reg[mode[i]] + 2 * h + 1, Type::kF);
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(used[i] >> c & 1)) continue;
             // component c: dwords 4 * (c % 2) .. +3 of GRF setup + c / 2 hold (dx, dy, -, a0)
-            const uint32_t at = setup + c / 2, b = (c % 2) * 16;
-            const Opnd a0 = Opnd{scalar(grf(at, Type::kF, b + 12)), kNoV};
-            const Opnd r = vtmp(Type::kF);
-            if (fi.flat) {
+            const uint32_t at = setup_base + 2 * attr_at[i] + c / 2, b = (c % 2) * 16;
+            if (flat) {
+                const Opnd a0{scalar(grf(at, Type::kUD, b + 12)), kNoV}, r = vtmp(Type::kUD);
                 const uint32_t shift = io.sem == S::Sem::kPrimitiveId ? o.prim_id_shift : 0;
-                if (shift) emit(Op::kShr, typed(r, Type::kUD), typed(a0, Type::kUD), imm(shift, Type::kUD));
-                else emit(Op::kMov, typed(r, Type::kUD), typed(a0, Type::kUD));
+                if (shift) emit(Op::kShr, r, a0, imm(shift, Type::kUD));
+                else emit(Op::kMov, r, a0);
+                in[i * 4 + c] = r;
             } else if (g.has(Op::kPln)) {
-                const Opnd plane{scalar(grf(at, Type::kF, b)), kNoV};
+                const Opnd plane{scalar(grf(at, Type::kF, b)), kNoV}, r = vtmp(Type::kF);
                 emit(Op::kPln, r, plane, phys(bary_reg[mode[i]], Type::kF));
                 if (unlit && io.centroid) {
                     VInst& v = emit(Op::kPln, r, plane, phys(bary_reg[mode[i] - 1], Type::kF));
                     v.i.pred = kPredNormal, v.i.pred_inv = true, v.i.flag = live_flag, v.partial = true;
                 }
+                in[i * 4 + c] = typed(r, Type::kUD);
             } else {
-                const uint32_t br = bary_reg[mode[i]];
-                const Opnd cx = Opnd{scalar(grf(at, Type::kF, b)), kNoV}, cy = Opnd{scalar(grf(at, Type::kF, b + 4)), kNoV};
-                const Opnd t = vtmp(Type::kF);
-                for (uint32_t h = 0; h < wr; ++h) {
-                    width(emit(Op::kMad, part(t, h), a0, phys(br + 2 * h + 1, Type::kF), cy), 8, 8 * h);
-                    width(emit(Op::kMad, part(r, h), part(t, h), phys(br + 2 * h, Type::kF), cx), 8, 8 * h);
-                }
+                in[i * 4 + c] = interpolated(i, c, x, y);
             }
-            in[i * 4 + c] = typed(r, Type::kUD);
         }
     }
     return nullptr;
@@ -813,6 +972,7 @@ void Isel::plan_vue() {
         if (io.sem == S::Sem::kPosition) pos = i;
         else if (io.sem == S::Sem::kPointSize) point_out = i;
         else if (io.sem == S::Sem::kLayer) layer_out = i;
+        else if (io.sem == S::Sem::kViewport) view_out = i;
         else if (io.sem == S::Sem::kClipDist && io.index < 2) clip[io.index] = i;
     }
     slot.push(kNoV), slot.push(pos);
@@ -835,7 +995,8 @@ void Isel::plan_vue() {
     for (uint32_t i : order) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kClipDist && io.index >= 2) return fail("clip distance index beyond 7");
-        if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist || io.sem == S::Sem::kLayer)
+        if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist || io.sem == S::Sem::kLayer ||
+            io.sem == S::Sem::kViewport)
             continue;
         if (io.sem == S::Sem::kBackColor && find(S::Sem::kColor, io.index) != kNoV) continue;
         slot.push(i);
@@ -844,13 +1005,13 @@ void Isel::plan_vue() {
         const uint32_t back = io.sem == S::Sem::kColor ? find(S::Sem::kBackColor, io.index) : kNoV;
         if (back != kNoV) slot.push(back), p.vue.push({S::Sem::kBackColor, io.index});
     }
-    p.point_size = point_out != kNoV, p.layer = layer_out != kNoV;
+    p.point_size = point_out != kNoV, p.layer = layer_out != kNoV, p.viewport = view_out != kNoV;
     p.vue_slots = static_cast<uint32_t>(slot.size());
     if (slot.failed() || p.vue.failed()) fail("out of memory");
 }
 
 Opnd Isel::vue_comp(uint32_t slot, uint32_t comp) {
-    const uint32_t from = slot ? vue_out[slot] : comp == 3 ? point_out : comp == 1 ? layer_out : kNoV;
+    const uint32_t from = slot ? vue_out[slot] : comp == 3 ? point_out : comp == 2 ? view_out : comp == 1 ? layer_out : kNoV;
     return from == kNoV ? imm(0, Type::kUD) : vreg(out_v(from, slot ? comp : 0), Type::kUD);
 }
 
@@ -933,17 +1094,18 @@ void Isel::rt_writes() {
     if (halts) emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV}); // halted channels resume here
     const uint32_t no = static_cast<uint32_t>(m.outputs.size());
     constexpr uint32_t kNone = ~0u;
-    uint32_t color[8] = {kNone, kNone, kNone, kNone, kNone, kNone, kNone, kNone}, depth_out = kNone, src1 = kNone;
+    uint32_t color[8] = {kNone, kNone, kNone, kNone, kNone, kNone, kNone, kNone}, depth_out = kNone, src1 = kNone, omask = kNone;
     for (uint32_t i = 0; i < no; ++i) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = i;
         else if (io.sem == S::Sem::kDepth) depth_out = i;
         else if (io.sem == S::Sem::kColor1) src1 = i;
+        else if (io.sem == S::Sem::kSampleMask && g.verx10 == 120) omask = i;
         else return fail("unsupported fragment output");
     }
     if (m.color0_all && color[0] != kNone)
         for (uint32_t r = 1; r < o.rt_count && r < 8; ++r) color[r] = color[0];
-    p.writes_depth = depth_out != kNone;
+    p.writes_depth = depth_out != kNone, p.sample_mask = omask != kNone;
     uint32_t last = kNone;
     for (uint32_t r = 0; r < 8; ++r)
         if (color[r] != kNone) p.color_mask |= static_cast<uint8_t>(1u << r), last = r;
@@ -957,7 +1119,8 @@ void Isel::rt_writes() {
         if (!null_rt && color[r] == kNone && r != last) continue;
         const bool is_last = null_rt || r == last;
         const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
-        const uint32_t at = hdr + (a0 ? wr : 0), zat = at + (p.dual_source ? 8 : 4) * wr; // alpha, colours, depth
+        const uint32_t mat = hdr + (a0 ? wr : 0), at = mat + p.sample_mask; // alpha, sample masks, colours, depth
+        const uint32_t zat = at + (p.dual_source ? 8 : 4) * wr;
         const uint32_t mlen = zat + (depth_out != kNone ? wr : 0);
         const Opnd msg = payload(mlen, is_last);
         if (hdr) {
@@ -969,6 +1132,11 @@ void Isel::rt_writes() {
             if (p.kills) once(emit(Op::kMov, field(15, Type::kUW), Opnd{flag(live_flag), kNoV})).partial = true;
         }
         if (a0) msg_mov(msg, hdr, vreg(out_v(color[0], 3), Type::kUD));
+        if (p.sample_mask) { // a word for each channel
+            Opnd bits = vreg(out_v(omask, 0), Type::kUW);
+            bits.r = region(bits.r, 16, 8, 2);
+            emit(Op::kMov, Opnd{offset(retype(msg.r, Type::kUW), mat * kGrfBytes), msg.v}, bits).i.nomask = true;
+        }
         for (uint32_t c = 0; c < 4; ++c)
             msg_mov(msg, at + c * wr, color[r] == kNone ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
         for (uint32_t c = 0; p.dual_source && c < 4; ++c) msg_mov(msg, at + (4 + c) * wr, vreg(out_v(src1, c), Type::kUD));

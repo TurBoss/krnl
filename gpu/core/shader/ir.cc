@@ -38,21 +38,23 @@ uint32_t f2u(float f) {
 bool sem_ok(Stage st, bool out, Sem s) {
     if (st == Stage::kCompute) return !out && s >= Sem::kLocalId && s <= Sem::kLocalIndex;
     if (st == Stage::kVertex && !out) return s == Sem::kGeneric || s == Sem::kVertexId || s == Sem::kInstanceId;
-    if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || s == (out ? Sem::kLayer : Sem::kInvocationId))) return true;
+    if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || (!out && s == Sem::kInvocationId))) return true;
+    if (out && st != Stage::kFragment && (s == Sem::kLayer || s == Sem::kViewport)) return true;
     if (st == Stage::kVertex || st == Stage::kGeometry)
         return s == Sem::kGeneric || s == Sem::kPosition || s == Sem::kColor || s == Sem::kBackColor ||
                s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPointSize || s == Sem::kClipDist;
     if (!out)
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
-               s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer;
-    return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1;
+               s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer ||
+               s == Sem::kSampleId || s == Sem::kSamplePos || s == Sem::kSampleMask || s == Sem::kViewport;
+    return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1 || s == Sem::kSampleMask;
 }
 
 bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
     if (v.size() > kMaxIo) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kInvocationId || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kViewport || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)
@@ -209,14 +211,14 @@ const OpInfo& op_info(Op op) { return kOps[static_cast<uint8_t>(op) < static_cas
 uint32_t Module::input(Sem sem, uint8_t index, Interp in, uint8_t mask) {
     for (uint32_t i = 0; i < inputs.size(); ++i)
         if (inputs[i].sem == sem && inputs[i].index == index) return inputs[i].mask |= mask, i;
-    inputs.push({sem, index, in, false, mask});
+    inputs.push({sem, index, in, false, mask, false});
     return static_cast<uint32_t>(inputs.size() - 1);
 }
 
 uint32_t Module::output(Sem sem, uint8_t index, uint8_t mask) {
     for (uint32_t i = 0; i < outputs.size(); ++i)
         if (outputs[i].sem == sem && outputs[i].index == index) return i;
-    outputs.push({sem, index, Interp::kSmooth, false, mask});
+    outputs.push({sem, index, Interp::kSmooth, false, mask, false});
     return static_cast<uint32_t>(outputs.size() - 1);
 }
 
@@ -280,6 +282,12 @@ static bool copy_compute(const Module& in, Module& out) {
     for (uint32_t k = 0; k < 3; ++k) out.local_size[k] = in.local_size[k];
     out.shared_bytes = in.shared_bytes;
     return out.sbufs.copy_from(in.sbufs) && out.images.copy_from(in.images);
+}
+
+bool per_sample(const Module& m) {
+    for (const Io& i : m.inputs)
+        if (m.stage == Stage::kFragment && (i.sample || i.sem == Sem::kSampleId || i.sem == Sem::kSamplePos)) return true;
+    return false;
 }
 
 bool has_tex_offset(const Inst& i) { return i.offset[0] || i.offset[1] || i.offset[2]; }
@@ -1110,6 +1118,13 @@ bool validate(const Module& m, const char** err) {
         if ((in.op == Op::kBarrier || in.op == Op::kMemBar) && !cs) return fail("compute-only op");
         if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq) && m.stage != Stage::kFragment)
             return fail("fragment-only op");
+        if (is_interp(in.op)) {
+            const Src& s = in.src[0];
+            if (m.stage != Stage::kFragment) return fail("fragment-only op");
+            if (s.file != File::kInput || s.neg || s.abs) return fail("interpolation of something else than an input");
+            const Sem v = m.inputs[s.index].sem;
+            if (v != Sem::kGeneric && v != Sem::kColor && v != Sem::kTexCoord && v != Sem::kFog) return fail("interpolation of a built-in input");
+        }
         if ((in.op == Op::kEmit || in.op == Op::kEndPrim) && m.stage != Stage::kGeometry) return fail("geometry-only op");
         const bool scube_arr = oi.cls == OpClass::kTex && in.target == TexTarget::kShadowCubeArray;
         if (in.op == Op::kTg4 && !scube_arr && (in.src[1].file != File::kImm || in.src[1].rel != kNoRel))
@@ -1173,7 +1188,7 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     for (const Vec<Io>* v : io)
         for (const Io& a : *v)
             w.u8(static_cast<uint8_t>(a.sem)), w.u8(a.index), w.u8(static_cast<uint8_t>(a.interp)), w.u8(a.centroid),
-                w.u8(a.mask), w.u8(0), w.u16(0);
+                w.u8(a.mask), w.u8(a.sample), w.u16(0);
     for (const ConstBuf& c : m.cbufs) w.u16(c.binding), w.u16(0), w.u32(c.vec4s);
     for (const Sampler& s : m.samplers) w.u8(s.unit), w.u8(static_cast<uint8_t>(s.target)), w.u8(static_cast<uint8_t>(s.ret)), w.u8(0);
     for (const TempArray& a : m.arrays) w.u32(a.first), w.u32(a.len);
@@ -1221,7 +1236,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
     for (uint32_t k = 0; k < ni + no; ++k) {
         Io a;
         a.sem = static_cast<Sem>(r.u8()), a.index = r.u8(), a.interp = static_cast<Interp>(r.u8());
-        a.centroid = r.u8() != 0, a.mask = r.u8(), (void)r.u8(), (void)r.u16();
+        a.centroid = r.u8() != 0, a.mask = r.u8(), a.sample = r.u8() != 0, (void)r.u16();
         (k < ni ? m.inputs : m.outputs).push(a);
     }
     for (uint32_t k = 0; k < nc; ++k) {

@@ -47,6 +47,8 @@ struct Conn {
     uint32_t fmt_caps[static_cast<uint32_t>(abi::PipeFmt::kCount)]{}; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps)
     bool has_fmt_caps = false;                                        // false: the pipe does not report them
 };
+// VkQueueFamilyProperties::timestampValidBits: 0 when the pipe measures no time, else at least 36
+inline uint32_t timestamp_bits(const abi::PipeCaps& c) { return c.timer_bits < 36 ? 0 : c.timer_bits < 64 ? c.timer_bits : 64; }
 // Bytes of one storage buffer binding in every stage (VkPhysicalDeviceLimits::maxStorageBufferRange); graphics
 // stages without storage buffer bindings read them through constant buffers
 inline uint32_t storage_range(const abi::PipeCaps& c) {
@@ -208,10 +210,12 @@ struct Pipeline {
     abi::PipePrim prim = abi::PipePrim::kTriangles;
     bool prim_ok = true, restart = false, discard = false;
     uint32_t samples = 1, sample_mask = ~0u, sample_flags = 0; // flags: abi::kPipeMs*
+    float min_shading = 0;
     Vec<VkVertexInputBindingDescription> bindings;
     Vec<VkVertexInputAttributeDescription> attribs;
-    VkViewport viewport{};
-    VkRect2D scissor{};
+    VkViewport viewport[abi::kPipeMaxViewports]{};
+    VkRect2D scissor[abi::kPipeMaxViewports]{};
+    uint32_t viewports = 1;
     VkPipelineRasterizationStateCreateInfo rs{};
     VkPipelineDepthStencilStateCreateInfo ds{};
     VkPipelineColorBlendStateCreateInfo cb{};
@@ -241,10 +245,10 @@ struct QueryPool {
     uint32_t count = 0;
     Vec<uint64_t> value;
     Vec<uint8_t> avail;
-    Vec<uint32_t> ids; // occlusion: pipe query id per query (0: not created yet)
+    Vec<uint32_t> ids; // pipe query id per query (0: not created yet)
 };
 
-// Occlusion query ended in the current submission, result fetched after the stream
+// Query ended in the current submission, result fetched after the stream
 struct PendingQuery {
     QueryPool* pool;
     uint32_t index;
@@ -355,7 +359,7 @@ struct VkDevice_T {
     uint32_t scratch = 0;                     // GEM buffer for image to image copies
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
-    vki::Vec<vki::PendingQuery> queries;      // occlusion results to fetch
+    vki::Vec<vki::PendingQuery> queries;      // query results to fetch
     uint32_t next_query = 1;                  // pipe query ids (per gpu-srv client)
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };

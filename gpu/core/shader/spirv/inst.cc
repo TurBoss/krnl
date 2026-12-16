@@ -1115,6 +1115,38 @@ bool Front::load(uint32_t rid, uint32_t type, uint32_t pid) {
     return load_ptr(p, rid, type);
 }
 
+// interpolateAt*() of a vector in an input: with a dynamic index every slot goes to a temp array first
+bool Front::interpolate(uint32_t rid, uint32_t type, uint32_t pid, Op op, const Src& at) {
+    const Id& pi = id(pid);
+    if (!ok() || pi.kind != kIdPtr) return fail("interpolation of a non-pointer", pid);
+    Ptr p = ptrs_[pi.a];
+    Var& v = vars_[p.var];
+    const Type *t = ty(type), *vt = ty(v.type);
+    if (v.sc != ScInput || m_.stage != Stage::kFragment || !t || t->slots != 1 || !vt) return fail("bad interpolation operand");
+    if (!map_input(v)) return false;
+    const uint32_t n = vt->slots;
+    auto one = [&](uint32_t dst, uint32_t s) {
+        const Src x = srcs_[v.ibase + s];
+        const bool vary = x.file == File::kInput && m_.inputs[x.index].interp != Interp::kFlat;
+        emit(vary ? op : Op::kMov, rdst(dst, slot_mask(v.type, s)), x, vary ? at : Src{});
+    };
+    Src r;
+    if (p.dyn == kNo) {
+        if (p.off >= n) return fail("bad interpolation operand");
+        r = rsrc(temp());
+        one(r.index, p.off);
+    } else {
+        const uint32_t tb = temp(n);
+        for (uint32_t s = 0; s < n && ok(); ++s) one(tb + s, s);
+        m_.array(tb, n);
+        r = op1(Op::kMov, 4, dyn_rel(p, rsrc(tb + p.off)));
+    }
+    if (p.comp != 0xff) r = comp(r, p.comp);
+    else if (p.dcomp != kNo) r = sel_comp(r, rsrc(p.dcomp, swz_rep(p.dcomp_c)), p.vcomps);
+    set_src(rid, type, r);
+    return ok();
+}
+
 bool Front::load_ptr(const Ptr& p0, uint32_t rid, uint32_t type) {
     Ptr p = p0;
     Var& v = vars_[p.var];

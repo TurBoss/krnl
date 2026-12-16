@@ -99,7 +99,7 @@ The shared commands use the same `--target <isa>-krnl -Os` rule. The application
 | Commands or use case | Support added in krnl |
 | --- | --- |
 | `awk`, `printf`, `sed`, `expr`, `xargs` and other quoted commands | The shell and `kSpawnArgv` pass separate arguments, including empty strings. Disk ELFs receive an initial argument and environment vector. Text arguments still work for boot modules and `/proc/args`. |
-| `printenv`, `xargs`, `mktemp` | Disk programs inherit the shell environment, including `PATH` and `TMPDIR`. |
+| `printenv`, `xargs`, `mktemp` | Disk programs inherit the shell environment, including `PATH` and `TMPDIR`. `/proc/env` holds it as `NAME=value` strings that end in NUL each, so values keep their spaces. |
 | `yes` and commands used in pipelines | The kernel reserves standard descriptors for disk ELFs and reports a closed pipe reader. The shell supports binary pipelines, input redirection and output redirection. |
 | `cksum`, `cmp`, `cpio`, `dd`, `gzip`, `install`, `patch`, `split`, `vi` and other file I/O | The optional `kSqeFlagWaitReply` returns the server's byte count, EOF or error before Rivr reuses a shared page. The ext2, KPFS and console servers release the previous client mapping when switching buffers. |
 | `mktemp`, `install` | Exclusive creation and file/directory creation modes on ext2 and KPFS. |

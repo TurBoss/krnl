@@ -323,8 +323,7 @@ struct RectBatch {
         s->vs = d.r3d->rect_vs, s->fs = fs;
         s->rt[0] = dst, s->nrt = 1;
         s->rt_alpha_one[0] = false;
-        s->vp.x = 0, s->vp.y = 0, s->vp.w = static_cast<float>(dst.width), s->vp.h = static_cast<float>(dst.height);
-        s->vp.znear = 0, s->vp.zfar = 1;
+        s->view[0].vp = {0, 0, static_cast<float>(dst.width), static_cast<float>(dst.height), 0, 1};
         s->rs.flags = abi::kPipeRsFrontCcw, s->rs.cull = abi::PipeCull::kNone;
         s->fb_width = dst.width, s->fb_height = dst.height;
         s->draw.prim = abi::PipePrim::kTriangleStrip, s->draw.count = 4, s->draw.instances = 1;
