@@ -865,6 +865,9 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
     }
     const GlContext::GlAttrib& a = g.attribs[loc];
     if (arrays && a.enabled) return make_src(a.ptr, a.vbo, a.size, a.type, a.normalized, a.stride, s);
+    // Generic attribute 0 is the vertex: without its own array it takes the vertex array (GL 2.1 section 2.8)
+    if (loc == 0 && arrays && g.va_pos_en)
+        return make_src(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, s);
     if (!builtin) cpy4(cur, g.attr_cur[loc]);
     return false;
 }
