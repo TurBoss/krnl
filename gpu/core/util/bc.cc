@@ -1,8 +1,9 @@
-// BC1 - BC3 (S3TC DXT1/3/5) block codec (EXT_texture_compression_s3tc)
+// Block codec of the BC1 to BC7 formats
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/bc.h"
+#include "core/util/bptc_encode.h"
 
 namespace gpu::bc {
 
@@ -235,8 +236,17 @@ void decode_alpha(const uint8_t* b, uint32_t k, uint8_t min, uint8_t rgba[64]) {
 
 } // namespace
 
+void decode_float(abi::PipeFmt f, const uint8_t* b, uint16_t rgb[48]) {
+    for (uint32_t i = 0; i < 16; ++i) bptc::decode6(b, i, f == abi::PipeFmt::kBc6hSfloat, rgb + 3 * i);
+}
+void encode_float(abi::PipeFmt f, const uint16_t rgb[48], uint8_t* o) { bptc::encode6(rgb, f == abi::PipeFmt::kBc6hSfloat, o); }
+
 void decode(abi::PipeFmt f, const uint8_t* b, uint8_t rgba[64]) {
     f = linear_fmt(f);
+    if (f == abi::PipeFmt::kBc7Unorm) {
+        for (uint32_t i = 0; i < 16; ++i) bptc::decode7(b, i, rgba + 4 * i);
+        return;
+    }
     const bool bc5 = f == abi::PipeFmt::kBc5Unorm || f == abi::PipeFmt::kBc5Snorm;
     if (bc5 || f == abi::PipeFmt::kBc4Unorm || f == abi::PipeFmt::kBc4Snorm) {
         const uint8_t min = is_signed(f), zero = min ? 128 : 0;
@@ -259,6 +269,7 @@ void decode(abi::PipeFmt f, const uint8_t* b, uint8_t rgba[64]) {
 
 void encode(abi::PipeFmt f, const uint8_t rgba[64], bool punch, uint8_t* o) {
     f = linear_fmt(f);
+    if (f == abi::PipeFmt::kBc7Unorm) return bptc::encode7(rgba, o);
     const bool bc5 = f == abi::PipeFmt::kBc5Unorm || f == abi::PipeFmt::kBc5Snorm;
     if (bc5 || f == abi::PipeFmt::kBc4Unorm || f == abi::PipeFmt::kBc4Snorm) {
         encode_alpha(rgba, 0, is_signed(f), o);
