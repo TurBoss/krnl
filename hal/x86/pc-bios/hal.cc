@@ -7,6 +7,8 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
+#include "../../common/report.h"
+#include "../../common/x86_stopwatch.h"
 #include "../../common/percpu.h"
 #include "../../common/rtc.h"
 #include "../../common/x86_lapic.h"
@@ -1110,7 +1112,8 @@ void init_cpu_records() {
 }
 
 void delay_us(uint32_t us) {
-    for (uint32_t i = 0; i < us; ++i) io_wait();
+    hal::x86::Stopwatch watch(g_hpet);
+    while (watch.us() < us) asm volatile("pause");
 }
 
 // Resets all secondary CPUs into wait-for-SIPI at once, so the 10 ms INIT delay is spent only once.
@@ -1125,8 +1128,9 @@ void init_secondary_cpus() {
     delay_us(10000);
 }
 
-bool cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
-    if (!g_lapic.active() || cpu == 0 || !g_cpu.has(cpu)) return false;
+const char* cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
+    if (!g_lapic.active()) return "no local APIC";
+    if (cpu == 0 || !g_cpu.has(cpu)) return "unknown CPU";
     Cpu& c = g_cpu[cpu];
     const size_t tlen = static_cast<size_t>(hal_ap_trampoline_end - hal_ap_trampoline_start);
     fast_copy(reinterpret_cast<void*>(0x8000u), hal_ap_trampoline_start, tlen);
@@ -1142,19 +1146,34 @@ bool cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
     init_secondary_cpus();
     for (uint32_t attempt = 0; attempt < 2; ++attempt) {
         g_lapic.startup(c.hw_id, 0x08);
-        for (uint32_t us = 0; us < (attempt ? 1000000u : 1000u); us += 10) {
-            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return true;
-            delay_us(10);
+        hal::x86::Stopwatch watch(g_hpet);
+        while (watch.us() < (attempt ? 1000000u : 1000u)) {
+            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return nullptr;
+            asm volatile("pause");
         }
     }
     // Back to wait-for-SIPI, so a late start cannot read the next CPU's mailbox.
     g_lapic.init_assert(c.hw_id);
     g_lapic.init_deassert(c.hw_id);
-    return false;
+    return "no answer to the startup IPI";
 }
 
 void ipi_send(hal::CpuId cpu) {
     if (g_cpu.has(cpu)) g_lapic.ipi(g_cpu[cpu].hw_id, 0xF0);
+}
+
+bool g_rdmsr_fixup_ok = false;
+
+void boot_report(void (*put)(const char* s, size_t len)) {
+    hal::Report r{put};
+    if (g_lapic.active()) {
+        r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi.lapic_base).s(" ioapic=").x(g_ioapic_base);
+        r.s(g_lapic.x2apic() ? " x2apic=on\n" : " x2apic=off\n");
+    }
+    if (g_mem_beyond_window != 0) {
+        r.s("[hal] RAM beyond the identity window, unused MiB: ").u(static_cast<uint32_t>(g_mem_beyond_window >> 20)).s("\n");
+    }
+    r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
 
 [[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
@@ -1488,21 +1507,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     }
     acpi_window_unmap(acpi_limit);
 
-    if (g_mem_beyond_window != 0) {
-        char msg[] = "[hal] RAM beyond the identity window, unused MiB: 00000\n";
-        uint32_t mib = static_cast<uint32_t>(g_mem_beyond_window >> 20);
-        for (size_t i = sizeof(msg) - 3; mib != 0 && msg[i] == '0'; --i, mib /= 10) msg[i] = static_cast<char>('0' + mib % 10);
-        console_write(msg, sizeof(msg) - 1);
-    }
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     hal::x86::sideband_init(pci_read32, pci_write32);
-    {
-        static constexpr char kOk[] = "[hal] rdmsr #GP fixup self-test OK\n";
-        static constexpr char kFail[] = "[hal] rdmsr #GP fixup self-test FAILED\n";
-        const bool ok = hal::x86::rdmsr_fault_selftest();
-        console_write(ok ? kOk : kFail, ok ? sizeof(kOk) - 1 : sizeof(kFail) - 1);
-    }
+    g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -1544,6 +1552,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .pci_route_irq = pci_route_irq,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = hal::x86::cpu_topology_op,
+        .boot_report = boot_report,
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
         .sideband_read = hal::x86::sideband_read_op,
     };

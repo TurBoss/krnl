@@ -298,6 +298,9 @@ constexpr uint32_t  kGcnCbFmt2_10_10_10         = 8u;
 constexpr uint32_t  kGcnCbFmt8_8_8_8            = 10u;
 constexpr uint32_t  kGcnCbFmt32_32              = 11u;
 constexpr uint32_t  kGcnCbFmt16_16_16_16        = 12u;
+constexpr uint32_t  kGcnCbFmt5_6_5              = 16u;
+constexpr uint32_t  kGcnCbFmt1_5_5_5            = 17u;
+constexpr uint32_t  kGcnCbFmt4_4_4_4            = 19u;
 constexpr uint32_t  kGcnCbFmt32_32_32_32        = 14u;
 
 constexpr uint32_t  kGcnImgFmt8                 = 1u;

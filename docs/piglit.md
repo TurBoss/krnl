@@ -41,7 +41,7 @@ Environment overrides:
 | `PIGLIT_GEN` | `<repo>/objs/piglit-gen` | Generated GL dispatch/enum C sources |
 | `PIGLIT_VENV` | `<repo>/objs/piglit-venv` | Python venv for `gen_dispatch.py` |
 | `OUT_DIR` | `build/<arch>/piglit` | Output directory (`libpiglitutil_gl.a`, `bin/*`) |
-| `PIGLIT_SUITE` | `all` | C test set: `all` (`gl-1.*`, `gl-2.*`, `general`, `texturing`, `fbo`), `gl1` (`gl-1.*`, `general`), or `quick` (16 starter tests) |
+| `PIGLIT_SUITE` | `all` | C test set: `all` (`gl-1.*`, `gl-2.*`, `general`, `texturing`, `fbo`, and the `tests/spec` directories of the extensions libGL advertises), `gl1` (`gl-1.*`, `general`), or `quick` (16 starter tests) |
 | `JOBS` | `$(nproc)` | Parallel compile/link jobs |
 
 Built ELF binaries are written to `build/<arch>/piglit/bin/`, including `shader_runner` and the
@@ -106,6 +106,7 @@ tmp/piglit-rshd <host> <list> <outdir> 30 'svc start gpu-srv' 'svc start nfs-srv
 - The list has one test per line: a label, a tab, and the command line on the target.
 - The arguments after the timeout in seconds are setup commands, run at the start and after
   a reboot.
+- C tests that take arguments get them from piglit's `tests/opengl.py`; a test without its arguments has no result.
 - `<outdir>/results.tsv` has one line per test: label, result, seconds, GPU draws and software draws (from
   `pipe_hw` / `pipe_sw` in `/dev/fb0/ctl`). Output of tests that did not pass is in `<outdir>/<n>.log`.
 - Results beside piglit's own: `timeout`, `noexec` (the program did not start) and `noresult`.

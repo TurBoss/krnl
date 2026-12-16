@@ -111,6 +111,7 @@ void destroy_res_3d(FbDev* dev, uint32_t res_id);
 void emit_create_shader_text(FbDev* dev, uint32_t handle, uint32_t type, const char* tgsi);
 void flush_legacy_for_pipe(FbDev* dev);
 void mark_front_back_dirty(FbDev* dev, uint32_t vram_off);
+void drop_legacy_texture(FbDev* dev, uint32_t vram_off);
 uint32_t alloc_res_id(FbDev* dev);
 uint32_t alloc_obj_id(FbDev* dev);
 void emit_blit(FbDev* dev, uint32_t dst_res, uint32_t dst_level, uint32_t dst_fmt,

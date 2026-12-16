@@ -65,6 +65,48 @@ inline float h2f(uint16_t h) {
     return fmath::from_bits(s | ((e + 112u) << 23) | (m << 13));
 }
 
+// Unsigned floats with a 5-bit exponent and M mantissa bits (EXT_packed_float): negative values become 0, values
+// above the largest finite one saturate, rounding is to nearest even.
+template <uint32_t M> inline uint32_t f2uf(float f) {
+    const uint32_t x = fmath::bits(f), e = x >> 23, max = (31u << M) - 1u;
+    if ((x & 0x7fffffffu) > 0x7f800000u) return max + 2u; // NaN
+    if (x >> 31) return 0u;
+    if (e == 255u) return max + 1u;
+    const bool denorm = e < 113u;
+    const uint32_t sh = denorm ? 136u - M - e : 23u - M;
+    if (sh > 25u) return 0u;
+    const uint32_t v = denorm ? (x & 0x7fffffu) | 0x800000u : x - (112u << 23), rem = v & ((1u << sh) - 1u), half = 1u << (sh - 1u);
+    const uint32_t r = v >> sh, n = r + (rem > half || (rem == half && (r & 1u)) ? 1u : 0u);
+    return n < max ? n : max;
+}
+template <uint32_t M> inline float uf2f(uint32_t v) {
+    const uint32_t e = v >> M & 31u, m = v & ((1u << M) - 1u);
+    if (!e) return static_cast<float>(m) * fmath::from_bits((113u - M) << 23);
+    return fmath::from_bits((e == 31u ? 255u : e + 112u) << 23 | m << (23u - M));
+}
+inline uint32_t pack_r11g11b10f(const float c[3]) { return f2uf<6>(c[0]) | f2uf<6>(c[1]) << 11 | f2uf<5>(c[2]) << 22; }
+inline void unpack_r11g11b10f(uint32_t v, float o[3]) { o[0] = uf2f<6>(v & 0x7ffu), o[1] = uf2f<6>(v >> 11 & 0x7ffu), o[2] = uf2f<5>(v >> 22); }
+
+// Nine mantissa bits per component with a shared 5-bit exponent (EXT_texture_shared_exponent)
+inline uint32_t pack_rgb9e5(const float c[3]) {
+    float v[3], top = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        v[i] = !(c[i] > 0.0f) ? 0.0f : c[i] < 65408.0f ? c[i] : 65408.0f;
+        top = v[i] > top ? v[i] : top;
+    }
+    const uint32_t te = fmath::bits(top) >> 23; // biased floor(log2(top))
+    uint32_t e = te > 111u ? te - 111u : 0u;
+    auto scale = [&e] { return fmath::from_bits((151u - e) << 23); }; // 2^(24 - e)
+    if (static_cast<uint32_t>(top * scale() + 0.5f) == 512u) ++e;
+    uint32_t r = e << 27;
+    for (int i = 0; i < 3; ++i) r |= static_cast<uint32_t>(v[i] * scale() + 0.5f) << 9 * i;
+    return r;
+}
+inline void unpack_rgb9e5(uint32_t v, float o[3]) {
+    const float s = fmath::from_bits((103u + (v >> 27)) << 23); // 2^(e - 24)
+    for (int i = 0; i < 3; ++i) o[i] = static_cast<float>(v >> 9 * i & 0x1ffu) * s;
+}
+
 namespace detail {
 struct U8Table {
     float v[256];
@@ -224,6 +266,9 @@ template <> struct Px<PipeFmt::kZ32Float> {
     static constexpr bool kUnorm = false;
     static void unpack(const uint8_t* p, float o[4]) { o[0] = ldf(p), o[1] = o[2] = 0.0f, o[3] = 1.0f; }
 };
+template <> struct Px<PipeFmt::kZ32FloatS8X24Uint> : Px<PipeFmt::kZ32Float> {
+    static constexpr uint32_t kBytes = 8;
+};
 
 // sRGB transfer functions (IEC 61966-2-1); decoding of 8-bit values through a table filled on first use.
 inline float srgb_decode(float c) {
@@ -238,10 +283,11 @@ inline float srgb8(uint32_t v) {
     }
     return t[v & 0xff];
 }
-inline uint32_t srgb_encode8(float c) {
-    if (!(c > 0.0031308f)) return unorm(c * 12.92f, 255);
-    return unorm(1.055f * fmath::pow(c < 1.0f ? c : 1.0f, 1.0f / 2.4f) - 0.055f, 255);
+inline float srgb_encode(float c) {
+    if (!(c > 0.0031308f)) return c * 12.92f;
+    return 1.055f * fmath::pow(c < 1.0f ? c : 1.0f, 1.0f / 2.4f) - 0.055f;
 }
+inline uint32_t srgb_encode8(float c) { return unorm(srgb_encode(c), 255); }
 
 template <> struct Px<PipeFmt::kR8G8B8A8Srgb> {
     static constexpr uint32_t kBytes = 4;
@@ -373,70 +419,17 @@ template <> struct Px<PipeFmt::kR16G16Float> {
     static void pack(const float c[4], uint8_t* p) { st16(p, f2h(c[0])), st16(p + 2, f2h(c[1])); }
 };
 
-// Unsigned small floats with a 5-bit exponent (bias 15) and mb mantissa bits: negative values and -0 give 0, finite
-// values above the range the largest finite value, round to nearest even.
-inline uint32_t f2uf(float f, uint32_t mb) {
-    const uint32_t u = fmath::bits(f), mask = (1u << mb) - 1, max_finite = 30u << mb | mask;
-    if ((u & 0x7fffffffu) > 0x7f800000u) return 31u << mb | 1u;
-    if (u >> 31) return 0;
-    if (u == 0x7f800000u) return 31u << mb;
-    const uint32_t e = u >> 23, m = u & 0x7fffffu;
-    if (e >= 143) return max_finite;
-    uint32_t v, rem, half;
-    if (e > 112) {
-        const uint32_t sh = 23 - mb;
-        v = (e - 112) << mb | m >> sh, rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
-    } else {
-        const uint32_t sh = 136 - mb - e; // denormal: units of 2^(-14 - mb)
-        if (sh > 24) return 0;
-        const uint32_t full = m | 0x800000u;
-        v = full >> sh, rem = full & ((1u << sh) - 1), half = 1u << (sh - 1);
-    }
-    if (rem > half || (rem == half && (v & 1))) ++v;
-    return v > max_finite ? max_finite : v;
-}
-inline float uf2f(uint32_t v, uint32_t mb) {
-    const uint32_t e = v >> mb, m = v & ((1u << mb) - 1);
-    if (e == 31) return fmath::from_bits(0x7f800000u | (m ? 0x400000u : 0u));
-    if (!e) return static_cast<float>(m) * fmath::from_bits((127u - 14u - mb) << 23);
-    return fmath::from_bits((e + 112) << 23 | m << (23 - mb));
-}
-
 template <> struct Px<PipeFmt::kR11G11B10Float> {
     static constexpr uint32_t kBytes = 4;
     static constexpr bool kUnorm = false;
-    static void unpack(const uint8_t* p, float o[4]) {
-        const uint32_t v = ld32(p);
-        o[0] = uf2f(v & 0x7ff, 6), o[1] = uf2f((v >> 11) & 0x7ff, 6), o[2] = uf2f(v >> 22, 5), o[3] = 1.0f;
-    }
-    static void pack(const float c[4], uint8_t* p) { st32(p, f2uf(c[0], 6) | f2uf(c[1], 6) << 11 | f2uf(c[2], 5) << 22); }
+    static void unpack(const uint8_t* p, float o[4]) { unpack_r11g11b10f(ld32(p), o), o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) { st32(p, pack_r11g11b10f(c)); }
 };
-
-// Shared exponent (EXT_texture_shared_exponent): 9-bit mantissas, exponent bias 15
 template <> struct Px<PipeFmt::kR9G9B9E5Float> {
     static constexpr uint32_t kBytes = 4;
     static constexpr bool kUnorm = false;
-    static float pow2(int32_t n) { return fmath::from_bits(static_cast<uint32_t>(n + 127) << 23); }
-    static void unpack(const uint8_t* p, float o[4]) {
-        const uint32_t v = ld32(p);
-        const float s = pow2(static_cast<int32_t>(v >> 27) - 24);
-        o[0] = static_cast<float>(v & 511) * s, o[1] = static_cast<float>((v >> 9) & 511) * s;
-        o[2] = static_cast<float>((v >> 18) & 511) * s, o[3] = 1.0f;
-    }
-    static void pack(const float c[4], uint8_t* p) {
-        constexpr float kMax = 65408.0f; // 511 / 512 * 2^16
-        float r[3], mx = 0.0f;
-        for (int i = 0; i < 3; ++i) {
-            r[i] = fmath::isnan(c[i]) || !(c[i] > 0.0f) ? 0.0f : c[i] > kMax ? kMax : c[i];
-            mx = r[i] > mx ? r[i] : mx;
-        }
-        const int32_t lg = mx > 0.0f ? static_cast<int32_t>(fmath::bits(mx) >> 23) - 127 : -16;
-        int32_t e = (lg < -16 ? -16 : lg) + 16;
-        if (static_cast<uint32_t>(mx * pow2(24 - e) + 0.5f) == 512) ++e;
-        uint32_t v = static_cast<uint32_t>(e) << 27;
-        for (int i = 0; i < 3; ++i) v |= static_cast<uint32_t>(r[i] * pow2(24 - e) + 0.5f) << (9 * i);
-        st32(p, v);
-    }
+    static void unpack(const uint8_t* p, float o[4]) { unpack_rgb9e5(ld32(p), o), o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) { st32(p, pack_rgb9e5(c)); }
 };
 
 template <> struct Px<PipeFmt::kR10G10B10A2Uint> {
@@ -467,7 +460,7 @@ template <> struct Px<PipeFmt::kR10G10B10A2Uint> {
     X(kR16G16Snorm) X(kR16G16B16A16Snorm) X(kR8Uint) X(kR8Sint) X(kR8G8Uint) X(kR8G8Sint) X(kR8G8B8A8Uint)           \
     X(kR8G8B8A8Sint) X(kR16Uint) X(kR16Sint) X(kR16G16Uint) X(kR16G16Sint) X(kR16G16B16A16Uint) X(kR16G16B16A16Sint) \
     X(kR32Uint) X(kR32Sint) X(kR32G32Uint) X(kR32G32Sint) X(kR32G32B32A32Uint) X(kR32G32B32A32Sint) X(kR8G8B8A8Srgb)  \
-    X(kB8G8R8A8Srgb) X(kR10G10B10A2Uint) X(kR11G11B10Float) X(kR9G9B9E5Float)
+    X(kB8G8R8A8Srgb) X(kR11G11B10Float) X(kR9G9B9E5Float) X(kR10G10B10A2Uint)
 
 // Bit ranges of the R, G, B, A channels inside a pixel (width 0 = absent).
 struct ChanLayout {
@@ -487,9 +480,9 @@ inline bool chan_layout(PipeFmt f, ChanLayout& l) {
     case PipeFmt::kR32Float: l = {{0, 0, 0, 0}, {32, 0, 0, 0}}; return true;
     case PipeFmt::kR16Float: l = {{0, 0, 0, 0}, {16, 0, 0, 0}}; return true;
     case PipeFmt::kR10G10B10A2Unorm: l = {{0, 10, 20, 30}, {10, 10, 10, 2}}; return true;
+    case PipeFmt::kR11G11B10Float: l = {{0, 11, 22, 0}, {11, 11, 10, 0}}; return true;
     case PipeFmt::kB8G8R8A8Srgb: l = {{16, 8, 0, 24}, {8, 8, 8, 8}}; return true;
     case PipeFmt::kR10G10B10A2Uint: l = {{0, 10, 20, 30}, {10, 10, 10, 2}}; return true;
-    case PipeFmt::kR11G11B10Float: l = {{0, 11, 22, 0}, {11, 11, 10, 0}}; return true;
     case PipeFmt::kR9G9B9E5Float: return false; // channels share the exponent
     default: break;
     }

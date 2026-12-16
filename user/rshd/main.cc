@@ -275,7 +275,7 @@ private:
     bool step(Session& s) {
         using St = Session::State;
         bool busy = false;
-        if (s.data_fd >= 0 && !flush_net(s, busy)) client_gone(s);
+        if (const int32_t e = s.data_fd >= 0 ? flush_net(s, busy) : 0; e < 0) client_gone(s, " (write error ", e);
         if (s.data_fd >= 0 && (s.state == St::kLogin || s.state == St::kHold || s.state == St::kShell) &&
             s.to_pty.size() < kBacklog) {
             const int32_t r = io(abi::OpCode::kRead, s.data_fd, kShmRead, kChunk);
@@ -287,7 +287,7 @@ private:
                 for (size_t i = 0; i < n; ++i) in[i] = shm_[kShmRead + i];
                 telnet_input(s, in, n);
             } else if (r < 0 && r != abi::kErrAgain) {
-                client_gone(s);
+                client_gone(s, " (read error ", r);
             }
         }
         const uint64_t t = now();
@@ -514,18 +514,18 @@ private:
         return true;
     }
 
-    // Returns false once the peer is gone; a full send window just leaves data queued.
-    bool flush_net(Session& s, bool& busy) {
+    // Negative error once the peer is gone; a full send window just leaves data queued.
+    int32_t flush_net(Session& s, bool& busy) {
         while (!s.to_net.empty()) {
             const uint32_t n = static_cast<uint32_t>(s.to_net.size() < 2048u ? s.to_net.size() : 2048u);
             for (uint32_t i = 0; i < n; ++i) shm_[kShmWrite + i] = s.to_net.data()[i];
             const int32_t r = io(abi::OpCode::kWrite, s.data_fd, kShmWrite, n);
-            if (r == 0 || r == abi::kErrAgain) return true;
-            if (r < 0) return false;
+            if (r == 0 || r == abi::kErrAgain) return 0;
+            if (r < 0) return r;
             s.to_net.consume(static_cast<size_t>(r));
             busy = true;
         }
-        return true;
+        return 0;
     }
 
     void reap(Session& s) {
@@ -542,9 +542,10 @@ private:
     }
 
     // TCP peer vanished: hang up the PTY so sh and its foreground job see SIGHUP and EOF.
-    void client_gone(Session& s) {
+    void client_gone(Session& s, const char* what, int32_t err) {
         if (s.data_fd < 0) return;
-        log_peer("[rshd] connection closed by ", s, "\n");
+        log_peer("[rshd] connection closed by ", s, "");
+        log_num(what, static_cast<uint32_t>(-err), ")\n");
         s.to_net.reset();
         close_conn(s);
         if (s.sh_pid >= 0) hangup(s);

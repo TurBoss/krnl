@@ -1455,19 +1455,20 @@ namespace {
 
 // Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
 // pitch surface in chunks of rows, the CPU reads cached memory instead of single uncached BAR1 words.
-bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                  uint32_t* dst) {
+bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
+                  uint32_t h, uint32_t* dst) {
+    if (level_off) return false; // colour and depth copies are tracked by surface
     Device& d = dev(self);
     Accel& a = *d.accel;
     Staging& st = d.stage;
     const uint32_t sp = (w * 4 + 63) & ~63u; // 2D pitches stay multiples of 64 bytes
     uint64_t key;
     // Small reads cost fewer BAR reads than a GPU copy round trip
-    if (!st.bytes || uint64_t{w} * h < 256 || w > 8192 || sp > st.bytes || !to_vram(d, vram_off, uint64_t{pitch_px} * 4 * (y + h), key))
+    if (!st.bytes || uint64_t{w} * h < 256 || w > 8192 || sp > st.bytes || !to_vram(d, vram_off, uint64_t{pitch} * (y + h), key))
         return false;
     if (!stage_map(d) || !stage_drain(d)) return false;
     batch_flush(d);
-    Surf2d src{kVmBase + key, pitch_px * 4, pitch_px, y + h, false};
+    Surf2d src{kVmBase + key, pitch, pitch / 4, y + h, false};
     for (size_t i = 0; i < a.cs.size(); ++i)
         if (a.cs[i].active && a.cs[i].key == key) {
             if (x + w > a.cs[i].w || y + h > a.cs[i].h) return false;
@@ -1475,7 +1476,7 @@ bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t pitch_px, uint32_t x,
         }
     for (size_t i = 0; i < a.zs.size(); ++i)
         if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
-    if (!src.block && ((src.pitch & 63) || (key & 0xff) || x + w > pitch_px)) return false;
+    if (!src.block && ((src.pitch & 63) || (key & 0xff) || x + w > pitch / 4)) return false;
     const uint32_t rows = st.bytes / sp;
     for (uint32_t r = 0; r < h; r += rows) {
         const uint32_t n = h - r < rows ? h - r : rows;
@@ -1490,7 +1491,7 @@ bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t pitch_px, uint32_t x,
         for (uint32_t i = 0; i < n; ++i) {
             const auto* row = reinterpret_cast<const uint32_t*>(const_cast<const uint8_t*>(st.cpu) + size_t{i} * sp);
             uint32_t* out = dst + size_t{r + i} * w;
-            for (uint32_t j = 0; j < w; ++j) out[j] = abi::le32_to_cpu(row[j]);
+            for (uint32_t j = 0; j < w; ++j) out[j] = row[j];
         }
     }
     return true;

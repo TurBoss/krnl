@@ -564,7 +564,7 @@ hal::CpuId current_cpu_id() { return 0; }
 uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
 void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
 
-bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
+const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU platform"; }
 void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) {} }
 [[noreturn]] void cpu_idle() { halt(); }

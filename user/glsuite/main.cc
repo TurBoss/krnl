@@ -1152,6 +1152,616 @@ extern "C" int main(int argc, char** argv) {
         glDeleteQueries(1, &q);
     }
 
+    {
+        auto check = [](const char* name, bool ok) {
+            ok ? ++g_pass : ++g_fail;
+            printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
+        };
+        GLuint tex = 0;
+        GLint v = 0;
+        glGenTextures(1, &tex);
+        bool ok = !glIsTexture(tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &v);
+        ok = ok && glIsTexture(tex) && v == GL_NEAREST_MIPMAP_LINEAR;
+        glDeleteTextures(1, &tex);
+        check("tex_object_lifetime", ok && !glIsTexture(tex));
+
+        const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+        if (ext && strstr(ext, "GL_EXT_texture_compression_s3tc")) {
+            constexpr GLenum kFmts[] = {GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT,
+                                        GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT};
+            const char* names[] = {"s3tc_rgb_dxt1", "s3tc_rgba_dxt1", "s3tc_dxt3", "s3tc_dxt5"};
+            // Red, green, blue and white quadrants of 8 x 8 texels
+            static uint8_t img[16 * 16 * 4], blk[256], back[256];
+            for (int i = 0; i < 256; ++i) {
+                const bool r = i % 16 >= 8, t = i / 16 >= 8;
+                img[4 * i] = !r || t ? (r || !t ? 255 : 0) : 0;
+                img[4 * i + 1] = r ? 255 : 0, img[4 * i + 2] = t ? 255 : 0, img[4 * i + 3] = 255;
+            }
+            set_ortho_2d();
+            reset_state();
+            glColor3f(1, 1, 1);
+            for (int f = 0; f < 4; ++f) {
+                const GLint want = f < 2 ? 128 : 256;
+                GLint size = 0, ci = 0;
+                glGenTextures(1, &tex);
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(kFmts[f]), 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED, &ci);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED_IMAGE_SIZE, &size);
+                glGetCompressedTexImage(GL_TEXTURE_2D, 0, blk);
+                // The same blocks specified directly, then the top right quadrant copied over the bottom left one
+                const int bb = want / 16;
+                static uint8_t quad[64];
+                for (int r = 0; r < 2; ++r) memcpy(quad + 2 * r * bb, blk + ((2 + r) * 4 + 2) * bb, static_cast<size_t>(2 * bb));
+                glCompressedTexImage2D(GL_TEXTURE_2D, 0, kFmts[f], 16, 16, 0, want, blk);
+                glGetCompressedTexImage(GL_TEXTURE_2D, 0, back);
+                ok = ci && size == want && !memcmp(blk, back, static_cast<size_t>(want));
+                glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, 8, kFmts[f], want / 4, quad);
+                ok = ok && glGetError() == GL_NO_ERROR;
+                glClear(GL_COLOR_BUFFER_BIT);
+                glEnable(GL_TEXTURE_2D);
+                draw_quad(100, 100, 164, 164);
+                glDisable(GL_TEXTURE_2D);
+                uint8_t p[4][4] = {};
+                glReadPixels(110, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[0]);
+                glReadPixels(150, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[1]);
+                glReadPixels(110, 150, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[2]);
+                glReadPixels(150, 150, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[3]);
+                ok = ok && near_rgb(p[0], 255, 255, 255, 2) && near_rgb(p[1], 0, 255, 0, 2) &&
+                     near_rgb(p[2], 0, 0, 255, 2) && near_rgb(p[3], 255, 255, 255, 2);
+                check(names[f], ok);
+                glDeleteTextures(1, &tex);
+            }
+        }
+    }
+
+    {
+        // Each unit has its own texture and filter: units from 16 on sample (0, 255) red at 0.6 with nearest, the others
+        // with linear filtering, and every texture carries its number in blue.
+        GLint units = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+        constexpr int kUnits = 24;
+        if (units >= kUnits) {
+            static char src[4096];
+            int at = snprintf(src, sizeof(src), "uniform sampler2D t[%d];\nvoid main() {\n vec4 v; float lo = 0.0, hi = 0.0, ok = 1.0;\n", kUnits);
+            for (int u = 0; u < kUnits; ++u)
+                at += snprintf(src + at, sizeof(src) - static_cast<size_t>(at),
+                               " v = texture2D(t[%d], vec2(0.6, 0.5)); %s += v.r; if (abs(v.b * 255.0 - %d.0) > 0.5) ok = 0.0;\n",
+                               u, u < 16 ? "lo" : "hi", u * 10);
+            snprintf(src + at, sizeof(src) - static_cast<size_t>(at), " gl_FragColor = vec4(lo / 16.0, hi / %d.0, ok, 1.0);\n}\n", kUnits - 16);
+            const char* s = src;
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &s, nullptr);
+            glCompileShader(fs);
+            glAttachShader(p, fs);
+            glLinkProgram(p);
+            GLint linked = 0;
+            glGetProgramiv(p, GL_LINK_STATUS, &linked);
+            static GLuint tex[kUnits];
+            GLint unit[kUnits];
+            glGenTextures(kUnits, tex);
+            for (int u = 0; u < kUnits; ++u) {
+                const uint8_t b = static_cast<uint8_t>(u * 10);
+                const uint8_t px[8] = {0, 0, b, 255, 255, 0, b, 255};
+                unit[u] = u;
+                glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(u));
+                glBindTexture(GL_TEXTURE_2D, tex[u]);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, u < 16 ? GL_LINEAR : GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, u < 16 ? GL_LINEAR : GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            }
+            set_ortho_2d();
+            reset_state();
+            glUseProgram(p);
+            glUniform1iv(glGetUniformLocation(p, "t"), kUnits, unit);
+            glClear(GL_COLOR_BUFFER_BIT);
+            draw_quad(100, 100, 164, 164);
+            glUseProgram(0);
+            uint8_t px[4] = {};
+            glReadPixels(130, 130, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            const bool ok = linked && near_rgb(px, 178, 255, 255, 4); // 0.6 * 2 - 0.5 of the way to the second texel
+            ok ? ++g_pass : ++g_fail;
+            printf("[%s] texture_units_%d got=%u,%u,%u\n", ok ? "PASS" : "FAIL", kUnits, px[0], px[1], px[2]);
+            for (int u = kUnits - 1; u >= 0; --u) glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(u)), glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(kUnits, tex);
+            glDeleteShader(fs);
+            glDeleteProgram(p);
+        } else {
+            printf("[glsuite] %d texture units, check of %d skipped\n", units, kUnits);
+        }
+    }
+
+    {
+        auto check = [](const char* name, bool ok) {
+            ok ? ++g_pass : ++g_fail;
+            printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
+        };
+        const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+        // Two array objects with a colour each; the buffer of one is deleted while the other is bound
+        GLuint vao[2] = {}, vbo[4] = {};
+        const GLfloat quad[8] = {0, 0, 32, 0, 32, 32, 0, 32};
+        const GLubyte bgra[2][4] = {{0, 0, 255, 255}, {255, 0, 0, 255}};
+        glGenVertexArrays(2, vao);
+        glGenBuffers(4, vbo);
+        set_ortho_2d();
+        reset_state();
+        glClear(GL_COLOR_BUFFER_BIT);
+        bool ok = !glIsVertexArray(vao[0]);
+        for (int i = 0; i < 2; ++i) {
+            GLubyte col[16];
+            for (int k = 0; k < 16; ++k) col[k] = bgra[i][(k % 4 == 0 ? 2 : k % 4 == 2 ? 0 : k % 4)];
+            glBindVertexArray(vao[i]);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo[2 * i]);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+            glVertexPointer(2, GL_FLOAT, 0, nullptr);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo[2 * i + 1]);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(col), col, GL_STATIC_DRAW);
+            glColorPointer(4, GL_UNSIGNED_BYTE, 0, nullptr);
+            glEnableClientState(GL_COLOR_ARRAY);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glDeleteBuffers(1, &vbo[1]); // of vao[0], which stays drawable
+        ok = ok && glIsVertexArray(vao[0]) && !glIsBuffer(vbo[1]);
+        for (int i = 0; i < 2; ++i) {
+            glBindVertexArray(vao[i]);
+            glPushMatrix();
+            glTranslatef(100.0f + 50.0f * static_cast<float>(i), 100, 0);
+            glDrawArrays(GL_QUADS, 0, 4);
+            glPopMatrix();
+        }
+        glBindVertexArray(0);
+        ok = ok && !glIsEnabled(GL_VERTEX_ARRAY) && glGetError() == GL_NO_ERROR;
+        uint8_t px[2][4] = {};
+        glReadPixels(116, 116, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[0]);
+        glReadPixels(166, 116, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[1]);
+        check("vertex_array_objects", ok && near_rgb(px[0], 255, 0, 0, 2) && near_rgb(px[1], 0, 0, 255, 2));
+        glDeleteVertexArrays(2, vao);
+        glDeleteBuffers(4, vbo);
+        glBindVertexArray(vao[0]);
+        check("vertex_array_deleted", glGetError() == GL_INVALID_OPERATION);
+
+        if (ext && strstr(ext, "GL_ARB_fragment_shader")) {
+            // Alpha test of a user program: alpha is the uniform, one quad per function and reference value
+            const char* fs_s = "uniform float a;\nvoid main() { if (a < 0.0) { gl_FragColor = vec4(1.0); return; }"
+                               " gl_FragColor = vec4(0.0, 1.0, 0.0, a); }\n";
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, fs), glLinkProgram(p), glUseProgram(p);
+            const struct { GLenum func; GLfloat ref, a; bool drawn; } cases[] = {
+                {GL_NEVER, 0.0f, 0.5f, false},   {GL_LESS, 0.6f, 0.5f, true},    {GL_LESS, 0.4f, 0.5f, false},
+                {GL_EQUAL, 0.5f, 0.5f, true},    {GL_LEQUAL, 0.5f, 0.5f, true},  {GL_GREATER, 0.5f, 0.5f, false},
+                {GL_GREATER, 0.25f, 0.5f, true}, {GL_NOTEQUAL, 0.5f, 0.5f, false}, {GL_GEQUAL, 0.75f, 0.5f, false},
+                {GL_GEQUAL, 0.25f, 0.5f, true},  {GL_ALWAYS, 1.0f, 0.5f, true},  {GL_GREATER, 1.0f, 2.0f, false},
+                {GL_LESS, 1.0f, -1.0f, false},
+            };
+            glClear(GL_COLOR_BUFFER_BIT);
+            glEnable(GL_ALPHA_TEST);
+            glVertexPointer(2, GL_FLOAT, 0, quad);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            int n = 0;
+            for (const auto& c : cases) {
+                glAlphaFunc(c.func, c.ref);
+                glUniform1f(glGetUniformLocation(p, "a"), c.a);
+                glPushMatrix();
+                glTranslatef(40.0f * static_cast<float>(n++), 300, 0);
+                glDrawArrays(GL_QUADS, 0, 4);
+                glPopMatrix();
+            }
+            glDisable(GL_ALPHA_TEST);
+            glDisableClientState(GL_VERTEX_ARRAY);
+            glUseProgram(0);
+            ok = glGetError() == GL_NO_ERROR;
+            n = 0;
+            for (const auto& c : cases) {
+                uint8_t q[4] = {};
+                glReadPixels(16 + 40 * n, 316, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, q);
+                const bool good = near_rgb(q, 0, c.drawn ? 255 : 0, 0, 2);
+                if (!good) printf("[glsuite] alpha test case %d: %u,%u,%u\n", n, q[0], q[1], q[2]);
+                ok = ok && good, ++n;
+            }
+            check("alpha_test_program", ok);
+            glDeleteShader(fs), glDeleteProgram(p);
+        }
+
+        {
+            // Primitives of consecutive Begin/End pairs join only while their state is the same
+            glClear(GL_COLOR_BUFFER_BIT);
+            auto box = [](GLenum mode, float x, float y) {
+                glBegin(mode);
+                glVertex2f(x, y), glVertex2f(x + 10, y), glVertex2f(x + 10, y + 10), glVertex2f(x, y + 10);
+                glEnd();
+            };
+            auto is = [](int x, int y, int r, int gr, int b) {
+                uint8_t q[4] = {};
+                glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, q);
+                const bool good = near_rgb(q, r, gr, b, 2);
+                if (!good) printf("[glsuite] joined at %d,%d: %u,%u,%u, not %d,%d,%d\n", x, y, q[0], q[1], q[2], r, gr, b);
+                return good;
+            };
+            glColor3f(1, 0, 0), box(GL_QUADS, 20, 20);
+            glColor3f(0, 1, 0), box(GL_POLYGON, 40, 20), box(GL_QUADS, 25, 25); // later primitives on top
+            glBegin(GL_TRIANGLES); // the second triangle is incomplete
+            glVertex2f(60, 20), glVertex2f(80, 20), glVertex2f(60, 40), glVertex2f(80, 40);
+            glEnd();
+            glColor3f(0, 0, 1);
+            glBegin(GL_TRIANGLES);
+            glVertex2f(100, 20), glVertex2f(120, 20), glVertex2f(100, 40);
+            glEnd();
+            glPushMatrix();
+            glTranslatef(100, 0, 0), box(GL_QUADS, 40, 20); // matrix change between primitives
+            glPopMatrix();
+            glEnable(GL_SCISSOR_TEST), glScissor(0, 0, 10, 10);
+            box(GL_QUADS, 160, 20);
+            glDisable(GL_SCISSOR_TEST);
+            glColor3f(1, 1, 1), box(GL_QUADS, 180, 20);
+            glClearColor(0, 0, 0, 1), glScissor(180, 20, 5, 10);
+            glEnable(GL_SCISSOR_TEST), glClear(GL_COLOR_BUFFER_BIT), glDisable(GL_SCISSOR_TEST); // after the quad
+            ok = is(22, 22, 255, 0, 0) && is(27, 27, 0, 255, 0) && is(45, 25, 0, 255, 0) && is(64, 24, 0, 255, 0);
+            ok = is(78, 38, 0, 0, 0) && is(104, 24, 0, 0, 255) && is(90, 30, 0, 0, 0) && is(145, 25, 0, 0, 255) && ok;
+            ok = is(165, 25, 0, 0, 0) && is(182, 25, 0, 0, 0) && is(187, 25, 255, 255, 255) && ok;
+            check("joined_primitives", ok && glGetError() == GL_NO_ERROR);
+        }
+
+        if (ext && strstr(ext, "GL_ARB_provoking_vertex")) {
+            // Flat colour of the second primitive of each type, filled and as outline; quads keep the last vertex
+            const GLubyte cols[8][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0},
+                                        {0, 255, 255}, {255, 0, 255}, {128, 128, 128}, {255, 128, 0}};
+            struct Case {
+                GLenum mode;
+                int n, first, last, x, y; // vertices, provoking vertices, pixel inside the primitive
+            };
+            static const GLfloat strip[8][2] = {{0, 0}, {0, 20}, {20, 0}, {20, 20}, {40, 0}, {40, 20}, {60, 0}, {60, 20}};
+            static const GLfloat quads[8][2] = {{0, 0}, {0, 20}, {20, 20}, {20, 0}, {20, 0}, {20, 20}, {40, 20}, {40, 0}};
+            static const Case cases[] = {{GL_TRIANGLE_STRIP, 4, 1, 3, 15, 14}, {GL_QUAD_STRIP, 6, 5, 5, 30, 10},
+                                         {GL_QUADS, 8, 7, 7, 30, 10}, {GL_POLYGON, 4, 0, 0, 10, 10}};
+            bool ok = true;
+            GLint v = 0;
+            glGetIntegerv(GL_PROVOKING_VERTEX, &v);
+            ok = v == GL_LAST_VERTEX_CONVENTION;
+            glPushAttrib(GL_LIGHTING_BIT | GL_POLYGON_BIT);
+            glShadeModel(GL_FLAT);
+            for (int outline = 0; outline < 2; ++outline)
+                for (int first = 0; first < 2; ++first)
+                    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                        const Case& t = cases[c];
+                        glPolygonMode(GL_FRONT_AND_BACK, outline ? GL_LINE : GL_FILL);
+                        glProvokingVertexEXT(first ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+                        glClear(GL_COLOR_BUFFER_BIT);
+                        const bool q = t.mode == GL_QUADS || t.mode == GL_POLYGON;
+                        glBegin(t.mode);
+                        for (int i = 0; i < t.n; ++i) {
+                            glColor3ubv(cols[i]);
+                            glVertex2f((q ? quads : strip)[i][0] + 100.5f, (q ? quads : strip)[i][1] + 100.5f);
+                        }
+                        glEnd();
+                        uint8_t px[4] = {};
+                        // the outline is looked up on its right edge, which no earlier primitive draws
+                        const int x = outline ? (t.mode == GL_POLYGON || t.mode == GL_TRIANGLE_STRIP ? 120 : 140) : 100 + t.x;
+                        glReadPixels(x, outline ? 110 : 100 + t.y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                        const GLubyte* e = cols[first ? t.first : t.last];
+                        const bool good = near_rgb(px, e[0], e[1], e[2], 2);
+                        if (!good) printf("[glsuite] provoking mode %u outline %d first %d: %u,%u,%u, not %u,%u,%u\n", t.mode,
+                                          outline, first, px[0], px[1], px[2], e[0], e[1], e[2]);
+                        ok = ok && good;
+                    }
+            glPopAttrib();
+            glGetIntegerv(GL_PROVOKING_VERTEX, &v);
+            glColor3f(1, 1, 1);
+            check("provoking_vertex", ok && v == GL_LAST_VERTEX_CONVENTION && glGetError() == GL_NO_ERROR);
+        }
+
+        if (ext && strstr(ext, "GL_ARB_draw_buffers_blend")) {
+            // Two attachments with their own blending and colour mask
+            GLuint fbo = 0, tex[2] = {};
+            glGenFramebuffers(1, &fbo), glGenTextures(2, tex);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            for (int i = 0; i < 2; ++i) {
+                glBindTexture(GL_TEXTURE_2D, tex[i]);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, tex[i], 0);
+            }
+            const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+            glDrawBuffers(2, bufs);
+            const char* fs_s = "void main() { gl_FragData[0] = vec4(0.5); gl_FragData[1] = vec4(0.5); }\n";
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs), glAttachShader(p, fs), glLinkProgram(p);
+            glPushAttrib(GL_COLOR_BUFFER_BIT | GL_VIEWPORT_BIT);
+            glViewport(0, 0, 16, 16);
+            glClearColor(0.25f, 0.25f, 0.25f, 0.25f), glClear(GL_COLOR_BUFFER_BIT);
+            glEnableIndexedEXT(GL_BLEND, 0), glEnableIndexedEXT(GL_BLEND, 1);
+            glBlendFunciARB(0, GL_ONE, GL_ONE);
+            glBlendFunciARB(1, GL_ONE, GL_ONE), glBlendEquationiARB(1, GL_FUNC_REVERSE_SUBTRACT);
+            glColorMaskIndexedEXT(1, GL_TRUE, GL_FALSE, GL_TRUE, GL_TRUE);
+            glBlendFunciARB(0, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            GLint f = 0, e = 0;
+            GLboolean mask[4] = {};
+            glGetIntegerIndexedvEXT(GL_BLEND_DST_RGB, 0, &f), glGetIntegerIndexedvEXT(GL_BLEND_EQUATION_RGB, 1, &e);
+            glGetBooleanIndexedvEXT(GL_COLOR_WRITEMASK, 1, mask);
+            bool ok = f == GL_ONE_MINUS_SRC_ALPHA && e == GL_FUNC_REVERSE_SUBTRACT && mask[0] && !mask[1] && mask[2] && mask[3];
+            glUseProgram(p);
+            glBegin(GL_TRIANGLE_STRIP);
+            for (int i = 0; i < 4; ++i) glVertex2f(i & 1 ? 4096.0f : -4096.0f, i & 2 ? 4096.0f : -4096.0f);
+            glEnd();
+            glUseProgram(0);
+            glPopAttrib();
+            ok = ok && !glIsEnabledIndexedEXT(GL_BLEND, 1);
+            uint8_t px[2][4] = {};
+            for (int i = 0; i < 2; ++i)
+                glReadBuffer(GL_COLOR_ATTACHMENT0 + i), glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[i]);
+            // 0.5 + 0.25 * 0.5 everywhere; 0.25 - 0.5 clamps to 0 except in the masked green
+            ok = ok && near_rgb(px[0], 159, 159, 159, 2) && near_rgb(px[1], 0, 64, 0, 2);
+            if (!ok) printf("[glsuite] indexed blend %u,%u,%u and %u,%u,%u\n", px[0][0], px[0][1], px[0][2], px[1][0], px[1][1],
+                            px[1][2]);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &fbo), glDeleteTextures(2, tex), glDeleteProgram(p), glDeleteShader(fs);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            check("indexed_blend", ok && glGetError() == GL_NO_ERROR);
+        }
+
+        if (ext && strstr(ext, "GL_ARB_depth_clamp")) {
+            // A quad in front of the near plane appears with clamping only, at the near depth
+            uint8_t px[2][4] = {};
+            GLfloat z = 1.0f;
+            glPushAttrib(GL_ENABLE_BIT | GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_DEPTH_TEST), glDepthFunc(GL_LEQUAL), glColor3f(0, 1, 0);
+            for (int i = 0; i < 2; ++i) {
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                i ? glEnable(GL_DEPTH_CLAMP) : glDisable(GL_DEPTH_CLAMP);
+                glBegin(GL_QUADS);
+                for (int k = 0; k < 4; ++k) glVertex3f(quad[2 * k] + 100, quad[2 * k + 1] + 100, 1000.0f);
+                glEnd();
+                glReadPixels(110, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[i]);
+                glReadPixels(110, 110, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z);
+            }
+            glPopAttrib();
+            glColor3f(1, 1, 1);
+            check("depth_clamp", near_rgb(px[0], 0, 0, 0, 2) && near_rgb(px[1], 0, 255, 0, 2) && z == 0.0f &&
+                                     !glIsEnabled(GL_DEPTH_CLAMP) && glGetError() == GL_NO_ERROR);
+        }
+
+        {
+            // Incomplete textures of every target read (0, 0, 0, 1); a compressed level gives way to a generated one
+            static const char* const look[4] = {"uniform sampler1D s; void main() { gl_FragColor = texture1D(s, 0.5); }\n",
+                                                "uniform sampler2D s; void main() { gl_FragColor = texture2D(s, vec2(0.5)); }\n",
+                                                "uniform sampler3D s; void main() { gl_FragColor = texture3D(s, vec3(0.5)); }\n",
+                                                "uniform samplerCube s; void main() { gl_FragColor = textureCube(s, vec3(1.0)); }\n"};
+            bool ok = true;
+            glClearColor(0.5f, 0.5f, 0.5f, 0.5f);
+            for (int i = 0; i < 4; ++i) {
+                const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+                glShaderSource(fs, 1, &look[i], nullptr), glCompileShader(fs), glAttachShader(p, fs), glLinkProgram(p);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glUseProgram(p);
+                glBegin(GL_QUADS);
+                for (int k = 0; k < 4; ++k) glVertex2f(quad[2 * k] + 100, quad[2 * k + 1] + 100);
+                glEnd();
+                glUseProgram(0);
+                uint8_t px[4] = {9, 9, 9, 9};
+                glReadPixels(110, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                const bool good = near_rgb(px, 0, 0, 0, 0) && px[3] == 255;
+                if (!good) printf("[glsuite] incomplete texture %d: %u,%u,%u,%u\n", i, px[0], px[1], px[2], px[3]);
+                ok = ok && good;
+                glDeleteProgram(p), glDeleteShader(fs);
+            }
+            glClearColor(0, 0, 0, 0);
+            check("incomplete_texture", ok && glGetError() == GL_NO_ERROR);
+        }
+
+        if (ext && strstr(ext, "GL_ARB_copy_buffer")) {
+            GLuint buf[2] = {};
+            const GLubyte src[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            GLubyte got[8] = {};
+            glGenBuffers(2, buf);
+            glBindBuffer(GL_COPY_READ_BUFFER, buf[0]), glBufferData(GL_COPY_READ_BUFFER, 8, src, GL_STATIC_DRAW);
+            glBindBuffer(GL_COPY_WRITE_BUFFER, buf[1]), glBufferData(GL_COPY_WRITE_BUFFER, 8, nullptr, GL_STATIC_DRAW);
+            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 4, 4);
+            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 4, 0, 4);
+            glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, 8, got);
+            bool ok = glGetError() == GL_NO_ERROR;
+            for (int i = 0; i < 8; ++i) ok = ok && got[i] == src[(i + 4) % 8];
+            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_READ_BUFFER, 0, 2, 4); // overlap
+            ok = ok && glGetError() == GL_INVALID_VALUE;
+            glDeleteBuffers(2, buf);
+            GLint b = 1;
+            glGetIntegerv(GL_COPY_READ_BUFFER, &b);
+            check("copy_buffer", ok && b == 0 && glGetError() == GL_NO_ERROR);
+        }
+
+        {
+            // State of attribute groups comes back with glPopAttrib
+            const GLfloat amb[4] = {0.1f, 0.2f, 0.3f, 1.0f}, dflt[4] = {0, 0, 0, 1};
+            GLfloat w = 0, l[4] = {}, zx = 0;
+            GLint mm = 0, env = 0, pm[2] = {};
+            GLfloat w0 = 0;
+            GLint mm0 = 0;
+            glGetFloatv(GL_LINE_WIDTH, &w0), glGetIntegerv(GL_MATRIX_MODE, &mm0);
+            glLightfv(GL_LIGHT3, GL_AMBIENT, dflt);
+            glPushAttrib(GL_ALL_ATTRIB_BITS);
+            glLineWidth(w0 + 2.0f), glLightfv(GL_LIGHT3, GL_AMBIENT, amb), glPixelZoom(3.0f, 3.0f);
+            glMatrixMode(mm0 == GL_TEXTURE ? GL_PROJECTION : GL_TEXTURE), glEnable(GL_LINE_STIPPLE);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL), glPolygonMode(GL_BACK, GL_LINE);
+            glGetIntegerv(GL_POLYGON_MODE, pm);
+            bool ok = pm[0] == GL_FILL && pm[1] == GL_LINE;
+            glPopAttrib();
+            glGetFloatv(GL_LINE_WIDTH, &w), glGetLightfv(GL_LIGHT3, GL_AMBIENT, l), glGetFloatv(GL_ZOOM_X, &zx);
+            glGetIntegerv(GL_MATRIX_MODE, &mm), glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &env);
+            glGetIntegerv(GL_POLYGON_MODE, pm);
+            ok = ok && w == w0 && l[0] == 0.0f && zx == 1.0f && mm == mm0 && env == GL_MODULATE && pm[1] == GL_FILL &&
+                 !glIsEnabled(GL_LINE_STIPPLE);
+            check("attrib_groups", ok && glGetError() == GL_NO_ERROR);
+        }
+
+        if (ext && strstr(ext, "GL_ARB_fragment_program")) {
+            // A base 16 counter in rotating components, long enough for the large module path
+            constexpr int kLen = 12293;
+            auto* text = static_cast<char*>(malloc(kLen * 72 + 128));
+            bool ok = text != nullptr;
+            if (text) {
+                char* p = text + sprintf(text, "!!ARBfp1.0\nTEMP r;\nMOV r, 0;\n");
+                for (int i = 1; i <= kLen; ++i) {
+                    int add[4] = {};
+                    add[(i - 1) % 4] = i % 16 ? 1 : -15;
+                    add[i % 4] = i % 16 ? 0 : i % 256 ? 1 : -15;
+                    add[(i + 1) % 4] = i % 256 ? 0 : i % 4096 ? 1 : -15;
+                    add[(i + 2) % 4] = i % 4096 ? 0 : 1;
+                    p += sprintf(p, "ADD %s, r.wxyz, {%f, %f, %f, %f};\n", i == kLen ? "result.color" : "r", add[0] / 16.0,
+                                 add[1] / 16.0, add[2] / 16.0, add[3] / 16.0);
+                }
+                p += sprintf(p, "END\n");
+                GLuint prg = 0;
+                glGenProgramsARB(1, &prg), glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, prg);
+                glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, static_cast<GLsizei>(p - text), text);
+                const GLenum e0 = glGetError();
+                glEnable(GL_FRAGMENT_PROGRAM_ARB);
+                draw_quad(100, 100, 120, 120);
+                glDisable(GL_FRAGMENT_PROGRAM_ARB), glDeleteProgramsARB(1, &prg);
+                const GLenum e1 = glGetError();
+                uint8_t px[4] = {};
+                glReadPixels(110, 110, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                ok = !e0 && !e1 && near_rgb(px, 80, 0, 0, 2);
+                if (!ok) printf("[glsuite] long program: errors 0x%x 0x%x, pixel %u,%u,%u\n", e0, e1, px[0], px[1], px[2]);
+                free(text);
+            }
+            check("arb_long_program", ok);
+        }
+
+        if (ext && strstr(ext, "GL_ARB_point_sprite")) {
+            // One 32 pixel point: texture coordinates of a program, then a 2x2 texture of the fixed function
+            auto point = [](int x, int y) {
+                glBegin(GL_POINTS);
+                glTexCoord2f(0.0f, 1.0f), glVertex2f(static_cast<float>(x), static_cast<float>(y));
+                glEnd();
+            };
+            auto at = [](int x, int y, int r, int gr, int b) {
+                uint8_t q[4] = {};
+                glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, q);
+                const bool good = near_rgb(q, r, gr, b, 8);
+                if (!good) printf("[glsuite] point at %d,%d: %u,%u,%u, not %d,%d,%d\n", x, y, q[0], q[1], q[2], r, gr, b);
+                return good;
+            };
+            const char* fs_s = "void main() { gl_FragColor = vec4(gl_TexCoord[0].xyz, 1.0); }\n";
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, fs), glLinkProgram(p);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glPushAttrib(GL_POINT_BIT | GL_TEXTURE_BIT | GL_ENABLE_BIT);
+            glPointSize(32.0f);
+            glUseProgram(p);
+            point(40, 400); // no sprite: the vertex coordinates
+            glEnable(GL_POINT_SPRITE);
+            glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+            point(90, 400);
+            glPointParameteri(GL_POINT_SPRITE_COORD_ORIGIN, GL_LOWER_LEFT);
+            point(140, 400);
+            glBegin(GL_QUADS); // other primitives keep their coordinates
+            for (int i = 0; i < 4; ++i) glTexCoord2f(0.0f, 1.0f), glVertex2f(quad[2 * i] + 174, quad[2 * i + 1] + 384);
+            glEnd();
+            glUseProgram(0);
+            const GLubyte texels[4][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
+            GLuint tex = 0;
+            glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+            glEnable(GL_TEXTURE_2D);
+            glColor3f(1, 1, 1);
+            point(240, 400);
+            glPointParameteri(GL_POINT_SPRITE_COORD_ORIGIN, GL_UPPER_LEFT);
+            point(290, 400);
+            glDisable(GL_TEXTURE_2D);
+            const GLfloat half[3] = {4.0f, 0.0f, 0.0f};
+            glPointParameterfv(GL_POINT_DISTANCE_ATTENUATION, half);
+            point(340, 400); // 32 / sqrt(4)
+            glPointParameterf(GL_POINT_SIZE_MIN, 24.0f);
+            point(390, 400);
+            glPopAttrib();
+            GLfloat size = 0, atten[3] = {};
+            GLint origin = 0, replace = 1;
+            glGetFloatv(GL_POINT_SIZE, &size), glGetFloatv(GL_POINT_DISTANCE_ATTENUATION, atten);
+            glGetIntegerv(GL_POINT_SPRITE_COORD_ORIGIN, &origin);
+            glGetTexEnviv(GL_POINT_SPRITE, GL_COORD_REPLACE, &replace);
+            ok = glGetError() == GL_NO_ERROR && size == 1.0f && atten[0] == 1.0f && origin == GL_UPPER_LEFT && !replace &&
+                 !glIsEnabled(GL_POINT_SPRITE);
+            glPointParameterf(GL_POINT_SIZE_MIN, -1.0f);
+            ok = ok && glGetError() == GL_INVALID_VALUE;
+            glPointParameterf(GL_TEXTURE_2D, 1.0f);
+            ok = ok && glGetError() == GL_INVALID_ENUM;
+            ok = at(48, 408, 0, 255, 0) && ok;
+            ok = at(98, 408, 195, 60, 0) && ok; // 8.5 pixels right of and above the centre
+            ok = at(148, 408, 195, 195, 0) && ok;
+            ok = at(190, 400, 0, 255, 0) && ok;
+            ok = at(232, 392, 255, 0, 0) && at(248, 392, 0, 255, 0) && at(232, 408, 0, 0, 255) && ok;
+            ok = at(282, 408, 255, 0, 0) && at(298, 408, 0, 255, 0) && at(282, 392, 0, 0, 255) && ok;
+            ok = at(346, 400, 255, 255, 255) && at(350, 400, 0, 0, 0) && ok;
+            ok = at(399, 400, 255, 255, 255) && at(404, 400, 0, 0, 0) && ok;
+            // Polygons drawn as points are sprites too; here only front faces, back faces keep their coordinates
+            glClear(GL_COLOR_BUFFER_BIT);
+            glPushAttrib(GL_POINT_BIT | GL_POLYGON_BIT | GL_ENABLE_BIT);
+            glUseProgram(p);
+            glPointSize(32.0f);
+            glEnable(GL_POINT_SPRITE);
+            glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+            for (int i = 0; i < 2; ++i) {
+                glPolygonMode(GL_FRONT, i ? GL_FILL : GL_POINT), glPolygonMode(GL_BACK, i ? GL_POINT : GL_FILL);
+                const float x = 100.0f + 100.0f * static_cast<float>(i);
+                glBegin(GL_TRIANGLES); // counter-clockwise: front
+                glTexCoord2f(0.0f, 1.0f);
+                glVertex2f(x, 100), glVertex2f(x + 60, 100), glVertex2f(x, 160);
+                glEnd();
+            }
+            glUseProgram(0);
+            glPopAttrib();
+            ok = at(108, 108, 195, 60, 0) && at(168, 108, 195, 60, 0) && at(125, 125, 0, 0, 0);
+            ok = at(208, 108, 0, 255, 0) && at(225, 125, 0, 255, 0) && ok;
+            check("point_sprites", ok);
+            glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
+        }
+
+        if (ext && strstr(ext, "GL_ARB_instanced_arrays") && strstr(ext, "GL_ARB_draw_instanced")) {
+            // Six instances side by side: the colour array advances every second one, gl_InstanceIDARB places them
+            const char* vs_s = "#version 120\n#extension GL_ARB_draw_instanced : enable\n"
+                               "attribute vec2 p; attribute vec4 c; varying vec4 v;\n"
+                               "void main() { v = c; gl_Position = gl_ModelViewProjectionMatrix *"
+                               " vec4(p.x + float(gl_InstanceIDARB) * 40.0 + 100.0, p.y + 200.0, 0.0, 1.0); }\n";
+            const char* fs_s = "varying vec4 v;\nvoid main() { gl_FragColor = v; }\n";
+            const GLuint vs = glCreateShader(GL_VERTEX_SHADER), fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(vs, 1, &vs_s, nullptr), glCompileShader(vs);
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, vs), glAttachShader(p, fs);
+            glBindAttribLocation(p, 0, "p"), glBindAttribLocation(p, 1, "c");
+            glLinkProgram(p);
+            glUseProgram(p);
+            const GLubyte col[3][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}}; // BGRA: blue, green, red
+            const GLubyte idx[4] = {0, 1, 2, 3};
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+            glVertexAttribPointer(1, GL_BGRA, GL_UNSIGNED_BYTE, GL_TRUE, 0, col);
+            glEnableVertexAttribArray(0), glEnableVertexAttribArray(1);
+            glVertexAttribDivisor(1, 2);
+            for (int pass = 0; pass < 2; ++pass) {
+                glClear(GL_COLOR_BUFFER_BIT);
+                if (pass) glDrawElementsInstanced(GL_QUADS, 4, GL_UNSIGNED_BYTE, idx, 6);
+                else glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, 6);
+                ok = glGetError() == GL_NO_ERROR;
+                for (int i = 0; i < 6; ++i) {
+                    uint8_t q[4] = {};
+                    glReadPixels(116 + 40 * i, 216, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, q);
+                    ok = ok && near_rgb(q, i / 2 == 2 ? 255 : 0, i / 2 == 1 ? 255 : 0, i / 2 == 0 ? 255 : 0, 2);
+                }
+                check(pass ? "instanced_elements" : "instanced_arrays", ok);
+            }
+            glVertexAttribDivisor(1, 0);
+            glDisableVertexAttribArray(0), glDisableVertexAttribArray(1);
+            glUseProgram(0);
+            glDeleteShader(vs), glDeleteShader(fs), glDeleteProgram(p);
+        }
+    }
+
     glSwapBuffers(false);
     printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

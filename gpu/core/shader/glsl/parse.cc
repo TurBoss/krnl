@@ -978,6 +978,10 @@ uint32_t Parser::primary() {
             error(t, m.c_str());
             return err_node(t);
         }
+        if (sh.syms[e->id].bi == Bi::kInstanceId && !ext[kExtInstanced]) {
+            error(t, "gl_InstanceIDARB requires '#extension GL_ARB_draw_instanced'");
+            return err_node(t);
+        }
         return sym_ref(e->id, t);
     }
     default:

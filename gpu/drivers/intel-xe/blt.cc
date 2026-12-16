@@ -16,6 +16,10 @@ namespace {
 constexpr uint32_t kBase = 0x22000, kBlitCctl = kBase + 0x204, kBltTlbInv = 0xcee4;
 constexpr uint32_t kXyColorBlt = 2u << 29 | 0x50u << 22 | 3u << 20 | (7 - 2); // BLT_WRITE_RGBA
 constexpr uint32_t kXyFastCopyBlt = 2u << 29 | 0x42u << 22 | (10 - 2);
+// Gfx12 commands with a depth field for 8 and 16 bpp (Mesa gen120.xml, blorp_xy_block_copy_blt, isl blitter MOCS 1)
+constexpr uint32_t kXyBlockCopyBlt = 2u << 29 | 0x41u << 22 | (12 - 2);
+constexpr uint32_t kXyFastColorBlt = 2u << 29 | 0x44u << 22 | (11 - 2);
+constexpr uint32_t kBltMocs = 1u << 1 << 21;
 constexpr uint32_t kBltDepth32 = 3u << 24, kRopColorCopy = 0xf0u << 16;
 constexpr uint32_t kRingBytes = 64 * 1024, kLrcPages = 4; // PPHWSP, 2 state pages (GEN8_LR_CONTEXT_OTHER_SIZE), WA BB
 
@@ -60,30 +64,66 @@ void emit_fast_copy(Device& d, uint64_t dst, uint32_t dpitch, uint32_t dx, uint3
     ring_emit(d, static_cast<uint32_t>(src >> 32));
 }
 
+uint32_t depth_code(uint32_t cpp) { return (cpp == 16 ? 5u : static_cast<uint32_t>(__builtin_ctz(cpp))) << 19; } // 96 bpp is 4
+
+void emit_fast_color(Device& d, uint32_t cpp, uint64_t base, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                     uint32_t c) {
+    ring_emit(d, kXyFastColorBlt | depth_code(cpp));
+    ring_emit(d, kBltMocs | (pitch - 1));
+    ring_emit(d, y << 16 | x);
+    ring_emit(d, (y + h) << 16 | (x + w));
+    ring_emit(d, static_cast<uint32_t>(base));
+    ring_emit(d, static_cast<uint32_t>(base >> 32));
+    ring_emit(d, 0);
+    for (uint32_t i = 0; i < 4; ++i) ring_emit(d, i ? 0 : c);
+}
+
+// Tiling and pitch, in dwords for tiled surfaces (blorp_xy_block_copy_blt)
+uint32_t surf_dword(const BltSurf& s) { return kBltMocs | (s.tiled_y ? 1u << 30 | (s.pitch / 4 - 1) : s.pitch - 1); }
+
+void emit_block_copy(Device& d, uint32_t cpp, const BltSurf& to, uint32_t dx, uint32_t dy, const BltSurf& from, uint32_t sx,
+                     uint32_t sy, uint32_t w, uint32_t h) {
+    const uint64_t dst = to.addr, src = from.addr;
+    ring_emit(d, kXyBlockCopyBlt | depth_code(cpp));
+    ring_emit(d, surf_dword(to));
+    ring_emit(d, dy << 16 | dx);
+    ring_emit(d, (dy + h) << 16 | (dx + w));
+    ring_emit(d, static_cast<uint32_t>(dst));
+    ring_emit(d, static_cast<uint32_t>(dst >> 32));
+    ring_emit(d, 0);
+    ring_emit(d, sy << 16 | sx);
+    ring_emit(d, surf_dword(from));
+    ring_emit(d, static_cast<uint32_t>(src));
+    ring_emit(d, static_cast<uint32_t>(src >> 32));
+    ring_emit(d, 0);
+}
+
 // Byte range [off, off + bytes) inside the pool.
 bool in_pool(const Device& d, uint64_t off, uint64_t bytes) { return off <= d.scanout.size && bytes <= d.scanout.size - off; }
 
 // Surface bases 64-byte aligned (xe_migrate rejects others without MEM_COPY), 16-bit pitch and coordinates.
-bool rect_ok(const Device& d, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    return w && h && !(off & 63) && pitch && !(pitch & 3) && pitch < 0x10000 && uint64_t{x + w} * 4 <= pitch &&
-           y + h <= 0x7fff && in_pool(d, off + uint64_t{y} * pitch, uint64_t{h - 1} * pitch + uint64_t{x + w} * 4);
+bool rect_ok(const Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    return w && h && !(off & 63) && pitch && !(pitch & 3) && pitch < 0x10000 && (uint64_t{x} + w) * cpp <= pitch &&
+           uint64_t{x} + w <= 0x7fff && uint64_t{y} + h <= 0x7fff &&
+           in_pool(d, off + uint64_t{y} * pitch, uint64_t{h - 1} * pitch + uint64_t{x + w} * cpp);
 }
 
-bool fill(Device& d, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
-    if (!rect_ok(d, off, pitch, x, y, w, h)) return false;
-    if (!ring_begin(d, 7)) return false;
+bool fill(Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
+    if (!rect_ok(d, cpp, off, pitch, x, y, w, h)) return false;
+    if (!ring_begin(d, cpp == 4 ? 7 : 11)) return false;
     emit_invalidate(d);
-    emit_color_blt(d, d.scanout.gtt + off, pitch, x, y, w, h, c);
+    if (cpp == 4 && !d.blt_fast32) emit_color_blt(d, d.scanout.gtt + off, pitch, x, y, w, h, c);
+    else emit_fast_color(d, cpp, d.scanout.gtt + off, pitch, x, y, w, h, c);
     return emit_fini(d);
 }
 
 // Copies within or between surfaces; overlapping rows go in bands of |dy - sy| lines away from the overlap.
-bool copy(Device& d, uint64_t doff, uint32_t dpitch, uint32_t dx, uint32_t dy, uint64_t soff, uint32_t spitch,
+bool copy(Device& d, uint32_t cpp, uint64_t doff, uint32_t dpitch, uint32_t dx, uint32_t dy, uint64_t soff, uint32_t spitch,
           uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
-    if (!rect_ok(d, doff, dpitch, dx, dy, w, h) || !rect_ok(d, soff, spitch, sx, sy, w, h)) return false;
-    const uint64_t dfirst = doff + uint64_t{dy} * dpitch + dx * 4, sfirst = soff + uint64_t{sy} * spitch + sx * 4;
-    const uint64_t dend = doff + uint64_t{dy + h - 1} * dpitch + uint64_t{dx + w} * 4;
-    const uint64_t send = soff + uint64_t{sy + h - 1} * spitch + uint64_t{sx + w} * 4;
+    if (!rect_ok(d, cpp, doff, dpitch, dx, dy, w, h) || !rect_ok(d, cpp, soff, spitch, sx, sy, w, h)) return false;
+    const uint64_t dfirst = doff + uint64_t{dy} * dpitch + dx * cpp, sfirst = soff + uint64_t{sy} * spitch + sx * cpp;
+    const uint64_t dend = doff + uint64_t{dy + h - 1} * dpitch + uint64_t{dx + w} * cpp;
+    const uint64_t send = soff + uint64_t{sy + h - 1} * spitch + uint64_t{sx + w} * cpp;
     uint32_t band = h;
     bool down = false;
     if (dfirst < send && sfirst < dend) {
@@ -95,12 +135,13 @@ bool copy(Device& d, uint64_t doff, uint32_t dpitch, uint32_t dx, uint32_t dy, u
     constexpr uint32_t kBandsPerRequest = 256;
     for (uint32_t first = 0; first < bands; first += kBandsPerRequest) {
         const uint32_t n_bands = bands - first > kBandsPerRequest ? kBandsPerRequest : bands - first;
-        if (!ring_begin(d, n_bands * 14)) return false;
+        if (!ring_begin(d, n_bands * 16)) return false;
         emit_invalidate(d);
         for (uint32_t i = first; i < first + n_bands; ++i) {
             const uint32_t y0 = (down ? bands - 1 - i : i) * band, n = y0 + band > h ? h - y0 : band;
-            emit_fast_copy(d, d.scanout.gtt + doff, dpitch, dx, dy + y0, d.scanout.gtt + soff, spitch, sx, sy + y0,
-                           w, n);
+            const uint64_t dst = d.scanout.gtt + doff, src = d.scanout.gtt + soff;
+            if (cpp == 4) emit_fast_copy(d, dst, dpitch, dx, dy + y0, src, spitch, sx, sy + y0, w, n);
+            else emit_block_copy(d, cpp, {dst, dpitch}, dx, dy + y0, {src, spitch}, sx, sy + y0, w, n);
             if (bands > 1) emit_flush(d);
         }
         if (!emit_fini(d)) return false;
@@ -110,17 +151,99 @@ bool copy(Device& d, uint64_t doff, uint32_t dpitch, uint32_t dx, uint32_t dy, u
 
 // ---- FbDev hooks: offsets are relative to FbDev::pixels (the pool) ----
 
+gpu::pipe::Mem rows(uint64_t off, uint32_t pitch, uint32_t y, uint32_t h) {
+    return {off + uint64_t{y} * pitch, uint64_t{h} * pitch};
+}
+
+// Shadows of the render engine follow 2D access: newer depth is written back first, textures are uploaded again.
+bool before_read(Device& d, const gpu::pipe::Mem& m) { return !d.r3d || before_gpu_read(d, m); }
+bool before_write(Device& d, const gpu::pipe::Mem& m) { return !d.r3d || before_gpu_write(d, m); }
+bool wrote(Device& d, const gpu::pipe::Mem& m) {
+    if (d.r3d) shadows_gpu_wrote(d, m);
+    return true;
+}
+
+bool fill_area(Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+               uint32_t c) {
+    const gpu::pipe::Mem m = rows(off, pitch, y, h);
+    return rect_ok(d, cpp, off, pitch, x, y, w, h) && before_write(d, m) && fill(d, cpp, off, pitch, x, y, w, h, c) &&
+           wrote(d, m);
+}
+
+bool copy_area(Device& d, uint32_t cpp, uint64_t doff, uint32_t dpitch, uint32_t dx, uint32_t dy, uint64_t soff,
+               uint32_t spitch, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    const gpu::pipe::Mem dm = rows(doff, dpitch, dy, h), sm = rows(soff, spitch, sy, h);
+    if (!rect_ok(d, cpp, doff, dpitch, dx, dy, w, h) || !rect_ok(d, cpp, soff, spitch, sx, sy, w, h) || !before_write(d, dm))
+        return false;
+    if (const Shadow* t = d.r3d ? tiled_newer(d, soff, spitch, cpp) : nullptr; t && sx + w <= t->width && sy + h <= t->height &&
+        blt_copy(d, cpp, {d.scanout.gtt + doff, dpitch}, dx, dy, {t->mem.gtt, t->pitch, true}, sx, sy, w, h))
+        return wrote(d, dm);
+    return before_read(d, sm) &&
+           copy(d, cpp, doff, dpitch, dx, dy, soff, spitch, sx, sy, w, h) && wrote(d, dm);
+}
+
 bool fill_rect_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                     uint32_t rgb) {
-    return fill(dev(self), dst_off, pitch_px * 4, x, y, w, h, rgb & 0x00ffffff);
+    return fill_area(dev(self), 4, dst_off, pitch_px * 4, x, y, w, h, rgb & 0x00ffffff);
 }
 
 bool blit_2d_hook(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
                   uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     Device& d = dev(self);
-    if (copy(d, dst_off, pitch_px * 4, dx, dy, src_off, pitch_px * 4, sx, sy, w, h)) return true;
+    if (copy_area(d, 4, dst_off, pitch_px * 4, dx, dy, src_off, pitch_px * 4, sx, sy, w, h)) return true;
     (void)gpu_idle(d); // the CPU fallback must see earlier GPU work
     return false;
+}
+
+// Reads of video memory cross the bus one by one, so the blitter copies the texels to system memory first.
+bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
+                    uint32_t h, uint32_t* dst) {
+    const uint32_t off = vram_off + level_off;
+    Device& d = dev(self);
+    constexpr uint32_t kMinTexels = 64, kMaxSmallReads = 8;
+    constexpr uint64_t kReadbackBytes = 1u << 20;
+    if (w > 0xffff || h > 0x7fff || !d.bcs->ok || !rect_ok(d, 4, off, pitch, x, y, w, h)) return false;
+    const bool small = uint64_t{w} * h < kMinTexels;
+    Shadow* t = d.r3d ? tiled_newer(d, off, pitch, 4) : nullptr;
+    // many small reads in a row are cheaper from the linear texels
+    if (t && (x + w > t->width || y + h > t->height || (small && ++t->small_reads > kMaxSmallReads))) t = nullptr;
+    if (!t && small) return false;
+    if (!t && d.r3d && !before_cpu_access(d, gpu::pipe::Mem{off, uint64_t{pitch} * (y + h)}, false)) return false;
+    SysMem& m = d.readback;
+    if (!m.size && !sysmem_alloc(d, m, kReadbackBytes)) {
+        d.log("blt: no system memory for pixel reads, using the CPU");
+        self->hw_read_rect = nullptr;
+        return false;
+    }
+    const uint32_t row = (w * 4 + 63) & ~63u, rows = static_cast<uint32_t>(m.size) / row;
+    for (uint32_t at = 0; at < h;) {
+        const uint32_t n = h - at < rows ? h - at : rows;
+        if (row >= 0x10000) return false;
+        if (t) {
+            if (!blt_copy(d, 4, {m.gtt, row}, 0, 0, {t->mem.gtt, t->pitch, true}, x, y + at, w, n)) return false;
+        } else {
+            if (!ring_begin(d, 10)) return false;
+            emit_invalidate(d);
+            emit_fast_copy(d, m.gtt, row, 0, 0, d.scanout.gtt + off, pitch, x, y + at, w, n);
+            if (!emit_fini(d)) return false;
+        }
+        if (!wait_idle(d)) return false;
+        for (uint32_t i = 0; i < n; ++i, dst += w) __builtin_memcpy(dst, m.cpu + size_t{i} * row, size_t{w} * 4);
+        at += n;
+    }
+    return true;
+}
+
+bool cpp_ok(const Device& d, uint32_t cpp) { return cpp == 4 || ((cpp == 1 || cpp == 2) && d.blt_narrow); }
+
+bool fill_area_hook(FbDev* self, const Area& a, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
+    Device& d = dev(self);
+    return cpp_ok(d, bytes) && fill_area(d, bytes, a.off, a.pitch, a.x, a.y, w, h, pixel);
+}
+
+bool copy_area_hook(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
+    Device& d = dev(self);
+    return cpp_ok(d, bytes) && copy_area(d, bytes, dst.off, dst.pitch, dst.x, dst.y, src.off, src.pitch, src.x, src.y, w, h);
 }
 
 void wait_idle_hook(FbDev* self) { (void)wait_idle(dev(self)); }
@@ -143,8 +266,8 @@ bool self_test(Device& d) {
     volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, d.scanout.lmem + off));
     for (uint32_t i = 0; i < 2 * kW * kH; ++i) p[i] = 0;
     wmb();
-    if (!fill(d, off, kPitch, 8, 2, 32, 8, 0x00a5c3e1) ||
-        !copy(d, off + kPitch * kH, kPitch, 0, 0, off, kPitch, 0, 0, kW, kH) || !wait_idle(d))
+    if (!fill(d, 4, off, kPitch, 8, 2, 32, 8, 0x00a5c3e1) ||
+        !copy(d, 4, off + kPitch * kH, kPitch, 0, 0, off, kPitch, 0, 0, kW, kH) || !wait_idle(d))
         return false;
     for (uint32_t y = 0; y < kH; ++y)
         for (uint32_t x = 0; x < kW; ++x) {
@@ -157,7 +280,70 @@ bool self_test(Device& d) {
     return true;
 }
 
+// Fast colour fill, and a copy to another pitch at odd positions; untouched bytes must keep their value.
+bool fast_test(Device& d, uint32_t cpp) {
+    constexpr uint32_t kPitch = 192, kPitch2 = 256, kH = 12, kGap = kPitch * kH;
+    const uint64_t off = (d.scanout.size - 2 * kPage) & ~uint64_t{kPage - 1};
+    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + off);
+    for (uint32_t i = 0; i < kGap + kPitch2 * kH; ++i) p[i] = 0x11;
+    wmb();
+    if (!fill(d, cpp, off, kPitch, 3, 2, 37, 7, 0xa5c3) ||
+        !copy(d, cpp, off + kGap, kPitch2, 5, 3, off, kPitch, 1, 1, 41, 9) || !wait_idle(d))
+        return false;
+    auto want = [&](uint32_t x, uint32_t y, uint32_t b) -> uint8_t {
+        return x >= 3 && x < 40 && y >= 2 && y < 9 ? static_cast<uint8_t>(0xa5c3 >> 8 * b) : 0x11; // 32 bpp: upper bytes 0
+    };
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t i = 0; i < kPitch2; ++i) {
+            const uint32_t x = i / cpp, b = i % cpp;
+            const bool copied = x >= 5 && x < 46 && y >= 3 && y < 12;
+            if ((i < kPitch && p[y * kPitch + i] != want(x, y, b)) ||
+                p[kGap + y * kPitch2 + i] != (copied ? want(x - 4, y - 2, b) : 0x11)) {
+                d.log("blt: fast colour self-test mismatch, bytes per pixel ", cpp);
+                return false;
+            }
+        }
+    return true;
+}
+
+// Linear to Y tiles and back at odd positions; the CPU checks the tiles: 128 bytes x 32 rows of 16-byte columns.
+bool tiled_test(Device& d, uint32_t cpp) {
+    constexpr uint32_t kPitch = 256, kH = 64, kBytes = kPitch * kH, kRow = 37, kRows = 45;
+    const uint64_t off = (d.scanout.size - 3 * kBytes) & ~uint64_t{kPage - 1}, va = d.scanout.gtt + off;
+    const uint32_t n = kRow * 4 / cpp, ax = 8 / cpp, bx = 32 / cpp;
+    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + off);
+    for (uint32_t i = 0; i < 3 * kBytes; ++i) p[i] = i < kBytes ? static_cast<uint8_t>(i * 7 + i / kPitch * 13) : 0x55;
+    wmb();
+    if (!blt_copy(d, cpp, {va + kBytes, kPitch, true}, bx, 3, {va, kPitch}, ax, 1, n, kRows) ||
+        !blt_copy(d, cpp, {va + 2 * kBytes, kPitch}, ax, 1, {va + kBytes, kPitch, true}, bx, 3, n, kRows) || !wait_idle(d))
+        return false;
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < kPitch; ++x) {
+            const uint32_t tile = y / 32 * kPitch * 32 + x / 128 * 4096;
+            const uint8_t t = p[kBytes + tile + x % 128 / 16 * 512 + y % 32 * 16 + x % 16], b = p[2 * kBytes + y * kPitch + x];
+            const uint32_t tx = x / cpp, sx = tx - bx + ax, sy = y - 2;
+            const bool in_t = tx >= bx && tx < bx + n && y >= 3 && y < 3 + kRows;
+            const bool in_b = tx >= ax && tx < ax + n && y >= 1 && y < 1 + kRows;
+            if (t != (in_t ? p[sy * kPitch + sx * cpp + x % cpp] : 0x55) || b != (in_b ? p[y * kPitch + x] : 0x55)) {
+                d.log("blt: Y tile self-test mismatch, bytes per pixel ", cpp);
+                return false;
+            }
+        }
+    return true;
+}
+
 } // namespace
+
+bool blt_copy(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t dx, uint32_t dy, const BltSurf& src, uint32_t sx,
+              uint32_t sy, uint32_t w, uint32_t h) {
+    constexpr uint32_t kMaxPitch = 1u << 18, kMaxPos = 0x7fff;
+    if (!w || !h || dst.pitch > kMaxPitch || src.pitch > kMaxPitch || (dst.addr | src.addr) & 63 || dx + w > kMaxPos ||
+        sx + w > kMaxPos || dy + h > kMaxPos || sy + h > kMaxPos || !ring_begin(d, 12))
+        return false;
+    emit_invalidate(d);
+    emit_block_copy(d, bytes, dst, dx, dy, src, sx, sy, w, h);
+    return emit_fini(d);
+}
 
 bool blt_init(Device& d) {
     auto* e = gpu::make<Engine>();
@@ -171,6 +357,11 @@ bool blt_init(Device& d) {
         e->ok = false;
         return d.fail("blt: self-test failed");
     }
+    d.blt_narrow = fast_test(d, 1) && fast_test(d, 2);
+    d.blt_fast32 = true, d.blt_fast32 = fast_test(d, 4);
+    d.blt_tiled = true;
+    for (uint32_t cpp = 1; cpp <= 16; cpp *= 2) d.blt_tiled = d.blt_tiled && tiled_test(d, cpp);
+    if (!e->ok) return d.fail("blt: fast colour or block copy commands did not complete");
     d.log("blt: BCS0 up, self-test ok, seqno ", e->seqno);
     return true;
 }
@@ -185,10 +376,10 @@ bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
         bool ok = true;
         for (uint64_t r = 0; ok && r < rows; r += kRowsPerCopy) {
             const uint32_t n = rows - r > kRowsPerCopy ? kRowsPerCopy : static_cast<uint32_t>(rows - r);
-            ok = copy(d, dst + r * kRow, kRow, 0, 0, src + r * kRow, kRow, 0, 0, kRow / 4, n);
+            ok = copy(d, 4, dst + r * kRow, kRow, 0, 0, src + r * kRow, kRow, 0, 0, kRow / 4, n);
         }
         if (ok && rest)
-            ok = copy(d, dst + rows * kRow, kRow, 0, 0, src + rows * kRow, kRow, 0, 0, static_cast<uint32_t>(rest / 4), 1);
+            ok = copy(d, 4, dst + rows * kRow, kRow, 0, 0, src + rows * kRow, kRow, 0, 0, static_cast<uint32_t>(rest / 4), 1);
         if (ok) return true;
     }
     if (!gpu_idle(d)) return false;
@@ -200,13 +391,14 @@ bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
     return true;
 }
 
-// Unscaled copies between linear surfaces of the same 32-bit format.
+// Unscaled copies between linear surfaces of one 8, 16 or 32-bit format.
 bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& ss,
               const gpu::pipe::Rect& sr) {
-    if (!d.bcs || !d.bcs->ok || ds.fmt != ss.fmt || gpu::pipe::fmt_info(ds.fmt).bytes != 4 ||
+    const uint32_t bytes = gpu::pipe::fmt_info(ds.fmt).bytes, n = bytes > 4 ? bytes / 4 : 1, cpp = bytes / n;
+    if (!d.bcs || !d.bcs->ok || ds.fmt != ss.fmt || !cpp_ok(d, cpp) ||
         gpu::pipe::fmt_info(ds.fmt).compressed || !ds.pitch || !ss.pitch || dr.w != sr.w || dr.h != sr.h)
         return false;
-    return copy(d, ds.mem.vram, ds.pitch, dr.x, dr.y, ss.mem.vram, ss.pitch, sr.x, sr.y, dr.w, dr.h);
+    return copy(d, cpp, ds.mem.vram, ds.pitch, dr.x * n, dr.y, ss.mem.vram, ss.pitch, sr.x * n, sr.y, dr.w * n, dr.h);
 }
 
 bool blt_wait_idle(Device& d) { return d.bcs && d.bcs->ok && wait_idle(d); }
@@ -216,6 +408,9 @@ void blt_hook(Device& d) {
     b.hw_2d_accel = true;
     b.hw_fill_rect = fill_rect_hook;
     b.hw_blit_2d = blit_2d_hook;
+    b.hw_read_rect = read_rect_hook;
+    b.hw_fill_area = fill_area_hook;
+    b.hw_copy_area = copy_area_hook;
     b.hw_wait_idle = wait_idle_hook;
 }
 

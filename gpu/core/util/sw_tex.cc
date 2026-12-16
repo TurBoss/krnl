@@ -4,6 +4,7 @@
 
 #include "core/util/sw_tex.h"
 #include "core/util/sw_fmt.h"
+#include "core/util/bc.h"
 
 namespace gpu::sw {
 namespace {
@@ -133,8 +134,11 @@ float bc3_alpha(const uint8_t* b, uint32_t i) {
 
 template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, float o[4]) {
     const uint8_t* row = u.base + lv.off + layer * lv.slice;
-    if constexpr (F == PipeFmt::kBc1Unorm || F == PipeFmt::kBc2Unorm || F == PipeFmt::kBc3Unorm) {
-        const uint8_t* b = row + uint64_t{y >> 2} * lv.pitch + (x >> 2) * (F == PipeFmt::kBc1Unorm ? 8u : 16u);
+    if constexpr (bc::linear_fmt(F) != F) {
+        fetch_texel<bc::linear_fmt(F)>(u, lv, x, y, layer, o);
+        for (int k = 0; k < 3; ++k) o[k] = srgb_decode(o[k]);
+    } else if constexpr (bc::block_bytes(F) != 0) {
+        const uint8_t* b = row + uint64_t{y >> 2} * lv.pitch + (x >> 2) * bc::block_bytes(F);
         const uint32_t i = (y & 3) * 4 + (x & 3);
         if constexpr (F == PipeFmt::kBc1Unorm) {
             bc_color(b, i, false, o);
@@ -233,8 +237,8 @@ bool select_fns(PipeFmt f, FmtFns& o) {
 #define SW_TEX_FMT(x)                                                                                                  \
     case PipeFmt::x: o = fns<PipeFmt::x>(); return true;
         SW_COLOR_FORMATS(SW_TEX_FMT)
-        SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kBc1Unorm)
-        SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm)
+        SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kZ32FloatS8X24Uint) SW_TEX_FMT(kBc1Unorm)
+        SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb)
 #undef SW_TEX_FMT
     default: return false;
     }
@@ -264,6 +268,8 @@ void init_unit(TexStage& ts, uint32_t un) {
         lv.off = pipe::linear_offset(t, l, is3d ? 0 : t.first_layer);
         lv.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
         lv.pitch = fi.compressed ? ((lv.w + 3) / 4) * fi.bytes : lv.w * fi.bytes;
+        if (t.pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D && t.pitch >= lv.pitch) // rows apart
+            lv.slice = uint64_t{t.pitch} * (lv.h - 1) + lv.pitch, lv.pitch = t.pitch;
         lv.ok = lv.off <= size && lv.slice * lv.d <= size - lv.off;
     }
     u.base_level = t.base_level < u.levels ? t.base_level : u.levels - 1;
@@ -473,7 +479,8 @@ void tex_sample(void* stage, const TexReq& q) {
         const float qd = q.op == Op::kTxp ? f(s0.v[3][l]) : 1.0f;
         for (uint32_t k = 0; k < 3; ++k) c[l][k] = k < ti.dims ? f(s0.v[k][l]) / qd : 0.0f;
         ref[l] = ti.ref != kNo ? f(s0.v[ti.ref][l]) / (ti.ref == 3 ? 1.0f : qd) : 0.0f;
-        if (u.compare && pipe::fmt_info(u.tex.fmt).kind == pipe::kDepth && u.tex.fmt != PipeFmt::kZ32Float)
+        if (u.compare && pipe::fmt_info(u.tex.fmt).kind == pipe::kDepth && u.tex.fmt != PipeFmt::kZ32Float &&
+            u.tex.fmt != PipeFmt::kZ32FloatS8X24Uint)
             ref[l] = fm::clamp(ref[l], 0.0f, 1.0f);
         float lf = ti.layer != kNo ? f(s0.v[ti.layer][l]) : 0.0f;
         lf = fm::floor(fm::clamp(lf, 0.0f, 16777216.0f) + 0.5f);

@@ -19,18 +19,19 @@ void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
-// Waits for the submissions that still use [start, end) of the arena.
+// Waits for the submissions that still use [start, end) of the arena: always the oldest ones.
 bool arena_reserve(Device& d, uint64_t start, uint64_t end) {
     Render& r = *d.r3d;
-    for (size_t k = 0; k < r.pending.size();) {
-        const Render::Pending& p = r.pending[k];
-        if (seqno_passed(*d.rcs, p.seqno)) {
-            r.pending[k] = r.pending.back();
-            r.pending.pop();
-            continue;
-        }
-        if (p.start < end && start < p.end && !engine_wait(*d.rcs, p.seqno)) return false;
-        ++k;
+    for (; r.pending_first < r.pending.size(); ++r.pending_first) {
+        const Render::Pending& p = r.pending[r.pending_first];
+        if (p.start >= end || start >= p.end) break;
+        if (!engine_wait(*d.rcs, p.seqno)) return false;
+    }
+    // drop the finished half of the list
+    if (const size_t n = r.pending_first; n >= 64 && n * 2 >= r.pending.size()) {
+        for (size_t k = n; k < r.pending.size(); ++k) r.pending[k - n] = r.pending[k];
+        for (size_t k = 0; k < n; ++k) r.pending.pop();
+        r.pending_first = 0;
     }
     return true;
 }
@@ -64,8 +65,8 @@ void Batch::reloc_cmd(const uint32_t* at) {
     if (!relocs.push(static_cast<uint32_t>(at - cmd.data()))) oom = true;
 }
 
-void Batch::reloc_state(uint32_t byte_off) {
-    if (!relocs.push(byte_off / 4 | kRelocState)) oom = true;
+void Batch::reloc_state(uint32_t byte_off, bool to_bulk) {
+    if (!relocs.push(byte_off / 4 | kRelocState | (to_bulk ? kRelocBulk : 0u))) oom = true;
 }
 
 uint32_t Batch::put(const void* data, uint32_t bytes, uint32_t align) {
@@ -77,23 +78,52 @@ uint32_t Batch::put(const void* data, uint32_t bytes, uint32_t align) {
 
 bool engine_order(Device& d, Engine& next) {
     Engine* other = &next == d.rcs ? d.bcs : d.rcs;
-    return !other || !other->ok || engine_idle(*other);
+    return !other || !other->ok || (other == d.rcs ? render_idle(d) : engine_idle(*other));
 }
 
 bool gpu_idle(Device& d) {
     bool ok = true;
     if (d.bcs && d.bcs->ok) ok &= engine_idle(*d.bcs);
-    if (d.rcs && d.rcs->ok) ok &= engine_idle(*d.rcs);
+    if (d.rcs && d.rcs->ok) ok &= render_idle(d);
     return ok;
 }
 
-// Copies the staged batch into the next arena chunk and runs it from the ring.
+bool render_idle(Device& d) { return (!d.r3d || draws_submit(d)) && engine_idle(*d.rcs); }
+
+void cpu_write(volatile uint8_t* p, const uint8_t* s, uint32_t bytes) {
+    uint32_t i = 0;
+    for (; i < bytes && (reinterpret_cast<uintptr_t>(p + i) & 7); ++i) p[i] = s[i];
+    for (; bytes - i >= 8; i += 8) {
+        uint64_t v;
+        __builtin_memcpy(&v, s + i, 8);
+        *reinterpret_cast<volatile uint64_t*>(p + i) = v;
+    }
+    for (; i < bytes; ++i) p[i] = s[i];
+}
+
+// Copies the staged batch into the next arena chunk and adds it to the open request.
 bool submit(Device& d, Batch& b);
 
 bool render_submit(Device& d, Batch& b) {
-    if (submit(d, b)) return true;
+    if (draws_submit(d) && submit(d, b)) return true;
     d.r3d->d16 = -1; // the batch may not have programmed what emit_draw recorded
     return false;
+}
+
+bool draws_submit(Device& d) {
+    OpenDraws& o = d.r3d->od;
+    bool ok = true;
+    if (o.writes.cmd.size()) {
+        ok = submit(d, o.writes);
+        o.writes.reset();
+    }
+    if (!o.open) return ok;
+    o.open = false;
+    emit_finish(o.draws);
+    ok = submit(d, o.draws) && ok;
+    o.draws.reset(), o.reads.clear();
+    if (!ok) d.r3d->d16 = -1;
+    return ok;
 }
 
 bool submit(Device& d, Batch& b) {
@@ -103,36 +133,32 @@ bool submit(Device& d, Batch& b) {
     b.emit(gx::MI_BATCH_BUFFER_END{});
     b.emit(gx::MI_NOOP{});
     const uint64_t state_bytes = align_up(static_cast<uint32_t>(b.state.size() * 4), 64);
-    const uint64_t bytes = (state_bytes + b.cmd.size() * 4 + kPage - 1) & ~(kPage - 1);
+    const uint64_t bulk = (state_bytes + b.cmd.size() * 4 + 63) & ~uint64_t{63};
+    const uint64_t bytes = (bulk + b.bulk_bytes + kPage - 1) & ~(kPage - 1);
     if (b.oom || bytes > kChunkMax) return false;
-    if (r.arena_head + bytes > r.arena.size) r.arena_head = 0;
+    if (r.arena_head + bytes > r.arena.size) {
+        // the chunks of the unused tail are older than those at the start
+        if (!arena_reserve(d, r.arena_head, r.arena.size)) return false;
+        r.arena_head = 0;
+    }
     const uint64_t start = r.arena_head;
     if (!arena_reserve(d, start, start + bytes) || !engine_order(d, e)) return false;
     // chunk-relative addresses become GPU addresses
     const uint64_t base = r.arena.gtt + start;
     for (uint32_t at : b.relocs) {
-        uint32_t* q = at & kRelocState ? &b.state[at & ~kRelocState] : &b.cmd[at];
-        const uint64_t v = (uint64_t{q[1]} << 32 | q[0]) + base;
+        uint32_t* q = at & kRelocState ? &b.state[at & ~(kRelocState | kRelocBulk)] : &b.cmd[at];
+        const uint64_t v = (uint64_t{q[1]} << 32 | q[0]) + base + (at & kRelocBulk ? bulk : 0);
         q[0] = static_cast<uint32_t>(v), q[1] = static_cast<uint32_t>(v >> 32);
     }
     volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, r.arena.lmem + start));
     for (size_t i = 0; i < b.state.size(); ++i) p[i] = abi::cpu_to_le32(b.state[i]);
     volatile uint32_t* c = p + state_bytes / 4;
     for (size_t i = 0; i < b.cmd.size(); ++i) c[i] = abi::cpu_to_le32(b.cmd[i]);
+    cpu_write(reinterpret_cast<volatile uint8_t*>(p) + bulk, static_cast<const uint8_t*>(b.bulk), b.bulk_bytes);
     wmb();
-    const uint64_t va = r.arena.gtt + start + state_bytes;
-    if (!ring_begin(e, 4 + request_overhead(e))) return false;
-    emit_request_start(e);
-    gx::MI_BATCH_BUFFER_START bbs;
-    bbs.AddressSpaceIndicator = gx::MI_BATCH_BUFFER_START::ASI_PPGTT;
-    bbs.BatchBufferStartAddress = va;
-    uint32_t w[gx::MI_BATCH_BUFFER_START::kLength];
-    bbs.pack(w);
-    for (uint32_t x : w) ring_emit(e, x);
-    ring_emit(e, kMiNoop);
-    if (!request_end(e)) return false;
+    if (!request_batch(e, r.arena.gtt + start + state_bytes)) return false;
     r.arena_head = start + bytes;
-    return r.pending.push({start, start + bytes, e.seqno});
+    return r.pending.push({start, start + bytes, request_seqno(e)});
 }
 
 
@@ -154,9 +180,11 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     s->size = s->prog.code.size() * 4;
     s->ksp = r.kheap.alloc(s->size, 64);
     if (!s->ksp) {
+        d.log("render: no kernel memory for shader bytes ", s->size);
         gpu::destroy(s);
         return nullptr;
     }
+    (void)draws_submit(d); // the next batch invalidates the instruction cache
     volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, r.kernels.lmem + s->ksp));
     for (size_t i = 0; i < s->prog.code.size(); ++i) p[i] = abi::cpu_to_le32(s->prog.code[i]);
     wmb();
@@ -165,7 +193,7 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
 
 void shader_destroy(Device& d, XeShader* s) {
     if (!s) return;
-    (void)engine_idle(*d.rcs); // the kernel may still execute
+    (void)render_idle(d); // the kernel may still execute
     d.r3d->kheap.release(s->ksp, s->size);
     gpu::destroy(s);
 }

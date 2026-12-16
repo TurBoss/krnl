@@ -21,7 +21,8 @@ enum class DrmOp : uint32_t {
     kPageFlip     = 5, // Flip / damage-present GEM handle to hardware scanout
     kCsSubmit     = 6, // Submit packed 2D/3D GPU command stream buffer
     kReadPixels   = 7, // Read rectangle of XRGB8888 pixels from GEM BO / scanout into client SHM
-                       // (levels = texture mip level; 16-bit textures are expanded to ARGB8888)
+                       // (levels = texture mip level; 16-bit textures are expanded to ARGB8888, 64- and 128-bit
+                       // texels are two and four words)
     kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set
     kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
@@ -29,9 +30,6 @@ enum class DrmOp : uint32_t {
     kBufRead      = 12, // Copy width bytes at offset x of BO handle to client SHM (cs_shm_id, cs_shm_off) after prior work
     kShmRelease   = 13, // The client drops SHM cs_shm_id it presented before: the server unmaps it
 };
-
-// Largest SHM message (request, command stream and payload) the server maps: bulk uploads in one round trip
-constexpr uint32_t kDrmShmMaxBytes = 16u << 20;
 
 // Capability bits reported in DrmResp::caps
 constexpr uint32_t kDrmCapDumbBuffer = 1u << 0; // CPU-accessible SHM GEM buffers
@@ -47,6 +45,19 @@ constexpr uint32_t kDrmCapPipeHw     = 1u << 10; // Programmable pipeline execut
 constexpr uint32_t kDrmCapStencil    = 1u << 8; // Hardware 24-bit Z + 8-bit stencil (Matrox G400/G450/G550)
 constexpr uint32_t kDrmCapDepth24    = 1u << 11; // Hardware depth is 24-bit Z + 8-bit stencil only: 16-bit Z draws in software
 constexpr uint32_t kDrmCapTexAny     = 1u << 12; // Textured draws take any size (NPOT, below 8x8) and mirrored repeat
+constexpr uint32_t kDrmCapComposite  = 1u << 13; // 2D surfaces (kGemFlag2d), kComposite, kText and converting kBlit2d
+constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute on the GPU
+
+// Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
+constexpr uint32_t kDrmShmWindowMax = 64u << 20;
+// Largest bulk SHM message (request, command stream and payload): uploads in one round trip
+constexpr uint32_t kDrmShmBulkBytes = 16u << 20;
+// Usual size of a client's SHM object: command streams and small transfers. Larger ones save round trips.
+#if (__SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)) || defined(__i386__)
+constexpr uint32_t kDrmShmMaxBytes = 65536u;
+#else
+constexpr uint32_t kDrmShmMaxBytes = 4096u;
+#endif
 
 // GEM allocation flags (DrmReq::flags for kGemCreate)
 constexpr uint32_t kGemFlagShm         = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap)
@@ -62,6 +73,8 @@ constexpr uint32_t kMaxTexLevels       = 15;      // levels of a kMaxTexDim chai
 constexpr uint32_t kGemFlagBuffer      = 1u << 9;  // Linear GPU buffer of `width` bytes (vertex/index/constant data)
 constexpr uint32_t kGemFlagTexture     = 1u << 10; // Typed texture/render target: width, height, fmt/levels/depth in DrmReq
 constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-bit stencil BO
+constexpr uint32_t kGemFlag2d          = 1u << 11; // 2D surface: width, height, fmt (Fmt2d) and pitch in DrmReq; placed in VRAM
+                                                   // when the GPU composites (or with kGemFlagVram), else in system memory
 
 // kTexCopy flags
 constexpr uint32_t kTexCopyFlipY = 1u << 0; // destination row i takes source row sy + h - 1 - i (GL bottom-up reads)
@@ -74,6 +87,9 @@ enum : uint32_t {
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
+
+// kReadPixels flags: pixels in the surface's own format, every row padded to 4 bytes (not for mip levels)
+constexpr uint32_t kReadPixelsRaw = 1u << 0;
 
 // 3D pipeline state flags (GpuCmdOp::k3dSetState)
 constexpr uint32_t k3dStateDepthTest  = 1u << 0; // Enable Z depth test
@@ -131,11 +147,11 @@ struct alignas(8) DrmReq {
     uint32_t cs_bytes;   // Byte length of command stream payload following DrmReq
     uint32_t cs_shm_id;  // Optional SHM id for large command stream (0 = inline after DrmReq)
     uint32_t cs_shm_off; // Offset inside cs_shm_id
-    uint32_t fmt;        // kGemFlagTexture: PipeFmt
+    uint32_t fmt;        // kGemFlagTexture: PipeFmt; kGemFlag2d: Fmt2d
     uint32_t levels;     // kGemFlagTexture: mip levels (0 = 1)
     uint32_t depth;      // kGemFlagTexture: depth or array layers (0 = 1); 6 * n for cube maps
     uint32_t target;     // kGemFlagTexture: PipeTexTarget
-    uint32_t reserved[1];
+    uint32_t pitch;      // kGemFlag2d: row pitch in bytes, a multiple of the pixel size (0 = the server's choice)
 };
 static_assert(sizeof(DrmReq) == 64, "DrmReq must be 64 bytes");
 
@@ -188,6 +204,10 @@ enum class GpuCmdOp : uint16_t {
     kBlit2d       = 0x0002, // [hdr, dst_handle, src_handle, dst_x, dst_y, src_x, src_y, w, h] (9 words)
     kBlitMono1bpp = 0x0003, // [hdr, dst_handle, x, y, w, h, fg_rgb, bg_rgb, packed_1bpp_bits...] (8+N words)
     kPresent      = 0x0004, // [hdr, src_handle, x, y, w, h, (optional flags)] (6 or 7 words)
+    kComposite    = 0x0005, // [hdr, dst, src (kPipeNone: solid colour), mask (kPipeNone), op (CompOp), flags (kComp*),
+                            //  formats (fmts_2d), colour, clip x, y (i32), w, h, rectangles...], see "2D composition"
+    kText         = 0x0006, // [hdr, dst, atlas, flags (kText*), formats (fmts_2d), clip x, y (i32), w, h,
+                            //  cell size (w | h << 16), runs...], see "Batched text"
     // 3D Engine (0x0100+, hardware Matrox G400 Gouraud / TMU textured / Z-buffer)
     k3dClear        = 0x0100, // [hdr, dst_handle, rgb] (3 words)
     k3dSetState     = 0x0101, // [hdr, zbuf_handle, state_flags] (3 words)
@@ -219,7 +239,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeBindShaders    = 0x0202, // [hdr, vs_id, fs_id]
     kPipeSetTargets     = 0x0203, // [hdr, ncolor (0..8), zs_handle (kPipeNone), zs_level, zs_layer,
                                   //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice;
-                                  //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i
+                                  //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i;
+                                  //  optional view format * ncolor (PipeFmt, kNone: the image's)
     kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
     kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]
     kPipeSetBlend       = 0x0206, // [hdr, rt, enable, src_rgb, dst_rgb, eq_rgb, src_a, dst_a, eq_a, color_mask]
@@ -234,7 +255,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetConstants   = 0x020E, // [hdr, stage, binding, nbytes, data...] (inline, replaces the binding)
     kPipeBindConstBuffer= 0x020F, // [hdr, stage, binding, handle (kPipeNone), offset, size]
     kPipeSetTexture     = 0x0210, // [hdr, stage, unit, handle (kPipeNone), target, swizzle (4 x u8), base_level, max_level,
-                                  //  optional first_layer, layers (0 = to the end)]: target and range form a view
+                                  //  optional first_layer, layers (0 = to the end), view format (kNone: the image's)]:
+                                  //  target, range and format form a view
     kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
                                   //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32), optional kPipeSampler*]
     kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
@@ -243,14 +265,16 @@ enum class GpuCmdOp : uint16_t {
     kPipeClear          = 0x0214, // [hdr, mask (kPipeClear*), r, g, b, a (f32; u32/i32 for integer targets), depth (f32),
                                   //  stencil]
     kBufWrite           = 0x0215, // [hdr, handle, offset, nbytes, data...]
-    kTexWrite           = 0x0216, // [hdr, handle, level, layer, x, y, w, h, data... (texture format, packed rows)]
+    kTexWrite           = 0x0216, // [hdr, handle, level, layer, x, y, w, h, data... (texture format, packed rows)]; also
+                                  //  2D surfaces (level and layer 0)
     kPipeCopyBuffer     = 0x0217, // [hdr, dst_handle, dst_off, src_handle, src_off, nbytes]
     kPipeBlit           = 0x0218, // [hdr, dst_handle, dst_level, dst_layer, dx, dy, dw, dh, src_handle, src_level,
                                   //  src_layer, sx, sy, sw, sh, filter (PipeFilter)] color surfaces, scaled + converted
     kPipeShaderCreateBo = 0x0219, // [hdr, id, handle, offset, nbytes] wire module read from a buffer (large modules)
     kPipeBlitRegion     = 0x021A, // [hdr, dst_handle, dst_level, dst_layer, src_handle, src_level, src_layer, dx0, dy0,
                                   //  dx1, dy1, sx0, sy0, sx1, sy1 (i32, reversed edges mirror), clip x, y, w, h,
-                                  //  mask (kPipeBlit*), filter] glBlitFramebuffer semantics, see pipe::Blit
+                                  //  mask (kPipeBlit*), filter, optional dst and src view format (kNone: the image's)]
+                                  //  glBlitFramebuffer semantics, see pipe::Blit
     kPipeSetLogicOp     = 0x021B, // [hdr, enable, op (PipeLogicOp)] replaces blending on normalized/integer targets
     kPipeSetStipple     = 0x021C, // [hdr, line_factor (1..256), line_pattern (16 bits, bit 0 first), poly rows (32):
                                   //  row 0 at window y % 32 == 0 in the kPipeRsFragCoordLowerLeft orientation,
@@ -270,6 +294,83 @@ enum class GpuCmdOp : uint16_t {
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
+
+// 2D pixel formats, named from the most to the least significant bit of a little-endian pixel word (DRM fourcc
+// order: kRgb888 is stored B, G, R). X bits read as opaque and are undefined after a write.
+enum class Fmt2d : uint32_t {
+    kNative = 0, // the format the surface was created with
+    kRgb565, kBgr565, kXrgb1555, kArgb1555, kArgb4444, kRgb888, kBgr888, kXrgb8888, kArgb8888, kXbgr8888, kAbgr8888,
+    kXrgb2101010, kArgb2101010,
+    kA8, // alpha only: colour reads as black
+    kA1, // 1 bit per pixel, leftmost pixel in bit 7; masks and glyph atlases only
+    kCount
+};
+
+// 2D surfaces are BOs created with kGemFlag2d, the scanout (kXrgb8888) and fixed-function colour BOs (32 bits:
+// kArgb8888, or kXrgb8888 with kGemFlagScanout; 16 bits: their kGemFlagFmt*). fmts_2d() selects per command how a
+// surface is interpreted; the format must have the same number of bits per pixel as the surface.
+//
+// kFillRect takes 0x00RRGGBB, converted to the surface format with the alpha bits cleared (kA8: alpha in bits 7..0).
+// kBlit2d copies bits between surfaces of the same layout (X or A included) and otherwise converts with CompOp::kSrc
+// on premultiplied alpha; it clips both rectangles to their surfaces and handles overlap like memmove. kTexWrite
+// (level and layer 0) uploads packed rows to 2D surfaces; kA1 rows are padded to bytes, x and w are multiples of 8.
+//
+// 2D composition. Each rectangle maps the centre of destination pixel x to the source position
+//   u = sx + (x - dx + 1/2) * sw / dw   (v, and the mask position, likewise)
+// with negative sw or sh mirroring that axis: the source rectangle is [sx + sw, sx). Positions are clamped to the
+// part of the source rectangle inside the surface, so edges repeat and neighbouring atlas pixels are never read.
+// Nearest takes pixel floor(u); kCompLinear interpolates between pixel centres, on the stored components (kA1 masks
+// are always nearest). A position less than 1/64 pixel below a pixel boundary may round up. Every destination
+// pixel inside rectangle, clip and surface then becomes, with premultiplied components in [0, 1] and s = source:
+//   straight alpha (kCompStraight): s.rgb *= s.a
+//   colour c (0xAARRGGBB, straight): s.rgb *= c.rgb * c.a, s.a *= c.a   (global opacity: 0xAAffffff)
+//   mask alpha m (alpha of any format, 1 for X formats): s *= m
+//   dst = s * Fs + dst * Fd, factors by CompOp, saturated and rounded to nearest
+// Without a source, s is the colour c, premultiplied unless kCompStraight is set. Destinations without alpha read
+// alpha 1. Pixels outside the rectangles never change. Same-format kSrc without scaling is exact. Otherwise
+// one rectangle is within 1 step of the destination format for kClear, kSrc, kDst and kAdd, and within 2 for the
+// operators with other factors: a GPU may round the colour and the factors to the precision of the destination
+// before it blends. kCompLinear adds 1 step, and 5 or 6-bit sources into 10-bit destinations add 2, as samplers may
+// widen them to 8 bits first. Rectangles draw in order; source and mask are read as they were before the command,
+// also when they overlap the destination. Rectangles with a zero or negative destination size or
+// without source pixels draw nothing. Invalid commands fail before anything is drawn.
+enum class CompOp : uint32_t { //   Fs       Fd
+    kClear,       //   0        0
+    kSrc,         //   1        0
+    kDst,         //   0        1
+    kOver,        //   1        1 - As
+    kOverReverse, //   1 - Ad   1
+    kIn,          //   Ad       0
+    kInReverse,   //   0        As
+    kOut,         //   1 - Ad   0
+    kOutReverse,  //   0        1 - As
+    kAtop,        //   Ad       1 - As
+    kAtopReverse, //   1 - Ad   As
+    kXor,         //   1 - Ad   1 - As
+    kAdd,         //   1        1
+    kCount
+};
+constexpr uint32_t kCompStraight = 1u << 0; // source alpha (or the solid colour's) is not premultiplied
+constexpr uint32_t kCompLinear   = 1u << 1; // bilinear filtering of source and mask
+constexpr uint32_t kCompositeWords = 12;    // words before the rectangles
+
+// Rectangle words: dx, dy, dw, dh, then sx, sy, sw, sh with a source and mx, my, mw, mh with a mask (all i32).
+constexpr uint32_t comp_rect_words(bool src, bool mask) { return 4u + (src ? 4u : 0u) + (mask ? 4u : 0u); }
+
+// Batched text: glyphs of a kA8 (or other format with alpha) or kA1 atlas, unscaled, in order. Runs follow each other:
+//   [x | y << 16 (i16 pixels), glyph count, fg, bg (straight 0xAARRGGBB)], then per glyph
+//   [dx | dy << 16 (i16, from the run position), atlas x | y << 16, w | h << 16], or with kTextCells
+//   16-bit cell numbers, two per word (low half first): glyph i covers the cell at x + i * cell width and shows
+//   atlas cell n, counted in rows of atlas width / cell width cells; a number past the atlas is a blank glyph.
+// A pixel with coverage m becomes fg * m Over dst; with kTextBackground bg Over dst first. Atlas rectangles must lie
+// inside the atlas. The atlas must not overlap the destination. Rounding as for kOver.
+constexpr uint32_t kTextBackground = 1u << 0;
+constexpr uint32_t kTextCells      = 1u << 1;
+constexpr uint32_t kTextWords = 10, kTextRunWords = 4; // words before the runs, words of a run header
+
+inline constexpr uint32_t fmts_2d(Fmt2d dst, Fmt2d src = Fmt2d::kNative, Fmt2d mask = Fmt2d::kNative) {
+    return static_cast<uint32_t>(dst) | static_cast<uint32_t>(src) << 8 | static_cast<uint32_t>(mask) << 16;
+}
 
 // GPU generations by what the hardware accelerates (cumulative). The pipe commands always run at the
 // level PipeCaps reports for the executing backend; hw_level tells clients what is fast.
@@ -298,6 +399,9 @@ constexpr uint32_t kPipeFeatInstancing   = 1u << 13;
 constexpr uint32_t kPipeFeatIndepBlend   = 1u << 14; // per render target blend state
 constexpr uint32_t kPipeFeatDepthClamp   = 1u << 15;
 constexpr uint32_t kPipeFeatShadow       = 1u << 16; // depth compare sampling
+constexpr uint32_t kPipeFeatDepthFloat   = 1u << 24; // kZ32Float and kZ32FloatS8X24Uint
+constexpr uint32_t kPipeFeatSrgb         = 1u << 25; // sRGB formats filter, blend and render in linear space
+constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -332,8 +436,10 @@ enum class PipeFmt : uint32_t {
     // Further texture formats
     kR8Snorm, kR8G8Snorm, kR8Uint, kR8Sint, kR8G8Uint, kR8G8Sint, kR16Uint, kR16Sint, kR16G16Uint, kR16G16B16A16Uint,
     kR8G8B8A8Srgb, kB8G8R8A8Srgb,
-    // Packed 32-bit formats: R10G10B10A2 integer, unsigned 11/11/10-bit floats, shared-exponent 9/9/9/5
-    kR10G10B10A2Uint, kR11G11B10Float, kR9G9B9E5Float,
+    kZ32FloatS8X24Uint, // 8 bytes: the depth, then the stencil in the low byte of the second word
+    kBc1Srgb, kBc2Srgb, kBc3Srgb,
+    kR11G11B10Float, kR9G9B9E5Float, // red in the low bits; the shared exponent format only samples
+    kR10G10B10A2Uint, // packed 10/10/10/2-bit integer, after the formats above to keep their numbers
     kCount
 };
 

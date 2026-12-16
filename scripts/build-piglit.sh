@@ -263,14 +263,26 @@ else
             "gl-2.1:$PIGLIT_SRC/tests/spec/gl-2.1"
             "texturing:$PIGLIT_SRC/tests/texturing"
             "fbo:$PIGLIT_SRC/tests/fbo"
+            "shaders:$PIGLIT_SRC/tests/shaders"
         )
+        # Extensions libGL advertises (gpu/gl/gl_ext.cc)
+        for ext in arb_color_buffer_float arb_copy_buffer arb_depth_clamp arb_draw_buffers arb_draw_buffers_blend arb_fragment_program arb_framebuffer_object arb_framebuffer_srgb arb_instanced_arrays arb_map_buffer_range \
+                   arb_occlusion_query arb_point_parameters arb_point_sprite arb_provoking_vertex arb_shader_objects \
+                   arb_texture_compression arb_texture_cube_map arb_texture_float arb_texture_rectangle arb_texture_rg arb_vertex_array_object \
+                   arb_vertex_buffer_object arb_vertex_program ext_draw_instanced ext_framebuffer_blit ext_framebuffer_object \
+                   ext_packed_depth_stencil ext_packed_float ext_texture_swizzle; do
+            SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
+        done
     fi
     for dentry in "${SUITE_DIRS[@]}"; do
         prefix="${dentry%%:*}"
         dir="${dentry#*:}"
         [[ -d "$dir" ]] || continue
         while IFS= read -r src; do
-            if grep -q "PIGLIT_GL_TEST_CONFIG_BEGIN" "$src" 2>/dev/null; then
+            # The test configuration may live in a header shared by the directory
+            files=("$src")
+            if grep -q '#include "common.h"' "$src" && [[ -f "$dir/common.h" ]]; then files+=("$dir/common.h"); fi
+            if grep -q "PIGLIT_GL_TEST_CONFIG_BEGIN" "${files[@]}" 2>/dev/null; then
                 stem="$(basename "$src" .c)"
                 GL_C_TESTS+=("${prefix}-${stem}:${src}")
             fi

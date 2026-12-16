@@ -42,6 +42,15 @@ void probe_bars(const hal::HalOps& hal, Bdf f, uint8_t hdr_type, Bar* bars);
 // Offset of extended capability `id` after `start` (0 = from the beginning), or 0 if absent.
 uint16_t find_ext_cap(const hal::HalOps& hal, Bdf f, uint16_t id, uint16_t start = 0);
 
+// PCI Express link below a root or downstream port: speed codes 1 .. 6 = 2.5, 5, 8, 16, 32, 64 GT/s.
+struct Link {
+    uint8_t speed, width;         // negotiated
+    uint8_t max_speed, max_width; // of the port
+};
+// False for other functions, and for ports without an active link.
+bool port_link(const hal::HalOps& hal, Bdf f, uint16_t pcie_cap, Link& l);
+const char* link_speed_name(uint8_t code);
+
 // Memory windows forwarded downstream by a type 1 bridge.
 Range bridge_mem_window(const hal::HalOps& hal, Bdf f);
 Range bridge_pref_window(const hal::HalOps& hal, Bdf f);

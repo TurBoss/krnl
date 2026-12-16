@@ -45,7 +45,14 @@ typedef enum { SDL_FALSE = 0, SDL_TRUE = 1 } SDL_bool;
 #define SDL_PIXELFORMAT_ARGB8888 ((SDL_PIXELTYPE_PACKED32 << 24) | 0x00032004u)
 #define SDL_PIXELFORMAT_RGB888   ((SDL_PIXELTYPE_PACKED32 << 24) | 0x00012004u)
 
+#define SDL_PIXELFORMAT_ABGR8888 0x16762004u
+#define SDL_PIXELFORMAT_RGB565   0x15151002u
+#define SDL_PIXELFORMAT_RGB24    0x17101803u
+
+#define SDL_RENDERER_SOFTWARE     0x00000001u
+#define SDL_RENDERER_ACCELERATED  0x00000002u
 #define SDL_RENDERER_PRESENTVSYNC 0x00000004u
+#define SDL_TEXTUREACCESS_STATIC 0
 #define SDL_TEXTUREACCESS_STREAMING 1
 
 typedef enum {
@@ -71,6 +78,14 @@ typedef void*               SDL_GLContext;
 typedef struct SDL_Rect {
     int x, y, w, h;
 } SDL_Rect;
+
+typedef enum {
+    SDL_BLENDMODE_NONE  = 0,
+    SDL_BLENDMODE_BLEND = 1,
+    SDL_BLENDMODE_ADD   = 2,
+} SDL_BlendMode;
+
+typedef enum { SDL_ScaleModeNearest = 0, SDL_ScaleModeLinear = 1, SDL_ScaleModeBest = 2 } SDL_ScaleMode;
 
 typedef struct SDL_PixelFormat {
     Uint32 format;
@@ -285,10 +300,22 @@ SDL_Renderer*    SDL_CreateRenderer(SDL_Window* window, int index, Uint32 flags)
 void             SDL_DestroyRenderer(SDL_Renderer* renderer);
 int              SDL_GetRendererInfo(SDL_Renderer* renderer, SDL_RendererInfo* info);
 SDL_Texture*     SDL_CreateTexture(SDL_Renderer* renderer, Uint32 format, int access, int w, int h);
+void             SDL_DestroyTexture(SDL_Texture* texture);
+int              SDL_UpdateTexture(SDL_Texture* texture, const SDL_Rect* rect, const void* pixels, int pitch);
+int              SDL_SetTextureBlendMode(SDL_Texture* texture, SDL_BlendMode mode);
+int              SDL_SetTextureScaleMode(SDL_Texture* texture, SDL_ScaleMode mode);
+int              SDL_SetTextureAlphaMod(SDL_Texture* texture, Uint8 alpha);
+int              SDL_SetTextureColorMod(SDL_Texture* texture, Uint8 r, Uint8 g, Uint8 b);
 int              SDL_LockTexture(SDL_Texture* texture, const SDL_Rect* rect, void** pixels, int* pitch);
 void             SDL_UnlockTexture(SDL_Texture* texture);
 int              SDL_RenderCopy(SDL_Renderer* renderer, SDL_Texture* texture,
                                 const SDL_Rect* srcrect, const SDL_Rect* dstrect);
+int              SDL_GetRendererOutputSize(SDL_Renderer* renderer, int* w, int* h);
+int              SDL_SetRenderDrawColor(SDL_Renderer* renderer, Uint8 r, Uint8 g, Uint8 b, Uint8 a);
+int              SDL_SetRenderDrawBlendMode(SDL_Renderer* renderer, SDL_BlendMode mode);
+int              SDL_RenderClear(SDL_Renderer* renderer);
+int              SDL_RenderFillRect(SDL_Renderer* renderer, const SDL_Rect* rect);
+int              SDL_RenderReadPixels(SDL_Renderer* renderer, const SDL_Rect* rect, Uint32 format, void* pixels, int pitch);
 void             SDL_RenderPresent(SDL_Renderer* renderer);
 
 int              SDL_GL_SetAttribute(SDL_GLattr attr, int value);

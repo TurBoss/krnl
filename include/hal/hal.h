@@ -17,7 +17,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 12;
+inline constexpr uint32_t kAbiVersion = 13;
 inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 48;
 inline constexpr AspaceId kInvalidAspace = 0;
@@ -227,7 +227,8 @@ struct HalOps {
 
     // Multi-kernel SMP & power.
     CpuId (*cpu_id)();
-    bool (*cpu_start)(CpuId target_cpu, void (*entry)(CpuId cpu_id));
+    // nullptr once the CPU is on its way to entry, else the reason why it is not.
+    const char* (*cpu_start)(CpuId target_cpu, void (*entry)(CpuId cpu_id));
     void (*ipi_send)(CpuId target_cpu);
     void (*cpu_idle)();
     void (*halt)();
@@ -242,6 +243,8 @@ struct HalOps {
     // Read-only hardware monitoring access; the arch HAL owns the allow-lists.
     // Decodes the topology of the calling CPU.
     bool (*cpu_topology)(CpuTopology* out) = nullptr;
+    // Prints what the HAL found before the kernel log existed, in whole lines.
+    void (*boot_report)(void (*put)(const char* s, size_t len)) = nullptr;
     // Reads a CPU register (x86: MSR) on the calling CPU; faults return kHwRegFault.
     int32_t (*cpu_reg_read)(uint32_t reg, uint64_t* out) = nullptr;
     // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).

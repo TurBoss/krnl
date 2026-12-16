@@ -44,7 +44,8 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
-                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
@@ -136,17 +137,8 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
         return false;
     for (uint32_t s = 0; s < P::kStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u)
-            if (st.tex[s][u].bound() && (u >= eu::kMaxTexUnits || !tex_supported(d, st.tex[s][u].tex))) return false;
+            if (st.tex[s][u].bound() && !tex_supported(d, st.tex[s][u].tex)) return false;
     return true;
-}
-
-// Linear colour surface (render target or blit source).
-HwSurf rt_surf(const Device& d, const P::Surface& s) {
-    HwSurf h;
-    const P::FmtInfo& fi = P::fmt_info(s.fmt);
-    h.addr = pool_va(d, s.mem), h.format = fmt_tex(s.fmt), h.width = s.width, h.height = s.height;
-    h.pitch = s.pitch, h.integer = fi.kind == P::kUint || fi.kind == P::kSint;
-    return h;
 }
 
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
@@ -164,8 +156,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
             s.rt[i] = HwSurf{}, s.blend[i].color_mask = 0, s.blend[i].enable = s.blend[i].logic = false;
             continue;
         }
-        if (!before_gpu_write(d, st.color[i].mem)) return false;
-        s.rt[i] = rt_surf(d, st.color[i]);
+        if (!color_target(d, st.color[i], false, s.rt[i])) return false;
         s.rt_alpha_one[i] = P::fmt_info(st.color[i].fmt).comps < 4;
         s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
         s.fb_width = sized && s.fb_width < st.color[i].width ? s.fb_width : st.color[i].width;
@@ -181,7 +172,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, ds.front.writemask || ds.back.writemask,
                                         false, s.stencil))
             return false;
-        if (!sized) s.fb_width = st.zs.width, s.fb_height = st.zs.height;
+        s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
+        s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
     }
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
     for (uint32_t stg = 0; stg < P::kStages; ++stg) {
@@ -220,7 +212,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         if (a.location >= P::kMaxAttribs) continue;
         HwElem& e = s.elem[a.location];
         const P::FmtInfo& fi = P::fmt_info(a.fmt);
-        e.vb = a.slot, e.offset = a.offset, e.format = fmt_vtx(a.fmt), e.comps = fi.comps;
+        e.vb = a.slot, e.offset = a.offset, e.format = fmt_vtx(a.fmt), e.comps = fi.comps, e.bytes = fi.bytes;
         e.integer = fi.kind == P::kUint || fi.kind == P::kSint, e.bgra = fi.bgra;
         s.elem_valid[a.location] = true;
     }
@@ -235,6 +227,128 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
     return true;
 }
 
+// Open draws share a batch until its state reaches this size (binding tables stay below 64 KB).
+constexpr uint32_t kOpenBatchState = 32 * 1024;
+
+using Range = OpenDraws::Range;
+
+// Textures with several levels only exist as shadows, which draws do not write.
+Range range_of(const HwSurf& s) {
+    const uint32_t rows = s.qpitch > s.height ? s.qpitch : s.height;
+    return {s.addr, s.addr + uint64_t{s.pitch} * (s.tiled_y ? (rows + 31) & ~31u : rows) * (s.depth ? s.depth : 1)};
+}
+bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < a.end; }
+bool same_surf(const HwSurf& a, const HwSurf& b) {
+    return a.addr == b.addr && a.format == b.format && a.pitch == b.pitch && a.width == b.width && a.height == b.height &&
+           a.tiled_y == b.tiled_y;
+}
+
+// Undoes a partly written addition to a batch
+struct BatchMark {
+    size_t cmd, state, relocs;
+    explicit BatchMark(const Batch& b) : cmd(b.cmd.size()), state(b.state.size()), relocs(b.relocs.size()) {}
+    void rewind(Batch& b) const { b.oom = !(b.cmd.resize(cmd) && b.state.resize(state) && b.relocs.resize(relocs)); }
+};
+
+// A draw without depth or stencil tests leaves the buffers of the draws before it bound, if they cover its targets.
+void keep_zs(const OpenDraws& o, DrawSetup& s) {
+    if (!o.open) return;
+    auto covers = [&](const HwSurf& z) { return z.width >= s.fb_width && z.height >= s.fb_height; };
+    if (!s.has_depth && o.has_depth && covers(o.depth)) s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;
+    if (!s.has_stencil && o.has_stencil && covers(o.stencil)) s.has_stencil = true, s.stencil = o.stencil, s.ds.stencil = false;
+}
+
+bool same_targets(const OpenDraws& o, const DrawSetup& s) {
+    if (o.nrt != s.nrt || o.has_depth != s.has_depth || o.has_stencil != s.has_stencil) return false;
+    for (uint32_t i = 0; i < s.nrt; ++i)
+        if (!same_surf(o.rt[i], s.rt[i])) return false;
+    return (!s.has_depth || same_surf(o.depth, s.depth)) && (!s.has_stencil || same_surf(o.stencil, s.stencil));
+}
+
+// The open draws write into r
+bool draws_write(const OpenDraws& o, const Range& r) {
+    for (uint32_t i = 0; i < o.nrt; ++i)
+        if (o.rt[i].addr && meet(range_of(o.rt[i]), r)) return true;
+    return (o.has_depth && meet(range_of(o.depth), r)) || (o.has_stencil && meet(range_of(o.stencil), r));
+}
+
+bool draws_read(const OpenDraws& o, const Range& r) {
+    for (const Range& x : o.reads)
+        if (meet(x, r)) return true;
+    return false;
+}
+
+// Bytes of a vertex buffer the draw fetches
+Range vertex_range(const DrawSetup& s, uint32_t vb) {
+    const HwVb& v = s.vb[vb];
+    const Range all{v.addr, v.addr + v.size};
+    uint64_t first, last, tail = 0;
+    if (v.divisor) {
+        first = s.draw.base_instance, last = first + (s.draw.instances ? s.draw.instances - 1 : 0) / v.divisor;
+    } else if (!s.draw.indexed) {
+        first = s.draw.first, last = first + (s.draw.count ? s.draw.count - 1 : 0);
+    } else {
+        const int64_t lo = int64_t{s.draw.min_index} + s.draw.base_vertex, hi = int64_t{s.draw.max_index} + s.draw.base_vertex;
+        if (s.draw.max_index == 0xffffffffu || lo < 0) return all;
+        first = static_cast<uint64_t>(lo), last = static_cast<uint64_t>(hi);
+    }
+    for (uint32_t l = 0; l < P::kMaxAttribs; ++l)
+        if (const HwElem& e = s.elem[l]; s.elem_valid[l] && e.vb == vb && e.offset + e.bytes > tail) tail = e.offset + e.bytes;
+    const uint64_t a = v.addr + first * v.stride, b = v.addr + last * v.stride + tail;
+    return {a < all.end ? a : all.end, b < all.end ? b : all.end};
+}
+
+// Memory the draw reads, appended to out
+bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
+    bool ok = true;
+    auto add = [&](const Range& r) {
+        if (r.start == r.end) return;
+        if (!out.empty() && out.back().start <= r.start && r.start <= out.back().end) { // streamed data
+            if (r.end > out.back().end) out.back().end = r.end;
+            return;
+        }
+        ok = out.push(r) && ok;
+    };
+    for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i)
+        if (s.vb[i].addr) add(vertex_range(s, i));
+    if (s.edge_flags) add({s.edge.addr, s.edge.addr + s.edge.size});
+    if (s.draw.indexed) {
+        const uint64_t a = s.ib_addr + uint64_t{s.draw.first} * s.ib_bytes, e = s.ib_addr + s.ib_size;
+        const uint64_t b = a + uint64_t{s.draw.count} * s.ib_bytes;
+        add({a < e ? a : e, b < e ? b : e});
+    }
+    for (uint32_t stg = 0; stg < P::kStages; ++stg) {
+        for (uint32_t b = 0; b < P::kMaxCbufs; ++b)
+            if (s.cb[stg][b].addr) add({s.cb[stg][b].addr, s.cb[stg][b].addr + s.cb[stg][b].bytes});
+        for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
+            if (s.tex[stg][u].addr) add(range_of(s.tex[stg][u]));
+    }
+    return ok;
+}
+
+// Adds the draw to the open batch, or to a new one where it cannot follow the draws in there.
+bool append_draw(Device& d, const DrawSetup& s) {
+    OpenDraws& o = d.r3d->od;
+    gpu::Vec<Range> reads;
+    if (!read_ranges(s, reads)) return false;
+    bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState;
+    for (const Range& r : reads) next = next && !draws_write(o, r);
+    if (o.open && !next && !draws_submit(d)) return false;
+    const BatchMark at(o.draws);
+    if (!emit_draw(d, o.draws, s, next)) { // the draws before it stay complete
+        at.rewind(o.draws);
+        if (!next) d.r3d->d16 = -1;
+        return false;
+    }
+    o.open = true;
+    o.nrt = s.nrt, o.depth = s.depth, o.stencil = s.stencil, o.has_depth = s.has_depth, o.has_stencil = s.has_stencil;
+    for (uint32_t i = 0; i < s.nrt; ++i) o.rt[i] = s.rt[i];
+    for (const Range& r : reads)
+        if (o.reads.empty() || r.start < o.reads.back().start || r.end > o.reads.back().end)
+            if (!o.reads.push(r)) return draws_submit(d);
+    return true;
+}
+
 bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok || !st.vs) return false;
@@ -243,11 +357,11 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!s) return false;
     ++d.r3d->serial;
     bool ok = setup_draw(d, st, dr, *s) && scratch_ready(d, *s);
-    Batch b;
     XeQuery* q = st.count_samples ? d.r3d->query : nullptr;
     if (q) s->count = true, s->count_begin = q->counted ? 0 : q->open.gtt, s->count_end = q->open.gtt + 8;
-    ok = ok && emit_draw(d, b, *s) && render_submit(d, b);
-    if (ok && q) q->counted = true, q->open.seqno = d.rcs->seqno;
+    if (ok) keep_zs(d.r3d->od, *s);
+    ok = ok && append_draw(d, *s) && (!q || draws_submit(d));
+    if (ok && q) q->counted = true, q->open.seqno = request_seqno(*d.rcs);
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
             if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem);
@@ -273,21 +387,23 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     if (c.mask & abi::kPipeClearColor)
         for (uint32_t i = 0; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
-            const P::FmtInfo& fi = P::fmt_info(s.fmt);
             const uint8_t m = nomask ? 0xf : st.blend[i].color_mask & 0xf;
-            // integer targets are not cleared, like the software pipe
-            if (!s.valid() || !m || fi.kind == P::kUint || fi.kind == P::kSint) continue;
+            if (!s.valid() || !m) continue;
             const P::Rect r = clear_rect(st, s.width, s.height);
             if (!r.w || !r.h) continue;
             uint32_t bits[4];
-            __builtin_memcpy(bits, c.color, sizeof(bits));
-            if (!before_gpu_write(d, s.mem) || !rect_clear_color(d, rt_surf(d, s), r, bits, m)) return false;
+            if (P::fmt_is_integer(s.fmt)) __builtin_memcpy(bits, c.color_bits, sizeof(bits));
+            else __builtin_memcpy(bits, c.color, sizeof(bits));
+            const bool full = m == 0xf && !r.x && !r.y && r.w == s.width && r.h == s.height;
+            HwSurf t;
+            ++d.r3d->serial;
+            if (!color_target(d, s, full, t) || !rect_clear_color(d, t, r, bits, m)) return false;
             shadows_gpu_wrote(d, s.mem);
         }
     const P::Surface& z = st.zs;
     if (!z.valid() || !(c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil))) return true;
     const bool cd = (c.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
-    const uint8_t sm = (c.mask & abi::kPipeClearStencil) && z.fmt == P::PipeFmt::kZ24UnormS8Uint
+    const uint8_t sm = (c.mask & abi::kPipeClearStencil) && has_stencil(z)
                            ? (nomask ? 0xff : st.ds.front.writemask)
                            : 0;
     const P::Rect r = clear_rect(st, z.width, z.height);
@@ -295,30 +411,107 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     return depth_clear(d, z, r, cd, c.depth, sm, c.stencil);
 }
 
-bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr,
+// May the copy read what it writes? Different views of the same memory count as overlapping.
+bool rects_overlap(const P::Surface& a, const P::Rect& ar, const P::Surface& b, const P::Rect& br) {
+    if (a.mem.vram >= b.mem.vram + b.mem.size || b.mem.vram >= a.mem.vram + a.mem.size) return false;
+    if (a.mem.vram != b.mem.vram || a.pitch != b.pitch || P::fmt_info(a.fmt).bytes != P::fmt_info(b.fmt).bytes) return true;
+    return ar.x < br.x + br.w && br.x < ar.x + ar.w && ar.y < br.y + br.h && br.y < ar.y + ar.h;
+}
+
+// Format whose blits copy the texels of a depth format unchanged, other formats as they are
+abi::PipeFmt blit_fmt(abi::PipeFmt f) {
+    if (P::fmt_info(f).kind != P::kDepth) return f;
+    const uint32_t n = P::fmt_info(f).bytes;
+    return n == 2 ? abi::PipeFmt::kR16Uint : n == 4 ? abi::PipeFmt::kR32Uint : abi::PipeFmt::kR32G32Uint;
+}
+
+bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                abi::PipeFilter f, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
+    P::Surface ds = dst, ss = src;
+    if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt)) return false;
+    ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
+    // Unfiltered blits copy texels of a colour format without render support as integers
+    if (ds.fmt == ss.fmt && !fmt_render(ds.fmt) && !P::fmt_info(ds.fmt).compressed && P::fmt_info(ds.fmt).bytes == 4 &&
+        (f == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
+        ds.fmt = ss.fmt = abi::PipeFmt::kR32Uint;
     if (!d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;
     if (dint != sint) return false; // float <-> integer conversions are not defined for blits
-    if (!before_gpu_read(d, ss.mem) || !before_gpu_write(d, ds.mem)) return false;
-    if ((mirror_x || mirror_y || !blt_blit(d, ds, dr, ss, sr)) &&
-        !rect_blit(d, rt_surf(d, ds), dr, rt_surf(d, ss), sr, sint ? abi::PipeFilter::kNearest : f, sint, mirror_x, mirror_y))
+    HwSurf from, to;
+    ++d.r3d->serial;
+    if (rects_overlap(ds, dr, ss, sr)) { // the linear paths copy in bands
+        if (!before_gpu_write(d, ds.mem) || !before_gpu_read(d, ss.mem)) return false;
+        to = rt_surf(d, ds), from = rt_surf(d, ss);
+    } else if (!color_target(d, ds, false, to) || !color_source(d, ss, from)) {
+        return false;
+    }
+    const bool copy = !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
+    const bool done = !copy ? false
+                      : from.tiled_y || to.tiled_y
+                          ? d.blt_tiled && blt_copy(d, di.bytes, {to.addr, to.pitch, to.tiled_y}, dr.x, dr.y,
+                                                    {from.addr, from.pitch, from.tiled_y}, sr.x, sr.y, dr.w, dr.h)
+                          : blt_blit(d, ds, dr, ss, sr);
+    if (!done &&
+        !rect_blit(d, to, dr, from, sr, sint ? abi::PipeFilter::kNearest : f, sint, mirror_x, mirror_y))
         return false;
     shadows_gpu_wrote(d, ds.mem);
     return true;
 }
 
-bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+               uint32_t fg, uint32_t bg, const uint8_t* bits, size_t len) {
     Device& d = dev(self);
-    if (dst > d.scanout.size || bytes > d.scanout.size - dst) return false;
-    const P::Mem m{dst, bytes};
-    if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
-    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + dst);
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t i = 0; i < bytes; ++i) p[i] = s[i];
+    constexpr uint32_t kMaxSize = 16384; // render target limit
+    if (!d.r3d || !d.r3d->ok || !bits || !w || !h || !pitch_px || pitch_px > kMaxSize || (dst_off & 3)) return false;
+    if (x > pitch_px || w > pitch_px - x || y > kMaxSize || h > kMaxSize - y || (uint64_t{w} + 7) / 8 * h > len) return false;
+    const uint32_t pitch = pitch_px * 4;
+    const uint64_t first = dst_off + uint64_t{y} * pitch, bytes = uint64_t{h} * pitch;
+    if (first > d.scanout.size || bytes > d.scanout.size - first) return false;
+    const P::Mem m{first, bytes};
+    HwSurf s;
+    s.addr = d.scanout.gtt + first, s.format = fmt_uint_alias(4), s.integer = true;
+    s.width = pitch_px, s.height = h, s.pitch = pitch;
+    if (!before_gpu_write(d, m) || !rect_mono(d, s, P::Rect{x, 0, w, h}, fg & 0xffffff, bg & 0xffffff, bits)) return false;
+    shadows_gpu_wrote(d, m);
     return true;
+}
+
+// Writes in order with the draws, without waiting for them: the data travels in the batch.
+bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
+    constexpr uint64_t kMaxStore = 16 * 1024; // the command streamer stores slower than a draw copies
+    constexpr uint64_t kMaxOpenWrites = 256 * 1024;
+    Device& d = dev(self);
+    if (!row || !rows) return true;
+    if (pitch < row && rows > 1) return false;
+    const uint64_t span = pitch * (rows - 1) + row;
+    if (dst > d.scanout.size || span > d.scanout.size - dst) return false;
+    const P::Mem m{dst, span};
+    const auto* s = static_cast<const uint8_t*>(data);
+    if (!d.r3d || !d.r3d->ok || !d.rcs->ok) {
+        if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
+        for (uint32_t r = 0; r < rows; ++r) cpu_write(cpu_ptr(d, d.scanout.lmem + dst + r * pitch), s + size_t{r} * row, row);
+        return true;
+    }
+    if (!before_gpu_write(d, m)) return false;
+    const uint64_t va = d.scanout.gtt + dst;
+    if (!((dst | pitch | row) & 3) && uint64_t{row} * rows <= kMaxStore) {
+        OpenDraws& o = d.r3d->od;
+        const Range r{va, va + span};
+        if ((o.open && (draws_read(o, r) || draws_write(o, r))) || o.writes.cmd.size() * 4 > kMaxOpenWrites)
+            if (!draws_submit(d)) return false;
+        const BatchMark at(o.writes);
+        if (!emit_store(o.writes, va, pitch, s, row, rows, !o.writes.cmd.size())) return at.rewind(o.writes), false;
+    } else if (!rect_upload(d, va, pitch, s, row, rows)) {
+        return false;
+    }
+    shadows_gpu_wrote(d, m);
+    return true;
+}
+
+bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+    return write_rows_hook(self, dst, bytes, data, bytes, 1);
 }
 
 bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
@@ -334,11 +527,18 @@ bool sync_read_hook(FbDev* self, uint32_t vram_off, uint32_t, uint32_t, uint32_t
     return before_cpu_access(d, P::Mem{vram_off, 1}, false) && gpu_idle(d);
 }
 
+void flush_hook(FbDev* self) {
+    Device& d = dev(self);
+    if (d.rcs && d.rcs->ok && (!d.r3d || draws_submit(d))) (void)request_flush(*d.rcs);
+}
+
 void wait_idle_hook(FbDev* self) {
     Device& d = dev(self);
     (void)shadows_to_linear(d); // the CPU may read or write any surface next
     (void)gpu_idle(d);
 }
+
+void vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
 
 } // namespace
 
@@ -353,11 +553,16 @@ void render_hook(Device& d) {
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook;
-    b.pipe_write = write_hook;
+    b.pipe_write = write_hook, b.pipe_write_rows = write_rows_hook;
     b.pipe_copy = copy_hook;
+    // linear surfaces take any multiple of the element size; every batch invalidates the read caches
+    b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true, b.pipe_tex_views = true;
+    b.hw_blit_mono1bpp = mono_hook;
     query_hook(d);
+    b.hw_flush = flush_hook;
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
+    b.hw_vram_free = vram_free_hook;
 }
 
 } // namespace fb::xe

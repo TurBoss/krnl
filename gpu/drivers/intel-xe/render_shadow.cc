@@ -1,4 +1,4 @@
-// Intel Xe (DG1) surface shadows: Y-tiled depth / stencil buffers and Intel 2D mip layout copies of linear pipe textures
+// Intel Xe (DG1) surface shadows: Y-tiled colour, depth and stencil buffers, Intel 2D mip layout copies of linear textures
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -8,7 +8,9 @@
 //  - texture shadows are only read by the GPU: a write to the source marks them stale, and they are
 //    refreshed before the next draw samples them;
 //  - depth and stencil shadows are written by draws and clears: the linear texels are then stale and are
-//    written back before anything else reads or writes the source (CPU, software pipe, sampling, copies).
+//    written back before anything else reads or writes the source (CPU, software pipe, sampling, copies);
+//  - colour targets draw several times faster into Y tiles. A full clear starts a tiled shadow, so texels are never
+//    uploaded; blits, sampling and pixel reads use it directly. The first write back ends it until the next full clear.
 // UNVERIFIED: shadow level / slice render targets assume linear surfaces accept any 64-byte aligned base address.
 
 #include "render.h"
@@ -37,14 +39,22 @@ struct Aspect {
 bool aspect(P::PipeFmt f, ShadowKind kind, Aspect& o) {
     constexpr uint32_t kRgba8Uint = 203;
     o = Aspect{};
+    if (kind == ShadowKind::kColor) {
+        o.bytes = P::fmt_info(f).bytes, o.view = o.linear = fmt_uint_alias(o.bytes);
+        return o.view != kNoSurfaceFormat;
+    }
     if (kind == ShadowKind::kStencil) {
-        if (f != P::PipeFmt::kZ24UnormS8Uint) return false;
+        if (!P::fmt_has_stencil(f)) return false;
         o.bytes = 1, o.view = fmt_uint_alias(1), o.linear = kRgba8Uint, o.mask = 0x8, o.channel = 3;
+        if (f == P::PipeFmt::kZ32FloatS8X24Uint) o.linear = fmt_uint_alias(8), o.mask = 0x2, o.channel = 1;
         return true;
     }
     switch (f) {
     case P::PipeFmt::kZ16Unorm: o.hw = 5, o.bytes = 2, o.view = o.linear = fmt_uint_alias(2); return true; // D16_UNORM
     case P::PipeFmt::kZ32Float: o.hw = 1, o.bytes = 4, o.view = o.linear = fmt_uint_alias(4); return true; // D32_FLOAT
+    case P::PipeFmt::kZ32FloatS8X24Uint: // D32_FLOAT
+        o.hw = 1, o.bytes = 4, o.view = fmt_uint_alias(4), o.linear = fmt_uint_alias(8), o.mask = 0x1;
+        return true;
     case P::PipeFmt::kZ24UnormS8Uint: // D24_UNORM_X8_UINT
         o.hw = 3, o.bytes = 4, o.view = o.linear = kRgba8Uint, o.mask = 0x7;
         return true;
@@ -108,7 +118,7 @@ uint64_t image_offset(const P::Texture& t, const Layout& y, uint32_t l, uint32_t
 
 void shadow_free(Device& d, Shadow* s) {
     if (!s) return;
-    (void)engine_idle(*d.rcs);
+    (void)render_idle(d);
     if (s->mem) lmem_free(d, s->mem);
     gpu::destroy(s);
 }
@@ -134,19 +144,25 @@ HwSurf tiled_view(const Shadow& s, const Aspect& a) {
     return h;
 }
 
-// Y-tiled depth or stencil shadow -> its channels of the linear texels.
+// Y-tiled shadow -> its channels of the linear texels.
 bool resolve(Device& d, Shadow& s) {
     if (s.src_valid) return true;
     Aspect a;
     if (!aspect(s.fmt, s.kind, a)) return false;
-    CopyRect c;
-    c.dst = linear_view(d, s, a), c.src = tiled_view(s, a);
-    if (a.channel) c.src.swizzle[a.channel] = 4; // SCS_RED
-    c.w = s.width, c.h = s.height, c.mask = a.mask;
-    if (!rect_copies(d, &c, 1)) return false;
+    const bool color = s.kind == ShadowKind::kColor;
+    if (!color || !d.blt_tiled ||
+        !blt_copy(d, a.bytes, {pool_va(d, s.src.vram), s.src_pitch}, 0, 0, {s.mem.gtt, s.pitch, true}, 0, 0, s.width, s.height)) {
+        CopyRect c;
+        c.dst = linear_view(d, s, a), c.src = tiled_view(s, a);
+        if (a.channel) c.src.swizzle[a.channel] = 4; // SCS_RED
+        c.w = s.width, c.h = s.height, c.mask = a.mask;
+        if (!rect_copies(d, &c, 1)) return false;
+    }
     s.src_valid = true;
+    if (color) s.shadow_valid = false; // linear until the next full clear
     for (Shadow* t : d.r3d->shadows)
-        if (t->kind == ShadowKind::kTexture && overlaps(t->src, s.src)) t->shadow_valid = false;
+        if ((t->kind == ShadowKind::kTexture || t->kind == ShadowKind::kColor) && t->src_valid && overlaps(t->src, s.src))
+            t->shadow_valid = false;
     return true;
 }
 
@@ -226,11 +242,34 @@ void drop(Device& d, Shadow* s) {
         if (r.shadows[k] == s) return forget(d, k);
 }
 
-// Writes the depth and stencil shadows overlapping m back into linear memory.
-bool resolve_range(Device& d, const P::Mem& m) {
+// Writes the shadows overlapping m back into linear memory.
+bool resolve_range(Device& d, const P::Mem& m, const Shadow* except = nullptr) {
     for (Shadow* s : d.r3d->shadows)
-        if (!s->src_valid && overlaps(s->src, m) && !resolve(d, *s)) return false;
+        if (s != except && !s->src_valid && overlaps(s->src, m) && !resolve(d, *s)) return false;
     return true;
+}
+
+// The size of one Y tile is 128 bytes x 32 rows (isl_tiled_memcpy.c); the pitch is a multiple of 128.
+Shadow* create_tiled(Device& d, const P::Surface& z, ShadowKind kind, uint32_t bytes) {
+    const uint32_t pitch = align(z.width * bytes, 128), rows = align(z.height, 32);
+    Shadow* s = create(d, z.mem, uint64_t{pitch} * rows);
+    if (!s) return nullptr;
+    s->fmt = z.fmt, s->width = z.width, s->height = z.height, s->src_pitch = z.pitch;
+    s->pitch = pitch, s->kind = kind;
+    return s;
+}
+
+// Small targets gain nothing, and the display shows linear texels as they are drawn.
+bool worth_tiling(const Device& d, const P::Surface& s) {
+    constexpr uint64_t kMinTexels = 128 * 128;
+    return uint64_t{s.width} * s.height >= kMinTexels && s.width <= 16384 && s.height <= 16384 &&
+           !overlaps(s.mem, P::Mem{d.shown, d.base.fb_bytes});
+}
+
+// The colour shadow that holds the current texels of a surface at vram with this geometry
+Shadow* current_color(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes) {
+    Shadow* s = find(d, vram, ShadowKind::kColor);
+    return s && s->shadow_valid && s->src_pitch == pitch && P::fmt_info(s->fmt).bytes == bytes ? s : nullptr;
 }
 
 bool needs_shadow(const P::Texture& t) {
@@ -257,7 +296,7 @@ Mem driver_alloc(Device& d, uint64_t bytes) {
     }
 }
 
-bool has_stencil(const P::Surface& zs) { return zs.fmt == P::PipeFmt::kZ24UnormS8Uint; }
+bool has_stencil(const P::Surface& zs) { return P::fmt_has_stencil(zs.fmt); }
 
 bool depth_supported(Device& d, const P::Surface& zs) {
     Aspect a;
@@ -268,7 +307,7 @@ bool depth_supported(Device& d, const P::Surface& zs) {
 bool tex_supported(Device&, const P::Texture& t) {
     if (fmt_tex(t.fmt) == kNoSurfaceFormat || !t.width || !t.height || t.width > 16384 || t.height > 16384) return false;
     if (is_1d(t) && (P::fmt_info(t.fmt).compressed || t.height != 1)) return false;
-    if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && t.depth % 6) return false;
+    if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && P::view_layers(t) % 6) return false;
     return t.levels <= 15;
 }
 
@@ -283,12 +322,8 @@ bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, boo
         s = nullptr;
     }
     if (!s) {
-        // Y tiles are 128 bytes x 32 rows (isl_tiled_memcpy.c); the pitch is a multiple of 128
-        const uint32_t pitch = align(zs.width * a.bytes, 128), rows = align(zs.height, 32);
-        s = create(d, zs.mem, uint64_t{pitch} * rows);
+        s = create_tiled(d, zs, kind, a.bytes);
         if (!s) return false;
-        s->fmt = zs.fmt, s->width = zs.width, s->height = zs.height, s->src_pitch = zs.pitch;
-        s->pitch = pitch, s->kind = kind;
     }
     s->last_use = r.serial;
     if (discard) s->shadow_valid = true;
@@ -296,6 +331,47 @@ bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, boo
     if (write) s->src_valid = false;
     out = tiled_view(*s, a);
     out.format = a.hw, out.integer = false;
+    return true;
+}
+
+HwSurf rt_surf(const Device& d, const P::Surface& s) {
+    HwSurf h;
+    const P::FmtInfo& fi = P::fmt_info(s.fmt);
+    h.addr = pool_va(d, s.mem.vram), h.format = fmt_tex(s.fmt), h.width = s.width, h.height = s.height;
+    h.pitch = s.pitch, h.integer = fi.kind == P::kUint || fi.kind == P::kSint;
+    return h;
+}
+
+Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes) {
+    Shadow* s = d.blt_tiled && d.bcs->ok ? current_color(d, vram, pitch, bytes) : nullptr;
+    return s && !s->src_valid ? s : nullptr;
+}
+
+bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
+    out = rt_surf(d, s);
+    Shadow* t = current_color(d, s.mem.vram, s.pitch, P::fmt_info(s.fmt).bytes);
+    if (!t || s.width > t->width || s.height > t->height) return before_gpu_read(d, s.mem);
+    t->last_use = d.r3d->serial;
+    out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = true;
+    return true;
+}
+
+bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
+    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
+    Shadow* t = find(d, s.mem.vram, ShadowKind::kColor);
+    const bool fits = t && t->src_pitch == s.pitch && t->width == s.width && t->height == s.height &&
+                      P::fmt_info(t->fmt).bytes == bytes;
+    const bool tiled = worth_tiling(d, s) && fmt_uint_alias(bytes) != kNoSurfaceFormat && (discard || (fits && t->shadow_valid));
+    out = rt_surf(d, s);
+    if (!resolve_range(d, s.mem, tiled && fits ? t : nullptr)) return false;
+    if (!tiled) return true;
+    if (!fits) {
+        if (t) drop(d, t);
+        if (!(t = create_tiled(d, s, ShadowKind::kColor, bytes))) return true; // no memory: linear
+    }
+    t->last_use = d.r3d->serial;
+    t->shadow_valid = true, t->src_valid = false, t->small_reads = 0;
+    out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = true;
     return true;
 }
 
@@ -312,7 +388,7 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
         uint32_t c[4] = {};
         if (zs.fmt == P::PipeFmt::kZ16Unorm) {
             c[0] = gpu::sw::unorm(zc, 65535);
-        } else if (zs.fmt == P::PipeFmt::kZ32Float) {
+        } else if (zs.fmt != P::PipeFmt::kZ24UnormS8Uint) {
             __builtin_memcpy(&c[0], &zc, 4);
         } else {
             const uint32_t v = gpu::sw::unorm24(zc);
@@ -347,17 +423,25 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     case abi::PipeTexTarget::kCubeArray: out.type = kSurftypeCube; break;
     default: out.type = kSurftype2D; break;
     }
-    out.depth = t.target == abi::PipeTexTarget::k3D ? t.depth : layer_count(t);
-    if (!before_gpu_read(d, t.mem)) return false;
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
+    out.depth = P::view_layers(t) ? P::view_layers(t) : 1;
+    out.layer = is3d ? 0 : t.first_layer;
+    const uint32_t dim = is3d ? 3 : is_1d(t) ? 1 : 2; // views of one texture share its shadow
     if (!needs_shadow(t)) {
         out.addr = pool_va(d, t.mem.vram);
         out.pitch = (t.width + (fi.compressed ? 3 : 0)) / (fi.compressed ? 4 : 1) * fi.bytes;
+        if (t.pitch) out.pitch = t.pitch;
         out.levels = 1, out.min_lod = 0;
+        Shadow* c = fi.compressed || is_1d(t) ? nullptr : current_color(d, t.mem.vram, out.pitch, fi.bytes);
+        if (!c || t.width > c->width || t.height > c->height) return before_gpu_read(d, t.mem);
+        c->last_use = r.serial;
+        out.addr = c->mem.gtt, out.pitch = c->pitch, out.tiled_y = true;
         return true;
     }
+    if (!before_gpu_read(d, t.mem)) return false;
     Shadow* s = find(d, t.mem.vram, ShadowKind::kTexture);
-    if (s && (s->fmt != t.fmt || s->width != t.width || s->height != t.height || s->depth != t.depth ||
-              s->levels != t.levels || s->target != static_cast<uint32_t>(t.target) || s->serial != t.serial)) {
+    if (s && (!P::fmt_view_ok(s->fmt, t.fmt) || s->width != t.width || s->height != t.height || s->depth != t.depth ||
+              s->levels != t.levels || s->dim != dim || s->serial != t.serial)) {
         drop(d, s);
         s = nullptr;
     }
@@ -366,7 +450,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
         s = create(d, t.mem, y.bytes);
         if (!s) return false;
         s->fmt = t.fmt, s->width = t.width, s->height = t.height, s->depth = t.depth, s->levels = t.levels;
-        s->target = static_cast<uint32_t>(t.target), s->serial = t.serial, s->pitch = y.pitch;
+        s->dim = dim, s->serial = t.serial, s->pitch = y.pitch;
     }
     s->last_use = r.serial;
     if (!s->shadow_valid && !upload_tex(d, *s, t)) return false;
@@ -374,9 +458,16 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     return true;
 }
 
+// Shadows newer than their linear texels are the ones just written: every write resolves the others first.
 void shadows_gpu_wrote(Device& d, const P::Mem& m) {
     for (Shadow* s : d.r3d->shadows)
-        if (overlaps(s->src, m)) s->shadow_valid = false;
+        if (s->src_valid && overlaps(s->src, m)) s->shadow_valid = false;
+}
+
+void shadows_free(Device& d, const P::Mem& m) {
+    Render& r = *d.r3d;
+    for (size_t k = r.shadows.size(); k-- > 0;)
+        if (overlaps(r.shadows[k]->src, m)) forget(d, k);
 }
 
 bool before_gpu_read(Device& d, const P::Mem& m) { return resolve_range(d, m); }

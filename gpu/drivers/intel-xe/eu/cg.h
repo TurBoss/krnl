@@ -1,4 +1,4 @@
-// Intel Gen12 shader compiler: vendor-neutral shader IR to SIMD8 EU programs (VS and FS)
+// Intel Gen12 shader compiler: vendor-neutral shader IR to EU programs (SIMD8 VS, SIMD8 and SIMD16 FS)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -24,13 +24,17 @@ namespace fb::xe::eu {
 //    with no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
 inline constexpr uint16_t kDriverCb = 0xffff;
-inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 16, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
+inline constexpr uint32_t kSamplerStateBytes = 16;
+inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
 
 struct CgOptions {
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
+    bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
+    bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
+    uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
 };
 
 struct PushRef {
@@ -57,6 +61,8 @@ struct FsInput {
 struct Program {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
     gpu::Vec<uint32_t> code;      // native instructions, little-endian dwords
+    uint32_t simd16 = 0;          // FS: byte offset of the 16 pixel program in code, 0 without one
+    uint32_t grf_start16 = 0;     // and its dispatch GRF start register
     uint32_t grf_start = 0;       // dispatch GRF start register (data after g0 / g1 / barycentrics)
     uint32_t push_regs = 0;       // constant URB read length in GRFs
     gpu::Vec<PushRef> push;       // 2 * push_regs entries (padding repeats the last)
@@ -78,6 +84,7 @@ struct Program {
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
     uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
+    uint32_t spilled = 0;         // values living in scratch for lack of registers
 };
 
 // Compiles a module that passed gpu::shader::validate(); false with *err when the module is beyond what

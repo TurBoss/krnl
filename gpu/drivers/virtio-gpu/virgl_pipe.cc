@@ -62,8 +62,8 @@ uint32_t map_virgl_fmt(PipeFmt f) {
         case PipeFmt::kB8G8R8A8Unorm:      return 1u;
         case PipeFmt::kR8G8B8A8Unorm:      return 67u;
         case PipeFmt::kB5G6R5Unorm:        return 7u;
-        case PipeFmt::kB4G4R4A4Unorm:      return 5u;
-        case PipeFmt::kB5G5R5A1Unorm:      return 6u;
+        case PipeFmt::kB4G4R4A4Unorm:      return 6u;
+        case PipeFmt::kB5G5R5A1Unorm:      return 5u;
         case PipeFmt::kR8Unorm:            return 64u;
         case PipeFmt::kR8G8Unorm:          return 65u;
         case PipeFmt::kR16G16B16A16Float:  return 94u;
@@ -73,30 +73,30 @@ uint32_t map_virgl_fmt(PipeFmt f) {
         case PipeFmt::kR32G32B32Float:     return 30u;
         case PipeFmt::kR16Float:           return 91u;
         case PipeFmt::kR16G16Float:        return 92u;
-        case PipeFmt::kR10G10B10A2Unorm:   return 131u;
+        case PipeFmt::kR10G10B10A2Unorm:   return 8u;
         case PipeFmt::kZ16Unorm:           return 16u;
         case PipeFmt::kZ24UnormS8Uint:     return 20u; // VIRGL_FORMAT_S8_UINT_Z24_UNORM
         case PipeFmt::kZ32Float:           return 18u;
-        case PipeFmt::kR8G8B8A8Snorm:      return 74u;
-        case PipeFmt::kR8G8B8A8Uint:       return 181u;
-        case PipeFmt::kR8G8B8A8Sint:       return 185u;
-        case PipeFmt::kR16G16Unorm:        return 77u;
-        case PipeFmt::kR16G16Snorm:        return 81u;
-        case PipeFmt::kR16G16B16A16Unorm:  return 79u;
-        case PipeFmt::kR16G16B16A16Snorm:  return 83u;
-        case PipeFmt::kR16G16Sint:         return 193u;
-        case PipeFmt::kR16G16B16A16Sint:   return 195u;
-        case PipeFmt::kR32Uint:            return 214u;
-        case PipeFmt::kR32G32Uint:         return 215u;
-        case PipeFmt::kR32G32B32Uint:      return 216u;
-        case PipeFmt::kR32G32B32A32Uint:   return 217u;
-        case PipeFmt::kR32Sint:            return 218u;
-        case PipeFmt::kR32G32Sint:         return 219u;
-        case PipeFmt::kR32G32B32Sint:      return 220u;
-        case PipeFmt::kR32G32B32A32Sint:   return 221u;
-        case PipeFmt::kR8G8B8A8Uscaled:    return 47u;
-        case PipeFmt::kR16G16Sscaled:      return 53u;
-        case PipeFmt::kR16G16B16A16Sscaled:return 55u;
+        case PipeFmt::kR8G8B8A8Snorm:      return 77u;
+        case PipeFmt::kR8G8B8A8Uint:       return 180u;
+        case PipeFmt::kR8G8B8A8Sint:       return 184u;
+        case PipeFmt::kR16G16Unorm:        return 49u;
+        case PipeFmt::kR16G16Snorm:        return 57u;
+        case PipeFmt::kR16G16B16A16Unorm:  return 51u;
+        case PipeFmt::kR16G16B16A16Snorm:  return 59u;
+        case PipeFmt::kR16G16Sint:         return 190u;
+        case PipeFmt::kR16G16B16A16Sint:   return 192u;
+        case PipeFmt::kR32Uint:            return 193u;
+        case PipeFmt::kR32G32Uint:         return 194u;
+        case PipeFmt::kR32G32B32Uint:      return 195u;
+        case PipeFmt::kR32G32B32A32Uint:   return 196u;
+        case PipeFmt::kR32Sint:            return 197u;
+        case PipeFmt::kR32G32Sint:         return 198u;
+        case PipeFmt::kR32G32B32Sint:      return 199u;
+        case PipeFmt::kR32G32B32A32Sint:   return 200u;
+        case PipeFmt::kR8G8B8A8Uscaled:    return 72u;
+        case PipeFmt::kR16G16Sscaled:      return 61u;
+        case PipeFmt::kR16G16B16A16Sscaled:return 63u;
         default:                           return 0u;
     }
 }
@@ -360,23 +360,23 @@ void invalidate_tex_range(uint64_t dst, uint64_t bytes) {
 void emit_pipe_fb(FbDev* dev, const State& st, uint32_t& out_w, uint32_t& out_h) {
     uint32_t csurfs[kMaxTargets]{};
     uint32_t ncb = 0u;
-    out_w = dev->width;
-    out_h = dev->height;
+    out_w = out_h = 0u;
+    auto clip = [&](const Surface& s) { // the render area is what all targets have
+        out_w = out_w && out_w < s.width ? out_w : s.width;
+        out_h = out_h && out_h < s.height ? out_h : s.height;
+    };
     for (uint32_t i = 0u; i < st.ncolor && i < kMaxTargets; ++i) {
         csurfs[i] = resolve_surface(dev, st.color[i], false);
         if (csurfs[i] != 0u) {
-            out_w = st.color[i].width;
-            out_h = st.color[i].height;
+            clip(st.color[i]);
             ncb = i + 1u;
             if (csurfs[i] == kSurfFront) mark_front_back_dirty(dev, 0u);
             else if (csurfs[i] == kSurfBack) mark_front_back_dirty(dev, 1u);
         }
     }
     const uint32_t zsurf = st.zs.valid() ? resolve_surface(dev, st.zs, true) : 0u;
-    if (ncb == 0u && zsurf != 0u) {
-        out_w = st.zs.width;
-        out_h = st.zs.height;
-    }
+    if (zsurf != 0u) clip(st.zs);
+    if (!out_w || !out_h) out_w = dev->width, out_h = dev->height;
     cb_reserve(dev, 3u + ncb);
     cb_push(dev, cmd0(kCcmdSetFramebufferState, 0u, 2u + ncb));
     cb_push(dev, ncb);
@@ -936,6 +936,11 @@ bool vgpu_pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
     return true;
 }
 
+void vgpu_pipe_cpu_wrote(FbDev* self, uint64_t off, uint64_t bytes) {
+    drop_legacy_texture(self, static_cast<uint32_t>(off));
+    invalidate_tex_range(off, bytes);
+}
+
 bool vgpu_pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     if (!self->pixels || dst + bytes > self->vram_bytes || src + bytes > self->vram_bytes) return false;
     if (self->hw_wait_idle) self->hw_wait_idle(self);
@@ -1048,6 +1053,9 @@ void attach_pipe_hooks(FbDev* dev) {
     dev->pipe_write          = vgpu_pipe_write;
     dev->pipe_copy           = vgpu_pipe_copy;
     dev->pipe_blit           = vgpu_pipe_blit;
+    dev->pipe_2d_pitch       = 4u;
+    dev->pipe_2d_host        = true;
+    dev->pipe_cpu_wrote      = vgpu_pipe_cpu_wrote;
 }
 
 } // namespace fb::virgl

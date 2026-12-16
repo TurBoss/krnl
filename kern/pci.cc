@@ -97,6 +97,23 @@ uint16_t find_ext_cap(const hal::HalOps& hal, Bdf f, uint16_t id, uint16_t start
     return 0;
 }
 
+bool port_link(const hal::HalOps& hal, Bdf f, uint16_t pcie_cap, Link& l) {
+    if (!pcie_cap || !hal.pci_read32) return false;
+    constexpr uint32_t kTypeRoot = 4, kTypeDown = 6, kDllActive = 1u << 29, kTraining = 1u << 27;
+    const uint32_t type = rd(hal, f, pcie_cap) >> 20 & 0xFu;
+    if (type != kTypeRoot && type != kTypeDown) return false;
+    const uint32_t cap = rd(hal, f, static_cast<uint16_t>(pcie_cap + 0x0Cu)), st = rd(hal, f, static_cast<uint16_t>(pcie_cap + 0x10u));
+    l.max_speed = cap & 0xFu, l.max_width = cap >> 4 & 0x3Fu;
+    l.speed = st >> 16 & 0xFu, l.width = st >> 20 & 0x3Fu;
+    const bool reports_active = cap & 1u << 20;
+    return l.width && !(st & kTraining) && (!reports_active || (st & kDllActive));
+}
+
+const char* link_speed_name(uint8_t code) {
+    static const char* const kNames[] = {"?", "2.5", "5", "8", "16", "32", "64"};
+    return kNames[code < sizeof(kNames) / sizeof(kNames[0]) ? code : 0];
+}
+
 Range bridge_mem_window(const hal::HalOps& hal, Bdf f) {
     const uint32_t v = rd(hal, f, abi::kPciRegBridgeMem);
     return Range{static_cast<uint64_t>(v & 0xFFF0u) << 16, (static_cast<uint64_t>(v & 0xFFF00000u)) | 0xFFFFFu};

@@ -4,6 +4,7 @@
 
 #include "vk/vk_cmd.h"
 #include "abi/endian.h"
+#include "core/util/sw_fmt.h"
 
 using abi::GpuCmdOp;
 using namespace vki;
@@ -241,6 +242,12 @@ struct SetBind {
     uint32_t dyn = 0, ndyn = 0; // range in Exec::dyn
 };
 
+// View format for the pipe, kNone where the view has the image's own; swapchain surfaces are B8G8R8A8 unorm
+uint32_t view_fmt(const ImageView& v) {
+    return (v.format == v.image->format && !v.image->swapchain) || !(v.range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+               ? 0u : static_cast<uint32_t>(format_info(v.format).pipe);
+}
+
 struct Exec {
     VkDevice_T& d;
     explicit Exec(VkDevice_T& dev) : d(dev) {}
@@ -269,7 +276,7 @@ struct Exec {
     // --- render targets and clears ---
     void targets(uint32_t ncolor, const ImageView* const* color, const ImageView* zs, uint32_t layer_add = 0) {
         Vec<uint32_t> t;
-        t.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(5 + 3 * ncolor)));
+        t.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(5 + 4 * ncolor)));
         t.push(ncolor);
         t.push(zs ? zs->image->gem : abi::kPipeNone);
         t.push(zs ? zs->range.baseMipLevel : 0);
@@ -279,12 +286,15 @@ struct Exec {
             t.push(color[i]->range.baseMipLevel);
             t.push(color[i]->range.baseArrayLayer + layer_add);
         }
+        for (uint32_t i = 0; i < ncolor; ++i) t.push(view_fmt(*color[i]));
         cs_words(d, t.data(), t.size());
     }
 
-    void raw_targets(uint32_t color_gem, uint32_t zs_gem, uint32_t level, uint32_t layer) {
+    // view: format the colour image is accessed in, kNone for its own
+    void raw_targets(uint32_t color_gem, uint32_t zs_gem, uint32_t level, uint32_t layer, abi::PipeFmt view = abi::PipeFmt::kNone) {
         if (color_gem) {
-            const uint32_t t[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, 8), 1, abi::kPipeNone, 0, 0, color_gem, level, layer};
+            const uint32_t t[9] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, 9), 1, abi::kPipeNone, 0, 0, color_gem, level, layer,
+                                   static_cast<uint32_t>(view)};
             emit(t);
         } else {
             const uint32_t t[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, 5), 0, zs_gem, level, layer};
@@ -373,13 +383,13 @@ struct Exec {
 
     void blit_views(const ImageView* s, const ImageView* t) {
         const uint32_t x1 = area.offset.x + area.extent.width, y1 = area.offset.y + area.extent.height;
-        const uint32_t b[21] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, 21), t->image->gem, t->range.baseMipLevel,
+        const uint32_t b[23] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, 23), t->image->gem, t->range.baseMipLevel,
                                 t->range.baseArrayLayer, s->image->gem, s->range.baseMipLevel, s->range.baseArrayLayer,
                                 static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y), x1, y1,
                                 static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y), x1, y1,
                                 static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
                                 area.extent.width, area.extent.height, abi::kPipeBlitColor,
-                                static_cast<uint32_t>(abi::PipeFilter::kNearest)};
+                                static_cast<uint32_t>(abi::PipeFilter::kNearest), view_fmt(*t), view_fmt(*s)};
         emit(b);
     }
 
@@ -428,7 +438,7 @@ struct Exec {
     }
 
     // Linear colour images live in buffer memory: each slice is cleared as a texture and copied into its rows.
-    void clear_linear(Image& img, const VkClearValue& v, const VkImageSubresourceRange* r, uint32_t n) {
+    void clear_linear(Image& img, const VkClearValue& v, abi::PipeFmt view, const VkImageSubresourceRange* r, uint32_t n) {
         const FormatInfo& fi = format_info(img.format);
         if (!img.mem || !mem_gem(d, *img.mem) || fi.block != 1 || !(fi.aspects & kAspColor)) return;
         const bool is3d = img.type == VK_IMAGE_TYPE_3D;
@@ -441,7 +451,7 @@ struct Exec {
                                           : r[i].layerCount == VK_REMAINING_ARRAY_LAYERS ? img.layers - first : r[i].layerCount;
                 const uint32_t tex = temp_texture(fi.pipe, w, h);
                 if (!tex) return;
-                raw_targets(tex, 0, 0, 0);
+                raw_targets(tex, 0, 0, 0, view);
                 scissor_rect(0, 0, w, h);
                 clear(abi::kPipeClearColor, v);
                 VkDeviceSize rp, lp;
@@ -461,8 +471,13 @@ struct Exec {
     void clear_image(const CClearImage& c, bool color) {
         const auto* r = static_cast<const VkImageSubresourceRange*>(trailing(&c, sizeof(c)));
         Image& img = *c.img;
+        // Formats without render support clear as packed integer texels
+        VkClearValue value = c.value;
+        abi::PipeFmt view = abi::PipeFmt::kNone;
+        if (color && format_info(img.format).pipe == abi::PipeFmt::kR9G9B9E5Float)
+            view = abi::PipeFmt::kR32Uint, value.color.uint32[0] = gpu::sw::pack_rgb9e5(c.value.color.float32);
         if (!img.gem) {
-            if (color && img.tiling == VK_IMAGE_TILING_LINEAR) clear_linear(img, c.value, r, c.n);
+            if (color && img.tiling == VK_IMAGE_TILING_LINEAR) clear_linear(img, value, view, r, c.n);
             return;
         }
         for (uint32_t i = 0; i < c.n; ++i) {
@@ -479,9 +494,9 @@ struct Exec {
                     if (r[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) mask |= abi::kPipeClearStencil;
                 }
                 for (uint32_t l = first; l < first + n; ++l) {
-                    raw_targets(color ? img.gem : 0, img.gem, lv, l);
+                    raw_targets(color ? img.gem : 0, img.gem, lv, l, view);
                     scissor_rect(0, 0, mip(img.extent.width, lv), mip(img.extent.height, lv));
-                    if (color) clear(mask, c.value);
+                    if (color) clear(mask, value);
                     else clear_ds_values(mask, c.value);
                 }
             }
@@ -664,7 +679,7 @@ struct Exec {
             else if (t.sampler_set != gpu::shader::kNoBinding)
                 if (const Descriptor* sd = find_desc(t.sampler_set, t.sampler_binding, t.sampler_index, nullptr, nullptr)) s = sd->sampler;
             uint32_t h = abi::kPipeNone, target = static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz = 0, base = 0, maxl = 0;
-            uint32_t first = 0, layers = 0;
+            uint32_t first = 0, layers = 0, fmt = 0;
             swz = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | uint32_t{abi::kPipeSwzA} << 24;
             const bool in_place = t.kind == gpu::shader::TexKind::kTexelBuffer && d.phys->inst->conn.pipe.max_texel_buffer;
             if (in_place) {
@@ -679,7 +694,7 @@ struct Exec {
                 if (!h) h = abi::kPipeNone;
             } else if (v && v->image->gem && !v->image->swapchain) {
                 const abi::PipeTexTarget vt = view_target(v->type);
-                h = v->image->gem, target = static_cast<uint32_t>(vt);
+                h = v->image->gem, target = static_cast<uint32_t>(vt), fmt = view_fmt(*v);
                 swz = v->swz[0] | v->swz[1] << 8 | v->swz[2] << 16 | uint32_t{v->swz[3]} << 24;
                 base = v->range.baseMipLevel, maxl = base + v->range.levelCount - 1u;
                 if (vt != abi::PipeTexTarget::k3D) first = v->range.baseArrayLayer, layers = v->range.layerCount;
@@ -694,8 +709,8 @@ struct Exec {
                 }
             }
             if (!in_place) {
-                const uint32_t tw[10] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 10), stage, t.unit, h, target, swz, base, maxl,
-                                         first, layers};
+                const uint32_t tw[11] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 11), stage, t.unit, h, target, swz, base, maxl,
+                                         first, layers, fmt};
                 emit(tw);
             }
             VkSamplerCreateInfo sc{};

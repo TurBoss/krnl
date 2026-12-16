@@ -72,12 +72,14 @@ bool end_hook(FbDev* self, P::Query* q) {
     if (h->counted) (void)h->pend.push(h->open); // reserved at begin
     else (void)r.qfree.push(h->open);
     h->active = false, r.query = nullptr;
+    if (dev(self).rcs) h->end_seqno = request_seqno(*dev(self).rcs);
     return true;
 }
 
 bool result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     Device& d = dev(self);
     XeQuery* h = xq(q);
+    if (!seqno_passed(*d.rcs, h->end_seqno) && (!wait || !engine_wait(*d.rcs, h->end_seqno))) return false;
     for (size_t i = 0; i < h->pend.size();) {
         const QuerySlot s = h->pend[i];
         if (!seqno_passed(*d.rcs, s.seqno) && (!wait || !engine_wait(*d.rcs, s.seqno))) {

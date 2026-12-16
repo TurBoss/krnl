@@ -7,6 +7,8 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
+#include "../../common/report.h"
+#include "../../common/x86_stopwatch.h"
 #include "../../common/percpu.h"
 #include "../../common/rtc.h"
 #include "../../common/x86_lapic.h"
@@ -479,7 +481,26 @@ bool g_nxe_enabled = false;
 bool g_pat_wc = false;
 bool g_pcid_enabled = false;
 uint64_t g_bsp_cr4 = 0;
-hal::PhysAddr g_kernel_identity_limit = 0x100000000ULL; // 4 GiB default, 64 GiB if 1 GiB pages supported
+hal::PhysAddr g_kernel_identity_limit = 0x100000000ULL; // end of the identity map
+uint64_t* g_ap_pml4 = g_kern_pml4; // a starting CPU can only load a table below 4 GiB
+
+extern "C" const uint8_t __ImageBase[];
+
+// End of the RAM, the kernel image and the boot stack, at most 64 GiB.
+uint64_t boot_memory_end() {
+    uint64_t end = reinterpret_cast<uint64_t>(__builtin_frame_address(0)) + 4096u;
+    for (uint32_t i = 0; i < g_mem_region_count; ++i) {
+        const uint64_t e = g_mem_regions[i].base + g_mem_regions[i].size;
+        if (e > end) end = e;
+    }
+    const uint64_t image = reinterpret_cast<uint64_t>(&__ImageBase[0]);
+    if (image >= 0x100000000ULL) { // loaded by UEFI, with its PE header
+        const auto u32_at = [](uint64_t a) { return *reinterpret_cast<const uint32_t*>(a); };
+        const uint64_t e = image + u32_at(image + u32_at(image + 0x3Cu) + 0x50u);
+        if (e > end) end = e;
+    }
+    return end < 0x1000000000ULL ? end : 0x1000000000ULL;
+}
 
 void init_paging() {
     constexpr uint64_t kPresent = 1ULL << 0;
@@ -519,6 +540,13 @@ void init_paging() {
             g_kern_pdpt[g] = (g << 30) | kPresent | kRw | kPs2M | kGlobal;
         }
         g_kernel_identity_limit = 0x1000000000ULL; // 64 GiB
+    } else if (const uint64_t gib = (boot_memory_end() + 0x3FFFFFFFULL) >> 30; gib > 4) {
+        auto* pd = static_cast<uint64_t*>(hal::boot_alloc(g_mem_regions, g_mem_region_count, (gib - 4u) * 4096u, 0x100000000ULL));
+        for (uint64_t g = 4; pd && g < gib; ++g, pd += 512) {
+            g_kern_pdpt[g] = reinterpret_cast<uint64_t>(pd) | kPresent | kRw;
+            for (uint64_t i = 0; i < 512; ++i) pd[i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M | kGlobal;
+            g_kernel_identity_limit = (g + 1u) << 30;
+        }
     }
     // Mark Local APIC (0xFEE00000), IOAPIC (0xFEC00000), HPET, and PCIe ECAM (<4 GiB) uncacheable (PCD).
     g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
@@ -945,6 +973,10 @@ void init_cpu_records() {
             if (id != boot_id) ids[n++] = id;
         }
     }
+    if (reinterpret_cast<uint64_t>(g_kern_pml4) >= 0x100000000ULL) {
+        g_ap_pml4 = static_cast<uint64_t*>(hal::boot_alloc(g_mem_regions, g_mem_region_count, sizeof(g_kern_pml4), 0x100000000ULL));
+        for (size_t i = 0; g_ap_pml4 && i < 512; ++i) g_ap_pml4[i] = g_kern_pml4[i];
+    }
     (void)g_cpu.grow(n, g_mem_regions, g_mem_region_count, g_kernel_identity_limit,
                      [&](uint32_t c, Cpu& rec) { init_cpu_record(rec, c, ids[c]); });
 }
@@ -1230,8 +1262,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* cpu);
 
 void delay_us(uint32_t us) {
-    // Use I/O port 0x80 (~1us per write on PC/QEMU) for short INIT/SIPI delays.
-    for (uint32_t i = 0; i < us; ++i) io_wait();
+    hal::x86::Stopwatch watch(g_hpet);
+    while (watch.us() < us) asm volatile("pause");
 }
 
 // Resets all secondary CPUs into wait-for-SIPI at once, so the 10 ms INIT delay is spent only once.
@@ -1246,10 +1278,10 @@ void init_secondary_cpus() {
     delay_us(10000);
 }
 
-bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
-    if (target_cpu == 0 || !g_cpu.has(target_cpu) || !g_lapic.active() || !entry) return false;
-    const uint64_t cr3 = reinterpret_cast<uint64_t>(&g_kern_pml4[0]);
-    if (cr3 >= 0x100000000ULL) return false;
+const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
+    if (target_cpu == 0 || !g_cpu.has(target_cpu) || !entry) return "unknown CPU";
+    if (!g_lapic.active()) return "no local APIC";
+    if (!g_ap_pml4) return "no page table memory below 4 GiB";
     Cpu& c = g_cpu[target_cpu];
 
     // Copy 16->32->64-bit AP trampoline to physical 0x8000 (SIPI vector 0x08).
@@ -1259,7 +1291,7 @@ bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     for (size_t i = 0; i < tlen; ++i) dst[i] = hal_ap_trampoline_start[i];
 
     // Populate mailbox at 0x8F00..0x8F5F.
-    *reinterpret_cast<volatile uint64_t*>(0x8F00) = cr3;
+    *reinterpret_cast<volatile uint64_t*>(0x8F00) = reinterpret_cast<uint64_t>(g_ap_pml4);
     *reinterpret_cast<volatile uint64_t*>(0x8F08) = c.kstack_top;
     *reinterpret_cast<volatile uint64_t*>(0x8F10) = reinterpret_cast<uint64_t>(&hal_secondary_main);
     *reinterpret_cast<volatile uint64_t*>(0x8F18) = reinterpret_cast<uint64_t>(entry);
@@ -1282,19 +1314,39 @@ bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     init_secondary_cpus();
     for (uint32_t attempt = 0; attempt < 2; ++attempt) {
         g_lapic.startup(c.hw_id, 0x08);
-        for (uint32_t us = 0; us < (attempt ? 1000000u : 1000u); us += 10) {
-            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return true;
-            delay_us(10);
+        hal::x86::Stopwatch watch(g_hpet);
+        while (watch.us() < (attempt ? 1000000u : 1000u)) {
+            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return nullptr;
+            asm volatile("pause");
         }
     }
     // Back to wait-for-SIPI, so a late start cannot read the next CPU's mailbox.
     g_lapic.init_assert(c.hw_id);
     g_lapic.init_deassert(c.hw_id);
-    return false;
+    return "no answer to the startup IPI";
 }
 
 void ipi_send(hal::CpuId target_cpu) {
     if (g_cpu.has(target_cpu)) g_lapic.ipi(g_cpu[target_cpu].hw_id, 0xF0);
+}
+
+bool g_rdmsr_fixup_ok = false;
+
+void boot_report(void (*put)(const char* s, size_t len)) {
+    hal::Report r{put};
+    if (g_acpi_lapic_addr != 0) {
+        r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi_lapic_addr).s(" ioapic=").x(g_ioapic_base);
+        r.s(" iso0=").u(g_irq_to_gsi[0]);
+        if (g_pcie_ecam_base != 0) {
+            r.s(" ecam=").x(g_pcie_ecam_base).s(" buses=").u(g_pcie_ecam_start_bus).s("..").u(g_pcie_ecam_end_bus);
+        }
+        if (g_hpet.active) r.s(" hpet_hz=").u(static_cast<uint32_t>(g_hpet.freq_hz));
+        r.s(g_lapic.x2apic() ? " x2apic=on" : " x2apic=off");
+        if (g_unreachable_cpus != 0) r.s(" unreachable_cpus=").u(g_unreachable_cpus);
+        r.s("\n");
+    }
+    r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
+    r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
 
 [[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
@@ -1747,6 +1799,7 @@ void early_fb_putc(char c) {
 } // namespace
 
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* cpu) {
+    asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     load_gdt_and_tss(*cpu);
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
     uint64_t cr0 = 0, cr4 = 0;
@@ -1897,52 +1950,10 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     init_cpu_records();
     init_ioapic();
 
-    if (g_acpi_lapic_addr != 0) {
-        auto put_s = [](const char* s) { while (*s) console_putc(*s++); };
-        auto put_u = [&](uint64_t v) {
-            char b[21]; int n = 0;
-            if (v == 0) { console_putc('0'); return; }
-            while (v > 0) { b[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
-            while (n > 0) console_putc(b[--n]);
-        };
-        auto put_x = [&](uint64_t v) {
-            put_s("0x");
-            char b[16]; int n = 0;
-            if (v == 0) { console_putc('0'); return; }
-            while (v > 0) {
-                uint8_t d = static_cast<uint8_t>(v & 0xFu);
-                b[n++] = (d < 10) ? static_cast<char>('0' + d) : static_cast<char>('a' + d - 10);
-                v >>= 4;
-            }
-            while (n > 0) console_putc(b[--n]);
-        };
-        put_s("[acpi] madt cpus="); put_u(g_cpu.count());
-        put_s(" lapic="); put_x(g_acpi_lapic_addr);
-        put_s(" ioapic="); put_x(g_ioapic_base);
-        put_s(" iso0="); put_u(g_irq_to_gsi[0]);
-        if (g_pcie_ecam_base != 0) {
-            put_s(" ecam="); put_x(g_pcie_ecam_base);
-            put_s(" buses="); put_u(g_pcie_ecam_start_bus); put_s(".."); put_u(g_pcie_ecam_end_bus);
-        }
-        if (g_hpet.active) {
-            put_s(" hpet_hz="); put_u(g_hpet.freq_hz);
-        }
-        put_s(g_lapic.x2apic() ? " x2apic=on" : " x2apic=off");
-        if (g_unreachable_cpus != 0) {
-            put_s(" unreachable_cpus="); put_u(g_unreachable_cpus);
-        }
-        put_s("\n");
-    }
-
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     hal::x86::sideband_init(pci_read32, pci_write32);
-    {
-        static constexpr char kOk[] = "[hal] rdmsr #GP fixup self-test OK\n";
-        static constexpr char kFail[] = "[hal] rdmsr #GP fixup self-test FAILED\n";
-        const bool ok = hal::x86::rdmsr_fault_selftest();
-        console_write(ok ? kOk : kFail, ok ? sizeof(kOk) - 1 : sizeof(kFail) - 1);
-    }
+    g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -1984,6 +1995,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .pci_route_irq = pci_route_irq,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = hal::x86::cpu_topology_op,
+        .boot_report = boot_report,
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
         .sideband_read = hal::x86::sideband_read_op,
         .pci_host_info = hal::x86::pci_host_info_op,

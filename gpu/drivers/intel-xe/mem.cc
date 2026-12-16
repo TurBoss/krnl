@@ -19,6 +19,12 @@ void write_ptes(Device& d, uint64_t gtt, uint64_t lmem, uint64_t size) {
         d.mmio.wr64(static_cast<uint32_t>(kGsmOffset + ((gtt + off) >> 12) * 8), ggtt_pte(lmem + off));
 }
 
+// Large allocations start on a large page, so that the PPGTT can map them with few entries.
+uint64_t map_align(uint64_t size, uint64_t align) {
+    const uint64_t least = size >= kBigPage ? kBigPage : kPage;
+    return align < least ? least : align;
+}
+
 } // namespace
 
 // LMEM is [0, GSMBASE) with the stolen DSM at its top; [0, 1 MiB) is legacy low memory
@@ -58,7 +64,7 @@ bool ggtt_init(Device& d, uint64_t gsm_bytes) {
 Mem lmem_alloc(Device& d, uint64_t size, uint64_t align, bool cpu_visible) {
     Mem m;
     size = (size + kPage - 1) & ~(kPage - 1);
-    if (align < kPage) align = kPage;
+    align = map_align(size, align);
     uint64_t at = cpu_visible ? 0 : d.gpu_heap.alloc(size, align);
     if (!at) at = d.cpu_heap.alloc(size, align); // GPU-only requests fall back to the CPU-visible window
     if (!at) return m;
@@ -87,7 +93,7 @@ void lmem_free(Device& d, Mem& m) {
 
 bool ggtt_map(Device& d, Mem& m, uint64_t align) {
     if (!m || m.gtt) return static_cast<bool>(m);
-    const uint64_t at = d.ggtt_heap.alloc(m.size, align < kPage ? kPage : align);
+    const uint64_t at = d.ggtt_heap.alloc(m.size, map_align(m.size, align));
     if (!at) return false;
     m.gtt = at;
     write_ptes(d, m.gtt, m.lmem, m.size);

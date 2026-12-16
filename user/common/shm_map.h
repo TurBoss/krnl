@@ -97,6 +97,7 @@ public:
         uintptr_t va;
         uint32_t bytes; // requested mapping length, 0 = whole object
         uint32_t owner; // caller-defined tag, e.g. the client pid
+        uint64_t size;  // mapped length, at most the object's
     };
 
     size_t size() const { return m_.size(); }
@@ -115,9 +116,10 @@ public:
             if (e->bytes == 0 || (len != 0 && len <= e->bytes)) return reinterpret_cast<char*>(e->va);
             if (!unmap(ring, id)) return nullptr;
         }
-        const uintptr_t va = shm_map(ring, id, len, flags);
+        uint64_t size = 0;
+        const uintptr_t va = shm_map(ring, id, len, flags, &size);
         if (va == 0) return nullptr;
-        if (!m_.insert(ring, id, Mapping{va, len, 0})) {
+        if (!m_.insert(ring, id, Mapping{va, len, 0, size})) {
             shm_unmap(ring, id);
             return nullptr;
         }
