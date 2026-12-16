@@ -1410,6 +1410,16 @@ bool Cg::emit_txd(const S::Inst& ins) {
 
 bool Cg::emit_inst(const S::Inst& ins) {
     begin_inst();
+    // texel offsets only on the ops and axes taking them: none for cubes, TXP, gathers and LOD queries
+    if (S::has_tex_offset(ins)) {
+        const S::Op o = ins.op;
+        const bool op_ok =
+            o == S::Op::kTex || o == S::Op::kTxb || o == S::Op::kTxl || o == S::Op::kTxd || o == S::Op::kTxf;
+        for (uint8_t k = 0; k < 3; ++k)
+            if (ins.offset[k] && (!op_ok || k >= S::offset_axes(ins.target) || ins.offset[k] < S::kMinTexelOffset ||
+                                  ins.offset[k] > S::kMaxTexelOffset))
+                return false;
+    }
     switch (ins.op) {
         case S::Op::kNop:
             return true;
