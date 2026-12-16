@@ -1037,12 +1037,13 @@ constexpr uint32_t kQueryStamp   = static_cast<uint32_t>(abi::PipeQueryType::kTi
 constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
 // Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
 inline uint32_t query_target(GLenum target) {
-    if (target == GL_SAMPLES_PASSED) return kQuerySamples;
+    if (target == GL_SAMPLES_PASSED || (target == GL_ANY_SAMPLES_PASSED && query_counter_bits())) return kQuerySamples;
     return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : kNoQueryTarget;
 }
 // GL_QUERY_COUNTER_BITS of a target; primitives are counted by libGL
 inline uint32_t query_bits(GLenum target) {
     const uint32_t t = query_target(target);
+    if (target == GL_ANY_SAMPLES_PASSED) return 1u;
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
 // Result of an ended server query; kPending only without wait

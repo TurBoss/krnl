@@ -1167,6 +1167,7 @@ Val Lower::intrin(const Node& n) {
     case In::kClamp:
         return alu(pick(Op::kMin, Op::kIMin, Op::kUMin), rt, alu(pick(Op::kMax, Op::kIMax, Op::kUMax), rt, a[0], a[1]), a[2]);
     case In::kMixSel: return sel(a[2], a[1], a[0]);
+    case In::kBitcast: return with_type(a[0].neg || a[0].abs ? alu(Op::kMov, a[0].t, a[0]) : a[0], rt);
     case In::kTrunc: return f1(Op::kTrunc, a[0]);
     case In::kRound: return f1(Op::kRound, a[0]);
     case In::kIsnan: return alu(Op::kSne, rt, a[0], a[0]);

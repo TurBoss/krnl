@@ -22,7 +22,7 @@ enum P : uint8_t {
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
                   fLod = 128; // GL_ARB_shader_texture_lod
-constexpr uint16_t fGeom = 256;
+constexpr uint16_t fGeom = 256, fBits = 512; // GL_ARB_shader_bit_encoding
 
 struct Fn {
     const char* name;
@@ -94,6 +94,10 @@ constexpr Fn kFns[] = {
     {"roundEven", In::kRound, pG, 1, {pG}, f130},
     {"isnan", In::kIsnan, pGB, 1, {pG}, f130},
     {"isinf", In::kIsinf, pGB, 1, {pG}, f130},
+    {"floatBitsToInt", In::kBitcast, pGI, 1, {pG}, fDesk | fBits},
+    {"floatBitsToUint", In::kBitcast, pGU, 1, {pG}, fDesk | fBits},
+    {"intBitsToFloat", In::kBitcast, pG, 1, {pGI}, fDesk | fBits},
+    {"uintBitsToFloat", In::kBitcast, pG, 1, {pGU}, fDesk | fBits},
     {"modf", In::kModf, pG, 2, {pG, pGO}, f130},
     {"step", In::kStep, pG, 2, {pG, pG}, 0},
     {"step", In::kStep, pG, 2, {pF, pG}, 0},
@@ -269,6 +273,7 @@ const char* unavailable(const Shader& sh, uint16_t flags, const uint32_t* exts) 
     if ((flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
     if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
     if ((flags & fLod) && !exts[kExtTexLod]) return "requires '#extension GL_ARB_shader_texture_lod'";
+    if ((flags & fBits) && !exts[kExtBitEnc]) return "requires '#extension GL_ARB_shader_bit_encoding'";
     if ((flags & fVert) && sh.stage != Stage::kVertex && !v13 && !exts[kExtTexLod]) return "is only available in vertex shaders";
     if ((flags & fDeriv) && sh.es && !exts[kExtDerivatives]) return "requires GL_OES_standard_derivatives";
     return nullptr;

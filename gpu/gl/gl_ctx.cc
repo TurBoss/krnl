@@ -3254,7 +3254,9 @@ void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
     if (!cur && !stamp) return set_err(GL_INVALID_ENUM);
     if (pname != GL_QUERY_COUNTER_BITS && pname != GL_CURRENT_QUERY) return set_err(GL_INVALID_ENUM);
     if (stamp) return params ? (void)(*params = pname == GL_CURRENT_QUERY ? 0 : 64) : void();
-    if (params) *params = static_cast<GLint>(pname == GL_CURRENT_QUERY ? *cur : query_bits(target));
+    const GlQuery* q = cur ? find_query(ctx(), *cur) : nullptr;
+    const uint32_t active = q && q->target == target ? *cur : 0u;
+    if (params) *params = static_cast<GLint>(pname == GL_CURRENT_QUERY ? active : query_bits(target));
 }
 
 // Raster position (GL 2.1 section 2.13): the point through the vertex stage drawing would use; the
@@ -5996,7 +5998,7 @@ void glEndQuery(GLenum target) {
     const uint32_t* cur = query_slot(target);
     if (!cur) return set_err(GL_INVALID_ENUM);
     GlQuery* q = find_query(g, *cur);
-    if (!q) return set_err(GL_INVALID_OPERATION);
+    if (!q || q->target != target) return set_err(GL_INVALID_OPERATION); // both occlusion targets share a slot
     end_query(*q);
 }
 
@@ -6015,7 +6017,8 @@ bool query_value(GLuint id, GLenum pname, uint64_t& v) {
         if (p == QueryPoll::kReady) q->result = r + (q->gpu_part ? q->result : 0u);
         q->pending = p == QueryPoll::kPending;
     }
-    v = pname == GL_QUERY_RESULT ? q->result : (q->pending ? GL_FALSE : GL_TRUE);
+    const uint64_t n = q->target == GL_ANY_SAMPLES_PASSED ? q->result != 0u : q->result;
+    v = pname == GL_QUERY_RESULT ? n : (q->pending ? GL_FALSE : GL_TRUE);
     return true;
 }
 
@@ -6031,7 +6034,7 @@ void glBeginConditionalRender(GLuint id, GLenum mode) {
     if (!q || !q->created) return set_err(GL_INVALID_VALUE);
     uint64_t known = GL_TRUE, samples = 0u;
     const bool wait = mode == GL_QUERY_WAIT || mode == GL_QUERY_BY_REGION_WAIT;
-    if (q->active || q->target != GL_SAMPLES_PASSED) return set_err(GL_INVALID_OPERATION);
+    if (q->active || query_target(q->target) != kQuerySamples) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     if (!wait && !query_value(id, GL_QUERY_RESULT_AVAILABLE, known)) return;
     if (known && !query_value(id, GL_QUERY_RESULT, samples)) return;

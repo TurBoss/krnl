@@ -421,6 +421,7 @@ typedef struct __GLsync* GLsync;
 #define GL_INCR_WRAP                  0x8507u
 #define GL_DECR_WRAP                  0x8508u
 #define GL_SAMPLES_PASSED             0x8914u
+#define GL_ANY_SAMPLES_PASSED         0x8C2Fu
 #define GL_QUERY_WAIT                 0x8E13u
 #define GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH        0x8C76u
 #define GL_TRANSFORM_FEEDBACK_BUFFER_MODE               0x8C7Fu
