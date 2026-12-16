@@ -1234,4 +1234,13 @@ bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_
     return !b.oom;
 }
 
+// Written once the commands before it have finished and their targets are flushed
+void timestamp(Batch& b, uint64_t addr) {
+    PIPE_CONTROL pc;
+    pc.RenderTargetCacheFlushEnable = pc.DepthCacheFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
+    pc.DepthStallEnable = true; // Wa_1409600907
+    pc.PostSyncOperation = PIPE_CONTROL::WriteTimestamp, pc.Address = addr;
+    put_cmd(b, pc);
+}
+
 } // namespace fb::xe

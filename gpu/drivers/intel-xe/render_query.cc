@@ -1,4 +1,4 @@
-// Intel Xe (DG1) occlusion queries: PS_DEPTH_COUNT snapshots around the counted draws
+// Intel Xe (DG1) queries: PS_DEPTH_COUNT snapshots around the counted draws, timestamps for elapsed time
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -7,6 +7,7 @@
 // the end value, which makes begin and end free of GPU work; the last draw's seqno completes the interval.
 
 #include "render.h"
+#include "regs.h"
 #include "core/mem.h"
 
 namespace fb::xe {
@@ -41,9 +42,42 @@ uint64_t slot_count(const Device& d, const QuerySlot& s) {
     return b - a;
 }
 
-P::Query* create_hook(FbDev*, abi::PipeQueryType type) {
-    if (type != abi::PipeQueryType::kSamplesPassed) return nullptr;
-    return reinterpret_cast<P::Query*>(gpu::make<XeQuery>());
+uint32_t read_reg(Device& d, uint32_t reg) {
+    FwGuard fw(d, fw_domains_for(reg));
+    return fw.ok() ? d.rd(reg) : 0;
+}
+
+// Frequency of the timestamps: the crystal clock divided by the CTC shift, or the display reference
+uint32_t timestamp_hz(Device& d) {
+    if (read_reg(d, reg::kCtcMode) & 1) {
+        const uint32_t v = read_reg(d, reg::kTimestampOverride);
+        return ((v & 0x3ff) + 1) * 1000000 + 1000000 / ((v >> 12 & 0xf) + 1);
+    }
+    constexpr uint32_t kCrystal[4] = {24000000, 19200000, 38400000, 25000000};
+    const uint32_t c = read_reg(d, reg::kRpmConfig0), sel = c >> 3 & 7;
+    return sel < 4 ? kCrystal[sel] >> (3 - (c >> 1 & 3)) : 0;
+}
+
+// Timestamps have 36 valid bits (TIMESTAMP_BITS in Mesa's iris_query.c)
+uint64_t elapsed_ns(uint64_t ticks, uint32_t hz) {
+    ticks &= (uint64_t{1} << 36) - 1;
+    return ticks / hz * 1000000000u + ticks % hz * 1000000000u / hz;
+}
+
+bool store_time(Device& d, uint64_t addr) {
+    Batch b;
+    timestamp(b, addr);
+    return render_submit(d, b);
+}
+
+P::Query* create_hook(FbDev* self, abi::PipeQueryType type) {
+    const bool timer = type == abi::PipeQueryType::kTimeElapsed;
+    Device& d = dev(self);
+    if (!d.r3d || (!timer && type != abi::PipeQueryType::kSamplesPassed)) return nullptr;
+    if (timer && !d.r3d->clock_hz && !(d.r3d->clock_hz = timestamp_hz(d))) return nullptr;
+    XeQuery* h = gpu::make<XeQuery>();
+    if (h) h->timer = timer;
+    return reinterpret_cast<P::Query*>(h);
 }
 
 void destroy_hook(FbDev* self, P::Query* q) {
@@ -59,9 +93,10 @@ void destroy_hook(FbDev* self, P::Query* q) {
 bool begin_hook(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     XeQuery* h = xq(q);
-    if (h->active || d.r3d->query || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, h->open)) return false;
-    h->active = true, h->counted = false;
-    d.r3d->query = h;
+    if (h->active || (!h->timer && d.r3d->query) || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, h->open)) return false;
+    if (h->timer && !store_time(d, h->open.gtt)) return (void)d.r3d->qfree.push(h->open), false;
+    h->active = true, h->counted = h->timer;
+    if (!h->timer) d.r3d->query = h;
     return true;
 }
 
@@ -69,9 +104,14 @@ bool end_hook(FbDev* self, P::Query* q) {
     Render& r = *dev(self).r3d;
     XeQuery* h = xq(q);
     if (!h->active) return false;
+    if (h->timer) {
+        h->counted = store_time(dev(self), h->open.gtt + 8);
+        if (h->counted) h->open.seqno = request_seqno(*dev(self).rcs);
+    }
     if (h->counted) (void)h->pend.push(h->open); // reserved at begin
     else (void)r.qfree.push(h->open);
-    h->active = false, r.query = nullptr;
+    h->active = false;
+    if (r.query == h) r.query = nullptr;
     if (dev(self).rcs) h->end_seqno = request_seqno(*dev(self).rcs);
     return true;
 }
@@ -87,7 +127,7 @@ bool result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
             ++i;
             continue;
         }
-        h->total += slot_count(d, s);
+        h->total += h->timer ? elapsed_ns(slot_count(d, s), d.r3d->clock_hz) : slot_count(d, s);
         (void)d.r3d->qfree.push(s);
         h->pend[i] = h->pend.back();
         h->pend.pop();

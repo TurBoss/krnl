@@ -73,6 +73,7 @@ COMMON_INCS=(
     -I"$OUT_DIR/gen"
     -I"$PIGLIT_GEN"
     -I"$PIGLIT_SRC/tests/util"
+    -I"$PIGLIT_SRC/tests/util/piglit-framework-gl"
     -I"$PIGLIT_SRC/src"
     -I"$PIGLIT_SRC/tests/shaders"
     -isystem "$KRNL_ROOT/include/libc"

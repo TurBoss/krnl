@@ -130,6 +130,7 @@ struct XeQuery {
     gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
     QuerySlot open;
     bool active = false, counted = false; // counted: a draw stored the begin value
+    bool timer = false;                   // kTimeElapsed: timestamps instead of sample counts
     uint32_t end_seqno = 0; // last work before the end: results become available in submission order
     uint64_t total = 0;
 };
@@ -186,7 +187,8 @@ struct Render {
     XeShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[2];               // shader scratch memory per stage (VS, PS), grown on demand
     uint32_t scratch_thread[2] = {}; // bytes per thread, a power of two
-    XeQuery* query = nullptr;     // open interval
+    XeQuery* query = nullptr;     // open samples interval
+    uint32_t clock_hz = 0;        // timestamp frequency
     gpu::Vec<QuerySlot> qfree;
     int8_t d16 = -1;              // D16 workaround registers as last programmed (-1 unknown)
     bool ok = false;
@@ -270,6 +272,7 @@ bool blit_region(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Surf
 
 // render_query.cc
 void query_hook(Device& d);
+void timestamp(Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed
 
 // render_rect.cc: internal rectangle draws
 struct CopyRect {
