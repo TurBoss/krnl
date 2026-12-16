@@ -87,6 +87,17 @@ void render_start(Device& d) {
     add(d, " rcs 3d");
 }
 
+// Shows the firmware's framebuffer, which is not the memory of a process, and gives each engine a second to finish.
+void stop_hook(FbDev* self) {
+    Device& d = dev(self);
+    if (d.hw_cursor_move) (void)d.hw_cursor_move(self, 0, 0, false);
+    if (d.hw_set_scanout) (void)d.hw_set_scanout(self, 0, true);
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
+    engines_stop(d);
+    gt_stop(d);
+}
+
 } // namespace
 } // namespace gen6
 
@@ -115,6 +126,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     work_hook(d);
     d.hw_info = d.info;
     power_hook(d);
+    d.hw_stop = stop_hook;
     return dp;
 }
 
