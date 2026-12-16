@@ -4364,10 +4364,14 @@ static GlTexture* pipe2d_sub_args(uint32_t k, uint32_t face, GLint level, GLint 
                                   GLsizei height) {
     GlTexture* tp = pipe2d_bound(k);
     if (!tp) return nullptr;
-    if (level < 0 || level >= 32 || !(tex_levels(*tp, face) >> level & 1u))
+    // Images kept apart from the mip chain (another size or format) are defined with their own size
+    uint32_t sw = 0, sh = 0, sd = 0;
+    const bool chain = level >= 0 && level < 32 && (tex_levels(*tp, face) >> level & 1u);
+    if (!chain && (level < 0 || level >= 32 || !glsl_tex_stored(*tp, static_cast<uint32_t>(level), face, sw, sh, sd)))
         return set_err(level < 0 || (k == kTgtRect && level) ? GL_INVALID_VALUE : GL_INVALID_OPERATION), nullptr;
     const uint32_t l = static_cast<uint32_t>(level);
-    const int64_t lw = tp->width >> l ? tp->width >> l : 1u, lh = tp->height >> l ? tp->height >> l : 1u;
+    const int64_t lw = !chain ? sw : tp->width >> l ? tp->width >> l : 1u;
+    const int64_t lh = !chain ? sh : tp->height >> l ? tp->height >> l : 1u;
     if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > lw ||
         int64_t{yoffset} + height > lh)
         return set_err(GL_INVALID_VALUE), nullptr;
@@ -4591,15 +4595,22 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const bool stencil = t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : read_zs_fmt(g) == t.pipe_fmt;
     const uint32_t mask = !depth ? abi::kPipeBlitColor : abi::kPipeBlitDepth | (stencil ? abi::kPipeBlitStencil : 0u);
     flush_tris();
-    const uint32_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
+    uint32_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u, ld = 0;
+    // An image kept apart from the mip chain is a one-level texture of its own (cube faces as 2D images)
+    const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
+    uint32_t dst = t.pipe_handle, dst_l = l, dst_layer = layer;
+    if (!(tex_levels(t, cube ? layer : kCubeFaces) >> l & 1u)) {
+        if (const uint32_t ti = glsl_tex_stored(t, l, cube ? layer : kCubeFaces, lw, lh, ld))
+            dst = ti, dst_l = 0u, dst_layer = cube ? 0u : layer;
+    }
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
     const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
     const int32_t s[4] = {x, fb_h - y, x + width, fb_h - (y + height)};
     const uint32_t clip[4] = {0u, 0u, lw, lh};
     // Colour copies keep the stored values
-    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_fmt(t.pipe_fmt);
+    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_fmt(dst == t.pipe_handle ? t.pipe_fmt : color_fmt(cube ? t.face_ifmt[layer] : t.ifmt));
     const abi::PipeFmt sf = depth ? abi::PipeFmt::kNone : g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt;
-    glsl_blit(t.pipe_handle, l, src, 0u, d, s, clip, mask, false, layer, 0u, df, sf);
+    glsl_blit(dst, dst_l, src, 0u, d, s, clip, mask, false, dst_layer, 0u, df, sf);
     g.state_dirty = true;
     tex_changed(t);
 }
