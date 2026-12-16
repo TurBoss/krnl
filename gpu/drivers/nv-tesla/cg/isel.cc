@@ -1344,22 +1344,22 @@ void Isel::tex(const Inst& in) {
             Val cl[3];
             for (uint8_t k = 0; k < t.nc; ++k) {
                 cl[k] = vr(vnew());
-                emit(quadop(0, 0, kRZ, 0x00, l), cl[k], c0[k]);
+                emit(quadop(0, rf(c0[k]), kRZ, 0x00, l), cl[k], c0[k]);
             }
-            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, 0, 0, kQ[l][0], l), cl[k], ddx[k], kZ, cl[k]);
-            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, 0, 0, kQ[l][1], l), cl[k], ddy[k], kZ, cl[k]);
+            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, rf(ddx[k]), 0, kQ[l][0], l), cl[k], ddx[k], kZ, cl[k]);
+            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, rf(ddy[k]), 0, kQ[l][1], l), cl[k], ddy[k], kZ, cl[k]);
             if (t.cube) normalize(cl);
             Val a[5];
             unsigned n = 0;
             for (uint8_t k = 0; k < t.nc; ++k) a[n++] = cl[k];
             if (t.array) { // float layer broadcast, converted per lane
                 const Val lv = vr(vnew());
-                emit(quadop(0, 0, kRZ, 0x00, l), lv, layer);
+                emit(quadop(0, rf(layer), kRZ, 0x00, l), lv, layer);
                 a[n++] = to_layer(lv);
             }
             if (t.shadow) {
                 const Val rv = vr(vnew());
-                emit(quadop(0, 0, kRZ, 0x00, l), rv, dc);
+                emit(quadop(0, rf(dc), kRZ, 0x00, l), rv, dc);
                 a[n++] = rv;
             }
             const uint32_t tv = tuple(a, n, nres);
