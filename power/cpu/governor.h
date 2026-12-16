@@ -18,16 +18,19 @@ public:
     // Takes the last interval, in which the CPU ran at `speed`, into account.
     void judge(uint32_t speed, uint32_t highest, uint8_t preference);
     uint32_t load() const { return total_ ? static_cast<uint32_t>(busy_ * 100 / total_) : 0; } // percent
-    // What the last two intervals needed, so that one quiet interval alone does not slow the CPU down.
-    uint32_t needed() const { return need_ > before_ ? need_ : before_; }
+    // Rises at once and falls gradually: work that comes in bursts finds the CPU fast.
+    uint32_t needed() const { return need_; }
 
 private:
     uint64_t busy_at_ = 0, idle_at_ = 0, busy_ = 0, total_ = 0;
-    uint32_t need_ = 0, before_ = 0;
+    uint32_t need_ = 0;
 };
 
 // Busy share in percent that a preference between 0 (performance) and 255 (saving) aims at.
 constexpr uint32_t target_load(uint8_t preference) { return 60 + preference * 30u / 255; }
+
+// Time in which an idle CPU goes from its highest speed to 0.
+constexpr uint32_t fall_us(uint8_t preference) { return preference <= 128 ? 200'000 : 60'000; }
 
 // Idle time in short sleeps mostly waits for another CPU or a device that this one gives work to: both sides of such
 // an exchange sleep a part of the time, and only a higher speed shortens it. Unless saving is preferred, it counts as busy.

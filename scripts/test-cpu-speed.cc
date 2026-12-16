@@ -477,8 +477,15 @@ static void test_load() {
     m.sample(busy, idle);
     CHECK(target_load(kPerformance) == 60 && target_load(kBalanced) == 75 && target_load(255) == 90);
     CHECK(run(0, 1000) == 0 && run(30, 1000) == 400 && run(60, 1000) == 800 && run(90, 1000) == 1200 && run(100, 1000) == 3000);
-    CHECK(run(50, 3000) == 3000 && run(50, 3000) == 2000 && run(0, 3000) == 2000 && run(0, 2000) == 0); // down after two samples
-    CHECK(run(50, 3000, kPowerSave) < 2000);
+    // Down by 450 in 30 ms, saving by 1500.
+    CHECK(run(50, 3000) == 2550 && run(50, 3000) == 2100 && run(50, 3000) == 2000 && run(0, 3000) == 1550 && run(100, 1800) == 3000);
+    CHECK(run(0, 3000, kPowerSave) == 1500 && run(0, 3000, kPowerSave) == 0 && run(50, 3000, kPowerSave) < 2000);
+    for (int i = 0; i < 20; ++i) { // bursts of 10 ms every 60 ms keep it above a third of the speed
+        run(0, 3000);
+        CHECK(run(33, 3000) > 1000);
+    }
+    run(100, 3000), idle += 10'000'000; // a long sleep
+    CHECK(run(0, 3000) == 0);
     // Constant work settles at one of the states and stays there.
     const uint32_t states[] = {3000, 2400, 1800, 1200, 800};
     for (uint32_t work = 50; work < 2700; work += 50) {
@@ -636,6 +643,8 @@ static void test_control() {
         t.step(0, 10, 100, 0);
         CHECK(t.m.writes == writes); // nothing to change, nothing written
         t.step(0, 0, 45, 0), t.step(0, 0, 45, 0);
+        CHECK(t.speeds() == "1000 1000 3000 3000 "); // gradually
+        t.step(0, 0, 45, 0);
         CHECK(t.speeds() == "1000 1000 2000 2000 ");
         // The firmware allows less.
         acpi::Writer ppc;
@@ -669,7 +678,7 @@ static void test_control() {
         CHECK(t.control.need() == Need::kTime && t.control.given_up() == 0);
         for (int i = 0; i < 12; ++i) t.step(0, 0, 100, 0);
         CHECK(t.control.given_up() == 2 && t.control.need() == Need::kTime && t.control.speed(3) == 3000);
-        for (int i = 0; i < 3; ++i) t.step(0, 0, 0, 0);
+        for (int i = 0; i < 5; ++i) t.step(0, 0, 0, 0);
         CHECK(t.control.need() == Need::kLoad);
     }
     {   // MSRs; a clock that depends on the speed; nothing that works at all
@@ -705,7 +714,7 @@ static void test_control() {
         // At 130 % of the nominal speed, a load of 60 % is more than the nominal speed less the margin can do.
         t.step(0, 0, 60, 0), t.step(0, 0, 60, 0), t.step(0, 0, 60, 0);
         CHECK(t.control.speed(2) == 3000);
-        t.step(0, 0, 45, 0), t.step(0, 0, 45, 0);
+        for (int i = 0; i < 3; ++i) t.step(0, 0, 45, 0);
         CHECK(t.control.speed(2) == 2000);
         turbo_percent = 130;
         t.step(0, 0, 100, 0);
