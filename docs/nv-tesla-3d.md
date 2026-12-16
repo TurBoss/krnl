@@ -268,6 +268,18 @@ so a fence emitted by a push buffer wrap while they are written does not release
 per-allocation sequence numbers pass (`wait_seq`). On a channel error `accel_lost` disables the 2D hooks and
 `accel3d_lost` drops all 3D and pipe hooks; colour copies not yet resolved are lost with the channel.
 
+GPU reset status (`FbDev::hw_work`, `gpu_reset`):
+- **Requests:** the channel fences (`chan.seq`), engine 0. Work pushed after the newest fence completes with
+  seq + 1. The count (`chan.work_count`) changes with every push and `push_data`, not with fences. `done` is the
+  cached USERD reference (`seq_done`).
+- **Channel given up:** a fence timeout (also at a ring wrap) or a full GPFIFO. There is no channel recovery, so
+  gpu_reset gets {ok = false, hung = USERD reference + 1, last = seq}; unfenced work takes seq + 1 first, and
+  every fence counts as reached afterwards. This is reported once.
+- **PGRAPH busy 2 s after its fence passed** (`gr_drain`): the channel is given up too, unnamed. The fence only
+  means that PFIFO handed the work on, so it is not known which request PGRAPH is stuck in.
+- **Queries:** `pipe_query_result` stays hooked after the loss. Results collected before stay kReady; the
+  others are kLost at once, with or without waiting.
+
 ## 10. Shader code generator
 
 The generator (`cg/`) lowers the vendor-neutral IR (`gpu/core/shader/ir.h`) to G80 ISA; it is specified in

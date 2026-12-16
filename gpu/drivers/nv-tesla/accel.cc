@@ -105,10 +105,7 @@ bool hw_blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint
     return true;
 }
 
-void hw_wait_idle(FbDev* self) {
-    Device& d = dev(self);
-    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
-}
+void hw_wait_idle(FbDev* self) { (void)gr_drain(dev(self)); }
 
 // MSB-first, byte-padded 1 bpp rows expanded by the 2D engine: bit 1 writes fg, bit 0 writes bg.
 bool sifc_mono(Device& d, uint8_t order, uint64_t vram, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w,
@@ -223,8 +220,17 @@ bool accel_init(Device& d) {
 }
 
 // Without channel recovery, gpu-srv draws in software instead of waiting on the channel for every request.
-void accel_lost(Device& d) {
-    d.chan.lost = true;
+void accel_lost(Device& d, bool named) {
+    Chan& c = d.chan;
+    if (!c.lost) {
+        // Queued work is lost: work without a fence takes the next sequence, all fences count as reached
+        c.lost = true;
+        const uint32_t hung = fence_reached(d) + 1;
+        if (c.work) ++c.seq, c.work = false;
+        c.seq_done = c.seq;
+        named = named && static_cast<int32_t>(c.seq - hung) >= 0;
+        if (d.base.gpu_reset) d.base.gpu_reset(&d.base, {false, named, 0u, hung, c.seq});
+    }
     accel3d_lost(d);
     FbDev& b = d.base;
     if (!b.hw_2d_accel) return;
@@ -236,6 +242,16 @@ void accel_lost(Device& d) {
     d.log("accel: channel lost, 2D acceleration disabled");
 }
 
+bool gr_drain(Device& d) {
+    if (!fence_wait(d, fence_emit(d))) return false;
+    if (d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return true;
+    // The fence passed, so the request PGRAPH still works on is not known
+    d.fail("accel: pgraph stays busy");
+    d.log("accel: pgraph status ", d.mmio.rd(0x400700), " after seq ", d.chan.seq);
+    accel_lost(d, false);
+    return false;
+}
+
 void accel_hook(Device& d) {
     FbDev& b = d.base;
     b.hw_2d_accel = true;
@@ -243,6 +259,7 @@ void accel_hook(Device& d) {
     b.hw_blit_2d = hw_blit_2d;
     if (d.sifc_order) b.hw_blit_mono1bpp = hw_blit_mono1bpp;
     b.hw_wait_idle = hw_wait_idle;
+    b.hw_work = hw_work;
 }
 
 } // namespace fb::nvt

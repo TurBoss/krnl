@@ -3158,6 +3158,7 @@ QueryState query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
         return h->pend.empty();
     };
     if (!collect()) {
+        if (d.chan.lost) return QueryState::kLost; // the reports will not come
         if (!wait && h->prims >= 0 && !h->pend.empty() && !fence_done(d, h->pend.back().seq) &&
             d.chan.seq < h->pend.back().seq)
             (void)fence_emit(d); // the reports' fence
