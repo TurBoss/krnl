@@ -2017,9 +2017,11 @@ bool blit_formats(PipeFmt df, PipeFmt sf, bool raw, uint32_t& dfmt, uint32_t& sf
 }
 
 // Colour view of the texels of a depth format, for copies within that format (as Mesa
-// nv50_blit_zeta_to_colour_format); bytes copy exactly through UNORM8 channels. kNone without one.
+// nv50_blit_zeta_to_colour_format); bytes copy exactly through UNORM8 channels, the depth and stencil words of
+// Z32_FLOAT_S8X24 as integers. kNone without one.
 PipeFmt zs_view(PipeFmt f) {
     if (f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ32Float) return PipeFmt::kR8G8B8A8Unorm;
+    if (f == PipeFmt::kZ32FloatS8X24Uint) return PipeFmt::kR32G32Uint;
     return f == PipeFmt::kZ16Unorm ? PipeFmt::kR8G8Unorm : PipeFmt::kNone;
 }
 
@@ -2109,6 +2111,8 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
             return false;
         if (dst.fmt == PipeFmt::kZ24UnormS8Uint) // depth in bytes 0-2, stencil in byte 3
             cmask = (b.mask & abi::kPipeBlitDepth ? 7 : 0) | (b.mask & abi::kPipeBlitStencil ? 8 : 0);
+        else if (dst.fmt == PipeFmt::kZ32FloatS8X24Uint) // depth in word 0, stencil in word 1
+            cmask = (b.mask & abi::kPipeBlitDepth ? 1 : 0) | (b.mask & abi::kPipeBlitStencil ? 2 : 0);
         else if (!(b.mask & abi::kPipeBlitDepth))
             return true;
     } else {
