@@ -618,7 +618,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     float      light_model_amb[4];
     bool       light_two_side, light_local_viewer;
     GLenum     fog_mode;
-    float      fog_start, fog_end, fog_density;
+    float      fog_start, fog_end, fog_density, fog_index;
     float      fog_color[4];
 
     // Matrix stacks
@@ -1073,6 +1073,7 @@ void arb_shutdown();
 const ArbProg* arb_stage(uint32_t stage);
 bool arb_active();  // an ARB program replaces a stage and no GLSL program is in use
 bool arb_invalid(); // an enabled stage has no valid program (GL_INVALID_OPERATION on draws)
+bool glsl_stage_owned(uint32_t stage); // the GLSL program in use has its own vertex (0) or fragment (1) shader
 // Raster position vertex from the vertex stage drawing would use, run on the CPU (GL 2.1 section 2.13)
 struct RasterVertex {
     float clip[4], color[2][4], tex[kMaxTexCoords][4], fog;

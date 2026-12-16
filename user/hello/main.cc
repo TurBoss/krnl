@@ -497,6 +497,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Console burst (mode == 21): 64 lines without pacing, each with its own open, posted write and close of
+    // /dev/cons as driver logs do; every line must reach the console.
+    if (mode == 21u) {
+        uint32_t lost = 0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            char line[48];
+            size_t pos = usr::append_str(line, 0, "[cons-burst] line ");
+            pos = usr::append_uint(line, pos, i);
+            pos = usr::append_str(line, pos, " of 64\n");
+            const int32_t fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
+            if (fd < 0) {
+                ++lost;
+                continue;
+            }
+            const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                                                 reinterpret_cast<uintptr_t>(line),
+                                                                 static_cast<uint32_t>(pos), 0, 0));
+            if (w != static_cast<int32_t>(pos)) ++lost;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+        }
+        usr::queue_exit(ring, lost);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Quick-exit mode (op_flags=2): used by sh reaptest to stress spawn/reap slot recycling.
     if (mode == 2u) {
         usr::queue_exit(ring, 0);

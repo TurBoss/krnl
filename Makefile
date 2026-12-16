@@ -1455,9 +1455,16 @@ $(USER_DIR)/vksuite.elf: user/vksuite/main.cc user/vksuite/shaders.h $(VK_HDRS) 
 	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Iuser/vksuite -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vksuite.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS) assets/font8x16.psf assets/font8x8.psf
+# Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
+BOOT_STRIP ?= llvm-strip
+BOOT_ELFS := $(patsubst $(USER_DIR)/%,$(USER_DIR)/boot/%,$(USER_ELFS))
+$(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -I$(USER_DIR) -Iassets -c $< -o $@
+	$(BOOT_STRIP) -o $@ $<
+
+$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/font8x16.psf assets/font8x8.psf
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -c $< -o $@
 
 $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)

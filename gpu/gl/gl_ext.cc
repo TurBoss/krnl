@@ -35,6 +35,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_secondary_color", kNone},
     {"GL_EXT_vertex_array", kNone},
     {"GL_SGIS_generate_mipmap", kNone},
+    {"GL_ARB_ES2_compatibility", kGlsl},
     {"GL_ARB_depth_clamp", kDepthClamp},
     {"GL_ARB_depth_texture", kShadow},
     {"GL_ARB_draw_buffers", kGlsl},

@@ -1131,6 +1131,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.unpack_align = 4u;
     g.pack_align = 4u;
     g.point_size = 1.0f; g.line_width = 1.0f; g.sample_cov_val = 1.0f;
+    g.point_atten[0] = 1.0f, g.point_fade_thresh = 1.0f;
     g.mat_mode = GL_MODELVIEW;
     g.state_dirty = true;
     g.mvp_dirty = true;
@@ -1356,6 +1357,8 @@ void glDepthRange(GLclampd znear, GLclampd zfar) {
     ctx().vp.max_depth = clamp01(static_cast<float>(zfar));
 }
 
+void glDepthRangef(GLfloat n, GLfloat f) { glDepthRange(n, f); }
+
 void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     if (gl_compile([=] { glScissor(x, y, width, height); })) return;
     if (width < 0 || height < 0) { set_err(GL_INVALID_VALUE); return; }
@@ -1401,6 +1404,8 @@ void glClearColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf a) {
                       (static_cast<uint32_t>(clamp_u8(g_c)) << 8) |
                       static_cast<uint32_t>(clamp_u8(b));
 }
+
+void glClearDepthf(GLfloat d) { glClearDepth(d); }
 
 void glClearDepth(GLclampd depth) {
     if (gl_compile([=] { glClearDepth(depth); })) return;
@@ -2201,6 +2206,40 @@ int get_float_state(GLenum pname, GLfloat* p) {
         return put(n, 3);
     }
     case GL_CURRENT_FOG_COORD:             return put(&g.cur_fog_coord, 1);
+    case GL_MODELVIEW_MATRIX: case GL_TRANSPOSE_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX:
+    case GL_TRANSPOSE_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX: case GL_TRANSPOSE_TEXTURE_MATRIX: {
+        const bool tex = pname == GL_TEXTURE_MATRIX || pname == GL_TRANSPOSE_TEXTURE_MATRIX;
+        if (tex && g.active_tex_unit >= kMaxTexCoords) return set_err(GL_INVALID_OPERATION), 0;
+        const GlTexUnit& tu = g.tex_units[g.active_tex_unit];
+        const Mat4& m = tex ? tu.tex_stack[tu.tex_top]
+                      : pname == GL_PROJECTION_MATRIX || pname == GL_TRANSPOSE_PROJECTION_MATRIX ? g.proj_stack[g.proj_top]
+                                                                                                 : g.mv_stack[g.mv_top];
+        const bool tr = pname == GL_TRANSPOSE_MODELVIEW_MATRIX || pname == GL_TRANSPOSE_PROJECTION_MATRIX ||
+                        pname == GL_TRANSPOSE_TEXTURE_MATRIX;
+        for (int k = 0; k < 16; ++k) p[k] = m.m[tr ? (k % 4) * 4 + k / 4 : k];
+        return 16;
+    }
+    case GL_DEPTH_RANGE: {
+        const float r[2] = {g.vp.min_depth, g.vp.max_depth};
+        return put(r, 2);
+    }
+    case GL_COLOR_CLEAR_VALUE:      return put(g.clear_color, 4);
+    case GL_DEPTH_CLEAR_VALUE:      return put(&g.clear_depth, 1);
+    case GL_POINT_SIZE:             return put(&g.point_size, 1);
+    case GL_POINT_SIZE_MIN:         return put(&g.point_size_min, 1);
+    case GL_POINT_SIZE_MAX:         return put(&g.point_size_max, 1);
+    case GL_POINT_FADE_THRESHOLD_SIZE: return put(&g.point_fade_thresh, 1);
+    case GL_POINT_DISTANCE_ATTENUATION: return put(g.point_atten, 3);
+    case GL_FOG_INDEX:              return put(&g.fog_index, 1);
+    case GL_VERTEX_ARRAY_BUFFER_BINDING:  return p[0] = static_cast<float>(g.va_pos_vbo), 1;
+    case GL_NORMAL_ARRAY_BUFFER_BINDING:  return p[0] = static_cast<float>(g.va_norm_vbo), 1;
+    case GL_COLOR_ARRAY_BUFFER_BINDING:   return p[0] = static_cast<float>(g.va_col_vbo), 1;
+    case GL_INDEX_ARRAY_BUFFER_BINDING:   return p[0] = static_cast<float>(g.va_idx_vbo), 1;
+    case GL_EDGE_FLAG_ARRAY_BUFFER_BINDING: return p[0] = static_cast<float>(g.va_edge_vbo), 1;
+    case GL_SECONDARY_COLOR_ARRAY_BUFFER_BINDING: return p[0] = static_cast<float>(g.va_sec_vbo), 1;
+    case GL_FOG_COORD_ARRAY_BUFFER_BINDING: return p[0] = static_cast<float>(g.va_fog_vbo), 1;
+    case GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING:
+        return p[0] = static_cast<float>(g.tex_units[g.client_tex_unit].va_uv_vbo), 1;
     case GL_INDEX_CLEAR_VALUE:             return put(&g.clear_index, 1);
     case GL_LINE_WIDTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE: {
         const float r[2] = {1.0f, g.glsl && g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width)
@@ -2216,11 +2255,6 @@ int get_float_state(GLenum pname, GLfloat* p) {
         const float r[2] = {1.0f, max_point_size()};
         return put(r, 2);
     }
-    case GL_POINT_SIZE:                return put(&g.point_size, 1);
-    case GL_POINT_SIZE_MIN:            return put(&g.point_size_min, 1);
-    case GL_POINT_SIZE_MAX:            return put(&g.point_size_max, 1);
-    case GL_POINT_FADE_THRESHOLD_SIZE: return put(&g.point_fade_thresh, 1);
-    case GL_POINT_DISTANCE_ATTENUATION: return put(g.point_atten, 3);
     case GL_POINT_SPRITE_COORD_ORIGIN:
         p[0] = static_cast<float>(g.sprite_lower_left ? GL_LOWER_LEFT : GL_UPPER_LEFT);
         return 1;
@@ -2341,12 +2375,13 @@ static int array_state(const GlContext& g, GLenum pname) {
 void glGetIntegerv(GLenum pname, GLint* params) {
     if (begin_reject()) return;
     if (!params || glsl_get_integer(pname, params)) return;
-    GLfloat fs[4];
+    GLfloat fs[16];
     if (const int n = get_float_state(pname, fs)) {
-        // Colours map to the full integer range, other values round (GL 2.1 section 6.1.2).
+        // Colours, normals, depth ranges and depth clear values map [-1, 1] to the integer range, others round (GL 2.1 section 6.1.2)
         const bool color = pname == GL_CURRENT_RASTER_COLOR || pname == GL_CURRENT_RASTER_SECONDARY_COLOR || pname == GL_FOG_COLOR || pname == GL_LIGHT_MODEL_AMBIENT ||
                            pname == GL_ALPHA_TEST_REF || pname == GL_ACCUM_CLEAR_VALUE || pname == GL_CURRENT_COLOR ||
-                           pname == GL_CURRENT_SECONDARY_COLOR || pname == GL_CURRENT_NORMAL || pname == GL_BLEND_COLOR;
+                           pname == GL_CURRENT_SECONDARY_COLOR || pname == GL_CURRENT_NORMAL || pname == GL_COLOR_CLEAR_VALUE ||
+                           pname == GL_BLEND_COLOR || pname == GL_DEPTH_RANGE || pname == GL_DEPTH_CLEAR_VALUE;
         for (int i = 0; i < n; ++i) {
             double v = color ? (4294967295.0 * fs[i] - 1.0) / 2.0 : fs[i];
             v = v < 0.0 ? v - 0.5 : v + 0.5;
@@ -2547,14 +2582,13 @@ void glGetIntegerv(GLenum pname, GLint* params) {
 
 // Number of values a state query returns (GL 2.1 section 6.2)
 static int state_count(GLenum pname) {
-    GLfloat fs[4];
+    GLfloat fs[16];
     if (const int k = get_float_state(pname, fs)) return k;
     switch (pname) {
-    case GL_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX:
-    case GL_TRANSPOSE_MODELVIEW_MATRIX: case GL_TRANSPOSE_PROJECTION_MATRIX: case GL_TRANSPOSE_TEXTURE_MATRIX: return 16;
     case GL_CURRENT_MATRIX_ARB: case GL_TRANSPOSE_CURRENT_MATRIX_ARB: return 16;
-    case GL_VIEWPORT: case GL_COLOR_CLEAR_VALUE: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
-    case GL_DEPTH_RANGE: case GL_MAX_VIEWPORT_DIMS: return 2;
+    case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
+    case GL_MAX_VIEWPORT_DIMS: return 2;
+    case GL_COMPRESSED_TEXTURE_FORMATS: return static_cast<int>(comp_query_formats(nullptr));
     default: return 1;
     }
 }
@@ -2563,9 +2597,7 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
     if (begin_reject()) return;
     if (!params || get_float_state(pname, params)) return;
     const GlContext& g = ctx();
-    if (pname == GL_MODELVIEW_MATRIX)       for (int i = 0; i < 16; ++i) params[i] = g.mv_stack[g.mv_top].m[i];
-    else if (pname == GL_PROJECTION_MATRIX) for (int i = 0; i < 16; ++i) params[i] = g.proj_stack[g.proj_top].m[i];
-    else if ((pname == GL_CURRENT_MATRIX_ARB || pname == GL_TRANSPOSE_CURRENT_MATRIX_ARB) && g.arb) {
+    if ((pname == GL_CURRENT_MATRIX_ARB || pname == GL_TRANSPOSE_CURRENT_MATRIX_ARB) && g.arb) {
         if (g.mat_mode == GL_TEXTURE && g.active_tex_unit >= kMaxTexCoords) return set_err(GL_INVALID_OPERATION);
         const int i = prog_matrix(g.mat_mode);
         const Mat4& m = i >= 0 ? g.prog_stack[i][g.prog_top[i]] : g.mat_mode == GL_PROJECTION ? g.proj_stack[g.proj_top]
@@ -2573,28 +2605,11 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
                                                  : g.mv_stack[g.mv_top];
         const bool tr = pname == GL_TRANSPOSE_CURRENT_MATRIX_ARB;
         for (int k = 0; k < 16; ++k) params[k] = m.m[tr ? (k % 4) * 4 + k / 4 : k];
-    } else if (pname == GL_TEXTURE_MATRIX) {
-        if (g.active_tex_unit >= kMaxTexCoords) return set_err(GL_INVALID_OPERATION);
-        const GlTexUnit& tu = g.tex_units[g.active_tex_unit];
-        for (int i = 0; i < 16; ++i) params[i] = tu.tex_stack[tu.tex_top].m[i];
-    } else if (pname == GL_TRANSPOSE_MODELVIEW_MATRIX || pname == GL_TRANSPOSE_PROJECTION_MATRIX ||
-               pname == GL_TRANSPOSE_TEXTURE_MATRIX) {
-        GLfloat m[16]{};
-        glGetFloatv(pname == GL_TRANSPOSE_MODELVIEW_MATRIX ? GL_MODELVIEW_MATRIX
-                    : pname == GL_TRANSPOSE_PROJECTION_MATRIX ? GL_PROJECTION_MATRIX : GL_TEXTURE_MATRIX, m);
-        for (int i = 0; i < 16; ++i) params[i] = m[(i % 4) * 4 + i / 4];
     } else if (pname == GL_VIEWPORT) {
         params[0] = g.vp.x;
         params[1] = g.vp_gl_y;
         params[2] = g.vp.width;
         params[3] = g.vp.height;
-    } else if (pname == GL_COLOR_CLEAR_VALUE) {
-        for (int i = 0; i < 4; ++i) params[i] = g.clear_color[i];
-    } else if (pname == GL_DEPTH_CLEAR_VALUE) {
-        params[0] = g.clear_depth;
-    } else if (pname == GL_DEPTH_RANGE) {
-        params[0] = g.vp.min_depth;
-        params[1] = g.vp.max_depth;
     } else {
         GLint iv[4]{};
         const GLenum prev_err = g.last_error;
@@ -3631,7 +3646,7 @@ void fog_set(GLenum pname, GLfloat v) {
         break;
     case GL_FOG_START: g.fog_start = v; break;
     case GL_FOG_END: g.fog_end = v; break;
-    case GL_FOG_INDEX: break;
+    case GL_FOG_INDEX: g.fog_index = v; break;
     default: return set_err(GL_INVALID_ENUM);
     }
     g.fog_dirty = true;
@@ -6037,6 +6052,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glClear),
         GL_PROC(glClearColor),
         GL_PROC(glClearDepth),
+        GL_PROC(glClearDepthf),
         GL_PROC(glClearStencil),
         GL_PROC(glClientActiveTexture),
         GL_PROC_ALIAS(glClientActiveTextureARB, glClientActiveTexture),
@@ -6079,6 +6095,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDepthFunc),
         GL_PROC(glDepthMask),
         GL_PROC(glDepthRange),
+        GL_PROC(glDepthRangef),
         GL_PROC(glDisable),
         GL_PROC(glDisableClientState),
         GL_PROC(glDrawArrays),
@@ -6414,6 +6431,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetShaderiv),
         GL_PROC(glGetShaderInfoLog),
         GL_PROC(glGetShaderSource),
+        GL_PROC(glGetShaderPrecisionFormat),
+        GL_PROC(glReleaseShaderCompiler),
+        GL_PROC(glShaderBinary),
         GL_PROC(glCreateProgram),
         GL_PROC(glAttachShader),
         GL_PROC(glDetachShader),

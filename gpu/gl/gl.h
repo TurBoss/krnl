@@ -42,6 +42,7 @@ typedef uint32_t  GLuint;
 typedef int32_t   GLsizei;
 typedef float     GLfloat;
 typedef float     GLclampf;
+typedef int32_t   GLfixed;
 typedef double    GLdouble;
 typedef double    GLclampd;
 typedef void      GLvoid;
@@ -199,6 +200,7 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_4_BYTES                     0x1409u
 #define GL_DOUBLE                      0x140Au
 #define GL_HALF_FLOAT                  0x140Bu
+#define GL_FIXED                       0x140Cu
 #define GL_UNSIGNED_SHORT_4_4_4_4      0x8033u
 #define GL_UNSIGNED_SHORT_5_5_5_1      0x8034u
 #define GL_UNSIGNED_INT_8_8_8_8        0x8035u
@@ -888,6 +890,26 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_FLOAT_MAT4x3                       0x8B6A
 #endif
 GLuint glCreateShader(GLenum type);
+// GL_ARB_ES2_compatibility
+#define GL_IMPLEMENTATION_COLOR_READ_TYPE   0x8B9Au
+#define GL_IMPLEMENTATION_COLOR_READ_FORMAT 0x8B9Bu
+#define GL_LOW_FLOAT                        0x8DF0u
+#define GL_MEDIUM_FLOAT                     0x8DF1u
+#define GL_HIGH_FLOAT                       0x8DF2u
+#define GL_LOW_INT                          0x8DF3u
+#define GL_MEDIUM_INT                       0x8DF4u
+#define GL_HIGH_INT                         0x8DF5u
+#define GL_SHADER_BINARY_FORMATS            0x8DF8u
+#define GL_NUM_SHADER_BINARY_FORMATS        0x8DF9u
+#define GL_SHADER_COMPILER                  0x8DFAu
+#define GL_MAX_VERTEX_UNIFORM_VECTORS       0x8DFBu
+#define GL_MAX_VARYING_VECTORS              0x8DFCu
+#define GL_MAX_FRAGMENT_UNIFORM_VECTORS     0x8DFDu
+void   glReleaseShaderCompiler(void);
+void   glShaderBinary(GLsizei count, const GLuint* shaders, GLenum binaryformat, const void* binary, GLsizei length);
+void   glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint* range, GLint* precision);
+void   glDepthRangef(GLfloat n, GLfloat f);
+void   glClearDepthf(GLfloat d);
 void   glShaderSource(GLuint shader, GLsizei count, const GLchar* const* strings, const GLint* lengths);
 void   glCompileShader(GLuint shader);
 void   glDeleteShader(GLuint shader);
@@ -1509,6 +1531,7 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_RGB10                                0x8052u
 #define GL_RGB12                                0x8053u
 #define GL_RGB16                                0x8054u
+#define GL_RGB565                               0x8D62u
 #define GL_RGB10_A2                             0x8059u
 #define GL_RGBA12                               0x805Au
 #define GL_RGBA16                               0x805Bu

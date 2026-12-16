@@ -94,7 +94,8 @@ bool color_base(GLenum b) {
 // Base format of a renderbuffer internal format, GL_NONE when not renderable
 GLenum rb_base(GLenum f) {
     switch (f) {
-    case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB8: case GL_RGB10: case GL_RGB12: case GL_RGB16:
+    case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: case GL_RGB8: case GL_RGB10: case GL_RGB12:
+    case GL_RGB16:
         return GL_RGB;
     case GL_RGBA: case GL_RGBA2: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2: case GL_RGBA12:
     case GL_RGBA16:
@@ -181,14 +182,17 @@ GLenum fbo_status(GlContext& g, const GlFbo& f) {
         if (!ok) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
     }
     if (!n) return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
-    // Every draw buffer and the read buffer name an attached image (GL 3.0 section 4.4.4)
+    // Every draw buffer and the read buffer name an attached image (GL 3.0 section 4.4.4); GL_ARB_ES2_compatibility
+    // (with GLSL) drops the rule as GL 4.1 does: draws to a missing image are discarded
     auto has = [&f](GLenum buf) {
         const uint32_t i = color_att(buf);
         return buf == GL_NONE || (i < kMaxDrawBuffers && f.att[kAttColor + i].type != GL_NONE);
     };
-    for (GLenum b : f.draw_bufs)
-        if (!has(b)) return GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER;
-    if (!has(f.read_buf)) return GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER;
+    if (!g.glsl) {
+        for (GLenum b : f.draw_bufs)
+            if (!has(b)) return GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER;
+        if (!has(f.read_buf)) return GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER;
+    }
     // Depth textures render through pipe copies; depth and stencil share one packed buffer (image)
     for (uint32_t i = kAttDepth; i < kAttCount; ++i)
         if (f.att[i].type == GL_TEXTURE && !g.glsl) return GL_FRAMEBUFFER_UNSUPPORTED;

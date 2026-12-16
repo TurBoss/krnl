@@ -117,7 +117,7 @@ bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint
     GlContext& g = ctx();
     bgra = bgra && size == GL_BGRA;
     if ((!bgra && (size < min_size || size > max_size)) || stride < 0) return set_err(GL_INVALID_VALUE), false;
-    if (type < GL_BYTE || type > GL_HALF_FLOAT || !(types >> (type - GL_BYTE) & 1u)) return set_err(GL_INVALID_ENUM), false;
+    if (type < GL_BYTE || type > GL_FIXED || !(types >> (type - GL_BYTE) & 1u)) return set_err(GL_INVALID_ENUM), false;
     if (bgra && type != GL_UNSIGNED_BYTE) return set_err(GL_INVALID_OPERATION), false; // EXT_vertex_array_bgra
     const GlVao* v = find_vao(g, g.bound_vao);
     if (v && v->arb && !g.bound_vbo && ptr) return set_err(GL_INVALID_OPERATION), false;
