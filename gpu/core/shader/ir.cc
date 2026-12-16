@@ -507,9 +507,9 @@ struct Lower {
             m.emit(Op::kSel, rdst(ref, 1), pc(p2, 3), rx(rs), rx(ref));
         }
         const uint8_t vm = sh ? 1 : kMaskAll;
-        uint32_t lv[2];
-        for (uint32_t k = 0; k < 2; ++k) {
-            const Src lf = rx(k ? l1 : l0);
+        // one level: the nearest texel, with linear filtering the other three of the 2x2 footprint
+        auto level = [&](uint32_t lsel) {
+            const Src lf = rx(lsel);
             const uint32_t li = op1(Op::kF2I, 1, lf);
             const Src lis = rx(li);
             const uint32_t n = op1(Op::kMov, 1, rx(size(i, &lis))), inv = op1(Op::kRcp, 1, rx(n));
@@ -519,8 +519,7 @@ struct Lower {
             const uint32_t o = op1(Op::kFloor, 3, rsrc(f)), w = op2(Op::kMul, 3, rsrc(op2(Op::kAdd, 3, rsrc(f), neg(rsrc(o)))), rx(lin));
             // corner texels: the shorter of the two outside axes as sw_tex's cube_face ties (X before Y before Z)
             const uint32_t shrink = op2(Op::kMul, 1, rx(op2(Op::kAdd, 1, rx(n), cg(1))), rx(op1(Op::kRcp, 1, rx(op2(Op::kAdd, 1, rx(n), cf(2))))));
-            uint32_t tap[4], row[2] = {};
-            for (uint32_t t = 0; t < 4; ++t) {
+            auto tap = [&](uint32_t t) {
                 // face coordinates 2 (i + 0.5) / n - 1 of the texel centre
                 const uint32_t cc = op2(Op::kAdd, 3, rsrc(o), cf(t & 1 ? 3 : 1));
                 m.emit(Op::kAdd, rdst(cc, 2), rx(o, 1), cf(t & 2 ? 3 : 1));
@@ -543,19 +542,30 @@ struct Lower {
                 m.emit(Op::kMin, rdst(ij, 3), rsrc(ij), rx(nm1));
                 m.emit(Op::kMov, rdst(ij, 4), rx(fc));
                 m.emit(Op::kF2I, rdst(ij, 7), rsrc(ij));
-                tap[t] = m.temp();
-                Inst& q = m.emit(Op::kTxf, rdst(tap[t]), rsrc(ij), lis);
+                const uint32_t r = m.temp();
+                Inst& q = m.emit(Op::kTxf, rdst(r), rsrc(ij), lis);
                 q.unit = su, q.target = TexTarget::k2DArray;
                 if (sh) { // compare result for ref < texel, ref == texel, ref > texel
-                    const Src dv = rx(tap[t]);
+                    const Src dv = rx(r);
                     const uint32_t gt = op3(Op::kSel, 1, rx(op2(Op::kSeq, 1, rx(ref), dv)), pc(p2, 1), pc(p2, 2));
-                    m.emit(Op::kSel, rdst(tap[t], 1), rx(op2(Op::kSlt, 1, rx(ref), dv)), pc(p2, 0), rx(gt));
+                    m.emit(Op::kSel, rdst(r, 1), rx(op2(Op::kSlt, 1, rx(ref), dv)), pc(p2, 0), rx(gt));
                 }
-                if (t & 1) row[t >> 1] = lerp(vm, rsrc(tap[t - 1]), rsrc(tap[t]), rx(w));
-            }
-            lv[k] = lerp(vm, rsrc(row[0]), rsrc(row[1]), rx(w, 1));
-        }
-        const uint32_t v = lerp(vm, rsrc(lv[0]), rsrc(lv[1]), rx(frac));
+                return r;
+            };
+            const uint32_t t0 = tap(0), lv = op1(Op::kMov, vm, rsrc(t0));
+            m.emit(Op::kIf, {}, rx(lin));
+            const uint32_t t1 = tap(1), r0 = lerp(vm, rsrc(t0), rsrc(t1), rx(w));
+            const uint32_t t2 = tap(2), t3 = tap(3), r1 = lerp(vm, rsrc(t2), rsrc(t3), rx(w));
+            m.emit(Op::kMov, rdst(lv, vm), rsrc(lerp(vm, rsrc(r0), rsrc(r1), rx(w, 1))));
+            m.emit(Op::kEndIf);
+            return lv;
+        };
+        // the second level only with a blend weight
+        const uint32_t v = level(l0);
+        m.emit(Op::kIf, {}, rx(op2(Op::kSne, 1, rx(frac), cf(0))));
+        const uint32_t v1 = level(l1);
+        m.emit(Op::kMov, rdst(v, vm), rsrc(lerp(vm, rsrc(v), rsrc(v1), rx(frac))));
+        m.emit(Op::kEndIf);
         if (sh) // the compare result (r, 0, 0, 1) through the texture swizzle: r A + B
             m.emit(Op::kMad, rdst(res), rx(v), csrc(binding, pu + 3), csrc(binding, pu + 4));
         else
