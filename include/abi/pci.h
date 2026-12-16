@@ -54,6 +54,18 @@ struct PciBar {
 inline constexpr uint32_t kDevMapPciCfgWrite = 10; // aux[0]=bdf, aux[1]=offset >= kPciCfgDevSpecific, addr/len=PciCfgWrite
 inline constexpr uint32_t kDevMapEhciHandoff = 11; // aux[0]=bdf, aux[1]=EECP
 inline constexpr uint32_t kDevMapPciIntx     = 12; // aux[0]=bdf: MSI/MSI-X off, INTx on; returns the INTx IrqId
+inline constexpr uint32_t kDevMapPciRoutes   = 15; // addr/len=PciIrqRoute[]: all INTx routes, in place of earlier ones (kCapSuper)
+
+// Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
+struct PciIrqRoute {
+    uint32_t line;     // input of the interrupt controller
+    uint8_t  bus;
+    uint8_t  slot;
+    uint8_t  pin;      // 1 = INTA#
+    uint8_t  flags;
+};
+constexpr uint8_t kPciIrqLevel = 1u << 0;
+constexpr uint8_t kPciIrqLow   = 1u << 1;
 
 // Masked config write for the device owner (or kCapSuper).
 inline constexpr uint16_t kPciCfgDevSpecific = 0x40u;
@@ -138,9 +150,11 @@ constexpr uint16_t kPciExtCapIdRebar = 0x0015u; // Resizable BAR
 constexpr uint16_t kPciCmdIoSpace   = 1u << 0;
 constexpr uint16_t kPciCmdMemSpace  = 1u << 1;
 constexpr uint16_t kPciCmdBusMaster = 1u << 2;
+constexpr uint16_t kPciCmdIntxOff   = 1u << 10;
 
 // PCI Status Register bits
 constexpr uint16_t kPciStsCapList   = 1u << 4;
+constexpr uint16_t kPciStsInterrupt = 1u << 3;
 
 // Common PCI Vendor IDs
 constexpr uint16_t kPciVendVirtio   = 0x1AF4u;

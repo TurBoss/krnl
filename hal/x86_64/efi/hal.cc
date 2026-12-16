@@ -5,11 +5,13 @@
 #include "hal/hal.h"
 #include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
+#include "../../common/x86_fault.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
 #include "../../common/x86_clock.h"
 #include "../../common/x86_idle.h"
+#include "../../common/x86_ioapic.h"
 #include "../../common/x86_stopwatch.h"
 #include "../../common/x86_timer.h"
 #include "../../common/direct_map.h"
@@ -32,12 +34,7 @@ void hal_lapic_timer_entry();
 void hal_spurious_entry();
 void hal_int80_entry();
 void hal_syscall_entry();
-void hal_exc_gp_entry();
-void hal_exc_db_entry();
-void hal_exc_bp_entry();
-void hal_exc_pf_entry();
-void hal_exc_err_entry();
-void hal_exc_default_entry();
+extern const uint8_t hal_exception_entries[];
 extern uint8_t hal_ap_trampoline_start[];
 extern uint8_t hal_ap_trampoline_end[];
 }
@@ -161,23 +158,9 @@ uint64_t g_ioapic_base = 0;
 uint64_t g_pcie_ecam_base = 0;
 uint8_t  g_pcie_ecam_start_bus = 0;
 uint8_t  g_pcie_ecam_end_bus = 0;
-uint32_t g_irq_to_gsi[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
-bool     g_use_ioapic = false;
+hal::x86::IoApic g_ioapic{};
 hal::x86::Lapic g_lapic{};
 uint32_t boot_apic_id();
-
-inline void ioapic_w32(uint32_t reg, uint32_t val) {
-    *reinterpret_cast<volatile uint32_t*>(g_ioapic_base + 0x00) = reg;
-    *reinterpret_cast<volatile uint32_t*>(g_ioapic_base + 0x10) = val;
-}
-
-void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, uint32_t mode) {
-    if (g_ioapic_base == 0 || gsi >= 24) return;
-    uint32_t lo = vector | mode;
-    if (masked)    lo |= (1u << 16);              // Mask bit
-    ioapic_w32(0x10u + gsi * 2u + 1u, boot_apic_id() << 24);
-    ioapic_w32(0x10u + gsi * 2u, lo);
-}
 
 hal::AcpiInfo g_acpi{};
 hal::HpetState g_hpet{};
@@ -195,9 +178,6 @@ void init_acpi_from_rsdp(uint64_t rsdp_pa) {
     g_pcie_ecam_base    = g_acpi.ecam_base;
     g_pcie_ecam_start_bus = static_cast<uint8_t>(g_acpi.ecam_start_bus);
     g_pcie_ecam_end_bus = static_cast<uint8_t>(g_acpi.ecam_end_bus);
-    for (uint32_t irq = 0; irq < 16u; ++irq) {
-        g_irq_to_gsi[irq]    = g_acpi.iso_gsi[irq];
-    }
 }
 
 void probe_acpi_madt(EfiSystemTable* st) {
@@ -232,24 +212,14 @@ void init_ioapic() {
     // Mask legacy 8259A PIC completely and route hardware IRQs via ACPI IOAPIC.
     outb(kPic1Data, 0xFF);
     outb(kPic2Data, 0xFF);
-    for (uint32_t g = 0; g < 24; ++g) {
-        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + g), true, 0);
-    }
-    // Unmask PIT timer IRQ 0 (mapped through MADT ISO, typically GSI 2 -> vector 0x20).
-    ioapic_set_redir(g_irq_to_gsi[0], 0x20, false, 0);
-    g_use_ioapic = true;
+    g_ioapic.init(g_ioapic_base, g_acpi, boot_apic_id());
 }
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= hal::x86::kMsiFirstIrq) {
         return g_lapic.active(); // Edge-triggered MSI/MSI-X delivered directly to LAPIC
     }
-    if (g_use_ioapic) {
-        if (irq >= 24u) return false;
-        const uint32_t gsi = (irq < 16u) ? g_irq_to_gsi[irq] : irq;
-        ioapic_set_redir(gsi, static_cast<uint8_t>(0x20u + irq), false, hal::ioapic_line_mode(g_acpi, irq));
-        return true;
-    }
+    if (g_ioapic.active()) return g_ioapic.open(irq);
     if (irq >= 16u) return false;
     if (irq < 8) {
         outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
@@ -362,6 +332,7 @@ struct alignas(64) Cpu {
     uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
     Tss64 tss;
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
+    alignas(16) uint8_t fault_stack[4096]; // NMI, double fault, machine check
 };
 static_assert(__builtin_offsetof(Cpu, id) == 0 && __builtin_offsetof(Cpu, kstack_top) == 8 &&
               __builtin_offsetof(Cpu, user_rsp_scratch) == 16 && __builtin_offsetof(Cpu, self) == 24);
@@ -397,6 +368,7 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     c.loaded_aspace = 0xFFFFFFFFu;
 
     c.tss.rsp0 = c.kstack_top;
+    c.tss.ist[0] = reinterpret_cast<uint64_t>(&c.fault_stack[sizeof(c.fault_stack)]);
     // Pre-initialize the allowed I/O bitmap once and toggle iomap_base in O(1).
     c.tss.iomap[8192] = 0xFFu;
     auto deny = [&](uint16_t port) { c.tss.iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
@@ -846,18 +818,19 @@ void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
     g_idt[vec].zero        = 0;
 }
 
+void init_machine_check(uint32_t cpu) {
+    if (!hal::x86::mca_init(console_putc, cpu)) return;
+    uint64_t cr4 = 0;
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    asm volatile("mov %0, %%cr4" : : "r"(cr4 | hal::x86::kCr4Mce) : "memory");
+}
+
+constexpr uint32_t kFaultStackVectors[3] = {hal::x86::kVecNmi, hal::x86::kVecDoubleFault, hal::x86::kVecMachineCheck};
+
 void init_idt_and_pic() {
-    for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
-    set_idt_gate(1,  hal_exc_db_entry, 0x8E);
-    set_idt_gate(3,  hal_exc_bp_entry, 0xEE);
-    set_idt_gate(8,  hal_exc_err_entry, 0x8E);
-    set_idt_gate(10, hal_exc_err_entry, 0x8E);
-    set_idt_gate(11, hal_exc_err_entry, 0x8E);
-    set_idt_gate(12, hal_exc_err_entry, 0x8E);
-    set_idt_gate(13, hal_exc_gp_entry, 0x8E);
-    set_idt_gate(14, hal_exc_pf_entry, 0x8E);
-    set_idt_gate(17, hal_exc_err_entry, 0x8E);
-    set_idt_gate(21, hal_exc_err_entry, 0x8E);
+    for (uint32_t v = 0; v < 32; ++v)
+        set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_exception_entries + v * 16u)), v == 3 ? 0xEE : 0x8E);
+    for (const uint32_t* v = kFaultStackVectors; v != kFaultStackVectors + 3; ++v) g_idt[*v].ist = 1;
     for (uint32_t v = 0x20; v <= hal::x86::kMsiLastVector; ++v) {
         if (v < 0x38 || v >= hal::x86::kMsiFirstVector)
             set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_vector_entries + (v - 0x20) * 16u)), 0x8E);
@@ -1380,7 +1353,7 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
     if (g_acpi_lapic_addr != 0) {
         r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi_lapic_addr).s(" ioapic=").x(g_ioapic_base);
-        r.s(" iso0=").u(g_irq_to_gsi[0]);
+        r.s(" iso0=").u(g_acpi.iso_gsi[0]);
         if (g_pcie_ecam_base != 0) {
             r.s(" ecam=").x(g_pcie_ecam_base).s(" buses=").u(g_pcie_ecam_start_bus).s("..").u(g_pcie_ecam_end_bus);
         }
@@ -1741,6 +1714,15 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
     outl(0xCFC, val);
 }
 
+// The 8259A only has the ISA interrupts, and the firmware has set their modes.
+hal::IrqId irq_of_line(uint32_t line) {
+    return g_ioapic.active() ? g_ioapic.irq_of(line) : line < 16u ? line : 0u;
+}
+
+void irq_set_mode(hal::IrqId irq, bool level, bool active_low) {
+    if (g_ioapic.active()) g_ioapic.set_mode(irq, level, active_low);
+}
+
 uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin, uint8_t legacy_irq) {
     uint8_t cur_bus = bus;
     uint8_t cur_slot = slot;
@@ -1776,7 +1758,7 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
     if (cur_bus == 0u) {
         uint32_t gsi = 0;
         if (hal::acpi_lookup_pci_gsi(g_acpi, cur_slot, cur_pin, &gsi)) {
-            if (g_use_ioapic ? (gsi < 24u) : (gsi < 16u)) {
+            if (gsi < (g_ioapic.active() ? hal::x86::IoApic::kLines : 16u)) {
                 return gsi;
             }
         }
@@ -1907,9 +1889,39 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     init_syscall_msrs();
     init_pat();
+    init_machine_check(cpu->id);
     g_clock.compare(false);
     entry(cpu->id);
     cpu_idle();
+}
+
+void report_kernel_fault(const TrapFrame64& f, uint32_t cpu) {
+    uint64_t cr2 = 0, cr3 = 0;
+    asm volatile("mov %%cr2, %0\n mov %%cr3, %1" : "=r"(cr2), "=r"(cr3));
+    const hal::x86::FaultReg regs[] = {
+        {"rip", f.rip}, {"image", reinterpret_cast<uint64_t>(&__ImageBase[0])}, {"error", f.error_code}, {"cr2", cr2},
+        {"cr3", cr3}, {"cs", f.cs}, {"rflags", f.rflags}, {"rsp", f.rsp},
+        {"rax", f.rax}, {"rbx", f.rbx}, {"rcx", f.rcx}, {"rdx", f.rdx},
+        {"rsi", f.rsi}, {"rdi", f.rdi}, {"rbp", f.rbp}, {"r8", f.r8},
+        {"r9", f.r9}, {"r10", f.r10}, {"r11", f.r11}, {"r12", f.r12},
+        {"r13", f.r13}, {"r14", f.r14}, {"r15", f.r15},
+    };
+    const Cpu& c = g_cpu[cpu];
+    const uint64_t lo = reinterpret_cast<uint64_t>(&c.stack[0]), hi = lo + sizeof(c.stack);
+    uint64_t end = 0;
+    if ((f.cs & 3u) == 0) end = f.rsp >= lo && f.rsp < hi ? hi : g_kernel_identity_limit;
+    hal::x86::fault_report(console_putc, static_cast<uint32_t>(f.vector), cpu, regs, sizeof(regs) / sizeof(regs[0]), f.rsp, end);
+}
+
+extern "C" [[noreturn]] void hal_fatal_handler(const TrapFrame64* frame) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(frame);
+    uint32_t cpu = 0;
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(&g_cpu[c].fault_stack[0]);
+        if (at >= lo && at < lo + sizeof(Cpu::fault_stack)) cpu = c;
+    }
+    report_kernel_fault(*frame, cpu);
+    halt();
 }
 
 extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
@@ -1935,7 +1947,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
-        if (g_use_ioapic) g_lapic.eoi();
+        if (g_ioapic.active()) g_lapic.eoi();
         else outb(kPic1Cmd, 0x20);
         if ((g_clock_from_pit || !g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
@@ -1944,9 +1956,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 
     if (frame->vector >= 0x21 && frame->vector <= 0x37) {
         const uint32_t irq = static_cast<uint32_t>(frame->vector - 0x20);
-        if (g_use_ioapic) {
-            const uint32_t gsi = (irq < 16u) ? g_irq_to_gsi[irq] : irq;
-            ioapic_set_redir(gsi, static_cast<uint8_t>(frame->vector), true, hal::ioapic_line_mode(g_acpi, irq));
+        if (g_ioapic.active()) {
+            g_ioapic.mask(irq);
             g_lapic.eoi();
         } else if (irq < 16u) {
             if (irq < 8) {
@@ -2002,6 +2013,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
             frame->rip = ip;
             return 0;
         }
+        report_kernel_fault(*frame, me.id);
         halt();
     }
 
@@ -2066,6 +2078,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 
     hal::x86::sideband_init(pci_read32, pci_write32);
     g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
+    init_machine_check(0);
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -2112,6 +2125,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
             return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); });
         },
         .pci_route_irq = pci_route_irq,
+        .irq_of_line = irq_of_line,
+        .irq_set_mode = irq_set_mode,
         .msi_alloc = msi_alloc,
         .msi_free = msi_free,
         .map_mmio = map_mmio,

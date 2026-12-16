@@ -12,12 +12,7 @@
 .global hal_ipi_entry
 .global hal_lapic_timer_entry
 .global hal_spurious_entry
-.global hal_exc_gp_entry
-.global hal_exc_db_entry
-.global hal_exc_bp_entry
-.global hal_exc_pf_entry
-.global hal_exc_err_entry
-.global hal_exc_default_entry
+.global hal_exception_entries
 .global hal_ap_trampoline_start
 .global hal_ap_trampoline_end
 .global hal_rdmsr_safe
@@ -125,35 +120,19 @@ hal_lapic_timer_entry:
 hal_spurious_entry:
     iret
 
-hal_exc_db_entry:
-    pushl $0              /* dummy error code */
-    pushl $1              /* #DB */
+/* Entries of the exceptions 0..31, 16 bytes each */
+.balign 16
+hal_exception_entries:
+.set vec, 0
+.rept 32
+    .balign 16
+    .if !(vec == 8 || (vec >= 10 && vec <= 14) || vec == 17 || vec == 21 || vec == 29 || vec == 30)
+    pushl $0              /* the CPU pushes no error code */
+    .endif
+    pushl $vec
     jmp hal_trap_common
-
-hal_exc_bp_entry:
-    pushl $0              /* dummy error code */
-    pushl $3              /* #BP */
-    jmp hal_trap_common
-
-hal_exc_gp_entry:
-    /* CPU already pushed error code */
-    pushl $13             /* #GP */
-    jmp hal_trap_common
-
-hal_exc_pf_entry:
-    /* CPU already pushed error code */
-    pushl $14             /* #PF */
-    jmp hal_trap_common
-
-hal_exc_err_entry:
-    /* CPU already pushed error code (vectors 8, 10, 11, 12, 17, 21) */
-    pushl $0xFE
-    jmp hal_trap_common
-
-hal_exc_default_entry:
-    pushl $0              /* dummy error code */
-    pushl $0xFF           /* generic exception */
-    jmp hal_trap_common
+    .set vec, vec + 1
+.endr
 
 hal_trap_common:
     cld

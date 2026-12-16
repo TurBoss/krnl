@@ -5,7 +5,7 @@
 
 | Directory | Contents |
 |---|---|
-| `acpi/core` | AML interpreter (`aml.*`), devices and resource templates (`device.*`), FADT, embedded controller (`ec.*`), events (`events.*`). Free of system calls: hardware is reached through `acpi::Machine`, so it also runs on the host. |
+| `acpi/core` | AML interpreter (`aml.*`), devices and resource templates (`device.*`), FADT, embedded controller (`ec.*`), events (`events.*`), interrupt routes of the PCI buses (`pci_routes.*`). Free of system calls: hardware is reached through `acpi::Machine`, so it also runs on the host. |
 | `acpi/acpi-srv` | The service: table loading, hardware access (`hardware.*`), the files |
 | `acpi/client` | `acpi::Client` for drivers and tools: run methods, find devices |
 | `acpi/drivers/*` | Drivers of ACPI devices |
@@ -16,7 +16,7 @@
 2. init starts `devmgr` and `acpi-srv` on machines with ACPI and waits until `/acpi` answers. `usb-srv` comes after
    that, because start methods may switch devices off: a MacBook Air turns five UHCI controllers off in `\_SB._INI`.
 3. `acpi-srv` loads the DSDT and all SSDTs, runs `_INI`, `_REG` and `_PIC` (I/O APIC mode), takes the
-   hardware over from the firmware and claims the SCI.
+   hardware over from the firmware and claims the SCI. Then it hands the interrupt routes of the PCI buses to the kernel.
 4. It writes `acpi` to `/dev/drivers`. devmgr then reads `/acpi/devices` and starts the drivers of
    `kAcpiTable` (`srv/devmgr/main.cc`), which match a `_HID` or `_CID`. An entry without an id is started on
    every machine with ACPI.
@@ -25,6 +25,24 @@ The boot option `acpi=tables` leaves out the steps 3 and 4. The tables and `/acp
 method that does harm.
 
 The PCI scan of devmgr happens when `/dev/drivers` is first read, as before.
+
+## Interrupt routes
+
+`pci_routes()` reads `_PRT` of every host bridge in segment 0 and of the bridges below it. This has to wait for `_PIC`,
+since `_PRT` is usually a method that returns other lines for the I/O APIC. An entry gives a line, or names an interrupt
+link (`PNP0C0F`). A link keeps the line of its `_CRS` when `_PRS` offers it; otherwise it gets the least used one
+through `_SRS`.
+
+The kernel takes the list with `kDevMapPciRoutes`. It knows no ACPI: an entry is bus, device, pin, line, trigger and
+polarity. Functions behind a bridge without entries use those of the bridge, with the pin rotated by the slot. Drivers
+that started earlier keep their interrupt, so their function only gets the new line for `kDevMapPciIntx`. A line stays
+masked until a driver claims it, and the MADT has priority for the lines it describes.
+
+When an interrupt comes back all the time, the kernel reads the interrupt status of the functions on the line (PCI 2.3):
+- A function that has no driver for its interrupt is switched off: `[kern] irq 16: switched off in 00:19.0, which has no driver for it`.
+- If no function wants one, the route or the polarity is wrong. The same goes for a function whose driver has kept
+  another line. The line is then opened only every 20 ms, which is enough for the devices on it:
+  `[kern] irq 19: never ends, now opened every 20 ms only`.
 
 ## Files
 
@@ -78,7 +96,9 @@ Events:
 ## Limits
 
 - x86 and x86_64 only. ACPI on ARM needs a HAL that starts from UEFI.
-- The kernel still looks up `_S5` and `_PRT` on its own when it boots, before any service runs.
+- The kernel still looks up `_S5` on its own when it boots, and a `_PRT` that is a package, for the drivers that start
+  before `acpi-srv`.
+- Interrupt lines beyond the first 24 and PCI segments other than 0 are not supported.
 - Of the platform communication channels (PCCT), types 0 to 2 are supported, for `_CPC` only. AML cannot access them.
 - Speed control of the CPUs: see [power-management.md](power-management.md) for what `_CPC` and `_PSS` support.
 - `_PTS` is not called before power-off. There are no drivers for batteries, AC adapters and thermal zones yet.
@@ -89,6 +109,9 @@ Events:
   test data (9183 objects) evaluate without an error.
 - `scripts/test-acpi.cc` (part of `scripts/test.sh`, needs `iasl`): methods, resources, and the embedded controller
   and events against a modelled controller.
+- The interrupt routes of 48 x86 DSDTs in QEMU's test data and of a MacBook Air (Sandy Bridge)
+  evaluate without an error. On q35, EHCI and UHCI work on lines 16 to 19. A PCI serial card without a driver and one
+  that the chipset sends to a wrong line tested the two cases of endless interrupts.
 - QEMU: an extra SSDT (`-acpitable file=`) with `_PDC` and `_CST`, the power button (`system_powerdown`), and PCI
   hotplug on the `pc` machine, which arrives as `\_SB.PCI0.SE0 0x1` in `/acpi/event`.
 - Not tested on real machines yet.

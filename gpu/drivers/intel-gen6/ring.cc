@@ -146,9 +146,12 @@ void engines_stop(Device& d) {
     for (const auto& [base, reset] : kEngines) {
         // Shaders may still run when the ring is empty or disabled.
         d.wr(base + reg::kMiMode, intel::masked_en(reg::kStopRing));
-        if (!d.wait(base + reg::kMiMode, reg::kModeIdle, reg::kModeIdle, 5000)) {
+        const bool idle = d.wait(base + reg::kMiMode, reg::kModeIdle, reg::kModeIdle, 5000);
+        // An idle engine keeps state, too, that the next commands would meet.
+        if (!idle || d.hsw()) {
             d.wr(reg::kGdrst, reset);
-            d.log("ring: reset of a busy engine ", base, " done ", d.wait(reg::kGdrst, reset, 0, 5000));
+            const bool done = d.wait(reg::kGdrst, reset, 0, 5000);
+            if (!idle || !done) d.log(idle ? "ring: reset of engine " : "ring: reset of a busy engine ", base, " done ", done);
         }
         d.wr(base + reg::kRingCtl, 0);
         (void)d.rd(base + reg::kRingCtl);
