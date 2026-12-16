@@ -334,7 +334,8 @@ enum class GpuCmdOp : uint16_t {
     // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
     // kPipeSetSampler addresses the compute shader. Commands run in order: a dispatch's writes are visible to
     // every later command.
-    kPipeSetStorageBuffer = 0x0230, // [hdr, stage, slot, buf_handle (kPipeNone), offset, size]: read/write range
+    kPipeSetStorageBuffer = 0x0230, // [hdr, stage, slot, buf_handle (kPipeNone), offset, size]: read/write range;
+                                  //  stages 0, 1 and 3 (read only) when PipeCaps::max_gfx_storage_bufs, slot below it
     kPipeSetImage       = 0x0231, // [hdr, stage, slot, tex_handle (kPipeNone), fmt (PipeFmt), level, first_layer,
                                   //  layers (0 = to the end)]: texel load, store and atomics on one level
     kPipeDispatch       = 0x0232, // [hdr, groups_x, groups_y, groups_z] runs the bound compute shader
@@ -502,6 +503,10 @@ struct PipeCaps {
     // Sample locations of 2, 4, 8 and 16 samples, x | y << 4 in 1/16 pixel from the top-left corner of a
     // pixel in memory; a count with all zero entries has the standard locations (gpu::pipe::sample_positions)
     uint8_t sample_pos[4][16];
+    // kPipeSetStorageBuffer slots of each graphics stage, read only; 0 = graphics stages read storage buffers
+    // through constant buffers (gpu::shader::kMaxStorageBufferBytes)
+    uint32_t max_gfx_storage_bufs;
+    uint32_t max_storage_range; // bytes of one storage buffer binding in every stage; 0 = kMaxStorageBufferBytes
     // What PipeLevel::kFixed hardware does, one bit per enumerator; all 0 on the other levels
     uint32_t env_ops;              // PipeEnvOp
     uint32_t blend_src, blend_dst; // PipeBlendFactor
@@ -510,7 +515,7 @@ struct PipeCaps {
     uint32_t tex_wraps;            // PipeWrap
     uint32_t fixed_flags;          // kPipeFixed*
 };
-static_assert(sizeof(PipeCaps) == 252);
+static_assert(sizeof(PipeCaps) == 260);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 
