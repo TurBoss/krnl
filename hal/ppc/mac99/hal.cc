@@ -424,10 +424,13 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"ctr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, ctr)), 4, hal::RegRole::kGp},
     {"cr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, cr)), 4, hal::RegRole::kStatus},
     {"xer", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, xer)), 4, hal::RegRole::kStatus},
-    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, srr1)), 4, hal::RegRole::kStatus},
+    {"msr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, srr1)), 4, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -643,6 +646,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

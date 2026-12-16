@@ -18,7 +18,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 13;
+inline constexpr uint32_t kAbiVersion = 14;
 inline constexpr size_t kMaxBootModules = 64;
 inline constexpr AspaceId kInvalidAspace = 0;
 
@@ -70,6 +70,7 @@ struct RegDesc {
     uint16_t off;
     uint8_t bytes;
     RegRole role;
+    uint64_t writable = ~0ULL; // bits a debugger may change
 };
 inline bool ctx_reg_from_table(const RegDesc* t, size_t n, const TaskContext* ctx, uint32_t idx, CtxReg& out) {
     if (!ctx || idx >= n) return false;
@@ -82,6 +83,19 @@ inline bool ctx_reg_from_table(const RegDesc* t, size_t n, const TaskContext* ct
         v = w;
     }
     out = {t[idx].name, static_cast<Word>(v), t[idx].role};
+    return true;
+}
+inline bool ctx_set_reg_from_table(const RegDesc* t, size_t n, TaskContext* ctx, uint32_t idx, Word value) {
+    if (idx >= n || t[idx].writable == 0) return false;
+    uint8_t* p = ctx->storage + t[idx].off;
+    auto merge = [&](auto w) {
+        const auto mask = static_cast<decltype(w)>(t[idx].writable);
+        __builtin_memcpy(&w, p, sizeof(w));
+        w = (w & ~mask) | (static_cast<decltype(w)>(value) & mask);
+        __builtin_memcpy(p, &w, sizeof(w));
+    };
+    if (t[idx].bytes == 8) merge(uint64_t{});
+    else merge(uint32_t{});
     return true;
 }
 
@@ -227,6 +241,8 @@ struct HalOps {
     // Physical-memory byte copy (for ELF loading into non-active aspaces) & user-VA copy.
     void (*phys_write)(PhysAddr pa, const void* src, size_t len);
     void (*phys_zero)(PhysAddr pa, size_t len);
+    // Makes all CPUs fetch code changed with phys_write; null where that needs nothing more.
+    void (*icache_sync)(PhysAddr pa, size_t len) = nullptr;
     bool (*copy_from_user)(void* dst, VirtAddr src_user, size_t len);
     bool (*copy_to_user)(VirtAddr dst_user, const void* src, size_t len);
 
@@ -242,6 +258,8 @@ struct HalOps {
     void (*ctx_load)(const TaskContext* ctx) = nullptr;
     // Saved user register idx (0..) for fault reports; false past the last one.
     bool (*ctx_reg)(const TaskContext* ctx, uint32_t idx, CtxReg& out);
+    // Changes a saved register for a debugger, but no bits with effect on privileges; false for read-only ones.
+    bool (*ctx_set_reg)(TaskContext* ctx, uint32_t idx, Word value);
     void (*task_grant_io)(TaskContext* ctx);
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();

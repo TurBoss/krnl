@@ -522,6 +522,14 @@ void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
 }
 
+void icache_sync(hal::PhysAddr, size_t) {
+    register uintptr_t a0 asm("a0") = 0;
+    register uintptr_t a1 asm("a1") = ~uintptr_t{0}; // all harts
+    register uintptr_t a6 asm("a6") = 0;
+    register uintptr_t a7 asm("a7") = 0x52464E43;
+    asm volatile("fence rw, rw; fence.i; ecall" : "+r"(a0), "+r"(a1) : "r"(a6), "r"(a7) : "memory");
+}
+
 void phys_zero(hal::PhysAddr pa, size_t len) {
     auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
     for (size_t i = 0; i < len; ++i) d[i] = 0;
@@ -696,10 +704,13 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"t4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t4)), 8, hal::RegRole::kGp},
     {"t5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t5)), 8, hal::RegRole::kGp},
     {"t6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t6)), 8, hal::RegRole::kGp},
-    {"sstatus", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, sstatus)), 8, hal::RegRole::kStatus},
+    {"sstatus", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, sstatus)), 8, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -928,6 +939,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .icache_sync = icache_sync,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
@@ -938,6 +950,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

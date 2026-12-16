@@ -138,11 +138,14 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"i4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[4])), 8, hal::RegRole::kGp},
     {"i5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[5])), 8, hal::RegRole::kGp},
     {"i7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[7])), 8, hal::RegRole::kGp},
-    {"tstate", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, tstate)), 8, hal::RegRole::kStatus},
+    {"tstate", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, tstate)), 8, hal::RegRole::kStatus, 0xFF00000000},
     {"y", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, y)), 8, hal::RegRole::kGp},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 static_assert(sizeof(TrapFrame64) == 320, "TrapFrame64 must be 320 bytes");
 static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext::storage), "TaskContext::storage too small for SPARC64");
@@ -543,6 +546,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .ctx_set_tls = ctx_set_tls,
         .ctx_get_tls = ctx_get_tls,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

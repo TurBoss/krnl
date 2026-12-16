@@ -1153,11 +1153,15 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"r13", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r13)), 8, hal::RegRole::kGp},
     {"r14", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r14)), 8, hal::RegRole::kGp},
     {"r15", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r15)), 8, hal::RegRole::kGp},
-    {"rflags", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rflags)), 8, hal::RegRole::kStatus},
-    {"err", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, error_code)), 8, hal::RegRole::kStatus},
+    {"rflags", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rflags)), 8, hal::RegRole::kStatus, 0xCD5},
+    {"err", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, error_code)), 8, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    reinterpret_cast<TrapFrame64*>(ctx)->vector = 0; // SYSRET would lose RCX and R11
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
@@ -2054,6 +2058,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

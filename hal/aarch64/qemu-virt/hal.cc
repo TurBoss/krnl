@@ -475,6 +475,14 @@ void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
 }
 
+void icache_sync(hal::PhysAddr pa, size_t len) {
+    uint64_t ctr = 0;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = 4u << (ctr >> 16 & 15u), end = phys_ptr(pa) + len;
+    for (uintptr_t a = phys_ptr(pa) & ~(line - 1u); a < end; a += line) asm volatile("dc cvau, %0" : : "r"(a) : "memory");
+    asm volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
+}
+
 void phys_zero(hal::PhysAddr pa, size_t len) {
     auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
     for (size_t i = 0; i < len; ++i) d[i] = 0;
@@ -698,10 +706,13 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"x26", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[26])), 8, hal::RegRole::kGp},
     {"x27", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[27])), 8, hal::RegRole::kGp},
     {"x28", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[28])), 8, hal::RegRole::kGp},
-    {"spsr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, spsr_el1)), 8, hal::RegRole::kStatus},
+    {"spsr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, spsr_el1)), 8, hal::RegRole::kStatus, 0xF0000000},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -953,6 +964,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .icache_sync = icache_sync,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
@@ -963,6 +975,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
