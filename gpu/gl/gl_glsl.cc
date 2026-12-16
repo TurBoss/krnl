@@ -1117,6 +1117,7 @@ float read_comp(const uint8_t* p, GLenum type, bool norm) {
         return norm ? static_cast<float>(v / 4294967295.0) : static_cast<float>(v);
     }
     case GL_DOUBLE: { double v; __builtin_memcpy(&v, p, 8); return static_cast<float>(v); }
+    case GL_FIXED: { int32_t v; __builtin_memcpy(&v, p, 4); return static_cast<float>(v) / 65536.0f; } // s15.16, never normalized
     default: { float v; __builtin_memcpy(&v, p, 4); return v; }
     }
 }
@@ -3719,6 +3720,15 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_VERTEX_UNIFORM_COMPONENTS:
     case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: *params = static_cast<GLint>(sl::stage_uniform_components(o)); return true;
     case GL_MAX_VARYING_FLOATS: *params = static_cast<GLint>(o.max_varying_vec4s * 4u); return true;
+    // GL_ARB_ES2_compatibility: vec4 counts, an online compiler and no binary formats
+    case GL_MAX_VERTEX_UNIFORM_VECTORS:
+    case GL_MAX_FRAGMENT_UNIFORM_VECTORS: *params = static_cast<GLint>(sl::stage_uniform_components(o) / 4u); return true;
+    case GL_MAX_VARYING_VECTORS: *params = static_cast<GLint>(o.max_varying_vec4s); return true;
+    case GL_SHADER_COMPILER: *params = GL_TRUE; return true;
+    case GL_NUM_SHADER_BINARY_FORMATS: *params = 0; return true;
+    case GL_SHADER_BINARY_FORMATS: return true;
+    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: *params = GL_RGBA; return true;
+    case GL_IMPLEMENTATION_COLOR_READ_TYPE: *params = GL_UNSIGNED_BYTE; return true;
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
     case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
     default: return false;
@@ -3731,6 +3741,29 @@ using namespace glint;
 namespace sl = gpu::shader::glsl;
 
 // --- GL 2.0 API ---------------------------------------------------------------------------------
+
+// GL_ARB_ES2_compatibility: the compiler stays resident, no binary formats; all precisions are IEEE single floats
+// and 32-bit integers.
+void glReleaseShaderCompiler() { (void)begin_reject(); }
+
+void glShaderBinary(GLsizei count, const GLuint* shaders, GLenum, const void*, GLsizei length) {
+    if (begin_reject()) return;
+    if (count < 0 || length < 0) return set_err(GL_INVALID_VALUE);
+    for (GLsizei i = 0; i < count; ++i) {
+        const GLuint sh = shaders ? shaders[i] : 0u;
+        if (!glIsShader(sh)) return set_err(glIsProgram(sh) ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
+    }
+    set_err(GL_INVALID_ENUM);
+}
+
+void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint* range, GLint* precision) {
+    if (begin_reject()) return;
+    if (shadertype != GL_VERTEX_SHADER && shadertype != GL_FRAGMENT_SHADER) return set_err(GL_INVALID_ENUM);
+    const bool fl = precisiontype >= GL_LOW_FLOAT && precisiontype <= GL_HIGH_FLOAT;
+    if (!fl && (precisiontype < GL_LOW_INT || precisiontype > GL_HIGH_INT)) return set_err(GL_INVALID_ENUM);
+    if (range) range[0] = fl ? 127 : 31, range[1] = fl ? 127 : 30;
+    if (precision) *precision = fl ? 23 : 0;
+}
 
 GLuint glCreateShader(GLenum type) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), 0u;
@@ -4085,7 +4118,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
     if (begin_reject()) return;
     if (index >= kMaxAttribs || size < 1 || size > 4 || stride < 0) return set_err(GL_INVALID_VALUE);
     if (type != GL_BYTE && type != GL_UNSIGNED_BYTE && type != GL_SHORT && type != GL_UNSIGNED_SHORT &&
-        type != GL_INT && type != GL_UNSIGNED_INT && type != GL_FLOAT && type != GL_DOUBLE)
+        type != GL_INT && type != GL_UNSIGNED_INT && type != GL_FLOAT && type != GL_DOUBLE && type != GL_FIXED)
         return set_err(GL_INVALID_ENUM);
     GlContext::GlAttrib& a = ctx().attribs[index];
     a.size = size, a.type = type, a.normalized = normalized != GL_FALSE, a.stride = stride;

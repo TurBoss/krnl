@@ -1351,6 +1351,8 @@ void glDepthRange(GLclampd znear, GLclampd zfar) {
     ctx().vp.max_depth = clamp01(static_cast<float>(zfar));
 }
 
+void glDepthRangef(GLfloat n, GLfloat f) { glDepthRange(n, f); }
+
 void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     if (gl_compile([=] { glScissor(x, y, width, height); })) return;
     if (width < 0 || height < 0) { set_err(GL_INVALID_VALUE); return; }
@@ -1436,6 +1438,8 @@ void glClearColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf a) {
                       (static_cast<uint32_t>(clamp_u8(g_c)) << 8) |
                       static_cast<uint32_t>(clamp_u8(b));
 }
+
+void glClearDepthf(GLfloat d) { glClearDepth(d); }
 
 void glClearDepth(GLclampd depth) {
     if (gl_compile([=] { glClearDepth(depth); })) return;
@@ -2181,7 +2185,7 @@ const GLubyte* glGetString(GLenum name) {
                      " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil GL_EXT_stencil_wrap"            \
                      " GL_ARB_texture_rectangle GL_EXT_texture_rectangle GL_NV_texture_rectangle"   \
                      " GL_ARB_texture_non_power_of_two GL_ARB_depth_texture GL_ARB_shadow GL_EXT_shadow_funcs"  \
-                     " GL_ARB_vertex_program GL_ARB_fragment_program GL_EXT_fog_coord"
+                     " GL_ARB_vertex_program GL_ARB_fragment_program GL_EXT_fog_coord GL_ARB_ES2_compatibility"
 #define KRNL_GL_EXT_CUBE " GL_ARB_texture_cube_map GL_EXT_texture_cube_map"
 #define KRNL_GL_EXT_OQ " GL_ARB_occlusion_query"
         // Blits, packed depth/stencil, the ARB framebuffer object rules, cube maps and rectangles need the
@@ -4876,20 +4880,30 @@ void glDisableClientState(GLenum array) {
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = false;
 }
 
+// Sizes and types of GL 2.1 table 2.4; GL_FIXED is only a generic attribute type (GL_ARB_ES2_compatibility)
 void glVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (begin_reject()) return;
+    if (size < 2 || size > 4 || stride < 0) return set_err(GL_INVALID_VALUE);
+    if (type != GL_SHORT && type != GL_INT && type != GL_FLOAT && type != GL_DOUBLE) return set_err(GL_INVALID_ENUM);
     ctx().va_pos_sz = size; ctx().va_pos_type = type; ctx().va_pos_stride = stride;
     ctx().va_pos_ptr = ptr; ctx().va_pos_vbo = ctx().bound_vbo;
 }
 
 void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (begin_reject()) return;
+    if (size < 3 || size > 4 || stride < 0) return set_err(GL_INVALID_VALUE);
+    if (type != GL_BYTE && type != GL_UNSIGNED_BYTE && type != GL_SHORT && type != GL_UNSIGNED_SHORT && type != GL_INT &&
+        type != GL_UNSIGNED_INT && type != GL_FLOAT && type != GL_DOUBLE)
+        return set_err(GL_INVALID_ENUM);
     ctx().va_col_sz = size; ctx().va_col_type = type; ctx().va_col_stride = stride;
     ctx().va_col_ptr = ptr; ctx().va_col_vbo = ctx().bound_vbo;
 }
 
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (begin_reject()) return;
+    if (stride < 0) return set_err(GL_INVALID_VALUE);
+    if (type != GL_BYTE && type != GL_SHORT && type != GL_INT && type != GL_FLOAT && type != GL_DOUBLE)
+        return set_err(GL_INVALID_ENUM);
     ctx().va_norm_type = type; ctx().va_norm_stride = stride;
     ctx().va_norm_ptr = ptr; ctx().va_norm_vbo = ctx().bound_vbo;
 }
@@ -5960,6 +5974,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glClear),
         GL_PROC(glClearColor),
         GL_PROC(glClearDepth),
+        GL_PROC(glClearDepthf),
         GL_PROC(glClearStencil),
         GL_PROC(glClientActiveTexture),
         GL_PROC_ALIAS(glClientActiveTextureARB, glClientActiveTexture),
@@ -5992,6 +6007,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDepthFunc),
         GL_PROC(glDepthMask),
         GL_PROC(glDepthRange),
+        GL_PROC(glDepthRangef),
         GL_PROC(glDisable),
         GL_PROC(glDisableClientState),
         GL_PROC(glDrawArrays),
@@ -6308,6 +6324,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetShaderiv),
         GL_PROC(glGetShaderInfoLog),
         GL_PROC(glGetShaderSource),
+        GL_PROC(glGetShaderPrecisionFormat),
+        GL_PROC(glReleaseShaderCompiler),
+        GL_PROC(glShaderBinary),
         GL_PROC(glCreateProgram),
         GL_PROC(glAttachShader),
         GL_PROC(glDetachShader),
