@@ -1,4 +1,4 @@
-// Fence sync objects (GL 3.2 section 5.2, GL_ARB_sync) and draws with a base vertex (GL_ARB_draw_elements_base_vertex)
+// Fence sync objects (GL 3.2 section 5.2, GL_ARB_sync), draws with a base vertex or instance and indirect draws
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -29,6 +29,60 @@ struct BaseVertex {
     BaseVertex(const BaseVertex&) = delete;
     BaseVertex& operator=(const BaseVertex&) = delete;
 };
+struct BaseInstance {
+    explicit BaseInstance(GLuint v) { ctx().base_instance = v; }
+    ~BaseInstance() { ctx().base_instance = 0; }
+    BaseInstance(const BaseInstance&) = delete;
+    BaseInstance& operator=(const BaseInstance&) = delete;
+};
+
+// Commands of an indirect draw, words each; nullptr with an error or without draws (GL 4.3 section 10.5)
+const uint8_t* indirect_cmds(const GLvoid* indirect, uint32_t words, GLsizei draws, size_t& stride) {
+    GlContext& g = ctx();
+    const uintptr_t at = reinterpret_cast<uintptr_t>(indirect);
+    if (g.rec_list_id || (g.core && !g.bound_indirect)) return set_err(GL_INVALID_OPERATION), nullptr;
+    if (draws < 0 || (stride & 3u) || (at & 3u)) return set_err(GL_INVALID_VALUE), nullptr;
+    const size_t bytes = words * 4u;
+    if (!stride) stride = bytes;
+    if (!draws) return nullptr;
+    if (!g.bound_indirect) return static_cast<const uint8_t*>(indirect); // client memory in compatibility contexts
+    const GlBuffer* b = find_buf(g, g.bound_indirect);
+    const uint64_t last = uint64_t{static_cast<uint32_t>(draws) - 1u} * stride;
+    if (!b || !b->ptr || b->mapped || at > b->size || bytes > b->size - at || last > b->size - at - bytes)
+        return set_err(GL_INVALID_OPERATION), nullptr;
+    glsl_buffer_sync(g.bound_indirect);
+    return b->ptr + at;
+}
+
+void arrays_indirect(GLenum mode, const GLvoid* indirect, GLsizei draws, GLsizei stride) {
+    if (begin_reject()) return;
+    if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
+    size_t step = static_cast<size_t>(stride);
+    const uint8_t* p = indirect_cmds(indirect, 4u, draws, step);
+    for (GLsizei i = 0; p && i < draws; ++i, p += step) {
+        uint32_t c[4]; // count, instances, first, base instance
+        __builtin_memcpy(c, p, sizeof c);
+        if (c[0] && c[1])
+            glDrawArraysInstancedBaseInstance(mode, static_cast<GLint>(c[2]), static_cast<GLsizei>(c[0]), static_cast<GLsizei>(c[1]), c[3]);
+    }
+}
+
+void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei draws, GLsizei stride) {
+    if (begin_reject()) return;
+    if (!draw_mode_valid(mode) || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
+        return set_err(GL_INVALID_ENUM);
+    if (!ctx().bound_ibo) return set_err(GL_INVALID_OPERATION);
+    const size_t size = type == GL_UNSIGNED_BYTE ? 1u : type == GL_UNSIGNED_SHORT ? 2u : 4u;
+    size_t step = static_cast<size_t>(stride);
+    const uint8_t* p = indirect_cmds(indirect, 5u, draws, step);
+    for (GLsizei i = 0; p && i < draws; ++i, p += step) {
+        uint32_t c[5]; // count, instances, first index, base vertex, base instance
+        __builtin_memcpy(c, p, sizeof c);
+        if (c[0] && c[1])
+            glDrawElementsInstancedBaseVertexBaseInstance(mode, static_cast<GLsizei>(c[0]), type, reinterpret_cast<const GLvoid*>(c[2] * size),
+                                                          static_cast<GLsizei>(c[1]), static_cast<GLint>(c[3]), c[4]);
+    }
+}
 
 } // namespace
 
@@ -146,6 +200,28 @@ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsize
 void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances, GLint base) {
     const BaseVertex scope(base);
     glDrawElementsInstanced(mode, count, type, indices, instances);
+}
+void glDrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint baseinstance) {
+    const BaseInstance scope(baseinstance);
+    glDrawArraysInstanced(mode, first, count, instances);
+}
+void glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances,
+                                         GLuint baseinstance) {
+    const BaseInstance scope(baseinstance);
+    glDrawElementsInstanced(mode, count, type, indices, instances);
+}
+void glDrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances,
+                                                   GLint base, GLuint baseinstance) {
+    const BaseInstance scope(baseinstance);
+    glDrawElementsInstancedBaseVertex(mode, count, type, indices, instances, base);
+}
+void glDrawArraysIndirect(GLenum mode, const GLvoid* indirect) { arrays_indirect(mode, indirect, 1, 0); }
+void glDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect) { elements_indirect(mode, type, indirect, 1, 0); }
+void glMultiDrawArraysIndirect(GLenum mode, const GLvoid* indirect, GLsizei drawcount, GLsizei stride) {
+    arrays_indirect(mode, indirect, drawcount, stride);
+}
+void glMultiDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei drawcount, GLsizei stride) {
+    elements_indirect(mode, type, indirect, drawcount, stride);
 }
 void glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices, GLsizei draws, const GLint* base) {
     if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);

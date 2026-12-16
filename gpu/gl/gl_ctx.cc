@@ -2738,6 +2738,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(pname == GL_TEXTURE_BUFFER_FORMAT_ARB ? (t && t->ifmt ? t->ifmt : g.core ? GL_R8 : GL_LUMINANCE8) : t ? t->buffer : 0u);
     } else if (pname == GL_TEXTURE_BUFFER && tex_buffer_ok()) {
         params[0] = static_cast<GLint>(g.bound_tex_buf);
+    } else if (pname == GL_DRAW_INDIRECT_BUFFER_BINDING && g.glsl) {
+        params[0] = static_cast<GLint>(g.bound_indirect);
     } else if (pname == GL_MAX_TEXTURE_BUFFER_SIZE && tex_buffer_ok()) {
         params[0] = static_cast<GLint>(g.pipe_caps.max_texel_buffer);
     } else if (pname == GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT && tex_buffer_ok()) {
@@ -5236,6 +5238,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.bound_pack_buf == id) g.bound_pack_buf = 0u;
             if (g.bound_unpack_buf == id) g.bound_unpack_buf = 0u;
             if (g.bound_copy_read == id) g.bound_copy_read = 0u;
+            if (g.bound_indirect == id) g.bound_indirect = 0u;
             if (g.bound_copy_write == id) g.bound_copy_write = 0u;
             xfb_buffer_deleted(id);
             ubo_buffer_deleted(id);
@@ -6965,6 +6968,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDrawElementsBaseVertex),
         GL_PROC(glDrawRangeElementsBaseVertex),
         GL_PROC(glDrawElementsInstancedBaseVertex),
+        GL_PROC(glDrawArraysInstancedBaseInstance), GL_PROC(glDrawElementsInstancedBaseInstance),
+        GL_PROC(glDrawElementsInstancedBaseVertexBaseInstance), GL_PROC(glDrawArraysIndirect), GL_PROC(glDrawElementsIndirect),
+        GL_PROC(glMultiDrawArraysIndirect), GL_PROC(glMultiDrawElementsIndirect),
         GL_PROC(glMultiDrawElementsBaseVertex),
         GL_PROC(glTexBuffer),
         GL_PROC_ALIAS(glTexBufferARB, glTexBuffer),

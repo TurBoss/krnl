@@ -734,6 +734,17 @@ void      glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, 
 void      glGetInteger64v(GLenum pname, GLint64* params);
 void      glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint base);
 void      glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices, GLint base);
+#define GL_DRAW_INDIRECT_BUFFER             0x8F3F
+#define GL_DRAW_INDIRECT_BUFFER_BINDING     0x8F43
+void      glDrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint baseinstance);
+void      glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances,
+                                              GLuint baseinstance);
+void      glDrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices,
+                                                        GLsizei instances, GLint base, GLuint baseinstance);
+void      glDrawArraysIndirect(GLenum mode, const GLvoid* indirect);
+void      glDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect);
+void      glMultiDrawArraysIndirect(GLenum mode, const GLvoid* indirect, GLsizei drawcount, GLsizei stride);
+void      glMultiDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei drawcount, GLsizei stride);
 void      glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances, GLint base);
 void      glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices, GLsizei draws, const GLint* base);
 void      glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer);
