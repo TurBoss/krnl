@@ -106,7 +106,8 @@ struct IdxRange {
 };
 
 // Recorded quads and polygons with outlined or point faces need two passes: triangles to record, then the outlines
-enum class CapPass : uint8_t { kBoth, kRecord, kDraw };
+// kProbe captures for libGL itself and leaves the feedback state of the application alone
+enum class CapPass : uint8_t { kBoth, kRecord, kDraw, kProbe };
 
 // Command cache keys: global commands by opcode, per-slot ones in their own ranges
 constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + kMaxAttribs,
@@ -201,6 +202,7 @@ struct GlslState {
     ProgObj* ff_cur = nullptr;
     uint32_t next_pipe_id = 1;
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0;
+    uint32_t probe_h = 0, probe_bytes = 0; // outputs of raster_vertex_gpu
     uint32_t instances = 1; // of the draw being emitted
     uint32_t first_vertex = 0; // vertex the draw starts at, nonzero for programs reading gl_VertexID
     CapPass cap_pass = CapPass::kBoth;
@@ -1879,7 +1881,7 @@ void emit_raster() {
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
            (g.shade_model == GL_FLAT && !colors_qualified() ? abi::kPipeRsFlatShade : 0u) | abi::kPipeRsPointSprite |
-           (misc_cap_on<GL_RASTERIZER_DISCARD>() || S()->cap_pass == CapPass::kRecord ? abi::kPipeRsDiscard : 0u) |
+           (misc_cap_on<GL_RASTERIZER_DISCARD>() || S()->cap_pass == CapPass::kRecord || S()->cap_pass == CapPass::kProbe ? abi::kPipeRsDiscard : 0u) |
            (misc_cap_on<GL_LINE_STIPPLE>() ? abi::kPipeRsLineStipple : 0u) |
            (misc_cap_on<GL_LINE_SMOOTH>() ? abi::kPipeRsLineSmooth : 0u) |
            (g.multisample_en ? abi::kPipeRsMultisample : 0u) |
@@ -2289,7 +2291,7 @@ void emit_program_state(ProgObj& p) {
     w[1] = vs_variant_id(p), w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
     sg_emit(st->sg_frag, kSgFrag, true, [] { emit_fragment_ops(); });
-    const uint32_t prim = st->points | (st->quads ? 4u : 0u) | (st->cap_pass == CapPass::kRecord ? 8u : 0u) | (coord_upper_left() ? 16u : 0u);
+    const uint32_t prim = st->points | (st->quads ? 4u : 0u) | (st->cap_pass == CapPass::kRecord || st->cap_pass == CapPass::kProbe ? 8u : 0u) | (coord_upper_left() ? 16u : 0u);
     sg_emit(st->sg_raster, kSgRaster, st->sg_prim == prim, [] { emit_raster(); });
     st->sg_prim = prim;
     emit_constants(p);
@@ -2314,6 +2316,34 @@ ProgObj* active_prog() {
 
 } // namespace
 
+namespace {
+
+void raster_output(const gpu::shader::Io& io, const float v[4], RasterVertex& out) {
+    using gpu::shader::Sem;
+    if (io.sem == Sem::kPosition) {
+        cpy4(out.clip, v);
+    } else if (io.sem == Sem::kColor && io.index < 2) {
+        cpy4(out.color[io.index], v), out.color_written[io.index] = true;
+    } else if (io.sem == Sem::kTexCoord && io.index < kMaxTexCoords) {
+        cpy4(out.tex[io.index], v), out.tex_written |= 1u << io.index;
+    } else if (io.sem == Sem::kFog) {
+        out.fog = v[0], out.fog_written = true;
+    } else if (io.sem == Sem::kClipDist) {
+        for (uint32_t c = 0; c < 4; ++c)
+            if ((ctx().clip_plane_mask >> (io.index * 4u + c) & 1u) && v[c] < 0.0f) out.user_clipped = true;
+    }
+}
+
+bool raster_vertex_gpu(ProgObj& p, const float pos[4], RasterVertex& out);
+
+bool samples_in_vertex(const ProgObj& p) {
+    for (const sl::SamplerUnit& su : p.prg.samplers)
+        if (su.stages & 1u) return true;
+    return false;
+}
+
+} // namespace
+
 bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
     namespace ip = gpu::shader::interp;
     using gpu::shader::Io;
@@ -2323,6 +2353,7 @@ bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
     out.programmable = glsl_stage_owned(0) || arb_stage(0);
     ProgObj* p = glsl_active() || arb_active() ? active_prog() : ff_resolve_program();
     if (!p || !p->exec || p->prg.vs.code.empty()) return false;
+    if (samples_in_vertex(*p) && raster_vertex_gpu(*p, pos, out)) return true;
     if (!p->vs_cpu && !(p->vs_cpu = ip::create(p->prg.vs))) return false;
     ip::Machine m;
     if (!m.bind(p->vs_cpu)) return false;
@@ -2356,23 +2387,10 @@ bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
         out.user_clipped = true;
         return true;
     }
-    const GlContext& g = ctx();
     for (uint32_t o = 0; o < info.outputs; ++o) {
-        const Io& io = ip::output(p->vs_cpu, o);
         float v[4];
         for (uint32_t c = 0; c < 4; ++c) v[c] = __builtin_bit_cast(float, m.out(o)->v[c][0]);
-        if (io.sem == Sem::kPosition) {
-            cpy4(out.clip, v);
-        } else if (io.sem == Sem::kColor && io.index < 2) {
-            cpy4(out.color[io.index], v), out.color_written[io.index] = true;
-        } else if (io.sem == Sem::kTexCoord && io.index < kMaxTexCoords) {
-            cpy4(out.tex[io.index], v), out.tex_written |= 1u << io.index;
-        } else if (io.sem == Sem::kFog) {
-            out.fog = v[0], out.fog_written = true;
-        } else if (io.sem == Sem::kClipDist) {
-            for (uint32_t c = 0; c < 4; ++c)
-                if ((g.clip_plane_mask >> (io.index * 4u + c) & 1u) && v[c] < 0.0f) out.user_clipped = true;
-        }
+        raster_output(ip::output(p->vs_cpu, o), v, out);
     }
     return true;
 }
@@ -2505,7 +2523,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
     GlContext& g = ctx();
     GlslState* st = S();
     GlXfb& x = g.xfb;
-    if (st->cap_pass == CapPass::kDraw) return false;
+    if (st->cap_pass == CapPass::kDraw || st->cap_pass == CapPass::kProbe) return false;
     const uint64_t np = uint64_t{st->prims ? st->prims : prim_count(prim, n)} * st->instances;
     x.generated += np;
     if (!x.active || !np) return false;
@@ -2935,7 +2953,7 @@ void glsl_shutdown() {
     }
     st->mirrors.each([](uint32_t, Mirror& m) { gem_close(m.handle); });
     st->mirrors.release();
-    gem_close(st->stream_h);
+    gem_close(st->stream_h), gem_close(st->probe_h);
     for (auto& tgt : st->absent)
         for (const uint32_t h : tgt) gem_close(h);
     for (size_t i = 0; i < g.textures.count; ++i) glsl_tex_delete(g.textures[i]);
@@ -4861,6 +4879,83 @@ void glsl_buffer_changed(uint32_t id) {
     m.dirty = true, m.gpu = false, m.gen = ++st->buf_seq;
 }
 
+namespace {
+
+bool buf_read(uint32_t handle, uint8_t* out, size_t size) {
+    GlContext& g = ctx();
+    flush_cs();
+    constexpr uint32_t kOff = 128u;
+    (void)shm_reserve(kOff + size < kMaxReadBytes ? kOff + size : kMaxReadBytes); // smaller parts otherwise
+    const size_t cap = g.shm_bytes - kOff;
+    for (size_t pos = 0; pos < size;) {
+        const size_t n = size - pos < cap ? size - pos : cap;
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead);
+        r.handle = handle, r.x = static_cast<uint32_t>(pos), r.width = static_cast<uint32_t>(n);
+        r.cs_shm_id = static_cast<uint32_t>(g.shm_id), r.cs_shm_off = kOff;
+        abi::DrmResp resp{};
+        if (!drm_call(r, &resp)) return false;
+        __builtin_memcpy(out + pos, g.shm_buf + kOff, n);
+        pos += n;
+    }
+    return true;
+}
+
+// Runs the vertex stage for one point on the GPU, where its textures are, and reads the captured outputs back
+bool raster_vertex_gpu(ProgObj& p, const float pos[4], RasterVertex& out) {
+    GlContext& g = ctx();
+    GlslState* st = S();
+    const auto& io = p.prg.vs.outputs;
+    const uint32_t no = static_cast<uint32_t>(io.size()), stride = no * 16u;
+    if (!(g.pipe_caps.features & abi::kPipeFeatStreamOut) || !g.ready || no > abi::kPipeMaxStreamDecls ||
+        (g.bound_fbo && g.dfb.status != GL_FRAMEBUFFER_COMPLETE))
+        return false;
+    glsl_imm_flush(), flush_tris();
+    if (st->probe_bytes < stride) {
+        gem_close(st->probe_h);
+        st->probe_h = gem_buffer(stride), st->probe_bytes = st->probe_h ? stride : 0u;
+    }
+    Vec<uint32_t> w;
+    Vec<float> v;
+    if (!st->probe_h || !w.resize(7u + no * 3u) || !v.resize(no * 4u)) return false;
+
+    const uint32_t points = st->points;
+    const bool quads = st->quads;
+    st->cap_pass = CapPass::kProbe, st->points = point_faces(GL_POINTS), st->quads = false;
+    emit_program_state(p);
+    hdr(w.data(), GpuCmdOp::kPipeSetStreamOut, static_cast<uint32_t>(w.size()));
+    w[1] = 1, w[2] = no, w[3] = st->probe_h, w[4] = 0, w[5] = w[6] = stride;
+    for (uint32_t i = 0; i < no; ++i) {
+        w[7 + i * 3] = static_cast<uint32_t>(io[i].sem) | uint32_t{io[i].index} << 8;
+        w[8 + i * 3] = 4u << 8, w[9 + i * 3] = i * 16u;
+    }
+    push_words(w.data(), static_cast<uint32_t>(w.size()));
+
+    auto& jn = st->joined;
+    jn.v.clear(), jn.idx.clear(), jn.nlocs = 0;
+    bool ok = true;
+    auto put = [&](uint32_t loc, bool builtin) {
+        float a[4];
+        Src s;
+        if (loc) attr_source(loc, builtin, s, a, false);
+        else cpy4(a, pos);
+        jn.locs[jn.nlocs++] = static_cast<uint8_t>(loc);
+        ok = ok && jn.v.append(a, 4);
+    };
+    for (const sl::Attribute& a : p.prg.attribs)
+        for (uint32_t k = 0; k < a.locs && jn.nlocs < kMaxAttribs; ++k) put(a.location + k, a.builtin);
+    if (!jn.nlocs) put(0, true);
+    jn.prog = &p, jn.prim = abi::PipePrim::kPoints, jn.native = true, jn.n = ok ? 1u : 0u;
+    imm_draw(nullptr);
+    record_end();
+    st->cap_pass = CapPass::kBoth, st->points = points, st->quads = quads;
+    if (!ok || !buf_read(st->probe_h, reinterpret_cast<uint8_t*>(v.data()), stride)) return false;
+    for (uint32_t i = 0; i < no; ++i) raster_output(io[i], v.data() + i * 4u, out);
+    return true;
+}
+
+} // namespace
+
 void glsl_buffer_sync(uint32_t id) {
     GlslState* st = S();
     Mirror* m = st ? st->mirrors.find(id) : nullptr;
@@ -4870,21 +4965,7 @@ void glsl_buffer_sync(uint32_t id) {
     GlBuffer* b = find_buf(g, id);
     m->gpu = false;
     if (!b || !b->ptr) return;
-    flush_cs();
-    constexpr uint32_t kOff = 128u;
-    (void)shm_reserve(kOff + b->size < kMaxReadBytes ? kOff + b->size : kMaxReadBytes); // smaller parts otherwise
-    const size_t cap = g.shm_bytes - kOff;
-    for (size_t pos = 0; pos < b->size;) {
-        const size_t n = b->size - pos < cap ? b->size - pos : cap;
-        abi::DrmReq r{};
-        r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead);
-        r.handle = h, r.x = static_cast<uint32_t>(pos), r.width = static_cast<uint32_t>(n);
-        r.cs_shm_id = static_cast<uint32_t>(g.shm_id), r.cs_shm_off = kOff;
-        abi::DrmResp resp{};
-        if (!drm_call(r, &resp)) return set_err(GL_OUT_OF_MEMORY);
-        __builtin_memcpy(b->ptr + pos, g.shm_buf + kOff, n);
-        pos += n;
-    }
+    if (!buf_read(h, b->ptr, b->size)) set_err(GL_OUT_OF_MEMORY);
 }
 
 const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind) {
