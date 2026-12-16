@@ -294,6 +294,14 @@ int32_t ohci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
     }
 
     d->dma->intr_ed.flags  = abi::cpu_to_le32(ed_flags | (1u << 14));
+    usb_mb();
+    if (!done) {
+        // The controller honours the skip bit from the next frame on; data may still arrive in this one.
+        w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
+        for (uint32_t spin = 0; spin < 200000u && (r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) == 0u; ++spin) {}
+        const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->intr_ed.head_p));
+        done = (hp & ~0xFu) == dummy_pa || (hp & 1u) != 0u;
+    }
     d->dma->intr_ed.head_p = abi::cpu_to_le32(dummy_pa);
     usb_mb();
 

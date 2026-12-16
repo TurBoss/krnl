@@ -253,6 +253,10 @@ int32_t uhci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
 
     d->dma->qh.elem = 1u;
     usb_mb();
+    if ((final_cs & (1u << 23)) != 0u) {
+        uhci_wait_frames(d->io_base, 1u); // data may still arrive in the current frame
+        final_cs = *reinterpret_cast<volatile uint32_t*>(&d->dma->intr_td.ctrl_sts);
+    }
 
     if ((final_cs & (1u << 23)) != 0u) return 0; // NAK / idle
     if ((final_cs & 0x00760000u) != 0u) return -1; // Fatal error (ignore NAK bit 19)
