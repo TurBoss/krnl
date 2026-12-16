@@ -541,6 +541,59 @@ do
 done
 echo "PASS (xhci)"
 
+echo "=== Testing the HID report parser on the host ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -Iuser -Ihid \
+    -o build/test-hid-report scripts/test-hid-report.cc hid/core/hid_report.cc hid/core/hid_input.cc
+build/test-hid-report | grep -v '^ok'
+rm -f build/test-hid-report
+echo "PASS (hid-report)"
+
+# The emulated adapters and input devices need a QEMU with usb-redir (QEMU_REDIR, i386 or x86_64)
+QEMU_REDIR="${QEMU_REDIR:-qemu-system-i386}"
+have_redir=1
+grep -q '"usb-redir"' <<<"$("$QEMU_REDIR" -device help 2>/dev/null)" || have_redir=0
+
+if [[ $have_redir == 0 ]] || ! g++ -std=c++20 -O2 -Wall -Wextra -o build/usb-hid-device scripts/usb-hid-device.cc -lusbredirparser; then
+    echo "SKIP (usb-hid-device): needs libusbredirparser and a QEMU with usb-redir"
+else
+while read -r hc opts; do
+echo "=== Testing emulated USB input device (x86, ${hc}) ==="
+rm -f build/test-disk.img build/usb-hid.*
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+# shellcheck disable=SC2086
+build/usb-hid-device build/usb-hid.usb $opts > build/usb-hid.log 2>&1 &
+usb_dev=$!
+hid_out="$(timeout 40 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -chardev socket,id=usb0,path=build/usb-hid.usb,server=on,wait=off \
+    -device "$hc",id=usb -device usb-redir,chardev=usb0,bus=usb.0 \
+    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+if ! wait "$usb_dev"; then
+    echo "FAIL (usb-hid-device ${hc}): the device objected"
+    cat build/usb-hid.log
+    exit 1
+fi
+hid_events="$(awk '{ sub(/\r$/, "") } $2 == "hid_events" { $1 = $2 = $3 = ""; printf "%s ", $0 }' <<<"$hid_out")"
+want="key42=1 key37=1'K key42=0 key37=0'k key113=1 key113=0 key142=1 key142=0"
+[[ $opts == *touchpad* ]] && want+=" rel0=7 rel1=-9 abs0=32768 abs1=65535 btn0=1 btn0=0"
+for ev in $want; do
+    if [[ " $hid_events " != *" $ev "* ]]; then
+        echo "FAIL (usb-hid-device ${hc}): missing event ${ev} in: ${hid_events}"
+        echo "${hid_out}"
+        exit 1
+    fi
+done
+echo "PASS (usb-hid-device ${hc} ${opts})"
+done <<'ROWS'
+qemu-xhci keyboard,keys,touchpad,touchscreen
+usb-ehci keyboard,keys,touchpad,touchscreen speed=2
+pci-ohci keyboard,keys,touchpad,touchscreen
+pci-ohci noreport,keys
+ROWS
+rm -f build/usb-hid.* build/usb-hid-device
+fi
+
 # usb_net_check <name> <driver> <output>
 usb_net_check() {
     local pat
@@ -577,9 +630,8 @@ usb_net_check "$drv" "$drv" "$usb_out"
 echo "PASS (${drv}${hub:+ ${hub}})"
 done
 
-# The emulated adapter has NCM, checks every message and needs a QEMU with usb-redir (QEMU_REDIR, i386 or x86_64)
-QEMU_REDIR="${QEMU_REDIR:-qemu-system-i386}"
-if ! grep -q '"usb-redir"' <<<"$("$QEMU_REDIR" -device help 2>/dev/null)"; then
+# The emulated adapter has NCM and checks every message
+if [[ $have_redir == 0 ]]; then
     echo "SKIP (usb-ncm, usb-net-device): ${QEMU_REDIR} has no usb-redir device"
 elif ! g++ -std=c++20 -O2 -Wall -Wextra -o build/usb-net-device scripts/usb-net-device.cc -lusbredirparser; then
     echo "SKIP (usb-ncm, usb-net-device): no usbredirparser library"

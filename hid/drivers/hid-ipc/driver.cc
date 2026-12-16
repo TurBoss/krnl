@@ -21,7 +21,7 @@ void hid_ipc_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     auto* d = reinterpret_cast<HidIpcDev*>(self);
     if (d->ev_fd < 0 || !d->shm_buf) return;
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(d->ev_fd), 0, 120, 0, 160);
-    rd.flags = abi::kSqeFlagShm;
+    rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // 0 means no events, not a full buffer
     rd.aux[0] = d->shm_id;
     int32_t n = abi::kErrAgain;
     while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
@@ -31,8 +31,7 @@ void hid_ipc_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     for (size_t i = 0; i < cnt; ++i) {
         if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kKey)) {
             if (sink.push_kbd) sink.push_kbd(sink.ctx, evs[i]);
-        } else if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kRel) ||
-                   evs[i].type == static_cast<uint16_t>(abi::InputEvType::kBtn)) {
+        } else if (evs[i].type != static_cast<uint16_t>(abi::InputEvType::kSync)) {
             if (sink.push_mouse) sink.push_mouse(sink.ctx, evs[i]);
         }
     }

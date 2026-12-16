@@ -32,6 +32,8 @@ void parse_config_descriptors(UsbBus* bus, const UsbDevice& dev, const uint8_t* 
     uint8_t cur_iface = 0, cur_alt = 0, cur_cls = 0, cur_sub = 0, cur_proto = 0;
     uint8_t aud_ch = 2u, aud_bits = 16u;
     uint32_t aud_rate = 48000u;
+    uint16_t hid_desc = 0;
+    bool hid_done = false; // one Interrupt-IN endpoint per interface
     while (off + 2u <= total_len) {
         const uint8_t bLen  = cfg[off];
         const uint8_t bType = cfg[off + 1u];
@@ -44,6 +46,12 @@ void parse_config_descriptors(UsbBus* bus, const UsbDevice& dev, const uint8_t* 
             cur_sub   = cfg[off + 6u];
             cur_proto = cfg[off + 7u];
             aud_ch = 2u; aud_bits = 16u; aud_rate = 48000u;
+            hid_desc = 0;
+            hid_done = false;
+        } else if (bType == kDescHid && cur_cls == kClassHid) {
+            for (uint32_t i = 6u; i + 3u <= bLen; i += 3u) {
+                if (cfg[off + i] == kDescHidReport) hid_desc = abi::rd_le16(cfg + off + i + 1u);
+            }
         } else if (bType == kDescCsInterface && cur_cls == kClassAudio && cur_sub == kSubClassAudioStream && bLen >= 11u) {
             // UAC1 Format Type I descriptor (subtype 2, format type 1)
             if (cfg[off + 2u] == 0x02u && cfg[off + 3u] == 0x01u) {
@@ -61,22 +69,18 @@ void parse_config_descriptors(UsbBus* bus, const UsbDevice& dev, const uint8_t* 
             const uint8_t interval = cfg[off + 6u];
             const bool is_in   = (ep_addr & 0x80u) != 0u;
             const uint8_t xtype = ep_attr & 0x03u;
-            if (is_in && xtype == 0x03u && cur_cls == kClassHid && cur_sub == kSubClassBoot) {
+            if (is_in && xtype == 0x03u && cur_cls == kClassHid && cur_alt == 0u && max_p && !hid_done) {
                 UsbHidEndpoint ep{};
-                ep.present   = true;
-                ep.dev_addr  = dev.addr;
-                ep.speed     = dev.speed;
-                ep.iface_num = cur_iface;
-                ep.ep_num    = ep_addr & 0x0Fu;
-                ep.max_pkt   = (max_p > 0u && max_p <= 64u) ? max_p : 8u;
-                ep.interval  = interval ? interval : 10u;
-                ep.toggle    = 0u;
-                ep.protocol  = cur_proto;
-                if (cur_proto == kProtoKeyboard && !bus->kbd.present) {
-                    bus->kbd = ep;
-                } else if (cur_proto == kProtoMouse && !bus->mouse.present) {
-                    bus->mouse = ep;
-                }
+                ep.dev_addr    = dev.addr;
+                ep.speed       = dev.speed;
+                ep.ep0_max_pkt = dev.ep0_max_pkt;
+                ep.iface_num   = cur_iface;
+                ep.ep_num      = ep_addr & 0x0Fu;
+                ep.max_pkt     = max_p;
+                ep.interval    = interval ? interval : 10u;
+                ep.boot        = cur_sub == kSubClassBoot ? cur_proto : 0u;
+                ep.report_desc = hid_desc;
+                hid_done = bus->hid.push(ep);
             } else if (!is_in && xtype == 0x01u && cur_cls == kClassAudio &&
                        cur_sub == kSubClassAudioStream && cur_alt != 0u && !bus->audio.present) {
                 UsbAudioEndpoint aep{};
@@ -111,15 +115,6 @@ void parse_config_descriptors(UsbBus* bus, const UsbDevice& dev, const uint8_t* 
         }
         off = static_cast<uint16_t>(off + bLen);
     }
-}
-
-void init_hid_boot_ep(UsbHcd* hcd, const UsbDevice& dev, const UsbHidEndpoint& ep) {
-    // SET_PROTOCOL(0 = Boot Protocol)
-    const SetupPacket set_proto = make_setup(0x21u, kReqHidSetProtocol, 0u, ep.iface_num, 0u);
-    (void)hcd->control_xfer(hcd, dev.addr, dev.speed, dev.ep0_max_pkt, set_proto, nullptr, 0u);
-    // SET_IDLE(0 = indefinite, report only on change)
-    const SetupPacket set_idle = make_setup(0x21u, kReqHidSetIdle, 0u, ep.iface_num, 0u);
-    (void)hcd->control_xfer(hcd, dev.addr, dev.speed, dev.ep0_max_pkt, set_idle, nullptr, 0u);
 }
 
 bool is_net_interface(UsbNetKind kind, const uint8_t* d) {
@@ -341,11 +336,8 @@ bool Enumerator::device(uint8_t port, UsbSpeed speed, uint8_t depth) {
     d.config_val = cfg[5];
     const bool ok = ctrl(d, make_setup(0x00u, kReqSetConfig, d.config_val, 0u, 0u), nullptr, 0u) >= 0 && add_device(d);
     if (ok) {
-        const bool had_kbd = bus->kbd.present, had_mouse = bus->mouse.present;
         parse_config_descriptors(bus, d, cfg, len);
         if (!bus->net.present) bus->net = net;
-        if (!had_kbd && bus->kbd.present) init_hid_boot_ep(hcd, d, bus->kbd);
-        if (!had_mouse && bus->mouse.present) init_hid_boot_ep(hcd, d, bus->mouse);
     }
     usr::free(cfg);
     if (ok && d.dev_class == kClassHub && depth < 5u) hub(d, depth);

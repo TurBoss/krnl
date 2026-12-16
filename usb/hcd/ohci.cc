@@ -72,32 +72,30 @@ struct [[gnu::packed]] OhciIsoTd {
 };
 static_assert(sizeof(OhciIsoTd) == 32);
 
-constexpr size_t kOhciMaxCtrlTds = 40;
+constexpr size_t kOhciCtrlTds = 3; // setup, data, status
 
-struct OhciDmaPage {
+struct OhciDmaMem {
     OhciHcca  hcca;                     // 0x000..0x0FF (256-byte aligned)
     OhciEd    ctrl_ed;                  // 0x100..0x10F
     OhciEd    intr_ed;                  // 0x110..0x11F
     OhciTd    dummy_td;                 // 0x120..0x12F
     OhciTd    intr_dummy_td;            // 0x130..0x13F
-    OhciTd    ctrl_tds[kOhciMaxCtrlTds];// 0x140..0x3BF (40 * 16 = 640 B)
-    OhciTd    intr_td;                  // 0x3C0..0x3CF
-    OhciEd    isoc_ed;                  // 0x3D0..0x3DF
-    uint8_t   pad[32];                  // 0x3E0..0x3FF (32-byte align IsoTD)
-    OhciIsoTd isoc_td;                  // 0x400..0x41F
-    OhciIsoTd isoc_dummy_td;            // 0x420..0x43F
-    uint8_t   setup_buf[8];             // 0x440..0x447
-    uint8_t   pad2[56];                 // 0x448..0x47F
-    uint8_t   data_buf[512];            // 0x480..0x67F
-    uint8_t   intr_buf[64];             // 0x680..0x6BF
-    uint8_t   isoc_buf[512];            // 0x6C0..0x8BF
+    OhciTd    ctrl_tds[kOhciCtrlTds];   // 0x140..0x16F
+    OhciTd    intr_td;                  // 0x170..0x17F
+    OhciEd    isoc_ed;                  // 0x180..0x18F
+    uint8_t   setup_buf[8];             // 0x190..0x197
+    alignas(32) OhciIsoTd isoc_td;
+    OhciIsoTd isoc_dummy_td;
+    uint8_t   intr_buf[64];
+    uint8_t   isoc_buf[512];
+    alignas(4096) uint8_t data_buf[4096];
 };
-static_assert(sizeof(OhciDmaPage) <= 4096);
+static_assert(sizeof(OhciDmaMem) == 8192);
 
 struct OhciDev {
     UsbHcd       base;
     uintptr_t    mmio = 0;
-    OhciDmaPage* dma = nullptr;
+    OhciDmaMem*  dma = nullptr;
     uint32_t     dma_pa = 0;
 };
 
@@ -152,8 +150,6 @@ int32_t ohci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     auto* d = reinterpret_cast<OhciDev*>(hcd);
     if (len > sizeof(d->dma->data_buf) || max_pkt == 0u) return -1;
     const bool dir_in = (setup.bmRequestType & 0x80u) != 0u;
-    const size_t data_tds = (len > 0u) ? ((len + max_pkt - 1u) / max_pkt) : 0u;
-    if (data_tds + 2u > kOhciMaxCtrlTds) return -1;
 
     // Copy SETUP packet and optional OUT data into DMA page
     const auto* sp = reinterpret_cast<const uint8_t*>(&setup);
@@ -182,16 +178,10 @@ int32_t ohci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     set_td(n, 0u, 0u, setup_pa, setup_pa + 7u, dma_off(d, &d->dma->ctrl_tds[n + 1u]));
     ++n;
 
-    // 2. DATA TDs (DATA1, DATA0, ...)
-    uint32_t tog = 1u;
-    uint16_t rem = len, off = 0;
-    while (rem > 0u) {
-        const uint16_t chunk = (rem > max_pkt) ? max_pkt : rem;
-        set_td(n, dir_in ? 2u : 1u, tog, data_pa + off, data_pa + off + chunk - 1u,
-               dma_off(d, &d->dma->ctrl_tds[n + 1u]));
-        tog ^= 1u;
-        off = static_cast<uint16_t>(off + chunk);
-        rem = static_cast<uint16_t>(rem - chunk);
+    // 2. DATA TD, as many packets as it takes: the controller toggles DATA1, DATA0, ... and a short one ends it
+    const size_t data_idx = n;
+    if (len > 0u) {
+        set_td(n, dir_in ? 2u : 1u, 1u, data_pa, data_pa + len - 1u, dma_off(d, &d->dma->ctrl_tds[n + 1u]));
         ++n;
     }
 
@@ -221,6 +211,7 @@ int32_t ohci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     // Poll until HeadP == TailP or Halted (bit 0 of HeadP), bounded by ~50 SOF frames
     w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
     uint32_t frames = 0;
+    const uint32_t max_frames = 50u + len / max_pkt;
     bool ok = false;
     for (uint32_t spin = 0; spin < 2000000u; ++spin) {
         const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->ctrl_ed.head_p));
@@ -228,7 +219,7 @@ int32_t ohci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
         if ((hp & ~0xFu) == dummy_pa) { ok = true; break; }
         if ((r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) != 0u) {
             w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-            if (++frames >= 50u) break;
+            if (++frames >= max_frames) break;
         }
     }
 
@@ -240,11 +231,10 @@ int32_t ohci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     const uint32_t st_cc = (abi::le32_to_cpu(d->dma->ctrl_tds[last_idx].flags) >> 28) & 0xFu;
     if (st_cc != 0u) return -1;
 
-    if (dir_in && data && len > 0u) {
-        auto* dst = static_cast<uint8_t*>(data);
-        for (uint16_t i = 0; i < len; ++i) dst[i] = d->dma->data_buf[i];
-    }
-    return static_cast<int32_t>(len);
+    const uint32_t end = len ? abi::le32_to_cpu(d->dma->ctrl_tds[data_idx].cbp) : 0u; // 0 = all of it
+    const uint32_t got = end ? end - data_pa : len;
+    if (dir_in && data) __builtin_memcpy(data, d->dma->data_buf, got);
+    return static_cast<int32_t>(got);
 }
 
 int32_t ohci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
@@ -468,15 +458,15 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
-    // Allocate 4 KiB contiguous <4 GiB DMA page for HCCA + EDs + TDs + buffers
+    // Contiguous DMA memory below 4 GiB for HCCA + EDs + TDs + buffers
     uint64_t pa = 0;
-    const uintptr_t va = usb_dma_alloc(ring, 4096u, &pa, d.base.dma_limit);
+    const uintptr_t va = usb_dma_alloc(ring, sizeof(OhciDmaMem), &pa, d.base.dma_limit);
     if (!va) {
         usr::free(&d);
         return nullptr;
     }
 
-    d.dma    = reinterpret_cast<OhciDmaPage*>(va);
+    d.dma    = reinterpret_cast<OhciDmaMem*>(va);
     d.dma_pa = static_cast<uint32_t>(pa);
 
     // Request ownership from SMM if IR bit is set
@@ -516,6 +506,7 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     usb_delay(ring, 4u);
 
     d.base.name         = "ohci-usb";
+    d.base.max_ctrl     = sizeof(d.dma->data_buf);
     d.base.num_ports    = (ndp > 0u && ndp <= 15u) ? ndp : 2u;
     d.base.port_connected = ohci_port_connected;
     d.base.port_reset   = ohci_port_reset;

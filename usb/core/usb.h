@@ -12,6 +12,7 @@
 #include "abi/ring.h"
 #include "common/ring_client.h"
 #include "common/pci_client.h"
+#include "common/vec.h"
 #include "usr/usr.h"
 
 namespace usb {
@@ -53,6 +54,8 @@ constexpr uint8_t kDescConfig         = 0x02u;
 constexpr uint8_t kDescString         = 0x03u;
 constexpr uint8_t kDescInterface      = 0x04u;
 constexpr uint8_t kDescEndpoint       = 0x05u;
+constexpr uint8_t kDescHid            = 0x21u;
+constexpr uint8_t kDescHidReport      = 0x22u;
 constexpr uint8_t kDescCsInterface    = 0x24u;
 constexpr uint8_t kDescHub            = 0x29u;
 constexpr uint8_t kDescHubSuper       = 0x2Au;
@@ -92,16 +95,18 @@ struct UsbAudioEndpoint {
     uint8_t  bits = 16u;
 };
 
+// HID interface with its Interrupt-IN endpoint
 struct UsbHidEndpoint {
-    bool     present = false;
     uint8_t  dev_addr = 0;
     UsbSpeed speed = UsbSpeed::kFull;
+    uint16_t ep0_max_pkt = 8;
     uint8_t  iface_num = 0;
     uint8_t  ep_num = 0;
     uint16_t max_pkt = 8;
     uint8_t  interval = 10;
     uint8_t  toggle = 0;
-    uint8_t  protocol = 0; // 1 = kbd, 2 = mouse
+    uint8_t  boot = 0;        // boot protocol: kProtoKeyboard, kProtoMouse or 0
+    uint16_t report_desc = 0; // length of the report descriptor
 };
 
 struct UsbDevice {
@@ -230,8 +235,7 @@ struct UsbBus {
     UsbHcd*          hcd = nullptr;
     UsbDevice*       devs = nullptr; // dev_count entries, owned by the controller
     uint8_t          dev_count = 0;
-    UsbHidEndpoint   kbd{};
-    UsbHidEndpoint   mouse{};
+    usr::Vec<UsbHidEndpoint> hid{};
     UsbAudioEndpoint audio{};
     UsbMscEndpoint   msc{};
     UsbNetFunction   net{};
@@ -302,7 +306,7 @@ void    close_controller(UsbHcd* hcd);
 bool    claim_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid, char row[8]);
 void    unclaim_controller(abi::IoRing& ring, const char row[8]);
 
-// Shared USB core enumeration (assigns addresses, configures devices, binds HID boot kbd/mouse). A device with a network
+// Shared USB core enumeration (assigns addresses, configures devices, finds their functions). A device with a network
 // function of the kinds `net_kinds` (net_kind_bit) is set to the configuration with the best one, others to their first.
 bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus, uint8_t net_kinds = 0);
 
