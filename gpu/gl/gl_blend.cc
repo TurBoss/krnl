@@ -42,6 +42,7 @@ void blend_func(Bufs b, GLenum src, GLenum dst, GLenum src_a, GLenum dst_a) {
     if (!valid_factor(src, false) || !valid_factor(dst, true) || !valid_factor(src_a, false) || !valid_factor(dst_a, true))
         return set_err(GL_INVALID_ENUM);
     flush_tris();
+    state_changed(kSgFrag);
     GlContext& g = ctx();
     for (uint32_t i = b.first; i < b.end; ++i)
         g.blend[i].src_rgb = src, g.blend[i].dst_rgb = dst, g.blend[i].src_a = src_a, g.blend[i].dst_a = dst_a;
@@ -58,12 +59,14 @@ void blend_func(Bufs b, GLenum src, GLenum dst, GLenum src_a, GLenum dst_a) {
 void blend_equation(Bufs b, GLenum rgb, GLenum alpha) {
     if (!valid_equation(rgb) || !valid_equation(alpha)) return set_err(GL_INVALID_ENUM);
     flush_tris();
+    state_changed(kSgFrag);
     GlContext& g = ctx();
     for (uint32_t i = b.first; i < b.end; ++i) g.blend[i].eq = rgb, g.blend[i].eq_alpha = alpha;
     g.state_dirty = true;
 }
 
 void write_mask(Bufs b, GLboolean r, GLboolean gr, GLboolean bl, GLboolean a) {
+    state_changed(kSgFrag);
     GlContext& g = ctx();
     const uint8_t m = static_cast<uint8_t>((r ? 1u : 0u) | (gr ? 2u : 0u) | (bl ? 4u : 0u) | (a ? 8u : 0u));
     for (uint32_t i = b.first; i < b.end; ++i) g.blend[i].mask = m;
@@ -104,6 +107,7 @@ void blend_enable(uint32_t first, uint32_t end, bool on) {
     for (uint32_t i = first; i < end; ++i) same = same && g.blend[i].en == on;
     if (same) return;
     flush_tris();
+    state_changed(kSgFrag);
     for (uint32_t i = first; i < end; ++i) g.blend[i].en = on;
     g.state_dirty = true;
 }
@@ -162,6 +166,7 @@ void glBlendEquationSeparateiARB(GLuint buf, GLenum rgb, GLenum alpha) {
 
 void glBlendColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a) {
     if (gl_compile([=] { glBlendColor(r, g, b, a); })) return;
+    state_changed(kSgFrag);
     const float c[4] = {r, g, b, a};
     for (int i = 0; i < 4; ++i) ctx().blend_color[i] = c[i]; // clamped when used with fixed-point buffers
 }

@@ -317,7 +317,8 @@ Program* create(const Module& m) {
         }
         if (oi.cls != OpClass::kCtl) ok = ok && decode_dst(m, in.dst, float_result(in.op), d.d) && d.d.kind != kDNone;
         inf.kills |= in.op == Op::kKill;
-        inf.derivs |= in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxp;
+        inf.derivs |= in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxp ||
+                     in.op == Op::kLodq;
     }
     if (m.stage != Stage::kFragment) inf.derivs = false;
     if (!ok || !link_cf(*p) || p->code.failed() || p->ins.failed() || p->outs.failed() || p->imm.failed() ||
@@ -483,7 +484,9 @@ uint32_t Machine::run(uint32_t lanes, bool quad) {
         case Op::kTxp:
         case Op::kTxd:
         case Op::kTxf:
-        case Op::kTxs: {
+        case Op::kTxs:
+        case Op::kTg4:
+        case Op::kLodq: {
             F3;
             if (tex_) {
                 const TexReq q{in.op, in.unit, in.target, in.ret, exec, quad, {&a.r, &b.r, &c.r}, &r.r};

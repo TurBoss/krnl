@@ -176,6 +176,34 @@ inline uint64_t step_32_32(uint32_t src, uint32_t dst, bool mirror) {
     return mirror ? 0 - v : v;
 }
 
+// Destination pixels [d0, d0 + n) of a 2D engine blit axis: pixel d0 + i samples source o + step * i (32.32).
+struct BlitSpan {
+    uint32_t d0, n;
+    int64_t o, step;
+};
+
+// 2D engine positions address texel centres (centre origin): pixel i reads o + step * i, rounded or filtered around it.
+// GL samples at destination pixel centres, so the origin moves by half a step less half a texel (verified on G86;
+// Mesa nv50/nvc0 send scaled blits to the 3D engine). Upscales from texel 0 start in [-0.5, 0): a span of their own.
+inline uint32_t blit_axis(uint32_t d0, uint32_t dn, uint32_t s0, uint32_t sn, bool mirror, BlitSpan out[2]) {
+    const auto step = static_cast<int64_t>(step_32_32(sn, dn, mirror));
+    constexpr int64_t kHalf = int64_t{1} << 31;
+    const int64_t o = mirror ? (int64_t{s0 + sn - 1} << 32) + kHalf + step / 2 : (int64_t{s0} << 32) - kHalf + step / 2;
+    // pixels at negative positions, a prefix (a suffix when mirrored); only upscales (|step| < 1) start in [-0.5, 0)
+    const int64_t low = mirror ? o + step * int64_t{dn - 1} : o;
+    uint32_t k = 0;
+    if (low < 0) {
+        const auto neg = static_cast<uint32_t>(-low), st = static_cast<uint32_t>(mirror ? -step : step);
+        k = neg / st + (neg % st != 0);
+        if (k > dn) k = dn;
+    }
+    uint32_t n = 0;
+    if (!mirror && k) out[n++] = {d0, k, int64_t{s0} << 32, 0};
+    if (k < dn) out[n++] = {mirror ? d0 : d0 + k, dn - k, mirror ? o : o + step * k, step};
+    if (mirror && k) out[n++] = {d0 + dn - k, k, int64_t{s0} << 32, 0};
+    return n;
+}
+
 // Formats the 2D engine copies only unconverted (NV50_ENG2D_NOCONVERT_FORMATS).
 inline bool noconv_2d(uint32_t f) { return f == 0xe5 || f == 0xee || f == 0xef || f == 0xf2 || f == 0xf3 || f == 0xf4 || f == 0xf7; }
 

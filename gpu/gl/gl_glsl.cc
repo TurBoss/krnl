@@ -10,6 +10,10 @@
 #include "core/shader/glsl.h"
 #include "core/shader/interp.h"
 #include "core/vec.h"
+#ifdef GL_STATE_VERIFY
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace glint {
 
@@ -73,6 +77,8 @@ struct ProgObj {
     bool own_vs = false, own_fs = false;             // GLSL: shaders of the stage attached at link
     const ProgObj* mix_src = nullptr;                // GLSL program whose missing stage an ARB program fills
     uint32_t mix_gen[2] = {};                        // mix_src constants copied as of its cb_gen per stage
+    uint64_t sg_seen[kSgCount] = {}; // state generations the built-in uniforms and ARB parameters were updated for
+    uint32_t sg_stale = kSgAll;      // groups to update regardless of sg_seen (constants replaced)
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -84,8 +90,15 @@ struct Obj {
 
 struct Mirror {
     uint32_t handle, bytes;
-    bool dirty; // the CPU copy is newer
-    bool gpu;   // the GPU copy is newer
+    bool dirty;   // the CPU copy is newer
+    bool gpu;     // the GPU copy is newer
+    uint32_t gen; // data generation (GlslState::buf_seq at the last change), 0 before any data
+};
+
+// Index range [lo, hi] of count indices of ib bytes at byte off of buffer buf with data generation gen; buf 0: free slot
+struct IdxRange {
+    uint32_t buf, off, count, gen, lo, hi;
+    uint8_t ib;
 };
 
 // Recorded quads and polygons with outlined or point faces need two passes: triangles to record, then the outlines
@@ -189,6 +202,9 @@ struct GlslState {
     uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
     bool quads = false;     // it draws quads, whose provoking vertex is always the last
     Vec<Mirror> mirrors; // per GL buffer id - 1
+    uint32_t buf_seq = 0;
+    Vec<IdxRange> idx_ranges; // open-addressed by buffer range, power-of-two size
+    uint32_t idx_used = 0;
     Vec<uint8_t> scratch;
     Vec<uint32_t> idx;
     Vec<float> imm;
@@ -210,6 +226,22 @@ struct GlslState {
         bool native = false;
     } joined;
     Vec<uint32_t> cache[kKeyCount];
+    // Commands of a state group sent as of its change sg_gen[group] that are still the last ones under their keys
+    struct SgSent {
+        uint64_t gen = 0;
+        uint32_t push = 0;
+        bool valid = false;
+    } sg_raster, sg_frag, sg_tex;
+    uint8_t key_grp[kKeyCount] = {}; // 1 + group index of a cache key, 0 for keys outside the groups
+    uint32_t sg_push[kSgCount] = {}; // commands sent under the keys of each group
+    uint32_t sg_prim = 0;            // points, quads and record pass of the raster group's commands
+    const ProgObj* sg_tex_prog = nullptr;
+    // ff_resolve_program result as of kSgFf change ff_gen for pix, pvm and draw points
+    uint64_t ff_gen = 0;
+    uint32_t ff_pix = 0, ff_pvm = 0, ff_entry = 0;
+    uint32_t ff_points = 0;
+    bool ff_valid = false;
+    bool sg_verify = false; // GL_STATE_VERIFY: emit compares with the cached commands instead of sending
     const ProgObj* cb_owner[2] = {}; // program whose constants are bound per stage
     uint32_t cb_owner_gen[2] = {};
     sl::Options opt;
@@ -244,17 +276,63 @@ void push_words(const uint32_t* w, uint32_t n) {
     g.cs_pos += n * 4u;
 }
 
+#ifdef GL_STATE_VERIFY
+// A cached state group whose commands differ from those of the current GL state: a setter misses its state_changed
+[[noreturn]] void sg_verify_failed(const char* what, uint32_t key) {
+    std::fprintf(stderr, "gl: cached %s state is stale (key 0x%x): a change was not tracked\n", what, key);
+    std::abort();
+}
+#endif
+
 // Emits w unless it equals the last command sent under key.
 void emit(uint32_t key, const uint32_t* w, uint32_t n) {
-    Vec<uint32_t>& c = S()->cache[key];
+    GlslState* st = S();
+    Vec<uint32_t>& c = st->cache[key];
     if (c.size() == n && !__builtin_memcmp(c.data(), w, n * 4u)) return;
+#ifdef GL_STATE_VERIFY
+    if (st->sg_verify) sg_verify_failed("pipe", key);
+#endif
     if (ctx().imm_pending) glsl_imm_flush(); // drawn with the previous state
     c.clear();
     if (!c.append(w, n)) c.clear();
     push_words(w, n);
+    if (const uint8_t gr = st->key_grp[key]) ++st->sg_push[gr - 1u];
+}
+
+// Drops the cached command of key, so the next one under it is sent
+void drop_key(uint32_t key) {
+    GlslState* st = S();
+    st->cache[key].clear();
+    if (const uint8_t gr = st->key_grp[key]) ++st->sg_push[gr - 1u];
 }
 
 uint32_t key_of(GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
+
+// Group index of a kSg* bit
+constexpr uint32_t sg_index(uint32_t bit) { return static_cast<uint32_t>(__builtin_ctz(bit)); }
+
+// Whether the commands of group bit were sent for the current state and are still the last ones under their keys
+bool sg_current(const GlslState::SgSent& s, uint32_t bit) {
+    const uint32_t i = sg_index(bit);
+    return s.valid && s.gen == ctx().sg_gen[i] && s.push == S()->sg_push[i];
+}
+
+// Runs the emission f of group bit unless its commands are current; gen is read first, so a change while f runs
+// makes the next draw send them again. GL_STATE_VERIFY builds recompute and compare instead of skipping.
+template <class F> void sg_emit(GlslState::SgSent& s, uint32_t bit, bool extra_ok, F&& f) {
+    GlslState* st = S();
+    if (extra_ok && sg_current(s, bit)) {
+#ifdef GL_STATE_VERIFY
+        st->sg_verify = true;
+        f();
+        st->sg_verify = false;
+#endif
+        return;
+    }
+    const uint64_t gen = ctx().sg_gen[sg_index(bit)];
+    f();
+    s.gen = gen, s.push = st->sg_push[sg_index(bit)], s.valid = true;
+}
 
 void hdr(uint32_t* w, GpuCmdOp op, uint32_t n) { w[0] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(n)); }
 
@@ -412,6 +490,9 @@ void pipe_shader_destroy(uint32_t id) {
 
 void release_link(ProgObj& p) {
     flush_tris();
+    // Cached commands may name the program's shaders and samplers; its address may be reused
+    state_changed(kSgAll);
+    p.sg_stale = kSgAll;
     if (GlslState* st = S()) {
         for (size_t i = 0; i < st->pix_var.size();) {
             PixVariant& v = st->pix_var[i];
@@ -798,8 +879,41 @@ void arb_state_value(const gpu::shader::arb::State& st, float* out) {
     }
 }
 
-// Parameter slots of the ARB programs of p: constants, program.env / program.local and state
-void update_arb_params(ProgObj& p) {
+// State groups a built-in uniform kind reads
+uint32_t builtin_groups(uint16_t kind) {
+    if (kind < kBiNormalMatrix) {
+        constexpr uint32_t kMat[4] = {kSgMatMv, kSgMatProj, kSgMatMv | kSgMatProj, kSgMatTex};
+        return kMat[kind / 4u];
+    }
+    return kind == kBiNormalMatrix || kind == kBiNormalScale ? kSgMatMv : kSgBuiltin;
+}
+
+// State groups an ARB state binding reads
+uint32_t arb_state_groups(const gpu::shader::arb::State& st) {
+    namespace A = gpu::shader::arb;
+    if (st.kind != A::StateKind::kMatrix) return kSgBuiltin;
+    return st.a == A::kMatProgram ? kSgArb : builtin_groups(static_cast<uint16_t>(st.a * 4u + st.b));
+}
+
+// Stores the four words of a parameter slot; GL_STATE_VERIFY: check stores a skipped slot would have kept
+bool store_slot(uint32_t* w, const float* src, bool check) {
+    bool changed = false;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t nv = fbits(src[c]);
+#ifdef GL_STATE_VERIFY
+        if (check && w[c] != nv) sg_verify_failed("ARB parameter", c);
+#else
+        (void)check;
+#endif
+        changed |= w[c] != nv;
+        w[c] = nv;
+    }
+    return changed;
+}
+
+// Parameter slots of the ARB programs of p that read the state groups changed: constants, program.env /
+// program.local and state
+void update_arb_params(ProgObj& p, uint32_t changed_groups) {
     namespace A = gpu::shader::arb;
     const ArbState* as = ctx().arb;
     bool changed = false;
@@ -810,6 +924,11 @@ void update_arb_params(ProgObj& p) {
         const Vec<A::Param>& ps = ap->prg.params;
         for (uint32_t k = 0; k < ps.size(); ++k) {
             const A::Param& q = ps[k];
+            const bool state = q.kind != A::ParamKind::kConst && q.kind != A::ParamKind::kEnv && q.kind != A::ParamKind::kLocal;
+            const bool skip = !((state ? arb_state_groups(q.state) : kSgArb) & changed_groups);
+#ifndef GL_STATE_VERIFY
+            if (skip) continue;
+#endif
             const float* src = v;
             const size_t at = size_t{q.index} * 4u;
             set4(v, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -817,24 +936,18 @@ void update_arb_params(ProgObj& p) {
             else if (q.kind == A::ParamKind::kEnv) src = at < as->env[s].size() ? as->env[s].data() + at : v;
             else if (q.kind == A::ParamKind::kLocal) src = at < ap->local.size() ? ap->local.data() + at : v;
             else arb_state_value(q.state, v);
-            uint32_t* w = p.cb[s].data() + size_t{p.arb_base[s] + k} * 4u;
-            for (uint32_t c = 0; c < 4; ++c) {
-                const uint32_t nv = fbits(src[c]);
-                changed |= w[c] != nv;
-                w[c] = nv;
-            }
+            changed |= store_slot(p.cb[s].data() + size_t{p.arb_base[s] + k} * 4u, src, skip);
         }
         if (changed) ++p.cb_gen[s], changed = false;
     }
     // Colour-material state of the vertex program, after its parameters in the vertex stage buffer
     for (uint32_t k = 0; k < p.arb_extra.size(); ++k) {
+        const bool skip = !(arb_state_groups(p.arb_extra[k]) & changed_groups);
+#ifndef GL_STATE_VERIFY
+        if (skip) continue;
+#endif
         arb_state_value(p.arb_extra[k], v);
-        uint32_t* w = p.cb[0].data() + size_t{p.arb_extra_base + k} * 4u;
-        for (uint32_t c = 0; c < 4; ++c) {
-            const uint32_t nv = fbits(v[c]);
-            changed |= w[c] != nv;
-            w[c] = nv;
-        }
+        changed |= store_slot(p.cb[0].data() + size_t{p.arb_extra_base + k} * 4u, v, skip);
     }
     if (changed) ++p.cb_gen[0];
 }
@@ -854,16 +967,39 @@ uint32_t load_uniform(const ProgObj& p, const sl::Uniform& u, uint32_t i) {
 }
 
 void update_builtins(ProgObj& p) {
-    if (p.arb[0] || p.arb[1]) update_arb_params(p);
+    // Only uniforms reading a state group changed since the last update; generations are read first
+    const GlContext& g = ctx();
+    uint32_t changed = p.sg_stale;
+    uint64_t gen[kSgCount];
+    for (uint32_t i = 0; i < kSgCount; ++i) {
+        gen[i] = g.sg_gen[i];
+        if (gen[i] != p.sg_seen[i]) changed |= 1u << i;
+    }
+#ifndef GL_STATE_VERIFY
+    if (!(changed & (kSgBuiltin | kSgMatMv | kSgMatProj | kSgMatTex | kSgArb))) return;
+#endif
+    if (p.arb[0] || p.arb[1]) update_arb_params(p, changed);
     float v[16];
     for (const BuiltinRef& b : p.builtins) {
+        const bool current = !(builtin_groups(b.kind) & changed);
+#ifndef GL_STATE_VERIFY
+        if (current) continue;
+#endif
         const sl::Uniform& u = p.prg.uniforms[b.uniform];
         for (uint32_t e = 0; e < u.array; ++e) {
             const uint32_t cols = builtin_value(b.kind, b.index + e, v);
             for (uint32_t c = 0; c < cols && c < u.cols; ++c)
-                for (uint32_t r = 0; r < u.rows; ++r) store_uniform(p, u, (e * u.cols + c) * 4u + r, fbits(v[c * 4u + r]));
+                for (uint32_t r = 0; r < u.rows; ++r) {
+                    const uint32_t i = (e * u.cols + c) * 4u + r;
+#ifdef GL_STATE_VERIFY
+                    if (current && load_uniform(p, u, i) != fbits(v[c * 4u + r])) sg_verify_failed("built-in", b.kind);
+#endif
+                    store_uniform(p, u, i, fbits(v[c * 4u + r]));
+                }
         }
     }
+    for (uint32_t i = 0; i < kSgCount; ++i) p.sg_seen[i] = gen[i];
+    p.sg_stale = 0;
 }
 
 // --- Shader transport ---------------------------------------------------------------------------
@@ -1118,6 +1254,7 @@ constexpr uint32_t kMaxCapComps = abi::kPipeMaxStreamDecls, kMaxCapSepComps = 16
 
 void link_program(ProgObj& p) {
     GlslState* st = S();
+    state_changed(kSgAll);
     // A program in use keeps its executables until a relink succeeds (GL 2.1 section 2.15.3)
     const bool keep = st->cur == &p && p.exec;
     if (!keep) {
@@ -1179,6 +1316,7 @@ void link_program(ProgObj& p) {
         p.cb[s].append(p.prg.defaults[s].data(), p.prg.defaults[s].size());
         cb_ok &= !p.cb[s].failed();
     }
+    p.sg_stale = kSgAll;
     p.units.clear();
     p.units.resize(p.prg.samplers.size());
     p.builtins.clear();
@@ -1260,6 +1398,7 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, GLenum 
             if (iv[k] < 0 || static_cast<uint32_t>(iv[k]) >= kMaxTexUnits) return set_err(GL_INVALID_VALUE);
         for (uint32_t k = 0; k < cnt; ++k)
             if (u->sampler + elem + k < p->units.size()) p->units[u->sampler + elem + k] = static_cast<uint8_t>(iv[k]);
+        state_changed(kSgTex);
         return;
     }
     for (uint32_t k = 0; k < cnt; ++k)
@@ -2076,16 +2215,21 @@ uint32_t fs_variant_id(ProgObj& p) {
 }
 
 void emit_program_state(ProgObj& p) {
+    GlslState* st = S();
     flush_tris();
-    refresh_textures(p);
+    const bool tex_prog = st->sg_tex_prog == &p;
+    if (!tex_prog || !sg_current(st->sg_tex, kSgTex)) refresh_textures(p);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
     w[1] = vs_variant_id(p), w[2] = fs_variant_id(p);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
-    emit_fragment_ops();
-    emit_raster();
+    sg_emit(st->sg_frag, kSgFrag, true, [] { emit_fragment_ops(); });
+    const uint32_t prim = st->points | (st->quads ? 4u : 0u) | (st->cap_pass == CapPass::kRecord ? 8u : 0u);
+    sg_emit(st->sg_raster, kSgRaster, st->sg_prim == prim, [] { emit_raster(); });
+    st->sg_prim = prim;
     emit_constants(p);
-    emit_textures(p);
+    sg_emit(st->sg_tex, kSgTex, tex_prog, [&p] { emit_textures(p); });
+    st->sg_tex_prog = &p;
 }
 
 // State and vertex bindings of a draw over vertices [lo, hi]; extra = streamed index bytes to reserve.
@@ -2324,7 +2468,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
         *d++ = c.offset;
     }
     push_words(w.data(), static_cast<uint32_t>(w.size()));
-    for (uint32_t i = 0; i < nb; ++i) st->mirrors[x.bind[i].buf - 1u].gpu = true;
+    for (uint32_t i = 0; i < nb; ++i) st->mirrors[x.bind[i].buf - 1u].gpu = true, st->mirrors[x.bind[i].buf - 1u].gen = ++st->buf_seq;
     x.verts += wr * vpp, x.written += wr;
     return true;
 }
@@ -2629,6 +2773,18 @@ bool glsl_init() {
     g.glsl = st;
     o.texture_array = max_tex_layers() != 0u;
     o.max_draw_buffers = max_draw_buffers(g);
+    auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
+        for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
+    };
+    constexpr GpuCmdOp kRaster[] = {GpuCmdOp::kPipeSetViewport, GpuCmdOp::kPipeSetRaster, GpuCmdOp::kPipeSetStipple};
+    constexpr GpuCmdOp kFrag[] = {GpuCmdOp::kPipeSetTargets, GpuCmdOp::kPipeSetScissor, GpuCmdOp::kPipeSetLogicOp,
+                                  GpuCmdOp::kPipeSetBlend, GpuCmdOp::kPipeSetBlendColor, GpuCmdOp::kPipeSetDepthStencil,
+                                  GpuCmdOp::kPipeSetSamples};
+    for (GpuCmdOp op : kRaster) grp(key_of(op), 1, kSgRaster);
+    for (GpuCmdOp op : kFrag) grp(key_of(op), 1, kSgFrag);
+    grp(kKeyBlend1, kMaxDrawBuffers - 1u, kSgFrag);
+    grp(kKeyTex, 4u * kMaxUnits, kSgTex);
+    state_changed(kSgAll);
     arb_init(caps);
     return true;
 }
@@ -3213,10 +3369,19 @@ void set_alpha_ref(ProgObj& p, uint32_t alpha_off) {
 ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
     GlslState* st = S();
     if (!st) return nullptr;
-    const FfKey key = ff_state_key(pix, pvm);
+    // The entry of the last lookup while no fixed-function key state changed
+    const uint64_t gen = ctx().sg_gen[sg_index(kSgFf)];
     FfEntry* found = nullptr;
-    for (size_t i = 0; i < st->ff_cache.size(); ++i) {
-        if (st->ff_cache[i].key == key) { found = &st->ff_cache[i]; break; }
+    if (st->ff_valid && st->ff_gen == gen && st->ff_pix == pix && st->ff_pvm == pvm && st->ff_points == st->points &&
+        st->ff_entry < st->ff_cache.size()) {
+        found = &st->ff_cache[st->ff_entry];
+#ifdef GL_STATE_VERIFY
+        if (!(ff_state_key(pix, pvm) == found->key)) sg_verify_failed("fixed-function key", 0);
+#endif
+    }
+    const FfKey key = found ? FfKey{} : ff_state_key(pix, pvm);
+    for (size_t i = 0; !found && i < st->ff_cache.size(); ++i) {
+        if (st->ff_cache[i].key == key) found = &st->ff_cache[i], st->ff_entry = static_cast<uint32_t>(i);
     }
     if (!found) {
         ProgObj* p = gpu::make<ProgObj>();
@@ -3232,8 +3397,10 @@ ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
             gpu::destroy(p);
             return nullptr;
         }
-        found = &st->ff_cache[st->ff_cache.size() - 1u];
+        st->ff_entry = static_cast<uint32_t>(st->ff_cache.size() - 1u);
+        found = &st->ff_cache[st->ff_entry];
     }
+    st->ff_gen = gen, st->ff_pix = pix, st->ff_pvm = pvm, st->ff_points = st->points, st->ff_valid = true;
     ProgObj* p = found->prog;
     set_alpha_ref(*p, found->alpha_off);
     if (!pix && !pvm) st->ff_cur = p;
@@ -3515,7 +3682,7 @@ ProgObj* mix_resolve_program(ProgObj& glsl) {
         if (p->mix_gen[s] == glsl.cb_gen[s]) continue;
         const size_t n = size_t{glsl.prg.uniform_vec4s[s]} * 4u;
         for (size_t i = 0; i < n && i < glsl.cb[s].size() && i < p->cb[s].size(); ++i) p->cb[s][i] = glsl.cb[s][i];
-        p->mix_gen[s] = glsl.cb_gen[s], ++p->cb_gen[s];
+        p->mix_gen[s] = glsl.cb_gen[s], ++p->cb_gen[s], p->sg_stale = kSgAll;
     }
     for (uint32_t i = 0; i < glsl.units.size() && i < p->units.size(); ++i) p->units[i] = glsl.units[i];
     return st->ff_cur = p;
@@ -3565,6 +3732,53 @@ void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count, uint32_t instance
     draw_range(mode, n);
 }
 
+namespace {
+uint32_t buf_gen(uint32_t id) {
+    const GlslState* st = S();
+    return id && id <= st->mirrors.size() ? st->mirrors[id - 1u].gen : 0u;
+}
+
+uint32_t idx_slot(const Vec<IdxRange>& t, uint32_t buf, uint32_t off, uint32_t count, uint32_t ib) {
+    const size_t mask = t.size() - 1u;
+    size_t i = (buf * 0x9e3779b1u ^ off * 0x85ebca77u ^ count * 0xc2b2ae3du ^ ib) & mask;
+    while (t[i].buf && !(t[i].buf == buf && t[i].off == off && t[i].count == count && t[i].ib == ib)) i = (i + 1u) & mask;
+    return static_cast<uint32_t>(i);
+}
+
+// Cached index range of a buffer range whose data did not change since it was scanned
+bool idx_range_find(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, uint32_t& lo, uint32_t& hi) {
+    const GlslState* st = S();
+    const uint32_t gen = buf_gen(buf);
+    if (!gen || st->idx_ranges.empty()) return false;
+    const IdxRange& r = st->idx_ranges[idx_slot(st->idx_ranges, buf, off, count, ib)];
+    if (!r.buf || r.gen != gen) return false;
+    lo = r.lo, hi = r.hi;
+    return true;
+}
+
+void idx_range_store(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, uint32_t lo, uint32_t hi) {
+    GlslState* st = S();
+    const uint32_t gen = buf_gen(buf);
+    if (!gen) return;
+    Vec<IdxRange>& t = st->idx_ranges;
+    if ((st->idx_used + 1u) * 2u > t.size()) {
+        // Rebuilt with the entries of unchanged buffers only, so stale ranges do not accumulate
+        Vec<IdxRange> old = static_cast<Vec<IdxRange>&&>(t);
+        size_t live = 0;
+        for (const IdxRange& r : old) live += r.buf && r.gen == buf_gen(r.buf);
+        size_t cap = 16;
+        while (cap < (live + 1u) * 4u) cap *= 2;
+        st->idx_used = 0;
+        if (!t.resize(cap)) return t.reset();
+        for (const IdxRange& r : old)
+            if (r.buf && r.gen == buf_gen(r.buf)) t[idx_slot(t, r.buf, r.off, r.count, r.ib)] = r, ++st->idx_used;
+    }
+    IdxRange& r = t[idx_slot(t, buf, off, count, ib)];
+    if (!r.buf) ++st->idx_used;
+    r = IdxRange{buf, off, count, gen, lo, hi, static_cast<uint8_t>(ib)};
+}
+} // namespace
+
 void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices, uint32_t instances) {
     GlContext& g = ctx();
     if (!valid_mode(mode)) return set_err(GL_INVALID_ENUM);
@@ -3590,13 +3804,21 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         uint32_t v; __builtin_memcpy(&v, src + i * 4u, 4); return v;
     };
     uint32_t lo = 0xffffffffu, hi = 0;
-    // One loop per index type so the range scan vectorizes
+    // Index buffers keep the range of a scanned range until their data changes; client indices are scanned each time
+    uint32_t cached_lo = 0, cached_hi = 0;
+    const bool cached = g.bound_ibo && idx_range_find(g.bound_ibo, ibo_off, n, ib, cached_lo, cached_hi);
+    // One loop per index type, without a size switch per index
     auto range = [&](const auto* q) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = q[i];
             lo = v < lo ? v : lo, hi = v > hi ? v : hi;
         }
     };
+#ifndef GL_STATE_VERIFY
+    if (cached) {
+        lo = cached_lo, hi = cached_hi;
+    } else
+#endif
     if (ib == 1 || (reinterpret_cast<uintptr_t>(src) & (ib - 1u))) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = at(i);
@@ -3607,6 +3829,10 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     } else {
         range(reinterpret_cast<const uint32_t*>(src));
     }
+#ifdef GL_STATE_VERIFY
+    if (cached && (lo != cached_lo || hi != cached_hi)) sg_verify_failed("index range", g.bound_ibo);
+#endif
+    if (g.bound_ibo && !cached) idx_range_store(g.bound_ibo, ibo_off, n, ib, lo, hi);
     abi::PipePrim prim;
     if (!native_prim(mode, prim)) {
         Vec<uint32_t> seq;
@@ -3879,6 +4105,7 @@ void glsl_vertex_attrib(GLuint index) {
 
 namespace {
 void tex_pipe_free(GlTexture& t) {
+    state_changed(kSgTexObj);
     if (!t.pipe_handle) return;
     gem_close(t.pipe_handle);
     t.pipe_handle = t.pipe_levels = t.pipe_defined = 0;
@@ -3927,6 +4154,7 @@ uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_
 
 // Separately stored images that fit the (re)defined mip chain are copied in, like Mesa's st_finalize_texture
 void tex_images_adopt(GlTexture& t) {
+    state_changed(kSgTexObj);
     Vec<TexImage>& v = S()->tex_images;
     for (size_t i = 0; i < v.size();) {
         const TexImage& ti = v[i];
@@ -3964,6 +4192,7 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
 
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
 bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
+    state_changed(kSgTexObj);
     flush_tris();
     uint32_t levels = 1;
     while ((w >> levels) || (h >> levels) || (t.target == GL_TEXTURE_3D && (d >> levels))) ++levels;
@@ -3983,6 +4212,7 @@ bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
 
 // Moves the defined levels of the pipe texture into separate images and frees it
 void tex_pipe_evict(GlTexture& t) {
+    state_changed(kSgTexObj);
     for (uint32_t l = 0; l < t.pipe_levels; ++l) {
         if (!(t.pipe_defined >> l & 1u) || comp_find(t, l, kCubeFaces)) continue;
         const uint32_t lw = t.pipe_w >> l ? t.pipe_w >> l : 1u, lh = t.pipe_h >> l ? t.pipe_h >> l : 1u;
@@ -4043,6 +4273,7 @@ bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store, uint32_t z,
                     uint32_t d) {
+    state_changed(kSgTexObj);
     GlContext& g = ctx();
     if (!g.glsl || level >= 32u || !w || !h || !d) return;
     const bool is3d = t.target == GL_TEXTURE_3D, sliced = is3d || tex_layered(t);
@@ -4293,7 +4524,7 @@ void pix_variant_constants(ProgObj& src, ProgObj& p) {
     const GlContext& g = ctx();
     update_builtins(src);
     for (uint32_t i = 0; i < src.cb[1].size() && i < p.cb[1].size(); ++i) p.cb[1][i] = src.cb[1][i];
-    ++p.cb_gen[1];
+    ++p.cb_gen[1], p.sg_stale = kSgAll;
     float v[kPixRasterSlots * 4] = {};
     cpy4(v, g.raster_color), cpy4(v + 4, g.raster_color2), v[8] = g.raster_dist;
     for (uint32_t u = 0; u < kMaxTexCoords; ++u) cpy4(v + 12 + u * 4, g.raster_tex[u]);
@@ -4387,12 +4618,13 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     }
     gem_close(tex);
     // The handle may come back for the next object: its binding must be sent again
-    S()->cache[kKeyTex + kMaxUnits + pix_image_slot(*p)].clear();
+    drop_key(kKeyTex + kMaxUnits + pix_image_slot(*p));
     g.state_dirty = g.stencil_dirty = true; // fixed-function state is re-sent after the pipe draw
     return true;
 }
 
 void glsl_tex_delete(GlTexture& t) {
+    state_changed(kSgTexObj);
     if (!ctx().glsl) return;
     comp_drop_all(t.serial);
     tex_pipe_free(t);
@@ -4404,7 +4636,9 @@ void glsl_tex_delete(GlTexture& t) {
 
 void glsl_buffer_changed(uint32_t id) {
     GlslState* st = S();
-    if (st && id && id <= st->mirrors.size()) st->mirrors[id - 1u].dirty = true, st->mirrors[id - 1u].gpu = false;
+    if (!st || !id || (st->mirrors.size() < id && !st->mirrors.resize(id))) return;
+    Mirror& m = st->mirrors[id - 1u];
+    m.dirty = true, m.gpu = false, m.gen = ++st->buf_seq;
 }
 
 void glsl_buffer_sync(uint32_t id) {
@@ -4444,6 +4678,7 @@ void glsl_buffer_deleted(uint32_t id) {
     if (!st || !id || id > st->mirrors.size()) return;
     gem_close(st->mirrors[id - 1u].handle);
     st->mirrors[id - 1u] = {};
+    st->mirrors[id - 1u].gen = ++st->buf_seq;
 }
 
 // kPipeBlitRegion in surface coordinates (pipe::Blit)
@@ -4505,6 +4740,7 @@ void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uin
 
 // Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).
 void glsl_tex_gen_mips(GlTexture& t) {
+    state_changed(kSgTexObj);
     // The colour blit reduces 1D and 2D colour images, each cube map face and array layer
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
@@ -4842,6 +5078,7 @@ void glUseProgram(GLuint prog) {
     if (ctx().in_begin || ctx().xfb.active) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     flush_cs();
+    state_changed(kSgAll);
     ProgObj* old = st->cur;
     const GLuint old_name = st->cur_name;
     st->cur = p, st->cur_name = prog;

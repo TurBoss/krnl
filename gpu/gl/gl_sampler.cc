@@ -54,6 +54,7 @@ void sampler_set(GLuint name, GLenum pname, const float* v) {
     sampling_set(next, pname, v, false, ok);
     if (!ok) return set_err(GL_INVALID_ENUM);
     flush_tris();
+    state_changed(kSgTexObj);
     static_cast<GlSampling&>(*s) = next;
     ctx().state_dirty = true;
 }
@@ -130,6 +131,7 @@ void tex_storage(uint32_t k, bool proxy, GLsizei levels, GLenum ifmt, GLsizei w,
     }
     g.bound_unpack_buf = unpack;
     if (!err.ok()) return void(t->storage_levels = 0u);
+    state_changed(kSgTexObj);
     t->immutable = true;
     clamp_levels(*t);
 }
@@ -221,6 +223,7 @@ void glDeleteSamplers(GLsizei count, const GLuint* samplers) {
     if (count < 0) return set_err(GL_INVALID_VALUE);
     GlContext& g = ctx();
     flush_tris();
+    state_changed(kSgTexObj);
     for (GLsizei i = 0; samplers && i < count; ++i) {
         GlSampler* s = find_sampler(samplers[i]);
         if (!s) continue;
@@ -242,6 +245,7 @@ void glBindSampler(GLuint unit, GLuint sampler) {
     if (unit >= sampler_units()) return set_err(GL_INVALID_VALUE);
     if (sampler && !find_sampler(sampler)) return set_err(GL_INVALID_OPERATION);
     flush_tris();
+    state_changed(kSgTexObj);
     ctx().tex_units[unit].sampler = sampler;
     ctx().state_dirty = true;
 }

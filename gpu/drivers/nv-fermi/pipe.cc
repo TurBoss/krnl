@@ -904,11 +904,15 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     const uint32_t df = tex_fmt(dst.fmt).rt, sf = tex_fmt(src.fmt).rt;
+    if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
     if (mirror_x || mirror_y || !df || !sf || (df != sf && (nv::g80::noconv_2d(df) || nv::g80::noconv_2d(sf))) ||
         dr.w > 16384 || dr.h > 16384)
         return false;
     serialize_if_busy(d);
-    Pb pb(d, 48);
+    nv::g80::BlitSpan xs[2], ys[2];
+    const uint32_t nx = nv::g80::blit_axis(dr.x, dr.w, sr.x, sr.w, false, xs);
+    const uint32_t ny = nv::g80::blit_axis(dr.y, dr.h, sr.y, sr.h, false, ys);
+    Pb pb(d, 32 + 4 * 13);
     if (!pb.ok() || !surf_2d(d, pb, 0x0200, dst, df) || !surf_2d(d, pb, 0x0230, src, sf)) return false;
     pb.imm(k2d, 0x02b8, 0);
     const bool single = src.fmt == PipeFmt::kR8Unorm || src.fmt == PipeFmt::kR16Float || src.fmt == PipeFmt::kR32Float;
@@ -916,11 +920,15 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (premult) pb.sq(k2d, 0x02a8, 0xffff0000, 5);
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
     pb.imm(k2d, 0x088c, scaled && filter == abi::PipeFilter::kLinear ? 0x10 : 0);
-    const uint64_t du = nv::g80::step_32_32(sr.w, dr.w, false), dv = nv::g80::step_32_32(sr.h, dr.h, false);
-    pb.sq(k2d, 0x08b0, dr.x, dr.y, dr.w, dr.h);
-    pb.sq(k2d, 0x08c0, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32), static_cast<uint32_t>(dv),
-          static_cast<uint32_t>(dv >> 32));
-    pb.sq(k2d, 0x08d0, 0, sr.x, 0, sr.y);
+    // destination rectangle, steps and source origin per span (32.32 halves); BLIT_SRC_Y_INT starts each blit
+    const auto frac32 = [](int64_t v) { return static_cast<uint32_t>(v); };
+    const auto int32 = [](int64_t v) { return static_cast<uint32_t>(static_cast<uint64_t>(v) >> 32); };
+    for (uint32_t j = 0; j < ny; ++j)
+        for (uint32_t i = 0; i < nx; ++i) {
+            const nv::g80::BlitSpan &x = xs[i], &y = ys[j];
+            pb.sq(k2d, 0x08b0, x.d0, y.d0, x.n, y.n, frac32(x.step), int32(x.step), frac32(y.step), int32(y.step),
+                  frac32(x.o), int32(x.o), frac32(y.o), int32(y.o));
+        }
     if (premult) pb.sq(k2d, 0x02ac, 3);
     if (!c.rt_written.push(dst.mem)) c.rt_written.clear();
     c.tex_dirty = c.gr_busy = true;
@@ -975,7 +983,8 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
-                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
+                 abi::kPipeFeatTexCubeArray;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = 0x1f0 / 16, c.max_cbuf_vec4s = kCbMax / 16;

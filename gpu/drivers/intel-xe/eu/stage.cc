@@ -35,6 +35,7 @@ TexShape shape(S::TexTarget t) {
     case S::TexTarget::kShadowCube: return {3, 3, true, false};
     case S::TexTarget::kShadow2DArray: return {3, 2, true, true};
     case S::TexTarget::kShadow1DArray: return {2, 1, true, true};
+    case S::TexTarget::kShadowCubeArray: return {4, 3, true, true};
     }
     return {2, 2, false, false};
 }
@@ -349,11 +350,13 @@ void Isel::kill(const S::Inst& x) {
 }
 
 // One sampler message for all channels, or one per 8 channels where SIMD16 has none (gradients) or it is too long.
-void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat) {
+// gather: header dword 2 of gather4 (sampler_header), which always has a header (brw shader_opcode_needs_header)
+void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t gather) {
     SamplerMsg d = s;
     if (s.op == Sample::kLd || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
     // the descriptor has 4 bits for the sampler: a header moves the state pointer of g0.3 for higher ones
-    const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank ? 1 : 0;
+    const bool g4 = s.op == Sample::kGather4 || s.op == Sample::kGather4C;
+    const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank || g4 ? 1 : 0;
     d.sampler &= 15;
     const bool split = simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || hdr + n * wr > kMaxMlen);
     const uint32_t parts = split ? 2 : 1, g = wr / parts;
@@ -368,7 +371,12 @@ void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32
         once(emit(Op::kAnd, ptr, g0, imm(0xffffffe0u, Type::kUD))).partial = true;
         Opnd from = ptr;
         from.r = scalar(ptr.r);
-        once(emit(Op::kAdd, ptr, from, imm(bank * 16 * kSamplerStateBytes, Type::kUD))).partial = true;
+        if (bank) once(emit(Op::kAdd, ptr, from, imm(bank * 16 * kSamplerStateBytes, Type::kUD))).partial = true;
+        if (gather) {
+            Opnd dw2 = head;
+            dw2.r = grf(0, Type::kUD, 8);
+            once(emit(Op::kMov, dw2, imm(gather, Type::kUD))).partial = true;
+        }
     }
     for (uint32_t c = 0; c < 4; ++c)
         if (mask >> c & 1) res[c] = vtmp(Type::kUD);
@@ -470,13 +478,15 @@ void Isel::tex(const S::Inst& x) {
     SamplerMsg sm;
     sm.bti = static_cast<uint8_t>(kBtTex + x.unit), sm.sampler = x.unit;
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs;
-    const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray || x.target == S::TexTarget::kShadowCube;
+    const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
+                      x.target == S::TexTarget::kShadowCube || x.target == S::TexTarget::kShadowCubeArray;
     const bool rect = (x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs;
 
     Opnd coord[4], ref;
     const Type ct = txf ? Type::kD : Type::kF;
     for (uint32_t c = 0; c < sh.coords && !txs; ++c) coord[c] = fetch(x.src[0], c, ct, !txf);
-    if (sh.shadow) ref = fetch(x.src[0], sh.coords, Type::kF, true);
+    if (sh.shadow && op != S::Op::kLodq && !txs)
+        ref = x.target == S::TexTarget::kShadowCubeArray ? fetch(x.src[1], 1, Type::kF, true) : fetch(x.src[0], sh.coords, Type::kF, true);
     if (op == S::Op::kTxp) {
         const Opnd r = vtmp(Type::kF);
         Opnd w = fetch(x.src[0], 3, Type::kF, true);
@@ -515,7 +525,17 @@ void Isel::tex(const S::Inst& x) {
     // all operands first: fetching one may need a message of its own
     Vec<Opnd> arg;
     auto put = [&](Opnd v) { arg.push(v); };
-    if (txs) {
+    uint32_t gather = 0;
+    if (op == S::Op::kTg4) { // reference first for gather4_c, like sample_c
+        sm.op = sh.shadow ? Sample::kGather4C : Sample::kGather4;
+        if (!sh.shadow) gather = sampler_header(0, 0, 0, m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3, 0);
+        if (sh.shadow) put(ref);
+        for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
+    } else if (op == S::Op::kLodq) {
+        sm.op = Sample::kQueryLod; // (clamped LOD, unclamped LOD), as Mesa uses it for nir_texop_lod
+        for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
+    } else if (txs) {
+        // cube surfaces have Depth = cubes - 1 (render_state.cc, as isl), so resinfo .z is the cube count (brw: no divide)
         sm.op = Sample::kResinfo;
         put(fetch(x.src[0], 0, Type::kUD, false));
     } else if (txf) {
@@ -569,7 +589,7 @@ void Isel::tex(const S::Inst& x) {
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     }
     Opnd res[4];
-    sample(sm, arg, res, x.dst.mask & S::kMaskAll, x.dst.sat && !txs);
+    sample(sm, arg, res, x.dst.mask & S::kMaskAll, x.dst.sat && !txs, gather);
     if (err) return;
     for (uint32_t c = 0; c < 4; ++c) {
         if (!(x.dst.mask >> c & 1)) continue;

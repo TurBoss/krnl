@@ -18,8 +18,9 @@ struct Ent {
 struct Quals {
     Qual q = Qual::kNone;
     bool invariant = false, centroid = false, prec = false, konst = false;
-    bool io = false;     // declared with in / out instead of attribute / varying
-    uint16_t interp = 0; // kSymFlat, kSymNoPersp or kSymSmooth
+    bool io = false;                     // declared with in / out instead of attribute / varying
+    uint16_t interp = 0;                 // kSymFlat, kSymNoPersp or kSymSmooth
+    uint32_t loc = kNone, index = kNone; // layout(location = N, index = M)
 };
 
 struct Parser {
@@ -229,6 +230,7 @@ struct Parser {
     bool type_start(size_t k = 0) const;
     bool qual_start() const;
     bool parse_quals(Quals& q);
+    bool parse_layout(Quals& q);
     Type parse_type(bool& prec, bool allow_array = true);
     Type struct_spec();
     Type array_suffix(Type t);
@@ -1075,10 +1077,51 @@ bool Parser::type_start(size_t k) const {
 bool Parser::qual_start() const {
     switch (cur().kind) {
     case T::kConst: case T::kAttribute: case T::kUniform: case T::kVarying: case T::kCentroid: case T::kInvariant:
-    case T::kFlat: case T::kSmooth: case T::kNoPerspective: case T::kIn: case T::kOut: case T::kInout:
+    case T::kFlat: case T::kSmooth: case T::kNoPerspective: case T::kIn: case T::kOut: case T::kInout: case T::kLayout:
         return true;
     default: return false;
     }
+}
+
+// layout(location = N [, index = M]) of GL_ARB_explicit_attrib_location: integer literals only, followed by 'in' or 'out'
+bool Parser::parse_layout(Quals& q) {
+    const Token at = cur();
+    advance();
+    if (!expect(T::kLParen, "expected '(' after 'layout'")) return false;
+    do {
+        const Token id = cur();
+        if (!expect(T::kIdent, "expected layout qualifier name")) return false;
+        const char* nm = sh.names.str(id.val);
+        const bool is_loc = str_eq(nm, "location"), is_idx = str_eq(nm, "index");
+        if (!is_loc && !is_idx) {
+            Str m;
+            m << "unknown layout qualifier '" << nm << "'";
+            error(id, m.c_str());
+            return false;
+        }
+        if (!expect(T::kAssign, "expected '=' after layout qualifier")) return false;
+        const Token v = cur();
+        if (v.kind != T::kIntLit || v.val > 0x7fffffffu || (la(1).kind != T::kComma && la(1).kind != T::kRParen)) {
+            error(v, "layout qualifier value must be a non-negative integer literal");
+            return false;
+        }
+        advance();
+        (is_loc ? q.loc : q.index) = v.val;
+    } while (accept(T::kComma));
+    if (!expect(T::kRParen, "expected ')' after layout qualifiers")) return false;
+    if (q.loc == kNone) {
+        error(at, "layout(index) requires a location");
+        return false;
+    }
+    if (q.index != kNone && q.index > 1) {
+        error(at, "layout(index) must be 0 or 1");
+        return false;
+    }
+    if (!(is(T::kIn) || is(T::kOut)) || !(cur().flags & kTokIo)) {
+        error(cur(), "layout qualifiers must be followed by 'in' or 'out'");
+        return false;
+    }
+    return true;
 }
 
 bool Parser::parse_quals(Quals& q) {
@@ -1102,7 +1145,8 @@ bool Parser::parse_quals(Quals& q) {
     else if (accept(T::kAttribute)) q.q = Qual::kAttribute;
     else if (accept(T::kUniform)) q.q = Qual::kUniform;
     else if (accept(T::kVarying)) q.q = Qual::kVarying;
-    else if (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) {
+    else if ((v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) ||
+             ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global())) {
         if (is(T::kInout)) {
             error(t, "'inout' is only allowed for function parameters");
             return false;
@@ -1400,6 +1444,9 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         return kNone;
     }
     check_io_type(q, t, nm);
+    if (q.loc != kNone && !(q.io && (qq == Qual::kAttribute || qq == Qual::kFragOut)))
+        error(nm, "layout(location) only applies to vertex shader inputs and fragment shader outputs");
+    if (q.index != kNone && qq != Qual::kFragOut) error(nm, "layout(index) only applies to fragment shader outputs");
     if ((t.base == Base::kSampler || has_sampler(sh, t)) && qq != Qual::kUniform && !builtin)
         error(nm, "samplers must be uniforms or function parameters");
     if (qq == Qual::kConst && init == kNone) {
@@ -1461,6 +1508,11 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                 else declare(nm.val, kEntVar, g);
                 return kNone;
             }
+            if (q.loc != kNone && ps.loc != kNone && (q.loc != ps.loc || (q.index != kNone ? q.index : 0) != ps.index)) {
+                error(nm, "explicit locations differ between shaders of the stage");
+                return kNone;
+            }
+            if (q.loc != kNone) ps.loc = q.loc, ps.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
             if (ps.type.array < 0 && t.array > 0) ps.type = t;
             if (q.invariant) ps.flags |= kSymInvariant;
             declare(nm.val, kEntVar, g);
@@ -1476,6 +1528,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     if (q.invariant) s.flags |= kSymInvariant;
     if (q.centroid) s.flags |= kSymCentroid;
     s.flags |= q.interp;
+    if (q.loc != kNone) s.loc = q.loc, s.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
     if (!local) s.flags |= kSymGlobal;
     if (init != kNone && (qq == Qual::kConst || qq == Qual::kUniform)) s.value = sh.nodes[init].a;
     sh.syms.push(s);
@@ -1645,7 +1698,7 @@ void Parser::external() {
         return;
     }
     Quals q;
-    if (!parse_quals(q)) {
+    if ((is(T::kLayout) && !parse_layout(q)) || !parse_quals(q)) {
         while (!is(T::kSemi) && !is(T::kEof)) advance();
         advance();
         return;

@@ -42,15 +42,17 @@ const char* tex_name(TexTarget t) {
     case TexTarget::kShadow2D: return "SHADOW2D";
     case TexTarget::kShadowCube: return "SHADOWCUBE";
     case TexTarget::kShadow2DArray: return "SHADOW2D_ARRAY";
-    case TexTarget::kShadow1DArray: return "SHADOW1D_ARRAY";
     case TexTarget::kShadowRect: return "SHADOWRECT";
+    case TexTarget::kShadow1DArray: return "SHADOW1D_ARRAY";
+    case TexTarget::kShadowCubeArray: return "SHADOWCUBEARRAY";
     }
     return "2D";
 }
 
 // Targets whose coordinates fill all four components (bias / lod go to a separate operand).
 bool full_coord(TexTarget t) {
-    return t == TexTarget::kCubeArray || t == TexTarget::kShadowCube || t == TexTarget::kShadow2DArray;
+    return t == TexTarget::kCubeArray || t == TexTarget::kShadowCube || t == TexTarget::kShadow2DArray ||
+           t == TexTarget::kShadowCubeArray;
 }
 
 struct Reg {
@@ -364,8 +366,15 @@ void Emitter::tex(const Inst& in, const int* sa, int da) {
         tail();
         return;
     }
-    if (o == Op::kTex || o == Op::kTxp) {
-        op(o == Op::kTex ? "TEX" : "TXP", sat), put_dst(), sep(), src(c, true, sa[0]);
+    if (o == Op::kTg4) {
+        // shadow cube arrays: the reference takes the component operand's place
+        const bool scube = tg == TexTarget::kShadowCubeArray;
+        op("TG4", sat), put_dst(), sep(), src(c, true, sa[0]), sep(), src(scube ? swizzled(in.src[1], swz_rep(1)) : in.src[1], scube, sa[1]);
+        tail();
+        return;
+    }
+    if (o == Op::kTex || o == Op::kTxp || o == Op::kLodq) {
+        op(o == Op::kTex ? "TEX" : o == Op::kTxp ? "TXP" : "LODQ", sat), put_dst(), sep(), src(c, true, sa[0]);
         tail();
         return;
     }
@@ -376,7 +385,7 @@ void Emitter::tex(const Inst& in, const int* sa, int da) {
     }
     // TXB / TXL / TXF: second operand in .w, or TXB2 / TXL2 for four-component coordinates.
     Src l = in.src[1];
-    l.swizzle = swz_rep(swz_comp(l.swizzle, 0));
+    if (tg != TexTarget::kShadowCubeArray) l.swizzle = swz_rep(swz_comp(l.swizzle, 0)); // else TXB2 / TXL2 reference in .y
     if (o != Op::kTxf && full_coord(tg)) {
         op(o == Op::kTxb ? "TXB2" : "TXL2", sat), put_dst(), sep(), src(c, true, sa[0]), sep(), src(l, true, sa[1]);
         tail();
@@ -485,7 +494,9 @@ bool Emitter::inst_impl(const Inst& in) {
     case Op::kTxp:
     case Op::kTxd:
     case Op::kTxf:
-    case Op::kTxs: tex(in, sa, da); break;
+    case Op::kTxs:
+    case Op::kTg4:
+    case Op::kLodq: tex(in, sa, da); break;
     case Op::kIf: b_.s("UIF "), src(in.src[0], false, sa[0]), nl(); break;
     case Op::kElse: b_.s("ELSE\n"); break;
     case Op::kEndIf: b_.s("ENDIF\n"); break;

@@ -100,6 +100,24 @@ struct TexBinding {
     bool bound() const { return tex.fmt != PipeFmt::kNone; }
 };
 
+// Sampler of the gather unit shader::lower_gather_lodq() samples the footprint texels of s with
+inline Sampler gather_sampler(const Sampler& s) {
+    Sampler g = s;
+    g.min = g.mag = abi::PipeFilter::kNearest, g.mip = abi::PipeMipFilter::kNone, g.max_aniso = 1;
+    return g;
+}
+
+// LODQ parameters of a binding for shader::lower_gather_lodq(): (mipmap mode, bias, min lod, max lod),
+// (last level relative to the base, 0, 0, 0); rectangles and unnormalized samplers have no mipmaps.
+inline void lodq_params(const TexBinding& b, float* v) {
+    const Texture& t = b.tex;
+    const bool flat = t.target == abi::PipeTexTarget::kRect || b.samp.unnormalized;
+    const uint32_t top = t.levels ? t.levels - 1 : 0, last = t.max_level < top ? t.max_level : top;
+    v[0] = flat ? 0.0f : static_cast<float>(static_cast<uint32_t>(b.samp.mip));
+    v[1] = b.samp.lod_bias, v[2] = b.samp.min_lod, v[3] = b.samp.max_lod;
+    v[4] = last > t.base_level ? static_cast<float>(last - t.base_level) : 0.0f, v[5] = v[6] = v[7] = 0.0f;
+}
+
 // Constant data: inline CPU bytes (GL uniforms, push constants) or a GPU buffer range (UBO).
 struct CBuf {
     const uint8_t* cpu = nullptr;

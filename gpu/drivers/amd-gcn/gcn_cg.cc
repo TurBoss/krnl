@@ -552,6 +552,8 @@ struct CgCtx {
                 return true;
             }
 
+            // No cube targets. With them, TXS on cube arrays must report cubes: Mesa reads it from descriptor fields
+            // with the cube descriptor depth = layers / 6 (ac_nir_lower_resinfo.c, radv_image_view.c), not IMAGE_GET_RESINFO.
             case S::Op::kTex:
             case S::Op::kTxp:
             case S::Op::kTxl:
@@ -622,6 +624,46 @@ struct CgCtx {
                     p.mimg_sample(kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
                 }
                 p.s_waitcnt(0u, 7u, 15u);
+                store_dst(ins.dst, dst_v, kVTmp, true);
+                return true;
+            }
+
+            case S::Op::kTg4:
+            case S::Op::kLodq: {
+                // IMAGE_GATHER4_LZ / _C_LZ (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py)
+                const bool gather = ins.op == S::Op::kTg4;
+                const bool is_sh2d = ins.target == S::TexTarget::kShadow2D;
+                const bool ok_t = gather ? ins.target == S::TexTarget::k2D || is_sh2d
+                                         : ins.target == S::TexTarget::k1D || ins.target == S::TexTarget::k2D ||
+                                               ins.target == S::TexTarget::k3D;
+                if (!ok_t || ins.unit >= kMaxPipeUnits) return false;
+                for (const S::Sampler& sp : ir.samplers)
+                    if (sp.unit == ins.unit && sp.ret != S::TexRet::kFloat) return false; // GFX6-8 integer gather needs a workaround
+                uint8_t dst_v = 0;
+                if (!resolve_dst(ins.dst, &dst_v)) return false;
+                if (!load_src(ins.src[0], kVScr0, false)) return false;
+                meta.tex_mask |= (1u << ins.unit);
+                const uint8_t sbase = is_vs() ? 4u : 0u;
+                const uint8_t dw_off = static_cast<uint8_t>(ins.unit * 12u);
+                p.s_load_dwords(3u, s_tdesc, sbase, dw_off);
+                p.s_load_dwords(2u, s_sdesc, sbase, static_cast<uint8_t>(dw_off + 8u));
+                p.s_waitcnt(15u, 7u, 0u);
+                if (!gather) {
+                    p.mimg_sample_op(0x60u /*IMAGE_GET_LOD*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0x3u);
+                } else if (is_sh2d) {
+                    // (u, v, ref_z) -> (ref_z, u, v)
+                    p.v_mov_b32(kVScr2, static_cast<uint16_t>(256u + kVScr0 + 2u));
+                    p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 2u), static_cast<uint16_t>(256u + kVScr0 + 1u));
+                    p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 1u), static_cast<uint16_t>(256u + kVScr0));
+                    p.v_mov_b32(kVScr0, static_cast<uint16_t>(256u + kVScr2));
+                    p.mimg_sample_op(0x4fu /*IMAGE_GATHER4_C_LZ*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0x1u);
+                } else {
+                    if (ins.src[1].index * 4u + 3u >= ir.imm.size()) return false;
+                    const uint32_t comp = ir.imm[ins.src[1].index * 4u + S::swz_comp(ins.src[1].swizzle, 0)] & 3u;
+                    p.mimg_sample_op(0x47u /*IMAGE_GATHER4_LZ*/, kVTmp, kVScr0, s_tdesc, s_sdesc, static_cast<uint8_t>(1u << comp));
+                }
+                p.s_waitcnt(0u, 7u, 15u);
+                if (!gather) p.v_mov_b32(static_cast<uint8_t>(kVTmp + 2u), 128u), p.v_mov_b32(static_cast<uint8_t>(kVTmp + 3u), 128u);
                 store_dst(ins.dst, dst_v, kVTmp, true);
                 return true;
             }

@@ -1648,6 +1648,22 @@ void Lower::stmt(uint32_t id, bool tail) {
 void Lower::prologue() {
     const bool vs = sh.stage == Stage::kVertex;
     const uint32_t ns = static_cast<uint32_t>(sh.syms.size());
+    // Attribute inputs in ascending location order: aliased attributes share them and matrices stay contiguous
+    if (vs) {
+        Vec<uint32_t> locs; // location << 8 | component mask
+        for (uint32_t i = 0; i < ns; ++i) {
+            const Symbol& s = sh.syms[i];
+            if (!(uses[i].flags & kSymUsed) || !(s.qual == Qual::kAttribute || s.bi == Bi::kAttrib)) continue;
+            const Type t = eff_type(i);
+            for (uint32_t k = 0, n = slots(sh, t); k < n; ++k) locs.push((links[i].slot + k) << 8 | mask_n(t.rows));
+        }
+        for (uint32_t a = 1; a < locs.size(); ++a)
+            for (uint32_t b = a; b > 0 && locs[b - 1] > locs[b]; --b) {
+                const uint32_t x = locs[b];
+                locs[b] = locs[b - 1], locs[b - 1] = x;
+            }
+        for (uint32_t l : locs) m.input(Sem::kGeneric, static_cast<uint8_t>(l >> 8), Interp::kSmooth, static_cast<uint8_t>(l & 0xff));
+    }
     for (uint32_t i = 0; i < ns && ok; ++i) {
         const Symbol& s = sh.syms[i];
         const bool user_var = s.qual == Qual::kVarying && s.bi == Bi::kNone;

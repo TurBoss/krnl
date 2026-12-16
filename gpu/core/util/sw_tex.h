@@ -34,6 +34,7 @@ struct TexUnit {
     uint32_t dims; // addressing dimensions of the texture: 1, 2 or 3
     abi::PipeWrap wrap[3];
     bool compare;
+    bool cube; // seamless: texels past a face edge come from the adjacent face
     TexLevelFn sample;
     TexFetchFn fetch;
     TexFetchIFn fetch_i; // integer formats only, sampled without filtering

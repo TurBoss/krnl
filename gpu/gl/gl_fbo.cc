@@ -234,6 +234,7 @@ uint32_t rt_mask(abi::PipeFmt f) {
 
 // Copies the texture level into its top-down render target (fixed-function hardware reads the BO on the CPU).
 void rt_load(GlContext& g, GlTexture& t, GlTexRt& rt) {
+    state_changed(kSgTexObj);
     const uint32_t w = rt.width, h = rt.height, rows = rt.rows;
     if (g.glsl && t.pipe_handle) {
         if (t.pipe_stale) tex_pipe_refresh(t);
@@ -269,6 +270,7 @@ void rt_load(GlContext& g, GlTexture& t, GlTexRt& rt) {
 
 // Copies a render target back into both texture copies, flipping it to the texture's bottom-up rows.
 void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
+    state_changed(kSgTexObj);
     flush_tris();
     const uint32_t w = rt.width, h = rt.height, rows = rt.rows;
     const bool pipe_only = tex_pipe_primary(t) && rt.level < t.pipe_levels;
@@ -434,6 +436,7 @@ void detach_all(GlContext& g, GLenum type, uint32_t name) {
 }
 
 void attach(GLenum target, GLenum attachment, const GlAttach& a) {
+    state_changed(kSgTexObj);
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     const uint32_t slots = attach_slots(attachment);
@@ -541,6 +544,7 @@ bool fb_read_alpha(const GlContext& g) {
 }
 
 void fb_color_write() {
+    state_changed(kSgFrag);
     GlContext& g = ctx();
     const bool en = color_write_mask(g) != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.color);
     if (en == g.color_mask_all) return;
@@ -551,6 +555,7 @@ void fb_color_write() {
 
 // Viewport and scissor rectangles in top-down coordinates of the current draw framebuffer.
 void fb_apply_coords() {
+    state_changed(kSgRaster | kSgFrag | kSgBuiltin);
     GlContext& g = ctx();
     const int32_t fb_w = static_cast<int32_t>(active_fb_width(g)), fb_h = static_cast<int32_t>(active_fb_height(g));
     g.coord_w = static_cast<uint32_t>(fb_w), g.coord_h = static_cast<uint32_t>(fb_h);
@@ -566,6 +571,7 @@ void fb_apply_coords() {
 
 // Re-resolves the bound framebuffers after binding, attachment or storage changes.
 void fb_update() {
+    state_changed(kSgFrag);
     GlContext& g = ctx();
     flush_tris();
     GlFbo *df = find_fbo(g, g.bound_fbo), *rf = find_fbo(g, g.read_fbo);
@@ -617,6 +623,7 @@ void tex_resolve(GlTexture& t) {
 
 // The texture's images changed: bound framebuffers reload their render targets of it.
 void tex_changed(GlTexture& t) {
+    state_changed(kSgTexObj);
     GlContext& g = ctx();
     ++t.gen;
     const uint32_t name = tex_name(g, t);
@@ -627,6 +634,7 @@ void tex_changed(GlTexture& t) {
 
 // A deleted texture leaves every framebuffer and its render targets are dropped.
 void tex_detach(uint32_t name) {
+    state_changed(kSgTexObj);
     GlContext& g = ctx();
     for (size_t i = 0; i < g.tex_rts.count; ++i)
         if (g.tex_rts[i].handle && g.tex_rts[i].tex == name) gem_free(g.tex_rts[i].handle), g.tex_rts[i] = {};
@@ -634,6 +642,7 @@ void tex_detach(uint32_t name) {
 }
 
 void fb_release_all() {
+    state_changed(kSgAll);
     GlContext& g = ctx();
     for (size_t i = 0; i < g.tex_rts.count; ++i) gem_free(g.tex_rts[i].handle);
     for (size_t i = 0; i < g.rbos.count; ++i) gem_free(g.rbos[i].handle);
@@ -656,6 +665,7 @@ void glGenFramebuffers(GLsizei n, GLuint* framebuffers) {
 }
 
 void glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) {
+    state_changed(kSgAll);
     if (begin_reject()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     if (!framebuffers) return;
@@ -678,6 +688,7 @@ GLboolean glIsFramebuffer(GLuint framebuffer) {
 }
 
 void glBindFramebuffer(GLenum target, GLuint framebuffer) {
+    state_changed(kSgAll);
     if (begin_reject()) return;
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
@@ -816,6 +827,7 @@ void glGenRenderbuffers(GLsizei n, GLuint* renderbuffers) {
 }
 
 void glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers) {
+    state_changed(kSgFrag);
     if (begin_reject()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     if (!renderbuffers) return;
@@ -848,6 +860,7 @@ GLboolean glIsRenderbuffer(GLuint renderbuffer) {
 
 void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width,
                                       GLsizei height) {
+    state_changed(kSgFrag);
     if (begin_reject()) return;
     GlContext& g = ctx();
     GlRbo* r = bound_rbo(target);
@@ -1138,6 +1151,7 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
 // the one above over every dimension longer than 1, from the base level up to q. Images pass through the
 // float pixel transfer code, so every base format the GL stores reduces the same way.
 void tex_gen_mips_cpu(GlTexture& t) {
+    state_changed(kSgTexObj);
     GlContext& g = ctx();
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     const bool is3d = t.target == GL_TEXTURE_3D;

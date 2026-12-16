@@ -1652,6 +1652,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
         }
         resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len);
+        if (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
         if (resp.status == 0) {
             ++g_drm_fence_seq;
             resp.fence_seq = g_drm_fence_seq;

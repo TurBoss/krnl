@@ -67,6 +67,7 @@ inline Type mk_struct(uint32_t s) {
 }
 inline Type err_type() { return mk(Base::kError); }
 
+// kFragOut: user-defined fragment shader output
 enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kFragOut, kIn, kOut, kInout };
 
 // Built-in variables with special IR semantics
@@ -106,7 +107,8 @@ struct Symbol {
     uint16_t flags = 0;
     uint32_t value = kNone; // const pool offset: const value or uniform initializer
     int32_t max_index = -1; // highest constant array index used
-    uint32_t loc = kNone;   // built-in attribute location
+    uint32_t loc = kNone;   // built-in attribute location, or layout(location) of a user input / output
+    uint8_t index = 0;      // layout(index) of a fragment output
     uint32_t line = 0;
 };
 
@@ -241,10 +243,12 @@ enum class T : uint8_t {
     // keywords (classified after preprocessing)
     kAttribute, kConst, kUniform, kVarying, kCentroid, kInvariant, kBreak, kContinue, kDo, kFor, kWhile, kIf,
     kElse, kIn, kOut, kInout, kTrue, kFalse, kDiscard, kReturn, kStruct, kVoid, kPrecision, kLowp, kMediump,
-    kHighp, kTypeName, kReserved, kFlat, kSmooth, kNoPerspective, kSwitch, kCase, kDefault,
+    kHighp, kTypeName, kReserved, kFlat, kSmooth, kNoPerspective, kSwitch, kCase, kDefault, kLayout,
 };
 
-constexpr uint8_t kTokSpace = 1, kTokBol = 2, kTokPainted = 4, kTokUint = 16; // kTokUint: integer with u suffix
+// kTokIo: 'in' / 'out' with GL_ARB_explicit_attrib_location enabled, usable as global storage qualifiers; kTokUint: integer
+// with u suffix
+constexpr uint8_t kTokSpace = 1, kTokBol = 2, kTokPainted = 4, kTokIo = 8, kTokUint = 16;
 
 struct Token {
     T kind = T::kEof;
@@ -272,7 +276,7 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
-                   kNumExt = 6;
+                   kExtExplicitAttribLoc = 6, kNumExt = 7;
 
 // Built-in functions
 enum class In : uint8_t {

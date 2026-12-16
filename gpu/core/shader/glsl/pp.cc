@@ -69,7 +69,8 @@ constexpr const char* kReserved130[] = {
     "imageBuffer", "iimageBuffer", "uimageBuffer",
 };
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
-                                     "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod"};
+                                     "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod",
+                                     "GL_ARB_explicit_attrib_location"};
 
 struct Lexer {
     Shader& sh;
@@ -298,6 +299,7 @@ struct Pp {
     Vec<uint32_t> params;
     Vec<Cond> conds;
     Vec<uint16_t> kw_of; // per name id: T | type index << 8, 0 = identifier
+    uint32_t layout_id = kNoSlot; // name id of 'layout' (desktop)
     bool ok = true, any_token = false, version_set = false;
     uint32_t expanded = 0;
     int32_t line_off = 0;
@@ -600,6 +602,7 @@ void Pp::init_keywords() {
         }
         set(k.s, static_cast<uint16_t>(k.t));
     }
+    layout_id = sh.es ? kNoSlot : name("layout");
     for (uint32_t k = 0; k < kNumTypeKws; ++k) {
         const uint8_t av = kTypeKws[k].avail;
         const bool ok_ = es ? (av & kAvEs) : ((av & kAvDesktop) && (!(av & kAv120) || v120) && (!(av & kAv130) || v13));
@@ -621,6 +624,11 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
+    }
+    // GL_ARB_explicit_attrib_location: 'layout' and global 'in' / 'out' from the #extension on
+    if (ext[kExtExplicitAttribLoc]) {
+        if (t.kind == T::kIdent && t.val == layout_id) t.kind = T::kLayout;
+        if (t.kind == T::kIn || t.kind == T::kOut) t.flags |= kTokIo;
     }
     if (t.flags & kTokUint) {
         if (!v130()) {
@@ -938,7 +946,8 @@ void Pp::do_extension(const Token* t, size_t n) {
         return;
     }
     const uint32_t id = ext_id(nm);
-    if (id == kNone || (id == kExtDerivatives && !sh.es) || ((id == kExtTexRect || id == kExtDrawBuffers) && sh.es) ||
+    if (id == kNone || (id == kExtDerivatives && !sh.es) ||
+        ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc) && sh.es) ||
         (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
         (id == kExtTexLod && (sh.es || !sh.opt.texture_lod))) {
         Str s;
@@ -1116,6 +1125,7 @@ bool Pp::run(Vec<Token>& out) {
         if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);
         if (sh.opt.texture_lod) predefine("GL_ARB_shader_texture_lod", 1);
         if (v130()) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
+        predefine("GL_ARB_explicit_attrib_location", 1);
     }
     while (pos < raw.size()) {
         const Token& t = raw[pos];

@@ -496,22 +496,27 @@ void Linker::color_qualifiers() {
     }
 }
 
-// User-defined fragment outputs: bound locations first, the others take the lowest free ones
+// User-defined fragment outputs: layout(location, index), then glBindFragDataLocation, then the lowest free locations
+// (GL 3.0 section 3.9.2, GL_ARB_explicit_attrib_location)
 void Linker::frag_outputs(const AttribBinding* binds, size_t nb) {
-    const uint32_t max = fs.opt.max_draw_buffers;
+    const uint32_t max = fs.opt.max_draw_buffers < 32 ? fs.opt.max_draw_buffers : 32;
     uint32_t used = 0;
-    for (int bound = 1; bound >= 0; --bound)
+    for (uint32_t pass = 0; pass < 3; ++pass)
         for (uint32_t i = 0; i < fs.syms.size(); ++i) {
             const Symbol& s = fs.syms[i];
             if (s.qual != Qual::kFragOut || s.bi != Bi::kNone || !(use[1][i].flags & kSymUsed)) continue;
             const char* nm = fs.names.str(s.name);
-            uint32_t loc = kNone;
-            for (size_t b = 0; b < nb; ++b)
+            uint32_t loc = s.loc;
+            for (size_t b = 0; s.loc == kNone && b < nb; ++b)
                 if (binds[b].name && str_eq(binds[b].name, nm)) loc = binds[b].location;
-            if ((loc != kNone) != (bound != 0)) continue;
+            if (pass != (s.loc != kNone ? 0u : loc != kNone ? 1u : 2u)) continue;
+            if (s.index > 0) { // no dual-source blending: MAX_DUAL_SOURCE_DRAW_BUFFERS is 0
+                error("fragment shader output '", nm, "' uses index 1 without dual-source blending");
+                continue;
+            }
             const uint32_t n = !s.type.arr() ? 1 : links[1][i].size ? links[1][i].size : static_cast<uint32_t>(s.type.array);
             const uint64_t bits = n < 32 ? (uint64_t{1} << n) - 1 : 0xffffffffu;
-            if (!bound)
+            if (pass == 2)
                 for (loc = 0; loc + n <= max && (used & (bits << loc));) ++loc;
             if (loc >= max || n > max - loc) {
                 error("fragment shader output '", nm, "' does not fit into the available draw buffers");
@@ -544,13 +549,12 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
     Vec<Pending> autos;
     auto take = [&](uint32_t sym, uint32_t loc, uint32_t locs) {
         const char* nm = vs.names.str(vs.syms[sym].name);
-        if (loc + locs > kMaxAttribLocs || loc + locs > vs.opt.max_vertex_attribs) {
+        if (loc >= kMaxAttribLocs || loc + locs > kMaxAttribLocs || loc + locs > vs.opt.max_vertex_attribs) {
             error("attribute '", nm, "' location out of range");
             return;
         }
-        const uint32_t bits = ((1u << locs) - 1) << loc;
-        if (used & bits) error("attribute '", nm, "' overlaps another active attribute location");
-        used |= bits;
+        // Aliased locations are allowed (GL 2.1 section 2.15.3); automatic locations avoid every taken one
+        used |= ((1u << locs) - 1) << loc;
         links[0][sym].slot = loc;
         Attribute a;
         a.name = add_str(nm), a.type = gl_type(vs.syms[sym].type), a.location = static_cast<uint8_t>(loc);
@@ -562,9 +566,15 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
         if (!(use[0][i].flags & kSymUsed)) continue;
         if (s.bi == Bi::kAttrib) take(i, s.loc, 1);
     }
+    // layout(location) takes precedence over glBindAttribLocation (ARB_explicit_attrib_location, section 2.11.3)
     for (uint32_t i = 0; i < vs.syms.size(); ++i) {
         const Symbol& s = vs.syms[i];
-        if (s.qual != Qual::kAttribute || s.bi == Bi::kAttrib || !(use[0][i].flags & kSymUsed)) continue;
+        if (s.qual == Qual::kAttribute && s.bi != Bi::kAttrib && s.loc != kNone && (use[0][i].flags & kSymUsed))
+            take(i, s.loc, s.type.cols);
+    }
+    for (uint32_t i = 0; i < vs.syms.size(); ++i) {
+        const Symbol& s = vs.syms[i];
+        if (s.qual != Qual::kAttribute || s.bi == Bi::kAttrib || s.loc != kNone || !(use[0][i].flags & kSymUsed)) continue;
         const char* nm = vs.names.str(s.name);
         uint32_t loc = kNone;
         for (size_t b = 0; b < nb; ++b)
