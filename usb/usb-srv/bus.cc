@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "usb-srv/bus.h"
+#include "common/klog.h"
 #include "common/mem.h"
 #include "common/read_all.h"
 
@@ -17,6 +18,7 @@ uint32_t g_next_id = 1;
 
 constexpr uint16_t kPortConnection = 0, kPortReset = 4, kPortPower = 8; // hub port features
 constexpr uint8_t kMaxDepth = 5;
+constexpr const char* kSpeedNames[] = {"low", "full", "high", "super"};
 
 int32_t ctrl(const Device& d, const SetupPacket& s, void* data = nullptr) {
     return d.host->hcd->control_xfer(d.host->hcd, d.dev.addr, d.dev.speed, d.dev.ep0_max_pkt, s, data, abi::le16_to_cpu(s.wLength));
@@ -77,6 +79,16 @@ Device* child(Host* h, Device* parent, uint8_t port) {
 
 void hub_start(Device* d);
 
+// "usb <controller>-<port>[.<port>...]" of a device or of a port without one
+void log_port(usr::KlogLine& log, const Host* h, const Device* parent, uint8_t port) {
+    if (parent) {
+        log_port(log, h, parent->parent, parent->port);
+        log.s(".").u(port + 1u);
+    } else {
+        log.s("usb ").u(h->number).s("-").u(port + 1u);
+    }
+}
+
 // Enumerates the device that answers at address 0.
 bool attach(Host* h, Device* parent, uint8_t port, UsbSpeed speed) {
     UsbHcd* hcd = h->hcd;
@@ -112,6 +124,12 @@ bool attach(Host* h, Device* parent, uint8_t port, UsbSpeed speed) {
         return read_config(*d, 0u, &d->config) &&
                ctrl(*d, make_setup(0x00u, kReqSetConfig, d->config[5], 0u, 0u)) >= 0;
     }();
+    {
+        usr::KlogLine log(g_ring);
+        log_port(log, h, parent, port);
+        log.s(" ").s(kSpeedNames[static_cast<uint8_t>(speed)]).s(" ").x(v.vendor, 4).s(":").x(v.product, 4);
+        log.s(" class ").x(v.dev_class, 2).s(ok ? "" : " does not answer");
+    }
     if (!ok) {
         if (hcd->detach) hcd->detach(hcd, v.addr);
         h->used[addr / 32u] &= ~(1u << (addr % 32u));
@@ -298,6 +316,7 @@ void add_host(uint32_t bdf, uint32_t pid) {
     Host** end = &g_hosts;
     while (*end) ++h->number, end = &(*end)->next;
     *end = h;
+    usr::KlogLine(g_ring).s("usb ").u(h->number).s(": ").s(hcd->name).s(" at ").s(row).s(", ports ").u(hcd->num_ports).s(hcd->irq_id ? ", irq " : ", polled, irq ").u(info.irq);
 }
 
 } // namespace

@@ -571,7 +571,7 @@ $(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h user/co
 USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
 USB_SRV_OBJS := $(USER_DIR)/usb_srv.o $(USER_DIR)/usb_bus.o $(USER_DIR)/usb_pipe.o \
 	$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o
-USB_HDRS := usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
+USB_HDRS := user/common/klog.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
 	user/common/vec.h user/common/mem.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 
 BLK_DRV_OBJS := \
@@ -681,6 +681,7 @@ $(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/open_files.h user/common/r
 NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem tg3 $(USB_NET_DRVS)
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
 NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h \
+	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS)
 
 $(NET_DRVS:%=$(USER_DIR)/net_%.o): $(USER_DIR)/net_%.o: net/drivers/%/driver.cc $(NET_HDRS)
