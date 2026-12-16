@@ -2,15 +2,12 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "abi/endian.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
-#include "libc/poll.h"
 #include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
-#include "libc/sys/socket.h"
 #include "libc/sys/wait.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
@@ -185,130 +182,19 @@ bool short_sleeps() {
     return ok;
 }
 
-// A pseudo-terminal as a file of a service whose readiness changes on command
-struct Pty {
-    int ctl = -1, master = -1, slave = -1;
-
-    bool open_new() {
-        char text[96]{}, path[48];
-        ctl = open("/dev/pts/ptmx", O_RDWR);
-        if (ctl < 0 || read(ctl, text, sizeof(text) - 1) <= 4) return false;
-        const unsigned n = static_cast<unsigned>(strtoul(text + 4, nullptr, 10));
-        snprintf(path, sizeof(path), "/dev/pts/%u/master", n);
-        master = open(path, O_RDWR);
-        snprintf(path, sizeof(path), "/dev/pts/%u/slave", n);
-        slave = open(path, O_RDWR);
-        return master >= 0 && slave >= 0;
-    }
-    void empty() const { (void)write(ctl, "reset", 5); }
-    void shut() const { close(slave), close(master), close(ctl); }
-};
-
-template <class Fn> pid_t later(Fn fn) {
-    const pid_t pid = fork();
-    if (pid == 0) {
-        usleep(30000);
-        fn();
-        _exit(0);
-    }
-    return pid;
-}
-
-bool poll_waits() {
-    bool ok = true;
-    const auto check = [&](bool good, const char* what) {
-        if (!good) printf("[tasktest] poll: %s FAILED\n", what);
-        ok = ok && good;
-    };
-    Pty t;
-    int p[2];
-    if (!t.open_new() || pipe(p) != 0) return check(false, "setup"), false;
-    pollfd f[2] = {{t.slave, POLLIN, 0}, {p[0], POLLIN, 0}};
-    unsigned from = now_us();
-    check(poll(f, 2, 50) == 0 && now_us() - from >= 45000u, "timeout without input");
-
-    from = now_us();
-    pid_t pid = later([&] { (void)write(t.master, "x\n", 2); });
-    check(poll(f, 2, 5000) == 1 && f[0].revents == POLLIN && !f[1].revents, "input of a service");
-    check(now_us() - from < 2000000u, "wakeup by a service");
-    waitpid(pid, nullptr, 0);
-    t.empty();
-    check(poll(f, 1, 0) == 0, "input taken, and a child closed its copies");
-
-    pid = later([&] { (void)write(p[1], "x", 1); });
-    check(poll(f, 2, -1) == 1 && !f[0].revents && f[1].revents == POLLIN, "input of a pipe beside a service");
-    waitpid(pid, nullptr, 0);
-
-    if ((pid = fork()) == 0) _exit(poll(f, 1, -1));
-    usleep(30000);
-    kill(pid, SIGKILL);
-    int st = 0;
-    check(waitpid(pid, &st, 0) == pid && poll(f, 1, 0) == 0, "waiting task killed");
-    (void)write(t.master, "y\n", 2);
-    check(poll(f, 1, 1000) == 1, "input after a waiting task was killed");
-    (void)write(t.ctl, "hangup", 6);
-    f[0].events = 0;
-    check(poll(f, 1, 1000) == 1 && f[0].revents == POLLHUP, "hangup");
-    t.shut();
-
-    Pty again; // the server uses the number again
-    check(again.open_new(), "second terminal");
-    f[0] = {again.slave, POLLIN, 0};
-    check(poll(f, 1, 20) == 0, "no state left from the closed terminal");
-    again.shut();
-
-    pid = later([] {});
-    char path[40];
-    snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(pid));
-    f[0] = {open(path, O_RDONLY), 0, 0};
-    check(f[0].fd >= 0 && poll(f, 1, 0) == 0 && poll(f, 1, 5000) == 1 && f[0].revents == POLLHUP, "end of a process");
-    close(f[0].fd);
-    waitpid(pid, nullptr, 0);
-
-    sockaddr_in at{};
-    at.sin_family = AF_INET;
-    at.sin_port = abi::cpu_to_be16(7099);
-    at.sin_addr.s_addr = abi::cpu_to_be32(0x7F000001u);
-    const int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s >= 0 && bind(s, reinterpret_cast<sockaddr*>(&at), sizeof(at)) == 0 && listen(s, 1) == 0) {
-        f[0] = {s, POLLIN, 0};
-        check(poll(f, 1, 30) == 0, "timeout without a connection");
-        pid = later([&] {
-            const int c = socket(AF_INET, SOCK_STREAM, 0);
-            if (connect(c, reinterpret_cast<sockaddr*>(&at), sizeof(at)) == 0) (void)write(c, "z", 1);
-            usleep(50000);
-        });
-        check(poll(f, 1, 5000) == 1 && f[0].revents == POLLIN, "connection");
-        const int c = accept(s, nullptr, nullptr);
-        f[0] = {c, POLLIN, 0};
-        check(c >= 0 && poll(f, 1, 5000) == 1 && f[0].revents == POLLIN, "input of a connection");
-        close(c);
-        waitpid(pid, nullptr, 0);
-    }
-    if (s >= 0) close(s);
-    close(p[0]);
-    close(p[1]);
-    printf("[tasktest] poll %s\n", ok ? "ok" : "FAILED");
-    return ok;
-}
-
 abi::IoRing g_ring, g_handler_ring;
 volatile unsigned g_handler_us = 0;
 
-int32_t poll_for(abi::IoRing& ring, uint32_t ms) {
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kPoll, 0, 0, 0, abi::kPollWait, 1);
-    q.aux[0] = ms;
-    return usr::ring_call(ring, q);
-}
+int32_t sleep_for(abi::IoRing& ring, uint32_t ms) { return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 1)); }
 
-unsigned timed_poll(abi::IoRing& ring, uint32_t ms) {
+unsigned timed_sleep(abi::IoRing& ring, uint32_t ms) {
     const unsigned t0 = now_us();
-    while (poll_for(ring, ms) == abi::kErrAgain) {}
+    while (sleep_for(ring, ms) == abi::kErrAgain) {}
     return now_us() - t0;
 }
 
-[[noreturn]] void poll_in_handler(uintptr_t) {
-    g_handler_us = timed_poll(g_handler_ring, 120);
+[[noreturn]] void sleep_in_handler(uintptr_t) {
+    g_handler_us = timed_sleep(g_handler_ring, 120);
     for (;;) (void)usr::ring_call(g_handler_ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 1));
 }
 
@@ -323,10 +209,10 @@ bool own_timeouts() {
     };
     // No other system call between the waits, it would end the first one.
     unsigned from = now_us();
-    (void)poll_for(g_ring, 40);
-    while (poll_for(g_ring, 100) == abi::kErrAgain) {}
+    (void)sleep_for(g_ring, 40);
+    while (sleep_for(g_ring, 100) == abi::kErrAgain) {}
     unsigned us = now_us() - from;
-    check(us >= 135000u, "a poll given up after 40 ms and one of 100 ms", us);
+    check(us >= 135000u, "a sleep given up after 40 ms and one of 100 ms", us);
 
     static volatile uint32_t word = 0;
     from = now_us();
@@ -337,18 +223,18 @@ bool own_timeouts() {
     const auto handle = [](uintptr_t handler) {
         return usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, handler, 0, 0, 1));
     };
-    if (handle(reinterpret_cast<uintptr_t>(poll_in_handler)) != abi::kErrOk) return check(false, "setting a signal handler", 0), false;
+    if (handle(reinterpret_cast<uintptr_t>(sleep_in_handler)) != abi::kErrOk) return check(false, "setting a signal handler", 0), false;
     const pid_t self = getpid(), pid = fork();
     if (pid == 0) {
         usleep(400000);
         kill(self, abi::kSigUsr1);
         _exit(0);
     }
-    us = timed_poll(g_ring, 600);
+    us = timed_sleep(g_ring, 600);
     waitpid(pid, nullptr, 0);
     (void)handle(abi::kSigDfl);
-    check(g_handler_us >= 115000u && g_handler_us < 400000u, "poll in a signal handler", g_handler_us);
-    check(us >= 595000u && us < 900000u, "poll interrupted by the handler", us);
+    check(g_handler_us >= 115000u && g_handler_us < 400000u, "sleep in a signal handler", g_handler_us);
+    check(us >= 595000u && us < 900000u, "sleep interrupted by the handler", us);
     printf("[tasktest] timeouts %s\n", ok ? "ok" : "FAILED");
     return ok;
 }
@@ -433,7 +319,7 @@ extern "C" int main(int argc, char** argv) {
            made, up, good, fork_errno, cost_few, cost_many);
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
-    const bool exact = short_sleeps(), lazy = lazy_wait_ends(), polled = poll_waits();
+    const bool exact = short_sleeps(), lazy = lazy_wait_ends();
     const bool own = own_timeouts();
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && polled && own ? 0 : 1;
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own ? 0 : 1;
 }

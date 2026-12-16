@@ -96,30 +96,6 @@ inline int32_t ipc_recv(abi::IoRing& ring, const abi::Sqe& recv) {
     return r == abi::kErrAgain && (recv.op_flags & abi::kIpcRecvNoWait) == 0 ? ring_call(ring, recv) : r;
 }
 
-// Waits until one of n descriptors is ready, at most ms (0 = any time). Returns their number, 0 after the timeout.
-inline int32_t poll_wait(abi::IoRing& ring, abi::PollFd* fds, uint32_t n, uint32_t ms) {
-    abi::Sqe q = make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(fds), n, abi::kPollWait, 208);
-    q.aux[0] = ms;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = ring_call(ring, q);
-    return r;
-}
-
-// What a server last reported about one of its files; a call only when it changed.
-class ReadyState {
-public:
-    void report(abi::IoRing& ring, int32_t endpoint, uint32_t fid, uint32_t events) {
-        if (known_ && events == events_) return;
-        known_ = ring_call(ring, make_sqe(abi::OpCode::kReady, static_cast<uint32_t>(endpoint), 0, fid, events, 209)) == 0;
-        events_ = events;
-    }
-    void forget() { known_ = false; } // at an open and after a close
-
-private:
-    uint32_t events_ = 0;
-    bool known_ = false;
-};
-
 // Maps SHM object id at a kernel-chosen VA (len 0 = whole object); returns the VA or 0.
 // bytes_out receives the mapped length: len capped to the object size.
 inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint32_t flags = 0,

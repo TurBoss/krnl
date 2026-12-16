@@ -19,7 +19,7 @@ constexpr uint32_t make_fid(Class c, uint32_t id, uint32_t leaf) { return (c << 
 
 // A conversation directory /net/tcp/<id>; without `c` the connection was closed by command.
 struct TcpDir {
-    OpenFiles open;
+    uint32_t open = 0;
     bool in_use = false, nonblock = false;
     bool waiting = false; // a connect waits for an address of ours
     uint32_t accepted = 0;
@@ -65,7 +65,6 @@ Vec<TcpDir*> g_tcp;
 Vec<Udp*> g_udp;
 Vec<Session*> g_sessions;
 Vec<Request> g_waiting;
-int32_t g_endpoint = -1;
 Query* g_last[static_cast<size_t>(QueryKind::kCount)];
 
 constexpr size_t kWindows = sizeof(void*) == 4 ? 1 : 8; // small address spaces hold one client mapping
@@ -254,8 +253,8 @@ int32_t tcp_file(Request& r, uint32_t id, uint32_t leaf) {
     if (!d) return abi::kErrBadFd;
     const abi::IpcMsg& m = r.msg;
     if (m.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-        d->open.drop(leaf);
-        if (!d->open.any() && d->in_use) close_tcp(id);
+        d->open &= ~(1u << leaf);
+        if (!d->open && d->in_use) close_tcp(id);
         return abi::kErrOk;
     }
     if (m.op == static_cast<uint32_t>(abi::OpCode::kWrite))
@@ -388,8 +387,8 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
     if (!u) return abi::kErrBadFd;
     const abi::IpcMsg& m = r.msg;
     if (m.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-        u->open.drop(leaf);
-        if (!u->open.any()) udp_free(u), g_udp[id] = nullptr;
+        u->open &= ~(1u << leaf);
+        if (!u->open) udp_free(u), g_udp[id] = nullptr;
         return abi::kErrOk;
     }
     if (m.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
@@ -835,11 +834,11 @@ int32_t open_clone(Class cls, uint32_t leaf) {
     int32_t id = -1;
     if (cls == kTcp) {
         id = new_tcp(tcp_create());
-        if (id >= 0) g_tcp[static_cast<uint32_t>(id)]->open.add(leaf), g_tcp[static_cast<uint32_t>(id)]->in_use = true;
+        if (id >= 0) g_tcp[static_cast<uint32_t>(id)]->open = 1u << leaf, g_tcp[static_cast<uint32_t>(id)]->in_use = true;
     } else if (Udp* u = udp_create()) {
         id = take_slot(g_udp, u);
         if (id < 0) udp_free(u);
-        else u->open.add(leaf);
+        else u->open = 1u << leaf;
     }
     return id < 0 ? static_cast<int32_t>(abi::kErrNoMem) : static_cast<int32_t>(make_fid(cls, static_cast<uint32_t>(id), leaf));
 }
@@ -864,10 +863,10 @@ int32_t open_file(const abi::IpcMsg& m) {
     }
     if (f.leaf == kClone || f.leaf == kRecords) return open_clone(f.cls, f.leaf);
     if (f.cls == kTcp) {
-        g_tcp[f.id]->open.add(f.leaf);
+        g_tcp[f.id]->open |= 1u << f.leaf;
         g_tcp[f.id]->in_use |= f.leaf == kData;
     } else {
-        g_udp[f.id]->open.add(f.leaf);
+        g_udp[f.id]->open |= 1u << f.leaf;
     }
     return static_cast<int32_t>(make_fid(f.cls, f.id, f.leaf));
 }
@@ -892,25 +891,7 @@ int32_t handle(Request& r) {
     }
 }
 
-// Tells the kernel what can be done with the open files of a conversation, for kPoll.
-void report(uint32_t cls, uint32_t id) {
-    const auto tell = [&](OpenFiles& open, Leaf leaf, uint32_t events) {
-        if (open.has(leaf)) open.state[leaf].report(g_ring, g_endpoint, make_fid(static_cast<Class>(cls), id, leaf), events);
-    };
-    const auto either = [](bool in, bool out) { return (in ? abi::kPollIn : 0u) | (out ? abi::kPollOut : 0u); };
-    if (TcpDir* d = cls == kTcp ? slot(g_tcp, id) : nullptr) {
-        tell(d->open, kData, d->c ? either(!d->waiting && tcp_readable(d->c), tcp_writable(d->c)) : abi::kPollIn | abi::kPollHup);
-        tell(d->open, kListen, either(d->c && tcp_pending(d->c), false));
-    }
-    if (Udp* u = cls == kUdp ? slot(g_udp, id) : nullptr) {
-        tell(u->open, kData, either(u->head || u->refused, true));
-        tell(u->open, kRecords, either(u->head, true));
-    }
-}
-
 void answer(const abi::IpcMsg& m, int32_t status) {
-    const uint32_t fid = m.op == static_cast<uint32_t>(abi::OpCode::kOpen) ? static_cast<uint32_t>(status) : m.fid;
-    if (static_cast<int32_t>(fid) > 0) report(fid >> 24, (fid >> 8) & 0xFFFFu);
     usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, m.req_id, 0, 0, static_cast<uint32_t>(status), 0));
 }
 
@@ -918,9 +899,8 @@ void answer(const abi::IpcMsg& m, int32_t status) {
 
 bool files_init() {
     static constexpr char kPath[] = "/net";
-    g_endpoint = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1,
-                                                      abi::kServePrefix, 0));
-    return g_endpoint >= 0;
+    return usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1,
+                                                abi::kServePrefix, 0)) >= 0;
 }
 
 void files_message(const abi::IpcMsg& msg) {
@@ -945,15 +925,13 @@ void files_retry() {
         else answer(r.msg, status);
     }
     while (g_waiting.size() > k) g_waiting.pop();
-    for (uint32_t i = 0; i < g_tcp.size(); ++i) report(kTcp, i);
-    for (uint32_t i = 0; i < g_udp.size(); ++i) report(kUdp, i);
 }
 
 void files_timers() {
     for (const Request& r : g_waiting) if (r.started) wake_at(r.until);
     for (uint32_t i = 0; i < g_tcp.size(); ++i) { // accepted, but never opened
         TcpDir* d = g_tcp[i];
-        if (!d || d->in_use || d->open.any()) continue;
+        if (!d || d->in_use || d->open) continue;
         if (g_now - d->accepted >= kUnopenedMs) close_tcp(i);
         else wake_at(d->accepted + kUnopenedMs);
     }

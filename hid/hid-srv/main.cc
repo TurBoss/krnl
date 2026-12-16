@@ -107,11 +107,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
-    usr::ReadyState kbd_ready, mouse_ready;
-    const auto report = [&]() {
-        kbd_ready.report(ring, ep_kbd, 0, state.kbd.count() ? abi::kPollIn : 0u);
-        mouse_ready.report(ring, ep_mouse, 0, state.mouse.count() ? abi::kPollIn : 0u);
-    };
     for (;;) {
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (hw_poll) {
@@ -128,7 +123,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             drv->poll_hw(drv, ring, sink);
         }
-        report();
         const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) continue;
         if (hw_poll) drv->poll_hw(drv, ring, sink);
@@ -207,7 +201,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
-        report();
         usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_code), 105));
     }

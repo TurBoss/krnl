@@ -1166,12 +1166,6 @@ struct LateClose {
     uint16_t uid, gid;
 };
 
-// What a server reported about one open file with kReady.
-struct FileReady {
-    uint32_t fid;
-    uint32_t events; // PollEvents
-};
-
 struct ServiceEndpoint {
     bool active;
     bool is_prefix;
@@ -1195,19 +1189,6 @@ struct ServiceEndpoint {
     bool grow_queue();
     void free_queue();
     kern::Vec<LateClose> late_closes;
-    kern::Vec<FileReady> ready; // sorted by fid
-    size_t ready_at(uint32_t fid) const { // its index, or where it belongs
-        size_t lo = 0, hi = ready.size();
-        while (lo < hi) {
-            const size_t mid = lo + (hi - lo) / 2u;
-            if (ready[mid].fid < fid) lo = mid + 1u; else hi = mid;
-        }
-        return lo;
-    }
-    const FileReady* ready_of(uint32_t fid) const {
-        const size_t i = ready_at(fid);
-        return i < ready.size() && ready[i].fid == fid ? &ready[i] : nullptr;
-    }
 };
 
 uint32_t g_service_queue_max = kServiceQueueMin; // set from the memory size
@@ -1252,7 +1233,7 @@ bool service_is_streaming(const ServiceEndpoint& svc) {
 }
 
 // What a blocked task waits for, when others have to find it by that. Replies use g_req_senders.
-enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPoll };
+enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug };
 
 constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
@@ -1355,7 +1336,6 @@ struct Task {
     uint32_t last_cpu;
     hal::VirtAddr blocked_futex_va; // in shared memory offset | 1, 0 = none
     uint32_t blocked_futex_shm;     // object of a futex in shared memory, else 0
-    uint64_t poll_set;              // poll_bit() of everything a blocked kPoll looks at
     bool is_server;
     bool is_thread;
     TaskState state;
@@ -1489,25 +1469,6 @@ const Task& process_of(const Task* t) { return t->is_thread ? g_tasks[t->vm_slot
 void note_task_deadline(Task& t, uint64_t at) {
     if (at != 0) g_timed.set(t.slot);
     note_timer_deadline(at);
-}
-
-enum class PollOn : uint8_t { kPipe, kTask, kFile, kQueue };
-
-// One of 64 bits for something kPoll waits for. A shared bit only costs a second look.
-uint64_t poll_bit(PollOn kind, uint32_t id, uint32_t fid = 0) {
-    const uint64_t h = ((static_cast<uint64_t>(id) << 32) ^ fid ^ (static_cast<uint64_t>(kind) << 60)) * 0x9E3779B97F4A7C15ULL;
-    return 1ULL << (h >> 58);
-}
-
-void kick_idle_cpu_for(size_t task_idx);
-
-void wake_pollers(uint64_t bit) {
-    for_waiters(WaitOn::kPoll, 0, [&](Task& t) {
-        if ((t.poll_set & bit) == 0) return true;
-        t.set_state(TaskState::kRunnable);
-        kick_idle_cpu_for(t.slot);
-        return true;
-    });
 }
 
 void join_process(Task& thread, Task& leader) {
@@ -2227,7 +2188,6 @@ void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_own
 
 // Wakes as many tasks as the queue has room for, all of them when the service is gone.
 void wake_space_waiters(uint32_t svc_idx) {
-    wake_pollers(poll_bit(PollOn::kQueue, svc_idx));
     const ServiceEndpoint& svc = g_services[svc_idx];
     uint32_t room = svc.active ? svc.cap - svc.used() : 0xFFFFFFFFu;
     for_waiters(WaitOn::kSpace, svc_idx, [&](Task& t) {
@@ -2263,7 +2223,6 @@ int32_t wait_service_space(Task* t, uint32_t svc_idx, abi::OpCode op, bool* shou
 }
 
 void wake_pipe_waiters(uint32_t pipe_idx, uint8_t dir) {
-    wake_pollers(poll_bit(PollOn::kPipe, pipe_idx));
     for_waiters(WaitOn::kPipe, pipe_idx, [&](Task& t) {
         if (dir != 0 && t.blocked_pipe_dir != dir) return true;
         t.set_state(TaskState::kRunnable);
@@ -2339,7 +2298,6 @@ void wake_task_waiters(const Task& exited) {
     for_waiters(WaitOn::kTask, exited.id, wake);
     for_waiters(WaitOn::kTask, 0, wake); // any task
     for_waiters(WaitOn::kChild, exited.parent_tid, wake);
-    wake_pollers(poll_bit(PollOn::kTask, exited.id));
 }
 
 bool any_client_alive() {
@@ -5320,8 +5278,7 @@ int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
     return newfd;
 }
 
-// Events of a descriptor now; adds to `set` what can change them.
-uint16_t poll_fd(const FdEntry& fd, uint64_t& set) {
+uint16_t poll_fd(const FdEntry& fd) {
     uint16_t rev = 0;
     auto readable = [&](const Pipe& p) {
         if (p.used() > 0) rev |= abi::kPollIn;
@@ -5333,8 +5290,6 @@ uint16_t poll_fd(const FdEntry& fd, uint64_t& set) {
     };
     if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
         const Pipe* p = active_pipe(fd.service_idx);
-        set |= poll_bit(PollOn::kPipe, fd.service_idx);
-        if (fd.kind == FdKind::kSocket) set |= poll_bit(PollOn::kPipe, fd.server_fid);
         if (p && fd.kind == FdKind::kPipeWrite) writable(*p, false);
         else if (p) readable(*p);
         if (fd.kind == FdKind::kSocket) {
@@ -5343,71 +5298,33 @@ uint16_t poll_fd(const FdEntry& fd, uint64_t& set) {
         return p || fd.kind == FdKind::kSocket ? rev : abi::kPollIn;
     }
     rev = abi::kPollIn;
-    if (fd.kind == FdKind::kProcStatus && fd.server_fid != 0) {
-        const Task* target = find_task_by_id(fd.server_fid);
-        set |= poll_bit(PollOn::kTask, fd.server_fid);
-        if (!target || target->state == TaskState::kExited) rev |= abi::kPollHup;
-    }
-    if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size()) return rev;
-    ServiceEndpoint& svc = g_services[fd.service_idx];
-    if (!svc.active) return rev | abi::kPollHup;
-    set |= poll_bit(PollOn::kFile, fd.service_idx, fd.server_fid) | poll_bit(PollOn::kQueue, fd.service_idx);
-    if (const FileReady* r = svc.ready_of(fd.server_fid)) return static_cast<uint16_t>(r->events);
-    if (svc.room()) rev |= abi::kPollOut;
+    if (fd.kind == FdKind::kService && fd.service_idx < g_services.size() && g_services[fd.service_idx].active &&
+        g_services[fd.service_idx].room()) rev |= abi::kPollOut;
     return rev;
 }
 
-// The server's side of kPoll.
-int32_t handle_ready(const abi::Sqe& sqe) {
-    const uint32_t fid = sqe.len, events = sqe.op_flags & (abi::kPollIn | abi::kPollOut | abi::kPollHup);
-    if (sqe.handle >= g_services.size() || !g_services[sqe.handle].active) return abi::kErrBadFd;
-    ServiceEndpoint& svc = g_services[sqe.handle];
-    if (svc.remote_cpu != 0 || svc.owner_task_idx != process_idx()) return abi::kErrPerm;
-    const size_t i = svc.ready_at(fid);
-    // The kernel does not know which fids are open, so one server may name as many as a task may have descriptors.
-    if (!svc.ready_of(fid) && (svc.ready.size() >= g_fd_limit || !svc.ready.insert(i, FileReady{fid, 0}))) return abi::kErrNoMem;
-    const uint32_t before = svc.ready[i].events;
-    svc.ready[i].events = events;
-    if (events & ~before) wake_pollers(poll_bit(PollOn::kFile, sqe.handle, fid));
-    return abi::kErrOk;
-}
-
 // Any number of descriptors up to the limit of a task; negative ones are skipped.
-int32_t handle_poll(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
     const size_t count = sqe.len;
-    const bool wait = (sqe.op_flags & abi::kPollWait) != 0;
-    if ((count == 0 && !wait) || count > g_fd_limit) return abi::kErrInval;
-    const auto ended = [&](int32_t status) {
-        if (wait) t->sleep_until = 0;
-        return status;
-    };
-    uint64_t set = 0;
+    if (count == 0 || count > g_fd_limit) return abi::kErrInval;
     abi::PollFd pfds[16];
     int32_t ready = 0;
     for (size_t at = 0; at < count;) {
         const size_t n = count - at < 16u ? count - at : 16u;
         const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr + at * sizeof(abi::PollFd));
-        if (!copy_from_user(pfds, va, n * sizeof(abi::PollFd))) return ended(abi::kErrPerm);
+        if (!copy_from_user(pfds, va, n * sizeof(abi::PollFd))) return abi::kErrPerm;
         for (size_t i = 0; i < n; ++i) {
             abi::PollFd& p = pfds[i];
             p.revents = 0;
             if (p.fd < 0) continue;
-            const uint16_t rev = process_of(t).fds.open(static_cast<uint32_t>(p.fd)) ? poll_fd(process_of(t).fds[static_cast<size_t>(p.fd)], set) : uint16_t{abi::kPollNval};
+            const uint16_t rev = process_of(t).fds.open(static_cast<uint32_t>(p.fd)) ? poll_fd(process_of(t).fds[static_cast<size_t>(p.fd)]) : uint16_t{abi::kPollNval};
             p.revents = static_cast<uint16_t>(rev & (p.events | abi::kPollHup | abi::kPollNval));
             if (p.revents != 0) ++ready;
         }
-        if (!copy_to_user(va, pfds, n * sizeof(abi::PollFd))) return ended(abi::kErrPerm);
+        if (!copy_to_user(va, pfds, n * sizeof(abi::PollFd))) return abi::kErrPerm;
         at += n;
     }
-    if (!wait || ready > 0) return ended(ready);
-    const uint32_t ms = static_cast<uint32_t>(sqe.aux[0]);
-    if (has_passed(t->sleep_until)) return ended(0);
-    if (ms != 0 && t->sleep_until == 0) arm_sleep(*t, sqe, ms);
-    note_sleep(*t);
-    t->poll_set = set;
-    t->wait_on(WaitOn::kPoll, 0);
-    *should_resched = true;
-    return abi::kErrAgain;
+    return ready;
 }
 
 // Hands two new descriptors to the caller, or opens none.
@@ -5454,8 +5371,6 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     abi::IpcMsg& msg = svc.at(svc.head);
     msg.reserved = (msg.reserved & 0xFFFF0000u) | endpoint;
     if (!copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
-    // What the server reported about a closed file does not pass on to the next one with this fid.
-    if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose) && (svc.is_prefix || svc.open_notify) && svc.ready_of(msg.fid)) svc.ready.erase(svc.ready_at(msg.fid));
     ++svc.head;
     if (!svc.late_closes.empty()) {
         queue_close(svc, svc.late_closes[0]);
@@ -7415,7 +7330,6 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
         svc.active = false;
         svc.free_queue();
         svc.late_closes.release();
-        svc.ready.release();
         wake_space_waiters(static_cast<uint32_t>(i));
         svc.remote_cpu = 0;
         svc.path.release();
@@ -9334,9 +9248,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_affinity(t, *target, sqe, should_resched);
         }
         case abi::OpCode::kPoll:
-            return handle_poll(t, sqe, should_resched);
-        case abi::OpCode::kReady:
-            return handle_ready(sqe);
+            return handle_poll(t, sqe);
         case abi::OpCode::kYield:
             *should_resched = true;
             return abi::kErrOk;
