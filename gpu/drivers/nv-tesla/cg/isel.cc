@@ -866,14 +866,19 @@ void Isel::entry() {
     for (uint8_t c = 0; c < 4; ++c)
         if (pos_mask & (1u << c)) pos_slot[c] = nslot++;
     const uint32_t npos = nslot;
-    auto is_flat = [&](const Io& io) { return io.interp == Interp::kFlat || (o_.flatshade && io.sem == Sem::kColor); };
+    auto is_flat = [&](const Io& io) {
+        return io.interp == Interp::kFlat || (o_.flatshade && io.sem == Sem::kColor) || io.sem == Sem::kPrimitiveId ||
+               io.sem == Sem::kLayer;
+    };
     auto varying = [&](const Io& io) {
         switch (io.sem) {
         case Sem::kGeneric:
         case Sem::kColor:
         case Sem::kTexCoord:
         case Sem::kFog:
-        case Sem::kPointCoord: return true;
+        case Sem::kPointCoord:
+        case Sem::kPrimitiveId:
+        case Sem::kLayer: return true;
         default: return false;
         }
     };
@@ -892,8 +897,9 @@ void Isel::entry() {
                 return;
             }
             uint8_t rd = in_read_[i];
-            if (io.sem == Sem::kFog) rd &= 1;
+            if (io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer) rd &= 1;
             if (io.sem == Sem::kPointCoord) rd &= 3;
+            if (io.sem == Sem::kPrimitiveId && rd) p_.builtin_en |= 0x100; // VP_GP_BUILTIN_ATTR_EN_PRIMITIVE_ID
             if (!rd || is_flat(io) != (pass == 1)) continue;
             G80Io g;
             g.slot = static_cast<uint8_t>(nslot), g.mask = rd, g.flat = is_flat(io);
