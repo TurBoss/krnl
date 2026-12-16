@@ -1109,8 +1109,8 @@ bool Front::map_outputs() {
                 }
             } else {
                 if (l.loc == kNo || l.loc >= 64) return fail("output without valid Location");
-                if (fs && d.index) return fail("dual source blending unsupported");
-                sem = fs ? Sem::kColor : Sem::kGeneric, index = l.loc;
+                if (fs && (d.index > 1 || (d.index && l.loc))) return fail("dual source output not at Location 0 Index 1");
+                sem = fs ? (d.index ? Sem::kColor1 : Sem::kColor) : Sem::kGeneric, index = d.index ? 0 : l.loc;
             }
             const uint8_t mask = static_cast<uint8_t>(mask_n(n) << comp);
             const uint32_t r = m_.output(sem, static_cast<uint8_t>(index), mask);
