@@ -59,7 +59,9 @@ struct TexGeom {
     bool rect = false; // unnormalized coordinates (MIMG UNRM)
     bool da() const { return layer != kNoComp || cube; } // MIMG DA: array and cube addresses
 };
-TexGeom tex_geom(S::TexTarget t) {
+// Multisampled targets only for TXF and TXS (ms)
+TexGeom tex_geom(S::TexTarget t, bool ms = false) {
+    if (S::is_ms(t) && !ms) return {};
     switch (t) {
         case S::TexTarget::k1D:
         case S::TexTarget::kBuffer:          return {1u, kNoComp, kNoComp, false, true}; // texel buffers as 1D
@@ -77,6 +79,8 @@ TexGeom tex_geom(S::TexTarget t) {
         case S::TexTarget::kShadowCubeArray: return {3u, 3, kRefS1, true, true};
         case S::TexTarget::kRect:            return {2u, kNoComp, kNoComp, false, true, true};
         case S::TexTarget::kShadowRect:      return {2u, kNoComp, 2, false, true, true};
+        case S::TexTarget::k2DMS:            return {2u, kNoComp, kNoComp, false, true};
+        case S::TexTarget::k2DMSArray:       return {2u, 2, kNoComp, false, true};
         default:                             return {};
     }
 }
@@ -1527,9 +1531,10 @@ bool Cg::emit_sample(const S::Inst& ins) {
     return ok;
 }
 
-// TXF: IMAGE_LOAD_MIP (coordinates, layer, lod) or IMAGE_LOAD without a lod
+// TXF: IMAGE_LOAD_MIP (coordinates, layer, lod) or IMAGE_LOAD without a lod. Multisampled targets: IMAGE_LOAD
+// with the sample (fragment) index last, which addresses the samples directly without FMASK
 bool Cg::emit_fetch(const S::Inst& ins) {
-    const TexGeom g = tex_geom(ins.target);
+    const TexGeom g = tex_geom(ins.target, true);
     if (!g.ok || g.cube || g.ref != kNoComp || ins.unit >= kGcnTexUnits) return false;
     const uint8_t nc = static_cast<uint8_t>(g.dims + (g.layer != kNoComp ? 1u : 0u));
     Opd slot[5];
@@ -1540,9 +1545,11 @@ bool Cg::emit_fetch(const S::Inst& ins) {
             valu(VOp::kAddI, t, H(inline_int(ins.offset[k])), vgpr(slot[k]));
             slot[k] = t;
         }
-    const bool lod = ins.src[1].file != S::File::kNone;
+    const bool ms = S::is_ms(ins.target);
+    const bool lod = !ms && ins.src[1].file != S::File::kNone;
+    if (ms && ins.src[1].file == S::File::kNone) return false;
     uint8_t n = nc;
-    if (lod) slot[n++] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 0), false);
+    if (lod || ms) slot[n++] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 0), false);
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
     if (ins.target == S::TexTarget::kBuffer) { // typed load by index: 0 past NUM_RECORDS
         const Opd res = R(vreg(Rc::kV, 4, 1));
@@ -1566,7 +1573,7 @@ bool Cg::emit_fetch(const S::Inst& ins) {
 // TXS from the T# fields as Mesa ac_nir_lower_resinfo computes it on GFX6-8: sizes of BASE_LEVEL + lod, layers
 // LAST_ARRAY - BASE_ARRAY + 1 (cube arrays in cubes), levels LAST_LEVEL - BASE_LEVEL + 1
 bool Cg::emit_size(const S::Inst& ins) {
-    const TexGeom g = tex_geom(ins.target);
+    const TexGeom g = tex_geom(ins.target, true);
     if (!g.ok || ins.unit >= kGcnTexUnits) return false;
     const Opd lod = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, 0), false);
     if (!ok || !plan_dst(ins.dst)) return false;

@@ -106,6 +106,27 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - Vertex: the vertex formats above.
   - No Multisample yet.
 
+## Multisampling (planned)
+
+- **Shader side:** done. TXF on k2DMS / k2DMSArray is IMAGE_LOAD with the sample index after x,
+  y (and the layer), which addresses the samples directly without FMASK (radeonsi's no-FMASK
+  path). Other sampling ops on these targets are refused.
+- **Surfaces:** must be 2D (macro) tiled on GFX6-8 (radeonsi si_choose_tiling, addrlib: no
+  linear or 1D MSAA on real hardware). Today the driver has only LINEAR_ALIGNED / GENERAL and
+  1D_TILED_THIN1 (GB_TILE_MODE 0, 8, 9).
+- **Plan, waiting for a GCN board to test on:**
+  - Per-ASIC GB_TILE_MODE (SI) and GB_MACROTILE_MODE (CIK+) entries: PIPE_CONFIG, TILE_SPLIT,
+    bank width / height, number of banks, macro tile aspect. Values from amdgpu's golden tiling
+    tables (gfx_v6/v7/v8 tiling_mode_table_init, Linux sources via t2 dl linux), selected by
+    device ID as gcn_raster_config does.
+  - Pitch, height and base aligned to the macro tile.
+  - CB: NUM_SAMPLES / NUM_FRAGMENTS, COMPRESSION off (no FMASK). DB_Z_INFO NUM_SAMPLES.
+  - PA_SC_AA_CONFIG, DB_EQAA, sample locations (PipeCaps::sample_pos), PA_SC_AA_MASK and
+    DB_ALPHA_TO_MASK.
+  - 2D_MSAA T#s with LAST_LEVEL = log2(samples).
+  - Resolves and copies through pipe_blit_region with TXF draws.
+  - Caps: sample_counts and kPipeFeatTexMs.
+
 ## Queries
 
 - **Samples passed:** each interval takes a 512-byte VRAM slot. ZPASS_DONE events write every
