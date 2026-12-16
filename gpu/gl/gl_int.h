@@ -1340,6 +1340,7 @@ inline uint32_t max_samples(const GlContext& g) {
     return c ? 1u << (31 - __builtin_clz(c)) : 0u;
 }
 bool tex_ms_ok();                   // GL_ARB_texture_multisample
+bool gather_ok();                   // GL_ARB_texture_gather, GL_ARB_texture_query_lod
 uint32_t sample_count(uint32_t n);  // smallest supported count of at least n samples, 0 for none
 GLenum fb_base_format(GLenum ifmt); // base format of a renderable internal format, GL_NONE for others
 bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples);

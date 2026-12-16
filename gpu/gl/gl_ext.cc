@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather };
 
 struct Ext {
     const char* name;
@@ -32,6 +32,9 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_compression_rgtc", kRgtc},
     {"GL_ARB_texture_rg", kNone},
     {"GL_ARB_texture_multisample", kTexMs},
+    {"GL_ARB_texture_gather", kGather},
+    {"GL_ARB_texture_query_levels", kInteger},
+    {"GL_ARB_texture_query_lod", kGather},
     {"GL_ARB_texture_storage_multisample", kTexMs},
     {"GL_ARB_vertex_array_object", kNone},
     {"GL_ARB_vertex_buffer_object", kNone},
@@ -152,6 +155,7 @@ bool has(Need n) {
     case kNormWide: return norm_wide_ok();
     case kSamples: return max_samples(g) != 0u;
     case kTexMs: return tex_ms_ok();
+    case kGather: return gather_ok();
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;

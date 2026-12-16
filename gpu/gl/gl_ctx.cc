@@ -2735,6 +2735,10 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.tex_units[g.active_tex_unit].sampler);
     } else if ((pname == GL_MIN_PROGRAM_TEXEL_OFFSET || pname == GL_MAX_PROGRAM_TEXEL_OFFSET) && glsl_max_version() >= 130u) {
         params[0] = glsl_texel_offset_limit(pname);
+    } else if (pname == GL_MAX_PROGRAM_TEXTURE_GATHER_COMPONENTS_ARB && gather_ok()) {
+        params[0] = static_cast<GLint>(g.pipe_caps.max_gather_comps);
+    } else if ((pname == GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET_ARB || pname == GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET_ARB) && gather_ok()) {
+        params[0] = glsl_texel_offset_limit(pname == GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET_ARB ? GL_MIN_PROGRAM_TEXEL_OFFSET : GL_MAX_PROGRAM_TEXEL_OFFSET);
     } else if (pname == GL_MAX_ARRAY_TEXTURE_LAYERS) {
         params[0] = static_cast<GLint>(max_tex_layers());
     } else if (pname == GL_MAX_3D_TEXTURE_SIZE) {

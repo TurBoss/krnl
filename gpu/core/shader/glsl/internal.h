@@ -326,7 +326,8 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
-                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kNumExt = 12;
+                   kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
+                   kExtTexLodq = 13, kExtTexLevels = 14, kNumExt = 15;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -338,7 +339,7 @@ enum class In : uint8_t {
     kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel, kBitcast,
     kEmitVertex, kEndPrimitive,
     kTex, // sampling: kTex + TexMode + kTexProj + kTexOffset
-    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize,
+    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset,
 };
 enum TexMode : uint8_t { kTexImplicit, kTexBias, kTexLod, kTexGrad };
 constexpr uint8_t kTexProj = 4, kTexOffset = 8;
@@ -346,6 +347,7 @@ inline bool is_texture(In in) { return in >= In::kTex; }
 // Argument index of the constant texel offset, 0 without one
 inline uint32_t tex_offset_arg(In in) {
     if (in == In::kTexelFetchOffset) return 3;
+    if (in == In::kTexGatherOffset) return 2;
     const uint32_t k = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
     if (in < In::kTex || k >= 16 || !(k & kTexOffset)) return 0;
     return (k & 3) == kTexGrad ? 4 : (k & 3) == kTexLod ? 3 : 2;

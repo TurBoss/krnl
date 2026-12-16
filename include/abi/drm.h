@@ -464,7 +464,8 @@ struct PipeCaps {
     uint32_t features2;
     uint32_t max_gs_vertices, max_gs_vec4s; // a geometry shader's output vertices, and vec4s over all of them
     uint32_t max_gs_inputs, max_gs_outputs; // vec4s per vertex
-    uint32_t reserved[3];
+    uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
+    uint32_t reserved[2];
 };
 static_assert(sizeof(PipeCaps) == 160);
 

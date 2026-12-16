@@ -22,7 +22,8 @@ enum P : uint8_t {
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
                   fLod = 128; // GL_ARB_shader_texture_lod
-constexpr uint16_t fGeom = 256, fBits = 512; // GL_ARB_shader_bit_encoding
+constexpr uint16_t fGeom = 256, fBits = 512, // GL_ARB_shader_bit_encoding
+                   fGather = 1024, fLodq = 2048, fLevels = 4096; // GL_ARB_texture_gather, _query_lod, _query_levels
 
 struct Fn {
     const char* name;
@@ -227,16 +228,20 @@ constexpr TexFn kTexFns[] = {
     {"textureProjGradOffset", kTexGrad | tProj | tOff, f130, sProjR, false},
 };
 
-// texelFetch, texelFetchOffset and textureSize
+// Fetches, queries and gathers
 struct TexelFn {
     const char* name;
     In in;
-    uint16_t samps;
+    uint16_t samps, flags;
 };
 constexpr TexelFn kTexelFns[] = {
-    {"texelFetch", In::kTexelFetch, sPlain | sArr | sMs | sR | sBuf},
-    {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr | sR},
-    {"textureSize", In::kTexSize, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect | sBuf},
+    {"texelFetch", In::kTexelFetch, sPlain | sArr | sMs | sR | sBuf, f130},
+    {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr | sR, f130},
+    {"textureSize", In::kTexSize, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect | sBuf, f130},
+    {"textureQueryLevels", In::kTexLevels, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fLevels},
+    {"textureQueryLOD", In::kTexLodq, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq},
+    {"textureGather", In::kTexGather, s2 | s2A | sC, fDesk | fGather},
+    {"textureGatherOffset", In::kTexGatherOffset, s2 | s2A, fDesk | fGather},
 };
 
 bool uses_n(P p) { return p == pG || p == pGO || p == pGB || p == pGI || p == pGU || p == pVN || p == pIN || p == pUN || p == pBN; }
@@ -274,6 +279,9 @@ const char* unavailable(const Shader& sh, uint16_t flags, const uint32_t* exts) 
     if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
     if ((flags & fLod) && !exts[kExtTexLod]) return "requires '#extension GL_ARB_shader_texture_lod'";
     if ((flags & fBits) && !exts[kExtBitEnc]) return "requires '#extension GL_ARB_shader_bit_encoding'";
+    if ((flags & fGather) && !exts[kExtTexGather]) return "requires '#extension GL_ARB_texture_gather'";
+    if ((flags & fLodq) && !exts[kExtTexLodq]) return "requires '#extension GL_ARB_texture_query_lod'";
+    if ((flags & fLevels) && !exts[kExtTexLevels]) return "requires '#extension GL_ARB_texture_query_levels'";
     if ((flags & fVert) && sh.stage != Stage::kVertex && !v13 && !exts[kExtTexLod]) return "is only available in vertex shaders";
     if ((flags & fDeriv) && sh.es && !exts[kExtDerivatives]) return "requires GL_OES_standard_derivatives";
     return nullptr;
@@ -315,7 +323,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         if (!str_eq(f.name, name)) continue;
         named = true;
         const bool ms = samp && (sMs & sb(sk)); // these types come with their extension
-        if (const char* u = unavailable(sh, ms ? fDesk : f130, exts)) {
+        if (const char* u = unavailable(sh, ms ? fDesk : f.flags, exts)) {
             *msg = u;
             return -3;
         }
@@ -323,6 +331,14 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         const uint8_t nc = static_cast<uint8_t>((cube ? 2 : ss.dims) + ss.array);
         uint32_t np = 0;
         out.params[np++] = args[0];
+        if (f.in >= In::kTexLevels) {
+            const bool lodq = f.in == In::kTexLodq;
+            if (f.in != In::kTexLevels) out.params[np++] = mk(Base::kFloat, static_cast<uint8_t>(ss.dims + (ss.array && !lodq)));
+            if (f.in == In::kTexGatherOffset) out.params[np++] = mk(Base::kInt, ss.dims);
+            const Type ret = f.in == In::kTexLevels ? mk(Base::kInt) : lodq ? mk(Base::kFloat, 2) : mk(args[0].ret, 4);
+            if (finish(f.in, ret, np)) return 1;
+            continue;
+        }
         if (f.in != In::kTexSize) out.params[np++] = mk(Base::kInt, nc);
         const bool levels = !ms && !((sRect | sBuf) & sb(sk));
         if (levels || (ms && f.in != In::kTexSize)) out.params[np++] = mk(Base::kInt); // level of detail or sample

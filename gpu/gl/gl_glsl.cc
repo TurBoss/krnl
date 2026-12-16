@@ -3048,6 +3048,7 @@ bool glsl_init() {
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     o.tex_offsets = caps.features & abi::kPipeFeatTexOffset;
     g.glsl = st;
+    o.texture_gather = gather_ok();
     if (tex_buffer_ok()) o.max_version = 140;
     if (o.max_version == 140 && (caps.features & abi::kPipeFeatGeometry)) {
         o.max_version = 150;
@@ -3162,6 +3163,8 @@ GLenum glsl_draw_class(GLenum mode) {
     if (gs.gs_in != want || (mode >= GL_QUADS && mode <= GL_POLYGON)) return kNoDrawClass;
     return gs.gs_out == P::kPoints ? GL_POINTS : gs.gs_out == P::kLines ? GL_LINES : GL_TRIANGLES;
 }
+
+bool gather_ok() { return ctx().glsl && integer_ok() && ctx().pipe_caps.max_gather_comps; }
 
 GLint glsl_texel_offset_limit(GLenum pname) {
     return pname == GL_MIN_PROGRAM_TEXEL_OFFSET ? S()->opt.min_texel_offset : S()->opt.max_texel_offset;

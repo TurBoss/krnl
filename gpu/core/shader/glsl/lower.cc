@@ -1014,7 +1014,24 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     if (ss.shadow && rt.rows == 1) scalar_shadow |= 1u << unit;
     const bool one = sk == Samp::k2DRect || sk == Samp::k2DRectShadow || sk == Samp::kBuffer; // a single level
     if (in == In::kTexSize) return with_type(txs(sv, is_ms(tt) || one ? iimm(0) : a[1]), rt);
+    if (in == In::kTexLevels) return with_type(comp(txs(sv, iimm(0)), 3), rt);
+    if (in == In::kTexLodq) {
+        const Val q = tmp(mk(Base::kFloat, 4));
+        Inst& i = emit(Op::kLodq, dst(q, 0, kMaskAll), src(plain(a[1])));
+        i.unit = unit, i.target = tt;
+        return with_type(q, rt);
+    }
     Val r = tmp(mk(sv.t.ret, 4));
+    if (in == In::kTexGather || in == In::kTexGatherOffset) {
+        Inst& i = emit(Op::kTg4, dst(r, 0, kMaskAll), src(plain(a[1])), src(iimm(0)));
+        i.unit = unit, i.target = tt;
+        // Results of offsets beyond the limits are undefined
+        for (uint8_t c = 0; in == In::kTexGatherOffset && c < ss.dims; ++c) {
+            const int32_t v = static_cast<int32_t>(sh.consts[a[2].cv + swz_comp(a[2].swz, c)]);
+            i.offset[c] = static_cast<int8_t>(v < kMinTexelOffset ? kMinTexelOffset : v > kMaxTexelOffset ? kMaxTexelOffset : v);
+        }
+        return with_type(r, rt);
+    }
     if (in == In::kTexelFetch || in == In::kTexelFetchOffset) {
         Val c = a[1];
         int8_t fo[3] = {0, 0, 0};
