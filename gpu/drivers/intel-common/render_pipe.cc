@@ -88,7 +88,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
-    if (kCompute) {
+    if (kCompute && hw.compute) {
         c.features |= abi::kPipeFeatCompute;
         // 64 threads of 16 channels; shared memory of a subslice a workgroup gets at most (INTERFACE_DESCRIPTOR_DATA)
         c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = eu::kMaxCsThreads * 16;
@@ -661,6 +661,7 @@ P::Mem written(const P::Image& im, const ImageLevel& l) {
 // Images as buffers of texels, split where they exceed the size of such a surface
 bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
     uint32_t bti = eu::kBtImage;
+    const bool raw = hw_caps(d).raw_images;
     for (const S::Image& i : st.cs_ir->images) {
         const P::Image& im = st.img[i.unit];
         eu::ImageAccess& a = out.access[i.unit];
@@ -668,17 +669,30 @@ bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
         uint64_t texels = 0;
         ImageLevel l;
         if (im.bound()) {
-            if (!fmt_image(im.tex.fmt, a, surface) || !image_level(im, l)) return no(d, "image format or layout", pipe_ev(im.tex.fmt));
+            if (!fmt_image(im.tex.fmt, raw, a, surface) || !image_level(im, l)) return no(d, "image format or layout", pipe_ev(im.tex.fmt));
             texels = l.texels;
             if (!before_gpu_write(d, written(im, l))) return no(d, "image sync");
             const uint32_t dims[4] = {l.width, l.height, l.depth, l.row};
             __builtin_memcpy(s.driver[1 + i.unit], dims, sizeof(dims));
+        } else if (raw) {
+            a.pack = eu::ImageAccess::Pack::kUint, a.bytes = 4, a.atomic = false;
         }
-        const uint32_t n = texels ? static_cast<uint32_t>((texels - 1) >> eu::kImageTexelBits) + 1 : 1; // unbound: a null surface
+        const uint32_t n = texels && !raw ? static_cast<uint32_t>((texels - 1) >> eu::kImageTexelBits) + 1 : 1; // unbound: a null surface
         if (n > eu::kBtEnd - bti) return no(d, "images too large");
         a.bti = static_cast<uint8_t>(bti), a.surfaces = static_cast<uint8_t>(n);
-        if (!out.key.push(static_cast<uint32_t>(im.bound() ? im.tex.fmt : P::PipeFmt::kNone) | n << 16)) return no(d, "out of memory");
         const uint32_t bytes = P::fmt_info(im.tex.fmt).bytes;
+        if (raw && texels) { // a surface of whole dwords
+            const uint64_t at = pool_va(d, im.tex.mem) + l.offset;
+            a.skew = at & 3;
+            const uint64_t size = (a.skew + texels * bytes + 3) & ~uint64_t{3};
+            if (size > 0x7fffffffu) return no(d, "image too large");
+            HwSurf h;
+            h.type = kSurftypeBuffer, h.pitch = 1, h.width = static_cast<uint32_t>(size), h.addr = at - a.skew;
+            if (!s.images.push({bti, h})) return no(d, "out of memory");
+            texels = 0;
+        }
+        if (!out.key.push(static_cast<uint32_t>(im.bound() ? im.tex.fmt : P::PipeFmt::kNone) | n << 16 | uint32_t{a.skew} << 24))
+            return no(d, "out of memory");
         for (uint32_t k = 0; texels; ++k) {
             const uint64_t part = texels < kMaxTexelBuffer ? texels : kMaxTexelBuffer;
             HwSurf h;
@@ -941,7 +955,8 @@ void render_hook(Device& d) {
     b.pipe_shader_create = shader_create_hook;
     b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;
-    if constexpr (kCompute) b.pipe_dispatch = dispatch_hook;
+    if constexpr (kCompute)
+        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook;
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook, b.pipe_blit_region = blit_region_hook, b.pipe_tex_size = tex_size_hook;
