@@ -4289,9 +4289,9 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const bool depth = depth_base(t.base_fmt);
     const uint32_t src = depth ? (read_has_depth(g) ? fb_read_zs(g) : 0u) : fb_read_color(g);
     if (!src) return set_err(GL_INVALID_OPERATION);
-    const uint32_t mask = !depth ? abi::kPipeBlitColor
-                        : abi::kPipeBlitDepth | (t.base_fmt == GL_DEPTH_STENCIL && read_has_stencil(g)
-                                                     ? abi::kPipeBlitStencil : 0u);
+    // Whole texels of one depth format copy fastest; the stencil of depth textures has no meaning
+    const bool stencil = t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : read_zs_fmt(g) == t.pipe_fmt;
+    const uint32_t mask = !depth ? abi::kPipeBlitColor : abi::kPipeBlitDepth | (stencil ? abi::kPipeBlitStencil : 0u);
     flush_tris();
     const uint32_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));

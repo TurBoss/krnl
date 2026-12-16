@@ -394,11 +394,11 @@ bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
 // Unscaled copies between linear surfaces of one 8, 16 or 32-bit format.
 bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& ss,
               const gpu::pipe::Rect& sr) {
-    const uint32_t cpp = gpu::pipe::fmt_info(ds.fmt).bytes;
+    const uint32_t bytes = gpu::pipe::fmt_info(ds.fmt).bytes, n = bytes > 4 ? bytes / 4 : 1, cpp = bytes / n;
     if (!d.bcs || !d.bcs->ok || ds.fmt != ss.fmt || !cpp_ok(d, cpp) ||
         gpu::pipe::fmt_info(ds.fmt).compressed || !ds.pitch || !ss.pitch || dr.w != sr.w || dr.h != sr.h)
         return false;
-    return copy(d, cpp, ds.mem.vram, ds.pitch, dr.x, dr.y, ss.mem.vram, ss.pitch, sr.x, sr.y, dr.w, dr.h);
+    return copy(d, cpp, ds.mem.vram, ds.pitch, dr.x * n, dr.y, ss.mem.vram, ss.pitch, sr.x * n, sr.y, dr.w * n, dr.h);
 }
 
 bool blt_wait_idle(Device& d) { return d.bcs && d.bcs->ok && wait_idle(d); }

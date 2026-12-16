@@ -418,9 +418,19 @@ bool rects_overlap(const P::Surface& a, const P::Rect& ar, const P::Surface& b, 
     return ar.x < br.x + br.w && br.x < ar.x + ar.w && ar.y < br.y + br.h && br.y < ar.y + ar.h;
 }
 
-bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr,
+// Format whose blits copy the texels of a depth format unchanged, other formats as they are
+abi::PipeFmt blit_fmt(abi::PipeFmt f) {
+    if (P::fmt_info(f).kind != P::kDepth) return f;
+    const uint32_t n = P::fmt_info(f).bytes;
+    return n == 2 ? abi::PipeFmt::kR16Uint : n == 4 ? abi::PipeFmt::kR32Uint : abi::PipeFmt::kR32G32Uint;
+}
+
+bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                abi::PipeFilter f, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
+    P::Surface ds = dst, ss = src;
+    if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt)) return false;
+    ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
     if (!d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;

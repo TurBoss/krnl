@@ -958,7 +958,10 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
     for (uint32_t i = 0; (mask & GL_COLOR_BUFFER_BIT) && rc && i < nd; ++i)
         if (const uint32_t dc = g.bound_fbo ? g.dfb.colors[i] : dcs[i])
             glsl_blit(dc, 0, rc, 0, d, s, clip, abi::kPipeBlitColor, filter == GL_LINEAR);
-    const uint32_t zmask = (zd ? abi::kPipeBlitDepth : 0u) | (zst && r24 ? abi::kPipeBlitStencil : 0u);
+    uint32_t zmask = (zd ? abi::kPipeBlitDepth : 0u) | (zst && r24 ? abi::kPipeBlitStencil : 0u);
+    // Whole texels copy fastest where the destination lacks the other aspect
+    if (zd && r24 && !active_has_stencil(g)) zmask |= abi::kPipeBlitStencil;
+    if (zst && !active_has_depth(g)) zmask |= abi::kPipeBlitDepth;
     if (zmask) glsl_blit(dzs, 0, rzs, 0, d, s, clip, zmask, false);
 }
 
@@ -1060,9 +1063,7 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
         const int32_t r[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
         const uint32_t clip[4] = {0, 0, w, h};
         glsl_blit(tmp, 0, stored ? stored : t.pipe_handle, stored ? 0u : src_level, r, r, clip,
-                  !depth ? abi::kPipeBlitColor
-                  : abi::kPipeBlitDepth | (t.base_fmt == GL_DEPTH_STENCIL ? abi::kPipeBlitStencil : 0u),
-                  false, 0, z);
+                  rt_mask(fmt), false, 0, z);
         src = tmp, src_level = 0u;
     } else if (depth || z) {
         return;

@@ -672,7 +672,10 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         !rect_in(b.clip, ds))
         return abi::kErrInval;
     const SwMem sm(dev);
-    if (!zs && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return 0;
+    // Drivers copy the texels of one depth format as a whole
+    const uint32_t aspects = abi::kPipeBlitDepth | (pipe::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
+    const bool texels = !zs || (ds.fmt == ss.fmt && (b.mask & aspects) == aspects);
+    if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return 0;
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
         return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit_region) return abi::kErrNotImpl;

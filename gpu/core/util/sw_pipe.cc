@@ -1677,6 +1677,8 @@ double depth_load(PipeFmt f, const uint8_t* p) {
     __builtin_memcpy(&v, p, 4);
     return v < 0.0f ? 0.0 : v > 1.0f ? 1.0 : v;
 }
+// Offset of the stencil in a texel
+uint32_t stencil_byte(PipeFmt f) { return f == PipeFmt::kZ32FloatS8X24Uint ? 4u : 3u; }
 void depth_store(PipeFmt f, uint8_t* p, double v) {
     if (f == PipeFmt::kZ16Unorm) {
         const uint32_t z = static_cast<uint32_t>(v * 65535.0 + 0.5);
@@ -1698,10 +1700,12 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     int32_t dw, dh, sw, sh;
     if (color == zs || !surface_extent(dst, vram_size, dbpp, dw, dh) || !surface_extent(src, vram_size, sbpp, sw, sh))
         return false;
-    // Depth alone converts between depth formats and filters linearly (mipmap reduction like Mesa's
-    // util_gen_mipmap); stencil copies whole packed texels
+    // Aspects convert between depth formats; depth alone filters linearly (mipmap reduction like Mesa's
+    // util_gen_mipmap)
     const bool zconv = zs && (dst.fmt != src.fmt || b.filter == abi::PipeFilter::kLinear);
-    if (zconv && b.mask != abi::kPipeBlitDepth) return false;
+    if (zconv && (b.mask & abi::kPipeBlitStencil) &&
+        (b.filter == abi::PipeFilter::kLinear || !pipe::fmt_has_stencil(dst.fmt) || !pipe::fmt_has_stencil(src.fmt)))
+        return false;
     if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return true;
     int32_t x0, x1, y0, y1;
     if (!blit_span(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dw, x0, x1) ||
@@ -1727,7 +1731,7 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     } else if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint && !zconv) {
         if (!(b.mask & abi::kPipeBlitDepth)) keep |= 0xffffffu;
         if (!(b.mask & abi::kPipeBlitStencil)) keep |= 0xff000000u;
-    } else if (zs && !(b.mask & abi::kPipeBlitDepth)) {
+    } else if (zs && !zconv && !(b.mask & abi::kPipeBlitDepth)) {
         return true;
     }
     auto texel = [&](int64_t x, int64_t y, float o[4]) {
@@ -1757,7 +1761,8 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                 const double bot = z(lx, ly + 1) + (z(lx + 1, ly + 1) - z(lx, ly + 1)) * fax;
                 depth_store(dst.fmt, d, top + (bot - top) * fay);
             } else if (zconv) {
-                depth_store(dst.fmt, d, depth_load(src.fmt, s));
+                if (b.mask & abi::kPipeBlitDepth) depth_store(dst.fmt, d, depth_load(src.fmt, s));
+                if (b.mask & abi::kPipeBlitStencil) d[stencil_byte(dst.fmt)] = s[stencil_byte(src.fmt)];
             } else if (f32s8) {
                 if (b.mask & abi::kPipeBlitDepth) __builtin_memcpy(d, s, 4);
                 if (b.mask & abi::kPipeBlitStencil) __builtin_memcpy(d + 4, s + 4, 4);

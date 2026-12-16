@@ -183,7 +183,8 @@ struct FbDev {
     bool (*pipe_write_rows)(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) = nullptr;
     bool (*pipe_copy)(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) = nullptr;
     // Scaled, format-converting color blit; rects are validated against the surfaces. A mirrored axis reads
-    // the source rect from its far edge; drivers return false for what they cannot do.
+    // the source rect from its far edge; drivers return false for what they cannot do. Blits within one depth
+    // format copy texels, stencil included.
     bool (*pipe_blit)(FbDev* self, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr,
                       const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter,
                       bool mirror_x, bool mirror_y) = nullptr;
