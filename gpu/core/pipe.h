@@ -33,7 +33,8 @@ bool fmt_is_integer(PipeFmt f); // unnormalized integer components
 bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
-constexpr uint32_t kStages = 3, kGfxStages = 2; // vertex, fragment, compute
+constexpr uint32_t kStages = 4, kGfxStages = 2; // vertex, fragment, compute, geometry
+constexpr uint32_t kStageGs = 3;
 constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
 constexpr uint32_t kMaxSamples = 16;
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
@@ -57,11 +58,13 @@ struct Surface {
     bool driver_zs = false; // depth/stencil in the driver's layout (FbDev::pipe_zs_size): mem is the whole BO
     uint32_t samples = 1;
     uint64_t sample_stride = 0; // linear: bytes from one sample's plane to the next
+    uint32_t layers = 1;        // render targets: above 1, the geometry shader selects one from layer on
+    uint64_t layer_stride = 0;  // linear: bytes from one of these to the next
     bool valid() const { return fmt != PipeFmt::kNone; }
 };
 // One sample of a linear surface as a surface of its own
 inline Surface sample_plane(Surface s, uint32_t i) {
-    if (s.samples > 1) s.mem = {s.mem.vram + i * s.sample_stride, s.sample_stride}, s.samples = 1;
+    if (s.samples > 1) s.mem = {s.mem.vram + i * s.sample_stride, s.layer_stride * (s.layers - 1) + s.sample_stride}, s.samples = 1;
     return s;
 }
 
@@ -234,6 +237,8 @@ struct StreamOut {
     StreamBuffer buf[abi::kPipeMaxStreamBuffers];
     uint32_t nbuf = 0, ndecl = 0; // nbuf 0: off
     const StreamDecl* decl = nullptr;
+    bool append = false;   // continue where the previous draw ended: drivers keep the position,
+    uint32_t vertices = 0; // the software pipe starts after these
 };
 
 struct IndexBuffer {
@@ -269,6 +274,8 @@ struct State {
     Shader* fs = nullptr;
     const shader::Module* vs_ir = nullptr; // for drivers or the fallback that need the IR at draw time
     const shader::Module* fs_ir = nullptr;
+    Shader* gs = nullptr; // optional; constants and textures are stage kStageGs of cb / tex
+    const shader::Module* gs_ir = nullptr;
     EdgeFlags edge;
     VertexBuffer vb[kMaxVertexBuffers];
     Attrib attrib[kMaxAttribs];
@@ -279,6 +286,7 @@ struct State {
     TexBinding tex[kStages][kMaxUnits];
     StreamOut so;
     bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
+    bool count_prims = false;   // a primitive query is open
     // Compute: the shader and its storage bindings; constants and textures are stage 2 of cb / tex
     Shader* cs = nullptr;
     const shader::Module* cs_ir = nullptr;
@@ -307,6 +315,12 @@ struct Draw {
     uint32_t first = 0, count = 0, instances = 1, base_instance = 0;
     int32_t base_vertex = 0;
     uint32_t min_index = 0, max_index = 0xffffffffu; // indexed: index values used, as glDrawRangeElements
+};
+
+// Primitives after the last vertex stage, and those written to the stream buffers
+struct PrimCount {
+    uint64_t generated = 0, written = 0;
+    uint32_t vertices = 0; // written
 };
 
 struct Clear {

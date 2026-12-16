@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
+// Primitive counts work the same way with the clipper and stream output counters of the command streamer.
 // Only draws with 3DSTATE_WM StatisticsEnable advance the counter, so shadow copies and clears never count.
 // The first counted draw of an interval stores the begin value in its own batch and every counted draw stores
 // the end value, which makes begin and end free of GPU work; the last draw's seqno completes the interval.
@@ -20,6 +21,8 @@ constexpr uint64_t kSlotBytes = 16; // begin and end counter values
 
 XeQuery* xq(P::Query* q) { return reinterpret_cast<XeQuery*>(q); }
 
+} // namespace
+
 // A slot may be reused while older batches still write it: the engine runs in order and its new values come last.
 bool slot_alloc(Device& d, QuerySlot& s) {
     Render& r = *d.r3d;
@@ -34,6 +37,8 @@ bool slot_alloc(Device& d, QuerySlot& s) {
     r.qfree.pop();
     return true;
 }
+
+namespace {
 
 uint64_t slot_value(const Device& d, uint64_t lmem) {
     const auto* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, lmem));
@@ -111,10 +116,14 @@ P::Query* create_hook(FbDev* self, abi::PipeQueryType type) {
     const bool stamp = type == abi::PipeQueryType::kTimestamp, timer = stamp || type == abi::PipeQueryType::kTimeElapsed;
     Device& d = dev(self);
     const bool fence = type == abi::PipeQueryType::kFence;
-    if (!d.r3d || (!timer && !fence && type != abi::PipeQueryType::kSamplesPassed)) return nullptr;
+    const CountKind kind = type == abi::PipeQueryType::kSamplesPassed     ? kCountSamples
+                           : type == abi::PipeQueryType::kPrimsGenerated ? kCountGenerated
+                           : type == abi::PipeQueryType::kPrimsWritten   ? kCountWritten
+                                                                         : kCountKinds;
+    if (!d.r3d || (!timer && !fence && kind == kCountKinds)) return nullptr;
     if (timer && !clock_init(*d.r3d, d)) return nullptr;
     XeQuery* h = gpu::make<XeQuery>();
-    if (h) h->timer = timer, h->fence = fence, h->stamp = stamp;
+    if (h) h->timer = timer, h->fence = fence, h->stamp = stamp, h->kind = static_cast<uint8_t>(kind);
     return reinterpret_cast<P::Query*>(h);
 }
 
@@ -124,7 +133,7 @@ void destroy_hook(FbDev* self, P::Query* q) {
     Render* r = dev(self).r3d;
     for (const QuerySlot& s : h->pend) (void)r->qfree.push(s);
     if (h->active && !h->fence) (void)r->qfree.push(h->open);
-    if (r->query == h) r->query = nullptr;
+    if (h->kind < kCountKinds && r->query[h->kind] == h) r->query[h->kind] = nullptr;
     gpu::destroy(h);
 }
 
@@ -132,10 +141,10 @@ bool begin_hook(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     XeQuery* h = xq(q);
     if (h->fence) return !h->active && (h->active = true);
-    if (h->active || (!h->timer && d.r3d->query) || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, h->open)) return false;
+    if (h->active || (!h->timer && d.r3d->query[h->kind]) || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, h->open)) return false;
     if (h->timer && !h->stamp && !store_time(d, h->open.gtt)) return (void)d.r3d->qfree.push(h->open), false;
     h->active = true, h->counted = h->timer;
-    if (!h->timer) d.r3d->query = h;
+    if (!h->timer) d.r3d->query[h->kind] = h;
     return true;
 }
 
@@ -158,7 +167,7 @@ bool end_hook(FbDev* self, P::Query* q) {
     if (h->counted) (void)h->pend.push(h->open); // reserved at begin
     else (void)r.qfree.push(h->open);
     h->active = false;
-    if (r.query == h) r.query = nullptr;
+    if (!h->timer) r.query[h->kind] = nullptr;
     if (dev(self).rcs) h->end_seqno = request_seqno(*dev(self).rcs);
     return true;
 }

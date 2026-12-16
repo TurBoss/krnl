@@ -188,8 +188,9 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
     bool ok = eu::compile(ir, o, s->prog, &err);
-    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > kMaxVueSlots)
+    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * kMaxVsRows)
         ok = false, err = "VUE larger than the URB entry";
+    if (ok && s->prog.gs_entry_rows > kMaxGsRows) ok = false, err = "geometry shader output larger than a URB entry";
     if (!ok) {
         d.log("render: shader runs in software:", ~0ull, err ? err : "?");
         (void)no(d, err ? err : "EU compile");

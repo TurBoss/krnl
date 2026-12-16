@@ -30,7 +30,7 @@ bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
 
 // samples: when set, the samples that pass the depth/stencil tests and are not discarded are added to it
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw,
-                  uint64_t* samples = nullptr);
+                  uint64_t* samples = nullptr, pipe::PrimCount* prims = nullptr);
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear);
 // Scaled copy between color surfaces with format conversion; same-format unscaled copies are exact
 // (and the only form allowed for depth/stencil). Rects must lie inside both surfaces.

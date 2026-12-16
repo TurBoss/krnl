@@ -138,6 +138,7 @@ struct SpirvOptions {
     size_t spec_size = 0;
     const SpirvResolver* resolver = nullptr;
     bool cube_arrays = true; // the device has cube map arrays (Vulkan imageCubeArray)
+    bool tex_offsets = false; // the driver takes constant texel offsets in Inst::offset (else coordinate shifts)
 };
 
 struct SpirvError {

@@ -29,9 +29,9 @@ struct SwBackend {
     void (*caps)(abi::PipeCaps& caps) = nullptr;
     void* (*shader_create)(const gpu::shader::Module& ir) = nullptr;
     void (*shader_destroy)(void* sh) = nullptr;
-    // samples: occlusion counter the draw adds its passing samples to, or nullptr
+    // samples: occlusion counter the draw adds its passing samples to, or nullptr; prims likewise
     bool (*draw)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Draw& d,
-                 uint64_t* samples) = nullptr;
+                 uint64_t* samples, gpu::pipe::PrimCount* prims) = nullptr;
     bool (*clear)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Clear& c) = nullptr;
     bool (*blit)(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr,
                  const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter) = nullptr;

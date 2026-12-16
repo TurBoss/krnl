@@ -288,11 +288,13 @@ struct Exp {
 };
 
 struct Pp {
-    Pp(Shader& s, const char* t, size_t n, Vec<uint32_t>& e) : sh(s), src(t), len(n), ext(e) {}
+    Pp(Shader& s, const char* t, size_t n, Vec<uint32_t>& e) : sh(s), src(t), len(n), ext(e), ctx_compat(s.opt.compat) {}
     Shader& sh;
     const char* src;
     size_t len;
     Vec<uint32_t>& ext;
+    const bool ctx_compat;       // the context has the fixed-function built-ins
+    bool profile_compat = false; // #version N compatibility
     Vec<Token> raw;
     size_t pos = 0;
     Vec<Macro> macros;
@@ -912,14 +914,20 @@ void Pp::do_version(const Token* t, size_t n) {
         error(t[0], "#version must occur before anything else in the shader");
         return;
     }
-    if (n > 1) {
+    const bool profile = n == 2 && t[0].val >= 150 && t[1].kind == T::kIdent;
+    const bool core = profile && str_eq(sh.names.str(t[1].val), "core"), compat = profile && str_eq(sh.names.str(t[1].val), "compatibility");
+    if (compat && !ctx_compat) {
+        error(t[1], "the compatibility profile is not supported");
+        return;
+    }
+    if (n > 1 && !core && !compat) {
         error(t[1], "unexpected tokens after #version");
         return;
     }
     const uint32_t v = t[0].val;
     if (v == 100) {
         sh.es = true;
-    } else if ((v == 110 || v == 120 || v == 130 || v == 140) && v <= sh.opt.max_version && !sh.opt.es) {
+    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150) && v <= sh.opt.max_version && !sh.opt.es) {
         sh.es = false;
     } else {
         Str s;
@@ -928,11 +936,14 @@ void Pp::do_version(const Token* t, size_t n) {
         return;
     }
     sh.version = static_cast<uint16_t>(v);
+    if (v >= 150) profile_compat = compat, sh.opt.compat = compat; // core is the default
     version_set = true;
 }
 
 // Extensions whose features are part of the shader's version
-bool Pp::in_version(uint32_t id) const { return sh.v140() && (id == kExtUbo || id == kExtTexRect || id == kExtInstanced); }
+bool Pp::in_version(uint32_t id) const {
+    return (sh.v140() && (id == kExtUbo || id == kExtTexRect || id == kExtInstanced)) || (sh.v150() && (id == kExtFragCoord || id == kExtTexMs));
+}
 
 void Pp::do_extension(const Token* t, size_t n) {
     if (n != 3 || t[0].kind != T::kIdent || t[1].kind != T::kColon || t[2].kind != T::kIdent) {
@@ -957,7 +968,7 @@ void Pp::do_extension(const Token* t, size_t n) {
         ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc || id == kExtFragCoord) && sh.es) ||
         (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
         (id == kExtTexLod && (sh.es || !sh.opt.texture_lod)) || (id == kExtTexMs && (sh.es || !sh.opt.texture_ms)) ||
-        (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks)) || (id == kExtCompat && (sh.es || !sh.opt.compat || sh.opt.max_version < 140))) {
+        (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks)) || (id == kExtCompat && (sh.es || !ctx_compat || sh.opt.max_version < 140))) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
@@ -965,6 +976,7 @@ void Pp::do_extension(const Token* t, size_t n) {
         return;
     }
     if (!dis || !in_version(id)) ext[id] = !dis;
+    if (id == kExtCompat && sh.v150()) sh.opt.compat = !dis || profile_compat;
 }
 
 void Pp::do_line(const Token* t, size_t n) {
@@ -1129,13 +1141,14 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_OES_standard_derivatives", 1);
     } else {
         predefine("GL_ARB_texture_rectangle", 1);
-        if (sh.opt.compat && sh.opt.max_version >= 140) predefine("GL_ARB_compatibility", 1);
+        if (ctx_compat && sh.opt.max_version >= 140) predefine("GL_ARB_compatibility", 1);
         predefine("GL_ARB_draw_buffers", 1);
         if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1);
         if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);
         if (sh.opt.texture_ms) predefine("GL_ARB_texture_multisample", 1);
         if (sh.opt.uniform_blocks) predefine("GL_ARB_uniform_buffer_object", 1);
         if (sh.opt.texture_lod) predefine("GL_ARB_shader_texture_lod", 1);
+        if (sh.v150()) predefine(profile_compat ? "GL_compatibility_profile" : "GL_core_profile", 1);
         if (v130()) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
         predefine("GL_ARB_explicit_attrib_location", 1);
         predefine("GL_ARB_fragment_coord_conventions", 1);

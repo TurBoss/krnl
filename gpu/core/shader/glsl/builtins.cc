@@ -22,6 +22,7 @@ enum P : uint8_t {
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
                   fLod = 128; // GL_ARB_shader_texture_lod
+constexpr uint16_t fGeom = 256;
 
 struct Fn {
     const char* name;
@@ -29,10 +30,12 @@ struct Fn {
     P ret;
     uint8_t np;
     P p[3];
-    uint8_t flags;
+    uint16_t flags;
 };
 
 constexpr Fn kFns[] = {
+    {"EmitVertex", In::kEmitVertex, pVoid, 0, {}, fGeom},
+    {"EndPrimitive", In::kEndPrimitive, pVoid, 0, {}, fGeom},
     {"radians", In::kRadians, pG, 1, {pG}, 0},
     {"degrees", In::kDegrees, pG, 1, {pG}, 0},
     {"sin", In::kSin, pG, 1, {pG}, 0},
@@ -257,8 +260,9 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     return mk(Base::kVoid);
 }
 
-const char* unavailable(const Shader& sh, uint8_t flags, const uint32_t* exts) {
+const char* unavailable(const Shader& sh, uint16_t flags, const uint32_t* exts) {
     const bool v13 = !sh.es && sh.version >= 130;
+    if ((flags & fGeom) && sh.stage != Stage::kGeometry) return "is only available in geometry shaders";
     if ((flags & fDesk) && sh.es) return "is not available in GLSL ES";
     if ((flags & f130) && !v13) return "requires GLSL 1.30";
     if ((flags & fArr) && !v13 && !exts[kExtTexArray]) return "requires '#extension GL_EXT_texture_array'";
@@ -357,20 +361,20 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
 struct BiVar {
     const char* name;
     Bi bi;
-    uint8_t stage; // 1 VS, 2 FS
+    uint8_t stage; // 1 VS, 2 FS, 4 GS
     uint8_t loc;
     bool ro;
 };
 constexpr BiVar kBiVars[] = {
-    {"gl_Position", Bi::kPosition, 1, 0, false},
-    {"gl_PointSize", Bi::kPointSize, 1, 0, false},
-    {"gl_ClipVertex", Bi::kClipVertex, 1, 0, false},
-    {"gl_FrontColor", Bi::kFrontColor, 1, 0, false},
-    {"gl_BackColor", Bi::kBackColor, 1, 0, false},
-    {"gl_FrontSecondaryColor", Bi::kFrontSecondaryColor, 1, 0, false},
-    {"gl_BackSecondaryColor", Bi::kBackSecondaryColor, 1, 0, false},
-    {"gl_TexCoord", Bi::kTexCoord, 3, 0, false},
-    {"gl_FogFragCoord", Bi::kFogFragCoord, 3, 0, false},
+    {"gl_Position", Bi::kPosition, 5, 0, false},
+    {"gl_PointSize", Bi::kPointSize, 5, 0, false},
+    {"gl_ClipVertex", Bi::kClipVertex, 5, 0, false},
+    {"gl_FrontColor", Bi::kFrontColor, 5, 0, false},
+    {"gl_BackColor", Bi::kBackColor, 5, 0, false},
+    {"gl_FrontSecondaryColor", Bi::kFrontSecondaryColor, 5, 0, false},
+    {"gl_BackSecondaryColor", Bi::kBackSecondaryColor, 5, 0, false},
+    {"gl_TexCoord", Bi::kTexCoord, 7, 0, false},
+    {"gl_FogFragCoord", Bi::kFogFragCoord, 7, 0, false},
     {"gl_Vertex", Bi::kAttrib, 1, 0, true},
     {"gl_Normal", Bi::kAttrib, 1, 2, true},
     {"gl_Color", Bi::kAttrib, 1, 3, true},
@@ -387,8 +391,22 @@ constexpr BiVar kBiVars[] = {
     {"gl_InstanceIDARB", Bi::kInstanceId, 1, 0, true},
     {"gl_InstanceID", Bi::kInstanceId, 1, 0, true}, // ARB_draw_instanced allows both names
     {"gl_VertexID", Bi::kVertexId, 1, 0, true},
-    {"gl_ClipDistance", Bi::kClipDistance, 1, 0, false},
+    {"gl_ClipDistance", Bi::kClipDistance, 5, 0, false},
     {"gl_ClipDistance", Bi::kClipDistance, 2, 0, true},
+    {"gl_PrimitiveIDIn", Bi::kPrimitiveIdIn, 4, 0, true},
+    {"gl_PrimitiveID", Bi::kPrimitiveId, 4, 0, false},
+    {"gl_PrimitiveID", Bi::kPrimitiveId, 2, 0, true},
+    {"gl_Layer", Bi::kLayer, 4, 0, false},
+    {"gl_PerVertex.gl_Position", Bi::kPosition, 4, 0, true},
+    {"gl_PerVertex.gl_PointSize", Bi::kPointSize, 4, 0, true},
+    {"gl_PerVertex.gl_ClipDistance", Bi::kClipDistance, 4, 0, true},
+    {"gl_PerVertex.gl_ClipVertex", Bi::kClipVertex, 4, 0, true},
+    {"gl_PerVertex.gl_FrontColor", Bi::kFrontColor, 4, 0, true},
+    {"gl_PerVertex.gl_BackColor", Bi::kBackColor, 4, 0, true},
+    {"gl_PerVertex.gl_FrontSecondaryColor", Bi::kFrontSecondaryColor, 4, 0, true},
+    {"gl_PerVertex.gl_BackSecondaryColor", Bi::kBackSecondaryColor, 4, 0, true},
+    {"gl_PerVertex.gl_TexCoord", Bi::kTexCoord, 4, 0, true},
+    {"gl_PerVertex.gl_FogFragCoord", Bi::kFogFragCoord, 4, 0, true},
     {"gl_FragCoord", Bi::kFragCoord, 2, 0, true},
     {"gl_FrontFacing", Bi::kFrontFacing, 2, 0, true},
     {"gl_PointCoord", Bi::kPointCoord, 2, 0, true},
@@ -432,7 +450,8 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
                         }
                         if (!ok) continue;
                         const bool fixed = f.in == In::kFtransform && !sh.es && !sh.compat();
-                        if (const char* u = fixed ? "requires a compatibility context in GLSL 1.40" : unavailable(sh, f.flags, exts)) {
+                        const bool vonly = f.in == In::kFtransform && sh.stage != Stage::kVertex;
+                        if (const char* u = vonly ? "is only available in vertex shaders" : fixed ? "requires a compatibility context in GLSL 1.40" : unavailable(sh, f.flags, exts)) {
                             why = u;
                             continue;
                         }
@@ -471,7 +490,7 @@ bool is_builtin_fn(const char* name) {
 bool intrin_const_foldable(In in) {
     if (is_texture(in)) return false;
     switch (in) {
-    case In::kFtransform: case In::kModf:
+    case In::kFtransform: case In::kModf: case In::kEmitVertex: case In::kEndPrimitive:
     case In::kNoise1: case In::kNoise2: case In::kNoise3: case In::kNoise4:
         return false;
     default: return true;
@@ -479,7 +498,7 @@ bool intrin_const_foldable(In in) {
 }
 
 Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly) {
-    const uint8_t st = sh.stage == Stage::kVertex ? 1 : 2;
+    const uint8_t st = sh.stage == Stage::kVertex ? 1 : sh.stage == Stage::kFragment ? 2 : 4;
     for (const BiVar& v : kBiVars)
         if ((v.stage & st) && str_eq(v.name, name)) {
             loc = v.loc, readonly = v.ro;
@@ -495,7 +514,7 @@ void prelude_fixed(Str& s);
 
 void prelude_text(const Shader& sh, Str& s) {
     const Options& o = sh.opt;
-    const bool vs = sh.stage == Stage::kVertex;
+    const bool vs = sh.stage == Stage::kVertex, gs = sh.stage == Stage::kGeometry;
     if (sh.es) {
         line(s, "const mediump int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
         line(s, "const mediump int gl_MaxVertexUniformVectors = ", stage_uniform_components(o) / 4);
@@ -534,9 +553,32 @@ void prelude_text(const Shader& sh, Str& s) {
         s << "const int gl_MinProgramTexelOffset = " << o.min_texel_offset << ";\n"
           << "const int gl_MaxProgramTexelOffset = " << o.max_texel_offset << ";\n";
     }
+    if (sh.v150()) {
+        line(s, "const int gl_MaxVertexOutputComponents = ", o.max_varying_vec4s * 4);
+        line(s, "const int gl_MaxGeometryInputComponents = ", o.max_varying_vec4s * 4);
+        line(s, "const int gl_MaxGeometryOutputComponents = ", o.max_varying_vec4s * 4);
+        line(s, "const int gl_MaxFragmentInputComponents = ", o.max_varying_vec4s * 4);
+        line(s, "const int gl_MaxGeometryTextureImageUnits = ", o.max_geometry_texture_units);
+        line(s, "const int gl_MaxGeometryOutputVertices = ", o.max_geometry_vertices);
+        line(s, "const int gl_MaxGeometryTotalOutputComponents = ", o.max_geometry_components);
+        line(s, "const int gl_MaxGeometryUniformComponents = ", stage_uniform_components(o));
+        line(s, "const int gl_MaxGeometryVaryingComponents = ", o.max_varying_vec4s * 4);
+    }
     s << "struct gl_DepthRangeParameters { float near; float far; float diff; };\nuniform gl_DepthRangeParameters gl_DepthRange;\n";
     if (compat) prelude_fixed(s);
-    if (vs) {
+    if (gs) {
+        constexpr const char* kCompat[] = {"vec4 gl_FrontColor", "vec4 gl_BackColor", "vec4 gl_FrontSecondaryColor",
+                                           "vec4 gl_BackSecondaryColor", "vec4 gl_TexCoord[]", "float gl_FogFragCoord"};
+        if (sh.v150()) { // interface blocks
+            s << "in gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[];";
+            for (uint32_t k = 0; compat && k < 6; ++k) s << ' ' << kCompat[k] << ';';
+            s << (compat ? " vec4 gl_ClipVertex; } gl_in[];\n" : " } gl_in[];\n");
+        }
+        s << "int gl_PrimitiveIDIn;\nint gl_PrimitiveID;\nint gl_Layer;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
+        if (v13) s << "varying float gl_ClipDistance[];\n";
+        for (uint32_t k = 0; compat && k < 6; ++k) s << "varying " << kCompat[k] << ";\n";
+        if (compat) s << "vec4 gl_ClipVertex;\n";
+    } else if (vs) {
         if (compat) {
             s << "attribute vec4 gl_Vertex;\nattribute vec3 gl_Normal;\nattribute vec4 gl_Color;\n"
                  "attribute vec4 gl_SecondaryColor;\nattribute float gl_FogCoord;\n";
@@ -552,6 +594,7 @@ void prelude_text(const Shader& sh, Str& s) {
         if (compat)
             s << "varying vec4 gl_Color;\nvarying vec4 gl_SecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         if (v13) s << "varying float gl_ClipDistance[];\n";
+        if (sh.v150()) s << "int gl_PrimitiveID;\n";
     }
 }
 

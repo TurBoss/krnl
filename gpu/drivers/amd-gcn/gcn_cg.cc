@@ -22,6 +22,8 @@ constexpr uint32_t kNone = 0xffffffffu;
 // Hardware operand codes
 constexpr uint32_t kVcc = 106u, kM0 = 124u, kExec = 126u, kLitCode = 255u;
 constexpr uint32_t kInl0 = 128u, kInlF1 = 242u;
+// Inline integer constant operand for -16..64
+constexpr uint32_t inline_int(int32_t v) { return static_cast<uint32_t>(v >= 0 ? 128 + v : 192 - v); }
 
 uint32_t f32_bits(float f) {
     uint32_t u = 0;
@@ -1108,7 +1110,13 @@ bool Cg::emit_alu(const S::Inst& ins) {
     return ok;
 }
 
-// TEX / TXP / TXL / TXB: the MIMG address is (bias, reference, coordinates, slice, lod) as ACO orders it;
+// IMAGE_SAMPLE*_O address dword: 6-bit texel offsets at bits 0, 8 and 16 (GCN3 ISA, MIMG address order)
+constexpr uint32_t mimg_offsets(const int8_t* o) {
+    return (o[0] & 0x3Fu) | (o[1] & 0x3Fu) << 8 | (o[2] & 0x3Fu) << 16;
+}
+constexpr uint16_t kMimgO = 0x10u; // opcode distance of the _O forms
+
+// TEX / TXP / TXL / TXB: the MIMG address is (offsets, bias, reference, coordinates, slice, lod) as ACO orders it;
 // cube directions become face coordinates in [1, 2] and the slice face + 8 * layer (ac_nir_lower_tex_coords)
 bool Cg::emit_sample(const S::Inst& ins) {
     const TexGeom g = tex_geom(ins.target);
@@ -1159,6 +1167,8 @@ bool Cg::emit_sample(const S::Inst& ins) {
     }
     Opd slot[8];
     uint8_t n = 0;
+    const bool offs = S::has_tex_offset(ins);
+    if (offs) slot[n++] = vgpr(L(mimg_offsets(ins.offset)));
     if (txb) slot[n++] = s1[0];
     if (g.ref != kNoComp) slot[n++] = g.ref == kRefS1 ? s1[1] : c[static_cast<uint8_t>(g.ref)];
     for (uint8_t k = 0; k < g.dims; ++k) slot[n++] = c[k];
@@ -1171,7 +1181,7 @@ bool Cg::emit_sample(const S::Inst& ins) {
     const Opd addr = collect(slot, n);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const Opd res = mimg(op, addr, t, s, 0xF, g.da() ? kFDa : 0);
+    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, g.da() ? kFDa : 0);
     for (uint8_t k = 0; k < 4; ++k)
         if ((ins.dst.mask >> k) & 1u) write(k, R(res.v, k), ins.dst.sat);
     commit_dst(ins.dst);
@@ -1185,6 +1195,12 @@ bool Cg::emit_fetch(const S::Inst& ins) {
     const uint8_t nc = static_cast<uint8_t>(g.dims + (g.layer != kNoComp ? 1u : 0u));
     Opd slot[5];
     for (uint8_t k = 0; k < nc; ++k) slot[k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    for (uint8_t k = 0; k < g.dims; ++k) // IMAGE_LOAD has no offset form
+        if (ins.offset[k]) {
+            const Opd t = tv();
+            valu(VOp::kAddI, t, H(inline_int(ins.offset[k])), vgpr(slot[k]));
+            slot[k] = t;
+        }
     const bool lod = ins.src[1].file != S::File::kNone;
     uint8_t n = nc;
     if (lod) slot[n++] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 0), false);
@@ -1288,7 +1304,7 @@ bool Cg::emit_gather_lod(const S::Inst& ins) {
     return ok;
 }
 
-// TXD on 2D: IMAGE_SAMPLE_D (ddx.xy, ddy.xy, u, v)
+// TXD on 2D: IMAGE_SAMPLE_D{,_O} (offsets, ddx.xy, ddy.xy, u, v)
 bool Cg::emit_txd(const S::Inst& ins) {
     if (ins.target != S::TexTarget::k2D || ins.unit >= kGcnTexUnits) return false;
     Opd slot[6];
@@ -1298,10 +1314,13 @@ bool Cg::emit_txd(const S::Inst& ins) {
         slot[4 + k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
     }
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
-    const Opd addr = collect(slot, 6);
+    const bool offs = S::has_tex_offset(ins);
+    Opd all[7] = {offs ? vgpr(L(mimg_offsets(ins.offset))) : Opd{}};
+    for (uint8_t k = 0; k < 6; ++k) all[k + offs] = slot[k];
+    const Opd addr = collect(all, 6u + offs);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const Opd res = mimg(0x22u, addr, t, s, 0xF, 0);
+    const Opd res = mimg(offs ? 0x22u + kMimgO : 0x22u, addr, t, s, 0xF, 0);
     for (uint8_t k = 0; k < 4; ++k)
         if ((ins.dst.mask >> k) & 1u) write(k, R(res.v, k), ins.dst.sat);
     commit_dst(ins.dst);

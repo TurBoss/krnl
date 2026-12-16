@@ -7,24 +7,31 @@
 namespace gpu::shader::glsl {
 namespace {
 
-constexpr uint32_t kMaxAttribLocs = 16, kMaxIoSlots = 32;
+constexpr uint32_t kMaxAttribLocs = 16;
 
 struct UniSym {
-    const Shader* sh[2] = {nullptr, nullptr};
-    uint32_t sym[2] = {kNone, kNone};
+    const Shader* sh[kLinkStages] = {};
+    uint32_t sym[kLinkStages] = {kNone, kNone, kNone};
     Type type;     // declared type (from the first stage)
     uint32_t size = 0; // active array size
-    uint32_t slot[2] = {kNone, kNone}, samp = kNone; // first vec4 slot per stage
-    uint8_t comp[2] = {0, 0};                         // first component of a packed scalar or vector
+    uint32_t slot[kLinkStages] = {kNone, kNone, kNone}, samp = kNone; // first vec4 slot per stage
+    uint32_t unit[kLinkStages] = {kNone, kNone, kNone};                // first sampler per stage
+    uint8_t comp[kLinkStages] = {};                    // first component of a packed scalar or vector
     uint8_t stages = 0;
     const Shader* init_sh = nullptr; // stage whose declaration has the initializer
     uint32_t init_sym = kNone;
+
+    uint32_t first() const { return sh[0] ? 0 : sh[1] ? 1 : 2; } // a stage that uses it
 };
 
-// Captured variable, or one element of it
+constexpr const char* kStageName[kLinkStages] = {"vertex", "fragment", "geometry"};
+
+// Captured part of an output: its type, its place behind the start of the output in slots and, packed, in components
 struct CapSym {
-    uint32_t sym, elem;
-    bool sub;
+    uint32_t sym = kNone;
+    Type type;
+    uint32_t slot = 0, comp = 0;
+    uint32_t elem = kNone; // element of the output itself
 };
 
 bool subscript(const char* name, size_t len, size_t& base, uint32_t& idx);
@@ -32,23 +39,32 @@ bool subscript(const char* name, size_t len, size_t& base, uint32_t& idx);
 struct Linker {
     const Shader& vs;
     const Shader& fs;
+    const Shader* gs;
     Program& p;
     bool ok = true;
-    Vec<Use> use[2];
-    Vec<uint8_t> fused[2];
-    Vec<SymLink> links[2];
+    Vec<Use> use[kLinkStages];
+    Vec<uint8_t> fused[kLinkStages];
+    Vec<SymLink> links[kLinkStages];
     Vec<UniSym> unis;
-    Vec<uint32_t> block_at[2]; // program block of every block a stage declares
+    Vec<uint32_t> block_at[kLinkStages]; // program block of every block a stage declares
     Vec<CapSym> caps;
 
-    Linker(const Shader& v, const Shader& f, Program& out) : vs(v), fs(f), p(out) {}
+    Linker(const Shader& v, const Shader& f, const Shader* g, Program& out) : vs(v), fs(f), gs(g), p(out) {}
 
-    const Shader& st(int i) const { return i ? fs : vs; }
+    uint32_t stages() const { return gs ? 3 : 2; }
+    uint32_t last() const { return gs ? 2 : 0; } // the stage before rasterization
+    const Shader& ls() const { return st(last()); }
+    const Shader& st(uint32_t i) const { return !i ? vs : i == 1 ? fs : *gs; }
     void error(const char* a, const char* b = "", const char* c = "") {
         Str s;
         s << "error: " << a << b << c << '\n';
         log_str(p.log, s.c_str());
         ok = false;
+    }
+    void error_pair(const char* a, const char* b, const char* c, uint32_t s0, uint32_t s1) {
+        Str s;
+        s << c << kStageName[s0] << " and " << kStageName[s1] << " shader";
+        error(a, b, s.c_str());
     }
     uint32_t add_str(const char* s) {
         const uint32_t off = static_cast<uint32_t>(p.strings.size());
@@ -71,52 +87,96 @@ struct Linker {
     void check_globals();
     void gather_uniforms();
     void layout_uniforms();
-    uint32_t pack_uniforms(int s);
+    uint32_t pack_uniforms(uint32_t s);
     void flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* slot, uint32_t samp, uint32_t n, bool top);
     void defaults(const UniSym& u);
     void uniform_blocks();
     void list_active();
     void block_uniforms(const Shader& sh, const Type& t, Str& name, uint32_t off, bool rowm, uint32_t block, uint8_t stages);
     void varyings();
-    uint32_t pack_varyings(uint32_t first);
+    void connect(uint32_t a, uint32_t b);
+    void match_stages(uint32_t a, uint32_t b);
+    static Qual in_qual(const Shader& sh) { return sh.stage == Stage::kGeometry ? Qual::kGeomIn : Qual::kVarying; }
+    // Type of one vertex of an input
+    static Type in_type(const Symbol& s) { return s.qual == Qual::kGeomIn ? s.type.elem() : s.type; }
+    // User-defined output of a stage
+    static uint32_t find_out(const Shader& sh, const char* name) {
+        for (uint32_t i = sh.prelude_syms; i < sh.syms.size(); ++i)
+            if ((sh.syms[i].flags & kSymGlobal) && sh.syms[i].qual == Qual::kVarying && str_eq(sh.names.str(sh.syms[i].name), name)) return i;
+        return kNone;
+    }
+    uint32_t pack_varyings(uint32_t a, uint32_t b, uint32_t first);
     void attributes(const AttribBinding* binds, size_t nb);
-    void clip_distances(uint32_t& next);
+    void clip_distances(uint32_t a, uint32_t b, uint32_t& next);
+    bool capture_path(const char* nm, CapSym& cs, bool& whole);
     void capture_symbols(const Capture& c);
     void capture_decls(const Capture& c);
     void color_qualifiers();
     void frag_outputs(const AttribBinding* binds, size_t nb);
-    void io_sizes(int s);
-    bool lower(int s, Module& m);
+    void io_sizes(uint32_t s);
+    bool lower(uint32_t s, Module& m);
     bool run(const AttribBinding* binds, size_t nb, const AttribBinding* frag, size_t nf, const Capture& cap);
 };
 
-// Uniforms and varyings declared in both stages must agree in type whether used or not (GLSL 1.10 sections 4.3.5, 4.3.6)
+// Uniforms declared in two stages and varyings of consecutive ones must agree in type whether used or not
+// (GLSL 1.10 sections 4.3.5, 4.3.6)
 void Linker::check_globals() {
-    for (uint32_t i = fs.prelude_syms; i < fs.syms.size(); ++i) {
-        const Symbol& f = fs.syms[i];
-        if (!(f.flags & kSymGlobal) || (f.qual != Qual::kUniform && f.qual != Qual::kVarying)) continue;
-        const char* nm = fs.names.str(f.name);
-        const uint32_t v = find_sym(vs, nm);
-        if (v == kNone || vs.syms[v].qual != f.qual) continue;
-        const Symbol& o = vs.syms[v];
-        if ((o.block != kNone && o.memb == kNone) || (f.block != kNone && f.memb == kNone)) continue; // instance names are local
-        if ((o.block == kNone) != (f.block == kNone)) {
-            error("uniform '", nm, "' is a uniform block member in only one shader");
-            continue;
+    for (uint32_t s1 = 1; s1 < stages(); ++s1)
+        for (uint32_t s0 = 0; s0 < s1; ++s0) {
+            const Shader &a = st(s0), &b = st(s1);
+            for (uint32_t i = b.prelude_syms; i < b.syms.size(); ++i) {
+                const Symbol& f = b.syms[i];
+                if (!(f.flags & kSymGlobal) || f.qual != Qual::kUniform) continue;
+                const char* nm = b.names.str(f.name);
+                const uint32_t v = find_sym(a, nm);
+                if (v == kNone || a.syms[v].qual != f.qual) continue;
+                const Symbol& o = a.syms[v];
+                if ((o.block != kNone && o.memb == kNone) || (f.block != kNone && f.memb == kNone)) continue; // instance names are local
+                if ((o.block == kNone) != (f.block == kNone)) {
+                    error("uniform '", nm, "' is a uniform block member in only one shader");
+                    continue;
+                }
+                if (f.block != kNone) continue; // uniform_blocks()
+                if (!same_struct_types(a, o.type, b, f.type)) error_pair("uniform '", nm, "' declared with different types in the ", s0, s1);
+            }
         }
-        if (f.block != kNone) continue; // uniform_blocks()
-        if (!same_struct_types(vs, vs.syms[v].type, fs, f.type))
-            error(f.qual == Qual::kUniform ? "uniform '" : "varying '", nm,
-                  f.qual == Qual::kUniform ? "' declared with different types in the vertex and fragment shader"
-                                           : "' has different types in the vertex and fragment shader");
-    }
+    if (gs) match_stages(0, 2);
+    match_stages(last(), 1);
     // GLSL 1.10 section 7.1: a well-formed vertex shader writes gl_Position (a link error before GLSL 1.40)
     const uint32_t pos = find_sym(vs, "gl_Position");
     if (!vs.es && !vs.v140() && (pos == kNone || !(use[0][pos].flags & kSymWritten))) error("vertex shader does not write gl_Position");
 }
 
+// Declarations of the outputs of stage a and the inputs of stage b
+void Linker::match_stages(uint32_t a, uint32_t b) {
+    const Shader &pr = st(a), &co = st(b);
+    for (uint32_t i = co.prelude_syms; i < co.syms.size(); ++i) {
+        const Symbol& f = co.syms[i];
+        if (!(f.flags & kSymGlobal) || f.qual != in_qual(co)) continue;
+        const char* nm = co.names.str(f.name);
+        const uint32_t v = find_out(pr, nm);
+        if (v != kNone && !same_struct_types(pr, pr.syms[v].type, co, in_type(f)))
+            error_pair("varying '", nm, "' has different types in the ", a, b);
+    }
+    if (b == 2) { // gl_PerVertex (GLSL 4.10 section 7.1)
+        const uint32_t o = pr.per_vertex[0], i = co.per_vertex[1];
+        if (o && i ? o != i : (o && co.per_vertex_bare[1]) || (i && pr.per_vertex_bare[0]))
+            error_pair("gl_PerVertex ", "", "redeclared differently in the ", a, b);
+    }
+    for (const IoBlock& x : co.io_blocks) {
+        if (x.qual != in_qual(co) || x.first < co.prelude_syms) continue;
+        for (const IoBlock& y : pr.io_blocks) {
+            if (y.qual != Qual::kVarying || !str_eq(co.names.str(x.name), pr.names.str(y.name))) continue;
+            bool same = x.count == y.count && (x.qual == Qual::kGeomIn ? !y.array : x.array == y.array);
+            for (uint32_t k = 0; same && k < x.count; ++k)
+                same = str_eq(co.names.str(co.syms[x.first + k].name), pr.names.str(pr.syms[y.first + k].name));
+            if (!same) error_pair("interface block '", co.names.str(x.name), "' declared differently in the ", a, b);
+        }
+    }
+}
+
 void Linker::gather_uniforms() {
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < stages(); ++s) {
         const Shader& sh = st(s);
         for (uint32_t i = 0; i < sh.syms.size(); ++i) {
             const Symbol& sy = sh.syms[i];
@@ -124,7 +184,7 @@ void Linker::gather_uniforms() {
             const char* nm = sh.names.str(sy.name);
             UniSym* u = nullptr;
             for (UniSym& x : unis) {
-                const int o = x.sh[0] ? 0 : 1;
+                const uint32_t o = x.first();
                 if (str_eq(x.sh[o]->names.str(x.sh[o]->syms[x.sym[o]].name), nm)) u = &x;
             }
             if (!u) {
@@ -133,7 +193,7 @@ void Linker::gather_uniforms() {
                 unis.push(n);
                 u = &unis.back();
             } else {
-                const int o = u->sh[0] ? 0 : 1;
+                const uint32_t o = u->first();
                 const Symbol& other = u->sh[o]->syms[u->sym[o]];
                 if (!same_struct_types(*u->sh[o], other.type, sh, sy.type)) continue; // reported by check_globals()
             }
@@ -141,22 +201,22 @@ void Linker::gather_uniforms() {
         }
     }
     // The initializer of any stage's declaration, used or not, sets the link time value (GLSL 1.20 section 4.3.5)
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < stages(); ++s) {
         const Shader& sh = st(s);
         for (uint32_t i = 0; i < sh.syms.size(); ++i) {
             const Symbol& sy = sh.syms[i];
             if (sy.qual != Qual::kUniform || sy.value == kNone) continue;
             const char* nm = sh.names.str(sy.name);
             for (UniSym& u : unis) {
-                const int o = u.sh[0] ? 0 : 1;
+                const uint32_t o = u.first();
                 if (!str_eq(u.sh[o]->names.str(u.sh[o]->syms[u.sym[o]].name), nm)) continue;
                 if (!same_struct_types(*u.sh[o], u.sh[o]->syms[u.sym[o]].type, sh, sy.type)) {
-                    error("uniform '", nm, "' declared with different types in the vertex and fragment shader");
+                    error_pair("uniform '", nm, "' declared with different types in the ", o, s);
                 } else if (u.init_sh) {
                     const uint32_t n = comps(sh, sy.type), a = u.init_sh->syms[u.init_sym].value;
                     for (uint32_t k = 0; k < n; ++k)
                         if (u.init_sh->consts[a + k] != sh.consts[sy.value + k]) {
-                            error("uniform '", nm, "' initialized differently in the vertex and fragment shader");
+                            error_pair("uniform '", nm, "' initialized differently in the ", u.init_sh == &vs ? 0 : 1, s);
                             break;
                         }
                 } else {
@@ -178,7 +238,7 @@ static Type active_type(const UniSym& u) {
 // Slots of stage s: arrays, matrices, structs and vec4s take whole slots in uniform order, then the
 // other scalars and vectors share slots, largest first, each in the fullest slot it fits (best fit).
 // Returns the slot count.
-uint32_t Linker::pack_uniforms(int s) {
+uint32_t Linker::pack_uniforms(uint32_t s) {
     uint32_t next = 0;
     auto packed = [&](const UniSym& u) {
         const Type& t = u.type;
@@ -186,7 +246,7 @@ uint32_t Linker::pack_uniforms(int s) {
     };
     for (UniSym& u : unis) {
         if (u.sym[s] == kNone || packed(u)) continue;
-        const int o = u.sh[0] ? 0 : 1;
+        const uint32_t o = u.first();
         const uint32_t ns = slots(*u.sh[o], active_type(u));
         if (ns) u.slot[s] = next, next += ns;
     }
@@ -211,45 +271,45 @@ uint32_t Linker::pack_uniforms(int s) {
 }
 
 void Linker::layout_uniforms() {
-    uint32_t nsamp = 0, ssamp[2] = {0, 0};
+    uint32_t nsamp = 0, ssamp[kLinkStages] = {};
     for (UniSym& u : unis) {
         uint32_t size = 0;
-        for (int s = 0; s < 2; ++s) {
+        for (uint32_t s = 0; s < stages(); ++s) {
             if (u.sym[s] == kNone) continue;
             const uint32_t dflt = 1;
             const uint32_t a = active_size(u.type, use[s][u.sym[s]], dflt);
             if (a > size) size = a;
         }
         u.size = size;
-        const int o = u.sh[0] ? 0 : 1;
+        const uint32_t o = u.first();
         const uint32_t nsm = samplers(*u.sh[o], active_type(u));
         if (nsm) {
             u.samp = nsamp, nsamp += nsm;
-            for (int s = 0; s < 2; ++s)
-                if (u.stages & (1u << s)) ssamp[s] += nsm;
+            for (uint32_t s = 0; s < stages(); ++s)
+                if (u.unit[s] = ssamp[s]; u.stages & (1u << s)) ssamp[s] += nsm;
         }
     }
     const Options& opt = vs.opt;
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < stages(); ++s) {
         uint32_t n = pack_uniforms(s);
-        if ((st(s).flags & kShTexOffset) && nsamp) p.sampler_lod[s] = n, n += nsamp;
+        if ((st(s).flags & kShTexOffset) && ssamp[s]) p.sampler_lod[s] = n, n += ssamp[s];
         p.uniform_vec4s[s] = n;
         if (n > opt.max_uniform_vec4s) {
             Str m;
-            m << n << " uniform vec4 slots used in the " << (s ? "fragment" : "vertex") << " shader, limit is "
+            m << n << " uniform vec4 slots used in the " << kStageName[s] << " shader, limit is "
               << opt.max_uniform_vec4s;
             error("too many uniforms: ", m.c_str());
         }
         p.defaults[s].resize(static_cast<size_t>(n) * 4);
     }
     for (UniSym& u : unis)
-        for (int s = 0; s < 2; ++s)
-            if (u.sym[s] != kNone) links[s][u.sym[s]] = {u.slot[s], u.samp, u.size, false, u.comp[s]};
-    if (ssamp[0] > opt.max_vertex_texture_units || ssamp[1] > opt.max_texture_image_units || nsamp > 32)
+        for (uint32_t s = 0; s < stages(); ++s)
+            if (u.sym[s] != kNone) links[s][u.sym[s]] = {u.slot[s], u.unit[s], u.size, false, u.comp[s]};
+    if (ssamp[0] > opt.max_vertex_texture_units || ssamp[1] > opt.max_texture_image_units || ssamp[2] > opt.max_geometry_texture_units || nsamp > opt.max_combined_texture_units)
         error("too many samplers");
     p.samplers.resize(nsamp);
     for (const UniSym& u : unis) {
-        const int o = u.sh[0] ? 0 : 1;
+        const uint32_t o = u.first();
         Str name;
         name << u.sh[o]->names.str(u.sh[o]->syms[u.sym[o]].name);
         flatten(u, active_type(u), name, u.slot, u.samp, u.size, true);
@@ -258,7 +318,7 @@ void Linker::layout_uniforms() {
 }
 
 void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* slot, uint32_t samp, uint32_t n, bool top) {
-    const int o = u.sh[0] ? 0 : 1;
+    const uint32_t o = u.first();
     const Shader& sh = *u.sh[o];
     const Type e = t.elem();
     const uint32_t cnt = t.arr() ? (top ? n : static_cast<uint32_t>(t.array)) : 1;
@@ -267,14 +327,14 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
         for (uint32_t i = 0; i < cnt; ++i) {
             if (t.arr()) name << '[' << i << ']';
             const size_t m2 = name.v.size();
-            uint32_t ms[2], mp = samp + i * samplers(sh, e);
-            for (int s = 0; s < 2; ++s) ms[s] = slot[s] == kNone ? kNone : slot[s] + i * slots(sh, e);
+            uint32_t ms[kLinkStages] = {kNone, kNone, kNone}, mp = samp + i * samplers(sh, e);
+            for (uint32_t s = 0; s < stages(); ++s) ms[s] = slot[s] == kNone ? kNone : slot[s] + i * slots(sh, e);
             const Struct& sd = sh.structs[e.strct];
             for (uint32_t k = 0; k < sd.count; ++k) {
                 const Member& mb = sh.members[sd.first + k];
                 name << '.' << sh.names.str(mb.name);
                 flatten(u, mb.type, name, ms, mp, 0, false);
-                for (int s = 0; s < 2; ++s)
+                for (uint32_t s = 0; s < stages(); ++s)
                     if (ms[s] != kNone) ms[s] += slots(sh, mb.type);
                 mp += samplers(sh, mb.type);
                 name.v.resize(m2);
@@ -295,11 +355,14 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const uint32_t* 
         un.sampler = samp;
         un.rows = un.cols = 1;
         for (uint32_t i = 0; i < cnt; ++i)
-            if (samp + i < p.samplers.size())
-                p.samplers[samp + i] = {static_cast<uint32_t>(p.uniforms.size()), i, samp_target(e.samp), u.stages, samp_ret(e.ret),
-                                        e.samp == Samp::kBuffer};
+            if (samp + i < p.samplers.size()) {
+                SamplerUnit& su = p.samplers[samp + i];
+                su = {static_cast<uint32_t>(p.uniforms.size()), i, samp_target(e.samp), u.stages, samp_ret(e.ret), e.samp == Samp::kBuffer};
+                for (uint32_t s = 0; s < stages(); ++s)
+                    if (u.stages & (1u << s)) su.unit[s] = static_cast<uint8_t>(u.unit[s] + samp + i - u.samp);
+            }
     } else {
-        for (int s = 0; s < 2; ++s)
+        for (uint32_t s = 0; s < stages(); ++s)
             if (slot[s] != kNone) un.offset[s] = slot[s] * 4 + (top ? u.comp[s] : 0u);
     }
     p.uniforms.push(un);
@@ -312,7 +375,7 @@ void Linker::defaults(const UniSym& u) {
     Vec<SlotDesc> sl;
     slot_list(sh, sy.type, sl);
     const uint32_t ns = slots(sh, active_type(u));
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < stages(); ++s) {
         if (u.slot[s] == kNone) continue;
         const uint32_t base = u.slot[s] * 4 + u.comp[s];
         for (uint32_t k = 0; k < sl.size() && k < ns; ++k)
@@ -351,39 +414,42 @@ void Linker::block_uniforms(const Shader& sh, const Type& t, Str& name, uint32_t
 
 // Blocks are active whether used or not; one declared in both stages has to match
 void Linker::uniform_blocks() {
-    uint32_t next[2] = {1, 1}; // constant buffer 0 holds the other uniforms
+    uint32_t next[kLinkStages] = {1, 1, 1}; // constant buffer 0 holds the other uniforms
     uint32_t total = 0;
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < stages(); ++s) {
         const Shader& sh = st(s);
         for (uint32_t i = 0; i < sh.blocks.size(); ++i) {
             const Block& b = sh.blocks[i];
             const char* nm = sh.names.str(b.name);
             const uint32_t n = b.array ? static_cast<uint32_t>(b.array) : 1;
             uint32_t at = kNone;
-            for (uint32_t k = 0; s && k < vs.blocks.size(); ++k) {
-                const Block& o = vs.blocks[k];
-                if (!str_eq(vs.names.str(o.name), nm)) continue;
-                if (o.packing != b.packing || o.array != b.array || o.instance != b.instance ||
-                    !same_struct_types(vs, mk_struct(o.strct), fs, mk_struct(b.strct))) {
-                    error("uniform block '", nm, "' declared differently in the vertex and fragment shader");
-                    return;
+            for (uint32_t e = 0; e < s; ++e) {
+                const Shader& os = st(e);
+                for (uint32_t k = 0; k < os.blocks.size(); ++k) {
+                    const Block& o = os.blocks[k];
+                    if (!str_eq(os.names.str(o.name), nm)) continue;
+                    if (o.packing != b.packing || o.array != b.array || o.instance != b.instance ||
+                        !same_struct_types(os, mk_struct(o.strct), sh, mk_struct(b.strct)))
+                        return error_pair("uniform block '", nm, "' declared differently in the ", e, s);
+                    at = block_at[e][k];
                 }
-                at = block_at[0][k];
             }
             const Struct& sd = sh.structs[b.strct];
             const uint32_t size = std140_offset(sh, sd, sd.count, false);
             if (size > sh.opt.max_block_size) error("uniform block '", nm, "' is larger than GL_MAX_UNIFORM_BLOCK_SIZE");
             if (at == kNone) {
                 at = static_cast<uint32_t>(p.blocks.size());
-                // a block declared by the fragment shader too is listed with the members of the vertex shader's declaration
-                uint8_t stages = static_cast<uint8_t>(1u << s);
-                for (const Block& o : fs.blocks) stages |= static_cast<uint8_t>(str_eq(fs.names.str(o.name), nm) ? 2 : 0);
+                // a block later stages declare too is listed with the members of this declaration
+                uint8_t in = 0;
+                for (uint32_t e = s; e < stages(); ++e)
+                    for (const Block& o : st(e).blocks)
+                        if (str_eq(st(e).names.str(o.name), nm)) in |= static_cast<uint8_t>(1u << e);
                 for (uint32_t k = 0; k < n; ++k) {
                     Str name;
                     name << nm;
                     if (b.array) name << '[' << k << ']';
                     UniformBlock u;
-                    u.name = add_str(name.c_str()), u.size = size, u.stages = stages;
+                    u.name = add_str(name.c_str()), u.size = size, u.stages = in;
                     p.blocks.push(u);
                 }
                 for (uint32_t k = 0; k < sd.count; ++k) {
@@ -391,7 +457,7 @@ void Linker::uniform_blocks() {
                     Str name;
                     if (b.instance) name << nm << '.';
                     name << sh.names.str(mb.name);
-                    block_uniforms(sh, mb.type, name, std140_offset(sh, sd, k, false), mb.row_major, at, stages);
+                    block_uniforms(sh, mb.type, name, std140_offset(sh, sd, k, false), mb.row_major, at, in);
                 }
             }
             block_at[s].push(at);
@@ -401,14 +467,14 @@ void Linker::uniform_blocks() {
                 if (sh.syms[y].block == i) links[s][y].cbuf = static_cast<uint16_t>(next[s]);
             next[s] += n, total += n;
         }
-        if (next[s] - 1 > sh.opt.max_stage_blocks) error("too many uniform blocks in the ", s ? "fragment" : "vertex", " shader");
+        if (next[s] - 1 > sh.opt.max_stage_blocks) error("too many uniform blocks in the ", kStageName[s], " shader");
     }
     if (total > vs.opt.max_combined_blocks) error("too many uniform blocks in the program");
 }
 
 // Uniforms read only by the stand-ins for fixed-function stages follow the ones applications see
 void Linker::list_active() {
-    const uint32_t own = (vs.flags & kShFixedFunction ? 0u : 1u) | (fs.flags & kShFixedFunction ? 0u : 2u);
+    const uint32_t own = (vs.flags & kShFixedFunction ? 0u : 1u) | (fs.flags & kShFixedFunction ? 0u : 2u) | 4u;
     Vec<Uniform> all;
     Vec<uint32_t> at;
     if (!all.copy_from(p.uniforms) || !at.resize(all.size())) return error("out of memory");
@@ -422,137 +488,226 @@ void Linker::list_active() {
 }
 
 // Packs the components of all varyings with the same interpolation side by side; returns the slots after them
-uint32_t Linker::pack_varyings(uint32_t first) {
+uint32_t Linker::pack_varyings(uint32_t a, uint32_t b, uint32_t first) {
+    const Shader &pr = st(a), &co = st(b);
     constexpr uint16_t kClass = kSymInterp | kSymCentroid;
+    auto in = [&](uint32_t i) { return links[b][i].slot != kNone && co.syms[i].bi == Bi::kNone && co.syms[i].qual == in_qual(co); };
     Vec<uint16_t> classes;
-    for (uint32_t i = 0; i < fs.syms.size(); ++i) {
-        const uint16_t c = fs.syms[i].flags & kClass;
-        bool known = links[1][i].slot == kNone || fs.syms[i].bi != Bi::kNone || fs.syms[i].qual != Qual::kVarying;
+    for (uint32_t i = 0; i < co.syms.size(); ++i) {
+        const uint16_t c = co.syms[i].flags & kClass;
+        bool known = !in(i);
         for (uint16_t k : classes) known |= k == c;
         if (!known) classes.push(c);
     }
     for (uint16_t c : classes) {
         uint32_t comp = first * 4;
-        for (uint32_t i = 0; i < fs.syms.size(); ++i) {
-            const Symbol& f = fs.syms[i];
-            if (links[1][i].slot == kNone || f.bi != Bi::kNone || f.qual != Qual::kVarying || (f.flags & kClass) != c) continue;
-            SymLink& v = links[0][find_sym(vs, fs.names.str(f.name))];
-            v.slot = links[1][i].slot = comp, v.packed = links[1][i].packed = true;
-            comp += slots(fs, f.type) * f.type.rows;
+        for (uint32_t i = 0; i < co.syms.size(); ++i) {
+            if (!in(i) || (co.syms[i].flags & kClass) != c) continue;
+            SymLink& v = links[a][find_out(pr, co.names.str(co.syms[i].name))];
+            v.slot = links[b][i].slot = comp, v.packed = links[b][i].packed = true;
+            comp += comps(co, in_type(co.syms[i]));
         }
         first = (comp + 3) / 4;
     }
-    // Captured varyings the fragment shader does not read
+    // Captured varyings the next stage does not read
     uint32_t comp = first * 4;
-    for (uint32_t i = 0; i < vs.syms.size(); ++i) {
-        SymLink& v = links[0][i];
-        if (v.slot == kNone || v.packed || vs.syms[i].bi != Bi::kNone || vs.syms[i].qual != Qual::kVarying) continue;
+    for (uint32_t i = 0; i < pr.syms.size(); ++i) {
+        SymLink& v = links[a][i];
+        if (v.slot == kNone || v.packed || pr.syms[i].bi != Bi::kNone || pr.syms[i].qual != Qual::kVarying) continue;
         v.slot = comp, v.packed = true;
-        comp += slots(vs, vs.syms[i].type) * vs.syms[i].type.rows;
+        comp += comps(pr, pr.syms[i].type);
     }
     return (comp + 3) / 4;
 }
 
 void Linker::varyings() {
+    if (gs) connect(0, 2);
+    connect(last(), 1);
+    color_qualifiers();
+}
+
+// Assigns the slots the outputs of stage a and the inputs of stage b share
+void Linker::connect(uint32_t a, uint32_t b) {
+    const Shader &pr = st(a), &co = st(b);
+    const bool cap = a == last(); // transform feedback records this stage
     uint32_t next = 0;
-    clip_distances(next);
+    clip_distances(a, b, next);
     for (const CapSym& c : caps)
-        if (vs.syms[c.sym].bi == Bi::kClipVertex) links[0][c.sym].slot = next++;
+        if (cap && pr.syms[c.sym].bi == Bi::kClipVertex) links[a][c.sym].slot = next++;
+    for (uint32_t i = 0, v; b == 2 && i < co.prelude_syms; ++i) // gl_in[].gl_ClipVertex
+        if (co.syms[i].bi == Bi::kClipVertex && co.syms[i].qual == Qual::kGeomIn && (use[b][i].flags & kSymUsed) &&
+            (v = find_sym(pr, "gl_ClipVertex")) != kNone && (use[a][v].flags & kSymWritten))
+            links[a][v].slot = links[b][i].slot = next++;
     const uint32_t user = next;
-    for (uint32_t i = 0; i < fs.syms.size(); ++i) {
-        const Symbol& f = fs.syms[i];
-        if (f.qual != Qual::kVarying || f.bi != Bi::kNone || !(use[1][i].flags & kSymUsed)) continue;
-        const char* nm = fs.names.str(f.name);
-        const uint32_t v = find_sym(vs, nm);
-        if (v == kNone && (vs.flags & kShFixedFunction)) continue; // undefined with fixed-function vertex processing
-        if (v == kNone || vs.syms[v].qual != Qual::kVarying) {
-            error("fragment shader varying '", nm, "' is not declared in the vertex shader");
+    for (uint32_t i = 0; i < co.syms.size(); ++i) {
+        const Symbol& f = co.syms[i];
+        if (f.qual != in_qual(co) || f.bi != Bi::kNone || !(use[b][i].flags & kSymUsed)) continue;
+        const char* nm = co.names.str(f.name);
+        const uint32_t v = find_out(pr, nm);
+        if (v == kNone && (pr.flags & kShFixedFunction)) continue; // undefined with fixed-function vertex processing
+        auto complain = [&](const char* what) {
+            Str m;
+            m << what << kStageName[a] << " shader";
+            Str h;
+            h << kStageName[b] << " shader varying '";
+            error(h.c_str(), nm, m.c_str());
+        };
+        if (v == kNone) {
+            complain("' is not declared in the ");
             continue;
         }
-        if (vs.syms[v].type != f.type) continue; // reported by check_globals()
-        // GLSL 1.10 section 4.3.6: varyings the fragment shader reads must be written by the vertex shader
-        if (!(vs.syms[v].flags & kSymWritten)) error("fragment shader varying '", nm, "' is not written by the vertex shader");
-        const bool vs_inv = (vs.syms[v].flags & kSymInvariant) || (vs.flags & kShInvariantAll);
-        if (!vs.es && vs.version >= 120 && vs_inv != ((f.flags & kSymInvariant) != 0))
+        const Type t = in_type(f);
+        if (!same_struct_types(pr, pr.syms[v].type, co, t)) continue; // reported by match_stages()
+        // GLSL 1.10 section 4.3.6: varyings the next stage reads must be written
+        if (!(pr.syms[v].flags & kSymWritten)) complain("' is not written by the ");
+        const bool inv = (pr.syms[v].flags & kSymInvariant) || (pr.flags & kShInvariantAll);
+        if (b == 1 && !pr.es && pr.version >= 120 && !pr.v150() && inv != ((f.flags & kSymInvariant) != 0))
             error("varying '", nm, "' has mismatched invariant qualifiers");
-        if ((vs.syms[v].flags ^ f.flags) & kSymInterp) error("varying '", nm, "' has mismatched interpolation qualifiers");
-        const uint32_t n = slots(fs, f.type);
-        links[1][i].slot = links[0][v].slot = next;
-        links[1][i].size = links[0][v].size = f.type.arr() ? static_cast<uint32_t>(f.type.array) : 0;
-        next += n;
+        if ((pr.syms[v].flags ^ f.flags) & kSymInterp) error("varying '", nm, "' has mismatched interpolation qualifiers");
+        links[b][i].slot = links[a][v].slot = next;
+        links[b][i].size = links[a][v].size = t.arr() ? static_cast<uint32_t>(t.array) : 0;
+        next += slots(co, t);
     }
     for (const CapSym& c : caps) {
-        SymLink& v = links[0][c.sym];
-        Type t = vs.syms[c.sym].type;
-        if (vs.syms[c.sym].bi != Bi::kNone || v.slot != kNone) continue;
+        if (!cap) break;
+        SymLink& v = links[a][c.sym];
+        Type t = pr.syms[c.sym].type;
+        if (pr.syms[c.sym].bi != Bi::kNone || v.slot != kNone) continue;
         if (t.arr() && v.size) t.array = static_cast<int32_t>(v.size);
         v.slot = next;
-        next += slots(vs, t);
+        next += slots(pr, t);
     }
-    color_qualifiers();
     uint32_t tc = 0;
-    for (int s = 0; s < 2; ++s)
+    for (uint32_t s = 0; s < stages(); ++s)
         for (uint32_t i = 0; i < st(s).prelude_syms; ++i)
-            if (st(s).syms[i].bi == Bi::kTexCoord && links[s][i].size > tc) tc = links[s][i].size;
-    if (next + tc > vs.opt.max_varying_vec4s) next = pack_varyings(user);
-    p.varying_vec4s = next;
+            if ((s == a || s == b) && st(s).syms[i].bi == Bi::kTexCoord && links[s][i].size > tc) tc = links[s][i].size;
+    if (next + tc > vs.opt.max_varying_vec4s) next = pack_varyings(a, b, user);
+    if (next > p.varying_vec4s) p.varying_vec4s = next;
     if (next + tc > vs.opt.max_varying_vec4s) error("too many varyings");
 }
 
-// The fragment shader reads gl_ClipDistance from generic varyings, four elements each
-void Linker::clip_distances(uint32_t& next) {
-    const uint32_t v = find_sym(vs, "gl_ClipDistance"), f = find_sym(fs, "gl_ClipDistance");
-    auto size = [&](int s, uint32_t i) {
+// The next stage reads gl_ClipDistance from generic varyings, four elements each
+void Linker::clip_distances(uint32_t a, uint32_t b, uint32_t& next) {
+    const Shader &pr = st(a), &co = st(b);
+    auto find = [](const Shader& sh, Qual q) {
+        for (uint32_t i = 0; i < sh.prelude_syms; ++i)
+            if (sh.syms[i].bi == Bi::kClipDistance && sh.syms[i].qual == q) return i;
+        return kNone;
+    };
+    const uint32_t v = find(pr, Qual::kVarying), f = find(co, in_qual(co));
+    auto size = [&](uint32_t s, uint32_t i) {
         return links[s][i].size ? links[s][i].size : static_cast<uint32_t>(st(s).syms[i].type.array);
     };
-    if (v == kNone || !(use[0][v].flags & kSymWritten)) return;
-    p.flags |= kPrgClipDistance;
-    p.clip_distances = size(0, v);
-    if (f == kNone || !(use[1][f].flags & kSymUsed)) return;
-    const uint32_t n = size(1, f);
-    if (n > p.clip_distances) {
-        if (vs.syms[v].type.array > 0) error("gl_ClipDistance is larger in the fragment shader than in the vertex shader");
-        p.clip_distances = links[0][v].size = n;
+    if (v == kNone || !(use[a][v].flags & kSymWritten)) return;
+    uint32_t n = size(a, v);
+    if (f != kNone && (use[b][f].flags & kSymUsed)) {
+        const uint32_t m = size(b, f);
+        if (m > n) {
+            if (pr.syms[v].type.array > 0) error_pair("gl_ClipDistance is larger", "", " in the second of the ", a, b);
+            links[a][v].size = n = m;
+        }
+        links[a][v].slot = links[b][f].slot = next;
+        next += (n + 3) / 4;
     }
-    links[0][v].slot = links[1][f].slot = next;
-    next += (p.clip_distances + 3) / 4;
+    if (a != last()) return;
+    p.flags |= kPrgClipDistance;
+    p.clip_distances = n;
+}
+
+// Finds the output an API name selects, like Block[1].member, array[2] or array[2].field.element[3]
+bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
+    const Shader& sh = ls();
+    auto number = [](const char*& c, uint32_t& n) { // [n]
+        if (c[0] != '[' || c[1] < '0' || c[1] > '9') return false;
+        for (n = 0, ++c; *c >= '0' && *c <= '9' && n < 100000000u; ++c) n = n * 10 + static_cast<uint32_t>(*c - '0');
+        return *c == ']' ? ++c, true : false;
+    };
+    auto word = [](const char*& c, const char* w) {
+        size_t n = 0;
+        while (w[n] && c[n] == w[n]) ++n;
+        if (w[n] || (c[n] && c[n] != '[' && c[n] != '.')) return false;
+        return c += n, true;
+    };
+    for (uint32_t i = 0; i < sh.syms.size(); ++i) {
+        const Symbol& s = sh.syms[i];
+        if (s.qual == Qual::kGeomIn || !(s.flags & (kSymGlobal | kSymBuiltin))) continue;
+        const bool out = s.bi == Bi::kNone ? s.qual == Qual::kVarying
+                                           : s.bi == Bi::kPosition || s.bi == Bi::kPointSize || s.bi == Bi::kClipVertex ||
+                                             s.bi == Bi::kClipDistance || s.bi == Bi::kFrontColor || s.bi == Bi::kBackColor ||
+                                             s.bi == Bi::kFrontSecondaryColor || s.bi == Bi::kBackSecondaryColor ||
+                                             s.bi == Bi::kTexCoord || s.bi == Bi::kFogFragCoord || s.bi == Bi::kPrimitiveId ||
+                                             s.bi == Bi::kLayer;
+        if (!out) continue;
+        // Members of a block without an instance name are captured by their own name
+        const IoBlock* b = s.io_block != kNone ? &sh.io_blocks[s.io_block] : nullptr;
+        const char* c = nm;
+        Type t = s.type;
+        uint32_t slot = 0, comp = 0, n;
+        cs = {i, {}, 0, 0, kNone};
+        auto index = [&](uint32_t limit) {
+            if (!t.arr() || !number(c, n) || n >= limit) return false;
+            if (cs.elem == kNone && t == s.type) cs.elem = n;
+            t = t.elem(), slot += n * slots(sh, t), comp += n * comps(sh, t);
+            return true;
+        };
+        if (b && b->instance && b->array) {
+            if (!word(c, sh.names.str(b->name))) continue;
+            const char* m = c;
+            if (*c == '[' && !number(m, n)) return false;
+            if (*m != '.' || !word(++m, sh.names.str(s.io_name))) continue;
+            if (!index(t.length() > 0 ? static_cast<uint32_t>(t.length()) : 8u)) return false;
+            c = m;
+        } else if (!word(c, sh.names.str(b && !b->instance ? s.io_name : s.name))) {
+            continue;
+        }
+        while (*c) {
+            if (*c == '[') {
+                const uint32_t limit = t.length() > 0 ? static_cast<uint32_t>(t.length())
+                                       : s.bi == Bi::kTexCoord ? vs.opt.max_texture_coords : 8u;
+                if (!index(limit)) return false;
+                continue;
+            }
+            if (*c++ != '.' || t.arr() || t.base != Base::kStruct) return false;
+            const Struct& sd = sh.structs[t.strct];
+            uint32_t k = 0;
+            for (; k < sd.count && !word(c, sh.names.str(sh.members[sd.first + k].name)); ++k)
+                slot += slots(sh, sh.members[sd.first + k].type), comp += comps(sh, sh.members[sd.first + k].type);
+            if (k == sd.count) return false;
+            t = sh.members[sd.first + k].type;
+        }
+        cs.type = t, cs.slot = slot, cs.comp = comp;
+        whole = t.outer || t.base == Base::kStruct;
+        return true;
+    }
+    cs.sym = kNone;
+    return false;
 }
 
 // Captured varyings are outputs of the vertex shader whether the fragment shader reads them or not
 void Linker::capture_symbols(const Capture& c) {
+    const Shader& sh = ls();
     if (c.count && (vs.flags & kShFixedFunction)) return error("transform feedback varyings need a vertex shader");
     for (uint32_t k = 0; k < c.count; ++k) {
         const char* nm = c.names[k];
-        size_t len = 0, base;
-        while (nm[len]) ++len;
-        CapSym cs{kNone, 0, false};
-        cs.sub = subscript(nm, len, base, cs.elem);
-        if (cs.sub) len = base;
-        for (uint32_t i = 0; i < vs.syms.size() && cs.sym == kNone; ++i) {
-            const Symbol& s = vs.syms[i];
-            const bool out = s.bi == Bi::kNone ? s.qual == Qual::kVarying
-                                               : s.bi == Bi::kPosition || s.bi == Bi::kPointSize || s.bi == Bi::kClipVertex ||
-                                                 s.bi == Bi::kClipDistance || s.bi == Bi::kFrontColor || s.bi == Bi::kBackColor ||
-                                                 s.bi == Bi::kFrontSecondaryColor || s.bi == Bi::kBackSecondaryColor ||
-                                                 s.bi == Bi::kTexCoord || s.bi == Bi::kFogFragCoord;
-            if (out && (s.flags & (kSymGlobal | kSymBuiltin)) && str_eqn(nm, len, vs.names.str(s.name))) cs.sym = i;
-        }
-        if (cs.sym == kNone) {
-            error("transform feedback varying '", nm, "' is not an output of the vertex shader");
+        CapSym cs;
+        bool whole = false;
+        if (!capture_path(nm, cs, whole)) {
+            error("transform feedback varying '", nm, cs.sym == kNone ? "' is not an output of the last vertex processing stage"
+                                                                      : "' is not an element of an output array or structure");
             continue;
         }
-        const Type& t = vs.syms[cs.sym].type;
-        const uint32_t limit = t.array > 0 ? static_cast<uint32_t>(t.array)
-                               : vs.syms[cs.sym].bi == Bi::kTexCoord ? vs.opt.max_texture_coords : 8u;
-        if (cs.sub && (!t.arr() || cs.elem >= limit)) {
-            error("transform feedback varying '", nm, "' is not an element of an output array");
+        if (whole) {
+            error("transform feedback varying '", nm, "' is a structure or an array of blocks");
             continue;
         }
-        for (const CapSym& o : caps)
-            if (o.sym == cs.sym && (!o.sub || !cs.sub || o.elem == cs.elem)) error("transform feedback varying '", nm, "' is captured twice");
-        Use& u = use[0][cs.sym];
-        u.flags |= kSymUsed | (vs.syms[cs.sym].bi == Bi::kClipDistance ? kSymWritten : 0);
-        if (cs.sub && static_cast<int32_t>(cs.elem) > u.max_index) u.max_index = static_cast<int32_t>(cs.elem);
+        const uint32_t n = cs.type.array < 0 ? ~0u - cs.comp : comps(sh, cs.type); // an unsized array is captured to its end
+        for (const CapSym& o : caps) {
+            const uint32_t m = o.type.array < 0 ? ~0u - o.comp : comps(sh, o.type);
+            if (o.sym == cs.sym && o.comp < cs.comp + n && cs.comp < o.comp + m) error("transform feedback varying '", nm, "' is captured twice");
+        }
+        Use& u = use[last()][cs.sym];
+        u.flags |= kSymUsed | (sh.syms[cs.sym].bi == Bi::kClipDistance ? kSymWritten : 0);
+        if (cs.elem != kNone && static_cast<int32_t>(cs.elem) > u.max_index) u.max_index = static_cast<int32_t>(cs.elem);
         caps.push(cs);
     }
 }
@@ -564,22 +719,25 @@ void Linker::capture_decls(const Capture& c) {
     if (c.separate && c.count > kMaxCaptureBuffers) return error("too many transform feedback varyings");
     for (uint32_t k = 0; k < caps.size(); ++k) {
         const CapSym& cs = caps[k];
-        const Symbol& s = vs.syms[cs.sym];
-        const SymLink& l = links[0][cs.sym];
-        const Type e = s.type.elem();
-        const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances
-                              : !s.type.arr() ? 1u : l.size ? l.size : static_cast<uint32_t>(s.type.array);
-        const uint32_t n = cs.sub ? 1u : size, b = c.separate ? k : 0u, comps = n * e.cols * e.rows;
+        const Symbol& s = ls().syms[cs.sym];
+        const SymLink& l = links[last()][cs.sym];
+        const Type e = cs.type.elem();
+        const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances : l.size ? l.size : cs.type.count();
+        const uint32_t n = !cs.type.arr() ? 1u : cs.type == s.type ? size : cs.type.count();
+        const uint32_t b = c.separate ? k : 0u, comps = n * e.cols * e.rows;
         if (at[b] / 4u + comps > c.max_comps) return error("too many transform feedback components in '", c.names[k], "'");
         p.captured.push({add_str(c.names[k]), gl_type(e), n});
         uint8_t sidx = 0;
         const Sem sem = s.bi == Bi::kNone || s.bi == Bi::kClipVertex ? Sem::kGeneric
-                        : s.bi == Bi::kClipDistance ? Sem::kClipDist : out_sem(s.bi, sidx);
+                        : s.bi == Bi::kClipDistance ? Sem::kClipDist
+                        : s.bi == Bi::kLayer ? Sem::kLayer
+                        : s.bi == Bi::kPrimitiveId ? Sem::kPrimitiveId : out_sem(s.bi, sidx);
         const uint32_t base = sem == Sem::kGeneric ? l.slot : sidx;
-        for (uint32_t v = cs.elem * e.cols; v < (cs.elem + n) * e.cols; ++v)
+        for (uint32_t v = 0; v < n * e.cols; ++v)
             for (uint32_t r = 0; r < e.rows; ++r, at[b] += 4u) {
                 // Packed varyings and clip distances are laid out by component
-                const uint32_t comp = l.packed || sem == Sem::kClipDist ? (l.packed ? base : 0u) + v * e.rows + r : (base + v) * 4u + r;
+                const uint32_t comp = l.packed || sem == Sem::kClipDist ? (l.packed ? base : 0u) + cs.comp + v * e.rows + r
+                                                                        : (base + cs.slot + v) * 4u + r;
                 const uint8_t slot = static_cast<uint8_t>(comp / 4u), lane = static_cast<uint8_t>(comp & 3u);
                 CaptureDecl* last = p.capture_decls.empty() ? nullptr : &p.capture_decls[p.capture_decls.size() - 1u];
                 if (last && last->sem == sem && last->index == slot && last->buffer == b && last->first + last->count == lane) {
@@ -594,16 +752,17 @@ void Linker::capture_decls(const Capture& c) {
 
 // Both faces' colors must match the interpolation qualifier of the fragment shader's color
 void Linker::color_qualifiers() {
+    const Shader& pr = ls();
     constexpr const char* kIn[2] = {"gl_Color", "gl_SecondaryColor"};
     constexpr const char* kOut[2][2] = {{"gl_FrontColor", "gl_BackColor"}, {"gl_FrontSecondaryColor", "gl_BackSecondaryColor"}};
     for (int c = 0; c < 2; ++c) {
         const uint32_t f = find_sym(fs, kIn[c]);
         if (f == kNone || !(fs.syms[f].flags & kSymUsed)) continue;
         p.color_qualified[c] = fs.syms[f].flags & kSymInterp;
-        if (vs.flags & kShFixedFunction) continue;
+        if (pr.flags & kShFixedFunction) continue;
         for (const char* nm : kOut[c]) {
-            const uint32_t v = find_sym(vs, nm);
-            if (v != kNone && (vs.syms[v].flags & kSymWritten) && ((vs.syms[v].flags ^ fs.syms[f].flags) & kSymInterp))
+            const uint32_t v = find_sym(pr, nm);
+            if (v != kNone && (pr.syms[v].flags & kSymWritten) && ((pr.syms[v].flags ^ fs.syms[f].flags) & kSymInterp))
                 error("interpolation qualifiers of '", nm, "' and the fragment shader input differ");
         }
     }
@@ -643,7 +802,7 @@ void Linker::frag_outputs(const AttribBinding* binds, size_t nb) {
         }
 }
 
-void Linker::io_sizes(int s) {
+void Linker::io_sizes(uint32_t s) {
     const Shader& sh = st(s);
     for (uint32_t i = 0; i < sh.syms.size(); ++i) {
         const Symbol& sy = sh.syms[i];
@@ -662,7 +821,7 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
     Vec<Pending> autos;
     auto take = [&](uint32_t sym, uint32_t loc, uint32_t locs) {
         const char* nm = vs.names.str(vs.syms[sym].name);
-        if (loc >= kMaxAttribLocs || loc + locs > kMaxAttribLocs || loc + locs > vs.opt.max_vertex_attribs) {
+        if (loc >= kMaxAttribLocs || locs > kMaxAttribLocs - loc || loc + locs > vs.opt.max_vertex_attribs) {
             error("attribute '", nm, "' location out of range");
             return;
         }
@@ -670,20 +829,25 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
         used |= ((1u << locs) - 1) << loc;
         links[0][sym].slot = loc;
         Attribute a;
-        a.name = add_str(nm), a.type = gl_type(vs.syms[sym].type), a.location = static_cast<uint8_t>(loc);
+        a.name = add_str(nm), a.type = gl_type(vs.syms[sym].type.base_elem()), a.array = static_cast<uint8_t>(vs.syms[sym].type.count()), a.location = static_cast<uint8_t>(loc);
         a.locs = static_cast<uint8_t>(locs), a.builtin = vs.syms[sym].bi == Bi::kAttrib;
+        a.is_array = vs.syms[sym].type.arr();
         p.attribs.push(a);
     };
     for (uint32_t i = 0; i < vs.syms.size(); ++i) {
         const Symbol& s = vs.syms[i];
         if (!(use[0][i].flags & kSymUsed)) continue;
         if (s.bi == Bi::kAttrib) take(i, s.loc, 1);
+        if (s.bi != Bi::kVertexId && s.bi != Bi::kInstanceId) continue;
+        Attribute a; // active without a location (GL 3.2 section 2.11.3)
+        a.name = add_str(vs.names.str(s.name)), a.type = gl_type(s.type), a.locs = 0, a.builtin = true;
+        p.attribs.push(a);
     }
     // layout(location) takes precedence over glBindAttribLocation (ARB_explicit_attrib_location, section 2.11.3)
     for (uint32_t i = 0; i < vs.syms.size(); ++i) {
         const Symbol& s = vs.syms[i];
         if (s.qual == Qual::kAttribute && s.bi != Bi::kAttrib && s.loc != kNone && (use[0][i].flags & kSymUsed))
-            take(i, s.loc, s.type.cols);
+            take(i, s.loc, slots(vs, s.type));
     }
     for (uint32_t i = 0; i < vs.syms.size(); ++i) {
         const Symbol& s = vs.syms[i];
@@ -692,10 +856,11 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
         uint32_t loc = kNone;
         for (size_t b = 0; b < nb; ++b)
             if (binds[b].name && str_eq(binds[b].name, nm)) loc = binds[b].location;
-        if (loc != kNone) take(i, loc, s.type.cols);
-        else autos.push({i, s.type.cols});
+        if (loc != kNone) take(i, loc, slots(vs, s.type));
+        else autos.push({i, slots(vs, s.type)});
     }
     for (const Pending& a : autos) {
+        if (a.locs > kMaxAttribLocs) return error("too many vertex attributes");
         uint32_t loc = 0;
         const uint32_t bits = (1u << a.locs) - 1;
         while (loc + a.locs <= kMaxAttribLocs && (used & (bits << loc))) ++loc;
@@ -707,15 +872,16 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
     }
 }
 
-bool Linker::lower(int s, Module& m) {
+bool Linker::lower(uint32_t s, Module& m) {
     Vec<uint8_t> targets;
     for (const SamplerUnit& u : p.samplers) targets.push(static_cast<uint8_t>(u.target));
-    LowerIn in{&st(s), links[s].data(), p.uniform_vec4s[s], targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod[s]};
+    LowerIn in{&st(s), links[s].data(), p.uniform_vec4s[s], targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod[s],
+               !s && gs ? &p.gs.inputs : nullptr};
     if (!lower_shader(in, m)) return false;
     for (uint32_t i = 0; i < p.samplers.size(); ++i) p.samplers[i].scalar |= in.scalar_shadow >> i & 1u;
     optimize(m);
-    if (m.outputs.size() > kMaxIoSlots || m.inputs.size() > kMaxIoSlots) {
-        error(s ? "fragment" : "vertex", " shader exceeds the 32 input/output slot limit");
+    if (m.outputs.size() > kMaxIo || m.inputs.size() > kMaxIo) {
+        error(kStageName[s], " shader exceeds the limit of 48 input or output slots");
         return false;
     }
     const char* err = nullptr;
@@ -727,11 +893,11 @@ bool Linker::lower(int s, Module& m) {
 }
 
 bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* frag, size_t nf, const Capture& cap) {
-    if (!vs.ok || !fs.ok) {
+    if (!vs.ok || !fs.ok || (gs && !gs->ok)) {
         error("cannot link shaders that failed to compile");
         return false;
     }
-    if (vs.stage != Stage::kVertex || fs.stage != Stage::kFragment) {
+    if (vs.stage != Stage::kVertex || fs.stage != Stage::kFragment || (gs && gs->stage != Stage::kGeometry)) {
         error("link requires one vertex and one fragment shader");
         return false;
     }
@@ -739,32 +905,39 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
         error("cannot link GLSL ES and desktop GLSL shaders");
         return false;
     }
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < stages(); ++s) {
         if (st(s).main == kNone || st(s).fns[st(s).main].body == kNone) {
-            error(s ? "fragment" : "vertex", " shader has no main() function");
+            error(kStageName[s], " shader has no main() function");
             return false;
         }
         collect_uses(st(s), use[s], fused[s]);
         links[s].resize(st(s).syms.size());
     }
+    if (gs) {
+        if (vs.flags & kShFixedFunction) error("a geometry shader needs a vertex shader");
+        if (!gs->gs_has_in || !gs->gs_has_out || gs->gs_max_vertices == kNoSlot)
+            error("geometry shader declares no ", !gs->gs_has_in ? "input primitive" : !gs->gs_has_out ? "output primitive" : "max_vertices");
+    }
     capture_symbols(cap);
     if (!ok) return false;
     // gl_ClipVertex needs all clip planes
-    const uint32_t cv = find_sym(vs, "gl_ClipVertex");
-    if (cv != kNone && (use[0][cv].flags & kSymWritten)) {
+    const uint32_t cv = find_sym(ls(), "gl_ClipVertex");
+    if (cv != kNone && (use[last()][cv].flags & kSymWritten)) {
         p.flags |= kPrgClipVertex;
-        const uint32_t cd = find_sym(vs, "gl_ClipDistance");
-        if (cd != kNone && (use[0][cd].flags & kSymWritten)) {
+        const uint32_t cd = find_sym(ls(), "gl_ClipDistance");
+        if (cd != kNone && (use[last()][cd].flags & kSymWritten)) {
             error("gl_ClipVertex and gl_ClipDistance cannot both be written");
             return false;
         }
-        const uint32_t cp = find_sym(vs, "gl_ClipPlane");
-        if (cp != kNone) use[0][cp].flags |= kSymUsed | kSymDynIndex;
+        const uint32_t cp = find_sym(ls(), "gl_ClipPlane");
+        if (cp != kNone) use[last()][cp].flags |= kSymUsed | kSymDynIndex;
     }
-    const uint32_t ps = find_sym(vs, "gl_PointSize");
-    if (ps != kNone && (use[0][ps].flags & kSymWritten)) p.flags |= kPrgPointSize;
+    const uint32_t ps = find_sym(ls(), "gl_PointSize");
+    if (ps != kNone && (use[last()][ps].flags & kSymWritten)) p.flags |= kPrgPointSize;
     const uint32_t vid = find_sym(vs, "gl_VertexID");
     if (vid != kNone && (use[0][vid].flags & kSymUsed)) p.flags |= kPrgVertexId;
+    const uint32_t pid = find_sym(fs, "gl_PrimitiveID");
+    if (pid != kNone && (use[1][pid].flags & kSymUsed)) p.flags |= kPrgPrimitiveId;
     if (fs.flags & kShDiscard) p.flags |= kPrgDiscard;
     if (fs.flags & kShFragDepth) p.flags |= kPrgFragDepth;
     if (fs.flags & kShUpperLeft) p.flags |= kPrgUpperLeft;
@@ -775,16 +948,19 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     if (!ok) return false;
     layout_uniforms();
     list_active();
-    io_sizes(0), io_sizes(1);
+    for (uint32_t s = 0; s < stages(); ++s) io_sizes(s);
     varyings();
     capture_decls(cap);
     attributes(binds, nb);
     frag_outputs(frag, nf);
     if (!ok) return false;
-    if (!lower(0, p.vs) || !lower(1, p.fs)) {
+    if ((gs && !lower(2, p.gs)) || !lower(0, p.vs) || !lower(1, p.fs)) {
         ok = false;
         return false;
     }
+    uint32_t comps = 0;
+    for (const Io& o : p.gs.outputs) comps += static_cast<uint32_t>(__builtin_popcount(o.mask));
+    if (gs && comps * gs->gs_max_vertices > gs->opt.max_geometry_components) error("geometry shader exceeds gl_MaxGeometryTotalOutputComponents");
     for (const Io& o : p.fs.outputs)
         if (o.sem == Sem::kColor) p.color_outputs |= 1u << o.index;
     return ok && !p.strings.failed() && !p.uniforms.failed() && !p.attribs.failed() && !p.frag_outputs.failed() &&
@@ -794,25 +970,27 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
 } // namespace
 
 bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out,
-          const AttribBinding* frag, size_t nfrag, const Capture& capture) {
+          const AttribBinding* frag, size_t nfrag, const Capture& capture, const Shader* gs) {
     // Field-wise reset avoids a memset of a large temporary in freestanding builds
-    Module* mods[2] = {&out.vs, &out.fs};
+    Module* mods[] = {&out.vs, &out.fs, &out.gs};
     for (Module* m : mods) {
         m->stage = Stage::kVertex, m->early_depth = false, m->color0_all = false, m->temps = 0;
         m->inputs.reset(), m->outputs.reset(), m->cbufs.reset(), m->samplers.reset(), m->arrays.reset();
         m->imm.reset(), m->code.reset();
+        m->gs_in = m->gs_out = GsPrim::kPoints, m->gs_max_vertices = 0;
     }
     out.ok = false, out.active_uniforms = out.varying_vec4s = out.color_outputs = out.flags = 0;
     out.int_outputs = out.clip_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
     out.frag_outputs.reset(), out.captured.reset(), out.capture_decls.reset(), out.capture_separate = false;
     for (uint16_t& s : out.capture_stride) s = 0;
     out.strings.reset(), out.uniforms.reset(), out.blocks.reset(), out.samplers.reset(), out.attribs.reset();
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < kLinkStages; ++s) {
         out.uniform_vec4s[s] = 0, out.spare[s] = out.sampler_lod[s] = kNoSlot;
         out.defaults[s].reset();
     }
     out.log.reset();
-    Linker l(vs, fs, out);
+    out.has_gs = gs != nullptr;
+    Linker l(vs, fs, gs, out);
     out.ok = l.run(binds, nbinds, frag, nfrag, capture);
     if (out.strings.empty()) out.strings.push(0);
     log_str(out.log, "");
@@ -858,8 +1036,12 @@ bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& unif
 }
 
 int32_t find_attrib(const Program& p, const char* name, size_t len) {
+    size_t lb = len;
+    uint32_t idx = 0;
+    const bool sub = subscript(name, len, lb, idx);
     for (const Attribute& a : p.attribs)
-        if (str_eqn(name, len, p.str(a.name))) return a.location;
+        if (str_eqn(name, lb, p.str(a.name)) && (!sub || (a.is_array && idx < a.array)))
+            return static_cast<int32_t>(a.location + idx * (a.locs / a.array));
     return -1;
 }
 
