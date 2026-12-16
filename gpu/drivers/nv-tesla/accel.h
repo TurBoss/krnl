@@ -101,6 +101,11 @@ struct Prog {
     uint8_t unit_src[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint32_t lodq_cb = 0, lodq_units = 0;
     Prog* bcast[8] = {};   // gl_FragColor broadcast to n render targets (index n - 1, n >= 2), built on first use
+    // Compute shaders with images: compiled per bound image formats (variants of a shell without code); a
+    // variant whose compile failed stays as the key's software path
+    bool img_shell = false, img_failed = false;
+    G80ImgFmt img_key[32] = {}; // per IR image unit
+    gpu::Vec<Prog*> img_variants;
 };
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the
@@ -324,12 +329,13 @@ bool cp_dispatch(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& d
 void gpu_wait_idle(Device& d); // accel3d.cc
 // pipe.cc helpers for compute
 bool pipe_resident(Device& d, const Prog* p);
-void pipe_busy(Device& d, uint64_t vram, uint64_t bytes);
+void pipe_busy(Device& d, uint64_t vram, uint64_t bytes, bool write = false);
 void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes);
 void pipe_order(Device& d, Pb& pb);
 void pipe_after_cp(Device& d, Pb& pb);
 // Compute sampler units: TIC/TSC index of unit u in tic[u] for the bits of mask (kHwUnits entries)
 bool pipe_cp_textures(Device& d, const gpu::pipe::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written);
+const Prog* pipe_cp_variant(Device& d, Prog& base, const gpu::pipe::State& st);
 inline constexpr uint32_t kPipeAfterCpWords = 8;
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);

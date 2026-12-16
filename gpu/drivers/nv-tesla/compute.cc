@@ -144,8 +144,10 @@ uint32_t shared_reserve(Device& d, uint32_t group_bytes, uint32_t want) {
 bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     Device& d = dev(self);
     Accel& a = *d.accel;
-    const Prog* pr = reinterpret_cast<const Prog*>(st.cs);
-    if (!pr || pr->stage != gpu::shader::Stage::kCompute || !st.cs_ir) return nv::no(d, "compute shader");
+    Prog* base = reinterpret_cast<Prog*>(st.cs);
+    if (!base || base->stage != gpu::shader::Stage::kCompute || !st.cs_ir) return nv::no(d, "compute shader");
+    const Prog* pr = pipe_cp_variant(d, *base, st);
+    if (!pr) return false;
     const G80Program& p = pr->p;
     uint32_t g[3] = {dp.groups[0], dp.groups[1], dp.groups[2]};
     if (dp.indirect.size >= 12) {
@@ -159,7 +161,7 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     if (!pipe_resident(d, pr)) return nv::no(d, "program larger than its code window");
 
     // storage buffers g[b]: the c[0] bound checks keep accesses inside, LIMIT is a 256-byte multiple (Mesa)
-    uint32_t words[8 + kG80CsBufs] = {};
+    uint32_t words[(kG80ImgInfo + kG80MaxImages * kG80ImgInfoStride) / 4] = {};
     uint64_t gva[kG80CsBufs] = {};
     uint32_t glim[kG80CsBufs] = {};
     for (uint32_t b = 0; b < kG80CsBufs; ++b) {
@@ -175,6 +177,43 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         words[8 + b] = static_cast<uint32_t>(m.size / 4);
     }
     words[4] = g[0], words[5] = g[1], words[6] = g[2];
+
+    // images g[img_slot[k]]: pitch-linear levels as sw_compute init_image; unbound ones are all out of bounds
+    uint64_t iva[kG80MaxImages] = {}, ivram[kG80MaxImages] = {}, ibytes[kG80MaxImages] = {};
+    uint32_t ilim[kG80MaxImages] = {};
+    bool iwrite[kG80MaxImages] = {};
+    auto mip = [](uint32_t v, uint32_t l) { return v >> l ? v >> l : 1u; };
+    for (uint32_t u = 0, k = 0; u < 32; ++u) {
+        if (!(p.img_units >> u & 1)) continue;
+        uint32_t* info = words + (kG80ImgInfo + kG80ImgInfoStride * k) / 4;
+        const P::Image& im = st.img[u];
+        const P::Texture& t = im.tex;
+        iva[k] = a.cp_flush.va(), ilim[k] = kG80FlushBytes - 1;
+        for (const gpu::shader::Image& si : st.cs_ir->images) iwrite[k] |= si.unit == u && si.writes;
+        if (im.bound()) {
+            if (t.driver_layout || t.samples > 1) return nv::no(d, "storage image in a driver layout", u);
+            const bool is3d = t.target == abi::PipeTexTarget::k3D;
+            const uint32_t l = im.level, bpp = P::fmt_info(t.fmt).bytes, w = mip(t.width, l), h = mip(t.height, l);
+            const uint32_t layers = is3d ? mip(t.depth ? t.depth : 1, l) : P::view_layers(t);
+            if (l >= t.levels || !layers) return nv::no(d, "storage image level", u);
+            const uint64_t off = P::linear_offset(t, l, is3d ? 0 : t.first_layer);
+            uint64_t slice = P::level_bytes(t.fmt, t.width, t.height, l);
+            uint32_t pitch = w * bpp;
+            if (t.pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D && t.pitch >= pitch)
+                slice = uint64_t{t.pitch} * (h - 1) + pitch, pitch = t.pitch;
+            const uint64_t bytes = slice * layers;
+            if (!in_fb(d, t.mem.vram, t.mem.size) || off > t.mem.size || bytes > t.mem.size - off)
+                return nv::no(d, "storage image outside its memory", u);
+            const uint64_t va = va_of(d, t.mem.vram) + off, gbase = va & ~uint64_t{0xff}, span = va - gbase + bytes;
+            if (span > 0xffffff00u || pitch >= 1u << 24) return nv::no(d, "storage image too large", u);
+            ivram[k] = d.scanout_vram + t.mem.vram + off, ibytes[k] = bytes;
+            resolve(d, ivram[k], bytes);
+            iva[k] = gbase, ilim[k] = static_cast<uint32_t>(((span + 0xff) & ~uint64_t{0xff}) - 1);
+            info[0] = static_cast<uint32_t>(va - gbase), info[1] = pitch, info[2] = static_cast<uint32_t>(slice);
+            info[3] = w, info[4] = h, info[5] = layers;
+        }
+        ++k;
+    }
 
     // launch rectangle
     uint32_t nx = g[0], ny = g[1];
@@ -245,6 +284,8 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         }
         for (uint32_t b = 0; b < kG80CsBufs; ++b)
             if (p.gmem_mask >> b & 1) pb.mthd(kCp, cGlobal + b * 0x20, hi(gva[b]), lo(gva[b]), 0, glim[b], 1);
+        for (uint32_t k = 0; k < static_cast<uint32_t>(__builtin_popcount(p.img_units)); ++k)
+            pb.mthd(kCp, cGlobal + p.img_slot[k] * 0x20u, hi(iva[k]), lo(iva[k]), 0, ilim[k], 1);
         if (p.vram_shared) {
             const uint64_t v = a.cp_shared.va();
             pb.mthd(kCp, cGlobal + kG80SharedSlot * 0x20, hi(v), lo(v), 0, static_cast<uint32_t>(a.cp_shared.size - 1), 1);
@@ -297,6 +338,11 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         if ((p.gmem_mask >> b & 1) && st.sbuf[b].size) pipe_busy(d, d.scanout_vram + st.sbuf[b].vram, st.sbuf[b].size);
     for (uint32_t b = 1; b < kCbSlots; ++b)
         if (objs >> b & 1) pipe_busy(d, d.scanout_vram + st.cb[2][b - 1].mem.vram, st.cb[2][b - 1].mem.size);
+    for (uint32_t k = 0; k < kG80MaxImages; ++k) {
+        if (!ibytes[k]) continue;
+        pipe_busy(d, ivram[k], ibytes[k], iwrite[k]);
+        if (iwrite[k]) csurf_dirty(d, ivram[k], ibytes[k]); // sampled and render copies are stale
+    }
     return true;
 }
 
