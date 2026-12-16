@@ -587,11 +587,13 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const bool depth = fi.kind == P::kDepth;
     if (!tex_fmt(t.fmt).size) return no(d, "texture format", ev(t.fmt));
     if (tb.samp.compare != abi::kPipeNone && !depth) return no(d, "depth compare on a colour texture", ev(t.fmt));
-    if (t.samples > 1) { // a multisampled image as the rectangle of its samples (resolves, ms_blit)
+    if (t.samples > 1) { // the image of its samples: a rectangle (resolves, ms_blit) or fetched by sample (k2DMS)
+        using T = abi::PipeTexTarget;
         level = 0, levels = 1, copy = true;
-        return (t.driver_layout && t.target == abi::PipeTexTarget::kRect && ms_tex_ok(t.width, t.height, t.fmt, t.samples) &&
-                t.first_layer < t.depth && ms_size_of(t) <= t.mem.size && in_fb(d, t.mem.vram, t.mem.size) &&
-                !((d.scanout_vram + t.mem.vram) & 0xff)) ||
+        const uint32_t n = t.target == T::k2DMSArray ? P::view_layers(t) : 1;
+        return (t.driver_layout && (t.target == T::kRect || t.target == T::k2DMS || t.target == T::k2DMSArray) &&
+                ms_tex_ok(t.width, t.height, t.fmt, t.samples) && n && n <= 512 && t.first_layer + n <= t.depth &&
+                ms_size_of(t) <= t.mem.size && in_fb(d, t.mem.vram, t.mem.size) && !((d.scanout_vram + t.mem.vram) & 0xff)) ||
                no(d, "multisampled texture");
     }
     if (t.target == abi::PipeTexTarget::kBuffer) { // ONE_D_BUFFER TIC in place (Mesa nv50_create_texture_view)
@@ -1192,9 +1194,19 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
         if (!progs[s]) continue;
         const G80Program& p = progs[s]->p;
         if (p.cbuf_mask & 1) {
-            uint32_t aux[8];
+            // then the sample shape of multisampled units at 0x20 + 16 * u (g80_cg.h)
+            uint32_t aux[8 + 4 * kHwUnits] = {};
             nv::g80::aux_words(st.rs.flags, t.w, t.h, aux);
-            if (!cb_update(d, s, kCbDriver, aux, 8)) return false;
+            uint32_t words = 8;
+            for (uint32_t u = 0; u < kHwUnits; ++u) {
+                MsShape ms{0, 0, 0};
+                if (!(p.ms_units >> u & 1)) continue;
+                (void)ms_shape(st.tex[kPipeStage[s]][src_unit(*progs[s], u)].tex.samples, ms);
+                uint32_t* q = aux + 8 + 4 * u;
+                q[0] = ms.sx, q[1] = ms.sy, q[2] = (1u << ms.sx) - 1, q[3] = (1u << ms.sy) - 1;
+                words = 12 + 4 * u;
+            }
+            if (!cb_update(d, s, kCbDriver, aux, words)) return false;
         }
         if (progs[s]->lodq_cb && (p.cbuf_mask >> progs[s]->lodq_cb & 1)) {
             const uint32_t words = progs[s]->lodq_units * S::kLodqVec4sPerUnit * 4;
@@ -1288,17 +1300,19 @@ void make_tic_chain(const Device& d, const P::Texture& t, const TexMip& m, uint3
     // G80_TIC_2_TEXTURE_TYPE_ONE_D 0, TWO_D 0x4000, THREE_D 0x8000, CUBEMAP 0xc000, ONE_D_ARRAY 0x10000,
     // TWO_D_ARRAY 0x14000, TWO_D_NO_MIPMAP 0x1c000 (g80_texture.xml.h)
     using T = abi::PipeTexTarget;
+    // multisampled views as Mesa nv50_create_texture_view: TWO_D_NO_MIPMAP / TWO_D_ARRAY of the sample image
+    const bool msv = t.target == T::k2DMS || t.target == T::k2DMSArray;
     const uint32_t type = t.target == T::k1D ? 0u : t.target == T::k3D ? 0x8000u : t.target == T::kCube ? 0xc000u
-                        : t.target == T::k1DArray ? 0x10000u : t.target == T::k2DArray ? 0x14000u
-                        : t.target == T::kRect ? 0x1c000u : 0x4000u;
-    const uint32_t depth = t.target == T::kCube ? m.layers / 6 : tex_array(t) ? m.layers : m.d;
+                        : t.target == T::k1DArray ? 0x10000u : t.target == T::k2DArray || t.target == T::k2DMSArray ? 0x14000u
+                        : t.target == T::kRect || t.target == T::k2DMS ? 0x1c000u : 0x4000u;
+    const uint32_t depth = t.target == T::kCube ? m.layers / 6 : tex_array(t) || t.target == T::k2DMSArray ? m.layers : m.d;
     w[0] = nv::g80::tic_format(t);
     w[1] = lo(va);
     w[2] = 0x40001000u | type | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va) | nv::g80::tic2_srgb(t.fmt);
     w[3] = 0x00300000u;
     w[4] = 0x80000000u | m.w;
     w[5] = last << 28 | depth << 16 | m.h;
-    w[6] = 0x03000000u;
+    w[6] = msv && t.samples == 8 ? 0x88000000u : 0x03000000u; // sampling points (ms_x > 1)
     w[7] = d.chip->cls_3d > 0x5097 ? last << 4 : 0u;
 }
 
@@ -1319,6 +1333,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         if (!base) return no(d, "multisampled texture view");
         TexMip m;
         m.mem.vram = vram, m.va = base + vram, m.w = t.width << ms.sx, m.h = t.height << ms.sy, m.levels = 1;
+        m.layers = t.target == abi::PipeTexTarget::k2DMSArray ? P::view_layers(t) : 1;
         make_tic_chain(d, t, m, w);
     } else if (levels && tb.tex.driver_layout) {
         const P::Texture& t = tb.tex;
@@ -2433,7 +2448,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb |
-                 abi::kPipeFeatStreamOut | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry;
+                 abi::kPipeFeatStreamOut | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry | abi::kPipeFeatTexMs;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
