@@ -267,7 +267,8 @@ void scan_and_bind(abi::IoRing& ring, Report& report, const Report& acpi) {
             }
             const uint8_t cls = static_cast<uint8_t>(cls16);
             const uint8_t sub = static_cast<uint8_t>(sub16);
-            const DriverRule* rule = match_driver(vend, dev, cls, sub);
+            const bool off = usr::pci_field_is(line, llen, " enabled=", "0");
+            const DriverRule* rule = off ? nullptr : match_driver(vend, dev, cls, sub);
 #ifdef KRNL_X86_HWMON
             if (!k10_bdf[0] && amd_temp_node(vend, dev)) {
                 for (size_t k = 0; k < 7; ++k) k10_bdf[k] = line[k];
@@ -298,10 +299,15 @@ void scan_and_bind(abi::IoRing& ring, Report& report, const Report& acpi) {
             }
 
             report.append(line, 7);
-            report << ' ' << abi::pci_device_name(vend, dev, cls, sub) << " drv=" << (rule ? rule->driver : "none");
+            report << ' ' << abi::pci_device_name(vend, dev, cls, sub);
+            if (off) {
+                report << " enabled=0\n";
+                continue;
+            }
+            report << " drv=" << (rule ? rule->driver : "none");
             if (drv_pid > 0) report << " pid=" << static_cast<uint32_t>(drv_pid);
             report << " role=" << (rule ? rule->role : "other")
-                   << " state=" << (bound ? "bound" : (rule ? "avail" : "unmatched")) << '\n';
+                   << " state=" << (bound ? "bound" : rule ? "avail" : "unmatched") << '\n';
         }
     }
 

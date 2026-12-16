@@ -4636,10 +4636,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else {
             for (size_t i = 0; i < g_pci_devs.size(); ++i) {
                 const PciDevice& d = g_pci_devs[i];
-                if (!pci_responds(d)) continue;
                 const kern::pci::Bar& b0 = d.bars[0];
-                out.fmt("%02x:%02x.%u %04x:%04x cls=%02x:%02x bar0=0x",
-                        d.bus, d.slot, d.func, d.vendor, d.device, d.cls, d.sub);
+                const bool enabled = pci_responds(d);
+                out.fmt("%02x:%02x.%u %04x:%04x cls=%02x:%02x enabled=%u ",
+                        d.bus, d.slot, d.func, d.vendor, d.device, d.cls, d.sub, enabled ? 1u : 0u);
+                if (!enabled) {
+                    out.fmt("name=%s\n", abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
+                    continue;
+                }
+                out += "bar0=0x";
                 if (b0.addr > 0xFFFFFFFFULL) {
                     out.fmt("%08x", static_cast<uint32_t>(b0.addr >> 32));
                 }
