@@ -188,8 +188,9 @@ bool blit_2d_hook(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t pitc
 }
 
 // Reads of video memory cross the bus one by one, so the blitter copies the texels to system memory first.
-bool read_rect_hook(FbDev* self, uint32_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                    uint32_t* dst) {
+bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
+                    uint32_t h, uint32_t* dst) {
+    const uint32_t off = vram_off + level_off;
     Device& d = dev(self);
     constexpr uint32_t kMinTexels = 64;
     constexpr uint64_t kReadbackBytes = 1u << 20;

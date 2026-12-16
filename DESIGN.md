@@ -739,7 +739,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
 - **x86 implementation** (`hal/common/x86_cpu.h` pure and host-testable, `hal/common/x86_hwreg.h` HAL glue):
   - Topology is a port of Linux `topology_common.c`/`topology_ext.c`/`topology_amd.c`: CPUID 0x1F, 0x80000026, 0x0B, legacy leaf 1/4, AMD 0x80000008/0x8000001E and the Fam10h NodeId MSR (0xC001100C). Package = APIC id >> die-group shift, die = APIC id >> tile shift, core = package-relative APIC id >> SMT shift.
   - MSR allow-list: 0x17 platform id, 0xEE EXT_CONFIG, 0x19C IA32_THERM_STATUS, 0x1A2 MSR_TEMPERATURE_TARGET, 0x1B1 IA32_PACKAGE_THERM_STATUS. Everything else returns denied without executing `rdmsr`.
-  - `rdmsr` is #GP-safe by **exception fixup**: `hal_rdmsr_safe()` in `trap.S` and the trap handler resumes a kernel #GP at `hal_rdmsr_insn` at `hal_rdmsr_fault` (returns 1). CPUID.1:EDX.MSR gates the instruction. A boot self-test reads x2APIC MSR 0x802 in xAPIC mode and logs `[hal] rdmsr #GP fixup self-test OK`.
+  - `rdmsr` is #GP-safe by **exception fixup**: `hal_rdmsr_safe()` in `trap.S` and the trap handler resumes a kernel #GP at `hal_rdmsr_insn` at `hal_rdmsr_fault` (returns 1). CPUID.1:EDX.MSR gates the instruction. A boot self-test reads x2APIC MSR 0x802 in xAPIC mode, or the missing DFR (0x80E) in x2APIC mode, and logs `[hal] rdmsr #GP fixup self-test OK`.
   - SMN: AMD/Hygon root complexes (class 06:00 at bb:00.0) and node devices (00:18+n.3) are counted; one root per node is mapped like `amd_smn_init()`. The 0x60/0x64 index/data pair is serialized by a spinlock; an all-ones read is reported as a fault. Allowed SMN addresses: 0x59800 (Tctl) and the CCD banks 0x59800 + 0x154/0x300/0x308, 12 dwords each. Fam15h M60h/M70h: D0F0xB8/xBC offsets 0xD8200C64 and 0xD8200CA4 only.
 - **Kernel ABI** (`include/abi/hwreg.h`):
   - `kDevMap` op 8 `kDevMapCpuReg` (aux[0] CPU, aux[1] MSR, 64-bit result) and op 9 `kDevMapSideband` (aux[0] node, aux[1] address, aux[2] space, 32-bit result).
@@ -1050,3 +1050,18 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - **Shared interrupt lines**: a device that shares its line may open it again up to 32 times per tick once
   it was serviced. Otherwise the timer tick opens it after a grace period, so a busy neighbour cannot keep
   a line masked.
+
+## 35. CPU Count, x2APIC & SMT Placement
+
+- **No compile-time CPU limit**: `hal::kMaxCpus` is gone (HAL ABI 12). Ids are dense: 0 is the boot CPU, the others follow the firmware's order. Each HAL keeps one `Cpu` record per CPU (`hal::PerCpu`, `hal/common/percpu.h`) with the hardware id, stack and trap state. The boot CPU's record is static, the others come from `boot_alloc()` on the boot memory map. The kernel sizes `g_per_cpu`, the fault reports, the page allocator's magazines and all CPU sets from `BootInfo.cpu_count`.
+  - Tested in QEMU: 32 CPUs on x86; 128 on x86_64, riscv64 and aarch64 (GICv3).
+  - Limits that remain: xAPIC reaches APIC ids up to 254, GICv2 reaches 8 CPUs, `kMaxTasks` (32) bounds how many CPUs can be busy, and one global kernel lock serializes the kernel.
+- **CPU sources**: ACPI MADT entries of type 0 and 9 on x86, the device tree's `/cpus` and `cpu-map` on riscv64 and aarch64.
+- **Local APIC** (`hal/common/x86_lapic.h`): one driver for xAPIC (MMIO) and x2APIC (MSR 0x800 + reg/16, 64-bit ICR). x2APIC is used when CPUID.1:ECX[21] is set, unless the DMAR table opts out or the command line has `nox2apic`. ICR writes in x2APIC mode are not serializing, so `mfence; lfence` comes first. In xAPIC mode, CPUs with higher ids stay off and are counted in the `[acpi] madt` line as `unreachable_cpus=N`.
+- **GIC** (`hal/common/arm_gic.h`): GICv2, or GICv3 with one redistributor per CPU found by affinity. With several redistributor regions each one is searched.
+- **riscv64 load address**: the kernel is linked at 0x80400000. OpenSBI 1.7 at 0x80000000 takes 2480 KiB with 128 harts and overwrote a kernel at 0x80200000.
+- **CPU sets** (`kern/cpuset.h`): word arrays sized at boot for the online and idle CPUs and each task slot's affinity. `kSetAffinity` keeps its 32-bit form; with a buffer it takes the whole mask, and the query returns `kErrTooBig` in the short form when CPUs above 30 are in the set.
+- **TLB shootdown**: request and acknowledge counters per CPU. Only CPUs running the changed address space are interrupted. Others find out when they load it: `hal::TlbGenerations` compares the address space's generation with the one this CPU last flushed, per PCID or ASID. The sender never continues without every answer; it repeats the IPI and logs a CPU that stays silent.
+- **Idle CPUs** look for work without the kernel lock after each wakeup. Before, every timer tick made all idle CPUs take it, which stalled 64 CPUs.
+- **SMT**: `link_smt_siblings()` links the online threads of a core into a ring. A woken task goes to its last CPU if that whole core is idle, then to an idle core (same package first), then to its last CPU, then to any idle thread. When its slice expires on a core shared with a busy sibling, a task moves to an idle core. `smttest` checks this through `/proc/top`.
+- **Driver start**: devmgr spawns drivers with `kSpawnStopped`, binds the PCI function and continues them with `kSigCont`. Before, a driver on another CPU could look up its device ahead of the bind and exit.

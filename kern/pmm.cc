@@ -17,7 +17,7 @@ void Pmm::unlock() const {
 hal::CpuId Pmm::current_cpu_idx() const {
     if (!cpu_id_fn_) return 0u;
     const hal::CpuId id = cpu_id_fn_();
-    return (id < hal::kMaxCpus) ? id : 0u;
+    return (id < mag_count_) ? id : 0u;
 }
 
 bool Pmm::is_free(size_t idx) const {
@@ -34,13 +34,13 @@ void Pmm::set_used(size_t idx) {
 
 size_t Pmm::cached_pages() const {
     size_t total = 0;
-    for (size_t c = 0; c < hal::kMaxCpus; ++c) {
+    for (size_t c = 0; c < mag_count_; ++c) {
         total += __atomic_load_n(&mags_[c].count, __ATOMIC_RELAXED);
     }
     return total;
 }
 
-void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base) {
+void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base, uint32_t cpus) {
     base_addr_ = 0;
     managed_pages_ = 0;
     free_pages_ = 0;
@@ -49,10 +49,8 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     bitmap_ = nullptr;
     refcnt_ = nullptr;
     lock_.reset();
-    for (size_t c = 0; c < hal::kMaxCpus; ++c) {
-        mags_[c].lock.reset();
-        mags_[c].count = 0;
-    }
+    mags_ = nullptr;
+    mag_count_ = 0;
 
     // Pass 1: discover usable physical address span.
     bool found = false;
@@ -76,7 +74,8 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     const size_t bitmap_words = (cap_pages + 31) / 32;
     const size_t bitmap_bytes = bitmap_words * sizeof(uint32_t);
     const size_t refcnt_bytes = cap_pages * sizeof(uint32_t);
-    const size_t meta_bytes = (bitmap_bytes + refcnt_bytes + kPageSize - 1) & ~(kPageSize - 1);
+    const size_t mags_off = (bitmap_bytes + refcnt_bytes + alignof(PerCpuMag) - 1) & ~(alignof(PerCpuMag) - 1);
+    const size_t meta_bytes = (mags_off + cpus * sizeof(PerCpuMag) + kPageSize - 1) & ~(kPageSize - 1);
 
     // Pass 2: carve metadata storage from the first usable region that fits.
     hal::PhysAddr meta_pa = 0;
@@ -98,6 +97,12 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     refcnt_ = reinterpret_cast<uint32_t*>(meta_va + bitmap_bytes);
     for (size_t i = 0; i < bitmap_words; ++i) bitmap_[i] = 0;
     for (size_t i = 0; i < cap_pages; ++i) refcnt_[i] = 0;
+    mags_ = reinterpret_cast<PerCpuMag*>(meta_va + mags_off);
+    for (uint32_t c = 0; c < cpus; ++c) {
+        mags_[c].lock.reset();
+        mags_[c].count = 0;
+    }
+    mag_count_ = cpus;
 
     // Pass 3: populate free bitmap, excluding the metadata pages themselves.
     const hal::PhysAddr meta_end = meta_pa + meta_bytes;
@@ -161,7 +166,7 @@ void Pmm::free_batch_locked(const hal::PhysAddr* pages, size_t count) {
 
 void Pmm::drain_per_cpu_caches() {
     hal::PhysAddr tmp[kPerCpuMagCap];
-    for (size_t c = 0; c < hal::kMaxCpus; ++c) {
+    for (size_t c = 0; c < mag_count_; ++c) {
         size_t n = 0;
         mags_[c].lock.lock();
         n = mags_[c].count;

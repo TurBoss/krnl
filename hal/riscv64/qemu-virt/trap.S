@@ -16,7 +16,7 @@
  *   272:     stval
  */
 hal_trap_entry:
-    /* Swap sp with sscratch. In U-mode, sscratch = _trap_stack_top (non-zero).
+    /* Swap sp with sscratch. In U-mode, sscratch = trap stack top (non-zero).
        In S-mode, sscratch = 0. */
     csrrw sp, sscratch, sp
     bnez sp, .Lfrom_user
@@ -33,11 +33,12 @@ hal_trap_entry:
     j .Lsave_rest
 
 .Lfrom_user:
-    /* sp = _trap_stack_top, sscratch = user sp */
+    /* sp = trap stack top, sscratch = user sp; the word at the top is this hart's record */
     addi sp, sp, -288
     sd x1,   0(sp)
     sd x3,  16(sp)
     sd x4,  24(sp)
+    ld x4, 288(sp)
     sd x5,  32(sp)
     csrrw x5, sscratch, zero /* x5 = user sp, sscratch = 0 while in S-mode */
     sd x5,   8(sp)

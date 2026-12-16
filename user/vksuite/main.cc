@@ -637,7 +637,10 @@ void test_draw() {
     uint64_t samples = 0;
     check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 1, sizeof(samples), &samples, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
              "occlusion result");
-    check(C.features.occlusionQueryPrecise ? samples == W / 2 * H : samples > 0, "occlusion samples of the left half");
+    char msg[96];
+    snprintf(msg, sizeof(msg), "occlusion samples of the left half: %llu expected %u", static_cast<unsigned long long>(samples),
+             W / 2 * H);
+    check(C.features.occlusionQueryPrecise ? samples == W / 2 * H : samples > 0, msg);
     vkDestroyQueryPool(C.dev, qp, nullptr);
     vkDestroyPipeline(C.dev, p, nullptr);
     vkDestroyFramebuffer(C.dev, fb, nullptr);
@@ -671,7 +674,13 @@ void test_depth_stencil() {
     quad(v + 12, 0, -1, 1, 1, 0, 0, 1);     // right blue
     quad(v + 18, -1, -1, 1, 0, 0, 0, 0);    // top half (stencil marker)
     quad(v + 24, -1, -1, 1, 1, 1, 1, 0);    // full yellow
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION, qci.queryCount = 2;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    check_vk(vkCreateQueryPool(C.dev, &qci, nullptr, &qp), "occlusion query pool");
+    const VkQueryControlFlags qf = C.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
     begin();
+    vkCmdResetQueryPool(C.cmd, qp, 0, 2);
     const VkClearValue cc[2] = {clear_color(0, 0, 0, 1), clear_ds(1.0f, 0)};
     begin_pass(rp, fb, cc, 2);
     bind_vb();
@@ -679,9 +688,13 @@ void test_depth_stencil() {
     push(0, 0, 0.5f, kWhite);
     vkCmdDraw(C.cmd, 6, 1, 0, 0);
     push(0, 0, 0.7f, kWhite); // behind: rejected
+    vkCmdBeginQuery(C.cmd, qp, 0, qf);
     vkCmdDraw(C.cmd, 6, 1, 6, 0);
+    vkCmdEndQuery(C.cmd, qp, 0);
     push(0, 0, 0.2f, kWhite); // in front: drawn
+    vkCmdBeginQuery(C.cmd, qp, 1, qf);
     vkCmdDraw(C.cmd, 6, 1, 12, 0);
+    vkCmdEndQuery(C.cmd, qp, 1);
     if (stencil) {
         vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ps_write);
         vkCmdSetStencilReference(C.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
@@ -705,6 +718,16 @@ void test_depth_stencil() {
     }
     expect_px(px, W, 4, 28, {0, 255, 0, 255});
     expect_px(px, W, 28, 28, {0, 0, 255, 255});
+    uint64_t samples[2] = {~0ull, 0};
+    check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 2, sizeof(samples), samples, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+             "occlusion result");
+    char msg[96];
+    snprintf(msg, sizeof(msg), "occlusion samples of the depth-rejected half: %llu", static_cast<unsigned long long>(samples[0]));
+    check(samples[0] == 0, msg);
+    snprintf(msg, sizeof(msg), "occlusion samples of the right half in front: %llu expected %u",
+             static_cast<unsigned long long>(samples[1]), W / 2 * H);
+    check(C.features.occlusionQueryPrecise ? samples[1] == W / 2 * H : samples[1] > 0, msg);
+    vkDestroyQueryPool(C.dev, qp, nullptr);
     vkDestroyPipeline(C.dev, pz, nullptr);
     vkDestroyPipeline(C.dev, ps_write, nullptr);
     vkDestroyPipeline(C.dev, ps_test, nullptr);

@@ -1006,7 +1006,12 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (!need(8)) return abi::kErrInval;
         pipe::Clear c;
         c.mask = arg(1);
-        for (uint32_t i = 0; i < 4; ++i) c.color[i] = finite(argf(2 + i)) ? argf(2 + i) : 0.0f, c.color_bits[i] = arg(2 + i);
+        // non-finite words stay out of float registers: x87 loads quiet signalling NaN patterns of integer clears
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t u = arg(2 + i);
+            c.color_bits[i] = u;
+            c.color[i] = (u & 0x7f800000u) != 0x7f800000u ? f32(u) : 0.0f;
+        }
         c.depth = clampf(argf(6), 0.0f, 1.0f), c.stencil = static_cast<uint8_t>(arg(7));
         if (const int32_t r = resolve(dev, pc, pid, false)) return r;
         const SwMem sm(dev);

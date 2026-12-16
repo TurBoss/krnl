@@ -127,7 +127,8 @@ of memory surfaces at the first touch (the task is killed), not as
 
 ## Physical memory (`kern::Pmm`)
 
-- Order-0: per-CPU magazines (32 pages) in front of a bitmap. Refills scan
+- Order-0: one magazine (32 pages) per CPU in front of a bitmap. The magazines
+  are sized at boot and stored behind the reference counts. Refills scan
   from `next_hint_` (lowered on free). The cost is O(1) amortized, and O(N/32)
   only when memory is nearly exhausted. `free_pages()` is exact, including
   magazine contents.

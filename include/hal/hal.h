@@ -17,10 +17,9 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 11;
+inline constexpr uint32_t kAbiVersion = 12;
 inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 48;
-inline constexpr size_t kMaxCpus = 8;
 inline constexpr AspaceId kInvalidAspace = 0;
 
 enum MemRegionKind : uint32_t {
@@ -99,7 +98,7 @@ struct BootInfo {
     uint32_t mem_region_count;
     const BootModule* modules;
     uint32_t module_count;
-    uint32_t cpu_count;
+    uint32_t cpu_count;        // CPU ids are 0..cpu_count - 1
     uint32_t console_kind;     // abi::ConsoleDevKind
     uint32_t console_io_port;
     uint32_t console_irq;

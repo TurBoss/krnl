@@ -54,7 +54,7 @@ enum class OpCode : uint8_t {
     kIrqWait   = 22, // blocks until claimed hardware IRQ (handle = irq) fires -> pending count
     kStat      = 23, // queries metadata via prefix-mounted server (addr=path, len=path_len, aux[0]=StatInfo*) -> 0
     kMkdir     = 24, // creates directory via prefix-mounted server (addr=path, len=path_len) -> 0
-    kKill      = 25, // capability-gated (kCapSpawn): terminates task (handle = task_id) and cleans up its services -> 0
+    kKill      = 25, // kCapSuper, or kCapSpawn for own children: terminates task (handle = task_id), cleans up its services -> 0
     kSleep     = 26, // blocks task for op_flags milliseconds (woken by timer tick) -> 0
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
     kShmUnmap  = 28, // handle = shm_id: drops the caller's mapping and creator/pin reference, frees at refcount 0 -> 0
@@ -76,7 +76,9 @@ enum class OpCode : uint8_t {
     kSigReturn   = 44, // restores interrupted user context after a user-space signal handler
     kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr) with SHM passing
     kSetPrio     = 46, // gets/sets task nice value [-20..19] (handle=tid or 0=self, op_flags=nice or 0x7FFFFFFF=query)
-    kSetAffinity = 47, // gets/sets task CPU affinity bitmask (handle=tid or 0=self, op_flags=mask or 0=query)
+    kSetAffinity = 47, // gets/sets task CPU affinity (handle=tid or 0=self). addr = 0: op_flags = mask of CPUs 0..31, 0 = query
+                       // (kErrTooBig when it has CPUs above 30). Else addr/len = uint32_t[] mask, op_flags = kAffinityGet/Set;
+                       // get returns the full mask size in bytes
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
     kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open) -> newfd
     kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
@@ -148,6 +150,9 @@ enum CapBits : uint32_t {
     kCapHwmon   = 1u << 7, // Read-only hardware monitoring: allow-listed CPU/sideband registers, host bridge config
 };
 
+inline constexpr uint32_t kAffinityGet = 0u; // kSetAffinity op_flags with a mask buffer
+inline constexpr uint32_t kAffinitySet = 1u;
+
 inline constexpr uint32_t kSpawnNoCaps = 1u << 8; // op_flags bit: attenuate child caps to 0
 inline constexpr uint32_t kSpawnElfBuf = 1u << 9; // op_flags bit: addr/len is raw ELF binary in user memory
 inline constexpr uint32_t kSpawnCore1  = 1u << 10;// op_flags bit: schedule dynamically on Core 1 (SMP)
@@ -161,6 +166,7 @@ inline constexpr uint32_t kSpawnServer = 1u << 11;// op_flags bit: grant kCapSer
 // the spawn fails with kErrTooBig. Children read the exact NUL-separated block
 // back from /proc/argv; /proc/args keeps the legacy space-joined text form.
 inline constexpr uint32_t kSpawnArgv = 1u << 12;
+inline constexpr uint32_t kSpawnStopped = 1u << 13; // op_flags bit: the child first runs after kSignal with kSigCont
 // kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
 // fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
 inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;

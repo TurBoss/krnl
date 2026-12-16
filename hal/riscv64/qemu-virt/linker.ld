@@ -7,8 +7,9 @@ ENTRY(_start)
 
 SECTIONS
 {
-    /* Supervisor kernel + HAL + embedded boot modules from 0x80200000; RAM above _kernel_end is usable */
-    . = 0x80200000;
+    /* Supervisor kernel + HAL + embedded boot modules from 0x80400000; RAM above _kernel_end is usable. OpenSBI
+       sits at 0x80000000 and grows with the hart count: 2480 KiB for 128 harts */
+    . = 0x80400000;
     _kernel_start = .;
 
     .text : ALIGN(4096) {
@@ -35,21 +36,6 @@ SECTIONS
     _stack_bottom = .;
     . += 32768; /* 32 KiB kernel boot stack */
     _stack_top = .;
-
-    . = ALIGN(16);
-    _trap_stack_bottom = .;
-    . += 16384; /* 16 KiB kernel trap stack */
-    _trap_stack_top = .;
-
-    . = ALIGN(16);
-    _secondary_stack_bottom = .;
-    . += 16384; /* 16 KiB secondary hart stack */
-    _secondary_stack_top = .;
-
-    . = ALIGN(16);
-    _secondary_trap_stack_bottom = .;
-    . += 16384; /* 16 KiB secondary hart U-mode trap stack */
-    _secondary_trap_stack_top = .;
 
     . = ALIGN(4096);
     _kernel_end = .;

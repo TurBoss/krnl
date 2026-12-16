@@ -37,15 +37,12 @@ _start:
 /*
  * Entry for secondary hart from OpenSBI HSM (hart_start):
  *   a0 = hart ID
- *   a1 = opaque (entry function pointer)
+ *   a1 = opaque (this hart's record, its first word is the stack top)
  */
 hal_secondary_start:
     csrw sie, zero
-    andi t0, a0, 7
-    addi t0, t0, 1
-    slli t0, t0, 14
-    la   sp, g_cpu_stacks
-    add  sp, sp, t0
+    ld   sp, 0(a1)
+    mv   a0, a1
     call hal_secondary_main
 4:
     wfi

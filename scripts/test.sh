@@ -446,6 +446,50 @@ do
 done
 echo "PASS (smp4)"
 
+# CPU data is sized at boot. Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
+ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
+while read -r arch cpus cores limit args; do
+    echo "=== Testing ${cpus} CPUs (${arch}) ==="
+    rm -f build/test-disk.img
+    make -s ARCH="$arch" DISK_IMG=build/test-disk.img build/test-disk.img
+    blk="virtio-blk-device" net="virtio-net-device" boot=()
+    case $arch in
+    x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
+    x86_64)
+        blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
+        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -drive format=raw,file=fat:rw:build/x86_64-efi/esp) ;;
+    *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
+    esac
+    qemu=qemu-system-$arch
+    [[ $arch == x86 ]] && qemu=qemu-system-i386
+    # shellcheck disable=SC2086
+    many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
+        -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
+        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" < /dev/null 2>&1 || true)"
+    pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
+          '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
+    if [[ $cores != 0 ]]; then
+        pats+=("\[smp\] smt: cores=${cores} threads=${cpus}" '\[sh\] smt_place OK')
+    fi
+    if [[ $args == *"-cpu max"* && $arch == x86_64 ]]; then
+        pats+=("\[acpi\] madt cpus=${cpus} .*x2apic=on")
+    fi
+    for pat in "${pats[@]}"; do
+        if ! grep -Eq "${pat}" <<<"${many_out}"; then
+            echo "FAIL (${arch} ${cpus} CPUs): missing expected pattern: ${pat}"
+            echo "${many_out}"
+            exit 1
+        fi
+    done
+    echo "PASS (${arch} ${cpus} CPUs)"
+done <<'ROWS'
+x86 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 512M
+x86_64 32 0 90 -machine pc -smp 32 -m 512M
+x86_64 128 64 120 -machine pc -cpu max -smp 128,sockets=2,cores=32,threads=2 -m 1G
+riscv64 128 0 90 -machine virt -smp 128 -m 1500M -bios default -global virtio-mmio.force-legacy=false
+aarch64 32 0 120 -machine virt,gic-version=3 -cpu cortex-a57 -smp 32 -m 1500M -global virtio-mmio.force-legacy=false
+ROWS
+
 echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img

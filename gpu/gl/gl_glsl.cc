@@ -8,6 +8,7 @@
 #include "core/mem.h"
 #include "core/shader/fmath.h"
 #include "core/shader/glsl.h"
+#include "core/shader/interp.h"
 #include "core/vec.h"
 
 namespace glint {
@@ -61,6 +62,7 @@ struct ProgObj {
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
     const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at constant slot arb_base[stage]
     uint32_t arb_base[2] = {};
+    gpu::shader::interp::Program* vs_cpu = nullptr; // vertex stage on the CPU (raster position)
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -94,7 +96,7 @@ struct FfUnitKey {
     uint32_t shadow; // depth texture with GL_COMPARE_R_TO_TEXTURE: samples by comparison (ARB_shadow)
 };
 // Vertex outputs of a fixed-function vertex stage feeding a fragment program: texture coordinate sets (bits
-// 0-7), the secondary colour and the fog coordinate as a positive eye distance
+// 0-7), the secondary colour and the fog coordinate (the positive eye distance or GL_FOG_COORD)
 constexpr uint32_t kFfIoSecondary = 1u << 8, kFfIoFog = 1u << 9;
 // Fixed-function program key: state bits, texgen mode codes of units 0 and 1 (3 bits per coordinate)
 struct FfKey {
@@ -322,6 +324,8 @@ void release_link(ProgObj& p) {
     p.vs_id = p.fs_id = 0;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
+    gpu::shader::interp::destroy(p.vs_cpu);
+    p.vs_cpu = nullptr;
     gem_close(p.cb_h);
     p.cb_h = p.cb_h_bytes = 0;
     if (S()->cb_owner == &p) S()->cb_owner = nullptr;
@@ -1688,6 +1692,65 @@ ProgObj* active_prog() {
     return nullptr;
 }
 
+} // namespace
+
+bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
+    namespace ip = gpu::shader::interp;
+    using gpu::shader::Io;
+    using gpu::shader::Sem;
+    GlslState* st = S();
+    if (!st) return false;
+    out.programmable = glsl_active() || arb_stage(0);
+    ProgObj* p = glsl_active() ? st->cur : arb_active() ? arb_resolve_program() : ff_resolve_program();
+    if (!p || !p->exec || p->prg.vs.code.empty()) return false;
+    if (!p->vs_cpu && !(p->vs_cpu = ip::create(p->prg.vs))) return false;
+    ip::Machine m;
+    if (!m.bind(p->vs_cpu)) return false;
+    update_builtins(*p);
+    m.set_cbuf(0, reinterpret_cast<const uint8_t*>(p->cb.data()), p->cb.size() * 4u);
+    const ip::Info& info = ip::info(p->vs_cpu);
+    for (uint32_t i = 0; i < info.inputs; ++i) {
+        const Io& io = ip::input(p->vs_cpu, i);
+        float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (io.sem == Sem::kGeneric && io.index == 0) {
+            cpy4(v, pos);
+        } else if (io.sem == Sem::kGeneric) {
+            bool builtin = false;
+            for (const sl::Attribute& a : p->prg.attribs)
+                if (io.index >= a.location && io.index < a.location + a.locs) builtin = a.builtin;
+            Src s;
+            attr_source(io.index, builtin, s, v, false);
+        }
+        ip::Reg* r = m.in(i);
+        for (uint32_t c = 0; c < 4; ++c) r->v[c][0] = fbits(v[c]);
+    }
+    if ((m.run(1u, false) & 1u) == 0u) {
+        out.user_clipped = true;
+        return true;
+    }
+    const GlContext& g = ctx();
+    for (uint32_t o = 0; o < info.outputs; ++o) {
+        const Io& io = ip::output(p->vs_cpu, o);
+        float v[4];
+        for (uint32_t c = 0; c < 4; ++c) v[c] = __builtin_bit_cast(float, m.out(o)->v[c][0]);
+        if (io.sem == Sem::kPosition) {
+            cpy4(out.clip, v);
+        } else if (io.sem == Sem::kColor && io.index < 2) {
+            cpy4(out.color[io.index], v), out.color_written[io.index] = true;
+        } else if (io.sem == Sem::kTexCoord && io.index < kMaxTexCoords) {
+            cpy4(out.tex[io.index], v), out.tex_written |= 1u << io.index;
+        } else if (io.sem == Sem::kFog) {
+            out.fog = v[0], out.fog_written = true;
+        } else if (io.sem == Sem::kClipDist) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if ((g.clip_plane_mask >> (io.index * 4u + c) & 1u) && v[c] < 0.0f) out.user_clipped = true;
+        }
+    }
+    return true;
+}
+
+namespace {
+
 // Edge flags matter for outlines of independent triangles, quads and polygons (GL 2.1 section 3.5.4)
 bool edge_flags_used(GLenum mode) {
     const GlContext& g = ctx();
@@ -2237,7 +2300,8 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
         if (k.unit[u].mode)
             for (uint32_t c = 0; c < 4u; ++c) k.gen |= ff_gen_code(g.tex_units[u], c) << (u * 12u + c * 3u);
     k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
-              uint64_t{sum} << 31 | lmodel << 32 | uint64_t{S()->points && point_attenuated(g)} << 44;
+              uint64_t{sum} << 31 | lmodel << 32 | uint64_t{S()->points && point_attenuated(g)} << 44 |
+              uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46;
     return k;
 }
 
@@ -2347,6 +2411,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const bool csum = ((key >> 24) & 1u) != 0u;
     const uint32_t clip = (key >> 25) & 0x3Fu;
     const bool sum = ((key >> 31) & 1u) != 0u;
+    const bool fog_coord = ((key >> 46) & 1u) != 0u; // GL_FOG_COORD_SRC is GL_FOG_COORD
     const bool two_side = ((key >> 32) & 1u) != 0u, local = ((key >> 33) & 1u) != 0u, sep = ((key >> 34) & 1u) != 0u;
     const uint32_t cm_bits = static_cast<uint32_t>(key >> 35) & 0xfu, cm_faces = static_cast<uint32_t>(key >> 39) & 3u;
     const uint32_t pix = static_cast<uint32_t>(key >> 48) & 3u;
@@ -2419,8 +2484,9 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
             sb_add(vs, "] * gl_MultiTexCoord"); sb_add(vs, unit); sb_add(vs, ";\n");
         }
         // Signed eye z, abs() per fragment: a primitive crossing the eye plane must not interpolate |z| (GL 2.1 3.10)
-        if (fk.io & kFfIoFog) sb_add(vs, "  gl_FogFragCoord = abs(ep.z);\n");
-        else if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ep.z;\n");
+        if ((fk.io & kFfIoFog) || fm != 0u)
+            sb_add(vs, fog_coord ? "  gl_FogFragCoord = gl_FogCoord;\n"
+                       : fk.io & kFfIoFog ? "  gl_FogFragCoord = abs(ep.z);\n" : "  gl_FogFragCoord = ep.z;\n");
         if (clip != 0u) sb_add(vs, "  gl_ClipVertex = ep;\n");
         if (!lit) {
             sb_add(vs, "  gl_FrontColor = gl_Color;\n");

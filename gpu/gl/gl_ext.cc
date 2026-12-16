@@ -64,6 +64,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_blend_subtract", kGlsl},
     {"GL_EXT_draw_buffers2", kIndepBlend},
     {"GL_EXT_draw_instanced", kInstancing},
+    {"GL_EXT_fog_coord", kGlsl},
     {"GL_EXT_framebuffer_blit", kGlsl},
     {"GL_EXT_packed_depth_stencil", kGlsl},
     {"GL_EXT_provoking_vertex", kGlsl},

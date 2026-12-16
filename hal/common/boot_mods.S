@@ -156,6 +156,13 @@ g_mod_cxxtest_start:
 g_mod_cxxtest_end:
 
 .balign 16
+.global g_mod_smttest_start
+.global g_mod_smttest_end
+g_mod_smttest_start:
+    .incbin "smttest.elf"
+g_mod_smttest_end:
+
+.balign 16
 .global g_mod_ext2_srv_start
 .global g_mod_ext2_srv_end
 g_mod_ext2_srv_start:

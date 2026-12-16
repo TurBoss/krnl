@@ -30,8 +30,10 @@ struct AcpiInfo {
     uint32_t ecam_start_bus = 0;
     uint64_t hpet_base = 0;
     uint16_t hpet_min_tick = 0;
-    uint32_t cpu_count = 0;
-    uint8_t  apic_ids[kMaxCpus]{};
+    const uint8_t* madt = nullptr;    // read again by acpi_list_cpus once the caller has room for the ids
+    uint32_t madt_len = 0;
+    uint32_t cpu_count = 0;           // enabled CPU entries; a CPU listed in two formats counts twice
+    bool     x2apic_opt_out = false;  // DMAR: the firmware asks to keep xAPIC mode
     uint32_t iso_gsi[16]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint16_t iso_flags[16]{};
 
@@ -348,20 +350,32 @@ inline void parse_dsdt(uint64_t dsdt_pa, uint64_t max_phys, AcpiInfo& out) {
     walk_aml(hdr, 36u, len, 0, out);
 }
 
+// Enabled CPU described by a MADT entry: type 0 (8-bit APIC id) or type 9 (32-bit x2APIC id).
+inline bool madt_cpu(const uint8_t* e, uint8_t rlen, uint32_t& apic_id) {
+    if (e[0] == 0u && rlen >= 8u) {
+        apic_id = e[3];
+        return (rd32(e + 4u) & 1u) != 0u && apic_id != 0xFFu;
+    }
+    if (e[0] == 9u && rlen >= 16u) {
+        apic_id = rd32(e + 4u);
+        return (rd32(e + 8u) & 1u) != 0u && apic_id != 0xFFFFFFFFu;
+    }
+    return false;
+}
+
 inline void parse_madt(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
     if (len < 44u) return;
+    out.madt = tbl;
+    out.madt_len = len;
     out.lapic_base = rd32(tbl + 36);
     uint32_t off = 44u;
     while (off + 2u <= len) {
         const uint8_t type = tbl[off];
         const uint8_t rlen = tbl[off + 1u];
         if (rlen < 2u || off + rlen > len) break;
-        if (type == 0u && rlen >= 8u) {
-            const uint8_t apic_id = tbl[off + 3u];
-            const uint32_t flags = rd32(tbl + off + 4u);
-            if ((flags & 1u) != 0u && out.cpu_count < kMaxCpus) {
-                out.apic_ids[out.cpu_count++] = apic_id;
-            }
+        uint32_t apic_id = 0;
+        if (madt_cpu(tbl + off, rlen, apic_id)) {
+            ++out.cpu_count;
         } else if (type == 1u && rlen >= 12u) {
             if (out.ioapic_base == 0) {
                 out.ioapic_base = rd32(tbl + off + 4u);
@@ -444,6 +458,30 @@ inline bool scan_rsdp_range(uintptr_t start, uintptr_t end, uint64_t& rsdp_out) 
 
 } // namespace acpi_detail
 
+// Writes the APIC ids of the enabled CPUs: boot_id first, then the others once each in firmware order.
+// ids needs room for cpu_count + 1 entries. CPUs above max_id cannot be addressed and are counted in skipped.
+inline uint32_t acpi_list_cpus(const AcpiInfo& info, uint32_t boot_id, uint32_t max_id, uint32_t* ids, uint32_t& skipped) {
+    uint32_t n = 0;
+    skipped = 0;
+    ids[n++] = boot_id;
+    for (uint32_t off = 44u; info.madt && off + 2u <= info.madt_len;) {
+        const uint8_t* e = info.madt + off;
+        const uint8_t rlen = e[1];
+        if (rlen < 2u || off + rlen > info.madt_len) break;
+        off += rlen;
+        uint32_t id = 0;
+        if (!acpi_detail::madt_cpu(e, rlen, id)) continue;
+        if (id > max_id) {
+            ++skipped;
+            continue;
+        }
+        uint32_t i = 0;
+        while (i < n && ids[i] != id) ++i;
+        if (i == n) ids[n++] = id;
+    }
+    return n;
+}
+
 // Scans PC BIOS EBDA + 0xE0000..0xFFFFF for the ACPI RSDP.
 inline uint64_t acpi_find_rsdp_bios() {
     uint64_t rsdp = 0;
@@ -500,6 +538,8 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
             acpi_detail::parse_fadt(tbl, tlen, max_phys, out);
         } else if (acpi_detail::sig_eq(tbl, "MCFG")) {
             acpi_detail::parse_mcfg(tbl, tlen, out);
+        } else if (acpi_detail::sig_eq(tbl, "DMAR")) {
+            out.x2apic_opt_out = tlen >= 48u && (tbl[37u] & 2u) != 0u;
         } else if (acpi_detail::sig_eq(tbl, "HPET")) {
             acpi_detail::parse_hpet(tbl, tlen, out);
         }

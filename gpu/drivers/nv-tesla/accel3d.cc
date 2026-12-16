@@ -1348,6 +1348,51 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
     return fence_wait(d, fence_emit(d));
 }
 
+// Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
+// pitch surface in chunks of rows, the CPU reads cached memory instead of single uncached BAR1 words.
+bool hw_read_rect(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w,
+                  uint32_t h, uint32_t* dst) {
+    if (level_off) return false; // colour and depth copies are tracked by surface
+    Device& d = dev(self);
+    Accel& a = *d.accel;
+    Staging& st = d.stage;
+    const uint32_t sp = (w * 4 + 63) & ~63u; // 2D pitches stay multiples of 64 bytes
+    uint64_t key;
+    // Small reads cost fewer BAR reads than a GPU copy round trip
+    if (!st.bytes || uint64_t{w} * h < 256 || w > 8192 || sp > st.bytes || !to_vram(d, vram_off, uint64_t{pitch} * (y + h), key))
+        return false;
+    if (!st.mapped && !(st.mapped = vm_map_sys(d, st.phys, st.bytes))) {
+        st.bytes = 0;
+        return false;
+    }
+    batch_flush(d);
+    Surf2d src{kVmBase + key, pitch, pitch / 4, y + h, false};
+    for (size_t i = 0; i < a.cs.size(); ++i)
+        if (a.cs[i].active && a.cs[i].key == key) {
+            if (x + w > a.cs[i].w || y + h > a.cs[i].h) return false;
+            src = block_of(a.cs[i]);
+        }
+    for (size_t i = 0; i < a.zs.size(); ++i)
+        if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
+    if (!src.block && ((src.pitch & 63) || (key & 0xff) || x + w > pitch / 4)) return false;
+    const uint32_t rows = st.bytes / sp;
+    for (uint32_t r = 0; r < h; r += rows) {
+        const uint32_t n = h - r < rows ? h - r : rows;
+        {
+            Pb pb(d, kCopyWords);
+            if (!pb.ok()) return false;
+            copy_rect(pb, {kVmSysBase, sp, w, n, false}, src, 0, 0, x, y + r, w, n);
+        }
+        if (!fence_wait(d, fence_emit(d)) || !d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return false;
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto* row = reinterpret_cast<const uint32_t*>(const_cast<const uint8_t*>(st.cpu) + size_t{i} * sp);
+            uint32_t* out = dst + size_t{r + i} * w;
+            for (uint32_t j = 0; j < w; ++j) out[j] = row[j];
+        }
+    }
+    return true;
+}
+
 // One-time object binding and 3D defaults (Mesa nv50_screen_init_hwctx order).
 bool init_classes(Device& d) {
     Accel& a = *d.accel;
@@ -1893,6 +1938,7 @@ void accel3d_lost(Device& d) {
     b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
     b.hw_flush = nullptr;
     b.hw_sync_read = nullptr;
+    b.hw_read_rect = nullptr;
     b.hw_upload_tex = nullptr;
     b.hw_upload_tex16 = nullptr;
     b.hw_tex_copy = nullptr;
@@ -1940,6 +1986,7 @@ void accel3d_hook(Device& d) {
     b.hw_flush = hw_flush;
     b.hw_wait_idle = hw_wait_idle;
     b.hw_sync_read = hw_sync_read;
+    b.hw_read_rect = hw_read_rect;
     b.hw_upload_tex = hw_upload_tex;
     b.hw_upload_tex16 = hw_upload_tex16;
     b.hw_tex_copy = hw_tex_copy;

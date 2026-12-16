@@ -1713,7 +1713,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 const bool fits = req.cs_shm_off <= kFbShmMaxBytes && need64 <= kFbShmMaxBytes - req.cs_shm_off;
                 auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
                 const bool copied = fits && !as_2d && s.is_vram && s.bpp == 32u && dev->hw_read_rect &&
-                                    dev->hw_read_rect(dev, s.vram_off + loff, lp * 4u, req.x, req.y, rw, rh, out);
+                                    dev->hw_read_rect(dev, s.vram_off, loff, lp * 4u, req.x, req.y, rw, rh, out);
                 // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
                 const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read &&
                                     dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);

@@ -54,8 +54,8 @@ See [Rivr utilities on krnl](docs/rivr-utilities.md) for the native command list
 
 - **Language:** Lightweight (embedded / freestanding) C++ — no exceptions, no RTTI, and no dynamic runtime dependencies, leveraging strong types, `constexpr`, and zero-overhead abstractions. See [docs/coding-style.md](docs/coding-style.md) for coding conventions.
 - **Current Bring-Up Targets:**
-  - `riscv64` / `qemu-virt` (OpenSBI, 2-core SMP via SBI HSM/IPI + Core 1 U-mode, Sv39 paging, user-space 16550A UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=riscv64 run`
-  - `aarch64` / `qemu-virt` (2-core SMP via PSCI/GICv2 SGI + Core 1 U-mode, 39-bit paging, user-space PL011 UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=aarch64 run`
+  - `riscv64` / `qemu-virt` (OpenSBI, SMP via SBI HSM/IPI, Sv39 paging, user-space 16550A UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=riscv64 run`
+  - `aarch64` / `qemu-virt` (SMP via PSCI and GICv2/GICv3 SGI, 39-bit paging, user-space PL011 UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=aarch64 run`
   - `x86` (32-bit `i386`) / `pc-bios` (Multiboot, GDT/TSS, per-process paging, 8259A PIC, 8253/8254 PIT, PCI bus discovery, user-space COM1 + VirtIO-PCI legacy blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=x86 run`
   - `x86_64` / `efi` (UEFI `BOOTX64.EFI` via OVMF, `ExitBootServices`, 64-bit GDT/TSS, 4-level paging, PCI bus discovery, user-space COM1 + VirtIO-PCI legacy blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=x86_64 run`
   - `ppc` (32-bit big-endian PowerPC G4) / `mac99` (OpenBIOS, Book-S BAT + 64 KiB Hashed Page Table + Segment Register VSID aspaces, Decrementer timer, user-space KeyLargo ESCC Z8530 UART TX/RX, CUDA poweroff): `make ARCH=ppc run`

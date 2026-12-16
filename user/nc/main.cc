@@ -45,7 +45,7 @@ extern "C" int main(int argc, char** argv) {
     char acc_id[16]{};
     for (uint32_t tries = 0; tries < 500 && acc_id[0] == '\0'; ++tries) {
         read(llis, acc_id, sizeof(acc_id) - 1);
-        if (acc_id[0] == '\0') usleep(0);
+        if (acc_id[0] == '\0') usleep(5000);
     }
 
     int exit_code = 2;
@@ -66,7 +66,7 @@ extern "C" int main(int argc, char** argv) {
                 for (size_t i = 0; i < cn && slen + 1 < sizeof(stream); ++i) stream[slen++] = chunk[i];
                 stream[slen] = '\0';
             } else {
-                usleep(0);
+                usleep(5000);
             }
         }
         if (has_suffix(stream, slen, "END")) {

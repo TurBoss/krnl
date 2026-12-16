@@ -8,6 +8,7 @@
 #include "abi/ring.h"
 #include "abi/syscall.h"
 #include "bytebuf.h"
+#include "cpuset.h"
 #include "elf.h"
 #include "hal/fdt.h"
 #include "hal/hal.h"
@@ -145,7 +146,7 @@ struct alignas(64) CrossCoreIpcRing {
 CrossCoreIpcRing g_xcore_to_core1;
 uint32_t g_xcore_ipc_replies = 0;
 uint32_t g_core1_online = 0;
-hal::CpuId g_sec_cpu_id = 1;
+hal::CpuId g_sec_cpu_id = 1; // first secondary CPU that came online
 uint32_t g_core1_remote_reads = 0;
 
 struct CorePmmCache {
@@ -1110,7 +1111,6 @@ struct Task {
     uint32_t switches;
     int8_t nice;
     uint8_t time_slice;
-    uint8_t cpu_affinity;
     int32_t running_on_cpu;
     uint32_t last_cpu;
     hal::VirtAddr blocked_futex_va;
@@ -1181,9 +1181,11 @@ struct alignas(64) PerCpu {
     uint32_t ipi_count = 0;
     uint32_t tlb_flushes = 0;
     volatile uint32_t online = 0;
-    volatile uint32_t idle = 0;
+    volatile uint32_t idle = 0; // waiting in schedule_next(); g_idle_cpus also drops CPUs already chosen for a task
     volatile uint32_t need_resched = 0;
-    volatile uint32_t tlb_flush_needed = 0;
+    volatile uint32_t tlb_req = 0; // flushes asked for, tlb_ack follows it
+    volatile uint32_t tlb_ack = 0;
+    uint32_t smt_next = 0;         // ring of the online threads of this core
     InterCoreRing to_cpu{};
     uint32_t reply_val = 0;
     volatile uint32_t reply_seq = 0;
@@ -1195,9 +1197,33 @@ struct alignas(64) PerCpu {
     int32_t reg_rc = 0;
     uint64_t reg_val = 0;
 };
-PerCpu g_per_cpu[hal::kMaxCpus]{};
-uint32_t g_online_cpu_mask = 1u;
+PerCpu g_boot_per_cpu{};
+PerCpu* g_per_cpu = &g_boot_per_cpu; // g_cpu_limit entries once init_per_cpu() ran
+uint32_t g_cpu_limit = 1u;
 uint32_t g_online_cpu_count = 1u;
+kern::CpuSet g_online_cpus;          // CPUs the scheduler uses
+kern::CpuSet g_idle_cpus;            // of these, the ones waiting for work
+kern::CpuSet g_scratch_cpus;         // set under construction (kern lock held)
+kern::CpuSet g_affinity[kMaxTasks];  // per task slot, never empty for a live task
+
+kern::CpuSet& affinity(const Task& t) { return g_affinity[&t - g_tasks]; }
+
+// Emits a set as one hexadecimal number, CPU 0 in the lowest bit.
+template <typename Put>
+void cpuset_hex(const kern::CpuSet& set, Put put) {
+    put('0'), put('x');
+    bool started = false;
+    for (size_t i = (g_cpu_limit + 31u) / 32u; i-- > 0;) {
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            const uint32_t d = (set.bits32(i) >> shift) & 0xFu;
+            if (d == 0 && !started && (i != 0 || shift != 0)) continue;
+            started = true;
+            put("0123456789abcdef"[d]);
+        }
+    }
+}
+
+void inherit_affinity(const Task& t, const Task* parent) { affinity(t).assign(parent ? affinity(*parent) : g_online_cpus); }
 uint32_t g_tlb_shootdowns = 0u;
 
 // /proc/perf PC sampling: "on [samples]" arms it, each tick then records the interrupted task's user PC (the
@@ -1225,17 +1251,31 @@ hal::Word pc_caller(hal::Word fp) {
     if (!fp || !at || !g_hal->copy_from_user(&ra, static_cast<hal::VirtAddr>(at), sizeof(ra))) return 0;
     return ra;
 }
-volatile uint32_t g_tlb_ack_mask = 0u;
 
 inline hal::CpuId current_cpu() {
     if (!g_hal || !g_hal->cpu_id) return 0u;
     const hal::CpuId id = g_hal->cpu_id();
-    return (id < hal::kMaxCpus) ? id : 0u;
+    return (id < g_cpu_limit) ? id : 0u;
+}
+
+// Answers requests of other CPUs; lock-free like the register read below.
+inline void service_mailbox(hal::CpuId cpu_id) {
+    PerCpu& pc = g_per_cpu[cpu_id];
+    InterCoreMsg msg{};
+    while (pc.to_cpu.pop(msg)) {
+        if (msg.kind == 1) { // kPing
+            pc.reply_val = msg.payload + 1u;
+        } else if (msg.kind == 3) { // kRemoteRead
+            pc.reply_val = __atomic_add_fetch(&g_core1_remote_reads, 1u, __ATOMIC_RELAXED);
+        } else {
+            continue;
+        }
+        __atomic_store_n(&pc.reply_seq, pc.reply_seq + 1u, __ATOMIC_RELEASE);
+    }
 }
 
 // Answers a pending cross-CPU register read; lock-free, safe from IPI and lock-spin context.
 inline void service_cpu_reg_request(hal::CpuId cpu_id) {
-    if (cpu_id >= hal::kMaxCpus) return;
     PerCpu& pc = g_per_cpu[cpu_id];
     const uint32_t req = __atomic_load_n(&pc.reg_req_seq, __ATOMIC_ACQUIRE);
     if (req == __atomic_load_n(&pc.reg_ack_seq, __ATOMIC_RELAXED)) return;
@@ -1246,25 +1286,17 @@ inline void service_cpu_reg_request(hal::CpuId cpu_id) {
 }
 
 inline void service_pending_tlb_shootdown(hal::CpuId cpu_id) {
-    if (cpu_id >= hal::kMaxCpus) return;
-    if (__atomic_exchange_n(&g_per_cpu[cpu_id].tlb_flush_needed, 0u, __ATOMIC_ACQ_REL) != 0u) {
-        __atomic_fetch_add(&g_per_cpu[cpu_id].tlb_flushes, 1u, __ATOMIC_RELAXED);
-        const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu_id].current_idx, __ATOMIC_ACQUIRE);
-        if (cur_idx < kMaxTasks) {
-            const hal::AspaceId as = __atomic_load_n(&g_tasks[cur_idx].aspace, __ATOMIC_ACQUIRE);
-            if (as != hal::kInvalidAspace) {
-                g_hal->aspace_switch(0);
-                g_hal->aspace_switch(as);
-            } else {
-                g_hal->aspace_switch(0);
-            }
-        } else {
-            g_hal->aspace_switch(0);
-        }
-        if (cpu_id < 32u) {
-            __atomic_fetch_and(&g_tlb_ack_mask, ~(1u << cpu_id), __ATOMIC_ACQ_REL);
-        }
+    PerCpu& pc = g_per_cpu[cpu_id];
+    const uint32_t req = __atomic_load_n(&pc.tlb_req, __ATOMIC_ACQUIRE);
+    if (req == __atomic_load_n(&pc.tlb_ack, __ATOMIC_RELAXED)) return;
+    __atomic_fetch_add(&pc.tlb_flushes, 1u, __ATOMIC_RELAXED);
+    const size_t cur_idx = __atomic_load_n(&pc.current_idx, __ATOMIC_ACQUIRE);
+    g_hal->aspace_switch(0);
+    if (cur_idx < kMaxTasks) {
+        const hal::AspaceId as = __atomic_load_n(&g_tasks[cur_idx].aspace, __ATOMIC_ACQUIRE);
+        if (as != hal::kInvalidAspace) g_hal->aspace_switch(as);
     }
+    __atomic_store_n(&pc.tlb_ack, req, __ATOMIC_RELEASE);
 }
 
 inline void kern_lock_acquire() {
@@ -1272,6 +1304,7 @@ inline void kern_lock_acquire() {
     g_kern_lock.lock_polling([cpu]() {
         service_pending_tlb_shootdown(cpu);
         service_cpu_reg_request(cpu);
+        service_mailbox(cpu);
     }, &g_kern_lock_spins);
 }
 
@@ -1300,33 +1333,49 @@ inline void klog_emit_unlocked_kern(const KlogBuf& buf) {
     kcons_kick_locked();
 }
 
+// Makes the CPUs running aspace drop its stale translations and waits for them (kern lock held). The others
+// need no interrupt: the HAL flushes a changed address space when they load it.
 void tlb_shootdown_broadcast(uint32_t aspace) {
 #if defined(__aarch64__)
     (void)aspace;
     return; // ARM64 tlbi *is already broadcasts across all inner-shareable cores in hardware.
 #else
     if (g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
-    (void)aspace;
-    __atomic_fetch_add(&g_tlb_shootdowns, 1u, __ATOMIC_RELAXED);
     const hal::CpuId me = current_cpu();
-    uint32_t wait_mask = 0u;
-    for (uint32_t c = 0; c < hal::kMaxCpus && c < 32u; ++c) {
-        if (c == me) continue;
-        if (__atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0) {
-            const uint32_t bit = 1u << c;
-            __atomic_fetch_or(&g_tlb_ack_mask, bit, __ATOMIC_ACQ_REL);
-            __atomic_store_n(&g_per_cpu[c].tlb_flush_needed, 1u, __ATOMIC_RELEASE);
-            wait_mask |= bit;
-            g_hal->ipi_send(c);
-        }
-    }
-    if (wait_mask != 0u) {
-        for (uint32_t spin = 0; spin < 500000u; ++spin) {
-            if ((__atomic_load_n(&g_tlb_ack_mask, __ATOMIC_ACQUIRE) & wait_mask) == 0u) break;
+    bool sent = false;
+    g_online_cpus.for_each([&](uint32_t c) {
+        if (c == me) return;
+        PerCpu& pc = g_per_cpu[c];
+        const size_t idx = __atomic_load_n(&pc.current_idx, __ATOMIC_ACQUIRE);
+        if (idx >= kMaxTasks || __atomic_load_n(&g_tasks[idx].aspace, __ATOMIC_ACQUIRE) != aspace) return;
+        __atomic_fetch_add(&pc.tlb_req, 1u, __ATOMIC_ACQ_REL);
+        g_hal->ipi_send(c);
+        sent = true;
+    });
+    if (!sent) return;
+    __atomic_fetch_add(&g_tlb_shootdowns, 1u, __ATOMIC_RELAXED);
+    // Freed pages may be reused right after this: never continue before every CPU answered.
+    constexpr uint32_t kResendSpins = 500000u;
+    g_online_cpus.for_each([&](uint32_t c) {
+        if (c == me) return;
+        PerCpu& pc = g_per_cpu[c];
+        const uint32_t want = __atomic_load_n(&pc.tlb_req, __ATOMIC_ACQUIRE);
+        uint32_t spins = 0, resent = 0;
+        while (static_cast<int32_t>(__atomic_load_n(&pc.tlb_ack, __ATOMIC_ACQUIRE) - want) < 0) {
+            service_pending_tlb_shootdown(me);
             kern::cpu_relax();
+            if (++spins < kResendSpins) continue;
+            spins = 0;
+            g_hal->ipi_send(c);
+            if (++resent == 100u) {
+                KlogBuf log;
+                log.puts("[smp] cpu");
+                log.put_uint(c);
+                log.puts(" does not answer a TLB flush\n");
+                kwrite_buf(log.data, log.len);
+            }
         }
-        __atomic_fetch_and(&g_tlb_ack_mask, ~wait_mask, __ATOMIC_ACQ_REL);
-    }
+    });
 #endif
 }
 // Growable endpoint table; chunks never move, so references stay valid while other servers register.
@@ -1401,43 +1450,70 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
     return g_hal->copy_to_user(dst, src, len);
 }
 
+inline bool same_package(uint32_t a, uint32_t b) { return g_per_cpu[a].topo.package == g_per_cpu[b].topo.package; }
+
+// True when no thread of c's core runs anything.
+bool core_idle(uint32_t c) {
+    uint32_t s = c;
+    do {
+        if (!g_idle_cpus.test(s)) return false;
+        s = g_per_cpu[s].smt_next;
+    } while (s != c);
+    return true;
+}
+
+// Idle CPU for a task: an idle core before the idle sibling of a busy thread, and the CPU it last ran on, then
+// its package, before others of the same kind. kNone when all allowed CPUs are busy.
+uint32_t pick_idle_cpu(const Task& t, bool whole_core_only = false) {
+    const kern::CpuSet& allowed = affinity(t);
+    const uint32_t last = t.last_cpu;
+    const bool last_ok = g_idle_cpus.test(last) && allowed.test(last);
+    if (last_ok && core_idle(last)) return last;
+    uint32_t core = kern::CpuSet::kNone, near_thread = core, thread = core;
+    kern::CpuSet::for_each_common(g_idle_cpus, allowed, [&](uint32_t c) {
+        const bool near = same_package(c, last);
+        if (core_idle(c)) {
+            if (near || core == kern::CpuSet::kNone) core = c;
+            return near;
+        }
+        uint32_t& slot = near ? near_thread : thread;
+        if (slot == kern::CpuSet::kNone) slot = c;
+        return false;
+    });
+    if (core != kern::CpuSet::kNone || whole_core_only) return core;
+    if (last_ok) return last;
+    return near_thread != kern::CpuSet::kNone ? near_thread : thread;
+}
+
+void kick_cpu(uint32_t c) {
+    __atomic_store_n(&g_per_cpu[c].need_resched, 1u, __ATOMIC_RELEASE);
+    g_hal->ipi_send(c);
+}
+
 void kick_idle_cpu_for(size_t task_idx) {
     if (g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
     if (task_idx >= g_task_count) return;
     const Task& t = g_tasks[task_idx];
     if (!t.runnable() || t.running_on_cpu >= 0) return;
-    const hal::CpuId me = current_cpu();
-    const uint32_t aff = (t.cpu_affinity != 0) ? t.cpu_affinity : g_online_cpu_mask;
-    if (t.last_cpu != me && t.last_cpu < hal::kMaxCpus &&
-        (g_online_cpu_mask & (1u << t.last_cpu)) != 0 &&
-        (aff & (1u << t.last_cpu)) != 0 &&
-        __atomic_load_n(&g_per_cpu[t.last_cpu].idle, __ATOMIC_ACQUIRE) != 0) {
-        __atomic_store_n(&g_per_cpu[t.last_cpu].need_resched, 1u, __ATOMIC_RELEASE);
-        g_hal->ipi_send(t.last_cpu);
+    const uint32_t c = pick_idle_cpu(t);
+    if (c != kern::CpuSet::kNone) {
+        g_idle_cpus.clear(c); // claimed: the next wakeup looks elsewhere
+        kick_cpu(c);
         return;
-    }
-    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
-        if (c == me) continue;
-        if ((g_online_cpu_mask & (1u << c)) == 0) continue;
-        if ((aff & (1u << c)) == 0) continue;
-        if (__atomic_load_n(&g_per_cpu[c].idle, __ATOMIC_ACQUIRE) != 0) {
-            __atomic_store_n(&g_per_cpu[c].need_resched, 1u, __ATOMIC_RELEASE);
-            g_hal->ipi_send(c);
-            return;
-        }
     }
     // If the task cannot run on our CPU (e.g. pinned to Core 1 via kSpawnCore1),
     // nudge an allowed online CPU even if it is currently busy.
-    if ((aff & (1u << me)) == 0) {
-        for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
-            if (c == me) continue;
-            if ((g_online_cpu_mask & (1u << c)) == 0) continue;
-            if ((aff & (1u << c)) == 0) continue;
-            __atomic_store_n(&g_per_cpu[c].need_resched, 1u, __ATOMIC_RELEASE);
-            g_hal->ipi_send(c);
-            return;
-        }
+    if (!affinity(t).test(current_cpu())) {
+        const uint32_t busy = affinity(t).next(0);
+        if (busy != kern::CpuSet::kNone) kick_cpu(busy);
     }
+}
+
+// True when a running task should leave cpu: a sibling thread is busy while a whole core it may use is idle.
+bool smt_should_move(const Task& t, uint32_t cpu) {
+    bool shared = false;
+    for (uint32_t s = g_per_cpu[cpu].smt_next; s != cpu; s = g_per_cpu[s].smt_next) shared |= !g_idle_cpus.test(s);
+    return shared && pick_idle_cpu(t, true) != kern::CpuSet::kNone;
 }
 
 // Wakes the console server for new log text (kern lock held).
@@ -1464,8 +1540,21 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     const Task& t = g_tasks[idx];
     if (!t.runnable()) return false;
     if (t.running_on_cpu != -1 && t.running_on_cpu != static_cast<int32_t>(cpu)) return false;
-    const uint32_t aff = (t.cpu_affinity != 0) ? t.cpu_affinity : g_online_cpu_mask;
-    return (aff & (1u << cpu)) != 0;
+    return affinity(t).test(cpu);
+}
+
+// Lock-free hint for an idle CPU: something to run here, or another CPU asked for a look. May be stale, so the
+// caller decides again under the kern lock; a missed change is seen at the next tick.
+bool idle_cpu_has_work(hal::CpuId cpu) {
+    if (__atomic_load_n(&g_per_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) != 0u) return true;
+    const size_t n = __atomic_load_n(&g_task_count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < n; ++i) {
+        const Task& t = g_tasks[i];
+        const auto state = static_cast<TaskState>(__atomic_load_n(reinterpret_cast<const uint8_t*>(&t.state), __ATOMIC_ACQUIRE));
+        if (state == TaskState::kRunnable && !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1 && affinity(t).test(cpu)) return true;
+    }
+    return false;
 }
 
 bool any_pending_service_msgs() {
@@ -1652,6 +1741,12 @@ void copy_task_ns(Task& dst, const Task* src) {
 
 void shutdown_if_finished() {
     if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
+        static bool started = false;
+        if (started) { // another CPU is already shutting down
+            kern_lock_release();
+            g_hal->cpu_idle();
+        }
+        started = true;
         KlogBuf log;
         log.puts("[kern] all client tasks exited (switches=");
         log.put_uint(g_context_switches);
@@ -1745,6 +1840,7 @@ void schedule_next() {
             }
         }
         // 3. Priority + cache-warm affinity + round-robin load balancing across all online CPUs.
+        const bool leave = expired && smt_should_move(g_tasks[old_idx], cpu);
         size_t best_idx = kMaxTasks;
         int8_t best_nice = 127;
         bool best_warm = false;
@@ -1754,6 +1850,7 @@ void schedule_next() {
             if (!task_eligible_for_cpu(next, cpu)) continue;
             // Visit old_idx only if no other candidate has been found or old_idx has strictly better nice.
             const bool is_old = (next == old_idx);
+            if (is_old && leave) continue;
             const bool warm = (!is_old && g_tasks[next].last_cpu == cpu);
             if (best_idx == kMaxTasks) {
                 best_idx = next;
@@ -1781,13 +1878,19 @@ void schedule_next() {
         }
         g_per_cpu[cpu].current_idx = kMaxTasks;
         g_hal->task_set_current(nullptr, hal::kInvalidAspace);
+        if (old_idx < g_task_count && g_tasks[old_idx].runnable()) kick_idle_cpu_for(old_idx);
         shutdown_if_finished();
         if (g_hal->wait_for_interrupt) {
             __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
+            if (g_online_cpus.test(cpu)) g_idle_cpus.set(cpu);
             kern_lock_release();
-            g_hal->wait_for_interrupt();
+            // Ticks wake every idle CPU: only the boot CPU, which also looks for shutdown, always takes the lock.
+            do {
+                g_hal->wait_for_interrupt();
+            } while (cpu != g_boot->boot_cpu_id && !idle_cpu_has_work(cpu));
             kern_lock_acquire();
+            g_idle_cpus.clear(cpu);
             __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
         } else {
             kern_lock_release();
@@ -3206,8 +3309,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 g_perf_irq_waits, g_perf_irq_hits, g_perf_irq_timeouts,
                 g_cow_faults, g_demand_faults, g_online_cpu_count,
                 static_cast<unsigned long long>(__atomic_load_n(&g_kern_lock_spins, __ATOMIC_RELAXED)));
-        for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
-            if ((g_online_cpu_mask & (1u << c)) == 0) continue;
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u\n",
                     c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
                     g_per_cpu[c].ipi_count,
@@ -3245,8 +3347,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     core, g_tasks[i].cpu_ticks, g_tasks[i].switches,
                     static_cast<uint32_t>(g_tasks[i].owned.size()), nfd);
         }
-        for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
-            if ((g_online_cpu_mask & (1u << c)) == 0) continue;
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             out.fmt(" c%u(t=%u,sw=%u)", c, g_per_cpu[c].ticks, g_per_cpu[c].switches);
         }
         return emit_read_result(sqe, out.c_str(), out.size());
@@ -3610,8 +3711,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_boot->acpi_hpet_hz != 0)     out.fmt(" hpet_hz=%llu", static_cast<unsigned long long>(g_boot->acpi_hpet_hz));
             out += '\n';
         }
-        for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
-            if ((g_online_cpu_mask & (1u << c)) == 0) continue;
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             out.fmt("cpu%u: ticks=%u switches=%u syscalls=%u ipi=%u tlb=%u\n",
                     c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
                     g_per_cpu[c].ipi_count, g_per_cpu[c].tlb_flushes);
@@ -3620,8 +3720,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcCpuTopo) {
         kern::String out;
-        for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
-            if ((g_online_cpu_mask & (1u << c)) == 0) continue;
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const hal::CpuTopology& tp = g_per_cpu[c].topo;
             if (tp.valid) {
                 out.fmt("cpu=%u hwid=0x%x package=%u die=%u core=%u thread=%u node=%u\n",
@@ -3834,10 +3933,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t core = (target->running_on_cpu >= 0)
             ? static_cast<uint32_t>(target->running_on_cpu)
             : target->last_cpu;
-        out.fmt("pid=%u name=%s state=%c core=%u pages=%u caps=0x%x uid=%u gid=%u nice=%d aff=0x%x",
+        out.fmt("pid=%u name=%s state=%c core=%u pages=%u caps=0x%x uid=%u gid=%u nice=%d aff=",
                 target->id, target->name, st, core, static_cast<uint32_t>(target->owned.size()),
-                target->caps, target->uid, target->gid, static_cast<int>(target->nice),
-                target->cpu_affinity);
+                target->caps, target->uid, target->gid, static_cast<int>(target->nice));
+        cpuset_hex(affinity(*target), [&](char c) { out += c; });
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kVfsDir) {
@@ -4624,8 +4723,7 @@ int32_t hw_reg_status(int32_t rc) {
 // Runs the HAL CPU register read on `cpu`: directly, or by IPI into its PerCpu mailbox.
 int32_t cpu_reg_read_on(hal::CpuId cpu, uint32_t reg, uint64_t* out) {
     if (!g_hal->cpu_reg_read) return abi::kErrNotImpl;
-    if (cpu >= hal::kMaxCpus || (g_online_cpu_mask & (1u << cpu)) == 0 ||
-        __atomic_load_n(&g_per_cpu[cpu].online, __ATOMIC_ACQUIRE) == 0) {
+    if (!g_online_cpus.test(cpu)) {
         return abi::kErrNoEnt;
     }
     const hal::CpuId me = current_cpu();
@@ -4653,6 +4751,51 @@ int32_t cpu_reg_read_on(hal::CpuId cpu, uint32_t reg, uint64_t* out) {
     if (done) *out = pc.reg_val;
     g_cpu_reg_lock.unlock();
     return rc;
+}
+
+int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should_resched) {
+    kern::CpuSet& set = affinity(target);
+    const size_t words = (g_cpu_limit + 31u) / 32u;
+    const bool buffer = sqe.addr != 0;
+    const bool write = buffer ? sqe.op_flags == abi::kAffinitySet : sqe.op_flags != 0;
+    if (!write) {
+        if (!buffer) { // the result must stay positive
+            if (set.next(31) != kern::CpuSet::kNone) return abi::kErrTooBig;
+            return static_cast<int32_t>(set.bits32(0));
+        }
+        if (sqe.op_flags != abi::kAffinityGet) return abi::kErrInval;
+        for (size_t i = 0; i < words && (i + 1u) * 4u <= sqe.len; ++i) {
+            const uint32_t w = set.bits32(i);
+            if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + i * 4u), &w, sizeof(w))) return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(words * 4u);
+    }
+    if (&target != t && t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    const size_t n = buffer ? sqe.len / 4u : 1u;
+    auto word = [&](size_t i, uint32_t& w) {
+        w = sqe.op_flags;
+        return !buffer || copy_from_user(&w, static_cast<hal::VirtAddr>(sqe.addr + i * 4u), sizeof(w));
+    };
+    // Build the new set first: a CPU that is not online refuses the whole request.
+    kern::CpuSet& next = g_scratch_cpus;
+    next.reset();
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t w = 0;
+        if (!word(i, w)) return abi::kErrPerm;
+        if (w != 0 && i >= words) return abi::kErrInval;
+        if ((w & ~(i < words ? g_online_cpus.bits32(i) : 0u)) != 0) return abi::kErrInval;
+        for (; w != 0; w &= w - 1u) next.set(static_cast<uint32_t>(i * 32u) + static_cast<uint32_t>(__builtin_ctz(w)));
+        any |= next.bits32(i) != 0;
+    }
+    if (!any) return abi::kErrInval;
+    set.assign(next);
+    const int32_t on = target.running_on_cpu;
+    if (on >= 0 && !set.test(static_cast<uint32_t>(on))) {
+        if (static_cast<uint32_t>(on) == current_cpu()) *should_resched = true;
+        else if (g_hal->ipi_send) kick_cpu(static_cast<uint32_t>(on));
+    }
+    return abi::kErrOk;
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
@@ -5558,7 +5701,7 @@ void kill_aspace_threads(hal::AspaceId aspace, const Task* exclude) {
         if (&th != exclude && th.state != TaskState::kUnused && th.is_thread && th.aspace == aspace) {
             th.state = TaskState::kExited;
             const int32_t rcpu = __atomic_load_n(&th.running_on_cpu, __ATOMIC_ACQUIRE);
-            if (rcpu >= 0 && rcpu != me && static_cast<uint32_t>(rcpu) < hal::kMaxCpus) {
+            if (rcpu >= 0 && rcpu != me && static_cast<uint32_t>(rcpu) < g_cpu_limit) {
                 __atomic_store_n(&g_per_cpu[rcpu].need_resched, 1u, __ATOMIC_RELEASE);
                 if (g_hal && g_hal->ipi_send) {
                     g_hal->ipi_send(static_cast<hal::CpuId>(rcpu));
@@ -5571,7 +5714,7 @@ void kill_aspace_threads(hal::AspaceId aspace, const Task* exclude) {
                     kern_lock_acquire();
                     if ((spin & 0x3FFu) == 0x3FFu) {
                         const int32_t cur_rcpu = __atomic_load_n(&th.running_on_cpu, __ATOMIC_ACQUIRE);
-                        if (cur_rcpu >= 0 && cur_rcpu != me && static_cast<uint32_t>(cur_rcpu) < hal::kMaxCpus) {
+                        if (cur_rcpu >= 0 && cur_rcpu != me && static_cast<uint32_t>(cur_rcpu) < g_cpu_limit) {
                             __atomic_store_n(&g_per_cpu[cur_rcpu].need_resched, 1u, __ATOMIC_RELEASE);
                             if (g_hal && g_hal->ipi_send) {
                                 g_hal->ipi_send(static_cast<hal::CpuId>(cur_rcpu));
@@ -6038,9 +6181,10 @@ struct DynamicElfStage {
     t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;
+    t.parent_tid = parent ? parent->id : 0;
     t.nice = parent ? parent->nice : 0;
     t.time_slice = slice_for_nice(t.nice);
-    t.cpu_affinity = parent ? parent->cpu_affinity : static_cast<uint8_t>(g_online_cpu_mask);
+    inherit_affinity(t, parent);
     t.running_on_cpu = -1;
     t.last_cpu = current_cpu();
     t.sleep_until_tick = 0;
@@ -6186,9 +6330,11 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
             inherit_fd(2, static_cast<uint32_t>((sqe.aux[2] >> 48) & 0xFFFFu));
         }
         if ((sqe.op_flags & abi::kSpawnCore1) != 0 && g_online_cpu_count > 1u) {
-            child->cpu_affinity = static_cast<uint8_t>(1u << g_sec_cpu_id);
+            affinity(*child).reset();
+            affinity(*child).set(g_sec_cpu_id);
             child->last_cpu = g_sec_cpu_id;
         }
+        if ((sqe.op_flags & abi::kSpawnStopped) != 0) __atomic_store_n(&child->stopped, true, __ATOMIC_RELEASE);
         kick_idle_cpu_for(static_cast<size_t>(child - g_tasks));
     }
     return static_cast<int32_t>(new_id);
@@ -6249,16 +6395,16 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
 }
 
 int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
-    if ((caller->caps & kCapSuper) == 0) {
-        return abi::kErrPerm;
-    }
     const uint32_t target_id = sqe.handle;
+    const bool super = (caller->caps & kCapSuper) != 0;
+    if (!super && (caller->caps & kCapSpawn) == 0) return abi::kErrPerm;
     if (target_id == caller->id || target_id == 0) {
         return abi::kErrInval;
     }
     for (size_t i = 0; i < g_task_count; ++i) {
         Task& t = g_tasks[i];
         if (t.state != TaskState::kUnused && t.id == target_id) {
+            if (!super && t.parent_tid != caller->id) return abi::kErrPerm; // kCapSpawn covers own children
             if (t.state == TaskState::kExited) return abi::kErrOk;
             cleanup_task_services(static_cast<uint32_t>(i), false);
             close_task_fds(t);
@@ -6413,7 +6559,9 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
     for (size_t i = 0; i < g_task_count; ++i) {
         Task& t = g_tasks[i];
         if (t.state != TaskState::kUnused && t.id == target_id) {
-            if (t.is_server && (caller->caps & kCapSuper) == 0) {
+            // A parent may continue a server it spawned stopped.
+            const bool resume = sig == abi::kSigCont && t.parent_tid == caller->id;
+            if (t.is_server && !resume && (caller->caps & kCapSuper) == 0) {
                 return abi::kErrPerm;
             }
             if ((caller->caps & kCapSuper) == 0 &&
@@ -7289,7 +7437,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
     t.time_slice = slice_for_nice(t.nice);
-    t.cpu_affinity = parent ? parent->cpu_affinity : static_cast<uint8_t>(g_online_cpu_mask);
+    inherit_affinity(t, parent);
     t.running_on_cpu = -1;
     t.last_cpu = current_cpu();
     t.sleep_until_tick = 0;
@@ -7423,7 +7571,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.switches = 0;
     child.nice = parent->nice;
     child.time_slice = slice_for_nice(child.nice);
-    child.cpu_affinity = parent->cpu_affinity;
+    inherit_affinity(child, parent);
     child.running_on_cpu = -1;
     child.last_cpu = current_cpu();
     child.sleep_until_tick = 0;
@@ -7907,15 +8055,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kSetAffinity: {
             Task* target = (sqe.handle == 0 || sqe.handle == 0xFFFFFFFFu) ? t : find_task_by_id(sqe.handle);
             if (!target) return abi::kErrNoEnt;
-            if (sqe.op_flags == 0u) {
-                return static_cast<int32_t>(target->cpu_affinity);
-            }
-            const uint32_t avail = g_online_cpu_mask;
-            const uint32_t masked = sqe.op_flags & avail;
-            if (masked == 0u || (sqe.op_flags & ~avail) != 0u) return abi::kErrInval;
-            if (target != t && t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
-            target->cpu_affinity = static_cast<uint8_t>(masked);
-            return abi::kErrOk;
+            return handle_affinity(t, *target, sqe, should_resched);
         }
         case abi::OpCode::kPoll:
             return handle_poll(t, sqe);
@@ -8593,7 +8733,7 @@ void on_timer_tick() {
     const bool idle = (__atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u);
     const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
     constexpr bool ready_mask_lock_free = __atomic_always_lock_free(sizeof(g_ready_services), nullptr);
-    const bool kcons_due = __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u &&
+    const bool kcons_due = is_boot_cpu && __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u &&
                            __atomic_load_n(&g_kcons_waiting, __ATOMIC_ACQUIRE);
     bool fast_ok = ready_mask_lock_free && !timer_due && !sample_load && !kcons_due;
     if (!idle && cur_idx < kMaxTasks) {
@@ -9007,7 +9147,7 @@ struct FaultDetail {
     }
 };
 // Per CPU: a fault report is too large for the trap stack and outlives the lock release while logging.
-FaultDetail g_fault_detail[hal::kMaxCpus];
+FaultDetail* g_fault_detail = nullptr;
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     KernLockGuard guard;
@@ -9048,22 +9188,13 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
 }
 
 void on_ipi(hal::CpuId cpu_id) {
-    if (cpu_id >= hal::kMaxCpus) return;
+    if (cpu_id >= g_cpu_limit) return;
     __atomic_fetch_add(&g_per_cpu[cpu_id].ipi_count, 1u, __ATOMIC_RELAXED);
     // 1. Lock-free TLB shootdown + IPI mailbox (ping/pong, remote-read).
     //    MUST NOT acquire g_kern_lock here to avoid deadlock with a sender holding g_kern_lock.
     service_pending_tlb_shootdown(cpu_id);
     service_cpu_reg_request(cpu_id);
-    InterCoreMsg msg{};
-    while (g_per_cpu[cpu_id].to_cpu.pop(msg)) {
-        if (msg.kind == 1) { // kPing
-            g_per_cpu[cpu_id].reply_val = msg.payload + 1u;
-            __atomic_store_n(&g_per_cpu[cpu_id].reply_seq, g_per_cpu[cpu_id].reply_seq + 1u, __ATOMIC_RELEASE);
-        } else if (msg.kind == 3) { // kRemoteRead
-            g_per_cpu[cpu_id].reply_val = __atomic_add_fetch(&g_core1_remote_reads, 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_per_cpu[cpu_id].reply_seq, g_per_cpu[cpu_id].reply_seq + 1u, __ATOMIC_RELEASE);
-        }
-    }
+    service_mailbox(cpu_id);
     // 2. If this CPU is idle in wait_for_interrupt(), returning wakes the idle loop cleanly.
     if (__atomic_load_n(&g_per_cpu[cpu_id].idle, __ATOMIC_ACQUIRE) != 0u) return;
     // 3. If running a user task and a reschedule/signal/kill was requested, handle under g_kern_lock.
@@ -9081,7 +9212,7 @@ void on_ipi(hal::CpuId cpu_id) {
                     }
                 }
             }
-            if (!cur.runnable()) {
+            if (!cur.runnable() || !affinity(cur).test(cpu_id)) {
                 schedule_next();
                 return;
             }
@@ -9096,14 +9227,11 @@ void on_ipi(hal::CpuId cpu_id) {
 }
 
 void secondary_kernel_main(hal::CpuId cpu_id) {
-    if (cpu_id >= hal::kMaxCpus) g_hal->cpu_idle();
+    if (cpu_id >= g_cpu_limit) g_hal->cpu_idle();
     g_per_cpu[cpu_id].current_idx = kMaxTasks;
     if (g_hal->cpu_topology) g_hal->cpu_topology(&g_per_cpu[cpu_id].topo);
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_per_cpu[cpu_id].online, 1u, __ATOMIC_RELEASE);
-    if (cpu_id == g_sec_cpu_id) {
-        abi::atomic_store_rel(&g_core1_online, 1u);
-    }
     while (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) == 0u) {
         if (g_hal->wait_for_interrupt) {
             g_hal->wait_for_interrupt();
@@ -9117,6 +9245,120 @@ void secondary_kernel_main(hal::CpuId cpu_id) {
     schedule_next();
     kern_lock_release();
     g_hal->task_run_current();
+}
+
+// Zeroed kernel array that lives as long as the kernel.
+template <typename T>
+T* boot_array(size_t n) {
+    const size_t pages = (n * sizeof(T) + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize;
+    const hal::PhysAddr pa = g_pmm.alloc_contiguous(pages);
+    if (pa == 0) return nullptr;
+    auto* p = reinterpret_cast<uint8_t*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
+    for (size_t i = 0; i < pages * kern::Pmm::kPageSize; ++i) p[i] = 0;
+    return reinterpret_cast<T*>(p);
+}
+
+// Sizes everything the kernel keeps per CPU; without memory for all CPUs only the boot CPU is used.
+void init_per_cpu(uint32_t cpus) {
+    const size_t words = kern::CpuSet::words_for(cpus);
+    constexpr size_t kSets = 3u + kMaxTasks;
+    auto* bits = boot_array<kern::CpuSet::Word>(words * kSets);
+    auto* per_cpu = boot_array<PerCpu>(cpus);
+    g_fault_detail = boot_array<FaultDetail>(cpus);
+    if (!bits || !per_cpu || !g_fault_detail) {
+        if (cpus <= 1u) {
+            kwrite("[kern] not enough memory for the per-CPU data\n");
+            g_hal->halt();
+        }
+        kwrite("[smp] not enough memory for all CPUs, using one\n");
+        init_per_cpu(1u);
+        return;
+    }
+    g_online_cpus.attach(bits, words);
+    g_idle_cpus.attach(bits + words, words);
+    g_scratch_cpus.attach(bits + 2u * words, words);
+    for (size_t i = 0; i < kMaxTasks; ++i) g_affinity[i].attach(bits + (3u + i) * words, words);
+    for (uint32_t c = 0; c < cpus; ++c) {
+        per_cpu[c].current_idx = kMaxTasks;
+        per_cpu[c].smt_next = c;
+    }
+    per_cpu[0].online = 1u;
+    g_per_cpu = per_cpu;
+    g_cpu_limit = cpus;
+    g_online_cpus.set(0);
+}
+
+// Links the online threads of each core into a ring.
+void link_smt_siblings() {
+    uint32_t cores = 0;
+    g_online_cpus.for_each([&](uint32_t c) {
+        const hal::CpuTopology& t = g_per_cpu[c].topo;
+        for (uint32_t d = g_online_cpus.next(0); d < c; d = g_online_cpus.next(d + 1u)) {
+            const hal::CpuTopology& o = g_per_cpu[d].topo;
+            if (!t.valid || !o.valid || t.package != o.package || t.die != o.die || t.node != o.node || t.core != o.core) continue;
+            g_per_cpu[c].smt_next = g_per_cpu[d].smt_next;
+            g_per_cpu[d].smt_next = c;
+            return;
+        }
+        ++cores;
+    });
+    if (cores == g_online_cpu_count) return;
+    kwrite("[smp] smt: cores=");
+    kwrite_uint(cores);
+    kwrite(" threads=");
+    kwrite_uint(g_online_cpu_count);
+    kwrite("\n");
+}
+
+// Starts the CPUs one after another; each must answer an IPI before the scheduler may use it.
+void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
+    bool ipi_all_ok = true;
+    uint32_t failed = 0;
+    auto wait_for = [](const volatile uint32_t& v, uint32_t old) {
+        for (uint32_t sp = 0; sp < 50000000u; ++sp) {
+            if (__atomic_load_n(&v, __ATOMIC_ACQUIRE) != old) return true;
+            kern::cpu_relax();
+        }
+        return false;
+    };
+    for (uint32_t c = 0; c < g_cpu_limit; ++c) {
+        if (c == boot.boot_cpu_id) continue;
+        if (!ops.cpu_start(c, secondary_kernel_main) || !wait_for(g_per_cpu[c].online, 0u)) {
+            ++failed;
+            continue;
+        }
+        if (ops.ipi_send) {
+            const uint32_t pseq = __atomic_load_n(&g_per_cpu[c].reply_seq, __ATOMIC_ACQUIRE);
+            const uint32_t ping_val = 0x2000u + c;
+            g_per_cpu[c].to_cpu.push(InterCoreMsg{
+                .kind = 1,
+                .from_cpu = boot.boot_cpu_id,
+                .payload = ping_val,
+                .reserved = 0,
+            });
+            ops.ipi_send(c);
+            if (!wait_for(g_per_cpu[c].reply_seq, pseq) || g_per_cpu[c].reply_val != ping_val + 1u) {
+                ipi_all_ok = false;
+                ++failed;
+                continue;
+            }
+        }
+        g_online_cpus.set(c);
+        if (g_online_cpu_count++ == 1u) {
+            g_sec_cpu_id = c;
+            abi::atomic_store_rel(&g_core1_online, 1u);
+        }
+    }
+    kwrite("[smp] online_cpus=");
+    kwrite_uint(g_online_cpu_count);
+    kwrite(" mask=");
+    cpuset_hex(g_online_cpus, [](char ch) { kwrite_buf(&ch, 1); });
+    if (failed != 0) {
+        kwrite(" failed=");
+        kwrite_uint(failed);
+    }
+    kwrite(ipi_all_ok ? " ipi_all=OK (symmetric SMP scheduler)\n" : " ipi_all=FAIL\n");
+    link_smt_siblings();
 }
 
 void on_irq(hal::IrqId irq) {
@@ -9287,7 +9529,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
     t.time_slice = slice_for_nice(t.nice);
-    t.cpu_affinity = parent ? parent->cpu_affinity : static_cast<uint8_t>(g_online_cpu_mask);
+    inherit_affinity(t, parent);
     t.running_on_cpu = -1;
     t.last_cpu = current_cpu();
     t.sleep_until_tick = 0;
@@ -9362,15 +9604,16 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kwrite(" " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n");
 
 #ifdef __mips__
-    g_pmm.init(boot.mem_regions, boot.mem_region_count, 0xFFFFFFFF80000000ULL);
+    g_pmm.init(boot.mem_regions, boot.mem_region_count, 0xFFFFFFFF80000000ULL, boot.cpu_count);
     kern::String::set_allocator(&g_pmm, 0xFFFFFFFF80000000ULL);
     kern::PageHeap::direct_base = 0xFFFFFFFF80000000ULL;
 #else
-    g_pmm.init(boot.mem_regions, boot.mem_region_count, 0);
+    g_pmm.init(boot.mem_regions, boot.mem_region_count, 0, boot.cpu_count);
     kern::String::set_allocator(&g_pmm, 0);
 #endif
     g_pmm.set_cpu_id_fn(ops.cpu_id);
     kern::PageHeap::pmm = &g_pmm;
+    init_per_cpu(boot.cpu_count);
     enumerate_pci_bus();
     enumerate_device_tree();
     g_isa_dev_count = kern::isa::enumerate_isa_bus(g_isa_devs, kern::isa::kMaxIsaDevices, &g_isapnp_rd_port);
@@ -9409,63 +9652,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     ops.register_callbacks(&g_callbacks);
     if (ops.cpu_topology) ops.cpu_topology(&g_per_cpu[boot.boot_cpu_id].topo);
 
-    // Symmetric SMP bring-up when HAL reports >1 CPU.
-    g_sec_cpu_id = boot.boot_cpu_id ^ 1u;
-    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
-        g_per_cpu[c].current_idx = kMaxTasks;
-    }
-    __atomic_store_n(&g_per_cpu[boot.boot_cpu_id].online, 1u, __ATOMIC_RELEASE);
-    g_online_cpu_mask = (1u << boot.boot_cpu_id);
-    g_online_cpu_count = 1u;
-    if (boot.cpu_count > 1 && ops.cpu_start) {
-        bool ipi_all_ok = true;
-        const uint32_t max_c = (boot.cpu_count < hal::kMaxCpus)
-                                   ? boot.cpu_count
-                                   : static_cast<uint32_t>(hal::kMaxCpus);
-        for (uint32_t c = 0; c < max_c; ++c) {
-            if (c == boot.boot_cpu_id) continue;
-            if (!ops.cpu_start(c, secondary_kernel_main)) continue;
-            bool on = false;
-            for (uint32_t sp = 0; sp < 50000000u; ++sp) {
-                if (__atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) {
-                    on = true;
-                    break;
-                }
-                kern::cpu_relax();
-            }
-            if (!on) {
-                ipi_all_ok = false;
-                continue;
-            }
-            if (ops.ipi_send) {
-                const uint32_t pseq = __atomic_load_n(&g_per_cpu[c].reply_seq, __ATOMIC_ACQUIRE);
-                const uint32_t ping_val = 0x2000u + c;
-                g_per_cpu[c].to_cpu.push(InterCoreMsg{
-                    .kind = 1,
-                    .from_cpu = static_cast<uint16_t>(boot.boot_cpu_id),
-                    .payload = ping_val,
-                    .reserved = 0,
-                });
-                ops.ipi_send(c);
-                bool got = false;
-                for (uint32_t sp = 0; sp < 50000000u; ++sp) {
-                    if (__atomic_load_n(&g_per_cpu[c].reply_seq, __ATOMIC_ACQUIRE) != pseq) {
-                        got = true;
-                        break;
-                    }
-                    kern::cpu_relax();
-                }
-                if (!got || g_per_cpu[c].reply_val != ping_val + 1u) ipi_all_ok = false;
-            }
-            g_online_cpu_mask |= (1u << c);
-            ++g_online_cpu_count;
-        }
-        kwrite("[smp] online_cpus=");
-        kwrite_uint(g_online_cpu_count);
-        kwrite(" mask=");
-        kwrite_hex(g_online_cpu_mask);
-        kwrite(ipi_all_ok ? " ipi_all=OK (symmetric SMP scheduler)\n" : " ipi_all=FAIL\n");
-    }
+    if (boot.cpu_count > 1 && ops.cpu_start) start_secondary_cpus(ops, boot);
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
     // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.
@@ -9481,11 +9668,9 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     // Release secondary CPUs into the unified symmetric SMP scheduler.
     __atomic_store_n(&g_smp_sched_ready, 1u, __ATOMIC_RELEASE);
     if (g_online_cpu_count > 1u && ops.ipi_send) {
-        for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
-            if (c != boot.boot_cpu_id && (g_online_cpu_mask & (1u << c)) != 0u) {
-                ops.ipi_send(c);
-            }
-        }
+        g_online_cpus.for_each([&](uint32_t c) {
+            if (c != boot.boot_cpu_id) ops.ipi_send(c);
+        });
     }
 
     ops.timer_set_next(ops.timer_now() + g_tick_interval);

@@ -98,6 +98,17 @@ public:
                                              reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(len), 0, 0));
         usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
     }
+    void yield() const {
+        if (ring_) (void)usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+    }
+    // Physically contiguous DMA memory mapped at the free user address va; false without it
+    bool dma_alloc(uintptr_t va, uint32_t bytes, uint64_t& phys) const {
+        if (!ring_) return false;
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, bytes, 0, 0);
+        phys = 0;
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&phys);
+        return usr::ring_call(*ring_, sqe) == 0 && phys;
+    }
 
 private:
     abi::IoRing* ring_ = nullptr;

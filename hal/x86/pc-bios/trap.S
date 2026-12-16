@@ -295,12 +295,14 @@ hal_rdmsr_fault:
 
 /*
  * 16-bit -> 32-bit AP startup trampoline, copied to physical 0x8000 by cpu_start().
- * Boot parameters placed by BSP at 0x8F00..0x8F13:
+ * Boot parameters placed by BSP at 0x8F00..0x8F1B:
  *   0x8F00: kernel CR3 (g_kern_pd)
  *   0x8F04: CR4 bits (PSE | optional PGE/SMEP/SMAP)
  *   0x8F08: AP boot ESP
  *   0x8F0C: hal_secondary_main
  *   0x8F10: entry (secondary_kernel_main)
+ *   0x8F14: Cpu record of the started CPU
+ *   0x8F18: set to 1 here once the parameters are read
  */
 .align 16
 hal_ap_trampoline_start:
@@ -338,8 +340,10 @@ hal_ap_trampoline_start:
     fninit
 
     mov 0x8F08, %esp      /* AP boot stack */
+    pushl 0x8F14          /* arg1: this CPU's record */
     pushl 0x8F10          /* arg0: entry */
     mov 0x8F0C, %eax      /* hal_secondary_main */
+    movl $1, 0x8F18       /* the mailbox is free for the next CPU */
     call *%eax
 .Lap_halt:
     cli

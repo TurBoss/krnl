@@ -83,10 +83,11 @@ struct FbDev {
     void (*hw_wait_idle)(FbDev* self) = nullptr;
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
-    // Copies a rectangle of 32-bit texels to dst, tightly packed and in video memory byte order, after all GPU work
-    // on it; pitch in bytes. False: the caller reads through the CPU mapping.
-    bool (*hw_read_rect)(FbDev* self, uint32_t vram_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                         uint32_t* dst) = nullptr;
+    // Copies rectangle (x, y, w, h) of 32-bit texels to dst, tightly packed and in video memory byte order, after all
+    // GPU work on it. The image starts level_off bytes into the surface at vram_off, its rows are pitch bytes apart.
+    // False: the caller reads through the CPU mapping.
+    bool (*hw_read_rect)(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y,
+                         uint32_t w, uint32_t h, uint32_t* dst) = nullptr;
     // Refresh the CPU view of a host-only primary/back surface before a pixel read or SW draw.
     bool (*hw_sync_front)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Hardware 16-bit depth (Z) and 24-bit Z + 8-bit stencil buffer clears.

@@ -38,17 +38,12 @@ _start:
 .global hal_secondary_start
 /*
  * Entry for secondary CPU from PSCI CPU_ON in EL1:
- *   x0 = context_id (entry function pointer)
+ *   x0 = context_id (this CPU's record, its first word is the stack top)
  */
 hal_secondary_start:
     msr  daifset, #0xf
-    mrs  x1, mpidr_el1
-    and  x1, x1, #7
-    add  x1, x1, #1
-    lsl  x1, x1, #14
-    adrp x2, g_cpu_stacks
-    add  x2, x2, :lo12:g_cpu_stacks
-    add  sp, x2, x1
+    ldr  x1, [x0]
+    mov  sp, x1
     bl   hal_secondary_main
 4:
     wfe
