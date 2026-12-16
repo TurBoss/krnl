@@ -107,9 +107,11 @@ unsigned now_us() {
     return static_cast<unsigned>(t.tv_sec) * 1000000u + static_cast<unsigned>(t.tv_nsec / 1000);
 }
 
+// 128 + the signal for a process that one has ended
 int exit_code(pid_t pid) {
     int st = -1;
-    return waitpid(pid, &st, 0) == pid ? st : -1;
+    if (waitpid(pid, &st, 0) != pid) return -1;
+    return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 
 bool expect(dbg::Process& p, uint32_t kind, abi::DebugEvent& ev, const char* what) {

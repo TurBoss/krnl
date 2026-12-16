@@ -1265,6 +1265,15 @@ enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex
 
 constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
+// A wait with a timeout that returned kErrAgain goes on if the next call is the same one.
+struct TimedCall {
+    uint64_t addr, aux0, aux1;
+    uint32_t handle, len, op_flags;
+    uint8_t opcode;
+    static TimedCall of(const abi::Sqe& s) { return {s.addr, s.aux[0], s.aux[1], s.handle, s.len, s.op_flags, s.opcode}; }
+    bool operator==(const TimedCall&) const = default;
+};
+
 struct Task {
     hal::TaskContext ctx;
     uint32_t slot;           // index in g_tasks
@@ -1290,6 +1299,7 @@ struct Task {
     uint16_t uid;
     uint16_t gid;
     uint32_t exit_code;
+    uint32_t exit_signal; // that ended the process, 0 = kExit
     int32_t blocked_svc_idx;
     uint32_t blocked_req_id;
     uint32_t blocked_req_owner;
@@ -1333,14 +1343,17 @@ struct Task {
     uint32_t id_next; // slot + 1 of the next task in the id hash
     bool id_linked;
     uint64_t sleep_until;
-    uint8_t sleep_op; // opcode that armed sleep_until
-    bool sleep_lazy;  // sleep_until waits for a CPU that has work
+    TimedCall sleep_call; // that set sleep_until
+    bool sleep_lazy;      // sleep_until waits for a CPU that has work
     uint64_t alarm_at;
     hal::VirtAddr sig_handlers[32];
     hal::VirtAddr sig_stack_top;
     uint32_t pending_sig_mask;
     bool in_signal;
     hal::TaskContext saved_sig_ctx;
+    uint64_t saved_sleep_until;     // of the call that the signal interrupted
+    TimedCall saved_sleep_call;
+    bool saved_sleep_lazy;
     uint32_t cpu_ticks;
     uint32_t child_cpu_ticks; // waited-for descendants, as POSIX counts them for the parent
     uint32_t syscalls;
@@ -2237,6 +2250,21 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     return true;
 }
 
+// Whether a client still waits for the answer of server `owner` to this request.
+bool request_waits(uint32_t req_id, uint32_t owner) {
+    const auto waits = [&](const Task& t) {
+        if (t.state != TaskState::kBlocked || t.blocked_req_owner != owner) return false;
+        for (uint8_t k = 0; k < t.batch_count; ++k) if (t.batch_req_ids[k] == req_id) return true;
+        return t.blocked_req_id == req_id;
+    };
+    const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
+    if (sender.req_id == req_id) return sender.slot < g_task_count && waits(g_tasks[sender.slot]);
+    for (uint32_t i : tasks_in(TaskState::kBlocked)) {
+        if (waits(g_tasks[i])) return true;
+    }
+    return false;
+}
+
 void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner) {
     if (req_id == 0) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
@@ -2488,9 +2516,9 @@ void note_timer_deadline(uint64_t at) {
     if (at < pc.timer_at) set_timer(pc, at);
 }
 
-void arm_sleep(Task& t, uint8_t opcode, uint64_t ms, bool lazy = false) {
+void arm_sleep(Task& t, const abi::Sqe& sqe, uint64_t ms, bool lazy = false) {
     t.sleep_until = time_after_ms(ms);
-    t.sleep_op = opcode;
+    t.sleep_call = TimedCall::of(sqe);
     t.sleep_lazy = lazy;
 }
 
@@ -2871,10 +2899,11 @@ void stop_thread(Task& t) {
 }
 
 // Stops all threads of a process; finish_exit() completes the exit, at the latest when the last one left its CPU.
-bool begin_exit(Task& p, uint32_t code) {
+bool begin_exit(Task& p, uint32_t code, uint32_t sig = 0) {
     if (p.exiting) return false;
     p.exiting = p.ending = true;
     p.exit_code = code;
+    p.exit_signal = sig;
     debug_drop_all(p.pid);
     p.alarm_at = 0;
     forget_waits(p);
@@ -5512,7 +5541,8 @@ int32_t handle_poll(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (ready < 0 || (over && wake_at == 0)) return ended(ready);
     if (!over) wake_at = t->poll_until == kNever ? 0 : t->poll_until;
     t->sleep_until = wake_at;
-    t->sleep_op = sqe.opcode;
+    t->sleep_call = TimedCall::of(sqe);
+    t->sleep_lazy = false;
     note_task_deadline(*t, wake_at);
     t->set_state(TaskState::kBlocked);
     if (t->ending) end_poll_waits(*t);
@@ -5721,7 +5751,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         }
         // The re-run after the timer ended the wait reports the timeout instead of blocking anew
         const bool timed = (sqe.op_flags & abi::kIpcRecvTimeout) != 0 && sqe.aux[1] != 0;
-        if (timed && t->sleep_until != 0 && t->sleep_op == sqe.opcode && has_passed(t->sleep_until)) {
+        if (timed && has_passed(t->sleep_until)) {
             t->blocked_svc_idx = -1;
             return ended(abi::kErrAgain);
         }
@@ -5755,8 +5785,8 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         if (kcons_owner) g_kcons_waiting = wake_klog; // other servers' waits must not clear the console's
         if (!timed) {
             t->sleep_until = 0;
-        } else if (t->sleep_until == 0 || t->sleep_op != sqe.opcode) {
-            arm_sleep(*t, sqe.opcode, sqe.aux[1], (sqe.op_flags & abi::kIpcRecvLazy) != 0);
+        } else if (t->sleep_until == 0) {
+            arm_sleep(*t, sqe, sqe.aux[1], (sqe.op_flags & abi::kIpcRecvLazy) != 0);
         }
         note_sleep(*t); // also when it blocks again: the last wakeup may have dropped it
         if (wake_irq != -1) {
@@ -5798,6 +5828,7 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle == 0) {
         return abi::kErrInval;
     }
+    if (sqe.aux[0] == abi::kReplyQuery) return request_waits(sqe.handle, static_cast<uint32_t>(process_idx())) ? 1 : 0;
     ++g_ipc_replies;
     wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags), static_cast<uint32_t>(process_idx()));
     return abi::kErrOk;
@@ -7618,7 +7649,7 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     if (!found) return abi::kErrNoEnt;
     Task& p = process_of(found);
     if (!super && p.parent_tid != caller->pid) return abi::kErrPerm; // kCapSpawn covers own children
-    if (!begin_exit(p, 137)) return abi::kErrOk;
+    if (!begin_exit(p, 137, abi::kSigKill)) return abi::kErrOk;
     finish_exit(p);
     log_process("killed task #", 0, p);
     return abi::kErrOk;
@@ -7664,6 +7695,10 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         }
         if (g_hal->ctx_store) g_hal->ctx_store(&t.ctx);
         t.saved_sig_ctx = t.ctx;
+        t.saved_sleep_until = t.sleep_until;
+        t.saved_sleep_call = t.sleep_call;
+        t.saved_sleep_lazy = t.sleep_lazy;
+        t.sleep_until = 0; // the handler may wait, too
         t.in_signal = true;
         if (t.poll_until != 0) t.poll_interrupted = true;
         t.poll_until = 0;
@@ -7674,7 +7709,6 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
         if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
         if (t.state == TaskState::kBlocked) {
-            t.sleep_until = 0;
             t.blocked_pipe_idx = -1;
             t.blocked_space_svc1 = 0;
             t.blocked_wait_tid = -1;
@@ -7710,9 +7744,19 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         }
         return;
     }
-    if (!begin_exit(p, 128u + sig)) return;
+    if (!begin_exit(p, 128u + sig, sig)) return;
     finish_exit(p);
     log_process("signal ", sig, p);
+}
+
+// The interrupted program goes on, with the rest of its timeout if it was in a wait.
+void leave_signal(Task& t) {
+    t.ctx = t.saved_sig_ctx;
+    if (g_hal->ctx_load) g_hal->ctx_load(&t.ctx);
+    t.sleep_until = t.saved_sleep_until;
+    t.sleep_call = t.saved_sleep_call;
+    t.sleep_lazy = t.saved_sleep_lazy;
+    t.in_signal = false;
 }
 
 int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
@@ -7838,7 +7882,7 @@ int32_t debug_attach(Task* t, Task& p) {
 }
 
 int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    const bool waiting = t->sleep_until != 0 && t->sleep_op == sqe.opcode;
+    const bool waiting = t->sleep_until != 0;
     const bool expired = waiting && has_passed(t->sleep_until);
     bool any = false;
     for (size_t i = 0; i < g_debug_targets.size(); ++i) {
@@ -7863,7 +7907,7 @@ int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (!waiting) {
         t->sleep_until = 0;
-        if (sqe.aux[0] != 0) arm_sleep(*t, sqe.opcode, static_cast<uint32_t>(sqe.aux[0]));
+        if (sqe.aux[0] != 0) arm_sleep(*t, sqe, static_cast<uint32_t>(sqe.aux[0]));
     }
     if (t->sleep_until != 0) note_sleep(*t);
     t->wait_on(WaitOn::kDebug, t->pid);
@@ -8084,7 +8128,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->sleep_until == 0) {
-        arm_sleep(*t, sqe.opcode, sqe.op_flags);
+        arm_sleep(*t, sqe, sqe.op_flags);
     }
     if (has_passed(t->sleep_until)) {
         t->sleep_until = 0;
@@ -8098,6 +8142,9 @@ int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle;
+    const auto tell_signal = [&](const Task& c) {
+        return sqe.aux[1] == 0 || copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &c.exit_signal, sizeof(c.exit_signal));
+    };
     auto can_wait = [&](const Task& c) -> bool {
         return ((t->caps & kCapSuper) != 0) || (c.parent_tid == t->pid) || (c.uid == t->uid);
     };
@@ -8110,6 +8157,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (c.running_on_cpu != -1 || !wanted(c)) continue;
             const uint32_t tid = c.id, code = c.exit_code;
             if (sqe.aux[0] != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &code, sizeof(code))) return abi::kErrPerm;
+            if (!tell_signal(c)) return abi::kErrPerm;
             process_of(t).child_cpu_ticks += c.cpu_ticks + c.child_cpu_ticks;
             reap_task(c);
             return static_cast<int32_t>(tid);
@@ -8147,6 +8195,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ticks, sizeof(ticks))) {
             return abi::kErrPerm;
         }
+        if (!tell_signal(*child)) return abi::kErrPerm;
         process_of(t).child_cpu_ticks += ticks;
         reap_task(*child);
         return code;
@@ -8856,15 +8905,12 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrPerm;
     }
     const uint32_t ms = static_cast<uint32_t>(sqe.aux[0]);
-    const bool expired = ms != 0 && t->sleep_until != 0 && has_passed(t->sleep_until);
-    if (cur != sqe.op_flags || expired) {
-        t->sleep_until = 0;
+    t->sleep_until = 0; // callers look at the word again and do not repeat the call for its result
+    if (cur != sqe.op_flags) {
         t->blocked_futex_va = 0;
         return abi::kErrOk;
     }
-    if (ms != 0 && t->sleep_until == 0) {
-        arm_sleep(*t, sqe.opcode, ms);
-    }
+    if (ms != 0) arm_sleep(*t, sqe, ms);
     note_sleep(*t);
     t->wait_on(WaitOn::kFutex, futex_id(*t, key));
     t->blocked_futex_va = key.va;
@@ -9342,7 +9388,7 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return 0;
         }
         if (t->sleep_until == 0) {
-            arm_sleep(*t, sqe.opcode, sqe.op_flags);
+            arm_sleep(*t, sqe, sqe.op_flags);
         }
         note_sleep(*t);
     }
@@ -9363,8 +9409,8 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     ++g_perf_syscalls;
     if (t) ++t->syscalls;
-    // A deadline left by a sleep or timed wait the caller did not retry must not wake a later, unrelated block.
-    if (t && t->sleep_until != 0 && t->sleep_op != sqe.opcode) t->sleep_until = 0;
+    // A deadline left by a sleep or timed wait the caller did not repeat must not end a later one.
+    if (t && t->sleep_until != 0 && t->sleep_call != TimedCall::of(sqe)) t->sleep_until = 0;
     if (t && static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kPoll) {
         t->poll_until = 0;
         if (!t->in_signal) t->poll_interrupted = false;
@@ -9969,9 +10015,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                     ++processed;
                     continue;
                 }
-                t->ctx = t->saved_sig_ctx;
-            if (g_hal->ctx_load) g_hal->ctx_load(&t->ctx);
-                t->in_signal = false;
+                leave_signal(*t);
                 if (t->pending_sig_mask != 0) {
                     for (uint32_t s = 1; s < 32; ++s) {
                         if ((t->pending_sig_mask & (1u << s)) != 0) {
@@ -10099,9 +10143,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 ring.cq[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
                 continue;
             }
-            t->ctx = t->saved_sig_ctx;
-            if (g_hal->ctx_load) g_hal->ctx_load(&t->ctx);
-            t->in_signal = false;
+            leave_signal(*t);
             if (t->pending_sig_mask != 0) {
                 for (uint32_t s = 1; s < 32; ++s) {
                     if ((t->pending_sig_mask & (1u << s)) != 0) {
@@ -10709,7 +10751,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         detail.reset();
         detail.collect(*t);
         Task& p = process_of(t);
-        (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu));
+        (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu), abi::kSigSegv);
         klog_emit_unlocked_kern(log);
         for (uint32_t i = 0; i < detail.n; ++i) klog_emit_unlocked_kern(detail.line[i]);
         finish_exit(p);

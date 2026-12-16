@@ -55,13 +55,11 @@ void run_timers() {
         bool blocking = false;
         if (more || !wait) recv.op_flags = abi::kIpcRecvNoWait;
         else blocking = arm_wait(recv, wait);
-        const int32_t r = usr::ring_call(g_ring, recv);
+        const int32_t r = usr::ipc_recv(g_ring, recv);
         if (r > 0) {
             files_message(msg);
         } else if (blocking) {
-            const uint32_t since = g_now;
-            read_clock();
-            note_wakeup(g_now - since, static_cast<uint32_t>(recv.aux[1]));
+            note_wakeup(r == abi::kErrAgain, static_cast<uint32_t>(recv.aux[1]));
         }
     }
 }
