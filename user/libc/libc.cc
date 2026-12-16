@@ -18,6 +18,7 @@
 #include "libc/sys/mman.h"
 #include "abi/endian.h"
 #include "../common/env_text.h"
+#include "../common/file_position.h"
 #include "../common/memops.h"
 #include "../common/ring_client.h"
 #include "../common/tlsf.h"
@@ -36,15 +37,16 @@ struct krnl_file {
     bool     eof;
     bool     err;
     bool     is_std;
+    bool     copied;          // by fork: the unread input is the parent's
     int      unget_ch;
-    uint32_t offset;
     krnl_libc::Thread* owner; // holds the lock `depth` times
     uint32_t depth;
     krnl_libc::Lock lock;
     krnl_file *next, *prev;   // open streams
-    // Read buffer of file bytes [rbuf_off, rbuf_off + rbuf_len); grows on sequential refills.
+    // Input up to the position of the file, used up to rbuf_at; grows on sequential refills.
     uint8_t* rbuf;
-    uint32_t rbuf_cap, rbuf_len, rbuf_off;
+    uint32_t rbuf_cap, rbuf_len, rbuf_at;
+    uint32_t unread() const { return rbuf_len - rbuf_at; }
 };
 
 namespace {
@@ -110,33 +112,6 @@ void track_fd_path(int fd, const char* path) {
 }
 
 bool tracked(const FileRef& f) { return f && f->path[0] != '\0'; }
-
-bool is_regular(OpenFile& f) {
-    if (f.kind == OpenFile::kUnknown) {
-        abi::StatInfo info{};
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(f.path), static_cast<uint32_t>(strlen(f.path)), 0, 11);
-        sq.aux[0] = reinterpret_cast<uintptr_t>(&info);
-        int32_t r;
-        while ((r = usr::ring_call(krnl_libc::ring(), sq)) == abi::kErrAgain) usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
-        f.kind = r >= 0 && info.kind == 1 ? OpenFile::kRegular : OpenFile::kOther;
-    }
-    return f.kind == OpenFile::kRegular;
-}
-
-// Threads use the position of a regular file one after the other; other files may block.
-class Position {
-    Lock* held_;
-
-public:
-    explicit Position(const FileRef& f) : held_(krnl_libc::g_threaded && tracked(f) && is_regular(*f.get()) ? &f->position : nullptr) {
-        if (held_) held_->lock();
-    }
-    ~Position() {
-        if (held_) held_->unlock();
-    }
-    Position(const Position&) = delete;
-    Position& operator=(const Position&) = delete;
-};
 
 struct JoinedPath {
     char inline_buf[256];
@@ -227,6 +202,7 @@ auto owner_of(int fd, OpenFile& f) {
     if (f.owner == OpenFile::kNotAsked) {
         const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
         if (status < 0) return OpenFile::kKernel;
+        f.append = status & abi::kOpenAppend;
         f.owner = !(status & abi::kStatusServer) ? OpenFile::kKernel : status & abi::kStatusTerminal ? OpenFile::kTerminal : OpenFile::kServer;
     }
     return f.owner;
@@ -239,7 +215,7 @@ FileRef need_file(int fd) {
     if (status < 0) return {};
     track_fd_path(fd, "");
     FileRef f(fd);
-    if (f && (static_cast<uint32_t>(status) & abi::kStatusPipe)) f->kind = OpenFile::kPipe;
+    if (f) f->pipe = static_cast<uint32_t>(status) & abi::kStatusPipe;
     return f;
 }
 
@@ -317,8 +293,8 @@ ssize_t pipe_write(int fd, const void* buf, size_t count) {
 constexpr size_t kBounce = 2048; // of the shared page for reads, the other half for writes
 
 // `more`: only what is there already, after a part of the request was read. 0 is the end of the file.
-ssize_t read_part(int fd, OpenFile& f, void* buf, size_t count, uint32_t offset, bool more) {
-    if (f.kind == OpenFile::kPipe) return io_result(pipe_call(abi::OpCode::kRead, fd, buf, count));
+ssize_t read_part(int fd, OpenFile& f, void* buf, size_t count, uint64_t offset, bool more) {
+    if (f.pipe) return io_result(pipe_call(abi::OpCode::kRead, fd, buf, count));
     const bool shared = owner_of(fd, f) != OpenFile::kKernel;
     if (shared && !ensure_libc_shm()) {
         errno = ENOMEM;
@@ -339,7 +315,7 @@ ssize_t read_part(int fd, OpenFile& f, void* buf, size_t count, uint32_t offset,
     return static_cast<ssize_t>(got);
 }
 
-ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
+ssize_t read_at(int fd, void* buf, size_t count, uint64_t offset) {
     const FileRef f = need_file(fd);
     if (!f) {
         errno = EBADF;
@@ -349,25 +325,25 @@ ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     auto* dst = static_cast<uint8_t*>(buf);
     size_t done = 0;
     while (done < count) {
-        const ssize_t r = read_part(fd, *f.get(), dst + done, count - done, offset + static_cast<uint32_t>(done), done != 0);
+        const ssize_t r = read_part(fd, *f.get(), dst + done, count - done, offset + done, done != 0);
         if (r < 0 && done == 0) return -1;
         if (r <= 0) break;
         done += static_cast<size_t>(r);
         // Servers of files give less than asked also before the end. Other files have no more now.
-        if (f->kind == OpenFile::kPipe || f->owner != OpenFile::kServer || (static_cast<size_t>(r) < kBounce - 1u && count <= kBounce)) break;
+        if (f->pipe || f->owner != OpenFile::kServer || (static_cast<size_t>(r) < kBounce - 1u && count <= kBounce)) break;
     }
     return static_cast<ssize_t>(done);
 }
 
 // Writes everything unless an error comes after a part.
-ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
+ssize_t write_at(int fd, const void* buf, size_t count, uint64_t offset) {
     const FileRef f = need_file(fd);
     if (!f) {
         errno = EBADF;
         return -1;
     }
     if (count == 0) return 0;
-    if (f->kind == OpenFile::kPipe) return pipe_write(fd, buf, count);
+    if (f->pipe) return pipe_write(fd, buf, count);
     const bool server = owner_of(fd, *f.get()) != OpenFile::kKernel;
     const auto* src = static_cast<const uint8_t*>(buf);
     size_t done = 0;
@@ -383,7 +359,7 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
             sq.aux[0] = t_shm_id;
             sq.offset = kBounce;
         }
-        sq.aux[1] = offset + static_cast<uint32_t>(done);
+        sq.aux[1] = offset + done;
         const int32_t r = krnl_libc::file_call(sq);
         if (r <= 0) return done ? static_cast<ssize_t>(done) : io_result(r);
         done += static_cast<size_t>(r);
@@ -394,8 +370,10 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
 // Pipes, sockets and terminals have no position.
 bool is_stream(int fd) {
     const FileRef f = need_file(fd);
-    return f && (f->sock || f->kind == OpenFile::kPipe || owner_of(fd, *f.get()) == OpenFile::kTerminal);
+    return f && (f->sock || f->pipe || owner_of(fd, *f.get()) == OpenFile::kTerminal);
 }
+
+constexpr uint32_t kFileBufMin = 2048, kFileBufMax = 65536;
 
 constexpr krnl_file std_stream(int fd) {
     krnl_file f{};
@@ -867,58 +845,88 @@ ssize_t read(int fd, void* buf, size_t count) {
     const FileRef f = need_file(fd);
     if (!f) { errno = EBADF; return -1; }
     if (f->sock) return recv(fd, buf, count, 0);
-    const Position held(f);
-    const ssize_t r = read_at(fd, buf, count, f->offset);
-    if (r > 0) f->offset += static_cast<uint32_t>(r);
+    usr::FilePosition pos(libc_ring(), fd, !is_stream(fd));
+    const ssize_t r = read_at(fd, buf, count, pos.at);
+    if (r > 0) pos.at += static_cast<size_t>(r);
     return r;
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
-    const FileRef f = need_file(fd);
-    if (!f) { errno = EBADF; return -1; }
+    if (!need_file(fd)) { errno = EBADF; return -1; }
     if (is_stream(fd)) { errno = ESPIPE; return -1; }
-    const Position held(f);
-    int64_t base = 0;
+    if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END) { errno = EINVAL; return -1; }
+    const auto result = [](int64_t to) -> off_t {
+        if (to < 0) errno = EINVAL;
+        return to < 0 ? -1 : to;
+    };
+    uint64_t at = 0;
+    if (whence == SEEK_CUR && offset == 0) {
+        (void)usr::file_position(libc_ring(), fd, abi::kPositionGet, at);
+        return result(static_cast<int64_t>(at));
+    }
     if (whence == SEEK_SET) {
-        base = 0;
-    } else if (whence == SEEK_CUR) {
-        base = static_cast<int64_t>(f->offset);
-    } else if (whence == SEEK_END) {
-        struct stat st{};
-        if (tracked(f) && stat(f->path, &st) == 0) {
-            base = static_cast<int64_t>(st.st_size);
-        } else {
-            base = static_cast<int64_t>(f->offset);
-        }
-    } else {
-        errno = EINVAL;
+        at = static_cast<uint64_t>(offset);
+        if (offset >= 0) (void)usr::file_position(libc_ring(), fd, abi::kPositionSet, at);
+        return result(offset);
+    }
+    usr::FilePosition pos(libc_ring(), fd);
+    const uint64_t base = whence == SEEK_END ? usr::file_size(libc_ring(), fd, pos.at) : pos.at;
+    const int64_t to = static_cast<int64_t>(base) + offset;
+    if (to >= 0) pos.at = static_cast<uint64_t>(to);
+    return result(to);
+}
+
+int ftruncate(int fd, off_t length) {
+    if (!need_file(fd)) { errno = EBADF; return -1; }
+    if (length < 0 || is_stream(fd)) { errno = EINVAL; return -1; }
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kFtruncate, static_cast<uint32_t>(fd), 0, 0, 0, 11);
+    sq.offset = static_cast<uint64_t>(length);
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    return r < 0 ? static_cast<int>(io_result(r)) : 0;
+}
+
+static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullptr) {
+    abi::StatInfo ki{};
+    abi::Sqe sq = sqe;
+    sq.aux[0] = reinterpret_cast<uintptr_t>(&ki);
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r < 0) {
+        errno = (r == abi::kErrAgain) ? ETIMEDOUT : ENOENT;
         return -1;
     }
-    const int64_t np = base + offset;
-    if (np < 0) { errno = EINVAL; return -1; }
-    f->offset = static_cast<uint32_t>(np);
-    return static_cast<off_t>(np);
+    st->st_ino = ki.inode;
+    st->st_mode = (ki.kind == 2u) ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
+    st->st_size = ki.size;
+    st->st_blocks = ki.blocks;
+    if (kind) *kind = ki.kind;
+    return 0;
 }
 
 int fstat(int fd, struct stat* st) {
-    const FileRef f(fd);
-    if (!st || !tracked(f)) {
+    const FileRef f = need_file(fd);
+    if (!st || !f) {
         errno = EBADF;
         return -1;
     }
-    return stat(f->path, st);
+    uint32_t kind = 0;
+    const int r = stat_of(usr::make_sqe(abi::OpCode::kStat, static_cast<uint32_t>(fd), 0, 0, 0, 11), st, &kind);
+    const bool by_path = (r != 0 || kind == 4) && tracked(f) && stat(f->path, st) == 0; // servers of other files know paths only
+    if (r != 0 && !by_path) return -1;
+    if (f->pipe) st->st_mode = S_IFIFO | 0600u;
+    else if (owner_of(fd, *f.get()) == OpenFile::kTerminal) st->st_mode = S_IFCHR | 0620u;
+    return 0;
 }
 
 int lstat(const char* path, struct stat* st) { return stat(path, st); }
 
 ssize_t pread(int fd, void* buf, size_t count, size_t offset) {
     if (is_stream(fd)) { errno = ESPIPE; return -1; }
-    return read_at(fd, buf, count, static_cast<uint32_t>(offset));
+    return read_at(fd, buf, count, offset);
 }
 
 ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
     if (is_stream(fd)) { errno = ESPIPE; return -1; }
-    return write_at(fd, buf, count, static_cast<uint32_t>(offset));
+    return write_at(fd, buf, count, offset);
 }
 
 // Where output for descriptor 1 or 2 goes when that is not open
@@ -935,9 +943,10 @@ ssize_t write(int fd, const void* buf, size_t count) {
     const FileRef f = need_file(fd);
     if (!f) return write_at(fd == 1 || fd == 2 ? console_fd() : fd, buf, count, 0);
     if (f->sock) return send(fd, buf, count, 0);
-    const Position held(f);
-    const ssize_t r = write_at(fd, buf, count, f->offset);
-    if (r > 0) f->offset += static_cast<uint32_t>(r);
+    usr::FilePosition pos(libc_ring(), fd, !is_stream(fd));
+    const ssize_t r = write_at(fd, buf, count, pos.at);
+    if (r > 0) pos.at += static_cast<size_t>(r);
+    if (r > 0 && f->append) pos.at = usr::file_size(libc_ring(), fd, pos.at);
     return r;
 }
 
@@ -1041,20 +1050,7 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
 
 int stat(const char* path, struct stat* st) {
     if (!path || !st) { errno = EINVAL; return -1; }
-    abi::StatInfo ki{};
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                static_cast<uint32_t>(strlen(path)), 0, 11);
-    sq.aux[0] = reinterpret_cast<uintptr_t>(&ki);
-    const int32_t r = ring_call_retry(libc_ring(), sq);
-    if (r < 0) {
-        errno = (r == abi::kErrAgain) ? ETIMEDOUT : ENOENT;
-        return -1;
-    }
-    st->st_ino = ki.inode;
-    st->st_mode = (ki.kind == 2u) ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
-    st->st_size = ki.size;
-    st->st_blocks = ki.blocks;
-    return 0;
+    return stat_of(usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)), 0, 11), st);
 }
 
 int mkdir(const char* path, uint32_t /*mode*/) {
@@ -1170,13 +1166,13 @@ pid_t fork(void) {
         t_shm_buf = nullptr; // the mappings stayed with the parent
         krnl_libc::sock_release_buffer(false);
         const auto free_stream = [](krnl_file& f) {
+            f.copied = f.unread() != 0;
             if (f.owner == krnl_libc::t_self) return;
             f.owner = nullptr;
             f.lock.reset();
         };
         for (krnl_file* f : kStdStreams) free_stream(*f);
         for (krnl_file* f = g_streams; f; f = f->next) free_stream(*f);
-        for (int i = 0; i < g_file_slots; ++i) if (g_files[i]) g_files[i]->position.reset();
         for (Lock* l : kForkLocks) l->reset();
         if (krnl_libc::g_exiting_thread != krnl_libc::t_self) krnl_libc::g_exiting.reset();
     } else {
@@ -1513,20 +1509,30 @@ static FILE* new_stream(int fd) {
 
 FILE* fopen(const char* path, const char* mode) {
     if (!path || !mode) return nullptr;
-    int flags = O_RDONLY;
-    if (mode[0] == 'w') flags = O_WRONLY | O_CREAT | O_TRUNC;
-    else if (mode[0] == 'a') flags = O_WRONLY | O_CREAT | O_APPEND;
-    else if (mode[0] == 'r' && (mode[1] == '+' || (mode[1] == 'b' && mode[2] == '+'))) flags = O_RDWR;
+    int flags = strchr(mode, '+') ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY;
+    if (mode[0] == 'w') flags |= O_CREAT | O_TRUNC;
+    else if (mode[0] == 'a') flags |= O_CREAT | O_APPEND;
+    else if (mode[0] != 'r') { errno = EINVAL; return nullptr; }
     if (strchr(mode, 'e')) flags |= O_CLOEXEC;
     const int fd = open(path, flags);
     if (fd < 0) return nullptr;
     FILE* f = new_stream(fd);
     if (!f) close(fd);
+    else if (mode[0] == 'a' && !is_stream(fd)) (void)lseek(fd, 0, SEEK_END);
     return f;
 }
 
 FILE* fdopen(int fd, const char* /*mode*/) {
     return fd < 0 ? nullptr : new_stream(fd);
+}
+
+// Ends the buffered input of a file: its position is where the stream is.
+static int stop_reading(FILE* f) {
+    const uint32_t unread = f->copied ? 0 : f->unread();
+    f->rbuf_len = f->rbuf_at = 0;
+    if (f->rbuf_cap > kFileBufMin) f->rbuf_cap = kFileBufMin;
+    f->unget_ch = -1;
+    return unread && lseek(f->fd, -static_cast<off_t>(unread), SEEK_CUR) < 0 ? EOF : 0;
 }
 
 int fclose(FILE* stream) {
@@ -1539,9 +1545,10 @@ int fclose(FILE* stream) {
     int rc;
     {
         StreamGuard g(stream);
+        if (!is_stream(stream->fd)) (void)stop_reading(stream);
         free(stream->rbuf);
         stream->rbuf = nullptr;
-        stream->rbuf_cap = stream->rbuf_len = 0;
+        stream->rbuf_cap = stream->rbuf_len = stream->rbuf_at = 0;
         rc = close(stream->fd);
     }
     if (!stream->is_std) free(stream);
@@ -1549,45 +1556,35 @@ int fclose(FILE* stream) {
 }
 
 namespace {
-constexpr uint32_t kFileBufMin = 2048, kFileBufMax = 65536;
-
 // The buffered input at the position, read now if there is none; 0 at the end and after errors.
 size_t file_fill(FILE* f, const uint8_t** at) {
-    if (f->rbuf_len && f->offset - f->rbuf_off < f->rbuf_len) {
-        *at = f->rbuf + (f->offset - f->rbuf_off);
-        return f->rbuf_len - (f->offset - f->rbuf_off);
-    }
+    *at = f->rbuf + f->rbuf_at;
+    if (f->unread()) return f->unread();
     if (f->eof) return 0;
-    const bool sequential = f->rbuf_len && f->offset == f->rbuf_off + f->rbuf_len;
+    const bool sequential = f->rbuf_len != 0;
     uint32_t cap = f->rbuf_cap ? f->rbuf_cap : kFileBufMin;
     if (sequential && cap < kFileBufMax) cap *= 2;
-    f->rbuf_len = 0;
+    f->rbuf_len = f->rbuf_at = 0;
+    f->copied = false;
     if (cap != f->rbuf_cap || !f->rbuf) {
         auto* bigger = static_cast<uint8_t*>(realloc(f->rbuf, cap));
         if (bigger) f->rbuf = bigger, f->rbuf_cap = cap;
         else if (!f->rbuf) errno = ENOMEM;
     }
-    const ssize_t r = f->rbuf ? read_at(f->fd, f->rbuf, f->rbuf_cap, f->offset) : -1;
+    const ssize_t r = f->rbuf ? read(f->fd, f->rbuf, f->rbuf_cap) : -1;
     if (r < 0) f->err = true;
     if (r == 0) f->eof = true;
     if (r <= 0) return 0;
-    f->rbuf_off = f->offset;
     f->rbuf_len = static_cast<uint32_t>(r);
     *at = f->rbuf;
     return f->rbuf_len;
 }
 
-// Explicit seeks, writes and flushes drop buffered input, so re-reads always reach the file.
-void file_drop_rbuf(FILE* f) {
-    f->rbuf_len = 0;
-    if (f->rbuf_cap > kFileBufMin) f->rbuf_cap = kFileBufMin;
-}
 } // namespace
 
 int fflush(FILE* stream) {
     StreamGuard g(stream);
-    if (stream && stream->rbuf_len && !is_stream(stream->fd)) file_drop_rbuf(stream);
-    return 0;
+    return stream && stream->rbuf_len && !is_stream(stream->fd) ? stop_reading(stream) : 0;
 }
 int fileno(FILE* stream) { return stream ? stream->fd : -1; }
 int setvbuf(FILE* /*stream*/, char* /*buf*/, int /*mode*/, size_t /*size*/) { return 0; }
@@ -1599,26 +1596,19 @@ int fseek(FILE* stream, long offset, int whence) {
     if (!stream) return -1;
     StreamGuard g(stream);
     if (is_stream(stream->fd)) { errno = ESPIPE; return -1; }
-    int64_t base = 0;
-    if (whence == SEEK_SET) base = 0;
-    else if (whence == SEEK_CUR) base = static_cast<int64_t>(stream->offset);
-    else if (whence == SEEK_END) {
-        struct stat st{};
-        if (fstat(stream->fd, &st) == 0) base = static_cast<int64_t>(st.st_size);
-        else base = static_cast<int64_t>(stream->offset);
-    } else return -1;
-    const int64_t np = base + static_cast<int64_t>(offset);
-    if (np < 0) return -1;
-    file_drop_rbuf(stream);
-    stream->offset = static_cast<uint32_t>(np);
+    if (whence == SEEK_CUR) offset -= static_cast<long>(stream->unread()) + (stream->unget_ch >= 0);
+    if (lseek(stream->fd, offset, whence) < 0) return -1;
+    stream->rbuf_len = stream->rbuf_at = 0; // lseek counted what was unread
+    (void)stop_reading(stream);
     stream->eof = false;
-    stream->unget_ch = -1;
     return 0;
 }
 
 long ftell(FILE* stream) {
     if (!stream) return -1L;
-    return static_cast<long>(stream->offset);
+    StreamGuard g(stream);
+    const off_t at = lseek(stream->fd, 0, SEEK_CUR);
+    return at < 0 ? -1L : static_cast<long>(at) - static_cast<long>(stream->unread()) - (stream->unget_ch >= 0);
 }
 
 void rewind(FILE* stream) {
@@ -1638,14 +1628,12 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     }
     while (done < want) {
         const uint8_t* at = nullptr;
-        const bool buffered = stream->rbuf_len && stream->offset - stream->rbuf_off < stream->rbuf_len;
-        if (!buffered && !stream->eof && want - done >= (stream->rbuf_cap ? stream->rbuf_cap : kFileBufMin)) {
-            const ssize_t r = read_at(stream->fd, dst + done, want - done, stream->offset);
+        if (!stream->unread() && !stream->eof && want - done >= (stream->rbuf_cap ? stream->rbuf_cap : kFileBufMin)) {
+            const ssize_t r = read(stream->fd, dst + done, want - done);
             if (r < 0) stream->err = true;
             if (r == 0) stream->eof = true;
             if (r <= 0) break;
             done += static_cast<size_t>(r);
-            stream->offset += static_cast<uint32_t>(r);
             continue;
         }
         size_t n = file_fill(stream, &at);
@@ -1653,7 +1641,7 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
         if (n > want - done) n = want - done;
         memcpy(dst + done, at, n);
         done += n;
-        stream->offset += static_cast<uint32_t>(n);
+        stream->rbuf_at += static_cast<uint32_t>(n);
     }
     return done / size;
 }
@@ -1687,13 +1675,10 @@ size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
     if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
     StreamGuard g(stream);
     const size_t total = size * nmemb;
-    if (stream->rbuf_len && !is_stream(stream->fd)) file_drop_rbuf(stream);
-    const ssize_t w = stream->is_std
-        ? write(stream->fd, ptr, total)
-        : write_at(stream->fd, ptr, total, stream->offset);
+    if (stream->rbuf_len && !is_stream(stream->fd)) (void)stop_reading(stream);
+    const ssize_t w = write(stream->fd, ptr, total);
     if (w < 0 || static_cast<size_t>(w) < total) stream->err = true;
     if (w <= 0) return 0;
-    stream->offset += static_cast<uint32_t>(w);
     return static_cast<size_t>(w) / size;
 }
 
@@ -1717,7 +1702,7 @@ char* fgets(char* s, int size, FILE* stream) {
         if (const void* nl = memchr(at, '\n', part)) part = static_cast<size_t>(static_cast<const uint8_t*>(nl) - at) + 1u;
         memcpy(s + n, at, part);
         n += part;
-        stream->offset += static_cast<uint32_t>(part);
+        stream->rbuf_at += static_cast<uint32_t>(part);
     }
     s[n] = '\0';
     return s;
@@ -1934,13 +1919,12 @@ int system(const char* command) {
     size_t len = 0;
     char* args = joined(argv, '\0', &len);
     if (!args) { errno = ENOMEM; return -1; }
-    // The position of a file is known to this process only, so files are not passed on.
-    auto stream = [](int fd) { return is_stream(fd) ? fd : -1; };
+    auto opened = [](int fd) { return need_file(fd) ? fd : -1; };
     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
                                 sizeof(kShMod) - 1, 2u | abi::kSpawnArgv, 240);
     sp.aux[0] = reinterpret_cast<uintptr_t>(args);
     sp.aux[1] = len;
-    sp.aux[2] = abi::spawn_stdio(stream(0), stream(1), stream(2));
+    sp.aux[2] = abi::spawn_stdio(opened(0), opened(1), opened(2));
     const int32_t pid = usr::ring_call(libc_ring(), sp);
     free(args);
     if (pid < 0) return static_cast<int>(io_result(pid));
@@ -2021,3 +2005,14 @@ int mprotect(void* addr, size_t len, int prot) {
 }
 
 } // extern "C"
+
+void krnl_libc::sync_streams() {
+    const auto sync = [](FILE* f) {
+        const krnl_libc::Thread* owner = __atomic_load_n(&f->owner, __ATOMIC_RELAXED);
+        if ((owner && owner != t_self) || !f->unread() || is_stream(f->fd)) return; // another thread may wait for input
+        (void)stop_reading(f);
+    };
+    Guard g(g_streams_lock);
+    for (FILE* f : kStdStreams) sync(f);
+    for (FILE* f = g_streams; f; f = f->next) sync(f);
+}

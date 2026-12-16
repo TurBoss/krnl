@@ -241,6 +241,17 @@ void shader_destroy(Device& d, HwShader* s) {
     gpu::destroy(s);
 }
 
+void work_hook(Device& d) {
+    fbdev(d).hw_work = [](FbDev* self, uint32_t n, GpuWork& w) {
+        Device& dv = dev(self);
+        Engine* const engines[] = {dv.rcs, dv.bcs};
+        if (n >= sizeof(engines) / sizeof(*engines)) return false;
+        Engine* e = engines[n];
+        w = e ? GpuWork{e->work, e->seqno + 1, request_seqno(*e), seqno_done(*e)} : GpuWork{};
+        return true;
+    };
+}
+
 bool render_init(Device& d) {
     if (!d.rcs || !d.rcs->ok) return false;
     auto* r = gpu::make<Render>();

@@ -4,19 +4,23 @@
 
 #pragma once
 
+#include "drivers/fb_drv.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
 namespace fb::intel {
 
-inline constexpr uint32_t kHangUs = 2000000;         // without any progress
+inline constexpr uint32_t kHangUs = 2000000;         // without any progress, unless the driver sets another limit
 inline constexpr uint32_t kHangLookUs = kHangUs / 8; // a blocking wait looks this often
 
 // Looks at an engine with unfinished work, only when somebody asks for a fence: nothing wakes an idle machine for it.
 // Device: rd() and sys. base: registers of the engine. fence: the newest one reached.
 class HangWatch {
 public:
-    // While the caller blocks, every kHangLookUs; true when nothing moved for kHangUs. Sleeps end early, so the clock counts.
+    explicit constexpr HangWatch(uint32_t limit_us = kHangUs) : limit_(limit_us) {}
+
+    // While the caller blocks, every kHangLookUs; true when nothing moved for the limit. Sleeps end early, so the clock counts.
     template <class Device> bool look(const Device& d, uint32_t base, bool render, uint32_t fence) {
         const uint64_t now = d.sys.now_us(), gone = now ? now - last_ : kHangLookUs;
         last_ = now;
@@ -48,17 +52,36 @@ private:
         // A long pause of the caller says little about the engine.
         still_ = units & ~units_ ? 0 : still_ + (gone < kHangLookUs ? static_cast<uint32_t>(gone) : kHangLookUs);
         units_ |= units;
-        return still_ >= kHangUs;
+        return still_ >= limit_;
     }
 
     static constexpr uint32_t kInstdone = 0x6c, kActhd = 0x74;
     // They move while one long draw or dispatch runs: primitives, invocations of VS, GS, clipper and PS, GPGPU threads
     static constexpr uint32_t kCounter[] = {0x2318, 0x2320, 0x2328, 0x2338, 0x2348, 0x2290};
     static constexpr size_t kPlaces = 2 + sizeof(kCounter) / sizeof(*kCounter);
+    uint32_t limit_;
     uint64_t last_ = 0;
     uint32_t at_[kPlaces] = {}, units_ = 0, still_ = 0;
     uint32_t skip_ = 0, fast_ = 0; // polls without a look at the clock, more of them while polls follow quickly
     bool armed_ = false;
+};
+
+// The request every reset of an engine found unfinished. They only grow, so the first reset after some work began
+// tells whether it was lost.
+class ResetLog {
+public:
+    uint32_t count() const { return count_; }
+    void add(uint32_t hung) {
+        if (hung_.size() == count_++) (void)hung_.push(hung);
+    }
+    // Of work that began after `since` resets and ends with request seqno; without memory for the log all counts as lost
+    bool lost(uint32_t since, uint32_t seqno) const {
+        return since < count_ && (since >= hung_.size() || static_cast<int32_t>(seqno - hung_[since]) >= 0);
+    }
+
+private:
+    gpu::Vec<uint32_t> hung_;
+    uint32_t count_ = 0;
 };
 
 } // namespace fb::intel

@@ -561,8 +561,8 @@ template <class Type> bool lines(int fd, Type type) {
     constexpr const char* kTyped[] = {"late\n", "\x04"};
     constexpr const char* kGot[] = {"late\n", ""};
     for (int i = 0; i < 2; ++i) {
-        Later typist([&] { return type(kTyped[i]); });
         const uint64_t t0 = now_us();
+        Later typist([&] { return type(kTyped[i]); });
         const bool ok = gets(kGot[i]) && now_us() - t0 >= kStep;
         if (!typist.good() || !ok) return false;
     }

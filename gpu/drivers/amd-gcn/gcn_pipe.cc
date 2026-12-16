@@ -3732,7 +3732,7 @@ bool query_end_hook(FbDev* self, P::Query* hq) {
     return true;
 }
 
-bool query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
+QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
     GcnDev* d = gcn_dev(self);
     GcnQuery* q = gq(hq);
     auto collect = [&] {
@@ -3760,12 +3760,12 @@ bool query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
         return q->pend.empty();
     };
     if (!collect()) {
-        if (!wait) return false;
+        if (!wait) return QueryState::kPending;
         gcn_wait_idle(&d->base);
-        if (!collect()) return no(d, "query results lost");
+        if (!collect()) return (void)no(d, "query results lost"), QueryState::kLost;
     }
     value = q->total;
-    return true;
+    return QueryState::kReady;
 }
 
 } // namespace

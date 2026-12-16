@@ -1,0 +1,38 @@
+# File positions: kFilePosition, O_APPEND
+
+`include/abi/ring.h` has the exact fields of the operations below.
+
+## Programs
+
+- The kernel keeps one position for each open file. Descriptors made by `kDup2`, `kFork` and `kSpawn` share it, and it
+  survives `kExec`. Pipes, sockets and terminals have none: `kErrInval`.
+- `kRead` and `kWrite` do not use it, they name their offset in `aux[1]`. A program gets the position, reads or writes
+  there and sets the new one. With `kPositionHold` others wait in between, so a transfer of several requests is not
+  mixed with one of another thread or process.
+- `kPositionSet` ends the hold, as do closing the last descriptor, `kExec` and the end of the thread. Files of
+  `kServeFiles` servers and of `/boot` can be held. Other files may make a reader wait for ever, so they are not held.
+- A thread that holds a position gets its signals when it has set it: a handler may write to the same file. Signals
+  that end the process act at once.
+- `usr::FilePosition`, `usr::write_all` and `usr::FileReader` in `user/common/file_position.h` do this for programs
+  without libc.
+- `kStat` with `addr` = 0 asks for the open file, also after it was renamed.
+
+## libc
+
+- `read`, `write` and `lseek` use the position of the kernel, streams use these. A stream reads ahead; `fflush`,
+  `fclose` and `exit` set the position back to where the program stopped reading. In the child of a fork, input that the
+  parent had read ahead does not count.
+- `system()` passes on descriptors 0 to 2 whatever they are. Call `fflush(stdin)` before it if the command shall go
+  on reading where the stream is.
+- The shell opens the files of `<`, `>` and `>>` and passes them on without a process in between.
+
+## Services
+
+A file system registers with `kServeFiles`. It then gets
+
+- `kStat` with a `fid` instead of a path. The reply is the same.
+- `kIpcFlagAppend` in `reserved` of writes to files opened with `kOpenAppend`: the data goes to the end of the file,
+  whatever `file_offset` is. Appends of several open files do not overwrite each other. A `write()` of more than
+  2 KiB is several requests, between which others can append.
+
+`filetest` checks all this on `/fs` and `/ext2/tmp`.

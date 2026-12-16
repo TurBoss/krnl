@@ -142,6 +142,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             set_info(d, d.status);
         }
     }
+    work_hook(d);
     d.status = "ok";
     set_info(d, " ok");
     b.hw_info = d.info;

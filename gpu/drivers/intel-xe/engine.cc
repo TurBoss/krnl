@@ -293,7 +293,7 @@ bool engine_reset(Engine& e) {
     if (e.resetting) return e.ok = false;
     e.resetting = true;
     e.watch.restart();
-    const uint32_t last = e.seqno + (e.open ? 1u : 0u), lost = last - ld(hws(e) + kHwsSeqno);
+    const uint32_t last = e.seqno + (e.open ? 1u : 0u), hung = ld(hws(e) + kHwsSeqno) + 1, lost = last + 1 - hung, work = e.work;
     wr(e, kMiMode, reg::masked_en(kStopRing));
     wr(e, kRingMode, reg::masked_en(kPrefetchDisable)); // Wa_22011802037, with the wait for pending force wakes
     (void)d.wait(e.base + kMiMode, kModeIdle, kModeIdle, 100000);
@@ -335,7 +335,9 @@ bool engine_reset(Engine& e) {
         ok = e.setup(d);
     }
     e.ok = ok, e.resetting = false;
+    e.work = work, e.reset_log.add(hung);
     d.log(e.name, ~0ull, ok ? ": reset, lost requests " : ": reset failed, lost requests ", lost);
+    if (d.base.gpu_reset) d.base.gpu_reset(&d.base, {ok, true, e.kind == EngineKind::kRender ? 0u : 1u, hung, last});
     return ok;
 }
 
@@ -434,6 +436,11 @@ bool seqno_passed(Engine& e, uint32_t s) {
     return static_cast<int32_t>(e.done - s) >= 0;
 }
 
+uint32_t seqno_done(Engine& e) {
+    if (e.done != e.seqno && !(e.seqno & 31)) e.done = ld(hws(e) + kHwsSeqno);
+    return e.done;
+}
+
 void engine_dump(Engine& e) {
     Device& d = *e.d;
     d.log(e.name, ~0ull, ": HEAD ", rd(e, kRingHead));
@@ -481,6 +488,7 @@ bool ring_begin(Engine& e, uint32_t n) {
     const uint32_t bytes = n * 4 + 64;
     if (!e.ok || bytes > half) return false;
     e.touched = 0;
+    ++e.work;
     if (!ring_enter(e, e.tail / half)) return false;
     if (e.resets != resets) return ring_begin(e, n);
     if (e.tail + bytes > e.ring_bytes) {
@@ -566,6 +574,7 @@ bool request_batch(Engine& e, uint64_t va) {
     bbs.pack(w);
     for (uint32_t x : w) ring_emit(e, x);
     ring_emit(e, kMiNoop);
+    ++e.work;
     return ++e.open < kMaxBatches || request_flush(e);
 }
 

@@ -4,6 +4,9 @@
 
 #include "abi/cursor.h"
 #include "abi/drm.h"
+#include "abi/endian.h"
+#include "drivers/ati-radeon/mmio.h"
+#include "drivers/ati-radeon/state.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/pm4.h"
@@ -17,6 +20,8 @@
 
 namespace fb {
 namespace {
+
+using namespace radeon;
 
 // --- MMIO Register Offsets (BAR2) ---
 constexpr uintptr_t kRegClockCntlIndex    = 0x0008;
@@ -33,6 +38,7 @@ constexpr uintptr_t kRegPaletteIndex      = 0x00B0;
 constexpr uintptr_t kRegPaletteData       = 0x00B4;
 constexpr uintptr_t kRegRbbmSoftReset     = 0x00F0;
 constexpr uintptr_t kRegConfigMemSize     = 0x00F8;
+constexpr uintptr_t kRegHostPathCntl      = 0x0130;
 constexpr uintptr_t kRegMcFbLocation      = 0x0148;
 
 constexpr uintptr_t kRegCrtcHTotalDisp    = 0x0200;
@@ -142,7 +148,7 @@ constexpr uintptr_t kRegPpTxFormat1       = 0x1C70;
 constexpr uintptr_t kRegPpTxOffset1       = 0x1C74;
 constexpr uintptr_t kRegPpTxCBlend1       = 0x1C78;
 constexpr uintptr_t kRegPpTxABlend1       = 0x1C7C;
-constexpr uintptr_t kRegRb3dPlaneMask     = 0x1C84;
+constexpr uintptr_t kRegRb3dPlaneMask     = 0x1D84;
 constexpr uintptr_t kRegPpTexSize0        = 0x1D04;
 constexpr uintptr_t kRegPpTexPitch0       = 0x1D08;
 constexpr uintptr_t kRegPpTexSize1        = 0x1D0C;
@@ -163,7 +169,9 @@ constexpr uintptr_t kRegSeVfCntl          = 0x2084;
 constexpr uintptr_t kRegSeCntlStatus      = 0x2140;
 constexpr uintptr_t kRegReTopLeft         = 0x26C0;
 constexpr uintptr_t kRegReMisc            = 0x26C4;
-constexpr uintptr_t kRegReAuxScissorCntl  = 0x26F0;
+constexpr uintptr_t kRegReStippleAddr     = 0x1CC8;
+constexpr uintptr_t kRegReStippleData     = 0x1CCC;
+constexpr uintptr_t kRegRb3dZCacheCtl     = 0x3254;
 constexpr uintptr_t kRegRb3dDstCacheMode  = 0x3258;
 constexpr uintptr_t kRegRb3dDstCacheCtl   = 0x325C;
 
@@ -199,7 +207,10 @@ constexpr uint32_t kRbbmFifoMask          = 0x7Fu;
 constexpr uint32_t kRbbmGuiActive         = 1u << 31;
 
 constexpr uint32_t kDstCacheFlushAll      = 0x0Fu;       // RB2D/RB3D_DC_FLUSH | DC_FREE
-constexpr uint32_t kDstCacheBusy          = 1u << 31;    // RB2D/RB3D_DC_BUSY
+constexpr uint32_t kDstCacheBusy          = 1u << 31;    // RB2D/RB3D_DC_BUSY, RB3D_ZC_BUSY
+constexpr uint32_t kZCacheFlushAll        = 5u;          // RB3D_ZC_FLUSH | ZC_FREE
+constexpr uint32_t kWait2dClean = 1u << 16, kWait3dClean = 1u << 17; // WAIT_UNTIL: idle and the caches written back
+constexpr uint32_t kHdpReadInvalidate     = 1u << 27;    // HOST_PATH_CNTL: CPU reads fetch VRAM again
 
 // DP_GUI_MASTER_CNTL flags
 constexpr uint32_t kGmcSrcPitchOffCntl    = 1u << 0;
@@ -250,7 +261,7 @@ constexpr uint32_t kCArgT1Color           = 12u;
 constexpr uint32_t kCArgT1Alpha           = 13u;
 constexpr uint32_t kCCompArgA             = 1u << 15;
 constexpr uint32_t kBlendCtlAdd           = 0u << 18;
-constexpr uint32_t kBlendCtlBlend         = 3u << 18; // A * C + (1 - A) * B
+constexpr uint32_t kBlendCtlBlend         = 3u << 18; // B * C + A * (1 - C)
 constexpr uint32_t kScale1x               = 0u << 21;
 constexpr uint32_t kScale2x               = 1u << 21;
 constexpr uint32_t kClampTx               = 1u << 23;
@@ -371,12 +382,17 @@ struct RadeonDev {
     uint32_t      last_txpitch[2]  = {0xFFFFFFFFu, 0xFFFFFFFFu};
     uint32_t      last_txcblend[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
     uint32_t      last_txablend[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    // 3D registers the pipe commands sent last
+    bool          pipe_valid = false, pipe_stipple_valid = false;
+    Regs          pipe_regs;
+    uint32_t      pipe_stipple[32] = {};
 };
 
 RadeonDev g_radeon{};
 
 void radeon_invalidate_cache(RadeonDev* r) {
     r->reg_cache_valid = false;
+    r->pipe_valid = r->pipe_stipple_valid = false;
     r->last_rb3d_cntl  = 0xFFFFFFFFu;
     r->last_blendcntl  = 0xFFFFFFFFu;
     r->last_zstencil   = 0xFFFFFFFFu;
@@ -400,16 +416,6 @@ void radeon_invalidate_cache(RadeonDev* r) {
         r->last_txcblend[i] = 0xFFFFFFFFu;
         r->last_txablend[i] = 0xFFFFFFFFu;
     }
-}
-
-inline void rad_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-
-inline uint32_t r32(uintptr_t mmio, uintptr_t off) {
-    return mmio_r32(mmio, off);
-}
-inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
-    mmio_w32(mmio, off, v);
-    rad_mb();
 }
 
 RadeonChipset radeon_classify(uint16_t dev_id) {
@@ -478,6 +484,7 @@ bool radeon_probe_edid(uintptr_t mmio, EdidModeInfo* out) {
 // --- Forward Declarations ---
 void radeon_init_2d(RadeonDev* r);
 void radeon_engine_reset(RadeonDev* r);
+void radeon_wait_idle(FbDev* self);
 
 void radeon_wait_fifo(uintptr_t mmio, uint32_t entries) {
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
@@ -486,14 +493,16 @@ void radeon_wait_fifo(uintptr_t mmio, uint32_t entries) {
 }
 
 void radeon_flush_caches_mmio(uintptr_t mmio) {
-    w32(mmio, kRegRb2dDstCacheCtl, kDstCacheFlushAll);
-    for (uint32_t spin = 0; spin < 10000u; ++spin) {
-        if ((r32(mmio, kRegRb2dDstCacheCtl) & kDstCacheBusy) == 0u) break;
-    }
-    w32(mmio, kRegRb3dDstCacheCtl, kDstCacheFlushAll);
-    for (uint32_t spin = 0; spin < 10000u; ++spin) {
-        if ((r32(mmio, kRegRb3dDstCacheCtl) & kDstCacheBusy) == 0u) break;
-    }
+    auto flush = [mmio](uintptr_t reg, uint32_t how) {
+        w32(mmio, reg, how);
+        for (uint32_t spin = 0; spin < 10000u && (r32(mmio, reg) & kDstCacheBusy); ++spin) {}
+    };
+    flush(kRegRb2dDstCacheCtl, kDstCacheFlushAll);
+    flush(kRegRb3dDstCacheCtl, kDstCacheFlushAll);
+    flush(kRegRb3dZCacheCtl, kZCacheFlushAll);
+    const uint32_t hdp = r32(mmio, kRegHostPathCntl);
+    w32(mmio, kRegHostPathCntl, hdp | kHdpReadInvalidate);
+    w32(mmio, kRegHostPathCntl, hdp);
 }
 
 // --- Bus-Mastering Command Processor (CP) Ring Buffer + IRQ Fence + Reset ---
@@ -654,12 +663,16 @@ void radeon_wait_idle_mmio(RadeonDev* r) {
     radeon_flush_caches_mmio(mmio);
 }
 
+// Both engines idle with what they drew in memory, before anything queued after this
+void radeon_sync_engines(RadeonDev* r) {
+    r->cp_3d_dirty = false;
+    radeon_emit_reg(r, kRegRb3dDstCacheCtl, kDstCacheFlushAll);
+    radeon_emit_reg(r, kRegRb3dZCacheCtl, kZCacheFlushAll);
+    radeon_emit_reg(r, kRegWaitUntil, kWait2dClean | kWait3dClean);
+}
+
 void radeon_cp_flush_3d(RadeonDev* r) {
-    if (r->cp_enabled && r->cp_3d_dirty) {
-        r->cp_3d_dirty = false;
-        radeon_emit_reg(r, kRegWaitUntil, 1u << 17); // WAIT_3D_IDLECLEAN
-        radeon_emit_reg(r, kRegRb3dDstCacheCtl, kDstCacheFlushAll);
-    }
+    if (r->cp_3d_dirty) radeon_sync_engines(r);
 }
 
 void radeon_wait_idle(FbDev* self) {
@@ -671,18 +684,11 @@ void radeon_wait_idle(FbDev* self) {
     radeon_wait_idle_mmio(r);
 }
 
-inline uint64_t radeon_hw_pitch_bytes(uint32_t pitch_px, uint32_t bpp_bytes) {
-    return (static_cast<uint64_t>(pitch_px) * bpp_bytes + 63u) & ~uint64_t(63u);
-}
-
-inline uint32_t radeon_pitch_offset_bpp(uint32_t mc_base, uint32_t vram_off, uint32_t pitch_px, uint32_t bpp_bytes) {
-    const uint32_t pitch_64b = ((pitch_px * bpp_bytes) + 63u) >> 6; // pitch in 64-byte units
-    const uint32_t off_1k    = (mc_base + vram_off) >> 10;          // offset in 1 KiB units
-    return (pitch_64b << 22) | (off_1k & 0x3FFFFFu);
-}
-
-inline uint32_t radeon_pitch_offset(uint32_t mc_base, uint32_t vram_off, uint32_t pitch_px) {
-    return radeon_pitch_offset_bpp(mc_base, vram_off, pitch_px, 4u);
+// Pitch in units of 64 bytes and address in units of 1 KiB; what the address has below that is added to x
+inline uint32_t radeon_pitch_offset(const RadeonDev* r, uint32_t off, uint32_t pitch, uint32_t cpp, uint32_t& x) {
+    const uint32_t at = r->mc_fb_base + off;
+    x += (at & 1023u) / cpp;
+    return (pitch >> 6) << 22 | (at >> 10 & 0x3FFFFFu);
 }
 
 void radeon_init_2d(RadeonDev* r) {
@@ -700,26 +706,56 @@ void radeon_init_2d(RadeonDev* r) {
 }
 
 // --- 2D Hardware Acceleration ---
+// Pitches are in bytes and multiples of 64; the bits of planes are written
+void radeon_fill(RadeonDev* r, uint32_t off, uint32_t pitch, uint32_t cpp, const pipe::Rect& to, uint32_t value, uint32_t planes) {
+    if (!planes) return;
+    radeon_cp_flush_3d(r);
+    radeon_invalidate_cache(r);
+    uint32_t x = to.x;
+    radeon_emit_reg(r, kRegDpGuiMasterCntl, kGmcDstPitchOffCntl | (cpp == 2u ? kGmcDst16Bpp : kGmcDst32Bpp) | kGmcBrushSolidColor |
+                                                kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
+    radeon_emit_reg(r, kRegDstPitchOffset, radeon_pitch_offset(r, off, pitch, cpp, x));
+    radeon_emit_reg(r, kRegDpWriteMask, planes);
+    radeon_emit_reg(r, kRegDpBrushFrgdClr, value);
+    radeon_emit_reg(r, kRegDpCntl, 3u); // DST_X_LEFT_TO_RIGHT | DST_Y_TOP_TO_BOTTOM
+    radeon_emit_reg(r, kRegDstYX, to.y << 16 | x);
+    radeon_emit_reg(r, kRegDstHeightWidth, to.h << 16 | to.w);
+    if (planes != ~0u) radeon_emit_reg(r, kRegDpWriteMask, ~0u);
+    if (!r->cp_enabled) radeon_wait_idle(&r->base);
+}
+
+void radeon_copy(RadeonDev* r, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t src, uint32_t spitch, uint32_t sx, uint32_t sy,
+                 uint32_t w, uint32_t h, uint32_t cpp) {
+    radeon_cp_flush_3d(r);
+    radeon_invalidate_cache(r);
+    uint32_t dir = 3u;
+    if (dst == src) { // from the far end where the rectangles may overlap
+        if (dy > sy) dir &= ~2u, sy += h - 1u, dy += h - 1u;
+        if (dx > sx) dir &= ~1u, sx += w - 1u, dx += w - 1u;
+    }
+    radeon_emit_reg(r, kRegDpGuiMasterCntl, kGmcSrcPitchOffCntl | kGmcDstPitchOffCntl | (cpp == 2u ? kGmcDst16Bpp : kGmcDst32Bpp) |
+                                                kGmcSrcDatatypeColor | kGmcRop3SrcCopy | kGmcDpSrcSourceMem | kGmcClrCmpCntlDis | kGmcAuxClipDis);
+    radeon_emit_reg(r, kRegSrcPitchOffset, radeon_pitch_offset(r, src, spitch, cpp, sx));
+    radeon_emit_reg(r, kRegDstPitchOffset, radeon_pitch_offset(r, dst, dpitch, cpp, dx));
+    radeon_emit_reg(r, kRegDpCntl, dir);
+    radeon_emit_reg(r, kRegSrcYX, sy << 16 | sx);
+    radeon_emit_reg(r, kRegDstYX, dy << 16 | dx);
+    radeon_emit_reg(r, kRegDstHeightWidth, h << 16 | w);
+    if (!r->cp_enabled) radeon_wait_idle(&r->base);
+}
+
+// Rectangle of a buffer the 2D engine can address
+bool radeon_rect_ok(const RadeonDev* r, uint32_t off, uint32_t pitch_px, uint32_t cpp, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * cpp) & 63u) != 0u || x > pitch_px || w > pitch_px - x || y > 8191u || h > 8191u) return false;
+    return uint64_t{off} + (uint64_t{y} + h) * pitch_px * cpp <= r->base.vram_bytes;
+}
+
 bool radeon_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                          uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     if (w == 0u || h == 0u) return true;
     auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u || x > pitch_px || w > pitch_px - x) return false;
-    const uint64_t hw_pitch = radeon_hw_pitch_bytes(pitch_px, 4u);
-    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(y) + h) * hw_pitch > r->base.vram_bytes) {
-        return false;
-    }
-    radeon_cp_flush_3d(r);
-    radeon_invalidate_cache(r);
-    radeon_emit_reg(r, kRegDpGuiMasterCntl,
-        kGmcDstPitchOffCntl | kGmcDst32Bpp | kGmcBrushSolidColor |
-        kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
-    radeon_emit_reg(r, kRegDstPitchOffset, radeon_pitch_offset(r->mc_fb_base, dst_vram_off, pitch_px));
-    radeon_emit_reg(r, kRegDpBrushFrgdClr, rgb & 0x00FFFFFFu);
-    radeon_emit_reg(r, kRegDpCntl, 3u); // DST_X_LEFT_TO_RIGHT | DST_Y_TOP_TO_BOTTOM
-    radeon_emit_reg(r, kRegDstYX, (y << 16) | (x & 0xFFFFu));
-    radeon_emit_reg(r, kRegDstHeightWidth, (h << 16) | (w & 0xFFFFu));
-    if (!r->cp_enabled) radeon_wait_idle(self);
+    if (!radeon_rect_ok(r, dst_vram_off, pitch_px, 4u, x, y, w, h)) return false;
+    radeon_fill(r, dst_vram_off, pitch_px * 4u, 4u, {x, y, w, h}, rgb & 0x00FFFFFFu, ~0u);
     return true;
 }
 
@@ -727,34 +763,8 @@ bool radeon_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off
                        uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     if (w == 0u || h == 0u) return true;
     auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u || dx > pitch_px || w > pitch_px - dx ||
-        sx > pitch_px || w > pitch_px - sx) return false;
-    const uint64_t hw_pitch = radeon_hw_pitch_bytes(pitch_px, 4u);
-    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(dy) + h) * hw_pitch > r->base.vram_bytes) {
-        return false;
-    }
-    if (static_cast<uint64_t>(src_vram_off) + (static_cast<uint64_t>(sy) + h) * hw_pitch > r->base.vram_bytes) {
-        return false;
-    }
-    radeon_cp_flush_3d(r);
-    radeon_invalidate_cache(r);
-    uint32_t dir = 3u;
-    uint32_t sx_eff = sx, sy_eff = sy, dx_eff = dx, dy_eff = dy;
-    if (dst_vram_off == src_vram_off) {
-        if (dy > sy) { dir &= ~2u; sy_eff += h - 1u; dy_eff += h - 1u; }
-        if (dx > sx) { dir &= ~1u; sx_eff += w - 1u; dx_eff += w - 1u; }
-    }
-    radeon_emit_reg(r, kRegDpGuiMasterCntl,
-        kGmcSrcPitchOffCntl | kGmcDstPitchOffCntl | kGmcDst32Bpp |
-        kGmcSrcDatatypeColor | kGmcRop3SrcCopy | kGmcDpSrcSourceMem |
-        kGmcClrCmpCntlDis | kGmcAuxClipDis);
-    radeon_emit_reg(r, kRegSrcPitchOffset, radeon_pitch_offset(r->mc_fb_base, src_vram_off, pitch_px));
-    radeon_emit_reg(r, kRegDstPitchOffset, radeon_pitch_offset(r->mc_fb_base, dst_vram_off, pitch_px));
-    radeon_emit_reg(r, kRegDpCntl, dir);
-    radeon_emit_reg(r, kRegSrcYX, (sy_eff << 16) | (sx_eff & 0xFFFFu));
-    radeon_emit_reg(r, kRegDstYX, (dy_eff << 16) | (dx_eff & 0xFFFFu));
-    radeon_emit_reg(r, kRegDstHeightWidth, (h << 16) | (w & 0xFFFFu));
-    if (!r->cp_enabled) radeon_wait_idle(self);
+    if (!radeon_rect_ok(r, dst_vram_off, pitch_px, 4u, dx, dy, w, h) || !radeon_rect_ok(r, src_vram_off, pitch_px, 4u, sx, sy, w, h)) return false;
+    radeon_copy(r, dst_vram_off, pitch_px * 4u, dx, dy, src_vram_off, pitch_px * 4u, sx, sy, w, h, 4u);
     return true;
 }
 
@@ -763,12 +773,7 @@ bool radeon_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
                              uint32_t fg_rgb, uint32_t bg_rgb,
                              const uint8_t* bits, size_t bits_len) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (!bits || w == 0u || h == 0u || (w & 7u) != 0u || pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u) return false;
-    if (x > pitch_px || w > pitch_px - x) return false;
-    const uint64_t hw_pitch = radeon_hw_pitch_bytes(pitch_px, 4u);
-    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(y) + h) * hw_pitch > r->base.vram_bytes) {
-        return false;
-    }
+    if (!bits || w == 0u || h == 0u || (w & 7u) != 0u || !radeon_rect_ok(r, dst_vram_off, pitch_px, 4u, x, y, w, h)) return false;
     const size_t row_bytes = w / 8u;
     const size_t need_bytes = row_bytes * h;
     if (bits_len < need_bytes) return false;
@@ -786,7 +791,7 @@ bool radeon_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
         kGmcSrcDatatypeMonoFgBg | kGmcRop3SrcCopy | kGmcDpSrcSourceHost |
         kGmcClrCmpCntlDis | kGmcAuxClipDis);
     w32(mmio, kRegDpDatatype, r32(mmio, kRegDpDatatype) | kDpBytePixOrder);
-    w32(mmio, kRegDstPitchOffset, radeon_pitch_offset(r->mc_fb_base, dst_vram_off, pitch_px));
+    w32(mmio, kRegDstPitchOffset, radeon_pitch_offset(r, dst_vram_off, pitch_px * 4u, 4u, x));
     w32(mmio, kRegDpSrcFrgdClr, fg_rgb & 0x00FFFFFFu);
     w32(mmio, kRegDpSrcBkgdClr, bg_rgb & 0x00FFFFFFu);
     w32(mmio, kRegDpWriteMask, 0xFFFFFFFFu);
@@ -827,23 +832,8 @@ bool radeon_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                          uint32_t w, uint32_t h, uint16_t z16) {
     if (w == 0u || h == 0u) return true;
     auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 2u) & 63u) != 0u || w > pitch_px || h > 4095u) return false;
-    const uint64_t hw_pitch = radeon_hw_pitch_bytes(pitch_px, 2u);
-    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * hw_pitch > r->base.vram_bytes) {
-        return false;
-    }
-    radeon_cp_flush_3d(r);
-    radeon_invalidate_cache(r);
-    radeon_emit_reg(r, kRegDpGuiMasterCntl,
-        kGmcDstPitchOffCntl | kGmcDst16Bpp | kGmcBrushSolidColor |
-        kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
-    radeon_emit_reg(r, kRegDstPitchOffset, radeon_pitch_offset_bpp(r->mc_fb_base, z_vram_off, pitch_px, 2u));
-    radeon_emit_reg(r, kRegDpWriteMask, 0xFFFFFFFFu);
-    radeon_emit_reg(r, kRegDpBrushFrgdClr, static_cast<uint32_t>(z16));
-    radeon_emit_reg(r, kRegDpCntl, 3u);
-    radeon_emit_reg(r, kRegDstYX, 0u);
-    radeon_emit_reg(r, kRegDstHeightWidth, (h << 16) | (w & 0xFFFFu));
-    if (!r->cp_enabled) radeon_wait_idle(self);
+    if (!radeon_rect_ok(r, z_vram_off, pitch_px, 2u, 0, 0, w, h)) return false;
+    radeon_fill(r, z_vram_off, pitch_px * 2u, 2u, {0, 0, w, h}, z16, ~0u);
     return true;
 }
 
@@ -851,27 +841,8 @@ bool radeon_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                            uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) {
     if (w == 0u || h == 0u) return true;
     auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u || w > pitch_px || h > 4095u) return false;
-    const uint64_t hw_pitch = radeon_hw_pitch_bytes(pitch_px, 4u);
-    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * hw_pitch > r->base.vram_bytes) {
-        return false;
-    }
-    const uint32_t wmask = ((clear_mask & 1u) ? 0x00FFFFFFu : 0u) |
-                           ((clear_mask & 2u) ? 0xFF000000u : 0u);
-    if (wmask == 0u) return true;
-    radeon_cp_flush_3d(r);
-    radeon_invalidate_cache(r);
-    radeon_emit_reg(r, kRegDpGuiMasterCntl,
-        kGmcDstPitchOffCntl | kGmcDst32Bpp | kGmcBrushSolidColor |
-        kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
-    radeon_emit_reg(r, kRegDstPitchOffset, radeon_pitch_offset(r->mc_fb_base, z_vram_off, pitch_px));
-    radeon_emit_reg(r, kRegDpWriteMask, wmask);
-    radeon_emit_reg(r, kRegDpBrushFrgdClr, z24_s8);
-    radeon_emit_reg(r, kRegDpCntl, 3u);
-    radeon_emit_reg(r, kRegDstYX, 0u);
-    radeon_emit_reg(r, kRegDstHeightWidth, (h << 16) | (w & 0xFFFFu));
-    radeon_emit_reg(r, kRegDpWriteMask, 0xFFFFFFFFu);
-    if (!r->cp_enabled) radeon_wait_idle(self);
+    if (!radeon_rect_ok(r, z_vram_off, pitch_px, 4u, 0, 0, w, h)) return false;
+    radeon_fill(r, z_vram_off, pitch_px * 4u, 4u, {0, 0, w, h}, z24_s8, (clear_mask & 1u ? 0x00FFFFFFu : 0u) | (clear_mask & 2u ? 0xFF000000u : 0u));
     return true;
 }
 
@@ -1124,7 +1095,7 @@ void radeon_setup_tmu(RadeonDev* r, uint32_t unit,
     const uint32_t lh = rad_log2(tex_h) & 0xFu;
     txfmt |= (lw << 8) | (lh << 12) | (lw << 16) | (lh << 20);
     if (!is_pot) txfmt |= (1u << 7); // TXFORMAT_NON_POWER2
-    txfmt |= ((unit & 1u) << 24);    // ST_ROUTE_STQ0 / ST_ROUTE_STQ1
+    txfmt |= ((unit & 1u) << 24) | (1u << 31); // ST_ROUTE_STQ0 / ST_ROUTE_STQ1 | PERSPECTIVE_ENABLE
 
     uint32_t txfilt = filter_lin ? 1u : 0u; // MAG_FILTER
     if (use_mip) {
@@ -1133,10 +1104,10 @@ void radeon_setup_tmu(RadeonDev* r, uint32_t unit,
     } else {
         txfilt |= filter_lin ? (1u << 1) : (0u << 1); // MIN_FILTER_LINEAR : NEAREST
     }
-    if (clamp_u)       txfilt |= (2u << 6); // CLAMP_S_CLAMP_LAST
-    else if (mirror_u) txfilt |= (1u << 6); // CLAMP_S_MIRROR
-    if (clamp_v)       txfilt |= (2u << 9); // CLAMP_T_CLAMP_LAST
-    else if (mirror_v) txfilt |= (1u << 9); // CLAMP_T_MIRROR
+    if (clamp_u)       txfilt |= (2u << 23); // CLAMP_S_CLAMP_LAST
+    else if (mirror_u) txfilt |= (1u << 23); // CLAMP_S_MIRROR
+    if (clamp_v)       txfilt |= (2u << 27); // CLAMP_T_CLAMP_LAST
+    else if (mirror_v) txfilt |= (1u << 27); // CLAMP_T_MIRROR
 
     const uint32_t row_bytes = tex_w * bpp_bytes;
     const uint32_t txpitch = (row_bytes >= 32u) ? (row_bytes - 32u) : 0u;
@@ -1234,18 +1205,17 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
     radeon_set_reg(r, r->last_zstencil, kRegRb3dZStencilCntl, zst);
     if (stencil_on) {
         const uint32_t srm = static_cast<uint32_t>(r->stencil_ref) |
-                             (static_cast<uint32_t>(r->stencil_mask) << 8) |
-                             (static_cast<uint32_t>(r->stencil_writemask) << 16);
+                             (static_cast<uint32_t>(r->stencil_mask) << 16) |
+                             (static_cast<uint32_t>(r->stencil_writemask) << 24);
         radeon_set_reg(r, r->last_stencilref, kRegRb3dStencilRefMsk, srm);
     }
     radeon_set_reg(r, r->last_blendcntl, kRegRb3dBlendCntl, bcntl);
     if (!r->reg_cache_valid) {
-        radeon_emit_reg(r, kRegWaitUntil, (1u << 16) | (1u << 17)); // WAIT_2D_IDLECLEAN | WAIT_3D_IDLECLEAN
+        radeon_emit_reg(r, kRegWaitUntil, kWait2dClean | kWait3dClean);
         radeon_emit_reg(r, kRegRb3dDstCacheMode, 0u);
         radeon_emit_reg(r, kRegRb3dPlaneMask, 0xFFFFFFFFu);
         radeon_emit_reg(r, kRegRb3dRopCntl, 0x00000C00u); // ROP_COPY
         radeon_emit_reg(r, kRegReMisc, 0u);
-        radeon_emit_reg(r, kRegReAuxScissorCntl, 0u);
         radeon_emit_reg(r, kRegSeVportXScale, f2u(1.0f));
         radeon_emit_reg(r, kRegSeVportXOffset, f2u(0.0f));
         radeon_emit_reg(r, kRegSeVportYScale, f2u(1.0f));
@@ -1254,7 +1224,7 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
         radeon_emit_reg(r, kRegSeVportZOffset, f2u(0.0f));
         radeon_emit_reg(r, kRegSeZBiasFactor, 0u);
         radeon_emit_reg(r, kRegSeZBiasConstant, 0u);
-        radeon_emit_reg(r, kRegSeCoordFmt, 0u);
+        radeon_emit_reg(r, kRegSeCoordFmt, kSeCoordValue);
         radeon_emit_reg(r, kRegSeCntlStatus, kSeTclBypass);
     }
     radeon_set_reg(r, r->last_pp_misc, kRegPpMisc, pp_misc);
@@ -1299,7 +1269,7 @@ void radeon_setup_stage1_blend(RadeonDev* r, uint32_t tex1_flags) {
     uint32_t ablend1;
     if ((tex1_flags & abi::kDualTex1Decal) != 0u) {
         // GL_DECAL: T1_ALPHA * T1_COLOR + (1 - T1_ALPHA) * CURRENT_COLOR
-        cblend1 = kCArgT1Alpha | (kCArgCurrentColor << 5) | (kCArgT1Color << 10) |
+        cblend1 = kCArgCurrentColor | (kCArgT1Color << 5) | (kCArgT1Alpha << 10) |
                   kBlendCtlBlend | kScale1x | kClampTx;
         ablend1 = (kAArgCurrentAlpha << 8) | kBlendCtlAdd | kScale1x | kClampTx;
     } else if ((tex1_flags & abi::kDualTex1Add) != 0u) {
@@ -1644,6 +1614,322 @@ bool radeon_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t
     return true;
 }
 
+// --- PipeLevel::kFixed: triangles of the shared T&L layer, clears, textures and blits of the pipe commands ---
+
+bool radeon_tiled_depth(const RadeonDev* r) { return r->chipset != RadeonChipset::kRv100; }
+
+// First pixel of a surface and its pitch in bytes; `tiled`: a depth buffer in macro tiles
+bool radeon_surface(const RadeonDev* r, const pipe::Surface& s, uint32_t& off, uint32_t& pitch, bool& tiled) {
+    const pipe::FmtInfo& fi = pipe::fmt_info(s.fmt);
+    tiled = fi.kind == pipe::kDepth && radeon_tiled_depth(r);
+    off = static_cast<uint32_t>(s.mem.vram), pitch = s.pitch;
+    if (!s.pitch) {
+        pipe::Texture t;
+        t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.levels = s.levels;
+        const Layout layout(t, tiled);
+        off += layout.offset(s.level) + s.layer * layout.offset(s.levels), pitch = layout.pitch(s.level);
+    } else if (tiled && !s.driver_zs) {
+        return false;
+    }
+    return !(pitch & 63u) && pitch / fi.bytes >= 32u && s.width <= kMaxDim && s.height <= kMaxDim;
+}
+
+// Part of a w x h target inside the scissor, false: none
+bool radeon_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r) {
+    r = {0, 0, w, h};
+    if (!st.scissor_en) return w && h;
+    const pipe::Rect& s = st.scissor;
+    if (s.x >= w || s.y >= h || !s.w || !s.h) return false;
+    r = {s.x, s.y, s.w < w - s.x ? s.w : w - s.x, s.h < h - s.y ? s.h : h - s.y};
+    return true;
+}
+
+// Hardware state of one batch and the layout of its vertices
+struct RadeonDraw {
+    Regs regs;
+    uint32_t stipple[32];
+    uint32_t vtx_fmt = kVtxBase, vtx_dwords = 6;
+};
+
+constexpr uint32_t kStateDwords = (kStateRegs + 33u + 3u) * 2u;
+
+// Sends what the card does not have yet; the caller has reserved kStateDwords
+void radeon_pipe_state(RadeonDev* r, const RadeonDraw& d) {
+    if (r->reg_cache_valid) radeon_invalidate_cache(r);
+    const Regs& to = d.regs;
+    Regs& has = r->pipe_regs;
+    // a new target: the old one may be a texture now
+    const bool all = !r->pipe_valid || has.v[kRbColorOffset] != to.v[kRbColorOffset] || has.v[kRbDepthOffset] != to.v[kRbDepthOffset];
+    if (all) radeon_sync_engines(r);
+    for (uint32_t i = 0; i < kStateRegs; ++i)
+        if (all || has.v[i] != to.v[i]) radeon_emit_reg(r, reg_addr(i), to.v[i]);
+    has = to, r->pipe_valid = true;
+    if (!(to.v[kPpCntl] & kPpStipple)) return;
+    if (r->pipe_stipple_valid && !__builtin_memcmp(r->pipe_stipple, d.stipple, sizeof(d.stipple))) return;
+    radeon_emit_reg(r, kRegReStippleAddr, 0u);
+    for (uint32_t i = 0; i < 32u; ++i) radeon_emit_reg(r, kRegReStippleData, r->pipe_stipple[i] = d.stipple[i]);
+    r->pipe_stipple_valid = true;
+}
+
+// Triangles of verts vertices. vertex(i, put) puts the dwords of one.
+template <typename F>
+void radeon_pipe_tris(RadeonDev* r, const RadeonDraw& d, uint32_t verts, F&& vertex) {
+    const uint32_t most = (kCpRingDwords - kStateDwords - 32u) / d.vtx_dwords / 3u * 3u;
+    for (uint32_t done = 0; done < verts;) {
+        const uint32_t n = verts - done < most ? verts - done : most, payload = 2u + n * d.vtx_dwords;
+        radeon_cp_reserve(r, kStateDwords + 1u + payload); // a flush later on could lose the state in an engine reset
+        radeon_pipe_state(r, d);
+        const uint32_t vf_cntl = n << 16 | kVfRadeonMode | kVfPrimWalkRing | kVfPrimTypeTriList;
+        if (r->cp_enabled) {
+            radeon_cp_push_raw(r, pm4_type3(kCpOpDrawImmd, payload));
+            radeon_cp_push_raw(r, d.vtx_fmt);
+            radeon_cp_push_raw(r, vf_cntl);
+        } else {
+            radeon_emit_reg(r, kRegSeVtxFmt, d.vtx_fmt);
+            radeon_emit_reg(r, kRegSeVfCntl, vf_cntl);
+        }
+        uint32_t room = 0;
+        auto put = [r, &room](uint32_t v) {
+            if (r->cp_enabled) return radeon_cp_push_raw(r, v);
+            if (!room) radeon_wait_fifo(r->mmio, room = 32u);
+            w32(r->mmio, kRegSePortData0, v), --room;
+        };
+        for (uint32_t i = 0; i < n; ++i) vertex(done + i, put);
+        done += n;
+        r->cp_3d_dirty = true;
+    }
+}
+
+void radeon_base_regs(const pipe::Rect& clip, Regs& g) {
+    g[kPpCntl] = kPpScissor, g[kRbCntl] = kRbPlaneMaskEn | kRbZBlock16;
+    g[kSeCntl] = kSeCntlValue, g[kSeCoordFmt] = kSeCoordValue, g[kSeCntlStatus] = kSeBypass;
+    g[kReTopLeft] = clip.y << 16 | clip.x, g[kReWidthHeight] = (clip.y + clip.h - 1u) << 16 | (clip.x + clip.w - 1u);
+    g[kReMisc] = 1u << 16; // the leftmost pixel of the stipple is the top bit
+}
+
+// Addresses of the targets; without a colour buffer the depth buffer is in its place, with no planes to write
+bool radeon_target_regs(const RadeonDev* r, const pipe::Surface& color, const pipe::Surface& zs, Regs& g) {
+    uint32_t off = 0, pitch = 0, cpp = 4;
+    bool tiled;
+    if (zs.valid()) {
+        if (!radeon_surface(r, zs, off, pitch, tiled)) return pipe_decline(r->base, "draw: depth buffer", zs.width);
+        cpp = pipe::fmt_info(zs.fmt).bytes;
+        g[kRbDepthOffset] = r->mc_fb_base + off, g[kRbDepthPitch] = pitch / cpp;
+    }
+    uint32_t format = cpp == 2u ? color_format(PipeFmt::kB5G6R5Unorm) : color_format(PipeFmt::kB8G8R8A8Unorm);
+    if (color.valid()) {
+        if (!radeon_surface(r, color, off, pitch, tiled)) return pipe_decline(r->base, "draw: colour buffer", color.width);
+        format = color_format(color.fmt), cpp = pipe::fmt_info(color.fmt).bytes;
+        if (!format) return pipe_decline(r->base, "draw: colour format", static_cast<uint32_t>(color.fmt));
+    }
+    g[kRbCntl] |= format | (cpp == 2u ? kRbRound : 0u);
+    g[kRbColorOffset] = r->mc_fb_base + off, g[kRbColorPitch] = pitch / cpp;
+    return true;
+}
+
+bool radeon_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
+    auto* r = reinterpret_cast<RadeonDev*>(self);
+    const bool all = c.mask & abi::kPipeClearNoMasks;
+    pipe::Rect to;
+    if (const pipe::Surface& s = st.color[0]; (c.mask & abi::kPipeClearColor) && st.ncolor && s.valid()) {
+        uint32_t off, pitch;
+        bool tiled;
+        if (!radeon_surface(r, s, off, pitch, tiled)) return pipe_decline(*self, "clear: colour buffer", s.width);
+        const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
+        uint32_t px = pack_constant(c.color);
+        if (cpp == 2u) {
+            auto field = [&c](uint32_t i, float max) { return static_cast<uint32_t>(fm::iround(fm::clamp(c.color[i], 0.0f, 1.0f) * max)); };
+            px = field(0, 31.0f) << 11 | field(1, 63.0f) << 5 | field(2, 31.0f), px |= px << 16;
+        }
+        if (radeon_clip_rect(st, s.width, s.height, to))
+            radeon_fill(r, off, pitch, cpp, to, px, plane_mask(s.fmt, all ? 15u : st.blend[0].color_mask));
+    }
+    const pipe::Surface& zs = st.zs;
+    if (!(c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) || !zs.valid()) return true;
+    // Depth and stencil as a rectangle of the 3D engine, which knows the tiles
+    const bool z = (c.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write), z24 = zs.fmt == PipeFmt::kZ24UnormS8Uint;
+    const uint32_t planes = z24 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
+    RadeonDraw d;
+    if (!radeon_clip_rect(st, zs.width, zs.height, to) || (!z && !planes)) return true;
+    radeon_base_regs(to, d.regs);
+    if (!radeon_target_regs(r, {}, zs, d.regs)) return false;
+    d.regs[kPpMisc] = kCmpAlways << 8;
+    d.regs[kRbBlendCntl] = 33u << 16 | 32u << 24, d.regs[kRbRopCntl] = 12u << 8;
+    d.regs[kRbCntl] |= (z ? kRbZ : 0u) | (planes ? kRbStencil : 0u);
+    d.regs[kRbZsCntl] = (z24 ? kZs24 : 0u) | kCmpAlways << 4 | kCmpAlways << 12 | (planes ? 0x222u << 16 : 0u) | (z ? kZsZWrite : 0u);
+    d.regs[kRbStencilRef] = c.stencil | 255u << 16 | planes << 24;
+    d.regs[kPpCntl] |= kPpBlend0, d.regs.unit(0, kTxColorBlend) = kTxClamp | kTxColorPrimary, d.regs.unit(0, kTxAlphaBlend) = kTxClamp | kTxAlphaPrimary;
+    const float x[2] = {static_cast<float>(to.x), static_cast<float>(to.x + to.w)}, y[2] = {static_cast<float>(to.y), static_cast<float>(to.y + to.h)};
+    radeon_pipe_tris(r, d, 6, [&](uint32_t i, auto& put) {
+        const uint32_t corner = i < 3u ? i : i - 2u; // 0 1 2, 1 2 3
+        put(fm::bits(x[corner & 1u] + kSubpixel)), put(fm::bits(y[corner >> 1] + kSubpixel)), put(fm::bits(fm::clamp(c.depth, 0.0f, 1.0f)));
+        put(fm::bits(1.0f)), put(0u), put(0xff000000u);
+    });
+    return true;
+}
+
+// False: nothing to draw, or with `failed` set nothing the hardware can do
+bool radeon_prepare(RadeonDev* r, const pipe::State& st, const tnl::Batch& b, RadeonDraw& d, uint32_t& units, uint32_t& with_q, bool& failed) {
+    const FbDev* dev = &r->base;
+    const pipe::Surface &zs = st.zs, none{}, &color = st.ncolor ? st.color[0] : none;
+    failed = true;
+    if (!color.valid() && !zs.valid()) return pipe_decline(*dev, "draw: no target");
+    uint32_t w = kMaxDim, h = kMaxDim;
+    if (color.valid()) w = color.width, h = color.height;
+    if (zs.valid()) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
+    pipe::Rect clip;
+    if (!radeon_clip_rect(st, w, h, clip)) return failed = false;
+    radeon_base_regs(clip, d.regs);
+    if (!radeon_target_regs(r, color, zs, d.regs)) return false;
+    failed = false;
+
+    units = tnl::tex_units(st);
+    if (units >> kUnits) note(dev, "another texture unit"), units &= (1u << kUnits) - 1u;
+    with_q = 0;
+    for (uint32_t u = 0; u < kUnits; ++u) {
+        if (!(units >> u & 1u)) continue;
+        const pipe::TexBinding& tb = st.tex[1][u];
+        if (!texture_ok(tb.tex)) {
+            note(dev, "texture of this size or format"), units &= ~(1u << u);
+            continue;
+        }
+        texture_regs(dev, tb, u, r->mc_fb_base, d.regs);
+        if (texel_coords(tb)) d.regs[kSeCoordFmt] |= kSeTexels0 << u;
+        bool q = tb.tex.target == PipeTexTarget::kCube; // has r in its place
+        for (uint32_t i = 0; i < b.verts && !q; ++i) q = b.tex(i, u)[3] != 1.0f;
+        d.vtx_fmt |= vtx_st(u) | (q ? vtx_q(u) : 0u), d.vtx_dwords += q ? 3u : 2u, with_q |= uint32_t{q} << u;
+    }
+    combiner_regs(dev, st, units, d.regs);
+    fragment_regs(dev, st, r->chipset == RadeonChipset::kR100, d.regs);
+    if (b.fill && (st.rs.flags & abi::kPipeRsPolyStipple)) d.regs[kPpCntl] |= kPpStipple, stipple_rows(st, h, d.stipple);
+    return true;
+}
+
+bool radeon_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    auto* r = reinterpret_cast<RadeonDev*>(self);
+    RadeonDraw d;
+    uint32_t units, with_q;
+    bool failed;
+    if (!radeon_prepare(r, st, b, d, units, with_q, failed)) return !failed;
+    radeon_pipe_tris(r, d, b.verts, [&](uint32_t i, auto& put) {
+        const tnl::Vertex& v = b.vertex(i);
+        put(fm::bits(v.x + kSubpixel)), put(fm::bits(v.y + kSubpixel)), put(fm::bits(v.z)), put(fm::bits(v.rhw)), put(v.argb), put(v.spec);
+        for (uint32_t u = 0; u < kUnits; ++u) {
+            if (!(units >> u & 1u)) continue;
+            const float* t = b.tex(i, u);
+            put(fm::bits(t[0])), put(fm::bits(t[1]));
+            if (with_q >> u & 1u) put(fm::bits(t[st.tex[1][u].tex.target == PipeTexTarget::kCube ? 2 : 3]));
+        }
+    });
+    return true;
+}
+
+uint64_t radeon_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
+    const auto* r = reinterpret_cast<const RadeonDev*>(self);
+    const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
+    const bool depth = t.fmt == PipeFmt::kZ16Unorm || t.fmt == PipeFmt::kZ24UnormS8Uint, cube = t.target == PipeTexTarget::kCube;
+    const bool flat = t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::k1D || t.target == PipeTexTarget::kRect;
+    if (!(flat && t.depth == 1) && !(cube && t.depth == 6 && !depth)) return 0;
+    if (t.samples > 1 || t.width > kMaxDim || t.height > kMaxDim || !(sampled_fmt(t.fmt) || depth)) return 0;
+    if ((!pow2(t.width) || !pow2(t.height)) && (t.levels > 1 || cube || fi.compressed)) return 0; // rectangles and render targets
+    return uint64_t{Layout(t, radeon_tiled_depth(r)).offset(t.levels)} * t.depth;
+}
+
+// Window depth buffers get the pitch of their rows, in whole tiles; 0: linear
+uint64_t radeon_pipe_zs_size(FbDev* self, PipeFmt, uint32_t, uint32_t h, uint32_t pitch) {
+    return radeon_tiled_depth(reinterpret_cast<const RadeonDev*>(self)) && !(pitch & 63u) ? depth_size(pitch, h) : 0;
+}
+
+// Bytes through the aperture, which is read and written in words as it may swap them
+void radeon_vram_bytes(RadeonDev* r, uint32_t at, uint8_t* data, uint32_t n, bool write) {
+    while (n) {
+        const uint32_t k = at & 3u, part = n < 4u - k ? n : 4u - k;
+        volatile uint32_t& word = r->base.pixels[at >> 2];
+        uint8_t b[4] = {};
+        if (!write || part < 4u) abi::wr_le32(b, word);
+        __builtin_memcpy(write ? b + k : data, write ? data : b + k, part);
+        if (write) word = abi::rd_le32(b);
+        at += part, data += part, n -= part;
+    }
+}
+
+// Region of a level in rows of memory order
+bool radeon_tex_rows(RadeonDev* r, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                     uint8_t* data, bool write) {
+    const Layout layout(t, radeon_tiled_depth(r));
+    const uint32_t block = layout.block(), cpp = pipe::fmt_info(t.fmt).bytes, pitch = t.pitch ? t.pitch : layout.pitch(level);
+    const uint32_t row = (w + block - 1u) / block * cpp, rows = (h + block - 1u) / block;
+    const uint64_t base = t.mem.vram + layer * uint64_t{layout.offset(t.levels)} + layout.offset(level);
+    if (base + (layout.tiled ? depth_size(pitch, layout.rows(level)) : pitch * layout.rows(level)) > r->base.vram_bytes) return false;
+    x /= block, y /= block;
+    for (uint32_t j = 0; j < rows; ++j, data += row) {
+        if (!layout.tiled) {
+            radeon_vram_bytes(r, static_cast<uint32_t>(base) + (y + j) * pitch + x * cpp, data, row, write);
+            continue;
+        }
+        for (uint32_t i = 0; i < w; ++i) radeon_vram_bytes(r, static_cast<uint32_t>(base) + depth_offset(x + i, y + j, pitch, cpp), data + i * cpp, cpp, write);
+    }
+    rad_mb();
+    return true;
+}
+
+bool radeon_pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                           const void* data) {
+    auto* r = reinterpret_cast<RadeonDev*>(self);
+    radeon_wait_idle(self);
+    r->pipe_valid = false; // the next draw loads the texture again
+    return radeon_tex_rows(r, t, level, layer, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
+}
+
+bool radeon_pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                          void* data) {
+    radeon_wait_idle(self);
+    return radeon_tex_rows(reinterpret_cast<RadeonDev*>(self), t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
+}
+
+// Copies of one format and size; gpu-srv does the others on the CPU
+bool radeon_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, const pipe::Surface& ss, const pipe::Rect& sr,
+                      abi::PipeFilter, bool mirror_x, bool mirror_y) {
+    auto* r = reinterpret_cast<RadeonDev*>(self);
+    uint32_t dst, dpitch, src, spitch;
+    bool tiled;
+    if (mirror_x || mirror_y || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h) return pipe_decline(*self, "blit: scaled, mirrored or converting");
+    if (!radeon_surface(r, ds, dst, dpitch, tiled) || !radeon_surface(r, ss, src, spitch, tiled) || tiled) return pipe_decline(*self, "blit: layout");
+    radeon_copy(r, dst, dpitch, dr.x, dr.y, src, spitch, sr.x, sr.y, sr.w, sr.h, pipe::fmt_info(ds.fmt).bytes);
+    return true;
+}
+
+void radeon_pipe_caps(FbDev* self, abi::PipeCaps& c) {
+    const auto* r = reinterpret_cast<const RadeonDev*>(self);
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed;
+    c.max_tex_size = c.max_cube_size = kMaxDim, c.max_fs_units = kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_point_size = c.max_line_width = fm::bits(64.0f), c.max_aniso = 16;
+    auto bit = [](auto e) { return 1u << static_cast<uint32_t>(e); };
+    c.env_ops = 0xff;
+    c.blend_src = 0x43ff, c.blend_dst = 0x3ff; // the factors blend_cntl() has
+    c.blend_eqs = bit(abi::PipeBlendEq::kAdd) | bit(abi::PipeBlendEq::kSubtract);
+    c.stencil_ops = 0xff;
+    if (r->chipset == RadeonChipset::kR100) c.stencil_ops &= ~(bit(abi::PipeStencilOp::kDecrSat) | bit(abi::PipeStencilOp::kIncrWrap));
+    c.tex_wraps = 0x3f;
+    c.fixed_flags = abi::kPipeFixedCrossbar | abi::kPipeFixedLogicOp | abi::kPipeFixedPolyStipple | abi::kPipeFixedColorMask | abi::kPipeFixedRect;
+    c.target_align = 32; // narrower render targets do not work
+}
+
+uint32_t radeon_pipe_fmt_caps(FbDev*, PipeFmt f) {
+    uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
+    if (sampled_fmt(f)) c |= abi::kFmtCapFilter;
+    if (color_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
+    return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint ? c | abi::kFmtCapRender : c;
+}
+
+void radeon_init_pipe(FbDev& b) {
+    b.pipe_caps = radeon_pipe_caps, b.pipe_fmt_caps = radeon_pipe_fmt_caps;
+    b.pipe_tex_size = radeon_pipe_tex_size, b.pipe_tex_write = radeon_pipe_tex_write, b.pipe_tex_read = radeon_pipe_tex_read;
+    b.pipe_zs_size = radeon_pipe_zs_size;
+    b.pipe_clear = radeon_pipe_clear, b.pipe_blit = radeon_pipe_blit, b.draw_tris = radeon_draw_tris;
+}
+
 } // namespace
 
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -1700,6 +1986,7 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_set_tex_meta       = radeon_hw_set_tex_meta;
     r.base.hw_cursor_set         = radeon_hw_cursor_set;
     r.base.hw_cursor_move        = radeon_hw_cursor_move;
+    radeon_init_pipe(r.base);
 
     // Claim PCI IRQ for CP software-interrupt fence completion.
     if (pinfo.irq != 0u) {

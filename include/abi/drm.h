@@ -32,6 +32,7 @@ enum class DrmOp : uint32_t {
     kFormatCaps   = 14, // Write the PipeFmt capability table to client SHM (cs_shm_id, cs_shm_off, max cs_bytes): the
                         // entry count, then one u32 of kFmtCap* per PipeFmt; resp.size = bytes written. kErrNotImpl:
                         // the pipe does not report them, its formats keep their implied capabilities.
+    kResetStatus  = 15, // Write DrmResetStatus of the calling client to client SHM (cs_shm_id, cs_shm_off)
 };
 
 // kFormatCaps flags of one PipeFmt
@@ -178,7 +179,7 @@ struct alignas(8) DrmResp {
     uint32_t height;     // Active mode height
     uint32_t pitch;      // Bytes per scanline
     uint32_t bpp;        // Bits per pixel
-    uint32_t size;       // BO size in bytes or total VRAM bytes
+    uint32_t size;       // BO size in bytes or total VRAM bytes; kCsSubmit: how often the client lost work (DrmResetStatus)
     uint32_t shm_id;     // Kernel SHM id for kGemFlagShm BO (map via kShmMap)
     uint32_t caps;       // kDrmCap* bitmask
     uint32_t vram_off;   // Offset in hardware VRAM for kGemFlagVram BO
@@ -546,6 +547,7 @@ constexpr uint32_t kPipeFixedLogicOp     = 1u << 2;
 constexpr uint32_t kPipeFixedPolyStipple = 1u << 3; // any pattern
 constexpr uint32_t kPipeFixedColorMask   = 1u << 4;
 constexpr uint32_t kPipeFixedTwoStencil  = 1u << 5; // stencil state for back faces of its own
+constexpr uint32_t kPipeFixedRect        = 1u << 6; // PipeTexTarget::kRect without kPipeFeatNpot
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
 enum class PipeFmt : uint32_t {
@@ -665,12 +667,28 @@ constexpr uint32_t kPipeQueryNow    = 1u << 1; // kPipeQueryBegin of a kTimestam
 constexpr uint32_t kPipeQueryResume = 1u << 0; // kPipeQueryBegin: add to the previous result instead of restarting
 constexpr uint32_t kPipeQueryWait   = 1u << 0; // DrmOp::kPipeQuery: block until the result is available
 
+constexpr uint32_t kPipeQueryReady = 1u; // PipeQueryResult::available: value is final
+constexpr uint32_t kPipeQueryLost  = 2u; // a GPU reset took the work, there will be no value
+
 struct PipeQueryResult {
     uint32_t size;      // sizeof(PipeQueryResult) as written by the server
-    uint32_t available; // value is final
+    uint32_t available; // 0 while the work is not finished, else kPipeQuery*
     uint64_t value;
 };
 static_assert(sizeof(PipeQueryResult) == 16);
+
+// GPU resets that took work of this client, by its part in them. The counts only grow: a context or device keeps those
+// of its creation and compares.
+struct DrmResetStatus {
+    uint32_t size;     // sizeof(DrmResetStatus) as written by the server
+    uint32_t guilty;   // only this client had work in the request that did not complete
+    uint32_t innocent; // its queued work was lost with the work of another client
+    uint32_t unknown;  // several clients shared that request, or the driver cannot tell
+    uint32_t flags;    // kReset*
+    uint32_t reserved;
+};
+static_assert(sizeof(DrmResetStatus) == 24);
+constexpr uint32_t kResetGpuDown = 1u << 0; // a reset failed: the GPU executes nothing any more
 // kPipeCopyTexBuffer flags: direction and the aspect of a packed depth/stencil texel (Z24S8: depth as 4 bytes with
 // the 24-bit value in the low bits, upper byte 0 when read and kept when written; stencil as 1 byte)
 constexpr uint32_t kPipeCopyToBuffer = 1u << 0;

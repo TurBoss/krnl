@@ -213,7 +213,7 @@ void exit(int status) {
             for (size_t i = static_cast<size_t>(__fini_array_end - __fini_array_start); i > 0; --i)
                 __fini_array_start[i - 1]();
         }
-        fflush(nullptr);
+        krnl_libc::sync_streams();
     }
     _exit(status);
 }

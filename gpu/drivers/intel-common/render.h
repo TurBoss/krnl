@@ -204,11 +204,10 @@ struct ComputeSetup {
     uint32_t image_end = 0;        // binding table entries up to the last image
 };
 
-// Counter values at the begin and end of one interval of a draw query, complete once seqno passed.
+// Counter values at the begin and end of one interval of a query, complete with HwQuery::end_seqno.
 struct QuerySlot {
     uint64_t gtt = 0;
     volatile uint32_t* cpu = nullptr;
-    uint32_t seqno = 0;
 };
 struct HwQuery {
     gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
@@ -221,6 +220,7 @@ struct HwQuery {
     uint8_t kind = kCountKinds;           // queries of draws: what they count
     uint32_t end_seqno = 0; // last work before the end: results become available in submission order
     uint32_t blt_seqno = 0; // of the blitter, for fences
+    uint32_t since = 0, blt_since = 0; // resets of both engines when the query was made, a fence begun
     uint64_t total = 0;
 };
 
@@ -427,6 +427,7 @@ bool clock_read(Device& d, uint64_t& ticks); // valid bits as in stored timestam
 
 // render_query.cc
 void query_hook(Device& d);
+void work_hook(Device& d); // what gpu-srv needs to tell clients about lost work
 bool slot_alloc(Device& d, QuerySlot& s); // 16 bytes of GPU and CPU visible memory, returned to Render::qfree
 void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed
 

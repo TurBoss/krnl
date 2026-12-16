@@ -1,7 +1,8 @@
-// Files and descriptors: many at once, shared offsets, inheritance, close-on-exec, large reads and writes
+// Files and descriptors: many at once, shared positions, inheritance, close-on-exec, large reads and writes
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/file_position.h"
 #include "common/ring_client.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
@@ -9,6 +10,7 @@
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/mman.h"
 #include "libc/sys/resource.h"
 #include "libc/sys/socket.h"
 #include "libc/sys/stat.h"
@@ -320,6 +322,197 @@ void shell_command() {
     close(slave), close(master), close(ctl);
 }
 
+// The text of a file, from malloc
+char* contents(const char* path, size_t* len = nullptr) {
+    const int fd = open(path, O_RDONLY);
+    struct stat st = {};
+    if (fd < 0 || fstat(fd, &st) != 0) return nullptr;
+    auto* text = static_cast<char*>(calloc(st.st_size + 1u, 1));
+    const ssize_t n = text ? read(fd, text, st.st_size) : -1;
+    close(fd);
+    if (len) *len = n > 0 ? static_cast<size_t>(n) : 0;
+    return text;
+}
+
+bool holds(const char* path, const char* want) {
+    char* text = contents(path);
+    const bool ok = text && strcmp(text, want) == 0;
+    if (!ok) printf("[filetest] %s has: %s\n", path, text ? text : "nothing");
+    free(text);
+    return ok;
+}
+
+// Runs fn in n processes at once; the sum of their results
+template <typename Fn>
+int in_processes(int n, Fn fn) {
+    int sum = 0;
+    for (int i = 0; i < n; ++i) {
+        const pid_t pid = fork();
+        if (pid == 0) _exit(fn(i));
+        if (pid < 0) ++sum;
+    }
+    for (int i = 0, st = 0; i < n && wait(&st) > 0; ++i) sum += st != 0;
+    return sum;
+}
+
+// system() with files as its standard streams
+int system_with(const char* command, int in, int out) {
+    const int kept[3] = {dup(0), dup(1), dup(2)};
+    dup2(in, 0), dup2(out, 1), dup2(out, 2);
+    const int st = system(command);
+    for (int i = 0; i < 3; ++i) dup2(kept[i], i), close(kept[i]);
+    return st;
+}
+
+abi::IoRing g_handler_ring;
+int g_handler_fd = -1;
+volatile int* g_handled; // shared with the parent
+[[noreturn]] void write_in_handler(uintptr_t) {
+    (void)usr::write_all(g_handler_ring, g_handler_fd, "h", 1);
+    *g_handled = *g_handled + 1;
+    for (;;) (void)usr::ring_call(g_handler_ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 0));
+}
+
+// The processes that have an open file share its position, and write one after the other.
+void positions(const char* dir) {
+    char path[64], other[64], command[300];
+    snprintf(path, sizeof(path), "%s/filetest.pos", dir);
+    snprintf(other, sizeof(other), "%s/filetest.oth", dir);
+    char c = 0;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(write(fd, "ab", 2) == 2 && in_processes(1, [&](int) { return write(fd, "cd", 2) != 2; }) == 0 && lseek(fd, 0, SEEK_CUR) == 4 &&
+          write(fd, "ef", 2) == 2 && holds(path, "abcdef"), "position after a child wrote", fd);
+    check(in_processes(1, [&](int) { return lseek(fd, -4, SEEK_END) != 2; }) == 0 && read(fd, &c, 1) == 1 && c == 'c', "position after a child's lseek", c);
+    check(rename(path, other) == 0 && lseek(fd, 0, SEEK_END) == 6, "end of a renamed file", errno);
+    struct stat st = {};
+    check(fstat(fd, &st) == 0 && st.st_size == 6 && S_ISREG(st.st_mode), "fstat of a renamed file", static_cast<int>(st.st_size));
+    check(fails(lseek(fd, -7, SEEK_END), EINVAL) && lseek(fd, 0, SEEK_CUR) == 6 && fails(lseek(fd, 0, 7), EINVAL), "lseek before the start", errno);
+    close(fd);
+    fd = open(dir, O_RDONLY);
+    check(fd >= 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && close(fd) == 0 && stat(dir, &st) == 0 && S_ISDIR(st.st_mode), "stat of a directory", fd);
+
+    // system()
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(write(fd, "one\ntwo\nthree\nfour\n", 19) == 19 && lseek(fd, 0, SEEK_SET) == 0, "lines", fd);
+    int out = open(other, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(write(out, "start\n", 6) == 6 && read(fd, command, 4) == 4, "before system", out);
+    check(system_with("/boot/filetest --line; /boot/filetest --line", fd, out) == 0 && write(out, "end\n", 4) == 4 && read(fd, &c, 1) == 1 && c == 'f' &&
+          holds(other, "start\ntwo\ntwo\nthree\nthree\nend\n"), "files as streams of system", c);
+    snprintf(command, sizeof(command), "/boot/filetest --copy 1 < %s > %s; /boot/filetest --copy 1 more >> %s", path, other, other);
+    check(system_with(command, fd, out) == 0 && holds(other, "one\ntwo\nthree\nfour\nour\nmore\n"), "redirections of sh", 0);
+    if (access("/ext2/bin/cat", F_OK) == 0) {
+        check(ftruncate(out, 0) == 0 && lseek(out, 0, SEEK_SET) == 0 && lseek(fd, 14, SEEK_SET) == 14, "start again", errno);
+        snprintf(command, sizeof(command), "/ext2/bin/cat %s; /ext2/bin/cat", path);
+        check(system_with(command, fd, out) == 0 && write(out, "end\n", 4) == 4 && holds(other, "one\ntwo\nthree\nfour\nfour\nend\n"), "two programs write one file", 0);
+        snprintf(command, sizeof(command), "/ext2/bin/cat %s > %s; /ext2/bin/cat < %s >> %s", path, other, path, other);
+        check(system_with(command, 0, 1) == 0 && holds(other, "one\ntwo\nthree\nfour\none\ntwo\nthree\nfour\n"), "cat with redirections", 0);
+    }
+    close(out);
+
+    // Streams
+    check(lseek(fd, 0, SEEK_SET) == 0, "lseek", fd);
+    FILE* f = fdopen(dup(fd), "r");
+    char line[16];
+    check(f && fgets(line, sizeof(line), f) && strcmp(line, "one\n") == 0 && ftell(f) == 4 && fflush(f) == 0 && lseek(fd, 0, SEEK_CUR) == 4, "position after fflush", 4);
+    check(f && fgets(line, sizeof(line), f) && strcmp(line, "two\n") == 0 && fseek(f, 1, SEEK_CUR) == 0 && fgetc(f) == 'h' && fclose(f) == 0 && lseek(fd, 0, SEEK_CUR) == 10,
+          "position after fclose", 10);
+    close(fd);
+    f = fopen(path, "w+");
+    check(f && fputs("xyz", f) >= 0 && fseek(f, 1, SEEK_SET) == 0 && fgetc(f) == 'y' && fputs("Z", f) >= 0 && fclose(f) == 0 && holds(path, "xyZ"), "stream w+", errno);
+
+    // O_APPEND
+    fd = open(path, O_RDWR | O_APPEND), out = open(path, O_WRONLY | O_APPEND);
+    check(write(fd, "1", 1) == 1 && write(out, "2", 1) == 1 && write(fd, "3", 1) == 1 && lseek(fd, 0, SEEK_CUR) == 6 && lseek(fd, 0, SEEK_SET) == 0 &&
+          write(fd, "4", 1) == 1 && lseek(fd, 0, SEEK_CUR) == 7 && holds(path, "xyZ1234"), "O_APPEND", errno);
+    close(fd), close(out);
+    f = fopen(path, "a");
+    check(f && ftell(f) == 7 && fputs("5", f) >= 0 && ftell(f) == 8 && fclose(f) == 0 && holds(path, "xyZ12345"), "stream a", errno);
+    fd = open(path, O_WRONLY | O_TRUNC);
+    check(close(fd) == 0 && in_processes(3, [&](int i) {
+        const int own = open(path, O_WRONLY | O_APPEND);
+        char text[9] = {};
+        memset(text, 'a' + i, 8);
+        for (int k = 0; k < 40; ++k) if (write(own, text, 8) != 8) return 1;
+        return 0;
+    }) == 0, "append at once", errno);
+    size_t len = 0, whole = 0;
+    char* text = contents(path, &len);
+    for (size_t i = 0; text && i + 8 <= len; i += 8) whole += memcmp(text + i, text + i + 1, 7) == 0;
+    check(len == 960 && whole == 120, "records of O_APPEND", static_cast<int>(len));
+    free(text);
+
+    // Writes of more than one request at once, with signals
+    constexpr size_t kRecord = 5000;
+    constexpr int kWriters = 3, kRecords = 6;
+    fd = open(path, O_RDWR | O_TRUNC);
+    check(in_processes(kWriters, [&](int i) {
+        char record[kRecord];
+        memset(record, 'a' + i, sizeof(record));
+        for (int k = 0; k < kRecords; ++k) if (write(fd, record, sizeof(record)) != static_cast<ssize_t>(sizeof(record))) return 1;
+        return 0;
+    }) == 0, "write at once", errno);
+    text = contents(path, &len);
+    whole = 0;
+    for (size_t i = 0; text && i + kRecord <= len; i += kRecord) whole += memcmp(text + i, text + i + 1, kRecord - 1) == 0;
+    check(len == kRecord * kWriters * kRecords && whole == kWriters * kRecords, "records of writes at once", static_cast<int>(whole));
+    free(text);
+
+    check(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0, "start again", errno);
+    g_handled = static_cast<volatile int*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    if (g_handled == MAP_FAILED) return check(false, "shared memory", errno);
+    *g_handled = 0;
+    const pid_t writer = fork();
+    if (writer == 0) {
+        char record[kRecord];
+        memset(record, 'w', sizeof(record));
+        usr::ring_init(g_handler_ring);
+        g_handler_fd = fd;
+        (void)usr::ring_call(g_handler_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, reinterpret_cast<uintptr_t>(write_in_handler), 0, 0, 0));
+        for (int k = 0; k < 12; ++k) if (write(fd, record, sizeof(record)) != static_cast<ssize_t>(sizeof(record))) _exit(1);
+        _exit(0);
+    }
+    int end = -1, sent = 0;
+    for (int ms = 0; waitpid(writer, &end, WNOHANG) == 0; ++ms, usleep(1000)) {
+        if (*g_handled == sent && ms > 2) kill(writer, abi::kSigUsr1), ++sent;
+        if (ms == 20000) kill(writer, abi::kSigKill);
+    }
+    text = contents(path, &len);
+    size_t run = 0, handled = 0, broken = 0;
+    for (size_t i = 0; text && i < len; ++i) {
+        if (text[i] == 'w') { ++run; continue; }
+        ++handled, broken += run % kRecord != 0;
+    }
+    check(end == 0 && run == 12 * kRecord && handled > 0 && static_cast<int>(handled) == *g_handled && broken == 0, "writes of a signal handler", static_cast<int>(handled));
+    free(text);
+    munmap(const_cast<int*>(g_handled), 4096);
+
+    // A killed process does not keep the position.
+    for (int i = 0; i < 12; ++i) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            char record[kRecord] = {};
+            for (;;) (void)pwrite(fd, record, 1, 0), (void)lseek(fd, 0, SEEK_SET), (void)write(fd, record, sizeof(record));
+        }
+        usleep(2000 + static_cast<uint32_t>(i) * 700u);
+        kill(pid, abi::kSigKill);
+        check(lseek(fd, 0, SEEK_SET) == 0, "position after a kill", i); // before the process is collected
+        waitpid(pid, nullptr, 0);
+        check(lseek(fd, 0, SEEK_SET) == 0 && write(fd, "x", 1) == 1 && lseek(fd, 0, SEEK_CUR) == 1, "write after a kill", i);
+    }
+    close(fd);
+    check(unlink(path) == 0 && unlink(other) == 0, "unlink", errno);
+
+    int p[2];
+    check(pipe(p) == 0 && fstat(p[0], &st) == 0 && (st.st_mode & S_IFMT) == S_IFIFO && fails(lseek(p[0], 0, SEEK_CUR), ESPIPE), "pipe", errno);
+    close(p[0]), close(p[1]);
+}
+
+// The other program: writes a line of its input to its output and its errors, and leaves the rest to others.
+int one_line() {
+    char line[64];
+    return fgets(line, sizeof(line), stdin) && fputs(line, stdout) >= 0 && fputs(line, stderr) >= 0 ? 0 : 1;
+}
+
 void close_on_exec() {
     enum { kPlain, kMarked, kOpened, kCopy, kCopy2, kCopy3, kLow, kCleared, kSocket, kBound, kUdp, kPipe, kPipeOut, kTerminal, kCount };
     int fd[kCount];
@@ -394,12 +587,19 @@ void close_on_exec() {
 
 } // namespace
 
-// filetest [files] [pipes]; with --after-exec, --arguments, --copy and --wait it is the program that the test executes
+// filetest [files] [pipes], or --directory for the checks of one file system; with --after-exec, --arguments, --copy, --wait and --line it is the program that the test executes
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--after-exec") == 0) return after_exec(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--arguments") == 0) return long_arguments(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--copy") == 0) return argc > 2 ? copy(argc, argv) : 7;
     if (argc > 1 && strcmp(argv[1], "--wait") == 0) return getchar() == EOF && feof(stdin) ? 0 : 1;
+    if (argc > 1 && strcmp(argv[1], "--line") == 0) return one_line();
+    if (argc > 2 && strcmp(argv[1], "--directory") == 0) {
+        creation(argv[2]);
+        positions(argv[2]);
+        printf("[filetest] %s failed=%d\n", argv[2], g_bad);
+        return g_bad ? 1 : 0;
+    }
     struct rlimit rl = {};
     getrlimit(RLIMIT_NOFILE, &rl);
     const int nf = argc > 1 ? atoi(argv[1]) : 400, np = argc > 2 ? atoi(argv[2]) : 150;
@@ -411,7 +611,8 @@ extern "C" int main(int argc, char** argv) {
     large();
     environment();
     creation("/fs");
-    if (access("/ext2/tmp", F_OK) == 0) creation("/ext2/tmp");
+    positions("/fs");
+    if (access("/ext2/tmp", F_OK) == 0) creation("/ext2/tmp"), positions("/ext2/tmp");
     short_write();
     close_on_exec();
     arguments();
