@@ -194,6 +194,7 @@ struct ArbEntry {
 };
 
 struct GlslState {
+    Vec<uint32_t> fmt_caps; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps), empty when the pipe does not report them
     Vec<TexImage> tex_images;
     Vec<Obj> objs; // shader and program names share one namespace (name = index + 1)
     ProgObj* cur = nullptr;
@@ -2886,6 +2887,12 @@ void pix_stencil_state(uint32_t ref, uint32_t writemask) {
 
 // --- Internal interface (gl_int.h) ---------------------------------------------------------------
 
+uint32_t glsl_fmt_caps(abi::PipeFmt f, uint32_t implied) {
+    const GlslState* st = ctx().glsl;
+    const uint32_t i = static_cast<uint32_t>(f);
+    return st && i < st->fmt_caps.size() ? st->fmt_caps[i] : implied;
+}
+
 bool glsl_init() {
     GlContext& g = ctx();
     if (g.glsl) return true;
@@ -2905,6 +2912,17 @@ bool glsl_init() {
     GlslState* st = gpu::make<GlslState>();
     if (!st) return false;
     g.pipe_caps = caps;
+    r = {};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kFormatCaps);
+    r.cs_shm_id = static_cast<uint32_t>(g.shm_id);
+    r.cs_shm_off = kCapsOff;
+    r.cs_bytes = static_cast<uint32_t>(g.shm_bytes - kCapsOff);
+    if (drm_call(r, &resp) && resp.size >= 4u) {
+        const auto* fc = reinterpret_cast<const uint8_t*>(g.shm_buf) + kCapsOff;
+        const uint32_t n = abi::rd_le32(fc), k = (resp.size - 4u) / 4u < n ? (resp.size - 4u) / 4u : n;
+        if (st->fmt_caps.resize(k))
+            for (uint32_t i = 0; i < k; ++i) st->fmt_caps[i] = abi::rd_le32(fc + 4u + i * 4u);
+    }
     auto lim = [](uint32_t cap, uint32_t max) { return cap && cap < max ? cap : max; };
     sl::Options& o = st->opt;
     o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096) - 1u; // one is kept for the alpha test reference

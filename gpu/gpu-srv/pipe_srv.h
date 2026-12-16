@@ -38,6 +38,7 @@ struct SwBackend {
     bool (*blit_region)(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src,
                         const gpu::pipe::Blit& b) = nullptr;
     bool (*dispatch)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
+    uint32_t (*fmt_caps)(gpu::pipe::PipeFmt fmt) = nullptr;
 };
 extern const SwBackend g_sw_backend;
 
@@ -51,6 +52,8 @@ bool bo_driver_zs(const fb::FbDev* dev, const BoView& v);
 
 // Capabilities of the backend executing the pipe commands on this device.
 void pipe_caps(fb::FbDev* dev, abi::PipeCaps& caps);
+// abi::kFmtCap* of one format on that backend; false: the hardware driver does not report them
+bool pipe_fmt_caps(fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t& caps);
 
 struct PipeClient;
 PipeClient* pipe_client_create();

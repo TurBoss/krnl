@@ -1156,6 +1156,13 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c) {
     c.size = sizeof(c);
 }
 
+bool pipe_fmt_caps(fb::FbDev* dev, PipeFmt fmt, uint32_t& caps) {
+    caps = 0;
+    if (hw_mode(dev)) return dev->pipe_fmt_caps && (caps = dev->pipe_fmt_caps(dev, fmt), true);
+    if (g_sw_backend.fmt_caps) caps = g_sw_backend.fmt_caps(fmt);
+    return g_sw_backend.fmt_caps != nullptr;
+}
+
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words) {
     auto arg = [&](uint32_t i) { return i < words ? abi::rd_le32(cmd + i * 4) : 0u; };
     auto argf = [&](uint32_t i) { return f32(arg(i)); };

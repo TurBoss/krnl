@@ -2606,10 +2606,31 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     return true;
 }
 
+// Formats as draws, textures and vertex fetch accept them (Mesa nv50_formats.c): 16-bit normalized and 8-bit snorm
+// colour targets are "C" formats that render but do not blend on G80
+uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
+    uint32_t size, type, c = 0;
+    bool bgra;
+    if (nv::g80::vtx_code(f, size, type, bgra)) c |= abi::kFmtCapVertex;
+    if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return c;
+    const P::FmtInfo& fi = P::fmt_info(f);
+    const bool tex = nv::g80::tex_fmt(f).size != 0, integer = P::fmt_is_integer(f);
+    if (tex && !integer) c |= abi::kFmtCapFilter;
+    if (tex && !fi.compressed && fi.kind != P::kDepth) c |= abi::kFmtCapTexBuffer;
+    const bool zs = zeta_fmt(f) != kZetaFmtNone, colour = !fi.compressed && fi.kind != P::kDepth && nv::g80::rt_fmt(f);
+    if (!zs && !colour) return c;
+    c |= abi::kFmtCapRender | (ms_kind(f, 2) ? abi::kFmtCapMultisample : 0u);
+    const bool norm16 = fi.bytes / fi.comps == 2 && (fi.kind == P::kUnorm || fi.kind == P::kSnorm);
+    const bool snorm8 = fi.bytes / fi.comps == 1 && fi.kind == P::kSnorm;
+    if (colour && !integer && !norm16 && !snorm8) c |= abi::kFmtCapBlend;
+    return c;
+}
+
 void pipe_hook(Device& d) {
     if (!d.accel || !d.accel->pipe) return;
     FbDev& b = d.base;
     b.pipe_caps = pipe_caps;
+    b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_shader_create = [](FbDev* self, const S::Module& ir) { return handle(prog_create(dev(self), ir)); };
     b.pipe_shader_destroy = shader_destroy;
     b.pipe_draw = pipe_draw;

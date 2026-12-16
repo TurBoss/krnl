@@ -973,6 +973,8 @@ void ubo_bind(GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
 bool ubo_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v);
 // Reflection of a program object's last link and the binding point of each of its blocks; nullptr with an error
 const gpu::shader::glsl::Program* glsl_program(GLuint name, gpu::Vec<uint32_t>** block_bind);
+// abi::kFmtCap* the pipe reports for f, or implied (GL's own assumption) when it reports none
+uint32_t glsl_fmt_caps(abi::PipeFmt f, uint32_t implied);
 
 // Binding point of a buffer target, nullptr for an unknown target
 inline uint32_t* buf_binding(GlContext& g, GLenum target) {

@@ -1628,6 +1628,19 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.max_cs_shared = 32768, c.max_cs_storage_bufs = pipe::kMaxStorageBufs, c.max_cs_images = pipe::kMaxImages;
 }
 
+// Every texture format samples with filtering; uncompressed ones render, blend unless integer, and serve as texel
+// buffers; the shared exponent format only samples
+uint32_t sw_pipe_fmt_caps(abi::PipeFmt f) {
+    uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
+    if (!pipe::fmt_is_texture(f)) return c;
+    const pipe::FmtInfo& i = pipe::fmt_info(f);
+    c |= abi::kFmtCapFilter;
+    if (i.compressed || f == abi::PipeFmt::kR9G9B9E5Float) return c;
+    c |= abi::kFmtCapRender | abi::kFmtCapMultisample;
+    if (i.kind != pipe::kDepth) c |= abi::kFmtCapTexBuffer | (pipe::fmt_is_integer(f) ? 0u : abi::kFmtCapBlend);
+    return c;
+}
+
 pipe::Shader* sw_shader_create(const shader::Module& ir) {
     Shader* s = static_cast<Shader*>(usr::malloc(sizeof(Shader)));
     if (!s) return nullptr;

@@ -29,7 +29,18 @@ enum class DrmOp : uint32_t {
     kPipeQuery    = 11, // Write PipeQueryResult of pipe query handle to client SHM (cs_shm_id, cs_shm_off); flags kPipeQueryWait
     kBufRead      = 12, // Copy width bytes at offset x of BO handle to client SHM (cs_shm_id, cs_shm_off) after prior work
     kShmRelease   = 13, // The client drops SHM cs_shm_id it presented before: the server unmaps it
+    kFormatCaps   = 14, // Write the PipeFmt capability table to client SHM (cs_shm_id, cs_shm_off, max cs_bytes): the
+                        // entry count, then one u32 of kFmtCap* per PipeFmt; resp.size = bytes written. kErrNotImpl:
+                        // the pipe does not report them, its formats keep their implied capabilities.
 };
+
+// kFormatCaps flags of one PipeFmt
+constexpr uint32_t kFmtCapRender      = 1u << 0; // colour or depth/stencil target
+constexpr uint32_t kFmtCapBlend       = 1u << 1; // colour target with blending
+constexpr uint32_t kFmtCapFilter      = 1u << 2; // linear texture filtering
+constexpr uint32_t kFmtCapMultisample = 1u << 3; // multisampled target at the PipeCaps sample counts
+constexpr uint32_t kFmtCapTexBuffer   = 1u << 4; // texel buffer format
+constexpr uint32_t kFmtCapVertex      = 1u << 5; // vertex attribute format
 
 // Capability bits reported in DrmResp::caps
 constexpr uint32_t kDrmCapDumbBuffer = 1u << 0; // CPU-accessible SHM GEM buffers
