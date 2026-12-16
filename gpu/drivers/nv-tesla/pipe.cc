@@ -1552,18 +1552,38 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.point_size_gran = c.line_width_gran = fu(0.1f);
     c.samples_bits = 32; // per report; intervals sum in 64 bits
     c.max_texel_buffer = kTexelBufferMax;
+    c.timer_bits = 64;
 }
 
-// ---- occlusion queries (Mesa nv50_query_hw.c) ----
-// One interval: COUNTER_RESET at begin, a SAMPLECNT report (QUERY_GET 0x0100f002) at end, which the CPU
+// ---- occlusion and timer queries (Mesa nv50_query_hw.c) ----
+// Occlusion interval: COUNTER_RESET at begin, a SAMPLECNT report (QUERY_GET 0x0100f002) at end, which the CPU
 // sees complete once the slot's first word holds the sequence. gpu-srv keeps one interval open at a time.
+// Timer interval: a long report {sequence, 0, 64-bit PTIMER nanoseconds} (QUERY_GET 0x00005002) at begin and at
+// end, the result is their difference (PIPE_QUERY_TIME_ELAPSED).
 
 struct HwQuery {
-    gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding
-    QSlot open{};
+    gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding; timer: begin and end slot pairs
+    QSlot open{};         // occlusion: the end report's slot; timer: the begin report's slot
     bool active = false;
+    bool timer = false;
     uint64_t total = 0;
 };
+
+constexpr uint32_t kQueryGetSamples = 0x0100f002u; // WRITE_UNK2 | UNIT_CROP | SAMPLECNT
+constexpr uint32_t kQueryGetTime    = 0x00005002u; // long report with the timestamp
+
+uint64_t report_time(Device& d, const QSlot& s) {
+    volatile uint32_t* p = d.cpu32(s.vram);
+    return abi::le32_to_cpu(p[2]) | uint64_t{abi::le32_to_cpu(p[3])} << 32;
+}
+
+bool query_get(Device& d, const QSlot& s, uint32_t get) {
+    Pb pb(d, 5);
+    if (!pb.ok()) return false;
+    const uint64_t va = kVmBase + s.vram;
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), s.seq, get);
+    return true;
+}
 
 HwQuery* hwq(P::Query* q) { return reinterpret_cast<HwQuery*>(q); }
 
@@ -1602,8 +1622,10 @@ bool slot_alloc(Device& d, PipeCtx& c, QSlot& s) {
 }
 
 P::Query* query_create(FbDev*, abi::PipeQueryType type) {
-    if (type != abi::PipeQueryType::kSamplesPassed) return nullptr;
-    return reinterpret_cast<P::Query*>(gpu::make<HwQuery>());
+    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kTimeElapsed) return nullptr;
+    HwQuery* h = gpu::make<HwQuery>();
+    if (h) h->timer = type == abi::PipeQueryType::kTimeElapsed;
+    return reinterpret_cast<P::Query*>(h);
 }
 
 void query_destroy(FbDev* self, P::Query* q) {
@@ -1613,7 +1635,8 @@ void query_destroy(FbDev* self, P::Query* q) {
     if (!d.chan.lost && d.accel && d.accel->pipe) {
         PipeCtx& c = ctx(d);
         for (const QSlot& s : h->pend) (void)c.qorphans.push(s);
-        if (h->active) (void)c.qfree.push(h->open.vram); // no report was requested
+        if (h->active && h->timer) (void)c.qorphans.push(h->open);
+        else if (h->active) (void)c.qfree.push(h->open.vram); // no report was requested
     }
     gpu::destroy(h);
 }
@@ -1622,8 +1645,13 @@ bool query_begin(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
-    if (h->active || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
+    if (h->active || !h->pend.reserve(h->pend.size() + 2) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
     batch_flush(d);
+    if (h->timer) {
+        if (!query_get(d, h->open, kQueryGetTime)) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
+        h->active = true;
+        return true;
+    }
     Pb pb(d, 2);
     if (!pb.ok()) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
     pb.mthd(k3d, mCounterReset, 1); // COUNTER_RESET_SAMPLECNT
@@ -1637,10 +1665,18 @@ bool query_end(FbDev* self, P::Query* q) {
     HwQuery* h = hwq(q);
     if (!h->active) return false;
     batch_flush(d);
+    if (h->timer) {
+        QSlot end{};
+        if (!slot_alloc(d, c, end)) return false;
+        if (!query_get(d, end, kQueryGetTime)) return (void)c.qfree.push(end.vram), false;
+        h->active = false;
+        (void)h->pend.push(h->open), (void)h->pend.push(end); // reserved at begin
+        return true;
+    }
     Pb pb(d, 7);
     if (!pb.ok()) return false;
     const uint64_t va = kVmBase + h->open.vram;
-    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), h->open.seq, 0x0100f002u); // WRITE_UNK2 | UNIT_CROP | SAMPLECNT
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), h->open.seq, kQueryGetSamples);
     samplecnt(pb, c, false);
     h->active = false;
     (void)h->pend.push(h->open); // reserved at begin
@@ -1652,8 +1688,20 @@ bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
     auto collect = [&] {
-        uint32_t n;
-        for (size_t i = 0; i < h->pend.size();) {
+        uint32_t n, m;
+        for (size_t i = 0; h->timer && i + 1 < h->pend.size();) {
+            if (!report_done(d, h->pend[i], n) || !report_done(d, h->pend[i + 1], m)) {
+                i += 2;
+                continue;
+            }
+            h->total += report_time(d, h->pend[i + 1]) - report_time(d, h->pend[i]);
+            (void)c.qfree.push(h->pend[i].vram), (void)c.qfree.push(h->pend[i + 1].vram);
+            // the last pair moves into the gap, keeping begin and end adjacent
+            const size_t last = h->pend.size() - 2;
+            h->pend[i] = h->pend[last], h->pend[i + 1] = h->pend[last + 1];
+            h->pend.pop(), h->pend.pop();
+        }
+        for (size_t i = 0; !h->timer && i < h->pend.size();) {
             if (!report_done(d, h->pend[i], n)) {
                 ++i;
                 continue;
@@ -1668,7 +1716,7 @@ bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     if (!collect()) {
         if (!wait) return push_kick(d), false;
         if (!fence_wait(d, fence_emit(d))) return false;
-        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: occlusion report timeout"), false;
+        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), false;
     }
     value = h->total;
     return true;
