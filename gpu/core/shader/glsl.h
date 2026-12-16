@@ -56,15 +56,20 @@ struct Options {
     bool texture_array = false; // GL_EXT_texture_array
     bool texture_ms = false;    // GL_ARB_texture_multisample
     bool uniform_blocks = false; // GL_ARB_uniform_buffer_object
-    uint32_t max_stage_blocks = 12, max_combined_blocks = 24, max_block_size = 65536;
+    uint32_t max_stage_blocks = 12, max_block_size = 65536;
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
-    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry shaders
+    bool texture_gather = false; // GL_ARB_texture_gather, GL_ARB_texture_query_lod
+    bool cube_array = false; // GL_ARB_texture_cube_map_array
+    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
+                                // shaders, 330 the other OpenGL 3.3 features
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
+    uint32_t max_uniform_locations = 65536; // GL_ARB_explicit_uniform_location
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_geometry_texture_units = 16, max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
+    uint32_t max_dual_source_draw_buffers = 0; // GL_ARB_blend_func_extended
     uint32_t max_geometry_vertices = 256, max_geometry_components = 1024; // gl_MaxGeometryOutputVertices, total components
     int32_t min_texel_offset = -8, max_texel_offset = 7;
     bool tex_offsets = false; // the driver takes constant texel offsets in ir::Inst::offset (else coordinate shifts)
@@ -72,6 +77,9 @@ struct Options {
 
 // Per-stage uniform components (gl_MaxVertexUniformComponents): the stage's whole buffer
 inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 4; }
+
+// Uniform blocks of a program (GL_MAX_COMBINED_UNIFORM_BLOCKS): those of every stage
+inline uint32_t combined_blocks(const Options& o) { return o.max_stage_blocks * (o.max_version >= 150 ? kLinkStages : 2u); }
 
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
 enum class GlType : uint32_t {
@@ -91,6 +99,7 @@ enum class GlType : uint32_t {
     kUSampler1D = 0x8DD1, kUSampler2D = 0x8DD2, kUSampler3D = 0x8DD3, kUSamplerCube = 0x8DD4,
     kUSampler1DArray = 0x8DD6, kUSampler2DArray = 0x8DD7,
     kSamplerBuffer = 0x8DC2, kISampler2DRect = 0x8DCD, kISamplerBuffer = 0x8DD0, kUSampler2DRect = 0x8DD5, kUSamplerBuffer = 0x8DD8,
+    kSamplerCubeArray = 0x900C, kSamplerCubeArrayShadow = 0x900D, kISamplerCubeArray = 0x900E, kUSamplerCubeArray = 0x900F,
     kSampler2DMS = 0x9108, kISampler2DMS = 0x9109, kUSampler2DMS = 0x910A,
     kSampler2DMSArray = 0x910B, kISampler2DMSArray = 0x910C, kUSampler2DMSArray = 0x910D,
 };
@@ -160,6 +169,7 @@ struct Shader {
 
     bool v140() const { return !es && version >= 140; }
     bool v150() const { return !es && version >= 150; }
+    bool v330() const { return !es && version >= 330; }
     bool compat() const { return !es && (version < 140 || opt.compat); } // has the fixed-function built-ins
 };
 
@@ -173,6 +183,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
 struct AttribBinding {
     const char* name;
     uint32_t location;
+    uint32_t index = 0; // glBindFragDataLocationIndexed
 };
 
 struct Uniform {
@@ -185,6 +196,7 @@ struct Uniform {
     uint32_t offset[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot};
     uint8_t cols = 1, rows = 1; // matrix columns (slots per element) and components per slot
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
+    uint32_t location = kNoSlot; // first index into Program::locations, none for built-ins and block members
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
     bool has_init = false;      // 1.20 initializer stored in Program::defaults
     uint8_t stages = 0;
@@ -193,6 +205,13 @@ struct Uniform {
     uint32_t block_offset = 0, array_stride = 0, matrix_stride = 0;
     bool row_major = false;
 };
+
+// What a uniform location refers to
+struct UniformLoc {
+    uint32_t uniform = kNoSlot; // index into Program::uniforms, kNoSlot for an unused location
+    uint32_t element = 0;
+};
+constexpr uint32_t kInactiveUniform = kNoSlot - 1u; // location of a declared uniform the program does not use
 
 struct UniformBlock {
     uint32_t name = 0; // "Block", or "Block[n]" for an element of a block array
@@ -216,6 +235,7 @@ struct FragOutput {
     GlType type = GlType::kNone;
     uint32_t location = 0, array = 1;
     bool is_array = false;
+    uint8_t index = 0; // 1: second source colour (Sem::kColor1)
 };
 
 // Vertex shader outputs to record by transform feedback, in the order they are stored
@@ -267,6 +287,7 @@ struct Program {
     Vec<char> strings;           // NUL-terminated names referenced by offset
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
     uint32_t active_uniforms = 0; // those before it; the rest belong to fixed-function stand-ins only
+    Vec<UniformLoc> locations;
     Vec<UniformBlock> blocks;
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<Attribute> attribs;
@@ -304,6 +325,6 @@ bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& unif
 int32_t find_attrib(const Program& p, const char* name, size_t len);
 
 // Resolves a glGetFragDataLocation name ("a", "a[0]", "a[2]"); returns -1 if not active.
-int32_t find_frag_output(const Program& p, const char* name, size_t len);
+int32_t find_frag_output(const Program& p, const char* name, size_t len, uint32_t* index = nullptr);
 
 } // namespace gpu::shader::glsl

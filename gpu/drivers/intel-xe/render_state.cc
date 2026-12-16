@@ -271,8 +271,9 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     x.pack(p);
 }
 
-// BLENDFACTOR_* (3D_Color_Buffer_Blend_Factor); destination alpha is 1 for targets without alpha.
-uint32_t blend_factor(abi::PipeBlendFactor f, bool dst_alpha_one) {
+// BLENDFACTOR_* (3D_Color_Buffer_Blend_Factor); destination alpha is 1 for targets without alpha, the second
+// source's with alpha to one, which the hardware applies to the first only
+uint32_t blend_factor(abi::PipeBlendFactor f, bool dst_alpha_one, bool src1_alpha_one) {
     using F = abi::PipeBlendFactor;
     switch (f) {
     case F::kZero: return 0x11;
@@ -290,6 +291,10 @@ uint32_t blend_factor(abi::PipeBlendFactor f, bool dst_alpha_one) {
     case F::kConstAlpha: return 0x08;
     case F::kOneMinusConstAlpha: return 0x18;
     case F::kSrcAlphaSaturate: return dst_alpha_one ? 0x11 : 0x06; // min(As, 1 - 1) = 0
+    case F::kSrc1Color: return 0x09;
+    case F::kOneMinusSrc1Color: return 0x19;
+    case F::kSrc1Alpha: return src1_alpha_one ? 0x01 : 0x0a;
+    case F::kOneMinusSrc1Alpha: return src1_alpha_one ? 0x11 : 0x1a;
     }
     return 0x01;
 }
@@ -305,15 +310,15 @@ uint32_t logic_op(abi::PipeLogicOp op) {
 }
 
 // MIN / MAX ignore the factors in GL; program ONE like i965 (brw_cc.c).
-void blend_entry(BLEND_STATE_ENTRY& e, const P::Blend& bl, bool integer, bool alpha_one) {
+void blend_entry(BLEND_STATE_ENTRY& e, const P::Blend& bl, bool integer, bool alpha_one, bool to_one) {
     e.ColorBufferBlendEnable = bl.enable && !integer && !bl.logic;
     e.LogicOpEnable = bl.logic, e.LogicOpFunction = logic_op(bl.logic_op);
     const bool mm_c = bl.eq_rgb == abi::PipeBlendEq::kMin || bl.eq_rgb == abi::PipeBlendEq::kMax;
     const bool mm_a = bl.eq_a == abi::PipeBlendEq::kMin || bl.eq_a == abi::PipeBlendEq::kMax;
-    e.SourceBlendFactor = mm_c ? 1 : blend_factor(bl.src_rgb, alpha_one);
-    e.DestinationBlendFactor = mm_c ? 1 : blend_factor(bl.dst_rgb, alpha_one);
-    e.SourceAlphaBlendFactor = mm_a ? 1 : blend_factor(bl.src_a, alpha_one);
-    e.DestinationAlphaBlendFactor = mm_a ? 1 : blend_factor(bl.dst_a, alpha_one);
+    e.SourceBlendFactor = mm_c ? 1 : blend_factor(bl.src_rgb, alpha_one, to_one);
+    e.DestinationBlendFactor = mm_c ? 1 : blend_factor(bl.dst_rgb, alpha_one, to_one);
+    e.SourceAlphaBlendFactor = mm_a ? 1 : blend_factor(bl.src_a, alpha_one, to_one);
+    e.DestinationAlphaBlendFactor = mm_a ? 1 : blend_factor(bl.dst_a, alpha_one, to_one);
     e.ColorBlendFunction = static_cast<uint32_t>(bl.eq_rgb);
     e.AlphaBlendFunction = static_cast<uint32_t>(bl.eq_a);
     e.WriteDisableRed = !(bl.color_mask & 1), e.WriteDisableGreen = !(bl.color_mask & 2);
@@ -919,7 +924,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     }
 
     const bool multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
-    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
+    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage, to_one = s.samples > 1 && s.ms.alpha_to_one;
     // blend state
     {
         const uint32_t n = s.nrt ? s.nrt : 1;
@@ -927,7 +932,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         bool indep = false;
         for (uint32_t i = 0; i < s.nrt; ++i) indep |= indep_alpha(s.blend[i]);
         h.IndependentAlphaBlendEnable = indep;
-        h.AlphaToCoverageEnable = a2c, h.AlphaToOneEnable = s.samples > 1 && s.ms.alpha_to_one;
+        h.AlphaToCoverageEnable = a2c, h.AlphaToOneEnable = to_one;
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(4 + 8 * n, 64, &q);
         if (!q) return false;
@@ -935,7 +940,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         for (uint32_t i = 0; i < n; ++i) {
             BLEND_STATE_ENTRY e;
             if (i < s.nrt) {
-                blend_entry(e, s.blend[i], s.rt[i].integer, s.rt_alpha_one[i]);
+                blend_entry(e, s.blend[i], s.rt[i].integer, s.rt_alpha_one[i], to_one);
             } else {
                 e.WriteDisableRed = e.WriteDisableGreen = e.WriteDisableBlue = e.WriteDisableAlpha = true;
             }
@@ -956,8 +961,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     {
         const uint32_t base = s.draw.indexed ? static_cast<uint32_t>(s.draw.base_vertex) : s.draw.first;
         const uint32_t vdrv[4] = {base, 0, 0, 0};
-        const bool ll = s.rs.flags & abi::kPipeRsFragCoordLowerLeft;
-        const uint32_t fdrv[4] = {fbits(ll ? -1.0f : 1.0f), fbits(ll ? static_cast<float>(s.fb_height) : 0.0f), 0, 0};
+        const P::CoordRows fc = P::coord_rows(s.rs.flags, s.rs.coord_row, s.fb_height);
+        const uint32_t fdrv[4] = {fbits(fc.scale), fbits(fc.offset), 0, 0};
         bool copied = false;
         if (!push_constants(b, vs, s.stage[0].cb, vdrv, st[0].push, copied) ||
             !push_constants(b, fs, s.stage[1].cb, fdrv, st[1].push, copied) ||
@@ -1183,7 +1188,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         pb.HasWriteableRT = writable, pb.AlphaToCoverageEnable = a2c;
         if (s.nrt) {
             BLEND_STATE_ENTRY e;
-            blend_entry(e, s.blend[0], s.rt[0].integer, s.rt_alpha_one[0]);
+            blend_entry(e, s.blend[0], s.rt[0].integer, s.rt_alpha_one[0], to_one);
             pb.ColorBufferBlendEnable = e.ColorBufferBlendEnable;
             pb.SourceBlendFactor = e.SourceBlendFactor, pb.DestinationBlendFactor = e.DestinationBlendFactor;
             pb.SourceAlphaBlendFactor = e.SourceAlphaBlendFactor;

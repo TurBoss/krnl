@@ -169,7 +169,7 @@ struct [[gnu::packed]] IoTss32 {
 };
 
 // GDT slots, the same in every CPU's own table.
-enum : uint32_t { kGdtTss = 5, kGdtDfTss, kGdtCpuId, kGdtSlots };
+enum : uint32_t { kGdtTss = 5, kGdtDfTss, kGdtCpuId, kGdtTls, kGdtSlots };
 
 struct TrapFrame;
 
@@ -964,6 +964,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
+    ctx->tls = 0;
     uint32_t stack_frame[2] = {0, static_cast<uint32_t>(arg0)};
     const uint32_t sp = static_cast<uint32_t>(user_sp) - sizeof(stack_frame);
     copy_to_user(sp, stack_frame, sizeof(stack_frame));
@@ -994,12 +995,36 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
     }
 }
 
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    asm volatile("fnsave %0; frstor %0" : "=m"(*ctx->fpu) :: "memory");
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    if (ctx->fpu_valid) {
+        asm volatile("frstor %0" : : "m"(*ctx->fpu) : "memory");
+    } else {
+        asm volatile("fninit" ::: "memory");
+    }
+    // %gs is loaded with the frame
+    set_gdt_entry(this_cpu().gdt[kGdtTls], static_cast<uint32_t>(ctx->tls), 0xFFFFF, 0xF2, 0xCF);
+}
+
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
+    ctx_store(ctx);
+    ctx->tls = tls;
+    reinterpret_cast<TrapFrame*>(ctx->storage)->gs = tls ? kGdtTls * 8u + 3u : 0x23u;
+    ctx_load(ctx);
+}
+
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
-    if (me.ctx && me.ctx != ctx) {
-        asm volatile("fnsave %0" : "=m"(*me.ctx->fpu) :: "memory");
-        me.ctx->fpu_valid = 1;
-    }
+    const bool changed = me.ctx != ctx;
+    if (changed) ctx_store(me.ctx);
     if (!ctx) {
         me.ctx = nullptr;
         me.task = nullptr;
@@ -1008,14 +1033,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         tss_set_io_bitmap(me, false);
         return;
     }
-    if (ctx != me.ctx) {
-        if (ctx->fpu_valid) {
-            asm volatile("frstor %0" : : "m"(*ctx->fpu) : "memory");
-        } else {
-            asm volatile("fninit" ::: "memory");
-        }
-    }
     me.ctx = ctx;
+    if (changed) ctx_load(ctx);
     me.task = reinterpret_cast<TrapFrame*>(ctx->storage);
     me.aspace = aspace;
     aspace_switch(aspace);
@@ -1473,6 +1492,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,

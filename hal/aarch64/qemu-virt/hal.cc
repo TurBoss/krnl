@@ -652,6 +652,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
+    ctx->tls = 0;
     f->x[0] = arg0;
     f->sp_el0 = user_sp;
     f->elr_el1 = entry;
@@ -709,12 +710,31 @@ void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
 
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    asm volatile("mrs %0, tpidr_el0" : "=r"(ctx->tls)); // user code may change it
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+    asm volatile("msr tpidr_el0, %0" : : "r"(ctx->tls));
+}
+
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
+    ctx_store(ctx);
+    ctx->tls = tls;
+    ctx_load(ctx);
+}
+
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
-    if (me.ctx && me.ctx != ctx) {
-        fpu_save(me.ctx->fpu);
-        me.ctx->fpu_valid = 1;
-    }
+    const bool changed = me.ctx != ctx;
+    if (changed) ctx_store(me.ctx);
     if (!ctx) {
         me.ctx = nullptr;
         me.task = nullptr;
@@ -722,11 +742,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         aspace_switch(hal::kInvalidAspace);
         return;
     }
-    if (ctx != me.ctx) {
-        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
-        else fpu_restore(g_zero_fpu);
-    }
     me.ctx = ctx;
+    if (changed) ctx_load(ctx);
     me.task = reinterpret_cast<TrapFrame*>(ctx->storage);
     me.aspace = aspace;
     aspace_switch(aspace);
@@ -910,6 +927,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
