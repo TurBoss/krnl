@@ -719,6 +719,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         }
     }
 
+    if (exc_code == 9 && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
+        *frame = *g_current_task;
+        return;
+    }
+
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(
             static_cast<hal::Word>(exc_code),

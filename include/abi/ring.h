@@ -268,7 +268,8 @@ enum class DebugOp : uint32_t {
     kAttach = 1, // becomes the debugger and stops the process -> 0
     kDetach = 2, // resumes it without a debugger, an event is dropped -> 0
     kStop   = 3, // stops all threads -> 0; kWait tells when they are
-    kCont   = 4, // resumes the thread `handle`, all with len = kDebugAll -> 0; kErrBusy: kWait has an event to report
+    kCont   = 4, // resumes the thread `handle`, with len = kDebugAll all, the next one first, for one instruction with kDebugStep -> 0;
+                 // kErrBusy: kWait has an event to report, kErrNotImpl: the CPU cannot step
     kWait   = 5, // addr = DebugEvent*, aux[0] = ms (0 = no limit), len = kDebugNoWait; handle 0 = any debugged process
                  // -> 0 with the process stopped, kErrAgain: call again, kErrTimedOut, kErrNoEnt: no such process
     kInfo   = 6, // addr = DebugInfo*, aux[0] = DebugThread*, aux[1] = entries there -> threads of the process
@@ -279,6 +280,7 @@ enum class DebugOp : uint32_t {
 };
 
 inline constexpr uint32_t kDebugAll    = 1u; // kCont
+inline constexpr uint32_t kDebugStep   = 2u; // kCont, only the thread `handle` steps
 inline constexpr uint32_t kDebugNoWait = 1u; // kWait
 
 enum DebugEventKind : uint32_t {
@@ -287,6 +289,8 @@ enum DebugEventKind : uint32_t {
     kDebugExit    = 3, // the process has ended and is no longer debugged; code = exit code
     kDebugFork    = 4, // a new child of a debugged process, also debugged, before its first instruction; code = parent
     kDebugExec    = 5, // the process runs another program, before its first instruction
+    kDebugBreak   = 6, // the thread is at a breakpoint instruction, pc is its address
+    kDebugStepped = 7, // after kDebugStep; a system call that waits counts as done
 };
 
 struct DebugEvent {

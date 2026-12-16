@@ -511,7 +511,7 @@ $(USER_LIB): $(LIBUSR_OBJS)
 
 DBG_LIB := build/$(ARCH)/libdbg.a
 
-$(USER_DIR)/libdbg.o: user/libdbg/dbg.cc user/libdbg/dbg.h user/common/vec.h user/common/ring_client.h $(ABI_HDRS)
+$(USER_DIR)/libdbg.o: user/libdbg/dbg.cc user/libdbg/dbg.h user/libdbg/insn.h user/common/vec.h user/common/ring_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 

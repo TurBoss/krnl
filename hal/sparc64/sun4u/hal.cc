@@ -498,6 +498,11 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         halt();
     }
 
+    if (frame->tt == 0x101 && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
+        *frame = *g_current_task;
+        return;
+    }
+
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->tt, frame->tpc, frame->sfar & ~0x1FFFULL);
         if (g_current_task) {
