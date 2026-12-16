@@ -961,7 +961,9 @@ uint32_t target_words(uint32_t n) { return 2 + 9 * (n ? n : 1) + 2 + kZetaWords 
 // Per-sample coverage of multisampled targets (Mesa nv50_validate_derived_rs / nv50_set_sample_mask / blend ctrl)
 void emit_ms(Pb& pb, const P::State& st, uint32_t ms_mode) {
     const uint32_t m = st.ms.mask & 0xffffu;
-    pb.mthd(k3d, mMsEnable, ms_mode && (st.rs.flags & abi::kPipeRsMultisample) ? 1 : 0);
+    // alpha to coverage and alpha to one also apply to single-sampled targets (Vulkan, pipe contract)
+    const bool alpha = st.ms.alpha_to_coverage || st.ms.alpha_to_one;
+    pb.mthd(k3d, mMsEnable, (ms_mode && (st.rs.flags & abi::kPipeRsMultisample)) || (!ms_mode && alpha) ? 1 : 0);
     pb.mthd(k3d, mMsaaMask, m, m, m, m);
     pb.mthd(k3d, mMsCtrl, (st.ms.alpha_to_coverage ? 1u : 0u) | (st.ms.alpha_to_one ? 0x10u : 0u));
 }
