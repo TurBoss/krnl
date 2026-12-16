@@ -25,16 +25,17 @@ bool starts_with(const char* s, const char* pfx) {
     return true;
 }
 
-constexpr int kMaxRingRetries = 2000;
+constexpr int kYieldRetries = 64; // quick retries, then one every 10 ms
+constexpr int kMaxRingRetries = kYieldRetries + 200;
 
 int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = kMaxRingRetries) {
     int32_t r = abi::kErrAgain;
     for (int i = 0; i < max_tries; ++i) {
         r = usr::ring_call(ring, sq);
         if (r != abi::kErrAgain) return r;
-        if (i >= 1) {
-            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
-        }
+        // A yield returns at once on an idle CPU: after a few, wait for real time to pass.
+        if (i >= kYieldRetries) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 0));
+        else if (i >= 1) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
     return abi::kErrAgain;
 }
@@ -2134,7 +2135,7 @@ static const char* g_ctl_path = "/dev/consctl";
                 char st[48]{};
                 shm_rd(cctl, st, sizeof(st));
                 if (starts_with(st, "state=ESTABLISHED")) break;
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 219));
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5, 219));
             }
             // Send 3 separate TCP segments to verify multi-segment stream reassembly.
             wr_str(cdat, "part1-");
@@ -2142,7 +2143,7 @@ static const char* g_ctl_path = "/dev/consctl";
             wr_str(cdat, "END");
             for (uint32_t tries = 0; tries < 200 && rx[0] == '\0'; ++tries) {
                 shm_rd(cdat, rx, sizeof(rx));
-                if (rx[0] == '\0') usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 220));
+                if (rx[0] == '\0') usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5, 220));
             }
             wr_str(cctl, "close");
             usr::close(ring, cdat);
@@ -2563,6 +2564,16 @@ static const char* g_ctl_path = "/dev/consctl";
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] posix_libc OK (fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0)\n"
                        : "[sh] posix_libc FAIL\n");
+}
+
+[[gnu::noinline]] void run_smttest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "smttest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 267));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] smt_place OK\n" : rc == 3 ? "[sh] smt_place n/a\n" : "[sh] smt_place FAIL\n");
 }
 
 [[gnu::noinline]] void run_cxxtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
@@ -5442,6 +5453,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_vmstress(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "libctest")) {
         run_libctest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "smttest")) {
+        run_smttest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cxxtest")) {
         run_cxxtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "ext2test")) {
@@ -5741,13 +5754,13 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                 abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dat),
                                             reinterpret_cast<uintptr_t>(req), static_cast<uint32_t>(rlen), 0, 96);
                 (void)ring_call_retry(ring, wr);
-                for (uint32_t tries = 0; tries < 25; ++tries) {
+                for (uint32_t tries = 0; tries < 100; ++tries) {
                     s[0] = '\0';
                     abi::Sqe drd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dat), 0, static_cast<uint32_t>(cap - 1), 0, 96);
                     drd.flags = abi::kSqeFlagShm;
                     drd.aux[0] = shm_id;
                     drd.offset = 2560;
-                    (void)ring_call_retry(ring, drd);
+                    (void)usr::ring_call(ring, drd); // no data yet: this loop waits
                     if (s[0] != '\0') break;
                     if (tries < 15) {
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 96));
@@ -7085,6 +7098,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pietest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "demandtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "schedtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
