@@ -674,6 +674,19 @@ void fmt_size(kern::String& out, uint64_t bytes) {
 }
 
 // Grow PCIe Resizable BARs within the already-assigned upstream bridge window (no window reallocation).
+// Links of occupied ports: one below the maximum of both ends explains slow devices
+void pci_log_links() {
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        const PciDevice& d = g_pci_devs[i];
+        kern::pci::Link l;
+        if (!kern::pci::port_link(*g_hal, kern::pci::Bdf{d.bus, d.slot, d.func}, d.pcie_cap, l)) continue;
+        kern::String out;
+        out.fmt("[kern] pci %02x:%02x.%u link %s GT/s x%u, port maximum %s GT/s x%u\n", d.bus, d.slot, d.func,
+                kern::pci::link_speed_name(l.speed), l.width, kern::pci::link_speed_name(l.max_speed), l.max_width);
+        kwrite(out.c_str());
+    }
+}
+
 void pci_resize_bars() {
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {
         PciDevice& d = g_pci_devs[i];
@@ -839,6 +852,7 @@ void enumerate_pci_bus() {
     pci_log_host();
     pci_assign_bars();
     pci_resize_bars();
+    pci_log_links();
     pci_log_devices();
 }
 
