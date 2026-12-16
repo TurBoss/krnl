@@ -1607,7 +1607,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(vs_mc >> 32),
         (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) | (1u << 21) /*DX10_CLAMP*/ |
-            (vs->uses_instance_id ? (3u << 26) : 0u),
+            (vs->uses_instance_id ? (3u << 24) : 0u), // VGPR_COMP_CNT 3: INSTANCE_ID in v3
         // USER_SGPR (vtab, vs_cb, vs_tex, base_instance), SCRATCH_EN, SO_BASEn_EN and SO_EN: streamout config,
         // write index and buffer offsets follow the user SGPRs, then the scratch wave offset
         (kGcnVsUserSgprs << 1) | (vs->uses_scratch ? 1u : 0u) |
