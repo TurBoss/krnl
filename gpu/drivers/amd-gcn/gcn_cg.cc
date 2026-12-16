@@ -1530,7 +1530,17 @@ struct Alloc {
     uint32_t s_limit = 0;
     Vec<uint32_t> start, end;
     Vec<uint32_t> entry; // live-in bits of the entry block
-    Bits lout;           // live-out bits per block
+    Bits lin, lout;      // live-in and live-out bits per block
+    // VGPR groups hold each register from its first def to its last read: [cstart, cend] at cbase[v] + k
+    Vec<uint32_t> cbase, cstart, cend;
+    bool split(uint32_t v) const {
+        const VReg& r = g.regs[v];
+        return r.rc == Rc::kV && r.size > 1 && r.size <= 32 && r.fixed < 0 && !(r.flags & kRegWhole);
+    }
+    // memory instructions read and write groups whole from their first register, the others one register
+    static bool whole_op(const MInst& m, const Opd& o) {
+        return !o.off && (m.k == Mk::kMimg || m.k == Mk::kMubuf || m.k == Mk::kSmrd);
+    }
     Vec<int32_t> phys;
     Vec<uint8_t> spilled;
     Vec<uint32_t> hint;
@@ -1563,7 +1573,7 @@ struct Alloc {
             if (!fill.copy_from(sfirst)) return false;
             for (const Edge& e : g.edges) slist[fill[e.from]++] = e.to;
         }
-        Bits in;
+        Bits& in = lin;
         Bits& out = lout;
         if (!in.init(nb, nv) || !out.init(nb, nv)) return false;
         Vec<uint32_t> live;
@@ -1628,6 +1638,47 @@ struct Alloc {
                 if (whole(v)) start[v] = 0, end[v] = npos;
                 else start[v] = 0; // hardware inputs are defined at entry
             }
+        return group_liveness();
+    }
+
+    bool group_liveness() {
+        const uint32_t nv = static_cast<uint32_t>(g.regs.size()), nb = static_cast<uint32_t>(g.blk_start.size());
+        if (!cbase.resize(nv + 1)) return false;
+        cbase[0] = 0;
+        for (uint32_t v = 0; v < nv; ++v) cbase[v + 1] = cbase[v] + (split(v) ? g.regs[v].size : 0u);
+        if (!cstart.resize(cbase[nv]) || !cend.resize(cbase[nv])) return false;
+        for (uint32_t k = 0; k < cbase[nv]; ++k) cstart[k] = kNone, cend[k] = 0;
+        auto widen = [&](uint32_t v, const MInst* m, const Opd* o, uint32_t p) {
+            if (!split(v)) return;
+            const bool all = !m || whole_op(*m, *o);
+            for (uint32_t k = all ? 0u : o->off; k < (all ? g.regs[v].size : o->off + 1u); ++k) {
+                uint32_t& a = cstart[cbase[v] + k];
+                uint32_t& e = cend[cbase[v] + k];
+                if (a == kNone || p < a) a = p;
+                if (p > e) e = p;
+            }
+        };
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint32_t f = g.blk_start[b], e = blk_end(b);
+            if (f == e) continue;
+            for (size_t w = 0; w < lout.words; ++w) {
+                for (uint32_t x = lout.row(b)[w]; x; x &= x - 1)
+                    widen(static_cast<uint32_t>(w * 32 + __builtin_ctz(x)), nullptr, nullptr, 2u * (e - 1u) + 1u);
+                for (uint32_t x = lin.row(b)[w]; x; x &= x - 1)
+                    widen(static_cast<uint32_t>(w * 32 + __builtin_ctz(x)), nullptr, nullptr, 2u * f);
+            }
+            for (uint32_t i = f; i < e; ++i) {
+                const MInst& m = g.code[i];
+                for (const Opd& o : m.s)
+                    if (o.k == Opd::kReg) widen(o.v, &m, &o, 2u * i);
+                if (m.d.k != Opd::kReg) continue;
+                if (m.fl & kFDefReads) widen(m.d.v, &m, &m.d, 2u * i);
+                widen(m.d.v, &m, &m.d, (m.fl & kFEarly) ? 2u * i : 2u * i + 1u);
+            }
+        }
+        for (uint32_t v = 0; v < nv; ++v)
+            for (uint32_t k = cbase[v]; k < cbase[v + 1] && start[v] != kNone; ++k)
+                if (cstart[k] == kNone) cstart[k] = start[v], cend[k] = end[v];
         return true;
     }
 
@@ -1765,7 +1816,9 @@ struct Alloc {
         return false;
     }
 
-    // One linear scan; false with spilled set when registers ran out, ok cleared on failure
+    // One linear scan; false with spilled set when registers ran out, ok cleared on failure. Registers of VGPR groups
+    // are taken at their first def and given back after their last read, so a group can take over the registers of
+    // the values copied into it and hand its results to the registers copied out of it.
     bool scan() {
         const uint32_t nv = static_cast<uint32_t>(g.regs.size());
         if (!phys.resize(nv) || !spilled.resize(nv) || !hint.resize(nv)) return g.ok = false;
@@ -1774,14 +1827,36 @@ struct Alloc {
             phys[v] = g.regs[v].fixed, spilled[v] = 0, hint[v] = kNone;
             if (g.regs[v].fixed >= 0 && !fixed_regs.push(v)) return g.ok = false;
         }
-        for (const MInst& m : g.code)
+        // copies between single registers, out of and into groups
+        struct GHint {
+            uint32_t x;
+            uint8_t k;
+        };
+        Vec<uint32_t> gfirst;
+        Vec<GHint> glist;
+        if (!gfirst.resize(nv + 1)) return g.ok = false;
+        auto into = [&](const MInst& m) {
+            return m.k == Mk::kCopy && m.d.k == Opd::kReg && split(m.d.v) && m.s[0].k == Opd::kReg && !m.s[0].off &&
+                   g.regs[m.s[0].v].rc == Rc::kV && g.regs[m.s[0].v].size == 1;
+        };
+        for (const MInst& m : g.code) {
             if (m.k == Mk::kCopy && m.d.k == Opd::kReg && m.d.off == 0 && g.regs[m.d.v].size == 1 &&
                 m.s[0].k == Opd::kReg && g.regs[m.s[0].v].rc == g.regs[m.d.v].rc)
                 hint[m.d.v] = m.s[0].v | (static_cast<uint32_t>(m.s[0].off) << 24);
+            if (into(m)) ++gfirst[m.d.v + 1];
+        }
+        for (uint32_t v = 0; v < nv; ++v) gfirst[v + 1] += gfirst[v];
+        if (!glist.resize(gfirst[nv])) return g.ok = false;
+        {
+            Vec<uint32_t> fill;
+            if (!fill.copy_from(gfirst)) return g.ok = false;
+            for (const MInst& m : g.code)
+                if (into(m)) glist[fill[m.d.v]++] = {m.s[0].v, m.d.off};
+        }
         // order by start position (bucket sort)
         const uint32_t npos = static_cast<uint32_t>(g.code.size()) * 2u + 3u;
-        Vec<uint32_t> first, order;
-        if (!first.resize(npos + 1) || !order.resize(nv)) return g.ok = false;
+        Vec<uint32_t> first, order, relm;
+        if (!first.resize(npos + 1) || !order.resize(nv) || !relm.resize(nv)) return g.ok = false;
         for (uint32_t& x : first) x = 0;
         uint32_t n = 0;
         for (uint32_t v = 0; v < nv; ++v)
@@ -1789,22 +1864,42 @@ struct Alloc {
         for (uint32_t i = 0; i < npos; ++i) first[i + 1] += first[i];
         for (uint32_t v = 0; v < nv; ++v)
             if (start[v] != kNone && g.regs[v].fixed < 0) order[first[start[v]]++] = v;
-        int32_t own_v[256], own_s[128];
+        int32_t own_v[256], own_s[128], pend[256]; // pend: the group taking a VGPR when its owner gives it back
         for (int32_t& x : own_v) x = -1;
         for (int32_t& x : own_s) x = -1;
+        for (int32_t& x : pend) x = -1;
         Vec<uint32_t> active;
         bool any_spill = false;
+        auto cs = [&](uint32_t v, uint32_t k) { return split(v) ? cstart[cbase[v] + k] : start[v]; };
+        auto ce = [&](uint32_t v, uint32_t k) { return split(v) ? cend[cbase[v] + k] : end[v]; };
+        auto give = [&](uint32_t v, uint32_t k) {
+            const uint32_t r = static_cast<uint32_t>(phys[v]) + k;
+            if (g.regs[v].rc == Rc::kS) {
+                own_s[r] = -1;
+            } else if (own_v[r] == static_cast<int32_t>(v)) {
+                own_v[r] = pend[r], pend[r] = -1;
+            } else if (pend[r] == static_cast<int32_t>(v)) {
+                pend[r] = -1;
+            }
+            relm[v] |= 1u << k;
+        };
         auto release = [&](uint32_t v) {
-            int32_t* own = g.regs[v].rc == Rc::kV ? own_v : own_s;
-            for (uint32_t k = 0; k < g.regs[v].size; ++k) own[static_cast<uint32_t>(phys[v]) + k] = -1;
+            for (uint32_t k = 0; k < g.regs[v].size; ++k)
+                if (!(relm[v] >> k & 1u)) give(v, k);
         };
         auto fits = [&](uint32_t v, uint32_t p) {
             const VReg& r = g.regs[v];
             const uint32_t limit = r.rc == Rc::kV ? 256u : s_limit;
             const int32_t* own = r.rc == Rc::kV ? own_v : own_s;
             if (p % r.align || p + r.size > limit) return false;
-            for (uint32_t k = 0; k < r.size; ++k)
-                if (own[p + k] >= 0) return false;
+            for (uint32_t k = 0; k < r.size; ++k) {
+                const int32_t o = own[p + k];
+                if (o < 0) continue;
+                // a group may queue for a register given back before it writes it
+                if (!split(v) || pend[p + k] >= 0) return false;
+                const uint32_t ou = static_cast<uint32_t>(o);
+                if (ce(ou, p + k - static_cast<uint32_t>(phys[ou])) >= cs(v, k)) return false;
+            }
             return !fixed_conflict(r.rc, p, r.size, start[v], end[v], v);
         };
         auto place = [&](uint32_t v) {
@@ -1817,6 +1912,12 @@ struct Alloc {
                     if (fits(v, p)) return static_cast<int32_t>(p);
                 }
             }
+            for (uint32_t i = gfirst[v]; i < gfirst[v + 1]; ++i) {
+                const GHint& h = glist[i];
+                if (phys[h.x] < static_cast<int32_t>(h.k) || spilled[h.x]) continue;
+                const uint32_t p = static_cast<uint32_t>(phys[h.x]) - h.k;
+                if (fits(v, p)) return static_cast<int32_t>(p);
+            }
             for (uint32_t p = 0; p + r.size <= limit; p += r.align)
                 if (fits(v, p)) return static_cast<int32_t>(p);
             return -1;
@@ -1824,8 +1925,10 @@ struct Alloc {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = order[i];
             for (uint32_t k = 0; k < active.size();) {
-                if (end[active[k]] < start[v]) {
-                    release(active[k]);
+                const uint32_t a = active[k];
+                for (uint32_t c = 0; c < g.regs[a].size; ++c)
+                    if (!(relm[a] >> c & 1u) && ce(a, c) < start[v]) give(a, c);
+                if (relm[a] == (g.regs[a].size >= 32 ? ~0u : (1u << g.regs[a].size) - 1u)) {
                     active[k] = active.back();
                     active.pop();
                 } else {
@@ -1858,8 +1961,13 @@ struct Alloc {
             }
             if (spilled[v]) continue;
             phys[v] = p;
+            relm[v] = 0;
             int32_t* own = rc == Rc::kV ? own_v : own_s;
-            for (uint32_t k = 0; k < g.regs[v].size; ++k) own[static_cast<uint32_t>(p) + k] = static_cast<int32_t>(v);
+            for (uint32_t k = 0; k < g.regs[v].size; ++k) {
+                const uint32_t r = static_cast<uint32_t>(p) + k;
+                if (own[r] < 0) own[r] = static_cast<int32_t>(v);
+                else pend[r] = static_cast<int32_t>(v);
+            }
             if (!active.push(v)) return g.ok = false;
         }
         return !any_spill;
