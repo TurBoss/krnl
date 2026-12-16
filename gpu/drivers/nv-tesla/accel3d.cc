@@ -340,7 +340,7 @@ int vp_output(const Prog& vp, S::Sem sem, uint8_t index) {
 uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bool linear, uint8_t vmask, uint32_t oid) {
     for (uint32_t c = 0; c < 4; ++c) {
         if (fmask & 1) {
-            if (mid >= 64) return mid;
+            if (mid >= kLinkSlots) return mid;
             if (linear) lin[mid / 32] |= 1u << (mid % 32);
             if (vmask & 1) map[mid] = static_cast<uint8_t>(oid);
             else if (c == 3) map[mid] |= 1;
@@ -357,7 +357,7 @@ uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bo
 
 uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags) {
     const bool two_side = rs_flags & abi::kPipeRsTwoSide;
-    uint8_t map[64];
+    uint8_t map[kLinkSlots];
     uint32_t pntc[8] = {};
     uint32_t lin[4] = {};
     for (uint8_t& b : map) b = 0x40;
@@ -367,7 +367,7 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags)
     uint32_t clip_nr = 0;
     for (uint32_t c = 0; c < 8; ++c)
         if (vp.p.clip_mask & (1u << c)) clip_nr = c + 1;
-    for (uint32_t c = 0; c < clip_nr && m < 64; ++c) {
+    for (uint32_t c = 0; c < clip_nr && m < kLinkSlots; ++c) {
         const int o = vp_output(vp, S::Sem::kClipDist, static_cast<uint8_t>(c / 4));
         map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : 0x40);
     }
@@ -402,7 +402,7 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags)
                      o >= 0 ? vp.p.outputs[o].slot : 0);
     }
     uint32_t psiz = 0;
-    if (vp.p.point_size && m < 64) {
+    if (vp.p.point_size && m < kLinkSlots) {
         const int o = vp_output(vp, S::Sem::kPointSize, 0);
         // PTSZ_EN only for kPipeRsProgPointSize; otherwise POINT_SIZE applies (nv50_validate_derived_rs)
         if (o >= 0)

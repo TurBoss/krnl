@@ -132,7 +132,7 @@ bool linkage_fits(const Prog& vp, const Prog& fp, bool two_side) {
         colors = colors && in.ir_index < fp.io.size() && fp.io[in.ir_index].sem == S::Sem::kColor;
         n += colors ? 2 * k : k;
     }
-    return n <= 64;
+    return n <= kLinkSlots;
 }
 
 Prog* null_fs(Device& d) {
@@ -1478,7 +1478,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
-    c.max_varyings = 15, c.max_cbuf_vec4s = kCbBytes / 16; // 64 interpolant slots less HPOS
+    c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbBytes / 16;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
     c.point_size_gran = c.line_width_gran = fu(0.1f);

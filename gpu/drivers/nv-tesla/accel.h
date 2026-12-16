@@ -279,6 +279,11 @@ void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // rs_flags: kPipeRsTwoSide, kPipeRsProgPointSize and kPipeRsPointSprite of the draw
 uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0);
 inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9;
+// Interpolant components besides HPOS. Mesa nv50 links 64 slots (60); VP_RESULT_MAP holds 17 words (68 slots),
+// so 64 waits for the vksuite varying probe to pass on a G86.
+inline constexpr uint32_t kVaryingSlots = 60;
+inline constexpr uint32_t kLinkSlots = 4 + kVaryingSlots;
+static_assert(kLinkSlots <= 17 * 4, "VP_RESULT_MAP words in kLinkageWords");
 void emit_program(Pb& pb, const Prog& pr);
 inline constexpr uint32_t kProgramWords = 16;
 void zeta_bind(Pb& pb, const ZSurf* z);

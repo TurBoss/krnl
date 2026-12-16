@@ -370,7 +370,7 @@ void quad(Vtx* v, float x0, float y0, float x1, float y1, float r, float g, floa
 
 // Shared objects of the drawing tests
 struct Common {
-    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs, uint_fs, inst_vs, texbuf_fs;
+    VkShaderModule color_vs, color_fs, ubo_fs, tex_vs, tex_fs, sep_fs, mrt_fs, spec_fs, arr_fs, unorm_fs, uint_fs, inst_vs, texbuf_fs, vary_vs, vary_fs;
     VkPipelineLayout push_layout;
     Buf vb; // up to 64 quads
 };
@@ -1595,6 +1595,41 @@ void test_texel_buffer() {
     free_buffer(b);
 }
 
+// 16 vec4 varyings from the vertex to the fragment stage; runs only when the device reports 64 components
+void test_varyings() {
+    g_test = "64-varying-components";
+    const VkPhysicalDeviceLimits& l = C.props.limits;
+    if (l.maxVertexOutputComponents < 64 || l.maxFragmentInputComponents < 64) {
+        printf("[vksuite] skip %s: %u vertex output, %u fragment input components\n", g_test, l.maxVertexOutputComponents,
+               l.maxFragmentInputComponents);
+        return;
+    }
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.vary_vs, pd.fs = G.vary_fs, pd.layout = G.push_layout, pd.rp = rp, pd.color_input = false;
+    VkPipeline pipe = make_pipeline(pd);
+    const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+    memcpy(G.vb.map, pos, sizeof(pos));
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 0);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    bind_vb();
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 4, 4, {0, 255, 0, 255});
+    expect_px(px, W, 28, 28, {0, 255, 0, 255});
+    vkDestroyPipeline(C.dev, pipe, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
 void test_linear_image() {
     g_test = "linear-image";
     VkImageFormatProperties ifp;
@@ -2112,6 +2147,7 @@ bool init() {
     G.mrt_fs = MODULE(kSpv_mrt_frag), G.spec_fs = MODULE(kSpv_spec_frag);
     G.arr_fs = MODULE(kSpv_arr_frag), G.unorm_fs = MODULE(kSpv_unorm_frag), G.uint_fs = MODULE(kSpv_uint_frag);
     G.inst_vs = MODULE(kSpv_inst_vert), G.texbuf_fs = MODULE(kSpv_texbuf_frag);
+    G.vary_vs = MODULE(kSpv_vary_vert), G.vary_fs = MODULE(kSpv_vary_frag);
     const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushBlock)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
@@ -2123,8 +2159,8 @@ bool init() {
 void shutdown() {
     free_buffer(G.vb);
     vkDestroyPipelineLayout(C.dev, G.push_layout, nullptr);
-    const VkShaderModule mods[13] = {G.color_vs, G.color_fs, G.ubo_fs,   G.tex_vs,  G.tex_fs,  G.sep_fs,   G.mrt_fs,
-                                     G.spec_fs,  G.arr_fs,   G.unorm_fs, G.uint_fs, G.inst_vs, G.texbuf_fs};
+    const VkShaderModule mods[15] = {G.color_vs, G.color_fs, G.ubo_fs,   G.tex_vs,  G.tex_fs,  G.sep_fs,    G.mrt_fs, G.spec_fs,
+                                     G.arr_fs,   G.unorm_fs, G.uint_fs,  G.inst_vs, G.texbuf_fs, G.vary_vs, G.vary_fs};
     for (VkShaderModule m : mods)
         vkDestroyShaderModule(C.dev, m, nullptr);
     vkDestroyFence(C.dev, C.fence, nullptr);
@@ -2157,6 +2193,7 @@ extern "C" int main() { // krnl libc entry
         test_image_views();
         test_formats();
         test_texel_buffer();
+        test_varyings();
         test_blit();
         test_clear_attachments();
         test_indirect_indexed();
