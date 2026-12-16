@@ -430,6 +430,31 @@ int32_t buf_copy(fb::FbDev* dev, uint32_t pid, uint32_t dh, uint32_t doff, uint3
     return 0;
 }
 
+// One row between texels and buffer bytes; an aspect of Z24S8 moves 3 depth bytes (fourth zeroed) or the stencil byte.
+void tex_row_copy(volatile uint8_t* tp, volatile uint8_t* bp, uint64_t row, uint32_t w, uint32_t aspect, bool zs,
+                  bool to_buf) {
+    if (!aspect || !zs) {
+        for (uint64_t i = 0; i < row; ++i) {
+            if (to_buf) bp[i] = tp[i];
+            else tp[i] = bp[i];
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < w; ++i) {
+        volatile uint8_t* t = tp + i * 4u;
+        if (aspect == abi::kPipeCopyStencil) {
+            if (to_buf) bp[i] = t[3];
+            else t[3] = bp[i];
+        } else {
+            for (uint32_t k = 0; k < 3; ++k) {
+                if (to_buf) bp[i * 4u + k] = t[k];
+                else t[k] = bp[i * 4u + k];
+            }
+            if (to_buf) bp[i * 4u + 3] = 0;
+        }
+    }
+}
+
 // Raw texel copy between a texture region and a buffer (kPipeCopyTexBuffer).
 int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + 4 * i); };
@@ -466,18 +491,22 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     const uint64_t span = uint64_t{layers - 1} * layer_bytes + (rows - 1) * row_bytes + row;
     if (boff > bv.size || span > bv.size - boff) return abi::kErrInval;
     const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
-    if (hw_mode(dev) && dev->pipe_tex_size && typed) {
-        // driver layout: only whole texels uploaded through the driver
-        if (to_buf || aspect || !dev->pipe_tex_write || !tv.in_vram) return abi::kErrNotImpl;
+    if (hw_mode(dev) && typed && tv.tex.driver_layout) {
+        // driver layout: whole texel rows through the driver, read back first for reads and aspect writes
+        const bool read = to_buf || aspect;
+        if (!tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;
         if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        const uint64_t trow = uint64_t{(w + bw - 1) / bw} * fi.bytes;
         Vec<uint8_t> packed;
-        if (!packed.resize(row * rows)) return abi::kErrNoMem;
+        if (!packed.resize(trow * rows)) return abi::kErrNoMem;
         pipe::Texture tt = tv.tex;
         tt.mem = {tv.vram, tv.size};
         for (uint32_t l = 0; l < layers; ++l) {
+            if (read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
             for (uint64_t r = 0; r < rows; ++r)
-                for (uint64_t i = 0; i < row; ++i) packed[r * row + i] = bv.cpu[boff + l * uint64_t{layer_bytes} + r * row_bytes + i];
-            if (!dev->pipe_tex_write(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
+                tex_row_copy(packed.data() + r * trow, bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes, row, w,
+                             aspect, zs, to_buf);
+            if (!to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
         }
         return 0;
     }
@@ -489,26 +518,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         for (uint64_t r = 0; r < rows; ++r) {
             volatile uint8_t* tp = tv.cpu + tbase + (y / bw + r) * pitch + uint64_t{x / bw} * fi.bytes;
             volatile uint8_t* bp = bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes;
-            if (!aspect || !zs) {
-                for (uint64_t i = 0; i < row; ++i) {
-                    if (to_buf) bp[i] = tp[i];
-                    else tp[i] = bp[i];
-                }
-                continue;
-            }
-            for (uint32_t i = 0; i < w; ++i) {
-                volatile uint8_t* t = tp + i * 4u;
-                if (aspect == abi::kPipeCopyStencil) {
-                    if (to_buf) bp[i] = t[3];
-                    else t[3] = bp[i];
-                } else {
-                    for (uint32_t k = 0; k < 3; ++k) {
-                        if (to_buf) bp[i * 4u + k] = t[k];
-                        else t[k] = bp[i * 4u + k];
-                    }
-                    if (to_buf) bp[i * 4u + 3] = 0;
-                }
-            }
+            tex_row_copy(tp, bp, row, w, aspect, zs, to_buf);
         }
     }
     return 0;

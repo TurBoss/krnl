@@ -830,6 +830,54 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     return true;
 }
 
+// M2MF from the block-linear level into the CPU pool, then CPU reads once the fence passed.
+bool pipe_tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+                   uint32_t w, uint32_t h, void* data) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    Level lv;
+    const Layout ly = tex_layout(t, level, &lv);
+    if (level >= t.levels || ly.size > t.mem.size || !w || !h) return false;
+    const P::FmtInfo& fi = P::fmt_info(t.fmt);
+    const uint32_t bx = fi.compressed ? x / 4 : x, by = fi.compressed ? y / 4 : y;
+    const uint32_t nbx = fi.compressed ? (w + 3) / 4 : w, nby = fi.compressed ? (h + 3) / 4 : h;
+    const uint32_t slices = ly.l3d ? lv.depth : ly.layers;
+    if (layer >= slices || uint64_t{bx} + nbx > lv.nbx || uint64_t{by} + nby > lv.nby) return false;
+    const uint32_t row = nbx * ly.cpp;
+    const uint32_t rows_per = static_cast<uint32_t>(c.staging.seg_bytes()) / row;
+    if (!rows_per) return false;
+    serialize_if_busy(d);
+    const uint64_t base = gpu_va(d, bl_base(t.fmt), t.mem) + lv.off + (ly.l3d ? 0 : uint64_t{layer} * ly.layer_stride);
+    auto* dst = static_cast<uint8_t*>(data);
+    for (uint32_t done = 0; done < nby;) {
+        const uint32_t n = nby - done < rows_per ? nby - done : rows_per;
+        const uint32_t lines = n < 2047 ? n : 2047;
+        const uint64_t bytes = uint64_t{row} * lines;
+        uint64_t stage;
+        if (!c.staging.alloc(d, bytes, 256, stage)) return false;
+        const uint64_t dva = kVmBase + stage;
+        {
+            Pb pb(d, 24);
+            if (!pb.ok()) return false;
+            pb.sq(kM2mf, 0x0204, lv.tile, lv.nbx * ly.cpp, lv.nby, lv.depth, ly.l3d ? layer : 0);
+            pb.sq(kM2mf, 0x0318, row);
+            pb.sq(kM2mf, 0x030c, hi(base), lo(base));
+            pb.sq(kM2mf, 0x0238, hi(dva), lo(dva));
+            pb.sq(kM2mf, 0x0344, bx * ly.cpp, by + done);
+            pb.sq(kM2mf, 0x031c, row, lines);
+            pb.sq(kM2mf, 0x0300, 0x100100);
+        }
+        if (!fence_wait(d, fence_emit(d))) return false;
+        for (uint64_t i = 0; i < bytes; i += 4) {
+            const uint32_t v = abi::cpu_to_le32(d.vrd32(stage + i));
+            __builtin_memcpy(dst + i, &v, i + 4 <= bytes ? 4 : bytes - i);
+        }
+        dst += bytes;
+        done += lines;
+    }
+    return true;
+}
+
 // 2D surface setup (nvc0_2d_texture_set): pitch, or block-linear with the layer folded into the address.
 bool surf_2d(Device& d, Pb& pb, uint32_t mthd, const P::Surface& s, uint32_t fmt) {
     Level lv;
@@ -947,6 +995,7 @@ void pipe_hook(Device& d) {
     b.pipe_blit = pipe_blit;
     b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_write = pipe_tex_write;
+    b.pipe_tex_read = pipe_tex_read;
 }
 
 } // namespace fb::nvf
