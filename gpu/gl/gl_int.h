@@ -1329,16 +1329,17 @@ inline abi::PipeFmt window_zs_fmt(const GlContext& g) {
 }
 inline abi::PipeFmt active_zs_fmt(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_fmt : window_zs_fmt(g); }
 inline abi::PipeFmt read_zs_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.zs_fmt : window_zs_fmt(g); }
-// Colour clamping (GL 3.0 sections 2.14.6, 3.8, 4.3.2): GL_FIXED_ONLY clamps while all colour buffers are fixed point
+// Colour clamping (glClampColor): GL_FIXED_ONLY clamps while all colour buffers are unsigned normalized (GL 4.6,
+// Mesa _mesa_get_clamp_fragment_color); float and signed normalized ones keep values outside [0, 1]
 inline bool draw_int(const GlContext& g) { return g.bound_fbo && g.dfb.any_int; }
 inline bool draw_float(const GlContext& g) { return g.bound_fbo && g.dfb.any_float; }
 // Buffers store colours outside [0, 1]
 inline bool draw_unclamped(const GlContext& g) { return g.bound_fbo && (g.dfb.any_float || g.dfb.any_signed); }
 inline bool draw_wide(const GlContext& g) { return g.bound_fbo && g.dfb.any_wide; }
-inline bool clamp_on(GLenum mode, bool any_float) { return mode == GL_TRUE || (mode == GL_FIXED_ONLY && !any_float); }
-inline bool vertex_clamp(const GlContext& g) { return clamp_on(g.clamp_color[0], draw_float(g)); }
-inline bool fragment_clamp(const GlContext& g) { return clamp_on(g.clamp_color[1], draw_float(g)); }
-inline bool read_clamp(const GlContext& g) { return clamp_on(g.clamp_color[2], g.read_fbo && g.rfb.any_float); }
+inline bool clamp_on(GLenum mode, bool unclamped) { return mode == GL_TRUE || (mode == GL_FIXED_ONLY && !unclamped); }
+inline bool vertex_clamp(const GlContext& g) { return clamp_on(g.clamp_color[0], draw_unclamped(g)); }
+inline bool fragment_clamp(const GlContext& g) { return clamp_on(g.clamp_color[1], draw_unclamped(g)); }
+inline bool read_clamp(const GlContext& g) { return clamp_on(g.clamp_color[2], g.read_fbo && (g.rfb.any_float || g.rfb.any_signed)); }
 inline bool read_has_depth(const GlContext& g) { return g.read_fbo ? g.rfb.depth : g.z_bo != 0u; }
 inline bool read_has_stencil(const GlContext& g) {
     return g.read_fbo ? g.rfb.stencil && g.rfb.zs_24s8 : g.z_bo != 0u && g.z_is_24s8;
