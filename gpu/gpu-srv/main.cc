@@ -1904,22 +1904,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
 
 } // namespace
 
-// /dev/time: "uptime_ms=... ticks=... us=<microseconds>"
-uint64_t gpusrv::host_now_ns() {
-    if (!g_ring) return 0;
-    const int32_t fd = usr::p9_open(*g_ring, "/dev/time", abi::kOpenRead);
-    if (fd < 0) return 0;
-    char buf[96]{};
-    const int32_t n = usr::p9_read(*g_ring, fd, buf, sizeof(buf) - 1u);
-    usr::ring_call(*g_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
-    uint64_t us = 0;
-    for (int32_t i = 0; i + 3 < n; ++i) {
-        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=' || (i && buf[i - 1] != ' ')) continue;
-        for (int32_t j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint64_t>(buf[j] - '0');
-        break;
-    }
-    return us * 1000u;
-}
+uint64_t gpusrv::host_now_ns() { return g_ring ? usr::clock_us(*g_ring) * 1000u : 0u; }
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;

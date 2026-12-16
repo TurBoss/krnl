@@ -338,6 +338,22 @@ struct Mutex {
     }
 };
 
+// Microseconds since boot from /dev/time ("uptime_ms=... ticks=... us=<n>"), 0 without a clock
+inline uint64_t clock_us(abi::IoRing& ring) {
+    const int32_t fd = p9_open(ring, "/dev/time", abi::kOpenRead);
+    if (fd < 0) return 0;
+    char buf[96]{};
+    const int32_t n = p9_read(ring, fd, buf, sizeof(buf) - 1u);
+    ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+    uint64_t us = 0;
+    for (int32_t i = 0; i + 3 < n; ++i) {
+        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=' || (i && buf[i - 1] != ' ')) continue;
+        for (int32_t j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint64_t>(buf[j] - '0');
+        break;
+    }
+    return us;
+}
+
 } // namespace usr
 
 #include "shm_map.h"

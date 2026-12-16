@@ -45,6 +45,7 @@ public:
     void yield() const {
         if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
+    uint64_t now_us() const { return ring_ ? usr::clock_us(*ring_) : 0; }
     // Zeroed memory the device reaches as well; bus[i] is the address of its i-th 4 KiB page
     uint8_t* dma_alloc(uint32_t pages, uint64_t* bus) const {
         if (!ring_) return nullptr;
