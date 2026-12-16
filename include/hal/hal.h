@@ -18,7 +18,6 @@ using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
 inline constexpr uint32_t kAbiVersion = 13;
-inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 48;
 inline constexpr AspaceId kInvalidAspace = 0;
 
@@ -185,6 +184,13 @@ struct PciHostInfo {
     uint64_t ram_top_high; // end of RAM above 4 GiB
 };
 
+// What a device writes where to raise interrupt irq.
+struct MsiRoute {
+    uint64_t addr;
+    uint32_t data;
+    IrqId irq;
+};
+
 // Direct-call operations table exported by the same-privilege HAL.
 struct HalOps {
     void (*console_putc)(char c);
@@ -237,6 +243,11 @@ struct HalOps {
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
     uint64_t (*rtc_unix_secs)() = nullptr;
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
+    // Message signalled interrupts of a started CPU; false when it has none left.
+    bool (*msi_alloc)(CpuId cpu, MsiRoute* out) = nullptr;
+    void (*msi_free)(IrqId irq) = nullptr;
+    // Kernel pointer to device registers, uncached; nullptr when they are out of reach. Before any address space exists.
+    void* (*map_mmio)(PhysAddr pa, size_t len) = nullptr;
     // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
     void (*wait_for_interrupt)() = nullptr;
 

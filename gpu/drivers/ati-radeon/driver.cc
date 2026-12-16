@@ -312,7 +312,7 @@ struct RadeonDev {
     abi::IoRing*  ring = nullptr;
     uintptr_t     mmio = 0;
     uint16_t      device_id = 0;
-    uint8_t       irq = 0;
+    uint32_t      irq = 0;
     bool          irq_claimed = false;
     RadeonChipset chipset = RadeonChipset::kRv100;
     uint32_t      mc_fb_base = 0;
@@ -1702,7 +1702,7 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_cursor_move        = radeon_hw_cursor_move;
 
     // Claim PCI IRQ for CP software-interrupt fence completion.
-    if (pinfo.irq != 0u && pinfo.irq != 0xFFu) {
+    if (pinfo.irq != 0u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 133)) == 0) {
             r.irq_claimed = true;
         }

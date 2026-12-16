@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/pci_client.h"
+#include "common/read_all.h"
 #include "drivers/nic.h"
 #include "drivers/usb-net.h"
 #include "core/usb.h"
@@ -50,6 +51,16 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendApple,   abi::kPciDevAppleSungem,     probe_sungem_pci},
     {abi::kPciVendApple,   abi::kPciDevAppleSungem2,    probe_sungem_pci},
     {abi::kPciVendApple,   abi::kPciDevAppleK2Gmac,     probe_sungem_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57761,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57762,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57765,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57766,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57781,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57782,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57785,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57786,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57791,         probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm57795,         probe_tg3_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {
@@ -170,6 +181,7 @@ struct Scan {
         const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
         if (platform_bdf == bdf + 1u) return;
         if (usr::pci_bind(ring, ln, "net-srv", pid) < 0) return;
+        pinfo.owner_pid = pid;
         if (NicDev* n = drv->probe(ring, pinfo)) add(n, NicBus::kPci, bdf);
         else usr::pci_unbind(ring, ln);
     }
@@ -183,23 +195,6 @@ struct Scan {
         if (n) add(n, NicBus::kPci, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
     }
 };
-
-// Reads all of /dev/pci, however many functions there are.
-bool read_pci_list(abi::IoRing& ring, usr::Vec<char>& out) {
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (fd < 0) return false;
-    int32_t n = 0;
-    do {
-        const size_t have = out.size();
-        if (!out.resize(have + 4096u)) break;
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(out.data() + have), 4096u, 0, 2);
-        q.aux[1] = have; // the kernel keeps no position
-        n = usr::ring_call(ring, q);
-        (void)out.resize(have + (n > 0 ? static_cast<size_t>(n) : 0u));
-    } while (n > 0);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 108));
-    return !out.empty() && out.push('\0');
-}
 
 } // namespace
 
@@ -218,7 +213,7 @@ void probe_nics(abi::IoRing& ring, uint32_t pid, bool usb, usr::Vec<NicDev*>& ni
     usr::init_heap(&ring);
     Scan scan{ring, pid, nics, usb_choice(ring)};
     usr::Vec<char> list;
-    const bool have_list = read_pci_list(ring, list);
+    const bool have_list = usr::read_all(ring, "/dev/pci", list);
     auto for_rows = [&](auto&& fn) {
         if (!have_list) return;
         for (const char* p = list.data(); *p != '\0';) {

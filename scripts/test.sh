@@ -100,6 +100,7 @@ test_arch() {
         '\[sh\] vm_wx OK \(wx=EPERM ro_fault=[1-9][0-9]* unmap_fault=[1-9][0-9]*\)' \
         '\[sh\] vm_stress OK \(churn=[0-9]+MiB chunk=[0-9]+KiB maps=[0-9]+ shm=80 shm_auto=256 shm_hi=[0-9]+ cycles=16 leaked=[0-9]+ rc=0 ms=[0-9]+\)' \
         '\[sh\] many_tasks OK' \
+        '\[sh\] many_files OK' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \
@@ -157,7 +158,7 @@ test_arch() {
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg svc 0/ ' \
+        '\[sh\] ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg limits svc 0/ ' \
         '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /fs/persist: not a directory' \

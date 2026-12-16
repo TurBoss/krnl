@@ -9,9 +9,10 @@
 
 namespace kern {
 
-// Dynamically-sized, word-size-agnostic physical page frame allocator.
-// Places its bitmap and per-page refcount table in discovered usable RAM at boot
-// so static kernel BSS stays minimal while scaling to all installed memory.
+// Physical page allocator. Its bitmap and reference counts live in RAM found at boot and only cover areas
+// with memory: each area (segment) gets a range of page indices, with one never-free index after it.
+// Searches start at hints below which no fitting run begins. Part of the memory below 4 GiB is kept for
+// devices that cannot reach more.
 class Pmm {
 public:
 #ifdef __sparc__
@@ -32,7 +33,7 @@ public:
     hal::PhysAddr alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary = 0);
     void free_contiguous(hal::PhysAddr pa, size_t num_pages);
     bool retain_page(hal::PhysAddr pa);
-    uint16_t ref_count(hal::PhysAddr pa) const;
+    uint32_t ref_count(hal::PhysAddr pa) const;
     void free_page(hal::PhysAddr pa);
     void drain_per_cpu_caches();
 
@@ -48,21 +49,46 @@ private:
         hal::PhysAddr pages[kPerCpuMagCap]{};
     };
 
+    struct Segment {
+        hal::PhysAddr base;
+        size_t first; // page index of base
+        size_t pages;
+    };
+    static constexpr size_t kNone = ~static_cast<size_t>(0);
+    static constexpr size_t kOrders = 20;
+    static constexpr uint32_t kMaxRefs = 0x7FFFFFFFu;
+
+    // Pages below or above 4 GiB. No run of 1 << k free pages starts in it below hint[k].
+    struct Zone {
+        size_t begin, end;
+        size_t free; // in the bitmap
+        size_t hint[kOrders];
+    };
+
     void lock() const;
     void unlock() const;
     hal::CpuId current_cpu_idx() const;
+    size_t index_of(hal::PhysAddr pa) const; // kNone outside of RAM
+    hal::PhysAddr addr_of(size_t idx) const;
+    Zone& zone_of(size_t idx) { return zones_[idx >= zones_[1].begin]; }
+    bool low_first(size_t num_pages) const;
     bool is_free(size_t idx) const;
     void set_free(size_t idx);
+    void set_range_free(size_t idx, size_t count);
     void set_used(size_t idx);
+    void take_run(size_t start, size_t count);
+    size_t find_run(Zone& z, size_t num_pages);
     size_t alloc_batch_locked(hal::PhysAddr* out, size_t max_count);
     void free_batch_locked(const hal::PhysAddr* pages, size_t count);
     hal::PhysAddr alloc_contiguous_locked(size_t num_pages);
     hal::PhysAddr alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr max_pa, size_t boundary);
 
-    hal::PhysAddr base_addr_ = 0;
+    Segment* segments_ = nullptr; // ascending
+    size_t segment_count_ = 0;
     size_t managed_pages_ = 0;
     size_t free_pages_ = 0;
-    size_t next_hint_ = 0;
+    Zone zones_[2]{};
+    size_t low_reserve_ = 0;
     uint64_t total_usable_bytes_ = 0;
     uint32_t* bitmap_ = nullptr;
     uint32_t* refcnt_ = nullptr;

@@ -38,15 +38,17 @@ public:
         return true;
     }
     bool v3() const { return v3_; }
+    uint32_t lines() const { return lines_; } // interrupts the distributor has
 
     void init_distributor(const GicCpu& boot) {
+        const uint32_t words = (r32(dist_ + kDTyper) & 0x1Fu) + 1u;
+        lines_ = words * 32u < kSpurious ? words * 32u : kSpurious;
         if (!v3_) {
             w32(dist_ + kDCtlr, 1);
             return;
         }
         w32(dist_ + kDCtlr, 0);
         wait_rwp();
-        const uint32_t words = (r32(dist_ + kDTyper) & 0x1Fu) + 1u;
         for (uint32_t i = 1; i < words; ++i) {
             w32(dist_ + kDIcenabler + i * 4u, ~0u);
             w32(dist_ + kDIgroupr + i * 4u, ~0u); // non-secure group 1
@@ -131,6 +133,7 @@ private:
         kCCtlr = 0x000, kCPmr = 0x004, kCIar = 0x00C, kCEoir = 0x010,
         kRTyper = 0x008, kRWaker = 0x014, kSgiFrame = 0x10000,
     };
+    uint32_t lines_ = 0;
     struct Region {
         uintptr_t base;
         uint64_t size;

@@ -459,7 +459,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     nv_w32(d.mmio, 0x10u, 1u); // INTMC: unmask interrupt vector 0
     d.base.name = "nvme-pci";
     d.base.max_dma_bytes = kMaxDmaBytes;
-    if (pinfo.irq > 0 && pinfo.irq < 128u) {
+    if (pinfo.irq > 0) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 125)) == 0) {
             d.base.irq_id = pinfo.irq;
         }

@@ -146,6 +146,16 @@ The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs ever
   few pixels, finds them in the prefetchable BARs of the display devices and measures the pitch the same way
   (`hal/x86_64/efi/uga.h`). `fb=uga` on the command line skips GOP. Not tested on a Mac yet.
 
+### Broadcom Ethernet (`tg3`)
+
+- `net/drivers/tg3` drives the BCM57765 and BCM57766 chips: Apple's Thunderbolt to Gigabit Ethernet adapter (BCM57762,
+  `14e4:1682`) and the Ethernet port of many Intel Macs (`14e4:16b4`, `14e4:1686`). QEMU has no model of them and the
+  driver has not run on hardware yet.
+- There is no Thunderbolt driver: the firmware has to set up the PCIe tunnel, so plug the adapter in before power-on.
+  `lspci` then shows it behind several bridges.
+- The stack polls the link twice a second; that poll also sets the MAC to the negotiated speed, duplex mode and flow
+  control. Jumbo frames, checksum offload, Energy Efficient Ethernet and Wake-on-LAN are not implemented.
+
 ## 4. Console limitations
 
 - The serial console takes pasted input at the full 115200 baud (tested with 15 lines of 100

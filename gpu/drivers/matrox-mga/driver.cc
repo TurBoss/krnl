@@ -262,7 +262,7 @@ struct MgaDev {
     abi::IoRing* ring = nullptr;
     uint16_t   device_id = 0;
     uint8_t    pci_rev = 0;
-    uint8_t    irq = 0;
+    uint32_t   irq = 0;
     bool       irq_claimed = false;
     bool       is_g450_dac = false;
     MgaChipset chipset = MgaChipset::kG400;
@@ -2680,7 +2680,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                     (m.device_id == abi::kPciDevMatroxG400 && m.pci_rev >= 0x80u);
 
     // Claim PCI IRQ for MGA_SOFTRAP DMA fence completion (falls back gracefully to MMIO polling).
-    if (pinfo.irq != 0u && pinfo.irq < 32u) {
+    if (pinfo.irq != 0u) {
         w32(m.mmio, kMgaIEn, 0u);
         w32(m.mmio, kMgaIClear, 0xFFFFFFFFu);
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 133)) == 0) {
