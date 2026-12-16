@@ -556,9 +556,28 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         }
         return false;
     };
+    // How often rshd ran, read from its status
+    auto switches = [&]() {
+        char path[48];
+        path[usr::append_str(path, usr::append_uint(path, usr::append_str(path, 0, "/proc/"), static_cast<uint32_t>(tid)), "/status")] = '\0';
+        static char status[512];
+        const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+        const int32_t n = fd >= 0 ? usr::p9_read(ring, fd, status, sizeof(status) - 1) : -1;
+        if (fd >= 0) usr::close(ring, fd);
+        status[n > 0 ? n : 0] = '\0';
+        for (const char* q = status; *q; ++q) if (starts_with(q, " sw=")) return parse_u32(q + 4);
+        return 0u;
+    };
     char got[64]{};
     bool ok = dfd >= 0 && !closed;
     if (ok) { stage = "login"; ok = send("selftest\r\n", 10) && expect("$ ", 1000); }
+    if (ok) {
+        stage = "idle"; // nothing to relay, nothing to do
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 100, 176));
+        const uint32_t before = switches();
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500, 176));
+        ok = before != 0 && switches() - before < 10;
+    }
     if (ok) {
         stage = "edit";
         static constexpr char kEdit[] = "echx\x7fo pty-rsh-ok\r";

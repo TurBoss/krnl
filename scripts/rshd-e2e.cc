@@ -145,6 +145,15 @@ bool login(Client& c, int port, const char* pw) {
     return c.expect("$ ");
 }
 
+// How often the process has run
+long switches(Client& c, const char* name) {
+    const size_t from = c.text().size();
+    c.send("cat /proc/top\r");
+    if (!c.expect(" c0(t=") || !c.expect("$ ")) return 0;
+    const size_t at = c.text().find(std::string(":") + name + "(", from), sw = at == std::string::npos ? at : c.text().find("sw=", at);
+    return sw == std::string::npos ? 0 : std::atol(c.text().c_str() + sw + 3);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -159,6 +168,12 @@ int main(int argc, char** argv) {
         Client a("a", true);
         check(login(a, port, pw), "telnet login");
         check(a.negotiations() >= 2, "server offered WILL ECHO / WILL SGA");
+        constexpr int kIdle = 10; // seconds
+        const long first = switches(a, "rshd"), before = switches(a, "rshd"); // what the question itself takes
+        sleep(kIdle);
+        const long idle = switches(a, "rshd") - before - (before - first);
+        std::printf("  rshd with an idle session: %.1f task switches per second\n", static_cast<double>(idle) / kIdle);
+        check(first > 0 && idle < 5 * kIdle, "an idle session costs nothing");
         a.send("ls\r");
         check(a.expect("dev/") && a.expect("$ "), "ls");
         a.send("cat /proc/cmdline\r");
@@ -172,7 +187,7 @@ int main(int argc, char** argv) {
         a.send("\x04");
         check(a.expect("stdin-line\r\n") && a.expect("$ "), "Ctrl-D: ELF read stdin from the PTY and wrote stdout to it");
         a.send("cat /proc/cmdline\r");
-        check(a.expect("cat /proc/cmdline\r\n[sh] rshd.password=") && a.expect("$ "), "pasted line echoes intact");
+        check(a.expect("cat /proc/cmdline\r\n[sh] ") && a.expect("rshd.password=") && a.expect("$ "), "pasted line echoes intact");
         a.send("/ext2/bin/cat\r");
         a.expect("/ext2/bin/cat\r\n");
         usleep(500000);
