@@ -170,6 +170,26 @@ constexpr uint32_t  kShSpiUserDataPs0           = 0x0B030u;
 constexpr uint32_t  kShSpiPgmRsrc3Vs            = 0x0B118u;
 constexpr uint32_t  kShSpiPgmLoVs               = 0x0B120u;
 constexpr uint32_t  kShSpiUserDataVs0           = 0x0B130u;
+constexpr uint32_t  kShSpiPgmRsrc3Gs            = 0x0B21Cu; // CIK+
+constexpr uint32_t  kShSpiPgmLoGs               = 0x0B220u; // then HI, RSRC1, RSRC2
+constexpr uint32_t  kShSpiUserDataGs0           = 0x0B230u;
+constexpr uint32_t  kShSpiPgmRsrc3Es            = 0x0B31Cu; // CIK+
+constexpr uint32_t  kShSpiPgmLoEs               = 0x0B320u;
+constexpr uint32_t  kShSpiUserDataEs0           = 0x0B330u;
+// Legacy geometry pipeline (radeonsi si_shader_gs_legacy / si_update_gs_ring_buffers)
+constexpr uint32_t  kCtxVgtGsMode               = 0x28A40u;
+constexpr uint32_t  kCtxVgtGsPerEs              = 0x28A54u; // then ES_PER_GS, GS_PER_VS
+constexpr uint32_t  kCtxVgtGsvsRingOffset1      = 0x28A60u; // then _2, _3
+constexpr uint32_t  kCtxVgtGsOutPrimType        = 0x28A6Cu;
+constexpr uint32_t  kCtxVgtEsgsRingItemsize     = 0x28AACu;
+constexpr uint32_t  kCtxVgtGsvsRingItemsize     = 0x28AB0u;
+constexpr uint32_t  kCtxVgtGsMaxVertOut         = 0x28B38u;
+constexpr uint32_t  kCtxVgtGsVertItemsize       = 0x28B5Cu; // then _1.._3
+constexpr uint32_t  kCtxVgtGsInstanceCnt        = 0x28B90u;
+constexpr uint32_t  kCfgVgtEsgsRingSizeSi       = 0x088C8u; // SI config, then GSVS; CIK / VI uconfig:
+constexpr uint32_t  kUcVgtEsgsRingSize          = 0x30900u;
+constexpr uint32_t  kEventVsPartialFlush        = 15u;      // EVENT_INDEX 4
+constexpr uint32_t  kEventVgtFlush              = 36u;
 
 // Compute SH registers (gfx6.json / gfx8.json)
 constexpr uint32_t  kShComputeNumThreadX        = 0x0B81Cu; // X, Y, Z consecutive
@@ -323,6 +343,10 @@ constexpr uint32_t  kVgtPrimLineStrip           = 3u;
 constexpr uint32_t  kVgtPrimTriList             = 4u;
 constexpr uint32_t  kVgtPrimTriFan              = 5u;
 constexpr uint32_t  kVgtPrimTriStrip            = 6u;
+constexpr uint32_t  kVgtPrimLineListAdj         = 10u;
+constexpr uint32_t  kVgtPrimLineStripAdj        = 11u;
+constexpr uint32_t  kVgtPrimTriListAdj          = 12u;
+constexpr uint32_t  kVgtPrimTriStripAdj         = 13u;
 constexpr uint32_t  kVgtPrimLineLoop            = 18u;
 constexpr uint32_t  kVgtPrimQuadList            = 19u;
 constexpr uint32_t  kVgtPrimQuadStrip           = 20u;
@@ -589,7 +613,11 @@ struct GcnPipeShader;
 // VS vertex table: 16 V#s, then per location the instance divisor {enabled, m, s1, s2} (gcn_vtx_divisor)
 constexpr uint32_t  kGcnVtxDivOff               = 16u * 16u;
 constexpr uint32_t  kGcnVtxSoOff                = 2u * 16u * 16u; // stream output buffer V#s
-constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxSoOff + abi::kPipeMaxStreamBuffers * 16u;
+constexpr uint32_t  kGcnVtxRingOff              = kGcnVtxSoOff + abi::kPipeMaxStreamBuffers * 16u; // ES: ESGS, copy: GSVS
+constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxRingOff + 16u;
+// GS: s[0:1] ring table (ESGS V#, GSVS V#), s[2:3] constants, s[4:5] textures; gs2vs offset, wave id, scratch follow
+constexpr uint32_t  kGcnGsUserSgprs             = 7u;
+constexpr uint32_t  kGcnGsTabBytes              = 32u;
 constexpr uint32_t  kGcnVsUserSgprs             = 7u; // s[0:1] vtab, s[2:3] constants, s[4:5] textures, s6 base instance
 // n / d = (t + ((n - t) >> s1)) >> s2, t = mulhi(m, n), for every 32-bit n and d >= 1
 inline void gcn_vtx_divisor(uint32_t d, uint32_t out[4]) {
@@ -738,6 +766,10 @@ struct GcnDev {
         uint32_t use; // so_serial of the last draw into the range
     };
     gpu::Vec<SoPos> so_pos;
+    // ESGS and GSVS rings from vram_take, grown as geometry shaders need (sizes in bytes, 256-byte units in the VGT)
+    uint64_t     esgs_off = 0u, gsvs_off = 0u;
+    uint32_t     esgs_bytes = 0u, gsvs_bytes = 0u;
+    bool         gs_rings_dirty = false; // the VGT ring size registers are behind
     uint32_t     so_serial = 0u;
 };
 
@@ -1044,6 +1076,15 @@ struct GcnCgOpts {
     uint8_t clamp_mask = 0u; // FS: colour targets whose outputs clamp to [0, 1] (float and normalized ones)
     bool    dual_src = false; // FS: the second colour (Sem::kColor1) exports to MRT1 in target 1's format
     const gpu::pipe::StreamOut* so = nullptr; // VS: buffers and captured outputs of stream output
+    // VS as ES of a geometry shader: the GS inputs in ESGS ring order; copy shader: the GS's output vertices
+    const struct GcnGsIn* es = nullptr;
+    uint32_t es_slots = 0u;
+    uint16_t gs_copy_max = 0u;
+};
+// A per-vertex geometry shader input: its ESGS slot is its position in the list
+struct GcnGsIn {
+    gpu::shader::Sem sem;
+    uint8_t index;
 };
 constexpr uint8_t kGcnFsTwoSide = 1u << 0; // colour inputs take the back colours on back faces
 // polygon stipple on front / back faces: pixels whose bit is 0 in the stipple rows are not written
@@ -1095,7 +1136,7 @@ struct GcnPipeShader {
     bool     uses_frag_coord = false;
     bool     uses_front_face = false;
     bool     uses_instance_id = false;
-    bool     writes_point_size = false;
+    bool     writes_point_size = false, writes_layer = false;
     uint8_t  clip_dist_mask = 0u;
     uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it
     bool     uses_kill = false;
@@ -1107,8 +1148,12 @@ struct GcnPipeShader {
     uint8_t  rt_count = 1u;
     uint8_t  raster = 0u, clamp_mask = 0u; // FS: GcnCgOpts::raster and clamp_mask compiled for
     bool     dual_src = false, writes_color1 = false; // FS: GcnCgOpts::dual_src, a Sem::kColor1 output
+    // Geometry: ESGS vec4 slots per vertex (ES, GS), GSVS dwords per vertex and output vertices (GS, copy shader)
+    bool     es = false, gs_copy = false;
+    uint16_t esgs_slots = 0u, gsvs_comps = 0u, gs_max_vert = 0u;
     uint8_t  so_nbuf = 0u;            // VS: stream output buffers (SO_EN, SO_BASE0..n-1_EN)
-    struct GcnSoKey* so = nullptr;    // VS: the stream output compiled for, owned
+    struct GcnSoKey* so = nullptr;    // VS: the stream output or ES slots compiled for, owned
+    struct GcnGsInfo* gsi = nullptr;  // GS: its inputs, primitives and copy shader, owned
     struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs
@@ -1135,6 +1180,14 @@ struct GcnPipeShader {
 struct GcnSoKey {
     gpu::Vec<gpu::pipe::StreamDecl> decl;
     uint32_t nbuf = 0u, stride[abi::kPipeMaxStreamBuffers] = {};
+    gpu::Vec<GcnGsIn> es; // ES variant: the GS inputs
+};
+struct GcnGsInfo {
+    gpu::Vec<GcnGsIn> in;            // per-vertex inputs in ESGS slot order
+    gpu::Vec<gpu::shader::Io> out;   // outputs: the copy shader's
+    GcnPipeShader* copy = nullptr;   // VS stage reading the GSVS ring
+    gpu::shader::GsPrim in_prim = gpu::shader::GsPrim::kPoints, out_prim = gpu::shader::GsPrim::kPoints;
+    uint8_t invocations = 1u;
 };
 struct GcnPsVariants {
     gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module

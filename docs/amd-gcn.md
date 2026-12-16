@@ -144,6 +144,46 @@ Legacy streamout of GFX6-8 as radeonsi does it (si_state_streamout.c, ac_nir_emi
 - **kPipeRsDiscard:** DX_RASTERIZATION_KILL in PA_CL_CLIP_CNTL.
 - **Caps:** kPipeFeatStreamOut, max_xfb_components 64.
 
+## Geometry shaders
+
+The legacy GFX6-8 geometry pipeline as radeonsi runs it (si_shader_gs_legacy, si_update_gs_ring_buffers,
+si_generate_gs_copy_shader), with kPipeFeatGeometry: max_gs_vertices 256, max_gs_vec4s 256 (every output
+counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
+- **Stages:** VGT_SHADER_STAGES_EN = ES_EN REAL, GS_EN, VS_EN COPY_SHADER.
+  - The vertex shader runs as ES: a variant keyed by the GS per-vertex inputs (GcnSoKey::es) stores
+    each matching output to ESGS slot k at k * 16 + c * 4, through a swizzled V# (ELEMENT_SIZE 4,
+    INDEX_STRIDE 64, ADD_TID) at the es2gs offset, the SGPR after the 7 user ones.
+  - The GS reads vertex v of slot k at (offset v + (k * 4 + c) * 64) * 4 from v0, v1, v3..v6; v2 is
+    the primitive id, v7 the invocation id. Its user SGPRs: the ring table (ESGS read, GSVS write),
+    constants and textures of stage 3; then gs2vs offset and the wave id.
+  - EMIT stores every output component k at cnt * 4 + k * max_vertices * 4 through a swizzled GSVS V#
+    (stride 4 * components * max_vertices, INDEX_STRIDE 16, 64 records) for lanes with cnt below
+    max_vertices, then s_sendmsg GS EMIT with M0 = wave id. EndPrim sends CUT, the end GS_DONE.
+  - The copy shader is a VS reading input i component c at v0 * 4 + (i * 4 + c) * max_vertices * 64
+    from the GSVS ring in its own vertex table. It is built from the GS outputs only (GcnGsInfo) and
+    carries the stream output: its variants come from that list, not from a serialized module.
+- **VGT state:** GS_MODE SCENARIO_G with CUT_MODE by max_vertices and ES/GS_WRITE_OPTIMIZE;
+  GS_PER_ES 128, ES_PER_GS 64, GS_PER_VS 2; ESGS_RING_ITEMSIZE slots * 4, GSVS_RING_ITEMSIZE and
+  RING_OFFSET_1..3 components * max_vertices, GS_VERT_ITEMSIZE components, GS_MAX_VERT_OUT,
+  GS_INSTANCE_CNT (ENABLE, invocations), GS_OUT_PRIM_TYPE. After the draw STAGES_EN, GS_MODE and
+  INSTANCE_CNT go back to 0 for the other draws and the 2D path. GFX8 sets PARTIAL_VS_WAVE_ON.
+- **Rings:** from vram_take, for 32 GS waves per shader engine (amdgpu's engine counts, 4 when the
+  device is unknown): two waves of 64 lanes each, ESGS at least the VGT vertex reuse depth, aligned to
+  256 per SE, at most 64 MiB per SE. Growing waits for the GPU; the next GS draw sends
+  VS_PARTIAL_FLUSH, VGT_FLUSH and VGT_ESGS/GSVS_RING_SIZE (config on SI, uconfig later). Video memory
+  pressure gives them back after the scratch ring.
+- **Position exports** come packed: POS0, the misc vector (point size x, layer z) with
+  VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then clip distances with VS_OUT_CCDIST0/1_VEC_ENA.
+  USE_VTX_RENDER_TARGET_INDX is set for layered targets only.
+- **Layered targets:** the CB and DB take the layers from the base at the first one, CB_COLOR_VIEW and
+  DB_DEPTH_VIEW SLICE_MAX the last, the slice stride from SLICE_TILE_MAX. Chain levels (cube faces, array
+  layers, 3D slices) store their layers at that stride; linear surfaces must have it as layer stride
+  ("layered colour target layout" n); depth needs the stencil plane at the depth pitch ("layered depth
+  target layout"). Clears of layered targets draw one rectangle per layer.
+- **Refused by name:** "geometry output size" (a GS lane's vertices reach 16 KiB), "geometry input
+  primitive", "geometry rings", and "primitive id without a geometry shader" (the VS does not export
+  the VGT primitive id yet).
+
 ## Multisampling (planned)
 
 - **Shader side:** done. TXF on k2DMS / k2DMSArray is IMAGE_LOAD with the sample index after x,
