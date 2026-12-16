@@ -743,6 +743,24 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
     return z;
 }
 
+// Contents are never tested or written: depth and stencil stay disabled without a depth surface (emit_ds).
+ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height) {
+    ZSurf& z = d.accel->zcount;
+    if (z.shadow.size && z.pitch_px == pitch_px && z.height == height) return &z;
+    if (z.shadow.size) {
+        wait_seq(d, z.last_use);
+        d.gpu_heap.release(z.shadow.vram, z.shadow.size);
+        z.shadow = {};
+    }
+    z.pitch_px = pitch_px, z.height = height;
+    z.width_al = align_up(pitch_px, 16), z.height_al = align_up(height, 4);
+    const uint64_t bytes = uint64_t{z.width_al} * z.height_al * 4;
+    while (!(z.shadow = d.alloc(d.gpu_heap, bytes, 0x10000)))
+        if (!evict_oldest(d)) return nullptr;
+    z.vram = z.shadow.vram;
+    return &z;
+}
+
 namespace {
 
 // Depth-only clear; RT 0 must not be pitch or zeta stays disabled.

@@ -365,8 +365,8 @@ struct Targets {
     uint32_t w = 0, h = 0; // render area
 };
 
-// fill: bit i means the caller overwrites colour target i completely.
-bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill_z) {
+// fill: bit i means the caller overwrites colour target i completely; count: the draw counts samples.
+bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill_z, bool count = false) {
     Accel& a = *d.accel;
     t.w = t.h = 8192;
     if (st.zs.valid()) {
@@ -392,6 +392,13 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         r.col = d.scanout_vram + s.mem.vram, r.pitch = s.pitch, r.has_col = true;
         const CSurf* cs = csurf_find(a, r.col, s.pitch / 4);
         t.block |= cs && (cs->active || cs->clean);
+    }
+    // samples are counted with a zeta surface bound only, so a counted draw without depth gets one
+    for (uint32_t i = 0; count && !t.z && i < t.n; ++i) {
+        const Rt& r = t.rt[i];
+        if (!r.col && !r.blk) continue;
+        if (!(t.z = zeta_count(d, r.col ? r.pitch / 4 : r.pitch, r.h))) return false;
+        t.block = true;
     }
     if (!t.block) return true;
     for (uint32_t i = 0; i < t.n; ++i) {
@@ -922,7 +929,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         }
     if (dr.indexed) writes_wait(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size);
     Targets t;
-    if (!acquire(d, st, t, 0, false)) return false;
+    if (!acquire(d, st, t, 0, false, st.count_samples)) return false;
 
     {
         Pb pb(d, 4 + kOrderWords + target_words(t.n) + kViewportWords + kRasterWords + blend_words(st.ncolor) + kDsWords +
