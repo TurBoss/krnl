@@ -62,6 +62,8 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R8_SNORM] = mk(PipeFmt::kR8Snorm, 1, kVtxExt | kSoftNorm);
         t[VK_FORMAT_R8G8_SNORM] = mk(PipeFmt::kR8G8Snorm, 2, kVtxExt | kSoftNorm);
         t[VK_FORMAT_R8G8B8A8_SNORM] = mk(PipeFmt::kR8G8B8A8Snorm, 4, kVtx | kSoftNorm);
+        t[VK_FORMAT_R16_UNORM] = mk(PipeFmt::kR16Unorm, 2, kVtxExt | kSoftNorm);
+        t[VK_FORMAT_R16_SNORM] = mk(PipeFmt::kR16Snorm, 2, kVtxExt | kSoftNorm);
         t[VK_FORMAT_R16G16_UNORM] = mk(PipeFmt::kR16G16Unorm, 4, kVtx | kSoftNorm);
         t[VK_FORMAT_R16G16_SNORM] = mk(PipeFmt::kR16G16Snorm, 4, kVtx | kSoftNorm);
         t[VK_FORMAT_R16G16B16A16_UNORM] = mk(PipeFmt::kR16G16B16A16Unorm, 8, kVtx | kSoftNorm);
@@ -86,8 +88,6 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R16G16_UINT] = mk(PipeFmt::kR16G16Uint, 4, kVtxExt | kSoftInt);
         t[VK_FORMAT_R16G16_SINT] = mk(PipeFmt::kR16G16Sint, 4, kVtx | kSoftInt);
         t[VK_FORMAT_R16G16B16A16_UINT] = mk(PipeFmt::kR16G16B16A16Uint, 8, kVtxExt | kSoftInt);
-        t[VK_FORMAT_R16_UNORM] = mk(PipeFmt::kR16Unorm, 2, kVtxExt | kSoftNorm);
-        t[VK_FORMAT_R16_SNORM] = mk(PipeFmt::kR16Snorm, 2, kVtxExt | kSoftNorm);
         t[VK_FORMAT_R16G16B16A16_SINT] = mk(PipeFmt::kR16G16B16A16Sint, 8, kVtx | kSoftInt);
         t[VK_FORMAT_R32_UINT] = mk(PipeFmt::kR32Uint, 4, kVtx | kSoftInt);
         t[VK_FORMAT_R32G32_UINT] = mk(PipeFmt::kR32G32Uint, 8, kVtx | kSoftInt);
