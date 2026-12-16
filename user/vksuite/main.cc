@@ -665,6 +665,48 @@ void test_draw() {
     free_image(rt);
 }
 
+// Subpass without attachments: the pipeline's rasterizationSamples count, the area is the framebuffer's
+void test_no_attachments(uint32_t n) {
+    g_test = n > 1 ? "no-attachments-4x" : "no-attachments-1x";
+    if (!(C.props.limits.framebufferNoAttachmentsSampleCounts & n)) {
+        check(n != 4, "framebufferNoAttachmentsSampleCounts has the required 4 samples");
+        return;
+    }
+    VkRenderPass rp = make_pass(0, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, nullptr, 0);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.targets = 0, pd.samples = n;
+    VkPipeline p = make_pipeline(pd);
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    quad(v, -1, -1, 0, 1, 1, 0, 0); // left half
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION, qci.queryCount = 1;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    check_vk(vkCreateQueryPool(C.dev, &qci, nullptr, &qp), "occlusion query pool");
+    begin();
+    vkCmdResetQueryPool(C.cmd, qp, 0, 1);
+    begin_pass(rp, fb, nullptr, 0);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    push(0, 0, 0, kWhite);
+    vkCmdBeginQuery(C.cmd, qp, 0, C.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndQuery(C.cmd, qp, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    uint64_t samples = 0;
+    check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 1, sizeof(samples), &samples, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+             "occlusion result");
+    char msg[96];
+    snprintf(msg, sizeof(msg), "occlusion samples of the left half: %llu expected %u", static_cast<unsigned long long>(samples),
+             W / 2 * H * n);
+    check(C.features.occlusionQueryPrecise ? samples == W / 2 * H * n : samples > 0, msg);
+    vkDestroyQueryPool(C.dev, qp, nullptr);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+}
+
 void test_depth_stencil() {
     g_test = "depth-stencil";
     const bool stencil = C.ds_fmt != VK_FORMAT_UNDEFINED;
@@ -2510,6 +2552,61 @@ void test_ms_resolve(uint32_t n) {
     free_image(ms);
 }
 
+// The stencil aspect of a depth/stencil image cleared by a render pass, read through a stencil view (sample 3 when
+// multisampled)
+void test_stencil_sampling(uint32_t n) {
+    static char name[32];
+    snprintf(name, sizeof(name), "stencil-sampling-%ux", n);
+    g_test = name;
+    const VkPhysicalDeviceLimits& l = C.props.limits;
+    if (C.ds_fmt == VK_FORMAT_UNDEFINED || !format_has(C.ds_fmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
+        (n > 1 && !(l.sampledImageStencilSampleCounts & l.framebufferStencilSampleCounts & l.framebufferColorSampleCounts & n)))
+        return;
+    const uint32_t sv = n > 1 ? 0xa5 : 0x5a;
+    Img cl = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_TILING_OPTIMAL, 0, n);
+    Img zs = make_image(C.ds_fmt, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_TILING_OPTIMAL, 0, n);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = zs.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = C.ds_fmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    VkImageView sview = VK_NULL_HANDLE;
+    check_vk(vkCreateImageView(C.dev, &vi, nullptr, &sview), "stencil aspect view");
+    VkRenderPass rp = n > 1 ? make_ms_pass(n, C.ds_fmt, false) : make_pass(1, C.ds_fmt), out = make_pass(1, VK_FORMAT_UNDEFINED);
+    const VkImageView views[2] = {cl.view, zs.view};
+    VkFramebuffer fb = make_fb(rp, views, 2), ofb = make_fb(out, &rt.view, 1);
+    const VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    PipeDesc od;
+    od.rp = out;
+    ImagePass ip = n > 1 ? make_image_pass(kSpv_stencil_ms_frag, sizeof(kSpv_stencil_ms_frag), type, od)
+                         : make_image_pass(kSpv_stencil_frag, sizeof(kSpv_stencil_frag), type, od);
+    image_pass_view(ip, type, sview);
+    begin();
+    const VkClearValue cc[2] = {clear_color(0, 0, 0, 0), clear_ds(0.5f, sv)};
+    begin_pass(rp, fb, cc, 2);
+    vkCmdEndRenderPass(C.cmd);
+    barrier(zs, n > 1 ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const VkClearValue oc = clear_color(0, 0, 0, 0);
+    begin_pass(out, ofb, &oc, 1);
+    draw_image_pass(ip);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 5, 7, {uint8_t(sv), 0, 0, 1}, 0);
+    expect_px(px, W, 27, 20, {uint8_t(sv), 0, 0, 1}, 0);
+    free_image_pass(ip);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyFramebuffer(C.dev, ofb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    vkDestroyRenderPass(C.dev, out, nullptr);
+    vkDestroyImageView(C.dev, sview, nullptr);
+    free_image(rt);
+    free_image(zs);
+    free_image(cl);
+}
+
 // Samples written one by one through the sample mask, then fetched as a texture, from a copy and from array layers
 void test_ms_fetch(uint32_t n) {
     static char name[32];
@@ -2721,6 +2818,8 @@ void test_multisample() {
         test_ms_fetch(n);
         test_ms_input(n);
     }
+    test_stencil_sampling(1);
+    test_stencil_sampling(4);
 }
 
 // --- Geometry shaders ---
@@ -4134,6 +4233,8 @@ extern "C" int main() { // krnl libc entry
         test_buffers();
         test_clear_copy_image();
         test_draw();
+    test_no_attachments(1);
+    test_no_attachments(4);
         test_depth_stencil();
         test_depth_clear_copy();
         test_ubo_dynamic();
