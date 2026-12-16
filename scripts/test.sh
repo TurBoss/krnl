@@ -25,7 +25,7 @@ if [[ $INTEL_PCI == 1 ]]; then
         make --no-print-directory ARCH="$arch" DISK_IMG=build/test-disk.img all > /dev/null
     done
 elif [[ $ONLY == 0 ]]; then
-    TARGETS=(riscv64 aarch64 x86 x86_64 ppc sparc64 mips64)
+    TARGETS=(riscv64 aarch64 x86 x86_64 ppc ppc64 sparc64 mips64)
 fi
 
 test_arch() {

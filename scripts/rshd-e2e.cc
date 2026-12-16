@@ -145,6 +145,20 @@ bool login(Client& c, int port, const char* pw) {
     return c.expect("$ ");
 }
 
+std::string top(Client& c) {
+    const size_t from = c.text().size();
+    c.send("cat /proc/top\r");
+    return c.expect(" c0(t=") && c.expect("$ ") ? c.text().substr(from) : std::string();
+}
+
+// How often the processes with that name have run
+long switches(const std::string& list, const std::string& name) {
+    long sum = 0;
+    for (size_t at = 0; (at = list.find(":" + name + "(", at)) != std::string::npos; ++at)
+        if (const size_t sw = list.find("sw=", at); sw != std::string::npos) sum += std::atol(list.c_str() + sw + 3);
+    return sum;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -159,6 +173,15 @@ int main(int argc, char** argv) {
         Client a("a", true);
         check(login(a, port, pw), "telnet login");
         check(a.negotiations() >= 2, "server offered WILL ECHO / WILL SGA");
+        constexpr int kIdle = 10; // seconds
+        const std::string first = top(a), before = top(a); // what the question itself takes
+        sleep(kIdle);
+        const std::string after = top(a);
+        for (const char* name : {"rshd", "cons-srv", "net-srv", "sh"}) {
+            const long start = switches(before, name), idle = switches(after, name) - start - (start - switches(first, name));
+            std::printf("  %s with an idle session: %.1f task switches per second\n", name, static_cast<double>(idle) / kIdle);
+            if (std::string(name) == "rshd") check(start > 0 && idle < 5 * kIdle, "rshd does nothing for an idle session");
+        }
         a.send("ls\r");
         check(a.expect("dev/") && a.expect("$ "), "ls");
         a.send("cat /proc/cmdline\r");
@@ -172,7 +195,7 @@ int main(int argc, char** argv) {
         a.send("\x04");
         check(a.expect("stdin-line\r\n") && a.expect("$ "), "Ctrl-D: ELF read stdin from the PTY and wrote stdout to it");
         a.send("cat /proc/cmdline\r");
-        check(a.expect("cat /proc/cmdline\r\n[sh] rshd.password=") && a.expect("$ "), "pasted line echoes intact");
+        check(a.expect("cat /proc/cmdline\r\n[sh] ") && a.expect("rshd.password=") && a.expect("$ "), "pasted line echoes intact");
         a.send("/ext2/bin/cat\r");
         a.expect("/ext2/bin/cat\r\n");
         usleep(500000);

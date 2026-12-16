@@ -11,6 +11,8 @@
 
 namespace {
 
+constexpr char kCtrlD = 0x04;
+
 // Growable byte FIFO bounded by a per-direction limit; large storage is released once drained.
 class ByteQueue {
 public:
@@ -68,6 +70,69 @@ private:
 
     char* buf_ = nullptr;
     uint32_t cap_ = 0, head_ = 0, len_ = 0, limit_;
+};
+
+// Input of a terminal: one line for each read, or in raw mode all bytes as they come.
+class LineQueue {
+public:
+    explicit LineQueue(uint32_t limit) : bytes_(limit) {}
+
+    bool raw() const { return raw_; }
+    void set_raw(bool on) {
+        raw_ = on;
+        ends_.clear();
+    }
+    bool full() const { return bytes_.full(); }
+    bool empty() const { return bytes_.empty() && ends_.empty(); }
+    bool ready() const {
+        if (raw_) return !bytes_.empty();
+        if (bytes_.full() || !ends_.empty()) return true;
+        for (uint32_t i = 0; i < bytes_.size(); ++i) if (bytes_.at(i) == '\n') return true;
+        return false;
+    }
+    size_t push(const char* s, size_t n) { return bytes_.push(s, n); }
+    bool push(char c) { return bytes_.push(c); }
+    // Ctrl-D: what was typed of the line can be read. If that is nothing, a read gets end-of-file.
+    void end_input() {
+        if (ends_.size() < kMostEnds) (void)ends_.push(taken_ + bytes_.size());
+    }
+    bool erase() {
+        const bool start = bytes_.empty() || bytes_.back() == '\n' || (!ends_.empty() && ends_.back() == taken_ + bytes_.size());
+        if (!start) bytes_.pop_back();
+        return !start;
+    }
+    // A read of a queue that is ready
+    uint32_t take(char* dst, uint32_t len) {
+        if (raw_) return pop(dst, len);
+        const uint32_t end = ends_.empty() ? bytes_.size() : ends_[0] - taken_;
+        uint32_t n = 0;
+        while (n < len && n < end && bytes_.at(n) != '\n') ++n;
+        const bool line = n < len && n < end;
+        n = pop(dst, n + line);
+        if (len != 0 && !line && n == end && !ends_.empty()) {
+            for (size_t i = 1; i < ends_.size(); ++i) ends_[i - 1u] = ends_[i];
+            ends_.pop();
+        }
+        return n;
+    }
+    void clear() {
+        bytes_.clear();
+        ends_.clear();
+    }
+
+private:
+    static constexpr size_t kMostEnds = 4096;
+
+    uint32_t pop(char* dst, uint32_t n) {
+        n = static_cast<uint32_t>(bytes_.pop(dst, n));
+        taken_ += n;
+        return n;
+    }
+
+    ByteQueue bytes_;
+    gpu::Vec<uint32_t> ends_; // of the input, as counted by taken_
+    uint32_t taken_ = 0;      // bytes read so far, modulo 2^32
+    bool raw_ = false;
 };
 
 bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out);
@@ -319,7 +384,7 @@ public:
         const Pty& p = *ptys_[idx];
         if (role == kCtl) return abi::kPollIn | abi::kPollOut;
         if (p.hup) return abi::kPollHup | (role == kSlave || !p.s2m.empty() ? uint32_t{abi::kPollIn} : 0u);
-        const bool in = role == kMaster ? !p.s2m.empty() : p.raw ? !p.m2s.empty() : p.line_ready() || (p.eof && p.eof_bytes == 0);
+        const bool in = role == kMaster ? !p.s2m.empty() : p.m2s.ready();
         const bool out = role == kMaster ? !p.m2s.full() : !p.s2m.full();
         return (in ? uint32_t{abi::kPollIn} : 0u) | (out ? uint32_t{abi::kPollOut} : 0u);
     }
@@ -395,26 +460,21 @@ private:
     static constexpr uint32_t kInputLimit = 64u * 1024u, kOutputLimit = 1024u * 1024u;
 
     struct Pty {
-        ByteQueue m2s{kInputLimit}, s2m{kOutputLimit};
+        LineQueue m2s{kInputLimit};
+        ByteQueue s2m{kOutputLimit};
         ParkedReads readers; // of the slave
-        uint32_t idx = 0;
-        uint32_t fg_pid = 0, owner = 0, eof_bytes = 0;
+        uint32_t idx = 0, fg_pid = 0, owner = 0;
         uint8_t open_roles = 0;
-        bool raw = false, echo = false, hup = false, eof = false, used = false, fixed = false;
+        bool echo = false, hup = false, used = false, fixed = false;
 
         void reset() {
             m2s.clear();
+            m2s.set_raw(false);
             s2m.clear();
-            fg_pid = eof_bytes = 0;
-            raw = echo = hup = eof = false;
+            fg_pid = 0;
+            echo = hup = false;
         }
-        bool line_start() const { return m2s.empty() || m2s.back() == '\n'; }
-        bool line_ready() const {
-            if (m2s.size() >= kInputLimit) return true;
-            for (uint32_t i = 0; i < m2s.size(); ++i) if (m2s.at(i) == '\n') return true;
-            return false;
-        }
-        bool readable() const { return hup || (raw ? !m2s.empty() : (eof && eof_bytes == 0) || line_ready()); }
+        bool readable() const { return hup || m2s.ready(); }
         void echo_str(const char* s) { if (echo) (void)s2m.push(s, usr::cstr_len(s)); }
     };
 
@@ -495,30 +555,25 @@ private:
         size_t i = 0;
         for (; i < n; ++i) {
             char c = src[i];
-            if (p.raw) {
+            if (p.m2s.raw()) {
                 if (!p.m2s.push(c)) break;
                 continue;
             }
             if (c == 0x03) { // Ctrl-C: flush the line and interrupt the foreground task
                 p.m2s.clear();
-                p.eof = false;
                 p.echo_str("^C\r\n");
                 signal(p.fg_pid, abi::kSigInt);
                 continue;
             }
-            if (c == 0x04) { // Ctrl-D on an empty line is end-of-file
-                if (p.line_start()) {
-                    p.eof = true;
-                    p.eof_bytes = p.m2s.size();
-                }
+            if (c == kCtrlD) {
+                p.m2s.end_input();
                 continue;
             }
             if (c == '\b' || c == 0x7F || c == 0x15) { // erase a character or (Ctrl-U) the line
-                do {
-                    if (p.line_start()) break;
-                    p.m2s.pop_back();
+                while (p.m2s.erase()) {
                     p.echo_str("\b \b");
-                } while (c == 0x15);
+                    if (c != 0x15) break;
+                }
                 continue;
             }
             if (c == '\r') c = '\n';
@@ -543,18 +598,7 @@ private:
 
     static int32_t slave_read(Pty& p, char* dst, uint32_t len) {
         if (p.hup) return abi::kErrReset;
-        if (!p.readable()) return abi::kErrAgain;
-        if (p.raw) return static_cast<int32_t>(p.m2s.pop(dst, len));
-        if (p.eof && p.eof_bytes == 0) {
-            p.eof = false;
-            return 0;
-        }
-        uint32_t n = 0;
-        while (n < len && n < p.m2s.size() && p.m2s.at(n) != '\n') ++n;
-        if (n < len && n < p.m2s.size()) ++n; // include the newline
-        n = static_cast<uint32_t>(p.m2s.pop(dst, n));
-        p.eof_bytes = (p.eof_bytes > n) ? p.eof_bytes - n : 0;
-        return static_cast<int32_t>(n);
+        return p.m2s.ready() ? static_cast<int32_t>(p.m2s.take(dst, len)) : abi::kErrAgain;
     }
 
     static int32_t ctl_read(const Pty& p, char* dst, uint32_t len, uint64_t offset) {
@@ -563,7 +607,7 @@ private:
         n = usr::append_uint(st, n, p.idx);
         n = usr::append_str(st, n, " fg=");
         n = usr::append_uint(st, n, p.fg_pid);
-        n = usr::append_str(st, n, p.raw ? " raw=1" : " raw=0");
+        n = usr::append_str(st, n, p.m2s.raw() ? " raw=1" : " raw=0");
         n = usr::append_str(st, n, p.echo ? " echo=1" : " echo=0");
         n = usr::append_str(st, n, p.hup ? " hup=1\n" : " hup=0\n");
         const size_t at = offset < n ? static_cast<size_t>(offset) : n;
@@ -593,9 +637,9 @@ private:
         if (is("reset")) {
             p.reset();
         } else if (is("rawon")) {
-            p.raw = true;
+            p.m2s.set_raw(true);
         } else if (is("rawoff")) {
-            p.raw = false;
+            p.m2s.set_raw(false);
         } else if (is("echoon")) {
             p.echo = true;
         } else if (is("echooff")) {
@@ -670,7 +714,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     struct UartPort {
         abi::ConsoleDevInfo dev{};
         bool     present = false;
-        bool     raw = false;
         bool     dtr = true;
         bool     rts = true;
         uint32_t baud = 115200u;
@@ -680,7 +723,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uint32_t fg_pid = 0;
         int32_t  ep_data = -1;
         int32_t  ep_ctl = -1;
-        ByteQueue rx{kRxLimit};
+        LineQueue rx{kRxLimit};
         ByteQueue stage{kStageLimit};
         ParkedReads parked;
         bool     flush_parked = false;   // Ctrl-C: answer parked reads empty
@@ -699,7 +742,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 uarts[i].dev.io_port = kComPorts[i];
                 uarts[i].dev.irq = kComIrqs[i];
                 uarts[i].present = true;
-                uarts[i].raw = true; // Secondary serial ports default to raw mode
+                uarts[i].rx.set_raw(true); // Secondary serial ports default to raw mode
                 hw_configure_uart(uarts[i].dev, uarts[i].baud, uarts[i].data_bits,
                                   uarts[i].stop_bits, uarts[i].parity, uarts[i].dtr, uarts[i].rts);
             }
@@ -761,18 +804,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     };
 
-    // Cooked mode erases within the current line only.
-    auto can_erase = [](const UartPort& u) { return !u.rx.empty() && u.rx.back() != '\n'; };
-
     auto push_rx_char = [&](UartPort& u, char c) {
-        if (!u.raw) {
+        if (!u.rx.raw()) {
             if (c == 0x03) { // Ctrl-C -> SIGINT to foreground task
                 send_sigint(u);
                 return;
             }
             if (c == '\r') c = '\n';
             if (c == '\b' || c == 0x7F) {
-                if (can_erase(u)) u.rx.pop_back();
+                (void)u.rx.erase();
+                return;
+            }
+            if (c == kCtrlD) {
+                u.rx.end_input();
                 return;
             }
         }
@@ -783,7 +827,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (ch == 0x03 && u.fg_pid != 0) {
             hw_write(u.dev, "^C\n", 3, &u.stage);
             send_sigint(u);
-        } else if (u.raw) {
+        } else if (u.rx.raw() || ch == kCtrlD) {
             push_rx_char(u, ch);
         } else if (ch == 0x03) {
             hw_write(u.dev, "^C\n", 3, &u.stage);
@@ -792,10 +836,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             hw_write(u.dev, "\n", 1, &u.stage);
             push_rx_char(u, '\n');
         } else if (ch == '\b' || ch == 0x7F) {
-            if (can_erase(u)) {
-                hw_write(u.dev, "\b \b", 3, &u.stage);
-                push_rx_char(u, '\b');
-            }
+            if (u.rx.erase()) hw_write(u.dev, "\b \b", 3, &u.stage);
         } else if (ch >= 0x20 && ch < 0x7F) {
             hw_putc_raw(u.dev, ch, &u.stage);
             push_rx_char(u, ch);
@@ -815,25 +856,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         return n;
     };
 
-    auto rx_has_line = [&](const UartPort& u) -> bool {
-        if (u.raw) return !u.rx.empty();
-        if (u.rx.size() >= kRxLimit) return true;
-        for (uint32_t i = 0; i < u.rx.size(); ++i) {
-            if (u.rx.at(i) == '\n') return true;
-        }
-        return false;
-    };
-
-    // One line in cooked mode, everything buffered in raw mode; NUL-terminated when it fits.
+    // NUL-terminated when it fits.
     auto rx_take = [&](UartPort& u, char* dst, uint32_t len) -> uint32_t {
-        uint32_t got = 0;
-        if (rx_has_line(u)) {
-            char c = 0;
-            while (got < len && u.rx.pop(&c, 1) == 1) {
-                dst[got++] = c;
-                if (!u.raw && c == '\n') break;
-            }
-        }
+        const uint32_t got = u.rx.ready() ? u.rx.take(dst, len) : 0;
         if (got < len) dst[got] = '\0';
         return got;
     };
@@ -841,7 +866,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto reply_parked = [&](UartPort& u) {
         const bool flush = u.flush_parked;
         u.flush_parked = false;
-        while (!u.parked.empty() && (flush || rx_has_line(u)))
+        while (!u.parked.empty() && (flush || u.rx.ready()))
             u.parked.answer_first(ring, [&](char* dst, uint32_t len) {
                 if (flush && len) dst[0] = '\0';
                 return flush ? 0 : static_cast<int32_t>(rx_take(u, dst, len));
@@ -862,7 +887,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ReadyFiles polled;
     auto events_of = [&](uint32_t endpoint, uint32_t fid) -> uint32_t {
         if (static_cast<int32_t>(endpoint) == ep_pts) return ptys.events(fid);
-        return abi::kPollOut | (rx_has_line(uart_of(endpoint)) ? uint32_t{abi::kPollIn} : 0u);
+        return abi::kPollOut | (uart_of(endpoint).rx.ready() ? uint32_t{abi::kPollIn} : 0u);
     };
     auto input_polled = [&](const UartPort& u) {
         return (u.ep_data >= 0 && polled.waiting_for(static_cast<uint32_t>(u.ep_data), abi::kPollIn)) ||
@@ -949,11 +974,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
                                    src[3] == 'o' && src[4] == 'n') {
-                            u.raw = true;
+                            u.rx.set_raw(true);
                             reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 6 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
                                    src[3] == 'o' && src[4] == 'f' && src[5] == 'f') {
-                            u.raw = false;
+                            u.rx.set_raw(false);
                             reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 5 && src[0] == 'c' && src[1] == 't' && src[2] == 'r' &&
                                    src[3] == 'l' && src[4] == 'c') {
@@ -1014,7 +1039,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else {
                             char st[96];
                             size_t pos = 0;
-                            pos = usr::append_str(st, pos, u.raw ? "mode=raw fg=" : "mode=cooked fg=");
+                            pos = usr::append_str(st, pos, u.rx.raw() ? "mode=raw fg=" : "mode=cooked fg=");
                             pos = usr::append_uint(st, pos, u.fg_pid);
                             pos = usr::append_str(st, pos, " baud=");
                             pos = usr::append_uint(st, pos, u.baud);
@@ -1131,7 +1156,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     drain_uart_rx(u);
                     // Interactive reads wait for input in order, without holding up other clients.
-                    const bool waits = !rx_has_line(u) || !u.parked.empty();
+                    const bool waits = !u.rx.ready() || !u.parked.empty();
                     if (console && msg.file_offset == 1 && waits && !nonblock &&
                         u.parked.add(msg)) {
                         continue;
@@ -1146,7 +1171,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!client_page && n > sizeof(msg.data)) {
                     n = sizeof(msg.data);
                 }
-                if (u.raw && !console) {
+                if (u.rx.raw() && !console) {
                     for (size_t i = 0; i < n; ++i) hw_putc_raw(u.dev, src[i], &u.stage);
                 } else {
                     hw_write(u.dev, src, n, &u.stage);

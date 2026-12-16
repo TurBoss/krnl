@@ -904,7 +904,8 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   Storage above 4 KiB is released once drained.
 - Line discipline (cooked mode, master writes): CR→LF; BS/DEL erase and `Ctrl-U` kills the line; `Ctrl-C`
   flushes input, echoes `^C` and sends `SIGINT` to the foreground task. `Ctrl-D` at the start of a line is
-  end-of-file (a slave read returns 0 once). Echo (`echoon`, default off) writes LF as CR LF and controls
+  end-of-file (a slave read returns 0 once), elsewhere what was typed of the line can be read without a
+  newline. The console and the serial ports use the same `LineQueue`. Echo (`echoon`, default off) writes LF as CR LF and controls
   as `^X`. In raw mode (`rawon`, used by sh's line editor) bytes pass unchanged.
 - Read semantics: master → data, 0 when empty, `kErrReset` after a hangup once drained. Slave → a complete
   line (cooked) or any data (raw), `kErrAgain` while none, `kErrReset` after a hangup.
@@ -916,6 +917,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - `kSpawn` `aux[2]`: `kSpawnStdio` (bit 32) passes the caller's fds in bits 16–31 / 0–15 as child fd 0 / 1,
   `kSpawnStderr` (bit 33) passes bits 48–63 as fd 2; `0xFFFF` skips a slot (`abi::spawn_stdio()`).
   Inheritance bumps pipe and socket reader/writer counts for every slot, matching `handle_close`.
+  `kExec` keeps all descriptors except those with `kOpenCloseOnExec` (`docs/poll.md`).
 - `kSigHup` (1). Tasks holding `kCapConsole` may send it like `SIGINT`, so cons-srv can hang up a session.
 - x86_64 now passes a kernel command line to `/proc/cmdline`: UEFI `LoadedImage` load options
   (UCS-2, read before `ExitBootServices`), Multiboot (`flags` bit 2), and the Linux boot protocol
@@ -939,9 +941,10 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - Configuration: `rshd.password=` and `rshd.port=` (default 2323) from `/proc/cmdline`; `--password`,
   `--port`, `--once` from its arguments take precedence. Without a password it logs
   `rshd: remote login disabled (no rshd.password= on kernel command line)` and exits 0.
-- One task, non-blocking event loop over a growable `gpu::Vec<Session*>`; when nothing moved it waits with
-  `kPoll` ([docs/poll.md](docs/poll.md)) for the listener and the descriptors of its sessions. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is
-  exact. Per-direction backlogs (64 KiB) stop reading a source whose sink is slow.
+- One task, non-blocking event loop over a growable `gpu::Vec<Session*>`. When nothing moved it waits with
+  `kPoll` ([docs/poll.md](docs/poll.md)) for the files that it would use next and for the nearest deadline, so
+  an idle session costs nothing. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is exact.
+  Per-direction backlogs (64 KiB) stop reading a source whose sink is slow.
 - Telnet (RFC 854): offers `WILL ECHO` and `WILL SGA`, refuses other options, skips subnegotiation,
   handles `IAC IAC`, maps `IP`/`EC`/`EL` to `Ctrl-C`/DEL/`Ctrl-U`. Input CR LF, CR NUL and bare LF become CR;
   output LF becomes CR LF and 0xFF is doubled. A raw `nc` client works the same way.
@@ -949,7 +952,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   echo; constant-time comparison; 2 s delay after a failure, 3 attempts, 60 s timeout. Successes and
   failures are logged with the peer address.
 - Session: `ptmx` → PTY N, `echoon`, open the master, spawn `sh --pty /dev/pts/N/slave` with rshd's own
-  capabilities. sh's exit is polled with `WNOHANG`; then the remaining output is forwarded, the TCP
+  capabilities. sh gets one end of a pipe as descriptor 0, which hangs up when sh ends; then the remaining output is forwarded, the TCP
   connection is closed and the PTY freed. A vanished client hangs up the PTY and sends `SIGHUP` to sh,
   which is killed after 2 s if it is still running.
 - init starts rshd with `kCapSuper | kCapSpawn | kCapBind` (the capabilities of the console sh) only if
@@ -961,8 +964,8 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   of every pipeline stage and background job. A hangup (hard read error) or `Ctrl-D` on an empty line
   exits sh. The line editor sleeps 10 ms when the PTY is idle. sh's own output to the PTY waits for
   cons-srv, so a full output queue holds sh back instead of dropping text.
-- libc `read()` on an inherited server stream (no tracked path) falls back to blocking SHM reads:
-  `kErrAgain` waits, 0 and `kErrReset` are end-of-file. `waitpid()` supports `WNOHANG`.
+- libc asks servers for data without waiting there, and waits with `kPoll` unless the file has `O_NONBLOCK`
+  (`EAGAIN`). 0 and `kErrReset` are end-of-file. `waitpid()` supports `WNOHANG`.
 
 ### 31.6 Tests
 - `rshtest`: `rshd --once --port 2324 --password selftest` over loopback telnet. Checks the banner and
@@ -977,7 +980,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - The password travels in clear text (telnet) and is readable by every local task via `/proc/cmdline`.
 - Writers that do not wait for replies (external tools) can lose output when the 1 MiB PTY output queue
   is full.
-- rshd uses 4 descriptors plus 2 per session. Descriptors per task and pipe memory follow the RAM (section 37).
+- rshd uses 4 descriptors plus 3 per session. Descriptors per task and pipe memory follow the RAM (section 37).
 - Background jobs keep running after a hangup. Any task may open a PTY slave or ctl; only the master is
   owner-restricted. No TCP keepalive, so a silently vanished peer is noticed only when output fails.
 - Only x86 and x86_64 pass a kernel command line, so rshd cannot be configured at boot elsewhere.
