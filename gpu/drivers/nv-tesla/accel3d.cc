@@ -1344,8 +1344,8 @@ bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32
     }
     for (size_t i = 0; i < a.zs.size(); ++i)
         if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
-    // Also covers engines still writing the pitch surface directly
-    return fence_wait(d, fence_emit(d));
+    // Also covers engines still writing the pitch surface directly: the fence passes before PGRAPH finishes
+    return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
 }
 
 // Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
