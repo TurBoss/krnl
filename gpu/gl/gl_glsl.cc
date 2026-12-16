@@ -1340,6 +1340,8 @@ void emit_depth_stencil(bool clear) {
     emit(key_of(GpuCmdOp::kPipeSetDepthStencil), w, 17);
 }
 
+bool ff_point_attn();
+
 void emit_raster() {
     GlContext& g = ctx();
     uint32_t w[12];
@@ -1349,7 +1351,9 @@ void emit_raster() {
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
 
     hdr(w, GpuCmdOp::kPipeSetRaster, 11);
-    w[1] = (g.front_ccw ? abi::kPipeRsFrontCcw : 0u) | (g.prog_point_size ? abi::kPipeRsProgPointSize : 0u) |
+    const bool ff_vs = !glsl_stage_owned(0) && !arb_stage(0);
+    w[1] = (g.front_ccw ? abi::kPipeRsFrontCcw : 0u) |
+           ((ff_vs ? ff_point_attn() : g.prog_point_size) ? abi::kPipeRsProgPointSize : 0u) |
            (g.poly_offset_fill ? abi::kPipeRsOffsetFill : 0u) |
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
@@ -1618,6 +1622,13 @@ ProgObj* ff_resolve_program(uint32_t pix = 0, uint32_t pvm = 0);
 ProgObj* arb_resolve_program();
 
 ProgObj* mix_resolve_program(ProgObj& glsl);
+
+// Fixed-function points whose distance attenuation or size clamp changes the size (GL 2.1 section 3.4)
+bool ff_point_attn() {
+    const GlContext& g = ctx();
+    return S()->draw_points && (g.point_atten[0] != 1.0f || g.point_atten[1] != 0.0f || g.point_atten[2] != 0.0f ||
+                                g.point_size < g.point_size_min || g.point_size > g.point_size_max);
+}
 
 // Points, or polygons rasterized as points on both faces (GL 2.1 section 3.5.4)
 bool point_prim(GLenum mode) {
@@ -2239,9 +2250,10 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
         if (k.unit[u].mode && S()->draw_points && misc_cap_on(GL_POINT_SPRITE) && g.tex_units[u].coord_replace)
             sprite |= 1u << u;
     }
+    const uint64_t attn = ff_point_attn() ? 1u : 0u;
     k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
               uint64_t{sum} << 31 | lmodel << 32 | uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46 |
-              sprite << 50;
+              sprite << 50 | attn << 52;
     return k;
 }
 
@@ -2353,6 +2365,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const bool two_side = ((key >> 32) & 1u) != 0u, local = ((key >> 33) & 1u) != 0u, sep = ((key >> 34) & 1u) != 0u;
     const uint32_t cm_bits = static_cast<uint32_t>(key >> 35) & 0xfu, cm_faces = static_cast<uint32_t>(key >> 39) & 3u;
     const uint32_t pix = static_cast<uint32_t>(key >> 48) & 3u;
+    const bool attn = ((key >> 52) & 1u) != 0u;
 
     // --- Vertex shader ---
     if (pix) {
@@ -2376,8 +2389,14 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         uint32_t gen_all = 0; // bit per mode code in use
         for (uint32_t u = 0; u < kMaxTexCoords; ++u)
             for (uint32_t c = 0; c < 4u; ++c) gen_all |= 1u << (fk.gen[u] >> (c * 3u) & 7u);
-        const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu);
+        const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu) || attn;
         if (need_ep) sb_add(vs, "  vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n");
+        // Derived size / sqrt(a + b d + c d^2) clamped to [min, max]; d is |eye z| as the conformance tests expect
+        if (attn) {
+            sb_add(vs, "  float pd = abs(ep.z);\n  gl_PointSize = clamp(gl_Point.size * inversesqrt(");
+            sb_add(vs, "gl_Point.distanceConstantAttenuation + gl_Point.distanceLinearAttenuation * pd + ");
+            sb_add(vs, "gl_Point.distanceQuadraticAttenuation * pd * pd), gl_Point.sizeMin, gl_Point.sizeMax);\n");
+        }
         // Texture coordinate generation (GL 2.1 section 2.11.4)
         if (gen_all & 0x38u) {
             sb_add(vs, nrm || (gen_all & 0x28u) ? "  vec3 tn = normalize(gl_NormalMatrix * gl_Normal);\n"

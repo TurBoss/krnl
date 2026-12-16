@@ -2306,7 +2306,7 @@ const GLubyte* glGetString(GLenum name) {
                      " GL_ARB_texture_rectangle GL_EXT_texture_rectangle GL_NV_texture_rectangle"   \
                      " GL_ARB_texture_non_power_of_two GL_ARB_depth_texture GL_ARB_shadow GL_EXT_shadow_funcs"  \
                      " GL_ARB_vertex_program GL_ARB_fragment_program GL_EXT_fog_coord GL_ARB_ES2_compatibility"  \
-                     " GL_ARB_point_sprite"
+                     " GL_ARB_point_sprite GL_ARB_point_parameters"
 #define KRNL_GL_EXT_CUBE " GL_ARB_texture_cube_map GL_EXT_texture_cube_map"
 #define KRNL_GL_EXT_OQ " GL_ARB_occlusion_query"
         // Blits, packed depth/stencil, the ARB framebuffer object rules, cube maps and rectangles need the
@@ -5413,16 +5413,18 @@ void glPointParameterf(GLenum pname, GLfloat param) {
                : pname == GL_POINT_FADE_THRESHOLD_SIZE ? &g.point_fade_thresh : nullptr;
     if (!dst) return set_err(GL_INVALID_ENUM);
     if (param < 0.0f) return set_err(GL_INVALID_VALUE);
+    flush_tris();
     *dst = param;
+    g.state_dirty = true;
 }
 
 void glPointParameterfv(GLenum pname, const GLfloat* params) {
     if (gl_compile_data(params, (pname == GL_POINT_DISTANCE_ATTENUATION ? 3u : 1u) * sizeof(GLfloat), [=](const void* d_) { glPointParameterfv(pname, static_cast<const GLfloat*>(d_)); })) return;
     if (!params) return;
     if (pname == GL_POINT_DISTANCE_ATTENUATION) {
-        ctx().point_atten[0] = params[0];
-        ctx().point_atten[1] = params[1];
-        ctx().point_atten[2] = params[2];
+        flush_tris();
+        for (int i = 0; i < 3; ++i) ctx().point_atten[i] = params[i];
+        ctx().state_dirty = true;
     } else {
         glPointParameterf(pname, params[0]);
     }
