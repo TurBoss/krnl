@@ -61,7 +61,7 @@ struct OpenFile {
     uint32_t offset;
     Sock* sock;    // from malloc, nullptr for files
     Lock position; // held over reads and writes of a regular file once there are threads
-    enum : uint8_t { kUnknown, kRegular, kOther } kind;
+    enum : uint8_t { kUnknown, kRegular, kPipe, kOther } kind;
     char path[];
 };
 
@@ -84,7 +84,12 @@ public:
 bool is_sock(int fd);
 bool set_sock(int fd, Sock* s);      // owns s from now on, also when it fails
 bool replace_fd(int fd, int by);     // fd stays with what `by` refers to, `by` is closed
-int sock_poll(int fd, int events); // the events that are true now
-int sock_fcntl(int fd, int cmd, long arg);
+
+// Waits until an event of the file is true; false if it was already, as for servers that do not tell.
+bool wait_ready(int fd, uint16_t events, uint16_t* now = nullptr);
+// A read or write that waits as long as it has to. Servers answer kErrAgain while they cannot go on.
+int32_t file_call(const abi::Sqe& sq);
+int dup_from(int fd, int lowest); // F_DUPFD
+int32_t file_status(int fd, uint32_t flags); // kFileStatus
 
 } // namespace krnl_libc

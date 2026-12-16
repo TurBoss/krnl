@@ -240,8 +240,12 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         const uint32_t n = (cb.bytes + 3) / 4;
         for (uint32_t first = 0; first < n;) {
             const uint32_t k = n - first < 2000 ? n - first : 2000;
-            Pb pb(d, 3 + k);
+            Pb pb(d, 7 + k);
             if (!pb.ok()) return false;
+            if (!first) { // the index may still point at a buffer object of an earlier dispatch
+                const uint64_t va = a.cp_cb.va() + cb_offset(0, b);
+                pb.mthd(kCp, cCbDefAddress, hi(va), lo(va), cb_index(kStageCp, b) << 16 | (cb_bytes(b) & 0xffff));
+            }
             pb.mthd(kCp, cCbAddr, first << 8 | cb_index(kStageCp, b));
             pb.hdr(kCp, cCbData, k, true);
             for (uint32_t i = 0; i < k; ++i) {
@@ -334,8 +338,12 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
         if (!pb.ok()) return false;
         pipe_after_cp(d, pb);
     }
-    for (uint32_t b = 0; b < kG80CsBufs; ++b)
-        if ((p.gmem_mask >> b & 1) && st.sbuf[b].size) pipe_busy(d, d.scanout_vram + st.sbuf[b].vram, st.sbuf[b].size);
+    for (uint32_t b = 0; b < kG80CsBufs; ++b) {
+        if (!(p.gmem_mask >> b & 1) || !st.sbuf[b].size) continue;
+        bool wr = false; // later index and constant buffer reads of the range wait for the dispatch
+        for (const gpu::shader::StorageBuf& sb : st.cs_ir->sbufs) wr |= sb.binding == b && sb.writes;
+        pipe_busy(d, d.scanout_vram + st.sbuf[b].vram, st.sbuf[b].size, wr);
+    }
     for (uint32_t b = 1; b < kCbSlots; ++b)
         if (objs >> b & 1) pipe_busy(d, d.scanout_vram + st.cb[2][b - 1].mem.vram, st.cb[2][b - 1].mem.size);
     for (uint32_t k = 0; k < kG80MaxImages; ++k) {

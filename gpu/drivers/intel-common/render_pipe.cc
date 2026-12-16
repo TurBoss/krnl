@@ -881,16 +881,16 @@ abi::PipeFmt blit_fmt(abi::PipeFmt f) {
     return n == 2 ? abi::PipeFmt::kR16Uint : n == 4 ? abi::PipeFmt::kR32Uint : abi::PipeFmt::kR32G32Uint;
 }
 
-bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
-               abi::PipeFilter f, bool mirror_x, bool mirror_y) {
-    Device& d = dev(self);
+// Blit of sr, or of the pixels dr of the blit part, which read texels of sr
+bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+               abi::PipeFilter f, bool mirror_x, bool mirror_y, const P::Blit* part = nullptr) {
     P::Surface ds = dst, ss = src;
     if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt))
         return no(d, "depth blit between formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
     // Unfiltered blits copy texels of a colour format without render support as integers
     if (ds.fmt == ss.fmt && !fmt_render(ds.fmt) && !P::fmt_info(ds.fmt).compressed && P::fmt_info(ds.fmt).bytes == 4 &&
-        (f == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
+        (f == abi::PipeFilter::kNearest || (!part && dr.w == sr.w && dr.h == sr.h)))
         ds.fmt = ss.fmt = abi::PipeFmt::kR32Uint;
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat)
@@ -906,17 +906,35 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     } else if (!color_target(d, ds, false, to) || !color_source(d, ss, from)) {
         return no(d, "blit surface shadow");
     }
-    const bool copy = !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
+    const bool copy = !part && !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
     const bool done = !copy ? false
                       : from.tiled_y || to.tiled_y
                           ? d.blt_tiled && blt_copy(d, di.bytes, {to.addr, to.pitch, to.tiled_y}, dr.x, dr.y,
                                                     {from.addr, from.pitch, from.tiled_y}, sr.x, sr.y, dr.w, dr.h)
                           : blt_blit(d, ds, dr, ss, sr);
-    if (!done &&
-        !rect_blit(d, to, dr, from, sr, sint ? abi::PipeFilter::kNearest : f, sint, mirror_x, mirror_y))
+    if (sint) f = abi::PipeFilter::kNearest;
+    if (!done && !(part ? rect_blit(d, to, dr, from, *part, f, sint) : rect_blit(d, to, dr, from, sr, f, sint, mirror_x, mirror_y)))
         return no(d, "blit draw");
     shadows_gpu_wrote(d, ds.mem);
     return true;
+}
+
+bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+               abi::PipeFilter f, bool mirror_x, bool mirror_y) {
+    return blit_rect(dev(self), dst, dr, src, sr, f, mirror_x, mirror_y);
+}
+
+// Scaled colour blits with a clip, or a source rectangle that reaches beyond the surface
+bool blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    const P::BlitSpan x = P::blit_span(b, 0, dst.width, src.width), y = P::blit_span(b, 1, dst.height, src.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    // the texels that are read, with the neighbours of filtering
+    const auto lo = [](float a, float z) { const float v = (a < z ? a : z) - 1.0f; return v > 0.0f ? static_cast<uint32_t>(v) : 0u; };
+    const auto hi = [](float a, float z, uint32_t n) { const float v = (a < z ? z : a) + 2.0f; return v < static_cast<float>(n) ? static_cast<uint32_t>(v) : n; };
+    P::Rect sr{lo(x.s0, x.s1), lo(y.s0, y.s1), hi(x.s0, x.s1, src.width), hi(y.s0, y.s1, src.height)};
+    sr.w -= sr.x, sr.h -= sr.y;
+    return blit_rect(d, dst, dr, src, sr, b.filter, false, false, &b);
 }
 
 uint64_t tex_size_hook(FbDev* self, const P::Texture& t) { return ms_tex_size(dev(self), t); }
@@ -925,7 +943,8 @@ bool blit_region_hook(FbDev* self, const P::Surface& dst, const P::Surface& src,
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok) return false;
     ++d.r3d->serial;
-    return blit_region(d, dst, src, b);
+    if (blit_region(d, dst, src, b)) return true;
+    return b.mask == abi::kPipeBlitColor && dst.samples == 1 && src.samples == 1 && !P::unscaled(b) && blit_scaled(d, dst, src, b);
 }
 
 bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,

@@ -54,6 +54,32 @@ S::Module fetch_fs() {
     return m;
 }
 
+// Texel fetch of unit 0 for scaled blits (P::BlitSteps of x and y): c0 = origin, first, c1 = step, rest, c2 = div.
+// Interpolated coordinates would round samples on a texel edge to either side.
+S::Module nearest_fs() {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
+    const uint32_t o = m.output(S::Sem::kColor);
+    m.sampler(0, S::TexTarget::k2D, S::TexRet::kUint);
+    m.cbuf(0, 3);
+    const uint32_t t = m.temp(), n = m.temp();
+    const auto ZW = S::swz(2, 3, 2, 3);
+    m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
+    m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
+    m.emit(S::Op::kISub, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 0));
+    m.emit(S::Op::kISub, S::rdst(n, 3), S::msrc(m.imm_u(0, 0, 0, 0)), S::rsrc(t));
+    m.emit(S::Op::kIMax, S::rdst(t, 3), S::rsrc(t), S::rsrc(n));
+    m.emit(S::Op::kIMul, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 1));
+    m.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 1, ZW));
+    m.emit(S::Op::kUDiv, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 2));
+    m.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 0, ZW));
+    m.emit(S::Op::kMov, S::rdst(t, 4), S::msrc(m.imm_u(0, 0, 0, 0)));
+    S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(t), S::rsrc(t, S::swz_rep(2)));
+    f.unit = 0, f.target = S::TexTarget::k2D;
+    return m;
+}
+
 // Constant output from c0: clears (raw bits, so integer targets receive exact values).
 S::Module const_fs() {
     S::Module m;
@@ -322,11 +348,12 @@ bool rect_init(Device& d) {
     r.rect_vs = build(d, rect_vs(), "rect_vs");
     r.rect_sample = build(d, sample_fs(), "sample_fs");
     r.rect_fetch = build(d, fetch_fs(), "fetch_fs");
+    r.rect_nearest = build(d, nearest_fs(), "nearest_fs");
     r.rect_const = build(d, const_fs(), "const_fs");
     r.rect_mono = build(d, mono_fs(), "mono_fs");
     r.rect_zs = build(d, zs_fs(false), "zs_fs");
     r.empty_fs = build(d, empty_fs(), "empty_fs");
-    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_const && r.rect_mono && r.rect_zs && r.empty_fs;
+    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_nearest && r.rect_const && r.rect_mono && r.rect_zs && r.empty_fs;
 }
 
 bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint32_t c[4], uint8_t mask) {
@@ -414,18 +441,40 @@ bool rect_copy_zs(Device& d, const ZsCopy& c) {
 
 bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, const P::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y) {
+    const auto i = [](uint32_t v) { return static_cast<int32_t>(v); };
+    P::Blit b;
+    b.dst[0] = i(dr.x), b.dst[1] = i(dr.y), b.dst[2] = i(dr.x + dr.w), b.dst[3] = i(dr.y + dr.h);
+    b.src[mirror_x ? 2 : 0] = i(sr.x), b.src[mirror_x ? 0 : 2] = i(sr.x + sr.w);
+    b.src[mirror_y ? 3 : 1] = i(sr.y), b.src[mirror_y ? 1 : 3] = i(sr.y + sr.h);
+    return rect_blit(d, dst, dr, src, b, f, integer);
+}
+
+bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, const P::Blit& b, abi::PipeFilter f,
+               bool integer) {
     RectBatch rb(d);
     if (!rb.ok) return false;
-    const uint32_t x0 = sr.x + (mirror_x ? sr.w : 0), x1 = sr.x + (mirror_x ? 0 : sr.w);
-    const uint32_t y0 = sr.y + (mirror_y ? sr.h : 0), y1 = sr.y + (mirror_y ? 0 : sr.h);
-    // Normalized coordinates round to the wrong texel when a nearest sample falls on a texel boundary
     const bool fetch = integer || f == abi::PipeFilter::kNearest;
-    float tc[4] = {static_cast<float>(x0), static_cast<float>(y0), static_cast<float>(x1), static_cast<float>(y1)};
+    P::Blit part = b;
+    part.clip = dr;
+    const P::BlitSpan x = P::blit_span(part, 0, dst.width, src.width), y = P::blit_span(part, 1, dst.height, src.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect r{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    if (fetch && !P::unscaled(b)) {
+        const P::BlitSteps u = P::blit_steps(b, 0, x.p0, x.p1, src.width), v = P::blit_steps(b, 1, y.p0, y.p1, src.height);
+        const uint32_t k[12] = {static_cast<uint32_t>(u.origin), static_cast<uint32_t>(v.origin), static_cast<uint32_t>(u.first),
+                                static_cast<uint32_t>(v.first), u.step, v.step, u.rest, v.rest, u.div, v.div};
+        const float px[4] = {static_cast<float>(x.p0), static_cast<float>(y.p0), static_cast<float>(x.p1), static_cast<float>(y.p1)};
+        DrawSetup& s = rb.begin(dst, r, px, d.r3d->rect_nearest);
+        s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
+        s.stage[1].tex[0] = src;
+        return rb.draw() && rb.flush();
+    }
+    float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     if (!fetch) {
         tc[0] /= static_cast<float>(src.width), tc[2] /= static_cast<float>(src.width);
         tc[1] /= static_cast<float>(src.height), tc[3] /= static_cast<float>(src.height);
     }
-    DrawSetup& s = rb.begin(dst, dr, tc, fetch ? d.r3d->rect_fetch : d.r3d->rect_sample);
+    DrawSetup& s = rb.begin(dst, r, tc, fetch ? d.r3d->rect_fetch : d.r3d->rect_sample);
     s.stage[1].tex[0] = src;
     P::Sampler& sm = s.stage[1].samp[0];
     sm.wrap[0] = sm.wrap[1] = sm.wrap[2] = abi::PipeWrap::kClampToEdge;
