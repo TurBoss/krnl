@@ -74,6 +74,10 @@ struct PipeCtx {
     gpu::Vec<QSlot> qorphans; // slots of destroyed queries the GPU may still write
     uint32_t qseq = 0;
     bool samplecnt = false; // SAMPLECNT_ENABLE as last emitted
+    bool so_on = false;      // STRMOUT_ENABLE as last emitted
+    bool so_written = false; // stream output since the last SERIALIZE: later fetches wait for it
+    gpu::Vec<P::StreamDecl> so_decl; // captured outputs STRMOUT_MAP was emitted for
+    uint32_t so_nbuf = 0;
 };
 
 namespace {
@@ -465,6 +469,24 @@ bool vertex_ok(const Device& d, const P::State& st, const Prog& vp, const P::Dra
            no(d, "index buffer range or count");
 }
 
+// Vertices of one primitive the draw writes to stream buffers (decomposed strips, fans and loops)
+uint32_t so_prim_verts(abi::PipePrim p) {
+    return p == abi::PipePrim::kPoints ? 1u : p <= abi::PipePrim::kLineStrip ? 2u : 3u;
+}
+
+bool so_ok(Device& d, const P::State& st, const Prog& vp, const Prog& fp, const P::Draw& dr) {
+    SoLayout l;
+    if (dr.prim >= abi::PipePrim::kQuads) return no(d, "stream output primitive", ev(dr.prim));
+    if (!so_layout(st.so, l)) return no(d, "stream output layout");
+    for (uint32_t b = 0; b < st.so.nbuf; ++b) {
+        const P::Mem& m = st.so.buf[b].mem;
+        if (!m.size || !in_fb(d, m.vram, m.size) || ((d.scanout_vram + m.vram) & 3)) return no(d, "stream output buffer", b);
+    }
+    if (!emit_linkage(nullptr, vp, fp, st.rs.flags & kLinkageFlags, st.rs.clip_mask, &st.so))
+        return no(d, "stream output result slots");
+    return true;
+}
+
 bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     const Prog* vp = st.vs ? prog(st.vs) : nullptr;
     const Prog* fp = fp_for(d, st);
@@ -478,6 +500,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
                        dr.prim == abi::PipePrim::kPolygon))
         return no(d, "edge flags", ev(dr.prim));
     if (!linkage_fits(*vp, *fp, st.rs.flags & abi::kPipeRsTwoSide)) return no(d, "varying slots");
+    if (st.so.nbuf && !so_ok(d, st, *vp, *fp, dr)) return false;
     if (!vertex_ok(d, st, *vp, dr)) return false;
     const Prog* progs[P::kStages] = {vp, fp};
     for (uint32_t s = 0; s < P::kStages; ++s) {
@@ -638,6 +661,15 @@ void mark_used(Device& d, const Targets& t) {
 }
 
 // 2D (SIFC) writes since the last draw are ordered before 3D work (as copy2d).
+void so_off(Pb& pb, PipeCtx& c) {
+    if (!c.so_on) return;
+    pb.mthd(k3d, mStrmoutEnable, 0);
+    pb.mthd(k3d, mStrmoutPrimLimit, 0);
+    pb.mthd(k3d, mStrmoutParamsLatch, 1);
+    c.so_on = false;
+}
+constexpr uint32_t kSoOffWords = 6;
+
 void order_after_2d(Pb& pb, PipeCtx& c) {
     if (!c.busy2d) return;
     pb.mthd(k2d, mSerialize, 0);
@@ -720,8 +752,9 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     pb.mthd(k3d, mDepthClipNegZ, (f & abi::kPipeRsClipHalfZ) ? 1 : 0);
     pb.mthd(k3d, mPixelCenterInteger, 0);
     pb.mthd(k3d, mClipDistanceEnable, rs.clip_mask & vp_clip);
+    pb.mthd(k3d, mRasterizeEnable, (f & abi::kPipeRsDiscard) ? 0 : 1);
 }
-constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
+constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 5;
 
 // One blend function (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
 // per-target enables and colour masks: BLEND_ENABLE_COMMON (0x135c) and COLOR_MASK_COMMON 0, as Mesa's
@@ -1166,6 +1199,45 @@ bool draw_indexed(Device& d, const P::State& st, uint32_t prim, uint32_t first, 
     return true;
 }
 
+bool so_same(const PipeCtx& c, const P::StreamOut& so) {
+    if (c.so_nbuf != so.nbuf || (so.nbuf && c.so_decl.size() != so.ndecl)) return false;
+    return !so.nbuf || !__builtin_memcmp(c.so_decl.data(), so.decl, so.ndecl * sizeof(P::StreamDecl));
+}
+
+bool so_keep(PipeCtx& c, const P::StreamOut& so) {
+    c.so_nbuf = so.nbuf;
+    if (!c.so_decl.resize(so.nbuf ? so.ndecl : 0)) return false;
+    if (so.nbuf && so.ndecl) __builtin_memcpy(c.so_decl.data(), so.decl, so.ndecl * sizeof(P::StreamDecl));
+    return true;
+}
+
+// Pre-NVA0 stream output (Mesa nv50_stream_output_validate): every draw writes from the start of its ranges, and
+// PRIMITIVE_LIMIT stops it at the first primitive that does not fit in all of them.
+void emit_so(Device& d, Pb& pb, PipeCtx& c, const P::State& st, const P::Draw& dr) {
+    if (!st.so.nbuf) return so_off(pb, c);
+    pb.mthd(k3d, mStrmoutEnable, 0);
+    SoLayout l;
+    (void)so_layout(st.so, l); // draw_ok
+    pb.mthd(k3d, mSerialize, 0); // the previous draw's stream output completes
+    pb.mthd(k3d, mStrmoutBuffersCtrl, l.ctrl);
+    const uint32_t vpp = so_prim_verts(dr.prim);
+    uint32_t prims = ~0u;
+    for (uint32_t b = 0; b < st.so.nbuf; ++b) {
+        const P::StreamBuffer& sb = st.so.buf[b];
+        const uint64_t va = va_of(d, sb.mem.vram);
+        const uint32_t stride = st.so.nbuf == 1 ? sb.stride : l.num[b] * 4;
+        const uint32_t size = sb.mem.size < 0xffffffffu ? static_cast<uint32_t>(sb.mem.size) : 0xffffffffu;
+        const uint32_t fit = stride ? size / (stride * vpp) : 0; // stride < 0x800
+        if (fit < prims) prims = fit;
+        pb.mthd(k3d, mStrmoutAddress + b * 0x10, hi(va), lo(va), l.num[b]);
+    }
+    pb.mthd(k3d, mStrmoutPrimLimit, prims);
+    pb.mthd(k3d, mStrmoutParamsLatch, 1);
+    pb.mthd(k3d, mStrmoutEnable, 1);
+    c.so_on = c.so_written = true;
+}
+constexpr uint32_t kSoWords = 2 + 2 + 2 + 4 * abi::kPipeMaxStreamBuffers + 2 + 2 + 2;
+
 bool pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return draw_ok(dev(self), st, dr); }
 
 bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
@@ -1203,9 +1275,13 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
 
     {
         Pb pb(d, 4 + kOrderWords + target_words(t.n) + kViewportWords + kRasterWords + blend_words(st.ncolor) + kDsWords +
-                     2 * kProgramWords + kLinkageWords);
+                     2 * kProgramWords + kLinkageWords + kSoWords);
         if (!pb.ok()) return false;
         order_after_2d(pb, c);
+        if (c.so_written) { // vertex, constant and texture fetches of stream output wait for it
+            pb.mthd(k3d, mSerialize, 0);
+            c.so_written = false, c.mem_dirty = true;
+        }
         if (a.code_dirty) {
             pb.mthd(k3d, mCodeCbFlush, 0);
             a.code_dirty = false;
@@ -1228,11 +1304,13 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
         if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1] ||
-            ((l.rs.flags ^ st.rs.flags) & kLinkageFlags) || l.rs.clip_mask != st.rs.clip_mask) {
+            ((l.rs.flags ^ st.rs.flags) & kLinkageFlags) || l.rs.clip_mask != st.rs.clip_mask || !so_same(c, st.so)) {
             emit_program(pb, *progs[0]);
             emit_program(pb, *progs[1]);
-            emit_linkage(pb, *progs[0], *progs[1], st.rs.flags & kLinkageFlags, st.rs.clip_mask);
+            emit_linkage(&pb, *progs[0], *progs[1], st.rs.flags & kLinkageFlags, st.rs.clip_mask, &st.so);
+            if (!so_keep(c, st.so)) return false;
         }
+        if (c.so_on || st.so.nbuf) emit_so(d, pb, c, st, dr);
     }
     a.pipe_state = true;
     if (!emit_cbufs(d, st, t, progs)) return false;
@@ -1313,6 +1391,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         for (uint32_t b = 1; b < kCbSlots; ++b)
             if ((progs[s]->p.cbuf_mask >> b & 1) && b != progs[s]->lodq_cb && st.cb[s][b - 1].mem.size)
                 busy_add(d, d.scanout_vram + st.cb[s][b - 1].mem.vram, st.cb[s][b - 1].mem.size, false);
+    for (uint32_t b = 0; b < st.so.nbuf; ++b) busy_add(d, d.scanout_vram + st.so.buf[b].mem.vram, st.so.buf[b].mem.size, true);
     if (dr.indexed) {
         const uint64_t ib = st.ib.index_bytes, start = uint64_t{dr.first} * ib, end = start + uint64_t{dr.count} * ib;
         const uint64_t size = st.ib.mem.size, s0 = start < size ? start : size, e0 = end < size ? end : size;
@@ -1373,10 +1452,12 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         for (uint32_t i = 0; i < 6; ++i) out[i] = abi::cpu_to_le32(fu(v[i]));
         zs_mode &= ~2u;
     }
-    Pb pb(d, 42 + 7 * (st.ncolor ? st.ncolor - 1 : 0) + kOrderWords + target_words(t.n) + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
+    Pb pb(d, 42 + 2 + kSoOffWords + 7 * (st.ncolor ? st.ncolor - 1 : 0) + kOrderWords + target_words(t.n) + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
     if (!pb.ok()) return no(d, "push buffer");
     order_after_2d(pb, c);
     samplecnt(pb, c, false);
+    pb.mthd(k3d, mRasterizeEnable, 1); // discarding draws drop clears too
+    so_off(pb, c);
     emit_targets(pb, t);
     a.pipe_state = true;
     c.valid = false; // viewport, colour mask and depth state change outside the draw diff
@@ -1433,7 +1514,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         pb.mthd(k3d, mStencilTwoSide, 0);
         emit_program(pb, *qvp);
         emit_program(pb, *qfp);
-        emit_linkage(pb, *qvp, *qfp);
+        emit_linkage(&pb, *qvp, *qfp);
         for (uint32_t loc = 1; loc < P::kMaxAttribs; ++loc)
             if (c.fetch_mask >> loc & 1) pb.mthd(k3d, mVtxFetch + loc * 16, 0);
         if (c.inst_mask & 1) pb.mthd(k3d, mVtxPerInstance, 0);
@@ -1760,7 +1841,8 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
-                 abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb;
+                 abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb |
+                 abi::kPipeFeatStreamOut;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbBytes / 16;
@@ -2065,8 +2147,11 @@ void pipe_leave(Device& d, Pb& pb) {
     pb.mthd(k3d, mVbInstanceBase, 0);
     a.fetch_mask = 0;
     a.pipe_state = false;
+    pb.mthd(k3d, mRasterizeEnable, 1);
     if (PipeCtx* c = a.pipe) {
         samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
+        so_off(pb, *c);
+        c->so_nbuf = 0, c->so_decl.clear();
         // fixed-function constants go to the driver buffers
         for (uint32_t s = 0; s < P::kStages; ++s)
             for (uint32_t b = 0; b < kCbSlots; ++b)

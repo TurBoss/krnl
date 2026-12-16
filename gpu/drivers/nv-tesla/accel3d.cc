@@ -393,7 +393,36 @@ uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bo
 
 } // namespace
 
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags, uint32_t clip_enable) {
+// Stream output layout (Mesa nv50_program_create_strmout_state): one interleaved buffer, or separate buffers
+// whose component ranges start at multiples of 4 in the STRMOUT_MAP offset space.
+bool so_layout(const gpu::pipe::StreamOut& so, SoLayout& l) {
+    l = {};
+    if (!so.nbuf) return true;
+    if (so.nbuf > abi::kPipeMaxStreamBuffers) return false;
+    for (uint32_t i = 0; i < so.ndecl; ++i) {
+        const gpu::pipe::StreamDecl& d = so.decl[i];
+        if (d.buffer >= so.nbuf || (d.offset & 3) || !d.count || d.first + d.count > 4) return false;
+        const uint32_t end = d.offset / 4u + d.count;
+        if (end > l.num[d.buffer]) l.num[d.buffer] = end;
+    }
+    if (so.nbuf == 1) {
+        if ((so.buf[0].stride & 3) || so.buf[0].stride >= 0x800 || l.num[0] * 4 > so.buf[0].stride || l.num[0] > 64)
+            return false;
+        l.ctrl = 1 | so.buf[0].stride << 8;
+        l.size = l.num[0];
+        return true;
+    }
+    for (uint32_t b = 0; b < so.nbuf; ++b) {
+        if (so.buf[b].stride != l.num[b] * 4 || l.num[b] > 64) return false;
+        l.base[b] = b ? (l.base[b - 1] + l.num[b - 1] + 3) & ~3u : 0;
+    }
+    l.size = l.base[so.nbuf - 1] + l.num[so.nbuf - 1];
+    l.ctrl = so.nbuf << 4;
+    return l.size <= 0x80;
+}
+
+uint32_t emit_linkage(Pb* pb_, const Prog& vp, const Prog& fp, uint32_t rs_flags, uint32_t clip_enable,
+                      const gpu::pipe::StreamOut* so) {
     const bool two_side = rs_flags & abi::kPipeRsTwoSide;
     uint8_t map[kLinkSlots];
     uint32_t pntc[8] = {};
@@ -449,7 +478,32 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags,
             psiz = m << 4 | ((rs_flags & abi::kPipeRsProgPointSize) ? 1u : 0u), map[m++] = static_cast<uint8_t>(vp.p.outputs[o].slot);
     }
     if (!m) map[m++] = 0x40;
+    // Captured components take the result map slot of their output, or one appended after the linked ones
+    uint8_t smap[kLinkSlots] = {};
+    SoLayout sl;
+    if (so && so->nbuf) {
+        if (!so_layout(*so, sl)) return 0;
+        for (uint32_t i = 0; i < so->ndecl; ++i) {
+            const gpu::pipe::StreamDecl& sd = so->decl[i];
+            const int o = vp_output(vp, sd.sem, sd.index);
+            for (uint32_t k = 0; k < sd.count; ++k) {
+                const uint32_t comp = sd.first + k, off = sl.base[sd.buffer] + sd.offset / 4u + k;
+                uint8_t r = 0x40;
+                if (o >= 0 && (vp.p.outputs[o].mask >> comp & 1))
+                    r = static_cast<uint8_t>(vp.p.outputs[o].slot + __builtin_popcount(vp.p.outputs[o].mask & ((1u << comp) - 1)));
+                uint32_t c = 0;
+                while (c < m && (map[c] != r || smap[c])) ++c;
+                if (c == m) {
+                    if (m >= kLinkSlots) return 0;
+                    map[m++] = r;
+                }
+                smap[c] = static_cast<uint8_t>(0x80 | off);
+            }
+        }
+    }
+    if (!pb_) return m;
     const uint32_t n = (m + 3) / 4;
+    Pb& pb = *pb_;
     pb.mthd(k3d, mBuiltinAttrEn, vp.p.builtin_en);
     pb.mthd(k3d, mSemanticPrimId, 0);
     pb.mthd(k3d, mVpResultMapSize, m);
@@ -466,6 +520,12 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags,
     pb.mthd(k3d, mGpEnable, 0);
     pb.hdr(k3d, mPointCoordReplaceMap, 8);
     for (uint32_t w : pntc) pb.word(w);
+    if (so && so->nbuf) {
+        pb.hdr(k3d, mStrmoutMap, n);
+        for (uint32_t i = 0; i < n; ++i)
+            pb.word(uint32_t{smap[i * 4]} | uint32_t{smap[i * 4 + 1]} << 8 | uint32_t{smap[i * 4 + 2]} << 16 |
+                    uint32_t{smap[i * 4 + 3]} << 24);
+    }
     return m;
 }
 
@@ -1196,7 +1256,7 @@ bool draw_hw(Device& d, const Draw& dr) {
         }
         emit_program(pb, *vp);
         emit_program(pb, *fp);
-        emit_linkage(pb, *vp, *fp);
+        emit_linkage(&pb, *vp, *fp);
 
         const uint64_t vva = kVmBase + vb, vend = vva + bytes - 1;
         uint32_t used = 0;

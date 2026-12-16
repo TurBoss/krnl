@@ -185,6 +185,8 @@ enum : uint32_t {
     mLineStipple = 0x166c, mLineStippleData = 0x1680, mPolyStipplePattern = 0x1700, mProvokingLast = 0x1684, mTwoSide = 0x1688, mPolyStipple = 0x168c,
     mSetProgramCb = 0x1694, mVpResultMapSize = 0x16ac, mVpRegAllocTemp = 0x16b0, mVpRegAllocResult = 0x16b8,
     mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
+    mStrmoutParamsLatch = 0x0da4, mStrmoutPrimLimit = 0x0da8, mStrmoutBuffersCtrl = 0x1294, mStrmoutMap = 0x1480,
+    mStrmoutAddress = 0x1a80,
     mGpViewportIdEnable = 0x1900, mSemanticPrimId = 0x1914, mCullEnable = 0x1918, mPixelCenterInteger = 0x1924,
     mViewportTransform = 0x192c, mViewVolumeClip = 0x193c, mClipRectsEn = 0x194c, mClipRectsMode = 0x1950,
     mClipIdEnable = 0x197c, mFpInterpolant = 0x1988, mFpRegAllocTemp = 0x198c, mRegMode = 0x19a0,
@@ -293,8 +295,15 @@ inline uint8_t* stage_cpu(Device& d, uint32_t off) { return const_cast<uint8_t*>
 void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
 // rs_flags: kPipeRsTwoSide, kPipeRsProgPointSize and kPipeRsPointSprite of the draw
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0, uint32_t clip_enable = 0);
-inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9;
+// so: captured outputs get STRMOUT_MAP entries. pb nullptr only counts the slots; 0: they do not fit.
+uint32_t emit_linkage(Pb* pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0, uint32_t clip_enable = 0,
+                      const gpu::pipe::StreamOut* so = nullptr);
+inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9 + 17;
+// STRMOUT_BUFFERS_CTRL and the per buffer component counts and STRMOUT_MAP offsets
+struct SoLayout {
+    uint32_t ctrl, size, num[abi::kPipeMaxStreamBuffers], base[abi::kPipeMaxStreamBuffers];
+};
+bool so_layout(const gpu::pipe::StreamOut& so, SoLayout& l);
 // Interpolant components besides HPOS. Mesa nv50 links 64 slots (60); VP_RESULT_MAP holds 17 words (68 slots),
 // so 64 waits for the vksuite varying probe to pass on a G86.
 inline constexpr uint32_t kVaryingSlots = 60;
@@ -330,6 +339,6 @@ inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVm
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162 + 2 * kCbSlots * 4; // + constant buffer object restores
+inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 6 + 2 * kCbSlots * 4; // + constant buffer object restores
 
 } // namespace fb::nvt
