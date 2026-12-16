@@ -1271,32 +1271,38 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
     return false;
 }
 
-void gcn_ring_disable(GcnDev* d) {
+// "lost=<where>,grbm:..,g2:..,cp:..,sh:..,rptr:..,wptr:..,pkt:..,done:..,wait:.." of the last ring timeout
+size_t gcn_lost_str(const GcnDev* d, char* buf, size_t p) {
+    auto hex = [&](const char* k, uint32_t v) {
+        p = usr::append_str(buf, p, k);
+        for (int sh = 28; sh >= 0; sh -= 4) {
+            const uint32_t nib = (v >> sh) & 0xFu;
+            buf[p++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
+        }
+    };
+    const auto& l = d->lost;
+    p = usr::append_str(buf, p, "lost=");
+    buf[p++] = l.where;
+    hex(",grbm:", l.grbm), hex(",g2:", l.grbm2), hex(",cp:", l.cp_stat), hex(",sh:", l.sh);
+    p = usr::append_str(buf, p, ",rptr:"), p = usr::append_uint(buf, p, l.rptr);
+    p = usr::append_str(buf, p, ",wptr:"), p = usr::append_uint(buf, p, l.wptr);
+    hex(",pkt:", l.pkt);
+    p = usr::append_str(buf, p, ",done:"), p = usr::append_uint(buf, p, l.done);
+    p = usr::append_str(buf, p, ",wait:"), p = usr::append_uint(buf, p, l.wait);
+    return p;
+}
+
+void gcn_ring_disable(GcnDev* d, char where) {
+    auto& l = d->lost;
+    l.grbm = r32(d, kRegGrbmStatus), l.grbm2 = r32(d, 0x8014u), l.cp_stat = r32(d, kRegCpStat), l.sh = r32(d, 0x9B7Cu);
+    l.rptr = r32(d, kRegCpRb0Rptr) & kRingMaskDw, l.wptr = d->ring_wptr, l.where = where, l.wait = d->fence_seq;
+    l.pkt = abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->ring_va)[l.rptr]);
+    l.done = d->wb_va ? abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->wb_va)[kWbFenceIdx]) : 0u;
     if (d->ring) {
-        auto append_hex = [](char* buf, size_t pos, uint32_t v) -> size_t {
-            for (int sh = 28; sh >= 0; sh -= 4) {
-                const uint32_t nib = (v >> sh) & 0xFu;
-                buf[pos++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
-            }
-            return pos;
-        };
-        char msg[160]{};
-        size_t p = 0;
-        p = usr::append_str(msg, p, "[amd-gcn] tmo grbm=");
-        p = append_hex(msg, p, r32(d, kRegGrbmStatus));
-        p = usr::append_str(msg, p, " g2=");
-        p = append_hex(msg, p, r32(d, 0x8014u));
-        p = usr::append_str(msg, p, " cp=");
-        p = append_hex(msg, p, r32(d, kRegCpStat));
-        p = usr::append_str(msg, p, " sh=");
-        p = append_hex(msg, p, r32(d, 0x9B7Cu));
-        // One EOP fence at a time: the hung one is the last submitted above the last written
-        p = usr::append_str(msg, p, " fence done=");
-        p = usr::append_uint(msg, p, d->wb_va ? abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->wb_va)[kWbFenceIdx]) : 0u);
-        p = usr::append_str(msg, p, " waited=");
-        p = usr::append_uint(msg, p, d->fence_seq);
-        p = usr::append_str(msg, p, "\n");
-        gcn_log_cons(*d->ring, msg, p);
+        char msg[192]{};
+        const size_t p = gcn_lost_str(d, msg, 0);
+        msg[p] = '\n';
+        gcn_log_cons(*d->ring, msg, p + 1u);
     }
     ++d->reset_count;
     d->ring_ready = false;
@@ -1311,6 +1317,18 @@ void gcn_ring_disable(GcnDev* d) {
     if (d->ring_wptr != d->fence_wptr) ++d->fence_seq, d->fence_wptr = d->ring_wptr;
     wb[kWbFenceIdx] = abi::cpu_to_le32(d->fence_seq);
     if (d->base.gpu_reset) d->base.gpu_reset(&d->base, {false, true, 0u, hung, d->fence_seq});
+}
+
+// /dev/fb0/ctl: ring timeouts, the registers of the last one, the GART size
+void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
+    const auto* d = reinterpret_cast<const GcnDev*>(self);
+    char buf[224]{};
+    size_t p = usr::append_str(buf, 0, " resets=");
+    p = usr::append_uint(buf, p, d->reset_count);
+    p = usr::append_str(buf, p, " gart_kib=");
+    p = usr::append_uint(buf, p, d->gart_bytes >> 10);
+    if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
+    for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
 }
 
 bool gcn_hw_work(FbDev* self, uint32_t n, GpuWork& w) {
@@ -1341,7 +1359,7 @@ bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
         }
         asm volatile("" ::: "memory");
     }
-    gcn_ring_disable(d);
+    gcn_ring_disable(d, 's');
     return false;
 }
 
@@ -1429,7 +1447,7 @@ void gcn_wait_idle(FbDev* self) {
         }
         asm volatile("" ::: "memory");
     }
-    gcn_ring_disable(d);
+    gcn_ring_disable(d, 'i');
 }
 
 // --- DCE6 / DCE8 / DCE10-11 Display / KMS, VBlank, HW Cursor, and I2C EDID ---
@@ -3104,6 +3122,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_flush                = gcn_hw_flush;
     d.base.hw_wait_idle            = gcn_wait_idle;
     d.base.hw_work                 = gcn_hw_work;
+    d.base.hw_status               = gcn_hw_status;
     d.base.hw_clear_z16            = gcn_hw_clear_z16;
     d.base.hw_clear_z24s8          = gcn_hw_clear_z24s8;
     d.base.hw_draw_gouraud_tri     = gcn_hw_draw_gouraud_tri;

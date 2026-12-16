@@ -721,6 +721,11 @@ struct GcnDev {
     uint32_t     fence_wptr = 0; // ring_wptr after the newest fence: work past it completes with fence_seq + 1
     uint32_t     ring_work = 0;  // changes with every dword of work, see FbDev::hw_work
     uint32_t     reset_count = 0;
+    // Registers at the last ring timeout, for /dev/fb0/ctl (lost=)
+    struct {
+        uint32_t grbm = 0, grbm2 = 0, cp_stat = 0, sh = 0, rptr = 0, wptr = 0, pkt = 0, done = 0, wait = 0;
+        char where = 0; // s: ring space, i: idle fence
+    } lost;
     bool         ring_ready = false;
     bool         shaders_inited = false;
     bool         pipeline_inited = false;
