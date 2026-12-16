@@ -331,7 +331,8 @@ uint64_t native_slice_va(const Device& d, const P::Surface& s) {
 }
 
 bool zs_ok(const Device& d, const P::Surface& s) {
-    if (s.fmt != PipeFmt::kZ24UnormS8Uint && s.fmt != PipeFmt::kZ32Float) return no(d, "depth target format", ev(s.fmt));
+    if (s.fmt != PipeFmt::kZ24UnormS8Uint && s.fmt != PipeFmt::kZ32Float && s.fmt != PipeFmt::kZ32FloatS8X24Uint)
+        return no(d, "depth target format", ev(s.fmt));
     return pitch_surf_ok(d, s) || no(d, "depth target pitch or size");
 }
 
@@ -533,7 +534,8 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     t.w = t.h = 8192;
     if (st.zs.valid()) {
         const P::Surface& zs = st.zs;
-        if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / 4, zs.height, fill_z, zs.fmt == PipeFmt::kZ32Float)))
+        const uint8_t zf = zs.fmt == PipeFmt::kZ32Float ? kZetaFmtZ32 : zs.fmt == PipeFmt::kZ32FloatS8X24Uint ? kZetaFmtZ32S8 : kZetaFmtZ24S8;
+        if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / P::fmt_info(zs.fmt).bytes, zs.height, fill_z, zf)))
             return false;
         t.w = zs.width, t.h = zs.height;
     }
@@ -1427,7 +1429,7 @@ bool copy_active(const Device& d, uint64_t vram, uint64_t bytes) {
     for (const CSurf& cs : a.cs)
         if (cs.active && overlaps(cs.key, uint64_t{cs.pitch_px} * 4 * cs.h, vram, bytes)) return true;
     for (const ZSurf& z : a.zs)
-        if (z.active && overlaps(z.key, uint64_t{z.pitch_px} * 4 * z.height, vram, bytes)) return true;
+        if (z.active && overlaps(z.key, uint64_t{z.pitch_px} * zeta_bpp(z) * z.height, vram, bytes)) return true;
     return false;
 }
 
