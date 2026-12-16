@@ -132,6 +132,10 @@ template <class Key> void sort_idx(uint32_t* a, size_t n, Key key) {
 const char* select(const gpu::shader::Module& m, const G80Options& o, Lir& L, G80Program& p);
 // peep.cc: compares feeding only a $c test write the $c register themselves
 const char* fuse_conditions(Lir& L);
+// peep.cc: VP results computed right before their o[] store are written to o[] by the computing instruction
+const char* fuse_outputs(Lir& L);
+// ra.cc: scalar moves between vregs with disjoint live ranges vanish (one vreg for both)
+const char* coalesce(Lir& L);
 // ra.cc: liveness based linear scan allocation with spilling; returns per vreg registers in phys
 const char* allocate(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys, uint32_t& gprs, uint32_t& spills);
 // emit.cc: final instruction words and the relocation list

@@ -436,10 +436,6 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
     for (const uint32_t v : L_.imp) // exit uses are precolored
         if (L_.vregs[v].fixed < 0) return "internal: implicit use of an unfixed register";
     spills = 0;
-    {
-        Coalescer co(L_);
-        if (const char* e = co.run()) return e;
-    }
     // Every round spills at least one spillable vreg for good (its temporaries are not spillable)
     const size_t max_rounds = L_.vregs.size() + 1;
     for (uint32_t iter = 0;; ++iter) {
@@ -460,6 +456,11 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
 }
 
 } // namespace
+
+const char* coalesce(Lir& L) {
+    Coalescer co(L);
+    return co.run();
+}
 
 const char* allocate(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys, uint32_t& gprs, uint32_t& spills) {
     Ra ra(L, max_gprs, phys);
