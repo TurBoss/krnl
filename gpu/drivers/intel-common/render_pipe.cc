@@ -207,11 +207,11 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     return reinterpret_cast<P::Shader*>(p);
 }
 
-void shader_destroy_hook(FbDev* self, P::Shader* s) {
+void shader_destroy_hook(FbDev*, P::Shader* s) {
     if (!s) return;
     for (auto& group : ps(s)->var)
-        for (HwShader* v : group) shader_destroy(dev(self), v);
-    for (Variant* v : ps(s)->variants) shader_destroy(dev(self), v->sh), gpu::destroy(v);
+        for (HwShader* v : group) shader_destroy(v);
+    for (Variant* v : ps(s)->variants) shader_destroy(v->sh), gpu::destroy(v);
     gpu::destroy(ps(s));
 }
 
