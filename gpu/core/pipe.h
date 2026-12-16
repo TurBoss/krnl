@@ -39,6 +39,14 @@ constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
 constexpr uint32_t kMaxSamples = 16;
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
 const float (*sample_positions(uint32_t samples))[2];
+// Location of sample i of a samples-count pattern on the device (PipeCaps::sample_pos, else the standard one)
+void sample_position(const abi::PipeCaps& c, uint32_t samples, uint32_t i, float xy[2]);
+inline bool standard_sample_positions(const abi::PipeCaps& c) { // every count uses the standard locations
+    for (const auto& n : c.sample_pos)
+        for (uint8_t p : n)
+            if (p) return false;
+    return true;
+}
 
 // Memory range a driver may access; size is the validated extent from vram.
 struct Mem {

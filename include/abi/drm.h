@@ -479,8 +479,11 @@ struct PipeCaps {
     uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
     uint32_t reserved[1];
     uint32_t max_xfb_components; // kPipeSetStreamOut components per buffer; 0 = not reported
+    // Sample locations of 2, 4, 8 and 16 samples, x | y << 4 in 1/16 pixel from the top-left corner of a
+    // pixel in memory; a count with all zero entries has the standard locations (gpu::pipe::sample_positions)
+    uint8_t sample_pos[4][16];
 };
-static_assert(sizeof(PipeCaps) == 160);
+static_assert(sizeof(PipeCaps) == 224);
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
 enum class PipeFmt : uint32_t {
