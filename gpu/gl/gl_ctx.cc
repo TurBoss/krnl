@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/util/bc.h"
 #include "core/mem.h"
 #include "core/vec.h"
 
@@ -2968,7 +2969,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     GLint bits[4];
     color_fmt_bits(fmt, bits);
     const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : fmt_is_sint(fmt) ? GL_INT : fmt_is_int(fmt) ? GL_UNSIGNED_INT
-                                           : GL_UNSIGNED_NORMALIZED);
+                                           : ci && gpu::bc::is_signed(ci->fmt) ? GL_SIGNED_NORMALIZED : GL_UNSIGNED_NORMALIZED);
     switch (pname) {
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
@@ -3974,7 +3975,7 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     if (const GlTexture* t = proxy ? nullptr : find_tex(ctx(), ctx().tex_units[ctx().active_tex_unit].bound[k]); t && t->immutable)
         return set_err(GL_INVALID_OPERATION), false;
     const GLenum base = base_internal_format(internalformat);
-    // S3TC images are two-dimensional, in layers too, and without border (EXT_texture_compression_s3tc)
+    // S3TC and RGTC images are two-dimensional, in layers too, and without border (EXT_texture_compression_s3tc)
     if (comp_fmt(internalformat) != abi::PipeFmt::kNone) {
         if (k != kTgt2D && k != kTgtCube && k != kTgt2DArray) return set_err(GL_INVALID_ENUM), false;
         if (border) return set_err(GL_INVALID_OPERATION), false;

@@ -401,6 +401,7 @@ constexpr uint32_t kPipeFeatShadow       = 1u << 16; // depth compare sampling
 constexpr uint32_t kPipeFeatDepthFloat   = 1u << 24; // kZ32Float and kZ32FloatS8X24Uint
 constexpr uint32_t kPipeFeatSrgb         = 1u << 25; // sRGB formats filter, blend and render in linear space
 constexpr uint32_t kPipeFeatStreamOut    = 1u << 27; // kPipeSetStreamOut, kPipeRsDiscard
+constexpr uint32_t kPipeFeatTexRgtc      = 1u << 28; // BC4 and BC5, unsigned and signed
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
@@ -438,6 +439,7 @@ enum class PipeFmt : uint32_t {
     kZ32FloatS8X24Uint, // 8 bytes: the depth, then the stencil in the low byte of the second word
     kBc1Srgb, kBc2Srgb, kBc3Srgb,
     kR11G11B10Float, kR9G9B9E5Float, // red in the low bits; the shared exponent format only samples
+    kBc4Unorm, kBc4Snorm, kBc5Unorm, kBc5Snorm, // RGTC: red, red and green
     kCount
 };
 

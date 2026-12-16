@@ -31,6 +31,8 @@ constexpr FmtInfo kFmt[] = {
     {4, 4, kUnorm, false, true, true},  {8, 2, kDepth, false, false},                          // BGRA8 sRGB, Z32F S8X24
     {8, 4, kUnorm, true, false, true}, {16, 4, kUnorm, true, false, true}, {16, 4, kUnorm, true, false, true}, // BC1-3 sRGB
     {4, 3, kFloat, false, false}, {4, 3, kFloat, false, false},                                // R11G11B10F, R9G9B9E5
+    {8, 1, kUnorm, true, false},  {8, 1, kSnorm, true, false},                                 // BC4
+    {16, 2, kUnorm, true, false}, {16, 2, kSnorm, true, false},                                // BC5
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 

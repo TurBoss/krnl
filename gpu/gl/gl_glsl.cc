@@ -3803,7 +3803,7 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
 abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
     // Compressed chains where the pipe samples them, else their decoded texels
     if (const abi::PipeFmt f = comp_fmt(static_cast<GLint>(t.ifmt));
-        f != abi::PipeFmt::kNone && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed))
+        f != abi::PipeFmt::kNone && (f >= abi::PipeFmt::kBc4Unorm || (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed)))
         return f;
     return image_fmt(t.base_fmt, t.ifmt);
 }

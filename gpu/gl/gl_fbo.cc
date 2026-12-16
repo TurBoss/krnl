@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/util/bc.h"
 #include "core/util/sw_fmt.h"
 #include "core/vec.h"
 
@@ -1015,7 +1016,12 @@ static void read_comp_image(const GlCompImage& im, GLenum format, GLenum type, v
         const GLenum base = base_internal_format(static_cast<GLint>(im.ifmt));
         for (uint32_t y = 0; y < im.h; ++y)
             for (uint32_t x = 0; x < im.w; ++x)
-                pack_tex_texel(base, kColorFmt, &px[size_t{y} * im.w + x], format, type, dst + y * stride + x * bpp);
+                if (const uint32_t t = px[size_t{y} * im.w + x]; gpu::bc::is_signed(im.fmt)) {
+                    float v[4] = {comp_snorm(t >> 16), base == GL_RG ? comp_snorm(t >> 8) : 0.0f, 0.0f, 1.0f};
+                    px_pack(format, type, v, dst + y * stride + x * bpp, true, false);
+                } else {
+                    pack_tex_texel(base, kColorFmt, &t, format, type, dst + y * stride + x * bpp);
+                }
     }
     px.release();
     px_buffer_written();

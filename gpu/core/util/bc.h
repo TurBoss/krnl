@@ -1,4 +1,4 @@
-// BC1 - BC3 (S3TC DXT1/3/5) block codec
+// BC1 - BC3 (S3TC DXT1/3/5), BC4 and BC5 (RGTC) block codec
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
@@ -9,10 +9,11 @@
 
 namespace gpu::bc {
 
-// Bytes of a 4x4 block, 0 for formats that are not BC1 - BC3
+// Bytes of a 4x4 block, 0 for other formats
 constexpr uint32_t block_bytes(abi::PipeFmt f) {
     switch (f) {
-    case abi::PipeFmt::kBc1Unorm: case abi::PipeFmt::kBc1Srgb: return 8u;
+    case abi::PipeFmt::kBc1Unorm: case abi::PipeFmt::kBc1Srgb: case abi::PipeFmt::kBc4Unorm: case abi::PipeFmt::kBc4Snorm: return 8u;
+    case abi::PipeFmt::kBc5Unorm: case abi::PipeFmt::kBc5Snorm:
     case abi::PipeFmt::kBc2Unorm: case abi::PipeFmt::kBc3Unorm: case abi::PipeFmt::kBc2Srgb: case abi::PipeFmt::kBc3Srgb: return 16u;
     default: return 0u;
     }
@@ -24,7 +25,9 @@ constexpr abi::PipeFmt linear_fmt(abi::PipeFmt f) {
          : f == abi::PipeFmt::kBc3Srgb ? abi::PipeFmt::kBc3Unorm : f;
 }
 
-// 16 texels in row order as R, G, B, A bytes
+constexpr bool is_signed(abi::PipeFmt f) { return f == abi::PipeFmt::kBc4Snorm || f == abi::PipeFmt::kBc5Snorm; }
+
+// 16 texels in row order as R, G, B, A bytes; components of signed formats are stored plus 128
 void decode(abi::PipeFmt f, const uint8_t* block, uint8_t rgba[64]);
 
 // punch: BC1 stores alpha below 128 as transparent black, otherwise it ignores alpha

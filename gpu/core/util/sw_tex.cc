@@ -133,6 +133,16 @@ float bc3_alpha(const uint8_t* b, uint32_t i) {
     return (static_cast<float>((6 - sel) * a0 + (sel - 1) * a1) / 5.0f) / 255.0f;
 }
 
+float bc4_snorm(const uint8_t* b, uint32_t i) {
+    const int32_t e0 = static_cast<int8_t>(b[0]), e1 = static_cast<int8_t>(b[1]);
+    const float a0 = static_cast<float>(e0 < -127 ? -127 : e0), a1 = static_cast<float>(e1 < -127 ? -127 : e1);
+    const uint64_t bits = ld32(b + 2) | uint64_t{ld16(b + 6)} << 32;
+    const uint32_t sel = static_cast<uint32_t>(bits >> (3 * i)) & 7, n = e0 > e1 ? 7 : 5;
+    if (sel < 2) return (sel ? a1 : a0) / 127.0f;
+    if (sel > n) return sel == 6 ? -1.0f : 1.0f;
+    return (static_cast<float>(n + 1 - sel) * a0 + static_cast<float>(sel - 1) * a1) / static_cast<float>(n) / 127.0f;
+}
+
 template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, float o[4]) {
     const uint8_t* row = u.base + lv.off + layer * lv.slice;
     if constexpr (bc::linear_fmt(F) != F) {
@@ -146,6 +156,9 @@ template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint
         } else if constexpr (F == PipeFmt::kBc2Unorm) {
             bc_color(b + 8, i, true, o);
             o[3] = unorm_f((b[i >> 1] >> (4 * (i & 1))) & 15, 15);
+        } else if constexpr (F == PipeFmt::kBc4Unorm || F == PipeFmt::kBc4Snorm || F == PipeFmt::kBc5Unorm || F == PipeFmt::kBc5Snorm) {
+            auto red = [i](const uint8_t* p) { return bc::is_signed(F) ? bc4_snorm(p, i) : bc3_alpha(p, i); };
+            o[0] = red(b), o[1] = bc::block_bytes(F) == 16u ? red(b + 8) : 0.0f, o[2] = 0.0f, o[3] = 1.0f;
         } else {
             bc_color(b + 8, i, true, o);
             o[3] = bc3_alpha(b, i);
@@ -239,7 +252,8 @@ bool select_fns(PipeFmt f, FmtFns& o) {
     case PipeFmt::x: o = fns<PipeFmt::x>(); return true;
         SW_COLOR_FORMATS(SW_TEX_FMT)
         SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kZ32FloatS8X24Uint) SW_TEX_FMT(kBc1Unorm)
-        SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb)
+        SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb) SW_TEX_FMT(kBc4Unorm)
+        SW_TEX_FMT(kBc4Snorm) SW_TEX_FMT(kBc5Unorm) SW_TEX_FMT(kBc5Snorm)
 #undef SW_TEX_FMT
     default: return false;
     }

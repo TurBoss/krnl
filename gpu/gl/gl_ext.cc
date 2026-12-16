@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod };
+                      kInteger, kXfb, kTexLod, kRgtc };
 
 struct Ext {
     const char* name;
@@ -25,6 +25,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_env_combine", kNone},
     {"GL_ARB_texture_env_crossbar", kNone},
     {"GL_ARB_texture_mirrored_repeat", kNone},
+    {"GL_ARB_texture_compression_rgtc", kRgtc},
     {"GL_ARB_texture_rg", kNone},
     {"GL_ARB_vertex_array_object", kNone},
     {"GL_ARB_vertex_buffer_object", kNone},
@@ -85,6 +86,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_shadow_funcs", kShadow},
     {"GL_EXT_stencil_wrap", kGlsl},
     {"GL_EXT_texture3D", kTex3d},
+    {"GL_EXT_texture_compression_rgtc", kRgtc},
     {"GL_EXT_texture_compression_s3tc", kGlsl},
     {"GL_EXT_texture_array", kTexArray},
     {"GL_EXT_texture_cube_map", kCube},
@@ -118,6 +120,7 @@ bool has(Need n) {
     case kPackedFloat: return packed_float_ok();
     case kInteger: return integer_ok();
     case kXfb: return xfb_ok();
+    case kRgtc: return rgtc_ok();
     case kTexLod: return f & abi::kPipeFeatInteger;
     case kTexArray: return max_tex_layers() != 0u;
     case kSrgb: return f & abi::kPipeFeatSrgb;

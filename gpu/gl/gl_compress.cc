@@ -1,4 +1,4 @@
-// S3TC compressed textures (GL 2.1 section 3.8.3, EXT_texture_compression_s3tc)
+// S3TC and RGTC compressed textures (GL 2.1 section 3.8.3, EXT_texture_compression_s3tc, ARB_texture_compression_rgtc)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -62,6 +62,19 @@ bool unpack(GLenum ifmt, uint32_t k, uint32_t w, uint32_t h, uint32_t z, GLenum 
     const size_t img = k != kTgt2DArray ? 0u : (g.unpack_img_height ? g.unpack_img_height : h) * (size_t{g.unpack_skip_imgs} + z);
     const auto* src = static_cast<const uint8_t*>(pixels) + (img + g.unpack_skip_rows) * stride + g.unpack_skip_px * bpp;
     const GLenum base = base_internal_format(static_cast<GLint>(ifmt));
+    if (gpu::bc::is_signed(comp_fmt(static_cast<GLint>(ifmt)))) {
+        auto snorm = [](float v) {
+            v = v > 1.0f ? 1.0f : v > -1.0f ? v : -1.0f;
+            return static_cast<uint32_t>(v * 127.0f + 128.5f);
+        };
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                float v[4];
+                px_unpack(format, type, src + y * stride + x * bpp, v);
+                out[size_t{y} * w + x] = 0xff000080u | snorm(v[0]) << 16 | snorm(base == GL_RG ? v[1] : 0.0f) << 8;
+            }
+        return true;
+    }
     for (uint32_t y = 0; y < h; ++y) px_texels(format, type, src + y * stride, w, base, false, out.data + size_t{y} * w);
     return true;
 }
@@ -89,6 +102,15 @@ void define(GlTexture& t, uint32_t k, uint32_t level, uint32_t face, GLenum ifmt
     if (level == 0u) t.pipe_stale = 0u;
 }
 
+// Biased signed texels to unsigned ones, negative values become 0
+void comp_clamp(DynArray<uint32_t>& px) {
+    auto u8 = [](uint32_t v) { return v > 128u ? ((v - 128u) * 510u + 127u) / 254u : 0u; };
+    for (size_t i = 0; i < px.count; ++i) {
+        const uint32_t p = px[i];
+        px[i] = (p & 0xff000000u) | u8(p >> 16 & 0xffu) << 16 | u8(p >> 8 & 0xffu) << 8 | u8(p & 0xffu);
+    }
+}
+
 // After images changed: the fixed-function copy where it is sampled, automatic mipmaps, dependent state
 void changed(GlTexture& t, uint32_t k, uint32_t level, uint32_t face) {
     GlContext& g = ctx();
@@ -96,8 +118,10 @@ void changed(GlTexture& t, uint32_t k, uint32_t level, uint32_t face) {
         const GlCompImage* im = comp_find(t, level, face);
         DynArray<uint32_t> px{};
         if (tex_pipe_primary(t)) t.gem_stale = true;
-        else if (im && comp_decode(*im, 0u, 0u, im->w, im->h, px))
+        else if (im && comp_decode(*im, 0u, 0u, im->w, im->h, px)) {
+            if (gpu::bc::is_signed(im->fmt)) comp_clamp(px);
             with_packed_transfer([&] { tex_gem_write(t, level, 0u, 0u, im->w, im->h, GL_BGRA, GL_UNSIGNED_BYTE, px.data); });
+        }
         px.release();
         if (level) t.has_mips = true;
     }
@@ -113,7 +137,7 @@ GlTexture* bound(uint32_t k) {
     return t;
 }
 
-// 2D, cube map face and 2D array targets hold S3TC images; kTgtCount for others
+// 2D, cube map face and 2D array targets hold compressed images; kTgtCount for others
 uint32_t comp_target(GLenum target, bool sliced, uint32_t& face) {
     face = cube_face(target);
     if (sliced) return target == GL_TEXTURE_2D_ARRAY && max_tex_layers() ? kTgt2DArray : kTgtCount;
@@ -131,9 +155,15 @@ bool block_rect(const GlCompImage& im, GLint x, GLint y, GLsizei w, GLsizei h) {
 
 } // namespace
 
+bool rgtc_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatTexRgtc); }
+
 abi::PipeFmt comp_fmt(GLint ifmt) {
     if (!ctx().glsl) return PipeFmt::kNone;
     switch (ifmt) {
+    case GL_COMPRESSED_RED_RGTC1: return rgtc_ok() ? PipeFmt::kBc4Unorm : PipeFmt::kNone;
+    case GL_COMPRESSED_SIGNED_RED_RGTC1: return rgtc_ok() ? PipeFmt::kBc4Snorm : PipeFmt::kNone;
+    case GL_COMPRESSED_RG_RGTC2: return rgtc_ok() ? PipeFmt::kBc5Unorm : PipeFmt::kNone;
+    case GL_COMPRESSED_SIGNED_RG_RGTC2: return rgtc_ok() ? PipeFmt::kBc5Snorm : PipeFmt::kNone;
     case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: return PipeFmt::kBc1Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: return PipeFmt::kBc2Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return PipeFmt::kBc3Unorm;
