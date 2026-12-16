@@ -355,8 +355,10 @@ uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bo
 
 } // namespace
 
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags) {
+    const bool two_side = rs_flags & abi::kPipeRsTwoSide;
     uint8_t map[64];
+    uint32_t pntc[8] = {};
     uint32_t lin[4] = {};
     for (uint8_t& b : map) b = 0x40;
     const int hpos = vp_output(vp, S::Sem::kPosition, 0);
@@ -389,6 +391,12 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
         const S::Io& io = fp.io[in.ir_index];
         if (io.sem == S::Sem::kColor && colors_first) colr_nr += __builtin_popcount(in.mask);
         else colors_first = false;
+        // Point sprites replace PointCoord s and t by the rasterizer's coordinates (nv50_sprite_coords_validate)
+        if (io.sem == S::Sem::kPointCoord && (rs_flags & abi::kPipeRsPointSprite)) {
+            uint32_t k = m;
+            for (uint32_t c = 0; c < 4; ++c)
+                if ((in.mask >> c & 1) && k < 64) pntc[k / 8] |= (c + 1) << (k % 8 * 4), ++k;
+        }
         const int o = vp_output(vp, io.sem, io.index);
         m = vec4_map(map, m, lin, in.mask, in.linear, o >= 0 ? vp.p.outputs[o].mask : 0,
                      o >= 0 ? vp.p.outputs[o].slot : 0);
@@ -396,7 +404,9 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
     uint32_t psiz = 0;
     if (vp.p.point_size && m < 64) {
         const int o = vp_output(vp, S::Sem::kPointSize, 0);
-        if (o >= 0) psiz = m << 4 | 1, map[m++] = static_cast<uint8_t>(vp.p.outputs[o].slot);
+        // PTSZ_EN only for kPipeRsProgPointSize; otherwise POINT_SIZE applies (nv50_validate_derived_rs)
+        if (o >= 0)
+            psiz = m << 4 | ((rs_flags & abi::kPipeRsProgPointSize) ? 1u : 0u), map[m++] = static_cast<uint8_t>(vp.p.outputs[o].slot);
     }
     if (!m) map[m++] = 0x40;
     const uint32_t n = (m + 3) / 4;
@@ -414,6 +424,8 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
     pb.mthd(k3d, mFpInterpolant, fp.p.interp_ctrl | start << 8);
     pb.mthd(k3d, mNoPerspective, lin[0], lin[1], lin[2], lin[3]);
     pb.mthd(k3d, mGpEnable, 0);
+    pb.hdr(k3d, mPointCoordReplaceMap, 8);
+    for (uint32_t w : pntc) pb.word(w);
     return m;
 }
 

@@ -167,6 +167,7 @@ enum : uint32_t {
     mTicAddress = 0x1574, mZcullRegion = 0x1590, mStencilTwoSide = 0x1594, mMsMode = 0x15d0,
     mVertexBegin = 0x15dc, mVertexEnd = 0x15e0, mEdgeFlag = 0x15e4, mPrimRestart = 0x1644,
     mBuiltinAttrEn = 0x164c, mVpAttrEn = 0x1650, mPointSmooth = 0x1658, mPointRasterRules = 0x165c,
+    mPointSpriteCtrl = 0x1660, mPointCoordReplaceMap = 0x13c0,
     mLineStipple = 0x166c, mLineStippleData = 0x1680, mPolyStipplePattern = 0x1700, mProvokingLast = 0x1684, mTwoSide = 0x1688, mPolyStipple = 0x168c,
     mSetProgramCb = 0x1694, mVpResultMapSize = 0x16ac, mVpRegAllocTemp = 0x16b0, mVpRegAllocResult = 0x16b8,
     mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
@@ -275,8 +276,9 @@ inline uint8_t* stage_cpu(Device& d, uint32_t off) { return const_cast<uint8_t*>
 // Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().
 void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side = false);
-inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2;
+// rs_flags: kPipeRsTwoSide, kPipeRsProgPointSize and kPipeRsPointSprite of the draw
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0);
+inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9;
 void emit_program(Pb& pb, const Prog& pr);
 inline constexpr uint32_t kProgramWords = 16;
 void zeta_bind(Pb& pb, const ZSurf* z);

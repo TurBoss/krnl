@@ -119,6 +119,8 @@ Prog* prog_create(Device& d, const S::Module& m, uint32_t targets = 1) {
     return pr;
 }
 
+constexpr uint32_t kLinkageFlags = abi::kPipeRsTwoSide | abi::kPipeRsProgPointSize | abi::kPipeRsPointSprite;
+
 // Interpolant slots the linkage needs: HPOS, clip distances, back colours, FP input components and the point size.
 bool linkage_fits(const Prog& vp, const Prog& fp, bool two_side) {
     uint32_t n = 4 + (vp.p.clip_mask ? 8 : 0) + (vp.p.point_size ? 1 : 0);
@@ -321,7 +323,6 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     const Prog* fp = fp_for(d, st);
     if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment || !dr.count) return false;
     if (!targets_ok(d, st) || (!valid_targets(st) && !st.zs.valid()) || !common_blend(st)) return false;
-    if (dr.prim == abi::PipePrim::kPoints && (st.rs.flags & abi::kPipeRsPointSprite)) return false;
     // Per-vertex edge flags need the EDGEFLAG method between pushed vertices (nv50_push.c); not implemented
     if (st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
                        dr.prim == abi::PipePrim::kPolygon))
@@ -513,7 +514,7 @@ void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
 }
 constexpr uint32_t kViewportWords = 7 + 3 + 4;
 
-// nv50_rasterizer_state_create; point sprites stay in software (draw_ok).
+// nv50_rasterizer_state_create
 void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     const uint32_t f = rs.flags;
     pb.mthd(k3d, mShadeModel, (f & abi::kPipeRsFlatShade) ? 0x1d00 : 0x1d01); // GL_FLAT / GL_SMOOTH
@@ -526,7 +527,9 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     pb.mthd(k3d, mLineStipple, (f & abi::kPipeRsLineStipple) ? 1 : 0);
     pb.mthd(k3d, mLineStippleData, uint32_t{rs.line_pattern} << 8 | (rs.line_factor - 1u));
     pb.mthd(k3d, mPointSize, fu(rs.point_size));
-    pb.mthd(k3d, mPointSprite, 0);
+    // Sprite coordinates from the upper left; the FP flips t for kPipeRsPointSpriteLowerLeft (aux_words)
+    pb.mthd(k3d, mPointSprite, (f & abi::kPipeRsPointSprite) ? 1 : 0);
+    pb.mthd(k3d, mPointSpriteCtrl, 0x10);
     pb.mthd(k3d, mPointSmooth, 0);
     auto poly = [](abi::PipePolyMode m) {
         return m == abi::PipePolyMode::kPoint ? 0x1b00u : m == abi::PipePolyMode::kLine ? 0x1b01u : 0x1b02u;
@@ -552,7 +555,7 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     pb.mthd(k3d, mPixelCenterInteger, 0);
     pb.mthd(k3d, mClipDistanceEnable, rs.clip_mask & vp_clip);
 }
-constexpr uint32_t kRasterWords = 2 * 11 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
+constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
 
 // One blend state (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
 // per-target colour masks (COLOR_MASK_COMMON 0, Mesa nv50_blend_state_create). 0x135c, Mesa's BLEND_ENABLE_COMMON,
@@ -958,10 +961,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
         if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1] ||
-            ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsTwoSide)) {
+            ((l.rs.flags ^ st.rs.flags) & kLinkageFlags)) {
             emit_program(pb, *progs[0]);
             emit_program(pb, *progs[1]);
-            emit_linkage(pb, *progs[0], *progs[1], st.rs.flags & abi::kPipeRsTwoSide);
+            emit_linkage(pb, *progs[0], *progs[1], st.rs.flags & kLinkageFlags);
         }
     }
     a.pipe_state = true;
