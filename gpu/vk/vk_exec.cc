@@ -37,11 +37,25 @@ bool cs_flush(VkDevice_T& d) {
     req.cs_shm_id = id, req.cs_shm_off = sizeof(abi::DrmReq), req.cs_bytes = static_cast<uint32_t>(w.size() * 4u);
     w.clear();
     d.cs.idle = false;
-    if (!drm_call(req, nullptr)) {
+    abi::DrmResp resp{};
+    if (!drm_call(req, &resp)) {
         ++d.cs.errors;
         return false;
     }
+    d.cs.lost |= resp.size != d.cs.losses;
     return true;
+}
+
+bool losses_read(Stream& s) {
+    uint32_t id;
+    size_t bytes;
+    const uint8_t* res = drm_shm(id, bytes) + sizeof(abi::DrmReq);
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus);
+    r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
+    if (!drm_call(r, nullptr)) return true; // a server that does not count them
+    s.losses = abi::rd_le32(res + 4) + abi::rd_le32(res + 8) + abi::rd_le32(res + 12);
+    return !(abi::rd_le32(res + 16) & abi::kResetGpuDown);
 }
 
 void cs_words(VkDevice_T& d, const uint32_t* w, size_t n) {
@@ -89,7 +103,9 @@ bool query_wait(VkDevice_T& d, uint32_t query, uint64_t& value) {
     r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery);
     r.handle = query, r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
     for (uint32_t polls = 0; drm_call(r, nullptr); ++polls) {
-        if (abi::rd_le32(res + 4)) {
+        const uint32_t state = abi::rd_le32(res + 4);
+        if (state == abi::kPipeQueryLost) return d.cs.lost = true, false;
+        if (state) {
             value = abi::rd_le32(res + 8) | uint64_t{abi::rd_le32(res + 12)} << 32;
             return true;
         }
@@ -99,7 +115,8 @@ bool query_wait(VkDevice_T& d, uint32_t query, uint64_t& value) {
     return false;
 }
 
-// Waits until the GPU completed every command
+} // namespace
+
 bool gpu_idle(VkDevice_T& d) {
     if (d.cs.idle && d.cs.words.empty()) return true;
     const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), kIdleQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence), 0,
@@ -108,8 +125,6 @@ bool gpu_idle(VkDevice_T& d) {
     uint64_t v;
     return d.cs.idle = query_wait(d, kIdleQuery, v);
 }
-
-} // namespace
 
 bool buf_read(VkDevice_T& d, uint32_t gem, uint64_t off, void* dst, uint64_t bytes) {
     if (!gpu_idle(d)) return false;
@@ -1571,7 +1586,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t n, const Vk
         if (!n) break;
     }
     queue_pump(*queue);
-    return d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    return device_status(d, errors);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pi) {
@@ -1584,7 +1599,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
     VkDevice_T& d = *queue->dev;
     const uint32_t errors = d.cs.errors;
     const bool ran = queue_pump(*queue);
-    const VkResult r = d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    const VkResult r = device_status(d, errors);
     if (pi->pResults)
         for (uint32_t i = 0; i < pi->swapchainCount; ++i) pi->pResults[i] = ran ? r : VK_SUCCESS;
     return r;
