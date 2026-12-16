@@ -116,28 +116,38 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
         if (err) *err = e;
         return false;
     };
-    p = G80Program{};
-    cg::Lir L;
     // G80 has no GS instancing: the invocations run in a loop
     gpu::shader::Module looped;
     const bool loop = m.stage == gpu::shader::Stage::kGeometry && m.gs_invocations > 1;
     const char* e = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr;
-    if (!e) e = cg::select(loop ? looped : m, o, L, p);
-    cg::Vec<uint8_t> phys;
-    if (!e) e = cg::drop_dead(L);
-    if (!e) e = cg::vector_stores(L);
-    if (!e) e = cg::vector_loads(L);
-    if (!e) e = cg::tuple_moves(L);
-    if (!e) e = cg::if_convert(L);
-    if (!e) e = cg::fuse_conditions(L);
-    if (!e) e = cg::coalesce(L);
-    if (!e && m.stage == gpu::shader::Stage::kVertex) e = cg::fuse_outputs(L);
-    if (!e) e = cg::allocate(L, o.max_gprs, phys, p.alloc_temp, p.spills);
-    if (!e) {
-        p.local_bytes = (L.local_bytes + 15) & ~15u;
-        if (p.local_bytes > o.max_local_bytes) e = "local memory (temp arrays and spills) exceeds max_local_bytes";
+    // FP results merged into their precolored registers cannot spill: without the merge again if allocation fails
+    for (int pass = 0; pass < 2 && !e; ++pass) {
+        p = G80Program{};
+        cg::Lir L;
+        cg::Vec<uint8_t> phys;
+        e = cg::select(loop ? looped : m, o, L, p);
+        if (!e) e = cg::drop_dead(L);
+        if (!e) e = cg::vector_stores(L);
+        if (!e) e = cg::vector_loads(L);
+        if (!e) e = cg::tuple_moves(L);
+        if (!e) e = cg::if_convert(L);
+        if (!e) e = cg::fuse_conditions(L);
+        if (!e) e = cg::coalesce(L, pass == 0);
+        if (!e && m.stage == gpu::shader::Stage::kVertex) e = cg::fuse_outputs(L);
+        if (!e) {
+            e = cg::allocate(L, o.max_gprs, phys, p.alloc_temp, p.spills);
+            if (e && pass == 0) {
+                e = nullptr;
+                continue;
+            }
+        }
+        if (!e) {
+            p.local_bytes = (L.local_bytes + 15) & ~15u;
+            if (p.local_bytes > o.max_local_bytes) e = "local memory (temp arrays and spills) exceeds max_local_bytes";
+        }
+        if (!e) e = cg::encode(L, phys, p.code, p.relocs, p.insns);
+        break;
     }
-    if (!e) e = cg::encode(L, phys, p.code, p.relocs, p.insns);
     if (!e && m.stage == gpu::shader::Stage::kFragment && p.alloc_temp < p.result_count) p.alloc_temp = p.result_count;
     if (e) {
         p.code.clear();

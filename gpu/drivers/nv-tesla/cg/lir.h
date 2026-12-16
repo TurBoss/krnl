@@ -148,7 +148,7 @@ const char* fuse_conditions(Lir& L);
 // peep.cc: VP results computed right before their o[] store are written to o[] by the computing instruction
 const char* fuse_outputs(Lir& L);
 // ra.cc: scalar moves between vregs with disjoint live ranges vanish (one vreg for both)
-const char* coalesce(Lir& L);
+const char* coalesce(Lir& L, bool into_fixed);
 // ra.cc: liveness based linear scan allocation with spilling; returns per vreg registers in phys
 const char* allocate(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys, uint32_t& gprs, uint32_t& spills);
 // emit.cc: final instruction words and the relocation list
