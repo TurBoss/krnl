@@ -60,6 +60,8 @@ extern "C" int main(void) {
     mem_ok = mem_ok && sscanf("-1234.625 4.9406564584124654e-324", "%Lf %Lf", &ld, &tiny) == 2 && static_cast<double>(ld) == -1234.625 &&
              static_cast<double>(tiny) == 4.9406564584124654e-324 && snprintf(ldbuf, sizeof(ldbuf), "%.3Lf", ld) == 9 &&
              strcmp(ldbuf, "-1234.625") == 0;
+    const char* unknown = "a % 16, %-3y%d"; // printed as it is
+    mem_ok = mem_ok && snprintf(ldbuf, sizeof(ldbuf), unknown, 7) == 13 && strcmp(ldbuf, "a % 16, %-3y7") == 0;
 
     // 3. Standard open + read + close on /dev/urandom.
     bool rng_ok = false;
