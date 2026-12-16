@@ -202,6 +202,7 @@ struct PipeClient {
     uint32_t cs_id = 0;
     bool sw_dispatch = false; // resolved dispatch runs in software
     SbufBind sbuf[pipe::kMaxStorageBufs];
+    SbufBind gfx_sbuf[pipe::kStages][pipe::kMaxGfxStorageBufs]; // graphics stages, never the compute slots
     ImgBind img[pipe::kMaxImages];
     Vec<QueryObj*> queries;
     QueryObj* active_q[abi::kPipeQueryTypes] = {}; // active query per abi::PipeQueryType
@@ -471,6 +472,17 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
         tb.tex.max_level = b.max < v.tex.levels - 1 ? b.max : v.tex.levels - 1;
     }
+    if (s == pipe::kStageCs) return 0;
+    for (pipe::Mem& m : st.gfx_sbuf[s]) m = {};
+    if (mod)
+        for (const shader::StorageBuf& sb : mod->sbufs) {
+            if (sb.binding >= pipe::kMaxGfxStorageBufs) return abi::kErrInval;
+            const SbufBind& b = pc.gfx_sbuf[s][sb.binding];
+            BoView v;
+            if (b.handle == kPipeNone) continue; // reads return 0
+            if (!b.size || !bo_view(dev, b.handle, pid, v) || !bo_mem(dev, v, b.offset, b.size, st.gfx_sbuf[s][sb.binding]))
+                return abi::kErrInval;
+        }
     return 0;
 }
 
@@ -573,6 +585,14 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         }
         shader_free(dev, obj);
         return abi::kErrInval;
+    }
+    if (obj.ir->stage != shader::Stage::kCompute && !obj.ir->sbufs.empty()) {
+        // graphics storage buffers: read only, below the slots of the caps
+        abi::PipeCaps caps;
+        pipe_caps(dev, caps);
+        for (const shader::StorageBuf& sb : obj.ir->sbufs)
+            if (sb.writes || sb.binding >= caps.max_gfx_storage_bufs || sb.binding >= pipe::kMaxGfxStorageBufs)
+                return shader_free(dev, obj), abi::kErrNotImpl;
     }
     if (hw_mode(dev)) {
         reason_clear(dev);
@@ -1507,7 +1527,15 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetStorageBuffer: {
         const uint32_t stage = arg(1), slot = arg(2);
         if (!need(6) || stage >= pipe::kStages || slot >= pipe::kMaxStorageBufs) return abi::kErrInval;
-        if (stage != 2) return abi::kErrNotImpl; // stores of graphics stages
+        if (stage != pipe::kStageCs) { // read-only ranges of graphics stages
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if (!caps.max_gfx_storage_bufs) return abi::kErrNotImpl;
+            if (slot >= caps.max_gfx_storage_bufs || slot >= pipe::kMaxGfxStorageBufs) return abi::kErrInval;
+            pc.gfx_sbuf[stage][slot] = {arg(3), arg(4), arg(5)};
+            st.dirty |= pipe::kDirtyCbufs;
+            return 0;
+        }
         pc.sbuf[slot] = {arg(3), arg(4), arg(5)};
         st.dirty |= pipe::kDirtyCompute;
         return 0;

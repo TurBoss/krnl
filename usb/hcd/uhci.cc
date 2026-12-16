@@ -96,13 +96,15 @@ inline void uhci_wait_frames(uint16_t io, uint32_t count) {
 
 bool uhci_port_connected(UsbHcd* hcd, uint8_t port) {
     const auto* d = reinterpret_cast<const UhciDev*>(hcd);
-    return port < hcd->num_ports && (inw(static_cast<uint16_t>(d->io_base + kUhciPortSc1 + port * 2u)) & 1u) != 0u;
+    if (port >= hcd->num_ports) return false;
+    const uint16_t st = inw(static_cast<uint16_t>(d->io_base + kUhciPortSc1 + port * 2u));
+    return st != 0xFFFFu && (st & 1u) != 0u; // all ones: the controller is gone
 }
 
 bool uhci_port_changed(UsbHcd* hcd, uint8_t port) {
     const uint16_t psc = static_cast<uint16_t>(reinterpret_cast<const UhciDev*>(hcd)->io_base + kUhciPortSc1 + port * 2u);
     const uint16_t st = inw(psc);
-    if (!(st & 2u)) return false;
+    if (st == 0xFFFFu || !(st & 2u)) return false;
     outw(psc, static_cast<uint16_t>((st & ~0x000Au) | 2u)); // bits 1 and 3 are cleared by writing 1
     return true;
 }

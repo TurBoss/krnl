@@ -181,13 +181,36 @@ static bool kernel_alloc(Device& d, HwShader& s) {
     return true;
 }
 
+// TG4 as four samples, each on a free unit the driver binds the same texture to
+bool lower_gather(const Device& d, const gpu::shader::Module& ir, HwShader& s, eu::CgOptions& o, gpu::shader::Module& out, const char*& err) {
+    namespace S = gpu::shader;
+    const uint32_t count = hw_caps(d).max_units;
+    uint32_t used = 0, gather = 0;
+    for (const S::Sampler& t : ir.samplers) used |= t.unit < count ? 1u << t.unit : 0;
+    for (const S::Inst& i : ir.code)
+        if (i.op == S::Op::kTg4 && i.unit < count) gather |= 1u << i.unit;
+    uint8_t unit[eu::kMaxTexUnits] = {};
+    for (uint32_t u = 0; u < count; ++u) {
+        if (!(gather >> u & 1)) continue;
+        const uint32_t f = ~used ? static_cast<uint32_t>(__builtin_ctz(~used)) : count;
+        if (f >= count) return err = "texture gather needs a free unit", false;
+        used |= 1u << f, s.gather_mask |= 1u << f;
+        unit[u] = static_cast<uint8_t>(f), s.gather_src[f] = static_cast<uint8_t>(u);
+        o.tex_swizzle[f] = o.tex_swizzle[u];
+    }
+    return S::lower_gather_lodq(ir, unit, S::kKeepLodq, out) || (err = "out of memory", false);
+}
+
 HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& options) {
     auto* s = gpu::make<HwShader>();
     if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
     eu::CgOptions o = options;
     o.gen = eu::gen_for(verx10(d));
-    bool ok = eu::compile(ir, o, s->prog, &err);
+    bool lower = false;
+    for (const gpu::shader::Inst& i : ir.code) lower |= i.op == gpu::shader::Op::kTg4 && !hw_caps(d).gather;
+    gpu::shader::Module low;
+    bool ok = (!lower || lower_gather(d, ir, *s, o, low, err)) && eu::compile(lower ? low : ir, o, s->prog, &err);
     if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * hw_caps(d).max_vs_rows)
         ok = false, err = "VUE larger than the URB entry";
     if (ok && s->prog.gs_entry_rows > (hw_caps(d).gs_streams ? hw_caps(d).max_vs_rows : kMaxGsRows)) ok = false, err = "geometry shader output larger than a URB entry";

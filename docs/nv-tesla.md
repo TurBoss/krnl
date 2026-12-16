@@ -141,6 +141,13 @@ software. The device reports `hw_depth24`, so libGL allocates Z24S8 depth buffer
 The programmable `gpu::pipe` tier (`pipe.cc`, `docs/nv-tesla-3d.md` §12) runs GLSL and Vulkan draws on the
 3D class with programs from `cg/`; state outside its tier runs in software per draw.
 
+Known Vulkan non-conformance (hardware limit, reported truthfully): VP_RESULT_MAP entries name VP results
+0x00-0x3f only, since 0x40 and 0x41 are the constants 0 and 1 (`gp_input_map`, Mesa nv50_vp_gp_mapping). A
+vertex shader therefore passes 64 result components including gl_Position, 60 user components on to the
+GP or FP. `maxVertexOutputComponents`, `maxFragmentInputComponents` and `maxGeometryInputComponents` are
+60, below Vulkan's minimum of 64; Mesa nv50 reports the same 15 vec4 inputs. GP results reach 0x7f, so
+`maxGeometryOutputComponents` is 64. Programs past 60 are refused, never truncated.
+
 Not implemented: M2MF (object bound, unused), interrupts (everything is polled), channel recovery after an error (the channel is
 abandoned).
 

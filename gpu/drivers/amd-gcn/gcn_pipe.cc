@@ -126,8 +126,11 @@ bool scratch_ring(GcnDev* d, uint32_t lane_bytes) {
 }
 
 // gpu-srv is out of video memory: the scratch ring goes first, then evicted shaders give theirs back
+bool query_pages_release(GcnDev* d);
+
 bool gcn_vram_reclaim(FbDev* self) {
     GcnDev* d = gcn_dev(self);
+    if (query_pages_release(d)) return true;
     if (d->scratch_waves) {
         if (d->ring_ready) gcn_wait_idle(self);
         if (d->base.vram_give) d->base.vram_give(self, d->scratch_off, uint64_t{d->scratch_waves} * d->scratch_wave_bytes);
@@ -491,6 +494,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
+    c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
     c.max_tex3d_size = 2048u;
     c.max_layers = 2048u; // GFX6-8 (Mesa max_texture_array_layers)
     c.max_fs_units = kPipeMaxUnits;
@@ -540,7 +544,7 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
         for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
             if (sh->mrt_mask >> i & 1u) sh->col_fmt |= (opts.exp_f32 ? kGcnSpi32Abgr : kGcnSpiFp16Abgr) << (i * 4u);
     }
-    if (opts.col_fmt == kGcnColFmtAuto && sh->mrt_mask &&
+    if (opts.col_fmt == kGcnColFmtAuto && ir.stage == S::Stage::kFragment &&
         (!(sh->variants = gpu::make<GcnPsVariants>()) || !S::serialize(ir, sh->variants->wire))) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
         return no(d, "out of memory"), nullptr;
@@ -554,26 +558,48 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
 
 // The fragment shader compiled for the export formats of the bound targets and the broadcast of colour 0 to
 // them (radeonsi's spi_shader_col_format key): fs itself or a variant compiled on first use
-GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st) {
+bool tri_prim(abi::PipePrim p);
+
+GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, abi::PipePrim prim) {
     uint32_t key = 0u;
     for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i) {
         const P::Surface& s = st.color[i];
         if (s.valid()) key |= map_cb_fmt(s.fmt).col_fmt << (i * 4u);
     }
-    if (!fs->mrt_mask) return fs; // no colour exports to adjust
     const uint8_t rt = fs->color0_all && st.ncolor > 1u ? static_cast<uint8_t>(st.ncolor) : 1u;
     // only the targets the shader writes have exports (SPI_SHADER_COL_FORMAT ZERO for the others)
     const uint32_t written = rt > 1u ? (1u << rt) - 1u : fs->mrt_mask;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
         if (!(written >> i & 1u)) key &= ~(0xFu << (i * 4u));
-    if (fs->col_fmt == key && fs->rt_count == rt) return fs;
+    if (!fs->mrt_mask) key = fs->col_fmt; // no colour exports to adjust
+    // raster state in the code: two-sided colour inputs, the colour clamp of float and normalized targets
+    // but UNORM ones, which the CB clamps
+    bool colors = false;
+    for (uint32_t k = 0u; k < fs->num_params; ++k) colors |= fs->varyings[k].sem == S::Sem::kColor;
+    uint8_t raster = (st.rs.flags & abi::kPipeRsTwoSide) && colors ? kGcnFsTwoSide : 0u;
+    if ((st.rs.flags & abi::kPipeRsPolyStipple) && tri_prim(prim)) {
+        if (st.rs.poly_front == abi::PipePolyMode::kFill) raster |= kGcnFsStippleFront;
+        if (st.rs.poly_back == abi::PipePolyMode::kFill) raster |= kGcnFsStippleBack;
+    }
+    uint8_t clamp = 0u;
+    if (st.rs.flags & abi::kPipeRsClampFragColor)
+        for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i) {
+            const P::Surface& s = st.color[i];
+            if (s.valid() && (written >> i & 1u) && !P::fmt_is_integer(s.fmt) && P::fmt_info(s.fmt).kind != P::kUnorm)
+                clamp |= static_cast<uint8_t>(1u << i);
+        }
+    auto same = [&](const GcnPipeShader* v) {
+        return v->col_fmt == key && v->rt_count == (fs->mrt_mask ? rt : fs->rt_count) && v->raster == raster &&
+               v->clamp_mask == clamp;
+    };
+    if (same(fs)) return fs;
     if (!fs->variants) return no(d, "fragment shader variant"), nullptr;
     for (GcnPipeShader* v : fs->variants->list)
-        if (v->col_fmt == key && v->rt_count == rt) return v;
+        if (same(v)) return v;
     S::Module m;
     if (!S::deserialize(fs->variants->wire.data(), fs->variants->wire.size(), m)) return no(d, "fragment shader variant"), nullptr;
     GcnCgOpts o;
-    o.col_fmt = key, o.rt_count = rt;
+    o.col_fmt = key, o.rt_count = fs->mrt_mask ? rt : fs->rt_count, o.raster = raster, o.clamp_mask = clamp;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (v && !fs->variants->list.push(v)) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
@@ -635,9 +661,6 @@ bool line_raster(const P::State& st, abi::PipePrim p) {
 bool point_raster(const P::State& st, abi::PipePrim p) {
     return p == abi::PipePrim::kPoints ||
            (tri_prim(p) && (st.rs.poly_front == abi::PipePolyMode::kPoint || st.rs.poly_back == abi::PipePolyMode::kPoint));
-}
-bool fill_raster(const P::State& st, abi::PipePrim p) {
-    return tri_prim(p) && (st.rs.poly_front == abi::PipePolyMode::kFill || st.rs.poly_back == abi::PipePolyMode::kFill);
 }
 
 uint32_t map_poly_mode(abi::PipePolyMode m) {
@@ -783,17 +806,9 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
 // Raster state the draw would not follow
 const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeShader* fs) {
     const uint32_t f = st.rs.flags;
-    bool colors = false;
-    for (uint32_t k = 0u; k < fs->num_params; ++k) colors |= fs->varyings[k].sem == S::Sem::kColor;
-    if ((f & abi::kPipeRsTwoSide) && colors) return "two-sided colours";
-    if ((f & abi::kPipeRsPolyStipple) && fill_raster(st, p)) return "polygon stipple";
+    (void)fs;
     if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p)) return "smooth points";
     if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p)) return "smooth lines";
-    if (f & abi::kPipeRsClampFragColor)
-        for (uint32_t i = 0u; i < st.ncolor; ++i) {
-            const P::FmtInfo& fi = P::fmt_info(st.color[i].fmt);
-            if (st.color[i].valid() && fi.kind != P::kUnorm) return "fragment colour clamp";
-        }
     return nullptr;
 }
 
@@ -814,7 +829,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if (cs.valid() && (!map_cb_fmt(cs.fmt).valid || map_cb_fmt(cs.fmt).internal))
             return no(d, "colour target format", pipe_ev(cs.fmt));
     }
-    const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st);
+    const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     if (const char* why = raster_refusal(st, dr.prim, fs)) return no(d, why);
     // SPI_TMPRING_SIZE WAVESIZE: 13 bits of 1 KiB per wave
@@ -842,7 +857,6 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if (!map_vtx_fmt(st.attrib[i].fmt).valid) return no(d, "vertex attribute format", pipe_ev(st.attrib[i].fmt));
         const uint32_t slot = st.attrib[i].slot;
         if (slot >= P::kMaxVertexBuffers) return no(d, "vertex buffer slot", slot);
-        if (st.vb[slot].divisor != 0u) return no(d, "instanced vertex attributes");
     }
 
     return tex_stage_ok(d, st, 0u, vs) && tex_stage_ok(d, st, 1u, fs);
@@ -877,14 +891,35 @@ uint64_t build_cbuf_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t 
     return ctab_mc;
 }
 
+// Rows of the draw's target: the first colour target, else the depth target
+uint32_t target_rows(const P::State& st) {
+    for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i)
+        if (st.color[i].valid()) return st.color[i].height;
+    return st.zs.valid() ? st.zs.height : 0u;
+}
+
 // Texture T# + sampler S# table of a stage (8 x 12 dwords)
 // The scratch V# follows the units (swizzled, 4-byte elements, INDEX_STRIDE 64, ADD_TID as radeonsi/ACO;
 // DATA_FORMAT is part of the stride with ADD_TID on GFX8 and stays 0)
-uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch) {
-    if (mask == 0u && !scratch) return 0u;
+// The FS stipple V# and rows follow: row r for target rows y % 32 == r, bit i for x % 32 == i
+uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch, bool stipple = false) {
+    if (mask == 0u && !scratch && !stipple) return 0u;
     volatile uint32_t* ttab = nullptr;
-    const uint64_t ttab_mc = gcn_alloc_vb(d, (kPipeMaxUnits * 12u + 4u) * 4u, &ttab);
-    for (uint32_t i = 0u; i < kPipeMaxUnits * 12u + 4u; ++i) ttab[i] = 0u;
+    const uint64_t ttab_mc = gcn_alloc_vb(d, kGcnTexTableDw * 4u, &ttab);
+    for (uint32_t i = 0u; i < kGcnTexTableDw; ++i) ttab[i] = 0u;
+    if (stipple) { // ABI rows count from the bottom with kPipeRsFragCoordLowerLeft, bit 31 first
+        const bool ll = st.rs.flags & abi::kPipeRsFragCoordLowerLeft;
+        const uint32_t h = target_rows(st);
+        for (uint32_t r = 0u; r < 32u; ++r) {
+            const uint32_t w = st.rs.poly_stipple[(ll ? h - 1u - r : r) & 31u];
+            uint32_t rev = 0u;
+            for (uint32_t b = 0u; b < 32u; ++b) rev |= (w >> (31u - b) & 1u) << b;
+            ttab[kGcnStippleRowsDw + r] = abi::cpu_to_le32(rev);
+        }
+        const uint8_t swz[4] = {4u, 0u, 0u, 0u};
+        write_vsharp(ttab + kGcnStippleDescDw, ttab_mc + kGcnStippleRowsDw * 4u, 0u, 32u * 4u, kGcnBufFmt32,
+                     kGcnBufNumUint, swz);
+    }
     if (scratch) {
         const uint64_t va = d->vram_mc_base + d->scratch_off;
         volatile uint32_t* v = ttab + kPipeMaxUnits * 12u;
@@ -1002,23 +1037,31 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         const uint32_t cl_x = map_wrap(tb.samp.wrap[0]);
         const uint32_t cl_y = map_wrap(tb.samp.wrap[1]);
         const uint32_t cl_z = map_wrap(tb.samp.wrap[2]);
-        const uint32_t mag_f = (tb.samp.mag == abi::PipeFilter::kLinear) ? 1u : 0u;
-        const uint32_t min_f = (tb.samp.min == abi::PipeFilter::kLinear) ? 1u : 0u;
+        // anisotropy as radeonsi: ratio log2 (1x..16x), ANISO_POINT / ANISO_BILINEAR filters, PERF_MIP ratio + 6
+        const uint32_t an = tb.samp.max_aniso;
+        const uint32_t ratio = an < 2u ? 0u : an < 4u ? 1u : an < 8u ? 2u : an < 16u ? 3u : 4u;
+        const uint32_t aniso_f = an > 1u ? 2u : 0u;
+        const uint32_t mag_f = ((tb.samp.mag == abi::PipeFilter::kLinear) ? 1u : 0u) | aniso_f;
+        const uint32_t min_f = ((tb.samp.min == abi::PipeFilter::kLinear) ? 1u : 0u) | aniso_f;
         const uint32_t cmp_f = (tb.samp.compare != abi::kPipeNone)
                                    ? map_cmp(static_cast<abi::PipeCompare>(tb.samp.compare)) : 0u;
         sm[0] = abi::cpu_to_le32(cl_x | (cl_y << 3) | (cl_z << 6) | (cmp_f << 12) | // DEPTH_COMPARE_FUNC
                                  (tb.samp.unnormalized ? (1u << 15) : 0u) |        // FORCE_UNNORMALIZED
-                                 (tb.samp.cube_faces ? (1u << 28) : 0u));          // DISABLE_CUBE_WRAP
+                                 (tb.samp.cube_faces ? (1u << 28) : 0u) |          // DISABLE_CUBE_WRAP
+                                 ratio << 9 | (ratio >> 1) << 16 | ratio << 21);   // MAX_ANISO_RATIO, THRESHOLD, BIAS
         // LOD clamp (u4.8) and MIP_FILTER (NONE / POINT / LINEAR) for mip chains; others sample level 0
         auto lod8 = [](float v) { return v > 0.0f ? (v < 15.0f ? static_cast<uint32_t>(v * 256.0f) : 15u << 8) : 0u; };
         const uint32_t mip_f = !last_lvl || tb.samp.mip == abi::PipeMipFilter::kNone ? 0u
                                : tb.samp.mip == abi::PipeMipFilter::kNearest       ? 1u : 2u;
-        sm[1] = abi::cpu_to_le32(last_lvl ? lod8(tb.samp.min_lod) | (lod8(tb.samp.max_lod) << 12) : 0u);
+        sm[1] = abi::cpu_to_le32((last_lvl ? lod8(tb.samp.min_lod) | (lod8(tb.samp.max_lod) << 12) : 0u) |
+                                 (ratio ? (ratio + 6u) << 24 : 0u)); // PERF_MIP
         // LOD_BIAS s5.8 within [-16, 16] (as radeonsi on GFX6-8)
         const float lb = tb.samp.lod_bias;
         const float bias = !(lb > -16.0f) ? (lb == lb ? -16.0f : 0.0f) : lb > 16.0f ? 16.0f : lb;
         const uint32_t bias8 = static_cast<uint32_t>(static_cast<int32_t>(bias * 256.0f)) & 0x3FFFu;
-        sm[2] = abi::cpu_to_le32(bias8 | (mag_f << 20) | (min_f << 22) | (mip_f << 26));
+        // GFX8 ANISO_OVERRIDE: single-level textures filter without anisotropy (radeonsi's default)
+        sm[2] = abi::cpu_to_le32(bias8 | (mag_f << 20) | (min_f << 22) | (mip_f << 26) |
+                                 (d->gen == GcnGen::kVi ? 1u << 31 : 0u));
         sm[3] = 0u;
     }
     return ttab_mc;
@@ -1034,7 +1077,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
     GcnPipeShader* vs = gcn_sh(st.vs);
     const ColorViews views(st);
-    GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st);
+    GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     ++d->draw_serial;
     if (vs->uses_scratch || fs->uses_scratch) {
@@ -1072,8 +1115,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
     // 1. Build VS Vertex Buffer V# descriptor table (16 x 4 dwords)
     volatile uint32_t* vtab = nullptr;
-    const uint64_t vtab_mc = gcn_alloc_vb(d, 16u * 4u * 4u, &vtab);
-    for (uint32_t i = 0u; i < 64u; ++i) vtab[i] = 0u;
+    const uint64_t vtab_mc = gcn_alloc_vb(d, kGcnVtxTabBytes, &vtab);
+    for (uint32_t i = 0u; i < kGcnVtxTabBytes / 4u; ++i) vtab[i] = 0u;
 
     bool loc_bound[16]{};
     for (uint32_t i = 0u; i < st.nattrib; ++i) {
@@ -1091,6 +1134,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         const uint32_t num_rec = static_cast<uint32_t>(avail > 0xFFFFFFFFu ? 0xFFFFFFFFu : avail);
         write_vsharp(vtab + a.location * 4u, mc, vb.stride, num_rec, vf.data_fmt, vf.num_fmt, vf.swz);
+        if (vb.divisor) {
+            uint32_t dv[4];
+            gcn_vtx_divisor(vb.divisor, dv);
+            for (uint32_t k = 0u; k < 4u; ++k) vtab[(kGcnVtxDivOff / 4u) + a.location * 4u + k] = abi::cpu_to_le32(dv[k]);
+        }
         loc_bound[a.location] = true;
     }
     for (uint32_t loc = 0u; loc < 16u; ++loc) {
@@ -1106,7 +1154,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const uint64_t vs_cb_mc = build_cbuf_table(d, st, 0u, vs->cbuf_mask);
     const uint64_t fs_cb_mc = build_cbuf_table(d, st, 1u, fs->cbuf_mask);
     const uint64_t vs_tex_mc = build_tex_table(d, st, 0u, vs->tex_mask, vs->uses_scratch);
-    const uint64_t fs_tex_mc = build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch);
+    const uint64_t fs_tex_mc = build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch, fs->raster & kGcnFsStipple);
 
     if (!gcn_ring_wait_space(d, 384u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
@@ -1249,6 +1297,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxDbShaderControl,
                         z_order | (fs->writes_depth ? (1u << 0) : 0u) | (fs->uses_kill ? (1u << 6) : 0u));
     pm4_set_context_reg(emit, kCtxSpiShaderZFormat, fs->writes_depth ? 1u : 0u);
+    // DB_COUNT_CONTROL: exact sample counts (PERFECT_ZPASS_COUNTS) only for draws of an open samples query
+    uint32_t count_ctl = d->gen == GcnGen::kSi ? 1u : 0u; // ZPASS_INCREMENT_DISABLE; ZPASS_ENABLE = 0 from CIK
+    if (st.count_samples)
+        count_ctl = d->gen == GcnGen::kSi ? 2u : 2u | 1u << 8 | 1u << 24 | 1u << 28; // + ZPASS, SLICE_EVEN / ODD
+    pm4_set_context_reg(emit, kCtxDbCountControl, count_ctl);
 
     // 6. Viewport, Clip Space, Scissor, Rasterizer/Culling
     const bool half_z = (st.rs.flags & abi::kPipeRsClipHalfZ) != 0u;
@@ -1368,11 +1421,16 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const auto& fi = fs->varyings[k];
         uint32_t cntl = (3u << 8) | (1u << 5); // default (0,0,0,1) if unmatched
         // unqualified colour inputs follow the flat shading state
-        const bool flat = fi.interp == S::Interp::kFlat || (fi.sem == S::Sem::kColor && (st.rs.flags & abi::kPipeRsFlatShade));
-        for (uint32_t m = 0u; m < vs->num_params; ++m) {
-            if (vs->varyings[m].sem == fi.sem && vs->varyings[m].index == fi.index) {
-                cntl = (m & 0x1Fu) | (flat ? (1u << 10) : 0u);
-                break;
+        const bool col = fi.sem == S::Sem::kColor || fi.sem == S::Sem::kBackColor;
+        const bool flat = fi.interp == S::Interp::kFlat || (col && (st.rs.flags & abi::kPipeRsFlatShade));
+        // back colours the VS does not write take the front ones
+        for (uint32_t pass = 0u; pass < 2u && (cntl & (1u << 5)); ++pass) {
+            const S::Sem want = pass && fi.sem == S::Sem::kBackColor ? S::Sem::kColor : fi.sem;
+            for (uint32_t m = 0u; m < vs->num_params; ++m) {
+                if (vs->varyings[m].sem == want && vs->varyings[m].index == fi.index) {
+                    cntl = (m & 0x1Fu) | (flat ? (1u << 10) : 0u);
+                    break;
+                }
             }
         }
         if (fi.sem == S::Sem::kPointCoord) cntl = 1u << 17; // PT_SPRITE_TEX
@@ -1417,13 +1475,15 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                                    // SCRATCH_EN: wave offset in s7
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoPs, ps_pgm, 4u);
+    // s4, s5: FragCoord.y offset and scale
+    const P::CoordRows fc = P::coord_rows(st.rs.flags, st.rs.coord_row, fb_h);
     const uint32_t ps_ud[6] = {
         static_cast<uint32_t>(fs_tex_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(fs_tex_mc >> 32),
         static_cast<uint32_t>(fs_cb_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(fs_cb_mc >> 32),
-        0u,
-        0u,
+        f32_bits(fc.offset),
+        f32_bits(fc.scale),
     };
     pm4_set_sh_reg_seq(emit, kShSpiUserDataPs0, ps_ud, 6u);
 
@@ -2533,6 +2593,159 @@ void gcn_pipe_flush_rt(GcnDev* d) {
     d->tc_dirty = true;
 }
 
+namespace {
+
+// ---- Occlusion and fence queries (radeonsi si_query.c) ----
+// A samples interval takes a slot: ZPASS_DONE writes each RB's 64-bit count with bit 63 set at rb * 16 when it
+// begins and 8 bytes further when it ends. RBs that do not exist leave the zeroed pairs without that bit and
+// add nothing. An EOP fence after the end writes the sequence at kQueryFence. Fence queries have only that.
+constexpr uint32_t kQueryRbs = 16u; // RB slots of GFX6-8: up to 4 shader engines of 4 RBs
+constexpr uint32_t kQueryFence = kQueryRbs * 16u;
+constexpr uint32_t kQuerySlot = 512u;
+constexpr uint32_t kQueryPage = 4096u;
+
+struct GcnQuery {
+    gpu::Vec<GcnQSlot> pend; // ended intervals whose writes are outstanding
+    GcnQSlot open{};
+    bool active = false;
+    bool fence = false;
+    uint64_t total = 0;
+};
+GcnQuery* gq(P::Query* q) { return reinterpret_cast<GcnQuery*>(q); }
+
+volatile uint32_t* qmem(GcnDev* d, uint64_t off) { return reinterpret_cast<volatile uint32_t*>(vram_cpu(d, off)); }
+bool slot_done(GcnDev* d, const GcnQSlot& s) { return abi::le32_to_cpu(qmem(d, s.off)[kQueryFence / 4u]) == s.seq; }
+
+bool slot_alloc(GcnDev* d, GcnQSlot& s) {
+    gcn_hdp_flush(d);
+    for (size_t i = 0; i < d->qorphans.size();) {
+        if (!slot_done(d, d->qorphans[i])) {
+            ++i;
+            continue;
+        }
+        if (!d->qfree.push(d->qorphans[i].off)) return false;
+        d->qorphans[i] = d->qorphans.back();
+        d->qorphans.pop();
+    }
+    if (d->qfree.empty()) {
+        uint64_t off = 0;
+        if (!d->base.vram_take || !d->base.vram_take(&d->base, kQueryPage, 256u, off)) return false;
+        if (!d->qfree.reserve(d->qfree.size() + kQueryPage / kQuerySlot) || !d->qpages.push(off))
+            return d->base.vram_give(&d->base, off, kQueryPage), false;
+        for (uint32_t k = 0; k < kQueryPage / kQuerySlot; ++k) (void)d->qfree.push(off + k * kQuerySlot);
+    }
+    s.off = d->qfree.back();
+    d->qfree.pop();
+    if (!++d->qseq) ++d->qseq;
+    s.seq = d->qseq;
+    volatile uint32_t* p = qmem(d, s.off);
+    for (uint32_t k = 0; k < kQueryFence / 4u; ++k) p[k] = 0u;
+    p[kQueryFence / 4u] = abi::cpu_to_le32(~s.seq);
+    gcn_hdp_flush(d);
+    return true;
+}
+
+// All pages go back once no query holds a slot
+bool query_pages_release(GcnDev* d) {
+    if (d->qpages.empty() || !d->qorphans.empty() || d->qfree.size() != d->qpages.size() * (kQueryPage / kQuerySlot))
+        return false;
+    for (uint64_t off : d->qpages) d->base.vram_give(&d->base, off, kQueryPage);
+    d->qpages.clear(), d->qfree.clear();
+    return true;
+}
+
+bool emit_zpass(GcnDev* d, uint64_t off) {
+    if (!gcn_ring_wait_space(d, 4u)) return false;
+    const uint64_t mc = d->vram_mc_base + off;
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
+    gcn_ring_emit(d, kEventZpassDone | 1u << 8);
+    gcn_ring_emit(d, static_cast<uint32_t>(mc));
+    gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
+    return true;
+}
+bool emit_fence(GcnDev* d, const GcnQSlot& s) {
+    if (!gcn_ring_wait_space(d, 6u)) return false;
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, d->vram_mc_base + s.off + kQueryFence, 1u, 0u, s.seq);
+    return true;
+}
+
+P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type) {
+    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kFence)
+        return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
+    GcnQuery* q = gpu::make<GcnQuery>();
+    if (q) q->fence = type == abi::PipeQueryType::kFence;
+    return reinterpret_cast<P::Query*>(q);
+}
+
+void query_destroy_hook(FbDev* self, P::Query* hq) {
+    GcnDev* d = gcn_dev(self);
+    GcnQuery* q = gq(hq);
+    if (!q) return;
+    // slots the GPU may still write are reused once their fence passes
+    if (q->active && d->ring_ready && emit_fence(d, q->open)) gcn_ring_commit(d), (void)q->pend.push(q->open);
+    for (const GcnQSlot& s : q->pend) (void)d->qorphans.push(s);
+    gpu::destroy(q);
+}
+
+bool query_begin_hook(FbDev* self, P::Query* hq) {
+    GcnDev* d = gcn_dev(self);
+    GcnQuery* q = gq(hq);
+    if (!d->ring_ready) return no(d, "no command ring");
+    if (q->active || !q->pend.reserve(q->pend.size() + 1u)) return no(d, "query open");
+    if (q->fence) return q->active = true;
+    if (!slot_alloc(d, q->open)) return no(d, "query memory");
+    if (!emit_zpass(d, q->open.off)) return (void)d->qfree.push(q->open.off), no(d, "no command ring");
+    gcn_ring_commit(d);
+    return q->active = true;
+}
+
+bool query_end_hook(FbDev* self, P::Query* hq) {
+    GcnDev* d = gcn_dev(self);
+    GcnQuery* q = gq(hq);
+    if (!q->active || !d->ring_ready) return false;
+    if (q->fence && !slot_alloc(d, q->open)) return no(d, "query memory");
+    if ((!q->fence && !emit_zpass(d, q->open.off + 8u)) || !emit_fence(d, q->open)) return no(d, "no command ring");
+    gcn_ring_commit(d);
+    q->active = false;
+    (void)q->pend.push(q->open); // reserved at begin
+    return true;
+}
+
+bool query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
+    GcnDev* d = gcn_dev(self);
+    GcnQuery* q = gq(hq);
+    auto collect = [&] {
+        gcn_hdp_flush(d);
+        for (size_t i = 0; i < q->pend.size();) {
+            const GcnQSlot s = q->pend[i];
+            if (!slot_done(d, s)) {
+                ++i;
+                continue;
+            }
+            volatile uint32_t* p = qmem(d, s.off);
+            for (uint32_t rb = 0; !q->fence && rb < kQueryRbs; ++rb) {
+                auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
+                const uint64_t b = u64(rb * 4u), e = u64(rb * 4u + 2u);
+                if ((b >> 63) && (e >> 63)) q->total += e - b;
+            }
+            (void)d->qfree.push(s.off);
+            q->pend[i] = q->pend.back();
+            q->pend.pop();
+        }
+        return q->pend.empty();
+    };
+    if (!collect()) {
+        if (!wait) return false;
+        gcn_wait_idle(&d->base);
+        if (!collect()) return no(d, "query results lost");
+    }
+    value = q->total;
+    return true;
+}
+
+} // namespace
+
 void gcn_pipe_attach(GcnDev* d) {
     if (!d || !d->ring_ready) return;
     FbDev& b = d->base;
@@ -2554,6 +2767,11 @@ void gcn_pipe_attach(GcnDev* d) {
     b.hw_read_rect        = hw_read_rect_hook;
     b.pipe_write          = pipe_write_hook;
     b.pipe_copy           = pipe_copy_hook;
+    b.pipe_query_create   = query_create_hook;
+    b.pipe_query_destroy  = query_destroy_hook;
+    b.pipe_query_begin    = query_begin_hook;
+    b.pipe_query_end      = query_end_hook;
+    b.pipe_query_result   = query_result_hook;
     // LINEAR_ALIGNED targets and LINEAR_GENERAL textures; each draw flushes HDP and syncs the texture cache
     b.pipe_2d_pitch = 256u, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
     b.pipe_tex_views = true; // view targets and layer ranges in the T#, FORCE_UNNORMALIZED samplers

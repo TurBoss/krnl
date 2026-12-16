@@ -428,6 +428,8 @@ bool Front::assign_compute() {
         int u = static_cast<int>(rank);
         if (opt_.resolver && opt_.resolver->sbuf) u = opt_.resolver->sbuf(opt_.resolver->ctx, d.set, d.binding, s.elem);
         if (u < 0 || u > 31) return fail("storage buffer binding out of range", static_cast<uint32_t>(u));
+        if (m_.stage != Stage::kCompute && u >= opt_.gfx_storage_buffers)
+            return fail("too many storage buffers in a graphics stage", static_cast<uint32_t>(u));
         sunit[idx[i]] = static_cast<uint8_t>(u);
         m_.sbuf(static_cast<uint8_t>(u), s.writes);
         if (refl_) {

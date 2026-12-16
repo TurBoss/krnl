@@ -16,10 +16,11 @@ const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .raw_images = true};
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {
-        .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10, .max_gather_comps = 1,
-        .max_units = 16,
-        .cube_arrays = false, .surface_swizzle = false, .copy_consts = false,
-        .any_restart = false, .zs_combined = true, .logic_int = false, .compute = false, .gs_streams = true,
+        .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10,
+        .max_units = 16, .max_tiled_bytes = 8, .samples = 1 | 4,
+        .cube_arrays = false, .surface_swizzle = false, .copy_consts = false, .system_copies = true,
+        .any_restart = false, .zs_combined = true, .logic_int = false, .gather = false, .ms_blocks = true,
+        .compute = false, .polygon_ids = false, .gs_streams = true,
     };
     return d.snb() ? kGen60 : kGen75;
 }
