@@ -312,7 +312,7 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
     sp.SFClipViewportPointer = b.state_of(sf_viewport<SF_CLIP_VIEWPORT>(s), 64);
     put_cmd(b, sp);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
-    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s), 64);
+    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s, true), 64);
     put_cmd(b, scp);
 }
 
@@ -528,7 +528,7 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
 
     T3DSTATE_SF f;
     f.ViewportTransformEnable = f.StatisticsEnable = true;
-    f.FrontWinding = front, f.CullMode = cull, f.ScissorRectangleEnable = s.scissor_en;
+    f.FrontWinding = front, f.CullMode = cull, f.ScissorRectangleEnable = true;
     f.FrontFaceFillMode = fill_mode(s.rs.poly_front), f.BackFaceFillMode = fill_mode(s.rs.poly_back);
     f.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
     f.GlobalDepthOffsetEnableWireframe = s.rs.flags & abi::kPipeRsOffsetLine;
