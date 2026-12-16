@@ -985,13 +985,14 @@ struct GcnPipeShader {
     bool     exp_f32 = false;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
 
-    // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching
+    // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching: PARAM0..31, SPI_PS_INPUT_CNTL_0..31
+    static constexpr uint32_t kMaxParams = 32u;
     struct VaryingInfo {
         gpu::shader::Sem    sem = gpu::shader::Sem::kGeneric;
         uint8_t             index = 0u;
         gpu::shader::Interp interp = gpu::shader::Interp::kSmooth;
     };
-    VaryingInfo varyings[16]{};
+    VaryingInfo varyings[kMaxParams]{};
 };
 
 // Implemented in gcn_cg.cc

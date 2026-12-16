@@ -2293,7 +2293,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             }
             if (in.sem == S::Sem::kGeneric || in.sem == S::Sem::kColor || in.sem == S::Sem::kTexCoord ||
                 in.sem == S::Sem::kFog) {
-                if (param >= 16u) return false;
+                if (param >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[param] = {in.sem, in.index, in.interp};
                 for (uint8_t c = 0; c < 4; ++c) {
                     MInst m;
@@ -2347,7 +2347,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 out_meta.clip_dist_mask |= static_cast<uint8_t>(0xFu << (o.index * 4u));
             } else if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
                        o.sem == S::Sem::kFog) {
-                if (params >= 16u) return false;
+                if (params >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[params] = {o.sem, o.index, o.interp};
                 const Opd v[4] = {outv(i, 0), outv(i, 1), outv(i, 2), outv(i, 3)};
                 g.exp(static_cast<uint8_t>(32u + params), v, 0xF, 0);

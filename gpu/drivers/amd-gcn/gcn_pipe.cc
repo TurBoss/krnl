@@ -369,7 +369,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_vs_units = kPipeMaxUnits;
     c.max_targets = kPipeMaxTargets;
     c.max_attribs = P::kMaxAttribs;
-    c.max_varyings = 16u;
+    c.max_varyings = GcnPipeShader::kMaxParams;
     c.max_cbuf_vec4s = 4096u; // 64 KiB buffers: offsets past the MUBUF immediate go through VGPR offsets
     c.max_vs_insts = 0u;
     c.max_fs_insts = 0u;
