@@ -94,6 +94,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_texture_swizzle", kGlsl},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_texture_rectangle", kGlsl},
+    {"GL_OES_read_format", kGlsl},
 };
 
 bool has(Need n) {
