@@ -2560,12 +2560,22 @@ bool env_change(abi::IoRing& ring, const char* name, size_t name_len, const char
              rc == 0 ? "[sh] smt_place OK\n" : rc == 3 ? "[sh] smt_place n/a\n" : "[sh] smt_place FAIL\n");
 }
 
+// Runs a test program without rights, then with those of the shell and the argument "super".
+int32_t spawn_plain_and_super(abi::IoRing& ring, const char* mod, uint32_t len, const char* args, size_t args_len) {
+    int32_t rc = 0;
+    for (uint32_t super = 0; super < 2; ++super) {
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, super ? abi::kCapSuper | abi::kCapSpawn : 0u, reinterpret_cast<uintptr_t>(mod), len,
+                                    super ? static_cast<uint32_t>(abi::kSpawnArgv) : 0u, 268);
+        if (super) sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = args_len;
+        const int32_t tid = usr::ring_call(ring, sp);
+        rc |= (tid >= 0) ? wait_retry(ring, tid) : -1;
+    }
+    return rc;
+}
+
 [[gnu::noinline]] void run_tasktest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
-    static constexpr char kMod[] = "tasktest";
-    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                           reinterpret_cast<uintptr_t>(kMod),
-                                                           sizeof(kMod) - 1, 0, 268));
-    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    static constexpr char kMod[] = "tasktest", kArgs[] = "tasktest\0super";
+    const int32_t rc = spawn_plain_and_super(ring, kMod, sizeof(kMod) - 1, kArgs, sizeof(kArgs));
     sh_print(ring, cons_fd, shm_id, shm_buf,
              rc == 0 ? "[sh] many_tasks OK\n" : "[sh] many_tasks FAIL\n");
 }
@@ -2593,16 +2603,7 @@ bool env_change(abi::IoRing& ring, const char* name, size_t name_len, const char
 // Without rights it debugs its own children, with those of the shell also services.
 [[gnu::noinline]] void run_debugtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "debugtest", kArgs[] = "debugtest\0super";
-    static constexpr bool kRounds[] = {false, true};
-    int32_t rc = 0;
-    for (const bool super : kRounds) {
-        const uint32_t caps = super ? abi::kCapSuper | abi::kCapSpawn : 0u;
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, caps, reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1,
-                                    super ? static_cast<uint32_t>(abi::kSpawnArgv) : 0u, 268);
-        if (super) sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sp.aux[1] = sizeof(kArgs);
-        const int32_t tid = usr::ring_call(ring, sp);
-        rc |= (tid >= 0) ? wait_retry(ring, tid) : -1;
-    }
+    const int32_t rc = spawn_plain_and_super(ring, kMod, sizeof(kMod) - 1, kArgs, sizeof(kArgs));
     sh_print(ring, cons_fd, shm_id, shm_buf, rc == 0 ? "[sh] debug OK\n" : "[sh] debug FAIL\n");
 }
 

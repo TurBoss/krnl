@@ -879,7 +879,7 @@ $(USER_DIR)/smttest.elf: user/smttest/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/smttest/main.cc -o $(USER_DIR)/smttest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smttest.o $(LIBC_LIB)
 
-$(USER_DIR)/tasktest.elf: user/tasktest/main.cc user/common/stop.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/tasktest.elf: user/tasktest/main.cc include/abi/pci.h user/common/pci_client.h user/common/stop.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/tasktest/main.cc -o $(USER_DIR)/tasktest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)

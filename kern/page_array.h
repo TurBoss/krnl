@@ -13,6 +13,7 @@ struct PageEntry {
     hal::PhysAddr pa;
     hal::VirtAddr va;
     uint8_t flags;
+    uint8_t dma; // 1 = the process knows its bus address
 };
 
 // Dynamically-growing array of PageEntry backed by contiguous PMM pages.
@@ -43,6 +44,15 @@ public:
             }
         }
         clear(pmm);
+    }
+
+    void free_all_but_dma(Pmm& pmm) {
+        size_t kept = 0;
+        for (size_t i = 0; i < count_; ++i) {
+            if (data_[i].pa != 0 && data_[i].dma) data_[kept++] = data_[i];
+            else if (data_[i].pa != 0) pmm.free_page(data_[i].pa);
+        }
+        count_ = kept;
     }
 
     bool reserve(Pmm& pmm, size_t needed) {
@@ -80,9 +90,9 @@ public:
         return true;
     }
 
-    bool push(Pmm& pmm, hal::PhysAddr pa, hal::VirtAddr va, uint8_t flags) {
+    bool push(Pmm& pmm, hal::PhysAddr pa, hal::VirtAddr va, uint8_t flags, uint8_t dma = 0) {
         if (count_ >= cap_ && !reserve(pmm, count_ + 1u)) return false;
-        data_[count_] = PageEntry{pa, va, flags};
+        data_[count_] = PageEntry{pa, va, flags, dma};
         ++count_;
         return true;
     }
