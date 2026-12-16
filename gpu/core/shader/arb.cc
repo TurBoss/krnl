@@ -72,7 +72,8 @@ struct Parser {
     size_t i = 0;
     Token tok;
     bool failed = false;
-    bool seen_statement = false, precision = false, uses_kill = false, writes_depth = false;
+    bool seen_statement = false, uses_kill = false, writes_depth = false;
+    uint8_t precision = 0; // 1 fastest, 2 nicest
     Vec<Sym> syms;
     Vec<AttribBind> attribs;
     Vec<OutCopy> copies;
@@ -247,18 +248,31 @@ struct Parser {
             }
         return nullptr;
     }
+    // Reserved words of the program type (ARB_vertex_program section 2.14.2, ARB_fragment_program 3.11.2);
+    // fragment instructions that saturate are reserved with _SAT as well
     bool reserved(uint32_t pos, uint32_t len) const {
-        static const char* const kWords[] = {
-            "ABS", "ADD", "ARL", "CMP", "COS", "DP3", "DP4", "DPH", "DST", "EX2", "EXP", "FLR", "FRC", "KIL", "LG2",
-            "LIT", "LOG", "LRP", "MAD", "MAX", "MIN", "MOV", "MUL", "POW", "RCP", "RSQ", "SCS", "SGE", "SIN", "SLT",
-            "SUB", "SWZ", "TEX", "TXB", "TXP", "XPD", "ADDRESS", "ALIAS", "ATTRIB", "END", "OPTION", "OUTPUT",
-            "PARAM", "TEMP", "fragment", "program", "result", "state", "vertex", "texture"};
-        for (const char* w : kWords) {
-            uint32_t k = 0;
-            while (k < len && w[k] == s[pos + k]) ++k;
-            if (k == len && w[k] == '\0') return true;
-        }
-        return false;
+        static const char* const kInst[] = {
+            "ABS", "ADD", "DP3", "DP4", "DPH", "DST", "EX2", "FLR", "FRC", "LG2", "LIT", "MAD", "MAX", "MIN", "MOV",
+            "MUL", "POW", "RCP", "RSQ", "SGE", "SLT", "SUB", "SWZ", "XPD"};
+        static const char* const kVp[] = {"ARL", "EXP", "LOG", "ADDRESS", "vertex"};
+        static const char* const kFpInst[] = {"CMP", "COS", "LRP", "SCS", "SIN", "TEX", "TXB", "TXP"};
+        static const char* const kFp[] = {"KIL", "fragment", "texture"};
+        static const char* const kWords[] = {"ALIAS", "ATTRIB", "END", "OPTION", "OUTPUT", "PARAM", "TEMP",
+                                             "program", "result", "state"};
+        auto in = [&](const char* const* ws, size_t count, uint32_t n) {
+            for (size_t i = 0; i < count; ++i) {
+                uint32_t k = 0;
+                while (k < n && ws[i][k] == s[pos + k]) ++k;
+                if (k == n && ws[i][k] == '\0') return true;
+            }
+            return false;
+        };
+        constexpr size_t kI = sizeof(kInst) / sizeof(*kInst), kW = sizeof(kWords) / sizeof(*kWords);
+        if (in(kInst, kI, len) || in(kWords, kW, len)) return true;
+        if (vp()) return in(kVp, sizeof(kVp) / sizeof(*kVp), len);
+        if (in(kFpInst, sizeof(kFpInst) / sizeof(*kFpInst), len) || in(kFp, sizeof(kFp) / sizeof(*kFp), len)) return true;
+        const bool sat = len > 4 && __builtin_memcmp(s + pos + len - 4, "_SAT", 4) == 0;
+        return sat && (in(kInst, kI, len - 4) || in(kFpInst, sizeof(kFpInst) / sizeof(*kFpInst), len - 4));
     }
     bool declare(SymKind kind, uint32_t reg, Sym*& y) {
         if (tok.t != T::kIdent) return error("expected an identifier");
@@ -338,20 +352,18 @@ struct Parser {
         st.index = static_cast<uint16_t>(idx);
         uint32_t first = 0, last = 3;
         bool row = false;
+        // At most one of inverse, transpose and invtrans, then optionally the rows
         static const char* const kMod[] = {"inverse", "transpose", "invtrans", "row"};
-        for (int k; (k = member(kMod, 4)) >= 0;) {
-            if (k < 3) {
-                st.b = static_cast<uint8_t>(k + 1);
-            } else {
-                row = true;
-                const uint32_t at = tok.pos;
-                if (!expect('[') || !integer(first)) return false;
-                last = first;
-                if (accept('r') && !integer(last)) return false;
-                if (!expect(']')) return false;
-                if (first > 3 || last > 3 || last < first) return error(at, "invalid matrix row");
-                break;
-            }
+        int k = member(kMod, 4);
+        if (k >= 0 && k < 3) st.b = static_cast<uint8_t>(k + 1), k = member(kMod + 3, 1) >= 0 ? 3 : -1;
+        if (k == 3) {
+            row = true;
+            const uint32_t at = tok.pos;
+            if (!expect('[') || !integer(first)) return false;
+            last = first;
+            if (accept('r') && !integer(last)) return false;
+            if (!expect(']')) return false;
+            if (first > 3 || last > 3 || last < first) return error(at, "invalid matrix row");
         }
         if (!multi && (!row || first != last)) return error("a single matrix row is required");
         for (uint32_t r = first; r <= last; ++r) {
@@ -497,9 +509,10 @@ struct Parser {
         const uint32_t at = tok.pos;
         if (accept('[')) {
             array = true;
-            if (!punct(']') && !integer(size)) return false;
+            const bool sized = !punct(']');
+            if (sized && !integer(size)) return false;
             if (!expect(']')) return false;
-            if (punct('[') || (size == 0 && tok.t == T::kNum)) return error("invalid array size");
+            if (punct('[') || (sized && size == 0)) return error(at, "invalid array size");
         }
         if (!expect('=')) return false;
         if (array) {
@@ -716,6 +729,16 @@ struct Parser {
                 r.index += k;
             } else {
                 if (!vp()) return error("relative addressing requires a vertex program");
+                // Each element of a relatively addressed array must bind distinct state or program parameters
+                for (uint32_t i = 0; i < y->count; ++i) {
+                    const Param& pi = out.params[y->reg + i];
+                    if (pi.kind == ParamKind::kConst) continue;
+                    for (uint32_t j = i + 1; j < y->count; ++j) {
+                        const Param& pj = out.params[y->reg + j];
+                        if (pj.kind == pi.kind && pj.index == pi.index && (pi.kind != ParamKind::kState || pj.state == pi.state))
+                            return error("parameter multiply bound in a relatively addressed array");
+                    }
+                }
                 if (tok.t != T::kIdent) return error("expected an index");
                 Sym* a = find(tok.pos, tok.len);
                 if (!a || a->kind != SymKind::kAddress) return error("expected an address register");
@@ -1108,8 +1131,9 @@ struct Parser {
             if (!fog(Fog::kLinear)) return false;
         } else if (is("ARB_precision_hint_fastest") || is("ARB_precision_hint_nicest")) {
             if (vp()) return error("precision hints require a fragment program");
-            if (precision) return error("conflicting precision hints");
-            precision = true;
+            const uint8_t hint = is("ARB_precision_hint_nicest") ? 2 : 1;
+            if (precision && precision != hint) return error("conflicting precision hints");
+            precision = hint;
             next();
         } else if (accept_word("ARB_draw_buffers")) {
             if (vp()) return error(at, "ARB_draw_buffers requires a fragment program");
@@ -1252,6 +1276,7 @@ struct Parser {
     }
 
     bool finish() {
+        if (out.params.size() > lim.params) return error(0, "too many program parameters");
         if (vp() && out.position_invariant) position_invariant();
         for (const OutCopy& c : copies) {
             if (c.fog) apply_fog(c.temp);
@@ -1266,7 +1291,7 @@ struct Parser {
             m.early_depth = !uses_kill && !writes_depth;
         }
         out.use.params = static_cast<uint32_t>(out.params.size());
-        if (out.use.params > lim.params) return error(0, "too many program parameters");
+        if (out.use.params > lim.param_slots) return error(0, "too many program parameters");
         if (!out.params.empty()) m.cbuf(0, out.use.params);
         if (out.use.tex_indirections == 0 && out.use.tex) out.use.tex_indirections = 1;
         if (m.failed() || out.params.failed()) return error(0, "out of memory");

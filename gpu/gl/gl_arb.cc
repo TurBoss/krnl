@@ -73,7 +73,10 @@ bool glint::arb_init(const abi::PipeCaps& caps) {
         const uint32_t insts = lim(s ? caps.max_fs_insts : caps.max_vs_insts, 16384);
         l.instructions = l.alu = l.tex = l.tex_indirections = insts;
         l.temps = lim(caps.max_temps, 256);
-        l.params = lim(caps.max_cbuf_vec4s, 4096);
+        // Room for the transform, clip planes and fog parameters position invariance and fog options add
+        l.param_slots = lim(caps.max_cbuf_vec4s, 4096);
+        const uint32_t added = 9u + kMaxClipPlanes;
+        l.params = l.param_slots > 2u * added ? l.param_slots - added : l.param_slots / 2u;
         l.env = l.local = l.params;
         l.attribs = s ? 4u + kMaxTexCoords : lim(caps.max_attribs, gpu::pipe::kMaxAttribs);
         l.tex_coords = kMaxTexCoords;
