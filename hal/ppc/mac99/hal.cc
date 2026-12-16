@@ -10,6 +10,7 @@
 #include "../../common/ieee1275.h"
 
 extern "C" {
+extern uint8_t _kernel_end[];
 extern char _trap_stack_top[];
 
 void hal_vec_dsi();
@@ -609,8 +610,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
 
     // Below are the vectors and the kernel, above is the page table.
     g_mem_regions[0] = hal::MemRegion{
-        .base = 0x01800000ULL,
-        .size = reinterpret_cast<uint32_t>(g_htab) - 0x01800000u,
+        .base = reinterpret_cast<uintptr_t>(_kernel_end),
+        .size = reinterpret_cast<uintptr_t>(g_htab) - reinterpret_cast<uintptr_t>(_kernel_end),
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
