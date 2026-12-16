@@ -30,6 +30,8 @@ void gtt_flush(Device& d) {
     d.bcs.stale_tlb = true;
 }
 
+} // namespace
+
 // Dirty lines of pages the engines access uncached would overwrite their results later.
 void cache_flush([[maybe_unused]] const uint8_t* p, [[maybe_unused]] size_t n) {
 #if defined(__i386__) || defined(__x86_64__)
@@ -37,8 +39,6 @@ void cache_flush([[maybe_unused]] const uint8_t* p, [[maybe_unused]] size_t n) {
 #endif
     wmb();
 }
-
-} // namespace
 
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm) {
     d.gtt_size = static_cast<uint64_t>(gmch >> 8 & 3u) * (1u << 20) / 4u * kPage;
@@ -53,6 +53,12 @@ bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm) {
 bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture, uint64_t ram) {
     const uint32_t fb_end = fb_off + ((fb_bytes + kPage - 1) & ~(kPage - 1));
     uint64_t end = aperture < d.gtt_size ? aperture : d.gtt_size;
+    if (d.snb()) {
+        if (d.gtt_size / kPage * 4 > d.pte_base || end < uint64_t{fb_off} + fb_bytes)
+            return d.fail("pool: invalid Sandy Bridge GTT size");
+        for (uint32_t at = fb_off; at < fb_end; at += kPage)
+            if (!(get_pte(d, at) & 1)) return d.fail("pool: unmapped firmware page");
+    }
     if (fb_end >= end) return d.fail("pool: framebuffer outside the aperture");
     const uint32_t first = get_pte(d, fb_off), last = get_pte(d, fb_end - kPage);
     d.log("pool: framebuffer entries ", first, " to ", last);
@@ -92,7 +98,7 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
     return true;
 }
 
-bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes) {
+bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes, Cache cache) {
     const uint32_t n = (bytes + kPage - 1) / kPage;
     const uint64_t at = d.gtt_heap.alloc(uint64_t{n} * kPage, kPage);
     gpu::Vec<uint64_t> bus;
@@ -101,7 +107,8 @@ bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes) {
         if (at) d.gtt_heap.release(at, uint64_t{n} * kPage);
         return false;
     }
-    for (uint32_t i = 0; i < n; ++i) set_pte(d, static_cast<uint32_t>(at) + i * kPage, pte(d, bus[i], Cache::kLlc));
+    if (cache == Cache::kNone) cache_flush(cpu, n * kPage);
+    for (uint32_t i = 0; i < n; ++i) set_pte(d, static_cast<uint32_t>(at) + i * kPage, pte(d, bus[i], cache));
     gtt_flush(d);
     m = SysMem{cpu, static_cast<uint32_t>(at), n * kPage};
     return true;
