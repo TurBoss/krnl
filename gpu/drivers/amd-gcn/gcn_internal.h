@@ -247,6 +247,7 @@ constexpr uint32_t  kCtxSpiShaderColFormat      = 0x28714u;
 constexpr uint32_t  kCtxCbBlend0Control         = 0x28780u;
 constexpr uint32_t  kCtxDbDepthControl          = 0x28800u;
 constexpr uint32_t  kCtxCbColorControl          = 0x28808u;
+constexpr uint32_t  kCtxSxMrt0BlendOpt          = 0x28760u; // GFX8.1 RB+ (Stoney)
 constexpr uint32_t  kCtxPaClClipCntl            = 0x28810u;
 constexpr uint32_t  kCtxPaSuScModeCntl          = 0x28814u;
 constexpr uint32_t  kCtxPaClVteCntl             = 0x28818u;
@@ -520,6 +521,10 @@ constexpr uint32_t  kGcnBlendOneMinusDstCol     = 9u;
 constexpr uint32_t  kGcnBlendSrcAlphaSat        = 10u;
 constexpr uint32_t  kGcnBlendConstColor         = 13u;
 constexpr uint32_t  kGcnBlendOneMinusConstCol   = 14u;
+constexpr uint32_t  kGcnBlendSrc1Color          = 15u;
+constexpr uint32_t  kGcnBlendInvSrc1Color       = 16u;
+constexpr uint32_t  kGcnBlendSrc1Alpha          = 17u;
+constexpr uint32_t  kGcnBlendInvSrc1Alpha       = 18u;
 constexpr uint32_t  kGcnBlendConstAlpha         = 19u;
 constexpr uint32_t  kGcnBlendOneMinusConstA     = 20u;
 
@@ -1019,6 +1024,7 @@ struct GcnCgOpts {
     bool    sgpr_init_bug = false; // Tonga / Iceland: every wave allocates 96 SGPRs (Mesa SGPRInitBug)
     uint8_t raster = 0u;     // FS: kGcnFs* raster state the code implements
     uint8_t clamp_mask = 0u; // FS: colour targets whose outputs clamp to [0, 1] (float and normalized ones)
+    bool    dual_src = false; // FS: the second colour (Sem::kColor1) exports to MRT1 in target 1's format
 };
 constexpr uint8_t kGcnFsTwoSide = 1u << 0; // colour inputs take the back colours on back faces
 // polygon stipple on front / back faces: pixels whose bit is 0 in the stipple rows are not written
@@ -1080,6 +1086,7 @@ struct GcnPipeShader {
     uint32_t col_fmt = kGcnColFmtAuto;
     uint8_t  rt_count = 1u;
     uint8_t  raster = 0u, clamp_mask = 0u; // FS: GcnCgOpts::raster and clamp_mask compiled for
+    bool     dual_src = false, writes_color1 = false; // FS: GcnCgOpts::dual_src, a Sem::kColor1 output
     struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs

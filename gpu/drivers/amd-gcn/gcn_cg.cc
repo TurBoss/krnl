@@ -2932,7 +2932,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     out_meta.exp_f32 = opts.exp_f32;
     out_meta.rt_count = opts.rt_count;
     out_meta.col_fmt = opts.col_fmt;
-    out_meta.raster = opts.raster, out_meta.clamp_mask = opts.clamp_mask;
+    out_meta.raster = opts.raster, out_meta.clamp_mask = opts.clamp_mask, out_meta.dual_src = opts.dual_src;
 
     Cg g(gen, ir, out_meta, opts);
     const uint32_t n_in = static_cast<uint32_t>(ir.inputs.size()), n_out = static_cast<uint32_t>(ir.outputs.size());
@@ -3183,10 +3183,15 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.exp(12u, v, 0xF, kFDone); // POS0
     } else if (!g.cs) {
         Vec<uint32_t> mrt;
-        int32_t depth_idx = -1;
+        int32_t depth_idx = -1, color1 = -1;
         for (uint32_t i = 0; i < n_out; ++i) {
             const S::Io& o = ir.outputs[i];
-            if (o.sem == S::Sem::kColor && o.index < 8u) {
+            if (o.sem == S::Sem::kColor1) {
+                color1 = static_cast<int32_t>(i);
+                out_meta.writes_color1 = true;
+            } else if (opts.dual_src && o.sem == S::Sem::kColor && o.index > 0u) {
+                continue; // dual-source blending draws target 0 only
+            } else if (o.sem == S::Sem::kColor && o.index < 8u) {
                 out_meta.mrt_mask |= static_cast<uint8_t>(1u << o.index);
                 mrt.push(i);
             } else if (o.sem == S::Sem::kDepth) {
@@ -3210,6 +3215,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         } else {
             for (uint32_t k = 0; k < mrt.size(); ++k) add(ir.outputs[mrt[k]].index, mrt[k]);
         }
+        if (opts.dual_src && color1 >= 0) out_meta.mrt_mask |= 2u, add(1u, static_cast<uint32_t>(color1));
         auto emit_mrt = [&](const Mrt& e, bool done) {
             Opd v[4];
             for (uint8_t c = 0; c < 4; ++c) v[c] = R(g.io_reg(g.out_vr, e.o, c));

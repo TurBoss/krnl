@@ -203,6 +203,16 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   with the shader, and the variants are cached with it (radeonsi's spi_shader_col_format key).
   Written MRTs with no bound target get no export. The internal clear and blit shaders use the same
   variants.
+- **Dual-source blending (kPipeFeatDualSrc):** as radeonsi does it.
+  - An FS variant exports the second colour (Sem::kColor1) to MRT1 in target 0's export format and
+    drops any further colours.
+  - CB_BLEND0 takes the SRC1 factors (15..18), and CB_BLEND1_CONTROL has ENABLE only.
+  - MIN and MAX ignore their factors, so SRC1 factors under them become ONE, which needs no second
+    colour.
+  - CB_TARGET_MASK is 0 when the FS exports neither colour, which radeonsi does to avoid a hang.
+  - Stoney (RB+) also sets DISABLE_DUAL_QUAD and SX_MRT0/1_BLEND_OPT 0.
+  - Refused by name: "dual-source blending without a second colour", "... with several targets"
+    and "... on target" n.
 - **Integer clears:** use the colour words as sent.
 - **Caps:** kPipeFeatSrgb and kPipeFeatFmtWide are set, so GL and VK offer sRGB, SNORM, 16-bit,
   packed float and integer formats.

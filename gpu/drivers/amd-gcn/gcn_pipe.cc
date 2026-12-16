@@ -364,6 +364,10 @@ uint32_t map_blend_factor(abi::PipeBlendFactor f) {
         case abi::PipeBlendFactor::kConstAlpha:         return kGcnBlendConstAlpha;
         case abi::PipeBlendFactor::kOneMinusConstAlpha: return kGcnBlendOneMinusConstA;
         case abi::PipeBlendFactor::kSrcAlphaSaturate:   return kGcnBlendSrcAlphaSat;
+        case abi::PipeBlendFactor::kSrc1Color:          return kGcnBlendSrc1Color;
+        case abi::PipeBlendFactor::kOneMinusSrc1Color:  return kGcnBlendInvSrc1Color;
+        case abi::PipeBlendFactor::kSrc1Alpha:          return kGcnBlendSrc1Alpha;
+        case abi::PipeBlendFactor::kOneMinusSrc1Alpha:  return kGcnBlendInvSrc1Alpha;
         default:                                        return kGcnBlendOne;
     }
 }
@@ -491,7 +495,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
                  abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatCompute |
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
-                 abi::kPipeFeatDepthFloat;
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
     c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
@@ -560,6 +564,19 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
 // them (radeonsi's spi_shader_col_format key): fs itself or a variant compiled on first use
 bool tri_prim(abi::PipePrim p);
 
+// Blend state as the CB takes it: MIN and MAX ignore their factors, so second-colour factors there become ONE
+bool min_max(abi::PipeBlendEq e) { return e == abi::PipeBlendEq::kMin || e == abi::PipeBlendEq::kMax; }
+P::Blend cb_blend(const P::Blend& b) {
+    P::Blend o = b;
+    if (min_max(o.eq_rgb)) o.src_rgb = o.dst_rgb = abi::PipeBlendFactor::kOne;
+    if (min_max(o.eq_a)) o.src_a = o.dst_a = abi::PipeBlendFactor::kOne;
+    return o;
+}
+// Target 0 blends with the second colour (MRT1, CB_BLEND1_CONTROL ENABLE only, as radeonsi)
+bool dual_src(const P::State& st) {
+    return st.ncolor && st.color[0].valid() && !P::fmt_is_integer(st.color[0].fmt) && cb_blend(st.blend[0]).dual_source();
+}
+
 GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, abi::PipePrim prim) {
     uint32_t key = 0u;
     for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i) {
@@ -571,7 +588,9 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
     const uint32_t written = rt > 1u ? (1u << rt) - 1u : fs->mrt_mask;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
         if (!(written >> i & 1u)) key &= ~(0xFu << (i * 4u));
-    if (!fs->mrt_mask) key = fs->col_fmt; // no colour exports to adjust
+    const bool dual = dual_src(st) && fs->writes_color1;
+    if (dual) key = (key & 0xFu) | (key & 0xFu) << 4; // MRT1 in target 0's format
+    if (!fs->mrt_mask && !dual) key = fs->col_fmt; // no colour exports to adjust
     // raster state in the code: two-sided colour inputs, the colour clamp of float and normalized targets
     // but UNORM ones, which the CB clamps
     bool colors = false;
@@ -588,9 +607,10 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
             if (s.valid() && (written >> i & 1u) && !P::fmt_is_integer(s.fmt) && P::fmt_info(s.fmt).kind != P::kUnorm)
                 clamp |= static_cast<uint8_t>(1u << i);
         }
+    if (dual && (clamp & 1u)) clamp |= 2u; // the second colour clamps with the first
     auto same = [&](const GcnPipeShader* v) {
         return v->col_fmt == key && v->rt_count == (fs->mrt_mask ? rt : fs->rt_count) && v->raster == raster &&
-               v->clamp_mask == clamp;
+               v->clamp_mask == clamp && v->dual_src == dual;
     };
     if (same(fs)) return fs;
     if (!fs->variants) return no(d, "fragment shader variant"), nullptr;
@@ -600,6 +620,7 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
     if (!S::deserialize(fs->variants->wire.data(), fs->variants->wire.size(), m)) return no(d, "fragment shader variant"), nullptr;
     GcnCgOpts o;
     o.col_fmt = key, o.rt_count = fs->mrt_mask ? rt : fs->rt_count, o.raster = raster, o.clamp_mask = clamp;
+    o.dual_src = dual;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (v && !fs->variants->list.push(v)) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
@@ -832,6 +853,13 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     if (const char* why = raster_refusal(st, dr.prim, fs)) return no(d, why);
+    if (dual_src(st)) { // the second colour takes MRT1, target 1's slot
+        if (!fs->writes_color1) return no(d, "dual-source blending without a second colour");
+        for (uint32_t i = 1u; i < st.ncolor; ++i)
+            if (st.color[i].valid()) return no(d, "dual-source blending with several targets");
+    }
+    for (uint32_t i = 1u; i < st.ncolor; ++i)
+        if (st.color[i].valid() && cb_blend(st.blend[i]).dual_source()) return no(d, "dual-source blending on target", i);
     // SPI_TMPRING_SIZE WAVESIZE: 13 bits of 1 KiB per wave
     auto too_big = [](const GcnPipeShader* sh) {
         return sh->uses_scratch && uint64_t{sh->scratch_lane_bytes} * 64u > 0x1FFFu * 1024u - 1024u;
@@ -1172,6 +1200,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     uint32_t fb_w = 0u, fb_h = 0u;
     uint32_t target_mask = 0u;
     uint32_t shader_mask = 0u;
+    const bool dual = dual_src(st) && fs->dual_src;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
         const uint32_t cb_reg = kCtxCbColor0Base + i * kCtxCbColorStride;
         if (i < st.ncolor && st.color[i].valid()) {
@@ -1202,7 +1231,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             if (exp_mask) target_mask |= (static_cast<uint32_t>(st.blend[i].color_mask & 0xFu) << (i * 4u));
             shader_mask |= exp_mask << (i * 4u);
 
-            const P::Blend& bl = st.blend[i];
+            const P::Blend bl = cb_blend(st.blend[i]);
             uint32_t bctl = 0u;
             if (bl.enable && !cb_int) {
                 bctl = map_blend_factor(bl.src_rgb) |
@@ -1218,9 +1247,14 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             if (fb_w == 0u) { fb_w = s.width; fb_h = s.height; }
         } else {
             pm4_set_context_reg(emit, cb_reg + 0x10u /*INFO*/, 0u);
-            pm4_set_context_reg(emit, kCtxCbBlend0Control + i * 4u, 0u);
+            // dual-source blending: MRT1 carries the second colour of target 0
+            const bool src1 = i == 1u && dual;
+            if (src1) shader_mask |= spi_comp_mask(fs->col_fmt >> 4 & 0xFu) << 4;
+            pm4_set_context_reg(emit, kCtxCbBlend0Control + i * 4u, src1 ? 1u << 30 : 0u);
         }
     }
+    // no colour export at all hangs with dual-source blending (radeonsi)
+    if (dual && !(fs->mrt_mask & 3u)) target_mask = 0u;
     const uint32_t bcol[4] = {
         f32_bits(st.blend_color[0]), f32_bits(st.blend_color[1]),
         f32_bits(st.blend_color[2]), f32_bits(st.blend_color[3]),
@@ -1229,7 +1263,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxCbTargetMask, target_mask);
     pm4_set_context_reg(emit, kCtxCbShaderMask, shader_mask);
     pm4_set_context_reg(emit, kCtxSpiShaderColFormat, fs->mrt_mask ? fs->col_fmt : 0u);
-    pm4_set_context_reg(emit, kCtxCbColorControl, (1u << 4) | (0xCCu << 16)); // NORMAL + COPY ROP
+    // Stoney's RB+ takes dual-source blending without its optimizations (DISABLE_DUAL_QUAD, SX_MRTn_BLEND_OPT 0)
+    const bool rbplus = d->device_id == 0x98E4u;
+    pm4_set_context_reg(emit, kCtxCbColorControl, (1u << 4) | (0xCCu << 16) | (rbplus && dual ? 1u : 0u));
+    if (rbplus && dual) pm4_set_context_reg(emit, kCtxSxMrt0BlendOpt, 0u), pm4_set_context_reg(emit, kCtxSxMrt0BlendOpt + 4u, 0u);
 
     // 5. Depth & Stencil Buffer (DB_Z_INFO + DB_STENCIL_INFO + DB_DEPTH_CONTROL)
     const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil);
