@@ -29,7 +29,7 @@ constexpr uint32_t kPortW1c = 0x2Au;
 
 constexpr uint32_t kTerminate = 1u;
 constexpr uint32_t kTypeQh = 2u;
-constexpr uint32_t kActive = 0x80u, kHalted = 0x40u;
+constexpr uint32_t kActive = 0x80u, kHalted = 0x40u, kIoc = 1u << 15;
 constexpr uint32_t kPidOut = 0u, kPidIn = 1u, kPidSetup = 2u;
 
 // Both structures end with the upper buffer addresses that 64-bit capable controllers fetch.
@@ -202,7 +202,7 @@ int32_t ehci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
         m.qtds[1].token = token(is_in ? kPidIn : kPidOut, 1u, len);
     }
     EhciHcd::fill_qtd(status, kTerminate, 0u);
-    status.token = token(len && is_in ? kPidOut : kPidIn, 1u, 0u);
+    status.token = token(len && is_in ? kPidOut : kPidIn, 1u, 0u) | abi::cpu_to_le32(kIoc);
 
     d->fill_qh(m.ctrl, addr, speed, 0u, max_pkt, true, false);
     m.ctrl.next = abi::cpu_to_le32(d->phys(&m.qtds[0]));
@@ -284,7 +284,7 @@ void ehci_pipe_queue(UsbHcd* /*hcd*/, UsbPipe* p, uint32_t n) {
     usb_mb();
     // The queue head keeps the data toggle.
     *const_cast<volatile uint32_t*>(&m->td[at].token) =
-        abi::cpu_to_le32((t.len << 16) | (1u << 15) | (3u << 10) | ((p->is_in ? kPidIn : kPidOut) << 8) | kActive);
+        abi::cpu_to_le32((t.len << 16) | kIoc | (3u << 10) | ((p->is_in ? kPidIn : kPidOut) << 8) | kActive);
     usb_mb();
 }
 
@@ -319,7 +319,11 @@ bool ehci_irq_enable(UsbHcd* hcd, uint32_t irq) {
     return true;
 }
 
-void ehci_irq_ack(UsbHcd* hcd) { self(hcd)->set(kOpSts, self(hcd)->reg(kOpSts) & kStsInt); }
+bool ehci_irq_ack(UsbHcd* hcd) {
+    const uint32_t raised = self(hcd)->reg(kOpSts) & kStsInt;
+    self(hcd)->set(kOpSts, raised);
+    return raised != 0u;
+}
 
 void halt(EhciHcd* d) {
     d->set(kOpIntr, 0u);

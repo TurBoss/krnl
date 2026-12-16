@@ -17,6 +17,7 @@
 #include "libc/math.h"
 #include "libc/sys/mman.h"
 #include "abi/endian.h"
+#include "../common/env_text.h"
 #include "../common/memops.h"
 #include "../common/ring_client.h"
 #include "../common/tlsf.h"
@@ -997,7 +998,7 @@ int execve(const char* path, char* const argv[], char* const envp[]) {
     const size_t total = static_cast<size_t>(st.st_size);
     size_t args_len = 0, env_len = 0, old_len = 0;
     char* args = joined(argv, '\0', &args_len);
-    char* env = joined(envp, ' ', &env_len);
+    char* env = joined(envp, '\0', &env_len);
     char* old_env = envp ? read_proc_all("/proc/env", &old_len) : nullptr;
     auto* elf = static_cast<uint8_t*>(malloc(total));
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1437,41 +1438,43 @@ char* getenv(const char* name) {
     if (!g_env_cached) {
         free(g_env_buf);
         g_env_buf = read_proc_all("/proc/env", &g_env_len);
-        for (size_t i = 0; g_env_buf && i < g_env_len; ++i) if (g_env_buf[i] == ' ' || g_env_buf[i] == '\n') g_env_buf[i] = '\0';
         g_env_cached = true;
     }
-    const size_t nlen = strlen(name);
-    for (size_t at = 0; g_env_buf && at < g_env_len; at += strlen(g_env_buf + at) + 1)
-        if (strncmp(g_env_buf + at, name, nlen) == 0 && g_env_buf[at + nlen] == '=') return g_env_buf + at + nlen + 1;
-    return nullptr;
+    return g_env_buf ? const_cast<char*>(usr::env_value(g_env_buf, g_env_len, name, strlen(name))) : nullptr;
 }
 
-int setenv(const char* name, const char* value, int /*overwrite*/) {
-    if (!name || !value) return -1;
+// Without a value the variable is removed.
+static int change_env(const char* name, const char* value, bool replace) {
+    const size_t name_len = name ? strcspn(name, "=") : 0;
+    if (name_len == 0 || name[name_len] != '\0') { errno = EINVAL; return -1; }
     Guard g(g_env_lock);
-    size_t cur_len = 0;
-    char* cur = read_proc_all("/proc/env", &cur_len);
-    const size_t nlen = strlen(name);
-    const size_t vlen = strlen(value);
-    const size_t need = cur_len + 1 + nlen + 1 + vlen + 1;
-    auto* next = static_cast<char*>(realloc(cur, need));
-    if (!next) {
-        free(cur);
-        return -1;
+    size_t len = 0;
+    char* env = read_proc_all("/proc/env", &len);
+    if (!env) { errno = ENOMEM; return -1; }
+    if (!replace && usr::env_value(env, len, name, name_len)) { free(env); return 0; }
+    len = usr::env_remove(env, len, name, name_len);
+    if (value) {
+        const size_t value_size = strlen(value) + 1u;
+        auto* next = static_cast<char*>(realloc(env, len + name_len + 1u + value_size));
+        if (!next) { free(env); errno = ENOMEM; return -1; }
+        env = next;
+        memcpy(env + len, name, name_len);
+        env[len + name_len] = '=';
+        memcpy(env + len + name_len + 1u, value, value_size);
+        len += name_len + 1u + value_size;
     }
-    size_t pos = cur_len;
-    if (pos > 0 && next[pos - 1] != ' ') next[pos++] = ' ';
-    memcpy(next + pos, name, nlen);
-    pos += nlen;
-    next[pos++] = '=';
-    memcpy(next + pos, value, vlen);
-    pos += vlen;
-    next[pos] = '\0';
-    const int32_t r = set_env(next, pos);
-    free(next);
+    const int32_t r = set_env(env, len);
+    free(env);
     g_env_cached = false;
     return r >= 0 ? 0 : static_cast<int>(io_result(r));
 }
+
+int setenv(const char* name, const char* value, int overwrite) {
+    if (!value) { errno = EINVAL; return -1; }
+    return change_env(name, value, overwrite != 0);
+}
+
+int unsetenv(const char* name) { return change_env(name, nullptr, true); }
 
 void flockfile(FILE* f) {
     if (__atomic_load_n(&f->owner, __ATOMIC_RELAXED) != krnl_libc::t_self) {

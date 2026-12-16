@@ -382,7 +382,12 @@ bool ohci_irq_enable(UsbHcd* hcd, uint32_t irq) {
     return true;
 }
 
-void ohci_irq_ack(UsbHcd* hcd) { w32(reinterpret_cast<OhciDev*>(hcd)->mmio, kOhciIntrStatus, kOhciIntrWdh); }
+bool ohci_irq_ack(UsbHcd* hcd) {
+    const uintptr_t mmio = reinterpret_cast<OhciDev*>(hcd)->mmio;
+    const bool raised = (r32(mmio, kOhciIntrStatus) & kOhciIntrWdh) != 0u;
+    w32(mmio, kOhciIntrStatus, kOhciIntrWdh);
+    return raised;
+}
 
 void ohci_stop(UsbHcd* hcd) {
     auto* d = reinterpret_cast<OhciDev*>(hcd);

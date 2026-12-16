@@ -13,12 +13,7 @@
 .global hal_spurious_entry
 .global hal_int80_entry
 .global hal_syscall_entry
-.global hal_exc_gp_entry
-.global hal_exc_db_entry
-.global hal_exc_bp_entry
-.global hal_exc_pf_entry
-.global hal_exc_err_entry
-.global hal_exc_default_entry
+.global hal_exception_entries
 .global hal_ap_trampoline_start
 .global hal_ap_trampoline_end
 .global hal_rdmsr_safe
@@ -211,35 +206,45 @@ hal_syscall_entry:
     swapgs                /* restore user GS before returning to Ring 3 */
     sysretq
 
-hal_exc_db_entry:
-    pushq $0              /* dummy error code */
-    pushq $1              /* #DB */
+/* Entries of the exceptions 0..31, 16 bytes each; NMI, double fault and machine check have a stack of their own */
+.balign 16
+hal_exception_entries:
+.set vec, 0
+.rept 32
+    .balign 16
+    .if !(vec == 8 || (vec >= 10 && vec <= 14) || vec == 17 || vec == 21 || vec == 29 || vec == 30)
+    pushq $0              /* the CPU pushes no error code */
+    .endif
+    pushq $vec
+    .if vec == 2 || vec == 8 || vec == 18
+    jmp hal_fatal_common
+    .else
     jmp hal_trap_common
+    .endif
+    .set vec, vec + 1
+.endr
 
-hal_exc_bp_entry:
-    pushq $0              /* dummy error code */
-    pushq $3              /* #BP */
-    jmp hal_trap_common
-
-hal_exc_gp_entry:
-    /* CPU pushed error code */
-    pushq $13             /* #GP */
-    jmp hal_trap_common
-
-hal_exc_pf_entry:
-    /* CPU pushed error code */
-    pushq $14             /* #PF */
-    jmp hal_trap_common
-
-hal_exc_err_entry:
-    /* CPU already pushed error code (vectors 8, 10, 11, 12, 17, 21) */
-    pushq $0xFE
-    jmp hal_trap_common
-
-hal_exc_default_entry:
-    pushq $0              /* dummy error code */
-    pushq $0xFF           /* generic exception */
-    jmp hal_trap_common
+/* GS may still be the user's here: the handler finds its CPU by the stack. */
+hal_fatal_common:
+    cld
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+    mov %rsp, %rcx
+    sub $32, %rsp
+    call hal_fatal_handler
 
 hal_trap_common:
     testb $3, 24(%rsp)    /* came from Ring 3? (CS.RPL != 0) */

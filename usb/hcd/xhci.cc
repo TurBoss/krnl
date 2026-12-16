@@ -491,10 +491,12 @@ void xhci_detach(UsbHcd* hcd, uint8_t addr) {
     if (XhciSlot* s = addr ? self(hcd)->find(addr) : nullptr) self(hcd)->drop_slot(s);
 }
 
-void xhci_irq_ack(UsbHcd* hcd) {
+bool xhci_irq_ack(UsbHcd* hcd) {
     auto* x = self(hcd);
+    const bool raised = (mm32(x->op + 0x04u) & (1u << 3)) != 0u;
     w32(x->op + 0x04u, 1u << 3);                      // USBSTS.EINT
     w32(x->rt + 0x20u, mm32(x->rt + 0x20u) | 1u);     // IMAN.IP
+    return raised;
 }
 
 bool xhci_irq_enable(UsbHcd* hcd, uint32_t irq) {

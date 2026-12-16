@@ -57,6 +57,10 @@ struct FbDev {
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl
     // Optional: appends " key=value" pairs of the current state (clocks, limits) to that line.
     void (*hw_status)(FbDev* self, gpu::Vec<char>& out) = nullptr;
+    // Optional: "set <key> <value>" written to /dev/fb0/ctl; false for a key the driver does not have.
+    bool (*hw_set)(FbDev* self, const char* key, size_t len, uint32_t value) = nullptr;
+    // Optional: no request came for a while, the driver may save power. False while the GPU still works: called again later.
+    bool (*hw_rest)(FbDev* self) = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t pitch = 0; // bytes per scanline
