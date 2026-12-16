@@ -47,7 +47,7 @@ struct PipeCtx {
     bool cb_bound[P::kGfxStages][kCbSlots]{};
     uint64_t cb_obj[P::kGfxStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
     uint32_t cb_obj_bytes[P::kGfxStages][kCbSlots]{};
-    TexCache tex[P::kGfxStages][kHwUnits];
+    TexCache tex[P::kGfxStages + 1][kHwUnits]; // vertex, fragment, compute
     uint32_t tex_seq[kTexPipe]{};
     uint16_t tex_owner[kTexPipe]{};
     uint32_t tex_next = 0;
@@ -142,7 +142,9 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
 }
 
 Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
-    if (in.stage != S::Stage::kVertex && in.stage != S::Stage::kFragment) return no(d, "shader stage", ev(in.stage)), nullptr;
+    const bool cs = in.stage == S::Stage::kCompute;
+    if (cs && !d.accel->cp_ok) return no(d, "compute init"), nullptr;
+    if (cs && !in.images.empty()) return no(d, "compute shader images"), nullptr;
     Prog* pr = gpu::make<Prog>();
     if (!pr) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
@@ -154,6 +156,13 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     o.max_local_bytes = kG80LocalMax;
     o.color0_broadcast = pr->color0_all = m.stage == S::Stage::kFragment && m.color0_all;
     o.targets = targets;
+    if (cs) {
+        // Striped $r: a register of a warp takes half a 64-word group (envytools mp.xml LOC0), two warps share
+        // one, so a block needs ceil(warps / 2) * REG_ALLOC_TEMP groups of 128 (8192 registers, 256 from GT200)
+        const uint32_t pairs = (in.local_size[0] * in.local_size[1] * in.local_size[2] + 63) / 64;
+        const uint32_t lim = (d.chip->chipset >= 0xa0 ? 256 : 128) / pairs;
+        o.max_gprs = lim < o.max_gprs ? lim : o.max_gprs;
+    }
     uint8_t map[32];
     bool remap = false;
     if (ok && !nv::map_units(m, map, pr->unit_src, remap)) ok = false, err = "more than 16 sampler units in a stage";
@@ -2485,7 +2494,8 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
 
 // G80 limits as Mesa's nv50_screen reports them. State beyond what draw_ok accepts runs in
 // software per draw, so the software feature set stays available.
-void pipe_caps(FbDev*, abi::PipeCaps& c) {
+void pipe_caps(FbDev* self, abi::PipeCaps& c) {
+    const Device& d = dev(self);
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
@@ -2504,6 +2514,11 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.samples_bits = 32; // per report; intervals sum in 64 bits
     c.max_texel_buffer = kTexelBufferMax;
     c.timer_bits = 64;
+    // shared memory beyond s[] lives in VRAM (cg isel), so the conformant 16 KiB minimum holds
+    if (d.accel->cp_ok) c.features |= abi::kPipeFeatCompute;
+    c.max_cs_threads = 512, c.max_cs_size_x = 512, c.max_cs_size_y = 512, c.max_cs_size_z = 64;
+    c.max_cs_shared = 16384, c.max_cs_storage_bufs = kG80CsBufs;
+    c.max_cs_images = P::kMaxImages; // shaders with images run in software for now
 }
 
 // ---- occlusion and timer queries (Mesa nv50_query_hw.c) ----
@@ -2774,6 +2789,60 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     return true;
 }
 
+// ---- compute.cc ----
+
+bool pipe_resident(Device& d, const Prog* p) { return resident(d, p); }
+void pipe_busy(Device& d, uint64_t vram, uint64_t bytes) { busy_add(d, vram, bytes, false); }
+void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes) { writes_wait(d, vram, bytes); }
+
+// The compute engine runs after earlier 2D and 3D work
+void pipe_order(Device& d, Pb& pb) {
+    PipeCtx& c = ctx(d);
+    if (!c.busy2d && !c.busy3d) return;
+    if (c.busy2d) pb.mthd(k2d, mSerialize, 0);
+    if (c.busy3d) pb.mthd(k3d, mSerialize, 0);
+    pb.mthd(kCp, mSerialize, 0);
+    c.busy2d = c.busy3d = false;
+}
+
+// Compute sampler units (pipe stage 2): sampled copies back to their BOs, then the TIC/TSC pairs. May wait.
+bool pipe_cp_textures(Device& d, const P::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written) {
+    constexpr uint32_t s = 2;
+    mask = 0, written = false;
+    for (uint32_t u = 0; u < 32; ++u) {
+        if (!(pr.p.tex_mask >> u & 1)) continue;
+        if (u >= kHwUnits) return no(d, "texture unit", u);
+        const P::Texture& t = st.tex[s][src_unit(pr, u)].tex;
+        resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
+    }
+    for (uint32_t u = 0; u < kHwUnits; ++u) {
+        if (!(pr.p.tex_mask >> u & 1)) continue;
+        uint32_t level, levels;
+        bool copy;
+        P::TexBinding g;
+        const P::TexBinding& tb = unit_binding(st, pr, s, u, g);
+        if (!tb.bound()) return no(d, "unbound texture unit", u);
+        if (!tex_ok(d, tb, level, levels, copy) || !tex_entry(d, s, u, tb, level, copy ? levels : 0, written, tic[u]))
+            return false;
+        mask |= 1u << u;
+    }
+    return true;
+}
+
+// Compute program constant buffer bindings alias the 3D ones and its program the FP state (Mesa
+// nv50_compute_invalidate_constbufs, NV50_NEW_3D_FRAGPROG): bind and emit them again.
+void pipe_after_cp(Device& d, Pb& pb) {
+    PipeCtx& c = ctx(d);
+    c.valid = false, c.last_vp = c.last_fp = nullptr;
+    for (auto& s : c.cb_bound)
+        for (bool& b : s) b = false;
+    pb.hdr(k3d, mSetProgramCb, 4, true);
+    pb.word(cb_index(kStageVp, 0) << 12 | 0 << 8 | kProgVp | 1);
+    pb.word(cb_index(kStageVp, 1) << 12 | 1 << 8 | kProgVp | 1);
+    pb.word(cb_index(kStageFp, 0) << 12 | 0 << 8 | kProgFp | 1);
+    pb.word(cb_index(kStageFp, 1) << 12 | 1 << 8 | kProgFp | 1);
+}
+
 // Formats as draws, textures and vertex fetch accept them (Mesa nv50_formats.c): 16-bit normalized and 8-bit snorm
 // colour targets are "C" formats that render but do not blend on G80
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
@@ -2803,6 +2872,7 @@ void pipe_hook(Device& d) {
     b.pipe_shader_destroy = shader_destroy;
     b.pipe_draw = pipe_draw;
     b.pipe_draw_supported = pipe_draw_supported;
+    b.pipe_dispatch = cp_dispatch;
     b.pipe_clear = pipe_clear;
     b.pipe_write = pipe_write;
     b.pipe_blit = pipe_blit;

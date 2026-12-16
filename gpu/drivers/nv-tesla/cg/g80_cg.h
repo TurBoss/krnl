@@ -27,7 +27,18 @@ namespace fb::nvt {
 //  - FP inputs: interpolant slots; the position components read come first (w always), then the inputs in
 //    G80Program::inputs order (non-flat before flat). FP_INTERPOLANT_CTRL = interp_ctrl | map_start << 8.
 //  - FP outputs: colour n component c in $r(4n + c) at exit; depth in $r(result_count - 1).
+//  - CS (COMPUTE class, STRIPED registers, $r0 = thread id at entry): one launch covers a 2D grid of groups,
+//    s[0x10] uvec3 group id of launch group (0, 0) (z: the launch's slice), USER_PARAM latched per LAUNCH.
+//    c[0] holds per dispatch values: 0x10 uvec3 group counts,
+//      0x20 + 4b storage buffer binding b: bound bytes / 4 (accesses beyond read 0 and are dropped).
+//    Storage buffer binding b is g[b], b < kG80CsBufs. shared_bytes is SHARED_SIZE (user data at kG80SharedBase).
+//    With vram_shared, all shared memory is g[kG80SharedSlot] at (ctaid.y * nctaid.x + ctaid.x) * vram_shared.
+//    flush_slot: g[kG80FlushSlot] maps kG80FlushBytes of scratch read by memory barriers.
 inline constexpr uint32_t kG80LocalMax = 0x10000; // l[] per thread the hardware addresses (Mesa nv50 max_tls_space)
+inline constexpr uint32_t kG80SharedMax = 0x4000;  // SHARED_SIZE limit, the first 0x10 bytes the hardware writes
+inline constexpr uint32_t kG80SharedBase = 0x20;   // after the hardware words and the launch base user params
+inline constexpr uint32_t kG80CsBufs = 14, kG80SharedSlot = 14, kG80FlushSlot = 15;
+inline constexpr uint32_t kG80FlushBytes = 0x800;
 
 struct G80Options {
     uint32_t max_gprs = 63;          // r0..r62 ($r63 above REG_ALLOC_TEMP reads 0); lower values force spilling
@@ -72,6 +83,11 @@ struct G80Program {
     bool kills = false, writes_depth = false, early_depth = false;
     bool dual_source = false;  // FP: second source colour of target 0, in the result block of target 1
     bool vertex_id = false, instance_id = false, point_size = false;
+    // CS
+    uint32_t shared_bytes = 0; // SHARED_SIZE, 0x40 aligned
+    uint32_t vram_shared = 0;  // shared memory bytes per group in g[kG80SharedSlot], 0: in s[]
+    uint32_t gmem_mask = 0;    // g[] slots of storage buffers used
+    bool flush_slot = false;
 };
 
 // Compiles a module that passed gpu::shader::validate(); on failure *err describes the reason.
