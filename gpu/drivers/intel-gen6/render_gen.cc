@@ -13,7 +13,7 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 } // namespace
 
 const HwCaps& hw_caps(const Device& d) {
-    static constexpr HwCaps kGen75;
+    static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8};
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {
         .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10, .max_gather_comps = 1,

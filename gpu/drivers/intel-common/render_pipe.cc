@@ -65,7 +65,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
-    if (kSampleCounts > 1) c.features |= abi::kPipeFeatTexMs;
+    if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
@@ -78,7 +78,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
     c.max_gather_comps = hw.max_gather_comps;
-    c.samples_bits = c.timer_bits = 64, c.sample_counts = kSampleCounts;
+    c.samples_bits = c.timer_bits = 64, c.sample_counts = hw.samples;
 }
 
 // Program for a key and, when linked, outputs of the stage before in this order; compiled on first use
@@ -644,7 +644,7 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     return true;
 }
 
-uint64_t tex_size_hook(FbDev*, const P::Texture& t) { return ms_tex_size(t); }
+uint64_t tex_size_hook(FbDev* self, const P::Texture& t) { return ms_tex_size(dev(self), t); }
 
 bool blit_region_hook(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     Device& d = dev(self);

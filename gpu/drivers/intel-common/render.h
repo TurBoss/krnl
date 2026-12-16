@@ -18,6 +18,7 @@ struct HwCaps {
     uint32_t max_pitch = 1u << 18;               // bytes
     uint32_t max_vs_rows = 16;                   // vertex URB entry, see UrbRows
     uint32_t max_gather_comps = 4;
+    uint32_t samples = 1;                        // bit mask of the counts
     bool geometry = true, stream_out = true, cube_arrays = true;
     bool surface_swizzle = true; // surfaces select the channels, otherwise the shaders do (CgOptions::tex_swizzle)
     bool copy_consts = true;     // constants in GPU memory can be copied into push buffers, otherwise they are pulled
@@ -239,6 +240,7 @@ struct Render {
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
              *rect_mono = nullptr, *rect_zs = nullptr;
+    HwShader* rect_zs_w = nullptr;   // the same between W tiles, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[3];               // shader scratch memory per stage (VS, PS, GS), grown on demand
@@ -352,7 +354,7 @@ bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
 bool shadows_to_linear(Device& d);                                    // every linear copy current
 
 // render_ms.cc: multisampled surfaces, which only exist in the driver's layout
-uint64_t ms_tex_size(const gpu::pipe::Texture& t); // 0: not multisampled or unsupported
+uint64_t ms_tex_size(const Device& d, const gpu::pipe::Texture& t); // 0: not multisampled or unsupported
 bool ms_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
 bool ms_target(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
 bool ms_clear_color(Device& d, const gpu::pipe::Surface& s, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
