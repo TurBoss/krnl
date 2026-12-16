@@ -2111,7 +2111,53 @@ struct Alloc {
         return true;
     }
 
+    // Dead defs: instructions without other effects whose register result is not read (interpolated components
+    // nobody uses, unread texture results), removed with their now dead sources until none is left
+    bool dce() {
+        for (bool again = true; again;) {
+            again = false;
+            if (!liveness()) return false;
+            const uint32_t nb = static_cast<uint32_t>(g.blk_start.size());
+            Vec<uint8_t> dead;
+            Vec<uint32_t> live;
+            if (!dead.resize(g.code.size()) || !live.resize(lout.words)) return false;
+            for (uint32_t b = 0; b < nb; ++b) {
+                for (size_t w = 0; w < lout.words; ++w) live[w] = lout.row(b)[w];
+                for (uint32_t i = blk_end(b); i-- > g.blk_start[b];) {
+                    const MInst& m = g.code[i];
+                    const uint32_t d = def_of(m);
+                    const bool pure = m.k == Mk::kValu || m.k == Mk::kCopy || m.k == Mk::kIntrp || m.k == Mk::kSmrd ||
+                                      m.k == Mk::kMimg || m.k == Mk::kReadlane || (m.k == Mk::kMubuf && !(m.fl & kFStore));
+                    // single registers written into groups neither end nor start the group's life here
+                    const bool part = d != kNone && g.regs[d].size > 1 && !whole_op(m, m.d);
+                    if (pure && d != kNone && !part && g.regs[d].fixed < 0 && !(g.regs[d].flags & kRegWhole) &&
+                        !(live[d / 32u] >> (d % 32u) & 1u)) {
+                        dead[i] = 1, again = true;
+                        continue;
+                    }
+                    if (d != kNone && !part && !(m.fl & kFDefReads)) bclr(live.data(), d);
+                    for_uses(m, [&](uint32_t u) { bset(live.data(), u); });
+                }
+            }
+            if (!again) break;
+            Vec<MInst> out;
+            Vec<uint32_t> nstart;
+            if (!out.reserve(g.code.size()) || !nstart.resize(nb)) return false;
+            uint32_t b = 0;
+            for (uint32_t i = 0; i <= g.code.size(); ++i) {
+                while (b < nb && g.blk_start[b] == i) nstart[b++] = static_cast<uint32_t>(out.size());
+                if (i == g.code.size()) break;
+                if (!dead[i]) out.push(g.code[i]);
+            }
+            if (out.failed()) return false;
+            g.code = static_cast<Vec<MInst>&&>(out);
+            for (uint32_t k = 0; k < nb; ++k) g.blk_start[k] = nstart[k];
+        }
+        return true;
+    }
+
     bool run() {
+        if (!dce()) return false;
         // spilled classes would carry their copies' short temps to memory too: spilling code allocates uncoalesced
         Vec<MInst> code0;
         Vec<uint32_t> blk0;
