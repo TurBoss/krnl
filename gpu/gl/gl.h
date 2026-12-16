@@ -768,6 +768,8 @@ void   glVertexAttrib3fv(GLuint index, const GLfloat* v);
 void   glVertexAttrib4fv(GLuint index, const GLfloat* v);
 void   glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params);
 void   glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params);
+void   glGetVertexAttribdv(GLuint index, GLenum pname, GLdouble* params);
+void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 
 // Framebuffer Objects (GL_EXT_framebuffer_object / GL 3.0)
 #define GL_FRAMEBUFFER                        0x8D40

@@ -6102,6 +6102,10 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glVertexAttrib4fvARB, glVertexAttrib4fv),
         GL_PROC(glGetVertexAttribfv),
         GL_PROC_ALIAS(glGetVertexAttribfvARB, glGetVertexAttribfv),
+        GL_PROC(glGetVertexAttribdv),
+        GL_PROC_ALIAS(glGetVertexAttribdvARB, glGetVertexAttribdv),
+        GL_PROC(glGetVertexAttribPointerv),
+        GL_PROC_ALIAS(glGetVertexAttribPointervARB, glGetVertexAttribPointerv),
         GL_PROC(glGetVertexAttribiv),
         GL_PROC_ALIAS(glGetVertexAttribivARB, glGetVertexAttribiv),
         // GL 1.0 - 2.1 type variants, raster position and parameter calls

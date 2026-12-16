@@ -3329,6 +3329,21 @@ void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params) {
     params[0] = static_cast<GLfloat>(v);
 }
 
+void glGetVertexAttribdv(GLuint index, GLenum pname, GLdouble* params) {
+    if (begin_reject()) return;
+    if (index >= kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
+    GLfloat v[4] = {};
+    glGetVertexAttribfv(index, pname, v);
+    for (int c = 0; c < (pname == GL_CURRENT_VERTEX_ATTRIB ? 4 : 1); ++c) params[c] = v[c];
+}
+
+void glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer) {
+    if (begin_reject()) return;
+    if (index >= kMaxAttribs || !pointer) return set_err(GL_INVALID_VALUE);
+    if (pname != GL_VERTEX_ATTRIB_ARRAY_POINTER) return set_err(GL_INVALID_ENUM);
+    *pointer = const_cast<void*>(ctx().attribs[index].ptr);
+}
+
 void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
     if (begin_reject()) return;
     if (index >= kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
