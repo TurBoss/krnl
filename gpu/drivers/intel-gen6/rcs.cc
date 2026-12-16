@@ -2,8 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/intel-common/render.h"
-#include "gen75_genxml.h"
+#include "render_cmd75.h"
 #include "regs.h"
 #include "core/mem.h"
 
@@ -48,30 +47,15 @@ template <class T> void emit(Engine& e, const T& s) {
     for (uint32_t v : w) ring_emit(e, v);
 }
 
-template <class T> void load(Engine& e, const T& r) {
-    MI_LOAD_REGISTER_IMM l;
-    l.RegisterOffset = T::kNum;
-    r.pack(&l.DataDWord);
-    emit(e, l);
-}
-
-// Half of the L3 cache becomes URB, the rest caches what shaders only read (intel_l3_config.c, crocus setup_l3_config).
-// The partitions change while nothing runs and the caches are empty.
 void emit_l3(Engine& e) {
-    constexpr uint32_t kUrbWays = 32, kReadWays = 32;
     constexpr uint32_t kDcFlush = 1u << 5, kReadOnly = 1u << 11 | 1u << 10 | 1u << 3 | 1u << 2;
-    pipe_control(e, kDcFlush | reg::kPcCsStall);
-    pipe_control(e, kReadOnly | reg::kPcCsStall | reg::kPcScoreboardStall);
-    pipe_control(e, kDcFlush | reg::kPcCsStall);
-    L3SQCREG1 q;
-    q.ConvertDC_UC = true;
-    q.L3SQGeneralPriorityCreditInitialization = L3SQCREG1::SQGPCI_DEFAULT;
-    q.L3SQHighPriorityCreditInitialization = L3SQCREG1::SQHPCI_DEFAULT;
-    load(e, q);
-    L3CNTLREG2 c2;
-    c2.URBAllocation = kUrbWays, c2.ROAllocation = kReadWays;
-    load(e, c2);
-    load(e, L3CNTLREG3{});
+    const auto load = [&](uint32_t reg, uint32_t v) {
+        MI_LOAD_REGISTER_IMM l;
+        l.RegisterOffset = reg, l.DataDWord = v;
+        emit(e, l);
+    };
+    l3_partitions(false, [&] { pipe_control(e, kDcFlush | reg::kPcCsStall); },
+                  [&] { pipe_control(e, kReadOnly | reg::kPcCsStall | reg::kPcScoreboardStall); }, load);
 }
 
 // First commands after every start of the ring
