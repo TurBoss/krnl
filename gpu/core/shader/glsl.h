@@ -43,6 +43,8 @@
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNoSlot = 0xffffffffu;
+// Stage index of per-stage arrays and bit of stage masks: 0 vertex, 1 fragment, 2 geometry
+constexpr uint32_t kLinkStages = 3;
 // Varying vec4s that always fit the 32 IR I/O slots next to the vertex outputs not counted as varyings
 // (position, point size, two clip distance vectors, front and back colours, fog coordinate)
 constexpr uint32_t kMaxVaryingVec4s = 32 - 9;
@@ -61,7 +63,7 @@ struct Options {
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
-    uint32_t max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
+    uint32_t max_geometry_texture_units = 16, max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
     int32_t min_texel_offset = -8, max_texel_offset = 7;
 };
 
@@ -167,12 +169,12 @@ struct Uniform {
     bool is_array = false;
     // First word in each stage's constant buffer, kNoSlot if the stage does not use it and for samplers;
     // element k, column c, row r at offset[stage] + (k * cols + c) * 4 + r
-    uint32_t offset[2] = {kNoSlot, kNoSlot};
+    uint32_t offset[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot};
     uint8_t cols = 1, rows = 1; // matrix columns (slots per element) and components per slot
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
     bool has_init = false;      // 1.20 initializer stored in Program::defaults
-    uint8_t stages = 0;         // bit 0 vertex, bit 1 fragment
+    uint8_t stages = 0;
     // Member of a uniform block: std140 layout in bytes, without a location
     uint32_t block = kNoSlot;
     uint32_t block_offset = 0, array_stride = 0, matrix_stride = 0;
@@ -183,7 +185,7 @@ struct UniformBlock {
     uint32_t name = 0; // "Block", or "Block[n]" for an element of a block array
     uint32_t size = 0; // bytes
     uint8_t stages = 0;
-    uint16_t cbuf[2] = {0, 0}; // IR constant buffer per stage, 0 if the stage does not declare the block
+    uint16_t cbuf[kLinkStages] = {}; // IR constant buffer per stage, 0 if the stage does not declare the block
 };
 
 struct Attribute {
@@ -243,7 +245,8 @@ constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscar
 
 struct Program {
     bool ok = false;
-    Module vs, fs;               // validated IR
+    Module vs, fs, gs;           // validated IR
+    bool has_gs = false;
     Vec<char> strings;           // NUL-terminated names referenced by offset
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
     uint32_t active_uniforms = 0; // those before it; the rest belong to fixed-function stand-ins only
@@ -255,11 +258,11 @@ struct Program {
     Vec<CaptureDecl> capture_decls; // ascending offsets per buffer
     uint16_t capture_stride[kMaxCaptureBuffers] = {}; // bytes per vertex, 0 for unused buffers
     bool capture_separate = false;
-    Vec<uint32_t> defaults[2];   // initial constant buffer image per stage, 4 lanes per vec4 slot
-    uint32_t uniform_vec4s[2] = {0, 0}; // constant buffer size per stage in vec4 slots
-    uint32_t spare[2] = {kNoSlot, kNoSlot}; // word of a component no uniform uses, per stage (kNoSlot: none)
+    Vec<uint32_t> defaults[kLinkStages];   // initial constant buffer image per stage, 4 lanes per vec4 slot
+    uint32_t uniform_vec4s[kLinkStages] = {}; // constant buffer size per stage in vec4 slots
+    uint32_t spare[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot}; // word of a component no uniform uses, per stage (kNoSlot: none)
     // First of the vec4 slots libGL fills with (LOD bias, min, max, 0), one per sampler index, per stage
-    uint32_t sampler_lod[2] = {kNoSlot, kNoSlot};
+    uint32_t sampler_lod[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot};
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
     uint32_t int_outputs = 0;    // bit n: color output n holds signed or unsigned integers
@@ -271,10 +274,10 @@ struct Program {
     const char* str(uint32_t off) const { return strings.data() + off; }
 };
 
-// Links one vertex and one fragment shader; returns out.ok. binds are glBindAttribLocation pairs,
+// Links one vertex and one fragment shader with an optional geometry shader between them; returns out.ok. binds are glBindAttribLocation pairs,
 // frag glBindFragDataLocation pairs, capture the varyings of glTransformFeedbackVaryings.
 bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out,
-          const AttribBinding* frag = nullptr, size_t nfrag = 0, const Capture& capture = {});
+          const AttribBinding* frag = nullptr, size_t nfrag = 0, const Capture& capture = {}, const Shader* gs = nullptr);
 
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.
