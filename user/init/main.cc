@@ -84,19 +84,22 @@ int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint
     return usr::ring_call(ring, sq);
 }
 
-// The task of that name in /proc/ps ("#<id> <name> <state> ...") which has not exited, otherwise -1
-int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t fallback) {
+// The known task in /proc/ps ("#<id> <name> <state> ..."), or one of that name, which has not exited; otherwise -1.
+// A program from a file has another name there.
+int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t known) {
     usr::Vec<char> ps;
-    if (!usr::read_all(ring, "/proc/ps", ps)) return fallback;
+    if (!usr::read_all(ring, "/proc/ps", ps)) return known;
     int32_t found = -1;
     for (const char* p = ps.data(); *p;) {
         if (*p++ != '#') continue;
         int32_t id = 0;
         while (*p >= '0' && *p <= '9') id = id * 10 + (*p++ - '0');
         while (*p == ' ') ++p;
-        if (!starts_with(p, name)) continue;
-        p += usr::cstr_len(name);
-        if (p[0] == ' ' && p[1] != '\0' && p[1] != 'Z') found = id;
+        const char* const word = p;
+        while (*p && *p != ' ') ++p;
+        if (p[0] != ' ' || p[1] == '\0' || p[1] == 'Z') continue;
+        if (id == known) return id;
+        if (starts_with(word, name) && word + usr::cstr_len(name) == p) found = id;
     }
     return found;
 }
@@ -402,6 +405,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             cmd[clen] = '\0';
 
+            bool failed = false;
             if (starts_with(cmd, "restart ")) {
                 const char* target = cmd + 8;
                 for (size_t i = 0; i < 5; ++i) {
@@ -470,19 +474,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 while (*p == ' ') ++p;
                 const char* path = p;
                 const size_t plen = usr::cstr_len(path);
+                failed = true;
                 for (size_t i = 0; plen > 0 && i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
                     if (!str_eq(daemons[i].name, target)) continue;
-                    if (daemons[i].pid >= 0) {
-                        const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
-                        if (live_pid >= 0) {
-                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
-                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
-                                                  200);
-                        }
-                        daemons[i].pid = -1;
-                    }
                     abi::StatInfo st{};
                     abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
                                                 static_cast<uint32_t>(plen), 0, 26);
@@ -526,13 +520,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 }
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
                                                                    static_cast<uint32_t>(efd), 0, 0, 0, 29));
+                                // The running one stops only when the new one is complete in memory.
+                                ok = ok && !__builtin_memcmp(elf_buf, "\177ELF", 4);
                                 if (ok) {
+                                    if (daemons[i].pid >= 0) {
+                                        const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
+                                        if (live_pid >= 0) {
+                                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
+                                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
+                                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
+                                                                  200);
+                                        }
+                                        daemons[i].pid = -1;
+                                    }
                                     const uint32_t sfl = abi::kSpawnElfBuf |
                                         (((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
                                     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, daemons[i].caps,
                                                                 reinterpret_cast<uintptr_t>(elf_buf),
                                                                 static_cast<uint32_t>(total), sfl, 30);
                                     daemons[i].pid = usr::ring_call(ring, sp);
+                                    failed = daemons[i].pid < 0;
                                 }
                             } else if (efd >= 0) {
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
@@ -548,7 +556,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.req_id != 0) {
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                reply_status = static_cast<uint32_t>(msg.len);
+                reply_status = static_cast<uint32_t>(failed ? abi::kErrInval : static_cast<int32_t>(msg.len));
             }
         } else if (msg.req_id != 0) {
             has_reply = true;
