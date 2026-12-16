@@ -1082,11 +1082,7 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
             rd.aux[0] = shm_id;
             rd.aux[1] = 1;
             rd.offset = 2560;
-            const int32_t r = usr::ring_call(ring, rd);
-            if (r == abi::kErrAgain) { // an idle PTY
-                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 266));
-                continue;
-            }
+            const int32_t r = usr::call_service(ring, rd);
             if (r <= 0) break;
             rc = r > static_cast<int32_t>(sizeof(chunk)) ? static_cast<int32_t>(sizeof(chunk)) : r;
             for (int32_t i = 0; i < rc; ++i) chunk[i] = shm_buf[2560 + i];
@@ -1257,7 +1253,6 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
 
     bool done = false;
     const bool tty = cons_fd == g_tty_fd;
-    uint32_t idle = 0;
     while (!done) {
         for (int32_t z = 0; z < 32; ++z) shm_buf[2560 + z] = '\0';
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 32, 0, 90);
@@ -1271,21 +1266,16 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
             for (; rc < g_typeahead_len; ++rc) rchunk[rc] = g_typeahead[rc];
             g_typeahead_len = 0;
         } else if (tty) {
-            // The PTY answers kErrAgain while idle and an error once the session hung up.
+            // The PTY answers once there is input, or with an error when the session hung up.
             crd.flags |= abi::kSqeFlagWaitReply;
-            const int32_t r = usr::ring_call(ring, crd);
-            if (r < 0 && r != abi::kErrAgain) {
+            const int32_t r = usr::call_service(ring, crd);
+            if (r < 0) {
                 g_input_eof = true;
                 len = 0;
                 out[0] = '\0';
                 break;
             }
-            if (r <= 0) {
-                if (++idle < 8) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
-                else (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 91));
-                continue;
-            }
-            idle = 0;
+            if (r == 0) continue;
             rc = (r > 32) ? 32 : r;
             for (int32_t i = 0; i < rc; ++i) rchunk[i] = shm_buf[2560 + i];
         } else {
@@ -2653,6 +2643,9 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
     return w.va ? w : LoadWindow{shm_id, 1536u, 2560u, shm_buf + 2560};
 }
 
+// The debugger may attach to any process; other programs never get kCapSuper from the shell.
+uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? ~0u : 0u; }
+
 [[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                             const char* path, const char* args,
                                             int32_t infile = -1, int32_t outfile = -1, size_t argv_bytes = 0,
@@ -2696,7 +2689,7 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
         return -1;
     }
-    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, sh_program_caps(path),
                                 reinterpret_cast<uintptr_t>(elf_buf),
                                 static_cast<uint32_t>(rtot),
                                 2u | abi::kSpawnElfBuf, 250);
@@ -3655,7 +3648,7 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
 // A yield can immediately return on SMP while the new server is still
 // probing hardware on another CPU. Wait for its endpoint to appear.
 int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t flags) {
-    for (unsigned i = 0; i < 100; ++i) {
+    for (unsigned i = 0; i < 1000; ++i) {
         const int32_t fd = open_retry(ring, path, flags);
         if (fd != abi::kErrNoEnt) return fd;
         (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 87));
@@ -4746,7 +4739,7 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
     if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile, errfile);
     ShText path;
     if (!sh_exec_path(ring, name, path)) return abi::kErrNoEnt;
-    if (pipeline && starts_with(path.p, "/boot/")) {
+    if (pipeline && starts_with(path.p, "/boot/") && !sh_program_caps(path.p)) {
         ShText tail;
         size_t need = 1;
         for (size_t i = 1; i < words.count; ++i) need += usr::cstr_len(words.words[i]) + 1;
@@ -7237,6 +7230,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cxxtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ext2test");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf,
+            "dbg -c 'b main' -c c -c bt -c 's 3' -c 'd main' -c c /ext2/bin/env");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "libctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pcitest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hidtest");

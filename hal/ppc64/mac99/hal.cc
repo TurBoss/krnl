@@ -252,10 +252,14 @@ void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
     auto* d = reinterpret_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
-    for (size_t i = 0; i < len; i += 32) {
-        asm volatile("dcbst 0, %0; sync; icbi 0, %0" : : "r"(dst + i) : "memory");
-    }
-    asm volatile("isync" ::: "memory");
+}
+
+void icache_sync(hal::PhysAddr pa, size_t len) {
+    const uintptr_t start = static_cast<uintptr_t>(pa) & ~uintptr_t{31}, end = static_cast<uintptr_t>(pa) + len;
+    for (uintptr_t a = start; a < end; a += 32) asm volatile("dcbst 0, %0" : : "r"(a) : "memory");
+    asm volatile("sync" ::: "memory");
+    for (uintptr_t a = start; a < end; a += 32) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
+    asm volatile("sync; isync" ::: "memory");
 }
 
 void phys_zero(hal::PhysAddr dst, size_t len) {
@@ -518,6 +522,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .icache_sync = icache_sync,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,

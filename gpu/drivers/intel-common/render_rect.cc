@@ -26,14 +26,14 @@ S::Module rect_vs() {
     return m;
 }
 
-// Filtered sample of unit 0 (2D) at the interpolated normalized coordinate.
-S::Module sample_fs() {
+// Filtered sample of unit 0 (2D) at the interpolated normalized coordinate, as colour or depth.
+S::Module sample_fs(bool depth) {
     S::Module m;
     m.stage = S::Stage::kFragment;
     const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
-    const uint32_t o = m.output(S::Sem::kColor);
+    const uint32_t o = depth ? m.output(S::Sem::kDepth, 0, 1) : m.output(S::Sem::kColor);
     m.sampler(0, S::TexTarget::k2D);
-    S::Inst& in = m.emit(S::Op::kTex, S::odst(o), S::isrc(tc));
+    S::Inst& in = m.emit(S::Op::kTex, S::odst(o, depth ? 1 : 15), S::isrc(tc));
     in.unit = 0, in.target = S::TexTarget::k2D;
     return m;
 }
@@ -50,6 +50,43 @@ S::Module fetch_fs() {
     m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
     m.emit(S::Op::kMov, S::rdst(t, 4), S::msrc(m.imm_u(0, 0, 0, 0)));
     S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(t), S::rsrc(t, S::swz_rep(2)));
+    f.unit = 0, f.target = S::TexTarget::k2D;
+    return m;
+}
+
+// Source texel of the pixel t.xy of a scaled blit: vec4s k to k + 2 are what step_consts() makes of P::BlitSteps.
+// Interpolated coordinates would round samples on a texel edge to either side.
+void step_texel(S::Module& m, uint32_t t, uint32_t n, uint16_t k) {
+    const auto ZW = S::swz(2, 3, 2, 3);
+    m.emit(S::Op::kISub, S::rdst(t, 3), S::rsrc(t), S::csrc(0, k));
+    m.emit(S::Op::kISub, S::rdst(n, 3), S::msrc(m.imm_u(0, 0, 0, 0)), S::rsrc(t));
+    m.emit(S::Op::kIMax, S::rdst(t, 3), S::rsrc(t), S::rsrc(n));
+    m.emit(S::Op::kIMul, S::rdst(t, 3), S::rsrc(t), S::csrc(0, k + 1u));
+    m.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::csrc(0, k + 1u, ZW));
+    m.emit(S::Op::kUDiv, S::rdst(t, 3), S::rsrc(t), S::csrc(0, k + 2u));
+    m.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::csrc(0, k, ZW));
+}
+
+void step_consts(uint32_t k[12], const P::BlitSteps& x, const P::BlitSteps& y) {
+    const uint32_t v[12] = {static_cast<uint32_t>(x.origin), static_cast<uint32_t>(y.origin), static_cast<uint32_t>(x.first),
+                            static_cast<uint32_t>(y.first), x.step, y.step, x.rest, y.rest, x.div, y.div};
+    __builtin_memcpy(k, v, sizeof(v));
+}
+
+// Texel fetch of unit 0 for scaled blits. depth: of a float texture, for the depth of the pixel
+S::Module nearest_fs(bool depth) {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
+    const uint32_t o = depth ? m.output(S::Sem::kDepth, 0, 1) : m.output(S::Sem::kColor);
+    m.sampler(0, S::TexTarget::k2D, depth ? S::TexRet::kFloat : S::TexRet::kUint);
+    m.cbuf(0, 3);
+    const uint32_t t = m.temp(), n = m.temp();
+    m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
+    m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
+    step_texel(m, t, n, 0);
+    m.emit(S::Op::kMov, S::rdst(t, 4), S::msrc(m.imm_u(0, 0, 0, 0)));
+    S::Inst& f = m.emit(S::Op::kTxf, S::odst(o, depth ? 1 : 15), S::rsrc(t), S::rsrc(t, S::swz_rep(2)));
     f.unit = 0, f.target = S::TexTarget::k2D;
     return m;
 }
@@ -144,13 +181,14 @@ void tile_swizzle(S::Module& m, uint32_t p, uint32_t t, uint32_t q, bool to_w) {
 
 // Depth and stencil texel copy (ZsCopy): c0 = dl, sl, c1 = scale, offset, c2 = destination pixel bounds.
 // w: both are images in W tiles seen as Y tiles, c3 = first row of the destination and the source.
-S::Module zs_fs(bool w) {
+// scaled: c4 to c6 (step_texel) give the source pixel instead of c1.
+S::Module zs_fs(bool w, bool scaled) {
     S::Module m;
     m.stage = S::Stage::kFragment;
     const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
     const uint32_t o = m.output(S::Sem::kColor);
     m.sampler(0, S::TexTarget::k2D, S::TexRet::kUint);
-    m.cbuf(0, w ? 4 : 3);
+    m.cbuf(0, scaled ? 7 : w ? 4 : 3);
     const uint32_t t = m.temp(), p = m.temp(), s = m.temp(), q = m.temp(), n = m.temp();
     const uint32_t one = m.imm_u(1, 1, 1, 1);
     const auto XY = S::swz(0, 1, 0, 1), ZW = S::swz(2, 3, 2, 3);
@@ -178,8 +216,12 @@ S::Module zs_fs(bool w) {
     m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q), S::rsrc(q, S::swz_rep(1)));
     m.emit(S::Op::kKill, S::Dst{}, S::rsrc(q));
     // source texel
-    m.emit(S::Op::kIMul, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 1, XY));
-    m.emit(S::Op::kIAdd, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 1, ZW));
+    if (scaled) {
+        step_texel(m, p, n, 4);
+    } else {
+        m.emit(S::Op::kIMul, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 1, XY));
+        m.emit(S::Op::kIAdd, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 1, ZW));
+    }
     m.emit(S::Op::kShl, S::rdst(n, 3), S::msrc(one), S::csrc(0, 0, ZW));
     m.emit(S::Op::kISub, S::rdst(n, 3), S::rsrc(n), S::msrc(one));
     m.emit(S::Op::kAnd, S::rdst(s, 3), S::rsrc(s), S::rsrc(n));
@@ -321,13 +363,14 @@ P::Rect w_rect(const P::Rect& r, uint32_t row) {
 bool rect_init(Device& d) {
     Render& r = *d.r3d;
     r.rect_vs = build(d, rect_vs(), "rect_vs");
-    r.rect_sample = build(d, sample_fs(), "sample_fs");
+    r.rect_sample = build(d, sample_fs(false), "sample_fs");
     r.rect_fetch = build(d, fetch_fs(), "fetch_fs");
+    r.rect_nearest = build(d, nearest_fs(false), "nearest_fs");
     r.rect_const = build(d, const_fs(), "const_fs");
     r.rect_mono = build(d, mono_fs(), "mono_fs");
-    r.rect_zs = build(d, zs_fs(false), "zs_fs");
+    r.rect_zs[0] = build(d, zs_fs(false, false), "zs_fs");
     r.empty_fs = build(d, empty_fs(), "empty_fs");
-    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_const && r.rect_mono && r.rect_zs && r.empty_fs;
+    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_nearest && r.rect_const && r.rect_mono && r.rect_zs[0] && r.empty_fs;
 }
 
 bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint32_t c[4], uint8_t mask) {
@@ -396,18 +439,19 @@ bool rect_copy_zs(Device& d, const ZsCopy& c) {
     const bool w = c.dst.w_tiled;
     if (w != c.src.w_tiled) return false;
     const uint32_t dst_row = w ? c.dst.layer * c.dst.qpitch : 0, src_row = w ? c.src.layer * c.src.qpitch : 0;
-    HwShader*& fs = w ? d.r3d->rect_zs_w : d.r3d->rect_zs;
-    if (!fs && !(fs = build(d, zs_fs(w), "zs_fs"))) return false;
+    HwShader*& fs = d.r3d->rect_zs[(w ? 1 : 0) + (c.scaled ? 2 : 0)];
+    if (!fs && !(fs = build(d, zs_fs(w, c.scaled), "zs_fs"))) return false;
     if (w) r = w_rect(r, dst_row);
     const float tc[4] = {static_cast<float>(r.x), static_cast<float>(r.y), static_cast<float>(r.x + r.w),
                          static_cast<float>(r.y + r.h)};
-    const int32_t k[16] = {static_cast<int32_t>(c.dl[0]), static_cast<int32_t>(c.dl[1]), static_cast<int32_t>(c.sl[0]),
-                           static_cast<int32_t>(c.sl[1]), c.scale[0], c.scale[1], c.offset[0], c.offset[1],
-                           static_cast<int32_t>(c.r.x), static_cast<int32_t>(c.r.y), static_cast<int32_t>(c.r.x + c.r.w),
-                           static_cast<int32_t>(c.r.y + c.r.h), static_cast<int32_t>(dst_row), static_cast<int32_t>(src_row)};
+    int32_t k[28] = {static_cast<int32_t>(c.dl[0]), static_cast<int32_t>(c.dl[1]), static_cast<int32_t>(c.sl[0]),
+                     static_cast<int32_t>(c.sl[1]), c.scale[0], c.scale[1], c.offset[0], c.offset[1],
+                     static_cast<int32_t>(c.r.x), static_cast<int32_t>(c.r.y), static_cast<int32_t>(c.r.x + c.r.w),
+                     static_cast<int32_t>(c.r.y + c.r.h), static_cast<int32_t>(dst_row), static_cast<int32_t>(src_row)};
+    if (c.scaled) step_consts(reinterpret_cast<uint32_t*>(k + 16), c.steps[0], c.steps[1]);
     DrawSetup& s = rb.begin(w ? w_view(c.dst) : c.dst, r, tc, fs);
     s.blend[0].color_mask = c.mask;
-    s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = w ? sizeof(k) : 48;
+    s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = c.scaled ? sizeof(k) : w ? 64 : 48;
     s.stage[1].tex[0] = w ? w_view(c.src) : c.src;
     s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
     return rb.draw() && rb.flush();
@@ -415,23 +459,54 @@ bool rect_copy_zs(Device& d, const ZsCopy& c) {
 
 bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, const P::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y) {
+    const auto i = [](uint32_t v) { return static_cast<int32_t>(v); };
+    P::Blit b;
+    b.dst[0] = i(dr.x), b.dst[1] = i(dr.y), b.dst[2] = i(dr.x + dr.w), b.dst[3] = i(dr.y + dr.h);
+    b.src[mirror_x ? 2 : 0] = i(sr.x), b.src[mirror_x ? 0 : 2] = i(sr.x + sr.w);
+    b.src[mirror_y ? 3 : 1] = i(sr.y), b.src[mirror_y ? 1 : 3] = i(sr.y + sr.h);
+    return rect_blit(d, dst, dr, src, b, f, integer);
+}
+
+bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, const P::Blit& b, abi::PipeFilter f,
+               bool integer, bool depth) {
     RectBatch rb(d);
     if (!rb.ok) return false;
-    const uint32_t x0 = sr.x + (mirror_x ? sr.w : 0), x1 = sr.x + (mirror_x ? 0 : sr.w);
-    const uint32_t y0 = sr.y + (mirror_y ? sr.h : 0), y1 = sr.y + (mirror_y ? 0 : sr.h);
-    // Normalized coordinates round to the wrong texel when a nearest sample falls on a texel boundary
     const bool fetch = integer || f == abi::PipeFilter::kNearest;
-    float tc[4] = {static_cast<float>(x0), static_cast<float>(y0), static_cast<float>(x1), static_cast<float>(y1)};
+    if (depth && !d.r3d->rect_depth[!fetch] &&
+        !(d.r3d->rect_depth[!fetch] = build(d, fetch ? nearest_fs(true) : sample_fs(true), "depth_fs")))
+        return false;
+    const auto to_depth = [&](DrawSetup& s) {
+        s.nrt = 0, s.depth = dst, s.has_depth = true, s.fs = d.r3d->rect_depth[!fetch];
+        s.ds.depth_test = s.ds.depth_write = true, s.ds.depth_func = abi::PipeCompare::kAlways;
+        s.rs.flags |= abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp;
+    };
+    P::Blit part = b;
+    part.clip = dr;
+    const P::BlitSpan x = P::blit_span(part, 0, dst.width, src.width), y = P::blit_span(part, 1, dst.height, src.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect r{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    if (fetch && (depth || !P::unscaled(b))) {
+        uint32_t k[12];
+        step_consts(k, P::blit_steps(b, 0, x.p0, x.p1, src.width), P::blit_steps(b, 1, y.p0, y.p1, src.height));
+        const float px[4] = {static_cast<float>(x.p0), static_cast<float>(y.p0), static_cast<float>(x.p1), static_cast<float>(y.p1)};
+        DrawSetup& s = rb.begin(dst, r, px, d.r3d->rect_nearest);
+        s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
+        s.stage[1].tex[0] = src;
+        if (depth) to_depth(s);
+        return rb.draw() && rb.flush();
+    }
+    float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     if (!fetch) {
         tc[0] /= static_cast<float>(src.width), tc[2] /= static_cast<float>(src.width);
         tc[1] /= static_cast<float>(src.height), tc[3] /= static_cast<float>(src.height);
     }
-    DrawSetup& s = rb.begin(dst, dr, tc, fetch ? d.r3d->rect_fetch : d.r3d->rect_sample);
+    DrawSetup& s = rb.begin(dst, r, tc, fetch ? d.r3d->rect_fetch : d.r3d->rect_sample);
     s.stage[1].tex[0] = src;
     P::Sampler& sm = s.stage[1].samp[0];
     sm.wrap[0] = sm.wrap[1] = sm.wrap[2] = abi::PipeWrap::kClampToEdge;
     sm.min = sm.mag = f, sm.mip = abi::PipeMipFilter::kNone;
     sm.min_lod = sm.max_lod = 0;
+    if (depth) to_depth(s);
     return rb.draw() && rb.flush();
 }
 

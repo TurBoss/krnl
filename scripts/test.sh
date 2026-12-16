@@ -117,6 +117,8 @@ test_arch() {
         '\[sh\] pthreads OK' \
         '\[sh\] debug OK' \
         '\[sh\] poll_waits OK' \
+        'thread [0-9]+: breakpoint at 0x[0-9a-f]+ main\+0x0' \
+        'process [0-9]+ ended, code 0' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \

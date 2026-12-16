@@ -7,6 +7,7 @@
 #include "core/util/range_heap.h"
 #include "core/vec.h"
 #include "drivers/fb_drv.h"
+#include "drivers/intel-common/hang.h"
 #include "drivers/intel-common/io.h"
 
 namespace fb::xe::eu {}
@@ -36,6 +37,11 @@ struct Mem {
     explicit operator bool() const { return size != 0; }
 };
 
+// GTT addresses, whole pages
+struct GttRange {
+    uint64_t at, end;
+};
+
 struct Device;
 struct Render;
 
@@ -53,6 +59,7 @@ struct Engine {
     bool     stale_tlb = false;
     bool     ok = false;
     bool   (*setup)(Device&) = nullptr; // first commands after a start
+    intel::HangWatch watch;
 };
 
 struct Display {
@@ -69,6 +76,7 @@ struct Device : FbDev, intel::Io {
     const Chip* chip = nullptr;
     uint32_t pte_base = 0;                // of the GTT in BAR0
     uint64_t gtt_size = 0;
+    uint32_t scratch_pte = 0;             // entry of everything nobody has allocated
     uint32_t pool = 0;                    // GTT address of FbDev::pixels, inside the CPU aperture
     volatile uint8_t* aperture = nullptr; // CPU view of `pool`
     uint64_t stolen = 0, stolen_size = 0; // memory the firmware set aside
@@ -146,6 +154,7 @@ inline bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoRe
 inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? false : no(d, why); }
 
 // ring.cc
+void engines_stop(Device& d);
 bool engine_start(Device& d, Engine& e);
 bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the engine is lost
 void ring_emit(Engine& e, uint32_t v);
@@ -153,6 +162,7 @@ void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
 bool engine_wait(Engine& e, uint32_t seqno);
 bool seqno_passed(const Engine& e, uint32_t seqno);
+bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: whether the fence is reached or lost
 bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it
 inline bool request_flush(Engine&) { return true; }
 inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); } // covers everything submitted
@@ -171,6 +181,8 @@ bool blt_init(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
+bool display_take(Device& d, uint32_t fb);
+bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);
 bool display_init(Device& d);
 

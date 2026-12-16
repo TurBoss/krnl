@@ -938,8 +938,8 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - Configuration: `rshd.password=` and `rshd.port=` (default 2323) from `/proc/cmdline`; `--password`,
   `--port`, `--once` from its arguments take precedence. Without a password it logs
   `rshd: remote login disabled (no rshd.password= on kernel command line)` and exits 0.
-- One task, non-blocking event loop over a growable `gpu::Vec<Session*>`; it sleeps 5 ms (20 ms without
-  sessions) when nothing moved. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is
+- One task, non-blocking event loop over a growable `gpu::Vec<Session*>`; when nothing moved it waits with
+  `kPoll` ([docs/poll.md](docs/poll.md)) for the listener and the descriptors of its sessions. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is
   exact. Per-direction backlogs (64 KiB) stop reading a source whose sink is slow.
 - Telnet (RFC 854): offers `WILL ECHO` and `WILL SGA`, refuses other options, skips subnegotiation,
   handles `IAC IAC`, maps `IP`/`EC`/`EL` to `Ctrl-C`/DEL/`Ctrl-U`. Input CR LF, CR NUL and bare LF become CR;
@@ -988,7 +988,9 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   (`aux[1]` ms). cons-srv waits on its UART IRQ, sets the 16550 FIFO trigger to 8 bytes and moves
   bytes received while it transmits to a staging queue, so input at full baud is not overrun.
   Interactive reads (`file_offset` 1) are parked until a line (cooked) or any byte (raw) arrives;
-  Ctrl-C answers them empty. Where the IRQ is missing, parked reads poll every 10 ms (100 ms with it).
+  Ctrl-C answers them empty. Where the IRQ is missing, parked reads poll every 10 ms; until the first IRQ
+  arrived the UART is checked once a second, and not at all without a UART. Reads of a PTY slave are parked
+  the same way. Before it writes a late answer the server asks with `kReplyQuery` whether the reader still waits.
 - **Shell**: input read past a newline is kept for the next line; `sh_print` waits for each write's
   reply, since 16 queued writes plus the one being transmitted would reuse an output chunk.
 - **Read offsets**: every text file honours the read's `file_offset`, so readers loop to EOF.
@@ -1158,11 +1160,13 @@ Not scaled yet:
 - **ACPI service** (`acpi/`): AML interpreter, resources, embedded controller, events and a client library for drivers. See [docs/acpi.md](docs/acpi.md).
 - **SCI polarity**: the x86 HALs set interrupts 9 to 11 to active-low whatever the MADT said. They use the polarity and trigger mode of the interrupt source overrides now.
 - **Services**: `kServeStreaming` marks one whose replies take as long as it takes. `usr::read_all()` reads services too; `usr::SharedPage` is the page it uses.
+- **Timeouts of repeated waits**: a timed wait that returned `kErrAgain` goes on with the rest of its timeout if the next system call of the thread is the same one; any other call ends it. A signal handler starts without the timeout of the call it interrupted, which gets it back afterwards. `kFutexWait` is not repeated: each call has its own timeout.
+- **Waiting for files**: `kPoll` waits for pipes, files of services and the end of a process, which is the hang-up of its open `/proc/<pid>/status`. See [docs/poll.md](docs/poll.md).
 - **Listen conversations** of net-srv wait up to 1 s for a connection, so `rshd` no longer asks every 20 ms.
 
 ## 40. Debugging User Processes
 
-- **`kDebug`**: one system call with a few operations to stop a process, read and change its registers and memory, and wait for events. Breakpoint lists, symbols and formats stay in user space (`user/libdbg`). See [docs/debugging.md](docs/debugging.md).
+- **`kDebug`**: one system call with a few operations to stop a process, read and change its registers and memory, and wait for events. Breakpoint lists, symbols and formats stay in user space (`user/libdbg`, used by the tool `dbg`). See [docs/debugging.md](docs/debugging.md).
 - **`Task::stopped`** has a bit for job control and one for the debugger. A stop leaves the reason a task waits for alone, so a blocked call completes normally later. The debugger hears of a stop once the last thread left its CPU (`task_left_cpu()`).
 - **Register tables** of the HALs name the bits a debugger may change (`RegDesc::writable`), so a register value cannot raise the privilege of a task.
 - **Breakpoints and steps**: the kernel reports the trap (`on_debug_trap()`) and sets the single-step bit of the CPU (`ctx_set_step`). On riscv64, mips64 and sparc64, which have none, the library places temporary breakpoints; there is no instruction emulation in the kernel.
