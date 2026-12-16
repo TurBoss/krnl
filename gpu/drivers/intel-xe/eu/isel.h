@@ -79,6 +79,7 @@ private:
     Vec<Pulled> pulled;
     // VUE written: output index per slot, header fields
     Vec<uint32_t> vue_out;
+    uint32_t dist_out[8] = {kNoV, kNoV, kNoV, kNoV, kNoV, kNoV, kNoV, kNoV}; // slots 2 and 3: output * 4 + component
     uint32_t point_out = kNoV, layer_out = kNoV, view_out = kNoV;
     // geometry shaders
     struct GsVertexIn { // an input vec4 of a vertex
@@ -170,6 +171,7 @@ private:
     Opnd send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header = false);
     Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
     void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2 = 0);
+    void plan_distances();
     void plan_vue();
     uint32_t bary_mode(const gpu::shader::Io& io) const;
     Opnd interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y); // x and y per 8 channels

@@ -96,6 +96,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
+    if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
     if (hw.storage_range) c.max_gfx_storage_bufs = P::kMaxGfxStorageBufs, c.max_storage_range = hw.storage_range;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;

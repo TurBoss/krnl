@@ -570,6 +570,14 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
     of g1.1.
   - `MaximumVPIndex` is the last view, the hardware takes index 0 for anything above it. It is 0 without a shader that writes
     the index.
+- **Cull distances** (`kPipeFeat2CullDistance`, Vulkan `shaderCullDistance`, GL_ARB_cull_distance; Gfx12 only so far): the
+  clipper tests the eight distances in VUE slots 2 and 3. Clip distance n stays component n, as the enable bits of the pipe
+  select it there, and cull distances take the free components (`Program::clip_mask`, `cull_mask`). Readers (geometry and
+  fragment shaders, stream output) need `Sem::kCullDist` vec4s in one piece: a vec4 that has a slot of its own is read from
+  there, one that shares a slot is written a second time behind the distances. `UserClipDistanceCullTestEnableBitmask` is
+  set in 3DSTATE_VS or 3DSTATE_GS, whichever is last, and forced to the same value in 3DSTATE_CLIP.
+- **Draws without a target:** drawing rectangle, guardband and null surface have the maximum size and all layers, so that
+  only the viewport and the scissor limit the draw.
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
   them with `gpu/core/util/bptc.h`.
