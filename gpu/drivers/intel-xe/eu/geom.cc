@@ -8,6 +8,8 @@
 // One URB entry holds the output of a primitive: the vertex count in 32 bytes of its own unless it is known at compile
 // time, then a bit per vertex that ends the strip after it, then the vertices, each a VUE of an even number of slots.
 // Gfx7.5 (elk_vec4_gs_visitor.cpp) has the vertex count in the header of the last message instead.
+//
+// With more than one invocation the channels are invocations of the same primitive, each with an URB entry of its own.
 
 #include "drivers/intel-xe/eu/isel.h"
 
@@ -25,7 +27,7 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 } // namespace
 
-// g0 header, g1 URB handles, the primitive id, a GRF of URB handles per input vertex, push constants
+// g0 header, g1 URB handles and invocation ids, the primitive id, a GRF of URB handles per input vertex, push constants
 const char* Isel::gs_prologue() {
     if (g.verx10 < 70) return "no geometry shaders on Gfx6 yet";
     if (!o.prev_vue) return "geometry shader without a vertex layout";
@@ -33,6 +35,11 @@ const char* Isel::gs_prologue() {
     const uint32_t nv = S::gs_prim_vertices(m.gs_in);
     uint32_t next = 2;
     for (size_t i = 0; i < m.inputs.size(); ++i) {
+        if (m.inputs[i].sem == S::Sem::kInvocationId) {
+            const Opnd id = vreg(new_v(1), Type::kUD);
+            emit(Op::kShr, id, phys(1, Type::kUD), imm(27, Type::kUD));
+            for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = id;
+        }
         if (m.inputs[i].sem != S::Sem::kPrimitiveId) continue;
         if (!p.gs_prim_id) p.gs_prim_id = true, ++next;
         for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = phys(2, Type::kUD);
@@ -48,7 +55,7 @@ const char* Isel::gs_prologue() {
         const uint32_t ns = S::op_info(x.op).srcs;
         for (uint32_t k = 0; k < ns; ++k) {
             const S::Src& s = x.src[k];
-            if (s.file != S::File::kInput || s.rel != S::kNoRel || m.inputs[s.index].sem == S::Sem::kPrimitiveId) continue;
+            if (s.file != S::File::kInput || s.rel != S::kNoRel || S::gs_prim_input(m.inputs[s.index].sem)) continue;
             bool seen = false;
             for (const GsVertexIn& e : need) seen |= e.input == s.index && e.vertex == s.buf;
             if (!seen) need.push({s.index, s.buf, S::kNoRel, 0, {}});
@@ -56,10 +63,16 @@ const char* Isel::gs_prologue() {
     }
     if (need.size() <= kPreload)
         for (GsVertexIn& e : need) {
-            gs_read(phys(gs.vertices + e.vertex, Type::kUD), e);
+            gs_read(gs_handle(e.vertex), e);
             gs.in.push(e);
         }
     return need.failed() || gs.in.failed() ? "out of memory" : gs_plan();
+}
+
+// URB handle of an input vertex. Invocations of one primitive share a dword per vertex instead of a GRF.
+Opnd Isel::gs_handle(uint32_t v) {
+    if (m.gs_invocations == 1) return phys(gs.vertices + v, Type::kUD);
+    return {scalar(grf(gs.vertices + v / 8, Type::kUD, v % 8 * 4)), kNoV};
 }
 
 uint32_t Isel::gs_slot(const S::Io& io) const {
@@ -74,6 +87,7 @@ uint32_t Isel::gs_slot(const S::Io& io) const {
 // g0 header with the URB handles, the primitive id, push constants, then the slots of every input vertex: a GRF each with
 // the vec4 of two primitives, or two to a GRF for a single one
 const char* Isel::gs_vec4_prologue() {
+    if (m.gs_invocations > 1) return "geometry shader invocations";
     uint32_t next = 1, last = 0;
     for (size_t i = 0; i < m.inputs.size(); ++i) {
         if (m.inputs[i].sem != S::Sem::kPrimitiveId) {
@@ -131,7 +145,7 @@ void Isel::gs_read(Opnd handle, GsVertexIn& e) {
 }
 
 Opnd Isel::gs_input(const S::Src& s, uint32_t comp) {
-    if (m.inputs[s.index].sem == S::Sem::kPrimitiveId) return input(s.index, comp);
+    if (S::gs_prim_input(m.inputs[s.index].sem)) return input(s.index, comp);
     auto same = [&](const GsVertexIn& e) {
         return e.input == s.index && e.vertex == s.buf && e.rel == s.rel && e.rel_comp == s.rel_comp;
     };
@@ -145,13 +159,13 @@ Opnd Isel::gs_input(const S::Src& s, uint32_t comp) {
         if (!gs.used.push(e)) fail("out of memory");
         return e.c[comp];
     }
-    Opnd h = phys(gs.vertices + s.buf, Type::kUD);
+    Opnd h = gs_handle(s.buf);
     if (s.rel != S::kNoRel) {
         const Opnd idx = vreg(temp_v(s.rel, s.rel_comp & 3), Type::kD), sel = vtmp(Type::kUD);
-        emit(Op::kMov, sel, phys(gs.vertices, Type::kUD)); // an index out of range reads vertex 0
+        emit(Op::kMov, sel, gs_handle(0)); // an index out of range reads vertex 0
         for (uint32_t k = 1; k < S::gs_prim_vertices(m.gs_in); ++k) {
             cmp(kCmZ, idx, imm(k - s.buf, Type::kD));
-            pmov(sel, phys(gs.vertices + k, Type::kUD));
+            pmov(sel, gs_handle(k));
         }
         h = sel;
     }
@@ -197,7 +211,7 @@ const char* Isel::gs_plan() {
     if (owords > kEntryOwords) return "geometry shader output exceeds a URB entry";
     if (p.vue_slots > 62) return "geometry shader vertex too large";
     p.gs_entry_rows = owords ? align(owords, 4) / 4 : 1;
-    p.gs_ctl_hwords = ctl / 2, p.gs_fixed = gs.fixed, p.gs_vertices = gs.guard && !gs.fixed ? max : gs.total;
+    p.gs_invocations = m.gs_invocations, p.gs_ctl_hwords = ctl / 2, p.gs_fixed = gs.fixed, p.gs_vertices = gs.guard && !gs.fixed ? max : gs.total;
     if (gs.fixed) {
         if (gs.cuts && !gs.words.resize(ctl * 4)) return "out of memory";
         for (uint32_t& w : gs.words) w = 0;

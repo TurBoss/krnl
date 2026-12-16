@@ -347,6 +347,11 @@ Opnd Isel::dst_comp(const S::Dst& d, uint32_t c) {
     return vreg(temp_v(d.index, c), Type::kUD);
 }
 
+void Isel::store(const S::Dst& d, uint32_t c, Opnd v) {
+    if (in_memory(d)) array_write(d, c, v);
+    else emit(Op::kMov, dst_comp(d, c), typed(v, Type::kUD));
+}
+
 void Isel::array_write(const S::Dst& d, uint32_t comp, Opnd val) {
     if (const ScratchArray* a = scratch_array(d.index)) return scratch_write(*a, d, comp, val);
     const S::TempArray* a = array_of(d.index);
@@ -759,6 +764,11 @@ void Isel::inst(const S::Inst& in) {
     case S::Op::kKill: kill(in); return;
     case S::Op::kEmit: gs_emit(); return;
     case S::Op::kEndPrim: gs_end_prim(); return;
+    case S::Op::kLdG: case S::Op::kStG: case S::Op::kLdS: case S::Op::kStS: mem_access(in); return;
+    case S::Op::kAtomG: case S::Op::kAtomS: mem_atomic(in); return;
+    case S::Op::kLdImg: case S::Op::kStImg: case S::Op::kAtomImg: image(in); return;
+    case S::Op::kBarrier: barrier(); return;
+    case S::Op::kMemBar: fence(); return;
     case S::Op::kRet:
         if (flow.empty()) {
             returned = true;
@@ -804,11 +814,7 @@ void Isel::inst(const S::Inst& in) {
             emit(Op::kMov, s, typed(v, Type::kF)).i.sat = true;
             v = s;
         }
-        if (in_memory(in.dst)) {
-            array_write(in.dst, c, v);
-        } else {
-            emit(Op::kMov, dst_comp(in.dst, c), typed(v, Type::kUD));
-        }
+        store(in.dst, c, v);
     }
 }
 
@@ -817,6 +823,11 @@ const char* Isel::run() {
     if (!tv.resize(size_t{nt} * 4) || !ov.resize(size_t{no} * 4)) return "out of memory";
     for (uint32_t& v : tv) v = kNoV;
     for (uint32_t& v : ov) v = kNoV;
+    if (m.stage == S::Stage::kCompute) {
+        const uint64_t n = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
+        if (n > uint64_t{simd} * kMaxCsThreads) return "workgroup needs too many threads";
+        p.simd = simd, p.many_threads = n > simd;
+    }
     if (const char* e = plan_constants()) return e;
     if (const char* e = prologue()) return e;
     plan_scratch();

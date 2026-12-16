@@ -91,16 +91,12 @@ struct Scheduler {
                 after(flag_r[w], k);
                 flag_w[w] = k + 1;
             }
-            if (is_send(i.op)) { // writes stay in order with every access to memory, sampling is free
-                if (!i.rlen()) {
-                    if (mem_w) depend(mem_w - 1, k, 1);
-                    after(mem_r, k);
-                    mem_w = k + 1;
-                } else if (i.sfid == kSfidDataCache || i.sfid == kSfidRenderCache) {
-                    if (mem_w) depend(mem_w - 1, k, 1);
-                    mem_r.push(k);
-                }
-            }
+            // writes stay in order with every access to memory, sampling is free
+            const bool memory = i.sfid == kSfidDataCache || i.sfid == kSfidRenderCache;
+            const uint8_t order = v.order || !is_send(i.op) ? v.order : !i.rlen() ? kOrderWrite : memory ? kOrderRead : 0;
+            if (order && mem_w) depend(mem_w - 1, k, 1);
+            if (order == kOrderWrite) after(mem_r, k), mem_w = k + 1;
+            if (order == kOrderRead) mem_r.push(k);
             N.defs(v, [&](uint32_t u) {
                 if (writer[u]) depend(writer[u] - 1, k, 1);
                 for (uint32_t r = read_head[u]; r; r = next[r - 1]) depend(static_cast<uint32_t>(readers[r - 1]), k, 1);

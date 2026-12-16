@@ -259,23 +259,15 @@ struct StageState {
     uint32_t push = 0;               // push constant buffer offset
 };
 
-// Push buffer: eu::Program::push vec4s gathered from the constant buffers and the driver values.
+// Writes eu::Program::push vec4s, gathered from the constant buffers and the driver values, to the state at offset out.
 // copied: the command streamer fills in some of them, copy(b, to, from) with the state offset and GPU address of a dword
 template <class Copy>
-bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
-    if (!p.push_regs) return true;
-    uint32_t* q = nullptr;
-    out = b.alloc(p.push_regs * 32, 32, &q);
-    if (!q) return false;
+void push_data(Batch& b, const eu::Program& p, const HwCbuf* cb, const HwCbuf& drv, uint32_t out, bool& copied, Copy&& copy) {
     for (uint32_t k = 0; k < p.push.size() && k < 2 * p.push_regs; ++k) {
         const eu::PushRef& r = p.push[k];
         uint32_t* dst = &b.state[out / 4 + 4 * k];
-        if (r.binding == eu::kDriverCb) {
-            for (uint32_t c = 0; c < 4; ++c) dst[c] = drv[c];
-            continue;
-        }
-        if (r.binding >= P::kMaxCbufs) continue;
-        const HwCbuf& c = cb[r.binding];
+        if (r.binding != eu::kDriverCb && r.binding >= P::kMaxCbufs) continue;
+        const HwCbuf& c = r.binding == eu::kDriverCb ? drv : cb[r.binding];
         const uint64_t at = uint64_t{r.vec4} * 16;
         if (at >= c.bytes) continue; // beyond the bound range: zero, also the rest of a vec4
         const uint32_t n = c.bytes - at < 16 ? static_cast<uint32_t>(c.bytes - at) / 4 : 4;
@@ -288,25 +280,31 @@ bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint
             for (uint32_t w = 0; w < n; ++w) copy(b, out + 16 * k + 4 * w, c.addr + at + 4 * w);
         }
     }
+}
+
+template <class Copy>
+bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
+    if (!p.push_regs) return true;
+    uint32_t* q = nullptr;
+    out = b.alloc(p.push_regs * 32, 32, &q);
+    if (q) push_data(b, p, cb, {reinterpret_cast<const uint8_t*>(drv), 0, 16}, out, copied, copy);
     return !b.oom;
 }
 
-// Surface states and binding table of one stage. Hw describes the generation: kSurf and kAddr are the size of
+// Surface states and binding table of one stage with nrt render targets. Hw describes the generation: kSurf and kAddr are the size of
 // RENDER_SURFACE_STATE and the place of the address in it, surf() and raw() fill it, sampler() and border() the others.
 template <class Hw>
-bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
+bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
                     StageState& st) {
-    const bool fs = p.stage == S::Stage::kFragment;
     for (uint32_t i = 0; i < st.nbt; ++i) b.state[st.bt / 4 + i] = null_ss;
-    if (fs)
-        for (uint32_t i = 0; i < s.nrt && i < st.nbt; ++i) {
-            if (!s.rt[i].bound()) continue; // unbound target keeps the null surface
-            uint32_t* q = nullptr;
-            const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
-            if (!q) return false;
-            Hw::surf(q, s.rt[i], true);
-            b.state[st.bt / 4 + i] = off;
-        }
+    for (uint32_t i = 0; i < nrt && i < st.nbt; ++i) {
+        if (!rt[i].bound()) continue; // unbound target keeps the null surface
+        uint32_t* q = nullptr;
+        const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+        if (!q) return false;
+        Hw::surf(q, rt[i], true);
+        b.state[st.bt / 4 + i] = off;
+    }
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
         if (!(p.tex_mask >> u & 1)) continue;
         uint32_t* q = nullptr;
@@ -352,6 +350,12 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const e
     for (uint32_t u = 0; u < n; ++u)
         if (p.tex_mask >> u & 1) Hw::sampler(&b.state[st.samplers / 4 + 4 * u], bind.samp[u], bind.tex[u], border[u]);
     return !b.oom;
+}
+
+template <class Hw>
+bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
+                    StageState& st) {
+    return stage_surfaces<Hw>(b, s.rt, p.stage == S::Stage::kFragment ? s.nrt : 0, bind, p, null_ss, st);
 }
 
 // Fragment input k reads the VUE slot of the matching vertex output (-1: none).

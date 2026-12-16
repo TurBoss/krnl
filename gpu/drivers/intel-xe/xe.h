@@ -156,6 +156,7 @@ Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible); // from the driver's
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = true;  // 64-bit addresses in commands and state
 inline constexpr bool kStencilW = false; // stencil buffers are Y-tiled
+inline constexpr bool kCompute = true;  // whether the driver has emit_compute()
 inline uint32_t verx10(const Device&) { return 120; }
 inline FbDev& fbdev(Device& d) { return d.base; }
 inline const FbDev& fbdev(const Device& d) { return d.base; }

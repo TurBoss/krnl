@@ -30,7 +30,9 @@ struct VInst {
     Inst i;
     uint32_t vd = kNoV, vs[3] = {kNoV, kNoV, kNoV};
     bool partial = false; // leaves parts of the GRFs it writes unchanged whatever the channel mask: the def also reads
+    uint8_t order = 0;    // kOrder*: place among the memory accesses of compute shaders
 };
+inline constexpr uint8_t kOrderRead = 1, kOrderWrite = 2; // reads pass each other, nothing passes a write or barrier
 bool def_reads(const VInst& v);
 const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges, Vec<uint32_t>& block_of);
 

@@ -1,4 +1,4 @@
-// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc and geom.cc
+// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc and compute.cc
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -123,6 +123,7 @@ private:
     Opnd push_const(uint32_t slot, uint32_t comp, Type t);
     bool overlaps(const gpu::shader::Inst& in) const;
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
+    void store(const gpu::shader::Dst& d, uint32_t c, Opnd v);
 
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
     void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);
@@ -140,6 +141,7 @@ private:
     const char* vs_vec4_prologue();
     const char* epilogue();
     Opnd input(uint32_t idx, uint32_t comp);
+    bool used_inputs(Vec<uint8_t>& used) const; // components read anywhere
     Opnd pulled_comp(const gpu::shader::Src& s, uint32_t comp);
     void tex(const gpu::shader::Inst& in);
     Opnd cube_lod(const Opnd p[3], const Opnd g[2][3], Opnd size);
@@ -169,6 +171,7 @@ private:
     // geom.cc
     const char* gs_prologue();
     const char* gs_plan();
+    Opnd gs_handle(uint32_t v);
     const char* gs_vec4_prologue();
     uint32_t gs_slot(const gpu::shader::Io& io) const; // kNoV: the vertex shader does not write it
     void gs_read(Opnd handle, GsVertexIn& e);
@@ -181,6 +184,24 @@ private:
     void gs_end_prim();
     void gs_write_cuts();
     void gs_end();
+
+    // compute.cc
+    const char* cs_prologue();
+    void cs_end();
+    void sync(uint8_t fn);
+    void fence();
+    void barrier();
+    bool slm_range(Opnd a, uint32_t bytes, bool& pred);
+    Opnd selected(Opnd v, bool pred);
+    void mem_access(const gpu::shader::Inst& in);
+    void mem_atomic(const gpu::shader::Inst& in);
+    void atomic_result(const gpu::shader::Inst& in, Opnd old);
+    void image(const gpu::shader::Inst& in);
+    Opnd calc(Op op, Type t, Opnd a, Opnd b = {}, Opnd c = {});
+    Opnd power(Opnd x, float e);
+    Opnd unpack_channel(const ImageAccess& ia, Opnd raw, uint32_t k);
+    Opnd pack_texel(const ImageAccess& ia, const Opnd v[4]);
+    Opnd pack_ufloat(Opnd x, uint32_t man);
 };
 
 } // namespace fb::xe::eu::cg

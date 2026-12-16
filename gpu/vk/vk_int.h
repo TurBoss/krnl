@@ -64,6 +64,8 @@ struct FormatInfo {
 };
 const FormatInfo& format_info(VkFormat f);
 VkFormatProperties format_props(const Conn& c, VkFormat f);
+// Sample counts of 2D optimal tiling images as attachments and, with sampled, also as textures
+VkSampleCountFlags sample_counts(const Conn& c, bool sampled);
 
 // --- Objects ---
 struct Memory {
@@ -93,7 +95,7 @@ struct Image {
     VkImageType type = VK_IMAGE_TYPE_2D;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent3D extent{1, 1, 1};
-    uint32_t levels = 1, layers = 1;
+    uint32_t levels = 1, layers = 1, samples = 1;
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     VkImageUsageFlags usage = 0;
     VkImageCreateFlags flags = 0;
@@ -191,11 +193,12 @@ struct StageProgram {
 struct Pipeline {
     VkPipelineBindPoint bind = VK_PIPELINE_BIND_POINT_GRAPHICS;
     PipelineLayout* layout = nullptr;
-    StageProgram vs, fs, cs;
+    StageProgram vs, gs, fs, cs;
     // fixed state; dynamic state bits select the command buffer values instead
     uint32_t dynamic = 0; // 1 << VkDynamicState
     abi::PipePrim prim = abi::PipePrim::kTriangles;
     bool prim_ok = true, restart = false, discard = false;
+    uint32_t samples = 1, sample_mask = ~0u, sample_flags = 0; // flags: abi::kPipeMs*
     Vec<VkVertexInputBindingDescription> bindings;
     Vec<VkVertexInputAttributeDescription> attribs;
     VkViewport viewport{};
@@ -208,7 +211,7 @@ struct Pipeline {
 
 // Translated shader stages by SPIR-V, entry, stage and specialization; records are
 // {u64 key[2], u32 bytes, blob padded to 4 bytes}, the blob is the reflection and the IR wire format.
-constexpr uint8_t kCacheFormat = 2; // pipelineCacheUUID[11]: bumped when the record blob layout changes
+constexpr uint8_t kCacheFormat = 3; // pipelineCacheUUID[11]: bumped when the record blob layout changes
 struct PipelineCache {
     uint8_t uuid[VK_UUID_SIZE]{};
     Vec<uint8_t> data;
