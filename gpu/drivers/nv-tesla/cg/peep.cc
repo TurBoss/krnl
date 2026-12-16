@@ -102,6 +102,21 @@ template <class Match, class Apply> const char* fuse_pairs(Lir& L, unsigned ys_m
 
 } // namespace
 
+// "st b32 l[off] $r" without predicate or address register: off, else -1
+int64_t st_l_off(const LInst& in) {
+    if (in.kind != Kind::kNormal || (in.bits & ~(Insn{0xffff} << 9)) != g80::st_l(0, 0)) return -1;
+    return (lo(in.bits) >> 9) & 0xffff;
+}
+// Any l[] access: its byte range [a, b), the whole space for addressed ones; false for others
+bool l_range(const LInst& in, uint32_t& a, uint32_t& b) {
+    const uint32_t l = lo(in.bits), h = hi(in.bits);
+    if (in.kind != Kind::kNormal || (l & 0xf0000003u) != 0xd0000001u || ((h >> 29) != 2 && (h >> 29) != 3)) return false;
+    const uint32_t sz = (h >> 21) & 7, n = sz == 5 ? 16 : sz == 4 ? 8 : 4;
+    if ((l & 0x0c000000u) || (h & 4)) a = 0, b = ~0u; // $a relative
+    else a = (l >> 9) & 0xffff, b = a + n;
+    return true;
+}
+
 // Definitions dead after their instruction go, repeated for the inputs of the removed ones (zero initialized
 // temps overwritten before any read, unused results)
 const char* drop_dead(Lir& L) {
@@ -135,6 +150,118 @@ const char* drop_dead(Lir& L) {
             if (!dead[i]) L.code[w++] = L.code[i];
         if (!L.code.resize(w)) return "out of memory";
     }
+    return nullptr;
+}
+
+// Stores of 4 (2) words to l[16k] (l[8k]) in one block become one b128 (b64) store of a register tuple at the last
+// of them (Mesa nv50 MemoryOpt combineSt): values with one def and one use are computed into the tuple, others copied
+const char* vector_stores(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    const size_t nv = L.vregs.size(), n = L.code.size();
+    Vec<uint32_t> ndef, nuse, defat;
+    if (!ndef.resize(nv) || !nuse.resize(nv) || !defat.resize(nv)) return "out of memory";
+    for (size_t v = 0; v < nv; ++v) ndef[v] = nuse[v] = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const LInst& in = L.code[i];
+        for_defs(in, [&](uint32_t v) { ++ndef[v], defat[v] = static_cast<uint32_t>(i); });
+        for (unsigned k = 0; k < kSlots; ++k)
+            if (in.slot[k].v != kNoV && !((in.defs >> k) & 1)) ++nuse[in.slot[k].v];
+        for (uint32_t k = 0; k < in.imp_n; ++k) ++nuse[L.imp[in.imp_off + k]];
+    }
+    struct Group {
+        uint32_t member[4], base;
+        uint8_t words, into; // into: bit per member whose value def writes the tuple
+    };
+    Vec<uint8_t> act; // 0 kept, 1 merged away, 2 the last member: the group's store goes here
+    Vec<uint32_t> gidx;
+    Vec<Group> grp;
+    if (!act.resize(n) || !gidx.resize(n)) return "out of memory";
+    for (uint8_t& a : act) a = 0;
+    for (size_t b = 0; b < lv.nb; ++b) {
+        const uint32_t end = lv.bstart[b + 1];
+        for (uint32_t i = lv.bstart[b]; i < end; ++i) {
+            const int64_t off = st_l_off(L.code[i]);
+            if (off < 0 || act[i]) continue;
+            for (uint8_t words = 4; words >= 2; words = static_cast<uint8_t>(words / 2)) {
+                const uint32_t base = static_cast<uint32_t>(off) & ~(4u * words - 1);
+                uint32_t mem[4] = {}, last = i;
+                uint8_t have = 0;
+                for (uint32_t j = i; j < end && have != (1u << words) - 1; ++j) {
+                    uint32_t a0, a1;
+                    if (!l_range(L.code[j], a0, a1) || a1 <= base || a0 >= base + 4 * words) continue;
+                    const int64_t o = st_l_off(L.code[j]);
+                    if (o < 0 || act[j]) break;
+                    const uint32_t w = static_cast<uint32_t>(o - base) / 4;
+                    const Ref r = L.code[j].slot[0];
+                    if (((have >> w) & 1) || r.v == kNoV || L.vregs[r.v].size != 1 || r.sub || r.half) break;
+                    mem[w] = j, last = j, have |= static_cast<uint8_t>(1u << w);
+                }
+                if (have != (1u << words) - 1) continue;
+                uint8_t into = 0, copies = 0;
+                bool ok = true;
+                for (uint8_t k = 0; k < words && ok; ++k) {
+                    const uint32_t v = L.code[mem[k]].slot[0].v, d = defat[v];
+                    const LInst& x = L.code[d];
+                    if (ndef[v] == 1 && nuse[v] == 1 && d >= lv.bstart[b] && d < mem[k] && x.kind == Kind::kNormal && x.defs == 1 &&
+                        x.slot[0].v == v && !x.partial && !x.predicated() && L.vregs[v].fixed < 0) {
+                        into |= static_cast<uint8_t>(1u << k);
+                        continue;
+                    }
+                    ++copies; // the copy at the last member reads the value: no redefinition up to there
+                    for (uint32_t j = mem[k] + 1; j < last && ok; ++j) for_defs(L.code[j], [&](uint32_t u) { ok &= u != v; });
+                }
+                if (!ok || copies + 1 >= words) continue;
+                Group g{{}, base, words, into};
+                for (uint8_t k = 0; k < words; ++k) g.member[k] = mem[k], act[mem[k]] = 1;
+                act[last] = 2, gidx[last] = static_cast<uint32_t>(grp.size());
+                if (!grp.push(g)) return "out of memory";
+                break;
+            }
+        }
+    }
+    if (grp.empty()) return nullptr;
+    const uint32_t first_tuple = static_cast<uint32_t>(L.vregs.size());
+    Vec<uint32_t> tuple;
+    if (!tuple.resize(grp.size())) return "out of memory";
+    for (size_t gi = 0; gi < grp.size(); ++gi) {
+        const Group& g = grp[gi];
+        tuple[gi] = L.vreg(g.words);
+        for (uint8_t k = 0; k < g.words; ++k)
+            if ((g.into >> k) & 1) {
+                LInst& x = L.code[defat[L.code[g.member[k]].slot[0].v]];
+                x.slot[0] = Ref{tuple[gi], k, 0}, x.partial = true;
+            }
+    }
+    Vec<LInst> out;
+    for (size_t i = 0; i < n; ++i) {
+        if (act[i] == 1) continue;
+        if (act[i] == 0) {
+            if (!out.push(L.code[i])) return "out of memory";
+            continue;
+        }
+        const Group& g = grp[gidx[i]];
+        const uint32_t t = tuple[gidx[i]];
+        for (uint8_t k = 0; k < g.words; ++k) {
+            if ((g.into >> k) & 1) continue;
+            LInst mv;
+            mv.bits = g80::mov(0, 0), mv.defs = 1, mv.partial = true;
+            mv.slot[0] = Ref{t, k, 0}, mv.slot[1] = L.code[g.member[k]].slot[0];
+            if (!out.push(mv)) return "out of memory";
+        }
+        LInst st = L.code[i];
+        st.bits = (g80::st_l(g.base, 0) & ~(Insn{7} << 53)) | Insn{g.words == 4 ? 5u : 4u} << 53; // b128 / b64
+        st.slot[0] = Ref{t, 0, 0};
+        if (!out.push(st)) return "out of memory";
+    }
+    // The first write of each tuple starts its value
+    Vec<uint8_t> started;
+    if (!started.resize(L.vregs.size() - first_tuple) || L.vregs.failed()) return "out of memory";
+    for (uint8_t& x : started) x = 0;
+    for (LInst& in : out)
+        if ((in.defs & 1) && in.slot[0].v != kNoV && in.slot[0].v >= first_tuple && !started[in.slot[0].v - first_tuple])
+            started[in.slot[0].v - first_tuple] = 1, in.partial = false;
+    L.code = static_cast<Vec<LInst>&&>(out);
     return nullptr;
 }
 

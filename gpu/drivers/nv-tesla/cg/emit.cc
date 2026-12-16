@@ -92,6 +92,7 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
     if (!e) e = cg::select(loop ? looped : m, o, L, p);
     cg::Vec<uint8_t> phys;
     if (!e) e = cg::drop_dead(L);
+    if (!e) e = cg::vector_stores(L);
     if (!e) e = cg::fuse_conditions(L);
     if (!e) e = cg::coalesce(L);
     if (!e && m.stage == gpu::shader::Stage::kVertex) e = cg::fuse_outputs(L);
