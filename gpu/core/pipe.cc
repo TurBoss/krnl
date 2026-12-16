@@ -126,4 +126,42 @@ void sample_position(const abi::PipeCaps& c, uint32_t samples, uint32_t i, float
     xy[0] = sample_positions(samples)[i][0], xy[1] = sample_positions(samples)[i][1];
 }
 
+BlitSpan blit_span(const Blit& b, uint32_t axis, uint32_t dst_size, uint32_t src_size) {
+    const int64_t d0 = b.dst[axis], d1 = b.dst[axis + 2], s0 = b.src[axis], s1 = b.src[axis + 2];
+    if (d0 == d1 || s0 == s1) return {};
+    const uint32_t clip = axis ? b.clip.y : b.clip.x;
+    const int64_t end = int64_t{clip} + (axis ? b.clip.h : b.clip.w);
+    int64_t p0 = d0 < d1 ? d0 : d1, p1 = d0 < d1 ? d1 : d0;
+    p0 = p0 < clip ? clip : p0, p1 = p1 > end ? end : p1;
+    if (p1 > dst_size) p1 = dst_size;
+    const double scale = static_cast<double>(s1 - s0) / static_cast<double>(d1 - d0); // edges up to INT_MAX stay exact
+    const auto at = [&](double p) { return static_cast<double>(s0) + (p - static_cast<double>(d0)) * scale; };
+    const auto in = [&](int64_t p) { const double s = at(static_cast<double>(p) + 0.5); return s >= 0.0 && s < src_size; };
+    while (p0 < p1 && !in(p0)) ++p0;
+    while (p0 < p1 && !in(p1 - 1)) --p1;
+    if (p0 >= p1) return {};
+    return {static_cast<uint32_t>(p0), static_cast<uint32_t>(p1), static_cast<float>(at(static_cast<double>(p0))),
+            static_cast<float>(at(static_cast<double>(p1)))};
+}
+
+BlitSteps blit_steps(const Blit& b, uint32_t axis, uint32_t p0, uint32_t p1, uint32_t src_size) {
+    int64_t d0 = b.dst[axis], d1 = b.dst[axis + 2], s0 = b.src[axis], s1 = b.src[axis + 2];
+    if (d0 > d1) d0 = b.dst[axis + 2], d1 = b.dst[axis], s0 = b.src[axis + 2], s1 = b.src[axis];
+    const bool down = s0 > s1; // counted from the end that reads the lowest texel
+    const uint64_t div = 2 * static_cast<uint64_t>(d1 - d0), len = static_cast<uint64_t>(down ? s0 - s1 : s1 - s0);
+    const int64_t origin = down ? int64_t{p1} - 1 : p0;
+    const uint64_t half = 2 * static_cast<uint64_t>(down ? d1 - 1 - origin : origin - d0) + 1;
+    // half * len / div without 128 bit products
+    uint64_t quot = 0, rest = 0;
+    for (uint32_t i = 64; i--;) {
+        quot *= 2, rest *= 2;
+        if (half >> i & 1) quot += len / div, rest += len % div;
+        for (; rest >= div; rest -= div) ++quot;
+    }
+    uint32_t shift = 0;
+    while ((div >> shift) * (uint64_t{src_size} + 1) > 0xffffffffu) ++shift;
+    return {static_cast<int32_t>(origin), static_cast<int32_t>((down ? s1 : s0) + static_cast<int64_t>(quot)),
+            static_cast<uint32_t>(2 * len >> shift), static_cast<uint32_t>(rest >> shift), static_cast<uint32_t>(div >> shift)};
+}
+
 } // namespace gpu::pipe
