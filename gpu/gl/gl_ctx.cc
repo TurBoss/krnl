@@ -5842,6 +5842,13 @@ void glGetBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, void* d
 }
 
 void glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params) {
+    GLint64 v = 0;
+    const ErrScope err;
+    glGetBufferParameteri64v(target, pname, &v);
+    if (params && err.ok()) *params = v > 0x7fffffff ? 0x7fffffff : static_cast<GLint>(v);
+}
+
+void glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64* params) {
     if (begin_reject()) return;
     if (!params) return;
     const GlBuffer* bp = target_buf(target);
@@ -5849,14 +5856,14 @@ void glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params) {
     // Access of glMapBuffer mappings; glMapBufferRange ones report the one their bits allow
     const GLbitfield rw = bp->map_access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT);
     switch (pname) {
-    case GL_BUFFER_SIZE:         *params = static_cast<GLint>(bp->size); break;
+    case GL_BUFFER_SIZE:         *params = static_cast<GLint64>(bp->size); break;
     case GL_BUFFER_USAGE:        *params = static_cast<GLint>(bp->usage ? bp->usage : GL_STATIC_DRAW); break;
     case GL_BUFFER_MAPPED:       *params = bp->mapped; break;
     case GL_BUFFER_ACCESS:       *params = static_cast<GLint>(rw == GL_MAP_READ_BIT ? GL_READ_ONLY
                                                               : rw == GL_MAP_WRITE_BIT ? GL_WRITE_ONLY : GL_READ_WRITE); break;
     case GL_BUFFER_ACCESS_FLAGS: *params = static_cast<GLint>(bp->map_access); break;
-    case GL_BUFFER_MAP_OFFSET:   *params = static_cast<GLint>(bp->map_off); break;
-    case GL_BUFFER_MAP_LENGTH:   *params = static_cast<GLint>(bp->map_len); break;
+    case GL_BUFFER_MAP_OFFSET:   *params = static_cast<GLint64>(bp->map_off); break;
+    case GL_BUFFER_MAP_LENGTH:   *params = static_cast<GLint64>(bp->map_len); break;
     default:                     set_err(GL_INVALID_ENUM); break;
     }
 }
@@ -6541,10 +6548,10 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const bool up = read_up(g);
     auto src_x = static_cast<uint32_t>(cx0), src_y = static_cast<uint32_t>(up ? cy0 : static_cast<int32_t>(fb_h) - cy1);
     const uint32_t words = fmt_words(zf);
-    // Reads address levels, but no layers: those go through a scratch image
+    // Reads take plain surfaces: images inside a texture go through a scratch one
     GlImagePlace at = depth || stencil ? fb_zs_place(g) : fb_color_place(g);
     uint32_t scratch = 0u;
-    if (at.layer) {
+    if (at.part) {
         if (!(scratch = gem_new(static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h), zf))) return set_err(GL_OUT_OF_MEMORY);
         const int32_t d[4] = {0, 0, clip_w, clip_h};
         const int32_t s[4] = {cx0, static_cast<int32_t>(src_y), cx1, static_cast<int32_t>(src_y) + clip_h};
@@ -6739,6 +6746,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glGetBooleani_v, glGetBooleanIndexedvEXT),
         GL_PROC(glGetIntegerIndexedvEXT),
         GL_PROC_ALIAS(glGetIntegeri_v, glGetIntegerIndexedvEXT),
+        GL_PROC(glGetInteger64i_v),
         GL_PROC(glIsEnabledIndexedEXT),
         GL_PROC_ALIAS(glIsEnabledi, glIsEnabledIndexedEXT),
         GL_PROC(glClampColor),
@@ -6944,6 +6952,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glGenerateMipmapEXT, glGenerateMipmap),
         GL_PROC(glGetBooleanv),
         GL_PROC(glGetBufferParameteriv),
+        GL_PROC(glGetBufferParameteri64v),
         GL_PROC_ALIAS(glGetBufferParameterivARB, glGetBufferParameteriv),
         GL_PROC(glGetBufferPointerv),
         GL_PROC_ALIAS(glGetBufferPointervARB, glGetBufferPointerv),
@@ -7213,6 +7222,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glFramebufferTexture3D),
         GL_PROC_ALIAS(glFramebufferTexture3DEXT, glFramebufferTexture3D),
         GL_PROC(glFramebufferTextureLayer),
+        GL_PROC(glFramebufferTexture),
         GL_PROC(glFramebufferRenderbuffer),
         GL_PROC_ALIAS(glFramebufferRenderbufferEXT, glFramebufferRenderbuffer),
         GL_PROC(glGetFramebufferAttachmentParameteriv),

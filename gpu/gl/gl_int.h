@@ -413,6 +413,7 @@ struct GlAttach {
     uint32_t name, level;
     GLenum   textarget;
     uint32_t layer;     // 3D texture slice (zoffset) or cube map face
+    bool     layered;   // all layers (glFramebufferTexture)
 };
 
 struct GlFbo {
@@ -437,6 +438,7 @@ struct GlTexRt {
 // Where the image of an attachment lies in its storage
 struct GlImagePlace {
     uint32_t handle, level, layer;
+    bool part = false; // one image of a mipmapped or layered texture
 };
 
 struct GlFbView {
@@ -973,7 +975,7 @@ bool gs_active(); // the program in use has a geometry shader
 constexpr GLenum kNoDrawClass = 0xffffffffu;
 GLenum glsl_draw_class(GLenum mode);
 void xfb_buffer_deleted(uint32_t id);
-bool xfb_indexed(GLenum target, GLuint index, GLint& v);
+bool xfb_indexed(GLenum target, GLuint index, GLint64& v);
 uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
 uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
 uint32_t glsl_capture_buffers(); // buffers the program in use records to, 0 without captured varyings
@@ -983,7 +985,7 @@ bool ubo_ok();
 size_t ubo_range(const GlUboBinding& b);
 void ubo_buffer_deleted(uint32_t id);
 bool ubo_is_bound(uint32_t id);
-bool ubo_indexed(GLenum target, GLuint index, GLint& v); // as xfb_indexed
+bool ubo_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
 bool ubo_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
 void ubo_bind(GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
 bool ubo_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v);

@@ -65,14 +65,14 @@ void xfb_buffer_deleted(uint32_t id) {
 }
 
 // glGet{Integer,Boolean}IndexedvEXT of the binding points; false when target is none of their states
-bool xfb_indexed(GLenum target, GLuint index, GLint& v) {
+bool xfb_indexed(GLenum target, GLuint index, GLint64& v) {
     if (target != GL_TRANSFORM_FEEDBACK_BUFFER_BINDING && target != GL_TRANSFORM_FEEDBACK_BUFFER_START &&
         target != GL_TRANSFORM_FEEDBACK_BUFFER_SIZE)
         return false;
     if (!xfb_ok()) return false;
     if (index >= abi::kPipeMaxStreamBuffers) return set_err(GL_INVALID_VALUE), true;
     const GlXfbBinding& b = ctx().xfb.bind[index];
-    v = static_cast<GLint>(target == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING ? b.buf
+    v = static_cast<GLint64>(target == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING ? b.buf
                            : target == GL_TRANSFORM_FEEDBACK_BUFFER_START ? b.off : b.size);
     return true;
 }

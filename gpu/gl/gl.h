@@ -519,6 +519,7 @@ GLboolean      glIsEnabledIndexedEXT(GLenum target, GLuint index);
 void           glColorMaskIndexedEXT(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a);
 void           glGetBooleanIndexedvEXT(GLenum target, GLuint index, GLboolean* data);
 void           glGetIntegerIndexedvEXT(GLenum target, GLuint index, GLint* data);
+void           glGetInteger64i_v(GLenum target, GLuint index, GLint64* data);
 void           glBlendEquationiARB(GLuint buf, GLenum mode);
 void           glBlendEquationSeparateiARB(GLuint buf, GLenum modeRGB, GLenum modeAlpha);
 void           glBlendFunciARB(GLuint buf, GLenum src, GLenum dst);
@@ -679,6 +680,7 @@ void      glGetBufferPointerv(GLenum target, GLenum pname, GLvoid** params);
 GLboolean glIsBuffer(GLuint buffer);
 void      glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, GLvoid* data);
 void      glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params);
+void      glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64* params);
 
 // GL 1.4 / 1.5 entry points
 void      glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha);
@@ -1388,6 +1390,7 @@ void   glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget
 void   glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level,
                               GLint zoffset);
 void   glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer);
+void   glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLint level);
 void   glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget, GLuint renderbuffer);
 void   glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint* params);
 GLenum glCheckFramebufferStatus(GLenum target);

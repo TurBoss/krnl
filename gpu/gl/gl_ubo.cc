@@ -33,12 +33,12 @@ bool ubo_is_bound(uint32_t id) {
     return false;
 }
 
-bool ubo_indexed(GLenum target, GLuint index, GLint& v) {
+bool ubo_indexed(GLenum target, GLuint index, GLint64& v) {
     if (target != GL_UNIFORM_BUFFER_BINDING && target != GL_UNIFORM_BUFFER_START && target != GL_UNIFORM_BUFFER_SIZE) return false;
     if (!ubo_ok()) return false;
     if (index >= kMaxUboBindings) return set_err(GL_INVALID_VALUE), true;
     const GlUboBinding& b = ctx().ubo.bind[index];
-    v = static_cast<GLint>(target == GL_UNIFORM_BUFFER_BINDING ? b.buf : target == GL_UNIFORM_BUFFER_START ? b.off : b.size);
+    v = static_cast<GLint64>(target == GL_UNIFORM_BUFFER_BINDING ? b.buf : target == GL_UNIFORM_BUFFER_START ? b.off : b.size);
     return true;
 }
 
