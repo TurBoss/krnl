@@ -515,6 +515,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = kGcnMaxImages;
     c.max_texel_buffer = kGcnMaxTexelBuffer;
     c.max_gather_comps = 4u; // TG4 with offsets on every target and format, LODQ
+    c.max_aniso = 16u; // MAX_ANISO_RATIO 16:1
     c.max_point_size = f32_bits(kGcnMaxPointSize);
     c.max_line_width = f32_bits(kGcnMaxPointSize);
 }
