@@ -3475,8 +3475,13 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
 }
 
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
+    const bool vector = pname == GL_TEXTURE_SWIZZLE_RGBA || pname == GL_TEXTURE_BORDER_COLOR;
+    if (vector && ctx().rec_list_id) { // lists hold the vector form, as in other implementations
+        const GLfloat v[4] = {param, 0.0f, 0.0f, 0.0f};
+        return glTexParameterfv(target, pname, v);
+    }
     if (gl_compile([=] { glTexParameterf(target, pname, param); })) return;
-    if (pname == GL_TEXTURE_SWIZZLE_RGBA || pname == GL_TEXTURE_BORDER_COLOR) return set_err(GL_INVALID_ENUM);
+    if (vector) return set_err(GL_INVALID_ENUM);
     glTexParameterfv(target, pname, &param);
 }
 
