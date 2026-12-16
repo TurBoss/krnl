@@ -74,6 +74,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.fullDrawIndexUint32 = VK_TRUE;
     s.imageCubeArray = (f & abi::kPipeFeatTexCubeArray) ? VK_TRUE : VK_FALSE;
     s.independentBlend = (f & abi::kPipeFeatIndepBlend) ? VK_TRUE : VK_FALSE;
+    s.dualSrcBlend = (f & abi::kPipeFeatDualSrc) ? VK_TRUE : VK_FALSE;
     s.logicOp = VK_TRUE;
     s.multiDrawIndirect = VK_TRUE;
     s.drawIndirectFirstInstance = VK_TRUE;
@@ -296,7 +297,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxPerStageDescriptorSampledImages = units;
     l.maxPerStageDescriptorStorageImages = simg;
     l.maxPerStageDescriptorInputAttachments = fetch ? fetch / 2 : units;
-    l.maxPerStageResources = tex_units + 15 + (c.max_gfx_storage_bufs ? sbufs : 0) + (c.max_targets ? c.max_targets : 1u);
+    // the required minimum: the per-type limits and colour attachments, at most 128 (types may share units)
+    const uint32_t res = units + 15 + sbufs + simg + l.maxPerStageDescriptorInputAttachments + (c.max_targets ? c.max_targets : 1u);
+    l.maxPerStageResources = res < 128 ? res : 128u;
     l.maxDescriptorSetSamplers = l.maxDescriptorSetSampledImages = 4096;
     l.maxDescriptorSetUniformBuffers = 4096;
     l.maxDescriptorSetUniformBuffersDynamic = 4096;
@@ -315,6 +318,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     }
     l.maxFragmentOutputAttachments = c.max_targets ? c.max_targets : 1u;
     l.maxFragmentCombinedOutputResources = l.maxFragmentOutputAttachments;
+    l.maxFragmentDualSrcAttachments = (c.features & abi::kPipeFeatDualSrc) ? 1u : 0u;
     l.subPixelPrecisionBits = 4;
     l.subTexelPrecisionBits = 4;
     l.mipmapPrecisionBits = 4;
