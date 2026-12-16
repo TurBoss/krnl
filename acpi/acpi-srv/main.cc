@@ -144,10 +144,11 @@ bool Service::load() {
     if (!list) return false;
     for (size_t at = 36; at + (wide ? 8 : 4) <= len; at += wide ? 8 : 4) (void)add_table(wide ? get64(list + at) : get32(list + at));
     const Table* const f = table("FACP");
-    if (!f || !parse_fadt(f->data, f->len, fadt) || !add_table(fadt.dsdt)) return false;
+    if (!f || !parse_fadt(f->data, f->len, fadt)) return false;
+    const bool mac = !__builtin_memcmp(f->data + 10, "APPLE", 5); // vendor of the table
+    if (!add_table(fadt.dsdt)) return false; // moves the tables
     hw.set_fadt(fadt);
 
-    const bool mac = !__builtin_memcmp(f->data + 10, "APPLE", 5); // vendor of the table
     if (!aml.init(mac)) return false;
     const auto run = [this](const Table& t) {
         if (aml.load(t.data, t.len)) return;
