@@ -1210,9 +1210,10 @@ void test_anisotropy() {
     free_image(tex);
 }
 
-// 1x1 texture of `fmt` holding `bytes`, ready for sampling.
-Img make_texel(VkFormat fmt, const void* bytes, uint32_t n, VkImageCreateFlags flags = 0) {
-    Img t = make_image(fmt, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TILING_OPTIMAL, flags);
+// 1x1 texture of `fmt` holding `bytes`, ready for sampling (or as a storage image in the general layout).
+Img make_texel(VkFormat fmt, const void* bytes, uint32_t n, VkImageCreateFlags flags = 0, bool storage = false) {
+    const VkImageUsageFlags use = storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+    Img t = make_image(fmt, 1, 1, use | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TILING_OPTIMAL, flags);
     Buf st = make_buffer(16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     memcpy(st.map, bytes, n);
     begin();
@@ -1220,7 +1221,7 @@ Img make_texel(VkFormat fmt, const void* bytes, uint32_t n, VkImageCreateFlags f
     VkBufferImageCopy r{};
     r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {1, 1, 1};
     vkCmdCopyBufferToImage(C.cmd, st.buf, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
-    barrier(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    barrier(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     submit();
     free_buffer(st);
     return t;
@@ -3883,6 +3884,83 @@ void test_storage_graphics() {
     for (Buf& x : b) free_buffer(x);
 }
 
+// 16 sampled and 8 storage images in one fragment shader: 24 texture units, within the per-type limits
+void test_texture_units() {
+    g_test = "texture-units";
+    const VkPhysicalDeviceLimits& l = C.props.limits;
+    if (l.maxPerStageDescriptorSampledImages < 16 || l.maxPerStageDescriptorSamplers < 16 ||
+        l.maxPerStageDescriptorStorageImages < 8 || !format_has(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+        return;
+    Img t[24];
+    for (uint32_t i = 0; i < 24; ++i) { // sampled: red i + 1, storage: green i - 15
+        const uint8_t v[4] = {uint8_t(i < 16 ? i + 1 : 0), uint8_t(i < 16 ? 0 : i - 15), 0, 0};
+        t[i] = make_texel(VK_FORMAT_R8G8B8A8_UNORM, v, 4, 0, i >= 16);
+    }
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    VkSampler smp = VK_NULL_HANDLE;
+    vkCreateSampler(C.dev, &sci, nullptr, &smp);
+    const VkDescriptorSetLayoutBinding lb[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 2, lci.pBindings = lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    check_vk(vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl), "vkCreateDescriptorSetLayout");
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 2, pci.pPoolSizes = ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
+    VkDescriptorImageInfo ii[24];
+    for (uint32_t i = 0; i < 24; ++i)
+        ii[i] = {smp, t[i].view, i < 16 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (uint32_t k = 0; k < 2; ++k)
+        w[k].dstSet = set, w[k].dstBinding = k, w[k].descriptorCount = lb[k].descriptorCount,
+        w[k].descriptorType = lb[k].descriptorType, w[k].pImageInfo = ii + 16 * k;
+    vkUpdateDescriptorSets(C.dev, 2, w, 0, nullptr);
+    VkShaderModule fs = module(kSpv_units_frag, sizeof(kSpv_units_frag));
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.tex_vs, pd.fs = fs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
+    VkPipeline p = make_pipeline(pd);
+    if (check(p != VK_NULL_HANDLE, "pipeline with 24 texture units")) {
+        const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+        memcpy(G.vb.map, pos, sizeof(pos));
+        const VkClearValue cc = clear_color(0, 0, 0, 1);
+        begin();
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        bind_vb();
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        expect_px(px, W, W / 2, H / 2, {136, 36, 0, 0}); // red 1 + .. + 16, green 1 + .. + 8
+        vkDestroyPipeline(C.dev, p, nullptr);
+    }
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    vkDestroySampler(C.dev, smp, nullptr);
+    for (Img& x : t) free_image(x);
+}
+
 // Each group of a 3D grid and of a grid beyond one launch of VRAM shared memory runs exactly once
 void test_compute_groups() {
     g_test = "compute-groups";
@@ -4095,6 +4173,7 @@ extern "C" int main() { // krnl libc entry
         test_compute_scratch();
         test_compute_graphics();
         test_storage_graphics();
+        test_texture_units();
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);
