@@ -224,7 +224,7 @@ struct Pipeline {
 
 // Translated shader stages by SPIR-V, entry, stage and specialization; records are
 // {u64 key[2], u32 bytes, blob padded to 4 bytes}, the blob is the reflection and the IR wire format.
-constexpr uint8_t kCacheFormat = 3; // pipelineCacheUUID[11]: bumped when the record blob layout changes
+constexpr uint8_t kCacheFormat = 4; // pipelineCacheUUID[11]: bumped when the record blob layout changes
 struct PipelineCache {
     uint8_t uuid[VK_UUID_SIZE]{};
     Vec<uint8_t> data;

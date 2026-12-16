@@ -489,6 +489,7 @@ constexpr uint32_t kPipeFeat2MultiViewport = 1u << 1; // kPipeSetViewports, Sem:
 constexpr uint32_t kPipeFeat2VertexLayer   = 1u << 2; // vertex shaders write Sem::kLayer, and kViewport with the bit above
 constexpr uint32_t kPipeFeat2TexBptc       = 1u << 3; // BC6H and BC7 textures
 constexpr uint32_t kPipeFeat2EmptySamples = 1u << 4; // kPipeSetTargets samples of draws without targets
+constexpr uint32_t kPipeFeat2CullDistance = 1u << 5; // Sem::kCullDist, at most 8 clip and cull distances together
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
