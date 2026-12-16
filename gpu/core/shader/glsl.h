@@ -64,6 +64,7 @@ struct Options {
                                 // shaders, 330 the other OpenGL 3.3 features
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
+    uint32_t max_uniform_locations = 65536; // GL_ARB_explicit_uniform_location
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
@@ -195,6 +196,7 @@ struct Uniform {
     uint32_t offset[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot};
     uint8_t cols = 1, rows = 1; // matrix columns (slots per element) and components per slot
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
+    uint32_t location = kNoSlot; // first index into Program::locations, none for built-ins and block members
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
     bool has_init = false;      // 1.20 initializer stored in Program::defaults
     uint8_t stages = 0;
@@ -203,6 +205,13 @@ struct Uniform {
     uint32_t block_offset = 0, array_stride = 0, matrix_stride = 0;
     bool row_major = false;
 };
+
+// What a uniform location refers to
+struct UniformLoc {
+    uint32_t uniform = kNoSlot; // index into Program::uniforms, kNoSlot for an unused location
+    uint32_t element = 0;
+};
+constexpr uint32_t kInactiveUniform = kNoSlot - 1u; // location of a declared uniform the program does not use
 
 struct UniformBlock {
     uint32_t name = 0; // "Block", or "Block[n]" for an element of a block array
@@ -278,6 +287,7 @@ struct Program {
     Vec<char> strings;           // NUL-terminated names referenced by offset
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
     uint32_t active_uniforms = 0; // those before it; the rest belong to fixed-function stand-ins only
+    Vec<UniformLoc> locations;
     Vec<UniformBlock> blocks;
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<Attribute> attribs;

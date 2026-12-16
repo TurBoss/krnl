@@ -1180,7 +1180,8 @@ static constexpr GsLayout kGsLayouts[] = {
     {"line_strip", GsPrim::kLines, 2}, {"triangle_strip", GsPrim::kTriangles, 2},
 };
 
-// layout(location = N [, index = M]) of GL_ARB_explicit_attrib_location: integer literals only, followed by 'in' or 'out';
+// layout(location = N [, index = M]) of GL_ARB_explicit_attrib_location: integer literals only, followed by 'in' or 'out',
+// or by 'uniform' with GL_ARB_explicit_uniform_location;
 // packing and matrix layout of GL_ARB_uniform_buffer_object for uniform blocks, the latter also for a member
 bool Parser::parse_layout(Quals& q, bool member) {
     const Token at = cur();
@@ -1221,7 +1222,7 @@ bool Parser::parse_layout(Quals& q, bool member) {
             q.prims |= bit;
             if (bit) continue;
         }
-        const bool is_loc = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "location");
+        const bool is_loc = (ext[kExtExplicitAttribLoc] || ext[kExtUniformLoc]) && !member && str_eq(nm, "location");
         const bool is_idx = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "index");
         if (!is_loc && !is_idx && !is_max) {
             Str m;
@@ -1269,6 +1270,11 @@ bool Parser::parse_layout(Quals& q, bool member) {
     if (q.index != kNone && q.index > 1) {
         error(at, "layout(index) must be 0 or 1");
         return false;
+    }
+    if (ext[kExtUniformLoc] && is(T::kUniform)) {
+        if (q.index != kNone) error(at, "layout(index) only applies to fragment shader outputs");
+        if (q.loc >= sh.opt.max_uniform_locations) error(at, "uniform location exceeds GL_MAX_UNIFORM_LOCATIONS");
+        return q.index == kNone && q.loc < sh.opt.max_uniform_locations;
     }
     if (!(is(T::kIn) || is(T::kOut)) || !(cur().flags & kTokIo)) {
         error(cur(), "layout qualifiers must be followed by 'in' or 'out'");
@@ -1951,7 +1957,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     }
     check_io_type(q, t, nm);
     if (qq == Qual::kGeomIn && t.arr()) t.array = gs_size(t.array, nm);
-    if (q.loc != kNone && !(q.io && (qq == Qual::kAttribute || qq == Qual::kFragOut)))
+    if (q.loc != kNone && qq != Qual::kUniform && !(q.io && (qq == Qual::kAttribute || qq == Qual::kFragOut)))
         error(nm, "layout(location) only applies to vertex shader inputs and fragment shader outputs");
     if (q.index != kNone && qq != Qual::kFragOut) error(nm, "layout(index) only applies to fragment shader outputs");
     if ((t.base == Base::kSampler || has_sampler(sh, t)) && qq != Qual::kUniform && !builtin)

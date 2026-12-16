@@ -26,7 +26,6 @@ using gpu::Vec;
 constexpr GLenum kGlClampToBorder = 0x812Du;
 constexpr uint32_t kMaxAttribs = gpu::pipe::kMaxAttribs;
 constexpr uint32_t kMaxUnits = gpu::pipe::kMaxUnits;
-constexpr uint32_t kLocShift = 13; // location = uniform << kLocShift | array element
 
 inline uint32_t fbits(float f) { return __builtin_bit_cast(uint32_t, f); }
 
@@ -1404,13 +1403,12 @@ const sl::Uniform* uniform_at(GLint loc, ProgObj*& p, uint32_t& elem) {
     p = st ? st->cur : nullptr;
     if (!p || !p->exec) { set_err(GL_INVALID_OPERATION); return nullptr; }
     if (loc == -1) return nullptr;
-    const uint32_t u = static_cast<uint32_t>(loc) >> kLocShift;
-    elem = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
-    if (loc < 0 || u >= p->prg.uniforms.size() || elem >= p->prg.uniforms[u].array || p->prg.uniforms[u].block != sl::kNoSlot) {
-        set_err(GL_INVALID_OPERATION);
-        return nullptr;
-    }
-    return &p->prg.uniforms[u];
+    const sl::UniformLoc at = loc >= 0 && static_cast<uint32_t>(loc) < p->prg.locations.size() ? p->prg.locations[static_cast<uint32_t>(loc)]
+                                                                                                : sl::UniformLoc{};
+    if (at.uniform == sl::kInactiveUniform) return nullptr; // ignored without an error
+    if (at.uniform == sl::kNoSlot) return set_err(GL_INVALID_OPERATION), nullptr;
+    elem = at.element;
+    return &p->prg.uniforms[at.uniform];
 }
 
 // glUniform{n}{f,i,ui}[v]: values as f32, i32 or u32 bits per component
@@ -5447,6 +5445,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_combined_texture_units); return true;
     case GL_MAX_VERTEX_UNIFORM_COMPONENTS:
     case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: *params = static_cast<GLint>(sl::stage_uniform_components(o)); return true;
+    case GL_MAX_UNIFORM_LOCATIONS: *params = static_cast<GLint>(o.max_uniform_locations); return true;
     case GL_MAX_VARYING_FLOATS: *params = static_cast<GLint>(o.max_varying_vec4s * 4u); return true;
     // GL_ARB_ES2_compatibility: vec4 counts, an online compiler and no binary formats
     case GL_MAX_VERTEX_UNIFORM_VECTORS:
@@ -5864,9 +5863,8 @@ GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
     if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
     uint32_t u, e;
-    if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || e >= (1u << kLocShift) || p->prg.uniforms[u].block != sl::kNoSlot)
-        return -1;
-    return static_cast<GLint>(u << kLocShift | e);
+    if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || p->prg.uniforms[u].location == sl::kNoSlot) return -1;
+    return static_cast<GLint>(p->prg.uniforms[u].location + e);
 }
 
 void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
@@ -5891,9 +5889,9 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
     ProgObj* p = program(prog);
     if (!p || !params) return;
     if (!p->linked) return set_err(GL_INVALID_OPERATION);
-    const uint32_t ui = static_cast<uint32_t>(loc) >> kLocShift, e = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
-    if (loc < 0 || ui >= p->prg.uniforms.size() || e >= p->prg.uniforms[ui].array || p->prg.uniforms[ui].block != sl::kNoSlot)
-        return set_err(GL_INVALID_OPERATION);
+    if (loc < 0 || static_cast<uint32_t>(loc) >= p->prg.locations.size()) return set_err(GL_INVALID_OPERATION);
+    const uint32_t ui = p->prg.locations[static_cast<uint32_t>(loc)].uniform, e = p->prg.locations[static_cast<uint32_t>(loc)].element;
+    if (ui >= p->prg.uniforms.size()) return set_err(GL_INVALID_OPERATION);
     const sl::Uniform& u = p->prg.uniforms[ui];
     if (is_sampler_type(u.type)) {
         params[0] = static_cast<T>(u.sampler + e < p->units.size() ? p->units[u.sampler + e] : 0);
