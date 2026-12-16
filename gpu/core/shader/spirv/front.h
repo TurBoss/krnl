@@ -67,12 +67,12 @@ struct DecRec {
     uint32_t target, member, kind, value, next;
 };
 
-enum Backing : uint8_t { kBReg, kBIn, kBOut, kBUbo, kBPush, kBRes };
+enum Backing : uint8_t { kBReg, kBIn, kBOut, kBUbo, kBPush, kBRes, kBSsbo, kBShared }; // last two: compute memory
 
 struct Var {
     uint32_t id = 0, sc = 0, type = 0; // pointee type id
     uint8_t backing = kBReg, arr = 0, mapped = 0;
-    uint32_t base = kNo;  // reg/out: temps; in: srcs_; ubo: first cbuf key; res: descriptor key
+    uint32_t base = kNo;  // reg/out: temps; in: srcs_; ubo: first cbuf key; res: descriptor key; shared: bytes
     uint32_t wbase = kNo; // out: written_ flags
 };
 
@@ -83,6 +83,7 @@ struct Ptr {
     uint32_t dyn = kNo;                // temp holding a dynamic offset in the same unit
     uint32_t dcomp = kNo;              // temp holding a dynamic vector component (registers)
     uint32_t cstride = 4, mstride = 0; // buffers
+    uint32_t texel = kNo;              // OpImageTexelPointer: texels_ index
     uint8_t dyn_c = 0, dcomp_c = 0, comp = 0xff, row_major = 0, dyn16 = 1, vcomps = 4;
 };
 
@@ -120,6 +121,21 @@ struct UnitKey {
 struct CbufKey {
     uint32_t var, elem, vec4s;
     uint32_t size_off; // byte offset of the bound range size in the sizes cbuf, kNo when not queried
+};
+
+struct SbufKey {
+    uint32_t var, elem, size_off;
+    bool writes;
+};
+
+struct ImgKey {
+    uint32_t var, elem;
+    ImageBinding info;
+};
+
+struct TexelPtr {
+    Res r;
+    uint32_t coord; // temp holding the i32 coordinates
 };
 
 constexpr uint16_t kSizesBuf = 0xffff; // placeholder cbuf of the storage buffer sizes until assign_bindings
@@ -260,6 +276,20 @@ public:
     Src h2f(const Src& h);
     Src umsb(const Src& v, uint8_t n);
 
+    // compute (compute.cc)
+    uint32_t mem_size(uint32_t tid, uint32_t depth = 0);
+    uint32_t sbuf_key(uint32_t var, uint32_t elem, bool writes);
+    bool img_unit(const Res& r, bool writes, uint8_t& unit, const Type*& it);
+    Src mem_addr(const Ptr& p, uint32_t boff);
+    bool mem_access(const Ptr& p, uint32_t type, uint32_t base, uint32_t vid, bool st);
+    bool atomic(const In& in);
+    bool barrier(const In& in);
+    bool texel_ptr(const In& in);
+    bool image_cs(const In& in);
+    bool compute_modes();
+    bool assign_compute();
+    bool compute_input(uint32_t builtin, Sem& sem);
+
     // images (image.cc)
     bool image_inst(const In& in);
     bool res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, const Type*& it);
@@ -301,6 +331,9 @@ public:
     Vec<TexBinding> unit_info_;
     Vec<uint32_t> deco_index_;
     Vec<CbufKey> cbufs_;
+    Vec<SbufKey> sbufs_;
+    Vec<ImgKey> imgs_;
+    Vec<TexelPtr> texels_;
     Vec<OutSlot> outslots_;
     Vec<IoLeaf> leaves_;
     Vec<uint32_t> scratch_;
@@ -318,7 +351,8 @@ public:
     uint64_t work_ = 0, work_max_ = 0;
     uint32_t depth_ = 0;
     uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo, nsizes_ = 0;
-    uint32_t frag_coord_ = kNo; // FS position input for input attachment reads
+    uint32_t frag_coord_ = kNo;
+    uint32_t local_size_[3] = {1, 1, 1}, local_id_[3] = {kNo, kNo, kNo}, shared_ = 0; // FS position input for input attachment reads
     Inst sink_;
     bool upper_left_ = false, pixel_int_ = false, early_ = false, depth_repl_ = false, discard_ = false;
 };

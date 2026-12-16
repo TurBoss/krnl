@@ -48,7 +48,10 @@ enum SpvOp : uint16_t {
     OpBitwiseAnd = 199, OpNot = 200, OpBitFieldInsert = 201, OpBitFieldSExtract = 202, OpBitFieldUExtract = 203,
     OpBitReverse = 204, OpBitCount = 205, OpDPdx = 207, OpDPdy = 208, OpFwidth = 209, OpDPdxFine = 210,
     OpDPdyFine = 211, OpFwidthFine = 212, OpDPdxCoarse = 213, OpDPdyCoarse = 214, OpFwidthCoarse = 215,
-    OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicXor = 242,
+    OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicStore = 228, OpAtomicExchange = 229,
+    OpAtomicCompareExchange = 230, OpAtomicCompareExchangeWeak = 231, OpAtomicIIncrement = 232,
+    OpAtomicIDecrement = 233, OpAtomicIAdd = 234, OpAtomicISub = 235, OpAtomicSMin = 236, OpAtomicUMin = 237,
+    OpAtomicSMax = 238, OpAtomicUMax = 239, OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242,
     OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249,
     OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpReturnValue = 254,
     OpUnreachable = 255, OpNoLine = 317, OpAtomicFlagTestAndSet = 318, OpAtomicFlagClear = 319,
@@ -75,13 +78,17 @@ enum Decoration : uint32_t {
 enum BuiltIn : uint32_t {
     BiPosition = 0, BiPointSize = 1, BiClipDistance = 3, BiCullDistance = 4, BiVertexId = 5, BiInstanceId = 6,
     BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiFragDepth = 22, BiVertexIndex = 42,
-    BiInstanceIndex = 43,
+    BiInstanceIndex = 43, BiNumWorkgroups = 24, BiWorkgroupSize = 25, BiWorkgroupId = 26, BiLocalInvocationId = 27,
+    BiGlobalInvocationId = 28, BiLocalInvocationIndex = 29,
 };
 
 enum ExecMode : uint32_t {
     ModePixelCenterInteger = 6, ModeOriginUpperLeft = 7, ModeOriginLowerLeft = 8, ModeEarlyFragmentTests = 9,
     ModeDepthReplacing = 12, ModeDepthGreater = 14, ModeDepthLess = 15, ModeDepthUnchanged = 16,
+    ModeLocalSize = 17, ModeLocalSizeId = 38,
 };
+
+enum ExecScope : uint32_t { ScopeCrossDevice = 0, ScopeDevice = 1, ScopeWorkgroup = 2, ScopeSubgroup = 3, ScopeInvocation = 4 };
 
 enum Dim : uint8_t { Dim1D = 0, Dim2D = 1, Dim3D = 2, DimCube = 3, DimRect = 4, DimBuffer = 5, DimSubpassData = 6 };
 
