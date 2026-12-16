@@ -130,6 +130,23 @@ void diag(Vec<char>& log, bool error, uint32_t file, uint32_t line, uint32_t col
     log_str(log, s.c_str());
 }
 
+// Process-wide: types are compared across the shaders a program links; the lists stay as few as the distinct
+// dimension lists compiled
+const int32_t* intern_dims(const int32_t* d, uint32_t n) {
+    static constinit Vec<int32_t*> pool;
+    for (int32_t* e : pool) {
+        bool same = static_cast<uint32_t>(e[0]) == n;
+        for (uint32_t i = 0; i < n && same; ++i) same = e[1 + i] == d[i];
+        if (same) return e + 1;
+    }
+    auto* e = static_cast<int32_t*>(usr::malloc((n + 1) * sizeof(int32_t)));
+    if (!e) return nullptr;
+    e[0] = static_cast<int32_t>(n);
+    for (uint32_t i = 0; i < n; ++i) e[1 + i] = d[i];
+    if (!pool.push(e)) return usr::free(e), nullptr;
+    return e + 1;
+}
+
 const Member& member(const Shader& sh, const Type& t, uint32_t i) { return sh.members[sh.structs[t.strct].first + i]; }
 
 void type_str(const Shader& sh, const Type& t, Str& out) {
@@ -143,10 +160,10 @@ void type_str(const Shader& sh, const Type& t, Str& out) {
                 out << kTypeKws[i].name;
                 break;
             }
-    if (t.outer > 0) out << '[' << static_cast<uint32_t>(t.outer) << ']';
-    else if (t.outer < 0) out << "[]";
-    if (t.array > 0) out << '[' << static_cast<uint32_t>(t.array) << ']';
-    else if (t.array < 0) out << "[]";
+    for (Type a = t; a.arr(); a = a.elem()) {
+        if (a.length() > 0) out << '[' << static_cast<uint32_t>(a.length()) << ']';
+        else out << "[]";
+    }
 }
 
 uint32_t slots(const Shader& sh, const Type& t) {
@@ -180,9 +197,13 @@ Std140 std140(const Shader& sh, const Type& t, bool rowm) {
     }
     if (t.arr()) {
         l.align = 16, l.stride = (l.size + 15) & ~15u;
-        l.size = l.stride * (t.array > 0 ? static_cast<uint32_t>(t.array) : 1);
+        l.size = l.stride * t.count();
     }
     return l;
+}
+
+uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm) {
+    return t.dims() > 1 ? std140(sh, t.elem(), rowm).size : std140(sh, t, rowm).stride;
 }
 
 // Offset of a member; for member == s.count the size of the structure
@@ -230,7 +251,7 @@ bool has_sampler(const Shader& sh, const Type& t) {
 }
 
 bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb) {
-    if (ta.base != tb.base || ta.array != tb.array || ta.outer != tb.outer) return false;
+    if (ta.base != tb.base || !ta.same_dims(tb)) return false;
     if (ta.base != Base::kStruct) return ta == tb;
     const Struct& sa = a.structs[ta.strct];
     const Struct& sb = b.structs[tb.strct];
