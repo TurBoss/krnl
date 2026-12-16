@@ -375,6 +375,11 @@ struct Lower {
                 v.file = links[sym].slot == kNone ? File::kNone : File::kConst;
                 v.index = links[sym].slot == kNone ? 0 : links[sym].slot;
                 v.samp = links[sym].samp;
+                if (const uint8_t c = links[sym].comp) { // packed: components c .. c + rows - 1
+                    const uint8_t l = static_cast<uint8_t>(c + v.t.rows - 1);
+                    auto at = [&](uint8_t k) { return static_cast<uint8_t>(c + k < l ? c + k : l); };
+                    v.swz = swz(at(0), at(1), at(2), at(3));
+                }
             } else {
                 v = tmp(v.t);
             }

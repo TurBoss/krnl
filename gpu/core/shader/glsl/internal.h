@@ -311,6 +311,7 @@ struct SymLink {
     uint32_t slot = kNone; // uniform vec4 slot, sampler index, attribute location or varying index
     uint32_t samp = kNone; // first sampler index for uniforms containing samplers
     uint32_t size = 0;     // active array size for I/O arrays
+    uint8_t comp = 0;      // first component of a uniform packed into a shared slot
 };
 
 struct LowerIn {

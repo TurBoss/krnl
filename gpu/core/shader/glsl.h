@@ -7,12 +7,14 @@
 #include "core/shader/ir.h"
 
 // compile() preprocesses, parses and type checks one shader and keeps the checked AST.
-// link() resolves a vertex and a fragment shader into two validated IR modules sharing one
-// uniform layout (constant buffer binding 0), and produces the reflection data libGL needs.
+// link() resolves a vertex and a fragment shader into two validated IR modules, each with its own
+// uniform layout (constant buffer binding 0 of its stage) holding the uniforms the stage uses, and
+// produces the reflection data libGL needs.
 //
-// Uniform layout: every uniform leaf occupies whole vec4 slots: scalars and vectors use one slot
-// (components 0..n-1), matrices one slot per column (rows in components 0..r-1), arrays one slot
-// (matrices: one slot per column) per element. Structs are flattened member by member. Booleans
+// Uniform layout: scalars and vectors that are not array elements or struct members share vec4
+// slots (a vec3 and a float, two vec2s, four floats; never split across slots). Matrices take one
+// slot per column (rows in components 0..r-1), arrays one slot (matrices: one slot per column) per
+// element, so relative addressing stays per slot. Structs are flattened member by member. Booleans
 // are any non-zero 32-bit pattern (libGL should store 0 / 1), ints are i32, floats f32.
 // Built-in uniform state uses the GLSL names, struct members flattened with GL syntax
 // ("gl_LightSource[0].diffuse", "gl_DepthRange.near"); only statically used built-ins are
@@ -42,15 +44,15 @@ constexpr uint32_t kMaxVaryingVec4s = 32 - 9;
 
 struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
-    uint32_t max_uniform_vec4s = 4096; // per program (one shared constant buffer)
+    uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
 };
 
-// Per-stage uniform components (gl_MaxVertexUniformComponents): half of the shared buffer, so both stages at
-// their limit with vec4 data fit; the linker checks only the shared buffer, which a program may fill alone
+// Per-stage uniform components (gl_MaxVertexUniformComponents): half of a stage's buffer, the rest holds
+// built-in state, ARB program parameters and the alpha test reference; the linker checks the buffer itself
 inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 2; }
 
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
@@ -132,7 +134,9 @@ struct Uniform {
     GlType type = GlType::kNone;
     uint32_t array = 1;        // active element count (1 for non-arrays)
     bool is_array = false;
-    uint32_t offset = kNoSlot; // first vec4 slot; element k at offset + k * cols; kNoSlot for samplers
+    // First word in each stage's constant buffer, kNoSlot if the stage does not use it and for samplers;
+    // element k, column c, row r at offset[stage] + (k * cols + c) * 4 + r
+    uint32_t offset[2] = {kNoSlot, kNoSlot};
     uint8_t cols = 1, rows = 1; // matrix columns (slots per element) and components per slot
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
@@ -165,9 +169,8 @@ struct Program {
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<Attribute> attribs;
-    Vec<uint32_t> defaults;      // initial constant buffer image, 4 lanes per vec4 slot
-    uint32_t uniform_vec4s = 0;  // constant buffer size in vec4 slots
-    uint32_t uniform_bytes = 0;  // = uniform_vec4s * 16
+    Vec<uint32_t> defaults[2];   // initial constant buffer image per stage, 4 lanes per vec4 slot
+    uint32_t uniform_vec4s[2] = {0, 0}; // constant buffer size per stage in vec4 slots
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
     uint32_t flags = 0;
