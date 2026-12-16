@@ -226,7 +226,26 @@ void blocked_process() {
     check(p.info(info, &threads) == 1 && threads[0].state == 'B', "blocked state", threads.empty() ? 0 : threads[0].state);
     p.cont();
     sleep_ms(20);
-    check(p.wait(ev, 10) == abi::kErrTimedOut, "still blocked");
+    // The wait ends in time, also after a receive with a lazy timeout.
+    static abi::IpcMsg msg;
+    abi::Sqe lazy = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                  abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 1);
+    lazy.aux[1] = 10;
+    const pid_t busy = fork(); // the lazy timeout waits for a CPU with work
+    if (busy == 0) for (volatile unsigned i = 0;;) i = i + 1;
+    if (check(busy > 0, "fork of the busy process")) {
+        check(usr::ring_call(g_ring, lazy) == abi::kErrAgain, "lazy receive");
+        kill(busy, SIGKILL);
+        check(exit_code(busy) >= 0, "end of the busy process");
+    }
+    unsigned longest = 0;
+    for (int i = 0; i < 20; ++i) {
+        const unsigned t0 = now_us();
+        check(p.wait(ev, 15) == abi::kErrTimedOut, "still blocked");
+        if (const unsigned us = now_us() - t0; us > longest) longest = us;
+    }
+    printf("[debugtest] waits of 15 ms took up to %u us\n", longest);
+    check(longest >= 15000 && longest < 200000, "time of the waits", longest);
     check(p.stop() == 0 && expect(p, abi::kDebugStopped, ev, "stop again"), "stop");
     const char c = 55;
     check(write(data[1], &c, 1) == 1, "write");
