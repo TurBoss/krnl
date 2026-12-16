@@ -201,18 +201,43 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
         case P::PipeFmt::kZ24UnormS8Uint: return {kGcnImgFmt8_24,   kGcnImgNumUnorm, {4u, 0u, 0u, 1u}, 4u, true};
         case P::PipeFmt::kR10G10B10A2Uint:
             return {kGcnImgFmt2_10_10_10, kGcnImgNumUint, {4u, 5u, 6u, 7u}, 4u, true};
+        case P::PipeFmt::kR8G8B8A8Srgb:  return {kGcnImgFmt8_8_8_8, kGcnImgNumSrgb,  {4u, 5u, 6u, 7u}, 4u, true};
+        case P::PipeFmt::kB8G8R8A8Srgb:  return {kGcnImgFmt8_8_8_8, kGcnImgNumSrgb,  {6u, 5u, 4u, 7u}, 4u, true};
+        case P::PipeFmt::kR11G11B10Float: return {kGcnImgFmt10_11_11, kGcnImgNumFloat, {4u, 5u, 6u, 1u}, 4u, true};
+        case P::PipeFmt::kR9G9B9E5Float: return {kGcnImgFmt5_9_9_9, kGcnImgNumFloat, {4u, 5u, 6u, 1u}, 4u, true};
+        // 4x4 blocks: bpp is the bytes of a block
+        case P::PipeFmt::kBc1Unorm:      return {kGcnImgFmtBc1,      kGcnImgNumUnorm, {4u, 5u, 6u, 7u}, 8u, true};
+        case P::PipeFmt::kBc1Srgb:       return {kGcnImgFmtBc1,      kGcnImgNumSrgb,  {4u, 5u, 6u, 7u}, 8u, true};
+        case P::PipeFmt::kBc2Unorm:      return {kGcnImgFmtBc1 + 1u, kGcnImgNumUnorm, {4u, 5u, 6u, 7u}, 16u, true};
+        case P::PipeFmt::kBc2Srgb:       return {kGcnImgFmtBc1 + 1u, kGcnImgNumSrgb,  {4u, 5u, 6u, 7u}, 16u, true};
+        case P::PipeFmt::kBc3Unorm:      return {kGcnImgFmtBc1 + 2u, kGcnImgNumUnorm, {4u, 5u, 6u, 7u}, 16u, true};
+        case P::PipeFmt::kBc3Srgb:       return {kGcnImgFmtBc1 + 2u, kGcnImgNumSrgb,  {4u, 5u, 6u, 7u}, 16u, true};
+        case P::PipeFmt::kBc4Unorm:      return {kGcnImgFmtBc1 + 3u, kGcnImgNumUnorm, {4u, 0u, 0u, 1u}, 8u, true};
+        case P::PipeFmt::kBc4Snorm:      return {kGcnImgFmtBc1 + 3u, kGcnImgNumSnorm, {4u, 0u, 0u, 1u}, 8u, true};
+        case P::PipeFmt::kBc5Unorm:      return {kGcnImgFmtBc1 + 4u, kGcnImgNumUnorm, {4u, 5u, 0u, 1u}, 16u, true};
+        case P::PipeFmt::kBc5Snorm:      return {kGcnImgFmtBc1 + 4u, kGcnImgNumSnorm, {4u, 5u, 0u, 1u}, 16u, true};
         default: break;
     }
-    // Integer texels in R, G, B, A order (also the raw plane words of internal depth copies: R32 / R16 / R8 UINT)
+    // R, RG, RGBA of 8-, 16- or 32-bit components (R32 / R16 / R8 UINT are also the raw plane words of internal
+    // depth copies); 96-bit texels have no mip chains and are not sampled
     const P::FmtInfo& fi = P::fmt_info(f);
-    if ((fi.kind != P::kUint && fi.kind != P::kSint) || fi.compressed || !fi.comps || fi.bytes % fi.comps) return {};
+    if (fi.compressed || fi.bgra || !fi.comps || fi.bytes % fi.comps) return {};
+    uint32_t nf;
+    switch (fi.kind) {
+        case P::kUnorm: nf = kGcnImgNumUnorm; break;
+        case P::kSnorm: nf = kGcnImgNumSnorm; break;
+        case P::kUint:  nf = kGcnImgNumUint; break;
+        case P::kSint:  nf = kGcnImgNumSint; break;
+        case P::kFloat: nf = kGcnImgNumFloat; break;
+        default: return {};
+    }
     const uint32_t cb = fi.bytes / fi.comps;
     static constexpr uint32_t k8[5] = {0u, kGcnImgFmt8, kGcnImgFmt8_8, 0u, kGcnImgFmt8_8_8_8};
     static constexpr uint32_t k16[5] = {0u, kGcnImgFmt16, kGcnImgFmt16_16, 0u, kGcnImgFmt16_16_16_16};
     static constexpr uint32_t k32[5] = {0u, kGcnImgFmt32, kGcnImgFmt32_32, 0u, kGcnImgFmt32_32_32_32};
     const uint32_t df = cb == 1u ? k8[fi.comps] : cb == 2u ? k16[fi.comps] : cb == 4u ? k32[fi.comps] : 0u;
-    if (!df) return {};
-    ImgFmtDesc d{df, fi.kind == P::kUint ? kGcnImgNumUint : kGcnImgNumSint, {4u, 0u, 0u, 1u}, fi.bytes, true};
+    if (!df || (nf == kGcnImgNumFloat && cb == 1u)) return {};
+    ImgFmtDesc d{df, nf, {4u, 0u, 0u, 1u}, fi.bytes, true};
     for (uint32_t c = 1u; c < fi.comps; ++c) d.swz[c] = static_cast<uint8_t>(4u + c);
     return d;
 }
@@ -322,6 +347,39 @@ uint32_t map_prim(abi::PipePrim p, bool* ok) {
     }
 }
 
+// Typed buffer format of storage image and texel buffer elements (ac_vtx_format_info, BUF_DATA_FORMAT /
+// BUF_NUM_FORMAT); stores do not swizzle, so only formats in R, G, B, A order
+VtxFmtDesc map_img_fmt(P::PipeFmt f) {
+    using F = P::PipeFmt;
+    const P::FmtInfo& fi = P::fmt_info(f);
+    switch (f) {
+        case F::kR10G10B10A2Unorm: return {9u, kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true}; // 2_10_10_10
+        case F::kR10G10B10A2Uint: return {9u, kGcnBufNumUint, {4u, 5u, 6u, 7u}, true};
+        case F::kR11G11B10Float: return {6u, kGcnBufNumFloat, {4u, 5u, 6u, 1u}, true}; // 10_11_11
+        case F::kB8G8R8A8Unorm: case F::kB8G8R8A8Srgb: case F::kR8G8B8A8Srgb: return {};
+        default: break;
+    }
+    if (fi.compressed || !fi.comps || fi.bytes % fi.comps) return {};
+    const uint32_t cb = fi.bytes / fi.comps;
+    static constexpr uint32_t k8[5] = {0u, kGcnBufFmt8, kGcnBufFmt8_8, 0u, kGcnBufFmt8_8_8_8};
+    static constexpr uint32_t k16[5] = {0u, kGcnBufFmt16, kGcnBufFmt16_16, 0u, kGcnBufFmt16_16_16_16};
+    static constexpr uint32_t k32[5] = {0u, kGcnBufFmt32, kGcnBufFmt32_32, kGcnBufFmt32_32_32, kGcnBufFmt32_32_32_32};
+    const uint32_t df = cb == 1u ? k8[fi.comps] : cb == 2u ? k16[fi.comps] : cb == 4u ? k32[fi.comps] : 0u;
+    uint32_t nf;
+    switch (fi.kind) {
+        case P::kUnorm: nf = kGcnBufNumUnorm; break;
+        case P::kSnorm: nf = kGcnBufNumSnorm; break;
+        case P::kUint: nf = kGcnBufNumUint; break;
+        case P::kSint: nf = kGcnBufNumSint; break;
+        case P::kFloat: nf = cb == 1u ? 0xFFu : kGcnBufNumFloat; break;
+        default: nf = 0xFFu; break;
+    }
+    if (!df || nf == 0xFFu) return {};
+    VtxFmtDesc v{df, nf, {4u, 0u, 0u, 1u}, true};
+    for (uint32_t c = 1u; c < fi.comps; ++c) v.swz[c] = static_cast<uint8_t>(4u + c);
+    return v;
+}
+
 uint8_t compose_swz(const uint8_t fmt_swz[4], uint8_t swz_enum) {
     switch (swz_enum) {
         case abi::kPipeSwz0: return 0u;
@@ -371,7 +429,8 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatNpot | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatInstancing |
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
-                 abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatCompute;
+                 abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatCompute |
+                 abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
     c.max_tex3d_size = 2048u;
@@ -388,6 +447,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     // workgroups of up to 16 waves on one CU; shared memory within the GFX6 LDS of 32 KiB per workgroup
     c.max_cs_threads = 1024u, c.max_cs_size_x = c.max_cs_size_y = 1024u, c.max_cs_size_z = 64u;
     c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = kGcnMaxImages;
+    c.max_texel_buffer = kGcnMaxTexelBuffer;
     c.max_gather_comps = 4u; // TG4 with offsets on every target and format, LODQ
     c.max_point_size = f32_bits(1.0f);
     c.max_line_width = f32_bits(1.0f);
@@ -494,9 +554,11 @@ bool col_chain(const P::Texture& t) {
     return t.levels > 1u && t.samples <= 1u && f.valid && !f.internal && P::fmt_info(t.fmt).kind != P::kDepth &&
            img_type(t);
 }
+// Texels per element side: 4x4 blocks of compressed formats
+uint32_t tex_blk(P::PipeFmt f) { return P::fmt_info(f).compressed ? 4u : 1u; }
 bool col_chain_level(const P::Texture& t, uint32_t level, uint32_t layer, GcnTexLevel& l) {
     return gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth, t.target == abi::PipeTexTarget::k3D,
-                         t.levels, level, layer, l) && l.total <= t.mem.size;
+                         t.levels, level, layer, l, tex_blk(t.fmt)) && l.total <= t.mem.size;
 }
 // Colour surface of a level and layer of such a chain (pitch 0)
 bool col_layout(const P::Surface& s) {
@@ -533,7 +595,7 @@ uint64_t pipe_tex_size_hook(FbDev*, const P::Texture& t) {
     if (col_chain(t)) {
         GcnTexLevel cl;
         return gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth,
-                             t.target == abi::PipeTexTarget::k3D, t.levels, 0u, 0u, cl) ? cl.total : 0u;
+                             t.target == abi::PipeTexTarget::k3D, t.levels, 0u, 0u, cl, tex_blk(t.fmt)) ? cl.total : 0u;
     }
     if (P::fmt_info(t.fmt).kind != P::kDepth || t.samples > 1u || t.target == abi::PipeTexTarget::k3D ||
         !(img_type(t) || t.target == abi::PipeTexTarget::kRect))
@@ -549,6 +611,16 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
         if (u >= kPipeMaxUnits) return no(d, "texture unit", u);
         const P::TexBinding& tb = st.tex[stg][u];
         if (!tb.bound()) continue;
+        if (tb.tex.target == abi::PipeTexTarget::kBuffer) {
+            const VtxFmtDesc bf = map_img_fmt(tb.tex.fmt);
+            const P::FmtInfo& fi = P::fmt_info(tb.tex.fmt);
+            if (!bf.valid) return no(d, "texel buffer format", pipe_ev(tb.tex.fmt));
+            // typed loads address whole components
+            if (tb.tex.mem.vram % (bf.data_fmt == 9u || bf.data_fmt == 6u ? 4u : fi.bytes / fi.comps))
+                return no(d, "texel buffer alignment", u);
+            if (tb.tex.width > kGcnMaxTexelBuffer) return no(d, "texel buffer size", tb.tex.width);
+            continue;
+        }
         if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
         const ImgFmtDesc tf = map_tex_fmt(tb.tex.fmt);
         if (!tf.valid || tf.internal) return no(d, "texture format", pipe_ev(tb.tex.fmt));
@@ -664,11 +736,22 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         if (!((mask >> u) & 1u)) continue;
         const P::TexBinding& tb = st.tex[stg][u];
         if (!tb.bound() || tb.tex.width == 0u || tb.tex.height == 0u) continue;
+        if (tb.tex.target == abi::PipeTexTarget::kBuffer) { // V# of typed loads by element index
+            const VtxFmtDesc bf = map_img_fmt(tb.tex.fmt);
+            uint8_t swz[4];
+            for (uint32_t k = 0u; k < 4u; ++k) swz[k] = compose_swz(bf.swz, tb.tex.swizzle[k]);
+            write_vsharp(ttab + u * 12u, d->vram_mc_base + tb.tex.mem.vram, P::fmt_info(tb.tex.fmt).bytes,
+                         tb.tex.width, bf.data_fmt, bf.num_fmt, swz);
+            continue;
+        }
         const ImgFmtDesc tf = map_tex_fmt(tb.tex.fmt);
         if (!tf.valid) continue;
 
         const uint32_t depth = tb.tex.depth > 0u ? tb.tex.depth : 1u; // 3D slices or stored layers
-        const uint32_t src_stride = tb.tex.pitch ? tb.tex.pitch : tb.tex.width * tf.bpp;
+        // Linear rows of elements (texels, or 4x4 blocks), the T# PITCH in texels
+        const uint32_t blk = tex_blk(tb.tex.fmt), ew = (tb.tex.width + blk - 1u) / blk;
+        const uint32_t eh = (tb.tex.height + blk - 1u) / blk;
+        const uint32_t src_stride = tb.tex.pitch ? tb.tex.pitch : ew * tf.bpp;
         uint32_t pitch_px = src_stride / tf.bpp;
         uint64_t tex_mc = d->vram_mc_base + tb.tex.mem.vram;
         // DB layout: tile index 0, pitch in 8x8 tiles (Mesa ac_tile_mode_index). Depth textures the shaders
@@ -695,8 +778,8 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
         const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
         if (!db_tiled && !col_drv && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
-            const uint32_t apitch = (tb.tex.width + align_px - 1u) & ~(align_px - 1u);
-            const uint32_t total_rows = tb.tex.height * depth;
+            const uint32_t apitch = (ew + align_px - 1u) & ~(align_px - 1u);
+            const uint32_t total_rows = eh * depth;
             const uint32_t need = apitch * total_rows * tf.bpp;
             if (need <= (d->vb_pool_bytes >> 2)) {
                 d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
@@ -705,7 +788,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                 auto* dst8 = reinterpret_cast<volatile uint8_t*>(scratch);
                 const auto* src8 = reinterpret_cast<const volatile uint8_t*>(
                     reinterpret_cast<uintptr_t>(d->base.pixels) + static_cast<size_t>(tb.tex.mem.vram));
-                const uint32_t row_bytes = tb.tex.width * tf.bpp;
+                const uint32_t row_bytes = ew * tf.bpp;
                 const uint32_t dst_stride = apitch * tf.bpp;
                 for (uint32_t y = 0u; y < total_rows; ++y) {
                     for (uint32_t x = 0u; x < row_bytes; ++x) {
@@ -745,7 +828,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                                 ((db_tiled ? 0u : col_drv ? kGcnTileLinearAligned : 9u) << 20) |
                                 ((chain && tb.tex.levels > 1u ? 1u : 0u) << 25) | // POW2_PAD: stored mip chains
                                 (hw_type << 28));  // TYPE: SQ_RSRC_IMG_*
-        t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px - 1u) & 0x3FFFu) << 13));
+        t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px * blk - 1u) & 0x3FFFu) << 13));
         t[5] = abi::cpu_to_le32((first & 0x1FFFu) | ((last & 0x1FFFu) << 13)); // BASE_ARRAY, LAST_ARRAY
         t[6] = 0u;
         t[7] = 0u;
@@ -1554,7 +1637,11 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     } else if (!map_cb_fmt(ds.fmt).valid || map_cb_fmt(ds.fmt).internal) {
         return val = pipe_ev(ds.fmt), "blit destination format";
     }
-    if (!map_tex_fmt(ss.fmt).valid || map_tex_fmt(ss.fmt).internal) return val = pipe_ev(ss.fmt), "blit source format";
+    // the blit shaders return normalized or float texels: integer, sRGB and block sources stay with gpu-srv
+    const P::FmtInfo& sfi = P::fmt_info(ss.fmt);
+    if (!map_tex_fmt(ss.fmt).valid || map_tex_fmt(ss.fmt).internal || P::fmt_is_integer(ss.fmt) || sfi.srgb ||
+        sfi.compressed)
+        return val = pipe_ev(ss.fmt), "blit source format";
     if (ds.mem.vram & 255u) return "blit destination alignment";
     if (depth && (ss.mem.vram & 255u)) return "blit source alignment";
     return nullptr;
@@ -1828,10 +1915,12 @@ volatile uint8_t* col_rows(GcnDev* d, const P::Texture& t, uint32_t level, uint3
     if (!d->base.pixels || !t.driver_layout || !col_chain(t) || !col_chain_level(t, level, layer, l) ||
         x > lw || w > lw - x || y > lh || h > lh - y || t.mem.vram + t.mem.size > d->base.vram_bytes)
         return nullptr;
-    const uint32_t bpe = P::fmt_info(t.fmt).bytes;
+    const uint32_t bpe = P::fmt_info(t.fmt).bytes, blk = tex_blk(t.fmt);
+    if ((x | y) % blk) return nullptr;
     pitch = l.pitch_px * bpe;
     return reinterpret_cast<volatile uint8_t*>(reinterpret_cast<uintptr_t>(d->base.pixels) +
-                                               static_cast<size_t>(t.mem.vram + l.off) + size_t{y} * pitch + x * bpe);
+                                               static_cast<size_t>(t.mem.vram + l.off) + size_t{y / blk} * pitch +
+                                               x / blk * bpe);
 }
 
 bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
@@ -1843,8 +1932,9 @@ bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uin
         if (!dst) return no(d, "texture region");
         if (d->ring_ready) gcn_wait_idle(self); // draws may still sample it
         const auto* src = static_cast<const uint8_t*>(data);
-        const size_t row = size_t{w} * P::fmt_info(tex.fmt).bytes;
-        for (uint32_t r = 0u; r < h; ++r)
+        const uint32_t blk = tex_blk(tex.fmt), rows = (h + blk - 1u) / blk;
+        const size_t row = size_t{(w + blk - 1u) / blk} * P::fmt_info(tex.fmt).bytes;
+        for (uint32_t r = 0u; r < rows; ++r)
             for (size_t b = 0u; b < row; ++b) dst[size_t{r} * pitch + b] = src[r * row + b];
         gcn_hdp_flush(d);
         d->tc_dirty = true;
@@ -1866,8 +1956,9 @@ bool pipe_tex_read_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint
         gcn_wait_idle(self); // after the draws that rendered to it
         gcn_hdp_flush(d);
         auto* dst = static_cast<uint8_t*>(data);
-        const size_t row = size_t{w} * P::fmt_info(tex.fmt).bytes;
-        for (uint32_t r = 0u; r < h; ++r)
+        const uint32_t blk = tex_blk(tex.fmt), rows = (h + blk - 1u) / blk;
+        const size_t row = size_t{(w + blk - 1u) / blk} * P::fmt_info(tex.fmt).bytes;
+        for (uint32_t r = 0u; r < rows; ++r)
             for (size_t b = 0u; b < row; ++b) dst[r * row + b] = src[size_t{r} * pitch + b];
         return true;
     }
@@ -2037,39 +2128,6 @@ uint64_t build_sbuf_table(GcnDev* d, const P::State& st, uint32_t mask) {
         write_vsharp(t + b * 4u, d->vram_mc_base + m.vram, 0u, n, kGcnBufFmt32, kGcnBufNumFloat, swz);
     }
     return mc;
-}
-
-// Typed buffer format of storage image texels (ac_vtx_format_info, BUF_DATA_FORMAT / BUF_NUM_FORMAT); stores
-// do not swizzle, so only formats in R, G, B, A order
-VtxFmtDesc map_img_fmt(P::PipeFmt f) {
-    using F = P::PipeFmt;
-    const P::FmtInfo& fi = P::fmt_info(f);
-    switch (f) {
-        case F::kR10G10B10A2Unorm: return {9u, kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true}; // 2_10_10_10
-        case F::kR10G10B10A2Uint: return {9u, kGcnBufNumUint, {4u, 5u, 6u, 7u}, true};
-        case F::kR11G11B10Float: return {6u, kGcnBufNumFloat, {4u, 5u, 6u, 1u}, true}; // 10_11_11
-        case F::kB8G8R8A8Unorm: case F::kB8G8R8A8Srgb: case F::kR8G8B8A8Srgb: return {};
-        default: break;
-    }
-    if (fi.compressed || !fi.comps || fi.bytes % fi.comps) return {};
-    const uint32_t cb = fi.bytes / fi.comps;
-    static constexpr uint32_t k8[5] = {0u, kGcnBufFmt8, kGcnBufFmt8_8, 0u, kGcnBufFmt8_8_8_8};
-    static constexpr uint32_t k16[5] = {0u, kGcnBufFmt16, kGcnBufFmt16_16, 0u, kGcnBufFmt16_16_16_16};
-    static constexpr uint32_t k32[5] = {0u, kGcnBufFmt32, kGcnBufFmt32_32, kGcnBufFmt32_32_32, kGcnBufFmt32_32_32_32};
-    const uint32_t df = cb == 1u ? k8[fi.comps] : cb == 2u ? k16[fi.comps] : cb == 4u ? k32[fi.comps] : 0u;
-    uint32_t nf;
-    switch (fi.kind) {
-        case P::kUnorm: nf = kGcnBufNumUnorm; break;
-        case P::kSnorm: nf = kGcnBufNumSnorm; break;
-        case P::kUint: nf = kGcnBufNumUint; break;
-        case P::kSint: nf = kGcnBufNumSint; break;
-        case P::kFloat: nf = cb == 1u ? 0xFFu : kGcnBufNumFloat; break;
-        default: nf = 0xFFu; break;
-    }
-    if (!df || nf == 0xFFu) return {};
-    VtxFmtDesc v{df, nf, {4u, 0u, 0u, 1u}, true};
-    for (uint32_t c = 1u; c < fi.comps; ++c) v.swz[c] = static_cast<uint8_t>(4u + c);
-    return v;
 }
 
 // Image table entry of a bound level, as gpu::sw addresses it (linear layout) or in the colour chain; levels sw

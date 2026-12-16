@@ -46,9 +46,18 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
-- **Integer formats:** R, RG and RGBA with 8-, 16- and 32-bit components, plus R10G10B10A2 UINT,
-  sample with IMG_NUM_FORMAT UINT / SINT. The R32 / R16 / R8 UINT entries also serve the raw plane
-  views of internal depth copies.
+- **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
+  components (no 8-bit float). Also the packed 16-bit formats, R10G10B10A2 UNORM / UINT, R11G11B10
+  float (10_11_11), RGB9E5 (5_9_9_9), RGBA8 / BGRA8 sRGB, and BC1-3 (also sRGB) and BC4-5 (UNORM /
+  SNORM). The R32 / R16 / R8 UINT entries also serve the raw plane views of internal depth copies.
+  96-bit texels are not sampled; draws using them are refused as "texture format".
+- **Block-compressed layout:** elements are 4x4 blocks. Linear rows and chains count blocks, and the
+  T# PITCH is in texels. Chains pow2-pad level sizes in texels first, as addrlib does.
+- **Texel buffers (kBuffer):** the unit's T# slot holds a V#: stride = element bytes, NUM_RECORDS =
+  elements, BUF formats, view swizzle. TXF is BUFFER_LOAD_FORMAT_XYZW with IDXEN, so indices past
+  NUM_RECORDS read 0. TXS returns NUM_RECORDS. max_texel_buffer is 2^27.
+- **Blits:** integer, sRGB and block-compressed sources blit on the CPU, because the blit shaders
+  return normalized texels.
 - **Integer gathers:** GFX6-8 gather integer texels from a footprint half a texel up and to the right.
   The coordinates move back by -0.5 / size of the base level (from the T#), or by -0.5 for rectangles
   and unnormalized samplers (FORCE_UNNORMALIZED, read from the S# in the shader).
@@ -57,9 +66,9 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - This follows ACO's tg4_integer_workarounds. With it, max_gather_comps is 4.
 - **LOD queries:** IMAGE_GET_LOD in fragment shaders, on the coordinates sampling uses.
 - **Compute shaders:** their textures are checked as draws check theirs (target, format, layout).
-- **Not sampled yet:** SNORM, 16-bit UNORM, R16 / RG16 float, sRGB, BC, R11G11B10, RGB9E5 and texel
-  buffers (kBuffer). Draws and dispatches using them are refused as "texture format" or
-  "texture target".
+- **Render targets:** still limited to the CB formats of map_cb_fmt. kPipeFeatSrgb and
+  kPipeFeatFmtWide, which GL and VK need to offer sRGB, SNORM, 16-bit and integer formats, stay off
+  until the CB renders those formats.
 
 ## Open items for big-endian hosts
 
