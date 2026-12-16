@@ -254,7 +254,7 @@ constexpr uint32_t kLinkageFlags = abi::kPipeRsTwoSide | abi::kPipeRsProgPointSi
 
 // Interpolant slots the linkage needs: HPOS, clip distances, back colours, FP input components and the point size.
 bool linkage_fits(const Prog& vp, const Prog& fp, bool two_side) {
-    uint32_t n = 4 + (vp.p.clip_mask ? 8 : 0) + (vp.p.point_size ? 1 : 0);
+    uint32_t n = 4 + (vp.p.clip_mask || vp.p.cull_mask ? 8 : 0) + (vp.p.point_size ? 1 : 0);
     bool colors = two_side;
     for (size_t i = 0; i < fp.p.inputs.size(); ++i) {
         const G80Io& in = fp.p.inputs[i];
@@ -850,10 +850,12 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     const Prog& last = gp ? *gp : *vp;
     if (!dr.count) return no(d, "empty draw");
     if (!targets_ok(d, st)) return false;
-    if (!valid_targets(st) && !st.zs.valid()) return no(d, "no render target");
+    // without targets: RT_CONTROL 0 and an 8192 window (Mesa nv50_validate_fb)
     if (!common_blend(st)) return no(d, "per-target blend function");
     if (edges(st, dr) && !in_fb(d, st.edge.mem.vram, st.edge.mem.size)) return no(d, "edge flag buffer range");
     if (!linkage_fits(last, *fp, st.rs.flags & abi::kPipeRsTwoSide)) return no(d, "varying slots");
+    const uint32_t clips = st.rs.clip_mask & last.p.clip_mask, clip_nr = clips ? 32u - __builtin_clz(clips) : 0u;
+    if (clip_nr + __builtin_popcount(last.p.cull_mask) > 8) return no(d, "more than 8 clip and cull distances");
     // VP_RESULT_MAP names VP results 0x00-0x3f, 0x40 / 0x41 are the constants 0 and 1 (Mesa nv50 16 VP outputs)
     if (!gp && vp->p.result_count > 0x40) return no(d, "vertex results beyond VP_RESULT_MAP", vp->p.result_count);
     if (st.so.nbuf && !so_ok(d, st, *vp, *fp, dr, gp)) return false;
@@ -1048,10 +1050,13 @@ void emit_targets(Pb& pb, const Targets& t) {
             }
         }
         pb.mthd(k3d, mRtArrayMode, t.block ? t.layers : 0);
-    } else {
+    } else if (t.z) {
         pb.mthd(k3d, mRtControl, 0x0fac6880u); // no colour target: RT_HORIZ without LINEAR (docs §3.5)
         pb.mthd(k3d, mRtHoriz, t.z->width_al, t.z->height_al);
         pb.mthd(k3d, mRtArrayMode, t.layers); // layers of a depth-only layered target
+    } else { // no target at all: the window alone (Mesa nv50_validate_fb with no attachments)
+        pb.mthd(k3d, mRtControl, 0x0fac6880u);
+        pb.mthd(k3d, mRtArrayMode, 0);
     }
     zeta_bind(pb, t.z);
     pb.mthd(k3d, mMsMode, t.ms_mode);
@@ -1141,7 +1146,7 @@ void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
 constexpr uint32_t kViewportWords = (7 + 3 + 3 + 4) * abi::kPipeMaxViewports;
 
 // nv50_rasterizer_state_create
-void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
+void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint8_t vp_cull, uint32_t fb_h) {
     const uint32_t f = rs.flags;
     pb.mthd(k3d, mShadeModel, (f & abi::kPipeRsFlatShade) ? 0x1d00 : 0x1d01); // GL_FLAT / GL_SMOOTH
     pb.mthd(k3d, mProvokingLast, (f & abi::kPipeRsFlatFirst) ? 0 : 1);
@@ -1181,11 +1186,17 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     pb.mthd(k3d, mViewVolumeClip, (f & abi::kPipeRsDepthClamp) ? 0x1098u : 0x1080u);
     pb.mthd(k3d, mDepthClipNegZ, (f & abi::kPipeRsClipHalfZ) ? 1 : 0);
     pb.mthd(k3d, mPixelCenterInteger, 0);
-    pb.mthd(k3d, mClipDistanceEnable, rs.clip_mask & vp_clip);
+    // enabled clip distances, then the cull distances in the hardware distances after them (emit_linkage)
+    const uint32_t clips = rs.clip_mask & vp_clip, clip_nr = clips ? 32u - __builtin_clz(clips) : 0u;
+    const uint32_t ncull = static_cast<uint32_t>(__builtin_popcount(vp_cull));
+    uint32_t mode = 0;
+    for (uint32_t k = 0; k < ncull && clip_nr + k < 8; ++k) mode |= 1u << (4 * (clip_nr + k));
+    pb.mthd(k3d, mClipDistanceEnable, clips | (((1u << ncull) - 1) << clip_nr & 0xffu));
+    pb.mthd(k3d, mClipDistanceMode, mode);
     pb.mthd(k3d, mRasterizeEnable, (f & abi::kPipeRsDiscard) ? 0 : 1);
     pb.mthd(k3d, mFragColorClamp, (f & abi::kPipeRsClampFragColor) ? 0x11111111u : 0u); // nv50_rasterizer_state_create
 }
-constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 6;
+constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 7;
 
 // One blend function (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
 // per-target enables and colour masks: BLEND_ENABLE_COMMON (0x135c) and COLOR_MASK_COMMON 0, as Mesa's
@@ -1897,7 +1908,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             emit_viewport(pb, st, t.w, t.h);
         if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] || c.last_gp != progs[2] ||
             ((st.rs.flags & abi::kPipeRsPolyStipple) && t.h != c.fb_h))
-            emit_raster(pb, st.rs, last->p.clip_mask, t.h);
+            emit_raster(pb, st.rs, last->p.clip_mask, last->p.cull_mask, t.h);
         if (!c.valid || l.ncolor != st.ncolor || blend_targets(l) != blend_targets(st) ||
             __builtin_memcmp(l.blend, st.blend, st.ncolor ? st.ncolor * sizeof(P::Blend) : sizeof(P::Blend)) ||
             __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)) ||
@@ -2855,8 +2866,9 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_tex_bindings = kG80UnitBinds;
-    // MULTISAMPLE_MODE from target_samples without surfaces (UNVERIFIED); 16 viewports selected by the GP
-    c.features2 |= abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MultiViewport;
+    // MULTISAMPLE_MODE from target_samples without surfaces (UNVERIFIED); 16 viewports selected by the GP;
+    // cull distances through CLIP_DISTANCE_MODE (Mesa nv50 cull_distance)
+    c.features2 |= abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2CullDistance;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
     c.sample_counts = 1 | 2 | 4;
     // Fixed G80 sample locations (Mesa nv50_context_get_sample_position); 4 samples match the standard ones

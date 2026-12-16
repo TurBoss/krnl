@@ -966,7 +966,8 @@ void Isel::entry() {
         case Sem::kPointCoord:
         case Sem::kPrimitiveId:
         case Sem::kLayer:
-        case Sem::kViewport: return true;
+        case Sem::kViewport:
+        case Sem::kCullDist: return true;
         default: return false;
         }
     };
@@ -2277,6 +2278,10 @@ const char* Isel::run() {
                 case Sem::kClipDist:
                     if (io.index >= 2) return fail("clip distance index >= 2"), err_;
                     p_.clip_mask |= static_cast<uint8_t>((wr & 0xf) << (4 * io.index));
+                    break;
+                case Sem::kCullDist:
+                    if (io.index >= 2) return fail("cull distance index >= 2"), err_;
+                    p_.cull_mask |= static_cast<uint8_t>((wr & 0xf) << (4 * io.index));
                     break;
                 case Sem::kGeneric:
                 case Sem::kColor:

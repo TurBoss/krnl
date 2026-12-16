@@ -214,7 +214,7 @@ enum : uint32_t {
     mStencilEnable = 0x1380, mStencilFrontRef = 0x1394, mFragColorClamp = 0x13a8, mScreenYControl = 0x13ac,
     mLineWidth = 0x13b0, mTexLimits = 0x13b4, mLanes = 0x1400, mVpStartId = 0x140c, mFpStartId = 0x1414,
     mVtxArrayFlush = 0x142c, mVbElementBase = 0x1434, mClearFlags = 0x143c, mCodeCbFlush = 0x1440,
-    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mSampleCntEnable = 0x1514, mCounterReset = 0x1530,
+    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mClipDistanceMode = 0x1940, mSampleCntEnable = 0x1514, mCounterReset = 0x1530,
     mPointSize = 0x1518, mPointSprite = 0x1520, mCsaa = 0x15b4, mMsEnable = 0x1534, mZetaEnable = 0x1538, mMsCtrl = 0x153c,
     mNoPerspective = 0x1540, mCondMode = 0x1558, mTscAddress = 0x155c, mLineSmooth = 0x1570,
     mTicAddress = 0x1574, mZcullRegion = 0x1590, mStencilTwoSide = 0x1594, mMsMode = 0x15d0,

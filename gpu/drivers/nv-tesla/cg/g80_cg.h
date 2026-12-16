@@ -105,6 +105,7 @@ struct G80Program {
     uint32_t result_count = 0; // VP_REG_ALLOC_RESULT / FP_RESULT_COUNT
     gpu::Vec<G80Io> outputs;   // VP / GP: per Module::outputs entry
     uint8_t clip_mask = 0;     // VP: clip distances written
+    uint8_t cull_mask = 0;     // VP / GP: cull distances written, in the hardware distances after the clip ones
     // GP: GP_OUTPUT_PRIMITIVE_TYPE, GP_VERTEX_OUTPUT_COUNT; inputs lists the per-vertex input slots
     uint32_t gp_prim = 0, gp_vertices = 0;
     // FP

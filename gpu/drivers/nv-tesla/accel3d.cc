@@ -554,6 +554,15 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
         const int o = vp_output(vp, S::Sem::kClipDist, static_cast<uint8_t>(c / 4));
         map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : undef);
     }
+    // cull distances in the hardware distances after them, CULL in CLIP_DISTANCE_MODE (nv50_program.c)
+    for (uint32_t c = 0; c < 8; ++c) {
+        if (!(vp.p.cull_mask >> c & 1)) continue;
+        if (clip_nr >= 8 || m >= kLinkSlots) return 0;
+        const int o = vp_output(vp, S::Sem::kCullDist, static_cast<uint8_t>(c / 4));
+        const uint8_t om = o >= 0 ? vp.p.outputs[o].mask : 0;
+        map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + __builtin_popcount(om & ((1u << (c % 4)) - 1)) : undef);
+        ++clip_nr;
+    }
     // Two-sided: the back colours precede the front block at BFC0 (nv50_fp_linkage_validate)
     const uint32_t bfc = m;
     for (size_t i = 0; two_side && i < fp.p.inputs.size(); ++i) {
