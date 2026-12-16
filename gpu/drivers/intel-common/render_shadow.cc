@@ -93,7 +93,7 @@ HwSurf linear_view(const Device& d, const Shadow& s, const Aspect& a, uint32_t l
 
 HwSurf tiled_view(const Shadow& s, const Aspect& a) {
     HwSurf h;
-    h.addr = s.mem.gtt, h.format = a.view, h.integer = true, h.tiled_y = true, h.w_tiled = s.w_tiled;
+    h.addr = s.mem.gtt, h.format = a.view, h.integer = true, h.tiled_y = !s.linear, h.w_tiled = s.w_tiled;
     h.width = s.width, h.height = s.height, h.pitch = s.pitch;
     if (s.layers > 1) h.depth = s.layers, h.qpitch = s.qpitch, h.mip_rows = s.kind != ShadowKind::kColor;
     return h;
@@ -103,7 +103,7 @@ HwSurf tiled_view(const Shadow& s, const Aspect& a) {
 bool copy_target(Device& d, const Shadow& s, bool upload) {
     Aspect a;
     if (!target_aspect(d, s.fmt, s.kind, a)) return false;
-    bool blt = s.kind == ShadowKind::kColor && d.blt_tiled;
+    bool blt = s.kind == ShadowKind::kColor && d.blt_tiled && !s.linear;
     const HwSurf all = tiled_view(s, a);
     gpu::Vec<CopyRect> list;
     for (uint32_t l = 0; l < s.layers; ++l) {
@@ -238,6 +238,7 @@ Shadow* create_tiled(Device& d, const P::Surface& z, ShadowKind kind, uint32_t b
     if (!s) return nullptr;
     s->fmt = z.fmt, s->width = z.width, s->height = z.height, s->src_pitch = z.pitch;
     s->pitch = pitch, s->kind = kind, s->w_tiled = w;
+    s->linear = kind == ShadowKind::kColor && bytes > hw_caps(d).max_tiled_bytes;
     s->layers = z.layers, s->layer_stride = z.layer_stride, s->qpitch = rows;
     return s;
 }
@@ -346,7 +347,7 @@ HwSurf rt_surf(const Device& d, const P::Surface& s) {
 
 Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes) {
     Shadow* s = d.blt_tiled && d.bcs->ok ? current_color(d, vram, pitch, bytes) : nullptr;
-    return s && !s->src_valid ? s : nullptr;
+    return s && !s->src_valid && !s->linear ? s : nullptr;
 }
 
 bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
@@ -354,7 +355,7 @@ bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
     Shadow* t = current_color(d, s.mem.vram, s.pitch, P::fmt_info(s.fmt).bytes);
     if (!t || s.width > t->width || s.height > t->height) return before_gpu_read(d, s.mem);
     t->last_use = d.r3d->serial;
-    out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = true;
+    out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = !t->linear;
     return true;
 }
 
@@ -364,7 +365,7 @@ bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
     Shadow* t = find(d, s.mem.vram, ShadowKind::kColor);
     const bool fits = t && same_target(*t, s) && P::fmt_info(t->fmt).bytes == bytes;
     const bool layered = s.layers > 1; // the surface state needs aligned rows between layers: always in Y tiles
-    const bool tiled = (layered || worth_tiling(d, s)) && fmt_uint_alias(bytes) != kNoSurfaceFormat &&
+    const bool tiled = (layered || (bytes <= hw_caps(d).max_tiled_bytes && worth_tiling(d, s))) && fmt_uint_alias(bytes) != kNoSurfaceFormat &&
                        (layered || discard || (fits && t->shadow_valid));
     if (layered && !tiled) return false;
     out = rt_surf(d, s);
@@ -377,7 +378,7 @@ bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
     if (layered && !discard && !t->shadow_valid && !upload_target(d, *t)) return false;
     t->last_use = d.r3d->serial;
     t->shadow_valid = true, t->src_valid = false, t->small_reads = 0;
-    out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = true;
+    out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = !t->linear;
     if (layered) out.depth = t->layers, out.qpitch = t->qpitch;
     return true;
 }
@@ -473,7 +474,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
         Shadow* c = fi.compressed || is_1d(t) ? nullptr : current_color(d, t.mem.vram, out.pitch, fi.bytes);
         if (!c || t.width > c->width || t.height > c->height) return before_gpu_read(d, t.mem);
         c->last_use = r.serial;
-        out.addr = c->mem.gtt, out.pitch = c->pitch, out.tiled_y = true;
+        out.addr = c->mem.gtt, out.pitch = c->pitch, out.tiled_y = !c->linear;
         return true;
     }
     if (!before_gpu_read(d, t.mem)) return false;

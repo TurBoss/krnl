@@ -19,6 +19,7 @@ struct HwCaps {
     uint32_t max_vs_rows = 16;                   // vertex URB entry, see UrbRows
     uint32_t max_gather_comps = 4;
     uint32_t max_units = 32;                     // textures of a shader stage
+    uint32_t max_tiled_bytes = 16;               // pixel size of colour targets in Y tiles
     uint32_t samples = 1;                        // bit mask of the counts
     bool geometry = true, stream_out = true, cube_arrays = true;
     bool surface_swizzle = true; // surfaces select the channels, otherwise the shaders do (CgOptions::tex_swizzle)
@@ -219,6 +220,7 @@ struct Shadow {
     uint32_t pitch = 0;
     ShadowKind kind = ShadowKind::kTexture;
     bool w_tiled = false;
+    bool linear = false; // layers of pixels above HwCaps::max_tiled_bytes
     bool src_valid = true;    // the linear source holds the current data
     bool shadow_valid = false;
     uint32_t last_use = 0;    // draw serial, for eviction
