@@ -485,7 +485,7 @@ void write_vsharp(volatile uint32_t* dst, uint64_t mc, uint32_t stride, uint32_t
 // --- gpu::pipe Hooks ---
 void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
-    c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatInteger |
+    c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatInstancing |
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
