@@ -49,7 +49,7 @@ cpu0 busy_us=48211 idle_us=18206144 wake=324 C1=51/90ms C2=273/18116ms
 
 A driver adds a state by writing an `abi::IdleStateSpec` there (superuser).
 
-Boot options on x86: `nomwait` uses `HLT` only, `mwait` uses `MWAIT` although CPUID does not list its states
+Boot options on x86 (see `timekeeping.md` for the clock): `nomwait` uses `HLT` only, `mwait` uses `MWAIT` although CPUID does not list its states
 (QEMU).
 
 ## CPU speed

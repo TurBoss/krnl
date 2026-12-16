@@ -1,0 +1,210 @@
+// System clock from the cycle counters of the CPUs, calibrated and watched with a slower reference counter
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "acpi.h"
+#include "cmdline.h"
+#include "x86_cpu.h"
+#include "x86_pstate.h"
+
+namespace hal::x86 {
+
+// Counts in ticks of the reference (HPET). Hw has cycles(), of the calling CPU and ordered after earlier loads, and
+// reference(). Until start() and after the counters turned out unusable the time is that of the reference.
+template <class Hw>
+class CycleClock {
+public:
+    explicit constexpr CycleClock(const Hw& hw) : hw_(hw) {}
+
+    uint64_t now() const {
+        for (;;) {
+            const uint32_t turn = __atomic_load_n(&turn_, __ATOMIC_ACQUIRE);
+            const Line line = lines_[turn & 1u];
+            const uint64_t t = line.rate.mult ? line.at_cycles(hw_.cycles()) : line.at_reference(hw_.reference());
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&turn_, __ATOMIC_RELAXED) == turn) return t;
+        }
+    }
+
+    const char* source() const { return __atomic_load_n(&source_, __ATOMIC_RELAXED); }
+    void unusable(const char* why) { __atomic_store_n(&source_, why, __ATOMIC_RELAXED); }
+
+    // begin() and start() at boot on the only CPU, at best some ms apart: start() waits for the rest of 10 ms.
+    void begin() { first_ = sample(); }
+    void start(uint64_t reference_hz) {
+        const uint64_t wait = acpi_detail::div64_u32(reference_hz, 100u);
+        Sample s;
+        do s = sample(); while (s.reference - first_.reference < wait);
+        const uint64_t cycles = s.cycles - first_.cycles, ticks = s.reference - first_.reference;
+        const Rate rate = rate_of(ticks, cycles);
+        if (rate.mult == 0 || (ticks >> 32) != 0) return unusable("hpet, no usable cycle counter");
+        second_ = acpi_detail::div64_u32(cycles * 100u, static_cast<uint32_t>(ticks)) * wait;
+        slack_ = acpi_detail::div64_u32(reference_hz, 10000u);
+        publish({rate, s.cycles, s.reference + 1u, s.reference});
+        unusable("tsc");
+    }
+
+    // A started CPU and the boot CPU compare their counters, in turns: neither may read less than the other before it.
+    void expect_cpu() {
+        last_ = 0;
+        __atomic_store_n(&turns_, 0u, __ATOMIC_RELEASE);
+    }
+    void compare(bool boot_cpu) {
+        if (!running()) return;
+        const uint64_t from = hw_.cycles();
+        for (uint32_t mine = boot_cpu ? 0u : 1u;; mine += 2u) {
+            uint32_t turn = 0;
+            while ((turn = __atomic_load_n(&turns_, __ATOMIC_ACQUIRE)) != mine && turn < kDone) {
+                if (hw_.cycles() - from > second_) turn = kFailed, __atomic_store_n(&turns_, turn, __ATOMIC_RELEASE);
+                hw_.relax();
+            }
+            if (turn >= kDone) {
+                if (turn == kFailed) fall_back("hpet, cycle counters out of step");
+                return;
+            }
+            const uint64_t t = hw_.cycles();
+            const bool behind = t < last_;
+            const bool enough = mine >= kTurns || (mine >= kFewTurns && t - from > second_ >> 9);
+            last_ = t;
+            __atomic_store_n(&turns_, behind ? kFailed : enough ? kDone : mine + 1u, __ATOMIC_RELEASE);
+            if (behind) fall_back("hpet, cycle counters out of step");
+            if (behind || enough) return;
+        }
+    }
+
+    // From the timer interrupt, once a second per CPU: the reference shows whether its counter is off, and corrects the
+    // rate for all. checked belongs to the CPU, 0 at first.
+    void check(uint64_t& checked) {
+        if (!running()) return;
+        const uint64_t cycles = hw_.cycles();
+        if (cycles - checked < second_ || !try_lock()) return;
+        if (correct()) checked = cycles;
+        unlock();
+    }
+
+private:
+    struct Rate {
+        uint32_t mult = 0, shift = 32; // ticks = cycles * mult >> shift
+        uint64_t ticks(uint64_t cycles) const {
+            return ((cycles >> 32) * mult + (((cycles & 0xFFFFFFFFu) * mult) >> 32)) >> (shift - 32u);
+        }
+    };
+    struct Line {
+        Rate rate;
+        uint64_t cycles = 0, ticks = 0, reference = 0; // the same moment: counter, clock and reference
+        uint64_t at_cycles(uint64_t c) const { return static_cast<int64_t>(c - cycles) > 0 ? ticks + rate.ticks(c - cycles) : ticks; }
+        uint64_t at_reference(uint64_t r) const { return ticks + (r - reference); }
+    };
+    struct Sample {
+        uint64_t cycles = 0, reference = 0, width = ~0ULL; // width: cycles the reading took
+    };
+    static constexpr uint32_t kFewTurns = 64, kTurns = 4000, kDone = 0xFFFFFFF0u, kFailed = 0xFFFFFFF1u;
+
+    static Rate rate_of(uint64_t ticks, uint64_t cycles) {
+        for (; (cycles >> 32) != 0; cycles >>= 1) ticks >>= 1;
+        if (ticks == 0 || ticks >= cycles) return {};
+        Rate r;
+        uint64_t n = ticks << 32;
+        for (; r.shift < 63u && n >> 63 == 0 && n << 1 < cycles << 32; n <<= 1) ++r.shift;
+        r.mult = static_cast<uint32_t>(acpi_detail::div64_u32(n, static_cast<uint32_t>(cycles)));
+        return r;
+    }
+
+    Sample sample() const {
+        Sample best;
+        for (int i = 0; i < 5; ++i) {
+            const uint64_t from = hw_.cycles(), reference = hw_.reference(), width = hw_.cycles() - from;
+            if (width < best.width) best = {from + (width >> 1), reference, width};
+        }
+        return best;
+    }
+
+    bool running() const { return lines_[__atomic_load_n(&turn_, __ATOMIC_ACQUIRE) & 1u].rate.mult != 0; }
+
+    // Readers keep the old line until the new one is complete, also one this CPU interrupted.
+    void publish(const Line& line) {
+        const uint32_t turn = __atomic_load_n(&turn_, __ATOMIC_RELAXED) + 1u;
+        lines_[turn & 1u] = line;
+        __atomic_store_n(&turn_, turn, __ATOMIC_RELEASE);
+    }
+
+    // False when the reading was disturbed, by the firmware or a hypervisor: the next interrupt tries again.
+    bool correct() {
+        const Line old = lines_[turn_ & 1u];
+        if (old.rate.mult == 0) return true;
+        const uint64_t window = second_ >> 10;
+        const Sample s = sample();
+        if (s.width > second_ >> 15) return false;
+        const uint64_t ticks = old.at_cycles(s.cycles), passed = s.reference - old.reference;
+        const uint64_t expected = old.ticks + passed, error = ticks > expected ? ticks - expected : expected - ticks;
+        if (static_cast<int64_t>(s.cycles - old.cycles) < 0 || error > (passed >> 8) + slack_) {
+            publish_reference("hpet, cycle counter drifted");
+            return true;
+        }
+        if (s.cycles - old.cycles < second_ >> 1) return true; // another CPU has just corrected it
+        const Rate rate = rate_of(s.reference - first_.reference, s.cycles - first_.cycles);
+        if (rate.mult == 0) return true;
+        // CPUs still read the old line for a moment, so a slower new one starts as much ahead as it loses in that time.
+        const uint64_t before = old.rate.ticks(window), after = rate.ticks(window);
+        const Line line{rate, s.cycles, ticks + 1u + (before > after ? before - after : 0u), s.reference};
+        if (hw_.cycles() - s.cycles >= window) return false;
+        publish(line);
+        return true;
+    }
+
+    // The reference continues from the last common moment, ahead by what the rate may have been wrong since.
+    void publish_reference(const char* why) {
+        const Line old = lines_[turn_ & 1u];
+        const uint64_t reference = hw_.reference(), passed = reference - old.reference;
+        publish({Rate{}, 0, old.ticks + passed + (passed >> 12) + 2u, reference});
+        unusable(why);
+    }
+
+    void fall_back(const char* why) {
+        while (!try_lock()) hw_.relax();
+        if (running()) publish_reference(why);
+        unlock();
+    }
+
+    bool try_lock() { return __atomic_exchange_n(&locked_, 1u, __ATOMIC_ACQUIRE) == 0; }
+    void unlock() { __atomic_store_n(&locked_, 0u, __ATOMIC_RELEASE); }
+
+    const Hw& hw_;
+    const char* source_ = "hpet";
+    Sample first_;
+    uint64_t second_ = 0; // cycles
+    uint64_t slack_ = 0;  // ticks of 100 us
+    alignas(64) uint32_t turn_ = 0;
+    Line lines_[2];
+    alignas(64) uint32_t locked_ = 0;
+    uint32_t turns_ = 0;
+    uint64_t last_ = 0;
+};
+
+struct TscAndHpet {
+    const HpetState& hpet;
+    static uint64_t cycles() {
+        uint32_t lo, hi;
+        asm volatile("rdtscp" : "=a"(lo), "=d"(hi) : : "ecx", "memory");
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+    uint64_t reference() const { return hpet_read_counter(hpet); }
+    static void relax() { asm volatile("pause"); }
+};
+
+using TscClock = CycleClock<TscAndHpet>;
+
+// Whether the counters run at one rate in all power states, and RDTSCP reads them. Boot options: notsc, and tsc for
+// hypervisors that do not pass the CPUID bit on.
+inline bool use_cycles(TscClock& clock, const CpuidSource& src, const char* cmdline) {
+    const bool rdtscp = src.cpuid(src.ctx, 0x80000000u, 0).a >= 0x80000001u && (src.cpuid(src.ctx, 0x80000001u, 0).d & (1u << 27)) != 0;
+    const bool steady = (amd_power_features(src, identify(src)) & (1u << 8)) != 0 || cmdline_has(cmdline, "tsc");
+    const bool off = cmdline_has(cmdline, "notsc");
+    if (off) clock.unusable("hpet, notsc");
+    else if (!rdtscp || !steady) clock.unusable("hpet, cycle counter not invariant");
+    return rdtscp && steady && !off;
+}
+
+} // namespace hal::x86

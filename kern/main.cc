@@ -10352,6 +10352,19 @@ void expire_deadlines(bool busy) {
 }
 
 // Adds the load samples that are due. Without any CPU awake to take them, nothing was running.
+// Says what the clock is, at boot and when the HAL had to change it.
+void log_clock_source() {
+    static const char* logged = nullptr;
+    const char* const source = g_hal->clock_source ? g_hal->clock_source() : nullptr;
+    if (!source || source == logged) return;
+    logged = source;
+    KlogBuf log;
+    log.puts("[kern] clock: ");
+    log.puts(source);
+    log.puts("\n");
+    klog_emit_unlocked_kern(log);
+}
+
 void sample_load() {
     constexpr uint32_t kPeriod = 500;
     const uint32_t samples = (static_cast<uint32_t>(g_timer_ticks) - g_load_due) / kPeriod + 1u;
@@ -10366,6 +10379,7 @@ void sample_load() {
         for (uint32_t n = 1; n < samples && g_load_avg[i] >= 2048u / (2048u - decay[i]); ++n) g_load_avg[i] = g_load_avg[i] * decay[i] / 2048;
         g_load_avg[i] = (g_load_avg[i] * decay[i] + 1024) / 2048 + active * (2048 - decay[i]);
     }
+    log_clock_source(); // last: it lets go of the kernel lock
 }
 
 bool load_sample_due() { return static_cast<int32_t>(static_cast<uint32_t>(g_timer_ticks) - __atomic_load_n(&g_load_due, __ATOMIC_RELAXED)) >= 0; }
@@ -11379,6 +11393,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
+    log_clock_source();
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
     // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.
