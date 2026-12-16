@@ -2315,11 +2315,13 @@ uint32_t arm_next_tick(PerCpu& pc) {
 
 void start_ticks(uint32_t cpu) {
     PerCpu& pc = g_per_cpu[cpu];
+    advance_clock();
     {
         kern::SpinLockGuard guard(g_clock_lock);
         if (g_alarm_cpu == cpu) g_alarm_cpu = kern::CpuSet::kNone; // deadlines are checked at every tick
+        // Right after the clock, so deadlines are seen at once, and not on all CPUs at the same time.
+        pc.tick_deadline = g_clock_due + (g_tick_interval >> 6) + (cpu % 32u) * (g_tick_interval >> 10);
     }
-    pc.tick_deadline = g_hal->timer_now() + g_tick_interval;
     pc.ticking = true;
     set_timer(pc, pc.tick_deadline);
 }
