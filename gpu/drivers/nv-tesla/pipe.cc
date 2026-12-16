@@ -2004,8 +2004,8 @@ bool blit_formats(PipeFmt df, PipeFmt sf, bool raw, uint32_t& dfmt, uint32_t& sf
         dfmt = sfmt = raw_2d_fmt(fi.bytes > 4 ? 4 : fi.bytes);
         return true;
     }
-    // the 2D engine neither decodes nor encodes sRGB
-    if (P::fmt_info(df).srgb != fi.srgb) return false;
+    // the 2D engine neither decodes nor encodes sRGB (unfiltered copies within one sRGB format come as unorm)
+    if (P::fmt_info(df).srgb || fi.srgb) return false;
     dfmt = tex_fmt(df).rt, sfmt = tex_fmt(sf).rt;
     if (!nv::g80::surf_2d(dfmt) || !nv::g80::surf_2d(sfmt)) return false;
     if (dfmt == sfmt) return true;
