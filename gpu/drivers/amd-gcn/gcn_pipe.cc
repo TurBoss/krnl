@@ -394,6 +394,10 @@ uint32_t map_prim(abi::PipePrim p, bool* ok) {
         case abi::PipePrim::kTriangles:     return kVgtPrimTriList;
         case abi::PipePrim::kTriangleStrip: return kVgtPrimTriStrip;
         case abi::PipePrim::kTriangleFan:   return kVgtPrimTriFan;
+        case abi::PipePrim::kLineLoop:      return kVgtPrimLineLoop;
+        case abi::PipePrim::kQuads:         return kVgtPrimQuadList;
+        case abi::PipePrim::kQuadStrip:     return kVgtPrimQuadStrip;
+        case abi::PipePrim::kPolygon:       return kVgtPrimPolygon;
         default: *ok = false; return kVgtPrimTriList;
     }
 }
@@ -501,8 +505,8 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = kGcnMaxImages;
     c.max_texel_buffer = kGcnMaxTexelBuffer;
     c.max_gather_comps = 4u; // TG4 with offsets on every target and format, LODQ
-    c.max_point_size = f32_bits(1.0f);
-    c.max_line_width = f32_bits(1.0f);
+    c.max_point_size = f32_bits(kGcnMaxPointSize);
+    c.max_line_width = f32_bits(kGcnMaxPointSize);
 }
 
 // Compiles a module into the shader pool and makes it visible to the shader caches
@@ -611,6 +615,27 @@ uint32_t map_stencil_op(abi::PipeStencilOp op) {
         case abi::PipeStencilOp::kDecrWrap: return kGcnStencilDecrWrap;
         default:                            return kGcnStencilKeep;
     }
+}
+
+// Half of a size in pixels as 12.4 fixed point (PA_SU_POINT_SIZE, _MINMAX, PA_SU_LINE_CNTL)
+uint32_t half_12p4(float px) {
+    const float h = (px < kGcnMaxPointSize ? px : kGcnMaxPointSize) * 8.0f;
+    return h > 0.0f ? static_cast<uint32_t>(h + 0.5f) : 0u;
+}
+// What the draw rasterizes: lines (line primitives, line polygon modes), points, filled polygons
+bool tri_prim(abi::PipePrim p) {
+    return p >= abi::PipePrim::kTriangles && p != abi::PipePrim::kLinesAdj && p != abi::PipePrim::kLineStripAdj;
+}
+bool line_raster(const P::State& st, abi::PipePrim p) {
+    return (p != abi::PipePrim::kPoints && !tri_prim(p)) ||
+           (tri_prim(p) && (st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine));
+}
+bool point_raster(const P::State& st, abi::PipePrim p) {
+    return p == abi::PipePrim::kPoints ||
+           (tri_prim(p) && (st.rs.poly_front == abi::PipePolyMode::kPoint || st.rs.poly_back == abi::PipePolyMode::kPoint));
+}
+bool fill_raster(const P::State& st, abi::PipePrim p) {
+    return tri_prim(p) && (st.rs.poly_front == abi::PipePolyMode::kFill || st.rs.poly_back == abi::PipePolyMode::kFill);
 }
 
 uint32_t map_poly_mode(abi::PipePolyMode m) {
@@ -735,6 +760,23 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
     return true;
 }
 
+// Raster state the draw would not follow
+const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeShader* fs) {
+    const uint32_t f = st.rs.flags;
+    bool colors = false;
+    for (uint32_t k = 0u; k < fs->num_params; ++k) colors |= fs->varyings[k].sem == S::Sem::kColor;
+    if ((f & abi::kPipeRsTwoSide) && colors) return "two-sided colours";
+    if ((f & abi::kPipeRsPolyStipple) && fill_raster(st, p)) return "polygon stipple";
+    if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p)) return "smooth points";
+    if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p)) return "smooth lines";
+    if (f & abi::kPipeRsClampFragColor)
+        for (uint32_t i = 0u; i < st.ncolor; ++i) {
+            const P::FmtInfo& fi = P::fmt_info(st.color[i].fmt);
+            if (st.color[i].valid() && fi.kind != P::kUnorm) return "fragment colour clamp";
+        }
+    return nullptr;
+}
+
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
@@ -754,6 +796,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     }
     const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st);
     if (!fs) return false;
+    if (const char* why = raster_refusal(st, dr.prim, fs)) return no(d, why);
     // SPI_TMPRING_SIZE WAVESIZE: 13 bits of 1 KiB per wave
     auto too_big = [](const GcnPipeShader* sh) {
         return sh->uses_scratch && uint64_t{sh->scratch_lane_bytes} * 64u > 0x1FFFu * 1024u - 1024u;
@@ -1230,8 +1273,33 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         };
         pm4_set_context_reg_seq(emit, kCtxPaSuPolyOffsetFrontScale, off_vals, 4u);
     }
-    if ((st.rs.flags & abi::kPipeRsFlatFirst) == 0u) su_sc |= (1u << 16);
+    // polygons take their colour from the first vertex (GL)
+    if (!(st.rs.flags & abi::kPipeRsFlatFirst) && dr.prim != abi::PipePrim::kPolygon) su_sc |= (1u << 19); // PROVOKING_VTX_LAST
     pm4_set_context_reg(emit, kCtxPaSuScModeCntl, su_sc);
+
+    // Point and line sizes: half sizes in 12.4 fixed point; without per-vertex sizes the range forces the state's
+    // (si_create_rs_state). Line stipple restarts per line of a list, per packet of strips and loops.
+    const bool vtx_psize = vs->writes_point_size && (st.rs.flags & abi::kPipeRsProgPointSize);
+    const uint32_t psize = half_12p4(st.rs.point_size);
+    pm4_set_context_reg(emit, kCtxPaSuPointSize, psize | psize << 16);
+    pm4_set_context_reg(emit, kCtxPaSuPointMinmax, vtx_psize ? half_12p4(1.0f) | half_12p4(kGcnMaxPointSize) << 16
+                                                             : psize | psize << 16);
+    pm4_set_context_reg(emit, kCtxPaSuLineCntl, half_12p4(st.rs.line_width));
+    const bool stipple = (st.rs.flags & abi::kPipeRsLineStipple) && line_raster(st, dr.prim);
+    if (stipple) {
+        const bool per_line = dr.prim == abi::PipePrim::kLines || dr.prim == abi::PipePrim::kLinesAdj;
+        pm4_set_context_reg(emit, kCtxPaScLineStipple, st.rs.line_pattern | ((st.rs.line_factor - 1u) & 0xFFu) << 16 |
+                                                           (per_line ? 1u : 2u) << 29); // AUTO_RESET_CNTL
+    }
+    pm4_set_context_reg(emit, kCtxPaScModeCntl0, stipple ? 1u << 2 : 0u); // LINE_STIPPLE_ENABLE
+    // the stipple needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK)
+    const uint32_t ia_multi = 0x7Fu | (stipple ? (1u << 17) | (d->gen != GcnGen::kSi ? 1u << 20 : 0u) : 0u);
+    if (d->gen == GcnGen::kCik) pm4_set_uconfig_reg(emit, kUcIaMultiVgtParam, ia_multi);
+    else pm4_set_context_reg(emit, kCtxIaMultiVgtParam, ia_multi);
+    // FLAT_SHADE inputs take the provoking vertex; point sprites replace PT_SPRITE_TEX inputs by (s, t, 0, 1)
+    pm4_set_context_reg(emit, kCtxSpiInterpControl0,
+                        1u | ((st.rs.flags & abi::kPipeRsPointSprite) ? 1u << 1 : 0u) | 2u << 2 | 3u << 5 | 0u << 8 |
+                            1u << 11 | ((st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) ? 1u << 14 : 0u));
 
     uint32_t sc_x0 = 0u, sc_y0 = 0u, sc_x1 = fb_w, sc_y1 = fb_h;
     if (st.scissor_en) {
@@ -1263,8 +1331,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                              ((vs->clip_dist_mask & 0x0Fu) ? (4u << 8) : 0u) |
                              ((vs->clip_dist_mask & 0xF0u) ? (4u << 12) : 0u);
     pm4_set_context_reg(emit, kCtxSpiShaderPosFormat, pos_fmt);
-    const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) |
-                                 (vs->writes_point_size ? (1u << 16) : 0u);
+    const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | (vtx_psize ? (1u << 16) : 0u); // USE_VTX_POINT_SIZE
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, vs_out_cntl);
     pm4_set_context_reg(emit, kCtxSpiPsInControl, fs->num_params & 0x3Fu);
     const uint32_t ps_in_ena = (1u << 1) | // PERSP_CENTER_ENA (v0, v1)
@@ -1275,12 +1342,15 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (uint32_t k = 0u; k < fs->num_params; ++k) {
         const auto& fi = fs->varyings[k];
         uint32_t cntl = (3u << 8) | (1u << 5); // default (0,0,0,1) if unmatched
+        // unqualified colour inputs follow the flat shading state
+        const bool flat = fi.interp == S::Interp::kFlat || (fi.sem == S::Sem::kColor && (st.rs.flags & abi::kPipeRsFlatShade));
         for (uint32_t m = 0u; m < vs->num_params; ++m) {
             if (vs->varyings[m].sem == fi.sem && vs->varyings[m].index == fi.index) {
-                cntl = (m & 0x1Fu) | ((fi.interp == S::Interp::kFlat) ? (1u << 10) : 0u);
+                cntl = (m & 0x1Fu) | (flat ? (1u << 10) : 0u);
                 break;
             }
         }
+        if (fi.sem == S::Sem::kPointCoord) cntl = 1u << 17; // PT_SPRITE_TEX
         pm4_set_context_reg(emit, kCtxSpiPsInputCntl0 + k * 4u, cntl);
     }
 

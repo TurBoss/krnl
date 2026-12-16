@@ -256,6 +256,14 @@ constexpr uint32_t  kCtxDbEqaa                  = 0x28804u;
 constexpr uint32_t  kCtxDbShaderControl         = 0x2880Cu;
 constexpr uint32_t  kCtxPaClVsOutCntl           = 0x2881Cu;
 constexpr uint32_t  kCtxPaScModeCntl0           = 0x28A48u;
+constexpr uint32_t  kCtxPaSuPointSize           = 0x28A00u;
+constexpr uint32_t  kCtxPaSuPointMinmax         = 0x28A04u;
+constexpr uint32_t  kCtxPaSuLineCntl            = 0x28A08u;
+constexpr uint32_t  kCtxPaScLineStipple         = 0x28A0Cu;
+constexpr uint32_t  kCtxSpiInterpControl0       = 0x286D4u;
+constexpr uint32_t  kCtxIaMultiVgtParam         = 0x28AA8u; // SI, VI
+constexpr uint32_t  kUcIaMultiVgtParam          = 0x30960u; // CIK
+constexpr float     kGcnMaxPointSize            = 2048.0f;  // point sizes and line widths (radeonsi)
 constexpr uint32_t  kCtxPaScModeCntl1           = 0x28A4Cu;
 constexpr uint32_t  kCtxVgtPrimitiveIdEn        = 0x28A84u;
 constexpr uint32_t  kCtxVgtShaderStagesEn       = 0x28B54u;
@@ -305,6 +313,10 @@ constexpr uint32_t  kVgtPrimLineStrip           = 3u;
 constexpr uint32_t  kVgtPrimTriList             = 4u;
 constexpr uint32_t  kVgtPrimTriFan              = 5u;
 constexpr uint32_t  kVgtPrimTriStrip            = 6u;
+constexpr uint32_t  kVgtPrimLineLoop            = 18u;
+constexpr uint32_t  kVgtPrimQuadList            = 19u;
+constexpr uint32_t  kVgtPrimQuadStrip           = 20u;
+constexpr uint32_t  kVgtPrimPolygon             = 21u;
 
 // GCN CB / Texture / Buffer Data Formats
 constexpr uint32_t  kGcnCbFmt8                  = 1u;

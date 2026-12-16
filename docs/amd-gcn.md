@@ -85,6 +85,29 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **LOD queries:** IMAGE_GET_LOD in fragment shaders, on the coordinates sampling uses.
 - **Compute shaders:** their textures are checked as draws check theirs (target, format, layout).
 
+## Rasterization
+
+- **Primitives:** points, lines, line strips and loops, triangles, strips, fans, quads, quad
+  strips and polygons are VGT primitive types. Polygons take their flat colour from the first
+  vertex; the others from the last (PROVOKING_VTX_LAST) unless kPipeRsFlatFirst.
+- **Point and line sizes:** PA_SU_POINT_SIZE and PA_SU_LINE_CNTL hold half sizes in 12.4 fixed
+  point, up to 2048 pixels (radeonsi's limit).
+  - Per-vertex sizes are used only with kPipeRsProgPointSize (USE_VTX_POINT_SIZE), clamped to
+    [1, 2048] by PA_SU_POINT_MINMAX.
+  - Without per-vertex sizes, MINMAX forces the state's size.
+- **Line stipple:** PA_SC_LINE_STIPPLE, reset per line of a list and per packet of strips and
+  loops. It needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK) in IA_MULTI_VGT_PARAM.
+- **Point sprites:** kPointCoord inputs are PT_SPRITE_TEX parameters. SPI_INTERP_CONTROL_0
+  replaces them by (s, t, 0, 1), with PNT_SPRITE_TOP_1 for kPipeRsPointSpriteLowerLeft.
+- **Flat shading:** kPipeRsFlatShade sets FLAT_SHADE on the unqualified colour inputs, as
+  radeonsi does (FLAT_SHADE_ENA is always on).
+- **Refused, named:**
+  - "two-sided colours";
+  - "polygon stipple";
+  - "smooth points";
+  - "smooth lines";
+  - "fragment colour clamp" on targets that are not UNORM.
+
 ## Render targets and colour exports
 
 - **CB formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT

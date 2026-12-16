@@ -3020,14 +3020,15 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 for (uint8_t c = 1; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), H(kInl0));
                 continue;
             }
+            // point coordinates: a parameter the SPI fills with the sprite's (s, t, 0, 1) (PT_SPRITE_TEX)
             if (in.sem == S::Sem::kGeneric || in.sem == S::Sem::kColor || in.sem == S::Sem::kTexCoord ||
-                in.sem == S::Sem::kFog) {
+                in.sem == S::Sem::kFog || in.sem == S::Sem::kPointCoord) {
                 if (param >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[param] = {in.sem, in.index, in.interp};
                 for (uint8_t c = 0; c < 4; ++c) {
                     MInst m;
                     m.k = Mk::kIntrp, m.d = R(g.io_reg(g.in_vr, i, c)), m.a = param, m.b = c;
-                    if (in.interp == S::Interp::kFlat) {
+                    if (in.interp == S::Interp::kFlat && in.sem != S::Sem::kPointCoord) {
                         m.op = 2, m.fl = kFEarly; // v_interp_mov_f32 P0
                         g.put(m);
                         continue;
