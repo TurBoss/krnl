@@ -203,6 +203,13 @@ g_mod_polltest_start:
 g_mod_polltest_end:
 
 .balign 16
+.global g_mod_dbg_start
+.global g_mod_dbg_end
+g_mod_dbg_start:
+    .incbin "dbg.elf"
+g_mod_dbg_end:
+
+.balign 16
 .global g_mod_ext2_srv_start
 .global g_mod_ext2_srv_end
 g_mod_ext2_srv_start:

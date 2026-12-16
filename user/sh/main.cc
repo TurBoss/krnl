@@ -2643,6 +2643,9 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
     return w.va ? w : LoadWindow{shm_id, 1536u, 2560u, shm_buf + 2560};
 }
 
+// The debugger may attach to any process; other programs never get kCapSuper from the shell.
+uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? ~0u : 0u; }
+
 [[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                             const char* path, const char* args,
                                             int32_t infile = -1, int32_t outfile = -1, size_t argv_bytes = 0,
@@ -2686,7 +2689,7 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
         return -1;
     }
-    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, sh_program_caps(path),
                                 reinterpret_cast<uintptr_t>(elf_buf),
                                 static_cast<uint32_t>(rtot),
                                 2u | abi::kSpawnElfBuf, 250);
@@ -4736,7 +4739,7 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
     if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile, errfile);
     ShText path;
     if (!sh_exec_path(ring, name, path)) return abi::kErrNoEnt;
-    if (pipeline && starts_with(path.p, "/boot/")) {
+    if (pipeline && starts_with(path.p, "/boot/") && !sh_program_caps(path.p)) {
         ShText tail;
         size_t need = 1;
         for (size_t i = 1; i < words.count; ++i) need += usr::cstr_len(words.words[i]) + 1;
@@ -7227,6 +7230,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cxxtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ext2test");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf,
+            "dbg -c 'b main' -c c -c bt -c 's 3' -c 'd main' -c c /ext2/bin/env");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "libctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pcitest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hidtest");
