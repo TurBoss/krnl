@@ -116,8 +116,8 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
         if (i.op == S::Op::kTg4) gather |= i.unit < 32 ? 1u << i.unit : 0u;
         lodq = lodq || i.op == S::Op::kLodq;
     }
-    uint8_t gunit[kHwUnits] = {};
-    for (uint32_t u = 0; u < kHwUnits; ++u) {
+    uint8_t gunit[32] = {};
+    for (uint32_t u = 0; u < 32; ++u) {
         if (!(gather >> u & 1)) continue;
         uint32_t f = 0;
         while (f < kHwUnits && (used >> f & 1)) ++f;
@@ -135,6 +135,26 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
     return true;
 }
 
+// Pipe sampler units go up to 31, the G80 binds 16 TIC / TSC per stage: units from 16 up take free bindings
+// (GL reports 16 units per stage, so they fit). map: IR unit -> binding; false if more than 16 are used.
+bool map_units(const S::Module& m, Prog& pr, uint8_t (&map)[32], bool& remap) {
+    uint32_t used = 0;
+    for (const S::Sampler& sp : m.samplers) used |= sp.unit < 32 ? 1u << sp.unit : 0u;
+    for (const S::Inst& i : m.code)
+        if (S::op_info(i.op).cls == S::OpClass::kTex && i.unit < 32) used |= 1u << i.unit;
+    remap = (used >> kHwUnits) != 0;
+    uint32_t taken = used & ((1u << kHwUnits) - 1);
+    for (uint32_t u = 0; u < 32; ++u) map[u] = static_cast<uint8_t>(u < kHwUnits ? u : 0);
+    for (uint32_t u = kHwUnits; u < 32; ++u) {
+        if (!(used >> u & 1)) continue;
+        uint32_t f = 0;
+        while (f < kHwUnits && (taken >> f & 1)) ++f;
+        if (f == kHwUnits) return false;
+        taken |= 1u << f, map[u] = static_cast<uint8_t>(f), pr.unit_src[f] = static_cast<uint8_t>(u);
+    }
+    return true;
+}
+
 Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     if (in.stage != S::Stage::kVertex && in.stage != S::Stage::kFragment) return no(d, "shader stage", ev(in.stage)), nullptr;
     Prog* pr = gpu::make<Prog>();
@@ -148,6 +168,10 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1) {
     o.max_local_bytes = kG80LocalMax;
     o.color0_broadcast = pr->color0_all = m.stage == S::Stage::kFragment && m.color0_all;
     o.targets = targets;
+    uint8_t map[32];
+    bool remap = false;
+    if (ok && !map_units(m, *pr, map, remap)) ok = false, err = "more than 16 sampler units in a stage";
+    o.unit_map = remap ? map : nullptr;
     ok = ok && g80_compile(m, o, pr->p, &err);
     pr->stage = m.stage;
     for (const S::Io& io : m.stage == S::Stage::kVertex ? m.outputs : m.inputs)
@@ -252,12 +276,12 @@ Prog* blit_fp(Device& d) {
     return c.blit_fp;
 }
 
-uint32_t src_unit(const Prog& p, uint32_t u) { return p.gather_mask >> u & 1 ? p.gather_src[u] : u; }
+uint32_t src_unit(const Prog& p, uint32_t u) { return p.gather_mask >> u & 1 ? p.gather_src[u] : p.unit_src[u]; }
 
 // Binding hardware unit u of stage s samples: a gather unit has its source unit's texture with the nearest
 // filtering sampler.
 const P::TexBinding& unit_binding(const P::State& st, const Prog& p, uint32_t s, uint32_t u, P::TexBinding& tmp) {
-    if (!(p.gather_mask >> u & 1)) return st.tex[s][u];
+    if (!(p.gather_mask >> u & 1)) return st.tex[s][p.unit_src[u]];
     const P::TexBinding& src = st.tex[s][p.gather_src[u]];
     tmp.tex = src.tex, tmp.samp = P::gather_sampler(src.samp);
     return tmp;

@@ -94,6 +94,8 @@ struct Prog {
     // parameters of units [0, lodq_units).
     uint32_t gather_mask = 0;
     uint8_t gather_src[16] = {};
+    // Pipe sampler unit bound to hardware unit u (units from 16 up take free bindings)
+    uint8_t unit_src[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint32_t lodq_cb = 0, lodq_units = 0;
     Prog* bcast[8] = {};   // gl_FragColor broadcast to n render targets (index n - 1, n >= 2), built on first use
 };
