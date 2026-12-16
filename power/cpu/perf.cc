@@ -41,7 +41,10 @@ CpuPerf::CpuPerf(abi::IoRing& ring) : ring_(ring) {
     while (read(cpus_, probe, v)) ++cpus_;
 }
 
-const char* CpuPerf::name() const { return method_ == Method::kHwp ? "HWP" : method_ == Method::kCppc ? "CPPC" : "none"; }
+const char* name(Method m) {
+    static constexpr const char* kNames[] = {"none", "HWP", "CPPC", "_CPC", "_PSS"};
+    return kNames[static_cast<size_t>(m)];
+}
 
 bool CpuPerf::read(uint32_t cpu, uint32_t reg, uint64_t& v) const {
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&v), sizeof(v), abi::kDevMapCpuReg, 1);

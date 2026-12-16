@@ -278,7 +278,7 @@ Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible) {
         if (Mem m = mem_alloc(d, bytes, cpu_visible)) return m;
         if (Mem m = pool_alloc(d, bytes)) return m;
         if (!evict(d)) {
-            if (Mem m = hw_caps(d).system_copies ? mem_alloc(d, bytes, true) : Mem{}) return m;
+            if (Mem m = hw_caps(d).system_copies ? sys_alloc(d, bytes) : Mem{}) return m;
             d.log("render: no memory left, bytes ", bytes);
             return Mem{};
         }

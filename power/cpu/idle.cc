@@ -14,26 +14,6 @@ using acpi::Reader;
 using Item = acpi::Reader::Item;
 using Spec = abi::IdleStateSpec;
 
-// Processor capabilities of _PDC and _OSC.
-enum : uint32_t {
-    kHaltInC1 = 1u << 1, kSmpC1 = 1u << 3, kSmpC2C3 = 1u << 4, kSmpCoordinated = 1u << 6, kNativeC1 = 1u << 8, kNativeC2C3 = 1u << 9,
-};
-constexpr uint32_t kCaps = kHaltInC1 | kSmpC1 | kSmpC2C3 | kSmpCoordinated | kNativeC1 | kNativeC2C3;
-constexpr char kProcessorUuid[] = "4077A616-290C-47BE-9EBD-D87058713953";
-
-void announce(acpi::Client& a, const char* cpu) {
-    uint32_t pdc[3] = {1, 1, kCaps};
-    acpi::Writer w;
-    w.data(abi::kAcpiBuffer, pdc, sizeof(pdc));
-    if (a.eval(cpu, "_PDC", &w) != abi::kErrNoEnt) return;
-    uint8_t id[16];
-    uint32_t words[2] = {0, kCaps};
-    acpi::Writer o;
-    (void)acpi::uuid(kProcessorUuid, id);
-    o.data(abi::kAcpiBuffer, id, sizeof(id)).num(1).num(2).data(abi::kAcpiBuffer, words, sizeof(words));
-    (void)a.eval(cpu, "_OSC", &o);
-}
-
 // How the state is entered; false for HLT and what this kernel has no way for.
 bool entry(const Item& reg, Spec& s) {
     bool ok = false;
@@ -98,25 +78,13 @@ IdleCount from_lpi(abi::IoRing& ring, acpi::Client& a, const char* cpu, int32_t 
 
 } // namespace
 
-IdleCount add_firmware_idle_states(abi::IoRing& ring, acpi::Client& acpi) {
-    usr::Vec<char> all;
+IdleCount add_firmware_idle_states(abi::IoRing& ring, acpi::Client& acpi, const Processors& processors) {
     const int32_t fd = usr::p9_open(ring, "/proc/cpuidle", abi::kOpenWrite);
     IdleCount added;
-    if (fd < 0 || !acpi.list(all)) return added;
-    for (const char* line = all.data(); *line;) {
-        const char* end = line;
-        while (*end && *end != '\n') ++end;
-        const char* tab = line;
-        while (tab < end && *tab != '\t') ++tab;
-        usr::Vec<char> cpu;
-        const bool processor = (tab < end && tab[1] == 'p') || acpi::Client::matches(line, end, "ACPI0007");
-        if (processor && acpi::Client::path_of(line, end, cpu)) {
-            announce(acpi, cpu.data());
-            // The kernel uses one set of states for all CPUs.
-            if (!added.found) added = from_cst(ring, acpi, cpu.data(), fd);
-            if (!added.found) added = from_lpi(ring, acpi, cpu.data(), fd);
-        }
-        line = *end ? end + 1 : end;
+    if (fd < 0) return added;
+    for (const Processor& p : processors.list) { // the kernel uses one set of states for all CPUs
+        if (!added.found) added = from_cst(ring, acpi, processors.path(p), fd);
+        if (!added.found) added = from_lpi(ring, acpi, processors.path(p), fd);
     }
     (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 7));
     return added;

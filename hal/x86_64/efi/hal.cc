@@ -131,8 +131,10 @@ constexpr uint16_t kPitCh0 = 0x40, kPitCmd = 0x43;
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
-constexpr size_t   kUserVirtSize = 1024ULL * 1024 * 1024;  // 1 GiB per-process user VA space (dynamic PTs)
-constexpr size_t   kDevPdptFirst = 65;                     // Device-mapping window (BARs, GOP FB) after the user window
+constexpr size_t   kUserPdptFirst = 64;
+constexpr size_t   kUserPdptCount = 256;                   // 256 GiB per process, PDs/PTs allocated on demand
+constexpr size_t   kUserVirtSize = kUserPdptCount * (1ULL << 30);
+constexpr size_t   kDevPdptFirst = kUserPdptFirst + kUserPdptCount; // Device-mapping window (BARs, GOP FB) after the user window
 constexpr size_t   kDevPdptCount = 64;                     // 64 GiB, PDs/PTs allocated on demand
 constexpr uint64_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
 constexpr size_t   kDevVirtSize  = kDevPdptCount * (1ULL << 30);
@@ -577,7 +579,7 @@ void init_paging() {
                 }
             }
         } else if (has_1g) {
-            constexpr uint64_t kEarlyFbPdptIdx = 130; // after user (64) + dev (65..128)
+            constexpr uint64_t kEarlyFbPdptIdx = kDevPdptFirst + kDevPdptCount; // after the user and device windows
             const uint64_t aligned = g_gop_fb_phys & ~((1ULL << 30) - 1ULL);
             g_kern_pdpt[kEarlyFbPdptIdx] = aligned | kPresent | kRw | kPs2M | kGlobal | kPcd;
             g_early_fb_va = (kEarlyFbPdptIdx << 30) + (g_gop_fb_phys - aligned);
@@ -641,7 +643,7 @@ hal::AspaceId aspace_create() {
     for (size_t i = 0; i < 512; ++i) pdpt[i] = g_kern_pdpt[i]; // PDPT[0..3] remain Ring-0 only (U=0)
     // PML4[0] has U=1 so Ring 3 can walk to PDPT[64] (0x1000000000), while PDPT[0..3] stay U=0.
     pml4[0] = ptr_phys(pdpt) | kPresent | kRw | kUser;
-    pdpt[64] = ptr_phys(pd) | kPresent | kRw | kUser;
+    pdpt[kUserPdptFirst] = ptr_phys(pd) | kPresent | kRw | kUser;
     for (size_t i = 256; i < 512; ++i) pml4[i] = g_kern_pml4[i];
     AspaceRec* r = g_aspaces.get(id);
     r->pml4 = pml4, r->pdpt = pdpt, r->pd = pd;
@@ -657,8 +659,8 @@ void aspace_destroy(hal::AspaceId aspace) {
         me.loaded_aspace = 0;
         asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     }
-    // User window PD and device-window PDs, each with its PTs.
-    for (size_t e = 64; e < kDevPdptFirst + kDevPdptCount; ++e) {
+    // PDs of the user and the device window, each with its PTs.
+    for (size_t e = kUserPdptFirst; e < kDevPdptFirst + kDevPdptCount; ++e) {
         if ((r->pdpt[e] & 1ULL) == 0) continue;
         auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(r->pdpt[e] & 0x000FFFFFFFFFF000ULL));
         for (size_t d = 0; d < 512; ++d) {
@@ -678,15 +680,15 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
-    const size_t pdpt_off = static_cast<size_t>(off >> 30); // 0 = PDPT[64] (user), 1.. = device window
+    const size_t pdpt_off = static_cast<size_t>(off >> 30); // 0 = the first GiB of the user window
     const size_t pd_idx   = static_cast<size_t>((off >> 21) & 0x1FFu);
     const size_t pt_idx   = static_cast<size_t>((off >> 12) & 0x1FFu);
 
     uint64_t* pd = nullptr;
     if (pdpt_off == 0) {
         pd = r->pd;
-    } else if (pdpt_off <= kDevPdptCount) {
-        uint64_t& pdpte = r->pdpt[64 + pdpt_off];
+    } else if (pdpt_off < kUserPdptCount + kDevPdptCount) {
+        uint64_t& pdpte = r->pdpt[kUserPdptFirst + pdpt_off];
         if ((pdpte & 1ULL) == 0) {
             if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
             const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();

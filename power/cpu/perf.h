@@ -8,20 +8,22 @@
 
 namespace power {
 
-enum class Method : uint8_t { kNone, kHwp, kCppc };
+// The last two need the firmware, see firmware.h.
+enum class Method : uint8_t { kNone, kHwp, kCppc, kCpc, kPss };
+const char* name(Method m);
 
-// What the hardware should prefer, as its 8-bit scale from performance to saving.
+// What the hardware, or the governor, should prefer, as an 8-bit scale from performance to saving.
 enum Preference : uint8_t { kPerformance = 0x00, kBalanced = 0x80, kPowerSave = 0xC0 };
 
 struct PerfRange {
-    uint8_t lowest = 0, efficient = 0, nominal = 0, highest = 0;
+    uint32_t lowest = 0, efficient = 0, nominal = 0, highest = 0;
 };
 
 class CpuPerf {
 public:
     explicit CpuPerf(abi::IoRing& ring);
     Method method() const { return method_; }
-    const char* name() const;
+    const char* name() const { return power::name(method_); }
     uint32_t cpus() const { return cpus_; }
 
     bool range(uint32_t cpu, PerfRange& out) const;

@@ -4,14 +4,14 @@
 
 #pragma once
 
-#include "acpi/client/client.h"
+#include "power/cpu/processor.h"
 
 namespace power {
 
-// Tells the firmware what the OS can do and hands the states of _CST or _LPI to the kernel.
+// Hands the states of _CST or _LPI to the kernel.
 struct IdleCount {
     uint32_t found = 0, used = 0; // the kernel refuses states that stop its timer, and those of CPUs it knows
 };
-IdleCount add_firmware_idle_states(abi::IoRing& ring, acpi::Client& acpi);
+IdleCount add_firmware_idle_states(abi::IoRing& ring, acpi::Client& acpi, const Processors& processors);
 
 } // namespace power

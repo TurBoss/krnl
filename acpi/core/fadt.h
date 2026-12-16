@@ -22,6 +22,7 @@ struct Fadt {
     uint32_t gpe1_base = 0; // number of the first event of gpe[1]
     uint16_t sci = 0;
     uint8_t enable = 0;     // value for smi_command that hands the hardware to the OS
+    uint8_t pstates = 0;    // and the one for the performance states, 0 when it needs none
 
     bool hw_reduced() const { return flags & 1u << 20; }
     bool fixed_power_button() const { return !(flags & 1u << 4) && !hw_reduced(); }
