@@ -1162,8 +1162,8 @@ $(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/drivers/snd_drv.h $(SND_DRV_OBJ
 GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) include/abi/drm.h include/abi/endian.h
 FB_DRV_H := gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
 GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
-	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o
-GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o
+	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o
+GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o
 
 $(USER_DIR)/gpu_shader_spirv.o: $(wildcard gpu/core/shader/spirv/*)
 $(USER_DIR)/gpu_shader_%.o: gpu/core/shader/%.cc $(GPU_CORE_HDRS)
@@ -1177,7 +1177,7 @@ $(USER_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/interna
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o: $(USER_DIR)/gpu_sw_%.o: gpu/core/util/sw_%.cc $(GPU_CORE_HDRS)
+$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o: $(USER_DIR)/gpu_sw_%.o: gpu/core/util/sw_%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1186,7 +1186,11 @@ $(USER_DIR)/gpu_pipe.o: gpu/core/pipe.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_srv_pipe.o: gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/gpu_srv_pipe.o: gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/pipe_srv.h gpu/gpu-srv/draw2d.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o: $(USER_DIR)/gpu_srv_%.o: gpu/gpu-srv/%.cc gpu/gpu-srv/draw2d.h gpu/gpu-srv/draw2d_fs.h gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1393,7 +1397,7 @@ $(USER_DIR)/fb_bochs.o: gpu/drivers/bochs-vbe/driver.cc $(FB_DRV_H) include/abi/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc gpu/gpu-srv/draw2d.h gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c gpu/gpu-srv/main.cc -o $(USER_DIR)/gpu-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(USER_LIB)
@@ -1427,7 +1431,11 @@ $(USER_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h include/SDL/SDL_audio.h 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_SDL_LIB): $(USER_DIR)/sdl.o
+$(USER_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h include/SDL/SDL.h include/abi/drm.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(USER_SDL_LIB): $(USER_DIR)/sdl.o $(USER_DIR)/sdl_render.o
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
@@ -1455,6 +1463,11 @@ $(USER_DIR)/glbench.elf: user/glbench/main.cc include/GL/gl.h $(USER_GL_LIB) $(L
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/main.cc -o $(USER_DIR)/glbench.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+
+$(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h include/abi/drm.h include/abi/endian.h include/SDL/SDL.h $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -Iinclude -c user/2dsuite/main.cc -o $(USER_DIR)/2dsuite.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/2dsuite.o $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/vk_core.o: gpu/vk/vk_core.cc gpu/vk/vulkan.h gpu/core/shader/spirv.h gpu/core/shader/ir.h gpu/core/mem.h gpu/core/vec.h include/abi/drm.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)

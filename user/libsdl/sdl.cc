@@ -17,19 +17,9 @@ struct SDL_Window {
     Uint32 flags;
 };
 
-struct SDL_Renderer {
-    SDL_Window* win;
-};
-
-struct SDL_Texture {
-    int w, h;
-    uint32_t* pixels;
-};
-
 namespace {
 
 SDL_Window      g_win{};
-SDL_Renderer    g_ren{};
 bool            g_gl_ready = false;
 int             g_swap_interval = 0;
 SDL_bool        g_rel_mouse = SDL_FALSE;
@@ -285,44 +275,6 @@ SDL_Window* SDL_CreateWindow(const char* /*title*/, int /*x*/, int /*y*/, int w,
 
 void SDL_DestroyWindow(SDL_Window* /*window*/) {}
 void SDL_SetWindowIcon(SDL_Window* /*window*/, SDL_Surface* /*icon*/) {}
-
-SDL_Renderer* SDL_CreateRenderer(SDL_Window* window, int /*index*/, Uint32 /*flags*/) {
-    g_ren.win = window;
-    return &g_ren;
-}
-void SDL_DestroyRenderer(SDL_Renderer* /*renderer*/) {}
-
-int SDL_GetRendererInfo(SDL_Renderer* /*renderer*/, SDL_RendererInfo* info) {
-    if (!info) return -1;
-    memset(info, 0, sizeof(*info));
-    info->name = "krnl-drm";
-    info->num_texture_formats = 1;
-    info->texture_formats[0] = SDL_PIXELFORMAT_ARGB8888;
-    info->max_texture_width = 2048;
-    info->max_texture_height = 2048;
-    return 0;
-}
-
-SDL_Texture* SDL_CreateTexture(SDL_Renderer* /*renderer*/, Uint32 /*format*/, int /*access*/, int w, int h) {
-    auto* t = static_cast<SDL_Texture*>(calloc(1, sizeof(SDL_Texture)));
-    if (!t) return nullptr;
-    t->w = w; t->h = h;
-    t->pixels = static_cast<uint32_t*>(calloc(static_cast<size_t>(w) * static_cast<size_t>(h), 4));
-    return t;
-}
-
-int SDL_LockTexture(SDL_Texture* texture, const SDL_Rect* /*rect*/, void** pixels, int* pitch) {
-    if (!texture || !texture->pixels) return -1;
-    if (pixels) *pixels = texture->pixels;
-    if (pitch)  *pitch  = texture->w * 4;
-    return 0;
-}
-void SDL_UnlockTexture(SDL_Texture* /*texture*/) {}
-int SDL_RenderCopy(SDL_Renderer* /*renderer*/, SDL_Texture* /*texture*/,
-                   const SDL_Rect* /*srcrect*/, const SDL_Rect* /*dstrect*/) { return 0; }
-void SDL_RenderPresent(SDL_Renderer* /*renderer*/) {
-    if (g_gl_ready) glSwapBuffers(g_swap_interval != 0);
-}
 
 int SDL_GL_SetAttribute(SDL_GLattr /*attr*/, int /*value*/) { return 0; }
 

@@ -309,6 +309,24 @@ bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Su
     return true;
 }
 
+bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+               uint32_t fg, uint32_t bg, const uint8_t* bits, size_t len) {
+    Device& d = dev(self);
+    constexpr uint32_t kMaxSize = 16384; // render target limit
+    if (!d.r3d || !d.r3d->ok || !bits || !w || !h || !pitch_px || pitch_px > kMaxSize || (dst_off & 3)) return false;
+    if (x > pitch_px || w > pitch_px - x || y > kMaxSize || h > kMaxSize - y || (uint64_t{w} + 7) / 8 * h > len) return false;
+    const uint32_t pitch = pitch_px * 4;
+    const uint64_t first = dst_off + uint64_t{y} * pitch, bytes = uint64_t{h} * pitch;
+    if (first > d.scanout.size || bytes > d.scanout.size - first) return false;
+    const P::Mem m{first, bytes};
+    HwSurf s;
+    s.addr = d.scanout.gtt + first, s.format = fmt_uint_alias(4), s.integer = true;
+    s.width = pitch_px, s.height = h, s.pitch = pitch;
+    if (!before_gpu_write(d, m) || !rect_mono(d, s, P::Rect{x, 0, w, h}, fg & 0xffffff, bg & 0xffffff, bits)) return false;
+    shadows_gpu_wrote(d, m);
+    return true;
+}
+
 bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     Device& d = dev(self);
     if (dst > d.scanout.size || bytes > d.scanout.size - dst) return false;
@@ -366,6 +384,9 @@ void render_hook(Device& d) {
     b.pipe_blit = blit_hook;
     b.pipe_write = write_hook;
     b.pipe_copy = copy_hook;
+    // linear surfaces take any multiple of the element size; every batch invalidates the read caches
+    b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
+    b.hw_blit_mono1bpp = mono_hook;
     query_hook(d);
     b.hw_flush = flush_hook;
     b.hw_wait_idle = wait_idle_hook;

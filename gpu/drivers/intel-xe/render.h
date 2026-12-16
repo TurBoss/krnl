@@ -155,7 +155,8 @@ struct Render {
     gpu::Vec<Shadow*> shadows;
     uint32_t serial = 0;
     XeShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
-    XeShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr;
+    XeShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
+             *rect_mono = nullptr;
     Mem scratch[2];               // shader scratch memory per stage (VS, PS), grown on demand
     uint32_t scratch_thread[2] = {}; // bytes per thread, a power of two
     XeQuery* query = nullptr;     // open interval
@@ -223,6 +224,7 @@ bool rect_clear_stencil(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, 
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
+bool rect_mono(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, uint32_t fg, uint32_t bg, const uint8_t* bits);
 
 // blt.cc
 bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes);

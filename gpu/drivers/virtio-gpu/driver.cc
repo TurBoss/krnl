@@ -2564,6 +2564,10 @@ void mark_front_back_dirty(FbDev* dev, uint32_t slot) {
     if (slot < 2u) d->res_dirty[slot] = true;
 }
 
+void drop_legacy_texture(FbDev* dev, uint32_t vram_off) {
+    vgpu_invalidate_tex_vram(reinterpret_cast<VirtioGpuDev*>(dev), vram_off);
+}
+
 uint32_t alloc_res_id(FbDev* dev) {
     return reinterpret_cast<VirtioGpuDev*>(dev)->next_res++;
 }

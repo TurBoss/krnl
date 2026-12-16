@@ -199,7 +199,8 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return false;
     if (tb.samp.mip != abi::PipeMipFilter::kNone && last > level) levels = last - level + 1;
     const uint64_t off = P::linear_offset(t, level, 0);
-    const uint32_t lw = mip(t.width, level), lh = mip(t.height, level), pitch = lw * fi.bytes;
+    const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
+    const uint32_t pitch = t.pitch ? t.pitch : lw * fi.bytes;
     const uint32_t ll = level + levels - 1;
     const uint64_t end = P::linear_offset(t, ll, 0) + uint64_t{mip(t.width, ll)} * mip(t.height, ll) * fi.bytes *
                                                          tex_slices(t, ll) * tex_layers(t);
@@ -525,7 +526,7 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w)
     w[1] = lo(va);
     // 0x1000 | BORDER_SOURCE_COLOR | NORMALIZED_COORDS (not for RECT) | LAYOUT_PITCH | TWO_D_NO_MIPMAP
     w[2] = 0x4005d000u | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va);
-    w[3] = lw * P::fmt_info(t.fmt).bytes;
+    w[3] = t.pitch ? t.pitch : lw * P::fmt_info(t.fmt).bytes;
     w[4] = lw;
     w[5] = 0x00010000u | lh;
     w[6] = w[7] = 0;
@@ -1391,6 +1392,7 @@ void pipe_hook(Device& d) {
     b.pipe_clear = pipe_clear;
     b.pipe_write = pipe_write;
     b.pipe_blit = pipe_blit;
+    b.pipe_2d_pitch = 64, b.pipe_tex_linear = true;
     b.pipe_query_create = query_create;
     b.pipe_query_destroy = query_destroy;
     b.pipe_query_begin = query_begin;

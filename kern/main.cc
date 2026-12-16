@@ -930,7 +930,7 @@ void enumerate_device_tree() {
 
 struct FdEntry {
     FdKind kind;
-    uint8_t service_idx;
+    uint16_t service_idx;
     uint32_t flags;
     uint32_t server_fid;
 };
@@ -959,7 +959,6 @@ static uint32_t g_perf_irq_hits = 0;
 using kern::Vma;
 using kern::VmaKind;
 static uint32_t g_stack_grows = 0;
-constexpr size_t kMaxServices = 48;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 8;
 constexpr size_t kServiceQueueCap = 16;
@@ -1052,7 +1051,7 @@ struct Task {
     bool blocked_xcore;
     bool pending_ipc_done;
     int32_t pending_ipc_status;
-    uint8_t pending_ipc_svc;
+    uint16_t pending_ipc_svc;
     uint8_t pending_ipc_op;
     uint32_t pending_open_flags;
     uint32_t pending_path_shm;
@@ -1302,10 +1301,41 @@ void tlb_shootdown_broadcast(uint32_t aspace) {
     }
 #endif
 }
-ServiceEndpoint g_services[kMaxServices];
-// RecvAny visits only nonempty local queues, in ascending endpoint order.
-static_assert(kMaxServices <= 64);
+// Growable endpoint table; chunks never move, so references stay valid while other servers register.
+class ServiceTable {
+    static constexpr size_t kChunk = 16, kLimit = 0x10000; // endpoint numbers have 16 bits in FdEntry and IpcMsg
+    kern::Vec<ServiceEndpoint*> chunks_;
+
+public:
+    size_t size() const { return chunks_.size() * kChunk; }
+    ServiceEndpoint& operator[](size_t i) { return chunks_[i / kChunk][i % kChunk]; }
+    bool grow() {
+        constexpr size_t kPages = (kChunk * sizeof(ServiceEndpoint) + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize;
+        if (size() >= kLimit || !chunks_.reserve(chunks_.size() + 1u)) return false;
+        const hal::PhysAddr pa = g_pmm.alloc_contiguous(kPages);
+        if (pa == 0) return false;
+        if (pa + kPages * kern::Pmm::kPageSize - 1u > ~uintptr_t{0}) {
+            g_pmm.free_contiguous(pa, kPages);
+            return false;
+        }
+        auto* chunk = reinterpret_cast<ServiceEndpoint*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
+        __builtin_memset(chunk, 0, kPages * kern::Pmm::kPageSize);
+        for (size_t i = 0; i < kChunk; ++i) chunk[i].last_client_slot = kMaxTasks;
+        return chunks_.push_back(chunk) != nullptr;
+    }
+};
+ServiceTable g_services;
+
+// Bit n is set while any endpoint i with i % 64 == n has queued messages; RecvAny visits only those.
 uint64_t g_ready_services = 0;
+
+void service_drained(size_t idx) {
+    for (size_t i = idx % 64; i < g_services.size(); i += 64) {
+        if (g_services[i].active && g_services[i].head != g_services[i].tail) return;
+    }
+    g_ready_services &= ~(1ULL << (idx % 64));
+}
+
 NamespaceBind g_binds[kMaxBinds];
 Pipe g_pipes[kMaxPipes];
 size_t g_task_count = 0;
@@ -1411,7 +1441,7 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
 }
 
 bool any_pending_service_msgs() {
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].head != g_services[i].tail) {
             return true;
         }
@@ -1422,7 +1452,7 @@ bool any_pending_service_msgs() {
 size_t g_handoff_target = kMaxTasks;
 
 void wake_service_waiters(uint32_t svc_idx) {
-    g_ready_services |= 1ULL << svc_idx;
+    g_ready_services |= 1ULL << (svc_idx % 64);
     const uint32_t owner = g_services[svc_idx].owner_task_idx;
     if (owner < g_task_count) {
         Task& ot = g_tasks[owner];
@@ -1660,7 +1690,7 @@ void schedule_next() {
         if (!expired && g_handoff_target < g_task_count) {
             const size_t target = g_handoff_target;
             bool queue_pressure = false;
-            for (size_t i = 0; i < 8; ++i) {
+            for (size_t i = 0; i < 8 && i < g_services.size(); ++i) {
                 if (g_services[i].active &&
                     (g_services[i].tail - g_services[i].head) >= (kServiceQueueCap / 2)) {
                     queue_pressure = true;
@@ -1677,7 +1707,7 @@ void schedule_next() {
             }
         }
         // 2. Low-latency microkernel priority: prefer runnable servers with pending IPC messages.
-        for (size_t i = 0; !expired && i < kMaxServices; ++i) {
+        for (size_t i = 0; !expired && i < g_services.size(); ++i) {
             if (g_services[i].active && g_services[i].head != g_services[i].tail) {
                 const size_t owner = g_services[i].owner_task_idx;
                 if (owner < g_task_count && owner != old_idx && task_eligible_for_cpu(owner, cpu)) {
@@ -1740,7 +1770,7 @@ void schedule_next() {
     }
 }
 
-int32_t alloc_fd(Task* t, FdKind kind, uint8_t service_idx, uint32_t flags, uint32_t server_fid = 0) {
+int32_t alloc_fd(Task* t, FdKind kind, uint16_t service_idx, uint32_t flags, uint32_t server_fid = 0) {
     // A missing standard stream must not alias the next file opened by an ELF.
     for (size_t i = t->reserve_stdio ? 3 : 0; i < kMaxFds; ++i) {
         if (t->fds[i].kind == FdKind::kNone) {
@@ -1767,29 +1797,28 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     }
     path_buf[sqe.len] = '\0';
     // H8: prevent service squatting on an already-active path owned by another task.
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && str_eq(path_buf, sqe.len, g_services[i].path) &&
             (g_services[i].remote_cpu != 0 || g_services[i].owner_task_idx != current_idx_ref())) {
             return abi::kErrPerm;
         }
     }
-    for (size_t i = 0; i < kMaxServices; ++i) {
-        if (!g_services[i].active) {
-            for (size_t k = 0; k <= sqe.len; ++k) g_services[i].path[k] = path_buf[k];
-            g_services[i].path_len = sqe.len;
-            g_services[i].owner_task_idx = static_cast<uint32_t>(current_idx_ref());
-            g_services[i].last_client_slot = kMaxTasks;
-            g_services[i].head = 0;
-            g_services[i].tail = 0;
-            g_services[i].is_prefix = (sqe.op_flags & abi::kServePrefix) != 0;
-            g_services[i].supports_batch = (sqe.op_flags & abi::kServeBatch) != 0;
-            g_services[i].terminal = (sqe.op_flags & abi::kServeTerminal) != 0;
-            g_services[i].open_notify = !g_services[i].is_prefix && (sqe.op_flags & abi::kServeOpenNotify) != 0;
-            g_services[i].active = true;
-            return static_cast<int32_t>(i);
-        }
-    }
-    return abi::kErrNoMem;
+    size_t i = 0;
+    while (i < g_services.size() && g_services[i].active) ++i;
+    if (i == g_services.size() && !g_services.grow()) return abi::kErrNoMem;
+    ServiceEndpoint& svc = g_services[i];
+    for (size_t k = 0; k <= sqe.len; ++k) svc.path[k] = path_buf[k];
+    svc.path_len = sqe.len;
+    svc.owner_task_idx = static_cast<uint32_t>(current_idx_ref());
+    svc.last_client_slot = kMaxTasks;
+    svc.head = 0;
+    svc.tail = 0;
+    svc.is_prefix = (sqe.op_flags & abi::kServePrefix) != 0;
+    svc.supports_batch = (sqe.op_flags & abi::kServeBatch) != 0;
+    svc.terminal = (sqe.op_flags & abi::kServeTerminal) != 0;
+    svc.open_notify = !svc.is_prefix && (sqe.op_flags & abi::kServeOpenNotify) != 0;
+    svc.active = true;
+    return static_cast<int32_t>(i);
 }
 
 int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
@@ -1831,7 +1860,7 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
     };
     for (const auto& d : kBuiltins) {
         if (str_eq(srv_path, srv_len, d.name)) {
-            for (size_t i = 0; i < kMaxServices; ++i) {
+            for (size_t i = 0; i < g_services.size(); ++i) {
                 if (g_services[i].active && g_services[i].is_prefix == d.is_prefix &&
                     str_eq(g_services[i].path, g_services[i].path_len, d.svc_path)) {
                     *target_out = g_services[i].path;
@@ -2140,7 +2169,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
     note_timer_deadline(t->blocked_deadline_ticks);
     t->pending_ipc_done = false;
-    t->pending_ipc_svc = static_cast<uint8_t>(svc_idx);
+    t->pending_ipc_svc = static_cast<uint16_t>(svc_idx);
     t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kOpen);
     t->pending_open_flags = sqe.op_flags;
     *should_resched = true;
@@ -2171,20 +2200,20 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const size_t resolved_len = norm_path.size();
 
     // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /etc/motd).
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path)) {
             if ((sqe.op_flags & (abi::kOpenCreate | abi::kOpenExclusive)) ==
                 (abi::kOpenCreate | abi::kOpenExclusive)) return abi::kErrExists;
             if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
-            return alloc_fd(t, FdKind::kService, static_cast<uint8_t>(i), sqe.op_flags);
+            return alloc_fd(t, FdKind::kService, static_cast<uint16_t>(i), sqe.op_flags);
         }
     }
 
     // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /fs -> /fs/alpha.txt).
     int32_t best_svc = -1;
     size_t best_len = 0;
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].is_prefix &&
             g_services[i].path_len > best_len &&
             (prefix_matches(resolved, resolved_len, g_services[i].path, g_services[i].path_len) ||
@@ -2413,7 +2442,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     }
     int32_t best_svc = -1;
     size_t best_len = 0;
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].is_prefix &&
             g_services[i].path_len > best_len &&
             (prefix_matches(path, plen, g_services[i].path, g_services[i].path_len) ||
@@ -2489,7 +2518,7 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
     int32_t best_svc = -1;
     size_t best_len = 0;
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].is_prefix && g_services[i].path_len > best_len &&
             prefix_matches(src, slen, g_services[i].path, g_services[i].path_len) &&
             prefix_matches(dst, dlen, g_services[i].path, g_services[i].path_len)) {
@@ -2905,7 +2934,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         wake_pipe_waiters(static_cast<uint8_t>(pidx), 1);
         return static_cast<int32_t>(done);
     }
-    if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) {
+    if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size() || !g_services[fd.service_idx].active) {
         return abi::kErrInval;
     }
 
@@ -3130,7 +3159,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (k == FdKind::kNone) continue;
             if (!out.empty()) out += ' ';
             out.fmt("%u:", static_cast<unsigned int>(i));
-            if (k == FdKind::kService && target->fds[i].service_idx < kMaxServices) {
+            if (k == FdKind::kService && target->fds[i].service_idx < g_services.size()) {
                 out.fmt("svc(%s)", g_services[target->fds[i].service_idx].path);
             } else if (k == FdKind::kTicks) { out += "ticks"; }
             else if (k == FdKind::kPipeRead) { out += "pipe-r"; }
@@ -3785,7 +3814,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kVfsDir) {
         kern::String out;
         auto list_svc_prefix = [&](const char* pfx, size_t pfx_len) {
-            for (size_t i = 0; i < kMaxServices; ++i) {
+            for (size_t i = 0; i < g_services.size(); ++i) {
                 if (!g_services[i].active) continue;
                 if (!prefix_matches(g_services[i].path, g_services[i].path_len, pfx, pfx_len)) continue;
                 const char* sub = g_services[i].path + pfx_len + 1;
@@ -3822,7 +3851,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         } else if (fd.server_fid == 7) { // /
             out += "boot/ dev/ etc/ ";
-            for (const auto& svc : g_services) {
+            for (size_t i = 0; i < g_services.size(); ++i) {
+                const ServiceEndpoint& svc = g_services[i];
                 if (svc.active && svc.is_prefix && str_eq(svc.path, svc.path_len, "/ext2")) {
                     out += "ext2/ ";
                     break;
@@ -3848,7 +3878,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcMounts) {
         kern::String out;
-        for (size_t i = 0; i < kMaxServices; ++i) {
+        for (size_t i = 0; i < g_services.size(); ++i) {
             if (!g_services[i].active) continue;
             const char* src = "srv";
             if (g_services[i].owner_task_idx < g_task_count && g_tasks[g_services[i].owner_task_idx].name[0] != '\0') {
@@ -3907,7 +3937,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(sizeof(uint32_t));
     }
-    if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
+    if (fd.kind == FdKind::kService && fd.service_idx < g_services.size() && g_services[fd.service_idx].active) {
         ServiceEndpoint& svc = g_services[fd.service_idx];
         if ((sqe.flags & abi::kSqeFlagShm) == 0) {
             return abi::kErrInval;
@@ -3974,7 +4004,7 @@ int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const FdEntry& fd = t->fds[sqe.handle];
     // Unbound standard descriptors of disk executables fall back to /dev/cons.
     if (fd.kind == FdKind::kNone) return t->reserve_stdio && sqe.handle < 3 ? 1 : abi::kErrBadFd;
-    if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices) return 0;
+    if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size()) return 0;
     ServiceEndpoint& svc = g_services[fd.service_idx];
     if (!svc.active || !svc.terminal || svc.remote_cpu != 0) return 0;
     if (svc.tail - svc.head >= kServiceQueueCap) {
@@ -4009,7 +4039,7 @@ int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 // across tasks; exact-path servers share fid 0 and track each client by task id.
 void notify_service_close(Task& t, size_t fd_idx) {
     const FdEntry& fd = t.fds[fd_idx];
-    if (fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) return;
+    if (fd.service_idx >= g_services.size() || !g_services[fd.service_idx].active) return;
     ServiceEndpoint& svc = g_services[fd.service_idx];
     const bool per_open = svc.is_prefix || svc.open_notify; // fids shared across tasks (fork, dup)
     if (per_open && fd.server_fid == 0) return;
@@ -4122,7 +4152,7 @@ int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
                 if (out_p.space() > 0 && out_p.read_open > 0) rev |= abi::kPollOut;
                 if (out_p.read_open == 0) rev |= abi::kPollHup;
             }
-        } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
+        } else if (fd.kind == FdKind::kService && fd.service_idx < g_services.size() && g_services[fd.service_idx].active) {
             rev |= abi::kPollIn;
             if (g_services[fd.service_idx].tail - g_services[fd.service_idx].head < kServiceQueueCap) {
                 rev |= abi::kPollOut;
@@ -4213,7 +4243,7 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     msg.reserved = (msg.reserved & 0xFFFF0000u) | endpoint;
     if (!copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
     ++svc.head;
-    if (svc.head == svc.tail) g_ready_services &= ~(1ULL << endpoint);
+    if (svc.head == svc.tail) service_drained(endpoint);
     return static_cast<int32_t>(sizeof(msg));
 }
 
@@ -4239,10 +4269,11 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
     }
     if (sqe.handle == abi::kIpcRecvAny) {
         for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
-            const uint32_t i = __builtin_ctzll(mask);
-            ServiceEndpoint& svc = g_services[i];
-            if (svc.active && svc.owner_task_idx == current_idx_ref() && svc.head != svc.tail) {
-                return dequeue_ipc_msg(i, static_cast<hal::VirtAddr>(sqe.addr));
+            for (size_t i = static_cast<size_t>(__builtin_ctzll(mask)); i < g_services.size(); i += 64) {
+                ServiceEndpoint& svc = g_services[i];
+                if (svc.active && svc.owner_task_idx == current_idx_ref() && svc.head != svc.tail) {
+                    return dequeue_ipc_msg(static_cast<uint32_t>(i), static_cast<hal::VirtAddr>(sqe.addr));
+                }
             }
         }
         const bool kcons_owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) == static_cast<int32_t>(t->id);
@@ -4298,7 +4329,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         }
         return abi::kErrAgain;
     }
-    if (sqe.handle >= kMaxServices || !g_services[sqe.handle].active) {
+    if (sqe.handle >= g_services.size() || !g_services[sqe.handle].active) {
         return abi::kErrBadFd;
     }
     ServiceEndpoint& svc = g_services[sqe.handle];
@@ -5214,7 +5245,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
         : 1ULL;
     uint64_t allow = (1ULL << current_idx_ref());
     if (t->is_server) {
-        for (size_t i = 0; i < kMaxServices; ++i) {
+        for (size_t i = 0; i < g_services.size(); ++i) {
             if (g_services[i].active && g_services[i].remote_cpu == 0 &&
                 g_services[i].owner_task_idx == current_idx_ref() &&
                 g_services[i].last_client_slot < kMaxTasks) {
@@ -5555,7 +5586,7 @@ void reap_task(Task& child) {
     child.batch_ready = false;
     child.pinned_ring_ptr = nullptr;
     child.pinned_ring_va = 0;
-    for (size_t s = 0; s < kMaxServices; ++s) {
+    for (size_t s = 0; s < g_services.size(); ++s) {
         if (g_services[s].last_client_slot == slot) g_services[s].last_client_slot = kMaxTasks;
     }
     release_task_strings(child);
@@ -6064,7 +6095,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
 }
 
 void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         ServiceEndpoint& svc = g_services[i];
         if (!svc.active) continue;
         const bool match = remote_only ? (svc.remote_cpu != 0) : (svc.remote_cpu == 0 && svc.owner_task_idx == owner_idx);
@@ -6074,7 +6105,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
             ++svc.head;
         }
-        g_ready_services &= ~(1ULL << i);
+        service_drained(i);
         svc.active = false;
         svc.remote_cpu = 0;
         svc.path[0] = '\0';
@@ -6359,7 +6390,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
     }
     // 3. Exact prefix service mountpoints (e.g. /fs, /ext2, /dev/pts, /net/tcp) or namespace binds.
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].is_prefix &&
             str_eq(cand, cand_len, g_services[i].path)) {
             return commit_cwd();
@@ -6378,7 +6409,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     // 4. Subdirectory inside a prefix-mounted server (e.g. /fs/sub, /ext2/bin): validate via kStat IPC.
     int32_t best_svc = -1;
     size_t best_len = 0;
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].is_prefix &&
             g_services[i].path_len > best_len &&
             prefix_matches(cand, cand_len, g_services[i].path, g_services[i].path_len)) {
@@ -8028,7 +8059,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
 
     int32_t best_svc = -1;
     size_t best_len = 0;
-    for (size_t i = 0; i < kMaxServices; ++i) {
+    for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].is_prefix && g_services[i].supports_batch &&
             g_services[i].remote_cpu == 0 && g_services[i].path_len > best_len &&
             (prefix_matches(norm_path, resolved_len, g_services[i].path, g_services[i].path_len) ||
@@ -8602,7 +8633,7 @@ void on_timer_tick() {
         }
     }
     if (!need_preempt) {
-        for (size_t i = 0; i < kMaxServices; ++i) {
+        for (size_t i = 0; i < g_services.size(); ++i) {
             if (g_services[i].active && g_services[i].head != g_services[i].tail) {
                 const size_t owner = g_services[i].owner_task_idx;
                 if (owner != locked_cur && task_eligible_for_cpu(owner, cpu)) {

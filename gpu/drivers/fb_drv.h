@@ -29,6 +29,12 @@ inline uintptr_t driver_fixed_va(uintptr_t va) {
     return va + (end - kWindowLo);
 }
 
+// Rectangle origin in a linear surface at byte offset off from FbDev::pixels; pitch in bytes.
+struct Area {
+    uint64_t off = 0;
+    uint32_t pitch = 0, x = 0, y = 0;
+};
+
 struct FbDev {
     const char* name = nullptr;
     bool hw_present = false;
@@ -62,6 +68,10 @@ struct FbDev {
                              uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                              uint32_t fg_rgb, uint32_t bg_rgb,
                              const uint8_t* bits, size_t bits_len) = nullptr;
+    // Optional raw fills and copies of 1, 2 or 4 byte pixels with independent pitches; false leaves the area alone.
+    // Copies handle overlap like memmove or refuse it.
+    bool (*hw_fill_area)(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) = nullptr;
+    bool (*hw_copy_area)(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) = nullptr;
     bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
     // Optional raw EDID bytes (128 * N) captured by the driver at probe time (driver-owned).
     const uint8_t* edid_data = nullptr;
@@ -170,6 +180,13 @@ struct FbDev {
     bool (*pipe_blit)(FbDev* self, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr,
                       const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter,
                       bool mirror_x, bool mirror_y) = nullptr;
+    // 2D commands of gpu-srv on the pipe hooks. Row pitch multiple for linear colour targets, 0 = 2D runs without the pipe.
+    uint32_t pipe_2d_pitch = 0;
+    bool pipe_tex_linear = false; // samples textures with Texture::pitch at that multiple (else gpu-srv copies sources)
+    bool pipe_cpu_upload = false; // CPU writes to VRAM without queued users reach the next draw, no pipe_write needed
+    bool pipe_2d_host = false;    // the GPU renders only front and back buffer, other surfaces are current for the CPU only
+    // Optional: the CPU changed this range of an offscreen surface the driver may hold a copy of.
+    void (*pipe_cpu_wrote)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Queries (abi::PipeQueryType): the result sums the intervals between begin and end since creation, to which
     // only draws with State::count_samples contribute. gpu-srv keeps at most one interval open on the device.
     gpu::pipe::Query* (*pipe_query_create)(FbDev* self, abi::PipeQueryType type) = nullptr;

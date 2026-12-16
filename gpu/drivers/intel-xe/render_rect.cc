@@ -1,4 +1,4 @@
-// Intel Xe (DG1) internal rectangle draws on the RCS: scaled blits, texel copies into shadows and masked clears
+// Intel Xe (DG1) internal rectangle draws on the RCS: scaled blits, texel copies into shadows, masked clears and text
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -61,6 +61,39 @@ S::Module const_fs() {
     const uint32_t o = m.output(S::Sem::kColor);
     m.cbuf(0, 1);
     m.emit(S::Op::kMov, S::odst(o), S::csrc(0, 0));
+    return m;
+}
+
+// Glyph bits for one mono draw: c0 = (fg, bg, words per row), then rows of 32-bit words, leftmost pixel in bit 31.
+constexpr uint32_t kMonoVec4s = 1024, kMonoWords = (kMonoVec4s - 1) * 4;
+
+// Raw fg or bg by the glyph bit at the floored texture coordinate.
+S::Module mono_fs() {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
+    const uint32_t o = m.output(S::Sem::kColor);
+    m.cbuf(0, kMonoVec4s);
+    const uint32_t t = m.temp(), v = m.temp(), sel = m.temp();
+    const auto X = S::swz_rep(0), Y = S::swz_rep(1), Z = S::swz_rep(2), W = S::swz_rep(3);
+    const uint32_t k = m.imm_u(5, 2, 3, 0), lanes = m.imm_u(0, 1, 2, 3);
+    m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
+    m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
+    m.emit(S::Op::kIMul, S::rdst(t, 4), S::rsrc(t, Y), S::csrc(0, 0, Z));
+    m.emit(S::Op::kUShr, S::rdst(t, 8), S::rsrc(t, X), S::msrc(k, X));
+    m.emit(S::Op::kIAdd, S::rdst(t, 4), S::rsrc(t, Z), S::rsrc(t, W)); // word index
+    m.emit(S::Op::kUShr, S::rdst(t, 8), S::rsrc(t, Z), S::msrc(k, Y));
+    S::Src word = S::csrc(0, 1);
+    word.rel = t, word.rel_comp = 3;
+    m.emit(S::Op::kMov, S::rdst(v), word);
+    m.emit(S::Op::kAnd, S::rdst(t, 4), S::rsrc(t, Z), S::msrc(k, Z));
+    m.emit(S::Op::kIEq, S::rdst(sel), S::rsrc(t, Z), S::msrc(lanes));
+    m.emit(S::Op::kSel, S::rdst(v), S::rsrc(sel), S::rsrc(v), S::msrc(k, W));
+    m.emit(S::Op::kOr, S::rdst(v, 3), S::rsrc(v), S::rsrc(v, S::swz(2, 3, 2, 3)));
+    m.emit(S::Op::kOr, S::rdst(v, 1), S::rsrc(v, X), S::rsrc(v, Y));
+    m.emit(S::Op::kShl, S::rdst(v, 1), S::rsrc(v, X), S::rsrc(t, X)); // count & 31
+    m.emit(S::Op::kILt, S::rdst(v, 1), S::rsrc(v, X), S::msrc(k, W));
+    m.emit(S::Op::kSel, S::odst(o), S::rsrc(v, X), S::csrc(0, 0, X), S::csrc(0, 0, Y));
     return m;
 }
 
@@ -142,8 +175,9 @@ bool rect_init(Device& d) {
     r.rect_sample = build(d, sample_fs(), "sample_fs");
     r.rect_fetch = build(d, fetch_fs(), "fetch_fs");
     r.rect_const = build(d, const_fs(), "const_fs");
+    r.rect_mono = build(d, mono_fs(), "mono_fs");
     r.empty_fs = build(d, empty_fs(), "empty_fs");
-    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_const && r.empty_fs;
+    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_const && r.rect_mono && r.empty_fs;
 }
 
 bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint32_t c[4], uint8_t mask) {
@@ -204,6 +238,32 @@ bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
         s.tex[1][0] = c[i].src;
         P::Sampler& sm = s.samp[1][0];
         sm.min = sm.mag = abi::PipeFilter::kNearest, sm.mip = abi::PipeMipFilter::kNone;
+        rb.draw();
+    }
+    return rb.flush();
+}
+
+// Opaque 1 bpp text, rows of (w + 7) / 8 bytes with the leftmost pixel in bit 7. The Gfx12 layout of the blitter's
+// text commands is not published, so the glyph bits are expanded by a fragment shader.
+bool rect_mono(Device& d, const HwSurf& dst, const P::Rect& r, uint32_t fg, uint32_t bg, const uint8_t* bits) {
+    const uint32_t row = (r.w + 7) / 8, words = (r.w + 31) / 32;
+    if (!words || words > kMonoWords) return false;
+    const uint32_t band = kMonoWords / words;
+    gpu::Vec<uint32_t> c;
+    RectBatch rb(d);
+    if (!rb.ok) return false;
+    for (uint32_t y0 = 0; y0 < r.h && rb.ok; y0 += band) {
+        const uint32_t n = r.h - y0 < band ? r.h - y0 : band;
+        const size_t used = 4 + size_t{words} * n;
+        c.clear();
+        if (!c.resize((used + 3) & ~size_t{3})) return false;
+        __builtin_memset(c.data(), 0, c.size() * 4);
+        c[0] = fg, c[1] = bg, c[2] = words;
+        for (uint32_t y = 0; y < n; ++y, bits += row)
+            for (uint32_t b = 0; b < row; ++b) c[4 + size_t{y} * words + b / 4] |= uint32_t{bits[b]} << (24 - 8 * (b % 4));
+        const float tc[4] = {0, 0, static_cast<float>(r.w), static_cast<float>(n)};
+        DrawSetup& s = rb.begin(dst, P::Rect{r.x, r.y + y0, r.w, n}, tc, d.r3d->rect_mono);
+        s.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c.data()), s.cb[1][0].bytes = static_cast<uint32_t>(c.size() * 4);
         rb.draw();
     }
     return rb.flush();

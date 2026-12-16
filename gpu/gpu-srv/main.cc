@@ -7,19 +7,16 @@
 #include "common/ring_client.h"
 #include "core/i2c.h"
 #include "core/util/range_heap.h"
+#include "core/util/sw_2d.h"
 #include "core/util/sw_rast.h"
 #include "core/vec.h"
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
-#include "gpu-srv/pipe_srv.h"
+#include "gpu-srv/draw2d.h"
 
 namespace {
 
-#if (__SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)) || defined(__i386__)
-constexpr size_t kFbShmMaxBytes = 65536u;
-#else
-constexpr size_t kFbShmMaxBytes = 4096u;
-#endif
+constexpr size_t kFbShmMaxBytes = abi::kDrmShmMaxBytes;
 
 usr::ShmVaMap g_shm; // Mapping::owner = client pid
 
@@ -153,6 +150,7 @@ struct GemBo {
     uint32_t  shm_id   = 0;
     uint32_t  vram_off = 0;
     uint8_t   tex_fmt  = 0; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
+    abi::Fmt2d fmt    = abi::Fmt2d::kNative; // as a 2D surface; kNative: buffers, depth buffers, pipe textures
     uint8_t   mip_levels = 1;
     uint32_t  mip_rel[abi::kMaxTexLevels - 1]{}; // byte offsets of levels 1.. from the BO start
     bool      is_kmap  = false;
@@ -443,7 +441,7 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, uint32_t pid, BoView& out)
         out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels));
         out.in_vram = dev->hw_present, out.size = dev->fb_bytes;
         out.width = dev->width, out.height = dev->height, out.pitch = dev->pitch, out.bpp = 32;
-        out.flags = abi::kGemFlagScanout;
+        out.flags = abi::kGemFlagScanout, out.fmt = abi::Fmt2d::kXrgb8888;
         return true;
     }
     for (const GemBo& bo : g_gem_bos) {
@@ -452,98 +450,13 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, uint32_t pid, BoView& out)
         out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo.pixels));
         out.in_vram = bo.in_vram && dev->hw_present, out.vram = bo.vram_off, out.size = bo.size;
         out.width = bo.width, out.height = bo.height, out.pitch = bo.pitch, out.bpp = bo.bpp, out.flags = bo.flags;
-        out.tex_fmt = bo.tex_fmt, out.tex = bo.tex;
+        out.tex_fmt = bo.tex_fmt, out.fmt = bo.fmt, out.tex = bo.tex;
         return true;
     }
     return false;
 }
 
 namespace {
-
-void surf_fill_rect(fb::FbDev* dev, const SurfaceView& s, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
-    if (!s.pixels || s.bpp != 32u || x >= s.width || y >= s.height) return;
-    if (w > s.width - x) w = s.width - x;
-    if (h > s.height - y) h = s.height - y;
-    if (s.is_vram && dev->hw_fill_rect &&
-        dev->hw_fill_rect(dev, s.vram_off, s.stride, x, y, w, h, rgb)) {
-        return;
-    }
-    cpu_sync(dev, s.is_vram);
-    if (x == 0u && y == 0u && w == s.width && h == s.height) {
-        gpu::core::util::sw_clear_color32({s.pixels, s.width, s.height, s.stride}, rgb);
-        return;
-    }
-    const uint32_t px = abi::cpu_to_le32(rgb & 0x00FFFFFFu);
-    for (uint32_t row = y; row < y + h; ++row) {
-        volatile uint32_t* line = s.pixels + row * s.stride;
-        for (uint32_t col = x; col < x + w; ++col) {
-            line[col] = px;
-        }
-    }
-}
-
-void surf_blit_2d(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& src,
-                  uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
-    if (!dst.pixels || !src.pixels || dst.bpp != 32u || src.bpp != 32u) return;
-    if (dx >= dst.width || dy >= dst.height || sx >= src.width || sy >= src.height) return;
-    if (w > dst.width - dx)  w = dst.width - dx;
-    if (w > src.width - sx)  w = src.width - sx;
-    if (h > dst.height - dy) h = dst.height - dy;
-    if (h > src.height - sy) h = src.height - sy;
-    if (dst.is_vram && src.is_vram && dst.stride == src.stride && dev->hw_blit_2d &&
-        dev->hw_blit_2d(dev, dst.vram_off, src.vram_off, dst.stride, dx, dy, sx, sy, w, h)) {
-        return;
-    }
-    cpu_sync(dev, dst.is_vram || src.is_vram);
-    for (uint32_t row = 0; row < h; ++row) {
-        volatile uint32_t* dline = dst.pixels + (dy + row) * dst.stride + dx;
-        const volatile uint32_t* sline = src.pixels + (sy + row) * src.stride + sx;
-        uint32_t col = 0u;
-        if (((reinterpret_cast<uintptr_t>(dline) | reinterpret_cast<uintptr_t>(sline)) & 7u) == 0u) {
-            auto* d64 = reinterpret_cast<volatile uint64_t*>(dline);
-            const auto* s64 = reinterpret_cast<const volatile uint64_t*>(sline);
-            const uint32_t pairs = w >> 1;
-            for (uint32_t i = 0; i < pairs; ++i) d64[i] = s64[i];
-            col = pairs << 1;
-        }
-        for (; col < w; ++col) {
-            dline[col] = sline[col];
-        }
-    }
-}
-
-void surf_blit_mono1bpp(fb::FbDev* dev, const SurfaceView& s,
-                        uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                        uint32_t fg_rgb, uint32_t bg_rgb,
-                        const uint8_t* bits, size_t bits_len) {
-    if (!s.pixels || s.bpp != 32u || !bits || w == 0 || h == 0 || (w & 7u) != 0u) return;
-    if (x > s.width || w > s.width - x || y > s.height || h > s.height - y) return;
-    const size_t row_bytes = w / 8u;
-    if (static_cast<uint64_t>(row_bytes) * static_cast<uint64_t>(h) > bits_len) return;
-    if (s.is_vram && dev->hw_blit_mono1bpp &&
-        dev->hw_blit_mono1bpp(dev, s.vram_off, s.stride, x, y, w, h, fg_rgb, bg_rgb, bits, bits_len)) {
-        return;
-    }
-    cpu_sync(dev, s.is_vram);
-    const uint32_t fg = abi::cpu_to_le32(fg_rgb & 0x00FFFFFFu);
-    const uint32_t bg = abi::cpu_to_le32(bg_rgb & 0x00FFFFFFu);
-    for (uint32_t r = 0; r < h; ++r) {
-        volatile uint32_t* dst = s.pixels + (y + r) * s.stride + x;
-        const uint8_t* src_row = bits + r * row_bytes;
-        for (size_t bx = 0; bx < row_bytes; ++bx) {
-            const uint8_t m = src_row[bx];
-            volatile uint32_t* p = dst + bx * 8u;
-            p[0] = (m & 0x80u) ? fg : bg;
-            p[1] = (m & 0x40u) ? fg : bg;
-            p[2] = (m & 0x20u) ? fg : bg;
-            p[3] = (m & 0x10u) ? fg : bg;
-            p[4] = (m & 0x08u) ? fg : bg;
-            p[5] = (m & 0x04u) ? fg : bg;
-            p[6] = (m & 0x02u) ? fg : bg;
-            p[7] = (m & 0x01u) ? fg : bg;
-        }
-    }
-}
 
 bool g_hw3d_enabled = true;
 
@@ -833,25 +746,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (gpusrv::is_pipe_op(op)) {
             if (!cctx.pipe && !(cctx.pipe = gpusrv::pipe_client_create())) return abi::kErrNoMem;
             if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.client_pid, cs + off, words)) return r;
-        } else if (op == abi::GpuCmdOp::kFillRect && words >= 7u) {
-            SurfaceView dst{};
-            if (resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid)) {
-                surf_fill_rect(dev, dst, arg(2), arg(3), arg(4), arg(5), arg(6));
-            }
-        } else if (op == abi::GpuCmdOp::kBlit2d && words >= 9u) {
-            SurfaceView dst{}, src{};
-            if (resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid) &&
-                resolve_surface(dev, arg(2), &src, cctx.client_pid, cctx.client_uid)) {
-                surf_blit_2d(dev, dst, src, arg(3), arg(4), arg(5), arg(6), arg(7), arg(8));
-            }
-        } else if (op == abi::GpuCmdOp::kBlitMono1bpp && words >= 8u) {
-            SurfaceView dst{};
-            const size_t bits_off = off + 8u * 4u;
-            const size_t bits_len = static_cast<size_t>(words - 8u) * 4u;
-            if (resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid)) {
-                surf_blit_mono1bpp(dev, dst, arg(2), arg(3), arg(4), arg(5),
-                                   arg(6), arg(7), cs + bits_off, bits_len);
-            }
+        } else if (gpusrv::is_2d_op(op)) {
+            if (const int32_t r = gpusrv::exec_2d(dev, cctx.client_pid, cs + off, words)) return r;
         } else if (op == abi::GpuCmdOp::kPresent && words >= 6u) {
             SurfaceView dst{}, src{};
             bool perm_denied = false;
@@ -864,15 +760,18 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 } else if (src.pixels != dst.pixels) {
                     const uint32_t w = arg(4) ? arg(4) : src.width;
                     const uint32_t h = arg(5) ? arg(5) : src.height;
-                    surf_blit_2d(dev, dst, src, arg(2), arg(3), arg(2), arg(3), w, h);
+                    gpusrv::BoView dv, sv;
+                    if (gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.client_pid, dv) &&
+                        gpusrv::bo_view(dev, arg(1), cctx.client_pid, sv))
+                        gpusrv::blit_2d(dev, dv, sv, arg(2), arg(3), arg(2), arg(3), w, h);
                 }
             } else if (perm_denied) {
                 return abi::kErrPerm;
             }
         } else if (op == abi::GpuCmdOp::k3dClear && words >= 3u) {
-            SurfaceView dst{};
-            if (resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid)) {
-                surf_fill_rect(dev, dst, 0u, 0u, dst.width, dst.height, arg(2));
+            gpusrv::BoView dst;
+            if (gpusrv::bo_view(dev, arg(1), cctx.client_pid, dst)) {
+                gpusrv::fill_2d(dev, dst, 0u, 0u, dst.width, dst.height, arg(2));
             }
         } else if (op == abi::GpuCmdOp::k3dSetState && words >= 3u) {
             cctx.zbuf_handle = arg(1);
@@ -1385,8 +1284,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
     return 0;
 }
 
-// Offscreen VRAM for BOs; returns false when the device has none (or it is exhausted).
-bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
+} // namespace
+
+// Offscreen VRAM for BOs and the 2D engine; returns false when the device has none (or it is exhausted).
+bool gpusrv::vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint64_t align) {
     if (!dev->pixels) return false;
     if (!g_vram_heap_ready) {
         const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
@@ -1397,6 +1298,10 @@ bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     off = g_vram_heap.alloc(bytes, align);
     return off != 0;
 }
+
+void gpusrv::vram_free(uint64_t off, uint64_t bytes) { g_vram_heap.release(off, bytes); }
+
+namespace {
 
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
     if (g_tex_slab_va == 0) {
@@ -1440,12 +1345,18 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
     return bytes && bytes <= kMaxBoBytes;
 }
 
-void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi::DrmReq& req, abi::DrmResp& resp) {
+void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi::DrmReq& request, abi::DrmResp& resp) {
+    abi::DrmReq req = request;
+    const bool is_2d = (req.flags & abi::kGemFlag2d) && !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture));
+    // A host GPU takes every VRAM surface of the display's size for its one back buffer.
+    const bool host_2d = is_2d && dev->pipe_2d_host;
+    if (is_2d) req.flags &= abi::kGemFlag2d | abi::kGemFlagShm | (host_2d ? 0u : abi::kGemFlagVram);
     const bool pipe_bo = (req.flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture)) != 0u;
     uint32_t w = req.width ? req.width : dev->width, h = req.height ? req.height : dev->height;
     uint32_t bpp = 32, pitch = 0;
     uint64_t bytes = 0;
     uint8_t tex_fmt = 0, mip_levels = 1;
+    abi::Fmt2d fmt = abi::Fmt2d::kNative;
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     gpu::pipe::Texture tex;
     resp.status = abi::kErrInval;
@@ -1457,6 +1368,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         w = tex.width, h = tex.height;
         bpp = gpu::pipe::fmt_info(tex.fmt).bytes * 8u;
         pitch = gpu::pipe::fmt_info(tex.fmt).compressed ? 0u : tex.width * gpu::pipe::fmt_info(tex.fmt).bytes;
+    } else if (is_2d) {
+        fmt = static_cast<abi::Fmt2d>(req.fmt);
+        if (!gpu::fmt2d_valid(fmt) || !req.width || !req.height || w > abi::kMaxTexDim || h > abi::kMaxTexDim) return;
+        const gpu::Fmt2dInfo& f = gpu::fmt2d(fmt);
+        // every renderer takes rows of 256 bytes, the CPU words (24-bit pixels: a multiple of both)
+        const uint32_t unit = (dev->pipe_draw ? 256u : 8u) * (f.bpp == 24u ? 3u : 1u);
+        pitch = req.pitch ? req.pitch : (static_cast<uint32_t>(f.row_bytes(w)) + unit - 1u) / unit * unit;
+        bpp = f.bpp, bytes = uint64_t{pitch} * h;
+        if (pitch < f.row_bytes(w) || pitch % f.bytes() || bytes > kMaxBoBytes) return;
     } else {
         tex_fmt = (req.flags & abi::kGemFlagFmtRgb565)   ? 1u
                 : (req.flags & abi::kGemFlagFmtArgb4444) ? 2u
@@ -1485,6 +1405,9 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         }
         pitch = static_cast<uint32_t>(pitch64);
         if (bytes > kMaxBoBytes) return;
+        if (!is_depth_bo)
+            fmt = bpp == 32u ? ((req.flags & abi::kGemFlagScanout) ? abi::Fmt2d::kXrgb8888 : abi::Fmt2d::kArgb8888)
+                : tex_fmt == 2u ? abi::Fmt2d::kArgb4444 : tex_fmt == 3u ? abi::Fmt2d::kArgb1555 : abi::Fmt2d::kRgb565;
     }
     size_t slot = g_gem_bos.size();
     for (size_t i = 0; i < g_gem_bos.size(); ++i)
@@ -1495,13 +1418,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     GemBo bo{};
     bo.used = true, bo.owner_pid = cctx.client_pid, bo.flags = req.flags;
     bo.width = w, bo.height = h, bo.pitch = pitch, bo.bpp = bpp, bo.size = static_cast<uint32_t>(bytes);
-    bo.tex_fmt = tex_fmt, bo.mip_levels = mip_levels, bo.tex = tex;
+    bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex;
     for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
     // Pipe BOs live in VRAM only for a driver that executes pipe draws; the software tier reads system memory.
-    const bool want_vram = (pipe_bo && dev->pipe_draw) || (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
-                                                     abi::kGemFlagDepth24S8)) != 0u;
-    if (want_vram) {
+    const bool surface_2d = is_2d && !(req.flags & abi::kGemFlagShm);
+    const bool want_vram = ((pipe_bo || (surface_2d && !host_2d)) && dev->pipe_draw) ||
+                           (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
+                                         abi::kGemFlagDepth24S8)) != 0u;
+    if (want_vram || surface_2d) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
@@ -1509,14 +1434,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         if ((req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
-        } else if (vram_alloc(dev, aligned, flippable ? dev->scanout_align : 4096u, off)) {
+        } else if (want_vram && gpusrv::vram_alloc(dev, aligned, off, flippable ? dev->scanout_align : 4096u)) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = static_cast<uint32_t>(off);
+            if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             volatile uint64_t* z = reinterpret_cast<volatile uint64_t*>(dev->pixels + off / 4u);
             for (uint64_t i = 0; i < aligned / 8; ++i) z[i] = 0;
         } else if (!(req.flags & abi::kGemFlagScanout) && slab_alloc(ring, aligned, va)) {
             static bool warned = false;
-            if (!warned) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
+            if (!warned && want_vram) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
             bo.flags &= ~abi::kGemFlagVram;
             bo.alloc = va, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
@@ -1614,7 +1540,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->hw_depth24  ? abi::kDrmCapDepth24 : 0u) |
                 (dev->hw_tex_any  ? abi::kDrmCapTexAny  : 0u) |
                 ((dev->pipe_draw || gpusrv::g_sw_backend.draw) ? abi::kDrmCapPipe : 0u) |
-                (dev->pipe_draw   ? abi::kDrmCapPipeHw  : 0u);
+                (dev->pipe_draw   ? abi::kDrmCapPipeHw  : 0u) | abi::kDrmCapComposite |
+                (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 
@@ -1671,7 +1598,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             } else if (src.pixels != dst.pixels) {
                 const uint32_t w = req.width ? req.width : src.width;
                 const uint32_t h = req.height ? req.height : src.height;
-                surf_blit_2d(dev, dst, src, req.x, req.y, 0, 0, w, h);
+                gpusrv::BoView dv, sv;
+                if (gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.client_pid, dv) &&
+                    gpusrv::bo_view(dev, req.handle, cctx.client_pid, sv))
+                    gpusrv::blit_2d(dev, dv, sv, req.x, req.y, 0, 0, w, h);
             }
             ++g_drm_fence_seq;
             resp.status = 0;
@@ -1747,16 +1677,23 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         } else {
             char* cshm = map_client_shm(ring, req.cs_shm_id);
             uint32_t loff = 0, lw = s.width, lh = s.height, lp = s.stride;
-            if ((s.bpp != 32u && s.bpp != 16u) || !cshm || req.width == 0 || req.height == 0 ||
+            const bool raw = (req.flags & abi::kReadPixelsRaw) != 0u;
+            gpusrv::BoView v;
+            const bool as_2d = gpusrv::bo_view(dev, target_h, cctx.client_pid, v) && v.fmt != abi::Fmt2d::kNative &&
+                               (raw || (v.flags & abi::kGemFlag2d) != 0u);
+            const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
+                                      : !raw && (s.bpp == 32u || s.bpp == 16u);
+            if (!fmt_ok || !cshm || req.width == 0 || req.height == 0 ||
                 !tex_level(s, req.levels, loff, lw, lh, lp) || req.x >= lw || req.y >= lh) {
                 resp.status = abi::kErrInval;
             } else {
                 const uint32_t rw = (req.width <= lw - req.x) ? req.width : (lw - req.x);
                 const uint32_t rh = (req.height <= lh - req.y) ? req.height : (lh - req.y);
-                const uint64_t need64 = static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh) * 4u;
+                const uint64_t raw_row = as_2d ? gpu::fmt2d(v.fmt).row_bytes(rw) : 0u;
+                const uint64_t need64 = raw ? ((raw_row + 3u) & ~uint64_t{3}) * rh : uint64_t{rw} * rh * 4u;
                 const bool fits = req.cs_shm_off <= kFbShmMaxBytes && need64 <= kFbShmMaxBytes - req.cs_shm_off;
                 auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
-                const bool copied = fits && s.is_vram && s.bpp == 32u && dev->hw_read_rect &&
+                const bool copied = fits && !as_2d && s.is_vram && s.bpp == 32u && dev->hw_read_rect &&
                                     dev->hw_read_rect(dev, s.vram_off + loff, lp * 4u, req.x, req.y, rw, rh, out);
                 // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
                 const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read &&
@@ -1774,10 +1711,20 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     }
                     const size_t need = static_cast<size_t>(need64);
                     size_t k = 0;
+                    const gpu::sw2d::Surf from{v.cpu, v.width, v.height, v.pitch, v.fmt};
+                    if (raw) {
+                        const auto row = static_cast<uint32_t>(raw_row), out_pitch = (row + 3u) & ~3u;
+                        gpu::sw2d::Surf bytes = from;
+                        bytes.fmt = abi::Fmt2d::kA8;
+                        gpu::sw2d::copy({reinterpret_cast<uint8_t*>(out), out_pitch, rh, out_pitch, abi::Fmt2d::kA8}, 0, 0,
+                                        bytes, static_cast<uint32_t>(uint64_t{req.x} * gpu::fmt2d(v.fmt).bpp / 8u), req.y,
+                                        row, rh);
+                    }
                     for (; copied && k < need / 4u; ++k) out[k] = abi::le32_to_cpu(out[k]);
-                    for (uint32_t row = 0; !copied && row < rh; ++row)
+                    for (uint32_t row = 0; !raw && !copied && row < rh; ++row)
                         for (uint32_t col = 0; col < rw; ++col)
-                            out[k++] = tex_read(s, loff, (req.y + row) * lp + req.x + col);
+                            out[k++] = as_2d ? gpu::sw2d::read_argb(from, req.x + col, req.y + row)
+                                             : tex_read(s, loff, (req.y + row) * lp + req.x + col);
                     resp.status = 0;
                     resp.width = rw;
                     resp.height = rh;
@@ -1935,6 +1882,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kEdidPath), sizeof(kEdidPath) - 1, 0, 107));
     const int32_t ep_drm = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, 0, 102));
+    if (ep_ctl < 0 || ep_data < 0 || ep_modes < 0 || ep_edid < 0 || ep_drm < 0)
+        cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
     abi::IpcMsg msg{};
@@ -2011,6 +1960,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
                     app_s(" bo_sys_kib="), app_u(sys >> 10);
                     app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
+                    app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
                 } else {
                     app_s("NO-FB");
                 }

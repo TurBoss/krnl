@@ -946,6 +946,7 @@ void pipe_hook(Device& d) {
     b.pipe_blit = pipe_blit;
     b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_write = pipe_tex_write;
+    b.pipe_2d_pitch = 128;
 }
 
 } // namespace fb::nvf

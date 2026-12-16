@@ -16,6 +16,7 @@ struct BoView {
     bool in_vram = false;
     uint32_t width = 0, height = 0, pitch = 0, bpp = 0, flags = 0;
     uint8_t tex_fmt = 0;
+    abi::Fmt2d fmt = abi::Fmt2d::kNative; // format as a 2D surface; kNative: not one
     gpu::pipe::Texture tex; // typed textures (fmt != kNone)
 };
 

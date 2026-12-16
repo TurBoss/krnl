@@ -246,6 +246,12 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   follows i915 `intel_migrate.c` and the gen5 `XY_COLOR_BLT` layout in `M/genxml/gen50.xml:575-596`):
   - `XY_FAST_COPY_BLT` (0x42, 10 dwords, 32 bpp linear).
   - `XY_COLOR_BLT` (0x50, 7 dwords, 32 bpp, ROP 0xf0, RGBA write mask).
+  - `XY_BLOCK_COPY_BLT` (0x41, 12 dwords) and `XY_FAST_COLOR_BLT` (0x44, 11 dwords) for 8 and 16 bpp. Both are in
+    `M/genxml/gen120.xml`, and blorp emits them on Gfx12.0. MOCS index 1 for source and destination
+    (`M/isl/isl.c`, DG1). Their own self-test clears `blt_narrow` on a mismatch; 32 bpp is not affected by that.
+  - Mono expansion and text: no source gives a Gfx12 layout. i915 has only the pre-Gen8 `XY_MONO_SRC_COPY_IMM_BLT`,
+    gvt lists `XY_TEXT_BLT` and `XY_TEXT_IMMEDIATE_BLT` by opcode for Gen8/9, and genxml stops at gen5. They are not
+    used; text runs on the RCS.
 - **Constraints:**
   - Surface bases must be 64-byte aligned: xe's migrate code rejects other `XY_FAST_COPY_BLT` addresses on
     parts without `MEM_COPY` (`XE/xe_migrate.c:2238-2241`).
@@ -259,8 +265,13 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - `hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle` (replaced by the 3D one when the RCS is up).
   - `blt_copy_linear` (used by `pipe_copy`): rows of 16 KiB, with a CPU fallback for unaligned or overlapping
     ranges.
-  - `blt_blit` (tried first by `pipe_blit`): 1:1 copies between linear surfaces of the same 4-byte format.
-  - Mono expansion stays in software.
+  - `hw_fill_area`, `hw_copy_area`: 1, 2 and 4 byte pixels with independent pitches. gpu-srv passes packed 24 bpp
+    copies as bytes with three times the width.
+  - `blt_blit` (tried first by `pipe_blit`): 1:1 copies between linear surfaces of the same 1, 2 or 4 byte format.
+  - `hw_blit_mono1bpp` (`render_rect.cc`, installed with the 3D hooks): one rectangle draw into an `R32_UINT` view of
+    the target. The glyph rows are 32-bit words in a constant buffer of the batch, and the fragment shader selects
+    the raw foreground or background word by the bit. Taller text is split into bands of 4092 words.
+  - Fills and copies resolve and invalidate the render engine's shadows in the rows they touch.
   - Every BCS submission first waits for outstanding RCS work (`engine_order`), and the other way round, so
     the two engines never access a surface concurrently.
 - **Bring-up:** the first request loads `BLIT_CCTL` by LRI. A fill+copy self-test in the pool tail is then
@@ -494,7 +505,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 
 ## Generic layers
 
-- No generic changes in gpu-srv, GL, VK or the kernel were needed. The driver plugs into `FbDev`, using the
+- The 2D commands (`kComposite`, `kText`, all pixel formats) are described in [gpu-2d.md](gpu-2d.md).
+- Bring-up needed no generic changes in gpu-srv, GL, VK or the kernel. The driver plugs into `FbDev`, using the
   `pci-bars` work (`kDevMap` op 3, BAR mapping, WC).
 - `gpu/drivers/common/mode.{h,cc}` and `dmt_data.h` (with `gen/dmtgen.cc`) are the vendor-neutral mode code
   shared with the NVIDIA display core (`gpu/drivers/nv-common/disp.cc`).
@@ -531,8 +543,8 @@ The simulator models:
   - lite restore of a running context;
   - CSB entries in the HWSP (or stale, served from `EXECLISTS_STATUS_BUF`);
   - `MI_FLUSH_DW` post-sync;
-  - `XY_COLOR_BLT` and `XY_FAST_COPY_BLT` executed through the context's PPGTT, flagging misencoded fields,
-    unaligned bases and overlapping fast copies.
+  - `XY_COLOR_BLT`, `XY_FAST_COPY_BLT`, `XY_FAST_COLOR_BLT` and `XY_BLOCK_COPY_BLT` executed through the context's
+    PPGTT, flagging misencoded fields, unaligned bases and overlapping copies.
 
 Coverage:
 
@@ -554,7 +566,8 @@ Coverage:
   - engine init and PAT/LNCFCMOCS values;
   - the LRC image against `gen12_xcs_offsets`;
   - the descriptor;
-  - the exact `XY_COLOR_BLT`/`XY_FAST_COPY_BLT` dwords;
+  - the exact dwords of all four commands;
+  - 4000 random 8, 16 and 32 bpp fills and copies between surfaces of different pitches;
   - 6000 random fills/copies (including overlapping scrolls) across ring wraps and lite restores, compared
     with a CPU reference;
   - the pipe hooks;
@@ -574,7 +587,10 @@ Coverage:
   - the stencil-preserving channel masks of the Z24S8 resolve and clear;
   - when shadows are refreshed or resolved, and the stencil fallback.
 
-Result: 1994 checks passed, 0 failed. Mutation check: a wrong `XY_COLOR_BLT` depth and the previous DP rate
+- **1 bpp text:** target, vertices and glyph words are read back from the submitted batch, the fragment shader runs in
+  the IR interpreter, and every pixel is compared with the glyph bits.
+
+Result: 3566 checks passed, 0 failed. Mutation check: a wrong `XY_COLOR_BLT` depth and the previous DP rate
 list (with eDP intermediate rates) each make it fail.
 
 ## Generated tables
@@ -612,7 +628,8 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
    watermark instead. Underruns at high modes would point here.
 6. **Fast copy layout:** the gen12 `XY_FAST_COPY_BLT` color-depth and pitch field widths are not in genxml.
    The driver uses the i915 `intel_migrate.c` encoding (32 bpp, byte pitch). `XY_COLOR_BLT` uses the gen5
-   genxml layout, with the 64-bit address as in i915's gen8+ `XY_COLOR_BLT` users.
+   genxml layout, with the 64-bit address as in i915's gen8+ `XY_COLOR_BLT` users. The 8 and 16 bpp commands follow
+   genxml gen120, but have not run on the card yet.
 7. **3D facts not established from i915, xe, Mesa or genxml** (marked unverified in the code). These need
    hardware tests:
    - whether `MI_COPY_MEM_MEM` writes are visible to the following constant fetch after the CS-stall /
@@ -671,6 +688,7 @@ First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware 
 11. **Blitter:**
     - `blt: BCS0 up, self-test ok, seqno 0x3` and `blt` in the `/dev/fb0/ctl` info.
     - On failure: the `blt: ...` reason, plus the HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS dump.
+    - No `blt: 8/16 bpp self-test mismatch` line. After a timeout there the whole blitter is off.
     - `hw_fill_rect` / `hw_blit_2d` output matches the software path.
 12. **Stability:** check for FIFO underruns (`DE_PIPE_IIR` bit 31) after a few minutes at the native mode.
 13. **RCS:**
@@ -683,3 +701,7 @@ First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware 
     - then the depth formats Z16, Z24S8 and Z32F.
 
     On a GPU hang, record the HEAD/ACTHD/EIR/ESR dump of the RCS. There is no on-target batch dump yet.
+15. **2D:** run `2dsuite` (see [gpu-2d.md](gpu-2d.md)):
+    - `composition on the GPU` in the first line and `SUMMARY: ... 0 failed` in the last;
+    - few `commands on the CPU`: only `kBlitMono1bpp` into `kA8` has no hardware path here;
+    - then `2dsuite --bench`, and a full-screen scroll in `term`.
