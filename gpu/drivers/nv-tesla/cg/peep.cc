@@ -347,6 +347,95 @@ const char* vector_loads(Lir& L) {
     return L.code.resize(w) ? nullptr : "out of memory";
 }
 
+// Copies into and out of texture tuples (Mesa nv50 RA coalesces the TEX operands with their values):
+// "op $r ..; mov tuple.k $r" with $r dead after the copy becomes "op tuple.k ..", and "mov $d tuple.k" with the
+// uses of $d in the block before $d dies renamed to tuple.k disappears. Only within a block and only for values
+// that die there, so no live range grows beyond what the copies already held.
+const char* tuple_moves(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    const size_t nv = L.vregs.size(), n = L.code.size();
+    Vec<uint8_t> pinned, drop, touched;
+    if (!pinned.resize(nv) || !drop.resize(n) || !touched.resize(nv)) return "out of memory";
+    for (uint8_t& x : pinned) x = 0;
+    for (uint8_t& x : touched) x = 0;
+    for (uint8_t& x : drop) x = 0;
+    for (const uint32_t v : L.imp) pinned[v] = 1;
+    const g80::Insn kMov = g80::mov(0, 0);
+    auto scalar = [&](const Ref& r) { return r.v != kNoV && !r.sub && !r.half && L.vregs[r.v].size == 1 && L.vregs[r.v].fixed < 0 && !pinned[r.v]; };
+    auto reads = [&](const LInst& in, uint32_t v) {
+        bool u = false;
+        for_uses(L, in, [&](uint32_t x) { u |= x == v; });
+        return u;
+    };
+    auto writes = [&](const LInst& in, uint32_t v) {
+        bool d = false;
+        for_defs(in, [&](uint32_t x) { d |= x == v; });
+        return d;
+    };
+    // v holds no value needed after instruction i of block b: killed later in the block before a read, or not live out
+    auto dead_after = [&](size_t b, uint32_t i, uint32_t v, uint32_t& stop) {
+        const uint32_t end = lv.bstart[b + 1];
+        for (uint32_t j = i + 1; j < end; ++j) {
+            const LInst& in = L.code[j];
+            if (drop[j]) continue;
+            if (reads(in, v)) return false;
+            if (writes(in, v)) {
+                stop = j;
+                return !in.partial && !in.predicated();
+            }
+        }
+        stop = end;
+        return !((lv.lout[b * lv.words + v / 32] >> (v % 32)) & 1);
+    };
+    bool any = false;
+    for (size_t b = 0; b < lv.nb; ++b)
+        for (uint32_t i = lv.bstart[b]; i < lv.bstart[b + 1]; ++i) {
+            LInst& mv = L.code[i];
+            if (mv.kind != Kind::kNormal || mv.bits != kMov || mv.defs != 1 || mv.predicated()) continue;
+            const Ref d = mv.slot[0], s = mv.slot[1];
+            if (d.v == kNoV || s.v == kNoV || d.half || s.half) continue;
+            uint32_t stop;
+            if (L.vregs[d.v].size > 1 && scalar(s)) { // argument: the def of s writes the component
+                uint32_t j = i;
+                while (j-- > lv.bstart[b] && !writes(L.code[j], s.v) && !reads(L.code[j], d.v)) {}
+                if (j + 1 == lv.bstart[b] || j >= i) continue;
+                LInst& x = L.code[j];
+                if (x.kind != Kind::kNormal || x.defs != 1 || x.slot[0].v != s.v || x.slot[0].sub || x.partial || x.predicated() ||
+                    drop[j] || reads(x, d.v) || !dead_after(b, i, s.v, stop))
+                    continue;
+                bool other = false; // s read only by the copy since its def
+                for (uint32_t k = j + 1; k < i && !other; ++k) other = reads(L.code[k], s.v);
+                for (unsigned k = 1; k < kSlots && !other; ++k) other = x.slot[k].v == s.v;
+                if (other) continue;
+                x.slot[0] = Ref{d.v, d.sub, 0};
+                drop[i] = 1, touched[d.v] = 1, any = true;
+            } else if (L.vregs[s.v].size > 1 && scalar(d) && !mv.partial) { // result: uses of d read the component
+                if (!dead_after(b, i, d.v, stop)) continue;
+                bool ok = stop == lv.bstart[b + 1] || !reads(L.code[stop], d.v);
+                for (uint32_t k = i + 1; k < stop && ok; ++k) ok = drop[k] || !writes(L.code[k], s.v);
+                if (stop < lv.bstart[b + 1]) ok = ok && !writes(L.code[stop], s.v);
+                if (!ok) continue;
+                for (uint32_t k = i + 1; k < stop; ++k)
+                    for (Ref& r : L.code[k].slot)
+                        if (r.v == d.v) r = Ref{s.v, static_cast<uint8_t>(s.sub + r.sub), r.half};
+                drop[i] = 1, any = true;
+            }
+        }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    if (!L.code.resize(w)) return "out of memory";
+    // The first write of a tuple whose arguments moved starts its value, the later ones keep the other components
+    for (LInst& in : L.code)
+        if ((in.defs & 1) && in.slot[0].v != kNoV && touched[in.slot[0].v] && in.kind == Kind::kNormal) {
+            in.partial = touched[in.slot[0].v] == 2 || in.partial;
+            if (touched[in.slot[0].v] == 1) in.partial = false, touched[in.slot[0].v] = 2;
+        }
+    return nullptr;
+}
+
 // "set $r cc a b; set $c # ne u32 $r 0" with $r dead after the test becomes "set $c # cc a b": the set results
 // are 0 / ~0, so the flags of either agree (Mesa nv50 emits the compare into $c directly)
 const char* fuse_conditions(Lir& L) {
