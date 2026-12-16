@@ -1563,12 +1563,15 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 7. SPI Varying Routing (VS exports -> FS inputs)
     const uint32_t vs_ec = (vs->num_params > 0u) ? (vs->num_params - 1u) : 0u;
     pm4_set_context_reg(emit, kCtxSpiVsOutConfig, vs_ec << 1);
-    const uint32_t pos_fmt = 4u |
-                             (vs->writes_point_size ? (4u << 4) : 0u) |
-                             ((vs->clip_dist_mask & 0x0Fu) ? (4u << 8) : 0u) |
-                             ((vs->clip_dist_mask & 0xF0u) ? (4u << 12) : 0u);
+    // position exports come packed: 4COMP for each of them
+    uint32_t pos_fmt = 0u;
+    for (uint32_t i = 0u; i < vs->pos_exports && i < 4u; ++i) pos_fmt |= 4u << (i * 4u);
     pm4_set_context_reg(emit, kCtxSpiShaderPosFormat, pos_fmt);
-    const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | (vtx_psize ? (1u << 16) : 0u); // USE_VTX_POINT_SIZE
+    // USE_VTX_POINT_SIZE, VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, VS_OUT_CCDIST0/1_VEC_ENA (radeonsi
+    // si_get_vs_out_cntl)
+    const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | (vtx_psize ? 1u << 16 : 0u) |
+                                 (vs->writes_point_size ? 1u << 21 | 1u << 24 : 0u) |
+                                 ((vs->clip_dist_mask & 0x0Fu) ? 1u << 22 : 0u) | ((vs->clip_dist_mask & 0xF0u) ? 1u << 23 : 0u);
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, vs_out_cntl);
     pm4_set_context_reg(emit, kCtxSpiPsInControl, fs->num_params & 0x3Fu);
     const uint32_t ps_in_ena = (1u << 1) | // PERSP_CENTER_ENA (v0, v1)

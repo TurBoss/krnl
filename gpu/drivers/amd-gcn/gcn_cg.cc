@@ -3208,16 +3208,20 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         }
         if (pos_idx < 0) return false;
         out_meta.num_params = params;
+        // position vectors after POS0 come packed in the order the PA takes them: misc (point size x), then
+        // clip distances 0..3 and 4..7 (radeonsi's VS_OUT_MISC_VEC_ENA, VS_OUT_CCDIST0/1_VEC_ENA)
+        uint8_t pos_n = 1;
         if (psize_idx >= 0) {
             const Opd v[4] = {outv(static_cast<uint32_t>(psize_idx), 0), {}, {}, {}};
-            g.exp(13u, v, 0x1, 0); // POS1
+            g.exp(static_cast<uint8_t>(12u + pos_n++), v, 0x1, 0);
         }
         for (uint32_t c = 0; c < 2; ++c)
             if (clip_idx[c] >= 0) {
                 const uint32_t o = static_cast<uint32_t>(clip_idx[c]);
                 const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};
-                g.exp(static_cast<uint8_t>(14u + c), v, 0xF, 0); // POS2/3
+                g.exp(static_cast<uint8_t>(12u + pos_n++), v, 0xF, 0);
             }
+        out_meta.pos_exports = pos_n;
         const uint32_t o = static_cast<uint32_t>(pos_idx);
         const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};
         g.exp(12u, v, 0xF, kFDone); // POS0

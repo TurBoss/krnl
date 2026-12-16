@@ -1097,6 +1097,7 @@ struct GcnPipeShader {
     bool     uses_instance_id = false;
     bool     writes_point_size = false;
     uint8_t  clip_dist_mask = 0u;
+    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it
     bool     uses_kill = false;
     bool     writes_depth = false;
     bool     color0_all = false;
