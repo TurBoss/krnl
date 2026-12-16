@@ -80,7 +80,7 @@ constexpr uint8_t kPixImageUnit = 0xffu;
 
 // Texture environment of a unit; all zero when the unit is off (GL 2.1 section 3.8.13)
 struct FfUnitKey {
-    GLenum mode, base, target, comb_rgb, comb_a, src_rgb[3], src_a[3], op_rgb[3], op_a[3];
+    GLenum mode, base, target, shadow, comb_rgb, comb_a, src_rgb[3], src_a[3], op_rgb[3], op_a[3];
     float  rgb_scale, a_scale;
 };
 // Fixed-function program key: state bits, texgen mode codes of units 0 and 1 (3 bits per coordinate)
@@ -1703,7 +1703,7 @@ bool glsl_init() {
     g.pipe_caps = caps;
     auto lim = [](uint32_t cap, uint32_t max) { return cap && cap < max ? cap : max; };
     sl::Options& o = st->opt;
-    o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096);
+    o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096) - 1u; // one is kept for the alpha test reference
     o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = kMaxTexCoords;
     o.max_vertex_attribs = lim(caps.max_attribs, kMaxAttribs);
     o.max_varying_vec4s = lim(caps.max_varyings, sl::kMaxVaryingVec4s);
@@ -1822,6 +1822,9 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
         const GlTexUnit& tu = g.tex_units[u];
         FfUnitKey& f = k.unit[u];
         f.mode = tu.env_mode, f.base = ff_tex_base(g, u, tgt), f.target = tgt;
+        const GlTexture* t = find_tex(g, tu.bound[tgt]);
+        f.shadow = depth_base(t->base_fmt) && t->compare_mode == GL_COMPARE_R_TO_TEXTURE &&
+                   (tgt == kTgt1D || tgt == kTgt2D || tgt == kTgtRect);
         if (tu.env_mode != GL_COMBINE) continue;
         f.comb_rgb = tu.combine_rgb, f.comb_a = tu.combine_alpha, f.rgb_scale = tu.rgb_scale, f.a_scale = tu.alpha_scale;
         for (int i = 0; i < 3; ++i)
@@ -2101,7 +2104,8 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     static const char* const kDim[] = {"1D", "2D", "3D", "Cube", "2DRect"};
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         if (!fk.unit[u].mode) continue;
-        sb_add(fs, "uniform sampler"), sb_add(fs, kDim[fk.unit[u].target]), sb_add(fs, " ff_tex");
+        sb_add(fs, "uniform sampler"), sb_add(fs, kDim[fk.unit[u].target]);
+        sb_add(fs, fk.unit[u].shadow ? "Shadow ff_tex" : " ff_tex");
         fs.push(static_cast<char>('0' + u)), sb_add(fs, ";\n");
     }
     if (af != 0u) sb_add(fs, "uniform float ff_alpha_ref;\n");
@@ -2116,7 +2120,8 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         if (!fk.unit[u].mode) continue;
         const char n = static_cast<char>('0' + u);
         // s, t and r divide by q (GL 2.1 section 3.8.7); cube maps select by direction (s, t, r)
-        sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, " = texture"), sb_add(fs, kDim[fk.unit[u].target]);
+        sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, fk.unit[u].shadow ? " = shadow" : " = texture");
+        sb_add(fs, kDim[fk.unit[u].target]);
         const bool cube = fk.unit[u].target == kTgtCube;
         sb_add(fs, cube ? "(ff_tex" : "Proj(ff_tex"), fs.push(n), sb_add(fs, ", gl_TexCoord["), fs.push(n);
         sb_add(fs, cube ? "].stp);\n" : "]);\n");

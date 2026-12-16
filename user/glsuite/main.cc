@@ -1324,6 +1324,49 @@ extern "C" int main(int argc, char** argv) {
         glBindVertexArray(vao[0]);
         check("vertex_array_deleted", glGetError() == GL_INVALID_OPERATION);
 
+        if (ext && strstr(ext, "GL_ARB_fragment_shader")) {
+            // Alpha test of a user program: alpha is the uniform, one quad per function and reference value
+            const char* fs_s = "uniform float a;\nvoid main() { if (a < 0.0) { gl_FragColor = vec4(1.0); return; }"
+                               " gl_FragColor = vec4(0.0, 1.0, 0.0, a); }\n";
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, fs), glLinkProgram(p), glUseProgram(p);
+            const struct { GLenum func; GLfloat ref, a; bool drawn; } cases[] = {
+                {GL_NEVER, 0.0f, 0.5f, false},   {GL_LESS, 0.6f, 0.5f, true},    {GL_LESS, 0.4f, 0.5f, false},
+                {GL_EQUAL, 0.5f, 0.5f, true},    {GL_LEQUAL, 0.5f, 0.5f, true},  {GL_GREATER, 0.5f, 0.5f, false},
+                {GL_GREATER, 0.25f, 0.5f, true}, {GL_NOTEQUAL, 0.5f, 0.5f, false}, {GL_GEQUAL, 0.75f, 0.5f, false},
+                {GL_GEQUAL, 0.25f, 0.5f, true},  {GL_ALWAYS, 1.0f, 0.5f, true},  {GL_GREATER, 1.0f, 2.0f, false},
+                {GL_LESS, 1.0f, -1.0f, false},
+            };
+            glClear(GL_COLOR_BUFFER_BIT);
+            glEnable(GL_ALPHA_TEST);
+            glVertexPointer(2, GL_FLOAT, 0, quad);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            int n = 0;
+            for (const auto& c : cases) {
+                glAlphaFunc(c.func, c.ref);
+                glUniform1f(glGetUniformLocation(p, "a"), c.a);
+                glPushMatrix();
+                glTranslatef(40.0f * static_cast<float>(n++), 300, 0);
+                glDrawArrays(GL_QUADS, 0, 4);
+                glPopMatrix();
+            }
+            glDisable(GL_ALPHA_TEST);
+            glDisableClientState(GL_VERTEX_ARRAY);
+            glUseProgram(0);
+            ok = glGetError() == GL_NO_ERROR;
+            n = 0;
+            for (const auto& c : cases) {
+                uint8_t q[4] = {};
+                glReadPixels(16 + 40 * n, 316, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, q);
+                const bool good = near_rgb(q, 0, c.drawn ? 255 : 0, 0, 2);
+                if (!good) printf("[glsuite] alpha test case %d: %u,%u,%u\n", n, q[0], q[1], q[2]);
+                ok = ok && good, ++n;
+            }
+            check("alpha_test_program", ok);
+            glDeleteShader(fs), glDeleteProgram(p);
+        }
+
         if (ext && strstr(ext, "GL_ARB_instanced_arrays") && strstr(ext, "GL_ARB_draw_instanced")) {
             // Six instances side by side: the colour array advances every second one, gl_InstanceIDARB places them
             const char* vs_s = "#version 120\n#extension GL_ARB_draw_instanced : enable\n"

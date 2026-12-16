@@ -90,7 +90,9 @@ const char* extension_string() {
     if (s.count) return s.data;
     for (const Ext& e : kExts) {
         if (!has(e.need)) continue;
-        const size_t at = s.count, n = __builtin_strlen(e.name);
+        const size_t at = s.count;
+        size_t n = 0;
+        while (e.name[n]) ++n;
         if (!s.resize(at + n + 1u)) return s.release(), "";
         if (at) s[at - 1u] = ' '; // over the previous terminator
         __builtin_memcpy(s.data + at, e.name, n + 1u);

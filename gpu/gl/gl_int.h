@@ -861,6 +861,7 @@ struct SavedClientAttrib {
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
     uint32_t        client_tex_unit, bound_vbo, bound_ibo, bound_vao;
+    bool            vao_apple;
     uint32_t        bound_pack_buf, bound_unpack_buf; // pixel-store attributes (ARB_pixel_buffer_object)
 };
 constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
@@ -1004,7 +1005,8 @@ void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attrib
 void vao_release();
 const char* extension_string(); // gl_ext.cc
 uint32_t max_cube_size(); // 0 without cube maps
-bool vao_restore(uint32_t id);          // binds an object again, false if it was deleted
+bool vao_is_apple();                    // rules of the bound object: APPLE or ARB
+bool vao_restore(uint32_t id, bool apple); // binds an object again, false if it was deleted
 bool buffer_in_vao(uint32_t id);        // an array object that is not bound uses the buffer
 // Argument checks of the array pointer commands: types are 1 << (type - GL_BYTE), bgra allows GL_BGRA as size
 constexpr uint32_t arr_type(GLenum t) { return 1u << (t - GL_BYTE); }

@@ -44,7 +44,8 @@ void sweep_buffers(GlContext& g) {
         }
 }
 
-bool bind_vao(GlContext& g, uint32_t id) {
+// The first bind of an object selects the ARB or APPLE rules
+bool bind_vao(GlContext& g, uint32_t id, bool arb = true) {
     if (id == g.bound_vao) return true;
     if (!g.vao_default && !(g.vao_default = static_cast<GlArrayState*>(usr::malloc(sizeof(GlArrayState)))))
         return set_err(GL_OUT_OF_MEMORY), false;
@@ -53,28 +54,27 @@ bool bind_vao(GlContext& g, uint32_t id) {
     save(g, from ? from->state : *g.vao_default);
     load(g, to ? to->state : *g.vao_default);
     g.bound_vao = id;
-    if (to) to->created = true;
+    if (to && !to->created) to->created = true, to->arb = arb;
     return true;
 }
 
-GlVao* new_vao(GlContext& g, uint32_t id, bool arb) {
+GlVao* new_vao(GlContext& g, uint32_t id) {
     if (id > g.vaos.count && !g.vaos.resize(id)) return set_err(GL_OUT_OF_MEMORY), nullptr;
     auto* v = static_cast<GlVao*>(usr::malloc(sizeof(GlVao)));
     if (!v) return set_err(GL_OUT_OF_MEMORY), nullptr;
     __builtin_memset(static_cast<void*>(v), 0, sizeof(GlVao));
-    v->arb = arb;
     arrays_init(v->state.arrays, v->state.tex, v->state.attribs);
     return g.vaos[id - 1u] = v;
 }
 
-void gen_vaos(GLsizei n, GLuint* ids, bool arb) {
+void gen_vaos(GLsizei n, GLuint* ids) {
     if (begin_reject()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     GlContext& g = ctx();
     uint32_t id = 1;
     for (GLsizei i = 0; ids && i < n; ++i) {
         while (find_vao(g, id)) ++id;
-        if (!new_vao(g, id, arb)) return;
+        if (!new_vao(g, id)) return;
         ids[i] = id;
     }
 }
@@ -124,10 +124,17 @@ bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint
     return true;
 }
 
-// Client attribute group: the saved object is bound again, with its saved contents, unless it was deleted
-bool vao_restore(uint32_t id) {
+bool vao_is_apple() {
     GlContext& g = ctx();
-    return (!id || find_vao(g, id)) && bind_vao(g, id);
+    const GlVao* v = find_vao(g, g.bound_vao);
+    return v && !v->arb;
+}
+
+// Client attribute group: binds the saved object again; a deleted one comes back only under the APPLE rules
+bool vao_restore(uint32_t id, bool apple) {
+    GlContext& g = ctx();
+    if (id && !find_vao(g, id) && (!apple || !new_vao(g, id))) return false;
+    return bind_vao(g, id, !apple);
 }
 
 } // namespace glint
@@ -136,8 +143,8 @@ using namespace glint;
 
 extern "C" {
 
-void glGenVertexArrays(GLsizei n, GLuint* arrays) { gen_vaos(n, arrays, true); }
-void glGenVertexArraysAPPLE(GLsizei n, GLuint* arrays) { gen_vaos(n, arrays, false); }
+void glGenVertexArrays(GLsizei n, GLuint* arrays) { gen_vaos(n, arrays); }
+void glGenVertexArraysAPPLE(GLsizei n, GLuint* arrays) { gen_vaos(n, arrays); }
 
 void glBindVertexArray(GLuint array) {
     if (begin_reject()) return;
@@ -149,8 +156,8 @@ void glBindVertexArray(GLuint array) {
 void glBindVertexArrayAPPLE(GLuint array) {
     if (begin_reject()) return;
     GlContext& g = ctx();
-    if (array && !find_vao(g, array) && !new_vao(g, array, false)) return;
-    bind_vao(g, array);
+    if (array && !find_vao(g, array) && !new_vao(g, array)) return;
+    bind_vao(g, array, false);
 }
 
 void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
