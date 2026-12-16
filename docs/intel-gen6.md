@@ -96,15 +96,19 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 | Test | Result |
 |---|---|
 | 2dsuite | 2195 passed, nothing on the CPU (`draw_sw=0`) |
-| glsuite, gltest | 94 and 30 passed |
+| glsuite, gltest | 96 and 30 passed |
 | vksuite | 1209 checks, 0 failures, 57 dispatches on the GPU (`cs_sw=0`) |
-| piglit, multisample list (453) | 276 pass, 173 skip (2 and 16 samples), 4 fail: 128 MB textures, the pool has 255 MiB |
+| piglit, multisample list (453) | 276 pass, 173 skip (2 and 16 samples), 4 fail: `large-float-texture`, see below |
 | piglit, every fourth test of the rest (1104) | 1073 pass, 25 skip, 2 warn, 2 fail, 2 timeouts after 30 s; these 4 pass since the viewport and memory fixes, with a limit of 90 s |
 | piglit, subset of draw, texture, gather, stream output and geometry tests (1158) | 1133 pass, 23 skip, 2 warn |
 | piglit, viewport, scissor, clip, line and 3D texture tests (293) | 252 pass, 37 skip, 4 fail |
 
 The last two rows are the current driver; the other piglit rows are older and were not run again. DG1 fails the same 4:
 smooth line coverage (2) and shaders over the instruction limit after inlining (2).
+
+`arb_texture_multisample-large-float-texture` takes the largest texture that can be created, 128 MB here, and adds a target of
+8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. A larger
+pool does not help, as the first texture grows with it; this needs buffers that are bound on demand.
 
 ## Next: Sandy Bridge 3D
 
