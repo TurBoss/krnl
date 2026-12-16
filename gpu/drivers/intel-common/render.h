@@ -173,6 +173,7 @@ struct DrawSetup {
     struct {
         uint64_t begin = 0, end = 0; // GPU addresses of the value before and after the draw, 0: not stored, not counted
     } count[kCountKinds];
+    bool statistics = false;              // StatisticsEnable of the windower: PS invocations show that a long draw goes on
 };
 
 // A dispatch: program, resources and workgroup counts

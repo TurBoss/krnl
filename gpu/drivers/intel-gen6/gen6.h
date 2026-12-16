@@ -7,6 +7,7 @@
 #include "core/util/range_heap.h"
 #include "core/vec.h"
 #include "drivers/fb_drv.h"
+#include "drivers/intel-common/hang.h"
 #include "drivers/intel-common/io.h"
 
 namespace fb::xe::eu {}
@@ -58,6 +59,7 @@ struct Engine {
     bool     stale_tlb = false;
     bool     ok = false;
     bool   (*setup)(Device&) = nullptr; // first commands after a start
+    intel::HangWatch watch;
 };
 
 struct Display {
@@ -160,6 +162,7 @@ void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
 bool engine_wait(Engine& e, uint32_t seqno);
 bool seqno_passed(const Engine& e, uint32_t seqno);
+bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: whether the fence is reached or lost
 bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it
 inline bool request_flush(Engine&) { return true; }
 inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); } // covers everything submitted

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Primitive counts work the same way with the clipper and stream output counters of the command streamer.
-// Only draws with 3DSTATE_WM StatisticsEnable advance the counter, so shadow copies and clears never count.
+// Only draws with 3DSTATE_WM StatisticsEnable advance the counter; while a query is open, draws outside of it go without.
 // The first counted draw of an interval stores the begin value in its own batch and every counted draw stores
 // the end value, which makes begin and end free of GPU work; the last draw's seqno completes the interval.
 
@@ -148,14 +148,17 @@ bool end_hook(FbDev* self, P::Query* q) {
     return true;
 }
 
+// Asks an engine; with wait it blocks, else a locked up one is found by asking again
+bool reached(Engine& e, uint32_t seqno, bool wait) { return wait ? seqno_passed(e, seqno) || engine_wait(e, seqno) : engine_poll(e, seqno); }
+
 bool result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     Device& d = dev(self);
     HwQuery* h = xq(q);
-    if (!seqno_passed(*d.rcs, h->end_seqno) && (!wait || !engine_wait(*d.rcs, h->end_seqno))) return false;
-    if (h->fence && d.bcs && !seqno_passed(*d.bcs, h->blt_seqno) && (!wait || !engine_wait(*d.bcs, h->blt_seqno))) return false;
+    if (!reached(*d.rcs, h->end_seqno, wait)) return false;
+    if (h->fence && d.bcs && !reached(*d.bcs, h->blt_seqno, wait)) return false;
     for (size_t i = 0; i < h->pend.size();) {
         const QuerySlot s = h->pend[i];
-        if (!seqno_passed(*d.rcs, s.seqno) && (!wait || !engine_wait(*d.rcs, s.seqno))) {
+        if (!reached(*d.rcs, s.seqno, wait)) {
             if (wait) return false;
             ++i;
             continue;
