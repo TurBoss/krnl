@@ -1460,6 +1460,11 @@ void Isel::tex(const Inst& in) {
         return;
     }
 
+    // Implicit derivatives in divergent flow: the coordinates are set up with every quad lane running, so lanes
+    // that skip the branch still hold the values computed before it
+    const bool quad = fp_ && !cf_.empty() &&
+                      (in.op == Op::kTex || in.op == Op::kTxp || (in.op == Op::kTxb && src(in, 1, 0).k != kVReg));
+    if (quad) L_.put(g80::flow(kQuadOn, false));
     // Projection divides the coordinates and the reference by s0.w
     if (in.op == Op::kTxp) {
         const uint32_t rq = vnew();
@@ -1616,6 +1621,7 @@ void Isel::tex(const Inst& in) {
     if (kind == kTexAuto || lb.k != kVReg) { // uniform bias / lod
         const uint32_t tv = tuple(a, n, nres);
         texinst(ti, tv);
+        if (quad) L_.put(g80::flow(kQuadPop, false));
         finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
         return;
     }

@@ -524,7 +524,7 @@ struct Ctx {
     Vtx* lerp_vtx(const Vtx* a, const Vtx* b, float t);
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
-    void point(const Vtx* v, bool front, float offset);
+    void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
     float poly_offset(const float* x, const float* y, const float* z, float zmax) const;
 
     void raster(Tri& t);
@@ -1407,7 +1407,7 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
     } else {
         // Vertices starting a boundary edge (GL 2.1 section 3.5.4)
         for (uint32_t i = 0; i < n; ++i)
-            if ((fl[i] & 3) == 3) point(pv[i], front, offset);
+            if ((fl[i] & 3) == 3) point(pv[i], front, offset, flat);
     }
 }
 
@@ -1457,11 +1457,12 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     }
 }
 
-void Ctx::point(const Vtx* v, bool front, float offset) {
+// flat: the provoking vertex's attributes for the points of an unfilled polygon (GL 3.2 section 2.19.7)
+void Ctx::point(const Vtx* v, bool front, float offset, const float* flat) {
     const float s = v->psize, h = s * 0.5f + (point_aa ? 1.0f : 0.0f), x = v->win[0], y = v->win[1];
     const float cxs[4] = {x - h, x + h, x + h, x - h}, cys[4] = {y - h, y - h, y + h, y + h};
     Tri t;
-    t.flat = attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &r_point;
+    t.flat = flat ? flat : attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &r_point;
     t.px = x, t.py = y, t.psize = s, t.aa = point_aa;
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
