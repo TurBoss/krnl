@@ -71,6 +71,7 @@ struct PipeCtx {
     bool mem_dirty = true;  // buffer contents changed since the last draw
     bool busy3d = false;    // 3D work since the last 3D SERIALIZE
     bool busy2d = false;    // SIFC writes since the last 2D SERIALIZE
+    bool cp_written = false; // dispatches since the last draw: its fetches wait for their writes
     uint32_t fetch_mask = 0xffff, inst_mask = 0xffff;
     uint32_t index_bias = 0, instance_base = 0, restart = 0, restart_index = 0;
     uint32_t fb_w = 0, fb_h = 0; // render area the viewport state was emitted for
@@ -1779,10 +1780,15 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (xmask >> i & 1) t.rt[i].rt_fmt = x_fmt(t.rt[i].rt_fmt);
 
     {
-        Pb pb(d, 4 + kOrderWords + target_words(t.n) + kViewportWords + kRasterWords + blend_words(st.ncolor) + kDsWords +
+        Pb pb(d, 8 + kOrderWords + target_words(t.n) + kViewportWords + kRasterWords + blend_words(st.ncolor) + kDsWords +
                      3 * kProgramWords + kLinkageWords + kSoWords + kMsWords);
         if (!pb.ok()) return false;
         order_after_2d(pb, c);
+        if (c.cp_written) { // constant, vertex and texture fetches of storage buffers and images wait for compute
+            pb.mthd(kCp, mSerialize, 0);
+            pb.mthd(k3d, mSerialize, 0);
+            c.cp_written = false, c.mem_dirty = true;
+        }
         if (c.so_written) { // vertex, constant and texture fetches of stream output wait for it
             pb.mthd(k3d, mSerialize, 0);
             c.so_written = false, c.mem_dirty = true;
@@ -3005,6 +3011,7 @@ bool pipe_cp_textures(Device& d, const P::State& st, const Prog& pr, uint32_t* t
 // nv50_compute_invalidate_constbufs, NV50_NEW_3D_FRAGPROG): bind and emit them again.
 void pipe_after_cp(Device& d, Pb& pb) {
     PipeCtx& c = ctx(d);
+    c.cp_written = true;
     c.valid = false, c.last_vp = c.last_fp = c.last_gp = nullptr;
     for (auto& s : c.cb_bound)
         for (bool& b : s) b = false;
