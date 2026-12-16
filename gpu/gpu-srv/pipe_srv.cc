@@ -188,6 +188,7 @@ struct PipeClient {
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
     PipeFmt color_fmt[pipe::kMaxTargets] = {}; // kNone: the image's
     uint32_t zs_h = kPipeNone, zs_level = 0, zs_layer = 0;
+    uint32_t empty_samples = 0; // kPipeSetTargets samples of draws without targets, 0 = unset
     VbBind vb[pipe::kMaxVertexBuffers];
     IbBind ib;
     EdgeBind edge;
@@ -463,10 +464,16 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
             return abi::kErrInval;
         const pipe::Mem m = tb.tex.mem;
         pc.tex_views |= (!ms && vt != v.tex.target) || first || n != depth || st.tex[s][u].samp.unnormalized;
-        if (b.fmt != PipeFmt::kNone && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
+        const bool stencil = b.fmt == PipeFmt::kS8Uint;
+        uint32_t fcaps = 0;
+        if (stencil && (!pipe::fmt_has_stencil(v.tex.fmt) || !pipe_fmt_caps(dev, PipeFmt::kS8Uint, fcaps)))
+            return abi::kErrInval;
+        if (stencil && !(fcaps & abi::kFmtCapTexture)) return abi::kErrNotImpl;
+        if (b.fmt != PipeFmt::kNone && !stencil && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
         tb.tex = v.tex;
         tb.tex.mem = m;
-        if (b.fmt != PipeFmt::kNone) tb.tex.fmt = b.fmt;
+        if (b.fmt != PipeFmt::kNone && !stencil) tb.tex.fmt = b.fmt;
+        tb.tex.stencil = stencil;
         tb.tex.target = vt, tb.tex.first_layer = first, tb.tex.layers = n;
         for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
@@ -500,9 +507,13 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     if (pc.zs_h != kPipeNone && !surface(dev, pid, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs))
         return abi::kErrInval;
     const uint32_t samples = pipe::target_samples(st);
-    for (uint32_t i = 0; i < st.ncolor; ++i)
+    bool bound = st.zs.valid();
+    for (uint32_t i = 0; i < st.ncolor; ++i) {
         if (st.color[i].valid() && st.color[i].samples != samples) return abi::kErrInval;
+        bound |= st.color[i].valid();
+    }
     if (st.zs.valid() && st.zs.samples != samples) return abi::kErrInval;
+    if (bound && pc.empty_samples && pc.empty_samples != samples) return abi::kErrInval;
     if (!draw) return 0;
 
     ShaderObj* vs = pc.vs_id ? find_shader(pc, pc.vs_id) : nullptr;
@@ -1284,6 +1295,14 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
             pc.color_h[i] = arg(5 + 3 * i), pc.color_level[i] = arg(6 + 3 * i), pc.color_layer[i] = arg(7 + 3 * i);
         const bool views = need(5 + 4 * n);
         for (uint32_t i = 0; i < n; ++i) pc.color_fmt[i] = views ? static_cast<PipeFmt>(arg(5 + 3 * n + i)) : PipeFmt::kNone;
+        const uint32_t es = need(6 + 4 * n) ? arg(5 + 4 * n) : 0;
+        if (es) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if ((es & (es - 1)) || es > 16 || (es > 1 && !(caps.sample_counts & es))) return abi::kErrInval;
+            if (es > 1 && !(caps.features2 & abi::kPipeFeat2EmptySamples)) return abi::kErrNotImpl;
+        }
+        pc.empty_samples = es, st.empty_samples = es ? es : 1;
         st.dirty |= pipe::kDirtyTargets;
         return resolve(dev, pc, pid, false);
     }

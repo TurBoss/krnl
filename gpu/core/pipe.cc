@@ -35,6 +35,7 @@ constexpr FmtInfo kFmt[] = {
     {8, 1, kUnorm, true, false},  {8, 1, kSnorm, true, false},                                 // BC4
     {16, 2, kUnorm, true, false}, {16, 2, kSnorm, true, false},                                // BC5
     {2, 1, kUnorm, false, false}, {2, 1, kSnorm, false, false},                                // R16 unorm/snorm
+    {1, 1, kUint, false, false},                                                               // S8 (stencil views)
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -49,7 +50,7 @@ const FmtInfo& fmt_info(PipeFmt f) { return kFmt[f < PipeFmt::kCount ? static_ca
 
 bool fmt_is_texture(PipeFmt f) {
     if (f > PipeFmt::kNone && f <= PipeFmt::kBc3Unorm) return true;
-    if (f >= PipeFmt::kCount) return false;
+    if (f >= PipeFmt::kCount || f == PipeFmt::kS8Uint) return false; // kS8Uint only views a depth/stencil texture
     if (packed32(f)) return true;
     // vertex-only: three whole components and scaled formats
     const FmtInfo& i = fmt_info(f);
@@ -67,7 +68,7 @@ bool fmt_has_stencil(PipeFmt f) { return f == PipeFmt::kZ24UnormS8Uint || f == P
 bool fmt_is_integer(PipeFmt f) { return fmt_info(f).kind == kUint || fmt_info(f).kind == kSint; }
 
 bool fmt_is_vertex(PipeFmt f) {
-    if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return false;
+    if (f == PipeFmt::kNone || f >= PipeFmt::kCount || f == PipeFmt::kS8Uint) return false;
     const FmtInfo& i = fmt_info(f);
     return !i.compressed && i.kind != kDepth && f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB4G4R4A4Unorm &&
            f != PipeFmt::kB5G5R5A1Unorm && !packed32(f);

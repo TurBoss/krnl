@@ -88,6 +88,7 @@ struct Texture {
     uint32_t serial = 0; // changes when the texture object is re-created
     bool driver_layout = false; // placed by the driver (FbDev::pipe_tex_size), not in the linear layout
     bool driver_zs = false;     // single-level depth in the driver's depth/stencil layout (FbDev::pipe_zs_size)
+    bool stencil = false;       // kS8Uint view: the stencil of fmt (a packed depth/stencil format) as uint in R
     uint32_t pitch = 0;  // row pitch of a single-level linear k2D texture, 0 = tight (FbDev::pipe_tex_linear)
     // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
     // (0 = all), never for 3D.
@@ -345,6 +346,7 @@ struct State {
     Surface color[kMaxTargets];
     uint32_t ncolor = 0;
     Surface zs;
+    uint32_t empty_samples = 1; // samples of draws without any valid target
     Viewport vp;
     bool scissor_en = false;
     Rect scissor;
@@ -392,7 +394,7 @@ struct Dispatch {
 inline uint32_t target_samples(const State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (st.color[i].valid()) return st.color[i].samples;
-    return st.zs.samples;
+    return st.zs.valid() ? st.zs.samples : st.empty_samples;
 }
 
 struct Draw {
