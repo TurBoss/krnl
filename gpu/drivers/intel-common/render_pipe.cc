@@ -523,6 +523,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
         s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
+    } else if (!sized) { // no target: the viewport and the scissor alone limit the draw
+        s.fb_width = s.fb_height = hw_caps(d).max_dim, s.layers = hw_caps(d).max_layers;
     }
     s.ds = st.ds, s.rs = st.rs, s.views = st.views;
     for (uint32_t i = 0; i < s.views; ++i) s.view[i] = P::view(st, i);
@@ -603,6 +605,7 @@ void keep_zs(const OpenDraws& o, DrawSetup& s, bool combined) {
 }
 
 bool same_targets(const OpenDraws& o, const DrawSetup& s) {
+    if (o.fb_width != s.fb_width || o.fb_height != s.fb_height) return false; // the drawing rectangle of the batch
     if (o.nrt != s.nrt || o.samples != s.samples || o.has_depth != s.has_depth || o.has_stencil != s.has_stencil) return false;
     for (uint32_t i = 0; i < s.nrt; ++i)
         if (!same_surf(o.rt[i], s.rt[i])) return false;
@@ -700,6 +703,7 @@ bool append_draw(Device& d, const DrawSetup& s) {
         return false;
     }
     o.open = true;
+    o.fb_width = s.fb_width, o.fb_height = s.fb_height;
     o.nrt = s.nrt, o.samples = s.samples, o.depth = s.depth, o.stencil = s.stencil, o.has_depth = s.has_depth, o.has_stencil = s.has_stencil;
     for (uint32_t i = 0; i < s.nrt; ++i) o.rt[i] = s.rt[i];
     for (uint32_t i = 0; i < s.so.nbuf; ++i)

@@ -263,7 +263,7 @@ struct OpenDraws {
     };
     Batch writes, draws;
     bool open = false;
-    uint32_t nrt = 0, samples = 1;
+    uint32_t nrt = 0, samples = 1, fb_width = 0, fb_height = 0;
     UrbRows urb;
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;
