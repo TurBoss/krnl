@@ -785,6 +785,7 @@ extern "C" [[noreturn]] void hal_main() {
         .modules          = g_boot_modules,
         .module_count     = mod_count,
         .cpu_count        = 1,
+        .idle_ticks = true,
         .console_kind     = abi::kConsole16550Stride256,
         .console_io_port  = 0,
         .console_irq      = kConsoleIrq,

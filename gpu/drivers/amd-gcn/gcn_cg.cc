@@ -93,7 +93,7 @@ enum class VOp : uint8_t {
     kMov, kCvtF32I32, kCvtF32U32, kCvtU32F32, kCvtI32F32, kFract, kTrunc, kCeil, kRndne, kFloor, kExp, kLog, kRcp,
     kRsq, kSqrt, kSin, kCos, kNot,
     kCndmask, kAddF, kSubF, kSubrevF, kMulF, kMinF, kMaxF, kMinI, kMaxI, kMinU, kMaxU, kLshrrev, kAshrrev, kLshlrev,
-    kAnd, kOr, kXor, kMadmk, kMadak, kAddI, kSubI, kSubrevI, kPkrtz,
+    kAnd, kOr, kXor, kMadmk, kMadak, kAddI, kSubI, kSubrevI, kPkrtz, kPknormI16, kPknormU16, kPkU16U32, kPkI16I32,
     kCmpLtF, kCmpEqF, kCmpLeF, kCmpGtF, kCmpNeqF, kCmpGeF,
     kCmpLtI, kCmpEqI, kCmpLeI, kCmpGtI, kCmpNeI, kCmpGeI,
     kCmpLtU, kCmpEqU, kCmpLeU, kCmpGtU, kCmpNeU, kCmpGeU,
@@ -110,6 +110,7 @@ constexpr VDesc kVOps[] = {
     {0x18, 0x11, kV2, 0}, {0x1A, 0x12, kV2, 0}, {0x1B, 0x13, kV2, kComm}, {0x1C, 0x14, kV2, kComm},
     {0x1D, 0x15, kV2, kComm}, {0x20, 0x17, kV2, kLitK}, {0x21, 0x18, kV2, kLitK}, {0x25, 0x19, kV2, kComm | kCarry},
     {0x26, 0x1A, kV2, kCarry}, {0x27, 0x1B, kV2, kCarry}, {0x2F, 0x296, kV2, kViV3},
+    {0x2D, 0x294, kV2, kViV3}, {0x2E, 0x295, kV2, kViV3}, {0x30, 0x297, kV2, kViV3}, {0x31, 0x298, kV2, kViV3},
     {0x01, 0x41, kVC, 0}, {0x02, 0x42, kVC, kComm}, {0x03, 0x43, kVC, 0}, {0x04, 0x44, kVC, 0},
     {0x0D, 0x4D, kVC, kComm}, {0x06, 0x46, kVC, 0},
     {0x81, 0xC1, kVC, 0}, {0x82, 0xC2, kVC, kComm}, {0x83, 0xC3, kVC, 0}, {0x84, 0xC4, kVC, 0},
@@ -2887,6 +2888,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     out_meta.stage = ir.stage;
     out_meta.color0_all = (ir.stage == S::Stage::kFragment && ir.color0_all);
     out_meta.exp_f32 = opts.exp_f32;
+    out_meta.rt_count = opts.rt_count;
+    out_meta.col_fmt = opts.col_fmt;
 
     Cg g(gen, ir, out_meta, opts);
     const uint32_t n_in = static_cast<uint32_t>(ir.inputs.size()), n_out = static_cast<uint32_t>(ir.outputs.size());
@@ -3073,34 +3076,57 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 out_meta.writes_depth = true;
             }
         }
-        auto emit_mrt = [&](uint8_t target, uint32_t o, bool done) {
+        // MRT exports in the SPI_SHADER_COL_FORMAT of their target (ZERO: none)
+        struct Mrt {
+            uint8_t target;
+            uint32_t o, fmt;
+        };
+        Vec<Mrt> exps;
+        auto add = [&](uint8_t target, uint32_t o) {
+            const uint32_t f = opts.col_fmt == kGcnColFmtAuto ? (opts.exp_f32 ? kGcnSpi32Abgr : kGcnSpiFp16Abgr)
+                                                              : (opts.col_fmt >> (target * 4u)) & 0xFu;
+            if (f != kGcnSpiZero && !exps.push({target, o, f})) g.ok = false;
+        };
+        if (!mrt.empty() && out_meta.color0_all && opts.rt_count > 1u) {
+            for (uint8_t rt = 0; rt < opts.rt_count; ++rt) add(rt, mrt[0]);
+        } else {
+            for (uint32_t k = 0; k < mrt.size(); ++k) add(ir.outputs[mrt[k]].index, mrt[k]);
+        }
+        auto emit_mrt = [&](const Mrt& e, bool done) {
             Opd v[4];
-            for (uint8_t c = 0; c < 4; ++c) v[c] = R(g.io_reg(g.out_vr, o, c));
-            if (opts.exp_f32) {
-                g.exp(target, v, 0xF, static_cast<uint16_t>(kFVm | (done ? kFDone : 0)));
+            for (uint8_t c = 0; c < 4; ++c) v[c] = R(g.io_reg(g.out_vr, e.o, c));
+            const uint16_t fl = static_cast<uint16_t>(kFVm | (done ? kFDone : 0));
+            uint8_t en = 0xF;
+            VOp pk = VOp::kPkrtz;
+            switch (e.fmt) {
+                case kGcnSpi32R: en = 0x1; break;
+                case kGcnSpi32Gr: en = 0x3; break;
+                case kGcnSpi32Ar: en = 0x9; break;
+                case kGcnSpi32Abgr: break;
+                case kGcnSpiUnorm16Abgr: pk = VOp::kPknormU16; break;
+                case kGcnSpiSnorm16Abgr: pk = VOp::kPknormI16; break;
+                case kGcnSpiUint16Abgr: pk = VOp::kPkU16U32; break;
+                case kGcnSpiSint16Abgr: pk = VOp::kPkI16I32; break;
+                default: break; // FP16_ABGR
+            }
+            if (e.fmt <= kGcnSpi32Ar || e.fmt == kGcnSpi32Abgr) {
+                g.exp(e.target, v, en, fl);
                 return;
             }
             const Opd lo = g.tv(), hi = g.tv();
-            g.valu(VOp::kPkrtz, lo, v[0], v[1]);
-            g.valu(VOp::kPkrtz, hi, v[2], v[3]);
+            g.valu(pk, lo, v[0], v[1]);
+            g.valu(pk, hi, v[2], v[3]);
             const Opd pv[4] = {lo, hi, {}, {}};
-            g.exp(target, pv, 0xF, static_cast<uint16_t>(kFVm | kFCompr | (done ? kFDone : 0)));
+            g.exp(e.target, pv, 0xF, static_cast<uint16_t>(fl | kFCompr));
         };
         if (depth_idx >= 0) {
             const Opd v[4] = {R(g.io_reg(g.out_vr, static_cast<uint32_t>(depth_idx), 0)), {}, {}, {}};
-            g.exp(8u, v, 0x1, static_cast<uint16_t>(kFVm | (mrt.empty() ? kFDone : 0))); // MRTZ
+            g.exp(8u, v, 0x1, static_cast<uint16_t>(kFVm | (exps.empty() ? kFDone : 0))); // MRTZ
+        } else if (exps.empty()) {
+            const Opd v[4] = {};
+            g.exp(9u, v, 0x0, kFVm | kFDone); // NULL target
         }
-        if (mrt.empty()) {
-            if (depth_idx < 0) {
-                const Opd v[4] = {};
-                g.exp(9u, v, 0x0, kFVm | kFDone); // NULL target
-            }
-        } else if (out_meta.color0_all && opts.rt_count > 1u) {
-            for (uint8_t rt = 0; rt < opts.rt_count; ++rt) emit_mrt(rt, mrt[0], rt + 1u == opts.rt_count);
-        } else {
-            for (uint32_t k = 0; k < mrt.size(); ++k)
-                emit_mrt(ir.outputs[mrt[k]].index, mrt[k], k + 1u == mrt.size());
-        }
+        for (uint32_t k = 0; k < exps.size(); ++k) emit_mrt(exps[k], k + 1u == exps.size());
     }
     g.sopp(kPEnd);
     if (!g.ok) return false;

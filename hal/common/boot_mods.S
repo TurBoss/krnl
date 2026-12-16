@@ -342,4 +342,25 @@ g_mod_intel_temp_drv_end:
 g_mod_amd_temp_drv_start:
     .incbin "amd-temp-drv.elf"
 g_mod_amd_temp_drv_end:
+
+.balign 16
+.global g_mod_acpi_srv_start
+.global g_mod_acpi_srv_end
+g_mod_acpi_srv_start:
+    .incbin "acpi-srv.elf"
+g_mod_acpi_srv_end:
+
+.balign 16
+.global g_mod_acpi_button_drv_start
+.global g_mod_acpi_button_drv_end
+g_mod_acpi_button_drv_start:
+    .incbin "acpi-button-drv.elf"
+g_mod_acpi_button_drv_end:
+
+.balign 16
+.global g_mod_cpu_power_drv_start
+.global g_mod_cpu_power_drv_end
+g_mod_cpu_power_drv_start:
+    .incbin "cpu-power-drv.elf"
+g_mod_cpu_power_drv_end:
 #endif

@@ -499,6 +499,9 @@ struct PipeCaps {
     uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
     uint32_t reserved[1];
     uint32_t max_xfb_components; // kPipeSetStreamOut components per buffer; 0 = not reported
+    // Sample locations of 2, 4, 8 and 16 samples, x | y << 4 in 1/16 pixel from the top-left corner of a
+    // pixel in memory; a count with all zero entries has the standard locations (gpu::pipe::sample_positions)
+    uint8_t sample_pos[4][16];
     // What PipeLevel::kFixed hardware does, one bit per enumerator; all 0 on the other levels
     uint32_t env_ops;              // PipeEnvOp
     uint32_t blend_src, blend_dst; // PipeBlendFactor
@@ -507,7 +510,7 @@ struct PipeCaps {
     uint32_t tex_wraps;            // PipeWrap
     uint32_t fixed_flags;          // kPipeFixed*
 };
-static_assert(sizeof(PipeCaps) == 188);
+static_assert(sizeof(PipeCaps) == 252);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 

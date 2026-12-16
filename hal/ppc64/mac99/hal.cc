@@ -7,6 +7,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
+#include "../../common/soft_page_table.h"
 
 extern "C" {
 extern char _trap_stack_top[];
@@ -23,7 +24,10 @@ void hal_vec_sc();
 
 namespace {
 
+using hal::ieee1275::kEsccCtrl;
 using hal::ieee1275::kEsccPage;
+using hal::ieee1275::mmio_r8;
+constexpr hal::IrqId kConsoleIrq = 1;
 using hal::ieee1275::console_putc;
 using hal::ieee1275::console_write;
 using hal::ieee1275::pci_read32;
@@ -44,11 +48,13 @@ constexpr uint64_t kUserVsidBase = 0x1000ULL, kVsidLimit = 1ULL << 37;
 constexpr uint64_t kVsidIds = (kVsidLimit - kUserVsidBase) / kUserSlbSegs - 1u;
 constexpr uint32_t kMaxAspaces = kVsidIds < 0xFFFFFFFFULL ? static_cast<uint32_t>(kVsidIds) : 0xFFFFFFFFu;
 
-// 256 KiB Book-S 64-bit Hashed Page Table (2048 PTEGs x 8 PTEs x 16 bytes) is the sole page map.
+// Hashed page table, 2048 groups of 8 entries: a cache of the page tables of the address spaces, refilled on a miss.
 alignas(262144) uint64_t g_htab[32768];
 
-// The VSIDs are derived from the ID; nothing else is kept per address space.
-struct AspaceRec {};
+struct AspaceRec {
+    hal::SoftPageTable pt;
+};
+static_assert(kUserVirtSize / 4096 <= hal::SoftPageTable::kMaxPages);
 hal::AspaceRegistry<AspaceRec> g_aspaces;
 
 hal::MemRegion  g_mem_regions[1];
@@ -120,31 +126,16 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
 bool irq_enable(hal::IrqId) { return true; }
 uint64_t rtc_read_epoch() { return 0; }
 
-hal::AspaceId aspace_create() { return g_aspaces.alloc(); }
+hal::AspaceId aspace_create() {
+    const hal::AspaceId id = g_aspaces.alloc();
+    if (id == hal::kInvalidAspace || g_aspaces.get(id)->pt.init(g_callbacks, phys_ptr)) return id;
+    g_aspaces.release(id);
+    return hal::kInvalidAspace;
+}
 
 inline uint64_t make_vsid(hal::AspaceId id, uint64_t va) {
     const uint64_t seg = (va - kUserVirtBase) >> 28; // 0..3 (256 MiB segments)
     return kUserVsidBase + static_cast<uint64_t>(id) * kUserSlbSegs + (seg & 3ULL);
-}
-
-void aspace_destroy(hal::AspaceId id) {
-    if (!g_aspaces.get(id)) return;
-    const uint64_t vsid_base = make_vsid(id, kUserVirtBase);
-    asm volatile("ptesync" ::: "memory");
-    for (size_t i = 0; i < 32768; i += 2) {
-        if ((g_htab[i] & 1ULL) == 0) continue;
-        const uint64_t vsid = g_htab[i] >> 12;
-        if (vsid < vsid_base || vsid >= vsid_base + kUserSlbSegs) continue;
-        // Page index: low 11 bits from the PTEG hash, high 5 bits from the AVPN.
-        const uint64_t pteg = (i / 16u) ^ (((g_htab[i] & 2ULL) != 0) ? 0x7FFULL : 0ULL);
-        const uint64_t pidx = ((pteg ^ vsid) & 0x7FFULL) | (((g_htab[i] >> 7) & 0x1FULL) << 11);
-        const uint64_t va = kUserVirtBase + ((vsid - vsid_base) << 28) + (pidx << 12);
-        g_htab[i] = 0; // word 1 stays: once V drops, a concurrent insert may take the slot
-        asm volatile("ptesync; tlbie %0" : : "r"(va) : "memory");
-    }
-    // The ID, and with it the VSIDs, becomes reusable only after the TLB is clean.
-    asm volatile("eieio; tlbsync; ptesync; slbia; isync" ::: "memory");
-    g_aspaces.release(id);
 }
 
 void load_user_slb(hal::AspaceId id) {
@@ -160,76 +151,95 @@ void load_user_slb(hal::AspaceId id) {
     asm volatile("isync" ::: "memory");
 }
 
-bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (!g_aspaces.get(aspace)) return false;
-    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t vsid = make_vsid(aspace, va);
-    const uint64_t vpn  = (vsid << 16) | ((va >> 12) & 0xFFFFULL);
-    const uint64_t avpn = (vpn >> 11) << 7;
-    const uint64_t hash = (vsid & 0x7FFFFFFFFFULL) ^ ((va >> 12) & 0xFFFFULL);
-    const size_t base = static_cast<size_t>(hash & 0x7FFu) * 16u;
-    for (size_t i = 0; i < 8; ++i) {
-        if ((g_htab[base + i * 2] & 1ULL) != 0 && (g_htab[base + i * 2] & ~0x7FULL) == avpn) {
-            const uint64_t pte1 = g_htab[base + i * 2 + 1];
-            if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte1 & ~0xFFFULL);
-            if (out_flags) {
-                uint32_t f = hal::kMapRead | hal::kMapExec;
-                if ((pte1 & 0x3ULL) == 0x2ULL) f |= hal::kMapWrite;
-                *out_flags = f;
-            }
-            return true;
-        }
+void aspace_destroy(hal::AspaceId id) {
+    AspaceRec* r = g_aspaces.get(id);
+    if (!r) return;
+    const uint64_t vsid_base = make_vsid(id, kUserVirtBase);
+    asm volatile("ptesync" ::: "memory");
+    for (size_t i = 0; i < 32768; i += 2) {
+        if ((g_htab[i] & 1ULL) == 0) continue;
+        const uint64_t vsid = g_htab[i] >> 12;
+        if (vsid < vsid_base || vsid >= vsid_base + kUserSlbSegs) continue;
+        // Page index: low 11 bits from the PTEG hash, high 5 bits from the AVPN.
+        const uint64_t pteg = (i / 16u) ^ (((g_htab[i] & 2ULL) != 0) ? 0x7FFULL : 0ULL);
+        const uint64_t pidx = ((pteg ^ vsid) & 0x7FFULL) | (((g_htab[i] >> 7) & 0x1FULL) << 11);
+        const uint64_t va = kUserVirtBase + ((vsid - vsid_base) << 28) + (pidx << 12);
+        g_htab[i] = 0; // word 1 stays: once V drops, a concurrent insert may take the slot
+        asm volatile("ptesync; tlbie %0" : : "r"(va) : "memory");
     }
-    return false;
+    // The ID, and with it the VSIDs, becomes reusable only after the TLB is clean.
+    asm volatile("eieio; tlbsync; ptesync" ::: "memory");
+    r->pt.release(g_callbacks, phys_ptr);
+    g_aspaces.release(id);
+    load_user_slb(g_current_aspace); // drops the segments of id, the running task keeps its own
+}
+
+size_t page_index(hal::VirtAddr va) { return static_cast<size_t>(va - kUserVirtBase) >> 12; }
+
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    const AspaceRec* r = g_aspaces.get(aspace);
+    if (!r || (va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t e = r->pt.get(page_index(va), phys_ptr);
+    if (!e) return false;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(e & ~0xFFFULL);
+    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | (static_cast<uint32_t>(e) & hal::kMapWrite);
+    return true;
+}
+
+void tlb_invalidate(uint64_t va) {
+    asm volatile("ptesync; tlbie %0; eieio; tlbsync; ptesync" : : "r"(va) : "memory");
+}
+
+// Puts page table entry e of va into the hashed table, or takes va out of it if e is 0.
+void htab_set(hal::AspaceId aspace, uint64_t va, uint64_t e) {
+    const uint64_t vsid = make_vsid(aspace, va), page = (va >> 12) & 0xFFFFULL;
+    const uint64_t avpn = (((vsid << 16) | page) >> 11) << 7;
+    uint64_t* const group = &g_htab[static_cast<size_t>((vsid ^ page) & 0x7FFu) * 16u];
+    uint64_t* at = nullptr;
+    for (size_t i = 0; i < 8; ++i) {
+        uint64_t* const p = &group[i * 2];
+        if ((*p & 1ULL) != 0 && (*p & ~0x7FULL) == avpn) {
+            *p = 0;
+            tlb_invalidate(va);
+        }
+        if ((*p & 1ULL) == 0 && !at) at = p;
+    }
+    if (!e) return;
+    if (!at) {
+        static uint32_t next = 0;
+        at = &group[(next++ & 7u) * 2];
+        // Segment and page of the old entry: the group gives the low 11 bits of the page, the tag the others.
+        const uint64_t old_vsid = *at >> 12;
+        const uint64_t old_page = ((vsid ^ page ^ old_vsid) & 0x7FFULL) | (((*at >> 7) & 0x1FULL) << 11);
+        *at = 0;
+        tlb_invalidate(kUserVirtBase + (((old_vsid - kUserVsidBase) % kUserSlbSegs) << 28) + (old_page << 12));
+    }
+    const uint32_t flags = static_cast<uint32_t>(e) & 0xFFFu;
+    // MMIO: I|G; write-combining: I only (unguarded, stores may be gathered); memory: M.
+    const uint64_t wimg = (flags & hal::kMapDevice) ? ((flags & hal::kMapWriteCombine) ? 0x20ULL : 0x28ULL) : 0x10ULL;
+    const uint64_t pp = (flags & hal::kMapWrite) ? 2ULL : 3ULL;
+    at[1] = (e & ~0xFFFULL) | (1ULL << 8) | (1ULL << 7) | wimg | pp; // R and C are set already
+    asm volatile("eieio" ::: "memory");
+    at[0] = avpn | 1ULL; // V=1, H=0, L=0 (4 KiB)
+    asm volatile("ptesync" ::: "memory");
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (!g_aspaces.get(aspace)) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t vsid = make_vsid(aspace, va);
-    const uint64_t vpn  = (vsid << 16) | ((va >> 12) & 0xFFFFULL);
-    const uint64_t avpn = (vpn >> 11) << 7; // bits 0..56 of PTE word 0
-    const uint64_t hash = (vsid & 0x7FFFFFFFFFULL) ^ ((va >> 12) & 0xFFFFULL);
-    const size_t pteg_idx = static_cast<size_t>(hash & 0x7FFu); // 2048 PTEGs in 256 KiB HTAB
-    const size_t base = pteg_idx * 16u;
-
-    if (flags == 0) {
-        for (size_t i = 0; i < 8; ++i) {
-            if ((g_htab[base + i * 2] & ~0x7FULL) == avpn && (g_htab[base + i * 2] & 1ULL) != 0) {
-                g_htab[base + i * 2] = 0;
-                g_htab[base + i * 2 + 1] = 0;
-            }
-        }
-        asm volatile("ptesync; tlbie %0; eieio; tlbsync; ptesync" : : "r"(va) : "memory");
-        return true;
-    }
-
-    // MMIO: I|G; write-combining: I only (unguarded, stores may be gathered); memory: M.
-    const uint64_t wimg = ((flags & hal::kMapDevice) != 0)
-        ? (((flags & hal::kMapWriteCombine) != 0) ? 0x20ULL : 0x28ULL) : 0x10ULL;
-    const uint64_t pp   = ((flags & hal::kMapWrite) != 0) ? 0x2ULL : 0x3ULL;   // RW or RO
-    const uint64_t pte0 = avpn | 1ULL; // V=1, H=0, L=0 (4 KiB)
-    const uint64_t pte1 = (pa & ~0xFFFULL) | (1ULL << 8) | (1ULL << 7) | wimg | pp; // R=1, C=1
-
-    size_t slot = 8;
-    for (size_t i = 0; i < 8; ++i) {
-        if ((g_htab[base + i * 2] & 1ULL) != 0 && (g_htab[base + i * 2] & ~0x7FULL) == avpn) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == 8) {
-        for (size_t i = 0; i < 8; ++i) {
-            if ((g_htab[base + i * 2] & 1ULL) == 0) { slot = i; break; }
-        }
-    }
-    if (slot == 8) slot = (va >> 12) & 7u;
-
-    g_htab[base + slot * 2 + 1] = pte1;
-    asm volatile("eieio" ::: "memory");
-    g_htab[base + slot * 2] = pte0;
-    asm volatile("ptesync; tlbie %0; eieio; tlbsync; ptesync" : : "r"(va) : "memory");
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t e = flags ? (static_cast<uint64_t>(pa) & ~0xFFFULL) | flags : 0;
+    if (!r->pt.set(page_index(va), e, g_callbacks, phys_ptr)) return false;
+    htab_set(aspace, va & ~0xFFFULL, e);
     return true;
+}
+
+// A miss of the hashed table (status: DSISR or SRR1) for a page that is mapped.
+bool htab_refill(uint64_t va, uint64_t status) {
+    const AspaceRec* r = g_aspaces.get(g_current_aspace);
+    if (!r || (status & 0x40000000ULL) == 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t e = r->pt.get(page_index(va), phys_ptr);
+    if (e) htab_set(g_current_aspace, va & ~0xFFFULL, e);
+    return e != 0;
 }
 
 void aspace_switch(hal::AspaceId aspace) {
@@ -384,6 +394,17 @@ void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) {} }
 [[noreturn]] void cpu_idle() { halt(); }
 
+constexpr uint64_t kMsrPow = 1u << 18, kMsrEe = 1u << 15;
+
+void wait_for_interrupt() {
+    // The interrupt handler puts its frame below r1, past the red zone.
+    uint64_t msr;
+    asm volatile("mfmsr %0" : "=r"(msr));
+    // It may also wake up without one, so interrupts are masked again here.
+    asm volatile("addi 1, 1, -512; sync; mtmsrd %0; isync; mtmsrd %1; isync; addi 1, 1, 512"
+                 : : "r"(msr | kMsrPow | kMsrEe), "r"(msr & ~(kMsrPow | kMsrEe)) : "memory");
+}
+
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame64* frame) {
@@ -392,7 +413,10 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
     TrapFrame64* caller = from_user ? g_current_task : nullptr;
 
     if (frame->vector == 0x900) { // Decrementer timer interrupt
-        if (from_user && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (!from_user) frame->srr1 &= ~(kMsrPow | kMsrEe); // ends the wait
+        // The ESCC has no routed interrupt here. Sample RR0 without consuming data.
+        if (g_callbacks && g_callbacks->on_irq && (mmio_r8(kEsccCtrl) & 1u)) g_callbacks->on_irq(kConsoleIrq);
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && g_current_task) *frame = *g_current_task;
         return;
     }
@@ -411,8 +435,10 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 
     if (!from_user) halt();
 
-    uint64_t dar = 0;
-    asm volatile("mfdar %0" : "=r"(dar));
+    uint64_t dar = 0, status = 0;
+    asm volatile("mfdar %0; mfdsisr %1" : "=r"(dar), "=r"(status));
+    if (frame->vector == 0x400) dar = frame->srr0, status = frame->srr1;
+    if ((frame->vector == 0x300 || frame->vector == 0x400) && htab_refill(dar, status)) return;
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->vector, frame->srr0, dar);
         if (g_current_task) {
@@ -437,6 +463,12 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
     install_vector(0x800, hal_vec_prog);
     install_vector(0x900, hal_vec_dec);
     install_vector(0xC00, hal_vec_sc);
+
+    // Nap, not doze, when MSR.POW is set: the 970 keeps the decrementer running.
+    uint64_t hid0;
+    asm volatile("mfspr %0, 1008" : "=r"(hid0));
+    hid0 = (hid0 & ~(5ULL << 54)) | (1ULL << 54);
+    asm volatile("sync; mtspr 1008, %0; mfspr %0, 1008; mfspr %0, 1008; mfspr %0, 1008; isync" : "+r"(hid0) : : "memory");
 
     init_ppc64_mmu();
 
@@ -486,6 +518,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .shutdown = shutdown,
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     hal::PhysAddr blk_mmio_phys = 0, net_mmio_phys = 0;
@@ -505,9 +538,10 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = 1,
+        .idle_ticks = true,
         .console_kind = 4, // kConsoleEsccMmio
         .console_io_port = 0,
-        .console_irq = 1,
+        .console_irq = kConsoleIrq,
         .reserved_pad = 0,
         .console_phys = kEsccPage,
         .blk_mmio_phys = blk_mmio_phys,

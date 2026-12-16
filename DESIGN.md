@@ -1048,8 +1048,8 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   layer that never blocks on one peer. `docs/networking.md` describes it and replaces the older sections
   on a single NIC.
 - **Shared interrupt lines**: a device that shares its line may open it again up to 32 times per tick once
-  it was serviced. Otherwise the timer tick opens it after a grace period, so a busy neighbour cannot keep
-  a line masked.
+  it was serviced, though not before every driver the interrupt woke has taken notice. Otherwise the timer
+  tick opens it after a grace period, so a busy neighbour cannot keep a line masked.
 
 ## 35. CPU Count, x2APIC & SMT Placement
 
@@ -1065,7 +1065,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - **riscv64 load address**: the kernel is linked at 0x80400000. OpenSBI 1.7 at 0x80000000 takes 2480 KiB with 128 harts and overwrote a kernel at 0x80200000.
 - **CPU sets** (`kern/idset.h`): word arrays sized at boot for the online and idle CPUs and each task slot's affinity. `kSetAffinity` keeps its 32-bit form; with a buffer it takes the whole mask, and the query returns `kErrTooBig` in the short form when CPUs above 30 are in the set.
 - **TLB shootdown**: request and acknowledge counters per CPU. Only CPUs running the changed address space are interrupted. Others find out when they load it: `hal::TlbGenerations` compares the address space's generation with the one this CPU last flushed, per PCID or ASID. The sender never continues without every answer; it repeats the IPI and logs a CPU that stays silent.
-- **Idle CPUs** look for work without the kernel lock after each wakeup. Before, every timer tick made all idle CPUs take it, which stalled 64 CPUs.
+- **Idle CPUs** look for work without the kernel lock after each wakeup. Taking it at every wakeup stalled 64 CPUs. They have no timer tick since section 39.
 - **SMT**: `link_smt_siblings()` links the online threads of a core into a ring. A woken task goes to its last CPU if that whole core is idle, then to an idle core (same package first), then to its last CPU, then to any idle thread. When its slice expires on a core shared with a busy sibling, a task moves to an idle core. `smttest` checks this through `/proc/top`.
 - **Driver start**: devmgr spawns drivers with `kSpawnStopped`, binds the PCI function and continues them with `kSigCont`. Before, a driver on another CPU could look up its device ahead of the bind and exit.
 
@@ -1078,7 +1078,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - **Full service queues** make the client wait for room, at most 5 s, and wake as many clients as fit. Servers sending to a full queue still get `kErrAgain`, because two servers waiting for each other would never continue. Close notifications that find no room are kept and delivered later.
 - **Open files** in the file servers (`user/common/open_files.h`) grow on demand. Each server had 16 for the whole system (NFS 32), and further opens failed with `ENOENT`. Descriptors and pipes followed in section 37.
 - **Close** searches for other descriptors of the same open file only if the descriptor was copied by `dup`, `fork` or spawn.
-- **Tick without drift**: each tick is due one interval after the previous one was due, not after it was handled, and missed ticks are counted. The uptime ran 0.2% slow on a Ryzen before. In QEMU it now follows the clock to within one tick over 100 s, with HPET and with the PIT alone.
+- **Tick without drift** (busy CPUs; idle ones have none, see section 39): each tick is due one interval after the previous one was due, not after it was handled, and missed ticks are counted. The uptime ran 0.2% slow on a Ryzen before. In QEMU it now follows the clock to within one tick over 100 s, with HPET and with the PIT alone.
 - `tasktest [tasks]` starts 150 tasks by default that wait together, read a file and exit. It reports the cost of open, read and close with few and with many tasks. The boot test runs it as `many_tasks`.
 
 ## 37. Limits That Follow the Memory
@@ -1148,3 +1148,14 @@ Not scaled yet:
 - **Not there**: `pthread_cancel`, signal masks per thread, locks shared between processes (`ENOTSUP`), priorities. `std::thread` is missing in the C++ library. The FPU state is not saved on ppc64 and sparc64, as for processes.
 - **Clock**: `CLOCK_REALTIME` is the uptime plus an offset taken from the hardware clock, so it runs evenly and can be up to a second off. Before, its seconds and fractions came from two clocks. `gettimeofday` returns this time instead of the uptime.
 - `threadtest` checks all this in the boot test (`pthreads OK`), including the overflow of a stack, `fork` while other threads use the heap, and `exec` from a thread.
+
+## 39. Idle CPUs, CPU Speed & ACPI
+
+- **No tick on idle CPUs**: the timer of an idle CPU is set for the next deadline. Time follows the hardware counter instead of counted interrupts. Idle states: `MWAIT` and I/O port reads on x86, PSCI on aarch64. See [docs/power-management.md](docs/power-management.md).
+- **ppc64** naps while idle (`MSR.POW`), and the timer ticks in the kernel too. sparc64 polls for the timer interrupt, because UltraSPARC II has no instruction to wait.
+- **Boot test on ppc64 and sparc64** now runs to its end. ppc64 lost the segments of the running task when another address space was destroyed. On sparc64 a page fault while the kernel stored user register windows left the others on the CPU, and the kernel spilled them into its own address space; they go through `hal_user_windows` now.
+- **CPU speed**: Intel HWP and AMD CPPC, set by `cpu-power-drv` and `cpupower`.
+- **ACPI service** (`acpi/`): AML interpreter, resources, embedded controller, events and a client library for drivers. See [docs/acpi.md](docs/acpi.md).
+- **SCI polarity**: the x86 HALs set interrupts 9 to 11 to active-low whatever the MADT said. They use the polarity and trigger mode of the interrupt source overrides now.
+- **Services**: `kServeStreaming` marks one whose replies take as long as it takes. `usr::read_all()` reads services too; `usr::SharedPage` is the page it uses.
+- **Listen conversations** of net-srv wait up to 1 s for a connection, so `rshd` no longer asks every 20 ms.

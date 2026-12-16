@@ -140,31 +140,80 @@ bool gcn_vram_reclaim(FbDev* self) {
 // --- Format translation helpers ---
 struct CbFmtDesc {
     uint32_t data_fmt = 0u;
-    uint32_t num_type = 0u;  // 0=UNORM, 7=FLOAT
+    uint32_t num_type = 0u;  // CB NUMBER_TYPE: 0 UNORM, 1 SNORM, 4 UINT, 5 SINT, 6 SRGB, 7 FLOAT
     uint32_t comp_swap = 0u; // 0=STD(RGBA), 1=ALT(BGRA), 2=STD_REV(ABGR, BGR)
-    uint32_t col_fmt = 4u;   // SPI_SHADER_COL_FORMAT: 4=FP16_ABGR, 9=32_ABGR
+    uint32_t col_fmt = 4u;   // SPI_SHADER_COL_FORMAT of the export
     uint32_t bpp = 4u;
     bool     is_float = false;
     bool     valid = false;
     bool     internal = false; // raw copies of internal draws only
 };
+constexpr uint32_t kCbNumUnorm = 0u, kCbNumSnorm = 1u, kCbNumUint = 4u, kCbNumSint = 5u, kCbNumSrgb = 6u,
+                   kCbNumFloat = 7u;
+
+// Export format that carries every component the CB format stores and blends: 16-bit ABGR packs where the CB
+// keeps at most 16 bits a component, 32-bit exports for 32-bit and 16-bit normalized components (the formats
+// ac_choose_spi_color_formats chooses for blending with alpha)
+uint32_t spi_col_fmt(uint32_t data_fmt, uint32_t num) {
+    const bool sint = num == kCbNumSint, uint = num == kCbNumUint, norm = num == kCbNumUnorm || num == kCbNumSnorm;
+    switch (data_fmt) {
+        case kGcnCbFmt16: case kGcnCbFmt16_16: case kGcnCbFmt16_16_16_16:
+            if (norm) return data_fmt == kGcnCbFmt16 ? kGcnSpi32Ar : kGcnSpi32Abgr;
+            break;
+        case kGcnCbFmt32: return kGcnSpi32Ar;
+        case kGcnCbFmt32_32: case kGcnCbFmt32_32_32_32: return kGcnSpi32Abgr;
+        default: break;
+    }
+    return uint ? kGcnSpiUint16Abgr : sint ? kGcnSpiSint16Abgr : kGcnSpiFp16Abgr;
+}
 
 CbFmtDesc map_cb_fmt(P::PipeFmt f) {
+    CbFmtDesc d;
     switch (f) {
-        case P::PipeFmt::kR8G8B8A8Unorm:     return {kGcnCbFmt8_8_8_8,     0u, 0u, 4u, 4u,  false, true};
-        case P::PipeFmt::kB8G8R8A8Unorm:     return {kGcnCbFmt8_8_8_8,     0u, 1u, 4u, 4u,  false, true};
-        case P::PipeFmt::kR8Unorm:           return {kGcnCbFmt8,           0u, 0u, 4u, 1u,  false, true};
-        case P::PipeFmt::kR8G8Unorm:         return {kGcnCbFmt8_8,         0u, 0u, 4u, 2u,  false, true};
-        case P::PipeFmt::kB5G6R5Unorm:       return {kGcnCbFmt5_6_5,       0u, 2u, 4u, 2u,  false, true};
-        case P::PipeFmt::kB5G5R5A1Unorm:     return {kGcnCbFmt1_5_5_5,     0u, 1u, 4u, 2u,  false, true};
-        case P::PipeFmt::kB4G4R4A4Unorm:     return {kGcnCbFmt4_4_4_4,     0u, 1u, 4u, 2u,  false, true};
-        case P::PipeFmt::kR10G10B10A2Unorm:  return {kGcnCbFmt2_10_10_10,  0u, 0u, 4u, 4u,  false, true};
-        case P::PipeFmt::kR16G16B16A16Float: return {kGcnCbFmt16_16_16_16, 7u, 0u, 4u, 8u,  true,  true};
-        case P::PipeFmt::kR32Float:          return {kGcnCbFmt32,          7u, 0u, 9u, 4u,  true,  true};
-        case P::PipeFmt::kR32G32B32A32Float: return {kGcnCbFmt32_32_32_32, 7u, 0u, 9u, 16u, true,  true};
-        // NUMBER_UINT target of the depth detile copies, 32-bit exports as for R32F
-        case P::PipeFmt::kR32Uint:           return {kGcnCbFmt32,          4u, 0u, 9u, 4u,  false, true, true};
-        default:                             return {};
+        case P::PipeFmt::kB8G8R8A8Unorm:     d = {kGcnCbFmt8_8_8_8,    kCbNumUnorm, 1u}; break;
+        case P::PipeFmt::kB8G8R8A8Srgb:      d = {kGcnCbFmt8_8_8_8,    kCbNumSrgb,  1u}; break;
+        case P::PipeFmt::kR8G8B8A8Srgb:      d = {kGcnCbFmt8_8_8_8,    kCbNumSrgb,  0u}; break;
+        case P::PipeFmt::kB5G6R5Unorm:       d = {kGcnCbFmt5_6_5,      kCbNumUnorm, 2u}; break;
+        case P::PipeFmt::kB5G5R5A1Unorm:     d = {kGcnCbFmt1_5_5_5,    kCbNumUnorm, 1u}; break;
+        case P::PipeFmt::kB4G4R4A4Unorm:     d = {kGcnCbFmt4_4_4_4,    kCbNumUnorm, 1u}; break;
+        case P::PipeFmt::kR10G10B10A2Unorm:  d = {kGcnCbFmt2_10_10_10, kCbNumUnorm, 0u}; break;
+        case P::PipeFmt::kR10G10B10A2Uint:   d = {kGcnCbFmt2_10_10_10, kCbNumUint,  0u}; break;
+        case P::PipeFmt::kR11G11B10Float:    d = {kGcnCbFmt10_11_11,   kCbNumFloat, 0u}; break;
+        default: {
+            // R, RG, RGBA of 8-, 16- or 32-bit components
+            const P::FmtInfo& fi = P::fmt_info(f);
+            if (fi.compressed || fi.bgra || fi.srgb || !fi.comps || fi.comps == 3u || fi.bytes % fi.comps) return {};
+            const uint32_t cb = fi.bytes / fi.comps;
+            static constexpr uint32_t k8[5] = {0u, kGcnCbFmt8, kGcnCbFmt8_8, 0u, kGcnCbFmt8_8_8_8};
+            static constexpr uint32_t k16[5] = {0u, kGcnCbFmt16, kGcnCbFmt16_16, 0u, kGcnCbFmt16_16_16_16};
+            static constexpr uint32_t k32[5] = {0u, kGcnCbFmt32, kGcnCbFmt32_32, 0u, kGcnCbFmt32_32_32_32};
+            d.data_fmt = cb == 1u ? k8[fi.comps] : cb == 2u ? k16[fi.comps] : cb == 4u ? k32[fi.comps] : 0u;
+            switch (fi.kind) {
+                case P::kUnorm: d.num_type = kCbNumUnorm; break;
+                case P::kSnorm: d.num_type = kCbNumSnorm; break;
+                case P::kUint:  d.num_type = kCbNumUint; break;
+                case P::kSint:  d.num_type = kCbNumSint; break;
+                case P::kFloat: d.num_type = cb == 1u ? 0xFFu : kCbNumFloat; break;
+                default:        d.num_type = 0xFFu; break;
+            }
+            if (!d.data_fmt || d.num_type == 0xFFu) return {};
+            break;
+        }
+    }
+    d.bpp = P::fmt_info(f).bytes;
+    d.is_float = d.num_type == kCbNumFloat;
+    d.col_fmt = spi_col_fmt(d.data_fmt, d.num_type);
+    d.valid = true;
+    return d;
+}
+// Components CB_SHADER_MASK enables for an export format
+uint32_t spi_comp_mask(uint32_t col_fmt) {
+    switch (col_fmt) {
+        case kGcnSpiZero: return 0u;
+        case kGcnSpi32R:  return 0x1u;
+        case kGcnSpi32Gr: return 0x3u;
+        case kGcnSpi32Ar: return 0x9u;
+        default:          return 0xFu;
     }
 }
 
@@ -430,7 +479,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatInstancing |
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
                  abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatCompute |
-                 abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc;
+                 abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
     c.max_tex3d_size = 2048u;
@@ -476,11 +525,52 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
         return no(d, "out of memory"), nullptr;
     }
     for (uint32_t i = 0; i < sh->code_bytes / 4u; ++i) sh->code[i] = i < prog.count ? prog.code[i] : 0xBF810000u;
+    // The formats of the default exports, and the module that variants for other targets compile from
+    if (sh->col_fmt == kGcnColFmtAuto) {
+        sh->col_fmt = 0u;
+        for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
+            if (sh->mrt_mask >> i & 1u) sh->col_fmt |= (opts.exp_f32 ? kGcnSpi32Abgr : kGcnSpiFp16Abgr) << (i * 4u);
+    }
+    if (opts.col_fmt == kGcnColFmtAuto && sh->mrt_mask &&
+        (!(sh->variants = gpu::make<GcnPsVariants>()) || !S::serialize(ir, sh->variants->wire))) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
+        return no(d, "out of memory"), nullptr;
+    }
     if (!code_resident(d, sh, nullptr)) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
         return no(d, "shader pool full"), nullptr;
     }
     return sh;
+}
+
+// The fragment shader compiled for the export formats of the bound targets and the broadcast of colour 0 to
+// them (radeonsi's spi_shader_col_format key): fs itself or a variant compiled on first use
+GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st) {
+    uint32_t key = 0u;
+    for (uint32_t i = 0u; i < st.ncolor && i < kPipeMaxTargets; ++i) {
+        const P::Surface& s = st.color[i];
+        if (s.valid()) key |= map_cb_fmt(s.fmt).col_fmt << (i * 4u);
+    }
+    if (!fs->mrt_mask) return fs; // no colour exports to adjust
+    const uint8_t rt = fs->color0_all && st.ncolor > 1u ? static_cast<uint8_t>(st.ncolor) : 1u;
+    // only the targets the shader writes have exports (SPI_SHADER_COL_FORMAT ZERO for the others)
+    const uint32_t written = rt > 1u ? (1u << rt) - 1u : fs->mrt_mask;
+    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
+        if (!(written >> i & 1u)) key &= ~(0xFu << (i * 4u));
+    if (fs->col_fmt == key && fs->rt_count == rt) return fs;
+    if (!fs->variants) return no(d, "fragment shader variant"), nullptr;
+    for (GcnPipeShader* v : fs->variants->list)
+        if (v->col_fmt == key && v->rt_count == rt) return v;
+    S::Module m;
+    if (!S::deserialize(fs->variants->wire.data(), fs->variants->wire.size(), m)) return no(d, "fragment shader variant"), nullptr;
+    GcnCgOpts o;
+    o.col_fmt = key, o.rt_count = rt;
+    GcnPipeShader* v = shader_upload(d, m, o);
+    if (v && !fs->variants->list.push(v)) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
+        return no(d, "out of memory"), nullptr;
+    }
+    return v;
 }
 
 P::Shader* pipe_shader_create_hook(FbDev* self, const S::Module& ir) {
@@ -499,6 +589,10 @@ void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
             d->pipe_shaders.pop();
             break;
         }
+    if (sh->variants) {
+        for (GcnPipeShader* v : sh->variants->list) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(v));
+        gpu::destroy(sh->variants);
+    }
     usr::free(sh->code);
     gpu::destroy(sh);
 }
@@ -650,7 +744,13 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     if (st.ncolor > kPipeMaxTargets) return no(d, "colour targets", st.ncolor);
 
     const GcnPipeShader* vs = gcn_sh(st.vs);
-    const GcnPipeShader* fs = gcn_sh(st.fs);
+    for (uint32_t i = 0u; i < st.ncolor; ++i) {
+        const P::Surface cs = col_linear(st.color[i]);
+        if (cs.valid() && (!map_cb_fmt(cs.fmt).valid || map_cb_fmt(cs.fmt).internal))
+            return no(d, "colour target format", pipe_ev(cs.fmt));
+    }
+    const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st);
+    if (!fs) return false;
     // SPI_TMPRING_SIZE WAVESIZE: 13 bits of 1 KiB per wave
     auto too_big = [](const GcnPipeShader* sh) {
         return sh->uses_scratch && uint64_t{sh->scratch_lane_bytes} * 64u > 0x1FFFu * 1024u - 1024u;
@@ -660,9 +760,6 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         const P::Surface cs = col_linear(st.color[i]);
         if (!cs.valid()) continue;
-        const CbFmtDesc cf = map_cb_fmt(cs.fmt);
-        if (!cf.valid || cf.internal) return no(d, "colour target format", pipe_ev(cs.fmt));
-        if (cf.col_fmt == 9u && !fs->exp_f32) return no(d, "32-bit float target without f32 export");
         if (col_layout(cs)) return no(d, "colour target layout", i);
         if ((cs.mem.vram & 255u) != 0u) return no(d, "colour target alignment");
     }
@@ -682,7 +779,6 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if (st.vb[slot].divisor != 0u) return no(d, "instanced vertex attributes");
     }
 
-    if (fs->color0_all && st.ncolor > 1u) return no(d, "colour broadcast to several targets", st.ncolor);
     return tex_stage_ok(d, st, 0u, vs) && tex_stage_ok(d, st, 1u, fs);
 }
 
@@ -869,8 +965,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!d->pipeline_inited) gcn_emit_static_init(d);
 
     GcnPipeShader* vs = gcn_sh(st.vs);
-    GcnPipeShader* fs = gcn_sh(st.fs);
     const ColorViews views(st);
+    GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st);
+    if (!fs) return false;
     ++d->draw_serial;
     if (vs->uses_scratch || fs->uses_scratch) {
         const uint32_t lane = vs->scratch_lane_bytes > fs->scratch_lane_bytes ? vs->scratch_lane_bytes : fs->scratch_lane_bytes;
@@ -954,7 +1051,6 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     uint32_t fb_w = 0u, fb_h = 0u;
     uint32_t target_mask = 0u;
     uint32_t shader_mask = 0u;
-    uint32_t col_format = 0u;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
         const uint32_t cb_reg = kCtxCbColor0Base + i * kCtxCbColorStride;
         if (i < st.ncolor && st.color[i].valid()) {
@@ -965,10 +1061,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint32_t h_tiles = (s.height + 7u) >> 3;
             const uint32_t slice_max = ((pitch_px >> 3) * h_tiles > 0u) ? ((pitch_px >> 3) * h_tiles - 1u) : 0u;
             const uint64_t dst_mc = d->vram_mc_base + s.mem.vram;
-            // CB_COLORi_INFO: FORMAT[6:2], NUMBER_TYPE[10:8], COMP_SWAP[12:11], BLEND_CLAMP[15], BLEND_BYPASS[16]
-            const bool cb_uint = cf.num_type == kGcnImgNumUint;
+            // CB_COLORi_INFO: FORMAT[6:2], NUMBER_TYPE[10:8], COMP_SWAP[12:11], BLEND_CLAMP[15] (normalized),
+            // BLEND_BYPASS[16] (integer), ROUND_MODE[18] (truncate all but normalized)
+            const bool cb_int = cf.num_type == kCbNumUint || cf.num_type == kCbNumSint;
+            const bool cb_norm = cf.num_type == kCbNumUnorm || cf.num_type == kCbNumSnorm || cf.num_type == kCbNumSrgb;
             const uint32_t cb_info = (cf.data_fmt << 2) | (cf.num_type << 8) | (cf.comp_swap << 11) |
-                                     (cf.is_float || cb_uint ? 0u : (1u << 15)) | (cb_uint ? (1u << 16) : 0u);
+                                     (cb_norm ? (1u << 15) : 0u) | (cb_int ? (1u << 16) : 0u) | (cb_norm ? 0u : (1u << 18));
             const uint32_t cb_vals[6] = {
                 static_cast<uint32_t>(dst_mc >> 8),
                 p8,
@@ -978,13 +1076,14 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 8u, // TILE_MODE_INDEX = 8 (ARRAY_LINEAR_ALIGNED)
             };
             pm4_set_context_reg_seq(emit, cb_reg, cb_vals, 6u);
-            target_mask |= (static_cast<uint32_t>(st.blend[i].color_mask & 0xFu) << (i * 4u));
-            shader_mask |= (0xFu << (i * 4u));
-            col_format  |= (cf.col_fmt << (i * 4u));
+            // targets without an export are not written
+            const uint32_t exp_mask = spi_comp_mask(fs->col_fmt >> (i * 4u) & 0xFu);
+            if (exp_mask) target_mask |= (static_cast<uint32_t>(st.blend[i].color_mask & 0xFu) << (i * 4u));
+            shader_mask |= exp_mask << (i * 4u);
 
             const P::Blend& bl = st.blend[i];
             uint32_t bctl = 0u;
-            if (bl.enable) {
+            if (bl.enable && !cb_int) {
                 bctl = map_blend_factor(bl.src_rgb) |
                        (map_blend_eq(bl.eq_rgb) << 5) |
                        (map_blend_factor(bl.dst_rgb) << 8) |
@@ -1008,7 +1107,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg_seq(emit, kCtxCbBlendRed, bcol, 4u);
     pm4_set_context_reg(emit, kCtxCbTargetMask, target_mask);
     pm4_set_context_reg(emit, kCtxCbShaderMask, shader_mask);
-    pm4_set_context_reg(emit, kCtxSpiShaderColFormat, col_format);
+    pm4_set_context_reg(emit, kCtxSpiShaderColFormat, fs->mrt_mask ? fs->col_fmt : 0u);
     pm4_set_context_reg(emit, kCtxCbColorControl, (1u << 4) | (0xCCu << 16)); // NORMAL + COPY ROP
 
     // 5. Depth & Stencil Buffer (DB_Z_INFO + DB_STENCIL_INFO + DB_DEPTH_CONTROL)
@@ -1273,9 +1372,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 }
 
 // --- Internal rectangle draws: clears and blits on the 3D engine (Mesa util_blitter) ---
-// Passthrough VS, then FS variants with packed FP16 or 32-bit float colour export (SPI_SHADER_32_ABGR targets)
+// Passthrough VS, then FS (export formats follow the targets through fs_for_targets)
 enum MetaSh : uint32_t {
-    kMetaVs, kMetaEmpty, kMetaClear, kMetaClearF32, kMetaFetch, kMetaFetchF32, kMetaSample, kMetaSampleF32,
+    kMetaVs, kMetaEmpty, kMetaClear, kMetaFetch, kMetaSample,
     kMetaFetchZ, kMetaSampleZ, kMetaDetileZS, kMetaStencilBit, kMetaClampGroups,
 };
 static_assert(kMetaClampGroups + 1u == kGcnMetaShaders);
@@ -1341,14 +1440,14 @@ S::Module meta_module(MetaSh id) {
         m.emit(S::Op::kKill, S::Dst{}, S::rsrc(s));
         return m;
     }
-    if (id == kMetaClear || id == kMetaClearF32) {
+    if (id == kMetaClear) {
         const uint32_t o = m.output(S::Sem::kColor);
         m.cbuf(0, 1);
         m.emit(S::Op::kMov, S::odst(o), S::csrc(0, 0));
         return m;
     }
     const bool depth = id == kMetaFetchZ || id == kMetaSampleZ;
-    const bool fetch = id == kMetaFetch || id == kMetaFetchF32 || id == kMetaFetchZ;
+    const bool fetch = id == kMetaFetch || id == kMetaFetchZ;
     const uint32_t tc = m.input(S::Sem::kGeneric, 0);
     const uint32_t o = m.output(depth ? S::Sem::kDepth : S::Sem::kColor);
     m.sampler(0, S::TexTarget::k2D);
@@ -1372,9 +1471,7 @@ GcnPipeShader* meta_shader(GcnDev* d, MetaSh id) {
     const S::Module m = meta_module(id);
     const char* err = nullptr;
     if (!S::validate(m, &err)) return no(d, "internal shader", id), nullptr;
-    GcnCgOpts o{};
-    o.exp_f32 = id == kMetaClearF32 || id == kMetaFetchF32 || id == kMetaSampleF32 || id == kMetaDetileZS;
-    return d->meta_sh[id] = shader_upload(d, m, o);
+    return d->meta_sh[id] = shader_upload(d, m, GcnCgOpts{});
 }
 
 // Fresh state for an internal draw, kept with the device (gpu::pipe::State is large)
@@ -1424,13 +1521,14 @@ P::Rect clear_rect(const P::State& st, uint32_t w, uint32_t h) {
 // Colour clear through the colour write mask m as a constant-colour rectangle (util_blitter_clear)
 bool clear_color_draw(GcnDev* d, const P::Surface& s, uint8_t m, const P::Rect& r, const P::Clear& c) {
     P::State* st = meta_state(d);
-    const bool f32 = map_cb_fmt(s.fmt).col_fmt == 9u;
     if (!st) return no(d, "out of memory");
     st->vs = reinterpret_cast<P::Shader*>(meta_shader(d, kMetaVs));
-    st->fs = reinterpret_cast<P::Shader*>(meta_shader(d, f32 ? kMetaClearF32 : kMetaClear));
+    st->fs = reinterpret_cast<P::Shader*>(meta_shader(d, kMetaClear));
     st->color[0] = s, st->ncolor = 1u;
     st->blend[0].color_mask = m;
-    st->cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c.color), st->cb[1][0].bytes = 16u;
+    // integer targets take the words as sent
+    const void* col = P::fmt_is_integer(s.fmt) ? static_cast<const void*>(c.color_bits) : c.color;
+    st->cb[1][0].cpu = static_cast<const uint8_t*>(col), st->cb[1][0].bytes = 16u;
     const float tc[4] = {};
     return rect_draw(d, *st, r, s.width, s.height, 0.0f, tc);
 }
@@ -1637,11 +1735,10 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     } else if (!map_cb_fmt(ds.fmt).valid || map_cb_fmt(ds.fmt).internal) {
         return val = pipe_ev(ds.fmt), "blit destination format";
     }
-    // the blit shaders return normalized or float texels: integer, sRGB and block sources stay with gpu-srv
-    const P::FmtInfo& sfi = P::fmt_info(ss.fmt);
-    if (!map_tex_fmt(ss.fmt).valid || map_tex_fmt(ss.fmt).internal || P::fmt_is_integer(ss.fmt) || sfi.srgb ||
-        sfi.compressed)
-        return val = pipe_ev(ss.fmt), "blit source format";
+    if (!map_tex_fmt(ss.fmt).valid || map_tex_fmt(ss.fmt).internal) return val = pipe_ev(ss.fmt), "blit source format";
+    // integer texels pass through as raw words: both sides integer or neither
+    if (!depth && P::fmt_is_integer(ss.fmt) != P::fmt_is_integer(ds.fmt))
+        return val = pipe_ev(ss.fmt), "blit between integer and other formats";
     if (ds.mem.vram & 255u) return "blit destination alignment";
     if (depth && (ss.mem.vram & 255u)) return "blit source alignment";
     return nullptr;
@@ -1653,9 +1750,12 @@ bool blit_draw(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surf
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
     P::State* st = meta_state(d);
     if (!st) return no(d, "out of memory");
-    const bool f32 = !depth && map_cb_fmt(ds.fmt).col_fmt == 9u;
-    const MetaSh fs = depth ? (scaled ? kMetaSampleZ : kMetaFetchZ)
-                            : scaled ? (f32 ? kMetaSampleF32 : kMetaSample) : (f32 ? kMetaFetchF32 : kMetaFetch);
+    const MetaSh fs = depth ? (scaled ? kMetaSampleZ : kMetaFetchZ) : scaled ? kMetaSample : kMetaFetch;
+    // sRGB copies of one format move the encoded words (decoding and encoding again need not round-trip)
+    const bool raw_srgb = !scaled && ds.fmt == ss.fmt && P::fmt_info(ss.fmt).srgb;
+    auto linear = [raw_srgb](P::PipeFmt f) {
+        return !raw_srgb ? f : f == P::PipeFmt::kB8G8R8A8Srgb ? P::PipeFmt::kB8G8R8A8Unorm : P::PipeFmt::kR8G8B8A8Unorm;
+    };
     st->vs = reinterpret_cast<P::Shader*>(meta_shader(d, kMetaVs));
     st->fs = reinterpret_cast<P::Shader*>(meta_shader(d, fs));
     if (depth) {
@@ -1664,9 +1764,10 @@ bool blit_draw(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surf
         st->ds.depth_func = abi::PipeCompare::kAlways;
     } else {
         st->color[0] = ds, st->ncolor = 1u;
+        st->color[0].fmt = linear(ds.fmt);
     }
     P::TexBinding& tb = st->tex[1][0];
-    tb.tex.mem = ss.mem, tb.tex.fmt = ss.fmt, tb.tex.target = abi::PipeTexTarget::k2D;
+    tb.tex.mem = ss.mem, tb.tex.fmt = linear(ss.fmt), tb.tex.target = abi::PipeTexTarget::k2D;
     tb.tex.width = ss.width, tb.tex.height = ss.height, tb.tex.pitch = ss.pitch;
     GcnZsLayout sl;
     if (db_layout(ss) && zs_surf_layout(ss, sl)) {
@@ -1754,7 +1855,7 @@ bool zs_detile_draw(GcnDev* d, const P::Surface& ss, const GcnZsLayout& l, const
     P::State* st = meta_state(d);
     if (!st) return no(d, "out of memory");
     st->vs = reinterpret_cast<P::Shader*>(meta_shader(d, kMetaVs));
-    st->fs = reinterpret_cast<P::Shader*>(meta_shader(d, l.stencil ? kMetaDetileZS : kMetaFetchF32));
+    st->fs = reinterpret_cast<P::Shader*>(meta_shader(d, l.stencil ? kMetaDetileZS : kMetaFetch));
     P::Surface& c = st->color[0];
     c.fmt = P::PipeFmt::kR32Uint, c.width = pitch_px, c.height = sr.h, c.pitch = pitch_px * 4u;
     c.mem = {dst_vram, uint64_t{pitch_px} * 4u * sr.h};

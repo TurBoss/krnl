@@ -27,6 +27,7 @@ bool int_format(GLenum f, IntFormat& o) {
         const uint32_t i = f - GL_R8I;
         return o = {i < 6u ? GL_RED : GL_RG, 8u << i % 6u / 2u, !(i & 1u)}, true;
     }
+    if (f == GL_RGB10_A2UI && rgb10_a2ui_ok()) return o = {GL_RGBA, 10u, false}, true;
     return false;
 }
 
@@ -36,7 +37,15 @@ int64_t clamp_bits(int64_t v, uint32_t n, bool sgn) {
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-uint32_t fmt_bits(abi::PipeFmt f) { return fmt_words(f) * 8u; }
+// Size and place of component i in a texel
+struct CompBits {
+    uint32_t bits, at;
+};
+CompBits comp_bits(abi::PipeFmt f, uint32_t i) {
+    if (f == abi::PipeFmt::kR10G10B10A2Uint) return {i < 3u ? 10u : 2u, i * 10u};
+    const uint32_t n = fmt_words(f) * 8u;
+    return {n, i * n};
+}
 
 bool type_signed(GLenum type) { return type == GL_BYTE || type == GL_SHORT || type == GL_INT; }
 
@@ -105,11 +114,11 @@ void expand_base(GLenum base, int64_t v[4]) {
 }
 
 void texel_store(abi::PipeFmt f, uint32_t* p, const int64_t v[4]) {
-    const uint32_t bits = fmt_bits(f);
     const bool sgn = fmt_is_sint(f);
     for (uint32_t i = 0; i < fmt_words(f); ++i) p[i] = 0u;
     for (uint32_t i = 0; i < 4u; ++i) {
-        const uint32_t c = static_cast<uint32_t>(clamp_bits(v[i], bits, sgn)), at = i * bits;
+        const auto [bits, at] = comp_bits(f, i);
+        const uint32_t c = static_cast<uint32_t>(clamp_bits(v[i], bits, sgn));
         p[at / 32u] |= (bits == 32u ? c : c & ((1u << bits) - 1u)) << at % 32u;
     }
 }
@@ -121,10 +130,13 @@ bool integer_ok() {
     return ctx().glsl && (ctx().pipe_caps.features & kNeed) == kNeed;
 }
 
+bool rgb10_a2ui_ok() { return integer_ok() && (glsl_fmt_caps(abi::PipeFmt::kR10G10B10A2Uint, 0u) & abi::kFmtCapRender); }
+
 abi::PipeFmt int_fmt(GLenum ifmt) {
     using F = abi::PipeFmt;
     IntFormat f;
     if (!int_format(ifmt, f) || !integer_ok()) return F::kNone;
+    if (f.bits == 10u) return F::kR10G10B10A2Uint;
     if (f.bits == 8u) return f.sgn ? F::kR8G8B8A8Sint : F::kR8G8B8A8Uint;
     if (f.bits == 16u) return f.sgn ? F::kR16G16B16A16Sint : F::kR16G16B16A16Uint;
     return f.sgn ? F::kR32G32B32A32Sint : F::kR32G32B32A32Uint;
@@ -142,10 +154,10 @@ GLenum plain_format(GLenum format) {
 }
 
 void int_load(abi::PipeFmt f, const uint32_t* p, int64_t v[4]) {
-    const uint32_t bits = fmt_bits(f);
     const bool sgn = fmt_is_sint(f);
     for (uint32_t i = 0; i < 4u; ++i) {
-        const uint32_t c = p[i * bits / 32u] >> i * bits % 32u << (32u - bits);
+        const auto [bits, at] = comp_bits(f, i);
+        const uint32_t c = p[at / 32u] >> at % 32u << (32u - bits);
         v[i] = sgn ? int64_t{static_cast<int32_t>(c) >> (32u - bits)} : int64_t{c >> (32u - bits)};
     }
 }
@@ -155,7 +167,7 @@ void px_texels_int(GLenum format, GLenum type, const uint8_t* src, uint32_t n, G
     const uint32_t size = px_elem_bytes(type), words = fmt_words(fmt);
     const bool swap = ctx().unpack_swap;
     // Whole texels of the storage layout
-    if (plain_format(format) == GL_RGBA && type <= GL_UNSIGNED_INT && base == GL_RGBA && size == words && !(swap && size > 1u) &&
+    if (plain_format(format) == GL_RGBA && type <= GL_UNSIGNED_INT && base == GL_RGBA && size == words && fmt != abi::PipeFmt::kR10G10B10A2Uint && !(swap && size > 1u) &&
         type_signed(type) == fmt_is_sint(fmt) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
         return void(__builtin_memcpy(out, src, size_t{n} * words * 4u));
     int64_t pk[4];

@@ -147,12 +147,13 @@ private:
     Lir& L_;
     G80Program& p_;
     const char* err_ = nullptr;
-    bool fp_ = false, cs_ = false;
+    bool fp_ = false, gp_ = false, cs_ = false;
     uint32_t sh_base_ = kNoV; // CS: byte offset of the group's shared memory in g[kG80SharedSlot]
 
     Vec<uint32_t> tv_;       // IR temp component -> vreg holding its current value
     Vec<uint32_t> tcanon_;   // IR temp component -> vreg it is in at control flow (tv_ renamed in between)
     Vec<uint32_t> renamed_;  // temp components with tv_ != tcanon_
+    Vec<uint32_t> tlast_;    // IR temp -> last instruction reading it (past the end of the outermost loop around a read)
     Vec<int32_t> tarr_;      // IR temp -> local array index or -1
     Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
     Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
@@ -161,6 +162,9 @@ private:
     Vec<uint8_t> join_;      // per IF instruction: reconvergence with joinat / join
     Vec<uint32_t> out_slot_; // VP: first result slot per output; FP: colour register base or depth register
     Vec<uint8_t> out_mask_;  // VP: components with result slots
+    Vec<uint32_t> in_slot_;  // GP: first input slot per per-vertex input
+    uint32_t a1_vtx_ = kNoV; // GP: vertex whose address $a1 holds from LIR index a1_at_ on
+    size_t a1_at_ = 0;
     uint32_t w_ = kNoV;      // FP perspective multiplier w = 1 / interpolated (1 / w)
     uint8_t cnext_ = 0;
 
@@ -209,10 +213,11 @@ private:
         if (v == kNoV) v = tcanon_[t * 4 + c] = vnew();
         return v;
     }
-    // Control flow joins expect every temp in its canonical vreg
-    void unrename() {
+    // Control flow joins expect every temp in its canonical vreg; temps nobody reads from idx on stay where they are,
+    // the copy would keep the canonical vreg's live hull open over the whole block
+    void unrename(size_t idx) {
         for (const uint32_t i : renamed_) {
-            emit(mov(0, 0), vr(tcanon_[i]), vr(tv_[i]));
+            if (tlast_[i / 4] >= idx) emit(mov(0, 0), vr(tcanon_[i]), vr(tv_[i]));
             tv_[i] = tcanon_[i];
         }
         renamed_.clear();
@@ -303,6 +308,37 @@ private:
         }
         return vr(temp_vreg(t, c));
     }
+    // Component c of a per-vertex geometry input: the vertex address from a[vertex] into $a1, then the input
+    // slot at it; a relative vertex outside the primitive reads 0 (Mesa NV50LoweringPreSSA::handlePFETCH)
+    Val gp_input(const gpu::shader::Src& x, uint8_t c) {
+        const uint32_t slot = in_slot_[x.index] + popcount4(static_cast<uint8_t>(in_read_[x.index] & ((1u << c) - 1)));
+        const uint32_t d = vnew();
+        if (x.rel == kNoRel) {
+            if (!a1_holds(x.buf)) emit(pfetch_a(kA1, x.buf), kZ);
+            emit(ld_a_vtx(0, slot, kA1), vr(d));
+            a1_vtx_ = x.buf, a1_at_ = L_.code.size();
+            return vr(d);
+        }
+        uint8_t cc;
+        rel_index(read_temp(x.rel, x.rel_comp), x.buf, gpu::shader::gs_prim_vertices(m_.gs_in), 2, cc);
+        const uint32_t t = vnew();
+        emit(mov(0, kRZ), vr(t));
+        emitp(ld_a_rel(0, 0, kA1), kSetTrue(cc), vr(t));
+        emit(shl_a(kA1, 0, 0), kZ, vr(t), kZ, kZ, 0);
+        emit(mov(0, kRZ), vr(d));
+        emitp(ld_a_vtx(0, slot, kA1), kSetTrue(cc), vr(d));
+        return vr(d);
+    }
+    // $a1 still holds vertex v's address: no label, branch or address register write since
+    bool a1_holds(uint32_t v) const {
+        if (a1_vtx_ != v || a1_at_ > L_.code.size()) return false;
+        for (size_t i = a1_at_; i < L_.code.size(); ++i) {
+            const LInst& in = L_.code[i];
+            if (in.kind != Kind::kNormal || ((lo(in.bits) & 3) == 1 && (hi(in.bits) & 3) == 2)) return false; // join
+            if ((lo(in.bits) & 0xf0000003u) == 1 && (hi(in.bits) >> 29) == 6) return false;
+        }
+        return true;
+    }
     uint32_t local_off(uint32_t index, uint8_t c, bool rel) const {
         const int32_t ai = tarr_[index];
         const TempArray& a = m_.arrays[static_cast<uint32_t>(ai)];
@@ -340,7 +376,8 @@ private:
             }
             break;
         case File::kInput:
-            if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
+            if (gp_ && m_.inputs[x.index].sem != Sem::kPrimitiveId) v = gp_input(x, c);
+            else if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
             break;
         case File::kOutput: v = vr(outv_[x.index * 4 + c]); break;
         case File::kImm: v = imm(m_.imm[x.index * 4 + c]); break;
@@ -603,6 +640,7 @@ private:
     void entry();
     void cs_entry();
     void exit_seq();
+    void store_outputs();
     bool prepass();
     bool assign_fp_outputs();
     void flow(const Inst& in, size_t idx);
@@ -613,7 +651,8 @@ bool Isel::prepass() {
         !abase_.resize(m_.arrays.size()) || !acomp_.resize(m_.arrays.size()) || !ashift_.resize(m_.arrays.size()) ||
         !inv_.resize(m_.inputs.size() * 4) || !outv_.resize(m_.outputs.size() * 4) ||
         !in_read_.resize(m_.inputs.size()) || !out_wr_.resize(m_.outputs.size()) || !out_init_.resize(m_.outputs.size()) ||
-        !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()))
+        !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()) ||
+        !in_slot_.resize(m_.inputs.size()))
         return fail("out of memory");
     for (uint32_t& v : tv_) v = kNoV;
     for (uint32_t& v : tcanon_) v = kNoV;
@@ -671,7 +710,7 @@ bool Isel::prepass() {
         if (in.op == Op::kAtomS) p_.vram_shared = m_.shared_bytes;
         if (op_info(in.op).cls == OpClass::kTex) {
             const TexInfo t = tex_info(in.target);
-            if (is_ms(in.target)) return fail("multisampled textures are not implemented");
+            if (is_ms(in.target) && in.op != Op::kTxf && in.op != Op::kTxs) return fail("multisampled texture lookup other than TXF / TXS");
             if (hw_unit(in.unit) >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
             if (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
@@ -681,6 +720,7 @@ bool Isel::prepass() {
             if (!fp_ && in.op == Op::kTxd && t.nc + t.array + t.shadow + 1 > 4)
                 return fail("gradient lookup outside the fragment stage needs more than 4 arguments (shadow 2D array)");
             p_.tex_mask |= 1u << hw_unit(in.unit);
+            if (is_ms(in.target)) p_.ms_units |= 1u << hw_unit(in.unit), p_.cbuf_mask |= 1;
         }
     }
 
@@ -693,7 +733,9 @@ bool Isel::prepass() {
             const OpClass cls = op_info(in.op).cls;
             for (const auto& s : in.src)
                 if (s.file == File::kOutput) out_init_[s.index] |= static_cast<uint8_t>(0xf & ~seen[s.index]);
-            if (cls == OpClass::kCtl && in.op != Op::kNop) straight = false;
+            if (in.op == Op::kEmit) // stores every output
+                for (uint32_t o = 0; o < m_.outputs.size(); ++o) out_init_[o] |= static_cast<uint8_t>(0xf & ~seen[o]);
+            if (cls == OpClass::kCtl && in.op != Op::kNop && in.op != Op::kEmit && in.op != Op::kEndPrim) straight = false;
             if (in.dst.file == File::kOutput) {
                 if (!straight || in.dst.rel != kNoRel) out_init_[in.dst.index] |= static_cast<uint8_t>(in.dst.mask & ~seen[in.dst.index]);
                 seen[in.dst.index] |= in.dst.mask;
@@ -734,6 +776,34 @@ bool Isel::prepass() {
         }
     }
     if (st.failed()) return fail("out of memory");
+
+    // Last reads of the temps; a read inside a loop counts up to the end of the outermost loop (back edges)
+    if (!tlast_.resize(m_.temps)) return fail("out of memory");
+    for (uint32_t& t : tlast_) t = 0;
+    size_t outer_end = 0;
+    uint32_t depth = 0;
+    for (size_t i = 0; i < m_.code.size(); ++i) {
+        const Inst& in = m_.code[i];
+        if (in.op == Op::kLoop && depth++ == 0) {
+            outer_end = i;
+            for (uint32_t d = 0; outer_end + 1 < m_.code.size(); ) {
+                const Op o = m_.code[++outer_end].op;
+                if (o == Op::kLoop) ++d;
+                else if (o == Op::kEndLoop && d-- == 0) break;
+            }
+        } else if (in.op == Op::kEndLoop) {
+            --depth;
+        }
+        const uint32_t at = static_cast<uint32_t>(depth ? outer_end + 1 : i);
+        auto read = [&](uint32_t t) {
+            if (t < tlast_.size() && tlast_[t] < at) tlast_[t] = at;
+        };
+        for (uint8_t k = 0; k < op_info(in.op).srcs && k < 3; ++k) {
+            if (in.src[k].file == File::kTemp) read(in.src[k].index);
+            if (in.src[k].rel != kNoRel) read(in.src[k].rel);
+        }
+        if (in.dst.rel != kNoRel) read(in.dst.rel);
+    }
     if (cs_) {
         // shared memory beyond s[], or with atomics (s[] has no atomics before GT200), lives in VRAM
         if (m_.shared_bytes > kG80SharedMax - kG80SharedBase) p_.vram_shared = m_.shared_bytes;
@@ -778,6 +848,23 @@ bool Isel::assign_fp_outputs() {
 }
 
 void Isel::entry() {
+    if (gp_) { // per-vertex input components read, consecutive in module order (nv50_vertprog_assign_slots)
+        uint32_t slot = 0;
+        for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+            if (m_.inputs[i].sem == Sem::kPrimitiveId) {
+                if (in_read_[i] & 1) emit(ld_a(0, kGpPrimIdWord), vr(inv_[i * 4] = vnew())), p_.builtin_en |= 0x100;
+                continue;
+            }
+            if (!in_read_[i]) continue;
+            G80Io g;
+            g.slot = static_cast<uint8_t>(slot), g.mask = in_read_[i], g.ir_index = i;
+            p_.inputs.push(g);
+            in_slot_[i] = slot;
+            slot += popcount4(in_read_[i]);
+        }
+        if (slot > 0x80) fail("geometry inputs exceed the a[] space");
+        return;
+    }
     if (cs_) return cs_entry();
     if (!fp_) {
         // Attribute components numbered consecutively in location order, then vertex id, instance id
@@ -836,14 +923,19 @@ void Isel::entry() {
     for (uint8_t c = 0; c < 4; ++c)
         if (pos_mask & (1u << c)) pos_slot[c] = nslot++;
     const uint32_t npos = nslot;
-    auto is_flat = [&](const Io& io) { return io.interp == Interp::kFlat || (o_.flatshade && io.sem == Sem::kColor); };
+    auto is_flat = [&](const Io& io) {
+        return io.interp == Interp::kFlat || (o_.flatshade && io.sem == Sem::kColor) || io.sem == Sem::kPrimitiveId ||
+               io.sem == Sem::kLayer;
+    };
     auto varying = [&](const Io& io) {
         switch (io.sem) {
         case Sem::kGeneric:
         case Sem::kColor:
         case Sem::kTexCoord:
         case Sem::kFog:
-        case Sem::kPointCoord: return true;
+        case Sem::kPointCoord:
+        case Sem::kPrimitiveId:
+        case Sem::kLayer: return true;
         default: return false;
         }
     };
@@ -862,8 +954,9 @@ void Isel::entry() {
                 return;
             }
             uint8_t rd = in_read_[i];
-            if (io.sem == Sem::kFog) rd &= 1;
+            if (io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer) rd &= 1;
             if (io.sem == Sem::kPointCoord) rd &= 3;
+            if (io.sem == Sem::kPrimitiveId && rd) p_.builtin_en |= 0x100; // VP_GP_BUILTIN_ATTR_EN_PRIMITIVE_ID
             if (!rd || is_flat(io) != (pass == 1)) continue;
             G80Io g;
             g.slot = static_cast<uint8_t>(nslot), g.mask = rd, g.flat = is_flat(io);
@@ -925,18 +1018,23 @@ void Isel::entry() {
     }
 }
 
+// VP / GP results to o[]
+void Isel::store_outputs() {
+    for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+        const uint32_t base = out_slot_[o];
+        for (uint8_t c = 0; c < 4; ++c)
+            if (out_mask_[o] & (1u << c)) {
+                uint32_t s = base;
+                for (uint8_t j = 0; j < c; ++j) s += (out_mask_[o] >> j) & 1;
+                if (out_wr_[o] & (1u << c)) emit(st_o(s, 0), kZ, kZ, kZ, vr(outv_[o * 4 + c]), 0);
+                else emit(st_o(s, kRZ), kZ);
+            }
+    }
+}
+
 void Isel::exit_seq() {
     if (!fp_) {
-        for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
-            const uint32_t base = out_slot_[o];
-            for (uint8_t c = 0; c < 4; ++c)
-                if (out_mask_[o] & (1u << c)) {
-                    uint32_t s = base;
-                    for (uint8_t j = 0; j < c; ++j) s += (out_mask_[o] >> j) & 1;
-                    if (out_wr_[o] & (1u << c)) emit(st_o(s, 0), kZ, kZ, kZ, vr(outv_[o * 4 + c]), 0);
-                    else emit(st_o(s, kRZ), kZ);
-                }
-        }
+        if (!gp_) store_outputs(); // geometry results leave with each emit
         L_.put(set_exit(nop()), Kind::kExit);
         return;
     }
@@ -1295,13 +1393,33 @@ void Isel::tex(const Inst& in) {
         return i;
     };
 
+    // Multisampled units: the shape words of the unit in c[0] (g80_cg.h)
+    auto ms_word = [&](uint32_t k) { return reg(cbv(0, 0x20 + 16u * unit + 4 * k), false); };
+    auto shift_reg = [&](const Val& a, const Val& n, bool right) {
+        const Val ra = reg(a, false), d = vr(vnew());
+        emit(shift(0, rf(ra), 0, right, false), d, ra, n);
+        return d;
+    };
+
     if (in.op == Op::kTxs) {
         Val lod = src(in, 0, 0);
         lod.neg = lod.abs = false;
         const uint8_t n = popcount4(mask);
         const uint32_t tv = tuple(&lod, 1, n);
         texinst(g80::tex(0, kTexSize, unit, 1, mask, false), tv);
-        finish([&](uint8_t k) { return vr(tv, k); }, mask);
+        if (!is_ms(in.target)) {
+            finish([&](uint8_t k) { return vr(tv, k); }, mask);
+            return;
+        }
+        // the TIC holds the sample image: width >> sx, height >> sy (Mesa NV50LoweringPreSSA::handleTXQ)
+        Val r[4];
+        for (uint8_t c = 0, k = 0; c < 4; ++c) {
+            if (!(mask >> c & 1)) continue;
+            r[k] = vr(tv, k);
+            if (c < 2) r[k] = shift_reg(r[k], ms_word(c), true);
+            ++k;
+        }
+        finish([&](uint8_t k) { return r[k]; }, mask);
         return;
     }
 
@@ -1316,8 +1434,26 @@ void Isel::tex(const Inst& in) {
         Val a[5];
         unsigned n = 0;
         for (uint8_t k = 0; k < t.nc; ++k) a[n] = crd[k], a[n].neg = a[n].abs = false, ++n;
+        if (is_ms(in.target)) {
+            // sample s of texel (x, y) is texel ((x << sx) + dx, (y << sy) + dy) with Mesa nv50's sample table
+            // (nv50_tex.c msaa_sample_xy_offsets): dx = (s & 1 | (s >> 1) & 2) & ((1 << sx) - 1),
+            // dy = (s >> 1) & ((1 << sy) - 1); the lod is 0
+            Val sm = src(in, 1, 0);
+            sm.neg = sm.abs = false;
+            const Val s = reg(sm, false), s1 = vr(vnew()), lo = vr(vnew()), hi = vr(vnew()), dxr = vr(vnew());
+            const uint32_t dx = vnew(), dy = vnew(), x = vnew(), y = vnew();
+            emit(shift_imm(0, rf(s), 1, true, false), s1, s);
+            op_logic(lo.v, kAnd, s, imm(1));
+            op_logic(hi.v, kAnd, s1, imm(2));
+            op_logic(dxr.v, kOr, lo, hi);
+            op_logic(dx, kAnd, dxr, ms_word(2));
+            op_logic(dy, kAnd, s1, ms_word(3));
+            op_iadd(x, shift_reg(a[0], ms_word(0), false), vr(dx), false);
+            op_iadd(y, shift_reg(a[1], ms_word(1), false), vr(dy), false);
+            a[0] = vr(x), a[1] = vr(y);
+        }
         if (t.array) a[n] = layer, a[n].neg = a[n].abs = false, ++n;
-        a[n] = src(in, 1, 0), a[n].neg = a[n].abs = false, ++n;
+        a[n] = is_ms(in.target) ? kZ : src(in, 1, 0), a[n].neg = a[n].abs = false, ++n;
         const uint32_t tv = tuple(a, n, nres);
         texinst(g80::tex(0, kTexFetch, unit, n, hwmask, false), tv);
         finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
@@ -1699,7 +1835,7 @@ void Isel::mem(const Inst& in) {
 
 void Isel::flow(const Inst& in, size_t idx) {
     cnext_ = 0;
-    if (in.op != Op::kKill && in.op != Op::kRet) unrename();
+    if (in.op != Op::kKill && in.op != Op::kRet) unrename(idx);
     switch (in.op) {
     case Op::kIf: { // [joinat end]; bra (x == 0) else
         Cf c{Op::kIf, join_[idx] != 0, false, L_.label(), L_.label(), 0};
@@ -1763,6 +1899,12 @@ void Isel::flow(const Inst& in, size_t idx) {
         break;
     }
     case Op::kRet: exit_seq(); break;
+    case Op::kEmit: // GP_VERTEX_OUTPUT_COUNT 1 at the least: max_vertices 0 drops every vertex here
+        if (!m_.gs_max_vertices) break;
+        store_outputs();
+        L_.put(gp_emit());
+        break;
+    case Op::kEndPrim: L_.put(gp_restart()); break;
     case Op::kBarrier:
         if (p_.gmem_mask || p_.vram_shared) gflush();
         L_.put(bar_sync());
@@ -1775,7 +1917,7 @@ void Isel::flow(const Inst& in, size_t idx) {
 }
 
 const char* Isel::run() {
-    fp_ = m_.stage == Stage::kFragment;
+    fp_ = m_.stage == Stage::kFragment, gp_ = m_.stage == Stage::kGeometry;
     cs_ = m_.stage == Stage::kCompute;
     if (!prepass()) return err_;
     if (!fp_ && !cs_) { // result slots: position 0..3, then the written components of the other outputs
@@ -1786,7 +1928,8 @@ const char* Isel::run() {
                 if ((io.sem == Sem::kPosition) != (pass == 0)) continue;
                 if (io.sem == Sem::kPosition && (io.index || slot)) return fail("more than one position output"), err_;
                 uint8_t wr = out_wr_[o];
-                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog) wr &= 1;
+                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer)
+                    wr &= 1;
                 switch (io.sem) {
                 case Sem::kPosition: wr = 0xf; break;
                 case Sem::kPointSize: p_.point_size = wr != 0; break;
@@ -1798,7 +1941,9 @@ const char* Isel::run() {
                 case Sem::kColor:
                 case Sem::kBackColor:
                 case Sem::kTexCoord:
-                case Sem::kFog: break;
+                case Sem::kFog:
+                case Sem::kPrimitiveId:
+                case Sem::kLayer: break;
                 default: return fail("unsupported vertex output semantic"), err_;
                 }
                 out_wr_[o] &= wr;
@@ -1812,6 +1957,10 @@ const char* Isel::run() {
             p_.outputs.push(g);
         }
         p_.result_count = slot ? slot : 1;
+        if (gp_) {
+            p_.gp_prim = m_.gs_out == gpu::shader::GsPrim::kPoints ? 1 : m_.gs_out == gpu::shader::GsPrim::kLines ? 2 : 3;
+            p_.gp_vertices = m_.gs_max_vertices ? m_.gs_max_vertices : 1;
+        }
     }
     entry();
     for (uint32_t o = 0; o < m_.outputs.size() && !err_; ++o) // zero start for outputs not written up front

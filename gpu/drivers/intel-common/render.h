@@ -27,6 +27,9 @@ struct HwCaps {
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
     bool logic_int = true;       // logic operations also on targets that are not UNORM
+    bool compute = true;
+    bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
+    bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
 
@@ -153,6 +156,8 @@ struct DrawSetup {
     gpu::pipe::StreamOut so;              // addr of its buffers in so_addr
     uint64_t so_addr[abi::kPipeMaxStreamBuffers] = {};
     uint64_t so_offset[abi::kPipeMaxStreamBuffers] = {}; // GPU address of the dword that keeps the write position
+    uint64_t so_count = 0;                // HwCaps::gs_streams: where the written primitives are counted, see StreamPos
+    uint32_t so_first = 0;                // and the first vertex written
     uint64_t ib_addr = 0;
     uint32_t ib_size = 0, ib_bytes = 0;
     bool ib_restart = false;
@@ -175,7 +180,7 @@ struct ComputeSetup {
     HwCbuf buf[eu::kMaxBufs];      // 0 bytes: unbound
     struct ImageSurf {
         uint32_t bti = 0;
-        HwSurf surf;
+        HwSurf surf; // format 0 with pitch 1: RAW buffer
     };
     gpu::Vec<ImageSurf> images;
     uint32_t image_end = 0;        // binding table entries up to the last image
@@ -271,6 +276,7 @@ struct Render {
     struct StreamPos {
         uint64_t start, end; // of the stream buffer
         QuerySlot pos;
+        uint32_t first = 0;  // HwCaps::gs_streams: of the first buffer, pos counts the primitives of the last draw from here on
     };
     gpu::Vec<StreamPos> stream_pos; // where draws that append to stream buffers go on, these do not overlap
     uint32_t clock_hz = 0;        // timestamp frequency
@@ -317,7 +323,7 @@ uint32_t fmt_vtx(gpu::pipe::PipeFmt f);
 bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
-bool fmt_image(gpu::pipe::PipeFmt f, eu::ImageAccess& a, uint32_t& surface);
+bool fmt_image(gpu::pipe::PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface);
 
 // One level of a linear image as compute shaders address it: texel (x, y, z) at (z * height + y) * row + x from offset on
 struct ImageLevel {

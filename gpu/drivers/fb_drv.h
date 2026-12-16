@@ -89,6 +89,13 @@ struct FbDev {
     void (*hw_wait_idle)(FbDev* self) = nullptr;
     // The BO range [vram_off, vram_off + bytes) is freed after hw_wait_idle: driver copies of it must not outlive it.
     void (*hw_vram_free)(FbDev* self, uint32_t vram_off, uint64_t bytes) = nullptr;
+    // Optional, replaces hw_wait_idle and hw_vram_free when a BO goes: returns once queued GPU work no longer
+    // accesses [vram_off, vram_off + bytes), with driver copies of it dropped and other surfaces left as they are.
+    void (*hw_vram_retire)(FbDev* self, uint32_t vram_off, uint64_t bytes) = nullptr;
+    // Optional pair: a token (0: none now) that passes once the GPU finished the work queued so far, and its test.
+    // With them a freed BO range returns to the heap (after hw_vram_free) once its token passed, without waiting.
+    uint64_t (*hw_fence)(FbDev* self) = nullptr;
+    bool (*hw_fence_passed)(FbDev* self, uint64_t token) = nullptr;
     // Set by gpu-srv: offscreen video memory for the driver itself, at an offset like vram_off.
     bool (*vram_take)(FbDev* self, uint64_t bytes, uint64_t align, uint64_t& off) = nullptr;
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
@@ -196,6 +203,9 @@ struct FbDev {
     // Optional: rows of packed bytes whose destinations are pitch bytes apart (nullptr: one pipe_write per row).
     bool (*pipe_write_rows)(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) = nullptr;
     bool (*pipe_copy)(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) = nullptr;
+    // Optional: zeroes a new BO range [vram_off, vram_off + bytes) with the GPU, ordered before later GPU work and
+    // pipe writes like them (gpu-srv CPU access waits with hw_wait_idle); false leaves it to the CPU.
+    bool (*hw_vram_clear)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
     // Scaled, format-converting color blit; rects are validated against the surfaces. A mirrored axis reads
     // the source rect from its far edge; drivers return false for what they cannot do. Blits within one depth
     // format copy texels, stencil included.

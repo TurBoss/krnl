@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "core/pipe.h"
 #include "vk/vk_int.h"
 
 using namespace vki;
@@ -51,6 +52,21 @@ float cap_f32(uint32_t bits, float def) {
     return bits ? f : def;
 }
 
+// Whether compute shaders can load and store every format shaderStorageImageExtendedFormats stands for
+bool extended_storage_formats(const Conn& c) {
+    static constexpr VkFormat kFmts[] = {
+        VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R8_UNORM,
+        VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R8_SNORM,
+        VK_FORMAT_R16G16_SINT, VK_FORMAT_R8G8_SINT, VK_FORMAT_R16_SINT, VK_FORMAT_R8_SINT, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+        VK_FORMAT_R16G16_UINT, VK_FORMAT_R8G8_UINT, VK_FORMAT_R16_UINT, VK_FORMAT_R8_UINT,
+    };
+    if (!c.pipe.max_cs_threads) return false;
+    for (VkFormat f : kFmts)
+        if (!(format_props(c, f).optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return false;
+    return true;
+}
+
 VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     const uint32_t f = caps(p).features;
     VkPhysicalDeviceFeatures s{};
@@ -71,6 +87,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.largePoints = cap_f32(caps(p).max_point_size, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
+    s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     return s;
 }
@@ -332,7 +349,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     // the backend's size steps; integral sizes only without them
     l.pointSizeGranularity = cap_f32(c.point_size_gran, 1.0f), l.lineWidthGranularity = cap_f32(c.line_width_gran, 1.0f);
     l.strictLines = VK_FALSE;
-    l.standardSampleLocations = VK_TRUE;
+    l.standardSampleLocations = gpu::pipe::standard_sample_positions(c) ? VK_TRUE : VK_FALSE;
     l.optimalBufferCopyOffsetAlignment = 1;
     l.optimalBufferCopyRowPitchAlignment = 1;
     l.nonCoherentAtomSize = 64;

@@ -12,7 +12,7 @@ class Lapic {
 public:
     enum Reg : uint32_t {
         kId = 0x020, kTpr = 0x080, kEoi = 0x0B0, kSvr = 0x0F0, kEsr = 0x280, kIcrLow = 0x300, kIcrHigh = 0x310,
-        kLvtTimer = 0x320, kTimerInit = 0x380, kTimerDiv = 0x3E0,
+        kLvtTimer = 0x320, kTimerInit = 0x380, kTimerCount = 0x390, kTimerDiv = 0x3E0,
     };
     static constexpr uint8_t kSpuriousVector = 0xFF;
     // xAPIC id 0xFF addresses all CPUs; IOAPIC and MSI destinations have the same 8 bits.
@@ -62,11 +62,9 @@ public:
     void init_deassert(uint32_t apic_id) const { command(apic_id, 0x8500u); }
     void startup(uint32_t apic_id, uint8_t page) const { command(apic_id, 0x4600u | page); }
 
-    void timer_oneshot(uint8_t vector, uint32_t count) const {
-        write(kTimerDiv, 0x03u); // divide by 16
-        write(kLvtTimer, vector);
-        write(kTimerInit, count);
-    }
+    void timer_oneshot(uint8_t vector, uint32_t count) const { timer_start(vector, count); }
+    void timer_masked(uint32_t count) const { timer_start(1u << 16, count); } // counts without an interrupt
+    uint32_t timer_count() const { return read(kTimerCount); }
 
 private:
     static constexpr uint32_t kApicBaseMsr = 0x1Bu;
@@ -88,6 +86,12 @@ private:
     void write(uint32_t reg, uint32_t v) const {
         if (x2_) wrmsr(msr_of(reg), v);
         else *reinterpret_cast<volatile uint32_t*>(base_ + reg) = v;
+    }
+
+    void timer_start(uint32_t lvt, uint32_t count) const {
+        write(kTimerDiv, 0x03u); // divide by 16
+        write(kLvtTimer, lvt);
+        write(kTimerInit, count);
     }
 
     void command(uint32_t apic_id, uint32_t low) const {

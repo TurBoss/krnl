@@ -1736,6 +1736,21 @@ bool pack_int(PipeFmt fmt, const uint32_t c[4], uint8_t* out) {
     }
 }
 
+template <PipeFmt F> bool unpack_int_fmt(const uint8_t* p, uint32_t o[4]) {
+    if constexpr (px_int<F>()) return Px<F>::unpack_i(p, o), true;
+    else return false;
+}
+
+bool unpack_int(PipeFmt fmt, const uint8_t* p, uint32_t o[4]) {
+    switch (fmt) {
+#define SW_UNPACK_INT(x)                                                                                               \
+    case PipeFmt::x: return unpack_int_fmt<PipeFmt::x>(p, o);
+        SW_COLOR_FORMATS(SW_UNPACK_INT)
+#undef SW_UNPACK_INT
+    default: return false;
+    }
+}
+
 using UnpackFn = void (*)(const uint8_t*, float[4]);
 UnpackFn unpack_fn(PipeFmt fmt) {
     switch (fmt) {
@@ -1870,7 +1885,8 @@ bool sw_pipe_blit(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, c
     if (!unpack || !pack_any(dst.fmt, probe, tmp)) return false;
     // Sample at destination pixel centres mapped into the source rectangle; linear clamps to the source surface.
     const float kx = static_cast<float>(sr.w) / static_cast<float>(dr.w), ky = static_cast<float>(sr.h) / static_cast<float>(dr.h);
-    const bool linear = scaled && filter == abi::PipeFilter::kLinear;
+    const bool ints = pipe::fmt_is_integer(src.fmt) && pipe::fmt_is_integer(dst.fmt); // beyond float precision
+    const bool linear = scaled && !ints && filter == abi::PipeFilter::kLinear;
     auto texel = [&](int32_t x, int32_t y, float o[4]) {
         x = x < 0 ? 0 : (x >= sw ? sw - 1 : x), y = y < 0 ? 0 : (y >= sh ? sh - 1 : y);
         unpack(sb + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
@@ -1894,7 +1910,13 @@ bool sw_pipe_blit(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, c
             } else {
                 int32_t sx = static_cast<int32_t>(fx), sy = static_cast<int32_t>(fy);
                 const int32_t xmax = static_cast<int32_t>(sr.x + sr.w) - 1, ymax = static_cast<int32_t>(sr.y + sr.h) - 1;
-                texel(sx < xmax ? sx : xmax, sy < ymax ? sy : ymax, c);
+                sx = sx < xmax ? sx : xmax, sy = sy < ymax ? sy : ymax;
+                if (uint32_t v[4]; ints) {
+                    (void)(unpack_int(src.fmt, sb + uint64_t(sy) * src.pitch + uint64_t(sx) * sbpp, v) &&
+                           pack_int(dst.fmt, v, row + uint64_t{dr.x + x} * dbpp));
+                    continue;
+                }
+                texel(sx, sy, c);
             }
             pack_any(dst.fmt, c, row + uint64_t{dr.x + x} * dbpp);
         }
@@ -1994,6 +2016,7 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     uint8_t tmp[16];
     const bool raw = dst.fmt == src.fmt && !linear && ns == 1;
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
+    const bool ints = color && pipe::fmt_is_integer(src.fmt) && pipe::fmt_is_integer(dst.fmt); // beyond float precision
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;
     const bool f32s8 = zs && dst.fmt == PipeFmt::kZ32FloatS8X24Uint && !zconv;
@@ -2040,6 +2063,8 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                 st32(d, (ld32(d) & keep) | (ld32(s) & ~keep));
             } else if (raw) {
                 __builtin_memcpy(d, s, dbpp);
+            } else if (uint32_t v[4]; ints) {
+                (void)(unpack_int(src.fmt, s, v) && pack_int(dst.fmt, v, d));
             } else {
                 float c[4];
                 if (linear) {
