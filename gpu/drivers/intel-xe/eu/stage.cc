@@ -934,13 +934,14 @@ void Isel::rt_writes() {
     uint32_t last = kNone;
     for (uint32_t r = 0; r < 8; ++r)
         if (color[r] != kNone) p.color_mask |= static_cast<uint8_t>(1u << r), last = r;
+    if (last == kNone && src1 != kNone) p.color_mask = 1, last = 0; // blends with the second colour alone, the first is undefined
     p.dual_source = src1 != kNone && !last; // the second colour is dropped beside further targets
     // g0 and g1, which carry the live pixels and the dispatched ones of dual source messages
     const bool masks = g.verx10 < 70 && (p.kills || p.dual_source);
     const uint32_t hdr = (g.verx10 < 110 && p.color_mask > 1) || masks ? 2 : 0;
     for (uint32_t r = 0; r < 8; ++r) {
         const bool null_rt = last == kNone;
-        if (!null_rt && color[r] == kNone) continue;
+        if (!null_rt && color[r] == kNone && r != last) continue;
         const bool is_last = null_rt || r == last;
         const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
         const uint32_t at = hdr + (a0 ? wr : 0), zat = at + (p.dual_source ? 8 : 4) * wr; // alpha, colours, depth
@@ -956,7 +957,7 @@ void Isel::rt_writes() {
         }
         if (a0) msg_mov(msg, hdr, vreg(out_v(color[0], 3), Type::kUD));
         for (uint32_t c = 0; c < 4; ++c)
-            msg_mov(msg, at + c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
+            msg_mov(msg, at + c * wr, color[r] == kNone ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
         for (uint32_t c = 0; p.dual_source && c < 4; ++c) msg_mov(msg, at + (4 + c) * wr, vreg(out_v(src1, c), Type::kUD));
         if (depth_out != kNone) msg_mov(msg, zat, vreg(out_v(depth_out, 0), Type::kUD));
         RtMsg rt;
