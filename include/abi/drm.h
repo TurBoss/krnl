@@ -494,6 +494,7 @@ constexpr uint32_t kPipeRsFlatShade     = 1u << 12; // colour inputs (primary, s
 constexpr uint32_t kPipeRsTwoSide       = 1u << 13; // colour inputs take the back colour outputs on back faces
 constexpr uint32_t kPipeRsLineStipple   = 1u << 14; // kPipeSetStipple line pattern; counter restarts per primitive
 constexpr uint32_t kPipeRsPolyStipple   = 1u << 15; // kPipeSetStipple pattern masks filled polygons
+constexpr uint32_t kPipeRsPointSmooth   = 1u << 16; // antialiased round points, without sprite coordinates
 
 constexpr uint32_t kPipeBlitColor   = 1u << 0;
 constexpr uint32_t kPipeBlitDepth   = 1u << 1;

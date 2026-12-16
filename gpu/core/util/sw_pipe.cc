@@ -98,7 +98,7 @@ struct Tri {
     float lx, ly;       // line start (window) and stipple counter there
     uint32_t lcount;
     bool ymajor;
-    bool aa = false;    // antialiased line: coverage from the line rectangle
+    bool aa = false;    // antialiased line or point: coverage from the line rectangle or the point circle
     float ux, uy, len, lh, lstip; // unit direction, length, half width, stipple distance at the start
 };
 
@@ -440,7 +440,7 @@ struct Ctx {
     Rect32 r_tri{}, r_line{}, r_point{};
     float sx = 0, cx = 0, sy = 0, cy = 0, sz = 0, cz = 0, gxlo = 0, gxhi = 0, gylo = 0, gyhi = 0;
     float zlo = 0, zhi = 1, line_w = 1, line_aw = 1, point_size = 1;
-    bool line_aa = false;
+    bool line_aa = false, point_aa = false;
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
 
@@ -699,7 +699,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     half_z = rs.flags & abi::kPipeRsClipHalfZ, depth_clamp = rs.flags & abi::kPipeRsDepthClamp;
     fc_lower = rs.flags & abi::kPipeRsFragCoordLowerLeft, pc_lower = rs.flags & abi::kPipeRsPointSpriteLowerLeft;
     line_w = fm::clamp(fm::round_even(rs.line_width), 1.0f, kMaxWide);
-    line_aa = rs.flags & abi::kPipeRsLineSmooth;
+    line_aa = rs.flags & abi::kPipeRsLineSmooth, point_aa = rs.flags & abi::kPipeRsPointSmooth;
     line_aw = fm::clamp(rs.line_width, 1.0f, kMaxWide); // antialiased widths are not rounded
     point_size = fm::clamp(rs.point_size, 1.0f, kMaxWide);
 
@@ -1227,11 +1227,11 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
 }
 
 void Ctx::point(const Vtx* v, bool front, float offset) {
-    const float s = v->psize, h = s * 0.5f, x = v->win[0], y = v->win[1];
+    const float s = v->psize, h = s * 0.5f + (point_aa ? 1.0f : 0.0f), x = v->win[0], y = v->win[1];
     const float cxs[4] = {x - h, x + h, x + h, x - h}, cys[4] = {y - h, y - h, y + h, y + h};
     Tri t;
     t.flat = attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &r_point;
-    t.px = x, t.py = y, t.psize = s;
+    t.px = x, t.py = y, t.psize = s, t.aa = point_aa;
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
         for (int k = 0; k < 3; ++k) {
@@ -1363,13 +1363,21 @@ float line_coverage(const Tri& t, const pipe::Raster& rs, int32_t x, int32_t y) 
     return across * along;
 }
 
+// Antialiased point (GL 2.1 section 3.3.2): the coverage ramps from 1 one pixel inside the circle to 0 at its
+// edge by the distance of the pixel centre, as Mesa's draw module approximates the area
+float point_coverage(const Tri& t, int32_t x, int32_t y) {
+    const float dx = static_cast<float>(x) + 0.5f - t.px, dy = static_cast<float>(y) + 0.5f - t.py;
+    return fm::clamp(t.psize * 0.5f - fm::sqrt(dx * dx + dy * dy), 0.0f, 1.0f);
+}
+
 void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, const float* b1, const float* b2) {
     // Stipples (GL 2.1 sections 3.4.2, 3.5.6): the line counter counts fragments along the major axis
     const pipe::Raster& rs = st->rs;
     float aa_cov[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     if (t.aa) {
         for (uint32_t l = 0; l < 4; ++l)
-            if (cov >> l & 1 && !(aa_cov[l] = line_coverage(t, rs, qx + int32_t(l & 1), qy + int32_t(l >> 1))))
+            if (cov >> l & 1 && !(aa_cov[l] = t.kind == kPrimPoint ? point_coverage(t, qx + int32_t(l & 1), qy + int32_t(l >> 1))
+                                                                   : line_coverage(t, rs, qx + int32_t(l & 1), qy + int32_t(l >> 1))))
                 cov &= ~(1u << l);
     } else if (t.kind == kPrimLine && (rs.flags & abi::kPipeRsLineStipple)) {
         for (uint32_t l = 0; l < 4; ++l) {
@@ -1444,7 +1452,7 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
     }
     if (ds_on && !early && !(mask = ds.quad(ds, zp, z, mask, t.front))) return;
     if (samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
-    // Antialiased lines multiply the fragment alpha by the coverage, once per colour output
+    // Antialiased lines and points multiply the fragment alpha by the coverage, once per colour output
     if (t.aa)
         for (uint32_t i = 0; i < nrt; ++i) {
             bool seen = false;

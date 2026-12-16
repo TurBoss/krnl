@@ -610,9 +610,11 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     pb.mthd(k3d, mLineStippleData, uint32_t{rs.line_pattern} << 8 | (rs.line_factor - 1u));
     pb.mthd(k3d, mPointSize, fu(rs.point_size));
     // Sprite coordinates from the upper left; the FP flips t for kPipeRsPointSpriteLowerLeft (aux_words)
-    pb.mthd(k3d, mPointSprite, (f & abi::kPipeRsPointSprite) ? 1 : 0);
+    // Smooth points rasterize without sprite coordinates, as nv50 gets them from Mesa (never both enabled)
+    const bool smooth = f & abi::kPipeRsPointSmooth;
+    pb.mthd(k3d, mPointSprite, (f & abi::kPipeRsPointSprite) && !smooth ? 1 : 0);
     pb.mthd(k3d, mPointSpriteCtrl, 0x10);
-    pb.mthd(k3d, mPointSmooth, 0);
+    pb.mthd(k3d, mPointSmooth, smooth ? 1 : 0);
     auto poly = [](abi::PipePolyMode m) {
         return m == abi::PipePolyMode::kPoint ? 0x1b00u : m == abi::PipePolyMode::kLine ? 0x1b01u : 0x1b02u;
     };
