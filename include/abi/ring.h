@@ -15,7 +15,8 @@ inline constexpr size_t   kPathMax = 4096;    // POSIX PATH_MAX (including NUL)
 inline constexpr size_t   kNameMax = 255;     // POSIX NAME_MAX
 inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint
 inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, kErrAgain when idle
-inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait -> 0
+inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait; 0 if it was pending already
+inline constexpr uint32_t kIrqAny = 0xFFFFFFFFu; // kIrqWait handle, kIpcRecvWakeIrq aux[0]: every line the task claimed
 inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at most aux[1] ms -> kErrAgain
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
@@ -40,7 +41,8 @@ enum class OpCode : uint8_t {
                      // aux[0] = uint64_t* va_out, aux[1] = uint64_t* bytes_out (mapped length) -> 0;
                      // re-mapping a mapped id returns its VA
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
-    kDmaAlloc  = 13, // capability-gated: maps 4 KiB DMA page at addr, writes uint64_t phys to aux[0]
+    kDmaAlloc  = 13, // capability-gated: maps len bytes of contiguous DMA memory at addr, writes uint64_t phys to aux[0];
+                     // addr 0 = kernel first fit, uint64_t VA to aux[1]; aux[2] = highest end address (0 = any)
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
     kIrqClaim  = 15, // capability-gated: claims hardware IRQ (handle = irq) -> 0
     kIrqPoll   = 16, // returns pending IRQ count for claimed IRQ (handle = irq)
@@ -190,7 +192,7 @@ struct BlkDevInfo {
     uint32_t io_port; // Non-zero for VirtIO-PCI legacy I/O-port transport
     uint64_t mmio_va; // Mapped VA including sub-page offset (e.g., 0x200 on aarch64)
     uint32_t irq;     // Delegated hardware IRQ (or 0 if polled)
-    uint32_t reserved;
+    uint32_t pci_bdf; // pci_encode_bdf address + 1 if the device is a PCI function (0 = none)
 };
 
 struct FbBootInfo {
@@ -209,7 +211,7 @@ inline constexpr uint32_t kWaitCpuTicks = 2u;
 
 struct StatInfo {
     uint32_t inode;
-    uint32_t kind;   // 1 = file, 2 = directory, 3 = symbolic link
+    uint32_t kind;   // 1 = file, 2 = directory, 3 = symbolic link, 4 = stream or generated text without a size
     uint32_t size;   // byte size
     uint32_t blocks; // 512-byte sectors allocated
 };

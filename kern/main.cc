@@ -70,10 +70,15 @@ size_t g_shm_free_hint = 0;
 uint32_t g_zero_copy_writes = 0;
 
 constexpr size_t kMaxDelegatedIrqs = 128;
+constexpr int32_t kBlockedAnyIrq = -2; // Task::blocked_irq: every line the task has claimed
 volatile uint32_t g_irq_pending_mask[kMaxDelegatedIrqs];
 uint32_t g_irq_owner[kMaxDelegatedIrqs];
 uint64_t g_irq_fire_tick[kMaxDelegatedIrqs];
 constexpr uint64_t kIrqShareGraceTicks = 2;
+constexpr uint32_t kIrqEarlyPerTick = 32;
+uint64_t g_irq_early_tick[kMaxDelegatedIrqs];
+uint32_t g_irq_early[kMaxDelegatedIrqs];    // unmasked this often in that tick with an owner outstanding
+uint32_t g_irq_held[kMaxDelegatedIrqs / 32]; // lines the timer opens after the grace period
 
 // Lock-free SPSC inter-core message ring for multi-kernel SMP messaging.
 struct InterCoreMsg {
@@ -718,6 +723,15 @@ uint32_t pci_decode_bits(const PciDevice& d) {
         bits |= (b.flags & abi::kPciBarIo) ? abi::kPciCmdIoSpace : abi::kPciCmdMemSpace;
     }
     return bits;
+}
+
+// The memory of a released device goes back to the system, so it must not master the bus any more.
+void pci_stop_dma(PciDevice& d) {
+    if (!g_hal || !g_hal->pci_read32 || !g_hal->pci_write32) return;
+    const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
+    if (!(cmd & abi::kPciCmdBusMaster)) return;
+    d.cmd = static_cast<uint16_t>(cmd & ~abi::kPciCmdBusMaster);
+    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
 }
 
 // Memory windows a bridge forwards downstream; BARs outside of them are unreachable.
@@ -1825,7 +1839,7 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
         {"/srv/cons",  "/dev/cons", false},
         {"/srv/blk",   "/dev/blk0", false},
         {"/srv/fs",    "/fs",       true},
-        {"/srv/net",   "/net/tcp",  true},
+        {"/srv/net",   "/net",      true},
         {"/srv/tmpfs", "/tmp/note", false},
         {"/srv/svc",   "/proc/svc", false},
     };
@@ -2621,7 +2635,7 @@ int32_t emit_read_span(const abi::Sqe& sqe, const void* data, size_t rem, bool n
 }
 
 int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true) {
-    const size_t file_off = ((sqe.flags & abi::kSqeFlagShm) != 0) ? static_cast<size_t>(sqe.aux[1]) : 0u;
+    const size_t file_off = static_cast<size_t>(sqe.aux[1]);
     if (file_off >= data_len) {
         return 0;
     }
@@ -2803,6 +2817,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     return abi::kErrPerm;
                 }
                 if (is_unbind) {
+                    pci_stop_dma(d);
                     d.driver[0] = '\0';
                     d.owner_pid = 0;
                     return static_cast<int32_t>(n);
@@ -4217,13 +4232,39 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     return static_cast<int32_t>(sizeof(msg));
 }
 
-// Shared lines unmask once every owner serviced its device since the last interrupt, or after a grace
-// period so an owner that rarely waits cannot hold the line masked.
+// Shared lines unmask once every owner serviced its device since the last interrupt. An owner that does not
+// wait may have nothing to service, so they also open early, but seldom enough to bound an interrupt storm.
 void irq_unmask_if_serviced(uint32_t irq) {
     const uint32_t outstanding = __atomic_load_n(&g_irq_pending_mask[irq], __ATOMIC_ACQUIRE) & g_irq_owner[irq];
-    if (outstanding == 0 || g_timer_ticks >= g_irq_fire_tick[irq] + kIrqShareGraceTicks) {
-        g_hal->irq_enable(static_cast<hal::IrqId>(irq));
+    const uint64_t grace_end = g_irq_fire_tick[irq] + kIrqShareGraceTicks;
+    if (outstanding != 0 && g_timer_ticks < grace_end) {
+        if (g_irq_early_tick[irq] != g_timer_ticks) {
+            g_irq_early_tick[irq] = g_timer_ticks;
+            g_irq_early[irq] = 0;
+        }
+        if (g_irq_early[irq] >= kIrqEarlyPerTick) {
+            g_irq_held[irq / 32u] |= 1u << (irq % 32u);
+            note_timer_deadline(grace_end);
+            return;
+        }
+        ++g_irq_early[irq];
     }
+    g_irq_held[irq / 32u] &= ~(1u << (irq % 32u));
+    g_hal->irq_enable(static_cast<hal::IrqId>(irq));
+}
+
+// Opens the held lines whose grace period is over and returns the end of the next one, 0 without any.
+uint64_t irq_release_held() {
+    uint64_t next = 0;
+    for (uint32_t w = 0; w < kMaxDelegatedIrqs / 32u; ++w) {
+        for (uint32_t m = g_irq_held[w]; m != 0; m &= m - 1u) {
+            const uint32_t irq = w * 32u + static_cast<uint32_t>(__builtin_ctz(m));
+            const uint64_t grace_end = g_irq_fire_tick[irq] + kIrqShareGraceTicks;
+            if (g_timer_ticks >= grace_end) irq_unmask_if_serviced(irq);
+            else if (next == 0 || grace_end < next) next = grace_end;
+        }
+    }
+    return next;
 }
 
 // Consumes the caller's pending interrupt; true when one was pending.
@@ -4233,44 +4274,64 @@ bool irq_consume(uint32_t irq, uint32_t bit) {
     return true;
 }
 
+// Consumes what is pending on every line the caller claimed, or only opens the lines it has serviced.
+bool irq_consume_any(uint32_t bit) {
+    bool any = false;
+    for (uint32_t irq = 1; irq < kMaxDelegatedIrqs; ++irq) {
+        if ((g_irq_owner[irq] & bit) != 0) any |= irq_consume(irq, bit);
+    }
+    return any;
+}
+
+void irq_unmask_owned(uint32_t bit) {
+    for (uint32_t irq = 1; irq < kMaxDelegatedIrqs; ++irq) {
+        if ((g_irq_owner[irq] & bit) != 0) irq_unmask_if_serviced(irq);
+    }
+}
+
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(abi::IpcMsg)) {
         return abi::kErrInval;
     }
     if (sqe.handle == abi::kIpcRecvAny) {
+        // A wait that ends for another reason than its timeout must not leave the deadline to the next one.
+        const auto ended = [t](int32_t status) {
+            t->sleep_until_tick = 0;
+            return status;
+        };
         for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
             const uint32_t i = __builtin_ctzll(mask);
             ServiceEndpoint& svc = g_services[i];
             if (svc.active && svc.owner_task_idx == current_idx_ref() && svc.head != svc.tail) {
-                return dequeue_ipc_msg(i, static_cast<hal::VirtAddr>(sqe.addr));
+                return ended(dequeue_ipc_msg(i, static_cast<hal::VirtAddr>(sqe.addr)));
             }
         }
         const bool kcons_owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) == static_cast<int32_t>(t->id);
         if (kcons_owner) g_kcons_waiting = false;
         const bool wake_klog = kcons_owner && (sqe.op_flags & abi::kIpcRecvWakeKlog) != 0;
-        if (wake_klog && __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u) return 0;
+        if (wake_klog && __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u) return ended(0);
         if ((sqe.op_flags & abi::kIpcRecvNoWait) != 0) {
-            return abi::kErrAgain; // Non-blocking poll for batched server drain
+            return ended(abi::kErrAgain); // Non-blocking poll for batched server drain
         }
         // The re-run after the timer ended the wait reports the timeout instead of blocking anew
         const bool timed = (sqe.op_flags & abi::kIpcRecvTimeout) != 0 && sqe.aux[1] != 0;
         if (timed && t->sleep_until_tick != 0 && t->sleep_op == sqe.opcode && g_timer_ticks >= t->sleep_until_tick) {
-            t->sleep_until_tick = 0;
             t->blocked_svc_idx = -1;
-            return abi::kErrAgain;
+            return ended(abi::kErrAgain);
         }
         int32_t wake_irq = -1;
         uint32_t irq_bit = 0;
         if ((sqe.op_flags & abi::kIpcRecvWakeIrq) != 0) {
             const uint64_t irq = sqe.aux[0];
             const uint32_t slot = static_cast<uint32_t>(t - g_tasks);
-            if (irq == 0 || irq >= kMaxDelegatedIrqs || slot >= 32 || (g_irq_owner[irq] & (1u << slot)) == 0) {
+            const bool any = irq == abi::kIrqAny;
+            if (slot >= 32 || (!any && (irq == 0 || irq >= kMaxDelegatedIrqs || (g_irq_owner[irq] & (1u << slot)) == 0))) {
                 return abi::kErrPerm;
             }
-            wake_irq = static_cast<int32_t>(irq);
+            wake_irq = any ? kBlockedAnyIrq : static_cast<int32_t>(irq);
             irq_bit = 1u << slot;
             // A pending IRQ ends the wait at once; the line stays masked until the device was serviced.
-            if (irq_consume(static_cast<uint32_t>(irq), irq_bit)) return 0;
+            if (any ? irq_consume_any(irq_bit) : irq_consume(static_cast<uint32_t>(irq), irq_bit)) return ended(0);
         }
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -2;
@@ -4286,9 +4347,11 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             t->sleep_op = sqe.opcode;
             note_timer_deadline(t->sleep_until_tick);
         }
-        if (wake_irq >= 0) {
-            irq_unmask_if_serviced(static_cast<uint32_t>(wake_irq));
-            if (irq_consume(static_cast<uint32_t>(wake_irq), irq_bit)) {
+        if (wake_irq != -1) {
+            const bool any = wake_irq == kBlockedAnyIrq;
+            if (any) irq_unmask_owned(irq_bit);
+            else irq_unmask_if_serviced(static_cast<uint32_t>(wake_irq));
+            if (any ? irq_consume_any(irq_bit) : irq_consume(static_cast<uint32_t>(wake_irq), irq_bit)) {
                 t->state = TaskState::kRunnable;
                 t->blocked_svc_idx = -1;
                 t->blocked_irq = -1;
@@ -4470,10 +4533,12 @@ int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, 
 void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& out) {
     const kern::pci::Bar& b = d.bars[n];
     out = abi::PciBar{b.addr, b.size, 0, 0, b.flags, 0};
-    if ((b.flags & abi::kPciBarIo) != 0u || b.size == 0 || b.addr == 0) return;
+    const bool io = (b.flags & abi::kPciBarIo) != 0u;
+    if ((io && g_boot->pci_io_phys == 0) || b.size == 0 || b.addr == 0) return;
     const uint64_t page_sz = g_boot->page_size;
-    const hal::PhysAddr pa = b.addr & ~(page_sz - 1u);
-    const uint64_t sub = b.addr - pa;
+    const uint64_t phys = io ? g_boot->pci_io_phys + b.addr : b.addr;
+    const hal::PhysAddr pa = static_cast<hal::PhysAddr>(phys & ~(page_sz - 1u));
+    const uint64_t sub = phys - pa;
     const bool pref = (b.flags & abi::kPciBarPrefetch) != 0u;
     const uint32_t attr = hal::kMapDevice | ((wc && pref) ? hal::kMapWriteCombine : 0u);
     uint64_t bytes = (sub + b.size + page_sz - 1u) & ~(page_sz - 1u);
@@ -4762,6 +4827,11 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             info.present = 1;
             info.io_port = dev_io;
         }
+        const uint64_t io_bar = dev_io ? dev_io : (g_boot->pci_io_phys && dev_phys > g_boot->pci_io_phys) ? dev_phys - g_boot->pci_io_phys : 0;
+        for (size_t i = 0; io_bar && i < g_pci_devs.size(); ++i) {
+            const PciDevice& d = g_pci_devs[i];
+            if ((d.bars[0].flags & abi::kPciBarIo) && d.bars[0].addr == io_bar) info.pci_bdf = abi::pci_encode_bdf(d.bus, d.slot, d.func) + 1u;
+        }
         if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
             return abi::kErrPerm;
         }
@@ -5017,6 +5087,14 @@ bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages)
     return va_range_conflict(vm_task(t), start_va, bytes, &next);
 }
 
+// Contiguous pages that end at or below `limit` (0 = anywhere), for devices with short DMA addresses.
+hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit) {
+    const hal::PhysAddr pa = g_pmm.alloc_contiguous(num_pages);
+    if (pa == 0 || limit == 0 || static_cast<uint64_t>(pa) + num_pages * g_boot->page_size <= limit) return pa;
+    g_pmm.free_contiguous(pa, num_pages);
+    return g_pmm.alloc_contiguous_below(num_pages, static_cast<hal::PhysAddr>(limit), 0);
+}
+
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->id)) {
         return abi::kErrPerm;
@@ -5069,7 +5147,14 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (num_pages > 64 || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
     }
-    const hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
+    hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
+    if (base_va == 0) {
+        const hal::VirtAddr lo = vm_task(t).vm.mmap_base ? vm_task(t).vm.mmap_base : default_mmap_base();
+        if (sqe.aux[1] == 0) return abi::kErrInval;
+        if (!find_free_va_range(t, lo, num_pages * page_sz, user_mmap_limit(), &base_va)) return abi::kErrNoMem;
+        const uint64_t va_out = base_va;
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &va_out, sizeof(va_out))) return abi::kErrPerm;
+    }
     const hal::VirtAddr uend = g_boot->user_vbase + g_boot->user_vsize;
     if (base_va < g_boot->user_vbase || base_va >= uend ||
         num_pages * static_cast<size_t>(page_sz) > static_cast<size_t>(uend - base_va)) {
@@ -5085,7 +5170,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     // op_flags == 2: 24-bit ISA DMA allocation (< 16 MiB, not crossing a 64 KiB boundary).
     const hal::PhysAddr pa = (sqe.op_flags == 2)
         ? g_pmm.alloc_contiguous_below(num_pages, 0x01000000u, 0x10000u)
-        : g_pmm.alloc_contiguous(num_pages);
+        : dma_alloc_pages(num_pages, sqe.aux[2]);
     if (pa == 0) {
         return abi::kErrNoMem;
     }
@@ -5504,6 +5589,7 @@ void release_pci_bindings(uint32_t pid) {
     if (pid == 0) return;
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {
         if (g_pci_devs[i].owner_pid != pid) continue;
+        pci_stop_dma(g_pci_devs[i]);
         g_pci_devs[i].owner_pid = 0;
         g_pci_devs[i].driver[0] = '\0';
     }
@@ -7630,12 +7716,13 @@ int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe) {
 int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const hal::IrqId irq = sqe.handle;
     const uint32_t slot = static_cast<uint32_t>(t - g_tasks);
-    if (irq >= kMaxDelegatedIrqs || slot >= 32 || (g_irq_owner[irq] & (1u << slot)) == 0) {
+    const bool any = irq == abi::kIrqAny;
+    if (slot >= 32 || (!any && (irq >= kMaxDelegatedIrqs || (g_irq_owner[irq] & (1u << slot)) == 0))) {
         return abi::kErrPerm;
     }
     const uint32_t bit = 1u << slot;
     ++g_perf_irq_waits;
-    if (irq_consume(irq, bit)) {
+    if (any ? irq_consume_any(bit) : irq_consume(irq, bit)) {
         ++g_perf_irq_hits;
         t->sleep_until_tick = 0;
         return 1;
@@ -7656,9 +7743,10 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
     }
     t->state = TaskState::kBlocked;
-    t->blocked_irq = static_cast<int32_t>(irq);
-    irq_unmask_if_serviced(irq);
-    if (irq_consume(irq, bit)) {
+    t->blocked_irq = any ? kBlockedAnyIrq : static_cast<int32_t>(irq);
+    if (any) irq_unmask_owned(bit);
+    else irq_unmask_if_serviced(irq);
+    if (any ? irq_consume_any(bit) : irq_consume(irq, bit)) {
         t->state = TaskState::kRunnable;
         t->blocked_irq = -1;
         t->sleep_until_tick = 0;
@@ -8511,6 +8599,7 @@ void on_timer_tick() {
             const uint32_t t32 = (tk > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(tk);
             if (next_earliest == 0u || t32 < next_earliest) next_earliest = t32;
         };
+        track_wake(irq_release_held());
         for (size_t i = 0; i < g_task_count; ++i) {
             bool woke = false;
             if (g_tasks[i].state == TaskState::kBlocked &&
@@ -8992,7 +9081,8 @@ void on_irq(hal::IrqId irq) {
         __atomic_fetch_or(&g_irq_pending_mask[irq], g_irq_owner[irq], __ATOMIC_ACQ_REL);
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kBlocked &&
-                g_tasks[i].blocked_irq == static_cast<int32_t>(irq)) {
+                (g_tasks[i].blocked_irq == static_cast<int32_t>(irq) ||
+                 (g_tasks[i].blocked_irq == kBlockedAnyIrq && i < 32 && (g_irq_owner[irq] & (1u << i)) != 0))) {
                 g_tasks[i].state = TaskState::kRunnable;
                 g_tasks[i].blocked_irq = -1;
                 g_tasks[i].blocked_svc_idx = -1;
