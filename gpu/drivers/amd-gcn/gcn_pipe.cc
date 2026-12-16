@@ -253,6 +253,22 @@ uint8_t compose_swz(const uint8_t fmt_swz[4], uint8_t swz_enum) {
     }
 }
 
+// SQ_RSRC_IMG_* type of a binding, 0 for targets the draws do not sample: the stored arrays keep an array type
+// under 1D and 2D views (si_tex_dim takes the resource target unless the view is a cube)
+uint32_t img_type(const P::Texture& t) {
+    const bool layered = t.depth > 1u || t.first_layer;
+    switch (t.target) {
+        case abi::PipeTexTarget::k1D:        return layered ? kGcnImgType1DArray : kGcnImgType1D;
+        case abi::PipeTexTarget::k2D:        return layered ? kGcnImgType2DArray : kGcnImgType2D;
+        case abi::PipeTexTarget::k3D:        return kGcnImgType3D;
+        case abi::PipeTexTarget::k1DArray:   return kGcnImgType1DArray;
+        case abi::PipeTexTarget::k2DArray:   return kGcnImgType2DArray;
+        case abi::PipeTexTarget::kCube:
+        case abi::PipeTexTarget::kCubeArray: return kGcnImgTypeCube;
+        default:                             return 0u;
+    }
+}
+
 void write_vsharp(volatile uint32_t* dst, uint64_t mc, uint32_t stride, uint32_t num_records,
                   uint32_t data_fmt, uint32_t num_fmt, const uint8_t swz[4]) {
     dst[0] = abi::cpu_to_le32(static_cast<uint32_t>(mc & 0xFFFFFFFFu));
@@ -271,11 +287,13 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp |
-                 abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatInstancing;
+                 abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatInstancing |
+                 abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
+                 abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
     c.max_tex3d_size = 2048u;
-    c.max_layers = 1u;
+    c.max_layers = 2048u; // GFX6-8 (Mesa max_texture_array_layers)
     c.max_fs_units = kPipeMaxUnits;
     c.max_vs_units = kPipeMaxUnits;
     c.max_targets = kPipeMaxTargets;
@@ -438,9 +456,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
             if (u >= kPipeMaxUnits) return no(d, "texture unit", u);
             const P::TexBinding& tb = st.tex[stg][u];
             if (!tb.bound()) continue;
-            if (tb.tex.target != abi::PipeTexTarget::k1D &&
-                tb.tex.target != abi::PipeTexTarget::k2D &&
-                tb.tex.target != abi::PipeTexTarget::k3D) return no(d, "texture target", pipe_ev(tb.tex.target));
+            if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
             if (!map_tex_fmt(tb.tex.fmt).valid || map_tex_fmt(tb.tex.fmt).internal)
                 return no(d, "texture format", pipe_ev(tb.tex.fmt));
         }
@@ -558,7 +574,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const ImgFmtDesc tf = map_tex_fmt(tb.tex.fmt);
             if (!tf.valid) continue;
 
-            const uint32_t depth = (tb.tex.target == abi::PipeTexTarget::k3D && tb.tex.depth > 0u) ? tb.tex.depth : 1u;
+            const uint32_t depth = tb.tex.depth > 0u ? tb.tex.depth : 1u; // 3D slices or stored layers
             const uint32_t src_stride = tb.tex.pitch ? tb.tex.pitch : tb.tex.width * tf.bpp;
             uint32_t pitch_px = src_stride / tf.bpp;
             uint64_t tex_mc = d->vram_mc_base + tb.tex.mem.vram;
@@ -606,8 +622,14 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint8_t s1 = compose_swz(tf.swz, tb.tex.swizzle[1]);
             const uint8_t s2 = compose_swz(tf.swz, tb.tex.swizzle[2]);
             const uint8_t s3 = compose_swz(tf.swz, tb.tex.swizzle[3]);
-            const uint32_t hw_type = (tb.tex.target == abi::PipeTexTarget::k1D) ? 8u
-                                   : (tb.tex.target == abi::PipeTexTarget::k3D) ? 10u : 9u;
+            const uint32_t hw_type = img_type(tb.tex);
+            // Arrays: DEPTH counts the stored layers (cubes for TYPE CUBE), BASE_ARRAY..LAST_ARRAY the view's
+            // (si_make_texture_descriptor; cube views keep LAST_ARRAY = BASE_ARRAY)
+            const bool is3d = hw_type == kGcnImgType3D, cube = hw_type == kGcnImgTypeCube;
+            const uint32_t first = is3d ? 0u : tb.tex.first_layer;
+            const uint32_t last = is3d || tb.tex.target == abi::PipeTexTarget::kCube ? first
+                                  : first + P::view_layers(tb.tex) - 1u;
+            const uint32_t t_depth = cube ? (depth / 6u ? depth / 6u : 1u) : depth;
 
             volatile uint32_t* t = ttab + u * 12u;
             const uint64_t base256 = tex_mc >> 8;
@@ -623,9 +645,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                     (static_cast<uint32_t>(s3) << 9) | (base_lvl << 12) | (last_lvl << 16) |
                                     ((db_tiled ? 0u : 9u) << 20) | // TILING_INDEX: 0 DB, 9 LINEAR_GENERAL
                                     ((last_lvl ? 1u : 0u) << 25) | // POW2_PAD of mip chains, as Mesa sets it
-                                    (hw_type << 28));  // TYPE: 8=1D, 9=2D, 10=3D
-            t[4] = abi::cpu_to_le32(((depth - 1u) & 0x1FFFu) | (((pitch_px - 1u) & 0x3FFFu) << 13));
-            t[5] = 0u;
+                                    (hw_type << 28));  // TYPE: SQ_RSRC_IMG_*
+            t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px - 1u) & 0x3FFFu) << 13));
+            t[5] = abi::cpu_to_le32((first & 0x1FFFu) | ((last & 0x1FFFu) << 13)); // BASE_ARRAY, LAST_ARRAY
             t[6] = 0u;
             t[7] = 0u;
 
@@ -638,7 +660,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint32_t min_f = (tb.samp.min == abi::PipeFilter::kLinear) ? 1u : 0u;
             const uint32_t cmp_f = (tb.samp.compare != abi::kPipeNone)
                                        ? map_cmp(static_cast<abi::PipeCompare>(tb.samp.compare)) : 0u;
-            sm[0] = abi::cpu_to_le32(cl_x | (cl_y << 3) | (cl_z << 6) | (cmp_f << 12)); // DEPTH_COMPARE_FUNC
+            sm[0] = abi::cpu_to_le32(cl_x | (cl_y << 3) | (cl_z << 6) | (cmp_f << 12) | // DEPTH_COMPARE_FUNC
+                                     (tb.samp.cube_faces ? (1u << 28) : 0u));          // DISABLE_CUBE_WRAP
             // LOD clamp (u4.8) and MIP_FILTER (NONE / POINT / LINEAR) for mip chains; others sample level 0
             auto lod8 = [](float v) { return v > 0.0f ? (v < 15.0f ? static_cast<uint32_t>(v * 256.0f) : 15u << 8) : 0u; };
             const uint32_t mip_f = !last_lvl || tb.samp.mip == abi::PipeMipFilter::kNone ? 0u
