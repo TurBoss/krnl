@@ -30,7 +30,7 @@
 // - TexBinding::kind tells libvk what to bind on a unit (all read with Txf / Txs at lod 0):
 //   kInputAttachment: the attachment view as k2D, read at ivec2(FragCoord.xy) + offset;
 //   kStorageImage: the image view; cube and cube array views are bound as k2DArray of their faces;
-//   kTexelBuffer: a k1D texture holding the VkBufferView range (width = texel count, format of the view).
+//   kTexelBuffer: a kBuffer texture holding the VkBufferView range (width = texel count, format of the view).
 // - Compute shaders access storage buffers, storage images and storage texel buffers directly: storage buffers get
 //   IR storage buffer bindings and storage images / texel buffers IR image units, each ranked from 0 by (set,
 //   binding, element) of the ones used (SpirvReflection::sbufs / images). Size queries of storage images also

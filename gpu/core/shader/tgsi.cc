@@ -31,6 +31,7 @@ struct Text {
 const char* tex_name(TexTarget t) {
     switch (t) {
     case TexTarget::k1D: return "1D";
+    case TexTarget::kBuffer: return "BUFFER";
     case TexTarget::k2D: return "2D";
     case TexTarget::k3D: return "3D";
     case TexTarget::kCube: return "CUBE";
