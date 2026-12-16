@@ -211,15 +211,16 @@ constexpr uint32_t kMaxPayload = (static_cast<uint32_t>(kGlCsBytes) - 64u) & ~15
 
 void push_words(const uint32_t* w, uint32_t n) {
     cs_reserve(n * 4u);
-    for (uint32_t i = 0; i < n; ++i) cs_push(w[i]);
+    GlContext& g = ctx();
+    uint8_t* d = cs_buf() + g.cs_pos;
+    for (uint32_t i = 0; i < n; ++i) abi::wr_le32(d + i * 4u, w[i]);
+    g.cs_pos += n * 4u;
 }
 
 // Emits w unless it equals the last command sent under key.
 void emit(uint32_t key, const uint32_t* w, uint32_t n) {
     Vec<uint32_t>& c = S()->cache[key];
-    bool same = c.size() == n;
-    for (uint32_t i = 0; same && i < n; ++i) same = c[i] == w[i];
-    if (same) return;
+    if (c.size() == n && !__builtin_memcmp(c.data(), w, n * 4u)) return;
     // The pending draw goes first and may set the same keys
     if (ctx().imm_pending) glsl_flush_pending();
     c.clear();
@@ -3075,9 +3076,22 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         uint32_t v; __builtin_memcpy(&v, src + i * 4u, 4); return v;
     };
     uint32_t lo = 0xffffffffu, hi = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t v = at(i);
-        lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+    // One loop per index type so the range scan vectorizes
+    auto range = [&](const auto* q) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t v = q[i];
+            lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+        }
+    };
+    if (ib == 1 || (reinterpret_cast<uintptr_t>(src) & (ib - 1u))) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t v = at(i);
+            lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+        }
+    } else if (ib == 2) {
+        range(reinterpret_cast<const uint16_t*>(src));
+    } else {
+        range(reinterpret_cast<const uint32_t*>(src));
     }
     abi::PipePrim prim;
     if (!native_prim(mode, prim)) {
