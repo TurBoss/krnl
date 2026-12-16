@@ -644,7 +644,7 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
             out.sampler(gather_unit[i.unit], i.target, ret);
             l.gather(i);
         }
-        else if (i.op == Op::kLodq) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
+        else if (i.op == Op::kLodq && lod_binding != kKeepLodq) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
         else out.code.push(i);
     }
     if (units) out.cbuf(lod_binding, units * kLodqVec4sPerUnit);
@@ -669,14 +669,18 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
     for (uint32_t i = 0; i < in.inputs.size(); ++i)
         if (in.inputs[i].sem == Sem::kInvocationId) inv = i;
     // RET inside a loop of the body leaves through a flag tested after each loop
-    bool nested_ret = false;
+    bool nested_ret = false, emit_loop = false;
+    uint32_t emits = 0;
     for (uint32_t i = 0, depth = 0; i < in.code.size(); ++i) {
         const Op op = in.code[i].op;
         depth += op == Op::kLoop, depth -= op == Op::kEndLoop;
         nested_ret = nested_ret || (op == Op::kRet && depth);
+        emits += op == Op::kEmit, emit_loop = emit_loop || (op == Op::kEmit && depth);
     }
-    const uint32_t cnt = out.temp(), cond = out.temp(), done = nested_ret ? out.temp() : 0;
-    const uint32_t c = out.imm_u(~0u, 1, n, 0);
+    // gs_max_vertices holds for each run: count where one may emit more
+    const bool counted = emit_loop || emits > in.gs_max_vertices;
+    const uint32_t cnt = out.temp(), cond = out.temp(), done = nested_ret ? out.temp() : 0, verts = counted ? out.temp() : 0;
+    const uint32_t c = out.imm_u(~0u, 1, n, 0), room = counted ? out.imm_u(in.gs_max_vertices, 0, 0, 0) : 0;
     out.emit(Op::kMov, rdst(cnt, 1), msrc(c, swz_rep(0)));
     out.emit(Op::kLoop);
     out.emit(Op::kEndPrim);
@@ -686,6 +690,7 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
     out.emit(Op::kBreak);
     out.emit(Op::kEndIf);
     if (nested_ret) out.emit(Op::kMov, rdst(done, 1), msrc(c, swz_rep(3)));
+    if (counted) out.emit(Op::kMov, rdst(verts, 1), msrc(c, swz_rep(3)));
     uint32_t depth = 0;
     for (const Inst& i : in.code) {
         if (i.op == Op::kRet) {
@@ -696,6 +701,14 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
         Inst t = i;
         for (Src& sr : t.src)
             if (sr.file == File::kInput && sr.index == inv && sr.rel == kNoRel) sr.file = File::kTemp, sr.index = cnt, sr.buf = 0;
+        if (counted && i.op == Op::kEmit) {
+            out.emit(Op::kULt, rdst(cond, 1), rsrc(verts, swz_rep(0)), msrc(room, swz_rep(0)));
+            out.emit(Op::kIf, {}, rsrc(cond, swz_rep(0)));
+            out.code.push(t);
+            out.emit(Op::kIAdd, rdst(verts, 1), rsrc(verts, swz_rep(0)), msrc(c, swz_rep(1)));
+            out.emit(Op::kEndIf);
+            continue;
+        }
         out.code.push(t);
         depth += i.op == Op::kLoop;
         if (i.op != Op::kEndLoop) continue;
@@ -1023,7 +1036,7 @@ bool validate(const Module& m, const char** err) {
     const bool cs = m.stage == Stage::kCompute;
     const uint64_t threads = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
     if (cs ? (!threads || threads > kMaxLocal || m.shared_bytes > kMaxShared || m.shared_bytes % 4 || !m.outputs.empty())
-           : (threads != 1 || m.shared_bytes || !m.sbufs.empty() || !m.images.empty()))
+           : (threads != 1 || m.shared_bytes || !m.images.empty()))
         return fail("bad compute declaration");
     if (m.sbufs.size() > kMaxSbufs || m.images.size() > kMaxImages) return fail("too many storage resources");
     for (size_t i = 0; i < m.sbufs.size(); ++i) {
@@ -1089,7 +1102,7 @@ bool validate(const Module& m, const char** err) {
         if (oi.cls == OpClass::kMem) {
             const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
             const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
-            if (!cs) return fail("compute-only op");
+            if (!cs && !g) return fail("compute-only op"); // storage buffers in every stage, writes as the caps allow
             if ((g && !sbuf_ok(m, in)) || (img && !image_ok(m, in))) return fail("undeclared or read-only resource");
             if (!g && !img && !m.shared_bytes) return fail("shared memory access without shared memory");
             if (in.atom > AtomOp::kCmpXchg) return fail("bad atomic op");

@@ -19,6 +19,7 @@ inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, k
 inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait; 0 if it was pending already
 inline constexpr uint32_t kIrqAny = 0xFFFFFFFFu; // kIrqWait handle, kIpcRecvWakeIrq aux[0]: every line the task claimed
 inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at most aux[1] ms -> kErrAgain
+inline constexpr uint32_t kIpcRecvLazy = 32u; // with kIpcRecvTimeout: the timeout wakes no idle CPU, it waits for one that has work
 inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
 inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
@@ -64,7 +65,8 @@ enum class OpCode : uint8_t {
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
     kShmUnmap  = 28, // handle = shm_id: drops the caller's mapping and creator/pin reference, frees at refcount 0 -> 0
     kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
-    kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
+    kPoll      = 30, // waits for events of descriptors (addr = PollFd*, len = count) for op_flags ms, 0 = only looks,
+                     // kPollForever = no limit -> ready count, kErrIntr: a signal was handled
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
     kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
     kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0;
@@ -87,7 +89,7 @@ enum class OpCode : uint8_t {
                        // (kErrTooBig when it has CPUs above 30). Else addr/len = uint32_t[] mask, op_flags = kAffinityGet/Set;
                        // get returns the full mask size in bytes
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
-    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free) -> newfd
+    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open; kDupLowest = lowest free from aux[0] on) -> newfd
     kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
     kAdvise      = 51, // madvise/msync: addr=va, len=bytes, op_flags=AdviseOp -> 0
     kFtruncate   = 52, // handle = writable fd, offset = new byte length
@@ -96,6 +98,11 @@ enum class OpCode : uint8_t {
     kThreadExit  = 55, // ends the calling thread, not for the first one; *(uint32_t*)addr = 0 and kFutexWake there (0 = none).
                        // kExit, faults and fatal signals end the whole process
     kGetId       = 56, // op_flags = 0: id of the process, 1: of the calling thread -> id
+    kDebug       = 57, // op_flags = DebugOp: controls another process, see docs/debugging.md
+    kReady       = 58, // kServePoll servers: handle = endpoint, addr = file_offset and len = fid of the kPoll message,
+                       // op_flags = the PollEvents that are true now -> 0, kErrNoEnt once nobody has the file open
+    kFileStatus  = 59, // handle = fd, op_flags = kStatusGet, or kStatusSet with the StatusFlags the open file shall have
+                       // -> its OpenFlags and StatusFlags
 };
 
 // kServe op_flags.
@@ -105,6 +112,9 @@ enum ServeFlags : uint32_t {
     kServeTerminal = 4u, // answers kIsatty for its descriptors
     kServeOpenNotify = 8u, // exact path: receives kOpen (file_offset = op_flags), replies fid or error
     kServeStreaming = 16u, // replies take as long as it takes, e.g. until an event: they do not time out
+    kServePoll = 32u, // tells when its files are ready: gets one kPoll message without reply for a file that is polled
+                      // (fid, file_offset) and calls kReady at once and on every change, before a reply that causes
+                      // one; requests may have kIpcFlagNonBlock
 };
 
 enum ProtFlags : uint32_t {
@@ -128,6 +138,7 @@ enum SqeFlags : uint8_t {
     kSqeFlagLink      = 1u << 1, // Linked SQE chain: retry on kErrAgain in-place, cancel rest on error
     kSqeFlagLastFd    = 1u << 2, // Substitute handle with fd produced by preceding kOpen in chain
     kSqeFlagWaitReply = 1u << 3, // Synchronous kWrite: block until server sends kIpcReply
+    kSqeFlagNonBlock  = 1u << 4, // kRead, kWrite: kErrWouldBlock instead of waiting, as on a kStatusNonBlock file
 };
 
 enum OpenFlags : uint32_t {
@@ -139,6 +150,14 @@ enum OpenFlags : uint32_t {
     kOpenExisting = 1u << 7, // suppress implicit creation by legacy write opens
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
 };
+
+// kFileStatus result above the OpenFlags. Descriptors made by kDup2, kFork and kSpawn share the status.
+enum StatusFlags : uint32_t {
+    kStatusNonBlock = 1u << 24,
+    kStatusPipe     = 1u << 25, // a pipe or socket pair
+};
+inline constexpr uint32_t kStatusGet = 0u;
+inline constexpr uint32_t kStatusSet = 1u << 31;
 
 // Optional creation permissions for kOpen and kMkdir. Older clients use server defaults.
 inline constexpr uint32_t kCreateMode = 1u << 6;
@@ -243,6 +262,8 @@ enum PollEvents : uint16_t {
     kPollNval = 1u << 3,
 };
 
+inline constexpr uint32_t kPollForever = 0xFFFFFFFFu;
+
 struct PollFd {
     int32_t  fd;
     uint16_t events;
@@ -261,6 +282,62 @@ enum Signal : uint32_t {
     kSigTstp = 20,
 };
 
+// kDebug op_flags. handle = id of the process, or of one of its threads; attaching needs kCapSuper, or the process
+// is a child with no rights beyond those of the caller. All else needs the attachment. docs/debugging.md
+enum class DebugOp : uint32_t {
+    kAttach = 1, // becomes the debugger and stops the process -> 0
+    kDetach = 2, // resumes it without a debugger, an event is dropped -> 0
+    kStop   = 3, // stops all threads -> 0; kWait tells when they are
+    kCont   = 4, // resumes the thread `handle`, with len = kDebugAll all, the next one first, for one instruction with kDebugStep -> 0;
+                 // kErrBusy: kWait has an event to report, kErrNotImpl: the CPU cannot step
+    kWait   = 5, // addr = DebugEvent*, aux[0] = ms (0 = no limit), len = kDebugNoWait; handle 0 = any debugged process
+                 // -> 0 with the process stopped, kErrAgain: call again, kErrTimedOut, kErrNoEnt: no such process
+    kInfo   = 6, // addr = DebugInfo*, aux[0] = DebugThread*, aux[1] = entries there -> threads of the process
+    kRegs   = 7, // addr = DebugReg*, len = entries there -> registers of the stopped thread `handle`
+    kSetReg = 8, // len = index of the register, offset = value; bits with effect on privileges stay -> 0
+    kRead   = 9, // offset = address in the process, addr = buffer, len = bytes -> bytes copied, up to the first hole
+    kWrite  = 10, // the reverse, also to read-only pages; not to shared memory -> bytes copied
+};
+
+inline constexpr uint32_t kDebugAll    = 1u; // kCont
+inline constexpr uint32_t kDebugStep   = 2u; // kCont, only the thread `handle` steps
+inline constexpr uint32_t kDebugNoWait = 1u; // kWait
+
+enum DebugEventKind : uint32_t {
+    kDebugStopped = 1, // after kAttach or kStop
+    kDebugFault   = 2, // the thread did something it would be ended for; code = cause, of the architecture
+    kDebugExit    = 3, // the process has ended and is no longer debugged; code = exit code
+    kDebugFork    = 4, // a new child of a debugged process, also debugged, before its first instruction; code = parent
+    kDebugExec    = 5, // the process runs another program, before its first instruction
+    kDebugBreak   = 6, // the thread is at a breakpoint instruction, pc is its address
+    kDebugStepped = 7, // after kDebugStep; a system call that waits counts as done
+};
+
+struct DebugEvent {
+    uint32_t pid, tid, kind, code;
+    uint64_t pc, addr; // addr: of the access that failed
+};
+
+struct DebugInfo {
+    uint32_t pid, parent, caps, threads;
+    uint64_t code_lo, code_hi; // executable part of the program
+    char name[16];
+};
+
+struct DebugThread {
+    uint32_t tid;
+    char state; // as in /proc/<pid>/status; B: also while stopped, in a system call that waits
+    uint8_t pad[3];
+};
+
+enum DebugRegRole : uint32_t { kDebugRegGeneral, kDebugRegPc, kDebugRegSp, kDebugRegFp, kDebugRegRa, kDebugRegStatus };
+
+struct DebugReg {
+    char name[8];
+    uint32_t role, pad;
+    uint64_t value;
+};
+
 inline constexpr uint64_t kSigDfl = 0;
 inline constexpr uint64_t kSigIgn = 1;
 
@@ -277,6 +354,8 @@ enum ErrCode : int32_t {
     kErrExists   = -9,
     kErrIo       = -10, // hardware access faulted
     kErrTooBig   = -11, // argument list/environment exceeds the kernel's ARG_MAX budget (E2BIG)
+    kErrIntr     = -12, // a signal handler ran during the wait (EINTR)
+    kErrWouldBlock = -13, // the file is non-blocking and the operation would have to wait
     kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
     kErrTimedOut = -110,
 };
@@ -286,6 +365,7 @@ enum IpcMsgFlags : uint32_t {
     kIpcFlagLink    = 1u << 16, // next IpcMsg in server queue is linked to this one
     kIpcFlagLastFid = 1u << 17, // substitute fid opened by preceding linked kOpen
     kIpcFlagPathShm = 1u << 18, // path payload is in SHM (msg.shm_id, msg.shm_offset)
+    kIpcFlagNonBlock = 1u << 19, // kServePoll servers: reply kErrWouldBlock instead of waiting
 };
 
 struct IpcMsg {

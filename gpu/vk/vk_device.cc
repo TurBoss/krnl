@@ -52,6 +52,21 @@ float cap_f32(uint32_t bits, float def) {
     return bits ? f : def;
 }
 
+// Whether compute shaders can load and store every format shaderStorageImageExtendedFormats stands for
+bool extended_storage_formats(const Conn& c) {
+    static constexpr VkFormat kFmts[] = {
+        VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R8_UNORM,
+        VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R8_SNORM,
+        VK_FORMAT_R16G16_SINT, VK_FORMAT_R8G8_SINT, VK_FORMAT_R16_SINT, VK_FORMAT_R8_SINT, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+        VK_FORMAT_R16G16_UINT, VK_FORMAT_R8G8_UINT, VK_FORMAT_R16_UINT, VK_FORMAT_R8_UINT,
+    };
+    if (!c.pipe.max_cs_threads) return false;
+    for (VkFormat f : kFmts)
+        if (!(format_props(c, f).optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return false;
+    return true;
+}
+
 VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     const uint32_t f = caps(p).features;
     VkPhysicalDeviceFeatures s{};
@@ -70,8 +85,10 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.fillModeNonSolid = VK_TRUE;
     s.wideLines = cap_f32(caps(p).max_line_width, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.largePoints = cap_f32(caps(p).max_point_size, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
+    s.samplerAnisotropy = caps(p).max_aniso >= 2 ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
+    s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     return s;
 }
@@ -254,7 +271,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxImageArrayLayers = (c.features & abi::kPipeFeatTexArray) ? (c.max_layers ? c.max_layers : 256u) : 1u;
     l.maxTexelBufferElements = c.max_texel_buffer ? c.max_texel_buffer : tex; // else bound as 1D texture copies
     l.maxUniformBufferRange = 65536;
-    l.maxStorageBufferRange = gpu::shader::kMaxStorageBufferBytes; // read through constant buffers
+    l.maxStorageBufferRange = storage_range(c);
     l.maxPushConstantsSize = 128;
     l.maxMemoryAllocationCount = 4096;
     l.maxSamplerAllocationCount = 4000;
@@ -264,12 +281,15 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     const uint32_t units = c.max_fs_units ? c.max_fs_units : 16u;
     l.maxPerStageDescriptorSamplers = units;
     l.maxPerStageDescriptorUniformBuffers = 15; // IR constant buffers 1..15
-    // graphics stages read storage buffers as cbufs 1..15, shared with uniform buffers and range sizes
-    l.maxPerStageDescriptorStorageBuffers = c.max_cs_threads && c.max_cs_storage_bufs < 14 ? c.max_cs_storage_bufs : 14;
+    // graphics stages read storage buffers as their own bindings, else as cbufs 1..15 shared with uniform buffers
+    // and range sizes
+    uint32_t sbufs = c.max_gfx_storage_bufs ? (c.max_gfx_storage_bufs < 32 ? c.max_gfx_storage_bufs : 32) : 14;
+    if (c.max_cs_threads && c.max_cs_storage_bufs < sbufs) sbufs = c.max_cs_storage_bufs;
+    l.maxPerStageDescriptorStorageBuffers = sbufs;
     l.maxPerStageDescriptorSampledImages = units;
     l.maxPerStageDescriptorStorageImages = c.max_cs_threads && c.max_cs_images < units ? c.max_cs_images : units;
     l.maxPerStageDescriptorInputAttachments = units;
-    l.maxPerStageResources = units + 15 + (c.max_targets ? c.max_targets : 1u);
+    l.maxPerStageResources = units + 15 + (c.max_gfx_storage_bufs ? sbufs : 0) + (c.max_targets ? c.max_targets : 1u);
     l.maxDescriptorSetSamplers = l.maxDescriptorSetSampledImages = 4096;
     l.maxDescriptorSetUniformBuffers = 4096;
     l.maxDescriptorSetUniformBuffersDynamic = 4096;
@@ -294,7 +314,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxDrawIndexedIndexValue = 0xffffffffu;
     l.maxDrawIndirectCount = 0xffffffffu;
     l.maxSamplerLodBias = 16.0f;
-    l.maxSamplerAnisotropy = 1.0f;
+    l.maxSamplerAnisotropy = c.max_aniso >= 2 ? static_cast<float>(c.max_aniso) : 1.0f;
     l.maxViewports = 1;
     l.maxViewportDimensions[0] = l.maxViewportDimensions[1] = tex;
     l.viewportBoundsRange[0] = -32768.0f, l.viewportBoundsRange[1] = 32767.0f;

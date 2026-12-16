@@ -256,6 +256,14 @@ constexpr uint32_t  kCtxDbEqaa                  = 0x28804u;
 constexpr uint32_t  kCtxDbShaderControl         = 0x2880Cu;
 constexpr uint32_t  kCtxPaClVsOutCntl           = 0x2881Cu;
 constexpr uint32_t  kCtxPaScModeCntl0           = 0x28A48u;
+constexpr uint32_t  kCtxPaSuPointSize           = 0x28A00u;
+constexpr uint32_t  kCtxPaSuPointMinmax         = 0x28A04u;
+constexpr uint32_t  kCtxPaSuLineCntl            = 0x28A08u;
+constexpr uint32_t  kCtxPaScLineStipple         = 0x28A0Cu;
+constexpr uint32_t  kCtxSpiInterpControl0       = 0x286D4u;
+constexpr uint32_t  kCtxIaMultiVgtParam         = 0x28AA8u; // SI, VI
+constexpr uint32_t  kUcIaMultiVgtParam          = 0x30960u; // CIK
+constexpr float     kGcnMaxPointSize            = 2048.0f;  // point sizes and line widths (radeonsi)
 constexpr uint32_t  kCtxPaScModeCntl1           = 0x28A4Cu;
 constexpr uint32_t  kCtxVgtPrimitiveIdEn        = 0x28A84u;
 constexpr uint32_t  kCtxVgtShaderStagesEn       = 0x28B54u;
@@ -290,6 +298,7 @@ constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1
 // EOP Event Types & Extra PM4 Opcodes
 constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
 constexpr uint32_t  kEventIdxEop                = 5u;
+constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB writes its 64-bit sample count
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 constexpr uint32_t  kPm4WriteData               = 0x37u;
 constexpr uint32_t  kPm4DispatchDirect          = 0x15u;
@@ -305,6 +314,10 @@ constexpr uint32_t  kVgtPrimLineStrip           = 3u;
 constexpr uint32_t  kVgtPrimTriList             = 4u;
 constexpr uint32_t  kVgtPrimTriFan              = 5u;
 constexpr uint32_t  kVgtPrimTriStrip            = 6u;
+constexpr uint32_t  kVgtPrimLineLoop            = 18u;
+constexpr uint32_t  kVgtPrimQuadList            = 19u;
+constexpr uint32_t  kVgtPrimQuadStrip           = 20u;
+constexpr uint32_t  kVgtPrimPolygon             = 21u;
 
 // GCN CB / Texture / Buffer Data Formats
 constexpr uint32_t  kGcnCbFmt8                  = 1u;
@@ -404,6 +417,7 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
     case gpu::pipe::PipeFmt::kZ16Unorm:       o.z_bpp = 2, o.db_fmt = kGcnDepthFmt16; break;
     case gpu::pipe::PipeFmt::kZ32Float:       o.z_bpp = 4, o.db_fmt = kGcnDepthFmt32F; break;
     case gpu::pipe::PipeFmt::kZ24UnormS8Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
+    case gpu::pipe::PipeFmt::kZ32FloatS8X24Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt32F, o.stencil = true; break;
     default: return false;
     }
     if (!width || !height || !levels || level >= levels || width > 16384u || height > 16384u || layer >= layers ||
@@ -440,7 +454,7 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
 }
 // Single-level BO (FbDev::pipe_zs_size) whose packed rows are pitch bytes
 inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch, GcnZsLayout& o) {
-    const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : 4u;
+    const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : fmt == gpu::pipe::PipeFmt::kZ32FloatS8X24Uint ? 8u : 4u;
     return gcn_zs_level(fmt, pitch / bpp > width ? pitch / bpp : width, height, 1u, 0u, o);
 }
 
@@ -559,6 +573,22 @@ constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnPipeShader;
+// VS vertex table: 16 V#s, then per location the instance divisor {enabled, m, s1, s2} (gcn_vtx_divisor)
+constexpr uint32_t  kGcnVtxDivOff               = 16u * 16u;
+constexpr uint32_t  kGcnVtxTabBytes             = 2u * 16u * 16u;
+// n / d = (t + ((n - t) >> s1)) >> s2, t = mulhi(m, n), for every 32-bit n and d >= 1
+inline void gcn_vtx_divisor(uint32_t d, uint32_t out[4]) {
+    uint32_t l = 0u;
+    while (l < 32u && (uint64_t{1} << l) < d) ++l;
+    out[0] = 1u;
+    out[1] = static_cast<uint32_t>((uint64_t{1} << 32) * ((uint64_t{1} << l) - d) / d + 1u);
+    out[2] = l ? 1u : 0u, out[3] = l ? l - 1u : 0u;
+}
+// A query interval's VRAM slot and the EOP fence value that completes it
+struct GcnQSlot {
+    uint64_t off = 0;
+    uint32_t seq = 0;
+};
 constexpr uint32_t  kGcnMetaShaders             = 10u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
@@ -681,6 +711,11 @@ struct GcnDev {
     // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
     uint64_t     scratch_off = 0u;
     uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
+    // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
+    gpu::Vec<uint64_t>  qfree;
+    gpu::Vec<uint64_t>  qpages; // VRAM pages of the slots
+    gpu::Vec<GcnQSlot>  qorphans;
+    uint32_t     qseq = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
@@ -982,12 +1017,23 @@ struct GcnCgOpts {
     bool    exp_f32 = false; // export 32-bit float ABGR instead of packed FP16_ABGR
     uint32_t col_fmt = kGcnColFmtAuto; // SPI_SHADER_COL_FORMAT the exports follow
     bool    sgpr_init_bug = false; // Tonga / Iceland: every wave allocates 96 SGPRs (Mesa SGPRInitBug)
+    uint8_t raster = 0u;     // FS: kGcnFs* raster state the code implements
+    uint8_t clamp_mask = 0u; // FS: colour targets whose outputs clamp to [0, 1] (float and normalized ones)
 };
+constexpr uint8_t kGcnFsTwoSide = 1u << 0; // colour inputs take the back colours on back faces
+// polygon stipple on front / back faces: pixels whose bit is 0 in the stipple rows are not written
+constexpr uint8_t kGcnFsStippleFront = 1u << 1, kGcnFsStippleBack = 1u << 2;
+constexpr uint8_t kGcnFsStipple = kGcnFsStippleFront | kGcnFsStippleBack;
 
 // Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring)
 constexpr uint32_t kGcnTexUnits = 8u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
+// Stage texture table after the scratch V#: the stipple V# and its 32 rows, row r for pixel rows y % 32 == r with
+// bit i for x % 32 == i (gcn_pipe.cc orients them)
+constexpr uint32_t kGcnStippleDescDw = kGcnScratchDescDw + 4u;
+constexpr uint32_t kGcnStippleRowsDw = kGcnStippleDescDw + 4u;
+constexpr uint32_t kGcnTexTableDw = kGcnStippleRowsDw + 32u;
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
 constexpr uint32_t kGcnCsUserSgprs = 10u;
@@ -1033,6 +1079,7 @@ struct GcnPipeShader {
     // FS: export formats and broadcast count compiled for, the module to compile variants from, those variants
     uint32_t col_fmt = kGcnColFmtAuto;
     uint8_t  rt_count = 1u;
+    uint8_t  raster = 0u, clamp_mask = 0u; // FS: GcnCgOpts::raster and clamp_mask compiled for
     struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs

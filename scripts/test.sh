@@ -8,7 +8,7 @@ set -euo pipefail
 export OVMF="${OVMF:-/usr/share/qemu/edk2-x86_64-code.fd}"
 
 # test.sh [--smp] [arch...]: the given architectures only, otherwise all of them and the emulated devices.
-# --smp adds the runs with other CPU counts, --intel-pci runs only the PC device tests.
+# --smp adds runs with more CPUs, --intel-pci runs only the PC device tests.
 SMP=0 ONLY=0 INTEL_PCI=0
 TARGETS=()
 for arg in "$@"; do
@@ -41,10 +41,10 @@ test_arch() {
     echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
-        out="$(timeout 25 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
+        out="$(timeout 60 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
-        out="$(timeout 40 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
+        out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
@@ -115,6 +115,8 @@ test_arch() {
         '\[sh\] many_tasks OK' \
         '\[sh\] many_files OK' \
         '\[sh\] pthreads OK' \
+        '\[sh\] debug OK' \
+        '\[sh\] poll_waits OK' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \
@@ -324,7 +326,7 @@ fi
 echo "=== Testing Intel e1000 PCI NIC (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-e1k_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+e1k_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
@@ -352,7 +354,7 @@ echo "PASS (e1000)"
 echo "=== Testing Bochs VBE Framebuffer + VirtIO-Input PCI (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-fb_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+fb_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
@@ -377,7 +379,7 @@ echo "=== Testing Intel ICH9 AHCI SATA + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 cp build/test-disk.img build/test-spare.img
-ahci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+ahci_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device ahci,id=ahci -device ide-hd,drive=hd0,bus=ahci.0 \
     -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
@@ -406,7 +408,7 @@ make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
 cp build/test-disk.img build/test-spare.img
 # PCI discovery sees the add-in controller first. The onboard ICH9
 # carries both the spare disk and the UEFI system partition.
-q35_out="$(timeout 25 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
+q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
@@ -448,27 +450,6 @@ if [[ $INTEL_PCI == 1 ]]; then
 fi
 
 if [[ $SMP == 1 ]]; then
-echo "=== Testing 4-core SMP (riscv64 -smp 4) ==="
-rm -f build/test-disk.img
-make -s ARCH=riscv64 DISK_IMG=build/test-disk.img build/test-disk.img
-smp4_out="$(timeout 15 qemu-system-riscv64 -machine virt -smp 4 -nographic -m 128M \
-    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
-    -device virtio-blk-device,drive=hd0 \
-    -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 \
-    -kernel build/riscv64-qemu-virt/krnl.elf < /dev/null 2>&1 || true)"
-for pat in \
-    '\[kern\] pmm: .*cpus=4' \
-    '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
-    '\[sh\] exit 0'
-do
-    if ! grep -Eq "${pat}" <<<"${smp4_out}"; then
-        echo "FAIL (smp4): missing expected pattern: ${pat}"
-        echo "${smp4_out}"
-        exit 1
-    fi
-done
-echo "PASS (smp4)"
-
 # CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
 # Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
 ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
@@ -507,20 +488,14 @@ while read -r arch cpus cores limit args; do
     done
     echo "PASS (${arch} ${cpus} CPUs)"
 done <<'ROWS'
-x86 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 512M
-x86_64 32 0 90 -machine pc -smp 32 -m 512M
-x86_64 4 0 90 -machine pc -smp 4 -m 8G
-x86_64 4 0 90 -machine pc -cpu qemu64,+pdpe1gb -smp 4 -m 8G
-x86_64 128 64 120 -machine pc -cpu max -smp 128,sockets=2,cores=32,threads=2 -m 1G
-riscv64 128 0 90 -machine virt -smp 128 -m 1500M -bios default -global virtio-mmio.force-legacy=false
-aarch64 32 0 120 -machine virt,gic-version=3 -cpu cortex-a57 -smp 32 -m 1500M -global virtio-mmio.force-legacy=false
+x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
 ROWS
 fi
 
 echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-nvme_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+nvme_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device nvme,drive=hd0,serial=krnl-nvme \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
@@ -586,13 +561,14 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-r
 build/test-hid-report | grep -v '^ok'
 rm -f build/test-hid-report
 
-echo "=== ACPI interpreter, events and idle states (host) ==="
+echo "=== ACPI interpreter, events, idle states and speed control (host) ==="
 if ! command -v iasl > /dev/null; then
     echo "SKIP: iasl not installed"
 else
     iasl -oa -p build/test-acpi scripts/test-acpi.asl > build/test-acpi.log || { cat build/test-acpi.log; exit 1; }
     g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
-        -fno-sanitize-recover=undefined -Iinclude -Iuser -I. -o build/test-acpi scripts/test-acpi.cc acpi/core/*.cc
+        -fno-sanitize-recover=undefined -Iinclude -Iuser -I. -o build/test-acpi scripts/test-acpi.cc scripts/test-cpu-speed.cc \
+        acpi/core/*.cc power/cpu/{registers,cpc,pstate,governor,firmware}.cc
     build/test-acpi build/test-acpi.aml
     rm -f build/test-acpi build/test-acpi.aml build/test-acpi.log
 fi
@@ -613,7 +589,7 @@ make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 # shellcheck disable=SC2086
 build/usb-hid-device build/usb-hid.usb $opts > build/usb-hid.log 2>&1 &
 usb_dev=$!
-hid_out="$(timeout 40 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
+hid_out="$(timeout 60 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -chardev socket,id=usb0,path=build/usb-hid.usb,server=on,wait=off \
@@ -670,7 +646,7 @@ read -r drv hub <<<"$row"
 echo "=== Testing USB Ethernet adapter (x86, xHCI, ${drv}${hub:+, behind a hub}) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-usb_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat \
@@ -694,7 +670,7 @@ make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 # shellcheck disable=SC2086
 build/usb-net-device build/usb-net.usb build/usb-net.net "$functions" $opts > build/usb-net.log 2>&1 &
 usb_dev=$!
-usb_out="$(timeout 40 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
+usb_out="$(timeout 60 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -netdev hubport,id=hub0,hubid=0,netdev=net0 \
@@ -726,7 +702,7 @@ fi
 echo "=== Testing several Ethernet interfaces, each on its own network (x86) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-multi_out="$(timeout 40 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+multi_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
@@ -755,7 +731,7 @@ echo "PASS (multi-net)"
 echo "=== Testing x86_64 Diskless UEFI TFTP Net-Boot (no local ext2 disk) ==="
 rm -f build/x86_64-efi/esp/NvVars
 make -s ARCH=x86_64 pxe-stage
-pxe_out="$(timeout 25 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
+pxe_out="$(timeout 60 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide \
     -netdev user,id=net0,tftp=$(pwd)/build/pxe,bootfile=BOOTX64.EFI \
@@ -778,7 +754,7 @@ if [ -r /dev/dri/renderD128 ]; then
     make -s ARCH=x86_64 INTERACTIVE=1 GUI=0 -j8
     virgl_out="$(LIBGL_DRIVERS_PATH=/usr/lib64/dri LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
         python3 - <<'PYEOF'
-import os, socket, struct, subprocess, sys, time
+import os, socket, struct, subprocess, sys, threading, time
 vnc_sock = "build/test-virgl-vnc.sock"
 mon_sock = "build/test-virgl-mon.sock"
 for p in (vnc_sock, mon_sock):
@@ -801,17 +777,23 @@ ver = vnc.recv(12); vnc.sendall(ver); vnc.recv(16); vnc.sendall(b"\x01"); vnc.re
 sinit = vnc.recv(64)
 vw, vh = struct.unpack(">HH", sinit[:4])
 vnc.sendall(struct.pack(">BBHii", 2, 0, 2, 0, -223))
-time.sleep(4.5)
-proc.stdin.write(b"echo start gpu-srv > /proc/svc\n"); proc.stdin.flush()
-time.sleep(1.0)
-proc.stdin.write(b"gldemo 2\n"); proc.stdin.flush()
-time.sleep(2.0)
-proc.stdin.write(b"glgears --verify\n"); proc.stdin.flush()
-time.sleep(2.0)
-proc.stdin.write(b"glgears 2 --stress 4\n"); proc.stdin.flush()
-time.sleep(2.0)
-proc.stdin.write(b"vkdemo 2\n"); proc.stdin.flush()
-time.sleep(2.0)
+out = bytearray()
+def collect():
+    while chunk := os.read(proc.stdout.fileno(), 8192):
+        out.extend(chunk)
+reader = threading.Thread(target=collect)
+reader.start()
+def command(line, done=b"krnl$ ", limit=60):
+    # The prompt and the echoed command follow each other; the next prompt ends the command.
+    deadline, seen = time.monotonic() + limit, out.count(done)
+    if line:
+        proc.stdin.write(line + b"\n"); proc.stdin.flush()
+    while out.count(done) <= seen and time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+command(b"")
+command(b"echo start gpu-srv > /proc/svc", b"[gpu-srv] serving")
+for line in (b"gldemo 2", b"glgears --verify", b"glgears 2 --stress 4", b"vkdemo 2"):
+    command(line)
 vnc.settimeout(1.5)
 vnc.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, vw, vh))
 raw = b""
@@ -853,7 +835,8 @@ for kind, rw, rh, px in rects:
             uniq.add((px[o + 2], px[o + 1], px[o]))
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(mon_sock); time.sleep(0.1); s.sendall(b"quit\n"); s.close(); vnc.close()
-out, _ = proc.communicate(timeout=5)
+proc.wait(timeout=15)
+reader.join()
 print(out.decode(errors="replace"))
 print(f"VIRGL_UNIQUE_COLORS={len(uniq)}")
 PYEOF

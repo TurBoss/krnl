@@ -2597,6 +2597,32 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
              rc == 0 ? "[sh] pthreads OK\n" : "[sh] pthreads FAIL\n");
 }
 
+// Without rights it debugs its own children, with those of the shell also services.
+[[gnu::noinline]] void run_debugtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "debugtest", kArgs[] = "debugtest\0super";
+    static constexpr bool kRounds[] = {false, true};
+    int32_t rc = 0;
+    for (const bool super : kRounds) {
+        const uint32_t caps = super ? abi::kCapSuper | abi::kCapSpawn : 0u;
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, caps, reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1,
+                                    super ? static_cast<uint32_t>(abi::kSpawnArgv) : 0u, 268);
+        if (super) sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sp.aux[1] = sizeof(kArgs);
+        const int32_t tid = usr::ring_call(ring, sp);
+        rc |= (tid >= 0) ? wait_retry(ring, tid) : -1;
+    }
+    sh_print(ring, cons_fd, shm_id, shm_buf, rc == 0 ? "[sh] debug OK\n" : "[sh] debug FAIL\n");
+}
+
+[[gnu::noinline]] void run_waittest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "polltest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 268));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] poll_waits OK\n" : "[sh] poll_waits FAIL\n");
+}
+
 [[gnu::noinline]] void run_cxxtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "cxxtest";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -5542,8 +5568,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_tasktest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "filetest")) {
         run_filetest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "waittest")) {
+        run_waittest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "pthreadtest")) {
         run_pthreadtest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "debugtest")) {
+        run_debugtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cxxtest")) {
         run_cxxtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "ext2test")) {
@@ -7200,6 +7230,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "tasktest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "filetest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pthreadtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "debugtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "waittest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");

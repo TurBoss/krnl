@@ -15,7 +15,7 @@ enum class Type : uint8_t {
     kBufField, kRef, kName, kScope,
 };
 
-enum Space : uint8_t { kSystemMemory = 0, kSystemIo = 1, kPciConfig = 2, kEmbeddedControl = 3, kFixedHardware = 0x7F };
+enum Space : uint8_t { kSystemMemory = 0, kSystemIo = 1, kPciConfig = 2, kEmbeddedControl = 3, kPcc = 0x0A, kFixedHardware = 0x7F };
 
 struct Node;
 struct Obj;
@@ -88,7 +88,8 @@ public:
     Aml(const Aml&) = delete;
     Aml& operator=(const Aml&) = delete;
 
-    bool init();
+    // _OSI answers Darwin instead of the Windows versions on a Mac.
+    bool init(bool mac = false);
     // Takes a whole DSDT or SSDT, which must stay in memory, and runs its module level code.
     // Failed statements are skipped, error() then tells about the last one.
     bool load(const uint8_t* table, size_t len);
@@ -217,6 +218,7 @@ private:
     uint64_t steps_ = 0; // bounds loops that wait for an answer that never comes
     bool wide_ = true;   // 64-bit integers, since DSDT revision 2
     bool first_ = true;
+    bool mac_ = false;
     usr::Vec<uint8_t*> tables_; // read by Load
     usr::Vec<Node*> retired_;   // containers that objects may still point to
 };

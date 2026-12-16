@@ -32,6 +32,8 @@ void hal_spurious_entry();
 void hal_int80_entry();
 void hal_syscall_entry();
 void hal_exc_gp_entry();
+void hal_exc_db_entry();
+void hal_exc_bp_entry();
 void hal_exc_pf_entry();
 void hal_exc_err_entry();
 void hal_exc_default_entry();
@@ -129,8 +131,10 @@ constexpr uint16_t kPitCh0 = 0x40, kPitCmd = 0x43;
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
-constexpr size_t   kUserVirtSize = 1024ULL * 1024 * 1024;  // 1 GiB per-process user VA space (dynamic PTs)
-constexpr size_t   kDevPdptFirst = 65;                     // Device-mapping window (BARs, GOP FB) after the user window
+constexpr size_t   kUserPdptFirst = 64;
+constexpr size_t   kUserPdptCount = 256;                   // 256 GiB per process, PDs/PTs allocated on demand
+constexpr size_t   kUserVirtSize = kUserPdptCount * (1ULL << 30);
+constexpr size_t   kDevPdptFirst = kUserPdptFirst + kUserPdptCount; // Device-mapping window (BARs, GOP FB) after the user window
 constexpr size_t   kDevPdptCount = 64;                     // 64 GiB, PDs/PTs allocated on demand
 constexpr uint64_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
 constexpr size_t   kDevVirtSize  = kDevPdptCount * (1ULL << 30);
@@ -575,7 +579,7 @@ void init_paging() {
                 }
             }
         } else if (has_1g) {
-            constexpr uint64_t kEarlyFbPdptIdx = 130; // after user (64) + dev (65..128)
+            constexpr uint64_t kEarlyFbPdptIdx = kDevPdptFirst + kDevPdptCount; // after the user and device windows
             const uint64_t aligned = g_gop_fb_phys & ~((1ULL << 30) - 1ULL);
             g_kern_pdpt[kEarlyFbPdptIdx] = aligned | kPresent | kRw | kPs2M | kGlobal | kPcd;
             g_early_fb_va = (kEarlyFbPdptIdx << 30) + (g_gop_fb_phys - aligned);
@@ -639,7 +643,7 @@ hal::AspaceId aspace_create() {
     for (size_t i = 0; i < 512; ++i) pdpt[i] = g_kern_pdpt[i]; // PDPT[0..3] remain Ring-0 only (U=0)
     // PML4[0] has U=1 so Ring 3 can walk to PDPT[64] (0x1000000000), while PDPT[0..3] stay U=0.
     pml4[0] = ptr_phys(pdpt) | kPresent | kRw | kUser;
-    pdpt[64] = ptr_phys(pd) | kPresent | kRw | kUser;
+    pdpt[kUserPdptFirst] = ptr_phys(pd) | kPresent | kRw | kUser;
     for (size_t i = 256; i < 512; ++i) pml4[i] = g_kern_pml4[i];
     AspaceRec* r = g_aspaces.get(id);
     r->pml4 = pml4, r->pdpt = pdpt, r->pd = pd;
@@ -655,8 +659,8 @@ void aspace_destroy(hal::AspaceId aspace) {
         me.loaded_aspace = 0;
         asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     }
-    // User window PD and device-window PDs, each with its PTs.
-    for (size_t e = 64; e < kDevPdptFirst + kDevPdptCount; ++e) {
+    // PDs of the user and the device window, each with its PTs.
+    for (size_t e = kUserPdptFirst; e < kDevPdptFirst + kDevPdptCount; ++e) {
         if ((r->pdpt[e] & 1ULL) == 0) continue;
         auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(r->pdpt[e] & 0x000FFFFFFFFFF000ULL));
         for (size_t d = 0; d < 512; ++d) {
@@ -676,15 +680,15 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
-    const size_t pdpt_off = static_cast<size_t>(off >> 30); // 0 = PDPT[64] (user), 1.. = device window
+    const size_t pdpt_off = static_cast<size_t>(off >> 30); // 0 = the first GiB of the user window
     const size_t pd_idx   = static_cast<size_t>((off >> 21) & 0x1FFu);
     const size_t pt_idx   = static_cast<size_t>((off >> 12) & 0x1FFu);
 
     uint64_t* pd = nullptr;
     if (pdpt_off == 0) {
         pd = r->pd;
-    } else if (pdpt_off <= kDevPdptCount) {
-        uint64_t& pdpte = r->pdpt[64 + pdpt_off];
+    } else if (pdpt_off < kUserPdptCount + kDevPdptCount) {
+        uint64_t& pdpte = r->pdpt[kUserPdptFirst + pdpt_off];
         if ((pdpte & 1ULL) == 0) {
             if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
             const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();
@@ -842,6 +846,8 @@ void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
 
 void init_idt_and_pic() {
     for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
+    set_idt_gate(1,  hal_exc_db_entry, 0x8E);
+    set_idt_gate(3,  hal_exc_bp_entry, 0xEE);
     set_idt_gate(8,  hal_exc_err_entry, 0x8E);
     set_idt_gate(10, hal_exc_err_entry, 0x8E);
     set_idt_gate(11, hal_exc_err_entry, 0x8E);
@@ -907,8 +913,8 @@ void init_syscall_msrs() {
     wrmsr(0xC0000081u, (0x0013ULL << 48) | (0x0008ULL << 32));
     // IA32_LSTAR: 64-bit syscall entry point.
     wrmsr(0xC0000082u, reinterpret_cast<uint64_t>(&hal_syscall_entry));
-    // IA32_FMASK: clear IF (bit 9) on syscall entry so trap stack switch is interrupt-safe.
-    wrmsr(0xC0000084u, 0x00000200ULL);
+    // IA32_FMASK: no interrupt or single-step trap before the stack is switched, and no other flags of the program.
+    wrmsr(0xC0000084u, 0x00047700ULL); // TF IF DF IOPL NT AC
 }
 
 // CPUs a machine without MADT reports through CPUID.
@@ -1135,6 +1141,8 @@ alignas(16) uint8_t g_zero_fxsave[512]{};
 bool g_zero_fxsave_ready = false;
 
 // Saved user registers in report order for kernel fault logs.
+constexpr uint32_t kFlagTf = 1u << 8;
+
 constexpr hal::RegDesc kCtxRegs[] = {
     {"rip", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rip)), 8, hal::RegRole::kPc},
     {"rsp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rsp)), 8, hal::RegRole::kSp},
@@ -1153,11 +1161,22 @@ constexpr hal::RegDesc kCtxRegs[] = {
     {"r13", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r13)), 8, hal::RegRole::kGp},
     {"r14", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r14)), 8, hal::RegRole::kGp},
     {"r15", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r15)), 8, hal::RegRole::kGp},
-    {"rflags", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rflags)), 8, hal::RegRole::kStatus},
-    {"err", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, error_code)), 8, hal::RegRole::kStatus},
+    {"rflags", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rflags)), 8, hal::RegRole::kStatus, 0xCD5},
+    {"err", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, error_code)), 8, hal::RegRole::kStatus, 0},
 };
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    reinterpret_cast<TrapFrame64*>(ctx)->vector = 0; // SYSRET would lose RCX and R11
+    return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
+}
+
+void ctx_set_step(hal::TaskContext* ctx, bool on) {
+    auto* f = reinterpret_cast<TrapFrame64*>(ctx);
+    f->rflags = on ? f->rflags | kFlagTf : f->rflags & ~static_cast<uint64_t>(kFlagTf);
+    f->vector = 0; // SYSRET would lose RCX and R11
+    ctx->step = on;
 }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
@@ -1166,6 +1185,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     for (size_t i = 0; i < sizeof(TrapFrame64); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
     ctx->tls = 0;
+    ctx->step = false;
     f->rip = static_cast<uint64_t>(entry);
     f->cs = 0x23;
     f->rflags = 0x00000202;
@@ -1961,6 +1981,16 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         return same_task ? 1ULL : 0ULL;
     }
 
+    if (from_user && me.task && (frame->vector == 1 || frame->vector == 3)) {
+        const bool step = frame->vector == 1;
+        if (!step) --caller->rip; // the address of INT3
+        if (g_callbacks && g_callbacks->on_debug_trap(step ? hal::DebugTrap::kStep : hal::DebugTrap::kBreakpoint)) {
+            *frame = *me.task;
+            return 0;
+        }
+        if (!step) ++caller->rip;
+    }
+
     if (!from_user) {
         uintptr_t ip = static_cast<uintptr_t>(frame->rip);
         if (hal::x86::rdmsr_fixup(&ip)) {
@@ -2054,6 +2084,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .ctx_store = ctx_store,
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
+        .ctx_set_reg = ctx_set_reg,
+        .ctx_set_step = ctx_set_step,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

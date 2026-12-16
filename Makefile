@@ -263,6 +263,8 @@ USER_ELFS := \
 	$(USER_DIR)/tasktest.elf \
 	$(USER_DIR)/filetest.elf \
 	$(USER_DIR)/threadtest.elf \
+	$(USER_DIR)/debugtest.elf \
+	$(USER_DIR)/polltest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso9660-srv.elf \
@@ -499,6 +501,7 @@ $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 ABI_HDRS := $(wildcard include/abi/*.h include/usr/*.h) user/common/read_all.h
+LIBC_HDRS := $(wildcard include/libc/*.h include/libc/*/*.h)
 
 $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
@@ -506,6 +509,15 @@ $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h include/usr/
 
 $(USER_LIB): $(LIBUSR_OBJS)
 	rm -f $@ && $(AR) rcs $@ $(LIBUSR_OBJS)
+
+DBG_LIB := build/$(ARCH)/libdbg.a
+
+$(USER_DIR)/libdbg.o: user/libdbg/dbg.cc user/libdbg/dbg.h user/libdbg/insn.h user/common/vec.h user/common/ring_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(DBG_LIB): $(USER_DIR)/libdbg.o
+	rm -f $@ && $(AR) rcs $@ $<
 
 $(USER_DIR)/libc.o: user/libc/libc.cc user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
@@ -581,7 +593,7 @@ $(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)
 	rm -f $@ && $(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
-$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
@@ -699,7 +711,7 @@ $(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/open_files.h user/common/r
 # Network drivers: net/drivers/<name>/driver.cc
 NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem tg3 $(USB_NET_DRVS)
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
-NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h \
+NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS)
 
@@ -873,6 +885,16 @@ $(USER_DIR)/threadtest.elf: user/threadtest/main.cc include/libc/pthread.h inclu
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/threadtest/main.cc -o $(USER_DIR)/threadtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB)
 
+$(USER_DIR)/debugtest.elf: user/debugtest/main.cc user/libdbg/dbg.h user/common/vec.h $(DBG_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/debugtest/main.cc -o $(USER_DIR)/debugtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/debugtest.o $(DBG_LIB) $(LIBC_LIB) $(USER_LIB)
+
+$(USER_DIR)/polltest.elf: user/polltest/main.cc include/libc/pthread.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/polltest/main.cc -o $(USER_DIR)/polltest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/polltest.o $(LIBC_LIB)
+
 $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
@@ -999,6 +1021,7 @@ $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf): $(USER_DIR)/%-drv.elf: hwmon/drivers/%/ma
 # ACPI: interpreter and event core, service, client library and drivers. Objects are named by their directory.
 ACPI_HDRS := $(wildcard acpi/*/*.h power/cpu/*.h) user/common/vec.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 ACPI_CORE_OBJS := $(patsubst acpi/core/%.cc,$(USER_DIR)/acpi_core_%.o,$(wildcard acpi/core/*.cc))
+POWER_CPU_OBJS := $(patsubst power/cpu/%.cc,$(USER_DIR)/power_cpu_%.o,$(wildcard power/cpu/*.cc))
 ACPI_CLIENT_OBJS := $(USER_DIR)/acpi_client_client.o $(USER_DIR)/acpi_core_device.o $(USER_DIR)/acpi_core_aml.o $(USER_DIR)/acpi_core_aml_data.o
 
 $(USER_DIR)/acpi_core_%.o: acpi/core/%.cc $(ACPI_HDRS)
@@ -1031,7 +1054,7 @@ $(USER_DIR)/acpi-srv.elf: $(USER_DIR)/acpi_srv_main.o $(USER_DIR)/acpi_srv_hardw
 $(USER_DIR)/acpi-button-drv.elf: $(USER_DIR)/acpi_button.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
 
-$(USER_DIR)/cpu-power-drv.elf: $(USER_DIR)/cpu_power.o $(USER_DIR)/power_cpu_idle.o $(USER_DIR)/power_cpu_perf.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/cpu-power-drv.elf: $(USER_DIR)/cpu_power.o $(POWER_CPU_OBJS) $(USER_DIR)/acpi_srv_hardware.o $(USER_DIR)/acpi_core_ec.o $(USER_DIR)/acpi_core_fadt.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
 
 $(USER_DIR)/ext2_acpi.elf: user/ext2bin/acpi.cc $(ACPI_HDRS) $(ACPI_CLIENT_OBJS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
@@ -1273,9 +1296,9 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard g
 
 # Render code shared by the Intel drivers, built for each of them
 INTEL_RENDER := render render_rect render_shadow render_ms render_pipe render_query render_fmt
-INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/device.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
+INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
-GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 layout $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
+GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute layout $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
 GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
@@ -1500,11 +1523,11 @@ $(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $
 	@mkdir -p $(dir $@)
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h include/SDL/SDL_audio.h include/SDL/SDL_endian.h include/GL/gl.h $(ABI_HDRS)
+$(USER_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h include/SDL/SDL_audio.h include/SDL/SDL_endian.h include/GL/gl.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h include/SDL/SDL.h $(ABI_HDRS)
+$(USER_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h include/SDL/SDL.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 

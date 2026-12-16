@@ -11,6 +11,7 @@
 #include "libc/sys/wait.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
+#include "common/ring_client.h"
 
 namespace {
 
@@ -159,6 +160,54 @@ bool idle_cpus_sleep() {
     return least < 50;
 }
 
+// Sleeps end at their time and not with a tick of 10 ms, beside a busy program too.
+bool short_sleeps() {
+    constexpr unsigned kSleeps = 50, kUs = 1000;
+    unsigned took[2];
+    for (unsigned& us : took) {
+        const pid_t busy = &us == took ? -1 : fork();
+        if (busy == 0) for (volatile unsigned i = 0;;) i = i + 1;
+        const unsigned t0 = now_us();
+        for (unsigned i = 0; i < kSleeps; ++i) usleep(kUs);
+        us = now_us() - t0;
+        if (busy > 0) { kill(busy, SIGKILL); waitpid(busy, nullptr, 0); }
+    }
+#if defined(__mips__)
+    constexpr unsigned kLongest = 20u * kUs; // GXemul's timer does not fire more often than every 10 ms
+#else
+    constexpr unsigned kLongest = 8u * kUs;
+#endif
+    const bool ok = took[0] >= kSleeps * kUs && took[1] >= kSleeps * kUs && took[0] < kSleeps * kLongest;
+    printf("[tasktest] %u sleeps of 1 ms took %u us, beside a busy task %u us %s\n", kSleeps, took[0], took[1], ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// A lazy timeout ends a wait while some CPU has work.
+bool lazy_wait_ends() {
+    const pid_t waiter = fork();
+    if (waiter == 0) {
+        static abi::IoRing ring;
+        static abi::IpcMsg msg;
+        usr::ring_init(ring);
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                     abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 1);
+        sqe.aux[1] = 50;
+        const unsigned t0 = now_us();
+        const int32_t got = usr::ring_call(ring, sqe);
+        _exit(got != abi::kErrAgain ? 1 : now_us() - t0 < 40000u ? 2 : 0);
+    }
+    int st = -1;
+    pid_t done = 0;
+    for (const unsigned t0 = now_us(); done == 0 && now_us() - t0 < 2000000u;) done = waitpid(waiter, &st, WNOHANG);
+    if (waiter > 0 && done != waiter) {
+        kill(waiter, SIGKILL);
+        waitpid(waiter, nullptr, 0);
+    }
+    const bool ok = waiter > 0 && done == waiter && st == 0;
+    printf("[tasktest] lazy timeout %s (status %d)\n", ok ? "ok" : "FAILED", st);
+    return ok;
+}
+
 } // namespace
 
 // tasktest [tasks]
@@ -213,5 +262,6 @@ extern "C" int main(int argc, char** argv) {
            made, up, good, fork_errno, cost_few, cost_many);
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
-    return made == n && up == n && good == n && none_left && shared && answered && slept ? 0 : 1;
+    const bool exact = short_sleeps(), lazy = lazy_wait_ends();
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy ? 0 : 1;
 }

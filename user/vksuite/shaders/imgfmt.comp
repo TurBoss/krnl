@@ -1,5 +1,5 @@
 #version 450
-// Storage image formats and array layers: one dispatch stores, the next one loads into a buffer
+// Storage image formats and array layers: one dispatch stores, later ones load rows row0.. into a buffer
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba32f, binding = 0) uniform image2D f32;
 layout(rgba16f, binding = 1) uniform image2D f16;
@@ -9,7 +9,7 @@ layout(rgba16i, binding = 4) uniform iimage2D i16;
 layout(rgba8ui, binding = 5) uniform uimage2D u8;
 layout(rgba32ui, binding = 6) uniform uimage2DArray arr;
 layout(std430, binding = 7) buffer O { uvec4 v[]; } o;
-layout(push_constant) uniform P { uint pass; } pc;
+layout(push_constant) uniform P { uint pass; uint row0; } pc;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(f32);
     if (pc.pass == 0u) {
@@ -23,7 +23,9 @@ void main() {
         for (int l = 0; l < imageSize(arr).z; ++l) imageStore(arr, ivec3(p, l), uvec4(p, l, 0xffffffffu));
         return;
     }
-    uint at = uint(p.y * size.x + p.x) * 7u;
+    if (p.y < int(pc.row0)) return;
+    uint at = uint((p.y - int(pc.row0)) * size.x + p.x) * 7u;
+    if (at + 6u >= uint(o.v.length())) return;
     o.v[at] = floatBitsToUint(imageLoad(f32, p));
     o.v[at + 1u] = floatBitsToUint(imageLoad(f16, p));
     o.v[at + 2u] = uvec4(ivec4(round(imageLoad(sn8, p) * 127.0)));

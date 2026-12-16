@@ -9,6 +9,9 @@
 // completes a vertex returns the next, and the thread ends by releasing the one left over. lower_gs6() turns EMIT and
 // ENDPRIM into these steps (Gs6): right there when the number of vertices is known at compile time, or from temp arrays that
 // collect the vertices, at the end. All lanes hold the same values, whatever the dispatch mask is.
+//
+// Invocations run in a loop of one thread. kMaxGsVertices limits them together: FF_SYNC counts up to 1024 primitives, or a
+// strip of 1024 vertices, per thread (Sandy Bridge PRM, volume 4 part 2, 2.4.4.1).
 
 #include "drivers/intel-xe/eu/isel.h"
 
@@ -21,7 +24,7 @@ namespace {
 constexpr uint32_t kMinValues = 24;                       // registers left beside the payload
 constexpr uint32_t kMaxRows = 14;                         // of a URB write
 constexpr uint32_t kFirstEdge = 1u << 8, kLastEdge = 1u << 9; // g0.2: first and last triangle of a polygon
-constexpr uint32_t kPrimType = 0x1f, kStripReverse = 13;  // g0.2: topology, an odd triangle of a strip
+constexpr uint32_t kPrimType = 0x1f, kStrip = 5, kStripReverse = 13; // g0.2: topology, even and odd triangles of a strip
 
 uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
@@ -286,7 +289,6 @@ const char* lower_gs6(const S::Module& in, const CgOptions& o, S::Module& out) {
 // g0 header with the primitive id and topology, g1 stream output indices and their maxima, push constants, then the slots of
 // every input vertex, two to a register
 const char* Isel::gs6_prologue() {
-    if (m.gs_invocations > 1) return "geometry shader invocations";
     uint32_t last = 0;
     for (size_t i = 0; i < m.inputs.size(); ++i) {
         if (m.inputs[i].sem != S::Sem::kPrimitiveId) {
@@ -306,6 +308,15 @@ const char* Isel::gs6_prologue() {
     if (p.vue_slots > 62) return "geometry shader vertex too large";
     p.gs_entry_rows = align(p.vue_slots, 4) / 4, p.gs_vertices = m.gs_max_vertices;
     gs.handle = vreg(new_v(1), Type::kUD);
+    const bool adjacency = m.gs_in == S::GsPrim::kTrianglesAdj;
+    if (o.gs_strip && (adjacency ? !o.pv_first : m.gs_in == S::GsPrim::kTriangles)) {
+        // the topology tells odd triangles, with adjacency only their number does
+        const uint32_t bit = adjacency ? 1 : kStripReverse & ~kStrip;
+        gs.even = vtmp(Type::kUD);
+        emit(Op::kAnd, gs.even, Opnd{scalar(grf(0, Type::kUD, adjacency ? 4 : 8)), kNoV}, imm(bit, Type::kUD));
+        emit(Op::kXor, gs.even, gs.even, imm(bit, Type::kUD));
+        emit(Op::kShl, gs.even, gs.even, imm(static_cast<uint32_t>(__builtin_clz(bit)) - 1, Type::kUD));
+    }
     return err;
 }
 
@@ -398,14 +409,15 @@ void Isel::gs6(const S::Inst& x) {
 
 namespace fb::xe::eu {
 
-bool stream_pass(const gpu::shader::Module& vs, gpu::shader::GsPrim prim, gpu::shader::Module& out) {
+bool stream_pass(const gpu::shader::Module& vs, gpu::shader::GsPrim prim, bool prim_id, gpu::shader::Module& out) {
     namespace S = gpu::shader;
     out.stage = S::Stage::kGeometry, out.gs_in = out.gs_out = prim;
     const uint32_t n = S::gs_prim_vertices(prim);
     out.gs_max_vertices = static_cast<uint16_t>(n);
     for (const S::Io& io : vs.outputs) out.input(io.sem, io.index), out.output(io.sem, io.index, io.mask);
+    if (prim_id) out.input(S::Sem::kPrimitiveId), out.output(S::Sem::kPrimitiveId, 0, 1);
     for (uint32_t v = 0; v < n; ++v) {
-        for (uint32_t i = 0; i < out.outputs.size(); ++i) out.emit(S::Op::kMov, S::odst(i), S::gsrc(v, i));
+        for (uint32_t i = 0; i < out.outputs.size(); ++i) out.emit(S::Op::kMov, S::odst(i, out.outputs[i].mask), S::gsrc(gs_prim_input(out.inputs[i].sem) ? 0 : v, i));
         out.emit(S::Op::kEmit);
     }
     return !out.failed();
