@@ -283,7 +283,8 @@ void Isel::interpolate(const S::Inst& x) {
             for (uint32_t k = 0; k < 2; ++k) msg_mov(msg, k * wr, at[k]);
             r = send(pixel_interp(Interp::kPerSlotOffset, 0, np, false, simd, 0, g), msg, 2 * wr, 2 * wr);
         }
-        for (uint32_t h = 0; h < wr; ++h) bx[h] = part(resp(r, 0, Type::kF), h), by[h] = part(resp(r, 1, Type::kF), h);
+        // x and y per 8 channels, as in the payload
+        for (uint32_t h = 0; h < wr; ++h) bx[h] = part(typed(r, Type::kF), 2 * h), by[h] = part(typed(r, Type::kF), 2 * h + 1);
     }
     for (uint32_t c = 0; c < 4; ++c) {
         if (!(x.dst.mask >> c & 1)) continue;
