@@ -51,6 +51,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_half_float_vertex", kGlsl},
     {"GL_ARB_instanced_arrays", kInstancing},
     {"GL_ARB_occlusion_query", kQuery},
+    {"GL_NV_conditional_render", kQuery},
     {"GL_ARB_point_parameters", kGlsl},
     {"GL_ARB_point_sprite", kGlsl},
     {"GL_ARB_provoking_vertex", kGlsl},

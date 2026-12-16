@@ -271,7 +271,7 @@ else
                    arb_texture_compression arb_texture_cube_map arb_texture_float arb_texture_rectangle arb_texture_rg arb_vertex_array_object \
                    arb_vertex_buffer_object arb_vertex_program ext_draw_instanced ext_framebuffer_blit ext_framebuffer_object \
                    ext_packed_depth_stencil ext_packed_float ext_texture_swizzle arb_sampler_objects arb_texture_storage \
-                   ext_texture_array ext_texture_integer; do
+                   ext_texture_array ext_texture_integer nv_conditional_render; do
             SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
         done
     fi

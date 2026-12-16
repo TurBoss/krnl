@@ -1,5 +1,5 @@
 // Integer colour images (GL_EXT_texture_integer): formats, pixel transfer without conversion, integer texture
-// parameters, and clears of single buffers (GL 3.0 section 4.2.3)
+// parameters, clears of single buffers (GL 3.0 section 4.2.3) and integer vertex attributes (section 2.7)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -251,9 +251,53 @@ void clear_zs(GLbitfield mask, float z, GLint s) {
     g.clear_depth = z0, g.clear_stencil = s0;
 }
 
+// Current value of a generic attribute, kept as integers
+void attrib_int(GLuint index, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+    if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
+    if (dl_compile_attr([=] { attrib_int(index, x, y, z, w); })) return;
+    uint32_t* c = ctx().attr_cur[index];
+    c[0] = x, c[1] = y, c[2] = z, c[3] = w;
+    glsl_vertex_attrib(index);
+}
+
+void get_attrib_int(GLuint index, GLenum pname, GLint* v) {
+    if (pname != GL_CURRENT_VERTEX_ATTRIB) return glGetVertexAttribiv(index, pname, v);
+    if (begin_reject()) return;
+    if (index >= gpu::pipe::kMaxAttribs || !v) return set_err(GL_INVALID_VALUE);
+    __builtin_memcpy(v, ctx().attr_cur[index], 16);
+}
+
 } // namespace
 
 extern "C" {
+
+void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
+    if (begin_reject()) return;
+    if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
+    if (!array_args(kArrAll & ~kArrFloats, 1, 4, false, size, type, stride, pointer)) return;
+    GlVertexAttrib& a = ctx().attribs[index];
+    a.size = size, a.type = type, a.normalized = false, a.integer = true, a.stride = stride;
+    a.ptr = pointer, a.vbo = ctx().bound_vbo;
+}
+void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint* params) { get_attrib_int(index, pname, params); }
+void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint* params) { get_attrib_int(index, pname, reinterpret_cast<GLint*>(params)); }
+
+#define U(v) static_cast<uint32_t>(v)
+#define VAI(sfx, T) \
+    void glVertexAttribI1##sfx(GLuint i, T x) { attrib_int(i, U(x), 0u, 0u, 1u); } \
+    void glVertexAttribI2##sfx(GLuint i, T x, T y) { attrib_int(i, U(x), U(y), 0u, 1u); } \
+    void glVertexAttribI3##sfx(GLuint i, T x, T y, T z) { attrib_int(i, U(x), U(y), U(z), 1u); } \
+    void glVertexAttribI4##sfx(GLuint i, T x, T y, T z, T w) { attrib_int(i, U(x), U(y), U(z), U(w)); } \
+    void glVertexAttribI1##sfx##v(GLuint i, const T* v) { if (v) attrib_int(i, U(v[0]), 0u, 0u, 1u); } \
+    void glVertexAttribI2##sfx##v(GLuint i, const T* v) { if (v) attrib_int(i, U(v[0]), U(v[1]), 0u, 1u); } \
+    void glVertexAttribI3##sfx##v(GLuint i, const T* v) { if (v) attrib_int(i, U(v[0]), U(v[1]), U(v[2]), 1u); }
+#define VAI4V(sfx, T) \
+    void glVertexAttribI4##sfx##v(GLuint i, const T* v) { if (v) attrib_int(i, U(v[0]), U(v[1]), U(v[2]), U(v[3])); }
+VAI(i, GLint) VAI(ui, GLuint)
+VAI4V(i, GLint) VAI4V(ui, GLuint) VAI4V(b, GLbyte) VAI4V(s, GLshort) VAI4V(ub, GLubyte) VAI4V(us, GLushort)
+#undef VAI4V
+#undef VAI
+#undef U
 
 void glClearColorIiEXT(GLint r, GLint g, GLint b, GLint a) {
     if (gl_compile([=] { glClearColorIiEXT(r, g, b, a); })) return;

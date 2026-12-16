@@ -506,7 +506,7 @@ struct GlClientArrays {
 
 // Generic vertex attribute array
 struct GlVertexAttrib {
-    bool        enabled, normalized;
+    bool        enabled, normalized, integer; // integer: glVertexAttribIPointer, read without conversion
     GLint       size;
     GLenum      type;
     GLsizei     stride;
@@ -625,6 +625,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
     uint32_t  active_query;
+    uint32_t  cond_query;   // query of the conditional rendering in progress
+    bool      cond_discard; // its result discards rendering commands
     uint32_t  sc_x, sc_y, sc_w, sc_h;
     bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty, stencil_dirty;
     CullMode  cull_mode;
@@ -682,7 +684,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     // Generic vertex attributes (GL 2.0)
     using GlAttrib = GlVertexAttrib;
     GlAttrib  attribs[gpu::pipe::kMaxAttribs];
-    float     attr_cur[gpu::pipe::kMaxAttribs][4];
+    uint32_t  attr_cur[gpu::pipe::kMaxAttribs][4]; // bits of the float or integer values
     GLenum    cull_face;      // GL_FRONT, GL_BACK, GL_FRONT_AND_BACK
     bool      prog_point_size; // GL_VERTEX_PROGRAM_POINT_SIZE
 

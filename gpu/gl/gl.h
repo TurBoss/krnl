@@ -393,6 +393,10 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_INCR_WRAP                  0x8507u
 #define GL_DECR_WRAP                  0x8508u
 #define GL_SAMPLES_PASSED             0x8914u
+#define GL_QUERY_WAIT                 0x8E13u
+#define GL_QUERY_NO_WAIT              0x8E14u
+#define GL_QUERY_BY_REGION_WAIT       0x8E15u
+#define GL_QUERY_BY_REGION_NO_WAIT    0x8E16u
 #define GL_SAMPLE_BUFFERS             0x80A8u
 #define GL_SAMPLES                    0x80A9u
 #define GL_TEXTURE_1D                 0x0DE0u
@@ -647,6 +651,8 @@ void      glDeleteQueries(GLsizei n, const GLuint* ids);
 GLboolean glIsQuery(GLuint id);
 void      glBeginQuery(GLenum target, GLuint id);
 void      glEndQuery(GLenum target);
+void      glBeginConditionalRender(GLuint id, GLenum mode);
+void      glEndConditionalRender(void);
 void      glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params);
 void      glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params);
 
@@ -861,6 +867,7 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_VERTEX_ATTRIB_ARRAY_POINTER        0x8645
 #define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
 #define GL_VERTEX_ATTRIB_ARRAY_DIVISOR 0x88FEu
+#define GL_VERTEX_ATTRIB_ARRAY_INTEGER 0x88FDu
 #define GL_VERTEX_ARRAY_BINDING 0x85B5u
 #define GL_FLOAT_VEC2                         0x8B50
 #define GL_FLOAT_VEC3                         0x8B51
@@ -1213,6 +1220,29 @@ void glTexParameterIiv(GLenum target, GLenum pname, const GLint* params);
 void glTexParameterIuiv(GLenum target, GLenum pname, const GLuint* params);
 void glGetTexParameterIiv(GLenum target, GLenum pname, GLint* params);
 void glGetTexParameterIuiv(GLenum target, GLenum pname, GLuint* params);
+void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid* pointer);
+void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint* params);
+void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint* params);
+void glVertexAttribI1i(GLuint index, GLint x);
+void glVertexAttribI2i(GLuint index, GLint x, GLint y);
+void glVertexAttribI3i(GLuint index, GLint x, GLint y, GLint z);
+void glVertexAttribI4i(GLuint index, GLint x, GLint y, GLint z, GLint w);
+void glVertexAttribI1ui(GLuint index, GLuint x);
+void glVertexAttribI2ui(GLuint index, GLuint x, GLuint y);
+void glVertexAttribI3ui(GLuint index, GLuint x, GLuint y, GLuint z);
+void glVertexAttribI4ui(GLuint index, GLuint x, GLuint y, GLuint z, GLuint w);
+void glVertexAttribI1iv(GLuint index, const GLint* v);
+void glVertexAttribI2iv(GLuint index, const GLint* v);
+void glVertexAttribI3iv(GLuint index, const GLint* v);
+void glVertexAttribI4iv(GLuint index, const GLint* v);
+void glVertexAttribI1uiv(GLuint index, const GLuint* v);
+void glVertexAttribI2uiv(GLuint index, const GLuint* v);
+void glVertexAttribI3uiv(GLuint index, const GLuint* v);
+void glVertexAttribI4uiv(GLuint index, const GLuint* v);
+void glVertexAttribI4bv(GLuint index, const GLbyte* v);
+void glVertexAttribI4sv(GLuint index, const GLshort* v);
+void glVertexAttribI4ubv(GLuint index, const GLubyte* v);
+void glVertexAttribI4usv(GLuint index, const GLushort* v);
 void glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* value);
 void glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint* value);
 void glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value);

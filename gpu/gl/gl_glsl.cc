@@ -1169,6 +1169,7 @@ struct Src {
     uint32_t stride;
     uint32_t divisor = 0; // instances per element
     bool bgra = false;    // four components, blue first
+    bool integer = false; // kept as 32-bit integers
 };
 
 uint32_t type_bytes(GLenum t) {
@@ -1207,7 +1208,7 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
         if (loc == 0 && arrays && g.attribs[0].enabled) {
             const GlContext::GlAttrib& a = g.attribs[0];
             if (!make_src(a.ptr, a.vbo, a.size, a.type, a.normalized, a.stride, s)) return false;
-            s.divisor = a.divisor;
+            s.divisor = a.divisor, s.integer = a.integer;
             return true;
         }
         if (loc == 0 && arrays && g.va_pos_en)
@@ -1234,13 +1235,13 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
     const GlContext::GlAttrib& a = g.attribs[loc];
     if (arrays && a.enabled) {
         if (!make_src(a.ptr, a.vbo, a.size, a.type, a.normalized, a.stride, s)) return false;
-        s.divisor = a.divisor;
+        s.divisor = a.divisor, s.integer = a.integer;
         return true;
     }
     // Generic attribute 0 is the vertex: without its own array it takes the vertex array (GL 2.1 section 2.8)
     if (loc == 0 && arrays && g.va_pos_en)
         return make_src(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, s);
-    if (!builtin) cpy4(cur, g.attr_cur[loc]);
+    if (!builtin) __builtin_memcpy(cur, g.attr_cur[loc], 16);
     return false;
 }
 
@@ -1266,9 +1267,40 @@ float read_comp(const uint8_t* p, GLenum type, bool norm) {
 }
 
 // Components of the element at p
+uint32_t read_int(const uint8_t* p, GLenum type) {
+    uint32_t v = 0;
+    __builtin_memcpy(&v, p, type_bytes(type));
+    if (type == GL_BYTE || type == GL_SHORT) {
+        const uint32_t sh = type == GL_BYTE ? 24u : 16u;
+        v = static_cast<uint32_t>(static_cast<int32_t>(v << sh) >> sh);
+    }
+    return v;
+}
+
 void read_elem(const Src& s, const uint8_t* p, float* out) {
     const uint32_t n = static_cast<uint32_t>(s.size), tb = type_bytes(s.type);
+    for (uint32_t c = 0; s.integer && c < n; ++c) {
+        const uint32_t v = read_int(p + c * tb, s.type);
+        __builtin_memcpy(out + c, &v, 4);
+    }
+    if (s.integer) return;
     for (uint32_t c = 0; c < n; ++c) out[c] = read_comp(p + (s.bgra && c < 3u ? 2u - c : c) * tb, s.type, s.norm);
+}
+
+abi::PipeFmt uint_fmt(uint32_t n) {
+    constexpr abi::PipeFmt f[] = {abi::PipeFmt::kR32Uint, abi::PipeFmt::kR32G32Uint, abi::PipeFmt::kR32G32B32Uint,
+                                  abi::PipeFmt::kR32G32B32A32Uint};
+    return f[n - 1];
+}
+
+// Integer attribute of the linked program (int, uint and their vectors)
+bool attr_int(const ProgObj& p, uint32_t loc) {
+    for (const sl::Attribute& a : p.prg.attribs) {
+        const uint32_t t = static_cast<uint32_t>(a.type);
+        if (loc >= a.location && loc < a.location + a.locs)
+            return t == GL_INT || t == GL_UNSIGNED_INT || (t >= GL_INT_VEC2 && t <= GL_INT_VEC4) || (t >= 0x8DC6u && t <= 0x8DC8u);
+    }
+    return false;
 }
 
 // Pipe format the GPU fetches directly; kNone when the data must be converted.
@@ -1276,6 +1308,15 @@ abi::PipeFmt direct_fmt(const Src& s) {
     using F = abi::PipeFmt;
     if (s.size < 1 || s.size > 4 || s.bgra) return F::kNone;
     const uint32_t n = static_cast<uint32_t>(s.size);
+    if (s.integer) {
+        switch (s.type) {
+        case GL_INT: case GL_UNSIGNED_INT: return uint_fmt(n);
+        case GL_UNSIGNED_BYTE: return n == 4 ? F::kR8G8B8A8Uint : F::kNone;
+        case GL_BYTE: return n == 4 ? F::kR8G8B8A8Sint : F::kNone;
+        case GL_SHORT: return n == 2 ? F::kR16G16Sint : n == 4 ? F::kR16G16B16A16Sint : F::kNone;
+        default: return F::kNone;
+        }
+    }
     switch (s.type) {
     case GL_FLOAT: { constexpr F f[] = {F::kR32Float, F::kR32G32Float, F::kR32G32B32Float, F::kR32G32B32A32Float}; return f[n - 1]; }
     case GL_UNSIGNED_BYTE: return n == 4 ? (s.norm ? F::kR8G8B8A8Unorm : F::kR8G8B8A8Uscaled) : F::kNone;
@@ -1763,7 +1804,7 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             if (!st->scratch.resize(size_t{b.n} * n * 4u)) return false;
             auto* out = reinterpret_cast<float*>(st->scratch.data());
             for (uint32_t vi = 0; vi < b.n; ++vi) read_elem(b.s, b.s.cpu + size_t{b.lo + vi} * b.s.stride, out + vi * n);
-            handle = st->stream_h, off = stream_put(out, b.n * n * 4u), stride = n * 4u, fmt = float_fmt(n);
+            handle = st->stream_h, off = stream_put(out, b.n * n * 4u), stride = n * 4u, fmt = b.s.integer ? uint_fmt(n) : float_fmt(n);
         }
         hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
         v[1] = b.loc, v[2] = handle, v[3] = off, v[4] = stride, v[5] = b.s.divisor;
@@ -3373,7 +3414,7 @@ void imm_draw(const uint8_t* edges) {
             hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
             v[1] = loc, v[2] = st->stream_h, v[3] = off + i * 16u, v[4] = stride, v[5] = 0;
             emit(kKeyVb + loc, v, 6);
-            w[2 + i * 4] = loc, w[3 + i * 4] = loc, w[4 + i * 4] = static_cast<uint32_t>(abi::PipeFmt::kR32G32B32A32Float);
+            w[2 + i * 4] = loc, w[3 + i * 4] = loc, w[4 + i * 4] = static_cast<uint32_t>(jn.prog && attr_int(*jn.prog, loc) ? uint_fmt(4) : float_fmt(4));
             w[5 + i * 4] = 0;
         }
         hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + jn.nlocs * 4);
@@ -3407,7 +3448,7 @@ void glsl_imm_end() {
     const uint32_t stride = st->imm_nlocs * 16u;
     abi::PipePrim prim;
     const bool native = native_prim(st->imm_mode, prim);
-    const bool fb_ok = !g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE;
+    const bool fb_ok = !g.cond_discard && (!g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE);
     if (!n || !g.ready || !fb_ok || (!native && !build_tris(st->imm_mode, nullptr, n))) { st->imm.clear(); return; }
     const bool edges = edge_flags_used(st->imm_mode) && st->imm_edge.size() == n;
     const bool list = !native || st->imm_mode == GL_POINTS || st->imm_mode == GL_LINES || st->imm_mode == GL_TRIANGLES;
@@ -3442,10 +3483,12 @@ void glsl_imm_flush() {
 
 void glsl_vertex_attrib(GLuint index) {
     GlContext& g = ctx();
+    float v[4];
+    __builtin_memcpy(v, g.attr_cur[0], 16);
     if (index == 0 && g.in_begin && fb_mode())
-        fb_vertex(g.attr_cur[0][0], g.attr_cur[0][1], g.attr_cur[0][2], g.attr_cur[0][3]);
+        fb_vertex(v[0], v[1], v[2], v[3]);
     else if (index == 0 && g.in_begin && (glsl_active() || arb_active()))
-        glsl_imm_vertex(g.attr_cur[0][0], g.attr_cur[0][1], g.attr_cur[0][2], g.attr_cur[0][3]);
+        glsl_imm_vertex(v[0], v[1], v[2], v[3]);
 }
 
 namespace {
@@ -4577,7 +4620,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
     if (size == GL_BGRA && !normalized) return set_err(GL_INVALID_OPERATION);
     GlContext::GlAttrib& a = ctx().attribs[index];
     a.size = size, a.type = type, a.normalized = normalized != GL_FALSE, a.stride = stride;
-    a.ptr = pointer, a.vbo = ctx().bound_vbo;
+    a.integer = false, a.ptr = pointer, a.vbo = ctx().bound_vbo;
 }
 
 void glEnableVertexAttribArray(GLuint index) {
@@ -4595,8 +4638,8 @@ void glDisableVertexAttribArray(GLuint index) {
 void glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (dl_record(DlOp{DlOpKind::kVertexAttrib, index, {x, y, z, w}, 0u})) return;
-    float* c = ctx().attr_cur[index];
-    c[0] = x, c[1] = y, c[2] = z, c[3] = w;
+    uint32_t* c = ctx().attr_cur[index];
+    c[0] = fbits(x), c[1] = fbits(y), c[2] = fbits(z), c[3] = fbits(w);
     glsl_vertex_attrib(index);
 }
 void glVertexAttrib1f(GLuint i, GLfloat x) { glVertexAttrib4f(i, x, 0.0f, 0.0f, 1.0f); }
@@ -4611,10 +4654,11 @@ void glVertexAttrib4fv(GLuint i, const GLfloat* v) { if (v) glVertexAttrib4f(i, 
 void glArrayElement(GLint i) {
     GlContext& g = ctx();
     if (i < 0) return set_err(GL_INVALID_VALUE);
-    auto fetch = [&](const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, float* v) {
+    auto fetch = [&](const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, float* v, bool integer = false) {
         Src s;
         set4(v, 0.0f, 0.0f, 0.0f, 1.0f);
         if (!make_src(ptr, vbo, size, type, norm, stride, s) || s.size < 1 || s.size > 4) return false;
+        s.integer = integer;
         const size_t at = size_t{s.stride} * static_cast<size_t>(i), n = size_t{type_bytes(type)} * static_cast<size_t>(s.size);
         if (vbo) {
             const GlBuffer* buf = find_buf(g, vbo);
@@ -4624,8 +4668,16 @@ void glArrayElement(GLint i) {
         return true;
     };
     float v[4];
+    auto integers = [&](uint32_t a) {
+        const GlContext::GlAttrib& at = g.attribs[a];
+        if (!at.enabled || !at.integer) return false;
+        uint32_t i4[4] = {0u, 0u, 0u, 1u};
+        if (fetch(at.ptr, at.vbo, at.size, at.type, false, at.stride, v, true)) __builtin_memcpy(i4, v, 4u * static_cast<uint32_t>(at.size)), glVertexAttribI4uiv(a, i4);
+        return true;
+    };
     for (uint32_t a = 1; a < kMaxAttribs; ++a) {
         const GlContext::GlAttrib& at = g.attribs[a];
+        if (integers(a)) continue;
         if (at.enabled && fetch(at.ptr, at.vbo, at.size, at.type, at.normalized, at.stride, v))
             glVertexAttrib4f(a, v[0], v[1], v[2], v[3]);
     }
@@ -4644,6 +4696,7 @@ void glArrayElement(GLint i) {
             glMultiTexCoord4f(GL_TEXTURE0 + u, v[0], v[1], v[2], v[3]);
     }
     const GlContext::GlAttrib& a0 = g.attribs[0];
+    if (integers(0)) return;
     if (a0.enabled && fetch(a0.ptr, a0.vbo, a0.size, a0.type, a0.normalized, a0.stride, v))
         glVertexAttrib4f(0, v[0], v[1], v[2], v[3]);
     else if (g.va_pos_en && fetch(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, v))
@@ -4654,7 +4707,7 @@ void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params) {
     if (begin_reject()) return;
     if (index >= kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
     if (pname == GL_CURRENT_VERTEX_ATTRIB) {
-        for (int c = 0; c < 4; ++c) params[c] = ctx().attr_cur[index][c];
+        for (int c = 0; c < 4; ++c) params[c] = __builtin_bit_cast(float, ctx().attr_cur[index][c]);
         return;
     }
     GLint v = 0;
@@ -4687,10 +4740,11 @@ void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
     case GL_VERTEX_ATTRIB_ARRAY_STRIDE: *params = a.stride; break;
     case GL_VERTEX_ATTRIB_ARRAY_TYPE: *params = static_cast<GLint>(a.type); break;
     case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: *params = a.normalized; break;
+    case GL_VERTEX_ATTRIB_ARRAY_INTEGER: *params = a.integer; break;
     case GL_VERTEX_ATTRIB_ARRAY_DIVISOR: *params = static_cast<GLint>(a.divisor); break;
     case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: *params = static_cast<GLint>(a.vbo); break;
     case GL_CURRENT_VERTEX_ATTRIB:
-        for (int c = 0; c < 4; ++c) params[c] = static_cast<GLint>(ctx().attr_cur[index][c]);
+        for (int c = 0; c < 4; ++c) params[c] = static_cast<GLint>(__builtin_bit_cast(float, ctx().attr_cur[index][c]));
         break;
     default: set_err(GL_INVALID_ENUM); break;
     }

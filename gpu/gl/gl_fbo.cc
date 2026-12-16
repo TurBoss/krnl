@@ -575,7 +575,7 @@ void fb_update() {
 
 bool fb_draw_ok() {
     const GlContext& g = ctx();
-    if (!g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE) return true;
+    if (!g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE) return !g.cond_discard;
     set_err(GL_INVALID_FRAMEBUFFER_OPERATION);
     return false;
 }

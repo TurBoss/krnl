@@ -1137,7 +1137,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.state_dirty = true;
     g.mvp_dirty = true;
     g.cull_face = GL_BACK;
-    for (auto& a : g.attr_cur) a[3] = 1.0f;
+    for (auto& a : g.attr_cur) a[3] = __builtin_bit_cast(uint32_t, 1.0f);
     for (auto& a : g.attribs) a.size = 4, a.type = GL_FLOAT;
     g.cur_r = g.cur_g = g.cur_b = g.cur_a = 1.0f;
     g.cur_nz = 1.0f;
@@ -4523,7 +4523,7 @@ void glEnd() {
     if (dl_record(DlOp{DlOpKind::kEnd, 0u, {}})) return;
     GlContext& g = ctx();
     if (!g.in_begin) return set_err(GL_INVALID_OPERATION);
-    if (fb_mode()) fb_end(g.begin_mode);
+    if (fb_mode()) { if (!g.cond_discard) fb_end(g.begin_mode); }
     else if (glsl_active() || ff_pipe_active()) glsl_imm_end();
     else if (g.in_begin && g.begin_mode == GL_LINE_LOOP && g.imm_cnt >= 2u) {
         submit_model_line(g.imm_verts[0], g.first_vert);
@@ -5512,7 +5512,7 @@ void glBeginQuery(GLenum target, GLuint id) {
     if (gl_compile([=] { glBeginQuery(target, id); })) return;
     GlContext& g = ctx();
     if (target != GL_SAMPLES_PASSED) return set_err(GL_INVALID_ENUM);
-    if (id == 0u || g.active_query) return set_err(GL_INVALID_OPERATION);
+    if (id == 0u || g.active_query || id == g.cond_query) return set_err(GL_INVALID_OPERATION);
     // Names never generated are accepted (compatibility profile)
     if (id > g.queries.count && !g.queries.resize(id)) return set_err(GL_OUT_OF_MEMORY);
     flush_tris(); // earlier geometry is not counted
@@ -5562,6 +5562,31 @@ bool query_value(GLuint id, GLenum pname, uint64_t& v) {
 }
 
 } // namespace
+
+// Conditional rendering (GL 3.0 section 2.14): the NO_WAIT modes draw while the result is not known
+void glBeginConditionalRender(GLuint id, GLenum mode) {
+    if (gl_compile([=] { glBeginConditionalRender(id, mode); })) return;
+    GlContext& g = ctx();
+    if (mode < GL_QUERY_WAIT || mode > GL_QUERY_BY_REGION_NO_WAIT) return set_err(GL_INVALID_ENUM);
+    const GlQuery* q = find_query(g, id);
+    if (g.cond_query) return set_err(GL_INVALID_OPERATION);
+    if (!q || !q->created) return set_err(GL_INVALID_VALUE);
+    uint64_t known = GL_TRUE, samples = 0u;
+    const bool wait = mode == GL_QUERY_WAIT || mode == GL_QUERY_BY_REGION_WAIT;
+    if (q->active) return set_err(GL_INVALID_OPERATION);
+    flush_tris();
+    if (!wait && !query_value(id, GL_QUERY_RESULT_AVAILABLE, known)) return;
+    if (known && !query_value(id, GL_QUERY_RESULT, samples)) return;
+    g.cond_query = id, g.cond_discard = known && !samples;
+}
+
+void glEndConditionalRender() {
+    if (gl_compile([] { glEndConditionalRender(); })) return;
+    GlContext& g = ctx();
+    if (!g.cond_query) return set_err(GL_INVALID_OPERATION);
+    flush_tris();
+    g.cond_query = 0u, g.cond_discard = false;
+}
 
 void glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params) {
     uint64_t v;
@@ -6228,6 +6253,52 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glClearColor),
         GL_PROC(glClearColorIiEXT),
         GL_PROC(glClearColorIuiEXT),
+        GL_PROC(glVertexAttribIPointer),
+        GL_PROC_ALIAS(glVertexAttribIPointerEXT, glVertexAttribIPointer),
+        GL_PROC(glVertexAttribI1i),
+        GL_PROC_ALIAS(glVertexAttribI1iEXT, glVertexAttribI1i),
+        GL_PROC(glVertexAttribI1iv),
+        GL_PROC_ALIAS(glVertexAttribI1ivEXT, glVertexAttribI1iv),
+        GL_PROC(glVertexAttribI2i),
+        GL_PROC_ALIAS(glVertexAttribI2iEXT, glVertexAttribI2i),
+        GL_PROC(glVertexAttribI2iv),
+        GL_PROC_ALIAS(glVertexAttribI2ivEXT, glVertexAttribI2iv),
+        GL_PROC(glVertexAttribI3i),
+        GL_PROC_ALIAS(glVertexAttribI3iEXT, glVertexAttribI3i),
+        GL_PROC(glVertexAttribI3iv),
+        GL_PROC_ALIAS(glVertexAttribI3ivEXT, glVertexAttribI3iv),
+        GL_PROC(glVertexAttribI4i),
+        GL_PROC_ALIAS(glVertexAttribI4iEXT, glVertexAttribI4i),
+        GL_PROC(glVertexAttribI4iv),
+        GL_PROC_ALIAS(glVertexAttribI4ivEXT, glVertexAttribI4iv),
+        GL_PROC(glVertexAttribI1ui),
+        GL_PROC_ALIAS(glVertexAttribI1uiEXT, glVertexAttribI1ui),
+        GL_PROC(glVertexAttribI1uiv),
+        GL_PROC_ALIAS(glVertexAttribI1uivEXT, glVertexAttribI1uiv),
+        GL_PROC(glVertexAttribI2ui),
+        GL_PROC_ALIAS(glVertexAttribI2uiEXT, glVertexAttribI2ui),
+        GL_PROC(glVertexAttribI2uiv),
+        GL_PROC_ALIAS(glVertexAttribI2uivEXT, glVertexAttribI2uiv),
+        GL_PROC(glVertexAttribI3ui),
+        GL_PROC_ALIAS(glVertexAttribI3uiEXT, glVertexAttribI3ui),
+        GL_PROC(glVertexAttribI3uiv),
+        GL_PROC_ALIAS(glVertexAttribI3uivEXT, glVertexAttribI3uiv),
+        GL_PROC(glVertexAttribI4ui),
+        GL_PROC_ALIAS(glVertexAttribI4uiEXT, glVertexAttribI4ui),
+        GL_PROC(glVertexAttribI4uiv),
+        GL_PROC_ALIAS(glVertexAttribI4uivEXT, glVertexAttribI4uiv),
+        GL_PROC(glVertexAttribI4bv),
+        GL_PROC_ALIAS(glVertexAttribI4bvEXT, glVertexAttribI4bv),
+        GL_PROC(glVertexAttribI4sv),
+        GL_PROC_ALIAS(glVertexAttribI4svEXT, glVertexAttribI4sv),
+        GL_PROC(glVertexAttribI4ubv),
+        GL_PROC_ALIAS(glVertexAttribI4ubvEXT, glVertexAttribI4ubv),
+        GL_PROC(glVertexAttribI4usv),
+        GL_PROC_ALIAS(glVertexAttribI4usvEXT, glVertexAttribI4usv),
+        GL_PROC(glGetVertexAttribIiv),
+        GL_PROC_ALIAS(glGetVertexAttribIivEXT, glGetVertexAttribIiv),
+        GL_PROC(glGetVertexAttribIuiv),
+        GL_PROC_ALIAS(glGetVertexAttribIuivEXT, glGetVertexAttribIuiv),
         GL_PROC(glClearBufferiv),
         GL_PROC(glClearBufferuiv),
         GL_PROC(glClearBufferfv),
@@ -6303,6 +6374,10 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glEndList),
         GL_PROC(glEndQuery),
         GL_PROC_ALIAS(glEndQueryARB, glEndQuery),
+        GL_PROC(glBeginConditionalRender),
+        GL_PROC_ALIAS(glBeginConditionalRenderNV, glBeginConditionalRender),
+        GL_PROC(glEndConditionalRender),
+        GL_PROC_ALIAS(glEndConditionalRenderNV, glEndConditionalRender),
         GL_PROC(glFinish),
         GL_PROC(glFlush),
         GL_PROC(glFlushMappedBufferRange),
