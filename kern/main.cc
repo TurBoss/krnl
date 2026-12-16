@@ -1859,6 +1859,12 @@ inline void klog_emit_unlocked_kern(const KlogBuf& buf) {
     kcons_kick_locked();
 }
 
+// Maps a page whose content is new. No CPU fetches what the frame held before, or what is still in a data cache.
+bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((flags & hal::kMapExec) && g_hal->icache_sync) g_hal->icache_sync(pa, g_boot->page_size);
+    return g_hal->aspace_map_page(aspace, va, pa, flags);
+}
+
 // Makes the CPUs running aspace drop its stale translations and waits for them (kern lock held). The others
 // need no interrupt: the HAL flushes a changed address space when they load it.
 void tlb_shootdown_broadcast(uint32_t aspace) {
@@ -8309,7 +8315,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
                         g_hal->phys_write(pa, file_mod->data + off, copy_n);
                     }
                 }
-                if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
+                if (!map_filled_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
                     g_pmm.free_page(pa);
                     for (size_t j = 0; j < i; ++j) {
                         hal::PhysAddr rpa = 0;
@@ -8360,7 +8366,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
                     g_hal->phys_write(pa, file_mod->data + off, copy_n);
                 }
             }
-            if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
+            if (!map_filled_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
                 g_pmm.free_page(pa);
                 rollback_owned(i);
                 return abi::kErrInval;
@@ -8537,7 +8543,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
                     const bool pg_cow = is_cow || (!is_shared && g_pmm.ref_count(pa) > 1);
                     if (pg_cow) any_pg_cow = true;
                     const uint32_t pflags = pg_cow ? (map_flags & ~hal::kMapWrite) : hw_flags;
-                    if (!g_hal->aspace_map_page(t->aspace, va, pa, pflags)) return abi::kErrInval;
+                    if (!map_filled_page(t->aspace, va, pa, pflags)) return abi::kErrInval;
                 }
                 ++updated;
             }
@@ -8557,7 +8563,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
             const bool is_cow = !is_shared && (((cur_flags & kPageFlagCow) != 0) ||
                                                (g_pmm.ref_count(owned[i].pa) > 1));
             const uint32_t hw_flags = is_cow ? (map_flags & ~hal::kMapWrite) : map_flags;
-            if (!g_hal->aspace_map_page(t->aspace, owned[i].va, owned[i].pa, hw_flags)) {
+            if (!map_filled_page(t->aspace, owned[i].va, owned[i].pa, hw_flags)) {
                 return abi::kErrInval;
             }
             uint8_t new_flags = static_cast<uint8_t>(map_flags);
@@ -8748,7 +8754,7 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
                             g_hal->phys_write(pa, m.data + off, cn);
                         }
                     }
-                    if (!g_hal->aspace_map_page(t->aspace, va, pa, mflags)) {
+                    if (!map_filled_page(t->aspace, va, pa, mflags)) {
                         g_pmm.free_page(pa);
                         return abi::kErrNoMem;
                     }
@@ -10503,7 +10509,7 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                     g_hal->phys_write(new_pa, m.data + off, cn);
                 }
             }
-            if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
+            if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
                 ++g_demand_faults;
                 if (page_va >= user_stack_low()) ++g_stack_grows;
                 return true;
@@ -10547,7 +10553,7 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
             const hal::PhysAddr new_pa = g_pmm.alloc_page();
             if (new_pa != 0) {
                 g_hal->phys_zero(new_pa, page_sz);
-                if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
+                if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
                     vt.owned[i].pa = new_pa;
                     vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                     ++g_demand_faults;
