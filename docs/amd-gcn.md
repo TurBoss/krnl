@@ -5,6 +5,12 @@ Mesa (radeonsi, ACO) and the register JSONs serve as the hardware reference. No 
 copied from them. The compute path is host-tested only, in `tmp/gcn-test`: the PM4 ring is
 emulated and the results are compared with `gpu::sw`. It has not been tested on GCN hardware.
 
+## Shader compiler
+
+- **Component-wise ALU destinations:** each component is written in place unless a component
+  evaluated after it reads the same register. Components are evaluated after the other components
+  that read their register. Only cycles (swaps, rotations) go through a temp, one per cycle.
+
 ## Compute
 
 - **User SGPRs:** s[0:1] texture table (including the scratch V#), s[2:3] constant buffer
@@ -51,6 +57,15 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   float (10_11_11), RGB9E5 (5_9_9_9), RGBA8 / BGRA8 sRGB, and BC1-3 (also sRGB) and BC4-5 (UNORM /
   SNORM). The R32 / R16 / R8 UINT entries also serve the raw plane views of internal depth copies.
   96-bit texels are not sampled; draws using them are refused as "texture format".
+- **Views:** view targets and layer ranges go into the T# (BASE_ARRAY / LAST_ARRAY), so the driver
+  sets pipe_tex_views. Without it gpu-srv would run such draws, and those with unnormalized
+  samplers, in software.
+- **Depth/stencil formats:** Z16, Z24S8 (Z_24 and STENCIL_8 planes), Z32F, and Z32FS8 (Z_32_FLOAT
+  and STENCIL_8 planes, kPipeFeatDepthFloat).
+  - Depth textures sample the depth plane. Linear packed Z32FS8 texels sample as the depth word
+    of 32_32.
+  - Readback and uploads go through detile and blit draws. Z32FS8 detiles one plane per draw into
+    the packed 8-byte texel.
 - **Block-compressed layout:** elements are 4x4 blocks. Linear rows and chains count blocks, and the
   T# PITCH is in texels. Chains pow2-pad level sizes in texels first, as addrlib does.
 - **Texel buffers (kBuffer):** the unit's T# slot holds a V#: stride = element bytes, NUM_RECORDS =
@@ -69,6 +84,44 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - This follows ACO's tg4_integer_workarounds. With it, max_gather_comps is 4.
 - **LOD queries:** IMAGE_GET_LOD in fragment shaders, on the coordinates sampling uses.
 - **Compute shaders:** their textures are checked as draws check theirs (target, format, layout).
+
+## Vertex attributes and format capabilities
+
+- **Vertex formats:** every vertex format but sRGB fetches with a buffer DATA_FORMAT /
+  NUM_FORMAT pair: 1, 2 or 4 components of 8, 16 or 32 bits (3 only of 32 bits), UNORM, SNORM,
+  USCALED, SSCALED, UINT, SINT and FLOAT (not of 8 bits). BGRA swaps through DST_SEL.
+- **NUM_RECORDS:** bytes on GFX8. On GFX6-7 it counts whole vertices of STRIDE, as radeonsi
+  sets it.
+- **pipe_fmt_caps:** derived from the maps draws use:
+  - Render: CB formats and the DB's depth formats.
+  - Blend: CB formats but integer ones.
+  - Filter: sampled formats but integer ones.
+  - TexBuffer: texel buffer formats.
+  - Vertex: the vertex formats above.
+  - No Multisample yet.
+
+## Rasterization
+
+- **Primitives:** points, lines, line strips and loops, triangles, strips, fans, quads, quad
+  strips and polygons are VGT primitive types. Polygons take their flat colour from the first
+  vertex; the others from the last (PROVOKING_VTX_LAST) unless kPipeRsFlatFirst.
+- **Point and line sizes:** PA_SU_POINT_SIZE and PA_SU_LINE_CNTL hold half sizes in 12.4 fixed
+  point, up to 2048 pixels (radeonsi's limit).
+  - Per-vertex sizes are used only with kPipeRsProgPointSize (USE_VTX_POINT_SIZE), clamped to
+    [1, 2048] by PA_SU_POINT_MINMAX.
+  - Without per-vertex sizes, MINMAX forces the state's size.
+- **Line stipple:** PA_SC_LINE_STIPPLE, reset per line of a list and per packet of strips and
+  loops. It needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK) in IA_MULTI_VGT_PARAM.
+- **Point sprites:** kPointCoord inputs are PT_SPRITE_TEX parameters. SPI_INTERP_CONTROL_0
+  replaces them by (s, t, 0, 1), with PNT_SPRITE_TOP_1 for kPipeRsPointSpriteLowerLeft.
+- **Flat shading:** kPipeRsFlatShade sets FLAT_SHADE on the unqualified colour inputs, as
+  radeonsi does (FLAT_SHADE_ENA is always on).
+- **Refused, named:**
+  - "two-sided colours";
+  - "polygon stipple";
+  - "smooth points";
+  - "smooth lines";
+  - "fragment colour clamp" on targets that are not UNORM.
 
 ## Render targets and colour exports
 
