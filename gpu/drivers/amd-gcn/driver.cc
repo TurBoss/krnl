@@ -97,7 +97,7 @@ void gcn_build_vs(GcnDev* d, uint32_t pool_off, uint32_t tex_count) {
     p.exp_out(35u, 18u, 19u, 18u, 19u, false, false); // PARAM3 = UV1
     p.exp_out(12u, 4u, 5u, 6u, 7u, true, false);      // POS0 + DONE
     p.s_endpgm();
-    p.upload(d, pool_off);
+    p.upload(d, pool_off, 0x400u);
 }
 
 // Solid-fill PS: reads RGBA from SGPR0..3 -> V4..V7 -> EXP MRT0.
@@ -110,7 +110,7 @@ void gcn_build_solid_ps(GcnDev* d, uint32_t pool_off) {
     p.v_mov_b32(7u, 3u);
     p.exp_mrt0_fp16(4u, 5u, 6u, 7u);
     p.s_endpgm();
-    p.upload(d, pool_off);
+    p.upload(d, pool_off, 0x400u);
 }
 
 // 2D-blit PS: interpolates UV0 (PARAM2) -> samples TEX0 (T# at S4..S11, S# at S12..S15) -> EXP MRT0.
@@ -127,7 +127,7 @@ void gcn_build_blit2d_ps(GcnDev* d, uint32_t pool_off) {
     p.s_waitcnt(0u, 7u, 15u);
     p.exp_mrt0_fp16(8u, 9u, 10u, 11u);
     p.s_endpgm();
-    p.upload(d, pool_off);
+    p.upload(d, pool_off, 0x400u);
 }
 
 void gcn_init_base_shaders(GcnDev* d) {
@@ -275,7 +275,7 @@ uint32_t gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags, 
         gcn_wait_idle(&d->base);
     }
     const uint32_t slot_off = kShPsDynBase + slot * kShPsDynStride;
-    p.upload(d, slot_off);
+    if (!p.upload(d, slot_off, kShPsDynStride)) return kShPsSolid;
     d->dyn_ps_valid[slot] = true;
     d->dyn_ps_keys[slot] = key;
     d->last_ps_key = key;
@@ -2845,7 +2845,7 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
 
     size_t pos = 0;
     uint32_t emitted = 0u;
-    while (pos < len && p.count + 24u < GcnShaderProg::kMaxDwords) {
+    while (pos < len && p.count + 24u < kShPsTgsiStride / 4u) {
         size_t nl = pos;
         while (nl < len && tgsi[nl] != '\n') ++nl;
         TgsiInsn ins{};
@@ -2933,7 +2933,10 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
     d->shader_valid[slot] = true;
     d->shader_ids[slot] = shader_id;
     if (d->shader_valid[slot]) gcn_wait_idle(&d->base);
-    p.upload(d, kShPsTgsiBase + static_cast<uint32_t>(slot) * kShPsTgsiStride);
+    if (!p.upload(d, kShPsTgsiBase + static_cast<uint32_t>(slot) * kShPsTgsiStride, kShPsTgsiStride)) {
+        d->shader_valid[slot] = false;
+        return false;
+    }
     d->state_dirty = true;
     return true;
 }

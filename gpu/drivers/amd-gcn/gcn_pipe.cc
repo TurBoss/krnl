@@ -330,7 +330,7 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
     meta.pool_off = kShPipeBase + start_blk * 256u;
     *sh = meta;
 
-    prog.upload(d, sh->pool_off);
+    prog.upload(d, sh->pool_off, blocks * 256u);
     d->sh_ic_dirty = true;
     gcn_hdp_flush(d);
     if (gcn_ring_wait_space(d, 20u)) {

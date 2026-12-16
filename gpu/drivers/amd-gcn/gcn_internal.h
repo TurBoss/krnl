@@ -635,14 +635,13 @@ void     gcn_emit_static_init(GcnDev* d);
 
 // --- GCN ISA Shader Encoder (GFX6 SI / GFX7 CIK / GFX8 VI) ---
 struct GcnShaderProg {
-    static constexpr uint32_t kMaxDwords = 1024u;
-    uint32_t code[kMaxDwords]{};
+    gpu::Vec<uint32_t> code;
     uint32_t count = 0u;
     GcnGen   gen = GcnGen::kCik;
-    bool     overflow = false;
+    bool     overflow = false; // out of memory
 
     void emit(uint32_t dw) {
-        if (count < kMaxDwords) code[count++] = dw;
+        if (code.push(dw)) ++count;
         else overflow = true;
     }
 
@@ -895,11 +894,13 @@ struct GcnShaderProg {
         exp_mrt_fp16(0u, vr, vg, vb, va, true);
     }
 
-    void upload(GcnDev* d, uint32_t pool_off) const {
-        if (d->shader_va == 0) return;
+    // max_bytes: room at pool_off; larger programs are not written
+    bool upload(GcnDev* d, uint32_t pool_off, uint32_t max_bytes) const {
+        if (d->shader_va == 0 || overflow || count * 4ull > max_bytes) return false;
         auto* dst = reinterpret_cast<volatile uint32_t*>(d->shader_va + pool_off);
         for (uint32_t i = 0; i < count; ++i) dst[i] = abi::cpu_to_le32(code[i]);
         gcn_hdp_flush(d);
+        return true;
     }
 };
 
