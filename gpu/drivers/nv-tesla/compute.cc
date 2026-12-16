@@ -103,7 +103,9 @@ uint32_t shared_reserve(Device& d, uint32_t group_bytes, uint32_t want) {
     const uint64_t old = a.cp_shared.size;
     if (old) d.gpu_heap.release(a.cp_shared.vram, old);
     a.cp_shared = {};
-    for (uint32_t n = want; n && !a.cp_shared; n /= 2) a.cp_shared = d.alloc(d.gpu_heap, uint64_t{n} * group_bytes, 0x100);
+    // GLOBAL LIMIT must be a 256-byte multiple - 1, else a DATA_ERROR (G86)
+    for (uint32_t n = want; n && !a.cp_shared; n /= 2)
+        a.cp_shared = d.alloc(d.gpu_heap, (uint64_t{n} * group_bytes + 0xff) & ~uint64_t{0xff}, 0x100);
     if (!a.cp_shared && old) a.cp_shared = d.alloc(d.gpu_heap, old, 0x100);
     const uint64_t n = a.cp_shared.size / group_bytes;
     a.cp_group_bytes = group_bytes, a.cp_groups = static_cast<uint32_t>(n > want ? want : n);
