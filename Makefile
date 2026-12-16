@@ -258,6 +258,7 @@ USER_ELFS := \
 	$(USER_DIR)/libctest.elf \
 	$(USER_DIR)/cxxtest.elf \
 	$(USER_DIR)/smttest.elf \
+	$(USER_DIR)/tasktest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso9660-srv.elf \
@@ -447,6 +448,15 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
 	$(USER_DIR)/libusr_alloc.o
+
+ifneq ($(filter x86 ppc,$(ARCH)),)
+LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
+$(LIBC_LIB): $(USER_DIR)/libusr_div64.o
+
+$(USER_DIR)/libusr_div64.o: user/libusr/div64.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+endif
 
 ifeq ($(ARCH),ppc)
 LIBUSR_OBJS += $(USER_DIR)/libusr_ppc_float.o
@@ -654,7 +664,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc blk/drivers/blk_drv.h $(BLK_DRV_OBJ
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(BLK_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/open_files.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o $(USER_LIB)
@@ -827,6 +837,11 @@ $(USER_DIR)/smttest.elf: user/smttest/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/smttest/main.cc -o $(USER_DIR)/smttest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smttest.o $(LIBC_LIB)
 
+$(USER_DIR)/tasktest.elf: user/tasktest/main.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/tasktest/main.cc -o $(USER_DIR)/tasktest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)
+
 $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
@@ -964,27 +979,27 @@ $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@
 
-$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
 
-$(USER_DIR)/fat-srv.elf: fs/fat-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fat-srv.elf: fs/fat-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/fat-srv/main.cc -o $(USER_DIR)/fat-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fat-srv.o $(USER_LIB)
 
-$(USER_DIR)/iso9660-srv.elf: fs/iso9660-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/iso9660-srv.elf: fs/iso9660-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/iso9660-srv/main.cc -o $(USER_DIR)/iso9660-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/iso9660-srv.o $(USER_LIB)
 
-$(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/pci.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/pci.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/p9-srv/main.cc -o $(USER_DIR)/p9-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/p9-srv.o $(USER_LIB)
 
-$(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/nfs-srv/main.cc -o $(USER_DIR)/nfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nfs-srv.o $(USER_LIB)
@@ -994,7 +1009,7 @@ $(USER_DIR)/wm-srv.elf: gpu/wm-srv/main.cc user/common/ring_client.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c gpu/wm-srv/main.cc -o $(USER_DIR)/wm-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wm-srv.o $(USER_LIB)
 
-$(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)

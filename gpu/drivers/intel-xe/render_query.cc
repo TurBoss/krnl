@@ -9,7 +9,6 @@
 #include "render.h"
 #include "regs.h"
 #include "core/mem.h"
-#include "abi/syscall.h"
 
 namespace fb::xe {
 

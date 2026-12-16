@@ -37,10 +37,9 @@ void glint::sync_finish() {
     if (!ctx().glsl) return; // drivers without the pipe run synchronously
     query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kFinishQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence));
     query_cmd(abi::GpuCmdOp::kPipeQueryEnd, kFinishQuery);
-    constexpr uint32_t kPolls = 64;
     uint64_t v;
-    for (uint32_t i = 0; query_poll(kFinishQuery, false, v) == QueryPoll::kPending; ++i)
-        if (i >= kPolls) sleep_ms(1u);
+    PollWait w;
+    while (query_poll(kFinishQuery, false, v) == QueryPoll::kPending) w.pause();
 }
 
 // Earlier commands reach the server first but need not have completed
@@ -93,12 +92,12 @@ GLenum glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
     GlSync* o = find_sync(sync);
     if (!o || (flags & ~static_cast<GLbitfield>(GL_SYNC_FLUSH_COMMANDS_BIT))) return set_err(GL_INVALID_VALUE), GLenum{GL_WAIT_FAILED};
     if (poll(sync, *o)) return GL_ALREADY_SIGNALED;
-    constexpr GLuint64 kStep = 1000000u; // one sleep lasts at least 1 ms
-    while (timeout) {
-        sleep_ms(1u);
+    if (!timeout) return GL_TIMEOUT_EXPIRED;
+    PollWait w;
+    do {
+        w.pause();
         if (poll(sync, *o)) return GL_CONDITION_SATISFIED;
-        timeout -= timeout < kStep ? timeout : kStep;
-    }
+    } while (timeout / 1000u > w.elapsed_us());
     return GL_TIMEOUT_EXPIRED;
 }
 

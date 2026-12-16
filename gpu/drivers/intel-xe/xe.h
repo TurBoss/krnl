@@ -32,6 +32,7 @@ struct Mem {
     uint64_t lmem = 0; // LMEM offset (device address of the local memory region)
     uint64_t size = 0;
     uint64_t gtt = 0;  // GGTT address, 0 if not mapped
+    bool pooled = false; // taken from gpu-srv's heap, mapped with the pool
     [[nodiscard]] explicit operator bool() const { return size != 0; }
 };
 
