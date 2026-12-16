@@ -216,10 +216,18 @@ Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b
 | `vksuite` | 1166 checks, 0 failures, no draw in software, 59 dispatches in software |
 | piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
 
-The failures: `arb_framebuffer_object-blit-scaled-linear` compares the filter with a float calculation and allows less than its
-steps of 1/64. `arb_texture_multisample-large-float-texture` (4 variants): RGBA32F has too many bits to multisample here, the
-array variants need more memory than the pool has, and so does `--fp16`: the test drops the `GL_OUT_OF_MEMORY` it gets.
-`gl-3.3/fb-null-attachment` wants a window of 1920×1080.
+The failures, from the logs of that run unless stated:
+
+- `arb_framebuffer_object-blit-scaled-linear`: up to 4/255 away from a filter calculated in the shader. The filter steps of 1/64
+  were measured with a program of their own (see above). Volumes 1, 2 and 4 of the PRM give no precision, Mesa gives 8 bits for
+  Gfx7 and 8 (`anv_device.c` of hasvk) and nothing for Gfx6. That the steps are the cause here is inferred.
+- `arb_texture_multisample-large-float-texture`: RGBA32F cannot be created with samples, it has too many bits to multisample
+  here. Both `--array` variants report `GL_OUT_OF_MEMORY`. `--fp16` alone reads zeros and reports no error. Inferred from its
+  source: it runs out of memory as well, and `create_float4_tex()` takes the error.
+- `gl-3.3/fb-null-attachment` wants a window of 1920×1080 and fails at x = 1366, the width of the screen.
+
+Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
+`blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
 
 ## Testing without a reboot
 
