@@ -10,6 +10,7 @@ KRNL_ROOT="${KRNL_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 PIGLIT_SRC="${PIGLIT_SRC:-/home/ai/src/krnl/piglit.git}"
 PIGLIT_GEN="${PIGLIT_GEN:-/home/ai/src/krnl/objs/piglit-gen}"
 ARCH="${ARCH:-x86_64}"
+PIGLIT_TARGET_SOURCE="${PIGLIT_TARGET_SOURCE:-/piglit/}"
 OUT_DIR="${OUT_DIR:-$KRNL_ROOT/build/$ARCH/piglit}"
 OBJ_DIR="$OUT_DIR/obj"
 BIN_DIR="$OUT_DIR/bin"
@@ -64,7 +65,7 @@ COMMON_DEFS=(
     -DPIGLIT_USE_GLUT
     -DPIGLIT_HAS_EGL
     -DPIGLIT_HAS_POSIX_CLOCK_MONOTONIC
-    -DSOURCE_DIR="\"/piglit/\""
+    -DSOURCE_DIR="\"$PIGLIT_TARGET_SOURCE\""
     -D_GNU_SOURCE
 )
 
