@@ -993,14 +993,16 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
         static_cast<uint32_t>(samples) > max_samples(g))
         return set_err(GL_INVALID_VALUE);
     if ((base == GL_STENCIL_INDEX || base == GL_DEPTH_STENCIL) && !zs_packed(g)) return set_err(GL_INVALID_ENUM);
+    const abi::PipeFmt fmt = color_base(base) ? color_fmt(internalformat) : zs_packed(g) ? ds_fmt(internalformat) : abi::PipeFmt::kZ16Unorm;
+    if (samples > 1 && !sample_count(static_cast<uint32_t>(samples), fmt)) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     gem_free(r->handle);
     r->ifmt = internalformat, r->base = base, r->samples = 0u, r->width = r->height = r->rows = 0u;
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
     if (w && h) {
         const bool zs = !color_base(base);
-        r->fmt = !zs ? color_fmt(internalformat) : zs_packed(g) ? ds_fmt(internalformat) : abi::PipeFmt::kZ16Unorm;
-        r->samples = sample_count(static_cast<uint32_t>(samples));
+        r->fmt = fmt;
+        r->samples = sample_count(static_cast<uint32_t>(samples), fmt);
         r->handle = gem_new(w, h, r->fmt, r->samples);
         if (!r->handle) return set_err(GL_OUT_OF_MEMORY);
         r->width = w, r->height = r->rows = h;

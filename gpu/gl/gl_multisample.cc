@@ -19,6 +19,8 @@ uint32_t sample_count(uint32_t n) {
     return 0u;
 }
 
+uint32_t sample_count(uint32_t n, abi::PipeFmt f) { return fmt_can(f, abi::kFmtCapMultisample) ? sample_count(n) : 0u; }
+
 } // namespace glint
 
 using namespace glint;
@@ -33,7 +35,7 @@ void tex_image_ms(uint32_t k, bool proxy, GLsizei samples, GLenum ifmt, GLsizei 
     if (base == GL_NONE || base == GL_STENCIL_INDEX || (storage && base == ifmt)) return set_err(GL_INVALID_ENUM);
     const GLsizei least = storage ? 1 : 0;
     if (samples < 1 || w < least || h < least || d < least) return set_err(GL_INVALID_VALUE);
-    const uint32_t n = sample_count(static_cast<uint32_t>(samples));
+    const uint32_t n = sample_count(static_cast<uint32_t>(samples), store_fmt(base, image_fmt(base, ifmt)));
     const GLsizei lim = static_cast<GLsizei>(max_tex_size()), layers = k == kTgt2DMS ? 1 : static_cast<GLsizei>(max_tex_layers());
     const bool fits = w <= lim && h <= lim && d <= layers;
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h), ud = static_cast<uint32_t>(d);

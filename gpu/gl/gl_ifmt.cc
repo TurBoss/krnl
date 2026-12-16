@@ -72,7 +72,7 @@ struct Res {
     GLenum target, ifmt, base;
     uint32_t k; // texture target, kTgtCount for renderbuffers
     bool ok;    // the GL can create it
-    abi::PipeFmt fmt, comp;
+    abi::PipeFmt fmt, comp, drawn, store; // of its texels for the client, compressed, as an attachment, as sampled
 
     bool buffer() const { return k == kTgtBuffer; }
     bool rbo() const { return k == kTgtCount; }
@@ -82,15 +82,15 @@ struct Res {
     bool color() const { return ok && !depth() && !stencil(); }
     bool ints() const { return color() && fmt_is_int(fmt); }
     bool srgb() const { return color() && (comp != abi::PipeFmt::kNone ? raw_fmt(comp) != comp : raw_fmt(fmt) != fmt); }
-    bool renderable() const { return ok && !buffer() && fb_base_format(ifmt) != GL_NONE && (!color() || fmt_renderable(fmt)); }
+    bool renderable() const { return ok && !buffer() && fb_base_format(ifmt) != GL_NONE && (!color() || fmt_renderable(drawn)); }
     bool samples() const { return renderable() && (rbo() || tgt_ms(k)); }
 };
 
 Res resource(GLenum target, uint32_t k, GLenum ifmt) {
-    Res r{target, ifmt, GL_NONE, k, false, abi::PipeFmt::kNone, abi::PipeFmt::kNone};
+    Res r{target, ifmt, GL_NONE, k, false, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone};
     if (!ctx().glsl || (k < kTgtCount && !tgt_ok(k)) || ifmt_removed(ifmt)) return r;
     if (r.buffer()) {
-        r.fmt = tex_buffer_fmt(ifmt), r.ok = tex_buffer_ok() && r.fmt != abi::PipeFmt::kNone;
+        r.fmt = r.drawn = r.store = tex_buffer_fmt(ifmt), r.ok = tex_buffer_ok() && r.fmt != abi::PipeFmt::kNone;
         r.base = r.ok ? base_internal_format(static_cast<GLint>(ifmt)) : GL_NONE;
         return r;
     }
@@ -98,6 +98,10 @@ Res resource(GLenum target, uint32_t k, GLenum ifmt) {
     if (r.base == GL_NONE) return r;
     r.comp = comp_fmt(static_cast<GLint>(ifmt));
     r.fmt = r.depth() || r.stencil() ? ds_fmt(ifmt) : color_fmt(ifmt);
+    r.drawn = r.depth() || r.stencil() ? r.fmt : target_fmt(r.base, ifmt, r.rbo());
+    GlTexture t{};
+    t.ifmt = ifmt, t.base_fmt = r.base;
+    r.store = r.rbo() ? r.fmt : tex_pipe_fmt(t);
     r.ok = true;
     if (tgt_ms(k)) r.ok = tex_ms_ok() && r.base != GL_STENCIL_INDEX && r.renderable();
     else if (k == kTgt3D) r.ok = !r.depth();
@@ -108,7 +112,7 @@ Res resource(GLenum target, uint32_t k, GLenum ifmt) {
 // Sample counts in descending order; formats without multisampling have a single one
 uint32_t sample_counts(const Res& r, int64_t out[32]) {
     if (!r.samples()) return 0u;
-    const uint32_t have = glsl_fmt_caps(r.fmt, abi::kFmtCapMultisample) & abi::kFmtCapMultisample ? ctx().pipe_caps.sample_counts & ~1u : 0u;
+    const uint32_t have = fmt_can(r.store, abi::kFmtCapMultisample) ? ctx().pipe_caps.sample_counts & ~1u : 0u;
     uint32_t n = 0;
     for (uint32_t c = 1u << 31; c > 1u; c >>= 1)
         if ((have & c) && c <= max_samples(ctx())) out[n++] = c;
@@ -223,7 +227,6 @@ bool gathers(const Res& r) {
 // Value of a parameter with a single one; false for names that are not parameters
 bool query(const Res& r, GLenum pname, int64_t& v) {
     const GlContext& g = ctx();
-    const abi::PipeFmt f = r.fmt;
     const bool mips = r.image() && r.k != kTgtRect;
     auto full = [&](bool on) { return v = r.ok && on ? GL_FULL_SUPPORT : GL_NONE, true; };
     auto is = [&](bool on) { return v = r.ok && on ? GL_TRUE : GL_FALSE, true; };
@@ -253,7 +256,7 @@ bool query(const Res& r, GLenum pname, int64_t& v) {
     case GL_FRAMEBUFFER_RENDERABLE_LAYERED:
         return full(r.renderable() && gs_ok() && (r.k == kTgt3D || r.k == kTgtCube || r.k == kTgt1DArray || (!r.rbo() && tgt_depth_layers(r.k))));
     case GL_FRAMEBUFFER_BLEND:
-        return full(r.renderable() && r.color() && !r.ints() && (glsl_fmt_caps(f, abi::kFmtCapBlend) & abi::kFmtCapBlend));
+        return full(r.renderable() && r.color() && !r.ints() && fmt_can(r.drawn, abi::kFmtCapBlend));
     case GL_READ_PIXELS: return full(r.renderable());
     case GL_READ_PIXELS_FORMAT: return num(r.renderable(), pixel_param(r, false));
     case GL_READ_PIXELS_TYPE: return num(r.renderable(), pixel_param(r, true));
@@ -266,7 +269,7 @@ bool query(const Res& r, GLenum pname, int64_t& v) {
     case GL_SRGB_READ: return full(r.srgb() && !r.rbo());
     case GL_SRGB_WRITE: return full(r.srgb() && r.renderable());
     case GL_SRGB_DECODE_ARB: return full(r.srgb() && !r.rbo() && !tgt_ms(r.k));
-    case GL_FILTER: return full(r.image() && !r.ints());
+    case GL_FILTER: return full(r.image() && fmt_can(r.store, abi::kFmtCapFilter));
     case GL_VERTEX_TEXTURE: return full(!r.rbo() && (g.pipe_caps.features & abi::kPipeFeatVsTexture) && g.pipe_caps.max_vs_units);
     case GL_GEOMETRY_TEXTURE: return full(!r.rbo() && gs_ok());
     case GL_FRAGMENT_TEXTURE: return full(!r.rbo());

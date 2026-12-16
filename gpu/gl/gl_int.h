@@ -1013,6 +1013,8 @@ bool ubo_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v)
 const gpu::shader::glsl::Program* glsl_program(GLuint name, gpu::Vec<uint32_t>** block_bind);
 // abi::kFmtCap* the pipe reports for f, or implied (GL's own assumption) when it reports none
 uint32_t glsl_fmt_caps(abi::PipeFmt f, uint32_t implied);
+// Whether f has all of the caps kFmtCapRender, Blend, Filter and Multisample, implied ones if the pipe reports none
+bool fmt_can(abi::PipeFmt f, uint32_t caps);
 
 // Binding point of a buffer target, nullptr for an unknown target
 inline uint32_t* buf_binding(GlContext& g, GLenum target) {
@@ -1367,6 +1369,7 @@ bool cube_array_ok();               // GL_ARB_texture_cube_map_array
 bool tgt_ok(uint32_t k);            // whether the context has the texture target
 bool gather_ok();                   // GL_ARB_texture_gather, GL_ARB_texture_query_lod
 uint32_t sample_count(uint32_t n);  // smallest supported count of at least n samples, 0 for none
+uint32_t sample_count(uint32_t n, abi::PipeFmt f); // the same for images of format f
 GLenum fb_base_format(GLenum ifmt); // base format of a renderable internal format, GL_NONE for others
 bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples);
 // Pipe drivers render into the images of framebuffer objects themselves, with GL row 0 as the first one like textures.
@@ -1704,6 +1707,9 @@ constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm, kSrgbFmt = abi:
 bool srgb_ok();
 bool packed_float_ok(); // GL_EXT_packed_float and GL_EXT_texture_shared_exponent
 inline bool fmt_renderable(abi::PipeFmt f) { return f != abi::PipeFmt::kR9G9B9E5Float; }
+// Storage of an image that is drawn to: a texture's own where the pipe renders into it, else a render target copy
+abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo);
+abi::PipeFmt tex_pipe_fmt(const GlTexture& t); // storage of a texture
 // Format that accesses the stored values without sRGB conversion
 inline abi::PipeFmt raw_fmt(abi::PipeFmt f) {
     using F = abi::PipeFmt;

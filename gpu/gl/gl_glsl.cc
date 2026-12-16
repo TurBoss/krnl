@@ -3045,6 +3045,14 @@ uint32_t glsl_fmt_caps(abi::PipeFmt f, uint32_t implied) {
     return st && i < st->fmt_caps.size() ? st->fmt_caps[i] : implied;
 }
 
+bool fmt_can(abi::PipeFmt f, uint32_t caps) {
+    const bool draws = !gpu::pipe::fmt_info(f).compressed && f != abi::PipeFmt::kR9G9B9E5Float;
+    if (fmt_is_int(f) && (caps & (abi::kFmtCapBlend | abi::kFmtCapFilter))) return false; // by the rules of GL
+    const uint32_t implied = abi::kFmtCapFilter | (draws ? abi::kFmtCapRender | abi::kFmtCapMultisample : 0u) |
+                             (draws && !fmt_is_ds(f) ? uint32_t{abi::kFmtCapBlend} : 0u);
+    return (glsl_fmt_caps(f, implied) & caps) == caps;
+}
+
 bool glsl_init() {
     GlContext& g = ctx();
     if (g.glsl) return true;
@@ -4612,6 +4620,8 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 uint32_t h, uint32_t img_w, GLenum format, GLenum type, const void* pixels, bool use_pixel_store,
                 uint32_t d);
 
+} // namespace
+
 abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
     // Compressed chains where the pipe samples them, else their decoded texels
     if (const abi::PipeFmt f = comp_fmt(static_cast<GLint>(t.ifmt));
@@ -4619,6 +4629,8 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
         return f;
     return store_fmt(t.base_fmt, image_fmt(t.base_fmt, t.ifmt));
 }
+
+namespace {
 
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
 bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
@@ -5447,7 +5459,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
-    if (fmt_is_int(t.pipe_fmt) || gpu::bc::block_bytes(t.pipe_fmt) || !fmt_renderable(t.pipe_fmt) || t.target == GL_TEXTURE_3D) return tex_gen_mips_cpu(t);
+    if (t.target == GL_TEXTURE_3D || (!zs && !fmt_can(t.pipe_fmt, abi::kFmtCapRender | abi::kFmtCapFilter))) return tex_gen_mips_cpu(t);
     flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
