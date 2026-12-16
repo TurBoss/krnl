@@ -294,6 +294,9 @@ bool validate(const Module& m, const char** err = nullptr);
 // Copy of in with the coordinates of texture ops on units whose clamp[unit] bits are set (bit 0 s, 1 t, 2 r)
 // clamped to [0, 1], or [0, size] for rectangles: GL_CLAMP for hardware that only clamps to the border.
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out);
+// Geometry shader with gs_invocations > 1 for backends without GS instancing: the body runs once per invocation
+// in one thread, kInvocationId reads the loop counter, EndPrim separates the runs. Error text, or nullptr.
+const char* lower_gs_invocations(const Module& in, Module& out);
 
 // Whether the module uses TG4 or LODQ, which lower_gather_lodq() replaces for backends without them
 bool has_gather_lodq(const Module& m);

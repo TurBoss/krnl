@@ -658,6 +658,58 @@ bool Module::copy_header(const Module& m) {
            samplers.copy_from(m.samplers) && arrays.copy_from(m.arrays) && imm.copy_from(m.imm) && copy_compute(m, *this);
 }
 
+const char* lower_gs_invocations(const Module& in, Module& out) {
+    const uint32_t n = in.gs_invocations;
+    if (in.stage != Stage::kGeometry || n < 2) return "not a geometry shader with several invocations";
+    if (uint32_t{in.gs_max_vertices} * n > kMaxGsVertices) return "geometry shader invocations times max_vertices exceed 1024";
+    if (!out.copy_header(in)) return "out of memory";
+    out.code.clear();
+    out.gs_invocations = 1, out.gs_max_vertices = static_cast<uint16_t>(in.gs_max_vertices * n);
+    uint32_t inv = kNoRel;
+    for (uint32_t i = 0; i < in.inputs.size(); ++i)
+        if (in.inputs[i].sem == Sem::kInvocationId) inv = i;
+    // RET inside a loop of the body leaves through a flag tested after each loop
+    bool nested_ret = false;
+    for (uint32_t i = 0, depth = 0; i < in.code.size(); ++i) {
+        const Op op = in.code[i].op;
+        depth += op == Op::kLoop, depth -= op == Op::kEndLoop;
+        nested_ret = nested_ret || (op == Op::kRet && depth);
+    }
+    const uint32_t cnt = out.temp(), cond = out.temp(), done = nested_ret ? out.temp() : 0;
+    const uint32_t c = out.imm_u(~0u, 1, n, 0);
+    out.emit(Op::kMov, rdst(cnt, 1), msrc(c, swz_rep(0)));
+    out.emit(Op::kLoop);
+    out.emit(Op::kEndPrim);
+    out.emit(Op::kIAdd, rdst(cnt, 1), rsrc(cnt, swz_rep(0)), msrc(c, swz_rep(1)));
+    out.emit(Op::kIGe, rdst(cond, 1), rsrc(cnt, swz_rep(0)), msrc(c, swz_rep(2)));
+    out.emit(Op::kIf, {}, rsrc(cond, swz_rep(0)));
+    out.emit(Op::kBreak);
+    out.emit(Op::kEndIf);
+    if (nested_ret) out.emit(Op::kMov, rdst(done, 1), msrc(c, swz_rep(3)));
+    uint32_t depth = 0;
+    for (const Inst& i : in.code) {
+        if (i.op == Op::kRet) {
+            if (depth) out.emit(Op::kMov, rdst(done, 1), msrc(c, swz_rep(0))), out.emit(Op::kBreak);
+            else out.emit(Op::kCont);
+            continue;
+        }
+        Inst t = i;
+        for (Src& sr : t.src)
+            if (sr.file == File::kInput && sr.index == inv && sr.rel == kNoRel) sr.file = File::kTemp, sr.index = cnt, sr.buf = 0;
+        out.code.push(t);
+        depth += i.op == Op::kLoop;
+        if (i.op != Op::kEndLoop) continue;
+        if (nested_ret) {
+            out.emit(Op::kIf, {}, rsrc(done, swz_rep(0)));
+            out.emit(depth == 1 ? Op::kCont : Op::kBreak);
+            out.emit(Op::kEndIf);
+        }
+        --depth;
+    }
+    out.emit(Op::kEndLoop);
+    return out.failed() ? "out of memory" : nullptr;
+}
+
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out) {
     if (!out.copy_header(in)) return false;
     out.code.clear();

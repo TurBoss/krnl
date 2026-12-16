@@ -30,6 +30,7 @@ namespace fb::nvt {
 //    GP_OUTPUT_PRIMITIVE_TYPE = gp_prim, GP_VERTEX_OUTPUT_COUNT = gp_vertices (the hardware drops further vertices).
 //    Inputs: G80Program::inputs gives the per-vertex input slots (VP_RESULT_MAP entries, one per component);
 //    a kPrimitiveId input needs VP_GP_BUILTIN_ATTR_EN bit 0x100 (builtin_en). Outputs as VP outputs.
+//    gs_invocations > 1 run in a loop of one thread (no GS instancing): gp_vertices = max_vertices x invocations.
 //  - FP inputs: interpolant slots; the position components read come first (w always), then the inputs in
 //    G80Program::inputs order (non-flat before flat). FP_INTERPOLANT_CTRL = interp_ctrl | map_start << 8.
 //  - FP outputs: colour n component c in $r(4n + c) at exit; depth in $r(result_count - 1).
