@@ -146,6 +146,17 @@ void sleep_ms(uint32_t ms) {
     (void)usr::ring_call(ctx().ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 0));
 }
 
+uint64_t now_us() { return usr::clock_us(ctx().ring); }
+
+void PollWait::pause() {
+    constexpr uint32_t kYieldUs = 20000, kClockPolls = 16;
+    const bool sleep = elapsed_us() >= kYieldUs;
+    if (sleep) sleep_ms(1u);
+    else if (++polls % kClockPolls) return;
+    const uint64_t t = now_us();
+    now = t ? t : now + 100u;
+}
+
 void flush_cs() {
     GlContext& g = ctx();
     if (g.imm_pending) glsl_imm_flush();

@@ -1028,6 +1028,14 @@ inline uint32_t query_bits(GLenum target) {
 enum class QueryPoll : uint8_t { kPending, kReady, kLost };
 QueryPoll query_poll(uint32_t id, bool wait, uint64_t& v);
 void sleep_ms(uint32_t ms); // gl_drm.cc
+uint64_t now_us();          // 0 without a clock
+// Pauses between polls of the server: yields for up to 20 ms, then sleeps, which lasts a whole scheduler tick
+struct PollWait {
+    uint64_t start = now_us(), now = start;
+    uint32_t polls = 0;
+    void pause();
+    uint64_t elapsed_us() const { return now - start; }
+};
 // Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
 bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
 // Internal passes (stencil image bit planes) are excluded from the active query
