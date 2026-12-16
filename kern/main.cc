@@ -1113,7 +1113,8 @@ using kern::Vma;
 using kern::VmaKind;
 static uint32_t g_stack_grows = 0;
 constexpr size_t kServiceQueueMin = 16; // messages, a power of two
-constexpr size_t kPipePages = 4; // a write of up to 4 KiB has to fit
+constexpr size_t kPipePages = 4;
+constexpr uint32_t kPipeBuf = 4096; // PIPE_BUF: writes of up to this size are not split
 
 struct Pipe {
     bool active;
@@ -3601,7 +3602,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             src_va = sva + static_cast<hal::VirtAddr>(sqe.offset);
         }
         const uint32_t avail = p.space();
-        if (n > avail) n = avail;
+        if (n > avail) n = n <= kPipeBuf ? 0 : avail;
         if (n == 0) {
             // A producer may fill the pipe before the shell has spawned the
             // next stage on another CPU. Wake on a read or last reader close.
@@ -4820,7 +4821,7 @@ uint16_t poll_fd(const FdEntry& fd) {
         if (p.write_open == 0) rev |= abi::kPollHup;
     };
     auto writable = [&](const Pipe& p, bool room_needs_reader) {
-        if (p.space() > 0 && (!room_needs_reader || p.read_open > 0)) rev |= abi::kPollOut;
+        if (p.space() >= kPipeBuf && (!room_needs_reader || p.read_open > 0)) rev |= abi::kPollOut;
         if (p.read_open == 0) rev |= abi::kPollHup;
     };
     if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
