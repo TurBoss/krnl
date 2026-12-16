@@ -37,6 +37,17 @@ bool out_capable(Insn b) {
     }
 }
 
+// Long forms whose only effect is the register result: moves, loads, interpolation and ALU ops
+bool pure(Insn b) {
+    const uint32_t l = lo(b), h = hi(b);
+    if ((l & 3) != 1 || (h & 3) == 1 || (h & 3) == 2 || (h & 0x48)) return false;
+    switch (l >> 28) {
+    case 0x1: case 0x2: case 0x3: case 0x6: case 0x8: case 0x9: case 0xa: case 0xb: case 0xc: case 0xe: return true;
+    case 0xd: return (h & 0xe0000000u) == 0 || (h & 0xe0000000u) == 0x40000000u; // logic, ld l[]
+    default: return false;
+    }
+}
+
 // o[] word of "st b32 o[word] $r" (the value in the C slot), or -1
 int st_o_word(const LInst& in) {
     if (in.kind != Kind::kNormal || (in.bits & ~(Insn{0x3fff} << 9)) != g80::st_o(0, 0)) return -1;
@@ -88,6 +99,42 @@ template <class Match, class Apply> const char* fuse_pairs(Lir& L, unsigned ys, 
 }
 
 } // namespace
+
+// Definitions dead after their instruction go, repeated for the inputs of the removed ones (zero initialized
+// temps overwritten before any read, unused results)
+const char* drop_dead(Lir& L) {
+    Vec<uint32_t> live;
+    Vec<uint8_t> dead;
+    for (bool any = true; any;) {
+        any = false;
+        Live lv;
+        if (const char* e = liveness(L, lv)) return e;
+        if (!live.resize(lv.words) || !dead.resize(L.code.size())) return "out of memory";
+        for (size_t b = 0; b < lv.nb; ++b) {
+            for (size_t w = 0; w < lv.words; ++w) live[w] = lv.lout[b * lv.words + w];
+            for (uint32_t i = lv.bstart[b + 1]; i-- > lv.bstart[b];) {
+                const LInst& in = L.code[i];
+                const uint32_t d = in.slot[0].v;
+                dead[i] = in.kind == Kind::kNormal && in.defs == 1 && d != kNoV && L.vregs[d].fixed < 0 &&
+                          !((live[d / 32] >> (d % 32)) & 1) && pure(in.bits);
+                if (dead[i]) {
+                    any = true;
+                    continue;
+                }
+                for_defs(in, [&](uint32_t v) {
+                    if (!in.partial && !in.predicated()) live[v / 32] &= ~(1u << (v % 32));
+                });
+                for_uses(L, in, [&](uint32_t v) { live[v / 32] |= 1u << (v % 32); });
+            }
+        }
+        if (!any) break;
+        size_t w = 0;
+        for (size_t i = 0; i < L.code.size(); ++i)
+            if (!dead[i]) L.code[w++] = L.code[i];
+        if (!L.code.resize(w)) return "out of memory";
+    }
+    return nullptr;
+}
 
 // "set $r cc a b; set $c # ne u32 $r 0" with $r dead after the test becomes "set $c # cc a b": the set results
 // are 0 / ~0, so the flags of either agree (Mesa nv50 emits the compare into $c directly)

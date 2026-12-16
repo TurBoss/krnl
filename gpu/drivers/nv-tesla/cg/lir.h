@@ -130,6 +130,8 @@ template <class Key> void sort_idx(uint32_t* a, size_t n, Key key) {
 
 // isel.cc: IR to LIR, fills the program state
 const char* select(const gpu::shader::Module& m, const G80Options& o, Lir& L, G80Program& p);
+// peep.cc: side effect free instructions whose result is never read go
+const char* drop_dead(Lir& L);
 // peep.cc: compares feeding only a $c test write the $c register themselves
 const char* fuse_conditions(Lir& L);
 // peep.cc: VP results computed right before their o[] store are written to o[] by the computing instruction
