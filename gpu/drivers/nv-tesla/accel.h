@@ -109,11 +109,24 @@ struct ZSurf {
     uint64_t key = ~0ull; // gpu-srv VRAM address of the depth BO
     uint64_t vram = 0;    // zeta storage
     Mem shadow;           // driver allocation backing `vram`
-    uint32_t pitch_px = 0, height = 0, width_al = 0, height_al = 0;
+    uint32_t pitch_px = 0, height = 0, width_al = 0, height_al = 0; // pixels
     uint32_t last_use = 0;
     bool active = false;
-    bool z32 = false; // Z32_FLOAT, else Z24_S8
+    uint8_t fmt = 0; // ZetaFmt
+    uint64_t va = 0; // set: bound in place at this address (multisampled depth), no copy
 };
+enum ZetaFmt : uint8_t { kZetaFmtZ24S8, kZetaFmtZ32, kZetaFmtZ32S8, kZetaFmtNone = 0xff };
+inline uint32_t zeta_bpp(const ZSurf& z) { return z.fmt == kZetaFmtZ32S8 ? 8 : 4; }
+// Window of the zeta storage type of a ZetaFmt (vm.cc)
+inline uint64_t zeta_view(uint8_t fmt) { return fmt == kZetaFmtZ32 ? kVmZ32Base : fmt == kZetaFmtZ32S8 ? kVmZ32S8Base : kVmZetaBase; }
+// Mesa copies depth formats on M2MF: the 2D engine traps (PROP) in ZF32_X24S8 pages on the G86, Z24S8 copies on 2D
+inline bool zeta_m2mf(uint8_t fmt) { return fmt == kZetaFmtZ32 || fmt == kZetaFmtZ32S8; }
+// M2MF copy of lines x line_bytes between a block-linear surface (tile mode 0, width_bytes x height) at position
+// (x_bytes, y) and a pitch range (Mesa nv50_m2mf_transfer_rect)
+void m2mf_tiled(Pb& pb, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t x_bytes, uint32_t y, uint64_t lin,
+                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear);
+constexpr uint32_t kM2mfTiledLines = 2047;
+constexpr uint32_t m2mf_tiled_words(uint32_t lines) { return 11 + 13 * ((lines + kM2mfTiledLines - 1) / kM2mfTiledLines); }
 
 // Block-linear colour copy of a pitch render target: G80 disables zeta while the colour target is pitch
 // (measured on G86; Mesa nv50_validate_fb asserts no zeta with a linear target). Draws with depth render here;
@@ -147,7 +160,8 @@ struct TexMip {
     uint32_t w = 0, h = 0, d = 1, bpp = 0, levels = 0; // d: 3D slices of level 0
     uint32_t layers = 1;  // cube map faces, each with its own mip chain every layer_stride bytes
     uint64_t layer_stride = 0;
-    bool zeta = false;    // depth format: written and sampled through the zeta-kind window
+    uint8_t zeta = kZetaFmtNone; // depth format (ZetaFmt): written and sampled through its zeta-kind window
+    uint64_t va = 0;      // set: sampled at this address (a multisampled image in its storage type's view)
     uint32_t blk = 1;     // texels per block side: 4 for BC formats, whose rows are rows of blocks of bpp bytes
     bool b128 = false;    // 16-byte texels of a native 3D texture: the BLOCKLINEAR_128 window
     Mem mem;
@@ -158,6 +172,7 @@ struct TexMip {
 inline constexpr uint32_t kFmtBgra8 = 0xcf; // G80_SURFACE_FORMAT_A8R8G8B8
 inline constexpr uint32_t kZetaZ24S8 = 0x16;              // G80_ZETA_FORMAT_Z24_S8_UNORM: Z in bits 23:0
 inline constexpr uint32_t kZetaZ32 = 0x0a;                // G80_ZETA_FORMAT_Z32_FLOAT
+inline constexpr uint32_t kZetaZ32S8 = 0x19;              // G80_ZETA_FORMAT_Z32_S8_X24_FLOAT: Z32F, then S8 X24
 inline constexpr uint32_t kRtControl1 = 0x0fac6881;        // RT_CONTROL: map i -> i (076543210 << 4), 1 target
 inline constexpr uint32_t kAttrFloat4 = 0x7e080000, kAttrFloat3 = 0x7e100000, kAttrFloat2 = 0x7e200000;
 inline constexpr uint32_t kAttrUnorm4Bgra = 0xa4500000; // UNORM 8_8_8_8 with B/R swap
@@ -190,7 +205,9 @@ enum : uint32_t {
     mPointSpriteCtrl = 0x1660, mPointCoordReplaceMap = 0x13c0,
     mLineStipple = 0x166c, mLineStippleData = 0x1680, mPolyStipplePattern = 0x1700, mProvokingLast = 0x1684, mTwoSide = 0x1688, mPolyStipple = 0x168c,
     mSetProgramCb = 0x1694, mVpResultMapSize = 0x16ac, mVpRegAllocTemp = 0x16b0, mVpRegAllocResult = 0x16b8,
-    mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
+    mMsaaMask = 0x0fbc, mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
+    mStrmoutParamsLatch = 0x0da4, mStrmoutPrimLimit = 0x0da8, mStrmoutBuffersCtrl = 0x1294, mStrmoutMap = 0x1480,
+    mStrmoutAddress = 0x1a80,
     mGpViewportIdEnable = 0x1900, mSemanticPrimId = 0x1914, mCullEnable = 0x1918, mPixelCenterInteger = 0x1924,
     mViewportTransform = 0x192c, mViewVolumeClip = 0x193c, mClipRectsEn = 0x194c, mClipRectsMode = 0x1950,
     mClipIdEnable = 0x197c, mFpInterpolant = 0x1988, mFpRegAllocTemp = 0x198c, mRegMode = 0x19a0,
@@ -294,7 +311,7 @@ inline constexpr uint32_t kSurf2dWords = 11;
 // Unscaled rectangle of src at (sx, sy) to (dx, dy) of dst, ordered after earlier and before later 3D work.
 void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
                uint32_t w, uint32_t h);
-inline constexpr uint32_t kCopyWords = 44;
+inline constexpr uint32_t kCopyWords = 2 + 2 * kSurf2dWords + 2 + 2 + 13 + 2 + 2;
 void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 // Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
@@ -330,10 +347,17 @@ inline uint8_t* stage_cpu(Device& d, uint32_t off) { return const_cast<uint8_t*>
 void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
 // rs_flags: kPipeRsTwoSide, kPipeRsProgPointSize and kPipeRsPointSprite of the draw
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0, uint32_t clip_enable = 0);
-inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9;
-// Interpolant components besides HPOS. Mesa nv50 links 64 slots (60); VP_RESULT_MAP holds 17 words (68 slots),
-// so 64 waits for the vksuite varying probe to pass on a G86.
+// so: captured outputs get STRMOUT_MAP entries. pb nullptr only counts the slots; 0: they do not fit.
+uint32_t emit_linkage(Pb* pb, const Prog& vp, const Prog& fp, uint32_t rs_flags = 0, uint32_t clip_enable = 0,
+                      const gpu::pipe::StreamOut* so = nullptr);
+inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2 + 9 + 17;
+// STRMOUT_BUFFERS_CTRL and the per buffer component counts and STRMOUT_MAP offsets
+struct SoLayout {
+    uint32_t ctrl, size, num[abi::kPipeMaxStreamBuffers], base[abi::kPipeMaxStreamBuffers];
+};
+bool so_layout(const gpu::pipe::StreamOut& so, SoLayout& l);
+// Interpolant components besides HPOS: VP_REG_ALLOC_RESULT above 64 is a DATA_ERROR on a G86 (as Mesa nv50's 15
+// FP inputs), though VP_RESULT_MAP holds 17 words.
 inline constexpr uint32_t kVaryingSlots = 60;
 inline constexpr uint32_t kLinkSlots = 4 + kVaryingSlots;
 static_assert(kLinkSlots <= 17 * 4, "VP_RESULT_MAP words in kLinkageWords");
@@ -348,7 +372,7 @@ inline uint64_t csurf_va(const CSurf& c) { return (c.b128 ? kVmColor128Base : kV
 // The copy written back and its pitch surface used instead: 2D and fixed-function users of 4-byte texels.
 bool csurf_unwide(Device& d, CSurf*& c);
 ZSurf* zeta_find(Accel& a, uint64_t key);
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, bool z32 = false);
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt = kZetaFmtZ24S8);
 // Zeta for counting samples of draws without depth: the G86 counts none while zeta is disabled.
 ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height);
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
@@ -363,8 +387,10 @@ inline uint32_t raw_2d_fmt(uint32_t bpp) {
     return bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
 }
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta = false, uint32_t layers = 1, uint32_t blk = 1);
-inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : m.b128 ? kVmColor128Base : kVmColorBase) + m.mem.vram; }
+                  uint64_t span, uint8_t zeta = kZetaFmtNone, uint32_t layers = 1, uint32_t blk = 1);
+inline uint64_t tex_mip_va(const TexMip& m) {
+    return m.va ? m.va : (m.zeta != kZetaFmtNone ? zeta_view(m.zeta) : m.b128 ? kVmColor128Base : kVmColorBase) + m.mem.vram;
+}
 // Block-linear window of native 3D textures (pipe_tex_size) with texels of bpp bytes
 inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base : kVmColorBase; }
 
@@ -372,6 +398,6 @@ inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base :
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162 + 2 * kCbSlots * 4; // + constant buffer object restores
+inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 2 + 6 + 4 + 2 * kCbSlots * 4; // + constant buffer object restores
 
 } // namespace fb::nvt

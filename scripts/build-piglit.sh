@@ -111,8 +111,9 @@ LIBC="$KRNL_ROOT/build/$ARCH/libc.a"
 LIBUSR="$KRNL_ROOT/build/$ARCH/libusr.a"
 LIBCXX="$KRNL_ROOT/build/$ARCH/libcxx.a"
 
-# Objects only track their source's timestamp: changed flags or defines rebuild everything
-FLAGS_SUM="$(printf '%s\n' "${CFLAGS[@]}" "${CXXFLAGS[@]}" | sha1sum | cut -d' ' -f1)"
+# Objects only track their source's timestamp: changed flags, defines or krnl headers rebuild everything
+HDR_SUM="$(find "$KRNL_ROOT/include" -type f -name '*.h' | sort | xargs cat | sha1sum | cut -d' ' -f1)"
+FLAGS_SUM="$(printf '%s\n' "${CFLAGS[@]}" "${CXXFLAGS[@]}" "$HDR_SUM" | sha1sum | cut -d' ' -f1)"
 if [[ "$(cat "$OBJ_DIR/flags.sum" 2>/dev/null)" != "$FLAGS_SUM" ]]; then
     find "$OBJ_DIR" -name '*.o' -delete
     echo "$FLAGS_SUM" > "$OBJ_DIR/flags.sum"

@@ -28,6 +28,11 @@ bool plain(const Reg& r) {
     return r.is_grf() && !r.subnr && r.vstride == 8 && r.width == 8 && r.hstride == 1 && type_size(r.type) == 4;
 }
 
+// <4;4,0>: a component of the vec4 each group of four channels belongs to
+bool splat(const Reg& r) { return r.is_grf() && r.vstride == 4 && r.width == 4 && !r.hstride; }
+// <4;1,0>: the first channel of every group of four
+bool leaders(const Reg& r) { return r.is_grf() && !r.subnr && r.vstride == 4 && r.width == 1 && type_size(r.type) == 4; }
+
 // Mirrored condition for exchanged operands
 uint8_t mirror(uint8_t cm) {
     switch (cm) {
@@ -44,6 +49,7 @@ struct Pass {
     Vec<VReg>& regs;
     const uint32_t payload, simd;
     const bool in_place;
+    const Gen& g;
     Vec<CfgBlock> bl;
     Vec<CfgEdge> edges;
     Vec<uint32_t> block_of;
@@ -138,7 +144,7 @@ struct Pass {
         if (!s.is_grf() || (v.vs[0] == kNoV && s.nr >= payload)) return false;
         if ((s.neg || s.abs) && s.type != Type::kF) return false;
         if (v.vs[0] != kNoV && regs[v.vs[0]].kind == RegKind::kResponse && !in_place) return false;
-        return plain(s) || (!s.vstride && s.width == 1 && !s.hstride);
+        return plain(s) || splat(s) || (!s.vstride && s.width == 1 && !s.hstride);
     }
 
     void exchange(VInst& v) {
@@ -154,7 +160,7 @@ struct Pass {
         if (is_send(i.op) || is_flow(i.op)) return false;
         const bool mods = u.neg || u.abs;
         if (c.r.is_imm()) {
-            if (!plain(u) || logic(i.op) * mods) return false;
+            if (!(plain(u) || leaders(u)) || i.align16 || logic(i.op) * mods) return false;
             uint32_t x = static_cast<uint32_t>(c.r.imm);
             if (u.type == Type::kF) x = (u.abs ? x & 0x7fffffffu : x) ^ (u.neg ? 0x80000000u : 0);
             else if (mods) return false;
@@ -180,11 +186,12 @@ struct Pass {
             }
             return true;
         }
-        const bool scalar_src = !c.r.hstride, cmods = c.r.neg || c.r.abs;
-        if (!plain(u) && (scalar_src || cmods)) return false;
+        const bool fixed = !c.r.hstride, cmods = c.r.neg || c.r.abs; // fixed: a region of its own instead of a whole register
+        if (!plain(u) && (cmods || (fixed && !leaders(u)))) return false;
+        if (fixed && (i.align16 || (splat(c.r) && i.op == Op::kMath))) return false;
         if (cmods && (u.type != Type::kF || logic(i.op))) return false;
         Reg n = u;
-        if (scalar_src) n = scalar(c.r), n.type = u.type, n.neg = u.neg, n.abs = u.abs;
+        if (fixed) n = c.r, n.type = u.type, n.neg = u.neg, n.abs = u.abs, n.width = leaders(u) ? uint8_t{1} : c.r.width;
         else n.nr = static_cast<uint8_t>(u.nr + c.r.nr);
         if (cmods && !u.abs) n.abs = c.r.abs, n.neg = c.r.neg != u.neg;
         u = n, v.vs[s] = c.v;
@@ -250,6 +257,7 @@ struct Pass {
 
     // A test of a register against zero whose flag serves one SEL becomes part of it
     void selects() {
+        if (!g.has(Op::kCsel)) return;
         uint32_t test = kNoV, reader = kNoV, block = kNoV;
         bool one = false;
         auto close = [&] {
@@ -334,7 +342,7 @@ struct Pass {
                 if (!l || r < l) continue;
                 three(v, Op::kBfe, Type::kD, 32 - r, r - l, *f);
                 drop[f - code.data()] = 1;
-            } else if (v.i.op == Op::kOr && by_imm(f, Op::kAnd)) {
+            } else if (v.i.op == Op::kOr && by_imm(f, Op::kAnd) && (simd == 8 || g.verx10 >= 80)) { // WaForceSIMD8ForBFIInstruction
                 VInst* g = feeder(ip, 1);
                 if (!by_imm(g, Op::kAnd) || static_cast<uint32_t>(f->i.src[1].imm) != ~static_cast<uint32_t>(g->i.src[1].imm)) continue;
                 // BFI2: (src0 & src1) | (~src0 & src2)
@@ -424,17 +432,17 @@ struct Pass {
 
 } // namespace
 
-const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32_t simd, bool in_place) {
+const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32_t simd, bool in_place, const Gen& g) {
     if (regs.empty()) return nullptr;
     {
-        Pass p{code, regs, payload, simd, in_place, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+        Pass p{code, regs, payload, simd, in_place, g, {}, {}, {}, {}, {}, {}, {}, {}, {}};
         if (const char* e = p.count()) return e;
         if (const char* e = p.split()) return e;
     }
     bool changed = true;
     for (uint32_t round = 0; changed && round < 8; ++round) {
         changed = false;
-        Pass p{code, regs, payload, simd, in_place, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+        Pass p{code, regs, payload, simd, in_place, g, {}, {}, {}, {}, {}, {}, {}, {}, {}};
         if (const char* e = p.count()) return e;
         if (const char* e = p.copies(changed)) return e;
         if (const char* e = p.count()) return e;
@@ -444,7 +452,7 @@ const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32
         if (const char* e = p.dead(changed)) return e;
     }
     if (!in_place) return nullptr;
-    Pass p{code, regs, payload, simd, in_place, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+    Pass p{code, regs, payload, simd, in_place, g, {}, {}, {}, {}, {}, {}, {}, {}, {}};
     if (const char* e = p.count()) return e;
     return p.payloads();
 }

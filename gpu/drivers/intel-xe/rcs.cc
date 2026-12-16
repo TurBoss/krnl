@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "render.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "xe_tables.h"
 #include "core/mem.h"
@@ -155,7 +155,33 @@ bool self_test(Device& d) {
     return ok;
 }
 
+uint32_t read_reg(Device& d, uint32_t reg) {
+    FwGuard fw(d, fw_domains_for(reg));
+    return fw.ok() ? d.rd(reg) : 0;
+}
+
 } // namespace
+
+// Frequency of the timestamps: the crystal clock divided by the CTC shift, or the display reference
+uint32_t clock_hz(Device& d) {
+    if (read_reg(d, reg::kCtcMode) & 1) {
+        const uint32_t v = read_reg(d, reg::kTimestampOverride);
+        return ((v & 0x3ff) + 1) * 1000000 + 1000000 / ((v >> 12 & 0xf) + 1);
+    }
+    constexpr uint32_t kCrystal[4] = {24000000, 19200000, 38400000, 25000000};
+    const uint32_t c = read_reg(d, reg::kRpmConfig0), sel = c >> 3 & 7;
+    return sel < 4 ? kCrystal[sel] >> (3 - (c >> 1 & 3)) : 0;
+}
+
+bool clock_read(Device& d, uint64_t& ticks) {
+    FwGuard fw(d, fw_domains_for(reg::kRcsTimestamp));
+    if (!fw.ok()) return false;
+    uint32_t hi, lo;
+    do hi = d.rd(reg::kRcsTimestamp + 4), lo = d.rd(reg::kRcsTimestamp);
+    while (hi != d.rd(reg::kRcsTimestamp + 4));
+    ticks = uint64_t{hi} << 32 | lo;
+    return true;
+}
 
 bool rcs_init(Device& d) {
     if (!mcr_init(d)) return false;

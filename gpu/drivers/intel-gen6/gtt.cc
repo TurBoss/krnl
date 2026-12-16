@@ -27,7 +27,8 @@ void gtt_flush(Device& d) {
     (void)get_pte(d, 0);
     d.wr(reg::kGfxFlushCntl, 1);
     (void)d.rd(reg::kGfxFlushCntl);
-    d.bcs.stale_tlb = true;
+    if (d.bcs) d.bcs->stale_tlb = true;
+    if (d.rcs) d.rcs->stale_tlb = true;
 }
 
 } // namespace
@@ -98,11 +99,12 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
     return true;
 }
 
-bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes, Cache cache) {
-    const uint32_t n = (bytes + kPage - 1) / kPage;
+bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes, Cache cache) {
+    const uint32_t n = static_cast<uint32_t>((bytes + kPage - 1) / kPage);
     const uint64_t at = d.gtt_heap.alloc(uint64_t{n} * kPage, kPage);
     gpu::Vec<uint64_t> bus;
-    uint8_t* cpu = at && bus.resize(n) ? d.sys.dma_alloc(n, bus.data()) : nullptr;
+    uint32_t handle = 0;
+    uint8_t* cpu = at && bus.resize(n) ? d.sys.dma_alloc(n, bus.data(), &handle) : nullptr;
     if (!cpu) {
         if (at) d.gtt_heap.release(at, uint64_t{n} * kPage);
         return false;
@@ -110,8 +112,17 @@ bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes, Cache cache) {
     if (cache == Cache::kNone) cache_flush(cpu, n * kPage);
     for (uint32_t i = 0; i < n; ++i) set_pte(d, static_cast<uint32_t>(at) + i * kPage, pte(d, bus[i], cache));
     gtt_flush(d);
-    m = SysMem{cpu, static_cast<uint32_t>(at), n * kPage};
+    m = Mem{cpu, at, uint64_t{n} * kPage, handle, false};
     return true;
+}
+
+// The engines must be done with it.
+void sysmem_free(Device& d, Mem& m) {
+    for (uint64_t i = 0; i < m.size; i += kPage) set_pte(d, static_cast<uint32_t>(m.gtt + i), 0);
+    gtt_flush(d);
+    d.gtt_heap.release(m.gtt, m.size);
+    d.sys.dma_free(m.handle);
+    m = Mem{};
 }
 
 } // namespace fb::gen6

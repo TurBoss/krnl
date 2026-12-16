@@ -18,6 +18,7 @@ namespace gpu::sw {
 
 // Level, features and limits of this implementation (abi::PipeCaps without size / hw_level).
 void sw_pipe_caps(abi::PipeCaps& caps);
+uint32_t sw_pipe_fmt_caps(abi::PipeFmt fmt); // abi::kFmtCap*
 
 pipe::Shader* sw_shader_create(const shader::Module& ir); // ir must have passed shader::validate()
 void sw_shader_destroy(pipe::Shader* sh);

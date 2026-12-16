@@ -1,20 +1,20 @@
-// Intel Xe (DG1) RCS 3D pipeline: batch arena, kernel heap, surface shadows and the gpu::pipe hooks
+// Intel 3D pipeline: batch arena, kernel heap, surface shadows and the gpu::pipe hooks
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
-#include "gt.h"
+#include "device.h"
 #include "core/pipe.h"
 #include "drivers/intel-xe/eu/cg.h"
 
-namespace fb::xe {
+namespace fb::INTEL_NS {
 
 inline constexpr uint32_t kRelocState = 1u << 31, kRelocBulk = 1u << 30;
 
 // One RCS submission: indirect state and commands are staged in system memory, then copied into an
-// arena chunk whose start is the surface / dynamic state base of the batch. 64-bit fields holding a
-// chunk-relative address are listed in relocs and rebased when the chunk is known.
+// arena chunk whose start is the surface / dynamic state base of the batch. Address fields (64 bits, 32 before
+// Gen8) holding a chunk-relative address are listed in relocs and rebased when the chunk is known.
 struct Batch {
     gpu::Vec<uint32_t> state; // indirect state (offsets relative to the chunk start)
     gpu::Vec<uint32_t> cmd;   // batch commands, placed after the state
@@ -24,8 +24,8 @@ struct Batch {
     bool oom = false;
     void reset() { state.clear(), cmd.clear(), relocs.clear(), bulk = nullptr, bulk_bytes = 0, oom = false; }
 
-    void reloc_cmd(const uint32_t* at);  // qword at `at` in cmd
-    void reloc_state(uint32_t byte_off, bool to_bulk = false); // qword at byte_off in state
+    void reloc_cmd(const uint32_t* at);  // address at `at` in cmd
+    void reloc_state(uint32_t byte_off, bool to_bulk = false); // address at byte_off in state
     uint32_t* dw(uint32_t n);                                // n command dwords
     uint32_t alloc(uint32_t bytes, uint32_t align, uint32_t** p); // state block, returns its offset
     uint32_t put(const void* data, uint32_t bytes, uint32_t align);
@@ -47,7 +47,7 @@ struct KernelChunk {
 };
 
 // Compiled shader: kernel in the instruction heap plus the compiler's interface description.
-struct XeShader {
+struct HwShader {
     eu::Program prog;
     uint64_t ksp = 0;   // offset from the instruction base
     uint64_t size = 0;  // heap bytes
@@ -67,7 +67,10 @@ struct HwSurf {
     bool interleaved = false; // MSFMT_DEPTH_STENCIL
     uint64_t bytes = 0;                  // extent in memory of multisampled and buffer surfaces
     bool tiled_y = false, integer = false, local = false;
+    bool w_tiled = false;                // stencil before Gen12
+    bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
+    bool bound() const { return pitch || bytes; } // the pool may start at address 0
 };
 
 struct HwVb {
@@ -102,9 +105,9 @@ enum CountKind : uint32_t { kCountSamples, kCountGenerated, kCountWritten, kCoun
 
 // Complete hardware state of one draw; pipe draws and internal rect draws both build one.
 struct DrawSetup {
-    const struct XeShader* vs = nullptr;
-    const struct XeShader* fs = nullptr;
-    const struct XeShader* gs = nullptr;  // optional
+    const struct HwShader* vs = nullptr;
+    const struct HwShader* fs = nullptr;
+    const struct HwShader* gs = nullptr;  // optional
     gpu::shader::GsPrim gs_in = gpu::shader::GsPrim::kPoints, gs_out = gpu::shader::GsPrim::kPoints;
     HwSurf rt[gpu::pipe::kMaxTargets];
     bool rt_alpha_one[gpu::pipe::kMaxTargets] = {}; // format without alpha: destination alpha reads 1
@@ -143,10 +146,11 @@ struct DrawSetup {
 
 // Counter values at the begin and end of one interval of a draw query, complete once seqno passed.
 struct QuerySlot {
-    uint64_t gtt = 0, lmem = 0;
+    uint64_t gtt = 0;
+    volatile uint32_t* cpu = nullptr;
     uint32_t seqno = 0;
 };
-struct XeQuery {
+struct HwQuery {
     gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
     QuerySlot open;
     bool active = false, counted = false; // counted: a draw stored the begin value
@@ -161,7 +165,7 @@ struct XeQuery {
 };
 
 // Driver copy of a gpu::pipe surface in a layout the 3D pipeline needs: Intel mip layout textures, Y-tiled depth
-// and Y-tiled stencil (Gen12 keeps the two apart, gpu::pipe packs them in kZ24UnormS8Uint).
+// and tiled stencil (the hardware keeps the two apart, gpu::pipe packs them in kZ24UnormS8Uint).
 enum class ShadowKind : uint8_t { kTexture, kDepth, kStencil, kColor };
 struct Shadow {
     gpu::pipe::Mem src;       // linear source range in the pool
@@ -173,6 +177,7 @@ struct Shadow {
     Mem mem;                  // shadow storage (GPU only)
     uint32_t pitch = 0;
     ShadowKind kind = ShadowKind::kTexture;
+    bool w_tiled = false;
     bool src_valid = true;    // the linear source holds the current data
     bool shadow_valid = false;
     uint32_t last_use = 0;    // draw serial, for eviction
@@ -215,13 +220,14 @@ struct Render {
     gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
     gpu::Vec<Shadow*> shadows;
     uint32_t serial = 0;
-    XeShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
-    XeShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
+    HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
+    HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
              *rect_mono = nullptr, *rect_zs = nullptr;
-    XeShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
+    HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
+    HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[3];               // shader scratch memory per stage (VS, PS, GS), grown on demand
     uint32_t scratch_thread[3] = {}; // bytes per thread, a power of two
-    XeQuery* query[kCountKinds] = {}; // open intervals of draw queries
+    HwQuery* query[kCountKinds] = {}; // open intervals of draw queries
     struct StreamPos {
         uint64_t start, end; // of the stream buffer
         QuerySlot pos;
@@ -244,8 +250,8 @@ void cpu_write(volatile uint8_t* p, const uint8_t* s, uint32_t bytes); // in the
 bool gpu_idle(Device& d);                    // both engines idle
 bool engine_order(Device& d, Engine& next);  // waits for the other engine before work on `next`
 
-XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o);
-void shader_destroy(Device& d, XeShader* s);
+HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o);
+void shader_destroy(Device& d, HwShader* s);
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept
@@ -268,12 +274,29 @@ bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
 
-// One layer of a render target with several
-inline HwSurf layer_of(HwSurf s, uint32_t layer) {
-    s.addr += uint64_t{layer} * s.pitch * s.qpitch * (s.interleaved || s.samples == 1 ? 1 : s.samples);
-    s.bytes /= s.depth, s.depth = 1;
-    return s;
+// layout.cc of each driver: where the hardware expects the levels and layers of linear textures and tiled targets
+struct TexLayout {
+    uint32_t pitch = 0;    // bytes
+    uint32_t qpitch = 0;   // element rows between array slices (1D on Gen9 and later: elements)
+    uint64_t bytes = 0;
+    bool mip_rows = false; // HwSurf::mip_rows
+};
+struct TexImage {
+    uint64_t offset = 0;
+    uint32_t pitch = 0;
+};
+TexLayout tex_layout(const gpu::pipe::Texture& t);
+TexImage tex_image(const gpu::pipe::Texture& t, const TexLayout& y, uint32_t level, uint32_t slice);
+uint32_t target_rows(ShadowKind kind, uint32_t height); // between the layers of a tiled target
+HwSurf layer_of(HwSurf s, uint32_t layer);              // one layer of a render target with several
+
+inline bool is_1d(const gpu::pipe::Texture& t) {
+    return t.target == abi::PipeTexTarget::k1D || t.target == abi::PipeTexTarget::k1DArray;
 }
+inline uint32_t layer_count(const gpu::pipe::Texture& t) {
+    return t.target == abi::PipeTexTarget::k3D || !t.depth ? 1 : t.depth;
+}
+inline uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
 
 // render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
@@ -314,6 +337,10 @@ bool ms_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); 
 bool ms_target(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
 bool ms_clear_color(Device& d, const gpu::pipe::Surface& s, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
 bool blit_region(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b);
+
+// rcs.cc of each driver: the clock of the timestamps
+uint32_t clock_hz(Device& d);                // 0: unknown
+bool clock_read(Device& d, uint64_t& ticks); // valid bits as in stored timestamps
 
 // render_query.cc
 void query_hook(Device& d);
@@ -364,4 +391,4 @@ bool blt_copy(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t dx, uint32
 bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& ss,
               const gpu::pipe::Rect& sr);
 
-} // namespace fb::xe
+} // namespace fb::INTEL_NS
