@@ -479,7 +479,26 @@ bool g_nxe_enabled = false;
 bool g_pat_wc = false;
 bool g_pcid_enabled = false;
 uint64_t g_bsp_cr4 = 0;
-hal::PhysAddr g_kernel_identity_limit = 0x100000000ULL; // 4 GiB default, 64 GiB if 1 GiB pages supported
+hal::PhysAddr g_kernel_identity_limit = 0x100000000ULL; // end of the identity map
+uint64_t* g_ap_pml4 = g_kern_pml4; // a starting CPU can only load a table below 4 GiB
+
+extern "C" const uint8_t __ImageBase[];
+
+// End of the RAM, the kernel image and the boot stack, at most 64 GiB.
+uint64_t boot_memory_end() {
+    uint64_t end = reinterpret_cast<uint64_t>(__builtin_frame_address(0)) + 4096u;
+    for (uint32_t i = 0; i < g_mem_region_count; ++i) {
+        const uint64_t e = g_mem_regions[i].base + g_mem_regions[i].size;
+        if (e > end) end = e;
+    }
+    const uint64_t image = reinterpret_cast<uint64_t>(&__ImageBase[0]);
+    if (image >= 0x100000000ULL) { // loaded by UEFI, with its PE header
+        const auto u32_at = [](uint64_t a) { return *reinterpret_cast<const uint32_t*>(a); };
+        const uint64_t e = image + u32_at(image + u32_at(image + 0x3Cu) + 0x50u);
+        if (e > end) end = e;
+    }
+    return end < 0x1000000000ULL ? end : 0x1000000000ULL;
+}
 
 void init_paging() {
     constexpr uint64_t kPresent = 1ULL << 0;
@@ -519,6 +538,13 @@ void init_paging() {
             g_kern_pdpt[g] = (g << 30) | kPresent | kRw | kPs2M | kGlobal;
         }
         g_kernel_identity_limit = 0x1000000000ULL; // 64 GiB
+    } else if (const uint64_t gib = (boot_memory_end() + 0x3FFFFFFFULL) >> 30; gib > 4) {
+        auto* pd = static_cast<uint64_t*>(hal::boot_alloc(g_mem_regions, g_mem_region_count, (gib - 4u) * 4096u, 0x100000000ULL));
+        for (uint64_t g = 4; pd && g < gib; ++g, pd += 512) {
+            g_kern_pdpt[g] = reinterpret_cast<uint64_t>(pd) | kPresent | kRw;
+            for (uint64_t i = 0; i < 512; ++i) pd[i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M | kGlobal;
+            g_kernel_identity_limit = (g + 1u) << 30;
+        }
     }
     // Mark Local APIC (0xFEE00000), IOAPIC (0xFEC00000), HPET, and PCIe ECAM (<4 GiB) uncacheable (PCD).
     g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
@@ -945,6 +971,10 @@ void init_cpu_records() {
             if (id != boot_id) ids[n++] = id;
         }
     }
+    if (reinterpret_cast<uint64_t>(g_kern_pml4) >= 0x100000000ULL) {
+        g_ap_pml4 = static_cast<uint64_t*>(hal::boot_alloc(g_mem_regions, g_mem_region_count, sizeof(g_kern_pml4), 0x100000000ULL));
+        for (size_t i = 0; g_ap_pml4 && i < 512; ++i) g_ap_pml4[i] = g_kern_pml4[i];
+    }
     (void)g_cpu.grow(n, g_mem_regions, g_mem_region_count, g_kernel_identity_limit,
                      [&](uint32_t c, Cpu& rec) { init_cpu_record(rec, c, ids[c]); });
 }
@@ -1248,8 +1278,7 @@ void init_secondary_cpus() {
 
 bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     if (target_cpu == 0 || !g_cpu.has(target_cpu) || !g_lapic.active() || !entry) return false;
-    const uint64_t cr3 = reinterpret_cast<uint64_t>(&g_kern_pml4[0]);
-    if (cr3 >= 0x100000000ULL) return false;
+    if (!g_ap_pml4) return false;
     Cpu& c = g_cpu[target_cpu];
 
     // Copy 16->32->64-bit AP trampoline to physical 0x8000 (SIPI vector 0x08).
@@ -1259,7 +1288,7 @@ bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     for (size_t i = 0; i < tlen; ++i) dst[i] = hal_ap_trampoline_start[i];
 
     // Populate mailbox at 0x8F00..0x8F5F.
-    *reinterpret_cast<volatile uint64_t*>(0x8F00) = cr3;
+    *reinterpret_cast<volatile uint64_t*>(0x8F00) = reinterpret_cast<uint64_t>(g_ap_pml4);
     *reinterpret_cast<volatile uint64_t*>(0x8F08) = c.kstack_top;
     *reinterpret_cast<volatile uint64_t*>(0x8F10) = reinterpret_cast<uint64_t>(&hal_secondary_main);
     *reinterpret_cast<volatile uint64_t*>(0x8F18) = reinterpret_cast<uint64_t>(entry);
@@ -1747,6 +1776,7 @@ void early_fb_putc(char c) {
 } // namespace
 
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* cpu) {
+    asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     load_gdt_and_tss(*cpu);
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
     uint64_t cr0 = 0, cr4 = 0;
