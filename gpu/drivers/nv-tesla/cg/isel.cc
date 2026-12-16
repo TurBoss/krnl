@@ -159,6 +159,7 @@ private:
     Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
     Vec<uint32_t> inv_, outv_;
     Vec<uint8_t> in_read_, out_wr_, out_init_;
+    Vec<uint8_t> out_direct_; // VP outputs never read back: stored to o[] where written
     Vec<uint8_t> join_;      // per IF instruction: reconvergence with joinat / join
     Vec<uint32_t> out_slot_; // VP: first result slot per output; FP: colour register base or depth register
     Vec<uint8_t> out_mask_;  // VP: components with result slots
@@ -426,14 +427,23 @@ private:
                 const uint32_t v = temp_vreg(d.index, c);
                 return v == tcanon_[d.index * 4 + c] ? v : vnew();
             }
-            if (d.file == File::kOutput) return outv_[d.index * 4 + c];
+            if (d.file == File::kOutput) return out_direct_[d.index] ? vnew() : outv_[d.index * 4 + c];
         }
         return vnew();
+    }
+    uint32_t out_comp_slot(uint32_t o, uint8_t c) const {
+        uint32_t s = out_slot_[o];
+        for (uint8_t j = 0; j < c; ++j) s += (out_mask_[o] >> j) & 1;
+        return s;
     }
     void commit(const Inst& in, uint8_t c, uint32_t r) {
         const auto& d = in.dst;
         if (d.file == File::kOutput) {
-            if (outv_[d.index * 4 + c] != r) emit(mov(0, 0), vr(outv_[d.index * 4 + c]), vr(r));
+            if (out_direct_[d.index]) {
+                if (out_mask_[d.index] & (1u << c)) emit(st_o(out_comp_slot(d.index, c), 0), kZ, kZ, kZ, vr(r), 0);
+            } else if (outv_[d.index * 4 + c] != r) {
+                emit(mov(0, 0), vr(outv_[d.index * 4 + c]), vr(r));
+            }
             return;
         }
         if (!in_local(d.index)) {
@@ -764,6 +774,15 @@ bool Isel::prepass() {
             }
         }
     }
+    // Vertex results go to o[] as they are computed unless the program reads them back (Mesa nv50 writes o[] directly)
+    if (!out_direct_.resize(m_.outputs.size())) return fail("out of memory");
+    for (uint8_t& x : out_direct_) x = m_.stage == Stage::kVertex;
+    for (const Inst& in : m_.code) {
+        const uint32_t ns = op_info(in.op).srcs;
+        for (uint32_t k = 0; k < ns && k < 3; ++k)
+            if (in.src[k].file == File::kOutput) out_direct_[in.src[k].index] = 0;
+        if (in.dst.file == File::kOutput && in.dst.rel != kNoRel) out_direct_[in.dst.index] = 0;
+    }
 
     // Control flow: joinat / join only where both arms reach the merge point (nv50_ir_from_nir visit(nir_if)),
     // if depth <= 6
@@ -1052,8 +1071,8 @@ void Isel::store_outputs() {
             if (out_mask_[o] & (1u << c)) {
                 uint32_t s = base;
                 for (uint8_t j = 0; j < c; ++j) s += (out_mask_[o] >> j) & 1;
-                if (out_wr_[o] & (1u << c)) emit(st_o(s, 0), kZ, kZ, kZ, vr(outv_[o * 4 + c]), 0);
-                else emit(st_o(s, kRZ), kZ);
+                if (!(out_wr_[o] & (1u << c))) emit(st_o(s, kRZ), kZ);
+                else if (!out_direct_[o]) emit(st_o(s, 0), kZ, kZ, kZ, vr(outv_[o * 4 + c]), 0);
             }
     }
 }
@@ -2269,8 +2288,11 @@ const char* Isel::run() {
     }
     entry();
     for (uint32_t o = 0; o < m_.outputs.size() && !err_; ++o) // zero start for outputs not written up front
-        for (uint8_t c = 0; c < 4; ++c)
-            if (out_init_[o] & out_wr_[o] & (1u << c)) emit(mov(0, kRZ), vr(outv_[o * 4 + c]));
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(out_init_[o] & out_wr_[o] & (1u << c))) continue;
+            if (!out_direct_[o]) emit(mov(0, kRZ), vr(outv_[o * 4 + c]));
+            else if (out_mask_[o] & (1u << c)) emit(st_o(out_comp_slot(o, c), kRZ), kZ);
+        }
     for (size_t i = 0; i < m_.code.size() && !err_; ++i) {
         const Inst& in = m_.code[i];
         const OpClass cls = op_info(in.op).cls;
