@@ -1774,7 +1774,7 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, kCtxVgtVertexReuseBlockCntl, 14u);
     pm4_set_context_reg(emit, kCtxVgtOutDeallocCntl, 16u);
     pm4_set_context_reg(emit, kCtxDbRenderControl, 0u);
-    pm4_set_context_reg(emit, kCtxDbCountControl, 0u);
+    pm4_set_context_reg(emit, kCtxDbCountControl, d->gen == GcnGen::kSi ? 1u : 0u); // no sample counting
     pm4_set_context_reg(emit, kCtxDbRenderOverride, (2u << 0) | (2u << 2) | (2u << 4)); // FORCE_HIZ/HIS_DISABLE
     pm4_set_context_reg(emit, 0x28010u, 0u); // DB_RENDER_OVERRIDE2
     pm4_set_context_reg(emit, 0x28020u, f2u(0.0f)); // DB_DEPTH_BOUNDS_MIN
@@ -1789,7 +1789,8 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28820u, 0u); // PA_CL_NANINF_CNTL
     pm4_set_context_reg(emit, 0x28A00u, 0x04000400u); // PA_SU_POINT_SIZE (128x128 px)
     pm4_set_context_reg(emit, 0x28A04u, 0xFFFF0000u); // PA_SU_POINT_MINMAX
-    pm4_set_context_reg(emit, 0x28A0Cu, 0x00000008u); // PA_SU_LINE_CNTL
+    pm4_set_context_reg(emit, kCtxPaSuLineCntl, 0x00000008u);    // 1 pixel wide lines
+    pm4_set_context_reg(emit, kCtxPaScLineStipple, 0u);
     pm4_set_context_reg(emit, 0x28B78u, 0u); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
     pm4_set_context_reg(emit, 0x28BD4u, 0u); // PA_SC_CENTROID_PRIORITY_0
     pm4_set_context_reg(emit, 0x28BD8u, 0u); // PA_SC_CENTROID_PRIORITY_1

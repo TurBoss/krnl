@@ -569,8 +569,8 @@ abi::PipeFmt store_fmt(GLenum base, abi::PipeFmt f) {
         if (n.all != f) continue;
         const uint32_t need = abi::kFmtCapRender | abi::kFmtCapMultisample | (fmt_is_int(f) ? 0u : abi::kFmtCapBlend | abi::kFmtCapFilter);
         const abi::PipeFmt s = one ? n.one : n.two;
-        // All that the wide format can do
-        return (glsl_fmt_caps(s, 0u) & need) == (glsl_fmt_caps(f, 0u) & need) && glsl_fmt_caps(s, 0u) ? s : f;
+        const uint32_t wide = glsl_fmt_caps(f, 0u) & need; // all that it can do, the narrow one may do more
+        return (glsl_fmt_caps(s, 0u) & wide) == wide && glsl_fmt_caps(s, 0u) ? s : f;
     }
     return f;
 }

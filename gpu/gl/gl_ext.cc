@@ -90,6 +90,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_objects", kGlsl},
     {"GL_ARB_shading_language_100", kGlsl, true},
     {"GL_ARB_shader_bit_encoding", kInteger},
+    {"GL_ARB_shading_language_packing", kInteger},
     {"GL_ARB_shader_texture_lod", kTexLod},
     {"GL_ARB_seamless_cube_map", kCubeFaces},
     {"GL_ARB_shadow", kShadow, true},

@@ -104,6 +104,7 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     r.TileWalk = h.tiled_y ? RENDER_SURFACE_STATE::TILEWALK_YMAJOR : RENDER_SURFACE_STATE::TILEWALK_XMAJOR;
     r.SurfaceVerticalAlignment = h.valign == 4 ? RENDER_SURFACE_STATE::VALIGN_4 : RENDER_SURFACE_STATE::VALIGN_2;
     r.Width = h.width - 1, r.Height = h.height - 1;
+    if (rt && h.samples > 1 && h.height % 4 == 1) ++r.Height; // same distance of the layers as for the sampler (isl)
     r.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(h.samples));
     if (h.type == kSurftypeCube) {
         r.CubeFaceEnablePositiveX = r.CubeFaceEnableNegativeX = r.CubeFaceEnablePositiveY = true;
@@ -258,7 +259,7 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
     p.PointertoCC_VIEWPORT = b.state_of(cc, 32);
     put_cmd(b, p);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
-    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s), 64);
+    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s, true), 64);
     put_cmd(b, scp);
 }
 
@@ -435,7 +436,7 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     if (!sbe_attributes(s, last, fs, f, f.Attribute, prim_id)) return false;
     f.ViewportTransformEnable = f.StatisticsEnable = true;
     f.FrontWinding = s.rs.flags & abi::kPipeRsFrontCcw ? T3DSTATE_SF::FRONTWINDING_CCW : T3DSTATE_SF::FRONTWINDING_CW;
-    f.CullMode = cull_mode(s.rs.cull), f.ScissorRectangleEnable = s.scissor_en;
+    f.CullMode = cull_mode(s.rs.cull), f.ScissorRectangleEnable = true;
     f.FrontFaceFillMode = fill_mode(s.rs.poly_front), f.BackFaceFillMode = fill_mode(s.rs.poly_back);
     f.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
     f.GlobalDepthOffsetEnableWireframe = s.rs.flags & abi::kPipeRsOffsetLine;

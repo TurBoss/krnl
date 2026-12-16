@@ -30,6 +30,7 @@ enum class Kind : uint8_t {
 struct Ref {
     uint32_t v = kNoV; // virtual register
     uint8_t sub = 0;   // component within a register tuple
+    uint8_t half = 0;  // 1 / 2: the low / high 16-bit half register of it (field 2 * reg + 1 for high)
 };
 
 struct LInst {

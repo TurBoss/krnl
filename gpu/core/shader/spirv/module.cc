@@ -944,7 +944,8 @@ bool Front::define_var(const In& in, bool local) {
     }
     vars_.push(v);
     if (vars_.failed()) return fail("out of memory");
-    if (m_.stage == Stage::kCompute && v.backing == kBUbo && storage_var(static_cast<uint32_t>(vars_.size() - 1)))
+    if ((m_.stage == Stage::kCompute || opt_.gfx_storage_buffers) && v.backing == kBUbo &&
+        storage_var(static_cast<uint32_t>(vars_.size() - 1)))
         vars_.back().backing = kBSsbo;
     Ptr p;
     p.var = static_cast<uint32_t>(vars_.size() - 1), p.type = vtype;
@@ -1280,7 +1281,7 @@ bool Front::assign_bindings() {
         m_.cbuf(0, push_vec4s_);
         if (refl_) refl_->push_constant_size = push_size_;
     }
-    if (m_.stage == Stage::kCompute && !assign_compute()) return false;
+    if ((m_.stage == Stage::kCompute || !sbufs_.empty()) && !assign_compute()) return false;
     return ok() && !m_.failed();
 }
 
