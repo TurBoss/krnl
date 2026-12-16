@@ -42,11 +42,12 @@ wait, so a service can look at the load periodically without waking an idle mach
 ```
 state0 C1 latency_us=2 residency_us=2
 state1 C2 latency_us=100 residency_us=300
-cpu0 busy_us=48211 idle_us=18206144 brief_us=5120 wake=324 C1=51/90ms C2=273/18116ms
+cpu0 busy_us=48211 idle_us=18206144 brief_us=5120 wake=324 empty=12 C1=51/90ms C2=273/18116ms
 ```
 
 `busy_us` and `idle_us` include the current sleep, so two reads give the load of each CPU. `brief_us` is the part of
-`idle_us` from idle periods under 200 us.
+`idle_us` from idle periods under 200 us that ended with a task to run. `empty` counts how often the CPU woke, looked
+for a task and found none.
 
 A driver adds a state by writing an `abi::IdleStateSpec` there (superuser).
 
