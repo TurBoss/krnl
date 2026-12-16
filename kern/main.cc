@@ -8639,6 +8639,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.switches = 0;
     child.nice = caller->nice;
     child.time_slice = slice_for_nice(child.nice);
+    child.code_lo = parent->code_lo, child.code_hi = parent->code_hi;
     inherit_affinity(child, parent);
     child.running_on_cpu = -1;
     child.last_cpu = current_cpu();
