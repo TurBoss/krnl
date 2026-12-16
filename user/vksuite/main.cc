@@ -724,6 +724,49 @@ void test_no_attachments(uint32_t n) {
     vkDestroyRenderPass(C.dev, rp, nullptr);
 }
 
+// Cull distances: a primitive with one negative at all its vertices is dropped, one crossing zero is drawn
+// whole; 3 clip and 5 cull distances together, the FS reads them
+void test_cull_distance() {
+    g_test = "cull-distance";
+    if (!C.features.shaderCullDistance) {
+        check(C.props.limits.maxCullDistances == 0, "no cull distances without shaderCullDistance");
+        return;
+    }
+    check(C.props.limits.maxCullDistances >= 8 && C.props.limits.maxCombinedClipAndCullDistances >= 8, "cull distance limits");
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    VkShaderModule vs = MODULE(kSpv_cull_vert), fs = MODULE(kSpv_cull_frag);
+    PipeDesc pd;
+    pd.vs = vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = rp, pd.color_input = false;
+    VkPipeline p = make_pipeline(pd);
+    if (!check(p != VK_NULL_HANDLE, "pipeline with 3 clip and 5 cull distances")) return;
+    // bottom left kept, bottom right culled, top band across the whole width crossing zero
+    const float pos[36] = {-1, 0, 0, 0, 0, 1, -1, 0, 0, 1, -1, 1, /**/ 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1,
+                           -1, -1, 1, -1, 1, 0, -1, -1, 1, 0, -1, 0};
+    memcpy(G.vb.map, pos, sizeof(pos));
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 1, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    vkCmdDraw(C.cmd, 18, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 4, 24, {0, 0, 64, 255});   // kept, the FS reads cull distance 4 (0.5)
+    expect_px(px, W, 24, 24, {0, 0, 255, 255}); // culled: the clear colour
+    expect_px(px, W, 4, 4, {255, 0, 255, 255}); // crossing zero, also where x < 0: not clipped (distance 0 is 2)
+    expect_px(px, W, 28, 4, {255, 0, 255, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, vs, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
 void test_depth_stencil() {
     g_test = "depth-stencil";
     const bool stencil = C.ds_fmt != VK_FORMAT_UNDEFINED;
@@ -4672,6 +4715,7 @@ bool init() {
     want.sampleRateShading = C.features.sampleRateShading;
     want.dualSrcBlend = C.features.dualSrcBlend;
     want.multiViewport = C.features.multiViewport;
+    want.shaderCullDistance = C.features.shaderCullDistance;
     want.geometryShader = C.features.geometryShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
     want.shaderClipDistance = C.features.shaderClipDistance;
@@ -4745,6 +4789,7 @@ extern "C" int main() { // krnl libc entry
         test_draw();
     test_no_attachments(1);
     test_no_attachments(4);
+    test_cull_distance();
         test_depth_stencil();
         test_depth_clear_copy();
         test_ubo_dynamic();
