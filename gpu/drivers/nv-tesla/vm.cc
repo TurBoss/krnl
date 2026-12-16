@@ -90,6 +90,21 @@ bool vm_map_sys(Device& d, uint64_t off, uint64_t phys, uint64_t bytes) {
     return true;
 }
 
+uint64_t vm_view(Device& d, uint32_t kind) {
+    constexpr uint32_t n = sizeof(kKindViews);
+    static_assert(kVmViewBase + n * kVmViewSpan <= (1ull << 40), "channel VM");
+    uint32_t i = 0;
+    while (i < n && kKindViews[i] != kind) ++i;
+    if (i == n || !d.chan.inst) return 0;
+    const uint64_t va = kVmViewBase + i * kVmViewSpan;
+    if (d.vm->views >> i & 1) return va;
+    if (!map_linear(d, d.vm->gpu, va, 0, d.vm_end, kind)) return 0;
+    join(d, d.vm->gpu, d.chan.inst.vram);
+    vm_flush(d, 0x00);
+    d.vm->views |= 1u << i;
+    return va;
+}
+
 // A word written through PRAMIN must appear at the same offset in BAR1.
 bool cpu_shows_vram(Device& d, volatile uint8_t* cpu, uint64_t vram) {
     const uint32_t keep = d.pramin.rd32(vram);

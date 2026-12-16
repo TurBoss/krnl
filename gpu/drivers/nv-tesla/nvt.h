@@ -56,6 +56,9 @@ inline constexpr uint64_t kVmZ32S8Base = 0x4000000000ull;
 // Channel VM window of system memory pages (snooped), 4 KiB pages
 inline constexpr uint64_t kVmSysBase = 0x3800000000ull;
 inline constexpr uint32_t kKindZ24S8 = 0x20, kKindZ32 = 0x40, kKindZ32S8 = 0x60, kKindBlockLinear = 0x70;
+// Views of further storage types (multisampled zeta and colour) are mapped on first use, one per kKindViews entry
+inline constexpr uint64_t kVmViewBase = 0x4800000000ull, kVmViewSpan = 0x0800000000ull;
+inline constexpr uint8_t kKindViews[] = {0x21, 0x22, 0x23, 0x41, 0x42, 0x43, 0x61, 0x62, 0x63, 0x78, 0x79, 0x7c, 0x7d};
 
 // NV50 PFIFO engine ids for RAMHT contexts (nv04_fifo_runl_ctor): DMA objects 0, PGRAPH 1.
 inline constexpr uint32_t kEngnDma = 0, kEngnGr = 1;
@@ -80,6 +83,7 @@ struct Gr {
 // Page tables of the BAR1 VM and the channel VM, one per 512 MiB PDE.
 struct Vm {
     gpu::Vec<Mem> bar, gpu;
+    uint32_t views = 0; // kKindViews entries mapped
     Mem sys; // 4 KiB page table of the kVmSysBase window
 };
 
@@ -147,6 +151,8 @@ inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<
 bool vm_init(Device& d);
 void vm_join(Device& d, uint64_t inst);
 void vm_flush(Device& d, uint32_t engine);
+// Channel VM address of VRAM 0 in a view of storage type kind (one of kKindViews), 0 if it cannot be mapped
+uint64_t vm_view(Device& d, uint32_t kind);
 // Maps the physically contiguous system memory [phys, phys + bytes) at kVmSysBase + off in the channel VM
 bool vm_map_sys(Device& d, uint64_t off, uint64_t phys, uint64_t bytes);
 // True when a PRAMIN write to VRAM `vram` reads back at the CPU address `cpu`.
