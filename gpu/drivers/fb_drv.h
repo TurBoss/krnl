@@ -85,6 +85,12 @@ struct FbDev {
     void (*hw_wait_idle)(FbDev* self) = nullptr;
     // The BO range [vram_off, vram_off + bytes) is freed after hw_wait_idle: driver copies of it must not outlive it.
     void (*hw_vram_free)(FbDev* self, uint32_t vram_off, uint64_t bytes) = nullptr;
+    // Set by gpu-srv: offscreen video memory for the driver itself, at an offset like vram_off.
+    bool (*vram_take)(FbDev* self, uint64_t bytes, uint64_t align, uint64_t& off) = nullptr;
+    void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
+    // Video memory is full: returns some of what vram_take handed out, false when nothing can go.
+    bool (*hw_vram_reclaim)(FbDev* self) = nullptr;
+    bool pipe_tex_vram = false; // textures in system memory cannot be drawn with: creating one fails instead
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Copies rectangle (x, y, w, h) of 32-bit texels to dst, tightly packed and in video memory byte order, after all
@@ -209,6 +215,8 @@ struct FbDev {
     bool (*pipe_query_end)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     // False while the result is not available; with wait, false only when the GPU is lost.
     bool (*pipe_query_result)(FbDev* self, gpu::pipe::Query* q, bool wait, uint64_t& value) = nullptr;
+    // Optional: current time of the clock kTimestamp queries use, in nanoseconds. Without it gpu-srv takes the CPU's.
+    uint64_t (*pipe_timestamp)(FbDev* self) = nullptr;
     // Driver texture layout, chosen per texture: 0 (or nullptr) keeps the gpu::pipe linear layout written by gpu-srv.
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,

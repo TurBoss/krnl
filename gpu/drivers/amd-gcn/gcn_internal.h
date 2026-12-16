@@ -8,6 +8,7 @@
 #include "core/pipe.h"
 #include "core/vec.h"
 #include "core/shader/ir.h"
+#include "core/util/range_heap.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/pm4.h"
 #include "drivers/fb_drv.h"
@@ -229,6 +230,7 @@ constexpr uint32_t  kCtxSpiPsInputEna           = 0x286CCu;
 constexpr uint32_t  kCtxSpiPsInputAddr          = 0x286D0u;
 constexpr uint32_t  kCtxSpiPsInControl          = 0x286D8u;
 constexpr uint32_t  kCtxSpiBarycCntl            = 0x286E0u;
+constexpr uint32_t  kCtxSpiTmpringSize          = 0x286E8u; // WAVES [11:0], WAVESIZE [24:12] in 1 KiB units
 constexpr uint32_t  kCtxSpiShaderPosFormat      = 0x2870Cu;
 constexpr uint32_t  kCtxSpiShaderZFormat        = 0x28710u;
 constexpr uint32_t  kCtxSpiShaderColFormat      = 0x28714u;
@@ -319,6 +321,13 @@ constexpr uint32_t  kGcnImgFmt5_6_5             = 16u;
 constexpr uint32_t  kGcnImgFmt1_5_5_5           = 17u;
 constexpr uint32_t  kGcnImgFmt4_4_4_4           = 19u;
 
+constexpr uint32_t  kGcnImgType1D               = 8u;  // SQ_RSRC_IMG_TYPE (gfx6.json)
+constexpr uint32_t  kGcnImgType2D               = 9u;
+constexpr uint32_t  kGcnImgType3D               = 10u;
+constexpr uint32_t  kGcnImgTypeCube             = 11u;
+constexpr uint32_t  kGcnImgType1DArray          = 12u;
+constexpr uint32_t  kGcnImgType2DArray          = 13u;
+
 constexpr uint32_t  kGcnImgNumUnorm             = 0u;
 constexpr uint32_t  kGcnImgNumSnorm             = 1u;
 constexpr uint32_t  kGcnImgNumUint              = 4u;
@@ -354,7 +363,8 @@ constexpr uint32_t  kGcnDbTileModeIndex         = 0u; // DB_Z_INFO / DB_STENCIL_
 // rules): every Z level (Z_16, Z_24 in 32-bit words, Z_32_FLOAT), then every STENCIL_8 level (zs.stencil_offset).
 // Pitch and height in 8x8 tiles, the pitch grown until a slice is 256-byte aligned; single-level Z24S8 also aligns
 // the stencil slice so both planes share the pitch the DB uses; mip chains are pow2-padded from the level 0 pitch
-// as the texture unit addresses them (POW2_PAD). Offsets from the BO start.
+// as the texture unit addresses them (POW2_PAD). A level holds its layers' slices, pow2-padded in number for mip
+// chains (addrlib PostComputeMipLevel). Offsets from the BO start, at the slice of layer; bytes per slice.
 struct GcnZsLayout {
     uint32_t pitch_px = 0, height_px = 0, z_bpp = 0, db_fmt = 0;
     uint32_t base_pitch_px = 0; // level 0 pitch: the T# PITCH of the mip chain
@@ -367,7 +377,7 @@ inline uint32_t gcn_next_pow2(uint32_t v) {
     return p;
 }
 inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t levels, uint32_t level,
-                         GcnZsLayout& o) {
+                         GcnZsLayout& o, uint32_t layers = 1u, uint32_t layer = 0u) {
     o = {};
     switch (fmt) {
     case gpu::pipe::PipeFmt::kZ16Unorm:       o.z_bpp = 2, o.db_fmt = kGcnDepthFmt16; break;
@@ -375,7 +385,10 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
     case gpu::pipe::PipeFmt::kZ24UnormS8Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
     default: return false;
     }
-    if (!width || !height || !levels || level >= levels || width > 16384u || height > 16384u) return false;
+    if (!width || !height || !levels || level >= levels || width > 16384u || height > 16384u || layer >= layers ||
+        layers > 16384u)
+        return false;
+    const uint32_t slices = levels > 1u ? gcn_next_pow2(layers) : layers;
     uint64_t size = 0;
     for (uint32_t plane = 0; plane < (o.stencil ? 2u : 1u); ++plane) {
         const uint32_t bpp = plane ? 1u : o.z_bpp;
@@ -391,13 +404,13 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
                 while ((uint64_t{p} * hh) & 255u) p += 8u;
             if (!l) base = p;
             const uint64_t off = (size + 255u) & ~uint64_t{255}, bytes = uint64_t{p} * hh * bpp;
-            size = off + bytes;
+            size = off + bytes * slices;
             if (l != level) continue;
             if (!plane) {
-                o.pitch_px = p, o.height_px = hh, o.base_pitch_px = base, o.z_off = off, o.z_bytes = bytes;
+                o.pitch_px = p, o.height_px = hh, o.base_pitch_px = base, o.z_off = off + bytes * layer, o.z_bytes = bytes;
             } else {
                 if (p < o.pitch_px) return false; // the DB addresses stencil with the depth pitch
-                o.s_off = off, o.s_bytes = bytes;
+                o.s_off = off + bytes * layer, o.s_bytes = bytes;
             }
         }
     }
@@ -408,6 +421,42 @@ inline bool gcn_zs_level(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height
 inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch, GcnZsLayout& o) {
     const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : 4u;
     return gcn_zs_level(fmt, pitch / bpp > width ? pitch / bpp : width, height, 1u, 0u, o);
+}
+
+constexpr uint32_t  kGcnTileLinearAligned       = 8u; // GB_TILE_MODE8: ARRAY_LINEAR_ALIGNED
+
+// Colour mip chain in addrlib's GFX6-8 LINEAR_ALIGNED layout with pow2Pad (the T# POW2_PAD addressing): level 0
+// pow2-padded, later levels from the level 0 pitch; pitch in max(8, 64 / bpe) texel steps until a slice is a
+// multiple of max(64, 256 / bpe) texels; slices pow2-padded in number; levels 256-byte aligned. slices: stored
+// layers (6 per cube), or the 3D depth halved per level. Offsets from the texture start, at the slice of layer.
+struct GcnTexLevel {
+    uint32_t pitch_px = 0, height = 0, base_pitch_px = 0;
+    uint64_t off = 0, slice_bytes = 0, total = 0;
+};
+inline bool gcn_tex_level(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
+                          uint32_t level, uint32_t layer, GcnTexLevel& o) {
+    o = {};
+    if (!bpe || bpe > 16u || (bpe & (bpe - 1u)) || !width || !height || !slices || !levels || levels > 16u ||
+        level >= levels || width > 16384u || height > 16384u || slices > 16384u)
+        return false;
+    const uint32_t pitch_align = 64u / bpe > 8u ? 64u / bpe : 8u, slice_align = 256u / bpe > 64u ? 256u / bpe : 64u;
+    uint64_t size = 0;
+    uint32_t base = 0;
+    for (uint32_t l = 0; l < levels; ++l) {
+        uint32_t w = l ? (base >> l ? base >> l : 1u) : width, h = height >> l ? height >> l : 1u;
+        uint32_t n = is3d ? (slices >> l ? slices >> l : 1u) : slices;
+        if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h), n = gcn_next_pow2(n);
+        uint32_t p = (w + pitch_align - 1u) & ~(pitch_align - 1u);
+        while ((uint64_t{p} * h) % slice_align) p += pitch_align;
+        if (!l) base = p;
+        const uint64_t off = (size + 255u) & ~uint64_t{255}, bytes = uint64_t{p} * h * bpe;
+        size = off + bytes * n;
+        if (l != level) continue;
+        if (layer >= n) return false;
+        o.pitch_px = p, o.height = h, o.off = off + bytes * layer, o.slice_bytes = bytes;
+    }
+    o.base_pitch_px = base, o.total = size;
+    return true;
 }
 
 // Compare / Blend / Stencil enums (matching GCN hardware encodings)
@@ -601,9 +650,13 @@ struct GcnDev {
     bool         shader_valid[kMaxGcnShaders]{};
     uint32_t     bound_fs_id = 0u;
 
-    // gpu::pipe shader pool block allocator (256 blocks x 256 bytes = 64 KiB at kShPipeBase)
-    uint64_t     pipe_sh_bitmap[4]{};
-    uint32_t     pipe_sh_cursor = 0u;
+    // gpu::pipe shader code: the 64 KiB tail pool at kShPipeBase first, then video memory from gpu-srv (vram_take)
+    gpu::RangeHeap* pipe_heap = nullptr;
+    gpu::Vec<GcnPipeShader*> pipe_shaders; // live pipe shaders, least recently drawn evicted first
+    uint32_t     draw_serial = 0u;
+    // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
+    uint64_t     scratch_off = 0u;
+    uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
@@ -624,14 +677,13 @@ void     gcn_emit_static_init(GcnDev* d);
 
 // --- GCN ISA Shader Encoder (GFX6 SI / GFX7 CIK / GFX8 VI) ---
 struct GcnShaderProg {
-    static constexpr uint32_t kMaxDwords = 1024u;
-    uint32_t code[kMaxDwords]{};
+    gpu::Vec<uint32_t> code;
     uint32_t count = 0u;
     GcnGen   gen = GcnGen::kCik;
-    bool     overflow = false;
+    bool     overflow = false; // out of memory
 
     void emit(uint32_t dw) {
-        if (count < kMaxDwords) code[count++] = dw;
+        if (code.push(dw)) ++count;
         else overflow = true;
     }
 
@@ -761,15 +813,26 @@ struct GcnShaderProg {
     void v_add_i32(uint8_t d, uint16_t s0, uint8_t v1)     { vop2(37u, 25u, d, s0, v1); }
     void v_sub_i32(uint8_t d, uint16_t s0, uint8_t v1)     { vop2(38u, 26u, d, s0, v1); }
 
-    // VOP3a (64-bit)
-    void v_mul_lo_u32(uint8_t d, uint16_t s0, uint16_t s1) {
-        if (gen == GcnGen::kVi) {
-            emit(0xD0000000u | (0x285u << 16) | d);
-        } else {
-            emit(0xD0000000u | (0x169u << 17) | d);
-        }
-        emit((s0 & 0x1FFu) | ((static_cast<uint32_t>(s1) & 0x1FFu) << 9));
+    // VOP2 with a literal K: v_madmk d = s0 * K + v1, v_madak d = s0 * v1 + K
+    void v_madmk_f32(uint8_t d, uint16_t s0, uint8_t v1, uint32_t k) { vop2(32u, 23u, d, s0, v1); emit(k); }
+    void v_madak_f32(uint8_t d, uint16_t s0, uint8_t v1, uint32_t k) { vop2(33u, 24u, d, s0, v1); emit(k); }
+
+    // VOP3a (64-bit): OP[25:17] on SI/CIK, OP[25:16] on VI; ABS[10:8]; SRC0..2 9-bit, NEG[31:29]
+    void vop3(uint32_t op_si_cik, uint32_t op_vi, uint8_t d, uint16_t s0, uint16_t s1, uint16_t s2 = 0u,
+              uint8_t abs = 0u, uint8_t neg = 0u) {
+        if (gen == GcnGen::kVi) emit(0xD0000000u | ((op_vi & 0x3FFu) << 16) | ((abs & 7u) << 8) | d);
+        else                    emit(0xD0000000u | ((op_si_cik & 0x1FFu) << 17) | ((abs & 7u) << 8) | d);
+        emit((s0 & 0x1FFu) | ((static_cast<uint32_t>(s1) & 0x1FFu) << 9) | ((static_cast<uint32_t>(s2) & 0x1FFu) << 18) |
+             ((neg & 7u) << 29));
     }
+    void v_mul_lo_u32(uint8_t d, uint16_t s0, uint16_t s1) { vop3(0x169u, 0x285u, d, s0, s1); }
+    void v_mul_hi_u32(uint8_t d, uint16_t s0, uint16_t s1) { vop3(0x16Au, 0x286u, d, s0, s1); }
+    void v_bfe_u32(uint8_t d, uint16_t s0, uint16_t s1, uint16_t s2) { vop3(0x148u, 0x1C8u, d, s0, s1, s2); }
+    // Cube face coordinates of the direction (s0, s1, s2): face id, sc, tc and 2 * major axis (aco_opcodes.py)
+    void v_cubeid_f32(uint8_t d, uint16_t x, uint16_t y, uint16_t z) { vop3(0x144u, 0x1C4u, d, x, y, z); }
+    void v_cubesc_f32(uint8_t d, uint16_t x, uint16_t y, uint16_t z) { vop3(0x145u, 0x1C5u, d, x, y, z); }
+    void v_cubetc_f32(uint8_t d, uint16_t x, uint16_t y, uint16_t z) { vop3(0x146u, 0x1C6u, d, x, y, z); }
+    void v_cubema_f32(uint8_t d, uint16_t x, uint16_t y, uint16_t z) { vop3(0x147u, 0x1C7u, d, x, y, z); }
 
     // VINTRP (32-bit): PS attribute interpolation
     void v_interp(uint32_t op, uint8_t vdst, uint8_t vsrc, uint8_t attr, uint8_t chan) {
@@ -811,9 +874,12 @@ struct GcnShaderProg {
         emit((static_cast<uint32_t>(vdst) << 24) | static_cast<uint32_t>(vsrc));
     }
 
-    // MIMG load (64-bit): op=0 IMAGE_LOAD, 1 IMAGE_LOAD_MIP (unnormalized integer coords, no sampler)
-    void mimg_load_op(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr, uint8_t dmask = 0xFu) {
-        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | (1u << 12) /*UNRM*/ | ((dmask & 0xFu) << 8);
+    // MIMG load (64-bit): op=0 IMAGE_LOAD, 1 IMAGE_LOAD_MIP (unnormalized integer coords, no sampler);
+    // da (bit 14, GFX6-9) declares an array or cube address with the slice after the coordinates
+    void mimg_load_op(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr, uint8_t dmask = 0xFu,
+                      bool da = false) {
+        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | (da ? (1u << 14) : 0u) | (1u << 12) /*UNRM*/ |
+                            ((dmask & 0xFu) << 8);
         const uint32_t w1 = vaddr | (static_cast<uint32_t>(vdata) << 8) |
                             (((srsrc_sgpr >> 2) & 0x1Fu) << 16);
         emit(w0);
@@ -822,8 +888,8 @@ struct GcnShaderProg {
 
     // MIMG (64-bit): op=32 IMAGE_SAMPLE, 36 IMAGE_SAMPLE_L, 37 IMAGE_SAMPLE_B
     void mimg_sample_op(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr,
-                        uint8_t ssamp_sgpr, uint8_t dmask = 0xFu) {
-        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | ((dmask & 0xFu) << 8);
+                        uint8_t ssamp_sgpr, uint8_t dmask = 0xFu, bool da = false) {
+        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | (da ? (1u << 14) : 0u) | ((dmask & 0xFu) << 8);
         const uint32_t w1 = vaddr | (static_cast<uint32_t>(vdata) << 8) |
                             (((srsrc_sgpr >> 2) & 0x1Fu) << 16) |
                             (((ssamp_sgpr >> 2) & 0x1Fu) << 21);
@@ -870,11 +936,13 @@ struct GcnShaderProg {
         exp_mrt_fp16(0u, vr, vg, vb, va, true);
     }
 
-    void upload(GcnDev* d, uint32_t pool_off) const {
-        if (d->shader_va == 0) return;
+    // max_bytes: room at pool_off; larger programs are not written
+    bool upload(GcnDev* d, uint32_t pool_off, uint32_t max_bytes) const {
+        if (d->shader_va == 0 || overflow || count * 4ull > max_bytes) return false;
         auto* dst = reinterpret_cast<volatile uint32_t*>(d->shader_va + pool_off);
         for (uint32_t i = 0; i < count; ++i) dst[i] = abi::cpu_to_le32(code[i]);
         gcn_hdp_flush(d);
+        return true;
     }
 };
 
@@ -882,13 +950,24 @@ struct GcnShaderProg {
 struct GcnCgOpts {
     uint8_t rt_count = 1u;   // for color0_all (gl_FragColor broadcast to MRT0..rt_count-1)
     bool    exp_f32 = false; // export 32-bit float ABGR instead of packed FP16_ABGR
+    bool    sgpr_init_bug = false; // Tonga / Iceland: every wave allocates 96 SGPRs (Mesa SGPRInitBug)
 };
+
+// Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring)
+constexpr uint32_t kGcnTexUnits = 8u;
+constexpr uint32_t kGcnTexDwords = 12u;
+constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
 
 struct GcnPipeShader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
-    uint32_t pool_block = 0u; // block index in [0..kShPipeBlocks)
-    uint32_t block_count = 0u;
-    uint32_t pool_off = 0u;   // byte offset relative to d->shader_vram_off
+    uint64_t code_off = 0u;    // video memory offset of the resident code, 256-byte aligned
+    uint32_t code_bytes = 0u;
+    uint32_t* code = nullptr;  // system memory copy: evicted code is uploaded again
+    bool     resident = false;
+    bool     code_tail = false; // resident in the tail pool, else in vram_take memory
+    uint32_t last_use = 0u;    // draw serial
+    bool     uses_scratch = false;     // SCRATCH_EN: spills and temp arrays in the scratch ring
+    uint32_t scratch_lane_bytes = 0u;  // per invocation
     uint32_t num_vgprs = 0u;
     uint32_t num_sgprs = 0u;
     uint32_t num_params = 0u; // VS: exported PARAM count; FS: interpolated input count

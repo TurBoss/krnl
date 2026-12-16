@@ -265,6 +265,11 @@ bool has_gather_lodq(const Module& m);
 bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out);
 constexpr uint32_t kLodqVec4sPerUnit = 2;
 
+// Drops writes to temps nobody reads and packs the temps by live range: arrays first (overlapping ones share
+// storage), then a linear scan over the rest. var_class[t] != 0 marks temps assigned more than once; without
+// it the pass derives that from the code (several writes, or a write that does not enclose every read).
+bool compact_temps(Module& m, const Vec<uint8_t>* var_class = nullptr, const char** err = nullptr);
+
 // Native-endian wire format for the same-host client/server IPC; deserialize() validates.
 bool serialize(const Module& m, Vec<uint8_t>& out);
 bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullptr);

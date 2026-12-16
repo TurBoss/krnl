@@ -286,6 +286,7 @@ public:
     bool barrier(const In& in);
     bool texel_ptr(const In& in);
     bool image_cs(const In& in);
+    bool image_size_cs(const In& in);
     bool compute_modes();
     bool assign_compute();
     bool compute_input(uint32_t builtin, Sem& sem);
@@ -379,7 +380,6 @@ template <class Less> bool sort_idx(Vec<uint32_t>& v, Less less) {
     return true;
 }
 
-bool compact_temps(Module& m, const Vec<uint8_t>& var_class, const char** err);
 bool has_result(uint16_t op);
 
 } // namespace gpu::shader::spv

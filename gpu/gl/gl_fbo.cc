@@ -347,7 +347,7 @@ uint32_t rt_get(GlContext& g, uint32_t name, uint32_t level, uint32_t layer, uin
         while (i < g.tex_rts.count && g.tex_rts[i].handle) ++i;
         if (i == g.tex_rts.count && !g.tex_rts.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), 0u;
         const uint32_t hnd = gem_new(w, rows, fmt, samples);
-        if (!hnd) return set_err(GL_OUT_OF_MEMORY), 0u;
+        if (!hnd) return 0u;
         rt = &g.tex_rts[i];
         *rt = GlTexRt{name, level, layer, hnd, w, h, t->gen - 1u, rows, false, fmt, samples};
     }
@@ -409,6 +409,7 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
         const GlAttach& c = f.att[kAttColor + k];
         if (c.type == GL_NONE || !att_image(g, c, im)) continue;
         const uint32_t h = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h, v.height, im.fmt, im.samples);
+        if (!h) return (void)(v.status = GL_FRAMEBUFFER_UNSUPPORTED);
         if (draw && c.type == GL_TEXTURE)
             if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
         v.colors[i] = h, v.bases[i] = im.base;
@@ -422,6 +423,7 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
         const GlAttach& a = f.att[i];
         if (a.type == GL_NONE || !att_image(g, a, im)) continue;
         v.zs = a.type == GL_RENDERBUFFER ? im.handle : rt_get(g, a.name, a.level, a.layer, im.w, im.h, v.height, im.fmt, im.samples);
+        if (!v.zs) return (void)(v.status = GL_FRAMEBUFFER_UNSUPPORTED);
         v.zs_fmt = im.fmt;
         if (draw && a.type == GL_TEXTURE)
             if (GlTexRt* rt = find_rt(g, a.name, a.level, a.layer)) rt->dirty = true;
@@ -439,7 +441,11 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
 
 GLenum status_of(GlContext& g, GLenum target) {
     GlFbo* f = bound_fbo(g, target);
-    return f ? fbo_status(g, *f) : GL_FRAMEBUFFER_COMPLETE;
+    if (!f) return GL_FRAMEBUFFER_COMPLETE;
+    const GLenum s = fbo_status(g, *f);
+    if (s != GL_FRAMEBUFFER_COMPLETE) return s;
+    fb_update(); // the images may not fit into memory for rendering
+    return (f == find_fbo(g, g.bound_fbo) ? g.dfb : g.rfb).status;
 }
 
 bool fbo_uses(const GlFbo& f, GLenum type, uint32_t name) {

@@ -11,7 +11,7 @@ namespace fb::xe {
 namespace {
 
 // A chunk holds one batch: indirect state (inline constant buffers up to 16 x 64 KiB per stage) and commands.
-constexpr uint64_t kArenaBytes = 16ull << 20, kChunkMax = 4ull << 20, kKernelBytes = 4ull << 20;
+constexpr uint64_t kArenaBytes = 16ull << 20, kChunkMax = 4ull << 20, kKernelChunk = 4ull << 20;
 // BSpec 56653 (quoted in Mesa anv_shader_heap.c): EUs may prefetch up to 3584 bytes past a kernel
 constexpr uint64_t kPrefetchGuard = 4096;
 
@@ -164,8 +164,26 @@ bool submit(Device& d, Batch& b) {
 
 // ---------------------------------------------------------------------------------------------- shaders
 
-XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o) {
+// Finds room for s in the instruction memory, in a new chunk when the others are full.
+static bool kernel_alloc(Device& d, XeShader& s) {
     Render& r = *d.r3d;
+    for (KernelChunk* c : r.kernels)
+        if ((s.ksp = c->heap.alloc(s.size, 64))) return s.chunk = c, true;
+    const uint64_t want = s.size + 256 + kPrefetchGuard, bytes = want > kKernelChunk ? (want + kPage - 1) & ~uint64_t{kPage - 1} : kKernelChunk;
+    auto* c = gpu::make<KernelChunk>();
+    if (!c) return false;
+    if (!r.kernels.reserve(r.kernels.size() + 1) || !(c->mem = driver_alloc(d, bytes, true)) || !c->heap.init(c->mem.gtt, bytes - kPrefetchGuard)) {
+        if (c->mem) lmem_free(d, c->mem);
+        gpu::destroy(c);
+        return false;
+    }
+    (void)r.kernels.push(c);
+    if (!(s.ksp = c->heap.alloc(s.size, 64))) return false;
+    s.chunk = c;
+    return true;
+}
+
+XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o) {
     auto* s = gpu::make<XeShader>();
     if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
@@ -179,15 +197,14 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
         return nullptr;
     }
     s->size = s->prog.code.size() * 4;
-    s->ksp = r.kheap.alloc(s->size, 64);
-    if (!s->ksp) {
+    if (!kernel_alloc(d, *s)) {
         d.log("render: no kernel memory for shader bytes ", s->size);
-        (void)no(d, "kernel heap full");
+        (void)no(d, "no kernel memory");
         gpu::destroy(s);
         return nullptr;
     }
     (void)draws_submit(d); // the next batch invalidates the instruction cache
-    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, r.kernels.lmem + s->ksp));
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, s->chunk->mem.lmem + (s->ksp - s->chunk->mem.gtt)));
     for (size_t i = 0; i < s->prog.code.size(); ++i) p[i] = abi::cpu_to_le32(s->prog.code[i]);
     wmb();
     return s;
@@ -196,7 +213,7 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
 void shader_destroy(Device& d, XeShader* s) {
     if (!s) return;
     (void)render_idle(d); // the kernel may still execute
-    d.r3d->kheap.release(s->ksp, s->size);
+    s->chunk->heap.release(s->ksp, s->size);
     gpu::destroy(s);
 }
 
@@ -206,9 +223,7 @@ bool render_init(Device& d) {
     if (!r) return d.fail("render: out of memory");
     d.r3d = r;
     r->arena = lmem_alloc(d, kArenaBytes, kPage, true);
-    r->kernels = lmem_alloc(d, kKernelBytes, kPage, true);
-    if (!r->arena || !r->kernels || !ggtt_map(d, r->arena) || !ggtt_map(d, r->kernels) ||
-        !r->kheap.init(kPage, kKernelBytes - kPage - kPrefetchGuard))
+    if (!r->arena || !ggtt_map(d, r->arena))
         return d.fail("render: arena allocation failed");
     r->ok = true;
     return true;

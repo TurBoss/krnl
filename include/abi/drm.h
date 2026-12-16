@@ -309,6 +309,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeDispatch       = 0x0232, // [hdr, groups_x, groups_y, groups_z] runs the bound compute shader
     kPipeDispatchIndirect = 0x0233, // [hdr, buf_handle, offset]: three u32 group counts from the buffer
     kPipeBindCompute    = 0x0234, // [hdr, cs_id (kPipeNone)]: independent of kPipeBindShaders
+    kPipeSetStorageTexelBuffer = 0x0235, // [hdr, stage, slot, buf_handle (kPipeNone), fmt (PipeFmt), offset, texels]:
+                                  //  kPipeSetImage slot over a buffer range, texels <= PipeCaps::max_texel_buffer;
+                                  //  the last of the two binds of a slot holds
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -550,9 +553,13 @@ constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); 
 // Query types: kSamplesPassed counts the samples of draws that pass the depth/stencil tests and are not
 // discarded (GL 2.1 section 4.1.7); clears, blits and copies do not count. kTimeElapsed: nanoseconds from the
 // completion of the commands before kPipeQueryBegin to the completion of those before kPipeQueryEnd
-// (EXT_timer_query). One query per type is active at a time.
-enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed };
-constexpr uint32_t kPipeQueryTypes = 2;
+// (EXT_timer_query). kFence: no value, the result is available once the commands before kPipeQueryEnd completed.
+// kTimestamp: time of one clock of the device, in nanoseconds, at the completion of the commands before
+// kPipeQueryEnd, or when kPipeQueryEnd executes with kPipeQueryNow (ARB_timer_query).
+// One query per type is active at a time.
+enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed, kFence, kTimestamp };
+constexpr uint32_t kPipeQueryTypes = 4;
+constexpr uint32_t kPipeQueryNow    = 1u << 1; // kPipeQueryBegin of a kTimestamp
 constexpr uint32_t kPipeQueryResume = 1u << 0; // kPipeQueryBegin: add to the previous result instead of restarting
 constexpr uint32_t kPipeQueryWait   = 1u << 0; // DrmOp::kPipeQuery: block until the result is available
 

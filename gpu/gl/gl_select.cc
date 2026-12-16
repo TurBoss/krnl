@@ -324,7 +324,7 @@ void glint::fb_draw(GLenum mode, GLsizei count, GLint first, GLenum type, const 
         if (type == GL_UNSIGNED_BYTE) idx = indices[i];
         else if (type == GL_UNSIGNED_SHORT) { uint16_t v; __builtin_memcpy(&v, indices + 2 * i, 2); idx = v; }
         else if (type == GL_UNSIGNED_INT) { uint32_t v; __builtin_memcpy(&v, indices + 4 * i, 4); idx = static_cast<GLint>(v); }
-        array_element(idx);
+        array_element(type ? idx + ctx().base_vertex : idx);
     }
     glEnd();
 }

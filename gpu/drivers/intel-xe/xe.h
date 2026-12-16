@@ -32,6 +32,7 @@ struct Mem {
     uint64_t lmem = 0; // LMEM offset (device address of the local memory region)
     uint64_t size = 0;
     uint64_t gtt = 0;  // GGTT address, 0 if not mapped
+    bool pooled = false; // taken from gpu-srv's heap, mapped with the pool
     [[nodiscard]] explicit operator bool() const { return size != 0; }
 };
 
@@ -89,11 +90,18 @@ struct Device {
     template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const {
         for (uint32_t i = 0; i < kSpinPolls; ++i)
             if (cond()) return true;
-        for (uint32_t i = 0; i < kYieldPolls; ++i) {
+        // Sleeps last a whole scheduler tick, so waits of a frame or less only yield
+        const uint32_t budget = timeout_us < kYieldUs ? timeout_us : kYieldUs;
+        uint64_t t0 = 0;
+        for (uint32_t i = 1;; ++i) {
             sys.yield();
             if (cond()) return true;
+            if (i % kClockPolls) continue;
+            const uint64_t t = sys.now_us();
+            if (!t0) t0 = t;
+            if (t - t0 >= budget || (!t && i >= kYieldPolls)) break;
         }
-        for (uint32_t ms = (timeout_us + 999) / 1000; ms;) {
+        for (uint32_t ms = (timeout_us - budget + 999) / 1000; ms;) {
             const uint32_t n = ms < kSleepMs ? ms : kSleepMs;
             sys.sleep_ms(n);
             if (cond()) return true;
@@ -105,7 +113,7 @@ struct Device {
     void log(const char* a, uint64_t v = ~0ull, const char* b = nullptr, uint64_t w = ~0ull) const;
     bool fail(const char* why);
 
-    static constexpr uint32_t kSpinPolls = 64, kYieldPolls = 4096, kSleepMs = 10; // polls take about 1 us
+    static constexpr uint32_t kSpinPolls = 64, kClockPolls = 128, kYieldPolls = 4096, kYieldUs = 20000, kSleepMs = 10;
 };
 
 // uncore.cc

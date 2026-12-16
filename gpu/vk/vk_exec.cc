@@ -660,6 +660,46 @@ struct Exec {
         return true;
     }
 
+    // imageSize components of a view: 1D (w, layers), 2D / cube (w, h, layers or cubes), 3D (w, h, d)
+    struct ViewSize {
+        uint32_t v[4];
+        operator const uint32_t*() const { return v; }
+    };
+    static ViewSize view_size(const ImageView& v) {
+        const uint32_t l = v.range.baseMipLevel;
+        auto mip = [l](uint32_t x) { return x >> l ? x >> l : 1u; };
+        const VkExtent3D& e = v.image->extent;
+        const uint32_t n = v.range.layerCount;
+        switch (v.type) {
+        case VK_IMAGE_VIEW_TYPE_1D: case VK_IMAGE_VIEW_TYPE_1D_ARRAY: return {{mip(e.width), n, 0, 0}};
+        case VK_IMAGE_VIEW_TYPE_3D: return {{mip(e.width), mip(e.height), mip(e.depth), 0}};
+        case VK_IMAGE_VIEW_TYPE_CUBE: case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: return {{mip(e.width), mip(e.height), n / 6, 0}};
+        default: return {{mip(e.width), mip(e.height), n, 0}};
+        }
+    }
+
+    static void put_sizes(Vec<uint32_t>& sizes, uint32_t off, const uint32_t* v) {
+        if (off == gpu::shader::kNoBinding) return;
+        const size_t i = off / 4u;
+        if (sizes.size() < i + 4) sizes.resize(i + 4);
+        for (uint32_t k = 0; k < 4 && i + k < sizes.size(); ++k) sizes[i + k] = v[k];
+    }
+
+    // Storage texel buffer descriptor: handle, format, byte offset and texel count; false when unbound
+    bool texel_range(const Descriptor* ds, uint32_t& h, uint32_t& fmt, uint32_t& off, uint32_t& n, Memory*& mem) {
+        const BufferView* bv = ds ? ds->texel : nullptr;
+        const Buffer* b = bv ? bv->buffer : nullptr;
+        if (!b || !b->mem || !mem_gem(d, *b->mem)) return false;
+        const FormatInfo& fi = format_info(bv->format);
+        const uint64_t o = b->offset + bv->offset;
+        if (fi.pipe == abi::PipeFmt::kNone || fi.block != 1 || !fi.bytes || o > 0xffffffffu || bv->range > 0xffffffffu) return false;
+        const uint32_t cnt = static_cast<uint32_t>(bv->range) / fi.bytes;
+        if (!cnt) return false;
+        h = b->mem->gem, fmt = static_cast<uint32_t>(fi.pipe), off = static_cast<uint32_t>(o), n = static_cast<uint32_t>(cnt);
+        mem = b->mem;
+        return true;
+    }
+
     void bind_stage(uint32_t stage, const StageProgram& prog, bool dirty) {
         const gpu::shader::SpirvReflection& r = prog.refl;
         if (!prog.id) return;
@@ -683,6 +723,16 @@ struct Exec {
         }
         for (const gpu::shader::ImageBinding& im : r.images) {
             const Descriptor* ds = find_desc(im.set, im.binding, im.index, nullptr, nullptr);
+            if (im.buffer) {
+                uint32_t h, fmt, off, n;
+                Memory* mem;
+                if (!texel_range(ds, h, fmt, off, n, mem)) h = abi::kPipeNone, fmt = off = n = 0;
+                const uint32_t w[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetStorageTexelBuffer, 7), stage, im.unit, h, fmt, off, n};
+                emit(w);
+                const uint32_t sz[4] = {n, 0, 0, 0};
+                put_sizes(sizes, im.size_offset, sz);
+                continue;
+            }
             const ImageView* v = ds ? ds->view : nullptr;
             uint32_t h = abi::kPipeNone, fmt = abi::kPipeNone, level = 0, first = 0, layers = 0;
             if (!im.buffer && v && v->image->gem && !v->image->swapchain) {
@@ -693,6 +743,7 @@ struct Exec {
             }
             const uint32_t w[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetImage, 8), stage, im.unit, h, fmt, level, first, layers};
             emit(w);
+            if (v) put_sizes(sizes, im.size_offset, view_size(*v));
         }
         for (const gpu::shader::UboBinding& u : r.ubos) {
             const DescriptorSetLayoutBinding* lb = nullptr;
@@ -843,6 +894,12 @@ struct Exec {
             uint32_t h, off, size;
             Memory* mem = nullptr;
             if (u.writes && sbuf_range(u, h, off, size, mem)) mem_written(d, *mem, off, size);
+        }
+        for (const gpu::shader::ImageBinding& im : cpipe->cs.refl.images) {
+            uint32_t h, fmt, off, n;
+            Memory* mem = nullptr;
+            const Descriptor* ds = im.buffer && im.writes ? find_desc(im.set, im.binding, im.index, nullptr, nullptr) : nullptr;
+            if (ds && texel_range(ds, h, fmt, off, n, mem)) mem_written(d, *mem, off, n * format_info(ds->texel->format).bytes);
         }
         bind_sets = nullptr;
     }

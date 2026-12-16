@@ -113,7 +113,7 @@ SndDev* probe_usb_audio_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uin
 
     UsbAudioDev& d = g_usb_audio;
     d = UsbAudioDev{};
-    d.bus                = bus;
+    d.bus                = static_cast<usb::UsbBus&&>(bus);
     d.base.name          = "usb-audio";
     d.base.hw_present    = true;
     d.base.sample_rate   = ep.sample_rate;

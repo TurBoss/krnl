@@ -19,9 +19,12 @@ struct Ext {
 };
 
 constexpr Ext kExts[] = {
+    // First the ones old games look for: they copy only the start of the string
+    {"GL_ARB_multitexture", kNone, true},
+    {"GL_ARB_texture_compression", kGlsl, true},
+    {"GL_EXT_texture_compression_s3tc", kGlsl},
     {"GL_ARB_copy_buffer", kNone},
     {"GL_ARB_map_buffer_range", kNone},
-    {"GL_ARB_multitexture", kNone, true},
     {"GL_ARB_pixel_buffer_object", kNone},
     {"GL_ARB_texture_env_combine", kNone, true},
     {"GL_ARB_texture_env_crossbar", kNone, true},
@@ -48,6 +51,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_depth_texture", kShadow, true},
     {"GL_ARB_draw_buffers", kGlsl},
     {"GL_ARB_draw_buffers_blend", kIndepBlend},
+    {"GL_ARB_draw_elements_base_vertex", kNone},
     {"GL_ARB_draw_instanced", kInstancing},
     {"GL_ARB_explicit_attrib_location", kGlsl},
     {"GL_ARB_fragment_coord_conventions", kGlsl},
@@ -70,9 +74,9 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_texture_lod", kTexLod},
     {"GL_ARB_seamless_cube_map", kCubeFaces},
     {"GL_ARB_shadow", kShadow, true},
+    {"GL_ARB_sync", kNone},
     {"GL_ARB_texture_buffer_object", kTexBuffer},
     {"GL_ARB_texture_buffer_range", kTexBuffer},
-    {"GL_ARB_texture_compression", kGlsl, true},
     {"GL_ARB_texture_cube_map", kCube, true},
     {"GL_ARB_texture_float", kColorFloat},
     {"GL_ARB_texture_non_power_of_two", kNpot},
@@ -100,7 +104,6 @@ constexpr Ext kExts[] = {
     {"GL_EXT_stencil_wrap", kGlsl, true},
     {"GL_EXT_texture3D", kTex3d, true},
     {"GL_EXT_texture_compression_rgtc", kRgtc},
-    {"GL_EXT_texture_compression_s3tc", kGlsl},
     {"GL_EXT_texture_array", kTexArray},
     {"GL_EXT_texture_cube_map", kCube, true},
     {"GL_EXT_texture_integer", kInteger},
@@ -112,6 +115,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_texture_snorm", kNormWide},
     {"GL_EXT_texture_swizzle", kGlsl},
     {"GL_EXT_timer_query", kTimer},
+    {"GL_ARB_timer_query", kTimer},
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_primitive_restart", kGlsl, true},

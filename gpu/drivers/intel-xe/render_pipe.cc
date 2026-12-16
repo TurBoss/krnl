@@ -52,7 +52,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
     c.max_texel_buffer = kMaxTexelBuffer;
-    c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // beyond the register file the shader runs in software
+    c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
     c.samples_bits = c.timer_bits = 64, c.sample_counts = 1 | 2 | 4 | 8 | 16;
@@ -577,6 +577,8 @@ void wait_idle_hook(FbDev* self) {
     (void)gpu_idle(d);
 }
 
+bool vram_reclaim_hook(FbDev* self) { return vram_reclaim(dev(self)); }
+
 void vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
 
 } // namespace
@@ -602,6 +604,7 @@ void render_hook(Device& d) {
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
     b.hw_vram_free = vram_free_hook;
+    b.hw_vram_reclaim = vram_reclaim_hook, b.pipe_tex_vram = true;
 }
 
 } // namespace fb::xe

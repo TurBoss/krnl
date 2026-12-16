@@ -10,6 +10,11 @@ extern "C" double __floatdidf(int64_t value) {
            static_cast<double>(static_cast<uint32_t>(value));
 }
 
+extern "C" double __floatundidf(uint64_t value) {
+    return static_cast<double>(static_cast<uint32_t>(value >> 32)) * 0x1p32 +
+           static_cast<double>(static_cast<uint32_t>(value));
+}
+
 extern "C" float __floatundisf(uint64_t value) {
     // Above 2^53, preserve a sticky bit for the final rounding to float.
     // Otherwise rounding to double first could manufacture an exact tie.

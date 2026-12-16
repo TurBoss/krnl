@@ -82,6 +82,7 @@ COMMON_INCS=(
 )
 
 CFLAGS=(
+    -D__thread= # the tests run one thread and user space has no thread-local storage
     --target="$TRIPLE" $ARCH_FLAGS
     -ffreestanding -fno-pic -fno-pie -nostdinc
     -std=gnu99 -O2 -ffunction-sections -fdata-sections
@@ -309,7 +310,8 @@ else
                    ext_packed_depth_stencil ext_packed_float ext_texture_swizzle arb_sampler_objects arb_texture_storage \
                    ext_framebuffer_multisample arb_texture_multisample arb_texture_storage_multisample \
                    arb_seamless_cube_map arb_explicit_attrib_location ext_texture_array ext_texture_integer ext_transform_feedback nv_conditional_render \
-                   arb_uniform_buffer_object arb_texture_buffer_object arb_texture_buffer_range nv_primitive_restart ext_timer_query; do
+                   arb_uniform_buffer_object arb_texture_buffer_object arb_texture_buffer_range nv_primitive_restart ext_timer_query \
+                   arb_sync arb_draw_elements_base_vertex arb_timer_query; do
             SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
         done
     fi

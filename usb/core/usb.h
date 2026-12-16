@@ -12,6 +12,7 @@
 #include "abi/ring.h"
 #include "common/ring_client.h"
 #include "common/pci_client.h"
+#include "common/vec.h"
 #include "usr/usr.h"
 
 namespace usb {
@@ -53,6 +54,8 @@ constexpr uint8_t kDescConfig         = 0x02u;
 constexpr uint8_t kDescString         = 0x03u;
 constexpr uint8_t kDescInterface      = 0x04u;
 constexpr uint8_t kDescEndpoint       = 0x05u;
+constexpr uint8_t kDescHid            = 0x21u;
+constexpr uint8_t kDescHidReport      = 0x22u;
 constexpr uint8_t kDescCsInterface    = 0x24u;
 constexpr uint8_t kDescHub            = 0x29u;
 constexpr uint8_t kDescHubSuper       = 0x2Au;
@@ -66,13 +69,18 @@ constexpr uint8_t kProtoKeyboard      = 0x01u;
 constexpr uint8_t kProtoMouse         = 0x02u;
 constexpr uint8_t kClassHub           = 0x09u;
 
-// Communications Device Class 1.2, Ethernet Control Model subclass
+// Communications Device Class 1.2 and the network functions built on it
 constexpr uint8_t kClassComm          = 0x02u;
+constexpr uint8_t kSubClassAcm        = 0x02u;
 constexpr uint8_t kSubClassEcm        = 0x06u;
+constexpr uint8_t kSubClassNcm        = 0x0Du;
+constexpr uint8_t kClassWireless      = 0xE0u;
+constexpr uint8_t kClassMisc          = 0xEFu;
 constexpr uint8_t kClassCdcData       = 0x0Au;
 constexpr uint8_t kCdcHeader          = 0x00u;
 constexpr uint8_t kCdcUnion           = 0x06u;
 constexpr uint8_t kCdcEthernet        = 0x0Fu;
+constexpr uint8_t kCdcNcm             = 0x1Au;
 
 struct UsbAudioEndpoint {
     bool     present = false;
@@ -87,16 +95,18 @@ struct UsbAudioEndpoint {
     uint8_t  bits = 16u;
 };
 
+// HID interface with its Interrupt-IN endpoint
 struct UsbHidEndpoint {
-    bool     present = false;
     uint8_t  dev_addr = 0;
     UsbSpeed speed = UsbSpeed::kFull;
+    uint16_t ep0_max_pkt = 8;
     uint8_t  iface_num = 0;
     uint8_t  ep_num = 0;
     uint16_t max_pkt = 8;
     uint8_t  interval = 10;
     uint8_t  toggle = 0;
-    uint8_t  protocol = 0; // 1 = kbd, 2 = mouse
+    uint8_t  boot = 0;        // boot protocol: kProtoKeyboard, kProtoMouse or 0
+    uint16_t report_desc = 0; // length of the report descriptor
 };
 
 struct UsbDevice {
@@ -123,14 +133,20 @@ struct UsbMscEndpoint {
     uint8_t  toggle_out = 0;
 };
 
-// CDC Ethernet Control Model function: communications interface plus the data interface setting with the bulk pipes
-struct UsbEcmFunction {
+// Network function models, the preferred one first.
+enum class UsbNetKind : uint8_t { kNcm, kEcm, kRndis, kCount };
+constexpr uint8_t net_kind_bit(UsbNetKind k) { return static_cast<uint8_t>(1u << static_cast<uint8_t>(k)); }
+
+// Network function: communications interface plus the data interface setting with the bulk pipes
+struct UsbNetFunction {
     bool     present = false;
+    UsbNetKind kind = UsbNetKind::kEcm;
     uint8_t  dev_addr = 0;
     UsbSpeed speed = UsbSpeed::kHigh;
     uint16_t ep0_max_pkt = 64;
     uint8_t  ctrl_iface = 0, data_iface = 0, data_alt = 0;
-    uint8_t  mac_string = 0;     // iMACAddress
+    uint8_t  ncm_caps = 0;       // bmNetworkCapabilities
+    uint8_t  mac_string = 0;     // iMACAddress, ECM and NCM only
     uint16_t max_segment = 1514; // wMaxSegmentSize
     uint8_t  ep_in = 0, ep_out = 0, ep_notify = 0;
     uint16_t max_pkt_in = 0, max_pkt_out = 0, max_pkt_notify = 0;
@@ -219,11 +235,10 @@ struct UsbBus {
     UsbHcd*          hcd = nullptr;
     UsbDevice*       devs = nullptr; // dev_count entries, owned by the controller
     uint8_t          dev_count = 0;
-    UsbHidEndpoint   kbd{};
-    UsbHidEndpoint   mouse{};
+    usr::Vec<UsbHidEndpoint> hid{};
     UsbAudioEndpoint audio{};
     UsbMscEndpoint   msc{};
-    UsbEcmFunction   ecm{};
+    UsbNetFunction   net{};
 };
 
 // Root ports with a device attached, one bit each (ports above 63 share bits).
@@ -261,7 +276,9 @@ inline SetupPacket make_setup(uint8_t bm, uint8_t req, uint16_t val, uint16_t id
 uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = ~0ull);
 void      usb_dma_free(uintptr_t va);
 
-// Opens a pipe whose endpoint fields, slots (power of two), bufs and buf_size are set by the caller.
+// Opens a pipe whose endpoint fields, slots (power of two), bufs and buf_size are set by the caller. Buffers above 4 KiB
+// are a power of two up to kMaxPipeBuf and lie at a multiple of their size.
+constexpr uint32_t kMaxPipeBuf = 16384;
 bool usb_pipe_open(UsbHcd* hcd, UsbPipe* p);
 bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len);
 // Oldest completed transfer, or false if it is still running.
@@ -289,9 +306,9 @@ void    close_controller(UsbHcd* hcd);
 bool    claim_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid, char row[8]);
 void    unclaim_controller(abi::IoRing& ring, const char row[8]);
 
-// Shared USB core enumeration (assigns addresses, configures devices, binds HID boot kbd/mouse). A device with an
-// interface of class/subclass `want_cls`/`want_sub` is set to the configuration that has it, others to their first one.
-bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus, uint8_t want_cls = 0, uint8_t want_sub = 0);
+// Shared USB core enumeration (assigns addresses, configures devices, finds their functions). A device with a network
+// function of the kinds `net_kinds` (net_kind_bit) is set to the configuration with the best one, others to their first.
+bool enumerate_bus(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus, uint8_t net_kinds = 0);
 
 // Host Controller Drivers (usb/hcd/)
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

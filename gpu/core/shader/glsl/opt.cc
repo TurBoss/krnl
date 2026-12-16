@@ -273,43 +273,6 @@ struct Opt {
         m.code.resize(w);
     }
 
-    void compact_temps() {
-        const uint32_t nt = m.temps;
-        Vec<uint8_t> used;
-        used.resize(nt);
-        auto mark = [&](File f, uint32_t idx, uint32_t rel) {
-            if (f == File::kTemp && idx < nt) used[idx] = 1;
-            if (rel != kNoRel && rel < nt) used[rel] = 1;
-        };
-        for (const Inst& in : m.code) {
-            for (const Src& s : in.src) mark(s.file, s.index, s.rel);
-            mark(in.dst.file, in.dst.index, in.dst.rel);
-        }
-        Vec<TempArray> keep;
-        for (const TempArray& a : m.arrays) {
-            bool any = false;
-            for (uint32_t k = 0; k < a.len; ++k) any |= used[a.first + k] != 0;
-            if (!any) continue;
-            for (uint32_t k = 0; k < a.len; ++k) used[a.first + k] = 1;
-            keep.push(a);
-        }
-        Vec<uint32_t> map;
-        map.resize(nt);
-        uint32_t n = 0;
-        for (uint32_t i = 0; i < nt; ++i) map[i] = used[i] ? n++ : kNone;
-        auto remap = [&](File f, uint32_t& idx, uint32_t& rel) {
-            if (f == File::kTemp) idx = map[idx];
-            if (rel != kNoRel) rel = map[rel];
-        };
-        for (Inst& in : m.code) {
-            for (Src& s : in.src) remap(s.file, s.index, s.rel);
-            remap(in.dst.file, in.dst.index, in.dst.rel);
-        }
-        m.arrays.clear();
-        for (const TempArray& a : keep) m.arrays.push({map[a.first], a.len});
-        m.temps = n;
-    }
-
     // Drops immediates no longer referenced after folding
     void compact_imms() {
         const uint32_t ni = static_cast<uint32_t>(m.imm.size() / 4);
@@ -347,7 +310,7 @@ void optimize(Module& m) {
         o.compact_code();
         if (!changed) break;
     }
-    o.compact_temps();
+    (void)compact_temps(m); // on failure the module keeps its numbering
     o.compact_imms();
 }
 
