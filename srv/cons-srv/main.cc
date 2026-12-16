@@ -194,6 +194,18 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
     return false;
 }
 
+// False for an I/O port without a UART, as on machines without a serial port.
+bool hw_present(const abi::ConsoleDevInfo& dev) {
+#if defined(__i386__) || defined(__x86_64__)
+    if (dev.kind == abi::kConsoleCom1Io) {
+        uint8_t lsr = 0xFFu;
+        if (dev.io_port) asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(dev.io_port + 5)));
+        return lsr != 0xFFu;
+    }
+#endif
+    return dev.mmio_va != 0;
+}
+
 // FIFO trigger at 8 of 16 bytes leaves 8 byte times (0.7 ms at 115200) to service the IRQ.
 void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
     if (dev.kind == abi::kConsole16550Mmio) {
@@ -264,6 +276,34 @@ bool hw_probe_com_io(uint16_t port) {
 #endif
 }
 
+// Interactive reads waiting for input, answered in order.
+class ParkedReads {
+public:
+    bool empty() const { return reads_.empty(); }
+    bool add(const abi::IpcMsg& m) { return reads_.push({m.req_id, m.shm_id, m.shm_offset, m.len}); }
+
+    // Runs between requests only: it maps the client's page in place of the last one. take(dst, len) returns the
+    // status. A client that ended while it waited takes no input.
+    template <typename Take> void answer_first(abi::IoRing& ring, Take take) {
+        const Read r = reads_[0];
+        for (size_t i = 1; i < reads_.size(); ++i) reads_[i - 1] = reads_[i];
+        reads_.pop();
+        char* page = usr::map_client_shm(ring, r.shm_id, r.shm_offset, r.len);
+        abi::Sqe reply = usr::make_sqe(abi::OpCode::kIpcReply, r.req_id, 0, 0, 0, 116);
+        reply.aux[0] = abi::kReplyQuery;
+        if (usr::ring_call(ring, reply) != 1) return;
+        reply.aux[0] = 0;
+        reply.op_flags = static_cast<uint32_t>(page ? take(page + r.shm_offset, r.len) : static_cast<int32_t>(abi::kErrInval));
+        usr::ring_call(ring, reply);
+    }
+
+private:
+    struct Read {
+        uint32_t req_id, shm_id, shm_offset, len;
+    };
+    gpu::Vec<Read> reads_;
+};
+
 // Pseudo-terminals at /dev/pts/N/{master,slave,ctl}; "ptmx" allocates one and returns its ctl.
 class PtyTable {
 public:
@@ -284,15 +324,34 @@ public:
         return (in ? uint32_t{abi::kPollIn} : 0u) | (out ? uint32_t{abi::kPollOut} : 0u);
     }
 
-    uint32_t handle(const abi::IpcMsg& msg, char* client_page) {
-        const uint32_t status = answer(msg, client_page);
+    // Answers the request, and before it the parked reads that it gave input. report() tells what is ready then.
+    template <typename Report> void serve(const abi::IpcMsg& msg, char* client_page, Report report) {
+        bool parked = false;
+        const uint32_t status = handle(msg, client_page, parked), idx = (msg.fid - 1u) / 3u;
+        if (msg.fid != 0 && idx < ptys_.size()) {
+            Pty& p = *ptys_[idx];
+            while (!p.readers.empty() && p.readable())
+                p.readers.answer_first(*ring_, [&](char* dst, uint32_t len) {
+                    const int32_t n = read_to(p, kSlave, dst, len);
+                    report();
+                    return n;
+                });
+        }
+        report();
+        if (!parked) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, status, 103));
+    }
+
+private:
+    struct Pty;
+
+    uint32_t handle(const abi::IpcMsg& msg, char* client_page, bool& parked) {
+        const uint32_t status = answer(msg, client_page, parked);
         if (!usr::msg_nonblock(msg) || msg.len == 0) return status;
         const bool nothing = status == 0 && msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && (msg.fid - 1u) % 3u == kMaster;
         return nothing || status == static_cast<uint32_t>(abi::kErrAgain) ? static_cast<uint32_t>(abi::kErrWouldBlock) : status;
     }
 
-private:
-    uint32_t answer(const abi::IpcMsg& msg, char* client_page) {
+    uint32_t answer(const abi::IpcMsg& msg, char* client_page, bool& parked) {
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) return open(msg);
         if (msg.fid == 0) return static_cast<uint32_t>(abi::kErrBadFd);
         const uint32_t idx = (msg.fid - 1u) / 3u, role = (msg.fid - 1u) % 3u;
@@ -315,12 +374,20 @@ private:
         }
         if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead)) return static_cast<uint32_t>(abi::kErrNotImpl);
         if (msg.shm_id == 0 || !client_page) return static_cast<uint32_t>(abi::kErrInval);
-        char* dst = client_page + msg.shm_offset;
-        int32_t got = (role == kMaster) ? master_read(p, dst, msg.len)
-                    : (role == kSlave)  ? slave_read(p, dst, msg.len)
-                                        : ctl_read(idx, dst, msg.len);
-        if (got >= 0 && static_cast<uint32_t>(got) < msg.len) dst[got] = '\0';
-        return static_cast<uint32_t>(got);
+        if (role == kSlave && msg.file_offset == 1 && !usr::msg_nonblock(msg) &&
+            (!p.readable() || !p.readers.empty()) && p.readers.add(msg)) {
+            parked = true;
+            return 0;
+        }
+        return static_cast<uint32_t>(read_to(p, role, client_page + msg.shm_offset, msg.len, msg.file_offset));
+    }
+
+    int32_t read_to(Pty& p, uint32_t role, char* dst, uint32_t len, uint64_t offset = 0) {
+        const int32_t got = (role == kMaster) ? master_read(p, dst, len)
+                          : (role == kSlave)  ? slave_read(p, dst, len)
+                                              : ctl_read(p, dst, len, offset);
+        if (got >= 0 && static_cast<uint32_t>(got) < len) dst[got] = '\0';
+        return got;
     }
 
     static constexpr uint32_t kReserved = 2; // pts 0 and 1 are fixed for term and the self-tests
@@ -329,6 +396,8 @@ private:
 
     struct Pty {
         ByteQueue m2s{kInputLimit}, s2m{kOutputLimit};
+        ParkedReads readers; // of the slave
+        uint32_t idx = 0;
         uint32_t fg_pid = 0, owner = 0, eof_bytes = 0;
         uint8_t open_roles = 0;
         bool raw = false, echo = false, hup = false, eof = false, used = false, fixed = false;
@@ -345,6 +414,7 @@ private:
             for (uint32_t i = 0; i < m2s.size(); ++i) if (m2s.at(i) == '\n') return true;
             return false;
         }
+        bool readable() const { return hup || (raw ? !m2s.empty() : (eof && eof_bytes == 0) || line_ready()); }
         void echo_str(const char* s) { if (echo) (void)s2m.push(s, usr::cstr_len(s)); }
     };
 
@@ -357,6 +427,7 @@ private:
             return nullptr;
         }
         p->used = p->fixed = fixed;
+        p->idx = static_cast<uint32_t>(ptys_.size() - 1u);
         return p;
     }
 
@@ -413,6 +484,7 @@ private:
         if (p.fixed) return;
         if (role == kMaster) hangup(p);
         if (p.open_roles == 0) {
+            while (!p.readers.empty()) p.readers.answer_first(*ring_, [](char*, uint32_t) { return static_cast<int32_t>(abi::kErrReset); });
             p.reset();
             p.used = false;
             p.owner = 0;
@@ -471,12 +543,12 @@ private:
 
     static int32_t slave_read(Pty& p, char* dst, uint32_t len) {
         if (p.hup) return abi::kErrReset;
-        if (p.raw) return p.m2s.empty() ? abi::kErrAgain : static_cast<int32_t>(p.m2s.pop(dst, len));
+        if (!p.readable()) return abi::kErrAgain;
+        if (p.raw) return static_cast<int32_t>(p.m2s.pop(dst, len));
         if (p.eof && p.eof_bytes == 0) {
             p.eof = false;
             return 0;
         }
-        if (!p.line_ready()) return abi::kErrAgain;
         uint32_t n = 0;
         while (n < len && n < p.m2s.size() && p.m2s.at(n) != '\n') ++n;
         if (n < len && n < p.m2s.size()) ++n; // include the newline
@@ -485,18 +557,18 @@ private:
         return static_cast<int32_t>(n);
     }
 
-    int32_t ctl_read(uint32_t idx, char* dst, uint32_t len) const {
-        const Pty& p = *ptys_[idx];
+    static int32_t ctl_read(const Pty& p, char* dst, uint32_t len, uint64_t offset) {
         char st[96];
         size_t n = usr::append_str(st, 0, "pty=");
-        n = usr::append_uint(st, n, idx);
+        n = usr::append_uint(st, n, p.idx);
         n = usr::append_str(st, n, " fg=");
         n = usr::append_uint(st, n, p.fg_pid);
         n = usr::append_str(st, n, p.raw ? " raw=1" : " raw=0");
         n = usr::append_str(st, n, p.echo ? " echo=1" : " echo=0");
         n = usr::append_str(st, n, p.hup ? " hup=1\n" : " hup=0\n");
-        if (n > len) n = len;
-        for (size_t i = 0; i < n; ++i) dst[i] = st[i];
+        const size_t at = offset < n ? static_cast<size_t>(offset) : n;
+        n = n - at < len ? n - at : len;
+        for (size_t i = 0; i < n; ++i) dst[i] = st[at + i];
         return static_cast<int32_t>(n);
     }
 
@@ -575,7 +647,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                               sizeof(kCtlPath) - 1, 0, 107));
     const int32_t ep_pts = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kPtsPath),
-                                                              sizeof(kPtsPath) - 1, abi::kServePrefix | abi::kServeTerminal | abi::kServePoll, 108));
+                                                              sizeof(kPtsPath) - 1,
+                                                              abi::kServePrefix | abi::kServeTerminal | abi::kServeStreaming | abi::kServePoll, 108));
     const int32_t ep_lp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                              reinterpret_cast<uintptr_t>(kLpPath),
                                                              sizeof(kLpPath) - 1, 0, 111));
@@ -594,9 +667,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr uint32_t kRxLimit = 4096;    // one client SHM page: the longest line a read can return
     constexpr uint32_t kStageLimit = 4096; // received during transmit, before the line discipline ran
     constexpr size_t kMaxUarts = 4;
-    struct ParkedRead {
-        uint32_t req_id, shm_id, shm_offset, len;
-    };
     struct UartPort {
         abi::ConsoleDevInfo dev{};
         bool     present = false;
@@ -612,7 +682,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         int32_t  ep_ctl = -1;
         ByteQueue rx{kRxLimit};
         ByteQueue stage{kStageLimit};
-        gpu::Vec<ParkedRead> parked; // interactive reads waiting for input
+        ParkedReads parked;
         bool     flush_parked = false;   // Ctrl-C: answer parked reads empty
     };
     UartPort uarts[kMaxUarts]{};
@@ -734,13 +804,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // Bytes staged during transmit were received before those still in the FIFO.
     auto drain_uart_rx = [&](UartPort& u) {
-        if (!u.present) return;
+        uint32_t n = 0;
+        if (!u.present) return n;
         char ch = 0;
-        for (uint32_t n = 0; n < kRxLimit; ++n) {
+        for (; n < kRxLimit; ++n) {
             if (!u.stage.empty()) (void)u.stage.pop(&ch, 1);
             else if (!hw_getc_nonblock(u.dev, &ch)) break;
             rx_input(u, ch);
         }
+        return n;
     };
 
     auto rx_has_line = [&](const UartPort& u) -> bool {
@@ -766,22 +838,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         return got;
     };
 
-    // Runs between requests only: it maps each parked client's page in turn.
     auto reply_parked = [&](UartPort& u) {
         const bool flush = u.flush_parked;
         u.flush_parked = false;
-        while (!u.parked.empty() && (flush || rx_has_line(u))) {
-            const ParkedRead pr = u.parked[0];
-            for (size_t i = 1; i < u.parked.size(); ++i) u.parked[i - 1] = u.parked[i];
-            u.parked.pop();
-            char* page = usr::map_client_shm(ring, pr.shm_id, pr.shm_offset, pr.len);
-            int32_t status = abi::kErrInval;
-            if (page) status = static_cast<int32_t>(rx_take(u, page + pr.shm_offset, flush ? 0u : pr.len));
-            if (page && flush && pr.len) page[pr.shm_offset] = '\0';
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, pr.req_id, 0, 0,
-                                               static_cast<uint32_t>(status), 116));
-        }
+        while (!u.parked.empty() && (flush || rx_has_line(u)))
+            u.parked.answer_first(ring, [&](char* dst, uint32_t len) {
+                if (flush && len) dst[0] = '\0';
+                return flush ? 0 : static_cast<int32_t>(rx_take(u, dst, len));
+            });
     };
+
+    // How long a parked read waits before the UART is looked at without an interrupt. Input found that way shows that
+    // there is none, input beside a few interrupts that there is.
+    constexpr uint32_t kRxPollMs = 10, kRxCheckMs = 1000, kRxProof = 3;
+    uint32_t rx_irqs = 0;
+    uint32_t rx_wait_ms = !hw_present(uarts[0].dev) ? 0 : irq_ok == 0 ? kRxCheckMs : kRxPollMs;
 
     auto uart_of = [&](uint32_t endpoint) -> UartPort& {
         for (size_t i = 1; i < kMaxUarts; ++i)
@@ -800,6 +871,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     abi::IpcMsg msg;
+    int32_t r = 1;
     for (;;) {
         drain_klog();
         // Poll UART RX on all present ports even while no task is reading so Ctrl-C
@@ -807,13 +879,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         bool parked = false;
         for (size_t i = 0; i < kMaxUarts; ++i) {
             if (!uarts[i].present) continue;
-            drain_uart_rx(uarts[i]);
+            if (drain_uart_rx(uarts[i]) && i == 0 && rx_wait_ms == kRxCheckMs && r <= 0) {
+                if (r != 0) rx_wait_ms = kRxPollMs;
+                else if (++rx_irqs == kRxProof) rx_wait_ms = 0;
+            }
             reply_parked(uarts[i]);
             parked = parked || !uarts[i].parked.empty() || input_polled(uarts[i]);
         }
         polled.update(ring, events_of);
-        // The console IRQ ends the wait so the 16-byte receive FIFO is drained in time. With
-        // reads or polls waiting, a timeout keeps input working where that IRQ is missing or silent.
+        // The console IRQ ends the wait so the 16-byte receive FIFO is drained in time.
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
                                       reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 102);
         if (irq_ok == 0) {
@@ -821,11 +895,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             recv.aux[0] = uarts[0].dev.irq;
         }
         if (kcons_fd >= 0) recv.op_flags |= abi::kIpcRecvWakeKlog;
-        if (parked) {
+        if (parked && rx_wait_ms) {
             recv.op_flags |= abi::kIpcRecvTimeout;
-            recv.aux[1] = irq_ok == 0 ? 100u : 10u;
+            recv.aux[1] = rx_wait_ms;
         }
-        const int32_t r = usr::ring_call(ring, recv);
+        r = usr::ipc_recv(ring, recv);
         // Kernel lines logged before this request was sent print before its text.
         drain_klog();
         if (r > 0) {
@@ -847,10 +921,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                          : static_cast<uint32_t>(abi::kErrNotImpl);
             };
             if (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_pts) {
-                reply_status = ptys.handle(msg, client_page);
-                polled.update(ring, events_of);
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                                   0, 0, reply_status, 103));
+                ptys.serve(msg, client_page, [&] { polled.update(ring, events_of); });
                 continue;
             } else {
                 // Match /dev/consctl or /dev/ttyS<0..3>ctl
@@ -1062,7 +1133,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     // Interactive reads wait for input in order, without holding up other clients.
                     const bool waits = !rx_has_line(u) || !u.parked.empty();
                     if (console && msg.file_offset == 1 && waits && !nonblock &&
-                        u.parked.push({msg.req_id, msg.shm_id, msg.shm_offset, msg.len})) {
+                        u.parked.add(msg)) {
                         continue;
                     }
                     reply_status = waits && nonblock ? static_cast<uint32_t>(abi::kErrWouldBlock)
@@ -1084,7 +1155,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                0, 0, reply_status, 104));
-        } else if (r < 0) {
+        } else if (r < 0 && r != abi::kErrAgain) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 115));
         }
     }

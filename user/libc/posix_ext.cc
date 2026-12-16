@@ -44,11 +44,6 @@ void __krnl_assert_fail(const char* expr, const char* file, int line) {
     abort();
 }
 
-void abort(void) {
-    _exit(134);
-}
-
-
 // ctype
 int isspace(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
 int isdigit(int c) { return c >= '0' && c <= '9'; }
@@ -538,7 +533,6 @@ struct hostent* gethostbyaddr(const void* /*addr*/, socklen_t /*len*/, int /*typ
 
 // Signals & termios
 sighandler_t signal(int /*signum*/, sighandler_t /*handler*/) { return SIG_DFL; }
-int raise(int /*sig*/) { return 0; }
 int tcgetattr(int /*fd*/, struct termios* t) { if (t) memset(t, 0, sizeof(*t)); return 0; }
 int tcsetattr(int /*fd*/, int /*opt*/, const struct termios* /*t*/) { return 0; }
 

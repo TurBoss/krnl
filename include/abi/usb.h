@@ -69,7 +69,7 @@ static_assert(sizeof(UsbRequest) <= kUsbReqData);
 // One page per client. `event` changes with every completion and every change of the device list.
 struct UsbEvents {
     uint32_t event;
-    uint32_t waiting; // set by a client that waits for `event` (futex, kIpcRecvWakeFutex)
+    uint32_t waiting; // the `event` at which the client waits (futex, kIpcRecvWakeFutex); the service only reads it
     uint32_t idle;    // set by the service while it only notices new transfers when told
     uint32_t devices; // changes with the device list
 };

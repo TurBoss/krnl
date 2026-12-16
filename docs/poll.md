@@ -10,6 +10,9 @@
   ring until it is done, and `usr::ring_call` enters the kernel again for it.
 - `kPollHup` and `kPollNval` are reported whether asked for or not. A descriptor that another thread closes
   during the wait gets `kPollNval`.
+- `/proc/<pid>/status` gets `kPollHup` when the process has ended, by itself or by a signal or fault, and `kWait` can
+  collect it. It stays so afterwards: the open file belongs to this process even if the id is used again. With
+  the id of a thread other than the first, it is the end of that thread.
 - A pipe has `kPollOut` when `PIPE_BUF` (4096) bytes fit. A write of up to that size is not split.
 - **`kFileStatus`** reads the open mode and sets `kStatusNonBlock`. The flag belongs to the open file, so copies
   made by `kDup2`, fork and spawn share it. Reads and writes that would wait then give `kErrWouldBlock`.
@@ -30,8 +33,7 @@ The kernel knows the state of pipes. For the files of a service it has to be tol
 Messages to such a service can carry `kIpcFlagNonBlock` in the upper half of `reserved`, so `usr::msg_endpoint()`
 has to be used for the endpoint. Such a request is answered at once, with `kErrWouldBlock` if it would have to wait.
 
-The terminals (`/dev/cons`, `/dev/tty*`, `/dev/pts`) and `/net` do this. Keyboards and mice are read from the
-hardware only on request, so their files are always ready.
+The terminals (`/dev/cons`, `/dev/tty*`, `/dev/pts`), `/net` and the input events (`/dev/kbd`, `/dev/mouse`) do this.
 
 ## Limits
 

@@ -303,6 +303,43 @@ bool two_threads() {
     return c.result == 1 && c.revents == POLLNVAL;
 }
 
+// The status file of a process hangs up when the process ends, and not with one of its threads.
+bool process_end() {
+    enum End { kReturn, kOtherThread, kFault, kKill, kWaiting, kEnds };
+    for (int end = 0; end < kEnds; ++end) {
+        Pipe go;
+        const pid_t pid = child([&] {
+            pthread_t t;
+            const auto work = [](void* arg) -> void* {
+                if (arg) _exit(5);
+                return nullptr;
+            };
+            if (pthread_create(&t, nullptr, work, nullptr) != 0 || pthread_join(t, nullptr) != 0) return false;
+            if (end == kWaiting) usleep(4 * kStep);
+            else if (char c; wait_for(go.in(), POLLIN, kLong) != 1 || read(go.in(), &c, 1) != 1) return false;
+            if (end == kFault) *reinterpret_cast<volatile int*>(8) = 1;
+            if (end == kOtherThread && pthread_create(&t, nullptr, work, &t) != 0) return false;
+            if (end == kOtherThread || end == kKill) sleep(10);
+            return true;
+        });
+        char path[32];
+        snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(pid));
+        const int fd = open(path, O_RDONLY);
+        short revents = 0;
+        if (fd < 0 || (end != kWaiting && wait_for(fd, 0, kStep / 1000 * 2) != 0)) return false;
+        if (end == kKill ? kill(pid, SIGKILL) != 0 : end != kWaiting && write(go.out(), "x", 1) != 1) return false;
+        if (wait_for(fd, 0, kLong, &revents) != 1 || revents != POLLHUP) return false;
+        int st = 0;
+        if (waitpid(pid, &st, WNOHANG) != pid) return false;
+        const bool as_told = end == kKill ? WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL
+                           : end == kFault ? WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV
+                           : WIFEXITED(st) && WEXITSTATUS(st) == (end == kOtherThread ? 5 : 0);
+        if (!as_told || wait_for(fd, 0, 0, &revents) != 1 || revents != POLLHUP) return false; // collected
+        close(fd);
+    }
+    return true;
+}
+
 // Writers and pollers on all CPUs: a lost wakeup would end a wait with its timeout.
 bool no_lost_wakeups() {
     constexpr int kPairs = 4, kRounds = 400;
@@ -556,7 +593,7 @@ constexpr Test kTests[] = {
     {"ready", ready_now}, {"timeout", timeouts}, {"write", woken_by_write}, {"read", woken_by_read}, {"hang-up", hang_up},
     {"many files", many_files}, {"signal", ended_by_signal}, {"kill and stop", killed_and_stopped}, {"memory", memory_of_waits}, {"threads", two_threads},
     {"wakeups", no_lost_wakeups}, {"non-blocking pipe", nonblocking_pipe}, {"fcntl", fcntl_errors}, {"PIPE_BUF", whole_blocks},
-    {"first look", first_look}, {"tcp", nonblocking_tcp}, {"connect", nonblocking_connect}, {"udp", udp_wakeup}, {"terminal", terminal},
+    {"first look", first_look}, {"tcp", nonblocking_tcp}, {"connect", nonblocking_connect}, {"udp", udp_wakeup}, {"terminal", terminal}, {"process end", process_end},
 };
 
 } // namespace

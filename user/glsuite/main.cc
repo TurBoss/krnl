@@ -2093,6 +2093,78 @@ extern "C" int main(int argc, char** argv) {
             check("blit_scaled_clipped", ok && glGetError() == GL_NO_ERROR);
             glBindFramebuffer(GL_FRAMEBUFFER, 0), glDeleteFramebuffers(1, &fb), glDeleteTextures(1, &tex);
         }
+        if (ext && strstr(ext, "GL_ARB_framebuffer_object") && strstr(ext, "GL_ARB_depth_buffer_float")) { // scaled blits of depth, stencil or both
+            constexpr int kN = 16, kD = 48; // no sample on the edge of a texel
+            static const GLenum fmt[] = {GL_DEPTH24_STENCIL8, GL_DEPTH32F_STENCIL8, GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT32F};
+            static const GLbitfield bits[] = {GL_DEPTH_BUFFER_BIT, GL_STENCIL_BUFFER_BIT, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT};
+            static float z[kN * kN], zo[kD * kD];
+            static uint8_t st[kN * kN], so[kD * kD];
+            for (int i = 0; i < kN * kN; ++i) z[i] = static_cast<float>(i * 37 % 256) / 256.0f, st[i] = static_cast<uint8_t>(i * 91 + 5);
+            bool ok = true, mips = true;
+            for (const GLenum f : fmt) {
+                const bool packed = f == GL_DEPTH24_STENCIL8 || f == GL_DEPTH32F_STENCIL8;
+                GLuint tex[2] = {}, fb[2] = {};
+                glGenTextures(2, tex), glGenFramebuffers(2, fb);
+                for (int i = 0; i < 2; ++i) {
+                    const int n = i ? kD : kN;
+                    glBindTexture(GL_TEXTURE_2D, tex[i]);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    if (packed) glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(f), n, n, 0, GL_DEPTH_STENCIL, f == GL_DEPTH24_STENCIL8 ? GL_UNSIGNED_INT_24_8 : GL_FLOAT_32_UNSIGNED_INT_24_8_REV, nullptr);
+                    else glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(f), n, n, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+                    glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, packed ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex[i], 0);
+                    glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+                }
+                ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                // the source is cleared texel by texel
+                glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+                glEnable(GL_SCISSOR_TEST);
+                for (int i = 0; i < kN * kN; ++i)
+                    glScissor(i % kN, i / kN, 1, 1), glClearDepth(z[i]), glClearStencil(st[i]), glClear(GL_DEPTH_BUFFER_BIT | (packed ? GL_STENCIL_BUFFER_BIT : 0));
+                for (int k = 0; k < (packed ? 6 : 2); ++k) {
+                    const GLbitfield m = bits[packed ? k / 2 : 0];
+                    const bool mirror = k & 1;
+                    glDisable(GL_SCISSOR_TEST);
+                    glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+                    glClearDepth(0.25), glClearStencil(0x33), glClear(GL_DEPTH_BUFFER_BIT | (packed ? GL_STENCIL_BUFFER_BIT : 0));
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[0]);
+                    glEnable(GL_SCISSOR_TEST), glScissor(3, 5, 31, 29);
+                    glBlitFramebuffer(mirror ? kN : 0, 0, mirror ? 0 : kN, kN, 0, 0, kD, kD, m, GL_NEAREST);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[1]);
+                    glReadPixels(0, 0, kD, kD, GL_DEPTH_COMPONENT, GL_FLOAT, zo);
+                    if (packed) glReadPixels(0, 0, kD, kD, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, so);
+                    int bad = 0;
+                    for (int y = 0; y < kD; ++y)
+                        for (int x = 0; x < kD; ++x) {
+                            const bool in = x >= 3 && x < 34 && y >= 5 && y < 34;
+                            const int sx = (2 * (mirror ? kD - 1 - x : x) + 1) * kN / (2 * kD), i = (2 * y + 1) * kN / (2 * kD) * kN + sx, o = y * kD + x;
+                            const float want = in && (m & GL_DEPTH_BUFFER_BIT) ? z[i] : 0.25f, dz = zo[o] - want;
+                            bad += dz > 1e-4f || dz < -1e-4f;
+                            if (packed) bad += so[o] != (in && (m & GL_STENCIL_BUFFER_BIT) ? st[i] : 0x33);
+                        }
+                    if (bad) printf("  depth format %x, mask %x%s: %d values differ\n", f, m, mirror ? " mirrored" : "", bad), ok = false;
+                }
+                glDisable(GL_SCISSOR_TEST);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glBindTexture(GL_TEXTURE_2D, tex[0]);
+                if (!packed) { // GL refuses the others
+                    glGenerateMipmap(GL_TEXTURE_2D);
+                    glGetTexImage(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT, GL_FLOAT, zo);
+                }
+                int bad = 0;
+                for (int y = 0; y < kN / 2 && !packed; ++y)
+                    for (int x = 0; x < kN / 2; ++x) {
+                        const float* q = &z[2 * y * kN + 2 * x];
+                        const float dz = zo[y * kN / 2 + x] - (q[0] + q[1] + q[kN] + q[kN + 1]) / 4;
+                        bad += dz > 1e-3f || dz < -1e-3f;
+                    }
+                if (bad) printf("  depth format %x: %d texels of the mipmap are not the average\n", f, bad), mips = false;
+                glDeleteFramebuffers(2, fb), glDeleteTextures(2, tex);
+            }
+            glClearDepth(1.0), glClearStencil(0);
+            check("blit_scaled_depth_stencil", ok && glGetError() == GL_NO_ERROR);
+            check("depth_mipmap_average", mips);
+        }
     }
 
     glSwapBuffers(false);
