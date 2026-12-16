@@ -53,8 +53,9 @@ inline int32_t cpu_reg_read_op(uint32_t reg, uint64_t* out) {
 inline bool rdmsr_fault_selftest() {
     uint64_t apic_base = 0, v = 0;
     if (!cpu_has_msr() || hal_rdmsr_safe(0x1Bu, &apic_base) != 0) return false;
-    if ((apic_base & (1u << 10)) != 0) return true;
-    return hal_rdmsr_safe(0x802u, &v) != 0;
+    // x2APIC registers fault in xAPIC mode, and the DFR does not exist in x2APIC mode.
+    const bool x2apic = (apic_base & (1u << 10)) != 0;
+    return hal_rdmsr_safe(x2apic ? 0x80Eu : 0x802u, &v) != 0;
 }
 
 using CfgRead = uint32_t (*)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);

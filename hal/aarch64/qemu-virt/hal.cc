@@ -5,8 +5,11 @@
 #include "hal/hal.h"
 #include "hal/fdt.h"
 #include "abi/endian.h"
+#include "../../common/arm_gic.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/fdt_cpus.h"
+#include "../../common/percpu.h"
 
 extern "C" {
 
@@ -23,34 +26,53 @@ constexpr uintptr_t kUartDr   = kUartBase + 0x00;
 constexpr uintptr_t kUartFr   = kUartBase + 0x18;
 constexpr uint32_t  kUartFrTxff = 1u << 5;
 
-constexpr uintptr_t kGicdBase      = 0x08000000;
-constexpr uintptr_t kGicdIsenabler = kGicdBase + 0x100;
-constexpr uintptr_t kGicdSgir      = kGicdBase + 0xF00;
-
-constexpr uintptr_t kGiccBase = 0x08010000;
-constexpr uintptr_t kGiccCtlr = kGiccBase + 0x000;
-constexpr uintptr_t kGiccPmr  = kGiccBase + 0x004;
-constexpr uintptr_t kGiccIar  = kGiccBase + 0x00C;
-constexpr uintptr_t kGiccEoir = kGiccBase + 0x010;
-
 constexpr uint32_t kIpiSgi   = 0;
 constexpr uint32_t kTimerIrq = 30;
+constexpr uint32_t kLocalIrqs = (1u << kIpiSgi) | (1u << kTimerIrq);
 constexpr uint32_t kUartIrq  = 33; // PL011 UART0 SPI 1 (32 + 1)
 
-uint32_t g_cpu_count = 1;
+hal::arm::Gic g_gic;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
-uintptr_t g_gicd_base = kGicdBase;
-uintptr_t g_gicc_base = kGiccBase;
 uint32_t g_ecam_buses = 256;
 uintptr_t g_ecam_base = 0x4010000000ULL;
 uintptr_t g_virtio_mmio_base = 0x0a000000ULL;
 
-inline hal::CpuId current_cpu_id() {
-    uint64_t mpidr;
-    asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    return static_cast<hal::CpuId>(mpidr & 0xFFu);
+struct TrapFrame;
+
+struct alignas(64) Cpu {
+    uint64_t stack_top; // read by hal_secondary_start with the MMU off
+    uint64_t hw_id;     // MPIDR affinity
+    uint32_t id;
+    hal::AspaceId aspace;        // address space of the current task
+    hal::AspaceId loaded_aspace; // address space in TTBR0
+    TrapFrame* task;
+    hal::TaskContext* ctx;
+    hal::arm::GicCpu gic;
+    hal::CpuTopology topo;
+    void (*entry)(hal::CpuId);
+    alignas(16) uint8_t stack[16384]; // secondary CPUs only, the boot CPU keeps its boot stack
+};
+static_assert(__builtin_offsetof(Cpu, stack_top) == 0);
+hal::PerCpu<Cpu> g_cpu;
+
+void init_cpu_record(Cpu& c, uint32_t id, uint64_t hw_id) {
+    c.stack_top = reinterpret_cast<uint64_t>(&c.stack[sizeof(c.stack)]);
+    c.id = id;
+    c.hw_id = hw_id;
+    c.aspace = hal::kInvalidAspace;
+    c.loaded_aspace = 0xFFFFFFFFu;
 }
+
+// TPIDR_EL1 holds the calling CPU's record.
+inline Cpu& this_cpu() {
+    Cpu* c;
+    asm volatile("mrs %0, tpidr_el1" : "=r"(c));
+    return *c;
+}
+inline void set_this_cpu(Cpu& c) { asm volatile("msr tpidr_el1, %0" : : "r"(&c)); }
+
+hal::CpuId current_cpu_id() { return this_cpu().id; }
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L1[64] (64 GiB)
 constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic L3 PTs)
@@ -106,20 +128,7 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= 128) return false;
-    if (irq >= 32) {
-        // Route SPI to CPU 0 in GICD_ITARGETSR (byte-accessible) and set priority in GICD_IPRIORITYR.
-        const uintptr_t target_reg = kGicdBase + 0x800 + (irq & ~3u);
-        const uint32_t shift = (irq & 3u) * 8u;
-        uint32_t t = mmio_read32(target_reg);
-        t = (t & ~(0xFFu << shift)) | (0x01u << shift);
-        mmio_write32(target_reg, t);
-
-        const uintptr_t prio_reg = kGicdBase + 0x400 + (irq & ~3u);
-        uint32_t p = mmio_read32(prio_reg);
-        p = (p & ~(0xFFu << shift)) | (0x80u << shift);
-        mmio_write32(prio_reg, p);
-    }
-    mmio_write32(kGicdIsenabler + (irq / 32) * 4, 1u << (irq % 32));
+    g_gic.enable(irq, g_cpu[0].gic);
     return true;
 }
 
@@ -144,7 +153,6 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
 
     hal::fdt::FdtView fdt;
     if (hal::fdt::FdtView::parse(dtb_addr, fdt)) {
-        uint32_t dtb_cpus = 0;
         bool found_virtio = false;
         fdt.walk([&](const hal::fdt::Node& n) {
             if (!n.is_okay()) return;
@@ -164,9 +172,6 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
                         };
                     }
                 }
-            } else if ((n.device_type && hal::fdt::detail::str_eq(n.device_type, "cpu")) ||
-                       (n.depth == 2 && hal::fdt::detail::str_starts_with(n.path, "/cpus/cpu@"))) {
-                ++dtb_cpus;
             } else if (n.has_compatible("arm,pl011")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) g_uart_base = static_cast<uintptr_t>(addr);
@@ -174,8 +179,16 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
                 if (n.first_irq(irq) && irq != 0) g_uart_irq = irq;
             } else if (n.has_compatible("arm,cortex-a15-gic") || n.has_compatible("arm,gic-400")) {
                 uint64_t a0 = 0, s0 = 0, a1 = 0, s1 = 0;
-                if (n.get_reg(0, a0, s0) && a0 != 0) g_gicd_base = static_cast<uintptr_t>(a0);
-                if (n.get_reg(1, a1, s1) && a1 != 0) g_gicc_base = static_cast<uintptr_t>(a1);
+                if (n.get_reg(0, a0, s0) && n.get_reg(1, a1, s1) && a0 != 0 && a1 != 0) {
+                    g_gic.set_v2(static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1));
+                }
+            } else if (n.has_compatible("arm,gic-v3")) {
+                uint64_t addr = 0, size = 0;
+                if (!n.get_reg(0, addr, size) || addr == 0) return;
+                g_gic.set_v3(static_cast<uintptr_t>(addr));
+                for (uint32_t i = 1; i <= n.redist_regions && n.get_reg(i, addr, size); ++i) {
+                    (void)g_gic.add_redist_region(static_cast<uintptr_t>(addr), size);
+                }
             } else if (n.has_compatible("pci-host-ecam-generic")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) {
@@ -192,7 +205,6 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
                 }
             }
         });
-        if (dtb_cpus > 0) g_cpu_count = dtb_cpus;
     }
 
     if (g_mem_region_count == 0) {
@@ -207,6 +219,7 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
 
 alignas(4096) uint64_t g_kern_l1[512];
 alignas(4096) uint64_t g_kern_l2[512];
+alignas(4096) uint64_t g_tail_l2[512]; // last, partly used GiB of RAM
 // Per-process root table; the user window's L2 and first L3 hang off l1[64]. IDs double as ASIDs.
 struct AspaceRec {
     uint64_t* l1;
@@ -229,15 +242,10 @@ constexpr uint64_t kAf        = 1ULL << 10;
 constexpr uint64_t kNg        = 1ULL << 11; // Non-Global (tagged by TTBR0_EL1.ASID)
 constexpr uint64_t kPxn       = 1ULL << 53;
 constexpr uint64_t kUxn       = 1ULL << 54;
-extern "C" {
-alignas(16) uint8_t g_cpu_stacks[hal::kMaxCpus][16384];
-}
-
-hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
-    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
-    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
-};
-
+constexpr uint64_t kRamAttr   = kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn; // EL1-only block
+constexpr uint64_t kRamBase   = 0x40000000ULL;
+constexpr uint64_t kBlock2M   = 0x200000ULL;
+uint64_t g_ram_end = kRamBase; // end of the identity-mapped RAM
 // 16-bit ASIDs (TCR.AS) when ID_AA64MMFR0_EL1.ASIDBits reports them.
 uint64_t kernel_tcr() {
     uint64_t mmfr0;
@@ -252,10 +260,7 @@ void init_aarch64_mmu() {
     // Map [0x4000000000, 0x4040000000) (1 GiB Device) for QEMU virt high PCIe ECAM at 0x4010000000.
     g_kern_l1[256] = 0x4000000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
     g_kern_l1[1] = reinterpret_cast<uint64_t>(&g_kern_l2[0]) | kDescValid | kDescTable;
-    for (size_t i = 0; i < 64; ++i) { // 128 MiB RAM identity-mapped EL1-only
-        g_kern_l2[i] = (0x40000000ULL + i * 0x200000ULL) |
-                       kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn;
-    }
+    for (size_t i = 0; i < 64; ++i) g_kern_l2[i] = (kRamBase + i * kBlock2M) | kRamAttr; // enough to read the DTB
 
     const uint64_t mair = kMair;
     const uint64_t tcr = kernel_tcr();
@@ -272,6 +277,30 @@ void init_aarch64_mmu() {
     asm volatile("msr sctlr_el1, %0" : : "r"(sctlr));
     const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
+}
+
+// Identity-maps the RAM the device tree describes, up to the user window at 64 GiB.
+void map_ram() {
+    constexpr uint64_t kWindowEnd = 64ULL << 30, kGiB = 1ULL << 30;
+    uint64_t end = kRamBase;
+    for (uint32_t i = 0; i < g_mem_region_count; ++i) {
+        hal::MemRegion& r = g_mem_regions[i];
+        if (r.base >= kWindowEnd) r.kind = hal::kMemReserved;
+        else if (r.base + r.size > kWindowEnd) r.size = kWindowEnd - r.base;
+        if (r.kind == hal::kMemUsable && r.base + r.size > end) end = r.base + r.size;
+    }
+    for (size_t i = 0; i < 512 && kRamBase + i * kBlock2M < end; ++i) g_kern_l2[i] = (kRamBase + i * kBlock2M) | kRamAttr;
+    asm volatile("dsb ishst; isb" ::: "memory");
+    for (uint64_t pa = kRamBase + kGiB; pa < end; pa += kGiB) {
+        if (end - pa >= kGiB) {
+            g_kern_l1[pa >> 30] = pa | kRamAttr;
+            continue;
+        }
+        for (size_t i = 0; i < 512 && pa + i * kBlock2M < end; ++i) g_tail_l2[i] = (pa + i * kBlock2M) | kRamAttr;
+        g_kern_l1[pa >> 30] = reinterpret_cast<uint64_t>(&g_tail_l2[0]) | kDescValid | kDescTable;
+    }
+    asm volatile("dsb ishst; isb" ::: "memory");
+    g_ram_end = end;
 }
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
@@ -349,8 +378,8 @@ void aspace_destroy(hal::AspaceId aspace) {
     }
     free_table(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(r->l1)));
     g_aspaces.release(aspace);
-    for (size_t c = 0; c < hal::kMaxCpus; ++c) {
-        if (g_loaded_aspace[c] == aspace) g_loaded_aspace[c] = 0xFFFFFFFFu;
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
     }
     const uint64_t arg = static_cast<uint64_t>(aspace) << 48;
     asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb" : : "r"(arg) : "memory");
@@ -402,9 +431,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 }
 
 void aspace_switch(hal::AspaceId aspace) {
-    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
-    if (g_loaded_aspace[cpu] == aspace) return;
-    g_loaded_aspace[cpu] = aspace;
+    Cpu& me = this_cpu();
+    if (me.loaded_aspace == aspace) return;
+    me.loaded_aspace = aspace;
     uint64_t ttbr = reinterpret_cast<uint64_t>(&g_kern_l1[0]);
     if (const AspaceRec* r = g_aspaces.get(aspace)) ttbr = (static_cast<uint64_t>(aspace) << 48) | reinterpret_cast<uint64_t>(r->l1);
     asm volatile("msr ttbr0_el1, %0; isb" : : "r"(ttbr) : "memory");
@@ -421,11 +450,39 @@ void phys_zero(hal::PhysAddr pa, size_t len) {
     for (size_t i = 0; i < len; ++i) d[i] = 0;
 }
 
-void init_gicv2() {
-    mmio_write32(g_gicd_base + 0x000, 1);
-    mmio_write32(g_gicd_base + 0x100, (1u << kTimerIrq) | (1u << kIpiSgi));
-    mmio_write32(g_gicc_base + 0x004, 0xFF);
-    mmio_write32(g_gicc_base + 0x000, 1);
+// Numbers the CPUs, the boot CPU first, and allocates their records.
+void init_cpu_records(uintptr_t dtb_addr) {
+    hal::fdt::FdtView fdt;
+    if (!hal::fdt::FdtView::parse(dtb_addr, fdt)) return;
+    const uint32_t cap = hal::fdt::count_cpus(fdt) + 1u;
+    auto* nodes = static_cast<hal::fdt::CpuNode*>(
+        hal::boot_alloc(g_mem_regions, g_mem_region_count, cap * sizeof(hal::fdt::CpuNode), g_ram_end));
+    if (!nodes) return;
+    uint32_t n = hal::fdt::list_cpus(fdt, g_cpu[0].hw_id, nodes, cap);
+    if (!g_gic.v3() && n > hal::arm::Gic::kMaxV2Cpus) {
+        n = hal::arm::Gic::kMaxV2Cpus;
+        constexpr char kMsg[] = "[hal] GICv2 reaches only 8 CPUs, the others stay off\n";
+        console_write(kMsg, sizeof(kMsg) - 1);
+    }
+    g_cpu[0].topo = nodes[0].topo;
+    (void)g_cpu.grow(n, g_mem_regions, g_mem_region_count, g_ram_end, [&](uint32_t c, Cpu& rec) {
+        init_cpu_record(rec, c, nodes[c].hw_id);
+        rec.topo = nodes[c].topo;
+    });
+}
+
+// The device tree's cpu-map, else the MPIDR: with MT set the lowest affinity level counts threads.
+bool cpu_topology(hal::CpuTopology* out) {
+    const Cpu& me = this_cpu();
+    *out = me.topo;
+    if (out->valid) return true;
+    uint64_t mpidr;
+    asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    const uint32_t a0 = mpidr & 0xFFu, a1 = (mpidr >> 8) & 0xFFu, a2 = (mpidr >> 16) & 0xFFu;
+    const bool mt = (mpidr & (1u << 24)) != 0;
+    *out = hal::CpuTopology{.hw_id = static_cast<uint32_t>(me.hw_id), .package = mt ? a2 : a1, .die = 0,
+                            .core = mt ? a1 : a0, .thread = mt ? a0 : 0u, .node = 0, .valid = 1};
+    return true;
 }
 
 struct TrapFrame {
@@ -437,8 +494,6 @@ struct TrapFrame {
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 // g_callbacks declared above for dynamic L3 PT allocation.
-TrapFrame* g_current_task[hal::kMaxCpus]{};
-hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
 alignas(16) const uint8_t g_zero_fpu[544]{};
 
 void fpu_save(uint8_t* p) {
@@ -500,7 +555,6 @@ void fpu_restore(const uint8_t* p) {
         : [p] "r"(p)
         : "memory");
 }
-hal::AspaceId g_current_aspace[hal::kMaxCpus]{};
 
 uint64_t rtc_read_epoch() {
     // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
@@ -520,8 +574,8 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
 }
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
-    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
-    const hal::AspaceId aspace = g_loaded_aspace[cpu];
+    Cpu& me = this_cpu();
+    const hal::AspaceId aspace = me.loaded_aspace;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace, va & ~0xFFFULL, false);
     if (!pte_ptr) return false;
@@ -630,34 +684,34 @@ void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
-    if (g_current_ctx[cpu] && g_current_ctx[cpu] != ctx) {
-        fpu_save(g_current_ctx[cpu]->fpu);
-        g_current_ctx[cpu]->fpu_valid = 1;
+    Cpu& me = this_cpu();
+    if (me.ctx && me.ctx != ctx) {
+        fpu_save(me.ctx->fpu);
+        me.ctx->fpu_valid = 1;
     }
     if (!ctx) {
-        g_current_ctx[cpu] = nullptr;
-        g_current_task[cpu] = nullptr;
-        g_current_aspace[cpu] = hal::kInvalidAspace;
+        me.ctx = nullptr;
+        me.task = nullptr;
+        me.aspace = hal::kInvalidAspace;
         aspace_switch(hal::kInvalidAspace);
         return;
     }
-    if (ctx != g_current_ctx[cpu]) {
+    if (ctx != me.ctx) {
         if (ctx->fpu_valid) fpu_restore(ctx->fpu);
         else fpu_restore(g_zero_fpu);
     }
-    g_current_ctx[cpu] = ctx;
-    g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
-    g_current_aspace[cpu] = aspace;
+    me.ctx = ctx;
+    me.task = reinterpret_cast<TrapFrame*>(ctx->storage);
+    me.aspace = aspace;
     aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
-    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
-    aspace_switch(g_current_aspace[cpu]);
+    Cpu& me = this_cpu();
+    aspace_switch(me.aspace);
     // This CPU's first task may be resuming after migration. Use the same
     // stack frame as an exception return, keeping SP_EL1 on the kernel stack.
-    alignas(16) TrapFrame frame = *g_current_task[cpu];
+    alignas(16) TrapFrame frame = *me.task;
     hal_enter_user_mode_asm(&frame);
 }
 
@@ -680,18 +734,21 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
 }
 
 bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
-    register uint64_t x0 asm("x0") = 0xC4000003ULL;
-    register uint64_t x1 asm("x1") = static_cast<uint64_t>(target_cpu);
+    if (target_cpu == 0 || !g_cpu.has(target_cpu)) return false;
+    Cpu& c = g_cpu[target_cpu];
+    c.entry = entry;
+    // The new CPU reads the record's first line before its caches are on.
+    asm volatile("dc cvac, %0; dsb sy" : : "r"(&c) : "memory");
+    register uint64_t x0 asm("x0") = 0xC4000003ULL; // PSCI CPU_ON
+    register uint64_t x1 asm("x1") = c.hw_id;
     register uint64_t x2 asm("x2") = reinterpret_cast<uint64_t>(&hal_secondary_start);
-    register uint64_t x3 asm("x3") = reinterpret_cast<uint64_t>(entry);
-    asm volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    register uint64_t x3 asm("x3") = reinterpret_cast<uint64_t>(&c);
+    asm volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "memory");
     return x0 == 0;
 }
 
-// GICv2 Software Generated Interrupt (SGI 0) to target CPU.
 void ipi_send(hal::CpuId target_cpu) {
-    asm volatile("dsb ishst" ::: "memory");
-    mmio_write32(kGicdSgir, (1u << (16u + target_cpu)) | kIpiSgi);
+    if (g_cpu.has(target_cpu)) g_gic.send_sgi(g_cpu[target_cpu].gic, kIpiSgi);
 }
 
 [[noreturn]] void halt() { for (;;) asm volatile("wfe"); }
@@ -715,30 +772,28 @@ void wait_for_interrupt() {
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
-    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
+    Cpu& me = this_cpu();
     const bool from_user = (kind == 0 || kind == 1) && ((frame->spsr_el1 & 0xFu) == 0);
-    if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
-    TrapFrame* caller = from_user ? g_current_task[cpu] : nullptr;
+    if (from_user && me.task) *me.task = *frame;
+    TrapFrame* caller = from_user ? me.task : nullptr;
 
     if (kind == 1 || kind == 3) {
-        const uint32_t iar = mmio_read32(kGiccIar), irq = iar & 0x3FFu;
+        const uint32_t iar = g_gic.ack(), irq = g_gic.irq_id(iar);
         if (irq == kTimerIrq) {
             // Finish the level-triggered IRQ before the scheduler can go idle.
             asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
         } else if (irq != kIpiSgi && irq < 1020 && g_callbacks && g_callbacks->on_irq) {
             // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
-            if (irq < 128) {
-                mmio_write32(kGicdBase + 0x180 + (irq / 32) * 4, 1u << (irq % 32));
-            }
+            if (irq < 128) g_gic.mask(irq, me.gic);
             g_callbacks->on_irq(irq);
         }
-        mmio_write32(kGiccEoir, iar);
+        if (irq < hal::arm::Gic::kSpurious) g_gic.eoi(iar);
         if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
-            g_callbacks->on_ipi(current_cpu_id());
+            g_callbacks->on_ipi(me.id);
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
         }
-        if (caller && g_current_task[cpu]) *frame = *g_current_task[cpu];
+        if (caller && me.task) *frame = *me.task;
         return;
     }
 
@@ -750,10 +805,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     if (kind == 0 && ec == 0x15u) {
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->x[8], frame->x[0], frame->x[1], frame->x[2]);
-            if (caller && g_current_task[cpu] == caller) caller->x[0] = static_cast<uint64_t>(res);
+            if (caller && me.task == caller) caller->x[0] = static_cast<uint64_t>(res);
             else if (!caller) frame->x[0] = static_cast<uint64_t>(res);
         }
-        if (caller && g_current_task[cpu]) *frame = *g_current_task[cpu];
+        if (caller && me.task) *frame = *me.task;
         return;
     }
 
@@ -761,15 +816,16 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(esr, frame->elr_el1, far);
-        if (g_current_task[cpu]) {
-            *frame = *g_current_task[cpu];
+        if (me.task) {
+            *frame = *me.task;
             return;
         }
     }
     halt();
 }
 
-extern "C" [[noreturn]] void hal_secondary_main(uintptr_t entry_ptr) {
+extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
+    set_this_cpu(*cpu);
     // Enable the same 39-bit EL1 MMU configuration on secondary core.
     const uint64_t mair = kMair;
     const uint64_t tcr = kernel_tcr();
@@ -784,19 +840,23 @@ extern "C" [[noreturn]] void hal_secondary_main(uintptr_t entry_ptr) {
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
 
     asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
-    mmio_write32(kGicdIsenabler, (1u << kIpiSgi) | (1u << kTimerIrq));
-    mmio_write32(kGiccPmr, 0xFF);
-    mmio_write32(kGiccCtlr, 1);
-
-    auto entry = reinterpret_cast<void (*)(hal::CpuId)>(entry_ptr);
-    entry(current_cpu_id());
+    if (!g_gic.init_cpu(cpu->gic, kLocalIrqs)) halt(); // stays offline
+    cpu->entry(cpu->id);
     cpu_idle();
 }
 
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
-    init_aarch64_mmu();
+    init_aarch64_mmu(); // first: without it unaligned accesses fault
+    uint64_t mpidr;
+    asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    init_cpu_record(g_cpu[0], 0, mpidr & 0xFF00FFFFFFULL);
+    set_this_cpu(g_cpu[0]);
+    g_gic.set_v2(0x08000000, 0x08010000); // QEMU virt, unless the device tree says otherwise
     discover_dtb_memory(dtb_addr);
-    init_gicv2();
+    map_ram();
+    init_cpu_records(dtb_addr);
+    (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
+    g_gic.init_distributor(g_cpu[0].gic);
 
     asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
 
@@ -840,6 +900,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
             return static_cast<uint64_t>(*reinterpret_cast<volatile uint32_t*>(0x09010000ULL));
         },
         .wait_for_interrupt = wait_for_interrupt,
+        .cpu_topology = cpu_topology,
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);
@@ -859,7 +920,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
         .module_count = mod_count,
-        .cpu_count = g_cpu_count,
+        .cpu_count = g_cpu.count(),
         .console_kind = 2, // kConsolePl011Mmio
         .console_io_port = 0,
         .console_irq = g_uart_irq,

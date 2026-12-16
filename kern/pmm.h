@@ -25,7 +25,7 @@ public:
     static constexpr size_t kPerCpuMagCap = 32;
     static constexpr size_t kPerCpuBatch  = kPerCpuMagCap / 2;
 
-    void init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base = 0);
+    void init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base = 0, uint32_t cpus = 1);
     void set_cpu_id_fn(hal::CpuId (*fn)()) { cpu_id_fn_ = fn; }
     hal::PhysAddr alloc_page();
     hal::PhysAddr alloc_contiguous(size_t num_pages);
@@ -68,7 +68,8 @@ private:
     uint32_t* refcnt_ = nullptr;
     hal::CpuId (*cpu_id_fn_)() = nullptr;
     mutable SpinLock lock_{};
-    PerCpuMag mags_[hal::kMaxCpus]{};
+    PerCpuMag* mags_ = nullptr; // one per CPU, behind the bitmap and the reference counts
+    uint32_t mag_count_ = 0;
 };
 
 } // namespace kern

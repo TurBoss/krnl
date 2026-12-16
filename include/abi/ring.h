@@ -74,7 +74,9 @@ enum class OpCode : uint8_t {
     kSigReturn   = 44, // restores interrupted user context after a user-space signal handler
     kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr) with SHM passing
     kSetPrio     = 46, // gets/sets task nice value [-20..19] (handle=tid or 0=self, op_flags=nice or 0x7FFFFFFF=query)
-    kSetAffinity = 47, // gets/sets task CPU affinity bitmask (handle=tid or 0=self, op_flags=mask or 0=query)
+    kSetAffinity = 47, // gets/sets task CPU affinity (handle=tid or 0=self). addr = 0: op_flags = mask of CPUs 0..31, 0 = query
+                       // (kErrTooBig when it has CPUs above 30). Else addr/len = uint32_t[] mask, op_flags = kAffinityGet/Set;
+                       // get returns the full mask size in bytes
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
     kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open) -> newfd
     kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
@@ -145,6 +147,9 @@ enum CapBits : uint32_t {
     kCapSuper   = 1u << 6, // Supervisor capability: gates kKill and kSpawnServer
     kCapHwmon   = 1u << 7, // Read-only hardware monitoring: allow-listed CPU/sideband registers, host bridge config
 };
+
+inline constexpr uint32_t kAffinityGet = 0u; // kSetAffinity op_flags with a mask buffer
+inline constexpr uint32_t kAffinitySet = 1u;
 
 inline constexpr uint32_t kSpawnNoCaps = 1u << 8; // op_flags bit: attenuate child caps to 0
 inline constexpr uint32_t kSpawnElfBuf = 1u << 9; // op_flags bit: addr/len is raw ELF binary in user memory

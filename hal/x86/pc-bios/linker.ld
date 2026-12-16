@@ -37,11 +37,6 @@ SECTIONS
     . += 32768; /* 32 KiB kernel boot stack */
     _stack_top = .;
 
-    . = ALIGN(16);
-    _trap_stack_bottom = .;
-    . += 16384; /* 16 KiB Ring-0 trap stack (TSS.esp0) */
-    _trap_stack_top = .;
-
     . = ALIGN(4096);
     _kernel_end = .;
     ASSERT(_kernel_end <= 0x00800000, "Kernel image exceeds 8 MiB reserved region")

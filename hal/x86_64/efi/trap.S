@@ -249,8 +249,8 @@ hal_int80_entry:
  *   %gs:8 = per-CPU kernel trap stack top, %gs:16 = user_rsp_scratch.
  */
 hal_syscall_entry:
-    swapgs                /* switch to kernel IA32_GS_BASE (&g_cpu_local[cpu]) */
-    movq %rsp, %gs:16     /* save user RSP in CpuLocal::user_rsp_scratch */
+    swapgs                /* switch to kernel IA32_GS_BASE (this Cpu record) */
+    movq %rsp, %gs:16     /* save user RSP in Cpu::user_rsp_scratch */
     movq %gs:8, %rsp      /* switch to per-CPU kernel trap stack (16-byte aligned) */
     cld
 
@@ -468,8 +468,12 @@ hal_ap_trampoline_start:
     sub $32, %rsp         /* MS x64 shadow space */
     movabs $0x8F18, %rax
     mov (%rax), %rcx      /* 1st arg: secondary_kernel_main */
+    movabs $0x8F50, %rax
+    mov (%rax), %rdx      /* 2nd arg: this CPU's record */
     movabs $0x8F10, %rax
     mov (%rax), %rax      /* hal_secondary_main */
+    movabs $0x8F58, %rbx
+    movl $1, (%rbx)       /* the mailbox is free for the next CPU */
     call *%rax
 .Lap_halt:
     cli

@@ -94,6 +94,8 @@ struct Node {
 
     uint32_t       interrupt_parent  = 0;
     uint32_t       phandle           = 0;
+    uint32_t       cpu               = 0; // phandle a /cpus/cpu-map leaf refers to
+    uint32_t       redist_regions    = 1; // GICv3 #redistributor-regions
 
     const char*    device_type       = nullptr;
     const char*    status            = nullptr;
@@ -402,6 +404,10 @@ public:
                 } else if ((detail::str_eq(pname, "phandle") ||
                             detail::str_eq(pname, "linux,phandle")) && plen >= 4u) {
                     n.phandle = abi::rd_be32(pdata);
+                } else if (detail::str_eq(pname, "#redistributor-regions") && plen == 4u) {
+                    n.redist_regions = abi::rd_be32(pdata);
+                } else if (detail::str_eq(pname, "cpu") && plen == 4u) {
+                    n.cpu = abi::rd_be32(pdata);
                 } else if (detail::str_eq(pname, "device_type") && plen > 0u) {
                     if (pdata[plen - 1u] == '\0') {
                         n.device_type = reinterpret_cast<const char*>(pdata);
