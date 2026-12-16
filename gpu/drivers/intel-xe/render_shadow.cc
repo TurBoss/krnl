@@ -307,7 +307,7 @@ bool depth_supported(Device& d, const P::Surface& zs) {
 bool tex_supported(Device& d, const P::Texture& t) {
     if (fmt_tex(t.fmt) == kNoSurfaceFormat) return no(d, "texture format", pipe_ev(t.fmt));
     if (t.target == abi::PipeTexTarget::kBuffer)
-        return (t.width && t.width <= kMaxTexelBuffer && !P::fmt_info(t.fmt).compressed && !(t.mem.vram % P::fmt_info(t.fmt).bytes)) ||
+        return (t.width && t.width <= kMaxTexelBuffer && !P::fmt_info(t.fmt).compressed && !(t.mem.vram & (P::fmt_info(t.fmt).bytes - 1u))) ||
                no(d, "buffer texture range", t.width);
     if (!t.width || !t.height || t.width > 16384 || t.height > 16384) return no(d, "texture size");
     if (is_1d(t) && (P::fmt_info(t.fmt).compressed || t.height != 1)) return no(d, "compressed or tall 1D texture", pipe_ev(t.fmt));
