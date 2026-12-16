@@ -1137,12 +1137,14 @@ constexpr uint8_t kGcnFsStipple = kGcnFsStippleFront | kGcnFsStippleBack;
 constexpr uint32_t kGcnTexUnits = 16u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
-// Stage texture table after the scratch V#: the stipple V# and its 32 rows, row r for pixel rows y % 32 == r with
-// bit i for x % 32 == i (gcn_pipe.cc orients them)
+// Stage texture table after the scratch V#: the stipple V#, the V#s of the graphics stage's read-only storage
+// buffers, then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc
+// orients them)
 constexpr uint32_t kGcnStippleDescDw = kGcnScratchDescDw + 4u;
-constexpr uint32_t kGcnStippleRowsDw = kGcnStippleDescDw + 4u;
+constexpr uint32_t kGcnGfxSbufs = 8u, kGcnGfxSbufDescDw = kGcnStippleDescDw + 4u;
+constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufDescDw + kGcnGfxSbufs * 4u;
 constexpr uint32_t kGcnTexTableDw = kGcnStippleRowsDw + 32u;
-static_assert(kGcnStippleDescDw + 4u <= 256u, "SMRD dword offsets of the texture table");
+static_assert(kGcnStippleRowsDw <= 256u, "SMRD dword offsets of the texture table");
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
 constexpr uint32_t kGcnCsUserSgprs = 10u;

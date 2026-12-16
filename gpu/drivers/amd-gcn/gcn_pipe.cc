@@ -548,6 +548,8 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_cs_threads = 1024u, c.max_cs_size_x = c.max_cs_size_y = 1024u, c.max_cs_size_z = 64u;
     c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = kGcnMaxImages;
     c.max_texel_buffer = kGcnMaxTexelBuffer;
+    // graphics stages read storage buffers through V#s in their texture table; 32-bit byte offsets
+    c.max_gfx_storage_bufs = kGcnGfxSbufs, c.max_storage_range = 1u << 31;
     // geometry shaders as radeonsi's legacy GS: 256 vertices of 1024 components; every output takes a vec4 of the
     // GSVS stride (below 16 KiB per GS lane)
     c.max_gs_vertices = 256u, c.max_gs_vec4s = 256u, c.max_gs_inputs = 32u, c.max_gs_outputs = GcnPipeShader::kMaxParams;
@@ -1093,6 +1095,10 @@ uint32_t pipe_fmt_caps_hook(FbDev*, abi::PipeFmt f) {
 // Textures a stage samples: targets, formats and layouts the T# describes
 bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShader* sh) {
     const uint32_t mask = sh->tex_mask;
+    // graphics storage buffers: dword loads need dword aligned ranges
+    for (uint32_t b = 0u; stg != 2u && b < kGcnGfxSbufs; ++b)
+        if ((sh->sbuf_mask >> b & 1u) && st.gfx_sbuf[stg][b].size && (st.gfx_sbuf[stg][b].vram & 3u))
+            return no(d, "storage buffer alignment", b);
     for (uint32_t u = 0u; u < P::kMaxUnits; ++u) {
         if (!((mask >> u) & 1u)) continue;
         if (u >= kPipeMaxUnits) return no(d, "texture unit", u);
@@ -1250,8 +1256,9 @@ uint32_t target_rows(const P::State& st) {
 // The scratch V# follows the units (swizzled, 4-byte elements, INDEX_STRIDE 64, ADD_TID as radeonsi/ACO;
 // DATA_FORMAT is part of the stride with ADD_TID on GFX8 and stays 0)
 // The FS stipple V# and rows follow: row r for target rows y % 32 == r, bit i for x % 32 == i
-uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch, bool stipple = false) {
-    if (mask == 0u && !scratch && !stipple) return 0u;
+uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch, bool stipple = false,
+                         uint32_t sbuf_mask = 0u) {
+    if (mask == 0u && !scratch && !stipple && sbuf_mask == 0u) return 0u;
     volatile uint32_t* ttab = nullptr;
     const uint64_t ttab_mc = gcn_alloc_vb(d, kGcnTexTableDw * 4u, &ttab);
     for (uint32_t i = 0u; i < kGcnTexTableDw; ++i) ttab[i] = 0u;
@@ -1267,6 +1274,14 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         const uint8_t swz[4] = {4u, 0u, 0u, 0u};
         write_vsharp(ttab + kGcnStippleDescDw, ttab_mc + kGcnStippleRowsDw * 4u, 0u, 32u * 4u, kGcnBufFmt32,
                      kGcnBufNumUint, swz);
+    }
+    // Read-only storage buffers of a graphics stage: raw dword V#s clamped to the bound range
+    for (uint32_t b = 0u; b < kGcnGfxSbufs; ++b) {
+        const P::Mem& m = st.gfx_sbuf[stg][b];
+        if (!((sbuf_mask >> b) & 1u) || m.size == 0u) continue;
+        const uint8_t swz[4] = {4u, 5u, 6u, 7u};
+        const uint32_t n = static_cast<uint32_t>(m.size > 0xFFFFFFFCu ? 0xFFFFFFFCu : m.size & ~uint64_t{3});
+        write_vsharp(ttab + kGcnGfxSbufDescDw + b * 4u, d->vram_mc_base + m.vram, 0u, n, kGcnBufFmt32, kGcnBufNumFloat, swz);
     }
     if (scratch) {
         const uint64_t va = d->vram_mc_base + d->scratch_off;
@@ -1659,10 +1674,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 2. and 3. Constant buffer and texture tables of the stages
     const uint64_t vs_cb_mc = build_cbuf_table(d, st, 0u, vx->cbuf_mask);
     const uint64_t fs_cb_mc = build_cbuf_table(d, st, 1u, fs->cbuf_mask);
-    const uint64_t vs_tex_mc = build_tex_table(d, st, 0u, vx->tex_mask, vx->uses_scratch);
+    const uint64_t vs_tex_mc = build_tex_table(d, st, 0u, vx->tex_mask, vx->uses_scratch, false, vx->sbuf_mask);
     const uint64_t gs_cb_mc = gs ? build_cbuf_table(d, st, P::kStageGs, gs->cbuf_mask) : 0u;
-    const uint64_t gs_tex_mc = gs ? build_tex_table(d, st, P::kStageGs, gs->tex_mask, gs->uses_scratch) : 0u;
-    const uint64_t fs_tex_mc = build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch, fs->raster & kGcnFsStipple);
+    const uint64_t gs_tex_mc = gs ? build_tex_table(d, st, P::kStageGs, gs->tex_mask, gs->uses_scratch, false, gs->sbuf_mask) : 0u;
+    const uint64_t fs_tex_mc =
+        build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch, fs->raster & kGcnFsStipple, fs->sbuf_mask);
 
     uint64_t so_pos[abi::kPipeMaxStreamBuffers] = {};
     for (uint32_t b = 0u; b < st.so.nbuf; ++b)

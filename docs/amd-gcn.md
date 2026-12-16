@@ -56,8 +56,14 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - ANISO_POINT / ANISO_BILINEAR filters;
   - ANISO_OVERRIDE on GFX8.
   PipeCaps::max_aniso is 16.
+- **Texture units:** 16 per stage (kGcnTexUnits, the Vulkan minimum). The texture table holds a T#
+  and an S# per unit, then the scratch V#, the stipple V#, the storage buffer V#s and the stipple
+  rows. Every V# stays below the 256-dword SMRD offset limit of SI and CIK.
 - **Vertex textures (kPipeFeatVsTexture):** the VS texture table is at s[4:5]. The VS samples at
   LOD 0 (IMAGE_SAMPLE_LZ); max_vs_units is kPipeMaxUnits.
+- **Graphics storage buffers:** VS, GS and FS load from up to 8 read-only storage buffers
+  (max_gfx_storage_bufs). Their V#s are in the stage's texture table. Loads work as in compute;
+  stores and atomics are not compiled. max_storage_range is 2 GiB (32-bit offsets).
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
