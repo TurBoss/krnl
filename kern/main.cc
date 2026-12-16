@@ -8198,15 +8198,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!can_wait(*child)) {
         return abi::kErrPerm;
     }
-    if (child->state == TaskState::kExited) {
-        if (child->running_on_cpu != -1) {
-            if (g_hal && g_hal->ipi_send) {
-                __atomic_store_n(&g_per_cpu[child->running_on_cpu].need_resched, 1u, __ATOMIC_RELEASE);
-                g_hal->ipi_send(static_cast<hal::CpuId>(child->running_on_cpu));
-            }
-            *should_resched = true;
-            return abi::kErrAgain;
-        }
+    if (is_over(*child)) {
         const int32_t code = static_cast<int32_t>(child->exit_code);
         const uint32_t ticks = child->cpu_ticks + child->child_cpu_ticks;
         if ((sqe.op_flags & abi::kWaitCpuTicks) &&
