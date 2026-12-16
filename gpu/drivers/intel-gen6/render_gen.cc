@@ -18,8 +18,8 @@ const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen60 = {
         .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10, .max_gather_comps = 1,
         .max_units = 16,
-        .geometry = false, .stream_out = false, .cube_arrays = false, .surface_swizzle = false, .copy_consts = false,
-        .any_restart = false, .zs_combined = true, .logic_int = false,
+        .cube_arrays = false, .surface_swizzle = false, .copy_consts = false,
+        .any_restart = false, .zs_combined = true, .logic_int = false, .gs_streams = true,
     };
     return d.snb() ? kGen60 : kGen75;
 }
