@@ -1876,6 +1876,8 @@ bool blit_formats(PipeFmt df, PipeFmt sf, bool raw, uint32_t& dfmt, uint32_t& sf
         dfmt = sfmt = raw_2d_fmt(fi.bytes > 4 ? 4 : fi.bytes);
         return true;
     }
+    // the 2D engine neither decodes nor encodes sRGB
+    if (P::fmt_info(df).srgb != fi.srgb) return false;
     dfmt = tex_fmt(df).rt, sfmt = tex_fmt(sf).rt;
     if (!nv::g80::surf_2d(dfmt) || !nv::g80::surf_2d(sfmt)) return false;
     if (dfmt == sfmt) return true;
@@ -1908,7 +1910,7 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
         resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
     }
     const P::FmtInfo &df = P::fmt_info(dv.fmt), &sf = P::fmt_info(sv.fmt);
-    if (!src.pitch || df.kind == P::kDepth || sf.kind == P::kDepth || df.srgb || sf.srgb ||
+    if (!src.pitch || df.kind == P::kDepth || sf.kind == P::kDepth ||
         P::fmt_is_integer(dv.fmt) != P::fmt_is_integer(sv.fmt))
         return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = blit_fp(d);
