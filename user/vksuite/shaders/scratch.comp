@@ -1,0 +1,13 @@
+#version 450
+// Private arrays larger than the registers of a thread, with indices only known at run time
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer O { uint v[]; } o;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uvec4 a[48];
+    for (uint i = 0u; i < 48u; ++i) a[i] = uvec4(id, i, id ^ i, id * i);
+    for (uint i = 0u; i < 96u; ++i) a[(i * 7u + id) % 48u] += a[(i * 5u + id / 64u) % 48u].yzwx;
+    uint h = 0u;
+    for (uint i = 0u; i < 48u; ++i) h = h * 31u + (a[i].x ^ a[i].y * 3u ^ a[i].z * 5u ^ a[i].w * 7u);
+    o.v[id] = h;
+}

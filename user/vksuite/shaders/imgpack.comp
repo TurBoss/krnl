@@ -1,0 +1,49 @@
+#version 450
+// Storage images of small and packed formats: one dispatch stores, the next one loads into a buffer
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(r8, binding = 0) uniform image2D un8;
+layout(rg8_snorm, binding = 1) uniform image2D sn8;
+layout(r16f, binding = 2) uniform image2D f16;
+layout(rg16f, binding = 3) uniform image2D ff16;
+layout(r16_snorm, binding = 4) uniform image2D sn16;
+layout(rgba16, binding = 5) uniform image2D un16;
+layout(rgb10_a2, binding = 6) uniform image2D un10;
+layout(r11f_g11f_b10f, binding = 7) uniform image2D f11;
+layout(r8i, binding = 8) uniform iimage2D i8;
+layout(r16ui, binding = 9) uniform uimage2D u16;
+layout(rg16i, binding = 10) uniform iimage2D i16;
+layout(rgb10_a2ui, binding = 11) uniform uimage2D u10;
+layout(std430, binding = 12) buffer O { uvec4 v[]; } o;
+layout(push_constant) uniform P { uint pass; } pc;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(un8);
+    int x = p.x, y = p.y;
+    if (pc.pass == 0u) {
+        imageStore(un8, p, vec4(x * 7, 9, 9, 9) / 255.0);
+        imageStore(sn8, p, vec4((x - 16) * 8, (y - 16) * 8, 9, 9) / 127.0);
+        imageStore(f16, p, vec4(float(x - 16) * 0.125 + float(y), 9, 9, 9));
+        imageStore(ff16, p, vec4(float(x) * 0.25, float(y) * -1024.0, 9, 9));
+        imageStore(sn16, p, vec4(x * 1000 - y, 9, 9, 9) / 32767.0);
+        imageStore(un16, p, vec4(x * 2000, y * 2000, 70000, 1) / 65535.0);
+        imageStore(un10, p, vec4(vec3(x * 33, y * 33, 2000) / 1023.0, float(x & 3) / 3.0));
+        imageStore(f11, p, vec4(float(x) * 0.5, float(y) * 2.0, (y & 1) != 0 ? -1.0 : 0.25, 9));
+        imageStore(i8, p, ivec4(x - 20 - y, 9, 9, 9));
+        imageStore(u16, p, uvec4(x * 2000 + y, 9, 9, 9));
+        imageStore(i16, p, ivec4((x - 16) * 2000, y * -1000, 9, 9));
+        imageStore(u10, p, uvec4(x * 33, y * 33, x + y, y & 3));
+        return;
+    }
+    uint at = uint(y * size.x + x) * 12u;
+    o.v[at] = floatBitsToUint(imageLoad(un8, p));
+    o.v[at + 1u] = floatBitsToUint(imageLoad(sn8, p));
+    o.v[at + 2u] = floatBitsToUint(imageLoad(f16, p));
+    o.v[at + 3u] = floatBitsToUint(imageLoad(ff16, p));
+    o.v[at + 4u] = floatBitsToUint(imageLoad(sn16, p));
+    o.v[at + 5u] = floatBitsToUint(imageLoad(un16, p));
+    o.v[at + 6u] = floatBitsToUint(imageLoad(un10, p));
+    o.v[at + 7u] = floatBitsToUint(imageLoad(f11, p));
+    o.v[at + 8u] = uvec4(imageLoad(i8, p));
+    o.v[at + 9u] = imageLoad(u16, p);
+    o.v[at + 10u] = uvec4(imageLoad(i16, p));
+    o.v[at + 11u] = imageLoad(u10, p);
+}
