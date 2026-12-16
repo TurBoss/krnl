@@ -21,12 +21,12 @@ struct VarKey {
     uint16_t swizzle[eu::kMaxTexUnits] = {}; // channel selects the surfaces do not have (CgOptions::tex_swizzle)
     // Geometry programs with HwCaps::gs_streams
     uint8_t pass = 0;               // 1 + GsPrim: eu::stream_pass() of a vertex shader
-    bool polygon = false, pv_first = false;
+    bool polygon = false, pv_first = false, strip = false; // CgOptions::gs_*
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
-               polygon == k.polygon && pv_first == k.pv_first;
+               polygon == k.polygon && pv_first == k.pv_first && strip == k.strip;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
@@ -141,7 +141,8 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     o.pull_bufs = key.pull;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) o.tex_swizzle[u] = key.swizzle[u];
     if (linked) o.prev_vue = &v->prev;
-    if (ns) o.streams = &v->streams, o.pv_first = key.pv_first, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
+    if (ns) o.streams = &v->streams, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
+    o.pv_first = key.pv_first, o.gs_strip = key.strip;
     if (images) o.images = images->access;
     if (!ok || !(v->sh = shader_create(d, key.clamp || key.pass ? m : ir, o))) return gpu::destroy(v), nullptr;
     (void)p->variants.push(v);
@@ -253,6 +254,9 @@ bool restart_ok(const Device& d, const P::State& st, const P::Draw& dr) {
     const uint32_t ones = st.ib.index_bytes < 4 ? (1u << (8 * st.ib.index_bytes)) - 1 : ~0u;
     if (st.ib.restart_index != ones) return no(d, "primitive restart index", st.ib.restart_index);
     switch (dr.prim) {
+    case abi::PipePrim::kTriangleStripAdj: // the parity of a triangle in its strip is not known
+        if (!st.gs || !hw_caps(d).gs_streams) return true;
+        [[fallthrough]];
     case abi::PipePrim::kLineLoop:
     case abi::PipePrim::kTriangleFan:
     case abi::PipePrim::kQuads:
@@ -367,12 +371,20 @@ bool setup_stream_index(Device& d, DrawSetup& s, uint32_t vertices) {
     return true;
 }
 
+// Key of the geometry shader for a draw
+VarKey gs_key(const Device& d, const P::State& st, const P::Draw& dr) {
+    VarKey k = stage_key(d, st, P::kStageGs, st.gs);
+    k.strip = hw_caps(d).gs_streams && (dr.prim == abi::PipePrim::kTriangleStrip || dr.prim == abi::PipePrim::kTriangleStripAdj);
+    k.pv_first = k.strip && st.rs.flags & abi::kPipeRsFlatFirst;
+    return k;
+}
+
 // Geometry program of a draw that writes streams, with or without a geometry shader
 HwShader* stream_program(Device& d, const P::State& st, const P::Draw& dr, DrawSetup& s) {
     gpu::Vec<eu::StreamOut> out;
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
         if (!out.push({st.so.decl[i].sem, st.so.decl[i].index, st.so.decl[i].first})) return nullptr;
-    VarKey key = st.gs ? stage_key(d, st, P::kStageGs, st.gs) : VarKey{};
+    VarKey key = st.gs ? gs_key(d, st, dr) : VarKey{};
     key.pv_first = st.rs.flags & abi::kPipeRsFlatFirst;
     if (st.gs) return st.gs_ir ? variant(d, ps(st.gs), *st.gs_ir, key, s.vs->prog.vue, nullptr, &out) : nullptr;
     const bool points = dr.prim == abi::PipePrim::kPoints;
@@ -390,7 +402,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     const bool streams = st.so.nbuf && hw_caps(d).gs_streams;
     if (st.gs && st.gs_ir) s.gs_in = st.gs_ir->gs_in, s.gs_out = st.gs_ir->gs_out;
     if (streams) s.gs = stream_program(d, st, dr, s);
-    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, stage_key(d, st, P::kStageGs, st.gs), s.vs->prog.vue);
+    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, gs_key(d, st, dr), s.vs->prog.vue);
     if ((st.gs || streams) && !s.gs) return no(d, "geometry program variant");
     if (s.gs) s.gs_stage = gs_stage;
     if (st.gs && !setup_stage(d, st, P::kStageGs, *s.gs, *gs_stage)) return false;
