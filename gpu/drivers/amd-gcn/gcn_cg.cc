@@ -722,6 +722,13 @@ struct Cg {
     bool emit_mem(const S::Inst& ins);
     bool emit_img(const S::Inst& ins);
 
+    // V# of a texel buffer unit, in place of its T#
+    Opd texbuf_desc(uint8_t unit) {
+        meta.tex_mask |= 1u << unit;
+        const Opd v = smrd(kSmLoad4, tab_ptr(), unit * kGcnTexDwords * 4u, 4);
+        wait_lgkm();
+        return v;
+    }
     // T# (and S#) of a unit as S vregs
     void tex_desc(uint8_t unit, bool sampler, Opd& t, Opd& s) {
         meta.tex_mask |= 1u << unit;
@@ -1501,6 +1508,15 @@ bool Cg::emit_fetch(const S::Inst& ins) {
     uint8_t n = nc;
     if (lod) slot[n++] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 0), false);
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
+    if (ins.target == S::TexTarget::kBuffer) { // typed load by index: 0 past NUM_RECORDS
+        const Opd res = R(vreg(Rc::kV, 4, 1));
+        mubuf(kBufLoadFmt4, res, vgpr(slot[0]), texbuf_desc(ins.unit), H(kInl0), 0, kFIdxen);
+        wait_vm();
+        for (uint8_t k = 0; k < 4; ++k)
+            if ((ins.dst.mask >> k) & 1u) write(k, R(res.v, k), false);
+        commit_dst(ins.dst);
+        return ok;
+    }
     const Opd addr = collect(slot, n);
     Opd t, s;
     tex_desc(ins.unit, false, t, s);
@@ -1518,6 +1534,14 @@ bool Cg::emit_size(const S::Inst& ins) {
     if (!g.ok || ins.unit >= kGcnTexUnits) return false;
     const Opd lod = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, 0), false);
     if (!ok || !plan_dst(ins.dst)) return false;
+    if (ins.target == S::TexTarget::kBuffer) { // elements: V# NUM_RECORDS
+        const Opd v = texbuf_desc(ins.unit);
+        const Opd res[4] = {R(v.v, 2), H(kInl0), H(kInl0), H(kInl0)};
+        for (uint8_t k = 0; k < 4; ++k)
+            if ((ins.dst.mask >> k) & 1u) write(k, res[k], false);
+        commit_dst(ins.dst);
+        return ok;
+    }
     Opd t, s;
     tex_desc(ins.unit, false, t, s);
     auto w = [&](uint8_t k) { return R(t.v, k); };

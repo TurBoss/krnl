@@ -336,6 +336,11 @@ constexpr uint32_t  kGcnImgFmt32_32_32_32       = 14u;
 constexpr uint32_t  kGcnImgFmt5_6_5             = 16u;
 constexpr uint32_t  kGcnImgFmt1_5_5_5           = 17u;
 constexpr uint32_t  kGcnImgFmt4_4_4_4           = 19u;
+constexpr uint32_t  kGcnImgFmt10_11_11          = 6u;
+constexpr uint32_t  kGcnImgFmt5_9_9_9           = 34u;
+constexpr uint32_t  kGcnImgFmtBc1               = 35u; // BC2 .. BC5 follow
+// Texel buffer elements: index * stride of 16-byte texels stays within the 32-bit MUBUF address
+constexpr uint32_t  kGcnMaxTexelBuffer          = 1u << 27;
 
 constexpr uint32_t  kGcnImgType1D               = 8u;  // SQ_RSRC_IMG_TYPE (gfx6.json)
 constexpr uint32_t  kGcnImgType2D               = 9u;
@@ -445,23 +450,26 @@ constexpr uint32_t  kGcnTileLinearAligned       = 8u; // GB_TILE_MODE8: ARRAY_LI
 // pow2-padded, later levels from the level 0 pitch; pitch in max(8, 64 / bpe) texel steps until a slice is a
 // multiple of max(64, 256 / bpe) texels; slices pow2-padded in number; levels 256-byte aligned. slices: stored
 // layers (6 per cube), or the 3D depth halved per level. Offsets from the texture start, at the slice of layer.
+// Compressed formats (blk 4): sizes pow2-padded in texels, then whole blocks; pitches and rows in blocks (elements).
 struct GcnTexLevel {
     uint32_t pitch_px = 0, height = 0, base_pitch_px = 0;
     uint64_t off = 0, slice_bytes = 0, total = 0;
 };
 inline bool gcn_tex_level(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
-                          uint32_t level, uint32_t layer, GcnTexLevel& o) {
+                          uint32_t level, uint32_t layer, GcnTexLevel& o, uint32_t blk = 1u) {
     o = {};
     if (!bpe || bpe > 16u || (bpe & (bpe - 1u)) || !width || !height || !slices || !levels || levels > 16u ||
-        level >= levels || width > 16384u || height > 16384u || slices > 16384u)
+        level >= levels || width > 16384u || height > 16384u || slices > 16384u || (blk != 1u && blk != 4u))
         return false;
     const uint32_t pitch_align = 64u / bpe > 8u ? 64u / bpe : 8u, slice_align = 256u / bpe > 64u ? 256u / bpe : 64u;
     uint64_t size = 0;
     uint32_t base = 0;
     for (uint32_t l = 0; l < levels; ++l) {
-        uint32_t w = l ? (base >> l ? base >> l : 1u) : width, h = height >> l ? height >> l : 1u;
+        const uint32_t base_px = base * blk;
+        uint32_t w = l ? (base_px >> l ? base_px >> l : 1u) : width, h = height >> l ? height >> l : 1u;
         uint32_t n = is3d ? (slices >> l ? slices >> l : 1u) : slices;
         if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h), n = gcn_next_pow2(n);
+        w = (w + blk - 1u) / blk, h = (h + blk - 1u) / blk;
         uint32_t p = (w + pitch_align - 1u) & ~(pitch_align - 1u);
         while ((uint64_t{p} * h) % slice_align) p += pitch_align;
         if (!l) base = p;
