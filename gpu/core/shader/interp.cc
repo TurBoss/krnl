@@ -17,7 +17,7 @@ constexpr uint32_t kNone = 0xffffffffu;
 struct DSrc {
     uint8_t kind = kSNone, mod = 0, rel_comp = 0;
     uint8_t swz[4] = {0, 1, 2, 3};
-    uint32_t idx = 0, rel = 0, lo = 0, hi = 0;
+    uint32_t idx = 0, rel = 0, lo = 0, hi = 0, stride = 1; // rel counts strides
 };
 
 struct DDst {
@@ -96,7 +96,7 @@ bool decode_src(const Module& m, const Program& p, const Src& s, bool mods, DSrc
     d.mod = mods ? static_cast<uint8_t>((s.abs ? kModAbs : 0) | (s.neg ? kModNeg : 0)) : 0;
     d.rel_comp = s.rel_comp & 3;
     d.rel = s.rel;
-    const uint32_t in_base = m.temps, out_base = m.temps + static_cast<uint32_t>(m.inputs.size());
+    const uint32_t nin = static_cast<uint32_t>(m.inputs.size()), in_base = m.temps, out_base = in_base + nin * p.info.vertices;
     switch (s.file) {
     case File::kNone: d.kind = kSNone; return true;
     case File::kTemp:
@@ -107,7 +107,12 @@ bool decode_src(const Module& m, const Program& p, const Src& s, bool mods, DSrc
         }
         d.kind = kSRegRel;
         return array_of(m, s.index, d.lo, d.hi);
-    case File::kInput: d.kind = kSReg, d.idx = in_base + s.index; return s.rel == kNoRel;
+    case File::kInput:
+        d.kind = kSReg, d.idx = in_base + s.index;
+        if (m.stage != Stage::kGeometry) return s.rel == kNoRel;
+        d.idx += s.buf * nin;
+        if (s.rel != kNoRel) d.kind = kSRegRel, d.stride = nin, d.lo = in_base, d.hi = out_base;
+        return s.buf < p.info.vertices;
     case File::kOutput: d.kind = kSReg, d.idx = out_base + s.index; return s.rel == kNoRel;
     case File::kImm: d.kind = kSUni, d.idx = s.index; return s.rel == kNoRel;
     case File::kConst: {
@@ -122,7 +127,7 @@ bool decode_src(const Module& m, const Program& p, const Src& s, bool mods, DSrc
     return false;
 }
 
-bool decode_dst(const Module& m, const Dst& s, bool sat, DDst& d) {
+bool decode_dst(const Module& m, const Program& p, const Dst& s, bool sat, DDst& d) {
     d.mask = s.mask & kMaskAll;
     d.sat = sat && s.sat;
     d.rel_comp = s.rel_comp & 3;
@@ -138,7 +143,7 @@ bool decode_dst(const Module& m, const Dst& s, bool sat, DDst& d) {
         d.kind = kDRegRel;
         return array_of(m, s.index, d.lo, d.hi);
     case File::kOutput:
-        d.kind = kDReg, d.idx = m.temps + static_cast<uint32_t>(m.inputs.size()) + s.index;
+        d.kind = kDReg, d.idx = m.temps + static_cast<uint32_t>(m.inputs.size()) * p.info.vertices + s.index;
         return s.rel == kNoRel;
     default: return false;
     }
@@ -218,7 +223,7 @@ __attribute__((always_inline)) inline void fetch(const DSrc& s, uint32_t fm, con
     case kSRegRel:
     case kSUniRel:
         for (uint32_t l = 0; l < kLanes; ++l) {
-            const uint32_t i = s.idx + R[s.rel].v[s.rel_comp][l];
+            const uint32_t i = s.idx + R[s.rel].v[s.rel_comp][l] * s.stride;
             const bool ok = i - s.lo < s.hi - s.lo;
             for (uint32_t c = 0; c < 4; ++c)
                 if (fm >> c & 1)
@@ -288,6 +293,8 @@ Program* create(const Module& m) {
     inf.inputs = static_cast<uint32_t>(m.inputs.size()), inf.outputs = static_cast<uint32_t>(m.outputs.size());
     for (uint32_t k = 0; k < 3; ++k) inf.local_size[k] = m.local_size[k];
     inf.shared_bytes = m.shared_bytes;
+    inf.gs_in = m.gs_in, inf.gs_out = m.gs_out, inf.gs_max_vertices = m.gs_max_vertices;
+    inf.vertices = m.stage == Stage::kGeometry ? gs_prim_vertices(m.gs_in) : 1;
     p->ins.append(m.inputs.data(), m.inputs.size());
     p->outs.append(m.outputs.data(), m.outputs.size());
     p->imm.append(m.imm.data(), m.imm.size());
@@ -330,7 +337,7 @@ Program* create(const Module& m) {
                 d.fm[i] = i == 0 ? (img ? 0xf : 0x1) : (in.op == Op::kStG || in.op == Op::kStS) ? fm : img && in.op == Op::kStImg ? 0xf : 0x1;
         }
         const bool st_op = in.op == Op::kStG || in.op == Op::kStS || in.op == Op::kStImg;
-        if (oi.cls != OpClass::kCtl) ok = ok && decode_dst(m, in.dst, float_result(in.op), d.d) && (st_op || d.d.kind != kDNone);
+        if (oi.cls != OpClass::kCtl) ok = ok && decode_dst(m, *p, in.dst, float_result(in.op), d.d) && (st_op || d.d.kind != kDNone);
         inf.barrier |= in.op == Op::kBarrier;
         inf.kills |= in.op == Op::kKill;
         inf.derivs |= in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxp ||
@@ -351,10 +358,18 @@ const Info& info(const Program* p) { return p->info; }
 const Io& input(const Program* p, uint32_t i) { return p->ins[i]; }
 const Io& output(const Program* p, uint32_t i) { return p->outs[i]; }
 
+uint32_t find_output(const Program* p, Sem sem, uint8_t index) {
+    for (uint32_t o = 0; o < p->info.outputs; ++o)
+        if (p->outs[o].sem == sem && p->outs[o].index == index) return o;
+    return ~0u;
+}
+
+Reg* Machine::in(uint32_t i, uint32_t vertex) { return file_.data() + in_base_ + vertex * p_->info.inputs + i; }
+
 bool Machine::bind(const Program* p) {
     p_ = p;
     const Info& inf = p->info;
-    in_base_ = inf.temps, out_base_ = inf.temps + inf.inputs;
+    in_base_ = inf.temps, out_base_ = inf.temps + inf.inputs * inf.vertices;
     if (!file_.resize(out_base_ + inf.outputs) || !uni_.resize(size_t{p->uni_vec4s} * 4) ||
         !stack_.resize(p->depth ? p->depth : 1))
         return false;
@@ -630,6 +645,11 @@ bool Machine::resume() {
                 waiting = true;
                 goto out;
             }
+            continue;
+        case Op::kEmit:
+        case Op::kEndPrim:
+            if (emit_) emit_(emit_user_, exec, in.op == Op::kEndPrim);
+            ++pc;
             continue;
         case Op::kLdG:
         case Op::kLdS:

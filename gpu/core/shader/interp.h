@@ -50,6 +50,8 @@ struct MemReq {
     Reg* dst;
 };
 using MemFn = void (*)(void* user, const MemReq& req);
+// Geometry shaders: EmitVertex (the outputs hold the vertex) or, with end set, EndPrimitive in the given lanes
+using EmitFn = void (*)(void* user, uint32_t lanes, bool end);
 
 struct Program;
 
@@ -64,10 +66,13 @@ struct Info {
     bool color0_all;                               // FS: kColor 0 goes to every render target
     bool barrier;                                  // CS: has Barrier instructions
     uint32_t local_size[3], shared_bytes;          // CS: workgroup size and shared memory
+    GsPrim gs_in, gs_out;                          // GS: primitive types and vertex limit
+    uint32_t gs_max_vertices, vertices;            // vertices: input registers per input, 1 except for a GS
 };
 const Info& info(const Program* p);
 const Io& input(const Program* p, uint32_t i);
 const Io& output(const Program* p, uint32_t i);
+uint32_t find_output(const Program* p, Sem sem, uint8_t index); // ~0u if not written
 
 class Machine {
 public:
@@ -81,8 +86,9 @@ public:
     void set_cbuf(uint16_t binding, const uint8_t* bytes, uint64_t n);
     void set_tex(TexFn fn, void* user) { tex_ = fn, tex_user_ = user; }
     void set_mem(MemFn fn, void* user) { mem_ = fn, mem_user_ = user; }
+    void set_emit(EmitFn fn, void* user) { emit_ = fn, emit_user_ = user; }
 
-    Reg* in(uint32_t i) { return file_.data() + in_base_ + i; }
+    Reg* in(uint32_t i, uint32_t vertex = 0);
     Reg* out(uint32_t i) { return file_.data() + out_base_ + i; }
 
     // Runs the lanes in `lanes` (quad: fragment 2x2 quad semantics). Outputs are zeroed first.
@@ -120,6 +126,8 @@ private:
     State s_;
     MemFn mem_ = nullptr;
     void* mem_user_ = nullptr;
+    EmitFn emit_ = nullptr;
+    void* emit_user_ = nullptr;
     const Program* p_ = nullptr;
     Vec<Reg> file_;     // temps | inputs | outputs
     Vec<uint32_t> uni_; // immediates | constant buffers, 4 words per vec4
