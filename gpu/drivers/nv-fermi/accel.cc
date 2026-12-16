@@ -4,6 +4,7 @@
 
 #include "accel.h"
 #include "sm20.h"
+#include "cg/sm20_cg.h"
 #include "core/mem.h"
 
 #include "usr/usr.h"
@@ -712,6 +713,35 @@ void emit_fixed_defaults(Pb& pb) {
         pb.sq(k3d, 0x1c00, 0, 0, 0, 0);
 }
 
+// Mesa nvc0_screen_resize_tls_area: l[] of 32 threads plus a 0x200 call stack per warp, 48 warps per MP
+namespace {
+uint64_t tls_bytes(const Device& d, uint32_t thread) {
+    const uint64_t per_mp = ((thread * 32ull + 0x200) * 48 + 0x7fff) & ~0x7fffull;
+    return (per_mp * d.gr.topo.tpc_total + 0x1ffff) & ~0x1ffffull;
+}
+} // namespace
+
+// Draws in flight use the old area: it is released once the GPU is idle, TEMP_ADDRESS / TEMP_SIZE follow.
+bool tls_reserve(Device& d, uint32_t bytes) {
+    Accel& a = *d.accel;
+    if (bytes <= a.tls_thread) return true;
+    if (bytes > kSm20LocalMax) return false;
+    if (!fence_wait(d, fence_emit(d))) return false;
+    const uint64_t old = a.tls.size;
+    d.gpu_heap.release(a.tls.vram, old);
+    Mem m = d.alloc(d.gpu_heap, tls_bytes(d, bytes), 0x20000);
+    const bool grown = static_cast<bool>(m);
+    if (!grown) m = d.alloc(d.gpu_heap, old, 0x20000);
+    if (!m) return d.fail("accel: TLS area lost");
+    a.tls = m;
+    if (grown) a.tls_thread = bytes;
+    Pb pb(d, 6);
+    if (!pb.ok()) return false;
+    pb.sq(k3d, 0x0790, hi(m.va()), lo(m.va()), static_cast<uint32_t>(m.size >> 32), static_cast<uint32_t>(m.size));
+    if (grown) d.log("accel: TLS area grown to ", bytes, " bytes per thread");
+    return grown;
+}
+
 bool accel_init(Device& d) {
     auto* a = gpu::make<Accel>();
     if (!a) return d.fail("accel: no memory");
@@ -720,14 +750,11 @@ bool accel_init(Device& d) {
     if (!a->tex_seq) return d.fail("accel: no memory");
     for (uint32_t i = 0; i < kTexAccel; ++i) a->tex_seq[i] = 0;
 
-    // TLS as Mesa sizes it: 2 KiB per thread, 48 warps per MP, one block per TPC
-    const uint64_t per_mp = ((kTlsThreadBytes * 32ull + 0x200) * 48 + 0x7fff) & ~0x7fffull;
-    const uint64_t tls = (per_mp * d.gr.topo.tpc_total + 0x1ffff) & ~0x1ffffull;
     a->code = d.alloc(d.cpu_heap, kCodeSize + kCodePad, 0x1000);
     a->txc = d.alloc(d.cpu_heap, 0x20000, 0x1000);
     a->cb = d.alloc(d.cpu_heap, cb::kSize, 0x100);
     a->runout = d.alloc(d.cpu_heap, 0x100, 0x100);
-    a->tls = d.alloc(d.gpu_heap, tls, 0x20000);
+    a->tls = d.alloc(d.gpu_heap, tls_bytes(d, a->tls_thread), 0x20000);
     a->vab = d.alloc(d.gpu_heap, 1ull << 20, 0x20000);
     if (!a->code || !a->txc || !a->cb || !a->runout || !a->vtx.init(d, d.cpu_heap, kVtxSegShift, kVtxSegs) || !a->tls ||
         !a->vab)

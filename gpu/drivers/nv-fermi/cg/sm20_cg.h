@@ -19,6 +19,9 @@ namespace fb::nvf {
 //    FP kFragCoord.y and kPointCoord.y (t) are transformed with these.
 //  - IR sampler unit u uses TIC index u and TSC index u.
 //  - Varyings by semantic: sm20_attr_addr(). FP colour output n goes to render target n.
+// l[] per thread: Mesa nvc0_screen_resize_tls_area refuses (l[] * 32 + call stack) per warp of 1 MiB or more
+inline constexpr uint32_t kSm20LocalMax = (0x100000 - 0x200) / 32 & ~0xfu;
+
 struct Sm20Options {
     uint32_t max_gprs = 63;          // R0..R62 (R63 is RZ); raised to cover the FP output registers
     uint32_t max_local_bytes = 2048; // l[] per thread available in the driver's TLS

@@ -13,11 +13,12 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     if (ir.stage != gpu::shader::Stage::kVertex && ir.stage != gpu::shader::Stage::kFragment)
         return nv::no(d, "shader stage", nv::ev(ir.stage)), nullptr;
     Sm20Options o;
-    o.max_local_bytes = kTlsThreadBytes;
+    o.max_local_bytes = kSm20LocalMax;
     o.color0_broadcast = ir.color0_all;
     Sm20Program sp;
     const char* err = nullptr;
     if (!sm20_compile(ir, o, sp, &err)) return nv::no(d, err ? err : "SM20 compile"), nullptr;
+    if (!tls_reserve(d, sp.local_bytes)) return nv::no(d, "no VRAM for the program's local memory", sp.local_bytes), nullptr;
     const uint64_t bytes = sp.code.size() * 4ull;
     // SP_START_ID must be 0x40 aligned; RangeHeap rounds sizes to 256 bytes.
     const uint64_t off = a.code_heap.alloc(bytes, 0x100);
