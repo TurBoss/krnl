@@ -1502,14 +1502,21 @@ void Isel::flow(const Inst& in, size_t idx) {
                 break;
             }
         break;
-    case Op::kKill:
-        if (in.src[0].file == File::kNone) {
-            L_.put(g80::flow(kDiscard, true));
-        } else {
+    case Op::kKill: {
+        // discard ends the invocation (fs-discard-exit-2 loops forever in a discarded lane otherwise); exit takes
+        // every active lane whatever its predicate, so a conditional one branches around it
+        const bool cond = in.src[0].file != File::kNone;
+        uint32_t l_skip = 0;
+        if (cond) {
             const uint8_t cc = cond_ne0(src(in, 0, 0));
-            L_.put(with_pred(g80::flow(kDiscard, true), kSetTrue(cc)));
+            l_skip = L_.label();
+            L_.put(with_pred(g80::flow(kBra, true), kSetFalse(cc)), Kind::kBra, l_skip);
         }
+        L_.put(g80::flow(kDiscard, true));
+        L_.put(set_exit(nop()), Kind::kExit);
+        if (cond) L_.place(l_skip);
         break;
+    }
     case Op::kRet: exit_seq(); break;
     default: break;
     }
