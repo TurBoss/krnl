@@ -164,6 +164,11 @@ What still wakes an idle machine:
 | `net-srv`: link state and timers (`net/net-srv/iface.cc`) | 500 ms |
 | `usb-srv`: root ports of UHCI, OHCI and EHCI controllers; xHCI reports changes itself | 250 ms |
 | `cons-srv`: UART, until its first interrupts have arrived | 1 s |
+| `usb-srv`: a USB controller without a working interrupt, while transfers wait on it | 10 ms |
+
+`usb-srv` tests the interrupt of a controller with three transfers when it finds the first device there. Before that, a
+keyboard nobody used or a controller without devices had it look every 10 ms: 87 wakeups per second, now 4 (QEMU q35,
+EHCI with two UHCI companions).
 
 `/proc/cpuidle` counts the wakeups of each CPU (`wake=`), `/proc/perf` the switches to each task. A remote shell that
 reads them adds wakeups of its own.

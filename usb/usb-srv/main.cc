@@ -454,8 +454,8 @@ int32_t handle(const abi::IpcMsg& m) {
 
 // --- Main loop ---
 
-bool pending() {
-    for (const Pipe* p = g_pipes; p; p = p->next) if (p->dev && p->pipe.tail != p->pipe.head) return true;
+bool pending(const Host* h) {
+    for (const Pipe* p = g_pipes; p; p = p->next) if (p->dev && p->dev->host == h && p->pipe.tail != p->pipe.head) return true;
     return false;
 }
 
@@ -500,8 +500,9 @@ int32_t receive(const abi::Sqe& recv) {
         uint32_t now = now_ms();
         bool polled = false, unsure = false, announced = true;
         for (const Host* h = g_hosts; h; h = h->next) {
-            polled |= h->polled();
-            unsure |= !h->irq_seen;
+            const bool active = pending(h);
+            polled |= active && h->polled();
+            unsure |= active && !h->irq_seen;
             announced &= h->irq_seen && h->hcd->ports_event;
         }
         const uint32_t every = announced ? kCheckAnnouncedMs : kCheckMs;
@@ -511,9 +512,8 @@ int32_t receive(const abi::Sqe& recv) {
             hosts_check();
             checked = now = now_ms();
         }
-        const bool active = pending();
         if (g_progress && polled) g_hot_until = now + kHotMs;
-        const bool hot = polled && active && static_cast<int32_t>(g_hot_until - now) > 0;
+        const bool hot = polled && static_cast<int32_t>(g_hot_until - now) > 0;
 
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), abi::kIpcRecvNoWait, 9);
         bool blocking = false;
@@ -524,7 +524,7 @@ int32_t receive(const abi::Sqe& recv) {
             look = hosts_changed();
             blocking = !service_all() && !look;
             if (blocking) {
-                const uint32_t check = every - (now - checked), wait = active && (polled || unsure) ? kPollMs : check;
+                const uint32_t check = every - (now - checked), wait = polled || unsure ? kPollMs : check;
                 bool irq = false;
                 for (const Host* h = g_hosts; h; h = h->next) irq |= h->hcd->irq_id != 0u;
                 recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u);
