@@ -72,6 +72,23 @@ each; GL_BLEND and some interpolations take both. The G200 has one unit with fix
 where its microcode is loaded, otherwise through the trapezoid registers with corners on whole pixels, without fog, a
 second texture, or stencil. Colour and depth buffer need the same pitch, a multiple of 32 pixels.
 
+## Radeon R100, RV100, RV200
+
+`state.h` makes register values of the state, `driver.cc` sends them and the vertices, through the ring where the command
+processor runs and through registers otherwise. Three texture units have a combiner each with all modes and the textures
+of all units as sources, and cube maps. The hardware lacks 3D textures, mipmaps of textures in other sizes than powers of
+two (`kPipeFixedRect` allows texture rectangles only), levels of cube maps, separate alpha blending and stencil state for
+back faces.
+
+Depth buffers of the R100 and RV200 are always tiled. The driver says so with `pipe_zs_size`, clears them with a
+rectangle of the 3D engine, and gpu-srv reads them for a client through `pipe_tex_read`. The triangle commands take them
+for linear, which is only right on the RV100 and for whole clears.
+
+Tested on a model of the card only. Not certain are: coordinates far outside of the target, the corners of pixels (Mesa's
+offset of 1/8), the address of a tiled pixel seen by the CPU, the bit order of the polygon stipple, the layout of DXT
+textures and cube maps, whether writing the address of a texture again is enough to drop it from the cache, anisotropic
+filters, 2D coordinates beyond the pitch for surfaces not aligned to 1 KiB, and targets with a depth buffer only.
+
 ## Drivers
 
 | Drivers | Change |
@@ -87,7 +104,7 @@ amd-r300, amd-r600 and intel-i965 have programmable hardware and can get shaders
 1. [x] State commands, caps, T&L layer with host tests against the software pipe
 2. [x] matrox-mga, host-tested only; the old hooks stay until step 5
 3. [ ] libGL sends the fixed-function state, its CPU vertex path and the second copy of textures are removed
-4. [ ] The other fixed-function drivers
+4. [ ] The other fixed-function drivers: ati-radeon done, host-tested only
 5. [ ] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
@@ -99,3 +116,5 @@ Before and after: Quake timedemo on every card at hand, gltest, glsuite.
 - `gpu/drivers/matrox-mga/test/run_mga.sh`: registers and vertices of the Matrox driver on a model of the card, pictures
   against the software pipe. The model shows errors in the state and in the use of the DMA buffers, not whether the
   register definitions are understood as the card does them.
+- `gpu/drivers/ati-radeon/test/run_radeon.sh`: the same for the Radeon, with and without the ring, on the three chips. The
+  model also reports work that does not wait for what is in a cache: 2D operations, texture reads and CPU reads.

@@ -1,0 +1,582 @@
+// Model of the Radeon R100 drawing engines for host tests, from the register definitions: command processor, 2D fills
+// and blits, triangles from immediate vertices, texture units, combiners, tiled depth, stencil and blending. It stands
+// for the documented behaviour, not for a real card: level of detail and precision are ideal.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace emu {
+
+struct Color {
+    double c[4]; // r, g, b, a
+};
+inline double sat(double v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+inline Color unpack(uint32_t argb) {
+    return {{(argb >> 16 & 255) / 255.0, (argb >> 8 & 255) / 255.0, (argb & 255) / 255.0, (argb >> 24) / 255.0}};
+}
+
+// One texture stage, PP_TXCBLEND and PP_TXABLEND. src: zero, current, diffuse, specular, constant, textures 0 to 2
+inline Color combine(uint32_t cb, uint32_t ab, const Color* src) {
+    auto op = [](uint32_t r, double a, double b, double c) {
+        a = r >> 15 & 1 ? 1 - a : a, b = r >> 16 & 1 ? 1 - b : b, c = r >> 17 & 1 ? 1 - c : c;
+        switch (r >> 18 & 7) {
+        case 0: return a * b + c;
+        case 1: return a * b - c;
+        case 2: return a * b + c - 0.5;
+        case 3: return a * (1 - c) + b * c;
+        default: return 0.0;
+        }
+    };
+    auto inv = [](uint32_t r, int slot, double v) { return r >> (15 + slot) & 1 ? 1 - v : v; };
+    Color o;
+    const double scale = 1 << (cb >> 21 & 3), scale_a = 1 << (ab >> 21 & 3);
+    auto rgb = [&](int slot, int k) {
+        const uint32_t s = cb >> (5 * slot) & 31;
+        return s / 2 > 7 ? 0.0 : src[s / 2].c[s & 1 ? 3 : k];
+    };
+    const bool dot = (cb >> 18 & 7) == 4;
+    double d = 0;
+    for (int k = 0; k < 3; ++k) d += (inv(cb, 0, rgb(0, k)) - 0.5) * (inv(cb, 1, rgb(1, k)) - 0.5);
+    for (int k = 0; k < 3; ++k) o.c[k] = sat(scale * (dot ? d : op(cb, rgb(0, k), rgb(1, k), rgb(2, k))));
+    auto alpha = [&](int slot) {
+        const uint32_t s = ab >> (4 * slot) & 15;
+        return s > 7 ? 0.0 : src[s].c[3];
+    };
+    o.c[3] = dot && !(ab & 1u << 12) ? o.c[0] : sat(scale_a * op(ab & ~(1u << 12), alpha(0), alpha(1), alpha(2)));
+    return o;
+}
+
+struct Card {
+    enum Chip { kR100, kRv100, kRv200 } chip = kRv100;
+    std::vector<uint8_t> vram;
+    uint32_t base = 0;                         // address of the memory for the engines
+    const uint8_t* ring = nullptr;             // system memory at bus address ring_pa
+    uint32_t ring_pa = 0, ring_dwords = 0, rptr = 0;
+    std::function<void(const std::string&)> error;
+
+    std::vector<uint32_t> reg = std::vector<uint32_t>(0x4000 / 4);
+    uint32_t stipple[32] = {}, stipple_at = 0;
+    std::vector<uint32_t> host; // HOST_DATA of a blit that waits for it
+    size_t host_need = 0;
+    std::vector<uint32_t> immediate; // vertices through SE_PORT_DATA0
+    size_t immediate_need = 0;
+    // What is in caches of the 3D engine and not in memory yet, whether an engine was waited for, and whether the CPU may
+    // read old data
+    bool color_dirty = false, depth_dirty = false, waited = true, hdp_stale = false;
+    std::set<uint32_t> targets; // addresses drawn to since the caches were written
+    uint32_t busy = 0;
+    uint64_t triangles = 0, pixels = 0, fills = 0, blits = 0, packets = 0, kicks = 0;
+
+    uint32_t R(uint32_t off) const { return reg[off / 4]; }
+    void fail(const char* f, uint32_t a = 0, uint32_t b = 0) {
+        char t[160];
+        snprintf(t, sizeof(t), f, a, b);
+        error(t);
+    }
+    bool clean() const { return !color_dirty && !depth_dirty && !hdp_stale; }
+
+    // --- registers ---
+    uint32_t read(uint32_t off) {
+        if (off == 0x0e40) return busy ? --busy, 64 | 1u << 31 : (waited = true, 64); // the FIFO is empty; idle after some reads
+        if (off == 0x0710) return rptr;
+        if (off == 0x325c || off == 0x3254 || off == 0x342c) return 0;
+        return R(off & 0x3ffc);
+    }
+    void write(uint32_t off, uint32_t v) {
+        if (off == 0x0714) return reg[off / 4] = v, run();
+        poke(off, v);
+    }
+    void run() {
+        ++kicks;
+        auto at = [&](uint32_t i) {
+            uint32_t v;
+            memcpy(&v, ring + (i & (ring_dwords - 1)) * 4, 4);
+            return v;
+        };
+        while (rptr != R(0x0714)) {
+            const uint32_t h = at(rptr), n = (h >> 16 & 0x3fff) + 1, left = (R(0x0714) - rptr) & (ring_dwords - 1);
+            ++packets;
+            if (h >> 30 == 2) {
+                rptr = (rptr + 1) & (ring_dwords - 1);
+                continue;
+            }
+            if (n + 1 > left) return fail("packet %x of %u dwords cut off", h, n + 1);
+            std::vector<uint32_t> w(n);
+            for (uint32_t i = 0; i < n; ++i) w[i] = at(rptr + 1 + i);
+            if (h >> 30 == 0) {
+                for (uint32_t i = 0; i < n; ++i) poke((h & 0x7fff) * 4 + (h & 0x8000 ? 0 : i * 4), w[i]);
+            } else if ((h >> 30) == 3 && (h >> 8 & 255) == 0x29) {
+                draw(w[0], w[1], w.data() + 2, n - 2);
+            } else {
+                return fail("packet %x", h);
+            }
+            rptr = (rptr + n + 1) & (ring_dwords - 1);
+        }
+        memcpy(const_cast<uint8_t*>(ring) + ring_dwords * 4, &rptr, 4);
+    }
+    void poke(uint32_t off, uint32_t v) {
+        if (off >= 0x4000 || (off & 3)) return fail("register %x", off);
+        static const std::set<uint32_t> k3d = {0x1c14, 0x1c18, 0x1c20, 0x1c24, 0x1c28, 0x1c2c, 0x1c38, 0x1c3c, 0x1c40, 0x1c44, 0x1c48, 0x1c4c, 0x1c50,
+                                               0x1cc8, 0x1ccc, 0x1d7c, 0x1d80, 0x1d84, 0x1db0, 0x1db4, 0x2080, 0x2084, 0x2140, 0x26c0, 0x26c4, 0x3254, 0x3258, 0x325c};
+        auto in = [off](uint32_t a, uint32_t b) { return off >= a && off <= b; };
+        if (in(0x1c00, 0x27ff) && !k3d.count(off) && !in(0x1c54, 0x1c98) && !in(0x1d04, 0x1d18) && !in(0x1d24, 0x1d2c) && !in(0x1d40, 0x1d48) &&
+            !in(0x1d98, 0x1dac) && !in(0x1dd0, 0x1de0) && !in(0x1e00, 0x1e24) && !in(0x2000, 0x203c))
+            return fail("3D register %x", off);
+        reg[off / 4] = v;
+        if (in(0x2000, 0x203c)) return vertex_data(v);
+        switch (off) {
+        case 0x0130: hdp_stale &= !(v & 1u << 27); break;
+        case 0x1438: break;
+        case 0x143c: blit_2d(); break;
+        case 0x17c0: case 0x17e0: host_data(v, off == 0x17e0); break;
+        case 0x1720: waited = (v & 3u << 16) == 3u << 16; break;
+        case 0x325c: if ((v & 15) == 15) color_dirty = false; break;
+        case 0x3254: if ((v & 5) == 5) depth_dirty = false; break;
+        case 0x1c5c: case 0x1c74: case 0x1c8c: cached[(off - 0x1c5c) / 24] = 0; break;
+        case 0x1cc8: stipple_at = v & 31; break;
+        case 0x1ccc: stipple[stipple_at++ & 31] = v; break;
+        case 0x2084:
+            immediate.clear(), immediate_need = size_t{v >> 16} * vertex_size(R(0x2080));
+            break;
+        default: break;
+        }
+        if (!color_dirty && !depth_dirty && waited) targets.clear();
+    }
+
+    // --- memory ---
+    size_t place(int64_t at, uint32_t n) {
+        if (at < base || at - base + n > static_cast<int64_t>(vram.size())) return fail("access outside of the memory, %x", static_cast<uint32_t>(at)), 0;
+        return static_cast<size_t>(at - base);
+    }
+    uint32_t load(int64_t at, uint32_t n) {
+        uint32_t v = 0;
+        memcpy(&v, &vram[place(at, n)], n);
+        return v;
+    }
+    void store(int64_t at, uint32_t v, uint32_t n) { memcpy(&vram[place(at, n)], &v, n), hdp_stale = true, ++pixels; }
+
+    // --- 2D ---
+    struct Rect2d {
+        int64_t at;
+        uint32_t pitch;
+    };
+    Rect2d rect(uint32_t r) const { return {static_cast<int64_t>(r & 0x3fffff) << 10, (r >> 22) * 64}; }
+    void dst_pixel(int x, int y, uint32_t v) {
+        const uint32_t n = (R(0x146c) >> 8 & 15) == 4 ? 2 : 4, m = R(0x16cc);
+        const Rect2d d = rect(R(0x142c));
+        if (x > 8191 || y > 8191) return fail("2D coordinates %u, %u", static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+        const int64_t at = d.at + int64_t{y} * d.pitch + int64_t{x} * n;
+        store(at, (v & m) | (load(at, n) & ~m), n);
+    }
+    void blit_2d() {
+        const uint32_t gmc = R(0x146c), dt = gmc >> 8 & 15, rop = gmc >> 16 & 255, src = gmc >> 24 & 7, n = dt == 4 ? 2 : 4;
+        const int w = static_cast<int>(R(0x143c) & 0xffff), h = static_cast<int>(R(0x143c) >> 16);
+        const int x = static_cast<int>(R(0x1438) & 0xffff), y = static_cast<int>(R(0x1438) >> 16);
+        if (color_dirty || depth_dirty || !waited) fail("2D operation while the 3D caches are dirty");
+        if (!(gmc & 2) || (dt != 4 && dt != 6)) return fail("DP_GUI_MASTER_CNTL %x", gmc);
+        if (rop == 0xf0) {
+            if ((gmc >> 4 & 15) != 13) return fail("brush of DP_GUI_MASTER_CNTL %x", gmc);
+            ++fills;
+            for (int j = 0; j < h; ++j)
+                for (int i = 0; i < w; ++i) dst_pixel(x + i, y + j, R(0x147c));
+        } else if (rop == 0xcc && src == 2) {
+            if (!(gmc & 1) || (gmc >> 12 & 3) != 3) return fail("source of DP_GUI_MASTER_CNTL %x", gmc);
+            ++blits;
+            const Rect2d s = rect(R(0x1428));
+            const int sx = static_cast<int>(R(0x1434) & 0xffff), sy = static_cast<int>(R(0x1434) >> 16), dx = R(0x16c0) & 1 ? 1 : -1, dy = R(0x16c0) & 2 ? 1 : -1;
+            for (int j = 0; j < h; ++j)
+                for (int i = 0; i < w; ++i) dst_pixel(x + i * dx, y + j * dy, load(s.at + int64_t{sy + j * dy} * s.pitch + int64_t{sx + i * dx} * n, n));
+        } else if (rop == 0xcc && src == 3) {
+            host.clear(), host_need = (static_cast<size_t>(w) * static_cast<size_t>(h) + 31) / 32, ++blits;
+            if ((w & 7) || (gmc >> 12 & 3) != 0 || !(R(0x16c4) & 1u << 24)) fail("host blit %x", gmc);
+        } else {
+            fail("DP_GUI_MASTER_CNTL %x", gmc);
+        }
+    }
+    void host_data(uint32_t v, bool last) {
+        if (host.size() >= host_need) return fail("host data without a blit");
+        host.push_back(v);
+        if ((host.size() == host_need) != last) return fail("host data: last word at %u of %u", static_cast<uint32_t>(host.size()), static_cast<uint32_t>(host_need));
+        if (!last) return;
+        const int w = static_cast<int>(R(0x143c) & 0xffff), h = static_cast<int>(R(0x143c) >> 16);
+        for (int i = 0; i < w * h; ++i)
+            dst_pixel(static_cast<int>(R(0x1438) & 0xffff) + i % w, static_cast<int>(R(0x1438) >> 16) + i / w,
+                      R(host[static_cast<size_t>(i) / 32] >> ((i & 31) ^ 7) & 1 ? 0x15d8 : 0x15dc));
+    }
+
+    // --- 3D ---
+    static uint32_t vertex_size(uint32_t fmt) {
+        static constexpr struct { uint32_t bit, n; } kPart[] = {{1, 1}, {8, 1}, {0x40, 1}, {0x80, 2}, {0x4000, 1}, {0x100, 2}, {0x200, 1}, {0x400, 2}, {0x800, 1}, {0x80000000, 1}};
+        uint32_t n = 2;
+        for (const auto& p : kPart) n += fmt & p.bit ? p.n : 0;
+        return n;
+    }
+    void vertex_data(uint32_t v) {
+        if (immediate.size() >= immediate_need) return fail("vertex data without a primitive");
+        immediate.push_back(v);
+        if (immediate.size() == immediate_need) draw(R(0x2080), R(0x2084), immediate.data(), static_cast<uint32_t>(immediate_need));
+    }
+    struct Vtx {
+        double x, y, z, w;
+        uint32_t argb, spec;
+        double st[3][2], q[3];
+    };
+    struct Tmu {
+        uint32_t filter, format, offset, cblend, ablend, factor, size, pitch, border, faces, face[5];
+        bool rect, cube;
+        int w, h; // of the first level
+    } tmu[3];
+    uint64_t cached[3] = {}; // of the first level as a unit has read it; 0 after its address was written
+    uint64_t content(uint32_t u) {
+        const Tmu& t = tmu[u];
+        const uint32_t fmt = t.format & 31;
+        const uint32_t bits = fmt == 6 ? 32 : fmt == 12 ? 4 : fmt >= 14 ? 8 : 16, n = (t.rect ? (t.pitch + 32) * static_cast<uint32_t>(t.h) : static_cast<uint32_t>(t.w * t.h) * bits / 8) & ~3u;
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < n; i += 4) h = (h ^ load(int64_t{t.offset} + i, 4)) * 1099511628211ull;
+        return h | 1;
+    }
+    void latch(uint32_t u) {
+        static constexpr uint32_t kFace[3] = {0x1dd0, 0x1e00, 0x1e14};
+        Tmu& t = tmu[u];
+        uint32_t* const kTo[6] = {&t.filter, &t.format, &t.offset, &t.cblend, &t.ablend, &t.factor};
+        for (uint32_t i = 0; i < 6; ++i) *kTo[i] = R(0x1c54 + u * 24 + i * 4);
+        t.size = R(0x1d04 + u * 8), t.pitch = R(0x1d08 + u * 8), t.border = R(0x1d40 + u * 4), t.faces = R(0x1d24 + u * 4);
+        for (uint32_t i = 0; i < 5; ++i) t.face[i] = R(kFace[u] + i * 4);
+        t.rect = t.format & 1u << 7, t.cube = t.format & 1u << 30;
+        t.w = t.rect ? static_cast<int>(t.size & 0x7ff) + 1 : 1 << (t.format >> 8 & 15), t.h = t.rect ? static_cast<int>(t.size >> 16 & 0x7ff) + 1 : 1 << (t.format >> 12 & 15);
+        if (!(R(0x1c38) & 16u << u)) return;
+        if (!(t.format & 1u << 31)) fail("unit %u without perspective", u);
+        if ((t.format >> 24 & 3) != u) fail("unit %u reads other coordinates", u);
+        if (t.offset & 31) fail("texture offset %x", t.offset);
+        if (t.rect != ((R(0x1c50) >> (8 + u) & 1) != 0)) fail("unit %u: coordinates in texels and the kind of its texture differ", u);
+        if (t.rect && (t.filter >> 16 & 15)) fail("levels of a rectangle");
+        if (t.cube && ((t.filter >> 16 & 15) || (t.filter >> 5 & 7) || (t.filter >> 1 & 15) > 1)) fail("filter %x of a cube map", t.filter);
+        if (t.cube && (t.faces != (t.format >> 8 & 255) * 0x01010101u || (t.format >> 16 & 255) != (t.format >> 8 & 255))) fail("faces %x of a cube map", t.faces);
+        const uint64_t now = content(u);
+        if (cached[u] && cached[u] != now) fail("unit %u has an older content of the texture in its cache", u);
+        cached[u] = now;
+        if (targets.count(t.offset)) fail("unit %u samples %x, which was drawn to and is in the cache", u, t.offset);
+    }
+    void draw(uint32_t fmt, uint32_t vf, const uint32_t* p, uint32_t dwords) {
+        const uint32_t size = vertex_size(fmt), n = vf >> 16;
+        if ((vf & 0xffff) != (4 | 3 << 4 | 1 << 8) || n % 3 || dwords != n * size) return fail("primitive %x with %u dwords", vf, dwords);
+        if (!(R(0x2140) & 1 << 8)) return fail("vertices go through the transform");
+        for (uint32_t u = 0; u < 3; ++u) latch(u);
+        if (R(0x1c48) < 32 || (R(0x1c48) & 7) || (R(0x1c48) & ~0x1ff8u)) fail("colour pitch %u", R(0x1c48));
+        if ((R(0x1c3c) & 0x180) && (R(0x1c28) < 32 || (R(0x1c28) & 7))) fail("depth pitch %u", R(0x1c28));
+        std::vector<Vtx> v(n);
+        auto f32 = [](uint32_t b) {
+            float f;
+            memcpy(&f, &b, 4);
+            return double{f};
+        };
+        for (Vtx& o : v) {
+            o = {}, o.w = 1, o.argb = 0xffffffff, o.q[0] = o.q[1] = o.q[2] = 1;
+            o.x = f32(*p++), o.y = f32(*p++);
+            if (fmt & 0x80000000) o.z = f32(*p++);
+            if (fmt & 1) o.w = f32(*p++);
+            if (fmt & 8) o.argb = *p++;
+            if (fmt & 0x40) o.spec = *p++;
+            static constexpr uint32_t kSt[3] = {0x80, 0x100, 0x400}, kQ[3] = {0x4000, 0x200, 0x800};
+            for (uint32_t u = 0; u < 3; ++u) {
+                if (fmt & kSt[u]) o.st[u][0] = f32(*p++), o.st[u][1] = f32(*p++);
+                if (fmt & kQ[u]) o.q[u] = f32(*p++);
+                if ((R(0x1c38) & 16u << u) && !(fmt & kSt[u])) return fail("unit %u without coordinates", u);
+            }
+            if (!(R(0x1c50) & 1)) o.x *= o.w, o.y *= o.w; // not divided yet
+            if (!(R(0x1c50) & 2)) o.z *= o.w;
+            static constexpr double kStep[4] = {16, 8, 4, 2};
+            const double step = kStep[R(0x1c4c) >> 30];
+            auto round = [&](double c) { return std::floor(c * step + (R(0x1c4c) >> 28 & 3 ? 0.5 : 0)) / step; };
+            o.x = round(o.x), o.y = round(o.y);
+        }
+        waited = false, busy = 40;
+        for (uint32_t i = 0; i < n; i += 3) triangle(&v[i]);
+    }
+    // Where a pixel is tested and interpolated. No document has this: it fits the offset of 1/8 that Mesa adds to x and y.
+    static constexpr double kCentre = 0.625;
+    void triangle(const Vtx* v) {
+        ++triangles;
+        auto edge = [](const Vtx& a, const Vtx& b, double x, double y) { return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x); };
+        const double area = edge(v[0], v[1], v[2].x, v[2].y);
+        if (area == 0) return;
+        for (int i = 0; i < 3; ++i)
+            if (std::fabs(v[i].x) > 4200 || std::fabs(v[i].y) > 4200) return fail("vertex outside of the range");
+        const uint32_t tl = R(0x1c38) & 2 ? R(0x26c0) : 0, br = R(0x1c38) & 2 ? R(0x1c44) : 0x07ff07ff; // the scissor
+        const int x0 = std::max(static_cast<int>(std::floor(std::min({v[0].x, v[1].x, v[2].x}))), static_cast<int>(tl & 0x7ff));
+        const int y0 = std::max(static_cast<int>(std::floor(std::min({v[0].y, v[1].y, v[2].y}))), static_cast<int>(tl >> 16 & 0x7ff));
+        const int x1 = std::min(static_cast<int>(std::ceil(std::max({v[0].x, v[1].x, v[2].x}))), static_cast<int>(br & 0x7ff));
+        const int y1 = std::min(static_cast<int>(std::ceil(std::max({v[0].y, v[1].y, v[2].y}))), static_cast<int>(br >> 16 & 0x7ff));
+        auto weights = [&](double x, double y, double* w) {
+            for (int i = 0; i < 3; ++i) w[i] = edge(v[(i + 1) % 3], v[(i + 2) % 3], x, y) / area;
+        };
+        // s, t and r or q of a unit over q at a point; a cube map has r in place of q
+        auto coord = [&](double x, double y, uint32_t u, double* o) {
+            double w[3], d = 0, k[3] = {};
+            weights(x, y, w);
+            for (int i = 0; i < 3; ++i) {
+                const double p = w[i] * v[i].w;
+                k[0] += p * v[i].st[u][0], k[1] += p * v[i].st[u][1], k[2] += p * v[i].q[u], d += p;
+            }
+            for (int i = 0; i < 3; ++i) o[i] = k[i] / (tmu[u].cube ? d : k[2]);
+        };
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) {
+                double w[3];
+                weights(x + kCentre, y + kCentre, w);
+                bool in = true;
+                for (int i = 0; i < 3 && in; ++i) {
+                    const Vtx &a = v[(i + 1) % 3], &b = v[(i + 2) % 3];
+                    const double ex = (b.x - a.x) * (area > 0 ? 1 : -1), ey = (b.y - a.y) * (area > 0 ? 1 : -1);
+                    in = w[i] > 0 || (w[i] == 0 && (ey < 0 || (ey == 0 && ex > 0))); // left and top edges
+                }
+                if (!in) continue;
+                auto lin = [&](uint32_t Vtx::*m, int shift) {
+                    double r = 0;
+                    for (int i = 0; i < 3; ++i) r += w[i] * (v[i].*m >> shift & 255) / 255.0;
+                    return sat(r);
+                };
+                Color diffuse, spec;
+                for (int k = 0; k < 4; ++k) diffuse.c[k] = lin(&Vtx::argb, k == 3 ? 24 : 16 - 8 * k), spec.c[k] = lin(&Vtx::spec, k == 3 ? 24 : 16 - 8 * k);
+                Color src[8] = {{}, diffuse, diffuse, spec, {}, {}, {}, {}};
+                for (uint32_t u = 0; u < 3; ++u) {
+                    if (!(R(0x1c38) & 16u << u)) continue;
+                    double at[3], dx[2][3], dy[2][3];
+                    coord(x + kCentre, y + kCentre, u, at);
+                    // one level of detail for 2x2 pixels, from their first row and column, as the software pipe has it
+                    const int qx = x & ~1, qy = y & ~1;
+                    for (int i = 0; i < 2; ++i) coord(qx + i + kCentre, qy + kCentre, u, dx[i]), coord(qx + kCentre, qy + i + kCentre, u, dy[i]);
+                    const double sw = tmu[u].rect ? 1 : tmu[u].w, sh = tmu[u].rect ? 1 : tmu[u].h;
+                    const double rho = std::max(std::hypot((dx[1][0] - dx[0][0]) * sw, (dx[1][1] - dx[0][1]) * sh), std::hypot((dy[1][0] - dy[0][0]) * sw, (dy[1][1] - dy[0][1]) * sh));
+                    src[5 + u] = sample(u, at, rho);
+                }
+                for (uint32_t u = 0; u < 3; ++u)
+                    if (R(0x1c38) & 0x1000u << u) src[4] = unpack(tmu[u].factor), src[1] = combine(tmu[u].cblend, tmu[u].ablend, src);
+                shade(x, y, w[0] * v[0].z + w[1] * v[1].z + w[2] * v[2].z, src[1], spec);
+            }
+    }
+
+    Color texel(uint32_t u, int64_t at, uint32_t level, int x, int y) {
+        const Tmu& t = tmu[u];
+        const uint32_t fmt = t.format & 31;
+        const int w = std::max(t.w >> level, 1), h = std::max(t.h >> level, 1);
+        // wrap, mirror, edge, mirror once, border and the last two for GL_CLAMP, whose coordinate has been limited
+        auto wrap = [](int v, int n, uint32_t mode) {
+            const auto f = [n](int i) { return i < 0 ? -1 - i : i; };
+            switch (mode) {
+            case 0: return v & (n - 1);
+            case 1: v &= 2 * n - 1; return v < n ? v : 2 * n - 1 - v;
+            case 2: return std::clamp(v, 0, n - 1);
+            case 3: return std::min(f(v), n - 1);
+            default: return v;
+            }
+        };
+        x = wrap(x, w, t.filter >> 23 & 7), y = wrap(y, h, t.filter >> 27 & 7);
+        if (x < 0 || y < 0 || x >= w || y >= h) return unpack(t.border);
+        const bool block = fmt >= 12 && fmt <= 15;
+        const uint32_t n = fmt == 6 ? 4 : fmt == 12 ? 8 : block ? 16 : 2;
+        auto pitch = [&](uint32_t l) {
+            const uint32_t lw = static_cast<uint32_t>(std::max(t.w >> l, 1));
+            return t.rect ? t.pitch + 32 : ((block ? (lw + 3) / 4 : lw) * n + 31) & ~31u;
+        };
+        for (uint32_t l = 0; l < level; ++l) at += pitch(l) * static_cast<uint32_t>(block ? (std::max(t.h >> l, 1) + 3) / 4 : std::max(t.h >> l, 1));
+        double alpha = 1;
+        Color c;
+        if (block) {
+            c = block_texel(at + int64_t{y / 4} * pitch(level) + int64_t{x / 4} * n, fmt, (y & 3) * 4 + (x & 3)), alpha = c.c[3];
+        } else {
+            const uint32_t v = load(at + int64_t{y} * pitch(level) + int64_t{x} * n, n);
+            auto f = [v](int shift, int bits) { return (v >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
+            switch (fmt) {
+            case 6: c = unpack(v); break;
+            case 5: c = {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}}; break;
+            case 4: c = {{f(11, 5), f(5, 6), f(0, 5), 1}}; break;
+            case 3: c = {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}}; break;
+            default: return fail("texture format %u", fmt), unpack(0);
+            }
+            alpha = c.c[3];
+        }
+        c.c[3] = t.format & 64 ? alpha : 1;
+        return c;
+    }
+    Color block_texel(int64_t at, uint32_t fmt, int i) { // DXT1, 3 and 5
+        const int64_t color = fmt == 12 ? at : at + 8;
+        const uint32_t ends = load(color, 4), a = ends & 0xffff, b = ends >> 16, pick = load(color + 4, 4) >> (2 * i) & 3;
+        auto f = [](uint32_t v) { return Color{{(v >> 11) / 31.0, (v >> 5 & 63) / 63.0, (v & 31) / 31.0, 1}}; };
+        const Color p = f(a), q = f(b);
+        const bool three = fmt == 12 && a <= b;
+        Color c = pick == 0 ? p : q;
+        if (pick > 1)
+            for (int k = 0; k < 3; ++k) c.c[k] = !three ? (pick == 2 ? 2 * p.c[k] + q.c[k] : p.c[k] + 2 * q.c[k]) / 3 : pick == 2 ? (p.c[k] + q.c[k]) / 2 : 0;
+        if (three && pick == 3) c.c[3] = 0;
+        if (fmt == 14) c.c[3] = (load(at + i / 4 * 2, 2) >> (4 * (i & 3)) & 15) / 15.0;
+        if (fmt == 15) {
+            const uint64_t v = load(at, 4) | uint64_t{load(at + 4, 4)} << 32;
+            const int e0 = static_cast<int>(v & 255), e1 = static_cast<int>(v >> 8 & 255), s = static_cast<int>(v >> (16 + 3 * i) & 7);
+            const double r = s == 0 ? e0 : s == 1 ? e1 : e0 > e1 ? ((8 - s) * e0 + (s - 1) * e1) / 7.0 : s == 6 ? 0 : s == 7 ? 255 : ((6 - s) * e0 + (s - 1) * e1) / 5.0;
+            c.c[3] = r / 255;
+        }
+        return c;
+    }
+    Color plane(uint32_t u, int64_t at, uint32_t level, double s, double v, bool lin) {
+        const Tmu& t = tmu[u];
+        const int w = std::max(t.w >> level, 1), h = std::max(t.h >> level, 1);
+        const uint32_t ms = t.filter >> 23 & 7, mt = t.filter >> 27 & 7;
+        const bool ogl = !(t.filter >> 31); // the coordinate ends at the edge, half of the border is seen
+        auto limit = [&](double c, uint32_t m) {
+            if (m >= 4 && m != 6) fail("wrap mode %u", m);
+            return m == 6 && ogl ? sat(c) : c;
+        };
+        const double x = limit(t.rect ? s / w : s, ms) * w, y = limit(t.rect ? v / h : v, mt) * h;
+        if (!lin) {
+            auto nearest = [&](double c, uint32_t m, int n) { return static_cast<int>(std::floor(c)) - (m == 6 && ogl && c == n ? 1 : 0); };
+            return texel(u, at, level, nearest(x, ms, w), nearest(y, mt, h));
+        }
+        const int x0 = static_cast<int>(std::floor(x - 0.5)), y0 = static_cast<int>(std::floor(y - 0.5));
+        const double fx = x - 0.5 - x0, fy = y - 0.5 - y0;
+        Color r{};
+        for (int i = 0; i < 4; ++i) {
+            const Color c = texel(u, at, level, x0 + (i & 1), y0 + (i >> 1));
+            for (int k = 0; k < 4; ++k) r.c[k] += c.c[k] * (i & 1 ? fx : 1 - fx) * (i >> 1 ? fy : 1 - fy);
+        }
+        return r;
+    }
+    Color sample(uint32_t u, const double* c, double rho) {
+        const Tmu& t = tmu[u];
+        const uint32_t min = t.filter >> 1 & 15, last = t.filter >> 16 & 15;
+        const bool mag = t.filter & 1;
+        if (t.cube) { // the faces in the order +x, -x, +y, -y, +z, -z, the last one at TXOFFSET
+            if (!(R(0x1c14) & 1u << 24)) fail("left-handed cube maps");
+            const double a[3] = {std::fabs(c[0]), std::fabs(c[1]), std::fabs(c[2])};
+            const int axis = a[0] >= a[1] && a[0] >= a[2] ? 0 : a[1] >= a[2] ? 1 : 2;
+            const bool neg = c[axis] < 0;
+            const double s = axis == 0 ? (neg ? c[2] : -c[2]) : axis == 1 ? c[0] : neg ? -c[0] : c[0], v = axis == 1 ? (neg ? -c[2] : c[2]) : -c[1];
+            const int face = axis * 2 + neg;
+            if (mag != (min & 1)) fail("cube map filters differ, which the model has no level of detail for");
+            return plane(u, face == 5 ? t.offset : t.face[face], 0, (s / a[axis] + 1) / 2, (v / a[axis] + 1) / 2, mag);
+        }
+        if (min >= 8) return fail("anisotropic filter %x is not modelled", min), unpack(0);
+        const auto raw = static_cast<int8_t>(t.filter >> 8 & 255);
+        const double lod = std::log2(std::max(rho, 1e-9)) + raw / (raw < 0 ? 127.5 : 31.875), thres = mag && min >= 2 && !(min & 1) ? 0.5 : 0.0;
+        if (lod <= thres) return plane(u, t.offset, 0, c[0], c[1], mag);
+        if (min < 2) return plane(u, t.offset, 0, c[0], c[1], min & 1);
+        const double l = std::min(lod, double(last));
+        if (!(min & 4)) return plane(u, t.offset, static_cast<uint32_t>(std::min(std::ceil(l + 0.5) - 1, double(last))), c[0], c[1], min & 1);
+        const auto a = static_cast<uint32_t>(std::floor(l)), b = std::min(a + 1, last);
+        const Color p = plane(u, t.offset, a, c[0], c[1], min & 1), q = plane(u, t.offset, b, c[0], c[1], min & 1);
+        Color r;
+        for (int k = 0; k < 4; ++k) r.c[k] = p.c[k] + (q.c[k] - p.c[k]) * (l - a);
+        return r;
+    }
+
+    static bool compare(uint32_t mode, double a, double b) {
+        switch (mode & 7) {
+        case 0: return false;
+        case 1: return a < b;
+        case 2: return a <= b;
+        case 3: return a == b;
+        case 4: return a >= b;
+        case 5: return a > b;
+        case 6: return a != b;
+        default: return true;
+        }
+    }
+    // Depth buffers are always tiled but on the RV100; the bits of the address from those of x and y
+    int64_t depth_at(uint32_t x, uint32_t y, uint32_t n) const {
+        const uint32_t pitch = R(0x1c28) * n;
+        if (chip == kRv100) return R(0x1c24) + int64_t{y} * pitch + x * n;
+        auto b = [](uint32_t v, int i) { return v >> i & 1; };
+        const uint32_t tile = y / 16 * (pitch / 64) + x / (n == 4 ? 16 : 32);
+        uint32_t a = (tile & 3) << 8 | (tile / 4) << 12 | b(y, 3) << 10;
+        if (n == 4) a |= (x & 7) << 2 | (y & 3) << 5 | (b(x, 4) ^ b(y, 2)) << 7 | (b(x, 3) ^ b(y, 4)) << 11;
+        else a |= (x & 7) << 1 | (y & 7) << 4 | b(x, 3) << 7 | (b(x, 4) ^ b(y, 4)) << 11;
+        return int64_t{R(0x1c24)} + a;
+    }
+    uint32_t stencil_op(uint32_t op, uint32_t s, uint32_t ref) const {
+        if (chip == kR100 && (op == 4 || op == 6)) op = 7; // as Mesa says of the first chip
+        else if (chip == kR100 && op == 7) op = 5;
+        switch (op) {
+        case 1: return 0;
+        case 2: return ref;
+        case 3: return std::min(s + 1, 255u);
+        case 4: return s ? s - 1 : 0;
+        case 5: return ~s & 255;
+        case 6: return (s + 1) & 255;
+        case 7: return (s - 1) & 255;
+        default: return s;
+        }
+    }
+    void shade(int x, int y, double z01, Color c, const Color& spec) {
+        const uint32_t pp = R(0x1c38), rb = R(0x1c3c), zs = R(0x1c2c), misc = R(0x1c14);
+        if (pp & 1) {
+            if (!(R(0x26c4) & 1u << 16) || (R(0x26c4) & 0x1f1f)) fail("stipple order %x", R(0x26c4));
+            if (!(stipple[y & 31] >> (31 - (x & 31)) & 1)) return;
+        }
+        if (pp & 1u << 21)
+            for (int k = 0; k < 3; ++k) c.c[k] = sat(c.c[k] + spec.c[k]);
+        if (pp & 1u << 22) {
+            const Color fog = unpack(R(0x1c18));
+            if (R(0x1c18) >> 24) fail("source of the fog %x", R(0x1c18));
+            for (int k = 0; k < 3; ++k) c.c[k] = fog.c[k] + (c.c[k] - fog.c[k]) * spec.c[3];
+        }
+        if ((pp & 1u << 23) && !compare(misc >> 8, std::floor(c.c[3] * 255 + 0.5), misc & 255)) return;
+
+        if (rb & 0x180) {
+            const bool z24 = (zs & 15) == 2, ztest = rb & 0x100, stencil = rb & 0x80;
+            if (!z24 && (zs & 15)) fail("depth format %x", zs);
+            if (stencil && !z24) fail("stencil without a stencil buffer");
+            const uint32_t zn = z24 ? 4 : 2, max = z24 ? 0xffffff : 0xffff;
+            const int64_t at = depth_at(static_cast<uint32_t>(x), static_cast<uint32_t>(y), zn);
+            const uint32_t old = load(at, zn), old_z = old & max, old_s = z24 ? old >> 24 : 0, sr = R(0x1d7c);
+            const auto nz = static_cast<uint32_t>(std::floor(sat(z01) * max + 0.5));
+            const uint32_t ref = sr & 255, mask = sr >> 16 & 255, wm = sr >> 24;
+            const bool sp = !stencil || compare(zs >> 12, ref & mask, old_s & mask), zp = !ztest || compare(zs >> 4, nz, old_z);
+            uint32_t s = old_s;
+            if (stencil) s = stencil_op((!sp ? zs >> 16 : zp ? zs >> 20 : zs >> 24) & 7, old_s, ref), s = (s & wm) | (old_s & ~wm);
+            const uint32_t nv = sp && zp && ztest && (zs & 1u << 30) ? nz : old_z;
+            store(at, z24 ? nv | s << 24 : nv, zn), depth_dirty = true, targets.insert(R(0x1c24));
+            if (!sp || !zp) return;
+        }
+
+        const uint32_t cf = rb >> 10 & 15, n = cf == 6 ? 4 : 2, planes = rb & 2 ? R(0x1d84) : ~0u;
+        if (cf != 6 && cf != 4) return fail("colour format %u", cf);
+        if (!planes) return;
+        const int64_t at = R(0x1c40) + (int64_t{y} * R(0x1c48) + x) * n;
+        const uint32_t dv = load(at, n);
+        const Color d = n == 4 ? unpack(dv) : Color{{(dv >> 11) / 31.0, (dv >> 5 & 63) / 63.0, (dv & 31) / 31.0, 1}};
+        if (rb & 1) {
+            const uint32_t bc = R(0x1c20), sf = (bc >> 16 & 63) - 32, df = (bc >> 24 & 63) - 32, fcn = bc >> 12 & 3;
+            if (sf > 10 || df > 9 || (fcn & 1)) return fail("RB3D_BLENDCNTL %x", bc);
+            const Color s = c;
+            for (int k = 0; k < 4; ++k) {
+                const double sa = s.c[3], da = d.c[3];
+                auto f = [&](uint32_t i) {
+                    const double kF[11] = {0, 1, s.c[k], 1 - s.c[k], d.c[k], 1 - d.c[k], sa, 1 - sa, da, 1 - da, k == 3 ? 1 : std::min(sa, 1 - da)};
+                    return kF[i];
+                };
+                c.c[k] = sat(s.c[k] * f(sf) + d.c[k] * f(df) * (fcn ? -1 : 1));
+            }
+        }
+        const double half = n == 4 || (rb & 8) ? 0.5 : 0;
+        auto q = [half](double v, int m) { return static_cast<uint32_t>(v * m + half); };
+        uint32_t v = n == 4 ? q(c.c[3], 255) << 24 | q(c.c[0], 255) << 16 | q(c.c[1], 255) << 8 | q(c.c[2], 255) : q(c.c[0], 31) << 11 | q(c.c[1], 63) << 5 | q(c.c[2], 31);
+        if (rb & 64) {
+            const uint32_t rop = R(0x1d80) >> 8 & 15;
+            v = (rop & 1 ? ~v & ~dv : 0) | (rop & 2 ? ~v & dv : 0) | (rop & 4 ? v & ~dv : 0) | (rop & 8 ? v & dv : 0);
+        }
+        store(at, (v & planes) | (dv & ~planes), n), color_dirty = true, targets.insert(R(0x1c40));
+    }
+};
+
+} // namespace emu
