@@ -99,7 +99,7 @@ Res resource(GLenum target, uint32_t k, GLenum ifmt) {
     r.comp = comp_fmt(static_cast<GLint>(ifmt));
     r.fmt = r.depth() || r.stencil() ? ds_fmt(ifmt) : color_fmt(ifmt);
     r.ok = true;
-    if (tgt_ms(k)) r.ok = tex_ms_ok() && r.base != GL_STENCIL_INDEX;
+    if (tgt_ms(k)) r.ok = tex_ms_ok() && r.base != GL_STENCIL_INDEX && r.renderable();
     else if (k == kTgt3D) r.ok = !r.depth();
     if (r.comp != abi::PipeFmt::kNone && k != kTgt2D && k != kTgtCube && !tgt_depth_layers(k)) r.ok = false;
     return r;
@@ -118,10 +118,10 @@ uint32_t sample_counts(const Res& r, int64_t out[32]) {
 
 int64_t max_dim(const Res& r, GLenum pname) {
     if (!r.ok) return 0;
-    const bool flat = r.k == kTgt1D || r.buffer(), layers = r.k == kTgt1DArray || tgt_depth_layers(r.k);
+    const bool flat = r.k == kTgt1D || r.buffer(), deep = tgt_depth_layers(r.k) || r.k == kTgt2DMSArray, layers = deep || r.k == kTgt1DArray;
     if (pname == GL_MAX_LAYERS) return layers ? max_tex_layers() : 0;
     if (pname == GL_MAX_HEIGHT && (flat || r.k == kTgt1DArray)) return flat ? 0 : max_tex_layers();
-    if (pname == GL_MAX_DEPTH) return tgt_depth_layers(r.k) ? max_tex_layers() : r.k == kTgt3D ? max_tex_3d_size() : 0;
+    if (pname == GL_MAX_DEPTH) return deep ? max_tex_layers() : r.k == kTgt3D ? max_tex_3d_size() : 0;
     return r.buffer() ? ctx().pipe_caps.max_texel_buffer : r.k == kTgt3D ? max_tex_3d_size()
          : r.k == kTgtCube || r.k == kTgtCubeArray ? max_cube_size() : r.k == kTgtRect ? max_rect_size() : max_tex_size();
 }
@@ -284,6 +284,7 @@ bool query(const Res& r, GLenum pname, int64_t& v) {
     case GL_TEXTURE_COMPRESSED: return is(r.comp != abi::PipeFmt::kNone);
     case GL_TEXTURE_COMPRESSED_BLOCK_WIDTH: case GL_TEXTURE_COMPRESSED_BLOCK_HEIGHT: return num(r.comp != abi::PipeFmt::kNone, 4);
     case GL_TEXTURE_COMPRESSED_BLOCK_SIZE: return num(r.comp != abi::PipeFmt::kNone, gpu::bc::block_bytes(r.comp));
+    case GL_CLEAR_TEXTURE: return full(raw_images_ok() && !r.rbo() && !r.buffer() && r.comp == abi::PipeFmt::kNone && !generic_compressed(r.ifmt));
     case GL_CLEAR_BUFFER: return full(r.buffer());
     case GL_TEXTURE_VIEW: return full(view_ok() && !r.rbo() && !r.buffer());
     case GL_VIEW_COMPATIBILITY_CLASS: return num(view_ok() && !r.rbo() && !r.buffer(), view_class(r.ifmt));

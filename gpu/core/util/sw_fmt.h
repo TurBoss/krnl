@@ -39,7 +39,7 @@ inline void stf(uint8_t* p, float f) { st32(p, fmath::bits(f)); }
 // Round to nearest even, Inf / NaN preserved, overflow to Inf, denormals produced.
 inline uint16_t f2h(float f) {
     const uint32_t x = fmath::bits(f), s = (x >> 16) & 0x8000u, ax = x & 0x7fffffffu;
-    if (ax >= 0x7f800000u) return static_cast<uint16_t>(s | 0x7c00u | (ax > 0x7f800000u ? 0x200u : 0u));
+    if (ax >= 0x7f800000u) return static_cast<uint16_t>(s | 0x7c00u | (ax > 0x7f800000u ? 0x200u | (ax >> 13 & 0x3ffu) : 0u));
     if (ax >= 0x477ff000u) return static_cast<uint16_t>(s | 0x7c00u);
     if (ax < 0x38800000u) {
         if (ax < 0x33000000u) return static_cast<uint16_t>(s);

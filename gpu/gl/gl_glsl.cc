@@ -4880,6 +4880,17 @@ static bool shared_to_rgba(SharedImages& s) {
     return true;
 }
 
+void glsl_tex_undefine(GlTexture& t, uint32_t level) {
+    if (!t.width) return;
+    flush_tris();
+    tex_resolve(t);
+    t.pipe_defined &= ~(1u << level);
+    tex_image_drop(t.serial, level, kCubeFaces);
+    comp_drop(t.serial, level, kCubeFaces);
+    ctx().state_dirty = true;
+    tex_changed(t);
+}
+
 bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r) {
     state_changed(kSgTexObj);
     flush_tris();

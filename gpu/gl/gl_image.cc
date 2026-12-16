@@ -183,7 +183,7 @@ GlTexture* query_tex(GLuint texture, GLint level, TexRegion& r, GLsizei size) {
     const uint32_t base = t->base_level > 0 && t->base_level < 32 ? static_cast<uint32_t>(t->base_level) : 0u;
     if (t->target == GL_TEXTURE_CUBE_MAP && !(t->pipe_defined >> base & 1u)) return set_err(GL_INVALID_OPERATION), nullptr;
     TexBox b{};
-    if (!level_box(*t, static_cast<uint32_t>(level), b)) b = {};
+    if (!level_box(*t, static_cast<uint32_t>(level), b)) b = {0u, 0u, 1u};
     if (!r.fit(*t, b) || size < 0) return set_err(GL_INVALID_VALUE), nullptr;
     return t;
 }
@@ -253,8 +253,8 @@ bool copy_side(GLuint name, GLenum target, GLint level, GLint z, GLsizei d, Side
     if (!name) return set_err(GL_INVALID_VALUE), false;
     if (target == GL_RENDERBUFFER) {
         const GlRbo* r = find_rbo(ctx(), name);
-        if (!r || !r->created) return set_err(GL_INVALID_VALUE), false;
-        if (!r->handle) return set_err(GL_INVALID_OPERATION), false;
+        if (!r) return set_err(GL_INVALID_VALUE), false;
+        if (!r->created || !r->handle) return set_err(GL_INVALID_OPERATION), false;
         if (level) return set_err(GL_INVALID_VALUE), false;
         s.handle = r->handle, s.ifmt = r->ifmt, s.samples = r->samples, s.b = {r->width, r->height, 1u};
         s.fmt = r->fmt, s.raw = store_fmt(r->base, r->fmt);
@@ -262,8 +262,9 @@ bool copy_side(GLuint name, GLenum target, GLint level, GLint z, GLsizei d, Side
     }
     const uint32_t k = tex_tgt(target);
     if (k == kTgtCount || k == kTgtBuffer || !tgt_ok(k)) return set_err(GL_INVALID_ENUM), false;
-    GlTexture* t = user_tex(name);
-    if (!t) return set_err(GL_INVALID_VALUE), false;
+    GlTexture* t = name < kDefTex ? find_tex(ctx(), name) : nullptr;
+    if (!t || !t->allocated) return set_err(GL_INVALID_VALUE), false;
+    if (!t->target) return set_err(GL_INVALID_OPERATION), false; // only a name so far
     // Complete apart from the filter rules of integer formats
     GlSampling f = *t;
     f.mag_filter = GL_NEAREST;

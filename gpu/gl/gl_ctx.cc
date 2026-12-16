@@ -4443,9 +4443,10 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
     }
     GlContext& g = ctx();
     const uint32_t btex = g.tex_units[g.active_tex_unit].bound[tex_tgt(target)];
-    if (!g.ready || width == 0 || height == 0) return;
+    if (!g.ready) return;
     GlTexture* texp = ensure_tex(g, btex);
     if (!texp) return;
+    if (!width || !height) return glsl_tex_undefine(*texp, static_cast<uint32_t>(level));
     if (comp_fmt(internalformat) != abi::PipeFmt::kNone)
         return comp_tex_image(*texp, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), static_cast<GLenum>(internalformat),
                               static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, format, type, pixels);

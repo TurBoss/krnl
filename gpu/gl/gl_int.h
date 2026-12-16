@@ -1589,6 +1589,7 @@ bool view_ok();       // GL_ARB_texture_view
 struct ViewRange {
     uint32_t level, levels, layer, layers;
 };
+void glsl_tex_undefine(GlTexture& t, uint32_t level); // an image without texels becomes the level of a 1D or 2D texture
 bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r);
 void comp_view(GlTexture& t, GlTexture& v, const ViewRange& r); // its compressed images
 inline uint32_t tex_layer_count(const GlTexture& t) { return t.target == GL_TEXTURE_CUBE_MAP ? kCubeFaces : tex_layered(t) ? t.depth : 1u; }
