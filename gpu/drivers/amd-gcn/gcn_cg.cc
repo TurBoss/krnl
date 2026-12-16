@@ -56,6 +56,7 @@ struct TexGeom {
     uint8_t dims = 0; // coordinates; cube maps take a direction
     int8_t layer = kNoComp, ref = kNoComp;
     bool cube = false, ok = false;
+    bool rect = false; // unnormalized coordinates (MIMG UNRM)
     bool da() const { return layer != kNoComp || cube; } // MIMG DA: array and cube addresses
 };
 TexGeom tex_geom(S::TexTarget t) {
@@ -74,6 +75,8 @@ TexGeom tex_geom(S::TexTarget t) {
         case S::TexTarget::kShadow2DArray:   return {2u, 2, 3, false, true};
         case S::TexTarget::kShadow1DArray:   return {1u, 1, 2, false, true};
         case S::TexTarget::kShadowCubeArray: return {3u, 3, kRefS1, true, true};
+        case S::TexTarget::kRect:            return {2u, kNoComp, kNoComp, false, true, true};
+        case S::TexTarget::kShadowRect:      return {2u, kNoComp, 2, false, true, true};
         default:                             return {};
     }
 }
@@ -142,14 +145,20 @@ struct SOp {
     uint8_t si, vi;
 };
 constexpr SOp kSMovB32{3, 0}, kSMovB64{4, 1}, kSWqmB64{10, 7}, kSGetpc{0x1F, 0x1C}, kSSetpc{0x20, 0x1D};
-constexpr SOp kSAddU32{0, 0}, kSAddcU32{4, 4};
+constexpr SOp kSAddU32{0, 0}, kSAddcU32{4, 4}, kSMulI32{0x26, 0x24};
 constexpr SOp kSAndB64{15, 13}, kSOrB64{17, 15}, kSXorB64{19, 17}, kSAndn2B64{21, 19};
 // SOPP
-constexpr uint16_t kPEnd = 1, kPBranch = 2, kPExecz = 8, kPExecnz = 9, kPWait = 12;
+constexpr uint16_t kPEnd = 1, kPBranch = 2, kPExecz = 8, kPExecnz = 9, kPBarrier = 10, kPWait = 12;
 // SMRD: s_load_dword{,x2,x4,x8}, s_buffer_load_dword{,x2,x4}
 constexpr uint16_t kSmLoad4 = 2, kSmLoad8 = 3, kSmBuf4 = 10;
 // MUBUF: buffer_load_format_xyzw, buffer_load_dword(x4), buffer_store_dword
-constexpr SOp kBufLoadFmt4{3, 3}, kBufLoad1{0x0C, 0x14}, kBufLoad4{0x0E, 0x17}, kBufStore1{0x1C, 0x1C};
+constexpr SOp kBufLoadFmt4{3, 3}, kBufStoreFmt4{7, 7}, kBufLoad1{0x0C, 0x14}, kBufLoad4{0x0E, 0x17}, kBufStore1{0x1C, 0x1C};
+// buffer_atomic_* in AtomOp order (add, smin, smax, umin, umax, and, or, xor, swap, cmpswap)
+constexpr SOp kBufAtom[] = {{0x32, 0x42}, {0x35, 0x44}, {0x37, 0x46}, {0x36, 0x45}, {0x38, 0x47},
+                            {0x39, 0x48}, {0x3A, 0x49}, {0x3B, 0x4A}, {0x30, 0x40}, {0x31, 0x41}};
+// DS (same numbers on GFX6-8 except ds_swizzle_b32): ds_read_b32, ds_write_b32, then ds_*_rtn_b32 in AtomOp order
+constexpr uint16_t kDsRead = 0x36, kDsWrite = 0x0D;
+constexpr uint16_t kDsAtom[] = {0x20, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2D, 0x30};
 
 // --- Machine IR ---
 enum class Rc : uint8_t { kV, kS };
@@ -178,8 +187,9 @@ enum class Mk : uint8_t { kValu, kSop1, kSop2, kSopp, kSmrd, kMubuf, kMimg, kExp
                           kWritelane, kBranch, kLabel };
 enum : uint16_t {
     kFClamp = 1, kFDefReads = 2, kFEarly = 4, kFIdxen = 8, kFOffen = 16, kFDa = 32, kFUnorm = 64, kFDone = 128,
-    kFVm = 256, kFCompr = 512, kFStore = 1024,
+    kFVm = 256, kFCompr = 512, kFStore = 1024, kFAtom = 2048, // kFAtom: MUBUF atomic returning the old value (GLC)
 };
+inline uint16_t mimg_fl(const TexGeom& g) { return static_cast<uint16_t>((g.da() ? kFDa : 0) | (g.rect ? kFUnorm : 0)); }
 struct MInst {
     Mk k = Mk::kValu;
     uint16_t op = 0;
@@ -215,7 +225,7 @@ struct Cg {
     const S::Module& ir;
     GcnPipeShader& meta;
     GcnCgOpts opts;
-    bool vs;
+    bool vs, cs, fs;
     bool ok = true;
 
     Vec<VReg> regs;
@@ -236,8 +246,11 @@ struct Cg {
     // Fixed and whole-program registers
     uint32_t r_tab = kNone, r_cb = kNone, r_vtab = kNone, r_base_inst = kNone, r_prim = kNone, r_wave_off = kNone;
     uint32_t r_scr = kNone; // scratch V#
+    uint32_t r_sbuf = kNone, r_ngrp = kNone, r_img = kNone; // CS storage buffer table, workgroup counts, images
     uint32_t r_live = kNone, r_run = kNone;
     uint32_t cb_desc[kMaxPipeCbufs];
+    uint32_t sb_desc[gpu::pipe::kMaxStorageBufs];
+    uint32_t im_desc[kGcnMaxImages], im_geo[kGcnMaxImages];
     uint32_t prologue_end = 0; // instructions before it run before any IR code
 
     Vec<IfFrame> ifs;
@@ -261,8 +274,12 @@ struct Cg {
     Vec<uint32_t> src_regs; // vregs read by the current instruction
 
     Cg(GcnGen g, const S::Module& m, GcnPipeShader& mt, GcnCgOpts o)
-        : gen(g), ir(m), meta(mt), opts(o), vs(m.stage == S::Stage::kVertex) {
+        : gen(g), ir(m), meta(mt), opts(o), vs(m.stage == S::Stage::kVertex), cs(m.stage == S::Stage::kCompute),
+          fs(m.stage == S::Stage::kFragment) {
         for (uint32_t& c : cb_desc) c = kNone;
+        for (uint32_t& c : sb_desc) c = kNone;
+        for (uint32_t& c : im_desc) c = kNone;
+        for (uint32_t& c : im_geo) c = kNone;
     }
 
     bool vi() const { return gen == GcnGen::kVi; }
@@ -518,7 +535,9 @@ struct Cg {
                 for (CacheEnt& e : cache)
                     if (e.kind == 2 && e.index == s.index && e.rel == s.rel && e.rel_comp == s.rel_comp) ce = &e;
                 if (!ce) {
-                    CacheEnt e{2, 0, s.index, s.rel, s.rel_comp, vreg(Rc::kV, 4, 1), 0};
+                    // one vreg per component (consecutive numbers), each loaded in place
+                    CacheEnt e{2, 0, s.index, s.rel, s.rel_comp, vreg(Rc::kV), 0};
+                    for (uint8_t k = 1; k < 4; ++k) vreg(Rc::kV);
                     cache.push(e);
                     ce = &cache.back();
                 }
@@ -526,14 +545,13 @@ struct Cg {
                     Opd cond;
                     uint32_t imm = 0;
                     const Opd voff = array_offset(*a, s.index, s.rel, s.rel_comp, cond, imm);
-                    const Opd t = tv();
+                    const Opd d = R(ce->vr + c), t = cond.k != Opd::kNo ? tv() : d;
                     scratch_access(false, t, voff, imm + c * 4u);
                     wait_vm();
-                    if (cond.k != Opd::kNo) valu(VOp::kCndmask, R(ce->vr, c), H(kInl0), t, cond);
-                    else copy(R(ce->vr, c), t);
+                    if (cond.k != Opd::kNo) valu(VOp::kCndmask, d, H(kInl0), t, cond);
                     ce->mask |= static_cast<uint8_t>(1u << c);
                 }
-                o = R(ce->vr, c);
+                o = R(ce->vr + c);
                 break;
             }
             case S::File::kInput:
@@ -592,20 +610,30 @@ struct Cg {
         return o;
     }
 
-    // Constant buffer V#: loaded once in the prologue, reloaded when spilled
-    Opd cbuf_desc(uint32_t buf) {
-        meta.cbuf_mask |= 1u << buf;
-        if (cb_desc[buf] == kNone) {
+    // Constant buffer, storage buffer and image descriptors: loaded once in the prologue, reloaded when spilled
+    Opd table_desc(uint32_t& slot, uint32_t tab, uint32_t i, uint32_t off = 0, uint8_t size = 4) {
+        if (slot == kNone) {
             MInst m;
-            m.k = Mk::kSmrd, m.op = kSmLoad4, m.s[0] = R(r_cb), m.a = buf * 16u;
-            const uint32_t v = vreg(Rc::kS, 4, 4, kRegRemat);
+            m.k = Mk::kSmrd, m.op = size == 8 ? kSmLoad8 : kSmLoad4, m.s[0] = R(tab), m.a = i * 16u + off;
+            const uint32_t v = vreg(Rc::kS, size, 4, kRegRemat);
             m.d = R(v);
             regs[v].remat = static_cast<uint32_t>(remat.size());
             remat.push(m);
-            cb_desc[buf] = v;
+            slot = v;
         }
-        return R(cb_desc[buf]);
+        return R(slot);
     }
+    Opd cbuf_desc(uint32_t buf) {
+        meta.cbuf_mask |= 1u << buf;
+        return table_desc(cb_desc[buf], r_cb, buf);
+    }
+    Opd sbuf_desc(uint32_t unit) {
+        meta.sbuf_mask |= 1u << unit;
+        return table_desc(sb_desc[unit], r_sbuf, unit);
+    }
+    // Storage image table entry e (GcnImgEntry): the V#, then w, h, d, pitch, slice, shift, atomics
+    Opd img_desc(uint32_t e) { return table_desc(im_desc[e], r_img, 0, e * kGcnImgEntryBytes); }
+    Opd img_geo(uint32_t e) { return table_desc(im_geo[e], r_img, 0, e * kGcnImgEntryBytes + 16u, 8); }
 
     // --- destinations ---
     struct DstPlan {
@@ -682,12 +710,17 @@ struct Cg {
 
     bool emit_inst(const S::Inst& ins);
     bool emit_alu(const S::Inst& ins);
+    void tex_coords(const TexGeom& g, Opd* c, bool round, Opd* d = nullptr);
+    void cube_derivs(Opd sc, Opd tc, Opd ma, Opd id, Opd rma, Opd* d);
+    uint8_t tex_addr(const TexGeom& g, const Opd* c, Opd* slot, uint8_t n);
     bool emit_sample(const S::Inst& ins);
     bool emit_fetch(const S::Inst& ins);
     bool emit_size(const S::Inst& ins);
     bool emit_gather_lod(const S::Inst& ins);
     bool emit_txd(const S::Inst& ins);
     bool emit_cf(const S::Inst& ins);
+    bool emit_mem(const S::Inst& ins);
+    bool emit_img(const S::Inst& ins);
 
     // T# (and S#) of a unit as S vregs
     void tex_desc(uint8_t unit, bool sampler, Opd& t, Opd& s) {
@@ -722,6 +755,206 @@ struct Cg {
         put(m);
     }
 };
+
+// --- storage buffers and shared memory ---
+
+// Dword c at s0.x + 4c of storage buffer `unit` or shared memory; unaligned or out-of-range dwords read 0 and are not
+// written (gpu::sw compute). Buffers: unaligned lanes move past the V# range (num_records = size & ~3), which drops
+// the access; atomics also mask their result. Shared memory: EXEC holds the lanes inside for each dword
+bool Cg::emit_mem(const S::Inst& ins) {
+    const S::Op op = ins.op;
+    if (!cs) return false;
+    if (op == S::Op::kLdImg || op == S::Op::kStImg || op == S::Op::kAtomImg) return emit_img(ins);
+    if (op == S::Op::kBarrier || op == S::Op::kMemBar) {
+        sopp(kPWait, 0x0070u); // vmcnt(0) lgkmcnt(0)
+        if (op == S::Op::kBarrier) {
+            sopp(kPBarrier);
+        } else { // L1 invalidate: buffer_wbinvl1 (SI), buffer_wbinvl1_vol (CIK / VI)
+            MInst m;
+            m.k = Mk::kMubuf, m.op = gen == GcnGen::kSi ? 0x71u : gen == GcnGen::kCik ? 0x70u : 0x3Fu;
+            put(m);
+        }
+        return true;
+    }
+    const bool glob = op == S::Op::kLdG || op == S::Op::kStG || op == S::Op::kAtomG;
+    const bool atom = op == S::Op::kAtomG || op == S::Op::kAtomS, store = op == S::Op::kStG || op == S::Op::kStS;
+    const bool cx = atom && ins.atom == S::AtomOp::kCmpXchg;
+    if ((glob && ins.unit >= gpu::pipe::kMaxStorageBufs) || static_cast<uint8_t>(ins.atom) > 9u) return false;
+    const uint8_t mask = atom ? 1u : ins.dst.mask & 0xFu;
+    const bool result = !store && ins.dst.file != S::File::kNone;
+    if (atom && result && (ins.dst.mask & ~1u)) return false;
+    auto src = [&](uint8_t i, uint8_t c) { return vgpr(fetch(ins.src[i], S::swz_comp(ins.src[i].swizzle, c), false)); };
+    const Opd a = src(0, 0);
+    Opd val[4], cmp, res[4];
+    for (uint8_t c = 0; c < 4; ++c)
+        if ((store || atom) && (mask >> c & 1u)) val[c] = src(1, c);
+    if (cx) cmp = src(2, 0);
+    if (result && !plan_dst(ins.dst, Haz::kNone)) return false;
+    const Opd lo = tv(), al = R(vreg(Rc::kS, 2, 2));
+    valu(VOp::kAnd, lo, L(3u), a);
+    valu(VOp::kCmpEqU, al, H(kInl0), lo);
+    if (glob) {
+        const Opd desc = sbuf_desc(ins.unit);
+        Opd in = al;
+        if (atom) {
+            const Opd lt = R(vreg(Rc::kS, 2, 2));
+            in = R(vreg(Rc::kS, 2, 2));
+            valu(VOp::kCmpGtU, lt, R(desc.v, 2), a); // a < num_records
+            sop2(kSAndB64, in, al, lt);
+        }
+        const Opd sel = tv();
+        valu(VOp::kCndmask, sel, L(0xFFFFFFF0u), a, in);
+        if (atom) {
+            const Opd g = R(vreg(Rc::kV, cx ? 2 : 1, 1)); // returns the old value in its first register
+            copy(R(g.v, 0), val[0]);
+            if (cx) copy(R(g.v, 1), cmp);
+            MInst m;
+            m.k = Mk::kMubuf, m.op = sop(kBufAtom[static_cast<uint8_t>(ins.atom)]), m.d = g, m.s[1] = sel, m.s[2] = desc;
+            m.s[3] = H(kInl0), m.fl = kFOffen | kFAtom | kFDefReads;
+            put(m);
+            wait_vm();
+            res[0] = tv();
+            valu(VOp::kCndmask, res[0], H(kInl0), R(g.v, 0), in);
+        } else {
+            for (uint8_t c = 0; c < 4; ++c) {
+                if (!(mask >> c & 1u)) continue;
+                if (!store) res[c] = tv();
+                mubuf(store ? kBufStore1 : kBufLoad1, store ? val[c] : res[c], sel, desc, H(kInl0), 4u * c,
+                      static_cast<uint16_t>(kFOffen | (store ? kFStore : 0)));
+            }
+            if (!store) wait_vm();
+        }
+    } else {
+        const uint32_t s4 = ir.shared_bytes & ~3u;
+        meta.lds_bytes = (ir.shared_bytes + 3u) & ~3u;
+        Opd ac[4], in[4], raw[4];
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(mask >> c & 1u)) continue;
+            ac[c] = a;
+            if (c) ac[c] = tv(), valu(VOp::kAddI, ac[c], L(4u * c), a);
+            const Opd lt = R(vreg(Rc::kS, 2, 2));
+            in[c] = R(vreg(Rc::kS, 2, 2));
+            valu(VOp::kCmpGtU, lt, L(s4), ac[c]);
+            sop2(kSAndB64, in[c], al, lt);
+        }
+        // each dword with the lanes it is inside of
+        const Opd save = R(vreg(Rc::kS, 2, 2));
+        sop1(kSMovB64, save, H(kExec));
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(mask >> c & 1u)) continue;
+            sop2(kSAndB64, H(kExec), save, in[c]);
+            MInst m;
+            m.k = Mk::kDs, m.s[0] = ac[c], m.fl = kFEarly;
+            if (store) {
+                m.op = kDsWrite, m.s[1] = val[c];
+            } else {
+                raw[c] = tv(), m.d = raw[c];
+                m.op = atom ? kDsAtom[static_cast<uint8_t>(ins.atom)] : kDsRead;
+                if (atom) m.s[1] = cx ? cmp : val[0], m.s[2] = cx ? val[0] : Opd{}; // ds_cmpst: DATA0 compare, DATA1 new
+            }
+            put(m);
+        }
+        sop1(kSMovB64, H(kExec), save);
+        if (!store) {
+            wait_lgkm();
+            for (uint8_t c = 0; c < 4; ++c)
+                if (mask >> c & 1u) res[c] = tv(), valu(VOp::kCndmask, res[c], H(kInl0), raw[c], in[c]);
+        }
+    }
+    if (result) {
+        for (uint8_t c = 0; c < 4; ++c)
+            if ((ins.dst.mask >> c & 1u) && res[c].k != Opd::kNo) write(c, res[c], false);
+        commit_dst(ins.dst);
+    }
+    return ok;
+}
+
+// Storage image texel (x, y, layer / slice per target) at (x << shift) + y * pitch + z * slice of the level's
+// format V#: EXEC holds the lanes inside the level, others read 0 and do not write (gpu::sw compute); atomics
+// only on 32-bit integer texels
+bool Cg::emit_img(const S::Inst& ins) {
+    const S::Op op = ins.op;
+    uint32_t e = 0;
+    while (e < ir.images.size() && ir.images[e].unit != ins.unit) ++e;
+    if (e >= ir.images.size() || e >= kGcnMaxImages || static_cast<uint8_t>(ins.atom) > 9u) return false;
+    const bool atom = op == S::Op::kAtomImg, store = op == S::Op::kStImg;
+    const bool cx = atom && ins.atom == S::AtomOp::kCmpXchg;
+    const bool result = !store && ins.dst.file != S::File::kNone;
+    if (atom && result && (ins.dst.mask & ~1u)) return false;
+    uint8_t yc = 0xFF, zc = 0xFF; // coordinate components of y and of the layer / slice
+    switch (ins.target) {
+        case S::TexTarget::k1D: case S::TexTarget::kBuffer: break;
+        case S::TexTarget::k1DArray: zc = 1; break;
+        case S::TexTarget::k2D: yc = 1; break;
+        case S::TexTarget::k2DArray: case S::TexTarget::k3D: yc = 1, zc = 2; break;
+        default: return false;
+    }
+    auto src = [&](uint8_t i, uint8_t c) { return vgpr(fetch(ins.src[i], S::swz_comp(ins.src[i].swizzle, c), false)); };
+    const Opd x = src(0, 0), y = yc != 0xFF ? src(0, yc) : Opd{}, z = zc != 0xFF ? src(0, zc) : Opd{};
+    Opd val[4], cmp;
+    for (uint8_t c = 0; c < (store ? 4 : atom ? 1 : 0); ++c) val[c] = src(1, c);
+    if (cx) cmp = src(2, 0);
+    if (result && !plan_dst(ins.dst, Haz::kNone)) return false;
+    const Opd desc = img_desc(e), geo = img_geo(e);
+    // lanes inside: x < w, y < h, z < d (and atomics allowed)
+    Opd in = R(vreg(Rc::kS, 2, 2));
+    valu(VOp::kCmpGtU, in, R(geo.v, 0), x);
+    const Opd dims[2] = {y, z};
+    for (uint8_t k = 0; k < 2; ++k) {
+        if (dims[k].k == Opd::kNo) continue;
+        const Opd lt = R(vreg(Rc::kS, 2, 2)), both = R(vreg(Rc::kS, 2, 2));
+        valu(VOp::kCmpGtU, lt, R(geo.v, 1u + k), dims[k]);
+        sop2(kSAndB64, both, in, lt);
+        in = both;
+    }
+    if (atom) {
+        const Opd ok32 = R(vreg(Rc::kS, 2, 2)), both = R(vreg(Rc::kS, 2, 2));
+        valu(VOp::kCmpNeU, ok32, R(geo.v, 6), vgpr(H(kInl0)));
+        sop2(kSAndB64, both, in, ok32);
+        in = both;
+    }
+    Opd off = tv();
+    valu(VOp::kLshlrev, off, R(geo.v, 5), x);
+    for (uint8_t k = 0; k < 2; ++k) {
+        if (dims[k].k == Opd::kNo) continue;
+        const Opd p = tv(), sum = tv();
+        valu(VOp::kMulLoU, p, R(geo.v, 3u + k), dims[k]);
+        valu(VOp::kAddI, sum, off, p);
+        off = sum;
+    }
+    const Opd g = R(vreg(Rc::kV, store ? 4 : cx ? 2 : 1, 1));
+    const Opd raw = store || atom ? g : R(vreg(Rc::kV, 4, 1));
+    if (store)
+        for (uint8_t c = 0; c < 4; ++c) copy(R(g.v, c), val[c]);
+    if (atom) {
+        copy(R(g.v, 0), val[0]);
+        if (cx) copy(R(g.v, 1), cmp);
+    }
+    const Opd save = R(vreg(Rc::kS, 2, 2));
+    sop1(kSMovB64, save, H(kExec));
+    sop2(kSAndB64, H(kExec), save, in);
+    if (atom) {
+        MInst m;
+        m.k = Mk::kMubuf, m.op = sop(kBufAtom[static_cast<uint8_t>(ins.atom)]), m.d = g, m.s[1] = off, m.s[2] = desc;
+        m.s[3] = H(kInl0), m.fl = kFOffen | kFAtom | kFDefReads;
+        put(m);
+    } else {
+        mubuf(store ? kBufStoreFmt4 : kBufLoadFmt4, raw, off, desc, H(kInl0), 0,
+              static_cast<uint16_t>(kFOffen | (store ? kFStore : 0)));
+    }
+    sop1(kSMovB64, H(kExec), save);
+    if (result) {
+        wait_vm();
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(ins.dst.mask >> c & 1u)) continue;
+            const Opd r = tv();
+            valu(VOp::kCndmask, r, H(kInl0), R(raw.v, c), in);
+            write(c, r, false);
+        }
+        commit_dst(ins.dst);
+    }
+    return ok;
+}
 
 // --- control flow ---
 
@@ -857,7 +1090,7 @@ bool Cg::emit_cf(const S::Inst& ins) {
             return true;
         }
         case S::Op::kKill: {
-            if (vs) return false;
+            if (!fs) return false;
             meta.uses_kill = true;
             has_kill_or_ret = true;
             if (ins.src[0].file == S::File::kNone) {
@@ -986,12 +1219,12 @@ bool Cg::emit_alu(const S::Inst& ins) {
             }
             case S::Op::kDdx:
             case S::Op::kDdy: {
-                if (vs) return false;
+                if (!fs) return false;
                 const uint16_t lo = ins.op == S::Op::kDdx ? 0x80A0u : 0x8044u;
                 const uint16_t hi = ins.op == S::Op::kDdx ? 0x80F5u : 0x80EEu;
                 const Opd x = vgpr(a), vl = tv(), vh = tv();
                 MInst m;
-                m.k = Mk::kDs, m.d = vl, m.s[0] = x, m.a = lo;
+                m.k = Mk::kDs, m.op = vi() ? 0x3Du : 0x35u, m.d = vl, m.s[0] = x, m.a = lo; // ds_swizzle_b32
                 put(m);
                 m.d = vh, m.a = hi;
                 put(m);
@@ -1116,8 +1349,99 @@ constexpr uint32_t mimg_offsets(const int8_t* o) {
 }
 constexpr uint16_t kMimgO = 0x10u; // opcode distance of the _O forms
 
-// TEX / TXP / TXL / TXB: the MIMG address is (offsets, bias, reference, coordinates, slice, lod) as ACO orders it;
-// cube directions become face coordinates in [1, 2] and the slice face + 8 * layer (ac_nir_lower_tex_coords)
+
+// Coordinates c (s0 components) for the MIMG address: the layer rounded half to even (GFX6-8 truncate it), cube
+// directions as face coordinates in [1, 2] and face + 8 * layer, the layer clamped first as the hardware clamps the
+// sum (ac_nir_lower_tex_coords). With d (ddx.xyz, ddy.xyz) cube derivatives become face ones in d[0..1], d[3..4].
+void Cg::tex_coords(const TexGeom& g, Opd* c, bool round, Opd* d) {
+    if (g.layer != kNoComp && (round || g.cube)) {
+        Opd l = c[static_cast<uint8_t>(g.layer)];
+        if (g.cube) {
+            const Opd t = tv();
+            valu(VOp::kMaxF, t, H(kInl0), l);
+            l = t;
+        }
+        if (round) {
+            const Opd t = tv();
+            valu(VOp::kRndne, t, l);
+            l = t;
+        }
+        c[static_cast<uint8_t>(g.layer)] = l;
+    }
+    if (!g.cube) return;
+    const Opd x = c[0], y = c[1], z = c[2];
+    const Opd sc = tv(), tc = tv(), ma = tv(), id = tv(), rma = tv(), fx = tv(), fy = tv();
+    Opd fz = tv();
+    valu(VOp::kCubesc, sc, x, y, z);
+    valu(VOp::kCubetc, tc, x, y, z);
+    valu(VOp::kCubema, ma, x, y, z);
+    valu(VOp::kCubeid, id, x, y, z);
+    Opd am = ma;
+    am.mods = kAbs;
+    valu(VOp::kRcp, rma, am);
+    valu(VOp::kMadak, fx, sc, rma, {}, false, f32_bits(1.5f));
+    valu(VOp::kMadak, fy, tc, rma, {}, false, f32_bits(1.5f));
+    if (d) cube_derivs(sc, tc, ma, id, rma, d);
+    if (g.layer != kNoComp) valu(VOp::kMadmk, fz, vgpr(c[static_cast<uint8_t>(g.layer)]), id, {}, false, f32_bits(8.0f));
+    else fz = id;
+    c[0] = fx, c[1] = fy, c[2] = fz;
+}
+
+// Derivatives of the face coordinates sc / |ma|, tc / |ma| from those of the direction: the major axis and face
+// coordinate components of face id with their signs (2 ma from v_cubema), then d(sc / ma) = (dsc - sc dma / ma) / ma
+void Cg::cube_derivs(Opd sc, Opd tc, Opd ma, Opd id, Opd rma, Opd* d) {
+    auto mask = [&](VOp cmp, Opd a, Opd b) {
+        const Opd m = R(vreg(Rc::kS, 2, 2));
+        valu(cmp, m, a, b);
+        return m;
+    };
+    const Opd scn = tv(), tcn = tv(), half = tv(), axis = tv(), sgn = tv(), ssc0 = tv(), ssc = tv(), stc = tv();
+    const Opd sma0 = tv(), sma = tv();
+    valu(VOp::kMulF, scn, sc, rma);
+    valu(VOp::kMulF, tcn, tc, rma);
+    valu(VOp::kMulF, half, id, H(240u)); // 0.5: axis 0 x, 1 y, 2 z, odd ids the negative faces
+    valu(VOp::kTrunc, axis, half);
+    const Opd mz = mask(VOp::kCmpGeF, axis, H(244u)), my = mask(VOp::kCmpEqF, axis, H(kInlF1));
+    const Opd mnx = mask(VOp::kCmpGeF, axis, H(kInlF1)), mneg = mask(VOp::kCmpNeqF, axis, half);
+    const Opd mpos = mask(VOp::kCmpGeF, ma, H(kInl0));
+    Opd nsgn = sgn;
+    nsgn.mods = kNeg;
+    valu(VOp::kCndmask, sgn, H(243u), H(kInlF1), mpos); // sign of ma
+    valu(VOp::kCndmask, ssc0, nsgn, sgn, mz);
+    valu(VOp::kCndmask, ssc, ssc0, H(kInlF1), my);
+    valu(VOp::kCndmask, stc, H(243u), sgn, my);
+    valu(VOp::kCndmask, sma0, H(245u), H(244u), mpos); // 2 sgn, -2 on negative faces
+    valu(VOp::kCndmask, sma, sma0, H(245u), mneg);
+    for (uint8_t i = 0; i < 2; ++i) {
+        Opd* v = d + 3 * i;
+        const Opd ssel = tv(), tsel = tv(), xy = tv(), msel = tv(), dsc = tv(), dtc = tv(), dma = tv(), dmr = tv();
+        Opd ps = tv(), pt = tv();
+        valu(VOp::kCndmask, ssel, v[2], v[0], mnx);
+        valu(VOp::kCndmask, tsel, v[1], v[2], my);
+        valu(VOp::kCndmask, xy, v[0], v[1], my);
+        valu(VOp::kCndmask, msel, xy, v[2], mz);
+        valu(VOp::kMulF, dsc, ssel, ssc);
+        valu(VOp::kMulF, dtc, tsel, stc);
+        valu(VOp::kMulF, dma, msel, sma);
+        valu(VOp::kMulF, dmr, dma, rma);
+        valu(VOp::kMulF, ps, dmr, scn);
+        valu(VOp::kMulF, pt, dmr, tcn);
+        ps.mods = pt.mods = kNeg;
+        const Opd fx = tv(), fy = tv();
+        valu(VOp::kMadF, fx, dsc, rma, ps);
+        valu(VOp::kMadF, fy, dtc, rma, pt);
+        v[0] = fx, v[1] = fy;
+    }
+}
+
+// Appends the coordinates and the slice of arrays (cubes carry it in the third face coordinate)
+uint8_t Cg::tex_addr(const TexGeom& g, const Opd* c, Opd* slot, uint8_t n) {
+    for (uint8_t k = 0; k < g.dims; ++k) slot[n++] = c[k];
+    if (g.layer != kNoComp && !g.cube) slot[n++] = c[static_cast<uint8_t>(g.layer)];
+    return n;
+}
+
+// TEX / TXP / TXL / TXB: the MIMG address is (offsets, bias, reference, coordinates, slice, lod) as ACO orders it
 bool Cg::emit_sample(const S::Inst& ins) {
     const TexGeom g = tex_geom(ins.target);
     const bool txp = ins.op == S::Op::kTxp, txl = ins.op == S::Op::kTxl, txb = ins.op == S::Op::kTxb;
@@ -1137,51 +1461,23 @@ bool Cg::emit_sample(const S::Inst& ins) {
                 c[k] = t;
             }
     }
-    if (g.layer != kNoComp) { // GFX6-8 truncate the layer: round half to even first
-        Opd l = c[static_cast<uint8_t>(g.layer)];
-        if (g.cube) { // the hardware clamps face + 8 * layer, not the layer
-            const Opd t = tv();
-            valu(VOp::kMaxF, t, H(kInl0), l);
-            l = t;
-        }
-        const Opd t = tv();
-        valu(VOp::kRndne, t, l);
-        c[static_cast<uint8_t>(g.layer)] = t;
-    }
-    if (g.cube) {
-        const Opd x = c[0], y = c[1], z = c[2];
-        const Opd sc = tv(), tc = tv(), ma = tv(), id = tv(), rma = tv(), fx = tv(), fy = tv();
-        Opd fz = tv();
-        valu(VOp::kCubesc, sc, x, y, z);
-        valu(VOp::kCubetc, tc, x, y, z);
-        valu(VOp::kCubema, ma, x, y, z);
-        valu(VOp::kCubeid, id, x, y, z);
-        Opd am = ma;
-        am.mods = kAbs;
-        valu(VOp::kRcp, rma, am);
-        valu(VOp::kMadak, fx, sc, rma, {}, false, f32_bits(1.5f));
-        valu(VOp::kMadak, fy, tc, rma, {}, false, f32_bits(1.5f));
-        if (g.layer != kNoComp) valu(VOp::kMadmk, fz, vgpr(c[static_cast<uint8_t>(g.layer)]), id, {}, false, f32_bits(8.0f));
-        else fz = id;
-        c[0] = fx, c[1] = fy, c[2] = fz;
-    }
+    tex_coords(g, c, true);
     Opd slot[8];
     uint8_t n = 0;
     const bool offs = S::has_tex_offset(ins);
     if (offs) slot[n++] = vgpr(L(mimg_offsets(ins.offset)));
     if (txb) slot[n++] = s1[0];
     if (g.ref != kNoComp) slot[n++] = g.ref == kRefS1 ? s1[1] : c[static_cast<uint8_t>(g.ref)];
-    for (uint8_t k = 0; k < g.dims; ++k) slot[n++] = c[k];
-    if (g.layer != kNoComp && !g.cube) slot[n++] = c[static_cast<uint8_t>(g.layer)];
+    n = tex_addr(g, c, slot, n);
     if (txl) slot[n++] = s1[0];
     const bool sh = g.ref != kNoComp;
-    // IMAGE_SAMPLE{,_C}{,_L,_B,_LZ}: the vertex stage has no derivatives and samples level 0
-    const uint16_t op = txl ? (sh ? 0x2Cu : 0x24u) : txb ? (sh ? 0x2Du : 0x25u) : vs ? (sh ? 0x2Fu : 0x27u)
+    // IMAGE_SAMPLE{,_C}{,_L,_B,_LZ}: vertex and compute stages have no derivatives and sample level 0
+    const uint16_t op = txl ? (sh ? 0x2Cu : 0x24u) : txb ? (sh ? 0x2Du : 0x25u) : !fs ? (sh ? 0x2Fu : 0x27u)
                                                                                     : (sh ? 0x28u : 0x20u);
     const Opd addr = collect(slot, n);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, g.da() ? kFDa : 0);
+    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, mimg_fl(g));
     for (uint8_t k = 0; k < 4; ++k)
         if ((ins.dst.mask >> k) & 1u) write(k, R(res.v, k), ins.dst.sat);
     commit_dst(ins.dst);
@@ -1267,60 +1563,128 @@ bool Cg::emit_size(const S::Inst& ins) {
     return ok;
 }
 
-// IMAGE_GATHER4_LZ / _C_LZ (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py)
+// IMAGE_GATHER4_LZ / _C_LZ{,_O} (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py) with
+// the coordinates of emit_sample; gathers take 2D and cube targets, LOD queries ignore the layer and the reference.
+// GFX6-8 gather integer texels from the footprint half a texel up and right: the coordinates move back; cube
+// maps of 8_8_8_8 texels gather them as USCALED / SSCALED, converted back (ACO tg4_integer_workarounds)
 bool Cg::emit_gather_lod(const S::Inst& ins) {
     const bool gather = ins.op == S::Op::kTg4;
-    const bool sh2d = ins.target == S::TexTarget::kShadow2D;
-    const bool ok_t = gather ? ins.target == S::TexTarget::k2D || sh2d
-                             : S::is_1d(ins.target) || ins.target == S::TexTarget::k2D ||
-                                   ins.target == S::TexTarget::k3D;
-    if (!ok_t || ins.unit >= kGcnTexUnits) return false;
-    for (const S::Sampler& sp : ir.samplers)
-        if (sp.unit == ins.unit && sp.ret != S::TexRet::kFloat) return false; // GFX6-8 integer gather needs a workaround
-    if (!gather && vs) return false;
-    Opd c[3];
-    const uint8_t dims = gather ? 2 : S::is_1d(ins.target) ? 1 : ins.target == S::TexTarget::k2D ? 2 : 3;
-    for (uint8_t k = 0; k < dims + (sh2d ? 1 : 0); ++k) c[k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    const TexGeom g = tex_geom(ins.target);
+    if (!g.ok || ins.target == S::TexTarget::kBuffer || ins.unit >= kGcnTexUnits) return false;
+    bool integer = false, sint = false;
+    if (gather) {
+        if (g.dims != 2u && !g.cube) return false;
+        for (const S::Sampler& sp : ir.samplers)
+            if (sp.unit == ins.unit) integer = sp.ret != S::TexRet::kFloat, sint = sp.ret == S::TexRet::kInt;
+    } else if (!fs) {
+        return false;
+    }
+    const bool sh = gather && g.ref != kNoComp;
+    Opd c[4], ref;
+    for (uint8_t k = 0; k < 4; ++k) c[k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    if (sh) ref = g.ref == kRefS1 ? fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 1), false) : c[static_cast<uint8_t>(g.ref)];
     uint8_t dmask = 0x1;
-    if (gather && !sh2d) {
+    if (gather && !sh) {
         if (ins.src[1].file != S::File::kImm) return false;
         dmask = static_cast<uint8_t>(1u << (ir.imm[ins.src[1].index * 4u + S::swz_comp(ins.src[1].swizzle, 0)] & 3u));
     }
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
-    Opd slot[3];
-    uint8_t n = 0;
-    if (sh2d) slot[n++] = c[2];
-    for (uint8_t k = 0; k < dims; ++k) slot[n++] = c[k];
-    const Opd addr = collect(slot, n);
+    tex_coords(g, c, gather);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const uint16_t op = !gather ? 0x60u : sh2d ? 0x4Fu : 0x47u;
-    const Opd res = mimg(op, addr, t, s, gather ? dmask : 0x3, 0, gather);
+    auto ic = [](uint32_t v) { return H(128u + v); };
+    Opd scaled; // integer cube gather of 8_8_8_8 texels
+    if (integer && g.cube) {
+        const Opd df = tv(), a = tv(), o = tv(), w1 = tv();
+        scaled = R(vreg(Rc::kS, 2, 2));
+        valu(VOp::kBfeU, df, R(t.v, 1), ic(20), ic(6)); // DATA_FORMAT
+        valu(VOp::kCmpEqU, scaled, ic(kGcnImgFmt8_8_8_8), df);
+        valu(VOp::kAnd, a, L(~(0xFu << 26)), R(t.v, 1));
+        valu(VOp::kOr, o, L((sint ? 3u : 2u) << 26), a); // NUM_FORMAT SSCALED / USCALED
+        valu(VOp::kCndmask, w1, R(t.v, 1), o, scaled);
+        const Opd t2 = R(vreg(Rc::kS, 8, 4));
+        for (uint8_t k = 0; k < 8; ++k) copy(R(t2.v, k), k == 1 ? w1 : R(t.v, k));
+        t = t2;
+    }
+    if (integer) {
+        Opd half[2] = {H(241u), H(241u)}; // -0.5 texels of rectangles and unnormalized samplers
+        if (!g.rect) {
+            // -0.5 / size of the base level (T# WIDTH, HEIGHT minified by BASE_LEVEL)
+            const Opd base = tv(), unrm = tv(), un = R(vreg(Rc::kS, 2, 2));
+            valu(VOp::kBfeU, base, R(t.v, 3), ic(12), ic(4));
+            valu(VOp::kBfeU, unrm, R(s.v, 0), ic(15), ic(1)); // FORCE_UNNORMALIZED
+            valu(VOp::kCmpNeU, un, H(kInl0), unrm);
+            for (uint8_t k = 0; k < 2; ++k) {
+                const Opd a = tv(), b = tv(), sh = tv(), sz = tv(), f = tv(), r = tv(), h = tv(), sel = tv();
+                valu(VOp::kBfeU, a, R(t.v, 2), ic(14u * k), ic(14));
+                valu(VOp::kAddI, b, ic(1), a);
+                valu(VOp::kLshrrev, sh, base, b);
+                valu(VOp::kMaxU, sz, ic(1), sh);
+                valu(VOp::kCvtF32U32, f, sz);
+                valu(VOp::kRcp, r, f);
+                valu(VOp::kMulF, h, H(241u), r);
+                valu(VOp::kCndmask, sel, h, H(241u), un);
+                half[k] = sel;
+            }
+        }
+        for (uint8_t k = 0; k < 2; ++k) {
+            const Opd m = tv();
+            valu(VOp::kAddF, m, c[k], half[k]);
+            c[k] = m;
+        }
+    }
+    Opd slot[6];
+    uint8_t n = 0;
+    const bool offs = S::has_tex_offset(ins);
+    if (offs) slot[n++] = vgpr(L(mimg_offsets(ins.offset)));
+    if (sh) slot[n++] = ref;
+    n = tex_addr(g, c, slot, n);
+    const Opd addr = collect(slot, n);
+    const uint16_t op = static_cast<uint16_t>((!gather ? 0x60u : sh ? 0x4Fu : 0x47u) + (offs ? kMimgO : 0u));
+    const Opd res = mimg(op, addr, t, s, gather ? dmask : 0x3, mimg_fl(g), gather);
     for (uint8_t k = 0; k < 4; ++k) {
         if (!((ins.dst.mask >> k) & 1u)) continue;
-        write(k, (!gather && k >= 2) ? H(kInl0) : R(res.v, k), ins.dst.sat);
+        Opd r = (!gather && k >= 2) ? H(kInl0) : R(res.v, k);
+        if (scaled.k != Opd::kNo) {
+            const Opd cv = tv(), sel = tv();
+            valu(sint ? VOp::kCvtI32F32 : VOp::kCvtU32F32, cv, r);
+            valu(VOp::kCndmask, sel, r, cv, scaled);
+            r = sel;
+        }
+        write(k, r, ins.dst.sat);
     }
     commit_dst(ins.dst);
     return ok;
 }
 
-// TXD on 2D: IMAGE_SAMPLE_D{,_O} (offsets, ddx.xy, ddy.xy, u, v)
+// TXD: IMAGE_SAMPLE_D / _C_D{,_O} (offsets, reference, ddx, ddy, coordinates, slice); cube derivatives projected
+// onto the face. The shadow cube array keeps its reference in s1.y, where TXD has ddx: GLSL has no such textureGrad.
 bool Cg::emit_txd(const S::Inst& ins) {
-    if (ins.target != S::TexTarget::k2D || ins.unit >= kGcnTexUnits) return false;
-    Opd slot[6];
-    for (uint8_t k = 0; k < 2; ++k) {
-        slot[k] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, k), false);
-        slot[2 + k] = fetch(ins.src[2], S::swz_comp(ins.src[2].swizzle, k), false);
-        slot[4 + k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    const TexGeom g = tex_geom(ins.target);
+    if (!g.ok || ins.target == S::TexTarget::kBuffer || g.ref == kRefS1 || ins.unit >= kGcnTexUnits) return false;
+    const uint8_t nd = g.cube ? 3u : g.dims;
+    Opd c[4], d[6];
+    for (uint8_t k = 0; k < 4; ++k) c[k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    for (uint8_t k = 0; k < nd; ++k) {
+        d[k] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, k), false);
+        d[3 + k] = fetch(ins.src[2], S::swz_comp(ins.src[2].swizzle, k), false);
     }
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
+    tex_coords(g, c, true, g.cube ? d : nullptr);
+    const uint8_t na = g.cube ? 2u : g.dims;
+    Opd slot[12];
+    uint8_t n = 0;
     const bool offs = S::has_tex_offset(ins);
-    Opd all[7] = {offs ? vgpr(L(mimg_offsets(ins.offset))) : Opd{}};
-    for (uint8_t k = 0; k < 6; ++k) all[k + offs] = slot[k];
-    const Opd addr = collect(all, 6u + offs);
+    if (offs) slot[n++] = vgpr(L(mimg_offsets(ins.offset)));
+    if (g.ref != kNoComp) slot[n++] = c[static_cast<uint8_t>(g.ref)];
+    for (uint8_t k = 0; k < na; ++k) slot[n++] = d[k];
+    for (uint8_t k = 0; k < na; ++k) slot[n++] = d[3 + k];
+    n = tex_addr(g, c, slot, n);
+    const Opd addr = collect(slot, n);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const Opd res = mimg(offs ? 0x22u + kMimgO : 0x22u, addr, t, s, 0xF, 0);
+    const uint16_t op = g.ref != kNoComp ? 0x2Au : 0x22u;
+    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, mimg_fl(g));
     for (uint8_t k = 0; k < 4; ++k)
         if ((ins.dst.mask >> k) & 1u) write(k, R(res.v, k), ins.dst.sat);
     commit_dst(ins.dst);
@@ -1329,6 +1693,16 @@ bool Cg::emit_txd(const S::Inst& ins) {
 
 bool Cg::emit_inst(const S::Inst& ins) {
     begin_inst();
+    // texel offsets only on the ops and axes taking them: none for cubes, TXP and LOD queries
+    if (S::has_tex_offset(ins)) {
+        const S::Op o = ins.op;
+        const bool op_ok =
+            o == S::Op::kTex || o == S::Op::kTxb || o == S::Op::kTxl || o == S::Op::kTxd || o == S::Op::kTxf || o == S::Op::kTg4;
+        for (uint8_t k = 0; k < 3; ++k)
+            if (ins.offset[k] && (!op_ok || k >= S::offset_axes(ins.target) || ins.offset[k] < S::kMinTexelOffset ||
+                                  ins.offset[k] > S::kMaxTexelOffset))
+                return false;
+    }
     switch (ins.op) {
         case S::Op::kNop:
             return true;
@@ -1349,6 +1723,10 @@ bool Cg::emit_inst(const S::Inst& ins) {
         case S::Op::kIf: case S::Op::kElse: case S::Op::kEndIf: case S::Op::kLoop: case S::Op::kEndLoop:
         case S::Op::kBreak: case S::Op::kCont: case S::Op::kRet: case S::Op::kKill:
             return emit_cf(ins);
+        case S::Op::kLdG: case S::Op::kStG: case S::Op::kAtomG: case S::Op::kLdS: case S::Op::kStS:
+        case S::Op::kAtomS: case S::Op::kBarrier: case S::Op::kMemBar: case S::Op::kLdImg: case S::Op::kStImg:
+        case S::Op::kAtomImg:
+            return emit_mem(ins);
         default:
             return emit_alu(ins);
     }
@@ -1435,9 +1813,20 @@ inline void bclr(uint32_t* b, uint32_t i) { b[i / 32] &= ~(1u << (i % 32)); }
 
 struct Alloc {
     Cg& g;
-    uint32_t s_limit = 0;
+    uint32_t s_limit = 0, v_limit = 256;
     Vec<uint32_t> start, end;
     Vec<uint32_t> entry; // live-in bits of the entry block
+    Bits lin, lout;      // live-in and live-out bits per block
+    // VGPR groups hold each register from its first def to its last read: [cstart, cend] at cbase[v] + k
+    Vec<uint32_t> cbase, cstart, cend;
+    bool split(uint32_t v) const {
+        const VReg& r = g.regs[v];
+        return r.rc == Rc::kV && r.size > 1 && r.size <= 32 && r.fixed < 0 && !(r.flags & kRegWhole);
+    }
+    // memory instructions read and write groups whole from their first register, the others one register
+    static bool whole_op(const MInst& m, const Opd& o) {
+        return !o.off && (m.k == Mk::kMimg || m.k == Mk::kMubuf || m.k == Mk::kSmrd);
+    }
     Vec<int32_t> phys;
     Vec<uint8_t> spilled;
     Vec<uint32_t> hint;
@@ -1470,7 +1859,8 @@ struct Alloc {
             if (!fill.copy_from(sfirst)) return false;
             for (const Edge& e : g.edges) slist[fill[e.from]++] = e.to;
         }
-        Bits in, out;
+        Bits& in = lin;
+        Bits& out = lout;
         if (!in.init(nb, nv) || !out.init(nb, nv)) return false;
         Vec<uint32_t> live;
         if (!live.resize(in.words)) return false;
@@ -1534,6 +1924,167 @@ struct Alloc {
                 if (whole(v)) start[v] = 0, end[v] = npos;
                 else start[v] = 0; // hardware inputs are defined at entry
             }
+        return group_liveness();
+    }
+
+    bool group_liveness() {
+        const uint32_t nv = static_cast<uint32_t>(g.regs.size()), nb = static_cast<uint32_t>(g.blk_start.size());
+        if (!cbase.resize(nv + 1)) return false;
+        cbase[0] = 0;
+        for (uint32_t v = 0; v < nv; ++v) cbase[v + 1] = cbase[v] + (split(v) ? g.regs[v].size : 0u);
+        if (!cstart.resize(cbase[nv]) || !cend.resize(cbase[nv])) return false;
+        for (uint32_t k = 0; k < cbase[nv]; ++k) cstart[k] = kNone, cend[k] = 0;
+        auto widen = [&](uint32_t v, const MInst* m, const Opd* o, uint32_t p) {
+            if (!split(v)) return;
+            const bool all = !m || whole_op(*m, *o);
+            for (uint32_t k = all ? 0u : o->off; k < (all ? g.regs[v].size : o->off + 1u); ++k) {
+                uint32_t& a = cstart[cbase[v] + k];
+                uint32_t& e = cend[cbase[v] + k];
+                if (a == kNone || p < a) a = p;
+                if (p > e) e = p;
+            }
+        };
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint32_t f = g.blk_start[b], e = blk_end(b);
+            if (f == e) continue;
+            for (size_t w = 0; w < lout.words; ++w) {
+                for (uint32_t x = lout.row(b)[w]; x; x &= x - 1)
+                    widen(static_cast<uint32_t>(w * 32 + __builtin_ctz(x)), nullptr, nullptr, 2u * (e - 1u) + 1u);
+                for (uint32_t x = lin.row(b)[w]; x; x &= x - 1)
+                    widen(static_cast<uint32_t>(w * 32 + __builtin_ctz(x)), nullptr, nullptr, 2u * f);
+            }
+            for (uint32_t i = f; i < e; ++i) {
+                const MInst& m = g.code[i];
+                for (const Opd& o : m.s)
+                    if (o.k == Opd::kReg) widen(o.v, &m, &o, 2u * i);
+                if (m.d.k != Opd::kReg) continue;
+                if (m.fl & kFDefReads) widen(m.d.v, &m, &m.d, 2u * i);
+                widen(m.d.v, &m, &m.d, (m.fl & kFEarly) ? 2u * i : 2u * i + 1u);
+            }
+        }
+        for (uint32_t v = 0; v < nv; ++v)
+            for (uint32_t k = cbase[v]; k < cbase[v + 1] && start[v] != kNone; ++k)
+                if (cstart[k] == kNone) cstart[k] = start[v], cend[k] = end[v];
+        return true;
+    }
+
+    // Copy coalescing: the ends of VGPR copies become one vreg when they do not interfere (Chaitin: neither is live
+    // at a def of the other, copies between them aside), on the logical CFG as VGPR writes follow exec
+    static constexpr uint32_t kCoalesceWork = 4096; // liveness queries per attempted merge
+    bool coalesce() {
+        const uint32_t nv = static_cast<uint32_t>(g.regs.size()), nc = static_cast<uint32_t>(g.code.size());
+        auto ok_reg = [&](uint32_t v) {
+            const VReg& r = g.regs[v];
+            return r.rc == Rc::kV && r.size == 1 && r.fixed < 0 && start[v] != kNone &&
+                   !(r.flags & (kRegWhole | kRegRemat | kRegDemote));
+        };
+        auto cand = [&](const MInst& m) {
+            return m.k == Mk::kCopy && m.d.k == Opd::kReg && m.s[0].k == Opd::kReg && !m.d.off && !m.s[0].off &&
+                   !m.s[0].mods && m.d.v != m.s[0].v && ok_reg(m.d.v) && ok_reg(m.s[0].v);
+        };
+        uint32_t ncand = 0;
+        for (const MInst& m : g.code) ncand += cand(m);
+        if (!ncand) return true;
+        // occurrences per vreg in code order, one per instruction: position, use and def bits
+        struct Occ {
+            uint32_t pos;
+            uint8_t fl;
+        };
+        constexpr uint8_t kUse = 1, kDef = 2;
+        Vec<uint32_t> first, cnt, blk_of, parent, next, tail, ndef, nmem;
+        Vec<Occ> occ;
+        if (!first.resize(nv + 1) || !cnt.resize(nv) || !blk_of.resize(nc) || !parent.resize(nv) || !next.resize(nv) ||
+            !tail.resize(nv) || !ndef.resize(nv) || !nmem.resize(nv))
+            return false;
+        for (uint32_t b = 0; b < g.blk_start.size(); ++b)
+            for (uint32_t i = g.blk_start[b]; i < blk_end(b); ++i) blk_of[i] = b;
+        auto each = [](const MInst& m, auto f) {
+            for (const Opd& o : m.s)
+                if (o.k == Opd::kReg) f(o.v, kUse);
+            if (m.d.k == Opd::kReg) f(m.d.v, static_cast<uint8_t>(kDef | ((m.fl & kFDefReads) ? kUse : 0)));
+        };
+        for (const MInst& m : g.code) each(m, [&](uint32_t v, uint8_t) { ++first[v + 1]; });
+        for (uint32_t v = 0; v < nv; ++v) first[v + 1] += first[v];
+        if (!occ.resize(first[nv])) return false;
+        for (uint32_t i = 0; i < nc; ++i)
+            each(g.code[i], [&](uint32_t v, uint8_t fl) {
+                Occ* l = &occ[first[v]];
+                if (cnt[v] && l[cnt[v] - 1].pos == i) l[cnt[v] - 1].fl |= fl;
+                else l[cnt[v]++] = {i, fl};
+            });
+        for (uint32_t v = 0; v < nv; ++v) {
+            parent[v] = tail[v] = v, next[v] = kNone, nmem[v] = 1, ndef[v] = 0;
+            for (uint32_t k = 0; k < cnt[v]; ++k) ndef[v] += (occ[first[v] + k].fl & kDef) != 0;
+        }
+        auto find = [&](uint32_t v) {
+            while (parent[v] != v) v = parent[v] = parent[parent[v]];
+            return v;
+        };
+        // first occurrence of v after position j (nullptr: none)
+        auto after = [&](uint32_t v, uint32_t j) -> const Occ* {
+            const Occ *lo = &occ[first[v]], *hi = lo + cnt[v];
+            while (lo < hi) {
+                const Occ* m = lo + (hi - lo) / 2;
+                if (m->pos <= j) lo = m + 1;
+                else hi = m;
+            }
+            return lo < &occ[first[v]] + cnt[v] ? lo : nullptr;
+        };
+        auto live_after = [&](uint32_t v, uint32_t j) {
+            const uint32_t b = blk_of[j];
+            const Occ* o = after(v, j);
+            if (o && o->pos < blk_end(b)) return (o->fl & kUse) != 0;
+            return (lout.row(b)[v / 32u] >> (v % 32u) & 1u) != 0;
+        };
+        auto reads = [&](uint32_t v, uint32_t j) {
+            const Occ* o = j ? after(v, j - 1) : (cnt[v] ? &occ[first[v]] : nullptr);
+            return o && o->pos == j && (o->fl & kUse);
+        };
+        // some member of class x live at a def of a member of class y, copies from x aside
+        auto hits = [&](uint32_t x, uint32_t y) {
+            for (uint32_t c = y; c != kNone; c = next[c])
+                for (uint32_t k = 0; k < cnt[c]; ++k) {
+                    const Occ& o = occ[first[c] + k];
+                    if (!(o.fl & kDef)) continue;
+                    const MInst& m = g.code[o.pos];
+                    if (m.k == Mk::kCopy && m.s[0].k == Opd::kReg && find(m.s[0].v) == x) continue;
+                    for (uint32_t d = x; d != kNone; d = next[d])
+                        if (live_after(d, o.pos) || ((m.fl & kFEarly) && reads(d, o.pos))) return true;
+                }
+            return false;
+        };
+        for (const MInst& m : g.code) {
+            if (!cand(m)) continue;
+            uint32_t a = find(m.d.v), b = find(m.s[0].v);
+            if (a == b) continue;
+            const uint64_t work = static_cast<uint64_t>(ndef[a]) * nmem[b] + static_cast<uint64_t>(ndef[b]) * nmem[a];
+            if (work > kCoalesceWork || hits(a, b) || hits(b, a)) continue;
+            if (nmem[a] < nmem[b]) {
+                const uint32_t t = a;
+                a = b, b = t;
+            }
+            parent[b] = a, next[tail[a]] = b, tail[a] = tail[b];
+            nmem[a] += nmem[b], ndef[a] += ndef[b];
+            g.regs[a].flags |= g.regs[b].flags & kRegSpill;
+        }
+        // rename to the class vregs and drop the copies that became identities
+        Vec<MInst> out;
+        Vec<uint32_t> nstart;
+        if (!out.reserve(nc) || !nstart.resize(g.blk_start.size())) return false;
+        uint32_t b = 0;
+        for (uint32_t i = 0; i <= nc; ++i) {
+            while (b < g.blk_start.size() && g.blk_start[b] == i) nstart[b++] = static_cast<uint32_t>(out.size());
+            if (i == nc) break;
+            MInst m = g.code[i];
+            if (m.d.k == Opd::kReg) m.d.v = find(m.d.v);
+            for (Opd& o : m.s)
+                if (o.k == Opd::kReg) o.v = find(o.v);
+            if (m.k == Mk::kCopy && same(m.d, m.s[0]) && !m.s[0].mods) continue;
+            out.push(m);
+        }
+        if (out.failed()) return false;
+        g.code = static_cast<Vec<MInst>&&>(out);
+        for (uint32_t k = 0; k < nstart.size(); ++k) g.blk_start[k] = nstart[k];
         return true;
     }
 
@@ -1551,7 +2102,9 @@ struct Alloc {
         return false;
     }
 
-    // One linear scan; false with spilled set when registers ran out, ok cleared on failure
+    // One linear scan; false with spilled set when registers ran out, ok cleared on failure. Registers of VGPR groups
+    // are taken at their first def and given back after their last read, so a group can take over the registers of
+    // the values copied into it and hand its results to the registers copied out of it.
     bool scan() {
         const uint32_t nv = static_cast<uint32_t>(g.regs.size());
         if (!phys.resize(nv) || !spilled.resize(nv) || !hint.resize(nv)) return g.ok = false;
@@ -1560,14 +2113,36 @@ struct Alloc {
             phys[v] = g.regs[v].fixed, spilled[v] = 0, hint[v] = kNone;
             if (g.regs[v].fixed >= 0 && !fixed_regs.push(v)) return g.ok = false;
         }
-        for (const MInst& m : g.code)
+        // copies between single registers, out of and into groups
+        struct GHint {
+            uint32_t x;
+            uint8_t k;
+        };
+        Vec<uint32_t> gfirst;
+        Vec<GHint> glist;
+        if (!gfirst.resize(nv + 1)) return g.ok = false;
+        auto into = [&](const MInst& m) {
+            return m.k == Mk::kCopy && m.d.k == Opd::kReg && split(m.d.v) && m.s[0].k == Opd::kReg && !m.s[0].off &&
+                   g.regs[m.s[0].v].rc == Rc::kV && g.regs[m.s[0].v].size == 1;
+        };
+        for (const MInst& m : g.code) {
             if (m.k == Mk::kCopy && m.d.k == Opd::kReg && m.d.off == 0 && g.regs[m.d.v].size == 1 &&
                 m.s[0].k == Opd::kReg && g.regs[m.s[0].v].rc == g.regs[m.d.v].rc)
                 hint[m.d.v] = m.s[0].v | (static_cast<uint32_t>(m.s[0].off) << 24);
+            if (into(m)) ++gfirst[m.d.v + 1];
+        }
+        for (uint32_t v = 0; v < nv; ++v) gfirst[v + 1] += gfirst[v];
+        if (!glist.resize(gfirst[nv])) return g.ok = false;
+        {
+            Vec<uint32_t> fill;
+            if (!fill.copy_from(gfirst)) return g.ok = false;
+            for (const MInst& m : g.code)
+                if (into(m)) glist[fill[m.d.v]++] = {m.s[0].v, m.d.off};
+        }
         // order by start position (bucket sort)
         const uint32_t npos = static_cast<uint32_t>(g.code.size()) * 2u + 3u;
-        Vec<uint32_t> first, order;
-        if (!first.resize(npos + 1) || !order.resize(nv)) return g.ok = false;
+        Vec<uint32_t> first, order, relm;
+        if (!first.resize(npos + 1) || !order.resize(nv) || !relm.resize(nv)) return g.ok = false;
         for (uint32_t& x : first) x = 0;
         uint32_t n = 0;
         for (uint32_t v = 0; v < nv; ++v)
@@ -1575,33 +2150,59 @@ struct Alloc {
         for (uint32_t i = 0; i < npos; ++i) first[i + 1] += first[i];
         for (uint32_t v = 0; v < nv; ++v)
             if (start[v] != kNone && g.regs[v].fixed < 0) order[first[start[v]]++] = v;
-        int32_t own_v[256], own_s[128];
+        int32_t own_v[256], own_s[128], pend[256]; // pend: the group taking a VGPR when its owner gives it back
         for (int32_t& x : own_v) x = -1;
         for (int32_t& x : own_s) x = -1;
+        for (int32_t& x : pend) x = -1;
         Vec<uint32_t> active;
         bool any_spill = false;
+        auto cs = [&](uint32_t v, uint32_t k) { return split(v) ? cstart[cbase[v] + k] : start[v]; };
+        auto ce = [&](uint32_t v, uint32_t k) { return split(v) ? cend[cbase[v] + k] : end[v]; };
+        auto give = [&](uint32_t v, uint32_t k) {
+            const uint32_t r = static_cast<uint32_t>(phys[v]) + k;
+            if (g.regs[v].rc == Rc::kS) {
+                own_s[r] = -1;
+            } else if (own_v[r] == static_cast<int32_t>(v)) {
+                own_v[r] = pend[r], pend[r] = -1;
+            } else if (pend[r] == static_cast<int32_t>(v)) {
+                pend[r] = -1;
+            }
+            relm[v] |= 1u << k;
+        };
         auto release = [&](uint32_t v) {
-            int32_t* own = g.regs[v].rc == Rc::kV ? own_v : own_s;
-            for (uint32_t k = 0; k < g.regs[v].size; ++k) own[static_cast<uint32_t>(phys[v]) + k] = -1;
+            for (uint32_t k = 0; k < g.regs[v].size; ++k)
+                if (!(relm[v] >> k & 1u)) give(v, k);
         };
         auto fits = [&](uint32_t v, uint32_t p) {
             const VReg& r = g.regs[v];
-            const uint32_t limit = r.rc == Rc::kV ? 256u : s_limit;
+            const uint32_t limit = r.rc == Rc::kV ? v_limit : s_limit;
             const int32_t* own = r.rc == Rc::kV ? own_v : own_s;
             if (p % r.align || p + r.size > limit) return false;
-            for (uint32_t k = 0; k < r.size; ++k)
-                if (own[p + k] >= 0) return false;
+            for (uint32_t k = 0; k < r.size; ++k) {
+                const int32_t o = own[p + k];
+                if (o < 0) continue;
+                // a group may queue for a register given back before it writes it
+                if (!split(v) || pend[p + k] >= 0) return false;
+                const uint32_t ou = static_cast<uint32_t>(o);
+                if (ce(ou, p + k - static_cast<uint32_t>(phys[ou])) >= cs(v, k)) return false;
+            }
             return !fixed_conflict(r.rc, p, r.size, start[v], end[v], v);
         };
         auto place = [&](uint32_t v) {
             const VReg& r = g.regs[v];
-            const uint32_t limit = r.rc == Rc::kV ? 256u : s_limit;
+            const uint32_t limit = r.rc == Rc::kV ? v_limit : s_limit;
             if (hint[v] != kNone) {
                 const uint32_t hv = hint[v] & 0xFFFFFFu;
                 if (hv < nv && phys[hv] >= 0 && !spilled[hv]) {
                     const uint32_t p = static_cast<uint32_t>(phys[hv]) + (hint[v] >> 24);
                     if (fits(v, p)) return static_cast<int32_t>(p);
                 }
+            }
+            for (uint32_t i = gfirst[v]; i < gfirst[v + 1]; ++i) {
+                const GHint& h = glist[i];
+                if (phys[h.x] < static_cast<int32_t>(h.k) || spilled[h.x]) continue;
+                const uint32_t p = static_cast<uint32_t>(phys[h.x]) - h.k;
+                if (fits(v, p)) return static_cast<int32_t>(p);
             }
             for (uint32_t p = 0; p + r.size <= limit; p += r.align)
                 if (fits(v, p)) return static_cast<int32_t>(p);
@@ -1610,8 +2211,10 @@ struct Alloc {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = order[i];
             for (uint32_t k = 0; k < active.size();) {
-                if (end[active[k]] < start[v]) {
-                    release(active[k]);
+                const uint32_t a = active[k];
+                for (uint32_t c = 0; c < g.regs[a].size; ++c)
+                    if (!(relm[a] >> c & 1u) && ce(a, c) < start[v]) give(a, c);
+                if (relm[a] == (g.regs[a].size >= 32 ? ~0u : (1u << g.regs[a].size) - 1u)) {
                     active[k] = active.back();
                     active.pop();
                 } else {
@@ -1644,8 +2247,13 @@ struct Alloc {
             }
             if (spilled[v]) continue;
             phys[v] = p;
+            relm[v] = 0;
             int32_t* own = rc == Rc::kV ? own_v : own_s;
-            for (uint32_t k = 0; k < g.regs[v].size; ++k) own[static_cast<uint32_t>(p) + k] = static_cast<int32_t>(v);
+            for (uint32_t k = 0; k < g.regs[v].size; ++k) {
+                const uint32_t r = static_cast<uint32_t>(p) + k;
+                if (own[r] < 0) own[r] = static_cast<int32_t>(v);
+                else pend[r] = static_cast<int32_t>(v);
+            }
             if (!active.push(v)) return g.ok = false;
         }
         return !any_spill;
@@ -1789,10 +2397,69 @@ struct Alloc {
         return true;
     }
 
+    // Dead defs: instructions without other effects whose register result is not read (interpolated components
+    // nobody uses, unread texture results), removed with their now dead sources until none is left
+    bool dce() {
+        for (bool again = true; again;) {
+            again = false;
+            if (!liveness()) return false;
+            const uint32_t nb = static_cast<uint32_t>(g.blk_start.size());
+            Vec<uint8_t> dead;
+            Vec<uint32_t> live;
+            if (!dead.resize(g.code.size()) || !live.resize(lout.words)) return false;
+            for (uint32_t b = 0; b < nb; ++b) {
+                for (size_t w = 0; w < lout.words; ++w) live[w] = lout.row(b)[w];
+                for (uint32_t i = blk_end(b); i-- > g.blk_start[b];) {
+                    const MInst& m = g.code[i];
+                    const uint32_t d = def_of(m);
+                    const bool pure = m.k == Mk::kValu || m.k == Mk::kCopy || m.k == Mk::kIntrp || m.k == Mk::kSmrd ||
+                                      m.k == Mk::kMimg || m.k == Mk::kReadlane ||
+                                      (m.k == Mk::kMubuf && !(m.fl & (kFStore | kFAtom)));
+                    // single registers written into groups neither end nor start the group's life here
+                    const bool part = d != kNone && g.regs[d].size > 1 && !whole_op(m, m.d);
+                    if (pure && d != kNone && !part && g.regs[d].fixed < 0 && !(g.regs[d].flags & kRegWhole) &&
+                        !(live[d / 32u] >> (d % 32u) & 1u)) {
+                        dead[i] = 1, again = true;
+                        continue;
+                    }
+                    if (d != kNone && !part && !(m.fl & kFDefReads)) bclr(live.data(), d);
+                    for_uses(m, [&](uint32_t u) { bset(live.data(), u); });
+                }
+            }
+            if (!again) break;
+            Vec<MInst> out;
+            Vec<uint32_t> nstart;
+            if (!out.reserve(g.code.size()) || !nstart.resize(nb)) return false;
+            uint32_t b = 0;
+            for (uint32_t i = 0; i <= g.code.size(); ++i) {
+                while (b < nb && g.blk_start[b] == i) nstart[b++] = static_cast<uint32_t>(out.size());
+                if (i == g.code.size()) break;
+                if (!dead[i]) out.push(g.code[i]);
+            }
+            if (out.failed()) return false;
+            g.code = static_cast<Vec<MInst>&&>(out);
+            for (uint32_t k = 0; k < nb; ++k) g.blk_start[k] = nstart[k];
+        }
+        return true;
+    }
+
     bool run() {
+        if (!dce()) return false;
+        // spilled classes would carry their copies' short temps to memory too: spilling code allocates uncoalesced
+        Vec<MInst> code0;
+        Vec<uint32_t> blk0;
+        Vec<VReg> regs0;
+        if (!code0.copy_from(g.code) || !blk0.copy_from(g.blk_start) || !regs0.copy_from(g.regs)) return false;
+        if (!liveness() || !coalesce()) return false;
         for (uint32_t round = 0; round < 8; ++round) {
             if (!liveness()) return false;
             if (scan()) break;
+            if (!g.ok) return false;
+            if (round == 0 && !code0.empty()) {
+                g.code = static_cast<Vec<MInst>&&>(code0), g.regs = static_cast<Vec<VReg>&&>(regs0);
+                if (!g.blk_start.copy_from(blk0) || !liveness()) return false;
+                if (scan()) break;
+            }
             if (!g.ok || !rewrite()) return false;
             if (round == 7) return false;
         }
@@ -1937,6 +2604,11 @@ struct Enc {
                 return true;
             }
             case Mk::kMubuf: {
+                if (m.s[2].k == Opd::kNo) { // buffer_wbinvl1(_vol)
+                    words.push(0xE0000000u | (static_cast<uint32_t>(m.op) << 18));
+                    words.push(0u);
+                    return true;
+                }
                 const bool st = m.fl & kFStore;
                 const uint32_t vdata = st ? reg(m.s[0]) : reg(m.d);
                 const uint32_t vaddr = m.s[1].k == Opd::kReg ? reg(m.s[1]) : 0u;
@@ -1944,8 +2616,8 @@ struct Enc {
                 bool hl = false;
                 const uint32_t soff = m.s[3].k == Opd::kNo ? kInl0 : src(m.s[3], &lit, &hl);
                 if (hl || m.a >= 4096u) return false;
-                words.push(0xE0000000u | (static_cast<uint32_t>(m.op) << 18) | ((m.fl & kFIdxen) ? 1u << 13 : 0u) |
-                           ((m.fl & kFOffen) ? 1u << 12 : 0u) | m.a);
+                words.push(0xE0000000u | (static_cast<uint32_t>(m.op) << 18) | ((m.fl & kFAtom) ? 1u << 14 : 0u) |
+                           ((m.fl & kFIdxen) ? 1u << 13 : 0u) | ((m.fl & kFOffen) ? 1u << 12 : 0u) | m.a);
                 words.push(vaddr | (vdata << 8) | ((reg(m.s[2]) >> 2) << 16) | (soff << 24));
                 return true;
             }
@@ -1966,10 +2638,14 @@ struct Enc {
                 words.push(w);
                 return true;
             }
-            case Mk::kDs: {
-                const uint32_t op = g.vi() ? 61u : 53u, sh = g.vi() ? 17u : 18u;
-                words.push(0xD8000000u | (op << sh) | m.a);
-                words.push((reg(m.d) << 24) | reg(m.s[0]));
+            case Mk::kDs: { // ADDR, DATA0, DATA1, VDST
+                const uint32_t sh = g.vi() ? 17u : 18u;
+                words.push(0xD8000000u | (static_cast<uint32_t>(m.op) << sh) | m.a);
+                uint32_t w = reg(m.s[0]);
+                for (uint8_t i = 1; i < 3; ++i)
+                    if (m.s[i].k == Opd::kReg) w |= reg(m.s[i]) << (8 * i);
+                if (m.d.k == Opd::kReg) w |= reg(m.d) << 24;
+                words.push(w);
                 return true;
             }
             case Mk::kIntrp: {
@@ -2097,6 +2773,85 @@ bool insert_at(Cg& g, uint32_t pos, const Vec<MInst>& ins) {
     return true;
 }
 
+// CS inputs: local ids in v0..v2 (TIDIG_COMP_CNT), TGID X / Y / Z after the user SGPRs, workgroup counts at s[6:7]
+bool cs_prologue(Cg& g, GcnPipeShader& meta, uint32_t& hw_vgprs) {
+    const S::Module& ir = g.ir;
+    const uint32_t* ls = ir.local_size;
+    if (!ls[0] || !ls[1] || !ls[2] || ls[0] > 1024u || ls[1] > 1024u || ls[2] > 64u ||
+        uint64_t{ls[0]} * ls[1] * ls[2] > 1024u)
+        return false;
+    for (uint8_t c = 0; c < 3; ++c) meta.local_size[c] = ls[c];
+    g.r_sbuf = g.fixed(Rc::kS, 4, 2);
+    g.r_ngrp = g.fixed(Rc::kS, 6, 2);
+    g.r_img = g.fixed(Rc::kS, 8, 2);
+    g.regs[g.r_sbuf].flags = kRegWhole; // descriptor reloads may come after the last use seen now
+    g.regs[g.r_img].flags = kRegWhole;
+    if (ir.images.size() > kGcnMaxImages) return false;
+    meta.img_count = static_cast<uint32_t>(ir.images.size());
+    for (uint32_t i = 0; i < meta.img_count; ++i) meta.img_units[i] = ir.images[i].unit;
+    uint32_t tgid[3];
+    for (uint8_t c = 0; c < 3; ++c) tgid[c] = g.fixed(Rc::kS, kGcnCsUserSgprs + c);
+    g.sop1(kSMovB32, H(kM0), H(inline_int(-1))); // no DS address clamp
+    g.sop1(kSMovB64, R(g.r_live), H(kExec));
+    g.sop1(kSMovB64, R(g.r_run), H(kExec));
+    const uint32_t n_in = static_cast<uint32_t>(ir.inputs.size());
+    bool need_tid = false;
+    for (uint32_t i = 0; i < n_in; ++i) {
+        const S::Sem s = ir.inputs[i].sem;
+        need_tid |= s == S::Sem::kLocalId || s == S::Sem::kGlobalId || s == S::Sem::kLocalIndex;
+    }
+    uint8_t comps = 1;
+    for (uint8_t c = 0; c < 3; ++c)
+        if (need_tid && ls[c] > 1u) comps = static_cast<uint8_t>(c + 1u);
+    meta.tid_comps = comps;
+    hw_vgprs = comps;
+    Opd tid[3];
+    for (uint8_t c = 0; c < 3; ++c) tid[c] = need_tid && ls[c] > 1u ? R(g.fixed(Rc::kV, c)) : L(0);
+    Opd ng;
+    for (uint32_t i = 0; i < n_in; ++i) {
+        const S::Sem sem = ir.inputs[i].sem;
+        for (uint8_t c = 0; c < 4; ++c) {
+            const Opd d = R(g.io_reg(g.in_vr, i, c));
+            if (c == 3 || (sem == S::Sem::kLocalIndex && c > 0)) {
+                g.copy(d, L(0));
+                continue;
+            }
+            switch (sem) {
+                case S::Sem::kLocalId: g.copy(d, tid[c]); break;
+                case S::Sem::kGroupId: g.copy(d, R(tgid[c])); break;
+                case S::Sem::kNumGroups:
+                    if (ng.k == Opd::kNo) ng = g.smrd(kSmLoad4, R(g.r_ngrp), 0, 4), g.wait_lgkm();
+                    g.copy(d, R(ng.v, c));
+                    break;
+                case S::Sem::kGlobalId: {
+                    if (ls[c] == 1u) {
+                        g.copy(d, R(tgid[c]));
+                        break;
+                    }
+                    const Opd base = g.ts();
+                    g.sop2(kSMulI32, base, R(tgid[c]), L(ls[c]));
+                    g.valu(VOp::kAddI, d, base, tid[c]);
+                    break;
+                }
+                case S::Sem::kLocalIndex: { // x + X * y + X * Y * z
+                    Opd r = tid[0];
+                    for (uint8_t k = 1; k < 3; ++k) {
+                        if (ls[k] == 1u) continue;
+                        const Opd t = g.tv(), sum = g.tv();
+                        g.valu(VOp::kMulLoU, t, L(k == 1 ? ls[0] : ls[0] * ls[1]), tid[k]);
+                        g.valu(VOp::kAddI, sum, t, r);
+                        r = sum;
+                    }
+                    g.copy(d, r);
+                    break;
+                }
+                default: return false;
+            }
+        }
+    }
+    return g.ok;
+}
+
 } // namespace
 
 bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
@@ -2121,13 +2876,14 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     find_uniform(g);
     g.new_block();
 
-    // User SGPRs (VS: s[0:1] vtab, s[2:3] cb, s[4:5] tex, s6 base_instance; FS: s[0:1] tex, s[2:3] cb, s6 prim_mask),
-    // then the scratch wave offset s7 (SPI system SGPR after the user SGPRs)
+    // User SGPRs (VS: s[0:1] vtab, s[2:3] cb, s[4:5] tex, s6 base_instance; FS: s[0:1] tex, s[2:3] cb, s6 prim_mask;
+    // CS: kGcnCsUserSgprs), then the scratch wave offset (SPI system SGPR after the user SGPRs and CS TGIDs)
     const uint32_t v_inputs = g.vs ? 1u : 2u;
     uint32_t hw_vgprs = v_inputs;
+    const uint32_t hw_sgprs = g.cs ? kGcnCsSgprs : 8u;
     g.r_cb = g.fixed(Rc::kS, 2, 2);
     g.r_tab = g.fixed(Rc::kS, g.vs ? 4u : 0u, 2);
-    g.r_wave_off = g.fixed(Rc::kS, 7);
+    g.r_wave_off = g.fixed(Rc::kS, hw_sgprs - 1u);
     g.regs[g.r_wave_off].flags = kRegWhole;
     g.regs[g.r_cb].flags = kRegWhole; // descriptor reloads may come after the last use seen now
     g.regs[g.r_tab].flags = kRegWhole;
@@ -2173,6 +2929,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             g.wait_vm();
             for (uint8_t c = 0; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), R(v.v, c));
         }
+    } else if (g.cs) {
+        if (!cs_prologue(g, out_meta, hw_vgprs)) return false;
     } else {
         g.r_prim = g.fixed(Rc::kS, 6);
         for (uint32_t i = 0; i < n_in; ++i) {
@@ -2202,7 +2960,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             }
             if (in.sem == S::Sem::kGeneric || in.sem == S::Sem::kColor || in.sem == S::Sem::kTexCoord ||
                 in.sem == S::Sem::kFog) {
-                if (param >= 16u) return false;
+                if (param >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[param] = {in.sem, in.index, in.interp};
                 for (uint8_t c = 0; c < 4; ++c) {
                     MInst m;
@@ -2256,7 +3014,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 out_meta.clip_dist_mask |= static_cast<uint8_t>(0xFu << (o.index * 4u));
             } else if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
                        o.sem == S::Sem::kFog) {
-                if (params >= 16u) return false;
+                if (params >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[params] = {o.sem, o.index, o.interp};
                 const Opd v[4] = {outv(i, 0), outv(i, 1), outv(i, 2), outv(i, 3)};
                 g.exp(static_cast<uint8_t>(32u + params), v, 0xF, 0);
@@ -2278,7 +3036,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         const uint32_t o = static_cast<uint32_t>(pos_idx);
         const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};
         g.exp(12u, v, 0xF, kFDone); // POS0
-    } else {
+    } else if (!g.cs) {
         Vec<uint32_t> mrt;
         int32_t depth_idx = -1;
         for (uint32_t i = 0; i < n_out; ++i) {
@@ -2323,15 +3081,19 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     g.sopp(kPEnd);
     if (!g.ok) return false;
 
-    // Constant buffer V#s in the prologue
+    // Constant and storage buffer V#s in the prologue
     {
         Vec<MInst> loads;
-        for (uint32_t b = 0; b < kMaxPipeCbufs; ++b) {
-            if (g.cb_desc[b] == kNone) continue;
-            MInst m = g.remat[g.regs[g.cb_desc[b]].remat];
-            m.d = R(g.cb_desc[b]);
+        auto load = [&](uint32_t v) {
+            if (v == kNone) return;
+            MInst m = g.remat[g.regs[v].remat];
+            m.d = R(v);
             loads.push(m);
-        }
+        };
+        for (uint32_t v : g.cb_desc) load(v);
+        for (uint32_t v : g.sb_desc) load(v);
+        for (uint32_t v : g.im_desc) load(v);
+        for (uint32_t v : g.im_geo) load(v);
         if (!loads.empty()) {
             MInst w;
             w.k = Mk::kSopp, w.op = kPWait, w.a = 0x007Fu;
@@ -2361,15 +3123,20 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     const uint32_t s_addr = opts.sgpr_init_bug ? 94u : gen == GcnGen::kVi ? 102u : 104u;
     Alloc a(g);
     a.s_limit = s_addr - 2u;
+    // all waves of a workgroup share one CU: 256 VGPRs per SIMD for the waves each of the 4 SIMDs takes
+    if (g.cs) {
+        const uint32_t waves = (ir.local_size[0] * ir.local_size[1] * ir.local_size[2] + 63u) / 64u;
+        a.v_limit = (256u / ((waves + 3u) / 4u)) & ~3u;
+    }
     if (!a.run() || !g.ok) return false;
     out_meta.scratch_lane_bytes = g.scratch_lane + a.nslots * 4u;
     Enc e{g, a, out_prog, {}, {}, {}, 0, false};
     e.pair = (a.s_used + 1u) & ~1u;
-    if (e.pair < 8u) e.pair = 8u;
+    if (e.pair < hw_sgprs) e.pair = hw_sgprs;
     if (!e.run()) return false;
 
     uint32_t vg = a.v_used > hw_vgprs ? a.v_used : hw_vgprs;
-    uint32_t sg = a.s_used > 8u ? a.s_used : 8u;
+    uint32_t sg = a.s_used > hw_sgprs ? a.s_used : hw_sgprs;
     if (e.long_used) sg = e.pair + 2u;
     // VCC counts (ACO get_extra_sgprs); allocation granules of 8 (GFX6-7) and 16 (GFX8) SGPRs, 4 VGPRs
     const uint32_t gran = gen == GcnGen::kVi ? 16u : 8u;
@@ -2377,7 +3144,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     if (opts.sgpr_init_bug) sg = 96u;
     out_meta.num_sgprs = sg;
     out_meta.num_vgprs = (vg + 3u) & ~3u;
-    return true;
+    // LDS per workgroup (Mesa lds_size_per_workgroup)
+    return !g.cs || out_meta.lds_bytes <= (gen == GcnGen::kSi ? 32768u : 65536u);
 }
 
 } // namespace fb::gcn
