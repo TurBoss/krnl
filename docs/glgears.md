@@ -89,6 +89,19 @@ VirGL transfers the rendered front surface from the host. This checks
 rendering and readback. Use the visual check below for display output,
 page flipping and interaction.
 
+## Double-buffer presentation
+
+Run `glsuite --present` with exclusive access to a 32-bit display and
+read access to `/dev/fb0/data`. The test samples the displayed pixel at
+(0, 0) after a white frame. Clearing the back buffer to black must leave
+that pixel white until the next swap. Drawing white to `GL_FRONT` and
+flushing must then update the display without another swap.
+
+On accelerated drivers with `kDrmCapHwScanout`, libGL can use the initial
+scanout as one of the two buffers. On a fixed framebuffer such as Sandy
+Bridge's firmware display, both buffers stay private and presentation
+copies the completed frame to the display.
+
 ## Visual check
 
 After the same build, run QEMU from a graphical session. Adjust the firmware
@@ -135,7 +148,9 @@ Use a positive frame count for automation. Type `exit` in the shell to shut down
 - `--once` is equivalent to `1`. `--stress 1` uses 20, 10 and 10 teeth.
   Values 2 through 4 multiply all three tooth counts.
 - `--vsync` requests synchronized presentation. Driver support varies.
-  `double` describes page flipping. Software rendering can use a RAM buffer even with `double=0`.
+  `double=1` means libGL alternates between two buffers. The driver can
+  switch scanout or copy each frame. Software rendering can use a RAM
+  buffer even with `double=0`.
 - Every five seconds and on completion the demo prints frame count, elapsed
   milliseconds, FPS, milliseconds per frame and successful DRM command stream
   submissions per frame. Look for `[glgears] done rendered=600` on a full run.

@@ -1249,33 +1249,20 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.width = g.width; gc.height = g.height; gc.bpp = 32u;
-    if ((g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u) {
-        gc.flags = abi::kGemFlagScanout | abi::kGemFlagVram;
-        abi::DrmResp r0{};
-        if (drm_call(gc, &r0) && r0.handle != 0u) {
-            g.bo[0] = r0.handle;
-            g.bo[1] = r0.handle;
-            gc.flags = abi::kGemFlagVram;
-            abi::DrmResp r1{};
-            if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
-                g.bo[1] = r1.handle;
-                g.double_buf = true;
-            }
-        }
-    } else {
-        // Software rasterizer: render into an offscreen cached-RAM backbuffer
-        // instead of directly into uncacheable MMIO scanout, then blit on kPresent.
+    // Both BOs take turns as the back buffer. On a fixed scanout, drawing
+    // into either one must leave the displayed frame intact until kPresent.
+    const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
+    const bool direct = accelerated && (!double_buffer || (g.caps & abi::kDrmCapHwScanout));
+    gc.flags = abi::kGemFlagVram | (direct ? abi::kGemFlagScanout : 0u);
+    abi::DrmResp r0{};
+    if (drm_call(gc, &r0) && r0.handle != 0u) {
+        g.bo[0] = g.bo[1] = r0.handle;
+        g.front_present = !direct;
         gc.flags = abi::kGemFlagVram;
-        abi::DrmResp r0{};
-        if (drm_call(gc, &r0) && r0.handle != 0u) {
-            g.bo[0] = r0.handle;
-            g.bo[1] = r0.handle;
-            g.front_present = true;
-            abi::DrmResp r1{};
-            if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
-                g.bo[1] = r1.handle;
-                g.double_buf = true;
-            }
+        abi::DrmResp r1{};
+        if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
+            g.bo[1] = r1.handle;
+            g.double_buf = true;
         }
     }
     // Z24S8 for hardware without 16-bit depth, and for pipe drivers, whose visual reports 24 depth and 8 stencil bits
