@@ -1,4 +1,4 @@
-// Intel shader compiler (Gfx12, Gfx7.5): vendor-neutral shader IR to EU programs (SIMD8 VS and GS, SIMD8 and SIMD16 FS)
+// Intel shader compiler (Gfx12, Gfx7.5, Gfx6): vendor-neutral shader IR to EU programs (SIMD8 VS and GS, SIMD8 and SIMD16 FS)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -31,6 +31,10 @@ struct Gen; // gen.h
 //  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
 //  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
 //  - FS: color_mask 0 still writes to binding table entry 0, which then has to be a null surface.
+// Gfx6 is like Gfx7.5 and differs further in:
+//  - Pulled constant buffers are typed buffers of R32G32B32A32_FLOAT with a pitch of 16 bytes.
+//  - Texture channel selects of the surface come as CgOptions::tex_swizzle; 16 samplers per stage.
+//  - FS: programs writing depth or two colours are SIMD8 only.
 inline constexpr uint16_t kDriverCb = 0xffff;
 inline constexpr uint32_t kSamplerStateBytes = 16;
 inline constexpr uint32_t kMaxAttrs = 32, kSwizAttrs = 16; // of a fragment shader, and those 3DSTATE_SBE_SWIZ covers
@@ -42,7 +46,7 @@ struct VueSlot {
 };
 
 struct CgOptions {
-    const Gen* gen = nullptr;     // hardware generation: Gfx12.0 when not set, or gen_for(75)
+    const Gen* gen = nullptr;     // hardware generation: Gfx12.0 when not set, gen_for(75) or gen_for(60)
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool src0_alpha = false;      // FS: targets after the first get the alpha of output 0 for alpha to coverage
@@ -52,6 +56,9 @@ struct CgOptions {
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
+    // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel; 0 for the
+    // entry is r g b a. Used where surfaces have none, before Gfx7.5.
+    uint16_t tex_swizzle[kMaxTexUnits] = {};
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
 };
 

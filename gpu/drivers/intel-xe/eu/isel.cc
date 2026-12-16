@@ -44,6 +44,10 @@ Opnd Isel::materialize(Opnd a) {
     return typed(t, a.r.type);
 }
 
+Opnd Isel::whole(Opnd a) {
+    return a.r.is_imm() || a.r.neg || a.r.abs || a.r.hstride != 1 ? materialize(a) : a;
+}
+
 Opnd Isel::part(Opnd o, uint32_t half) {
     if (o.r.is_grf() && o.r.hstride) o.r = offset(o.r, 8 * half * type_size(o.r.type) * o.r.hstride);
     return o;
@@ -163,8 +167,13 @@ void Isel::plan_scratch() {
     // message header: scratch space size and base of this thread from g0, as brw generate_scratch_header
     auto g0 = [](uint32_t dw) { return Opnd{scalar(grf(0, Type::kUD, dw * 4)), kNoV}; };
     scratch_hdr = vreg(new_v(1), Type::kUD), lane_off = vtmp(Type::kUD);
-    width(emit(Op::kMov, scratch_hdr, imm(0, Type::kUD)), 8).i.nomask = true;
-    for (uint32_t dw = 3; dw <= 5; dw += 2) {
+    width(emit(Op::kMov, scratch_hdr, g.verx10 < 70 ? phys(0, Type::kUD) : imm(0, Type::kUD)), 8).i.nomask = true;
+    if (g.verx10 < 70) { // all of g0, with the offset cleared (elk_oword_block_write_scratch)
+        Opnd h = scratch_hdr;
+        h.r = grf(0, Type::kUD, 8);
+        once(emit(Op::kMov, h, imm(0, Type::kUD))).partial = true;
+    }
+    for (uint32_t dw = 3; dw <= 5 && g.verx10 >= 70; dw += 2) {
         Opnd h = scratch_hdr;
         h.r = grf(0, Type::kUD, dw * 4);
         once(emit(Op::kAnd, h, g0(dw), imm(dw == 3 ? 0xfu : 0xfffffc00u, Type::kUD))).partial = true;
@@ -175,7 +184,8 @@ void Isel::plan_scratch() {
         VInst& v = width(emit(Op::kAdd, part(lane, 1), lane, Opnd{imm_uw(8), kNoV}), 8);
         v.i.nomask = v.partial = true;
     }
-    emit(Op::kShl, lane_off, lane, imm(2, Type::kUD)).i.nomask = true;
+    if (g.verx10 < 70) emit(Op::kMov, lane_off, lane).i.nomask = true;
+    else emit(Op::kShl, lane_off, lane, imm(2, Type::kUD)).i.nomask = true;
 }
 
 const Isel::ScratchArray* Isel::scratch_array(uint32_t idx) const {
@@ -188,10 +198,11 @@ bool Isel::in_memory(const S::Dst& d) const {
     return d.file == S::File::kTemp && (d.rel != S::kNoRel || scratch_array(d.index));
 }
 
-// Per-lane byte offsets of an element component; true when f0.0 selects the lanes whose index is in range.
+// Per-lane offsets of an element component, in dwords on Gfx6 and bytes later; true when f0.0 selects the lanes whose index
+// is in range.
 bool Isel::scratch_addr(const ScratchArray& a, uint32_t idx, uint32_t rel, uint32_t rel_comp, uint32_t comp, Opnd& off) {
     const uint32_t rank = static_cast<uint32_t>(__builtin_popcount(a.mask & ((1u << comp) - 1)));
-    const uint32_t stride = a.comps * simd * 4, base = a.base + rank * simd * 4;
+    const uint32_t dword = g.verx10 < 70 ? 1 : 4, stride = a.comps * simd * dword, base = a.base / 4 * dword + rank * simd * dword;
     off = vtmp(Type::kUD);
     if (rel == S::kNoRel) {
         emit(Op::kAdd, off, lane_off, imm(base + (idx - a.first) * stride, Type::kUD));
@@ -206,7 +217,11 @@ bool Isel::scratch_addr(const ScratchArray& a, uint32_t idx, uint32_t rel, uint3
     return true;
 }
 
-// Scratch accesses are dword scattered messages on the stateless surface; elements out of range read 0.
+// Scratch accesses are scattered messages on the stateless surface; elements out of range read 0.
+static Msg scratch_msg(bool write, uint32_t simd, const Gen& g) {
+    return g.verx10 < 70 ? hdc_dword_scattered(write, g.stateless_bti, simd, g) : hdc_byte_scattered(write, g.stateless_bti, 32, simd, g);
+}
+
 Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
     if (!(a.mask >> comp & 1)) return imm(0, Type::kUD); // never written
     Opnd off;
@@ -215,7 +230,7 @@ Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
     if (ranged) emit(Op::kMov, r, imm(0, Type::kUD));
     const Opnd msg = payload(1 + wr);
     msg_header(msg, scratch_hdr), msg_mov(msg, 1, off);
-    const Opnd v = resp(send(hdc_byte_scattered(false, g.stateless_bti, 32, simd, g), msg, 1 + wr, wr, true), 0, Type::kUD);
+    const Opnd v = resp(send(scratch_msg(false, simd, g), msg, 1 + wr, wr, true), 0, Type::kUD);
     if (ranged) code.back().i.pred = kPredNormal, pmov(r, v);
     else emit(Op::kMov, r, v);
     return r;
@@ -226,7 +241,7 @@ void Isel::scratch_write(const ScratchArray& a, const S::Dst& d, uint32_t comp, 
     const bool ranged = scratch_addr(a, d.index, d.rel, d.rel_comp, comp, off);
     const Opnd msg = payload(1 + 2 * wr);
     msg_header(msg, scratch_hdr), msg_mov(msg, 1, off), msg_mov(msg, 1 + wr, typed(val, Type::kUD));
-    send(hdc_byte_scattered(true, g.stateless_bti, 32, simd, g), msg, 1 + 2 * wr, 0, true);
+    send(scratch_msg(true, simd, g), msg, 1 + 2 * wr, 0, true);
     if (ranged) code.back().i.pred = kPredNormal;
 }
 
@@ -360,16 +375,30 @@ Op Isel::math_op(S::Op op, uint8_t& fn) {
     return Op::kMath;
 }
 
-VInst& Isel::math(uint8_t fn, Opnd d, Opnd a, Opnd b) {
-    if (b.v == kNoV && b.r.is_null()) b.r = null_reg(a.r.type);
-    VInst& v = emit(Op::kMath, d, a, b);
-    v.i.cmod = fn;
-    return v;
+// SIMD8 at most on Gfx6
+void Isel::math(uint8_t fn, Opnd d, Opnd a, bool sat) {
+    const bool old = g.verx10 < 70;
+    if (old) a = whole(a);
+    for (uint32_t h = 0; h < (old ? wr : 1); ++h) {
+        VInst& v = emit(Op::kMath, part(d, h), part(a, h), Opnd{null_reg(a.r.type), kNoV});
+        v.i.cmod = fn, v.i.sat = sat;
+        if (old) width(v, 8, 8 * h);
+    }
 }
 
 void Isel::pmov(Opnd d, Opnd s) {
     VInst& v = emit(Op::kMov, d, s);
     v.i.pred = kPredNormal, v.partial = true;
+}
+
+// Dword times the low word of w, which Gfx6 takes as the first operand and not as an immediate
+void Isel::mul_word(Opnd d, Opnd a, Opnd w) {
+    if (g.verx10 >= 70) return (void)emit(Op::kMul, d, a, w);
+    if (w.r.is_imm()) {
+        w = materialize(imm(static_cast<uint32_t>(w.r.imm), Type::kUD));
+        w.r = region(retype(w.r, Type::kUW), 16, 8, 2);
+    }
+    emit(Op::kMul, d, w, a);
 }
 
 // D x D -> low 32 bits on Gen12 without a dword multiplier (fs_visitor::lower_mul_dword_inst).
@@ -393,11 +422,11 @@ void Isel::imul(Opnd d, Opnd a, Opnd b) {
             return;
         }
         if (k <= 0xffff) {
-            emit(Op::kMul, typed(d, Type::kUD), a, imm(k, Type::kUW));
+            mul_word(typed(d, Type::kUD), a, imm(k, Type::kUW));
             return;
         }
-        emit(Op::kMul, lo, a, imm(b.r.imm & 0xffff, Type::kUW));
-        emit(Op::kMul, hi, a, imm(b.r.imm >> 16, Type::kUW));
+        mul_word(lo, a, imm(b.r.imm & 0xffff, Type::kUW));
+        mul_word(hi, a, imm(b.r.imm >> 16, Type::kUW));
     } else {
         if (b.r.neg || b.r.abs) b = materialize(b);
         Opnd b0 = b, b1 = b;
@@ -405,8 +434,8 @@ void Isel::imul(Opnd d, Opnd a, Opnd b) {
         auto words = [&](Reg r) { return one ? scalar(r) : region(r, 16, 8, 2); };
         b0.r = words(retype(b.r, Type::kUW));
         b1.r = words(offset(retype(b.r, Type::kUW), 2));
-        emit(Op::kMul, lo, a, b0);
-        emit(Op::kMul, hi, a, b1);
+        mul_word(lo, a, b0);
+        mul_word(hi, a, b1);
     }
     Opnd lw = lo, hw = hi;
     lw.r = region(offset(retype(lo.r, Type::kUW), 2), 16, 8, 2);
@@ -425,6 +454,7 @@ void Isel::idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem) {
     a = typed(a, t), b = typed(b, t);
     if (a.r.is_imm() || a.r.neg || a.r.abs) a = materialize(a);
     if (b.r.is_imm() || b.r.neg || b.r.abs) b = materialize(b);
+    if (g.verx10 < 70) a = whole(a);
     // safe divisor: 1 where b == 0 (and b == -1 when signed)
     const Opnd sb = vtmp(t), q = vtmp(t);
     emit(Op::kMov, sb, b);
@@ -434,7 +464,7 @@ void Isel::idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem) {
         cmp(kCmZ, b, imm(0xffffffffu, t));
         pmov(sb, imm(1, t));
     }
-    for (uint32_t h = 0; h < wr; ++h) width(math(rem ? kMathIdivR : kMathIdivQ, part(q, h), part(a, h), part(sb, h)), 8, 8 * h);
+    for (uint32_t h = 0; h < wr; ++h) width(emit(Op::kMath, part(q, h), part(a, h), part(sb, h)), 8, 8 * h).i.cmod = rem ? kMathIdivR : kMathIdivQ;
     cmp(kCmZ, b, imm(0, t));
     pmov(q, imm(0, t));
     if (sign) {
@@ -446,11 +476,16 @@ void Isel::idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem) {
     emit(Op::kMov, typed(d, t), q);
 }
 
-// Difference of two pixels of each quad, selected by align16 swizzles
-void Isel::quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to) {
+// Difference of two pixels of each quad, selected by align16 swizzles; SIMD8 on Gfx6
+void Isel::quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to, bool sat) {
     Opnd a = s, b = s;
     a.r.neg = !a.r.neg, a.r.swizzle = static_cast<uint8_t>(from), b.r.swizzle = static_cast<uint8_t>(to);
-    emit(Op::kAdd, d, a, b).i.align16 = true;
+    const bool old = g.verx10 < 70;
+    for (uint32_t h = 0; h < (old ? wr : 1); ++h) {
+        VInst& v = emit(Op::kAdd, part(d, h), part(a, h), part(b, h));
+        v.i.align16 = true, v.i.sat = sat;
+        if (old) width(v, 8, 8 * h);
+    }
 }
 
 void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
@@ -504,7 +539,7 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
     case S::Op::kSin: case S::Op::kCos: {
         uint8_t fn = 0;
         math_op(in.op, fn);
-        fin(math(fn, df, F(0)));
+        math(fn, df, F(0), sat);
         break;
     }
     case S::Op::kPow: {
@@ -512,7 +547,7 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
         const Opnd l = vtmp(Type::kF), t = vtmp(Type::kF);
         math(kMathLog, l, F(0));
         emit(Op::kMul, t, l, F(1));
-        fin(math(kMathExp, df, t));
+        math(kMathExp, df, t, sat);
         break;
     }
     case S::Op::kFloor: fin(emit(Op::kRndd, df, F(0))); break;
@@ -553,8 +588,7 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
         const Opnd s = a.r.vstride ? a : materialize(a);
         if (g.verx10 < 80) { // the regions below fail in compressed instructions (elk generate_ddx)
             const bool x = in.op == S::Op::kDdx;
-            quad_diff(df, s, x ? 0xa0 : 0x44, x ? 0xf5 : 0xee); // xxzz, yyww and xyxy, zwzw
-            fin(code.back());
+            quad_diff(df, s, x ? 0xa0 : 0x44, x ? 0xf5 : 0xee, sat); // xxzz, yyww and xyxy, zwzw
         } else if (in.op == S::Op::kDdx) {
             // fine: pixels 0/1 get p1 - p0, pixels 2/3 get p3 - p2 (generate_ddx, <2;2,0>)
             Opnd s0 = s, s1 = s;

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Spilled registers move with OWORD block messages on the stateless surface (Mesa brw_fs_reg_allocate.cpp emit_spill).
-// Block writes store the dwords of enabled channels only, reads fill the whole register.
+// Block writes store the dwords of enabled channels only, reads fill the whole register. The messages are built in the last
+// message registers where the generation has them.
 
 #include "drivers/intel-xe/eu/cg_int.h"
 #include "drivers/intel-xe/eu/msg.h"
@@ -33,7 +34,12 @@ struct Spiller {
     const char* err = nullptr;
 
     uint32_t reg(uint32_t k) const { return sp.first + k * sp.unit; }
-    uint32_t header() const { return sp.first + Spill::kEntries * sp.unit; }
+    // Message register k: the header, then the data of writes
+    Reg msg(uint32_t k, uint32_t subnr = 0) const {
+        Reg r = grf(g.mrfs ? g.mrfs - Spill::kMrfs + k : sp.first + Spill::kEntries * sp.unit + k, Type::kUD, subnr);
+        if (g.mrfs) r.file = File::kMrf;
+        return r;
+    }
 
     void push(const Inst& i) {
         VInst v;
@@ -42,12 +48,12 @@ struct Spiller {
     }
     void start() {
         Inst z;
-        z.op = Op::kMov, z.nomask = true, z.dst = grf(header(), Type::kUD), z.src[0] = imm_ud(0);
+        z.op = Op::kMov, z.nomask = true, z.dst = msg(0), z.src[0] = g.mrfs ? grf(0, Type::kUD) : imm_ud(0);
         push(z);
-        for (uint32_t dw = 3; dw <= 5; dw += 2) {
+        for (uint32_t dw = 3; dw <= 5 && !g.mrfs; dw += 2) {
             Inst i;
             i.op = Op::kAnd, i.exec = 1, i.nomask = true;
-            i.dst = grf(header(), Type::kUD, dw * 4), i.src[0] = scalar(grf(0, Type::kUD, dw * 4));
+            i.dst = msg(0, dw * 4), i.src[0] = scalar(grf(0, Type::kUD, dw * 4));
             i.src[1] = imm_ud(dw == 3 ? 0xfu : 0xfffffc00u);
             push(i);
         }
@@ -57,7 +63,7 @@ struct Spiller {
         if (header_at != at) {
             Inst a;
             a.op = Op::kMov, a.exec = 1, a.nomask = true;
-            a.dst = grf(header(), Type::kUD, 8), a.src[0] = imm_ud(at / 16);
+            a.dst = msg(0, 8), a.src[0] = imm_ud(at / 16);
             push(a);
             header_at = at;
         }
@@ -65,12 +71,12 @@ struct Spiller {
         if (write && !split) {
             Inst m;
             m.op = Op::kMov, m.exec = static_cast<uint8_t>(8 * n), m.nomask = true;
-            m.dst = grf(header() + 1, Type::kUD), m.src[0] = grf(reg(k), Type::kUD);
+            m.dst = msg(1), m.src[0] = grf(reg(k), Type::kUD);
             push(m);
         }
         Inst s;
         s.op = Op::kSend, s.exec = static_cast<uint8_t>(8 * n), s.nomask = nomask;
-        s.src[0] = grf(header(), Type::kUD), s.src[1] = split ? grf(reg(k), Type::kUD) : null_reg();
+        s.src[0] = msg(0), s.src[1] = split ? grf(reg(k), Type::kUD) : null_reg();
         s.dst = write ? null_reg() : grf(reg(k), Type::kUD);
         const Msg d = hdc_oword_block(write, g.stateless_bti, 2 * n, true, g);
         if (!set_msg(s, d, write && !split ? 1 + n : 1, split ? n : 0, write ? 0 : n, true, g)) err = "spill message";
