@@ -825,12 +825,10 @@ namespace {
 uint32_t span(const Reg& r, uint32_t exec) {
     const uint32_t s = type_size(r.type);
     if (r.indirect) return r.span;
-    uint32_t hi = 0;
-    for (uint32_t k = 0; k < exec; ++k) {
-        const uint32_t w = r.width ? r.width : 1;
-        const uint32_t o = (k / w) * r.vstride * s + (k % w) * r.hstride * s;
-        if (o > hi) hi = o;
-    }
+    // The furthest channel ends the last row, or the one before when that is cut short
+    const uint32_t w = r.width ? r.width : 1, row = (exec - 1) / w, end = row * r.vstride + (exec - 1) % w * r.hstride;
+    const uint32_t full = row ? (row - 1) * r.vstride + (w - 1) * r.hstride : 0;
+    const uint32_t hi = (end > full ? end : full) * s;
     return r.subnr + hi + s;
 }
 
