@@ -386,7 +386,7 @@ struct SavedAttrib {
     float light_model_amb[4];
     bool light_two_side, light_local_viewer;
     // GL_FOG_BIT
-    GLenum fog_mode;
+    GLenum fog_mode, fog_coord_src;
     float fog_start, fog_end, fog_density, fog_color[4];
     // GL_TEXTURE_BIT
     uint32_t active_tex_unit;

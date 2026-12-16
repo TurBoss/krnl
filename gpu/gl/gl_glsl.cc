@@ -93,7 +93,7 @@ struct FfUnitKey {
     uint32_t shadow; // depth texture with GL_COMPARE_R_TO_TEXTURE: samples by comparison (ARB_shadow)
 };
 // Vertex outputs of a fixed-function vertex stage feeding a fragment program: texture coordinate sets (bits
-// 0-7), the secondary colour and the fog coordinate as a positive eye distance
+// 0-7), the secondary colour and the fog coordinate (the positive eye distance or GL_FOG_COORD)
 constexpr uint32_t kFfIoSecondary = 1u << 8, kFfIoFog = 1u << 9;
 // Fixed-function program key: state bits, texgen mode codes of units 0 and 1 (3 bits per coordinate)
 struct FfKey {
@@ -2137,7 +2137,7 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
         if (k.unit[u].mode)
             for (uint32_t c = 0; c < 4u; ++c) k.gen |= ff_gen_code(g.tex_units[u], c) << (u * 12u + c * 3u);
     k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
-              uint64_t{sum} << 31 | lmodel << 32;
+              uint64_t{sum} << 31 | lmodel << 32 | uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46;
     return k;
 }
 
@@ -2247,6 +2247,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const bool csum = ((key >> 24) & 1u) != 0u;
     const uint32_t clip = (key >> 25) & 0x3Fu;
     const bool sum = ((key >> 31) & 1u) != 0u;
+    const bool fog_coord = ((key >> 46) & 1u) != 0u; // GL_FOG_COORD_SRC is GL_FOG_COORD
     const bool two_side = ((key >> 32) & 1u) != 0u, local = ((key >> 33) & 1u) != 0u, sep = ((key >> 34) & 1u) != 0u;
     const uint32_t cm_bits = static_cast<uint32_t>(key >> 35) & 0xfu, cm_faces = static_cast<uint32_t>(key >> 39) & 3u;
     const uint32_t pix = static_cast<uint32_t>(key >> 48) & 3u;
@@ -2314,8 +2315,9 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
             sb_add(vs, "] * gl_MultiTexCoord"); sb_add(vs, unit); sb_add(vs, ";\n");
         }
         // Signed eye z, abs() per fragment: a primitive crossing the eye plane must not interpolate |z| (GL 2.1 3.10)
-        if (fk.io & kFfIoFog) sb_add(vs, "  gl_FogFragCoord = abs(ep.z);\n");
-        else if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ep.z;\n");
+        if ((fk.io & kFfIoFog) || fm != 0u)
+            sb_add(vs, fog_coord ? "  gl_FogFragCoord = gl_FogCoord;\n"
+                       : fk.io & kFfIoFog ? "  gl_FogFragCoord = abs(ep.z);\n" : "  gl_FogFragCoord = ep.z;\n");
         if (clip != 0u) sb_add(vs, "  gl_ClipVertex = ep;\n");
         if (!lit) {
             sb_add(vs, "  gl_FrontColor = gl_Color;\n");

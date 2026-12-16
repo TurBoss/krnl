@@ -564,7 +564,7 @@ GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, f
         }
 
         if (g.fog_en) {
-            const float dist = (ez < 0.0f) ? -ez : ez;
+            const float dist = g.fog_coord_src == GL_FOG_COORD ? g.cur_fog_coord : (ez < 0.0f) ? -ez : ez;
             float f = 1.0f;
             if (g.fog_mode == GL_LINEAR) {
                 const float denom = g.fog_end - g.fog_start;
@@ -941,6 +941,12 @@ GlImmVert fetch_va_vert(GLint idx) {
             nx = nf[0]; ny = nf[1]; nz = nf[2];
         }
     }
+    // The current fog coordinate is undefined after an array draw (GL 2.1 section 2.8)
+    if (g.va_fog_en && (g.va_fog_ptr || g.va_fog_vbo != 0u)) {
+        const size_t fs = g.va_fog_stride ? static_cast<size_t>(g.va_fog_stride) : sizeof(float);
+        if (const uint8_t* fe = resolve_vbo_elem(g.va_fog_ptr, g.va_fog_vbo, uidx, fs, sizeof(float)))
+            __builtin_memcpy(&g.cur_fog_coord, fe, sizeof(float));
+    }
     float u0 = tc_s(g.tex_units[0]), v0 = tc_t(g.tex_units[0]);
     float u1 = tc_s(g.tex_units[1]), v1 = tc_t(g.tex_units[1]);
     if (g.tex_units[0].va_uv_en && (g.tex_units[0].va_uv_ptr || g.tex_units[0].va_uv_vbo != 0u)) {
@@ -1167,6 +1173,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.lights[0].diff[0] = g.lights[0].diff[1] = g.lights[0].diff[2] = g.lights[0].diff[3] = 1.0f;
     g.lights[0].spec[0] = g.lights[0].spec[1] = g.lights[0].spec[2] = g.lights[0].spec[3] = 1.0f;
     g.fog_mode = GL_EXP; g.fog_density = 1.0f; g.fog_start = 0.0f; g.fog_end = 1.0f;
+    g.fog_coord_src = GL_FRAGMENT_DEPTH;
     g.stencil_func = GL_ALWAYS; g.stencil_sfail = GL_KEEP; g.stencil_zfail = GL_KEEP; g.stencil_zpass = GL_KEEP;
     g.stencil_ref = 0u; g.stencil_mask = 0xFFu; g.stencil_writemask = 0xFFu; g.clear_stencil = 0u;
     g.stencil_back_func = GL_ALWAYS, g.stencil_back_sfail = g.stencil_back_zfail = g.stencil_back_zpass = GL_KEEP;
@@ -1982,7 +1989,7 @@ void glPushAttrib(GLbitfield mask) {
     s.mat_back = g.mat_back, s.color_mat_face = g.color_mat_face, s.color_ctrl = g.color_ctrl;
     s.light_two_side = g.light_two_side, s.light_local_viewer = g.light_local_viewer;
     for (int i = 0; i < 4; ++i) s.light_model_amb[i] = g.light_model_amb[i];
-    s.fog_mode = g.fog_mode; s.fog_start = g.fog_start; s.fog_end = g.fog_end; s.fog_density = g.fog_density;
+    s.fog_mode = g.fog_mode, s.fog_coord_src = g.fog_coord_src; s.fog_start = g.fog_start; s.fog_end = g.fog_end; s.fog_density = g.fog_density;
     for (int i = 0; i < 4; ++i) s.fog_color[i] = g.fog_color[i];
     s.active_tex_unit = g.active_tex_unit;
 }
@@ -2079,7 +2086,7 @@ void glPopAttrib() {
         for (size_t i = 0; i < kMaxGlLights; ++i) g.lights[i].enabled = s.light_en[i];
     }
     if (m & GL_FOG_BIT) {
-        g.fog_en = s.fog_en; g.fog_mode = s.fog_mode;
+        g.fog_en = s.fog_en; g.fog_mode = s.fog_mode, g.fog_coord_src = s.fog_coord_src;
         g.fog_start = s.fog_start; g.fog_end = s.fog_end; g.fog_density = s.fog_density;
         for (int i = 0; i < 4; ++i) g.fog_color[i] = s.fog_color[i];
         g.fog_dirty = true;
@@ -2174,7 +2181,7 @@ const GLubyte* glGetString(GLenum name) {
                      " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil GL_EXT_stencil_wrap"            \
                      " GL_ARB_texture_rectangle GL_EXT_texture_rectangle GL_NV_texture_rectangle"   \
                      " GL_ARB_texture_non_power_of_two GL_ARB_depth_texture GL_ARB_shadow GL_EXT_shadow_funcs"  \
-                     " GL_ARB_vertex_program GL_ARB_fragment_program"
+                     " GL_ARB_vertex_program GL_ARB_fragment_program GL_EXT_fog_coord"
 #define KRNL_GL_EXT_CUBE " GL_ARB_texture_cube_map GL_EXT_texture_cube_map"
 #define KRNL_GL_EXT_OQ " GL_ARB_occlusion_query"
         // Blits, packed depth/stencil, the ARB framebuffer object rules, cube maps and rectangles need the
@@ -2303,6 +2310,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_FOG_DENSITY:     return put(&g.fog_density, 1);
     case GL_FOG_COLOR:       return put(g.fog_color, 4);
     case GL_FOG_MODE:        p[0] = static_cast<float>(g.fog_mode); return 1;
+    case GL_FOG_COORD_SRC:   p[0] = static_cast<float>(g.fog_coord_src); return 1;
     case GL_LIGHT_MODEL_AMBIENT:       return put(g.light_model_amb, 4);
     case GL_LIGHT_MODEL_LOCAL_VIEWER:  p[0] = g.light_local_viewer ? 1.0f : 0.0f; return 1;
     case GL_LIGHT_MODEL_TWO_SIDE:      p[0] = g.light_two_side ? 1.0f : 0.0f; return 1;
@@ -2933,7 +2941,7 @@ void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     const float ez = mv.m[2] * x + mv.m[6] * y + mv.m[10] * z + mv.m[14] * w;
     // A shader's fog coordinate output is the raster distance
     g.raster_dist = rv.programmable ? (rv.fog_written ? rv.fog : 0.0f)
-                  : g.fog_coord_src == GL_FOG_COORDINATE ? g.cur_fog_coord : usr::sqrtf(ex * ex + ey * ey + ez * ez);
+                  : g.fog_coord_src == GL_FOG_COORD ? g.cur_fog_coord : usr::sqrtf(ex * ex + ey * ey + ez * ez);
     if (staged && rv.color_written[0]) {
         for (uint32_t c = 0; c < 4; ++c) g.raster_color[c] = clamp01(rv.color[0][c]);
     } else {
@@ -2977,7 +2985,7 @@ void glWindowPos3f(GLfloat x, GLfloat y, GLfloat z) {
     g.raster_pos[2] = g.vp.min_depth + zc * (g.vp.max_depth - g.vp.min_depth);
     g.raster_pos[3] = 1.0f;
     g.raster_valid = true;
-    g.raster_dist = g.fog_coord_src == GL_FOG_COORDINATE ? g.cur_fog_coord : 0.0f;
+    g.raster_dist = g.fog_coord_src == GL_FOG_COORD ? g.cur_fog_coord : 0.0f;
     g.raster_color[0] = g.cur_r, g.raster_color[1] = g.cur_g, g.raster_color[2] = g.cur_b, g.raster_color[3] = g.cur_a;
     g.raster_color2[0] = g.cur_sec_r, g.raster_color2[1] = g.cur_sec_g, g.raster_color2[2] = g.cur_sec_b;
     g.raster_color2[3] = 1.0f;
@@ -3593,25 +3601,49 @@ void glColorMaterial(GLenum face, GLenum mode) {
     color_material_apply();
 }
 
+namespace {
+// Scalar fog parameter (GL 2.1 section 3.10)
+void fog_set(GLenum pname, GLfloat v) {
+    GlContext& g = ctx();
+    const GLenum e = v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u;
+    switch (pname) {
+    case GL_FOG_MODE:
+        if (e != GL_LINEAR && e != GL_EXP && e != GL_EXP2) return set_err(GL_INVALID_ENUM);
+        g.fog_mode = e;
+        break;
+    case GL_FOG_COORD_SRC:
+        if (e != GL_FOG_COORD && e != GL_FRAGMENT_DEPTH) return set_err(GL_INVALID_ENUM);
+        g.fog_coord_src = e;
+        break;
+    case GL_FOG_DENSITY:
+        if (v < 0.0f) return set_err(GL_INVALID_VALUE);
+        g.fog_density = v;
+        break;
+    case GL_FOG_START: g.fog_start = v; break;
+    case GL_FOG_END: g.fog_end = v; break;
+    case GL_FOG_INDEX: break;
+    default: return set_err(GL_INVALID_ENUM);
+    }
+    g.fog_dirty = true;
+}
+} // namespace
+
 void glFogi(GLenum pname, GLint param) {
     if (gl_compile([=] { glFogi(pname, param); })) return;
-    if (pname == GL_FOG_MODE) ctx().fog_mode = static_cast<GLenum>(param);
+    fog_set(pname, static_cast<GLfloat>(param));
 }
 
 void glFogf(GLenum pname, GLfloat param) {
     if (gl_compile([=] { glFogf(pname, param); })) return;
-    if (pname == GL_FOG_MODE)         ctx().fog_mode = static_cast<GLenum>(param);
-    else if (pname == GL_FOG_START)   ctx().fog_start = param;
-    else if (pname == GL_FOG_END)     ctx().fog_end = param;
-    else if (pname == GL_FOG_DENSITY) ctx().fog_density = param;
+    fog_set(pname, param);
 }
 
 void glFogfv(GLenum pname, const GLfloat* params) {
     if (gl_compile_data(params, (pname == GL_FOG_COLOR ? 4u : 1u) * sizeof(GLfloat), [=](const void* d_) { glFogfv(pname, static_cast<const GLfloat*>(d_)); })) return;
-    if (pname == GL_FOG_COLOR && params) {
-        for (int i = 0; i < 4; ++i) ctx().fog_color[i] = params[i];
-        ctx().fog_dirty = true;
-    }
+    if (!params) return;
+    if (pname != GL_FOG_COLOR) return fog_set(pname, params[0]);
+    for (int i = 0; i < 4; ++i) ctx().fog_color[i] = params[i];
+    ctx().fog_dirty = true;
 }
 
 void glActiveTexture(GLenum texture) {
@@ -6417,7 +6449,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glColor4us),
         GL_PROC(glColor4usv),
         GL_PROC(glFogCoordd),
+        GL_PROC_ALIAS(glFogCoorddEXT, glFogCoordd),
         GL_PROC(glFogCoorddv),
+        GL_PROC_ALIAS(glFogCoorddvEXT, glFogCoorddv),
         GL_PROC(glFogiv),
         GL_PROC(glGetTexEnvfv),
         GL_PROC(glGetTexEnviv),
