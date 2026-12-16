@@ -1188,20 +1188,20 @@ void Isel::tex_manual_txd(const Inst& in, const TexInfo& t, Val layer, const Val
         if (l) {
             if (t.array) {
                 arr = vr(L_.vreg());
-                emit(quadop(kPh, kPh, RZ, 0, l), arr, layer);
+                emit(quadop(kPh, R(layer), RZ, 0, l), arr, layer);
             }
             if (t.shadow) {
                 ref = vr(L_.vreg());
-                emit(quadop(kPh, kPh, RZ, 0, l), ref, dc);
+                emit(quadop(kPh, R(dc), RZ, 0, l), ref, dc);
             }
         }
         Val crd[3];
         for (uint8_t k = 0; k < t.nc; ++k) {
             crd[k] = vr(L_.vreg());
-            emit(quadop(kPh, kPh, RZ, 0, l), crd[k], c0[k]);
+            emit(quadop(kPh, R(c0[k]), RZ, 0, l), crd[k], c0[k]);
         }
-        for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(kPh, kPh, kPh, kQopMovAdd, l), crd[k], ddx[k], crd[k]);
-        for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(kPh, kPh, kPh, kQopMovMovAddAdd, l), crd[k], ddy[k], crd[k]);
+        for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(kPh, R(ddx[k]), kPh, kQopMovAdd, l), crd[k], ddx[k], crd[k]);
+        for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(kPh, R(ddy[k]), kPh, kQopMovMovAddAdd, l), crd[k], ddy[k], crd[k]);
         if (t.cube) {
             Val ab[3];
             for (uint8_t k = 0; k < 3; ++k) ab[k] = crd[k], ab[k].abs = true;
@@ -1226,7 +1226,7 @@ void Isel::tex_manual_txd(const Inst& in, const TexInfo& t, Val layer, const Val
             a = vr(tv);
         }
         const uint32_t r = L_.vreg(n);
-        LInst& ti = emit(texop(TexOp::kTex, kPh, R(a), t.shadow ? kPh : RZ, unit, unit, mask, t.dim, t.shadow,
+        LInst& ti = emit(texop(TexOp::kTex, kPh, R(a), t.shadow ? R(ref) : RZ, unit, unit, mask, t.dim, t.shadow,
                                TexLod::kAuto, true),
                          vr(r), a, t.shadow ? ref : kZ);
         ti.early_clobber = true;
