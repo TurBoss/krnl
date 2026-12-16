@@ -682,6 +682,9 @@ struct Cg {
 
     bool emit_inst(const S::Inst& ins);
     bool emit_alu(const S::Inst& ins);
+    void tex_coords(const TexGeom& g, Opd* c, bool round, Opd* d = nullptr);
+    void cube_derivs(Opd sc, Opd tc, Opd ma, Opd id, Opd rma, Opd* d);
+    uint8_t tex_addr(const TexGeom& g, const Opd* c, Opd* slot, uint8_t n);
     bool emit_sample(const S::Inst& ins);
     bool emit_fetch(const S::Inst& ins);
     bool emit_size(const S::Inst& ins);
@@ -1116,8 +1119,99 @@ constexpr uint32_t mimg_offsets(const int8_t* o) {
 }
 constexpr uint16_t kMimgO = 0x10u; // opcode distance of the _O forms
 
-// TEX / TXP / TXL / TXB: the MIMG address is (offsets, bias, reference, coordinates, slice, lod) as ACO orders it;
-// cube directions become face coordinates in [1, 2] and the slice face + 8 * layer (ac_nir_lower_tex_coords)
+
+// Coordinates c (s0 components) for the MIMG address: the layer rounded half to even (GFX6-8 truncate it), cube
+// directions as face coordinates in [1, 2] and face + 8 * layer, the layer clamped first as the hardware clamps the
+// sum (ac_nir_lower_tex_coords). With d (ddx.xyz, ddy.xyz) cube derivatives become face ones in d[0..1], d[3..4].
+void Cg::tex_coords(const TexGeom& g, Opd* c, bool round, Opd* d) {
+    if (g.layer != kNoComp && (round || g.cube)) {
+        Opd l = c[static_cast<uint8_t>(g.layer)];
+        if (g.cube) {
+            const Opd t = tv();
+            valu(VOp::kMaxF, t, H(kInl0), l);
+            l = t;
+        }
+        if (round) {
+            const Opd t = tv();
+            valu(VOp::kRndne, t, l);
+            l = t;
+        }
+        c[static_cast<uint8_t>(g.layer)] = l;
+    }
+    if (!g.cube) return;
+    const Opd x = c[0], y = c[1], z = c[2];
+    const Opd sc = tv(), tc = tv(), ma = tv(), id = tv(), rma = tv(), fx = tv(), fy = tv();
+    Opd fz = tv();
+    valu(VOp::kCubesc, sc, x, y, z);
+    valu(VOp::kCubetc, tc, x, y, z);
+    valu(VOp::kCubema, ma, x, y, z);
+    valu(VOp::kCubeid, id, x, y, z);
+    Opd am = ma;
+    am.mods = kAbs;
+    valu(VOp::kRcp, rma, am);
+    valu(VOp::kMadak, fx, sc, rma, {}, false, f32_bits(1.5f));
+    valu(VOp::kMadak, fy, tc, rma, {}, false, f32_bits(1.5f));
+    if (d) cube_derivs(sc, tc, ma, id, rma, d);
+    if (g.layer != kNoComp) valu(VOp::kMadmk, fz, vgpr(c[static_cast<uint8_t>(g.layer)]), id, {}, false, f32_bits(8.0f));
+    else fz = id;
+    c[0] = fx, c[1] = fy, c[2] = fz;
+}
+
+// Derivatives of the face coordinates sc / |ma|, tc / |ma| from those of the direction: the major axis and face
+// coordinate components of face id with their signs (2 ma from v_cubema), then d(sc / ma) = (dsc - sc dma / ma) / ma
+void Cg::cube_derivs(Opd sc, Opd tc, Opd ma, Opd id, Opd rma, Opd* d) {
+    auto mask = [&](VOp cmp, Opd a, Opd b) {
+        const Opd m = R(vreg(Rc::kS, 2, 2));
+        valu(cmp, m, a, b);
+        return m;
+    };
+    const Opd scn = tv(), tcn = tv(), half = tv(), axis = tv(), sgn = tv(), ssc0 = tv(), ssc = tv(), stc = tv();
+    const Opd sma0 = tv(), sma = tv();
+    valu(VOp::kMulF, scn, sc, rma);
+    valu(VOp::kMulF, tcn, tc, rma);
+    valu(VOp::kMulF, half, id, H(240u)); // 0.5: axis 0 x, 1 y, 2 z, odd ids the negative faces
+    valu(VOp::kTrunc, axis, half);
+    const Opd mz = mask(VOp::kCmpGeF, axis, H(244u)), my = mask(VOp::kCmpEqF, axis, H(kInlF1));
+    const Opd mnx = mask(VOp::kCmpGeF, axis, H(kInlF1)), mneg = mask(VOp::kCmpNeqF, axis, half);
+    const Opd mpos = mask(VOp::kCmpGeF, ma, H(kInl0));
+    Opd nsgn = sgn;
+    nsgn.mods = kNeg;
+    valu(VOp::kCndmask, sgn, H(243u), H(kInlF1), mpos); // sign of ma
+    valu(VOp::kCndmask, ssc0, nsgn, sgn, mz);
+    valu(VOp::kCndmask, ssc, ssc0, H(kInlF1), my);
+    valu(VOp::kCndmask, stc, H(243u), sgn, my);
+    valu(VOp::kCndmask, sma0, H(245u), H(244u), mpos); // 2 sgn, -2 on negative faces
+    valu(VOp::kCndmask, sma, sma0, H(245u), mneg);
+    for (uint8_t i = 0; i < 2; ++i) {
+        Opd* v = d + 3 * i;
+        const Opd ssel = tv(), tsel = tv(), xy = tv(), msel = tv(), dsc = tv(), dtc = tv(), dma = tv(), dmr = tv();
+        Opd ps = tv(), pt = tv();
+        valu(VOp::kCndmask, ssel, v[2], v[0], mnx);
+        valu(VOp::kCndmask, tsel, v[1], v[2], my);
+        valu(VOp::kCndmask, xy, v[0], v[1], my);
+        valu(VOp::kCndmask, msel, xy, v[2], mz);
+        valu(VOp::kMulF, dsc, ssel, ssc);
+        valu(VOp::kMulF, dtc, tsel, stc);
+        valu(VOp::kMulF, dma, msel, sma);
+        valu(VOp::kMulF, dmr, dma, rma);
+        valu(VOp::kMulF, ps, dmr, scn);
+        valu(VOp::kMulF, pt, dmr, tcn);
+        ps.mods = pt.mods = kNeg;
+        const Opd fx = tv(), fy = tv();
+        valu(VOp::kMadF, fx, dsc, rma, ps);
+        valu(VOp::kMadF, fy, dtc, rma, pt);
+        v[0] = fx, v[1] = fy;
+    }
+}
+
+// Appends the coordinates and the slice of arrays (cubes carry it in the third face coordinate)
+uint8_t Cg::tex_addr(const TexGeom& g, const Opd* c, Opd* slot, uint8_t n) {
+    for (uint8_t k = 0; k < g.dims; ++k) slot[n++] = c[k];
+    if (g.layer != kNoComp && !g.cube) slot[n++] = c[static_cast<uint8_t>(g.layer)];
+    return n;
+}
+
+// TEX / TXP / TXL / TXB: the MIMG address is (offsets, bias, reference, coordinates, slice, lod) as ACO orders it
 bool Cg::emit_sample(const S::Inst& ins) {
     const TexGeom g = tex_geom(ins.target);
     const bool txp = ins.op == S::Op::kTxp, txl = ins.op == S::Op::kTxl, txb = ins.op == S::Op::kTxb;
@@ -1137,42 +1231,14 @@ bool Cg::emit_sample(const S::Inst& ins) {
                 c[k] = t;
             }
     }
-    if (g.layer != kNoComp) { // GFX6-8 truncate the layer: round half to even first
-        Opd l = c[static_cast<uint8_t>(g.layer)];
-        if (g.cube) { // the hardware clamps face + 8 * layer, not the layer
-            const Opd t = tv();
-            valu(VOp::kMaxF, t, H(kInl0), l);
-            l = t;
-        }
-        const Opd t = tv();
-        valu(VOp::kRndne, t, l);
-        c[static_cast<uint8_t>(g.layer)] = t;
-    }
-    if (g.cube) {
-        const Opd x = c[0], y = c[1], z = c[2];
-        const Opd sc = tv(), tc = tv(), ma = tv(), id = tv(), rma = tv(), fx = tv(), fy = tv();
-        Opd fz = tv();
-        valu(VOp::kCubesc, sc, x, y, z);
-        valu(VOp::kCubetc, tc, x, y, z);
-        valu(VOp::kCubema, ma, x, y, z);
-        valu(VOp::kCubeid, id, x, y, z);
-        Opd am = ma;
-        am.mods = kAbs;
-        valu(VOp::kRcp, rma, am);
-        valu(VOp::kMadak, fx, sc, rma, {}, false, f32_bits(1.5f));
-        valu(VOp::kMadak, fy, tc, rma, {}, false, f32_bits(1.5f));
-        if (g.layer != kNoComp) valu(VOp::kMadmk, fz, vgpr(c[static_cast<uint8_t>(g.layer)]), id, {}, false, f32_bits(8.0f));
-        else fz = id;
-        c[0] = fx, c[1] = fy, c[2] = fz;
-    }
+    tex_coords(g, c, true);
     Opd slot[8];
     uint8_t n = 0;
     const bool offs = S::has_tex_offset(ins);
     if (offs) slot[n++] = vgpr(L(mimg_offsets(ins.offset)));
     if (txb) slot[n++] = s1[0];
     if (g.ref != kNoComp) slot[n++] = g.ref == kRefS1 ? s1[1] : c[static_cast<uint8_t>(g.ref)];
-    for (uint8_t k = 0; k < g.dims; ++k) slot[n++] = c[k];
-    if (g.layer != kNoComp && !g.cube) slot[n++] = c[static_cast<uint8_t>(g.layer)];
+    n = tex_addr(g, c, slot, n);
     if (txl) slot[n++] = s1[0];
     const bool sh = g.ref != kNoComp;
     // IMAGE_SAMPLE{,_C}{,_L,_B,_LZ}: the vertex stage has no derivatives and samples level 0
@@ -1267,35 +1333,39 @@ bool Cg::emit_size(const S::Inst& ins) {
     return ok;
 }
 
-// IMAGE_GATHER4_LZ / _C_LZ (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py)
+// IMAGE_GATHER4_LZ / _C_LZ (base level, dmask selects the component) and IMAGE_GET_LOD (aco_opcodes.py) with the
+// coordinates of emit_sample; gathers take 2D and cube targets, LOD queries ignore the layer and the reference
 bool Cg::emit_gather_lod(const S::Inst& ins) {
     const bool gather = ins.op == S::Op::kTg4;
-    const bool sh2d = ins.target == S::TexTarget::kShadow2D;
-    const bool ok_t = gather ? ins.target == S::TexTarget::k2D || sh2d
-                             : S::is_1d(ins.target) || ins.target == S::TexTarget::k2D ||
-                                   ins.target == S::TexTarget::k3D;
-    if (!ok_t || ins.unit >= kGcnTexUnits) return false;
-    for (const S::Sampler& sp : ir.samplers)
-        if (sp.unit == ins.unit && sp.ret != S::TexRet::kFloat) return false; // GFX6-8 integer gather needs a workaround
-    if (!gather && vs) return false;
-    Opd c[3];
-    const uint8_t dims = gather ? 2 : S::is_1d(ins.target) ? 1 : ins.target == S::TexTarget::k2D ? 2 : 3;
-    for (uint8_t k = 0; k < dims + (sh2d ? 1 : 0); ++k) c[k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    const TexGeom g = tex_geom(ins.target);
+    if (!g.ok || ins.target == S::TexTarget::kBuffer || ins.unit >= kGcnTexUnits) return false;
+    if (gather) {
+        if (g.dims != 2u && !g.cube) return false;
+        for (const S::Sampler& sp : ir.samplers)
+            if (sp.unit == ins.unit && sp.ret != S::TexRet::kFloat) return false; // GFX6-8 integer gather needs a workaround
+    } else if (vs) {
+        return false;
+    }
+    const bool sh = gather && g.ref != kNoComp;
+    Opd c[4], ref;
+    for (uint8_t k = 0; k < 4; ++k) c[k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    if (sh) ref = g.ref == kRefS1 ? fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 1), false) : c[static_cast<uint8_t>(g.ref)];
     uint8_t dmask = 0x1;
-    if (gather && !sh2d) {
+    if (gather && !sh) {
         if (ins.src[1].file != S::File::kImm) return false;
         dmask = static_cast<uint8_t>(1u << (ir.imm[ins.src[1].index * 4u + S::swz_comp(ins.src[1].swizzle, 0)] & 3u));
     }
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
-    Opd slot[3];
+    tex_coords(g, c, gather);
+    Opd slot[5];
     uint8_t n = 0;
-    if (sh2d) slot[n++] = c[2];
-    for (uint8_t k = 0; k < dims; ++k) slot[n++] = c[k];
+    if (sh) slot[n++] = ref;
+    n = tex_addr(g, c, slot, n);
     const Opd addr = collect(slot, n);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const uint16_t op = !gather ? 0x60u : sh2d ? 0x4Fu : 0x47u;
-    const Opd res = mimg(op, addr, t, s, gather ? dmask : 0x3, 0, gather);
+    const uint16_t op = !gather ? 0x60u : sh ? 0x4Fu : 0x47u;
+    const Opd res = mimg(op, addr, t, s, gather ? dmask : 0x3, g.da() ? kFDa : 0, gather);
     for (uint8_t k = 0; k < 4; ++k) {
         if (!((ins.dst.mask >> k) & 1u)) continue;
         write(k, (!gather && k >= 2) ? H(kInl0) : R(res.v, k), ins.dst.sat);
@@ -1304,23 +1374,34 @@ bool Cg::emit_gather_lod(const S::Inst& ins) {
     return ok;
 }
 
-// TXD on 2D: IMAGE_SAMPLE_D{,_O} (offsets, ddx.xy, ddy.xy, u, v)
+// TXD: IMAGE_SAMPLE_D / _C_D{,_O} (offsets, reference, ddx, ddy, coordinates, slice); cube derivatives projected
+// onto the face. The shadow cube array keeps its reference in s1.y, where TXD has ddx: GLSL has no such textureGrad.
 bool Cg::emit_txd(const S::Inst& ins) {
-    if (ins.target != S::TexTarget::k2D || ins.unit >= kGcnTexUnits) return false;
-    Opd slot[6];
-    for (uint8_t k = 0; k < 2; ++k) {
-        slot[k] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, k), false);
-        slot[2 + k] = fetch(ins.src[2], S::swz_comp(ins.src[2].swizzle, k), false);
-        slot[4 + k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    const TexGeom g = tex_geom(ins.target);
+    if (!g.ok || ins.target == S::TexTarget::kBuffer || g.ref == kRefS1 || ins.unit >= kGcnTexUnits) return false;
+    const uint8_t nd = g.cube ? 3u : g.dims;
+    Opd c[4], d[6];
+    for (uint8_t k = 0; k < 4; ++k) c[k] = fetch(ins.src[0], S::swz_comp(ins.src[0].swizzle, k), false);
+    for (uint8_t k = 0; k < nd; ++k) {
+        d[k] = fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, k), false);
+        d[3 + k] = fetch(ins.src[2], S::swz_comp(ins.src[2].swizzle, k), false);
     }
     if (!ok || !plan_dst(ins.dst, Haz::kNone)) return false;
+    tex_coords(g, c, true, g.cube ? d : nullptr);
+    const uint8_t na = g.cube ? 2u : g.dims;
+    Opd slot[12];
+    uint8_t n = 0;
     const bool offs = S::has_tex_offset(ins);
-    Opd all[7] = {offs ? vgpr(L(mimg_offsets(ins.offset))) : Opd{}};
-    for (uint8_t k = 0; k < 6; ++k) all[k + offs] = slot[k];
-    const Opd addr = collect(all, 6u + offs);
+    if (offs) slot[n++] = vgpr(L(mimg_offsets(ins.offset)));
+    if (g.ref != kNoComp) slot[n++] = c[static_cast<uint8_t>(g.ref)];
+    for (uint8_t k = 0; k < na; ++k) slot[n++] = d[k];
+    for (uint8_t k = 0; k < na; ++k) slot[n++] = d[3 + k];
+    n = tex_addr(g, c, slot, n);
+    const Opd addr = collect(slot, n);
     Opd t, s;
     tex_desc(ins.unit, true, t, s);
-    const Opd res = mimg(offs ? 0x22u + kMimgO : 0x22u, addr, t, s, 0xF, 0);
+    const uint16_t op = g.ref != kNoComp ? 0x2Au : 0x22u;
+    const Opd res = mimg(offs ? op + kMimgO : op, addr, t, s, 0xF, g.da() ? kFDa : 0);
     for (uint8_t k = 0; k < 4; ++k)
         if ((ins.dst.mask >> k) & 1u) write(k, R(res.v, k), ins.dst.sat);
     commit_dst(ins.dst);
