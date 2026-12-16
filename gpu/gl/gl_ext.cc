@@ -114,6 +114,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_texture_snorm", kNormWide},
     {"GL_EXT_texture_swizzle", kGlsl},
     {"GL_EXT_timer_query", kTimer},
+    {"GL_ARB_timer_query", kTimer},
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_primitive_restart", kGlsl, true},

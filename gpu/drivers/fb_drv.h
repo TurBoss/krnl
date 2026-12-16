@@ -207,6 +207,8 @@ struct FbDev {
     bool (*pipe_query_end)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     // False while the result is not available; with wait, false only when the GPU is lost.
     bool (*pipe_query_result)(FbDev* self, gpu::pipe::Query* q, bool wait, uint64_t& value) = nullptr;
+    // Optional: current time of the clock kTimestamp queries use, in nanoseconds. Without it gpu-srv takes the CPU's.
+    uint64_t (*pipe_timestamp)(FbDev* self) = nullptr;
     // Driver texture layout, chosen per texture: 0 (or nullptr) keeps the gpu::pipe linear layout written by gpu-srv.
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,

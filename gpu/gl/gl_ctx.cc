@@ -2598,6 +2598,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     if (begin_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params || glsl_get_integer(pname, params)) return;
+    if (GLint64 ns; pname == GL_TIMESTAMP && gl_timestamp(ns)) return (void)(*params = static_cast<GLint>(ns < 0x7fffffff ? ns : 0x7fffffff));
     GLfloat fs[16];
     if (const int n = get_float_state(pname, fs)) {
         // Colours, normals, depth ranges and depth clear values map [-1, 1] to the integer range, others round (GL 2.1 section 6.1.2)
@@ -3246,9 +3247,11 @@ void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat*
 }
 void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
     if (begin_reject()) return;
+    const bool stamp = target == GL_TIMESTAMP && query_timer_bits();
     const uint32_t* cur = query_slot(target);
-    if (!cur) return set_err(GL_INVALID_ENUM);
+    if (!cur && !stamp) return set_err(GL_INVALID_ENUM);
     if (pname != GL_QUERY_COUNTER_BITS && pname != GL_CURRENT_QUERY) return set_err(GL_INVALID_ENUM);
+    if (stamp) return params ? (void)(*params = pname == GL_CURRENT_QUERY ? 0 : 64) : void();
     if (params) *params = static_cast<GLint>(pname == GL_CURRENT_QUERY ? *cur : query_bits(target));
 }
 
@@ -5965,6 +5968,18 @@ void glBeginQuery(GLenum target, GLuint id) {
     else if (query_bits(target)) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, t);
 }
 
+void glQueryCounter(GLuint id, GLenum target) {
+    if (gl_compile([=] { glQueryCounter(id, target); })) return;
+    GlContext& g = ctx();
+    if (target != GL_TIMESTAMP || !query_timer_bits()) return set_err(GL_INVALID_ENUM);
+    GlQuery* q = find_query(g, id);
+    if (!q || !q->allocated || q->active || (q->created && q->target != target)) return set_err(GL_INVALID_OPERATION);
+    flush_tris();
+    q->created = true, q->target = target, q->result = 0u;
+    q->on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, kQueryStamp);
+    q->pending = q->on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
+}
+
 void glEndQuery(GLenum target) {
     if (gl_compile([=] { glEndQuery(target); })) return;
     GlContext& g = ctx();
@@ -6040,6 +6055,9 @@ void glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params) {
     uint64_t v;
     if (query_value(id, pname, v) && params) *params = v;
 }
+
+void glGetQueryObjecti64v(GLuint id, GLenum pname, GLint64* params) { glGetQueryObjecti64vEXT(id, pname, params); }
+void glGetQueryObjectui64v(GLuint id, GLenum pname, GLuint64* params) { glGetQueryObjectui64vEXT(id, pname, params); }
 
 void glPolygonOffset(GLfloat factor, GLfloat units) {
     state_changed(kSgRaster);
@@ -6922,6 +6940,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glGetQueryObjectuivARB, glGetQueryObjectuiv),
         GL_PROC(glGetQueryObjecti64vEXT),
         GL_PROC(glGetQueryObjectui64vEXT),
+        GL_PROC(glQueryCounter),
+        GL_PROC(glGetQueryObjecti64v),
+        GL_PROC(glGetQueryObjectui64v),
         GL_PROC(glGetString),
         GL_PROC(glGetStringi),
         GL_PROC(glGetTexParameterfv),

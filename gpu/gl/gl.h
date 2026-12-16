@@ -425,6 +425,8 @@ typedef struct __GLsync* GLsync;
 #define GL_QUERY_RESULT               0x8866u
 #define GL_QUERY_RESULT_AVAILABLE     0x8867u
 #define GL_TIME_ELAPSED_EXT           0x88BFu
+#define GL_TIME_ELAPSED               0x88BFu
+#define GL_TIMESTAMP                  0x8E28u
 #define GL_SRC0_RGB                   0x8580u
 #define GL_SRC1_RGB                   0x8581u
 #define GL_SRC2_RGB                   0x8582u
@@ -715,6 +717,10 @@ void      glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params);
 void      glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params);
 void      glGetQueryObjecti64vEXT(GLuint id, GLenum pname, GLint64EXT* params);
 void      glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params);
+// GL_ARB_timer_query
+void      glQueryCounter(GLuint id, GLenum target);
+void      glGetQueryObjecti64v(GLuint id, GLenum pname, GLint64* params);
+void      glGetQueryObjectui64v(GLuint id, GLenum pname, GLuint64* params);
 
 // Vertex arrays & indexed draws (standard GL 1.1 signatures)
 void glEnableClientState(GLenum array);

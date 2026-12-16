@@ -187,6 +187,7 @@ void glVertexAttribDivisor(GLuint index, GLuint divisor) {
 }
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
+    if (ctx().rec_list_id) return set_err(GL_INVALID_OPERATION); // not allowed in display lists (GL_ARB_draw_instanced)
     if (instances < 0) return set_err(GL_INVALID_VALUE);
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawArrays(mode, first, count); });
@@ -196,6 +197,7 @@ void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei inst
 }
 
 void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances) {
+    if (ctx().rec_list_id) return set_err(GL_INVALID_OPERATION);
     if (instances < 0) return set_err(GL_INVALID_VALUE);
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawElements(mode, count, type, indices); });

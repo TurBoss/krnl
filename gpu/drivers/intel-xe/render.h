@@ -139,6 +139,8 @@ struct XeQuery {
     bool active = false, counted = false; // counted: a draw stored the begin value
     bool timer = false;                   // kTimeElapsed: timestamps instead of sample counts
     bool fence = false;                   // kFence: only the completion
+    bool stamp = false;                   // kTimestamp: the end value alone, near the clock's value expected
+    uint64_t expected = 0;
     uint32_t end_seqno = 0; // last work before the end: results become available in submission order
     uint32_t blt_seqno = 0; // of the blitter, for fences
     uint64_t total = 0;
@@ -197,6 +199,7 @@ struct Render {
     uint32_t scratch_thread[2] = {}; // bytes per thread, a power of two
     XeQuery* query = nullptr;     // open samples interval
     uint32_t clock_hz = 0;        // timestamp frequency
+    uint64_t clock_ticks = 0, clock_cpu_us = 0; // a timestamp extended to 64 bits and the CPU time it belongs to
     gpu::Vec<QuerySlot> qfree;
     int8_t d16 = -1;              // D16 workaround registers as last programmed (-1 unknown)
     bool ok = false;

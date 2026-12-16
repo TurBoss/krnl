@@ -43,6 +43,17 @@ void glint::sync_finish() {
         if (i >= kPolls) sleep_ms(1u);
 }
 
+// Earlier commands reach the server first but need not have completed
+bool glint::gl_timestamp(GLint64& ns) {
+    if (!query_timer_bits()) return false;
+    uint64_t v = 0;
+    query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kNowQuery, kQueryStamp, abi::kPipeQueryNow);
+    query_cmd(abi::GpuCmdOp::kPipeQueryEnd, kNowQuery);
+    (void)query_poll(kNowQuery, true, v);
+    ns = static_cast<GLint64>(v);
+    return true;
+}
+
 extern "C" {
 
 GLsync glFenceSync(GLenum condition, GLbitfield flags) {
@@ -116,6 +127,7 @@ void glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, GLint
 
 void glGetInteger64v(GLenum pname, GLint64* params) {
     if (begin_reject() || !params) return;
+    if (pname == GL_TIMESTAMP && gl_timestamp(*params)) return;
     if (pname == GL_MAX_SERVER_WAIT_TIMEOUT) return (void)(*params = 0x7fffffffffffffffll);
     GLint v[16] = {};
     const ErrScope err;

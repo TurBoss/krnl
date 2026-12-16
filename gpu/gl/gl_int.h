@@ -126,7 +126,8 @@ struct GlSync {
     bool allocated, signaled;
 };
 constexpr uint32_t kSyncQuery = 0x80000000u; // above the query names
-constexpr uint32_t kFinishQuery = kSyncQuery - 1u;
+constexpr uint32_t kFinishQuery = kSyncQuery - 1u, kNowQuery = kSyncQuery - 2u;
+bool gl_timestamp(GLint64& ns); // GL_TIMESTAMP, false without GL_ARB_timer_query
 bool glsl_buffer_reserve(uint32_t id); // GPU memory for the buffer's current size, gl_glsl.cc
 void sync_finish(); // waits until the GPU completed every command, gl_sync.cc
 
@@ -1011,6 +1012,7 @@ inline uint32_t query_timer_bits() {
 }
 constexpr uint32_t kQuerySamples = static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed);
 constexpr uint32_t kQueryTime    = static_cast<uint32_t>(abi::PipeQueryType::kTimeElapsed);
+constexpr uint32_t kQueryStamp   = static_cast<uint32_t>(abi::PipeQueryType::kTimestamp);
 constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
 // Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
 inline uint32_t query_target(GLenum target) {
