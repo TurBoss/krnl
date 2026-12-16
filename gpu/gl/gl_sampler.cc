@@ -89,11 +89,14 @@ void tex_storage(uint32_t k, bool proxy, GLsizei levels, GLenum ifmt, GLsizei w,
     GlContext& g = ctx();
     if (!g.glsl) return set_err(GL_INVALID_OPERATION);
     if (!sized_format(ifmt)) return set_err(GL_INVALID_ENUM);
+    if (k >= kTgtFixed && !max_tex_layers()) return set_err(GL_INVALID_ENUM);
     if (levels < 1 || w < 1 || h < 1 || d < 1) return set_err(GL_INVALID_VALUE);
     const uint32_t id = g.tex_units[g.active_tex_unit].bound[k];
     GlTexture* t = proxy ? nullptr : id < kDefTex ? ensure_tex(g, id) : nullptr;
     if (!proxy && (!t || t->immutable)) return set_err(GL_INVALID_OPERATION);
-    const uint32_t top = static_cast<uint32_t>(w > h ? (w > d ? w : d) : h > d ? h : d);
+    // Layers do not count for the chain
+    const GLsizei mh = k == kTgt1DArray ? 1 : h, md = k == kTgt2DArray ? 1 : d;
+    const uint32_t top = static_cast<uint32_t>(w > mh ? (w > md ? w : md) : mh > md ? mh : md);
     GLsizei full = 1;
     while (k != kTgtRect && top >> full) ++full;
     if (levels > full) return set_err(GL_INVALID_OPERATION);
@@ -108,11 +111,11 @@ void tex_storage(uint32_t k, bool proxy, GLsizei levels, GLenum ifmt, GLsizei w,
     const ErrScope err;
     auto dim = [](GLsizei v, GLsizei l) { return v >> l ? v >> l : 1; };
     for (GLsizei l = 0; l < levels && err.ok(); ++l) {
-        const GLsizei lw = dim(w, l), lh = dim(h, l), ld = dim(d, l);
+        const GLsizei lw = dim(w, l), lh = k == kTgt1DArray ? h : dim(h, l), ld = k == kTgt2DArray ? d : dim(d, l);
         switch (k) {
         case kTgt1D: case kTgt2D: tex_image_12(tgt_enum(k), l, f, lw, lh, 0, format, type, nullptr); break;
-        case kTgt3D: glTexImage3D(GL_TEXTURE_3D, l, f, lw, lh, ld, 0, format, type, nullptr); break;
-        case kTgtRect: glTexImage2D(GL_TEXTURE_RECTANGLE, l, f, lw, lh, 0, format, type, nullptr); break;
+        case kTgt3D: case kTgt2DArray: glTexImage3D(tgt_enum(k), l, f, lw, lh, ld, 0, format, type, nullptr); break;
+        case kTgtRect: case kTgt1DArray: glTexImage2D(tgt_enum(k), l, f, lw, lh, 0, format, type, nullptr); break;
         default:
             for (uint32_t i = 0; i < kCubeFaces; ++i)
                 glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, l, f, lw, lh, 0, format, type, nullptr);
@@ -276,17 +279,19 @@ void glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsize
 
 void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height) {
     if (begin_reject()) return;
-    const bool proxy = target == GL_PROXY_TEXTURE_2D || target == GL_PROXY_TEXTURE_CUBE_MAP || target == GL_PROXY_TEXTURE_RECTANGLE;
+    const bool proxy = target == GL_PROXY_TEXTURE_2D || target == GL_PROXY_TEXTURE_CUBE_MAP || target == GL_PROXY_TEXTURE_RECTANGLE ||
+                       target == GL_PROXY_TEXTURE_1D_ARRAY;
     const uint32_t k = proxy ? proxy_tgt(target) : tex_tgt(target);
-    if (k != kTgt2D && k != kTgtCube && k != kTgtRect) return set_err(GL_INVALID_ENUM);
+    if (k != kTgt2D && k != kTgtCube && k != kTgtRect && k != kTgt1DArray) return set_err(GL_INVALID_ENUM);
     tex_storage(k, proxy, levels, internalformat, width, height, 1);
 }
 
 void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth) {
     if (begin_reject()) return;
-    const bool proxy = target == GL_PROXY_TEXTURE_3D;
-    if (target != GL_TEXTURE_3D && !proxy) return set_err(GL_INVALID_ENUM);
-    tex_storage(kTgt3D, proxy, levels, internalformat, width, height, depth);
+    const bool proxy = target == GL_PROXY_TEXTURE_3D || target == GL_PROXY_TEXTURE_2D_ARRAY;
+    const uint32_t k = proxy ? proxy_tgt(target) : tex_tgt(target);
+    if (k != kTgt3D && k != kTgt2DArray) return set_err(GL_INVALID_ENUM);
+    tex_storage(k, proxy, levels, internalformat, width, height, depth);
 }
 
 } // extern "C"

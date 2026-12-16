@@ -158,7 +158,7 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     // Cube map faces attach as their layer
     const uint32_t face = t && t->target == GL_TEXTURE_CUBE_MAP ? a.layer : kCubeFaces;
     if (!t || !tex_image(g, *t, a.level, im.w, im.h, face)) return false;
-    if (face == kCubeFaces && a.layer >= (t->target == GL_TEXTURE_3D ? level_dim(t->depth, a.level) : 1u)) return false;
+    if (face == kCubeFaces && a.layer >= tex_slices(*t, t->depth, a.level)) return false;
     const GlTexRt* rt = find_rt(g, a.name, a.level, a.layer);
     im.rows = rt && rt->width == im.w && rt->height == im.h ? rt->rows : im.h;
     im.fmt = image_fmt(t->base_fmt, face < kCubeFaces ? t->face_ifmt[face] : t->ifmt);
@@ -445,20 +445,22 @@ void tex_attach(GLenum target, GLenum attachment, GLenum textarget, GLuint textu
     if (!texture) return attach(target, attachment, GlAttach{});
     const GlTexture* t = find_tex(g, texture);
     if (!t || !t->allocated) return set_err(GL_INVALID_OPERATION);
-    // A 3D attachment renders one slice, a cube map attachment one face (its layer); rectangles have level 0 only
+    // dims 4: a layer (glFramebufferTextureLayer). A 3D attachment renders one slice, a cube map attachment one face (its layer); rectangles have level 0 only
     const uint32_t face = cube_face(textarget);
     const bool cube = face < kCubeFaces, rect = textarget == GL_TEXTURE_RECTANGLE;
-    const bool ok = dims == 1u ? textarget == GL_TEXTURE_1D && t->target == GL_TEXTURE_1D
+    const bool arr = dims == 4u && tex_layered(*t);
+    const bool ok = arr ? true
+                  : dims == 1u ? textarget == GL_TEXTURE_1D && t->target == GL_TEXTURE_1D
                   : dims == 2u ? (cube ? t->target == GL_TEXTURE_CUBE_MAP
                                        : (textarget == GL_TEXTURE_2D || rect) && t->target == textarget)
                                : textarget == GL_TEXTURE_3D && t->target == GL_TEXTURE_3D;
     if (!ok) return set_err(GL_INVALID_OPERATION);
-    const uint32_t max = dims == 3u ? max_tex_3d_size() : cube ? max_cube_size() : max_tex_size();
+    const uint32_t max = dims >= 3u && !arr ? max_tex_3d_size() : cube ? max_cube_size() : max_tex_size();
     uint32_t maxl = 0;
     while (!rect && (max >> maxl) > 1u) ++maxl;
     if (level < 0 || static_cast<uint32_t>(level) > maxl) return set_err(GL_INVALID_VALUE);
     if (cube) layer = static_cast<GLint>(face);
-    if (layer < 0 || static_cast<uint32_t>(layer) >= max) return set_err(GL_INVALID_VALUE);
+    if (layer < 0 || static_cast<uint32_t>(layer) >= (arr ? max_tex_layers() : max)) return set_err(GL_INVALID_VALUE);
     attach(target, attachment,
            GlAttach{GL_TEXTURE, texture, static_cast<uint32_t>(level), textarget, static_cast<uint32_t>(layer)});
 }
@@ -694,7 +696,7 @@ void glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, 
 
 void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
     if (begin_reject()) return;
-    tex_attach(target, attachment, GL_TEXTURE_3D, texture, level, 3u, layer);
+    tex_attach(target, attachment, GL_TEXTURE_3D, texture, level, 4u, layer);
 }
 
 void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget, GLuint renderbuffer) {
@@ -1022,7 +1024,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     // GL_DEPTH_STENCIL reads need stencil in the image (EXT_packed_depth_stencil)
     if (depth_base(format) != depth_base(t.base_fmt) || (format == GL_DEPTH_STENCIL && t.base_fmt != format))
         return set_err(GL_INVALID_OPERATION);
-    const uint32_t slices = stored ? d : k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
+    const uint32_t slices = stored ? d : tex_slices(t, t.depth, static_cast<uint32_t>(level));
     const void* p = pixels;
     const GLsizei sw = static_cast<GLsizei>(w), sh = static_cast<GLsizei>(h), sd = static_cast<GLsizei>(slices);
     if (!px_buffer_ptr(true, format, type, sw, sh, sd, p)) return;
@@ -1032,7 +1034,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     const size_t row_px = g.pack_row_len ? g.pack_row_len : w;
     const size_t align = g.pack_align ? g.pack_align : 1u;
     const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-    const bool is3d = k == kTgt3D; // images of a 3D texture follow each other at GL_PACK_IMAGE_HEIGHT rows
+    const bool is3d = tex_stacked(t); // images of 3D and 2D array textures follow each other at GL_PACK_IMAGE_HEIGHT rows
     const size_t img_rows = is3d && g.pack_img_height ? g.pack_img_height : h, skip = is3d ? g.pack_skip_imgs : 0u;
     for (uint32_t z = 0; z < slices; ++z)
         read_tex_slice(g, t, static_cast<uint32_t>(level), face < kCubeFaces && !stored ? face : z, w, h, format, type,
@@ -1083,7 +1085,7 @@ void tex_gen_mips_cpu(GlTexture& t) {
     GlContext& g = ctx();
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     const bool is3d = t.target == GL_TEXTURE_3D;
-    uint32_t w = level_dim(t.width, base), h = level_dim(t.height, base), d = is3d ? level_dim(t.depth, base) : 1u;
+    uint32_t w = level_dim(t.width, base), h = level_dim(t.height, base), d = tex_slices(t, t.depth, base);
     const uint32_t top = t.pipe_levels ? t.pipe_levels - 1u : 0u;
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) < top ? static_cast<uint32_t>(t.max_level) : top;
     if (base >= q) return;
@@ -1098,9 +1100,9 @@ void tex_gen_mips_cpu(GlTexture& t) {
     for (size_t i = 0; srgb && i < src.size(); ++i)
         if (i % 4u != 3u) src[i] = gpu::sw::srgb_decode(src[i]);
     for (uint32_t l = base + 1u; l <= q; ++l) {
-        const uint32_t dw = w > 1u ? w / 2u : 1u, dh = h > 1u ? h / 2u : 1u, dd = d > 1u ? d / 2u : 1u;
+        const uint32_t dw = w > 1u ? w / 2u : 1u, dh = h > 1u ? h / 2u : 1u, dd = is3d && d > 1u ? d / 2u : d;
         if (!dst.resize(size_t{dw} * dh * dd * 4u)) return set_err(GL_OUT_OF_MEMORY);
-        const uint32_t fx = w > 1u ? 2u : 1u, fy = h > 1u ? 2u : 1u, fz = d > 1u ? 2u : 1u;
+        const uint32_t fx = w > 1u ? 2u : 1u, fy = h > 1u ? 2u : 1u, fz = is3d && d > 1u ? 2u : 1u;
         const float inv = 1.0f / static_cast<float>(fx * fy * fz);
         for (uint32_t z = 0; z < dd; ++z)
             for (uint32_t y = 0; y < dh; ++y)

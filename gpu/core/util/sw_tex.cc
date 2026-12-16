@@ -46,6 +46,7 @@ Target target_info(TexTarget t) {
     case TexTarget::kShadow2D: return {2, kNo, 2, false, false};
     case TexTarget::kShadowCube: return {3, kNo, 3, true, false};
     case TexTarget::kShadow2DArray: return {2, 2, 3, false, false};
+    case TexTarget::kShadow1DArray: return {1, 1, 2, false, false};
     case TexTarget::kShadowRect: return {2, kNo, 2, false, true};
     }
     return {2, kNo, kNo, false, false};
@@ -420,7 +421,7 @@ void tex_size(const TexUnit& u, const Target& ti, TexTarget tt, const TexReq& q)
         if (u.ok && lod >= 0 && static_cast<uint32_t>(lod) <= u.last_level - u.base_level) {
             const TexLevel& lv = u.lv[u.base_level + static_cast<uint32_t>(lod)];
             r[0] = lv.w, r[3] = u.last_level - u.base_level + 1;
-            if (tt == TexTarget::k1DArray) r[1] = lv.d;
+            if (tt == TexTarget::k1DArray || tt == TexTarget::kShadow1DArray) r[1] = lv.d;
             else if (ti.dims >= 2 || ti.cube) r[1] = lv.h;
             if (tt == TexTarget::k3D || tt == TexTarget::k2DArray || tt == TexTarget::kShadow2DArray) r[2] = lv.d;
             else if (tt == TexTarget::kCubeArray) r[2] = lv.d / 6;

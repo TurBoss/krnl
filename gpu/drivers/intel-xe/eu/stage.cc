@@ -34,6 +34,7 @@ TexShape shape(S::TexTarget t) {
     case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: return {2, 2, true, false};
     case S::TexTarget::kShadowCube: return {3, 3, true, false};
     case S::TexTarget::kShadow2DArray: return {3, 2, true, true};
+    case S::TexTarget::kShadow1DArray: return {2, 1, true, true};
     }
     return {2, 2, false, false};
 }

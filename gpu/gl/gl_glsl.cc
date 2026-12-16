@@ -1080,7 +1080,8 @@ bool is_bool_type(sl::GlType t) {
     return t == sl::GlType::kBool || t == sl::GlType::kBVec2 || t == sl::GlType::kBVec3 || t == sl::GlType::kBVec4;
 }
 bool is_sampler_type(sl::GlType t) {
-    return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRectShadow);
+    return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRectShadow) ||
+           (t >= sl::GlType::kSampler1DArray && t <= sl::GlType::kSampler2DArrayShadow);
 }
 bool is_mat_type(sl::GlType t) {
     return (t >= sl::GlType::kMat2 && t <= sl::GlType::kMat4) || (t >= sl::GlType::kMat2x3 && t <= sl::GlType::kMat4x3);
@@ -1582,6 +1583,7 @@ uint32_t swizzle(const GlTexture& t) {
 abi::PipeTexTarget pipe_target(GLenum target) {
     return target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D : target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
          : target == GL_TEXTURE_CUBE_MAP ? abi::PipeTexTarget::kCube
+         : target == GL_TEXTURE_1D_ARRAY ? abi::PipeTexTarget::k1DArray : target == GL_TEXTURE_2D_ARRAY ? abi::PipeTexTarget::k2DArray
          : target == GL_TEXTURE_RECTANGLE ? abi::PipeTexTarget::kRect : abi::PipeTexTarget::k2D;
 }
 
@@ -1594,6 +1596,8 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     case T::k3D: return kTgt3D;
     case T::kCube: case T::kShadowCube: return kTgtCube;
     case T::kRect: case T::kShadowRect: return kTgtRect;
+    case T::k1DArray: case T::kShadow1DArray: return kTgt1DArray;
+    case T::k2DArray: case T::kShadow2DArray: return kTgt2DArray;
     default: return kTgtCount;
     }
 }
@@ -2272,6 +2276,7 @@ bool glsl_init() {
     o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxTexUnits);
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     g.glsl = st;
+    o.texture_array = max_tex_layers() != 0u;
     o.max_draw_buffers = max_draw_buffers(g);
     arb_init(caps);
     return true;
@@ -3496,7 +3501,7 @@ void tex_images_adopt(GlTexture& t) {
         const TexImage& ti = v[i];
         const uint32_t l = ti.level;
         const uint32_t lw = t.pipe_w >> l ? t.pipe_w >> l : 1u, lh = t.pipe_h >> l ? t.pipe_h >> l : 1u;
-        const uint32_t ld = t.target == GL_TEXTURE_3D && t.pipe_d >> l ? t.pipe_d >> l : 1u;
+        const uint32_t ld = tex_slices(t, t.pipe_d, l);
         if (ti.serial != t.serial || l >= t.pipe_levels || ti.w != lw || ti.h != lh || ti.d != ld || ti.fmt != t.pipe_fmt) {
             ++i;
             continue;
@@ -3550,7 +3555,7 @@ void tex_pipe_evict(GlTexture& t) {
     for (uint32_t l = 0; l < t.pipe_levels; ++l) {
         if (!(t.pipe_defined >> l & 1u) || comp_find(t, l, kCubeFaces)) continue;
         const uint32_t lw = t.pipe_w >> l ? t.pipe_w >> l : 1u, lh = t.pipe_h >> l ? t.pipe_h >> l : 1u;
-        const uint32_t ld = t.pipe_d >> l ? t.pipe_d >> l : 1u;
+        const uint32_t ld = tex_slices(t, t.pipe_d, l);
         const uint32_t h = tex_image_store(t, l, lw, lh, ld, kCubeFaces);
         if (!h) continue;
         const int32_t r[4] = {0, 0, static_cast<int32_t>(lw), static_cast<int32_t>(lh)};
@@ -3578,8 +3583,8 @@ bool glsl_tex_base_ready(GlTexture& t) {
     if (!ti || ti->fmt != tex_pipe_fmt(t)) return false;
     const bool is3d = t.target == GL_TEXTURE_3D;
     uint32_t w = ti->w > 1 ? ti->w << b : 1u, h = ti->h > 1 ? ti->h << b : 1u;
-    const uint32_t d = is3d && ti->d > 1 ? ti->d << b : 1u;
-    if (w == 1 && h == 1 && d == 1) w <<= b;
+    const uint32_t d = tex_layered(t) ? ti->d : is3d && ti->d > 1 ? ti->d << b : 1u;
+    if (w == 1 && h == 1 && (d == 1 || !is3d)) w <<= b;
     const uint32_t max_tex = is3d ? 0u : ctx().pipe_caps.max_tex_size;
     if (max_tex && (w > max_tex || h > max_tex)) return false;
     if (t.pipe_handle) tex_pipe_evict(t);
@@ -3606,14 +3611,14 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
                     uint32_t d) {
     GlContext& g = ctx();
     if (!g.glsl || level >= 32u || !w || !h || !d) return;
-    const bool is3d = t.target == GL_TEXTURE_3D;
+    const bool is3d = t.target == GL_TEXTURE_3D, sliced = is3d || tex_layered(t);
     // Cube maps: z selects the face, each specified on its own
     const uint32_t face = t.target == GL_TEXTURE_CUBE_MAP ? z : kCubeFaces;
     if (define) comp_drop(t.serial, level, face);
     if (define && level == 0) {
         // Depth textures keep their depth for comparisons; colour images are stored as B8G8R8A8 or their blocks
         const abi::PipeFmt fmt = tex_pipe_fmt(t);
-        const uint32_t dd = is3d ? d : face < kCubeFaces ? kCubeFaces : 1u;
+        const uint32_t dd = sliced ? d : face < kCubeFaces ? kCubeFaces : 1u;
         // A cube face of another size than the faces already in the chain is kept apart (cube incomplete)
         bool other = false;
         for (uint32_t f = 0; f < kCubeFaces && face < kCubeFaces; ++f) other |= f != face && (t.face_defined[f] & 1u);
@@ -3654,14 +3659,14 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     uint32_t dst = t.pipe_handle, dst_level = level;
     if (level > 0) {
         const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
-        const uint32_t ld = is3d && t.depth >> level ? t.depth >> level : 1u;
-        const bool fits = t.pipe_handle && level < t.pipe_levels && w == lw && h == lh && (!is3d || d == ld) &&
+        const uint32_t ld = tex_slices(t, t.depth, level);
+        const bool fits = t.pipe_handle && level < t.pipe_levels && w == lw && h == lh && (!sliced || d == ld) &&
                           !gpu::bc::block_bytes(t.pipe_fmt);
         if (define && fits) {
             tex_image_drop(t.serial, level, face);
             tex_mark_defined(t, face, level);
         } else if (define) {
-            dst = tex_image_store(t, level, w, h, is3d ? d : 1u, face), dst_level = 0;
+            dst = tex_image_store(t, level, w, h, sliced ? d : 1u, face), dst_level = 0;
         } else if (const TexImage* ti = tex_image_find(t.serial, level, face)) {
             dst = ti->handle, dst_level = 0;
         } else if (!(tex_levels(t, face) >> level & 1u)) {
@@ -3688,7 +3693,7 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 uint32_t h, uint32_t img_w, GLenum format, GLenum type, const void* pixels, bool use_pixel_store,
                 uint32_t d) {
     GlContext& g = ctx();
-    const bool is3d = t.target == GL_TEXTURE_3D;
+    const bool is3d = tex_stacked(t);
     flush_tris();
     const bool zfmt = depth_base(t.base_fmt);
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
@@ -4020,18 +4025,18 @@ void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uin
 
 // Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).
 void glsl_tex_gen_mips(GlTexture& t) {
-    // The colour blit reduces 1D and 2D colour images and each cube map face
+    // The colour blit reduces 1D and 2D colour images, each cube map face and array layer
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
-    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || !fmt_renderable(t.pipe_fmt) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
+    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || !fmt_renderable(t.pipe_fmt) || t.target == GL_TEXTURE_3D) return tex_gen_mips_cpu(t);
     flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) + 1u < t.pipe_levels
                      ? static_cast<uint32_t>(t.max_level) + 1u : t.pipe_levels;
-    for (uint32_t f = 0; f < (cube ? kCubeFaces : 1u); ++f)
+    for (uint32_t f = 0; f < (cube ? kCubeFaces : tex_layered(t) ? t.pipe_d : 1u); ++f)
         for (uint32_t l = base + 1u; l < q; ++l) {
             const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u;
             const uint32_t sh = t.height >> (l - 1) ? t.height >> (l - 1) : 1u;

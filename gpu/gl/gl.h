@@ -1670,6 +1670,13 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_UNPACK_IMAGE_HEIGHT                  0x806Eu
 #define GL_TEXTURE_3D                           0x806Fu
 #define GL_PROXY_TEXTURE_3D                     0x8070u
+#define GL_TEXTURE_1D_ARRAY                     0x8C18u
+#define GL_PROXY_TEXTURE_1D_ARRAY               0x8C19u
+#define GL_TEXTURE_2D_ARRAY                     0x8C1Au
+#define GL_PROXY_TEXTURE_2D_ARRAY               0x8C1Bu
+#define GL_TEXTURE_BINDING_1D_ARRAY             0x8C1Cu
+#define GL_TEXTURE_BINDING_2D_ARRAY             0x8C1Du
+#define GL_MAX_ARRAY_TEXTURE_LAYERS             0x88FFu
 #define GL_TEXTURE_DEPTH                        0x8071u
 #define GL_TEXTURE_WRAP_R                       0x8072u
 #define GL_MAX_3D_TEXTURE_SIZE                  0x8073u

@@ -43,6 +43,7 @@ constexpr uint32_t kMaxVaryingVec4s = 32 - 9;
 struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
     bool instancing = false; // GL_ARB_draw_instanced
+    bool texture_array = false; // GL_EXT_texture_array
     uint32_t max_uniform_vec4s = 4096; // per program (one shared constant buffer)
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
@@ -64,6 +65,7 @@ enum class GlType : uint32_t {
     kSampler1D = 0x8B5D, kSampler2D = 0x8B5E, kSampler3D = 0x8B5F, kSamplerCube = 0x8B60,
     kSampler1DShadow = 0x8B61, kSampler2DShadow = 0x8B62, kSampler2DRect = 0x8B63,
     kSampler2DRectShadow = 0x8B64,
+    kSampler1DArray = 0x8DC0, kSampler2DArray = 0x8DC1, kSampler1DArrayShadow = 0x8DC3, kSampler2DArrayShadow = 0x8DC4,
     kMat2x3 = 0x8B65, kMat2x4 = 0x8B66, kMat3x2 = 0x8B67, kMat3x4 = 0x8B68, kMat4x2 = 0x8B69, kMat4x3 = 0x8B6A,
 };
 

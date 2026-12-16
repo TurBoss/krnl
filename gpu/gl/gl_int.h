@@ -118,21 +118,24 @@ struct GlQuery {
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
-enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgtCount };
+enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgt1DArray, kTgt2DArray, kTgtCount };
+constexpr uint32_t kTgtFixed = kTgt1DArray; // the targets before it texture without shaders
 inline uint32_t tex_tgt(GLenum target) {
     return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D
-         : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect : kTgtCount;
+         : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect
+         : target == GL_TEXTURE_1D_ARRAY ? kTgt1DArray : target == GL_TEXTURE_2D_ARRAY ? kTgt2DArray : kTgtCount;
 }
 inline GLenum tgt_enum(uint32_t k) {
     constexpr GLenum e[kTgtCount] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
-                                     GL_TEXTURE_RECTANGLE};
+                                     GL_TEXTURE_RECTANGLE, GL_TEXTURE_1D_ARRAY, GL_TEXTURE_2D_ARRAY};
     return e[k];
 }
 
 inline uint32_t proxy_tgt(GLenum target) {
     return target == GL_PROXY_TEXTURE_1D ? kTgt1D : target == GL_PROXY_TEXTURE_2D ? kTgt2D
          : target == GL_PROXY_TEXTURE_3D ? kTgt3D : target == GL_PROXY_TEXTURE_CUBE_MAP ? kTgtCube
-         : target == GL_PROXY_TEXTURE_RECTANGLE ? kTgtRect : kTgtCount;
+         : target == GL_PROXY_TEXTURE_RECTANGLE ? kTgtRect : target == GL_PROXY_TEXTURE_1D_ARRAY ? kTgt1DArray
+         : target == GL_PROXY_TEXTURE_2D_ARRAY ? kTgt2DArray : kTgtCount;
 }
 
 // Cube map face 0..5 of a GL_TEXTURE_CUBE_MAP_POSITIVE_X.. image target, 6 for other enums
@@ -745,6 +748,14 @@ inline void init_tex(GlTexture& t) {
     t.priority = 1.0f;
     t.max_level = 1000;
 }
+// Array textures keep their layers in the depth, 1D arrays with a height of 1
+inline bool tex_layered(const GlTexture& t) { return t.target == GL_TEXTURE_1D_ARRAY || t.target == GL_TEXTURE_2D_ARRAY; }
+// Slices of a level of 3D depth or of as many layers
+inline uint32_t tex_slices(const GlTexture& t, uint32_t depth, uint32_t level) {
+    return tex_layered(t) ? depth : t.target == GL_TEXTURE_3D && depth >> level ? depth >> level : 1u;
+}
+// Images follow each other at the image height of the pixel store state
+inline bool tex_stacked(const GlTexture& t) { return t.target == GL_TEXTURE_3D || t.target == GL_TEXTURE_2D_ARRAY; }
 // Levels defined on one image: a face of a cube map, else the texture
 inline uint32_t tex_levels(const GlTexture& t, uint32_t face) {
     return t.target != GL_TEXTURE_CUBE_MAP ? t.pipe_defined : face < kCubeFaces ? t.face_defined[face] : 0u;
@@ -1194,6 +1205,7 @@ void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attrib
 void vao_release();
 const char* extension_string(); // gl_ext.cc
 uint32_t max_cube_size(); // 0 without cube maps
+uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB
 bool vao_restore(uint32_t id, bool apple); // binds an object again, false if it was deleted
 bool buffer_in_vao(uint32_t id);        // an array object that is not bound uses the buffer

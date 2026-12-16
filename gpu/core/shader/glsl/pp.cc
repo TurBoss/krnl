@@ -59,7 +59,7 @@ constexpr const char* kReservedWords[] = {
     "sampler3DRect", "sizeof", "cast", "namespace", "using",
 };
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
-                                     "GL_ARB_draw_instanced"};
+                                     "GL_ARB_draw_instanced", "GL_EXT_texture_array"};
 
 struct Lexer {
     Shader& sh;
@@ -523,7 +523,8 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
         const T kind = static_cast<T>(k & 0xff);
         const Type ty = kind == T::kTypeName ? kTypeKws[k >> 8].type : Type{};
         const bool rect = ty.base == Base::kSampler && (ty.samp == Samp::k2DRect || ty.samp == Samp::k2DRectShadow);
-        if (!rect || ext[kExtTexRect]) {
+        const bool arr = ty.base == Base::kSampler && ty.samp >= Samp::k1DArray;
+        if ((!rect || ext[kExtTexRect]) && (!arr || ext[kExtTexArray])) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
@@ -818,7 +819,7 @@ void Pp::do_extension(const Token* t, size_t n) {
     }
     const uint32_t id = ext_id(nm);
     if (id == kNone || (id == kExtDerivatives && !sh.es) || ((id == kExtTexRect || id == kExtDrawBuffers) && sh.es) ||
-        (id == kExtInstanced && (sh.es || !sh.opt.instancing))) {
+        (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array))) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
@@ -991,6 +992,7 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_ARB_texture_rectangle", 1);
         predefine("GL_ARB_draw_buffers", 1);
         if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1);
+        if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);
     }
     while (pos < raw.size()) {
         const Token& t = raw[pos];
