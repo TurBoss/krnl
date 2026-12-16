@@ -365,45 +365,6 @@ bool surface_extent(const pipe::Surface& s, uint64_t vram_size, uint32_t bpp, in
 }
 
 // ---------------------------------------------------------------------------------------------
-// Vertex attribute decoding (all fmt_is_vertex formats); out-of-range reads return 0.
-
-void fetch_attr(PipeFmt fmt, const uint8_t* p, uint32_t o[4]) {
-    const pipe::FmtInfo& fi = pipe::fmt_info(fmt);
-    const bool ints = fi.kind == pipe::kUint || fi.kind == pipe::kSint;
-    o[0] = o[1] = o[2] = 0, o[3] = ints ? 1u : u(1.0f);
-    if (!p) return;
-    if (fmt == PipeFmt::kR10G10B10A2Unorm) {
-        const uint32_t v = ld32(p);
-        o[0] = u(unorm_f(v & 1023, 1023)), o[1] = u(unorm_f((v >> 10) & 1023, 1023));
-        o[2] = u(unorm_f((v >> 20) & 1023, 1023)), o[3] = u(unorm_f(v >> 30, 3));
-        return;
-    }
-    const uint32_t sz = fi.bytes / fi.comps;
-    for (uint32_t c = 0; c < fi.comps; ++c) {
-        const uint8_t* q = p + c * sz;
-        uint32_t raw = sz == 1 ? q[0] : sz == 2 ? ld16(q) : ld32(q);
-        int32_t sraw = sz == 1 ? static_cast<int8_t>(raw) : sz == 2 ? static_cast<int16_t>(raw) : static_cast<int32_t>(raw);
-        const float smax = sz == 1 ? 127.0f : sz == 2 ? 32767.0f : 2147483647.0f;
-        uint32_t v;
-        switch (fi.kind) {
-        case pipe::kUnorm: v = u(sz == 1 ? un8(raw) : sz == 2 ? unorm_f(raw, 65535) : static_cast<float>(raw / 4294967295.0)); break;
-        case pipe::kSnorm: v = u(fm::max(static_cast<float>(sraw) / smax, -1.0f)); break;
-        case pipe::kUint: v = raw; break;
-        case pipe::kSint: v = static_cast<uint32_t>(sraw); break;
-        case pipe::kFloat: v = sz == 2 ? u(h2f(static_cast<uint16_t>(raw))) : raw; break;
-        case pipe::kUscaled: v = u(static_cast<float>(raw)); break;
-        case pipe::kSscaled: v = u(static_cast<float>(sraw)); break;
-        default: v = 0; break;
-        }
-        o[c] = v;
-    }
-    if (fi.bgra) {
-        const uint32_t t = o[0];
-        o[0] = o[2], o[2] = t;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 
 struct HashEnt {
     uint32_t key, slot, gen;
@@ -524,7 +485,7 @@ struct Ctx {
     Vtx* lerp_vtx(const Vtx* a, const Vtx* b, float t);
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
-    void point(const Vtx* v, bool front, float offset);
+    void point(const Vtx* v, bool front, float offset, const float* flat);
     float poly_offset(const float* x, const float* y, const float* z, float zmax) const;
 
     void raster(Tri& t);
@@ -1328,7 +1289,7 @@ void Ctx::point_prim(int32_t i0) {
     const float x = v->clip[0], y = v->clip[1], w = v->clip[3];
     if (v->code & (kCodeKilled | 0x70 | ~0xffull)) return; // near, far, w and user planes
     if (!(x >= -w && x <= w && y >= -w && y <= w)) return;  // points are clipped by their center
-    point(v, true, 0.0f);
+    point(v, true, 0.0f, attr(v));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1407,7 +1368,7 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
     } else {
         // Vertices starting a boundary edge (GL 2.1 section 3.5.4)
         for (uint32_t i = 0; i < n; ++i)
-            if ((fl[i] & 3) == 3) point(pv[i], front, offset);
+            if ((fl[i] & 3) == 3) point(pv[i], front, offset, flat);
     }
 }
 
@@ -1457,11 +1418,11 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     }
 }
 
-void Ctx::point(const Vtx* v, bool front, float offset) {
+void Ctx::point(const Vtx* v, bool front, float offset, const float* flat) {
     const float s = v->psize, h = s * 0.5f + (point_aa ? 1.0f : 0.0f), x = v->win[0], y = v->win[1];
     const float cxs[4] = {x - h, x + h, x + h, x - h}, cys[4] = {y - h, y - h, y + h, y + h};
     Tri t;
-    t.flat = attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &r_point;
+    t.flat = flat, t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &r_point;
     t.px = x, t.py = y, t.psize = s, t.aa = point_aa;
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
