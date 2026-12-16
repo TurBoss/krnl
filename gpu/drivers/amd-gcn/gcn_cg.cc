@@ -1530,6 +1530,7 @@ struct Alloc {
     uint32_t s_limit = 0;
     Vec<uint32_t> start, end;
     Vec<uint32_t> entry; // live-in bits of the entry block
+    Bits lout;           // live-out bits per block
     Vec<int32_t> phys;
     Vec<uint8_t> spilled;
     Vec<uint32_t> hint;
@@ -1562,7 +1563,8 @@ struct Alloc {
             if (!fill.copy_from(sfirst)) return false;
             for (const Edge& e : g.edges) slist[fill[e.from]++] = e.to;
         }
-        Bits in, out;
+        Bits in;
+        Bits& out = lout;
         if (!in.init(nb, nv) || !out.init(nb, nv)) return false;
         Vec<uint32_t> live;
         if (!live.resize(in.words)) return false;
@@ -1626,6 +1628,126 @@ struct Alloc {
                 if (whole(v)) start[v] = 0, end[v] = npos;
                 else start[v] = 0; // hardware inputs are defined at entry
             }
+        return true;
+    }
+
+    // Copy coalescing: the ends of VGPR copies become one vreg when they do not interfere (Chaitin: neither is live
+    // at a def of the other, copies between them aside), on the logical CFG as VGPR writes follow exec
+    static constexpr uint32_t kCoalesceWork = 4096; // liveness queries per attempted merge
+    bool coalesce() {
+        const uint32_t nv = static_cast<uint32_t>(g.regs.size()), nc = static_cast<uint32_t>(g.code.size());
+        auto ok_reg = [&](uint32_t v) {
+            const VReg& r = g.regs[v];
+            return r.rc == Rc::kV && r.size == 1 && r.fixed < 0 && start[v] != kNone &&
+                   !(r.flags & (kRegWhole | kRegRemat | kRegDemote));
+        };
+        auto cand = [&](const MInst& m) {
+            return m.k == Mk::kCopy && m.d.k == Opd::kReg && m.s[0].k == Opd::kReg && !m.d.off && !m.s[0].off &&
+                   !m.s[0].mods && m.d.v != m.s[0].v && ok_reg(m.d.v) && ok_reg(m.s[0].v);
+        };
+        uint32_t ncand = 0;
+        for (const MInst& m : g.code) ncand += cand(m);
+        if (!ncand) return true;
+        // occurrences per vreg in code order, one per instruction: position, use and def bits
+        struct Occ {
+            uint32_t pos;
+            uint8_t fl;
+        };
+        constexpr uint8_t kUse = 1, kDef = 2;
+        Vec<uint32_t> first, cnt, blk_of, parent, next, tail, ndef, nmem;
+        Vec<Occ> occ;
+        if (!first.resize(nv + 1) || !cnt.resize(nv) || !blk_of.resize(nc) || !parent.resize(nv) || !next.resize(nv) ||
+            !tail.resize(nv) || !ndef.resize(nv) || !nmem.resize(nv))
+            return false;
+        for (uint32_t b = 0; b < g.blk_start.size(); ++b)
+            for (uint32_t i = g.blk_start[b]; i < blk_end(b); ++i) blk_of[i] = b;
+        auto each = [](const MInst& m, auto f) {
+            for (const Opd& o : m.s)
+                if (o.k == Opd::kReg) f(o.v, kUse);
+            if (m.d.k == Opd::kReg) f(m.d.v, static_cast<uint8_t>(kDef | ((m.fl & kFDefReads) ? kUse : 0)));
+        };
+        for (const MInst& m : g.code) each(m, [&](uint32_t v, uint8_t) { ++first[v + 1]; });
+        for (uint32_t v = 0; v < nv; ++v) first[v + 1] += first[v];
+        if (!occ.resize(first[nv])) return false;
+        for (uint32_t i = 0; i < nc; ++i)
+            each(g.code[i], [&](uint32_t v, uint8_t fl) {
+                Occ* l = &occ[first[v]];
+                if (cnt[v] && l[cnt[v] - 1].pos == i) l[cnt[v] - 1].fl |= fl;
+                else l[cnt[v]++] = {i, fl};
+            });
+        for (uint32_t v = 0; v < nv; ++v) {
+            parent[v] = tail[v] = v, next[v] = kNone, nmem[v] = 1, ndef[v] = 0;
+            for (uint32_t k = 0; k < cnt[v]; ++k) ndef[v] += (occ[first[v] + k].fl & kDef) != 0;
+        }
+        auto find = [&](uint32_t v) {
+            while (parent[v] != v) v = parent[v] = parent[parent[v]];
+            return v;
+        };
+        // first occurrence of v after position j (nullptr: none)
+        auto after = [&](uint32_t v, uint32_t j) -> const Occ* {
+            const Occ *lo = &occ[first[v]], *hi = lo + cnt[v];
+            while (lo < hi) {
+                const Occ* m = lo + (hi - lo) / 2;
+                if (m->pos <= j) lo = m + 1;
+                else hi = m;
+            }
+            return lo < &occ[first[v]] + cnt[v] ? lo : nullptr;
+        };
+        auto live_after = [&](uint32_t v, uint32_t j) {
+            const uint32_t b = blk_of[j];
+            const Occ* o = after(v, j);
+            if (o && o->pos < blk_end(b)) return (o->fl & kUse) != 0;
+            return (lout.row(b)[v / 32u] >> (v % 32u) & 1u) != 0;
+        };
+        auto reads = [&](uint32_t v, uint32_t j) {
+            const Occ* o = j ? after(v, j - 1) : (cnt[v] ? &occ[first[v]] : nullptr);
+            return o && o->pos == j && (o->fl & kUse);
+        };
+        // some member of class x live at a def of a member of class y, copies from x aside
+        auto hits = [&](uint32_t x, uint32_t y) {
+            for (uint32_t c = y; c != kNone; c = next[c])
+                for (uint32_t k = 0; k < cnt[c]; ++k) {
+                    const Occ& o = occ[first[c] + k];
+                    if (!(o.fl & kDef)) continue;
+                    const MInst& m = g.code[o.pos];
+                    if (m.k == Mk::kCopy && m.s[0].k == Opd::kReg && find(m.s[0].v) == x) continue;
+                    for (uint32_t d = x; d != kNone; d = next[d])
+                        if (live_after(d, o.pos) || ((m.fl & kFEarly) && reads(d, o.pos))) return true;
+                }
+            return false;
+        };
+        for (const MInst& m : g.code) {
+            if (!cand(m)) continue;
+            uint32_t a = find(m.d.v), b = find(m.s[0].v);
+            if (a == b) continue;
+            const uint64_t work = static_cast<uint64_t>(ndef[a]) * nmem[b] + static_cast<uint64_t>(ndef[b]) * nmem[a];
+            if (work > kCoalesceWork || hits(a, b) || hits(b, a)) continue;
+            if (nmem[a] < nmem[b]) {
+                const uint32_t t = a;
+                a = b, b = t;
+            }
+            parent[b] = a, next[tail[a]] = b, tail[a] = tail[b];
+            nmem[a] += nmem[b], ndef[a] += ndef[b];
+            g.regs[a].flags |= g.regs[b].flags & kRegSpill;
+        }
+        // rename to the class vregs and drop the copies that became identities
+        Vec<MInst> out;
+        Vec<uint32_t> nstart;
+        if (!out.reserve(nc) || !nstart.resize(g.blk_start.size())) return false;
+        uint32_t b = 0;
+        for (uint32_t i = 0; i <= nc; ++i) {
+            while (b < g.blk_start.size() && g.blk_start[b] == i) nstart[b++] = static_cast<uint32_t>(out.size());
+            if (i == nc) break;
+            MInst m = g.code[i];
+            if (m.d.k == Opd::kReg) m.d.v = find(m.d.v);
+            for (Opd& o : m.s)
+                if (o.k == Opd::kReg) o.v = find(o.v);
+            if (m.k == Mk::kCopy && same(m.d, m.s[0]) && !m.s[0].mods) continue;
+            out.push(m);
+        }
+        if (out.failed()) return false;
+        g.code = static_cast<Vec<MInst>&&>(out);
+        for (uint32_t k = 0; k < nstart.size(); ++k) g.blk_start[k] = nstart[k];
         return true;
     }
 
@@ -1882,9 +2004,21 @@ struct Alloc {
     }
 
     bool run() {
+        // spilled classes would carry their copies' short temps to memory too: spilling code allocates uncoalesced
+        Vec<MInst> code0;
+        Vec<uint32_t> blk0;
+        Vec<VReg> regs0;
+        if (!code0.copy_from(g.code) || !blk0.copy_from(g.blk_start) || !regs0.copy_from(g.regs)) return false;
+        if (!liveness() || !coalesce()) return false;
         for (uint32_t round = 0; round < 8; ++round) {
             if (!liveness()) return false;
             if (scan()) break;
+            if (!g.ok) return false;
+            if (round == 0 && !code0.empty()) {
+                g.code = static_cast<Vec<MInst>&&>(code0), g.regs = static_cast<Vec<VReg>&&>(regs0);
+                if (!g.blk_start.copy_from(blk0) || !liveness()) return false;
+                if (scan()) break;
+            }
             if (!g.ok || !rewrite()) return false;
             if (round == 7) return false;
         }
