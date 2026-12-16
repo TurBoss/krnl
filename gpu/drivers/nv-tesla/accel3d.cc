@@ -777,12 +777,13 @@ bool csurf_copy_layer(Device& d, const CSurf& c, bool to_pitch, uint32_t l) {
         to_pitch ? copy2d(pb, pitch_of(c, l), block_of(c, l), cw, c.h) : copy2d(pb, block_of(c, l), pitch_of(c, l), cw, c.h);
         return true;
     }
-    const Surf2d blk = block_of(c, l);
-    const uint32_t tb = 4 * units(c), cw = c.w / units(c);
     for (uint32_t y = 0; y < c.h; ++y) {
         const uint64_t row = c.key + l * c.src_stride + uint64_t{y} * c.pitch_px * 4, base = row & ~uint64_t{0xff};
-        const uint32_t x = static_cast<uint32_t>(row - base) / tb, w = x + cw;
-        const Surf2d line{kVmBase + base, (w * tb + 63) & ~63u, w, 1, false, blk.fmt};
+        // rows of 1- and 2-byte texels may start between 4-byte texels: copied as raw texels of the base's alignment
+        const uint32_t tb = c.b128 ? 16u : row & 1 ? 1u : row & 2 ? 2u : 4u, cw = c.w * 4 / tb;
+        const uint32_t x = static_cast<uint32_t>(row - base) / tb, w = x + cw, fmt = c.b128 ? kFmtRgba32f : raw_2d_fmt(tb);
+        const Surf2d blk{csurf_va(c) + l * c.layer_bytes, 0, cw, c.h, true, fmt};
+        const Surf2d line{kVmBase + base, (w * tb + 63) & ~63u, w, 1, false, fmt};
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return false;
         to_pitch ? copy_rect(pb, line, blk, x, 0, 0, y, cw, 1) : copy_rect(pb, blk, line, 0, y, x, 0, cw, 1);
