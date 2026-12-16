@@ -880,7 +880,8 @@ void init_idt_and_pic() {
 }
 
 uint64_t g_pit_ticks = 0;
-uint32_t g_pit_armed_delta = 0;
+uint16_t g_pit_last = 0; // channel 0 count when g_pit_ticks was last updated
+bool g_pit_armed = false;
 
 void init_hpet() {
     if (g_acpi.hpet_base >= 0xFEC00000ULL && g_acpi.hpet_base <= 0xFEFFF000ULL) {
@@ -888,8 +889,19 @@ void init_hpet() {
     }
 }
 
+// Channel 0 keeps counting down after its interrupt, so this also covers the time until the interrupt is handled.
+void pit_update() {
+    if (!g_pit_armed) return;
+    outb(kPitCmd, 0x00); // latch channel 0
+    const uint8_t lo = inb(kPitCh0);
+    const uint16_t count = static_cast<uint16_t>(lo | (inb(kPitCh0) << 8));
+    g_pit_ticks += static_cast<uint16_t>(g_pit_last - count);
+    g_pit_last = count;
+}
+
 uint64_t timer_now() {
     if (g_hpet.active) return hal::hpet_read_counter(g_hpet);
+    if (current_cpu_id() == 0) pit_update();
     return g_pit_ticks;
 }
 
@@ -904,11 +916,13 @@ void timer_set_next(uint64_t deadline_ticks) {
         const uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1ULL;
         pit_delta = hal::hpet_delta_to_pit(delta, g_hpet);
     } else {
+        pit_update();
         uint64_t delta = (deadline_ticks > g_pit_ticks) ? (deadline_ticks - g_pit_ticks) : 1ULL;
         if (delta > 65535ULL) delta = 65535ULL;
         pit_delta = static_cast<uint32_t>(delta);
     }
-    g_pit_armed_delta = pit_delta;
+    g_pit_last = static_cast<uint16_t>(pit_delta);
+    g_pit_armed = true;
     outb(kPitCmd, 0x30);
     outb(kPitCh0, static_cast<uint8_t>(pit_delta & 0xFFu));
     outb(kPitCh0, static_cast<uint8_t>((pit_delta >> 8) & 0xFFu));
@@ -1389,7 +1403,6 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (frame->vector == 0x20) {
-        g_pit_ticks += g_pit_armed_delta;
         if (g_use_ioapic) g_lapic.eoi();
         else outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();

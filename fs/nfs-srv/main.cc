@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/endian.h"
+#include "common/open_files.h"
 #include "common/ring_client.h"
 
 namespace {
@@ -1321,7 +1322,6 @@ struct NfsClient {
 // Open handle table + VFS server loop
 // ---------------------------------------------------------------------------
 
-constexpr size_t kMaxFids = 32;
 struct OpenFid {
     bool       used = false;
     bool       is_dir = false;
@@ -1329,18 +1329,15 @@ struct OpenFid {
     NfsFh      fh{};
     NfsStateId sid{};
 };
-OpenFid g_fids[kMaxFids];
+usr::OpenFiles<OpenFid> g_fids;
 NfsClient g_nfs;
 
 uint32_t alloc_fid() {
-    for (size_t i = 0; i < kMaxFids; ++i) {
-        if (!g_fids[i].used) {
-            g_fids[i] = OpenFid{};
-            g_fids[i].used = true;
-            return static_cast<uint32_t>(i + 1u);
-        }
-    }
-    return 0;
+    const int32_t i = g_fids.free_slot();
+    if (i < 0) return 0;
+    g_fids[i] = OpenFid{};
+    g_fids[i].used = true;
+    return static_cast<uint32_t>(i) + 1u;
 }
 
 bool parse_mount_cmd(const char* s, size_t len, char* ip, size_t ip_cap,
@@ -1372,6 +1369,7 @@ bool parse_mount_cmd(const char* s, size_t len, char* ip, size_t ip_cap,
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
     static constexpr char kCtlPath[] = "/nfs/ctl";
     static constexpr char kMntPath[] = "/nfs";
@@ -1478,7 +1476,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 if (starts_with(src, wlen, "mount ")) {
                     char ip[32]{}, port[12]{}, exp_p[64]{};
-                    for (size_t i = 0; i < kMaxFids; ++i) g_fids[i].used = false;
+                    g_fids.close_all();
                     if (parse_mount_cmd(src, wlen, ip, sizeof(ip), port, sizeof(port), exp_p, sizeof(exp_p)) &&
                         g_nfs.mount(ring, ip, port, exp_p)) {
                         reply_status = static_cast<int32_t>(wlen);
@@ -1487,7 +1485,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 } else if (starts_with(src, wlen, "umount")) {
                     g_nfs.close_tcp(ring);
-                    for (size_t i = 0; i < kMaxFids; ++i) g_fids[i].used = false;
+                    g_fids.close_all();
                     reply_status = static_cast<int32_t>(wlen);
                 } else {
                     reply_status = abi::kErrInval;
@@ -1500,8 +1498,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         if (ep != ep_mnt || !g_nfs.mounted) {
             if (ep == ep_mnt && op == static_cast<uint32_t>(abi::OpCode::kClose) &&
-                msg.fid > 0 && msg.fid <= kMaxFids) {
-                g_fids[msg.fid - 1].used = false;
+                g_fids.open(msg.fid)) {
+                g_fids.close(msg.fid);
                 reply_status = abi::kErrOk;
             } else {
                 reply_status = abi::kErrNoEnt;
@@ -1546,7 +1544,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
-            if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
+            if (!g_fids.open(fid)) {
                 reply_status = abi::kErrBadFd;
             } else {
                 char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
@@ -1576,7 +1574,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             const uint32_t fid = msg.fid;
-            if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used || g_fids[fid - 1].is_dir) {
+            if (!g_fids.open(fid) || g_fids[fid - 1].is_dir) {
                 reply_status = abi::kErrBadFd;
             } else {
                 const char* src = msg.data;
@@ -1597,11 +1595,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
-            if (fid > 0 && fid <= kMaxFids && g_fids[fid - 1].used) {
+            if (g_fids.open(fid)) {
                 if (!g_fids[fid - 1].is_dir) {
                     g_nfs.close_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid, g_fids[fid - 1].dirty);
                 }
-                g_fids[fid - 1].used = false;
+                g_fids.close(fid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             usr::IpcPathView pv(ring, msg);

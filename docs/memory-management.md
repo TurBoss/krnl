@@ -150,8 +150,7 @@ of memory surfaces at the first touch (the task is killed), not as
 
 | Limit | Where | Effect |
 |---|---|---|
-| `kMaxTasks = 32` task slots | `kern/main.cc` | process and thread count; `ShmObject::allowed_mask` is a 64-bit slot mask |
-| `kMaxAspaces` 16 (x86_64: 24, x86: 64) with static top-level tables | each `hal.cc` | concurrent processes per HAL |
+| task slots: usable RAM / 128 KiB, 64 to 32768 | `kern/main.cc` `init_tasks()` | process and thread count |
 | user window 4 MiB on ppc, mips64, sparc64 | each `hal.cc` | `user_vsize` |
 | page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |

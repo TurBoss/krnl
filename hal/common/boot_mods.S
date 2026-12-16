@@ -162,6 +162,12 @@ g_mod_smttest_start:
     .incbin "smttest.elf"
 g_mod_smttest_end:
 
+.global g_mod_tasktest_start
+.global g_mod_tasktest_end
+g_mod_tasktest_start:
+    .incbin "tasktest.elf"
+g_mod_tasktest_end:
+
 .balign 16
 .global g_mod_ext2_srv_start
 .global g_mod_ext2_srv_end
