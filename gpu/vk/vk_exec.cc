@@ -957,16 +957,58 @@ struct Exec {
     }
 
     // --- dispatch ---
-    void run(const VkCommandBuffer_T& cb);
+    // Position in a command buffer; a kExecute record stays current while its secondaries run.
+    struct Frame {
+        const VkCommandBuffer_T* cb;
+        size_t pos;
+        uint32_t exec_next; // secondaries of the current kExecute started so far
+    };
+    Vec<Frame> frames;
+
+    void start(const VkCommandBuffer_T& cb) { frames.push({&cb, 0, 0}); }
+    bool resume(); // true: finished, false: waiting for an event
+    void op(const Hdr& h, const void* a);
 };
 
-void Exec::run(const VkCommandBuffer_T& cb) {
-    const uint8_t* p = cb.cmds.data();
-    const uint8_t* end = p + cb.cmds.size();
-    while (p < end) {
-        const Hdr& h = *reinterpret_cast<const Hdr*>(p);
-        const void* a = p + sizeof(Hdr);
-        p += h.size;
+bool events_set(const CWaitEvents& c) {
+    const auto* e = static_cast<const uint8_t*>(trailing(&c, sizeof(c)));
+    for (uint32_t i = 0; i < c.n; ++i) {
+        Event* ev;
+        __builtin_memcpy(&ev, e + i * sizeof(Event*), sizeof(ev));
+        if (!ev->set) return false;
+    }
+    return true;
+}
+
+bool Exec::resume() {
+    while (!frames.empty()) {
+        Frame& f = frames.back();
+        if (f.pos >= f.cb->cmds.size()) {
+            frames.pop();
+            continue;
+        }
+        const Hdr& h = *reinterpret_cast<const Hdr*>(f.cb->cmds.data() + f.pos);
+        const void* a = f.cb->cmds.data() + f.pos + sizeof(Hdr);
+        if (h.op == Op::kExecute) {
+            const CExecute& c = *static_cast<const CExecute*>(a);
+            if (f.exec_next < c.n) {
+                const VkCommandBuffer_T* sec = static_cast<const VkCommandBuffer*>(trailing(a, sizeof(c)))[f.exec_next++];
+                if (!frames.push({sec, 0, 0})) return true; // out of memory: the remaining commands are dropped
+                continue;
+            }
+            f.exec_next = 0;
+        } else if (h.op == Op::kWaitEvents && !events_set(*static_cast<const CWaitEvents*>(a))) {
+            return false;
+        } else {
+            op(h, a);
+        }
+        frames.back().pos += h.size;
+    }
+    return true;
+}
+
+void Exec::op(const Hdr& h, const void* a) {
+    {
         switch (h.op) {
         case Op::kBindPipeline:
             if (static_cast<const CBindPipeline*>(a)->p != pipe) pipe = static_cast<const CBindPipeline*>(a)->p, pipe_dirty = true;
@@ -1114,12 +1156,8 @@ void Exec::run(const VkCommandBuffer_T& cb) {
             if (rp) end_subpass();
             rp = nullptr, fb = nullptr;
             break;
-        case Op::kExecute: {
-            const CExecute& c = *static_cast<const CExecute*>(a);
-            const auto* bufs = static_cast<const VkCommandBuffer*>(trailing(a, sizeof(c)));
-            for (uint32_t i = 0; i < c.n; ++i) run(*bufs[i]);
-            break;
-        }
+        case Op::kExecute:
+        case Op::kWaitEvents: break; // handled by resume()
         }
     }
 }
@@ -1128,25 +1166,104 @@ void Exec::run(const VkCommandBuffer_T& cb) {
 
 namespace vki {
 
-VkResult execute(VkDevice_T& d, const VkSubmitInfo& sub) {
-    for (uint32_t i = 0; i < sub.waitSemaphoreCount; ++i) VKO(Semaphore, sub.pWaitSemaphores[i])->signaled = false;
-    for (uint32_t i = 0; i < sub.commandBufferCount; ++i) {
-        Exec e(d);
-        e.run(*sub.pCommandBuffers[i]);
+struct QueueRun {
+    Exec e;
+    explicit QueueRun(VkDevice_T& d) : e(d) {}
+};
+
+bool queue_pump(VkQueue_T& q) {
+    VkDevice_T& d = *q.dev;
+    while (q.head < q.pending.size()) {
+        Submission& s = *q.pending[q.head];
+        if (!q.run && !s.next)
+            for (Semaphore* w : s.wait) w->signaled = false;
+        for (;;) {
+            if (!q.run) {
+                if (s.next == s.cbs.size()) break;
+                if (void* m = host_alloc(d.a(), sizeof(QueueRun), VK_SYSTEM_ALLOCATION_SCOPE_COMMAND)) q.run = new (m) QueueRun(d);
+                if (!q.run) {
+                    ++d.cs.errors; // the command buffer cannot run
+                    ++s.next;
+                    continue;
+                }
+                q.run->e.start(*s.cbs[s.next++]);
+            }
+            if (!q.run->e.resume()) {
+                // results so far reach host memory and queries, later host writes are uploaded on resume
+                submit_done(d);
+                return false;
+            }
+            destroy(d.a(), q.run);
+            q.run = nullptr;
+        }
+        if (!s.present.empty()) (void)present_items(d, s.present.data(), s.present.size());
+        if (!s.cbs.empty()) submit_done(d);
+        for (Semaphore* g : s.signal) g->signaled = true;
+        if (s.fence) s.fence->signaled = true;
+        destroy(d.a(), &s);
+        q.pending[q.head++] = nullptr;
     }
-    for (uint32_t i = 0; i < sub.signalSemaphoreCount; ++i) VKO(Semaphore, sub.pSignalSemaphores[i])->signaled = true;
-    return VK_SUCCESS;
+    q.pending.clear(), q.head = 0;
+    return true;
+}
+
+void queue_drop(VkQueue_T& q) {
+    const VkAllocationCallbacks* a = q.dev->a();
+    if (q.run) destroy(a, q.run), q.run = nullptr;
+    for (size_t i = q.head; i < q.pending.size(); ++i) destroy(a, q.pending[i]);
+    q.pending.reset(), q.head = 0;
 }
 
 } // namespace vki
 
+namespace {
+
+// Copies a batch; false when memory runs out.
+bool queue_add(VkQueue_T& q, Submission* s) {
+    if (!s) return false;
+    if (s->cbs.failed() || s->wait.failed() || s->signal.failed() || s->present.failed() || !q.pending.push(s)) {
+        destroy(q.dev->a(), s);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// The batches are queued and run at once until a command buffer waits for an event the host sets later.
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t n, const VkSubmitInfo* subs, VkFence fence) {
     VkDevice_T& d = *queue->dev;
     const uint32_t errors = d.cs.errors;
-    for (uint32_t i = 0; i < n; ++i) execute(d, subs[i]);
-    submit_done(d);
-    if (fence) VKO(Fence, fence)->signaled = true;
+    for (uint32_t i = 0; i < n || (!n && fence); ++i) {
+        Submission* s = make<Submission>(d.a());
+        if (s && n) {
+            const VkSubmitInfo& si = subs[i];
+            for (uint32_t k = 0; k < si.commandBufferCount; ++k) s->cbs.push(si.pCommandBuffers[k]);
+            for (uint32_t k = 0; k < si.waitSemaphoreCount; ++k) s->wait.push(VKO(Semaphore, si.pWaitSemaphores[k]));
+            for (uint32_t k = 0; k < si.signalSemaphoreCount; ++k) s->signal.push(VKO(Semaphore, si.pSignalSemaphores[k]));
+        }
+        if (s && (i + 1 >= n)) s->fence = VKO(Fence, fence);
+        if (!queue_add(*queue, s)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (!n) break;
+    }
+    queue_pump(*queue);
     return d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pi) {
+    Submission* s = make<Submission>(queue->dev->a());
+    if (s) {
+        for (uint32_t i = 0; i < pi->waitSemaphoreCount; ++i) s->wait.push(VKO(Semaphore, pi->pWaitSemaphores[i]));
+        for (uint32_t i = 0; i < pi->swapchainCount; ++i) s->present.push({VKO(Swapchain, pi->pSwapchains[i]), pi->pImageIndices[i]});
+    }
+    if (!queue_add(*queue, s)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkDevice_T& d = *queue->dev;
+    const uint32_t errors = d.cs.errors;
+    const bool ran = queue_pump(*queue);
+    const VkResult r = d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    if (pi->pResults)
+        for (uint32_t i = 0; i < pi->swapchainCount; ++i) pi->pResults[i] = ran ? r : VK_SUCCESS;
+    return r;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue, uint32_t n, const VkBindSparseInfo* info, VkFence fence) {

@@ -386,6 +386,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     if (!device) return;
+    queue_drop(device->queue);
     cs_flush(*device);
     gem_close(*device, device->scratch);
     destroy(pick(device, pAllocator), device);
@@ -393,11 +394,39 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCa
 
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue(VkDevice device, uint32_t, uint32_t, VkQueue* pQueue) { *pQueue = &device->queue; }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
-    return cs_flush(*queue->dev) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+namespace vki {
+
+// Host tests link no transport: a pause loop stands in for the sleep.
+__attribute__((weak)) void host_sleep_ms(uint32_t ms) {
+    for (uint32_t i = 0; i < ms * 1000u; ++i) __asm__ volatile("" ::: "memory");
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) { return cs_flush(*device) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST; }
+VkResult queue_wait(VkDevice_T& d, bool (*done)(VkDevice_T&, const void*), const void* ctx, uint64_t timeout_ns) {
+    for (uint64_t waited = 0;; waited += 1000000u) {
+        queue_pump(d.queue);
+        if (done(d, ctx)) return VK_SUCCESS;
+        if (waited >= timeout_ns) return VK_TIMEOUT;
+        host_sleep_ms(1);
+    }
+}
+
+} // namespace vki
+
+namespace {
+
+bool queue_idle(VkDevice_T& d, const void*) { return d.queue.head >= d.queue.pending.size() && !d.queue.run; }
+
+} // namespace
+
+// Waits for queued work; a queue stopped at an unset event resumes once another thread sets it.
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
+    VkDevice_T& d = *queue->dev;
+    const uint32_t errors = d.cs.errors;
+    queue_wait(d, queue_idle, nullptr, ~uint64_t{0});
+    return cs_flush(d) && d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) { return vkQueueWaitIdle(&device->queue); }
 
 // --- Memory ---
 
@@ -475,15 +504,34 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice, uint32_t n, const VkFence
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice, VkFence fence) {
+VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) {
+    queue_pump(device->queue);
     return VKO(Fence, fence)->signaled ? VK_SUCCESS : VK_NOT_READY;
 }
 
-// Submissions complete before vkQueueSubmit returns: an unsignaled fence cannot become signaled while waiting.
-VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t n, const VkFence* f, VkBool32 waitAll, uint64_t) {
+namespace {
+
+struct FenceWait {
+    uint32_t n;
+    const VkFence* f;
+    bool all;
+};
+
+bool fences_done(const FenceWait& w) {
     uint32_t done = 0;
-    for (uint32_t i = 0; i < n; ++i) done += VKO(Fence, f[i])->signaled ? 1u : 0u;
-    return (waitAll ? done == n : done > 0) ? VK_SUCCESS : VK_TIMEOUT;
+    for (uint32_t i = 0; i < w.n; ++i) done += VKO(Fence, w.f[i])->signaled ? 1u : 0u;
+    return w.all ? done == w.n : done > 0;
+}
+
+// Fences not yet submitted cannot signal on an idle queue
+bool fences_or_idle(VkDevice_T& d, const void* ctx) { return fences_done(*static_cast<const FenceWait*>(ctx)) || queue_idle(d, nullptr); }
+
+} // namespace
+
+VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device, uint32_t n, const VkFence* f, VkBool32 waitAll, uint64_t timeout) {
+    const FenceWait w{n, f, waitAll != VK_FALSE};
+    const VkResult r = queue_wait(*device, fences_or_idle, &w, timeout);
+    return r == VK_SUCCESS && fences_done(w) ? VK_SUCCESS : VK_TIMEOUT;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo*,
@@ -510,13 +558,17 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyEvent(VkDevice device, VkEvent e, const VkAl
     destroy(pick(device, pAllocator), VKO(Event, e));
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkGetEventStatus(VkDevice, VkEvent e) {
+VKAPI_ATTR VkResult VKAPI_CALL vkGetEventStatus(VkDevice device, VkEvent e) {
+    queue_pump(device->queue);
     return VKO(Event, e)->set ? VK_EVENT_SET : VK_EVENT_RESET;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice, VkEvent e) {
+// A queue waiting for the event continues here.
+VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice device, VkEvent e) {
     VKO(Event, e)->set = true;
-    return VK_SUCCESS;
+    const uint32_t errors = device->cs.errors;
+    queue_pump(device->queue);
+    return device->cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice, VkEvent e) {
@@ -547,9 +599,10 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice device, VkQueryPool pool,
     destroy(pick(device, pAllocator), q);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice, VkQueryPool pool, uint32_t first, uint32_t count,
+VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count,
                                                      size_t dataSize, void* pData, VkDeviceSize stride,
                                                      VkQueryResultFlags flags) {
+    queue_pump(device->queue);
     QueryPool* q = VKO(QueryPool, pool);
     VkResult res = VK_SUCCESS;
     auto* out = static_cast<uint8_t*>(pData);

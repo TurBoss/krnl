@@ -1626,6 +1626,76 @@ void test_sync() {
     vkDestroyFence(C.dev, f, nullptr);
 }
 
+// The queue stops at vkCmdWaitEvents until the host sets the event, also inside a secondary command buffer
+void test_host_events() {
+    g_test = "host-event-waits";
+    Buf b = make_buffer(64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    memset(b.map, 0, 64);
+    uint32_t* w = reinterpret_cast<uint32_t*>(b.map);
+    VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    VkEvent ev[2] = {};
+    for (VkEvent& e : ev) vkCreateEvent(C.dev, &eci, nullptr, &e);
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = C.pool, ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, ai.commandBufferCount = 1;
+    VkCommandBuffer sec = VK_NULL_HANDLE, second = VK_NULL_HANDLE;
+    check_vk(vkAllocateCommandBuffers(C.dev, &ai, &sec), "allocate secondary");
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    check_vk(vkAllocateCommandBuffers(C.dev, &ai, &second), "allocate primary");
+    VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.pInheritanceInfo = &inh;
+    const VkPipelineStageFlags host = VK_PIPELINE_STAGE_HOST_BIT, xfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    // secondary: word 2, wait for event 1, copy the host's word 5 to word 6, word 3
+    vkBeginCommandBuffer(sec, &bi);
+    vkCmdFillBuffer(sec, b.buf, 8, 4, 3);
+    vkCmdWaitEvents(sec, 1, &ev[1], host, xfer, 1, &mb, 0, nullptr, 0, nullptr);
+    const VkBufferCopy cp{20, 24, 4};
+    vkCmdCopyBuffer(sec, b.buf, b.buf, 1, &cp);
+    vkCmdFillBuffer(sec, b.buf, 12, 4, 4);
+    vkEndCommandBuffer(sec);
+    // primary: word 0, wait for event 0, word 1, the secondary
+    begin();
+    vkCmdFillBuffer(C.cmd, b.buf, 0, 4, 1);
+    vkCmdWaitEvents(C.cmd, 1, &ev[0], host, xfer, 1, &mb, 0, nullptr, 0, nullptr);
+    vkCmdFillBuffer(C.cmd, b.buf, 4, 4, 2);
+    vkCmdExecuteCommands(C.cmd, 1, &sec);
+    vkEndCommandBuffer(C.cmd);
+    // a later batch: word 4
+    bi.pInheritanceInfo = nullptr;
+    vkBeginCommandBuffer(second, &bi);
+    vkCmdFillBuffer(second, b.buf, 16, 4, 5);
+    vkEndCommandBuffer(second);
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f2 = VK_NULL_HANDLE;
+    vkCreateFence(C.dev, &fci, nullptr, &f2);
+    vkResetFences(C.dev, 1, &C.fence);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1, si.pCommandBuffers = &C.cmd;
+    check_vk(vkQueueSubmit(C.queue, 1, &si, C.fence), "submit waiting on a host event");
+    si.pCommandBuffers = &second;
+    check_vk(vkQueueSubmit(C.queue, 1, &si, f2), "submit behind the waiting batch");
+    check(vkGetFenceStatus(C.dev, C.fence) == VK_NOT_READY, "fence unsignaled while the queue waits");
+    check(vkWaitForFences(C.dev, 1, &C.fence, VK_TRUE, 1000000) == VK_TIMEOUT, "fence wait times out");
+    check(vkWaitForFences(C.dev, 1, &f2, VK_TRUE, 0) == VK_TIMEOUT, "later batch waits in queue order");
+    check(w[0] == 1 && w[1] == 0 && w[4] == 0, "commands before the wait ran, none after it");
+    vkSetEvent(C.dev, ev[0]);
+    check(w[1] == 2 && w[2] == 3 && w[3] == 0, "host set event resumes up to the wait in the secondary");
+    check(vkGetFenceStatus(C.dev, C.fence) == VK_NOT_READY, "fence unsignaled during the secondary's wait");
+    w[5] = 0xc0ffee;
+    vkSetEvent(C.dev, ev[1]);
+    check_vk(vkWaitForFences(C.dev, 1, &C.fence, VK_TRUE, UINT64_MAX), "fence after both events");
+    check(w[3] == 4 && w[6] == 0xc0ffee, "secondary finished with the host write visible");
+    check_vk(vkWaitForFences(C.dev, 1, &f2, VK_TRUE, UINT64_MAX), "later batch fence");
+    check(w[4] == 5, "later batch ran");
+    vkDestroyFence(C.dev, f2, nullptr);
+    vkFreeCommandBuffers(C.dev, C.pool, 1, &second);
+    vkFreeCommandBuffers(C.dev, C.pool, 1, &sec);
+    for (VkEvent e : ev) vkDestroyEvent(C.dev, e, nullptr);
+    free_buffer(b);
+}
+
 size_t cache_size(VkPipelineCache c) {
     size_t n = 0;
     vkGetPipelineCacheData(C.dev, c, &n, nullptr);
@@ -2030,6 +2100,7 @@ extern "C" int main() { // krnl libc entry
         test_depth_bias();
         test_line_width();
         test_sync();
+        test_host_events();
         test_queries_cache();
         test_views_pools();
         shutdown();

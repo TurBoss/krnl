@@ -246,6 +246,21 @@ struct Surface {
     VkExtent2D extent{};
 };
 
+// A batch of vkQueueSubmit or vkQueuePresentKHR, run in queue order by the queue executor.
+struct Swapchain;
+struct PresentItem {
+    Swapchain* sc;
+    uint32_t index;
+};
+struct Submission {
+    Vec<VkCommandBuffer> cbs;
+    size_t next = 0; // command buffers started so far
+    Vec<Semaphore*> wait, signal;
+    Vec<PresentItem> present;
+    Fence* fence = nullptr;
+};
+struct QueueRun;
+
 struct Swapchain {
     VkExtent2D extent{};
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
@@ -308,6 +323,9 @@ struct VkPhysicalDevice_T {
 struct VkQueue_T {
     uintptr_t loader_magic = 0;
     struct VkDevice_T* dev = nullptr;
+    vki::Vec<vki::Submission*> pending; // submitted batches in order, [head] executing
+    size_t head = 0;
+    vki::QueueRun* run = nullptr;        // the primary command buffer in progress, null between buffers
 };
 
 struct VkDevice_T {
@@ -353,6 +371,13 @@ bool mem_gem(VkDevice_T& d, Memory& m);    // ensures the GEM buffer exists and 
 void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes);
 uint32_t upload_shader(VkDevice_T& d, const gpu::shader::Module& mod);
 uint32_t upload_wire(VkDevice_T& d, const uint8_t* wire, size_t bytes);
+// Queue executor (vk_exec.cc): runs pending batches until done or a command buffer waits for an unset event.
+bool queue_pump(VkQueue_T& q);
+void queue_drop(VkQueue_T& q);
+// Waits until done(ctx) holds, running the queue; timeout in nanoseconds (UINT64_MAX: none).
+VkResult queue_wait(VkDevice_T& d, bool (*done)(VkDevice_T&, const void*), const void* ctx, uint64_t timeout_ns);
+VkResult present_items(VkDevice_T& d, const PresentItem* items, size_t n); // vk_wsi.cc
+void host_sleep_ms(uint32_t ms);                                           // vk_drm.cc
 struct CacheKey {
     uint64_t k[2];
 };

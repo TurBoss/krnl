@@ -313,9 +313,19 @@ VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent(VkCommandBuffer cb, VkEvent ev, VkPip
     if (CEvent* c = rec<CEvent>(cb, Op::kEvent)) c->ev = VKO(Event, ev), c->set = false;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents(VkCommandBuffer, uint32_t, const VkEvent*, VkPipelineStageFlags, VkPipelineStageFlags,
-                                           uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t,
-                                           const VkImageMemoryBarrier*) {}
+// Commands execute in order, so the barriers need nothing; the queue stops here until every event is set.
+VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents(VkCommandBuffer cb, uint32_t n, const VkEvent* evs, VkPipelineStageFlags,
+                                           VkPipelineStageFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
+                                           const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {
+    uint8_t* t = nullptr;
+    if (CWaitEvents* c = rec<CWaitEvents>(cb, Op::kWaitEvents, sizeof(Event*) * n, &t)) {
+        c->n = n;
+        for (uint32_t i = 0; i < n; ++i) {
+            Event* e = VKO(Event, evs[i]);
+            __builtin_memcpy(t + i * sizeof(Event*), &e, sizeof(e));
+        }
+    }
+}
 
 VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
                                                 uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
