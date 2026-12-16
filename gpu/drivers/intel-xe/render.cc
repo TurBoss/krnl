@@ -162,6 +162,7 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     s->size = s->prog.code.size() * 4;
     s->ksp = r.kheap.alloc(s->size, 64);
     if (!s->ksp) {
+        d.log("render: no kernel memory for shader bytes ", s->size);
         gpu::destroy(s);
         return nullptr;
     }
