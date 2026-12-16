@@ -130,8 +130,6 @@ struct NicE100 {
     inline uint32_t cmd_cb_pa() const         { return static_cast<uint32_t>(dma_pa + kOffCmdCb); }
 };
 
-NicE100 g_e100{};
-
 bool e100_wait_scb_cmd(const NicE100* d) {
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
         if (d->r8(kRegScbCmdLo) == 0u) return true;
@@ -351,8 +349,9 @@ void e100_ack_irq(NicDev* self) {
 NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (abi::pci_bar_va(pinfo, 0) == 0) return nullptr; // BAR0 = CSR memory space
 
-    NicE100& d = g_e100;
-    d = NicE100{};
+    NicProbe<NicE100> probe(ring);
+    if (!probe.dev) return nullptr;
+    NicE100& d = *probe.dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
 
     // 1. Issue Software Reset via PORT, wait ~20 us, and mask all interrupts.
@@ -385,12 +384,9 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // 3. Allocate 64 KiB contiguous <4 GiB DMA memory for RFDs, TxCBs, and CmdCB.
-    const uintptr_t dma_va = nic_dma_va_base();
     uint64_t dma_pa = 0;
-    if (!nic_alloc_dma(ring, dma_va, kDmaSize, &dma_pa) ||
-        dma_pa + kDmaSize > 0x100000000ULL) {
-        return nullptr;
-    }
+    const uintptr_t dma_va = nic_dma_alloc(&d.base, ring, kDmaSize, &dma_pa, kDma32);
+    if (!dma_va) return nullptr;
     d.dma_pa = dma_pa;
 
     auto* raw = reinterpret_cast<uint8_t*>(dma_va);
@@ -463,11 +459,7 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint8_t stale = d.r8(kRegScbStatusHi);
     if (stale != 0u) d.w8(kRegScbStatusHi, stale);
 
-    if (pinfo.irq > 0u && pinfo.irq < 128u) {
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102)) == 0) {
-            d.base.irq_id = pinfo.irq;
-        }
-    }
+    nic_claim_irq(&d.base, ring, pinfo.irq);
     d.irq_masked = false;
     e100_wait_scb_cmd(&d);
     d.w16(kRegScbCmd, 0x0000u);
@@ -479,7 +471,7 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop          = e100_rx_pop;
     d.base.rx_repost       = e100_rx_repost;
     d.base.ack_irq         = e100_ack_irq;
-    return &d.base;
+    return probe.done();
 }
 
 } // namespace net

@@ -276,6 +276,9 @@ int32_t usb_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
 int32_t usb_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
                     uint16_t max_pkt, uint8_t* toggle, void* buf, uint16_t len);
 
+// /dev/pci driver name of a controller while a service searches it for devices.
+constexpr char kProbing[] = "usb-probe";
+
 // Claims the controller for process `pid` (0 = already owned) and starts it. Other USB services wait while it is
 // being probed and skip it once keep_controller() has named the service that uses it.
 UsbHcd* open_controller(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid);

@@ -7,12 +7,43 @@
 #include "abi/endian.h"
 #include "abi/pci.h"
 #include "common/ring_client.h"
+#include "common/vec.h"
+#include "usr/usr.h"
 
 namespace net {
 
+struct NicDev;
+struct NicDma;
+
+// 802.11 station control, for NICs whose driver exchanges Ethernet frames with the stack.
+struct WifiBss {
+    uint8_t  bssid[6];
+    uint8_t  ssid_len;
+    uint8_t  ssid[32];
+    uint16_t freq_mhz;
+    int16_t  signal_dbm;
+    bool     secure; // joining takes a passphrase
+};
+
+// Requests start the work and return; scan results and the link state tell how it went.
+struct WifiOps {
+    int32_t (*scan)(NicDev* self, abi::IoRing& ring);
+    bool (*bss)(NicDev* self, uint32_t index, WifiBss* out); // networks found so far
+    int32_t (*join)(NicDev* self, abi::IoRing& ring, const uint8_t* ssid, size_t ssid_len,
+                    const char* passphrase, size_t passphrase_len); // length 0 = open network
+    int32_t (*leave)(NicDev* self, abi::IoRing& ring);
+};
+
+enum class NicBus : uint8_t { kPlatform, kPci, kIsolated };
+
 struct NicDev {
     const char* name = nullptr;
+    NicBus bus = NicBus::kPlatform;
+    uint32_t unit = 0; // PCI address (pci_encode_bdf) or number of the isolated /dev/etherN
     uint8_t mac[6]{};
+    uint16_t mtu = 1500;
+    NicDma* dma = nullptr;         // memory released with the device
+    const WifiOps* wifi = nullptr; // null for wired NICs
     uint32_t irq_id = 0;
     uint32_t irq_wakeups = 0;
     uint32_t irq_timeouts = 0;
@@ -30,24 +61,36 @@ struct NicDev {
     void (*ack_irq)(NicDev* self) = nullptr;
     // Optional: services TX completions while the stack waits (e.g. re-rings a lost doorbell).
     void (*tx_poll)(NicDev* self) = nullptr;
+    // Optional: carrier, or association of a wireless NIC; a NIC that cannot tell counts as connected.
+    bool (*link_up)(NicDev* self) = nullptr;
+    // Optional: stops the hardware and gives up what the driver holds besides its DMA memory.
+    void (*stop)(NicDev* self, abi::IoRing& ring) = nullptr;
 };
 
-inline uintptr_t nic_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000110000ULL;
-#else
-    return 0x10110000U;
-#endif
-}
+constexpr uint64_t kDma32 = 1ULL << 32;
 
-inline bool nic_alloc_dma(abi::IoRing& ring, uintptr_t va, uint32_t len, uint64_t* pa_out) {
-    uint64_t pa = 0;
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, len, 0, 101);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0) return false;
-    *pa_out = pa;
-    return true;
-}
+// Zeroed contiguous memory of `nic` ending at or below `limit` (0 = anywhere); returns its VA or 0.
+uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = 0);
+void nic_free(NicDev* nic);
+bool nic_claim_irq(NicDev* nic, abi::IoRing& ring, uint32_t irq);
+
+// State of a device being probed, freed unless the probe succeeds. `T` starts with its NicDev `base`.
+template <class T> struct NicProbe {
+    T* dev;
+    explicit NicProbe(abi::IoRing& ring) {
+        usr::init_heap(&ring);
+        dev = static_cast<T*>(usr::malloc(sizeof(T)));
+        if (dev) *dev = T{};
+    }
+    ~NicProbe() { if (dev) nic_free(&dev->base); }
+    NicProbe(const NicProbe&) = delete;
+    NicProbe& operator=(const NicProbe&) = delete;
+    NicDev* done() {
+        NicDev* n = &dev->base;
+        dev = nullptr;
+        return n;
+    }
+};
 
 inline void nic_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -118,7 +161,7 @@ inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
 }
 
 // Per-driver probe entry points (implemented in net/drivers/<name>/driver.cc).
-NicDev* probe_ether_ipc(abi::IoRing& ring);
+NicDev* probe_ether_ipc(abi::IoRing& ring, uint32_t unit); // /dev/ether<unit>
 NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq);
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -132,7 +175,11 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 // `pinfo` is a USB host controller, claimed for process `pid` (0 = already owned).
 NicDev* probe_usb_ecm_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid);
 
-// Bus-agnostic NIC discovery (BootInfo MMIO + /dev/pci driver table).
-NicDev* probe_nic(abi::IoRing& ring, uint32_t pid = 0);
+// Appends every NIC that no process serves yet, bound to process `pid`. USB host controllers are searched with
+// `usb`, or if there is no other NIC, or first if the kernel command line has "net=usb".
+void probe_nics(abi::IoRing& ring, uint32_t pid, bool usb, usr::Vec<NicDev*>& nics);
+
+// Stops the NIC, returns its PCI function to /dev/pci and frees it.
+void release_nic(abi::IoRing& ring, NicDev* nic);
 
 } // namespace net

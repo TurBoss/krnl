@@ -91,8 +91,6 @@ struct NicRhine {
     inline void w32(uintptr_t off, uint32_t v) const { *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v); nic_mb(); }
 };
 
-NicRhine g_rhine{};
-
 void rhine_kick_tx(NicRhine* d) {
     if (d->device_id == abi::kPciDevViaRhine1) {
         d->w8(kRegCr0, kCr0Start | kCr0RxOn | kCr0TxOn | kCr0Tdmd);
@@ -184,8 +182,9 @@ void rhine_ack_irq(NicDev* self) {
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (abi::pci_bar_va(pinfo, 1) == 0) return nullptr; // BAR0 = I/O, BAR1 = memory-mapped registers
 
-    NicRhine& d = g_rhine;
-    d = NicRhine{};
+    NicProbe<NicRhine> probe(ring);
+    if (!probe.dev) return nullptr;
+    NicRhine& d = *probe.dev;
     d.mmio = abi::pci_bar_va(pinfo, 1);
     d.device_id = pinfo.device;
 
@@ -227,21 +226,11 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     //    dma_va + 0x0000..0x2FFF: 8 x 1536B RX buffers
     //    dma_va + 0x3800..0x387F: 8 x 16B RX descriptors
     //    dma_va + 0x3900..0x393F: 4 x 16B TX descriptors
-    //    dma_va + 0x4000..0x57FF: 4 x 1536B per-descriptor 4-byte-aligned TX buffers
-    const uintptr_t dma_va = nic_dma_va_base();
-    const uintptr_t tx_dma_va = dma_va + 0x4000u;
-    uint64_t dma_pa = 0;
-    uint64_t tx_dma_pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va, 16384u, 0, 101);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || dma_pa == 0 || dma_pa + 16384u > 0x100000000ULL) {
-        return nullptr;
-    }
-    abi::Sqe tx_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, tx_dma_va, 8192u, 0, 103);
-    tx_sqe.aux[0] = reinterpret_cast<uintptr_t>(&tx_dma_pa);
-    if (usr::ring_call(ring, tx_sqe) != 0 || tx_dma_pa == 0 || tx_dma_pa + 8192u > 0x100000000ULL) {
-        return nullptr;
-    }
+    //    tx_dma_va + 0x0000..0x17FF: 4 x 1536B per-descriptor 4-byte-aligned TX buffers
+    uint64_t dma_pa = 0, tx_dma_pa = 0;
+    const uintptr_t dma_va = nic_dma_alloc(&d.base, ring, 16384u, &dma_pa, kDma32);
+    const uintptr_t tx_dma_va = nic_dma_alloc(&d.base, ring, 8192u, &tx_dma_pa, kDma32);
+    if (!dma_va || !tx_dma_va) return nullptr;
     d.dma_pa = dma_pa;
     d.tx_dma_pa = tx_dma_pa;
 
@@ -299,12 +288,8 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop         = rhine_rx_pop;
     d.base.rx_repost      = rhine_rx_repost;
     d.base.ack_irq        = rhine_ack_irq;
-    if (pinfo.irq > 0 && pinfo.irq < 128u) {
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102)) == 0) {
-            d.base.irq_id = pinfo.irq;
-        }
-    }
-    return &d.base;
+    nic_claim_irq(&d.base, ring, pinfo.irq);
+    return probe.done();
 }
 
 } // namespace net

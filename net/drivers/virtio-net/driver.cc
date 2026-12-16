@@ -29,12 +29,12 @@ constexpr uintptr_t kVirtioConfig        = 0x100;
 
 constexpr uint16_t kVringDescFWrite = 2;
 constexpr uint32_t kBufStride       = 1536u;
-constexpr uint16_t kMaxRxSlots      = 16u;
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+constexpr uint16_t kMaxRxSlots      = 64u;
+#else
+constexpr uint16_t kMaxRxSlots      = 32u;
+#endif
 constexpr uint16_t kMaxTxSlots      = 8u;
-// Legacy PCI can require two 32 KiB vrings plus the 36 KiB packet pool.
-// The 128 KiB DMA window ends at offset 0x130000, below the first
-// client mapping (SHM IDs start at one, at offset 0x140000 or higher).
-constexpr uintptr_t kDmaWindowBytes = 0x20000u;
 
 struct VirtqDesc {
     uint64_t addr;
@@ -123,8 +123,6 @@ struct VirtioNetDev {
         notify_queue(0);
     }
 };
-
-VirtioNetDev g_vnet{};
 
 void vnet_ack_irq(NicDev* self) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
@@ -315,32 +313,15 @@ void vnet_rx_repost(NicDev* self, uint32_t token) {
     ++d->base.rx_reposted;
 }
 
-bool alloc_pkt_pool(VirtioNetDev& d, abi::IoRing& ring, uintptr_t cur_va) {
-    const uintptr_t dma_end = nic_dma_va_base() + kDmaWindowBytes;
-    if (cur_va >= dma_end) return false;
-    const uint32_t avail_bytes = static_cast<uint32_t>(dma_end - cur_va);
-
+bool alloc_pkt_pool(VirtioNetDev& d, abi::IoRing& ring) {
     uint16_t rx_slots = (d.rxq.qsz < kMaxRxSlots) ? d.rxq.qsz : kMaxRxSlots;
     uint16_t tx_slots = (d.txq.qsz < kMaxTxSlots) ? d.txq.qsz : kMaxTxSlots;
-    auto calc_bytes = [](uint16_t rx, uint16_t tx) -> uint32_t {
-        return ((static_cast<uint32_t>(rx) + static_cast<uint32_t>(tx)) * kBufStride + 4095u) & ~4095u;
-    };
-
-    uint32_t pkt_bytes = calc_bytes(rx_slots, tx_slots);
-    while (pkt_bytes > avail_bytes) {
-        if (rx_slots > 4u) {
-            --rx_slots;
-        } else if (tx_slots > 1u) {
-            --tx_slots;
-        } else {
-            return false;
-        }
-        pkt_bytes = calc_bytes(rx_slots, tx_slots);
+    while (!(d.pkt_va = nic_dma_alloc(&d.base, ring, (static_cast<uint32_t>(rx_slots) + tx_slots) * kBufStride, &d.pkt_pa))) {
+        if (rx_slots <= 4u) return false;
+        rx_slots /= 2u;
     }
-
-    d.pkt_va = cur_va;
-    if (!nic_alloc_dma(ring, d.pkt_va, pkt_bytes, &d.pkt_pa)) return false;
     d.rx_slots = rx_slots;
+    d.base.rx_ring_size = rx_slots;
     d.tx_slots = tx_slots;
     d.tx_buf_base_off = static_cast<uint32_t>(rx_slots) * kBufStride;
     d.tx_free_mask = static_cast<uint16_t>((1u << tx_slots) - 1u);
@@ -357,10 +338,7 @@ void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.rx_pop = vnet_rx_pop;
     d.base.rx_repost = vnet_rx_repost;
     d.base.ack_irq = vnet_ack_irq;
-    if (irq != 0 &&
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 107)) == 0) {
-        d.base.irq_id = irq;
-    }
+    nic_claim_irq(&d.base, ring, irq);
 }
 
 bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
@@ -388,18 +366,16 @@ bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
 
     for (size_t i = 0; i < 6; ++i) d.base.mac[i] = mmio_r8(d.mmio + kVirtioConfig + i);
 
-    uintptr_t cur_va = nic_dma_va_base();
     for (uint16_t q = 0; q < 2; ++q) {
         NetQueue& nq = (q == 0) ? d.rxq : d.txq;
         mmio_w32(d.mmio + kVirtioQueueSel, q);
         const uint32_t qmax = mmio_r32(d.mmio + kVirtioQueueNumMax);
         if (qmax < 4u) return false;
         nq.qsz = (qmax >= 16u) ? 16u : ((qmax >= 8u) ? 8u : 4u);
-        nq.va = cur_va;
         nq.avail_off = 0x100u;
         nq.used_off = 0x200u;
-        if (!nic_alloc_dma(ring, cur_va, 4096, &nq.pa)) return false;
-        cur_va += 4096;
+        nq.va = nic_dma_alloc(&d.base, ring, 4096u, &nq.pa);
+        if (!nq.va) return false;
 
         mmio_w32(d.mmio + kVirtioQueueNum, nq.qsz);
 
@@ -415,7 +391,7 @@ bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
         mmio_w32(d.mmio + kVirtioQueueReady, 1);
     }
 
-    if (!alloc_pkt_pool(d, ring, cur_va)) return false;
+    if (!alloc_pkt_pool(d, ring)) return false;
 
     mmio_w32(d.mmio + kVirtioStatus, 1u | 2u | 8u | 4u); // DRIVER_OK
     d.post_rx_buffers();
@@ -437,7 +413,6 @@ bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, uint16_t port) {
 
     for (size_t i = 0; i < 6; ++i) d.base.mac[i] = io_r8(static_cast<uint16_t>(d.io_port + 0x14 + i));
 
-    uintptr_t cur_va = nic_dma_va_base();
     for (uint16_t q = 0; q < 2; ++q) {
         NetQueue& nq = (q == 0) ? d.rxq : d.txq;
         io_w16(static_cast<uint16_t>(d.io_port + 0x0E), q);
@@ -448,13 +423,12 @@ bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, uint16_t port) {
         nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
         const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + 4095u) & ~4095u;
 
-        nq.va = cur_va;
-        if (!nic_alloc_dma(ring, cur_va, q_bytes, &nq.pa)) return false;
-        cur_va += q_bytes;
+        nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa, 1ULL << 44);
+        if (!nq.va) return false;
         io_w32(static_cast<uint16_t>(d.io_port + 0x08), static_cast<uint32_t>(nq.pa >> 12));
     }
 
-    if (!alloc_pkt_pool(d, ring, cur_va)) return false;
+    if (!alloc_pkt_pool(d, ring)) return false;
 
     io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u | 4u); // DRIVER_OK
     d.post_rx_buffers();
@@ -479,7 +453,6 @@ bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
 
     for (size_t i = 0; i < 6; ++i) d.base.mac[i] = mmio_r8(d.mmio + 0x14 + i);
 
-    uintptr_t cur_va = nic_dma_va_base();
     for (uint16_t q = 0; q < 2; ++q) {
         NetQueue& nq = (q == 0) ? d.rxq : d.txq;
         pci_mmio_w16(d.mmio + 0x0E, q);
@@ -490,13 +463,12 @@ bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
         nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
         const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + 4095u) & ~4095u;
 
-        nq.va = cur_va;
-        if (!nic_alloc_dma(ring, cur_va, q_bytes, &nq.pa)) return false;
-        cur_va += q_bytes;
+        nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa, 1ULL << 44);
+        if (!nq.va) return false;
         pci_mmio_w32(d.mmio + 0x08, static_cast<uint32_t>(nq.pa >> 12));
     }
 
-    if (!alloc_pkt_pool(d, ring, cur_va)) return false;
+    if (!alloc_pkt_pool(d, ring)) return false;
 
     pci_mmio_w8(d.mmio + 0x12, 1u | 2u | 4u); // DRIVER_OK
     d.post_rx_buffers();
@@ -507,27 +479,26 @@ bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
 
 NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq) {
     if (mmio_va == 0) return nullptr;
-    g_vnet = VirtioNetDev{};
+    NicProbe<VirtioNetDev> probe(ring);
+    if (!probe.dev) return nullptr;
     const bool ok = (mmio_r32(mmio_va + kVirtioMagic) == 0x74726976u)
-                        ? init_mmio_dev(g_vnet, ring, mmio_va)
-                        : init_pci_mmio_dev(g_vnet, ring, mmio_va);
+                        ? init_mmio_dev(*probe.dev, ring, mmio_va)
+                        : init_pci_mmio_dev(*probe.dev, ring, mmio_va);
     if (!ok) return nullptr;
-    bind_ops(g_vnet, ring, irq);
-    return &g_vnet.base;
+    bind_ops(*probe.dev, ring, irq);
+    return probe.done();
 }
 
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    g_vnet = VirtioNetDev{};
-    bool ok = false;
-    const uintptr_t mmio = abi::pci_bar_va(pinfo, pinfo.virtio.valid ? pinfo.virtio.bar_idx : 0u);
-    if (abi::pci_bar_port(pinfo, 0) != 0) {
-        ok = init_pci_io_dev(g_vnet, ring, abi::pci_bar_port(pinfo, 0));
-    } else if (mmio != 0) {
-        ok = init_pci_mmio_dev(g_vnet, ring, mmio);
-    }
-    if (!ok) return nullptr;
-    bind_ops(g_vnet, ring, pinfo.irq);
-    return &g_vnet.base;
+    NicProbe<VirtioNetDev> probe(ring);
+    if (!probe.dev) return nullptr;
+    // Both know the legacy registers in I/O BAR 0 only, reached by port instructions or a memory window.
+    if (!abi::pci_bar_is_io(pinfo, 0)) return nullptr;
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
+    if (!(mmio ? init_pci_mmio_dev(*probe.dev, ring, mmio)
+               : init_pci_io_dev(*probe.dev, ring, abi::pci_bar_port(pinfo, 0)))) return nullptr;
+    bind_ops(*probe.dev, ring, pinfo.irq);
+    return probe.done();
 }
 
 } // namespace net

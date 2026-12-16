@@ -25,9 +25,9 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
 
 ### Boot devices and isolated driver tests
 
-On PCI systems, `net-srv` and `blk-srv` bind the e1000 NIC and AHCI controller they successfully probe. Each binding names the PCI address, service and owner PID. The AHCI backend has one command engine per process, so the block service stops probing AHCI controllers after its first successful attach. Other storage backends can still provide a second disk.
+On PCI systems, `net-srv` binds every NIC and `blk-srv` up to two disk controllers they successfully probe. Each binding names the PCI address, service and owner PID. `detach eth1` in `/net/ctl` and `detach blk1` in `/dev/blk0.ctl` hand a device back; a disk that is open stays.
 
-`devmgr` selects an unbound PCI function for `autospawn`. The isolated driver runs with `kCapServer` and obtains access to that function through its PID binding. When the owner exits, the kernel clears both the PID and the driver name. On a machine with only the boot controller, `pcitest` leaves it running and skips the corresponding standalone probe.
+`devmgr` selects an unbound PCI function for `autospawn`. The isolated driver runs with `kCapServer` and obtains access to that function through its PID binding. When the owner exits, the kernel clears both the PID and the driver name. `pcitest` detaches the second NIC and the second AHCI disk for the isolated drivers. On a machine with only the boot controller, it leaves it running and skips the corresponding standalone probe.
 
 Run `bash scripts/test.sh --intel-pci` from the repository root to exercise e1000, Bochs VBE with VirtIO input, ICH9 AHCI and four-core Q35. Set `OVMF` to the x86_64 firmware image when it is installed outside the default QEMU directory. The isolated NIC has a different MAC address from the boot NIC. The isolated AHCI controller uses a copy of the disk image. This lets each driver program its own hardware queues while the boot services continue to serve clients.
 
@@ -48,7 +48,7 @@ There is no USB service. A service that wants a USB device opens a PCI host cont
 
 Enumeration selects the configuration that holds the wanted class. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM.
 
-`net-srv` uses a USB adapter when it finds no supported PCI NIC. `net=usb` on the kernel command line (x86 and x86_64) tries USB first. Without a command line, the isolated driver `usb-ecm-drv` serves the adapter as `/dev/ether0`, which `net-srv` prefers when it starts.
+`net-srv` uses a USB adapter at boot when it finds no supported PCI NIC. `net=usb` on the kernel command line (x86 and x86_64) tries USB first, and `echo scan > /net/ctl` adds an adapter beside the other interfaces (`docs/networking.md`). The isolated driver `usb-ecm-drv` serves an adapter as `/dev/etherN`, which a scan finds, too.
 
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities
 To move device register I/O completely out of the HAL into standalone user-space PCI drivers (`virtio-blk-drv`, `virtio-net-drv`, `e1000-drv`, `fb-drv`):

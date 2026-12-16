@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/pci_client.h"
 #include "abi/endian.h"
 #include "common/lru_cache.h"
 #include "common/ring_client.h"
@@ -94,6 +95,11 @@ public:
         do next_ = (next_ + 1) & 0x7fffffffu; while (!next_ || find(next_) < n_);
         v_[n_++] = Open{next_, disk, lo, hi, excl};
         return static_cast<int32_t>(next_);
+    }
+
+    bool in_use(uint32_t disk) const {
+        for (size_t i = 0; i < n_; ++i) if (v_[i].disk == disk) return true;
+        return false;
     }
 
     void release(uint32_t fid) {
@@ -520,10 +526,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     auto ep_range = [&](int32_t ep, uint32_t& disk, uint64_t& lo, uint64_t& hi) {
         disk = 0, lo = 0, hi = ~uint64_t{0};
         if (ep == ep_disk) return true;
-        if (ep_disk1 >= 0 && ep == ep_disk1) return disk = 1, true;
+        if (dev1 && ep_disk1 >= 0 && ep == ep_disk1) return disk = 1, true;
         for (size_t i = 0; i < kMaxParts; ++i)
             if (parts[i].valid && ep == parts[i].ep) return lo = parts[i].start_lba, hi = lo + parts[i].sectors, true;
         return false;
+    };
+    // Hands the unused second disk's controller back, for example to an isolated driver
+    auto detach_disk1 = [&]() {
+        if (!dev1 || !dev1->release || !dev1->pci_bdf || opens.in_use(1)) return false;
+        char row[8];
+        usr::pci_format_bdf(row, dev1->pci_bdf);
+        dev1->release(dev1, ring);
+        dev1 = nullptr;
+        return usr::pci_unbind(ring, row) >= 0;
     };
 
     abi::IpcMsg msg;
@@ -590,8 +605,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                         reply_code = abi::kErrInval;
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                    cache_flush_all();
+                    static constexpr char kDetach[] = "detach blk1";
+                    size_t m = 0;
+                    while (!msg.shm_id && m < sizeof(kDetach) - 1 && m < msg.len && msg.data[m] == kDetach[m]) ++m;
                     reply_code = static_cast<int32_t>(msg.len);
+                    if (m < sizeof(kDetach) - 1) cache_flush_all();
+                    else if (!detach_disk1()) reply_code = abi::kErrBusy;
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     reply_code = abi::kErrOk;
                 } else {
