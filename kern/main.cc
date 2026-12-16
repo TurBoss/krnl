@@ -1299,6 +1299,7 @@ struct Task {
     uint16_t uid;
     uint16_t gid;
     uint32_t exit_code;
+    uint32_t exit_signal; // that ended the process, 0 = kExit
     int32_t blocked_svc_idx;
     uint32_t blocked_req_id;
     uint32_t blocked_req_owner;
@@ -2898,10 +2899,11 @@ void stop_thread(Task& t) {
 }
 
 // Stops all threads of a process; finish_exit() completes the exit, at the latest when the last one left its CPU.
-bool begin_exit(Task& p, uint32_t code) {
+bool begin_exit(Task& p, uint32_t code, uint32_t sig = 0) {
     if (p.exiting) return false;
     p.exiting = p.ending = true;
     p.exit_code = code;
+    p.exit_signal = sig;
     debug_drop_all(p.pid);
     p.alarm_at = 0;
     forget_waits(p);
@@ -7647,7 +7649,7 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     if (!found) return abi::kErrNoEnt;
     Task& p = process_of(found);
     if (!super && p.parent_tid != caller->pid) return abi::kErrPerm; // kCapSpawn covers own children
-    if (!begin_exit(p, 137)) return abi::kErrOk;
+    if (!begin_exit(p, 137, abi::kSigKill)) return abi::kErrOk;
     finish_exit(p);
     log_process("killed task #", 0, p);
     return abi::kErrOk;
@@ -7742,7 +7744,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         }
         return;
     }
-    if (!begin_exit(p, 128u + sig)) return;
+    if (!begin_exit(p, 128u + sig, sig)) return;
     finish_exit(p);
     log_process("signal ", sig, p);
 }
@@ -8140,6 +8142,9 @@ int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle;
+    const auto tell_signal = [&](const Task& c) {
+        return sqe.aux[1] == 0 || copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &c.exit_signal, sizeof(c.exit_signal));
+    };
     auto can_wait = [&](const Task& c) -> bool {
         return ((t->caps & kCapSuper) != 0) || (c.parent_tid == t->pid) || (c.uid == t->uid);
     };
@@ -8152,6 +8157,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (c.running_on_cpu != -1 || !wanted(c)) continue;
             const uint32_t tid = c.id, code = c.exit_code;
             if (sqe.aux[0] != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &code, sizeof(code))) return abi::kErrPerm;
+            if (!tell_signal(c)) return abi::kErrPerm;
             process_of(t).child_cpu_ticks += c.cpu_ticks + c.child_cpu_ticks;
             reap_task(c);
             return static_cast<int32_t>(tid);
@@ -8189,6 +8195,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ticks, sizeof(ticks))) {
             return abi::kErrPerm;
         }
+        if (!tell_signal(*child)) return abi::kErrPerm;
         process_of(t).child_cpu_ticks += ticks;
         reap_task(*child);
         return code;
@@ -10744,7 +10751,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         detail.reset();
         detail.collect(*t);
         Task& p = process_of(t);
-        (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu));
+        (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu), abi::kSigSegv);
         klog_emit_unlocked_kern(log);
         for (uint32_t i = 0; i < detail.n; ++i) klog_emit_unlocked_kern(detail.line[i]);
         finish_exit(p);

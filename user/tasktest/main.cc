@@ -258,6 +258,32 @@ bool own_timeouts() {
     return ok;
 }
 
+// waitpid() tells an exit code from a signal.
+bool exit_statuses() {
+    struct Case { int code, signal, seen; } constexpr kCases[] = {
+        {0, 0, 0}, {7, 0, 7}, {137, 0, 137}, {255, 0, 255}, {300, 0, 44}, {-1, 0, 255},
+        {0, SIGKILL, SIGKILL}, {0, SIGTERM, SIGTERM}, {0, SIGSEGV, SIGSEGV}};
+    bool ok = true;
+    for (unsigned i = 0; i < 2 * sizeof(kCases) / sizeof(kCases[0]); ++i) {
+        const Case& c = kCases[i / 2];
+        const pid_t pid = fork();
+        if (pid == 0) {
+            if (c.signal == SIGSEGV) *reinterpret_cast<volatile int*>(8) = 1;
+            while (c.signal) usleep(100000);
+            _exit(c.code);
+        }
+        if (c.signal && c.signal != SIGSEGV) kill(pid, c.signal);
+        int st = -1;
+        const bool waited = waitpid(i % 2 ? pid : -1, &st, 0) == pid;
+        const bool good = waited && (c.signal ? WIFSIGNALED(st) && !WIFEXITED(st) && WTERMSIG(st) == c.seen
+                                              : WIFEXITED(st) && !WIFSIGNALED(st) && WEXITSTATUS(st) == c.seen);
+        if (!good) printf("[tasktest] exit code %d, signal %d: status 0x%x FAILED\n", c.code, c.signal, static_cast<unsigned>(st));
+        ok = ok && good;
+    }
+    printf("[tasktest] exit statuses %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // A lazy timeout ends a wait while some CPU has work.
 bool lazy_wait_ends() {
     const pid_t waiter = fork();
@@ -319,7 +345,7 @@ extern "C" int main(int argc, char** argv) {
     const unsigned named = made > 100 ? 100 : made; // the others follow in any order
     for (unsigned i = 0; i < named; ++i) {
         int st = 0;
-        const bool ok = waitpid(pid[i], &st, 0) == pid[i] && st == static_cast<int>(i % 100u); // the plain exit code here
+        const bool ok = waitpid(pid[i], &st, 0) == pid[i] && WIFEXITED(st) && WEXITSTATUS(st) == static_cast<int>(i % 100u);
         if (!ok) printf("[tasktest] task %u pid %d status 0x%x\n", i, static_cast<int>(pid[i]), st);
         good += ok;
     }
@@ -328,7 +354,7 @@ extern "C" int main(int argc, char** argv) {
         const pid_t got = waitpid(-1, &st, 0);
         unsigned i = named;
         while (i < made && pid[i] != got) ++i;
-        if (got > 0 && i < made && st == static_cast<int>(i % 100u)) ++good;
+        if (got > 0 && i < made && WIFEXITED(st) && WEXITSTATUS(st) == static_cast<int>(i % 100u)) ++good;
         else printf("[tasktest] wait for any: pid %d status 0x%x errno=%d\n", static_cast<int>(got), st, errno);
         if (i < made) pid[i] = -1;
     }
@@ -339,6 +365,6 @@ extern "C" int main(int argc, char** argv) {
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
     const bool exact = short_sleeps(), lazy = lazy_wait_ends();
-    const bool own = own_timeouts();
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own ? 0 : 1;
+    const bool own = own_timeouts(), statuses = exit_statuses();
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses ? 0 : 1;
 }

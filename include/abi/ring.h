@@ -53,7 +53,8 @@ enum class OpCode : uint8_t {
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
     kIrqClaim  = 15, // capability-gated: claims hardware IRQ (handle = irq) -> 0
     kIrqPoll   = 16, // returns pending IRQ count for claimed IRQ (handle = irq)
-    kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code; handle 0: any -> task_id, aux[0] = uint32_t* exit code
+    kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code; handle 0: any -> task_id, aux[0] = uint32_t* exit code;
+                     // aux[1] = uint32_t* that receives the signal that ended it, 0 = it exited itself. 0 = not wanted
     kMap       = 18, // maps anonymous zeroed heap pages (addr=va or 0, len=bytes, aux[0]=uint64_t* va_out) -> 0
     kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr -> 0
     kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
@@ -279,6 +280,7 @@ enum Signal : uint32_t {
     kSigInt  = 2,
     kSigKill = 9,
     kSigUsr1 = 10,
+    kSigSegv = 11, // also stands for the other faults
     kSigPipe = 13,
     kSigAlrm = 14,
     kSigTerm = 15,
